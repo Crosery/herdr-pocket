@@ -85,10 +85,13 @@ export function rememberChatTailSizes(column: HTMLElement): void {
 export interface ReadingAnchor {
   row: Element;
   contentTop: number;
+  viewportTop: number;
+  capturedScrollTop: number;
   remainder: number;
 }
 
-/** Store a row in content coordinates so a concurrent wheel delta is never undone. */
+/** Store a row in both content and viewport coordinates so a concurrent wheel delta is never
+ * undone while a browser maxScrollTop clamp on shrinking scrollHeight is never double-subtracted. */
 export function captureReadingAnchor(
   el: HTMLElement,
   column: HTMLElement,
@@ -98,15 +101,47 @@ export function captureReadingAnchor(
   const row = column.children[Math.max(0, rowAt(column, top + el.clientHeight / 2))];
   if (!row || (row as HTMLElement).dataset?.chatSpacer) return null;
   const remainder = previous && column.contains(previous.row) ? previous.remainder : 0;
-  return { row, contentTop: row.getBoundingClientRect().top - top + el.scrollTop, remainder };
+  const viewportTop = row.getBoundingClientRect().top - top;
+  const capturedScrollTop = el.scrollTop;
+  return { row, contentTop: viewportTop + capturedScrollTop, viewportTop, capturedScrollTop, remainder };
 }
 
 export function restoreReadingAnchor(el: HTMLElement, column: HTMLElement, anchor: ReadingAnchor | null): number {
   if (!anchor || !column.contains(anchor.row)) return 0;
   const previous = el.scrollTop;
-  const contentTop = anchor.row.getBoundingClientRect().top - el.getBoundingClientRect().top + previous;
-  if (contentTop === anchor.contentTop) return 0;
-  const target = previous + (contentTop - anchor.contentTop) + anchor.remainder;
+  const currentViewportTop = anchor.row.getBoundingClientRect().top - el.getBoundingClientRect().top;
+  const contentTop = currentViewportTop + previous;
+  const hasScrollBounds = Number.isFinite(el.scrollHeight) && el.scrollHeight > 0 && Number.isFinite(el.clientHeight);
+  const maxScrollTop = hasScrollBounds ? Math.max(0, el.scrollHeight - el.clientHeight) : Infinity;
+  const capturedScrollTop = Number.isFinite(anchor.capturedScrollTop) ? anchor.capturedScrollTop : previous;
+  const anchorViewportTop = Number.isFinite(anchor.viewportTop)
+    ? anchor.viewportTop
+    : anchor.contentTop - capturedScrollTop;
+  // When scrollHeight shrank below capturedScrollTop before layout effect ran, the browser already
+  // clamped scrollTop to maxScrollTop. Restoring via contentTop delta would subtract the clamp a
+  // second time and throw visible content backward up; restore directly from viewportTop instead.
+  const browserClamped =
+    hasScrollBounds &&
+    capturedScrollTop > maxScrollTop &&
+    previous >= maxScrollTop - 1.5 &&
+    previous <= maxScrollTop + 1.5;
+
+  if (!browserClamped && contentTop === anchor.contentTop) return 0;
+
+  let target: number;
+  if (browserClamped) {
+    const directDelta = currentViewportTop - anchorViewportTop;
+    if (directDelta === 0 && anchor.remainder === 0) {
+      anchor.contentTop = contentTop;
+      anchor.viewportTop = currentViewportTop;
+      anchor.capturedScrollTop = previous;
+      return 0;
+    }
+    target = previous + directDelta + anchor.remainder;
+  } else {
+    target = previous + (contentTop - anchor.contentTop) + anchor.remainder;
+  }
+
   anchor.contentTop = contentTop;
   el.scrollTop = target;
   // WebKit truncates fractional scrollTop. Use the nearer pixel and carry the
@@ -114,7 +149,25 @@ export function restoreReadingAnchor(el: HTMLElement, column: HTMLElement, ancho
   if (Math.abs(target - el.scrollTop) > 0.5) el.scrollTop = Math.round(target);
   const remainder = target - el.scrollTop;
   anchor.remainder = Math.abs(remainder) <= 0.5 ? remainder : 0;
+  anchor.capturedScrollTop = el.scrollTop;
+  anchor.viewportTop = contentTop - el.scrollTop;
   return el.scrollTop - previous;
+}
+
+/**
+ * True when a scroll event is purely the browser's async echo of a programmatic scrollTop
+ * write (e.g. `restoreReadingAnchor`) with no concurrent user scroll movement.
+ */
+export function isPureProgrammaticScrollEcho(
+  isProgrammaticScroll: boolean,
+  scrollTop: number,
+  expectedProgrammaticScrollTop: number | null,
+): boolean {
+  return (
+    isProgrammaticScroll &&
+    expectedProgrammaticScrollTop !== null &&
+    Math.abs(scrollTop - expectedProgrammaticScrollTop) <= 1
+  );
 }
 
 /** Clamped bottom `scrollTop` (`max(0, scrollHeight - clientHeight)`) preventing WKWebView overshoot. */

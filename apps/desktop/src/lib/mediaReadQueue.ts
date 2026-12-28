@@ -23,6 +23,13 @@ export const DESKTOP_THUMB_CACHE_MAX = 160;
 export const DESKTOP_THUMB_SOFT_PRESSURE_MAX = 48;
 /** Default thumbnail longest-edge pixel budget requested from hostd for chat inline thumbnails. */
 export const DESKTOP_THUMB_DEFAULT_MAX_PX = 480;
+/** Max cached image intrinsic `(width, height)` entries retained across window remounts. */
+export const DESKTOP_THUMB_DIMENSIONS_CACHE_MAX = 512;
+/** Solo inline image display bounds matching `.chat-img-strip.is-solo .chat-img-card` (280x196 minus 10px padding+border). */
+export const CHAT_SOLO_IMG_MAX_WIDTH_PX = 270;
+export const CHAT_SOLO_IMG_MAX_HEIGHT_PX = 186;
+export const CHAT_SOLO_IMG_MIN_WIDTH_PX = 64;
+export const CHAT_SOLO_IMG_MIN_HEIGHT_PX = 48;
 /** Per-request RPC timeout (ms) for fetching a remote chat thumbnail. */
 export const DESKTOP_THUMB_RPC_TIMEOUT_MS = 20_000;
 /** Safety ceiling (ms) for folder-read preemption so passive thumbnails can never starve forever. */
@@ -30,9 +37,16 @@ export const FOLDER_PREEMPT_MAX_MS = 2_500;
 
 export type ThumbReadResponse = Pick<RpcResult<"files.read">, "base64" | "mime" | "text" | "thumbnail">;
 
+export interface ImageIntrinsicDimensions {
+  width: number;
+  height: number;
+}
+
 export interface CachedThumbEntry {
   url: string;
   refSafe?: boolean;
+  naturalWidth?: number;
+  naturalHeight?: number;
 }
 
 export interface ChatThumbnailLoadRequest {
@@ -91,6 +105,197 @@ function makeThumbCacheKey(deviceId: string, path: string, maxPx: number): strin
   return `${deviceId}\u0000${path}\u0000${maxPx}`;
 }
 
+export function makeChatImageDimensionKey(scope: string, target: string): string {
+  return `${scope}\u0000${target}`;
+}
+
+/** True when `src` is already resident in memory (`blob:`/`data:`), so lazy-loading would only cause decode flicker. */
+export function isImmediateImageSrc(src: string | null | undefined): boolean {
+  return Boolean(src && (src.startsWith("blob:") || src.startsWith("data:")));
+}
+
+/** Computes the exact CSS display size for a solo inline chat image so Frame 0 matches decoded size to 0px. */
+export function computeSoloImageDisplaySize(
+  naturalWidth: number | undefined,
+  naturalHeight: number | undefined,
+): ImageIntrinsicDimensions | null {
+  if (
+    !Number.isFinite(naturalWidth) ||
+    !Number.isFinite(naturalHeight) ||
+    !naturalWidth ||
+    !naturalHeight ||
+    naturalWidth <= 0 ||
+    naturalHeight <= 0
+  ) {
+    return null;
+  }
+  const scale = Math.min(
+    1,
+    CHAT_SOLO_IMG_MAX_WIDTH_PX / naturalWidth,
+    CHAT_SOLO_IMG_MAX_HEIGHT_PX / naturalHeight,
+  );
+  const width = Math.max(
+    CHAT_SOLO_IMG_MIN_WIDTH_PX,
+    Math.min(CHAT_SOLO_IMG_MAX_WIDTH_PX, Math.round(naturalWidth * scale)),
+  );
+  const height = Math.max(
+    CHAT_SOLO_IMG_MIN_HEIGHT_PX,
+    Math.min(CHAT_SOLO_IMG_MAX_HEIGHT_PX, Math.round(naturalHeight * scale)),
+  );
+  return { width, height };
+}
+
+/** Builds CSS custom properties & data attributes reserving exact inline card dimensions on Frame 0. */
+export function buildInlineImageCardStyle(
+  dims: ImageIntrinsicDimensions | null | undefined,
+): Record<string, string> | undefined {
+  if (!dims) return undefined;
+  const display = computeSoloImageDisplaySize(dims.width, dims.height);
+  if (!display) return undefined;
+  return {
+    "--img-w": `${display.width}px`,
+    "--img-h": `${display.height}px`,
+    "--img-ar": `${dims.width} / ${dims.height}`,
+  };
+}
+
+function readUint16BE(bytes: Uint8Array, offset: number): number {
+  return (bytes[offset]! << 8) | bytes[offset + 1]!;
+}
+
+function readUint16LE(bytes: Uint8Array, offset: number): number {
+  return bytes[offset]! | (bytes[offset + 1]! << 8);
+}
+
+function readUint32BE(bytes: Uint8Array, offset: number): number {
+  return (
+    ((bytes[offset]! << 24) >>> 0) +
+    ((bytes[offset + 1]! << 16) | (bytes[offset + 2]! << 8) | bytes[offset + 3]!)
+  );
+}
+
+/** Fast, zero-DOM binary header parser extracting `(width, height)` for PNG, GIF, WebP, and JPEG. */
+export function parseImageBytesDimensions(bytes: Uint8Array): ImageIntrinsicDimensions | null {
+  const len = bytes.length;
+  // PNG: 8-byte signature + IHDR chunk (width at 16, height at 20)
+  if (
+    len >= 24 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    const w = readUint32BE(bytes, 16);
+    const h = readUint32BE(bytes, 20);
+    return w > 0 && h > 0 ? { width: w, height: h } : null;
+  }
+  // GIF87a / GIF89a
+  if (
+    len >= 10 &&
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38 &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  ) {
+    const w = readUint16LE(bytes, 6);
+    const h = readUint16LE(bytes, 8);
+    return w > 0 && h > 0 ? { width: w, height: h } : null;
+  }
+  // WebP (RIFF....WEBP)
+  if (
+    len >= 25 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    // VP8X extended format
+    if (len >= 30 && bytes[12] === 0x56 && bytes[13] === 0x50 && bytes[14] === 0x38 && bytes[15] === 0x58) {
+      const w = (bytes[24]! | (bytes[25]! << 8) | (bytes[26]! << 16)) + 1;
+      const h = (bytes[27]! | (bytes[28]! << 8) | (bytes[29]! << 16)) + 1;
+      return w > 0 && h > 0 ? { width: w, height: h } : null;
+    }
+    // VP8L lossless format
+    if (bytes[12] === 0x56 && bytes[13] === 0x50 && bytes[14] === 0x38 && bytes[15] === 0x4c && bytes[20] === 0x2f) {
+      const bits = bytes[21]! | (bytes[22]! << 8) | (bytes[23]! << 16) | (bytes[24]! << 24);
+      const w = (bits & 0x3fff) + 1;
+      const h = ((bits >>> 14) & 0x3fff) + 1;
+      return w > 0 && h > 0 ? { width: w, height: h } : null;
+    }
+    // VP8 lossy keyframe
+    if (len >= 30 && bytes[12] === 0x56 && bytes[13] === 0x50 && bytes[14] === 0x38 && bytes[15] === 0x20) {
+      const w = readUint16LE(bytes, 26) & 0x3fff;
+      const h = readUint16LE(bytes, 28) & 0x3fff;
+      return w > 0 && h > 0 ? { width: w, height: h } : null;
+    }
+  }
+  // JPEG (SOI FF D8 -> scan for SOF0..SOF15)
+  if (len >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 4 <= len) {
+      if (bytes[offset] !== 0xff) break;
+      while (offset < len && bytes[offset] === 0xff) offset += 1;
+      if (offset >= len) break;
+      const marker = bytes[offset]!;
+      offset += 1;
+      if (marker === 0xd9 || marker === 0xda) break; // EOI / SOS
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) continue;
+      if (offset + 2 > len) break;
+      const segLen = readUint16BE(bytes, offset);
+      if (segLen < 2 || offset + segLen > len) break;
+      const isSof =
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf);
+      if (isSof && segLen >= 7 && offset + 7 <= len) {
+        const h = readUint16BE(bytes, offset + 3);
+        const w = readUint16BE(bytes, offset + 5);
+        return w > 0 && h > 0 ? { width: w, height: h } : null;
+      }
+      offset += segLen;
+    }
+  }
+  return null;
+}
+
+export function parseThumbResponseDimensions(res: ThumbReadResponse, path: string): ImageIntrinsicDimensions | null {
+  if (res.base64) {
+    try {
+      return parseImageBytesDimensions(decodeBase64ToUint8Array(res.base64));
+    } catch {
+      return null;
+    }
+  }
+  if (res.text && /\.svg$/i.test(path) && res.text.includes("<svg")) {
+    const vb = /\bviewBox\s*=\s*["']\s*[+-]?\d*\.?\d+[\s,]+[+-]?\d*\.?\d+[\s,]+([+-]?\d*\.?\d+)[\s,]+([+-]?\d*\.?\d+)\s*["']/i.exec(
+      res.text,
+    );
+    if (vb) {
+      const w = Math.round(Number(vb[1]));
+      const h = Math.round(Number(vb[2]));
+      if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) return { width: w, height: h };
+    }
+    const open = /<svg\b[^>]*>/i.exec(res.text)?.[0] ?? "";
+    const wm = /\bwidth\s*=\s*["'](\d+(?:\.\d+)?)(?:px)?["']/i.exec(open);
+    const hm = /\bheight\s*=\s*["'](\d+(?:\.\d+)?)(?:px)?["']/i.exec(open);
+    const w = wm ? Math.round(Number(wm[1])) : 0;
+    const h = hm ? Math.round(Number(hm[1])) : 0;
+    if (w > 0 && h > 0) return { width: w, height: h };
+  }
+  return null;
+}
+
 function decodeBase64ToUint8Array(b64: string): Uint8Array<ArrayBuffer> {
   if (typeof Buffer !== "undefined") {
     const buf = Buffer.from(b64, "base64");
@@ -139,8 +344,37 @@ export function createMediaReadQueue(opts: MediaReadQueueOptions = {}) {
   const revokeObjectUrl = opts.revokeObjectUrl ?? defaultRevokeObjectUrl;
 
   const cache = new Map<string, CachedThumbEntry>();
+  const dimensionsCache = new Map<string, ImageIntrinsicDimensions>();
   const inFlightByKey = new Map<string, QueuedThumbTask>();
   const hosts = new Map<string, HostQueueState>();
+
+  function getCachedDimensions(key: string): ImageIntrinsicDimensions | null {
+    if (!key) return null;
+    const hit = dimensionsCache.get(key);
+    if (!hit) return null;
+    dimensionsCache.delete(key);
+    dimensionsCache.set(key, hit);
+    return hit;
+  }
+
+  function recordCachedDimensions(
+    key: string,
+    width: number,
+    height: number,
+  ): ImageIntrinsicDimensions | null {
+    if (!key || !Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+      return null;
+    }
+    const dims: ImageIntrinsicDimensions = { width: Math.round(width), height: Math.round(height) };
+    dimensionsCache.delete(key);
+    dimensionsCache.set(key, dims);
+    while (dimensionsCache.size > DESKTOP_THUMB_DIMENSIONS_CACHE_MAX) {
+      const oldest = dimensionsCache.keys().next().value;
+      if (oldest === undefined) break;
+      dimensionsCache.delete(oldest);
+    }
+    return dims;
+  }
 
   function getHost(deviceId: string): HostQueueState {
     let st = hosts.get(deviceId);
@@ -165,7 +399,7 @@ export function createMediaReadQueue(opts: MediaReadQueueOptions = {}) {
     return entry.url;
   }
 
-  function putCachedUrl(key: string, url: string): void {
+  function putCachedUrl(key: string, url: string, dims?: ImageIntrinsicDimensions | null): void {
     const existing = cache.get(key);
     if (existing) {
       if (existing.url !== url) {
@@ -183,7 +417,11 @@ export function createMediaReadQueue(opts: MediaReadQueueOptions = {}) {
         }
       }
     }
-    cache.set(key, { url, refSafe: true });
+    cache.set(key, {
+      url,
+      refSafe: true,
+      ...(dims ? { naturalWidth: dims.width, naturalHeight: dims.height } : {}),
+    });
   }
 
   function cleanupIdleHost(deviceId: string, host: HostQueueState): void {
@@ -211,9 +449,13 @@ export function createMediaReadQueue(opts: MediaReadQueueOptions = {}) {
         .then(() => task.fetcher())
         .then(
           (res) => {
+            const dims = parseThumbResponseDimensions(res, task.path);
+            if (dims) {
+              recordCachedDimensions(makeChatImageDimensionKey(task.deviceId, task.path), dims.width, dims.height);
+            }
             const url = decodeToUrl(res, task.path);
             if (url) {
-              putCachedUrl(task.key, url);
+              putCachedUrl(task.key, url, dims);
             }
             for (const waiter of task.waiters) {
               if (!waiter.settled) {
@@ -373,6 +615,7 @@ export function createMediaReadQueue(opts: MediaReadQueueOptions = {}) {
       revokeObjectUrl(entry.url);
     }
     cache.clear();
+    dimensionsCache.clear();
     for (const host of hosts.values()) {
       if (host.safetyTimer) {
         clearTimeout(host.safetyTimer);
@@ -415,6 +658,8 @@ export function createMediaReadQueue(opts: MediaReadQueueOptions = {}) {
 
   return {
     getCachedUrl,
+    getCachedDimensions,
+    recordCachedDimensions,
     load,
     beginPriorityFolderRead,
     endPriorityFolderRead,
@@ -428,6 +673,8 @@ export function createMediaReadQueue(opts: MediaReadQueueOptions = {}) {
 const defaultDesktopMediaQueue = createMediaReadQueue();
 
 export const getCachedChatThumbnailUrl = defaultDesktopMediaQueue.getCachedUrl;
+export const getCachedChatImageDimensions = defaultDesktopMediaQueue.getCachedDimensions;
+export const recordCachedChatImageDimensions = defaultDesktopMediaQueue.recordCachedDimensions;
 export const loadCachedChatThumbnail = defaultDesktopMediaQueue.load;
 export const beginPriorityFolderRead = defaultDesktopMediaQueue.beginPriorityFolderRead;
 export const endPriorityFolderRead = defaultDesktopMediaQueue.endPriorityFolderRead;

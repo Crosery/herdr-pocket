@@ -12,6 +12,7 @@ import { EmptyState, PocketBadge, PocketButton, PocketCard, PocketErrorBoundary,
 import { ChatTurnRail } from "../components/ChatTurnRail";
 import { hasMultipleTurns } from "../lib/chatTurnGeometry";
 import { advanceChatThread, seedChatThread, advanceSendKeys, segmentThread, type ChatThread, type SendKeys, type ThreadSegment } from "../lib/chatThreadLedger";
+import { isSpacerIntersectingViewport } from "../lib/chatWindow";
 import { useChatWindow } from "../lib/useChatWindow";
 import { POCKET_SELECT_SUBAGENT_EVENT, setSwarmMessageSignals, setSwarmSubsSnapshot, type PocketSelectSubagentDetail } from "../components/harnesses/swarmSubsStore";
 import { AUTO_RESUME_MAX_RETRIES, AUTO_RESUME_PROMPT, autoResumeStore, computeAutoResumeDelayMs, detectAutoResumeCandidate, setAgentAutoResumeEnabled } from "../lib/autoResume";
@@ -67,55 +68,9 @@ import {
 } from "../lib/askQuestion";
 import { computeTurnTelemetry, fmtPctClean } from "../lib/turnTelemetry";
 import { copyToClipboard } from "../lib/bridge";
-import {
-  extractImageTargets,
-  extractVideoTargets,
-  computeArrowStepAcrossTokens,
-  findAdjacentAttachmentToken,
-  findStagedAttachmentTokens,
-  snapCollapsedCaretOutsideTokens,
-  formatAttachmentPlaceholder,
-  insertAttachmentPlaceholders,
-  nextAttachmentPlaceholderIndex,
-  parseOutgoingMessageSegments,
-  removeAttachmentPlaceholder,
-  splitComposerAttachmentTokens,
-} from "../lib/chatImages";
-import {
-  createBufferedEventMerger,
-  foldConvEvents,
-  foldConvEventsIncremental,
-  mergeConvEvents,
-  reconcileSessionEventsBatch,
-  resolveSessionTrackTransition,
-  type BufferedEventMerger,
-  type ChatRow,
-  type IncrementalFoldCache,
-  type SessionEventsBatchKind,
-  type SessionOwner,
-} from "../lib/chatFold";
-import {
-  CHAT_AUTO_FILL_BUFFER_PX,
-  CHAT_HISTORY_LOAD_EDGE_PX,
-  bufferedChatPosition,
-  captureReadingAnchor,
-  foregroundTailKeep,
-  pressureTailPosition,
-  rememberChatTailSizes,
-  restoreReadingAnchor,
-  shouldPageHistory,
-  type ReadingAnchor,
-  CHAT_LAYOUT_GAP_SETTLE_DELAY_MS,
-  CHAT_SMOOTH_SCROLL_SETTLE_MS,
-  CHAT_USER_SCROLL_UP_SLOP_PX,
-  CHAT_USER_WHEEL_UP_GRACE_MS,
-  computeClampedBottomScrollTop,
-  computeOverscrollPastBottomPx,
-  computeSessionReplacePagination,
-  createChatLayoutGapReporter,
-  reconcilePinnedChatScroll,
-  shouldAutoFillOlderHistory,
-} from "../lib/chatLayoutTelemetry";
+import { extractImageTargets, extractVideoTargets, computeArrowStepAcrossTokens, findAdjacentAttachmentToken, findStagedAttachmentTokens, snapCollapsedCaretOutsideTokens, formatAttachmentPlaceholder, insertAttachmentPlaceholders, nextAttachmentPlaceholderIndex, parseOutgoingMessageSegments, removeAttachmentPlaceholder, splitComposerAttachmentTokens } from "../lib/chatImages";
+import { createBufferedEventMerger, foldConvEvents, foldConvEventsIncremental, mergeConvEvents, reconcileSessionEventsBatch, resolveSessionTrackTransition, type BufferedEventMerger, type ChatRow, type IncrementalFoldCache, type SessionEventsBatchKind, type SessionOwner } from "../lib/chatFold";
+import { CHAT_AUTO_FILL_BUFFER_PX, CHAT_HISTORY_LOAD_EDGE_PX, CHAT_LAYOUT_GAP_SETTLE_DELAY_MS, CHAT_SMOOTH_SCROLL_SETTLE_MS, CHAT_USER_SCROLL_UP_SLOP_PX, CHAT_USER_WHEEL_UP_GRACE_MS, bufferedChatPosition, captureReadingAnchor, computeClampedBottomScrollTop, computeOverscrollPastBottomPx, computeSessionReplacePagination, createChatLayoutGapReporter, foregroundTailKeep, isPureProgrammaticScrollEcho, pressureTailPosition, reconcilePinnedChatScroll, rememberChatTailSizes, restoreReadingAnchor, shouldAutoFillOlderHistory, shouldPageHistory, type ReadingAnchor } from "../lib/chatLayoutTelemetry";
 import { canUseChatUi } from "../shell/agentInfo";
 import { resolveLocalDirectLauncherArgv } from "../lib/fastLocalCreate";
 import {
@@ -3198,11 +3153,12 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
   const firstChatRow = foldedRows[0]?.id;
   useLayoutEffect(() => {
-    if (!atBottom && isChatVisible && chatColumnRef.current) rememberChatTailSizes(chatColumnRef.current);
+    if (!atBottom && isChatVisible && chatColumnRef.current && !chatColumnRef.current.dataset.chatWindowed) rememberChatTailSizes(chatColumnRef.current);
   }, [atBottom, firstChatRow, isChatVisible, liveArrivalScopeKey]);
 
   const programmaticScrollUntilRef = useRef<number>(0);
   const programmaticScrollCountRef = useRef<number>(0);
+  const programmaticScrollTopRef = useRef<number | null>(null);
   const markProgrammaticScroll = useCallback(() => {
     programmaticScrollCountRef.current += 1;
     programmaticScrollUntilRef.current = Date.now() + 80;
@@ -3218,7 +3174,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     }
     const anchor = readingAnchorRef.current;
     const restored = restoreReadingAnchor(el, column, anchor);
-    if (restored !== 0) markProgrammaticScroll();
+    if (restored !== 0) {
+      markProgrammaticScroll();
+      programmaticScrollTopRef.current = el.scrollTop;
+    }
     prevScrollTopRef.current += restored;
     if (refresh || !anchor || !column.contains(anchor.row)) {
       readingAnchorRef.current = captureReadingAnchor(el, column, anchor);
@@ -3230,6 +3189,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     const target = allowNonZero ? computeClampedBottomScrollTop(el.scrollHeight, el.clientHeight) : 0;
     markProgrammaticScroll();
     el.scrollTop = target;
+    programmaticScrollTopRef.current = el.scrollTop;
     prevScrollTopRef.current = el.scrollTop;
   }, [markProgrammaticScroll]);
 
@@ -3425,7 +3385,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       const maxTop = computeClampedBottomScrollTop(el.scrollHeight, el.clientHeight);
       markProgrammaticScroll();
       el.scrollTop = Math.min(maxTop, prevScrollTopRef.current);
+      programmaticScrollTopRef.current = el.scrollTop;
       prevScrollTopRef.current = el.scrollTop;
+      syncReadingPosition(el, true);
     } else if (!initialPositionedRef.current && hasAnyRows) {
       clampAndPinBottom(el, true);
       initialPositionedRef.current = true;
@@ -3439,10 +3401,17 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       Date.now() >= smoothScrollUntilRef.current
     ) {
       clampAndPinBottom(el, hasAnyRows || agent.status === "working" || reconciled.awaitingReply || sending);
-    } else if (computeOverscrollPastBottomPx(el.scrollTop, el.scrollHeight, el.clientHeight) > CHAT_USER_SCROLL_UP_SLOP_PX) {
-      clampAndPinBottom(el, true);
+    } else {
+      // Restore reading anchor BEFORE overscroll clamping so shrinking scrollHeight on WKWebView never wipes readingAnchorRef.
+      syncReadingPosition(el);
+      if (computeOverscrollPastBottomPx(el.scrollTop, el.scrollHeight, el.clientHeight) > CHAT_USER_SCROLL_UP_SLOP_PX) {
+        markProgrammaticScroll();
+        el.scrollTop = computeClampedBottomScrollTop(el.scrollHeight, el.clientHeight);
+        programmaticScrollTopRef.current = el.scrollTop;
+        prevScrollTopRef.current = el.scrollTop;
+        syncReadingPosition(el, true);
+      }
     }
-    syncReadingPosition(el);
     if (
       !activeSub &&
       !isPlainShellChat &&
@@ -3519,6 +3488,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     prevScrollTopRef.current = top;
     const isProgrammaticScroll =
       Date.now() < programmaticScrollUntilRef.current && !userInput && Date.now() >= userWheelUpUntilRef.current;
+    const isPureProgrammaticEcho = isPureProgrammaticScrollEcho(isProgrammaticScroll, top, programmaticScrollTopRef.current);
+    if (!isPureProgrammaticEcho) programmaticScrollTopRef.current = null;
     if (peerExpandAnchorRef.current?.locked) {
       if (userInput && Math.abs(top - prevTop) > CHAT_USER_SCROLL_UP_SLOP_PX) {
         peerExpandAnchorRef.current = null;
@@ -3551,7 +3522,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     syncReadingPosition(el, true);
     setAtBottom(verdict.nextStickToBottom);
     if (verdict.nextStickToBottom) setUnreadCount(0);
-    if (!verdict.nextStickToBottom) shift(el);
+    if (!verdict.nextStickToBottom && !isPureProgrammaticEcho) shift(el);
     if (
       !activeSub &&
       !isPlainShellChat &&
@@ -3566,12 +3537,18 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   }, [shift, activeMode, activeSub, hasChatSelectionInside, isPlainShellChat, loadOlderError, loadOlderEvents, loadingOlder, olderCursor, syncReadingPosition]);
 
   const onChatScroll = useCallback(() => {
+    const el = chatScrollRef.current;
+    if (el && (before.current || after.current) && isSpacerIntersectingViewport(el.getBoundingClientRect(), before.current?.getBoundingClientRect(), after.current?.getBoundingClientRect())) {
+      if (chatScrollRafRef.current) { cancelAnimationFrame(chatScrollRafRef.current); chatScrollRafRef.current = 0; }
+      runChatScroll();
+      return;
+    }
     if (chatScrollRafRef.current) return;
     chatScrollRafRef.current = requestAnimationFrame(() => {
       chatScrollRafRef.current = 0;
       runChatScroll();
     });
-  }, [runChatScroll]);
+  }, [after, before, runChatScroll]);
 
   useEffect(() => {
     const colEl = chatColumnRef.current;
@@ -3616,9 +3593,9 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     };
     const ro = new ResizeObserver(() => {
       if (typeof isSplitMotionActive === "function" && isSplitMotionActive()) return;
-      // Pin streams before paint. In history, even reading the anchor here can
-      // remeasure lazy rows during observer delivery. Use the shared frame below.
+      // Pin streams and restore history reading anchors before paint (windowed rows have content-visibility: visible).
       if (stickRef.current || !initialPositionedRef.current) syncPinnedBottomNow();
+      else if (typeof syncReadingPosition === "function" && visibleRef.current && activeMode === "chat" && chatScrollRef.current && chatScrollRef.current.clientHeight > 0) syncReadingPosition(chatScrollRef.current);
       if (rafId) return;
       rafId = requestAnimationFrame(() => {
         rafId = 0;
@@ -6130,6 +6107,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             }
           }}
           onWheel={(e) => {
+            programmaticScrollTopRef.current = null;
             historyInputRef.current = e.deltaY < 0;
             if (e.deltaY > 0 || (e.deltaY < 0 && Math.abs(e.deltaY) >= 16)) peerExpandAnchorRef.current = null;
             const el = chatScrollRef.current;
@@ -6147,7 +6125,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             }
           }}
         >
-          <div ref={chatColumnRef} className="t3-chat-column">
+          <div ref={chatColumnRef} className="t3-chat-column" data-chat-windowed="true">
           {!activeSub ? (
             <ChatHistoryTopStatus loadingOlder={!isPlainShellChat && loadingOlder} loadOlderError={!isPlainShellChat && loadOlderError} olderCursor={!isPlainShellChat ? olderCursor : null} hasLoadedOlder={!isPlainShellChat && hasLoadedOlder} hasRows={!isPlainShellChat && foldedRows.length > 0} clearedNoticeText={sessionClearedNotice && !sessionEnded ? sessionClearedNotice.text : undefined} onRetryOlder={() => void loadOlderEvents()} />
           ) : null}

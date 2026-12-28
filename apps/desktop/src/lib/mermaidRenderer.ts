@@ -10,6 +10,8 @@
  *   keyed by `(theme, normalizedSource)` for synchronous 0ms reuse across re-renders, scrolls, and tabs.
  */
 import type { Mermaid, MermaidConfig } from "mermaid";
+import { clearMermaidRenderedHeightCache, formatMermaidDiagramLabel, getCachedMermaidRenderedHeight, setCachedMermaidRenderedHeight } from "./mermaidHeightCache";
+export { formatMermaidDiagramLabel, getCachedMermaidRenderedHeight };
 
 export type MermaidColorScheme = "light" | "dark";
 
@@ -38,6 +40,7 @@ export interface MermaidCachedDiagram {
   svg: string;
   width: number;
   height: number;
+  renderedHeight?: number;
   diagramType: string;
   bytes: number;
 }
@@ -58,39 +61,6 @@ export interface MermaidCacheStats {
   hits: number;
   misses: number;
 }
-
-const DIAGRAM_TYPE_LABELS: Readonly<Record<string, string>> = {
-  flowchart: "流程图",
-  "flowchart-v2": "流程图",
-  "flowchart-elk": "流程图",
-  graph: "流程图",
-  sequence: "时序图",
-  sequencediagram: "时序图",
-  class: "类图",
-  classdiagram: "类图",
-  state: "状态图",
-  statediagram: "状态图",
-  "statediagram-v2": "状态图",
-  er: "实体关系图",
-  erdiagram: "实体关系图",
-  gantt: "甘特图",
-  pie: "饼图",
-  mindmap: "思维导图",
-  timeline: "时间线",
-  gitgraph: "Git 分支图",
-  journey: "用户旅程图",
-  quadrantchart: "四象限图",
-  requirement: "需求图",
-  c4: "架构图",
-  sankey: "桑基图",
-  xychart: "坐标图",
-  block: "块图",
-  packet: "数据包图",
-  kanban: "看板图",
-  architecture: "架构图",
-  radar: "雷达图",
-  treemap: "树图",
-};
 
 /** Normalizes line endings and trims outer whitespace so equivalent sources share one cache key. */
 export function normalizeMermaidSource(raw: string): string {
@@ -128,13 +98,6 @@ export function isMarkdownFenceClosed(rawToken: string | undefined | null): bool
   if (!closeMatch) return false;
   const closeMarker = closeMatch[1]!;
   return closeMarker[0] === fenceChar && closeMarker.length >= fenceLen;
-}
-
-/** Returns a concise Chinese label for a Mermaid diagram type identifier. */
-export function formatMermaidDiagramLabel(diagramType: string | undefined | null): string {
-  if (!diagramType) return "图表";
-  const key = diagramType.trim().toLowerCase();
-  return DIAGRAM_TYPE_LABELS[key] ?? DIAGRAM_TYPE_LABELS[key.replace(/[-_](?:v\d+|beta|elk)$/, "")] ?? "图表";
 }
 
 /** Builds the deterministic cache key for a `(theme, normalizedSource)` pair. */
@@ -227,8 +190,16 @@ export function getMermaidSvgCacheStats(): MermaidCacheStats {
   };
 }
 
+export function recordMermaidRenderedHeight(source: string, theme: MermaidColorScheme, heightPx: number): number {
+  const norm = normalizeMermaidSource(source);
+  const rounded = setCachedMermaidRenderedHeight(norm, heightPx);
+  const hit = rounded > 0 ? mermaidSvgCache.get(`${theme}\u0000${norm}`) : undefined;
+  if (hit) hit.renderedHeight = rounded;
+  return rounded;
+}
 export function clearMermaidSvgCacheForTest(): void {
   trimMermaidSvgCache(0);
+  clearMermaidRenderedHeightCache();
   mermaidSvgCacheHits = 0;
   mermaidSvgCacheMisses = 0;
 }
