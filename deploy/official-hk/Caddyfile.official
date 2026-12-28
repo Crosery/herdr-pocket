@@ -1,0 +1,76 @@
+# Hardened Caddyfile for 4 vCPU / 4 GiB RAM / 20 Mbps official Relay.
+# Replace `pocket.example.com` with your production hostname on the server only.
+
+{
+	# Strict global server timeouts defending against slowloris / slow-body attacks.
+	servers {
+		timeouts {
+			read_body 15s
+			read_header 10s
+			write 60s
+			idle 120s
+		}
+		max_header_size 16KB
+	}
+}
+
+pocket.example.com {
+	# Force modern TLS 1.3 only (zero legacy ciphers).
+	tls {
+		protocols tls1.3
+	}
+
+	# Cap inbound HTTP request bodies at 32 MiB to protect 4 GiB RAM host.
+	request_body {
+		max_size 32MB
+	}
+
+	# Mandatory security headers + strip upstream Server fingerprint.
+	header {
+		-Server
+		Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Permissions-Policy "geolocation=(), microphone=(self), camera=()"
+	}
+
+	# Compress text/JSON payloads without wasting CPU on already-compressed media streams.
+	encode zstd gzip
+
+	# Fast-fail oversized auth/telemetry POST bodies before reaching Node.js.
+	@control_plane_post {
+		method POST
+		path /v1/auth/* /v1/telemetry/* /v1/oss/* /v1/tenant/*
+	}
+	handle @control_plane_post {
+		request_body {
+			max_size 64KB
+		}
+		reverse_proxy 127.0.0.1:7420 {
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Forwarded-For {remote_host}
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 15s
+				read_timeout 30s
+				write_timeout 30s
+				max_conns_per_host 256
+			}
+		}
+	}
+
+	# Default reverse proxy including WebSocket upgrades and binary Range streams.
+	reverse_proxy 127.0.0.1:7420 {
+		flush_interval -1
+		header_up X-Forwarded-Proto {scheme}
+		header_up X-Forwarded-For {remote_host}
+		transport http {
+			dial_timeout 5s
+			response_header_timeout 30s
+			read_timeout 120s
+			write_timeout 120s
+			max_conns_per_host 512
+		}
+	}
+}
