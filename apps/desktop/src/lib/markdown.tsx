@@ -11,7 +11,7 @@ import {
 import { AlertCircle, Check, FileText, Info, Sparkles } from "lucide-react";
 import { Marked } from "marked";
 import { parseTerminalChoices, type TerminalChoiceOption } from "@herdr-pocket/protocol";
-import { openExternalUrl } from "./bridge";
+import { IN_APP_LINK_TITLE_HINT, openChatOrDocUrl } from "./inAppLinkRouter";
 import { useActiveColorScheme } from "./colorScheme";
 import { MermaidDiagramBlock } from "../components/MermaidDiagramBlock";
 import { isMarkdownFenceClosed, isMermaidFenceLanguage } from "./mermaidRenderer";
@@ -942,15 +942,8 @@ function renderPlainText(text: string, keyPrefix: string, onOpenFile?: (target: 
       }
     } else if (/^https?:\/\//i.test(full)) {
       out.push(
-        <a
-          key={`${keyPrefix}-u-${idx++}`}
-          href={full}
-          className="md-link"
-          onClick={(e) => {
-            e.preventDefault();
-            void openExternalUrl(full);
-          }}
-        >
+        <a key={`${keyPrefix}-u-${idx++}`} href={full} className="md-link" title={IN_APP_LINK_TITLE_HINT}
+          onClick={(e) => { e.preventDefault(); openChatOrDocUrl(full, { event: e }); }}>
           {full}
         </a>,
       );
@@ -1244,18 +1237,12 @@ function renderAstNode(node: HtmlAstNode, ctx: RenderContext, key: string): Reac
         </a>
       );
     }
-    if (/^https?:\/\//i.test(href) || /^mailto:/i.test(href)) {
+    if (/^(?:https?:\/\/|mailto:|tel:)/i.test(href)) {
+      const titleText = extractPlainText(children).trim();
       return (
-        <a
-          key={key}
-          href={href}
-          className="md-link"
-          title={attrs.title}
-          onClick={(e) => {
-            e.preventDefault();
-            void openExternalUrl(href);
-          }}
-        >
+        <a key={key} href={href} className="md-link"
+          title={attrs.title || (/^https?:\/\//i.test(href) ? IN_APP_LINK_TITLE_HINT : undefined)}
+          onClick={(e) => { e.preventDefault(); openChatOrDocUrl(href, { event: e, title: titleText }); }}>
           {inner}
         </a>
       );

@@ -29,7 +29,8 @@ import type {
   SlidePreviewData,
   TablePreviewData,
 } from "../lib/filePreview";
-import { copyToClipboard, openExternalUrl } from "../lib/bridge";
+import { copyToClipboard } from "../lib/bridge";
+import { classifyLinkUrl, IN_APP_LINK_TITLE_HINT, openChatOrDocUrl } from "../lib/inAppLinkRouter";
 import { releaseIframeElement, releaseImageElement } from "../lib/filePreviewTelemetry";
 import { PocketButton, PocketInput, useToast } from "./PocketUI";
 import "../styles/file-preview.css";
@@ -331,19 +332,23 @@ function DocRunSpan({ run }: { run: DocRun }) {
   };
 
   if (run.href) {
-    return (
-      <a
-        href={run.href}
-        className={`pk-doc-link${run.code ? " mono" : ""}`}
-        style={style}
-        onClick={(e) => {
-          e.preventDefault();
-          void openExternalUrl(run.href!);
-        }}
-      >
-        {run.text}
-      </a>
-    );
+    const classified = classifyLinkUrl(run.href);
+    if (classified.kind !== "blocked") {
+      return (
+        <a
+          href={classified.url}
+          className={`pk-doc-link${run.code ? " mono" : ""}`}
+          style={style}
+          title={classified.kind === "http" ? IN_APP_LINK_TITLE_HINT : undefined}
+          onClick={(e) => {
+            e.preventDefault();
+            openChatOrDocUrl(classified.url, { event: e, title: run.text });
+          }}
+        >
+          {run.text}
+        </a>
+      );
+    }
   }
   if (run.code) {
     return (
