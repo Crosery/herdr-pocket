@@ -233,17 +233,18 @@ let queue: Promise<unknown> = Promise.resolve();
  * phone got there first, the new settings are loaded and CONFLICT_TEXT thrown.
  */
 export function changeConfig(change: Omit<AssistantConfigChange, "rev">): Promise<AssistantConfigView> {
-  const run = queue.catch(() => undefined).then(() => sendChange(change));
+  const owner = generation;
+  const run = queue.catch(() => undefined).then(() => sendChange(change, owner));
   queue = run;
   return run;
 }
 
-async function sendChange(change: Omit<AssistantConfigChange, "rev">): Promise<AssistantConfigView> {
-  if (!useAssistantConfig.getState().config) await loadConfig();
+async function sendChange(change: Omit<AssistantConfigChange, "rev">, gen: number): Promise<AssistantConfigView> {
+  if (gen === generation && !useAssistantConfig.getState().config) await loadConfig();
+  if (gen !== generation) throw new ConfigRequestError("连接已切换，请重新打开助理设置", 0);
   const s = useAssistantConfig.getState();
   if (!s.config) throw new ConfigRequestError(s.configError ?? "还没读到小羊的设置", 0);
   const body: AssistantConfigChange = { ...change, rev: s.config.rev };
-  const gen = generation;
   const mySeq = ++configLoadSeq;
   try {
     const config = demo() ? await mockConfig.change(body) : await request<AssistantConfigView>("/v1/assistant/config", { body });
@@ -467,35 +468,34 @@ export async function applyAssistantOnboarding(
 
 // ---- Prompts ----
 
+// A delayed GET must not roll back an acknowledged edit in either editor.
+let promptVersion = 0;
 export async function loadPrompts(): Promise<void> {
   if (!useSettings.getState().server) return;
-  const gen = generation;
+  const gen = generation, version = promptVersion;
   try {
     const prompts = demo() ? await mockConfig.prompts() : (await request<{ prompts: PromptView[] }>("/v1/assistant/prompts")).prompts;
-    if (gen === generation) useAssistantConfig.setState({ prompts, promptsError: null, promptsStale: false });
+    if (gen === generation && version === promptVersion) useAssistantConfig.setState({ prompts, promptsError: null, promptsStale: false });
   } catch (e) {
-    if (gen === generation) useAssistantConfig.setState({ promptsError: asRequestError(e).message, promptsStale: false });
+    if (gen === generation && version === promptVersion) useAssistantConfig.setState({ promptsError: asRequestError(e).message, promptsStale: false });
   }
 }
 
-function putPrompt(v: PromptView) {
-  useAssistantConfig.setState((s) => ({ prompts: s.prompts ? s.prompts.map((x) => (x.id === v.id ? v : x)) : [v] }));
-}
+export const savePrompt = (id: PromptId, text: string) => writePrompt(id, text);
+export const resetPrompt = (id: PromptId) => writePrompt(id, null);
 
-export async function savePrompt(id: PromptId, text: string): Promise<PromptView> {
+async function writePrompt(id: PromptId, text: string | null): Promise<PromptView> {
+  const gen = generation;
   try {
-    const v = demo() ? await mockConfig.savePrompt(id, text) : await request<PromptView>(`/v1/assistant/prompts/${encodeURIComponent(id)}`, { body: { text } });
-    putPrompt(v);
-    return v;
-  } catch (e) {
-    throw asRequestError(e);
-  }
-}
-
-export async function resetPrompt(id: PromptId): Promise<PromptView> {
-  try {
-    const v = demo() ? await mockConfig.savePrompt(id, null) : await request<PromptView>(`/v1/assistant/prompts/${encodeURIComponent(id)}`, { body: { reset: true } });
-    putPrompt(v);
+    const body = text === null ? { reset: true } : { text };
+    const v = demo() ? await mockConfig.savePrompt(id, text) :
+      await request<PromptView>(`/v1/assistant/prompts/${encodeURIComponent(id)}`, { body });
+    if (gen !== generation) throw new ConfigRequestError("连接已切换，请重新打开助理设置", 0);
+    promptVersion++;
+    useAssistantConfig.setState(s => ({
+      prompts: s.prompts ? s.prompts.map(x => x.id === v.id ? v : x) : [v],
+      promptsError: null,
+    }));
     return v;
   } catch (e) {
     throw asRequestError(e);

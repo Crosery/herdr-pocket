@@ -1,0 +1,64 @@
+import { useEffect, useRef, useState } from "react";
+import { PocketIconButton, PocketModal } from "../PocketUI";
+import { IdentityCard, PhonePortrait } from "./PhoneIdentityWeb";
+
+/** Header belongs to the phone shell, never to the shared desktop conversation.
+ * Capture non-bubbling scroll on its own timeline. Hysteresis avoids feedback
+ * when making more room for history changes the scroller's viewport. */
+export function PhoneAssistantHeroWeb({ name, status, workspace }: {
+  name: string; status: string; workspace: string;
+}) {
+  const trigger = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  useEffect(() => {
+    const button = trigger.current;
+    const header = button?.closest<HTMLElement>(".mp-exp-asst-header");
+    const root = header?.parentElement;
+    if (!root || !header || !button) return;
+    const sync = (target: EventTarget | null) => {
+      if (!(target instanceof HTMLElement) || !target.matches(".asst-chat-scroll")) return;
+      const distance = target.scrollHeight - target.clientHeight - target.scrollTop;
+      if (distance > button.offsetHeight) header.dataset.compact = "true";
+      else if (distance < button.offsetHeight / 2) delete header.dataset.compact;
+    };
+    const listen = (e: Event) => sync(e.target);
+    root.addEventListener("scroll", listen, true);
+    sync(root.querySelector(".asst-chat-scroll"));
+    return () => {
+      root.removeEventListener("scroll", listen, true);
+      delete header.dataset.compact;
+    };
+  }, []);
+
+  return (
+    <>
+      <PocketIconButton
+        ref={trigger} className="hp-hero" data-testid="assistant-hero"
+        aria-label={`编辑${name}的身份，${status}`} aria-expanded={open} aria-haspopup="dialog"
+        onClick={() => setOpen(true)}
+      >
+        <PhonePortrait />
+      </PocketIconButton>
+      <PocketModal
+        open={open} title="助理身份卡" hideHeader width={424} className="hp-identity-modal"
+        overlayClassName="hp-identity-scrim" onOpenChange={setOpen}
+        onOpenAutoFocus={event => {
+          const modal = event.target;
+          if (!(modal instanceof HTMLElement)) return;
+          const from = trigger.current?.getBoundingClientRect();
+          const to = modal.querySelector(".hp-destination")?.getBoundingClientRect();
+          if (from && to && to.height > 0) {
+            modal.style.setProperty("--hp-from-y", `${from.y + from.height / 2 - to.y - to.height / 2}px`);
+            modal.style.setProperty("--hp-from-x", `${from.x + from.width / 2 - to.x - to.width / 2}px`);
+            modal.style.setProperty("--hp-from-scale", String(from.height / to.height));
+          }
+          // Do not open the phone keyboard until a field is explicitly touched.
+          event.preventDefault();
+          modal.querySelector<HTMLElement>(".hp-card-tools button")?.focus({ preventScroll: true });
+        }}
+      >
+        <IdentityCard returnTo={trigger} status={status} workspace={workspace} dismiss={() => setOpen(false)} />
+      </PocketModal>
+    </>
+  );
+}

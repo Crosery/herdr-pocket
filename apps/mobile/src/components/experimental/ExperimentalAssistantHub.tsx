@@ -1,7 +1,6 @@
 /**
  * Experimental Calm Single-Column Assistant & Multi-Bot Hub (Tab 2 `助理`).
- * - 3-part symmetrical header (40x40 Left `团队与对话` | Center Orb + Name + 1-line prioritized live status | 40x40 Right `需要你` Bell).
- * - Compact `工作空间` live pill below header opening tabbed Workspace sheet (`活跃会话 · 浏览器 · 桌面 · 文件`).
+ * - The portrait is the center; workspace, team, attention and settings have their own touch areas.
  * - Zero detached project-manager banner inside chat stream; supports Multi-Bot Rooms (`{ roomId, name, memberBotIds, leadBotId, replyMode }`).
  * - Header subscribes ONLY to narrow primitive summary selectors while closed sheets and active room views mount lazily,
  *   shielding `renderChatBody()` / `<AssistantChatBody>` from volatile agent heartbeats and assistant streaming churn.
@@ -27,6 +26,7 @@ import {
 import { reviewSchedule } from "./useSessionInbox";
 import { pendingSchedule, sessionPreview } from "../../lib/sessionAttention";
 import { openAgentGuarded } from "../../lib/mobileNavGuard";
+import type { PhoneHeroProps } from "./PhoneAssistantHero";
 import { ExperimentalActiveRoomView } from "./ExperimentalActiveRoomView";
 import {
   NEEDS_YOU_DEFAULT_ACTIONS,
@@ -339,16 +339,38 @@ const ExperimentalWorkspaceSheet = memo(function ExperimentalWorkspaceSheet({
   );
 });
 
+// Keep the composer interactive on first paint. Load the motion and editor stack
+// independently, retaining the ordinary portrait picker if a chunk cannot load.
+let loadedHero: ComponentType<PhoneHeroProps> | null = null;
+function HeaderPortrait({ fallback, ...props }: PhoneHeroProps & { fallback: () => void }) {
+  const [Hero, setHero] = useState(() => loadedHero);
+  useEffect(() => {
+    if (Hero) return;
+    let mounted = true;
+    void import("./PhoneAssistantHero").then(module => {
+      loadedHero = module.PhoneAssistantHero;
+      if (mounted) setHero(() => module.PhoneAssistantHero);
+    }).catch(() => { /* The static control still opens the standard picker. */ });
+    return () => { mounted = false; };
+  }, [Hero]);
+  return Hero ? <Hero {...props} /> : (
+    <Pressable accessibilityRole="button" accessibilityLabel={`切换${props.name}的形象`} onPress={fallback}>
+      {props.renderCompanion(72)}
+    </Pressable>
+  );
+}
+
 export function ExperimentalAssistantHub({
   palette: p, assistantName, online, busy, busyLabel, coveredByCall = false,
-  renderCompanion, renderChatBody, renderComposer, renderKeyboardAvoiding, renderMarkdown, onOpenPicker, onError, onSendFollowUp,
+  renderCompanion, heroScroll, renderChatBody, renderComposer, renderKeyboardAvoiding, renderMarkdown, onOpenPicker, onError, onSendFollowUp,
 }: {
   palette: Palette;
   assistantName: string;
   online: boolean;
   busy: boolean;
   busyLabel: string | null;
-  renderCompanion: () => ReactNode;
+  renderCompanion: PhoneHeroProps["renderCompanion"];
+  heroScroll?: PhoneHeroProps["scroll"];
   coveredByCall?: boolean;
   renderChatBody: () => ReactNode;
   renderComposer: () => ReactNode;
@@ -404,6 +426,7 @@ export function ExperimentalAssistantHub({
   }), [actionSummary.firstPendingSummary, busy, busyLabel, liveSummary.firstBlockedTitle, liveSummary.workingCount, online]);
 
 
+  const workspace = `工作空间 · ${liveSummary.onlineHostsCount} 台电脑在线 · ${liveSummary.workingCount} 个运行中`;
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
   const roomBoundary = useMemo(
@@ -436,81 +459,67 @@ export function ExperimentalAssistantHub({
 
   return (
     <View testID="experimental-assistant-hub" {...underlay} style={[{ flex: 1, backgroundColor: p.page }, visibility]}>
-      <View style={[styles.headerWrap, { paddingTop: insets.top + 4, paddingLeft: padLeft, paddingRight: padRight, backgroundColor: p.page }]}>
+      <View style={{ paddingTop: insets.top + space.xs, paddingHorizontal: Math.max(padLeft, padRight), paddingBottom: space.xs }}>
         <View style={styles.headerRow}>
           <View style={styles.headerSide}>
             <Pressable
-              testID="experimental-team-btn"
-              accessibilityRole="button"
-              accessibilityLabel="团队与对话"
-              hitSlop={4}
+              testID="experimental-team-btn" accessibilityRole="button" accessibilityLabel="团队与对话"
               onPress={() => setTeamSheetOpen(true)}
-              style={({ pressed }) => [styles.slotBtn, { backgroundColor: pressed ? p.surface3 : p.surface, borderColor: activeRoom ? p.primary : p.divider }]}
+              style={({ pressed }) => [styles.slotBtn, pressed && { backgroundColor: p.surface3 }]}
             >
-              <MaterialCommunityIcons name={activeRoom ? "account-group" : "account-group-outline"} size={19} color={activeRoom ? p.accentText : p.ink} />
+              <MaterialCommunityIcons name={activeRoom ? "account-group" : "account-group-outline"} size={21} color={activeRoom ? p.accentText : p.ink} />
             </Pressable>
-          </View>
-
-          {/* Single unified centered axis: left 44pt avatar -> persona picker, right 44pt title/status -> workspace (zero stacked micro-targets) */}
-          <View style={styles.centerCluster}>
             <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`${activeRoom ? activeRoom.name : assistantName}，点按切换形象或房间`}
-              onPress={activeRoom ? () => setTeamSheetOpen(true) : onOpenPicker}
-              style={({ pressed }) => [styles.avatarHitBox, { opacity: pressed ? 0.72 : 1 }]}
-            >
-              {renderCompanion()}
-            </Pressable>
-
-            <Pressable
-              testID="experimental-workspace-pill"
-              accessibilityRole="button"
-              accessibilityLabel={`工作空间：${liveSummary.onlineHostsCount} 台电脑在线，${liveSummary.workingCount} 个运行中，${statusLine}`}
+              testID="experimental-workspace-pill" accessibilityRole="button" accessibilityLabel={workspace}
               onPress={() => setWorkspaceOpen(true)}
-              style={({ pressed }) => [styles.titleHitBox, { opacity: pressed ? 0.68 : 1 }]}
+              style={({ pressed }) => [styles.slotBtn, pressed && { backgroundColor: p.surface3 }]}
             >
-              <View style={styles.titleLine}>
-                <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.bodyBold, fontSize: 16, lineHeight: 20, color: p.ink }}>
-                  {activeRoom ? activeRoom.name : assistantName}
-                </Text>
-                <MaterialCommunityIcons name="chevron-down" size={14} color={p.faint} />
-              </View>
-              {activeRoom || needsYouCount > 0 ? (
-                <View style={styles.statusSubLine}>
-                  <View style={{ width: 5.5, height: 5.5, borderRadius: 3, backgroundColor: needsYouCount > 0 ? p.primary : p.accentText }} />
-                  <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.body, fontSize: 11.5, lineHeight: 15, color: needsYouCount > 0 ? p.accentText : p.muted }}>
-                    {activeRoom
-                      ? `${activeRoom.memberBotIds.length} 位助理 · ${REPLY_MODES.find((m) => m.value === activeRoom.replyMode)?.label ?? "主理人回复"}`
-                      : statusLine}
-                  </Text>
-                </View>
-              ) : null}
+              <MaterialCommunityIcons name="monitor" size={21} color={p.ink} />
+              {liveSummary.onlineHostsCount > 0 ? <View style={[styles.bellDot, { backgroundColor: p.mint, borderColor: p.page }]} /> : null}
             </Pressable>
           </View>
-
+          <View style={styles.centerCluster}>
+            {activeRoom ? (
+              <Pressable
+                accessibilityRole="button" accessibilityLabel={`${activeRoom.name}，切换房间`}
+                onPress={() => setTeamSheetOpen(true)}
+                style={({ pressed }) => [styles.roomTitle, pressed && { opacity: .68 }]}
+              >
+                <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink }}>{activeRoom.name}</Text>
+                <Text numberOfLines={1} style={{ fontSize: 11, color: p.muted }}>
+                  {activeRoom.memberBotIds.length} 位助理 · {REPLY_MODES.find(m => m.value === activeRoom.replyMode)?.label ?? "主理人回复"}
+                </Text>
+              </Pressable>
+            ) : (
+              <HeaderPortrait
+                name={assistantName} status={statusLine} workspace={workspace} fallback={onOpenPicker}
+                scroll={heroScroll} renderCompanion={renderCompanion} compact={keyboardOpen}
+                active={focused && !coveredByCall && !teamSheetOpen && !needsSheetOpen && !workspaceOpen}
+              />
+            )}
+          </View>
           <View style={styles.headerSide}>
             <Pressable
-              testID="experimental-needs-bell-btn"
-              accessibilityRole="button"
-              accessibilityLabel={`需要你，${needsYouCount} 项待处理`}
-              hitSlop={4}
+              testID="experimental-needs-bell-btn" accessibilityRole="button"
+              accessibilityLabel={`需要你，${needsYouCount} 项待处理，${statusLine}`}
               onPress={() => setNeedsSheetOpen(true)}
-              style={({ pressed }) => [styles.slotBtn, { backgroundColor: pressed ? p.surface3 : p.surface, borderColor: needsYouCount > 0 ? p.accentBorder : p.divider }]}
+              style={({ pressed }) => [styles.slotBtn, pressed && { backgroundColor: p.surface3 }]}
             >
-              <MaterialCommunityIcons name="bell-outline" size={19} color={needsYouCount > 0 ? p.accentText : p.ink} />
-              {needsYouCount > 0 ? <View testID="experimental-needs-bell-dot" style={[styles.bellDot, { backgroundColor: p.primary, borderColor: p.surface }]} /> : null}
+              <MaterialCommunityIcons name="bell-outline" size={21} color={p.ink} />
+              {needsYouCount > 0 ? <View testID="experimental-needs-bell-dot" style={[styles.bellDot, { backgroundColor: p.primary, borderColor: p.page }]} /> : null}
             </Pressable>
             <Pressable
-              testID="experimental-assistant-settings"
-              accessibilityRole="button"
-              accessibilityLabel="设置"
+              testID="experimental-assistant-settings" accessibilityRole="button" accessibilityLabel="设置"
               onPress={() => router.navigate("/(tabs)/settings")}
-              style={({ pressed }) => [styles.slotBtn, { backgroundColor: pressed ? p.surface3 : p.surface, borderColor: p.divider }]}
+              style={({ pressed }) => [styles.slotBtn, pressed && { backgroundColor: p.surface3 }]}
             >
-              <MaterialCommunityIcons name="cog-outline" size={20} color={p.ink} />
+              <MaterialCommunityIcons name="cog-outline" size={21} color={p.ink} />
             </Pressable>
           </View>
         </View>
+        {!activeRoom && !keyboardOpen && (actionSummary.firstPendingSummary || liveSummary.firstBlockedTitle) ? (
+          <Text numberOfLines={1} style={{ fontSize: 11, textAlign: "center", color: p.muted, marginTop: space.xs }}>{statusLine}</Text>
+        ) : null}
       </View>
 
       {activeRoom ? (
@@ -582,15 +591,11 @@ export function ExperimentalAssistantHub({
 const styles = StyleSheet.create({
   fallbackSheet: { position: "absolute", left: 0, right: 0, bottom: 0, top: 0, justifyContent: "flex-end", zIndex: 40 },
   fallbackSheetCard: { maxHeight: "76%", borderTopLeftRadius: radius.xl, borderTopRightRadius: radius.xl, padding: space.lg },
-  headerWrap: { paddingBottom: 6 },
-  headerRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", minHeight: 48, gap: 6 },
-  headerSide: { width: 86, flexDirection: "row", alignItems: "center", gap: 6 },
-  slotBtn: { width: 40, height: 40, borderRadius: 20, alignItems: "center", justifyContent: "center", borderWidth: StyleSheet.hairlineWidth, flexShrink: 0 },
-  centerCluster: { flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", justifyContent: "center" },
-  avatarHitBox: { width: 44, height: 44, alignItems: "center", justifyContent: "center", flexShrink: 0 },
-  titleHitBox: { minHeight: 44, maxWidth: "82%", justifyContent: "center", paddingHorizontal: 4, flexShrink: 1, minWidth: 0 },
-  titleLine: { flexDirection: "row", alignItems: "center", gap: 3, maxWidth: "100%" },
-  statusSubLine: { flexDirection: "row", alignItems: "center", gap: 4, maxWidth: "100%", marginTop: 1 },
+  headerRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", minHeight: 48 },
+  headerSide: { width: 88, flexDirection: "row", alignItems: "center" },
+  slotBtn: { width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center" },
+  centerCluster: { flex: 1, minWidth: 0, alignItems: "center", justifyContent: "center" },
+  roomTitle: { minHeight: 44, maxWidth: "100%", alignItems: "center", justifyContent: "center", paddingHorizontal: 4 },
   bellDot: { position: "absolute", right: 7, top: 7, width: 8.5, height: 8.5, borderRadius: 4.5, borderWidth: 1.5 },
   roomBanner: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingVertical: 6, borderBottomWidth: StyleSheet.hairlineWidth },
   roomUserBubble: { alignSelf: "flex-end", maxWidth: "78%", borderRadius: 20, borderBottomRightRadius: 6, paddingHorizontal: 14, paddingVertical: 9 },

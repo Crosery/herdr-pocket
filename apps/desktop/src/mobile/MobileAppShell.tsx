@@ -1,3 +1,4 @@
+import { PHONE_PAPER_CSS } from "../../../mobile/src/lib/phoneAppearance";
 import { PeerNavigator } from "../components/PeerMessageRow";
 import { Suspense, lazy, useEffect, useRef, useState, type ReactNode } from "react";
 import { Bot, ChevronLeft, ChevronRight, Laptop, MessageSquare, PhoneCall, Settings } from "lucide-react";
@@ -125,6 +126,7 @@ export function MobileAppShell({
       className={`mp-shell${mobileUiV3 ? " is-v3" : ""}${hasTopBanner ? " has-top-banner" : ""}${hideTabs ? " no-tabs" : ""}`}
       style={{ fontSize }}
     >
+      {mobileUiV3 ? <style>{PHONE_PAPER_CSS}</style> : null}
       {hasTopBanner ? (
         <div className="mp-top-banners">
           {banner}
