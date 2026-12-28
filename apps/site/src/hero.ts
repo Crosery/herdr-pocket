@@ -9,7 +9,6 @@ export function initHero(): void {
   const stage = $("#stage");
   const canvasHost = $("#hero-canvas");
 
-  // Crossfade architectural fallback out once hero3d.ts mounts canvas.is-ready.
   if (canvasHost) {
     const syncWebGL = () => {
       const ready = Boolean(canvasHost.querySelector("canvas.is-ready"));
@@ -33,9 +32,6 @@ function watchMediaQuery(query: string, onChange: () => void): void {
 }
 
 function initAtmosphere(): void {
-  // Inherited custom properties on <html> invalidate the entire workbench.
-  // Move only the three layers that follow the pointer. CSS interpolates their
-  // transforms, and the 3D field and floating illustration own idle motion.
   const sky = $(".atmo-manga-sky");
   const beams = $(".atmo-beams");
   const grid = $(".atmo-grid");
@@ -134,9 +130,7 @@ function initAtmosphere(): void {
   watchMediaQuery("(hover: hover) and (pointer: fine)", syncAtmosphereState);
 }
 
-// A hidden lazy panel otherwise starts its first Retina decode on the exact
-// frame that makes it visible. Warm only the three automatic chapters, after
-// the initial page load. Failed decodes leave the normal image fallback intact.
+// Warm lazy desktop chapter captures after initial page load so scroll transitions do not decode synchronously.
 async function prepareChapterImages(root: HTMLElement) {
   if (slowNetwork() || isNarrow() || reducedMotion()) return;
   for (const image of root.querySelectorAll<HTMLImageElement>('.wb-scene-img[loading="lazy"]')) {
@@ -145,7 +139,7 @@ async function prepareChapterImages(root: HTMLElement) {
     try {
       await image.decode();
     } catch {
-      // A missing or unsupported image must not block subsequent panels.
+      // Leave fallback image handling intact if any still fails.
     }
   }
 }
@@ -156,13 +150,39 @@ function initLiveWorkbench(): void {
 
   const tabs = $$<HTMLButtonElement>("[data-live-tab]", root);
   const panels = $$<HTMLElement>("[data-live-panel]", root);
+  const notes = $$<HTMLElement>("[data-bench-note]", root);
   const scrollyEl = $("#wb-scrolly", root);
   const shellEl = $("#wb-shell", root);
-  if (scrollyEl) afterLoad(() => void prepareChapterImages(root));
+  const primaryCapture = root.querySelector<HTMLImageElement>("[data-capture]");
+
+  const ensurePrimaryCapture = () => {
+    if (primaryCapture && primaryCapture.dataset.capture && !primaryCapture.getAttribute("src")) {
+      primaryCapture.src = primaryCapture.dataset.capture;
+    }
+  };
+
+  if (scrollyEl) {
+    afterLoad(() => {
+      const io = new IntersectionObserver(
+        ([entry]) => {
+          if (entry.isIntersecting) {
+            io.disconnect();
+            ensurePrimaryCapture();
+            void prepareChapterImages(root);
+          }
+        },
+        { rootMargin: `0px 0px ${Math.round(window.innerHeight / 2)}px 0px` },
+      );
+      io.observe(root);
+    });
+  }
+
   const modeOrder: LiveMode[] = ["workbench", "xiaoyang", "browser", "hardware"];
   let activeMode: LiveMode = "workbench";
 
   const setMode = (next: LiveMode) => {
+    if (next === "workbench" && root.getBoundingClientRect().top <= window.innerHeight) ensurePrimaryCapture();
+    for (const note of notes) note.hidden = note.dataset.benchNote !== next;
     activeMode = next;
     const idx = Math.max(0, modeOrder.indexOf(next));
     document.documentElement.dataset.scrollyAct = String(idx);
@@ -171,25 +191,61 @@ function initLiveWorkbench(): void {
       const on = btn.dataset.liveTab === next;
       btn.classList.toggle("is-on", on);
       btn.setAttribute("aria-selected", String(on));
+      btn.tabIndex = on ? 0 : -1;
       if (manualMode) btn.style.setProperty("--chap-p", on ? "1" : "0");
+      else if (window.innerHeight <= 545) btn.style.setProperty("--chap-p", on ? "1" : "0");
     });
     panels.forEach((p) => {
       p.classList.toggle("is-hidden", p.dataset.livePanel !== next);
     });
   };
 
-  tabs.forEach((btn) => {
+  const desktopMq = matchMedia("(min-width: 901px)");
+  const syncOrientation = () => {
+    tabs[0]?.parentElement?.setAttribute("aria-orientation", desktopMq.matches ? "vertical" : "horizontal");
+  };
+  syncOrientation();
+  desktopMq.addEventListener("change", syncOrientation);
+
+  tabs.forEach((btn, idx) => {
+    const mode = btn.dataset.liveTab as LiveMode;
+    const panel = panels.find((p) => p.dataset.livePanel === mode);
+    if (panel) {
+      btn.id = `tab-${mode}`;
+      panel.id = `panel-${mode}`;
+      btn.setAttribute("aria-controls", panel.id);
+      panel.setAttribute("role", "tabpanel");
+      panel.setAttribute("aria-labelledby", btn.id);
+    }
+
+    btn.addEventListener("keydown", (e) => {
+      const nextIndex =
+        e.key === "Home"
+          ? 0
+          : e.key === "End"
+            ? tabs.length - 1
+            : e.key === "ArrowRight" || e.key === "ArrowDown"
+              ? (idx + 1) % tabs.length
+              : e.key === "ArrowLeft" || e.key === "ArrowUp"
+                ? (idx - 1 + tabs.length) % tabs.length
+                : -1;
+      if (nextIndex < 0) return;
+      e.preventDefault();
+      tabs[nextIndex].focus({ preventScroll: true });
+      tabs[nextIndex].click();
+    });
+
     btn.addEventListener("click", () => {
       const next = btn.dataset.liveTab as LiveMode;
       if (!next) return;
+      ensurePrimaryCapture();
       setMode(next);
-      if (scrollyEl && window.innerWidth > 900 && !reducedMotion()) {
+      if (scrollyEl && window.innerWidth > 900 && window.innerHeight > 545 && !reducedMotion()) {
         const trackSpan = scrollyEl.offsetHeight - window.innerHeight;
         if (trackSpan > 220) {
-          const anchors = [0.06, 0.34, 0.60, 0.88];
-          const idx = Math.max(0, modeOrder.indexOf(next));
+          const actIdx = Math.max(0, modeOrder.indexOf(next));
           const top = scrollyEl.getBoundingClientRect().top + window.scrollY;
-          window.scrollTo({ top: top + trackSpan * anchors[idx], behavior: "smooth" });
+          window.scrollTo({ top: top + trackSpan * ((actIdx + 0.5) / modeOrder.length), behavior: "instant" });
         }
       }
     });
@@ -206,24 +262,24 @@ function initLiveWorkbench(): void {
 
   const promptAnswers = (): Record<string, { q: string; a: string }> => ({
     waiting: {
-      q: t("谁在等我？", "Who is waiting on me?"),
+      q: t("谁在等我？", "Who needs me?"),
       a: t(
-        "Linux 工作站上的 Codex 跑完压测了，停在推送确认前；MacBook 上的 Claude Code 测试全绿，不需要你管。",
-        "Codex on Linux Workstation finished benchmarks and is waiting to push; Claude Code on MacBook passed 28/28 tests.",
+        "工作室那台电脑在等你定深色模式的字色。",
+        "The studio session needs a text color for dark mode.",
       ),
     },
     cost: {
-      q: t("今天花了多少？", "What did today cost?"),
+      q: t("首页改好了吗？", "Homepage status?"),
       a: t(
-        "今日累计 $3.40：checkout-api $1.90（Claude Code）、direct-stream $0.95（Codex）、site-command $0.55（Gemini CLI）。",
-        "Today's total is $3.40: checkout-api $1.90 (Claude Code), direct-stream $0.95 (Codex), site-command $0.55 (Gemini CLI).",
+        "标题换好了，两种窄屏尺寸都已检查。改动还在本地。",
+        "The headline is in. Both narrow layouts passed. Changes are local.",
       ),
     },
     watch: {
-      q: t("帮我盯紧发布流水线", "Watch the release pipeline"),
+      q: t("先别发布", "Hold the release"),
       a: t(
-        "好，已挂载定时巡检与状态监听。CI 7/7 通过或出现任何红灯，我第一时间发通知叫你。",
-        "On it — watching the CI matrix and release artifacts. I will notify you immediately if anything blocks.",
+        "好，先保留在工作电脑上，等你确认再发布。",
+        "The preview stays on your work computer until you approve it.",
       ),
     },
   });
@@ -236,7 +292,11 @@ function initLiveWorkbench(): void {
       xyReply.textContent = entry.a;
       xyReply.classList.toggle("is-hidden", isThinking);
     }
-    for (const btn of xyPromptBtns) btn.classList.toggle("is-on", btn.dataset.livePrompt === activePromptKey);
+    for (const btn of xyPromptBtns) {
+      const active = btn.dataset.livePrompt === activePromptKey;
+      btn.classList.toggle("is-on", active);
+      btn.setAttribute("aria-pressed", String(active));
+    }
   };
 
   const askPrompt = (key: string) => {
@@ -244,23 +304,24 @@ function initLiveWorkbench(): void {
     clearTimeout(thinkTimer);
     isThinking = true;
     renderActivePrompt();
-    const delay = reducedMotion() ? 60 : 520;
+    const delay = reducedMotion() ? 0 : 260;
     thinkTimer = window.setTimeout(() => {
       isThinking = false;
       renderActivePrompt();
     }, delay);
   };
+
   xyPromptBtns.forEach((b) => {
     b.addEventListener("click", () => {
       if (b.dataset.livePrompt) askPrompt(b.dataset.livePrompt);
     });
   });
 
-  // ---- Scroll-Choreographed Zero-Click Story Engine (desktop >= 901px, reduced-motion safe)
+  // ---- Scroll-Choreographed 4-Chapter Story Engine
   let scrollyRaf = 0;
   const syncScrolly = () => {
     scrollyRaf = 0;
-    if (!scrollyEl || reducedMotion() || window.innerWidth <= 900) {
+    if (!scrollyEl || reducedMotion() || window.innerWidth <= 900 || window.innerHeight <= 545) {
       if (shellEl) shellEl.style.transform = "";
       tabs.forEach((tab) => tab.style.setProperty("--chap-p", tab.classList.contains("is-on") ? "1" : "0"));
       return;
@@ -269,24 +330,27 @@ function initLiveWorkbench(): void {
     const span = rect.height - window.innerHeight;
     if (span <= 160) return;
 
-    // Gentle 3D entrance settle right before sticky pin locks into viewport.
     if (shellEl) {
       if (rect.top > 0 && rect.top < window.innerHeight * 0.72) {
         const approach = Math.max(0, Math.min(1, rect.top / (window.innerHeight * 0.72)));
-        shellEl.style.transform = `perspective(1400px) rotateX(${(approach * 4.2).toFixed(2)}deg) scale(${(1 - approach * 0.025).toFixed(4)})`;
+        shellEl.style.transform = `perspective(1400px) rotateX(${(approach * 4.2).toFixed(2)}deg) scale(${(
+          1 -
+          approach * 0.025
+        ).toFixed(4)})`;
       } else {
         shellEl.style.transform = "";
       }
     }
 
     if (rect.top > 120) {
+      if (activeMode !== modeOrder[0]) setMode(modeOrder[0]);
       tabs.forEach((tab, i) => tab.style.setProperty("--chap-p", i === 0 ? "0.2" : "0"));
       return;
     }
 
     const p = Math.max(0, Math.min(1, -rect.top / span));
-    const actIdx = Math.min(3, Math.floor(p * 4));
-    const local = Math.max(0.08, Math.min(1, p * 4 - actIdx));
+    const actIdx = Math.min(modeOrder.length - 1, Math.floor(p * modeOrder.length));
+    const local = Math.max(0.08, Math.min(1, p * modeOrder.length - actIdx));
 
     const targetMode = modeOrder[actIdx];
     if (activeMode !== targetMode) setMode(targetMode);

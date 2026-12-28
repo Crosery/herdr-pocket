@@ -1,15 +1,19 @@
 # Atmamis website
 
-The project's showcase site and flagship intro film. A static Vite + TypeScript page
-(three.js hero, GSAP scroll scenes, Lenis smooth scrolling) and a Remotion
-film in `video/`. Both are standalone installs, kept out of the root pnpm
-workspace so the server install stays light.
+The project's official editorial landing page and product film. A static Vite + TypeScript site built on a warm manga-paper light canvas (`apps/site/src/`), alongside the Remotion film project in `video/`. Both are standalone installs, kept out of the root pnpm workspace so the server install stays light.
 
-Chinese is the source language (in `index.html`); English lives in
-`src/i18n.ts`. Repository slug and every shell command shown on the page come
-from one constant: `src/config.ts`. The install commands are templates: the
-"your server address" field in the deploy section fills `{host}` and `{url}`
-(remembered in the browser), and until then they show a placeholder.
+Chinese is the source language (in `index.html`); English lives in `src/i18n.ts`. Repository slug, release URLs, and every shell command shown on the page come from one constant: `src/config.ts`. The install commands are templates: the "your relay address" field in the self-hosting section fills `{host}` and `{url}` (remembered in the browser), and until then they show a placeholder.
+
+## Structure
+
+- `index.html`: Chinese source markup and semantic sections (`Hero` + live headline handoff, `01 / Mobile`, `02 / Workbench`, `03 / Self-hosting`, `04 / Downloads`, fullscreen `<dialog>` capture reader, and HLS cinema video modal).
+- `src/config.ts`: single source of truth for `Atmamis` metadata, release URLs, and self-hosting commands (`atma pair` with `hrp pair` / `herdr-pocket pair` compatibility).
+- `src/i18n.ts`: lossless ZH/EN text & accessible-label localization.
+- `src/handoff.ts`: interactive Hero live headline preview card.
+- `src/mobilePreview.ts`: interactive mobile screen & light/dark preview + touch swipe + fullscreen `<dialog>` screenshot reader.
+- `src/hero.ts`: atmospheric paper-sky parallax + sticky 2-column workbench scrollytelling + Xiaoyang quick-ask dock.
+- `src/sections.ts`: 39-tool grid with expandable toggle, 3-step self-hosting deck, platform download shelf with GitHub latest release check, HLS video modal, and mobile chapter drawer.
+- `src/styles/`: modular CSS (`tokens.css`, `base.css`, `hero.css`, `sections.css`, `deploy-downloads.css`, `modals.css`).
 
 ## Develop
 
@@ -27,27 +31,19 @@ pnpm build        # -> dist/
 pnpm preview      # serve dist/ on http://127.0.0.1:5181
 ```
 
-The build uses a relative base (`./`), so the same `dist/` works at a domain
-root and under a sub-path. Set `SITE_BASE=/some/path/` to pin an absolute base.
+The build uses a relative base (`./`), so the same `dist/` works at a domain root and under a sub-path. Set `SITE_BASE=/some/path/` to pin an absolute base.
 
-Link previews (Open Graph, X/Twitter cards) need an absolute image URL. Set
-`SITE_URL` to the address the site is served from, e.g.
-`SITE_URL=https://pocket.example.com/ pnpm build`; the build then rewrites
-`og:image` to an absolute URL and adds a canonical link. Without it the
-relative `og.jpg` is kept, which most link-preview crawlers ignore.
+Link previews (Open Graph, X/Twitter cards) need an absolute image URL. Set `SITE_URL` to the address the site is served from, e.g. `SITE_URL=https://pocket.example.com/ pnpm build`; the build then rewrites `og:image` to an absolute URL and adds a canonical link.
 
 ## Deploy
 
-Cloudflare Pages: create a Pages project from the repository with root
-directory `apps/site`, build command `pnpm install && pnpm build`, output
-directory `dist`. Or upload a local build:
+Cloudflare Pages: create a Pages project from the repository with root directory `apps/site`, build command `pnpm install && pnpm build`, output directory `dist`. Or upload a local build:
 
 ```sh
 pnpm build && npx wrangler pages deploy dist --project-name herdr-pocket
 ```
 
-GitHub Pages: publish `apps/site/dist` with the official Pages actions, for
-example in a workflow job:
+GitHub Pages: publish `apps/site/dist` with the official Pages actions:
 
 ```yaml
 - uses: pnpm/action-setup@v4
@@ -58,54 +54,16 @@ example in a workflow job:
 - uses: actions/deploy-pages@v4
 ```
 
-## Assets
+## Assets & Fonts
 
-`public/assets` holds compressed copies of the app's mascot, call faces, vendor
-avatars and logo. Regenerate them (needs python3 with numpy and Pillow, ffmpeg,
-cwebp, img2webp, magick):
-
-```sh
-pnpm assets
-```
-
-The animated hero mascot (`mascot/idle.webp`, `tap.webp`, `idle-poster.webp`)
-is keyed from green-screen source clips that are not in the repository; without
-them the script keeps the committed files and regenerates everything else.
-
-Fonts in `src/fonts` are subsets of Nunito, ZCOOL KuaiLe and Maple Mono (SIL
-OFL 1.1, licenses alongside). After changing page or film text, re-subset so
-new Chinese characters are included (reads the fonts from `apps/mobile`'s
-installed packages):
-
-```sh
-pnpm fonts
-```
+- `public/assets/` holds static WebP brand badges, illustrations, 39 vendor stickers, mobile captures, and desktop workbench captures.
+- `public/favicon.png` and `public/apple-touch-icon.png` remain byte-identical to `apps/desktop/public/assets/brand/`.
+- `src/fonts/` ships Maple Mono WOFF2 subsets (SIL OFL 1.1).
 
 ## Intro film
 
-```sh
-cd video
-pnpm install
-pnpm assets       # copies ../public/assets and ../src/fonts into video/public
-pnpm studio       # live preview in the browser
-pnpm render       # -> ../public/video/hls/, intro-poster.webp, ../public/og.jpg
-```
-
-Rendering uses Remotion's Chrome Headless Shell, downloaded on the first run.
-A full Google Chrome sometimes captures a frame before it has finished drawing it,
-and those frames flash in the film; `scripts/check-frames.mjs` stops the render
-if one gets through. `REMOTION_BROWSER` picks another browser anyway, and
-`CONCURRENCY` sets parallel tabs (default 4). The film reuses the site's
-`src/styles/phone.css`, so phone screens look the same in both.
-
-The film is published as HLS: `video/hls/master.m3u8` lists a 720p and a 1080p
-stream in 4-second segments. The page plays it muted and looping while it is on
-screen, with Safari's own HLS player or with hls.js (loaded only where needed).
+The film is published as HLS under `public/video/hls/master.m3u8` with poster `public/video/intro-poster.webp` and plays in the page's video modal via native Safari HLS or `hls.js/light`.
 
 ## License
 
-AGPL-3.0-only, like the rest of the repository. Under the section 7
-additional permission in the root README, the site may use GSAP and the film
-may use Remotion under their own terms; they do not fall under the AGPL.
-Remotion requires a paid company license for larger teams, so check its
-license before rendering for an organisation.
+AGPL-3.0-only, like the rest of the repository. Under the section 7 additional permission in the root README, the site may use GSAP and the film may use Remotion under their own terms; they do not fall under the AGPL.

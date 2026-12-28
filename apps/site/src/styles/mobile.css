@@ -1,0 +1,332 @@
+/* ==================== 01 / Mobile Preview ==================== */
+.pocket-preview {
+  --photo-ink: #28202d;
+  --photo-copy: #5b505d;
+  --photo-key: #9c2650;
+  --photo-line: #30222e24;
+  --photo-well: #55233b0d;
+  --photo-paper: #fff;
+  background: #f8eff0;
+  color: var(--photo-ink);
+  border-block: 1px solid #48243710;
+}
+
+.pocket-preview[data-picture$="dark"] {
+  --photo-ink: #fff9fc;
+  --photo-copy: #d3cbd6;
+  --photo-key: #ffb6cf;
+  --photo-line: #fff4ff32;
+  --photo-well: #ffffff0d;
+  --photo-paper: #403947;
+  background: #241f2a;
+}
+
+.preview-grid {
+  display: grid;
+  align-items: center;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  column-gap: clamp(40px, 7vw, 130px);
+  gap: 4.5%;
+  min-height: min(100svh, 990px);
+  padding-block: clamp(46px, 6svh, 100px);
+}
+
+.preview-info {
+  min-width: 0;
+  grid-column: 2;
+  grid-row: 1;
+  max-width: 476px;
+}
+
+.preview-info .eyebrow,
+.preview-image figcaption {
+  color: var(--photo-copy);
+}
+
+.preview-info .eyebrow::before {
+  background: currentColor;
+}
+
+.preview-info h2 {
+  margin: 20px 0 30px;
+  font-size: clamp(34px, 3.9vw, 61px);
+  line-height: 1.18;
+  color: var(--photo-ink);
+  text-wrap: balance;
+  letter-spacing: -0.045em;
+  font-weight: 680;
+}
+
+.preview-image {
+  text-align: center;
+  grid-row: 1;
+  grid-column: 1;
+  margin: 0;
+  display: grid;
+  justify-items: center;
+  align-content: center;
+}
+
+.preview-screen {
+  width: min(331px, 35.5svh, 35vw);
+  margin-inline: auto;
+  display: grid;
+  align-items: center;
+  background: #201d24;
+  border-radius: 11% / 5%;
+  padding: 6px;
+  box-shadow:
+    0 0 0 1px #68616a,
+    0 17px 38px -16px #32182964,
+    0 32px 58px -31px #1d13275c;
+}
+
+.preview-screen:has(img[hidden]) {
+  aspect-ratio: 9 / 20;
+}
+
+.preview-screen img {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 9 / 20;
+  border-radius: 9.5% / 4.4%;
+}
+
+#phone-image {
+  touch-action: pan-y pinch-zoom;
+  user-select: none;
+  cursor: zoom-in;
+}
+
+.preview-image figcaption {
+  margin-top: 24px;
+  font-size: 12px;
+  letter-spacing: 0.015em;
+}
+
+.preview-choices button,
+.preview-theme button,
+#phone-reload {
+  appearance: none;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.preview-choices button {
+  position: relative;
+  display: grid;
+  gap: 6px;
+  text-align: left;
+  line-height: 1.5;
+  width: 100%;
+  padding: 17px 0;
+  border-top: 1px solid var(--photo-line);
+  color: var(--photo-copy);
+}
+
+.preview-choices button b {
+  font-size: clamp(17px, 1.5vw, 22px);
+  font-weight: 630;
+}
+
+.preview-choices button span {
+  font-size: 15px;
+  text-wrap: pretty;
+  color: var(--photo-copy);
+}
+
+.preview-choices button[aria-pressed="true"] {
+  border-top-color: var(--photo-key);
+  color: var(--photo-ink);
+}
+
+.preview-choices button[aria-pressed="true"] b {
+  color: var(--photo-key);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .preview-choices button[aria-pressed="false"]:hover b {
+    color: var(--photo-ink);
+  }
+}
+
+.preview-tools {
+  margin-top: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.preview-theme {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  position: relative;
+  isolation: isolate;
+  flex: none;
+  background: var(--photo-well);
+  padding: 3px;
+  border-radius: 14px;
+}
+
+.preview-theme button {
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  min-height: 44px;
+  min-width: 44px;
+  padding-inline: 16px;
+  gap: 6px;
+  font-size: 14px;
+  border-radius: 11px;
+  font-weight: 550;
+  color: var(--photo-copy);
+}
+
+.preview-theme button[aria-pressed="true"] {
+  color: var(--photo-ink);
+}
+
+.preview-theme::before {
+  content: "";
+  position: absolute;
+  inset: 3px auto 3px 3px;
+  width: calc(50% - 3px);
+  z-index: -1;
+  background: var(--photo-paper);
+  border-radius: 11px;
+  box-shadow: 0 1px 4px #0001;
+}
+
+.preview-theme:has([data-appearance="dark"][aria-pressed="true"])::before {
+  transform: translate(100%);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .pocket-preview[data-moving] .preview-theme::before {
+    transition: transform 0.18s cubic-bezier(0.22, 0.75, 0.2, 1);
+  }
+
+  .pocket-preview[data-moving] .preview-choices button {
+    transition: border-color 0.15s ease;
+  }
+}
+
+.preview-theme button:hover {
+  color: var(--photo-ink);
+}
+
+.preview-tools .enlarge {
+  color: var(--photo-copy);
+}
+
+.pocket-preview .enlarge:enabled:hover {
+  color: var(--photo-key);
+  background: var(--photo-well);
+}
+
+.pocket-preview :focus-visible {
+  outline-color: var(--photo-key);
+}
+
+#phone-reload {
+  color: #fff;
+}
+
+@media (max-width: 780px) {
+  .preview-grid {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    padding-block: 30px;
+    gap: 18px;
+  }
+
+  .preview-info {
+    width: 100%;
+    max-width: none;
+  }
+
+  .preview-info h2 {
+    font-size: clamp(24px, 7.1vw, 36px);
+    font-weight: 660;
+    margin: 10px 0 18px;
+  }
+
+  .preview-info h2:lang(zh) br,
+  .preview-info h2:lang(en) br {
+    display: none;
+  }
+
+  .preview-choices {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px;
+  }
+
+  .preview-choices button {
+    align-content: start;
+    gap: 5px;
+    padding: 13px 0;
+  }
+
+  .preview-choices button b {
+    font-size: 15px;
+  }
+
+  .preview-choices button span {
+    font-size: 13px;
+    line-height: 1.52;
+  }
+
+  .preview-choices button span:lang(en) {
+    font-size: 14px;
+  }
+
+  .preview-tools {
+    margin-top: 2px;
+  }
+
+  .preview-theme {
+    margin: 0;
+    justify-content: center;
+  }
+
+  .preview-theme button {
+    min-width: 54px;
+    padding-inline: 12px;
+  }
+
+  .preview-screen {
+    padding: 4px;
+    width: clamp(176px, min(62vw, 100svh * 0.27), 284px);
+  }
+
+  .preview-image figcaption {
+    margin-top: 15px;
+  }
+}
+
+@media (max-width: 370px) {
+  .preview-choices button span {
+    font-size: 13px;
+  }
+
+  .preview-theme button {
+    padding-inline: 9px;
+    font-size: 13px;
+  }
+
+  .preview-tools {
+    gap: 6px;
+  }
+
+  .preview-tools .enlarge {
+    font-size: 13px;
+    padding-inline: 8px;
+  }
+}
