@@ -236,7 +236,7 @@
     "apps/relay/src/assistant/wecomBridge.ts": 1056,
     "apps/relay/src/portalStream.ts": 1215,
     "apps/relay/src/releases.ts": 1052,
-    "apps/relay/src/server.ts": 7377,
+    "apps/relay/src/server.ts": 7376,
     "apps/relay/src/teaStore.ts": 3539,
     "apps/site/video/src/scenes.tsx": 1084,
     "packages/protocol/src/acpCatalog.ts": 993,
