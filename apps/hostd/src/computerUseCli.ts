@@ -36,6 +36,7 @@ import {
   usedStandaloneComputerUseEngine,
 } from "./computerUsePlugin.ts";
 import { OPENCU_UPSTREAM, OPENCU_CURRENT_UPSTREAM, discoverOpenCuRuntime } from "./computerUseRuntime.ts";
+import { formatOpenCuStatusSummaryExtras } from "./openCuStatus.ts";
 import { resolveTargetOpenCuInstallVersion } from "./openCuUpdater.ts";
 import { loadConfig } from "./config.ts";
 
@@ -774,7 +775,8 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
     }
 
     if (sub === "status" || sub === "sessions") {
-      const status = await getComputerUseStatus({ includeDevices: values.devices, forceRefresh: values.force });
+      const status = await getComputerUseStatus({ includeDevices: values.devices, forceRefresh: Boolean(values.force || !hasLiveComputerUseBridge()) });
+      const statusExtras = formatOpenCuStatusSummaryExtras(status);
       const engineTag = status.runtimeMode === "pure-swift" ? " · 原生 Swift 引擎" : "";
       const autoTag = status.autoUpdateEnabled !== false && status.source !== "system" ? " · 自动跟随上游最新" : "";
       const updateTag = status.updateAvailable && status.latestVersion ? ` · 可更新至 v${status.latestVersion}` : "";
@@ -794,13 +796,10 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
         const lines = [
           st.section(sub === "sessions" ? "Computer Use 活跃会话" : "Computer Use 状态", "emerald", `${status.platform}/${status.arch}`),
           st.kvRow("插件开关", status.enabled ? `${st.dot("ok")} 已启用` : `${st.dot("off")} 未启用 ${st.dim("(hrp config set plugins.computerUse true)")}`),
-          st.kvRow(
-            "运行时",
-            status.installed
-              ? `${st.dot("ok")} v${status.version || OPENCU_CURRENT_UPSTREAM.version} (${status.source})${engineTag}${autoTag}${updateTag} · ${st.dim(status.installPath || "")}`
-              : `${st.dot("warn")} 未安装 ${st.dim(`(${cctx.prefix} install)`)}`,
-          ),
-          st.kvRow("能力", `桌面=${status.supported ? "支持" : "不支持"} · 后台不抢焦=${status.backgroundControlSupported ? "支持" : "否"} · 虚拟桌面=${status.agentDesktopSupported ? "支持" : "否"} · ADB=${status.androidAdbAvailable ? "可用" : "未检测到"}`),
+          st.kvRow("运行时", status.installed
+            ? `${st.dot("ok")} v${status.version || OPENCU_CURRENT_UPSTREAM.version} (${status.source})${engineTag}${autoTag}${updateTag} · ${st.dim(status.installPath || "")}`
+            : `${st.dot("warn")} 未安装 ${st.dim(`(${cctx.prefix} install)`)}`),
+          st.kvRow("能力", `桌面=${status.supported ? "支持" : "不支持"} · 后台不抢焦=${status.backgroundControlSupported ? "支持" : "否"} · 虚拟桌面=${status.agentDesktopSupported ? "支持" : "否"} · ADB=${status.androidAdbAvailable ? "可用" : "未检测到"}${statusExtras.length ? ` · ${statusExtras.join(" · ")}` : ""}`),
           st.kvRow("上游项目", `${status.upstream.name} v${status.upstream.version} (${status.upstream.license}) · ${st.cyan(status.upstream.repoUrl)}`),
         ];
         if (status.sessions.length > 0) {
@@ -817,7 +816,7 @@ export async function computerUseCli(argv: string[], cctx: ComputerUseCliContext
       }
 
       const lines = [
-        `hrp plugin computer-use ${sub} · ${status.enabled ? "enabled" : "disabled"} · installed=${status.installed ? "yes" : "no"} · ${status.platform}/${status.arch} · sessions=${status.sessions.length}${engineTag}${autoTag}${updateTag}`,
+        `hrp plugin computer-use ${sub} · ${status.enabled ? "enabled" : "disabled"} · installed=${status.installed ? "yes" : "no"} · ${status.platform}/${status.arch} · sessions=${status.sessions.length}${engineTag}${autoTag}${updateTag}${statusExtras.length ? ` · ${statusExtras.join(" · ")}` : ""}`,
         `upstream: ${status.upstream.name} v${status.upstream.version} (${status.upstream.license}) · ${status.upstream.repoUrl}`,
       ];
       if (status.sessions.length > 0) {

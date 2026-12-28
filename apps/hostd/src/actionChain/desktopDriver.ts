@@ -43,6 +43,14 @@ import {
   LatestFrameSlot,
   type StreamFrameEntry,
 } from "./latestFrameSlot.ts";
+import {
+  extractRectFromMeta,
+  formatOpenCuKeyChord as formatOpenCuKeyChordWithNorm,
+  isPngBytes,
+  parseMetaElementsToAxNodes,
+  shouldSkipPhysicalForegroundFocusEnforcement,
+  sniffImageDimensions,
+} from "./openCuDriverHelpers.ts";
 import type { HumanTakeoverGuard } from "./safetyGuard.ts";
 import type { OcrTextBoxInput } from "./visualGrid.ts";
 
@@ -284,12 +292,13 @@ export class NativeDesktopActionDriver implements ActionChainTargetDriver {
 
   async getFocusState(): Promise<DesktopFocusState> {
     const windows = await this.capture.listWindows().catch(() => []);
+    const frontmost = windows.find((w) => !w.isScreen);
     const matched =
       (this.targetWindowId !== "screen:0" ? windows.find((w) => w.id === this.targetWindowId) : undefined) ??
       (this.targetAppName
         ? windows.find((w) => w.appName.toLowerCase().includes(this.targetAppName!.toLowerCase()))
         : undefined) ??
-      windows.find((w) => !w.isScreen);
+      frontmost;
 
     if (matched) {
       this.targetWindowId = matched.id;
@@ -298,11 +307,12 @@ export class NativeDesktopActionDriver implements ActionChainTargetDriver {
       this.producer.setTargetWindow(matched.id);
     }
 
+    const activeFront = frontmost ?? matched;
     return {
-      frontmostPid: matched?.pid ?? this.targetPid,
-      frontmostApp: matched?.appName ?? this.targetAppName ?? "Desktop",
-      focusedWindowId: matched?.id ?? this.targetWindowId,
-      focusedWindowTitle: matched?.title ?? "",
+      frontmostPid: activeFront?.pid ?? this.targetPid,
+      frontmostApp: activeFront?.appName ?? this.targetAppName ?? "Desktop",
+      focusedWindowId: activeFront?.id ?? this.targetWindowId,
+      focusedWindowTitle: activeFront?.title ?? "",
       secureEventInputEnabled: false,
     };
   }
@@ -606,7 +616,6 @@ const OPENCU_DEFAULT_BOUNDS: LogicalRect = { x: 0, y: 0, width: 1280, height: 80
 const OPENCU_DEFAULT_SCROLL_DELTA_Y = 420;
 const OPENCU_CJK_OR_LONG_TEXT_THRESHOLD = 24;
 const OPENCU_NORM_COORD_MAX = 1_000;
-const PNG_SIGNATURE_BYTES = [0x89, 0x50, 0x4e, 0x47] as const;
 
 export interface OpenCuActionDriverOptions {
   cuEngine: ComputerUseEngine;
@@ -626,6 +635,8 @@ export interface OpenCuActionDriverOptions {
   coordSpace?: OpenCuCoordSpace;
   /** Whether to proactively pull a fresh frame after mutating actions when the tool reply omitted a screenshot (default true). */
   proactivePostActionFramePull?: boolean;
+  /** Keep background/agent-desktop automation from activating windows or warping the user's cursor. */
+  nonFocusStealing?: boolean;
   /** Optional live OS focus/SecureEventInput probe override (also used for deterministic D04/QA-R1-1 tests). */
   focusProbe?: () => Promise<Partial<DesktopFocusState>> | Partial<DesktopFocusState>;
 }
@@ -643,94 +654,8 @@ export interface OpenCuBatchOutcome {
   error?: string;
 }
 
-function isPngBytes(buf: Buffer): boolean {
-  return (
-    buf.length >= PNG_SIGNATURE_BYTES.length &&
-    buf[0] === PNG_SIGNATURE_BYTES[0] &&
-    buf[1] === PNG_SIGNATURE_BYTES[1] &&
-    buf[2] === PNG_SIGNATURE_BYTES[2] &&
-    buf[3] === PNG_SIGNATURE_BYTES[3]
-  );
-}
-
 function formatOpenCuKeyChord(key: string, modifiers?: readonly string[]): string {
-  const cleanKey = key.trim() || "Return";
-  if (!modifiers || modifiers.length === 0) return cleanKey;
-  const mappedMods = modifiers.map((m) => {
-    const norm = normalizeModifierName(m);
-    if (norm === "Meta") return "super";
-    if (norm === "Control") return "ctrl";
-    if (norm === "Alt") return "alt";
-    return "shift";
-  });
-  return [...mappedMods, cleanKey].join("+");
-}
-
-function extractRectFromMeta(raw: unknown): LogicalRect | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const r = raw as Record<string, unknown>;
-  const x = typeof r.x === "number" && Number.isFinite(r.x) ? r.x : 0;
-  const y = typeof r.y === "number" && Number.isFinite(r.y) ? r.y : 0;
-  const width = typeof r.width === "number" && Number.isFinite(r.width) ? r.width : 0;
-  const height = typeof r.height === "number" && Number.isFinite(r.height) ? r.height : 0;
-  if (width <= 0 || height <= 0) return null;
-  return { x, y, width, height };
-}
-
-function parseMetaElementsToAxNodes(
-  meta: Record<string, unknown> | undefined,
-  geometry: FrameGeometry,
-): DesktopAxNode[] {
-  if (!meta || !Array.isArray(meta["opencu/elements"])) return [];
-  const rawList = meta["opencu/elements"] as Array<Record<string, unknown>>;
-  const elemSpace = typeof meta["opencu/elementsCoordSpace"] === "string" ? meta["opencu/elementsCoordSpace"] : "global_logical";
-  const out: DesktopAxNode[] = [];
-  for (const item of rawList) {
-    if (!item || typeof item !== "object") continue;
-    const rawBounds =
-      extractRectFromMeta(item.bounds) ??
-      extractRectFromMeta(item.rect) ??
-      (typeof item.x === "number" && typeof item.y === "number" && typeof item.width === "number" && typeof item.height === "number"
-        ? { x: item.x, y: item.y, width: item.width, height: item.height }
-        : null);
-    if (!rawBounds) continue;
-    let bounds: LogicalRect;
-    if (elemSpace === "image_px") {
-      bounds = imageRectToGlobalLogical(geometry, rawBounds);
-    } else if (elemSpace === "window_logical") {
-      bounds = {
-        x: geometry.logicalBounds.x + rawBounds.x,
-        y: geometry.logicalBounds.y + rawBounds.y,
-        width: rawBounds.width,
-        height: rawBounds.height,
-      };
-    } else {
-      bounds = rawBounds;
-    }
-    const role = typeof item.role === "string" && item.role.trim() ? item.role.trim() : "AXButton";
-    const label =
-      (typeof item.label === "string" && item.label.trim()) ||
-      (typeof item.title === "string" && item.title.trim()) ||
-      (typeof item.text === "string" && item.text.trim()) ||
-      role;
-    out.push({
-      ...(typeof item.id === "string" && item.id.trim() ? { id: item.id.trim() } : {}),
-      role,
-      label,
-      ...(typeof item.value === "string" ? { value: item.value } : {}),
-      bounds,
-      enabled: item.enabled !== false,
-      focused: item.focused === true,
-      inActiveModal: item.inActiveModal === true,
-      isSensitive: item.isSensitive === true || /^AXSecureTextField$/i.test(role),
-      isDestructive: item.isDestructive === true,
-      inFrontmostWindow: true,
-      actions: Array.isArray(item.actions)
-        ? item.actions.filter((a): a is string => typeof a === "string")
-        : ["AXPress"],
-    });
-  }
-  return out;
+  return formatOpenCuKeyChordWithNorm(key, modifiers, normalizeModifierName);
 }
 
 /**
@@ -757,6 +682,7 @@ export class OpenCuActionDriver implements ActionChainTargetDriver {
   private readonly capture?: OsCaptureDriver;
   private readonly coordSpace: OpenCuCoordSpace;
   private readonly proactivePostActionFramePull: boolean;
+  private readonly nonFocusStealing: boolean;
   private readonly focusProbe?: () => Promise<Partial<DesktopFocusState>> | Partial<DesktopFocusState>;
 
   private sessionId?: string;
@@ -768,6 +694,7 @@ export class OpenCuActionDriver implements ActionChainTargetDriver {
   private lastFocusedRole?: string;
   private lastSecureEventInputEnabled = false;
   private readonly pressedModifiers = new Set<string>();
+  private readonly capturePressedModifiers = new Set<string>();
   private lastRestoredCursor?: { x: number; y: number };
   private geometry: FrameGeometry = {
     logicalBounds: { ...OPENCU_DEFAULT_BOUNDS },
@@ -788,6 +715,7 @@ export class OpenCuActionDriver implements ActionChainTargetDriver {
     this.agentKey = opts.agentKey?.trim() || `action-chain:${randomBytes(6).toString("hex")}`;
     this.coordSpace = opts.coordSpace ?? "global_logical";
     this.proactivePostActionFramePull = opts.proactivePostActionFramePull !== false;
+    this.nonFocusStealing = opts.nonFocusStealing === true;
     this.focusProbe = opts.focusProbe;
   }
 
@@ -890,13 +818,14 @@ export class OpenCuActionDriver implements ActionChainTargetDriver {
   }
 
   async releaseAllModifiers(): Promise<void> {
-    const held = [...this.pressedModifiers];
     this.pressedModifiers.clear();
-    if (held.length === 0) return;
-    if (this.capture) {
-      for (const key of held.reverse()) {
+    const heldCapture = [...this.capturePressedModifiers];
+    this.capturePressedModifiers.clear();
+    if (heldCapture.length === 0) return;
+    if (this.capture && this.targetWindowId && this.targetWindowId !== "opencu:window") {
+      for (const key of heldCapture.reverse()) {
         await this.capture
-          .injectInput(this.targetWindowId, { type: "key", key, action: "up" })
+          .injectInput(this.targetWindowId, { type: "key", key, action: "up" }, { noActivate: true })
           .catch(() => {});
       }
     }
@@ -904,12 +833,21 @@ export class OpenCuActionDriver implements ActionChainTargetDriver {
 
   async restoreCursor(pos: { x: number; y: number }): Promise<void> {
     this.lastRestoredCursor = { x: pos.x, y: pos.y };
-    if (this.capture) {
+    const sess = this.sessionId ? this.cuEngine.getSession(this.sessionId) : undefined;
+    const isNonStealingOpenCu =
+      sess?.mode === "agent-desktop" ||
+      (sess?.platform === "macos" && sess?.mode === "background");
+    if (
+      this.capture &&
+      !isNonStealingOpenCu &&
+      this.targetWindowId &&
+      this.targetWindowId !== "opencu:window"
+    ) {
       const b = this.geometry.logicalBounds;
       const nx = Math.min(1, Math.max(0, (pos.x - b.x) / Math.max(1, b.width)));
       const ny = Math.min(1, Math.max(0, (pos.y - b.y) / Math.max(1, b.height)));
       await this.capture
-        .injectInput(this.targetWindowId, { type: "pointer", action: "move", nx, ny })
+        .injectInput(this.targetWindowId, { type: "pointer", action: "move", nx, ny }, { noActivate: true })
         .catch(() => {});
     }
   }
@@ -1011,11 +949,15 @@ export class OpenCuActionDriver implements ActionChainTargetDriver {
       }
     }
 
+    const sniffed = sniffImageDimensions(bytes);
+    if (sniffed) {
+      this.updateGeometryFromMeta(res.meta, sniffed.width, sniffed.height);
+    }
     this.totalFramesIngested += 1;
     return this.frameSlot.pushJpeg({
       jpegBytes: bytes,
-      width: this.geometry.imageWidth,
-      height: this.geometry.imageHeight,
+      width: sniffed?.width ?? this.geometry.imageWidth,
+      height: sniffed?.height ?? this.geometry.imageHeight,
       geometry: this.currentGeometry,
     });
   }
@@ -1072,7 +1014,7 @@ export class OpenCuActionDriver implements ActionChainTargetDriver {
     return frame ?? this.frameSlot.peek();
   }
 
-  async getFocusState(): Promise<DesktopFocusState> {
+  async getFocusState(opts?: { preserveScreenshot?: boolean }): Promise<DesktopFocusState> {
     let frontmostPid = this.targetPid;
     let frontmostApp = this.targetAppName ?? "Desktop";
     let focusedWindowId = this.targetWindowId;
@@ -1097,13 +1039,15 @@ export class OpenCuActionDriver implements ActionChainTargetDriver {
 
     // Always probe live OpenCU state for AXSecureTextField / secureInput even when `capture` is also provided
     // (production `host.ts -> runHostActionChain` passes both), while preserving `capture.listWindows()` Z-order authority.
+    // Pass `includeScreenshot: true` when `preserveScreenshot` is requested so OpenCU v0.9.5 retains `#snapshot`
+    // for coordinate clicks/fills that immediately follow.
     if (!this.focusProbe && !this.aborted) {
       const res = await this.cuEngine
         .act({
           tool: "get_app_state",
           args: {
             ...(this.targetAppName ? { app: this.targetAppName } : {}),
-            includeScreenshot: false,
+            includeScreenshot: Boolean(opts?.preserveScreenshot),
           },
           sessionId: this.sessionId,
           target: this.target,
@@ -1112,6 +1056,9 @@ export class OpenCuActionDriver implements ActionChainTargetDriver {
         })
         .catch(() => null);
       if (res?.sessionId) this.sessionId = res.sessionId;
+      if (res && opts?.preserveScreenshot) {
+        this.ingestScreenshotPayload(res);
+      }
       if (res?.meta) {
         focusedRole = undefined;
         focusedElementSig = undefined;
@@ -1208,6 +1155,27 @@ export class OpenCuActionDriver implements ActionChainTargetDriver {
       actor: "agent",
     });
     if (res.sessionId) this.sessionId = res.sessionId;
+
+    // When OpenCU v0.9.5 omits `_meta["opencu/window"]`, enrich logical window bounds from `capture.listWindows()`.
+    if (!res.meta?.["opencu/window"] && this.capture && this.targetAppName) {
+      const wins = await this.capture.listWindows().catch(() => []);
+      const needle = this.targetAppName.toLowerCase();
+      const hit = wins.find(
+        (w) =>
+          !w.isScreen &&
+          (w.bundleId?.toLowerCase() === needle ||
+            w.appName.toLowerCase() === needle ||
+            w.appName.toLowerCase().includes(needle)),
+      );
+      if (hit) {
+        this.targetWindowId = hit.id;
+        if (hit.pid) this.targetPid = hit.pid;
+        if (hit.title) this.targetWindowTitle = hit.title;
+        if (hit.bounds && hit.bounds.width > 0 && hit.bounds.height > 0) {
+          this.geometry.logicalBounds = { ...hit.bounds };
+        }
+      }
+    }
 
     const frame =
       this.ingestScreenshotPayload(res, { allowSessionCacheFallback: true }) ?? this.frameSlot.peek();
@@ -1329,8 +1297,8 @@ export class OpenCuActionDriver implements ActionChainTargetDriver {
       return [
         {
           method: "drag",
-          x: from.x,
-          y: from.y,
+          from_x: from.x,
+          from_y: from.y,
           to_x: to.x,
           to_y: to.y,
         },
@@ -1385,12 +1353,24 @@ export class OpenCuActionDriver implements ActionChainTargetDriver {
 
   private async verifyPreInputSecurityAndFocus(opts?: {
     isKeyboardOp: boolean;
+    preserveScreenshot?: boolean;
     requireFocusMatch?: boolean;
     expectedFocus?: { pid?: number; appName?: string; windowId?: string };
   }): Promise<{ ok: true; focusRecovered: boolean } | { ok: false; secureInputBlocked?: boolean; focusBlocked?: boolean }> {
-    let focus = await this.getFocusState();
+    let focus = await this.getFocusState({ preserveScreenshot: opts?.preserveScreenshot });
     if (focus.secureEventInputEnabled || /^AXSecureTextField$|^password$/i.test(focus.focusedRole ?? "")) {
       return { ok: false, secureInputBlocked: true };
+    }
+    const sess = this.sessionId ? this.cuEngine.getSession(this.sessionId) : undefined;
+    if (
+      shouldSkipPhysicalForegroundFocusEnforcement({
+        sessionPlatform: sess?.platform,
+        sessionMode: sess?.mode,
+        nonFocusStealing: this.nonFocusStealing,
+        hasExplicitFocusProbe: Boolean(this.focusProbe),
+      })
+    ) {
+      return { ok: true, focusRecovered: false };
     }
     if (!opts?.isKeyboardOp || !opts.requireFocusMatch || !opts.expectedFocus) {
       return { ok: true, focusRecovered: false };
@@ -1408,7 +1388,7 @@ export class OpenCuActionDriver implements ActionChainTargetDriver {
       return { ok: true, focusRecovered: false };
     }
     const reactivated = await this.activateTargetWindow(opts.expectedFocus);
-    focus = await this.getFocusState();
+    focus = await this.getFocusState({ preserveScreenshot: opts?.preserveScreenshot });
     if (focus.secureEventInputEnabled || /^AXSecureTextField$|^password$/i.test(focus.focusedRole ?? "")) {
       return { ok: false, secureInputBlocked: true };
     }
@@ -1549,10 +1529,18 @@ export class OpenCuActionDriver implements ActionChainTargetDriver {
           kind === "key_down" ||
           kind === "key_up";
 
+        const stepUsesPoint = Boolean(step.point ?? opts?.defaultPoint) ||
+          kind === "desktop_click" || kind === "click" || kind === "opencu_click" ||
+          kind === "desktop_double_click" || kind === "dblclick" ||
+          kind === "desktop_right_click" || kind === "right_click" ||
+          kind === "desktop_drag" || kind === "drag" || kind === "opencu_drag" ||
+          kind === "desktop_scroll" || kind === "scroll" || kind === "opencu_scroll";
+
         // Enforce pre-input SecureEventInput hard pause & Focus Drift Guard before any keyboard or pointer mutation
         if (isKeyboardOp || opts?.requireFocusMatch || this.focusProbe) {
           const check = await this.verifyPreInputSecurityAndFocus({
             isKeyboardOp,
+            preserveScreenshot: stepUsesPoint,
             requireFocusMatch: opts?.requireFocusMatch,
             expectedFocus: opts?.expectedFocus,
           });
@@ -1572,7 +1560,7 @@ export class OpenCuActionDriver implements ActionChainTargetDriver {
           if (check.focusRecovered) focusRecovered = true;
         }
 
-        // True sustained `key_hold` (or `press` with explicit `holdMs > 0`) honoring holdMs + AbortSignal
+        // True sustained `key_hold` routed through OpenCU `press_key` (never bypassing OpenCU into OS capture focus-steal)
         const isSustainedKeyHold =
           kind === "key_hold" ||
           ((kind === "press" || kind === "desktop_hotkey" || kind === "opencu_key") &&
@@ -1589,48 +1577,34 @@ export class OpenCuActionDriver implements ActionChainTargetDriver {
                 : ["Return"];
           const holdMs = Math.max(16, step.holdMs ?? step.waitMs ?? 120);
           const holdStart = performance.now();
-
-          if (this.capture) {
-            try {
-              for (const k of chordKeys) {
-                if (this.aborted || signal?.aborted) break;
-                this.pressedModifiers.add(k);
-                await this.capture.injectInput(this.targetWindowId, { type: "key", key: k, action: "down" });
-              }
-              await sleepAbortable(holdMs, signal);
-            } finally {
-              await this.releaseAllModifiers();
+          const rawKey = chordKeys.join("+");
+          for (const k of chordKeys) this.pressedModifiers.add(k);
+          try {
+            const res = await this.cuEngine.act({
+              tool: "press_key",
+              args: {
+                ...(this.targetAppName ? { app: this.targetAppName } : {}),
+                key: rawKey,
+                hold_ms: holdMs,
+              },
+              sessionId: this.sessionId,
+              target: this.target,
+              agentKey: this.agentKey,
+              actor: "agent",
+            });
+            rpcCalls += 1;
+            if (res.sessionId) this.sessionId = res.sessionId;
+            if (!res.ok) {
+              throw new Error(res.errorMessage || res.errorCode || "OpenCU key_hold failed");
             }
-          } else {
-            const rawKey = chordKeys.join("+");
-            for (const k of chordKeys) this.pressedModifiers.add(k);
-            try {
-              const res = await this.cuEngine.act({
-                tool: "press_key",
-                args: {
-                  ...(this.targetAppName ? { app: this.targetAppName } : {}),
-                  key: rawKey,
-                  hold_ms: holdMs,
-                },
-                sessionId: this.sessionId,
-                target: this.target,
-                agentKey: this.agentKey,
-                actor: "agent",
-              });
-              rpcCalls += 1;
-              if (res.sessionId) this.sessionId = res.sessionId;
-              if (!res.ok) {
-                throw new Error(res.errorMessage || res.errorCode || "OpenCU key_hold failed");
-              }
-              const inlineFrame = this.ingestScreenshotPayload(res);
-              if (inlineFrame) receivedInlineFrame = true;
-              const remainingMs = holdMs - (performance.now() - holdStart);
-              if (remainingMs > 0 && !this.aborted && !signal?.aborted) {
-                await sleepAbortable(remainingMs, signal);
-              }
-            } finally {
-              await this.releaseAllModifiers();
+            const inlineFrame = this.ingestScreenshotPayload(res);
+            if (inlineFrame) receivedInlineFrame = true;
+            const remainingMs = holdMs - (performance.now() - holdStart);
+            if (remainingMs > 0 && !this.aborted && !signal?.aborted) {
+              await sleepAbortable(remainingMs, signal);
             }
+          } finally {
+            await this.releaseAllModifiers();
           }
           ranMutation = true;
           if (!this.aborted && !signal?.aborted && !opts?.takeoverGuard?.isHalted()) {

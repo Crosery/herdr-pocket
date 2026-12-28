@@ -36,6 +36,16 @@ function normalizeAction(raw: string, args: Args): string {
       delete args.keys;
       return "press_key";
     }
+    case "drag":
+      if (args.from_x === undefined && typeof args.x === "number" && typeof args.to_x === "number") {
+        args.from_x = args.x;
+        delete args.x;
+      }
+      if (args.from_y === undefined && typeof args.y === "number" && typeof args.to_y === "number") {
+        args.from_y = args.y;
+        delete args.y;
+      }
+      return method;
     case "paste":
       if (args.format === undefined) args.format = "text";
       return method;

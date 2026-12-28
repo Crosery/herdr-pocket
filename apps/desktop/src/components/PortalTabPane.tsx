@@ -24,7 +24,6 @@ import {
   X,
 } from "lucide-react";
 import type { Agent, BrowserSpaceOwnership, PortalInputAction, PortalItem } from "@herdr-pocket/protocol";
-import { COMPUTER_USE_UPSTREAM_REPO, formatComputerUseModeLabel } from "../lib/aiBrowserPip";
 import { openExternalUrl } from "../lib/bridge";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import {
@@ -33,6 +32,7 @@ import {
   closePortalSurface,
   formatPortalDisplayTitle,
   formatPortalTooltipTitle,
+  ingestPortalStreamEvent,
   makePortalKey,
   portalStore,
   resolvePortalLocalControlPolicy,
@@ -42,6 +42,7 @@ import {
   subscribeAgentPortalUpdates,
   subscribePortalFrames,
 } from "../lib/portalClient";
+import { PortalCuOwnershipBar, applyOptimisticCuOwnership, canPerformPortalCuAction, type PortalCuAction } from "./PortalCuOwnershipBar";
 import type { ContainedFrameRect } from "../lib/portalStageCoords";
 import { rpcCall } from "../lib/relay";
 import { relTime } from "../lib/store";
@@ -171,13 +172,11 @@ export function PortalTabPane({
   };
 
   const handleCuAction = useCallback(
-    async (action: "takeover" | "resume" | "stop") => {
-      if (!active || !cu || cuBusy) return;
-      if (action === "resume" && cu.ownership !== "user") return;
-      if (action === "takeover" && cu.ownership !== "agentWorking" && cu.ownership !== "agentHandoff") return;
-      if (action === "stop" && cu.ownership === "stoppedByPerson") return;
+    async (action: PortalCuAction) => {
+      if (!active || !cu || cuBusy || !canPerformPortalCuAction(cu.ownership, action)) return;
       setCuBusy(true);
       try {
+        const nextOwnership = action === "takeover" ? "user" : action === "resume" ? "agentWorking" : "stoppedByPerson";
         if (action === "takeover") {
           await rpcCall(active.hostId, "cu.takeover", { sessionId: cu.sessionId, actor: "user" });
         } else if (action === "resume") {
@@ -185,6 +184,10 @@ export function PortalTabPane({
         } else {
           await rpcCall(active.hostId, "cu.stop", { sessionId: cu.sessionId, actor: "user" });
         }
+        ingestPortalStreamEvent(
+          { kind: "portal_event", action: "updated", item: applyOptimisticCuOwnership(active, nextOwnership), at: Date.now() },
+          active.hostId,
+        );
       } catch (err) {
         const verb = action === "takeover" ? "接管" : action === "resume" ? "交还 AI" : "停止";
         toast(`${verb}失败：${err instanceof Error ? err.message : String(err)}`, true);
@@ -270,26 +273,6 @@ export function PortalTabPane({
     );
   }
 
-  const cuModeLabel = cu ? formatComputerUseModeLabel(cu.platform, cu.mode, cu.displayId) : "";
-  const cuStatusLabel = cu
-    ? cu.ownership === "stoppedByPerson"
-      ? "已紧急停止"
-      : cu.ownership === "agentHandoff"
-        ? "等你接管"
-        : cu.ownership === "agentWorking"
-          ? "AI 操作中"
-          : "已接管"
-    : "";
-  const cuStatusClass = cu
-    ? cu.ownership === "stoppedByPerson"
-      ? " is-stopped"
-      : cu.ownership === "agentHandoff"
-        ? " is-handoff"
-        : cu.ownership === "agentWorking"
-          ? " is-working"
-          : " is-user"
-    : "";
-
   return (
     <div className="portal-tab-pane">
       <div className="portal-tab-strip" role="tablist" aria-label="按时间排列的实例预览窗口">
@@ -342,72 +325,16 @@ export function PortalTabPane({
       </div>
 
       {cu ? (
-        <div className="portal-cu-bar" data-testid="portal-tab-cu-bar">
-          <div className="portal-cu-group">
-            <span className={`portal-cu-pill${cuStatusClass}`}>{cuStatusLabel}</span>
-            <span className="portal-cu-pill">{cuModeLabel}</span>
-            {cu.targetApp ? <span className="portal-cu-pill mono">{cu.targetApp}</span> : null}
-            {cu.consentPending ? (
-              <span className="portal-cu-pill is-handoff" title={cu.consentPending.windowTitle || cu.consentPending.app}>
-                <AlertTriangle size={11} />
-                <span>等待授权 · {cu.consentPending.app}</span>
-              </span>
-            ) : null}
-          </div>
-          <div className="portal-cu-group">
-            {cu.ownership === "agentWorking" || cu.ownership === "agentHandoff" ? (
-              <PocketButton size="sm" variant="soft" disabled={cuBusy} onClick={() => void handleCuAction("takeover")}>
-                <Hand size={12} />
-                <span>接管</span>
-              </PocketButton>
-            ) : cu.ownership === "user" ? (
-              <PocketButton size="sm" variant="soft" disabled={cuBusy} onClick={() => void handleCuAction("resume")}>
-                <Play size={12} />
-                <span>交还 AI</span>
-              </PocketButton>
-            ) : (
-              <span className="portal-cu-pill is-stopped" data-testid="portal-tab-cu-stopped-note">
-                <OctagonX size={11} />
-                <span>会话已人工急停，需重新发起</span>
-              </span>
-            )}
-            {cu.ownership === "user" && controlPolicy.isLocalPhysicalWindow ? (
-              <PocketButton
-                size="sm"
-                variant={controlMode === "view" ? "soft" : "danger"}
-                title={
-                  controlMode === "view"
-                    ? "当前为本机只读预览（请直接切到目标窗口操作，防止抢实体鼠标）；点击可显式开启本机指针透传"
-                    : "已开启本机指针透传，点击恢复只读预览"
-                }
-                onClick={() => setControlMode((prev) => (prev === "view" ? "pointer" : "view"))}
-              >
-                {controlMode === "view" ? <Eye size={12} /> : <MousePointer size={12} />}
-                <span>{controlMode === "view" ? "本机只读 · 开启透传" : "本机透传中 · 恢复只读"}</span>
-              </PocketButton>
-            ) : null}
-            {cu.ownership !== "stoppedByPerson" ? (
-              <PocketButton
-                size="sm"
-                variant="danger"
-                disabled={cuBusy}
-                onClick={() => void handleCuAction("stop")}
-              >
-                <OctagonX size={12} />
-                <span>停止</span>
-              </PocketButton>
-            ) : null}
-            <button
-              type="button"
-              className="portal-cu-attribution"
-              title="Powered by Daily-AC/opencu (MIT)"
-              onClick={() => void openExternalUrl(cu.upstreamRepoUrl || COMPUTER_USE_UPSTREAM_REPO)}
-            >
-              <span>Daily-AC/opencu · MIT</span>
-              <ExternalLink size={10} />
-            </button>
-          </div>
-        </div>
+        <PortalCuOwnershipBar
+          cu={cu}
+          testIdPrefix="portal-tab"
+          busy={cuBusy}
+          isLocalPhysicalWindow={controlPolicy.isLocalPhysicalWindow}
+          controlMode={controlMode}
+          attributionLabel="Daily-AC/opencu · MIT"
+          onToggleLocalPassthrough={() => setControlMode((prev) => (prev === "view" ? "pointer" : "view"))}
+          onAction={(action) => void handleCuAction(action)}
+        />
       ) : null}
 
       {active && (active.kind === "browser" || active.kind === "window") ? (

@@ -754,8 +754,12 @@ export async function getComputerUseStatus(
     if (opts?.includeDevices) query.set("includeDevices", "1");
     if (opts?.forceRefresh) query.set("forceRefresh", "1");
     try {
-      return await fetchCuBridge<RpcResult<"cu.status">>(bridge, `/v1/cu/status${query.size ? `?${query}` : ""}`, undefined, 6_000);
-    } catch { /* Fall through if the resident host stopped. */ }
+      return await fetchCuBridge<RpcResult<"cu.status">>(bridge, `/v1/cu/status${query.size ? `?${query}` : ""}`, undefined, 8_000);
+    } catch (err) {
+      if (!canSafelyFallbackFromBridge(err, bridge, opts?.isPidAliveFn).allowFallback) {
+        throw err instanceof ComputerUsePluginError ? err : new ComputerUsePluginError("timeout", err instanceof Error ? err.message : String(err));
+      }
+    }
   }
   return getEngineForLocal(opts).getStatus({
     enabled: isComputerUseEnabled(opts), includeDevices: opts?.includeDevices, forceRefresh: opts?.forceRefresh,
@@ -767,20 +771,11 @@ export async function runComputerUseDoctorPlugin(
   opts?: ComputerUsePluginOptions,
 ): Promise<RpcResult<"cu.doctor">> {
   const enabled = isComputerUseEnabled(opts);
-  if (opts?.engine || opts?.inHostd) {
-    return runComputerUseDoctor({ target: params?.target, enabled, deps: opts?.runtimeDeps });
-  }
-
-  const bridgePath = opts?.bridgePath ?? HOSTD_CU_BRIDGE_FILE;
-  const bridge = readBridgeFile(bridgePath);
+  if (opts?.engine || opts?.inHostd) return runComputerUseDoctor({ target: params?.target, enabled, deps: opts?.runtimeDeps });
+  const bridge = readBridgeFile(opts?.bridgePath ?? HOSTD_CU_BRIDGE_FILE);
   if (bridge) {
-    try {
-      return await fetchCuBridge<RpcResult<"cu.doctor">>(bridge, "/v1/cu/doctor", params ?? {}, 12_000);
-    } catch {
-      // Fall through cleanly
-    }
+    try { return await fetchCuBridge<RpcResult<"cu.doctor">>(bridge, "/v1/cu/doctor", params ?? {}, 12_000); } catch { /* Fall through cleanly */ }
   }
-
   return runComputerUseDoctor({ target: params?.target, enabled, deps: opts?.runtimeDeps });
 }
 
