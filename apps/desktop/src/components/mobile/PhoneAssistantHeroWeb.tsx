@@ -1,10 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import { PocketIconButton, PocketModal } from "../PocketUI";
+import {
+  PHONE_HERO_COMPACT_ENTER_PX,
+  PHONE_HERO_COMPACT_EXIT_PX,
+  nextPhoneHeroCompactState,
+} from "../../mobile/mobileScrollHysteresis";
 import { IdentityCard, PhonePortrait } from "./PhoneIdentityWeb";
 
+export { PHONE_HERO_COMPACT_ENTER_PX, PHONE_HERO_COMPACT_EXIT_PX, nextPhoneHeroCompactState };
+
 /** Header belongs to the phone shell, never to the shared desktop conversation.
- * Capture non-bubbling scroll on its own timeline. Hysteresis avoids feedback
- * when making more room for history changes the scroller's viewport. */
+ * Capture non-bubbling scroll on its own timeline. Constant thresholds + pure GPU
+ * scale keep the header layout height fixed (0 reflow frames above `.asst-chat-scroll`). */
 export function PhoneAssistantHeroWeb({ name, status, workspace }: {
   name: string; status: string; workspace: string;
 }) {
@@ -15,11 +22,15 @@ export function PhoneAssistantHeroWeb({ name, status, workspace }: {
     const header = button?.closest<HTMLElement>(".mp-exp-asst-header");
     const root = header?.parentElement;
     if (!root || !header || !button) return;
+    let compact = header.dataset.compact === "true";
     const sync = (target: EventTarget | null) => {
       if (!(target instanceof HTMLElement) || !target.matches(".asst-chat-scroll")) return;
-      const distance = target.scrollHeight - target.clientHeight - target.scrollTop;
-      if (distance > button.offsetHeight) header.dataset.compact = "true";
-      else if (distance < button.offsetHeight / 2) delete header.dataset.compact;
+      const distance = Math.max(0, target.scrollHeight - target.clientHeight - target.scrollTop);
+      const next = nextPhoneHeroCompactState(compact, distance);
+      if (next === compact) return;
+      compact = next;
+      if (next) header.dataset.compact = "true";
+      else delete header.dataset.compact;
     };
     const listen = (e: Event) => sync(e.target);
     root.addEventListener("scroll", listen, true);
@@ -45,7 +56,7 @@ export function PhoneAssistantHeroWeb({ name, status, workspace }: {
         onOpenAutoFocus={event => {
           const modal = event.target;
           if (!(modal instanceof HTMLElement)) return;
-          const from = trigger.current?.getBoundingClientRect();
+          const from = (trigger.current?.querySelector(".hp-portrait") ?? trigger.current)?.getBoundingClientRect();
           const to = modal.querySelector(".hp-destination")?.getBoundingClientRect();
           if (from && to && to.height > 0) {
             modal.style.setProperty("--hp-from-y", `${from.y + from.height / 2 - to.y - to.height / 2}px`);

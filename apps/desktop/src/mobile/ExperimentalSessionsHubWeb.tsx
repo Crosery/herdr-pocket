@@ -31,9 +31,23 @@ import { canUseChatUi, hasWorkingSubagents } from "../shell/agentInfo";
 import { SpaceTileIcon } from "../shell/spaceIcon";
 import { CreateAgentModal } from "../views/AgentsView";
 import { MOBILE_SEARCH_PLACEHOLDER, MobileSmartSearchPanel } from "./MobileSmartSearchPanel";
+import {
+  QUEUE_PILL_HIDE_HYSTERESIS_PX,
+  QUEUE_PILL_SHOW_HYSTERESIS_PX,
+  computeQueuePillCompensatedScrollTop,
+  evaluateQueuePillVisibility,
+} from "./mobileScrollHysteresis";
 
-function pastQueue(scroll: HTMLElement, queue: HTMLElement | null) {
-  return !!queue && queue.getBoundingClientRect().bottom <= scroll.getBoundingClientRect().top;
+export {
+  QUEUE_PILL_HIDE_HYSTERESIS_PX,
+  QUEUE_PILL_SHOW_HYSTERESIS_PX,
+  computeQueuePillCompensatedScrollTop,
+  evaluateQueuePillVisibility,
+};
+
+function nextPastQueueState(scroll: HTMLElement, queue: HTMLElement | null, prevVisible: boolean): boolean {
+  if (!queue) return false;
+  return evaluateQueuePillVisibility(prevVisible, queue.getBoundingClientRect().bottom, scroll.getBoundingClientRect().top);
 }
 const useIsoLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 const recentTs = (a: Agent) => a.statusSince ?? a.updatedAt;
@@ -136,6 +150,9 @@ export function ExperimentalSessionsHubWeb({
   const rooms = botCollaborationStore.use((s) => s.rooms);
 
   const scrollRef = useRef<HTMLDivElement>(null);
+  const queuePillWrapRef = useRef<HTMLDivElement>(null);
+  const lastQueuePillHeightRef = useRef(0);
+  const prevRenderedQueuePillRef = useRef(false);
   const scopeTriggerRef = useRef<HTMLButtonElement>(null);
   const scopePanelRef = useRef<HTMLDivElement>(null);
   const searchToggleRef = useRef<HTMLButtonElement>(null);
@@ -235,6 +252,27 @@ export function ExperimentalSessionsHubWeb({
   }, [closeScopePanel]);
 
   const q = query.trim();
+  const queuePillRendered = !q && showQueuePill && totalNeedsYou > 0;
+
+  // Synchronously compensate `.mp-scroll` scrollTop before paint when the in-flow queue pill
+  // mounts/unmounts so visible anchor rows stay pinned at the exact same viewport Y (0px jump).
+  useIsoLayoutEffect(() => {
+    const prevRendered = prevRenderedQueuePillRef.current;
+    prevRenderedQueuePillRef.current = queuePillRendered;
+    const pillEl = queuePillWrapRef.current;
+    const measuredH = pillEl ? pillEl.offsetHeight : 0;
+    if (measuredH > 0) lastQueuePillHeightRef.current = measuredH;
+    if (prevRendered === queuePillRendered) return;
+    if (q || searching) return;
+    const el = scrollRef.current;
+    const deltaH = queuePillRendered ? measuredH : lastQueuePillHeightRef.current;
+    if (!el || deltaH <= 0) return;
+    const nextTop = computeQueuePillCompensatedScrollTop(prevRendered, queuePillRendered, el.scrollTop, deltaH);
+    if (Math.abs(nextTop - el.scrollTop) > 0.5) {
+      el.scrollTop = nextTop;
+      lastScrollYRef.current = el.scrollTop;
+    }
+  }, [queuePillRendered, q, searching]);
 
   // Restore exact prior scroll anchor when exiting search (cancel/Escape/toggle) or clearing query back to the feed.
   useIsoLayoutEffect(() => {
@@ -249,7 +287,7 @@ export function ExperimentalSessionsHubWeb({
       const el = scrollRef.current;
       if (!el) return;
       el.scrollTop = lastScrollYRef.current;
-      setShowQueuePill(pastQueue(el, queueRef.current));
+      setShowQueuePill((prev) => nextPastQueueState(el, queueRef.current, prev));
     }
   }, [q, searching]);
 
@@ -530,8 +568,8 @@ export function ExperimentalSessionsHubWeb({
       ) : null}
 
       <div className="mp-exp-scroll-stage">
-        {!q && showQueuePill && totalNeedsYou > 0 ? (
-          <div className="mp-exp-queue-pill-wrap">
+        {queuePillRendered ? (
+          <div ref={queuePillWrapRef} className="mp-exp-queue-pill-wrap">
             <button
               type="button"
               data-testid="experimental-web-queue-pill"
@@ -550,10 +588,13 @@ export function ExperimentalSessionsHubWeb({
           data-testid="mp-exp-sessions-scroll"
           style={{ paddingTop: 6 }}
           onScroll={(e) => {
-            const top = e.currentTarget.scrollTop;
+            const scrollEl = e.currentTarget;
+            const top = scrollEl.scrollTop;
             if (!q && !searching) lastScrollYRef.current = top;
-            const next = pastQueue(e.currentTarget, queueRef.current);
-            setShowQueuePill((prev) => (prev === next ? prev : next));
+            setShowQueuePill((prev) => {
+              const next = nextPastQueueState(scrollEl, queueRef.current, prev);
+              return prev === next ? prev : next;
+            });
           }}
         >
           {q ? (

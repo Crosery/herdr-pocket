@@ -6,6 +6,7 @@
  * nav.top (0px spill, 0 duplicate safe-bottom, 0 dead 96px tail pad). */
 .mp-shell.is-v3 {
   position: relative;
+  --asst-scroll-fade-bg: var(--page-top, var(--page));
 }
 
 .mp-shell.is-v3 .mp-scroll {

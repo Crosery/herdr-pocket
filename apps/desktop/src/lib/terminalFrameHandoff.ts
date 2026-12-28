@@ -74,31 +74,63 @@ export function paintTerminalHandoff(term: Terminal, addon: unknown, useDom: () 
   return painted;
 }
 
+/** Settle window (ms) before full-canvas backing sync runs after active terminal scrollback scrolling stops. */
+export const TERMINAL_BACKING_SCROLL_SETTLE_MS = 120;
+
 /**
  * Loss is synchronous; webglcontextlost is not. A compositor can sample
  * the discarded texture before the loss listener installs xterm's DOM rows.
  * Keep the last real buffer behind the opaque WebGL layer, at CSS resolution.
- * No readback, encoders, frame loop or copy for cursor blinks. Hidden/warm
- * terminals, transparent layers and the DOM renderer retain no backing.
+ * No readback, encoders, frame loop or copy for cursor blinks. Active scrollback
+ * full-canvas copies are debounced until scroll settles (~120ms) while fresh
+ * mounts, resizes, promotions, and in-place renders paint immediately.
  */
-export function createTerminalBacking(term: Terminal) {
+export function createTerminalBacking(term: Terminal, settleMs = TERMINAL_BACKING_SCROLL_SETTLE_MS) {
   let surface: CanvasRenderingContext2D | null = null;
   let viewport = -1;
+  let lastStyleWidth = "";
+  let lastStyleHeight = "";
+  let settleTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingAddon: unknown = null;
+
+  function cancelPending() {
+    if (settleTimer !== null) {
+      clearTimeout(settleTimer);
+      settleTimer = null;
+    }
+    pendingAddon = null;
+  }
+
   function release() {
+    cancelPending();
     if (!surface) return;
     const { canvas } = surface;
     surface = null;
     canvas.remove();
     canvas.width = canvas.height = 0;
     viewport = -1;
+    lastStyleWidth = "";
+    lastStyleHeight = "";
   }
 
-  function paint(addon: unknown, start = 0, end = term.rows - 1) {
+  function syncBackingStyle(layer: HTMLCanvasElement, src: HTMLCanvasElement) {
+    if (lastStyleWidth !== src.style.width) {
+      layer.style.width = src.style.width;
+      lastStyleWidth = src.style.width;
+    }
+    if (lastStyleHeight !== src.style.height) {
+      layer.style.height = src.style.height;
+      lastStyleHeight = src.style.height;
+    }
+  }
+
+  function paint(addon: unknown, start = 0, end = term.rows - 1, force = false) {
     const renderer = (addon as RendererSurface | null)?._renderer;
     const src = renderer?._canvas;
     if (!src?.isConnected || !src.parentElement || !src.width || !src.height ||
         term.options.allowTransparency || term.modes.synchronizedOutputMode || renderer?._gl?.isContextLost()) return;
     if (surface && surface.canvas.parentElement !== src.parentElement) release();
+    const isFresh = !surface;
     if (!surface) {
       const layer = src.ownerDocument.createElement("canvas");
       surface = layer.getContext("2d");
@@ -112,18 +144,36 @@ export function createTerminalBacking(term: Terminal) {
     const layer = surface.canvas;
     const width = Math.ceil(parseFloat(src.style.width)) || src.width;
     const height = Math.ceil(parseFloat(src.style.height)) || src.height;
-    const moved = viewport !== term.buffer.active.viewportY;
-    viewport = term.buffer.active.viewportY;
-    if (layer.width !== width || layer.height !== height) {
+    const curViewport = term.buffer.active.viewportY;
+    const moved = viewport !== curViewport;
+    const sizeChanged = layer.width !== width || layer.height !== height;
+
+    // Debounce full-canvas copies during active scrollback scrolling when a sized backing already exists.
+    if (!force && !isFresh && !sizeChanged && moved && settleMs > 0 && typeof setTimeout === "function") {
+      viewport = curViewport;
+      pendingAddon = addon;
+      if (settleTimer !== null) clearTimeout(settleTimer);
+      settleTimer = setTimeout(() => {
+        const settledAddon = pendingAddon;
+        settleTimer = null;
+        pendingAddon = null;
+        if (settledAddon && surface) paint(settledAddon, 0, term.rows - 1, true);
+      }, settleMs);
+      return;
+    }
+
+    cancelPending();
+    viewport = curViewport;
+    if (sizeChanged) {
       layer.width = width;
       layer.height = height;
       start = 0;
       end = term.rows - 1;
     }
-    layer.style.width = src.style.width;
-    layer.style.height = src.style.height;
-    const top = moved ? 0 : Math.max(0, Math.floor(start * height / term.rows));
-    const bottom = moved ? height : Math.min(height, Math.ceil((end + 1) * height / term.rows));
+    syncBackingStyle(layer, src);
+    const full = force || isFresh || sizeChanged || moved;
+    const top = full ? 0 : Math.max(0, Math.floor(start * height / term.rows));
+    const bottom = full ? height : Math.min(height, Math.ceil((end + 1) * height / term.rows));
     if (bottom <= top) return;
     const scale = src.height / height;
     try {

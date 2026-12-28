@@ -19,34 +19,12 @@ import { useClientConfig } from "../lib/config";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import { isMockServer } from "../lib/mock";
 import { pingRelay, refreshHostSpaces, rpcCall } from "../lib/relay";
-import {
-  agentSpace,
-  allAgents,
-  clampSidebarWidth,
-  DEFAULT_SIDEBAR_WIDTH,
-  liveStore,
-  settingsStore,
-  spacedTitle,
-  updateSettings,
-  type SidebarAgentGrouping,
-  type SidebarStyleScheme,
-} from "../lib/store";
+import { agentSpace, allAgents, clampSidebarWidth, DEFAULT_SIDEBAR_WIDTH, liveStore, settingsStore, spacedTitle, updateSettings, type SidebarAgentGrouping, type SidebarStyleScheme } from "../lib/store";
 import { setInteractiveResizeActive } from "./splitMotion";
+import { isInScrollingSidebarBody, useSidebarScrollGuard } from "./sidebarScrollGuard";
 import { isDesktopUpdateBadgeVisible, updateStore } from "../lib/updates";
 import { useVisibleTick } from "../lib/layout";
-import {
-  endPanelDrag,
-  endSpaceDrag,
-  endTabDrag,
-  getActiveSpaceDrag,
-  hasSpaceDrag,
-  hasTabDrag,
-  readSpaceDrag,
-  readTabDrag,
-  startPanelDrag,
-  startSpaceDrag,
-  subscribeSpaceDrag,
-} from "../lib/fileDrag";
+import { endPanelDrag, endSpaceDrag, endTabDrag, getActiveSpaceDrag, hasSpaceDrag, hasTabDrag, readSpaceDrag, readTabDrag, startPanelDrag, startSpaceDrag, subscribeSpaceDrag } from "../lib/fileDrag";
 import { assistantStore } from "../lib/assistant";
 import { assistantAvatarStore, isLiveAvatarActive, resolveCustomAvatarDataUrl, resolveSidebarAssistantAvatarSrc } from "../lib/assistantAvatarStore";
 import { hasWorkingSubagents, isOnlySubagentsWorking, lastChange, listGroup, shortAgo, type ListGroup } from "./agentInfo";
@@ -565,13 +543,13 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
       className={`v3-row v3-agent${agentDormant ? " is-dormant" : ""}${hasSubLine && !collapsed ? " has-sub" : ""}${hasActivityRow && !collapsed ? " has-activity" : ""}${isFocusedAgent ? " selected" : isInSplit ? " in-split" : ""}${joinClass}${splitPeerClass}${group === "offline" ? " dim" : ""}`}
       title={effectiveTooltip}
 
-      onMouseEnter={() => {
+      onMouseEnter={(e) => {
+        if (isInScrollingSidebarBody(e.currentTarget)) return;
         if (showTopology && placement?.isSplit && placement.tabId) onHoverSplit(placement.tabId);
-        if (online && !agent.isShell && agent.sessionKey) {
-          scheduleSessionPrefetch(agent.deviceId, agent.key, agent.sessionKey);
-        }
+        if (online && !agent.isShell && agent.sessionKey) scheduleSessionPrefetch(agent.deviceId, agent.key, agent.sessionKey);
       }}
-      onMouseLeave={() => {
+      onMouseLeave={(e) => {
+        if (isInScrollingSidebarBody(e.currentTarget)) return;
         if (showTopology && placement?.isSplit && placement.tabId) onHoverSplit(null);
         sidebarSessionPrefetcher.cancelHover();
       }}
@@ -981,6 +959,11 @@ export const ShellSidebar = memo(function ShellSidebar({
   const showTopology = settingsStore.use((s) => s.showSidebarTopology);
   const [expandedSpaceDrawers, setExpandedSpaceDrawers] = useState<string[]>([]);
   const [hoveredSplitTabId, setHoveredSplitTabId] = useState<string | null>(null);
+  const agentsScrollGuard = useSidebarScrollGuard();
+  const spacesScrollGuard = useSidebarScrollGuard();
+  const handleHoverSplit = useCallback((tabId: string | null) => {
+    if (!agentsScrollGuard.isScrolling()) setHoveredSplitTabId((prev) => (prev === tabId ? prev : tabId));
+  }, [agentsScrollGuard]);
   const [deleteSpaceTarget, setDeleteSpaceTarget] = useState<SidebarSpace | null>(null);
   const [deletingSpace, setDeletingSpace] = useState(false);
   const [renameSpaceTarget, setRenameSpaceTarget] = useState<SidebarSpace | null>(null);
@@ -1489,7 +1472,7 @@ export const ShellSidebar = memo(function ShellSidebar({
         placement={placement}
         joinRole={joinRole}
         splitPeerHover={splitPeerHover}
-        onHoverSplit={setHoveredSplitTabId}
+        onHoverSplit={handleHoverSplit}
         onOpenAgent={handleOpenAgent}
         onContextMenuAgent={handleAgentContextMenu}
       />
@@ -1550,8 +1533,8 @@ export const ShellSidebar = memo(function ShellSidebar({
             <div
               key={`cluster-${tabId}-${first.agent.key}`}
               className={`v3-split-cluster${isClusterPeerHover ? " is-peer-hover" : ""}`}
-              onMouseEnter={() => setHoveredSplitTabId(tabId)}
-              onMouseLeave={() => hoveredSplitTabId === tabId && setHoveredSplitTabId(null)}
+              onMouseEnter={() => handleHoverSplit(tabId)}
+              onMouseLeave={() => hoveredSplitTabId === tabId && handleHoverSplit(null)}
             >
               <div className="v3-split-cluster-hd">
                 {styleScheme === "a" && !isSpaceGroup ? (
@@ -1776,7 +1759,7 @@ export const ShellSidebar = memo(function ShellSidebar({
               ) : null}
             </div>
           ) : null}
-          <div className="v3-block-body">
+          <div className="v3-block-body" onScroll={(e) => spacesScrollGuard.onScroll(e.currentTarget)} onPointerDown={(e) => spacesScrollGuard.onPointerDown(e.currentTarget)}>
             {notice && !collapsed ? (
               <div className="v3-notice" role="status">
                 <span className={`v3-dot ${link === "connecting" ? "warn" : "off"}`} />
@@ -2227,7 +2210,7 @@ export const ShellSidebar = memo(function ShellSidebar({
               </div>
             </div>
           )}
-          <div className="v3-block-body">
+          <div className="v3-block-body" onScroll={(e) => agentsScrollGuard.onScroll(e.currentTarget)} onPointerDown={(e) => agentsScrollGuard.onPointerDown(e.currentTarget)}>
             {sections.map((g) => {
               const id = `g:${g.groupKey}`;
               const isFolded = folded.includes(id) && g.groupKey !== "recent";

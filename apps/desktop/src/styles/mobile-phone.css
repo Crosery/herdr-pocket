@@ -1,19 +1,20 @@
 /* Experimental phone only. Keep the four actions on one axis, leaving the
    portrait on the true screen center even when translated copy is long. */
+.phone-home {
+  --asst-scroll-fade-bg: var(--page-top, var(--page));
+}
 .phone-home .mp-exp-asst-header {
   --hp-size: 72px;
   background: transparent;
   border: 0;
   padding-bottom: 4px;
 }
-.phone-home .mp-exp-asst-header[data-compact],
 html[data-kb-open="true"] .phone-home .mp-exp-asst-header { --hp-size: 52px; }
 .phone-home .mp-exp-asst-row.hp-hero-row {
   grid-template-columns: 88px minmax(0, 1fr) 88px;
   align-items: center;
   justify-items: center;
   height: var(--hp-size);
-  transition: height 260ms var(--ease-out);
 }
 .phone-home .mp-exp-asst-row.hp-hero-row > .hp-left-actions {
   width: 88px;
@@ -34,9 +35,7 @@ html[data-kb-open="true"] .phone-home .mp-exp-asst-header { --hp-size: 52px; }
   --hp-size: 72px;
   position: absolute;
   top: calc(var(--safe-top, env(safe-area-inset-top, 0px)) + 8px + (var(--hp-size) - 44px) / 2);
-  transition: top 260ms var(--ease-out);
 }
-.phone-home:has(.mp-exp-asst-header[data-compact]) > .pk-icon-btn.phone-home-settings,
 html[data-kb-open="true"] .phone-home > .pk-icon-btn.phone-home-settings { --hp-size: 52px; }
 .has-top-banner .phone-home > .pk-icon-btn.phone-home-settings {
   top: calc(8px + (var(--hp-size) - 44px) / 2);
@@ -77,7 +76,7 @@ html[data-kb-open="true"] .phone-home > .pk-icon-btn.phone-home-settings { --hp-
   padding: 0;
   width: var(--hp-size);
   height: var(--hp-size);
-  transition: width 260ms var(--ease-out), height 260ms var(--ease-out), transform 160ms var(--ease-out);
+  transition: transform 160ms var(--ease-out);
 }
 .phone-home .hp-hero-row .pk-icon-btn:active,
 .phone-home > .pk-icon-btn.phone-home-settings:active {
@@ -86,10 +85,14 @@ html[data-kb-open="true"] .phone-home > .pk-icon-btn.phone-home-settings { --hp-
 }
 .hp-hero .hp-portrait {
   box-shadow: 0 3px 12px var(--line-soft), 0 0 0 1px var(--line-soft);
-  animation: hp-breathe 4.8s ease-in-out infinite;
+  transform: scale(1);
+  transform-origin: center;
+  transition: transform 220ms var(--ease-out);
 }
-:root:has(.hp-identity-modal) .hp-hero .hp-portrait { opacity: 0; animation-play-state: paused; }
-@keyframes hp-breathe { 50% { transform: scale(1.032) translateY(-1px); } }
+.phone-home .mp-exp-asst-header[data-compact] .hp-hero .hp-portrait {
+  transform: scale(0.7222);
+}
+:root:has(.hp-identity-modal) .hp-hero .hp-portrait { opacity: 0; }
 
 /* The portal stays at its final geometry. Only the portrait travels from the
    measured source, so dismissing by drag, backdrop or Esc retraces the path. */
@@ -241,9 +244,11 @@ html[data-kb-open="true"] .phone-home > .pk-icon-btn.phone-home-settings { --hp-
   .hp-fields { gap: 8px; }
   .phone-home .mp-exp-asst-header,
   .phone-home > .pk-icon-btn.phone-home-settings { --hp-size: 56px; }
+  .phone-home .assistant-pane-root[data-chatui-parity="1"] .asst-stage-lower[data-stage-layout="thread"] {
+    --asst-scroll-fade-h: 12px;
+  }
   .phone-home .assistant-pane-root[data-chatui-parity="1"] .asst-chat-scroll:not(.is-welcome) {
     padding-top: 12px;
-    mask-image: linear-gradient(to bottom, transparent, currentColor 12px);
   }
 }
 @media (prefers-reduced-motion: reduce) {

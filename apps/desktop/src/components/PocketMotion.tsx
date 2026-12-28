@@ -1,6 +1,6 @@
 import {
-  createContext, memo, useContext, useLayoutEffect, useRef, useState,
-  type ReactElement, type ReactNode, type RefObject,
+  createContext, memo, useCallback, useContext, useLayoutEffect, useRef, useState,
+  type KeyboardEvent as ReactKeyboardEvent, type ReactElement, type ReactNode, type RefObject,
 } from "react";
 import { animate } from "motion";
 import { motion, MotionConfig, useReducedMotion } from "motion/react";
@@ -115,21 +115,40 @@ export function trackTraceHeight(content: HTMLElement, onSize: (height: number) 
   };
 }
 
-/** Observe the natural content, not the animated shell. One allocation per visible resize;
- * no React state per frame and no scrolling or timers while the tab is hidden. */
-export const PocketTraceMotion = memo(function PocketTraceMotion({ children }: { children: ReactNode }) {
+/**
+ * Observe the natural content, not the animated shell. One allocation per visible resize;
+ * no React state per frame and no scrolling or timers while the tab is hidden.
+ * Settled historical traces (`active === false`) NEVER attach IntersectionObserver or mutate
+ * inline `height`/`overflow` during passive scroll; height locking engages only while actively
+ * streaming (`active === true`) or when the user explicitly interacts to toggle a trace.
+ */
+export const PocketTraceMotion = memo(function PocketTraceMotion({
+  children,
+  active: traceActive = false,
+}: {
+  children: ReactNode;
+  active?: boolean;
+}) {
   const shell = useRef<HTMLDivElement>(null);
   const body = useRef<HTMLDivElement>(null);
   const play = useContext(active);
+  const interactionCleanupRef = useRef<(() => void) | null>(null);
+
   useLayoutEffect(() => {
     const target = shell.current, content = body.current;
-    if (!play || !target || !content || typeof ResizeObserver === "undefined") return;
+    if (!play || !traceActive || !target || !content || typeof ResizeObserver === "undefined") {
+      if (!traceActive && !interactionCleanupRef.current && target) {
+        target.style.removeProperty("height");
+        target.style.removeProperty("overflow");
+      }
+      return;
+    }
+    interactionCleanupRef.current?.();
+    interactionCleanupRef.current = null;
     let disconnect: (() => void) | undefined;
     let cancel: (() => void) | undefined;
     return observeTrace(target, visible => {
       if (visible && !disconnect) {
-        // Hold the previous height until the scheduled write so content never jumps
-        // to its final size for a single frame before the spring begins.
         target.style.height = content.offsetHeight + "px";
         target.style.overflow = "clip";
         disconnect = trackTraceHeight(content, next => {
@@ -153,8 +172,73 @@ export const PocketTraceMotion = memo(function PocketTraceMotion({ children }: {
         target.style.removeProperty("overflow");
       }
     });
-  }, [play]);
-  return <div ref={shell} className="pk-trace-motion"><div ref={body}>{children}</div></div>;
+  }, [play, traceActive]);
+
+  useLayoutEffect(() => () => {
+    interactionCleanupRef.current?.();
+    interactionCleanupRef.current = null;
+  }, []);
+
+  const armUserToggleTransition = useCallback(() => {
+    if (!play || traceActive || typeof ResizeObserver === "undefined") return;
+    const target = shell.current, content = body.current;
+    if (!target || !content) return;
+    interactionCleanupRef.current?.();
+    let cancel: (() => void) | undefined;
+    let resized = false;
+    let idleRaf1: number | null = null;
+    let idleRaf2: number | null = null;
+    target.style.height = content.offsetHeight + "px";
+    target.style.overflow = "clip";
+    const teardown = () => {
+      if (idleRaf1 !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(idleRaf1);
+      if (idleRaf2 !== null && typeof cancelAnimationFrame === "function") cancelAnimationFrame(idleRaf2);
+      idleRaf1 = idleRaf2 = null;
+      disconnect();
+      cancel?.();
+      cancel = undefined;
+      target.style.removeProperty("height");
+      target.style.removeProperty("overflow");
+      if (interactionCleanupRef.current === teardown) interactionCleanupRef.current = null;
+    };
+    const disconnect = trackTraceHeight(content, next => {
+      resized = true;
+      const from = target.offsetHeight;
+      cancel?.();
+      const tween = animate(target, { height: [from, next] }, settle);
+      const stop = () => tween.stop();
+      cancel = stop;
+      void tween.then(() => {
+        if (cancel !== stop) return;
+        teardown();
+      });
+    });
+    interactionCleanupRef.current = teardown;
+    if (typeof requestAnimationFrame === "function") {
+      idleRaf1 = requestAnimationFrame(() => {
+        idleRaf1 = null;
+        idleRaf2 = requestAnimationFrame(() => {
+          idleRaf2 = null;
+          if (!resized) teardown();
+        });
+      });
+    }
+  }, [play, traceActive]);
+
+  const handleKeyDownCapture = useCallback((e: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "Enter" || e.key === " ") armUserToggleTransition();
+  }, [armUserToggleTransition]);
+
+  return (
+    <div
+      ref={shell}
+      className="pk-trace-motion"
+      onPointerDownCapture={armUserToggleTransition}
+      onKeyDownCapture={handleKeyDownCapture}
+    >
+      <div ref={body}>{children}</div>
+    </div>
+  );
 });
 
 export function PocketDisclosure({ title, description, icon, children, defaultOpen = false, sectionId }: {

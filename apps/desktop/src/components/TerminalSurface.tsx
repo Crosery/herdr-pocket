@@ -2238,7 +2238,7 @@ export function TerminalSurface({
         });
         wakeTerminalRendererImmediate(term);
         if (wasAtBottomRef.current) snapTerminalViewportImmediate(term, true, 0);
-        if (paintTerminalHandoff(term, addon, fallbackToDom)) backing.paint(addon);
+        if (paintTerminalHandoff(term, addon, fallbackToDom)) backing.paint(addon, 0, term.rows - 1, true);
       } catch {
         fallbackToDom();
       }
@@ -2406,7 +2406,7 @@ export function TerminalSurface({
         baseY: term.buffer.normal.baseY,
         viewportY: term.buffer.normal.viewportY,
         hasUserScrollUpIntent: scrollbarDraggingRef.current || now <= userScrollUpUntilRef.current,
-        hasUserScrollAdjustIntent: scrollbarDraggingRef.current || now <= userScrollAdjustUntilRef.current,
+        hasUserScrollAdjustIntent: scrollbarDraggingRef.current || now <= userScrollAdjustUntilRef.current, allowNearBottomSnap: false,
       });
       wasAtBottomRef.current = next.wasAtBottom;
       savedOffsetFromBottomRef.current = next.savedOffsetFromBottom;
