@@ -3416,7 +3416,7 @@ export class Relay {
                 ? formatUserModelDisplayName(this.eff.view.models[0].model)
                 : "";
           const greeting = this.assistant.ensureOnboardingGreeting({
-            name: normalizedName || this.eff.name || "小羊",
+            name: normalizedName || this.eff.view.name,
             engineLabel,
             onlineHosts,
             activeAgents,

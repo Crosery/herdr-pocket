@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
+import { lazy, Suspense, memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { AlertCircle, AppWindow, Bot, Fingerprint, Laptop, MessageSquare, Moon, QrCode, Server, Settings, Sun, X } from "lucide-react";
 import { parsePairLink, parseTeaInviteLink, type IdentityHintResponse, type PairResponse } from "@herdr-pocket/protocol";
 import { overlayStore, PocketBadge, PocketButton, PocketErrorBoundary, PocketInput, PocketModal, ToastProvider, useToast } from "./components/PocketUI";
@@ -26,13 +26,8 @@ import { useBotCollaborationLifecycle } from "./lib/botLifecycle";
 import { detectPlatform, getHostdStatus, isH5Web, isHarmony, isTauri, loadSession, resolveDocumentPlatformAttr } from "./lib/bridge";
 import { initH5Pwa } from "./lib/pwa";
 import {
-  fetchIdentityHint,
-  inferRelayUrlFromLocation,
-  isPasskeySupported,
-  recognizeWebDevice,
-  reconfirmWithPasskey,
-  registerDevicePasskey,
-  trySilentReconfirm,
+  fetchIdentityHint, inferRelayUrlFromLocation, isPasskeySupported, recognizeWebDevice,
+  reconfirmWithPasskey, registerDevicePasskey, trySilentReconfirm,
 } from "./lib/h5Identity";
 import { isMockServer } from "./lib/mock";
 import { native, type TrafficLightMetrics } from "./lib/native";
@@ -50,18 +45,8 @@ import { hydrateWorkspaceState } from "./lib/workspacePersist";
 import { portalStore } from "./lib/portalClient";
 import { startAutoUpdateChecks } from "./lib/updates";
 import {
-  answerJoinRequest,
-  applyAuthenticatedPairResponse,
-  completePairing,
-  getActiveToken,
-  getJoinRequest,
-  pairWithLocalHostWithin,
-  pingRelay,
-  setTutorialStatus,
-  signOut,
-  startLocalDirectOnly,
-  startRelayLink,
-  stopRelayLink,
+  answerJoinRequest, applyAuthenticatedPairResponse, completePairing, getActiveToken, getJoinRequest,
+  pairWithLocalHostWithin, pingRelay, setTutorialStatus, signOut, startLocalDirectOnly, startRelayLink, stopRelayLink,
 } from "./lib/relay";
 import { allAgents, applyThemeAttribute, liveStore, settingsStore, spacedTitle, updateSettings } from "./lib/store";
 import { useEnergyAttributes, useViewportTier } from "./lib/layout";
@@ -75,13 +60,10 @@ import { demoQuestion } from "./lib/onboarding";
 import { openAgentTab, setWorkbenchMode, shellStore, tabLeaves } from "./shell/shellStore";
 import { TeaHouseFriendConfirmModal } from "./components/TeaHouseSurface";
 import {
-  checkLocationForTeaInvite,
-  dismissTeaIncomingAlert,
-  handleIncomingTeaInviteUrl,
-  openTeaRoomFromAlert,
-  resolveTeaAvatarSrc,
-  teaHouseStore,
+  checkLocationForTeaInvite, dismissTeaIncomingAlert, handleIncomingTeaInviteUrl,
+  openTeaRoomFromAlert, resolveTeaAvatarSrc, teaHouseStore,
 } from "./lib/teaHouse";
+import { rememberInferredRelay, useFirstChatAdmission } from "./components/first/useFirstChatAdmission";
 import { logger } from "./lib/log";
 import { shouldDesktopShellYieldKeyToMonaco } from "./lib/monacoSetup";
 import { scheduleMonacoIdlePrewarm } from "./lib/monacoPrewarm";
@@ -98,6 +80,9 @@ import { dispatchPaneFind, extractSingleLineSelection, isAnyPaneFindOpen } from 
 import { terminalOwnsCtrlK } from "./lib/termKeys";
 import { attachHudToVoiceCall, dismissVoiceMessage, hangupVoiceCall, setVoiceMuted, startVoiceCall, voiceCallStore } from "./lib/voiceCall";
 
+declare const __FIRST_CHAT__: boolean;
+const firstChat = typeof __FIRST_CHAT__ !== "undefined" && __FIRST_CHAT__;
+const FirstEntry = lazy(()=>import("./components/first/FirstEntry"));
 type TabId = "assistant" | "agents" | "devices" | "workbench" | "settings";
 type Boot = "loading" | "auto" | "ready";
 
@@ -250,6 +235,7 @@ function PocketAppShell() {
   const lifecycleLegacyFallback = liveStore.use((s) => s.lifecycleLegacyFallback);
   const assistantCfg = assistantConfigStore.use((s) => s.config);
   const assistantCfgLoaded = assistantConfigStore.use((s) => s.loaded);
+  const admitFirst = useFirstChatAdmission(firstChat);
   const manualAssistantOnboardingOpen = assistantOnboardingModalStore.use((s) => s.manualOpen);
   const assistantOnboardingDismissSeq = assistantOnboardingModalStore.use((s) => s.dismissSeq);
   const tutorialReplayOpen = tutorialReplayStore.use((s) => s.open);
@@ -352,7 +338,7 @@ function PocketAppShell() {
   });
   const activeAssistantOnboardingMode: "auto" | "manual" | null = manualAssistantOnboardingOpen
     ? "manual"
-    : showAutoAssistantOnboarding
+    : showAutoAssistantOnboarding && !(firstChat && (!assistantCfgLoaded || assistantCfg?.firstConversation))
       ? "auto"
       : null;
 
@@ -361,7 +347,7 @@ function PocketAppShell() {
       server &&
       !guide &&
       !tutorialReplayOpen &&
-      !activeAssistantOnboardingMode &&
+      !activeAssistantOnboardingMode && !(firstChat && showAutoAssistantOnboarding) &&
       tutorialStatus === 0 &&
       (tutorialServerSynced || tutorialGraceElapsed),
   );
@@ -725,7 +711,7 @@ function PocketAppShell() {
           const hint = await fetchIdentityHint(inferred);
           if (!alive) return;
           setH5Hint(hint);
-          if (!settingsStore.get().lastServer) {
+          if (!settingsStore.get().lastServer && rememberInferredRelay(firstChat,hint)) {
             updateSettings({ lastServer: inferred });
           }
         }
@@ -754,7 +740,7 @@ function PocketAppShell() {
         if (!alive) return;
         toast(`已用这台电脑的 hrp 登录连上 ${(local.server ?? "").replace(/^https?:\/\//, "")}`);
         logger.info("startup", "connected through the local herdr-pocket login");
-        if (settingsStore.get().onboarding !== "done") setGuide({ step: "phone", error: null });
+        if (!firstChat && settingsStore.get().onboarding !== "done") setGuide({ step: "phone", error: null });
       } catch (err) {
         if (!alive) return;
         const msg = (err as Error).message;
@@ -923,7 +909,10 @@ function PocketAppShell() {
   }, []);
   const handlePairPhone = useCallback(() => setPairOpen(true), []);
   const handleConnectRelay = useCallback(() => setRelayOpen(true), []);
-  const handleReopenGuide = useCallback(() => setGuide({ step: "welcome", error: null }), []);
+  const handleReopenGuide = useCallback(() => {
+    if(firstChat && !settingsStore.get().server && !settingsStore.get().lastServer && !settingsStore.get().tutorialStatus){setFirstGuideClosed(false);updateSettings({onboarding:"new"});}
+    else setGuide({ step: "welcome", error: null });
+  }, []);
   const handleCloseCmd = useCallback(() => setCmdOpen(false), []);
 
   const openDemoQuestion = () => {
@@ -955,6 +944,18 @@ function PocketAppShell() {
     );
   }
 
+  const paired = (res?: PairResponse) => {
+    setAutoError(null);
+    const srv = settingsStore.get().server;
+    if (srv) maybePromptH5Passkey(srv, res);
+    if (firstChat && res) handleMobileTab("assistant");
+  };
+  if (admitFirst && !guide && !pendingApproveId && !firstGuideClosed && !manualAssistantOnboardingOpen &&
+    (!server ? !autoError && !h5Hint?.anchored && !h5Hint?.passkeyLinked : showAutoAssistantOnboarding)) {
+    return <Suspense fallback={<div className="boot-screen"><TitlebarStrip/><XiaoyangOrb mood="hello" size={88}/></div>}><TitlebarStrip/>
+      <FirstEntry paired={!!server} onPaired={paired} onLeave={()=>setFirstGuideClosed(true)}/>
+    </Suspense>;
+  }
   if (!server && isH5Web()) {
     const recognized = recognizeWebDevice();
     return (
@@ -973,12 +974,9 @@ function PocketAppShell() {
             hideDeviceBanner
             initialError={autoError}
             initialHint={h5Hint}
-            onConnected={(res) => {
-              setAutoError(null);
-              const srv = settingsStore.get().server;
-              if (srv) maybePromptH5Passkey(srv, res);
-            }}
+            onConnected={paired}
           />
+          {firstChat && firstGuideClosed && <PocketButton variant="ghost" onClick={handleReopenGuide} data-testid="first-reopen">返回对话</PocketButton>}
           <H5InstallAppCard compact />
         </div>
       </div>
@@ -994,7 +992,7 @@ function PocketAppShell() {
           key={autoError ?? "guide"}
           initialStep={autoError || onboarding !== "new" ? "relay" : "welcome"}
           initialError={autoError}
-          onClose={() => setAutoError(null)}
+          onClose={() => firstChat && firstGuideClosed ? handleReopenGuide() : setAutoError(null)}
         />
       </>
     );

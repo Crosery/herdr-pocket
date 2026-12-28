@@ -1,5 +1,7 @@
 import type { SpaceInfo } from "./workspaceImport.ts";
 export * from "./workspaceImport.ts";
+export * from "./firstConversation.ts";
+export { PAIR_CODE_WORDS } from "./pairingMaterial.ts";
 export * from "./projectStatus.ts";
 export * from "./projectHandoff.ts";
 export * from "./guardedIdleClose.ts";
@@ -4056,9 +4058,8 @@ export interface AssistantWebhookTool {
 }
 
 export const MAX_SYNCED_AVATAR_ID_LEN = 64;
-export const MAX_SYNCED_ASSISTANT_CUSTOM_NAME_LEN = 20;
+import { MAX_SYNCED_ASSISTANT_CUSTOM_NAME_LEN } from "./firstMeetingNotes.ts";
 const SYNCED_AVATAR_ID_RE = /^(?:[a-z0-9][a-z0-9_-]{0,63}|live-rig:[a-z0-9][a-z0-9_-]{0,54})$/i;
-
 export function normalizeSyncedAvatarId(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
   const trimmed = raw.trim();
@@ -4730,8 +4731,8 @@ export function recordFeatureAnnouncementReceipt(
 export interface AssistantConfigView {
   /** Goes up with every change; a change sent with an older `rev` is refused (someone else changed it first). */
   rev: number;
-  /** The assistant's name, as it calls itself. */
   name: string;
+  firstConversation?: "unnamed" | "established"; // Explicit install evidence. Never infer from a display name.
   providers: ProviderView[];
   /** Tried in this order: the first is the main model, the rest step in when one fails or stays silent. */
   models: ModelRef[];
@@ -6334,7 +6335,6 @@ export type JoinClaim = { status: "pending" } | { status: "denied" } | ({ status
 // Links. QR codes carry an https page on the relay (`<server>/p/<code>`, `<server>/j/<id>`),
 // so any camera can open them; the page hands the same data to the app through its own
 // scheme (`herdrpocket://pair?...`, `herdrpocket://join?...`). The app reads both forms.
-
 const PAIR_CODE = /^[A-Za-z]{2,8}-?\d{2,8}$/;
 const JOIN_ID = /^[A-Za-z0-9_-]{8,32}$/;
 const trimSlash = (s: string) => s.trim().replace(/\/+$/, "");
