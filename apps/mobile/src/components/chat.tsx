@@ -133,6 +133,7 @@ import {
   resolveMobileScrollFabVisibility,
 } from "../lib/mobileUiHelpers";
 import { MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX } from "../lib/chatViewportAnchor";
+import { CHAT_SCROLL_EVENT_THROTTLE_MS, beginChatJumpToStart, beginChatScrollDrag, beginChatScrollMomentum, beginChatScrollToBottom, canRunChatKeepReading, clearChatScrollToBottom, createChatScrollGuardState, endChatScrollDrag, endChatScrollMomentum, isChatScrollGestureActive, pinChatScrollAtBottom, recordChatScrollCorrection, shouldCaptureChatHoldOnScroll, shouldSettleChatToBottom, type MobileChatScrollGuardState } from "../lib/mobileScrollStability";
 import { openSub, SUB_STATUS, type Crumb } from "../lib/subnav";
 import { parseTerminalChatTranscript } from "../lib/terminalChat";
 import { usePalette } from "../theme/theme";
@@ -2744,7 +2745,7 @@ function SessionChatView({
       setSessionCleared(true);
       setClearedNotice(notice);
       setAnchorId(null);
-      stick.current = true;
+      scrollGuardRef.current = pinChatScrollAtBottom(scrollGuardRef.current);
       qc.removeQueries({ queryKey: ["session.events", agent.key] });
       setSessionState((prev) => ({
         agentKey: agent.key,
@@ -3273,32 +3274,20 @@ function SessionChatView({
 
   const listRef = useRef<FlashListRef<ListRow>>(null);
   const busyRef = useRef(false);
-  /** Until this time, keep pushing to the top as rows get measured (virtualised list). */
-  const toTopUntil = useRef(0);
   const [jumping, setJumping] = useState<{ loaded: number } | null>(null);
   const [capped, setCapped] = useState(false);
   // Inverted list: offset 0 is the newest message. The offset lives in a ref and only crossing
   // an edge or overflow state re-renders, so scrolling stays smooth without per-frame React updates.
   const view = useRef({ y: 0, h: 0, content: 0 });
   const [edges, setEdges] = useState({ bottom: true, top: true, contentHeight: 0, viewportHeight: 0 });
-  /**
-   * At the newest message: the list stays there when it grows (new rows, the working badge) or
-   * shrinks (keyboard, the choice card). Only the user's own scrolling leaves it; the list's own
-   * moves while it lays out rows do not.
-   */
-  const stick = useRef(true);
-  const dragging = useRef(false);
-  const scrollingToBottomRef = useRef(false);
+  const scrollGuardRef = useRef<MobileChatScrollGuardState>(createChatScrollGuardState());
   const scrollToBottomTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const beginAnimatedScrollToBottom = useCallback(() => {
-    stick.current = true;
-    dragging.current = false;
-    toTopUntil.current = 0;
-    scrollingToBottomRef.current = true;
+    scrollGuardRef.current = beginChatScrollToBottom(scrollGuardRef.current);
     if (scrollToBottomTimerRef.current !== null) clearTimeout(scrollToBottomTimerRef.current);
     scrollToBottomTimerRef.current = setTimeout(() => {
       scrollToBottomTimerRef.current = null;
-      scrollingToBottomRef.current = false;
+      scrollGuardRef.current = clearChatScrollToBottom(scrollGuardRef.current);
     }, SCROLL_TO_BOTTOM_GUARD_MS);
     listRef.current?.scrollToOffset({ offset: 0, animated: true });
     setEdges((e) => (e.bottom ? e : { ...e, bottom: true }));
@@ -3308,12 +3297,11 @@ function SessionChatView({
   useEffect(() => {
     const opened = keyboardOpen && !prevKbOpenRef.current;
     prevKbOpenRef.current = keyboardOpen;
-    if (!opened || !active || !stick.current) return;
-    dragging.current = false;
-    toTopUntil.current = 0;
+    if (!opened || !active || !scrollGuardRef.current.stick) return;
+    scrollGuardRef.current = pinChatScrollAtBottom(scrollGuardRef.current);
     listRef.current?.scrollToOffset({ offset: 0, animated: false });
     const raf = requestAnimationFrame(() => {
-      if (stick.current && !dragging.current) {
+      if (scrollGuardRef.current.stick && !isChatScrollGestureActive(scrollGuardRef.current, Date.now())) {
         listRef.current?.scrollToOffset({ offset: 0, animated: false });
       }
     });
@@ -3326,13 +3314,11 @@ function SessionChatView({
     const added = latestSend && latestSend !== seenSend.current && sendsAll?.at(-1)?.state === "sending";
     seenSend.current = latestSend;
     if (!added) return;
-    const wasAtBottom = stick.current && view.current.y <= MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX;
+    const wasAtBottom = scrollGuardRef.current.stick && view.current.y <= MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX;
     if (!wasAtBottom) {
       beginAnimatedScrollToBottom();
     } else {
-      stick.current = true;
-      dragging.current = false;
-      toTopUntil.current = 0;
+      scrollGuardRef.current = pinChatScrollAtBottom(scrollGuardRef.current);
       setEdges((e) => (e.bottom ? e : { ...e, bottom: true }));
     }
   }, [beginAnimatedScrollToBottom, latestSend, sendsAll]);
@@ -3341,8 +3327,8 @@ function SessionChatView({
     const bottom = y < 48;
     const top = content <= 0 || h <= 0 || y + h >= content - 48;
     const nextCanScroll = h > 0 && content > h + MOBILE_SCROLL_OVERFLOW_EPSILON_PX;
-    if (scrollingToBottomRef.current && y <= MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX) {
-      scrollingToBottomRef.current = false;
+    if (scrollGuardRef.current.scrollingToBottom && y <= MOBILE_CHAT_BOTTOM_OFFSET_THRESHOLD_PX) {
+      scrollGuardRef.current = clearChatScrollToBottom(scrollGuardRef.current);
       if (scrollToBottomTimerRef.current !== null) {
         clearTimeout(scrollToBottomTimerRef.current);
         scrollToBottomTimerRef.current = null;
@@ -3354,14 +3340,7 @@ function SessionChatView({
       return { bottom, top, contentHeight: content, viewportHeight: h };
     });
   }, []);
-  /**
-   * Away from the newest message, the row at the top of the screen holds its place while rows under it
-   * grow or arrive (a streamed reply, a new message), as in a list that is not inverted. FlashList's own
-   * keeping anchors the row at the bottom edge, which an inverted list turns into the newest row; so it
-   * is off, and this anchors the top row's far end instead (the end that stays put while a row grows).
-   */
   const hold = useRef<{ key: string; rel: number } | null>(null);
-  const corrected = useRef(0);
   const captureHold = useCallback(() => {
     const list = listRef.current;
     if (!list) return;
@@ -3373,14 +3352,15 @@ function SessionChatView({
   const keepReading = useCallback(() => {
     const list = listRef.current;
     const h = hold.current;
-    if (!list || !h || stick.current || dragging.current || Date.now() < toTopUntil.current) return;
+    const nowMs = Date.now();
+    if (!list || !h || !canRunChatKeepReading(scrollGuardRef.current, nowMs)) return;
     const at = list.props.data?.findIndex((r) => r.id === h.key) ?? -1;
     const l = at < 0 ? undefined : list.getLayout(at);
     if (!l) return;
     const target = l.y + l.height + list.getFirstItemOffset() - h.rel;
     if (Math.abs(target - view.current.y) < 0.5) return;
     view.current.y = target;
-    corrected.current = Date.now();
+    scrollGuardRef.current = recordChatScrollCorrection(scrollGuardRef.current, nowMs);
     list.scrollToOffset({ offset: target, animated: false });
   }, []);
   const onScroll = useCallback(
@@ -3388,27 +3368,28 @@ function SessionChatView({
       const { contentOffset, layoutMeasurement, contentSize } = e.nativeEvent;
       view.current = { y: contentOffset.y, h: layoutMeasurement.height, content: contentSize.height };
       measureEdges();
-      // Re-anchor on the user's own scrolling, and on a jump once it settles; not on the echo of a correction.
-      if (dragging.current || (!stick.current && Date.now() - corrected.current > 150 && Date.now() >= toTopUntil.current)) captureHold();
+      if (shouldCaptureChatHoldOnScroll(scrollGuardRef.current, Date.now())) captureHold();
     },
     [measureEdges, captureHold],
   );
-  /** The user let go (no fling) or a fling stopped: take its final offset, then stop following the finger. */
-  const endScroll = useCallback(
+  const onListScrollEndDrag = useCallback(
     (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      scrollGuardRef.current = endChatScrollDrag(scrollGuardRef.current, { offsetY: e.nativeEvent.contentOffset.y, velocityY: e.nativeEvent.velocity?.y, nowMs: Date.now() });
       onScroll(e);
-      dragging.current = false;
-      if (!scrollingToBottomRef.current) stick.current = view.current.y < 48;
     },
     [onScroll],
   );
-  /**
-   * The content or the list's height changed: keep to the top (jump to start), or back to the newest
-   * message if the user let go just short of it. At offset 0 nothing is needed: the list grows away from it.
-   */
+  const onListMomentumEnd = useCallback(
+    (e: NativeSyntheticEvent<NativeScrollEvent>) => {
+      scrollGuardRef.current = endChatScrollMomentum(scrollGuardRef.current, { offsetY: e.nativeEvent.contentOffset.y });
+      onScroll(e);
+    },
+    [onScroll],
+  );
   const settle = useCallback(() => {
-    if (Date.now() < toTopUntil.current) listRef.current?.scrollToEnd({ animated: false });
-    else if (stick.current && !dragging.current && !scrollingToBottomRef.current && view.current.y > 0) {
+    const nowMs = Date.now();
+    if (nowMs < scrollGuardRef.current.toTopUntilMs) listRef.current?.scrollToEnd({ animated: false });
+    else if (shouldSettleChatToBottom(scrollGuardRef.current, view.current.y, nowMs)) {
       listRef.current?.scrollToOffset({ offset: 0, animated: false });
       setEdges((e) => (e.bottom ? e : { ...e, bottom: true }));
       return;
@@ -3558,8 +3539,7 @@ function SessionChatView({
       busyRef.current = false;
       if (!mountedRef.current) return;
       setJumping(null);
-      toTopUntil.current = Date.now() + 4000;
-      stick.current = false;
+      scrollGuardRef.current = beginChatJumpToStart(scrollGuardRef.current, Date.now() + 4000);
       hold.current = null;
       const t1 = setTimeout(() => {
         if (!mountedRef.current) return;
@@ -3567,7 +3547,7 @@ function SessionChatView({
       }, 120);
       const t2 = setTimeout(() => {
         if (!mountedRef.current) return;
-        if (!stick.current && !dragging.current) captureHold();
+        if (!scrollGuardRef.current.stick && !isChatScrollGestureActive(scrollGuardRef.current, Date.now())) captureHold();
       }, 4100);
       jumpTimersRef.current.push(t1, t2);
     }
@@ -3599,11 +3579,10 @@ function SessionChatView({
   const onListContentSizeChange = useCallback((_: number, height: number) => { view.current.content = height; settle(); }, [settle]);
   const onListLayout = useCallback((e: { nativeEvent: { layout: { height: number } } }) => { view.current.h = e.nativeEvent.layout.height; settle(); }, [settle]);
   const onListScrollBeginDrag = useCallback(() => {
-    toTopUntil.current = 0; stick.current = false; scrollingToBottomRef.current = false;
     if (scrollToBottomTimerRef.current !== null) { clearTimeout(scrollToBottomTimerRef.current); scrollToBottomTimerRef.current = null; }
-    dragging.current = true;
+    scrollGuardRef.current = beginChatScrollDrag(scrollGuardRef.current);
   }, []);
-  const onListMomentumBegin = useCallback(() => { dragging.current = true; }, []);
+  const onListMomentumBegin = useCallback(() => { scrollGuardRef.current = beginChatScrollMomentum(scrollGuardRef.current); }, []);
   const hasNonPendingRows = useMemo(() => rows.some((row) => row.type !== "pending"), [rows]);
   const listFooterElement = useMemo(
     () => more ? (
@@ -3681,14 +3660,13 @@ function SessionChatView({
           onEndReached={loadOlder}
           onEndReachedThreshold={1.5}
           onScroll={onScroll}
-          scrollEventThrottle={64}
+          scrollEventThrottle={CHAT_SCROLL_EVENT_THROTTLE_MS}
           onContentSizeChange={onListContentSizeChange}
           onLayout={onListLayout}
           onScrollBeginDrag={onListScrollBeginDrag}
-          // A slow drag ends without momentum; a fling's momentum is still the user's scroll.
-          onScrollEndDrag={endScroll}
+          onScrollEndDrag={onListScrollEndDrag}
           onMomentumScrollBegin={onListMomentumBegin}
-          onMomentumScrollEnd={endScroll}
+          onMomentumScrollEnd={onListMomentumEnd}
           ListFooterComponent={listFooterElement}
           keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
           keyboardShouldPersistTaps="handled"

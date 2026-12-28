@@ -26,6 +26,7 @@ import {
 import { reviewSchedule } from "./useSessionInbox";
 import { pendingSchedule, sessionPreview } from "../../lib/sessionAttention";
 import { openAgentGuarded } from "../../lib/mobileNavGuard";
+import { HERO_LAYOUT_HEIGHT_DP } from "../../lib/mobileScrollStability";
 import type { PhoneHeroProps } from "./PhoneAssistantHero";
 import { ExperimentalActiveRoomView } from "./ExperimentalActiveRoomView";
 import {
@@ -354,8 +355,8 @@ function HeaderPortrait({ fallback, ...props }: PhoneHeroProps & { fallback: () 
     return () => { mounted = false; };
   }, [Hero]);
   return Hero ? <Hero {...props} /> : (
-    <Pressable accessibilityRole="button" accessibilityLabel={`切换${props.name}的形象`} onPress={fallback}>
-      {props.renderCompanion(72)}
+    <Pressable accessibilityRole="button" accessibilityLabel={`切换${props.name}的形象`} onPress={fallback} style={styles.heroFrame}>
+      {props.renderCompanion(HERO_LAYOUT_HEIGHT_DP)}
     </Pressable>
   );
 }
@@ -591,7 +592,8 @@ export function ExperimentalAssistantHub({
 const styles = StyleSheet.create({
   fallbackSheet: { position: "absolute", left: 0, right: 0, bottom: 0, top: 0, justifyContent: "flex-end", zIndex: 40 },
   fallbackSheetCard: { maxHeight: "76%", borderTopLeftRadius: radius.xl, borderTopRightRadius: radius.xl, padding: space.lg },
-  headerRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", minHeight: 48 },
+  headerRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", height: HERO_LAYOUT_HEIGHT_DP },
+  heroFrame: { width: HERO_LAYOUT_HEIGHT_DP, height: HERO_LAYOUT_HEIGHT_DP, alignItems: "center", justifyContent: "center" },
   headerSide: { width: 88, flexDirection: "row", alignItems: "center" },
   slotBtn: { width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center" },
   centerCluster: { flex: 1, minWidth: 0, alignItems: "center", justifyContent: "center" },

@@ -8,7 +8,8 @@ import Animated, {
 import { scheduleOnRN } from "react-native-worklets";
 import * as Haptics from "expo-haptics";
 import { canStartSheetSwipeDown, clampSheetDragOffset, shouldDismissSheetSwipe } from "../../lib/sheetSwipe";
-import { CONDENSED, PORTRAIT, type createHeroScroll } from "../../lib/phoneHeroScroll";
+import { PORTRAIT, type createHeroScroll } from "../../lib/phoneHeroScroll";
+import { resolveHeroOriginVisualSize, resolveHeroPortraitScale } from "../../lib/mobileScrollStability";
 import { usePalette } from "../../theme/theme";
 import { motion, radius, space } from "../../theme/tokens";
 import { POCKET_SPRING, useReducedMotionFlag } from "../../theme/pocketMotion";
@@ -39,7 +40,8 @@ export function PhoneAssistantHero(props: PhoneHeroProps) {
   const reducedLive = useReducedMotionFlag();
   const reduced = reducedAtStart || reducedLive;
   const breath = useSharedValue(1);
-  const size = useSharedValue(PORTRAIT);
+  const scale = useSharedValue(1);
+  const lastScaleTargetRef = useRef(1);
 
   useEffect(() => {
     const sub = AppState.addEventListener("change", state => setForeground(state === "active"));
@@ -55,21 +57,37 @@ export function PhoneAssistantHero(props: PhoneHeroProps) {
   }, [active, foreground, origin, reduced, compact, breath]);
   useEffect(() => {
     const move = (small: boolean) => {
-      const target = small || compact ? CONDENSED : PORTRAIT;
-      size.set(reduced ? target : withSpring(target, POCKET_SPRING.snappy));
+      const target = resolveHeroPortraitScale(small || compact);
+      if (reduced) {
+        lastScaleTargetRef.current = target;
+        scale.set(target);
+        return;
+      }
+      if (target === lastScaleTargetRef.current) return;
+      lastScaleTargetRef.current = target;
+      scale.set(withSpring(target, POCKET_SPRING.snappy));
     };
-    if (scroll) return scroll.subscribe(move);
+    if (scroll) {
+      const unsubscribe = scroll.subscribe(move);
+      return () => {
+        unsubscribe();
+        cancelAnimation(scale);
+      };
+    }
     move(false);
-  }, [compact, reduced, size, scroll]);
-  const frame = useAnimatedStyle(() => ({ height: size.get(), width: size.get() }));
-  const image = useAnimatedStyle(() => ({ transform: [{ scale: (size.get() / PORTRAIT) * breath.get() }] }));
+    return () => cancelAnimation(scale);
+  }, [compact, reduced, scale, scroll]);
+  // GPU-only transform animation: outer frame keeps fixed PORTRAIT height so scrolling never triggers Yoga relayout.
+  const image = useAnimatedStyle(() => ({ transform: [{ scale: scale.get() * breath.get() }] }));
   const close = useCallback(() => setOrigin(null), []);
   const open = () => {
     if (!active || origin) return;
     Keyboard.dismiss();
     if (!reduced) void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
     ref.current?.measureInWindow((x, y, width, height) => {
-      if (width && height) setOrigin({ x: x + width / 2, y: y + height / 2, size: height });
+      if (width && height) {
+        setOrigin({ x: x + width / 2, y: y + height / 2, size: resolveHeroOriginVisualSize(height, scale.get()) });
+      }
     });
   };
 
@@ -80,9 +98,9 @@ export function PhoneAssistantHero(props: PhoneHeroProps) {
         accessibilityRole="button" accessibilityLabel={`编辑${name}的身份，${status}`} accessibilityState={{ expanded: !!origin }}
         style={({ pressed }) => ({ opacity: origin ? 0 : pressed ? .78 : 1 })}
       >
-        <Animated.View style={[styles.center, frame]}>
+        <View style={styles.frame}>
           <Animated.View style={[styles.portrait, image]}>{renderCompanion(PORTRAIT)}</Animated.View>
-        </Animated.View>
+        </View>
       </Pressable>
       {origin ? (
         <IdentityModal {...props} origin={origin} reduced={reduced} close={close} />
@@ -197,7 +215,7 @@ function IdentityModal({ origin, close, status, workspace, renderCompanion, redu
 }
 
 const styles = StyleSheet.create({
-  center: { alignItems: "center", justifyContent: "center" },
+  frame: { width: PORTRAIT, height: PORTRAIT, alignItems: "center", justifyContent: "center" },
   portrait: { width: PORTRAIT, height: PORTRAIT, flexShrink: 0 },
   stage: { flex: 1, alignItems: "center", justifyContent: "center" },
   card: { width: "100%", maxWidth: 424, maxHeight: "100%", flexShrink: 1 },
