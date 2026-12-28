@@ -30,17 +30,77 @@ import {
   type DirectQueueStats,
 } from "./direct.ts";
 import { resolveAntiTunIceInterfaceAddresses } from "./webrtcAntiTun.ts";
+import {
+  HP_SCTP_INIT_CWND,
+  HP_SCTP_NORMAL_BURST_CHUNKS,
+  HP_SCTP_OUTBOUND_BULK_PAUSE_CHUNKS,
+  HP_SCTP_OUTBOUND_BULK_RESUME_CHUNKS,
+  HP_SCTP_RTO_INITIAL_S,
+  WEBRTC_BULK_CHANNEL,
+  WEBRTC_FAST_CHANNEL,
+  patchWeriftSctpInternals,
+  type WeriftSctpInternals,
+  type WeriftSctpTransportInternals,
+} from "./webrtcSctpPatch.ts";
+import {
+  WEBRTC_DC_DRAIN_POLL_MS,
+  WEBRTC_DC_MAX_WAIT_MS,
+  WEBRTC_DC_PROGRESS_STALL_MS,
+  enableWeriftSctpPipelining,
+  patchWeriftSctpTransport,
+  resolveRemoteWebRtcChunkBytes,
+  waitBufferedAmountBelow,
+  type BufferedAmountWatchChannel,
+  type WaitBufferedAmountOptions,
+} from "./webrtcTransportPatch.ts";
 import type { ChunkedPutManager, DirectUploadWriter } from "./put.ts";
 import type { PortalFileTicketStore } from "./portal/p2pFiles.ts";
 
-/** Optional high-priority interactive DataChannel (ping/pong, terminal.input/resize, interactive stream). */
-export const WEBRTC_FAST_CHANNEL = "hp-fast";
-/** Optional bulk DataChannel for large RPCs/streams (backwards-compatible with single `hp-rpc`). */
-export const WEBRTC_BULK_CHANNEL = "hp-bulk";
+export {
+  HP_SCTP_INIT_CWND,
+  HP_SCTP_NORMAL_BURST_CHUNKS,
+  HP_SCTP_OUTBOUND_BULK_PAUSE_CHUNKS,
+  HP_SCTP_OUTBOUND_BULK_RESUME_CHUNKS,
+  WEBRTC_BULK_CHANNEL,
+  WEBRTC_DC_DRAIN_POLL_MS,
+  WEBRTC_DC_MAX_WAIT_MS,
+  WEBRTC_DC_PROGRESS_STALL_MS,
+  WEBRTC_FAST_CHANNEL,
+  patchWeriftSctpInternals,
+  patchWeriftSctpTransport,
+  resolveRemoteWebRtcChunkBytes,
+  waitBufferedAmountBelow,
+  type BufferedAmountWatchChannel,
+  type WaitBufferedAmountOptions,
+};
 
 let weriftMod: Promise<typeof import("werift")> | null = null;
 function loadWerift(): Promise<typeof import("werift")> {
   return (weriftMod ??= import("werift"));
+}
+
+const DTLS_CERT_CACHE_TTL_MS = 12 * 60 * 60_000;
+const DTLS_ECDSA_SIG = 3;
+const DTLS_SHA256_HASH = 4;
+let cachedDtlsKeysPromise: Promise<{ keys: unknown; expiresAt: number } | null> | null = null;
+
+async function resolveCachedDtlsKeys(mod: typeof import("werift")): Promise<unknown | undefined> {
+  const createCert = (mod as unknown as {
+    createSelfSignedCertificate?: (sig: { signature: number; hash: number }) => Promise<unknown>;
+  }).createSelfSignedCertificate;
+  if (typeof createCert !== "function") return undefined;
+  const now = Date.now();
+  if (cachedDtlsKeysPromise) {
+    const existing = await cachedDtlsKeysPromise.catch(() => null);
+    if (existing && existing.expiresAt > now) return existing.keys;
+  }
+  const p = createCert({ signature: DTLS_ECDSA_SIG, hash: DTLS_SHA256_HASH })
+    .then((keys) => ({ keys, expiresAt: Date.now() + DTLS_CERT_CACHE_TTL_MS }))
+    .catch(() => null);
+  cachedDtlsKeysPromise = p;
+  const res = await p;
+  if (!res && cachedDtlsKeysPromise === p) cachedDtlsKeysPromise = null;
+  return res?.keys;
 }
 
 /** Max JSON reply length (128 KiB) eligible to reply over `hp-fast` ahead of `hp-bulk` media (e.g. 150+ entry `files.list`). */
@@ -59,15 +119,6 @@ export const WEBRTC_PORTAL_RELIABLE_HIGH_WATER_BYTES = 96 * 1024;
 export const WEBRTC_PORTAL_LOW_WATER_BYTES = 32 * 1024;
 /** Poll cadence (ms, unref'd) to drain a single coalesced latest-frame-wins portal frame once SCTP drains. */
 const WEBRTC_PORTAL_DRAIN_POLL_MS = 16;
-/** Poll cadence (ms) for checking WebRTC DataChannel `bufferedAmount` drain progress. */
-export const WEBRTC_DC_DRAIN_POLL_MS = 15;
-/**
- * Maximum consecutive silence (ms) with zero `bufferedAmount` decrease before declaring a DataChannel
- * genuinely stalled (replaces the old 2s hard timer that falsely killed healthy 38ms WAN bulk transfers).
- */
-export const WEBRTC_DC_PROGRESS_STALL_MS = 10_000;
-/** Hard upper wall-clock bound (ms) for a single `waitBufferedAmountBelow` drain wait even under slow drip. */
-export const WEBRTC_DC_MAX_WAIT_MS = 45_000;
 /** Control-plane RPC methods always prioritized on `hp-fast` so heavy media streams never starve health/quota/session/ACK control traffic. */
 export const WEBRTC_CONTROL_RPC_METHODS = new Set<string>([
   "host.info",
@@ -352,107 +403,6 @@ function sendJson(dc: RTCDataChannel, payload: unknown): boolean {
   }
 }
 
-interface WeriftSctpChunk {
-  tsn?: number;
-  streamId?: number;
-  streamSeqNum?: number;
-  flags?: number;
-  maxRetransmits?: number;
-  expiry?: number;
-  retransmit?: boolean;
-  acked?: boolean;
-  abandoned?: boolean;
-  misses?: number;
-  sentCount: number;
-  sentTime?: number;
-  bookSize?: number;
-  __hpLastFastRtxAt?: number;
-}
-
-interface WeriftSctpInternals {
-  __hpPipelined?: boolean;
-  __hpFastStreamIds?: Set<number>;
-  __hpOnBulkResume?: () => void;
-  associationState?: number;
-  timer3Handle?: ReturnType<typeof setTimeout>;
-  timer3Expired?: () => void;
-  timer3Start?: () => void;
-  timer3Restart?: () => void;
-  timer3Cancel?: () => void;
-  rto?: number;
-  srtt?: number;
-  rttvar?: number;
-  ssthresh?: number;
-  partialBytesAcked?: number;
-  updateRto?: (R: number) => void;
-  maybeAbandon?: (chunk: WeriftSctpChunk) => boolean;
-  updateAdvancedPeerAckPoint?: () => void;
-  lastReceivedTsn?: number;
-  sackNeeded?: boolean;
-  sackMisOrdered?: Set<number>;
-  sackDuplicates?: number[];
-  advertisedRwnd?: number;
-  inboundStreams?: Record<string, { streamSequenceNumber: number; popMessages: () => Array<[number, number, Buffer]>; pruneChunks: (tsn: number) => number }>;
-  getInboundStream?: (streamId: number) => { streamSequenceNumber: number; popMessages: () => Array<[number, number, Buffer]>; pruneChunks: (tsn: number) => number };
-  receive?: (streamId: number, ppId: number, data: Buffer) => void;
-  markReceived?: (tsn: number) => boolean;
-  receiveForwardTsnChunk?: (chunk: { cumulativeTsn: number; streams: Array<[number, number]> }) => void;
-  outboundQueue?: WeriftSctpChunk[];
-  sentQueue?: WeriftSctpChunk[];
-  forwardTsnChunk?: unknown;
-  fastRecoveryExit?: unknown;
-  fastRecoveryTransmit?: boolean;
-  flightSize?: number;
-  cwnd?: number;
-  flush?: { execute: () => void; subscribe?: (fn: () => void) => unknown };
-  flightSizeIncrease?: (chunk: WeriftSctpChunk) => void;
-  flightSizeDecrease?: (chunk: WeriftSctpChunk) => void;
-  onSackReceived?: () => Promise<void>;
-  receiveSackChunk?: (chunk: { cumulativeTsn: number; gaps?: Array<[number, number]> }) => Promise<void>;
-  sendChunk?: (chunk: unknown) => Promise<void>;
-  transmit?: () => Promise<void>;
-  send?: (...args: unknown[]) => Promise<void>;
-}
-
-interface WeriftSctpTransportInternals {
-  __hpFlushPatched?: boolean;
-  sctp?: WeriftSctpInternals;
-  dataChannelId?: number;
-  dataChannels?: Record<number, RTCDataChannel & { setId?: (id: number) => void; addBufferedAmount?: (delta: number) => void }>;
-  dataChannelQueue?: Array<[RTCDataChannel & { id?: number; label?: string; ordered?: boolean; maxRetransmits?: number; maxPacketLifeTime?: number; setId?: (id: number) => void; addBufferedAmount?: (delta: number) => void }, number, Buffer]>;
-  dataChannelFlush?: () => Promise<void>;
-}
-
-const WERIFT_USERDATA_MAX_LENGTH = 1200;
-const HP_SCTP_RTO_INITIAL_S = 0.16; // 160ms (<= 300ms)
-const HP_SCTP_RTO_MIN_S = 0.08;     // 80ms (<= 150ms)
-const HP_SCTP_RTO_MAX_S = 10;       // 10s cap
-const HP_SCTP_RTO_ALPHA = 1 / 8;
-const HP_SCTP_RTO_BETA = 1 / 4;
-const HP_SCTP_MIN_CWND = 4 * WERIFT_USERDATA_MAX_LENGTH; // 4.8KB floor on timeout
-/** Initial congestion window (38.4 KB) so 38ms WAN paths ramp bulk transfers smoothly without slow-start stalls. */
-export const HP_SCTP_INIT_CWND = 32 * WERIFT_USERDATA_MAX_LENGTH;
-/** Max normal-state burst chunks (38.4 KB) emitted per transmit turn; fast-recovery remains bounded at 4 chunks. */
-export const HP_SCTP_NORMAL_BURST_CHUNKS = 32;
-const HP_SCTP_FAST_RECOVERY_BURST_CHUNKS = 4;
-const HP_SCTP_SACK_PIGGYBACK_COUNT = 4; // RFC 9260 §6.10 SACK+DATA bundling redundancy on lossy links
-const HP_SCTP_FAST_RTX_MIN_COOLDOWN_MS = 80; // minimum interval before re-triggering batched-SACK fast-retransmit on the same TSN
-const HP_SCTP_FAST_RTX_RTO_RATIO = 0.75;
-const HP_SCTP_DATA_LAST_FRAG = 0x01;
-const HP_SCTP_DATA_FIRST_FRAG = 0x02;
-/** High-water chunk depth at which `safeFlush` pauses dequeuing bulk frames so interactive frames keep headroom. */
-export const HP_SCTP_OUTBOUND_BULK_PAUSE_CHUNKS = 96;
-/** Low-water resume chunk depth (half of pause threshold) that immediately wakes `safeFlush` to keep the SCTP pipe full. */
-export const HP_SCTP_OUTBOUND_BULK_RESUME_CHUNKS = 48;
-const WEBRTC_DCEP_PPID = 50;
-const SCTP_ESTABLISHED_STATE = 4; // werift SCTP_STATE.ESTABLISHED
-let loggedWeriftFieldMismatch = false;
-
-const tsnCompare = (a: number, b: number): number => (a - b) | 0;
-const tsnGt = (a: number, b: number): boolean => ((a - b) | 0) > 0;
-const tsnGte = (a: number, b: number): boolean => ((a - b) | 0) >= 0;
-const tsnPlusOne = (tsn: number): number => (tsn + 1) >>> 0;
-
 function maskIpForLog(host?: string): string | undefined {
   if (!host) return undefined;
   const h = host.trim();
@@ -477,738 +427,8 @@ function maskIpForLog(host?: string): string | undefined {
   return h;
 }
 
-/**
- * Fixes three interacting bugs in werift@0.22.2's bundled SCTP layer (`sctp.js`):
- * 1. `send()` skips `transmit()` whenever `timer3Handle` is active (stop-and-wait stall behind
- *    Chrome/WebKit's 200ms delayed-SACK timer).
- * 2. `transmit()` drains `outboundQueue` without checking `flightSize >= cwnd` and unconditionally
- *    clears `outboundQueue = []`, bypassing congestion control.
- * 3. `timer3Restart()` passes `this.rto` (in seconds!) directly to `setTimeout(..., ms)`, firing
- *    T3-rtx after ~1ms on partial SACKs and triggering retransmit storms on lossy TUN paths.
- *
- * Exported for unit testing. Verifies all expected internal fields before patching.
- */
-export function patchWeriftSctpInternals(
-  sctp: WeriftSctpInternals | undefined,
-  log?: (msg: string) => void,
-): boolean {
-  if (!sctp) return false;
-  if (sctp.__hpPipelined) return true;
-  const hasRequired =
-    typeof sctp.transmit === "function" &&
-    typeof sctp.send === "function" &&
-    typeof sctp.timer3Start === "function" &&
-    typeof sctp.timer3Cancel === "function" &&
-    typeof sctp.timer3Expired === "function" &&
-    typeof sctp.sendChunk === "function" &&
-    typeof sctp.flightSizeIncrease === "function" &&
-    Array.isArray(sctp.outboundQueue) &&
-    Array.isArray(sctp.sentQueue) &&
-    typeof sctp.flush?.execute === "function";
-  if (!hasRequired) {
-    if (!loggedWeriftFieldMismatch) {
-      loggedWeriftFieldMismatch = true;
-      log?.("werift SCTP internals changed; skipping SCTP pipelining/T3 fix");
-    }
-    return false;
-  }
-
-  sctp.__hpPipelined = true;
-  const fastStreamIds = (sctp.__hpFastStreamIds ??= new Set<number>());
-  const isRealWeriftSctp =
-    typeof sctp.updateRto === "function" && typeof sctp.maybeAbandon === "function";
-
-  const rtoDelayMs = (): number => {
-    if (isRealWeriftSctp) {
-      const sec =
-        typeof sctp.rto === "number" && Number.isFinite(sctp.rto) && sctp.rto > 0
-          ? sctp.rto
-          : HP_SCTP_RTO_INITIAL_S;
-      return Math.max(
-        Math.round(HP_SCTP_RTO_MIN_S * 1000),
-        Math.min(Math.round(sec * 1000), HP_SCTP_RTO_MAX_S * 1000),
-      );
-    }
-    return Math.max(50, Math.round((typeof sctp.rto === "number" && sctp.rto > 0 ? sctp.rto : 1) * 1000));
-  };
-
-  if (isRealWeriftSctp) {
-    // Fix #4: Clamp SCTP_RTO_INITIAL (3s -> 160ms) and SCTP_RTO_MIN (1s -> 80ms) across
-    // initial state, timer3Start, timer3Restart, and updateRto.
-    if (typeof sctp.srtt === "number" && Number.isFinite(sctp.srtt) && sctp.srtt > 0) {
-      const rv = typeof sctp.rttvar === "number" && Number.isFinite(sctp.rttvar) ? sctp.rttvar : sctp.srtt / 2;
-      sctp.rto = Math.max(HP_SCTP_RTO_MIN_S, Math.min(sctp.srtt + 4 * rv, HP_SCTP_RTO_MAX_S));
-    } else if (typeof sctp.rto !== "number" || sctp.rto > HP_SCTP_RTO_INITIAL_S) {
-      sctp.rto = HP_SCTP_RTO_INITIAL_S;
-    }
-    if (!sctp.srtt && typeof sctp.cwnd === "number" && sctp.cwnd < HP_SCTP_INIT_CWND) {
-      sctp.cwnd = HP_SCTP_INIT_CWND;
-    }
-    sctp.updateRto = (R: number) => {
-      if (!Number.isFinite(R) || R < 0) return;
-      if (!sctp.srtt) {
-        sctp.rttvar = R / 2;
-        sctp.srtt = R;
-      } else {
-        sctp.rttvar = (1 - HP_SCTP_RTO_BETA) * (sctp.rttvar ?? 0) + HP_SCTP_RTO_BETA * Math.abs(sctp.srtt - R);
-        sctp.srtt = (1 - HP_SCTP_RTO_ALPHA) * sctp.srtt + HP_SCTP_RTO_ALPHA * R;
-      }
-      sctp.rto = Math.max(HP_SCTP_RTO_MIN_S, Math.min(sctp.srtt + 4 * (sctp.rttvar ?? 0), HP_SCTP_RTO_MAX_S));
-    };
-
-    sctp.timer3Start = () => {
-      if (sctp.timer3Handle) return;
-      sctp.timer3Handle = setTimeout(() => sctp.timer3Expired!(), rtoDelayMs());
-      sctp.timer3Handle.unref?.();
-    };
-
-    // Fix #9: werift-sctp@0.0.11 `maybeAbandon` uses `sentQueue.findIndex(v => v.type === chunk.type)`
-    // (every DataChunk has type === 0, so abandoning an unreliable `hp-portal` chunk ALWAYS abandons
-    // `sentQueue[0]` — corrupting ordered `hp-rpc`/`hp-fast`/`hp-bulk` streams!) and ignores `maxRetransmits === 0`.
-    sctp.maybeAbandon = (chunk: WeriftSctpChunk) => {
-      if (chunk.abandoned) return true;
-      const exceededRetransmits =
-        typeof chunk.maxRetransmits === "number" &&
-        Number.isFinite(chunk.maxRetransmits) &&
-        chunk.maxRetransmits < chunk.sentCount;
-      const expired =
-        typeof chunk.expiry === "number" &&
-        Number.isFinite(chunk.expiry) &&
-        chunk.expiry > 0 &&
-        chunk.expiry < Date.now() / 1000;
-      if (!exceededRetransmits && !expired) return false;
-
-      const sq = sctp.sentQueue!;
-      const chunkPos = sq.indexOf(chunk);
-      if (chunkPos < 0) {
-        chunk.abandoned = true;
-        chunk.retransmit = false;
-        return true;
-      }
-      const sameMessage = (candidate: WeriftSctpChunk): boolean =>
-        candidate === chunk ||
-        (candidate.streamId === chunk.streamId &&
-          chunk.streamSeqNum !== undefined &&
-          candidate.streamSeqNum === chunk.streamSeqNum);
-
-      for (let pos = chunkPos; pos >= 0; pos--) {
-        const oChunk = sq[pos]!;
-        if (!sameMessage(oChunk)) break;
-        oChunk.abandoned = true;
-        oChunk.retransmit = false;
-        if (typeof oChunk.flags === "number" && (oChunk.flags & HP_SCTP_DATA_FIRST_FRAG) !== 0) {
-          break;
-        }
-      }
-      for (let pos = chunkPos; pos < sq.length; pos++) {
-        const oChunk = sq[pos]!;
-        if (!sameMessage(oChunk)) break;
-        oChunk.abandoned = true;
-        oChunk.retransmit = false;
-        if (typeof oChunk.flags === "number" && (oChunk.flags & HP_SCTP_DATA_LAST_FRAG) !== 0) {
-          break;
-        }
-      }
-      return true;
-    };
-
-    // Fix #5: timer3Expired preserves already-SACKed chunks and keeps cwnd >= 4*MTU (4.8KB+)
-    // instead of collapsing to 1 packet (1.2KB) and re-transmitting SACKed data.
-    sctp.timer3Expired = () => {
-      sctp.timer3Handle = undefined;
-      for (const chunk of sctp.sentQueue!) {
-        if (chunk.acked || chunk.abandoned) continue;
-        if (!sctp.maybeAbandon!(chunk)) {
-          chunk.retransmit = true;
-        }
-      }
-      sctp.updateAdvancedPeerAckPoint?.();
-      sctp.fastRecoveryExit = undefined;
-      sctp.flightSize = 0;
-      sctp.partialBytesAcked = 0;
-      const curCwnd =
-        typeof sctp.cwnd === "number" && sctp.cwnd > 0 ? sctp.cwnd : HP_SCTP_MIN_CWND;
-      sctp.ssthresh = Math.max(Math.floor(curCwnd / 2), HP_SCTP_MIN_CWND);
-      sctp.cwnd = Math.max(HP_SCTP_MIN_CWND, sctp.ssthresh);
-      const curRto =
-        typeof sctp.rto === "number" && Number.isFinite(sctp.rto) && sctp.rto > 0
-          ? sctp.rto
-          : HP_SCTP_RTO_INITIAL_S;
-      sctp.rto = Math.max(HP_SCTP_RTO_MIN_S, Math.min(curRto * 1.5, 2.0));
-      void sctp.transmit!().catch(() => {});
-    };
-
-    // Fix #6b: Batched SACK fast-retransmit. Peer SCTP implementations (including werift's
-    // setImmediate SACK coalescing) combine multiple out-of-order DATA chunks into a single SACK
-    // gap block, so werift's `misses++` only increments by 1 instead of counting how many higher
-    // TSNs were already SACKed. Trigger fast retransmit immediately once >= 2 later chunks are
-    // SACKed past an unacked chunk so mid-burst losses recover in 1 RTT instead of waiting for T3.
-    if (typeof sctp.receiveSackChunk === "function") {
-      const origReceiveSack = sctp.receiveSackChunk.bind(sctp);
-      sctp.receiveSackChunk = async (chunk) => {
-        await origReceiveSack(chunk);
-        const sq = sctp.sentQueue;
-        if (!chunk?.gaps?.length || !sq || sq.length < 3) return;
-        const now = Date.now();
-        const cooldownMs = Math.max(
-          HP_SCTP_FAST_RTX_MIN_COOLDOWN_MS,
-          Math.round(rtoDelayMs() * HP_SCTP_FAST_RTX_RTO_RATIO),
-        );
-        let ackedAhead = 0;
-        let triggered = false;
-        for (let i = sq.length - 1; i >= 0; i--) {
-          const item = sq[i]!;
-          if (item.acked) {
-            ackedAhead += 1;
-          } else if (ackedAhead >= 2 && !item.abandoned && !item.retransmit) {
-            if (item.__hpLastFastRtxAt !== undefined && now - item.__hpLastFastRtxAt < cooldownMs) {
-              continue;
-            }
-            if (!sctp.maybeAbandon!(item)) {
-              item.misses = 0;
-              item.retransmit = true;
-              item.__hpLastFastRtxAt = now;
-              sctp.flightSizeDecrease?.(item);
-              triggered = true;
-            }
-          }
-        }
-        if (triggered) {
-          sctp.fastRecoveryTransmit = true;
-          await sctp.transmit!().catch(() => {});
-        }
-      };
-    }
-
-    // Fix #6 & #8: Replace werift's lexicographic `sackMisOrdered.sort()` with RFC 1982 numeric TSN order
-    // across markReceived, receiveForwardTsnChunk, and outgoing SACK gap blocks, AND bundle a compact
-    // RFC 9260 §6.10 cumulative SACK ahead of outgoing DATA chunks after inbound DATA arrives.
-    // Without SACK+DATA bundling, werift sends only one standalone SACK packet via setImmediate; dropping
-    // that single packet on a lossy link strands remote peers (usrsctp/werift) behind their 1,000ms RTO.Min.
-    if (sctp.sackMisOrdered instanceof Set && typeof sctp.lastReceivedTsn === "number") {
-      let piggybackSackRemaining = sctp.sackNeeded ? HP_SCTP_SACK_PIGGYBACK_COUNT : 0;
-
-      sctp.markReceived = (tsn: number) => {
-        piggybackSackRemaining = HP_SCTP_SACK_PIGGYBACK_COUNT;
-        if (tsnGte(sctp.lastReceivedTsn!, tsn) || sctp.sackMisOrdered!.has(tsn)) {
-          sctp.sackDuplicates?.push(tsn);
-          return true;
-        }
-        sctp.sackMisOrdered!.add(tsn);
-        for (const orderedTsn of [...sctp.sackMisOrdered!].sort(tsnCompare)) {
-          if (orderedTsn === tsnPlusOne(sctp.lastReceivedTsn!)) {
-            sctp.lastReceivedTsn = orderedTsn;
-          } else {
-            break;
-          }
-        }
-        const isObsolete = (x: number) => tsnGt(x, sctp.lastReceivedTsn!);
-        if (Array.isArray(sctp.sackDuplicates)) {
-          sctp.sackDuplicates = sctp.sackDuplicates.filter(isObsolete);
-        }
-        sctp.sackMisOrdered = new Set([...sctp.sackMisOrdered!].filter(isObsolete));
-        return false;
-      };
-
-      if (typeof sctp.getInboundStream === "function" && typeof sctp.receive === "function") {
-        sctp.receiveForwardTsnChunk = (chunk) => {
-          sctp.sackNeeded = true;
-          piggybackSackRemaining = HP_SCTP_SACK_PIGGYBACK_COUNT;
-          if (tsnGte(sctp.lastReceivedTsn!, chunk.cumulativeTsn)) return;
-          const isObsolete = (x: number) => tsnGt(x, sctp.lastReceivedTsn!);
-          sctp.lastReceivedTsn = chunk.cumulativeTsn;
-          sctp.sackMisOrdered = new Set([...sctp.sackMisOrdered!].filter(isObsolete));
-          for (const orderedTsn of [...sctp.sackMisOrdered!].sort(tsnCompare)) {
-            if (orderedTsn === tsnPlusOne(sctp.lastReceivedTsn!)) {
-              sctp.lastReceivedTsn = orderedTsn;
-            } else {
-              break;
-            }
-          }
-          if (Array.isArray(sctp.sackDuplicates)) {
-            sctp.sackDuplicates = sctp.sackDuplicates.filter(isObsolete);
-          }
-          sctp.sackMisOrdered = new Set([...sctp.sackMisOrdered!].filter(isObsolete));
-          for (const [streamId, streamSeqNum] of chunk.streams) {
-            const inboundStream = sctp.getInboundStream!(streamId);
-            inboundStream.streamSequenceNumber = (streamSeqNum + 1) & 0xffff;
-            for (const message of inboundStream.popMessages()) {
-              if (typeof sctp.advertisedRwnd === "number") sctp.advertisedRwnd += message[2].length;
-              sctp.receive!(...message);
-            }
-          }
-          if (sctp.inboundStreams) {
-            for (const inboundStream of Object.values(sctp.inboundStreams)) {
-              const freed = inboundStream.pruneChunks(sctp.lastReceivedTsn!);
-              if (typeof sctp.advertisedRwnd === "number") sctp.advertisedRwnd += freed;
-            }
-          }
-        };
-      }
-
-      const rawSendChunk = sctp.sendChunk!.bind(sctp);
-      sctp.sendChunk = (chunk: unknown) => {
-        if (
-          chunk &&
-          typeof chunk === "object" &&
-          Array.isArray((chunk as { gaps?: unknown }).gaps) &&
-          typeof (chunk as { cumulativeTsn?: unknown }).cumulativeTsn === "number" &&
-          sctp.sackMisOrdered instanceof Set
-        ) {
-          const sack = chunk as { cumulativeTsn: number; gaps: Array<[number, number]> };
-          const gaps: Array<[number, number]> = [];
-          let gapNext = -1;
-          for (const tsn of [...sctp.sackMisOrdered].sort(tsnCompare)) {
-            const pos = (tsn - sack.cumulativeTsn) >>> 0;
-            if (pos === 0 || pos > 0xffff) continue;
-            if (gaps.length > 0 && tsn === gapNext) {
-              gaps[gaps.length - 1]![1] = pos;
-            } else {
-              gaps.push([pos, pos]);
-            }
-            gapNext = tsnPlusOne(tsn);
-          }
-          sack.gaps = gaps;
-        } else if (
-          piggybackSackRemaining > 0 &&
-          sctp.associationState === SCTP_ESTABLISHED_STATE &&
-          typeof sctp.lastReceivedTsn === "number" &&
-          sctp.sackMisOrdered instanceof Set &&
-          sctp.sackMisOrdered.size === 0 &&
-          chunk &&
-          typeof chunk === "object" &&
-          (chunk as { type?: unknown }).type === 0 &&
-          typeof (chunk as { tsn?: unknown }).tsn === "number" &&
-          Buffer.isBuffer((chunk as { userData?: unknown }).userData)
-        ) {
-          const dataBytes = (chunk as { bytes?: unknown }).bytes;
-          if (Buffer.isBuffer(dataBytes) && dataBytes.length <= WERIFT_USERDATA_MAX_LENGTH + 32) {
-            piggybackSackRemaining -= 1;
-            const sackBuf = Buffer.allocUnsafe(16);
-            sackBuf.writeUInt8(3, 0); // SCTP SACK chunk type
-            sackBuf.writeUInt8(0, 1); // flags
-            sackBuf.writeUInt16BE(16, 2); // chunk length (header only, 0 gaps, 0 duplicates)
-            sackBuf.writeUInt32BE(sctp.lastReceivedTsn >>> 0, 4);
-            const rwnd =
-              typeof sctp.advertisedRwnd === "number" && Number.isFinite(sctp.advertisedRwnd)
-                ? Math.max(0, Math.floor(sctp.advertisedRwnd)) >>> 0
-                : 1024 * 1024;
-            sackBuf.writeUInt32BE(rwnd, 8);
-            sackBuf.writeUInt16BE(0, 12);
-            sackBuf.writeUInt16BE(0, 14);
-            return rawSendChunk({ bytes: Buffer.concat([sackBuf, dataBytes]) });
-          }
-        }
-        return rawSendChunk(chunk);
-      };
-    }
-  }
-
-  // Fix #3: werift@0.22.2 `timer3Restart` passes `this.rto` (seconds) instead of `this.rto * 1000` (ms).
-  sctp.timer3Restart = () => {
-    sctp.timer3Cancel!();
-    sctp.timer3Handle = setTimeout(() => sctp.timer3Expired!(), rtoDelayMs());
-    sctp.timer3Handle.unref?.();
-  };
-
-  let transmitting = false;
-  let transmitAgain = false;
-  let stashedSendTimer: ReturnType<typeof setTimeout> | undefined;
-  let bulkResumeScheduled = false;
-
-  const maybeScheduleBulkResume = (): void => {
-    if (
-      bulkResumeScheduled ||
-      sctp.outboundQueue!.length > HP_SCTP_OUTBOUND_BULK_RESUME_CHUNKS ||
-      typeof sctp.__hpOnBulkResume !== "function"
-    ) {
-      return;
-    }
-    bulkResumeScheduled = true;
-    queueMicrotask(() => {
-      bulkResumeScheduled = false;
-      if ((sctp.outboundQueue?.length ?? 0) <= HP_SCTP_OUTBOUND_BULK_RESUME_CHUNKS) {
-        sctp.__hpOnBulkResume?.();
-      }
-    });
-  };
-
-  const dequeueNextOutbound = (): WeriftSctpChunk | undefined => {
-    const q = sctp.outboundQueue!;
-    if (q.length === 0) return undefined;
-    if (fastStreamIds.size > 0) {
-      for (let i = 0; i < q.length; i++) {
-        const sid = q[i]?.streamId;
-        if (typeof sid === "number" && fastStreamIds.has(sid)) {
-          return q.splice(i, 1)[0];
-        }
-      }
-    }
-    return q.shift();
-  };
-
-  // Fix #2: serialized `transmit()` with strict RFC 9260 `cwnd` enforcement that preserves
-  // remaining `outboundQueue` chunks when `flightSize >= cwnd` instead of clearing the queue,
-  // preempts bulk chunks for registered interactive `hp-fast` stream chunks, and wakes
-  // `safeFlush` as soon as `outboundQueue` drains to `<= HP_SCTP_OUTBOUND_BULK_RESUME_CHUNKS`
-  // (eliminating sawtooth wait-until-zero pipeline stalls on WAN links).
-  const runTransmit = async () => {
-    if (sctp.forwardTsnChunk) {
-      await sctp.sendChunk!(sctp.forwardTsnChunk).catch(() => {});
-      sctp.forwardTsnChunk = undefined;
-      if (!sctp.timer3Handle) {
-        sctp.timer3Start!();
-      }
-    }
-    const burstSize = isRealWeriftSctp
-      ? sctp.fastRecoveryExit !== undefined
-        ? HP_SCTP_FAST_RECOVERY_BURST_CHUNKS * WERIFT_USERDATA_MAX_LENGTH
-        : HP_SCTP_NORMAL_BURST_CHUNKS * WERIFT_USERDATA_MAX_LENGTH
-      : sctp.fastRecoveryExit !== undefined
-        ? 2 * WERIFT_USERDATA_MAX_LENGTH
-        : 4 * WERIFT_USERDATA_MAX_LENGTH;
-    const baseCwnd = typeof sctp.cwnd === "number" && sctp.cwnd > 0 ? sctp.cwnd : 3 * WERIFT_USERDATA_MAX_LENGTH;
-    const cwnd = Math.min((sctp.flightSize ?? 0) + burstSize, baseCwnd);
-    let retransmitEarliest = true;
-    for (const dataChunk of sctp.sentQueue!) {
-      if (dataChunk.retransmit) {
-        if (sctp.fastRecoveryTransmit) {
-          sctp.fastRecoveryTransmit = false;
-        } else if ((sctp.flightSize ?? 0) >= cwnd) {
-          if (!sctp.timer3Handle) sctp.timer3Start!();
-          maybeScheduleBulkResume();
-          return;
-        }
-        sctp.flightSizeIncrease!(dataChunk);
-        dataChunk.misses = 0;
-        dataChunk.retransmit = false;
-        dataChunk.sentCount += 1;
-        if (isRealWeriftSctp) {
-          void sctp.sendChunk!(dataChunk).catch(() => {});
-        } else {
-          await sctp.sendChunk!(dataChunk).catch(() => {});
-        }
-        if (retransmitEarliest) {
-          retransmitEarliest = false;
-          sctp.timer3Restart!();
-        }
-      }
-    }
-
-    while (sctp.outboundQueue!.length > 0) {
-      const inFlight = sctp.flightSize ?? 0;
-      if (inFlight >= cwnd && inFlight > 0) {
-        if (!sctp.timer3Handle && sctp.sentQueue!.length > 0) sctp.timer3Start!();
-        maybeScheduleBulkResume();
-        return;
-      }
-      const chunk = dequeueNextOutbound();
-      if (!chunk) {
-        maybeScheduleBulkResume();
-        return;
-      }
-      sctp.sentQueue!.push(chunk);
-      sctp.flightSizeIncrease!(chunk);
-      chunk.sentCount += 1;
-      chunk.sentTime = Date.now() / 1000;
-      if (isRealWeriftSctp) {
-        void sctp.sendChunk!(chunk).catch(() => {});
-      } else {
-        await sctp.sendChunk!(chunk).catch(() => {});
-      }
-      if (!sctp.timer3Handle) {
-        sctp.timer3Start!();
-      }
-    }
-    if (!sctp.timer3Handle && sctp.sentQueue!.length > 0) {
-      sctp.timer3Start!();
-    }
-    maybeScheduleBulkResume();
-    sctp.flush!.execute();
-    if (isRealWeriftSctp && typeof sctp.onSackReceived === "function") {
-      queueMicrotask(() => {
-        if (sctp.outboundQueue!.length === 0) {
-          void sctp.onSackReceived?.().catch(() => {});
-        }
-      });
-    }
-  };
-
-  const safeTransmit = async () => {
-    const calledFromNonBlockingSend = stashedSendTimer !== undefined;
-    if (calledFromNonBlockingSend) {
-      sctp.timer3Handle = stashedSendTimer;
-      stashedSendTimer = undefined;
-      const curCwnd =
-        typeof sctp.cwnd === "number" && sctp.cwnd > 0 ? sctp.cwnd : 3 * WERIFT_USERDATA_MAX_LENGTH;
-      if (
-        sctp.outboundQueue!.length === 0 ||
-        (sctp.flightSize ?? 0) >= curCwnd ||
-        sctp.sentQueue!.some((c) => Boolean(c.retransmit))
-      ) {
-        return;
-      }
-    }
-    if (transmitting) {
-      transmitAgain = true;
-      return;
-    }
-    transmitting = true;
-    try {
-      do {
-        transmitAgain = false;
-        await runTransmit();
-      } while (transmitAgain);
-    } finally {
-      transmitting = false;
-    }
-  };
-  sctp.transmit = safeTransmit;
-
-  // Fix #1 & #7: pipeline `send()` whenever `flightSize < cwnd` and no chunk is pending
-  // retransmission, and prevent werift's `send()` from blocking `dataChannelFlush()` on
-  // `await this.flush.asPromise()` when `outboundQueue` exceeds one `cwnd` window.
-  const origSend = sctp.send!.bind(sctp);
-  sctp.send = (...args: unknown[]) => {
-    if (isRealWeriftSctp && sctp.timer3Handle) {
-      stashedSendTimer = sctp.timer3Handle;
-      sctp.timer3Handle = undefined;
-      try {
-        return origSend(...args);
-      } finally {
-        if (stashedSendTimer !== undefined) {
-          if (!sctp.timer3Handle) sctp.timer3Handle = stashedSendTimer;
-          stashedSendTimer = undefined;
-        }
-      }
-    }
-    const p = origSend(...args);
-    const curCwnd = typeof sctp.cwnd === "number" && sctp.cwnd > 0 ? sctp.cwnd : 3 * WERIFT_USERDATA_MAX_LENGTH;
-    if (
-      sctp.timer3Handle &&
-      sctp.outboundQueue!.length > 0 &&
-      (sctp.flightSize ?? 0) < curCwnd &&
-      !sctp.sentQueue!.some((c) => Boolean(c.retransmit))
-    ) {
-      void safeTransmit().catch(() => {});
-    }
-    return p;
-  };
-  return true;
-}
-
-/**
- * Patches `werift`'s `RTCSctpTransport.dataChannelFlush()` to eliminate its re-entrancy race
- * (unconditionally resetting `dataChannelQueue = []`), unblock interactive sends behind bulk
- * `outboundQueue` backpressure, and prioritize DCEP / `hp-fast` frames ahead of bulk channels.
- */
-export function patchWeriftSctpTransport(sctpTransport: WeriftSctpTransportInternals | undefined): void {
-  if (!sctpTransport || sctpTransport.__hpFlushPatched) return;
-  if (
-    typeof sctpTransport.dataChannelFlush !== "function" ||
-    !Array.isArray(sctpTransport.dataChannelQueue) ||
-    !sctpTransport.sctp
-  ) {
-    return;
-  }
-  sctpTransport.__hpFlushPatched = true;
-  const sctp = sctpTransport.sctp;
-  const isRealWeriftSctp =
-    typeof sctp.updateRto === "function" && typeof sctp.maybeAbandon === "function";
-  let flushing = false;
-  let flushAgain = false;
-
-  /** Max byte size of a JSON heartbeat frame (`ping`/`pong`/`welcome`) granted high-priority bypass on `hp-rpc`. */
-  const MAX_HEARTBEAT_BYPASS_BYTES = 4096;
-  const isControlHeartbeatPayload = (userData: Buffer | undefined): boolean => {
-    if (!userData || userData.length === 0 || userData.length > MAX_HEARTBEAT_BYPASS_BYTES) return false;
-    const prefix = userData.subarray(0, Math.min(userData.length, 32)).toString("utf8");
-    return (
-      prefix.startsWith('{"type":"pong"') ||
-      prefix.startsWith('{"type":"ping"') ||
-      prefix.startsWith('{"type":"welcome"')
-    );
-  };
-
-  const isHighPriority = (
-    entry: NonNullable<WeriftSctpTransportInternals["dataChannelQueue"]>[number],
-  ): boolean =>
-    entry[1] === WEBRTC_DCEP_PPID ||
-    entry[0]?.label === WEBRTC_FAST_CHANNEL ||
-    (entry[0]?.label === WEBRTC_RPC_CHANNEL && isControlHeartbeatPayload(entry[2]));
-
-  const pickNextIndex = (
-    queue: NonNullable<WeriftSctpTransportInternals["dataChannelQueue"]>,
-    bulkPaused: boolean,
-  ): number => {
-    for (let i = 0; i < queue.length; i++) {
-      if (isHighPriority(queue[i]!)) return i;
-    }
-    return bulkPaused ? -1 : 0;
-  };
-
-  const safeFlush = async (): Promise<void> => {
-    if (flushing) {
-      flushAgain = true;
-      return;
-    }
-    flushing = true;
-    try {
-      do {
-        flushAgain = false;
-        if (sctp.associationState !== SCTP_ESTABLISHED_STATE) return;
-        const queue = sctpTransport.dataChannelQueue!;
-        while (queue.length > 0) {
-          const outboundLen = sctp.outboundQueue?.length ?? 0;
-          const bulkPaused = outboundLen >= HP_SCTP_OUTBOUND_BULK_PAUSE_CHUNKS;
-          const idx = pickNextIndex(queue, bulkPaused);
-          if (idx < 0) break;
-          const [channel, protocol, userData] = queue.splice(idx, 1)[0]!;
-          let streamId = channel.id;
-          if (streamId === undefined) {
-            streamId = sctpTransport.dataChannelId ?? 0;
-            const map = sctpTransport.dataChannels ?? {};
-            while (Object.hasOwn(map, String(streamId))) {
-              streamId += 2;
-            }
-            map[streamId] = channel;
-            channel.setId?.(streamId);
-          }
-          if (channel.label === WEBRTC_FAST_CHANNEL && typeof streamId === "number") {
-            (sctp.__hpFastStreamIds ??= new Set<number>()).add(streamId);
-          }
-          if (protocol === WEBRTC_DCEP_PPID) {
-            const p = sctp.send!(streamId, protocol, userData, { ordered: true });
-            if (isRealWeriftSctp) {
-              void p?.catch(() => {});
-            } else {
-              await p;
-            }
-          } else {
-            // werift-sctp compares `chunk.expiry < Date.now() / 1000` (epoch seconds).
-            const expiry = channel.maxPacketLifeTime
-              ? Date.now() / 1000 + channel.maxPacketLifeTime / 1000
-              : undefined;
-            const p = sctp.send!(streamId, protocol, userData, {
-              expiry,
-              maxRetransmits: channel.maxRetransmits,
-              ordered: channel.ordered,
-            });
-            // Fix #11: werift-sctp's `send()` enqueues DataChunks + increments `outboundStreamSeq`
-            // synchronously, then blocks on `while (outboundQueue.length) await flush.asPromise()`.
-            // Never await that blocking tail inside `safeFlush`, or `flushing = true` starves
-            // `hp-fast` pongs and `terminal.input` behind any bulk frame exceeding `cwnd`.
-            if (isRealWeriftSctp) {
-              void p?.catch(() => {});
-            } else {
-              await p;
-            }
-            channel.addBufferedAmount?.(-userData.length);
-          }
-        }
-      } while (flushAgain);
-    } finally {
-      flushing = false;
-    }
-  };
-
-  sctpTransport.dataChannelFlush = safeFlush;
-  sctp.__hpOnBulkResume = () => {
-    if ((sctpTransport.dataChannelQueue?.length ?? 0) > 0) {
-      void safeFlush().catch(() => {});
-    }
-  };
-  sctp.flush?.subscribe?.(() => {
-    if ((sctpTransport.dataChannelQueue?.length ?? 0) > 0) {
-      void safeFlush().catch(() => {});
-    }
-  });
-}
-
-function enableWeriftSctpPipelining(pc: RTCPeerConnection, log?: (msg: string) => void): void {
-  const sctpTransport = (pc as unknown as { sctpTransport?: WeriftSctpTransportInternals }).sctpTransport;
-  patchWeriftSctpInternals(sctpTransport?.sctp, log);
-  patchWeriftSctpTransport(sctpTransport);
-}
-
-export interface WaitBufferedAmountOptions {
-  pollMs?: number;
-  progressStallMs?: number;
-  maxWaitMs?: number;
-  now?: () => number;
-}
-
-/**
- * Progress-aware stall watchdog waiting for `dc.bufferedAmount <= threshold`.
- * Resets its stall clock whenever `bufferedAmount` drops below `minSeenBuffered`, so steady WAN
- * transfers that take >2s to drain 512 KiB continue cleanly without falsely triggering stall eviction.
- * Returns `true` when drained (`<= threshold`), or `false` if the channel closes, makes zero drain
- * progress for `progressStallMs`, or exceeds `maxWaitMs`.
- */
-export interface BufferedAmountWatchChannel {
-  readonly readyState: string;
-  readonly bufferedAmount: number;
-  bufferedAmountLowThreshold?: number;
-  readonly bufferedAmountLow?: {
-    subscribe: (cb: () => void) => { unSubscribe: () => void };
-  };
-}
-
-export async function waitBufferedAmountBelow(
-  dc: BufferedAmountWatchChannel,
-  threshold: number,
-  opts?: WaitBufferedAmountOptions,
-): Promise<boolean> {
-  if (dc.readyState !== "open") return false;
-  if (dc.bufferedAmount <= threshold) return true;
-  const pollMs = Math.max(1, opts?.pollMs ?? WEBRTC_DC_DRAIN_POLL_MS);
-  const progressStallMs = Math.max(pollMs, opts?.progressStallMs ?? WEBRTC_DC_PROGRESS_STALL_MS);
-  const maxWaitMs = Math.max(progressStallMs, opts?.maxWaitMs ?? WEBRTC_DC_MAX_WAIT_MS);
-  const nowFn = opts?.now ?? Date.now;
-  try {
-    dc.bufferedAmountLowThreshold = threshold;
-  } catch {
-    // ignore in minimal mock DataChannel shims
-  }
-  return await new Promise<boolean>((resolve) => {
-    let done = false;
-    const startedAt = nowFn();
-    let lastProgressAt = startedAt;
-    let minSeenBuffered = dc.bufferedAmount;
-
-    const finish = (ok: boolean) => {
-      if (done) return;
-      done = true;
-      clearInterval(poll);
-      sub?.unSubscribe?.();
-      resolve(ok);
-    };
-
-    const check = () => {
-      if (dc.readyState !== "open") {
-        finish(false);
-        return;
-      }
-      const cur = dc.bufferedAmount;
-      if (cur <= threshold) {
-        finish(true);
-        return;
-      }
-      const now = nowFn();
-      if (cur < minSeenBuffered) {
-        minSeenBuffered = cur;
-        lastProgressAt = now;
-      }
-      if (now - lastProgressAt >= progressStallMs || now - startedAt >= maxWaitMs) {
-        finish(false);
-      }
-    };
-
-    const sub = dc.bufferedAmountLow?.subscribe?.(() => check());
-    const poll = setInterval(check, pollMs);
-    poll.unref?.();
-  });
-}
+/** High-water pending disk-write bytes (2 MiB) for `hp-put` before withholding SCTP `advertisedRwnd`. */
+const PUT_RWND_PAUSE_BYTES = 2 * 1024 * 1024;
 
 interface ActivePeer {
   peerId: string;
@@ -1220,6 +440,8 @@ interface ActivePeer {
   portalDc: RTCDataChannel | null;
   peer: DirectPeer | null;
   fastRpcIds: Set<string>;
+  remoteChunkBytes?: number;
+  fileDisposers?: Set<() => void>;
   bulkLane?: BulkLane;
   dropBulkStream?: (streamId: string) => void;
   disposePortalBackpressure?: () => void;
@@ -1263,6 +485,14 @@ export class WebRtcDirectServer {
 
   connected(): string[] { return [...this.peers.values()].filter((p) => !p.closed).map((p) => p.deviceId); }
 
+  /** Preloads `werift` and warms an ECDSA DTLS certificate so first `webrtc.offer` never blocks the event loop. */
+  async prewarm(): Promise<void> {
+    if (this.stopped) return;
+    const mod = await loadWerift();
+    if (this.stopped) return;
+    await resolveCachedDtlsKeys(mod);
+  }
+
   async acceptOffer(deviceId: string, params: WebRtcOfferParams): Promise<WebRtcAnswerResult> {
     if (this.stopped) throw new Error("direct links are off");
     if (!params || params.type !== "offer" || typeof params.sdp !== "string" || !params.sdp.includes("v=0")) {
@@ -1289,7 +519,10 @@ export class WebRtcDirectServer {
       hostAddrs = [boundIp, ...hostAddrs.filter((ip) => ip !== boundIp)];
     }
 
-    const { RTCPeerConnection: PeerConnection, parseIceServers, serverReflexiveCandidate } = await loadWerift();
+    const werift = await loadWerift();
+    const { RTCPeerConnection: PeerConnection, parseIceServers, serverReflexiveCandidate } = werift;
+    if (this.stopped) throw new Error("direct links are off");
+    const dtlsKeys = await resolveCachedDtlsKeys(werift);
     if (this.stopped) throw new Error("direct links are off");
     const stunEndpoints = stunUrlList.flatMap((urls) => {
       const addr = parseIceServers([{ urls }]).stunServer;
@@ -1299,6 +532,7 @@ export class WebRtcDirectServer {
       iceServers: iceServers.map((s) => ({ ...s, urls: normalizeStunUrl(s.urls) ?? s.urls })),
       iceInterfaceAddresses: antiTun.iceInterfaceAddresses,
       iceAdditionalHostAddresses: hostAddrs.length > 0 ? hostAddrs : undefined,
+      ...(dtlsKeys ? { dtls: { keys: dtlsKeys as never } } : {}),
       iceFilterCandidatePair: (pair) => {
         const localCand = pair.localCandidate;
         if (localCand) {
@@ -1351,6 +585,8 @@ export class WebRtcDirectServer {
       portalDc: null,
       peer: null,
       fastRpcIds: new Set<string>(),
+      remoteChunkBytes: resolveRemoteWebRtcChunkBytes(params.sdp, WEBRTC_BIN_CHUNK_BYTES),
+      fileDisposers: new Set<() => void>(),
       lastActiveAt: Date.now(),
       closed: false,
       cleanup: () => {},
@@ -1368,6 +604,10 @@ export class WebRtcDirectServer {
       active.closed = true;
       const sctp = (pc as unknown as { sctpTransport?: { sctp?: WeriftSctpInternals } }).sctpTransport?.sctp;
       if (sctp) sctp.__hpOnBulkResume = undefined;
+      for (const dispose of [...(active.fileDisposers ?? [])]) {
+        try { dispose(); } catch { /* ignore */ }
+      }
+      active.fileDisposers?.clear();
       active.disposePortalBackpressure?.();
       active.bulkLane?.close();
       this.peers.delete(peerId);
@@ -1449,9 +689,9 @@ export class WebRtcDirectServer {
           touch();
         });
       } else if (dc.label === WEBRTC_PUT_CHANNEL) {
-        this.attachPutChannel(dc, touch);
+        this.attachPutChannel(dc, touch, active);
       } else if (dc.label === WEBRTC_GET_CHANNEL) {
-        this.attachGetChannel(dc, touch);
+        this.attachGetChannel(dc, touch, active);
       }
     });
 
@@ -1629,10 +869,12 @@ export class WebRtcDirectServer {
       const gatherStarted = performance.now();
       const sanitizedOfferSdp = sanitizeWebRtcSdp(params.sdp);
       await pc.setRemoteDescription({ type: "offer", sdp: sanitizedOfferSdp });
+      enableWeriftSctpPipelining(pc, (msg) => this.opts.log?.("warn", "webrtc", msg));
       patchIceConnections();
       const answer = await pc.createAnswer();
       patchIceConnections();
       const setLocalPromise = pc.setLocalDescription(answer);
+      enableWeriftSctpPipelining(pc, (msg) => this.opts.log?.("warn", "webrtc", msg));
 
       let timeoutTimer: NodeJS.Timeout | null = null;
       await Promise.race([
@@ -1716,8 +958,9 @@ export class WebRtcDirectServer {
         seenPortals.add(streamId);
         if (seenPortals.size > MAX_RECENT_PORTAL_STREAMS) seenPortals.delete(seenPortals.values().next().value!);
       }
+      const chunkCap = Math.max(4096, Math.min(WEBRTC_BIN_CHUNK_BYTES, (active.remoteChunkBytes ?? WEBRTC_BIN_CHUNK_BYTES) - 16));
       try {
-        if (bytes.byteLength <= WEBRTC_BIN_CHUNK_BYTES) {
+        if (bytes.byteLength <= chunkCap) {
           const pkt = Buffer.allocUnsafe(4 + bytes.byteLength);
           pkt[0] = 0x50;
           pkt[1] = 0x4b;
@@ -1728,13 +971,13 @@ export class WebRtcDirectServer {
           sentPortalFrames += 1;
           return true;
         }
-        const total = Math.ceil(bytes.byteLength / WEBRTC_BIN_CHUNK_BYTES);
+        const total = Math.ceil(bytes.byteLength / chunkCap);
         if (total > 65535) return false;
         const msgSeq = (++binSeq) >>> 0;
         const src = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
         for (let idx = 0; idx < total; idx++) {
-          const start = idx * WEBRTC_BIN_CHUNK_BYTES;
-          const end = Math.min(bytes.byteLength, start + WEBRTC_BIN_CHUNK_BYTES);
+          const start = idx * chunkCap;
+          const end = Math.min(bytes.byteLength, start + chunkCap);
           const sliceLen = end - start;
           const pkt = Buffer.allocUnsafe(12 + sliceLen);
           pkt[0] = 0x50;
@@ -2088,14 +1331,62 @@ export class WebRtcDirectServer {
     });
   }
 
-  private attachPutChannel(dc: RTCDataChannel, touch: () => void): void {
+  private attachPutChannel(dc: RTCDataChannel, touch: () => void, active?: ActivePeer): void {
     let writer: DirectUploadWriter | null = null;
     let chain: Promise<void> = Promise.resolve();
     let failed = false;
+    let channelClosed = false;
+    let pendingWriteBytes = 0;
+    let withheldRwnd = 0;
+    let disposed = false;
+
+    const sctp = active
+      ? (active.pc as unknown as { sctpTransport?: { sctp?: WeriftSctpInternals } }).sctpTransport?.sctp
+      : undefined;
+
+    const adjustRwndBackpressure = () => {
+      if (!sctp || typeof sctp.advertisedRwnd !== "number") return;
+      if (pendingWriteBytes > PUT_RWND_PAUSE_BYTES) {
+        const wantHold = Math.min(pendingWriteBytes - PUT_RWND_PAUSE_BYTES, sctp.advertisedRwnd + withheldRwnd);
+        const delta = wantHold - withheldRwnd;
+        if (delta > 0) {
+          const take = Math.min(delta, Math.max(0, sctp.advertisedRwnd));
+          sctp.advertisedRwnd -= take;
+          withheldRwnd += take;
+        }
+      } else if (withheldRwnd > 0) {
+        sctp.advertisedRwnd += withheldRwnd;
+        withheldRwnd = 0;
+      }
+    };
+
+    const releaseAllRwnd = () => {
+      pendingWriteBytes = 0;
+      if (withheldRwnd > 0 && sctp && typeof sctp.advertisedRwnd === "number") {
+        sctp.advertisedRwnd += withheldRwnd;
+        withheldRwnd = 0;
+      }
+    };
+
+    const dispose = (abortReason?: string) => {
+      if (disposed) return;
+      disposed = true;
+      active?.fileDisposers?.delete(disposeRef);
+      stateSub.unSubscribe();
+      msgSub.unSubscribe();
+      releaseAllRwnd();
+      if (writer) {
+        writer.abort(abortReason || "peer closed");
+        writer = null;
+      }
+    };
+    const disposeRef = () => dispose("peer closed");
+    active?.fileDisposers?.add(disposeRef);
 
     const fail = (message: string) => {
       if (failed) return;
       failed = true;
+      releaseAllRwnd();
       writer?.abort(message);
       writer = null;
       sendJson(dc, { type: "error", message });
@@ -2104,22 +1395,39 @@ export class WebRtcDirectServer {
       } catch {
         // ignore
       }
+      dispose(message);
     };
 
-    dc.stateChanged.subscribe((st) => {
+    const stateSub = dc.stateChanged.subscribe((st) => {
       if (st === "closed" || st === "closing") {
-        if (writer) {
-          writer.abort("datachannel closed");
-          writer = null;
-        }
+        channelClosed = true;
+        // Let any already-received queued chunks + `eof` drain before aborting an incomplete upload.
+        void chain.finally(() => {
+          if (writer && channelClosed) {
+            writer.abort("datachannel closed");
+            writer = null;
+          }
+          dispose("datachannel closed");
+        });
       }
     });
 
-    dc.onMessage.subscribe((raw) => {
+    const msgSub = dc.onMessage.subscribe((raw) => {
       touch();
-      if (failed) return;
+      if (failed || disposed) return;
+      const chunkBytes = typeof raw === "string" ? 0 : raw.byteLength;
+      if (chunkBytes > 0) {
+        pendingWriteBytes += chunkBytes;
+        adjustRwndBackpressure();
+      }
       chain = chain.then(async () => {
-        if (failed) return;
+        if (failed) {
+          if (chunkBytes > 0) {
+            pendingWriteBytes = Math.max(0, pendingWriteBytes - chunkBytes);
+            adjustRwndBackpressure();
+          }
+          return;
+        }
         try {
           if (typeof raw === "string") {
             const parsed = JSON.parse(raw) as unknown;
@@ -2144,6 +1452,7 @@ export class WebRtcDirectServer {
               const current = writer;
               writer = null;
               const receivedBytes = await current.finish();
+              releaseAllRwnd();
               this.opts.log?.("info", "files", `direct-put (webrtc) received ${receivedBytes} bytes`, {
                 name: current.name,
                 total: current.totalBytes,
@@ -2160,17 +1469,50 @@ export class WebRtcDirectServer {
           await writer.write(raw);
         } catch (err) {
           fail((err as Error)?.message || "webrtc upload failed");
+        } finally {
+          if (chunkBytes > 0) {
+            pendingWriteBytes = Math.max(0, pendingWriteBytes - chunkBytes);
+            adjustRwndBackpressure();
+          }
         }
       });
     });
   }
 
-  private attachGetChannel(dc: RTCDataChannel, touch: () => void): void {
+  private attachGetChannel(dc: RTCDataChannel, touch: () => void, active?: ActivePeer): void {
     let started = false;
+    let stream: import("node:fs").ReadStream | null = null;
+    let closed = false;
+    let disposed = false;
 
-    dc.onMessage.subscribe((raw) => {
+    const chunkBytes = Math.max(
+      4096,
+      Math.min(WEBRTC_BIN_CHUNK_BYTES, active?.remoteChunkBytes ?? WEBRTC_BIN_CHUNK_BYTES),
+    );
+
+    const dispose = () => {
+      if (disposed) return;
+      disposed = true;
+      closed = true;
+      active?.fileDisposers?.delete(dispose);
+      msgSub.unSubscribe();
+      closeSub.unSubscribe();
+      stream?.destroy();
+      stream = null;
+    };
+    active?.fileDisposers?.add(dispose);
+
+    const closeSub = dc.stateChanged.subscribe((st) => {
+      if (st === "closed" || st === "closing") {
+        closed = true;
+        stream?.destroy();
+        dispose();
+      }
+    });
+
+    const msgSub = dc.onMessage.subscribe((raw) => {
       touch();
-      if (started || typeof raw !== "string") return;
+      if (started || closed || typeof raw !== "string") return;
       let msg: { type?: string; token?: string; path?: string; start?: number; end?: number };
       try {
         const parsed = JSON.parse(raw) as unknown;
@@ -2183,22 +1525,18 @@ export class WebRtcDirectServer {
       started = true;
 
       void (async () => {
-        let stream: import("node:fs").ReadStream | null = null;
-        let closed = false;
-        const closeSub = dc.stateChanged.subscribe((st) => {
-          if (st === "closed" || st === "closing") {
-            closed = true;
-            stream?.destroy();
-          }
-        });
         try {
           const opened = await this.opts.portalTickets.openDirectRead({
             token: msg.token!,
             relPath: typeof msg.path === "string" ? msg.path : "",
             start: typeof msg.start === "number" ? msg.start : undefined,
             end: typeof msg.end === "number" ? msg.end : undefined,
-            chunkBytes: WEBRTC_BIN_CHUNK_BYTES,
+            chunkBytes,
           });
+          if (closed || dc.readyState !== "open") {
+            opened.stream?.destroy();
+            return;
+          }
           stream = opened.stream;
           if (!sendJson(dc, {
             type: "meta",
@@ -2217,11 +1555,13 @@ export class WebRtcDirectServer {
               touch();
               if (closed || dc.readyState !== "open") break;
               const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-              for (let off = 0; off < buf.length; off += WEBRTC_BIN_CHUNK_BYTES) {
+              for (let off = 0; off < buf.length; off += chunkBytes) {
                 if (closed || dc.readyState !== "open") break;
-                const slice = buf.subarray(off, Math.min(buf.length, off + WEBRTC_BIN_CHUNK_BYTES));
+                const slice = buf.subarray(off, Math.min(buf.length, off + chunkBytes));
                 if (dc.bufferedAmount > DC_HIGH_WATER) {
-                  const drained = await waitBufferedAmountBelow(dc, DC_LOW_WATER);
+                  const drained = await waitBufferedAmountBelow(dc, DC_LOW_WATER, {
+                    onProgress: touch,
+                  });
                   if (!drained) {
                     closed = true;
                     stream?.destroy();
@@ -2234,19 +1574,28 @@ export class WebRtcDirectServer {
                   }
                 }
                 if (closed || dc.readyState !== "open") break;
-                dc.send(slice);
+                try {
+                  dc.send(slice);
+                } catch {
+                  closed = true;
+                  stream?.destroy();
+                  break;
+                }
                 totalSent += slice.length;
               }
             }
           }
           if (!closed && dc.readyState === "open") {
+            touch();
             sendJson(dc, { type: "eof", bytes: totalSent });
           }
         } catch (err) {
           stream?.destroy();
-          sendJson(dc, { type: "error", message: (err as Error)?.message || "direct read failed" });
+          if (!closed && dc.readyState === "open") {
+            sendJson(dc, { type: "error", message: (err as Error)?.message || "direct read failed" });
+          }
         } finally {
-          closeSub.unSubscribe();
+          dispose();
         }
       })();
     });

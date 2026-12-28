@@ -154,6 +154,8 @@ export interface DirectServerOptions {
   extraEndpoints?: () => DirectEndpoint[];
   /** Optional native encrypted UDP hole-punch offer builder bound to this ticket/key. */
   udpOffer?: (deviceId: string, ticket: string, key: Buffer, expiresAt: number) => DirectUdpPunchOffer | undefined;
+  /** Optional loopback UDP-bridge backlog reporter keyed by the bridge's local TCP source port. */
+  bridgeBufferedBytes?: (remotePort: number) => number | undefined;
 }
 
 const MAX_DIRECT_ADDRS = 8;
@@ -596,6 +598,7 @@ export class DirectServer {
       socket.end("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
       return;
     }
+    const loopbackRemotePort = isLoopbackAddress(req.socket.remoteAddress) ? req.socket.remotePort : undefined;
     if (url.pathname === DIRECT_PATH && url.searchParams.get("local") === "1") {
       const local = this.verifyLocal(url, req.socket.remoteAddress);
       if (!local) {
@@ -605,7 +608,7 @@ export class DirectServer {
       }
       wss.handleUpgrade(req, socket, head, (ws) => {
         wss.emit("connection", ws, req);
-        this.accept(ws, local.deviceId, local.key);
+        this.accept(ws, local.deviceId, local.key, loopbackRemotePort);
       });
       return;
     }
@@ -618,12 +621,18 @@ export class DirectServer {
     this.tickets.delete(ticket);
     wss.handleUpgrade(req, socket, head, (ws) => {
       wss.emit("connection", ws, req);
-      this.accept(ws, t.deviceId, t.key);
+      this.accept(ws, t.deviceId, t.key, loopbackRemotePort);
     });
   }
 
-  private accept(ws: WebSocket, deviceId: string, key: Buffer): void {
+  private accept(ws: WebSocket, deviceId: string, key: Buffer, loopbackRemotePort?: number): void {
     const cipher = new DirectCipher(nodeAead, key, DIRECT_FROM_HOST);
+    const readTotalBuffered = () => {
+      const wsBuf = ws.readyState === WebSocket.OPEN ? ws.bufferedAmount : 0;
+      const udpBuf =
+        loopbackRemotePort !== undefined ? (this.opts.bridgeBufferedBytes?.(loopbackRemotePort) ?? 0) : 0;
+      return wsBuf + udpBuf;
+    };
     const peer: DirectPeer = {
       tag: `direct${++this.seq}:`,
       deviceId,
@@ -635,8 +644,8 @@ export class DirectServer {
         if (ws.readyState === WebSocket.OPEN) ws.send(cipher.sealBytes(bytes), { binary: true });
       },
       close: () => ws.close(),
-      bufferedBytes: () => (ws.readyState === WebSocket.OPEN ? ws.bufferedAmount : 0),
-      queueStats: () => ({ bufferedBytes: ws.readyState === WebSocket.OPEN ? ws.bufferedAmount : 0 }),
+      bufferedBytes: readTotalBuffered,
+      queueStats: () => ({ bufferedBytes: readTotalBuffered() }),
     };
     // Allow concurrent direct sockets from multiple tabs/windows on the same viewer (cap 8).
     const sameDevicePeers: WebSocket[] = [];
