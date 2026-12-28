@@ -1,0 +1,375 @@
+/* Flagship desktop UI polish:
+ * - T-034: Seamless collapsed sidebar top-left chrome under macOS overlay & non-overlay titlebars
+ * - T-036: Centered bottom frosted Toast HUD, refined PocketModal & confirmation dialogs,
+ *          and centered hero canvas for collaborative assistant 1:1 direct stages
+ */
+
+:root,
+:root[data-theme="light"] {
+  --pk-danger-bg: #C81E1E;
+  --pk-danger-bg-hover: #A61B1B;
+  --pk-danger-ink: var(--on-primary);
+  --pk-scrim-bg: rgba(15, 23, 42, 0.34);
+  --pk-hud-bg: color-mix(in srgb, var(--surface) 90%, transparent);
+  --pk-hud-border: color-mix(in srgb, var(--ink) 11%, var(--divider));
+}
+
+:root[data-theme="dark"] {
+  --pk-danger-bg: #B91C1C;
+  --pk-danger-bg-hover: #DC2626;
+  --pk-danger-ink: var(--ink);
+  --pk-scrim-bg: rgba(6, 7, 10, 0.62);
+  --pk-hud-bg: color-mix(in srgb, var(--surface-2) 92%, transparent);
+  --pk-hud-border: color-mix(in srgb, var(--ink) 14%, var(--divider));
+}
+
+/* ---------------------------------------------------------------------------
+ * T-034: Collapsed sidebar top-left seamless chrome
+ * --------------------------------------------------------------------------- */
+:root[data-titlebar="overlay"]:not([data-fullscreen]) .v3.collapsed .v3-sidebar::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 48px;
+  height: 42px;
+  background: var(--v3-tabbar-bg);
+  border-bottom: 1px solid var(--v3-border);
+  box-sizing: border-box;
+  pointer-events: none;
+  z-index: 4;
+}
+
+:root[data-titlebar="overlay"]:not([data-fullscreen]) .v3.collapsed.is-assistant-mode .v3-sidebar::before {
+  background: var(--v3-sidebar-bg);
+  border-bottom: 0;
+}
+
+:root[data-titlebar="overlay"]:not([data-fullscreen]) .v3.collapsed .v3-primary-nav {
+  border-right: 1px solid var(--v3-border);
+}
+
+:root[data-titlebar="overlay"]:not([data-fullscreen]) .v3.collapsed .v3-brand {
+  width: auto;
+  padding: 0 8px 0 var(--tl-safe-left, 88px);
+  gap: 4px;
+  background: transparent;
+  border-bottom: 0;
+}
+
+:root[data-titlebar="overlay"]:not([data-fullscreen]) .v3.collapsed .v3-brand .v3-icon-btn {
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  color: var(--v3-dim);
+}
+
+:root[data-titlebar="overlay"]:not([data-fullscreen]) .v3.collapsed .v3-brand .v3-icon-btn:hover {
+  background: var(--v3-hover);
+  color: var(--v3-fg);
+}
+
+:root[data-titlebar="overlay"]:not([data-fullscreen]) .v3.collapsed:not(.is-assistant-mode) .v3-brand::after {
+  content: "";
+  width: 1px;
+  height: 14px;
+  margin-left: 4px;
+  background: var(--v3-border);
+  flex: none;
+  pointer-events: none;
+}
+
+:root[data-titlebar="overlay"]:not([data-fullscreen]) .v3.collapsed .v3-tabs.lights {
+  padding-left: calc(var(--tl-safe-left, 88px) + 76px - 48px);
+}
+
+:root:not([data-titlebar="overlay"]) .v3.collapsed .v3-brand,
+:root[data-fullscreen] .v3.collapsed .v3-brand {
+  height: 42px;
+  padding: 0;
+  justify-content: center;
+}
+
+:root:not([data-titlebar="overlay"]) .v3.collapsed .v3-brand .v3-icon-btn,
+:root[data-fullscreen] .v3.collapsed .v3-brand .v3-icon-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+}
+
+/* ---------------------------------------------------------------------------
+ * T-036-1: Centered bottom frosted Toast HUD (never covers left sidebar)
+ * --------------------------------------------------------------------------- */
+:root .v3-root ~ .toast-viewport.pk-toast-hud.pk-toast-hud,
+:root .v3-root ~ .toast-viewport.pk-toast-hud.pk-toast-hud.has-top-banner,
+:root .v3-root ~ .toast-viewport.pk-toast-hud.pk-toast-hud.is-assistant-banner {
+  top: auto;
+  bottom: calc(108px + var(--safe-bottom, 0px));
+  left: 50%;
+  right: auto;
+  transform: translateX(-50%);
+  align-items: center;
+  max-width: min(460px, calc(100vw - 48px));
+}
+
+.pk-toast-hud .toast-item {
+  background: var(--pk-hud-bg);
+  border: 1px solid var(--pk-hud-border);
+  border-radius: 14px;
+  padding: 9px 15px 9px 11px;
+  gap: 9px;
+  backdrop-filter: blur(18px) saturate(1.45);
+  -webkit-backdrop-filter: blur(18px) saturate(1.45);
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--surface) 45%, transparent),
+    var(--shadow-lg);
+  font-size: calc(13px * var(--ts, 1));
+  font-weight: 600;
+  line-height: 1.45;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  animation: pk-toast-hud-in 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.pk-toast-hud .toast-item.error {
+  border-color: color-mix(in srgb, var(--blush-text) 32%, var(--pk-hud-border));
+  background: color-mix(in srgb, var(--blush-soft) 34%, var(--surface));
+}
+
+@keyframes pk-toast-hud-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+html[data-app-focused="false"] .pk-toast-hud .toast-item,
+:root[data-idle] .pk-toast-hud .toast-item,
+:root[data-calm] .pk-toast-hud .toast-item,
+:root[data-blurred] .pk-toast-hud .toast-item,
+:root[data-user-idle] .pk-toast-hud .toast-item {
+  animation: none !important;
+}
+
+@media (max-width: 640px) {
+  :root .v3-root ~ .toast-viewport.pk-toast-hud.pk-toast-hud,
+  :root .v3-root ~ .toast-viewport.pk-toast-hud.pk-toast-hud.has-top-banner,
+  :root .v3-root ~ .toast-viewport.pk-toast-hud.pk-toast-hud.is-assistant-banner {
+    bottom: calc(96px + var(--safe-bottom, 0px));
+    max-width: calc(100vw - 28px);
+  }
+}
+
+/* ---------------------------------------------------------------------------
+ * T-036-2: Flagship PocketModal, Danger CTA & Destructive Confirmation Dialog
+ * --------------------------------------------------------------------------- */
+.pk-overlay {
+  background: var(--pk-scrim-bg);
+  backdrop-filter: blur(8px) saturate(1.1);
+  -webkit-backdrop-filter: blur(8px) saturate(1.1);
+}
+
+.pk-dialog:not(.is-portal):not(.is-immersive) {
+  border-radius: 20px;
+  border: 1px solid color-mix(in srgb, var(--ink) 10%, var(--divider));
+  padding: 22px 24px;
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--surface) 55%, transparent),
+    var(--shadow-lg);
+}
+
+.pk-dialog-head {
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.pk-dialog-badge {
+  width: 38px;
+  height: 38px;
+  border-radius: 12px;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  margin-top: 1px;
+}
+
+.pk-dialog-badge.is-danger {
+  background: var(--blush-soft);
+  color: var(--blush-text);
+  border: 1px solid color-mix(in srgb, var(--blush-text) 22%, transparent);
+}
+
+.pk-dialog-badge.is-warn {
+  background: var(--warn-soft);
+  color: var(--warn-text);
+  border: 1px solid color-mix(in srgb, var(--warn-text) 22%, transparent);
+}
+
+.pk-dialog-title {
+  font-family: var(--font-body);
+  font-size: calc(17px * var(--ts, 1));
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  line-height: 1.35;
+}
+
+.pk-dialog-subtitle {
+  margin-top: 4px;
+  font-size: calc(13px * var(--ts, 1));
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+.pk-btn.danger {
+  background: var(--pk-danger-bg);
+  color: var(--pk-danger-ink);
+  border-color: transparent;
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--pk-danger-bg) 28%, transparent);
+  transition: background-color 140ms ease, transform 110ms var(--ease-spring), opacity 140ms ease, box-shadow 140ms ease;
+}
+
+.pk-btn.danger:hover:not(:disabled) {
+  background: var(--pk-danger-bg-hover);
+  box-shadow: 0 4px 12px color-mix(in srgb, var(--pk-danger-bg) 36%, transparent);
+}
+
+.pk-btn.danger:disabled {
+  background: var(--surface-3);
+  color: var(--faint);
+  border-color: var(--divider);
+  box-shadow: none;
+  opacity: 0.78;
+}
+
+.cb-confirm-modal.pk-dialog {
+  gap: 16px;
+}
+
+.cb-confirm-impact {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--divider);
+  font-size: calc(12.5px * var(--ts, 1));
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+.cb-confirm-impact strong {
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.cb-confirm-token {
+  display: inline-block;
+  padding: 1px 6px;
+  margin-inline: 2px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  border: 1px solid var(--divider);
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.cb-confirm-actions {
+  padding-top: 14px;
+  margin-top: 2px;
+  border-top: 1px solid var(--divider);
+  gap: 10px;
+}
+
+/* ---------------------------------------------------------------------------
+ * T-036-3: Collab Bot 1:1 Direct Stage — Centered Hero Canvas
+ * --------------------------------------------------------------------------- */
+.cb-header.is-start {
+  inline-size: min(760px, calc(100% - 32px));
+  justify-content: space-between;
+  padding-block: 10px;
+  margin-block: 2px;
+}
+
+.cb-header-spacer {
+  flex: 1 1 auto;
+  min-width: 8px;
+}
+
+.cb-intro.is-hero {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 8px;
+  padding: 18px 16px 12px;
+  max-width: 520px;
+  margin-inline: auto;
+}
+
+.cb-hero-avatar-btn {
+  appearance: none;
+  border: 1px solid color-mix(in srgb, var(--ink) 8%, var(--divider));
+  background: var(--surface);
+  border-radius: 50%;
+  padding: 4px;
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  box-shadow: var(--shadow-sm);
+  transition: transform 160ms var(--ease-spring), box-shadow 160ms ease, border-color 160ms ease;
+}
+
+.cb-hero-avatar-btn:hover {
+  transform: translateY(-2px) scale(1.025);
+  border-color: color-mix(in srgb, var(--accent-text) 32%, var(--divider));
+  box-shadow: var(--shadow);
+}
+
+.cb-hero-avatar-btn:active {
+  transform: scale(0.97);
+}
+
+.cb-hero-avatar-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+}
+
+.cb-hero-title {
+  margin: 4px 0 0;
+  color: var(--ink);
+  font-size: calc(22px * var(--ts, 1));
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.3;
+}
+
+.cb-hero-meta {
+  margin: 0;
+  font-size: calc(13px * var(--ts, 1));
+  color: var(--muted);
+  line-height: 1.45;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.cb-hero-sub {
+  margin: 2px 0 0;
+  font-size: calc(13.5px * var(--ts, 1));
+  color: var(--faint);
+  line-height: 1.55;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pk-toast-hud .toast-item {
+    animation: none;
+  }
+  .cb-hero-avatar-btn {
+    transition: none;
+  }
+}

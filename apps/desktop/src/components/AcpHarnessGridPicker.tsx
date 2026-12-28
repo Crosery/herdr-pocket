@@ -1,21 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowLeft,
-  Brain,
-  Calendar,
-  Check,
-  ChevronDown,
-  ChevronRight,
-  Cpu,
-  ExternalLink,
-  KeyRound,
-  Layers,
-  Plus,
-  RefreshCw,
-  ShieldCheck,
-  Sparkles,
-  Trash2,
+  ArrowLeft, Brain, Calendar, Check, ChevronDown, ChevronRight, Cpu,
+  ExternalLink, KeyRound, Laptop, Layers, Plus, RefreshCw, ShieldCheck, Sparkles, Trash2,
 } from "lucide-react";
+import { isGenericLocalEngineLabel, resolveCleanHarnessDisplayLabel } from "../lib/modelLabelPolish";
 import {
   COMMON_ACP_HARNESS_CATALOG,
   acpCatalogIssue,
@@ -95,7 +83,7 @@ export function mergeAcpHarnessCatalog(incoming: readonly AcpHarnessInfoView[]):
     const live = liveById.get(meta.id);
     return {
       id: meta.id,
-      label: live?.label || meta.label,
+      label: live?.label && !isGenericLocalEngineLabel(live.label) ? live.label : meta.label,
       shortLabel: meta.shortLabel,
       cmdHint: meta.cmdHint,
       tagline: meta.tagline,
@@ -112,10 +100,11 @@ export function mergeAcpHarnessCatalog(incoming: readonly AcpHarnessInfoView[]):
   });
   for (const live of harnesses) {
     if (!merged.some((m) => m.id === live.id)) {
+      const cleanLabel = resolveCleanHarnessDisplayLabel({ id: live.id, label: live.label, models: live.models, fallback: live.id });
       merged.push({
         id: live.id,
-        label: live.label || live.id,
-        shortLabel: live.label || live.id,
+        label: cleanLabel,
+        shortLabel: cleanLabel,
         cmdHint: live.command || live.id,
         tagline: live.command,
         featured: false,
@@ -470,7 +459,7 @@ export function AssistantReplyEnginePanel({
           >
             <span className="v3-engine-mode-title">
               <strong>电脑智能体</strong>
-              <span className="v3-engine-mode-tag">免填密钥</span>
+              <span className="v3-engine-mode-tag">本机直连</span>
             </span>
             <small>复用电脑已登录的 Claude Code、Codex 等账号</small>
           </button>
@@ -1105,7 +1094,7 @@ export function AssistantDrawerModelsQuickPanel({
           <div className="v3-inset-text">
             <span className="v3-inset-title">
               {isAcp
-                ? `当前由 ${formatAcpHarnessLabel(activeHarness)} 免密钥回复`
+                ? `当前由 ${formatAcpHarnessLabel(activeHarness)} 直接回复`
                 : cfg.models[0]
                   ? `当前主用：${cfg.models[0].model}`
                   : "当前尚未选择主模型"}
@@ -1113,7 +1102,7 @@ export function AssistantDrawerModelsQuickPanel({
             <span className="v3-inset-detail">
               {isAcp
                 ? "下方 API 模型队列作为电脑离线时的自动备用"
-                : "你也可以免填密钥，直接改用电脑上已登录的智能体"}
+                : "也可以直接切换为电脑上已登录的智能体"}
             </span>
           </div>
           <div className="v3-inset-end" style={{ gap: 6 }}>

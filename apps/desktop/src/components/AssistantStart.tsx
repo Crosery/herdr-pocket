@@ -6,7 +6,6 @@
 import { memo, useEffect, useState, type ReactNode } from "react";
 import {
   AlertCircle,
-  ChevronDown,
   ChevronRight,
   FolderOpen,
   History,
@@ -38,7 +37,7 @@ import {
 } from "../lib/assistantStageState";
 import { voiceCallStore, type VoiceCallState } from "../lib/voiceCall";
 import { PocketButton, PocketCard, PocketIconButton, PocketModal } from "./PocketUI";
-import { VendorIcon, XiaoyangOrb, resolveCallMascotMood } from "./MascotAndVendor";
+import { XiaoyangOrb, resolveCallMascotMood } from "./MascotAndVendor";
 
 const SUGGESTION_ICONS: Record<StartSuggestionItem["id"], typeof ListTodo> = {
   todos: ListTodo,
@@ -174,12 +173,9 @@ export const AssistantStartFooter = memo(function AssistantStartFooter({
   stageState,
   hasPriorContext,
   needsYouItem,
-  readyLocalHarness,
-  showZeroStateHarnessHint,
   showOnboardingLink,
   onSelectSuggestion,
   onOpenNeedsYou,
-  onPickEngine,
   onOpenOnboarding,
 }: AssistantStartFooterProps) {
   const showGuidance = stageState.kind === "ready_empty" || stageState.kind === "connecting_empty";
@@ -225,21 +221,7 @@ export const AssistantStartFooter = memo(function AssistantStartFooter({
           </div>
         ) : null}
 
-        {stageState.kind === "ready_empty" && showZeroStateHarnessHint && readyLocalHarness ? (
-          <div className="asst-start-quiet-entry" data-testid="assistant-zero-state-ready-banner">
-            <VendorIcon harness={readyLocalHarness.id} isShell={false} size={13} />
-            <span>已发现本机 {readyLocalHarness.label}（免填密钥）</span>
-            <button
-              type="button"
-              className="asst-start-quiet-link"
-              data-testid="zero-state-switch-engine-btn"
-              onClick={onPickEngine}
-            >
-              <span>切换</span>
-              <ChevronDown size={11} aria-hidden="true" />
-            </button>
-          </div>
-        ) : stageState.kind === "ready_empty" && showOnboardingLink && onOpenOnboarding ? (
+        {stageState.kind === "ready_empty" && showOnboardingLink && onOpenOnboarding ? (
           <div className="asst-start-quiet-entry">
             <button
               type="button"
@@ -247,7 +229,7 @@ export const AssistantStartFooter = memo(function AssistantStartFooter({
               data-testid="welcome-open-onboarding-pill"
               onClick={onOpenOnboarding}
             >
-              <span>选择首选智能体（免填密钥）</span>
+              <span>选择首选回复模型</span>
               <ChevronRight size={12} aria-hidden="true" />
             </button>
           </div>

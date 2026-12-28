@@ -27,7 +27,7 @@ type Send = (text: string, images: AssistantImageUploadInput[]) => Promise<void>
 export interface DirectTurn {
   roomId: string; settings: CollabBotHeader; items: AssistantItem[]; busy: boolean; label: string | null; blockedCount: number;
   stage: AssistantStageViewModel; initialDraft: string; changeDraft: (text: string) => void;
-  header: (state: ConversationPresence) => ReactNode; before: ReactNode; after: ReactNode;
+  header: (state: ConversationPresence) => ReactNode; startHero?: (state: ConversationPresence) => ReactNode; before: ReactNode; after: ReactNode;
   save: (patch: CollabBotChanges) => Promise<void>; send: Send; stop: () => Promise<void>;
 }
 
@@ -89,20 +89,23 @@ function TopicCreator({ cancel, submit }: { cancel: () => void; submit: (name: s
 
 interface Nav { home: () => void; roster: () => void }
 
-function DirectHeader({ settings, presence, home, roster, configure, topics, roomId, choose, create }: Nav & {
+function DirectHeader({ settings, presence, home, roster, configure, topics, roomId, choose, create, isStartLayout = false }: Nav & {
   settings: CollabBotHeader; presence: ConversationPresence; configure: () => void;
   topics: BotTopic[]; roomId: string; choose: (id: string) => void; create: () => void;
+  isStartLayout?: boolean;
 }) {
   const { bot, chatModel } = settings;
   const subject = projectBotStore.use(s => s.overview?.projects.find(p => p.bot.projectId === bot.projectId)?.bot);
   const name = topics.find(t => t.roomId === roomId)?.topicName || "默认话题";
   const detail = (bot.specialty || "协作助理") + " · " + modelName(chatModel);
-  return <PocketArrival className="cb-header">
+  return <PocketArrival className={`cb-header${isStartLayout ? " is-start" : ""}`}>
     <PocketIconButton aria-label="返回主助理" tooltip="返回主助理" onClick={home}><ArrowLeft size={18} /></PocketIconButton>
-    <ConversationPortrait bot={bot.avatarId ? bot : subject ?? bot} state={presence} />
-    <div className="cb-title"><strong title={bot.name}>{bot.name}</strong>
-      <small title={detail}><span>{bot.specialty || "协作助理"} · </span>{modelName(chatModel)}</small>
-    </div>
+    {isStartLayout ? <span className="cb-header-spacer" aria-hidden="true" /> : <>
+      <ConversationPortrait bot={bot.avatarId ? bot : subject ?? bot} state={presence} />
+      <div className="cb-title"><strong title={bot.name}>{bot.name}</strong>
+        <small title={detail}><span>{bot.specialty || "协作助理"} · </span>{modelName(chatModel)}</small>
+      </div>
+    </>}
     <PocketActions title="选择话题" trigger={
       <PocketButton variant="ghost" className="cb-topic" aria-label={"选择话题，当前" + name}>
         <MessageSquare size={16} /><span>{name}</span><ChevronDown size={12} />
@@ -169,23 +172,32 @@ export function RoomConversation({ client, room, settings, setSettings, topics, 
     }
   };
   const statusLine = !enabled ? "已停用，可在能力档案中重新启用" : !online ? "连接中，草稿已保留" : null;
+  const isStartLayout = !items.length && !blockedCount && !busy && enabled && online;
+  const subjectBot = projectBotStore.use(s => s.overview?.projects.find(p => p.bot.projectId === settings.bot.projectId)?.bot);
+  const portraitBot = settings.bot.avatarId ? settings.bot : subjectBot ?? settings.bot;
+  const heroDetail = (settings.bot.specialty || "协作助理") + " · " + modelName(settings.chatModel);
   return render({
     roomId, settings, items, busy, blockedCount, label: reply ? phaseLabels[reply.phase] : busy ? "正在思考" : null,
     stage: { kind: items.length || blockedCount ? "active_thread" : "ready_empty",
-      isStartLayout: !items.length && !blockedCount && !busy && enabled && online,
+      isStartLayout,
       canRetryLoad: false, canSend: enabled && online && !busy, statusLine, hasVisibleMessages: !!items.length || !!blockedCount },
     initialDraft, changeDraft: text => {
       if (client.current() && botSideSurfaceStore.get().draftByKey[draftKey] !== text) setBotSideDraft(draftKey, text);
     },
     send, save: async patch => setSettings(await client.save(patch)),
     stop: async () => { try { await client.stop(roomId); } catch { toast("未能停止这轮回复，请再试一次", true); } },
-    header: state => <DirectHeader {...{ home, roster, configure, create, choose, topics, roomId, settings }} presence={state} />,
+    header: state => <DirectHeader {...{ home, roster, configure, create, choose, topics, roomId, settings, isStartLayout }} presence={state} />,
+    startHero: state => isStartLayout ? <PocketArrival className="cb-intro is-hero">
+      <button type="button" className="cb-hero-avatar-btn" data-testid="collab-hero-avatar-btn"
+        aria-label={`编辑${settings.bot.name}的能力档案`} title="查看或编辑能力档案" onClick={configure}>
+        <ConversationPortrait bot={portraitBot} state={state} size={68} />
+      </button>
+      <h1 className="cb-hero-title">{settings.bot.name}</h1>
+      <p className="cb-hero-meta" title={heroDetail}>{heroDetail}</p>
+      <p className="cb-hero-sub">说说想做的事，或把文件、图片拖到这里。</p>
+    </PocketArrival> : null,
     before: <>
       {room.hasMoreMessages && <PocketButton className="cb-action" variant="ghost" disabled={paging} onClick={history}>查看更早消息</PocketButton>}
-      {!items.length && !blockedCount && !busy && enabled && online && <PocketArrival className="cb-intro">
-        <strong>和{settings.bot.name}单独聊聊</strong>
-        <span>从一个问题开始，也可以拖入文件或图片。</span>
-      </PocketArrival>}
     </>,
     after: <>
       {reply?.phase === "responding" && reply.text && <div className="bubble-row assistant is-live-turn">

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Brain, Check, ChevronDown, Cloud, Laptop, RefreshCw, Route } from "lucide-react";
 import type { AcpHarnessInfoView, AcpModelOptionView } from "@herdr-pocket/protocol";
 import { assistantConfigStore, fetchAcpHarnesses, fetchAcpModels, fetchAssistantProviderModels, loadAssistantConfig } from "../lib/assistant";
+import { resolveCleanHarnessDisplayLabel } from "../lib/modelLabelPolish";
 import { isMockServer } from "../lib/mock";
 import { liveStore, settingsStore } from "../lib/store";
 import { PocketButton, PocketIconButton, PocketInput, PocketSelect, type SelectOption } from "./PocketUI";
@@ -20,7 +21,8 @@ const channels = [
 
 export function modelName(model: BotChatModel) {
   if (model.executionMode === "follow_main") return "跟随主助理";
-  return model.executionMode === "cloud" ? model.model : model.acpModel;
+  if (model.executionMode === "cloud") return model.model;
+  return resolveCleanHarnessDisplayLabel({ id: model.acpHarness, model: model.acpModel, fallback: model.acpModel });
 }
 
 export function switchBotChannel(current: BotChatModel, mode: BotChatModel["executionMode"]): BotChatModel {
@@ -134,7 +136,7 @@ function DeviceFields({ value, change }: Choice & { value: Extract<BotChatModel,
       <div className="cb-field"><span>本地引擎</span>
         <div className="cb-line">
           <PocketSelect ariaLabel="本地引擎" value={engine} disabled={!harnesses.length}
-            options={harnesses.map(h => ({ value: h.id, label: h.label || h.id }))}
+            options={harnesses.map(h => ({ value: h.id, label: resolveCleanHarnessDisplayLabel({ id: h.id, label: h.label, models: h.models, fallback: h.id }) }))}
             placeholder={pending ? "正在查找引擎" : "选择可用引擎"}
             onValueChange={acpHarness => change({ ...value, acpHarness, acpModel: "" })} />
           <PocketIconButton aria-label="刷新引擎列表" tooltip="刷新引擎列表" disabled={pending} onClick={() => setRefresh(n => n + 1)}>

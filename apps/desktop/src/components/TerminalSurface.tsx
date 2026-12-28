@@ -96,7 +96,7 @@ const TERM_SEARCH_TOGGLE_ACTIVE: CSSProperties = {
 };
 export { extractPromptCommandFromXterm };
 import { endWorkspaceDrag, hasPaneDrag, hasPanelDrag, hasTabDrag, hasWorkspaceDrag, readWorkspaceDrag, resolveDropPath } from "../lib/fileDrag";
-import { collectDroppedFilesSafe, readOsDraggedPaths, shouldProbeNativeClipboardForPaste, snapshotDroppedDataTransfer } from "../lib/finderDrop";
+import { collectDroppedFilesSafe, filterTrustedOsDraggedItems, readOsDraggedPaths, shouldProbeNativeClipboardForPaste, snapshotDroppedDataTransfer } from "../lib/finderDrop";
 import { clipboardAttachmentsToFiles, extractClipboardDataFiles } from "../lib/chatPasteBridge";
 import {
   buildTerminalFontFamily,
@@ -5510,7 +5510,7 @@ export function TerminalSurface({
       const localHostId =
         localHostIdStore.get() ?? (native.available() ? await ensureLocalHostDeviceId() : null);
       if (native.available() && localHostId === agent.deviceId) {
-        const osItems = await readOsDraggedPaths();
+        const osItems = filterTrustedOsDraggedItems(snapshot, await readOsDraggedPaths());
         if (osItems.length > 0) {
           await sendInput(wrapBracketedPaste(`${osItems.map((it) => shellQuotePath(it.path)).join(" ")} `));
           requestAnimationFrame(() => termRef.current?.focus());

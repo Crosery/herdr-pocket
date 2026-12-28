@@ -611,7 +611,7 @@ export function AssistantUnifiedModelPopover({
                           {COMMON_ACP_HARNESS_CATALOG.find((c) => c.id === activePaneHarness.id)?.cmdHint ||
                             activePaneHarness.id}
                         </code>{" "}
-                        并完成一次账号登录后，点击右上角刷新即可免填密钥直接对话。
+                        并完成一次账号登录后，点击右上角刷新即可直接对话。
                       </>
                     ) : (
                       issue === "quota_exhausted" ? "可切换电脑或智能体，额度恢复后重新检测。" : paneStatus.hint

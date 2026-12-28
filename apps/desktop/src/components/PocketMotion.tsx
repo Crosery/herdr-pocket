@@ -157,12 +157,12 @@ export const PocketTraceMotion = memo(function PocketTraceMotion({ children }: {
   return <div ref={shell} className="pk-trace-motion"><div ref={body}>{children}</div></div>;
 });
 
-export function PocketDisclosure({ title, description, icon, children, defaultOpen = false }: {
-  title: string; description?: string; icon: ReactNode; children: ReactNode; defaultOpen?: boolean;
+export function PocketDisclosure({ title, description, icon, children, defaultOpen = false, sectionId }: {
+  title: string; description?: string; icon: ReactNode; children: ReactNode; defaultOpen?: boolean; sectionId?: string;
 }) {
   const [open, setOpen] = useState(defaultOpen);
   const play = useContext(active);
-  return <Collapsible.Root className="cb-section" open={open} onOpenChange={setOpen}>
+  return <Collapsible.Root className="cb-section" data-section={sectionId} open={open} onOpenChange={setOpen}>
     <Collapsible.Trigger asChild>
       <PocketButton variant="ghost" className="cb-section-label">
         {icon}<span><strong>{title}</strong>{description && <small>{description}</small>}</span>
