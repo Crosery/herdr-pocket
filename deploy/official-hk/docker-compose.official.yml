@@ -1,12 +1,21 @@
 # Hardened Docker Compose for 4 vCPU / 4 GiB RAM / 20 Mbps official Relay.
-# Runs non-root with a read-only root filesystem, dropped Linux capabilities, and strict RAM/PID caps.
+# Runs non-root (UID/GID 1000 matching image `/data` ownership) with a read-only root
+# filesystem, dropped Linux capabilities, strict RAM/PID caps, and RFC 5389 UDP STUN.
+#
+# Deployment modes:
+#   1. Host Nginx coexistence (DEFAULT — zero 80/443 conflict):
+#        docker compose -f docker-compose.official.yml up -d
+#      Exposes Relay ONLY on 127.0.0.1:7420 (for host Nginx) + 3478/udp (STUN).
+#   2. Standalone Caddy (fresh host without existing Nginx on 80/443):
+#        docker compose -f docker-compose.official.yml --profile caddy up -d
 name: herdr-pocket-official
 
 services:
   relay:
     image: ${POCKET_IMAGE:-ghcr.io/crosery/herdr-pocket-relay:latest}
     restart: unless-stopped
-    user: "10001:10001"
+    # Matches the non-root `node` UID/GID (1000:1000) that owns `/data` in Dockerfile.
+    user: "1000:1000"
     read_only: true
     cap_drop:
       - ALL
@@ -21,11 +30,16 @@ services:
       POCKET_HOST: 0.0.0.0
       POCKET_PORT: "7420"
       POCKET_DB: /data/relay.db
+      # Keep HOME inside the writable `/data` volume under `read_only: true`.
+      HOME: /data
       NODE_OPTIONS: "--max-old-space-size=2048"
     volumes:
       - relay_data:/data
     ports:
-      - "127.0.0.1:7420:7420"
+      # Loopback-only HTTP/WS binding so host Nginx (or Compose Caddy) terminates TLS.
+      - "127.0.0.1:${RELAY_PORT:-7420}:7420"
+      # Built-in RFC 5389 UDP STUN Binding reflector (match POCKET_STUN_PORT in relay.env).
+      - "${POCKET_STUN_BIND_IP:-0.0.0.0}:${POCKET_STUN_PORT:-3478}:${POCKET_STUN_PORT:-3478}/udp"
     cpus: "3.0"
     mem_limit: 2560m
     memswap_limit: 2560m
@@ -42,6 +56,8 @@ services:
       start_period: 15s
 
   caddy:
+    # Opt-in only: omit `--profile caddy` when an existing host Nginx owns ports 80/443.
+    profiles: [caddy]
     image: caddy:2-alpine
     restart: unless-stopped
     read_only: true

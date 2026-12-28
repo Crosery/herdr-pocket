@@ -1,5 +1,11 @@
 # Hardened Caddyfile for 4 vCPU / 4 GiB RAM / 20 Mbps official Relay.
-# Replace `pocket.example.com` with your production hostname on the server only.
+# Replace `official.atmamis.example` with your production hostname on the server only.
+#
+# Upstream note:
+# - Docker Compose bridge mode (`--profile caddy`): upstream MUST be `relay:7420`
+#   (127.0.0.1 inside the caddy container would always return 502 Bad Gateway).
+# - Bare-metal / host systemd mode (Caddy running directly on the host):
+#   replace `relay:7420` with `127.0.0.1:7420`.
 
 {
 	# Strict global server timeouts defending against slowloris / slow-body attacks.
@@ -14,7 +20,7 @@
 	}
 }
 
-pocket.example.com {
+official.atmamis.example {
 	# Force modern TLS 1.3 only (zero legacy ciphers).
 	tls {
 		protocols tls1.3
@@ -35,10 +41,28 @@ pocket.example.com {
 		Permissions-Policy "geolocation=(), microphone=(self), camera=()"
 	}
 
-	# Compress text/JSON payloads without wasting CPU on already-compressed media streams.
-	encode zstd gzip
+	# Unbuffered raw binary passthrough for Portal streams and fast file Range/ETag responses.
+	# Skips `encode` so strong ETags stay intact and binary streams avoid extra CPU compression.
+	@binary_stream {
+		path /v1/portal-fs/stream/* /v1/files-fast/stream
+	}
+	handle @binary_stream {
+		# Host systemd mode: change `relay:7420` -> `127.0.0.1:7420`.
+		reverse_proxy relay:7420 {
+			flush_interval -1
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Forwarded-For {remote_host}
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 30s
+				read_timeout 300s
+				write_timeout 300s
+				max_conns_per_host 512
+			}
+		}
+	}
 
-	# Fast-fail oversized auth/telemetry POST bodies before reaching Node.js.
+	# Fast-fail oversized auth/telemetry/OSS/tenant POST bodies before reaching Node.js.
 	@control_plane_post {
 		method POST
 		path /v1/auth/* /v1/telemetry/* /v1/oss/* /v1/tenant/*
@@ -47,7 +71,9 @@ pocket.example.com {
 		request_body {
 			max_size 64KB
 		}
-		reverse_proxy 127.0.0.1:7420 {
+		encode zstd gzip
+		# Host systemd mode: change `relay:7420` -> `127.0.0.1:7420`.
+		reverse_proxy relay:7420 {
 			header_up X-Forwarded-Proto {scheme}
 			header_up X-Forwarded-For {remote_host}
 			transport http {
@@ -60,17 +86,21 @@ pocket.example.com {
 		}
 	}
 
-	# Default reverse proxy including WebSocket upgrades and binary Range streams.
-	reverse_proxy 127.0.0.1:7420 {
-		flush_interval -1
-		header_up X-Forwarded-Proto {scheme}
-		header_up X-Forwarded-For {remote_host}
-		transport http {
-			dial_timeout 5s
-			response_header_timeout 30s
-			read_timeout 120s
-			write_timeout 120s
-			max_conns_per_host 512
+	# Default reverse proxy including WebSocket upgrades (`/v1/ws`, `/v1/notify`, `/v1/assistant/live`).
+	handle {
+		encode zstd gzip
+		# Host systemd mode: change `relay:7420` -> `127.0.0.1:7420`.
+		reverse_proxy relay:7420 {
+			flush_interval -1
+			header_up X-Forwarded-Proto {scheme}
+			header_up X-Forwarded-For {remote_host}
+			transport http {
+				dial_timeout 5s
+				response_header_timeout 30s
+				read_timeout 120s
+				write_timeout 120s
+				max_conns_per_host 512
+			}
 		}
 	}
 }

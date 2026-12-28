@@ -44,14 +44,32 @@ import {
   TenantOwnershipStore,
   assertControlPlaneCannotAccessE2eeKey,
   createDeviceTenantContext,
+  isValidDeviceId,
+  type DeviceBindProof,
   type TenantContext,
 } from "./tenantIsolation.ts";
+
+export interface DeviceBindAuthorizationRequest {
+  readonly ctx: TenantContext;
+  readonly deviceId: string;
+  readonly req: IncomingMessage;
+  readonly deviceToken?: string;
+  readonly registeredDeviceExists: boolean;
+}
+
+export type DeviceBindAuthorizer = (
+  input: DeviceBindAuthorizationRequest,
+) => boolean | Promise<boolean>;
 
 export interface OfficialServerOptions {
   readonly oss?: Partial<MediaOffloadConfig>;
   readonly oauth?: Partial<OAuthConfig>;
   readonly oauthFetch?: typeof fetch;
   readonly googleIdTokenVerifier?: GoogleIdTokenVerifier;
+  readonly oauthJwksCacheTtlMs?: number;
+  readonly oauthJwksFetchTimeoutMs?: number;
+  readonly authorizeDeviceBind?: DeviceBindAuthorizer;
+  readonly requireDeviceBindProof?: boolean;
   readonly e2eeVault?: E2eeVaultOptions;
   readonly dirCacheTtlMs?: number;
   readonly tenantMaxBytesPerSec?: number;
@@ -107,6 +125,8 @@ export class OfficialServerController {
 
   private readonly authenticateLegacy: OfficialServerControllerDeps["authenticateLegacy"];
   private readonly callHost: OfficialServerControllerDeps["callHost"];
+  private readonly authorizeDeviceBind?: DeviceBindAuthorizer;
+  private readonly requireDeviceBindProof: boolean;
   private readonly fastBinaryFileReader?: OfficialServerOptions["fastBinaryFileReader"];
   private readonly tenantMaxBytesPerSec: number;
   private readonly now: () => number;
@@ -114,6 +134,10 @@ export class OfficialServerController {
   constructor(deps: OfficialServerControllerDeps) {
     this.authenticateLegacy = deps.authenticateLegacy;
     this.callHost = deps.callHost;
+    this.authorizeDeviceBind = deps.authorizeDeviceBind;
+    const envStrictBind = process.env.RELAY_REQUIRE_DEVICE_BIND_PROOF?.trim().toLowerCase();
+    this.requireDeviceBindProof =
+      deps.requireDeviceBindProof ?? (envStrictBind === "1" || envStrictBind === "true");
     this.fastBinaryFileReader = deps.fastBinaryFileReader;
     this.tenantMaxBytesPerSec = deps.tenantMaxBytesPerSec ?? RELAY_DEFAULT_TENANT_BYTES_PER_SEC;
     this.now = deps.now ?? (() => Date.now());
@@ -135,6 +159,8 @@ export class OfficialServerController {
       getPublicUrl: deps.getPublicUrl,
       fetchImpl: deps.oauthFetch,
       googleIdTokenVerifier: deps.googleIdTokenVerifier,
+      jwksCacheTtlMs: deps.oauthJwksCacheTtlMs,
+      jwksFetchTimeoutMs: deps.oauthJwksFetchTimeoutMs,
       now: this.now,
     });
     this.dirCache = new DirectoryEtagRelayCache({ ttlMs: deps.dirCacheTtlMs });
@@ -225,7 +251,41 @@ export class OfficialServerController {
       if (req.method === "POST" && path === "/v1/tenant/devices/bind") {
         const body = await readHttpJson(req);
         const deviceId = typeof body?.deviceId === "string" ? body.deviceId.trim() : "";
-        const bound = this.tenants.bindDevice(ctx, deviceId, this.now());
+        if (!isValidDeviceId(deviceId)) {
+          throw new TenantIsolationError(400, "invalid_tenant", "invalid deviceId format");
+        }
+        const rawHeaderToken = req.headers["x-pocket-device-token"];
+        const headerToken = typeof rawHeaderToken === "string" ? rawHeaderToken.trim() : "";
+        const bodyToken = typeof body?.deviceToken === "string" ? body.deviceToken.trim() : "";
+        const deviceToken = bodyToken || headerToken;
+        const registeredDeviceExists = this.tenants.getRegisteredDeviceTokenHash(deviceId) !== null;
+
+        let proof: DeviceBindProof | undefined;
+        if (this.authorizeDeviceBind) {
+          const allowed = await this.authorizeDeviceBind({
+            ctx,
+            deviceId,
+            req,
+            ...(deviceToken ? { deviceToken } : {}),
+            registeredDeviceExists,
+          });
+          if (!allowed) {
+            throw new TenantIsolationError(403, "forbidden", OPAQUE_TENANT_DENIAL_MESSAGE);
+          }
+          proof = { kind: "authorizer_callback" };
+        } else if (deviceToken) {
+          proof = { kind: "device_token", token: deviceToken };
+        } else if (ctx.principalKind === "device" && ctx.principalId === deviceId) {
+          proof = { kind: "device_self" };
+        } else if (!this.requireDeviceBindProof && !this.tenants.hasRegisteredDevices() && !registeredDeviceExists) {
+          proof = { kind: "unregistered_synthetic_compat" };
+        }
+
+        const bound = this.tenants.bindDevice(ctx, deviceId, {
+          nowMs: this.now(),
+          proof,
+          requireProof: this.requireDeviceBindProof,
+        });
         sendJson(res, 200, bound);
         return true;
       }

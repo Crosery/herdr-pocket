@@ -10,7 +10,7 @@
  *    attacker guessing a foreign `deviceId`, `fileId`, or `blobId` cannot distinguish
  *    "exists in another tenant" from "does not exist".
  */
-import { createHash } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import type { Device } from "@herdr-pocket/protocol";
 
@@ -51,6 +51,36 @@ export class TenantIsolationError extends Error {
 
 const TENANT_ID_RE = /^[a-z0-9][a-z0-9_.:-]{2,63}$/i;
 const DEVICE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+
+/** Returns true if `deviceId` conforms to the Relay device identifier syntax. */
+export function isValidDeviceId(deviceId: string): boolean {
+  return DEVICE_ID_RE.test(deviceId);
+}
+
+/**
+ * Ownership proof required to bind a `deviceId` to a tenant.
+ * Encodes the anti-hijack contract in types so callers cannot accidentally omit proof.
+ */
+export type DeviceBindProof =
+  | { readonly kind: "device_token"; readonly token: string }
+  | { readonly kind: "device_self" }
+  | { readonly kind: "authorizer_callback" }
+  | { readonly kind: "unregistered_synthetic_compat" };
+
+export interface BindDeviceOptions {
+  readonly nowMs?: number;
+  readonly proof?: DeviceBindProof;
+  readonly requireProof?: boolean;
+}
+
+function verifyDeviceTokenDigest(rawToken: string, expectedSha256Hex: string): boolean {
+  const token = rawToken.trim();
+  if (!token || !SHA256_HEX_RE.test(expectedSha256Hex)) return false;
+  const actual = createHash("sha256").update(token).digest();
+  const expected = Buffer.from(expectedSha256Hex, "hex");
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
 
 /** Parses and brands a validated `TenantId`, throwing on malformed input or traversal chars. */
 export function parseTenantId(raw: unknown): TenantId {
@@ -184,15 +214,75 @@ export class TenantOwnershipStore {
     `);
   }
 
-  /** Binds a device to `ctx.tenantId`; rejects hijacking if already bound to a different tenant. */
-  bindDevice(ctx: TenantContext, deviceId: string, nowMs = Date.now()): { deviceId: string; tenantId: TenantId } {
+  private hasDevicesTable(): boolean {
+    const row = this.db
+      .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'devices'")
+      .get() as { ok: number } | undefined;
+    return Boolean(row?.ok);
+  }
+
+  /** Returns true when the Relay `devices` table contains at least one paired device. */
+  hasRegisteredDevices(): boolean {
+    if (!this.hasDevicesTable()) return false;
+    const row = this.db.prepare("SELECT 1 AS ok FROM devices LIMIT 1").get() as { ok: number } | undefined;
+    return Boolean(row?.ok);
+  }
+
+  /** Looks up the stored SHA-256 token hash for a paired device, or `null` if unregistered. */
+  getRegisteredDeviceTokenHash(deviceId: string): string | null {
+    if (!DEVICE_ID_RE.test(deviceId) || !this.hasDevicesTable()) return null;
+    const row = this.db
+      .prepare("SELECT token_hash FROM devices WHERE id = ?")
+      .get(deviceId) as { token_hash: string } | undefined;
+    return typeof row?.token_hash === "string" ? row.token_hash : null;
+  }
+
+  private assertDeviceOwnershipProof(
+    ctx: TenantContext,
+    deviceId: string,
+    proof: DeviceBindProof | undefined,
+    requireProof: boolean,
+  ): void {
+    const registeredHash = this.getRegisteredDeviceTokenHash(deviceId);
+    if (proof?.kind === "authorizer_callback") {
+      return;
+    }
+    if (proof?.kind === "device_self") {
+      if (ctx.principalKind === "device" && ctx.principalId === deviceId) return;
+      throw new TenantIsolationError(403, "forbidden", OPAQUE_TENANT_DENIAL_MESSAGE);
+    }
+    if (proof?.kind === "device_token") {
+      if (registeredHash !== null && verifyDeviceTokenDigest(proof.token, registeredHash)) return;
+      throw new TenantIsolationError(403, "forbidden", OPAQUE_TENANT_DENIAL_MESSAGE);
+    }
+    // Unproven binds are strictly forbidden for any registered device, any relay with paired devices,
+    // or whenever strict bind proof is required. Only an empty-registry synthetic harness may opt in.
+    if (
+      registeredHash !== null ||
+      requireProof ||
+      this.hasRegisteredDevices() ||
+      proof?.kind !== "unregistered_synthetic_compat"
+    ) {
+      throw new TenantIsolationError(403, "forbidden", OPAQUE_TENANT_DENIAL_MESSAGE);
+    }
+  }
+
+  /** Binds a device to `ctx.tenantId`; enforces ownership proof and rejects hijacking. */
+  bindDevice(
+    ctx: TenantContext,
+    deviceId: string,
+    nowOrOpts: number | BindDeviceOptions = Date.now(),
+  ): { deviceId: string; tenantId: TenantId } {
     if (!DEVICE_ID_RE.test(deviceId)) {
       throw new TenantIsolationError(400, "invalid_tenant", "invalid deviceId format");
     }
+    const opts: BindDeviceOptions = typeof nowOrOpts === "number" ? { nowMs: nowOrOpts } : nowOrOpts;
+    const nowMs = opts.nowMs ?? Date.now();
     const existing = this.getDeviceTenant(deviceId);
     if (existing && existing !== ctx.tenantId) {
       throw new TenantIsolationError(403, "forbidden", OPAQUE_TENANT_DENIAL_MESSAGE);
     }
+    this.assertDeviceOwnershipProof(ctx, deviceId, opts.proof, opts.requireProof === true);
     if (!existing) {
       this.db
         .prepare("INSERT INTO tenant_device_bindings (device_id, tenant_id, bound_by, created_at) VALUES (?, ?, ?, ?)")
