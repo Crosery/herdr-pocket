@@ -1,5 +1,6 @@
 /**
- * Pure React-Native-free coordinate projection and virtual cursor math shared by
+ * Pure React-Native-free coordinate projection, unified rotated/zoomed/letterboxed
+ * inverse transform, and smooth velocity-adaptive trackpad cursor math shared by
  * `MobileAiCursorOverlay` and `MobilePortalModal`.
  */
 import type { BrowserCursorOverlay } from "@herdr-pocket/protocol";
@@ -16,6 +17,48 @@ export interface MobileAiCursorProjection {
   opKind: MobileCursorOpKind;
   label: string;
   targetBox?: { left: number; top: number; width: number; height: number };
+}
+
+/** Precision damping floor for slow micro-movements in mobile relative trackpad mode. */
+export const MOBILE_TRACKPAD_MIN_GAIN = 0.85;
+/** Maximum velocity-adaptive acceleration multiplier for fast cross-screen flicks. */
+export const MOBILE_TRACKPAD_MAX_GAIN = 2.35;
+/** Reference finger speed (dp/event) at which acceleration reaches mid-range glide. */
+export const MOBILE_TRACKPAD_ACCEL_KNEE_PX = 10;
+
+function normalizeZero(n: number): number {
+  return n === 0 ? 0 : n;
+}
+
+/**
+ * Resolves canonical display dimensions from a mobile portal frame payload, preferring
+ * `logicalWidth × logicalHeight` when available so aspect ratio stays invariant across ABR/Retina changes.
+ */
+export function resolveMobileFrameContentDims(
+  frame?: { width?: number; height?: number; logicalWidth?: number; logicalHeight?: number } | null,
+): { width?: number; height?: number } {
+  if (!frame) return {};
+  if (
+    typeof frame.logicalWidth === "number" &&
+    Number.isFinite(frame.logicalWidth) &&
+    frame.logicalWidth > 0 &&
+    typeof frame.logicalHeight === "number" &&
+    Number.isFinite(frame.logicalHeight) &&
+    frame.logicalHeight > 0
+  ) {
+    return { width: Math.round(frame.logicalWidth), height: Math.round(frame.logicalHeight) };
+  }
+  if (
+    typeof frame.width === "number" &&
+    Number.isFinite(frame.width) &&
+    frame.width > 0 &&
+    typeof frame.height === "number" &&
+    Number.isFinite(frame.height) &&
+    frame.height > 0
+  ) {
+    return { width: Math.round(frame.width), height: Math.round(frame.height) };
+  }
+  return {};
 }
 
 export function computeMobileContainedBox(
@@ -61,8 +104,8 @@ export function projectMobileNormalizedPoint(opts: {
   const rawX = boxW / 2 + panOffsetX + (box.drawX + nx * box.drawW - boxW / 2) * zoom;
   const rawY = boxH / 2 + panOffsetY + (box.drawY + ny * box.drawH - boxH / 2) * zoom;
   return {
-    x: Math.min(boxW, Math.max(0, rawX)),
-    y: Math.min(boxH, Math.max(0, rawY)),
+    x: normalizeZero(Math.min(boxW, Math.max(0, rawX))),
+    y: normalizeZero(Math.min(boxH, Math.max(0, rawY))),
   };
 }
 
@@ -79,17 +122,120 @@ export function mapMobileContainedTap(opts: {
 }): { nx: number; ny: number; inside: boolean } {
   const { locationX, locationY, boxW, boxH, imgW, imgH, zoom = 1, panX = 0, panY = 0 } = opts;
   const { drawX, drawY, drawW, drawH } = computeMobileContainedBox(boxW, boxH, imgW, imgH);
-  const z = Math.max(1, zoom);
-  const ux = (locationX - boxW / 2 - panX) / z + boxW / 2;
-  const uy = (locationY - boxH / 2 - panY) / z + boxH / 2;
+  const z = Math.max(1, Number.isFinite(zoom) ? zoom : 1);
+  const px = Number.isFinite(panX) ? panX : 0;
+  const py = Number.isFinite(panY) ? panY : 0;
+  const ux = (locationX - boxW / 2 - px) / z + boxW / 2;
+  const uy = (locationY - boxH / 2 - py) / z + boxH / 2;
   const rawNx = (ux - drawX) / drawW;
   const rawNy = (uy - drawY) / drawH;
-  const inside = rawNx >= -0.01 && rawNx <= 1.01 && rawNy >= -0.01 && rawNy <= 1.01;
+  const inside =
+    Number.isFinite(rawNx) &&
+    Number.isFinite(rawNy) &&
+    rawNx >= -0.01 &&
+    rawNx <= 1.01 &&
+    rawNy >= -0.01 &&
+    rawNy <= 1.01;
   return {
-    nx: Math.min(1, Math.max(0, rawNx)),
-    ny: Math.min(1, Math.max(0, rawNy)),
+    nx: Number.isFinite(rawNx) ? normalizeZero(Math.min(1, Math.max(0, rawNx))) : 0.5,
+    ny: Number.isFinite(rawNy) ? normalizeZero(Math.min(1, Math.max(0, rawNy))) : 0.5,
     inside,
   };
+}
+
+/**
+ * Full physical-container touch -> normalized remote screen coordinate transform composing:
+ * 1. Optional 90deg clockwise landscape stage rotation (`rotateDeg === 90`),
+ * 2. Pinch-zoom & viewport pan (`zoom`, `panX`, `panY`), and
+ * 3. `object-fit: contain` letterboxing (`imgW × imgH` inside logical stage).
+ */
+export function mapMobileStageTouchToNormalized(opts: {
+  x: number;
+  y: number;
+  containerW: number;
+  containerH: number;
+  rotateDeg: 0 | 90;
+  imgW?: number;
+  imgH?: number;
+  zoom?: number;
+  panX?: number;
+  panY?: number;
+}): { nx: number; ny: number; logicalX: number; logicalY: number; inside: boolean } {
+  const safeW = Math.max(1, Number.isFinite(opts.containerW) ? opts.containerW : 1);
+  const safeH = Math.max(1, Number.isFinite(opts.containerH) ? opts.containerH : 1);
+  const rotated = opts.rotateDeg === 90;
+  const logicalW = rotated ? safeH : safeW;
+  const logicalH = rotated ? safeW : safeH;
+  const logicalX = rotated ? opts.y : opts.x;
+  const logicalY = rotated ? safeW - opts.x : opts.y;
+  const mapped = mapMobileContainedTap({
+    locationX: logicalX,
+    locationY: logicalY,
+    boxW: logicalW,
+    boxH: logicalH,
+    imgW: opts.imgW,
+    imgH: opts.imgH,
+    zoom: opts.zoom,
+    panX: opts.panX,
+    panY: opts.panY,
+  });
+  return {
+    nx: mapped.nx,
+    ny: mapped.ny,
+    logicalX: normalizeZero(logicalX),
+    logicalY: normalizeZero(logicalY),
+    inside: mapped.inside,
+  };
+}
+
+/** Exact inverse of `mapMobileStageTouchToNormalized` projecting `(nx, ny)` into physical container coords. */
+export function projectMobileNormalizedToStage(opts: {
+  nx: number;
+  ny: number;
+  containerW: number;
+  containerH: number;
+  rotateDeg: 0 | 90;
+  imgW?: number;
+  imgH?: number;
+  zoom?: number;
+  panX?: number;
+  panY?: number;
+}): { x: number; y: number; logicalX: number; logicalY: number } {
+  const safeW = Math.max(1, Number.isFinite(opts.containerW) ? opts.containerW : 1);
+  const safeH = Math.max(1, Number.isFinite(opts.containerH) ? opts.containerH : 1);
+  const rotated = opts.rotateDeg === 90;
+  const logicalW = rotated ? safeH : safeW;
+  const logicalH = rotated ? safeW : safeH;
+  const z = Math.max(1, Number.isFinite(opts.zoom ?? 1) ? (opts.zoom ?? 1) : 1);
+  const px = Number.isFinite(opts.panX ?? 0) ? (opts.panX ?? 0) : 0;
+  const py = Number.isFinite(opts.panY ?? 0) ? (opts.panY ?? 0) : 0;
+  const box = computeMobileContainedBox(logicalW, logicalH, opts.imgW, opts.imgH);
+  const logicalX = logicalW / 2 + px + (box.drawX + opts.nx * box.drawW - logicalW / 2) * z;
+  const logicalY = logicalH / 2 + py + (box.drawY + opts.ny * box.drawH - logicalH / 2) * z;
+  const x = rotated ? safeW - logicalY : logicalX;
+  const y = rotated ? logicalX : logicalY;
+  return {
+    x: normalizeZero(x),
+    y: normalizeZero(y),
+    logicalX: normalizeZero(logicalX),
+    logicalY: normalizeZero(logicalY),
+  };
+}
+
+/**
+ * Smooth, strictly monotonic, discontinuity-free velocity-adaptive acceleration curve for
+ * mobile relative trackpad mode: dampens micro-jitter on slow targeting and smoothly accelerates
+ * across fast thumb sweeps.
+ */
+export function computeMobileTrackpadGain(speedPx: number, dtMs?: number): number {
+  const safeSpeed = Number.isFinite(speedPx) && speedPx > 0 ? speedPx : 0;
+  // Normalize optional frame interval against 16.67ms (60Hz) when caller provides real `dtMs`.
+  const effectiveSpeed =
+    typeof dtMs === "number" && Number.isFinite(dtMs) && dtMs >= 4 && dtMs <= 120
+      ? safeSpeed * (16.67 / dtMs)
+      : safeSpeed;
+  const t = effectiveSpeed / (effectiveSpeed + MOBILE_TRACKPAD_ACCEL_KNEE_PX);
+  return MOBILE_TRACKPAD_MIN_GAIN + (MOBILE_TRACKPAD_MAX_GAIN - MOBILE_TRACKPAD_MIN_GAIN) * (t * t * (3 - 2 * t));
 }
 
 export function stepMobileTrackpadCursor(
@@ -99,13 +245,26 @@ export function stepMobileTrackpadCursor(
   boxW: number,
   boxH: number,
   zoom = 1,
+  dtMs?: number,
 ): { nx: number; ny: number } {
-  const speed = Math.hypot(dx, dy);
-  const gain = speed > 14 ? 1.85 : speed > 5 ? 1.35 : 1.05;
-  const z = Math.max(1, zoom);
+  const safeDx = Number.isFinite(dx) ? dx : 0;
+  const safeDy = Number.isFinite(dy) ? dy : 0;
+  const speed = Math.hypot(safeDx, safeDy);
+  if (speed === 0) {
+    return {
+      nx: normalizeZero(Math.min(1, Math.max(0, Number.isFinite(cur.nx) ? cur.nx : 0.5))),
+      ny: normalizeZero(Math.min(1, Math.max(0, Number.isFinite(cur.ny) ? cur.ny : 0.5))),
+    };
+  }
+  const gain = computeMobileTrackpadGain(speed, dtMs);
+  const z = Math.max(1, Number.isFinite(zoom) ? zoom : 1);
+  const denomX = Math.max(180, (Number.isFinite(boxW) ? boxW : 320) * z);
+  const denomY = Math.max(140, (Number.isFinite(boxH) ? boxH : 240) * z);
+  const baseNx = Number.isFinite(cur.nx) ? cur.nx : 0.5;
+  const baseNy = Number.isFinite(cur.ny) ? cur.ny : 0.5;
   return {
-    nx: Math.min(1, Math.max(0, cur.nx + (dx * gain) / Math.max(180, boxW * z))),
-    ny: Math.min(1, Math.max(0, cur.ny + (dy * gain) / Math.max(140, boxH * z))),
+    nx: normalizeZero(Math.min(1, Math.max(0, baseNx + (safeDx * gain) / denomX))),
+    ny: normalizeZero(Math.min(1, Math.max(0, baseNy + (safeDy * gain) / denomY))),
   };
 }
 

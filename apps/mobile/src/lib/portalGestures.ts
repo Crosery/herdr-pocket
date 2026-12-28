@@ -36,11 +36,23 @@ export const PORTAL_TWO_FINGER_TAP_MAX_PINCH_DELTA_PX = 12;
 /** Minimum fractional pinch scale delta (6%) that classifies a two-finger gesture as pinch-zoom. */
 export const PORTAL_PINCH_THRESHOLD_RATIO = 0.06;
 
-/** Minimum cumulative vertical midpoint delta (px) to trigger two-finger vertical wheel scroll. */
+/** Minimum cumulative vertical midpoint delta (px) to trigger two-finger wheel scroll. */
 export const PORTAL_TWO_FINGER_SCROLL_MIN_DY_PX = 4;
+
+/** Minimum cumulative horizontal midpoint delta (px) to trigger two-finger horizontal wheel scroll. */
+export const PORTAL_TWO_FINGER_SCROLL_MIN_DX_PX = 4;
 
 /** Vertical-to-horizontal ratio required to lock a parallel two-finger drag as vertical scroll. */
 export const PORTAL_TWO_FINGER_SCROLL_AXIS_RATIO = 1.35;
+
+/** Max time (ms) after a quick tap for a follow-up touch-and-drag to enter double-tap-and-hold drag. */
+export const PORTAL_DOUBLE_TAP_DRAG_WINDOW_MS = 280;
+
+/** Max distance (px) between the first tap and second touch-down to arm double-tap-and-hold drag. */
+export const PORTAL_DOUBLE_TAP_DRAG_MAX_DIST_PX = 28;
+
+/** Minimum travel (px) on the armed second touch to promote into active drag-and-drop. */
+export const PORTAL_DOUBLE_TAP_DRAG_START_MOVE_PX = 4;
 
 /** Multiplier converting two-finger vertical touch delta (px) into remote wheel deltaY. */
 export const PORTAL_WHEEL_GAIN = 2.6;
@@ -205,6 +217,8 @@ interface SingleFingerSession {
   maxTravelPx: number;
   longPressActive: boolean;
   longPressCancelled: boolean;
+  doubleTapDragArmed: boolean;
+  doubleTapDragActive: boolean;
 }
 
 interface TwoFingerSession {
@@ -244,6 +258,7 @@ export class PortalGestureClassifier {
   private viewport: PortalViewportTransform = { zoom: PORTAL_ZOOM_MIN, panX: 0, panY: 0 };
   private stageW = 320;
   private stageH = 240;
+  private lastSingleTap: { at: number; x: number; y: number } | null = null;
 
   setStageSize(width: number, height: number): void {
     this.stageW = Math.max(1, width);
@@ -264,20 +279,32 @@ export class PortalGestureClassifier {
     return this.session?.kind === "single" && this.session.longPressActive;
   }
 
+  isDragging(): boolean {
+    return this.session?.kind === "single" && (this.session.longPressActive || this.session.doubleTapDragActive);
+  }
+
   getTwoFingerMode(): TwoFingerGestureMode | null {
     return this.session?.kind === "two" ? this.session.mode : null;
   }
 
   reset(): void {
     this.session = null;
+    this.lastSingleTap = null;
   }
 
   begin(touches: readonly TouchSample[], nowMs: number): PortalGestureDecision {
     if (touches.length >= 2) {
+      this.lastSingleTap = null;
       return this.enterTwoFinger(touches[0]!, touches[1]!, nowMs);
     }
     if (touches.length === 1) {
       const t = touches[0]!;
+      const prevTap = this.lastSingleTap;
+      const doubleTapDragArmed = Boolean(
+        prevTap &&
+          nowMs - prevTap.at <= PORTAL_DOUBLE_TAP_DRAG_WINDOW_MS &&
+          Math.hypot(t.x - prevTap.x, t.y - prevTap.y) <= PORTAL_DOUBLE_TAP_DRAG_MAX_DIST_PX,
+      );
       this.session = {
         kind: "single",
         startX: t.x,
@@ -288,6 +315,8 @@ export class PortalGestureClassifier {
         maxTravelPx: 0,
         longPressActive: false,
         longPressCancelled: false,
+        doubleTapDragArmed,
+        doubleTapDragActive: false,
       };
       return { kind: "none" };
     }
@@ -342,7 +371,14 @@ export class PortalGestureClassifier {
       const distFromStart = Math.hypot(t.x - s.startX, t.y - s.startY);
       if (distFromStart > s.maxTravelPx) s.maxTravelPx = distFromStart;
 
-      if (!s.longPressActive && !s.longPressCancelled) {
+      if (s.doubleTapDragArmed && !s.doubleTapDragActive && !s.longPressActive && s.maxTravelPx >= PORTAL_DOUBLE_TAP_DRAG_START_MOVE_PX) {
+        s.doubleTapDragActive = true;
+        s.longPressCancelled = true;
+        this.lastSingleTap = null;
+        return { kind: "drag_start", x: t.x, y: t.y };
+      }
+
+      if (!s.longPressActive && !s.doubleTapDragActive && !s.longPressCancelled) {
         if (s.maxTravelPx > PORTAL_LONG_PRESS_MOVE_SLOP_PX) {
           s.longPressCancelled = true;
         } else if (nowMs - s.startedAt >= PORTAL_LONG_PRESS_DRAG_MS) {
@@ -351,7 +387,7 @@ export class PortalGestureClassifier {
         }
       }
 
-      if (s.longPressActive) {
+      if (s.longPressActive || s.doubleTapDragActive) {
         return { kind: "drag_move", x: t.x, y: t.y, dx, dy };
       }
       return { kind: "move", x: t.x, y: t.y, dx, dy };
@@ -378,13 +414,16 @@ export class PortalGestureClassifier {
       return { kind: "none" };
     }
 
-    if (s.longPressActive) {
+    if (s.longPressActive || s.doubleTapDragActive) {
+      this.lastSingleTap = null;
       return { kind: "drag_end", x: s.prevX, y: s.prevY };
     }
     const elapsed = nowMs - s.startedAt;
     if (elapsed <= PORTAL_SINGLE_TAP_MAX_MS && s.maxTravelPx <= PORTAL_SINGLE_TAP_MAX_MOVE_PX) {
+      this.lastSingleTap = s.doubleTapDragArmed ? null : { at: nowMs, x: s.prevX, y: s.prevY };
       return { kind: "left_click", x: s.prevX, y: s.prevY };
     }
+    this.lastSingleTap = null;
     return { kind: "none" };
   }
 
@@ -407,7 +446,7 @@ export class PortalGestureClassifier {
       maxFingerTravelPx: 0,
       maxPinchDeltaPx: 0,
     };
-    if (prev?.kind === "single" && prev.longPressActive) {
+    if (prev?.kind === "single" && (prev.longPressActive || prev.doubleTapDragActive)) {
       return { kind: "drag_end", x: prev.prevX, y: prev.prevY };
     }
     return { kind: "none" };
@@ -431,10 +470,12 @@ export class PortalGestureClassifier {
     const dDirect = Math.hypot(a.x - s.startA.x, a.y - s.startA.y) + Math.hypot(b.x - s.startB.x, b.y - s.startB.y);
     const dSwapped = Math.hypot(a.x - s.startB.x, a.y - s.startB.y) + Math.hypot(b.x - s.startA.x, b.y - s.startA.y);
     const [curA, curB] = dSwapped < dDirect ? [b, a] : [a, b];
+    const dxA = curA.x - s.startA.x;
+    const dxB = curB.x - s.startB.x;
     const dyA = curA.y - s.startA.y;
     const dyB = curB.y - s.startB.y;
-    const travelA = Math.hypot(curA.x - s.startA.x, dyA);
-    const travelB = Math.hypot(curB.x - s.startB.x, dyB);
+    const travelA = Math.hypot(dxA, dyA);
+    const travelB = Math.hypot(dxB, dyB);
     const maxTravel = Math.max(travelA, travelB);
     if (maxTravel > s.maxFingerTravelPx) s.maxFingerTravelPx = maxTravel;
 
@@ -453,24 +494,33 @@ export class PortalGestureClassifier {
         s.mode = "pinch_pan";
       } else {
         const sameVerticalDir = dyA * dyB > 0;
+        const sameHorizontalDir = dxA * dxB > 0;
         const dominantVertical =
           Math.abs(cumDy) >= PORTAL_TWO_FINGER_SCROLL_MIN_DY_PX &&
           Math.abs(cumDy) >= Math.abs(cumDx) * PORTAL_TWO_FINGER_SCROLL_AXIS_RATIO;
-        if (sameVerticalDir && dominantVertical) {
+        const dominantHorizontal =
+          Math.abs(cumDx) >= PORTAL_TWO_FINGER_SCROLL_MIN_DX_PX &&
+          Math.abs(cumDx) >= Math.abs(cumDy) * PORTAL_TWO_FINGER_SCROLL_AXIS_RATIO;
+        const diagonalParallel =
+          sameVerticalDir &&
+          sameHorizontalDir &&
+          Math.hypot(cumDx, cumDy) >= Math.max(PORTAL_TWO_FINGER_SCROLL_MIN_DX_PX, PORTAL_TWO_FINGER_SCROLL_MIN_DY_PX);
+        if ((sameVerticalDir && dominantVertical) || (sameHorizontalDir && dominantHorizontal) || diagonalParallel) {
           s.mode = "scroll";
         }
       }
     }
 
     if (s.mode === "scroll") {
-      if (Math.abs(stepDy) < 0.5) return { kind: "none" };
-      // Natural mobile scroll: two fingers moving up (stepDy < 0) scrolls content down (+deltaY).
-      const wheelDeltaY = Math.round(-stepDy * PORTAL_WHEEL_GAIN);
-      if (wheelDeltaY === 0) return { kind: "none" };
+      if (Math.abs(stepDy) < 0.5 && Math.abs(stepDx) < 0.5) return { kind: "none" };
+      // Natural mobile scroll: two fingers moving up/left scrolls content down/right (+deltaY/+deltaX).
+      const wheelDeltaX = Math.abs(stepDx) >= 0.5 ? Math.round(-stepDx * PORTAL_WHEEL_GAIN) : 0;
+      const wheelDeltaY = Math.abs(stepDy) >= 0.5 ? Math.round(-stepDy * PORTAL_WHEEL_GAIN) : 0;
+      if (wheelDeltaX === 0 && wheelDeltaY === 0) return { kind: "none" };
       return {
         kind: "wheel",
-        deltaX: 0,
-        deltaY: wheelDeltaY,
+        deltaX: wheelDeltaX === 0 ? 0 : wheelDeltaX,
+        deltaY: wheelDeltaY === 0 ? 0 : wheelDeltaY,
         midX: mid.x,
         midY: mid.y,
       };

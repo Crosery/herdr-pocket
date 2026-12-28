@@ -12,6 +12,7 @@ import {
 } from "@herdr-pocket/protocol";
 import { PortalCaptureWatchdog, tickPortalWatcherPulse } from "./captureWatchdog.ts";
 import { AdaptiveRefineScheduler, MicroChangeThrottle, resolveAdaptiveTargetWidth } from "./portalAdaptiveRefine.ts";
+import { resolveDisplayScaleFromCapture } from "./portalCoordMap.ts";
 import { stateDir } from "@herdr-pocket/update";
 import type { AiBrowserEngine } from "../aiBrowserEngine.ts";
 import type { ComputerUseEngine } from "../computerUseEngine.ts";
@@ -449,14 +450,7 @@ export class PortalManager {
       // Authoritative logical OS window bounds remain invariant across PiP/Tab/Modal/ABR maxWidth changes.
       logicalWidth = Math.max(1, Math.round(authoritativeBounds!.width));
       logicalHeight = Math.max(1, Math.round(authoritativeBounds!.height));
-      const scaleEstimate = pixelWidth / Math.max(1, logicalWidth);
-      if (scaleEstimate >= 1.75) {
-        displayScale = 2;
-      } else if (prevScale && prevScale >= 1 && Math.abs(logicalWidth - (prevLogicalW ?? 0)) <= 2 && Math.abs(logicalHeight - (prevLogicalH ?? 0)) <= 2) {
-        displayScale = prevScale;
-      } else {
-        displayScale = 1;
-      }
+      displayScale = resolveDisplayScaleFromCapture(pixelWidth, logicalWidth, logicalHeight, prevLogicalW, prevLogicalH, prevScale);
     } else if (prevLogicalW && prevLogicalH) {
       const prevCanonicalW = Math.round(prevLogicalW * displayScale);
       const prevCanonicalH = Math.round(prevLogicalH * displayScale);

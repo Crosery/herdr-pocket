@@ -59,6 +59,10 @@ export interface MobilePortalControlsBarProps {
   onSelectRoutePreference: (pref: DirectRoutePreference) => void;
   freezeBanner?: MobileFreezeBannerState | null;
   onManualRebuild?: () => void;
+  controlMode?: "trackpad" | "touch" | "view";
+  onToggleControlMode?: () => void;
+  zoomScale?: number;
+  onResetZoom?: () => void;
   isAndroidTarget?: boolean;
   cuSummary?: string | null;
   cuOwnership?: "agentWorking" | "agentHandoff" | "user" | "stoppedByPerson" | null;
@@ -92,6 +96,10 @@ export function MobilePortalControlsBar(props: MobilePortalControlsBarProps) {
     onSelectRoutePreference,
     freezeBanner,
     onManualRebuild,
+    controlMode,
+    onToggleControlMode,
+    zoomScale,
+    onResetZoom,
     isAndroidTarget,
     cuSummary,
     cuOwnership,
@@ -229,6 +237,29 @@ export function MobilePortalControlsBar(props: MobilePortalControlsBarProps) {
         showsHorizontalScrollIndicator={false}
         contentContainerStyle={{ flexDirection: "row", alignItems: "center", gap: 6 }}
       >
+        {!readOnlySpace && controlMode && onToggleControlMode ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={controlMode === "trackpad" ? "切换为直触模式" : "切换为触控板模式"}
+            accessibilityState={{ selected: controlMode === "trackpad", disabled: !cuInteractive }}
+            disabled={!cuInteractive}
+            onPress={onToggleControlMode}
+            style={{
+              paddingHorizontal: 10,
+              paddingVertical: 5,
+              borderRadius: 999,
+              backgroundColor: controlMode === "trackpad" ? p.accentContainer : p.surface2,
+              borderWidth: 1,
+              borderColor: controlMode === "trackpad" ? p.primary : p.divider,
+              opacity: cuInteractive ? 1 : 0.45,
+            }}
+          >
+            <Text style={{ fontSize: 11.5, fontWeight: "700", color: controlMode === "trackpad" ? p.accentText : p.ink }}>
+              {controlMode === "trackpad" ? "触控板" : "直触"}
+            </Text>
+          </Pressable>
+        ) : null}
+
         {ZOOM_MODES.map((mode) => {
           const active = zoomMode === mode;
           return (
@@ -259,6 +290,26 @@ export function MobilePortalControlsBar(props: MobilePortalControlsBarProps) {
             </Pressable>
           );
         })}
+
+        {onResetZoom && typeof zoomScale === "number" && zoomScale > 1.05 ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="重置缩放"
+            onPress={onResetZoom}
+            style={{
+              paddingHorizontal: 10,
+              paddingVertical: 5,
+              borderRadius: 999,
+              backgroundColor: p.accentContainer,
+              borderWidth: 1,
+              borderColor: p.primary,
+            }}
+          >
+            <Text style={{ fontSize: 11.5, fontWeight: "700", color: p.accentText }}>
+              {`重置 ${zoomScale.toFixed(1)}x`}
+            </Text>
+          </Pressable>
+        ) : null}
 
         <Pressable
           accessibilityRole="button"

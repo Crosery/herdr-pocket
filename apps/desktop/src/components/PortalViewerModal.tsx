@@ -1,45 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { subscribeSecondTick } from "../lib/energyClock";
 import {
-  AlertTriangle,
-  AppWindow,
-  ArrowLeft,
-  ArrowRight,
-  ArrowUp,
-  Camera,
-  ChevronRight,
-  Clipboard,
-  ClipboardPaste,
-  Columns2,
-  Compass,
-  Copy,
-  ExternalLink,
-  Eye,
-  FileCode2,
-  Folder,
-  FolderOpen,
-  FolderSearch,
-  Globe,
-  Hand,
-  Keyboard,
-  Lock,
-  Maximize2,
-  Minimize2,
-  Monitor,
-  MousePointer,
-  MousePointerClick,
-  OctagonX,
-  Pencil,
-  Play,
-  RefreshCw,
-  RotateCw,
-  Save,
-  ShieldAlert,
-  Smartphone,
-  Trash2,
-  X,
-  ZoomIn,
-  ZoomOut,
+  AlertTriangle, AppWindow, ArrowLeft, ArrowRight, ArrowUp, Camera, ChevronRight, Clipboard, ClipboardPaste,
+  Columns2, Compass, Copy, Crosshair, ExternalLink, Eye, FileCode2, Folder, FolderOpen, FolderSearch, Globe,
+  Hand, Keyboard, Lock, Maximize2, Minimize2, Monitor, MousePointer, MousePointerClick, OctagonX, Pencil,
+  Play, RefreshCw, RotateCw, Save, ShieldAlert, Smartphone, Trash2, X, ZoomIn, ZoomOut,
 } from "lucide-react";
 import {
   DIRECT_ROUTE_PREFERENCE_OPTIONS,
@@ -345,6 +310,7 @@ export function PortalViewerModal({
   const [presetId, setPresetId] = useState<string>("hd60");
   const [routePref, setRoutePref] = useState<DirectRoutePreference>(() => desktopRouteMemory.getRoutePreference());
   const [showRemoteCursor, setShowRemoteCursor] = useState(true);
+  const [pointerLockActive, setPointerLockActive] = useState(false);
   const [shortcutOpen, setShortcutOpen] = useState(false);
   const [immersive, setImmersive] = useState(false);
   const [zoom, setZoom] = useState(1);
@@ -496,10 +462,7 @@ export function PortalViewerModal({
   }, [item?.id, item?.url]);
 
   useEffect(() => {
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
-    setLatchedMods([]);
-    setMetrics({ fps: 0, kbps: 0 });
+    setZoom(1); setPan({ x: 0, y: 0 }); setLatchedMods([]); setPointerLockActive(false); setMetrics({ fps: 0, kbps: 0 });
   }, [item?.id]);
 
   useEffect(() => {
@@ -802,10 +765,7 @@ export function PortalViewerModal({
   return (
     <PocketModal
       open={open}
-      onOpenChange={(next) => {
-        if (!next) setImmersive(false);
-        onOpenChange(next);
-      }}
+      onOpenChange={(next) => { if (!next) { setImmersive(false); setPointerLockActive(false); } onOpenChange(next); }}
       width={immersive ? 1920 : 1120}
       className={immersive ? "is-immersive is-portal" : "is-portal"}
       hideHeader
@@ -1142,6 +1102,9 @@ export function PortalViewerModal({
                   </span>
                 )}
 
+                {!readOnlySpace && item.kind === "window" && cuInteractive ? (
+                  <PocketIconButton size="sm" tooltip={pointerLockActive ? "退出精准相对锁定 (Esc)" : "开启精准相对锁定（零漂移，按 Esc 退出）"} active={pointerLockActive} onClick={() => { if (controlMode !== "pointer") setControlMode("pointer"); setPointerLockActive((v) => !v); }}><Crosshair size={13} /></PocketIconButton>
+                ) : null}
                 {!readOnlySpace && <PocketIconButton size="sm" tooltip={shortcutOpen ? "收起操控与快捷工具栏" : "展开操控、快捷键、剪贴板与文本输入"} active={shortcutOpen} onClick={() => setShortcutOpen((v) => !v)}><Keyboard size={13} /></PocketIconButton>}
                 <PocketIconButton size="sm" tooltip={immersive ? "退出全屏" : "全屏预览"} active={immersive} onClick={() => setImmersive((v) => !v)}>
                   {immersive ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
@@ -1401,6 +1364,8 @@ export function PortalViewerModal({
               onConsumeLatchedMods={() => setLatchedMods([])}
               onSendInput={handleSendInput}
               onMetricsChange={setMetrics}
+              pointerLockActive={pointerLockActive && effectiveControlMode === "pointer"}
+              onPointerLockChange={setPointerLockActive}
               renderStageOverlay={cu || item?.egoSpace?.pagePreview ? renderCuCursorOverlay : undefined}
               placeholder={
                 <div className="portal-stage-placeholder">
