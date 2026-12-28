@@ -132,24 +132,35 @@ function buildDomObserveExpression(maxNodes: number, maxTextChars: number): stri
       if (explicit) return explicit;
       var t = (el.tagName || '').toLowerCase();
       if (t === 'a') return 'link';
-      if (t === 'button') return 'button';
+      if (t === 'button' || t === 'summary') return 'button';
       if (t === 'select') return 'combobox';
       if (t === 'textarea') return 'textbox';
       if (t === 'canvas') return 'canvas';
       if (t === 'input') {
         var tp = (el.getAttribute('type') || 'text').toLowerCase();
         if (tp === 'password') return 'password';
+        if (tp === 'search') return 'searchbox';
         if (tp === 'submit' || tp === 'button' || tp === 'reset') return 'button';
         if (tp === 'checkbox' || tp === 'radio') return tp;
         return 'textbox';
       }
+      var ce = el.getAttribute && el.getAttribute('contenteditable');
+      if (el.isContentEditable || ce === 'true' || ce === '') return 'textbox';
       return t || 'generic';
     }
     function labelOf(el) {
       var isPw = (el.tagName || '').toLowerCase() === 'input' && (el.getAttribute('type') || '').toLowerCase() === 'password';
-      var raw =
-        (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('placeholder') || el.getAttribute('data-label'))) ||
-        (isPw ? '' : (el.innerText || el.textContent || el.value || ''));
+      var raw = el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('aria-placeholder') || el.getAttribute('title') || el.getAttribute('placeholder') || el.getAttribute('data-label'));
+      if (!raw && el.getAttribute) {
+        var lb = el.getAttribute('aria-labelledby');
+        if (lb) {
+          raw = lb.split(/\\s+/).map(function(id){ var r = document.getElementById(id); return r ? (r.innerText || r.textContent || '') : ''; }).join(' ');
+        }
+      }
+      if (!raw && el.id) {
+        try { var lblEl = document.querySelector('label[for="' + el.id.replace(/"/g, '\\\\"') + '"]'); if (lblEl) raw = lblEl.innerText || lblEl.textContent || ''; } catch (e) {}
+      }
+      if (!raw && !isPw) raw = el.innerText || el.textContent || el.value || (el.getAttribute && (el.getAttribute('name') || el.getAttribute('data-testid'))) || '';
       return String(raw || '').replace(/\\s+/g, ' ').trim().slice(0, 96);
     }
     function sensitiveOf(el) {
@@ -177,7 +188,7 @@ function buildDomObserveExpression(maxNodes: number, maxTextChars: number): stri
         }
       }
     }
-    var sel = 'button, a[href], input:not([type="hidden"]), textarea, select, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="option"], [data-action], [data-tile-idx], canvas';
+    var sel = 'button, a[href], input:not([type="hidden"]), textarea, select, summary, [role="button"], [role="link"], [role="tab"], [role="menuitem"], [role="option"], [role="textbox"], [role="searchbox"], [role="combobox"], [role="checkbox"], [role="radio"], [role="switch"], [contenteditable="true"], [contenteditable=""], [data-action], [data-tile-idx], canvas';
     var rawNodes = document.querySelectorAll(sel);
     var nodes = [];
     for (var i = 0; i < rawNodes.length && nodes.length < ${maxNodes}; i++) {
@@ -190,23 +201,14 @@ function buildDomObserveExpression(maxNodes: number, maxTextChars: number): stri
       var disabled = Boolean(el.disabled || (el.getAttribute && el.getAttribute('aria-disabled') === 'true'));
       var inModal = Boolean(el.closest && el.closest('dialog[open], [role="dialog"], [role="alertdialog"]'));
       var isDestructive = Boolean(el.getAttribute && el.getAttribute('data-destructive') === 'true');
-      var rawId =
-        (el.getAttribute && (el.getAttribute('data-action-id') || el.getAttribute('data-tile-id') || el.getAttribute('data-testid'))) ||
-        el.id ||
-        undefined;
-      var val = (!isSens && typeof el.value === 'string' && el.value) ? el.value.slice(0, 80) : undefined;
+      var rawId = (el.getAttribute && (el.getAttribute('data-action-id') || el.getAttribute('data-tile-id') || el.getAttribute('data-testid'))) || el.id || undefined;
+      var rawVal = !isSens ? (typeof el.value === 'string' && el.value ? el.value : (el.isContentEditable ? String(el.innerText || '').trim() : '')) : '';
+      var val = rawVal ? rawVal.slice(0, 80) : undefined;
       nodes.push({
-        id: rawId,
-        role: role,
-        label: lbl || role,
-        value: val,
+        id: rawId, role: role, label: lbl || role, value: val,
         bounds: { x: Math.round(r.left), y: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) },
-        enabled: !disabled,
-        focused: active === el,
-        inActiveModal: inModal,
-        isSensitive: isSens,
-        isDestructive: isDestructive,
-        actions: ['click'],
+        enabled: !disabled, focused: active === el, inActiveModal: inModal,
+        isSensitive: isSens, isDestructive: isDestructive, actions: ['click'],
       });
     }
     var bodyText = document.body ? String(document.body.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, ${maxTextChars}) : '';
@@ -285,12 +287,10 @@ export class BrowserActionDriver implements ActionChainTargetDriver {
   private spaceId?: string;
   private page?: string;
   private ownsEphemeralSpace = false;
+  private initialUrlNavigated = false;
   private lastDpr = 1;
   private lastViewport: LogicalRect = {
-    x: 0,
-    y: 0,
-    width: BROWSER_DRIVER_DEFAULT_VIEWPORT_WIDTH,
-    height: BROWSER_DRIVER_DEFAULT_VIEWPORT_HEIGHT,
+    x: 0, y: 0, width: BROWSER_DRIVER_DEFAULT_VIEWPORT_WIDTH, height: BROWSER_DRIVER_DEFAULT_VIEWPORT_HEIGHT,
   };
   private lastTitle = "";
   private lastUrl = "";
@@ -302,17 +302,10 @@ export class BrowserActionDriver implements ActionChainTargetDriver {
     this.page = opts.page?.trim() || undefined;
     this.initialUrl = opts.url?.trim() || undefined;
     this.actor = opts.actor ?? "agent";
-    this.agentKey = opts.agentKey?.trim() || "action-chain-browser";
+    this.agentKey = opts.agentKey?.trim() || "__assistant__";
     this.profileMode = opts.profileMode ?? "ephemeral";
-    this.viewport = opts.viewport ?? {
-      width: BROWSER_DRIVER_DEFAULT_VIEWPORT_WIDTH,
-      height: BROWSER_DRIVER_DEFAULT_VIEWPORT_HEIGHT,
-      dpr: 1,
-    };
-    this.lastDpr =
-      typeof this.viewport.dpr === "number" && Number.isFinite(this.viewport.dpr) && this.viewport.dpr > 0
-        ? this.viewport.dpr
-        : 1;
+    this.viewport = opts.viewport ?? { width: BROWSER_DRIVER_DEFAULT_VIEWPORT_WIDTH, height: BROWSER_DRIVER_DEFAULT_VIEWPORT_HEIGHT, dpr: 1 };
+    this.lastDpr = typeof this.viewport.dpr === "number" && Number.isFinite(this.viewport.dpr) && this.viewport.dpr > 0 ? this.viewport.dpr : 1;
     this.jpegQuality = opts.jpegQuality ?? ACTION_CHAIN_JPEG_QUALITY;
     this.attachScreencast = opts.attachScreencast !== false;
   }
@@ -366,34 +359,31 @@ export class BrowserActionDriver implements ActionChainTargetDriver {
     void this.close();
   }
 
-  /** Ensures a live CDP session is attached to the target space/page. */
+  /** Ensures a live CDP session is attached, reusing an active space or opening a fresh one cleanly. */
   async ensureSession(): Promise<{ session: CdpSession; spaceId: string; page: string }> {
+    const normUrl = (u?: string) => (u ?? "").trim().replace(/\/+$/, "");
     if (!this.spaceId) {
-      if (this.initialUrl) {
+      const status = await this.engine.getStatus({ includePreviews: false });
+      const reusable = (s: (typeof status.spaces)[number]) =>
+        (!s.ownership || s.ownership === "agentWorking") && (!s.ownerAgentId || s.ownerAgentId === this.agentKey);
+      const picked = status.spaces.find((s) => s.id === status.activeSpaceId && reusable(s)) ?? status.spaces.find(reusable);
+      if (picked) {
+        this.spaceId = picked.id;
+        this.page = this.page || picked.activePage || "p1";
+        this.ownsEphemeralSpace = false;
+      } else {
+        const targetUrl = this.initialUrl || "about:blank";
         const opened = await this.engine.act({
-          op: "open",
-          url: this.initialUrl,
-          actor: this.actor,
-          agentKey: this.agentKey,
-          profileMode: this.profileMode,
-          viewport: this.viewport,
+          op: "open", url: targetUrl, actor: this.actor, agentKey: this.agentKey,
+          explicitCreate: true, profileMode: this.profileMode, viewport: this.viewport,
         });
         if (!opened.ok || !opened.spaceId) {
-          throw new Error(`BrowserActionDriver failed to open ${this.initialUrl}: ${opened.note ?? opened.code ?? "open failed"}`);
+          throw new Error(`BrowserActionDriver failed to open ${targetUrl}: ${opened.note ?? opened.code ?? "open failed"}`);
         }
         this.spaceId = opened.spaceId;
         this.page = opened.page || "p1";
         this.ownsEphemeralSpace = this.profileMode === "ephemeral";
-      } else {
-        const status = await this.engine.getStatus({ includePreviews: false });
-        const picked =
-          status.spaces.find((s) => s.id === status.activeSpaceId) ??
-          status.spaces[0];
-        if (!picked) {
-          throw new Error("BrowserActionDriver has no open browser space and no target.url specified");
-        }
-        this.spaceId = picked.id;
-        this.page = this.page || picked.activePage || "p1";
+        this.initialUrlNavigated = true;
       }
     }
 
@@ -402,14 +392,26 @@ export class BrowserActionDriver implements ActionChainTargetDriver {
       throw new Error(`BrowserActionDriver could not resolve active CDP session for space="${this.spaceId}" page="${this.page ?? "p1"}"`);
     }
 
+    if (this.initialUrl && !this.initialUrlNavigated) {
+      this.initialUrlNavigated = true;
+      if (normUrl(sess.url) !== normUrl(this.initialUrl)) {
+        const nav = await this.engine.act({
+          spaceId: this.spaceId, page: this.page || "p1", op: "navigate",
+          url: this.initialUrl, actor: this.actor, agentKey: this.agentKey,
+        });
+        if (!nav.ok) {
+          throw new Error(`BrowserActionDriver failed to navigate to ${this.initialUrl}: ${nav.note ?? nav.code ?? "navigate failed"}`);
+        }
+        if (nav.url) this.lastUrl = nav.url;
+      }
+    }
+
     if (this.attachScreencast && this.preview.session !== sess) {
       this.preview.attach(sess);
       const probedDpr = await sess
         .evalJson<number>("typeof window.devicePixelRatio === 'number' ? window.devicePixelRatio : 1")
         .catch(() => null);
-      if (typeof probedDpr === "number" && Number.isFinite(probedDpr) && probedDpr > 0) {
-        this.lastDpr = probedDpr;
-      }
+      if (typeof probedDpr === "number" && Number.isFinite(probedDpr) && probedDpr > 0) this.lastDpr = probedDpr;
     }
 
     const w = Number.isFinite(sess.viewportW) && sess.viewportW > 0 ? sess.viewportW : this.viewport.width;
@@ -417,12 +419,7 @@ export class BrowserActionDriver implements ActionChainTargetDriver {
     this.lastViewport = { x: 0, y: 0, width: w, height: h };
     if (sess.url) this.lastUrl = sess.url;
     if (sess.title) this.lastTitle = sess.title;
-
-    return {
-      session: sess,
-      spaceId: this.spaceId,
-      page: this.page || "p1",
-    };
+    return { session: sess, spaceId: this.spaceId, page: this.page || "p1" };
   }
 
   /**
@@ -866,52 +863,33 @@ export class BrowserActionDriver implements ActionChainTargetDriver {
   }
 
   async execute(ctx: ActionExecutionContext): Promise<ActionExecutionOutcome> {
-    const steps: BrowserBatchStep[] =
-      ctx.expandedMicroSteps && ctx.expandedMicroSteps.length > 0
-        ? ctx.expandedMicroSteps
-        : [
-            {
-              kind: ctx.action.kind === "batch" ? "wait" : ctx.action.kind,
-              targetMode: ctx.action.targetMode,
-              slotKey: ctx.action.slotKey,
-              text: ctx.slotText ?? ctx.action.text,
-              key: ctx.action.key,
-              keys: ctx.action.keys,
-              holdMs: ctx.action.holdMs,
-              modifiers: ctx.action.modifiers,
-              button: ctx.action.button,
-              url: ctx.action.url,
-              scrollDelta: ctx.action.scrollDelta,
-              dragDelta: ctx.action.dragDelta,
-              dragSteps: ctx.action.dragSteps,
-              dragDurationMs: ctx.action.dragDurationMs,
-              point: ctx.explicitPoint ?? ctx.action.point ?? ctx.targetCandidate?.center,
-              waitMs: ctx.action.waitMs,
-            },
-          ];
+    const steps: BrowserBatchStep[] = ctx.expandedMicroSteps?.length
+      ? ctx.expandedMicroSteps
+      : [{
+          kind: ctx.action.kind === "batch" ? "wait" : ctx.action.kind,
+          targetMode: ctx.action.targetMode, slotKey: ctx.action.slotKey, text: ctx.slotText ?? ctx.action.text,
+          key: ctx.action.key, keys: ctx.action.keys, holdMs: ctx.action.holdMs, modifiers: ctx.action.modifiers,
+          button: ctx.action.button, url: ctx.action.url, scrollDelta: ctx.action.scrollDelta,
+          dragDelta: ctx.action.dragDelta, dragSteps: ctx.action.dragSteps, dragDurationMs: ctx.action.dragDurationMs,
+          point: ctx.explicitPoint ?? ctx.action.point ?? ctx.targetCandidate?.center, waitMs: ctx.action.waitMs,
+        }];
 
     // Keep explicitly pressed keys across separate single-step `key_down` -> `key_up` turns;
     // any abort, error, or multi-step batch always cleans up held inputs immediately.
-    const isSingleKeyDown = steps.length === 1 && steps[0]?.kind === "key_down";
-    const isSingleMouseDown = steps.length === 1 && steps[0]?.kind === "mouse_down";
+    const isSingleHoldStart = steps.length === 1 && (steps[0]?.kind === "key_down" || steps[0]?.kind === "mouse_down");
 
     const res = await this.executeBatch(steps, {
-      signal: ctx.signal,
-      takeoverGuard: ctx.takeoverGuard,
+      signal: ctx.signal, takeoverGuard: ctx.takeoverGuard,
       defaultPoint: ctx.explicitPoint ?? ctx.targetCandidate?.center,
       defaultText: ctx.slotText ?? ctx.action.text,
-      releaseHeldOnExit: !(isSingleKeyDown || isSingleMouseDown),
-      captureFrameAfter: true,
+      releaseHeldOnExit: !isSingleHoldStart, captureFrameAfter: true,
     });
 
     return {
-      ok: res.ok,
-      subStepsExecuted: res.stepsExecuted,
+      ok: res.ok, subStepsExecuted: res.stepsExecuted,
       ...(res.secureInputBlocked ? { secureInputBlocked: true } : {}),
       ...(res.error ? { error: res.error } : {}),
-      note: res.aborted
-        ? `aborted_in_${res.abortLatencyMs ?? 0}ms`
-        : `browser_cdp_steps=${res.stepsExecuted} rate=${res.actionsPerSec}/s`,
+      note: res.aborted ? `aborted_in_${res.abortLatencyMs ?? 0}ms` : `browser_cdp_steps=${res.stepsExecuted} rate=${res.actionsPerSec}/s`,
     };
   }
 }

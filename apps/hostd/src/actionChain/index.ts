@@ -56,6 +56,7 @@ export async function runHostActionChain(
     capture?: OsCaptureDriver;
     cuEngine?: ComputerUseEngine;
     browserEngine?: AiBrowserEngine;
+    browserAgentKey?: string;
     apiKey?: string;
     backend?: ActionChainExecutorDeps["backend"];
     mockPolicy?: ActionChainExecutorDeps["mockPolicy"];
@@ -83,6 +84,7 @@ export async function runHostActionChain(
       spaceId: normalized.target.spaceId,
       page: normalized.target.page,
       url: normalized.target.url,
+      ...(opts.browserAgentKey ? { agentKey: opts.browserAgentKey } : {}),
     });
   } else if (opts.cuEngine) {
     driver = new OpenCuActionDriver({
