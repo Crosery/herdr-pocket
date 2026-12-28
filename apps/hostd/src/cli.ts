@@ -148,6 +148,9 @@ import {
 } from "./peers.ts";
 import { MAX_SPLIT_PANES, ONE_PANE, SPATIAL_ERROR_CODES, SpatialControlError, THREAD_READ_MIN_BYTES, THREAD_READ_RESULT_MAX_BYTES, encodeThreadPointer, isThreadPointer, parseGridSpec, type SpatialTabLayout, type ThreadReadResult } from "./spatialLayout.ts";
 import { itemGovernanceCommand } from "./cliItemGovernance.ts";
+import { brandHelpPayload, formatBrandedFailText, formatBrandedGuideLines, formatCliCommand, formatCliGuide, formatCliList, resolveCliBrand, writeBrandedLines } from "./cliBrand.ts";
+
+const activeBrand = () => resolveCliBrand();
 
 // ---------------------------------------------------------------------------
 // Command & Plugin Registry (self-describing tree for help & capabilities)
@@ -457,11 +460,9 @@ async function main(): Promise<void> {
     case "-V":
     case "--version": {
       const { flags } = extractOutputFlags(rest, leadingFlags);
-      if (flags.json) {
-        printJsonEnvelope("version", { version: HOSTD_VERSION, bin: "hrp", aliases: ["herdr-pocket"] });
-      } else {
-        console.log(HOSTD_VERSION);
-      }
+      const brand = activeBrand();
+      if (flags.json) printJsonEnvelope("version", { version: HOSTD_VERSION, bin: brand.bin, aliases: [...brand.aliases] });
+      else console.log(HOSTD_VERSION);
       return;
     }
     case "login":
@@ -526,13 +527,13 @@ async function main(): Promise<void> {
       return pluginCli(rest, leadingFlags);
     case "browser":
       return browserCli(rest, {
-        prefix: "herdr-pocket browser",
+        prefix: activeBrand().bin === "atma" ? "atma browser" : "herdr-pocket browser",
         leadingFlags,
         viaPluginNamespace: false,
       });
     case "cu":
       return computerUseCli(rest, {
-        prefix: "hrp cu",
+        prefix: `${activeBrand().bin} cu`,
         leadingFlags,
         viaPluginNamespace: false,
       });
@@ -544,11 +545,12 @@ async function main(): Promise<void> {
       return configCommand(leadingFlags.json && !rest.includes("--json") ? [...rest, "--json"] : rest, reportToRelay);
     case "version": {
       const { flags, rest: cleanRest } = extractOutputFlags(rest, leadingFlags);
+      const brand = activeBrand();
       if (flags.json && !cleanRest.includes("--check")) {
-        printJsonEnvelope("version", { version: HOSTD_VERSION, bin: "hrp", aliases: ["herdr-pocket"] });
+        printJsonEnvelope("version", { version: HOSTD_VERSION, bin: brand.bin, aliases: [...brand.aliases] });
         return;
       }
-      return versionCommand(cleanRest, { service: "host", bin: "hrp" });
+      return versionCommand(cleanRest, { service: "host", bin: brand.bin });
     }
     case "update":
       return updateCli(rest);
@@ -565,6 +567,7 @@ async function main(): Promise<void> {
 
 async function homeOverview(leadingFlags: OutputModeFlags): Promise<void> {
   const ctx = resolveOutputContext(leadingFlags);
+  const brand = activeBrand();
   const cfg = loadConfig();
   const daemon = await control({ op: "state" }, 1200).catch(() => null);
   const clientCfg = readClientConfig();
@@ -579,46 +582,29 @@ async function homeOverview(leadingFlags: OutputModeFlags): Promise<void> {
 
   const data = {
     version: HOSTD_VERSION,
-    bin: "hrp",
-    aliases: ["herdr-pocket"],
+    bin: brand.bin,
+    aliases: [...brand.aliases],
     configured: Boolean(cfg),
     device: cfg ? { id: cfg.deviceId, name: cfg.name } : null,
     server: cfg?.server ?? null,
     daemon: daemon
       ? { running: true, connected: Boolean(daemon.connected), localAgents: Number(daemon.local ?? 0), sources: daemon.sources ?? [] }
       : { running: false, connected: false, localAgents: 0, sources: [] },
-    counts: {
-      devices: devicesList.length,
-      onlineDevices,
-      agents: activeAgents,
-      totalTerminals: agentsList.length,
-    },
+    counts: { devices: devicesList.length, onlineDevices, agents: activeAgents, totalTerminals: agentsList.length },
     plugins: [
-      {
-        id: "ai-browser",
-        prefix: "hrp plugin browser",
-        enabled: aiBrowserOn,
-      },
-      {
-        id: "computer-use",
-        prefix: "hrp plugin computer-use",
-        enabled: computerUseOn,
-        upstream: OPENCU_UPSTREAM,
-      },
+      { id: "ai-browser", prefix: formatCliCommand("hrp plugin browser", brand.bin), enabled: aiBrowserOn },
+      { id: "computer-use", prefix: formatCliCommand("hrp plugin computer-use", brand.bin), enabled: computerUseOn, upstream: OPENCU_UPSTREAM },
     ],
-    skill: {
-      name: skillSt.name,
-      lines: skillSt.lines,
-      installedCount: skillSt.installedCount,
-      referenceFiles: skillSt.referenceFiles,
-      indexedPlugins: skillSt.indexedPlugins,
-    },
+    skill: { name: skillSt.name, lines: skillSt.lines, installedCount: skillSt.installedCount, referenceFiles: skillSt.referenceFiles, indexedPlugins: skillSt.indexedPlugins },
     exitCodes: { ok: 0, fail: 1, usage: 2, auth: 4 },
   };
 
-  const next = cfg
-    ? ["hrp status", "hrp devices", "hrp spaces", "hrp agents", "hrp plugin list", "hrp --help"]
-    : ["hrp up --server <relay-url>", "hrp plugin list", "hrp --help"];
+  const next = formatCliList(
+    cfg
+      ? ["hrp status", "hrp devices", "hrp spaces", "hrp agents", "hrp plugin list", "hrp --help"]
+      : ["hrp up --server <relay-url>", "hrp plugin list", "hrp --help"],
+    brand.bin,
+  )!;
 
   if (ctx.mode === "json") {
     printJsonEnvelope("home", data, { next });
@@ -634,7 +620,7 @@ async function homeOverview(leadingFlags: OutputModeFlags): Promise<void> {
           ? "reconnecting"
           : "daemon-stopped";
     const lines = [
-      `hrp v${HOSTD_VERSION} · home · ${conn}`,
+      `${brand.bin} v${HOSTD_VERSION} · home · ${conn}`,
       `device=${cfg ? `${cfg.name}(${cfg.deviceId})` : "-"} relay=${shortServerHost(cfg?.server)} daemon=${daemon ? (daemon.connected ? "connected" : "reconnecting") : "stopped"}`,
       `counts devices=${onlineDevices}/${devicesList.length} agents=${activeAgents} plugins=ai-browser:${aiBrowserOn ? "on" : "off"},computer-use:${computerUseOn ? "on" : "off"} skill=${skillSt.installedCount}/${skillSt.targets.length}`,
       "",
@@ -653,14 +639,14 @@ async function homeOverview(leadingFlags: OutputModeFlags): Promise<void> {
       `exit_codes: ${EXIT_CODES_SUMMARY}`,
       `next: ${next.slice(0, 4).join(" | ")}`,
     ];
-    process.stdout.write(`${lines.join("\n")}\n`);
+    writeBrandedLines(lines, brand.bin);
     return;
   }
 
   const st = createStyle(ctx);
   const sub = cfg
-    ? `${st.bold("Herdr Pocket")} · 多端 Agent 控制台   ${st.dim(`v${HOSTD_VERSION} · ${cfg.name} · ${shortServerHost(cfg.server)}`)}`
-    : `${st.bold("Herdr Pocket")} · 多端 Agent 控制台   ${st.dim(`v${HOSTD_VERSION}`)} · ${st.amber("未登录")}`;
+    ? `${st.bold(brand.productTitle)} · 多端 Agent 控制台   ${st.dim(`v${HOSTD_VERSION} · ${cfg.name} · ${shortServerHost(cfg.server)}`)}`
+    : `${st.bold(brand.productTitle)} · 多端 Agent 控制台   ${st.dim(`v${HOSTD_VERSION}`)} · ${st.amber("未登录")}`;
 
   const daemonLabel = !cfg
     ? `${st.dot("warn")} 未配置 ${st.dim("(运行 hrp up --server <url>)")}`
@@ -702,79 +688,45 @@ async function homeOverview(leadingFlags: OutputModeFlags): Promise<void> {
     "",
     `${st.dim("模式")}  ${st.cyan("--json")} 机器可读 · ${st.cyan("--ai")} 给 Agent · ${st.cyan("--human")} 彩色   ${st.dim(`退出码 ${EXIT_CODES_SUMMARY}`)}`,
   ];
-  process.stdout.write(`${lines.join("\n")}\n`);
+  writeBrandedLines(lines, brand.bin);
 }
 
 async function helpCommand(argv: string[], leadingFlags: OutputModeFlags): Promise<void> {
   const { flags, rest } = extractOutputFlags(argv, leadingFlags);
   const ctx = resolveOutputContext(flags);
+  const brand = activeBrand();
   const topic = rest[0]?.trim().toLowerCase();
 
   if (topic === "peers") {
-    if (ctx.mode === "json") return printJsonEnvelope("peers help", PEERS_INTENT);
-    console.log(PEERS_INTENT.usage, "—", PEERS_INTENT.summary);
+    if (ctx.mode === "json") return printJsonEnvelope("peers help", brandHelpPayload(PEERS_INTENT, brand.bin));
+    console.log(formatCliCommand(`${PEERS_INTENT.usage} — ${PEERS_INTENT.summary}`, brand.bin));
     return;
   }
-  if (topic === "where" || topic === "whoami") {
-    printWhereHelp(ctx);
-    return;
-  }
-  if (topic === "split") {
-    printSplitHelp(ctx);
-    return;
-  }
-  if (topic === "tab" || topic === "rebalance") {
-    printTabRebalanceHelp(ctx);
-    return;
-  }
+  if (topic === "where" || topic === "whoami") { printWhereHelp(ctx); return; }
+  if (topic === "split") { printSplitHelp(ctx); return; }
+  if (topic === "tab" || topic === "rebalance") { printTabRebalanceHelp(ctx); return; }
   if (topic === "agents") {
-    const subTopic = rest[1]?.trim().toLowerCase();
-    if (subTopic === "read") {
-      printAgentsReadHelp(ctx);
-      return;
-    }
+    if (rest[1]?.trim().toLowerCase() === "read") { printAgentsReadHelp(ctx); return; }
     printAgentsHelp(ctx);
     return;
   }
   if (topic === "browser") {
-    await renderBrowserPluginHome(
-      ctx,
-      { prefix: "hrp plugin browser", leadingFlags: flags, viaPluginNamespace: true },
-      { isHelp: true, subcommand: rest[1] },
-    );
+    await renderBrowserPluginHome(ctx, { prefix: `${brand.bin} plugin browser`, leadingFlags: flags, viaPluginNamespace: true }, { isHelp: true, subcommand: rest[1] });
     return;
   }
   if (topic === "computer-use" || topic === "cu") {
-    await renderComputerUsePluginHome(
-      ctx,
-      { prefix: "hrp plugin computer-use", leadingFlags: flags, viaPluginNamespace: true },
-      { isHelp: true, subcommand: rest[1] },
-    );
+    await renderComputerUsePluginHome(ctx, { prefix: `${brand.bin} plugin computer-use`, leadingFlags: flags, viaPluginNamespace: true }, { isHelp: true, subcommand: rest[1] });
     return;
   }
   if (topic === "tasks" || topic === "task") { printTasksHelp(ctx); return; }
   if (topic === "item") return itemGovernanceCommand(["help"], flags);
   if (topic === "logs") { printLogsHelp(ctx); return; }
-  if (topic === "plugin" || topic === "plugins") {
-    printPluginHelp(ctx);
-    return;
-  }
-  if (topic === "skill") {
-    printSkillHelp(ctx);
-    return;
-  }
-  if (topic === "config") {
-    console.log(`hrp config — shared settings file (config.json)\n\n${CONFIG_HELP}`);
-    return;
-  }
-  if (topic === "service") {
-    console.log(`hrp service — Windows background supervisor\n\n${SERVICE_HELP}`);
-    return;
-  }
+  if (topic === "plugin" || topic === "plugins") { printPluginHelp(ctx); return; }
+  if (topic === "skill") { printSkillHelp(ctx); return; }
+  if (topic === "config") { console.log(formatCliCommand(`hrp config — shared settings file (config.json)\n\n${CONFIG_HELP}`, brand.bin)); return; }
+  if (topic === "service") { console.log(formatCliCommand(`hrp service — Windows background supervisor\n\n${SERVICE_HELP}`, brand.bin)); return; }
   if (topic === "update") {
-    console.log(
-      `hrp update — local & remote host upgrades\n\n${UPDATE_HELP}\n  update --host <name|id> [--no-wait]\n  update --all-hosts [--no-wait]`,
-    );
+    console.log(formatCliCommand(`hrp update — local & remote host upgrades\n\n${UPDATE_HELP}\n  update --host <name|id> [--no-wait]\n  update --all-hosts [--no-wait]`, brand.bin));
     return;
   }
 
@@ -787,36 +739,34 @@ async function helpCommand(argv: string[], leadingFlags: OutputModeFlags): Promi
       "help",
       {
         version: HOSTD_VERSION,
-        bin: "hrp",
-        aliases: ["herdr-pocket"],
-        intents: SPATIAL_INTENT_SPECS,
+        bin: brand.bin,
+        aliases: [...brand.aliases],
+        intents: brandHelpPayload(SPATIAL_INTENT_SPECS, brand.bin),
         modes: ["json", "ai", "human"],
         exitCodes: { ok: 0, fail: 1, usage: 2, auth: 4 },
-        sections: { core, manage, plugin },
+        sections: brandHelpPayload({ core, manage, plugin }, brand.bin),
       },
-      { next: ["hrp where", "hrp split --panes 4 --dry-run", "hrp tab rebalance --dry-run", "hrp capabilities --json"] },
+      { next: formatCliList(["hrp where", "hrp split --panes 4 --dry-run", "hrp tab rebalance --dry-run", "hrp capabilities --json"], brand.bin) },
     );
     return;
   }
 
   if (ctx.mode === "ai") {
     const cfg = loadConfig();
+    const aliasText = brand.bin === "hrp" ? "herdr-pocket,atma" : brand.aliases.join(",");
     const lines = [
-      `hrp v${HOSTD_VERSION} · help · ${COMMAND_CATALOG.length} commands`,
+      `${brand.bin} v${HOSTD_VERSION} · help · ${COMMAND_CATALOG.length} commands`,
       SPATIAL_INTENT_LINE,
-      `device=${cfg ? `${cfg.name}(${cfg.deviceId})` : "-"} relay=${shortServerHost(cfg?.server)} alias=herdr-pocket`,
+      `device=${cfg ? `${cfg.name}(${cfg.deviceId})` : "-"} relay=${shortServerHost(cfg?.server)} alias=${aliasText}`,
       `modes: --json envelope | --ai markdown (default non-TTY) | --human color TTY`,
       `exit_codes: ${EXIT_CODES_SUMMARY}`,
       "",
-      formatMarkdownTable(
-        ["group", "command", "kind", "summary"],
-        COMMAND_CATALOG.map((c) => [c.group, c.usage, c.kind, c.summary]),
-      ),
+      formatMarkdownTable(["group", "command", "kind", "summary"], COMMAND_CATALOG.map((c) => [c.group, c.usage, c.kind, c.summary])),
       "",
       "plugin_prefix: hrp plugin <id> <verb> (e.g. hrp plugin browser open|snapshot|click|net|handoff|finish; alias: hrp browser)",
       "next: hrp where | hrp help split | hrp help tab | hrp help agents read | hrp capabilities --json",
     ];
-    process.stdout.write(`${lines.join("\n")}\n`);
+    writeBrandedLines(lines, brand.bin);
     return;
   }
 
@@ -828,7 +778,7 @@ async function helpCommand(argv: string[], leadingFlags: OutputModeFlags): Promi
 
   const lines = [
     st.banner(),
-    `${st.bold("Herdr Pocket")} · 一个命令管多端 Agent 与插件   ${identity}`,
+    `${st.bold(brand.productTitle)} · 一个命令管多端 Agent 与插件   ${identity}`,
     `${st.dim("快捷意图")}  ${SPATIAL_INTENT_LINE}`,
     "",
     `${st.dim("用法")}  ${st.cyan("hrp <命令> [参数]")}   ${st.dim("--json 机器可读 · --ai 给 Agent · --human 彩色")}`,
@@ -842,9 +792,9 @@ async function helpCommand(argv: string[], leadingFlags: OutputModeFlags): Promi
     st.section("插件", "emerald", `${plugin.length} · 统一前缀 hrp plugin <name>`),
     ...plugin.map((c) => st.cmdRow(c.usage, c.summary, c.extra, 34)),
     "",
-    `${st.dim("退出码")}  ${EXIT_CODES_SUMMARY}   ${st.dim("兼容别名")} ${st.cyan("herdr-pocket")}   ${st.dim("详细子帮助: hrp help where|split|tab|agents|browser|plugin|skill|logs|config")}`,
+    `${st.dim("退出码")}  ${EXIT_CODES_SUMMARY}   ${st.dim("兼容别名")} ${st.cyan(brand.aliases.join(" / "))}   ${st.dim("详细子帮助: hrp help where|split|tab|agents|browser|plugin|skill|logs|config")}`,
   ];
-  process.stdout.write(`${lines.join("\n")}\n`);
+  writeBrandedLines(lines, brand.bin);
 }
 
 // ---------------------------------------------------------------------------
@@ -1000,6 +950,7 @@ async function pair(argv: string[]): Promise<void> {
 async function statusCommand(argv: string[], leadingFlags: OutputModeFlags): Promise<void> {
   const { flags } = extractOutputFlags(argv, leadingFlags);
   const ctx = resolveOutputContext(flags);
+  const brand = activeBrand();
   const cfg = loadConfig();
   const aiBrowserOn = isAiBrowserEnabled();
   const computerUseOn = isComputerUseEnabled();
@@ -1009,16 +960,16 @@ async function statusCommand(argv: string[], leadingFlags: OutputModeFlags): Pro
       printJsonEnvelope(
         "status",
         { configured: false, plugins: { aiBrowser: aiBrowserOn, computerUse: computerUseOn } },
-        { next: ["hrp up --server <url>"] },
+        { next: formatCliList(["hrp up --server <url>"], brand.bin) },
       );
       return;
     }
     if (ctx.mode === "human") {
       const st = createStyle(ctx);
-      console.log(`${st.dot("warn")} 未配置本机设备。运行 ${st.cyan("hrp up --server <url>")}`);
+      console.log(formatCliCommand(`${st.dot("warn")} 未配置本机设备。运行 ${st.cyan("hrp up --server <url>")}`, brand.bin));
       return;
     }
-    console.log("not set up. Run `hrp up --server <url>`.");
+    console.log(formatCliCommand("not set up. Run `hrp up --server <url>`.", brand.bin));
     return;
   }
 
@@ -1052,7 +1003,7 @@ async function statusCommand(argv: string[], leadingFlags: OutputModeFlags): Pro
         upstream: upstreamText,
         plugins: { aiBrowser: aiBrowserOn, computerUse: computerUseOn },
       },
-      { next: ["hrp devices", "hrp spaces", "hrp agents", "hrp plugin list"] },
+      { next: formatCliList(["hrp devices", "hrp spaces", "hrp agents", "hrp plugin list"], brand.bin) },
     );
     return;
   }
@@ -1097,7 +1048,7 @@ async function statusCommand(argv: string[], leadingFlags: OutputModeFlags): Pro
     st.kvRow("上游工具", upstreamText),
     st.kvRow("插件", pluginLine),
   ];
-  process.stdout.write(`${lines.join("\n")}\n`);
+  writeBrandedLines(lines, brand.bin);
 }
 
 // ---------------------------------------------------------------------------
@@ -1649,8 +1600,9 @@ async function callLocalPeerControl(
 
 function printWhereHelp(ctx: OutputContext): void {
   const spec = SPATIAL_INTENT_SPECS[0]!;
+  const bin = activeBrand().bin;
   if (ctx.mode === "json") {
-    printJsonEnvelope("where help", {
+    printJsonEnvelope("where help", brandHelpPayload({
       command: "where",
       usage: spec.usage,
       kind: spec.kind,
@@ -1658,7 +1610,7 @@ function printWhereHelp(ctx: OutputContext): void {
       aliases: spec.aliases,
       summary: spec.summary,
       example: spec.example,
-    });
+    }, bin));
     return;
   }
   const lines = [
@@ -1668,13 +1620,14 @@ function printWhereHelp(ctx: OutputContext): void {
     "aliases: hrp whoami | hrp agents self",
     `example: ${spec.example}`,
   ];
-  process.stdout.write(`${lines.join("\n")}\n`);
+  writeBrandedLines(lines, bin);
 }
 
 function printSplitHelp(ctx: OutputContext): void {
   const spec = SPATIAL_INTENT_SPECS[1]!;
+  const bin = activeBrand().bin;
   if (ctx.mode === "json") {
-    printJsonEnvelope("split help", {
+    printJsonEnvelope("split help", brandHelpPayload({
       command: "split",
       usage: spec.usage,
       kind: spec.kind,
@@ -1695,7 +1648,7 @@ function printSplitHelp(ctx: OutputContext): void {
         "Without --wait-ready, readiness is a snapshot taken right after spawning (readinessVerified: false).",
       ],
       example: spec.example,
-    });
+    }, bin));
     return;
   }
   const lines = [
@@ -1717,13 +1670,14 @@ function printSplitHelp(ctx: OutputContext): void {
     "  hrp split --panes 2 --harness codex --task 'Read SPEC.md and start step 1'",
     "  hrp split --panes 4 --dry-run",
   ];
-  process.stdout.write(`${lines.join("\n")}\n`);
+  writeBrandedLines(lines, bin);
 }
 
 function printTabRebalanceHelp(ctx: OutputContext): void {
   const spec = SPATIAL_INTENT_SPECS[2]!;
+  const bin = activeBrand().bin;
   if (ctx.mode === "json") {
-    printJsonEnvelope("tab rebalance help", {
+    printJsonEnvelope("tab rebalance help", brandHelpPayload({
       command: "tab rebalance",
       usage: spec.usage,
       kind: spec.kind,
@@ -1736,7 +1690,7 @@ function printTabRebalanceHelp(ctx: OutputContext): void {
         "--request-id <ID>": "Idempotency key for safe retry.",
       },
       example: spec.example,
-    });
+    }, bin));
     return;
   }
   const lines = [
@@ -1750,12 +1704,13 @@ function printTabRebalanceHelp(ctx: OutputContext): void {
     "  hrp tab rebalance",
     "  hrp tab rebalance --grid 3x2",
   ];
-  process.stdout.write(`${lines.join("\n")}\n`);
+  writeBrandedLines(lines, bin);
 }
 
 function printAgentsHelp(ctx: OutputContext): void {
+  const bin = activeBrand().bin;
   if (ctx.mode === "json") {
-    printJsonEnvelope("agents help", {
+    printJsonEnvelope("agents help", brandHelpPayload({
       command: "agents",
       subcommands: [
         "hrp where",
@@ -1770,7 +1725,7 @@ function printAgentsHelp(ctx: OutputContext): void {
         "hrp agents keys <device>/<agent> <key...>",
         "hrp agents stop <device>/<agent> [--kill]",
       ],
-    });
+    }, bin));
     return;
   }
   const lines = [
@@ -1787,13 +1742,14 @@ function printAgentsHelp(ctx: OutputContext): void {
     "  hrp agents keys <device>/<agent> <key...>",
     "  hrp agents stop <device>/<agent> [--kill]",
   ];
-  process.stdout.write(`${lines.join("\n")}\n`);
+  writeBrandedLines(lines, bin);
 }
 
 function printAgentsReadHelp(ctx: OutputContext): void {
   const spec = SPATIAL_INTENT_SPECS[3]!;
+  const bin = activeBrand().bin;
   if (ctx.mode === "json") {
-    printJsonEnvelope("agents read help", {
+    printJsonEnvelope("agents read help", brandHelpPayload({
       command: "agents read",
       usage: spec.usage,
       kind: spec.kind,
@@ -1810,7 +1766,7 @@ function printAgentsReadHelp(ctx: OutputContext): void {
         "hrp agents read <device>/<agent> --view thread --max-bytes 12000",
         "hrp agents read <device>/<agent> --lines 80",
       ],
-    });
+    }, bin));
     return;
   }
   const lines = [
@@ -1823,7 +1779,7 @@ function printAgentsReadHelp(ctx: OutputContext): void {
     "  --before <CURSOR>           thread view pagination cursor (incompatible with --view terminal)",
     "  --lines <N>                 terminal view only (incompatible with --view thread)",
   ];
-  process.stdout.write(`${lines.join("\n")}\n`);
+  writeBrandedLines(lines, bin);
 }
 
 function renderSpatialMutationOutput(
@@ -2550,7 +2506,7 @@ async function agentsWaitCommand(argv: string[], leadingFlags: OutputModeFlags):
   } catch (err) {
     failGuide(ctx, "agents wait", guideParseError("agents wait", err, ["--timeout", "--json", "--ai", "--help"]), EXIT_USAGE);
   }
-  const usage = "hrp agents wait <device>/<agent> [--timeout 600|10m]";
+  const usage = formatCliCommand("hrp agents wait <device>/<agent> [--timeout 600|10m]", activeBrand().bin);
   if (parsed.values.help) {
     if (ctx.mode === "json") {
       printJsonEnvelope("agents wait help", {
@@ -2634,16 +2590,17 @@ async function agentsWaitCommand(argv: string[], leadingFlags: OutputModeFlags):
 // ---------------------------------------------------------------------------
 
 function printTasksHelp(ctx: OutputContext): void {
-  const examples = [
+  const bin = activeBrand().bin;
+  const examples = formatCliList([
     "hrp tasks list --date today --json",
     "hrp tasks add '对齐首店包体' --date 2026-12-15 --time 09:30-10:30 --priority p0 --goal '确认发版窗口' --wake",
     "hrp tasks batch --file tasks.json --json",
     "cat tasks.json | hrp tasks batch --json",
-  ];
+  ], bin)!;
   if (ctx.mode === "json") {
     printJsonEnvelope(
       "tasks help",
-      {
+      brandHelpPayload({
         command: "tasks",
         aliases: ["hrp task"],
         endpoint: HOST_TASKS_PATH,
@@ -2654,7 +2611,7 @@ function printTasksHelp(ctx: OutputContext): void {
           "hrp tasks batch [--file <path.json> | --stdin]  (JSON array `[...]` or `{ \"tasks\": [...] }`; auto-chunks >60)",
         ],
         examples,
-      },
+      }, bin),
       { next: examples.slice(0, 3) },
     );
     return;
@@ -2669,7 +2626,7 @@ function printTasksHelp(ctx: OutputContext): void {
     "examples:",
     ...examples.map((e) => `  ${e}`),
   ];
-  process.stdout.write(`${lines.join("\n")}\n`);
+  writeBrandedLines(lines, bin);
 }
 
 interface PartialBatchCommitState {
@@ -3264,17 +3221,18 @@ async function tasksCommand(argv: string[], leadingFlags: OutputModeFlags): Prom
 }
 
 function printLogsHelp(ctx: OutputContext): void {
-  const examples = [
+  const bin = activeBrand().bin;
+  const examples = formatCliList([
     "hrp logs --side both --since 15m --limit 50",
     "hrp logs --side local --level warn --limit 30 --ai",
     "hrp logs --side both --kind ui.page --since 15m --json",
     "hrp logs --side relay -f",
-  ];
+  ], bin)!;
   if (ctx.mode === "json") {
     printJsonEnvelope(
       "logs help",
       {
-        usage: "hrp logs [--side local|relay|both] [--limit N] [--since 15m] [--kind <prefix>] [--level debug|info|warn|error] [--source <src>] [--device <id>] [--text <q>] [-f] [--json|--ai|--human]",
+        usage: formatCliCommand("hrp logs [--side local|relay|both] [--limit N] [--since 15m] [--kind <prefix>] [--level debug|info|warn|error] [--source <src>] [--device <id>] [--text <q>] [-f] [--json|--ai|--human]", bin),
         defaults: { side: "both", limit: 50, since: "1h" },
         sources: ["desktop", "hostd", "relay"],
         examples,
@@ -3284,14 +3242,12 @@ function printLogsHelp(ctx: OutputContext): void {
     return;
   }
   if (ctx.mode === "ai") {
-    process.stdout.write(
-      [
-        "hrp logs · dual-side diagnostics (desktop + hostd + relay)",
-        "usage: hrp logs [--side local|relay|both] [--limit 50] [--since 15m] [--kind <prefix>] [--level info|warn|error] [--source <src>] [--text <q>] [-f] [--json|--ai|--human]",
-        "sources: desktop (herdr-pocket-desktop.log) | hostd (hostd.log) | relay (/v1/logs)",
-        `next: ${examples.slice(0, 3).join(" | ")}`,
-      ].join("\n") + "\n",
-    );
+    writeBrandedLines([
+      "hrp logs · dual-side diagnostics (desktop + hostd + relay)",
+      "usage: hrp logs [--side local|relay|both] [--limit 50] [--since 15m] [--kind <prefix>] [--level info|warn|error] [--source <src>] [--text <q>] [-f] [--json|--ai|--human]",
+      "sources: desktop (herdr-pocket-desktop.log) | hostd (hostd.log) | relay (/v1/logs)",
+      `next: ${examples.slice(0, 3).join(" | ")}`,
+    ], bin);
     return;
   }
   const st = createStyle(ctx);
@@ -3307,7 +3263,7 @@ function printLogsHelp(ctx: OutputContext): void {
     "",
     `${st.dim("示例")}  ${st.cyan(examples[0]!)}   ${st.dim("·")}   ${st.cyan(examples[1]!)}`,
   ];
-  process.stdout.write(`${lines.join("\n")}\n`);
+  writeBrandedLines(lines, bin);
 }
 
 async function logs(argv: string[], leadingFlags: OutputModeFlags): Promise<void> {
@@ -3780,6 +3736,7 @@ async function talk(cmd: "read" | "send" | "keys" | "stop", argv: string[], lead
 async function capabilitiesCommand(argv: string[], leadingFlags: OutputModeFlags): Promise<void> {
   const { flags } = extractOutputFlags(argv, leadingFlags);
   const ctx = resolveOutputContext(flags);
+  const brand = activeBrand();
   const [plugins, daemonState] = await Promise.all([
     inspectRegisteredPlugins(),
     control({ op: "state" }, HOST_CAPABILITIES_PROBE_TIMEOUT_MS).catch(() => null),
@@ -3788,33 +3745,23 @@ async function capabilitiesCommand(argv: string[], leadingFlags: OutputModeFlags
   const hostCaps = daemonState?.capabilities && typeof daemonState.capabilities === "object"
     ? { supported: true, ...daemonState.capabilities }
     : daemonState
-      ? {
-          supported: false,
-          spatialWhere: false,
-          tabSplit: false,
-          tabRebalance: false,
-          threadRead: false,
-          reason: "unsupported by running hostd (older daemon)",
-        }
-      : {
-          supported: null,
-          reason: "daemon not running",
-        };
+      ? { supported: false, spatialWhere: false, tabSplit: false, tabRebalance: false, threadRead: false, reason: "unsupported by running hostd (older daemon)" }
+      : { supported: null, reason: "daemon not running" };
 
   const payload = {
-    cli: "hrp",
-    aliases: ["herdr-pocket"],
+    cli: brand.bin,
+    aliases: [...brand.aliases],
     version: HOSTD_VERSION,
     modes: ["json", "ai", "human"],
     exitCodes: { ok: 0, fail: 1, usage: 2, auth: 4 },
     hostCapabilities: hostCaps,
-    spatialCommands: SPATIAL_INTENT_SPECS,
-    commands: COMMAND_CATALOG,
+    spatialCommands: brandHelpPayload(SPATIAL_INTENT_SPECS, brand.bin),
+    commands: brandHelpPayload(COMMAND_CATALOG, brand.bin),
     plugins: plugins.map((p) => ({
       id: p.id,
       cliName: p.cliName,
-      prefix: p.prefix,
-      aliases: p.aliases,
+      prefix: formatCliCommand(p.prefix, brand.bin),
+      aliases: brand.bin === "atma" ? [...formatCliList(p.aliases, "atma")!, p.prefix, ...p.aliases] : p.aliases,
       configKey: p.configKey,
       enabled: p.enabled,
       ready: p.ready,
@@ -3832,27 +3779,21 @@ async function capabilitiesCommand(argv: string[], leadingFlags: OutputModeFlags
   };
 
   if (ctx.mode === "json") {
-    printJsonEnvelope("capabilities", payload, { next: ["hrp plugin list --json", "hrp status --json"] });
+    printJsonEnvelope("capabilities", payload, { next: formatCliList(["hrp plugin list --json", "hrp status --json"], brand.bin) });
     return;
   }
 
   if (ctx.mode === "ai") {
     const lines = [
-      `hrp v${HOSTD_VERSION} · capabilities · ${COMMAND_CATALOG.length} commands · ${plugins.length} plugin(s)`,
+      `${brand.bin} v${HOSTD_VERSION} · capabilities · ${COMMAND_CATALOG.length} commands · ${plugins.length} plugin(s)`,
       `exit_codes: ${EXIT_CODES_SUMMARY}`,
       "",
-      formatMarkdownTable(
-        ["id", "group", "kind", "usage", "summary"],
-        COMMAND_CATALOG.map((c) => [c.id, c.group, c.kind, c.usage, c.summary]),
-      ),
+      formatMarkdownTable(["id", "group", "kind", "usage", "summary"], COMMAND_CATALOG.map((c) => [c.id, c.group, c.kind, c.usage, c.summary])),
       "",
       "## plugins",
-      formatMarkdownTable(
-        ["id", "prefix", "enabled", "ready", "verbs"],
-        plugins.map((p) => [p.id, p.prefix, p.enabled ? "yes" : "no", p.ready ? "yes" : "no", p.verbs.join(" ")]),
-      ),
+      formatMarkdownTable(["id", "prefix", "enabled", "ready", "verbs"], plugins.map((p) => [p.id, p.prefix, p.enabled ? "yes" : "no", p.ready ? "yes" : "no", p.verbs.join(" ")])),
     ];
-    process.stdout.write(`${lines.join("\n")}\n`);
+    writeBrandedLines(lines, brand.bin);
     return;
   }
 
@@ -3869,7 +3810,7 @@ async function capabilitiesCommand(argv: string[], leadingFlags: OutputModeFlags
     "",
     st.dim(`提示: 使用 hrp capabilities --json 获取完整机器可读 JSON 树`),
   ];
-  process.stdout.write(`${lines.join("\n")}\n`);
+  writeBrandedLines(lines, brand.bin);
 }
 
 // ---------------------------------------------------------------------------
@@ -3877,23 +3818,22 @@ async function capabilitiesCommand(argv: string[], leadingFlags: OutputModeFlags
 // ---------------------------------------------------------------------------
 
 function printPluginHelp(ctx: OutputContext): void {
-  const available = REGISTERED_PLUGINS.map((p) => `${p.prefix} <verb>`).join(", ");
+  const bin = activeBrand().bin;
+  const available = REGISTERED_PLUGINS.map((p) => `${formatCliCommand(p.prefix, bin)} <verb>`).join(", ");
   if (ctx.mode === "json") {
-    printJsonEnvelope("plugin help", {
+    printJsonEnvelope("plugin help", brandHelpPayload({
       usage: "hrp plugin list | hrp plugin <name> <verb> [args]",
       plugins: REGISTERED_PLUGINS.map((p) => ({ id: p.id, cliName: p.cliName, prefix: p.prefix, summary: p.summary })),
-    });
+    }, bin));
     return;
   }
   if (ctx.mode === "ai") {
-    console.log(
-      [
-        "hrp plugin · unified functional plugin namespace",
-        "usage: hrp plugin list [--json] | hrp plugin <name> <verb> [args]",
-        `available: ${available}`,
-        "next: hrp plugin list | hrp plugin browser --help",
-      ].join("\n"),
-    );
+    writeBrandedLines([
+      "hrp plugin · unified functional plugin namespace",
+      "usage: hrp plugin list [--json] | hrp plugin <name> <verb> [args]",
+      `available: ${available}`,
+      "next: hrp plugin list | hrp plugin browser --help",
+    ], bin);
     return;
   }
   const st = createStyle(ctx);
@@ -3902,57 +3842,55 @@ function printPluginHelp(ctx: OutputContext): void {
     st.cmdRow("hrp plugin list", "列出插件、启用/就绪状态与能力摘要", undefined, 32),
     ...REGISTERED_PLUGINS.map((p) => st.cmdRow(`${p.prefix} <cmd>`, p.summary, p.verbs.slice(0, 6).join(" "), 32)),
   ];
-  process.stdout.write(`${lines.join("\n")}\n`);
+  writeBrandedLines(lines, bin);
 }
 
 async function pluginCli(argv: string[], leadingFlags: OutputModeFlags): Promise<void> {
   const lead = extractLeadingOutputFlags(argv);
   const mergedLead: OutputModeFlags = { ...leadingFlags, ...lead.flags };
   const [sub, ...rest] = lead.rest;
+  const bin = activeBrand().bin;
 
   if (!sub || sub === "list") {
     const { flags } = extractOutputFlags(rest, mergedLead);
     const ctx = resolveOutputContext(flags);
     const plugins = await inspectRegisteredPlugins();
+    const brandedPlugins = bin === "hrp"
+      ? plugins
+      : plugins.map((p) => ({ ...p, prefix: formatCliCommand(p.prefix, bin), aliases: [...formatCliList(p.aliases, bin)!, p.prefix, ...p.aliases] }));
 
     if (ctx.mode === "json") {
       printJsonEnvelope(
         "plugin list",
-        {
-          count: plugins.length,
-          enabled: plugins.filter((p) => p.enabled).length,
-          plugins,
-        },
-        { next: ["hrp plugin browser status", "hrp plugin browser doctor", "hrp plugin browser skill"] },
+        { count: brandedPlugins.length, enabled: brandedPlugins.filter((p) => p.enabled).length, plugins: brandedPlugins },
+        { next: formatCliList(["hrp plugin browser status", "hrp plugin browser doctor", "hrp plugin browser skill"], bin) },
       );
       return;
     }
 
     if (ctx.mode === "ai") {
       const lines = [
-        `hrp plugin list · ok · ${plugins.filter((p) => p.enabled).length}/${plugins.length} enabled`,
+        `${bin} plugin list · ok · ${plugins.filter((p) => p.enabled).length}/${plugins.length} enabled`,
         formatMarkdownTable(
           ["id", "prefix", "enabled", "ready", "backend", "summary"],
-          plugins.map((p) => [p.id, p.prefix, p.enabled ? "yes" : "no", p.ready ? "yes" : "no", p.backend, p.summary]),
+          brandedPlugins.map((p) => [p.id, p.prefix, p.enabled ? "yes" : "no", p.ready ? "yes" : "no", p.backend, p.summary]),
         ),
         "next: hrp plugin browser status | hrp plugin browser --help | hrp config set plugins.aiBrowser true",
       ];
-      process.stdout.write(`${lines.join("\n")}\n`);
+      writeBrandedLines(lines, bin);
       return;
     }
 
     const st = createStyle(ctx);
     const lines = [st.section("插件", "emerald", `${plugins.filter((p) => p.enabled).length}/${plugins.length} 已启用`)];
-    for (const p of plugins) {
+    for (const p of brandedPlugins) {
       const dot = p.ready ? st.dot("ok") : p.enabled ? st.dot("warn") : st.dot("off");
       const badge = p.ready ? st.green("就绪") : p.enabled ? st.amber("已启用/待检测") : st.dim("未启用");
       lines.push(`  ${dot} ${st.bold(p.id)}  ${st.cyan(p.prefix)}  ${badge}`);
       lines.push(`    ${st.dim(p.summary)}`);
-      if (!p.enabled) {
-        lines.push(`    ${st.dim(`启用: hrp config set ${p.configKey} true`)}`);
-      }
+      if (!p.enabled) lines.push(`    ${st.dim(`启用: hrp config set ${p.configKey} true`)}`);
     }
-    process.stdout.write(`${lines.join("\n")}\n`);
+    writeBrandedLines(lines, bin);
     return;
   }
 
@@ -3963,32 +3901,17 @@ async function pluginCli(argv: string[], leadingFlags: OutputModeFlags): Promise
   }
 
   if (sub === "browser" || sub === "ai-browser") {
-    return browserCli(rest, {
-      prefix: "hrp plugin browser",
-      leadingFlags: mergedLead,
-      viaPluginNamespace: true,
-    });
+    return browserCli(rest, { prefix: `${bin} plugin browser`, leadingFlags: mergedLead, viaPluginNamespace: true });
   }
 
   if (sub === "computer-use" || sub === "cu") {
-    return computerUseCli(rest, {
-      prefix: "hrp plugin computer-use",
-      leadingFlags: mergedLead,
-      viaPluginNamespace: true,
-    });
+    return computerUseCli(rest, { prefix: `${bin} plugin computer-use`, leadingFlags: mergedLead, viaPluginNamespace: true });
   }
 
   const { flags } = extractOutputFlags(rest, mergedLead);
   const ctx = resolveOutputContext(flags);
-  const available = REGISTERED_PLUGINS.map((p) => p.prefix).join(", ");
-  failCtx(
-    ctx,
-    `plugin ${sub}`,
-    "usage",
-    `unknown plugin "${sub}". Available plugins: ${available}`,
-    EXIT_USAGE,
-    ["hrp plugin list", "hrp plugin browser --help"],
-  );
+  const available = REGISTERED_PLUGINS.map((p) => formatCliCommand(p.prefix, bin)).join(", ");
+  failCtx(ctx, `plugin ${sub}`, "usage", `unknown plugin "${sub}". Available plugins: ${available}`, EXIT_USAGE, ["hrp plugin list", "hrp plugin browser --help"]);
 }
 
 // ---------------------------------------------------------------------------
@@ -3997,8 +3920,9 @@ async function pluginCli(argv: string[], leadingFlags: OutputModeFlags): Promise
 
 function printSkillHelp(ctx: OutputContext): void {
   const bundle = renderHrpSkillBundle();
+  const bin = activeBrand().bin;
   if (ctx.mode === "json") {
-    printJsonEnvelope("skill help", {
+    printJsonEnvelope("skill help", brandHelpPayload({
       name: HRP_SKILL_NAME,
       lines: bundle.lines,
       referenceFiles: bundle.referenceFiles,
@@ -4010,22 +3934,20 @@ function printSkillHelp(ctx: OutputContext): void {
         "hrp skill sync [--harness claude|codex|agents|gemini|all] [--json]",
         "hrp skill uninstall [--harness claude|codex|agents|gemini|all] [--json]",
       ],
-    });
+    }, bin));
     return;
   }
   if (ctx.mode === "ai") {
-    console.log(
-      [
-        `hrp skill · dynamic opt-in index SKILL.md (${bundle.lines} lines + ${bundle.referenceFiles.length} references, never auto-installed)`,
-        "usage:",
-        "  hrp skill show",
-        "  hrp skill status [--harness claude|codex|agents|gemini|all]",
-        "  hrp skill install [--harness claude|codex|agents|gemini|all]",
-        "  hrp skill sync [--harness claude|codex|agents|gemini|all]",
-        "  hrp skill uninstall [--harness claude|codex|agents|gemini|all]",
-        `references: ${bundle.referenceFiles.join(", ")}`,
-      ].join("\n"),
-    );
+    writeBrandedLines([
+      `hrp skill · dynamic opt-in index SKILL.md (${bundle.lines} lines + ${bundle.referenceFiles.length} references, never auto-installed)`,
+      "usage:",
+      "  hrp skill show",
+      "  hrp skill status [--harness claude|codex|agents|gemini|all]",
+      "  hrp skill install [--harness claude|codex|agents|gemini|all]",
+      "  hrp skill sync [--harness claude|codex|agents|gemini|all]",
+      "  hrp skill uninstall [--harness claude|codex|agents|gemini|all]",
+      `references: ${bundle.referenceFiles.join(", ")}`,
+    ], bin);
     return;
   }
   const st = createStyle(ctx);
@@ -4037,7 +3959,7 @@ function printSkillHelp(ctx: OutputContext): void {
     st.cmdRow("hrp skill sync [--harness ...]", "仅刷新已安装目录的动态索引（绝不自动安装）", undefined, 36),
     st.cmdRow("hrp skill uninstall [--harness ...]", "干净移除 SKILL.md、reference/*.md 与空目录", undefined, 36),
   ];
-  process.stdout.write(`${lines.join("\n")}\n`);
+  writeBrandedLines(lines, bin);
 }
 
 function skillCli(argv: string[], leadingFlags: OutputModeFlags): void {
@@ -4446,9 +4368,10 @@ async function withRelayUpdateSession<T>(fn: (s: RemoteUpdateSession) => Promise
 }
 
 async function updateCli(argv: string[]): Promise<void> {
+  const bin = activeBrand().bin;
   const wantsRemote = argv.some((a) => a === "--host" || a.startsWith("--host=") || a === "--all-hosts");
   if (!wantsRemote) {
-    return updateCommand(argv, { service: "host", bin: "hrp" });
+    return updateCommand(argv, { service: "host", bin });
   }
   const { values } = parseArgs({
     args: argv,
@@ -4461,9 +4384,7 @@ async function updateCli(argv: string[]): Promise<void> {
     },
   });
   if (values.help) {
-    console.log(
-      "Usage:\n  hrp update --host <name|id> [--no-wait] [--timeout <ms>]\n  hrp update --all-hosts [--no-wait] [--timeout <ms>]",
-    );
+    writeBrandedLines(["Usage:", "  hrp update --host <name|id> [--no-wait] [--timeout <ms>]", "  hrp update --all-hosts [--no-wait] [--timeout <ms>]"], bin);
     return;
   }
   const waitMs = values.timeout && Number.isFinite(Number(values.timeout)) ? Math.max(500, Number(values.timeout)) : 15_000;
@@ -4482,7 +4403,7 @@ async function updateCli(argv: string[]): Promise<void> {
       if (!found) fail(`no host "${q}". Try \`hrp devices\`.`);
       if (!found.online) fail(`host "${found.name}" (${found.id}) is offline.`);
       if (found.id === session.selfDeviceId) {
-        return updateCommand([], { service: "host", bin: "hrp" });
+        return updateCommand([], { service: "host", bin });
       }
       targets = [found];
     } else if (values["all-hosts"]) {
@@ -6467,7 +6388,7 @@ async function portalCli(argv: string[], leadingFlags: OutputModeFlags): Promise
     return portalDoctorCommand(sub ? rest.slice(1) : rest, flags, "portal.doctor");
   }
   if (sub === "help" || sub === "-h" || sub === "--help") {
-    process.stdout.write("usage: hrp portal doctor [--json|--ai|--human]\n");
+    writeBrandedLines(["usage: hrp portal doctor [--json|--ai|--human]"], activeBrand().bin);
     return;
   }
   const ctx = resolveOutputContext(flags);
@@ -6518,51 +6439,24 @@ function fail(msg: string, exitCode = EXIT_FAIL): never {
   process.exit(exitCode);
 }
 
-function failCtx(
-  ctx: OutputContext,
-  command: string,
-  code: string,
-  message: string,
-  exitCode = EXIT_FAIL,
-  next?: string[],
-  extraData?: Record<string, unknown>,
-): never {
+function failCtx(ctx: OutputContext, command: string, code: string, message: string, exitCode = EXIT_FAIL, next?: string[], extraData?: Record<string, unknown>): never {
+  const bin = activeBrand().bin;
   if (ctx.mode === "json") {
-    printJsonEnvelope(command, extraData ?? null, { ok: false, error: { code, message }, next });
+    printJsonEnvelope(command, extraData ?? null, { ok: false, error: { code, message: formatCliCommand(message, bin) }, next: formatCliList(next, bin) });
     process.exit(exitCode);
   }
-  const hint = next?.length ? `\nHint: ${next.join(" · ")}` : "";
-  console.error(`${message}${hint}`);
+  console.error(formatBrandedFailText(message, next, bin));
   process.exit(exitCode);
 }
 
 /** Like `failCtx`, but carries the structured `hint` / `example` / `didYouMean` an AI caller needs. */
-function failGuide(
-  ctx: OutputContext,
-  command: string,
-  guide: CliGuide,
-  exitCode = EXIT_USAGE,
-  extraData?: Record<string, unknown>,
-): never {
+function failGuide(ctx: OutputContext, command: string, guide: CliGuide, exitCode = EXIT_USAGE, extraData?: Record<string, unknown>): never {
+  const g = formatCliGuide(guide, activeBrand().bin);
   if (ctx.mode === "json") {
-    printJsonEnvelope(command, extraData ?? null, {
-      ok: false,
-      error: {
-        code: guide.code,
-        message: guide.message,
-        ...(guide.hint ? { hint: guide.hint } : {}),
-        ...(guide.example ? { example: guide.example } : {}),
-        ...(guide.didYouMean?.length ? { didYouMean: guide.didYouMean } : {}),
-      },
-      next: guide.next,
-    });
+    printJsonEnvelope(command, extraData ?? null, { ok: false, error: { code: g.code, message: g.message, ...(g.hint ? { hint: g.hint } : {}), ...(g.example ? { example: g.example } : {}), ...(g.didYouMean?.length ? { didYouMean: g.didYouMean } : {}) }, next: g.next });
     process.exit(exitCode);
   }
-  const lines = [guide.message];
-  if (guide.hint) lines.push(`Hint: ${guide.hint}`);
-  if (guide.example) lines.push(`Example: ${guide.example}`);
-  if (guide.next.length) lines.push(`Next: ${guide.next.join(" · ")}`);
-  console.error(lines.join("\n"));
+  console.error(formatBrandedGuideLines(g, "hrp").join("\n"));
   process.exit(exitCode);
 }
 
