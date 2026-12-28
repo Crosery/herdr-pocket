@@ -189,7 +189,7 @@ function resolveDesktopStep(
           title: "扫码后手机就能控制全部在线电脑",
           body: "现在屏幕上展示的就是真实配对二维码：",
           points: [
-            "手机端打开 Herdr Pocket 点「扫一扫」，或直接用手机系统相机扫码打开网页端",
+            "手机端打开 Atmamis 点「扫一扫」，或直接用手机系统相机扫码打开网页端",
             "也可以点「复制链接」发到手机点开；连上后就能随时查看、回复、审批并语音找小羊",
           ],
           actionHint: "已打开真实扫码弹窗，现在就能扫码，或点「下一步」",
@@ -947,7 +947,7 @@ export function TutorialSandboxStage({
       className={`tour-layer${exiting ? " is-exiting" : ""}`}
       data-tour-ui="true"
       role="region"
-      aria-label="Herdr Pocket 实景新手引导"
+      aria-label="Atmamis 实景新手引导"
     >
       {/* 4-panel dim scrim around the live spotlight hole so the REAL app control inside the hole is 100% clickable */}
       {rect ? (

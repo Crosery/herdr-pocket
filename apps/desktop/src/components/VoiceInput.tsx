@@ -699,7 +699,7 @@ export function VoiceInputSetup({ compact = false, audioOnly = false }: { compac
       ) : !native.voiceSupported() ? (
         <div className="inline-alert soft">
           <Mic size={16} />
-          <span>全局快捷键唤醒小羊需要 Herdr Pocket 桌面版；这里的设置会先保存。</span>
+          <span>全局快捷键唤醒小羊需要 Atmamis 桌面版；这里的设置会先保存。</span>
         </div>
       ) : supported === false ? (
         <div className="inline-alert soft">

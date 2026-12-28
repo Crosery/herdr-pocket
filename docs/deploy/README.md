@@ -1,6 +1,6 @@
 # 部署与更新
 
-Herdr Pocket 要部署两样东西：
+Atmamis（原 Herdr Pocket）要部署两样东西：
 
 - **中转服务（relay）**：一台手机和电脑都连得上的服务器，整套只要一个。
 - **电脑端（`herdr-pocket`）**：每台要在手机上看的电脑装一个，见 [host.md](host.md)。

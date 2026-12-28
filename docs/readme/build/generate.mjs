@@ -218,24 +218,24 @@ function pills(ink, labels, { x, y, size, fonts, gap = 12, pad = 20, h = 44, ali
 const COPY = {
   en: {
     hero: {
-      title: "Herdr Pocket: every coding agent on every computer, across all 6 platforms. The mascot Xiaoyang cheers from a cloud.",
+      title: "Atmamis: every coding agent on every computer, across all 6 platforms. The mascot Xiaoyang cheers from a cloud.",
       lines: ["Every coding agent", "on every computer,", "in your pocket."],
-      chips: ["Open source", "Self-hosted · P2P", "6 Clients"],
+      chips: ["Open source", "Self-hosted · Direct", "6 Clients"],
     },
     arch: {
-      title: "How Herdr Pocket connects: Mobile (Android, iOS, HarmonyOS NEXT) and Desktop (macOS, Windows, Linux) clients connect over wss or encrypted P2P to a relay on your own server and your computers running herdr-pocket.",
+      title: "How Atmamis connects: Mobile (Android, iOS, HarmonyOS NEXT) and Desktop (macOS, Windows, Linux) clients connect over wss or encrypted direct links to a relay on your own server and your computers running atma / hrp.",
       phone: "Mobile apps", phoneItems: ["Android · iOS", "HarmonyOS NEXT"], phone2: "Desktop & Web",
-      relay: "Relay + P2P", relaySub: "your own server", relayTags: ["pairing", "forwarding", "Xiaoyang"],
+      relay: "Relay + Direct", relaySub: "your own server", relayTags: ["pairing", "forwarding", "Xiaoyang"],
       compA: "Computer A", compB: "Computer B", agents: "agents in herdr",
       models: "Models, voice & plugins", modelsSub: "providers you configure",
-      caption: "Devices dial out over wss or encrypted P2P; computers open no ports.",
+      caption: "Devices dial out over wss or encrypted direct links; computers open no ports.",
     },
     features: {
-      title: "Features at a glance: multi-PC overview, split workbench, multi-window P2P portal, space browser with optional AI virtual cursor, Worktree spaces, Xiaoyang, voice calls, opt-in plugins, self-hosted relay, updates and logs.",
+      title: "Features at a glance: multi-PC overview, split workbench, multi-window direct portal, space browser with optional AI virtual cursor, Worktree spaces, Xiaoyang, voice calls, opt-in plugins, self-hosted relay, updates and logs.",
       items: [
         ["grid", "See it all", "Working · waiting · done across PCs"],
         ["term", "Split workbench", "Live PTY + formatted ChatUI + / \\"],
-        ["laptop", "Multi-window P2P", "Direct portal windows stacked cleanly"],
+        ["laptop", "Multi-window Portal", "Direct portal windows stacked cleanly"],
         ["globe", "Space browser", "Multi-tab spaces + optional AI cursor"],
         ["keys", "Intent spaces", "Project-first create & Git Worktree"],
         ["chat", "Xiaoyang", "Just ask, she acts and checks"],
@@ -248,24 +248,24 @@ const COPY = {
   },
   zh: {
     hero: {
-      title: "Herdr Pocket：所有电脑上的 coding agent，全端随行掌控。吉祥物小羊站在云朵上欢呼。",
+      title: "Atmamis：所有电脑上的 coding agent，全端随行掌控。吉祥物小羊站在云朵上欢呼。",
       lines: ["所有电脑上的 coding agent，", "全端随行掌控。"],
-      chips: ["开源 AGPL-3.0", "自托管 · P2P", "六端全平台"],
+      chips: ["开源 AGPL-3.0", "自托管 · 加密直连", "六端全平台"],
     },
     arch: {
-      title: "Herdr Pocket 怎么连起来：Android、iOS、鸿蒙手机与 macOS、Windows、Linux 桌面端通过 wss 与加密 P2P 连到你自己的中转服务器与电脑端 herdr-pocket。",
+      title: "Atmamis 怎么连起来：Android、iOS、鸿蒙手机与 macOS、Windows、Linux 桌面端通过 wss 与加密直连通道连到你自己的中转服务器与电脑端守护进程。",
       phone: "手机客户端", phoneItems: ["Android · iOS", "HarmonyOS NEXT"], phone2: "桌面端 & Web H5",
-      relay: "中转 + P2P", relaySub: "你自己的服务器", relayTags: ["配对", "转发", "小羊"],
+      relay: "中转 + 直连", relaySub: "你自己的服务器", relayTags: ["配对", "转发", "小羊"],
       compA: "电脑 A", compB: "电脑 B", agents: "herdr 里的 agent",
       models: "模型 / 语音 / 插件", modelsSub: "按需启用不加负担",
-      caption: "设备主动外连 wss 与加密 P2P 直连通道，电脑免开端口。",
+      caption: "设备主动外连 wss 与加密直连通道，电脑免开端口。",
     },
     features: {
-      title: "核心能力：跨电脑全景、桌面分屏工作台、多窗口 P2P 视窗、多空间浏览器与可选虚拟光标、Git Worktree、助理小羊、实时通话、零依赖插件中心、自托管配对、更新与日志。",
+      title: "核心能力：跨电脑全景、桌面分屏工作台、多窗口直连视窗、多空间浏览器与可选虚拟光标、Git Worktree、助理小羊、实时通话、零依赖插件中心、自托管配对、更新与日志。",
       items: [
         ["grid", "跨电脑全景", "在干活 · 在等你 · 跑完了"],
         ["term", "桌面分屏工作台", "真终端与对话分栏 · 反斜杠面板"],
-        ["laptop", "多窗口 P2P 视窗", "实景桌面直连 · 右上角自由叠窗"],
+        ["laptop", "多窗口直连视窗", "实景桌面直连 · 右上角自由叠窗"],
         ["globe", "多空间浏览器", "空间隔离与多标签 · 可选虚拟光标"],
         ["keys", "意向创建与 Worktree", "先选项目快速开空间 · 独立分支"],
         ["chat", "助理小羊", "说一句去办 · 跑完或卡住主动推送"],
@@ -293,7 +293,7 @@ function hero(lang, theme) {
   const L = lang === "en" ? { name: 160, size: 46, lines: [236, 290, 344], chips: 380 } : { name: 172, size: 50, lines: [256, 322], chips: 364 };
 
   const text = [
-    ink.text("Herdr Pocket", { x: 80, y: L.name, size: 92, fonts: [F.black], fill: t.ink, max: 600 }),
+    ink.text("Atmamis", { x: 80, y: L.name, size: 92, fonts: [F.black], fill: t.ink, max: 600 }),
     ...c.lines.map((line, i) =>
       ink.text(line, {
         x: 80, y: L.lines[i], size: L.size, fonts: f.sub, max: 600,

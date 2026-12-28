@@ -74,7 +74,7 @@ const en: Record<string, string> = {
   "dl.cli.d": "Prebuilt server relay and per-computer daemon archive for custom deployments.",
   "dl.cli.guide": "Self-host commands",
 
-  "video.title": "Herdr Pocket · Product Film",
+  "video.title": "Atmamis · Product Film",
   "video.sub": "45-second architectural walkthrough",
   "video.close": "Close",
 
@@ -115,8 +115,8 @@ export function setLang(l: Lang, persist = true): void {
   }
   document.title =
     l === "zh"
-      ? "Herdr Pocket · 多端统一的 Agent 控制台"
-      : "Herdr Pocket · Every coding agent, one calm command plane";
+      ? "Atmamis · 多端统一的 Agent 控制台"
+      : "Atmamis · Every coding agent, one calm command plane";
   if (persist) {
     try {
       localStorage.setItem("hp-lang", l);

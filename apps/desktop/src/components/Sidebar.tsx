@@ -87,10 +87,10 @@ export function Sidebar<T extends string>({
     <aside className={`sidebar${rail ? " rail" : ""}${mac ? " mac" : ""}`} aria-label="侧栏">
       <div className="sidebar-panel">
         <div className="brand-header">
-          <ProductBrandAvatar className="brand-logo" size={28} radius={7} alt="Herdr Pocket" testId="legacy-sidebar-product-brand-avatar" />
+          <ProductBrandAvatar className="brand-logo" size={28} radius={7} alt="Atmamis" testId="legacy-sidebar-product-brand-avatar" />
           {!rail ? (
             <div className="grow">
-              <div className="brand-title">Herdr Pocket</div>
+              <div className="brand-title">Atmamis</div>
               <div className="faint num">v{appVersion()}</div>
             </div>
           ) : null}

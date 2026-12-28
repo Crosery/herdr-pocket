@@ -1,10 +1,10 @@
 <p align="center">
   <a href="https://crosery.github.io/herdr-pocket/">
-    <img src="docs/readme/logo.png" alt="Herdr Pocket Logo" width="96" height="96" />
+    <img src="docs/readme/logo.png" alt="Atmamis Logo" width="96" height="96" />
   </a>
 </p>
 
-<h1 align="center">Herdr Pocket</h1>
+<h1 align="center">Atmamis</h1>
 
 <p align="center">
   <strong>每台电脑上的 AI 编程 Agent，尽在一处从容掌控。</strong><br />
@@ -33,7 +33,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/readme/preview-dark.webp" />
     <source media="(prefers-color-scheme: light)" srcset="docs/readme/preview-light.webp" />
-    <img alt="Herdr Pocket 桌面分屏工作台与移动端多设备协同实景" src="docs/readme/preview-light.webp" width="100%" />
+    <img alt="Atmamis 桌面分屏工作台与移动端多设备协同实景" src="docs/readme/preview-light.webp" width="100%" />
   </picture>
 </p>
 
@@ -43,12 +43,12 @@
 
 | 分屏工作台与空间文件夹 | 多空间 AI 浏览器 | 按需扩展与插件中心 |
 | :---: | :---: | :---: |
-| ![Herdr Pocket 分屏工作台](apps/site/public/assets/showcase/desktop-light.webp) | ![Herdr Pocket 多空间 AI 浏览器](apps/site/public/assets/showcase/browser-ai-light.webp) | ![Herdr Pocket 按需插件中心](apps/site/public/assets/showcase/plugins-light.webp) |
+| ![Atmamis 分屏工作台](apps/site/public/assets/showcase/desktop-light.webp) | ![Atmamis 多空间 AI 浏览器](apps/site/public/assets/showcase/browser-ai-light.webp) | ![Atmamis 按需插件中心](apps/site/public/assets/showcase/plugins-light.webp) |
 | 对话、原生 `xterm` 终端、Diff、悬浮视窗与拖拽式空间文件夹同框协作。 | 按空间隔离网页与标签，虚拟光标实时可见，一键人工接管。 | 单窗扩展市场统一管理：AI 浏览器、OpenCU 与通知插件出厂默认关闭（`false`）。 |
 
 | 全端协同控制面 | 多空间视窗与接管边界 | 墨线小羊与例行唤醒 |
 | :---: | :---: | :---: |
-| ![Herdr Pocket 全端协同](apps/site/public/assets/showcase/ecosystem-hero.webp) | ![Herdr Pocket AI 浏览器空间总览](apps/site/public/assets/showcase/ai-browser-portal.webp) | ![Herdr Pocket 墨线小羊与按需插件](apps/site/public/assets/showcase/xiaoyang-plugins.webp) |
+| ![Atmamis 全端协同](apps/site/public/assets/showcase/ecosystem-hero.webp) | ![Atmamis AI 浏览器空间总览](apps/site/public/assets/showcase/ai-browser-portal.webp) | ![Atmamis 墨线小羊与按需插件](apps/site/public/assets/showcase/xiaoyang-plugins.webp) |
 | 桌面端、iOS、Android 与鸿蒙同源同步，加密直连与自建中转无缝切换。 | 遇登录与二次验证自动暂停退让，操作控制权始终握在人手里。 | 云端模型 / 本地 Agent 双驱动，支持定时唤醒且零强制捆绑插件。 |
 
 ## 核心能力
@@ -66,6 +66,10 @@
 ## 快速开始
 
 三样东西、两分钟跑通：**你的中转服务器**、**每台电脑的守护进程**、**任意客户端**。
+
+### 品牌升级说明（Herdr Pocket → Atmamis）
+
+**Atmamis** 为原 **Herdr Pocket** 的全新品牌名，老用户可无感原地升级：`atma` 与 `hrp` / `herdr-pocket` 命令长期并存，`~/.config/herdr-pocket` 与 `~/.local/state/herdr-pocket` 配置目录及多端应用包名保持 100% 兼容（详见 [品牌过渡与 CLI 兼容指南](docs/migration/atmamis-cli-compatibility.md)）。
 
 ### 1. 部署自托管中转服务器
 
@@ -201,12 +205,12 @@ pnpm --dir apps/mobile typecheck
 
 Copyright © 2026 Crosery
 
-Herdr Pocket 以 [GNU Affero General Public License v3.0 only](LICENSE)（AGPL-3.0-only）发布：
+Atmamis（原 Herdr Pocket）以 [GNU Affero General Public License v3.0 only](LICENSE)（AGPL-3.0-only）发布：
 
 - 可以自由使用、学习、修改和再分发，包括商用。
 - 分发修改版（安装包、镜像、压缩包），必须以同样的协议附上完整源码。
 - 只把修改过的中转服务或 App 部署出去让别人通过网络使用、不分发程序，也必须向这些用户公开修改后的源码。这一条是 AGPL 比 GPL 更严格的地方。
 - 不能把它或它的一部分并进闭源产品。
-- 本协议不授予 “Herdr Pocket” 名称和 Logo 的商标使用权。发布修改版请换一个名字和包名，不要让人误以为是官方版本。
+- 本协议不授予 “Atmamis” 与 “Herdr Pocket” 名称和 Logo 的商标使用权。发布修改版请换一个名字和包名，不要让人误以为是官方版本。
 
 **Additional permission under AGPL-3.0 section 7.** The website in `apps/site` may be combined with GSAP (distributed under its own “Standard no-charge” license), and the intro video project in `apps/site/video` with Remotion (distributed under the Remotion License), without those libraries falling under the AGPL. They keep their own terms: Remotion, for example, requires a paid company license above a certain team size. Neither library is used by the relay, the computer daemon or the mobile and desktop client apps.

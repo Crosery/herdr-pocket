@@ -255,8 +255,8 @@ export function PairPhonePanel({
       </div>
       <div className="stack grow" style={{ gap: 10, minWidth: 0 }}>
         <ol className="steps-list">
-          <li>在手机上打开 Herdr Pocket（还没装：到项目的 GitHub Releases 下载安装包）</li>
-          <li>点“扫一扫”扫这个二维码；也可以用系统相机扫，会跳到 Pocket</li>
+          <li>在手机上打开 Atmamis（还没装：到项目的 GitHub Releases 下载安装包）</li>
+          <li>点“扫一扫”扫这个二维码；也可以用系统相机扫，会跳到 Atmamis</li>
           <li>连上后，手机会出现在“设备”页</li>
         </ol>
         {pair ? (

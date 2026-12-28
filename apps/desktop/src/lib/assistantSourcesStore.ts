@@ -43,7 +43,7 @@ export const ASSISTANT_SOURCE_META: Readonly<
   >
 > = {
   pocket: {
-    label: "Herdr Pocket 内部消息",
+    label: "Atmamis 内部消息",
     shortLabel: "Pocket",
     placeholder: "内置实时流",
     hint: "全机 Agent 汇报、等你确认、HRP 跨会话消息",

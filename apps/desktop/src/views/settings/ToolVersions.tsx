@@ -682,7 +682,7 @@ export function HostToolCard({
               disabled={Boolean(job?.running) || hostUpgradeActive || fleetRunning || !guardView.supported}
               title={
                 !guardView.supported
-                  ? "旧版后台不支持安全批量更新，请先手动更新「Herdr Pocket 后台」或在本机运行 hrp update"
+                  ? "旧版后台不支持安全批量更新，请先手动更新「Atmamis 后台」或在本机运行 hrp update"
                   : `通过安全批量队列更新 ${outdatedIds.length} 个过期组件`
               }
               onClick={() => void runHostBatchUpdate()}
@@ -759,7 +759,7 @@ export function HostToolCard({
         <div className="tool-guard-strip is-legacy" data-testid={`host-legacy-hint-${host.id}`}>
           <AlertTriangle size={12.5} />
           <span>
-            该电脑后台版本较旧，不支持安全批量更新与回执核验。请先手动点击下方「Herdr Pocket 后台」更新，或在该电脑运行{" "}
+            该电脑后台版本较旧，不支持安全批量更新与回执核验。请先手动点击下方「Atmamis 后台」更新，或在该电脑运行{" "}
             <span className="mono">hrp update</span>。
           </span>
         </div>
@@ -825,7 +825,7 @@ export function HostToolCard({
       ) : (
         <>
           {hostVer ? (
-            <SetRow title="Herdr Pocket 后台">
+            <SetRow title="Atmamis 后台">
               <span className="tool-version">
                 <span className="mono">{hostVer}</span>
                 {renderStatus(

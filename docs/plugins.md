@@ -1,4 +1,4 @@
-# Herdr Pocket 插件规范
+# Atmamis 插件规范
 
 所有插件按「**一个插件一个文件夹**」组织在仓库根目录 `plugins/` 下，遵循同一套模板（`plugins/_template/`）。
 

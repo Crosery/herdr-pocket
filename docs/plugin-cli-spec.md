@@ -1,6 +1,6 @@
-# Herdr Pocket Functional Plugin CLI Specification
+# Atmamis Functional Plugin CLI Specification
 
-This specification defines the unified CLI, tri-mode output, help/overview, capability discovery, dual-side diagnostics, and dynamic Agent Index Skill contract for every functional plugin in Herdr Pocket (`hrp`, compatibility alias `herdr-pocket`).
+This specification defines the unified CLI, tri-mode output, help/overview, capability discovery, dual-side diagnostics, and dynamic Agent Index Skill contract for every functional plugin in Atmamis (`atma` / `hrp`, compatibility alias `herdr-pocket`).
 
 ---
 

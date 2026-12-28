@@ -2000,7 +2000,7 @@ export class Relay {
       sendJson(res, 200, {
         challenge: issued.challenge,
         expiresAt: issued.expiresAt,
-        rp: { id: issued.rpId, name: "Herdr Pocket" },
+        rp: { id: issued.rpId, name: "Atmamis" },
         user: { id: auth.id, name: auth.name, displayName: auth.name },
         pubKeyCredParams: [{ type: "public-key", alg: -7 }],
         authenticatorSelection: {

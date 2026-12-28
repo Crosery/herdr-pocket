@@ -62,7 +62,7 @@ export const ProductBrandAvatar = memo(function ProductBrandAvatar({
   size = 40,
   active = false,
   rounded = "circle",
-  accessibilityLabel = "Herdr Pocket",
+  accessibilityLabel = "Atmamis",
 }: {
   size?: number;
   active?: boolean;

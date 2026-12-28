@@ -25,7 +25,7 @@ import { logger } from "../lib/log";
 export type OnboardStep = "welcome" | "local" | "relay" | "phone" | "voice" | "done";
 const ORDER: OnboardStep[] = ["welcome", "local", "relay", "phone", "voice", "done"];
 const TITLES: Record<OnboardStep, string> = {
-  welcome: "欢迎使用 Herdr Pocket",
+  welcome: "欢迎使用 Atmamis",
   local: "检查这台电脑",
   relay: "连接中转服务器",
   phone: "扫码连接手机",
@@ -319,7 +319,7 @@ export function OnboardingView({
         <div className="wf-card">
           <header className="wf-head" data-tauri-drag-region="deep">
             <ProductBrandAvatar size={18} radius={4} testId="onboarding-product-brand-avatar" />
-            <span className="wf-head-title">欢迎使用 Herdr Pocket</span>
+            <span className="wf-head-title">欢迎使用 Atmamis</span>
             <span className="wf-beta">BETA</span>
             <span className="grow" />
             {canClose ? (

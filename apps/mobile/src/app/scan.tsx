@@ -31,7 +31,7 @@ export default function ScanScreen() {
         <EmptyState
           mood="waiting"
           title="需要用一下相机"
-          body={canAsk ? "只用来扫二维码，不会拍照或录像。" : "请在系统设置中允许 Herdr Pocket 访问相机（只用来扫二维码）。"}
+          body={canAsk ? "只用来扫二维码，不会拍照或录像。" : "请在系统设置中允许 Atmamis 访问相机（只用来扫二维码）。"}
           action={
             <View style={{ gap: space.sm, alignItems: "center" }}>
               <PocketButton onPress={canAsk ? requestPermission : () => void Linking.openSettings()}>
@@ -62,7 +62,7 @@ export default function ScanScreen() {
           const join = invite ? null : parseJoinLink(data);
           const teaInviteUrl = !invite && !join ? parseScannedMobileTeaInviteUrl(data) : null;
           if (!invite && !join && !teaInviteUrl) {
-            setHint("这不是 Herdr Pocket 的二维码哦");
+            setHint("这不是 Atmamis 的二维码哦");
             return;
           }
           if (teaInviteUrl) {

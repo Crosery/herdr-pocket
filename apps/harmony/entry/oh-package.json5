@@ -1,9 +1,9 @@
 {
   "name": "entry",
   "version": "0.3.46-beta.20",
-  "description": "Herdr Pocket HarmonyOS entry module",
+  "description": "Atmamis HarmonyOS entry module",
   "main": "",
-  "author": "Herdr Pocket",
+  "author": "Atmamis",
   "license": "AGPL-3.0-only",
   "dependencies": {}
 }

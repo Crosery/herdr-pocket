@@ -153,7 +153,7 @@ export function renderReleaseNotes({ version, prevTag, subjects, customHighlight
       );
 
   return [
-    `# Herdr Pocket v${version} 发布说明`,
+    `# Atmamis v${version} 发布说明`,
     "",
     `本次 **v${version}** 基于 \`${prevTag || "main"}\` 自动汇总自上一版本以来的提交，覆盖多端功能迭代与稳定性改进。`,
     "",

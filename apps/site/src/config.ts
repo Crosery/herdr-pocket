@@ -4,7 +4,7 @@ const repo = "Crosery/herdr-pocket";
 const raw = `https://raw.githubusercontent.com/${repo}/main`;
 
 export const SITE = {
-  name: "Herdr Pocket",
+  name: "Atmamis",
   repo,
   latestVersion: "0.3.45",
   githubUrl: `https://github.com/${repo}`,

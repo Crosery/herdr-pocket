@@ -28,7 +28,7 @@ function useInstallSteps() {
         steps: [
           "点击 Safari 底部（或顶部）的「分享」图标（方框加向上箭头）。",
           "在弹出菜单中向下滑动，点击「添加到主屏幕」，再点右上角「添加」。",
-          "回到手机桌面点击 Herdr Pocket 粉色图标打开，即可无地址栏全屏运行，并通过通行密钥一键恢复原身份。",
+          "回到手机桌面点击 Atmamis 图标打开，即可无地址栏全屏运行，并通过通行密钥一键恢复原身份。",
         ],
       };
     }
@@ -36,7 +36,7 @@ function useInstallSteps() {
       label: "在手机浏览器里安装为桌面应用",
       steps: [
         "点浏览器右上角（或底部）菜单按钮。",
-        "选择「安装应用」「安装 Herdr Pocket」或「添加到主屏幕」。",
+        "选择「安装应用」「安装 Atmamis」或「添加到主屏幕」。",
         "添加到手机桌面后即可全屏独立运行，打开后点击「通行密钥登录」即可直连原身份。",
       ],
     };
@@ -56,7 +56,7 @@ export function H5InstallAppCard({ compact = false }: { compact?: boolean }) {
     if (canPromptInstall) {
       const outcome = await promptNativePwaInstall();
       if (outcome === "accepted") {
-        toast("已将 Herdr Pocket 添加到桌面");
+        toast("已将 Atmamis 添加到桌面");
         return;
       }
       if (outcome === "dismissed") return;
@@ -67,7 +67,7 @@ export function H5InstallAppCard({ compact = false }: { compact?: boolean }) {
   if (standalone) {
     if (compact) return null;
     return (
-      <SetRow title="手机桌面应用" about="当前正从主屏幕独立全屏窗口运行 Herdr Pocket">
+      <SetRow title="手机桌面应用" about="当前正从主屏幕独立全屏窗口运行 Atmamis">
         <PocketBadge tone="mint">独立桌面应用已启用</PocketBadge>
       </SetRow>
     );
@@ -98,7 +98,7 @@ export function H5InstallAppCard({ compact = false }: { compact?: boolean }) {
       <PocketModal
         open={guideOpen}
         onOpenChange={setGuideOpen}
-        title="把 Herdr Pocket 加到手机桌面"
+        title="把 Atmamis 加到手机桌面"
         subtitle={guide.label}
         width={420}
       >

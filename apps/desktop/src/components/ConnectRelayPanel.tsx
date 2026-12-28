@@ -193,7 +193,7 @@ export function ConnectRelayPanel({
       }
       const parsed = extractScannedPair(raw, typeof window !== "undefined" ? window.location.href : undefined);
       if (!parsed) {
-        setError("识别到的二维码不是 Herdr Pocket 配对码");
+        setError("识别到的二维码不是 Atmamis 配对码");
         return;
       }
       await handleScanned(parsed);

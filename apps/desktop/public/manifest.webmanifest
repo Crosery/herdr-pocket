@@ -1,8 +1,8 @@
 {
   "id": "./",
-  "name": "Herdr Pocket",
-  "short_name": "Pocket",
-  "description": "随时随地查看与控制多台电脑上的 Herdr Agent",
+  "name": "Atmamis",
+  "short_name": "Atmamis",
+  "description": "随时随地查看与控制多台电脑上的智能体与终端",
   "lang": "zh-CN",
   "start_url": "./",
   "scope": "./",

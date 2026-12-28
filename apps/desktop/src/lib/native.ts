@@ -644,11 +644,11 @@ export const native = {
   listCookieDomains: (sourceId: string): Promise<Array<{ domain: string; count: number }>> =>
     inTauri() ? bridge.listCookieDomains(sourceId) : Promise.resolve([]),
   importCookies: (req: bridge.CookieImportRequest): Promise<CookieImportResult> => {
-    if (!inTauri()) return Promise.reject(new Error("导入 Cookie 需要 Herdr Pocket 桌面版"));
+    if (!inTauri()) return Promise.reject(new Error("导入 Cookie 需要 Atmamis 桌面版"));
     return bridge.importCookies(req);
   },
   injectCookiesToLocalCdpSpace: (req: bridge.CdpCookieInjectRequest): Promise<CookieImportResult> => {
-    if (!inTauri()) return Promise.reject(new Error("导入 Cookie 需要 Herdr Pocket 桌面版"));
+    if (!inTauri()) return Promise.reject(new Error("导入 Cookie 需要 Atmamis 桌面版"));
     return bridge.injectCookiesToLocalCdpSpace(req);
   },
   cookieSourceFingerprint: (preferred?: string): Promise<bridge.CookieSourceFingerprint | null> =>
@@ -1631,5 +1631,5 @@ export const native = {
   importCookiesToCef: (req: bridge.CefCookieImportRequest): Promise<CookieImportResult> =>
     inTauri()
       ? bridge.importCookiesToCef(req)
-      : Promise.reject(new Error("导入 Cookie 需要 Herdr Pocket 桌面版")),
+      : Promise.reject(new Error("导入 Cookie 需要 Atmamis 桌面版")),
 };

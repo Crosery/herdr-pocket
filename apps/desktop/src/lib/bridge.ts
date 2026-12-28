@@ -1559,7 +1559,7 @@ export async function saveWorkspaceStateRaw(raw: string): Promise<void> {
 // ---------------------------------------------------------------------------
 
 function rejectOutside(): Promise<never> {
-  return Promise.reject(new Error("这个功能需要 Herdr Pocket 桌面版"));
+  return Promise.reject(new Error("这个功能需要 Atmamis 桌面版"));
 }
 
 /** Subscribes to a Tauri event; returns an unsubscribe that is safe to call at any time. */
