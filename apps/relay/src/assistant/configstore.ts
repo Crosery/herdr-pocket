@@ -14,7 +14,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { isIP } from "node:net";
 import {
   ASSISTANT_CONNECTOR_KINDS,
-  ASSISTANT_ONBOARDING_STATUSES,
+  ASSISTANT_ONBOARDING_STATUSES, MAX_SYNCED_ASSISTANT_CUSTOM_NAME_LEN,
   ASSISTANT_ONBOARDING_STEPS,
   FEATURE_ANNOUNCEMENT_OUTCOMES,
   applyAssistantOnboardingPatch,
@@ -678,7 +678,7 @@ export class ConfigStore {
 
     if (!targets.length && executionMode !== "acp") warnings.push("没有能用的文字模型：小羊只能说自己还没配好。");
     const voice = this.voice(s, warnings);
-    const name = s.name ?? this.base.name ?? "小羊";
+    const name = s.name ?? this.base.name ?? (this.store.firstConversation === "new-install" ? "" : "小羊");
     return {
       targets,
       ...(fallbackTargets.length ? { fallbackTargets } : {}),
@@ -693,8 +693,8 @@ export class ConfigStore {
       ...(this.base.firstByteMs ? { firstByteMs: this.base.firstByteMs } : {}),
       ...(voice.live ? { live: voice.live } : {}),
       view: {
-        rev: s.rev,
-        name,
+        rev: s.rev, name: name || "助理",
+        ...(this.store.firstConversation ? { firstConversation: name || onboardingCompleted ? "established" : "unnamed" } as const : {}),
         providers: [...providers.values()].map((p) => p.view),
         models,
         voice: voice.view,
@@ -827,7 +827,7 @@ export class ConfigStore {
     const next: Saved = structuredClone(s);
     const said: string[] = [];
     if (change.name !== undefined) {
-      const name = text(change.name, 20);
+      const name = text(change.name, MAX_SYNCED_ASSISTANT_CUSTOM_NAME_LEN);
       if (name) next.name = name;
       else delete next.name;
       said.push(`name ${name ?? "(server's)"}`);

@@ -1,13 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  KeyboardAvoidingView,
-  Modal,
-  Platform,
-  Pressable,
-  ScrollView,
-  StyleSheet,
-  TextInput,
-  View,
+  KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, TextInput, View,
 } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -117,6 +110,9 @@ function MobileEngineChoiceIcon({
   );
 }
 
+const FirstPaired = process.env.EXPO_PUBLIC_POCKET_FIRST_CHAT === "1"
+  ? lazy(async () => ({default:(await import("./first/FirstMobileEntry")).PairedFirstMobileEntry})) : null;
+
 export function MobileAssistantOnboardingModal() {
   const hydrated = useSettings((s) => s.hydrated);
   const server = useSettings((s) => s.server);
@@ -145,13 +141,16 @@ export function MobileAssistantOnboardingModal() {
     localDismissed: isLocalAssistantOnboardingDismissed(server),
   });
   if (!manualOpen && !autoOpen) return null;
-  return (
+  const original = () => (
     <MobileAssistantOnboardingModalContent
       server={server}
       mode={manualOpen ? "manual" : "auto"}
       lifecycleLegacyFallback={lifecycleLegacyFallback}
     />
   );
+  if(!FirstPaired || manualOpen) return original();
+  if(!configLoaded) return null;
+  return <Suspense fallback={null}><FirstPaired key={server} original={original}/></Suspense>;
 }
 
 function MobileAssistantOnboardingModalContent({

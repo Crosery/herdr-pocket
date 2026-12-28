@@ -115,6 +115,14 @@ function fill(text: string, slots: Record<string, string>): string {
   return text.replace(/\{\{(\w+)\}\}/g, (all, k: string) => (k in slots ? slots[k]! : all));
 }
 
+/** The name slot describes a person, not an avatar or the transport's neutral role label. */
+function identityPrompt(id: "base" | "persona" | "woken", name: string, cells: Record<string, string> = {}): string {
+  const source = promptText(id);
+  if (name.trim()) return fill(source, { name, ...cells });
+  const greeting = "你还没有名字。不冒充旧识，不追问资料；有事先帮忙。";
+  return greeting + fill(source.replace(/^你叫\{\{name\}\}[，。]/u, ""), { name: "助理", ...cells });
+}
+
 /**
  * 5.1: fixed part, then the occasion, then the snapshot. `confirm`: the person
  * wants to be asked before anything is done (typed chats only; calls never wait).
@@ -122,11 +130,11 @@ function fill(text: string, slots: Record<string, string>): string {
 export function systemPrompt(name: string, occasion: Occasion, board: string, opts: { confirm?: boolean } = {}): string {
   // Decoupled woken channel: standalone prompt without prepending the full base.md manual (keeps woken <= 2,600 B).
   if (occasion === "woken") {
-    const woken = fill(promptText("woken"), { name });
+    const woken = identityPrompt("woken", name);
     return [woken, board].filter((x) => x.trim()).join("\n\n");
   }
   const ask = !!opts.confirm && occasion !== "call" && occasion !== "background_review";
-  const base = fill(promptText("base"), { name, acting: promptText(ask ? "act_ask" : "act_direct") });
+  const base = identityPrompt("base", name, { acting: promptText(ask ? "act_ask" : "act_direct") });
   const occTemplateId: PromptId = occasion === "call" ? "call" : "text";
   const occ =
     EXTENDED_OCCASION_FRAMING[occasion] ??
@@ -142,7 +150,7 @@ export function delegateAsk(name: string, objective: string, context: Array<{ ro
 
 /** 5.3: MOSS-Live `persona.prompt`. */
 export function personaPrompt(name: string): string {
-  return fill(promptText("persona"), { name });
+  return identityPrompt("persona", name);
 }
 
 /** 5.4: MOSS-Live `instructions`; empty slots leave with their titles. */

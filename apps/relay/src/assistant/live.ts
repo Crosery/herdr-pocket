@@ -333,7 +333,7 @@ export class LiveCall {
       action: "session.update",
       session: {
         persona: {
-          name,
+          name: name || "助理",
           // Speech recognition often hears the name as a homophone.
           aliases: [...new Set(["助理", "小助理", ...(name === "小羊" ? ["小杨", "小阳", "小洋"] : [])])],
           prompt: personaPrompt(name),

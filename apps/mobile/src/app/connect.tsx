@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { AppState, Platform, Pressable, ScrollView, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
@@ -18,7 +18,17 @@ import { useSettings } from "../lib/store";
 
 const bare = (url: string) => url.replace(/^https?:\/\//i, "");
 
+const FirstLocal = process.env.EXPO_PUBLIC_POCKET_FIRST_CHAT === "1"
+  ? lazy(async () => ({default:(await import("../components/first/FirstMobileEntry")).LocalFirstMobileEntry})) : null;
+
 export default function ConnectScreen() {
+  if (!FirstLocal) return <ConnectionForm/>;
+  return <Suspense fallback={<PageBackground><View/></PageBackground>}>
+    <FirstLocal original={reopen=><ConnectionForm reopen={reopen}/>}/>
+  </Suspense>;
+}
+
+function ConnectionForm({reopen}:{reopen?:()=>void}) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const lastServer = useSettings((s) => s.lastServer);
@@ -88,6 +98,7 @@ export default function ConnectScreen() {
           // On iOS the demo link at the end stays clear of the home indicator; Android keeps its spacing.
           contentContainerStyle={{ paddingTop: insets.top + space.xxl, paddingHorizontal: space.xl, paddingBottom: space.xxl + (Platform.OS === "ios" ? insets.bottom : 0), gap: space.xl }}
         >
+          {reopen && <PocketButton variant="text" icon="arrow-left" disabled={busy || paired} onPress={reopen}>返回对话</PocketButton>}
           <View style={{ alignItems: "center", gap: space.md }}>
             <Mascot size={104} mood="default" />
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>

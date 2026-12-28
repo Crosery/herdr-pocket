@@ -18,7 +18,7 @@ import { TeaStore } from "./teaStore.ts";
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
 import {
-  sanitizeSyncedUiState,
+  PAIR_CODE_WORDS as WORDS, sanitizeSyncedUiState,
   type Device,
   type DeviceKind,
   type SyncedUiStateV1,
@@ -29,7 +29,6 @@ export function hashToken(token: string): string {
   return createHash("sha256").update(token).digest("hex");
 }
 
-const WORDS = ["MEOW", "BAAA", "MOOO", "WOOF", "PEEP", "HONK", "QUAK", "PURR"];
 /** `created_by` of the first-run setup code. */
 const SETUP = "setup";
 /** Both event queries and the overview are capped at the newest matching rows. */
@@ -105,8 +104,12 @@ export class Store {
   private readonly deviceByIdStmt: ReturnType<DatabaseSync["prepare"]>;
   private insertEventStmt: ReturnType<DatabaseSync["prepare"]> | null = null;
 
-  constructor(path: string) {
+  /** Immutable birth marker: enabling the experiment after an upgrade must not reinterpret old data. */
+  readonly firstConversation: "new-install" | "existing" | undefined;
+
+  constructor(path: string, conversationEnabled = process.env.POCKET_FIRST_CHAT === "1") {
     this.db = new DatabaseSync(path);
+    const eligible = conversationEnabled && !this.db.prepare("SELECT 1 FROM sqlite_schema LIMIT 1").get();
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
@@ -171,6 +174,9 @@ export class Store {
       CREATE INDEX IF NOT EXISTS events_trouble ON events (id, ts, level) WHERE level IN ('warn', 'error');
     `);
     this.ensureDeviceIdentityColumns();
+    const marker = "assistant.first-conversation.new-install";
+    if (eligible) this.putSetting(marker, true);
+    this.firstConversation = this.getSetting(marker) === true ? "new-install" : conversationEnabled ? "existing" : undefined;
     this.pluginSetup = new PluginSetupStore(this.db);
     this.deviceByIdStmt = this.db.prepare("SELECT * FROM devices WHERE id = ?");
   }
