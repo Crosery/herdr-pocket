@@ -183,7 +183,7 @@ export function SettingsView({
             <div className="settings-mobile-hero">
               <XiaoyangOrb mood={link === "online" ? "yay" : "hello"} size={44} />
               <div className="settings-mobile-hero-meta">
-                <div className="settings-mobile-hero-name truncate">{deviceName || "Herdr Pocket"}</div>
+                <div className="settings-mobile-hero-name truncate">{deviceName || "Atmamis"}</div>
                 <div className="faint truncate">{server ? serverLabel(server) : "未连接服务器"}</div>
               </div>
               <PocketBadge tone={linkTone} pulse={link === "connecting"}>

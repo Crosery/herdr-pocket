@@ -427,7 +427,7 @@ export function CookieImportDialog({
         ) : null}
 
         {!supported ? (
-          <div className="muted">导入 Cookie 需要 Herdr Pocket 桌面版。</div>
+          <div className="muted">导入 Cookie 需要 Atmamis 桌面版。</div>
         ) : !source ? (
           sources === null ? (
             <div className="muted">正在查找这台电脑上的浏览器…</div>

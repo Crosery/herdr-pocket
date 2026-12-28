@@ -48,7 +48,7 @@ export function UpdatePrompt() {
       onDismiss={close}
       hero={<Mascot mood="hello" size={72} />}
       title={isBeta ? "有新测试版（Beta）" : "有新版本啦"}
-      body={`Herdr Pocket v${release?.version ?? ""} 已经发布，你现在用的是 v${current}。`}
+      body={`Atmamis v${release?.version ?? ""} 已经发布，你现在用的是 v${current}。`}
       actions={[
         { label: "以后再说", onPress: close, tone: "ghost" },
         {

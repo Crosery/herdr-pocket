@@ -1,6 +1,6 @@
 # Testing and Verification Guide
 
-This document defines Herdr Pocket's layered verification architecture, directory boundaries, anti-tampering and quality guardrails, bug-reproduction ledger convention, unified verification commands, and phased quality roadmap. It applies to both human contributors and AI coding agents.
+This document defines Atmamis's layered verification architecture, directory boundaries, anti-tampering and quality guardrails, bug-reproduction ledger convention, unified verification commands, and phased quality roadmap. It applies to both human contributors and AI coding agents.
 
 All verification gates follow the safety and public-repository rules in [AGENTS.md](../AGENTS.md): tests must remain hermetic, never send text or keys to real agents, introduce zero non-AGPL dependencies, and contain no private domains, internal IPs, local machine paths, or secrets.
 

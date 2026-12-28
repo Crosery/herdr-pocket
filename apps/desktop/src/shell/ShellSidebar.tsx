@@ -1640,7 +1640,7 @@ export const ShellSidebar = memo(function ShellSidebar({
         {collapsed ? null : (
           <div className="v3-brand-name">
             <ProductBrandAvatar size={20} radius={5} testId="sidebar-product-brand-avatar" />
-            <span className="truncate">Herdr Pocket</span>
+            <span className="truncate">Atmamis</span>
           </div>
         )}
         <button className="v3-icon-btn v3-brand-search has-hint" aria-label="跳到 Agent 或标签" title={`跳到 Agent 或标签（${shortcutText("jumpAgent")}）`} onClick={() => setPalette("jump")}>

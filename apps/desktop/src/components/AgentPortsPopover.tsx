@@ -295,7 +295,7 @@ export function AgentPortsPopover({
                             type="button"
                             className="port-act-btn primary"
                             disabled={portOpenUi.openingPort === p.port}
-                            title={isLocalHost ? "在内置浏览器打开预览" : "在远端小窗打开预览（P2P）"}
+                            title={isLocalHost ? "在内置浏览器打开预览" : "在远端小窗打开预览（加密直连）"}
                             onClick={() => handleOpenPreview(p, false)}
                           >
                             {portOpenUi.openingPort === p.port ? (

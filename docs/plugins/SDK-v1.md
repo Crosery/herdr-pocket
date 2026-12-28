@@ -1,6 +1,6 @@
-# Herdr Pocket Assistant Plugin SDK v1
+# Atmamis Assistant Plugin SDK v1
 
-Herdr Pocket Assistant Plugin SDK v1 provides a typed, composable, security-hardened contract for extending the Relay personal assistant with domain tools, creative media generators, and cross-plugin workflows.
+Atmamis Assistant Plugin SDK v1 provides a typed, composable, security-hardened contract for extending the Relay personal assistant with domain tools, creative media generators, and cross-plugin workflows.
 
 ## Quick Start
 

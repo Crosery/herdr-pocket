@@ -63,7 +63,7 @@ export function MobileSidebarDrawer({
           <div className="row" style={{ gap: 10 }}>
             <XiaoyangOrb mood="hello" size={38} />
             <div>
-              <div className="cute-font" style={{ fontSize: 18 }}>Herdr Pocket</div>
+              <div className="cute-font" style={{ fontSize: 18 }}>Atmamis</div>
               <div className="faint" style={{ fontSize: 11.5 }}>按电脑或空间筛选</div>
             </div>
           </div>

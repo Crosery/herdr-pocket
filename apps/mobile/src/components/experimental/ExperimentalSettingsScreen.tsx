@@ -385,7 +385,7 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
         </View>
       </PocketSheet>
 
-      <PocketSheet visible={openSheet === "about"} onDismiss={() => setOpenSheet(null)} title="关于与更新" sub={`Herdr Pocket v${currentVersion()} · 协议 v${PROTOCOL_VERSION}`}>
+      <PocketSheet visible={openSheet === "about"} onDismiss={() => setOpenSheet(null)} title="关于与更新" sub={`Atmamis v${currentVersion()} · 协议 v${PROTOCOL_VERSION}`}>
         <View style={{ gap: 2 }}>
           {updatesSupported ? (
             <>

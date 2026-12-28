@@ -1675,7 +1675,7 @@ function AssistantSubscriptionsPanel({ onCloseDrawer }: { onCloseDrawer: () => v
         </div>
       ) : null}
 
-      <div className="v3-src-section-title">Herdr Pocket 内置订阅</div>
+      <div className="v3-src-section-title">Atmamis 内置订阅</div>
 
       <div className={`v3-src-card is-builtin${sourcesState.pocketInternalEnabled ? "" : " is-off"}`}>
         <div className="v3-src-card-top">

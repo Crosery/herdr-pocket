@@ -4833,7 +4833,7 @@ export function FileViewer({
           <span>内置浏览器</span>
         </PocketButton>
       ) : null}
-      <PocketButton size="sm" variant="ghost" onClick={handleDownloadRemote} title="通过 P2P 或中继下载到本地">
+      <PocketButton size="sm" variant="ghost" onClick={handleDownloadRemote} title="通过加密直连或中继下载到本地">
         <Download size={12} />
         <span>下载</span>
       </PocketButton>

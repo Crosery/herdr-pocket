@@ -4,7 +4,7 @@
   </a>
 </p>
 
-<h1 align="center">Herdr Pocket</h1>
+<h1 align="center">Atmamis</h1>
 
 <p align="center">
   <strong>Every coding agent on every computer, under one quiet command.</strong><br />
@@ -43,12 +43,12 @@
 
 | Split Workbench & Space Folders | Space AI Browser | Opt-In Extensions & Plugins |
 | :---: | :---: | :---: |
-| ![Herdr Pocket Split Workbench](apps/site/public/assets/showcase/desktop-light.webp) | ![Herdr Pocket Space AI Browser](apps/site/public/assets/showcase/browser-ai-light.webp) | ![Herdr Pocket Opt-In Plugins](apps/site/public/assets/showcase/plugins-light.webp) |
+| ![Atmamis Split Workbench](apps/site/public/assets/showcase/desktop-light.webp) | ![Atmamis Space AI Browser](apps/site/public/assets/showcase/browser-ai-light.webp) | ![Atmamis Opt-In Plugins](apps/site/public/assets/showcase/plugins-light.webp) |
 | Structured chat, native `xterm` splits, inline diffs, live PiP & Space Folders. | Isolated web spaces with live virtual cursor overlays and 1-click takeover. | Single-window extension hub — AI Browser, OpenCU & webhooks stay `false` by default. |
 
 | Multi-Device Control Plane | Live Browser Hub & Handoff | Xiaoyang Companion & Routines |
 | :---: | :---: | :---: |
-| ![Herdr Pocket Multi-Device Control Plane](apps/site/public/assets/showcase/ecosystem-hero.webp) | ![Herdr Pocket Browser Spaces Hub](apps/site/public/assets/showcase/ai-browser-portal.webp) | ![Herdr Pocket Xiaoyang Companion](apps/site/public/assets/showcase/xiaoyang-plugins.webp) |
+| ![Atmamis Multi-Device Control Plane](apps/site/public/assets/showcase/ecosystem-hero.webp) | ![Atmamis Browser Spaces Hub](apps/site/public/assets/showcase/ai-browser-portal.webp) | ![Atmamis Xiaoyang Companion](apps/site/public/assets/showcase/xiaoyang-plugins.webp) |
 | Desktop, iOS, Android & HarmonyOS NEXT synced over encrypted direct link & self-hosted relay. | Watch every agent click live, pause automatically for SSO/CAPTCHA, and hand control back. | Cloud or local Harness companion with scheduled wake and zero forced plugins. |
 
 ## Core Capabilities
@@ -66,6 +66,10 @@
 ## Quickstart
 
 Three parts, under two minutes: **your relay**, **each computer**, and **any client**.
+
+### Herdr Pocket → Atmamis
+
+Atmamis is the new brand name of Herdr Pocket. All existing installations upgrade in place with 100% backward compatibility: the `atma` and `hrp` / `herdr-pocket` CLIs coexist, existing `~/.config/herdr-pocket` and `~/.local/state/herdr-pocket` directories are preserved, and app package identifiers stay unchanged (see [CLI Compatibility Guide](docs/migration/atmamis-cli-compatibility.md)).
 
 ### 1. Deploy Your Self-Hosted Relay
 
@@ -201,12 +205,12 @@ See [AGENTS.md](AGENTS.md), [docs/README.md](docs/README.md), [docs/testing-and-
 
 Copyright © 2026 Crosery
 
-Herdr Pocket is released under the [GNU Affero General Public License v3.0 only](LICENSE) (AGPL-3.0-only):
+Atmamis (formerly Herdr Pocket) is released under the [GNU Affero General Public License v3.0 only](LICENSE) (AGPL-3.0-only):
 
 - You may freely use, study, modify and redistribute it, including commercially.
 - If you distribute a modified version (an installer, an image, an archive), you must include the complete source under the same license.
 - Even if you only deploy a modified relay or app for others to use over a network, without distributing the program, you must make the modified source available to those users. This is where the AGPL is stricter than the GPL.
 - You may not fold it, or any part of it, into a closed-source product.
-- This license grants no trademark rights to the “Herdr Pocket” name or logo. If you publish a modified version, give it a different name and package name, so nobody mistakes it for the official one.
+- This license grants no trademark rights to the “Atmamis” or “Herdr Pocket” name or logo. If you publish a modified version, give it a different name and package name, so nobody mistakes it for the official one.
 
 **Additional permission under AGPL-3.0 section 7.** The website in `apps/site` may be combined with GSAP (distributed under its own “Standard no-charge” license), and the intro video project in `apps/site/video` with Remotion (distributed under the Remotion License), without those libraries falling under the AGPL. They keep their own terms: Remotion, for example, requires a paid company license above a certain team size. Neither library is used by the relay, the computer daemon or the mobile and desktop client apps.

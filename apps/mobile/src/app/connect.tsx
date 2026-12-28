@@ -102,7 +102,7 @@ function ConnectionForm({reopen}:{reopen?:()=>void}) {
           <View style={{ alignItems: "center", gap: space.md }}>
             <Mascot size={104} mood="default" />
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-              <Text style={{ fontFamily: fonts.cute, fontSize: 32, lineHeight: 42, color: p.ink }}>Herdr Pocket</Text>
+              <Text style={{ fontFamily: fonts.cute, fontSize: 32, lineHeight: 42, color: p.ink }}>Atmamis</Text>
               <Sparkle size={16} />
             </View>
             <Text style={{ color: p.muted, textAlign: "center", lineHeight: 21 }}>

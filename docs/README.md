@@ -1,4 +1,4 @@
-# Herdr Pocket documentation
+# Atmamis documentation
 
 - [Project guide](../AGENTS.md) — architecture, commands, runtime topology, and safety boundaries.
 - User/developer README: [English](../README.md) · [简体中文](../README.zh-CN.md) — setup, pairing, relay, hostd, and mobile overview.

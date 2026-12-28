@@ -174,7 +174,7 @@ export function H5QrScannerModal({
       const parsed = extractScannedPair(raw, typeof window !== "undefined" ? window.location.href : undefined);
       if (!parsed) {
         if (mountedRef.current) {
-          setNotice("识别到的二维码不是 Herdr Pocket 配对码，请扫描桌面端或命令行显示的配对码。");
+          setNotice("识别到的二维码不是 Atmamis 配对码，请扫描桌面端或命令行显示的配对码。");
         }
         return;
       }

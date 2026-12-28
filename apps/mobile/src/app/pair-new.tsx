@@ -65,7 +65,7 @@ export default function InviteScreen() {
     if (!m.data || !cd) return;
     const mins = Math.max(1, Math.floor(cd.left / 60));
     await Share.share({
-      message: `用 Herdr Pocket 打开这个链接就能连上（${mins} 分钟内有效，只能用一次）：\n${m.data.link}\n打不开时在 App 里输入配对码 ${m.data.code}`,
+      message: `用 Atmamis 打开这个链接就能连上（${mins} 分钟内有效，只能用一次）：\n${m.data.link}\n打不开时在 App 里输入配对码 ${m.data.code}`,
     }).catch(() => undefined);
   }
 
@@ -106,7 +106,7 @@ export default function InviteScreen() {
           </View>
         ) : m.data ? (
           <>
-            <Text style={{ color: p.muted, textAlign: "center", lineHeight: 21 }}>让另一台手机用相机或 Herdr Pocket 扫这个码，它就连上了</Text>
+            <Text style={{ color: p.muted, textAlign: "center", lineHeight: 21 }}>让另一台手机用相机或 Atmamis 扫这个码，它就连上了</Text>
             <View style={{ padding: space.md, backgroundColor: "#FFFFFF", borderRadius: radius.card, borderWidth: 1, borderColor: p.divider, opacity: expired ? 0.3 : 1 }}>
               <QRCode value={m.data.link} size={196} color={p.dark ? "#111827" : p.ink} backgroundColor="#FFFFFF" />
             </View>

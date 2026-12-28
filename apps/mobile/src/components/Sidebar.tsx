@@ -245,7 +245,7 @@ function SidebarContent({ s, d }: { s: ReturnType<typeof useSidebar>; d: Sidebar
         <ScrollView keyboardShouldPersistTaps="handled" contentContainerStyle={{ paddingTop: insets.top + space.md, paddingBottom: insets.bottom + space.lg }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: space.md, paddingHorizontal: space.lg }}>
             <Mascot mood="default" size={44} />
-            <Text style={{ flex: 1, fontFamily: fonts.cute, fontSize: 21, color: p.ink }}>Herdr Pocket</Text>
+            <Text style={{ flex: 1, fontFamily: fonts.cute, fontSize: 21, color: p.ink }}>Atmamis</Text>
             <IconTile icon="back" tone="plain" size={40} onPress={s.hide} a11y="关闭侧栏" />
           </View>
 

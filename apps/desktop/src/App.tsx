@@ -963,7 +963,7 @@ function PocketAppShell() {
         <div className="h5-auth-card">
           <div className="h5-auth-hero">
             <XiaoyangOrb mood="hello" size={64} />
-            <h1 className="cute-font h5-auth-title">Herdr Pocket</h1>
+            <h1 className="cute-font h5-auth-title">Atmamis</h1>
             <div className="row wrap" style={{ justifyContent: "center", gap: 6 }}>
               <PocketBadge tone="pink">{recognized.name}</PocketBadge>
               <span className="h5-auth-subtitle">扫码连接 · 通行密钥确认唯一身份</span>

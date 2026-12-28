@@ -63,7 +63,7 @@
 每次发版打 tag 时，**必须**随版本提交一份详细的中文更新公告并用它生成附注标签（annotated tag），确保 GitHub Release 页面和客户端应用内更新弹窗都能展示完整说明：
 
 1. 编写详细公告文件 `docs/releases/vX.Y.Z.md`，建议包含：
-   - `# Herdr Pocket vX.Y.Z 更新公告`
+   - `# Atmamis vX.Y.Z 更新公告`
    - `## 更新亮点`
    - `## 新增功能`
    - `## 交互与体验优化`

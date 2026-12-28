@@ -256,7 +256,7 @@ export function PhoneSettingsWeb({ onBack, onPairPhone, onConnectRelay, onDevice
             ) : null}
             {panel === "about" ? (
               <>
-                <div className="between"><strong>Herdr Pocket</strong><span>{values.about}</span></div>
+                <div className="between"><strong>Atmamis</strong><span>{values.about}</span></div>
                 <span>协议 v{PROTOCOL_VERSION}</span>
                 {!isH5Web() ? <MoreAction title={DETAILS.updates} open={() => setDetail("updates")} /> : null}
               </>

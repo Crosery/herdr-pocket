@@ -448,7 +448,7 @@ export function UiFontSettingsSection() {
         }}
       />
       <div className="sf-ui-preview" style={{ fontFamily: previewFamily }}>
-        Herdr Pocket · 空间、对话与面板全局字体预览 0123 ABC
+        Atmamis · 空间、对话与面板全局字体预览 0123 ABC
       </div>
     </>
   );

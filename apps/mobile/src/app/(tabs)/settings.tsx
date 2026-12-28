@@ -368,7 +368,7 @@ function ClassicSettingsScreen() {
         <View style={{ alignItems: "center", gap: 6, paddingTop: space.xxl }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: space.md }}>
             <View style={{ width: 36, height: 1, backgroundColor: p.divider }} />
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.muted }}>Herdr Pocket</Text>
+            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.muted }}>Atmamis</Text>
             <View style={{ width: 36, height: 1, backgroundColor: p.divider }} />
           </View>
           <Text style={{ color: p.faint, fontSize: 12, fontFamily: fonts.mono }}>
@@ -760,7 +760,7 @@ function AlertsCard({ demo }: { demo: boolean }) {
       {alertsSupported && alertsOn && !alerts.notificationsAllowed ? (
         <>
           <Divider />
-          <Row icon="bell-off-outline" tone="error" title="通知被关掉了" sub="去系统设置里允许 Herdr Pocket 发通知" onPress={() => PocketNative?.openNotificationSettings()} />
+          <Row icon="bell-off-outline" tone="error" title="通知被关掉了" sub="去系统设置里允许 Atmamis 发通知" onPress={() => PocketNative?.openNotificationSettings()} />
         </>
       ) : null}
       {alertsSupported && alertsOn && !alerts.batteryUnrestricted ? (
@@ -863,7 +863,7 @@ function UpdateRow({ demo }: { demo: boolean }) {
         : phase === "downloading"
           ? `正在下载 v${release?.version ?? ""}，${Math.round(progress * 100)}%`
           : phase === "permission"
-            ? "先在系统设置里允许 Herdr Pocket 安装应用，回来就会接着装"
+            ? "先在系统设置里允许 Atmamis 安装应用，回来就会接着装"
             : phase === "conflict"
               ? (note ?? "安装包存在版本或签名冲突，请卸载旧版后从发布页安装")
               : phase === "ready"

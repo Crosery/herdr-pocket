@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "Herdr Pocket",
+        "title": "Atmamis",
         "width": 1180,
         "height": 780,
         "minWidth": 420,
@@ -55,7 +55,7 @@
     "homepage": "https://github.com/Crosery/herdr-pocket",
     "category": "DeveloperTool",
     "copyright": "Copyright (c) 2026 Crosery. Licensed under AGPL-3.0-only.",
-    "shortDescription": "Herdr Pocket - multi-computer coding agent viewer and voice controller",
+    "shortDescription": "Atmamis - multi-computer coding agent viewer and voice controller",
     "longDescription": "View and control Claude Code, Codex, Gemini CLI and other coding agents running in herdr across all your computers, with live terminal/chat streams and the Xiaoyang realtime voice assistant.",
     "icon": [
       "icons/32x32.png",

@@ -510,7 +510,7 @@ export function NotificationsPane({ onOpenQuotas }: { onOpenQuotas?: () => void 
     setTesting(true);
     try {
       const res = await notifyWithSelectedSound(
-        "Herdr Pocket",
+        "Atmamis",
         `系统提醒测试（${platformName}）· 已按当前所选提示音播放`,
         {
           subtitle: "系统通知与提示音正常",
@@ -1333,7 +1333,7 @@ export function AboutPane({ onReopenGuide }: { onReopenGuide?: () => void } = {}
       <SetRow
         title={
           <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-            <span>Herdr Pocket v{currentVer}</span>
+            <span>Atmamis v{currentVer}</span>
             <PocketBadge tone={versionBadge.tone}>{versionBadge.label}</PocketBadge>
           </span>
         }

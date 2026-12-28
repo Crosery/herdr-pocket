@@ -2,15 +2,15 @@
   "string": [
     {
       "name": "module_desc",
-      "value": "Herdr Pocket HarmonyOS NEXT 客户端"
+      "value": "Atmamis HarmonyOS NEXT 客户端"
     },
     {
       "name": "EntryAbility_desc",
-      "value": "Herdr Pocket"
+      "value": "Atmamis"
     },
     {
       "name": "EntryAbility_label",
-      "value": "Herdr Pocket"
+      "value": "Atmamis"
     },
     {
       "name": "mic_reason",
