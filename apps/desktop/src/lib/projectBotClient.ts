@@ -5,6 +5,7 @@
 import {
   ADVISOR_READ_ONLY_BADGE_LABEL,
   ADVISOR_TABLE_COLUMNS,
+  BOT_ALLOWED_TOOLS, BOT_EXECUTION_KEYS, botModelToChat, type BotExecutionFields,
   PROJECT_BOT_API_PREFIX,
   PROJECT_BOT_DEFAULT_COLORS,
   PROJECT_BOT_OVERVIEW_PATH,
@@ -35,7 +36,7 @@ import { createStore, settingsStore } from "./store";
 const PROJECT_BOT_API_TIMEOUT_MS = 12_000;
 export const PROJECT_BOT_ENTER_EVENT = "pocket:enter-project-bot";
 
-export interface ProjectBotExtendedFields {
+export interface ProjectBotExtendedFields extends BotExecutionFields {
   deviceId?: string;
   spaceId?: string;
   spaceName?: string;
@@ -100,6 +101,34 @@ export const projectBotStore = createStore<ProjectBotClientState>({
 });
 
 const inFlightItemHydrations = new Map<string, Promise<ProjectItemRecord | null>>();
+let overviewRead = 0;
+let projectSession = 0;
+const projectRevisions = new Map<string, number>();
+const projectScope = (id: string) => projectSession + ":" + (projectRevisions.get(id) ?? 0);
+
+/** Pin the current identity, not just its reusable project id, across asynchronous reads. */
+export function captureProjectIdentity(id: string) {
+  const scope = projectScope(id);
+  return () => scope === projectScope(id);
+}
+
+function retiredProjectIds(before: ProjectBotOverviewSnapshot | null, after: ProjectBotOverviewSnapshot | null) {
+  if (!before || !after) return [];
+  const current = new Map(after.projects.map(({ bot }) => [bot.projectId, bot.createdAt]));
+  return before.projects.filter(({ bot }) => current.get(bot.projectId) !== bot.createdAt).map(({ bot }) => bot.projectId);
+}
+
+/** Retire cached work across every entry point, including changes reported by a different viewer. */
+export function observeRemovedBots(retire: (id: string) => void) {
+  let previous = projectBotStore.get().overview;
+  return projectBotStore.subscribe(() => {
+    const current = projectBotStore.get().overview;
+    if (previous === current) return;
+    const old = previous;
+    previous = current;
+    for (const id of retiredProjectIds(old, current)) retire(id);
+  });
+}
 
 export { parseProjectProxyMarker };
 
@@ -135,10 +164,23 @@ export function normalizeAdvisorTable(raw: unknown): AdvisorRecommendationTable 
   };
 }
 
+function executionFields(raw: BotExecutionFields): BotExecutionFields {
+  if (!BOT_EXECUTION_KEYS.some(key => raw[key] !== undefined)) return {};
+  const { dailyTurnLimit, allowedTools } = raw;
+  let model;
+  try { model = botModelToChat(raw); }
+  catch { return { enabled: false }; }
+  return {
+    ...model, ...(typeof dailyTurnLimit === "number" && Number.isSafeInteger(dailyTurnLimit) && dailyTurnLimit >= 0 && { dailyTurnLimit }),
+    ...(Array.isArray(allowedTools) && { allowedTools: allowedTools.filter(t => BOT_ALLOWED_TOOLS.includes(t)) }),
+  };
+}
+
 export function normalizeProjectBotRecord(raw: unknown): ExtendedProjectBotRecord | null {
   const rec = asRecord(raw);
   if (!rec || typeof rec.projectId !== "string" || !rec.projectId.trim()) return null;
   return {
+    ...executionFields(rec),
     projectId: rec.projectId.trim(),
     name: typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : rec.projectId.trim(),
     repoPath: typeof rec.repoPath === "string" ? rec.repoPath : "",
@@ -272,6 +314,9 @@ export function closeProjectBotDrawer(): void {
 }
 
 export function resetProjectBotSession(): void {
+  ++overviewRead;
+  ++projectSession;
+  projectRevisions.clear();
   inFlightItemHydrations.clear();
   projectBotStore.set({
     overview: null,
@@ -292,12 +337,18 @@ export function requestEnterProjectWorkspace(bot: ProjectBotRecord): void {
 export async function loadProjectBotOverview(): Promise<ProjectBotOverviewSnapshot | null> {
   const server = settingsStore.get().server;
   if (!server || isMockServer(server)) return projectBotStore.get().overview;
+  const read = ++overviewRead;
+  const current = () => read === overviewRead && server === settingsStore.get().server;
   projectBotStore.set((prev) => ({ ...prev, loading: true, error: null }));
   try {
     const raw = await projectBotApi<unknown>(PROJECT_BOT_OVERVIEW_PATH, { method: "GET" });
+    if (!current()) return null;
     const overview = normalizeOverviewSnapshot(raw);
+    const removed = retiredProjectIds(projectBotStore.get().overview, overview);
+    for (const id of removed) projectRevisions.set(id, (projectRevisions.get(id) ?? 0) + 1);
     projectBotStore.set((prev) => {
       const nextItemsByProject = { ...prev.itemsByProject };
+      for (const id of removed) delete nextItemsByProject[id];
       for (const entry of overview?.projects ?? []) {
         if (entry.latestNeedsYouItem) {
           const cur = Array.isArray(nextItemsByProject[entry.bot.projectId]) ? nextItemsByProject[entry.bot.projectId]! : [];
@@ -311,7 +362,7 @@ export async function loadProjectBotOverview(): Promise<ProjectBotOverviewSnapsh
     });
     return overview;
   } catch (err) {
-    projectBotStore.set((prev) => ({ ...prev, loading: false, error: (err as Error).message || "加载项目总览失败" }));
+    if (current()) projectBotStore.set((prev) => ({ ...prev, loading: false, error: (err as Error).message || "加载项目总览失败" }));
     return null;
   }
 }
@@ -320,7 +371,8 @@ export async function loadProjectBotOverview(): Promise<ProjectBotOverviewSnapsh
 export async function fetchProjectItem(projectId: string, itemId: string): Promise<ProjectItemRecord | null> {
   const server = settingsStore.get().server;
   if (!server || isMockServer(server)) return null;
-  const cacheKey = `${projectId}:${itemId}`;
+  const scope = projectScope(projectId);
+  const cacheKey = `${scope}:${projectId}:${itemId}`;
   const pending = inFlightItemHydrations.get(cacheKey);
   if (pending) return pending;
   const task = (async () => {
@@ -329,6 +381,7 @@ export async function fetchProjectItem(projectId: string, itemId: string): Promi
         `${PROJECT_BOT_API_PREFIX}/${encodeURIComponent(projectId)}/items/${encodeURIComponent(itemId)}`,
         { method: "GET" },
       );
+      if (scope !== projectScope(projectId)) return null;
       const item = normalizeProjectItemRecord(raw?.item);
       upsertItemInState(item);
       return item;
@@ -357,6 +410,7 @@ export async function createProjectBot(input: {
     const rawSlug = (input.projectId?.trim() || input.name.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || `bot-${now}`);
     const projectId = existing.some((p) => p.bot.projectId === rawSlug) ? `${rawSlug}-${now.toString(36).slice(-4)}` : rawSlug;
     const bot: ExtendedProjectBotRecord = {
+      ...executionFields(input),
       projectId,
       name: input.name.trim() || projectId,
       repoPath: input.repoPath.trim(),
@@ -435,10 +489,15 @@ export async function updateProjectBot(
       ...(patch.spaceName !== undefined ? { spaceName: patch.spaceName.trim() || undefined } : {}),
       ...(patch.roleKind !== undefined ? { roleKind: normalizeBotRoleKind(patch.roleKind) } : {}),
       ...(patch.specialty !== undefined ? { specialty: patch.specialty.trim() || undefined } : {}),
+      ...(patch.skills !== undefined ? { skills: [...patch.skills] } : {}),
       ...(patch.boundAgentKey !== undefined ? { boundAgentKey: patch.boundAgentKey.trim() || undefined } : {}),
       ...(patch.avatarId !== undefined && isOfficialBotAvatarId(patch.avatarId) ? { avatarId: patch.avatarId.trim() } : {}),
       updatedAt: now,
     };
+    if (BOT_EXECUTION_KEYS.some(key => patch[key] !== undefined)) {
+      for (const key of BOT_EXECUTION_KEYS) delete nextBot[key];
+      Object.assign(nextBot, executionFields({ ...existingEntry.bot, ...patch }));
+    }
     const nextActiveId = patch.setActive ? projectId : projectBotStore.get().overview?.activeProjectId ?? null;
     projectBotStore.set((prev) => {
       if (!prev.overview) return prev;
@@ -467,10 +526,19 @@ export async function updateProjectBot(
 }
 
 export async function deleteProjectBot(projectId: string): Promise<void> {
+  const scope = projectScope(projectId);
   const server = settingsStore.get().server;
   if (!server || !isMockServer(server)) {
     await projectBotApi<{ ok: boolean }>(`${PROJECT_BOT_API_PREFIX}/${encodeURIComponent(projectId)}`, { method: "DELETE" });
   }
+  if (scope !== projectScope(projectId) || server !== settingsStore.get().server) return;
+  detachProjectBot(projectId);
+  await loadProjectBotOverview();
+}
+
+export function detachProjectBot(projectId: string) {
+  ++overviewRead;
+  projectRevisions.set(projectId, (projectRevisions.get(projectId) ?? 0) + 1);
   projectBotStore.set((prev) => {
     const nextMap = { ...prev.itemsByProject };
     delete nextMap[projectId];
@@ -485,20 +553,21 @@ export async function deleteProjectBot(projectId: string): Promise<void> {
       : prev.overview;
     return {
       ...prev,
-      overview: nextOverview,
+      overview: nextOverview, loading: false,
       itemsByProject: nextMap,
       drawerProjectId: prev.drawerProjectId === projectId ? null : prev.drawerProjectId,
     };
   });
-  await loadProjectBotOverview();
 }
 
 export async function listProjectItems(projectId: string, status?: ProjectItemStatus): Promise<ProjectItemRecord[]> {
+  const scope = projectScope(projectId);
   const qs = status ? `?status=${encodeURIComponent(status)}` : "";
   const res = await projectBotApi<{ projectId?: string; items?: unknown[] }>(
     `${PROJECT_BOT_API_PREFIX}/${encodeURIComponent(projectId)}/items${qs}`,
     { method: "GET" },
   );
+  if (scope !== projectScope(projectId)) return [];
   const items = Array.isArray(res?.items) ? res.items.map(normalizeProjectItemRecord).filter((x): x is ProjectItemRecord => x !== null) : [];
   projectBotStore.set((prev) => ({ ...prev, itemsByProject: { ...prev.itemsByProject, [projectId]: items } }));
   return items;
@@ -541,7 +610,7 @@ export async function handSessionToProjectBot(
     { method: "POST", body: input },
   );
   const item = normalizeProjectItemRecord(res?.item);
-  if (!item) throw new Error("移交项目经理返回数据异常");
+  if (!item) throw new Error("移交协作助理返回数据异常");
   upsertItemInState(item);
   await loadProjectBotOverview();
   return {

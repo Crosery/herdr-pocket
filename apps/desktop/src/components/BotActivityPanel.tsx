@@ -2,23 +2,28 @@
  * Multi-bot activity & collaboration panel (`BotActivityPanel`) + calm Assistant header shortcut.
  * - Top-pinned `需要你` decision cards & blocked live sessions.
  * - Bound Space & active sessions with 1-tap jump into Work mode (toasts cleanly if no live agent is running).
- * - Multi-bot collaboration rooms tab delegated to `BotRoomPanel`.
+ * - Multi-bot rooms never include private topics.
  * - Inline Bot Settings gear button without leaving the panel.
  */
 import { memo, useEffect, useMemo, useState } from "react";
-import { AlertCircle, ArrowUpRight, FolderGit2, Plus, RefreshCw, Settings, Terminal, Users } from "lucide-react";
-import { PROJECT_BOT_DEFAULT_COLORS, type Agent, type BotRoleKind } from "@herdr-pocket/protocol";
+import { AlertCircle, ArrowUpRight, FolderGit2, MessagesSquare, Plus, RefreshCw, Settings, SlidersHorizontal, Terminal, Users } from "lucide-react";
+import { BOT_OWNER_OPERATIONS, PROJECT_BOT_DEFAULT_COLORS, type Agent, type BotRoleKind } from "@herdr-pocket/protocol";
 import { canUseChatUi } from "../shell/agentInfo";
 import {
   BOT_ROLE_KIND_LABELS, CUSTOM_SPACE_BINDING_VALUE, NEEDS_YOU_DEFAULT_ACTIONS, NEEDS_YOU_SOURCE_LABELS,
   botCollaborationStore, buildBotBindingPatch, buildSpaceBindingChoices, closeBotActivityPanel, loadBotRooms, loadNeedsYouSnapshot,
   matchBotSpaceBindingChoice, matchLiveAgentsForBot, openBotActivityPanel, setBotActivityPanelTab, type NeedsYouItem,
 } from "../lib/botCollaborationClient";
-import { listProjectItems, loadProjectBotOverview, openProjectBotDrawer, projectBotStore, updateProjectBot, type ExtendedProjectBotRecord } from "../lib/projectBotClient";
+import { listProjectItems, loadProjectBotOverview, observeRemovedBots, openProjectBotDrawer, projectBotStore, updateProjectBot, type ExtendedProjectBotRecord } from "../lib/projectBotClient";
+import { assistantStore } from "../lib/assistant";
 import { agentSpace, liveStore } from "../lib/store";
 import { openAgentTab, setSelectedSpace, setWorkbenchMode } from "../shell/shellStore";
 import { AssistantProjectProxyCard } from "./AssistantProjectProxyCard";
-import { BotRoomPanel } from "./BotRoomPanel";
+import { retireBotTopics } from "./collabBotClient";
+import { CollabBotConfigPanel } from "./CollabBotConfigPanel";
+import { CollabBotRoster } from "./CollabBotRoster";
+import { openBotDirectSideSurface } from "../lib/botLifecycle";
+import { CollabGroupStage, isGroup } from "./CollabGroupStage";
 import { PocketBadge, PocketButton, PocketInput, PocketModal, PocketSelect, PocketSwitch, PocketTextarea, fs, useToast, type SelectOption } from "./PocketUI";
 import "../styles/bot-collaboration.css";
 
@@ -69,12 +74,31 @@ export const AssistantTeamHeaderButton = memo(function AssistantTeamHeaderButton
 });
 
 export const BotActivityPanel = memo(function BotActivityPanel() {
+  useEffect(() => observeRemovedBots(retireBotTopics), []);
+  const receipt = assistantStore.use(s => {
+    const last = s.items.at(-1);
+    return last?.role === "assistant" && last.traceSteps?.some(step =>
+      step.status === "done" && step.kind === "project" && BOT_OWNER_OPERATIONS.some(id => step.id === id)) ? last.id : undefined;
+  });
+  useEffect(() => {
+    if (!receipt) return;
+    void loadProjectBotOverview();
+    void loadBotRooms({ includeDirect: true }).catch(() => {});
+    void loadNeedsYouSnapshot().catch(() => {});
+  }, [receipt]);
   const toast = useToast();
   const open = botCollaborationStore.use((s) => s.panelOpen);
   const tab = botCollaborationStore.use((s) => s.panelTab);
   const panelBotId = botCollaborationStore.use((s) => s.panelBotId);
   const needsYou = botCollaborationStore.use((s) => s.needsYou);
-  const roomsCount = botCollaborationStore.use((s) => s.rooms.length);
+  const roomsCount = botCollaborationStore.use(s => s.rooms.filter(isGroup).length);
+  const [panel, setPanel] = useState<"new" | { id: string }>();
+  const enter = (id: string) => {
+    setPanel(undefined);
+    closeBotActivityPanel();
+    setWorkbenchMode("assistant");
+    openBotDirectSideSurface(id, "chat");
+  };
 
   const overview = projectBotStore.use((s) => s.overview);
   const itemsByProject = projectBotStore.use((s) => s.itemsByProject);
@@ -199,20 +223,25 @@ export const BotActivityPanel = memo(function BotActivityPanel() {
   return (
     <PocketModal
       open={open}
+      className="cb-activity"
       onOpenChange={(next) => { if (!next) closeBotActivityPanel(); }}
       title="协作助理与多助理房间"
-      subtitle="集中查看需要你确认的事项、一键直达绑定空间会话，或拉起多助理协作讨论。"
+      subtitle="查看待确认事项、进入绑定空间，或邀请多位助理一起讨论。"
       width={720}
     >
       <div className="bot-activity-root" data-testid="bot-activity-panel">
+        {panel === "new" && <CollabBotRoster create enter={enter} close={() => setPanel(undefined)} />}
+        {panel && panel !== "new" && panel.id === focusedBot?.projectId && <CollabBotConfigPanel key={focusedBot.projectId}
+          botId={focusedBot.projectId} onClose={() => setPanel(undefined)} onRemoved={() => setSettingsOpen(false)} />}
         <div className="bot-activity-tabs">
           <div className="v3-mode-switch" role="tablist" aria-label="协作视图切换">
             <button type="button" role="tab" aria-selected={tab === "overview"} data-testid="bot-panel-tab-overview" className={`v3-mode-btn v3-pane-mode-text${tab === "overview" ? " on" : ""}`} onClick={() => setBotActivityPanelTab("overview")}><span>助理动态</span></button>
             <button type="button" role="tab" aria-selected={tab === "rooms"} data-testid="bot-panel-tab-rooms" className={`v3-mode-btn v3-pane-mode-text${tab === "rooms" ? " on" : ""}`} onClick={() => setBotActivityPanelTab("rooms")}><span>协作房间 ({roomsCount})</span></button>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-            <PocketButton size="sm" variant="soft" data-testid="bot-panel-manage-btn" onClick={() => { closeBotActivityPanel(); openProjectBotDrawer(focusedBot?.projectId ?? null); }}>
-              <Plus size={12} /><span>新建 / 管理助理</span>
+            <PocketButton variant="ghost" className="cb-action" onClick={() => setPanel("new")}><Plus size={16} />独立助理</PocketButton>
+            <PocketButton size="sm" variant="soft" data-testid="bot-panel-manage-btn" aria-label="新建 / 管理助理" onClick={() => { closeBotActivityPanel(); openProjectBotDrawer(focusedBot?.projectId ?? null); }}>
+              <Plus size={12} /><span><span className="cb-manage-prefix">新建 / </span>管理助理</span>
             </PocketButton>
             <PocketButton size="sm" variant="ghost" aria-label="刷新协作状态" onClick={() => { void loadProjectBotOverview(); void loadNeedsYouSnapshot(); void loadBotRooms(); }}>
               <RefreshCw size={12.5} />
@@ -234,6 +263,14 @@ export const BotActivityPanel = memo(function BotActivityPanel() {
                     </PocketButton>
                   );
                 })}
+                {focusedBot && <>
+                  <PocketButton variant="soft" className="cb-action" onClick={() => enter(focusedBot.projectId)}>
+                    <MessagesSquare size={16} />直聊
+                  </PocketButton>
+                  <PocketButton variant="ghost" className="cb-action" onClick={() => setPanel({ id: focusedBot.projectId })}>
+                    <SlidersHorizontal size={16} />能力档案
+                  </PocketButton>
+                </>}
                 {focusedBot ? (
                   <PocketButton size="sm" variant={settingsOpen ? "primary" : "ghost"} data-testid="bot-panel-inline-settings-btn" aria-label="编辑当前助理设置" onClick={() => setSettingsOpen((v) => !v)}>
                     <Settings size={12.5} /><span>设置</span>
@@ -336,7 +373,7 @@ export const BotActivityPanel = memo(function BotActivityPanel() {
             ) : null}
           </>
         ) : (
-          <BotRoomPanel bots={bots} />
+          <CollabGroupStage bots={bots} />
         )}
       </div>
     </PocketModal>

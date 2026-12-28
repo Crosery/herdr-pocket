@@ -28,6 +28,7 @@ import { listProjectItems, projectBotStore, updateProjectBot, type ExtendedProje
 import { agentSpace, liveStore } from "../lib/store";
 import { canUseChatUi } from "../shell/agentInfo";
 import { openAgentTab, setSelectedSpace, setWorkbenchMode } from "../shell/shellStore";
+import { GroupReplyPulse, isGroup } from "./CollabGroupStage";
 import { AssistantProjectProxyCard } from "./AssistantProjectProxyCard";
 import { BotChatBusyIndicator, BotChatComposer, BotChatLiveReplyRow, BotChatMessageRow, botChatMessageReactKey } from "./BotChatSurface";
 import {
@@ -78,9 +79,9 @@ export const BotSidePanel = memo(function BotSidePanel({
     () => (activeBot ? overview?.projects.find((p) => p.bot.projectId === activeBot.projectId) ?? null : null),
     [overview, activeBot],
   );
-  const groupRooms = useMemo(() => rooms.filter((r) => r.kind !== "direct"), [rooms]);
+  const groupRooms = useMemo(() => rooms.filter(isGroup), [rooms]);
   const directRoom = useMemo(
-    () => (activeBot ? rooms.find((r) => r.kind === "direct" && r.directBotId === activeBot.projectId) ?? null : null),
+    () => (activeBot ? rooms.find((r) => r.kind === "direct" && r.directBotId === activeBot.projectId && !r.topicName) ?? null : null),
     [rooms, activeBot],
   );
   const activeGroupRoom = useMemo(
@@ -161,6 +162,12 @@ export const BotSidePanel = memo(function BotSidePanel({
 
   useEffect(() => {
     if (mode !== "bot" || !activeBot) return;
+    // A mounted main stage consumes chat navigation during layout. Do not start a
+    // duplicate room write from a rail that has already returned to the roster.
+    const destination = botSideSurfaceStore.get();
+    if (destination.tab !== "bot" || destination.botId !== activeBot.projectId) return;
+    void listProjectItems(activeBot.projectId).catch(() => {});
+    if (destination.botSubTab !== "chat") return;
     let cancelled = false;
     void openDirectBotRoom(activeBot.projectId)
       .then((room) => {
@@ -174,9 +181,8 @@ export const BotSidePanel = memo(function BotSidePanel({
         const msg = err instanceof Error && err.message ? err.message : "打开直聊失败，请稍后重试";
         setDirectError(msg);
       });
-    void listProjectItems(activeBot.projectId).catch(() => {});
     return () => { cancelled = true; };
-  }, [mode, activeBot?.projectId]);
+  }, [mode, activeBot?.projectId, botSubTab]);
 
   useEffect(() => {
     if (mode !== "room" || !activeGroupRoom?.roomId) return;
@@ -693,18 +699,7 @@ export const BotSidePanel = memo(function BotSidePanel({
                   />
                 );
               })}
-              {currentLiveReplies.map((live) => (
-                <BotChatLiveReplyRow
-                  key={`live:${live.roomId}:${live.runId}`}
-                  reply={live}
-                  bots={bots}
-                  conversationKind="group"
-                  onStop={() => void handleStop()}
-                />
-              ))}
-              {activeGroupRoom.busy && !currentRoomStopped && currentLiveReplies.length === 0 ? (
-                <BotChatBusyIndicator label="协作助理正在处理回复…" onStop={() => void handleStop()} />
-              ) : null}
+              <GroupReplyPulse room={activeGroupRoom} bots={bots} live={currentLiveReplies} />
             </div>
             {unseenBelow > 0 ? (
               <button type="button" className="bot-side-jump-latest" data-testid="bot-side-jump-latest-btn" onClick={jumpToLatest}>

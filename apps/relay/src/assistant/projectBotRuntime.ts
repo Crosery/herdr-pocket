@@ -11,11 +11,14 @@ import {
   validateProjectAlignmentSpec,
   type AdvisorRecommendationTable, type AdvisorRiskTier, type AdvisorTriggerKind,
   type ProjectAlignmentSpec, type ProjectAlignmentValidationResult, type ProjectBotOverviewSnapshot,
-  type ProjectBotRecord, type ProjectHandoverMessage, type ProjectItemCardKind,
+  type ProjectHandoverMessage, type ProjectItemCardKind,
   type ProjectItemRecord, type ProjectItemReply, type ProjectItemStatus,
 } from "@herdr-pocket/protocol";
 import type { Store } from "../store.ts";
 import { MAX_AUTO_PREMISE_ATTACKS, consultAdvisorEngine, evaluateAdvisorTriggerPolicy } from "./advisorEngine.ts";
+import type { ProjectBotRecord, CollabBotProfilePatch } from "@herdr-pocket/protocol";
+import { collabBotModel } from "./collabBotModelResolver.ts";
+import { CollabBotRoutines } from "./collabBotRoutines.ts";
 import { BotCollaborationRuntime } from "./botCollaborationRuntime.ts";
 import type { CollaborationServices } from "./botCollaborationBridge.ts";
 import type { BotExecution } from "./botCollaborationStore.ts";
@@ -99,30 +102,57 @@ export class ProjectBotRuntime {
   readonly collaboration: BotCollaborationRuntime;
   private readonly now: () => number;
   private readonly getAdvisorLlm?: () => Llm | undefined;
+  readonly routines: CollabBotRoutines;
+  private readonly services: CollaborationServices;
   private overviewLlmCalls = 0;
 
   constructor(opts: ProjectBotRuntimeOptions) {
     this.now = opts.now ?? (() => Date.now());
     this.store = opts.store instanceof ProjectBotStore ? opts.store : new ProjectBotStore(opts.store, { now: this.now });
     this.getAdvisorLlm = opts.getAdvisorLlm;
-    this.collaboration = new BotCollaborationRuntime(this.store, opts.collaboration ?? {}, this.now);
+    this.services = opts.collaboration ?? {};
+    this.collaboration = new BotCollaborationRuntime(this.store, { ...this.services, onClose: () => {
+      this.routines.close();
+      this.services.onClose?.();
+    } }, this.now);
+    this.routines = new CollabBotRoutines(this.collaboration, this.now);
+    this.routines.refresh();
   }
 
   getOverviewLlmCalls(): number { return this.overviewLlmCalls; }
+  collabProviders() { return this.services.models?.providerLabels?.() ?? []; }
   listBots(): { bots: ProjectBotRecord[]; activeProjectId: string | null } { return { bots: this.store.listBots(), activeProjectId: this.store.getActiveProjectId() }; }
   getBot(projectId: string): ProjectBotRecord | null { return this.store.getBot(projectId); }
   createBot(input: CreateProjectBotInput): ProjectBotRecord { return this.store.createBot(input); }
   updateBot(projectId: string, patch: UpdateProjectBotPatch): { bot: ProjectBotRecord; activeProjectId: string | null } {
-    const bot = this.store.collaboration.atomic(() => {
+    const { bot, activeProjectId } = this.updateCollabBot(projectId, patch);
+    return { bot, activeProjectId };
+  }
+
+  updateCollabBot(projectId: string, patch: UpdateProjectBotPatch, privatePatch?: CollabBotProfilePatch) {
+    const store = this.store.collaboration;
+    const active = store.activeExecutions().filter(run => run.projectId === projectId && run.jobId);
+    const result = store.atomic(() => {
+      const profile = store.archives.edit(projectId, privatePatch ?? { revision: store.archives.read(projectId).revision });
+      if (privatePatch && ["soul", "memory", "notes", "routines"].some(k => Object.hasOwn(privatePatch, k))) store.fenceBot(projectId);
       const updated = this.store.updateBot(projectId, patch);
       if (patch.handoffGrants !== undefined) this.collaboration.updateGrants(projectId);
-      return updated;
+      return { bot: updated, profile, activeProjectId: this.store.getActiveProjectId() };
     });
     this.collaboration.cancelRevoked();
-    return { bot, activeProjectId: this.store.getActiveProjectId() };
+    for (const run of active) if (store.execution(run.itemId)?.status === "stopped") this.collaboration.bridge.engine.cancel(run.jobId!);
+    if (this.services.onRoomChange) {
+      for (const room of store.listRooms("direct", projectId)) this.services.onRoomChange(room.roomId);
+    }
+    this.routines.refresh();
+    return result;
   }
   switchActiveProject(projectId: string | null): { activeProjectId: string | null; clearedGrantCount: number } { return this.store.switchActiveProject(projectId); }
-  deleteBot(projectId: string): boolean { return this.collaboration.deleteBot(projectId); }
+  deleteBot(projectId: string): boolean {
+    const removed = this.collaboration.deleteBot(projectId);
+    if (removed) this.routines.refresh();
+    return removed;
+  }
   /** Reads SQLite directly for 60-second cross-project overview with strictly 0 LLM invocations. */
   getOverviewSnapshot(): ProjectBotOverviewSnapshot { return this.store.getOverviewSnapshot(); }
   listItems(projectId: string, status?: ProjectItemStatus): ProjectItemRecord[] { return this.store.listItems(projectId, status); }
@@ -216,7 +246,7 @@ export class ProjectBotRuntime {
   /** Losslessly & idempotently hands over a managed session into a project item, enforcing cross-project 403 isolation. */
   handToBot(projectId: string, input: HandToBotInput): HandToBotResult {
     const bot = this.store.getBot(projectId);
-    if (!bot) throw new ProjectBotStoreError(404, "not_found", `项目经理「${projectId}」不存在`);
+    if (!bot) throw new ProjectBotStoreError(404, "not_found", `协作助理「${projectId}」不存在`);
     const sourceSessionKey = typeof input.sourceSessionKey === "string" ? input.sourceSessionKey.trim() : "";
     if (!sourceSessionKey) throw new ProjectBotStoreError(400, "bad_request", "移交接管需要提供有效的当前会话");
     const messages = sanitizeHandoverMessages(input.messages);
@@ -225,10 +255,10 @@ export class ProjectBotRuntime {
     const existing = this.store.findItemBySourceSessionKey(sourceSessionKey);
     if (existing) {
       if (existing.projectId !== projectId) {
-        throw new ProjectBotStoreError(403, "forbidden", "该会话已归属其他项目经理，禁止跨项目接管");
+        throw new ProjectBotStoreError(403, "forbidden", "该会话已归属其他协作助理，禁止跨项目接管");
       }
       const mergedMessages = mergeHandoverMessages(existing.handoverMessages, messages);
-      const summary = input.summary?.trim() || `已从当前会话无损同步 ${mergedMessages.length} 条上下文消息给「${bot.name}」项目经理继续跟进。`;
+      const summary = input.summary?.trim() || `已从当前会话无损同步 ${mergedMessages.length} 条上下文消息给协作助理「${bot.name}」继续跟进。`;
       const { item } = this.store.saveItemMutation(projectId, existing.itemId, {
         summary,
         ...(input.alignment ? { alignment: input.alignment } : {}),
@@ -243,7 +273,7 @@ export class ProjectBotRuntime {
     const title = cleanedTitle
       ? `接管会话：${cleanedTitle.slice(0, HANDOVER_TITLE_MAX_CHARS)}`
       : lastUser ? `接管会话：${stripHandoverPrefix(lastUser).slice(0, HANDOVER_TITLE_MAX_CHARS)}` : "接管当前会话";
-    const summary = input.summary?.trim() || `已从当前会话无损移交 ${messages.length} 条上下文消息给「${bot.name}」项目经理继续跟进。`;
+    const summary = input.summary?.trim() || `已从当前会话无损移交 ${messages.length} 条上下文消息给协作助理「${bot.name}」继续跟进。`;
     const item = this.store.createItem(projectId, {
       title, summary, status: input.status ?? "needs_you", cardKind: input.cardKind ?? "pm_alignment",
       alignment: input.alignment, sourceSessionKey, sourceAgentKey: input.sourceAgentKey?.trim() || undefined, handoverMessages: messages,
@@ -254,7 +284,8 @@ export class ProjectBotRuntime {
   /** Runs an isolated, strictly read-only Advisor consultation with atomic SQLite `attack_premise` slot reservation. */
   async consultAdvisor(projectId: string, req: ProjectAdvisorConsultRequest): Promise<ProjectAdvisorConsultResponse> {
     const bot = this.store.getBot(projectId);
-    if (!bot) throw new ProjectBotStoreError(404, "not_found", `项目经理「${projectId}」不存在`);
+    if (!bot) throw new ProjectBotStoreError(404, "not_found", `协作助理「${projectId}」不存在`);
+    if (bot.enabled === false) throw new ProjectBotStoreError(409, "conflict", "这位协作助理已停用");
     if (!bot.advisorEnabled) throw new ProjectBotStoreError(400, "bad_request", `项目「${bot.name}」当前未启用只读顾问`);
     const generation = this.store.collaboration.generation(projectId);
     const item = req.itemId ? this.store.getItemScoped(projectId, req.itemId) : undefined;
@@ -293,11 +324,14 @@ export class ProjectBotRuntime {
 
     let result;
     try {
+      const models = this.services.models;
+      if (bot.executionMode && bot.executionMode !== "follow_main" && !models) throw new ProjectBotStoreError(409, "conflict", "所选模型尚未配置");
+      if (models || this.getAdvisorLlm) this.store.collaboration.atomic(() => this.store.collaboration.archives.reserve(projectId, this.now()));
       result = await consultAdvisorEngine({
         bot, item, trigger, riskTier, explicitUserAsk, question: req.question,
         options: req.options, contextSummary: req.contextSummary,
         ...(reservedPremiseCount !== undefined ? { premiseAttackCountOverride: reservedPremiseCount } : {}),
-        llm: this.getAdvisorLlm?.(),
+        llm: models ? collabBotModel(bot, models, randomUUID()) : this.getAdvisorLlm?.(),
       });
     } catch (err) {
       this.store.collaboration.atomic(() => {
@@ -352,13 +386,13 @@ export class ProjectBotRuntime {
     if (!matched) return null;
     const item = this.store.createItem(matched.projectId, {
       title: text.replace(/\s+/g, " ").slice(0, ROUTING_TITLE_MAX_CHARS),
-      summary: `由主助理代理转交，待与「${matched.name}」项目经理补齐 6 要素（含不做范围）。`,
+      summary: `由主助理代理转交，待与协作助理「${matched.name}」补齐 6 要素（含不做范围）。`,
       status: "needs_you", cardKind: "pm_alignment",
       alignment: { goal: text.slice(0, PROJECT_BOT_LIMITS.maxFieldChars) },
     });
     return {
       routed: true, bot: matched, item,
-      receiptText: `已转交「${matched.name}」项目经理处理（主助理未读取该仓库细节），请在下方代理卡确认边界或咨询只读顾问。`,
+      receiptText: `已转交协作助理「${matched.name}」处理（主助理未读取该仓库细节），请在下方代理卡确认边界或咨询只读顾问。`,
       proxyMarker: formatProjectProxyMarker(matched.projectId, item.itemId),
       codebaseIngestedIntoMain: false,
     };
