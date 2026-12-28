@@ -344,6 +344,7 @@ export class KeepAliveHttpDecisionBackend implements DecisionBackend {
   private readonly proxyUrl: URL | null;
   private readonly httpAgent: http.Agent;
   private readonly httpsAgent: https.Agent;
+  private lastTlsSession?: Buffer;
 
   constructor(config: DecisionBackendConfig, opts?: { apiKey?: string; env?: NodeJS.ProcessEnv }) {
     const env = opts?.env ?? process.env;
@@ -366,6 +367,7 @@ export class KeepAliveHttpDecisionBackend implements DecisionBackend {
   }
 
   close(): void {
+    this.lastTlsSession = undefined;
     this.httpAgent.destroy();
     this.httpsAgent.destroy();
   }
@@ -624,6 +626,10 @@ export class KeepAliveHttpDecisionBackend implements DecisionBackend {
           const tlsSocket = tls.connect({
             socket,
             servername: parsedUrl.hostname,
+            ...(this.lastTlsSession ? { session: this.lastTlsSession } : {}),
+          });
+          tlsSocket.once("session", (sess: Buffer) => {
+            this.lastTlsSession = sess;
           });
           activeSocket = tlsSocket;
           tlsSocket.on("error", (err) => done(err));

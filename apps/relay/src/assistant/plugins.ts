@@ -2,11 +2,9 @@ import dns from "node:dns/promises";
 import net from "node:net";
 import {
   ACTION_CHAIN_ACTION_KINDS,
-  ACTION_CHAIN_HANDOFF_SIGNAL,
   ACTION_CHAIN_TARGET_MODES,
   SDK_ASSISTANT_PLUGIN_IDS,
   validateAndNormalizeActionChainParams,
-  type ActionChainRunParams,
   type ActionChainRunResult,
   type AssistantMediaAssetRecord,
   type AssistantPluginId,
@@ -16,6 +14,11 @@ import {
   type SdkAssistantPluginId,
 } from "@herdr-pocket/protocol";
 import type { ToolDef } from "./llm.ts";
+import {
+  coerceActionChainToolInput,
+  formatActionChainToolOutput,
+  hardenActionChainParams,
+} from "./actionChainToolAdapter.ts";
 import {
   getDefaultAssistantPluginRuntime, redactPluginSecrets, redactPluginSecretsDeep,
   type AssistantPluginRuntime,
@@ -872,53 +875,54 @@ export function pluginToolDefs(
     defs.push({
       name: "run_action_chain",
       description:
-        "调用实验性「行动链快决策插件」在已连接电脑上以极低延迟闭环执行多步原生桌面（或可选浏览器）操作。" +
-        "只需传入 2 个核心参数：`goal`（目标字符串或含 objective / doneCriteria / antiCriteria / verifyExpect / textSlots / safetyPolicy 的结构化目标）与 `actions`（由你按当前任务动态编排的声明式动作词表，支持 desktop_click / desktop_type / desktop_hotkey / desktop_scroll / desktop_drag / desktop_focus_app / desktop_zoom_region / desktop_wait_stable / batch 等原语及原子 microBatch；省略时自动使用内置桌面动作集）。" +
-        "插件内置 4 级桌面定位（AX 剪枝 Top-23 → Auto-SoM → 像素定位 → 粗网格吸附）、双相帧差早退、Mouse Wins 人工优先及高风险安全拦截；遇到密码框/支付/删除会直接返回 [HANDOFF_RECOMMENDED] 转交人工，绝不越权点击。",
+        "调用「行动链快决策插件」在已连接电脑上以极低延迟闭环执行多步网页（AI 浏览器）或原生桌面操作。" +
+        "网页/AI 浏览器任务优先用 browser 模式（或直接用 browser_act）：{\"goal\":\"打开目标网站搜索关键词\",\"target\":{\"mode\":\"browser\",\"url\":\"https://example.com\"}}；" +
+        "原生桌面应用任务用 desktop 模式：{\"goal\":\"点击导出按钮\",\"target\":{\"mode\":\"desktop\",\"appName\":\"Finder\"}}。" +
+        "`actions` 可省略（自动使用内置浏览器/桌面词表），切勿要求用户手动把浏览器切到前台或手动填写动作词表；遇密码框/验证码/支付/删除自动返回 [HANDOFF_RECOMMENDED] 转交人工。",
       input_schema: {
         type: "object",
         properties: {
           goal: {
             description:
-              "任务目标：可传简短目标字符串，或结构化对象 { objective, doneCriteria?, antiCriteria?, verifyExpect?, textSlots?, maxSteps?, maxWallMs?, safetyPolicy? }。",
+              "任务目标：简短字符串，或结构化对象 { objective, doneCriteria?: string, antiCriteria?: string, verifyExpect?: { urlContains?, visibleTextContains?, appNameContains?, windowTitleContains? }, textSlots?, maxSteps?, maxWallMs? }。",
           },
           actions: {
             type: "array",
-            description:
-              "调用方动态编排的声明式动作链词表（ActionChainActionDef[]，省略时使用内置原生桌面动作集）。",
+            description: "可选声明式动作词表（省略时自动使用对应模式内置动作集）。",
             items: {
               type: "object",
               properties: {
-                id: { type: "string", description: "唯一动作 ID（如 click_export / fill_and_submit）" },
+                id: { type: "string", description: "唯一动作 ID（如 click_search / submit）" },
                 kind: { type: "string", enum: [...ACTION_CHAIN_ACTION_KINDS] },
-                label: { type: "string", description: "供决策模型理解的动作短标签" },
-                description: { type: "string", description: "可选详细说明" },
+                label: { type: "string", description: "动作短标签" },
+                description: { type: "string" },
                 targetMode: { type: "string", enum: [...ACTION_CHAIN_TARGET_MODES] },
-                slotKey: { type: "string", description: "关联 goal.textSlots 中的填表槽位键名" },
-                key: { type: "string", description: "按键名（如 Return / Tab / s / c / v）" },
+                slotKey: { type: "string" },
+                key: { type: "string", description: "按键名（如 Return / Tab / t）" },
                 modifiers: { type: "array", items: { type: "string" }, description: "修饰键（Meta / Control / Alt / Shift）" },
-                text: { type: "string", description: "固定输入文本（含中文自动走透明无损剪贴板事务）" },
-                appName: { type: "string", description: "目标应用名称" },
+                text: { type: "string" },
+                url: { type: "string" },
+                appName: { type: "string" },
                 scrollDelta: { type: "object", properties: { dx: { type: "number" }, dy: { type: "number" } } },
                 dragDelta: { type: "object", properties: { dx: { type: "number" }, dy: { type: "number" } } },
                 waitMs: { type: "number" },
-                microBatch: {
-                  type: "array",
-                  description: "原子微批子步骤数组（1..8 步，一次闭环执行完并帧差早退）",
-                  items: { type: "object" },
-                },
-                risky: { type: "boolean", description: "高风险动作标记（触发人工确认移交）" },
+                microBatch: { type: "array", items: { type: "object" } },
+                risky: { type: "boolean" },
               },
               required: ["id", "kind", "label"],
             },
           },
           target: {
             type: "object",
-            description: "可选目标表面（默认 mode='desktop'；可指定 appName / windowId）。",
+            description:
+              "目标表面：网页/AI 浏览器任务传 { mode:'browser', url?, spaceId?, page? }；原生桌面应用传 { mode:'desktop', appName?, windowId? }。",
             properties: {
               mode: { type: "string", enum: ["desktop", "browser"] },
-              appName: { type: "string" },
-              windowId: { type: "string" },
+              url: { type: "string", description: "browser 模式下打开或导航的目标 http(s) 网址" },
+              spaceId: { type: "string", description: "browser 模式下复用的 AI 浏览器空间 ID（省略则复用当前活跃空间或自动新建）" },
+              page: { type: "string", description: "browser 模式下的标签页标识（如 p1）" },
+              appName: { type: "string", description: "desktop 模式下的原生应用名（如 Finder / Notes）" },
+              windowId: { type: "string", description: "desktop 模式下的窗口 ID" },
             },
           },
           device: { type: "string", description: "目标电脑名或 id；只有一台在线电脑时可省略" },
@@ -964,7 +968,9 @@ export function pluginPromptHints(
   if (plugins.webfetch) parts.push("web_search / fetch_webpage（全网实时搜索与公开网页阅读）");
   if (plugins.webhooks) parts.push("webhook_*（自定义 Webhook 工具）");
   if (opts?.actionChainEnabled) {
-    parts.push("run_action_chain（实验性行动链快决策插件：两参数 goal + actions 快速执行多步原生桌面任务，遇高风险/密码/人工接管立即返回 [HANDOFF_RECOMMENDED]）");
+    parts.push(
+      "run_action_chain（行动链快决策插件：网页/AI 浏览器任务传 target={mode:'browser',url} 或直接用 browser_act，原生桌面应用传 target={mode:'desktop',appName}；可省略 actions 自动用内置词表；绝不让用户手动切浏览器到前台或填写动作词表；遇高风险/密码/人工接管立即返回 [HANDOFF_RECOMMENDED]）",
+    );
   }
   const hasTeaCircle =
     opts?.teaToolsEnabled === false
@@ -1628,45 +1634,12 @@ export async function executePluginTool(
     if (deps.actionChainEnabled !== true) {
       throw new Error("行动链快决策插件（实验性）未开启，请先在「设置 › 扩展」启用");
     }
-    const rawParams: ActionChainRunParams = {
-      goal: input.goal as ActionChainRunParams["goal"],
-      ...(input.actions !== undefined ? { actions: input.actions as ActionChainRunParams["actions"] } : {}),
-      ...(input.target !== undefined ? { target: input.target as ActionChainRunParams["target"] } : {}),
-      ...(deps.actionChainBackend ? { backend: deps.actionChainBackend } : {}),
-    };
-    const normalized = validateAndNormalizeActionChainParams(rawParams);
-    // Security invariant: an LLM tool caller may strengthen safety (additive extraRiskKeywords),
-    // but may NEVER disable or weaken core desktop safety gates or inject allowDestructive=true.
-    const hardenedActions = normalized.actions.map((act) => {
-      const { allowDestructive: _stripped, ...safeAct } = act;
-      return safeAct;
+    const coercedParams = coerceActionChainToolInput(input, {
+      browserEnabled: deps.plugins.browser === true,
+      backend: deps.actionChainBackend,
     });
-    const hardenedParams: ActionChainRunParams = {
-      goal: {
-        objective: normalized.goal.objective,
-        doneCriteria: normalized.goal.doneCriteria,
-        antiCriteria: normalized.goal.antiCriteria,
-        ...(normalized.goal.verifyExpect ? { verifyExpect: normalized.goal.verifyExpect } : {}),
-        textSlots: normalized.goal.textSlots,
-        maxSteps: normalized.budgets.maxSteps,
-        maxWallMs: normalized.budgets.maxWallMs,
-        safetyPolicy: {
-          blockDestructive: true,
-          allowDestructive: false,
-          blockPayment: true,
-          blockAuthOrPassword: true,
-          blockExternalSend: true,
-          requireWindowFocusMatch: true,
-          mouseWinsAbort: true,
-          restoreCursorOnDone: normalized.goal.safetyPolicy.restoreCursorOnDone,
-          extraRiskKeywords: normalized.goal.safetyPolicy.extraRiskKeywords,
-        },
-      },
-      actions: hardenedActions,
-      target: normalized.target,
-      ...(deps.actionChainBackend ? { backend: deps.actionChainBackend } : {}),
-      budgets: normalized.budgets,
-    };
+    const normalized = validateAndNormalizeActionChainParams(coercedParams);
+    const hardenedParams = hardenActionChainParams(normalized, deps.actionChainBackend);
     const id = deps.resolveDevice(input.device);
     const gate = deps.requireConfirm(
       `action_chain:${id}:${normalized.goal.objective.slice(0, 48)}`,
@@ -1724,19 +1697,11 @@ export async function executePluginTool(
       }
     }
 
-    const lines = [
-      `状态：${res.status}${res.handoffSignal ? ` ${res.handoffSignal}` : res.status === "handoff_required" ? ` ${ACTION_CHAIN_HANDOFF_SIGNAL}` : ""}`,
-      `结论：${res.summary}`,
-      `步数：${res.stepsExecuted} 步 · 耗时：${Math.round(res.elapsedMs)} ms` +
-        (res.metrics ? `（观测 P50 ${res.metrics.observeP50Ms}ms / 决策 P50 ${res.metrics.decisionP50Ms}ms / 稳定早退 ${res.metrics.earlyExitSettles} 次）` : ""),
-      res.finalApp || res.finalWindowTitle ? `当前窗口：${res.finalApp ?? ""} ${res.finalWindowTitle ?? ""}`.trim() : "",
-      res.reason ? `原因码：${res.reason}` : "",
-    ].filter(Boolean);
-
-    return {
-      out: lines.join("\n").slice(0, MAX_OUTPUT_CHARS),
-      step: res.status === "handoff_required" ? "行动链触发人工移交" : `执行行动链（${res.stepsExecuted} 步）`,
-    };
+    return formatActionChainToolOutput(res, {
+      targetMode: normalized.target.mode,
+      browserEnabled: deps.plugins.browser === true,
+      maxChars: MAX_OUTPUT_CHARS,
+    });
   }
 
   if (name === "tea_list_peers" || name === "tea_ask_peer") {

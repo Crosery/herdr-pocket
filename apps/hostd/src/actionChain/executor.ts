@@ -27,9 +27,11 @@ import {
   ACTION_CHAIN_JPEG_QUALITY,
   ACTION_CHAIN_LOW_CONF_STREAK_LIMIT,
   ACTION_CHAIN_MARGIN_MIN_DELTA,
+  ACTION_CHAIN_MAX_API_TIMEOUT_MS,
   ACTION_CHAIN_MAX_CANDIDATES,
   ACTION_CHAIN_MAX_MICRO_BATCH_DEPTH,
   ACTION_CHAIN_MAX_MICRO_BATCH_STEPS,
+  ACTION_CHAIN_MIN_API_TIMEOUT_MS,
   ACTION_CHAIN_MIN_CANDIDATES_FOR_AX_ONLY,
   ACTION_CHAIN_MIN_CANDIDATES_READY,
   ACTION_CHAIN_NONE_PROB_THRESHOLD,
@@ -55,6 +57,8 @@ import {
   createDecisionBackend,
   DecisionBackendTimeoutError,
   type DecisionBackend,
+  type DecisionRequest,
+  type DecisionResponse,
   type MockDecisionPolicyFn,
 } from "./decisionBackend.ts";
 import type { ActionChainObservation, ActionChainTargetDriver } from "./desktopDriver.ts";
@@ -78,6 +82,98 @@ import {
 
 const TRANSITION_READY_POLL_MS = 40;
 const TRANSITION_READY_MAX_WAIT_MS = 320;
+/** Bounded timeout multiplier for the single step-0 cold-start retry (TLS/HTTP & remote model warmup). */
+const COLD_START_RETRY_TIMEOUT_MULTIPLIER = 1.5;
+const ESCALATION_MAX_PREVIEW_CANDIDATES = 6;
+const ESCALATION_VISIBLE_TEXT_CHARS = 220;
+
+function formatObservationContext(
+  obs: ActionChainObservation | null,
+  candidates: readonly RankedUiCandidate[],
+): string {
+  if (!obs) return "";
+  const parts: string[] = [];
+  const surface = [obs.appName, obs.windowTitle ? `「${obs.windowTitle.slice(0, 60)}」` : ""].filter(Boolean).join(" ");
+  if (surface) parts.push(`当前=${surface}`);
+  if (obs.url) parts.push(`URL=${obs.url.slice(0, 160)}`);
+  const top = candidates
+    .slice(0, ESCALATION_MAX_PREVIEW_CANDIDATES)
+    .map((c) => `${c.ref}[${c.role}]"${c.label.slice(0, 32)}"`)
+    .join(", ");
+  parts.push(`候选=${candidates.length}${top ? ` [${top}]` : ""}`);
+  const excerpt = obs.visibleText.replace(/\s+/g, " ").trim().slice(0, ESCALATION_VISIBLE_TEXT_CHARS);
+  if (excerpt) parts.push(`可见文本="${excerpt}"`);
+  return parts.join("；");
+}
+
+function appendObservationContext(
+  baseSummary: string,
+  obs: ActionChainObservation | null,
+  candidates: readonly RankedUiCandidate[],
+): string {
+  const ctx = formatObservationContext(obs, candidates);
+  return ctx ? `${baseSummary}｜${ctx}` : baseSummary;
+}
+
+function makeStepTrace(
+  base: {
+    step: number;
+    stateHash: string;
+    mode: ActionChainGroundingMode;
+    candidateCount: number;
+    maskedCount: number;
+    decision?: DecisionResponse;
+    chosenActionId: string;
+    chosenTargetRef: string;
+    chosenSlotKey?: string;
+    targetConfidence?: number;
+    targetMargin?: number;
+    usedVisualFrame: boolean;
+    zoomDepth: number;
+    observeMs: number;
+    decisionMs: number;
+    executeMs?: number;
+    settleMs?: number;
+    totalStepMs: number;
+    stateChanged: boolean;
+    frameDiffEarlyExit?: boolean;
+    escalatedReason?: string;
+    handoffReason?: string;
+    note?: string;
+  },
+): ActionChainStepTrace {
+  const d = base.decision;
+  return {
+    step: base.step,
+    stateHash: base.stateHash,
+    mode: base.mode,
+    candidateCount: base.candidateCount,
+    maskedCount: base.maskedCount,
+    doneNoul: d?.doneNoul ?? 0,
+    doneConfidence: d?.doneConfidence ?? 0,
+    riskGate: d?.riskGate ?? 0,
+    chosenActionId: base.chosenActionId,
+    chosenTargetRef: base.chosenTargetRef,
+    ...(base.chosenSlotKey ? { chosenSlotKey: base.chosenSlotKey } : {}),
+    actionConfidence: d?.action.confidence ?? 0,
+    actionMargin: d?.action.margin ?? 0,
+    targetConfidence: base.targetConfidence ?? d?.target.confidence ?? 0,
+    targetMargin: base.targetMargin ?? d?.target.margin ?? 0,
+    noneProbability: d?.target.noneProbability ?? 0,
+    usedVisualFrame: base.usedVisualFrame,
+    zoomDepth: base.zoomDepth,
+    observeMs: Number(base.observeMs.toFixed(2)),
+    decisionMs: Number(base.decisionMs.toFixed(2)),
+    executeMs: Number((base.executeMs ?? 0).toFixed(2)),
+    settleMs: Number((base.settleMs ?? 0).toFixed(2)),
+    totalStepMs: Number(base.totalStepMs.toFixed(2)),
+    stateChanged: base.stateChanged,
+    ...(base.frameDiffEarlyExit !== undefined ? { frameDiffEarlyExit: base.frameDiffEarlyExit } : {}),
+    ...(base.escalatedReason ? { escalatedReason: base.escalatedReason } : {}),
+    ...(base.handoffReason ? { handoffReason: base.handoffReason } : {}),
+    ...(base.note ? { note: base.note } : {}),
+  };
+}
 
 export interface ActionChainExecutorDeps {
   driver: ActionChainTargetDriver;
@@ -376,6 +472,8 @@ export async function runActionChain(
 
   let initialCursor: { x: number; y: number } | undefined;
   let lastObs: ActionChainObservation | null = null;
+  let lastCandidates: RankedUiCandidate[] = [];
+  let coldStartRetryUsed = false;
   let forceRung1AutoSom = false;
   let forceRung3CoarseGrid = false;
   let activeZoomRegion: NormalizedBox | null = null;
@@ -434,9 +532,11 @@ export async function runActionChain(
 
       // Budget & abort checks before observation
       if (performance.now() - startedWall >= spec.budgets.maxWallMs) {
-        return await finalize("budget_exhausted", `达到总时间预算 ${spec.budgets.maxWallMs}ms，已停止`, {
-          reason: "max_wall_ms_reached",
-        });
+        return await finalize(
+          "budget_exhausted",
+          appendObservationContext(`达到总时间预算 ${spec.budgets.maxWallMs}ms，已停止`, lastObs, lastCandidates),
+          { reason: "max_wall_ms_reached" },
+        );
       }
       if (takeoverGuard.takeoverState === "ABORTED_BY_HUMAN" || combinedSignal.aborted) {
         return await finalize("cancelled", takeoverGuard.takeoverReason ?? "动作链已由人工急停取消", {
@@ -656,50 +756,89 @@ export async function runActionChain(
         }
       }
 
+      lastCandidates = filteredCandidates;
+
       if (stallStreak >= ACTION_CHAIN_STALL_LIMIT && filteredCandidates.length === 0 && maskedActionIds.size >= spec.actions.length) {
-        return await finalize("escalate", "界面状态连续停滞且所有可行动作已屏蔽，升级交由高层规划器处理", {
-          reason: "stall_exhausted",
-        });
+        return await finalize(
+          "escalate",
+          appendObservationContext("界面状态连续停滞且所有可行动作已屏蔽，升级交由高层规划器处理", obs, filteredCandidates),
+          { reason: "stall_exhausted" },
+        );
       }
 
-      // 2. Single-pass parallel 4-question decision call
+      // 2. Single-pass parallel 4-question decision call (with 1 bounded step-0 cold-start timeout retry)
       const decStart = performance.now();
-      let decision;
+      let decision: DecisionResponse | undefined;
+      const decisionReq: DecisionRequest = {
+        objective: spec.goal.objective,
+        doneCriteria: spec.goal.doneCriteria,
+        antiCriteria: spec.goal.antiCriteria,
+        groundingMode,
+        appName: obs.appName,
+        windowTitle: obs.windowTitle,
+        url: obs.url,
+        visibleTextExcerpt: obs.visibleText,
+        recentHistory,
+        actions: spec.actions,
+        candidates: filteredCandidates,
+        textSlots: spec.goal.textSlots,
+        maskedActionIds,
+        maskedPairs: maskedPairsForState,
+        ...(visualFramePayload ? { visualFrame: visualFramePayload } : {}),
+        timeoutMs: spec.budgets.apiTimeoutMs,
+        signal: combinedSignal,
+      };
       try {
-        decision = await backend.decide({
-          objective: spec.goal.objective,
-          doneCriteria: spec.goal.doneCriteria,
-          antiCriteria: spec.goal.antiCriteria,
-          groundingMode,
-          appName: obs.appName,
-          windowTitle: obs.windowTitle,
-          url: obs.url,
-          visibleTextExcerpt: obs.visibleText,
-          recentHistory,
-          actions: spec.actions,
-          candidates: filteredCandidates,
-          textSlots: spec.goal.textSlots,
-          maskedActionIds,
-          maskedPairs: maskedPairsForState,
-          ...(visualFramePayload ? { visualFrame: visualFramePayload } : {}),
-          timeoutMs: spec.budgets.apiTimeoutMs,
-          signal: combinedSignal,
-        });
-      } catch (err) {
-        if (err instanceof DecisionBackendTimeoutError) {
-          return await finalize("escalate", `决策模型单步超时（>${spec.budgets.apiTimeoutMs}ms 熔断），已安全升级`, {
-            reason: "api_timeout_circuit_breaker",
+        decision = await backend.decide(decisionReq);
+      } catch (firstErr) {
+        let err: unknown = firstErr;
+        if (err instanceof DecisionBackendTimeoutError && step === 1 && !coldStartRetryUsed && !combinedSignal.aborted) {
+          const remainingWallMs = spec.budgets.maxWallMs - (performance.now() - startedWall);
+          if (remainingWallMs >= ACTION_CHAIN_MIN_API_TIMEOUT_MS) {
+            coldStartRetryUsed = true;
+            const retryTimeoutMs = Math.min(
+              Math.floor(remainingWallMs),
+              Math.min(
+                ACTION_CHAIN_MAX_API_TIMEOUT_MS,
+                Math.max(spec.budgets.apiTimeoutMs, Math.round(spec.budgets.apiTimeoutMs * COLD_START_RETRY_TIMEOUT_MULTIPLIER)),
+              ),
+            );
+            try {
+              decision = await backend.decide({ ...decisionReq, timeoutMs: retryTimeoutMs });
+            } catch (retryErr) {
+              err = retryErr;
+            }
+          }
+        }
+        if (!decision) {
+          if (err instanceof DecisionBackendTimeoutError) {
+            trace.push(
+              makeStepTrace({
+                step, stateHash, mode: groundingMode, candidateCount: filteredCandidates.length,
+                maskedCount: maskedPairsForState.size, chosenActionId: "none", chosenTargetRef: "none",
+                usedVisualFrame, zoomDepth, observeMs, decisionMs: performance.now() - decStart,
+                totalStepMs: performance.now() - stepStart, stateChanged: false,
+                escalatedReason: "api_timeout_circuit_breaker",
+                note: coldStartRetryUsed ? "cold_start_retry_timed_out" : "api_timeout",
+              }),
+            );
+            const msg = coldStartRetryUsed
+              ? `决策模型首步冷启动重试后仍超时（>${spec.budgets.apiTimeoutMs}ms 熔断），已安全升级`
+              : `决策模型单步超时（>${spec.budgets.apiTimeoutMs}ms 熔断），已安全升级`;
+            return await finalize("escalate", appendObservationContext(msg, obs, filteredCandidates), {
+              reason: "api_timeout_circuit_breaker",
+            });
+          }
+          if (combinedSignal.aborted) {
+            return await finalize("cancelled", "动作链已取消", {
+              reason: takeoverGuard.takeoverState ?? "cancelled",
+              takeoverState: takeoverGuard.takeoverState ?? undefined,
+            });
+          }
+          return await finalize("error", `决策请求失败：${err instanceof Error ? err.message : String(err)}`, {
+            reason: "decision_backend_error",
           });
         }
-        if (combinedSignal.aborted) {
-          return await finalize("cancelled", "动作链已取消", {
-            reason: takeoverGuard.takeoverState ?? "cancelled",
-            takeoverState: takeoverGuard.takeoverState ?? undefined,
-          });
-        }
-        return await finalize("error", `决策请求失败：${err instanceof Error ? err.message : String(err)}`, {
-          reason: "decision_backend_error",
-        });
       }
 
       // Confidence + Margin Dual Gate: on-demand JPEG visual / AutoThink retry before escalating
@@ -753,32 +892,12 @@ export async function runActionChain(
         decision.doneConfidence >= ACTION_CHAIN_DONE_CONF_THRESHOLD &&
         verifyOk
       ) {
-        trace.push({
-          step,
-          stateHash,
-          mode: groundingMode,
-          candidateCount: filteredCandidates.length,
-          maskedCount: maskedPairsForState.size,
-          doneNoul: decision.doneNoul,
-          doneConfidence: decision.doneConfidence,
-          riskGate: decision.riskGate,
-          chosenActionId: "done",
-          chosenTargetRef: "none",
-          actionConfidence: decision.action.confidence,
-          actionMargin: decision.action.margin,
-          targetConfidence: decision.target.confidence,
-          targetMargin: decision.target.margin,
-          noneProbability: decision.target.noneProbability,
-          usedVisualFrame,
-          zoomDepth,
-          observeMs: Number(observeMs.toFixed(2)),
-          decisionMs: Number(decisionMs.toFixed(2)),
-          executeMs: 0,
-          settleMs: 0,
-          totalStepMs: Number((performance.now() - stepStart).toFixed(2)),
-          stateChanged: false,
-          note: "goal_verified_done",
-        });
+        trace.push(makeStepTrace({
+          step, stateHash, mode: groundingMode, candidateCount: filteredCandidates.length,
+          maskedCount: maskedPairsForState.size, decision, chosenActionId: "done", chosenTargetRef: "none",
+          usedVisualFrame, zoomDepth, observeMs, decisionMs, totalStepMs: performance.now() - stepStart,
+          stateChanged: false, note: "goal_verified_done",
+        }));
         return await finalize("done", `动作链在 ${step} 步内完成目标：${spec.goal.objective}`, {
           verified: true,
         });
@@ -796,32 +915,13 @@ export async function runActionChain(
         // Rung 0 -> Rung 1 Auto-SoM escalation
         if (groundingMode === "ax" && obs.latestFrame && !forceRung1AutoSom) {
           forceRung1AutoSom = true;
-          trace.push({
-            step,
-            stateHash,
-            mode: groundingMode,
-            candidateCount: filteredCandidates.length,
-            maskedCount: maskedPairsForState.size,
-            doneNoul: decision.doneNoul,
-            doneConfidence: decision.doneConfidence,
-            riskGate: decision.riskGate,
-            chosenActionId: decision.action.choice,
-            chosenTargetRef: decision.target.choice,
-            actionConfidence: decision.action.confidence,
-            actionMargin: decision.action.margin,
-            targetConfidence: decision.target.confidence,
-            targetMargin: decision.target.margin,
-            noneProbability: decision.target.noneProbability,
-            usedVisualFrame,
-            zoomDepth,
-            observeMs: Number(observeMs.toFixed(2)),
-            decisionMs: Number(decisionMs.toFixed(2)),
-            executeMs: 0,
-            settleMs: 0,
-            totalStepMs: Number((performance.now() - stepStart).toFixed(2)),
-            stateChanged: false,
+          trace.push(makeStepTrace({
+            step, stateHash, mode: groundingMode, candidateCount: filteredCandidates.length,
+            maskedCount: maskedPairsForState.size, decision, chosenActionId: decision.action.choice,
+            chosenTargetRef: decision.target.choice, usedVisualFrame, zoomDepth, observeMs, decisionMs,
+            totalStepMs: performance.now() - stepStart, stateChanged: false,
             note: "ood_escalate_rung0_to_rung1_auto_som",
-          });
+          }));
           continue;
         }
 
@@ -880,32 +980,14 @@ export async function runActionChain(
             }
             if (tier2Safety.blocked) {
               counters.safetyBlocks += 1;
-              trace.push({
-                step,
-                stateHash,
-                mode: "tier2_pixel",
-                candidateCount: filteredCandidates.length,
-                maskedCount: maskedPairsForState.size,
-                doneNoul: decision.doneNoul,
-                doneConfidence: decision.doneConfidence,
-                riskGate: decision.riskGate,
-                chosenActionId: act.id,
+              trace.push(makeStepTrace({
+                step, stateHash, mode: "tier2_pixel", candidateCount: filteredCandidates.length,
+                maskedCount: maskedPairsForState.size, decision, chosenActionId: act.id,
                 chosenTargetRef: `pixel(${Math.round(hit.xLogical)},${Math.round(hit.yLogical)})`,
-                actionConfidence: decision.action.confidence,
-                actionMargin: decision.action.margin,
-                targetConfidence: hit.confidence,
-                targetMargin: hit.confidence,
-                noneProbability: decision.target.noneProbability,
-                usedVisualFrame: true,
-                zoomDepth,
-                observeMs: Number(observeMs.toFixed(2)),
-                decisionMs: Number(decisionMs.toFixed(2)),
-                executeMs: 0,
-                settleMs: 0,
-                totalStepMs: Number((performance.now() - stepStart).toFixed(2)),
-                stateChanged: false,
+                targetConfidence: hit.confidence, targetMargin: hit.confidence, usedVisualFrame: true, zoomDepth,
+                observeMs, decisionMs, totalStepMs: performance.now() - stepStart, stateChanged: false,
                 handoffReason: tier2Safety.reason,
-              });
+              }));
               return await finalize("handoff_required", tier2Safety.reason ?? "Tier-2 命中高风险安全门禁，已移交人工确认", {
                 reason: tier2Safety.category ?? "safety_blocked",
                 handoff: true,
@@ -929,33 +1011,15 @@ export async function runActionChain(
             });
             if (settleRes.earlyExited) counters.earlyExitSettles += 1;
             counters.executedActions += 1;
-            trace.push({
-              step,
-              stateHash,
-              mode: "tier2_pixel",
-              candidateCount: filteredCandidates.length,
-              maskedCount: maskedPairsForState.size,
-              doneNoul: decision.doneNoul,
-              doneConfidence: decision.doneConfidence,
-              riskGate: decision.riskGate,
-              chosenActionId: act.id,
+            trace.push(makeStepTrace({
+              step, stateHash, mode: "tier2_pixel", candidateCount: filteredCandidates.length,
+              maskedCount: maskedPairsForState.size, decision, chosenActionId: act.id,
               chosenTargetRef: `pixel(${Math.round(hit.xLogical)},${Math.round(hit.yLogical)})`,
-              actionConfidence: decision.action.confidence,
-              actionMargin: decision.action.margin,
-              targetConfidence: hit.confidence,
-              targetMargin: hit.confidence,
-              noneProbability: decision.target.noneProbability,
-              usedVisualFrame: true,
-              zoomDepth,
-              observeMs: Number(observeMs.toFixed(2)),
-              decisionMs: Number(decisionMs.toFixed(2)),
-              executeMs: Number(executeMs.toFixed(2)),
-              settleMs: Number(settleRes.elapsedMs.toFixed(2)),
-              totalStepMs: Number((performance.now() - stepStart).toFixed(2)),
-              stateChanged: execRes.ok,
-              frameDiffEarlyExit: settleRes.earlyExited,
-              note: `tier2_grounder:${deps.tier2Grounder.name}`,
-            });
+              targetConfidence: hit.confidence, targetMargin: hit.confidence, usedVisualFrame: true, zoomDepth,
+              observeMs, decisionMs, executeMs, settleMs: settleRes.elapsedMs,
+              totalStepMs: performance.now() - stepStart, stateChanged: execRes.ok,
+              frameDiffEarlyExit: settleRes.earlyExited, note: `tier2_grounder:${deps.tier2Grounder.name}`,
+            }));
             lastExecutedStateHash = stateHash;
             lastExecutedPairKey = `${act.id}::tier2`;
             recentHistory.push(`${act.id}@tier2(${Math.round(hit.xLogical)},${Math.round(hit.yLogical)})`);
@@ -966,65 +1030,31 @@ export async function runActionChain(
         // Rung 1 -> Rung 3 6x4 coarse crop + local Auto-SoM snap (if no Tier-2 grounder)
         if (groundingMode === "auto_som" && obs.latestFrame && !forceRung3CoarseGrid) {
           forceRung3CoarseGrid = true;
-          trace.push({
-            step,
-            stateHash,
-            mode: groundingMode,
-            candidateCount: filteredCandidates.length,
-            maskedCount: maskedPairsForState.size,
-            doneNoul: decision.doneNoul,
-            doneConfidence: decision.doneConfidence,
-            riskGate: decision.riskGate,
-            chosenActionId: decision.action.choice,
-            chosenTargetRef: decision.target.choice,
-            actionConfidence: decision.action.confidence,
-            actionMargin: decision.action.margin,
-            targetConfidence: decision.target.confidence,
-            targetMargin: decision.target.margin,
-            noneProbability: decision.target.noneProbability,
-            usedVisualFrame,
-            zoomDepth,
-            observeMs: Number(observeMs.toFixed(2)),
-            decisionMs: Number(decisionMs.toFixed(2)),
-            executeMs: 0,
-            settleMs: 0,
-            totalStepMs: Number((performance.now() - stepStart).toFixed(2)),
-            stateChanged: false,
+          trace.push(makeStepTrace({
+            step, stateHash, mode: groundingMode, candidateCount: filteredCandidates.length,
+            maskedCount: maskedPairsForState.size, decision, chosenActionId: decision.action.choice,
+            chosenTargetRef: decision.target.choice, usedVisualFrame, zoomDepth, observeMs, decisionMs,
+            totalStepMs: performance.now() - stepStart, stateChanged: false,
             note: "ood_escalate_rung1_to_rung3_coarse_grid",
-          });
+          }));
           continue;
         }
 
         // Already exhausted visual fallbacks -> clean OOD escalation (never blind-scroll!)
-        trace.push({
-          step,
-          stateHash,
-          mode: groundingMode,
-          candidateCount: filteredCandidates.length,
-          maskedCount: maskedPairsForState.size,
-          doneNoul: decision.doneNoul,
-          doneConfidence: decision.doneConfidence,
-          riskGate: decision.riskGate,
-          chosenActionId: decision.action.choice,
-          chosenTargetRef: decision.target.choice,
-          actionConfidence: decision.action.confidence,
-          actionMargin: decision.action.margin,
-          targetConfidence: decision.target.confidence,
-          targetMargin: decision.target.margin,
-          noneProbability: decision.target.noneProbability,
-          usedVisualFrame,
-          zoomDepth,
-          observeMs: Number(observeMs.toFixed(2)),
-          decisionMs: Number(decisionMs.toFixed(2)),
-          executeMs: 0,
-          settleMs: 0,
-          totalStepMs: Number((performance.now() - stepStart).toFixed(2)),
-          stateChanged: false,
+        trace.push(makeStepTrace({
+          step, stateHash, mode: groundingMode, candidateCount: filteredCandidates.length,
+          maskedCount: maskedPairsForState.size, decision, chosenActionId: decision.action.choice,
+          chosenTargetRef: decision.target.choice, usedVisualFrame, zoomDepth, observeMs, decisionMs,
+          totalStepMs: performance.now() - stepStart, stateChanged: false,
           escalatedReason: "ood_none_probability_threshold",
-        });
+        }));
         return await finalize(
           "escalate",
-          `目标控件缺失或越界（none_probability=${decision.target.noneProbability.toFixed(2)} >= ${ACTION_CHAIN_NONE_PROB_THRESHOLD}），已停止盲滚并升级`,
+          appendObservationContext(
+            `目标控件缺失或越界（none_probability=${decision.target.noneProbability.toFixed(2)} >= ${ACTION_CHAIN_NONE_PROB_THRESHOLD}），已停止盲滚并升级`,
+            obs,
+            filteredCandidates,
+          ),
           { reason: "ood_none_probability_threshold" },
         );
       }
@@ -1032,9 +1062,11 @@ export async function runActionChain(
       // 5. Resolve chosen action & target candidate
       const chosenAction = actionMap.get(decision.action.choice);
       if (!chosenAction) {
-        return await finalize("escalate", `决策返回未知动作 "${decision.action.choice}"，已升级`, {
-          reason: "unknown_action_id",
-        });
+        return await finalize(
+          "escalate",
+          appendObservationContext(`决策返回未知动作 "${decision.action.choice}"，已升级`, obs, filteredCandidates),
+          { reason: "unknown_action_id" },
+        );
       }
       const chosenCandidate = filteredCandidates.find((c) => c.ref === decision.target.choice);
 
@@ -1049,35 +1081,18 @@ export async function runActionChain(
       if (isLowConf) {
         lowConfStreak += 1;
         if (lowConfStreak >= ACTION_CHAIN_LOW_CONF_STREAK_LIMIT) {
-          trace.push({
-            step,
-            stateHash,
-            mode: groundingMode,
-            candidateCount: filteredCandidates.length,
-            maskedCount: maskedPairsForState.size,
-            doneNoul: decision.doneNoul,
-            doneConfidence: decision.doneConfidence,
-            riskGate: decision.riskGate,
-            chosenActionId: chosenAction.id,
-            chosenTargetRef: decision.target.choice,
-            actionConfidence: decision.action.confidence,
-            actionMargin: decision.action.margin,
-            targetConfidence: decision.target.confidence,
-            targetMargin: decision.target.margin,
-            noneProbability: decision.target.noneProbability,
-            usedVisualFrame,
-            zoomDepth,
-            observeMs: Number(observeMs.toFixed(2)),
-            decisionMs: Number(decisionMs.toFixed(2)),
-            executeMs: 0,
-            settleMs: 0,
-            totalStepMs: Number((performance.now() - stepStart).toFixed(2)),
-            stateChanged: false,
+          trace.push(makeStepTrace({
+            step, stateHash, mode: groundingMode, candidateCount: filteredCandidates.length,
+            maskedCount: maskedPairsForState.size, decision, chosenActionId: chosenAction.id,
+            chosenTargetRef: decision.target.choice, usedVisualFrame, zoomDepth, observeMs, decisionMs,
+            totalStepMs: performance.now() - stepStart, stateChanged: false,
             escalatedReason: "low_confidence_or_margin_streak",
-          });
-          return await finalize("escalate", "连续低置信度/低边际决策，已安全升级交由高层模型接管", {
-            reason: "low_confidence_or_margin_streak",
-          });
+          }));
+          return await finalize(
+            "escalate",
+            appendObservationContext("连续低置信度/低边际决策，已安全升级交由高层模型接管", obs, filteredCandidates),
+            { reason: "low_confidence_or_margin_streak" },
+          );
         }
       } else {
         lowConfStreak = 0;
@@ -1095,32 +1110,13 @@ export async function runActionChain(
           forceRung3CoarseGrid = false;
           forceRung1AutoSom = true;
           counters.gridZooms += 1;
-          trace.push({
-            step,
-            stateHash,
-            mode: "coarse_grid_snap",
-            candidateCount: filteredCandidates.length,
-            maskedCount: maskedPairsForState.size,
-            doneNoul: decision.doneNoul,
-            doneConfidence: decision.doneConfidence,
-            riskGate: decision.riskGate,
-            chosenActionId: chosenAction.id,
-            chosenTargetRef: cell.ref,
-            actionConfidence: decision.action.confidence,
-            actionMargin: decision.action.margin,
-            targetConfidence: decision.target.confidence,
-            targetMargin: decision.target.margin,
-            noneProbability: decision.target.noneProbability,
-            usedVisualFrame,
-            zoomDepth,
-            observeMs: Number(observeMs.toFixed(2)),
-            decisionMs: Number(decisionMs.toFixed(2)),
-            executeMs: 0,
-            settleMs: 0,
-            totalStepMs: Number((performance.now() - stepStart).toFixed(2)),
-            stateChanged: true,
+          trace.push(makeStepTrace({
+            step, stateHash, mode: "coarse_grid_snap", candidateCount: filteredCandidates.length,
+            maskedCount: maskedPairsForState.size, decision, chosenActionId: chosenAction.id,
+            chosenTargetRef: cell.ref, usedVisualFrame, zoomDepth, observeMs, decisionMs,
+            totalStepMs: performance.now() - stepStart, stateChanged: true,
             note: `zoom_to_${cell.label}_local_auto_som`,
-          });
+          }));
           recentHistory.push(`zoom(${cell.label})`);
           continue;
         }
@@ -1263,32 +1259,12 @@ export async function runActionChain(
 
       if (safety.blocked) {
         counters.safetyBlocks += 1;
-        trace.push({
-          step,
-          stateHash,
-          mode: groundingMode,
-          candidateCount: filteredCandidates.length,
-          maskedCount: maskedPairsForState.size,
-          doneNoul: decision.doneNoul,
-          doneConfidence: decision.doneConfidence,
-          riskGate: decision.riskGate,
-          chosenActionId: chosenAction.id,
-          chosenTargetRef: decision.target.choice,
-          actionConfidence: decision.action.confidence,
-          actionMargin: decision.action.margin,
-          targetConfidence: decision.target.confidence,
-          targetMargin: decision.target.margin,
-          noneProbability: decision.target.noneProbability,
-          usedVisualFrame,
-          zoomDepth,
-          observeMs: Number(observeMs.toFixed(2)),
-          decisionMs: Number(decisionMs.toFixed(2)),
-          executeMs: 0,
-          settleMs: 0,
-          totalStepMs: Number((performance.now() - stepStart).toFixed(2)),
-          stateChanged: false,
-          handoffReason: safety.reason,
-        });
+        trace.push(makeStepTrace({
+          step, stateHash, mode: groundingMode, candidateCount: filteredCandidates.length,
+          maskedCount: maskedPairsForState.size, decision, chosenActionId: chosenAction.id,
+          chosenTargetRef: decision.target.choice, usedVisualFrame, zoomDepth, observeMs, decisionMs,
+          totalStepMs: performance.now() - stepStart, stateChanged: false, handoffReason: safety.reason,
+        }));
         return await finalize("handoff_required", safety.reason ?? "命中高风险安全门禁，已移交人工确认", {
           reason: safety.category ?? "safety_blocked",
           handoff: true,
@@ -1298,35 +1274,18 @@ export async function runActionChain(
       // 8. Check if this `(action, target)` pair is already masked on this state (oscillation/stall loop break)
       const pairKey = `${chosenAction.id}::${chosenCandidate?.ref ?? "none"}`;
       if (maskedPairsForState.has(pairKey)) {
-        trace.push({
-          step,
-          stateHash,
-          mode: groundingMode,
-          candidateCount: filteredCandidates.length,
-          maskedCount: maskedPairsForState.size,
-          doneNoul: decision.doneNoul,
-          doneConfidence: decision.doneConfidence,
-          riskGate: decision.riskGate,
-          chosenActionId: chosenAction.id,
-          chosenTargetRef: chosenCandidate?.ref ?? "none",
-          actionConfidence: decision.action.confidence,
-          actionMargin: decision.action.margin,
-          targetConfidence: decision.target.confidence,
-          targetMargin: decision.target.margin,
-          noneProbability: decision.target.noneProbability,
-          usedVisualFrame,
-          zoomDepth,
-          observeMs: Number(observeMs.toFixed(2)),
-          decisionMs: Number(decisionMs.toFixed(2)),
-          executeMs: 0,
-          settleMs: 0,
-          totalStepMs: Number((performance.now() - stepStart).toFixed(2)),
-          stateChanged: false,
+        trace.push(makeStepTrace({
+          step, stateHash, mode: groundingMode, candidateCount: filteredCandidates.length,
+          maskedCount: maskedPairsForState.size, decision, chosenActionId: chosenAction.id,
+          chosenTargetRef: chosenCandidate?.ref ?? "none", usedVisualFrame, zoomDepth, observeMs, decisionMs,
+          totalStepMs: performance.now() - stepStart, stateChanged: false,
           escalatedReason: "masked_pair_cycle_detected",
-        });
-        return await finalize("escalate", `检测到重复无效动作环 (${pairKey})，已及时中止并升级`, {
-          reason: "masked_pair_cycle_detected",
-        });
+        }));
+        return await finalize(
+          "escalate",
+          appendObservationContext(`检测到重复无效动作环 (${pairKey})，已及时中止并升级`, obs, filteredCandidates),
+          { reason: "masked_pair_cycle_detected" },
+        );
       }
 
       // 9. Execute action (or atomic microBatch) + 2-Phase trimmedMAD Frame-Diff Early Exit
@@ -1383,9 +1342,11 @@ export async function runActionChain(
         });
       }
       if (execRes.focusBlocked) {
-        return await finalize("escalate", "目标窗口失焦且无法安全重激活，已拦截输入（0 字符泄漏）", {
-          reason: "focus_drift_blocked",
-        });
+        return await finalize(
+          "escalate",
+          appendObservationContext("目标窗口失焦且无法安全重激活，已拦截输入（0 字符泄漏）", obs, filteredCandidates),
+          { reason: "focus_drift_blocked" },
+        );
       }
 
       counters.executedActions += 1;
@@ -1415,39 +1376,19 @@ export async function runActionChain(
       lastExecutedPairKey = pairKey;
       recentHistory.push(`${chosenAction.id}(${chosenCandidate?.ref ?? "none"})`);
 
-      trace.push({
-        step,
-        stateHash,
-        mode: groundingMode,
-        candidateCount: filteredCandidates.length,
-        maskedCount: maskedPairsForState.size,
-        doneNoul: decision.doneNoul,
-        doneConfidence: decision.doneConfidence,
-        riskGate: decision.riskGate,
-        chosenActionId: chosenAction.id,
-        chosenTargetRef: chosenCandidate?.ref ?? "none",
-        ...(chosenSlotKey ? { chosenSlotKey } : {}),
-        actionConfidence: decision.action.confidence,
-        actionMargin: decision.action.margin,
-        targetConfidence: decision.target.confidence,
-        targetMargin: decision.target.margin,
-        noneProbability: decision.target.noneProbability,
-        usedVisualFrame,
-        zoomDepth,
-        observeMs: Number(observeMs.toFixed(2)),
-        decisionMs: Number(decisionMs.toFixed(2)),
-        executeMs: Number(executeMs.toFixed(2)),
-        settleMs: Number(settleRes.elapsedMs.toFixed(2)),
-        totalStepMs: Number((performance.now() - stepStart).toFixed(2)),
-        stateChanged: settleRes.changed || execRes.ok,
-        frameDiffEarlyExit: settleRes.earlyExited,
-        ...(execRes.note ? { note: execRes.note } : {}),
-      });
+      trace.push(makeStepTrace({
+        step, stateHash, mode: groundingMode, candidateCount: filteredCandidates.length,
+        maskedCount: maskedPairsForState.size, decision, chosenActionId: chosenAction.id,
+        chosenTargetRef: chosenCandidate?.ref ?? "none", chosenSlotKey, usedVisualFrame, zoomDepth,
+        observeMs, decisionMs, executeMs, settleMs: settleRes.elapsedMs,
+        totalStepMs: performance.now() - stepStart, stateChanged: settleRes.changed || execRes.ok,
+        frameDiffEarlyExit: settleRes.earlyExited, note: execRes.note,
+      }));
     }
 
     return await finalize(
       "budget_exhausted",
-      `已达最大步数预算 (${spec.budgets.maxSteps} 步) 仍未确认完成`,
+      appendObservationContext(`已达最大步数预算 (${spec.budgets.maxSteps} 步) 仍未确认完成`, lastObs, lastCandidates),
       { reason: "max_steps_reached" },
     );
   } catch (err) {
