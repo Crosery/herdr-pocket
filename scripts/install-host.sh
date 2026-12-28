@@ -69,7 +69,8 @@ resolve_config_dir() {
 in_china() {
   REGION_WHY="HERDR_POCKET_MIRROR"
   case "${HERDR_POCKET_MIRROR:-}" in 1 | true | on | yes | cn) return 0 ;; 0 | false | off | no | global) return 1 ;; esac
-  local cfg="$(resolve_config_dir)/config.json" region=""
+  local cfg region=""
+  cfg="$(resolve_config_dir)/config.json"
   [ -f "$cfg" ] && region=$(tr -d '\n' <"$cfg" | sed -n 's/.*"region"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p')
   REGION_WHY="config.json update.region"
   case "$region" in cn) return 0 ;; global) return 1 ;; esac

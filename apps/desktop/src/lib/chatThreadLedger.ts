@@ -1,5 +1,5 @@
 import type { ConvEvent } from "@herdr-pocket/protocol";
-import { mergeConvEvents, KEEP_EVENTS, type ChatRow } from "./chatFold";
+import { areConvEventListsEquivalent, mergeConvEvents, KEEP_EVENTS, type ChatRow } from "./chatFold";
 import type { CapturedCommandEntry, OutgoingSend } from "./chatQueue";
 import { interleaveOptimisticSends, type ReconcileOutgoingResult } from "./chatQueueLogic";
 
@@ -40,7 +40,9 @@ export function advanceChatThread(
   }
   const events = mergeConvEvents(base, incoming, mode === "older"
     ? { maxEvents: Math.max(KEEP_EVENTS, base.length + incoming.length) } : undefined);
-  if (same && events === prev.events && provisional === prev.provisional) return prev;
+  if (same && provisional === prev.provisional && (events === prev.events || areConvEventListsEquivalent(prev.events, events))) {
+    return prev;
+  }
   return provisional ? { sessionKey, events, provisional } : { sessionKey, events };
 }
 

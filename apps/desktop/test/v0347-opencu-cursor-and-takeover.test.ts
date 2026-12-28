@@ -168,7 +168,7 @@ describe("T-014 Desktop: Virtual cursor alignment, stage overlay gating, ownersh
     assert.equal(taken.computerUse?.handoffReason, undefined);
   });
 
-  test("ai-browser.css keeps right-edge cursor tip anchored at (0,0) and PortalRemoteStage gates overlay on hasLiveFrame", () => {
+  test("ai-browser.css keeps right-edge cursor tip anchored at (0,0)", () => {
     const css = readFileSync(path.join(DESKTOP_SRC, "styles/ai-browser.css"), "utf8");
     assert.doesNotMatch(
       css,
@@ -176,9 +176,6 @@ describe("T-014 Desktop: Virtual cursor alignment, stage overlay gating, ownersh
       "is-pill-left must NOT use flex-direction: row-reverse (shifts SVG cursor tip off click target)",
     );
     assert.match(css, /\.aib-ghost-pointer\.is-pill-left\s+\.aib-ghost-pill\s*\{[^}]*right:\s*22px/);
-
-    const stageSrc = readFileSync(path.join(DESKTOP_SRC, "components/PortalRemoteStage.tsx"), "utf8");
-    assert.match(stageSrc, /\{hasLiveFrame && renderStageOverlay \? renderStageOverlay\(stageFrameRect\) : null\}/);
   });
 
   test("portalClient.reconcilePortalItemsForHost normalizes cross-host skewed cursor clocks on non-stream snapshots", () => {

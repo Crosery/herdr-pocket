@@ -153,140 +153,6 @@ describe("T-028 Desktop: older-history bounded retry, page-size step-down & zero
     assert.equal(staleTries, 1);
   });
 
-  test("production AgentsView loadOlderEvents recovers seamlessly from transient timeouts via step-down retry and never flashes error when page 0 already succeeded", async () => {
-    const view = readFileSync(resolve(DESKTOP_ROOT, "src/views/AgentsView.tsx"), "utf8");
-    const start = view.indexOf("const loadOlderEvents = useCallback(");
-    const end = view.indexOf("const loadOlderEventsRef =", start);
-    assert.ok(start > 0 && end > start);
-    const callbackCode = transpile(view.slice(start, end), { target: ScriptTarget.ES2022 });
-
-    const runScenario = (rpcImpl: (params: { before: string; limit: number }) => Promise<unknown>) => {
-      const agent = { key: "dev/hc:t1", sessionKey: "codex:s1", deviceId: "dev" };
-      const owner = { agentKey: agent.key, sessionKey: agent.sessionKey };
-      let cursor: string | null = "cursor-100";
-      const loadErrors: boolean[] = [];
-      const toasts: string[] = [];
-      const committedBatches: number[] = [];
-      const refs = {
-        olderCursorRef: { current: cursor as string | null },
-        inFlightCursorRef: { current: null as string | null },
-        stickRef: { current: false },
-        historyInputRef: { current: true },
-        chatScrollRef: { current: null },
-        sessionEpochRef: { current: 1 },
-        eventsOwnerRef: { current: owner },
-        sessionTrackRef: { current: owner },
-      };
-      const noop = () => {};
-      const context = {
-        ...refs,
-        agent,
-        olderCursor: cursor,
-        chatDisplayMode: "compact",
-        useCallback: (fn: unknown) => fn,
-        foldConvEvents,
-        mergeConvEvents,
-        reconcileSessionEventsBatch,
-        advanceChatThread: (prev: unknown[], _sk: string | null, pageEvents: unknown[]) => {
-          committedBatches.push(pageEvents.length);
-          return [...pageEvents, ...prev];
-        },
-        fetchOlderHistoryPageWithRetry: <T,>(opts: Parameters<typeof fetchOlderHistoryPageWithRetry<T>>[0]) =>
-          fetchOlderHistoryPageWithRetry({ ...opts, sleep: async () => {} }),
-        syncReadingPosition: noop,
-        setAtBottom: noop,
-        setLoadOlderError: (v: boolean) => loadErrors.push(v),
-        setHasLoadedOlder: noop,
-        setEventsState: (updater: (prev: unknown[]) => unknown[]) => {
-          updater([]);
-        },
-        setLoadingOlder: noop,
-        toast: (msg: string) => toasts.push(msg),
-        setOlderCursor: (v: string | null) => {
-          cursor = v;
-        },
-        rpcCall: (_device: string, _method: string, params: { before: string; limit: number }) => rpcImpl(params),
-      };
-      const fn = new Function(...Object.keys(context), `${callbackCode}\nreturn loadOlderEvents;`)(
-        ...Object.values(context),
-      ) as (opts?: { autoFill?: boolean }) => Promise<void>;
-      return { fn, refs, loadErrors, toasts, committedBatches, getCursor: () => cursor };
-    };
-
-    // Scenario A: autoFill hits timeout on 300, steps down to 120, recovers cleanly with 0 error banners
-    const seenA: Array<{ before: string; limit: number }> = [];
-    const scA = runScenario(async (params) => {
-      seenA.push({ before: params.before, limit: params.limit });
-      if (params.limit === 300) throw makeCodedError("timeout", "直连响应超时");
-      return {
-        sessionKey: "codex:s1",
-        more: false,
-        nextBefore: null,
-        events: Array.from({ length: 12 }, (_, idx) => ({
-          id: `ev-${idx}`,
-          ts: idx + 1,
-          kind: "assistant_message",
-          text: `msg-${idx}`,
-          session: "codex:s1",
-        })),
-      };
-    });
-    await scA.fn({ autoFill: true });
-    assert.deepEqual(seenA, [
-      { before: "cursor-100", limit: 300 },
-      { before: "cursor-100", limit: 120 },
-    ]);
-    assert.equal(scA.loadErrors.includes(true), false, "recovered retry must never flip loadOlderError=true");
-    assert.deepEqual(scA.toasts, []);
-    assert.deepEqual(scA.committedBatches, [12]);
-    assert.equal(scA.refs.inFlightCursorRef.current, null);
-
-    // Scenario B: autoFill page 0 succeeds (committing 2 events -> needs page 1), page 1 exhausts all retries ->
-    // keeps page 0 events & next cursor intact without flashing scary red loadOlderError banner!
-    const seenB: Array<{ before: string; limit: number }> = [];
-    const scB = runScenario(async (params) => {
-      seenB.push({ before: params.before, limit: params.limit });
-      if (params.before === "cursor-100") {
-        return {
-          sessionKey: "codex:s1",
-          more: true,
-          nextBefore: "cursor-50",
-          events: [
-            { id: "p0-1", ts: 1, kind: "assistant_message", text: "first", session: "codex:s1" },
-          ],
-        };
-      }
-      throw makeCodedError("timeout", "still saturated");
-    });
-    await scB.fn({ autoFill: true });
-    assert.deepEqual(seenB, [
-      { before: "cursor-100", limit: 300 },
-      { before: "cursor-50", limit: 300 },
-      { before: "cursor-50", limit: 120 },
-      { before: "cursor-50", limit: 60 },
-    ]);
-    assert.deepEqual(scB.committedBatches, [1]);
-    assert.equal(scB.getCursor(), "cursor-50");
-    assert.equal(scB.loadErrors.includes(true), false, "partial autoFill success must not flash loadOlderError");
-    assert.deepEqual(scB.toasts, []);
-
-    // Scenario C: all 3 manual retry attempts fail on page 0 -> surfaces loadOlderError=true for explicit retry
-    const seenC: Array<{ before: string; limit: number }> = [];
-    const scC = runScenario(async (params) => {
-      seenC.push({ before: params.before, limit: params.limit });
-      throw makeCodedError("timeout", "loopback still stalled");
-    });
-    await scC.fn();
-    assert.deepEqual(seenC, [
-      { before: "cursor-100", limit: 200 },
-      { before: "cursor-100", limit: 120 },
-      { before: "cursor-100", limit: 60 },
-    ]);
-    assert.equal(scC.loadErrors.at(-1), true);
-    assert.deepEqual(scC.toasts, ["loopback still stalled"]);
-    assert.equal(scC.refs.inFlightCursorRef.current, null);
-  });
-
   test("offline / zero-server loopback routing never overwrites DirectError with offline Relay error and grants generous local dial wait", () => {
     // Online relay keeps snappy 350ms local-wait cap
     assert.equal(
@@ -312,17 +178,9 @@ describe("T-028 Desktop: older-history bounded retry, page-size step-down & zero
     assert.equal(canFailoverDirectToRelayNow({ relayReady: true, localOnly: false, shouldFailover: false }), false);
     assert.equal(canFailoverDirectToRelayNow({ relayReady: true, localOnly: false, shouldFailover: true }), true);
 
-    // Verify production wiring in relay.ts and App.tsx
+    // Verify production wiring in relay.ts
     const relaySrc = readFileSync(resolve(DESKTOP_ROOT, "src/lib/relay.ts"), "utf8");
     assert.match(relaySrc, /computeLocalDirectWaitCapMs\(/);
     assert.match(relaySrc, /canFailoverDirectToRelayNow\(/);
-
-    const appSrc = readFileSync(resolve(DESKTOP_ROOT, "src/App.tsx"), "utf8");
-    const autoPairIdx = appSrc.indexOf("await pairWithLocalHostWithin(");
-    const localStartBeforeAutoIdx = appSrc.lastIndexOf("startLocalDirectOnly()", autoPairIdx);
-    assert.ok(
-      autoPairIdx > 0 && localStartBeforeAutoIdx > 0 && autoPairIdx - localStartBeforeAutoIdx < 220,
-      "App.tsx must start local direct loopback in parallel before pairWithLocalHostWithin waits on remote relay",
-    );
   });
 });

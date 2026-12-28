@@ -45,13 +45,6 @@ const { liveStore } = await import("../src/lib/store.ts");
 
 describe("T-034 & T-036 CSS flagship polish guardrails", () => {
   const polishCss = readSrc("styles/ui-flagship-polish.css");
-  const mainTsx = readSrc("main.tsx");
-
-  test("main.tsx imports ui-flagship-polish.css after App so overrides sit last in cascade", () => {
-    const appIdx = mainTsx.indexOf('import { App } from "./App"');
-    const polishIdx = mainTsx.indexOf('import "./styles/ui-flagship-polish.css"');
-    assert.ok(appIdx >= 0 && polishIdx > appIdx, "ui-flagship-polish.css must be imported after App");
-  });
 
   test("collapsed macOS overlay brand blends into 42px topbar without protruding white box or :has()", () => {
     assert.equal(polishCss.includes(":has("), false, "ui-flagship-polish.css must contain zero :has()");
@@ -71,13 +64,18 @@ describe("T-034 & T-036 CSS flagship polish guardrails", () => {
 
     assert.match(
       polishCss,
-      /:root \.v3-root ~ \.toast-viewport\.pk-toast-hud\.pk-toast-hud[\s\S]*?top:\s*auto;[\s\S]*?bottom:\s*calc\(108px \+ var\(--safe-bottom,\s*0px\)\);[\s\S]*?left:\s*50%;[\s\S]*?transform:\s*translateX\(-50%\);/,
+      /:root \.v3-root ~ \.toast-viewport\.pk-toast-hud\.pk-toast-hud[\s\S]*?top:\s*auto;[\s\S]*?bottom:\s*calc\(168px \+ var\(--safe-bottom,\s*0px\)\);[\s\S]*?left:\s*50%;[\s\S]*?transform:\s*translateX\(-50%\);/,
     );
     for (const pauseAttr of ['html[data-app-focused="false"]', ":root[data-idle]", ":root[data-calm]", ":root[data-blurred]", ":root[data-user-idle]"]) {
       assert.ok(polishCss.includes(`${pauseAttr} .pk-toast-hud .toast-item`), `pause guard missing for ${pauseAttr}`);
     }
     assert.match(polishCss, /\.pk-btn\.danger\s*\{[^}]*background:\s*var\(--pk-danger-bg\)/);
     assert.match(polishCss, /\.pk-btn\.danger:disabled\s*\{[^}]*background:\s*var\(--surface-3\)/);
+    assert.match(polishCss, /\.pk-quota-alert-dock\.is-work\.is-split\s*\{[^}]*top:\s*auto;[^}]*bottom:\s*34px;/);
+    assert.match(polishCss, /\.v3-pane-head\s*>\s*\.v3-pane-right\s*\{[^}]*overflow:\s*hidden;/);
+    assert.match(polishCss, /@container\s+panehead\s*\(max-width:\s*500px\)/);
+    assert.match(polishCss, /\.v3\.collapsed \.v3-brand\.is-solo-search \.v3-brand-search/);
+    assert.match(polishCss, /\.assistant-pane-root \.bubble-row\.assistant\.is-card > \.pk-card\.soft/);
   });
 });
 

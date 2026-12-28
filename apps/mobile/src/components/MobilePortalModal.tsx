@@ -16,6 +16,7 @@ import {
   type PortalStreamEvent, type RemoteWindowInfo,
 } from "@herdr-pocket/protocol";
 import { encodeBytesToBase64Native } from "../lib/direct";
+import { resolvePortalRotateTransform } from "../lib/portalRotateTransform";
 import { MobilePortalFreezeWatch, MobilePortalInputWatch, type MobileFreezeBannerState } from "../lib/portalFreezeWatch";
 import {
   MobileFastReprobeScheduler, computeMobileZoomScale, enforceMobileRoutePreferenceOnActiveLink,
@@ -23,11 +24,7 @@ import {
 } from "../lib/routeMemory";
 import { MobilePortalControlsBar } from "./MobilePortalControlsBar";
 import { MobileAiCursorOverlay as MobileAiCursorOverlayView, type MobileAiCursorOverlayProps } from "./MobileAiCursorOverlay";
-import {
-  computeMobileContainedBox,
-  mapMobileContainedTap,
-  stepMobileTrackpadCursor,
-} from "../lib/portalCursorMath";
+import { computeMobileContainedBox, mapMobileContainedTap, stepMobileTrackpadCursor } from "../lib/portalCursorMath";
 import { HTML_SNIPPET_BYTES, mobileHtmlSummary } from "../lib/portalHtml";
 import { isAbortError, loadFileFull } from "../lib/fileFullLoad";
 import {
@@ -2817,7 +2814,7 @@ function MobilePortalModalContent({
             height: stageGeom.height,
             position: "relative",
             overflow: "hidden",
-            transform: rotated ? [{ rotate: "90deg" }] : [],
+            transform: resolvePortalRotateTransform(rotated),
           }}
         >
           <PortalFrameStage key={surfaceEpoch} ref={stageRef} deviceId={deviceId} zoom={zoom} panOffsetX={panOffsetX} panOffsetY={panOffsetY} onAckFrame={handleStageAckFrame} onFrameVisualReady={handleStageVisualReady} />

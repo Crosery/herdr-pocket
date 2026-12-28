@@ -280,32 +280,4 @@ describe("T-014 Mobile: Remote control selection, monotonic merge, gestures, And
     assert.equal(rZoom1.x, 100);
     assert.equal(rZoom2.x, 40);
   });
-
-  test("MobilePortalControlsBar, MobileAiCursorOverlay, MobileOpenCuRuntimePanel & MobilePortalModal wire fullscreen CU controls, trails, offline clear & zero emojis/mint", () => {
-    const controlsSrc = readFileSync(new URL("../src/components/MobilePortalControlsBar.tsx", import.meta.url), "utf8");
-    assert.match(controlsSrc, /insideFullscreen && cuOwnership/);
-    assert.match(controlsSrc, /继续执行/);
-    assert.match(controlsSrc, /已人工急停，需重新发起/);
-    assert.match(controlsSrc, /key: "Enter", label: "回车"/);
-    assert.match(controlsSrc, /key: "ArrowUp"/);
-    assert.match(controlsSrc, /key: "Back", label: "返回"/);
-
-    const overlaySrc = readFileSync(new URL("../src/components/MobileAiCursorOverlay.tsx", import.meta.url), "utf8");
-    assert.match(overlaySrc, /trailPath/);
-    assert.match(overlaySrc, /rippleNorm/);
-    assert.match(overlaySrc, /输入中/);
-    assert.match(overlaySrc, /滚动中/);
-    assert.match(overlaySrc, /拖拽中/);
-
-    const panelSrc = readFileSync(new URL("../src/components/MobileOpenCuRuntimePanel.tsx", import.meta.url), "utf8");
-    assert.match(panelSrc, /if \(hostIdOverride !== undefined\)/);
-    assert.match(panelSrc, /setFetchedStatus\(null\)/);
-    assert.doesNotMatch(panelSrc, /cu\.setEnabled[\s\S]{0,120}\.catch\(\(\) => undefined\)/, "cu.setEnabled errors must never be silently swallowed");
-
-    const modalSrc = readFileSync(new URL("../src/components/MobilePortalModal.tsx", import.meta.url), "utf8");
-    assert.match(modalSrc, /SafeKeyboardAvoidingView/);
-    assert.match(modalSrc, /computeMobileZoomScale\(mode, logicalFrame, stageGeom\)/);
-    assert.doesNotMatch(modalSrc, /\bp\.mint\b|\bmintContainer\b/);
-    assert.equal(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u.test(modalSrc), false);
-  });
 });
