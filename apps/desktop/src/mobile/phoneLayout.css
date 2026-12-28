@@ -1,0 +1,364 @@
+/* The dock consumes its own safe inset once, in flow. Never translate it over content. */
+.mp-shell.is-v3 .phone-dock {
+  flex: none;
+  width: 100%;
+  padding-bottom: max(12px, var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
+  background: var(--surface);
+  border-top: 1px solid var(--divider);
+}
+html[data-kb-open="true"] .mp-shell.is-v3 .phone-dock { display: none; }
+.phone-strip {
+  display: flex;
+  margin: 0 auto;
+  width: min(100%, 720px);
+  height: 60px;
+  flex: none;
+  background: var(--surface);
+}
+.phone-slot {
+  appearance: none;
+  background: none;
+  border: 0;
+  min-width: 0;
+  padding: 0;
+  display: flex;
+  flex: 1 1 0;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  font-size: 11px;
+  line-height: 1.2;
+  font-weight: 550;
+  color: var(--muted);
+  -webkit-tap-highlight-color: transparent;
+}
+button.phone-slot { cursor: pointer; }
+.phone-slot.is-active { color: var(--accent-text); font-weight: 700; }
+.phone-slot-icon { position: relative; display: grid; place-items: center; }
+.phone-slot.is-active .phone-slot-icon svg { fill: var(--accent-soft); }
+.phone-badge {
+  min-width: 18px;
+  height: 18px;
+  display: inline-grid;
+  place-items: center;
+  padding: 0 4px;
+  font-weight: 700;
+  font-size: 10px;
+  line-height: 1;
+  color: var(--on-primary);
+  background: var(--primary);
+  border: 1px solid var(--surface);
+  border-radius: 99px;
+}
+.phone-slot-icon .phone-badge { position: absolute; top: -5px; right: -14px; }
+
+/* Symmetric side columns preserve the persona's center even with the extra settings action. */
+.phone-home,
+.phone-settings {
+  min-height: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  position: relative;
+}
+/* The expanded call replaces the timeline. Do not leave the covered composer or
+   message actions in touch and keyboard navigation behind the call controls. */
+.phone-home .assistant-pane-root:has(> .call-overlay) > :is(.assistant-pane-header, .asst-stage-lower) {
+  visibility: hidden;
+  pointer-events: none;
+}
+.phone-home .mp-exp-asst-row {
+  display: grid;
+  grid-template-columns: 84px minmax(0, 1fr) 84px;
+  gap: 4px;
+}
+.phone-home .mp-exp-asst-row > :first-child,
+.phone-home .mp-exp-bell-btn { justify-self: start; width: 40px; height: 40px; }
+.phone-home .phone-home-settings {
+  position: absolute;
+  right: 14px;
+  top: calc(var(--safe-top, env(safe-area-inset-top, 0px)) + 10px);
+  width: 40px;
+  height: 40px;
+  background: var(--surface-2);
+  border-radius: 50%;
+}
+.has-top-banner .phone-home .phone-home-settings { top: 10px; }
+.mp-shell.is-v3 .mp-exp-topbar { min-width: 0; }
+.mp-shell.is-v3 .mp-exp-topbar > :first-child { min-width: 0; }
+.phone-heading {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) 44px;
+  align-items: center;
+  padding: calc(4px + var(--safe-top, env(safe-area-inset-top, 0px))) 12px 4px;
+}
+.has-top-banner .phone-heading { padding-top: 4px; }
+.phone-heading .pk-icon-btn { width: 44px; height: 44px; }
+.phone-heading h1 { margin: 0; font-size: 18px; font-weight: 720; text-align: center; color: var(--ink); }
+.phone-settings-scroll[hidden] { display: none; }
+.phone-settings .phone-settings-scroll { padding: 8px 16px 0; }
+.phone-settings-inner, .phone-detail { width: min(100%, 620px); margin-inline: auto; }
+.phone-group h2,
+.phone-preview-label {
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 20px;
+  color: var(--muted);
+}
+.phone-group h2 { margin: 20px 4px 8px; }
+.phone-inset {
+  border-radius: 19px;
+  background: var(--surface);
+  border: 1px solid var(--divider);
+  overflow: hidden;
+}
+.phone-hero { padding: 16px; border-color: var(--line-pink, var(--divider)); }
+.phone-hero > :first-child {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 15px;
+  margin-bottom: 13px;
+}
+.phone-hero > :first-child svg,
+.phone-hero > :first-child small { color: var(--accent-text); }
+.phone-hero > :first-child small { margin-left: auto; font-size: 13px; }
+.phone-choice {
+  display: flex;
+  padding: 3px;
+  gap: 3px;
+  background: var(--surface-3);
+  border-radius: 99px;
+}
+.phone-choice button {
+  flex: 1;
+  min-width: 0;
+  min-height: 38px;
+  padding: 4px;
+  border: none;
+  border-radius: inherit;
+  background: transparent;
+  color: var(--muted);
+  font-size: 14px;
+  font-weight: 650;
+  cursor: pointer;
+}
+.phone-choice button[aria-pressed="true"] {
+  color: var(--accent-text);
+  background: var(--surface);
+  box-shadow: var(--shadow-sm);
+}
+.phone-setting-row, .phone-reorder-link {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  position: relative;
+  width: 100%;
+  min-width: 0;
+  min-height: 50px;
+  padding: 10px 12px 10px 16px;
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  font-weight: 550;
+  font-size: 15px;
+  text-align: left;
+  cursor: pointer;
+}
+.phone-setting-row + .phone-setting-row::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 48px;
+  right: 0;
+  height: 1px;
+  background: var(--divider);
+}
+.phone-setting-row > svg, .phone-reorder-link > svg { color: var(--accent-text); flex: none; }
+.phone-setting-row > span, .phone-reorder-link > span:first-of-type { flex: 1; min-width: 0; }
+.phone-setting-row > small, .phone-reorder-link small { font-size: 13px; color: var(--muted); font-weight: 450; max-width: 42%; }
+.phone-setting-row > svg:last-child { color: var(--faint); }
+.phone-setting-row:active, .phone-setting-row:hover, .phone-reorder-link:active,
+.phone-choice button:active, button.phone-slot:active { background-color: var(--accent-soft); }
+.phone-inset button:focus-visible, .phone-slot:focus-visible, .phone-drag:focus-visible {
+  outline: 2px solid var(--accent-text);
+  outline-offset: -3px;
+}
+
+/* Keep the four groups legible on tablets, and keep both columns reachable without
+   stretching a single settings row across the full width of a wide screen. */
+@media (min-width: 760px) {
+  .phone-settings-inner {
+    width: min(100%, 880px);
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 18px;
+  }
+  .phone-hero { grid-column: 1 / -1; }
+}
+@media (max-width: 759px) {
+  .mp-shell.is-v3.no-tabs .phone-settings .phone-settings-scroll {
+    container: preferences / size;
+    padding-block: 0 var(--safe-bottom, env(safe-area-inset-bottom, 0px));
+    scrollbar-width: none;
+  }
+  .phone-settings-inner { --touch-row: 44px; }
+  .phone-settings-scroll::-webkit-scrollbar { display: none; }
+  .phone-hero { padding: 8px 12px; }
+  .phone-hero > :first-child { margin-bottom: 6px; }
+  .phone-group h2 { margin: 7px 4px 4px; line-height: 17px; }
+  .phone-group .phone-setting-row { min-height: var(--touch-row); padding-block: 8px; }
+}
+
+/* Short screens should open and settle on whole touch targets. Keep header
+   and row heights on the same grid, and paint dividers inside that grid. */
+@supports (height: round(down, 100cqh, 44px)) {
+  /* Full card + four caption/gutter pairs + thirteen phone targets. */
+  @container preferences (88px <= height < calc(92px + 4 * 30px + 13 * 44px)) {
+    .phone-settings-inner {
+      max-height: round(down, 100cqh, var(--touch-row));
+      overflow-y: auto;
+      scrollbar-width: none;
+      scroll-snap-type: y mandatory;
+    }
+    /* Unlike overflow:hidden, clip does not swallow child snap targets. */
+    .phone-hero, .phone-group .phone-inset { overflow: clip; }
+    .phone-hero {
+      border: none;
+      box-shadow: inset 0 0 0 1px var(--line-pink, var(--divider));
+      padding-block: 0;
+      min-height: calc(2 * var(--touch-row));
+      scroll-snap-align: start;
+    }
+    .phone-hero > :first-child { margin-bottom: 0; min-height: var(--touch-row); }
+    .phone-hero .phone-choice { padding-block: 1px; scroll-snap-align: start; }
+    .phone-group h2 {
+      margin-block: 0;
+      line-height: var(--touch-row);
+      scroll-snap-align: start;
+    }
+    .phone-group .phone-inset { border: none; box-shadow: inset 0 0 0 1px var(--divider); }
+    .phone-group .phone-setting-row { scroll-snap-align: start; }
+  }
+}
+
+/* A settings subpage is narrower than its desktop host. Wrap the tab strip, not
+   the labels, so even the last tab stays reachable next to the guide action. */
+.phone-settings .phone-detail { width: min(100%, 1040px); padding-top: 4px; }
+.phone-detail .row:has(> .assistant-tabs) { flex-wrap: wrap; }
+.phone-detail .segmented.assistant-tabs {
+  min-width: 0;
+  flex-wrap: wrap;
+  flex-basis: 440px !important;
+  overflow: visible;
+  border-radius: 16px;
+}
+.phone-detail .segmented.assistant-tabs button {
+  flex: 1 0 auto;
+  padding-inline: 7px;
+  min-height: 38px;
+}
+.mp-shell.is-v3 .rt-pin-bar:has(> .rt-pin-open-btn) { min-height: 32px; }
+
+/* This layout has no desktop sidebar. Use the available width of
+   the settings pane rather than a desktop window breakpoint to size its rail. */
+@container (width > 720px) {
+  .phone-detail .pv-studio { grid-template-columns: minmax(204px, 232px) minmax(0, 1fr); }
+}
+
+/* PocketModal owns dismissal, focus return and keyboard trapping for every bottom sheet. */
+.pk-dialog.phone-sheet {
+  display: flex;
+  flex-direction: column;
+  padding: 18px 16px;
+  overflow: hidden;
+  max-height: calc(100dvh - var(--safe-top, 0px) - 32px);
+  color: var(--ink);
+  background: var(--surface);
+}
+.phone-sheet .pk-dialog-head { flex-shrink: 0; }
+.phone-sheet .pk-dialog-head .pk-icon-btn { width: 38px; height: 38px; flex: none; }
+.phone-sheet-body, .phone-agenda, .phone-drawer-scroll {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.phone-sheet-body > *, .phone-agenda > *, .phone-drawer-scroll > * { flex-shrink: 0; min-width: 0; }
+.phone-sheet-body p, .phone-agenda p { color: var(--muted); margin: 0; }
+.phone-sheet-body .phone-setting-row { min-height: 48px; padding-inline: 10px; }
+.phone-sheet-body .phone-setting-row + .phone-setting-row::before { left: 10px; }
+.phone-sheet-body .phone-inset { border-radius: 14px; }
+.phone-toggle {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  font-size: 15px;
+}
+.phone-sheet.phone-drawer { background: var(--surface-2); }
+.phone-drawer-scroll { gap: 10px; }
+.phone-reorder-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) repeat(3, 42px);
+  align-items: center;
+  height: 56px;
+  background: var(--surface);
+}
+.phone-reorder-row.shifted { background: var(--accent-soft); }
+.phone-reorder-row .pk-icon-btn, .phone-drag { width: 42px; height: 44px; }
+.phone-reorder-link { padding: 0 4px 0 12px; gap: 8px; }
+.phone-reorder-link small { font-size: 12px; }
+.phone-drag {
+  display: grid;
+  place-items: center;
+  user-select: none;
+  touch-action: none;
+  color: var(--muted);
+  cursor: grab;
+}
+.phone-drag:active { cursor: grabbing; color: var(--accent-text); }
+.phone-preview-label { flex-shrink: 0; min-height: 42px; padding-inline: 4px; }
+.phone-drawer .phone-strip { border-radius: 16px; border: 1px solid var(--divider); }
+.phone-date {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 12px;
+}
+.phone-date strong { display: flex; align-items: center; gap: 6px; }
+.phone-agenda-item {
+  display: grid;
+  gap: 6px;
+  padding: 14px;
+  border-radius: 14px;
+  background: var(--surface-2);
+  overflow-wrap: anywhere;
+}
+.phone-agenda-item small { color: var(--accent-text); }
+.phone-agenda-item > span { color: var(--muted); }
+@media (max-width: 600px) {
+  .pk-dialog.phone-sheet {
+    top: auto;
+    bottom: 0;
+    width: 100%;
+    border-radius: 24px 24px 0 0;
+    padding-bottom: calc(16px + var(--safe-bottom, env(safe-area-inset-bottom, 0px)));
+    transform: translateX(-50%);
+    animation: none;
+  }
+}
+@media (max-width: 360px) {
+  .phone-reorder-row { grid-template-columns: minmax(0, 1fr) repeat(3, 36px); }
+  .phone-reorder-row .pk-icon-btn, .phone-drag { width: 36px; }
+  .phone-reorder-link { gap: 5px; }
+  .phone-home .mp-exp-asst-row { gap: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pk-dialog.phone-sheet { animation: none; }
+  .phone-slot, .phone-choice button, .phone-reorder-row { transition: none; }
+}

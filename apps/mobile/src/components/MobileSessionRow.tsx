@@ -11,6 +11,7 @@
  *   keeping the left edge free for system back-swipe and vertical scroll prioritized.
  * - Long-press triggers in-place preview (never navigates or performs destructive actions).
  */
+import { sessionPreview } from "../lib/sessionAttention";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import * as ReactNative from "react-native";
 import { Pressable, StyleSheet, View } from "react-native";
@@ -237,7 +238,7 @@ export const MobileSessionRow = memo(function MobileSessionRow({
 
   const spaceName = showSpaceName ? agentSpace(agent) : null;
   const originPrefix = [spaceName, hostName].filter(Boolean).join(" · ");
-  const previewText = agent.preview?.trim() || "";
+  const previewText = sessionPreview(agent.preview) || "";
   const semanticTail =
     statusKey === "error"
       ? "出错了"
@@ -245,7 +246,8 @@ export const MobileSessionRow = memo(function MobileSessionRow({
         ? "需要你"
         : null;
   const distinctPreview = previewText && previewText !== semanticTail ? previewText : "";
-  const statusTrailingOrigin = [hostName, spaceName, distinctPreview].filter(Boolean).join(" · ");
+  const statusTrailingOrigin = (distinctPreview && distinctPreview !== agent.preview?.trim()
+    ? [distinctPreview, hostName, spaceName] : [hostName, spaceName, distinctPreview]).filter(Boolean).join(" · ");
   const plainProgress =
     statusKey === "blocked" && inNeedsYouSection
       ? previewText

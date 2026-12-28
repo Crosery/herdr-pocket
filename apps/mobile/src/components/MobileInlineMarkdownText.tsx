@@ -4,20 +4,13 @@
  * Strictly rejects non-HTTP(S) link schemes (`javascript:`, `data:`), wires safe `https?://`
  * links to `Linking.openURL`, and preserves exact plain-text concatenation inside nested `<Text>`.
  */
-import { memo, useMemo } from "react";
-import * as RN from "react-native";
+import { memo, useMemo, useContext } from "react";
 import { Text } from "react-native-paper";
+import { InlineWebText, MarkdownWebContext, openMarkdownWebUrl } from "./MarkdownWebLinks";
 import { parseMobileInlineMarkdownRuns } from "../lib/assistantInlineProse";
 import { fonts, type Palette } from "../theme/tokens";
 
 const SAFE_HTTP_URL_RE = /^https?:\/\//i;
-
-function openSafeMobileUrl(href: string): void {
-  if (!SAFE_HTTP_URL_RE.test(href)) return;
-  const linking = (RN as { Linking?: { openURL?: (url: string) => Promise<unknown> } }).Linking;
-  if (typeof linking?.openURL !== "function") return;
-  void Promise.resolve(linking.openURL(href)).catch(() => {});
-}
 
 export const MobileInlineMarkdownSpans = memo(function MobileInlineMarkdownSpans({
   text,
@@ -32,15 +25,19 @@ export const MobileInlineMarkdownSpans = memo(function MobileInlineMarkdownSpans
   boldFont?: string;
   codeColor?: string;
 }) {
+  const onLinkPress = useContext(MarkdownWebContext);
   const runs = useMemo(() => parseMobileInlineMarkdownRuns(text), [text]);
   const monoColor = codeColor ?? boldColor;
   return (
     <>
       {runs.map((run, idx) => {
+        const content = run.text.includes("://") && run.kind !== "link"
+          ? <InlineWebText text={run.text} color={p.accentText} />
+          : run.text;
         if (run.kind === "bold") {
           return (
             <Text key={idx} style={{ fontFamily: boldFont, color: boldColor }}>
-              {run.text}
+              {content}
             </Text>
           );
         }
@@ -50,14 +47,14 @@ export const MobileInlineMarkdownSpans = memo(function MobileInlineMarkdownSpans
               key={idx}
               style={{ fontFamily: fonts.mono, backgroundColor: p.surface2, color: monoColor }}
             >
-              {` ${run.text} `}
+              {" "}{content}{" "}
             </Text>
           );
         }
         if (run.kind === "italic") {
           return (
             <Text key={idx} style={{ fontStyle: "italic" }}>
-              {run.text}
+              {content}
             </Text>
           );
         }
@@ -67,14 +64,14 @@ export const MobileInlineMarkdownSpans = memo(function MobileInlineMarkdownSpans
             <Text
               key={idx}
               accessibilityRole="link"
-              onPress={() => openSafeMobileUrl(safeHref)}
+              onPress={() => openMarkdownWebUrl(safeHref, onLinkPress)}
               style={{ color: p.accentText, fontFamily: fonts.bodySemi }}
             >
-              {run.text}
+              {content}
             </Text>
           );
         }
-        return <Text key={idx}>{run.text}</Text>;
+        return <Text key={idx}>{content}</Text>;
       })}
     </>
   );

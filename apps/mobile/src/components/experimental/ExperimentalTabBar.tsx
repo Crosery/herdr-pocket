@@ -1,33 +1,25 @@
-/**
- * Translucent floating 3-tab pill navigation for Experimental Mobile UI (`会话 | 助理 | 设置`).
- * Uses `computeV3TabBarMetrics(insets.bottom)`, Pocket palette tokens (zero hardcoded hex),
- * zero emojis, and displays the unified `需要你` badge count on `会话`.
- */
-import { memo } from "react";
+/** Docked navigation. Only an explicit local press can change a route. */
+import { memo, useState } from "react";
 import type { BottomTabBarProps } from "expo-router/js-tabs";
-import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
+import { router } from "expo-router";
+import { StyleSheet, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import type { Agent, AssistantItem, Device, ProjectBotOverviewSnapshot } from "@herdr-pocket/protocol";
-import { CuteIcon, type CuteIconName } from "../icons";
+import type { CuteIconName } from "../icons";
 import { computeV3TabBarMetrics } from "../../lib/layoutMetrics";
 import { useAssistant } from "../../lib/assistant";
-import {
-  computeExperimentalTabNeedsYouCount,
-  countOnlineBlockedNonShellAgents,
-  countPendingAssistantActions,
-  countProjectBotNeedsYou,
-} from "../../lib/experimentalRenderSelectors";
-import {
-  computeNeedsYouBadgeCount,
-  useMobileBotCollaboration,
-} from "../../lib/mobileBotCollaborationClient";
-import { useMobileProjectBots } from "../../lib/mobileProjectBotClient";
-import { useLive } from "../../lib/store";
-import { recordMobileFocusPosition } from "../../lib/uiStateSync";
+import { computeNeedsYouBadgeCount } from "../../lib/mobileBotCollaborationClient";
+import { openAgentGuarded } from "../../lib/mobileNavGuard";
+import { normalizePhoneOrder, type PhoneSlot } from "../../lib/phoneNavigation";
+import { useSettings } from "../../lib/store";
 import { useKeyboardState } from "../../lib/useKeyboardState";
+import { triggerCommitHaptic, useReducedMotionFlag } from "../../theme/pocketMotion";
 import { usePalette } from "../../theme/theme";
-import { fonts, radius } from "../../theme/tokens";
+import { ExperimentalMoreSheet } from "./ExperimentalMoreSheet";
+import { PhoneTabStrip, phoneRoute } from "./PhoneTabStrip";
+import { useSessionInboxCount } from "./useSessionInbox";
 
+/** Legacy three-route descriptor API for callers that provide their own tab layout. */
 export interface ExperimentalTabSpec {
   routeName: "agents" | "index" | "settings";
   label: "会话" | "助理" | "设置";
@@ -103,174 +95,80 @@ function isTabBarHiddenByDescriptor(props: BottomTabBarProps): boolean {
 }
 
 export const ExperimentalTabBar = memo(function ExperimentalTabBar(
-  props: BottomTabBarProps & { bottomOffset?: number; barHeight?: number },
+  props: BottomTabBarProps & { getHandoffKey?: (snapshot?: string) => string | null },
 ) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const { keyboardOpen } = useKeyboardState();
-  const blockedAgents = useLive((s) => countOnlineBlockedNonShellAgents(s.agents, s.devices));
-  const pendingApprovals = useAssistant((s) => countPendingAssistantActions(s.items));
-  const assistantUnread = useAssistant((s) => s.unread);
-  const projectNeedsYou = useMobileProjectBots((s) => countProjectBotNeedsYou(s.overview));
-  const remoteNeedsYouTotal = useMobileBotCollaboration((s) => s.needsYou?.total ?? null);
-
-  // Hide floating tab bar on BOTH iOS and Android while keyboard is open so it never collides with composer.
-  if (keyboardOpen) return null;
-  if (isTabBarHiddenByDescriptor(props)) return null;
+  const reduced = useReducedMotionFlag();
+  const saved = useSettings(s => s.phoneTabOrder);
+  const set = useSettings(s => s.set);
+  const defaultMode = useSettings(s => s.defaultAgentMode);
+  const counts = { agents: useSessionInboxCount(), assistant: useAssistant(s => s.unread) };
+  const [drawer, setDrawer] = useState<{ handoff: string | null } | null>(null);
+  const current = props.state.routes[props.state.index]?.name;
+  const active = current === "index" ? "assistant" : current ?? "";
+  // The mounted application wrapper hides via display:none; standalone bars have no wrapper.
+  if (current === "settings" || isTabBarHiddenByDescriptor(props) || (keyboardOpen && !props.getHandoffKey)) return null;
 
   const metrics = computeV3TabBarMetrics(insets.bottom);
-  const bottomOffset = props.bottomOffset ?? metrics.bottomOffset;
-  const barHeight = props.barHeight ?? metrics.barHeight;
+  const findRoute = (name: string) => props.state.routes.find(r => r.name === name && props.descriptors[r.key]);
+  const order = normalizePhoneOrder(saved).filter(id => id === "calendar" || !!findRoute(phoneRoute(id)));
 
-  const needsYouCount = computeExperimentalTabNeedsYouCount({
-    blockedAgents,
-    pendingApprovals,
-    projectNeedsYou,
-    remoteTotal: remoteNeedsYouTotal,
-  });
-
-  const items = resolveExperimentalTabItems({
-    routes: props.state.routes,
-    activeIndex: props.state.index,
-    needsYouCount,
-    assistantUnread,
-  });
+  function select(id: PhoneSlot | "handoff" | "settings") {
+    if (id === "more") {
+      triggerCommitHaptic(reduced);
+      setDrawer({ handoff: props.getHandoffKey?.() ?? null });
+      return;
+    }
+    setDrawer(null);
+    if (id === "handoff") {
+      // Snapshot at open: do not let a later broadcast silently change the chosen target.
+      const key = drawer?.handoff;
+      if (key && props.getHandoffKey?.(key) === key) openAgentGuarded(router, { key, tab: defaultMode });
+      return;
+    }
+    if (id === "calendar") {
+      triggerCommitHaptic(reduced);
+      router.navigate("/calendar");
+      return;
+    }
+    const route = findRoute(id === "settings" ? id : phoneRoute(id));
+    if (!route) return;
+    const event = props.emitter.emit({ type: "tabPress", target: route.key, canPreventDefault: true });
+    if (!event.defaultPrevented && route.name !== current) {
+      triggerCommitHaptic(reduced);
+      props.navigateToTab(route.key);
+    }
+  }
 
   return (
     <View
       testID="experimental-tab-bar"
-      pointerEvents="box-none"
       style={{
-        alignItems: "center",
-        paddingBottom: bottomOffset,
-        paddingHorizontal: 18,
+        width: "100%", backgroundColor: p.surface,
+        borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: p.divider,
+        paddingLeft: insets.left, paddingRight: insets.right, paddingBottom: metrics.bottomOffset,
       }}
     >
-      <View
-        accessibilityRole="tablist"
-        style={{
-          width: "100%",
-          maxWidth: 332,
-          height: barHeight,
-          borderRadius: radius.pill,
-          flexDirection: "row",
-          alignItems: "center",
-          paddingHorizontal: 6,
-          paddingVertical: 5,
-          gap: 4,
-          backgroundColor: p.glass,
-          borderWidth: 1,
-          borderColor: p.divider,
-          shadowColor: p.shadow,
-          shadowOpacity: p.dark ? 0.34 : 0.12,
-          shadowRadius: 16,
-          shadowOffset: { width: 0, height: 6 },
-          elevation: 6,
+      <PhoneTabStrip
+        active={active} order={order} counts={counts} height={metrics.barHeight}
+        onSelect={select}
+        onHold={id => {
+          if (id === "more" || id === "calendar") { select("more"); return; }
+          const route = findRoute(phoneRoute(id));
+          if (route) props.emitter.emit({ type: "tabLongPress", target: route.key });
         }}
-      >
-        {items.map((item) => {
-          const badgeText = item.badge > 0 ? (item.badge > 99 ? "99+" : String(item.badge)) : null;
-          const color = item.focused ? p.accentText : p.muted;
-          return (
-            <Pressable
-              key={item.key}
-              testID={`experimental-tab-${item.routeName}`}
-              accessibilityRole="tab"
-              accessibilityState={{ selected: item.focused }}
-              accessibilityLabel={badgeText ? `${item.label}，${badgeText} 条待处理` : item.a11y}
-              onPress={() => {
-                const ev = props.emitter.emit({
-                  type: "tabPress",
-                  target: item.key,
-                  canPreventDefault: true,
-                });
-                if (!ev.defaultPrevented) {
-                  if (item.routeName === "agents") {
-                    recordMobileFocusPosition({ workbenchMode: "work" });
-                  } else if (item.routeName === "index") {
-                    recordMobileFocusPosition({ workbenchMode: "assistant", assistantSection: "chat" });
-                  }
-                  if (!item.focused) {
-                    props.navigateToTab(item.key);
-                  }
-                }
-              }}
-              onLongPress={() => {
-                props.emitter.emit({ type: "tabLongPress", target: item.key });
-              }}
-              style={({ pressed }) => ({
-                flex: 1,
-                height: "100%",
-                borderRadius: radius.pill,
-                alignItems: "center",
-                justifyContent: "center",
-                gap: 2,
-                backgroundColor: item.focused
-                  ? p.accentContainer
-                  : pressed
-                    ? p.surface3
-                    : "transparent",
-                borderWidth: item.focused ? StyleSheet.hairlineWidth : 0,
-                borderColor: item.focused ? p.accentBorder : "transparent",
-                transform: [{ scale: pressed ? 0.96 : 1 }],
-              })}
-            >
-              <View style={{ position: "relative", alignItems: "center", justifyContent: "center" }}>
-                <CuteIcon
-                  name={item.icon}
-                  size={20}
-                  color={color}
-                  fill={item.focused ? p.surface : "none"}
-                  strokeWidth={item.focused ? 2.2 : 1.9}
-                />
-                {badgeText ? (
-                  <View
-                    testID={`experimental-tab-badge-${item.routeName}`}
-                    pointerEvents="none"
-                    style={{
-                      position: "absolute",
-                      right: -13,
-                      top: -5,
-                      minWidth: 16,
-                      height: 16,
-                      borderRadius: 8,
-                      paddingHorizontal: 4,
-                      backgroundColor: p.primary,
-                      borderWidth: 1.5,
-                      borderColor: p.surface,
-                      alignItems: "center",
-                      justifyContent: "center",
-                    }}
-                  >
-                    <Text
-                      numberOfLines={1}
-                      style={{
-                        color: p.onPrimary,
-                        fontFamily: fonts.monoBold,
-                        fontSize: 9.5,
-                        lineHeight: 12,
-                      }}
-                    >
-                      {badgeText}
-                    </Text>
-                  </View>
-                ) : null}
-              </View>
-              <Text
-                numberOfLines={1}
-                style={{
-                  fontFamily: item.focused ? fonts.bodyBold : fonts.bodySemi,
-                  fontSize: 10.5,
-                  lineHeight: 13,
-                  color,
-                }}
-              >
-                {item.label}
-              </Text>
-            </Pressable>
-          );
-        })}
-      </View>
+      />
+      {drawer ? (
+        <ExperimentalMoreSheet
+          order={order} active={active} counts={counts} height={metrics.barHeight}
+          canHandoff={!!drawer.handoff}
+          onCommit={phoneTabOrder => set({ phoneTabOrder })}
+          onSelect={select}
+          onDismiss={() => setDrawer(null)}
+        />
+      ) : null}
     </View>
   );
 });

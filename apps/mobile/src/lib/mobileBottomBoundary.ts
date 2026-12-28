@@ -516,6 +516,16 @@ export function createPrimaryActionIntentGuard(): PrimaryActionIntentGuard {
   };
 }
 
+/** A covered pane stays mounted to preserve its list and draft, but must not take input or focus. */
+export function callUnderlayProps(covered: boolean) {
+  return {
+    style: { display: covered ? "none" : "flex" },
+    pointerEvents: covered ? "none" : "auto",
+    accessibilityElementsHidden: covered,
+    importantForAccessibility: covered ? "no-hide-descendants" : "auto",
+  } as const;
+}
+
 // ---------------------------------------------------------------------------
 // Visibility-Driven `需要你` Condensation Helper
 // ---------------------------------------------------------------------------

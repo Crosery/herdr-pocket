@@ -604,10 +604,10 @@ export function PairSuccess({ sub }: { sub?: string }) {
   );
 }
 
-export function SectionHeader({ title, right, dot, dim }: { title: string; right?: ReactNode; dot?: string; dim?: boolean }) {
+export function SectionHeader({ title, right, dot, dim, compact }: { title: string; right?: ReactNode; dot?: string; dim?: boolean; compact?: boolean }) {
   const p = usePalette();
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: space.xs, paddingTop: space.xl, paddingBottom: space.sm, gap: space.sm, opacity: dim ? 0.6 : 1 }}>
+    <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: space.xs, paddingTop: compact ? space.sm : space.xl, paddingBottom: compact ? space.xs : space.sm, gap: space.sm, opacity: dim ? 0.6 : 1 }}>
       {dot ? <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: dot }} /> : null}
       <Text style={{ flex: 1, fontFamily: fonts.bodyBold, color: p.muted, fontSize: 14 }} numberOfLines={1}>
         {title}
@@ -734,6 +734,8 @@ export function PocketStackHeader({ back, options, navigation }: NativeStackHead
   const insets = useSafeAreaInsets();
   const { width } = useWindowDimensions();
   const canGoBack = back != null;
+  const center = options.headerTitleAlign === "center" && canGoBack && !options.headerLeft && !options.headerRight;
+  const backSize = center ? 44 : 40;
   const customLeft = options.headerLeft?.({
     canGoBack,
     tintColor: p.ink,
@@ -745,7 +747,7 @@ export function PocketStackHeader({ back, options, navigation }: NativeStackHead
     customLeft !== undefined ? (
       customLeft
     ) : canGoBack ? (
-      <IconTile icon="back" tone="plain" size={40} onPress={() => goBackFromStackHeader(navigation)} a11y="返回" />
+      <IconTile icon="back" tone="plain" size={backSize} onPress={() => goBackFromStackHeader(navigation)} a11y="返回" />
     ) : null;
 
   const titleText = typeof options.headerTitle === "string" ? options.headerTitle : (options.title ?? "");
@@ -761,7 +763,7 @@ export function PocketStackHeader({ back, options, navigation }: NativeStackHead
           flex: 1,
           minWidth: 0,
           fontFamily: fonts.bodyBold,
-          fontSize: width < 360 ? 17 : 18,
+          fontSize: width < 360 ? 17 : 18, textAlign: center ? "center" : undefined,
           lineHeight: 24,
           color: p.ink,
         }}
@@ -791,7 +793,7 @@ export function PocketStackHeader({ back, options, navigation }: NativeStackHead
     >
       {leftNode}
       {titleNode}
-      {rightNode ? <View style={{ flexShrink: 0 }}>{rightNode}</View> : null}
+      {rightNode ? <View style={{ flexShrink: 0 }}>{rightNode}</View> : center ? <View style={{ width: backSize }} /> : null}
     </View>
   );
 }

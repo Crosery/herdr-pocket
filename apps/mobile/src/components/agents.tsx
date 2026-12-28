@@ -1,3 +1,4 @@
+import { sessionPreview } from "../lib/sessionAttention";
 import { memo } from "react";
 import { Keyboard, Pressable, StyleSheet, View } from "react-native";
 import { Text } from "react-native-paper";
@@ -112,7 +113,7 @@ export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, pla
   const sub = [
     !plainTitle ? sp : null,
     deviceName,
-    agent.preview?.trim() || harnessLook(agent.harness, agent.isShell).label,
+    sessionPreview(agent.preview) || harnessLook(agent.harness, agent.isShell).label,
   ]
     .filter(Boolean)
     .join(" · ");

@@ -5,6 +5,7 @@
  * - `ExperimentalSessionPreviewSheet`: reversible long-press in-place preview preserving `HarnessAvatar`.
  * - `ExperimentalHostManageSheet`: per-host diagnostics, remote desktop, component updates, auto-restore & QR pairing.
  */
+import { sessionPreview } from "../../lib/sessionAttention";
 import { useEffect, useMemo, useSyncExternalStore } from "react";
 import { Pressable, StyleSheet, View } from "react-native";
 import { Text } from "react-native-paper";
@@ -307,7 +308,7 @@ export function ExperimentalSessionPreviewSheet({
           >
             <HarnessAvatar harness={agent.harness} isShell={agent.isShell} dim={!online} size={32} />
             <Text numberOfLines={4} style={{ flex: 1, minWidth: 0, fontSize: 13.5, lineHeight: 20, color: p.ink }}>
-              {agent.preview?.trim() || (online ? agentStatusLabel(agent) : "离线")}
+              {sessionPreview(agent.preview) || (online ? agentStatusLabel(agent) : "离线")}
             </Text>
           </View>
           <View style={{ gap: 2 }}>

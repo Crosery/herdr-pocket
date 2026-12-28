@@ -1,3 +1,4 @@
+import { normalizePhoneOrder, type PhoneTab } from "./phoneNavigation.ts";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { create } from "zustand";
 import { createJSONStorage, persist, type StateStorage } from "zustand/middleware";
@@ -167,8 +168,11 @@ interface SettingsState {
   voiceprint: SavedVoiceprint | null;
   /** First-run real-UI walkthrough progress synced monotonically with the relay (0=new, 1=skipped, 2=done). */
   tutorialStatus: TutorialStatus;
-  /** Opt-in experimental Mobile UI v3 (focused Agents hub, floating pill nav, assistant pulse). */
+  /** Opt-in experimental Mobile UI v3 (session hub, edge-to-edge navigation, assistant pulse). */
   mobileUiV3: boolean;
+  /** Local by design: reordering one phone must not rearrange another device. */
+  phoneTabOrder: PhoneTab[];
+  confirmBrowserLinks: boolean;
   /** Selected mobile living companion character ID (e.g. `xiaoyang`, `xiaoyang-color`, `kuro-cat`, or `live-rig:*`). */
   companionId: string;
   /** Preserved built-in static companion ID for clean fallback when experimental dynamic studio is OFF. */
@@ -230,6 +234,8 @@ export const useSettings = create<SettingsState>()(
       voiceprint: null,
       tutorialStatus: 0,
       mobileUiV3: false,
+      phoneTabOrder: normalizePhoneOrder(null),
+      confirmBrowserLinks: false,
       companionId: "xiaoyang-color",
       lastBuiltInCompanionId: "xiaoyang-color",
       liveAvatarDiyEnabled: false,
@@ -272,6 +278,7 @@ export const useSettings = create<SettingsState>()(
           ...("agentGrouping" in patch
             ? { agentGrouping: normalizeAgentGrouping(patch.agentGrouping) }
             : {}),
+          ...("phoneTabOrder" in patch ? { phoneTabOrder: normalizePhoneOrder(patch.phoneTabOrder) } : {}),
           ...("foldedGroups" in patch
             ? { foldedGroups: normalizeFoldedGroups(patch.foldedGroups) }
             : {}),
@@ -316,6 +323,8 @@ export const useSettings = create<SettingsState>()(
           defaultAgentMode: normalizeDefaultAgentMode(rehydrated?.defaultAgentMode),
           agentGrouping: normalizeAgentGrouping(rehydrated?.agentGrouping),
           foldedGroups: normalizeFoldedGroups(rehydrated?.foldedGroups),
+          phoneTabOrder: normalizePhoneOrder(rehydrated?.phoneTabOrder),
+          confirmBrowserLinks: rehydrated?.confirmBrowserLinks === true,
           portalTrackpadHintSeen: rehydrated?.portalTrackpadHintSeen === true,
           termKittyKeys: rehydrated?.termKittyKeys === true,
           termFontSize:

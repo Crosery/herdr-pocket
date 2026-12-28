@@ -1,18 +1,15 @@
-/**
- * Clever Minimal Settings Screen for Experimental Mobile UI (`mobileUiV3`).
- * - Promoted Top Hero Card: `默认会话视图` (`对话视图` | `终端视图`) persisted in `useSettings.defaultAgentMode`.
- * - Exactly 4 clean inset-grouped sections (9 rows total, zero duplicates, zero desktop-only `portalDisplayMode`,
- *   progressive disclosure on notifications & voice, per-host actions inside `已配对电脑` sheet).
- */
+/** Session-independent preferences; model, memory and team tools stay one level deeper. */
 import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
-import { Pressable, ScrollView, View } from "react-native";
+import * as Native from "react-native";
+import { Pressable, View } from "react-native";
 import { Text } from "react-native-paper";
 import { router, type Href } from "expo-router";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { ExperimentalSettingsView } from "./ExperimentalSettingsView";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import {
   BUILTIN_AGENT_ICON_THEMES,
   PROTOCOL_VERSION,
+  RELEASE_REPO,
   getOfficialAssistantPluginMeta,
   isPrereleaseVersion,
   normalizeAgentIconThemeId,
@@ -26,12 +23,12 @@ import { MobilePortalModal } from "../MobilePortalModal";
 import { PocketButton, PocketDialog, PocketSegmented, PocketSheet, PocketSpinner } from "../pocket";
 import { Row, RowDivider, Toggle } from "../rows";
 import { StatusIndicatorSkinPickerSheet } from "../StatusIndicatorGlyph";
-import { Card, HarnessAvatar, PageBackground, PageTitle, SectionHeader } from "../ui";
+import { HarnessAvatar, PageBackground } from "../ui";
 import { alertsInBackground, alertsSupported, askNotificationPermission, useAlerts } from "../../lib/alerts";
 import { loadAssistant, loadAssistantSettings, pushGlobalAppearanceSettings, setAssistantConfirm, setTeaHouseEnabled, updateAssistantPlugins, useAssistant } from "../../lib/assistant";
-import { getActiveMobileThemePack, getAvailableMobileThemes, useExtensions } from "../../lib/extensions";
+import { getAvailableMobileThemes, useExtensions } from "../../lib/extensions";
 import { findPendingPluginRepairCta, type MobilePluginConfigWithReuse } from "../../lib/mobilePluginZeroBurdenHelper";
-import { computeV3TabBarMetrics, horizontalPad } from "../../lib/layoutMetrics";
+import type { PhoneSetting } from "../../lib/phoneSettings";
 import { isMockServer } from "../../lib/mock";
 import { resolveAssistantDisplayName } from "../../lib/mobileCompanion";
 import { classifyMobileServerMode } from "../../lib/mobileUiHelpers";
@@ -57,7 +54,7 @@ const THEME_LABEL: Record<ThemeMode, string> = { system: "跟随系统", light: 
 const SCALE_LABEL: Record<number, string> = { 0.85: "小", 1: "标准", 1.15: "大", 1.3: "特大" };
 const CHAT_MODE_LABEL = { compact: "精简", standard: "标准", expanded: "全展示" } as const;
 const LINK_TEXT = { idle: "未连接", connecting: "连接中…", online: "已连接", offline: "重连中", unauthorized: "授权失效" } as const;
-type OpenSheet = "hosts" | "appearance" | "alerts" | "voice" | "assistant" | "labs" | "diagnostics" | "about" | null;
+type OpenSheet = Exclude<PhoneSetting, "chat" | "support"> | null;
 
 function InlineHostRestore({ host }: { host: Device }) {
   const online = useLive((s) => s.link === "online");
@@ -76,9 +73,12 @@ function InlineHostRestore({ host }: { host: Device }) {
   );
 }
 
-export function ExperimentalSettingsScreen() {
+export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } = {}) {
   const p = usePalette();
-  const insets = useSafeAreaInsets();
+  const [supportError, setSupportError] = useState(false);
+  const termView = useSettings(s => s.termViewMode);
+  const showShells = useSettings(s => s.showShells);
+  const confirmLinks = useSettings(s => s.confirmBrowserLinks);
   const server = useSettings((x) => x.server);
   const themeMode = useSettings((x) => x.themeMode);
   const textScale = useSettings((x) => x.textScale);
@@ -140,10 +140,6 @@ export function ExperimentalSettingsScreen() {
   const serverMode = classifyMobileServerMode(server);
   const assistantName = resolveAssistantDisplayName(assistantCustomName);
   const allThemes = getAvailableMobileThemes({ ...useExtensions.getState(), activeThemeId, installedThemes });
-  const activePack = getActiveMobileThemePack({ ...useExtensions.getState(), activeThemeId, installedThemes });
-  const v3Bar = computeV3TabBarMetrics(insets.bottom);
-  const padLeft = horizontalPad(space.lg, insets.left);
-  const padRight = horizontalPad(space.lg, insets.right);
   const voiceMasterOn = voiceDenoise || voiceFilter;
   const openCuEnabled = extPlugins?.computerUse === true;
   const aiBrowserEnabled = extPlugins?.aiBrowser === true || assistantPlugins?.browser === true;
@@ -167,13 +163,6 @@ export function ExperimentalSettingsScreen() {
     </View>
   );
 
-  const valuePill = (text: string, accent = false) => (
-    <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-      <Text numberOfLines={1} style={{ fontSize: 13, fontFamily: accent ? fonts.bodyBold : fonts.bodySemi, color: accent ? p.accentText : p.muted, maxWidth: 132 }}>{text}</Text>
-      <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint} />
-    </View>
-  );
-
   const handleDefaultModeChange = (next: DefaultAgentMode) => {
     set({ defaultAgentMode: next });
     recordMobileAgentViewMode("__default__", next, { updateDefault: true });
@@ -181,72 +170,51 @@ export function ExperimentalSettingsScreen() {
 
   return (
     <PageBackground>
-      <ScrollView
-        testID="experimental-settings-screen"
-        scrollIndicatorInsets={{ bottom: v3Bar.scrollBottomPadding }}
-        contentContainerStyle={{ paddingTop: insets.top + space.lg, paddingLeft: padLeft, paddingRight: padRight, paddingBottom: v3Bar.scrollBottomPadding + space.lg }}
-      >
-        <PageTitle sub={`${assistantName} · 简洁设置`}>设置</PageTitle>
+      <ExperimentalSettingsView
+        mode={defaultAgentMode} onMode={handleDefaultModeChange}
+        onBack={onBack}
+        embeddedTitles={onBack ? undefined : EXPERIMENTAL_SETTINGS_SECTIONS.map(group => group.title)}
+        values={{
+          hosts: hosts.length ? `${onlineHostsCount}/${hosts.length} 在线` : "尚未配对",
+          pair: "扫码或邀请",
+          diagnostics: demo ? "演示模式" : LINK_TEXT[link],
+          appearance: THEME_LABEL[themeMode],
+          alerts: alertsSupported ? (alertsOn ? "已开启" : "已关闭") : undefined,
+          voice: voiceprintSupported || demo ? (voiceMasterOn ? "已增强" : "原声") : "通话设置",
+          terminal: termView === "read" ? "阅读" : termView === "fit" ? "适应宽度" : "自动",
+          chat: `${CHAT_MODE_LABEL[chatDisplayMode]} · ${SCALE_LABEL[textScale] ?? "标准"}字号`,
+          browser: confirmLinks ? "打开前确认" : "直接打开",
+          assistant: assistantName,
+          labs: mobileUiV3 ? "实验版" : "经典版",
+          support: "问题反馈",
+          about: release ? "有新版本" : `v${currentVersion()}`,
+        }}
+        onOpen={id => {
+          if (id === "chat") router.push("/display-settings" as Href);
+          else if (id === "voice" && !voiceprintSupported && !demo) router.push("/assistant-config/voice");
+          else if (id === "support") void Native.Linking.openURL(`https://github.com/${RELEASE_REPO}/issues`).catch(() => setSupportError(true));
+          else setOpenSheet(id);
+        }}
+      />
+      <PocketDialog visible={supportError} title="无法打开浏览器" body="请检查是否已设置默认浏览器。"
+        onDismiss={() => setSupportError(false)} actions={[{ label: "知道了", onPress: () => setSupportError(false) }]} />
 
-        {/* Promoted Top Hero Card: 默认会话视图 (对话视图 | 终端视图) */}
-        <Card style={{ marginTop: space.md, padding: space.md, gap: space.sm }}>
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
-            <View style={{ flex: 1, minWidth: 0 }}>
-              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink }}>默认会话视图</Text>
-              <Text style={{ fontSize: 12, color: p.muted, marginTop: 2 }}>点击会话时优先进入的视图，会话内可随时一键切换</Text>
-            </View>
-            <MaterialCommunityIcons name={defaultAgentMode === "terminal" ? "console" : "message-text-outline"} size={20} color={p.accentText} />
-          </View>
-          <PocketSegmented
-            value={defaultAgentMode}
-            onChange={handleDefaultModeChange}
-            segments={[{ value: "chat", label: "对话视图" }, { value: "terminal", label: "终端视图" }]}
-          />
-        </Card>
-
-        <SectionHeader title="电脑与连接" />
-        <Card style={{ paddingVertical: space.xs }}>
-          <Row icon="laptop" title="已配对电脑" sub={hosts.length > 0 ? `${hosts.length} 台设备 · 硬件、组件更新与重启恢复` : "扫码接入你的开发电脑"} right={valuePill(`${onlineHostsCount} 台在线`, onlineHostsCount > 0)} onPress={() => setOpenSheet("hosts")} />
-        </Card>
-
-        <SectionHeader title="外观与提醒" />
-        <Card style={{ paddingVertical: space.xs }}>
-          <Row icon="palette-outline" title="外观与主题" sub={activePack?.nameZh ?? "极简纯白"} right={valuePill(THEME_LABEL[themeMode])} onPress={() => setOpenSheet("appearance")} />
-          <RowDivider />
-          <Row icon="bell-outline" title="通知与提醒" sub={alertsOn ? (alertsInBackground ? "后台保持提醒" : "前台打开时提醒") : "仅在打开 App 时查看"} right={valuePill(alertsOn ? "已开启" : "已关闭", alertsOn)} onPress={() => setOpenSheet("alerts")} />
-          <RowDivider />
-          <Row icon="microphone-outline" title="语音与听写" sub={voiceMasterOn ? (voiceprint ? "降噪与声纹过滤已就绪" : "通话降噪已开启") : "已关闭增强处理"} right={valuePill(voiceMasterOn ? "已开启" : "已关闭")} onPress={() => setOpenSheet("voice")} />
-        </Card>
-
-        <SectionHeader title="对话与助理" />
-        <Card style={{ paddingVertical: space.xs }}>
-          <Row icon="account-group-outline" title="助理与团队" sub={`${assistantName} 形象、模型、团队助理、记忆与扩展`} right={valuePill(assistantName)} onPress={() => setOpenSheet("assistant")} />
-          <RowDivider />
-          <Row icon="format-size" title="显示与排版" sub={`${SCALE_LABEL[textScale] ?? "标准"}字号 · ${CHAT_MODE_LABEL[chatDisplayMode]}`} right={valuePill(`${SCALE_LABEL[textScale] ?? "标准"}`)} onPress={() => router.push("/display-settings" as Href)} />
-          <RowDivider />
-          <Row icon="auto-fix" title="实验性界面" sub="关闭即刻切回经典界面，点击可看更多实验项" onPress={() => setOpenSheet("labs")} right={<Toggle label="实验性界面" value={mobileUiV3} onChange={(v) => set({ mobileUiV3: v })} />} />
-        </Card>
-
-        <SectionHeader title="关于与诊断" />
-        <Card style={{ paddingVertical: space.xs }}>
-          <Row icon="lan-connect" title="连接诊断" sub={`${serverMode.label}${directCount > 0 ? ` · ${directCount} 路直连` : " · 中继链路"}`} right={valuePill(link === "online" && rttMs != null ? `${rttMs} ms` : LINK_TEXT[link])} onPress={() => setOpenSheet("diagnostics")} />
-          <RowDivider />
-          <Row
-            icon="information-outline"
-            title="关于与更新"
-            sub={`协议 v${PROTOCOL_VERSION}`}
-            right={release ? (
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                <View style={{ backgroundColor: p.primary, borderRadius: radius.pill, paddingHorizontal: 8, paddingVertical: 2 }}>
-                  <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11, color: p.onPrimary }}>有新版本</Text>
-                </View>
-                <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint} />
-              </View>
-            ) : valuePill(`v${currentVersion()}`)}
-            onPress={() => setOpenSheet("about")}
-          />
-        </Card>
-      </ScrollView>
+      <PocketSheet visible={openSheet === "pair"} onDismiss={() => setOpenSheet(null)} title="配对设备">
+        <Row icon="qrcode-scan" title="扫码连接电脑" onPress={() => { setOpenSheet(null); router.push("/scan"); }} />
+        <Row icon="qrcode" title="邀请新设备" onPress={() => { setOpenSheet(null); router.push("/pair-new"); }} />
+      </PocketSheet>
+      <PocketSheet visible={openSheet === "terminal"} onDismiss={() => setOpenSheet(null)} title="终端">
+        <Text style={{ color: p.muted }}>显示方式</Text>
+        <PocketSegmented
+          value={termView ?? "auto"}
+          onChange={value => set({ termViewMode: value === "auto" ? null : value })}
+          segments={[{ value: "auto", label: "自动" }, { value: "fit", label: "适应宽度" }, { value: "read", label: "阅读" }]}
+        />
+        <Row icon="console" title="显示独立终端" right={<Toggle label="显示独立终端" value={showShells} onChange={v => set({ showShells: v })} />} />
+      </PocketSheet>
+      <PocketSheet visible={openSheet === "browser"} onDismiss={() => setOpenSheet(null)} title="浏览器" sub="会话消息和代码中的网页链接使用系统浏览器打开">
+        <Row icon="web" title="打开前确认" right={<Toggle label="打开前确认" value={confirmLinks} onChange={v => set({ confirmBrowserLinks: v })} />} />
+      </PocketSheet>
 
       <PocketSheet visible={openSheet === "hosts"} onDismiss={() => { setOpenSheet(null); setSelectedHost(null); }} title={selectedHost ? selectedHost.name : "已配对电脑"} sub={selectedHost ? (selectedHost.online ? "在线主机" : "离线主机") : `${onlineHostsCount}/${hosts.length} 台在线`}>
         {selectedHost ? (
@@ -409,6 +377,8 @@ export function ExperimentalSettingsScreen() {
 
       <PocketSheet visible={openSheet === "labs"} onDismiss={() => setOpenSheet(null)} title="实验选项">
         <View style={{ gap: 2 }}>
+          <Row icon="flask-outline" title="实验性界面" sub="关闭后立即切回经典界面" right={<Toggle label="实验性界面" value={mobileUiV3} onChange={v => { setOpenSheet(null); set({ mobileUiV3: v }); }} />} />
+          <RowDivider />
           <Row icon="face-woman-shimmer-outline" title="动态形象工坊" right={<Toggle label="动态形象工坊" value={liveAvatarDiyEnabled} onChange={(v) => { set({ liveAvatarDiyEnabled: v }); void pushGlobalAppearanceSettings({ liveAvatarDiyEnabled: v }); }} />} />
           <RowDivider />
           <Row icon="account-multiple-outline" title="伙伴" right={<Toggle label="伙伴" value={teaHouseEnabled} onChange={(v) => void setTeaHouseEnabled(v)} />} />
@@ -425,7 +395,7 @@ export function ExperimentalSettingsScreen() {
         </View>
       </PocketSheet>
 
-      <PocketSheet visible={openSheet === "about"} onDismiss={() => setOpenSheet(null)} title="关于与更新" sub={`Herdr Pocket v${currentVersion()}`}>
+      <PocketSheet visible={openSheet === "about"} onDismiss={() => setOpenSheet(null)} title="关于与更新" sub={`Herdr Pocket v${currentVersion()} · 协议 v${PROTOCOL_VERSION}`}>
         <View style={{ gap: 2 }}>
           {updatesSupported ? (
             <>

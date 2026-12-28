@@ -315,6 +315,7 @@ export function buildLocalNeedsYouFallback(input: {
       id: `decision:${latest.itemId}`, urgency: "now", source: "bot_decision", kind: "bot_decision",
       title: latest.title || `${entry.bot.name} 等待拍板`, summary, subtitle: summary, createdAt: ts, ts,
       botId: entry.bot.projectId, projectId: entry.bot.projectId, itemId: latest.itemId, botName: entry.bot.name,
+      ...(entry.bot.boundAgentKey ? { agentKey: entry.bot.boundAgentKey } : {}),
       ...(entry.bot.deviceId ? { deviceId: entry.bot.deviceId, hostId: entry.bot.deviceId } : {}),
       ...(entry.bot.spaceId ? { spaceId: entry.bot.spaceId } : {}), ...(entry.bot.spaceName ? { spaceName: entry.bot.spaceName } : {}),
       actionLabel: NEEDS_YOU_DEFAULT_ACTIONS.bot_decision,
