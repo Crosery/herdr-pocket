@@ -5,26 +5,28 @@ import type { Lang } from "./config";
 const en: Record<string, string> = {
   "nav.skip": "Skip to content",
   "nav.workbench": "Workbench",
+  "nav.handoff": "Mobile & Team",
   "nav.craft": "Deploy",
   "nav.downloads": "Download",
 
   "hero.title": "Every coding agent,<br />one calm command plane.",
   "hero.sub":
-    "Orchestrate Claude Code, Codex, Gemini, and native terminals across every computer over a self-hosted encrypted direct link.",
+    "Orchestrate Claude Code, Codex, Gemini, and native terminals across every computer — split Chat & PTY, Xiaoyang companion team, AI Browser, Remote Desktop, and E2EE encrypted direct links.",
   "hero.ctaDownload": "Download",
   "hero.ctaFilm": "Watch Film",
   "hero.scrollCue": "Explore the cockpit",
-  "hero.stage.caption": "Encrypted direct · 11ms",
+  "hero.stage.caption": "Encrypted direct · E2EE",
 
   "live.eyebrow": "01 / Inside the Cockpit",
   "live.title": "Every machine, every agent, one real cockpit",
-  "live.sub": "Split agent sessions and native terminals, scheduled AI assistant check-ins, browser space takeover, and live host telemetry — all in one app.",
+  "live.sub":
+    "Split agent chats and native terminals, Xiaoyang & companion team check-ins, Space AI Browser takeover, and live host telemetry — all in one app.",
   "live.t.wb": "Split Workbench",
-  "live.t.xy": "Xiaoyang Assistant",
+  "live.t.xy": "Xiaoyang & Team",
   "live.t.br": "Space AI Browser",
   "live.t.hw": "Hardware & Desktop",
   "live.d.wb": "Group computers by space; inspect chats, diffs, and PTYs side by side",
-  "live.d.xy": "Ask who is blocked or what today cost, with scheduled routine checks",
+  "live.d.xy": "Ask who is blocked or what today cost, with companion team digests",
   "live.d.br": "Dedicated browser spaces with visible AI cursor and one-click takeover",
   "live.d.hw": "On-demand CPU, GPU & thermal telemetry with direct desktop stream",
 
@@ -33,14 +35,34 @@ const en: Record<string, string> = {
   "live.xy.p2": "What did today cost?",
   "live.xy.p3": "Watch the release pipeline",
 
-  "craft.eyebrow": "02 / Quiet Craft & Self-Host",
+  "handoff.eyebrow": "02 / Mobile Handoff & Companion Team",
+  "handoff.title": "Step away from your desk without breaking flow",
+  "handoff.sub":
+    "Android, iOS, and HarmonyOS NEXT share the calm Paper-White interface — review pending approvals, steer any session, or inspect terminal output with zero lost context.",
+  "handoff.teamLabel": "Xiaoyang & Collaborative Companion Team",
+  "handoff.teamSub": "Specialized patrol roles · instant human takeover",
+  "team.xiaoyang": "Xiaoyang",
+  "team.xiaoyang.r": "Orchestrator",
+  "team.fox": "Architect",
+  "team.fox.r": "Design review",
+  "team.shiba": "Builder",
+  "team.shiba.r": "Parallel dev",
+  "team.cat": "Verifier",
+  "team.cat.r": "Test patrol",
+  "team.panda": "Release",
+  "team.panda.r": "Ship check",
+
+  "craft.eyebrow": "03 / Quiet Craft & Self-Host",
   "craft.title": "Minimal architecture, yours from day one",
-  "craft.p1.t": "Self-Hosted & Encrypted Direct Link",
-  "craft.p1.d": "Deploy the lightweight relay on your own server. Devices authenticate with hashed tokens and upgrade to a low-latency encrypted direct link automatically.",
-  "craft.p2.t": "Zero-Wrapper Multi-CLI Orchestration",
-  "craft.p2.d": "Attach straight to native herdr sessions and real PTYs across 30+ coding CLIs — Claude Code, Codex, Gemini, OpenCode, Kimi, Qwen, DevEco Code, and more.",
-  "craft.p3.t": "Opt-In Zero-Trust Plugins",
-  "craft.p3.d": "Space AI Browser, workspace inspection, and webhooks ship disabled by default. Enable only what you need, with instant human takeover at every step.",
+  "craft.p1.t": "Self-Hosted Relay, Official OAuth & E2EE",
+  "craft.p1.d":
+    "Run the lightweight relay on your own server or sign in with official OAuth. Device tokens stay hashed, data stays end-to-end encrypted, and sessions upgrade to an encrypted direct link.",
+  "craft.p2.t": "Zero-Wrapper Multi-CLI & atma Workflow",
+  "craft.p2.d":
+    "Attach straight to native sessions and real PTYs via atma CLI (with hrp compatibility) across 30+ coding CLIs — Claude Code, Codex, Gemini, OpenCode, Kimi, Qwen, DevEco Code, and more.",
+  "craft.p3.t": "Opt-In Zero-Trust Capabilities",
+  "craft.p3.d":
+    "Space AI Browser, direct Remote Desktop, and read-only workspace checks stay silent by default. Enable only what you need, with instant human takeover at every step.",
   "craft.vendorsLabel": "Native CLI & Harness Ecosystem",
 
   "dp.title": "Up and running in 3 steps",
@@ -50,11 +72,12 @@ const en: Record<string, string> = {
   "dp.step2": "02 · Host",
   "dp.step3": "03 · Pair",
   "dp.tab.script": "Install Script",
-  "dp.pairHint": "Scan the terminal QR code from any signed-in client, or run the command to issue a 10-minute single-use pairing code.",
+  "dp.pairHint":
+    "Run atma pair (hrp pair compatible), scan the terminal QR from any signed-in client, or issue a 10-minute single-use pairing code.",
   "dp.adminPrefix": "Relay log console:",
   "ui.copy": "Copy",
 
-  "dl.eyebrow": "03 / Multi-Platform Clients",
+  "dl.eyebrow": "04 / Multi-Platform Clients",
   "dl.title": "One shared workspace across every device",
   "dl.notes": "Release notes",
   "dl.hero.badge": "Detected for this device",
@@ -64,25 +87,25 @@ const en: Record<string, string> = {
   "dl.windows.d": "x64 WebView2 split workbench with automatic local host pairing.",
   "dl.windows.exe": "Setup",
   "dl.linux.d": "Portable AppImage and Debian / Ubuntu packages for X11 & Wayland.",
-  "dl.android.d": "Native arm64 APK with persistent alerts, Xiaoyang voice, and self-update.",
+  "dl.android.d": "Paper-White native arm64 APK with persistent alerts, Xiaoyang voice, and self-update.",
   "dl.android.apk": "Download APK",
   "dl.harmony.d": "HarmonyOS NEXT Stage-model ArkTS shell sharing the unified workbench.",
   "dl.harmony.hap": "Download HAP",
-  "dl.ios.d": "Unsigned sideload IPA for AltStore, SideStore, TrollStore, or Xcode.",
+  "dl.ios.d": "Paper-White unsigned sideload IPA for AltStore, SideStore, TrollStore, or Xcode.",
   "dl.ios.ipa": "Download IPA",
-  "dl.cli.t": "Relay & Hostd",
-  "dl.cli.d": "Prebuilt server relay and per-computer daemon archive for custom deployments.",
+  "dl.cli.t": "atma CLI · Relay & Hostd",
+  "dl.cli.d": "Prebuilt server relay and per-computer daemon archive (includes atma & hrp commands).",
   "dl.cli.guide": "Self-host commands",
 
-  "video.title": "Atmamis · Product Film",
-  "video.sub": "45-second architectural walkthrough",
+  "video.title": "Atmamis · Flagship Product Film",
+  "video.sub": "40-second walkthrough · 1080p60 stereo",
   "video.close": "Close",
 
   "footer.tag": "Open-source, self-hosted control plane for every coding agent.",
   "footer.releases": "Releases",
   "footer.issues": "Issues",
   "footer.license": "License",
-  "footer.credit": "Remote control primitives inspired by",
+  "footer.credit": "Remote control primitives powered by",
 };
 
 const zh: Record<string, string> = {};
@@ -115,7 +138,7 @@ export function setLang(l: Lang, persist = true): void {
   }
   document.title =
     l === "zh"
-      ? "Atmamis · 多端统一的 Agent 控制台"
+      ? "Atmamis · 多端统一的 AI 编程助手控制台"
       : "Atmamis · Every coding agent, one calm command plane";
   if (persist) {
     try {

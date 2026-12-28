@@ -329,7 +329,12 @@ export function initVideo(): void {
     const ok = await load();
     if (ok && !reducedMotion()) {
       video.currentTime = 0;
-      video.play().catch(() => {});
+      video.muted = false;
+      video.play().catch(() => {
+        // Autoplay with audio may be blocked by strict browser policies; retry muted so playback always starts.
+        video.muted = true;
+        video.play().catch(() => {});
+      });
     }
   };
 
@@ -511,7 +516,7 @@ export function initNav(): void {
     },
     { rootMargin: "-40% 0px -50% 0px" },
   );
-  ["workbench-live", "craft", "downloads"].forEach((id) => {
+  ["workbench-live", "handoff", "craft", "downloads"].forEach((id) => {
     const s = document.getElementById(id);
     if (s) io.observe(s);
   });

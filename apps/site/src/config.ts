@@ -6,7 +6,7 @@ const raw = `https://raw.githubusercontent.com/${repo}/main`;
 export const SITE = {
   name: "Atmamis",
   repo,
-  latestVersion: "0.3.45",
+  latestVersion: "0.3.46-beta.21",
   githubUrl: `https://github.com/${repo}`,
   releasesUrl: `https://github.com/${repo}/releases`,
   docsUrl: `https://github.com/${repo}#readme`,
@@ -15,7 +15,7 @@ export const SITE = {
   opencuUrl: "https://github.com/Daily-AC/opencu",
   /** Relative paths so the build works at "/" or any subpath. */
   video: {
-    /** HLS, 720p and 1080p in 4-second segments; written by video/scripts/render.sh. */
+    /** HLS, 720p and 1080p60 with stereo AAC audio in 4-second segments; written by video/scripts/render.sh. */
     hls: "video/hls/master.m3u8",
     poster: "video/intro-poster.webp",
     xiaoyangIdle: "video/xiaoyang-idle.mp4",
@@ -25,12 +25,12 @@ export const SITE = {
   serverPlaceholder: { zh: "<你的服务器地址>", en: "<your-server>" },
   serverStorageKey: "hp-server",
   commands: {
-    serverCompose: `mkdir herdr-pocket && cd herdr-pocket\ncurl -fsSLO ${raw}/deploy/docker/compose.yml\ndocker compose up -d\ndocker compose logs relay | grep "setup code"`,
+    serverCompose: `mkdir atmamis-relay && cd atmamis-relay\ncurl -fsSLO ${raw}/deploy/docker/compose.yml\ndocker compose up -d\ndocker compose logs relay | grep "setup code"`,
     serverScript: `curl -fsSL ${raw}/scripts/install-relay.sh | sudo bash -s -- --domain {host}`,
     serverCloudflare: `curl -fsSL ${raw}/scripts/install-relay.sh | sudo bash -s -- --tunnel <TUNNEL_TOKEN> --domain {host}`,
     computerInstall: `curl -fsSL ${raw}/scripts/install-host.sh | bash -s -- --server {url}`,
     computerInstallWindows: `& ([scriptblock]::Create((irm ${raw}/scripts/install-host.ps1))) -Server {url}`,
-    computerPair: "herdr-pocket pair",
+    computerPair: "atma pair",
   },
 } as const;
 

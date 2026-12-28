@@ -3,22 +3,23 @@ import { linearTiming, TransitionSeries, type TransitionPresentation } from "@re
 import { fade } from "@remotion/transitions/fade";
 import { slide } from "@remotion/transitions/slide";
 import {
-  SceneOpen,
-  SceneWorkbench,
-  SceneXiaoyang,
-  SceneBrowser,
-  SceneTelemetry,
-  SceneOutro,
+  SceneHook,
+  SceneHandover,
+  SceneTeamBrowser,
+  ScenePlatform,
+  SceneFinale,
 } from "./scenes";
 
-export const T = 16;
+// 60 fps flagship timing: 2400 total frames = 40.000 seconds exact,
+// aligned with the musical phrase boundaries at 0s / 4s / 8s / 14.5s / 24.5s / 34s / 40s.
+export const FPS = 60;
+export const T = 18;
 export const SCENES: [React.FC, number][] = [
-  [SceneOpen, 210],
-  [SceneWorkbench, 250],
-  [SceneXiaoyang, 240],
-  [SceneBrowser, 250],
-  [SceneTelemetry, 230],
-  [SceneOutro, 250],
+  [SceneHook, 258],
+  [SceneHandover, 648],
+  [SceneTeamBrowser, 618],
+  [ScenePlatform, 588],
+  [SceneFinale, 360],
 ];
 export const INTRO_FRAMES = SCENES.reduce((a, [, d]) => a + d, 0) - T * (SCENES.length - 1);
 
@@ -27,7 +28,6 @@ const presentations: TransitionPresentation<any>[] = [
   fade(),
   slide({ direction: "from-right" }),
   fade(),
-  slide({ direction: "from-bottom" }),
   fade(),
 ];
 
