@@ -107,7 +107,8 @@ import { VERSION } from "@herdr-pocket/update";
 import { Store, type PairCodeRow } from "./store.ts";
 import { authenticateRequest, sameViewer, canMutateTeaFederationConfig, readHttpBody as readBody, readHttpJson as readJson, safeEqual, toLegacyAuth } from "./httpAuth.ts";
 import { OfficialServerController, type OfficialServerOptions } from "./officialServerController.ts";
-import { RelayBinaryPortalQueue } from "./binaryPortalQueue.ts";
+import type { RelayBinaryPortalQueue } from "./binaryPortalQueue.ts";
+import { disposeStreamPortalQueues, ensureStreamBinaryPortalQueue, ensureStreamJsonPortalQueue, isJsonPortalFrameKeyframe, type RelayJsonPortalQueue } from "./portalJsonQueue.ts";
 import { cancelRelayHostGrace, disposeRelayHostGrace, handleRelayHostConnect, handleRelayHostDisconnect, recordRelayStreamParams } from "./hostResumeGrace.ts";
 import { TeaHttpError, TeaStore, type TeaPeerConsultRecord } from "./teaStore.ts";
 import {
@@ -280,6 +281,8 @@ interface Conn {
   missedPongs: number;
   /** Stream frames not sent because this socket was too far behind (since the last one sent). */
   dropped?: number;
+  /** Portal frames shed under low-water backpressure (reset with hysteresis once socket drains). */
+  portalDropped?: number;
 }
 
 /** Number of consecutive missed heartbeats before the relay terminates a silent socket (tolerates 1 cellular hiccup). */
@@ -297,6 +300,9 @@ export function nextSweepVerdict(missedPongs: number): { action: "ping" | "termi
   }
   return { action: "ping", nextMissed: missedPongs + 1 };
 }
+
+const WS_COMPRESS_THRESHOLD_BYTES = 1024;
+const UNCOMPRESSIBLE_RPC_RESULT_METHODS = new Set(["files.readChunk", "portal.frame"]);
 
 /**
  * Returns true for already-compressed image payloads (`portal_frame` JPEG/WebP/PNG/AVIF) where
@@ -414,6 +420,7 @@ interface StreamPending {
   targetConn: Conn;
   stream: StreamKind;
   binaryQueue?: RelayBinaryPortalQueue;
+  jsonPortalQueue?: RelayJsonPortalQueue;
 }
 
 const MAX_AGENTS = 2000;
@@ -692,17 +699,25 @@ export class Relay {
       onNewRelease: (version) => this.broadcast({ type: "release_update", version, ts: Date.now() }),
       log: this.log,
     });
-    this.http = createServer((req, res) => {
+    this.http = createServer({ noDelay: true, keepAlive: true, keepAliveInitialDelay: 15_000 }, (req, res) => {
       this.handleHttp(req, res).catch((err) => {
         this.log(`http error: ${err instanceof Error ? err.stack : String(err)}`);
         if (!res.headersSent) sendJson(res, 500, { error: { code: "internal", message: "internal error" } });
       });
     });
     // Screens and conversations are text that shrinks several times over; hosts usually sit behind a slow uplink.
+    // `serverNoContextTakeover` & `clientNoContextTakeover` are required by `ws` so `threshold: 1024` actually
+    // bypasses async libuv zlib for tiny control frames (`ping`, `pong`, `portal.input`, signaling RPCs).
     this.wss = new WebSocketServer({
       noServer: true,
       maxPayload: 32 * 1024 * 1024,
-      perMessageDeflate: { threshold: 1024, zlibDeflateOptions: { level: 1 }, concurrencyLimit: 16 },
+      perMessageDeflate: {
+        serverNoContextTakeover: true,
+        clientNoContextTakeover: true,
+        threshold: WS_COMPRESS_THRESHOLD_BYTES,
+        zlibDeflateOptions: { level: 1 },
+        concurrencyLimit: 16,
+      },
     });
     this.http.on("upgrade", (req, socket, head) => {
       try {
@@ -1446,7 +1461,7 @@ export class Relay {
     this.connectorQuickAuth.close();
     this.connectorSetupFlow.dispose();
     this.portalStreams.close(); disposeRelayHostGrace(this);
-    for (const s of this.streams.values()) s.binaryQueue?.dispose();
+    for (const s of this.streams.values()) disposeStreamPortalQueues(s);
     this.feishuBridge?.close();
     this.wechatBridge?.close();
     this.qqBridge?.close();
@@ -6012,13 +6027,16 @@ export class Relay {
 
   private onConnection(ws: WebSocket, device: Device): void {
     const conn: Conn = { ws, device: { ...device }, missedPongs: 0 };
+    const deferGreeting = Boolean((ws as unknown as { _socket?: unknown })._socket);
+    const deferredInitFrames: ServerFrame[] = [];
+    let greetingQueued = deferGreeting;
     let announceOnline = true;
     const hostGraceHooks = () => ({
       hostConns: this.hostConns, streams: this.streams, isClosing: () => this.closing,
       failPendingForHost: (id: string, c: Conn) => this.failPendingForHost(id, c),
       failPendingForCaller: (c: Conn) => this.failPendingForCaller(c),
       endStreams: (c: Conn, filter?: (s: { stream: string }) => boolean) => this.endStreams(c, filter),
-      sendFrame: (c: Conn, f: Record<string, unknown>) => this.send(c, f as ServerFrame),
+      sendFrame: (c: Conn, f: Record<string, unknown>) => { if (c === conn && greetingQueued) deferredInitFrames.push(f as ServerFrame); else this.send(c, f as ServerFrame); },
       syncHeartbeat: () => this.syncHeartbeat(), touchDevice: (id: string) => this.store.touch(id),
       recordEvent: (msg: string, id: string) => this.events.record({ kind: "device", msg, device: id }),
       finalizeOfflineBroadcast: (id: string, name: string) => {
@@ -6069,22 +6087,24 @@ export class Relay {
     });
     ws.on("error", () => {});
 
-    const latestRel = this.releases.latestVersion();
-    const relayStunUrls = this.relayStunUrls();
-    this.send(conn, {
-      type: "welcome",
-      version: PROTOCOL_VERSION,
-      serverVersion: VERSION,
-      binaryPortal: true,
-      ...(relayStunUrls.length > 0 ? { relayStunUrls } : {}),
-      ...(latestRel ? { latestRelease: latestRel } : {}),
-      tutorialStatus: this.getTutorialStatus(),
-      lifecycle: this.config.lifecycle(),
-      uiState: this.getUiState(),
-      device: this.decorate(conn.device),
-      seq: this.seq,
-    });
-    this.send(conn, { type: "snapshot", seq: this.seq, devices: this.devices(), agents: this.allAgents() });
+    const sendGreeting = () => {
+      greetingQueued = false;
+      if (this.closing || conn.ws.readyState !== WebSocket.OPEN || !this.isActiveConn(conn)) return;
+      const latestRel = this.releases.latestVersion();
+      const relayStunUrls = this.relayStunUrls();
+      this.send(conn, {
+        type: "welcome", version: PROTOCOL_VERSION, serverVersion: VERSION, binaryPortal: true,
+        ...(relayStunUrls.length > 0 ? { relayStunUrls } : {}),
+        ...(latestRel ? { latestRelease: latestRel } : {}),
+        tutorialStatus: this.getTutorialStatus(), lifecycle: this.config.lifecycle(),
+        uiState: this.getUiState(), device: this.decorate(conn.device), seq: this.seq,
+      });
+      this.send(conn, { type: "snapshot", seq: this.seq, devices: this.devices(), agents: this.allAgents() });
+      for (const f of deferredInitFrames.splice(0)) this.send(conn, f);
+    };
+    // Yield past one full libuv poll turn on live TCP sockets so `101 Switching Protocols` flushes
+    // independently of uncompressed `welcome`/`snapshot`/replayed subs and clients never miss them.
+    if (deferGreeting) setImmediate(() => setImmediate(sendGreeting)); else sendGreeting();
     if (announceOnline) {
       this.broadcast({ type: "device", seq: ++this.seq, device: this.decorate(conn.device) }, device.id);
     }
@@ -6164,7 +6184,7 @@ export class Relay {
         if (!s || s.target !== conn.device.id || s.targetConn !== conn) return;
         this.send(s.caller, { ...frame, id: s.callerId });
         if (frame.error) {
-          s.binaryQueue?.dispose();
+          disposeStreamPortalQueues(s);
           this.streams.delete(frame.id);
           const byCaller = this.callerStreams.get(s.caller);
           if (byCaller?.get(s.callerId) === frame.id) {
@@ -6180,7 +6200,15 @@ export class Relay {
           if (s.caller.ws.readyState !== WebSocket.OPEN) return;
           const ev = frame.event as { kind?: unknown } | null | undefined;
           const evKind = ev && typeof ev === "object" && typeof ev.kind === "string" ? ev.kind : null;
-          if (rawText !== undefined && s.callerId === frame.id) {
+          if (evKind === "portal_frame") {
+            const limit = this.opts.connBufferBytes ?? DEFAULT_CONN_BUFFER_BYTES;
+            const q = ensureStreamJsonPortalQueue(s, s.caller, limit, this.log);
+            const wireOrBuild =
+              rawText !== undefined && s.callerId === frame.id
+                ? rawText
+                : () => JSON.stringify({ ...frame, id: s.callerId });
+            q.enqueue(wireOrBuild, isJsonPortalFrameKeyframe(ev));
+          } else if (rawText !== undefined && s.callerId === frame.id) {
             this.sendData(s.caller, rawText, "stream_event", evKind);
           } else {
             this.sendData(s.caller, JSON.stringify({ ...frame, id: s.callerId }), "stream_event", evKind);
@@ -6199,7 +6227,9 @@ export class Relay {
         if ("resolve" in p.caller) {
           if (error) p.caller.reject(new HostCallError(error));
           else p.caller.resolve(frame.result);
-        } else this.send(p.caller, { type: "rpc_result", id: p.callerId, result: frame.result, error });
+        } else {
+          this.send(p.caller, { type: "rpc_result", id: p.callerId, result: frame.result, error }, UNCOMPRESSIBLE_RPC_RESULT_METHODS.has(p.method));
+        }
         return;
       }
       case "ping": {
@@ -6298,7 +6328,7 @@ export class Relay {
       for (const relayId of byCaller.values()) {
         const s = this.streams.get(relayId);
         if (!s) continue;
-        s.binaryQueue?.dispose();
+        disposeStreamPortalQueues(s);
         this.streams.delete(relayId);
         const target = this.hostConns.get(s.target);
         if (target) this.send(target, { type: "stream_unsubscribe", id: relayId, from: conn.device.id });
@@ -6308,7 +6338,7 @@ export class Relay {
     if (conn.device.kind !== "host") return;
     for (const [relayId, s] of this.streams) {
       if (s.target === conn.device.id && s.targetConn === conn && (!filter || filter(s))) {
-        s.binaryQueue?.dispose();
+        disposeStreamPortalQueues(s);
         this.streams.delete(relayId);
         const callerMap = this.callerStreams.get(s.caller);
         if (callerMap?.get(s.callerId) === relayId) {
@@ -6328,7 +6358,7 @@ export class Relay {
     if (byCaller!.size === 0) this.callerStreams.delete(caller);
     const s = this.streams.get(relayId);
     if (!s || s.caller !== caller) return;
-    s.binaryQueue?.dispose();
+    disposeStreamPortalQueues(s);
     this.streams.delete(relayId);
     const target = this.hostConns.get(s.target);
     if (target) this.send(target, { type: "stream_unsubscribe", id: relayId, from: caller.device.id });
@@ -6558,8 +6588,8 @@ export class Relay {
     return out;
   }
 
-  private send(conn: Conn, frame: ServerFrame): void {
-    if (conn.ws.readyState === WebSocket.OPEN) this.sendData(conn, JSON.stringify(frame), frame.type);
+  private send(conn: Conn, frame: ServerFrame, bypassCompress?: boolean): void {
+    if (conn.ws.readyState === WebSocket.OPEN) this.sendData(conn, JSON.stringify(frame), frame.type, undefined, bypassCompress);
   }
 
   private broadcast(frame: ServerFrame, exceptId?: string, audience: "all" | "viewers" = "all"): void {
@@ -6610,49 +6640,12 @@ export class Relay {
 
       const wireFrame = rewriteBinaryPortalStreamId(frame, s.callerId);
       if (!wireFrame) continue;
-
-      if (!s.binaryQueue) {
-        const callerConn = s.caller;
-        s.binaryQueue = new RelayBinaryPortalQueue(
-          {
-            isOpen: () => callerConn.ws.readyState === WebSocket.OPEN,
-            bufferedAmount: () => callerConn.ws.bufferedAmount,
-            sendBinary: (payload) => {
-              if (callerConn.ws.readyState !== WebSocket.OPEN) return;
-              if (callerConn.dropped) {
-                this.log(
-                  `${callerConn.device.name} (${callerConn.device.id}) caught up; ${callerConn.dropped} stream events were dropped while it was behind`,
-                );
-                callerConn.dropped = 0;
-              }
-              callerConn.ws.send(payload, { binary: true, compress: false });
-            },
-            terminate: () => {
-              this.log(
-                `${callerConn.device.name} (${callerConn.device.id}) is too far behind on binary portal stream; closing its socket to free relay memory`,
-              );
-              callerConn.ws.terminate();
-            },
-          },
-          limit,
-          (droppedDelta, buffered) => {
-            const wasZero = !callerConn.dropped;
-            callerConn.dropped = (callerConn.dropped ?? 0) + droppedDelta;
-            if (wasZero) {
-              this.log(
-                `${callerConn.device.name} (${callerConn.device.id}) is ${Math.round(buffered / 1024)} KB behind; applying latest-frame/GOP backpressure on binary portal stream`,
-              );
-            }
-          },
-        );
-      }
-
-      s.binaryQueue.enqueue(wireFrame, summary.keyframe);
+      ensureStreamBinaryPortalQueue(s, s.caller, limit, this.log).enqueue(wireFrame, summary.keyframe);
     }
   }
 
   /** Sends one encoded frame unless the socket is too far behind (`sendVerdict`). */
-  private sendData(conn: Conn, data: string | Buffer, frameType: string, parsedEventKind?: string | null): void {
+  private sendData(conn: Conn, data: string | Buffer, frameType: string, parsedEventKind?: string | null, bypassCompress?: boolean): void {
     if (conn.ws.readyState !== WebSocket.OPEN) return;
     const limit = this.opts.connBufferBytes ?? DEFAULT_CONN_BUFFER_BYTES;
     const buffered = conn.ws.bufferedAmount;
@@ -6664,9 +6657,14 @@ export class Relay {
         this.log(`${conn.device.name} (${conn.device.id}) caught up; ${conn.dropped} stream events were dropped while it was behind`);
         conn.dropped = 0;
       }
+      const skipCompress =
+        bypassCompress === true ||
+        (typeof data === "string"
+          ? data.length < WS_COMPRESS_THRESHOLD_BYTES || shouldBypassWsCompression(frameType, data, parsedEventKind)
+          : data.byteLength < WS_COMPRESS_THRESHOLD_BYTES);
       if (typeof data !== "string") {
-        conn.ws.send(data, { binary: false });
-      } else if (shouldBypassWsCompression(frameType, data, parsedEventKind)) {
+        conn.ws.send(data, skipCompress ? { binary: false, compress: false } : { binary: false });
+      } else if (skipCompress) {
         conn.ws.send(data, { compress: false });
       } else {
         conn.ws.send(data);

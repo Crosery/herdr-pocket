@@ -174,9 +174,58 @@ export interface BinaryStreamSource {
   readChunk(offset: number, length: number): Promise<Uint8Array>;
 }
 
+function waitForHttpDrainOrClose(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
+  if (res.destroyed || req.destroyed) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const cleanup = () => {
+      res.removeListener("drain", onDrain);
+      res.removeListener("close", onAbort);
+      res.removeListener("error", onAbort);
+      req.removeListener("aborted", onAbort);
+    };
+    const onDrain = () => {
+      cleanup();
+      resolve(true);
+    };
+    const onAbort = () => {
+      cleanup();
+      resolve(false);
+    };
+    res.once("drain", onDrain);
+    res.once("close", onAbort);
+    res.once("error", onAbort);
+    req.once("aborted", onAbort);
+  });
+}
+
+function sleepAbortable(ms: number, req: IncomingMessage, res: ServerResponse): Promise<boolean> {
+  if (res.destroyed || req.destroyed) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const cleanup = () => {
+      res.removeListener("close", onAbort);
+      res.removeListener("error", onAbort);
+      req.removeListener("aborted", onAbort);
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      resolve(!res.destroyed && !req.destroyed);
+    }, ms);
+    timer.unref?.();
+    const onAbort = () => {
+      clearTimeout(timer);
+      cleanup();
+      resolve(false);
+    };
+    res.once("close", onAbort);
+    res.once("error", onAbort);
+    req.once("aborted", onAbort);
+  });
+}
+
 /**
  * Streams raw binary bytes directly over HTTP (`200`, `206`, or `304`) with zero Base64
- * encoding, backpressure handling, and optional per-tenant bandwidth metering.
+ * encoding, single-chunk lookahead pipelining, abort-safe backpressure (`drain`), TCP_NODELAY,
+ * and optional per-tenant bandwidth metering.
  */
 export async function streamBinaryFileHttp(
   req: IncomingMessage,
@@ -184,6 +233,7 @@ export async function streamBinaryFileHttp(
   source: BinaryStreamSource,
   opts?: { readonly maxBytesPerSec?: number; readonly onBytesSent?: (bytes: number) => void },
 ): Promise<{ readonly status: 200 | 206 | 304 | 416; readonly bytesSent: number }> {
+  res.socket?.setNoDelay?.(true);
   const ifNoneMatch = typeof req.headers["if-none-match"] === "string" ? req.headers["if-none-match"] : undefined;
   if (httpEtagMatches(ifNoneMatch, source.etag)) {
     res.writeHead(304, {
@@ -230,16 +280,40 @@ export async function streamBinaryFileHttp(
   let bytesSent = 0;
   const startedAt = performance.now();
   const maxBps = opts?.maxBytesPerSec ?? 0;
+  let prefetched: { offset: number; promise: Promise<Uint8Array> } | null = null;
+
+  const startNextPrefetch = (nextOffset: number): { offset: number; promise: Promise<Uint8Array> } | null => {
+    if (nextOffset > end || res.destroyed || req.destroyed) return null;
+    const nextTake = Math.min(chunkSize, end - nextOffset + 1);
+    const promise = source.readChunk(nextOffset, nextTake);
+    // Prevent unhandled rejection if client disconnects before prefetch is consumed.
+    promise.catch(() => {});
+    return { offset: nextOffset, promise };
+  };
 
   while (cursor <= end) {
-    if (res.destroyed) break;
+    if (res.destroyed || req.destroyed) break;
     const take = Math.min(chunkSize, end - cursor + 1);
-    const chunk = await source.readChunk(cursor, take);
-    if (chunk.length === 0) break;
-    if (!res.write(chunk)) {
-      await new Promise<void>((resolve) => res.once("drain", resolve));
+    let chunk: Uint8Array;
+    if (prefetched !== null && prefetched.offset === cursor) {
+      const p = prefetched.promise;
+      prefetched = null;
+      chunk = await p;
+    } else {
+      prefetched = null;
+      chunk = await source.readChunk(cursor, take);
     }
-    cursor += chunk.length;
+    if (res.destroyed || req.destroyed || chunk.length === 0) break;
+
+    const nextCursor = cursor + chunk.length;
+    // Double-buffer: kick off next chunk read BEFORE waiting for socket drain or rate-limit pacing.
+    if (nextCursor <= end) prefetched = startNextPrefetch(nextCursor);
+
+    if (!res.write(chunk)) {
+      const ok = await waitForHttpDrainOrClose(req, res);
+      if (!ok) break;
+    }
+    cursor = nextCursor;
     bytesSent += chunk.length;
     opts?.onBytesSent?.(chunk.length);
 
@@ -247,11 +321,12 @@ export async function streamBinaryFileHttp(
       const expectedMs = (bytesSent / maxBps) * 1000;
       const elapsedMs = performance.now() - startedAt;
       if (expectedMs - elapsedMs >= 5) {
-        await new Promise((r) => setTimeout(r, Math.min(250, Math.ceil(expectedMs - elapsedMs))));
+        const ok = await sleepAbortable(Math.min(250, Math.ceil(expectedMs - elapsedMs)), req, res);
+        if (!ok) break;
       }
     }
   }
-  res.end();
+  if (!res.writableEnded && !res.destroyed) res.end();
   return { status, bytesSent };
 }
 
