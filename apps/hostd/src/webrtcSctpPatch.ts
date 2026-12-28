@@ -15,7 +15,15 @@
  *  6. Numeric RFC 1982 TSN ordering in SACK gap blocks + SACK+DATA piggybacking + batched-SACK
  *     fast retransmit with cooldown + exact per-message `maybeAbandon`.
  */
-import type { RTCDataChannel } from "werift";
+import { patchInboundStreamPop } from "./webrtcTransportPatch.ts";
+import type { WeriftSctpChunk, WeriftSctpInternals } from "./webrtcSctpTypes.ts";
+export type {
+  WeriftDataChannelInternal,
+  WeriftInboundStream,
+  WeriftSctpChunk,
+  WeriftSctpInternals,
+  WeriftSctpTransportInternals,
+} from "./webrtcSctpTypes.ts";
 
 /** Optional high-priority interactive DataChannel (ping/pong, terminal.input/resize, interactive stream). */
 export const WEBRTC_FAST_CHANNEL = "hp-fast";
@@ -39,6 +47,7 @@ const HP_SCTP_FAST_RTX_MIN_COOLDOWN_MS = 80;
 const HP_SCTP_FAST_RTX_RTO_RATIO = 0.75;
 const HP_SCTP_DATA_LAST_FRAG = 0x01;
 const HP_SCTP_DATA_FIRST_FRAG = 0x02;
+const HP_SCTP_DATA_UNORDERED = 0x04;
 /** High-water chunk depth at which `safeFlush` pauses dequeuing bulk frames so interactive frames keep headroom. */
 export const HP_SCTP_OUTBOUND_BULK_PAUSE_CHUNKS = 96;
 /** Low-water resume chunk depth (half of pause threshold) that immediately wakes `safeFlush` to keep the SCTP pipe full. */
@@ -67,114 +76,6 @@ function insertSentQueueByTsn(sentQueue: WeriftSctpChunk[], chunk: WeriftSctpChu
   }
   if (pos === sentQueue.length) sentQueue.push(chunk);
   else sentQueue.splice(pos, 0, chunk);
-}
-
-export interface WeriftSctpChunk {
-  tsn?: number;
-  streamId?: number;
-  streamSeqNum?: number;
-  flags?: number;
-  maxRetransmits?: number;
-  expiry?: number;
-  retransmit?: boolean;
-  acked?: boolean;
-  abandoned?: boolean;
-  misses?: number;
-  sentCount: number;
-  sentTime?: number;
-  bookSize?: number;
-  __hpLastFastRtxAt?: number;
-  __hpUnassignedTsn?: boolean;
-  __hpPriority?: boolean;
-}
-
-export interface WeriftSctpInternals {
-  __hpPipelined?: boolean;
-  __hpFastStreamIds?: Set<number>;
-  __hpOnBulkResume?: () => void;
-  __hpNextSendPriority?: boolean;
-  __hpPurgeOutboundStream?: (streamId: number) => number;
-  localTsn?: number;
-  associationState?: number;
-  timer3Handle?: ReturnType<typeof setTimeout>;
-  timer3Expired?: () => void;
-  timer3Start?: () => void;
-  timer3Restart?: () => void;
-  timer3Cancel?: () => void;
-  rto?: number;
-  srtt?: number;
-  rttvar?: number;
-  ssthresh?: number;
-  partialBytesAcked?: number;
-  updateRto?: (R: number) => void;
-  maybeAbandon?: (chunk: WeriftSctpChunk) => boolean;
-  updateAdvancedPeerAckPoint?: () => void;
-  lastReceivedTsn?: number;
-  sackNeeded?: boolean;
-  sackMisOrdered?: Set<number>;
-  sackDuplicates?: number[];
-  advertisedRwnd?: number;
-  inboundStreams?: Record<
-    string,
-    {
-      streamSequenceNumber: number;
-      popMessages: () => Array<[number, number, Buffer]>;
-      pruneChunks: (tsn: number) => number;
-    }
-  >;
-  getInboundStream?: (streamId: number) => {
-    streamSequenceNumber: number;
-    popMessages: () => Array<[number, number, Buffer]>;
-    pruneChunks: (tsn: number) => number;
-  };
-  receive?: (streamId: number, ppId: number, data: Buffer) => void;
-  markReceived?: (tsn: number) => boolean;
-  receiveForwardTsnChunk?: (chunk: { cumulativeTsn: number; streams: Array<[number, number]> }) => void;
-  onReconfigStreams?: { subscribe?: (cb: (ids: number[]) => void) => { unSubscribe?: () => void } };
-  outboundStreamSeq?: Record<number, number>;
-  reconfigQueue?: number[];
-  reconfigRequest?: { requestSequence?: number; streams?: number[] };
-  receiveReconfigParam?: (param: { type?: number; requestSequence?: number; streams?: number[] }) => Promise<void>;
-  transmitReconfigRequest?: () => Promise<void>;
-  outboundQueue?: WeriftSctpChunk[];
-  sentQueue?: WeriftSctpChunk[];
-  forwardTsnChunk?: unknown;
-  fastRecoveryExit?: unknown;
-  fastRecoveryTransmit?: boolean;
-  flightSize?: number;
-  cwnd?: number;
-  flush?: { execute: () => void; subscribe?: (fn: () => void) => unknown };
-  flightSizeIncrease?: (chunk: WeriftSctpChunk) => void;
-  flightSizeDecrease?: (chunk: WeriftSctpChunk) => void;
-  onSackReceived?: () => Promise<void>;
-  receiveSackChunk?: (chunk: { cumulativeTsn: number; gaps?: Array<[number, number]> }) => Promise<void>;
-  sendChunk?: (chunk: unknown) => Promise<void>;
-  transmit?: () => Promise<void>;
-  send?: (...args: unknown[]) => Promise<void>;
-}
-
-export type WeriftDataChannelInternal = RTCDataChannel & {
-  id?: number;
-  label?: string;
-  ordered?: boolean;
-  maxRetransmits?: number;
-  maxPacketLifeTime?: number;
-  readyState?: string;
-  bufferedAmount?: number;
-  setId?: (id: number) => void;
-  setReadyState?: (state: string) => void;
-  addBufferedAmount?: (delta: number) => void;
-};
-
-export interface WeriftSctpTransportInternals {
-  __hpFlushPatched?: boolean;
-  sctp?: WeriftSctpInternals;
-  dataChannelId?: number;
-  dataChannels?: Record<number, WeriftDataChannelInternal>;
-  dataChannelQueue?: Array<[WeriftDataChannelInternal, number, Buffer]>;
-  dataChannelFlush?: () => Promise<void>;
-  datachannelSend?: (channel: WeriftDataChannelInternal, data: string | Buffer | Uint8Array) => void;
-  dataChannelClose?: (channel: WeriftDataChannelInternal) => void;
 }
 
 /**
@@ -228,6 +129,22 @@ export function patchWeriftSctpInternals(
       );
     }
     return Math.max(50, Math.round((typeof sctp.rto === "number" && sctp.rto > 0 ? sctp.rto : 1) * 1000));
+  };
+
+  const syncFlightSize = (): void => {
+    const sq = sctp.sentQueue!;
+    if (sq.length === 0) {
+      sctp.flightSize = 0;
+      return;
+    }
+    if (!isRealWeriftSctp) return;
+    let bytes = 0;
+    for (const c of sq) {
+      if (!c.acked && !c.abandoned && !c.retransmit && typeof c.bookSize === "number") {
+        bytes += c.bookSize;
+      }
+    }
+    sctp.flightSize = bytes;
   };
 
   if (isRealWeriftSctp) {
@@ -302,6 +219,7 @@ export function patchWeriftSctpInternals(
           break;
         }
       }
+      syncFlightSize();
       return true;
     };
 
@@ -333,8 +251,15 @@ export function patchWeriftSctpInternals(
       const origReceiveSack = sctp.receiveSackChunk.bind(sctp);
       sctp.receiveSackChunk = async (chunk) => {
         await origReceiveSack(chunk);
+        syncFlightSize();
         const sq = sctp.sentQueue;
-        if (!chunk?.gaps?.length || !sq || sq.length < 3) return;
+        if (!chunk?.gaps?.length || !sq || sq.length < 3) {
+          if (sq && sq.length === 0 && !sctp.forwardTsnChunk) sctp.timer3Cancel!();
+          if (sctp.outboundQueue!.length > 0 && (sctp.flightSize ?? 0) < (sctp.cwnd ?? 0)) {
+            await sctp.transmit!().catch(() => {});
+          }
+          return;
+        }
         const now = Date.now();
         const cooldownMs = Math.max(
           HP_SCTP_FAST_RTX_MIN_COOLDOWN_MS,
@@ -342,6 +267,7 @@ export function patchWeriftSctpInternals(
         );
         let ackedAhead = 0;
         let triggered = false;
+        let abandonedAny = false;
         for (let i = sq.length - 1; i >= 0; i--) {
           const item = sq[i]!;
           if (item.acked) {
@@ -356,28 +282,44 @@ export function patchWeriftSctpInternals(
               item.__hpLastFastRtxAt = now;
               sctp.flightSizeDecrease?.(item);
               triggered = true;
+            } else {
+              abandonedAny = true;
             }
           }
         }
-        if (triggered) {
-          sctp.fastRecoveryTransmit = true;
+        if (abandonedAny) {
+          sctp.updateAdvancedPeerAckPoint?.();
+        }
+        syncFlightSize();
+        if (sctp.sentQueue!.length === 0 && !sctp.forwardTsnChunk) {
+          sctp.timer3Cancel!();
+        }
+        if (triggered || Boolean(sctp.forwardTsnChunk) || (abandonedAny && sctp.outboundQueue!.length > 0)) {
+          if (triggered) sctp.fastRecoveryTransmit = true;
           await sctp.transmit!().catch(() => {});
         }
       };
     }
 
-    if (sctp.sackMisOrdered instanceof Set && typeof sctp.lastReceivedTsn === "number") {
+    // NOTE: On Host peers `patchWeriftSctpInternals` runs during `acceptOffer` BEFORE SCTP INIT
+    // arrives, when `sctp.lastReceivedTsn` is still `undefined` (`void 0`). Never gate receiver
+    // patches on `typeof sctp.lastReceivedTsn === "number"` at patch time!
+    if (sctp.sackMisOrdered instanceof Set) {
       let piggybackSackRemaining = sctp.sackNeeded ? HP_SCTP_SACK_PIGGYBACK_COUNT : 0;
 
       sctp.markReceived = (tsn: number) => {
         piggybackSackRemaining = HP_SCTP_SACK_PIGGYBACK_COUNT;
-        if (tsnGte(sctp.lastReceivedTsn!, tsn) || sctp.sackMisOrdered!.has(tsn)) {
+        if (typeof sctp.lastReceivedTsn !== "number") {
+          sctp.lastReceivedTsn = tsn;
+          return false;
+        }
+        if (tsnGte(sctp.lastReceivedTsn, tsn) || sctp.sackMisOrdered!.has(tsn)) {
           sctp.sackDuplicates?.push(tsn);
           return true;
         }
         sctp.sackMisOrdered!.add(tsn);
         for (const orderedTsn of [...sctp.sackMisOrdered!].sort(tsnCompare)) {
-          if (orderedTsn === tsnPlusOne(sctp.lastReceivedTsn!)) {
+          if (orderedTsn === tsnPlusOne(sctp.lastReceivedTsn)) {
             sctp.lastReceivedTsn = orderedTsn;
           } else {
             break;
@@ -391,11 +333,32 @@ export function patchWeriftSctpInternals(
         return false;
       };
 
+      if (typeof sctp.timerReconfigHandleExpired === "function") {
+        const origReconfigExpired = sctp.timerReconfigHandleExpired.bind(sctp);
+        sctp.timerReconfigHandleExpired = async () => {
+          const savedRto = sctp.rto;
+          try {
+            await origReconfigExpired();
+          } finally {
+            if (typeof savedRto === "number" && Number.isFinite(savedRto) && savedRto > 0) {
+              sctp.rto = savedRto;
+            }
+          }
+        };
+      }
+
       if (typeof sctp.getInboundStream === "function" && typeof sctp.receive === "function") {
+        const origGetInboundStream = sctp.getInboundStream.bind(sctp);
+        sctp.getInboundStream = (streamId: number) => patchInboundStreamPop(origGetInboundStream(streamId))!;
+        if (sctp.inboundStreams) {
+          for (const existing of Object.values(sctp.inboundStreams)) {
+            patchInboundStreamPop(existing);
+          }
+        }
         sctp.receiveForwardTsnChunk = (chunk) => {
           sctp.sackNeeded = true;
           piggybackSackRemaining = HP_SCTP_SACK_PIGGYBACK_COUNT;
-          if (tsnGte(sctp.lastReceivedTsn!, chunk.cumulativeTsn)) return;
+          if (typeof sctp.lastReceivedTsn === "number" && tsnGte(sctp.lastReceivedTsn, chunk.cumulativeTsn)) return;
           const isObsolete = (x: number) => tsnGt(x, sctp.lastReceivedTsn!);
           sctp.lastReceivedTsn = chunk.cumulativeTsn;
           sctp.sackMisOrdered = new Set([...sctp.sackMisOrdered!].filter(isObsolete));
@@ -410,18 +373,21 @@ export function patchWeriftSctpInternals(
             sctp.sackDuplicates = sctp.sackDuplicates.filter(isObsolete);
           }
           sctp.sackMisOrdered = new Set([...sctp.sackMisOrdered!].filter(isObsolete));
+          // RFC 3758 §3.6: prune ONLY chunks abandoned by FORWARD-TSN (tsn <= chunk.cumulativeTsn).
+          // NEVER prune up to `sctp.lastReceivedTsn`, which already merged live contiguous TSNs
+          // from other reliable streams (`hp-get`/`hp-put`/`hp-rpc`) waiting on a later fragment!
+          if (sctp.inboundStreams) {
+            for (const inboundStream of Object.values(sctp.inboundStreams)) {
+              const freed = inboundStream.pruneChunks(chunk.cumulativeTsn);
+              if (typeof sctp.advertisedRwnd === "number") sctp.advertisedRwnd += freed;
+            }
+          }
           for (const [streamId, streamSeqNum] of chunk.streams) {
             const inboundStream = sctp.getInboundStream!(streamId);
             inboundStream.streamSequenceNumber = (streamSeqNum + 1) & 0xffff;
             for (const message of inboundStream.popMessages()) {
               if (typeof sctp.advertisedRwnd === "number") sctp.advertisedRwnd += message[2].length;
               sctp.receive!(...message);
-            }
-          }
-          if (sctp.inboundStreams) {
-            for (const inboundStream of Object.values(sctp.inboundStreams)) {
-              const freed = inboundStream.pruneChunks(sctp.lastReceivedTsn!);
-              if (typeof sctp.advertisedRwnd === "number") sctp.advertisedRwnd += freed;
             }
           }
         };
@@ -568,14 +534,29 @@ export function patchWeriftSctpInternals(
         activeFragmentStreamId = null;
         activeFragmentSsn = undefined;
       }
-      // At a clean message boundary: allow high-priority control/fast/meta messages to preempt bulk.
+      // Preempt bulk streams at message boundaries while preserving per-stream TSN/SSN monotonicity
+      // (werift InboundStream sorts reassembly by TSN, so out-of-order SSNs on one ordered stream deadlock).
       for (let i = 0; i < q.length; i++) {
         const cand = q[i]!;
-        if (
-          isPriorityChunk(cand) &&
-          (typeof cand.flags !== "number" || (cand.flags & HP_SCTP_DATA_FIRST_FRAG) !== 0)
-        ) {
-          return q.splice(i, 1)[0];
+        if (!isPriorityChunk(cand)) continue;
+        const isOrdered =
+          typeof cand.flags !== "number" || (cand.flags & HP_SCTP_DATA_UNORDERED) === 0;
+        let pickIdx = i;
+        if (isOrdered && typeof cand.streamId === "number") {
+          for (let j = 0; j < i; j++) {
+            const earlier = q[j]!;
+            if (
+              earlier.streamId === cand.streamId &&
+              (typeof earlier.flags !== "number" || (earlier.flags & HP_SCTP_DATA_UNORDERED) === 0)
+            ) {
+              pickIdx = j;
+              break;
+            }
+          }
+        }
+        const picked = q[pickIdx]!;
+        if (typeof picked.flags !== "number" || (picked.flags & HP_SCTP_DATA_FIRST_FRAG) !== 0) {
+          return q.splice(pickIdx, 1)[0];
         }
       }
       return q.shift();
@@ -634,6 +615,8 @@ export function patchWeriftSctpInternals(
       }
     }
 
+    if (sctp.sentQueue!.length === 0) sctp.flightSize = 0;
+    let sentNewFromOutbound = false;
     while (sctp.outboundQueue!.length > 0) {
       const inFlight = sctp.flightSize ?? 0;
       if (inFlight >= cwnd && inFlight > 0) {
@@ -646,6 +629,7 @@ export function patchWeriftSctpInternals(
         maybeScheduleBulkResume();
         return;
       }
+      sentNewFromOutbound = true;
       if (useDeferredTsn) {
         if (chunk.__hpUnassignedTsn) {
           chunk.tsn = sctp.localTsn!;
@@ -680,7 +664,7 @@ export function patchWeriftSctpInternals(
     }
     maybeScheduleBulkResume();
     sctp.flush!.execute();
-    if (isRealWeriftSctp && typeof sctp.onSackReceived === "function") {
+    if (sentNewFromOutbound && isRealWeriftSctp && typeof sctp.onSackReceived === "function") {
       queueMicrotask(() => {
         if (sctp.outboundQueue!.length === 0) {
           void sctp.onSackReceived?.().catch(() => {});
@@ -695,6 +679,7 @@ export function patchWeriftSctpInternals(
     if (calledFromNonBlockingSend) {
       sctp.timer3Handle = stashedSendTimer;
       stashedSendTimer = undefined;
+      if (sctp.sentQueue!.length === 0) sctp.flightSize = 0;
       const curCwnd =
         typeof sctp.cwnd === "number" && sctp.cwnd > 0 ? sctp.cwnd : 3 * WERIFT_USERDATA_MAX_LENGTH;
       if (
@@ -754,6 +739,7 @@ export function patchWeriftSctpInternals(
           }
         }
       }
+      if (sctp.sentQueue!.length === 0) sctp.flightSize = 0;
       const curCwnd =
         typeof sctp.cwnd === "number" && sctp.cwnd > 0 ? sctp.cwnd : 3 * WERIFT_USERDATA_MAX_LENGTH;
       if (

@@ -93,11 +93,11 @@ curl -fsSL https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/i
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/install-host.ps1))) -Server https://pocket.example.com
 ```
 
-> **中国大陆加速提示：** 在上述脚本地址前拼接 `https://ghfast.top/` 即可加速拉取；安装后运行 `herdr-pocket update --probe` 可自动测速并记住最快的镜像源。
+> **中国大陆加速提示：** 在上述脚本地址前拼接 `https://ghfast.top/` 即可加速拉取；安装后运行 `atma update --probe`（兼容旧命令 `herdr-pocket update --probe`）可自动测速并记住最快的镜像源。
 
 ### 3. 在桌面、手机或浏览器配对
 
-从下方 [安装包下载](#安装包下载) 安装对应客户端，运行 `herdr-pocket pair` 扫码或打开一次性配对链接加入，或直接在任意浏览器访问 `https://<你的中转域名>/app/`。
+从下方 [安装包下载](#安装包下载) 安装对应客户端，运行 `atma pair`（兼容 `herdr-pocket pair`）扫码或打开一次性配对链接加入，或直接在任意浏览器访问 `https://<你的中转域名>/app/`。
 
 ## 安装包下载
 
@@ -152,27 +152,27 @@ flowchart LR
 - **出厂默认零启用**：AI 浏览器、OpenCU（`computer-use`）、`webfetch` 与 Webhook 插件默认全部关闭（`false`）；外发网页请求强制校验 DNS 与目标 IP 阻断私网/回环 SSRF；人工接管即时中止所有自动化操作。
 
 <details>
-<summary>按需浏览器操控 CLI（<code>herdr-pocket browser</code>）与跨电脑命令编排</summary>
+<summary>按需浏览器操控 CLI（<code>atma browser</code>）与跨电脑命令编排</summary>
 
-开启 `plugins.aiBrowser` 后，Agent 或自动化脚本可通过标准 CLI 驱动 Space 浏览器：
+开启 `plugins.aiBrowser` 后，Agent 或自动化脚本可通过标准 CLI 驱动 Space 浏览器（`herdr-pocket` / `hrp` 旧命令 100% 向下兼容）：
 
 ```sh
-herdr-pocket browser status --json
-herdr-pocket browser open http://localhost:3000 --space work --page app
-herdr-pocket browser snapshot --space work --json
-herdr-pocket browser click @e12 --space work --label "提交登录"
-herdr-pocket browser fill @e14 "hello" --space work
-herdr-pocket browser handoff --space work --reason "需要人工完成短信验证"
-herdr-pocket browser resume --space work
+atma browser status --json
+atma browser open http://localhost:3000 --space work --page app
+atma browser snapshot --space work --json
+atma browser click @e12 --space work --label "提交登录"
+atma browser fill @e14 "hello" --space work
+atma browser handoff --space work --reason "需要人工完成短信验证"
+atma browser resume --space work
 ```
 
 在任意已配对电脑的终端中查看、指挥其他电脑上的 Agent（支持 `--read-only` 与 `--allow` 权限收敛）：
 
 ```sh
-herdr-pocket agents
-herdr-pocket read macbook/t42
-herdr-pocket send macbook/t42 "跑一下回归测试"
-herdr-pocket logs --level warn --follow
+atma agents
+atma read macbook/t42
+atma send macbook/t42 "跑一下回归测试"
+atma logs --level warn --follow
 ```
 
 </details>

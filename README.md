@@ -93,11 +93,11 @@ curl -fsSL https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/i
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Crosery/herdr-pocket/main/scripts/install-host.ps1))) -Server https://pocket.example.com
 ```
 
-> **Mainland China mirror tip:** prepend `https://ghfast.top/` before the script URL, or run `herdr-pocket update --probe` to benchmark and pin the fastest release mirror automatically.
+> **Mainland China mirror tip:** prepend `https://ghfast.top/` before the script URL, or run `atma update --probe` (legacy alias `herdr-pocket update --probe`) to benchmark and pin the fastest release mirror automatically.
 
 ### 3. Pair Any Client
 
-Install a native app from [Downloads](#downloads), scan the one-time QR code printed by `herdr-pocket pair`, or open `https://<your-relay>/app/` in any desktop or mobile browser.
+Install a native app from [Downloads](#downloads), scan the one-time QR code printed by `atma pair` (or `herdr-pocket pair`), or open `https://<your-relay>/app/` in any desktop or mobile browser.
 
 ## Downloads
 
@@ -154,25 +154,25 @@ flowchart LR
 <details>
 <summary>Opt-in Browser CLI (<code>herdr-pocket browser</code>) &amp; Xiaoyang Plugins</summary>
 
-Drive Space Browser sessions from scripts or agent hooks once `plugins.aiBrowser` is enabled:
+Drive Space Browser sessions from scripts or agent hooks once `plugins.aiBrowser` is enabled (`herdr-pocket` / `hrp` aliases remain 100% compatible):
 
 ```sh
-herdr-pocket browser status --json
-herdr-pocket browser open http://localhost:3000 --space work --page app
-herdr-pocket browser snapshot --space work --json
-herdr-pocket browser click @e12 --space work --label "Submit login form"
-herdr-pocket browser fill @e14 "hello" --space work
-herdr-pocket browser handoff --space work --reason "Need human SMS verification"
-herdr-pocket browser resume --space work
+atma browser status --json
+atma browser open http://localhost:3000 --space work --page app
+atma browser snapshot --space work --json
+atma browser click @e12 --space work --label "Submit login form"
+atma browser fill @e14 "hello" --space work
+atma browser handoff --space work --reason "Need human SMS verification"
+atma browser resume --space work
 ```
 
 Inspect or steer agents across computers from any paired terminal (`--read-only` and `--allow` supported):
 
 ```sh
-herdr-pocket agents
-herdr-pocket read macbook/t42
-herdr-pocket send macbook/t42 "run the regression suite"
-herdr-pocket logs --level warn --follow
+atma agents
+atma read macbook/t42
+atma send macbook/t42 "run the regression suite"
+atma logs --level warn --follow
 ```
 
 </details>

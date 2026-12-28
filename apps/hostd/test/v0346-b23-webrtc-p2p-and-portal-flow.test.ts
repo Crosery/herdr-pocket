@@ -44,10 +44,12 @@ import { UdpDirectServer } from "../src/udpDirect.ts";
 import {
   WEBRTC_FAST_CHANNEL,
   WebRtcDirectServer,
+  patchWeriftSctpInternals,
   resolveRemoteWebRtcChunkBytes,
   waitBufferedAmountBelow,
 } from "../src/webrtc.ts";
-import { enableWeriftSctpPipelining } from "../src/webrtcTransportPatch.ts";
+import type { WeriftSctpInternals } from "../src/webrtcSctpPatch.ts";
+import { enableWeriftSctpPipelining, patchWeriftSctpTransport } from "../src/webrtcTransportPatch.ts";
 
 const sha256 = (buf: Uint8Array): string => createHash("sha256").update(buf).digest("hex");
 
@@ -867,5 +869,203 @@ describe("v0.3.46-beta.23 Hostd WebRTC P2P, Native UDP & Portal Flow Control", (
     assert.equal(replies[0]!.error?.code, "not_found");
     assert.equal(replies[1]!.error?.code, "not_found");
     assert.equal(notes.filter((n) => n.level === "warn").length, 0, "ack/config not_found on closed portal must stay quiet");
+  });
+
+  test("patchWeriftSctpInternals preserves ordered-stream TSN/SSN monotonicity under priority preemption and prevents abandoned-chunk flightSize leak", async () => {
+    const sent: Array<{ tsn?: number; streamId?: number; streamSeqNum?: number; forward?: boolean }> = [];
+    let forwardBuilt = 0;
+    const fakeSctp: WeriftSctpInternals = {
+      localTsn: 500,
+      associationState: 4,
+      rto: 0.16,
+      srtt: 0.05,
+      rttvar: 0.01,
+      cwnd: 4800,
+      flightSize: 0,
+      outboundQueue: [],
+      sentQueue: [],
+      flush: { execute() {} },
+      updateRto() {},
+      maybeAbandon: () => false,
+      updateAdvancedPeerAckPoint() {
+        while (this.sentQueue!.length > 0 && this.sentQueue![0]!.abandoned) {
+          this.sentQueue!.shift();
+          forwardBuilt += 1;
+        }
+        if (forwardBuilt > 0) this.forwardTsnChunk = { forward: true };
+      },
+      timer3Start() {
+        this.timer3Handle = setTimeout(() => {}, 5_000);
+        this.timer3Handle.unref?.();
+      },
+      timer3Cancel() {
+        if (this.timer3Handle) {
+          clearTimeout(this.timer3Handle);
+          this.timer3Handle = undefined;
+        }
+      },
+      timer3Restart() {
+        this.timer3Cancel!();
+        this.timer3Start!();
+      },
+      timer3Expired() {},
+      flightSizeIncrease(c) {
+        this.flightSize = (this.flightSize ?? 0) + (c.bookSize ?? 0);
+      },
+      flightSizeDecrease(c) {
+        this.flightSize = Math.max(0, (this.flightSize ?? 0) - (c.bookSize ?? 0));
+      },
+      async receiveSackChunk() {},
+      async sendChunk(c) {
+        sent.push(c as { tsn?: number; streamId?: number; streamSeqNum?: number; forward?: boolean });
+      },
+      async transmit() {},
+      async send() {},
+    };
+
+    assert.equal(patchWeriftSctpInternals(fakeSctp), true);
+
+    // Case 1: Ordered stream 1 has non-priority SSN=10 queued ahead of priority SSN=11 behind bulk stream 5.
+    // Both stream-1 messages MUST preempt stream-5 bulk AND keep TSN(SSN=10) < TSN(SSN=11) so receiver InboundStream never deadlocks.
+    fakeSctp.outboundQueue!.push(
+      { streamId: 5, streamSeqNum: 1, flags: 0x03, sentCount: 0, bookSize: 1200, __hpUnassignedTsn: true },
+      { streamId: 1, streamSeqNum: 10, flags: 0x03, sentCount: 0, bookSize: 1200, __hpUnassignedTsn: true },
+      { streamId: 1, streamSeqNum: 11, flags: 0x03, sentCount: 0, bookSize: 1200, __hpUnassignedTsn: true, __hpPriority: true },
+    );
+    await fakeSctp.transmit!();
+    assert.deepEqual(
+      sent.map((c) => [c.streamId, c.streamSeqNum, c.tsn]),
+      [
+        [1, 10, 500],
+        [1, 11, 501],
+        [5, 1, 502],
+      ],
+      "ordered priority preemption must preserve TSN order within stream 1 while preempting bulk stream 5",
+    );
+
+    // Case 2: Multi-fragment unreliable hp-portal frame (maxRetransmits=0) abandoned via SACK gap
+    // MUST reconcile flightSize cleanly to 0, emit FORWARD-TSN, and immediately transmit trailing eof chunk.
+    sent.length = 0;
+    fakeSctp.sentQueue!.length = 0;
+    fakeSctp.outboundQueue!.length = 0;
+    fakeSctp.sentQueue!.push(
+      { tsn: 600, streamId: 3, streamSeqNum: 0, flags: 0x06, maxRetransmits: 0, sentCount: 1, bookSize: 1200, acked: false },
+      { tsn: 601, streamId: 3, streamSeqNum: 0, flags: 0x04, maxRetransmits: 0, sentCount: 1, bookSize: 1200, acked: true },
+      { tsn: 602, streamId: 3, streamSeqNum: 0, flags: 0x05, maxRetransmits: 0, sentCount: 1, bookSize: 1200, acked: true },
+    );
+    // Simulate leaked ghost flightSize >= cwnd prior to SACK handling
+    fakeSctp.flightSize = 9600;
+    fakeSctp.outboundQueue!.push({
+      streamId: 5,
+      streamSeqNum: 99,
+      flags: 0x03,
+      sentCount: 0,
+      bookSize: 64,
+      __hpUnassignedTsn: true,
+    });
+    await fakeSctp.receiveSackChunk!({ cumulativeTsn: 599, gaps: [[2, 3]] });
+    assert.ok(sent.some((c) => c.forward === true), "abandoned unreliable frame must emit FORWARD-TSN immediately");
+    assert.ok(
+      sent.some((c) => c.streamId === 5 && c.streamSeqNum === 99),
+      "trailing eof chunk must transmit immediately instead of stalling on leaked flightSize >= cwnd",
+    );
+    assert.equal(fakeSctp.flightSize, 64, "flightSize must equal exact remaining in-flight chunk size (64B)");
+    fakeSctp.timer3Cancel!();
+
+    // Case 3: RFC 3758 §3.6 FORWARD-TSN must ONLY prune chunks <= chunk.cumulativeTsn,
+    // NEVER up to lastReceivedTsn (which merges live contiguous reliable hp-get fragments!).
+    const prunedWith: number[] = [];
+    const liveStream = {
+      streamSequenceNumber: 128,
+      popMessages: () => [] as Array<[number, number, Buffer]>,
+      pruneChunks(tsn: number) {
+        prunedWith.push(tsn);
+        return 0;
+      },
+    };
+    const rfcSctp: WeriftSctpInternals = {
+      ...fakeSctp,
+      __hpPipelined: false,
+      rto: 0.08,
+      lastReceivedTsn: 999,
+      sackMisOrdered: new Set([1024, 1025, 1026]),
+      sackDuplicates: [],
+      advertisedRwnd: 1024 * 1024,
+      inboundStreams: { "5": liveStream },
+      getInboundStream: () => liveStream,
+      receive() {},
+      async timerReconfigHandleExpired() {
+        this.rto = Math.ceil((this.rto ?? 0.08) * 1.5);
+      },
+    };
+    assert.equal(patchWeriftSctpInternals(rfcSctp), true);
+    const rtoBeforeReconfig = rfcSctp.rto;
+    rfcSctp.receiveForwardTsnChunk!({ cumulativeTsn: 1023, streams: [] });
+    assert.equal(rfcSctp.lastReceivedTsn, 1026, "lastReceivedTsn advances over contiguous misordered TSNs");
+    assert.deepEqual(
+      prunedWith,
+      [1023],
+      "FORWARD-TSN MUST prune strictly at chunk.cumulativeTsn (1023), NEVER wiping live reliable fragments 1024..1026",
+    );
+    await rfcSctp.timerReconfigHandleExpired!();
+    assert.equal(rfcSctp.rto, rtoBeforeReconfig, "reconfig timer backoff must never poison data-path sctp.rto via Math.ceil");
+
+    // Case 4: pre-INIT Host SCTP (`lastReceivedTsn === undefined` at acceptOffer time) MUST still
+    // receive ALL receiver patches including InboundStream.popMessages `startPos = undefined` reset
+    // so trailing `hp-put`/`hp-get` `eof` across an intervening TSN gap is never stranded!
+    const reasmStream = {
+      streamSequenceNumber: 129,
+      reassembly: [
+        { tsn: 820918856, streamId: 5, streamSeqNum: 129, protocol: 53, flags: 0x02, userData: Buffer.from("ab"), sentCount: 1 },
+        { tsn: 820918857, streamId: 5, streamSeqNum: 129, protocol: 53, flags: 0x01, userData: Buffer.from("cd"), sentCount: 1 },
+        { tsn: 820918886, streamId: 5, streamSeqNum: 130, protocol: 51, flags: 0x03, userData: Buffer.from('{"type":"eof"}'), sentCount: 1 },
+      ],
+      popMessages: () => [] as Array<[number, number, Buffer]>,
+      pruneChunks: () => 0,
+    };
+    const popSctp: WeriftSctpInternals = {
+      ...rfcSctp,
+      __hpPipelined: false,
+      lastReceivedTsn: undefined,
+      inboundStreams: { "5": reasmStream },
+      getInboundStream: () => reasmStream,
+    };
+    assert.equal(patchWeriftSctpInternals(popSctp), true);
+    const popped = [...popSctp.getInboundStream!(5).popMessages()];
+    assert.equal(popped.length, 2, "pre-INIT patched host must pop both SSN=129 and trailing SSN=130 (eof) across intervening TSN gap");
+    assert.equal(popped[0]![2].toString("utf8"), "abcd");
+    assert.equal(popped[1]![2].toString("utf8"), '{"type":"eof"}');
+    assert.equal(reasmStream.streamSequenceNumber, 131);
+    assert.equal(reasmStream.reassembly.length, 0);
+
+    // Case 5: Empty outboundQueue + pending sentQueue chunk for closing stream + reconfigQueue
+    // MUST NOT enter a microtask spin loop between runTransmit -> onSackReceived -> transmitReconfigRequest.
+    let reconfigCalls = 0;
+    const spinSctp: WeriftSctpInternals = {
+      ...fakeSctp,
+      __hpPipelined: false,
+      outboundQueue: [],
+      sentQueue: [{ tsn: 700, streamId: 7, streamSeqNum: 1, flags: 0x03, sentCount: 1, bookSize: 1200, acked: false }],
+      reconfigQueue: [7],
+      reconfigRequest: undefined,
+      associationState: 4,
+      async onSackReceived() {},
+      async transmitReconfigRequest() {
+        reconfigCalls += 1;
+      },
+    };
+    const spinTransport = {
+      sctp: spinSctp,
+      dataChannelQueue: [],
+      dataChannelFlush: async () => {},
+    };
+    assert.equal(patchWeriftSctpInternals(spinSctp), true);
+    patchWeriftSctpTransport(spinTransport);
+    await spinSctp.transmitReconfigRequest!();
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(reconfigCalls, 0, "closing stream with in-flight sentQueue chunk must wait for SACK without microtask spin-looping");
+    spinSctp.sentQueue!.length = 0;
+    await spinSctp.onSackReceived!();
+    assert.equal(reconfigCalls, 1, "once sentQueue drains, reconfigRequest transmits cleanly once");
   });
 });

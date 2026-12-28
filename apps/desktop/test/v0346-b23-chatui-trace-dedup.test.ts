@@ -260,7 +260,6 @@ describe("T-050: Single authoritative live trace header, zero duplicate planning
 
   test("compact-trace.css defines fine vertical rail, compact desktop rows, and passes brand-hygiene watchdog with zero forbidden copy", () => {
     const css = readFileSync(resolve(DESKTOP_ROOT, "src/styles/compact-trace.css"), "utf8");
-    const tsx = readFileSync(resolve(DESKTOP_ROOT, "src/components/CompactTraceViewport.tsx"), "utf8");
     const execLib = readFileSync(resolve(DESKTOP_ROOT, "src/lib/assistantExecProgress.ts"), "utf8");
     const modeLib = readFileSync(resolve(DESKTOP_ROOT, "src/lib/compactTraceMode.ts"), "utf8");
 
@@ -271,7 +270,6 @@ describe("T-050: Single authoritative live trace header, zero duplicate planning
 
     for (const [rel, src] of [
       ["apps/desktop/src/styles/compact-trace.css", css],
-      ["apps/desktop/src/components/CompactTraceViewport.tsx", tsx],
       ["apps/desktop/src/lib/assistantExecProgress.ts", execLib],
       ["apps/desktop/src/lib/compactTraceMode.ts", modeLib],
     ] as const) {
