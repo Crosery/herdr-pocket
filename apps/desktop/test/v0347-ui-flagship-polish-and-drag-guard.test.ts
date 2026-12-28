@@ -76,6 +76,11 @@ describe("T-034 & T-036 CSS flagship polish guardrails", () => {
     assert.match(polishCss, /@container\s+panehead\s*\(max-width:\s*500px\)/);
     assert.match(polishCss, /\.v3\.collapsed \.v3-brand\.is-solo-search \.v3-brand-search/);
     assert.match(polishCss, /\.assistant-pane-root \.bubble-row\.assistant\.is-card > \.pk-card\.soft/);
+    assert.match(polishCss, /\.pk-quota-alert-dock\.is-assistant\s*\{[^}]*top:\s*114px;/);
+    assert.match(polishCss, /\.pk-quota-alert-dock\.is-mobile\s*\{[^}]*bottom:\s*calc\(202px/);
+    assert.match(polishCss, /\.pk-dialog:not\(\.is-portal\):not\(\.is-immersive\):not\(\.hp-identity-modal\)/);
+    assert.match(polishCss, /html\[data-app-focused="false"\] \.hp-identity-modal/);
+    assert.match(polishCss, /\.cb-modal \.cb-section-label > svg\s*\{[^}]*color:\s*var\(--muted\)/);
   });
 });
 

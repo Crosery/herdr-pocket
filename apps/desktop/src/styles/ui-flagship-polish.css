@@ -141,7 +141,7 @@
 /* Mobile / H5 quota alert dock: never cover the 72px centered hero avatar or Settings top card; float cleanly above composer. */
 .pk-quota-alert-dock.is-mobile {
   top: auto;
-  bottom: calc(184px + var(--safe-bottom, 0px));
+  bottom: calc(202px + var(--safe-bottom, 0px));
 }
 
 /* Unified calm monochrome composer model + effort pills & Collab profile accordion icons (eliminate mismatched royal-blue outlines). */
