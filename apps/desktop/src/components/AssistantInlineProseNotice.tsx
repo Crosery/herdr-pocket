@@ -31,6 +31,7 @@ import {
 } from "../lib/assistantInlineProse";
 import type { AckIncidentResult } from "../lib/assistant";
 import { RichMarkdown } from "../lib/markdown";
+import { IN_APP_LINK_TITLE_HINT, openChatOrDocUrl } from "../lib/inAppLinkRouter";
 
 export {
   anchorStatusLabel,
@@ -61,14 +62,10 @@ const InlineMarkdownText = memo(function InlineMarkdownText({ text }: { text: st
           );
         }
         if (run.kind === "link" && run.href && /^https?:\/\//i.test(run.href)) {
+          const href = run.href;
           return (
-            <a
-              key={idx}
-              className="asst-inline-link"
-              href={run.href}
-              target="_blank"
-              rel="noopener noreferrer"
-            >
+            <a key={idx} className="asst-inline-link" href={href} title={IN_APP_LINK_TITLE_HINT}
+              onClick={(e) => { e.preventDefault(); openChatOrDocUrl(href, { event: e, title: run.text }); }}>
               {run.text}
             </a>
           );

@@ -197,7 +197,8 @@ import {
 } from "../lib/terminalModeReset";
 import { autoChatSwitchController } from "../lib/autoChatSwitchController";
 import { themeStore } from "../lib/themes";
-import { openSettingsFrame, openWebTab } from "../shell/shellStore";
+import { openChatOrDocUrl } from "../lib/inAppLinkRouter";
+import { openSettingsFrame } from "../shell/shellStore";
 import { IS_MAC, matchShortcut } from "../shell/shortcuts";
 import { useToast } from "./PocketUI";
 import "../styles/terminal.css";
@@ -864,19 +865,14 @@ export function TerminalSurface({
     return bp ? `\x1b[200~${text}\x1b[201~` : text;
   }, []);
 
-  const activateTerminalLink = useCallback((raw: string, preferInternalWeb = false, hintAbsRow0?: number) => {
+  const activateTerminalLink = useCallback((raw: string, forceExternal = false, hintAbsRow0?: number) => {
     const text = raw.trim();
     if (!text) return;
     const now = Date.now();
     if (lastLinkOpenRef.current.text === text && now - lastLinkOpenRef.current.at < 180) return;
     lastLinkOpenRef.current = { text, at: now };
-    if (/^https?:\/\//i.test(text)) {
-      if (preferInternalWeb) openWebTab(text);
-      else void openExternalUrl(text);
-      return;
-    }
-    if (/^mailto:/i.test(text)) {
-      void openExternalUrl(text);
+    if (/^(?:https?:\/\/|mailto:|tel:)/i.test(text)) {
+      openChatOrDocUrl(text, { forceExternal });
       return;
     }
     const term = termRef.current;
@@ -2040,7 +2036,7 @@ export function TerminalSurface({
         allowNonHttpProtocols: true,
         activate: (ev, text) => {
           if (ev.button !== 0 || !hasFileJumpModifier(ev) || term.hasSelection()) return;
-          activateTerminalLink(text, ev.altKey);
+          activateTerminalLink(text, ev.altKey || ev.shiftKey);
         },
         hover: (_ev, text) => {
           hoveredOscLinkRef.current = text;
@@ -2756,7 +2752,7 @@ export function TerminalSurface({
             decorations: { pointerCursor: false, underline: true },
             activate: (ev, text) => {
               if (ev.button !== 0 || !hasFileJumpModifier(ev) || term.hasSelection()) return;
-              activateTerminalLink(text, ev.altKey, item.range.start.y - 1);
+              activateTerminalLink(text, ev.altKey || ev.shiftKey, item.range.start.y - 1);
             },
           })),
         );
@@ -2858,7 +2854,7 @@ export function TerminalSurface({
             if (Math.hypot(up.clientX - startX, up.clientY - startY) < 5) {
               up.stopPropagation();
               up.preventDefault();
-              activateTerminalLink(modLink, up.altKey, absRow);
+              activateTerminalLink(modLink, up.altKey || up.shiftKey, absRow);
             }
           };
           window.addEventListener("mouseup", onModUp, true);
@@ -5550,6 +5546,7 @@ export function TerminalSurface({
       className={`tp-term-wrap${dragOver ? " drop-over" : ""}`}
       style={wrapStyle}
       onMouseDown={(e) => {
+        if ((e.target as HTMLElement | null)?.closest("[data-term-ctx-menu]")) return;
         if (ctxMenu) setCtxMenu(null);
         if ((e.target as HTMLElement | null)?.closest(".tp-term-search")) return;
         focusTerminalWithoutScroll(termRef.current);
@@ -5563,7 +5560,7 @@ export function TerminalSurface({
         const link = cell?.link || hoveredOscLinkRef.current || undefined;
         if (Date.now() - ctrlLinkConsumedAtRef.current < 400 || (e.ctrlKey && link)) {
           if (e.ctrlKey && link && Date.now() - ctrlLinkConsumedAtRef.current >= 400) {
-            activateTerminalLink(link, e.altKey, cell?.absRow);
+            activateTerminalLink(link, e.altKey || e.shiftKey, cell?.absRow);
           }
           return;
         }
@@ -5749,7 +5746,7 @@ export function TerminalSurface({
                   activateTerminalLink(target, false, row);
                 }}
               >
-                {ctxMenu.isHttpLink ? "打开链接" : "打开文件"}
+                {ctxMenu.isHttpLink ? "在内置浏览器打开" : "打开文件"}
               </button>
               {ctxMenu.isHttpLink ? (
                 <button
@@ -5762,7 +5759,7 @@ export function TerminalSurface({
                     activateTerminalLink(target, true, row);
                   }}
                 >
-                  在内置浏览器打开
+                  在系统浏览器打开
                 </button>
               ) : null}
               <button

@@ -1,6 +1,7 @@
 import { useMemo, useState, type MouseEvent } from "react";
 import { ArrowUpRight, Check, Copy } from "lucide-react";
-import { copyToClipboard, openExternalUrl } from "./bridge";
+import { copyToClipboard } from "./bridge";
+import { IN_APP_LINK_TITLE_HINT, openChatOrDocUrl } from "./inAppLinkRouter";
 import { isSafeLinkUrl } from "./markdownHtmlAst";
 import { HighlightedCodeBlock } from "./syntaxHighlight";
 
@@ -52,23 +53,16 @@ export function singleCodeAddress(code: string): string | null {
   return found;
 }
 
-const linkHint = "在浏览器中打开 · 桌面端按住 Alt 点击可在工作台打开";
-
 function openCodeLink(event: MouseEvent<HTMLElement>, url: string) {
   event.preventDefault();
   event.stopPropagation();
-  // Match the terminal's modifier. H5 and mobile don't mount a tab workbench.
-  if (event.altKey && event.currentTarget.closest(".v3")) {
-    void import("../shell/shellStore").then(({ openWebTab }) => openWebTab(url));
-  } else {
-    void openExternalUrl(url);
-  }
+  openChatOrDocUrl(url, { event });
 }
 
 export function CodeLink({ href }: { href: string }) {
   return (
-    <a href={href} target="_blank" className="md-link md-code-link" rel="noopener noreferrer"
-       title={linkHint} onClick={event => openCodeLink(event, href)}>
+    <a href={href} className="md-link md-code-link"
+       title={IN_APP_LINK_TITLE_HINT} onClick={event => openCodeLink(event, href)}>
       <code className="md-code">{href}</code>
     </a>
   );
@@ -82,7 +76,7 @@ export function StandardCodeFence({ lang, code, active }: { lang: string; code: 
       <div className="md-pre-head">
         <span className="md-pre-lang mono" title={lang || undefined}>{lang || "text"}</span>
         {href && (
-          <button type="button" className="md-pre-open" title={href + "\n" + linkHint} onClick={event => openCodeLink(event, href)}>
+          <button type="button" className="md-pre-open" title={href + "\n" + IN_APP_LINK_TITLE_HINT} onClick={event => openCodeLink(event, href)}>
             <ArrowUpRight size={13} aria-hidden />
             <span>打开链接</span>
           </button>
