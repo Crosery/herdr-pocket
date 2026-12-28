@@ -157,7 +157,7 @@ flowchart LR
 Drive Space Browser sessions from scripts or agent hooks once `plugins.aiBrowser` is enabled (`herdr-pocket` / `hrp` aliases remain 100% compatible):
 
 ```sh
-atma browser status --json
+atma browser status --json        # legacy alias: herdr-pocket browser status --json
 atma browser open http://localhost:3000 --space work --page app
 atma browser snapshot --space work --json
 atma browser click @e12 --space work --label "Submit login form"
