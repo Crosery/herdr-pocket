@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { ChevronDown, ChevronUp, X } from "lucide-react";
 import { Terminal as XTerm, type IMarker } from "@xterm/xterm";
 import { isInteractiveResizeActive, isSplitMotionActive, onInteractiveResizeSettled, onSplitMotionSettled, proposeGridFast } from "../shell/splitMotion";
+import { createTerminalGridLease, ownsTerminalGrid, splitBoxInMotion, terminalGridInMotion } from "../lib/terminalGridLease";
 import { FitAddon } from "@xterm/addon-fit";
 import { ImageAddon } from "@xterm/addon-image";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
@@ -15,6 +16,7 @@ import { computeExactTerminalGrid, getCachedActiveTerminalPaneBox, recordActiveT
 import { COMPOSITION_FINALIZE_DELAY_MS, attachTerminalImeBridge, chunkTerminalInputPayload, isImeKeyEvent, patchXtermCompositionHelper, shouldResetTerminalImeOnKeyDown, type XtermCompositionHelperLike } from "../lib/terminalIme";
 import { computeVerticalCenterMarginPx, createTerminalWheelController, focusTerminalWithoutScroll, isTerminalBareModifierKey, isTerminalMouseReport, isTerminalNonInputReport, isTerminalRendererReady, measureTerminalCellCss, needsTerminalBottomSnap, paintTerminalViewportImmediate, reconcileTerminalBottomSticky, resolveLiveResizeContentWidth, snapTerminalViewportImmediate, wakeTerminalRendererImmediate } from "../lib/terminalScroll";
 import { shouldReportTerminalLayoutJump, trackTerminalImeEvent, trackTerminalLayoutJump, trackTerminalReveal } from "../lib/uiTelemetry";
+import { canPromoteTerminal, createTerminalBacking, createTerminalReplay, paintTerminalHandoff } from "../lib/terminalFrameHandoff";
 import { formatFallbackScreenWrite, isRawTerminalSeqOutOfOrder } from "../lib/terminalSeq";
 import {
   findLinkAtCell,
@@ -150,6 +152,7 @@ import {
   LOCAL_FONT_WAIT_MS,
   LOCAL_HOST_READY_FALLBACK_MS,
   MOUNT_SAFETY_REVEAL_MS,
+  INACTIVE_RELAY_SUSPEND_MS,
   RELAY_HOST_READY_FALLBACK_MS,
   attachImmediateWebglContextLossListener,
   createRelayFallbackController,
@@ -213,7 +216,6 @@ export const LOCAL_ATTACH_HISTORY_LINUX_MIN = 96;
 export const LOCAL_ATTACH_HISTORY_LINUX_MAX = 200;
 export const TERMINAL_SCROLLBACK_DEFAULT = 1500;
 export const TERMINAL_SCROLLBACK_LINUX_WEBKIT = 500;
-const INACTIVE_RELAY_SUSPEND_MS = 30_000;
 
 export function resolveTerminalScrollback(opts?: { linuxWebKit?: boolean }): number {
   return (opts?.linuxWebKit ?? isLinuxWebKitUserAgent())
@@ -731,7 +733,7 @@ export function TerminalSurface({
   const kittyDimsByIdRef = useRef<Map<number, { cols: number; rows: number }>>(new Map());
   const overlayNodesRef = useRef<Map<string, { kind: "img" | "clip" | "osc66"; el: HTMLElement; img?: HTMLImageElement; sig: string }>>(new Map());
   const lastResizeSigRef = useRef("");
-  const ptyResizeTimerRef = useRef<number | null>(null);
+  const gridLeaseRef = useRef<ReturnType<typeof createTerminalGridLease> | null>(null);
   const appliedVisualSigRef = useRef("");
   const ptySizeRef = useRef<{ cols: number; rows: number } | null>(null);
   const lastPtyBoxRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
@@ -785,7 +787,7 @@ export function TerminalSurface({
   const dragDepthRef = useRef(0);
   const lastInputAtRef = useRef(0);
   const lastInputLenRef = useRef(0);
-  const lastActivateAtRef = useRef(0);
+
   const bracketedPasteRef = useRef(false);
   const agentRef = useRef(agent);
   agentRef.current = agent;
@@ -850,9 +852,7 @@ export function TerminalSurface({
   }, []);
 
   const windowOwnsActivePane = useCallback(
-    () =>
-      activeRef.current &&
-      (typeof document === "undefined" || document.hasFocus() || isInteractiveResizeActive()),
+    () => ownsTerminalGrid(activeRef.current, focusedRef.current, document),
     [],
   );
 
@@ -1369,28 +1369,17 @@ export function TerminalSurface({
   );
 
   const sendPtyResizeNow = useCallback(
-    (term: XTerm, forceReclaim = false) => {
-      if (term.cols < 24 || term.rows < 6) return;
-      if (
-        !forceReclaim &&
-        ptySizeRef.current !== null &&
-        typeof document !== "undefined" &&
-        !document.hasFocus() &&
-        !isInteractiveResizeActive()
-      ) {
-        return;
-      }
+    (term: XTerm) => {
+      if (term.cols < 24 || term.rows < 6 || !windowOwnsActivePane() || termRef.current !== term) return;
       const localConnId = localConnRef.current;
-      if (!activeRef.current) return;
       if (!localConnId && (localAttachPendingRef.current || !relayActiveRef.current)) {
         return;
       }
       const display = currentDisplay(term);
-      if (forceReclaim) lastResizeSigRef.current = "";
       const sig = `${localConnId ?? "relay"}:${term.cols}x${term.rows}@${display.cell[0]}x${display.cell[1]}@${display.bg}`;
-      if (lastResizeSigRef.current === sig) return;
-      lastResizeSigRef.current = sig;
       const prevPty = ptySizeRef.current;
+      if (lastResizeSigRef.current === sig && prevPty?.cols === term.cols && prevPty.rows === term.rows) return;
+      lastResizeSigRef.current = sig;
       const curBoxW = hostRef.current?.clientWidth ?? 0;
       const curBoxH = hostRef.current?.clientHeight ?? 0;
       const prevPtyBox = lastPtyBoxRef.current;
@@ -1421,8 +1410,12 @@ export function TerminalSurface({
           });
         }
       }
+      const seq = ++resizeSeqRef.current;
+      const failed = () => {
+        if (termRef.current === term && seq === resizeSeqRef.current && lastResizeSigRef.current === sig) lastResizeSigRef.current = "";
+      };
       if (localConnId) {
-        void native.localTermResize(localConnId, term.cols, term.rows, display as unknown as Record<string, unknown>).catch(() => {});
+        void native.localTermResize(localConnId, term.cols, term.rows, display as unknown as Record<string, unknown>).catch(failed);
         return;
       }
       void rpcCall(agent.deviceId, "terminal.resize", {
@@ -1430,44 +1423,15 @@ export function TerminalSurface({
         cols: term.cols,
         rows: term.rows,
         display,
-        resizeSeq: ++resizeSeqRef.current,
-      }).catch(() => {});
+        resizeSeq: seq,
+      }).catch(failed);
     },
-    [agent.deviceId, agent.key, currentDisplay],
+    [agent.deviceId, agent.key, currentDisplay, windowOwnsActivePane],
   );
 
-  const flushPtyResize = useCallback(
-    (term: XTerm, forceReclaim = false) => {
-      if (term.cols < 24 || term.rows < 6) return;
-      if (forceReclaim || !ptySizeRef.current) {
-        if (ptyResizeTimerRef.current !== null) {
-          window.clearTimeout(ptyResizeTimerRef.current);
-          ptyResizeTimerRef.current = null;
-        }
-        sendPtyResizeNow(term, forceReclaim);
-        return;
-      }
-      if (ptyResizeTimerRef.current !== null) {
-        window.clearTimeout(ptyResizeTimerRef.current);
-      }
-      ptyResizeTimerRef.current = window.setTimeout(() => {
-        ptyResizeTimerRef.current = null;
-        const curTerm = termRef.current;
-        if (!curTerm || curTerm.cols < 24 || curTerm.rows < 6) return;
-        sendPtyResizeNow(curTerm, false);
-      }, 90);
-    },
-    [sendPtyResizeNow],
-  );
-
-  useEffect(() => {
-    return () => {
-      if (ptyResizeTimerRef.current !== null) {
-        window.clearTimeout(ptyResizeTimerRef.current);
-        ptyResizeTimerRef.current = null;
-      }
-    };
-  }, []);
+  const flushPtyResize = useCallback((term: XTerm) => {
+    if (term === termRef.current && windowOwnsActivePane()) gridLeaseRef.current?.ask();
+  }, [windowOwnsActivePane]);
 
   const syncResize = useCallback(
     (term: XTerm, forceReclaim = false) => {
@@ -1479,7 +1443,9 @@ export function TerminalSurface({
       ) {
         return;
       }
-      if (externalSizeOverrideRef.current && !forceReclaim && !paneOwnsFocus() && !windowOwnsActivePane()) {
+      if (externalSizeOverrideRef.current && (!windowOwnsActivePane() || !forceReclaim)) return;
+      if (terminalGridInMotion(hostRef.current)) {
+        flushPtyResize(term);
         return;
       }
       externalSizeOverrideRef.current = false;
@@ -1487,7 +1453,7 @@ export function TerminalSurface({
       if (wasAtBottomRef.current) snapTerminalViewportImmediate(term, true, 0);
       refreshCachedCellSize(term);
       centerScreenVerticalGap(hostRef.current, term);
-      flushPtyResize(term, forceReclaim);
+      flushPtyResize(term);
     },
     [flushPtyResize, paneOwnsFocus, refreshCachedCellSize, windowOwnsActivePane],
   );
@@ -2029,7 +1995,7 @@ export function TerminalSurface({
     let fallbackLines: string[] = [];
     const splitter = new KittyApcSplitter();
     const placeholderRewriter = new KittyUnicodePlaceholderRewriter();
-    const textDecoder = createRotatingUtf8StreamDecoder();
+    let textDecoder = createRotatingUtf8StreamDecoder();
     const syncOutputTracker = createSyncOutputTracker();
     let pendingBytes: Uint8Array[] = [];
     let flushRaf = 0;
@@ -2129,17 +2095,6 @@ export function TerminalSurface({
     let initialAttachPending = false;
     let hostReadyFallback = 0;
     let safetyRevealTimer = 0;
-    const markHostReady = (mode: "local" | "relay" | "fallback" = "fallback") => {
-      if (initialReadyDone) return;
-      initialReadyDone = true;
-      initialAttachPending = false;
-      window.clearTimeout(safetyRevealTimer);
-      safetyRevealTimer = 0;
-      completeCmdTFirstPaint(agent.key);
-      hostEl.dataset.ready = "true";
-      const now = typeof performance !== "undefined" ? performance.now() : Date.now();
-      trackTerminalReveal(now - mountStartedAt, mode);
-    };
     let lastFittedBox: { w: number; h: number } | null = null;
     const fitIfNeeded = (force = false) => {
       const w = hostEl.clientWidth;
@@ -2167,6 +2122,20 @@ export function TerminalSurface({
       refreshCachedCellSize(term);
       centerScreenVerticalGap(hostEl, term);
     };
+    const gridLease = createTerminalGridLease({
+      read: () => {
+        if (!alive || !initialReadyDone || !windowOwnsActivePane() || termRef.current !== term ||
+          !hostEl.isConnected || localAttachPendingRef.current || !hostEl.clientWidth || !hostEl.clientHeight) return null;
+        if (terminalGridInMotion(hostEl)) return "moving";
+        return [localConnRef.current, term.cols, term.rows, hostEl.clientWidth, hostEl.clientHeight].join(":");
+      },
+      publish: () => {
+        if (externalSizeOverrideRef.current) return;
+        fitIfNeeded(true);
+        sendPtyResizeNow(term);
+      },
+    });
+    gridLeaseRef.current = gridLease;
     term.open(hostEl);
     prevActiveRef.current = activeRef.current;
     appliedVisualSigRef.current = visualSig(fontFamily);
@@ -2176,10 +2145,12 @@ export function TerminalSurface({
     // GPU WebGL rendering uses a warm LRU pool (MAX_WEBGL_POOL = 14) so tab switches
     // reactivate cached contexts in O(1) without synchronous DomRenderer rebuilds.
     const poolKey = Symbol(agent.key);
+    const backing = createTerminalBacking(term);
     let mountWebglRaf = 0;
     let removeWebglContextLostListener: (() => void) | null = null;
 
     const disposeWebglAddon = () => {
+      backing.release();
       removeWebglContextLostListener?.();
       removeWebglContextLostListener = null;
       const addon = webglRef.current;
@@ -2199,7 +2170,30 @@ export function TerminalSurface({
       releaseWebglSlot(poolKey);
       disposeWebglAddon();
     };
+    let stayOnDom = false;
+    const fallbackToDom = () => {
+      stayOnDom = true; // retry only on a new activation, not on every render
+      detachWebgl();
+    };
+    const markHostReady = (mode: "local" | "relay" | "fallback" = "fallback") => {
+      if (initialReadyDone) return;
+      initialReadyDone = true;
+      initialAttachPending = false;
+      window.clearTimeout(safetyRevealTimer);
+      safetyRevealTimer = 0;
+      completeCmdTFirstPaint(agent.key);
+      hostEl.dataset.ready = "true";
+      if (webglRef.current && activeRef.current) paintTerminalHandoff(term, webglRef.current, fallbackToDom);
+      else requestPromotion();
+      flushPtyResize(term);
+      const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+      trackTerminalReveal(now - mountStartedAt, mode);
+    };
+    const replay = createTerminalReplay(term, () => webglRef.current, fallbackToDom);
     const markWebglInactive = () => {
+      backing.release();
+      replay.release();
+      stayOnDom = false;
       if (!webglRef.current) return;
       markWebglSlotInactive(poolKey);
     };
@@ -2209,7 +2203,8 @@ export function TerminalSurface({
         detachWebgl();
         return;
       }
-      if (!acquireWebglSlot(poolKey, disposeWebglAddon)) {
+      if (getWebglAddonContext(webglRef.current)?.isContextLost?.() || !acquireWebglSlot(poolKey, disposeWebglAddon)) {
+        releaseWebglSlot(poolKey);
         disposeWebglAddon();
       }
     };
@@ -2223,6 +2218,7 @@ export function TerminalSurface({
         markWebglInactive();
         return;
       }
+      if (stayOnDom || replay.pending || !canPromoteTerminal(term, hostEl)) return;
       if (!acquireWebglSlot(poolKey, disposeWebglAddon)) {
         if (webglRef.current) disposeWebglAddon();
         return;
@@ -2231,38 +2227,39 @@ export function TerminalSurface({
       try {
         const addon = new WebglAddon(true);
         addon.onContextLoss(() => {
-          if (webglRef.current === addon) detachWebgl();
+          if (webglRef.current === addon) fallbackToDom();
         });
         term.loadAddon(addon);
-        patchWebglAddonInstance(addon);
         webglRef.current = addon;
+        patchWebglAddonInstance(addon);
         removeWebglContextLostListener?.();
         removeWebglContextLostListener = attachImmediateWebglContextLossListener(addon, hostEl, () => {
-          if (webglRef.current === addon) detachWebgl();
+          if (webglRef.current === addon) fallbackToDom();
         });
         wakeTerminalRendererImmediate(term);
         if (wasAtBottomRef.current) snapTerminalViewportImmediate(term, true, 0);
-        if (initialReadyDone || sawRaw) {
-          paintTerminalViewportImmediate(term);
-        }
+        if (paintTerminalHandoff(term, addon, fallbackToDom)) backing.paint(addon);
       } catch {
-        removeWebglContextLostListener?.();
-        removeWebglContextLostListener = null;
-        releaseWebglSlot(poolKey);
-        // Environments without WebGL2 fall back cleanly to xterm's DOM renderer.
+        fallbackToDom();
       }
     };
     attachWebglRef.current = attachWebgl;
     detachWebglRef.current = detachWebgl;
     markWebglInactiveRef.current = markWebglInactive;
     touchWarmWebglRef.current = touchWarmWebgl;
+    function promoteIfVisible() {
+      mountWebglRaf = 0;
+      if (alive && activeRef.current) attachWebgl();
+    }
+    // A just-created pane can become active before its first frame.
     if (activeRef.current) {
       attachWebgl();
     } else {
-      mountWebglRaf = requestAnimationFrame(() => {
-        mountWebglRaf = 0;
-        if (alive) attachWebgl();
-      });
+      mountWebglRaf = requestAnimationFrame(promoteIfVisible);
+    }
+    function requestPromotion() {
+      if (activeRef.current && !mountWebglRaf && !webglRef.current && !stayOnDom)
+        mountWebglRaf = requestAnimationFrame(promoteIfVisible);
     }
 
     // Only clear and rebuild the shared texture atlas when new FontFace bytes were actually registered or CSS font signature changed.
@@ -2327,20 +2324,15 @@ export function TerminalSurface({
         const hasMissing = blocks.some(
           (b) => !kittyAssetsRef.current.has(b.imageId) && !pendingKittyAssets.has(b.imageId),
         );
-        if (!hasMissing) return;
-        didOrphanNudge = true;
-        const origCols = term.cols;
-        const origRows = term.rows;
-        const nudgeCols = origCols > 22 ? origCols - 1 : origCols + 1;
-        const disp = currentDisplay(term) as unknown as Record<string, unknown>;
         const connId = localConnRef.current;
-        if (connId && native.available()) {
-          void native.localTermResize(connId, nudgeCols, origRows, disp).catch(() => {});
-          window.setTimeout(() => {
-            if (!alive || termRef.current !== term || localConnRef.current !== connId) return;
-            void native.localTermResize(connId, origCols, origRows, currentDisplay(term) as unknown as Record<string, unknown>).catch(() => {});
-          }, 24);
-        }
+        if (!hasMissing || !connId || !native.available() || externalSizeOverrideRef.current ||
+            term.cols < 24 || term.rows < 6) return;
+        didOrphanNudge = gridLease.pulse(() => {
+          const cols = term.cols - 1, rows = term.rows;
+          ptySizeRef.current = { cols, rows };
+          lastResizeSigRef.current = "";
+          return native.localTermResize(connId, cols, rows, currentDisplay(term) as unknown as Record<string, unknown>);
+        });
       }, 90);
     };
     onMissingVirtualAssetRef.current = scheduleOrphanVirtualNudge;
@@ -2435,7 +2427,9 @@ export function TerminalSurface({
       syncBottomSticky();
       scheduleOverlay();
     });
-    const dispRender = term.onRender(() => {
+    const dispRender = term.onRender(({ start, end }) => {
+      replay.presented();
+      if (activeRef.current && webglRef.current) backing.paint(webglRef.current, start, end);
       if (pendingViewportSyncRef.current && activeRef.current) {
         if (snapTerminalViewportImmediate(term, wasAtBottomRef.current, savedOffsetFromBottomRef.current)) {
           pendingViewportSyncRef.current = false;
@@ -2997,18 +2991,9 @@ export function TerminalSurface({
     window.addEventListener("keyup", onModifierKeyUp, true);
 
     const reclaimFocusAndSize = () => {
+      if (!windowOwnsActivePane()) return;
       const localConnId = localConnRef.current;
       if (localConnId) void localTermFocus(localConnId, true);
-      if (!activeRef.current || !focusedRef.current) return;
-      const dims = safeProposeDimensions(fitAddon, term);
-      const pty = ptySizeRef.current;
-      const diverged =
-        externalSizeOverrideRef.current ||
-        Boolean(pty && dims && (pty.cols !== dims.cols || pty.rows !== dims.rows));
-      if (diverged && localConnId) {
-        externalSizeOverrideRef.current = false;
-        if (dims) ptySizeRef.current = { cols: dims.cols, rows: dims.rows };
-      }
       syncResize(term, true);
     };
     const textarea = term.textarea;
@@ -3042,11 +3027,7 @@ export function TerminalSurface({
       if (hostEl.scrollLeft !== 0) hostEl.scrollLeft = 0;
     };
     hostEl.addEventListener("scroll", onHostCaptureScroll, true);
-    const onTermFocus = () => {
-      const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
-      if (nowMs - lastActivateAtRef.current < 80) return;
-      reclaimFocusAndSize();
-    };
+    const onTermFocus = reclaimFocusAndSize;
     const onTermBlur = () => {
       const localConnId = localConnRef.current;
       if (localConnId) void localTermFocus(localConnId, false);
@@ -3913,9 +3894,13 @@ export function TerminalSurface({
         const needsInitialReveal = !initialReadyDone;
         const resetForRaw = pendingResetBeforeRawFlush;
         const doReclaimAfterRaw = reclaimAfterInitialRaw;
+        const closeBarrier = resetForRaw ? replay.begin(initialReadyDone && activeRef.current) : null;
+        const anchor = resetForRaw && initialReadyDone && !wasAtBottomRef.current ? savedOffsetFromBottomRef.current : 0;
         if (resetForRaw) {
           pendingResetBeforeRawFlush = false;
-          term.reset();
+          textDecoder = createRotatingUtf8StreamDecoder();
+          splitter.reset();
+          placeholderRewriter.reset();
         }
         if (doReclaimAfterRaw) {
           reclaimAfterInitialRaw = false;
@@ -3926,14 +3911,14 @@ export function TerminalSurface({
           term.write("", () => {
             if (needsInitialReveal) initialRevealQueued = false;
             if (!alive || termRef.current !== term) return;
-            wasAtBottomRef.current = true;
-            savedOffsetFromBottomRef.current = 0;
-            userScrollUpUntilRef.current = 0;
-            userScrollAdjustUntilRef.current = 0;
+            closeBarrier?.();
+            wasAtBottomRef.current = !anchor;
+            savedOffsetFromBottomRef.current = anchor;
+            if (!anchor) userScrollUpUntilRef.current = userScrollAdjustUntilRef.current = 0;
             if (activeRef.current) {
               wakeTerminalRendererImmediate(term);
             }
-            pendingViewportSyncRef.current = !snapTerminalViewportImmediate(term, true, 0);
+            pendingViewportSyncRef.current = !snapTerminalViewportImmediate(term, !anchor, anchor);
             if (activeRef.current) {
               paintTerminalViewportImmediate(term);
             }
@@ -4208,8 +4193,7 @@ export function TerminalSurface({
               evCols > 0 &&
               evRows > 0 &&
               (evCols !== term.cols || evRows !== term.rows) &&
-              !windowOwnsActivePane() &&
-              ptyResizeTimerRef.current === null
+              !gridLease.pending
             ) {
               flushPendingBytes();
               ptySizeRef.current = { cols: evCols, rows: evRows };
@@ -4495,15 +4479,9 @@ export function TerminalSurface({
                 externalSizeOverrideRef.current = true;
               }
             } else if (ownsInitialSize) {
-              ptySizeFromExternalRef.current = false;
+              ptySizeFromExternalRef.current = true;
               externalSizeOverrideRef.current = false;
-              safeFitTerminal(fitAddon, term);
-              if (wasAtBottomRef.current) snapTerminalViewportImmediate(term, true, 0);
-              refreshCachedCellSize(term);
-              centerScreenVerticalGap(hostEl, term);
-              lastResizeSigRef.current = `${connId}:${term.cols}x${term.rows}@${display.cell[0]}x${display.cell[1]}@${display.bg}`;
-              ptySizeRef.current = { cols: term.cols, rows: term.rows };
-              void native.localTermResize(connId, term.cols, term.rows, display as unknown as Record<string, unknown>).catch(() => {});
+              syncResize(term, true);
             } else {
               ptySizeFromExternalRef.current = true;
               externalSizeOverrideRef.current = true;
@@ -4547,6 +4525,7 @@ export function TerminalSurface({
 
       triggerLocalReattach = () => {
         if (!alive) return;
+        gridLease.cancel();
         const oldId = activeLocalConnId;
         activeLocalConnId = null;
         if (localConnRef.current === oldId) localConnRef.current = null;
@@ -4559,22 +4538,12 @@ export function TerminalSurface({
         sawRaw = false;
         sawAnyOutput = false;
         didOrphanNudge = false;
-        initialReadyDone = false;
+        // The current frame remains valid until actual bytes arrive on this
+        // same PTY. Do not hide it just because the transport is reconnecting.
         initialBurstStartAt = 0;
         initialRevealQueued = false;
-        pendingResetBeforeRawFlush = false;
-        wasAtBottomRef.current = true;
-        savedOffsetFromBottomRef.current = 0;
-        userScrollUpUntilRef.current = 0;
-        userScrollAdjustUntilRef.current = 0;
+        pendingResetBeforeRawFlush = true;
         pendingViewportSyncRef.current = true;
-        hostEl.dataset.ready = "false";
-        mountStartedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
-        window.clearTimeout(hostReadyFallback);
-        hostReadyFallback = window.setTimeout(() => markHostReady("local"), LOCAL_HOST_READY_FALLBACK_MS);
-        window.clearTimeout(safetyRevealTimer);
-        safetyRevealTimer = 0;
-        if (activeRef.current) armSafetyReveal();
         window.clearTimeout(orphanNudgeTimer);
         orphanNudgeTimer = 0;
         pendingBytes = [];
@@ -4584,7 +4553,6 @@ export function TerminalSurface({
         localCmdBufRef.current = "";
         splitter.reset();
         clearAllTerminalOverlays(false);
-        term.reset();
         safeFitTerminal(fitAddon, term);
         refreshCachedCellSize(term);
         centerScreenVerticalGap(hostEl, term);
@@ -4610,25 +4578,24 @@ export function TerminalSurface({
           localTermId,
           (payload) => {
             if (!alive || !activeLocalConnId || payload.id !== activeLocalConnId) return;
+            gridLease.cancel();
             const closedId = activeLocalConnId;
             flushPendingBytes();
             if (localConnRef.current === closedId) localConnRef.current = null;
             activeLocalConnId = null;
             localAttachPendingRef.current = false;
+            pendingResetBeforeRawFlush = sawRaw;
+            sawRaw = false;
             startRelayStream();
           },
           (payload) => {
             if (!alive || payload.terminal !== localTermId) return;
             const { cols, rows } = payload;
             ptySizeRef.current = { cols, rows };
-            ptySizeFromExternalRef.current = true;
-            lastResizeSigRef.current = "";
             if (cols === term.cols && rows === term.rows) return;
-            if (ptyResizeTimerRef.current !== null && windowOwnsActivePane()) return;
-            if (paneOwnsFocus()) {
-              flushPtyResize(term, false);
-              return;
-            }
+            ptySizeFromExternalRef.current = true;
+            if (gridLease.pending && windowOwnsActivePane()) return;
+            lastResizeSigRef.current = "";
             flushPendingBytes();
             externalSizeOverrideRef.current = true;
             if (hasXtermRendererDims(term)) term.resize(cols, rows);
@@ -4777,6 +4744,11 @@ export function TerminalSurface({
         pendingViewportSyncRef.current = true;
         return;
       }
+      if (splitBoxInMotion(hostEl)) {
+        if (windowOwnsActivePane()) externalSizeOverrideRef.current = false;
+        flushPtyResize(term);
+        return;
+      }
       if (isSplitMotionActive()) {
         if (!offSplitSettle) {
           offSplitSettle = onSplitMotionSettled(() => {
@@ -4873,6 +4845,10 @@ export function TerminalSurface({
 
     return () => {
       alive = false;
+      gridLease.cancel();
+      if (gridLeaseRef.current === gridLease) gridLeaseRef.current = null;
+      ptySizeRef.current = null;
+      replay.dispose();
       if (onActivatedAttachRef.current === notifyAttachReady) {
         onActivatedAttachRef.current = null;
       }
@@ -5128,16 +5104,16 @@ export function TerminalSurface({
     onActivatedAttachRef.current?.();
     const stickToBottom = wasAtBottomRef.current;
     const savedOffset = savedOffsetFromBottomRef.current;
-    lastActivateAtRef.current = typeof performance !== "undefined" ? performance.now() : Date.now();
+
     const hostEl = hostRef.current;
     const w0 = hostEl?.clientWidth ?? 0;
     const h0 = hostEl?.clientHeight ?? 0;
-    const canOwnPane = focusedRef.current || windowOwnsActivePane();
+    const canOwnPane = windowOwnsActivePane();
 
     const phase0 = runTerminalActivationPhase0({
       getWebgl: () => webglRef.current,
       touchWarmWebgl: () => touchWarmWebglRef.current?.(),
-      refreshWarmWebgl: (addon) => refreshWarmWebglAddon(addon),
+      refreshWarmWebgl: (addon) => refreshWarmWebglAddon(addon, { deferUntilRender: true }),
       wakeRenderer: () => wakeTerminalRendererImmediate(term),
       maybeResize: () => {
         if (w0 >= 180 && h0 >= 90 && ((externalSizeOverrideRef.current && canOwnPane) || term.cols < 24 || term.rows < 6)) {
@@ -5156,7 +5132,7 @@ export function TerminalSurface({
       clearDirtyWhileInactive: () => {
         dirtyWhileInactiveRef.current = false;
       },
-      paintViewport: () => paintTerminalViewportImmediate(term),
+      paintViewport: () => paintTerminalHandoff(term, webglRef.current, () => detachWebglRef.current?.()),
     });
 
     const id = requestAnimationFrame(() => {
@@ -5196,7 +5172,7 @@ export function TerminalSurface({
             ptySizeRef.current.cols !== term.cols ||
             ptySizeRef.current.rows !== term.rows;
           if (ptyMismatch) {
-            flushPtyResize(term, focusedRef.current);
+            flushPtyResize(term);
           }
         } else {
           lastObservedBoxRef.current = { w, h };

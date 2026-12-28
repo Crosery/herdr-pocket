@@ -38,10 +38,13 @@ import {
   type SubSession,
 } from "@herdr-pocket/protocol";
 import { copyToClipboard } from "../lib/bridge";
+import { createMediaProbe } from "../lib/chatImageBoundary";
 import {
   extractImageTargets,
   extractToolStepImages,
   extractVideoTargets,
+  hasPotentialImageExt,
+  hasPotentialVideoExt,
   isChatImageKnownMissing,
   markChatImageMissing,
   normalizeFileUriPath,
@@ -79,7 +82,6 @@ import {
   createLiveArrivalTracker,
   extractThinkingPreview,
   normalizeReasoningText,
-  splitStableMarkdownPrefix,
   syncCollapsibleDefaultOpen,
   toggleCollapsibleOpen,
   updateLiveArrivalTracker,
@@ -103,7 +105,6 @@ import { PocketLightbox, type LightboxItem } from "./PocketLightbox";
 import { PocketVideoPlayer } from "./PocketMediaPlayer";
 import { PocketCheckbox } from "./PocketUI";
 import { subLabel } from "./SubagentNav";
-import { closeStreamingMarkdown } from "../lib/streamingMarkdownHelper";
 import { CompactTraceViewport } from "./CompactTraceViewport";
 import { sanitizeThinkingPreviewText, useCompactTraceStyle } from "../lib/compactTraceMode";
 import "../styles/chat-tools.css";
@@ -1407,41 +1408,7 @@ const StreamingThinkingDetail = memo(function StreamingThinkingDetail({
     streamKey,
   });
   const normalizedText = useMemo(() => normalizeReasoningText(displayedText), [displayedText]);
-  const splitCacheRef = useRef<{ text: string; splitIndex: number; stable: string; tail: string }>({
-    text: "",
-    splitIndex: 0,
-    stable: "",
-    tail: "",
-  });
   const showCaret = streaming || isAnimating;
-  const split = useMemo(() => {
-    if (!showCaret) return null;
-    const prev = splitCacheRef.current;
-    if (prev.text === normalizedText) return prev;
-    let next: { splitIndex: number; stable: string; tail: string };
-    if (
-      prev.splitIndex > 0 &&
-      normalizedText.length > prev.splitIndex &&
-      normalizedText.charCodeAt(prev.splitIndex) === 10 &&
-      normalizedText.startsWith(prev.stable)
-    ) {
-      const sub = splitStableMarkdownPrefix(normalizedText, prev.splitIndex + 1);
-      if (sub.splitIndex > prev.splitIndex) {
-        next = sub;
-      } else {
-        next = {
-          splitIndex: prev.splitIndex,
-          stable: prev.stable,
-          tail: normalizedText.slice(prev.splitIndex + 1),
-        };
-      }
-    } else {
-      next = splitStableMarkdownPrefix(normalizedText, 0);
-    }
-    const cached = { text: normalizedText, ...next };
-    splitCacheRef.current = cached;
-    return cached;
-  }, [normalizedText, showCaret]);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const pinnedBottomRef = useRef(true);
@@ -1481,16 +1448,7 @@ const StreamingThinkingDetail = memo(function StreamingThinkingDetail({
       data-streaming={showCaret ? "true" : undefined}
       onScroll={handleScroll}
     >
-      {split ? (
-        <div className="chat-stream-md">
-          {split.stable ? <RichMarkdown text={split.stable} onOpenFile={onOpenFile} /> : null}
-          <div className="chat-stream-tail">
-            <RichMarkdown text={showCaret ? closeStreamingMarkdown(split.tail) : split.tail} streaming={showCaret} onOpenFile={onOpenFile} />
-          </div>
-        </div>
-      ) : (
-        <RichMarkdown text={showCaret ? closeStreamingMarkdown(normalizedText) : normalizedText} streaming={showCaret} onOpenFile={onOpenFile} />
-      )}
+      <RichMarkdown text={normalizedText} streaming={showCaret} settleTail onOpenFile={onOpenFile} />
       {showCaret ? <span className="chat-stream-caret" aria-hidden="true" /> : null}
     </div>
   );
@@ -2098,7 +2056,7 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
         onOpenFile={onOpenFile}
         renderThinkingBody={(text, isStreaming) => (
           <RichMarkdown
-            text={isStreaming ? closeStreamingMarkdown(normalizeReasoningText(text)) : normalizeReasoningText(text)}
+            text={normalizeReasoningText(text)} settleTail
             streaming={isStreaming}
             onOpenFile={onOpenFile}
           />
@@ -2269,7 +2227,7 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
   );
 });
 
-const UserRowItem = memo(function UserRowItem({
+export const UserRowItem = memo(function UserRowItem({
   row,
   agentKey,
   deviceId,
@@ -2381,7 +2339,7 @@ const UserRowItem = memo(function UserRowItem({
   };
 
   return (
-    <div data-chat-pos={row.pos} data-turn-row-id={row.id} className="bubble-row user">
+    <>
       {row.text ? (
         <div className={`bubble user${isLong && !expanded ? " is-folded" : ""}`}>
           <div className="user-msg-body">
@@ -2508,7 +2466,7 @@ const UserRowItem = memo(function UserRowItem({
           </span>
         </div>
       ) : null}
-    </div>
+    </>
   );
 });
 
@@ -2543,55 +2501,19 @@ const StreamingAssistantBody = memo(function StreamingAssistantBody({
     targetLagMs: animateFromStart ? 200 : undefined,
     streamKey,
   });
-  const splitCacheRef = useRef<{ text: string; splitIndex: number; stable: string; tail: string }>({
-    text: "",
-    splitIndex: 0,
-    stable: "",
-    tail: "",
-  });
-
-  const split = useMemo(() => {
-    const prev = splitCacheRef.current;
-    if (prev.text === displayedText) return prev;
-    let next: { splitIndex: number; stable: string; tail: string };
-    if (
-      prev.splitIndex > 0 &&
-      displayedText.length > prev.splitIndex &&
-      displayedText.charCodeAt(prev.splitIndex) === 10 &&
-      displayedText.startsWith(prev.stable)
-    ) {
-      const sub = splitStableMarkdownPrefix(displayedText, prev.splitIndex + 1);
-      if (sub.splitIndex > prev.splitIndex) {
-        next = sub;
-      } else {
-        next = {
-          splitIndex: prev.splitIndex,
-          stable: prev.stable,
-          tail: displayedText.slice(prev.splitIndex + 1),
-        };
-      }
-    } else {
-      next = splitStableMarkdownPrefix(displayedText, 0);
-    }
-    const cached = { text: displayedText, ...next };
-    splitCacheRef.current = cached;
-    return cached;
-  }, [displayedText]);
-
   const showCaret = explicitPartial || (streaming && isAnimating);
 
+  const mayHaveImages = useMemo(() => createMediaProbe(hasPotentialImageExt), []);
   const parsedInline = useMemo(
-    () =>
+    () => mayHaveImages(displayedText) ?
       parseMessageImageSegments(displayedText, {
         respectCodeFences: true,
         ignoreInlineCode: true,
         relativeMarkdownOnly: true,
         maskUnclosedInlineCode: showCaret || streaming,
-      }),
-    [displayedText, showCaret, streaming],
+      }) : null,
+    [displayedText, mayHaveImages, showCaret, streaming],
   );
-
-  const tailText = showCaret ? closeStreamingMarkdown(split.tail) : split.tail;
 
   return (
     <div
@@ -2599,14 +2521,13 @@ const StreamingAssistantBody = memo(function StreamingAssistantBody({
       data-streaming={showCaret ? "true" : undefined}
     >
       <div className="chat-stream-md">
-        {!parsedInline.hasInlineImages && split.stable ? <RichMarkdown text={split.stable} onOpenFile={onOpenFile} /> : null}
         <div className={`chat-stream-tail${showCaret ? " is-streaming" : ""}`}>
-          {parsedInline.hasInlineImages ? (
+          {parsedInline?.hasInlineImages ? (
             parsedInline.segments.map((seg, idx) =>
               seg.kind === "text" ? (
                 <RichMarkdown
                   key={`t-${idx}`}
-                  text={showCaret && idx === parsedInline.segments.length - 1 ? closeStreamingMarkdown(seg.text) : seg.text}
+                  text={seg.text} settleTail
                   streaming={showCaret && idx === parsedInline.segments.length - 1}
                   onOpenFile={onOpenFile}
                 />
@@ -2615,7 +2536,7 @@ const StreamingAssistantBody = memo(function StreamingAssistantBody({
               ),
             )
           ) : (
-            <RichMarkdown text={tailText} streaming={showCaret} onOpenFile={onOpenFile} />
+            <RichMarkdown text={displayedText} streaming={showCaret} settleTail onOpenFile={onOpenFile} />
           )}
         </div>
       </div>
@@ -2665,7 +2586,9 @@ const AssistantRowItem = memo(function AssistantRowItem({
           }),
     [row.text, useLiveStream],
   );
-  const assistantVideoTargets = useMemo(() => extractVideoTargets(row.text), [row.text]);
+  const mayHaveVideo = useMemo(() => useLiveStream ? createMediaProbe(hasPotentialVideoExt) : null, [useLiveStream]);
+  const assistantVideoTargets = useMemo(() => !mayHaveVideo || mayHaveVideo(row.text)
+    ? extractVideoTargets(row.text) : [], [row.text, mayHaveVideo]);
   const shortModel = row.model ? shortModelLabel(row.model) : undefined;
   return (
     <div data-chat-pos={row.pos} className={`bubble-row assistant t3-assistant-row${explicitPartial ? " is-streaming" : ""}`}>
@@ -2999,16 +2922,10 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
             );
           case "user":
             return (
-              <UserRowItem
-                key={row.id}
-                row={row}
-                agentKey={agentKey}
-                deviceId={deviceId}
-                cwd={cwd}
-                isWorking={isWorking}
-                onOpenFile={onOpenFile}
-                onRewindToMessage={onRewindToMessage}
-              />
+              <div key={row.id} data-chat-pos={row.pos} data-turn-row-id={row.id} className="bubble-row user">
+                <UserRowItem row={row} agentKey={agentKey} deviceId={deviceId} cwd={cwd}
+                  isWorking={isWorking} onOpenFile={onOpenFile} onRewindToMessage={onRewindToMessage} />
+              </div>
             );
           case "assistant": {
             const liveInProgress = Boolean(effectiveWorking && (row.streaming || row.partial === true || isTail)) && row.partial !== false;

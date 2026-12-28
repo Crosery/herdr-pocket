@@ -4,6 +4,8 @@ import { paintTerminalViewportImmediate, wakeTerminalRendererImmediate } from ".
 export const LOCAL_FONT_WAIT_MS = 60;
 export const LOCAL_HOST_READY_FALLBACK_MS = 180;
 export const RELAY_HOST_READY_FALLBACK_MS = 280;
+/** Keep briefly hidden relay terminals live until they exhaust the warm lease. */
+export const INACTIVE_RELAY_SUSPEND_MS = 30_000;
 export const MOUNT_SAFETY_REVEAL_MS = 1500;
 export const RELAY_SEED_FALLBACK_MS = 240;
 export const RAW_EMPTY_FALLBACK_MS = 1200;

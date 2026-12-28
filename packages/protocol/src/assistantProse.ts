@@ -180,114 +180,50 @@ function collectMultiWordPrefixes(label: string): string[] {
   return out;
 }
 
-function tryStripCandidateFromProse(
-  trimmedProse: string,
-  lowerProse: string,
-  candidate: string,
-  wrapper: readonly [string, string] | undefined,
-): { stripped: string | null; blockedCompound: boolean } {
-  const lowerCand = candidate.toLowerCase();
-  if (wrapper) {
-    const [open, close] = wrapper;
-    const wrappedPrefix = `${open}${lowerCand}${close}`;
-    if (!lowerProse.startsWith(wrappedPrefix)) return { stripped: null, blockedCompound: false };
-    const afterRaw = trimmedProse.slice(open.length + candidate.length + close.length);
-    const stripped = afterRaw.replace(LEADING_CONNECTOR_RE, "");
-    return {
-      stripped: countVisibleChars(stripped) >= MIN_STRIPPED_PROSE_VISIBLE_CHARS ? stripped : null,
-      blockedCompound: false,
-    };
-  }
-  if (!lowerProse.startsWith(lowerCand)) return { stripped: null, blockedCompound: false };
-  const afterRaw = trimmedProse.slice(candidate.length);
-  if (breaksAsciiCompoundBoundary(candidate, afterRaw)) {
-    return { stripped: null, blockedCompound: true };
-  }
-  const stripped = afterRaw.replace(LEADING_CONNECTOR_RE, "");
-  return {
-    stripped: countVisibleChars(stripped) >= MIN_STRIPPED_PROSE_VISIBLE_CHARS ? stripped : null,
-    blockedCompound: false,
-  };
-}
-
 /**
- * Strips a redundant leading anchor label across multiple candidate variants (e.g.
- * `[liveTitle, resolvedLabel, rawLabel]`):
- * - Pass 1 tries every full candidate longest-first so whole titles (`Colleague Communication`)
- *   and clipped persisted handles (`Uniflo F`) never leave dangling trailing words.
- * - Pass 2 tries progressive multi-word prefixes (`AI Real-time`, `Analyze Build`) longest-first.
- * - Pass 3 falls back to legacy 8-char and first-segment prefixes only if earlier passes miss.
+ * A stop notice can be just a handle followed immediately by a short, complete
+ * sentence. Never retry with a shorter alias after a longer match: that would
+ * turn the last word of the handle into part of the message. The single-label
+ * helper above deliberately keeps its more conservative four-character rule.
  */
 export function stripLeadingDuplicateAnchorPrefixFromCandidates(
   prose: string,
   candidateLabels: readonly (string | null | undefined)[],
 ): string {
   if (!prose || !candidateLabels.length) return prose;
-  const trimmedProse = prose.trimStart();
-  if (!trimmedProse) return prose;
+  const body = prose.trimStart();
+  if (!body) return prose;
 
-  const fullLabels: string[] = [];
-  const seenFull = new Set<string>();
+  const wrapper = PAIRED_HANDLE_WRAPPERS.find(([open]) => body.startsWith(open));
+  const [open, close] = wrapper ?? ["", ""];
+  const inner = body.slice(open.length);
+  let longest = 0;
   for (const raw of candidateLabels) {
-    if (!raw) continue;
-    const clean = raw.replace(/\s+/g, " ").trim();
-    if (Array.from(clean).length < MIN_ANCHOR_PREFIX_CHARS) continue;
-    const key = clean.toLowerCase();
-    if (seenFull.has(key)) continue;
-    seenFull.add(key);
-    fullLabels.push(clean);
-  }
-  if (fullLabels.length === 0) return prose;
-
-  fullLabels.sort((a, b) => Array.from(b).length - Array.from(a).length);
-  const lowerProse = trimmedProse.toLowerCase();
-  const wrapper = PAIRED_HANDLE_WRAPPERS.find(([open]) => trimmedProse.startsWith(open));
-  const blockedSubtokenSources = new Set<string>();
-
-  // Pass 1: longest exact full candidate across all provided labels
-  for (const label of fullLabels) {
-    const res = tryStripCandidateFromProse(trimmedProse, lowerProse, label, wrapper);
-    if (res.stripped !== null) return res.stripped;
-    if (res.blockedCompound) blockedSubtokenSources.add(label.toLowerCase());
-  }
-
-  // Pass 2: multi-word progressive prefixes (e.g. "AI Real-time", "Analyze Build"), longest first
-  const multiWordCandidates: string[] = [];
-  const seenMulti = new Set<string>(seenFull);
-  for (const label of fullLabels) {
-    if (blockedSubtokenSources.has(label.toLowerCase())) continue;
+    const label = raw?.replace(/\s+/g, " ").trim();
+    if (!label || Array.from(label).length < MIN_ANCHOR_PREFIX_CHARS) continue;
+    // A prefix of a compound (e.g. a path or a hyphenated name) isn't
+    // evidence of an anchor. Do not salvage shorter tokens from it.
+    const match = (candidate: string) => {
+      const end = candidate.length;
+      if (inner.slice(0, end).toLowerCase() !== candidate.toLowerCase()) return false;
+      if (wrapper ? !inner.startsWith(close, end) : breaksAsciiCompoundBoundary(candidate, inner.slice(end))) return true;
+      longest = Math.max(longest, end);
+      return true;
+    };
+    if (match(label)) continue;
+    // Resolve stale live titles, display names and legacy clipped handles
+    // together. A complete but shorter alias must not beat a longer prefix.
     for (const prefix of collectMultiWordPrefixes(label)) {
-      const key = prefix.toLowerCase();
-      if (seenMulti.has(key)) continue;
-      seenMulti.add(key);
-      multiWordCandidates.push(prefix);
+      if (match(prefix)) break;
+    }
+    for (const alias of buildAnchorPrefixCandidates(label)) {
+      if (alias.length > longest) match(alias);
     }
   }
-  multiWordCandidates.sort((a, b) => Array.from(b).length - Array.from(a).length);
-  for (const cand of multiWordCandidates) {
-    const res = tryStripCandidateFromProse(trimmedProse, lowerProse, cand, wrapper);
-    if (res.stripped !== null) return res.stripped;
-  }
-
-  // Pass 3: legacy 8-char and first-segment fallback, longest first
-  const fallbackCandidates: string[] = [];
-  const seenFallback = new Set<string>(seenMulti);
-  for (const label of fullLabels) {
-    if (blockedSubtokenSources.has(label.toLowerCase())) continue;
-    for (const cand of buildAnchorPrefixCandidates(label)) {
-      const key = cand.toLowerCase();
-      if (seenFallback.has(key)) continue;
-      seenFallback.add(key);
-      fallbackCandidates.push(cand);
-    }
-  }
-  fallbackCandidates.sort((a, b) => Array.from(b).length - Array.from(a).length);
-  for (const cand of fallbackCandidates) {
-    const res = tryStripCandidateFromProse(trimmedProse, lowerProse, cand, wrapper);
-    if (res.stripped !== null) return res.stripped;
-  }
-
-  return prose;
+  if (!longest) return prose;
+  const suffix = inner.slice(longest + close.length).replace(LEADING_CONNECTOR_RE, "");
+  const shortSentence = /^\p{Script=Han}{2}[。！？]\s*$/u.test(suffix);
+  return shortSentence || countVisibleChars(suffix) >= MIN_STRIPPED_PROSE_VISIBLE_CHARS ? suffix : prose;
 }
 
 /**

@@ -200,6 +200,21 @@ function compareConvEventsSafe(a: ConvEvent, b: ConvEvent): number {
   return compareConvEvents(a, b);
 }
 
+/** Within one owner only. A final can replace its provisional text (including
+ * redaction); a late partial can never undo a final or shorten a known prefix. */
+function advancesEvent(old: ConvEvent, next: ConvEvent): boolean {
+  if (sameEvent(old, next)) return false;
+  if (old.kind !== next.kind || old.session !== next.session) return true;
+  if (Boolean(old.partial) !== Boolean(next.partial)) return !next.partial;
+  if ("text" in old && "text" in next && typeof old.text === "string" && typeof next.text === "string") {
+    if (old.text.length > next.text.length && old.text.startsWith(next.text) &&
+      (next.partial || next.truncated || next.ts <= old.ts)) return false;
+    if (next.text.length > old.text.length && next.text.startsWith(old.text)) return true;
+  }
+  return compareConvEventsSafe(next, old) >= 0;
+}
+
+
 /**
  * Merges incoming events into `prev` by `id` in conversation order.
  * Returns `prev` unchanged when nothing was added or modified to avoid redundant React re-renders.
@@ -237,7 +252,7 @@ export function mergeConvEvents(
       }
       if (foundIdx >= 0) {
         const cur = arr[foundIdx]!;
-        if (sameEvent(cur, e)) continue;
+        if (!advancesEvent(cur, e)) continue;
         const okBefore = foundIdx === 0 || compareConvEventsSafe(arr[foundIdx - 1]!, e) <= 0;
         const okAfter = foundIdx === tailLen - 1 || compareConvEventsSafe(e, arr[foundIdx + 1]!) <= 0;
         if (!okBefore || !okAfter) {
@@ -297,7 +312,7 @@ export function mergeConvEvents(
   let changed = false;
   for (const e of add) {
     const cur = byId.get(e.id);
-    if (!cur || !sameEvent(cur, e)) {
+    if (!cur || advancesEvent(cur, e)) {
       byId.set(e.id, e);
       changed = true;
     }
@@ -633,34 +648,7 @@ export function createBufferedEventMerger(
         if (normalizeSessionKey(ev.session) !== pageSession) continue;
         if (clearBoundaryTs > 0 && ev.ts > 0 && ev.ts <= clearBoundaryTs) continue;
         const existing = latestById.get(ev.id);
-        if (!existing) {
-          latestById.set(ev.id, ev);
-          preserved.push(ev);
-          continue;
-        }
-        if (sameEvent(existing, ev)) continue;
-        if (!existing.partial && ev.partial) continue;
-        if (existing.partial && !ev.partial) {
-          latestById.set(ev.id, ev);
-          preserved.push(ev);
-          continue;
-        }
-        const cmp = compareConvEventsSafe(ev, existing);
-        if (cmp > 0) {
-          latestById.set(ev.id, ev);
-          preserved.push(ev);
-          continue;
-        }
-        if (
-          cmp === 0 &&
-          ev.partial &&
-          existing.partial &&
-          "text" in ev &&
-          "text" in existing &&
-          typeof ev.text === "string" &&
-          typeof existing.text === "string" &&
-          ev.text.length > existing.text.length
-        ) {
+        if (!existing || advancesEvent(existing, ev)) {
           latestById.set(ev.id, ev);
           preserved.push(ev);
         }

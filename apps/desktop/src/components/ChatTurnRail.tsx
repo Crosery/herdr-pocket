@@ -2,12 +2,14 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type CSSProperties,
   type RefObject,
 } from "react";
+import { activeTurnAt, MIN_TURNS_FOR_RAIL, tickRange } from "../lib/chatTurnGeometry";
 import { peerLabel, resolvePeerAgent, type Agent } from "@herdr-pocket/protocol";
 import type { ChatRow } from "../lib/chatFold";
 import { peerPane } from "../lib/peerPane";
@@ -42,8 +44,6 @@ export interface TurnRailItem {
   responsePreview: string;
 }
 
-/** Minimum number of user/peer turns before showing the edge scrubber rail. */
-const MIN_TURNS_FOR_RAIL = 2;
 /** Character cap for the 2-line prompt heading inside the hover tooltip. */
 const MAX_PROMPT_PREVIEW_CHARS = 96;
 /** Character cap for the 3-line response excerpt inside the hover tooltip. */
@@ -219,6 +219,9 @@ export function extractChatTurnRailItems(
 export interface ChatTurnRailProps {
   rows: readonly ChatRow[];
   scrollRef: RefObject<HTMLDivElement | null>;
+  /** Nearest turn in the omitted prefix and synchronous reveal for a ruler jump. */
+  preceding?: string | null;
+  onRevealTurn?: (id: string) => void;
   /** Called immediately before jumping so auto-stick-to-bottom releases cleanly. */
   onBeforeJump?: () => void;
   /** Optional live agents map/list used to resolve friendly HRP sender titles. */
@@ -240,6 +243,8 @@ export interface ChatTurnRailProps {
 export const ChatTurnRail = memo(function ChatTurnRail({
   rows,
   scrollRef,
+  preceding,
+  onRevealTurn,
   onBeforeJump,
   agents,
   origin,
@@ -261,7 +266,21 @@ export const ChatTurnRail = memo(function ChatTurnRail({
   const pointerInsideRef = useRef(false);
   const jumpCancelRef = useRef<(() => void) | null>(null);
 
+  const [viewport, setViewport] = useState({ step: 0, height: 0, top: 0 });
+  const range = tickRange(turns.length, viewport.step, viewport.height, viewport.top);
+  const syncRange = useCallback(() => {
+    const track = trackRef.current;
+    const step = track?.querySelector<HTMLButtonElement>(".chat-turn-tick")?.offsetHeight;
+    if (!track || !step || !track.clientHeight) return;
+    const height = track.clientHeight, top = track.scrollTop;
+    setViewport(prev => prev.step === step && prev.height === height && prev.top === top
+      ? prev : { step, height, top });
+  }, []);
+  useLayoutEffect(syncRange, [syncRange, turns.length]);
+
+
   const updateTrackFades = useCallback(() => {
+    syncRange();
     const track = trackRef.current;
     if (!track) return;
     const maxScroll = track.scrollHeight - track.clientHeight;
@@ -272,7 +291,7 @@ export const ChatTurnRail = memo(function ChatTurnRail({
     }
     setFadeTop(track.scrollTop > SCROLL_EDGE_EPSILON_PX);
     setFadeBottom(track.scrollTop < maxScroll - SCROLL_EDGE_EPSILON_PX);
-  }, []);
+  }, [syncRange]);
 
   const syncPreviewPosition = useCallback((id: string) => {
     const nav = navRef.current;
@@ -294,16 +313,8 @@ export const ChatTurnRail = memo(function ChatTurnRail({
     const syncActive = () => {
       rafId = 0;
       const topLine = scroller.getBoundingClientRect().top + VIEWPORT_ANCHOR_OFFSET_PX;
-      let currentId = turns[0]?.id ?? null;
-      for (const item of turns) {
-        const node = scroller.querySelector<HTMLElement>(`[data-turn-row-id="${CSS.escape(item.id)}"]`);
-        if (!node) continue;
-        if (node.getBoundingClientRect().top <= topLine) {
-          currentId = item.id;
-        } else {
-          break;
-        }
-      }
+      const anchors = scroller.querySelectorAll<HTMLElement>("[data-turn-row-id]");
+      const currentId = activeTurnAt(anchors, topLine, preceding ?? turns[0]?.id ?? null);
       setActiveId((prev) => (prev === currentId ? prev : currentId));
     };
 
@@ -324,7 +335,7 @@ export const ChatTurnRail = memo(function ChatTurnRail({
       scroller.removeEventListener("scroll", scheduleSync);
       ro?.disconnect();
     };
-  }, [turns, scrollRef]);
+  }, [turns, scrollRef, preceding]);
 
   useEffect(() => {
     updateTrackFades();
@@ -351,7 +362,16 @@ export const ChatTurnRail = memo(function ChatTurnRail({
     if (!activeId || pointerInsideRef.current) return;
     const tick = tickRefs.current.get(activeId);
     const track = trackRef.current;
-    if (!tick || !track) return;
+    if (!track) return;
+    if (!tick && viewport.step) {
+      const index = turns.findIndex(item => item.id === activeId);
+      if (index < 0) return;
+      // A large history jump can cross the entire mounted tick window.
+      track.scrollTop = Math.max(0, index * viewport.step - track.clientHeight / 2);
+      syncRange();
+      return;
+    }
+    if (!tick) return;
     const trackRect = track.getBoundingClientRect();
     const tickRect = tick.getBoundingClientRect();
     if (tickRect.top < trackRect.top + 8) {
@@ -361,7 +381,7 @@ export const ChatTurnRail = memo(function ChatTurnRail({
       track.scrollTop += tickRect.bottom - (trackRect.bottom - 8);
       updateTrackFades();
     }
-  }, [activeId, updateTrackFades]);
+  }, [activeId, turns, updateTrackFades, viewport.step, syncRange]);
 
   useEffect(() => {
     if (previewId && !turns.some((t) => t.id === previewId)) {
@@ -378,11 +398,14 @@ export const ChatTurnRail = memo(function ChatTurnRail({
       const scroller = scrollRef.current;
       if (!scroller) return;
       const selector = `[data-turn-row-id="${CSS.escape(id)}"]`;
-      const node = scroller.querySelector<HTMLElement>(selector);
-      if (!node) return;
-
+      const outside = !scroller.querySelector<HTMLElement>(selector);
+      if (outside && !onRevealTurn) return;
       jumpCancelRef.current?.();
       onBeforeJump?.();
+      if (outside) {
+        onRevealTurn?.(id);
+        if (!scroller.querySelector<HTMLElement>(selector)) return;
+      }
       setActiveId(id);
 
       let canceled = false;
@@ -434,11 +457,11 @@ export const ChatTurnRail = memo(function ChatTurnRail({
       scroller.addEventListener("pointerdown", cancel, { passive: true, once: true });
       scroller.addEventListener("touchstart", cancel, { passive: true, once: true });
 
-      scrollToExact("smooth");
+      scrollToExact(outside ? "instant" : "smooth");
       idleTimer = window.setTimeout(onScrollSettled, JUMP_SCROLL_IDLE_SETTLE_MS);
       maxTimer = window.setTimeout(onScrollSettled, JUMP_SCROLL_MAX_WAIT_MS);
     },
-    [onBeforeJump, scrollRef],
+    [onBeforeJump, onRevealTurn, scrollRef],
   );
 
   const previewItem = useMemo(
@@ -474,7 +497,8 @@ export const ChatTurnRail = memo(function ChatTurnRail({
           if (previewId) syncPreviewPosition(previewId);
         }}
       >
-        {turns.map((item) => {
+        {range.start > 0 && <div aria-hidden="true" style={{ height: range.start * viewport.step }} />}
+        {turns.slice(range.start, range.end).map((item) => {
           const isActive = activeId === item.id;
           const isPreview = previewId === item.id;
           return (
@@ -505,6 +529,7 @@ export const ChatTurnRail = memo(function ChatTurnRail({
             />
           );
         })}
+        {range.end < turns.length && <div aria-hidden="true" style={{ height: (turns.length - range.end) * viewport.step }} />}
       </div>
 
       {previewItem ? (

@@ -24,13 +24,14 @@ export type HtmlAstNode = HtmlTextNode | HtmlElementNode;
 export interface ParseSafeHtmlOptions {
   /** Per-render internal nonce that authorizes trusted Herdr Pocket synthetic placeholders. */
   internalNonce?: string;
+  /** One document budget across independently sanitized streaming blocks. */
+  nodeCounter?: { count: number };
 }
 
 const MAX_DEPTH = 48;
 const MAX_NODES = 20_000;
 const MAX_TAG_SCAN = 4096;
 
-/** Named HTML entities commonly found in GitHub READMEs and Markdown output. */
 const NAMED_ENTITIES: Readonly<Record<string, string>> = {
   amp: "&",
   lt: "<",
@@ -81,7 +82,6 @@ const NAMED_ENTITIES: Readonly<Record<string, string>> = {
   zwj: "\u200d",
 };
 
-/** Safe GitHub-schema HTML tags permitted in rendered Markdown output. */
 export const ALLOWED_HTML_TAGS: ReadonlySet<string> = new Set([
   // Structural / layout
   "div",
@@ -648,7 +648,7 @@ export function parseSafeHtml(html: string, options: ParseSafeHtmlOptions = {}):
   if (!html) return [];
   const root: HtmlElementNode = { type: "element", tag: "root", attrs: {}, children: [] };
   const stack: HtmlElementNode[] = [root];
-  const nodeCounter = { count: 0 };
+  const nodeCounter = options.nodeCounter ?? { count: 0 };
   const internalNonce = options.internalNonce;
   const n = html.length;
   let pos = 0;

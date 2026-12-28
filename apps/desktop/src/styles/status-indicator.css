@@ -613,6 +613,11 @@ html[data-platform="linux-webkit"][data-window-inactive="true"] .v3-status-worki
   gap: 2px;
 }
 
+.si-root.si-work[data-motion-clipped],
+.si-root.si-work[data-motion-clipped] * {
+  animation: none !important;
+}
+
 .si-picker-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

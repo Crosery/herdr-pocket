@@ -82,106 +82,20 @@ pub fn collect_unique_dragged_items(
     out
 }
 
-#[cfg(target_os = "macos")]
-#[allow(deprecated)]
-fn read_os_drag_paths_macos() -> Vec<DraggedOsItem> {
-    use objc2_app_kit::{NSFilenamesPboardType, NSPasteboard, NSPasteboardTypeFileURL};
-    use objc2_foundation::{ns_string, NSArray, NSString, NSURL};
-
-    objc2::rc::autoreleasepool(|_| {
-        let pb = NSPasteboard::pasteboardWithName(ns_string!("Apple CFPasteboard drag"));
-        let mut candidates: Vec<PathBuf> = Vec::new();
-
-        let url_to_path = |raw: &str| -> Option<PathBuf> {
-            let trimmed = raw.trim().trim_end_matches('\0').trim();
-            if trimmed.is_empty() {
-                return None;
-            }
-            if trimmed.starts_with("file://") {
-                let ns = NSString::from_str(trimmed);
-                if let Some(nsurl) = NSURL::URLWithString(&ns) {
-                    if nsurl.isFileURL() {
-                        if let Some(resolved) = nsurl.filePathURL().and_then(|u| u.to_file_path()) {
-                            return Some(resolved);
-                        }
-                        if let Some(resolved) = nsurl.to_file_path() {
-                            return Some(resolved);
-                        }
-                    }
-                }
-            }
-            decode_file_url_to_path(trimmed)
-        };
-
-        let file_url_type = unsafe { NSPasteboardTypeFileURL };
-        let public_file_url = ns_string!("public.file-url");
-        let filenames_type = unsafe { NSFilenamesPboardType };
-
-        if let Some(items) = pb.pasteboardItems() {
-            for item in items.iter() {
-                let mut got_from_item = false;
-                for ty in [file_url_type, public_file_url] {
-                    if let Some(s) = item.stringForType(ty) {
-                        if let Some(p) = url_to_path(&s.to_string()) {
-                            candidates.push(p);
-                            got_from_item = true;
-                            break;
-                        }
-                    }
-                    if let Some(data) = item.dataForType(ty) {
-                        let s = String::from_utf8_lossy(&data.to_vec()).into_owned();
-                        if let Some(p) = url_to_path(&s) {
-                            candidates.push(p);
-                            got_from_item = true;
-                            break;
-                        }
-                    }
-                }
-                if !got_from_item {
-                    if let Some(plist) = item.propertyListForType(filenames_type) {
-                        if let Some(s) = plist.downcast_ref::<NSString>() {
-                            if let Some(p) = decode_file_url_to_path(&s.to_string()) {
-                                candidates.push(p);
-                            }
-                        } else if let Some(arr) = plist.downcast_ref::<NSArray>() {
-                            for elem in arr.iter() {
-                                if let Some(s) = elem.downcast_ref::<NSString>() {
-                                    if let Some(p) = decode_file_url_to_path(&s.to_string()) {
-                                        candidates.push(p);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if let Some(plist) = pb.propertyListForType(filenames_type) {
-            if let Some(arr) = plist.downcast_ref::<NSArray>() {
-                for elem in arr.iter() {
-                    if let Some(s) = elem.downcast_ref::<NSString>() {
-                        if let Some(p) = decode_file_url_to_path(&s.to_string()) {
-                            candidates.push(p);
-                        }
-                    }
-                }
-            } else if let Some(s) = plist.downcast_ref::<NSString>() {
-                if let Some(p) = decode_file_url_to_path(&s.to_string()) {
-                    candidates.push(p);
-                }
-            }
-        }
-
-        collect_unique_dragged_items(candidates)
-    })
-}
-
 #[tauri::command]
-pub fn read_os_drag_paths() -> Vec<DraggedOsItem> {
+pub async fn read_os_drag_paths() -> Vec<DraggedOsItem> {
     #[cfg(target_os = "macos")]
     {
-        read_os_drag_paths_macos()
+        // Only consume AppKit objects on main. Metadata may involve external drives.
+        let paths = crate::plain_clipboard::macos::perform(|lane| lane.drag_paths())
+            .await
+            .unwrap_or_default();
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        tokio::task::spawn_blocking(move || collect_unique_dragged_items(paths))
+            .await
+            .unwrap_or_default()
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -214,7 +128,8 @@ mod tests {
 
     #[test]
     fn builds_deduplicated_metadata_for_temp_dir_and_file() {
-        let base = std::env::temp_dir().join(format!("herdr-pocket-drag-test-{}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("herdr-pocket-drag-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let sub = base.join("my folder");
         std::fs::create_dir_all(&sub).unwrap();
