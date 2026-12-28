@@ -331,6 +331,7 @@ export function PortalTabPane({
           busy={cuBusy}
           isLocalPhysicalWindow={controlPolicy.isLocalPhysicalWindow}
           controlMode={controlMode}
+          attributionLabel="Daily-AC/opencu · MIT"
           onToggleLocalPassthrough={() => setControlMode((prev) => (prev === "view" ? "pointer" : "view"))}
           onAction={(action) => void handleCuAction(action)}
         />

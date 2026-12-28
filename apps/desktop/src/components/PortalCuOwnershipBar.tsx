@@ -14,6 +14,7 @@ export interface PortalCuOwnershipBarProps {
   isLocalPhysicalWindow: boolean;
   controlMode: "view" | "pointer" | "trackpad";
   stoppedNote?: ReactNode;
+  attributionLabel?: string;
   onToggleLocalPassthrough: () => void;
   onAction: (action: PortalCuAction) => void;
 }
@@ -67,6 +68,7 @@ export function PortalCuOwnershipBar({
   isLocalPhysicalWindow,
   controlMode,
   stoppedNote,
+  attributionLabel = "Daily-AC/opencu · MIT",
   onToggleLocalPassthrough,
   onAction,
 }: PortalCuOwnershipBarProps) {
@@ -147,7 +149,7 @@ export function PortalCuOwnershipBar({
           title="Powered by Daily-AC/opencu (MIT)"
           onClick={() => void openExternalUrl(cu.upstreamRepoUrl || COMPUTER_USE_UPSTREAM_REPO)}
         >
-          <span>Daily-AC/opencu · MIT</span>
+          <span>{attributionLabel}</span>
           <ExternalLink size={10} />
         </button>
       </div>

@@ -37,6 +37,33 @@ export interface MobileAiCursorPalette {
 const AI_CURSOR_STALE_MS = 5_500;
 const TRAIL_MAX_POINTS = 5;
 
+export interface MobileAiCursorOverlayProps {
+  palette: MobileAiCursorPalette;
+  portalId: string;
+  cursor?: BrowserCursorOverlay;
+  ownership?: string;
+  boxW: number;
+  boxH: number;
+  imgW?: number;
+  imgH?: number;
+  zoom: number;
+  panOffsetX: number;
+  panOffsetY: number;
+  onActiveChange?: (active: boolean) => void;
+  persistWhileWorking?: boolean;
+  nowTickOverride?: number;
+  classifyOp: (rawOp?: string) => MobileCursorOpKind;
+  sanitizeLabel: (rawLabel?: string) => string;
+  isFreshCursor: (
+    cursor: BrowserCursorOverlay | undefined,
+    ownership: string | undefined,
+    nowMs: number,
+    persistWhileWorking: boolean,
+  ) => cursor is BrowserCursorOverlay;
+  labelFontFamily?: string;
+  pillRadius?: number;
+}
+
 export function MobileAiCursorOverlay({
   palette: p,
   portalId,
@@ -51,37 +78,15 @@ export function MobileAiCursorOverlay({
   panOffsetY,
   onActiveChange,
   persistWhileWorking = true,
+  nowTickOverride,
   classifyOp,
   sanitizeLabel,
   isFreshCursor,
   labelFontFamily,
   pillRadius = 999,
-}: {
-  palette: MobileAiCursorPalette;
-  portalId: string;
-  cursor?: BrowserCursorOverlay;
-  ownership?: string;
-  boxW: number;
-  boxH: number;
-  imgW?: number;
-  imgH?: number;
-  zoom: number;
-  panOffsetX: number;
-  panOffsetY: number;
-  onActiveChange?: (active: boolean) => void;
-  persistWhileWorking?: boolean;
-  classifyOp: (rawOp?: string) => MobileCursorOpKind;
-  sanitizeLabel: (rawLabel?: string) => string;
-  isFreshCursor: (
-    cursor: BrowserCursorOverlay | undefined,
-    ownership: string | undefined,
-    nowMs: number,
-    persistWhileWorking: boolean,
-  ) => cursor is BrowserCursorOverlay;
-  labelFontFamily?: string;
-  pillRadius?: number;
-}) {
-  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+}: MobileAiCursorOverlayProps) {
+  const [internalNowTick, setInternalNowTick] = useState<number>(() => Date.now());
+  const nowTick = nowTickOverride ?? internalNowTick;
   // Store active ripple in normalized (0..1) frame coordinates so live zoom/pan never drifts it.
   const [rippleNorm, setRippleNorm] = useState<{ nx: number; ny: number } | null>(null);
   const [trailNormPts, setTrailNormPts] = useState<Array<{ nx: number; ny: number }>>([]);
@@ -101,14 +106,14 @@ export function MobileAiCursorOverlay({
   const lastTrailSigRef = useRef("");
 
   useEffect(() => {
-    if (persistWhileWorking || !cursor || ownership !== "agentWorking") return;
+    if (nowTickOverride !== undefined || persistWhileWorking || !cursor || ownership !== "agentWorking") return;
     const now = Date.now();
-    setNowTick(now);
+    setInternalNowTick(now);
     const remaining = AI_CURSOR_STALE_MS - Math.max(0, now - cursor.at);
     if (remaining <= 0) return;
-    const timer = setTimeout(() => setNowTick(Date.now()), remaining + 32);
+    const timer = setTimeout(() => setInternalNowTick(Date.now()), remaining + 32);
     return () => clearTimeout(timer);
-  }, [cursor?.at, ownership, persistWhileWorking]);
+  }, [cursor?.at, nowTickOverride, ownership, persistWhileWorking]);
 
   const visible = isFreshCursor(cursor, ownership, nowTick, persistWhileWorking) && boxW > 0 && boxH > 0;
 

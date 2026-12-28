@@ -1159,6 +1159,7 @@ export function PortalViewerModal({
                 busy={cuBusy}
                 isLocalPhysicalWindow={cu.ownership === "user" ? controlPolicy.isLocalPhysicalWindow : false}
                 controlMode={controlMode}
+                attributionLabel="Daily-AC/opencu · MIT"
                 stoppedNote={
                   <span className="portal-cu-pill is-stopped" data-testid="portal-modal-cu-stopped-note">
                     <OctagonX size={11} />

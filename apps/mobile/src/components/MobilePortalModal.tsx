@@ -22,7 +22,7 @@ import {
   evictMobileDirectLinkForBypass, mobileRouteMemory,
 } from "../lib/routeMemory";
 import { MobilePortalControlsBar } from "./MobilePortalControlsBar";
-import { MobileAiCursorOverlay } from "./MobileAiCursorOverlay";
+import { MobileAiCursorOverlay as MobileAiCursorOverlayView, type MobileAiCursorOverlayProps } from "./MobileAiCursorOverlay";
 import {
   computeMobileContainedBox,
   mapMobileContainedTap,
@@ -1012,6 +1012,34 @@ export function isFreshAiCursor(
   if (!Number.isFinite(cursor.x) || !Number.isFinite(cursor.y) || !Number.isFinite(cursor.at)) return false;
   if (persistWhileWorking) return true;
   return nowMs - cursor.at <= AI_CURSOR_STALE_MS;
+}
+
+function MobileAiCursorOverlay({
+  cursor,
+  ownership,
+  persistWhileWorking = true,
+  ...rest
+}: MobileAiCursorOverlayProps) {
+  const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  useEffect(() => {
+    if (persistWhileWorking || !cursor || ownership !== "agentWorking") return;
+    const now = Date.now();
+    setNowTick(now);
+    const remaining = AI_CURSOR_STALE_MS - Math.max(0, now - cursor.at);
+    if (remaining <= 0) return;
+    const timer = setTimeout(() => setNowTick(Date.now()), remaining + 32);
+    return () => clearTimeout(timer);
+  }, [cursor?.at, ownership, persistWhileWorking]);
+
+  return (
+    <MobileAiCursorOverlayView
+      {...rest}
+      cursor={cursor}
+      ownership={ownership}
+      persistWhileWorking={persistWhileWorking}
+      nowTickOverride={nowTick}
+    />
+  );
 }
 
 export interface MobileCursorClockEntry {

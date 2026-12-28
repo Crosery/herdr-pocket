@@ -2246,7 +2246,9 @@ export class PortalManager {
     if (liveItem.computerUse && liveItem.computerUse.ownership !== "user") return;
     this.inputMoveInFlight.add(portalId);
     void this.capture
-      .injectInput(windowId, next, { allowWarp: this.deps.hasRemoteViewers() })
+      .injectInput(windowId, next, {
+        allowWarp: typeof this.deps?.hasRemoteViewers === "function" ? this.deps.hasRemoteViewers() : false,
+      })
       .catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
         this.emitLog("warn", "portal.input queued move failed", {
@@ -2450,7 +2452,9 @@ export class PortalManager {
         if (!targetWin) throw new Error("当前目标窗口未绑定或已失联，拒绝向整屏注入输入");
       }
       const dispatchEpoch = this.getControlEpoch(portalId);
-      const injectOpts = { allowWarp: this.deps.hasRemoteViewers() };
+      const injectOpts = {
+        allowWarp: typeof this.deps?.hasRemoteViewers === "function" ? this.deps.hasRemoteViewers() : false,
+      };
       if (input.type === "pointer" && (input.action === "move" || input.action === "drag")) {
         if (this.inputMoveInFlight.has(portalId)) {
           this.inputMoveQueued.set(portalId, input);
