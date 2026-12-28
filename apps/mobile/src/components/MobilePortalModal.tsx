@@ -23,8 +23,9 @@ import {
   evictMobileDirectLinkForBypass, mobileRouteMemory,
 } from "../lib/routeMemory";
 import { MobilePortalControlsBar } from "./MobilePortalControlsBar";
+import { MobilePortalFloatingQuickBar } from "./MobilePortalFloatingQuickBar";
 import { MobileAiCursorOverlay as MobileAiCursorOverlayView, type MobileAiCursorOverlayProps } from "./MobileAiCursorOverlay";
-import { computeMobileContainedBox, mapMobileContainedTap, stepMobileTrackpadCursor } from "../lib/portalCursorMath";
+import { computeMobileContainedBox, mapMobileContainedTap, resolveMobileFrameContentDims, stepMobileTrackpadCursor } from "../lib/portalCursorMath";
 import { HTML_SNIPPET_BYTES, mobileHtmlSummary } from "../lib/portalHtml";
 import { isAbortError, loadFileFull } from "../lib/fileFullLoad";
 import {
@@ -566,13 +567,14 @@ export const PortalFrameStage = memo(
           if (!uri) return;
           const seq = typeof frame.seq === "number" ? frame.seq : 0;
           bytesBySeqRef.current.set(seq, measurePortalFrameBytes(frame));
+          const frameDims = resolveMobileFrameContentDims(frame);
           const res = enqueuePortalBufferFrame(bufRef.current, {
             portalId: frame.portalId,
             deviceId: deviceIdRef.current,
             seq,
             uri,
-            width: frame.width,
-            height: frame.height,
+            width: frameDims.width ?? frame.width,
+            height: frameDims.height ?? frame.height,
           });
           prunePortalFrameBytesMap(bytesBySeqRef.current, res.state, res.ackSeq);
           if (res.state !== bufRef.current) {
@@ -1517,6 +1519,7 @@ function MobilePortalModalContent({
   const gestureClassifierRef = useRef<PortalGestureClassifier>(new PortalGestureClassifier());
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastWheelSentAtRef = useRef(0);
+  const pendingWheelDeltaXRef = useRef(0);
   const pendingWheelDeltaYRef = useRef(0);
   const lastWheelMidRef = useRef<{ x: number; y: number } | null>(null);
   const lastTapRef = useRef<{ at: number; x: number; y: number } | null>(null);
@@ -2423,18 +2426,21 @@ function MobilePortalModalContent({
       return stepMobileCursor(cursorRef.current, dx, dy, box.drawW, box.drawH, viewportRef.current.zoom);
     };
 
-    const emitWheel = (deltaY: number, x: number, y: number) => {
+    const emitWheel = (deltaX: number, deltaY: number, x: number, y: number) => {
       if (controlModeRef.current === "view") return;
+      pendingWheelDeltaXRef.current += deltaX;
       pendingWheelDeltaYRef.current += deltaY;
       lastWheelMidRef.current = { x, y };
       const now = Date.now();
       if (now - lastWheelSentAtRef.current < WHEEL_FLUSH_INTERVAL_MS) return;
+      const dx = pendingWheelDeltaXRef.current;
       const dy = pendingWheelDeltaYRef.current;
+      pendingWheelDeltaXRef.current = 0;
       pendingWheelDeltaYRef.current = 0;
       lastWheelSentAtRef.current = now;
-      if (dy === 0) return;
+      if (dx === 0 && dy === 0) return;
       const pt = resolveTargetNxNy(x, y);
-      void sendInputRef.current({ type: "wheel", nx: pt.nx, ny: pt.ny, deltaX: 0, deltaY: dy });
+      void sendInputRef.current({ type: "wheel", nx: pt.nx, ny: pt.ny, deltaX: dx, deltaY: dy });
     };
 
     return PanResponder.create({
@@ -2444,6 +2450,7 @@ function MobilePortalModalContent({
       onPanResponderGrant: (evt) => {
         setStageTouching(true);
         pendingMoveRef.current = null;
+        pendingWheelDeltaXRef.current = 0;
         pendingWheelDeltaYRef.current = 0;
         clearLongPressTimer();
         const touches = extractLogicalTouches(evt);
@@ -2517,7 +2524,7 @@ function MobilePortalModalContent({
             break;
           }
           case "wheel": {
-            emitWheel(decision.deltaY, decision.midX, decision.midY);
+            emitWheel(decision.deltaX, decision.deltaY, decision.midX, decision.midY);
             break;
           }
           case "drag_start": {
@@ -2585,8 +2592,10 @@ function MobilePortalModalContent({
       onPanResponderRelease: () => {
         setStageTouching(false);
         clearLongPressTimer();
-        if (pendingWheelDeltaYRef.current !== 0 && controlModeRef.current !== "view") {
+        if ((pendingWheelDeltaXRef.current !== 0 || pendingWheelDeltaYRef.current !== 0) && controlModeRef.current !== "view") {
+          const dx = pendingWheelDeltaXRef.current;
           const dy = pendingWheelDeltaYRef.current;
+          pendingWheelDeltaXRef.current = 0;
           pendingWheelDeltaYRef.current = 0;
           const mid = lastWheelMidRef.current;
           lastWheelMidRef.current = null;
@@ -2595,7 +2604,7 @@ function MobilePortalModalContent({
             type: "wheel",
             nx: pt.nx,
             ny: pt.ny,
-            deltaX: 0,
+            deltaX: dx,
             deltaY: dy,
           });
         }
@@ -2967,6 +2976,10 @@ function MobilePortalModalContent({
       sharpHoldActive={sharpHoldActive} onToggleSharpHold={handleToggleSharpHold}
       routePreference={routePref} onSelectRoutePreference={handleSelectRoutePref}
       freezeBanner={freezeBanner}
+      controlMode={effectiveControlMode}
+      onToggleControlMode={toggleControlMode}
+      zoomScale={zoom}
+      onResetZoom={resetViewport}
       onManualRebuild={() => {
         setFreezeBanner(null);
         setSurfaceEpoch((e) => e + 1);
@@ -3083,206 +3096,40 @@ function MobilePortalModalContent({
             </Pressable>
           </View>
 
-          {fullscreenToolbarVisible ? (
-            <View
-              style={{
-                position: "absolute",
-                left: Math.max(insets.left, space.md),
-                right: Math.max(insets.right, space.md),
-                bottom: Math.max(insets.bottom, space.sm) + 8,
-                gap: space.xs,
-              }}
-            >
-              {renderKeyboardDock(true)}
-
-              <View
-                style={{
-                  borderRadius: radius.pill,
-                  backgroundColor: p.glass,
-                  borderWidth: 1,
-                  borderColor: p.divider,
-                  paddingHorizontal: 8,
-                  paddingVertical: 6,
-                }}
-              >
-                <ScrollView
-                  horizontal
-                  showsHorizontalScrollIndicator={false}
-                  contentContainerStyle={{ gap: 6, alignItems: "center" }}
-                >
-                  {!readOnlySpace ? (
-                    <>
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel="发送 Esc"
-                        onPress={() => sendQuickKey("Escape")}
-                        style={({ pressed }) => ({
-                          paddingHorizontal: 10,
-                          paddingVertical: 6,
-                          borderRadius: radius.pill,
-                          backgroundColor: pressed ? p.surface3 : p.surface,
-                          borderWidth: 1,
-                          borderColor: p.divider,
-                        })}
-                      >
-                        <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.ink }}>Esc</Text>
-                      </Pressable>
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel="发送 Tab"
-                        onPress={() => sendQuickKey("Tab")}
-                        style={({ pressed }) => ({
-                          paddingHorizontal: 10,
-                          paddingVertical: 6,
-                          borderRadius: radius.pill,
-                          backgroundColor: pressed ? p.surface3 : p.surface,
-                          borderWidth: 1,
-                          borderColor: p.divider,
-                        })}
-                      >
-                        <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.ink }}>Tab</Text>
-                      </Pressable>
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel="发送 Ctrl+C"
-                        onPress={() => sendQuickKey("c", ["ctrl"])}
-                        style={({ pressed }) => ({
-                          paddingHorizontal: 10,
-                          paddingVertical: 6,
-                          borderRadius: radius.pill,
-                          backgroundColor: pressed ? p.surface3 : p.surface,
-                          borderWidth: 1,
-                          borderColor: p.divider,
-                        })}
-                      >
-                        <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.ink }}>Ctrl+C</Text>
-                      </Pressable>
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel={isRemoteMac ? "发送 Cmd+Tab" : "发送 Alt+Tab"}
-                        onPress={() => sendQuickKey("Tab", isRemoteMac ? ["meta"] : ["alt"])}
-                        style={({ pressed }) => ({
-                          paddingHorizontal: 10,
-                          paddingVertical: 6,
-                          borderRadius: radius.pill,
-                          backgroundColor: pressed ? p.surface3 : p.surface,
-                          borderWidth: 1,
-                          borderColor: p.divider,
-                        })}
-                      >
-                        <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.ink }}>
-                          {isRemoteMac ? "Cmd+Tab" : "Alt+Tab"}
-                        </Text>
-                      </Pressable>
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel="切换键盘输入"
-                        onPress={() => setKeyboardOpen((v) => !v)}
-                        style={({ pressed }) => ({
-                          flexDirection: "row",
-                          alignItems: "center",
-                          gap: 4,
-                          paddingHorizontal: 10,
-                          paddingVertical: 6,
-                          borderRadius: radius.pill,
-                          backgroundColor: keyboardOpen ? p.primary : pressed ? p.surface3 : p.surface,
-                          borderWidth: 1,
-                          borderColor: keyboardOpen ? p.primary : p.divider,
-                        })}
-                      >
-                        <MaterialCommunityIcons
-                          name="keyboard-outline"
-                          size={14}
-                          color={keyboardOpen ? p.onPrimary : p.ink}
-                        />
-                        <Text
-                          style={{
-                            fontSize: 11.5,
-                            fontFamily: fonts.bodyBold,
-                            color: keyboardOpen ? p.onPrimary : p.ink,
-                          }}
-                        >
-                          键盘
-                        </Text>
-                      </Pressable>
-                    </>
-                  ) : null}
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={landscapeRotated ? "切回竖屏" : "横屏适配"}
-                    onPress={() => {
-                      setLandscapeRotated((v) => !v);
-                      resetViewport();
-                    }}
-                    style={({ pressed }) => ({
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 4,
-                      paddingHorizontal: 10,
-                      paddingVertical: 6,
-                      borderRadius: radius.pill,
-                      backgroundColor: landscapeRotated ? p.accentContainer : pressed ? p.surface3 : p.surface,
-                      borderWidth: 1,
-                      borderColor: landscapeRotated ? p.primary : p.divider,
-                    })}
-                  >
-                    <MaterialCommunityIcons
-                      name="phone-rotate-landscape"
-                      size={14}
-                      color={landscapeRotated ? p.accentText : p.ink}
-                    />
-                    <Text
-                      style={{
-                        fontSize: 11.5,
-                        fontFamily: fonts.bodyBold,
-                        color: landscapeRotated ? p.accentText : p.ink,
-                      }}
-                    >
-                      {landscapeRotated ? "竖屏" : "横屏"}
-                    </Text>
-                  </Pressable>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="适配并重置缩放"
-                    onPress={resetViewport}
-                    style={({ pressed }) => ({
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 4,
-                      paddingHorizontal: 10,
-                      paddingVertical: 6,
-                      borderRadius: radius.pill,
-                      backgroundColor: pressed ? p.surface3 : p.surface,
-                      borderWidth: 1,
-                      borderColor: p.divider,
-                    })}
-                  >
-                    <MaterialCommunityIcons name="fit-to-screen-outline" size={14} color={p.ink} />
-                    <Text style={{ fontSize: 11.5, fontFamily: fonts.bodyBold, color: p.ink }}>适配</Text>
-                  </Pressable>
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel="退出全屏"
-                    onPress={exitFullscreen}
-                    style={({ pressed }) => ({
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 4,
-                      paddingHorizontal: 10,
-                      paddingVertical: 6,
-                      borderRadius: radius.pill,
-                      backgroundColor: pressed ? p.surface3 : p.accentContainer,
-                      borderWidth: 1,
-                      borderColor: p.accentBorder,
-                    })}
-                  >
-                    <MaterialCommunityIcons name="fullscreen-exit" size={14} color={p.accentText} />
-                    <Text style={{ fontSize: 11.5, fontFamily: fonts.bodyBold, color: p.accentText }}>退出全屏</Text>
-                  </Pressable>
-                </ScrollView>
-              </View>
-            </View>
-          ) : null}
+          <View
+            style={{
+              position: "absolute",
+              left: Math.max(insets.left, space.md),
+              right: Math.max(insets.right, space.md),
+              bottom: Math.max(insets.bottom, space.sm) + 8,
+              gap: space.xs,
+            }}
+          >
+            {fullscreenToolbarVisible ? renderKeyboardDock(true) : null}
+            <MobilePortalFloatingQuickBar
+              palette={p}
+              collapsed={!fullscreenToolbarVisible}
+              onToggleCollapsed={() => setFullscreenToolbarVisible((v) => !v)}
+              readOnlySpace={readOnlySpace}
+              cuInteractive={cuInteractive}
+              controlMode={effectiveControlMode}
+              onToggleControlMode={toggleControlMode}
+              isRemoteMac={isRemoteMac}
+              latchedMods={latchedMods}
+              onToggleMod={toggleMod}
+              onSendQuickKey={sendQuickKey}
+              keyboardOpen={keyboardOpen}
+              onToggleKeyboard={() => setKeyboardOpen((v) => !v)}
+              zoomScale={zoom}
+              onResetZoom={resetViewport}
+              rotatedLandscape={landscapeRotated}
+              onToggleRotate={() => { setLandscapeRotated((v) => !v); resetViewport(); }}
+              onExitFullscreen={exitFullscreen}
+              ctrlCLabel="Ctrl+C"
+              appSwitchLabel={isRemoteMac ? "Cmd+Tab" : "Alt+Tab"}
+              exitFullscreenLabel="退出全屏"
+            />
+          </View>
         </SafeKeyboardAvoidingView>
       ) : (
         <PageBackground>

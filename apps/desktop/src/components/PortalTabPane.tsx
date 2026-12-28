@@ -4,6 +4,7 @@ import {
   AppWindow,
   Clock,
   Compass,
+  Crosshair,
   ExternalLink,
   Eye,
   FileCode2,
@@ -93,6 +94,7 @@ export function PortalTabPane({
   const framesByKey = portalStore.use((s) => s.framesByKey);
   const openedAtByKey = portalStore.use((s) => s.openedAtByKey);
   const [controlMode, setControlMode] = useState<RemoteControlMode>("view");
+  const [pointerLockActive, setPointerLockActive] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [retrying, setRetrying] = useState(false);
@@ -150,6 +152,7 @@ export function PortalTabPane({
 
   useEffect(() => {
     setControlMode(controlPolicy.defaultControlMode);
+    setPointerLockActive(false);
   }, [active?.id, controlPolicy.defaultControlMode]);
 
   useEffect(() => {
@@ -306,6 +309,19 @@ export function PortalTabPane({
                 <ExternalLink size={13} />
               </PocketIconButton>
             ) : null}
+            {active.kind === "window" && effectiveControlMode !== "view" ? (
+              <PocketIconButton
+                size="sm"
+                active={pointerLockActive}
+                tooltip={pointerLockActive ? "退出精准相对锁定 (Esc)" : "开启精准相对锁定（零漂移，按 Esc 退出）"}
+                onClick={() => {
+                  if (controlMode !== "pointer") setControlMode("pointer");
+                  setPointerLockActive((v) => !v);
+                }}
+              >
+                <Crosshair size={13} />
+              </PocketIconButton>
+            ) : null}
             <PocketIconButton
               size="sm"
               tooltip={active.egoSpace?.pagePreview ? "放大查看（只读）" : "放大并操作"}
@@ -353,6 +369,8 @@ export function PortalTabPane({
             latchedMods={[]}
             onConsumeLatchedMods={() => {}}
             onSendInput={handleSendInput}
+            pointerLockActive={pointerLockActive && effectiveControlMode === "pointer"}
+            onPointerLockChange={setPointerLockActive}
             renderStageOverlay={cu || active?.egoSpace?.pagePreview ? renderCuCursorOverlay : undefined}
             placeholder={
               <div className="portal-stage-placeholder">

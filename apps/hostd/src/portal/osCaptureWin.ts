@@ -263,13 +263,13 @@ public class HpWinPortal {
     if (outPath == "-") {
       using (var ms = new MemoryStream()) {
         bmp.Save(ms, GetJpgCodec(), ep);
-        string dims = string.Format(System.Globalization.CultureInfo.InvariantCulture, "dims:{0}x{1}|cursor:{2:F4},{3:F4},{4}|b64:", bmp.Width, bmp.Height, cnx, cny, cvis);
+        string dims = string.Format(System.Globalization.CultureInfo.InvariantCulture, "dims:{0}x{1}|bounds:{2},{3},{4},{5}|cursor:{6:F4},{7:F4},{8}|b64:", bmp.Width, bmp.Height, srcBounds.Left, srcBounds.Top, Math.Max(1, srcBounds.Width), Math.Max(1, srcBounds.Height), cnx, cny, cvis);
         bmp.Dispose();
         return dims + Convert.ToBase64String(ms.ToArray());
       }
     } else {
       bmp.Save(outPath, GetJpgCodec(), ep);
-      string dims = string.Format(System.Globalization.CultureInfo.InvariantCulture, "dims:{0}x{1}|cursor:{2:F4},{3:F4},{4}", bmp.Width, bmp.Height, cnx, cny, cvis);
+      string dims = string.Format(System.Globalization.CultureInfo.InvariantCulture, "dims:{0}x{1}|bounds:{2},{3},{4},{5}|cursor:{6:F4},{7:F4},{8}", bmp.Width, bmp.Height, srcBounds.Left, srcBounds.Top, Math.Max(1, srcBounds.Width), Math.Max(1, srcBounds.Height), cnx, cny, cvis);
       bmp.Dispose();
       return dims;
     }

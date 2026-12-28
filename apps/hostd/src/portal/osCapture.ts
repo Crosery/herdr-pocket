@@ -18,6 +18,7 @@ import { X11Capture, spawnX11, type X11Spawn } from "./x11Workers.ts";
 import { X11Input, validX11Target } from "./x11Input.ts";
 import { buildMacCaptureCliArgs } from "./lowBwProfile.ts";
 import { WIN_CS_SRC, buildWin32InlinePs } from "./osCaptureWin.ts";
+import { PortalTargetBoundsTracker, mapNormalizedToHostBounds } from "./portalCoordMap.ts";
 
 export interface CaptureExecResult {
   code: number | null;
@@ -1729,6 +1730,7 @@ final class PortalEngine: @unchecked Sendable {
 
     if action == "down" {
       heldButtons.insert(btn)
+      if !noActivate && (allowWarp || !isLocalPocketFrontmost()) { CGWarpMouseCursorPosition(pt); CGAssociateMouseAndMouseCursorPosition(boolean_t(1)) }
       if let mv = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
         postEvent(mv, pid: pid, noActivate: noActivate)
       }
@@ -1751,6 +1753,7 @@ final class PortalEngine: @unchecked Sendable {
 
     heldButtons.remove(btn)
     let count = max(1, Int(action) ?? 1)
+    if !noActivate && (allowWarp || !isLocalPocketFrontmost()) { CGWarpMouseCursorPosition(pt); CGAssociateMouseAndMouseCursorPosition(boolean_t(1)) }
     if let mv = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
       postEvent(mv, pid: pid, noActivate: noActivate)
     }
@@ -2561,6 +2564,7 @@ export class OsCaptureDriver {
   private jxaTimedOutUntil = 0;
   private windowsCache: { at: number; list: RemoteWindowInfo[] } | null = null;
   private displayBoundsCache = new Map<string, { at: number; info: RemoteWindowInfo }>();
+  private liveBounds = new PortalTargetBoundsTracker();
   private windowsInflight: Promise<RemoteWindowInfo[]> | null = null;
   private displayKey?: string;
   private x11?: { capture?: X11Capture; input: X11Input };
@@ -2583,6 +2587,7 @@ export class OsCaptureDriver {
     }
     this.windowsInflight = this.windowsCache = null;
     this.displayBoundsCache.clear();
+    this.liveBounds.clear();
     this.clearLastFrameCache();
     this.captureInflight.clear();
   }
@@ -2694,12 +2699,12 @@ export class OsCaptureDriver {
   /** Resets persistent capture workers and caches so watchdog rebuilds open a fresh OS capture stream. */
   resetCaptureTarget(windowId?: string): void {
     this.clearLastFrameCache();
-    if (windowId) this.displayBoundsCache.delete(windowId); else this.displayBoundsCache.clear();
+    if (windowId) { this.displayBoundsCache.delete(windowId); this.liveBounds.delete(windowId); } else { this.displayBoundsCache.clear(); this.liveBounds.clear(); }
     this.closeX11(); this.macServeCaptureBin.reset(); this.macServeCapture.reset(); this.winServeCapture.reset();
   }
 
   dispose(): void {
-    this.disposed = true; this.closeX11(); this.captureInflight.clear(); this.clearLastFrameCache();
+    this.disposed = true; this.closeX11(); this.captureInflight.clear(); this.clearLastFrameCache(); this.liveBounds.clear();
     this.bridgeCapture.dispose(); this.bridgeControl.dispose(); this.macServeCaptureBin.dispose();
     this.macServeCapture.dispose(); this.macServeControl.dispose(); this.winServeCapture.dispose(); this.winServeControl.dispose();
   }
@@ -3518,17 +3523,9 @@ export class OsCaptureDriver {
             const { res: r, viaBridge } = execOut;
             const meta = parseCaptureMeta(r.stderr, bounds?.width ?? 1280, bounds?.height ?? 800);
             const effectiveBounds = meta.bounds ?? bounds;
+            if (effectiveBounds) this.liveBounds.record(windowId, effectiveBounds);
             if (windowId.startsWith("display:") && meta.bounds) {
-              this.displayBoundsCache.set(windowId, {
-                at: Date.now(),
-                info: {
-                  id: windowId,
-                  appName: "macOS 虚拟桌面",
-                  title: windowId,
-                  isScreen: true,
-                  bounds: meta.bounds,
-                },
-              });
+              this.displayBoundsCache.set(windowId, { at: Date.now(), info: { id: windowId, appName: "macOS 虚拟桌面", title: windowId, isScreen: true, bounds: meta.bounds } });
             }
             if (r.code === MAC_HELPER_EXIT_OK && r.stdout.length === 0 && meta.unchanged) {
               this.macScreenRecordingCache = {
@@ -3669,6 +3666,8 @@ export class OsCaptureDriver {
         const b64Idx = txt.indexOf("|b64:");
         if (b64Idx > 0) {
           const meta = parseCaptureMeta(txt.slice(0, b64Idx), bounds?.width ?? 1280, bounds?.height ?? 800);
+          const effectiveBounds = meta.bounds ?? bounds;
+          if (effectiveBounds) this.liveBounds.record(windowId, effectiveBounds);
           const data = txt.slice(b64Idx + 5).trim();
           return {
             mime: "image/jpeg",
@@ -3678,7 +3677,7 @@ export class OsCaptureDriver {
             height: meta.height,
             ...(meta.cursorX !== undefined ? { cursorX: meta.cursorX, cursorY: meta.cursorY, cursorVisible: meta.cursorVisible } : {}),
             captureMs: Math.max(1, Date.now() - t0),
-            bounds,
+            bounds: effectiveBounds,
             pid: target?.pid,
           };
         }
@@ -3692,6 +3691,8 @@ export class OsCaptureDriver {
         );
         if (r.code === 0 && existsSync(tmp)) {
           const meta = parseCaptureMeta(r.stdout.toString("utf8"), bounds?.width ?? 1280, bounds?.height ?? 800);
+          const effectiveBounds = meta.bounds ?? bounds;
+          if (effectiveBounds) this.liveBounds.record(windowId, effectiveBounds);
           const buf = readFileSync(tmp);
           return {
             mime: "image/jpeg",
@@ -3701,7 +3702,7 @@ export class OsCaptureDriver {
             height: meta.height,
             ...(meta.cursorX !== undefined ? { cursorX: meta.cursorX, cursorY: meta.cursorY, cursorVisible: meta.cursorVisible } : {}),
             captureMs: Math.max(1, Date.now() - t0),
-            bounds,
+            bounds: effectiveBounds,
             pid: target?.pid,
           };
         }
@@ -3910,15 +3911,17 @@ export class OsCaptureDriver {
       if (Date.now() - this.windowsCache.at > 3_000 && !this.windowsInflight) {
         void this.listWindows().catch(() => {});
       }
-      if (hit) return hit;
+      if (hit) return this.liveBounds.mergeIntoTarget(windowId, hit);
     }
+    const freshLive = this.liveBounds.mergeIntoTarget(windowId, undefined);
+    if (freshLive && windowId.startsWith("screen:")) return freshLive;
     const list = await this.listWindows().catch(() => [] as RemoteWindowInfo[]);
     const listedHit = this.matchWindowOrDisplay(list, windowId);
     if (listedHit) {
       if (windowId.startsWith("display:") && listedHit.bounds) {
         this.displayBoundsCache.set(windowId, { at: Date.now(), info: listedHit });
       }
-      return listedHit;
+      return this.liveBounds.mergeIntoTarget(windowId, listedHit);
     }
     // For macOS virtual displays (`display:<cgDisplayID>`), query CGDisplayBounds directly via mac helper
     // so remote takeover input lands on the real virtual display instead of falling back to 1280x800 main screen.
@@ -3959,9 +3962,9 @@ export class OsCaptureDriver {
         }
       }
       const stale = this.displayBoundsCache.get(windowId);
-      if (stale) return stale.info;
+      if (stale) return this.liveBounds.mergeIntoTarget(windowId, stale.info);
     }
-    return undefined;
+    return this.liveBounds.mergeIntoTarget(windowId, undefined);
   }
 
   async handleClipboard(action: "get" | "set", text?: string): Promise<string | undefined> {
@@ -4040,11 +4043,8 @@ export class OsCaptureDriver {
       this.refreshDisplay();
       if (this.x11 !== x11) return;
     }
-    const bounds = target?.bounds ?? { x: 0, y: 0, width: 1280, height: 800 };
-    const absPoint = (nx: number, ny: number) => ({
-      x: Math.round(bounds.x + Math.min(1, Math.max(0, nx)) * bounds.width),
-      y: Math.round(bounds.y + Math.min(1, Math.max(0, ny)) * bounds.height),
-    });
+    const bounds = target?.bounds;
+    const absPoint = (nx: number, ny: number) => mapNormalizedToHostBounds(nx, ny, bounds);
 
     if (info.sessionType === "macos") {
       const helper = await this.ensureMacHelper();

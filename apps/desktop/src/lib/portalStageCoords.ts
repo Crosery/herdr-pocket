@@ -1,6 +1,7 @@
 /**
- * Pure bidirectional coordinate transforms and overlay-cursor visibility policy
- * shared between `PortalRemoteStage` and `AiBrowserTabPane`.
+ * Pure bidirectional coordinate transforms, rendered content rect resolution,
+ * relative pointer-lock math, and overlay-cursor visibility policy shared across
+ * `PortalRemoteStage`, `PortalViewerModal`, `PortalTabPane`, and `AiBrowserTabPane`.
  *
  * Zero React or DOM globals required at import time so Node unit tests import
  * this module directly.
@@ -33,6 +34,19 @@ export interface PortalOverlayCursorInput {
   agentCursorActive: boolean;
   hasExternalGhostPointer: boolean;
 }
+
+export interface StageSurfaceRect {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+/** Max fractional aspect-ratio discrepancy tolerated before decoded pixels override stale logical metadata. */
+export const PORTAL_ASPECT_MISMATCH_TOLERANCE = 0.025;
+
+/** Upper bound for normalized pointer-move deadzone so 4K/ultrawide sub-pixel movement is never dropped. */
+export const PORTAL_POINTER_MOVE_MAX_DEADZONE = 0.0004;
 
 function normalizeZero(n: number): number {
   return n === 0 ? 0 : n;
@@ -185,18 +199,6 @@ export function guestRectToStageRect(
 }
 
 /**
- * Deterministic cursor visibility policy for `PortalRemoteStage`:
- * - Never shows an overlay cursor when there is no live frame or in `"view"` mode.
- * - Never shows `.portal-remote-cursor` when an external `.aib-ghost-pointer` is active
- *   (prevents overlapping double cursors).
- * - In `"pointer"` mode with `showRemoteCursor === true`: ONLY paints the overlay cursor
- *   when `agentCursorActive && !hovering` — NEVER paints a stuck idle fake cursor on
- *   mouseleave when no agent cursor is active.
- * - In `"pointer"` mode with `showRemoteCursor === false`: paints the local virtual
- *   cursor only while `hovering === true`.
- * - In `"trackpad"` mode with a live frame (and no external ghost pointer): always visible.
- */
-/**
  * Resolves canonical layout dimensions for a portal frame so `computePortalFrameRect`
  * remains strictly invariant across `maxWidth`/ABR/`displayScale` transitions (e.g.
  * small-window PiP `960` vs expanded Tab `1440` vs enlarged Modal `1600`/`2240`).
@@ -229,6 +231,232 @@ export function resolvePortalFrameLayoutDims(
   };
 }
 
+/** Extracts true pixel dimensions from a decoded `ImageBitmap`, `HTMLImageElement`, or `VideoFrame`. */
+export function extractDrawableSourceDims(
+  src: {
+    displayWidth?: number;
+    displayHeight?: number;
+    naturalWidth?: number;
+    naturalHeight?: number;
+    width?: number;
+    height?: number;
+  } | null | undefined,
+): { width: number; height: number } | null {
+  if (!src) return null;
+  if (typeof src.displayWidth === "number" && src.displayWidth > 0 && typeof src.displayHeight === "number" && src.displayHeight > 0) {
+    return { width: Math.round(src.displayWidth), height: Math.round(src.displayHeight) };
+  }
+  if (typeof src.naturalWidth === "number" && src.naturalWidth > 0 && typeof src.naturalHeight === "number" && src.naturalHeight > 0) {
+    return { width: Math.round(src.naturalWidth), height: Math.round(src.naturalHeight) };
+  }
+  if (typeof src.width === "number" && src.width > 0 && typeof src.height === "number" && src.height > 0) {
+    return { width: Math.round(src.width), height: Math.round(src.height) };
+  }
+  return null;
+}
+
+/**
+ * Reconciles frame metadata dimensions with the actual decoded bitmap/video dimensions.
+ * Keeps canonical `logicalWidth × logicalHeight` whenever its aspect ratio matches the decoded
+ * pixels (preserving PiP/Tab/Modal invariance), and immediately falls back to the decoded pixel
+ * dimensions if stale metadata disagrees on aspect ratio (e.g. during dynamic display switches).
+ */
+export function resolveRenderedContentDims(opts: {
+  frame?: {
+    width?: number;
+    height?: number;
+    logicalWidth?: number;
+    logicalHeight?: number;
+    displayScale?: number;
+  } | null;
+  decoded?: { width: number; height: number } | null;
+  fallback?: { width?: number; height?: number } | null;
+}): { width: number; height: number } {
+  const decoded = opts.decoded;
+  const hasDecoded = Boolean(
+    decoded &&
+      Number.isFinite(decoded.width) &&
+      Number.isFinite(decoded.height) &&
+      decoded.width > 0 &&
+      decoded.height > 0,
+  );
+  const logical = resolvePortalFrameLayoutDims(opts.frame, opts.fallback);
+  if (!hasDecoded) return logical;
+
+  const hasExplicitMeta = Boolean(
+    (opts.frame?.logicalWidth && opts.frame?.logicalHeight) || (opts.frame?.width && opts.frame?.height),
+  );
+  if (!hasExplicitMeta) {
+    return { width: Math.round(decoded!.width), height: Math.round(decoded!.height) };
+  }
+  const metaAspect = logical.width / Math.max(1, logical.height);
+  const decodedAspect = decoded!.width / Math.max(1, decoded!.height);
+  const relDiff = Math.abs(metaAspect - decodedAspect) / Math.max(metaAspect, decodedAspect);
+  if (relDiff > PORTAL_ASPECT_MISMATCH_TOLERANCE) {
+    return { width: Math.round(decoded!.width), height: Math.round(decoded!.height) };
+  }
+  return logical;
+}
+
+/**
+ * Resolves the exact rendered CSS content rect of the portal stage surface, preferring `<canvas>`'s
+ * live bounding rect or stripping CSS borders (`clientLeft`/`clientTop`) from `.portal-stage` so
+ * pointer coordinates match the exact painted canvas area without border-box offset drift.
+ */
+export function resolveStagePointerMetrics(
+  stageRect: {
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+    clientLeft?: number;
+    clientTop?: number;
+    clientWidth?: number;
+    clientHeight?: number;
+  },
+  canvasRect?: StageSurfaceRect | null,
+): StageSurfaceRect {
+  if (
+    canvasRect &&
+    Number.isFinite(canvasRect.left) &&
+    Number.isFinite(canvasRect.top) &&
+    Number.isFinite(canvasRect.width) &&
+    Number.isFinite(canvasRect.height) &&
+    canvasRect.width > 0 &&
+    canvasRect.height > 0
+  ) {
+    return {
+      left: safeFinite(canvasRect.left, 0),
+      top: safeFinite(canvasRect.top, 0),
+      width: safePositive(canvasRect.width, 1),
+      height: safePositive(canvasRect.height, 1),
+    };
+  }
+  const borderL = safeFinite(stageRect.clientLeft ?? 0, 0);
+  const borderT = safeFinite(stageRect.clientTop ?? 0, 0);
+  const rawW = safePositive(stageRect.width, 1);
+  const rawH = safePositive(stageRect.height, 1);
+  const innerW =
+    typeof stageRect.clientWidth === "number" && Number.isFinite(stageRect.clientWidth) && stageRect.clientWidth > 0
+      ? stageRect.clientWidth
+      : Math.max(1, rawW - borderL * 2);
+  const innerH =
+    typeof stageRect.clientHeight === "number" && Number.isFinite(stageRect.clientHeight) && stageRect.clientHeight > 0
+      ? stageRect.clientHeight
+      : Math.max(1, rawH - borderT * 2);
+  return {
+    left: safeFinite(stageRect.left + borderL, 0),
+    top: safeFinite(stageRect.top + borderT, 0),
+    width: safePositive(innerW, 1),
+    height: safePositive(innerH, 1),
+  };
+}
+
+/**
+ * Maps client pointer coordinates `(clientX, clientY)` against the exact rendered surface rect
+ * and `object-fit: contain` content rect (including letterbox offsets, zoom, and pan).
+ */
+export function mapStageClientPointToPortal(opts: {
+  clientX: number;
+  clientY: number;
+  surfaceRect: StageSurfaceRect;
+  contentWidth: number;
+  contentHeight: number;
+  zoom?: number;
+  panX?: number;
+  panY?: number;
+}): { nx: number; ny: number; guestX: number; guestY: number; inside: boolean; frameRect: ContainedFrameRect } {
+  const cw = safePositive(opts.contentWidth, 1);
+  const ch = safePositive(opts.contentHeight, 1);
+  const metrics: StageFrameMetrics = {
+    stageWidth: safePositive(opts.surfaceRect.width, 1),
+    stageHeight: safePositive(opts.surfaceRect.height, 1),
+    contentWidth: cw,
+    contentHeight: ch,
+    zoom: opts.zoom,
+    panX: opts.panX,
+    panY: opts.panY,
+  };
+  const frameRect = computePortalFrameRect(metrics);
+  const mapped = stagePointToGuestPoint(opts.clientX - opts.surfaceRect.left, opts.clientY - opts.surfaceRect.top, metrics);
+  return {
+    nx: normalizeZero(Math.min(1, Math.max(0, mapped.x / cw))),
+    ny: normalizeZero(Math.min(1, Math.max(0, mapped.y / ch))),
+    guestX: mapped.x,
+    guestY: mapped.y,
+    inside: mapped.inside,
+    frameRect,
+  };
+}
+
+/** Resolution-aware sub-pixel deadzone so 4K/ultrawide micro-movements are never discarded. */
+export function computePointerMoveDeadzone(contentWidth: number, contentHeight: number): number {
+  const maxDim = Math.max(640, safePositive(contentWidth, 1280), safePositive(contentHeight, 800));
+  return Math.min(PORTAL_POINTER_MOVE_MAX_DEADZONE, 0.35 / maxDim);
+}
+
+/**
+ * Integrates relative Pointer Lock hardware deltas `(movementX, movementY)` into normalized `[0, 1]`
+ * remote coordinates with gentle precision scaling and zero edge drift.
+ */
+export function stepRelativePointerLockCursor(
+  cur: { nx: number; ny: number },
+  movementX: number,
+  movementY: number,
+  frameWidth: number,
+  frameHeight: number,
+  sensitivity = 1,
+): { nx: number; ny: number } {
+  const dx = safeFinite(movementX, 0);
+  const dy = safeFinite(movementY, 0);
+  const fw = safePositive(frameWidth, 1);
+  const fh = safePositive(frameHeight, 1);
+  const sens = Math.max(0.25, Math.min(3, safePositive(sensitivity, 1)));
+  return {
+    nx: normalizeZero(Math.min(1, Math.max(0, safeFinite(cur.nx, 0.5) + (dx * sens) / fw))),
+    ny: normalizeZero(Math.min(1, Math.max(0, safeFinite(cur.ny, 0.5) + (dy * sens) / fh))),
+  };
+}
+
+/**
+ * Resolves the local CSS cursor for `.portal-stage`:
+ * - Keeps normal local cursor (`default`) over black letterbox gutters so the pointer never disappears.
+ * - Eliminates double-cursor desync inside active OS desktop streams (`isOsDesktopStream`) by hiding
+ *   the duplicate local arrow while the synced remote OS cursor (or virtual cursor) owns the stage.
+ * - Preserves live CDP CSS cursors (`pointer`/`text`/`grab`) for remote browser streams.
+ */
+export function resolvePortalStageCursorStyle(opts: {
+  controlMode: "view" | "pointer" | "trackpad";
+  zoom: number;
+  showRemoteCursor: boolean;
+  remoteCursorStyle?: string;
+  insideContent: boolean;
+  pointerLocked: boolean;
+  isOsDesktopStream: boolean;
+  hasLiveFrame: boolean;
+  hasExternalGhostPointer?: boolean;
+}): string {
+  if (opts.pointerLocked) return "none";
+  if (opts.controlMode === "view") return opts.zoom > 1 ? "grab" : "default";
+  if (opts.controlMode === "trackpad") return "grab";
+  if (opts.hasLiveFrame && !opts.insideContent) return "default";
+  if (!opts.showRemoteCursor) return "none";
+  if (opts.isOsDesktopStream && opts.hasLiveFrame && !opts.hasExternalGhostPointer) return "none";
+  return opts.remoteCursorStyle?.trim() || "default";
+}
+
+/**
+ * Deterministic cursor visibility policy for `PortalRemoteStage`:
+ * - Never shows an overlay cursor when there is no live frame or in `"view"` mode.
+ * - Never shows `.portal-remote-cursor` when an external `.aib-ghost-pointer` is active
+ *   (prevents overlapping double cursors).
+ * - In `"pointer"` mode with `showRemoteCursor === true`: ONLY paints the overlay cursor
+ *   when `agentCursorActive && !hovering` — NEVER paints a stuck idle fake cursor on
+ *   mouseleave when no agent cursor is active.
+ * - In `"pointer"` mode with `showRemoteCursor === false`: paints the local virtual
+ *   cursor only while `hovering === true`.
+ * - In `"trackpad"` mode with a live frame (and no external ghost pointer): always visible.
+ */
 export function shouldShowPortalOverlayCursor(input: PortalOverlayCursorInput): boolean {
   if (!input.hasLiveFrame) return false;
   if (input.controlMode === "view") return false;

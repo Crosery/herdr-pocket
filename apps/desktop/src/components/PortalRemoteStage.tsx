@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { Lock, RotateCcw, Unlock } from "lucide-react";
+import { Crosshair, Lock, RotateCcw, Unlock } from "lucide-react";
 import type { PortalFramePayload, PortalInputAction, PortalItem, PortalViewerLogEntry } from "@herdr-pocket/protocol";
 import { PORTAL_PULSE_INTERVAL_MS } from "@herdr-pocket/protocol";
 import { PortalFreezeWatch, PortalInputWatch, type FreezeBannerState } from "../lib/portalFreezeWatch";
@@ -33,12 +33,12 @@ import {
 } from "../lib/portalClient";
 import { getDirectLink } from "../lib/relay";
 import {
-  computePortalFrameRect,
-  resolvePortalFrameLayoutDims,
-  shouldShowPortalOverlayCursor,
-  stagePointToGuestPoint,
-  type ContainedFrameRect,
+  computePointerMoveDeadzone, computePortalFrameRect, extractDrawableSourceDims,
+  resolvePortalFrameLayoutDims, resolvePortalStageCursorStyle, resolveRenderedContentDims,
+  resolveStagePointerMetrics, shouldShowPortalOverlayCursor, stagePointToGuestPoint,
+  stepRelativePointerLockCursor, type ContainedFrameRect,
 } from "../lib/portalStageCoords";
+import { usePortalPointerLock } from "../lib/usePortalPointerLock";
 import { PocketButton } from "./PocketUI";
 
 export type RemoteControlMode = "pointer" | "trackpad" | "view";
@@ -108,6 +108,8 @@ export function PortalRemoteStage({
   onStagePointerHover,
   renderStageOverlay,
   targetFps,
+  pointerLockActive = false,
+  onPointerLockChange,
   placeholder,
 }: {
   item: PortalItem;
@@ -134,6 +136,9 @@ export function PortalRemoteStage({
   renderStageOverlay?: (rect: ContainedFrameRect) => React.ReactNode;
   /** Optional target stream FPS (e.g. 15 for PiP) so frame cadence telemetry does not flag intentional low-FPS streams. */
   targetFps?: number;
+  /** Optional relative Pointer Lock mode for drift-free remote desktop cursor control. */
+  pointerLockActive?: boolean;
+  onPointerLockChange?: (locked: boolean) => void;
   placeholder: React.ReactNode;
 }) {
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -195,6 +200,8 @@ export function PortalRemoteStage({
   const cursorPosRef = useRef<{ nx: number; ny: number }>({ nx: 0.5, ny: 0.5 });
   const [hovering, setHovering] = useState(false);
   const hoveringRef = useRef(false);
+  const [insideContent, setInsideContent] = useState(true);
+  const insideContentRef = useRef(true);
   const leaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [dragLocked, setDragLocked] = useState(false);
   const [ripple, setRipple] = useState<{ id: number; nx: number; ny: number; right: boolean } | null>(null);
@@ -476,20 +483,9 @@ export function PortalRemoteStage({
               if (!canvas) return;
               // Always read live refs (never stale initial-mount closure values!) for zoom, pan, dims & theme bg.
               const curIncoming = latestVideoIncomingRef.current;
-              const layoutW =
-                curIncoming?.logicalWidth && curIncoming.logicalWidth > 0
-                  ? Math.round(curIncoming.logicalWidth)
-                  : meta.width || curIncoming?.width || imgDimsRef.current.w;
-              const layoutH =
-                curIncoming?.logicalHeight && curIncoming.logicalHeight > 0
-                  ? Math.round(curIncoming.logicalHeight)
-                  : meta.height || curIncoming?.height || imgDimsRef.current.h;
-              if (
-                layoutW > 0 &&
-                layoutH > 0 &&
-                (liveDimsRef.current.w !== layoutW || liveDimsRef.current.h !== layoutH)
-              ) {
-                liveDimsRef.current = { w: layoutW, h: layoutH };
+              const resolvedDims = resolveRenderedContentDims({ frame: curIncoming, decoded: { width: meta.width, height: meta.height }, fallback: { width: imgDimsRef.current.w, height: imgDimsRef.current.h } });
+              if (resolvedDims.width > 0 && resolvedDims.height > 0 && (liveDimsRef.current.w !== resolvedDims.width || liveDimsRef.current.h !== resolvedDims.height)) {
+                liveDimsRef.current = { w: resolvedDims.width, h: resolvedDims.height };
                 setLiveDims(liveDimsRef.current);
               }
               if (blankStartedAtRef.current !== null) {
@@ -515,8 +511,8 @@ export function PortalRemoteStage({
               const frameRect = computePortalFrameRect({
                 stageWidth: w,
                 stageHeight: h,
-                contentWidth: liveDimsRef.current.w || layoutW || imgDimsRef.current.w,
-                contentHeight: liveDimsRef.current.h || layoutH || imgDimsRef.current.h,
+                contentWidth: liveDimsRef.current.w || resolvedDims.width || imgDimsRef.current.w,
+                contentHeight: liveDimsRef.current.h || resolvedDims.height || imgDimsRef.current.h,
                 zoom: liveZoom,
                 panX: livePan.x,
                 panY: livePan.y,
@@ -573,15 +569,6 @@ export function PortalRemoteStage({
       const startDecode = (targetFrame: PortalFramePayload) => {
         const targetHasBinary = Boolean(targetFrame.rawBytes && targetFrame.rawBytes.byteLength > 0);
         const targetMime = targetFrame.mime || "image/jpeg";
-        const hasLogical =
-          typeof targetFrame.logicalWidth === "number" &&
-          Number.isFinite(targetFrame.logicalWidth) &&
-          targetFrame.logicalWidth > 0 &&
-          typeof targetFrame.logicalHeight === "number" &&
-          Number.isFinite(targetFrame.logicalHeight) &&
-          targetFrame.logicalHeight > 0;
-        const targetLayoutW = hasLogical ? Math.round(targetFrame.logicalWidth!) : targetFrame.width;
-        const targetLayoutH = hasLogical ? Math.round(targetFrame.logicalHeight!) : targetFrame.height;
         const seqToken = ++decodeSeqRef.current;
         decodingInFlightRef.current = true;
 
@@ -603,12 +590,9 @@ export function PortalRemoteStage({
             if ("close" in next && typeof next.close === "function") next.close();
             return;
           }
-          if (
-            targetLayoutW > 0 &&
-            targetLayoutH > 0 &&
-            (liveDimsRef.current.w !== targetLayoutW || liveDimsRef.current.h !== targetLayoutH)
-          ) {
-            liveDimsRef.current = { w: targetLayoutW, h: targetLayoutH };
+          const resolvedDims = resolveRenderedContentDims({ frame: targetFrame, decoded: extractDrawableSourceDims(next), fallback: { width: imgDimsRef.current.w, height: imgDimsRef.current.h } });
+          if (resolvedDims.width > 0 && resolvedDims.height > 0 && (liveDimsRef.current.w !== resolvedDims.width || liveDimsRef.current.h !== resolvedDims.height)) {
+            liveDimsRef.current = { w: resolvedDims.width, h: resolvedDims.height };
             setLiveDims(liveDimsRef.current);
           }
           const prev = latestSourceRef.current;
@@ -865,6 +849,19 @@ export function PortalRemoteStage({
     if (frame) decodeIncomingFrame(frame);
   }, [decodeIncomingFrame, frame]);
 
+  const { pointerLocked, pointerLockedRef } = usePortalPointerLock({
+    stageRef,
+    active: pointerLockActive,
+    canLock: controlMode === "pointer" && item.canInteract,
+    onLockChange: onPointerLockChange,
+    onUnlock: () => {
+      if (dragBtnRef.current) {
+        dispatchTrackedInput({ type: "pointer", action: "up", nx: cursorPosRef.current.nx, ny: cursorPosRef.current.ny, button: dragBtnRef.current });
+        dragBtnRef.current = null;
+      }
+    },
+  });
+
   useEffect(() => {
     return () => {
       if (leaveTimerRef.current !== null) clearTimeout(leaveTimerRef.current);
@@ -874,12 +871,9 @@ export function PortalRemoteStage({
       decodingInFlightRef.current = false;
       pendingDecodeFrameRef.current = null;
       liveFrameRef.current = undefined;
-      videoDecoderRef.current?.dispose();
-      videoDecoderRef.current = null;
-      rendererRef.current?.dispose();
-      rendererRef.current = null;
-      const prev = latestSourceRef.current;
-      latestSourceRef.current = null;
+      videoDecoderRef.current?.dispose(); videoDecoderRef.current = null;
+      rendererRef.current?.dispose(); rendererRef.current = null;
+      const prev = latestSourceRef.current; latestSourceRef.current = null;
       if (prev && "close" in prev && typeof prev.close === "function") prev.close();
     };
   }, [stageWheel]);
@@ -914,7 +908,8 @@ export function PortalRemoteStage({
         return;
       }
       const prev = lastMoveCoordRef.current;
-      if (prev && Math.hypot(pend.nx - prev.nx, pend.ny - prev.ny) < 0.0012 && pend.action === "move") {
+      const deadzone = computePointerMoveDeadzone(liveDimsRef.current.w || imgDimsRef.current.w, liveDimsRef.current.h || imgDimsRef.current.h);
+      if (prev && Math.hypot(pend.nx - prev.nx, pend.ny - prev.ny) < deadzone && pend.action === "move") {
         pendingMoveRef.current = null;
         return;
       }
@@ -961,10 +956,14 @@ export function PortalRemoteStage({
     const contentW = liveDimsRef.current.w || imgW;
     const contentH = liveDimsRef.current.h || imgH;
     if (!el) return { nx: 0.5, ny: 0.5, guestX: contentW / 2, guestY: contentH / 2, inside: true };
-    const r = el.getBoundingClientRect();
-    const mapped = stagePointToGuestPoint(clientX - r.left, clientY - r.top, {
-      stageWidth: r.width,
-      stageHeight: r.height,
+    const sr = el.getBoundingClientRect();
+    const surface = resolveStagePointerMetrics(
+      { left: sr.left, top: sr.top, width: sr.width, height: sr.height, clientLeft: el.clientLeft, clientTop: el.clientTop, clientWidth: el.clientWidth, clientHeight: el.clientHeight },
+      canvasRef.current?.getBoundingClientRect(),
+    );
+    const mapped = stagePointToGuestPoint(clientX - surface.left, clientY - surface.top, {
+      stageWidth: surface.width,
+      stageHeight: surface.height,
       contentWidth: contentW,
       contentHeight: contentH,
       zoom,
@@ -999,22 +998,23 @@ export function PortalRemoteStage({
     hasLiveFrame,
     controlMode,
     showRemoteCursor,
-    hovering,
+    hovering: hovering || pointerLocked,
     agentCursorActive: resolvedAgentCursorActive,
     hasExternalGhostPointer,
   });
 
   const resolvedRemoteCursor = remoteCursorStyle?.trim() || "default";
-  const stageCursorStyle =
-    controlMode === "view"
-      ? zoom > 1
-        ? "grab"
-        : "default"
-      : controlMode === "trackpad"
-        ? "grab"
-        : showRemoteCursor
-          ? resolvedRemoteCursor
-          : "none";
+  const stageCursorStyle = resolvePortalStageCursorStyle({
+    controlMode,
+    zoom,
+    showRemoteCursor,
+    remoteCursorStyle: resolvedRemoteCursor,
+    insideContent,
+    pointerLocked,
+    isOsDesktopStream: item.kind === "window",
+    hasLiveFrame,
+    hasExternalGhostPointer,
+  });
 
   // Report stage geometry and cursor ownership telemetry (deduplicated so high-FPS frames never spam logs).
   useEffect(() => {
@@ -1152,23 +1152,21 @@ export function PortalRemoteStage({
 
         // Direct pointer mode
         if (!item.canInteract) return;
-        e.preventDefault();
-        e.currentTarget.setPointerCapture?.(e.pointerId);
         const btn: "left" | "right" | "middle" = e.button === 2 ? "right" : e.button === 1 ? "middle" : "left";
-        const { nx, ny } = clientToNormalized(e.clientX, e.clientY);
+        const pt = pointerLockedRef.current
+          ? { nx: cursorPosRef.current.nx, ny: cursorPosRef.current.ny, inside: true }
+          : clientToNormalized(e.clientX, e.clientY);
+        if (!pt.inside) return;
+        e.preventDefault();
+        if (!pointerLockedRef.current) e.currentTarget.setPointerCapture?.(e.pointerId);
+        const { nx, ny } = pt;
+        cursorPosRef.current = { nx, ny };
         setCursorNxNy({ nx, ny });
         dragBtnRef.current = btn;
         pendingMoveRef.current = null;
         const mods = mergeMods(e);
         triggerRipple(nx, ny, btn === "right");
-        void dispatchTrackedInput({
-          type: "pointer",
-          action: "down",
-          nx,
-          ny,
-          button: btn,
-          ...(mods.length ? { modifiers: mods } : {}),
-        });
+        void dispatchTrackedInput({ type: "pointer", action: "down", nx, ny, button: btn, ...(mods.length ? { modifiers: mods } : {}) });
       }}
       onPointerMove={(e) => {
         if (controlMode === "view") {
@@ -1202,7 +1200,7 @@ export function PortalRemoteStage({
               const sdy = midY - tf.prevMidY;
               if (Math.hypot(sdx, sdy) > 1.5) {
                 tf.moved = true;
-                queueWheelInput(cursorNxNy.nx, cursorNxNy.ny, -sdx * 2, -sdy * 2, []);
+                queueWheelInput(cursorPosRef.current.nx, cursorPosRef.current.ny, -sdx * 2, -sdy * 2, []);
               }
             }
             tf.prevMidX = midX;
@@ -1215,11 +1213,12 @@ export function PortalRemoteStage({
             if (gap < 320 || dragLocked) {
               tpDragActiveRef.current = true;
               if (!dragLocked) {
-                dispatchTrackedInput({ type: "pointer", action: "down", nx: cursorNxNy.nx, ny: cursorNxNy.ny, button: "left" });
+                dispatchTrackedInput({ type: "pointer", action: "down", nx: cursorPosRef.current.nx, ny: cursorPosRef.current.ny, button: "left" });
               }
             }
           }
-          const next = stepTrackpadCursor(cursorNxNy, dx, dy, stageFrameRect.width, stageFrameRect.height);
+          const next = stepTrackpadCursor(cursorPosRef.current, dx, dy, stageFrameRect.width, stageFrameRect.height);
+          cursorPosRef.current = next;
           setCursorNxNy(next);
           const mods = mergeMods(e);
           queuePointerMove(next.nx, next.ny, dragLocked || tpDragActiveRef.current ? "drag" : "move", "left", mods);
@@ -1227,19 +1226,27 @@ export function PortalRemoteStage({
         }
 
         if (!item.canInteract) return;
+        if (pointerLockedRef.current) {
+          const next = stepRelativePointerLockCursor(cursorPosRef.current, e.movementX, e.movementY, stageFrameRect.width, stageFrameRect.height);
+          cursorPosRef.current = next;
+          if (showOverlayCursor) setCursorNxNy(next);
+          if (!insideContentRef.current) { insideContentRef.current = true; setInsideContent(true); }
+          const mods = mergeMods(e);
+          queuePointerMove(next.nx, next.ny, dragBtnRef.current ? "drag" : "move", dragBtnRef.current ?? "left", mods);
+          return;
+        }
         const pt = clientToNormalized(e.clientX, e.clientY);
+        if (insideContentRef.current !== pt.inside) {
+          insideContentRef.current = pt.inside;
+          setInsideContent(pt.inside);
+        }
+        onStagePointerHover?.({ guestX: pt.guestX, guestY: pt.guestY, inside: pt.inside });
+        if (!pt.inside && !dragBtnRef.current) return;
         const { nx, ny } = pt;
         cursorPosRef.current = { nx, ny };
         if (showOverlayCursor) setCursorNxNy({ nx, ny });
-        onStagePointerHover?.({ guestX: pt.guestX, guestY: pt.guestY, inside: pt.inside });
         const mods = mergeMods(e);
-        queuePointerMove(
-          nx,
-          ny,
-          dragBtnRef.current ? "drag" : "move",
-          dragBtnRef.current ?? "left",
-          mods,
-        );
+        queuePointerMove(nx, ny, dragBtnRef.current ? "drag" : "move", dragBtnRef.current ?? "left", mods);
       }}
       onPointerUp={(e) => {
         if (controlMode === "view") {
@@ -1249,18 +1256,19 @@ export function PortalRemoteStage({
         if (controlMode === "trackpad") {
           const tracked = pointersRef.current.get(e.pointerId);
           pointersRef.current.delete(e.pointerId);
+          const cur = cursorPosRef.current;
           if (twoFingerRef.current) {
             const hadMoved = twoFingerRef.current.moved;
             if (pointersRef.current.size < 2) twoFingerRef.current = null;
             if (!hadMoved && tracked && Date.now() - tracked.downAt < 260) {
-              triggerRipple(cursorNxNy.nx, cursorNxNy.ny, true);
-              dispatchTrackedInput({ type: "pointer", action: "click", nx: cursorNxNy.nx, ny: cursorNxNy.ny, button: "right" });
+              triggerRipple(cur.nx, cur.ny, true);
+              dispatchTrackedInput({ type: "pointer", action: "click", nx: cur.nx, ny: cur.ny, button: "right" });
             }
             return;
           }
           if (tpDragActiveRef.current && !dragLocked) {
             tpDragActiveRef.current = false;
-            dispatchTrackedInput({ type: "pointer", action: "up", nx: cursorNxNy.nx, ny: cursorNxNy.ny, button: "left" });
+            dispatchTrackedInput({ type: "pointer", action: "up", nx: cur.nx, ny: cur.ny, button: "left" });
             return;
           }
           if (tracked) {
@@ -1269,22 +1277,15 @@ export function PortalRemoteStage({
             if (moved <= 6 && dur < 280) {
               if (dragLocked) {
                 setDragLocked(false);
-                dispatchTrackedInput({ type: "pointer", action: "up", nx: cursorNxNy.nx, ny: cursorNxNy.ny, button: "left" });
+                dispatchTrackedInput({ type: "pointer", action: "up", nx: cur.nx, ny: cur.ny, button: "left" });
                 return;
               }
               const now = Date.now();
               const isDbl = now - tapHistoryRef.current.at < 280;
-              tapHistoryRef.current = { at: now, nx: cursorNxNy.nx, ny: cursorNxNy.ny };
+              tapHistoryRef.current = { at: now, nx: cur.nx, ny: cur.ny };
               const mods = mergeMods(e);
-              triggerRipple(cursorNxNy.nx, cursorNxNy.ny, false);
-              dispatchTrackedInput({
-                type: "pointer",
-                action: isDbl ? "dblclick" : "click",
-                nx: cursorNxNy.nx,
-                ny: cursorNxNy.ny,
-                button: "left",
-                ...(mods.length ? { modifiers: mods } : {}),
-              });
+              triggerRipple(cur.nx, cur.ny, false);
+              dispatchTrackedInput({ type: "pointer", action: isDbl ? "dblclick" : "click", nx: cur.nx, ny: cur.ny, button: "left", ...(mods.length ? { modifiers: mods } : {}) });
               if (latchedMods.length) onConsumeLatchedMods();
             }
           }
@@ -1295,23 +1296,18 @@ export function PortalRemoteStage({
         if (!btn) return;
         dragBtnRef.current = null;
         pendingMoveRef.current = null;
-        const { nx, ny } = clientToNormalized(e.clientX, e.clientY);
+        const { nx, ny } = pointerLockedRef.current ? cursorPosRef.current : clientToNormalized(e.clientX, e.clientY);
+        cursorPosRef.current = { nx, ny };
         const mods = mergeMods(e);
-        void dispatchTrackedInput({
-          type: "pointer",
-          action: "up",
-          nx,
-          ny,
-          button: btn,
-          ...(mods.length ? { modifiers: mods } : {}),
-        });
+        void dispatchTrackedInput({ type: "pointer", action: "up", nx, ny, button: btn, ...(mods.length ? { modifiers: mods } : {}) });
         if (latchedMods.length) onConsumeLatchedMods();
       }}
       onContextMenu={(e) => {
         e.preventDefault();
         if (controlMode === "trackpad") {
-          triggerRipple(cursorNxNy.nx, cursorNxNy.ny, true);
-          dispatchTrackedInput({ type: "pointer", action: "click", nx: cursorNxNy.nx, ny: cursorNxNy.ny, button: "right" });
+          const cur = cursorPosRef.current;
+          triggerRipple(cur.nx, cur.ny, true);
+          dispatchTrackedInput({ type: "pointer", action: "click", nx: cur.nx, ny: cur.ny, button: "right" });
         }
       }}
       onWheel={(e) => {
@@ -1323,11 +1319,9 @@ export function PortalRemoteStage({
           return;
         }
         if (controlMode === "view" || !item.canInteract) return;
+        const pt = controlMode === "trackpad" || pointerLockedRef.current ? { ...cursorPosRef.current, inside: true } : clientToNormalized(e.clientX, e.clientY);
+        if (!pt.inside) return;
         e.preventDefault();
-        const pt =
-          controlMode === "trackpad"
-            ? cursorNxNy
-            : clientToNormalized(e.clientX, e.clientY);
         const mods = mergeMods(e);
         const style = e.deltaMode === 1 ? getComputedStyle(e.currentTarget) : undefined;
         const line = style ? parseFloat(style.lineHeight) || parseFloat(style.fontSize) : 1;
@@ -1394,6 +1388,12 @@ export function PortalRemoteStage({
           <PocketButton size="sm" variant="soft" onClick={() => { setCanvasEpoch((e) => e + 1); setFreezeBanner(null); onSendInput({ type: "config", keyframe: true }); }}>
             <RotateCcw size={12} /><span>重连画面</span>
           </PocketButton>
+        </div>
+      ) : null}
+
+      {pointerLocked ? (
+        <div className="portal-cap-pill accent" data-testid="portal-pointer-lock-pill" style={{ position: "absolute", top: 10, left: "50%", transform: "translateX(-50%)", zIndex: 10, pointerEvents: "none", display: "inline-flex", alignItems: "center", gap: 5 }}>
+          <Crosshair size={12} /><span>精准锁定 · 按 Esc 退出</span>
         </div>
       ) : null}
 
