@@ -55,7 +55,7 @@ const THEMES: { value: ThemeMode; label: string }[] = [
 ];
 export default function SettingsScreen() {
   const mobileUiV3 = useSettings((x) => x.mobileUiV3);
-  if (mobileUiV3) return <ExperimentalSettingsScreen />;
+  if (mobileUiV3) return <ExperimentalSettingsScreen onBack={() => router.canGoBack() ? router.back() : router.navigate("/(tabs)")} />;
   return <ClassicSettingsScreen />;
 }
 
@@ -461,7 +461,7 @@ function MobileUiV3Row() {
     <Row
       icon="auto-fix"
       title="实验性新版界面（v3）"
-      sub={mobileUiV3 ? "已启用聚焦布局、悬浮胶囊底栏与小羊脉搏，关闭即刻切回经典界面" : "体验新版简洁布局、悬浮胶囊底栏和助理状态提示，随时可切回"}
+      sub={mobileUiV3 ? "已启用简洁设置与可排序底栏，关闭即刻切回经典界面" : "体验可排序底栏与简洁设置，随时可切回"}
       right={<Toggle label="实验性新版界面（v3）" value={mobileUiV3} onChange={(v) => set({ mobileUiV3: v })} />}
     />
   );

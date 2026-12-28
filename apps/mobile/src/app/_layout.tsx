@@ -1,4 +1,5 @@
 import "../lib/cryptoPolyfill";
+import { BrowserLinkBoundary } from "../components/BrowserLinkBoundary";
 import { memo, useEffect, useMemo, type ComponentProps } from "react";
 import { Platform, View } from "react-native";
 import * as Linking from "expo-linking";
@@ -180,6 +181,7 @@ function Navigator() {
         <Stack.Screen name="join" options={{ title: "让它加入", animation: "fade" }} />
         <Stack.Screen name="pair-new" options={{ title: "邀请设备", animation: "slide_from_bottom" }} />
         <Stack.Screen name="agent/[key]" options={{ title: "" }} />
+        <Stack.Screen name="calendar" options={{ title: "日历", headerTitleAlign: "center" }} />
         <Stack.Screen name="display-settings" options={{ title: "显示与排版" }} />
         <Stack.Screen name="assistant" options={{ headerShown: false, animation: "none" }} />
         <Stack.Screen name="tea/invite/[token]" options={{ headerShown: false, animation: "none" }} />
@@ -248,7 +250,7 @@ export default function RootLayout() {
   return (
     <QueryClientProvider client={queryClient}>
       <ThemeRoot>
-        <Navigator />
+        <BrowserLinkBoundary><Navigator /></BrowserLinkBoundary>
       </ThemeRoot>
     </QueryClientProvider>
   );

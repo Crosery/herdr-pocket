@@ -1,5 +1,5 @@
 /**
- * The voice call: a full screen with the living orb, what is being said, and
+ * The voice call: a full screen with the companion, what is being said, and
  * three buttons; plus the small bar that stands in for it while the person looks
  * at the chat during a call.
  */
@@ -17,7 +17,8 @@ import { useAssistant } from "../lib/assistant";
 import { findAgent } from "../lib/store";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
-import { CallFace, LevelBars, VoiceOrb } from "./VoiceOrb";
+import type { MobileBottomBoundaryResult } from "../lib/mobileBottomBoundary";
+import { CallFace, LevelBars } from "./VoiceOrb";
 import { NoticeIcon, noticeLook } from "./notice";
 import { CuteIcon, type CuteIconName } from "./icons";
 import { IconTile } from "./ui";
@@ -86,7 +87,11 @@ function useCallNotice(): Notice | null {
   return latest && hidden !== latest.id ? latest : null;
 }
 
-export function CallScreen({ name, onMinimize }: { name: string; onMinimize: () => void }) {
+export function CallScreen({ name, onMinimize, boundary }: {
+  name: string;
+  onMinimize: () => void;
+  boundary: MobileBottomBoundaryResult;
+}) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const { width, height } = useWindowDimensions();
@@ -106,14 +111,18 @@ export function CallScreen({ name, onMinimize }: { name: string; onMinimize: () 
     return () => sub.remove();
   }, [onMinimize]);
 
-  const orb = Math.round(Math.min(width * (captions ? 0.68 : 0.82), height * (captions ? 0.34 : 0.44), 340));
+  // The overlay dock's bottom offset already includes the safe area. The classic
+  // navigator lays out its own dock, so keep the original spacing there.
+  const overlay = boundary.usableBottomY < boundary.visibleBottomY;
+  const pad = overlay ? boundary.composerBottomMargin : space.lg;
+  const portrait = Math.round(Math.min(width * (captions ? 0.42 : 0.54), (height - pad) * (captions ? 0.23 : 0.32), 240));
   const accent = phase === "muted" || phase === "connecting" ? p.muted : p.accentText;
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
   const controlsGap = computeCallControlsGap(Math.max(0, width - Math.max(0, padLeft + padRight - space.lg * 2)));
 
   return (
-    <LinearGradient colors={[p.pageTop, p.pageBottom]} style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, paddingTop: insets.top + space.md, paddingBottom: space.lg }}>
+    <LinearGradient colors={[p.pageTop, p.pageBottom]} style={{ position: "absolute", left: 0, right: 0, top: 0, bottom: 0, paddingTop: insets.top + space.md, paddingBottom: pad }}>
       <View style={{ flexDirection: "row", alignItems: "center", paddingLeft: padLeft, paddingRight: padRight }}>
         <RoundButton icon="chevronDown" label="收起通话，回到聊天" onPress={onMinimize} />
         <View style={{ flex: 1, minWidth: 0, alignItems: "center", paddingHorizontal: space.xs }}>
@@ -129,7 +138,7 @@ export function CallScreen({ name, onMinimize }: { name: string; onMinimize: () 
       </View>
 
       <Animated.View layout={LinearTransition.duration(260)} style={{ alignItems: "center", paddingTop: captions ? space.md : space.xxxl }}>
-        <VoiceOrb phase={phase} size={orb} />
+        <CallFace phase={phase} size={portrait} />
         <View style={{ flexDirection: "row", alignItems: "center", gap: space.md, marginTop: space.xs, minHeight: 30 }}>
           <Text accessibilityLiveRegion="polite" style={{ fontFamily: fonts.cute, fontSize: 21, lineHeight: 30, color: accent }}>
             {phaseText(phase, name, !!task)}
@@ -158,7 +167,7 @@ export function CallScreen({ name, onMinimize }: { name: string; onMinimize: () 
         ) : null}
       </View>
 
-      <View style={{ flexDirection: "row", justifyContent: "center", alignItems: "flex-start", gap: controlsGap, paddingLeft: padLeft, paddingRight: padRight, paddingBottom: Math.max(insets.bottom, space.sm) }}>
+      <View style={{ flexDirection: "row", justifyContent: "center", alignItems: "flex-start", gap: controlsGap, paddingLeft: padLeft, paddingRight: padRight, paddingBottom: overlay ? 0 : Math.max(insets.bottom, space.sm) }}>
         <CallButton icon={muted ? "micOff" : "mic"} label={muted ? "取消静音" : "静音"} onPress={toggleMute} active={muted} />
         <CallButton icon="hangup" label="挂断" onPress={hangup} big />
         <CallButton icon="keyboard" label="打字" onPress={onMinimize} />
@@ -169,7 +178,7 @@ export function CallScreen({ name, onMinimize }: { name: string; onMinimize: () 
 
 /**
  * What is being said. Its own component: a caption grows several times a second
- * while the voice speaks, and only this list needs to follow it, not the orb.
+ * while the voice speaks, and only this list needs to follow it, not the portrait.
  */
 function CallCaptions({ connecting, padLeft, padRight }: { connecting: boolean; padLeft: number; padRight: number }) {
   const p = usePalette();
@@ -340,7 +349,7 @@ export function CallBar({ name, onExpand }: { name: string; onExpand: () => void
         paddingVertical: 6,
       }}
     >
-      <View style={{ width: 42, height: 42, borderRadius: 21, overflow: "hidden", borderWidth: 2, borderColor: p.surface }}>
+      <View style={{ width: 42, height: 42, borderRadius: 21, overflow: "hidden", alignItems: "center", justifyContent: "center" }}>
         <CallFace phase={phase} size={38} />
       </View>
       <View style={{ flex: 1, minWidth: 0 }}>

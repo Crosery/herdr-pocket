@@ -1,20 +1,16 @@
-import { memo, useEffect, useMemo } from "react";
-import { Redirect, Tabs, useRouter } from "expo-router";
+import { memo, useMemo } from "react";
+import { Redirect, Tabs } from "expo-router";
 import { BottomTabBar, type BottomTabBarButtonProps, type BottomTabBarProps } from "expo-router/js-tabs";
 import { Platform, Pressable, StyleSheet, Text, View } from "react-native";
-import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { CuteIcon, type CuteIconName } from "../../components/icons";
 import { ExperimentalTabBar } from "../../components/experimental/ExperimentalTabBar";
 import { useSettings, useLive } from "../../lib/store";
 import {
-  clearMobilePendingRemoteFocus,
   recordMobileFocusPosition,
   useSyncedUiState,
 } from "../../lib/uiStateSync";
 import { useAssistant } from "../../lib/assistant";
-import { computeV3TabBarMetrics } from "../../lib/layoutMetrics";
 import { useKeyboardState } from "../../lib/useKeyboardState";
-import { openAgentGuarded } from "../../lib/mobileNavGuard";
 import { UpdatePrompt } from "../../components/UpdatePrompt";
 import { MobileWalkthroughOverlay } from "../../components/MobileWalkthroughOverlay";
 import { MobileAssistantOnboardingModal } from "../../components/MobileAssistantOnboardingModal";
@@ -112,35 +108,12 @@ function TabButton({ ref: _ref, href: _href, android_ripple: _ripple, pressColor
   );
 }
 
-/**
- * Translucent floating 3-tab pill host for the experimental Mobile UI (`会话 | 助理 | 设置`).
- * Keeps only a subtle non-interactive safe-area cushion at `bottom: 0` (no opaque box around the pill).
- */
+/** The navigator still overlays the bar. Only the background extends under the home indicator. */
 function V3TabBarWithBackdrop(props: BottomTabBarProps) {
-  const p = usePalette();
-  const insets = useSafeAreaInsets();
   const { keyboardOpen } = useKeyboardState();
-  // Hide floating pill on BOTH iOS and Android whenever keyboard is open (single-coordinate boundary).
-  if (keyboardOpen) return null;
-  const v3Bar = computeV3TabBarMetrics(insets.bottom);
   return (
-    <View
-      pointerEvents="box-none"
-      style={{ position: "absolute", left: 0, right: 0, bottom: 0 }}
-    >
-      <View
-        pointerEvents="none"
-        style={{
-          position: "absolute",
-          left: 0,
-          right: 0,
-          bottom: 0,
-          height: insets.bottom > 0 ? Math.round(insets.bottom * 0.5) : 0,
-          backgroundColor: p.page,
-          opacity: 0.72,
-        }}
-      />
-      <ExperimentalTabBar {...props} bottomOffset={v3Bar.bottomOffset} barHeight={v3Bar.barHeight} />
+    <View pointerEvents="box-none" style={{ position: "absolute", left: 0, right: 0, bottom: 0, display: keyboardOpen ? "none" : "flex" }}>
+      <ExperimentalTabBar {...props} getHandoffKey={getHandoffKey} />
     </View>
   );
 }
@@ -173,7 +146,8 @@ function hasAgentKey(
     const list = agentsByHost[hostId];
     if (!list) continue;
     for (let i = 0; i < list.length; i++) {
-      if (list[i]!.key === targetKey) return true;
+      const agent = list[i]!;
+      if (agent.key === targetKey && !agent.isShell && !agent.dormant && !agent.exitedToShell) return true;
     }
   }
   return false;
@@ -254,60 +228,25 @@ const SETTINGS_TAB_OPTIONS = {
   ),
 };
 
+/** Resolve on drawer open; on press validate the frozen target, never a newer broadcast. */
+function getHandoffKey(snapshot?: string): string | null {
+  const focus = snapshot ? null : useSyncedUiState.getState().pendingRemoteFocus;
+  const key = snapshot ?? (focus?.workbenchMode === "work" && focus.selectedAgentKey);
+  return key && hasAgentKey(useLive.getState().agents, key) ? key : null;
+}
+
 export default function TabsLayout() {
-  const router = useRouter();
   const p = usePalette();
-  const insets = useSafeAreaInsets();
   const server = useSettings((s) => s.server);
   const mobileUiV3 = useSettings((s) => s.mobileUiV3);
-  const hasSnapshot = useLive((s) => s.hasSnapshot);
-  const pendingRemoteFocus = useSyncedUiState((s) => s.pendingRemoteFocus);
-
-  useEffect(() => {
-    if (!server || !hasSnapshot || !pendingRemoteFocus) return;
-    if (pendingRemoteFocus.workbenchMode === "assistant") {
-      router.navigate("/(tabs)");
-    } else if (pendingRemoteFocus.selectedAgentKey) {
-      const exists = hasAgentKey(useLive.getState().agents, pendingRemoteFocus.selectedAgentKey);
-      if (exists) {
-        openAgentGuarded(router, { key: pendingRemoteFocus.selectedAgentKey });
-      } else {
-        router.navigate("/(tabs)/agents");
-      }
-    } else if (pendingRemoteFocus.workbenchMode === "work") {
-      router.navigate("/(tabs)/agents");
-    }
-    clearMobilePendingRemoteFocus();
-  }, [hasSnapshot, pendingRemoteFocus, router, server]);
-
-  const v3Bar = computeV3TabBarMetrics(insets.bottom);
   const tabBarStyle = useMemo(
-    () =>
-      mobileUiV3
-        ? {
-            height: v3Bar.barHeight,
-            paddingBottom: 6,
-            paddingTop: 5,
-            paddingHorizontal: 0,
-            borderRadius: 30,
-            borderTopWidth: 1,
-            borderWidth: 1,
-            borderColor: p.divider,
-            borderTopColor: p.divider,
-            backgroundColor: p.surface,
-            shadowColor: p.shadow,
-            shadowOpacity: p.dark ? 0.35 : 0.12,
-            shadowRadius: 14,
-            shadowOffset: { width: 0, height: 6 },
-            elevation: 6,
-          }
-        : {
-            borderTopWidth: StyleSheet.hairlineWidth,
-            borderTopColor: p.divider,
-            backgroundColor: p.surface,
-            elevation: 0,
-          },
-    [mobileUiV3, p.dark, p.divider, p.shadow, p.surface, v3Bar.barHeight],
+    () => ({
+      borderTopWidth: StyleSheet.hairlineWidth,
+      borderTopColor: p.divider,
+      backgroundColor: p.surface,
+      elevation: 0,
+    }),
+    [p.divider, p.surface],
   );
 
   const screenOptions = useMemo(
@@ -326,6 +265,7 @@ export default function TabsLayout() {
   const navigator = useMemo(
     () => (
       <Tabs
+        backBehavior={mobileUiV3 ? "history" : "firstRoute"}
         tabBar={mobileUiV3 ? (props) => <V3TabBarWithBackdrop {...props} /> : (props) => <ClassicKeyboardAwareTabBar {...props} />}
         screenOptions={screenOptions}
       >

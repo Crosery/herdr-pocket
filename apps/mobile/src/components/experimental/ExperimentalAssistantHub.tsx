@@ -16,7 +16,7 @@ import type { Agent, Device } from "@herdr-pocket/protocol";
 import { decideAction, useAssistant } from "../../lib/assistant";
 import { agentSpace, agentTitle, relTime } from "../../lib/format";
 import { horizontalPad } from "../../lib/layoutMetrics";
-import { solveMobileBottomBoundary } from "../../lib/mobileBottomBoundary";
+import { callUnderlayProps, solveMobileBottomBoundary } from "../../lib/mobileBottomBoundary";
 import {
   countProjectBotNeedsYou,
   parseExperimentalAssistantActionSig,
@@ -24,6 +24,8 @@ import {
   selectExperimentalAssistantActionSig,
   selectExperimentalAssistantLiveSummarySig,
 } from "../../lib/experimentalRenderSelectors";
+import { reviewSchedule } from "./useSessionInbox";
+import { pendingSchedule, sessionPreview } from "../../lib/sessionAttention";
 import { openAgentGuarded } from "../../lib/mobileNavGuard";
 import { ExperimentalActiveRoomView } from "./ExperimentalActiveRoomView";
 import {
@@ -213,7 +215,8 @@ const ExperimentalNeedsYouSheet = memo(function ExperimentalNeedsYouSheet({
 
   const needsYouItems = useMemo<NeedsYouItem[]>(() => {
     const local = buildLocalNeedsYouFallback({ agentsByHost, devices, assistantItems: items, projectOverview });
-    return remoteNeedsYou && !remoteNeedsYou.fromFallback ? remoteNeedsYou.items : local.items;
+    return remoteNeedsYou && !remoteNeedsYou.fromFallback
+      ? remoteNeedsYou.items.filter(row => row.source !== "schedule" || pendingSchedule(row, items)) : local.items;
   }, [agentsByHost, devices, items, projectOverview, remoteNeedsYou]);
 
   return (
@@ -230,9 +233,9 @@ const ExperimentalNeedsYouSheet = memo(function ExperimentalNeedsYouSheet({
                 <View style={{ paddingHorizontal: 7, paddingVertical: 2, borderRadius: radius.pill, backgroundColor: item.urgency === "now" ? p.accentContainer : p.surface }}>
                   <Text style={{ fontSize: 10.5, fontFamily: fonts.bodyBold, color: item.urgency === "now" ? p.accentText : p.muted }}>{sourceLabel}</Text>
                 </View>
-                <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>{item.title}</Text>
+                <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>{sessionPreview(item.title)}</Text>
               </View>
-              <Text numberOfLines={2} style={{ fontSize: 12, color: p.muted }}>{item.summary || item.subtitle}</Text>
+              <Text numberOfLines={2} style={{ fontSize: 12, color: p.muted }}>{sessionPreview(item.summary || item.subtitle)}</Text>
               <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
                 <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.faint }}>{relTime(item.createdAt || item.ts)}</Text>
                 {item.source === "approval" && item.actionId ? (
@@ -244,6 +247,10 @@ const ExperimentalNeedsYouSheet = memo(function ExperimentalNeedsYouSheet({
                       <Text style={{ fontSize: 12, fontFamily: fonts.bodyBold, color: p.onPrimary }}>允许</Text>
                     </Pressable>
                   </View>
+                ) : item.source === "schedule" ? (
+                  <Pressable accessibilityRole="button" onPress={() => void reviewSchedule(item, onError)} style={[styles.miniBtn, { backgroundColor: p.accentContainer }]}>
+                    <Text style={{ fontSize: 12, fontFamily: fonts.bodyBold, color: p.accentText }}>已查看</Text>
+                  </Pressable>
                 ) : item.agentKey ? (
                   <Pressable onPress={() => { onDismiss(); openAgentGuarded(router, { key: item.agentKey!, tab: "chat" }); }} style={[styles.miniBtn, { backgroundColor: p.primary }]}>
                     <Text style={{ fontSize: 12, fontFamily: fonts.bodyBold, color: p.onPrimary }}>{actionLabel}</Text>
@@ -333,7 +340,7 @@ const ExperimentalWorkspaceSheet = memo(function ExperimentalWorkspaceSheet({
 });
 
 export function ExperimentalAssistantHub({
-  palette: p, assistantName, online, busy, busyLabel,
+  palette: p, assistantName, online, busy, busyLabel, coveredByCall = false,
   renderCompanion, renderChatBody, renderComposer, renderKeyboardAvoiding, renderMarkdown, onOpenPicker, onError, onSendFollowUp,
 }: {
   palette: Palette;
@@ -342,6 +349,7 @@ export function ExperimentalAssistantHub({
   busy: boolean;
   busyLabel: string | null;
   renderCompanion: () => ReactNode;
+  coveredByCall?: boolean;
   renderChatBody: () => ReactNode;
   renderComposer: () => ReactNode;
   /** Single keyboard-avoidance wrapper owning BOTH body + composer (and activeRoom) so composer is never buried. */
@@ -424,21 +432,24 @@ export function ExperimentalAssistantHub({
   const dismissTeamSheet = useCallback(() => setTeamSheetOpen(false), []);
   const dismissNeedsSheet = useCallback(() => setNeedsSheetOpen(false), []);
   const dismissWorkspaceSheet = useCallback(() => setWorkspaceOpen(false), []);
+  const { style: visibility, ...underlay } = callUnderlayProps(coveredByCall);
 
   return (
-    <View testID="experimental-assistant-hub" style={{ flex: 1, backgroundColor: p.page }}>
+    <View testID="experimental-assistant-hub" {...underlay} style={[{ flex: 1, backgroundColor: p.page }, visibility]}>
       <View style={[styles.headerWrap, { paddingTop: insets.top + 4, paddingLeft: padLeft, paddingRight: padRight, backgroundColor: p.page }]}>
         <View style={styles.headerRow}>
-          <Pressable
-            testID="experimental-team-btn"
-            accessibilityRole="button"
-            accessibilityLabel="团队与对话"
-            hitSlop={4}
-            onPress={() => setTeamSheetOpen(true)}
-            style={({ pressed }) => [styles.slotBtn, { backgroundColor: pressed ? p.surface3 : p.surface, borderColor: activeRoom ? p.primary : p.divider }]}
-          >
-            <MaterialCommunityIcons name={activeRoom ? "account-group" : "account-group-outline"} size={19} color={activeRoom ? p.accentText : p.ink} />
-          </Pressable>
+          <View style={styles.headerSide}>
+            <Pressable
+              testID="experimental-team-btn"
+              accessibilityRole="button"
+              accessibilityLabel="团队与对话"
+              hitSlop={4}
+              onPress={() => setTeamSheetOpen(true)}
+              style={({ pressed }) => [styles.slotBtn, { backgroundColor: pressed ? p.surface3 : p.surface, borderColor: activeRoom ? p.primary : p.divider }]}
+            >
+              <MaterialCommunityIcons name={activeRoom ? "account-group" : "account-group-outline"} size={19} color={activeRoom ? p.accentText : p.ink} />
+            </Pressable>
+          </View>
 
           {/* Single unified centered axis: left 44pt avatar -> persona picker, right 44pt title/status -> workspace (zero stacked micro-targets) */}
           <View style={styles.centerCluster}>
@@ -477,17 +488,28 @@ export function ExperimentalAssistantHub({
             </Pressable>
           </View>
 
-          <Pressable
-            testID="experimental-needs-bell-btn"
-            accessibilityRole="button"
-            accessibilityLabel={`需要你，${needsYouCount} 项待处理`}
-            hitSlop={4}
-            onPress={() => setNeedsSheetOpen(true)}
-            style={({ pressed }) => [styles.slotBtn, { backgroundColor: pressed ? p.surface3 : p.surface, borderColor: needsYouCount > 0 ? p.accentBorder : p.divider }]}
-          >
-            <MaterialCommunityIcons name="bell-outline" size={19} color={needsYouCount > 0 ? p.accentText : p.ink} />
-            {needsYouCount > 0 ? <View testID="experimental-needs-bell-dot" style={[styles.bellDot, { backgroundColor: p.primary, borderColor: p.surface }]} /> : null}
-          </Pressable>
+          <View style={styles.headerSide}>
+            <Pressable
+              testID="experimental-needs-bell-btn"
+              accessibilityRole="button"
+              accessibilityLabel={`需要你，${needsYouCount} 项待处理`}
+              hitSlop={4}
+              onPress={() => setNeedsSheetOpen(true)}
+              style={({ pressed }) => [styles.slotBtn, { backgroundColor: pressed ? p.surface3 : p.surface, borderColor: needsYouCount > 0 ? p.accentBorder : p.divider }]}
+            >
+              <MaterialCommunityIcons name="bell-outline" size={19} color={needsYouCount > 0 ? p.accentText : p.ink} />
+              {needsYouCount > 0 ? <View testID="experimental-needs-bell-dot" style={[styles.bellDot, { backgroundColor: p.primary, borderColor: p.surface }]} /> : null}
+            </Pressable>
+            <Pressable
+              testID="experimental-assistant-settings"
+              accessibilityRole="button"
+              accessibilityLabel="设置"
+              onPress={() => router.navigate("/(tabs)/settings")}
+              style={({ pressed }) => [styles.slotBtn, { backgroundColor: pressed ? p.surface3 : p.surface, borderColor: p.divider }]}
+            >
+              <MaterialCommunityIcons name="cog-outline" size={20} color={p.ink} />
+            </Pressable>
+          </View>
         </View>
       </View>
 
@@ -562,6 +584,7 @@ const styles = StyleSheet.create({
   fallbackSheetCard: { maxHeight: "76%", borderTopLeftRadius: radius.xl, borderTopRightRadius: radius.xl, padding: space.lg },
   headerWrap: { paddingBottom: 6 },
   headerRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", minHeight: 48, gap: 6 },
+  headerSide: { width: 86, flexDirection: "row", alignItems: "center", gap: 6 },
   slotBtn: { width: 40, height: 40, borderRadius: 20, alignItems: "center", justifyContent: "center", borderWidth: StyleSheet.hairlineWidth, flexShrink: 0 },
   centerCluster: { flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", justifyContent: "center" },
   avatarHitBox: { width: 44, height: 44, alignItems: "center", justifyContent: "center", flexShrink: 0 },

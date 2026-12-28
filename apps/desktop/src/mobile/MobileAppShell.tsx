@@ -1,29 +1,29 @@
 import { PeerNavigator } from "../components/PeerMessageRow";
-import { Suspense, lazy, useEffect, useState, type ReactNode } from "react";
+import { Suspense, lazy, useEffect, useRef, useState, type ReactNode } from "react";
 import { Bot, ChevronLeft, ChevronRight, Laptop, MessageSquare, PhoneCall, Settings } from "lucide-react";
 import { EmptyState, PocketButton, PocketIconButton } from "../components/PocketUI";
 import { QuotaAlertDock } from "../components/QuotaAlertDock";
 import { ProductBrandAvatar } from "../components/ProductBrandAvatar";
 import { XiaoyangOrb } from "../components/MascotAndVendor";
 import {
-  clearPendingRemoteFocus,
   recordLocalFocusPosition,
-  syncedUiStateStore,
 } from "../lib/uiStateSync";
 import { assistantStore, useTeaHouseEnabled } from "../lib/assistant";
 import { getTotalTeaUnread, stopTeaHouse, teaHouseStore } from "../lib/teaHouse";
 import { TeaHouseFullStage, TeaHouseModals } from "../components/TeaHouseSurface";
 import { allAgents, liveStore, settingsStore, updateSettings } from "../lib/store";
-import { projectBotStore } from "../lib/projectBotClient";
 import { voiceCallStore } from "../lib/voiceCall";
 import { ExperimentalAssistantHubWeb } from "./ExperimentalAssistantHubWeb";
-import { ExperimentalMobileTabBar, computeWebNeedsYouBadge } from "./ExperimentalMobileTabBar";
+import { PhoneNavigationWeb } from "./PhoneNavigationWeb";
+import { PhoneSettingsWeb } from "./PhoneSettingsWeb";
+import { ExperimentalSessionsHubWeb } from "./ExperimentalSessionsHubWeb";
 import { MobileAgentsTab } from "./MobileAgentsTab";
 import { MobileAgentDetail } from "./MobileAgentDetail";
 import { MobileDevicesTab } from "./MobileDevicesTab";
 import { MobileSettingsTab } from "./MobileSettingsTab";
 import { AssistantView } from "../views/AssistantView";
 import "../styles/mobile-v3.css";
+import "./phoneLayout.css";
 
 const WorkbenchView = lazy(() => import("../views/WorkbenchView").then((m) => ({ default: m.WorkbenchView })));
 
@@ -67,29 +67,8 @@ export function MobileAppShell({
   const mobileUiV3 = settingsStore.use((s) => s.mobileUiV3);
   const teaHouseEnabled = useTeaHouseEnabled();
   const teaUnread = teaHouseStore.use((s) => getTotalTeaUnread(s));
-  const hasSnapshot = liveStore.use((s) => s.hasSnapshot);
-  const pendingRemoteFocus = syncedUiStateStore.use((s) => s.pendingRemoteFocus);
   const [mobileAssistantSub, setMobileAssistantSub] = useState<"chat" | "teahouse">("chat");
 
-  useEffect(() => {
-    if (!pendingRemoteFocus || !hasSnapshot) return;
-    if (pendingRemoteFocus.workbenchMode === "assistant") {
-      onSelectAgent(null);
-      onTab("assistant");
-      if (pendingRemoteFocus.assistantSection === "teahouse" && teaHouseEnabled) {
-        setMobileAssistantSub("teahouse");
-      }
-    } else if (pendingRemoteFocus.selectedAgentKey) {
-      const target = allAgents(agentsMap).find((a) => a.key === pendingRemoteFocus.selectedAgentKey);
-      if (target) {
-        onTab("agents");
-        onSelectAgent(target.key);
-      }
-    } else if (pendingRemoteFocus.workbenchMode === "work") {
-      onTab("agents");
-    }
-    clearPendingRemoteFocus();
-  }, [agentsMap, hasSnapshot, onSelectAgent, onTab, pendingRemoteFocus, teaHouseEnabled]);
   useEffect(() => {
     if (!teaHouseEnabled) {
       setMobileAssistantSub("chat");
@@ -99,30 +78,40 @@ export function MobileAppShell({
   const unread = assistantStore.use((s) => s.unread);
   const assistantItems = assistantStore.use((s) => s.items);
   const pendingActions = assistantItems.filter((i) => i.action?.state === "pending").length;
-  const projectOverview = projectBotStore.use((s) => s.overview);
   const defaultAgentMode = settingsStore.use((s) => s.defaultAgentMode ?? "chat");
   const callStatus = voiceCallStore.use((s) => s.status);
 
   const [detailInitialTab, setDetailInitialTab] = useState<"chat" | "term">(defaultAgentMode);
   const [settingsSubOpen, setSettingsSubOpen] = useState(false);
+  const settingsReturn = useRef<MobileTabId>("assistant");
+  const detailReturn = useRef<MobileTabId>("agents");
+  const openSettings = () => {
+    if (tab === "settings") return;
+    settingsReturn.current = tab;
+    onTab("settings");
+  };
+  const closeAgent = () => {
+    onSelectAgent(null);
+    onTab(detailReturn.current);
+    detailReturn.current = "agents";
+  };
 
   const all = allAgents(agentsMap);
   const nonShell = all.filter((a) => !a.isShell);
   const blockedAgents = nonShell.filter((a) => devices[a.deviceId]?.online && a.status === "blocked");
   const blockedCount = blockedAgents.length;
-  const needsYouTotal = computeWebNeedsYouBadge({ agentsMap, devices, assistantItems, projectOverview });
-  const workingCount = nonShell.filter((a) => devices[a.deviceId]?.online && a.status === "working").length;
   const onlineHostsCount = Object.values(devices).filter((d) => d.kind === "host" && d.online).length;
   const selectedAgent = selectedAgentKey ? all.find((a) => a.key === selectedAgentKey) ?? null : null;
 
   const hideTabs =
     (tab === "agents" && selectedAgent !== null) ||
-    (tab === "settings" && settingsSubOpen) ||
+    (tab === "settings" && (mobileUiV3 || settingsSubOpen)) ||
     tab === "workbench";
 
   const assistantBadge = unread + pendingActions || undefined;
 
   const openAgent = (key: string, initialTab?: "chat" | "term") => {
+    if (tab !== "agents" || !selectedAgentKey) detailReturn.current = tab;
     setDetailInitialTab(initialTab ?? defaultAgentMode);
     onSelectAgent(key);
     onTab("agents");
@@ -190,10 +179,15 @@ export function MobileAppShell({
           </div>
         ) : null}
         {mobileUiV3 && tab === "assistant" ? (
-          <ExperimentalAssistantHubWeb
-            onOpenAgent={(k, t) => openAgent(k, t)}
-            onOpenWorkbench={(k) => onOpenWorkbench(k)}
-          />
+          <div className="phone-home">
+            <ExperimentalAssistantHubWeb
+              onOpenAgent={(k, t) => openAgent(k, t)}
+              onOpenWorkbench={(k) => onOpenWorkbench(k)}
+            />
+            <PocketIconButton className="phone-home-settings" tooltip="设置" data-testid="phone-assistant-settings" onClick={openSettings}>
+              <Settings size={20} />
+            </PocketIconButton>
+          </div>
         ) : null}
         {!mobileUiV3 ? (
           <div
@@ -218,14 +212,14 @@ export function MobileAppShell({
                 <MobileAgentDetail
                   agent={selectedAgent}
                   initialTab={detailInitialTab}
-                  onBack={() => onSelectAgent(null)}
+                  onBack={closeAgent}
                   onOpenWorkbench={(key) => onOpenWorkbench(key)}
                 />
                 </PeerNavigator.Provider>
               ) : (
                 <div className="mp-scroll">
                   <div style={{ marginBottom: 10 }}>
-                    <PocketButton size="sm" variant="ghost" onClick={() => onSelectAgent(null)}>
+                    <PocketButton size="sm" variant="ghost" onClick={closeAgent}>
                       <ChevronLeft size={16} />
                       返回列表
                     </PocketButton>
@@ -233,6 +227,13 @@ export function MobileAppShell({
                   <EmptyState mood="waiting" title="找不到这个 Agent" body="它可能已关闭，或所在电脑当前离线。" />
                 </div>
               )
+            ) : mobileUiV3 ? (
+              <ExperimentalSessionsHubWeb
+                onSelectAgent={openAgent}
+                onOpenDevices={() => onTab("devices")}
+                onOpenSettings={openSettings}
+                onOpenAssistant={() => onTab("assistant")}
+              />
             ) : (
               <MobileAgentsTab
                 onSelectAgent={(key, initialTab) => openAgent(key, initialTab)}
@@ -270,7 +271,14 @@ export function MobileAppShell({
             </div>
           ) : null}
 
-          {tab === "settings" ? (
+          {tab === "settings" && mobileUiV3 ? (
+            <PhoneSettingsWeb
+              onPairPhone={onPairPhone}
+              onConnectRelay={onConnectRelay}
+              onDevices={() => onTab("devices")}
+              onBack={() => onTab(settingsReturn.current)}
+            />
+          ) : tab === "settings" ? (
             <MobileSettingsTab
               onPairPhone={onPairPhone}
               onConnectRelay={onConnectRelay}
@@ -282,12 +290,10 @@ export function MobileAppShell({
 
       {!hideTabs ? (
         mobileUiV3 ? (
-          <ExperimentalMobileTabBar
-            activeTab={tab}
-            needsYouCount={needsYouTotal}
-            assistantUnread={unread}
-            onSelectTab={onTab}
-            onResetAgentDetail={() => onSelectAgent(null)}
+          <PhoneNavigationWeb
+            active={tab} unread={unread}
+            onTab={next => { if (next === "agents") onSelectAgent(null); onTab(next); }}
+            onOpenAgent={openAgent} onSettings={openSettings}
           />
         ) : (
         <nav className="mp-tabbar" aria-label="主导航">
@@ -340,7 +346,7 @@ export function MobileAppShell({
         )
       ) : null}
 
-      <QuotaAlertDock variant="mobile" onOpenQuotas={() => onTab("settings")} />
+      <QuotaAlertDock variant="mobile" onOpenQuotas={openSettings} />
       {overlays}
     </div>
   );

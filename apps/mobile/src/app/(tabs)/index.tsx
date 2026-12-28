@@ -441,8 +441,8 @@ export default function AssistantScreen() {
           palette={p}
           assistantName={assistantName}
           online={online}
-          busy={busy}
-          busyLabel={busyLabel}
+          coveredByCall={inCall && callOpen}
+          busy={busy} busyLabel={busyLabel}
           onOpenPicker={handleOpenPicker}
           onError={setToast}
           onSendFollowUp={send}
@@ -459,7 +459,7 @@ export default function AssistantScreen() {
             </>
           )}
         />
-        {inCall && callOpen ? <CallScreen name={assistantName} onMinimize={foldCall} /> : null}
+        {inCall && callOpen ? <CallScreen boundary={asstBoundary} name={assistantName} onMinimize={foldCall} /> : null}
         {pickerOpen ? <CompanionPickerSheet visible mood={currentMood} onDismiss={() => setPickerOpen(false)} /> : null}
         <PocketToast visible={!!toast || !!callMessage} message={toast ?? callMessage} tone={!toast && (callMessage === "挂断了" || callMessage === "通话结束了") ? "hangup" : "error"} bottom={asstBoundary.toastBottomOffset} onDismiss={() => (toast ? setToast(null) : dismissCallMessage())} />
       </PageBackground>
@@ -749,7 +749,7 @@ export default function AssistantScreen() {
         />
       </PocketKeyboardAvoidingView>
 
-      {inCall && callOpen ? <CallScreen name={assistantName} onMinimize={foldCall} /> : null}
+      {inCall && callOpen ? <CallScreen boundary={asstBoundary} name={assistantName} onMinimize={foldCall} /> : null}
 
       {showReminders ? (
         <RemindersSheet visible reminders={reminders} name={assistantName} onDismiss={() => setShowReminders(false)} />

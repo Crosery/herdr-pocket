@@ -10,11 +10,12 @@
  *   title-first rows, cross-host attribution on pending items, and 1.6× font-scale yield.
  */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
-import { ArrowUp, Check, ChevronDown, ChevronRight, Clock, Folder, Laptop, Monitor, Plus, Search, X } from "lucide-react";
+import { ArrowUp, Check, ChevronDown, ChevronRight, Clock, Folder, Laptop, Monitor, Plus, Search, Settings, X } from "lucide-react";
 import type { Agent, Device } from "@herdr-pocket/protocol";
 import { VendorAvatar } from "../components/MascotAndVendor";
-import { EmptyState, PocketBadge, PocketButton, PocketIconButton, PocketInput, fs } from "../components/PocketUI";
-import { assistantStore } from "../lib/assistant";
+import { EmptyState, PocketBadge, PocketButton, PocketIconButton, PocketInput, fs, useToast } from "../components/PocketUI";
+import { sessionPreview } from "../../../mobile/src/lib/sessionAttention";
+import { reviewWebSchedule, useWebSessionInbox } from "./useWebSessionInbox";
 import {
   NEEDS_YOU_DEFAULT_ACTIONS,
   NEEDS_YOU_SOURCE_LABELS,
@@ -22,7 +23,6 @@ import {
   loadBotRooms,
   loadNeedsYouSnapshot,
   setWebActiveBotRoomId,
-  type NeedsYouItem,
 } from "../lib/botCollaborationClient";
 import { openPortalSurface } from "../lib/portalClient";
 import { loadProjectBotOverview, openProjectBotDrawer, projectBotStore } from "../lib/projectBotClient";
@@ -32,7 +32,9 @@ import { SpaceTileIcon } from "../shell/spaceIcon";
 import { CreateAgentModal } from "../views/AgentsView";
 import { MOBILE_SEARCH_PLACEHOLDER, MobileSmartSearchPanel } from "./MobileSmartSearchPanel";
 
-const QUEUE_PILL_SCROLL_PX = 140;
+function pastQueue(scroll: HTMLElement, queue: HTMLElement | null) {
+  return !!queue && queue.getBoundingClientRect().bottom <= scroll.getBoundingClientRect().top;
+}
 const useIsoLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 const recentTs = (a: Agent) => a.statusSince ?? a.updatedAt;
 const byRecent = (x: Agent, y: Agent) => recentTs(y) - recentTs(x);
@@ -74,7 +76,7 @@ export function buildWebSessionRowMeta(
   const hasSubWorking = agent.status !== "working" && agent.status !== "blocked" && hasWorkingSubagents(agent);
   const statusWord = !online ? "离线" : statusKey === "error" ? "出错了" : hasSubWorking ? "后台运行中" : STATUS_LABEL[agent.status];
   const spaceName = agentSpace(agent) ?? null;
-  const previewText = agent.preview?.trim() || "";
+  const previewText = sessionPreview(agent.preview);
   const semanticHead: "出错了" | "需要你" | null =
     statusKey === "error"
       ? "出错了"
@@ -82,14 +84,15 @@ export function buildWebSessionRowMeta(
         ? "需要你"
         : null;
   const distinctPreview = previewText && previewText !== semanticHead ? previewText : "";
-  const statusTrailingOrigin = [hostName, spaceName, distinctPreview].filter(Boolean).join(" · ");
+  const statusTrailingOrigin = (distinctPreview && distinctPreview !== agent.preview?.trim()
+    ? [distinctPreview, hostName, spaceName] : [hostName, spaceName, distinctPreview]).filter(Boolean).join(" · ");
   const plainSubParts =
     statusKey === "blocked" && inNeedsYouSection
       ? [hostName, spaceName, previewText || statusWord]
       : [spaceName, hostName, previewText || statusWord];
   const plainSub = plainSubParts.filter(Boolean).join(" · ") || statusWord;
   const a11yDetail = semanticHead ? statusTrailingOrigin : plainSub !== statusWord ? plainSub : "";
-  const ariaLabel = [agentTitle(agent), semanticHead ?? statusWord, a11yDetail].filter(Boolean).join("，");
+  const ariaLabel = [sessionPreview(agentTitle(agent)), semanticHead ?? statusWord, a11yDetail].filter(Boolean).join("，");
   return { statusKey, statusWord, semanticHead, statusTrailingOrigin, plainSub, ariaLabel };
 }
 
@@ -99,7 +102,7 @@ export function partitionWebSessions(agents: readonly Agent[], devices: Record<s
   const rest: Agent[] = [];
   for (const a of agents) {
     if (!devices[a.deviceId]?.online) { rest.push(a); continue; }
-    if (a.status === "blocked") needsYou.push(a);
+    if (a.status === "blocked" && !a.isShell && !a.dormant && !a.exitedToShell) needsYou.push(a);
     else if (a.status === "working" || hasWorkingSubagents(a)) working.push(a);
     else rest.push(a);
   }
@@ -113,10 +116,12 @@ export function ExperimentalSessionsHubWeb({
   onSelectAgent,
   onOpenDevices,
   onOpenAssistant,
+  onOpenSettings,
 }: {
   onSelectAgent: (key: string, tab?: "chat" | "term") => void;
   onOpenDevices: () => void;
   onOpenAssistant?: () => void;
+  onOpenSettings?: () => void;
 }) {
   const agentsMap = liveStore.use((s) => s.agents);
   const devices = liveStore.use((s) => s.devices);
@@ -125,9 +130,9 @@ export function ExperimentalSessionsHubWeb({
   const foldedGroups = settingsStore.use((s) => s.foldedGroups);
   const defaultAgentMode = settingsStore.use((s) => s.defaultAgentMode ?? "chat");
   const dark = settingsStore.use((s) => s.theme) === "dark";
-  const assistantItems = assistantStore.use((s) => s.items);
   const projectOverview = projectBotStore.use((s) => s.overview);
-  const remoteNeedsYou = botCollaborationStore.use((s) => s.needsYou);
+  const toast = useToast();
+  const queueRef = useRef<HTMLDivElement>(null);
   const rooms = botCollaborationStore.use((s) => s.rooms);
 
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -175,35 +180,8 @@ export function ExperimentalSessionsHubWeb({
   const scoped = useMemo(() => all.filter((a) => !hostFilter || a.deviceId === hostFilter), [all, hostFilter]);
   const triage = useMemo(() => partitionWebSessions(scoped, devices), [scoped, devices]);
 
-  const pendingActions = useMemo(
-    () => assistantItems.filter((it) => it.action?.state === "pending"),
-    [assistantItems],
-  );
-  const extraNeedsYou = useMemo<NeedsYouItem[]>(() => {
-    const blockedKeys = new Set(triage.needsYou.map((a) => a.key));
-    const map = new Map<string, NeedsYouItem>();
-    for (const item of remoteNeedsYou?.items ?? []) {
-      if (item.source === "agent_blocked" && item.agentKey && blockedKeys.has(item.agentKey)) continue;
-      if (hostFilter && item.deviceId && item.deviceId !== hostFilter) continue;
-      map.set(item.id, item);
-    }
-    for (const it of pendingActions) {
-      const aid = it.action?.id;
-      if (!aid) continue;
-      const key = `approval:${aid}`;
-      if (!map.has(key)) {
-        const ts = it.action?.createdAt ?? it.ts ?? Date.now();
-        map.set(key, {
-          id: key, urgency: "now", source: "approval",
-          title: it.action?.summary || "助理待确认操作", summary: it.text || "点按前往助理确认执行",
-          createdAt: ts, updatedAt: ts, itemId: it.id, actionLabel: NEEDS_YOU_DEFAULT_ACTIONS.approval,
-        });
-      }
-    }
-    return [...map.values()].sort((a, b) => Number(a.urgency !== "now") - Number(b.urgency !== "now") || b.createdAt - a.createdAt);
-  }, [hostFilter, pendingActions, remoteNeedsYou, triage.needsYou]);
+  const { extras: extraNeedsYou, count: totalNeedsYou } = useWebSessionInbox();
   const botEntries = projectOverview?.projects ?? [];
-  const totalNeedsYou = triage.needsYou.length + extraNeedsYou.length;
   const multiHost = !hostFilter && hosts.length > 1;
 
   const spaceGroups = useMemo(() => {
@@ -271,7 +249,7 @@ export function ExperimentalSessionsHubWeb({
       const el = scrollRef.current;
       if (!el) return;
       el.scrollTop = lastScrollYRef.current;
-      setShowQueuePill(el.scrollTop > QUEUE_PILL_SCROLL_PX);
+      setShowQueuePill(pastQueue(el, queueRef.current));
     }
   }, [q, searching]);
 
@@ -316,7 +294,7 @@ export function ExperimentalSessionsHubWeb({
         </span>
         <span className="grow" style={{ minWidth: 0 }}>
           <span className="between" style={{ gap: 8 }}>
-            <span className="mp-v3-task-title truncate">{agentTitle(agent)}</span>
+            <span className="mp-v3-task-title truncate">{sessionPreview(agentTitle(agent))}</span>
             <span className="mp-v3-task-time num">{relTime(recentTs(agent))}</span>
           </span>
           {meta.semanticHead ? (
@@ -363,9 +341,10 @@ export function ExperimentalSessionsHubWeb({
           <ChevronDown size={16} className="mp-exp-scope-chevron" aria-hidden="true" />
         </button>
         <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+          {/* Restoring focus on cancel must not put a tooltip over the queue action. */}
           <PocketIconButton
             ref={searchToggleRef}
-            tooltip={searching ? "收起搜索" : "搜索会话"}
+            aria-label={searching ? "收起搜索" : "搜索会话"}
             active={searching || Boolean(q)}
             data-testid="mp-exp-search-toggle"
             onClick={() => {
@@ -381,7 +360,7 @@ export function ExperimentalSessionsHubWeb({
             <Search size={16} />
           </PocketIconButton>
           <PocketIconButton
-            tooltip={groupBySpace ? "按最近分组" : "按空间分组"}
+            aria-label={groupBySpace ? "按最近分组" : "按空间分组"}
             active={groupBySpace}
             onClick={() => { setScopeOpen(false); setGroupBySpace((v) => !v); }}
           >
@@ -396,6 +375,11 @@ export function ExperimentalSessionsHubWeb({
           >
             <Plus size={16} />
           </button>
+          {onOpenSettings ? (
+            <PocketIconButton tooltip="设置" data-testid="phone-sessions-settings" onClick={onOpenSettings}>
+              <Settings size={19} />
+            </PocketIconButton>
+          ) : null}
         </div>
       </div>
 
@@ -568,7 +552,7 @@ export function ExperimentalSessionsHubWeb({
           onScroll={(e) => {
             const top = e.currentTarget.scrollTop;
             if (!q && !searching) lastScrollYRef.current = top;
-            const next = top > QUEUE_PILL_SCROLL_PX;
+            const next = pastQueue(e.currentTarget, queueRef.current);
             setShowQueuePill((prev) => (prev === next ? prev : next));
           }}
         >
@@ -587,7 +571,7 @@ export function ExperimentalSessionsHubWeb({
           <EmptyState
             mood="hello"
             title={hosts.length === 0 ? "还没有电脑加入" : "还没有运行中的会话"}
-            body={hosts.length === 0 ? "前往设置 → 已配对电脑接入开发机。" : "点右上角「+」新建一个会话。"}
+            body={hosts.length === 0 ? "前往设置 → 配对设备，连接你的电脑。" : "点右上角「+」新建一个会话。"}
             action={hosts.some((h) => h.online) ? <PocketButton variant="primary" onClick={() => setCreateOpen(true)}>新建会话</PocketButton> : undefined}
           />
         ) : (
@@ -597,13 +581,13 @@ export function ExperimentalSessionsHubWeb({
                 <div className="mp-v3-sec-head" style={{ color: "var(--accent-text)" }}>
                   <span>需要你 · {totalNeedsYou}</span>
                 </div>
-                <div className="mp-v3-list" style={{ borderColor: "var(--line-pink)" }}>
+                <div ref={queueRef} className="mp-v3-list" style={{ borderColor: "var(--line-pink)" }}>
                   {triage.needsYou.map((agent) => renderRow(agent, true))}
                   {extraNeedsYou.map((item) => {
-                    const sourceLabel = NEEDS_YOU_SOURCE_LABELS[item.source];
+                    const sourceLabel = item.source === "schedule" ? "会话提醒" : NEEDS_YOU_SOURCE_LABELS[item.source];
                     const actionLabel = item.actionLabel || NEEDS_YOU_DEFAULT_ACTIONS[item.source];
                     const itemHostName = multiHost && item.deviceId ? devices[item.deviceId]?.name ?? item.deviceId : null;
-                    const itemSub = [itemHostName, item.spaceName, item.summary || actionLabel].filter(Boolean).join(" · ");
+                    const itemSub = [itemHostName, item.spaceName, sessionPreview(item.summary) || actionLabel].filter(Boolean).join(" · ");
                     return (
                       <button
                         key={item.id}
@@ -611,7 +595,11 @@ export function ExperimentalSessionsHubWeb({
                         className="mp-v3-task-row"
                         data-testid={`mp-exp-needs-row-${item.id}`}
                         onClick={() => {
-                          if (item.agentKey) onSelectAgent(item.agentKey, "chat");
+                          if (item.source === "schedule" && item.agentKey) {
+                            // A delayed acknowledgement must never navigate after a later Back.
+                            onSelectAgent(item.agentKey, "chat");
+                            void reviewWebSchedule(item).then(error => { if (error) toast(error, true); });
+                          } else if (item.agentKey && all.some(a => a.key === item.agentKey)) onSelectAgent(item.agentKey, "chat");
                           else if (item.botId) openProjectBotDrawer(item.botId);
                           else onOpenAssistant?.();
                         }}
@@ -619,7 +607,7 @@ export function ExperimentalSessionsHubWeb({
                         <span className="grow" style={{ minWidth: 0 }}>
                           <span className="row" style={{ gap: 6, minWidth: 0 }}>
                             <PocketBadge tone={item.urgency === "now" ? "warn" : "neutral"}>{sourceLabel}</PocketBadge>
-                            <span className="mp-v3-task-title truncate">{item.title}</span>
+                            <span className="mp-v3-task-title truncate">{sessionPreview(item.title)}</span>
                           </span>
                           <span className="mp-v3-task-sub is-blocked">
                             <span className="truncate">{itemSub}</span>

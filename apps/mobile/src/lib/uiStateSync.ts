@@ -79,6 +79,7 @@ export interface MobileSyncedUiStateStore {
   serverSynced: boolean;
   remoteHydrationSeq: number;
   localLastInteractionAt: number;
+  /** Optional manual handoff hint only. This is data, never a navigation command. */
   pendingRemoteFocus: SyncedFocusPositionV1 | null;
 }
 
@@ -257,7 +258,7 @@ export function applyMobileRemoteUiState(
     : baseForMerge;
 
   const selfId = opts?.selfDeviceId !== undefined ? opts.selfDeviceId : currentDeviceId();
-  const shouldHydrateFocus =
+  const offerHandoff =
     !opts?.fromSelfPatchResponse &&
     shouldApplyRemoteFocus(prev.localLastInteractionAt, remote.lastFocus, selfId);
 
@@ -267,7 +268,7 @@ export function applyMobileRemoteUiState(
     remoteHydrationSeq: opts?.fromSelfPatchResponse
       ? prev.remoteHydrationSeq
       : prev.remoteHydrationSeq + 1,
-    pendingRemoteFocus: shouldHydrateFocus ? (remote.lastFocus ?? null) : prev.pendingRemoteFocus,
+    pendingRemoteFocus: opts?.fromSelfPatchResponse ? prev.pendingRemoteFocus : offerHandoff ? remote.lastFocus ?? null : null,
   });
 
   if (!opts?.fromSelfPatchResponse && prev.state.acknowledgedQuotaAlerts) {

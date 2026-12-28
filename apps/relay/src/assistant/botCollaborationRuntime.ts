@@ -55,11 +55,17 @@ export function buildNeedsYouOverview(projects: ProjectBotStore, services: Colla
     }
     if (notice?.kind !== "reminder" || !notice.taskId || seenTasks.has(notice.taskId)) continue;
     seenTasks.add(notice.taskId);
-    // Successful non-quiet scheduled findings carry verdict "ok"; they belong in today, not in urgent.
-    if (item.acknowledged || notice.acknowledged || notice.triageTier === 0 || notice.verdict === "running") continue;
+    // Consume the latest run even when it is resolved: an old failure must not reappear
+    // after a successful retry, or after acknowledging the current incident.
+    const tier = item.triageTier ?? notice.triageTier;
+    if (item.acknowledged || notice.acknowledged || tier === 0) continue;
+    const verdict = notice.verdict;
+    if (verdict === "ok" || verdict === "running" || verdict === "progress") continue;
+    const urgent = notice.urgent || tier === 2 || verdict === "decide";
+    if (!urgent && !verdict && !notice.actions?.length && !item.actions?.length) continue;
     items.push({
       id: "schedule:" + notice.taskId, source: "schedule", itemId: item.id,
-      urgency: notice.urgent || notice.triageTier === 2 || notice.verdict === "decide" ? "now" : "today",
+      urgency: urgent ? "now" : "today",
       title: notice.title, summary: notice.body, createdAt: notice.ts, agentKey: notice.agent, actionLabel: "查看结果",
     });
   }
