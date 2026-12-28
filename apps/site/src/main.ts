@@ -1,12 +1,17 @@
+import "./styles/tokens.css";
 import "./styles/base.css";
+import "./styles/chrome.css";
+import "./styles/hero.css";
+import "./styles/mobile.css";
 import "./styles/sections.css";
-import "./styles/phone.css";
+import "./styles/deploy.css";
+import "./styles/downloads.css";
+import "./styles/modals.css";
 
-import { gsap } from "gsap";
-import { ScrollTrigger } from "gsap/ScrollTrigger";
-import Lenis from "lenis";
-import { initI18n, setLang, getLang, onLang } from "./i18n";
+import { initHandoff } from "./handoff";
 import { initHero } from "./hero";
+import { getLang, initI18n, setLang } from "./i18n";
+import { initCaptureReader, initMobilePreview } from "./mobilePreview";
 import {
   initCommands,
   initDesktopShowcase,
@@ -15,33 +20,16 @@ import {
   initNav,
   initReveal,
   initVideo,
-  wrapTitleLines,
 } from "./sections";
 import { $, $$, afterLoad, finePointer, isNarrow, reducedMotion, slowNetwork } from "./util";
 
-gsap.registerPlugin(ScrollTrigger);
 document.documentElement.classList.add("js");
 
 initI18n();
+initHandoff();
+initMobilePreview();
 
-// ---- smooth wheel scrolling on desktop pointer devices
-let lenis: Lenis | null = null;
-if (!reducedMotion() && finePointer()) {
-  lenis = new Lenis({ lerp: 0.1, smoothWheel: true, anchors: { offset: -72 } });
-  lenis.on("scroll", ScrollTrigger.update);
-  gsap.ticker.add((time) => lenis!.raf(time * 1000));
-  gsap.ticker.lagSmoothing(0);
-} else if (!reducedMotion()) {
-  document.addEventListener("click", (e) => {
-    const a = (e.target as Element).closest<HTMLAnchorElement>('a[href^="#"]');
-    const target = a && !a.classList.contains("skip") ? document.getElementById(a.hash.slice(1)) : null;
-    if (!target) return;
-    e.preventDefault();
-    target.scrollIntoView({ behavior: "smooth" });
-  });
-}
-
-// ---- lock site to pure Japanese manga paper light theme + instant language switch
+// Lock site strictly to warm Japanese manga paper light theme.
 const root = document.documentElement;
 root.dataset.theme = "light";
 try {
@@ -50,36 +38,15 @@ try {
 
 $("#lang-toggle")?.addEventListener("click", () => setLang(getLang() === "zh" ? "en" : "zh"));
 
-// ---- hero title entrance
-const title = $(".hero-title");
-const animateTitle = (first: boolean) => {
-  if (!title) return;
-  const lines = wrapTitleLines(title);
-  if (!first || reducedMotion()) return;
-  gsap.from(lines, { yPercent: 108, duration: 0.95, ease: "expo.out", stagger: 0.1, delay: 0.06 });
-  gsap.from([".hero-sub", ".hero-ctas", ".hero-cue"], {
-    y: 20,
-    opacity: 0,
-    duration: 0.8,
-    ease: "power3.out",
-    stagger: 0.08,
-    delay: 0.24,
-  });
-  gsap.from("#stage", { y: 18, opacity: 0, duration: 0.95, ease: "expo.out", delay: 0.14 });
-};
-animateTitle(true);
-onLang(() => animateTitle(false));
-onLang(() => requestAnimationFrame(() => ScrollTrigger.refresh()));
-
-// ---- pause ambient animations on offscreen sections
+// Pause ambient CSS animations when sections scroll out of viewport.
 const offscreen = new IntersectionObserver(
   (entries) => entries.forEach((e) => e.target.classList.toggle("is-offscreen", !e.isIntersecting)),
   { rootMargin: "200px 0px" },
 );
 $$("main > section, body > footer").forEach((s) => offscreen.observe(s));
 
-// ---- init core modules
 initNav();
+initCaptureReader();
 initHero();
 initMarquee();
 initCommands();
@@ -88,12 +55,11 @@ initDesktopShowcase();
 initVideo();
 initReveal();
 
-// ---- mount full-viewport 3D spatial command field (t4kr's hero3d.ts contract)
-// Mounted immediately after load without waiting for a hero IntersectionObserver
-// so scroll-restored pages initialize their full-viewport backdrop cleanly, and
-// re-evaluated reactively when viewport width, pointer class, or reduced-motion changes.
+// Keep the serene paper landing page free of floating wireframe chrome by default.
+// Optional WebGL field can be enabled explicitly via ?hero3d=1 with full reactive disposal.
+const hero3dOptIn = new URLSearchParams(location.search).has("hero3d");
 const memory = (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 8;
-const hardwareEligible = (navigator.hardwareConcurrency || 4) >= 4 && memory >= 4;
+const hardwareEligible = hero3dOptIn && (navigator.hardwareConcurrency || 4) >= 4 && memory >= 4;
 let webglSupported: boolean | null = null;
 const canWebGL = () => {
   if (webglSupported !== null) return webglSupported;
@@ -154,6 +120,3 @@ if (heroCanvas && hardwareEligible) {
 
   afterLoad(syncHero3D);
 }
-
-window.addEventListener("load", () => ScrollTrigger.refresh());
-document.fonts?.ready.then(() => ScrollTrigger.refresh());

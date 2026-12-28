@@ -15,11 +15,9 @@ export const SITE = {
   opencuUrl: "https://github.com/Daily-AC/opencu",
   /** Relative paths so the build works at "/" or any subpath. */
   video: {
-    /** HLS, 720p and 1080p60 with stereo AAC audio in 4-second segments; written by video/scripts/render.sh. */
+    /** HLS, 720p and 1080p60 with stereo AAC audio in 4-second segments. */
     hls: "video/hls/master.m3u8",
     poster: "video/intro-poster.webp",
-    xiaoyangIdle: "video/xiaoyang-idle.mp4",
-    xiaoyangThinking: "video/xiaoyang-thinking.mp4",
   },
   /** Shown in commands until the visitor enters their own server address. */
   serverPlaceholder: { zh: "<你的服务器地址>", en: "<your-server>" },
@@ -47,9 +45,10 @@ const EXAMPLE_HOST = /(^|\.)example\.(com|org|net)$/i;
 export function parseServer(input: string): Server | null | "invalid" | "example" {
   const text = input.trim();
   if (!text) return null;
+  if (/^[a-z][a-z\d+.-]*:\/\//i.test(text) && !/^https?:\/\//i.test(text)) return "invalid";
   const scheme = /^(https?):\/\//i.exec(text)?.[1].toLowerCase() ?? "https";
-  const rest = text.replace(/^[a-z][a-z\d+.-]*:\/\//i, "").split(/[/?#]/)[0];
-  if (!rest || /\s|@/.test(rest)) return "invalid";
+  const rest = text.replace(/^https?:\/\//i, "").replace(/\/$/, "");
+  if (/[?#/\\]/.test(rest) || !rest || /\s|@/.test(rest)) return "invalid";
   let u: URL;
   try {
     u = new URL(`${scheme}://${rest}`);
@@ -71,23 +70,32 @@ export function fillCommand(cmd: string, server: Server | null, lang: Lang): str
 
 export const commandPrompt = (key: CommandKey): string => (key === "computerInstallWindows" ? "PS>" : "$");
 
-export function commandLines(cmd: string): string[] {
-  return cmd.split("\n").flatMap((line) => {
-    if (line.length < 64) return [line];
-    const ps = / (-Server .*)$/.exec(line);
-    if (ps) return [`${line.slice(0, ps.index)} \``, `  ${ps[1]}`];
-    const pipe = line.indexOf(" | ");
-    return pipe > 0 ? [`${line.slice(0, pipe)} |`, `  ${line.slice(pipe + 3)}`] : [line];
-  });
-}
-
-const escHtml = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+const escHtml = (s: string) =>
+  s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 
 export function commandHtml(cmd: string, prompt: string): string {
-  return commandLines(cmd)
+  return cmd
+    .split("\n")
     .map((line) => {
-      const body = escHtml(line).replace(/&lt;[^\s&]+&gt;/g, (m) => `<mark class="cmd-ph">${m}</mark>`);
-      return line.startsWith("  ") ? body : `<span class="cmd-prompt" aria-hidden="true">${escHtml(prompt)} </span>${body}`;
+      const body = line
+        .split(/(\s+)/)
+        .map((token) =>
+          token.trim()
+            ? (token.match(/^(?:https?:\/\/)?[^/]+|\/[^/]*/g) ?? [token])
+                .map(
+                  (part) =>
+                    `<span class="cmd-unit">${escHtml(part).replace(
+                      /&lt;[^\s&]+&gt;/g,
+                      (m) => `<mark class="cmd-ph">${m}</mark>`,
+                    )}</span>`,
+                )
+                .join("<wbr>")
+            : token,
+        )
+        .join("");
+      return line.startsWith("  ")
+        ? body
+        : `<span class="cmd-prompt" aria-hidden="true">${escHtml(prompt)} </span>${body}`;
     })
     .join("\n");
 }

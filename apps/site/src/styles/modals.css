@@ -1,0 +1,228 @@
+/* ==================== Fullscreen screenshot reader dialog ==================== */
+:root:has(.reader[open]) {
+  overflow: hidden;
+}
+
+.reader {
+  margin: auto;
+  position: fixed;
+  inset: 0;
+  padding: 0;
+  border: none;
+  border-radius: 18px;
+  width: min(96vw, 1520px);
+  height: min(95dvh, 1340px);
+  max-width: 100%;
+  max-height: 100%;
+  background: #19181e;
+  color: #fff;
+}
+
+.reader[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.reader::backdrop {
+  background: #130f1ad9;
+}
+
+.read-top {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 6px 12px 6px 20px;
+}
+
+.read-top strong {
+  font-size: 16px;
+  flex: 1;
+  white-space: nowrap;
+  min-width: 0;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+
+.read-top button {
+  color: inherit;
+}
+
+.read-top button:hover {
+  background: #ffffff1c;
+}
+
+.read-body {
+  flex: 1;
+  min-height: 0;
+  max-width: 100%;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.read-body img {
+  display: block;
+  width: auto;
+  max-width: 100%;
+  height: 100%;
+  margin: auto;
+  object-fit: contain;
+  padding-bottom: 14px;
+}
+
+.read-body[data-zoomed="true"] img {
+  max-width: none;
+  height: auto;
+  padding: 0;
+}
+
+.read-body:focus-visible {
+  outline-offset: -3px;
+}
+
+@media (max-width: 780px) {
+  .read-top {
+    gap: 0;
+    padding-inline: 12px 4px;
+  }
+
+  .read-top strong {
+    font-size: 14px;
+  }
+
+  .read-top button {
+    font-size: 13px;
+    padding-inline: 9px;
+    gap: 4px;
+  }
+
+  .reader {
+    width: 100%;
+    height: 100dvh;
+    border-radius: 0;
+    max-height: 100dvh;
+  }
+}
+
+/* ==================== Cinema promo video modal ==================== */
+.vmodal {
+  position: fixed;
+  inset: 0;
+  z-index: 110;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+}
+
+.vmodal-backdrop {
+  position: absolute;
+  inset: 0;
+  background: #07080bc2;
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+
+.vmodal-card {
+  position: relative;
+  z-index: 1;
+  width: min(100%, 1040px, calc((100dvh - 120px) * 16 / 9));
+  max-height: calc(100dvh - 40px);
+  border-radius: var(--r-xl);
+  background: #0d0f14;
+  color: #f4f5f8;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 40px 100px #000000bf;
+  overflow: hidden;
+}
+
+.vmodal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 14px 20px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.vmodal-head strong {
+  display: block;
+  font-family: var(--font-display);
+  font-size: 15px;
+}
+
+.vmodal-head span {
+  display: block;
+  font-size: 12px;
+  color: #8f96a6;
+}
+
+.vmodal-close {
+  min-width: 44px;
+  min-height: 44px;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: #ffffff0f;
+  font-size: 12.5px;
+  font-weight: 650;
+  color: #f4f5f8;
+}
+
+.vmodal-close span {
+  color: inherit;
+}
+
+.vmodal-close:hover {
+  background: #ffffff24;
+}
+
+.vmodal-close kbd {
+  font-size: 10.5px;
+  opacity: 0.7;
+}
+
+.vmodal-frame {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  background: #090a0d center / cover no-repeat;
+}
+
+.vmodal-frame video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+#video-unavailable {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  text-align: center;
+  padding: 1em;
+  line-height: 1.5;
+  color: inherit;
+  text-wrap: balance;
+}
+
+@media (max-width: 560px), (max-height: 480px) {
+  .vmodal-head {
+    padding: 8px 12px;
+    gap: 6px;
+  }
+
+  .vmodal-close kbd,
+  .vmodal-head strong + span {
+    display: none;
+  }
+
+  .vmodal-head strong {
+    font-size: 14px;
+    line-height: 1.35;
+    text-wrap: balance;
+  }
+}
