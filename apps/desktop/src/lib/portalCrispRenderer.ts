@@ -374,10 +374,10 @@ export class PortalCrispRenderer {
       }
 
       const { width: srcW, height: srcH } = sourceDimensions(source);
+      if (srcW <= 0 || srcH <= 0) return false;
       const destPxW = Math.max(1, Math.round(layout.frameRect.width * snapped.effectiveDpr));
       const destPxH = Math.max(1, Math.round(layout.frameRect.height * snapped.effectiveDpr));
-      const integerScale =
-        isIntegerPhysicalScale(srcW, srcH, destPxW, destPxH) && Math.abs(layout.zoom - 1) <= 0.005;
+      const integerScale = isIntegerPhysicalScale(srcW, srcH, destPxW, destPxH) && Math.abs(layout.zoom - 1) <= 0.005;
 
       this.lastSrcW = srcW;
       this.lastSrcH = srcH;

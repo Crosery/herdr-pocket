@@ -552,9 +552,10 @@
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  height: 28px;
-  flex: 0 0 28px;
+  min-height: 28px;
+  flex: 0 0 auto;
   padding: 4px 8px;
+  line-height: 1.35;
   background: var(--surface);
   border-bottom: 1px solid var(--divider);
   overflow: hidden;

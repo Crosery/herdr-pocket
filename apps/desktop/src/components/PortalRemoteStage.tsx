@@ -24,6 +24,7 @@ import { displayRefreshRateStore } from "../lib/displayRefreshRate";
 import { createStageWheelQueue, wheelPixels } from "../lib/browserUx";
 import { localHostIdStore } from "../lib/fonts";
 import {
+  capturePortalFrameOnce,
   portalStore,
   resolvePortalTransport,
   selectPortalFrame,
@@ -33,12 +34,21 @@ import {
 } from "../lib/portalClient";
 import { getDirectLink } from "../lib/relay";
 import {
+  PORTAL_VIDEO_FALLBACK_REASSERT_MS,
+  classifyIncomingPortalFrame,
+  measureUntransformedStageSize,
+  snapshotVideoFrameToCanvas,
+  summarizeStageFrameCadence,
+} from "../lib/portalStageResilience";
+export { measureUntransformedStageSize };
+import {
   computePointerMoveDeadzone, computePortalFrameRect, extractDrawableSourceDims,
   resolvePortalFrameLayoutDims, resolvePortalStageCursorStyle, resolveRenderedContentDims,
   resolveStagePointerMetrics, shouldShowPortalOverlayCursor, stagePointToGuestPoint,
   stepRelativePointerLockCursor, type ContainedFrameRect,
 } from "../lib/portalStageCoords";
 import { usePortalPointerLock } from "../lib/usePortalPointerLock";
+import { PortalFreezeNotice } from "./PortalFreezeNotice";
 import { PocketButton } from "./PocketUI";
 
 export type RemoteControlMode = "pointer" | "trackpad" | "view";
@@ -54,39 +64,6 @@ export const PORTAL_STAGE_RECHECK_EVENT = "pocket:portal-stage-recheck";
 export const LOCAL_VIEWPORT_SYNC_DEBOUNCE_MS = 40;
 /** Debounce before forwarding remote stage viewport resize to hostd (WAN / relay path). */
 export const REMOTE_VIEWPORT_SYNC_DEBOUNCE_MS = 140;
-
-/**
- * Measures the untransformed CSS layout dimensions of a remote stage element.
- * CSS `transform: scale(...)` animations (such as FLIP collapse/expand transitions) distort
- * `getBoundingClientRect()` and previously locked PiP stages to `260x23` slivers.
- * Prefers `ResizeObserverEntry.contentRect` (untransformed per CSSOM), then `clientWidth/clientHeight`
- * and `offsetWidth/offsetHeight`, falling back to `getBoundingClientRect()` only for synthetic mock elements.
- */
-export function measureUntransformedStageSize(
-  el: Pick<HTMLElement, "clientWidth" | "clientHeight" | "offsetWidth" | "offsetHeight" | "getBoundingClientRect">,
-  entry?: Pick<ResizeObserverEntry, "contentRect">,
-): { width: number; height: number } {
-  const crW = entry?.contentRect?.width ?? 0;
-  const crH = entry?.contentRect?.height ?? 0;
-  if (Number.isFinite(crW) && Number.isFinite(crH) && crW > 0 && crH > 0) {
-    return { width: Math.max(1, Math.round(crW)), height: Math.max(1, Math.round(crH)) };
-  }
-  const clientW = el.clientWidth ?? 0;
-  const clientH = el.clientHeight ?? 0;
-  if (Number.isFinite(clientW) && Number.isFinite(clientH) && clientW > 0 && clientH > 0) {
-    return { width: Math.max(1, Math.round(clientW)), height: Math.max(1, Math.round(clientH)) };
-  }
-  const offsetW = el.offsetWidth ?? 0;
-  const offsetH = el.offsetHeight ?? 0;
-  if (Number.isFinite(offsetW) && Number.isFinite(offsetH) && offsetW > 0 && offsetH > 0) {
-    return { width: Math.max(1, Math.round(offsetW)), height: Math.max(1, Math.round(offsetH)) };
-  }
-  const rect = el.getBoundingClientRect?.();
-  if (rect && Number.isFinite(rect.width) && Number.isFinite(rect.height) && rect.width > 0 && rect.height > 0) {
-    return { width: Math.max(1, Math.round(rect.width)), height: Math.max(1, Math.round(rect.height)) };
-  }
-  return { width: 0, height: 0 };
-}
 
 export function PortalRemoteStage({
   item,
@@ -153,7 +130,9 @@ export function PortalRemoteStage({
   const videoDecoderRef = useRef<PortalWebCodecsDecoder | null>(null);
   const devicePixelSizeRef = useRef<{ width?: number; height?: number }>({});
   const latestSourceRef = useRef<PortalDrawableSource | null>(null);
+  const sourceRenderedRef = useRef(false);
   const latestVideoIncomingRef = useRef<PortalFramePayload | null>(null);
+  const lastVideoFallbackReassertAtRef = useRef(0);
   const onSendInputRef = useRef(onSendInput);
   onSendInputRef.current = onSendInput;
   const hasSeenPulseRef = useRef(false);
@@ -298,12 +277,26 @@ export function PortalRemoteStage({
     };
     const renderer = ensureRenderer(canvas);
     if (src) {
-      renderer.present(src, layout);
-      freezeWatchRef.current?.recordRenderedFrame();
+      if (renderer.present(src, layout) && !sourceRenderedRef.current) {
+        sourceRenderedRef.current = true;
+        freezeWatchRef.current?.recordRenderedFrame();
+      }
     } else if (renderer.hasResidentFrame()) {
       renderer.redrawWithLayout(layout);
     }
-  }, [ensureRenderer, imgH, imgW, pan.x, pan.y, stageSize.height, stageSize.width, zoom, canvasEpoch]);
+  }, [ensureRenderer, hasLiveFrame, imgH, imgW, pan.x, pan.y, stageSize.height, stageSize.width, zoom, canvasEpoch]);
+
+  const preserveCanvasBeforeRebuild = useCallback(() => {
+    const outCanvas = canvasRef.current;
+    if (!outCanvas || !hasLiveFrameRef.current || latestSourceRef.current) return;
+    const snap =
+      rendererRef.current?.captureHandoffSnapshot(activePortalKeyRef.current, liveDimsRef.current.w, liveDimsRef.current.h, lastSeqRef.current) ??
+      captureCanvasHandoffSnapshot(activePortalKeyRef.current, outCanvas, liveDimsRef.current.w, liveDimsRef.current.h, lastSeqRef.current);
+    if (snap && !(snap.surface instanceof Uint8ClampedArray)) {
+      latestSourceRef.current = snap.surface;
+      sourceRenderedRef.current = true;
+    }
+  }, []);
 
   const drawCurrentFrameRef = useRef(drawCurrentFrame);
   drawCurrentFrameRef.current = drawCurrentFrame;
@@ -389,51 +382,30 @@ export function PortalRemoteStage({
 
   const decodeIncomingFrame = useCallback(
     (incoming: PortalFramePayload | undefined) => {
-      const hasBinary = Boolean(incoming?.rawBytes && incoming.rawBytes.byteLength > 0);
-      const hasBase64 = Boolean(incoming?.data);
-      // Preserve the last valid bitmap across transient empty payloads so tab/navigation
-      // transitions never clear the stage to a white/blank screen.
-      if (!incoming || (!hasBinary && !hasBase64)) {
-        return;
-      }
-      if (incoming.portalId && incoming.portalId !== itemIdRef.current) {
-        return;
-      }
-      liveFrameRef.current = incoming;
-
-      if (incoming.seq === lastSeqRef.current) return;
-      lastSeqRef.current = incoming.seq;
+      if (!incoming) return;
+      if (incoming.portalId && incoming.portalId !== itemIdRef.current) return;
+      const classified = classifyIncomingPortalFrame({
+        incoming,
+        expectedPortalId: itemIdRef.current,
+        lastSeq: lastSeqRef.current,
+      });
+      if (!classified.accept) return;
+      const framePayload = classified.frame;
+      liveFrameRef.current = framePayload;
+      lastSeqRef.current = framePayload.seq;
       const nowMs = Date.now();
       if (lastFrameArrivalAtRef.current > 0) {
         const dt = nowMs - lastFrameArrivalAtRef.current;
         if (dt > 0 && dt < 2000) {
           frameDeltasRef.current.push(dt);
-          if (frameDeltasRef.current.length > 240) {
-            frameDeltasRef.current.splice(0, frameDeltasRef.current.length - 240);
-          }
+          if (frameDeltasRef.current.length > 240) frameDeltasRef.current.splice(0, frameDeltasRef.current.length - 240);
         }
       }
       lastFrameArrivalAtRef.current = nowMs;
       if (frameDeltasRef.current.length >= 15 && nowMs - lastCadenceReportAtRef.current >= 10_000) {
-        const samples = frameDeltasRef.current.slice().sort((a, b) => a - b);
-        const total = samples.reduce((acc, v) => acc + v, 0);
-        const avgMs = total / samples.length;
-        const p95 = samples[Math.min(samples.length - 1, Math.floor(samples.length * 0.95))] ?? avgMs;
-        const maxMs = samples[samples.length - 1] ?? avgMs;
-        const displayHz = displayRefreshRateStore.get().hz;
-        const targetFrameMs = 1000 / Math.max(30, displayHz);
-        const droppedFrames = samples.filter((d) => d > targetFrameMs * 2.2).length;
         trackBrowserFrameCadence({
           engine: itemAiSpaceIdRef.current ? "cdp" : "portal",
-          fpsAvg: avgMs > 0 ? 1000 / avgMs : 0,
-          frameP95Ms: p95,
-          frameMaxMs: maxMs,
-          displayHz,
-          droppedFrames,
-          sampleCount: samples.length,
-          ...(typeof targetFpsRef.current === "number" && targetFpsRef.current > 0
-            ? { targetFps: targetFpsRef.current }
-            : {}),
+          ...summarizeStageFrameCadence(frameDeltasRef.current, displayRefreshRateStore.get().hz, targetFpsRef.current),
         });
         frameDeltasRef.current = [];
         lastCadenceReportAtRef.current = nowMs;
@@ -445,43 +417,35 @@ export function PortalRemoteStage({
 
       if (onMetricsChangeRef.current) {
         const frameBytes =
-          incoming.byteLength ??
-          incoming.rawBytes?.byteLength ??
-          Math.round((incoming.data.length * 3) / 4);
+          framePayload.byteLength ??
+          framePayload.rawBytes?.byteLength ??
+          Math.round((framePayload.data.length * 3) / 4);
         meter.record(frameBytes);
       }
 
-      const nextCursorVisible = Boolean(incoming.cursorVisible);
+      const nextCursorVisible = Boolean(framePayload.cursorVisible);
       if (frameCursorVisibleRef.current !== nextCursorVisible) {
         frameCursorVisibleRef.current = nextCursorVisible;
         setFrameCursorVisible(nextCursorVisible);
       }
       if (
         nextCursorVisible &&
-        incoming.cursorX !== undefined &&
-        incoming.cursorY !== undefined &&
+        framePayload.cursorX !== undefined &&
+        framePayload.cursorY !== undefined &&
         controlModeRef.current === "pointer" &&
         !hoveringRef.current &&
         showRemoteCursorRef.current &&
-        (incoming.cursorX !== cursorPosRef.current.nx || incoming.cursorY !== cursorPosRef.current.ny)
+        (framePayload.cursorX !== cursorPosRef.current.nx || framePayload.cursorY !== cursorPosRef.current.ny)
       ) {
-        cursorPosRef.current = { nx: incoming.cursorX, ny: incoming.cursorY };
-        setCursorNxNy({ nx: incoming.cursorX, ny: incoming.cursorY });
+        cursorPosRef.current = { nx: framePayload.cursorX, ny: framePayload.cursorY };
+        setCursorNxNy({ nx: framePayload.cursorX, ny: framePayload.cursorY });
       }
 
-      if (
-        (incoming.mime === "video/h264" || incoming.mime === "video/hevc") &&
-        incoming.rawBytes &&
-        incoming.rawBytes.byteLength > 0
-      ) {
-        latestVideoIncomingRef.current = incoming;
-        const videoCodec = incoming.mime === "video/hevc" ? "hevc" : "h264";
+      if (classified.kind === "video") {
+        latestVideoIncomingRef.current = framePayload;
         if (!videoDecoderRef.current) {
           videoDecoderRef.current = new PortalWebCodecsDecoder({
             onFrame: (vf, meta) => {
-              const canvas = canvasRef.current;
-              if (!canvas) return;
-              // Always read live refs (never stale initial-mount closure values!) for zoom, pan, dims & theme bg.
               const curIncoming = latestVideoIncomingRef.current;
               const resolvedDims = resolveRenderedContentDims({ frame: curIncoming, decoded: { width: meta.width, height: meta.height }, fallback: { width: imgDimsRef.current.w, height: imgDimsRef.current.h } });
               if (resolvedDims.width > 0 && resolvedDims.height > 0 && (liveDimsRef.current.w !== resolvedDims.width || liveDimsRef.current.h !== resolvedDims.height)) {
@@ -491,23 +455,25 @@ export function PortalRemoteStage({
               if (blankStartedAtRef.current !== null) {
                 const blankMs = Date.now() - blankStartedAtRef.current;
                 blankStartedAtRef.current = null;
-                trackBrowserBlankStage({
-                  engine: itemAiSpaceIdRef.current ? "cdp" : "portal",
-                  spaceId: itemAiSpaceIdRef.current,
-                  portalId: itemIdRef.current,
-                  blankMs,
-                  recovered: true,
-                });
+                trackBrowserBlankStage({ engine: itemAiSpaceIdRef.current ? "cdp" : "portal", spaceId: itemAiSpaceIdRef.current, portalId: itemIdRef.current, blankMs, recovered: true });
+              }
+              const canvas = canvasRef.current;
+              if (!canvas) {
+                const snap = snapshotVideoFrameToCanvas(vf as unknown as CanvasImageSource, meta.width || resolvedDims.width, meta.height || resolvedDims.height);
+                if (snap) {
+                  const prev = latestSourceRef.current;
+                  latestSourceRef.current = snap;
+                  sourceRenderedRef.current = false;
+                  if (prev && "close" in prev && typeof prev.close === "function") prev.close();
+                }
+                return;
               }
               const renderer = ensureRenderer(canvas);
               const { width: w, height: h } = stageSizeRef.current;
               const dpr = typeof window !== "undefined" ? Math.min(3, window.devicePixelRatio || 1) : 1;
               const liveZoom = zoomRef.current;
               const livePan = panRef.current;
-              const pageBg =
-                typeof window !== "undefined" && stageRef.current
-                  ? getComputedStyle(stageRef.current).backgroundColor
-                  : "";
+              const pageBg = typeof window !== "undefined" && stageRef.current ? getComputedStyle(stageRef.current).backgroundColor : "";
               const frameRect = computePortalFrameRect({
                 stageWidth: w,
                 stageHeight: h,
@@ -518,7 +484,7 @@ export function PortalRemoteStage({
                 panY: livePan.y,
               });
               // Present synchronously while `vf` is alive; PortalWebCodecsDecoder closes `vf` in `finally`.
-              renderer.present(vf as unknown as VideoFrame, {
+              const presented = renderer.present(vf as unknown as VideoFrame, {
                 stageWidth: w,
                 stageHeight: h,
                 dpr,
@@ -528,41 +494,46 @@ export function PortalRemoteStage({
                 zoom: liveZoom,
                 backgroundColor: pageBg,
               });
-              freezeWatchRef.current?.recordRenderedFrame();
+              if (presented) freezeWatchRef.current?.recordRenderedFrame();
             },
             onRequestKeyframe: () => {
               void Promise.resolve(onSendInputRef.current({ type: "config", keyframe: true })).catch(() => {});
             },
             onCodecDowngrade: (nextCodec) => {
-              void Promise.resolve(
-                onSendInputRef.current({ type: "config", videoCodecs: [nextCodec], keyframe: true }),
-              ).catch(() => {});
+              void Promise.resolve(onSendInputRef.current({ type: "config", videoCodecs: [nextCodec], keyframe: true })).catch(() => {});
             },
             onFallbackToImageStream: () => {
-              void Promise.resolve(
-                onSendInputRef.current({ type: "config", videoCodecs: [] }),
-              ).catch(() => {});
+              lastVideoFallbackReassertAtRef.current = Date.now();
+              void Promise.resolve(onSendInputRef.current({ type: "config", videoCodecs: [] })).catch(() => {});
             },
           });
         }
-        if (videoDecoderRef.current.isAvailable()) {
-          videoDecoderRef.current.decodeAnnexB({
-            codec: videoCodec,
-            seq: incoming.seq,
-            data: incoming.rawBytes,
-            width: incoming.width,
-            height: incoming.height,
-            captureUs: incoming.captureUs,
-            keyframeHint: incoming.keyframe,
-          });
+        if (!videoDecoderRef.current.isAvailable()) {
+          // Never feed video Annex-B bytes into image decoders (`createImageBitmap` / `<img>`).
+          if (nowMs - lastVideoFallbackReassertAtRef.current >= PORTAL_VIDEO_FALLBACK_REASSERT_MS) {
+            lastVideoFallbackReassertAtRef.current = nowMs;
+            void Promise.resolve(onSendInputRef.current({ type: "config", videoCodecs: [] })).catch(() => {});
+          }
           return;
         }
+        const accepted = videoDecoderRef.current.decodeAnnexB({
+          codec: classified.codec,
+          seq: framePayload.seq,
+          data: framePayload.rawBytes!,
+          width: framePayload.width,
+          height: framePayload.height,
+          captureUs: framePayload.captureUs,
+          keyframeHint: framePayload.keyframe,
+        });
+        if (accepted) freezeWatchRef.current?.recordPacketReceived();
+        return;
       }
 
+      freezeWatchRef.current?.recordPacketReceived();
       // Single-slot latest-frame-wins decode queue: never pile up overlapping createImageBitmap
       // tasks on WebKit decoder threads when frames arrive faster than decode time.
       if (decodingInFlightRef.current) {
-        pendingDecodeFrameRef.current = incoming;
+        pendingDecodeFrameRef.current = framePayload;
         return;
       }
 
@@ -590,13 +561,16 @@ export function PortalRemoteStage({
             if ("close" in next && typeof next.close === "function") next.close();
             return;
           }
-          const resolvedDims = resolveRenderedContentDims({ frame: targetFrame, decoded: extractDrawableSourceDims(next), fallback: { width: imgDimsRef.current.w, height: imgDimsRef.current.h } });
-          if (resolvedDims.width > 0 && resolvedDims.height > 0 && (liveDimsRef.current.w !== resolvedDims.width || liveDimsRef.current.h !== resolvedDims.height)) {
-            liveDimsRef.current = { w: resolvedDims.width, h: resolvedDims.height };
-            setLiveDims(liveDimsRef.current);
+          if (typeof resolveRenderedContentDims === "function" && typeof extractDrawableSourceDims === "function") {
+            const resolvedDims = resolveRenderedContentDims({ frame: targetFrame, decoded: extractDrawableSourceDims(next), fallback: { width: imgDimsRef.current.w, height: imgDimsRef.current.h } });
+            if (resolvedDims.width > 0 && resolvedDims.height > 0 && (liveDimsRef.current.w !== resolvedDims.width || liveDimsRef.current.h !== resolvedDims.height)) {
+              liveDimsRef.current = { w: resolvedDims.width, h: resolvedDims.height };
+              setLiveDims(liveDimsRef.current);
+            }
           }
           const prev = latestSourceRef.current;
           latestSourceRef.current = next;
+          if (typeof sourceRenderedRef !== "undefined") sourceRenderedRef.current = false;
           if (prev && "close" in prev && typeof prev.close === "function") prev.close();
           if (blankStartedAtRef.current !== null) {
             const blankMs = Date.now() - blankStartedAtRef.current;
@@ -617,9 +591,7 @@ export function PortalRemoteStage({
         };
 
         const loadViaImage = () => {
-          if (seqToken !== decodeSeqRef.current) {
-            return;
-          }
+          if (seqToken !== decodeSeqRef.current) return;
           const img = new Image();
           let revokeUrl: string | null = null;
           img.onload = () => {
@@ -631,9 +603,7 @@ export function PortalRemoteStage({
             finishAndDrain();
           };
           if (targetHasBinary && targetFrame.rawBytes) {
-            revokeUrl = URL.createObjectURL(
-              new Blob([targetFrame.rawBytes as Uint8Array<ArrayBuffer>], { type: targetMime }),
-            );
+            revokeUrl = URL.createObjectURL(new Blob([targetFrame.rawBytes as Uint8Array<ArrayBuffer>], { type: targetMime }));
             img.src = revokeUrl;
           } else {
             img.src = `data:${targetMime};base64,${targetFrame.data}`;
@@ -653,20 +623,16 @@ export function PortalRemoteStage({
                 for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
                 blob = new Blob([bytes], { type: targetMime });
               }
-              void createImageBitmap(blob)
-                .then(commitSource, loadViaImage);
+              void createImageBitmap(blob).then(commitSource, loadViaImage);
               return;
             } catch {
               // fall through to HTMLImageElement
             }
           }
-
           loadViaImage();
         };
 
         if (targetFrame.rawBytes?.length && targetMime === "image/jpeg" && typeof ImageDecoder === "function") {
-          // Use the decoder's VideoFrame directly on supporting engines. PNG settling and
-          // WebViews without WebCodecs keep the existing bitmap and image fallback paths.
           void decodePortalJpeg(targetFrame.rawBytes, ImageDecoder).then(commitSource, loadViaBitmap);
         } else {
           loadViaBitmap();
@@ -675,7 +641,7 @@ export function PortalRemoteStage({
 
       startDecode(incoming);
     },
-    [meter],
+    [ensureRenderer, meter],
   );
 
   useEffect(() => {
@@ -740,13 +706,54 @@ export function PortalRemoteStage({
 
     // 0ms PiP <-> Fullscreen snapshot handoff: paint cached snapshot immediately on mount/switch.
     const handoffSnap = portalSnapshotHandoff.get(portalKey);
+    const sendViewerLog = (entry: PortalViewerLogEntry) => {
+      void Promise.resolve(onSendInputRef.current({ type: "config", viewerLog: entry } as unknown as PortalInputAction)).catch(() => {});
+    };
+    const fw = new PortalFreezeWatch({
+      portalId: item.id,
+      callbacks: {
+        onBannerChange: setFreezeBanner,
+        onRebuildSurface: () => {
+          preserveCanvasBeforeRebuild();
+          rendererRef.current?.dispose();
+          rendererRef.current = null;
+          setCanvasEpoch((e) => e + 1);
+          if (videoDecoderRef.current?.isFallbackToImage()) {
+            void Promise.resolve(onSendInputRef.current({ type: "config", videoCodecs: [] })).catch(() => {});
+          } else {
+            videoDecoderRef.current?.reset();
+            void Promise.resolve(onSendInputRef.current({ type: "config", keyframe: true })).catch(() => {});
+          }
+        },
+        onViewerLog: sendViewerLog,
+      },
+    });
+    const iw = new PortalInputWatch({
+      portalId: item.id,
+      callbacks: {
+        onBypassFallback: () => {
+          const direct = getDirectLink(item.hostId);
+          if (direct?.open && direct.linkKind !== "local") direct.evictForStall("input_blackhole");
+          const replay = lastTrackedInputRef.current;
+          if (replay) void Promise.resolve(onSendInputRef.current(replay)).catch(() => {});
+          void Promise.resolve(onSendInputRef.current({ type: "config", keyframe: true })).catch(() => {});
+        },
+        onViewerLog: sendViewerLog,
+      },
+    });
+    hasSeenPulseRef.current = false;
+    freezeWatchRef.current = fw;
+    inputWatchRef.current = iw;
+
     if (handoffSnap && !(handoffSnap.surface instanceof Uint8ClampedArray)) {
       latestSourceRef.current = handoffSnap.surface;
+      sourceRenderedRef.current = false;
       liveDimsRef.current = { w: handoffSnap.width, h: handoffSnap.height };
       setLiveDims(liveDimsRef.current);
       hasLiveFrameRef.current = true;
       setHasLiveFrame(true);
       drawCurrentFrameRef.current();
+      if (!sourceRenderedRef.current) fw.recordRenderedFrame();
     }
 
     const propFrame = frame && (!frame.portalId || frame.portalId === item.id) ? frame : undefined;
@@ -767,37 +774,6 @@ export function PortalRemoteStage({
       liveDimsRef.current = { w: item.width, h: item.height };
       setLiveDims(liveDimsRef.current);
     }
-    const sendViewerLog = (entry: PortalViewerLogEntry) => {
-      void Promise.resolve(onSendInputRef.current({ type: "config", viewerLog: entry } as unknown as PortalInputAction)).catch(() => {});
-    };
-    const fw = new PortalFreezeWatch({
-      portalId: item.id,
-      callbacks: {
-        onBannerChange: setFreezeBanner,
-        onRebuildSurface: () => {
-          rendererRef.current?.dispose(); rendererRef.current = null; videoDecoderRef.current?.reset();
-          setCanvasEpoch((e) => e + 1);
-          void Promise.resolve(onSendInputRef.current({ type: "config", keyframe: true })).catch(() => {});
-        },
-        onViewerLog: sendViewerLog,
-      },
-    });
-    const iw = new PortalInputWatch({
-      portalId: item.id,
-      callbacks: {
-        onBypassFallback: () => {
-          const direct = getDirectLink(item.hostId);
-          if (direct?.open && direct.linkKind !== "local") direct.evictForStall("input_blackhole");
-          const replay = lastTrackedInputRef.current;
-          if (replay) void Promise.resolve(onSendInputRef.current(replay)).catch(() => {});
-          void Promise.resolve(onSendInputRef.current({ type: "config", keyframe: true })).catch(() => {});
-        },
-        onViewerLog: sendViewerLog,
-      },
-    });
-    hasSeenPulseRef.current = false;
-    freezeWatchRef.current = fw; inputWatchRef.current = iw;
-    if (handoffSnap) fw.recordRenderedFrame();
     const stallWatchTimer = setInterval(() => {
       if (!portalSessionLifecycleGuard.isCurrent(portalKey, sessionToken)) return;
       videoDecoderRef.current?.checkStall();
@@ -815,7 +791,6 @@ export function PortalRemoteStage({
     });
     const unsubDirect = subscribePortalFrameDirect(item.hostId, item.id, (nextFrame) => {
       if (!portalSessionLifecycleGuard.isCurrent(portalKey, sessionToken)) return;
-      fw.recordPacketReceived();
       decodeIncomingFrame(nextFrame);
     });
     return () => {
@@ -843,7 +818,23 @@ export function PortalRemoteStage({
         videoDecoderRef.current?.reset();
       }
     };
-  }, [decodeIncomingFrame, item.hostId, item.id, stageWheel]);
+  }, [decodeIncomingFrame, item.hostId, item.id, preserveCanvasBeforeRebuild, stageWheel]);
+
+  const handleManualReconnect = useCallback(() => {
+    preserveCanvasBeforeRebuild();
+    freezeWatchRef.current?.recordManualReconnect();
+    setFreezeBanner(null);
+    rendererRef.current?.dispose();
+    rendererRef.current = null;
+    setCanvasEpoch((e) => e + 1);
+    if (videoDecoderRef.current?.isFallbackToImage()) {
+      void Promise.resolve(onSendInputRef.current({ type: "config", videoCodecs: [] })).catch(() => {});
+    } else {
+      videoDecoderRef.current?.reset();
+      void Promise.resolve(onSendInputRef.current({ type: "config", keyframe: true })).catch(() => {});
+    }
+    void capturePortalFrameOnce(item.hostId, item.id).catch(() => {});
+  }, [item.hostId, item.id, preserveCanvasBeforeRebuild]);
 
   useEffect(() => {
     if (frame) decodeIncomingFrame(frame);
@@ -1378,17 +1369,12 @@ export function PortalRemoteStage({
       )}
 
       {freezeBanner ? (
-        <div
-          className="inline-alert"
-          role="status"
-          data-testid="portal-freeze-banner"
-          style={{ position: "absolute", top: 10, left: 12, right: 12, zIndex: 12, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
-        >
-          <span><strong>{freezeBanner.title}</strong>：{freezeBanner.detail}</span>
-          <PocketButton size="sm" variant="soft" onClick={() => { setCanvasEpoch((e) => e + 1); setFreezeBanner(null); onSendInput({ type: "config", keyframe: true }); }}>
-            <RotateCcw size={12} /><span>重连画面</span>
-          </PocketButton>
-        </div>
+        <PortalFreezeNotice
+          banner={freezeBanner}
+          stageWidth={stageSize.width}
+          stageHeight={stageSize.height}
+          onReconnect={handleManualReconnect}
+        />
       ) : null}
 
       {pointerLocked ? (

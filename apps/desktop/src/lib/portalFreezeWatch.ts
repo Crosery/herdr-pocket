@@ -22,6 +22,9 @@ import {
   type PortalViewerLogEntry,
 } from "@herdr-pocket/protocol";
 
+/** Maximum consecutive automatic surface rebuilds without a newly rendered frame before stopping loop. */
+export const PORTAL_FREEZE_MAX_AUTO_REBUILDS = 3;
+
 export interface FreezeBannerState {
   cause: PortalFreezeCause;
   title: string;
@@ -87,6 +90,7 @@ export class PortalFreezeWatch {
   private lastInputAtMs = 0;
   private surfaceEpoch = 0;
   private lastAutoRebuildAtMs = 0;
+  private consecutiveAutoRebuilds = 0;
   private activeBanner: FreezeBannerState | null = null;
   private startedAtMs: number;
 
@@ -123,6 +127,7 @@ export class PortalFreezeWatch {
     this.lastRenderedAtMs = t;
     this.lastPacketAtMs = Math.max(this.lastPacketAtMs, t);
     this.encoderFramesAdvancedAtMs = 0;
+    this.consecutiveAutoRebuilds = 0;
     if (this.activeBanner !== null) {
       this.activeBanner = null;
       this.callbacks.onBannerChange?.(null);
@@ -167,11 +172,31 @@ export class PortalFreezeWatch {
     this.lastPulseAtMs = 0;
     this.lastPulseEncoderFrames = 0;
     this.encoderFramesAdvancedAtMs = 0;
+    this.lastInputAtMs = 0;
+    this.consecutiveAutoRebuilds = 0;
     this.startedAtMs = t;
     if (this.activeBanner !== null) {
       this.activeBanner = null;
       this.callbacks.onBannerChange?.(null);
     }
+  }
+
+  /** Resets watchdog state cleanly after an explicit user-triggered reconnect click. */
+  recordManualReconnect(nowMs = Date.now()): number {
+    const t = Math.floor(nowMs);
+    this.surfaceEpoch += 1;
+    this.lastAutoRebuildAtMs = t;
+    this.consecutiveAutoRebuilds = 0;
+    this.lastRenderedAtMs = t;
+    this.lastPacketAtMs = 0;
+    this.lastInputAtMs = 0;
+    this.encoderFramesAdvancedAtMs = 0;
+    this.startedAtMs = t;
+    if (this.activeBanner !== null) {
+      this.activeBanner = null;
+      this.callbacks.onBannerChange?.(null);
+    }
+    return this.surfaceEpoch;
   }
 
   private emitLog(
@@ -242,19 +267,25 @@ export class PortalFreezeWatch {
     }
 
     let rebuilt = false;
+    const rebuildCooldownMs =
+      PORTAL_FREEZE_AUTO_RECOVER_MS * (1 << Math.min(2, this.consecutiveAutoRebuilds));
     if (
-      sinceRender >= PORTAL_FREEZE_AUTO_RECOVER_MS &&
-      (this.lastAutoRebuildAtMs === 0 || t - this.lastAutoRebuildAtMs >= PORTAL_FREEZE_AUTO_RECOVER_MS)
+      this.consecutiveAutoRebuilds < PORTAL_FREEZE_MAX_AUTO_REBUILDS &&
+      sinceRender >= rebuildCooldownMs &&
+      (this.lastAutoRebuildAtMs === 0 || t - this.lastAutoRebuildAtMs >= rebuildCooldownMs)
     ) {
       this.surfaceEpoch += 1;
+      this.consecutiveAutoRebuilds += 1;
       this.lastAutoRebuildAtMs = t;
       this.lastRenderedAtMs = t;
+      this.lastPacketAtMs = 0;
+      this.lastInputAtMs = 0;
       this.encoderFramesAdvancedAtMs = 0;
       rebuilt = true;
       this.emitLog(
         "surface_rebuild",
         "warn",
-        `auto-rebuild surfaceEpoch=${this.surfaceEpoch} cause=${cause} stalledMs=${sinceRender}`,
+        `auto-rebuild surfaceEpoch=${this.surfaceEpoch} attempt=${this.consecutiveAutoRebuilds} cause=${cause} stalledMs=${sinceRender}`,
         t,
         cause,
       );

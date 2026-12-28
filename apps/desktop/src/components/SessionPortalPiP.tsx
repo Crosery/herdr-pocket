@@ -287,7 +287,7 @@ function PortalMiniCard({
       }
       return;
     }
-    return subscribePortalFrames(item.hostId, item.id, { fps, maxWidth, quality });
+    return subscribePortalFrames(item.hostId, item.id, { fps, maxWidth, quality, allowVideoCodecs: false });
   }, [bitmapCacheRef, collapsed, fps, canPreview, item.hostId, item.id, item.windowId, itemCompositeKey, maxWidth, quality, visible]);
 
   useEffect(() => {

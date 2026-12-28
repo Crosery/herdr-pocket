@@ -1,19 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import {
-  AlertTriangle,
-  ChevronDown,
-  ChevronUp,
-  ExternalLink,
-  Globe,
-  Hand,
-  Minimize2,
-  Monitor,
-  OctagonX,
-  Play,
-  Smartphone,
-  X,
-} from "lucide-react";
-import type { BrowserSpaceOwnership, PortalFramePayload, PortalInputAction, PortalItem } from "@herdr-pocket/protocol";
+import { AlertTriangle, ChevronDown, ChevronUp, ExternalLink, Globe, Hand, Minimize2, Monitor, OctagonX, Play, Smartphone, X } from "lucide-react";
+import type { BrowserSpaceOwnership, PortalFramePayload, PortalItem } from "@herdr-pocket/protocol";
 import {
   RESIZE_HYSTERESIS_PX,
   createFrameDimensionGuard,
@@ -60,6 +47,7 @@ import { useLocalHostDeviceId } from "../lib/fonts";
 import { previewFps } from "../lib/previewFrames";
 import { native } from "../lib/native";
 import {
+  capturePortalFrameOnce,
   closePortalSurface,
   formatPortalDisplayTitle,
   formatPortalTooltipTitle,
@@ -68,8 +56,10 @@ import {
   selectPortalFrame,
   selectPortalItem,
   selectPortalOpenSeq,
+  sendPortalInput,
   subscribePortalFrames,
 } from "../lib/portalClient";
+import { createConfigOnlyPortalInputSender } from "../lib/portalStageResilience";
 import type { ContainedFrameRect } from "../lib/portalStageCoords";
 import { rpcCall } from "../lib/relay";
 import { liveStore } from "../lib/store";
@@ -104,7 +94,6 @@ const PIP_PROPORTIONAL_ASPECT_TOLERANCE = 0.03;
 const ZERO_PAN = { x: 0, y: 0 };
 const EMPTY_MODS: string[] = [];
 const NOOP = () => {};
-const NOOP_INPUT = (_input: PortalInputAction) => {};
 
 interface PipBox {
   x: number | null;
@@ -290,6 +279,10 @@ function PipPreviewStage({ item, hidden, streamFps }: { item: PortalItem; hidden
     </>
   ), [cu?.sessionId, cursor, guardedItem.aiBrowserPageLabel, guardedItem.aiBrowserSpaceId, guardedItem.id, guardedItem.url, hidden, ownership]);
 
+  const handlePipControlInput = useMemo(
+    () => createConfigOnlyPortalInputSender({ hostId: item.hostId, portalId: item.id, send: sendPortalInput, captureFallback: () => capturePortalFrameOnce(item.hostId, item.id, { maxWidth: PIP_STREAM_MAX_WIDTH, quality: PIP_STREAM_QUALITY }) }),
+    [item.hostId, item.id],
+  );
   const Icon = !cu ? Globe : cu.platform === "android" ? Smartphone : Monitor;
   return (
     <PortalRemoteStage
@@ -305,7 +298,7 @@ function PipPreviewStage({ item, hidden, streamFps }: { item: PortalItem; hidden
       onZoomChange={NOOP}
       latchedMods={EMPTY_MODS}
       onConsumeLatchedMods={NOOP}
-      onSendInput={NOOP_INPUT}
+      onSendInput={handlePipControlInput}
       renderStageOverlay={renderCursor}
       targetFps={streamFps}
       placeholder={(

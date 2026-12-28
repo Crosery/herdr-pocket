@@ -47,13 +47,11 @@ import {
   updatePortalStreamConfig,
 } from "../lib/portalClient";
 import type { ContainedFrameRect } from "../lib/portalStageCoords";
+import { isNonUserPortalControlInput } from "../lib/portalStageResilience";
 import { ensureDirectLinkNow, getDirectLink, rpcCall } from "../lib/relay";
 import { liveStore } from "../lib/store";
 import { openFileTab } from "../shell/shellStore";
-import {
-  AiBrowserCursorOverlay,
-  isAiCursorOverlayVisible,
-} from "./AiBrowserCursorOverlay";
+import { AiBrowserCursorOverlay, isAiCursorOverlayVisible } from "./AiBrowserCursorOverlay";
 import { AiBrowserCursorTrailLayer, CURSOR_TRAIL_EPHEMERAL_HOLD_MS } from "./AiBrowserCursorTrailLayer";
 import { PocketButton, PocketIconButton, PocketInput, PocketModal, PocketSelect, useToast } from "./PocketUI";
 import { FileTypeIcon } from "./FileTypeIcon";
@@ -594,6 +592,7 @@ export function PortalViewerModal({
   const handleSendInput = (input: PortalInputAction): Promise<unknown> | void => {
     if (!item || !canSendPortalInputForItem(item, input)) return;
     return sendPortalInput(item.hostId, item.id, input).catch((e: Error) => {
+      if (isNonUserPortalControlInput(input)) return;
       if (input.type !== "pointer" || (input.action !== "move" && input.action !== "drag")) {
         toast(e.message || "远控输入失败", true);
       }
@@ -619,7 +618,6 @@ export function PortalViewerModal({
     setPresetId(nextId);
     const next = QUALITY_PRESETS.find((p) => p.id === nextId);
     if (!next || !item || !canPreview) return;
-    void updatePortalStreamConfig(item.hostId, item.id, { fps: next.fps, maxWidth: next.maxWidth, quality: next.quality, showCursor: showRemoteCursor });
     void sendPortalInput(item.hostId, item.id, { type: "config", fps: next.fps, maxWidth: next.maxWidth, quality: next.quality, showCursor: showRemoteCursor, qualityMode: next.id } as unknown as PortalInputAction).catch(() => {});
   };
 
