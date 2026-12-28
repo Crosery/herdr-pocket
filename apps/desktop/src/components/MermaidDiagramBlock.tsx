@@ -24,12 +24,14 @@ import { useActiveColorScheme } from "../lib/colorScheme";
 import {
   formatMermaidDiagramLabel,
   getCachedMermaidDiagram,
+  getCachedMermaidRenderedHeight,
   MERMAID_STREAM_DEBOUNCE_MS,
   MERMAID_ZOOM_DEFAULT,
   MERMAID_ZOOM_MAX,
   MERMAID_ZOOM_MIN,
   MERMAID_ZOOM_STEP,
   normalizeMermaidSource,
+  recordMermaidRenderedHeight,
   renderMermaidOffscreen,
   type MermaidCachedDiagram,
   type MermaidColorScheme,
@@ -92,12 +94,17 @@ export const MermaidDiagramBlock = memo(function MermaidDiagramBlock({
   const requestGenRef = useRef(0);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
+  const stageWrapRef = useRef<HTMLDivElement | null>(null);
   const stageSlotRef = useRef<HTMLDivElement | null>(null);
   const committedRef = useRef<CommittedDiagram | null>(committed);
   committedRef.current = committed;
 
   // Prefer the exact synchronous LRU cache hit when available; otherwise hold the last valid frame.
   const displayDiagram = cachedHit ?? committed?.diagram ?? null;
+  const cachedStageHeight = useMemo(
+    () => cachedHit?.renderedHeight || getCachedMermaidRenderedHeight(normalizedCode),
+    [cachedHit, normalizedCode],
+  );
 
   useEffect(() => {
     return () => {
@@ -223,6 +230,16 @@ export const MermaidDiagramBlock = memo(function MermaidDiagramBlock({
     };
   }, [activeScheme, cachedHit, isNearViewport, normalizedCode, streaming]);
 
+  // Record the actual rendered stage height once finalized so remounts/theme switches reserve
+  // the exact height on Frame 0 instead of collapsing to the 92px placeholder.
+  useIsomorphicLayoutEffect(() => {
+    if (typeof window === "undefined" || streaming || !displayDiagram || viewMode !== "chart") return;
+    const stage = stageWrapRef.current;
+    if (!stage) return;
+    const h = Math.ceil(stage.getBoundingClientRect().height);
+    if (h > 0) recordMermaidRenderedHeight(normalizedCode, activeScheme, h);
+  }, [activeScheme, displayDiagram?.svg, normalizedCode, streaming, viewMode]);
+
   // Monotonic height locking strictly while `streaming === true` to prevent scroll-jump jitter
   // without leaving residual empty height after switching to a shorter finalized diagram.
   useIsomorphicLayoutEffect(() => {
@@ -290,7 +307,13 @@ export const MermaidDiagramBlock = memo(function MermaidDiagramBlock({
         : "准备图表";
 
   const cardState = syntaxFallback ? "fallback" : streaming ? "streaming" : displayDiagram ? "ready" : "loading";
-  const stageStyle = streaming && lockedMinHeight > 0 ? { minHeight: `${lockedMinHeight + 32}px` } : undefined;
+  const stageStyle =
+    streaming && lockedMinHeight > 0
+      ? { minHeight: `${lockedMinHeight + 32}px` }
+      : !displayDiagram && cachedStageHeight > 0
+        ? { height: `${cachedStageHeight}px`, minHeight: `${cachedStageHeight}px` }
+        : undefined;
+  const placeholderStyle = !displayDiagram && cachedStageHeight > 0 ? { minHeight: 0 } : undefined;
   const zoomWidthPercent = Math.round(zoomScale * 100);
 
   return (
@@ -371,6 +394,7 @@ export const MermaidDiagramBlock = memo(function MermaidDiagramBlock({
 
       {effectiveView === "chart" ? (
         <div
+          ref={stageWrapRef}
           className="md-mermaid-stage"
           data-testid="mermaid-canvas-wrap"
           style={stageStyle}
@@ -383,7 +407,7 @@ export const MermaidDiagramBlock = memo(function MermaidDiagramBlock({
               dangerouslySetInnerHTML={{ __html: displayDiagram.svg }}
             />
           ) : (
-            <div className="md-mermaid-placeholder" data-testid="mermaid-placeholder">
+            <div className="md-mermaid-placeholder" data-testid="mermaid-placeholder" style={placeholderStyle}>
               <span>{streaming ? "正在流式构建 Mermaid 图表…" : "正在渲染 Mermaid 图表…"}</span>
             </div>
           )}

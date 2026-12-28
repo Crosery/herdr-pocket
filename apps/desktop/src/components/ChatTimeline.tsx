@@ -91,16 +91,8 @@ import {
   type LiveArrivalItem,
   type LiveArrivalTracker,
 } from "../lib/smoothStream";
-import {
-  DESKTOP_THUMB_DEFAULT_MAX_PX,
-  DESKTOP_THUMB_RPC_TIMEOUT_MS,
-  getCachedChatThumbnailUrl,
-  loadCachedChatThumbnail,
-} from "../lib/mediaReadQueue";
-import {
-  buildScopedThumbnailCachePath,
-  classifyThumbnailLoadFailure,
-} from "../lib/chunkedMediaFetch";
+import { DESKTOP_THUMB_DEFAULT_MAX_PX, DESKTOP_THUMB_RPC_TIMEOUT_MS, buildInlineImageCardStyle, getCachedChatImageDimensions, getCachedChatThumbnailUrl, isImmediateImageSrc, loadCachedChatThumbnail, makeChatImageDimensionKey, recordCachedChatImageDimensions, type ImageIntrinsicDimensions } from "../lib/mediaReadQueue";
+import { buildScopedThumbnailCachePath, classifyThumbnailLoadFailure } from "../lib/chunkedMediaFetch";
 import { rpcCall } from "../lib/relay";
 import { PocketLightbox, type LightboxItem } from "./PocketLightbox";
 import { PocketVideoPlayer } from "./PocketMediaPlayer";
@@ -165,6 +157,7 @@ export const ChatInlineImageThumb = memo(function ChatInlineImageThumb({
     [cwd, isLocal, target],
   );
   const scopedCachePath = useMemo(() => buildScopedThumbnailCachePath(target, cwd), [cwd, target]);
+  const dimKey = useMemo(() => makeChatImageDimensionKey(deviceId ?? "local", scopedCachePath), [deviceId, scopedCachePath]);
   const cachedThumbUrl = useMemo(
     () =>
       !localUrl && deviceId
@@ -173,6 +166,7 @@ export const ChatInlineImageThumb = memo(function ChatInlineImageThumb({
     [deviceId, localUrl, scopedCachePath],
   );
   const [remoteUrl, setRemoteUrl] = useState<string | null>(() => cachedThumbUrl);
+  const [dims, setDims] = useState<ImageIntrinsicDimensions | null>(() => getCachedChatImageDimensions(dimKey));
   const [retryNonce, setRetryNonce] = useState(0);
   const knownMissing = isChatImageKnownMissing(target, cwd);
   const [status, setStatus] = useState<"idle" | "loading" | "ready" | "error" | "gone">(() =>
@@ -205,9 +199,10 @@ export const ChatInlineImageThumb = memo(function ChatInlineImageThumb({
         ? getCachedChatThumbnailUrl(deviceId, scopedCachePath, DESKTOP_THUMB_DEFAULT_MAX_PX)
         : null;
     setRemoteUrl(cached);
+    setDims(getCachedChatImageDimensions(dimKey));
     setStatus(isChatImageKnownMissing(target, cwd) ? "gone" : localUrl || cached ? "ready" : "idle");
     if (localUrl || cached) setVisible(true);
-  }, [cwd, deviceId, localUrl, scopedCachePath, target]);
+  }, [cwd, deviceId, dimKey, localUrl, scopedCachePath, target]);
 
   useEffect(() => {
     if (localUrl || remoteUrl || visible || !ref.current) return;
@@ -258,6 +253,8 @@ export const ChatInlineImageThumb = memo(function ChatInlineImageThumb({
         if (dead) return;
         if (url) {
           setRemoteUrl(url);
+          const parsedDims = getCachedChatImageDimensions(dimKey);
+          if (parsedDims) setDims(parsedDims);
           setStatus("ready");
           return;
         }
@@ -277,7 +274,7 @@ export const ChatInlineImageThumb = memo(function ChatInlineImageThumb({
       dead = true;
       req.cancel();
     };
-  }, [agentKey, cwd, deviceId, localUrl, markGone, remoteUrl, retryNonce, scopedCachePath, target, visible]);
+  }, [agentKey, cwd, deviceId, dimKey, localUrl, markGone, remoteUrl, retryNonce, scopedCachePath, target, visible]);
 
   if (status === "gone") {
     if (!fallbackPath) return null;
@@ -313,41 +310,15 @@ export const ChatInlineImageThumb = memo(function ChatInlineImageThumb({
   }
   const name = normalizedTarget.split(/[\\/]/).filter(Boolean).pop() || normalizedTarget;
 
+  const cardStyle = useMemo(() => buildInlineImageCardStyle(dims) as CSSProperties | undefined, [dims]);
   return (
-    <button
-      ref={ref}
-      type="button"
-      className={`chat-img-card${status === "loading" || (!src && status !== "error") ? " loading" : ""}${status === "error" ? " is-retry" : ""}`}
-      title={status === "error" ? `预览加载超时，点击重试或查看 ${target}` : `查看图片 ${target}`}
-      onClick={() => {
-        if (status === "error" && !localUrl) {
-          setStatus("idle");
-          setRetryNonce((n) => n + 1);
-          return;
-        }
-        onOpenFile?.(target);
-      }}
-    >
+    <button ref={ref} type="button" data-has-dims={dims ? "true" : undefined} style={cardStyle} className={`chat-img-card${status === "loading" || (!src && status !== "error") ? " loading" : ""}${status === "error" ? " is-retry" : ""}`} title={status === "error" ? `预览加载超时，点击重试或查看 ${target}` : `查看图片 ${target}`} onClick={() => { if (status === "error" && !localUrl) { setStatus("idle"); setRetryNonce((n) => n + 1); return; } onOpenFile?.(target); }}>
       {src ? (
-        <img
-          src={src}
-          alt={name}
-          loading="lazy"
-          decoding="async"
-          {...{ [OPTIONAL_IMAGE_ATTR]: "" }}
-          onError={markGone}
-        />
+        <img src={src} alt={name} width={dims?.width} height={dims?.height} loading={isImmediateImageSrc(src) || Boolean(localUrl) ? "eager" : "lazy"} decoding={isImmediateImageSrc(src) ? "sync" : "async"} {...{ [OPTIONAL_IMAGE_ATTR]: "" }} onLoad={(e) => { const nw = e.currentTarget.naturalWidth, nh = e.currentTarget.naturalHeight; if (nw > 0 && nh > 0) { const next = recordCachedChatImageDimensions(dimKey, nw, nh); if (next && (dims?.width !== next.width || dims?.height !== next.height)) setDims(next); } }} onError={markGone} />
       ) : (
-        <span className="chat-img-skel">
-          <ImageIcon size={16} />
-          <span className="truncate">{status === "error" ? `重试预览 · ${name}` : name}</span>
-        </span>
+        <span className="chat-img-skel"><ImageIcon size={16} /><span className="truncate">{status === "error" ? `重试预览 · ${name}` : name}</span></span>
       )}
-      {showNamePill && src ? (
-        <span className="chat-img-name-pill truncate" aria-hidden="true">
-          {name}
-        </span>
-      ) : null}
+      {showNamePill && src ? <span className="chat-img-name-pill truncate" aria-hidden="true">{name}</span> : null}
     </button>
   );
 });
@@ -430,6 +401,15 @@ const DirectInlineImageThumb = memo(function DirectInlineImageThumb({
   const [hasError, setHasError] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
   const src = effectiveSrc ?? null;
+  const dimKey = useMemo(() => makeChatImageDimensionKey("direct", item.id), [item.id]);
+  const propDims = useMemo<ImageIntrinsicDimensions | null>(
+    () => (item.width && item.height && item.width > 0 && item.height > 0 ? { width: Math.round(item.width), height: Math.round(item.height) } : null),
+    [item.height, item.width],
+  );
+  const [cachedDims, setCachedDims] = useState<ImageIntrinsicDimensions | null>(() => propDims ?? getCachedChatImageDimensions(dimKey));
+  const dims = propDims ?? cachedDims;
+  useEffect(() => { if (!propDims) setCachedDims(getCachedChatImageDimensions(dimKey)); }, [dimKey, propDims]);
+  const cardStyle = useMemo(() => buildInlineImageCardStyle(dims) as CSSProperties | undefined, [dims]);
 
   useEffect(() => {
     if (src) {
@@ -470,45 +450,13 @@ const DirectInlineImageThumb = memo(function DirectInlineImageThumb({
   }, [hasError, item, onResolved, retryNonce, src]);
 
   return (
-    <button
-      type="button"
-      className={`chat-img-card${loading || (!src && !hasError) ? " loading" : ""}${hasError ? " is-retry" : ""}`}
-      title={hasError ? `加载失败，点击重试 ${item.name}` : `查看图片 ${item.name}`}
-      aria-label={hasError ? `重新加载图片 ${item.name}` : `查看图片 ${item.name}`}
-      onClick={() => {
-        if (hasError) {
-          item.onEvictSrc?.();
-          setHasError(false);
-          setRetryNonce((n) => n + 1);
-          return;
-        }
-        if (!src) return;
-        onOpen(item.id);
-      }}
-    >
+    <button type="button" data-has-dims={dims ? "true" : undefined} style={cardStyle} className={`chat-img-card${loading || (!src && !hasError) ? " loading" : ""}${hasError ? " is-retry" : ""}`} title={hasError ? `加载失败，点击重试 ${item.name}` : `查看图片 ${item.name}`} aria-label={hasError ? `重新加载图片 ${item.name}` : `查看图片 ${item.name}`} onClick={() => { if (hasError) { item.onEvictSrc?.(); setHasError(false); setRetryNonce((n) => n + 1); return; } if (!src) return; onOpen(item.id); }}>
       {src && !hasError ? (
-        <img
-          src={src}
-          alt={item.name}
-          loading="lazy"
-          decoding="async"
-          {...{ [OPTIONAL_IMAGE_ATTR]: "" }}
-          onError={() => {
-            onInvalidated(item.id, src);
-            setHasError(true);
-          }}
-        />
+        <img src={src} alt={item.name} width={dims?.width} height={dims?.height} loading={isImmediateImageSrc(src) ? "eager" : "lazy"} decoding={isImmediateImageSrc(src) ? "sync" : "async"} {...{ [OPTIONAL_IMAGE_ATTR]: "" }} onLoad={(e) => { const nw = e.currentTarget.naturalWidth, nh = e.currentTarget.naturalHeight; if (nw > 0 && nh > 0) { const next = recordCachedChatImageDimensions(dimKey, nw, nh); if (next && (dims?.width !== next.width || dims?.height !== next.height)) setCachedDims(next); } }} onError={() => { onInvalidated(item.id, src); setHasError(true); }} />
       ) : (
-        <span className="chat-img-skel">
-          <ImageIcon size={16} />
-          <span className="truncate">{hasError ? `重试预览 · ${item.name}` : item.name}</span>
-        </span>
+        <span className="chat-img-skel"><ImageIcon size={16} /><span className="truncate">{hasError ? `重试预览 · ${item.name}` : item.name}</span></span>
       )}
-      {showNamePill && src && !hasError ? (
-        <span className="chat-img-name-pill truncate" aria-hidden="true">
-          {item.name}
-        </span>
-      ) : null}
+      {showNamePill && src && !hasError ? <span className="chat-img-name-pill truncate" aria-hidden="true">{item.name}</span> : null}
     </button>
   );
 });

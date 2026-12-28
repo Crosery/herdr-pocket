@@ -99,6 +99,21 @@
   contain-intrinsic-width: auto none;
 }
 
+/* Windowed chat columns mounted via useChatWindow already bound the DOM row count;
+ * keep all mounted rows at content-visibility: visible so top-of-window rows never
+ * collapse to 44px intrinsic estimates and jump during scroll/shift. */
+.t3-chat-column[data-chat-windowed="true"] > .bubble-row,
+.t3-chat-column[data-chat-windowed="true"] > .act-group,
+.t3-chat-column[data-chat-windowed="true"] > .t3-inline-thought,
+.t3-chat-column[data-chat-windowed="true"] > .chat-cmd-card,
+.t3-chat-column:has(> [data-chat-spacer]) > .bubble-row,
+.t3-chat-column:has(> [data-chat-spacer]) > .act-group,
+.t3-chat-column:has(> [data-chat-spacer]) > .t3-inline-thought,
+.t3-chat-column:has(> [data-chat-spacer]) > .chat-cmd-card {
+  content-visibility: visible;
+  contain-intrinsic-size: none;
+}
+
 .chat-jump-bottom {
   position: absolute;
   left: 50%;
@@ -2266,6 +2281,21 @@
   min-width: 120px;
   min-height: 68px;
   padding: 10px 12px;
+}
+
+.chat-img-card[data-has-dims="true"] img {
+  aspect-ratio: var(--img-ar);
+}
+
+.chat-img-strip.is-solo .chat-img-card[data-has-dims="true"] {
+  width: min(280px, max(96px, calc(var(--img-w) + 10px)));
+  height: min(196px, max(64px, calc(var(--img-h) + 10px)));
+  padding: 4px;
+}
+
+.chat-img-strip.is-solo .chat-img-card[data-has-dims="true"] img {
+  width: var(--img-w);
+  height: var(--img-h);
 }
 
 .chat-img-skel {
