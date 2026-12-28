@@ -37,6 +37,7 @@ import { useSessionListPosition } from "./useSessionListPosition";
 import { agentSpace, agentTitle, canUseMobileChatUi } from "../../lib/format";
 import { horizontalPad } from "../../lib/layoutMetrics";
 import { resolveMobileAgentStatusKey } from "../../lib/mobileUiHelpers";
+import { CHAT_SCROLL_EVENT_THROTTLE_MS } from "../../lib/mobileScrollStability";
 import { solveMobileBottomBoundary } from "../../lib/mobileBottomBoundary";
 import { openAgentGuarded } from "../../lib/mobileNavGuard";
 import {
@@ -607,26 +608,7 @@ export function ExperimentalSessionsHub() {
           onArchivedHit={(hit) => { Keyboard.dismiss(); setToast(`历史会话「${hit.title || hit.sessionKey}」当前未在运行中`); }}
         />
       ) : (
-        <View style={{ flex: 1, marginBottom: bottomBoundary.listViewportBottomInset }}>
-          {/* In-flow condensed attention bar: appears ONLY once top 需要你 scrolls out of view (0px overlap with row 1). */}
-          {showQueuePill && totalNeedsYou > 0 ? (
-            <View style={{ paddingLeft: padLeft, paddingRight: padRight, paddingTop: 4, paddingBottom: 6 }}>
-              <Pressable
-                testID="experimental-queue-pill"
-                accessibilityRole="button"
-                accessibilityLabel={`还有 ${totalNeedsYou} 项需要你，点按直达下一条${nextAttentionTarget ? `：${nextAttentionTarget.label}` : ""}`}
-                onPress={() => { if (nextAttentionTarget) nextAttentionTarget.jump(); else scrollToTop(); }}
-                style={({ pressed }) => [styles.condensedAttentionBar, { backgroundColor: pressed ? p.accentPressed : p.accentContainer, borderColor: p.accentBorder }]}
-              >
-                <PocketStatusMark status="blocked" palette={p} size={16} />
-                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.accentText, flexShrink: 0 }}>待处理 {totalNeedsYou}</Text>
-                {nextAttentionTarget ? <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 12.5, color: p.ink }}>{nextAttentionTarget.label}</Text> : <View style={{ flex: 1 }} />}
-                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.accentText, flexShrink: 0 }}>下一条</Text>
-                <MaterialCommunityIcons name="chevron-right" size={15} color={p.accentText} />
-              </Pressable>
-            </View>
-          ) : null}
-
+        <View style={{ flex: 1, position: "relative", marginBottom: bottomBoundary.listViewportBottomInset }}>
           {NativeFlatList ? (
             <NativeFlatList
               ref={flatListRef}
@@ -638,7 +620,7 @@ export function ExperimentalSessionsHub() {
               onLayout={onListLayout}
               onScrollBeginDrag={onScrollBeginDrag}
               onContentSizeChange={onContentSizeChange}
-              scrollEventThrottle={32}
+              scrollEventThrottle={CHAT_SCROLL_EVENT_THROTTLE_MS}
               initialNumToRender={16}
               maxToRenderPerBatch={12}
               windowSize={7}
@@ -654,7 +636,7 @@ export function ExperimentalSessionsHub() {
               onLayout={onListLayout}
               onScrollBeginDrag={onScrollBeginDrag}
               onContentSizeChange={onContentSizeChange}
-              scrollEventThrottle={32}
+              scrollEventThrottle={CHAT_SCROLL_EVENT_THROTTLE_MS}
               style={{ flex: 1 }}
               refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={[p.primary]} />}
               scrollIndicatorInsets={{ bottom: bottomBoundary.listTailPadding }}
@@ -663,6 +645,38 @@ export function ExperimentalSessionsHub() {
               {listItems.map((item, index) => (<View key={item.id} onLayout={totalNeedsYou > 0 && index === totalNeedsYou ? measureQueueEnd : undefined}>{renderHubItem({ item })}</View>))}
             </ScrollView>
           )}
+
+          {/* Absolute overlay attention bar (0dp FlatList layout shift) with asymmetric hysteresis. */}
+          {showQueuePill && totalNeedsYou > 0 ? (
+            <View
+              testID="experimental-queue-pill-overlay"
+              pointerEvents="box-none"
+              style={[styles.queuePillOverlay, { paddingLeft: padLeft, paddingRight: padRight }]}
+            >
+              <Pressable
+                testID="experimental-queue-pill"
+                accessibilityRole="button"
+                accessibilityLabel={`还有 ${totalNeedsYou} 项需要你，点按直达下一条${nextAttentionTarget ? `：${nextAttentionTarget.label}` : ""}`}
+                onPress={() => { if (nextAttentionTarget) nextAttentionTarget.jump(); else scrollToTop(); }}
+                style={({ pressed }) => [
+                  styles.condensedAttentionBar,
+                  {
+                    backgroundColor: pressed ? p.accentPressed : p.accentContainer,
+                    borderColor: p.accentBorder,
+                    shadowColor: p.shadow,
+                    shadowOpacity: p.dark ? 0.24 : 0.1,
+                    elevation: p.dark ? 2 : 3,
+                  },
+                ]}
+              >
+                <PocketStatusMark status="blocked" palette={p} size={16} />
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.accentText, flexShrink: 0 }}>待处理 {totalNeedsYou}</Text>
+                {nextAttentionTarget ? <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontSize: 12.5, color: p.ink }}>{nextAttentionTarget.label}</Text> : <View style={{ flex: 1 }} />}
+                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.accentText, flexShrink: 0 }}>下一条</Text>
+                <MaterialCommunityIcons name="chevron-right" size={15} color={p.accentText} />
+              </Pressable>
+            </View>
+          ) : null}
         </View>
       )}
 
@@ -739,5 +753,6 @@ const styles = StyleSheet.create({
   createBtn: { width: 36, height: 36, borderRadius: 18, alignItems: "center", justifyContent: "center", marginLeft: 2 },
   card: { borderRadius: radius.card, borderWidth: StyleSheet.hairlineWidth, overflow: "hidden" },
   row: { flexDirection: "row", alignItems: "flex-start", gap: 12, paddingHorizontal: 16, paddingVertical: 12, minHeight: 64 },
-  condensedAttentionBar: { flexDirection: "row", alignItems: "center", gap: 8, minHeight: 40, paddingHorizontal: 12, paddingVertical: 8, borderRadius: radius.md, borderWidth: StyleSheet.hairlineWidth },
+  queuePillOverlay: { position: "absolute", top: 4, left: 0, right: 0, zIndex: 10 },
+  condensedAttentionBar: { flexDirection: "row", alignItems: "center", gap: 8, minHeight: 40, paddingHorizontal: 12, paddingVertical: 8, borderRadius: radius.md, borderWidth: StyleSheet.hairlineWidth, shadowRadius: 8, shadowOffset: { width: 0, height: 2 } },
 });

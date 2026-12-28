@@ -3,7 +3,7 @@ import {
   ScrollView, View, type FlatList, type FlatListProps, type LayoutChangeEvent,
   type NativeScrollEvent, type NativeSyntheticEvent,
 } from "react-native";
-import { shouldCondenseNeedsYouHeader } from "../../lib/mobileBottomBoundary";
+import { resolveNeedsYouQueuePillVisible } from "../../lib/mobileScrollStability";
 
 type CellProps<T> = ComponentProps<NonNullable<FlatListProps<T>["CellRendererComponent"]>>;
 
@@ -24,13 +24,18 @@ export function useSessionListPosition<T>(inSearch: boolean, totalNeedsYou: numb
 
   const updatePill = useCallback(() => {
     // A long virtualized queue may not have mounted its last row yet.
-    const show = (totalNeedsYou === 1 || needsYouBottomRef.current !== null) &&
-      shouldCondenseNeedsYouHeader({
-        totalNeedsYou,
-        scrollOffsetY: lastScrollYRef.current,
-        needsYouSectionBottomY: needsYouBottomRef.current,
-      });
-    setShowQueuePill(prev => prev === show ? prev : show);
+    const ready = totalNeedsYou === 1 || needsYouBottomRef.current !== null;
+    setShowQueuePill((prev) => {
+      const show =
+        ready &&
+        resolveNeedsYouQueuePillVisible({
+          currentlyVisible: prev,
+          totalNeedsYou,
+          scrollOffsetY: lastScrollYRef.current,
+          needsYouSectionBottomY: needsYouBottomRef.current,
+        });
+      return prev === show ? prev : show;
+    });
   }, [totalNeedsYou]);
 
   useLayoutEffect(() => {

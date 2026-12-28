@@ -43,6 +43,7 @@ import { MobilePluginSetupCard, readMobilePluginSetupCard } from "../../componen
 import { MobileInlineProjectProxyReceipt, MobileProjectOverviewStrip } from "../../components/MobileProjectBotProxyCard";
 import { MobileQuietBackgroundNoticeGroup } from "../../components/MobileQuietBackgroundNoticeGroup";
 import { createHeroScroll } from "../../lib/phoneHeroScroll";
+import { hasMeaningfulLayoutHeightChange } from "../../lib/mobileScrollStability";
 import { ExperimentalAssistantHub } from "../../components/experimental/ExperimentalAssistantHub";
 import { MobileChannelOriginMicro } from "../../components/MobileChannelOriginMicro";
 import { MobileAssistantMediaAttachments } from "../../components/MobileAssistantMediaAttachments";
@@ -896,15 +897,13 @@ const AssistantChatBody = memo(function AssistantChatBody({
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
   const lastHandledSendSeqRef = useRef(0);
 
-  const syncScrollFlow = useCallback(
-    (next: MobileChatScrollFlowState) => {
-      scrollFlowRef.current = next;
-      heroScroll?.update(next.scrollOffsetY);
-      atBottomRef.current = next.stickToBottom;
-      setShowJumpToLatest((prev) => (prev === next.showJumpToLatest ? prev : next.showJumpToLatest));
-    },
-    [atBottomRef, heroScroll],
-  );
+  const syncScrollFlow = useCallback((next: MobileChatScrollFlowState) => {
+    if (next === scrollFlowRef.current) return;
+    scrollFlowRef.current = next;
+    heroScroll?.update(next.scrollOffsetY);
+    atBottomRef.current = next.stickToBottom;
+    setShowJumpToLatest((prev) => (prev === next.showJumpToLatest ? prev : next.showJumpToLatest));
+  }, [atBottomRef, heroScroll]);
 
   const freshLiveIds = useMemo(() => {
     const trackerItems: LiveArrivalItem[] = items.map((it) => ({
@@ -977,7 +976,7 @@ const AssistantChatBody = memo(function AssistantChatBody({
 
   const handleListLayout = useCallback((e: LayoutChangeEvent) => {
     const nextHeight = e.nativeEvent.layout.height;
-    if (nextHeight > 0) syncScrollFlow(reduceChatScrollMetrics(scrollFlowRef.current, { offsetY: scrollFlowRef.current.scrollOffsetY, viewportHeight: nextHeight }));
+    if (hasMeaningfulLayoutHeightChange(scrollFlowRef.current.viewportHeight, nextHeight)) syncScrollFlow(reduceChatScrollMetrics(scrollFlowRef.current, { offsetY: scrollFlowRef.current.scrollOffsetY, viewportHeight: nextHeight }));
   }, [syncScrollFlow]);
 
   const handleScroll = useCallback(
