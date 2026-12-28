@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { AcpRouteFailure, type AcpDestination } from "./acpDeviceRouter.ts";
 import { ACP_CANCEL_RPC_TIMEOUT_MS, ACP_MAX_IMAGE_BASE64_CHARS, ACP_MAX_PROMPT_IMAGES, ASSISTANT_ATTACHMENT_LIMITS, formatUserModelDisplayName, normalizeAcpFallbacksOnPrimarySwitch, type AcpFallbackCandidate, type AcpPromptImageBlock, type AcpPromptStreamEvent, type AssistantAcpConfig, type AssistantTraceStep, type Device, type RpcParams, type RpcResult } from "@herdr-pocket/protocol";
 import type { ContentBlock, Llm, LlmRequest, LlmResult, Msg, ToolDef } from "./llm.ts";
 import { buildAcpRecoveryContext, formatAcpRoundPrompt } from "./acpRoundPrompt.ts";
@@ -731,7 +732,8 @@ export interface AcpBackedLlmDeps {
   sessionKey: string;
   timeoutMs: number;
   getAcpConfig: () => AssistantAcpConfig | undefined;
-  resolveHostDevice: () => Device | undefined;
+  resolveHostDevice: (cfg: AssistantAcpConfig, signal?: AbortSignal) => AcpDestination | Promise<AcpDestination>;
+  currentOwner?: (device: Device | undefined, cfg: AssistantAcpConfig) => boolean;
   callAcpPrompt: (deviceId: string, params: RpcParams<"acp.prompt">, rpcTimeoutMs: number) => Promise<RpcResult<"acp.prompt">>;
   callAcpCancel?: (deviceId: string, params: RpcParams<"acp.cancel">, rpcTimeoutMs?: number) => Promise<unknown>;
   registerStream?: (streamId: string, deviceId: string, onEvent: (event: AcpPromptStreamEvent) => void) => () => void;
@@ -803,11 +805,18 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
       });
     };
 
+    const recheckRoute = (device?: Device) => {
+      if (req.signal?.aborted) throw new Error("cancelled");
+      if (deps.currentOwner?.(device, cfg) === false || (deps.isAutoFailoverEnabled?.() ?? true) !== autoFailoverOn) {
+        throw new AcpRouteFailure("changed");
+      }
+    };
     const runHttpFallback = async (
       primaryTag: string,
       busyReason: string,
       noticeReasonLabel: string,
     ): Promise<LlmResult> => {
+      recheckRoute();
       deps.onBusy?.(formatAcpFallbackBusyLabel(busyReason));
       try {
         const fallbackRes = await deps.fallbackLlm!(req);
@@ -821,22 +830,15 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
       }
     };
 
-    const hostDev = deps.resolveHostDevice();
-    if (!hostDev) {
-      deps.onEvent?.(
-        "warn",
-        `ACP host unavailable; ${allowModelFallback && deps.fallbackLlm ? "falling back to model mode" : "failing"}`,
-      );
-      if (allowModelFallback && deps.fallbackLlm) {
-        return runHttpFallback(
-          `host_offline (${cfg.harness})`,
-          "host_offline",
-          `本地电脑离线（${cfg.harness} 不可用）`,
-        );
-      }
-      throw new Error("当前没有在线的电脑可运行本地智能体");
+    const target = deps.resolveHostDevice(cfg, req.signal);
+    const hostDev = target instanceof Promise ? await target : target;
+    if (req.signal?.aborted) throw new Error("cancelled");
+    if (!hostDev || hostDev instanceof AcpRouteFailure) {
+      const why = hostDev?.message ?? "当前没有在线的电脑可运行本地智能体";
+      deps.onEvent?.("warn", "ACP host unavailable");
+      if (allowModelFallback && deps.fallbackLlm) return runHttpFallback(`host_offline (${cfg.harness})`, "host_offline", hostDev?.message ?? `本地电脑离线（${cfg.harness} 不可用）`);
+      throw hostDev ?? new Error(why);
     }
-
     const currentRound = roundCounter++;
     deps.onBusy?.(currentRound > 0 ? "正在汇总结果…" : "正在思考…");
 
@@ -875,6 +877,12 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
     let streamedReasoning = "";
     const seenToolSteps = new Map<string, SeenAcpToolState>();
 
+    const explicit = autoFailoverOn && cfg.fallbacks?.length ? normalizeAcpFallbacksOnPrimarySwitch({
+      nextHarness: cfg.harness, nextModel: cfg.model, existingFallbacks: cfg.fallbacks, autoFailover: true,
+    }) : [];
+    const effectiveFallbacks = !autoFailoverOn ? [] : explicit.length ? explicit
+      : [...((await deps.resolveAutoFallbacks?.(hostDev.id, cfg.harness)) ?? [])];
+    recheckRoute(hostDev);
     let streamUnregistered = false;
     const rawUnregister = deps.registerStream?.(streamId, hostDev.id, (ev) => {
       if (req.signal?.aborted) return;
@@ -941,20 +949,6 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
     let cancelSent = false;
     let onAbort: (() => void) | undefined;
     let res: RpcResult<"acp.prompt">;
-    const sanitizedExplicitFallbacks: AcpFallbackCandidate[] =
-      autoFailoverOn && cfg.fallbacks?.length
-        ? normalizeAcpFallbacksOnPrimarySwitch({
-            nextHarness: cfg.harness,
-            nextModel: cfg.model,
-            existingFallbacks: cfg.fallbacks,
-            autoFailover: true,
-          })
-        : [];
-    const effectiveFallbacks: AcpFallbackCandidate[] = !autoFailoverOn
-      ? []
-      : sanitizedExplicitFallbacks.length
-        ? sanitizedExplicitFallbacks
-        : [...((await deps.resolveAutoFallbacks?.(hostDev.id, cfg.harness)) ?? [])];
     const clearCooldown = currentRound === 0 && deps.consumeClearCooldown?.() === true;
     try {
       const promptPromise = deps.callAcpPrompt(
@@ -1001,33 +995,13 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
           })
         : promptPromise);
     } catch (rpcErr) {
-      if (req.signal?.aborted) {
-        throw rpcErr instanceof Error ? rpcErr : new Error("cancelled");
-      }
-      if (
-        allowModelFallback &&
-        deps.fallbackLlm &&
-        !(rpcErr instanceof Error && /permission_required|auth_required|cancelled/.test(rpcErr.message))
-      ) {
-        const rpcMsg = clip(oneLine((rpcErr as Error).message ?? String(rpcErr ?? "")), 160);
-        const isRpcTimeout = /timed?[-_ ]?out|\btimeout\b|超时/i.test(rpcMsg);
-        if (isRpcTimeout) {
-          deps.clearStatefulSession?.(hostDev.id, deps.sessionKey, cfg.harness);
-          if (statefulSession && deps.shouldDeferFallbackOnStaleTimeout?.() === true) {
-            throw rpcErr;
-          }
-        }
-        deps.onEvent?.(
-          "warn",
-          `ACP prompt failed (${rpcMsg}); falling back to relay model mode`,
-        );
-        return runHttpFallback(
-          `acp_rpc_error (${cfg.harness}: ${rpcMsg})`,
-          rpcMsg,
-          formatAcpFallbackNoticeReason(cfg.harness, rpcMsg),
-        );
-      }
-      throw rpcErr;
+      if (req.signal?.aborted) throw rpcErr instanceof Error ? rpcErr : new Error("cancelled");
+      // A rejected transport is not a negative receipt. The remote command
+      // may already have run. Neither the cloud nor a new ACP session should
+      // silently replay it. Only a structured response below can opt in.
+      deps.clearStatefulSession?.(hostDev.id, deps.sessionKey, cfg.harness);
+      deps.onEvent?.("warn", "ACP prompt delivery unconfirmed");
+      throw new AcpRouteFailure("unconfirmed");
     } finally {
       if (onAbort && req.signal) {
         req.signal.removeEventListener("abort", onAbort);

@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
+  acpCatalogIssue,
+  acpRefreshNotice,
   formatAcpProbeStatus,
   type AcpHarnessInfoView,
   type AcpModelOptionView,
@@ -26,9 +28,12 @@ function retryScopeKey(deviceId: string | undefined, harnessId: string): string 
   return `${deviceId?.trim() || "__auto__"}::${harnessId}`;
 }
 
+const EMPTY_ROWS: AcpHarnessInfoView[] = [];
+const EMPTY_MODELS: AcpModelOptionView[] = [];
+
 function isNonRetryableHarness(h: AcpHarnessInfoView | undefined): boolean {
   if (!h) return false;
-  if (h.authRequired || h.probeStatus === "auth_required") return true;
+  if (acpCatalogIssue(h)) return true;
   if (!h.available && formatAcpProbeStatus(h).isMissing) return true;
   return false;
 }
@@ -40,24 +45,45 @@ export function useMobileAcpCatalog(opts: {
   onScanToast?: (text: string) => void;
 }) {
   const { enabled, activeDeviceId, activeHarness, onScanToast } = opts;
-  const [acpHarnesses, setAcpHarnesses] = useState<AcpHarnessInfoView[]>(() =>
-    getCachedAcpHarnesses(activeDeviceId),
-  );
-  const [acpLiveModels, setAcpLiveModels] = useState<AcpModelOptionView[]>(
-    () => getCachedAcpModelsMap(activeDeviceId)[activeHarness] ?? [],
-  );
+  // Read the owning cache during render. A retained local copy would keep
+  // positive models alive for at least one paint after switching computers.
+  const generation = useSyncExternalStore(subscribeAcpCatalogCache, getAcpCatalogClearGen);
+  const acpHarnesses = useSyncExternalStore(subscribeAcpCatalogCache, () => {
+    const rows = getCachedAcpHarnesses(activeDeviceId);
+    return rows.length ? rows : EMPTY_ROWS;
+  });
+  const acpLiveModels = useSyncExternalStore(subscribeAcpCatalogCache, () =>
+    getCachedAcpModelsMap(activeDeviceId)[activeHarness] ?? EMPTY_MODELS);
+  const acpIssue = acpCatalogIssue(acpHarnesses.find(h => h.id === activeHarness));
   const [scanningAcp, setScanningAcp] = useState(false);
   const [loadingAcpModels, setLoadingAcpModels] = useState(false);
   const [emptyRetryNonce, setEmptyRetryNonce] = useState(0);
 
-  const lastScopeRef = useRef({
-    deviceId: activeDeviceId,
-    harness: activeHarness,
-    clearGen: getAcpCatalogClearGen(),
-  });
+  const scanSeq = useRef(0);
+  // Each visit owns its callbacks, including A → B → A with identical IDs.
+  const scope = useMemo(() => ({ activeDeviceId, activeHarness, generation, enabled }),
+    [activeDeviceId, activeHarness, generation, enabled]);
+  const owner = useRef<typeof scope | null>(null);
   const modelReqSeqRef = useRef(0);
   const lastEmptyAtRef = useRef<Record<string, number>>({});
   const emptyRetryCountRef = useRef<Record<string, number>>({});
+
+  useLayoutEffect(() => {
+    owner.current = scope;
+    setLoadingAcpModels(false);
+    setScanningAcp(false);
+    lastEmptyAtRef.current = {};
+    emptyRetryCountRef.current = {};
+    return () => {
+      owner.current = null;
+      modelReqSeqRef.current++;
+      scanSeq.current++;
+    };
+  }, [scope]);
+
+  const canSelectAcp = (id = activeHarness) => enabled && owner.current === scope &&
+    generation === getAcpCatalogClearGen() &&
+    !acpCatalogIssue(getCachedAcpHarnesses(activeDeviceId).find(row => row.id === id));
 
   const loadModels = useCallback(
     async (force = false) => {
@@ -75,7 +101,7 @@ export function useMobileAcpCatalog(opts: {
         if (res.models.length > 0) {
           delete lastEmptyAtRef.current[sKey];
           delete emptyRetryCountRef.current[sKey];
-          setAcpLiveModels(res.models);
+          // The cache notification already published this model list.
         } else {
           lastEmptyAtRef.current[sKey] = Date.now();
           setEmptyRetryNonce((n) => n + 1);
@@ -96,61 +122,24 @@ export function useMobileAcpCatalog(opts: {
 
   const scanAcpHarnesses = useCallback(
     async (refresh = false) => {
+      const seq = ++scanSeq.current;
       setScanningAcp(true);
       try {
         const [res] = await Promise.all([
           fetchAcpHarnesses(activeDeviceId, refresh),
           refresh ? loadModelsRef.current(true) : Promise.resolve(),
         ]);
-        if (res.harnesses.length > 0) setAcpHarnesses(res.harnesses);
+        if (seq !== scanSeq.current || generation !== getAcpCatalogClearGen()) return;
         if (refresh && onScanToast) {
-          const count = res.harnesses.filter((h) => h.available).length;
-          onScanToast(count > 0 ? `已检测到 ${count} 款就绪智能体` : "暂未检测到已安装的本地智能体");
+          const latest = getCachedAcpHarnesses(activeDeviceId);
+          onScanToast(acpRefreshNotice(res, latest, activeHarness));
         }
       } finally {
-        setScanningAcp(false);
+        if (seq === scanSeq.current) setScanningAcp(false);
       }
     },
-    [activeDeviceId, onScanToast],
+    [activeDeviceId, activeHarness, generation, onScanToast],
   );
-
-  useEffect(() => {
-    const sync = () => {
-      const clearGen = getAcpCatalogClearGen();
-      const prev = lastScopeRef.current;
-      const clearGenChanged = prev.clearGen !== clearGen;
-      const deviceOrClearChanged = prev.deviceId !== activeDeviceId || clearGenChanged;
-      const harnessChanged = prev.harness !== activeHarness;
-      const latestHarnesses = getCachedAcpHarnesses(activeDeviceId);
-      const latestModels =
-        latestHarnesses.find((h) => h.id === activeHarness)?.models ??
-        getCachedAcpModelsMap(activeDeviceId)[activeHarness] ??
-        [];
-
-      if (deviceOrClearChanged || harnessChanged) {
-        lastScopeRef.current = { deviceId: activeDeviceId, harness: activeHarness, clearGen };
-        modelReqSeqRef.current += 1;
-        setLoadingAcpModels(false);
-        if (deviceOrClearChanged) setAcpHarnesses(latestHarnesses);
-        if (clearGenChanged) {
-          lastEmptyAtRef.current = {};
-          emptyRetryCountRef.current = {};
-        }
-        setAcpLiveModels(latestModels);
-        return;
-      }
-
-      if (latestHarnesses.length > 0) setAcpHarnesses(latestHarnesses);
-      if (latestModels.length > 0) {
-        const sKey = retryScopeKey(activeDeviceId, activeHarness);
-        delete lastEmptyAtRef.current[sKey];
-        delete emptyRetryCountRef.current[sKey];
-        setAcpLiveModels(latestModels);
-      }
-    };
-    sync();
-    return subscribeAcpCatalogCache(sync);
-  }, [activeDeviceId, activeHarness]);
 
   useEffect(() => {
     if (enabled) void scanAcpHarnesses(false);
@@ -159,14 +148,7 @@ export function useMobileAcpCatalog(opts: {
   useEffect(() => {
     if (!enabled || !activeHarness || loadingAcpModels) return;
     const fromScan = acpHarnesses.find((h) => h.id === activeHarness);
-    const immediate = fromScan?.models?.length
-      ? fromScan.models
-      : getCachedAcpModelsMap(activeDeviceId)[activeHarness];
-    if (immediate?.length) {
-      if (acpLiveModels !== immediate) setAcpLiveModels(immediate);
-      return;
-    }
-    if (isNonRetryableHarness(fromScan)) return;
+    if (acpLiveModels.length || isNonRetryableHarness(fromScan)) return;
     const sKey = retryScopeKey(activeDeviceId, activeHarness);
     const lastEmpty = lastEmptyAtRef.current[sKey];
     const retryAfterMs = getAcpModelsRetryAfterMs(activeHarness, activeDeviceId);
@@ -196,6 +178,7 @@ export function useMobileAcpCatalog(opts: {
   ]);
 
   return {
+    acpIssue, canSelectAcp,
     acpHarnesses,
     acpLiveModels,
     scanningAcp,

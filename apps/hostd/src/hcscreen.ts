@@ -1237,37 +1237,30 @@ export class HcScreens {
     }
   }
 
-  /**
-   * Types into a terminal the way the person at it would: raw bytes on an
-   * attached (not observing) stream, so text of any script arrives at once and
-   * in order. Reuses an open raw stream channel when attached.
-   * When `auto` is true and `hc` supports `AUTOMATIC_INPUT` on this channel,
-   * terminal protocol responses travel via `AUTOMATIC_INPUT (6)`.
-   */
-  async input(terminal: string, data: string, cols?: number, rows?: number, auto = false): Promise<void> {
+  /** Raw input uses the last attached channel, or one short-lived input
+   * channel. Guarded writes must revalidate *after* either path is ready. */
+  async input(terminal: string, data: string, cols?: number, rows?: number, auto = false,
+    guard?: Pick<PasteOptions, "verifyForeground" | "checkTarget">): Promise<void> {
     const active = this.activeRaw.get(terminal);
-    if (active?.size) {
-      let latest: { channel: number; cols: number; rows: number; bracketedPaste: boolean; automaticInput: boolean } | undefined;
-      for (const entry of active) latest = entry;
-      if (latest) {
-        const kind = auto && latest.automaticInput ? AUTOMATIC_INPUT : DATA;
-        if (!this.send(latest.channel, kind, Buffer.from(data, "utf8"))) {
-          throw new Error("terminal input pipe is closed or not writable");
-        }
-        return;
-      }
+    let latest: { channel: number; cols: number; rows: number; bracketedPaste: boolean; automaticInput: boolean } | undefined;
+    if (active) for (const channel of active) latest = channel;
+    const entry = latest ? undefined : this.openInputEntry(terminal, cols, rows);
+    const ch = latest ? latest.channel : await entry!.channel;
+    if (entry && !entry.closed && this.inputs.get(terminal) === entry) {
+      // A veto must leave neither an orphaned channel nor a timer leak.
+      this.refreshInputIdleTimer(terminal, entry, ch);
     }
-    const entry = this.openInputEntry(terminal, cols, rows);
-    const ch = await entry.channel;
-    if (entry.closed || this.inputs.get(terminal) !== entry) {
+    if (guard?.verifyForeground) await guard.verifyForeground();
+    if ((latest && !this.activeRaw.get(terminal)?.has(latest)) ||
+        (entry && (entry.closed || this.inputs.get(terminal) !== entry))) {
       throw new Error("terminal input channel closed");
     }
-    const kind = auto && entry.automaticInput ? AUTOMATIC_INPUT : DATA;
+    const kind = auto && (latest ?? entry)!.automaticInput ? AUTOMATIC_INPUT : DATA;
+    guard?.checkTarget?.();
     if (!this.send(ch, kind, Buffer.from(data, "utf8"))) {
-      this.closeInputEntry(terminal, entry, ch);
+      if (entry) this.closeInputEntry(terminal, entry, ch);
       throw new Error("terminal input pipe is closed or not writable");
     }
-    this.refreshInputIdleTimer(terminal, entry, ch);
   }
 
   stop(): void {

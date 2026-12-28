@@ -1,6 +1,6 @@
 import { handleAssistantActionDecisionHttp } from "./assistant/actionGuard.ts";
 import { handleTeaDeviceGrantHttp } from "./teaDeviceGrants.ts";
-import { resolveRelayAcpHarnesses, resolveRelayAcpModels, setBoundedRelayAcpCache, type RelayAcpHarnessesResponse, type RelayAcpModelsResponse, type RelayCachedDeviceHarnesses } from "./assistant/acpHostRouting.ts";
+import { resolveRelayAcpHarnesses, resolveRelayAcpModels, acceptRelayAcpCatalog, type RelayAcpHarnessesResponse, type RelayAcpModelsResponse, type RelayCachedDeviceHarnesses } from "./assistant/acpHostRouting.ts";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { WebSocketServer, WebSocket, type RawData } from "ws";
 import QRCode from "qrcode";
 import {
-  ACP_DISCOVERY_HTTP_TIMEOUT_MS,
+  ACP_DISCOVERY_HTTP_TIMEOUT_MS, ACP_ZERO_STATE_CACHE_TTL_MS, beginAcpDiscovery,
   ASSISTANT_ATTACHMENT_LIMITS,
   ASSISTANT_ATTACHMENTS_PREFIX,
   ASSISTANT_MEDIA_ASSET_ID_RE,
@@ -791,7 +791,7 @@ export class Relay {
         toViewers: (frame) => this.toViewers(frame), log: this.log,
         event: (e) => this.events.record(e), logs: (q) => this.events.query(q),
         acpHarnesses: (deviceId) => this.lastAcpHarnessesByDevice.get(deviceId)?.harnesses,
-        resolveAcpHarnesses: (deviceId) => this.resolveOrProbeAcpHarnesses(deviceId),
+        resolveAcpHarnesses: (deviceId, recheck) => this.resolveOrProbeAcpHarnesses(deviceId, recheck),
       },
     });
     this.socialProvisioner = this.buildSocialProvisioner(opts);
@@ -1305,9 +1305,9 @@ export class Relay {
    * on a cold cache (e.g. right after Relay restart or re-enabling Auto without opening Settings).
    * Single-flight deduplicated and bounded by `ACP_AUTO_FAILOVER_LAZY_PROBE_TIMEOUT_MS`.
    */
-  private async resolveOrProbeAcpHarnesses(deviceId: string): Promise<readonly AcpHarnessInfoView[]> {
-    const cached = this.lastAcpHarnessesByDevice.get(deviceId)?.harnesses;
-    if (cached && cached.length > 0) return cached;
+  private async resolveOrProbeAcpHarnesses(deviceId: string, recheck = false): Promise<readonly AcpHarnessInfoView[]> {
+    const cached = this.lastAcpHarnessesByDevice.get(deviceId);
+    if (!recheck && cached?.scannedAt && Date.now() - cached.scannedAt < ACP_ZERO_STATE_CACHE_TTL_MS) return cached.harnesses;
     const pending = this.acpHarnessProbeInFlight.get(deviceId);
     if (pending) return pending;
     const lastEmptyAt = this.acpHarnessEmptyProbeAt.get(deviceId) ?? 0;
@@ -1316,6 +1316,7 @@ export class Relay {
     }
     const dev = this.devices().find((d) => d.id === deviceId && d.kind === "host" && d.online);
     if (!dev) return [];
+    const read = beginAcpDiscovery(this.lastAcpHarnessesByDevice);
     const probe = this.callHost(
       deviceId,
       "acp.harnesses",
@@ -1325,13 +1326,8 @@ export class Relay {
       .then((result) => {
         if (Array.isArray(result?.harnesses) && result.harnesses.length > 0) {
           this.acpHarnessEmptyProbeAt.delete(deviceId);
-          setBoundedRelayAcpCache(this.lastAcpHarnessesByDevice, deviceId, {
-            deviceId: dev.id,
-            deviceName: dev.name,
-            harnesses: result.harnesses,
-            updatedAt: Date.now(),
-          });
-          return result.harnesses;
+          if (!this.devices().some(d => d.id === dev.id && d.online && d.createdAt === dev.createdAt)) return [];
+          return acceptRelayAcpCatalog(this.lastAcpHarnessesByDevice, dev, result.harnesses, false, read);
         }
         this.acpHarnessEmptyProbeAt.set(deviceId, Date.now());
         return [] as readonly AcpHarnessInfoView[];
@@ -1341,7 +1337,8 @@ export class Relay {
         return [] as readonly AcpHarnessInfoView[];
       })
       .finally(() => {
-        this.acpHarnessProbeInFlight.delete(deviceId);
+        read.finish();
+        if (this.acpHarnessProbeInFlight.get(deviceId) === probe) this.acpHarnessProbeInFlight.delete(deviceId);
       });
     this.acpHarnessProbeInFlight.set(deviceId, probe);
     return probe;

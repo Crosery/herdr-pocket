@@ -4,7 +4,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { availableParallelism, homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { snapReasoningLevel, ACP_PROBE_TIMEOUT_MS, type AcpPermissionMode, type AcpProbeStatus, type AcpPromptImageBlock } from "@herdr-pocket/protocol";
+import { AcpCatalogAuthority, catalogFailure, emptyHarness } from "./acpCatalogAuthority.ts";
+import { invalidateAcpHarness, type AcpHarnessHealth, snapReasoningLevel, ACP_PROBE_TIMEOUT_MS, type AcpPermissionMode, type AcpProbeStatus, type AcpPromptImageBlock } from "@herdr-pocket/protocol";
 import { stateDir } from "@herdr-pocket/update";
 import { BUILTIN_CLI_ACP_BRIDGE_JS, type BuiltinAcpBridgeKind } from "./acpBuiltinBridges.ts";
 import {
@@ -21,6 +22,7 @@ import {
   mergeAcpModelOptions,
   persistAcpSavedSessions,
   readAcpCatalogDiskCache,
+  readAcpCatalogState,
   resolveAcpCatalogCachePath,
   resolveAcpProbeFailureBackoffMs,
   resolveAcpProbeTimeoutMs,
@@ -107,6 +109,7 @@ export interface AcpModelOption {
   reasoning?: boolean;
 }
 export interface AcpHarnessInfo {
+  health?: AcpHarnessHealth;
   id: AcpHarnessId;
   label: string;
   available: boolean;
@@ -2021,14 +2024,9 @@ async function probeCliModelsFallback(
         const parsed = parseBuddyModelsJson(readFileSync(modelsPath, "utf8"), limit);
         if (parsed.length > 0) return parsed;
       } catch {
-        // fall through to atomic disk capability cache
+        // A failed local lookup is not a live directory.
       }
     }
-    const diskCached = readAcpCatalogDiskCache(config.id, env, limit);
-    if (diskCached?.models.length) {
-      return diskCached.models;
-    }
-    return [];
   }
   return [];
 }
@@ -2249,6 +2247,14 @@ class AcpSession {
       { hasConfigOptionsWithoutThought: this.config.length > 0 && !thoughtOption },
     );
   }
+  // currentModelId can outlive login. Never turn an explicitly empty
+  // inventory into a one-entry directory by re-adding the stale selection.
+  get emptyInventory() {
+    const entries = this.models.availableModels ?? this.models.models;
+    // The built-in adapter can run its implicit default without a picker.
+    if (this.isBuiltinBridge && this.models.currentModelId === "default") return false;
+    return Array.isArray(entries) && !entries.length && !list(this.option("model")?.options).length;
+  }
   get canSelect() { return !!this.option("model") || !!this.models.availableModels || this.capabilities.modelSelection === true; }
   get supportsImages() { return object(this.capabilities.promptCapabilities).image === true; }
   supports(name: string) {
@@ -2283,7 +2289,7 @@ class AcpSession {
       const parsed = parseCursorListAvailableModelsResult(res, this.wire.limits.maxModels);
       return parsed.length > 0 ? parsed : null;
     } catch (err) {
-      if (err instanceof Failure && err.reason === "auth_required") throw err;
+      if (catalogFailure(err, true)) throw err;
       return null;
     }
   }
@@ -2804,6 +2810,7 @@ export class AcpAssistantRunner {
   private readonly absorbedCatalog = new Map<string, { info: AcpHarnessInfo; updatedAt: number }>();
   private readonly absorbedByHarness = new Map<string, { info: AcpHarnessInfo; updatedAt: number }>();
   private readonly probeThrottle = new Map<string, AcpProbeThrottleState>();
+  private readonly authority = new AcpCatalogAuthority(this.catalog, this.absorbedCatalog, this.absorbedByHarness);
   private readonly catalogListeners = new Set<(info: AcpHarnessInfo) => void>();
   private closing?: Promise<void>;
 
@@ -3057,6 +3064,7 @@ export class AcpAssistantRunner {
       await Promise.all([...this.slots.values()].map((slot) => slot.session?.close()));
       this.slots.clear();
       this.catalog.clear();
+      this.authority.clear();
       this.absorbedCatalog.clear();
       this.absorbedByHarness.clear();
       this.probeThrottle.clear();
@@ -3096,7 +3104,9 @@ export class AcpAssistantRunner {
    * Passively absorbs real models & thinkingLevels observed from any live ACP session handshake
    * into memory + atomic disk cache without ever overwriting non-empty models with `[]`.
    */
-  private absorbLiveSessionCatalog(config: AcpHarnessConfig, cwd: string, session: AcpSession): void {
+  private absorbLiveSessionCatalog(config: AcpHarnessConfig, cwd: string, session: AcpSession, order: number, completed = false): void {
+    if (this.closing || this.authority.newer(config.id, order) || session.emptyInventory ||
+        (!completed && this.authority.denied(config.id))) return;
     const observed = session.catalog;
     if (observed.length === 0) return;
     const key = JSON.stringify(["probe", cwd, config.id]);
@@ -3118,6 +3128,8 @@ export class AcpAssistantRunner {
     });
     if (!merged) return;
     const now = this.now();
+    merged.nextInfo.health = "healthy";
+    this.authority.record(merged.nextInfo, order, now, useDisk && merged.changed ? preEnv : undefined);
     if (!this.closing) {
       remember(this.absorbedCatalog, key, { info: merged.nextInfo, updatedAt: now }, this.limits.maxCacheEntries);
       remember(this.absorbedByHarness, config.id, { info: merged.nextInfo, updatedAt: now }, this.limits.maxCacheEntries);
@@ -3127,7 +3139,7 @@ export class AcpAssistantRunner {
         if (entryKey === key || !entryKey.endsWith(suffix)) continue;
         const syncedModels = mergeAcpModelOptions(entry.info.models, merged.nextInfo.models, this.limits.maxModels);
         const syncedInfo: AcpHarnessInfo = {
-          ...entry.info, available: true, probeStatus: "installed",
+          ...entry.info, available: true, health: "healthy", authRequired: undefined, probeError: undefined, probeStatus: "installed",
           supportsModelSelect: merged.nextInfo.supportsModelSelect || syncedModels.length > 0,
           ...(merged.nextInfo.version && !entry.info.version ? { version: merged.nextInfo.version } : {}),
           ...(merged.nextInfo.supportsEffort !== undefined ? { supportsEffort: merged.nextInfo.supportsEffort } : {}),
@@ -3142,34 +3154,52 @@ export class AcpAssistantRunner {
       }
       remember(this.probeThrottle, key, { lastAttemptAt: now, lastSuccessAt: now, consecutiveFailures: 0, nextRetryAt: 0 }, this.limits.maxCacheEntries);
     }
-    if (merged.changed) {
-      if (useDisk && merged.nextInfo.models?.length) {
-        writeAcpCatalogDiskCache(config.id, { models: merged.nextInfo.models, supportsEffort: merged.nextInfo.supportsEffort, version: merged.nextInfo.version, updatedAt: now }, preEnv);
-      }
-      this.emitCatalogUpdate(merged.nextInfo);
-    }
+    if (merged.changed) this.emitCatalogUpdate(merged.nextInfo);
+  }
+
+  private recordRefusal(harness: AcpHarnessId, order: number, error: unknown) {
+    const config = this.adapters.get(harness);
+    const issue = catalogFailure(error);
+    if (this.closing || !config || !issue || this.authority.newer(harness, order)) return;
+    const info = invalidateAcpHarness(emptyHarness(config), issue);
+    const env = this.shouldUseDiskCatalogCache() ? buildOmpChildEnv(this.deps.env ?? process.env) : undefined;
+    this.authority.record(info, order, this.now(), env);
+    this.emitCatalogUpdate(info);
   }
 
   private async probe(config: AcpHarnessConfig, options: ProbeOptions) {
     const cwd = resolve(options.cwd ?? process.cwd());
     const key = JSON.stringify(["probe", cwd, config.id]);
     const preEnv = buildOmpChildEnv(this.deps.env ?? process.env);
-    const cached = this.catalog.get(key);
-    if (cached && !options.refresh) {
-      if (!(cached.info.models?.length) && !cached.info.authRequired && this.shouldUseDiskCatalogCache(preEnv)) {
-        const diskCached = readAcpCatalogDiskCache(config.id, preEnv, this.limits.maxModels);
-        if (diskCached?.models.length) {
-          cached.info = {
-            ...cached.info,
-            available: true,
-            probeStatus: cached.info.probeStatus ?? "installed",
-            supportsModelSelect: true,
-            ...(diskCached.version && !cached.info.version ? { version: diskCached.version } : {}),
-            ...(diskCached.supportsEffort !== undefined && cached.info.supportsEffort === undefined ? { supportsEffort: diskCached.supportsEffort } : {}),
-            models: diskCached.models,
-          };
+    const diskEnv = this.shouldUseDiskCatalogCache(preEnv) ? preEnv : undefined;
+    let disk: AcpCatalogDiskCacheEntry | null | undefined;
+    const readDisk = () => {
+      if (!diskEnv || this.authority.denied(config.id)) return null;
+      if (disk === undefined) {
+        const record = readAcpCatalogState(config.id, diskEnv, this.limits.maxModels);
+        if (record && "issue" in record) {
+          this.authority.restore(config, record.issue, record.updatedAt);
+          return null;
         }
+        disk = record;
       }
+      return disk;
+    };
+    const cached = this.catalog.get(key);
+    if (!options.refresh && !this.authority.has(config.id) && !cached) readDisk();
+    const denied = this.authority.denied(config.id);
+    if (denied && !options.refresh) {
+      const age = this.now() - denied.at;
+      const fresh = age >= 0 && age < this.limits.failedProbeTtlMs;
+      if (fresh || options.fastScan || options.staleWhileRevalidate) {
+        if (!fresh && !this.closing && !this.probes.has(key) && !shouldSkipBackgroundAcpReprobe({
+          now: this.now(), isHeavy: isHeavyAcpHarness(config.id), throttle: this.probeThrottle.get(key),
+          hasDiskModels: false, autoReprobeIntervalMs: this.effectiveAutoReprobeIntervalMs(config.id),
+        })) void this.probe(config, { cwd, refresh: true }).catch(() => {});
+        return structuredClone(denied.info);
+      }
+    }
+    if (cached && !options.refresh && !denied) {
       if (cached.expires > this.now()) return structuredClone(cached.info);
       if (options.staleWhileRevalidate) {
         if (!this.probes.has(key) && !this.closing && !shouldSkipBackgroundAcpReprobe({
@@ -3194,7 +3224,7 @@ export class AcpAssistantRunner {
       if (options.fastScan && !options.refresh) {
         const resolved = resolveHarnessExecutable(config, this.deps, preEnv);
         if (resolved) {
-          const diskCached = this.shouldUseDiskCatalogCache(preEnv) ? readAcpCatalogDiskCache(config.id, preEnv, this.limits.maxModels) : null;
+          const diskCached = readDisk();
           if (!options.fastScanDiskModelsOnly || Boolean(diskCached?.models.length)) {
             return structuredClone(buildFastScanHarnessSnapshot<AcpHarnessInfo>({
               id: config.id, label: config.label ?? config.id,
@@ -3206,12 +3236,10 @@ export class AcpAssistantRunner {
       }
       return structuredClone(await active);
     }
-    const info: AcpHarnessInfo = {
-      id: config.id, label: config.label ?? config.id, command: config.command, args: [...(config.args ?? [])],
-      available: false, supportsModelSelect: false, supportsSessionResume: false,
-    };
+    const info = emptyHarness(config);
     const resolved = resolveHarnessExecutable(config, this.deps, preEnv);
     if (!resolved) {
+      info.health = "unavailable";
       info.probeStatus = "missing_binary";
       info.probeError = "harness_unavailable";
       if (!this.closing) remember(this.catalog, key, { info, expires: this.now() + this.limits.failedProbeTtlMs }, this.limits.maxCacheEntries);
@@ -3222,7 +3250,7 @@ export class AcpAssistantRunner {
       info.args = resolved.displayArgs;
     }
     if (options.fastScan && !options.refresh) {
-      const diskCached = this.shouldUseDiskCatalogCache(preEnv) ? readAcpCatalogDiskCache(config.id, preEnv, this.limits.maxModels) : null;
+      const diskCached = readDisk();
       if (!options.fastScanDiskModelsOnly || Boolean(diskCached?.models.length)) {
         const fastInfo = buildFastScanHarnessSnapshot<AcpHarnessInfo>(info, diskCached);
         if (!this.closing && !this.probes.has(key) && !shouldSkipBackgroundAcpReprobe({
@@ -3248,11 +3276,13 @@ export class AcpAssistantRunner {
       consecutiveFailures: prevThrottle?.consecutiveFailures ?? 0,
       nextRetryAt: prevThrottle?.nextRetryAt ?? 0,
     }, this.limits.maxCacheEntries);
+    const order = this.authority.next();
     let sessionOpenTransientFailure = false;
     const probe = this.scheduleProbe(probeBudgetMs, async (signal, deadline) => {
       const launched = await launch(config, cwd, this.deps, this.limits, signal, true, undefined, preResolved);
       deadline.armOnSpawn(launched.wire);
-      const session = new AcpSession(config, launched.probeCwd ?? cwd, launched.wire, launched.injectedSystem);
+      const session = new AcpSession(config, launched.probeCwd ?? cwd, launched.wire, launched.injectedSystem,
+        undefined, undefined, undefined, launched.isBuiltinBridge);
       try {
         await session.initialize(signal, probeBudgetMs);
         deadline.reset();
@@ -3260,48 +3290,27 @@ export class AcpAssistantRunner {
         info.probeStatus = "installed";
         info.version = session.version;
         info.supportsSessionResume = session.canLoad || session.canResume;
-        let models = session.catalog;
-        let cursorListed = false;
+        let models = session.emptyInventory ? [] : session.catalog;
         if (!models.length && config.id === "cursor") {
-          try {
-            const cursorModels = await session.probeCursorModels(signal, probeBudgetMs);
-            if (cursorModels && cursorModels.length > 0) {
-              models = cursorModels;
-              cursorListed = true;
-            }
-          } catch (err) {
-            if (reasonOf(err) === "auth_required") {
-              info.available = false;
-              info.authRequired = true;
-              info.probeStatus = "auth_required";
-              info.probeError = "auth_required";
-              return info;
-            }
-          }
+          const cursorModels = await session.probeCursorModels(signal, probeBudgetMs);
+          if (cursorModels?.length) models = cursorModels;
         }
-        if (!models.length && !cursorListed) {
+        if (!models.length) {
           deadline.reset();
           // Some adapters only reveal choices in session/new, others require login first.
           await session.open(signal, undefined, undefined, probeBudgetMs).catch((err) => {
-            const reason = reasonOf(err);
-            if (reason === "auth_required") {
-              info.available = false;
-              info.authRequired = true;
-              info.probeStatus = "auth_required";
-              info.probeError = "auth_required";
-            } else {
-              sessionOpenTransientFailure = true;
-            }
+            if (catalogFailure(err, true)) throw err;
+            sessionOpenTransientFailure = true;
           });
           if (session.sessionId && session.supports("delete")) {
             deadline.reset();
             await session.wire.call("session/delete", { sessionId: session.sessionId }, signal, probeBudgetMs)
               .then(() => { session.sessionId = undefined; }, () => {});
           }
+          if (!sessionOpenTransientFailure && session.emptyInventory) return invalidateAcpHarness(info, "unavailable");
           models = session.catalog;
         }
         if (
-          !info.authRequired &&
           models.length === 0 &&
           !this.deps.spawn &&
           !resolved.displayArgs.includes("(builtin-acp)")
@@ -3320,7 +3329,6 @@ export class AcpAssistantRunner {
           }
         }
         if (
-          !info.authRequired &&
           models.length > 0 &&
           !this.deps.spawn &&
           !resolved.displayArgs.includes("(builtin-acp)") &&
@@ -3363,17 +3371,14 @@ export class AcpAssistantRunner {
             });
           }
         }
-        if (!info.authRequired && models.length === 0) {
-          const diskCached = this.shouldUseDiskCatalogCache(preEnv)
-            ? readAcpCatalogDiskCache(config.id, preEnv, this.limits.maxModels)
-            : null;
-          if (diskCached?.models.length) {
-            models = diskCached.models;
-            if (diskCached.supportsEffort !== undefined && info.supportsEffort === undefined) {
-              info.supportsEffort = diskCached.supportsEffort;
-            }
-          } else if (cached?.info.models?.length) {
-            models = cached.info.models;
+        if (!models.length) {
+          if (!sessionOpenTransientFailure) return invalidateAcpHarness(info, "unavailable");
+          // A transport failure (not an empty session/new) may display
+          // cached capability hints. It cannot renew their age or health.
+          const prior = readDisk() ?? cached?.info;
+          if (prior?.models?.length) {
+            models = prior.models;
+            info.supportsEffort = prior.supportsEffort;
           }
         }
         const anyModelHasLevels = models.some((m) => (m.thinkingLevels?.length ?? 0) > 0);
@@ -3385,18 +3390,7 @@ export class AcpAssistantRunner {
         }
         info.models = models;
         info.supportsModelSelect = session.canSelect || models.length > 0;
-        if (!info.authRequired && models.length > 0 && this.shouldUseDiskCatalogCache(preEnv)) {
-          writeAcpCatalogDiskCache(
-            config.id,
-            {
-              models,
-              supportsEffort: info.supportsEffort,
-              version: info.version,
-              updatedAt: this.now(),
-            },
-            preEnv,
-          );
-        }
+        if (!sessionOpenTransientFailure) info.health = "healthy";
         return info;
       } finally {
         deadline.clear();
@@ -3405,11 +3399,9 @@ export class AcpAssistantRunner {
     }).catch((err) => {
       const reason = reasonOf(err);
       info.probeError = reason;
-      if (reason === "auth_required") {
-        info.available = false;
-        info.authRequired = true;
-        info.probeStatus = "auth_required";
-      } else if (reason === "timeout" || reason === "first_token_timeout") {
+      const issue = catalogFailure(err, true);
+      if (issue) return invalidateAcpHarness(info, issue);
+      if (reason === "timeout" || reason === "first_token_timeout") {
         info.probeStatus = "timeout";
       } else if (reason === "cancelled" || reason === "closed") {
         info.probeStatus = "cancelled";
@@ -3420,8 +3412,12 @@ export class AcpAssistantRunner {
       }
       return info;
     }).then((result) => {
+      this.probes.delete(key);
+      const superseded = this.authority.newer(config.id, order);
+      if (superseded) return superseded;
       const settledAt = this.now();
-      const failed = !result.available || Boolean(result.probeError) || (sessionOpenTransientFailure && !(result.models && result.models.length > 0));
+      if (!this.closing) this.authority.record(result, order, settledAt, diskEnv);
+      const failed = !result.available || Boolean(result.probeError) || sessionOpenTransientFailure;
       const curThrottle = this.probeThrottle.get(key);
       if (failed) {
         const failures = (curThrottle?.consecutiveFailures ?? 0) + 1;
@@ -3432,20 +3428,15 @@ export class AcpAssistantRunner {
       }
       // Never poison the 5-minute catalog cache with an empty model list after a transient session/new failure.
       const ttl = result.available
-        ? (sessionOpenTransientFailure && !(result.models && result.models.length > 0)
-            ? this.limits.transientProbeTtlMs
-            : this.limits.catalogTtlMs)
+        ? (sessionOpenTransientFailure ? this.limits.transientProbeTtlMs : this.limits.catalogTtlMs)
         : result.probeStatus === "missing_binary" || result.probeStatus === "auth_required"
           ? this.limits.failedProbeTtlMs
           : this.limits.transientProbeTtlMs;
       if (!this.closing && ttl > 0) {
         remember(this.catalog, key, { info: result, expires: settledAt + ttl }, this.limits.maxCacheEntries);
       }
-      if (!this.closing && result.available && result.models && result.models.length > 0) {
-        this.emitCatalogUpdate(result);
-      }
-      this.probes.delete(key);
-      return result;
+      if (!this.closing && result.health) this.emitCatalogUpdate(result);
+      return this.authority.denied(config.id)?.info ?? result;
     });
     this.probes.set(key, probe);
     return structuredClone(await probe);
@@ -3472,7 +3463,7 @@ export class AcpAssistantRunner {
       () => this.deps.onSessionsChange?.(this.snapshotSessions()));
   }
 
-  private async attach(slot: Slot, request: AcpSessionRequest, signal: AbortSignal, lease?: SavedSessionLease) {
+  private async attach(slot: Slot, request: AcpSessionRequest, signal: AbortSignal, lease?: SavedSessionLease, catalogOrder = this.authority.next()) {
     const { harness, sessionKey } = request;
     const cwd = resolve(request.cwd ?? process.cwd());
     const config = this.adapters.get(harness);
@@ -3533,7 +3524,7 @@ export class AcpAssistantRunner {
       }
       if (signal.aborted) throw new Failure("cancelled");
       lease.check();
-      this.absorbLiveSessionCatalog(config, cwd, session);
+      this.absorbLiveSessionCatalog(config, cwd, session, catalogOrder);
       if (session.canLoad || session.canResume) {
         const prior = observed?.sessionId === session.sessionId ? observed : undefined;
         const replayBytes = Math.max(prior?.approxBytes ?? 0, session.loadReplayBytes);
@@ -3548,7 +3539,7 @@ export class AcpAssistantRunner {
     lease.check();
     await session.configure(request, signal);
     lease.check();
-    this.absorbLiveSessionCatalog(config, cwd, session);
+    this.absorbLiveSessionCatalog(config, cwd, session, catalogOrder);
     return session;
   }
 
@@ -3557,10 +3548,12 @@ export class AcpAssistantRunner {
     if (!string(request.sessionId) || !string(request.sessionKey)) return Promise.reject(new Failure("invalid_request"));
     const cwd = resolve(request.cwd ?? process.cwd());
     return this.schedule(JSON.stringify([cwd, request.sessionKey]), request.signal, async (slot, signal) => {
+      const order = this.authority.next();
       try {
-        const session = await this.attach(slot, request, signal);
+        const session = await this.attach(slot, request, signal, undefined, order);
         return { cwd, harness: session.harness, sessionKey: request.sessionKey, sessionId: session.sessionId! };
       } catch (error) {
+        if (!signal.aborted) this.recordRefusal(request.harness, order, error);
         await slot.session?.close();
         delete slot.session;
         throw error;
@@ -3655,12 +3648,13 @@ export class AcpAssistantRunner {
             if (signal.aborted) return failure("cancelled");
             lease.replace();
           }
+          let catalogOrder = this.authority.next();
           let hadAutoLoadedSession = !shouldRotate && !!existingSaved;
           try {
             const target = { ...request, ...candidate, cwd, sessionId: explicitSessionId, forceNewSession: shouldRotate };
             let session: AcpSession;
             try {
-              session = await this.attach(slot, target, signal, lease);
+              session = await this.attach(slot, target, signal, lease, catalogOrder);
             } catch (error) {
               const reason = recoveryReason(error);
               if (!reason || !hadAutoLoadedSession || !lease.current() || request.sessionId || signal.aborted || turn.unsafeToRetry) throw error;
@@ -3671,7 +3665,7 @@ export class AcpAssistantRunner {
               hadAutoLoadedSession = false;
               shouldRotate = true;
               sessionRotationReason = reason;
-              session = await this.attach(slot, { ...target, forceNewSession: true }, signal, lease);
+              session = await this.attach(slot, { ...target, forceNewSession: true }, signal, lease, catalogOrder);
             }
             // If an auto-resumed legacy session replayed more bytes/images than allowed for this sessionKey,
             // evict it right away and open a clean session/new before prompting.
@@ -3688,16 +3682,17 @@ export class AcpAssistantRunner {
               delete slot.session;
               if (signal.aborted) throw new Failure("cancelled");
               lease.replace();
-              session = await this.attach(slot, { ...target, forceNewSession: true }, signal, lease);
+              session = await this.attach(slot, { ...target, forceNewSession: true }, signal, lease, catalogOrder);
             }
             if (shouldRotate && !request.forceNewSession && candidate.harness === request.harness) {
               turn.request = withRecoveryContext(request);
             }
             notify({ type: "ready" });
             lease.check();
+            catalogOrder = this.authority.next();
             const stopReason = await session.prompt(turn, signal);
             const activeCfg = this.adapters.get(candidate.harness);
-            if (activeCfg) this.absorbLiveSessionCatalog(activeCfg, cwd, session);
+            if (activeCfg) this.absorbLiveSessionCatalog(activeCfg, cwd, session, catalogOrder, true);
             // Update persisted ACP session volume telemetry so future turns auto-rotate before bloat stalls.
             if ((session.canLoad || session.canResume) && lease.current()) {
               const prev = lease.check();
@@ -3719,6 +3714,7 @@ export class AcpAssistantRunner {
             };
           } catch (error) {
             const reason = signal.aborted ? "cancelled" : reasonOf(error);
+            if (!signal.aborted) this.recordRefusal(candidate.harness, catalogOrder, error);
             const attempt: AcpAttempt = { ...candidate, status: "failed", reason };
             attempted.push(attempt);
             // A settled model refusal leaves the thread usable. Timed-out and cancelled peers

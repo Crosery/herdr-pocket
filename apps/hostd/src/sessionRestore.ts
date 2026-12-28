@@ -35,6 +35,7 @@ import { IS_WINDOWS, programName } from "./platform.ts";
 import { argvSessionId } from "./sessionhint.ts";
 import { TransientRecoveryRetry, isTransientModeAShellRace, rollbackPreSendModeAFailure, type PreparedLaunch as RawPreparedLaunch } from "./sessionRecoveryRetry.ts";
 import { base } from "./util.ts";
+import { readRestoreExtras, recoverySnapshot } from "./restoreListSnapshot.ts";
 import { boundedMap } from "./boundedMap.ts";
 import { adoptCrashCuts, continueAfterLaunch, normalizeTsMs, waitForWakeReady, type ContinueLaunch, type RestartContinueOptions } from "./restartContinue.ts";
 
@@ -299,6 +300,8 @@ export interface SessionRestorerDeps extends RestartContinueOptions {
   installedLaunchers: () => Promise<string[]>;
   /** Re-collects current live agents (after refreshing `hc`). */
   collectAgents: () => Agent[];
+  /** Local snapshot for the read-only fast path while boot discovery is active. */
+  publishedAgents?: () => readonly Agent[];
   /** Structured logging hook. */
   log: (level: "debug" | "info" | "warn" | "error", msg: string, data?: Record<string, unknown>) => void;
   /** Testability hooks. */
@@ -697,11 +700,11 @@ export function sortEntriesForRecovery(entries: readonly PersistedAgentEntry[]):
 }
 
 /** Parses a single shell line (ANSI & RPROMPT stripped) to extract prompt match & any text after the prompt. */
-function parseShellPromptLine(rawLine: string): { isPrompt: boolean; trailing: string } {
+export function parseShellPromptLine(rawLine: string, includeRight = false): { isPrompt: boolean; trailing: string } {
   const clean = rawLine.replace(ANSI_ESCAPE_RE, "").trimEnd();
   if (!clean.trim()) return { isPrompt: false, trailing: "" };
   // Strip right-aligned RPROMPT segments separated from the left prompt by >= 4 spaces.
-  const main = clean.replace(/\s{4,}\S.*$/, "").trim();
+  const main = (includeRight ? clean : clean.replace(/\s{4,}\S.*$/, "")).trim();
   if (!main) return { isPrompt: false, trailing: "" };
 
   // 1. Oh-My-Zsh leading arrow (`➜  dir git:(main) ✗ [cmd]`).
@@ -777,23 +780,6 @@ export function hasPriorShellPrompts(screenText: string): boolean {
     }
   }
   return false;
-}
-
-/** Races an auxiliary async query against a hard timeout, always clearing the timer to avoid handle leaks. */
-async function withBoundedTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
-  if (timeoutMs <= 0) return promise.catch(() => fallback);
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    return await Promise.race([
-      promise.catch(() => fallback),
-      new Promise<T>((resolve) => {
-        timer = setTimeout(() => resolve(fallback), timeoutMs);
-        timer.unref?.();
-      }),
-    ]);
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 function parseWhereParts(where?: string): { spaceName?: string; tabName?: string } {
@@ -1520,6 +1506,7 @@ export class AgentSessionRestorer {
       const native = this.activityOf(t);
       if (native) this.nativeActivity.set(addr, native);
       const agent = byLocal.get(addr);
+      if (agent?.modelHandoff?.phase === "resuming") continue; // Not an exit or a new recovery candidate.
       const bareShell = isActualBareShell(t, agent);
 
       // Self-heal legacy / externally created top-level workspace terminals that lack `keep: true`.
@@ -2318,11 +2305,8 @@ export class AgentSessionRestorer {
       return fields.some((f) => typeof f === "string" && f.toLowerCase().includes(queryLower));
     };
 
-    const liveTerms = this.deps.getTerminals();
-    const liveAgents = this.deps.collectAgents();
-    const liveByLocal = new Map(liveAgents.filter((a) => a.source === "hc").map((a) => [a.localId, a] as const));
-    const { activeSessionKeys, activeCanonicalIds } = this.collectLiveOccupancy(liveTerms, liveAgents);
-
+    const localOnly = this.isAutoRecoveryActive();
+    const initialTerms = this.deps.getTerminals();
     const rebooted = this.hasRebooted();
     const boot = this.bootKey();
     const now = this.now();
@@ -2332,15 +2316,22 @@ export class AgentSessionRestorer {
         (isTrackableHarnessName(e.harness) || Boolean(e.sessionKey)) &&
         (e.keep !== false || Boolean(e.sessionKey || e.sessionId || e.cachedResumeArgv?.length)) &&
         now - e.lastSeenAt <= RESPAWN_WINDOW_MS &&
-        !(liveTerms.get(e.address) && (!liveTerms.get(e.address)!.state || liveTerms.get(e.address)!.state === "live")),
+        !(initialTerms.get(e.address) && (!initialTerms.get(e.address)!.state || initialTerms.get(e.address)!.state === "live")),
     );
-    const auxTimeoutMs = this.deps.restoreListAuxTimeoutMs ?? RESTORE_LIST_AUX_TIMEOUT_MS;
-    const [installed, prefetchedAllList] = await Promise.all([
-      withBoundedTimeout(this.deps.installedLaunchers(), auxTimeoutMs, [] as string[]),
-      hasMissingRecentEntry
-        ? withBoundedTimeout(this.deps.listAllTerminals(), auxTimeoutMs, null as HcTerminal[] | null)
-        : Promise.resolve(undefined),
-    ]);
+    const unifloReady = Boolean(
+      this.deps.unifloReady?.() && (this.deps.queryUnifloSessions || this.deps.listRecentUnifloSessions),
+    );
+    const history = includeUniflo && unifloReady ? {
+      query: buildUnifloSearchQuery(queryStr || undefined, harnessFilter || undefined, cwdNorm || undefined),
+      limit: Math.min(Math.max(maxItems * 3, 60), 180),
+    } : undefined;
+    const [installed, all, recent] = await readRestoreExtras(
+      this.deps, localOnly, this.deps.restoreListAuxTimeoutMs ?? RESTORE_LIST_AUX_TIMEOUT_MS, hasMissingRecentEntry, history,
+    );
+    const liveTerms = this.deps.getTerminals();
+    const liveAgents = localOnly ? recoverySnapshot(this.deps, liveTerms) : this.deps.collectAgents();
+    const liveByLocal = new Map(liveAgents.filter(a => a.source === "hc").map(a => [a.localId, a] as const));
+    const { activeSessionKeys, activeCanonicalIds } = this.collectLiveOccupancy(liveTerms, liveAgents);
     const installedSet = new Set(installed.map((x) => x.toLowerCase()));
 
     const canHarnessResume = (harness: string, hasCached: boolean, hasSid: boolean): boolean => {
@@ -2358,12 +2349,7 @@ export class AgentSessionRestorer {
     const items: RestorableSession[] = [];
     const listed = new Map(Object.entries(this.state.entries));
     const seenSessionKeys = new Set<string>([...activeSessionKeys, ...activeCanonicalIds]);
-    let allTermsByAddr: Map<string, HcTerminal> | null | undefined =
-      prefetchedAllList === undefined
-        ? undefined
-        : prefetchedAllList
-          ? new Map(prefetchedAllList.map((t) => [t.address, t] as const))
-          : null;
+    const allTermsByAddr = all && new Map(all.map(t => [t.address, t] as const));
     let prunedCleanExits = false;
 
     for (const entry of Object.values(this.state.entries).sort((a, b) => b.lastSeenAt - a.lastSeenAt)) {
@@ -2424,18 +2410,11 @@ export class AgentSessionRestorer {
       if (now - entry.lastSeenAt > RESPAWN_WINDOW_MS) continue;
       const hasRecoveryIdentity = Boolean(entry.sessionKey || entry.sessionId || entry.cachedResumeArgv?.length);
       if (entry.keep === false && !hasRecoveryIdentity && !fromPriorBoot) {
+        if (localOnly) continue;
         // Ephemeral non-kept process with zero session identity that already vanished: prune to keep restore.list fast.
         delete this.state.entries[entry.address];
         prunedCleanExits = true;
         continue;
-      }
-      if (allTermsByAddr === undefined) {
-        const allList = await withBoundedTimeout(
-          this.deps.listAllTerminals(),
-          auxTimeoutMs,
-          null as HcTerminal[] | null,
-        );
-        allTermsByAddr = allList ? new Map(allList.map((t) => [t.address, t] as const)) : null;
       }
       if (allTermsByAddr) {
         const deadT = allTermsByAddr.get(entry.address);
@@ -2523,16 +2502,7 @@ export class AgentSessionRestorer {
       }
     }
 
-    const unifloReady = Boolean(
-      this.deps.unifloReady?.() && (this.deps.queryUnifloSessions || this.deps.listRecentUnifloSessions),
-    );
-
-    if (includeUniflo && unifloReady && items.length < maxItems) {
-      const fetchLimit = Math.min(Math.max(maxItems * 3, 60), 180);
-      const unifloQ = buildUnifloSearchQuery(queryStr || undefined, harnessFilter || undefined, cwdNorm || undefined);
-      const recent = this.deps.queryUnifloSessions
-        ? await withBoundedTimeout(this.deps.queryUnifloSessions(unifloQ, fetchLimit), auxTimeoutMs, [] as SessionInfo[])
-        : await withBoundedTimeout(this.deps.listRecentUnifloSessions!(fetchLimit), auxTimeoutMs, [] as SessionInfo[]);
+    if (recent.length && items.length < maxItems) {
       for (const s of recent) {
         if (items.length >= maxItems) break;
         if (!s.key || s.parent) continue;
