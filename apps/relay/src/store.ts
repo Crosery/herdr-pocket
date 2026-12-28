@@ -234,6 +234,11 @@ export class Store {
     return new TeaStore(this.db, sealer ?? this.defaultSealer());
   }
 
+  /** Exposes the shared SQLite handle for cohesive peer stores (OAuth, E2EE vault, tenant bindings). */
+  database(): DatabaseSync {
+    return this.db;
+  }
+
   // Settings changed at run time (e.g. from the app): one JSON value per key.
 
   getSetting<T>(key: string): T | undefined {

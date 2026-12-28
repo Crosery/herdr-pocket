@@ -1,0 +1,40 @@
+[Unit]
+Description=Herdr Pocket Official Relay (Hardened 4C4G 20Mbps)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=herdr-pocket
+Group=herdr-pocket
+WorkingDirectory=/opt/herdr-pocket
+EnvironmentFile=/etc/herdr-pocket/relay.env
+ExecStart=/usr/bin/node --no-warnings apps/relay/src/main.ts
+Restart=always
+RestartSec=3
+TimeoutStopSec=20
+
+# Strict resource caps tailored for a 4 vCPU / 4 GiB RAM host.
+MemoryHigh=2048M
+MemoryMax=2560M
+CPUQuota=300%
+TasksMax=256
+LimitNOFILE=16384
+
+# Filesystem & privilege sandboxing.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictNamespaces=true
+SystemCallArchitectures=native
+ReadWritePaths=/var/lib/herdr-pocket
+
+[Install]
+WantedBy=multi-user.target

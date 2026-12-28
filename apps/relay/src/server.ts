@@ -105,15 +105,8 @@ import {
 } from "@herdr-pocket/protocol";
 import { VERSION } from "@herdr-pocket/update";
 import { Store, type PairCodeRow } from "./store.ts";
-import {
-  authenticateRequest,
-  sameViewer,
-  canMutateTeaFederationConfig,
-  readHttpBody as readBody,
-  readHttpJson as readJson,
-  safeEqual,
-  toLegacyAuth,
-} from "./httpAuth.ts";
+import { authenticateRequest, sameViewer, canMutateTeaFederationConfig, readHttpBody as readBody, readHttpJson as readJson, safeEqual, toLegacyAuth } from "./httpAuth.ts";
+import { OfficialServerController, type OfficialServerOptions } from "./officialServerController.ts";
 import { RelayBinaryPortalQueue } from "./binaryPortalQueue.ts";
 import { cancelRelayHostGrace, disposeRelayHostGrace, handleRelayHostConnect, handleRelayHostDisconnect, recordRelayStreamParams } from "./hostResumeGrace.ts";
 import { TeaHttpError, TeaStore, type TeaPeerConsultRecord } from "./teaStore.ts";
@@ -275,9 +268,10 @@ export interface RelayOptions {
   connectorProbe?: ConnectorProbeFn; connectorDynamicFetch?: typeof fetch; connectorDynamicLookup?: LookupFn; githubOAuthClientId?: string; connectorQuickAuthFetch?: typeof fetch; connectorQuickAuthLookup?: LookupFn; connectorQuickAuthPollIntervalMs?: number;
   socialProvisionFetch?: typeof fetch; socialProvisionPollIntervalMs?: number; feishuUserOAuthFetch?: typeof fetch; feishuUserOAuthPollIntervalMs?: number; feishuBridgeFetch?: typeof fetch;
   pluginModelFetchImpl?: typeof fetch; pluginModelLookup?: LookupFn; pluginModelAllowTestLoopbackOrigins?: ReadonlySet<string>; pluginModelSyncIntervalMs?: number;
+  /** Official server hardening options (OSS CDN offload, OAuth 2.0 login, E2EE vault, fast file transfer). */
+  official?: OfficialServerOptions;
   /** Isolated SDK transport for integration tests, never read from settings or the environment. */
-  pluginTestTransport?: { fetchImpl: typeof fetch; origins: ReadonlySet<string> };
-}
+  pluginTestTransport?: { fetchImpl: typeof fetch; origins: ReadonlySet<string> }; }
 
 interface Conn {
   ws: WebSocket;
@@ -644,6 +638,7 @@ export class Relay {
   readonly memoryMesh: ReturnType<Store["memoryMesh"]>;
   readonly turnMailbox: ReturnType<Store["turnMailbox"]>;
   readonly tea: TeaStore;
+  readonly official: OfficialServerController;
   private readonly teaFedRateLimiter: TeaFederationRateLimiter;
   private readonly teaFedPullLastAt = new Map<string, number>();
   private readonly teaFedPullInFlight = new Map<string, Promise<void>>();
@@ -740,6 +735,7 @@ export class Relay {
       dbPath: opts.dbPath,
     });
     this.tea = this.store.tea(sealer);
+    this.official = new OfficialServerController({ db: this.store.database(), getPublicUrl: (req) => req ? this.publicUrl(req) : (this.opts.publicUrl ?? "http://127.0.0.1"), authenticateLegacy: (req, url) => this.authenticate(req, url), callHost: (to, method, params, timeoutMs) => this.callHost(to, method, params, timeoutMs), ...opts.official });
     this.teaFedRateLimiter = new TeaFederationRateLimiter(opts.federationRateLimitMax ? { maxRequests: opts.federationRateLimitMax } : undefined);
     this.unregisterTeaTools = registerTeaToolsRuntime(this.createTeaToolsRuntime());
     this.config = new ConfigStore(this.store, sealer, {
@@ -1715,6 +1711,8 @@ export class Relay {
         sendError(res, 400, "bad_request", "无效的下载地址");
         return;
       }
+      const cdnUrl = this.official.mediaOffload.resolvePublicReleaseCdnUrl(tag, asset);
+      if (cdnUrl) { res.writeHead(302, { Location: cdnUrl, "Cache-Control": "public, max-age=300" }).end(); return; }
       await this.releases.handleDownload(req, res, tag, asset);
       return;
     }
@@ -1992,6 +1990,7 @@ export class Relay {
       return;
     }
 
+    if (await this.official.handleHttp(req, res, path, url)) return;
     // Everything below needs a device token (or the admin token where noted).
     const auth = this.authenticate(req, url);
 

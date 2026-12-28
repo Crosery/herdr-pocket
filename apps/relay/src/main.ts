@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { Relay } from "./server.ts";
 import { describeSetup } from "./setup.ts";
-import { loadModelSetup } from "./config.ts";
+import { loadModelSetup, loadOfficialServerEnvConfig } from "./config.ts";
 import { loadTranscribeSettings } from "./transcribe.ts";
 import { setTimeZone } from "./assistant/timezone.ts";
 import { usePromptDir } from "./assistant/prompts.ts";
@@ -57,6 +57,7 @@ if (stunPortRaw && stunPort === undefined) {
   process.exit(1);
 }
 const stunPublicUrls = parseStunPublicUrlsEnv(env.POCKET_STUN_PUBLIC_URLS);
+const official = loadOfficialServerEnvConfig(env);
 
 const relay = new Relay({
   dbPath,
@@ -64,6 +65,7 @@ const relay = new Relay({
   ...(stunPort !== undefined ? { stunPort } : {}),
   ...(env.POCKET_STUN_HOST?.trim() ? { stunHost: env.POCKET_STUN_HOST.trim() } : {}),
   ...(stunPublicUrls.length > 0 ? { stunPublicUrls } : {}),
+  official,
   adminToken: env.POCKET_ADMIN_TOKEN,
   publicUrl: env.POCKET_PUBLIC_URL,
   teaFederationHubUrl: env.POCKET_TEA_FEDERATION_HUB,
