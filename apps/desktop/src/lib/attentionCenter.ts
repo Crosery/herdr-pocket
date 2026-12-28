@@ -21,10 +21,10 @@ import {
   type AgentWorkSpan,
 } from "./soundEventGate";
 export { classifyAttentionAlertSuppression, isSubagentLikeAgent };
+import { needsPromptEvidence, unconfirmedPrompt, visibleAgentKeys } from "./agentAlertContext";
 import { rpcCall } from "./relay";
 import { agentSpace, allAgents, createStore, findAgent, liveStore, settingsStore, spacedTitle } from "./store";
 import {
-  activeTabIdForSpace,
   openAgentTab,
   shellStore,
   tabLeaves,
@@ -100,6 +100,7 @@ export function classifyAttentionCategory(
   agent: Pick<Agent, "status" | "statusKind" | "statusNote" | "errored" | "interaction">,
 ): AttentionCategory | null {
   const interactionKind = agent.interaction?.kind;
+  if (!interactionKind && agent.errored) return "error";
   if (interactionKind === "permission" || interactionKind === "auth") {
     return "approval";
   }
@@ -115,7 +116,6 @@ export function classifyAttentionCategory(
     }
     return "question";
   }
-  if (agent.errored) return "error";
   if (agent.status === "done") return "completed";
   return null;
 }
@@ -133,16 +133,7 @@ export function collectFocusedAgentKeys(
   byKey: Map<string, Agent>,
   spacesMap: Record<string, readonly SpaceInfo[]>,
 ): Set<string> {
-  const activeId = activeTabIdForSpace(state, (k) => byKey.get(k), spacesMap);
-  const tab = state.tabs.find((t) => t.id === activeId) ?? null;
-  const focused = new Set<string>();
-  if (!tab) return focused;
-  const zoomedId = tab.split?.zoomedPaneId;
-  for (const leaf of tabLeaves(tab)) {
-    if (zoomedId && leaf.id !== zoomedId) continue;
-    if (leaf.content.kind === "agent") focused.add(leaf.content.agentKey);
-  }
-  return focused;
+  return visibleAgentKeys(state, byKey, spacesMap) ?? new Set();
 }
 
 export interface AttentionTracker {
@@ -526,7 +517,9 @@ export function reconcileAttentionSnapshot(
     }
 
     const needsInteractive = a.status === "blocked" || Boolean(a.interaction?.kind);
-    const prevNeedsInteractive = prevSt === "blocked" || Boolean(prevInteraction);
+    // The first confirmed prompt after a speculative block is still a new event.
+    const prevNeedsInteractive = Boolean(prevInteraction) ||
+      (prevSt === "blocked" && !prevErr && (!a.interaction || !needsPromptEvidence(a)));
     const enteredBlocked = needsInteractive && !prevNeedsInteractive;
     const enteredError = Boolean(a.errored) && !prevErr;
     const finishedWork = a.status === "done" && prevSt === "working";
@@ -547,10 +540,13 @@ export function reconcileAttentionSnapshot(
       itemMap.set(a.key, item);
       if (enteredBlocked || supersededDismissal) {
         if (!viewingNow) {
-          chimes.push({ kind: "blocked", elapsedMs: 0 });
+          const unconfirmed = unconfirmedPrompt(a);
+          // Only a written question from a legacy host may peek. A label stays in the list.
+          if (!unconfirmed) chimes.push({ kind: "blocked", elapsedMs: 0 });
+          else if (!a.statusKind || !/[?？]$/u.test(a.statusNote?.trim() ?? "")) continue;
           systemAlerts.push({ item, category, elapsedMs: 0, targetIdentity: frozenIdentity });
           newPeek = item;
-        } else {
+        } else if (!unconfirmedPrompt(a)) {
           focusedTransitions.push({ agentKey: a.key, category, targetIdentity: frozenIdentity });
         }
       }
@@ -721,7 +717,7 @@ function syncAttentionFromRuntime(): void {
     if (isSubagentLikeAgent(a)) rememberSubagentKey(a.key);
     else forgetSubagentKey(a.key);
   }
-  const focused = collectFocusedAgentKeys(shellStore.get(), byKey, live.spaces);
+  const focused = visibleAgentKeys(shellStore.get(), byKey, live.spaces);
   const prevState = attentionStore.get();
   const settings = settingsStore.get();
   const notifOn = settings.notifications;
@@ -741,7 +737,7 @@ function syncAttentionFromRuntime(): void {
     runtimeTracker,
     prevState.items,
     all,
-    focused,
+    focused ?? new Set(),
     prevState.windowFocused,
     now,
     { loadedDeviceIds, offlineDeviceIds },
@@ -753,6 +749,7 @@ function syncAttentionFromRuntime(): void {
   const batch = adjudicateAttentionAlertBatch(result.systemAlerts, {
     byKey,
     focusedTransitions: result.focusedTransitions,
+    visible: focused,
     priorityOf: (c) => ATTENTION_CATEGORY_META[c].priority,
     settings,
     windowFocused: prevState.windowFocused,

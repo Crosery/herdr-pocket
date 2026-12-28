@@ -194,7 +194,7 @@ export async function dispatchRelayNoticeNotification(
       windowFocused: winActive,
       urgent: verdict.isUrgent,
       elapsedMs: verdict.elapsedMs,
-      agentKey: notice.agent,
+      agentKey: verdict.primaryAgent ?? notice.agent,
       targetIdentity: verdict.targetIdentity,
       eventReservation: verdict.reservation,
       verifiedEligible: verdict.verifiedEligible,

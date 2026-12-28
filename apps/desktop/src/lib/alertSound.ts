@@ -1,5 +1,6 @@
 import type { SelectOption } from "../components/PocketUI";
 import {
+  detectPlatform,
   isSystemNotificationRecentlyDeduped,
   isTauri,
   pushSystemNotification,
@@ -11,6 +12,7 @@ import {
   LONG_TASK_ALERT_THRESHOLD_MS,
   evaluateFinalSoundPolicy,
   finalizeSoundEventPlayed,
+  finalizeSoundEventSuppressed,
   isRememberedSubagentKey,
   isSubagentLikeAgent,
   normalizeTargetIdentity,
@@ -24,6 +26,7 @@ import {
   type AlertSoundSuppressedReason,
   type SoundEventReservation,
 } from "./soundEventGate";
+import { silenceForFocus } from "./agentAlertContext";
 import { findAgent, settingsStore, type AppSettings } from "./store";
 
 export {
@@ -761,7 +764,9 @@ export async function playSoundById(
       const played = await native.notificationPlaySound(id, volume);
       if (played) return true;
       // Avoid waking WebKit CoreAudio when native catalog is still loading or unavailable in Tauri.
-      if (!nativeCatalogLoaded) return false;
+      if (!nativeCatalogLoaded) {
+        return id !== "system:default" && (await native.notificationPlaySound("system:default", volume)) === true;
+      }
     }
     return playBuiltinChime(defaultSoundForCategory(fallbackKind, FALLBACK_WEB_CATALOG), volume, fallbackKind);
   }
@@ -776,8 +781,7 @@ export async function previewAlertSound(
   fallbackKind: AlertSoundCategory = "blocked",
   volumeOverride?: number,
 ): Promise<boolean> {
-  const catalog = cachedCatalog ?? (isTauri() ? await loadSoundCatalog() : FALLBACK_WEB_CATALOG);
-  const resolved = soundId === "auto" ? defaultSoundForCategory(fallbackKind, catalog) : normalizeSoundId(soundId);
+  const resolved = playbackId(soundId, fallbackKind);
   if (resolved === "none" || resolved === "silent") {
     logNotifySound({
       source: "preview",
@@ -787,16 +791,27 @@ export async function previewAlertSound(
     });
     return true;
   }
+  const played = await playSoundById(resolved, { volume: volumeOverride, fallbackKind });
   logNotifySound({
-    source: "preview",
-    category: fallbackKind,
-    soundId: resolved,
-    suppressedReason: null,
+    source: "preview", category: fallbackKind, soundId: resolved,
+    suppressedReason: played ? null : playbackFailure(resolved),
   });
-  return playSoundById(resolved, {
-    volume: volumeOverride ?? settingsStore.get().alertSoundVolume,
-    fallbackKind,
-  });
+  return played;
+}
+
+/** Catalog discovery populates the picker. It must never hold up a real alert. */
+function playbackId(raw: string, category: AlertSoundCategory): string {
+  const id = normalizeSoundId(raw);
+  if (id && id !== "auto") return id;
+  if (!isTauri() || nativeCatalogLoaded) return defaultSoundForCategory(category, cachedCatalog);
+  void loadSoundCatalog();
+  // Match the first native choices in build_runtime_sound_catalog during cold start.
+  if (detectPlatform() === "macos") return { done: "system:Pop", blocked: "system:Glass", error: "system:Purr" }[category];
+  return "system:default";
+}
+
+function playbackFailure(id: string): AlertSoundSuppressedReason {
+  return isTauri() && id.startsWith("system:") && !nativeCatalogLoaded ? "catalog_unavailable" : "playback_failed";
 }
 
 function rawConfiguredSoundForCategory(
@@ -850,7 +865,7 @@ export function playAttentionChime(
     });
     return;
   }
-  if (settings.notifySuppressWhenFocused && isWindowActivelyFocused(opts?.windowFocused)) {
+  if (silenceForFocus(isWindowActivelyFocused(opts?.windowFocused), settings.notifySuppressWhenFocused, agentKey)) {
     logNotifySound({
       source,
       category: kind,
@@ -918,55 +933,19 @@ export function playAttentionChime(
     return;
   }
 
-  const usesAuto = !normalizedRaw || normalizedRaw === "auto";
-  const executePlayback = async (): Promise<void> => {
-    let catalog = cachedCatalog;
-    if (usesAuto && !catalog && isTauri()) {
-      catalog = await loadSoundCatalog();
-    }
-    // Never create a WebAudio AudioContext in Tauri when native catalog failed/unavailable on "auto".
-    if (usesAuto && isTauri() && !nativeCatalogLoaded) {
-      refundUnifiedSoundGate(claim);
-      logNotifySound({
-        source,
-        category: kind,
-        soundId: "none",
-        suppressedReason: "catalog_unavailable",
-        priority,
-        elapsedMs,
-        agentKey,
-      });
-      return;
-    }
-    const soundId = resolveSoundIdForCategory(kind, catalog, settings);
-    if (soundId === "none" || soundId === "silent") {
-      refundUnifiedSoundGate(claim);
-      logNotifySound({
-        source,
-        category: kind,
-        soundId,
-        suppressedReason: "silent_sound_id",
-        priority,
-        elapsedMs,
-        agentKey,
-      });
-      return;
-    }
+  const soundId = playbackId(normalizedRaw, kind);
+  const finish = (reason: AlertSoundSuppressedReason | null) => {
+    if (reason) refundUnifiedSoundGate(claim);
     logNotifySound({
-      source,
-      category: kind,
-      soundId,
-      suppressedReason: null,
-      priority,
-      preempted: claim.preemptedLowerPriority,
-      elapsedMs,
-      agentKey,
-      coalescedCount: claim.coalescedCount,
+      source, category: kind, soundId, suppressedReason: reason, priority,
+      preempted: claim.preemptedLowerPriority, elapsedMs, agentKey, coalescedCount: claim.coalescedCount,
     });
-    await playSoundById(soundId, { volume: settings.alertSoundVolume, fallbackKind: kind });
   };
-
-  void executePlayback();
+  if (soundId === "none" || soundId === "silent") return finish("silent_sound_id");
+  void playSoundById(soundId, { volume: settings.alertSoundVolume, fallbackKind: kind }).then(
+    played => finish(played ? null : playbackFailure(soundId)),
+    () => finish(playbackFailure(soundId)),
+  );
 }
 
 export interface NotifyWithSoundOptions {
@@ -1019,7 +998,7 @@ export async function notifyWithSelectedSound(
   const priority = resolveAlertSoundPriority(category, opts?.urgent);
   const source: AlertSoundSource = opts?.source ?? (opts?.skipDedup ? "test" : "system");
   const bypassCooldown = Boolean(opts?.bypassCooldown || opts?.skipDedup);
-  const wantSound = opts?.playSound ?? settings.alertSound;
+  const wantSound = settings.alertSound && opts?.playSound !== false;
   const elapsedMs = opts?.elapsedMs;
   const agentKey = opts?.agentKey;
   const targetIdentity = normalizeTargetIdentity(opts?.targetIdentity);
@@ -1043,7 +1022,8 @@ export async function notifyWithSelectedSound(
     scope: opts?.scope,
   });
   if (policySuppressed !== null) {
-    if (!opts?.eventReservation && (agentKey || targetIdentity)) {
+    if (opts?.eventReservation) finalizeSoundEventSuppressed(opts.eventReservation, policySuppressed);
+    else if (agentKey || targetIdentity) {
       const ref = { scope: opts?.scope, agentKey, category, targetIdentity, now };
       if (policySuppressed === "unknown_duration") {
         recordSoundEventUnknownDurationPending(ref, source);
@@ -1097,6 +1077,7 @@ export async function notifyWithSelectedSound(
     (pendingDedupKeys.has(effectiveDedupKey) || isSystemNotificationRecentlyDeduped(effectiveDedupKey))
   ) {
     releaseSoundEventReservation(localReservation);
+    finalizeSoundEventSuppressed(opts?.eventReservation, "deduped");
     logNotifySound({
       source,
       category,
@@ -1136,25 +1117,7 @@ export async function notifyWithSelectedSound(
       }
     }
 
-    const catalog = cachedCatalog ?? (isTauri() ? await loadSoundCatalog() : FALLBACK_WEB_CATALOG);
-    const usesAuto = !explicitSoundArg && (!normalizedRaw || normalizedRaw === "auto");
-
-    let resolvedSound: string;
-    if (!wantSound) {
-      resolvedSound = "none";
-    } else if (explicitSoundArg) {
-      resolvedSound = explicitSoundArg;
-    } else if (usesAuto && isTauri() && !nativeCatalogLoaded) {
-      // Avoid creating WebAudio AudioContext when Tauri native catalog failed/unavailable.
-      resolvedSound = "none";
-      if (suppressedReason === null) {
-        refundUnifiedSoundGate(claim);
-        suppressedReason = "catalog_unavailable";
-      }
-    } else {
-      resolvedSound = resolveSoundIdForCategory(category, catalog, settings);
-    }
-
+    const resolvedSound = wantSound ? playbackId(explicitSoundArg ?? normalizedRaw, category) : "none";
     if ((resolvedSound === "none" || resolvedSound === "silent") && suppressedReason === null) {
       refundUnifiedSoundGate(claim);
       suppressedReason = "silent_sound_id";
@@ -1170,67 +1133,38 @@ export async function notifyWithSelectedSound(
     const isSystemDefault = allowAudioForThisCall && resolvedSound === "system:default";
     const isNativeSystemSound = allowAudioForThisCall && !isSystemDefault && resolvedSound.startsWith("system:");
 
-    const result = await pushSystemNotification(title, body, {
-      subtitle: opts?.subtitle,
-      osSound: isSystemDefault ? "default" : "none",
-      soundId: isNativeSystemSound && isTauri() ? resolvedSound : undefined,
-      volume,
-      forceForeground: opts?.forceForeground,
-      skipDedup: opts?.skipDedup,
-      dedupKey: opts?.dedupKey,
-    });
+    // Hiding the banner must not suppress the local sound for another tab.
+    // Do not even construct a silent OS notification while foreground-muted.
+    const hideBanner = winFocused && settings.notifySuppressWhenFocused && !opts?.forceForeground;
+    const result: SystemNotificationResult = hideBanner
+      ? { ok: true, status: "sent", backend: "in-app", soundPlayed: false }
+      : await pushSystemNotification(title, body, {
+          subtitle: opts?.subtitle,
+          osSound: isSystemDefault ? "default" : "none",
+          soundId: isNativeSystemSound && isTauri() ? resolvedSound : undefined,
+          volume,
+          forceForeground: opts?.forceForeground,
+          skipDedup: opts?.skipDedup,
+          dedupKey: opts?.dedupKey,
+        });
 
     if (result.deduped) {
-      if (allowAudioForThisCall) {
-        refundUnifiedSoundGate(claim);
-      }
+      suppressedReason = "deduped";
+    } else if (allowAudioForThisCall && !result.soundPlayed) {
+      const played = await playSoundById(resolvedSound, { volume, fallbackKind: category });
+      result.soundPlayed = played;
+      if (!played) suppressedReason = playbackFailure(resolvedSound);
+    }
+    if (suppressedReason) {
+      if (allowAudioForThisCall) refundUnifiedSoundGate(claim);
+      finalizeSoundEventSuppressed(activeReservation, suppressedReason);
+    } else {
       finalizeSoundEventPlayed(activeReservation);
-      logNotifySound({
-        source,
-        category,
-        soundId: resolvedSound,
-        suppressedReason: "deduped",
-        priority,
-        elapsedMs,
-        agentKey,
-      });
-      return result;
     }
-
-    finalizeSoundEventPlayed(activeReservation);
-
-    if (!allowAudioForThisCall) {
-      logNotifySound({
-        source,
-        category,
-        soundId: resolvedSound,
-        suppressedReason: suppressedReason ?? "silent_sound_id",
-        priority,
-        elapsedMs,
-        agentKey,
-        coalescedCount: claim?.coalescedCount,
-      });
-      return result;
-    }
-
     logNotifySound({
-      source,
-      category,
-      soundId: resolvedSound,
-      suppressedReason: null,
-      priority,
-      preempted: claim?.preemptedLowerPriority,
-      elapsedMs,
-      agentKey,
-      coalescedCount: claim?.coalescedCount,
+      source, category, soundId: resolvedSound, suppressedReason, priority,
+      preempted: claim?.preemptedLowerPriority, elapsedMs, agentKey, coalescedCount: claim?.coalescedCount,
     });
-
-    // Always play fallback audio if allowed by the unified gate, notification wasn't deduped,
-    // and native/OS didn't already play it.
-    if (!result.soundPlayed) {
-      void playSoundById(resolvedSound, { volume, fallbackKind: category });
-    }
-
     return result;
   } catch (err) {
     releaseSoundEventReservation(activeReservation);

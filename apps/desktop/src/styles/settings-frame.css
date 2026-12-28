@@ -339,6 +339,13 @@ html[data-app-focused="false"] .settings-frame .sf-page.sf-page-enter,
   line-height: 18px;
 }
 
+.settings-frame .notification-settings .set-about {
+  color: var(--muted);
+  /* Keep the original 18px at normal scale; make room for enlarged multi-line hints. */
+  line-height: max(18px, 1.44em);
+  text-wrap: pretty;
+}
+
 /* Controls in Herdr's density, our colours. */
 .settings-frame .pk-btn {
   border-radius: 8px;
