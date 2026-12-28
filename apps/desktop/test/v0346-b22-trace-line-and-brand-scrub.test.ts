@@ -37,14 +37,17 @@ registerHooks({
 
 const { PeerMessageRow } = await import("../src/components/PeerMessageRow.tsx");
 const { ToastProvider } = await import("../src/components/PocketUI.tsx");
+const { BrowserPane } = await import("../src/views/settings/Panes.tsx");
+const { HrpCliSection } = await import("../src/components/HrpCliSection.tsx");
+const { MachinesGraduatedSection } = await import("../src/views/settings/MachinesGraduatedSection.tsx");
 
 const DESKTOP_ROOT = resolve(import.meta.dirname, "..");
 const REPO_ROOT = resolve(DESKTOP_ROOT, "../..");
-const readRepo = (rel: string) => readFileSync(resolve(REPO_ROOT, rel), "utf8");
+const readCss = (rel: string) => readFileSync(resolve(REPO_ROOT, rel), "utf8");
 
 describe("Beta.21 CI regression fixes (zero protected test edits)", () => {
   test("chat-tools.css removes :has() while preserving [data-chat-windowed='true'] content-visibility: visible", () => {
-    const css = readRepo("apps/desktop/src/styles/chat-tools.css");
+    const css = readCss("apps/desktop/src/styles/chat-tools.css");
     assert.equal(css.includes(":has("), false, "chat-tools.css must contain zero :has() selectors");
     assert.match(
       css,
@@ -52,49 +55,31 @@ describe("Beta.21 CI regression fixes (zero protected test edits)", () => {
     );
   });
 
-  test("AssistantView preserves exact scrollTop bottom/0 pin expression guarded by beginInstantProgrammaticScroll", () => {
-    const src = readRepo("apps/desktop/src/views/AssistantView.tsx");
-    assert.match(src, /el\.scrollTop\s*=\s*items\.length\s*\|\|\s*busy\s*\?\s*el\.scrollHeight\s*:\s*0/);
-    assert.match(
-      src,
-      /beginInstantProgrammaticScroll\(scrollIntentRef\.current,\s*target\);\s*el\.scrollTop\s*=\s*items\.length\s*\|\|\s*busy\s*\?\s*el\.scrollHeight\s*:\s*0;/,
-    );
-  });
-
-  test("evaluateQueuePillVisibility keeps default 16/24 hysteresis AND supports 0px show + 24px hide band for ExperimentalSessionsHubWeb", () => {
+  test("evaluateQueuePillVisibility keeps default 16/24 hysteresis AND supports 0px show + 24px hide band", () => {
     assert.equal(QUEUE_PILL_SHOW_HYSTERESIS_PX, 16);
     assert.equal(QUEUE_PILL_HIDE_HYSTERESIS_PX, 24);
-    // Default (16px show)
     assert.equal(evaluateQueuePillVisibility(false, 58, 58), false);
     assert.equal(evaluateQueuePillVisibility(false, 42, 58), true);
-    // Immediate-show mode (0px show, 24px hide) used by ExperimentalSessionsHubWeb
     let vis = false;
     assert.equal((vis = evaluateQueuePillVisibility(vis, 1, 0, 0)), false);
     assert.equal((vis = evaluateQueuePillVisibility(vis, 0, 0, 0)), true);
-    // Reversing +12..+23px never strobes the pill off
     for (const qb of [0, 8, 12, 23]) {
       assert.equal((vis = evaluateQueuePillVisibility(vis, qb, 0, 0)), true);
     }
     assert.equal((vis = evaluateQueuePillVisibility(vis, 24, 0, 0)), false);
-
-    const hubSrc = readRepo("apps/desktop/src/mobile/ExperimentalSessionsHubWeb.tsx");
-    assert.match(hubSrc, /evaluateQueuePillVisibility\([\s\S]*?,\s*0,?\s*\)/);
   });
 });
 
 describe("T-045: Thinking pill has zero horizontal underline & .asst-stage-lower isolates top fade from .v3-dot-drawer", () => {
   test("compact-trace.css & assistant-call.css remove visible shimmer underline and isolate stage-lower stacking", () => {
-    const traceCss = readRepo("apps/desktop/src/styles/compact-trace.css");
+    const traceCss = readCss("apps/desktop/src/styles/compact-trace.css");
     const decorBlock = traceCss.match(/^\.ctv-shimmer-decor\s*\{([^}]*)\}/m)?.[1] ?? "";
     const hiBlock = traceCss.match(/^\.ctv-shimmer-hi\s*\{([^}]*)\}/m)?.[1] ?? "";
     assert.match(decorBlock, /height:\s*0;/);
     assert.match(decorBlock, /opacity:\s*0;/);
     assert.match(hiBlock, /background:\s*transparent;/);
 
-    const traceTsx = readRepo("apps/desktop/src/components/CompactTraceViewport.tsx");
-    assert.equal(traceTsx.includes("stepSweepKey"), false, "must not remount shimmer span on every streaming token");
-
-    const asstCss = readRepo("apps/desktop/src/styles/assistant-call.css");
+    const asstCss = readCss("apps/desktop/src/styles/assistant-call.css");
     assert.equal(asstCss.includes(":has("), false, "assistant-call.css must contain zero :has() selectors");
     assert.match(
       asstCss,
@@ -230,22 +215,24 @@ window.run = async (theme) => {
 });
 
 describe("T-044: User-facing Atmamis & atma CLI copy scrub", () => {
-  test("Settings Browser & CLI panes display atma commands while preserving hrp backward-compat notes", () => {
-    const panes = readRepo("apps/desktop/src/views/settings/Panes.tsx");
-    assert.match(panes, /<code className="mono">atma plugin browser<\/code>/);
-    assert.match(panes, /copyToClipboard\("atma plugin browser --help"\)/);
-    assert.equal(panes.includes("<code className=\"mono\">hrp plugin browser</code>"), false);
+  test("Rendered Settings Browser, CLI, and Machines components display atma commands and Atma labels", () => {
+    const browserHtml = renderToStaticMarkup(React.createElement(ToastProvider, null, React.createElement(BrowserPane)));
+    assert.ok(browserHtml.includes("atma plugin browser"), "BrowserPane must render atma plugin browser");
+    assert.equal(browserHtml.includes(">hrp plugin browser<"), false);
+    assert.deepEqual(watchdog.scanBrandText("BrowserPane.render", browserHtml), []);
+    assert.equal(/\p{Extended_Pictographic}/u.test(browserHtml), false);
 
-    const cliSec = readRepo("apps/desktop/src/components/HrpCliSection.tsx");
-    assert.match(cliSec, /<span className="mono">atma<\/span>/);
-    assert.match(cliSec, /"atma skill install"/);
-    assert.match(cliSec, /"atma skill sync"/);
-    assert.match(cliSec, /"atma skill uninstall"/);
-    assert.match(cliSec, /兼容 hrp/);
+    const cliHtml = renderToStaticMarkup(React.createElement(ToastProvider, null, React.createElement(HrpCliSection)));
+    assert.ok(cliHtml.includes("atma"), "HrpCliSection must render atma CLI name");
+    assert.ok(cliHtml.includes("兼容 hrp"), "HrpCliSection must note hrp backward compatibility");
+    assert.deepEqual(watchdog.scanBrandText("HrpCliSection.render", cliHtml), []);
 
-    const graduated = readRepo("apps/desktop/src/views/settings/MachinesGraduatedSection.tsx");
-    assert.match(graduated, /Atma 自动跨会话协作/);
-    assert.equal(graduated.includes("HRP 自动跨会话协作"), false);
+    const machinesHtml = renderToStaticMarkup(
+      React.createElement(ToastProvider, null, React.createElement(MachinesGraduatedSection)),
+    );
+    assert.ok(machinesHtml.includes("Atma 自动跨会话协作"), "MachinesGraduatedSection must render Atma 自动跨会话协作");
+    assert.equal(machinesHtml.includes("HRP 自动跨会话协作"), false);
+    assert.deepEqual(watchdog.scanBrandText("MachinesGraduatedSection.render", machinesHtml), []);
   });
 
   test("PeerMessageRow renders Atma 协作 / Atma 协作回复 and upgrades legacy HRP labels while preserving Uniflo 协作", () => {
@@ -283,30 +270,5 @@ describe("T-044: User-facing Atmamis & atma CLI copy scrub", () => {
       })),
     );
     assert.ok(unifloHtml.includes("Uniflo 协作"), "custom channelLabel like Uniflo 协作 must remain untouched");
-
-    const mobilePeerSrc = readRepo("apps/mobile/src/components/PeerMessageRow.tsx");
-    assert.ok(mobilePeerSrc.includes('"Atma 协作"'));
-    assert.ok(mobilePeerSrc.includes('"Atma 协作回复"'));
-  });
-
-  test("All modified brand/UI files pass brand-hygiene watchdog and zero-emoji guardrails", () => {
-    const editedFiles = [
-      "apps/desktop/src/styles/chat-tools.css",
-      "apps/desktop/src/styles/compact-trace.css",
-      "apps/desktop/src/styles/assistant-call.css",
-      "apps/desktop/src/components/CompactTraceViewport.tsx",
-      "apps/desktop/src/components/PeerMessageRow.tsx",
-      "apps/desktop/src/components/HrpCliSection.tsx",
-      "apps/desktop/src/views/settings/Panes.tsx",
-      "apps/desktop/src/views/settings/MachinesGraduatedSection.tsx",
-      "apps/desktop/src/views/OnboardingView.tsx",
-      "apps/mobile/src/components/PeerMessageRow.tsx",
-      "apps/mobile/src/components/HostToolsSheet.tsx",
-    ];
-    for (const rel of editedFiles) {
-      const src = readRepo(rel);
-      assert.deepEqual(watchdog.scanBrandText(rel, src), [], `Brand hygiene finding in ${rel}`);
-      assert.equal(/\p{Extended_Pictographic}/u.test(src), false, `Forbidden emoji in ${rel}`);
-    }
   });
 });

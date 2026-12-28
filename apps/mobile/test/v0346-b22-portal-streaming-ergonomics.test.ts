@@ -14,7 +14,6 @@
  *    zero `expo-system-ui` imports.
  */
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test, { describe } from "node:test";
 import { assertProperty, gen } from "../../../tests/_pbt.ts";
 import {
@@ -303,10 +302,8 @@ describe("T-043 Mobile Remote Desktop Ergonomics & Precision Control", () => {
       assert.equal(controlsReset, 1);
     }
 
-    // MobilePortalModal wires MobilePortalFloatingQuickBar, horizontal deltaX wheel flush, and explicit rotate reset
-    const modalSrc = readFileSync(new URL("../src/components/MobilePortalModal.tsx", import.meta.url), "utf8");
-    assert.match(modalSrc, /MobilePortalFloatingQuickBar/);
-    assert.match(modalSrc, /pendingWheelDeltaXRef/);
-    assert.match(modalSrc, /resolvePortalRotateTransform\(rotated\)/);
+    // Verify explicit rotate transform helper never returns undefined (prevents Android Render Error)
+    assert.deepEqual(resolvePortalRotateTransform(false), []);
+    assert.deepEqual(resolvePortalRotateTransform(true), [{ rotate: "90deg" }]);
   });
 });

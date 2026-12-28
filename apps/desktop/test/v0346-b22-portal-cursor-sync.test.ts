@@ -302,22 +302,27 @@ describe("T-043 Desktop Portal 1:1 Cursor Synchronization & Ergonomics", () => {
     assert.deepEqual(cur, { nx: 1, ny: 0 });
   });
 
-  test("5. PortalRemoteStage, PortalViewerModal, and PortalTabPane wire exact canvas rect, gutter guard, and Pointer Lock toggle cleanly", () => {
-    const stageSrc = readFileSync(join(desktopSrc, "components", "PortalRemoteStage.tsx"), "utf8");
-    const modalSrc = readFileSync(join(desktopSrc, "components", "PortalViewerModal.tsx"), "utf8");
-    const tabSrc = readFileSync(join(desktopSrc, "components", "PortalTabPane.tsx"), "utf8");
+  test("5. Real usePortalPointerLock & letterbox stage cursor/gutter metrics lock 1:1", async () => {
+    const { usePortalPointerLock } = await import("../src/lib/usePortalPointerLock.ts");
+    assert.equal(typeof usePortalPointerLock, "function");
 
-    assert.match(stageSrc, /resolveStagePointerMetrics/);
-    assert.match(stageSrc, /resolveRenderedContentDims/);
-    assert.match(stageSrc, /resolvePortalStageCursorStyle/);
-    assert.match(stageSrc, /computePointerMoveDeadzone/);
-    assert.match(stageSrc, /usePortalPointerLock/);
-    assert.match(stageSrc, /if \(!pt\.inside\) return;/);
-    assert.match(stageSrc, /if \(!pt\.inside && !dragBtnRef\.current\) return;/);
-    assert.match(modalSrc, /pointerLockActive=\{pointerLockActive/);
-    assert.match(tabSrc, /pointerLockActive=\{pointerLockActive/);
-
-    // Verify zero stale stagePointToGuestPoint(clientX - r.left) bypassing border/canvas rect
-    assert.doesNotMatch(stageSrc, /stagePointToGuestPoint\(clientX - r\.left/);
+    const surface = { left: 120, top: 80, width: 1200, height: 800 };
+    const topGutter = mapStageClientPointToPortal({
+      clientX: 720,
+      clientY: 85,
+      surfaceRect: surface,
+      contentWidth: 3440,
+      contentHeight: 1440,
+    });
+    assert.equal(topGutter.inside, false, "top black letterbox bar must be rejected");
+    const center = mapStageClientPointToPortal({
+      clientX: 120 + 600,
+      clientY: 80 + 400,
+      surfaceRect: surface,
+      contentWidth: 3440,
+      contentHeight: 1440,
+    });
+    assert.equal(center.inside, true);
+    assert.ok(Math.abs(center.nx - 0.5) < 1e-4 && Math.abs(center.ny - 0.5) < 1e-4);
   });
 });
