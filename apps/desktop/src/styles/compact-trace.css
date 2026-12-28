@@ -1035,6 +1035,7 @@ html[data-platform="linux-webkit"] .ctv-ds-footer.is-live .ctv-ds-footer-ic {
 :root[data-app-focused="false"] .ctv-ds-row-live-dot,
 :root[data-app-focused="false"] .ctv-ds-footer.is-live .ctv-ds-footer-ic,
 :root[data-app-focused="false"] .ctv-shimmer-sweep,
+html[data-app-focused="false"] .ctv-shimmer-sweep,
 :root[data-app-focused="false"] .ctv-shimmer-hi,
 :root[data-app-focused="false"] .is-shimmer,
 :root[data-window-hidden="1"] .ctv-ds-row-live-dot,

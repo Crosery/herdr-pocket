@@ -140,7 +140,7 @@ export function evaluateHostUpgradeDevice(
         };
       }
       if (now - entry.reconnectedOldAt >= RECONNECT_SAME_VERSION_GRACE_MS) {
-        const msg = `重启后版本仍为 v${liveBare}，升级未生效，请在该电脑手动运行 atma update（兼容 hrp update）`;
+        const msg = `重启后版本仍为 v${liveBare}，升级未生效，请在该电脑手动运行 atma update（兼容 hrp / herdr-pocket update）`;
         return {
           next: { ...entry, phase: "failed", message: msg, updatedAt: now },
           toast: { text: `${entry.hostName}：${msg}`, isError: true },
