@@ -555,7 +555,8 @@
 
 .tb-month-grid {
   flex: 1 1 auto;
-  min-height: 0;
+  /* Let the five/six row minimum participate in the scroll extent, including the bottom gutter. */
+  min-height: min-content;
   display: grid;
   grid-template-columns: repeat(7, minmax(0, 1fr));
   grid-template-rows: repeat(5, minmax(112px, 1fr));

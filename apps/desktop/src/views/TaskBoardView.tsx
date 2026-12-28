@@ -115,6 +115,7 @@ import {
   type TaskPriorityFilter,
 } from "../components/taskboard/taskCalendarFilter";
 import { MiniDatePicker } from "../components/taskboard/MiniDatePicker";
+import { useMonthSelection } from "../components/taskboard/useMonthSelection";
 import { TaskRowCard } from "../components/taskboard/TaskRowCard";
 import { TaskAgendaView } from "../components/taskboard/TaskAgendaView";
 import { TaskFocusView } from "../components/taskboard/TaskFocusView";
@@ -240,7 +241,6 @@ export const TaskBoardView = memo(function TaskBoardView() {
 
   const todayKey = useMemo(() => formatDateKey(), []);
   const nowDate = useMemo(() => new Date(), []);
-
   const [viewMode, setViewMode] = useState<TasksViewMode>(loadInitialViewMode);
   const selectViewMode = useCallback((next: TasksViewMode) => {
     setViewMode(next);
@@ -257,10 +257,10 @@ export const TaskBoardView = memo(function TaskBoardView() {
   const [routineGroupOpen, setRoutineGroupOpen] = useState(true);
   const [cursorYear, setCursorYear] = useState(() => nowDate.getFullYear());
   const [cursorMonth0, setCursorMonth0] = useState(() => nowDate.getMonth());
+  const { bindDay, revealSelected } = useMonthSelection();
   const [selectedDateKey, setSelectedDateKey] = useState(todayKey);
   const [sideTab, setSideTab] = useState<SideListTab>("day");
   const [weekOffset, setWeekOffset] = useState(0);
-
   const [draggedTaskId, setDraggedTaskId] = useState<string | null>(null);
   const [dropDateKey, setDropDateKey] = useState<string | null>(null);
   const [quickTitle, setQuickTitle] = useState("");
@@ -276,7 +276,6 @@ export const TaskBoardView = memo(function TaskBoardView() {
   const [dispatchAgentKey, setDispatchAgentKey] = useState("");
   const [dispatchBusy, setDispatchBusy] = useState(false);
 
-  // Create Task Modal state
   const [createOpen, setCreateOpen] = useState(false);
   const [newTitle, setNewTitle] = useState("");
   const [newGoal, setNewGoal] = useState("");
@@ -463,11 +462,11 @@ export const TaskBoardView = memo(function TaskBoardView() {
     setCursorYear(dt.getFullYear());
     setCursorMonth0(dt.getMonth());
   };
-
   const jumpToday = () => {
     const d = new Date();
     setCursorYear(d.getFullYear());
     setCursorMonth0(d.getMonth());
+    if (selectedDateKey === todayKey) revealSelected();
     setSelectedDateKey(todayKey);
     setWeekOffset(0);
     setSideTab("day");
@@ -1295,6 +1294,7 @@ export const TaskBoardView = memo(function TaskBoardView() {
                 return (
                   <div
                     key={cell.dateKey}
+                    ref={isSelected && cell.inMonth ? bindDay : undefined}
                     data-testid={`task-month-cell-${cell.dateKey}`}
                     className={`tb-month-cell${cell.inMonth ? "" : " is-outside"}${cell.isToday ? " is-today" : ""}${isSelected ? " is-selected" : ""}${isDrop ? " is-drop-target" : ""}${isWeekend ? " is-weekend" : ""}`}
                     onClick={() => {
