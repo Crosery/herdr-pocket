@@ -6,6 +6,7 @@ import {
   buildLocalNeedsYouFallback, loadMobileNeedsYou, useMobileBotCollaboration, type NeedsYouItem,
 } from "../../lib/mobileBotCollaborationClient";
 import { useMobileProjectBots } from "../../lib/mobileProjectBotClient";
+import { createRefGuardedSelector, selectLiveInboxCountSig } from "../../lib/mobileTapPerf";
 import { incidentForReview, sessionExtras } from "../../lib/sessionAttention";
 import { allAgents, useLive } from "../../lib/store";
 
@@ -14,33 +15,20 @@ interface InboxSnapshot {
   devices: Record<string, Device>;
 }
 
-// Cache by the exact fields used by the view, not by the identity of a noisy
-// socket snapshot. Each mounted consumer owns its own selector and signature.
-function selectWhenChanged<Input, Value>(signature: (s: Input) => string, project: (s: Input) => Value) {
-  let previous: { key: string; value: Value } | undefined;
-  return (s: Input) => {
-    const key = signature(s);
-    if (previous?.key !== key) previous = { key, value: project(s) };
-    return previous.value;
-  };
-}
-
 type LiveSnapshot = { agents: Record<string, Agent[]>; devices: Record<string, Device> };
 
-function countSignature(s: LiveSnapshot) {
-  let keys = "";
-  for (const id in s.agents) {
-    for (const a of s.agents[id] ?? []) {
-      if (a.isShell || a.exitedToShell || a.dormant) continue;
-      keys += `${a.key}:${a.deviceId}:${!!s.devices[a.deviceId]?.online}:${a.status === "blocked"}:${!!(a.interaction || a.errored || a.statusKind)}|`;
-    }
-  }
-  return keys;
-}
+const sameLiveInputs = (prev: LiveSnapshot, next: LiveSnapshot): boolean =>
+  prev.agents === next.agents && prev.devices === next.devices;
+
+const sameAssistantItems = (
+  prev: { items: readonly AssistantItem[] },
+  next: { items: readonly AssistantItem[] },
+): boolean => prev.items === next.items;
 
 export function useInboxSnapshot(showShells?: boolean) {
-  const selector = useMemo(() => selectWhenChanged(
-    (s: LiveSnapshot) => showShells === undefined ? countSignature(s)
+  const selector = useMemo(() => createRefGuardedSelector(
+    sameLiveInputs,
+    (s: LiveSnapshot) => showShells === undefined ? selectLiveInboxCountSig(s.agents, s.devices)
       : selectExperimentalSessionsHubSig(s.agents, s.devices, showShells),
     s => ({ agentsByHost: s.agents, devices: s.devices }),
   ), [showShells]);
@@ -49,7 +37,8 @@ export function useInboxSnapshot(showShells?: boolean) {
 
 /** The card and the tab count use exactly the same host, deduplication and binding rules. */
 export function useSessionInbox(snapshot: InboxSnapshot) {
-  const timelineSelector = useMemo(() => selectWhenChanged(
+  const timelineSelector = useMemo(() => createRefGuardedSelector(
+    sameAssistantItems,
     (s: { items: readonly AssistantItem[] }) => selectPendingAssistantActionListSig(s.items),
     s => s.items,
   ), []);
@@ -85,5 +74,5 @@ export async function reviewSchedule(row: NeedsYouItem, onError: (reason: string
   }
   const result = await assistant.ackIncident(key);
   if (!result.ok) return onError(result.error || "标记已读失败，请重试");
-  await loadMobileNeedsYou();
+  await loadMobileNeedsYou({ force: true });
 }

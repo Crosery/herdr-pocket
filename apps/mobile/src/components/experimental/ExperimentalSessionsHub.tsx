@@ -39,7 +39,7 @@ import { horizontalPad } from "../../lib/layoutMetrics";
 import { resolveMobileAgentStatusKey } from "../../lib/mobileUiHelpers";
 import { CHAT_SCROLL_EVENT_THROTTLE_MS } from "../../lib/mobileScrollStability";
 import { solveMobileBottomBoundary } from "../../lib/mobileBottomBoundary";
-import { openAgentGuarded } from "../../lib/mobileNavGuard";
+import { openAgentGuarded, releaseAgentOpenGuard } from "../../lib/mobileNavGuard";
 import {
   NEEDS_YOU_DEFAULT_ACTIONS,
   NEEDS_YOU_SOURCE_LABELS,
@@ -142,6 +142,7 @@ export function ExperimentalSessionsHub() {
 
   useEffect(() => {
     if (!focused) return;
+    releaseAgentOpenGuard();
     void loadMobileNeedsYou();
     void loadMobileBotRooms();
     void loadMobileProjectBotOverview();
@@ -254,7 +255,11 @@ export function ExperimentalSessionsHub() {
   const onRefresh = useCallback(() => {
     setRefreshing(true);
     pingNow();
-    void Promise.all([loadMobileNeedsYou(), loadMobileBotRooms(), loadMobileProjectBotOverview()]).finally(() => setTimeout(() => setRefreshing(false), 450));
+    void Promise.all([
+      loadMobileNeedsYou({ force: true }),
+      loadMobileBotRooms({ force: true }),
+      loadMobileProjectBotOverview({ force: true }),
+    ]).finally(() => setTimeout(() => setRefreshing(false), 450));
   }, []);
 
   const {
@@ -625,6 +630,7 @@ export function ExperimentalSessionsHub() {
               maxToRenderPerBatch={12}
               windowSize={7}
               removeClippedSubviews={Platform.OS === "android"}
+              keyboardShouldPersistTaps="handled"
               refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={[p.primary]} />}
               scrollIndicatorInsets={{ bottom: bottomBoundary.listTailPadding }}
               contentContainerStyle={listContentStyle}
@@ -637,6 +643,7 @@ export function ExperimentalSessionsHub() {
               onScrollBeginDrag={onScrollBeginDrag}
               onContentSizeChange={onContentSizeChange}
               scrollEventThrottle={CHAT_SCROLL_EVENT_THROTTLE_MS}
+              keyboardShouldPersistTaps="handled"
               style={{ flex: 1 }}
               refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={[p.primary]} />}
               scrollIndicatorInsets={{ bottom: bottomBoundary.listTailPadding }}

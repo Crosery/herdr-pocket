@@ -29,11 +29,13 @@ import {
   type ProjectItemStatus,
 } from "@herdr-pocket/protocol";
 import { loadToken } from "./auth";
+import { createCoalescedAsyncGate, MOBILE_FOCUS_RELOAD_COALESCE_TTL_MS } from "./mobileTapPerf";
 import { isMockServer } from "./mock";
 import { useSettings } from "./store";
 
 const MOBILE_PROJECT_BOT_TIMEOUT_MS = 12_000;
 const inFlightMobileItemHydrations = new Map<string, Promise<ProjectItemRecord | null>>();
+const overviewLoadGate = createCoalescedAsyncGate<ProjectBotOverviewSnapshot | null>(MOBILE_FOCUS_RELOAD_COALESCE_TTL_MS);
 
 export { parseProjectProxyMarker };
 
@@ -41,6 +43,7 @@ export interface MobileProjectBotClientOptions {
   server?: string;
   token?: string;
   fetchImpl?: typeof fetch;
+  force?: boolean;
 }
 
 function asRecord(v: unknown): Record<string, unknown> | null {
@@ -246,19 +249,26 @@ export async function loadMobileProjectBotOverview(
 ): Promise<ProjectBotOverviewSnapshot | null> {
   const server = opts?.server ?? useSettings.getState().server;
   if (!server || isMockServer(server)) return useMobileProjectBots.getState().overview;
-  useMobileProjectBots.getState().setLoading(true);
-  try {
-    const raw = await mobileProjectBotRequest<unknown>(PROJECT_BOT_OVERVIEW_PATH, { method: "GET" }, opts);
-    const snapshot = normalizeMobileOverviewSnapshot(raw);
-    useMobileProjectBots.getState().setOverview(snapshot);
-    useMobileProjectBots.getState().setError(null);
-    return snapshot;
-  } catch (err) {
-    useMobileProjectBots.getState().setError((err as Error).message || "加载项目总览失败");
-    return null;
-  } finally {
-    useMobileProjectBots.getState().setLoading(false);
-  }
+  return overviewLoadGate.run(
+    server,
+    async () => {
+      useMobileProjectBots.getState().setLoading(true);
+      try {
+        const raw = await mobileProjectBotRequest<unknown>(PROJECT_BOT_OVERVIEW_PATH, { method: "GET" }, opts);
+        const snapshot = normalizeMobileOverviewSnapshot(raw);
+        useMobileProjectBots.getState().setOverview(snapshot);
+        useMobileProjectBots.getState().setError(null);
+        return snapshot;
+      } catch (err) {
+        useMobileProjectBots.getState().setError((err as Error).message || "加载项目总览失败");
+        return null;
+      } finally {
+        useMobileProjectBots.getState().setLoading(false);
+      }
+    },
+    () => useMobileProjectBots.getState().overview,
+    { force: opts?.force, bypass: Boolean(opts?.fetchImpl) },
+  );
 }
 
 /** On-demand single-flight hydration for `pbproxy:<projectId>:<itemId>` mobile bubbles. */
@@ -306,7 +316,8 @@ export async function replyMobileProjectItem(
   const item = normalizeMobileItemRecord(out?.item);
   if (!item) throw new Error("提交项目拍板返回数据异常");
   useMobileProjectBots.getState().upsertItem(item);
-  void loadMobileProjectBotOverview(opts);
+  overviewLoadGate.invalidate();
+  void loadMobileProjectBotOverview({ ...opts, force: true });
   return { item, ...(out?.validation ? { validation: out.validation } : {}), peerBotsWoken: 0 };
 }
 
@@ -323,7 +334,8 @@ export async function handSessionToMobileProjectBot(
   const item = normalizeMobileItemRecord(out?.item);
   if (!item) throw new Error("移交项目经理返回数据异常");
   useMobileProjectBots.getState().upsertItem(item);
-  void loadMobileProjectBotOverview(opts);
+  overviewLoadGate.invalidate();
+  void loadMobileProjectBotOverview({ ...opts, force: true });
   return {
     item,
     preservedMessageCount: typeof out?.preservedMessageCount === "number" ? out.preservedMessageCount : item.handoverMessages?.length ?? 0,

@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { CuteIcon, type CuteIconName } from "../icons";
@@ -30,7 +31,7 @@ export function PhoneBadge({ count, testID }: { count: number; testID?: string }
 }
 
 /** Preview uses the exact geometry, colors, icons and slot aggregation of the real bar. */
-export function PhoneTabStrip({ order, active, counts, height, onSelect, onHold }: {
+export const PhoneTabStrip = memo(function PhoneTabStrip({ order, active, counts, height, onSelect, onHold }: {
   order: readonly PhoneTab[];
   active: string;
   counts: PhoneBadges;
@@ -74,7 +75,7 @@ export function PhoneTabStrip({ order, active, counts, height, onSelect, onHold 
       })}
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   slot: { flex: 1, alignItems: "center", justifyContent: "center", gap: 3, minWidth: 0 },

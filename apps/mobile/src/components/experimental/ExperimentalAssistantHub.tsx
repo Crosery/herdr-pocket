@@ -25,7 +25,7 @@ import {
 } from "../../lib/experimentalRenderSelectors";
 import { reviewSchedule } from "./useSessionInbox";
 import { pendingSchedule, sessionPreview } from "../../lib/sessionAttention";
-import { openAgentGuarded } from "../../lib/mobileNavGuard";
+import { openAgentGuarded, releaseAgentOpenGuard } from "../../lib/mobileNavGuard";
 import { HERO_LAYOUT_HEIGHT_DP } from "../../lib/mobileScrollStability";
 import type { PhoneHeroProps } from "./PhoneAssistantHero";
 import { ExperimentalActiveRoomView } from "./ExperimentalActiveRoomView";
@@ -47,18 +47,29 @@ import { effectiveAgentStatus, fonts, radius, space, type Palette } from "../../
 
 type PocketSheetProps = { visible: boolean; onDismiss: () => void; title?: string; sub?: string; children: ReactNode };
 let cachedPocketSheet: ComponentType<PocketSheetProps> | null = null;
+let pocketSheetLoadPromise: Promise<ComponentType<PocketSheetProps> | null> | null = null;
+
+function warmPocketSheetModule(): Promise<ComponentType<PocketSheetProps> | null> {
+  if (cachedPocketSheet) return Promise.resolve(cachedPocketSheet);
+  if (!pocketSheetLoadPromise) {
+    pocketSheetLoadPromise = import("../pocket")
+      .then((m) => {
+        if (m?.PocketSheet) cachedPocketSheet = m.PocketSheet as ComponentType<PocketSheetProps>;
+        return cachedPocketSheet;
+      })
+      .catch(() => null);
+  }
+  return pocketSheetLoadPromise;
+}
 
 function ExpSheet(props: PocketSheetProps) {
   const [SheetImpl, setSheetImpl] = useState<ComponentType<PocketSheetProps> | null>(() => cachedPocketSheet);
   useEffect(() => {
     if (!props.visible || SheetImpl) return;
     let alive = true;
-    void import("../pocket").then((m) => {
-      if (m?.PocketSheet) {
-        cachedPocketSheet = m.PocketSheet as ComponentType<PocketSheetProps>;
-        if (alive) setSheetImpl(() => cachedPocketSheet);
-      }
-    }).catch(() => {});
+    void warmPocketSheetModule().then((impl) => {
+      if (alive && impl) setSheetImpl(() => impl);
+    });
     return () => { alive = false; };
   }, [props.visible, SheetImpl]);
   if (!props.visible) return null;
@@ -68,7 +79,7 @@ function ExpSheet(props: PocketSheetProps) {
       <Pressable onPress={props.onDismiss} style={{ flex: 1 }} />
       <View style={styles.fallbackSheetCard}>
         {props.title ? <Text style={{ fontFamily: fonts.bodyBold, fontSize: 16, marginBottom: space.sm }}>{props.title}</Text> : null}
-        <ScrollView>{props.children}</ScrollView>
+        <ScrollView keyboardShouldPersistTaps="handled">{props.children}</ScrollView>
       </View>
     </View>
   );
@@ -110,12 +121,14 @@ const ExperimentalTeamSheet = memo(function ExperimentalTeamSheet({
   palette: p,
   assistantName,
   activeRoomId,
+  renderCompanion,
   onDismiss,
   onError,
 }: {
   palette: Palette;
   assistantName: string;
   activeRoomId: string | null;
+  renderCompanion: PhoneHeroProps["renderCompanion"];
   onDismiss: () => void;
   onError: (msg: string) => void;
 }) {
@@ -125,12 +138,13 @@ const ExperimentalTeamSheet = memo(function ExperimentalTeamSheet({
   const [roomName, setRoomName] = useState("");
   const [roomReplyMode, setRoomReplyMode] = useState<BotRoomReplyMode>("lead");
   const [creatingRoom, setCreatingRoom] = useState(false);
+  const projects = projectOverview?.projects ?? [];
 
   const handleCreateRoom = async () => {
     if (creatingRoom) return;
     setCreatingRoom(true);
     try {
-      const members = (projectOverview?.projects.map((e) => e.bot.projectId) ?? []).slice(0, 3);
+      const members = projects.map((e) => e.bot.projectId).slice(0, 3);
       await createMobileBotRoom({ name: roomName.trim() || "多助理协作室", memberBotIds: members, leadBotId: members[0] ?? "", replyMode: roomReplyMode });
       setRoomName("");
       setCreateRoomMode(false);
@@ -142,56 +156,161 @@ const ExperimentalTeamSheet = memo(function ExperimentalTeamSheet({
     }
   };
 
+  const renderCheckBadge = () => (
+    <View style={[styles.teamCheckBadge, { backgroundColor: p.primary }]}>
+      <MaterialCommunityIcons name="check" size={13} color={p.onPrimary} />
+    </View>
+  );
+
   return (
     <ExpSheet visible onDismiss={onDismiss} title="团队与对话" sub="切换主助理、专职助理或多助理协作房间">
-      <View style={{ gap: space.sm }}>
-        <Pressable onPress={() => { useMobileBotCollaboration.getState().setActiveRoomId(null); onDismiss(); }} style={[styles.sheetCard, { backgroundColor: !activeRoomId ? p.accentContainer : p.surface2, borderColor: !activeRoomId ? p.primary : p.divider }]}>
-          <View style={{ flex: 1, minWidth: 0 }}>
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink }}>{assistantName}（主助理）</Text>
-            <Text style={{ fontSize: 12, color: p.muted }}>日常规划、跨机调度与提醒</Text>
+      <View testID="experimental-team-sheet-body" style={{ gap: 14 }}>
+        {/* Inset Grouped Assistants section: main companion + specialist bots with real circular avatars */}
+        <View style={{ gap: 6 }}>
+          <Text style={[styles.teamSectionLabel, { color: p.faint }]}>助理</Text>
+          <View style={[styles.teamGroupCard, { backgroundColor: p.surface2, borderColor: p.divider }]}>
+            <Pressable
+              testID="experimental-team-main-row"
+              accessibilityRole="button"
+              accessibilityState={{ selected: !activeRoomId }}
+              onPress={() => { useMobileBotCollaboration.getState().setActiveRoomId(null); onDismiss(); }}
+              style={({ pressed }) => [
+                styles.teamRow,
+                { backgroundColor: !activeRoomId ? p.accentContainer : pressed ? p.surface3 : "transparent" },
+              ]}
+            >
+              <View style={[styles.teamAvatarFrame, { backgroundColor: p.surface, borderColor: p.divider }]}>
+                {renderCompanion(40)}
+              </View>
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink }}>{assistantName}</Text>
+                  <View style={[styles.teamRolePill, { backgroundColor: !activeRoomId ? p.surface : p.accentContainer }]}>
+                    <Text style={{ fontFamily: fonts.bodySemi, fontSize: 10.5, color: p.accentText }}>主助理</Text>
+                  </View>
+                </View>
+                <Text numberOfLines={1} style={{ fontSize: 12, color: p.muted }}>日常规划、跨机调度与提醒</Text>
+              </View>
+              {!activeRoomId ? renderCheckBadge() : <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint} />}
+            </Pressable>
+
+            {projects.map((entry) => {
+              const needsCount = entry.counts.needs_you ?? 0;
+              const botAccent = entry.bot.color?.trim() || p.accentText;
+              const monogram = entry.bot.name.trim().slice(0, 1) || "助";
+              const subtitle = entry.bot.soulSummary?.trim() || "专职助理";
+              return (
+                <View key={entry.bot.projectId}>
+                  <View style={[styles.teamInsetDivider, { backgroundColor: p.divider }]} />
+                  <Pressable
+                    testID={`experimental-team-bot-${entry.bot.projectId}`}
+                    accessibilityRole="button"
+                    onPress={() => { onDismiss(); router.navigate("/(tabs)/agents"); }}
+                    style={({ pressed }) => [styles.teamRow, { backgroundColor: pressed ? p.surface3 : "transparent" }]}
+                  >
+                    <View style={[styles.teamAvatarFrame, { backgroundColor: p.surface, borderColor: botAccent }]}>
+                      <Text style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: botAccent }}>{monogram}</Text>
+                    </View>
+                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                      <Text numberOfLines={1} style={{ fontFamily: fonts.bodySemi, fontSize: 14.5, color: p.ink }}>{entry.bot.name}</Text>
+                      <Text numberOfLines={1} style={{ fontSize: 12, color: p.muted }}>{subtitle}</Text>
+                    </View>
+                    {needsCount > 0 ? (
+                      <View testID={`experimental-team-bot-badge-${entry.bot.projectId}`} style={[styles.teamCountPill, { backgroundColor: p.accentContainer }]}>
+                        <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11, color: p.accentText }}>{needsCount} 待处理</Text>
+                      </View>
+                    ) : null}
+                    <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint} />
+                  </Pressable>
+                </View>
+              );
+            })}
           </View>
-          {!activeRoomId ? <MaterialCommunityIcons name="check" size={18} color={p.primary} /> : null}
-        </Pressable>
-        {(projectOverview?.projects ?? []).map((entry) => (
-          <Pressable key={entry.bot.projectId} onPress={() => { onDismiss(); router.navigate("/(tabs)/agents"); }} style={[styles.sheetCard, { backgroundColor: p.surface2, borderColor: p.divider }]}>
-            <View style={{ flex: 1, minWidth: 0 }}>
-              <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>{entry.bot.name}</Text>
-              <Text numberOfLines={1} style={{ fontSize: 12, color: p.muted }}>专职助理 · {entry.counts.needs_you ?? 0} 项待处理</Text>
+        </View>
+
+        {/* Inset Grouped Multi-Bot Rooms section */}
+        {rooms.length > 0 ? (
+          <View style={{ gap: 6 }}>
+            <Text style={[styles.teamSectionLabel, { color: p.faint }]}>多助理协作房间</Text>
+            <View style={[styles.teamGroupCard, { backgroundColor: p.surface2, borderColor: p.divider }]}>
+              {rooms.map((room, idx) => {
+                const isSelected = activeRoomId === room.roomId;
+                const modeLabel = REPLY_MODES.find((m) => m.value === room.replyMode)?.label ?? "主理人回复";
+                return (
+                  <View key={room.roomId}>
+                    {idx > 0 ? <View style={[styles.teamInsetDivider, { backgroundColor: p.divider }]} /> : null}
+                    <Pressable
+                      testID={`experimental-team-room-${room.roomId}`}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: isSelected }}
+                      onPress={() => { useMobileBotCollaboration.getState().setActiveRoomId(room.roomId); onDismiss(); }}
+                      style={({ pressed }) => [
+                        styles.teamRow,
+                        { backgroundColor: isSelected ? p.accentContainer : pressed ? p.surface3 : "transparent" },
+                      ]}
+                    >
+                      <View style={[styles.teamAvatarFrame, { backgroundColor: isSelected ? p.primary : p.surface, borderColor: isSelected ? p.primary : p.divider }]}>
+                        <MaterialCommunityIcons name="account-group-outline" size={19} color={isSelected ? p.onPrimary : p.accentText} />
+                      </View>
+                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                        <Text numberOfLines={1} style={{ fontFamily: fonts.bodySemi, fontSize: 14.5, color: p.ink }}>{room.name}</Text>
+                        <Text numberOfLines={1} style={{ fontSize: 12, color: p.muted }}>{room.memberBotIds.length} 位助理 · {modeLabel}</Text>
+                      </View>
+                      {isSelected ? renderCheckBadge() : <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint} />}
+                    </Pressable>
+                  </View>
+                );
+              })}
             </View>
-            <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint} />
-          </Pressable>
-        ))}
-        {rooms.map((room) => (
-          <Pressable key={room.roomId} onPress={() => { useMobileBotCollaboration.getState().setActiveRoomId(room.roomId); onDismiss(); }} style={[styles.sheetCard, { backgroundColor: activeRoomId === room.roomId ? p.accentContainer : p.surface2, borderColor: activeRoomId === room.roomId ? p.primary : p.divider }]}>
-            <View style={{ flex: 1, minWidth: 0 }}>
-              <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>{room.name}</Text>
-              <Text style={{ fontSize: 12, color: p.muted }}>多助理房间 · {room.memberBotIds.length} 人 · {REPLY_MODES.find((m) => m.value === room.replyMode)?.label}</Text>
-            </View>
-            <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint} />
-          </Pressable>
-        ))}
+          </View>
+        ) : null}
+
+        {/* Lightweight inline room creator or refined grouped action row */}
         {createRoomMode ? (
           <View style={[styles.createBox, { backgroundColor: p.surface2, borderColor: p.divider }]}>
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>新建多助理房间</Text>
-            <TextInput value={roomName} onChangeText={setRoomName} placeholder="房间名称，例如：发版评审室" placeholderTextColor={p.faint} style={[styles.input, { backgroundColor: p.surface, borderColor: p.divider, color: p.ink }]} />
+            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>新建多助理协作房间</Text>
+            <TextInput
+              value={roomName}
+              onChangeText={setRoomName}
+              placeholder="房间名称，例如：发版评审室"
+              placeholderTextColor={p.faint}
+              style={[styles.input, { backgroundColor: p.surface, borderColor: p.divider, color: p.ink }]}
+            />
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
               {REPLY_MODES.map((m) => (
-                <Pressable key={m.value} onPress={() => setRoomReplyMode(m.value)} style={[styles.modeChip, { backgroundColor: roomReplyMode === m.value ? p.primary : p.surface, borderColor: roomReplyMode === m.value ? p.primary : p.divider }]}>
+                <Pressable
+                  key={m.value}
+                  onPress={() => setRoomReplyMode(m.value)}
+                  style={[styles.modeChip, { backgroundColor: roomReplyMode === m.value ? p.primary : p.surface, borderColor: roomReplyMode === m.value ? p.primary : p.divider }]}
+                >
                   <Text style={{ fontSize: 12, fontFamily: fonts.bodySemi, color: roomReplyMode === m.value ? p.onPrimary : p.ink }}>{m.label}</Text>
                 </Pressable>
               ))}
             </View>
-            <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
-              <Pressable onPress={() => setCreateRoomMode(false)} style={{ paddingHorizontal: 12, paddingVertical: 8 }}><Text style={{ color: p.muted, fontSize: 13 }}>取消</Text></Pressable>
-              <Pressable disabled={creatingRoom} onPress={() => void handleCreateRoom()} style={{ paddingHorizontal: 14, paddingVertical: 8, borderRadius: radius.pill, backgroundColor: p.primary }}>
-                {creatingRoom ? <ActivityIndicator size="small" color={p.onPrimary} /> : <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 13 }}>创建</Text>}
+            <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8, marginTop: 2 }}>
+              <Pressable onPress={() => setCreateRoomMode(false)} style={({ pressed }) => ({ paddingHorizontal: 14, paddingVertical: 8, borderRadius: radius.pill, opacity: pressed ? 0.65 : 1 })}>
+                <Text style={{ color: p.muted, fontSize: 13, fontFamily: fonts.bodySemi }}>取消</Text>
+              </Pressable>
+              <Pressable disabled={creatingRoom} onPress={() => void handleCreateRoom()} style={({ pressed }) => ({ paddingHorizontal: 16, paddingVertical: 8, borderRadius: radius.pill, backgroundColor: p.primary, opacity: creatingRoom ? 0.6 : pressed ? 0.82 : 1 })}>
+                {creatingRoom ? <ActivityIndicator size="small" color={p.onPrimary} /> : <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 13 }}>创建房间</Text>}
               </Pressable>
             </View>
           </View>
         ) : (
-          <Pressable onPress={() => setCreateRoomMode(true)} style={[styles.addRoomBtn, { backgroundColor: p.accentContainer, borderColor: p.accentBorder }]}>
-            <MaterialCommunityIcons name="plus" size={16} color={p.accentText} />
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.accentText }}>新建多助理协作房间</Text>
+          <Pressable
+            testID="experimental-team-add-room"
+            accessibilityRole="button"
+            onPress={() => setCreateRoomMode(true)}
+            style={({ pressed }) => [styles.teamActionRow, { backgroundColor: pressed ? p.surface3 : p.surface2, borderColor: p.divider }]}
+          >
+            <View style={[styles.teamAddBadge, { backgroundColor: p.accentContainer }]}>
+              <MaterialCommunityIcons name="plus" size={18} color={p.accentText} />
+            </View>
+            <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>新建多助理协作房间</Text>
+              <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.muted }}>让多位专职助理在同一房间协同推进</Text>
+            </View>
+            <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint} />
           </Pressable>
         )}
       </View>
@@ -403,6 +522,8 @@ export function ExperimentalAssistantHub({
 
   useEffect(() => {
     if (!focused) return;
+    releaseAgentOpenGuard();
+    void warmPocketSheetModule();
     void loadMobileNeedsYou();
     void loadMobileBotRooms();
     void loadMobileProjectBotOverview();
@@ -563,6 +684,7 @@ export function ExperimentalAssistantHub({
           palette={p}
           assistantName={assistantName}
           activeRoomId={activeRoom?.roomId ?? null}
+          renderCompanion={renderCompanion}
           onDismiss={dismissTeamSheet}
           onError={onError}
         />
@@ -605,10 +727,19 @@ const styles = StyleSheet.create({
   roomComposer: { flexDirection: "row", alignItems: "flex-end", gap: 8, paddingHorizontal: 12, paddingVertical: 6, borderRadius: radius.xl, borderWidth: 1 },
   sendCircle: { width: 40, height: 40, borderRadius: 20, alignItems: "center", justifyContent: "center" },
   queueItem: { flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 10, paddingVertical: 5, borderRadius: radius.pill, borderWidth: StyleSheet.hairlineWidth },
-  sheetCard: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", padding: 12, borderRadius: radius.md, borderWidth: 1 },
-  createBox: { padding: 12, borderRadius: radius.md, borderWidth: 1, gap: 8 },
-  input: { paddingHorizontal: 10, paddingVertical: 8, borderRadius: radius.sm, borderWidth: 1 },
-  modeChip: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: radius.pill, borderWidth: 1 },
-  addRoomBtn: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, paddingVertical: 11, borderRadius: radius.pill, borderWidth: 1 },
+  sheetCard: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", padding: 12, borderRadius: radius.md, borderWidth: StyleSheet.hairlineWidth },
+  teamSectionLabel: { fontSize: 11.5, fontFamily: fonts.bodySemi, paddingHorizontal: 4, letterSpacing: 0.2 },
+  teamGroupCard: { borderRadius: 16, borderWidth: StyleSheet.hairlineWidth, overflow: "hidden" },
+  teamRow: { flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 14, paddingVertical: 11, minHeight: 62 },
+  teamInsetDivider: { height: StyleSheet.hairlineWidth, marginLeft: 66 },
+  teamAvatarFrame: { width: 40, height: 40, borderRadius: 20, borderWidth: StyleSheet.hairlineWidth, alignItems: "center", justifyContent: "center", overflow: "hidden", flexShrink: 0 },
+  teamRolePill: { paddingHorizontal: 7, paddingVertical: 2, borderRadius: radius.pill },
+  teamCountPill: { paddingHorizontal: 8, paddingVertical: 3, borderRadius: radius.pill, flexShrink: 0 },
+  teamCheckBadge: { width: 22, height: 22, borderRadius: 11, alignItems: "center", justifyContent: "center", flexShrink: 0 },
+  teamActionRow: { flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 14, paddingVertical: 12, borderRadius: 16, borderWidth: StyleSheet.hairlineWidth },
+  teamAddBadge: { width: 36, height: 36, borderRadius: 18, alignItems: "center", justifyContent: "center", flexShrink: 0 },
+  createBox: { padding: 14, borderRadius: 16, borderWidth: StyleSheet.hairlineWidth, gap: 10 },
+  input: { paddingHorizontal: 12, paddingVertical: 10, borderRadius: 12, borderWidth: StyleSheet.hairlineWidth },
+  modeChip: { paddingHorizontal: 12, paddingVertical: 7, borderRadius: radius.pill, borderWidth: StyleSheet.hairlineWidth },
   miniBtn: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: radius.pill },
 });

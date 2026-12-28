@@ -16,6 +16,7 @@ import { Row, RowDivider } from "../rows";
 import { HarnessAvatar } from "../ui";
 import { agentTitle, basename } from "../../lib/format";
 import { parseNextReplyAgentSig, selectNextReplyAgentSig } from "../../lib/experimentalRenderSelectors";
+import { sameSessionChromeAgentFields } from "../../lib/mobileTapPerf";
 import { resolveMobileAgentStatusKey } from "../../lib/mobileUiHelpers";
 import { call } from "../../lib/relay";
 import { allAgents, useLive, useSettings } from "../../lib/store";
@@ -144,7 +145,7 @@ const ExperimentalSessionSwitcherSheet = memo(function ExperimentalSessionSwitch
       sub="点击切到其他会话"
       scroll={false}
     >
-      <ScrollView style={{ maxHeight: 420 }} contentContainerStyle={{ padding: space.md, gap: space.xs }}>
+      <ScrollView keyboardShouldPersistTaps="handled" style={{ maxHeight: 420 }} contentContainerStyle={{ padding: space.md, gap: space.xs }}>
         {switcherList.map((a) => {
           const active = a.key === currentAgentKey;
           const statusKey = resolveMobileAgentStatusKey(a, devices[a.deviceId]?.online ?? false);
@@ -683,3 +684,24 @@ export function ExperimentalSessionChrome({
     </>
   );
 }
+
+/** Memoized wrapper preventing volatile agent heartbeats from re-rendering the session header. */
+export const MemoExperimentalSessionChrome = memo(
+  ExperimentalSessionChrome,
+  (prev, next) =>
+    prev.tab === next.tab &&
+    prev.chatAllowed === next.chatAllowed &&
+    prev.padLeft === next.padLeft &&
+    prev.padRight === next.padRight &&
+    prev.topInset === next.topInset &&
+    prev.hostName === next.hostName &&
+    prev.runtimeTotal === next.runtimeTotal &&
+    prev.portalCount === next.portalCount &&
+    prev.switcherCount === next.switcherCount &&
+    prev.switcherA11y === next.switcherA11y &&
+    prev.onSelectTab === next.onSelectTab &&
+    prev.onOpenPortals === next.onOpenPortals &&
+    prev.onBack === next.onBack &&
+    prev.onTriggerComposerCommand === next.onTriggerComposerCommand &&
+    sameSessionChromeAgentFields(prev.agent, next.agent),
+);

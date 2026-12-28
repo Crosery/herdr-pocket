@@ -31,6 +31,7 @@ type MobileToggleComponent = (props: { value: boolean; onChange: (v: boolean) =>
 type RawRpcCallFn = (to: string, method: string, params: Record<string, unknown>, timeoutMs?: number) => Promise<unknown>;
 
 const mobileCuFollowUpCoalescer = createMobileCuStatusRefreshCoalescer<MobileOpenCuStatusLike>();
+let cachedToggleComp: MobileToggleComponent | null = null;
 
 function findFirstOnlineHostId(
   devices: Record<string, { id?: string; kind?: string; online?: boolean } | undefined> | undefined,
@@ -63,7 +64,7 @@ export function MobileOpenCuRuntimePanel({
   const [localConsentOverride, setLocalConsentOverride] = useState<boolean | undefined>(undefined);
   const [consentNotice, setConsentNotice] = useState<string | null>(null);
   const [advancedCliOpen, setAdvancedCliOpen] = useState(false);
-  const [ToggleComp, setToggleComp] = useState<MobileToggleComponent | null>(null);
+  const [ToggleComp, setToggleComp] = useState<MobileToggleComponent | null>(() => cachedToggleComp);
   const mountedRef = useRef(true);
   const trackedHostRef = useRef<string | null>(null);
   const effectiveHostId = hostIdOverride !== undefined ? hostIdOverride : hostId;
@@ -107,11 +108,16 @@ export function MobileOpenCuRuntimePanel({
 
   useEffect(() => {
     mountedRef.current = true;
-    void import("./rows")
-      .then((mod) => {
-        if (mountedRef.current && typeof mod?.Toggle === "function") setToggleComp(() => mod.Toggle as MobileToggleComponent);
-      })
-      .catch(() => {});
+    if (!cachedToggleComp) {
+      void import("./rows")
+        .then((mod) => {
+          if (typeof mod?.Toggle === "function") {
+            cachedToggleComp = mod.Toggle as MobileToggleComponent;
+            if (mountedRef.current) setToggleComp(() => cachedToggleComp);
+          }
+        })
+        .catch(() => {});
+    }
     if (cuStatusOverride !== undefined) {
       return () => {
         mountedRef.current = false;
@@ -257,22 +263,23 @@ export function MobileOpenCuRuntimePanel({
   };
 
   const pillBox = (bg: string, border: string): ViewStyle => ({
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-    borderRadius: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
     backgroundColor: bg,
-    borderWidth: 1,
+    borderWidth: 0.5,
     borderColor: border,
   });
-  const ctaBtnStyle = (disabled: boolean): ViewStyle => ({
+  const ctaBtnStyle = (disabled: boolean, pressed = false): ViewStyle => ({
     flexDirection: "row",
     alignItems: "center",
-    gap: 4,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
+    gap: 5,
+    minHeight: 32,
+    paddingHorizontal: 12,
+    paddingVertical: 6,
     borderRadius: 999,
     backgroundColor: p.primary,
-    opacity: disabled ? 0.55 : 1,
+    opacity: disabled ? 0.52 : pressed ? 0.8 : 1,
   });
 
   const switchDisabled = busyAction !== null || !effectiveHostId;
@@ -295,7 +302,7 @@ export function MobileOpenCuRuntimePanel({
             accessibilityRole="button"
             disabled={primaryBusy || !effectiveHostId}
             onPress={() => void handleEnableAndReady()}
-            style={ctaBtnStyle(primaryBusy || !effectiveHostId)}
+            style={({ pressed }) => ctaBtnStyle(primaryBusy || !effectiveHostId, pressed)}
           >
             <MaterialCommunityIcons name="flash-outline" size={12} color={p.onPrimary} />
             <Text numberOfLines={1} style={{ fontSize: 11, fontWeight: "700", color: p.onPrimary }}>
@@ -308,7 +315,7 @@ export function MobileOpenCuRuntimePanel({
             accessibilityRole="button"
             disabled={primaryBusy || !effectiveHostId}
             onPress={() => void handleRepairOrUpdate()}
-            style={ctaBtnStyle(primaryBusy || !effectiveHostId)}
+            style={({ pressed }) => ctaBtnStyle(primaryBusy || !effectiveHostId, pressed)}
           >
             <MaterialCommunityIcons name={primary.updateLabel ? "download-outline" : "wrench-outline"} size={12} color={p.onPrimary} />
             <Text numberOfLines={1} style={{ fontSize: 11, fontWeight: "700", color: p.onPrimary }}>
@@ -360,7 +367,7 @@ export function MobileOpenCuRuntimePanel({
 
       <View
         testID="mobile-opencu-window-move-consent-row"
-        style={{ paddingHorizontal: 10, paddingVertical: 8, borderRadius: 8, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider, gap: 6 }}
+        style={{ paddingHorizontal: 12, paddingVertical: 10, borderRadius: 12, backgroundColor: p.surface2, borderWidth: 0.5, borderColor: p.divider, gap: 6 }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
           <View style={{ flex: 1, gap: 2 }}>
@@ -409,7 +416,7 @@ export function MobileOpenCuRuntimePanel({
           accessibilityRole="button"
           accessibilityState={{ expanded: advancedCliOpen }}
           onPress={() => setAdvancedCliOpen((v) => !v)}
-          style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingVertical: 4 }}
+          style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", justifyContent: "space-between", minHeight: 34, paddingVertical: 4, opacity: pressed ? 0.65 : 1 })}
         >
           <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
             <MaterialCommunityIcons name="console-line" size={13} color={p.muted} />
@@ -418,7 +425,7 @@ export function MobileOpenCuRuntimePanel({
           <MaterialCommunityIcons name={advancedCliOpen ? "chevron-up" : "chevron-down"} size={15} color={p.muted} />
         </Pressable>
         {advancedCliOpen ? (
-          <View testID="mobile-opencu-advanced-cli-body" style={{ marginTop: 4, padding: 8, borderRadius: 8, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider, gap: 6 }}>
+          <View testID="mobile-opencu-advanced-cli-body" style={{ marginTop: 4, padding: 10, borderRadius: 12, backgroundColor: p.surface2, borderWidth: 0.5, borderColor: p.divider, gap: 6 }}>
             {MOBILE_OPENCU_CLI_SNIPPETS.map((snippet) => (
               <View key={snippet.id} style={{ gap: 2 }}>
                 <Text style={{ fontSize: 10.5, color: p.muted }}>{snippet.label}</Text>

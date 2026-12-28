@@ -1,5 +1,5 @@
 /** Docked navigation. Only an explicit local press can change a route. */
-import { memo, useState } from "react";
+import { memo, useCallback, useMemo, useRef, useState } from "react";
 import type { BottomTabBarProps } from "expo-router/js-tabs";
 import { router } from "expo-router";
 import { StyleSheet, View } from "react-native";
@@ -104,43 +104,70 @@ export const ExperimentalTabBar = memo(function ExperimentalTabBar(
   const saved = useSettings(s => s.phoneTabOrder);
   const set = useSettings(s => s.set);
   const defaultMode = useSettings(s => s.defaultAgentMode);
-  const counts = { agents: useSessionInboxCount(), assistant: useAssistant(s => s.unread) };
+  const agentsCount = useSessionInboxCount();
+  const assistantUnread = useAssistant(s => s.unread);
+  const counts = useMemo(() => ({ agents: agentsCount, assistant: assistantUnread }), [agentsCount, assistantUnread]);
   const [drawer, setDrawer] = useState<{ handoff: string | null } | null>(null);
+  const drawerRef = useRef(drawer);
+  drawerRef.current = drawer;
+  const propsRef = useRef(props);
+  propsRef.current = props;
+  const reducedRef = useRef(reduced);
+  reducedRef.current = reduced;
+  const defaultModeRef = useRef(defaultMode);
+  defaultModeRef.current = defaultMode;
   const current = props.state.routes[props.state.index]?.name;
   const active = current === "index" ? "assistant" : current ?? "";
-  // The mounted application wrapper hides via display:none; standalone bars have no wrapper.
-  if (current === "settings" || isTabBarHiddenByDescriptor(props) || (keyboardOpen && !props.getHandoffKey)) return null;
-
   const metrics = computeV3TabBarMetrics(insets.bottom);
-  const findRoute = (name: string) => props.state.routes.find(r => r.name === name && props.descriptors[r.key]);
-  const order = normalizePhoneOrder(saved).filter(id => id === "calendar" || !!findRoute(phoneRoute(id)));
+  const routes = props.state.routes;
+  const descriptors = props.descriptors;
+  const order = useMemo(
+    () => normalizePhoneOrder(saved).filter(id => id === "calendar" || !!routes.find(r => r.name === phoneRoute(id) && descriptors[r.key])),
+    [descriptors, routes, saved],
+  );
 
-  function select(id: PhoneSlot | "handoff" | "settings") {
+  const select = useCallback((id: PhoneSlot | "handoff" | "settings") => {
+    const curProps = propsRef.current;
+    const curRoute = curProps.state.routes[curProps.state.index]?.name;
+    const findRoute = (name: string) => curProps.state.routes.find(r => r.name === name && curProps.descriptors[r.key]);
     if (id === "more") {
-      triggerCommitHaptic(reduced);
-      setDrawer({ handoff: props.getHandoffKey?.() ?? null });
+      triggerCommitHaptic(reducedRef.current);
+      setDrawer({ handoff: curProps.getHandoffKey?.() ?? null });
       return;
     }
     setDrawer(null);
     if (id === "handoff") {
       // Snapshot at open: do not let a later broadcast silently change the chosen target.
-      const key = drawer?.handoff;
-      if (key && props.getHandoffKey?.(key) === key) openAgentGuarded(router, { key, tab: defaultMode });
+      const key = drawerRef.current?.handoff;
+      if (key && curProps.getHandoffKey?.(key) === key) openAgentGuarded(router, { key, tab: defaultModeRef.current });
       return;
     }
     if (id === "calendar") {
-      triggerCommitHaptic(reduced);
+      triggerCommitHaptic(reducedRef.current);
       router.navigate("/calendar");
       return;
     }
     const route = findRoute(id === "settings" ? id : phoneRoute(id));
     if (!route) return;
-    const event = props.emitter.emit({ type: "tabPress", target: route.key, canPreventDefault: true });
-    if (!event.defaultPrevented && route.name !== current) {
-      triggerCommitHaptic(reduced);
-      props.navigateToTab(route.key);
+    const event = curProps.emitter.emit({ type: "tabPress", target: route.key, canPreventDefault: true });
+    if (!event.defaultPrevented && route.name !== curRoute) {
+      triggerCommitHaptic(reducedRef.current);
+      curProps.navigateToTab(route.key);
     }
-  }
+  }, []);
+
+  const handleHold = useCallback((id: PhoneSlot) => {
+    if (id === "more" || id === "calendar") { select("more"); return; }
+    const curProps = propsRef.current;
+    const route = curProps.state.routes.find(r => r.name === phoneRoute(id) && curProps.descriptors[r.key]);
+    if (route) curProps.emitter.emit({ type: "tabLongPress", target: route.key });
+  }, [select]);
+
+  const handleCommitOrder = useCallback((phoneTabOrder: PhoneSlot[]) => set({ phoneTabOrder: phoneTabOrder as typeof saved }), [set]);
+  const handleDismissDrawer = useCallback(() => setDrawer(null), []);
+
+  // The mounted application wrapper hides via display:none; standalone bars have no wrapper.
+  if (current === "settings" || isTabBarHiddenByDescriptor(props) || (keyboardOpen && !props.getHandoffKey)) return null;
 
   return (
     <View
@@ -154,19 +181,15 @@ export const ExperimentalTabBar = memo(function ExperimentalTabBar(
       <PhoneTabStrip
         active={active} order={order} counts={counts} height={metrics.barHeight}
         onSelect={select}
-        onHold={id => {
-          if (id === "more" || id === "calendar") { select("more"); return; }
-          const route = findRoute(phoneRoute(id));
-          if (route) props.emitter.emit({ type: "tabLongPress", target: route.key });
-        }}
+        onHold={handleHold}
       />
       {drawer ? (
         <ExperimentalMoreSheet
           order={order} active={active} counts={counts} height={metrics.barHeight}
           canHandoff={!!drawer.handoff}
-          onCommit={phoneTabOrder => set({ phoneTabOrder })}
+          onCommit={handleCommitOrder}
           onSelect={select}
-          onDismiss={() => setDrawer(null)}
+          onDismiss={handleDismissDrawer}
         />
       ) : null}
     </View>

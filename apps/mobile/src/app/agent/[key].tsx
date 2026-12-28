@@ -11,7 +11,7 @@ import { useQuery } from "@tanstack/react-query";
 import { resolveSubagentRouteTarget, type Agent, type PortalItem } from "@herdr-pocket/protocol";
 import { ChatView } from "../../components/chat";
 import { Composer, InfoView, TerminalView, type ComposerExternalCommand } from "../../components/detail";
-import { ExperimentalSessionChrome } from "../../components/experimental/ExperimentalSessionChrome";
+import { MemoExperimentalSessionChrome } from "../../components/experimental/ExperimentalSessionChrome";
 import { MobileFileBrowser, MobileFileViewerModal } from "../../components/MobileFileViewer";
 import { MobilePortalBanner, MobilePortalModal, useAgentPortals } from "../../components/MobilePortalModal";
 import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoidingView";
@@ -25,12 +25,7 @@ import { safeDecodeAgentKey } from "../../lib/chatSessionState";
 import { CuteIcon } from "../../components/icons";
 import type { ParsedFileTarget } from "../../lib/fileLinks";
 import { agentSpace, agentTitle, canUseMobileChatUi, money, relTime } from "../../lib/format";
-import {
-  recordMobileAgentViewMode,
-  recordMobileFocusPosition,
-  resolveMobileAgentSurfaceMode,
-  useSyncedUiState,
-} from "../../lib/uiStateSync";
+import { recordMobileAgentViewMode, recordMobileFocusPosition, resolveMobileAgentSurfaceMode, useSyncedUiState } from "../../lib/uiStateSync";
 import { horizontalPad } from "../../lib/layoutMetrics";
 import { parseTrail, SUB_STATUS, type Crumb } from "../../lib/subnav";
 import { bumpKeyboardShowSeq, useKeyboardState } from "../../lib/useKeyboardState";
@@ -103,7 +98,12 @@ export function ErrorBoundary({ error, retry }: ErrorBoundaryProps) {
 
 export default function AgentDetail() {
   const p = usePalette();
+  const navigation = useNavigation();
   const params = useLocalSearchParams<{ key: string; tab?: Tab; sub?: string; trail?: string; fresh?: string; notice?: string; instance?: string }>();
+  useEffect(() => {
+    const unsub = (navigation as { addListener?: (ev: string, fn: () => void) => () => void }).addListener?.("beforeRemove", () => releaseAgentOpenGuard());
+    return () => { unsub?.(); releaseAgentOpenGuard(); };
+  }, [navigation]);
   const key = safeDecodeAgentKey(params.key);
   const hydrated = useSettings(s => s.hydrated);
   const link = useLive(s => s.link);
@@ -226,6 +226,9 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   const { items: portalItems, refresh: refreshPortals } = useAgentPortals(agent.deviceId, agent.key);
   const [portalOpen, setPortalOpen] = useState(false);
   const [portalFocus, setPortalFocus] = useState<PortalItem | null>(null);
+  const handleOpenPortals = useCallback(() => { setPortalFocus(null); setPortalOpen(true); }, []);
+  const switcherIcon = useMemo(() => <MaterialCommunityIcons name="layers-outline" size={14} color={p.muted} />, [p.muted]);
+  const menuIcon = useMemo(() => <MaterialCommunityIcons name="dots-horizontal" size={19} color={p.ink} />, [p.ink]);
   useEffect(() => {
     if (tab === "chat") setChatVisited(true);
     else if (tab === "terminal") setTermVisited(true);
@@ -285,7 +288,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
       {/* Classic uses stack bar + slim context row; Experimental renders compact 1-row chrome with 1-tap mode toggle. */}
       <Stack.Screen options={{ headerShown: !mobileUiV3, title: agentTitle(agent) }} />
       {mobileUiV3 ? (
-        <ExperimentalSessionChrome
+        <MemoExperimentalSessionChrome
           agent={agent}
           tab={tab}
           chatAllowed={chatAllowed}
@@ -297,13 +300,10 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
           portalCount={portalItems.length}
           switcherCount={switcherAgents.length}
           switcherA11y={`切换 Agent（共 ${switcherAgents.length} 个）`}
-          switcherIcon={<MaterialCommunityIcons name="layers-outline" size={14} color={p.muted} />}
-          menuIcon={<MaterialCommunityIcons name="dots-horizontal" size={19} color={p.ink} />}
+          switcherIcon={switcherIcon}
+          menuIcon={menuIcon}
           onSelectTab={setTab}
-          onOpenPortals={() => {
-            setPortalFocus(null);
-            setPortalOpen(true);
-          }}
+          onOpenPortals={handleOpenPortals}
           onBack={handleBack}
           onTriggerComposerCommand={triggerComposerCommand}
         />

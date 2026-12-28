@@ -12,6 +12,7 @@ import { EmptyState, HarnessAvatar, IconTile, PageBackground, PocketToast } from
 import { PocketActionSheet, PocketButton, PocketSearch, PocketSheet, type SheetAction } from "./pocket";
 import { CreateAgentSheet, type CreateTarget } from "./CreateAgentSheet";
 import { MobileSmartSearchResults, useMobileSmartSearch } from "./MobileSmartSearchResults";
+import { useInboxSnapshot } from "./experimental/useSessionInbox";
 import { allAgents, useLive, useSettings } from "../lib/store";
 import { buildAlmaSpacePills } from "../lib/almaMobile";
 import { agentSpace, agentTitle, canUseMobileChatUi, relTime } from "../lib/format";
@@ -172,10 +173,10 @@ export function AgentsHubV3() {
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const { host } = useLocalSearchParams<{ host?: string }>();
-  const agentsByHost = useLive((s) => s.agents);
-  const devices = useLive((s) => s.devices);
   const link = useLive((s) => s.link);
   const showShellsDefault = useSettings((s) => s.showShells);
+  const [showShells, setShowShells] = useState(showShellsDefault);
+  const { agentsByHost, devices } = useInboxSnapshot(showShells);
   const hostFilterSaved = useSettings((s) => s.hostFilter);
   const setSettings = useSettings((s) => s.set);
 
@@ -185,7 +186,6 @@ export function AgentsHubV3() {
   const [hostSheetOpen, setHostSheetOpen] = useState(false);
   const [searching, setSearching] = useState(false);
   const [query, setQuery] = useState("");
-  const [showShells, setShowShells] = useState(showShellsDefault);
   const [refreshing, setRefreshing] = useState(false);
   const [create, setCreate] = useState<CreateTarget | null>(null);
   const [menu, setMenu] = useState<Agent | null>(null);

@@ -1,17 +1,10 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { memo, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { AppState, Pressable, ScrollView, useWindowDimensions, View } from "react-native";
 import { Text } from "react-native-paper";
 import { router, useIsFocused, type Href } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import {
-  ACTION_CHAIN_PLUGIN_ID,
-  PROTOCOL_VERSION,
-  filterEligibleQuotaAlerts,
-  isPrereleaseVersion,
-  normalizeStatusIndicatorSkin,
-  resolveActionChainPluginState,
-} from "@herdr-pocket/protocol";
+import { ACTION_CHAIN_PLUGIN_ID, PROTOCOL_VERSION, filterEligibleQuotaAlerts, isPrereleaseVersion, normalizeStatusIndicatorSkin, resolveActionChainPluginState, type Device } from "@herdr-pocket/protocol";
 import { Card, PageBackground, PageTitle, SectionHeader } from "../../components/ui";
 import { Row, RowDivider as Divider, Toggle, type RowIcon as IconName } from "../../components/rows";
 import { ConfigSnackbar } from "../../components/configParts";
@@ -23,6 +16,7 @@ import { StatusIndicatorSkinPickerSheet, StatusIndicatorSkinPreviewStrip } from 
 import { MobileLivingCompanion } from "../../components/MobileLivingCompanion";
 import { resolveAssistantDisplayName } from "../../lib/mobileCompanion";
 import { useLive, useSettings, type ThemeMode } from "../../lib/store";
+import { createRefGuardedSelector, selectOnlineHostsCount, selectRestartHostsSig } from "../../lib/mobileTapPerf";
 import { useMobileQuotaPrefs } from "../../lib/mobileQuotaPrefs";
 import { useSyncedUiState } from "../../lib/uiStateSync";
 import { classifyMobileServerMode } from "../../lib/mobileUiHelpers";
@@ -48,11 +42,21 @@ export { classifyMobileServerMode };
 const LINK_TEXT = { idle: "未连接", connecting: "连接中…", online: "已连接", offline: "断开了，重连中", unauthorized: "授权失效" } as const;
 const SCALE_LABEL: Record<number, string> = { 0.85: "小", 1: "标准", 1.15: "大", 1.3: "特大" };
 const CHAT_MODE_LABEL = { compact: "精简", standard: "标准", expanded: "全展示" } as const;
-const THEMES: { value: ThemeMode; label: string }[] = [
-  { value: "system", label: "跟随系统" },
-  { value: "light", label: "浅色" },
-  { value: "dark", label: "深色" },
-];
+const THEMES: { value: ThemeMode; label: string }[] = [{ value: "system", label: "跟随系统" }, { value: "light", label: "浅色" }, { value: "dark", label: "深色" }];
+
+/** Isolated ping/host-count badge so 10s `rttMs` heartbeats never re-render the full Settings screen. */
+const SettingsConnectionStatusPill = memo(function SettingsConnectionStatusPill({ link, linkColor }: { link: keyof typeof LINK_TEXT; linkColor: string }) {
+  const p = usePalette();
+  const rtt = useLive((x) => x.rttMs);
+  const onlineHostsCount = useLive((x) => selectOnlineHostsCount(x.devices));
+  const parts = [LINK_TEXT[link], link === "online" && rtt != null ? `延迟 ${rtt} ms` : null, onlineHostsCount > 0 ? `${onlineHostsCount} 台在线` : null].filter(Boolean);
+  return (
+    <View accessibilityLabel={`连接状态：${parts.join("，")}`} style={{ flexDirection: "row", alignItems: "center", gap: 5, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider, borderRadius: radius.pill, paddingHorizontal: 8, paddingVertical: 3 }}>
+      <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: linkColor }} />
+      <Text numberOfLines={1} style={{ color: p.muted, fontSize: 11.5, fontFamily: fonts.mono }}>{parts.join(" · ")}</Text>
+    </View>
+  );
+});
 export default function SettingsScreen() {
   const mobileUiV3 = useSettings((x) => x.mobileUiV3);
   if (mobileUiV3) return <ExperimentalSettingsScreen onBack={() => router.canGoBack() ? router.back() : router.navigate("/(tabs)")} />;
@@ -71,12 +75,11 @@ function ClassicSettingsScreen() {
   const assistantDisplayName = resolveAssistantDisplayName(assistantCustomName);
   const mobileUiV3 = useSettings((x) => x.mobileUiV3);
   const link = useLive((x) => x.link);
-  const rtt = useLive((x) => x.rttMs);
-  const onlineHostsCount = useLive((x) => Object.values(x.devices).filter((d) => d.kind === "host" && d.online).length);
+  const focused = useIsFocused();
   const [confirm, setConfirm] = useState(false);
   const [hostToolsOpen, setHostToolsOpen] = useState(false);
   const [quotasOpen, setQuotasOpen] = useState(false);
-  const quotasState = useMobileMultiHostQuotas(true);
+  const quotasState = useMobileMultiHostQuotas(focused || quotasOpen);
   const quotaAlertsEnabled = useMobileQuotaPrefs((x) => x.alertsEnabled);
   const quotaWarnPct = useMobileQuotaPrefs((x) => x.warnRemainingPct);
   const askFirst = useAssistant((x) => x.confirm);
@@ -128,15 +131,11 @@ function ClassicSettingsScreen() {
     quotaAlertsEnabled ? `低额度预警 ≤ ${quotaWarnPct}%` : "预警已关闭",
   ];
   const quotaSummaryLine = quotaSummaryParts.join(" · ");
-  const statusLineParts = [
-    LINK_TEXT[link],
-    link === "online" && rtt != null ? `延迟 ${rtt} ms` : null,
-    onlineHostsCount > 0 ? `${onlineHostsCount} 台在线` : null,
-  ].filter(Boolean);
 
   return (
     <PageBackground>
       <ScrollView
+        keyboardShouldPersistTaps="handled"
         scrollIndicatorInsets={{ bottom: mobileUiV3 ? v3Bar.scrollBottomPadding : 0 }}
         contentContainerStyle={{ paddingTop: insets.top + space.xl, paddingLeft: padLeft, paddingRight: padRight, paddingBottom: scrollBottomPad }}
       >
@@ -146,7 +145,7 @@ function ClassicSettingsScreen() {
         {/* Crisp flat device & connection card (semantic mode, zero raw domain or heavy chrome). */}
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={`${deviceName ?? "这台手机"}，${serverMode.label}，${statusLineParts.join("，")}，点按管理连接`}
+          accessibilityLabel={`${deviceName ?? "这台手机"}，${serverMode.label}，${LINK_TEXT[link]}，点按管理连接`}
           onPress={() => setConfirm(true)}
           style={({ pressed }) => ({
             borderRadius: radius.card,
@@ -201,25 +200,7 @@ function ClassicSettingsScreen() {
                 <MaterialCommunityIcons name={serverMode.icon} size={12.5} color={p.accentText} />
                 <Text style={{ color: p.ink, fontSize: 11.5, fontFamily: fonts.bodySemi }}>{serverMode.label}</Text>
               </View>
-              <View
-                accessibilityLabel={`连接状态：${LINK_TEXT[link]}`}
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 5,
-                  backgroundColor: p.surface2,
-                  borderWidth: 1,
-                  borderColor: p.divider,
-                  borderRadius: radius.pill,
-                  paddingHorizontal: 8,
-                  paddingVertical: 3,
-                }}
-              >
-                <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: linkColor }} />
-                <Text numberOfLines={1} style={{ color: p.muted, fontSize: 11.5, fontFamily: fonts.mono }}>
-                  {statusLineParts.join(" · ")}
-                </Text>
-              </View>
+              <SettingsConnectionStatusPill link={link} linkColor={linkColor} />
             </View>
           </View>
           <MaterialCommunityIcons name="chevron-right" size={20} color={p.faint} />
@@ -396,10 +377,17 @@ function ClassicSettingsScreen() {
 }
 
 function RestartSettingsCard() {
-  const devices = useLive((s) => s.devices);
+  const hostsSelector = useMemo(
+    () => createRefGuardedSelector(
+      (prev: { devices: Record<string, Device> }, next: { devices: Record<string, Device> }) => prev.devices === next.devices,
+      (s: { devices: Record<string, Device> }) => selectRestartHostsSig(s.devices),
+      (s: { devices: Record<string, Device> }) => Object.values(s.devices).filter((d) => d.kind === "host"),
+    ),
+    [],
+  );
+  const hosts = useLive(hostsSelector);
   const online = useLive((s) => s.link === "online");
   const focused = useIsFocused();
-  const hosts = Object.values(devices).filter((d) => d.kind === "host");
   const first = hosts.find((d) => d.online) ?? hosts[0];
   const [selected, setSelected] = useState(() => first?.id);
   const target = selected ? hosts.find((d) => d.id === selected) : first;

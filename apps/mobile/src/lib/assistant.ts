@@ -287,6 +287,8 @@ let warmSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let warmInteractionCancel: (() => void) | null = null;
 let pendingWarmSave: { key: string; items: readonly AssistantItem[] } | null = null;
 let inFlightLoadController: AbortController | null = null;
+let inFlightLoadKey: string | null = null;
+let inFlightLoadPromise: Promise<void> | null = null;
 let lastObservedServer: string | null = useSettings.getState().server;
 
 function clearStaleStreamingItems(items: AssistantItem[]): AssistantItem[] {
@@ -769,6 +771,8 @@ function cancelInFlightLoad(): void {
     inFlightLoadController.abort();
     inFlightLoadController = null;
   }
+  inFlightLoadKey = null;
+  inFlightLoadPromise = null;
 }
 
 let unreadClearEpoch = 0;
@@ -1408,56 +1412,33 @@ async function api<T>(
   return body;
 }
 
-export async function loadAssistant(): Promise<void> {
+export async function loadAssistant(opts?: { force?: boolean }): Promise<void> {
   const server = useSettings.getState().server;
   if (!server) return;
-  if (isMockServer(server)) {
-    applyAssistantState(mockAssistant.state());
-    return;
-  }
-  if (!useAssistant.getState().loaded && useAssistant.getState().items.length === 0) {
-    void hydrateWarmAssistantSnapshot();
-  }
+  if (isMockServer(server)) { applyAssistantState(mockAssistant.state()); return; }
+  const loadKey = `${server}|${threadResetEpoch}|${liveMutationSeq}|${localAppearanceMutationSeq}|${localTeaHouseMutationSeq}`;
+  if (!opts?.force && inFlightLoadPromise && inFlightLoadKey === loadKey) return inFlightLoadPromise;
+  if (!useAssistant.getState().loaded && useAssistant.getState().items.length === 0) void hydrateWarmAssistantSnapshot();
   cancelInFlightLoad();
   const seq = ++assistantLoadSeq;
-  const startedMutationSeq = liveMutationSeq;
-  const startedAppearanceSeq = localAppearanceMutationSeq;
-  const startedTeaHouseSeq = localTeaHouseMutationSeq;
-  const startedEpoch = threadResetEpoch;
+  const startedMutationSeq = liveMutationSeq, startedAppearanceSeq = localAppearanceMutationSeq, startedTeaHouseSeq = localTeaHouseMutationSeq, startedEpoch = threadResetEpoch;
   const controller = new AbortController();
   inFlightLoadController = controller;
-  try {
-    const state = await api<AssistantState>("/v1/assistant", { signal: controller.signal });
-    if (
-      controller.signal.aborted ||
-      seq !== assistantLoadSeq ||
-      threadResetEpoch !== startedEpoch ||
-      useSettings.getState().server !== server
-    ) {
-      return;
+  inFlightLoadKey = loadKey;
+  const task = (async () => {
+    try {
+      const state = await api<AssistantState>("/v1/assistant", { signal: controller.signal });
+      if (controller.signal.aborted || seq !== assistantLoadSeq || threadResetEpoch !== startedEpoch || useSettings.getState().server !== server) return;
+      applyAssistantState(state, { startedMutationSeq, startedAppearanceSeq, startedTeaHouseSeq, epoch: startedEpoch, server });
+    } catch (e) {
+      if (controller.signal.aborted || seq !== assistantLoadSeq || threadResetEpoch !== startedEpoch || useSettings.getState().server !== server) return;
+      useAssistant.setState({ loaded: true, error: (e as Error).message });
+    } finally {
+      if (inFlightLoadController === controller) { inFlightLoadController = null; inFlightLoadKey = null; inFlightLoadPromise = null; }
     }
-    applyAssistantState(state, {
-      startedMutationSeq,
-      startedAppearanceSeq,
-      startedTeaHouseSeq,
-      epoch: startedEpoch,
-      server,
-    });
-  } catch (e) {
-    if (
-      controller.signal.aborted ||
-      seq !== assistantLoadSeq ||
-      threadResetEpoch !== startedEpoch ||
-      useSettings.getState().server !== server
-    ) {
-      return;
-    }
-    useAssistant.setState({ loaded: true, error: (e as Error).message });
-  } finally {
-    if (inFlightLoadController === controller) {
-      inFlightLoadController = null;
-    }
-  }
+  })();
+  inFlightLoadPromise = task;
+  return task;
 }
 
 /** Builds the sanitized mobile sender-device hint attached to every mobile assistant turn. */

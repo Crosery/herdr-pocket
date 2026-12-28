@@ -48,6 +48,7 @@ export function ExperimentalSettingsView({ mode, onMode, values, onOpen, onBack,
       </View>
       <ScrollView
         testID="experimental-settings-screen"
+        keyboardShouldPersistTaps="handled"
         contentContainerStyle={{ paddingLeft: padLeft, paddingRight: padRight, paddingTop: space.xs, paddingBottom: insets.bottom + space.sm }}
       >
         <View testID="phone-settings-default" style={[styles.hero, { backgroundColor: p.surface, borderColor: p.accentBorder }]}>
