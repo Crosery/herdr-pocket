@@ -12,6 +12,7 @@ import { logger } from "./log";
 import { native } from "./native";
 import { getDirectEndpoint, getDirectLink, nudgeDirectForPortal, rpcCall, subscribeStream } from "./relay";
 import { liveStore } from "./store";
+import { isNonHttpPortalDirectAddr, isNonHttpPortalDirectLink } from "./portalStageResilience";
 
 export function encodePortalRelPath(rel: string): string {
   return rel
@@ -28,14 +29,13 @@ export function buildPortalP2pUrl(
   directOverride?: { addr: string; port: number } | null,
 ): string | null {
   const link = directOverride === undefined ? getDirectLink(hostId) : null;
-  if (link && link.transportKind === "webrtc") return null;
+  if (isNonHttpPortalDirectLink(link)) return null;
   const endpoint = directOverride !== undefined ? directOverride : getDirectEndpoint(hostId);
   const storeAddr = liveStore.get().direct[hostId];
-  const addr = endpoint?.addr ?? storeAddr ?? ticket.addrs[0];
+  const addr = endpoint?.addr ?? (!isNonHttpPortalDirectAddr(storeAddr) ? storeAddr : undefined) ?? ticket.addrs[0];
   const port = endpoint?.port ?? ticket.port;
-  // Require an active HTTP-capable P2P session unless override supplied.
-  if (!endpoint && (!storeAddr || storeAddr.startsWith("webrtc:"))) return null;
-  if (!addr || !port || addr.startsWith("webrtc:")) return null;
+  if (!endpoint && isNonHttpPortalDirectAddr(storeAddr)) return null;
+  if (!addr || !port || isNonHttpPortalDirectAddr(addr)) return null;
   const isLoopback = addr === "127.0.0.1" || addr === "localhost" || addr === "::1";
   if (!isLoopback && typeof window !== "undefined" && window.location?.protocol === "https:") {
     return null;
@@ -2303,7 +2303,7 @@ function startLocalPortalCaptureGroupLoop(groupKey: string, group: LocalPortalCa
           group.consecutiveLocalMisses = 0;
           if (parsed.seq) group.sinceSeq = parsed.seq;
           const now = Date.now();
-          if ((localPortalMonotonicSeq.get(groupKey) ?? 0) > 0 && now - group.lastIdleBeatAt >= 400) {
+          if (((localPortalMonotonicSeq.get(groupKey) ?? 0) > 0 || Boolean(selectPortalFrame(state, group.hostId, group.portalId))) && now - group.lastIdleBeatAt >= 400) {
             group.lastIdleBeatAt = now;
             ingestPortalStreamEvent(
               {
@@ -2398,7 +2398,7 @@ function startLocalPortalCaptureGroupLoop(groupKey: string, group: LocalPortalCa
 export function subscribePortalFrames(
   hostId: string,
   portalId: string,
-  fpsOrOpts: number | { fps?: number; maxWidth?: number; quality?: number; showCursor?: boolean } = 30,
+  fpsOrOpts: number | { fps?: number; maxWidth?: number; quality?: number; showCursor?: boolean; allowVideoCodecs?: boolean } = 30,
 ): () => void {
   const opts = typeof fpsOrOpts === "number" ? { fps: fpsOrOpts } : fpsOrOpts;
   const fps = Math.max(1, Math.min(480, opts.fps ?? 30));
@@ -2605,7 +2605,7 @@ export function subscribePortalFrames(
         });
       }, 350);
 
-      const canDecodeWebCodecs = typeof VideoDecoder === "function" && typeof EncodedVideoChunk === "function";
+      const canDecodeWebCodecs = opts.allowVideoCodecs !== false && typeof VideoDecoder === "function" && typeof EncodedVideoChunk === "function";
       unsubStream = subscribeStream(
         hostId,
         "portal",

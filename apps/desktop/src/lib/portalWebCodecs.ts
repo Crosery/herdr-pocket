@@ -26,6 +26,8 @@ export const WEBCODECS_STALL_FIRST_FRAME_MS = 1_200;
 export const WEBCODECS_SW_FATAL_STALL_LIMIT = 3;
 /** Minimum interval (ms) between keyframe (PLI/IDR) requests to prevent request storms. */
 export const WEBCODECS_PLI_THROTTLE_MS = 250;
+/** Max duration (ms) waiting for an IDR while non-key packets keep arriving before escalating stall recovery. */
+export const WEBCODECS_WAIT_KEY_TIMEOUT_MS = 1_800;
 
 export type WebCodecsActiveCodec = "h264" | "hevc";
 export type WebCodecsHwAccel = "prefer-hardware" | "prefer-software";
@@ -204,6 +206,7 @@ export class PortalWebCodecsDecoder {
   private lastFedSeq = 0;
   private lastPliAtMs = -Infinity;
   private unansweredSinceMs: number | null = null;
+  private waitingForKeySinceMs: number | null = null;
   private lastStructuralKey: Uint8Array | null = null;
   private lastStructuralVps: Uint8Array | null = null;
   private pendingChunks: PendingChunkEntry[] = [];
@@ -237,6 +240,11 @@ export class PortalWebCodecsDecoder {
   /** Returns true when WebCodecs constructors exist and fatal image fallback has not occurred. */
   isAvailable(): boolean {
     return Boolean(!this.disposed && !this.fallbackToImage && this.DecoderCtor && this.ChunkCtor);
+  }
+
+  /** Returns true once Stage-4 recovery has fallen back permanently to JPEG/PNG image frames. */
+  isFallbackToImage(): boolean {
+    return this.fallbackToImage;
   }
 
   /** Ingests one Annex-B H.264/HEVC portal access unit. */
@@ -337,7 +345,15 @@ export class PortalWebCodecsDecoder {
 
   /** Evaluates the silent stall watchdog at `nowMs` and executes 4-stage recovery if wedged. */
   checkStall(now = this.nowMs()): WebCodecsStallAction | null {
-    if (this.disposed || this.fallbackToImage || !this.decoder) return null;
+    if (this.disposed || this.fallbackToImage) return null;
+    if (
+      this.waitingForKey &&
+      this.waitingForKeySinceMs !== null &&
+      now - this.waitingForKeySinceMs >= WEBCODECS_WAIT_KEY_TIMEOUT_MS
+    ) {
+      return this.handleSilentStall("waiting_for_keyframe_timeout", now);
+    }
+    if (!this.decoder) return null;
     if (this.unansweredSinceMs === null) return null;
     const elapsed = Math.max(0, now - this.unansweredSinceMs);
     const wedged = isWebCodecsQueueWedged({
@@ -377,6 +393,7 @@ export class PortalWebCodecsDecoder {
     this.inFlightMetaByTs.clear();
     this.waitingForKey = true;
     this.unansweredSinceMs = null;
+    this.waitingForKeySinceMs = null;
     this.lastFedSeq = 0;
     this.lastStructuralKey = null;
     this.lastStructuralVps = null;
@@ -422,35 +439,43 @@ export class PortalWebCodecsDecoder {
   }
 
   private enqueuePreparedChunk(entry: PendingChunkEntry): boolean {
+    const now = this.nowMs();
     if (!this.decoder || this.decoder.state !== "configured") {
       this.waitingForKey = true;
-      this.requestKeyframeThrottled("decoder_not_configured");
+      if (this.waitingForKeySinceMs === null) this.waitingForKeySinceMs = now;
+      this.requestKeyframeThrottled("decoder_not_configured", now);
+      if (now - this.waitingForKeySinceMs >= WEBCODECS_WAIT_KEY_TIMEOUT_MS) {
+        this.handleSilentStall("waiting_for_keyframe_timeout", now);
+      }
       return false;
     }
 
-    // Compare contiguous sequence against the tail of `pendingChunks` when hardware slots are full
-    // so consecutive P-frames queued behind `maxInFlight = 2` never false-trigger `pframe_seq_gap`.
+    // Compare monotonic sequence against the tail of `pendingChunks` when hardware slots are full.
     const expectedPrevSeq =
       this.pendingChunks.length > 0
         ? this.pendingChunks[this.pendingChunks.length - 1]!.seq
         : this.lastFedSeq;
 
-    if (entry.seq === expectedPrevSeq && !entry.isKey) {
-      return true;
+    if (!entry.isKey && expectedPrevSeq > 0 && entry.seq <= expectedPrevSeq) {
+      return false;
     }
 
     if (this.waitingForKey) {
       if (!entry.isKey) {
-        this.requestKeyframeThrottled("waiting_for_keyframe");
+        if (this.waitingForKeySinceMs === null) this.waitingForKeySinceMs = now;
+        this.requestKeyframeThrottled("waiting_for_keyframe", now);
+        if (now - this.waitingForKeySinceMs >= WEBCODECS_WAIT_KEY_TIMEOUT_MS) {
+          this.handleSilentStall("waiting_for_keyframe_timeout", now);
+        }
         return false;
       }
       this.waitingForKey = false;
-    } else if (!entry.isKey && expectedPrevSeq > 0 && entry.seq !== ((expectedPrevSeq + 1) >>> 0)) {
-      // Reference gap detected: never feed broken P-frame; wait cleanly for fresh IDR.
-      this.waitingForKey = true;
-      this.pendingChunks.length = 0;
-      this.requestKeyframeThrottled("pframe_seq_gap");
-      return false;
+      this.waitingForKeySinceMs = null;
+    } else if (!entry.isKey && expectedPrevSeq > 0 && entry.seq > ((expectedPrevSeq + 1) >>> 0)) {
+      // Hostd may share a global sequence counter across concurrent portals (e.g. Calculator + AI Browser),
+      // so a non-contiguous seq number does NOT necessarily mean an encoded video frame was lost.
+      // Keep feeding the P-frame seamlessly; if reference frames truly diverged, VideoDecoder's error
+      // callback triggers clean IDR recovery without freezing healthy multi-portal streams.
     }
 
     const qSize = this.decoder.decodeQueueSize;
@@ -595,6 +620,7 @@ export class PortalWebCodecsDecoder {
     this.inFlightMetaByTs.clear();
     this.unansweredSinceMs = null;
     this.waitingForKey = true;
+    this.waitingForKeySinceMs = null;
     this.lastStructuralKey = null;
     this.lastStructuralVps = null;
     this.closeDecoder();

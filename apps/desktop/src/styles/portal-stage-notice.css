@@ -1,0 +1,156 @@
+/* Adaptive Portal freeze / reconnect overlay:
+   - Compact mode (narrow PiP e.g. 224px portrait Calculator, 352px landscape): sleek bottom pill
+     keeping >= 85% of the live frame unobstructed with zero vertical text squishing.
+   - Standard mode (PortalViewerModal / PortalTabPane / AiBrowserTabPane): crisp frosted top bar.
+   Uses Pocket semantic design tokens exclusively across Light & Dark themes. */
+
+.portal-freeze-notice {
+  position: absolute;
+  z-index: 12;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--ink);
+  background: var(--glass-strong);
+  border: 1px solid color-mix(in srgb, var(--blush-text) 28%, var(--divider));
+  box-shadow: var(--shadow-sm);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  pointer-events: auto;
+  user-select: none;
+}
+
+.portal-freeze-notice.is-cause-quiet,
+.portal-freeze-notice.is-cause-video_lost {
+  border-color: color-mix(in srgb, var(--warn-text) 32%, var(--divider));
+}
+
+:root[data-theme="dark"] .portal-freeze-notice {
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  border-color: color-mix(in srgb, var(--blush-text) 34%, var(--divider));
+}
+
+:root[data-theme="dark"] .portal-freeze-notice.is-cause-quiet,
+:root[data-theme="dark"] .portal-freeze-notice.is-cause-video_lost {
+  border-color: color-mix(in srgb, var(--warn-text) 38%, var(--divider));
+}
+
+.portal-freeze-notice.is-standard {
+  top: 10px;
+  left: 12px;
+  right: 12px;
+  width: fit-content;
+  max-width: calc(100% - 24px);
+  margin: 0 auto;
+  padding: 6px 8px 6px 12px;
+  border-radius: var(--r-sm);
+  font-size: calc(12px * var(--ts, 1));
+  line-height: 1.35;
+}
+
+.portal-freeze-notice.is-compact {
+  bottom: 8px;
+  left: 8px;
+  right: 8px;
+  padding: 4px 5px 4px 8px;
+  border-radius: 10px;
+  gap: 6px;
+  min-height: 30px;
+  font-size: calc(11px * var(--ts, 1));
+  line-height: 1.2;
+}
+
+.portal-freeze-notice-body {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.portal-freeze-notice.is-compact .portal-freeze-notice-body {
+  gap: 5px;
+}
+
+.portal-freeze-notice-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex: 0 0 6px;
+  background: var(--blush-text);
+  box-shadow: 0 0 0 2px var(--blush-soft);
+}
+
+.portal-freeze-notice.is-cause-quiet .portal-freeze-notice-dot,
+.portal-freeze-notice.is-cause-video_lost .portal-freeze-notice-dot {
+  background: var(--warn-text);
+  box-shadow: 0 0 0 2px var(--warn-soft);
+}
+
+.portal-freeze-notice-text {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+
+.portal-freeze-notice-title {
+  font-weight: 700;
+  color: var(--ink);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.portal-freeze-notice.is-compact .portal-freeze-notice-title {
+  flex-shrink: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 600;
+}
+
+.portal-freeze-notice-sep {
+  color: var(--faint);
+  flex: none;
+}
+
+.portal-freeze-notice-detail {
+  color: var(--muted);
+  font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.portal-freeze-notice-btn.pk-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+.portal-freeze-notice.is-compact .portal-freeze-notice-btn.pk-btn {
+  height: 22px;
+  min-height: 22px;
+  padding: 0 7px;
+  border-radius: 7px;
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 600;
+  gap: 3px;
+}
+
+.portal-freeze-notice.is-standard .portal-freeze-notice-btn.pk-btn {
+  height: 26px;
+  min-height: 26px;
+  padding: 0 9px;
+  border-radius: 8px;
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 600;
+}
