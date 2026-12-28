@@ -14,7 +14,7 @@ import { ArrowUp, Check, ChevronDown, ChevronRight, Clock, Folder, Laptop, Monit
 import type { Agent, Device } from "@herdr-pocket/protocol";
 import { VendorAvatar } from "../components/MascotAndVendor";
 import { EmptyState, PocketBadge, PocketButton, PocketIconButton, PocketInput, fs, useToast } from "../components/PocketUI";
-import { sessionPreview } from "../../../mobile/src/lib/sessionAttention";
+import { sessionPreview } from "@herdr-pocket/protocol";
 import { reviewWebSchedule, useWebSessionInbox } from "./useWebSessionInbox";
 import {
   NEEDS_YOU_DEFAULT_ACTIONS,

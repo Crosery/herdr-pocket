@@ -1,7 +1,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 import {
   createProfileDraft, readPreferences, type ProfileDraft,
-} from "../../../../mobile/src/lib/phoneAssistantProfile";
+} from "@herdr-pocket/protocol";
 import {
   assistantConfigStore, loadAssistantConfig, saveAssistantConfig, saveAssistantPrompt, updateAssistantSettings,
 } from "../../lib/assistant";

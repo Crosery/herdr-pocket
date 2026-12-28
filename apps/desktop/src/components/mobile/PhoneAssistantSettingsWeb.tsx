@@ -1,11 +1,15 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { BookOpen, ChevronDown, ChevronRight, Code, Pencil, Plus, SlidersHorizontal, Trash2, UserRound } from "lucide-react";
-import { ASSISTANT_MEMORY_LIMITS, type AssistantMemoryNode, type PromptView } from "@herdr-pocket/protocol";
 import {
-  PROFILE_PROMPT_LIMIT, PROFILE_SECTIONS, type ProfileSection,
-} from "../../../../mobile/src/lib/phoneAssistantProfile";
-import { engineSummary } from "../../../../mobile/src/lib/phoneAssistantEngine";
-import { PHONE_PRESETS } from "../../../../mobile/src/lib/phoneAppearance";
+  ASSISTANT_MEMORY_LIMITS,
+  engineSummary,
+  PHONE_PRESETS,
+  PROFILE_PROMPT_LIMIT,
+  PROFILE_SECTIONS,
+  type AssistantMemoryNode,
+  type ProfileSection,
+  type PromptView,
+} from "@herdr-pocket/protocol";
 import {
   acquireAssistantMemoryWatch, assistantConfigStore, assistantMemoryStore,
   createAssistantMemory, deleteAssistantMemory, loadAssistantConfig, loadAssistantMemories,

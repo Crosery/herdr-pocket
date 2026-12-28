@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { incidentForReview, sessionExtras } from "../../../mobile/src/lib/sessionAttention";
+import { incidentForReview, sessionExtras } from "@herdr-pocket/protocol";
 import { ackAssistantIncident, assistantStore } from "../lib/assistant";
 import {
   botCollaborationStore, buildLocalNeedsYouFallback, loadNeedsYouSnapshot, NEEDS_YOU_DEFAULT_ACTIONS, type NeedsYouItem,

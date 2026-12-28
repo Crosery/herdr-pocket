@@ -3,7 +3,7 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { Check, ChevronDown, X } from "lucide-react";
 import {
   PROFILE_NAME_LIMIT, profileSaveLabel, type ProfileField,
-} from "../../../../mobile/src/lib/phoneAssistantProfile";
+} from "@herdr-pocket/protocol";
 import { loadAssistantConfig } from "../../lib/assistant";
 import { assistantAvatarStore, COMPANION_CHARACTERS } from "../../lib/assistantAvatarStore";
 import { assetUrl } from "../../lib/bridge";

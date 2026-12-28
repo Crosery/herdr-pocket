@@ -35,8 +35,9 @@ window.run = async (weeks, width) => {
   const grid = day.closest(".tb-month-grid");
   const main = day.closest(".tb-month-main");
   const layout = day.closest(".tb-month-layout");
-  const owner = main.scrollHeight > main.clientHeight ? main : layout;
+  const getOwner = () => (main.scrollHeight > main.clientHeight ? main : layout);
   function visible() {
+    const owner = getOwner();
     const r = day.getBoundingClientRect(), clip = owner.getBoundingClientRect();
     return r.top >= clip.top && r.bottom <= clip.bottom &&
       day.contains(document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2));
@@ -45,6 +46,7 @@ window.run = async (weeks, width) => {
   host.style.height = "75vh";
   await paint();
   const resized = visible();
+  const owner = getOwner();
   owner.scrollTop = 0;
   await paint();
   const free = !visible() && owner.scrollTop === 0;

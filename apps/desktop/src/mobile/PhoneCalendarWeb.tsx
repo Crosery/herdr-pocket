@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { CalendarDays, ChevronLeft, ChevronRight } from "lucide-react";
-import { pendingSchedule, sessionPreview } from "../../../mobile/src/lib/sessionAttention";
+import { pendingSchedule, sessionPreview } from "@herdr-pocket/protocol";
 import { PocketButton, PocketIconButton, PocketModal } from "../components/PocketUI";
 import { assistantStore } from "../lib/assistant";
 import { botCollaborationStore, loadNeedsYouSnapshot } from "../lib/botCollaborationClient";

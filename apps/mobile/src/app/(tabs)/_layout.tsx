@@ -110,9 +110,20 @@ function TabButton({ ref: _ref, href: _href, android_ripple: _ripple, pressColor
 
 /** The navigator still overlays the bar. Only the background extends under the home indicator. */
 function V3TabBarWithBackdrop(props: BottomTabBarProps) {
+  const p = usePalette();
   const { keyboardOpen } = useKeyboardState();
   return (
-    <View pointerEvents="box-none" style={{ position: "absolute", left: 0, right: 0, bottom: 0, display: keyboardOpen ? "none" : "flex" }}>
+    <View
+      pointerEvents="box-none"
+      style={{
+        position: "absolute",
+        left: 0,
+        right: 0,
+        bottom: 0,
+        backgroundColor: p.page,
+        display: keyboardOpen ? "none" : "flex",
+      }}
+    >
       <ExperimentalTabBar {...props} getHandoffKey={getHandoffKey} />
     </View>
   );

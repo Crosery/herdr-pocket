@@ -11,7 +11,7 @@
  * - Distinctly separates foreground PID/terminal change (`foreground agent changed`)
  *   from genuinely blocked interaction (`agent is blocked awaiting user interaction`).
  */
-import type { Agent } from "@herdr-pocket/protocol";
+import { isQuotaOrRateLimitErrorText, type Agent } from "@herdr-pocket/protocol";
 import type { HcTerminal } from "./hc.ts";
 
 export type HcTargetGuardReason = "blocked" | "unknown" | "foreground_changed";
@@ -51,13 +51,15 @@ function buildError(
  * Throws a descriptive error distinguishing blocked state vs foreground PID change.
  */
 export function assertHcTargetAcceptsInput(
-  live: Pick<Agent, "source" | "status" | "interaction" | "subscreen" | "programPid" | "errored" | "statusKind">,
+  live: Pick<Agent, "source" | "status" | "interaction" | "subscreen" | "programPid" | "errored" | "statusKind" | "statusNote">,
   terminal: Pick<HcTerminal, "foreground"> | undefined,
   opts?: AssertHcTargetOptions,
 ): void {
-  // A past error is not a request for input. A positive interaction
-  // signal (including a structured kind before details arrive) still wins.
-  if ((live.status === "blocked" && (!live.errored || live.statusKind)) || live.interaction || live.subscreen) {
+  // A past generic error is not a request for input, whereas an active inline
+  // quota/rate-limit/credits error or any positive interaction signal (including
+  // a structured kind before details arrive) still blocks programmatic dispatch.
+  const activeQuotaBlock = Boolean(live.errored && isQuotaOrRateLimitErrorText(live.statusNote));
+  if ((live.status === "blocked" && (!live.errored || live.statusKind || activeQuotaBlock)) || live.interaction || live.subscreen) {
     throw buildError("blocked", HC_TARGET_BLOCKED_MESSAGE, opts?.makeError);
   }
   if (live.status === "unknown") {

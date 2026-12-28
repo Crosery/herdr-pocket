@@ -347,7 +347,10 @@ jobs:
       - name: Archive unsigned IPA
         working-directory: apps/mobile/ios
         run: |
-          xcodebuild archive -workspace HerdrPocket.xcworkspace -scheme HerdrPocket -configuration Release \
+          workspace=$(find . -maxdepth 1 -name "*.xcworkspace" -print | sort | head -n 1)
+          test -n "$workspace"
+          scheme=$(basename "$workspace" .xcworkspace)
+          xcodebuild archive -workspace "$workspace" -scheme "$scheme" -configuration Release \
             -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/HerdrPocket.xcarchive" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" -quiet
           mkdir -p "$RUNNER_TEMP/ipa/Payload" "$GITHUB_WORKSPACE/dist"

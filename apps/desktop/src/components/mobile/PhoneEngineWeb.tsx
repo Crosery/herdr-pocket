@@ -3,7 +3,7 @@ import * as Tabs from "@radix-ui/react-tabs";
 import * as Switch from "@radix-ui/react-switch";
 import { ChevronRight } from "lucide-react";
 import { voiceCatalogFor, type AcpHarnessInfoView, type AcpModelOptionView, type AssistantConfigView, type VoiceCatalogResponse } from "@herdr-pocket/protocol";
-import { phoneEngineChoices, phoneVoiceChoice, type EnginePatch } from "../../../../mobile/src/lib/phoneAssistantEngine";
+import { phoneEngineChoices, phoneVoiceChoice, type EnginePatch } from "@herdr-pocket/protocol";
 import {
   assistantStore, fetchAcpHarnesses, fetchAcpModels, fetchVoiceCatalog, loadAssistantConfig,
   loadAssistantSettings, resolveAssistantPlugins, saveAssistantConfig, updateAssistantSettings,

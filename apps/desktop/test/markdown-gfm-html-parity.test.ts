@@ -242,7 +242,7 @@ test("Real repository README.md renders end-to-end with GitHub-grade structure a
 
   // Hero logo, title, badges, picture, table, details, headings, entities
   assert.match(html, /src="pocket-local:\/\/localhost\/file\?path=docs%2Freadme%2Flogo\.png"/);
-  assert.match(html, /<h1 id="herdr-pocket" class="md-h md-h1" style="text-align:center">Herdr Pocket<\/h1>/);
+  assert.match(html, /<h1 id="atmamis" class="md-h md-h1" style="text-align:center">Atmamis<\/h1>/);
   assert.match(html, /class="md-p md-badge-row md-align-center"/);
   assert.match(html, /<picture class="md-picture">/);
   assert.match(html, /id="quickstart"/);

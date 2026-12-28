@@ -24,6 +24,18 @@ export default defineConfig(({ mode }) => {
   const isWeb = mode === "web" || process.env.POCKET_WEB_TARGET === "relay";
   return {
     plugins: [react(), sanitizeWorkerJSDocUrls()],
+    esbuild: {
+      // Pass a serialized string so Vite skips per-file tsconfig discovery across
+      // sibling workspaces (e.g. apps/mobile/tsconfig.json extending expo/tsconfig.base
+      // when apps/mobile/node_modules is not installed in desktop/harmony CI builds).
+      tsconfigRaw: JSON.stringify({
+        compilerOptions: {
+          target: "ES2022",
+          jsx: "react-jsx",
+          useDefineForClassFields: true,
+        },
+      }),
+    },
     base: isHarmony || isWeb ? "./" : "/",
     define: {
       __FIRST_CHAT__: JSON.stringify(process.env.VITE_POCKET_FIRST_CHAT === "1"),

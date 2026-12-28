@@ -1,4 +1,4 @@
-import { PHONE_PAPER_CSS } from "../../../mobile/src/lib/phoneAppearance";
+import { PHONE_PAPER_CSS } from "@herdr-pocket/protocol";
 import { PeerNavigator } from "../components/PeerMessageRow";
 import { Suspense, lazy, useEffect, useRef, useState, type ReactNode } from "react";
 import { Bot, ChevronLeft, ChevronRight, Laptop, MessageSquare, PhoneCall, Settings } from "lucide-react";

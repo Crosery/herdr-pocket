@@ -3,7 +3,7 @@ import { Bot, CalendarDays, ChevronDown, ChevronRight, ChevronUp, GripHorizontal
 import {
   dragSlot, movePhoneTab, normalizePhoneOrder, PHONE_LABELS, PHONE_TABS, phoneBadge,
   phoneSlots, PINNED_SLOTS, type PhoneBadges, type PhoneSlot, type PhoneTab,
-} from "../../../mobile/src/lib/phoneNavigation";
+} from "@herdr-pocket/protocol";
 import { PocketButton, PocketIconButton, PocketModal } from "../components/PocketUI";
 import { allAgents, liveStore } from "../lib/store";
 import { recordLocalFocusPosition, syncedUiStateStore } from "../lib/uiStateSync";

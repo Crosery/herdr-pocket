@@ -4,7 +4,7 @@ import {
   MessageSquareText, Mic, Palette, QrCode, Terminal, Users,
 } from "lucide-react";
 import { PROTOCOL_VERSION, RELEASE_REPO } from "@herdr-pocket/protocol";
-import { phoneGroups, SETTING_LABELS, type PhoneSetting, type SettingSummary } from "../../../mobile/src/lib/phoneSettings";
+import { phoneGroups, SETTING_LABELS, type PhoneSetting, type SettingSummary } from "@herdr-pocket/protocol";
 import { PocketButton, PocketIconButton, PocketModal, PocketSwitch, useToast } from "../components/PocketUI";
 import { PhoneAssistantSettingsWeb, PhoneColorPresets } from "../components/mobile/PhoneAssistantSettingsWeb";
 import { ActiveAgentIconThemeRow } from "../components/ThemeStorePanel";

@@ -157,7 +157,8 @@ html[data-kb-open="true"] .phone-home > .pk-icon-btn.phone-home-settings { --hp-
 .hp-card-head { display: grid; gap: 2px; text-align: center; margin-bottom: 14px; }
 .hp-card-head strong { font-size: calc(22px * var(--ts, 1)); font-weight: 720; }
 .hp-card-head span { font-size: calc(13px * var(--ts, 1)); color: var(--muted); }
-.hp-card > :is(.hp-card-body, .hp-card-tools) { animation: hp-details 280ms 80ms var(--ease-out) both; }
+.hp-card > .hp-card-body,
+.hp-card > .hp-card-tools { animation: hp-details 280ms 80ms var(--ease-out) both; }
 .hp-fields { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; min-width: 0; }
 .hp-field { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; min-width: 0; }
 .hp-field > span { color: var(--muted); font-size: calc(13px * var(--ts, 1)); font-weight: 650; }
@@ -250,6 +251,14 @@ html[data-kb-open="true"] .phone-home > .pk-icon-btn.phone-home-settings { --hp-
   .hp-identity-modal .hp-card::before, .hp-identity-modal .hp-card > * {
     animation: none !important; transition: none !important;
   }
+}
+html[data-app-focused="false"] .hp-card > .hp-card-body,
+html[data-app-focused="false"] .hp-card > .hp-card-tools,
+html[data-app-focused="false"] .hp-section-body,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .hp-card > .hp-card-body,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .hp-card > .hp-card-tools,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .hp-section-body {
+  animation: none !important;
 }
 
 /* One screen, one expanded subject. The other two remain named destinations. */
