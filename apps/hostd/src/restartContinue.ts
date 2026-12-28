@@ -5,6 +5,7 @@ import { launcherName, matchesPty, returnedShell, waitingForAgent } from "./agen
 import { boundedMap } from "./boundedMap.ts";
 import { LOADING, QUESTION } from "./firsttask.ts";
 import { detectScreenInteraction, endsInPanel, HcAdapter, isInteractiveApprovalOrQuestion, type HcTerminal } from "./hc.ts";
+import type { RestartEchoGuard } from "./pasteEnterGuard.ts";
 import type { SessionRestorerDeps } from "./sessionRestore.ts";
 
 // Boot budgets are wall-clock ceilings, including slow or unresponsive probes.
@@ -37,6 +38,8 @@ interface TailEvent {
 }
 
 interface DeliveryGuard {
+  restartEcho?: RestartEchoGuard;
+  checkInspected: (current: HcTerminal) => void;
   target: HcTerminal;
   checkTarget: () => void;
   verifyForeground: () => Promise<void>;
@@ -170,7 +173,16 @@ function veto(screen: string): string | undefined {
 
 const EDITOR_MARK = /^[›»❯>▌]/u;
 const EDITOR_BORDER = /^[╰└]?[─━═┄┈-]+[╯┘]?$/u;
-const EDITOR_FOOTER = /^(?:\? for shortcuts|← for agents|shift\+tab|\d+% context left\b|[^\n]+ · [^\n]+ · [^\n]+)/i;
+const EDITOR_FOOTER = /^(?:\? for shortcuts|← for agents|shift\+tab|\d+% context left\b)/i;
+const MODEL_HEADER = /^(?:gpt[-\d]|o\d\b|codex[-\d]|claude[-\d]|gemini[-\d])[^·]*$/i;
+const LOCATION_OR_USAGE = /^(?:(?:~|\.{1,2})(?:[\\/]|$)|[a-z]:[\\/]|\/|\d+%(?:\s+(?:left|context left))?$)/i;
+
+/** A status line in a narrow pane can wrap on either side of the separator. A
+ * middle dot alone (even several) is not proof that a draft is terminal chrome. */
+function modelFooter(row: string): boolean {
+  const [model, ...fields] = row.split(/\s+·\s+/);
+  return !!model && MODEL_HEADER.test(model) && fields.some(field => LOCATION_OR_USAGE.test(field));
+}
 
 /** A blank separator before a contiguous footer must not hide text on the draft side. */
 function editorRows(screen: string): string[] {
@@ -180,7 +192,16 @@ function editorRows(screen: string): string[] {
   let end = lines.findIndex((line, i) => i > index && EDITOR_BORDER.test(line));
   if (end < 0) {
     end = lines.length;
-    while (end > index + 1 && EDITOR_FOOTER.test(lines[end - 1]!)) end--;
+    while (end > index + 1) {
+      const bottom = lines[end - 1]!;
+      if (EDITOR_FOOTER.test(bottom) || modelFooter(bottom)) { end--; continue; }
+      const prev = lines[end - 2]!;
+      if (end > index + 2 && (prev.endsWith(" ·") || bottom.startsWith("· ")) && modelFooter(prev + " " + bottom)) {
+        end -= 2;
+        continue;
+      }
+      break;
+    }
     while (end > index + 1 && !lines[end - 1]) end--;
   }
   return lines.slice(index, end);
@@ -325,21 +346,45 @@ export async function continueAfterLaunch(deps: SessionRestorerDeps, launch: Con
     if (rejected) return withheld(rejected);
     claimed = true;
     const sent = await bounded(stop, SEND_MS, async signal => {
-      let pasted = false;
+      let verifiedWrites = 0;
       const checkTarget = () => {
         if (signal.aborted || probe().state !== "idle") throw Error("target changed");
       };
-      const verifyForeground = async () => {
-        const text = visibleTail(await deps.snapshotTerminalTail(launch.address, 0), launch.harness);
+      // terminal.get can lead the subscribed snapshot. A newer turn, modal
+      // or different session there is a veto, even with an unchanged child PID.
+      const checkInspected = (current: HcTerminal) => {
+        if (["blocked", "working"].includes(HcAdapter.status(current)) || current.status?.state === "attention" ||
+            (current.turn ?? 0) > launch.turn || launch.matchesSession(current) === false) throw Error("target changed");
+      };
+      const read = async () => {
+        const screen = visibleTail(await deps.snapshotTerminalTail(launch.address, 0), launch.harness);
         checkTarget();
-        const reason = veto(text);
-        if (!text || reason || (text !== ready.screen && !(pasted && isPromptEcho(text)))) {
-          withheld(reason ?? "prompt_changed");
+        return screen;
+      };
+      const codex = canonicalUnifloHarnessId(launch.harness) === "codex";
+      const owns = (screen: string) => {
+        if (!screen || veto(screen) || !verifiedWrites) return false;
+        if (isPromptEcho(screen)) return true;
+        // This length-only display is usable solely inside this one claimed,
+        // previously empty composer. Never accept it on wake, or before paste.
+        const rows = editorRows(screen);
+        const echo = rows.join("").slice(1).replace(/\s/g, "");
+        return codex && echo === "[PastedContent" + CONTINUE_PROMPT.length + "chars]";
+      };
+      const verifyForeground = async () => {
+        const text = await read();
+        // The first Enter can race a repaint. Every retry needs a positive
+        // owned draft again, after the input pipe is ready, not just an idle TUI.
+        if (!(verifiedWrites < 2 && text === ready.screen) && !owns(text)) {
+          withheld(veto(text) ?? "prompt_changed");
           throw Error("prompt changed");
         }
-        pasted = true;
+        verifiedWrites++;
       };
-      await send(launch.address, CONTINUE_PROMPT, launch.harness, { target: ready.target, checkTarget, verifyForeground });
+      await send(launch.address, CONTINUE_PROMPT, launch.harness, {
+        target: ready.target, checkTarget, checkInspected, verifyForeground,
+        ...(codex ? { restartEcho: { read, owns, sleep: deps.sleep } } : {}),
+      });
       return true;
     });
     if (sent && await waitForAgentReady(deps, launch, probe, stop, true) === "already_running") {

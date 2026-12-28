@@ -292,7 +292,6 @@
     "apps/mobile/test/v0346-mobile-direct-edit-readonly.test.ts"
   ],
   "legacyDeadVoidCounts": {
-    "apps/desktop/src/components/AcpHarnessGridPicker.tsx": 1,
     "apps/desktop/src/components/AssistantInlineWorkspace.tsx": 2,
     "apps/desktop/src/components/PureAssistantStage.tsx": 5,
     "apps/desktop/src/components/SessionRecoveryModal.tsx": 1,

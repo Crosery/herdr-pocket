@@ -1,5 +1,40 @@
-import type { PendingSwitchState, RpcParams, RpcResult } from "./index.ts";
-import { parseTerminalModelAndThinking, sameModelId, stripModelEffortSuffix, extractModelExplicitEffort, type AgentThinkingLevel } from "./modelsMeta.ts";
+import type { Agent, ModelSwitchTarget, PendingSwitchState, RpcParams, RpcResult } from "./index.ts";
+import { normalizeSwitchHarness, parseTerminalModelAndThinking, sameModelId, stripModelEffortSuffix, extractModelExplicitEffort, type AgentThinkingLevel } from "./modelsMeta.ts";
+
+/** Published by the host for a single verified in-place process handoff.
+ * Not a write credential: commands still pin the current foreground PID. */
+export type ModelSwitchHandoff =
+  | { phase: "resuming" }
+  | { phase: "resumed"; fromPid: number; toPid: number; sessionKey: string; sessionClearedAt?: number };
+
+export function hasVerifiedModelHandoff(target: ModelSwitchTarget, agent: Partial<Agent>): boolean {
+  const h = agent.modelHandoff;
+  return Boolean(h?.phase === "resumed" && agent.source === "hc" && !agent.isShell && !agent.exitedToShell &&
+    Number.isSafeInteger(h.fromPid) && h.fromPid > 0 && h.fromPid === target.programPid &&
+    Number.isSafeInteger(h.toPid) && h.toPid > 0 && h.toPid !== h.fromPid && h.toPid === agent.programPid &&
+    typeof h.sessionKey === "string" && h.sessionKey.trim() && h.sessionKey === target.sessionKey && h.sessionKey === agent.sessionKey &&
+    h.sessionClearedAt === target.sessionClearedAt && h.sessionClearedAt === agent.sessionClearedAt);
+}
+
+/** A queued prompt follows a verified thread, not an arbitrary replacement in the same pane. */
+export function matchesSwitchRecipient(target: ModelSwitchTarget, agent?: Partial<Agent>): boolean {
+  return Boolean(agent && normalizeSwitchHarness(agent.harness ?? "") === "codex" && !agent.isShell && !agent.exitedToShell &&
+    target.sessionKey === agent.sessionKey && target.sessionClearedAt === agent.sessionClearedAt &&
+    (target.programPid === agent.programPid || hasVerifiedModelHandoff(target, agent)));
+}
+
+export function matchesSwitchTarget(target: ModelSwitchTarget, agent: ModelSwitchTarget): boolean {
+  return target.sessionKey === agent.sessionKey && target.programPid === agent.programPid &&
+    target.sessionClearedAt === agent.sessionClearedAt && (!target.model || sameModelId(target.model, agent.model));
+}
+
+/** Both the binding and the receipt belong to a live pane. A queued
+ * effort-only switch must keep the original model across a PID change. */
+export function ownsSwitchReceipt(sw: { target?: ModelSwitchTarget; modelId?: string; deviceId: string }, agent?: Partial<Agent>): boolean {
+  if (!sw.target || !agent || sw.deviceId !== agent.deviceId || !matchesSwitchRecipient(sw.target, agent)) return false;
+  const desired = sw.modelId || sw.target.model;
+  return matchesSwitchTarget(sw.target, agent) || Boolean(desired && sameModelId(desired, agent.model));
+}
 
 export type ModelSwitchVerificationStatus = "confirmed" | "fallback" | "dispatched_unconfirmed" | "rejected" | "failed";
 

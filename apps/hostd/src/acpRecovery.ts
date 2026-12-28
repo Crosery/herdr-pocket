@@ -18,11 +18,13 @@ export class Failure extends Error {
   readonly reason: AcpFailureReason;
   readonly code?: number;
   readonly resume?: ResumeDiagnostic;
-  constructor(reason: AcpFailureReason, code?: number, resume?: ResumeDiagnostic) {
+  readonly exhausted?: true;
+  constructor(reason: AcpFailureReason, code?: number, resume?: ResumeDiagnostic, exhausted?: true) {
     super(reason);
     this.reason = reason;
     this.code = code;
     this.resume = resume;
+    if (exhausted) this.exhausted = true;
   }
 }
 
@@ -84,8 +86,13 @@ export function rpcFailure(error: Json, method: string, expectedId?: string): Fa
   const signals = restoring ? fields.map(value => missingSignal(value, expectedId)) : [];
   const details = [code, ...fields.filter((_, i) => signals[i] !== "missing")]
     .filter(v => typeof v === "string" || typeof v === "number").join(" ");
-  if (/\b429\b|rate[ _-]?limit|too many requests/i.test(details)) return new Failure("rate_limit", code);
-  if (/quota|resource.exhausted|weekly limit|credit balance|配额|额度/i.test(details)) return new Failure("quota", code);
+  const quota = /quota|resource.exhausted|weekly limit|credit balance|配额|额度/i.test(details);
+  // Keep the 429 retry policy. A simple rate limit is not proof of an empty account.
+  if (/\b429\b|rate[ _-]?limit|too many requests/i.test(details)) {
+    const exhausted = /insufficient.quota|quota(?:\s+(?:has been|is))?[ _-]+(?:exhausted|exceeded|depleted)|(?:配额|额度)已?用尽/i.test(details);
+    return new Failure("rate_limit", code, undefined, exhausted || undefined);
+  }
+  if (quota) return new Failure("quota", code);
   if (/timed?[-_ ]?out|deadline.exceeded|超时/i.test(details)) return new Failure("timeout", code);
   if (/\b401\b|auth(?:entication)?[ _-]required|not authenticated|log[ -]?in required|use\s+\/login|no\s+api\s+key\s+found|token\s+has\s+been\s+expired|oauth\s+refresh\s+failed/i.test(details)) return new Failure("auth_required", code);
   if (/model.*(?:unavailable|not.found|not.available|unsupported|does not exist)|(?:unknown|invalid|unsupported)(?:\s+acp)?\s+model|no\s+model\s+selected/i.test(details)) return new Failure("model_unavailable", code);

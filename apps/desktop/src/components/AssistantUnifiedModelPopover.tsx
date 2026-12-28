@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Check, Cpu, MoreHorizontal, RefreshCw, Search, SlidersHorizontal, Terminal, X } from "lucide-react";
 import {
   ACP_PICKER_INITIAL_VISIBLE_MODELS, ACP_PICKER_PAGE_INCREMENT, ACP_PICKER_SEARCH_MAX_RESULTS,
-  COMMON_ACP_HARNESS_CATALOG, clampThinkingLevel, filterAndWindowAcpModels, formatAcpHarnessLabel,
+  acpCatalogIssue, acpIssueLabel, COMMON_ACP_HARNESS_CATALOG, clampThinkingLevel, filterAndWindowAcpModels, formatAcpHarnessLabel,
   formatAcpProbeStatus, formatEffortLabel, formatUserModelDisplayName, mergeAcpHarnessModelChoices,
   resolveAcpModelThinkingLevels, resolveHttpModelThinkingLevels,
   type AcpHarnessInfoView, type Agent, type AssistantConfigView, type Device, type ModelRef,
@@ -54,7 +54,7 @@ export function AssistantUnifiedModelPopover({
   activeAgentKey,
   onlineAgents = [],
   devicesMap = {},
-  onSelectAcp,
+  onSelectAcp: saveAcp,
   onSelectEffort,
   onSelectHttpModel,
   onSelectHttpEffort,
@@ -117,30 +117,32 @@ export function AssistantUnifiedModelPopover({
 
   const activePaneHarnessId = pane.startsWith("acp:") ? pane.slice(4) : null;
   const {
-    mergedHarnesses,
+    mergedHarnesses, canSelectAcp,
     activePaneHarness,
     effectiveLiveModelsByHarness,
     loadingModelsFor,
     loadHarnessModels,
   } = useAcpPopoverCatalog({ harnesses, activeDeviceId, activePaneHarnessId });
+  const onSelectAcp: typeof saveAcp = (id, model, effort) => {
+    if (canSelectAcp(id)) saveAcp(id, model, effort);
+  };
   const readyHarnesses = useMemo(() => mergedHarnesses.filter((h) => h.available), [mergedHarnesses]);
 
   const railHarnesses = useMemo(() => {
     if (showUninstalledRail) return mergedHarnesses;
-    if (readyHarnesses.length > 0) {
-      return mergedHarnesses.filter((h) => h.available || h.id === currentAcpHarness || `acp:${h.id}` === pane);
-    }
-    return mergedHarnesses.filter((h) => h.featured || h.id === currentAcpHarness || `acp:${h.id}` === pane);
+    return mergedHarnesses.filter((h) =>
+      (readyHarnesses.length > 0 ? h.available : h.featured) || h.id === currentAcpHarness ||
+      `acp:${h.id}` === pane || (h.probed && h.probeStatus !== "missing_binary" && !!acpCatalogIssue(h)));
   }, [currentAcpHarness, mergedHarnesses, pane, readyHarnesses.length, showUninstalledRail]);
 
   const hiddenHarnessCount = Math.max(0, mergedHarnesses.length - railHarnesses.length);
 
   const activeModelChoices = useMemo(() => {
-    if (!activePaneHarnessId) return [];
+    if (!activePaneHarnessId || acpCatalogIssue(activePaneHarness ?? undefined)) return [];
     const live = effectiveLiveModelsByHarness[activePaneHarnessId] ?? [];
     const cur = currentAcpHarness === activePaneHarnessId ? currentAcpModel : undefined;
     return mergeAcpHarnessModelChoices(activePaneHarnessId, live, cur);
-  }, [activePaneHarnessId, currentAcpHarness, currentAcpModel, effectiveLiveModelsByHarness]);
+  }, [activePaneHarness, activePaneHarnessId, currentAcpHarness, currentAcpModel, effectiveLiveModelsByHarness]);
 
   const windowedActiveModels = useMemo(
     () =>
@@ -162,6 +164,7 @@ export function AssistantUnifiedModelPopover({
       detail: string;
     }> = [];
     for (const h of mergedHarnesses) {
+      if (acpCatalogIssue(h)) continue;
       const models = mergeAcpHarnessModelChoices(h.id, effectiveLiveModelsByHarness[h.id] ?? []);
       const harnessMatched =
         h.label.toLowerCase().includes(trimmedQuery) ||
@@ -286,7 +289,7 @@ export function AssistantUnifiedModelPopover({
         return;
       }
       if (isViewingActiveHarness) {
-        onSelectEffort?.(nextEffort);
+        if (activePaneHarnessId && canSelectAcp(activePaneHarnessId)) onSelectEffort?.(nextEffort);
         return;
       }
       if (activePaneHarnessId) {
@@ -298,7 +301,7 @@ export function AssistantUnifiedModelPopover({
       activePaneHarnessId,
       browsedAcpCandidateModel,
       isViewingActiveHarness,
-      onSelectAcp,
+      onSelectAcp, canSelectAcp,
       onSelectEffort,
       onSelectHttpEffort,
       pane,
@@ -312,7 +315,6 @@ export function AssistantUnifiedModelPopover({
       role={embedded ? "region" : "dialog"}
       aria-label="选择智能体、模型与思考深度"
     >
-      {/* Top 38px Search Bar */}
       <div className="v3-ump-search">
         <Search size={13.5} className="v3-ump-search-ic" aria-hidden="true" />
         <input
@@ -352,8 +354,6 @@ export function AssistantUnifiedModelPopover({
           </button>
         ) : null}
       </div>
-
-      {/* 2-Column Body: Left Labelled Source Rail (Icon + Name) + Right Model List */}
       <div className="v3-ump-body">
         {!searchResults ? (
           <div className="v3-ump-rail" aria-label="智能体与模型来源">
@@ -563,6 +563,7 @@ export function AssistantUnifiedModelPopover({
             </>
           ) : activePaneHarness ? (() => {
             const paneStatus = formatAcpProbeStatus(activePaneHarness);
+            const issue = acpCatalogIssue(activePaneHarness);
             const hasLiveModels = (effectiveLiveModelsByHarness[activePaneHarness.id]?.length ?? 0) > 0;
             const isRefreshingPane = scanningHarnesses || loadingModelsFor === activePaneHarness.id;
             const showReadyStatus = (activePaneHarness.available || hasLiveModels) && !activePaneHarness.authRequired && !(activePaneHarness.probed && !activePaneHarness.available);
@@ -600,7 +601,7 @@ export function AssistantUnifiedModelPopover({
                   <strong>
                     {paneStatus.isMissing
                       ? `这台电脑尚未检测到 ${activePaneHarness.label}`
-                      : `${activePaneHarness.label}：${paneStatus.label}`}
+                      : `${activePaneHarness.label}：${issue ? acpIssueLabel(issue) : paneStatus.label}`}
                   </strong>
                   <p>
                     {paneStatus.isMissing ? (
@@ -613,7 +614,7 @@ export function AssistantUnifiedModelPopover({
                         并完成一次账号登录后，点击右上角刷新即可免填密钥直接对话。
                       </>
                     ) : (
-                      paneStatus.hint
+                      issue === "quota_exhausted" ? "可切换电脑或智能体，额度恢复后重新检测。" : paneStatus.hint
                     )}
                   </p>
                   {paneStatus.retryable && onRefreshHarnesses ? (
@@ -644,7 +645,6 @@ export function AssistantUnifiedModelPopover({
                 </div>
               ) : (
                 <>
-                  {/* Default (follow CLI default) row */}
                   {(() => {
                     const isDefaultChecked =
                       isAcpActive && currentAcpHarness === activePaneHarness.id && !currentAcpModel;
@@ -800,8 +800,6 @@ export function AssistantUnifiedModelPopover({
           )}
         </div>
       </div>
-
-      {/* Bottom 40px Stepped Effort Slider / Pill Bar + Settings Action */}
       <div className={`v3-ump-foot${showEffortSlider ? " has-effort-slider" : ""}`}>
         {showEffortSlider ? (
           <div className="v3-ump-effort-slider-wrap">

@@ -21,10 +21,17 @@ interface ModelEntry {
   supportedReasoningEfforts: Array<{ reasoningEffort: string }>;
 }
 
-/** Connect only to the existing local daemon. Never spawn, resume, subscribe to or steer a thread. */
-export async function switchLoadedCodexEffort(
-  agent: Pick<Agent, "sessionKey" | "model" | "cwd" | "programPid">,
-  effort: string,
+type Recipient = Pick<Agent, "sessionKey" | "model" | "cwd" | "programPid">;
+
+export function switchLoadedCodexEffort(agent: Recipient, effort: string, checkTarget: () => void, home?: string) {
+  return switchLoadedCodexSelection(agent, { thinkingLevel: effort }, checkTarget, home);
+}
+
+/** Undefined means no connected owner. Once connected to a loaded thread every
+ * refusal or ambiguous write is terminal: never restart or paste on uncertainty. */
+export async function switchLoadedCodexSelection(
+  agent: Recipient,
+  request: { modelId?: string; thinkingLevel?: string },
   checkTarget: () => void,
   home = process.env.CODEX_HOME || join(homedir(), ".codex"),
 ) {
@@ -69,9 +76,9 @@ export async function switchLoadedCodexEffort(
     }
     throw new Error("未能核实完整的 Codex 列表");
   }
-  const read = async () => {
+  const read = async (expectedModel: string) => {
     const { thread } = await call<{ thread: ThreadState }>("thread/read", { threadId, includeTurns: false });
-    if (thread.id !== threadId || thread.model !== agent.model || (agent.cwd && thread.cwd !== agent.cwd)) {
+    if (thread.id !== threadId || thread.model !== expectedModel || (agent.cwd && thread.cwd !== agent.cwd)) {
       throw new Error("Codex 会话或模型已更换，请刷新");
     }
     if (thread.status?.type !== "idle") throw new Error("当前会话未空闲，请稍后重试");
@@ -91,27 +98,35 @@ export async function switchLoadedCodexEffort(
     if ((await realpath(init.codexHome)) !== (await realpath(home))) throw new Error("Codex 服务与当前会话不匹配");
     ws.send(JSON.stringify({ method: "initialized" }));
     if (!(await find<string>("thread/loaded/list", {}, (id) => id === threadId))) return;
-    const before = await read();
+    const before = await read(agent.model);
+    if (!before.modelProvider || !before.cwd) throw new Error("无法核实会话所属目录或提供方");
+    const model = request.modelId ?? before.model;
+    const effort = request.thinkingLevel;
     const entry = await find<ModelEntry>(
       "model/list",
       { includeHidden: true, modelProvider: before.modelProvider },
-      (row) => row.model === before.model,
+      row => row.model === model,
     );
-    if (!entry?.supportedReasoningEfforts?.some((v) => v.reasoningEffort === effort)) {
+    if (!entry) throw new Error("当前运行的 Codex 未提供此模型，请刷新模型目录");
+    if (effort && !entry.supportedReasoningEfforts?.some(v => v.reasoningEffort === effort)) {
       throw new Error("当前运行的 Codex 未提供此档位，请检查模型目录");
     }
-    const selected = await read();
-    if (!before.modelProvider || selected.modelProvider !== before.modelProvider)
-      throw new Error("模型提供方已更换，请刷新");
+
+    const selected = await read(before.model);
+    if (selected.modelProvider !== before.modelProvider || selected.cwd !== before.cwd ||
+        selected.reasoningEffort !== before.reasoningEffort) throw new Error("原会话设置已更换，请刷新");
     checkTarget();
-    if (selected.reasoningEffort !== effort) {
-      await call("thread/settings/update", { threadId, effort });
-      const after = await read();
-      if (after.modelProvider !== before.modelProvider || after.reasoningEffort !== effort)
-        throw new Error("尚未确认切换，请刷新");
-      checkTarget();
+    const changeModel = selected.model !== model;
+    if (changeModel || (effort && selected.reasoningEffort !== effort)) {
+      await call("thread/settings/update", {
+        threadId, ...(changeModel ? { model } : {}), ...(effort ? { effort } : {}),
+      });
     }
-    return { currentModel: before.model, currentThinking: effort };
+    const after = await read(model);
+    if (after.modelProvider !== before.modelProvider || after.cwd !== before.cwd ||
+        (effort && after.reasoningEffort !== effort)) throw new Error("尚未确认切换，请刷新");
+    checkTarget();
+    return { currentModel: after.model, currentThinking: after.reasoningEffort ?? undefined };
   } finally {
     clearTimeout(timeout);
     pending = undefined;

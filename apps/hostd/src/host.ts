@@ -60,6 +60,7 @@ import {
   rankHarnessesByUsage,
   type OnboardingUsageSample,
   matchesSwitchTarget,
+  hasVerifiedModelHandoff,
   HARNESS_ICON_MAX,
   PROTOCOL_VERSION,
   WEBRTC_GATHER_BUDGET_MS,
@@ -226,8 +227,11 @@ import { modelSwitchReceipt, type ModelSwitchOutcome } from "@herdr-pocket/proto
 import { defaultListProcessParents } from "./ports.ts";
 import { checkModelComposer } from "./modelComposer.ts";
 import { modelCatalogCache, supportsCatalogProbe } from "./modelCatalogCache.ts";
-import { observedReceipt, verifyModelSwitch } from "./modelSwitchVerifier.ts";
-import { switchCodexEffort } from "./codexEffort.ts";
+import { observedReceipt } from "./modelSwitchVerifier.ts";
+import { verifyPtyModelSwitch } from "./modelCommandTransaction.ts";
+import { applyModelSwitch, fromTypedSlash } from "./modelSwitchOrchestrator.ts";
+import { idleComposerText } from "./agyIdleComposer.ts";
+import { ModelHandoffs } from "./modelHandoffs.ts";
 import {
   getAgentModels,
   getHarnessModels,
@@ -849,6 +853,7 @@ export class Host {
   private dismissedDefaultHomeSpace = false;
   private peerTimeline = new PeerTimeline();
   private peerInbox = new PeerInbox();
+  private modelHandoffs = new ModelHandoffs();
   private sessionBindings = new SessionBindings(MAX_CONCURRENT_PTYS);
   private get hrpEnabled(): boolean {
     return canSyncSkillSettings(this.settings) && this.settings.config.experimental?.hrpAutoCollab !== false;
@@ -1370,8 +1375,8 @@ export class Host {
         const shell = term ? HcAdapter.harness(term).toLowerCase() : "";
         return this.hc.sendShell(addr, this.sessionBindings.resume(addr, cmd, this.hrpEnabled, shell, term));
       },
-      sendContinuePrompt: (addr, text, harness, { target, checkTarget, verifyForeground }) =>
-        this.hc.send(addr, text, true, { harness, checkTarget, verifyForeground }, target),
+      sendContinuePrompt: (addr, text, harness, { target, ...guard }) =>
+        this.hc.send(addr, text, true, { harness, ...guard }, target),
       closeTerminal: (addr) => this.hc.kill(addr).catch(() => undefined),
       // A visible-only editor probe needs the rendered attributes to distinguish hints from drafts.
       snapshotTerminalTail: async (addr, lines = 6) => lines === 0
@@ -1412,6 +1417,7 @@ export class Host {
         this.sources.includes("uniflo") ? this.uniflo.resume(key).catch(() => null) : Promise.resolve(null),
       installedLaunchers: () => this.installed(),
       collectAgents: () => this.collect(),
+      publishedAgents: () => this.agents,
       log: (level, msg, data) => this.note(level, "restore", msg, data),
     });
   }
@@ -1909,7 +1915,10 @@ export class Host {
       // A retained shell owner is not the program that wrote the conversation.
       const pid = a.isShell || a.exitedToShell ? undefined : t.foreground?.pid;
       const resetPid = this.sessionClearedByAgent.get(a.key)?.pid;
-      if (resetPid && pid && resetPid !== pid) {
+      const continuation = pid ? this.modelHandoffs.continuation(a.key, t) : undefined;
+      if (resetPid && pid && resetPid !== pid && continuation) {
+        this.sessionClearedByAgent.get(a.key)!.pid = pid;
+      } else if (resetPid && pid && resetPid !== pid) {
         this.sessionClearedByAgent.delete(a.key);
         this.sessionHints.clearSessionReset(a.key);
       }
@@ -1929,7 +1938,7 @@ export class Host {
             agentKey: a.key, processStartedAt: born,
             screenSessionKey: screenHint && screenHint.signature === this.codexScreenSignature(a) ? screenHint.sessionKey : undefined,
           });
-      if (hint) hints.set(a.key, hint);
+      if (hint || continuation) hints.set(a.key, hint ?? continuation!);
       if (!isBareShell && Array.isArray(argv) && argv.length > 1) {
         argvByAgent.set(a.key, argv);
       }
@@ -2566,14 +2575,15 @@ export class Host {
       }
       void this.refreshDarwinFdHints(this.agents);
     }
-    this.reconcileStreams(prevAgents, this.agents);
+    const published = this.modelHandoffs.project(this.agents, this.hc.terminals);
+    this.reconcileStreams(prevAgents, published);
     if (this.sources.includes("hc")) {
-      this.sessionRestorer.observe(this.hc.terminals, this.agents);
+      this.sessionRestorer.observe(this.hc.terminals, published);
     }
-    const data = measureHostStage("snapshotJSON", () => JSON.stringify(this.agents.map((a) => ({ ...a, updatedAt: 0 }))));
+    const data = measureHostStage("snapshotJSON", () => JSON.stringify(published.map((a) => ({ ...a, updatedAt: 0 }))));
     if (data === this.lastPublished) return;
     this.lastPublished = data;
-    this.send({ type: "agents", agents: this.agents });
+    this.send({ type: "agents", agents: published });
     const now = Date.now();
     const needsImmediateScan = this.agents.some((a) => {
       if (a.source !== "hc" || a.dormant || a.isShell || isExitedToShell(a)) return false;
@@ -4530,7 +4540,11 @@ export class Host {
         const boundPid = meta.programPid ?? prev?.programPid;
         const sessionDropped = !next.sessionKey;
         const sessionRotated = Boolean(boundSession && next.sessionKey && next.sessionKey !== boundSession);
-        const pidChanged = Boolean(typeof boundPid === "number" && boundPid > 0 && next.programPid !== boundPid);
+        const handed = !sessionRotated && !sessionDropped && hasVerifiedModelHandoff({
+          programPid: boundPid, sessionKey: boundSession, sessionClearedAt: prev?.sessionClearedAt,
+        }, next);
+        if (handed) meta.programPid = next.programPid;
+        const pidChanged = !handed && Boolean(typeof boundPid === "number" && boundPid > 0 && next.programPid !== boundPid);
         if (exited || pidChanged) {
           this.closeStreamWithError(id, {
             code: "not_found",
@@ -4943,8 +4957,8 @@ export class Host {
           const beforeRawSig = this.rawHcSig(a.localId, a);
           const beforeForegroundGen = this.liveForegroundGenByAgent.get(a.key) ?? 0;
           const modelVersion = this.observedModels.version(a);
-          const snap = await this.hc.snapshotWithMeta(a.localId, 60);
-          const text = snap?.text ?? (await this.hc.read(a.localId, 60)).text;
+          const history = 60, snap = await this.hc.snapshotWithMeta(a.localId, history);
+          const text = snap?.text ?? (await this.hc.read(a.localId, history)).text;
           const rawTerm = this.hc.terminals.get(a.localId);
           if (!rawTerm) return;
           const afterRawSig = this.rawHcSig(a.localId, a);
@@ -5010,7 +5024,8 @@ export class Host {
           // Positive Ask / approval / auth detection strictly supersedes false-block / false-working demotion.
           const detected = this.liveQuestionToolByAgent.screen(a, beforeRawSig, rawErrored
             ? null : detectScreenInteraction(text, { harness: rawHarness, rawStatusKind }));
-          const screenSettled = Boolean(detected) || hasIdleComposerScreen(text, rawHarness);
+          const idleText = snap ? idleComposerText(rawHarness, snap, history) : text;
+          const screenSettled = Boolean(detected) || hasIdleComposerScreen(idleText, rawHarness);
           if (rawStatus === "idle" || rawStatus === "done") {
             this.scannedIdleSigByAgent.set(a.key, {
               sig: beforeRawSig,
@@ -5045,7 +5060,7 @@ export class Host {
             if (this.activeInteractionByAgent.delete(a.key)) changed = true;
             const pending = this.liveQuestionToolByAgent.get(a.key);
             if (pending && (!pending.async || (rawStatus !== "working" && rawStatus !== "blocked")) &&
-                !scanStaleByForeground && hasIdleComposerScreen(text, rawHarness)) {
+                !scanStaleByForeground && hasIdleComposerScreen(idleText, rawHarness)) {
               this.liveQuestionToolByAgent.delete(a.key);
               changed = true;
             }
@@ -5065,7 +5080,7 @@ export class Host {
                 statusNote: rawStatusNote,
                 errored: rawErrored,
                 isShell: a.isShell,
-                screen: text,
+                screen: idleText,
               });
               if (isFalseBlock) {
                 if (scanStaleByForeground) {
@@ -5952,7 +5967,8 @@ export class Host {
   private handlers: { [M in RpcMethod]: Handler<M> } = {
     "agents.list": async (p) => {
       this.agents = this.collect();
-      return { agents: p.includeShells === false ? this.agents.filter((a) => !a.isShell) : this.agents };
+      const published = this.modelHandoffs.project(this.agents, this.hc.terminals);
+      return { agents: p.includeShells === false ? published.filter(a => !a.isShell) : published };
     },
     "terminal.read": async (p) => {
       const a = this.resolve(p.agent);
@@ -6046,10 +6062,10 @@ export class Host {
         const modelId = normalizeSwitchHarness(a.harness) === "gemini" ? parsedSlash.args.replace(/^set\s+/i, "") : parsedSlash.args;
         if (!/\s/.test(modelId) && !modelId.startsWith("-")) {
           const choice = normalizeSwitchHarness(a.harness) === "codex" ? parseModelSwitchText(p.text.trim()) : null;
-          const result = await this.handlers["agent.setModel"]({
+          const result = await this.handlers["agent.setModel"](fromTypedSlash({
             agent: a.key,
             ...(choice?.thinking ? { thinkingLevel: choice.thinking, modelId: choice.model } : { modelId }),
-          }, from);
+          }), from);
           return { ok: true as const, agentStatus: status, waiting: false, ...causalWatermark, commandCapture: { command: p.text, output: result.note } };
         }
       }
@@ -6909,7 +6925,7 @@ export class Host {
                   if (!fg || fg.pid !== target?.foreground?.pid) throw new Error("会话已更换");
                 };
                 const request = { modelId: modelPlan.postStartModel, thinkingLevel: modelPlan.postStartEffort };
-                const switched = await verifyModelSwitch(createdAgent, request, { hc: this.hc, herdr: this.herdr, assertForeground });
+                const switched = await verifyPtyModelSwitch(createdAgent, request, { hc: this.hc, herdr: this.herdr, assertForeground });
                 modelOutcome = switched.outcome;
                 // The command-only launcher has no model readback. Keep its legacy dispatch
                 // contract but expose lack of verification separately from task delivery.
@@ -7670,8 +7686,9 @@ export class Host {
             canSwitchStatus = true;
           }
         }
-        if (binding(current) !== binding(a) || current.isShell || current.exitedToShell || current.interaction || current.subscreen || !canSwitchStatus)
-          throw new RpcFailure("bad_request", "请在同一 Agent 的空闲输入框中切换模型");
+        if (binding(current) !== binding(a) || current.isShell || current.exitedToShell || current.interaction || current.statusKind || current.subscreen || !canSwitchStatus)
+          throw new RpcFailure("bad_request", current.status === "working"
+            ? "当前轮次仍在运行，可排队等到空闲时切换模型" : "请在同一 Agent 的空闲输入框中切换模型");
         const codex = normalizeSwitchHarness(current.harness) === "codex";
         const hc = current.source === "hc" || (current.source === "herdr" && this.hc.terminals.has(current.localId));
         if (hc && (!current.sessionKey || (current.turn ?? 0) === 0)) {
@@ -7695,14 +7712,14 @@ export class Host {
           const statusSwitchable =
             ["idle", "done"].includes(live.status) ||
             (live.status === "blocked" && Boolean(live.errored) && !live.interaction);
-          if (!codex || binding(live) !== originalBinding || (p.target && !matchesSwitchTarget(p.target, live)) ||
+          if (this.stopped || binding(live) !== originalBinding || (p.target && !matchesSwitchTarget(p.target, live)) ||
               (hc && live.programPid && foreground?.pid !== live.programPid) ||
-              live.model !== current.model || live.interaction || live.subscreen ||
-              !statusSwitchable || this.hasActiveForegroundTurn(live.key, live.sessionKey)) {
+              live.model !== current.model || live.interaction || live.statusKind || live.subscreen || live.turn !== current.turn ||
+              !(statusSwitchable || (canSwitchStatus && current.status === "working" && live.status === "working")) || this.hasActiveForegroundTurn(live.key, live.sessionKey)) {
             throw new RpcFailure("conflict", "会话或状态已更换，请刷新后重试");
           }
         };
-        if (p.target || codex) checkTarget();
+        checkTarget();
         const previousModel = current.model;
         const previousThinking = current.thinkingLevel;
         const selection = { currentModel: previousModel, currentThinking: previousThinking };
@@ -7714,54 +7731,37 @@ export class Host {
         this.postSwitchModelRechecks.clear(current.key);
         this.observedModels.invalidate(a);
         this.modelReads.drop(this.modelReadKey(current));
-        if (codex && p.thinkingLevel && !p.roleSlot &&
-            (!p.modelId || isModelSelectionCurrent({ modelId: p.modelId }, selection))) {
-          if (!hc && current.source !== "herdr") throw new RpcFailure("bad_request", "只读会话不能切换思考等级");
-          const argv = hc ? this.hc.terminals.get(current.localId)?.foreground?.argv : undefined;
-          try {
-            const observed = await switchCodexEffort(current, p.thinkingLevel, {
-              checkTarget,
-              standalone: Boolean(argv?.some(arg => /^--(?:no-daemon|remote)(?:=|$)/.test(arg))),
-              read: () => this.hc.snapshotText(current.localId, 0),
-              snapshot: async () => {
-                if (!hc) throw new RpcFailure("unsupported", "当前终端无法核实草稿，请在原终端中切换");
-                return this.hc.snapshotWithMeta(current.localId, 0);
-              },
-              send: (line, beforeEnter) => this.hc.send(current.localId, line, true, { checkTarget, beforeEnter, bracketedPaste: false }),
-            });
-            checkTarget();
-            this.observedModels.invalidate(current);
-            const clearedInlineQuota = this.inlineQuotaErrorByAgent.delete(current.key);
-            this.lastSendAtByAgent.set(current.key, Date.now()); this.scannedIdleSigByAgent.delete(current.key); this.scheduleInteractionRescan();
-            if (!observed) {
-              if (clearedInlineQuota) this.publishNow();
-              this.postSwitchModelRechecks.schedule({ agent: current, originalBinding, version: this.observedModels.version(current), requested: { modelId: p.modelId ?? previousModel, thinkingLevel: p.thinkingLevel }, requestedModel: p.modelId, requestedThinking: p.thinkingLevel, previousModel, previousThinking, exactProvider: true });
-              return { ok: true as const, application: "submitted" as const, ...modelSwitchReceipt({ status: "dispatched_unconfirmed", ok: false, requestedModel: p.modelId, requestedEffort: p.thinkingLevel }) };
-            }
-            if (this.observedModels.observe(current, observed) || clearedInlineQuota) this.publishNow();
-            return { ok: true as const, application: "observed" as const, ...observed, ...observedReceipt(p, observed) };
-          } finally {
-            this.modelReads.drop(this.modelReadKey(current));
-          }
-        }
-        const assertForeground = () => {
-          const live = this.resolve(p.agent), fg = hc ? this.hc.terminals.get(live.localId)?.foreground : undefined;
-          if (binding(live) !== originalBinding || live.isShell || isExitedToShell(live) || (hc && current.programPid && fg?.pid !== current.programPid)) throw new RpcFailure("not_found", "会话已更换");
-        };
-        const { modelRoles, requested, outcome, note } = await verifyModelSwitch(current, p, { hc: this.hc, herdr: this.herdr, assertForeground });
-        assertForeground();
-        this.modelReads.drop(this.modelReadKey(current));
-        if (modelRoles || !outcome) return { ok: true as const, application: "configured" as const, modelRoles, note };
+        const result = await applyModelSwitch(current, p, {
+          hc: this.hc, herdr: this.herdr, archive: this.uniflo, modelHandoffs: this.modelHandoffs,
+          installed: async () => (await this.launchers).map(l => l.id),
+          liveHint: () => this.sessionHints.key(harnessId(current.harness), undefined, current.programPid, { agentKey: current.key }),
+          active: () => this.resolve(p.agent), publish: () => this.publishNow(), checkTarget,
+          ensureRunning: () => { if (this.stopped) throw new RpcFailure("conflict", "服务已关闭"); },
+          wrap: (cmd, shell, term) => this.sessionBindings.resume(current.localId, cmd, this.hrpEnabled, shell, term),
+          assertForeground: () => {
+            const live = this.resolve(p.agent), fg = hc ? this.hc.terminals.get(live.localId)?.foreground : undefined;
+            if (this.stopped || binding(live) !== originalBinding || live.isShell || isExitedToShell(live) ||
+                live.turn !== current.turn || live.statusKind || (hc && current.programPid && fg?.pid !== current.programPid))
+              throw new RpcFailure("not_found", "会话已更换");
+          },
+        }).finally(() => this.modelReads.drop(this.modelReadKey(current)));
+        if (result.kind === "terminal" && (result.modelRoles || !result.outcome))
+          return { ok: true as const, application: "configured" as const, modelRoles: result.modelRoles, note: result.note };
+        const active = result.kind === "observed" ? result.active : this.resolve(p.agent);
+        const { requested, outcome } = result;
+        if (!outcome) throw new RpcFailure("conflict", "无法核实模型设置结果");
         if (outcome.status === "rejected" || outcome.status === "failed") throw new RpcFailure("bad_request", outcome.reason || "终端拒绝了模型切换");
         const cleared = this.inlineQuotaErrorByAgent.delete(current.key);
         this.lastSendAtByAgent.set(current.key, Date.now()); this.scannedIdleSigByAgent.delete(current.key); this.scheduleInteractionRescan();
         const matched = outcome.status === "confirmed";
-        if ((matched && this.observedModels.observe(a, { currentModel: outcome.appliedModel, currentThinking: outcome.appliedEffort })) || cleared) this.publishNow();
-        const active = this.resolve(p.agent);
+        if (result.kind === "observed") this.observedModels.invalidate(active);
+        if ((matched && this.observedModels.observe(active, { currentModel: outcome.appliedModel, currentThinking: outcome.appliedEffort })) || cleared) this.publishNow();
         if (!matched) this.postSwitchModelRechecks.schedule({ agent: active, originalBinding, version: this.observedModels.version(active), requested, requestedModel: requested.modelId, requestedThinking: requested.thinkingLevel, previousModel, previousThinking, exactProvider: codex });
+        const live = this.resolve(p.agent);
         return {
           ok: true as const, application: matched ? "observed" as const : "submitted" as const, ...modelSwitchReceipt(outcome),
-          currentModel: active.model, currentThinking: active.thinkingLevel, note: matched ? undefined : "命令已提交；当前模型以终端或会话的实际回报为准",
+          currentModel: matched ? outcome.appliedModel ?? live.model : live.model, currentThinking: matched ? outcome.appliedEffort ?? live.thinkingLevel : live.thinkingLevel,
+          note: matched ? undefined : "命令已提交；当前模型以终端或会话的实际回报为准",
         };
       });
     },
@@ -8713,11 +8713,12 @@ export class Host {
         return {
           harness,
           models: probed?.models ?? [],
+          ...(probed?.health ? { health: probed.health } : {}),
           ...(!refresh && !probed?.models?.length && !probed?.probeError ? { pending: true } : {}),
           ...(probed?.probeError ? { error: probed.probeError } : {}),
         };
-      } catch (err) {
-        return { harness, models: [], error: (err as Error).message };
+      } catch {
+        return { harness, models: [], error: "probe_failed" };
       }
     },
     "acp.prompt": async (p) => {

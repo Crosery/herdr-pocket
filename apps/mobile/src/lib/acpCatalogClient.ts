@@ -2,21 +2,15 @@ import {
   ACP_DISCOVERY_CLIENT_TIMEOUT_MS,
   type AcpHarnessInfoView,
   type AcpModelOptionView,
+  type AcpViewerDirectory,
+  type AcpViewerModels,
+  acpCatalogIssue,
+  createAcpViewerCatalog,
+  retainedAcpDirectory,
 } from "@herdr-pocket/protocol";
 
-export type MobileAcpHarnessesResult = {
-  deviceId: string | null;
-  deviceName?: string;
-  harnesses: AcpHarnessInfoView[];
-  error?: string;
-};
-
-export type MobileAcpModelsResult = {
-  deviceId: string | null;
-  harness: string;
-  models: AcpModelOptionView[];
-  error?: string;
-};
+export type MobileAcpHarnessesResult = AcpViewerDirectory;
+export type MobileAcpModelsResult = AcpViewerModels;
 
 /** Client SWR freshness window for warmed ACP harness/model discovery on mobile. */
 export const ACP_CLIENT_SWR_FRESH_MS = 60_000;
@@ -36,29 +30,6 @@ function isModelLessFastScan(harnesses: readonly AcpHarnessInfoView[]): boolean 
   );
 }
 
-function mergeHarnessesWithCached(
-  prev: readonly AcpHarnessInfoView[] | undefined,
-  incoming: readonly AcpHarnessInfoView[],
-  modelsByHarness: ReadonlyMap<string, AcpModelOptionView[]>,
-  refresh: boolean,
-): AcpHarnessInfoView[] {
-  const prevById = new Map((prev ?? []).map((h) => [h.id, h]));
-  return incoming.map((h) => {
-    if (Array.isArray(h.models) && h.models.length > 0) return h;
-    if (refresh && (h.authRequired || h.probeStatus === "missing_binary")) return h;
-    const prevH = prevById.get(h.id);
-    const preserved = prevH?.models?.length ? prevH.models : modelsByHarness.get(h.id);
-    if (!preserved || preserved.length === 0) return h;
-    return {
-      ...h,
-      models: preserved,
-      ...(h.supportsEffort === undefined && prevH?.supportsEffort !== undefined
-        ? { supportsEffort: prevH.supportsEffort }
-        : {}),
-    };
-  });
-}
-
 export interface MobileAcpCatalogDeps {
   getServer: () => string | null | undefined;
   /** Optional pairing/token scope key (e.g. `server::deviceId::gen`); changing it clears stale caches. */
@@ -72,10 +43,9 @@ export interface MobileAcpCatalogDeps {
 export function createMobileAcpCatalogClient(deps: MobileAcpCatalogDeps) {
   let cachedScopeKey: string | null = null;
   let clearGen = 0;
-  const harnessesCache = new Map<string, { at: number; freshMs: number; data: MobileAcpHarnessesResult }>();
+  const catalog = createAcpViewerCatalog();
   const harnessesInFlight = new Map<string, Promise<MobileAcpHarnessesResult>>();
   const harnessesEmptyAt = new Map<string, number>();
-  const modelsCache = new Map<string, { at: number; data: MobileAcpModelsResult }>();
   const modelsInFlight = new Map<string, Promise<MobileAcpModelsResult>>();
   const modelsEmptyAt = new Map<string, number>();
   const listeners = new Set<() => void>();
@@ -92,10 +62,9 @@ export function createMobileAcpCatalogClient(deps: MobileAcpCatalogDeps) {
 
   function wipeAllMaps(): void {
     clearGen += 1;
-    harnessesCache.clear();
+    catalog.clear();
     harnessesInFlight.clear();
     harnessesEmptyAt.clear();
-    modelsCache.clear();
     modelsInFlight.clear();
     modelsEmptyAt.clear();
   }
@@ -119,14 +88,6 @@ export function createMobileAcpCatalogClient(deps: MobileAcpCatalogDeps) {
     return `${harnessKey(deviceId)}::${harness.trim()}`;
   }
 
-  function cachedModelsForPrefix(prefix: string): Map<string, AcpModelOptionView[]> {
-    const out = new Map<string, AcpModelOptionView[]>();
-    for (const [k, entry] of modelsCache) {
-      if (k.startsWith(prefix) && entry.data.models.length > 0) out.set(k.slice(prefix.length), entry.data.models);
-    }
-    return out;
-  }
-
   function subscribeAcpCatalogCache(listener: () => void): () => void {
     listeners.add(listener);
     return () => { listeners.delete(listener); };
@@ -139,17 +100,12 @@ export function createMobileAcpCatalogClient(deps: MobileAcpCatalogDeps) {
 
   function getCachedAcpHarnesses(deviceId?: string): AcpHarnessInfoView[] {
     ensureScope();
-    return harnessesCache.get(harnessKey(deviceId))?.data.harnesses ?? [];
+    return catalog.getDirectory(deviceId)?.data.harnesses ?? [];
   }
 
   function getCachedAcpModelsMap(deviceId?: string): Record<string, AcpModelOptionView[]> {
     ensureScope();
-    const prefix = `${harnessKey(deviceId)}::`;
-    const out: Record<string, AcpModelOptionView[]> = {};
-    for (const [k, entry] of modelsCache) {
-      if (k.startsWith(prefix) && entry.data.models.length > 0) out[k.slice(prefix.length)] = entry.data.models;
-    }
-    return out;
+    return catalog.visibleModels(deviceId);
   }
 
   function getAcpModelsRetryAfterMs(harness: string, deviceId?: string): number {
@@ -165,47 +121,32 @@ export function createMobileAcpCatalogClient(deps: MobileAcpCatalogDeps) {
     notify();
   }
 
-  function storeModels(scopeDeviceId: string | undefined, data: MobileAcpModelsResult, now: number): void {
-    const mKey = modelKey(data.harness, scopeDeviceId);
-    modelsEmptyAt.delete(mKey);
-    modelsCache.set(mKey, { at: now, data });
-    const hKey = harnessKey(scopeDeviceId);
-    const existingH = harnessesCache.get(hKey);
-    if (existingH) {
-      let changed = false;
-      const nextHarnesses = existingH.data.harnesses.map((h) => {
-        if (h.id !== data.harness) return h;
-        changed = true;
-        return { ...h, available: true, models: data.models };
-      });
-      if (changed) {
-        const freshMs = isModelLessFastScan(nextHarnesses) ? ACP_CLIENT_FASTSCAN_SWR_FRESH_MS : ACP_CLIENT_SWR_FRESH_MS;
-        harnessesCache.set(hKey, { at: existingH.at, freshMs, data: { ...existingH.data, harnesses: nextHarnesses } });
-      }
-    }
-  }
-
   async function fetchAcpHarnesses(deviceId?: string, refresh = false): Promise<MobileAcpHarnessesResult> {
     const scope = ensureScope();
     const empty: MobileAcpHarnessesResult = { deviceId: deviceId ?? null, harnesses: [] };
     if (!deps.getServer()) return empty;
     const key = harnessKey(deviceId);
     if (deps.isDemo()) {
+      const generation = clearGen;
       const mockRes = await deps.mockHarnesses(deviceId);
+      if (generation !== clearGen || scope !== currentScopeKey()) return empty;
       if (mockRes.harnesses.length > 0) {
-        harnessesCache.set(key, { at: Date.now(), freshMs: ACP_CLIENT_SWR_FRESH_MS, data: mockRes });
+        const read = catalog.begin();
+        try { catalog.directory(read, deviceId, { ...mockRes, deviceId: deviceId ?? mockRes.deviceId }, false, Date.now()); }
+        finally { read.finish(); }
         notify();
       }
       return mockRes;
     }
 
-    const cached = harnessesCache.get(key);
+    const cached = catalog.getDirectory(deviceId);
     const fetchNetwork = (): Promise<MobileAcpHarnessesResult> => {
       const flightKey = `${key}::${refresh ? "1" : "0"}`;
       const existing = harnessesInFlight.get(flightKey);
       if (existing) return existing;
       const reqScope = scope;
       const reqClearGen = clearGen;
+      const read = catalog.begin();
       const qs = new URLSearchParams();
       if (deviceId) qs.set("deviceId", deviceId);
       if (refresh) qs.set("refresh", "1");
@@ -215,46 +156,34 @@ export function createMobileAcpCatalogClient(deps: MobileAcpCatalogDeps) {
         })
         .then((r) => {
           const valid = Array.isArray(r?.harnesses) && r ? r : empty;
-          if (reqScope !== currentScopeKey() || reqClearGen !== clearGen) return valid;
+          if (reqScope !== currentScopeKey() || reqClearGen !== clearGen) return empty;
           const now = Date.now();
           if (valid.harnesses.length === 0) {
             harnessesEmptyAt.set(key, now);
-            return harnessesCache.get(key)?.data ?? valid;
+            const previous = catalog.getDirectory(deviceId)?.data;
+            return retainedAcpDirectory(valid, previous);
           }
           harnessesEmptyAt.delete(key);
-          const latestCached = harnessesCache.get(key);
-          const mergedHarnesses = mergeHarnessesWithCached(
-            latestCached?.data.harnesses,
-            valid.harnesses,
-            cachedModelsForPrefix(`${key}::`),
-            refresh,
-          );
-          const mergedRes: MobileAcpHarnessesResult = { ...valid, harnesses: mergedHarnesses };
-          const freshMs = isModelLessFastScan(mergedHarnesses) ? ACP_CLIENT_FASTSCAN_SWR_FRESH_MS : ACP_CLIENT_SWR_FRESH_MS;
-          harnessesCache.set(key, { at: now, freshMs, data: mergedRes });
-          if (mergedRes.deviceId && mergedRes.deviceId !== deviceId) {
-            harnessesCache.set(harnessKey(mergedRes.deviceId), { at: now, freshMs, data: mergedRes });
-          }
-          for (const h of mergedHarnesses) {
-            if (Array.isArray(h.models) && h.models.length > 0) {
-              const mData: MobileAcpModelsResult = { deviceId: mergedRes.deviceId, harness: h.id, models: h.models };
-              modelsEmptyAt.delete(modelKey(h.id, deviceId));
-              modelsCache.set(modelKey(h.id, deviceId), { at: now, data: mData });
-              if (mergedRes.deviceId && mergedRes.deviceId !== deviceId) {
-                modelsEmptyAt.delete(modelKey(h.id, mergedRes.deviceId));
-                modelsCache.set(modelKey(h.id, mergedRes.deviceId), { at: now, data: mData });
+          const merged = catalog.directory(read, deviceId, valid, refresh, now);
+          for (const h of merged.harnesses) {
+            if (h.models?.length || acpCatalogIssue(h)) {
+              for (const scope of [deviceId, merged.deviceId ?? undefined]) {
+                const id = modelKey(h.id, scope);
+                if (h.models?.length) modelsEmptyAt.delete(id);
+                else modelsEmptyAt.set(id, now);
               }
             }
           }
           notify();
-          return mergedRes;
+          return merged;
         })
         .catch(() => {
           if (reqScope !== currentScopeKey() || reqClearGen !== clearGen) return empty;
           harnessesEmptyAt.set(key, Date.now());
-          return harnessesCache.get(key)?.data ?? empty;
+          return retainedAcpDirectory({ ...empty, error: "probe_unavailable" }, catalog.getDirectory(deviceId)?.data);
         })
         .finally(() => {
+          read.finish();
           if (harnessesInFlight.get(flightKey) === promise) harnessesInFlight.delete(flightKey);
         });
       harnessesInFlight.set(flightKey, promise);
@@ -262,9 +191,11 @@ export function createMobileAcpCatalogClient(deps: MobileAcpCatalogDeps) {
     };
 
     const now = Date.now();
-    if (!refresh && cached) {
+    if (!refresh && cached && !cached.partial) {
+      const freshMs = isModelLessFastScan(cached.data.harnesses)
+        ? ACP_CLIENT_FASTSCAN_SWR_FRESH_MS : ACP_CLIENT_SWR_FRESH_MS;
       const emptyAt = harnessesEmptyAt.get(key);
-      if (now - cached.at >= cached.freshMs && !(emptyAt !== undefined && now - emptyAt < ACP_CLIENT_EMPTY_RETRY_MS)) {
+      if (now - cached.at >= freshMs && !(emptyAt !== undefined && now - emptyAt < ACP_CLIENT_EMPTY_RETRY_MS)) {
         void fetchNetwork();
       }
       return cached.data;
@@ -282,16 +213,27 @@ export function createMobileAcpCatalogClient(deps: MobileAcpCatalogDeps) {
     const scope = ensureScope();
     const empty: MobileAcpModelsResult = { deviceId: deviceId ?? null, harness, models: [] };
     if (!deps.getServer()) return empty;
-    if (deps.isDemo()) return deps.mockModels(harness, deviceId);
+    if (deps.isDemo()) {
+      const generation = clearGen;
+      const read = catalog.begin();
+      try {
+        const mock = await deps.mockModels(harness, deviceId);
+        if (generation !== clearGen || scope !== currentScopeKey()) return empty;
+        const data = catalog.modelList(read, deviceId, { ...mock, deviceId: deviceId ?? mock.deviceId }, refresh, Date.now());
+        notify();
+        return data;
+      } finally { read.finish(); }
+    }
 
     const key = modelKey(harness, deviceId);
-    const cached = modelsCache.get(key);
+    const cached = catalog.getModels(harness, deviceId);
     const fetchNetwork = (): Promise<MobileAcpModelsResult> => {
       const flightKey = `${key}::${refresh ? "1" : "0"}`;
       const existing = modelsInFlight.get(flightKey);
       if (existing) return existing;
       const reqScope = scope;
       const reqClearGen = clearGen;
+      const read = catalog.begin();
       const qs = new URLSearchParams({ harness });
       if (deviceId) qs.set("deviceId", deviceId);
       if (refresh) qs.set("refresh", "1");
@@ -301,23 +243,27 @@ export function createMobileAcpCatalogClient(deps: MobileAcpCatalogDeps) {
         })
         .then((r) => {
           const valid = Array.isArray(r?.models) && r ? r : empty;
-          if (reqScope !== currentScopeKey() || reqClearGen !== clearGen) return valid;
+          if (reqScope !== currentScopeKey() || reqClearGen !== clearGen) return empty;
           const now = Date.now();
-          if (valid.models.length === 0) {
+          if (valid.harness !== harness) return empty;
+          if (!valid.models.length && !acpCatalogIssue(valid)) {
             modelsEmptyAt.set(key, now);
-            return modelsCache.get(key)?.data ?? valid;
+            const previous = catalog.getModels(harness, deviceId)?.data;
+            return previous && (!valid.deviceId || previous.deviceId === valid.deviceId) ? previous : valid;
           }
-          storeModels(deviceId, valid, now);
-          if (valid.deviceId && valid.deviceId !== deviceId) storeModels(valid.deviceId, valid, now);
+          const data = catalog.modelList(read, deviceId, valid, refresh, now);
+          if (data.models.length) modelsEmptyAt.delete(key);
+          else modelsEmptyAt.set(key, now);
           notify();
-          return valid;
+          return data;
         })
         .catch(() => {
           if (reqScope !== currentScopeKey() || reqClearGen !== clearGen) return empty;
           modelsEmptyAt.set(key, Date.now());
-          return modelsCache.get(key)?.data ?? empty;
+          return catalog.getModels(harness, deviceId)?.data ?? empty;
         })
         .finally(() => {
+          read.finish();
           if (modelsInFlight.get(flightKey) === promise) modelsInFlight.delete(flightKey);
         });
       modelsInFlight.set(flightKey, promise);

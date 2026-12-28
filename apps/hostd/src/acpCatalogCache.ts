@@ -1,3 +1,4 @@
+import type { AcpCatalogIssue } from "@herdr-pocket/protocol";
 import { randomUUID } from "node:crypto";
 import {
   closeSync,
@@ -362,12 +363,38 @@ export function resolveAcpCatalogCachePath(
   return join(resolveAcpCatalogBaseDir(env), ACP_CATALOG_DISK_CACHE_DIR_NAME, `${safeId}.json`);
 }
 
-/** Reads a validated per-harness ACP capability snapshot from disk, or returns `null` when absent/invalid/symlinked. */
+interface InvalidatedCatalog {
+  readonly issue: AcpCatalogIssue;
+  readonly updatedAt: number;
+}
+
+/** Replace, never unlink: use the same no-follow checks as a successful
+ * write. An older reader sees an empty directory, not obsolete models. */
+export function invalidateAcpCatalogDiskCache(
+  harnessId: string, issue: AcpCatalogIssue, updatedAt: number, env: NodeJS.ProcessEnv,
+): void {
+  try {
+    const record = { schemaVersion: ACP_CATALOG_DISK_CACHE_SCHEMA_VERSION,
+      harnessId: harnessId.trim().toLowerCase(), issue, updatedAt, models: [] };
+    safeAtomicWriteNoFollow(resolveAcpCatalogCachePath(harnessId, env), JSON.stringify(record), resolveAcpCatalogBaseDir(env));
+  } catch {
+    // The in-process veto remains in force even on a read-only filesystem.
+  }
+}
+
+/** Reads a validated positive snapshot only. */
 export function readAcpCatalogDiskCache(
   harnessId: string,
   env: NodeJS.ProcessEnv = process.env,
   limit = ACP_CATALOG_DEFAULT_MAX_MODELS,
 ): AcpCatalogDiskCacheEntry | null {
+  const entry = readAcpCatalogState(harnessId, env, limit);
+  return entry && !("issue" in entry) ? entry : null;
+}
+
+export function readAcpCatalogState(
+  harnessId: string, env: NodeJS.ProcessEnv, limit: number,
+): AcpCatalogDiskCacheEntry | InvalidatedCatalog | null {
   try {
     const baseDir = resolveAcpCatalogBaseDir(env);
     const cachePath = resolveAcpCatalogCachePath(harnessId, env);
@@ -377,6 +404,10 @@ export function readAcpCatalogDiskCache(
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
     const obj = parsed as Record<string, unknown>;
     if (obj.schemaVersion !== ACP_CATALOG_DISK_CACHE_SCHEMA_VERSION) return null;
+    if (obj.harnessId !== undefined && obj.harnessId !== harnessId.trim().toLowerCase()) return null;
+    if (obj.issue === "auth_required" || obj.issue === "quota_exhausted" || obj.issue === "unavailable") {
+      return typeof obj.updatedAt === "number" && Number.isFinite(obj.updatedAt) ? { issue: obj.issue, updatedAt: obj.updatedAt } : null;
+    }
     if (!Array.isArray(obj.models) || obj.models.length === 0) return null;
     const models: AcpCachedModelOption[] = [];
     const seen = new Set<string>();
