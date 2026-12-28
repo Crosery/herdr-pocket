@@ -1314,6 +1314,7 @@ export class Host {
       log: (m) => this.log(m), localBootstrapPath: opts.directBootstrapPath ?? null,
       extraEndpoints: () => this.directP2p.getExtraEndpoints(),
       udpOffer: (d, t, k, e) => this.directP2p.issueUdpOffer(d, t, k, e),
+      bridgeBufferedBytes: (port) => this.directP2p.getBridgeBufferedBytes(port),
     });
     this.webrtc = new WebRtcDirectServer({
       hostId: () => this.deviceId,
@@ -1628,6 +1629,9 @@ export class Host {
     }
     this.logTimer = setInterval(() => this.flushLogs(), this.logEveryMs);
     this.logTimer.unref?.();
+    if (!process.env.NODE_TEST_CONTEXT && this.opts.config.direct !== false && process.env.HERDR_POCKET_DIRECT !== "0") {
+      await this.webrtc.prewarm().catch(() => {});
+    }
     this.stopTelemetry = startHostTelemetry(
       (level, kind, msg, data) => this.note(level, kind, msg, data),
       () => ({
@@ -2858,18 +2862,11 @@ export class Host {
       }
       return;
     }
-    // Mirror Relay's `shouldBypassWsCompression`: JPEG/WebP `portal_frame` payloads are already compressed,
-    // so bypassing perMessageDeflate avoids ~150-200ms zlib queueing & CPU burn on both hostd and relay.
-    const isPortalFrame =
-      f.type === "stream_event" &&
-      json.length >= 1024 &&
-      typeof (f.event as { kind?: unknown } | null | undefined)?.kind === "string" &&
-      (f.event as { kind?: string }).kind === "portal_frame";
-    if (isPortalFrame) {
-      this.ws.send(json, { compress: false });
-    } else {
-      this.ws.send(json);
-    }
+    // Mirror Relay's `shouldBypassWsCompression`: pre-compressed portal frames & large base64 RPC chunks bypass perMessageDeflate.
+    const bypassDeflate =
+      (f.type === "stream_event" && json.length >= 1024 && (f.event as { kind?: unknown } | null | undefined)?.kind === "portal_frame") ||
+      (f.type === "rpc_result" && json.length >= 4096 && Boolean(f.result && typeof f.result === "object" && (typeof (f.result as { base64?: unknown }).base64 === "string" || typeof (f.result as { frame?: { data?: unknown } }).frame?.data === "string")));
+    if (bypassDeflate) this.ws.send(json, { compress: false }); else this.ws.send(json);
   }
 
   // -------------------------------------------------------------------------
@@ -2924,8 +2921,8 @@ export class Host {
     } catch (e) {
       const error = safePrivateRpcError(f.method, f.params, classifyRpcHandlerError(e));
       reply({ type: "rpc_result", id: f.id, error });
-      // Reads that find nothing are normal; anything else failing is worth a line.
-      const quiet = (error.code === "not_found" && !MUTATING.has(f.method)) || (e instanceof SessionReadFailure && e.duplicate);
+      const portalInputType = f.method === "portal.input" ? (f.params as { input?: { type?: string } } | undefined)?.input?.type : undefined;
+      const quiet = (error.code === "not_found" && (!MUTATING.has(f.method) || portalInputType === "ack" || portalInputType === "config")) || (e instanceof SessionReadFailure && e.duplicate);
       if (!quiet) {
         this.note(error.code === "internal" ? "error" : "warn", "rpc", `${f.method} from ${this.who(f.from)} failed: ${error.code}${omitPayload ? "" : ": " + error.message}`, {
           ...(callSummary(logParams) ?? {}),
@@ -2943,8 +2940,9 @@ export class Host {
     }
   }
 
-  /** Non-coalescing TCP/WS portal stream backpressure ceilings; WebRTC P2P uses `coalescing: true` with strict < 128 KiB single-frame-in-flight backpressure in `webrtc.ts`. */
+  /** Non-coalescing TCP/WS portal stream backpressure ceilings; Relay fallback caps strictly at 128 KiB. */
   private static readonly PORTAL_JSON_STREAM_BACKPRESSURE_BYTES = 256 * 1024;
+  private static readonly PORTAL_RELAY_BACKPRESSURE_BYTES = 128 * 1024;
 
   private sendStream(id: string, event: unknown): void {
     const ev = event as { kind?: string; seq?: number } | null;
@@ -2954,8 +2952,12 @@ export class Host {
       const binTarget = this.streamReplyBinary?.get(id);
       if (binTarget) {
         if (!isFirstForStream && (pf.seq ?? 0) > 1 && !binTarget.coalescing) {
-          const buffered = this.streamPeerBufferedBytes?.get(id)?.() ?? 0;
-          if (buffered > 512 * 1024) return;
+          const peerBuf = this.streamPeerBufferedBytes?.get(id);
+          const buffered = peerBuf ? peerBuf() : (this.ws?.bufferedAmount ?? 0);
+          if ((peerBuf && buffered > 512 * 1024) || (!peerBuf && buffered > Host.PORTAL_RELAY_BACKPRESSURE_BYTES)) {
+            if (pf.mime === "video/h264" || pf.mime === "video/hevc") this.portal?.markStreamNeedsKeyframe?.(id);
+            return;
+          }
         }
         const imageBytes = pf.rawBytes ?? (pf.data ? Buffer.from(pf.data, "base64") : undefined);
         if (imageBytes?.byteLength) {
@@ -2990,8 +2992,9 @@ export class Host {
         }
       }
       if (!isFirstForStream && (pf.seq ?? 0) > 1) {
-        const buffered = this.streamPeerBufferedBytes?.get(id)?.() ?? (this.ws?.bufferedAmount ?? 0);
-        if (buffered > Host.PORTAL_JSON_STREAM_BACKPRESSURE_BYTES) return;
+        const peerBuf = this.streamPeerBufferedBytes?.get(id);
+        const buffered = peerBuf ? peerBuf() : (this.ws?.bufferedAmount ?? 0);
+        if (buffered > (peerBuf ? Host.PORTAL_JSON_STREAM_BACKPRESSURE_BYTES : Host.PORTAL_RELAY_BACKPRESSURE_BYTES)) return;
       }
       if (pf.rawBytes !== undefined) {
         const { rawBytes, ...jsonEv } = pf;
@@ -3846,24 +3849,8 @@ export class Host {
         this.streamMeta.set(f.id, meta);
         if (reply) this.streamReply.set(f.id, reply);
         if (bufferedBytes) this.streamPeerBufferedBytes.set(f.id, bufferedBytes);
-        const effectiveReplyBinary =
-          replyBinary ??
-          (p.binaryFrames === true &&
-          p.relayBinary === true &&
-          this.relaySupportsBinaryPortal &&
-          !reply
-            ? {
-                wireId: f.id,
-                send: (pkt: Uint8Array) => {
-                  if (this.ws?.readyState === WebSocket.OPEN) {
-                    this.ws.send(pkt, { binary: true, compress: false });
-                  }
-                },
-              }
-            : undefined);
-        if (p.binaryFrames === true && effectiveReplyBinary) {
-          this.streamReplyBinary?.set(f.id, effectiveReplyBinary);
-        }
+        const effectiveReplyBinary = replyBinary ?? (p.binaryFrames === true && p.relayBinary === true && this.relaySupportsBinaryPortal && !reply ? { wireId: f.id, send: (pkt: Uint8Array) => { if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(pkt, { binary: true, compress: false }); } } : undefined);
+        if (p.binaryFrames === true && effectiveReplyBinary) this.streamReplyBinary?.set(f.id, effectiveReplyBinary);
         const rawVideoCodecs = Array.isArray(p.videoCodecs) ? p.videoCodecs.filter((c): c is "h264" | "hevc" => c === "h264" || c === "hevc") : undefined;
         const stop = this.portal.subscribe(
           f.id,
@@ -3878,6 +3865,7 @@ export class Host {
             ...(p.binaryFrames === true ? { adaptiveWindow: true } : {}),
             ...(rawVideoCodecs?.length && effectiveReplyBinary ? { videoCodecs: rawVideoCodecs } : {}),
             transport: !reply ? "relay" : p.transport === "local" ? "local" : "p2p",
+            getBufferedBytes: bufferedBytes ?? (() => (this.ws?.readyState === WebSocket.OPEN ? this.ws.bufferedAmount : 0)),
           },
           (ev) => { if (this.streamMeta.get(f.id) === meta) this.sendStream(f.id, ev); },
           f.from,
@@ -3886,7 +3874,7 @@ export class Host {
         this.streamStops.set(f.id, stop);
         this.stopTelemetry?.notifyActivity();
         partialStop = null;
-        this.note("info", "stream", `portal stream open from ${this.who(f.from)}`, { direct: Boolean(reply), binary: Boolean(p.binaryFrames === true && replyBinary), agent: agentObj?.key });
+        this.note("info", "stream", `portal stream open from ${this.who(f.from)}`, { direct: Boolean(reply), binary: Boolean(p.binaryFrames === true && effectiveReplyBinary), agent: agentObj?.key });
         out({
           type: "stream_open",
           id: f.id,

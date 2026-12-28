@@ -31,7 +31,9 @@ export const UDP_DATA_SUBHEADER_BYTES = 8, UDP_MAX_CHUNK_BYTES = 1_024, UDP_DNS_
 export const UDP_DNS_MIN_TIMEOUT_MS = 50, STUN_DNS_BYPASS_TIMEOUT_MS = 600, STUN_DEFAULT_PORT = 3_478;
 export const UDP_MAX_INFLIGHT_WINDOW = 32, UDP_MAX_REORDER_CHUNKS = 64, UDP_MAX_PENDING_QUEUE_BYTES = 2 * 1024 * 1024;
 export const UDP_STALL_UNACKED_TIMEOUT_MS = 15_000;
-const UDP_RETRANSMIT_MS = 120, UDP_TICK_MS = 80, UDP_MAX_SESSIONS = 128;
+export const UDP_RTO_INITIAL_MS = 240, UDP_RTO_MIN_MS = 160, UDP_RTO_MAX_MS = 2_000;
+const UDP_FAST_RTX_DUP_ACKS = 2, UDP_FAST_RTX_MIN_COOLDOWN_MS = 40, UDP_MAX_RTX_PER_TICK = 4;
+const UDP_TICK_MS = 25, UDP_MAX_SESSIONS = 128;
 const UDP_KEY_DOMAIN = "herdr-pocket/udp-key/v1:", UDP_SID_DOMAIN = "herdr-pocket/udp-sid/v1:";
 const DNS_HEADER_BYTES = 12, DNS_TYPE_A = 1, DNS_CLASS_IN = 1, DNS_MAX_POINTER_JUMPS = 16;
 const STUN_MAGIC_COOKIE = 0x2112a442, STUN_BINDING_REQ = 0x0001, STUN_BINDING_OK = 0x0101, STUN_HEADER_BYTES = 20;
@@ -51,12 +53,22 @@ export interface HostDirectP2pStack {
   setRelayStunUrls(urls: readonly string[] | undefined): void; getExtraEndpoints(): DirectEndpoint[];
   issueUdpOffer(deviceId: string, ticket: string, key: Buffer, expiresAt: number): DirectUdpPunchOffer | undefined;
   handleUdpPunch(deviceId: string, params: DirectUdpPunchParams): Promise<DirectUdpPunchResult>;
+  getBridgeBufferedBytes(localTcpPort: number): number | undefined;
+}
+interface UdpInflightEntry {
+  chunk: Buffer;
+  sentAt: number;
+  firstSentAt: number;
+  rtxCount: number;
+  lastFastRtxAt: number;
 }
 interface UdpSessionState {
   sessionToken: string; sessionId: Buffer; sessionIdHex: string; deviceId: string; ticket: string; key: Buffer;
   expiresAt: number; suite: UdpCipherSuite; nonce: string; sendCounter: bigint; replay: UdpReplayWindow;
   peer: DirectUdpEndpoint | null; lastRxAt: number; lastKeepaliveAt: number; nextSendSeq: number; nextRecvSeq: number;
-  inflight: Map<number, { chunk: Buffer; sentAt: number; firstSentAt: number }>;
+  inflight: Map<number, UdpInflightEntry>;
+  srttMs: number; rttvarMs: number; rtoMs: number;
+  lastAckSeq: number; dupAckCount: number;
   pendingQueue: Buffer[]; pendingBytes: number; bridgePaused: boolean;
   reorder: Map<number, Buffer>;
   punchTimers: NodeJS.Timeout[]; tcpBridge: TcpSocket | null; bridgeAuthChecked: boolean; bridgeLeadBuf: Buffer; closed: boolean;
@@ -267,8 +279,9 @@ export class UdpDirectServer {
     const state: UdpSessionState = {
       sessionToken, sessionId, sessionIdHex: sessionId.toString("hex"), deviceId, ticket, key: deriveUdpSessionKey(offerKey, sessionToken),
       expiresAt, suite: UDP_CIPHER_CHACHA20, nonce: "", sendCounter: 1n, replay: new UdpReplayWindow(), peer: null,
-      lastRxAt: now, lastKeepaliveAt: now, nextSendSeq: 0, nextRecvSeq: 0, inflight: new Map(), pendingQueue: [],
-      pendingBytes: 0, bridgePaused: false, reorder: new Map(),
+      lastRxAt: now, lastKeepaliveAt: now, nextSendSeq: 0, nextRecvSeq: 0, inflight: new Map(),
+      srttMs: 0, rttvarMs: 0, rtoMs: UDP_RTO_INITIAL_MS, lastAckSeq: 0, dupAckCount: 0,
+      pendingQueue: [], pendingBytes: 0, bridgePaused: false, reorder: new Map(),
       punchTimers: [], tcpBridge: null, bridgeAuthChecked: false, bridgeLeadBuf: Buffer.alloc(0), closed: false,
     };
     this.byToken.set(sessionToken, state); this.bySid.set(state.sessionIdHex, state);
@@ -328,6 +341,20 @@ export class UdpDirectServer {
   getLatchedPeer(sessionToken: string): DirectUdpEndpoint | null {
     const p = this.byToken.get(sessionToken)?.peer;
     return p ? { ...p } : null;
+  }
+
+  /** Returns total UDP queued + inflight bytes for the loopback `tcpBridge` connected from `localTcpPort`. */
+  getBridgeBufferedBytes(localTcpPort: number): number | undefined {
+    if (!Number.isInteger(localTcpPort) || localTcpPort <= 0) return undefined;
+    for (const s of this.byToken.values()) {
+      if (s.closed || !s.tcpBridge || s.tcpBridge.localPort !== localTcpPort) continue;
+      let inflightBytes = 0;
+      for (const e of s.inflight.values()) {
+        inflightBytes += Math.max(0, e.chunk.length - UDP_DATA_SUBHEADER_BYTES);
+      }
+      return s.pendingBytes + inflightBytes;
+    }
+    return undefined;
   }
 
   sendData(sessionToken: string, bytes: Uint8Array): boolean {
@@ -418,8 +445,48 @@ export class UdpDirectServer {
     }
   }
 
+  private updateRto(state: UdpSessionState, sampleMs: number): void {
+    const sample = Math.max(1, Math.min(UDP_RTO_MAX_MS, sampleMs));
+    if (state.srttMs <= 0) {
+      state.srttMs = sample;
+      state.rttvarMs = sample / 2;
+    } else {
+      state.rttvarMs = 0.75 * state.rttvarMs + 0.25 * Math.abs(state.srttMs - sample);
+      state.srttMs = 0.875 * state.srttMs + 0.125 * sample;
+    }
+    state.rtoMs = Math.max(UDP_RTO_MIN_MS, Math.min(UDP_RTO_MAX_MS, Math.round(state.srttMs + 4 * state.rttvarMs)));
+  }
+
   private processAck(state: UdpSessionState, ackSeq: number): void {
-    for (const seq of [...state.inflight.keys()]) if (seqLt32(seq, ackSeq)) state.inflight.delete(seq);
+    const now = Date.now();
+    let ackedAny = false;
+    let rttSampleMs: number | null = null;
+    for (const [seq, entry] of [...state.inflight.entries()]) {
+      if (seqLt32(seq, ackSeq)) {
+        if (entry.rtxCount === 0) rttSampleMs = Math.max(1, now - entry.firstSentAt);
+        state.inflight.delete(seq);
+        ackedAny = true;
+      }
+    }
+    if (ackedAny) {
+      if (rttSampleMs !== null) this.updateRto(state, rttSampleMs);
+      state.lastAckSeq = ackSeq;
+      state.dupAckCount = 0;
+    } else if (state.peer && state.inflight.has(ackSeq)) {
+      if (ackSeq === state.lastAckSeq) state.dupAckCount += 1;
+      else { state.lastAckSeq = ackSeq; state.dupAckCount = 1; }
+      if (state.dupAckCount >= UDP_FAST_RTX_DUP_ACKS) {
+        const missing = state.inflight.get(ackSeq);
+        const cooldown = Math.max(UDP_FAST_RTX_MIN_COOLDOWN_MS, Math.round((state.srttMs || 80) * 0.75));
+        if (missing && now - missing.lastFastRtxAt >= cooldown) {
+          missing.lastFastRtxAt = now;
+          missing.sentAt = now;
+          missing.rtxCount += 1;
+          state.dupAckCount = 0;
+          this.sendPacket(state, state.peer, UDP_PKT_DATA, missing.chunk);
+        }
+      }
+    }
     this.flushSendWindow(state);
     if (state.bridgePaused && state.inflight.size < UDP_MAX_INFLIGHT_WINDOW && state.pendingBytes === 0) {
       state.bridgePaused = false;
@@ -436,7 +503,7 @@ export class UdpDirectServer {
       const body = Buffer.alloc(UDP_DATA_SUBHEADER_BYTES + slice.length);
       body.writeUInt32BE(seq, 0); body.writeUInt32BE(state.nextRecvSeq, 4); slice.copy(body, UDP_DATA_SUBHEADER_BYTES);
       const now = Date.now();
-      state.inflight.set(seq, { chunk: body, sentAt: now, firstSentAt: now });
+      state.inflight.set(seq, { chunk: body, sentAt: now, firstSentAt: now, rtxCount: 0, lastFastRtxAt: 0 });
       this.sendPacket(state, state.peer, UDP_PKT_DATA, body);
     }
   }
@@ -487,9 +554,16 @@ export class UdpDirectServer {
       if (s.peer && now - s.lastRxAt > DIRECT_UDP_IDLE_TIMEOUT_MS) { this.destroySession(s); continue; }
       if (s.peer) {
         let stalled = false;
+        let rtxSent = 0;
         for (const e of s.inflight.values()) {
           if (now - e.firstSentAt >= UDP_STALL_UNACKED_TIMEOUT_MS) { stalled = true; break; }
-          if (now - e.sentAt >= UDP_RETRANSMIT_MS) { e.sentAt = now; this.sendPacket(s, s.peer, UDP_PKT_DATA, e.chunk); }
+          const effRto = Math.min(UDP_RTO_MAX_MS, s.rtoMs * (1 << Math.min(3, e.rtxCount)));
+          if (now - e.sentAt >= effRto) {
+            e.sentAt = now;
+            e.rtxCount += 1;
+            this.sendPacket(s, s.peer, UDP_PKT_DATA, e.chunk);
+            if (++rtxSent >= UDP_MAX_RTX_PER_TICK) break;
+          }
         }
         if (stalled) { this.destroySession(s); continue; }
         if (now - s.lastKeepaliveAt >= DIRECT_UDP_KEEPALIVE_MS) {
@@ -546,5 +620,6 @@ export function createHostDirectP2pStack(opts: { getDirectTcpPort: () => number 
     getExtraEndpoints(): DirectEndpoint[] { return portMap?.getMappedEndpoints() ?? []; },
     issueUdpOffer(deviceId, ticket, key, expiresAt) { return udp.issueOffer(deviceId, ticket, key, expiresAt); },
     handleUdpPunch(deviceId, params) { return udp.handlePunchRpc(deviceId, params); },
+    getBridgeBufferedBytes(localTcpPort: number) { return udp.getBridgeBufferedBytes(localTcpPort); },
   };
 }

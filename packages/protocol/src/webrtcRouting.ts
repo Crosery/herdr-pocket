@@ -43,6 +43,13 @@ export const WEBRTC_HAIRPIN_BACKOFF_STEPS_MS = [
   WEBRTC_HAIRPIN_BACKOFF_BASE_MS * 6,
 ] as const;
 
+/** Gentle progressive cooldown steps (15s -> 30s -> 60s -> 180s) for non-hairpin transient jitter/stalls. */
+export const WEBRTC_TRANSIENT_BACKOFF_STEPS_MS = [15_000, 30_000, 60_000, 180_000] as const;
+/** Minimum consecutive timeouts (or total probe timeouts) before classifying a WebRTC link as lossy/stalled. */
+export const WEBRTC_BURST_PROBE_MIN_FAILURES_TO_REJECT = 2;
+/** Default high-water send buffer cap (2 MiB) for dedicated bulk file-transfer DataChannels (`hp-get` / `hp-put`). */
+export const WEBRTC_FILE_TRANSFER_MAX_BUFFERED_BYTES = 2 * 1024 * 1024;
+
 /** Safe idempotent read RPCs eligible for bounded fast failover (`<= 3s`) over WebRTC when Relay is ready. */
 export const WEBRTC_SAFE_READ_FAILOVER_RPCS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
   "host.info", "host.metrics", "host.quotas", "host.usage",
@@ -223,7 +230,15 @@ export function computeInteractiveRttThresholdMs(relayRttMs?: number | null): nu
 export function detectWebRtcProxyHairpin(input: WebRtcProxyHairpinInput): WebRtcProxyHairpinVerdict {
   const ice = isPositiveFinite(input.iceRttMs) ? input.iceRttMs : null;
   const app = isPositiveFinite(input.appRttMs) ? input.appRttMs : null;
-  const effectiveRttMs = ice !== null && app !== null ? Math.max(ice, app) : (ice ?? app);
+  // When transport-layer ICE RTT itself is already well below the overseas hairpin floor (<100ms),
+  // trust ICE RTT for topological hairpin classification so a transient JS event-loop stall on
+  // `appRttMs` never falsely bans a direct domestic/LAN P2P route for 300s -> 1800s.
+  const effectiveRttMs =
+    ice !== null && app !== null
+      ? ice < WEBRTC_PROXY_HAIRPIN_MIN_RTT_MS
+        ? ice
+        : Math.max(ice, app)
+      : (ice ?? app);
 
   const localType = typeof input.localCandidateType === "string" ? input.localCandidateType.trim().toLowerCase() : "";
   const remoteType = typeof input.remoteCandidateType === "string" ? input.remoteCandidateType.trim().toLowerCase() : "";
@@ -323,4 +338,221 @@ export function computeHairpinBackoffMs(consecutiveHairpinCount: number): number
 /** True when a DirectLink eviction reason corresponds to proxy-hairpin circuit breaking. */
 export function isProxyHairpinEvictReason(reason: string | null | undefined): boolean {
   return typeof reason === "string" && reason.startsWith("proxy-hairpin");
+}
+
+/**
+ * Computes WebRTC reconnect cooldown:
+ * - Confirmed proxy-hairpin evictions keep the strict `300s -> 900s -> 1800s` circuit breaker.
+ * - Non-hairpin transient jitter/timeout evictions use a gentle `15s -> 30s -> 60s -> 180s` ladder
+ *   so a single network hiccup never strands P2P behind Relay for 5–30 minutes.
+ */
+export function computeTransientWebRtcBackoffMs(
+  consecutiveFailures: number,
+  opts?: { reason?: string | null; isHairpin?: boolean },
+): number {
+  if (opts?.isHairpin || isProxyHairpinEvictReason(opts?.reason)) {
+    return computeHairpinBackoffMs(consecutiveFailures);
+  }
+  const count = Number.isFinite(consecutiveFailures) ? Math.floor(consecutiveFailures) : 1;
+  const idx = Math.max(0, Math.min(WEBRTC_TRANSIENT_BACKOFF_STEPS_MS.length - 1, count - 1));
+  return WEBRTC_TRANSIENT_BACKOFF_STEPS_MS[idx]!;
+}
+
+export interface WebRtcBurstProbeEvalInput {
+  /** Per-ping RTT samples in ms (`null` or non-positive/non-finite denotes a ping timeout). */
+  samples: readonly (number | null | undefined)[];
+  relayRttMs?: number | null;
+  relayHealthy?: boolean;
+  hairpin?: WebRtcProxyHairpinInput | WebRtcProxyHairpinVerdict;
+  consecutiveFailures?: number;
+}
+
+export type WebRtcBurstProbeRejectReason = "no_samples" | "burst_loss" | "proxy_hairpin" | "rtt_too_high";
+
+export interface WebRtcBurstProbeEvalResult {
+  healthy: boolean;
+  transientJitter: boolean;
+  successCount: number;
+  timeoutCount: number;
+  maxConsecutiveTimeouts: number;
+  rawLossRate: number;
+  effectiveLossRate: number;
+  p95RttMs: number | null;
+  hairpin: WebRtcProxyHairpinVerdict;
+  reason?: WebRtcBurstProbeRejectReason;
+  backoffMs?: number;
+}
+
+/**
+ * Jitter-tolerant burst health probe evaluator shared by Desktop & Mobile clients:
+ * - A single isolated timeout (`timeoutCount === 1`) followed/surrounded by healthy replies
+ *   (`successCount >= 2` and `maxConsecutiveTimeouts === 1`) is treated as transient startup/radio
+ *   jitter (`effectiveLossRate = 0`, `transientJitter = true`) instead of banning P2P at `loss=33.3%`.
+ * - Two or more timeouts, consecutive timeouts, or confirmed proxy-hairpin routes are rejected cleanly.
+ */
+export function evaluateWebRtcBurstProbe(input: WebRtcBurstProbeEvalInput): WebRtcBurstProbeEvalResult {
+  const total = input.samples.length;
+  const okRtts: number[] = [];
+  let timeoutCount = 0;
+  let curConsec = 0;
+  let maxConsecutiveTimeouts = 0;
+  for (const s of input.samples) {
+    if (isPositiveFinite(s)) {
+      okRtts.push(s);
+      curConsec = 0;
+    } else {
+      timeoutCount += 1;
+      curConsec += 1;
+      if (curConsec > maxConsecutiveTimeouts) maxConsecutiveTimeouts = curConsec;
+    }
+  }
+  const successCount = okRtts.length;
+  const rawLossRate = total > 0 ? timeoutCount / total : 1;
+  okRtts.sort((a, b) => a - b);
+  const p95RttMs =
+    successCount > 0 ? okRtts[Math.min(successCount - 1, Math.floor((successCount - 1) * 0.95))]! : null;
+  const relayHealthy = input.relayHealthy !== false;
+  const rawHairpin = input.hairpin;
+  const hairpin: WebRtcProxyHairpinVerdict =
+    rawHairpin && "isHairpin" in rawHairpin && typeof rawHairpin.isHairpin === "boolean"
+      ? rawHairpin
+      : detectWebRtcProxyHairpin({
+          ...(rawHairpin as WebRtcProxyHairpinInput | undefined),
+          appRttMs: (rawHairpin as WebRtcProxyHairpinInput | undefined)?.appRttMs ?? p95RttMs,
+          relayRttMs: relayHealthy ? ((rawHairpin as WebRtcProxyHairpinInput | undefined)?.relayRttMs ?? input.relayRttMs) : null,
+        });
+
+  if (total === 0 || successCount === 0) {
+    return {
+      healthy: false,
+      transientJitter: false,
+      successCount,
+      timeoutCount,
+      maxConsecutiveTimeouts,
+      rawLossRate,
+      effectiveLossRate: 1,
+      p95RttMs,
+      hairpin,
+      reason: total === 0 ? "no_samples" : "burst_loss",
+      backoffMs: computeTransientWebRtcBackoffMs(input.consecutiveFailures ?? 1),
+    };
+  }
+
+  const singleIsolatedJitter =
+    timeoutCount === 1 &&
+    successCount >= 2 &&
+    maxConsecutiveTimeouts < WEBRTC_BURST_PROBE_MIN_FAILURES_TO_REJECT;
+  const effectiveLossRate = singleIsolatedJitter ? 0 : rawLossRate;
+
+  if (relayHealthy && hairpin.isHairpin) {
+    return {
+      healthy: false,
+      transientJitter: singleIsolatedJitter,
+      successCount,
+      timeoutCount,
+      maxConsecutiveTimeouts,
+      rawLossRate,
+      effectiveLossRate,
+      p95RttMs,
+      hairpin,
+      reason: "proxy_hairpin",
+      backoffMs: computeHairpinBackoffMs(input.consecutiveFailures ?? 1),
+    };
+  }
+
+  if (timeoutCount >= WEBRTC_BURST_PROBE_MIN_FAILURES_TO_REJECT || maxConsecutiveTimeouts >= WEBRTC_BURST_PROBE_MIN_FAILURES_TO_REJECT) {
+    return {
+      healthy: false,
+      transientJitter: false,
+      successCount,
+      timeoutCount,
+      maxConsecutiveTimeouts,
+      rawLossRate,
+      effectiveLossRate,
+      p95RttMs,
+      hairpin,
+      reason: "burst_loss",
+      backoffMs: computeTransientWebRtcBackoffMs(input.consecutiveFailures ?? 1),
+    };
+  }
+
+  const interactiveCeiling = computeInteractiveRttThresholdMs(relayHealthy ? input.relayRttMs : null);
+  if (p95RttMs !== null && p95RttMs > interactiveCeiling && relayHealthy) {
+    return {
+      healthy: false,
+      transientJitter: singleIsolatedJitter,
+      successCount,
+      timeoutCount,
+      maxConsecutiveTimeouts,
+      rawLossRate,
+      effectiveLossRate,
+      p95RttMs,
+      hairpin,
+      reason: "rtt_too_high",
+      backoffMs: computeTransientWebRtcBackoffMs(input.consecutiveFailures ?? 1),
+    };
+  }
+
+  return {
+    healthy: true,
+    transientJitter: singleIsolatedJitter,
+    successCount,
+    timeoutCount,
+    maxConsecutiveTimeouts,
+    rawLossRate,
+    effectiveLossRate,
+    p95RttMs,
+    hairpin,
+  };
+}
+
+export interface WebRtcFileTransferEligibilityInput {
+  open: boolean;
+  relayHealthy?: boolean;
+  consecutiveTimeouts?: number;
+  bufferedAmount?: number;
+  maxBufferedBytes?: number;
+  hairpin?: WebRtcProxyHairpinInput | WebRtcProxyHairpinVerdict;
+}
+
+export type WebRtcFileTransferRejectReason =
+  | "closed"
+  | "proxy_hairpin"
+  | "consecutive_timeouts"
+  | "buffered_congested";
+
+export interface WebRtcFileTransferEligibilityResult {
+  eligible: boolean;
+  reason?: WebRtcFileTransferRejectReason;
+  hairpin: WebRtcProxyHairpinVerdict;
+}
+
+/**
+ * Evaluates whether a WebRTC P2P connection should serve bulk file transfers (`hp-get` / `hp-put`).
+ * Keeps P2P file transfer active through mild interactive RTT jitter or a single isolated ping blip,
+ * rejecting only closed links, confirmed overseas proxy hairpins, repeated consecutive timeouts, or
+ * wedged send buffers.
+ */
+export function evaluateWebRtcFileTransferEligibility(
+  input: WebRtcFileTransferEligibilityInput,
+): WebRtcFileTransferEligibilityResult {
+  const relayHealthy = input.relayHealthy !== false;
+  const rawH = input.hairpin;
+  const hairpin: WebRtcProxyHairpinVerdict =
+    rawH && "isHairpin" in rawH && typeof rawH.isHairpin === "boolean"
+      ? rawH
+      : detectWebRtcProxyHairpin({
+          ...(rawH as WebRtcProxyHairpinInput | undefined),
+          relayRttMs: relayHealthy ? (rawH as WebRtcProxyHairpinInput | undefined)?.relayRttMs : null,
+        });
+  if (!input.open) return { eligible: false, reason: "closed", hairpin };
+  if (relayHealthy && hairpin.isHairpin) return { eligible: false, reason: "proxy_hairpin", hairpin };
+  if ((input.consecutiveTimeouts ?? 0) >= WEBRTC_BURST_PROBE_MIN_FAILURES_TO_REJECT) {
+    return { eligible: false, reason: "consecutive_timeouts", hairpin };
+  }
+  const maxBuf = input.maxBufferedBytes ?? WEBRTC_FILE_TRANSFER_MAX_BUFFERED_BYTES;
+  if ((input.bufferedAmount ?? 0) > maxBuf) {
+    return { eligible: false, reason: "buffered_congested", hairpin };
+  }
+  return { eligible: true, hairpin };
 }
