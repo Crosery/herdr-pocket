@@ -28,31 +28,34 @@ import {
   shouldFailoverDirectErrorToRelay,
   shouldPreserveVerifiedDirectOnRelayHostOffline,
 } from "./direct";
-import { resolveDirectHttpEndpoint, shouldSuppressWebRtcForHairpin } from "./directNativeP2p";
+import {
+  computeNativeUdpStallBackoffMs,
+  isWanUdpDirectLinkKind,
+  resolveDirectHttpEndpoint,
+  shouldSuppressNativeUdpForStall,
+  shouldSuppressWebRtcForHairpin,
+} from "./directNativeP2p";
 import {
   DIRECT_STALL_BACKOFF_MAX_MS,
   PORTAL_DIRECT_REPROBE_COOLDOWN_MS,
   RELAY_FAILOVER_LONG_RPC_MIN_TIMEOUT_MS,
   RELAY_FAILOVER_MIN_TIMEOUT_MS,
+  REMOTE_DIRECT_BACKOFF_STEPS_MS,
   WEBRTC_STALL_BACKOFF_STEPS_MS,
   computeRelayFailoverTimeoutMs as computeRelayFailoverTimeoutWithLongCheck,
   computeWebRtcStallEvictionBackoffMs,
+  directRetryBackoffMs,
+  remoteDirectRetryBackoffMs,
   shouldNudgeDirectForPortal,
   webrtcStallBackoffMs,
   type PortalDirectNudgeInput,
   type WebRtcStallEvictionBackoffInput,
 } from "./directRouting";
 export {
-  DIRECT_STALL_BACKOFF_MAX_MS,
-  PORTAL_DIRECT_REPROBE_COOLDOWN_MS,
-  RELAY_FAILOVER_LONG_RPC_MIN_TIMEOUT_MS,
-  RELAY_FAILOVER_MIN_TIMEOUT_MS,
-  WEBRTC_STALL_BACKOFF_STEPS_MS,
-  computeWebRtcStallEvictionBackoffMs,
-  shouldNudgeDirectForPortal,
-  webrtcStallBackoffMs,
-  type PortalDirectNudgeInput,
-  type WebRtcStallEvictionBackoffInput,
+  DIRECT_STALL_BACKOFF_MAX_MS, PORTAL_DIRECT_REPROBE_COOLDOWN_MS, RELAY_FAILOVER_LONG_RPC_MIN_TIMEOUT_MS,
+  RELAY_FAILOVER_MIN_TIMEOUT_MS, REMOTE_DIRECT_BACKOFF_STEPS_MS, WEBRTC_STALL_BACKOFF_STEPS_MS,
+  computeWebRtcStallEvictionBackoffMs, directRetryBackoffMs, remoteDirectRetryBackoffMs,
+  shouldNudgeDirectForPortal, webrtcStallBackoffMs, type PortalDirectNudgeInput, type WebRtcStallEvictionBackoffInput,
 };
 import { createIdentityProof } from "./h5Identity";
 import { canFailoverDirectToRelayNow, computeLocalDirectWaitCapMs } from "./olderHistoryResilience";
@@ -694,6 +697,8 @@ interface DirectTryState {
   lastStallEvictAt: number;
   lastPortalNudgeAt: number;
   hairpinBlockedUntil?: number;
+  nativeUdpBlockedUntil?: number;
+  nativeUdpStallEvictions?: number;
   lastError: string | null;
 }
 
@@ -710,34 +715,6 @@ export function computeRelayFailoverTimeoutMs(opts: {
   timerThrottled: boolean;
 }): number {
   return computeRelayFailoverTimeoutWithLongCheck(opts, (m) => WEBRTC_LONG_SERVER_METHODS.has(m), DIRECT_RPC_WAKE_GRACE_MS);
-}
-
-/** Long-horizon backoff for persistently unreachable remote LAN/VPN hosts (5s..30m); resets on network online or host reconnect. */
-export const REMOTE_DIRECT_BACKOFF_STEPS_MS = [
-  5_000,
-  10_000,
-  20_000,
-  40_000,
-  60_000,
-  2 * 60_000,
-  5 * 60_000,
-  10 * 60_000,
-  15 * 60_000,
-  30 * 60_000,
-] as const;
-
-/** Backoff between failed direct-link attempts: local loopback retries rapidly (200ms..5s), remote peers back off gently (5s..60s). */
-export function directRetryBackoffMs(fails: number, isLocal: boolean): number {
-  const step = Math.max(0, Math.min(5, Math.floor(fails) - 1));
-  const baseMs = isLocal ? 200 : 5_000;
-  const capMs = isLocal ? 5_000 : 60_000;
-  return Math.min(capMs, baseMs * 2 ** step);
-}
-
-/** Long-horizon remote direct probe backoff (5s -> 10s -> 20s -> 40s -> 60s -> 2m -> 5m -> 10m -> 15m -> 30m). */
-export function remoteDirectRetryBackoffMs(fails: number): number {
-  const idx = Math.max(0, Math.min(REMOTE_DIRECT_BACKOFF_STEPS_MS.length - 1, Math.floor(fails) - 1));
-  return REMOTE_DIRECT_BACKOFF_STEPS_MS[idx]!;
 }
 
 export interface PongDeadlineInput {
@@ -2099,8 +2076,7 @@ class SocketClient {
       if (!manual && Date.now() < t.next) return;
       if (!manual && t.fails > 0 && Date.now() - t.lastFailAt < MIN_FORCE_DIRECT_COOLDOWN_MS) return;
       if (manual) {
-        t.hairpinBlockedUntil = 0;
-        t.stallEvictions = 0;
+        t.hairpinBlockedUntil = 0; t.nativeUdpBlockedUntil = 0; t.nativeUdpStallEvictions = 0; t.stallEvictions = 0;
       }
       if (manual || t.next !== Infinity) t.next = 0;
     }
@@ -2204,13 +2180,10 @@ class SocketClient {
     if (t.busy) return this.directInflight.get(to) ?? Promise.resolve(null);
     if (t.next === Infinity || (!now && Date.now() < t.next)) return Promise.resolve(null);
     if (now) {
-      // Explicit network change, host online transition, or manual retry clears hairpin cooldown & resets ladder.
-      t.hairpinBlockedUntil = 0;
+      // Explicit network change, host online transition, or manual retry clears cooldowns & resets ladder.
+      t.hairpinBlockedUntil = 0; t.nativeUdpBlockedUntil = 0; t.nativeUdpStallEvictions = 0;
       if (t.fails > 0 || t.stallEvictions > 0) {
-        t.fails = 0;
-        t.stallEvictions = 0;
-        t.next = 0;
-        t.lastError = null;
+        t.fails = 0; t.stallEvictions = 0; t.next = 0; t.lastError = null;
       }
     }
     t.busy = true;
@@ -2254,9 +2227,10 @@ class SocketClient {
           if (this.closed) return null;
           // Local host MUST strictly stay on 127.0.0.1 loopback — never signal WebRTC STUN/ICE for localhost.
           const suppressRtcHairpin = shouldSuppressWebRtcForHairpin(t.hairpinBlockedUntil, Date.now());
+          const suppressNativeUdp = shouldSuppressNativeUdpForStall(t.nativeUdpBlockedUntil, Date.now());
           const signalWebRtc = (preferLoopback || suppressRtcHairpin) ? undefined : (webrtcOffer: WebRtcOfferParams) =>
             this.relayCall(to, "webrtc.offer", webrtcOffer, WEBRTC_SIGNAL_TIMEOUT_MS) as Promise<WebRtcAnswerResult>;
-          const signalUdpPunch = preferLoopback ? undefined : (punchParams: DirectUdpPunchParams) =>
+          const signalUdpPunch = (preferLoopback || suppressNativeUdp) ? undefined : (punchParams: DirectUdpPunchParams) =>
             this.relayCall(to, "direct.udp_punch", punchParams, DIRECT_UDP_PUNCH_RPC_TIMEOUT_MS) as Promise<DirectUdpPunchResult>;
           link = await DirectLink.open(to, offer, handlers, { preferLoopback, signalWebRtc, signalUdpPunch, quietProbe: !preferLoopback && t.fails > 0, relayStunUrls: this.relayStunUrls });
         }
@@ -2412,6 +2386,17 @@ class SocketClient {
       if (state.next !== Infinity) {
         state.next = evictedAt + (isHairpinEvict && native.available() ? Math.min(backoffMs, REMOTE_CLOSE_RETRY_MS) : backoffMs);
       }
+    } else if (link.wasEvictedForStall && link.linkKind === "native-udp-p2p" && !link.wasSleepGap) {
+      const state = t ?? { busy: false, next: 0, fails: 0, stallEvictions: 0, lastFailAt: 0, lastStallEvictAt: 0, lastPortalNudgeAt: 0, lastError: null };
+      if (!t) this.directTry.set(link.to, state);
+      const evictedAt = Date.now();
+      const nextUdpEvictions = (state.nativeUdpStallEvictions ?? 0) + 1;
+      const udpBackoffMs = computeNativeUdpStallBackoffMs(nextUdpEvictions);
+      state.nativeUdpStallEvictions = nextUdpEvictions;
+      state.nativeUdpBlockedUntil = evictedAt + udpBackoffMs;
+      state.lastStallEvictAt = evictedAt;
+      logger.warn("link", `native-udp-p2p evicted for stall (${link.to}), suppressing UDP for ${Math.round(udpBackoffMs / 1000)}s and allowing WebRTC fallback`);
+      if (state.next !== Infinity) state.next = evictedAt + REMOTE_CLOSE_RETRY_MS;
     } else if (isLocal) {
       logger.info("link", `local loopback link closed (${link.to}), redialing 127.0.0.1`);
       if (t && t.next !== Infinity) t.next = Date.now() + 250;
@@ -2581,11 +2566,10 @@ class SocketClient {
         throw err;
       }
     }
-    const baseDirectTimeoutMs = resolveDirectCallTimeoutMs(link.transportKind, method, params, timeoutMs, relayReady);
-    const directTimeoutMs =
-      link.transportKind === "webrtc"
-        ? resolveReadRpcWebRtcTimeoutMs(method, baseDirectTimeoutMs, relayReady, false)
-        : baseDirectTimeoutMs;
+    const baseDirectTimeoutMs = resolveDirectCallTimeoutMs(link.transportKind, method, params, timeoutMs, relayReady, link.linkKind);
+    const directTimeoutMs = isWanUdpDirectLinkKind(link.linkKind, link.transportKind)
+      ? resolveReadRpcWebRtcTimeoutMs(method, baseDirectTimeoutMs, relayReady, false)
+      : baseDirectTimeoutMs;
     try {
       const out = await link.call(method, params, directTimeoutMs);
       const dur = elapsed();

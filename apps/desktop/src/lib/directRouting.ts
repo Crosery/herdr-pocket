@@ -16,6 +16,7 @@ import {
   isProxyHairpinEvictReason,
   normalizeIpLiteral,
   type DirectTransportRouteKind,
+  type RpcError,
   type RpcMethod,
   type StreamKind,
   type WebRtcProxyHairpinInput,
@@ -220,6 +221,232 @@ export interface WebRtcStallEvictionBackoffInput {
   udpLossRate: number;
   rttMs: number | null;
   lastBurstProbeP95Ms?: number | null;
+}
+
+/** Consecutive `far_slower_than_relay` samples required on a proven-healthy link before hairpin eviction. */
+export const WEBRTC_HAIRPIN_HEALTHY_CONFIRM_SAMPLES = 2;
+/** Poll cadence (ms) for checking WebRTC DataChannel `bufferedAmount` drain progress during `putFile`. */
+export const WEBRTC_DC_DRAIN_POLL_MS = 15;
+/** Max consecutive silence (ms) with zero `bufferedAmount` decrease before declaring `hp-put` stalled. */
+export const WEBRTC_DC_PROGRESS_STALL_MS = 10_000;
+/** Hard wall-clock ceiling (ms) for a single `waitDcBufferedBelow` drain wait even under slow drip. */
+export const WEBRTC_DC_MAX_WAIT_MS = 45_000;
+
+export interface WaitDcBufferedBelowOptions {
+  signal?: AbortSignal;
+  pollMs?: number;
+  progressStallMs?: number;
+  maxWaitMs?: number;
+  now?: () => number;
+  onDrainProgress?: (bufferedAmount: number) => void;
+}
+
+/**
+ * Progress-aware WebRTC DataChannel backpressure wait (`dc.bufferedAmount <= threshold`).
+ * Replaces the legacy 2s hard timer that blindly resolved while saturated (triggering browser SCTP
+ * `OperationError` aborts on WAN uploads): resets its stall timer whenever `bufferedAmount` decreases,
+ * returns `true` only once drained `<= threshold`, and returns `false` on close/abort/stall.
+ */
+export async function waitDcBufferedBelow(
+  dc: RTCDataChannel,
+  threshold: number,
+  opts?: WaitDcBufferedBelowOptions,
+): Promise<boolean> {
+  if (dc.readyState !== "open" || opts?.signal?.aborted) return false;
+  if (dc.bufferedAmount <= threshold) return true;
+  const pollMs = Math.max(1, opts?.pollMs ?? WEBRTC_DC_DRAIN_POLL_MS);
+  const progressStallMs = Math.max(pollMs, opts?.progressStallMs ?? WEBRTC_DC_PROGRESS_STALL_MS);
+  const maxWaitMs = Math.max(progressStallMs, opts?.maxWaitMs ?? WEBRTC_DC_MAX_WAIT_MS);
+  const nowFn = opts?.now ?? Date.now;
+  try {
+    dc.bufferedAmountLowThreshold = threshold;
+  } catch {
+    // ignore in minimal shims
+  }
+  return await new Promise<boolean>((resolve) => {
+    let done = false;
+    const startedAt = nowFn();
+    let lastProgressAt = startedAt;
+    let minSeenBuffered = dc.bufferedAmount;
+
+    const finish = (ok: boolean) => {
+      if (done) return;
+      done = true;
+      clearInterval(poll);
+      dc.removeEventListener?.("bufferedamountlow", check);
+      dc.removeEventListener?.("close", onFail);
+      dc.removeEventListener?.("error", onFail);
+      opts?.signal?.removeEventListener("abort", onFail);
+      resolve(ok);
+    };
+    const onFail = () => finish(false);
+    const check = () => {
+      if (dc.readyState !== "open" || opts?.signal?.aborted) {
+        finish(false);
+        return;
+      }
+      const cur = dc.bufferedAmount;
+      if (cur <= threshold) {
+        opts?.onDrainProgress?.(cur);
+        finish(true);
+        return;
+      }
+      const now = nowFn();
+      if (cur < minSeenBuffered) {
+        minSeenBuffered = cur;
+        lastProgressAt = now;
+        opts?.onDrainProgress?.(cur);
+      }
+      if (now - lastProgressAt >= progressStallMs || now - startedAt >= maxWaitMs) {
+        finish(false);
+      }
+    };
+
+    dc.addEventListener?.("bufferedamountlow", check);
+    dc.addEventListener?.("close", onFail);
+    dc.addEventListener?.("error", onFail);
+    opts?.signal?.addEventListener("abort", onFail, { once: true });
+    const poll = setInterval(check, pollMs);
+    (poll as { unref?: () => void }).unref?.();
+  });
+}
+
+export interface WebRtcGetFileIntegrityInput {
+  loadedBytes: number;
+  eofDeclaredBytes?: number;
+  metaTotalSize: number;
+  metaStart: number | null;
+  metaEnd: number | null;
+  reqStart?: number;
+  reqEnd?: number;
+}
+
+/**
+ * Validates byte completeness of a WebRTC `hp-get` transfer on `eof` so dropped Blob frames or
+ * premature EOFs never silently return truncated/empty files instead of falling back to Relay.
+ */
+export function isValidWebRtcGetFileTransfer(input: WebRtcGetFileIntegrityInput): boolean {
+  if (
+    typeof input.eofDeclaredBytes === "number" &&
+    Number.isFinite(input.eofDeclaredBytes) &&
+    input.eofDeclaredBytes >= 0
+  ) {
+    return input.loadedBytes === input.eofDeclaredBytes;
+  }
+  if (input.metaStart !== null && input.metaEnd !== null && input.metaEnd >= input.metaStart) {
+    return input.loadedBytes === input.metaEnd - input.metaStart + 1;
+  }
+  if (input.reqStart === undefined && input.reqEnd === undefined && input.metaTotalSize > 0) {
+    return input.loadedBytes === input.metaTotalSize;
+  }
+  return true;
+}
+
+export interface WebRtcHairpinEscalationInput {
+  verdict: WebRtcProxyHairpinVerdict;
+  provenHealthyTraffic: boolean;
+  activeFileTransfers: number;
+  iceRttMs: number | null;
+  prevConsecutiveFarSlower: number;
+}
+
+/** Computes per-ping deadline (ms) for a WebRTC burst probe sample using locked floor/ceiling bounds. */
+export function resolveBurstProbePingTimeoutMs(opts: {
+  relayRttMs?: number | null;
+  initialUnproven: boolean;
+  initialMinMs: number;
+  minMs: number;
+  maxMs: number;
+  defaultMs: number;
+  relayMultiplier: number;
+}): number {
+  const floor = opts.initialUnproven ? opts.initialMinMs : opts.minMs;
+  if (opts.relayRttMs && opts.relayRttMs > 0) {
+    return Math.max(floor, Math.min(opts.maxMs, Math.round(opts.relayRttMs * opts.relayMultiplier)));
+  }
+  return opts.defaultMs;
+}
+
+/**
+ * Guards against single-ping JS/queuing jitter or active bulk file-transfer bufferbloat falsely
+ * triggering `far_slower_than_relay` hairpin eviction & 300s bans, while preserving instant
+ * eviction for structural `same_public_srflx_high_rtt` and unproven overseas proxy routes.
+ */
+export function evaluateWebRtcHairpinEscalation(input: WebRtcHairpinEscalationInput): {
+  shouldEvict: boolean;
+  reason: string | null;
+  nextConsecutiveFarSlower: number;
+} {
+  if (!input.verdict.isHairpin) {
+    return { shouldEvict: false, reason: null, nextConsecutiveFarSlower: 0 };
+  }
+  const reason = input.verdict.reason ?? "far_slower_than_relay";
+  if (reason === "same_public_srflx_high_rtt") {
+    return { shouldEvict: true, reason, nextConsecutiveFarSlower: 0 };
+  }
+  if (input.activeFileTransfers > 0) {
+    return { shouldEvict: false, reason: null, nextConsecutiveFarSlower: 0 };
+  }
+  if (input.iceRttMs !== null && Number.isFinite(input.iceRttMs) && input.iceRttMs > 0 && input.iceRttMs < 100) {
+    return { shouldEvict: false, reason: null, nextConsecutiveFarSlower: 0 };
+  }
+  if (!input.provenHealthyTraffic) {
+    return { shouldEvict: true, reason, nextConsecutiveFarSlower: 0 };
+  }
+  const next = input.prevConsecutiveFarSlower + 1;
+  if (next >= WEBRTC_HAIRPIN_HEALTHY_CONFIRM_SAMPLES) {
+    return { shouldEvict: true, reason, nextConsecutiveFarSlower: next };
+  }
+  return { shouldEvict: false, reason: null, nextConsecutiveFarSlower: next };
+}
+
+/** Long-horizon backoff for persistently unreachable remote LAN/VPN hosts (5s..30m); resets on network online or host reconnect. */
+export const REMOTE_DIRECT_BACKOFF_STEPS_MS = [
+  5_000, 10_000, 20_000, 40_000, 60_000, 2 * 60_000, 5 * 60_000, 10 * 60_000, 15 * 60_000, 30 * 60_000,
+] as const;
+
+/** Backoff between failed direct-link attempts: local loopback retries rapidly (200ms..5s), remote peers back off gently (5s..60s). */
+export function directRetryBackoffMs(fails: number, isLocal: boolean): number {
+  const step = Math.max(0, Math.min(5, Math.floor(fails) - 1));
+  return Math.min(isLocal ? 5_000 : 60_000, (isLocal ? 200 : 5_000) * 2 ** step);
+}
+
+/** Long-horizon remote direct probe backoff (5s -> 10s -> 20s -> 40s -> 60s -> 2m -> 5m -> 10m -> 15m -> 30m). */
+export function remoteDirectRetryBackoffMs(fails: number): number {
+  const idx = Math.max(0, Math.min(REMOTE_DIRECT_BACKOFF_STEPS_MS.length - 1, Math.floor(fails) - 1));
+  return REMOTE_DIRECT_BACKOFF_STEPS_MS[idx]!;
+}
+
+const KNOWN_DIRECT_RPC_CODES = new Set<RpcError["code"]>([
+  "unauthorized", "forbidden", "not_found", "offline", "timeout", "bad_request", "unsupported", "internal",
+]);
+
+/** Aggregates racer errors from `DirectLink.open`'s `Promise.any` into a single `{ code, message }` summary. */
+export function summarizeDirectOpenErrorPayload(
+  errors: readonly unknown[],
+  labels?: readonly string[],
+): { code: RpcError["code"]; message: string } {
+  const parts: string[] = [];
+  const seen = new Set<string>();
+  let fallbackCancelled: string | null = null;
+  let chosenCode: RpcError["code"] | null = null;
+  for (let i = 0; i < errors.length; i += 1) {
+    const err = errors[i];
+    let code: RpcError["code"] | null = null;
+    if (err && typeof err === "object" && "code" in err && typeof (err as { code: unknown }).code === "string") {
+      const candidate = (err as { code: string }).code as RpcError["code"];
+      if (KNOWN_DIRECT_RPC_CODES.has(candidate)) code = candidate;
+    }
+    if (code && (chosenCode === null || (chosenCode === "offline" && code !== "offline"))) chosenCode = code;
+    const rawMsg = (err instanceof Error ? err.message : typeof err === "string" ? err : String(err ?? "")).trim();
+    if (!rawMsg) continue;
+    if (rawMsg === "cancelled") { fallbackCancelled ??= rawMsg; continue; }
+    const label = labels?.[i]?.trim();
+    const alreadyLabeled = !label || rawMsg.toLowerCase().includes(label.toLowerCase()) || (label.toLowerCase() === "webrtc" && /datachannel/i.test(rawMsg));
+    const formatted = alreadyLabeled ? rawMsg : `${label}: ${rawMsg}`;
+    if (!seen.has(formatted)) { seen.add(formatted); parts.push(formatted); }
+  }
+  return { code: chosenCode ?? "offline", message: parts.length > 0 ? parts.join("; ") : (fallbackCancelled ?? "无法直连这台电脑") };
 }
 
 /**

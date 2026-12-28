@@ -111,6 +111,25 @@ export function resolveDirectHttpEndpoint(
   return { addr: link.addr, port: link.port };
 }
 
+/** Progressive stall backoff (ms) applied ONLY to `native-udp-p2p` after stall eviction so WebRTC P2P can take over cleanly. */
+export const NATIVE_UDP_STALL_BACKOFF_STEPS_MS = [60_000, 300_000, 600_000] as const;
+
+/** Computes cooldown duration (ms) for suppressing a stalled `native-udp-p2p` tunnel while letting WebRTC/LAN dial normally. */
+export function computeNativeUdpStallBackoffMs(evictions: number): number {
+  const idx = Math.max(0, Math.min(NATIVE_UDP_STALL_BACKOFF_STEPS_MS.length - 1, Math.floor(evictions) - 1));
+  return NATIVE_UDP_STALL_BACKOFF_STEPS_MS[idx]!;
+}
+
+/** True when a host's native UDP stall cooldown should suppress ONLY `native-udp-p2p` (allowing WebRTC P2P / LAN TCP). */
+export function shouldSuppressNativeUdpForStall(nativeUdpBlockedUntil: number | undefined, now = Date.now()): boolean {
+  return Boolean(nativeUdpBlockedUntil && now < nativeUdpBlockedUntil);
+}
+
+/** True when a direct link rides an internet UDP tunnel (`webrtc-p2p` or `native-udp-p2p`) requiring WAN heartbeat & <=3s failover. */
+export function isWanUdpDirectLinkKind(linkKind: DirectTransportRouteKind | string, transportKind: "ws" | "webrtc"): boolean {
+  return transportKind === "webrtc" || linkKind === "native-udp-p2p";
+}
+
 /** True when a host's proxy-hairpin cooldown should suppress WebRTC signaling ONLY (never native TCP/UDP). */
 export function shouldSuppressWebRtcForHairpin(hairpinBlockedUntil: number | undefined, now = Date.now()): boolean {
   return Boolean(hairpinBlockedUntil && now < hairpinBlockedUntil);

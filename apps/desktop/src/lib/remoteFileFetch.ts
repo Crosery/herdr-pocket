@@ -125,20 +125,35 @@ export async function fetchRelayHttpStreamBytes(opts: {
     throw opts.signal.reason ?? new DOMException("Aborted", "AbortError");
   }
   const fetchFn = opts.fetchFn ?? fetch;
+  const firstByteMs = opts.firstByteTimeoutMs && opts.firstByteTimeoutMs > 0 ? opts.firstByteTimeoutMs : 0;
+  const fbCtrl = firstByteMs > 0 && typeof AbortController !== "undefined" ? new AbortController() : null;
+  let firstByteTimedOut = false;
+  let fbTimer: ReturnType<typeof setTimeout> | null = null;
+  const onParentAbort = () => fbCtrl?.abort(opts.signal?.reason ?? new DOMException("Aborted", "AbortError"));
+  if (fbCtrl) {
+    opts.signal?.addEventListener("abort", onParentAbort, { once: true });
+    fbTimer = setTimeout(() => { firstByteTimedOut = true; fbCtrl.abort(new DOMException("first_byte_timeout", "AbortError")); }, firstByteMs);
+    (fbTimer as { unref?: () => void }).unref?.();
+  }
+  const clearFbTimer = () => { if (fbTimer !== null) { clearTimeout(fbTimer); fbTimer = null; } };
+  const cleanupFb = () => { clearFbTimer(); if (fbCtrl) opts.signal?.removeEventListener("abort", onParentAbort); };
+  const effSignal = fbCtrl?.signal ?? opts.signal;
   let res: Response;
   try {
-    res = await fetchFn(opts.url, { ...(opts.signal ? { signal: opts.signal } : {}) });
+    res = await fetchFn(opts.url, { ...(effSignal ? { signal: effSignal } : {}) });
   } catch (err) {
+    cleanupFb();
+    if (firstByteTimedOut && !opts.signal?.aborted) return null;
     if (opts.signal?.aborted || isAbortError(err)) throw err;
     return null;
   }
-  if (!res.ok) return null;
+  if (!res.ok) { cleanupFb(); return null; }
 
   const rawSizeHeader = Number.parseInt(res.headers.get(PORTAL_STREAM_RAW_SIZE_HEADER) ?? "", 10);
   const hasRawSizeHeader = Number.isFinite(rawSizeHeader) && rawSizeHeader > 0;
   const contentLenHeader = Number.parseInt(res.headers.get("content-length") ?? "", 10);
   const declaredTotal = hasRawSizeHeader ? rawSizeHeader : Number.isFinite(contentLenHeader) && contentLenHeader > 0 ? contentLenHeader : typeof opts.expectedSize === "number" && Number.isFinite(opts.expectedSize) && opts.expectedSize > 0 ? opts.expectedSize : 0;
-  if (declaredTotal > opts.maxBytes) throw new Error("超过中继预览上限，请用直连或下载查看");
+  if (declaredTotal > opts.maxBytes) { cleanupFb(); throw new Error("超过中继预览上限，请用直连或下载查看"); }
 
   const mime = res.headers.get("content-type") || "application/octet-stream";
   if (res.body && typeof res.body.getReader === "function") {
@@ -149,19 +164,20 @@ export async function fetchRelayHttpStreamBytes(opts: {
       while (true) {
         if (opts.signal?.aborted) { void reader.cancel().catch(() => {}); throw opts.signal.reason ?? new DOMException("Aborted", "AbortError"); }
         const { done, value } = await reader.read();
-        if (done) break;
+        if (done) { clearFbTimer(); break; }
         if (!value || value.byteLength === 0) continue;
-        if (received === 0) opts.onFirstByte?.();
+        if (received === 0) { clearFbTimer(); opts.onFirstByte?.(); }
         received += value.byteLength;
         if (received > opts.maxBytes) { void reader.cancel().catch(() => {}); throw new Error("超过中继预览上限，请用直连或下载查看"); }
         chunks.push(value);
         opts.onProgress?.(received, Math.max(declaredTotal, received));
       }
     } catch (err) {
+      if (firstByteTimedOut && !opts.signal?.aborted) return null;
       if (opts.signal?.aborted || isAbortError(err)) throw err;
       if (err instanceof Error && err.message.includes("上限")) throw err;
       return null;
-    } finally { reader.releaseLock(); }
+    } finally { reader.releaseLock(); cleanupFb(); }
     const bytes = new Uint8Array(received);
     let offset = 0;
     for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
@@ -171,16 +187,18 @@ export async function fetchRelayHttpStreamBytes(opts: {
 
   try {
     const buf = new Uint8Array(await res.arrayBuffer());
+    clearFbTimer();
     if (buf.byteLength > opts.maxBytes) throw new Error("超过中继预览上限，请用直连或下载查看");
     if (hasRawSizeHeader && buf.byteLength !== rawSizeHeader) return null;
     if (buf.byteLength > 0) opts.onFirstByte?.();
     opts.onProgress?.(buf.byteLength, Math.max(declaredTotal, buf.byteLength));
     return { bytes: buf, size: buf.byteLength, mime };
   } catch (err) {
+    if (firstByteTimedOut && !opts.signal?.aborted) return null;
     if (opts.signal?.aborted || isAbortError(err)) throw err;
     if (err instanceof Error && err.message.includes("上限")) throw err;
     return null;
-  }
+  } finally { cleanupFb(); }
 }
 
 export interface LockedRemotePreviewState {
@@ -670,6 +688,8 @@ export async function loadRemoteTextFileConcurrent(
         opts.onStage?.("first_byte", "webrtc", { bytes: raced.value.size || ticket.size });
         const rawBytes = new Uint8Array(await raced.value.blob.arrayBuffer());
         return { text: decodeTextBytesWithEncoding(rawBytes, opts.encoding), complete: true, cappedBySafetyCeiling: false, via: "p2p" };
+      } else if (!raced.timedOut && !opts.signal?.aborted) {
+        opts.onStage?.("fallback", "webrtc", { bytes: ticket.size, reason: "webrtc_failed" });
       }
     }
   }
@@ -680,6 +700,7 @@ export async function loadRemoteTextFileConcurrent(
     opts.requestRelayStreamUrl &&
     !opts.signal?.aborted
   ) {
+    opts.onStage?.("fetch_start", "relay-stream", { bytes: opts.totalSize });
     const streamUrl = await opts.requestRelayStreamUrl(opts.signal).catch(() => null);
     if (streamUrl && !opts.signal?.aborted) {
       const streamed = await fetchRelayHttpStreamBytes({
@@ -688,6 +709,7 @@ export async function loadRemoteTextFileConcurrent(
         maxBytes: FILE_FULL_LOAD_MAX_BYTES,
         signal: opts.signal,
         fetchFn: opts.fetchFn,
+        onFirstByte: () => opts.onStage?.("first_byte", "relay-stream", { bytes: opts.totalSize }),
         onProgress: opts.onProgress,
       });
       if (streamed) {
@@ -698,6 +720,7 @@ export async function loadRemoteTextFileConcurrent(
           via: "relay-stream",
         };
       }
+      if (!opts.signal?.aborted) opts.onStage?.("fallback", "relay-stream", { bytes: opts.totalSize, reason: "truncated" });
     }
   }
 
