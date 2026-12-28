@@ -1,0 +1,204 @@
+/* Unified popover chrome for collaborative bot model & effort pickers.
+   Matches the main assistant popover tokens in both Light and Dark themes. */
+
+.cb-ump-popover-shell {
+  z-index: 170;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  outline: none;
+  max-width: calc(100vw - 24px);
+}
+
+.cb-ump-popover-shell .asst-driver-popover.is-unified {
+  position: static;
+  left: auto;
+  bottom: auto;
+  z-index: auto;
+  width: min(476px, calc(100vw - 24px), var(--radix-popover-content-available-width, 100vw));
+  max-width: min(476px, calc(100vw - 24px));
+  max-height: min(80dvh, var(--radix-popover-content-available-height, 80dvh));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  gap: 0;
+}
+
+.cb-ump-popover-shell .v3-ump-shell {
+  min-height: 0;
+  flex: 1 1 auto;
+}
+
+.cb-ump-top-slot {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--divider);
+  background: color-mix(in srgb, var(--surface-2) 60%, var(--surface));
+}
+
+.cb-ump-follow-row {
+  appearance: none;
+  width: 100%;
+  min-height: 40px;
+  padding: 6px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  text-align: left;
+  min-width: 0;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease;
+}
+
+.cb-ump-follow-row:hover:not(:disabled) {
+  background: var(--surface-2);
+  border-color: color-mix(in srgb, var(--line-pink) 65%, var(--divider));
+}
+
+.cb-ump-follow-row.is-current {
+  background: color-mix(in srgb, var(--accent-soft) 72%, var(--surface));
+  border-color: color-mix(in srgb, var(--line-pink) 82%, transparent);
+}
+
+.cb-ump-follow-row:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+}
+
+.cb-ump-follow-ic {
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.cb-ump-follow-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.cb-ump-follow-title {
+  font-size: calc(12.5px * var(--ts, 1));
+  font-weight: 650;
+  color: var(--ink);
+  line-height: 1.3;
+}
+
+.cb-ump-follow-sub {
+  font-size: calc(11px * var(--ts, 1));
+  color: var(--muted);
+  line-height: 1.35;
+}
+
+.cb-ump-host-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.cb-ump-host-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.cb-ump-host-select {
+  flex: 1 1 150px;
+  min-width: 0;
+}
+
+.cb-ump-host-select .pk-select-trigger {
+  min-height: 29px;
+  height: 29px;
+  font-size: calc(12px * var(--ts, 1));
+}
+
+.cb-ump-host-empty {
+  font-size: calc(11.5px * var(--ts, 1));
+  color: var(--faint);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cb-ump-quota-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: var(--r-pill);
+  font-family: var(--font-mono);
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  background: var(--surface-2);
+  border: 1px solid var(--divider);
+  color: var(--muted);
+}
+
+.cb-ump-quota-pill.is-ok {
+  color: var(--mint-text);
+  border-color: color-mix(in srgb, var(--mint-text) 28%, var(--divider));
+}
+
+.cb-ump-quota-pill.is-warn {
+  color: var(--warn-text);
+  border-color: color-mix(in srgb, var(--warn-text) 34%, var(--divider));
+}
+
+.cb-ump-quota-pill.is-danger {
+  color: var(--blush-text);
+  background: var(--blush-soft);
+  border-color: color-mix(in srgb, var(--blush-text) 32%, var(--divider));
+}
+
+.cb-ump-error-bar {
+  padding: 7px 12px;
+  font-size: calc(11.5px * var(--ts, 1));
+  line-height: 1.45;
+  color: var(--blush-text);
+  background: var(--blush-soft);
+  border-top: 1px solid color-mix(in srgb, var(--blush-text) 24%, var(--divider));
+}
+
+/* Effort slider popover matching main assistant */
+.cb-effort-popover-shell {
+  z-index: 170;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  outline: none;
+}
+
+.cb-effort-popover-shell .asst-effort-popover.model-pop.is-effort-slider {
+  position: static;
+  left: auto;
+  bottom: auto;
+  width: min(272px, calc(100vw - 24px));
+  max-width: calc(100vw - 24px);
+  z-index: auto;
+}

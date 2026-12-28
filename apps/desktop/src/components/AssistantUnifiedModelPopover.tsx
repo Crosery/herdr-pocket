@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, Cpu, MoreHorizontal, RefreshCw, Search, SlidersHorizontal, Terminal, X } from "lucide-react";
 import {
   ACP_PICKER_INITIAL_VISIBLE_MODELS, ACP_PICKER_PAGE_INCREMENT, ACP_PICKER_SEARCH_MAX_RESULTS,
@@ -42,6 +42,16 @@ export interface AssistantUnifiedModelPopoverProps {
     effort?: string;
     deviceId?: string;
   };
+  /** Optional explicit host device ID for ACP discovery when browsing without an active ACP selection. */
+  activeDeviceId?: string;
+  /** Optional top banner slot (e.g. collab bot 1-click "Follow Main Assistant" + host picker). */
+  topSlot?: ReactNode;
+  /** When true, no individual ACP/HTTP row is marked current because a higher-level option is active. */
+  followMainActive?: boolean;
+  /** Optional explicit active cloud HTTP model override (for collab bots independent of cfg.models[0]). */
+  selectedHttpModel?: { provider: string; model: string; effort?: string } | null;
+  /** Optional per-harness quota badges shown beside harness readiness status. */
+  harnessQuotaBadges?: Readonly<Record<string, { label: string; tone?: "ok" | "warn" | "danger" }>>;
   testId?: string;
 }
 
@@ -64,30 +74,30 @@ export function AssistantUnifiedModelPopover({
   embedded = false,
   acpOnly = false,
   selectedAcp,
+  activeDeviceId: activeDeviceIdProp,
+  topSlot,
+  followMainActive = false,
+  selectedHttpModel,
+  harnessQuotaBadges,
   testId,
 }: AssistantUnifiedModelPopoverProps) {
   const baseMergedHarnesses = useMemo(() => mergeAcpHarnessCatalog(harnesses), [harnesses]);
-  const initialReadyHarnesses = useMemo(
-    () => baseMergedHarnesses.filter((h) => h.available),
-    [baseMergedHarnesses],
-  );
-  const isAcpActive = selectedAcp ? true : driverMode === "model" && cfg?.executionMode === "acp";
+  const initialReadyHarnesses = useMemo(() => baseMergedHarnesses.filter((h) => h.available), [baseMergedHarnesses]);
+  const isAcpActive = followMainActive ? false : selectedHttpModel ? false : selectedAcp ? true : driverMode === "model" && cfg?.executionMode === "acp";
+  const isHttpSelectionActive = followMainActive ? false : selectedHttpModel ? true : driverMode === "model" && !isAcpActive;
   const currentAcpHarness = selectedAcp?.harness || cfg?.acp?.harness || initialReadyHarnesses[0]?.id || "claude";
   const currentAcpModel = selectedAcp ? (selectedAcp.model || "") : (cfg?.acp?.model || "");
   const currentEffort = selectedAcp ? (selectedAcp.effort || "") : (cfg?.acp?.effort || "");
-  const activeDeviceId = selectedAcp?.deviceId ?? cfg?.acp?.deviceId;
+  const activeDeviceId = activeDeviceIdProp ?? selectedAcp?.deviceId ?? cfg?.acp?.deviceId;
 
   const initialPane = useMemo<PaneKey>(() => {
     if (acpOnly) return `acp:${currentAcpHarness}`;
+    if (selectedHttpModel) return "api-models";
     if (driverMode === "agent" && onlineAgents.length > 0) return "live-sessions";
-    if (cfg?.executionMode === "model" && (cfg.models?.length ?? 0) > 0 && initialReadyHarnesses.length === 0) {
-      return "api-models";
-    }
-    if (cfg?.executionMode === "model" && (cfg.models?.length ?? 0) > 0 && !isAcpActive) {
-      return "api-models";
-    }
+    if (cfg?.executionMode === "model" && (cfg.models?.length ?? 0) > 0 && initialReadyHarnesses.length === 0) return "api-models";
+    if (cfg?.executionMode === "model" && (cfg.models?.length ?? 0) > 0 && !isAcpActive) return "api-models";
     return `acp:${currentAcpHarness}`;
-  }, [acpOnly, cfg?.executionMode, cfg?.models?.length, currentAcpHarness, driverMode, initialReadyHarnesses.length, isAcpActive, onlineAgents.length]);
+  }, [acpOnly, cfg?.executionMode, cfg?.models?.length, currentAcpHarness, driverMode, initialReadyHarnesses.length, isAcpActive, onlineAgents.length, selectedHttpModel]);
 
   const [pane, setPane] = useState<PaneKey>(initialPane);
   const [query, setQuery] = useState("");
@@ -214,7 +224,7 @@ export function AssistantUnifiedModelPopover({
     };
   }, [cfg?.models, effectiveLiveModelsByHarness, mergedHarnesses, onlineAgents, showAllSearchHits, trimmedQuery]);
 
-  const activeHttpModel = cfg?.models?.[0] ?? null;
+  const activeHttpModel = selectedHttpModel !== undefined ? selectedHttpModel : (cfg?.models?.[0] ?? null);
   const activeHttpProvider = useMemo(
     () => (activeHttpModel ? cfg?.providers?.find((p) => p.id === activeHttpModel.provider) : undefined),
     [activeHttpModel, cfg?.providers],
@@ -236,77 +246,42 @@ export function AssistantUnifiedModelPopover({
         protocol: activeHttpProvider?.protocol,
       });
     }
-    const harnessId = activePaneHarnessId || currentAcpHarness;
     return resolveAcpModelThinkingLevels({
-      harnessId,
+      harnessId: activePaneHarnessId || currentAcpHarness,
       modelId: browsedAcpCandidateModel,
       models: activeModelChoices,
       supportsEffort: activePaneHarness?.supportsEffort,
     });
-  }, [
-    activeHttpModel,
-    activeHttpProvider?.protocol,
-    activeModelChoices,
-    activePaneHarness?.supportsEffort,
-    activePaneHarnessId,
-    browsedAcpCandidateModel,
-    currentAcpHarness,
-    onSelectHttpEffort,
-    pane,
-  ]);
+  }, [activeHttpModel, activeHttpProvider?.protocol, activeModelChoices, activePaneHarness?.supportsEffort, activePaneHarnessId, browsedAcpCandidateModel, currentAcpHarness, onSelectHttpEffort, pane]);
 
-  const isViewingActiveHarness = selectedAcp
+  const isViewingActiveHarness = !followMainActive && (selectedAcp
     ? activePaneHarnessId === selectedAcp.harness
-    : isAcpActive && activePaneHarnessId === currentAcpHarness;
-  const isViewingActiveHttpModel = driverMode === "model" && !isAcpActive && pane === "api-models";
+    : isAcpActive && activePaneHarnessId === currentAcpHarness);
+  const isViewingActiveHttpModel = isHttpSelectionActive && pane === "api-models";
   const browsedHarnessUnavailable = Boolean(activePaneHarness?.probed && !activePaneHarness.available);
 
-  const showEffortSlider =
-    pane === "api-models"
-      ? Boolean(onSelectHttpEffort) && effortLevels.length >= 2
-      : pane !== "live-sessions" &&
-        Boolean(onSelectEffort) &&
-        !browsedHarnessUnavailable &&
-        effortLevels.length >= 2;
+  const showEffortSlider = pane === "api-models"
+    ? Boolean(onSelectHttpEffort) && effortLevels.length >= 2
+    : pane !== "live-sessions" && Boolean(onSelectEffort) && !browsedHarnessUnavailable && effortLevels.length >= 2;
 
-  const currentPaneRawEffort =
-    pane === "api-models"
-      ? (activeHttpModel?.effort?.trim() || "")
-      : isViewingActiveHarness
-        ? currentEffort
-        : "";
+  const currentPaneRawEffort = pane === "api-models"
+    ? (activeHttpModel?.effort?.trim() || "")
+    : isViewingActiveHarness ? currentEffort : "";
 
   const effectiveEffortValue = useMemo(
     () => (effortLevels.length > 0 && currentPaneRawEffort ? clampThinkingLevel(effortLevels, currentPaneRawEffort) || "" : ""),
     [currentPaneRawEffort, effortLevels],
   );
 
-  const handleEffortSelect = useCallback(
-    (lvl: string) => {
-      const nextEffort = lvl || undefined;
-      if (pane === "api-models") {
-        onSelectHttpEffort?.(nextEffort, activeHttpModel ?? undefined);
-        return;
-      }
-      if (isViewingActiveHarness) {
-        if (activePaneHarnessId && canSelectAcp(activePaneHarnessId)) onSelectEffort?.(nextEffort);
-        return;
-      }
-      if (activePaneHarnessId) {
-        onSelectAcp(activePaneHarnessId, browsedAcpCandidateModel, nextEffort);
-      }
-    },
-    [
-      activeHttpModel,
-      activePaneHarnessId,
-      browsedAcpCandidateModel,
-      isViewingActiveHarness,
-      onSelectAcp, canSelectAcp,
-      onSelectEffort,
-      onSelectHttpEffort,
-      pane,
-    ],
-  );
+  const handleEffortSelect = useCallback((lvl: string) => {
+    const nextEffort = lvl || undefined;
+    if (pane === "api-models") { onSelectHttpEffort?.(nextEffort, activeHttpModel ?? undefined); return; }
+    if (isViewingActiveHarness) {
+      if (activePaneHarnessId && canSelectAcp(activePaneHarnessId)) onSelectEffort?.(nextEffort);
+      return;
+    }
+    if (activePaneHarnessId) onSelectAcp(activePaneHarnessId, browsedAcpCandidateModel, nextEffort);
+  }, [activeHttpModel, activePaneHarnessId, browsedAcpCandidateModel, isViewingActiveHarness, onSelectAcp, canSelectAcp, onSelectEffort, onSelectHttpEffort, pane]);
 
   return (
     <div
@@ -340,20 +315,15 @@ export function AssistantUnifiedModelPopover({
           </button>
         ) : null}
         {onRefreshHarnesses ? (
-          <button
-            type="button"
-            className="v3-ump-icon-btn"
-            title="重新检测这台电脑已安装的智能体"
-            aria-label="重新检测智能体"
-            onClick={() => {
-              onRefreshHarnesses();
-              if (activePaneHarnessId) void loadHarnessModels(activePaneHarnessId, true);
-            }}
-          >
+          <button type="button" className="v3-ump-icon-btn" title="重新检测这台电脑已安装的智能体" aria-label="重新检测智能体" onClick={() => {
+            onRefreshHarnesses();
+            if (activePaneHarnessId) void loadHarnessModels(activePaneHarnessId, true);
+          }}>
             <RefreshCw size={12.5} className={scanningHarnesses || loadingModelsFor ? "pk-spin" : ""} />
           </button>
         ) : null}
       </div>
+      {topSlot ?? null}
       <div className="v3-ump-body">
         {!searchResults ? (
           <div className="v3-ump-rail" aria-label="智能体与模型来源">
@@ -411,7 +381,7 @@ export function AssistantUnifiedModelPopover({
                   data-testid="assistant-driver-api-pane-btn"
                   aria-pressed={pane === "api-models"}
                   title={`API 服务商模型${cfg?.models?.length ? `（已启用 ${cfg.models.length} 个）` : "（离线可用）"}`}
-                  className={`v3-ump-rail-btn${pane === "api-models" ? " is-selected" : ""}${driverMode === "model" && !isAcpActive && (cfg?.models?.length ?? 0) > 0 ? " is-in-use" : ""}`}
+                  className={`v3-ump-rail-btn${pane === "api-models" ? " is-selected" : ""}${isHttpSelectionActive && (selectedHttpModel ? true : (cfg?.models?.length ?? 0) > 0) ? " is-in-use" : ""}`}
                   onClick={() => setPane("api-models")}
                 >
                   <span className="v3-ump-rail-ic">
@@ -493,11 +463,7 @@ export function AssistantUnifiedModelPopover({
                   </div>
                   {searchResults.apiHits.map((m) => {
                     const key = `${m.provider}::${m.model}`;
-                    const checked =
-                      driverMode === "model" &&
-                      !isAcpActive &&
-                      cfg?.models?.[0]?.provider === m.provider &&
-                      cfg?.models?.[0]?.model === m.model;
+                    const checked = isHttpSelectionActive && activeHttpModel?.provider === m.provider && activeHttpModel?.model === m.model;
                     return (
                       <button
                         key={key}
@@ -581,15 +547,16 @@ export function AssistantUnifiedModelPopover({
                   : isRefreshingPane
                     ? "正在检测…"
                     : paneStatus.detailLabel;
+            const quotaBadge = harnessQuotaBadges?.[activePaneHarness.id];
             return (
             <>
               <div className="v3-ump-pane-hd" data-testid="assistant-driver-acp-section">
                 <span className="v3-ump-pane-title">{activePaneHarness.label}</span>
-                <span
-                  className={`v3-ump-pane-status${showReadyStatus ? " is-ready" : ""}`}
-                  style={showReadyStatus && isRefreshingPane ? { display: "inline-flex", alignItems: "center", gap: 4 } : undefined}
-                >
+                <span className={`v3-ump-pane-status${showReadyStatus ? " is-ready" : ""}`} style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
                   <span>{statusText}</span>
+                  {quotaBadge ? (
+                    <span className={`cb-ump-quota-pill is-${quotaBadge.tone ?? "ok"}`} data-testid={`ump-quota-badge-${activePaneHarness.id}`}>{quotaBadge.label}</span>
+                  ) : null}
                   {showReadyStatus && isRefreshingPane ? (
                     <RefreshCw size={11} className="pk-spin" data-testid="ump-pane-refreshing-icon" aria-label="刷新中" />
                   ) : null}
@@ -727,7 +694,9 @@ export function AssistantUnifiedModelPopover({
               </div>
               {(cfg?.models?.length ?? 0) > 0 ? (
                 cfg!.models.map((m, idx) => {
-                  const isPrimaryActive = driverMode === "model" && !isAcpActive && idx === 0;
+                  const isPrimaryActive = selectedHttpModel
+                    ? isHttpSelectionActive && m.provider === selectedHttpModel.provider && m.model === selectedHttpModel.model
+                    : isHttpSelectionActive && idx === 0;
                   const prov = cfg!.providers.find((p) => p.id === m.provider);
                   return (
                     <button

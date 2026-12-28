@@ -1,0 +1,588 @@
+/* Upgraded Main Assistant Settings & Memory Studio styles (strict theme tokens). */
+
+/* ── Assistant Settings: Voice & Style Instruction Card ────────────────── */
+
+.asst-settings-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.asst-settings-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.asst-settings-card-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  min-width: 0;
+}
+
+.asst-settings-card-title {
+  font-weight: 750;
+  font-size: calc(14.5px * var(--ts, 1));
+  color: var(--ink);
+}
+
+.asst-settings-card-sub {
+  font-size: calc(12px * var(--ts, 1));
+  color: var(--faint);
+}
+
+.asst-voice-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  min-width: 0;
+}
+
+@media (max-width: 640px) {
+  .asst-voice-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.asst-voice-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.asst-voice-field.is-full {
+  grid-column: 1 / -1;
+}
+
+.asst-style-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.asst-style-toggle {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  color: var(--ink);
+  font: inherit;
+  cursor: pointer;
+  min-width: 0;
+}
+
+.asst-style-toggle:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+  border-radius: 8px;
+}
+
+.asst-style-toggle-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.asst-style-toggle-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: calc(13.5px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.asst-style-toggle-preview {
+  font-size: calc(12px * var(--ts, 1));
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.asst-style-chevron {
+  color: var(--faint);
+  flex-shrink: 0;
+  transition: transform 0.16s ease;
+}
+
+.asst-style-chevron.is-open {
+  transform: rotate(180deg);
+}
+
+.asst-style-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line-soft);
+  min-width: 0;
+}
+
+.asst-style-chips {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.asst-style-chip {
+  appearance: none;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--muted);
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--r-pill);
+  font: inherit;
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 550;
+  cursor: pointer;
+  transition: background-color 0.13s ease, border-color 0.13s ease, color 0.13s ease;
+}
+
+.asst-style-chip:hover {
+  background: var(--surface-3);
+  border-color: var(--line-pink);
+  color: var(--ink);
+}
+
+.asst-style-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.asst-style-note {
+  font-size: calc(11.5px * var(--ts, 1));
+  color: var(--faint);
+  min-width: 0;
+}
+
+/* ── Memory Studio: Quick Add & Semantic Category Strip ────────────────── */
+
+.ams-quick-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 6px 5px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.ams-quick-bar:focus-within {
+  border-color: var(--line-pink);
+  box-shadow: var(--ring-focus);
+}
+
+.ams-quick-ic {
+  color: var(--accent-text);
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.ams-quick-input-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ams-quick-input-wrap .pk-input {
+  width: 100%;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  height: 28px;
+  padding: 0 4px;
+  font-size: calc(12.5px * var(--ts, 1));
+}
+
+.ams-quick-input-wrap .pk-input:focus {
+  box-shadow: none;
+}
+
+.ams-quick-cat-pill {
+  appearance: none;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--muted);
+  height: 26px;
+  padding: 0 9px;
+  border-radius: var(--r-pill);
+  font: inherit;
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 0.13s ease, color 0.13s ease, border-color 0.13s ease;
+}
+
+.ams-quick-cat-pill:hover {
+  color: var(--ink);
+  border-color: var(--line-pink);
+}
+
+.ams-quick-pin-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--faint);
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.13s ease, color 0.13s ease, border-color 0.13s ease;
+}
+
+.ams-quick-pin-btn:hover {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+.ams-quick-pin-btn.is-pinned {
+  background: var(--accent-soft);
+  border-color: var(--line-pink);
+  color: var(--accent-text);
+}
+
+.ams-cat-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ams-cat-pills {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ams-cat-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  color: var(--muted);
+  font: inherit;
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.13s ease, color 0.13s ease, border-color 0.13s ease;
+}
+
+.ams-cat-pill:hover {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+.ams-cat-pill.is-active {
+  background: var(--accent-soft);
+  border-color: var(--line-pink);
+  color: var(--accent-text);
+}
+
+.ams-cat-pill:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
+}
+
+.ams-cat-count {
+  font-family: var(--font-mono);
+  font-size: calc(10.5px * var(--ts, 1));
+  opacity: 0.85;
+}
+
+.ams-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 550;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ams-status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--faint);
+  flex-shrink: 0;
+}
+
+.ams-status-dot.is-on {
+  background: var(--mint-text);
+}
+
+/* ── Memory Studio: Duplicate Detection Banner ─────────────────────────── */
+
+.ams-dedup-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--warn-text) 34%, var(--divider));
+  background: color-mix(in srgb, var(--warn-soft) 55%, var(--surface));
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.ams-dedup-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ams-dedup-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 650;
+  color: var(--ink);
+  min-width: 0;
+}
+
+.ams-dedup-title svg {
+  color: var(--warn-text);
+  flex-shrink: 0;
+}
+
+.ams-dedup-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.ams-dedup-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.ams-dedup-cluster {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--divider);
+  font-size: calc(11.5px * var(--ts, 1));
+  min-width: 0;
+}
+
+.ams-dedup-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ams-dedup-keep {
+  font-weight: 650;
+  color: var(--ink);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ams-dedup-sim {
+  font-family: var(--font-mono);
+  font-size: calc(10.5px * var(--ts, 1));
+  color: var(--warn-text);
+  flex-shrink: 0;
+}
+
+.ams-dedup-drop {
+  color: var(--muted);
+  font-size: calc(11px * var(--ts, 1));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── Memory Studio: Card Excerpt & Inline Detail Editor ────────────────── */
+
+.ams-card-excerpt {
+  margin: 0;
+  font-size: calc(11.5px * var(--ts, 1));
+  line-height: 1.4;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ams-card-bucket-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 17px;
+  padding: 0 6px;
+  border-radius: var(--r-pill);
+  background: var(--surface-2);
+  border: 1px solid var(--line-soft);
+  color: var(--muted);
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 550;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ams-inline-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line-pink);
+  background: color-mix(in srgb, var(--accent-soft) 24%, var(--surface));
+  min-width: 0;
+}
+
+.ams-inline-editor-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ams-inline-editor-head strong {
+  font-size: calc(13px * var(--ts, 1));
+  color: var(--ink);
+}
+
+.ams-inline-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.ams-inline-actions-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* ── Memory Studio: Privacy Transparency Card ──────────────────────────── */
+
+.ams-privacy-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--divider);
+  background: color-mix(in srgb, var(--surface-2) 65%, var(--surface));
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.ams-privacy-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.ams-privacy-head svg {
+  color: var(--accent-text);
+  flex-shrink: 0;
+}
+
+.ams-privacy-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  min-width: 0;
+}
+
+@container (max-width: 620px) {
+  .ams-privacy-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.ams-privacy-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ams-privacy-item strong {
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.ams-privacy-item span {
+  font-size: calc(11px * var(--ts, 1));
+  line-height: 1.48;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
