@@ -5,7 +5,7 @@
  * - Supports 1-tap preset templates and real Space/Host `PocketSelect` binding (with manual path fallback).
  */
 import { memo, useEffect, useMemo, useState } from "react";
-import { ArrowUpRight, CheckCircle2, FolderGit2, Pencil, Plus, ShieldCheck, Sparkles, Trash2, Users, X } from "lucide-react";
+import { ArrowUpRight, Bot, CheckCircle2, FolderGit2, Pencil, Plus, ShieldCheck, Sparkles, Trash2, Users, X } from "lucide-react";
 import { PROJECT_BOT_DEFAULT_COLORS, PROJECT_ITEM_STATUS_LABELS, parseProjectProxyMarker, type BotRoleKind, type BotTemplateId, type ProjectBotRecord } from "@herdr-pocket/protocol";
 import { assistantStore } from "../lib/assistant";
 import { BOT_PRESET_TEMPLATES, BOT_ROLE_KIND_LABELS, CUSTOM_SPACE_BINDING_VALUE, buildBotBindingPatch, buildSpaceBindingChoices, matchBotSpaceBindingChoice, openBotActivityPanel } from "../lib/botCollaborationClient";
@@ -16,6 +16,7 @@ import {
 import { buildNonZeroProjectStats } from "../lib/proxyCardState";
 import { liveStore, settingsStore } from "../lib/store";
 import { AssistantProjectProxyCard } from "./AssistantProjectProxyCard";
+import { FeishuBotBindingCard } from "./FeishuBotBindingCard";
 import { PocketBadge, PocketButton, PocketInput, PocketModal, PocketSelect, PocketSwitch, PocketTextarea, fs, useToast, type SelectOption } from "./PocketUI";
 import "../styles/bot-collaboration.css";
 
@@ -262,6 +263,7 @@ export const ProjectBotDrawer = memo(function ProjectBotDrawer() {
   const [submitting, setSubmitting] = useState(false);
   const [bindingDirty, setBindingDirty] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [feishuBotId, setFeishuBotId] = useState<string | null>(null);
 
   const bots = useMemo<ExtendedProjectBotRecord[]>(
     () =>
@@ -467,6 +469,9 @@ export const ProjectBotDrawer = memo(function ProjectBotDrawer() {
                       <PocketButton size="sm" variant="ghost" onClick={() => { closeProjectBotDrawer(); requestEnterProjectWorkspace(bot); }}>
                         <ArrowUpRight size={12} /><span>进空间</span>
                       </PocketButton>
+                      <PocketButton size="sm" variant={feishuBotId === bot.projectId ? "primary" : "ghost"} aria-label={`飞书机器人 ${bot.name}`} onClick={() => setFeishuBotId((cur) => (cur === bot.projectId ? null : bot.projectId))}>
+                        <Bot size={12} /><span>飞书</span>
+                      </PocketButton>
                       <PocketButton size="sm" variant="ghost" aria-label={`编辑 ${bot.name}`} onClick={() => startEditBot(bot)}><Pencil size={12} /></PocketButton>
                       <PocketButton size="sm" variant="ghost" aria-label={`移除 ${bot.name}`} onClick={() => setConfirmDeleteId((cur) => (cur === bot.projectId ? null : bot.projectId))}><Trash2 size={12} /></PocketButton>
                     </div>
@@ -479,6 +484,9 @@ export const ProjectBotDrawer = memo(function ProjectBotDrawer() {
                         </PocketBadge>
                       ))}
                     </div>
+                  ) : null}
+                  {feishuBotId === bot.projectId ? (
+                    <FeishuBotBindingCard targetKind="project" botId={bot.projectId} assistantName={bot.name} assistantDesc={bot.specialty || bot.soulSummary} compact />
                   ) : null}
                   {confirmDeleteId === bot.projectId ? (
                     <div className="inline-alert" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>

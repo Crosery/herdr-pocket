@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, BookOpen, CalendarClock, Check, CircleUser, Clock3, Fingerprint, Plus, Route, ShieldCheck, Trash2, X } from "lucide-react";
+import { AlertTriangle, BookOpen, Bot, CalendarClock, Check, CircleUser, Clock3, Fingerprint, Plus, Route, ShieldCheck, Trash2, X } from "lucide-react";
 import { BOT_DAILY_TIME_RE, BOT_SPECIALTY_MAX_CHARS, PROJECT_BOT_LIMITS as limits } from "@herdr-pocket/protocol";
 import { PocketButton, PocketIconButton, PocketInput, PocketModal, PocketSwitch, PocketTextarea, useToast } from "./PocketUI";
 import { PocketArrival, PocketDisclosure, PocketMotionScope } from "./PocketMotion";
@@ -8,6 +8,7 @@ import { resolveBotAvatarId, type BotAvatarId } from "../lib/botAvatars";
 import { createBotRoomMessageRequestId } from "../lib/botCollaborationClient";
 import { projectBotStore } from "../lib/projectBotClient";
 import { CollabModelFields, canApplyBotModel, modelName } from "./CollabBotModelControls";
+import { FeishuBotBindingCard } from "./FeishuBotBindingCard";
 import { collabClient, type CollabBotRoutine, type CollabBotSettings, type CollabBotChanges } from "./collabBotClient";
 import "../styles/collab-bot-stage.css";
 
@@ -138,8 +139,8 @@ export function needsForgetConfirmation(original: ProfileDraft, draft: ProfileDr
 }
 
 /** Controlled fields are independent of the modal lifecycle and transport. */
-export function CollabProfileFields({ draft, update, addRoutine, setConfirm }: {
-  draft: ProfileDraft; update: (fields: Partial<ProfileDraft>) => void;
+export function CollabProfileFields({ botId, draft, update, addRoutine, setConfirm }: {
+  botId?: string; draft: ProfileDraft; update: (fields: Partial<ProfileDraft>) => void;
   addRoutine: () => void; setConfirm: (intent: Confirm) => void;
 }) {
   return <>
@@ -187,6 +188,18 @@ export function CollabProfileFields({ draft, update, addRoutine, setConfirm }: {
         <Plus size={16} />添加巡检
       </PocketButton>
     </PocketDisclosure>
+    {botId ? (
+      <PocketDisclosure title="飞书机器人" sectionId="FEISHU" icon={<Bot size={18} />} description="独立身份 · 私聊与项目群自主协作">
+        <FeishuBotBindingCard
+          targetKind="project"
+          botId={botId}
+          assistantName={draft.name}
+          assistantDesc={draft.specialty}
+          compact
+          onAssistantNameSynced={name => update({ name })}
+        />
+      </PocketDisclosure>
+    ) : null}
     <div className="cb-line cb-privacy"><ShieldCheck size={16} /><small>权限、预算和话题仅属于这位助理。</small></div>
     <PocketButton className="cb-danger" variant="ghost" onClick={() => setConfirm("delete")}><Trash2 size={16} />删除这位助理</PocketButton>
   </>;
@@ -270,7 +283,7 @@ function Editor({ initial, onClose, onSaved, onRemoved }: {
     className="cb-modal cb-editor" title="能力档案" subtitle="这位助理的设置独立生效，不会改变主助理。">
     <PocketMotionScope anchor={root}>
       <div className="cb-fields cb-scroll" ref={root} data-testid="collab-profile" inert={busy}>
-        <CollabProfileFields {...{ draft, update, addRoutine, setConfirm }} />
+        <CollabProfileFields {...{ botId: id, draft, update, addRoutine, setConfirm }} />
       </div>
       {error && <small className="cb-error" role="alert">{error}</small>}
       <div className="cb-actions">

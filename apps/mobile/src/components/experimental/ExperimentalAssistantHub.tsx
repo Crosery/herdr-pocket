@@ -29,6 +29,7 @@ import { openAgentGuarded, releaseAgentOpenGuard } from "../../lib/mobileNavGuar
 import { HERO_LAYOUT_HEIGHT_DP } from "../../lib/mobileScrollStability";
 import type { PhoneHeroProps } from "./PhoneAssistantHero";
 import { ExperimentalActiveRoomView } from "./ExperimentalActiveRoomView";
+import { MobileFeishuBotCard } from "../MobileFeishuBotCard";
 import {
   NEEDS_YOU_DEFAULT_ACTIONS,
   NEEDS_YOU_SOURCE_LABELS,
@@ -138,6 +139,7 @@ const ExperimentalTeamSheet = memo(function ExperimentalTeamSheet({
   const [roomName, setRoomName] = useState("");
   const [roomReplyMode, setRoomReplyMode] = useState<BotRoomReplyMode>("lead");
   const [creatingRoom, setCreatingRoom] = useState(false);
+  const [feishuBotId, setFeishuBotId] = useState<string | null>(null);
   const projects = projectOverview?.projects ?? [];
 
   const handleCreateRoom = async () => {
@@ -220,8 +222,23 @@ const ExperimentalTeamSheet = memo(function ExperimentalTeamSheet({
                         <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11, color: p.accentText }}>{needsCount} 待处理</Text>
                       </View>
                     ) : null}
+                    <Pressable
+                      testID={`experimental-team-bot-feishu-${entry.bot.projectId}`}
+                      accessibilityRole="button"
+                      accessibilityLabel={`${entry.bot.name} 飞书机器人`}
+                      hitSlop={6}
+                      onPress={() => setFeishuBotId((cur) => (cur === entry.bot.projectId ? null : entry.bot.projectId))}
+                      style={[styles.teamRolePill, { backgroundColor: feishuBotId === entry.bot.projectId ? p.primary : p.accentContainer }]}
+                    >
+                      <Text style={{ fontFamily: fonts.bodySemi, fontSize: 10.5, color: feishuBotId === entry.bot.projectId ? p.onPrimary : p.accentText }}>飞书</Text>
+                    </Pressable>
                     <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint} />
                   </Pressable>
+                  {feishuBotId === entry.bot.projectId ? (
+                    <View style={{ paddingHorizontal: 12, paddingBottom: 12 }}>
+                      <MobileFeishuBotCard targetKind="project" botId={entry.bot.projectId} assistantName={entry.bot.name} assistantDesc={entry.bot.soulSummary} palette={p} />
+                    </View>
+                  ) : null}
                 </View>
               );
             })}
