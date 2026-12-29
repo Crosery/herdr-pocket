@@ -11,12 +11,15 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type RefObject,
 } from "react";
-import { copyToClipboard, detectPlatform } from "./bridge";
+import { browserPanelZoom, copyToClipboard, detectPlatform, onBrowserEvent } from "./bridge";
+import { createBrowserZoom } from "./browserPanelZoom";
 import {
   addPageAnnotation,
   clearPageAnnotations,
@@ -65,7 +68,6 @@ import {
   setFindQuery,
   setSiteColorScheme,
   stepToolbarOverflow,
-  stepZoomFactor,
   type BrowserLoadFailureClassification,
   type BrowserSearchEngine,
   type FindInPageState,
@@ -367,7 +369,15 @@ export function useBrowserParityController(
   const findSeqRef = useRef(0);
 
   // Zoom, viewport preset, site color scheme, toolbar overflow
-  const [zoom, setZoom] = useState(1);
+  const zoomSession = useMemo(
+    () => createBrowserZoom(pageId, adapter, { read: browserPanelZoom, listen: onBrowserEvent }),
+    [pageId, adapter],
+  );
+  const zoom = useSyncExternalStore(zoomSession.subscribe, zoomSession.value, zoomSession.value);
+  const applyZoom = zoomSession.step;
+  useEffect(() => {
+    if (active && !disabled) return zoomSession.connect();
+  }, [active, disabled, zoomSession]);
   const [viewportPresetId, setViewportPresetId] = useState("default");
   const [siteColorSchemes, setSiteColorSchemes] = useState<Record<string, SiteColorScheme>>(
     loadSiteColorSchemes,
@@ -416,8 +426,6 @@ export function useBrowserParityController(
   disabledRef.current = disabled;
   const findStateRef = useRef(findState);
   findStateRef.current = findState;
-  const zoomRef = useRef(zoom);
-  zoomRef.current = zoom;
   const siteColorSchemesRef = useRef(siteColorSchemes);
   siteColorSchemesRef.current = siteColorSchemes;
   const grabStateRef = useRef(grabState);
@@ -542,8 +550,9 @@ export function useBrowserParityController(
     }
   }, [editingAnnotationId, pageAnnotations]);
 
-  // Responsive toolbar overflow hysteresis via ResizeObserver
-  useEffect(() => {
+  // Re-measure each collapsed stage before paint: hiding buttons changes the
+  // space available to the address field, not the observed toolbar width.
+  useLayoutEffect(() => {
     if (typeof ResizeObserver === "undefined") return;
     const bar = barRef?.current;
     if (!bar) return;
@@ -557,7 +566,7 @@ export function useBrowserParityController(
     const ro = new ResizeObserver(measure);
     ro.observe(bar);
     return () => ro.disconnect();
-  }, [barRef, urlFormRef]);
+  }, [barRef, urlFormRef, toolbarOverflow.level]);
 
   // Close More menu on outside click / Escape / resize
   useEffect(() => {
@@ -611,7 +620,7 @@ export function useBrowserParityController(
           : "grab"
         : "off";
     void adapterRef.current.setGrabMode(mode);
-    if (Math.abs(zoom - 1) > 0.005) {
+    if (adapterRef.current.kind !== "native-wkwebview" && Math.abs(zoom - 1) > 0.005) {
       void adapterRef.current.setZoom(zoom);
     }
     if (currentOrigin) {
@@ -853,16 +862,6 @@ export function useBrowserParityController(
     () => executeFind(findState.query, { forward: false, findNext: true }),
     [executeFind, findState.query],
   );
-
-  // Zoom ladder
-  const applyZoom = useCallback((direction: "in" | "out" | "reset") => {
-    const engine = adapterRef.current.kind === "native-wkwebview" ? "native" : "ai";
-    const next = stepZoomFactor(zoomRef.current, direction);
-    zoomRef.current = next;
-    setZoom(next);
-    trackBrowserToolAction({ engine, tool: "zoom", phase: "ok", detail: `${direction}:${Math.round(next * 100)}%` });
-    void adapterRef.current.setZoom(next);
-  }, []);
 
   // Per-site color scheme
   const setSiteColorSchemeMode = useCallback(

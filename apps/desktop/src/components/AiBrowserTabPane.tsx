@@ -1065,19 +1065,9 @@ export function AiBrowserTabPane({
   useEffect(() => {
     const activePreset = resolveViewportPreset(viewportPresetId);
     if (!active || !hasLiveSession || !lastViewportRef.current || activePreset) return;
-    const clamped = aiBrowserViewport(lastViewportRef.current, isLocalHost, isDirectLink);
-    lastPushedViewportRef.current = clamped;
-    frameGuardRef.current.setExpectedTarget({ width: clamped.width, height: clamped.height });
-    void rpcCall(
-      hostId,
-      "portal.input",
-      {
-        portalId: resolvedPortalId,
-        input: { type: "viewport", width: clamped.width, height: clamped.height, dpr: clamped.dpr },
-      },
-      4_000,
-    ).catch(() => {});
-  }, [active, livePageLabel, hasLiveSession, hostId, isDirectLink, isLocalHost, portalItem?.aiBrowserOwnership, portalItem?.id, resolvedPortalId, space?.ownership, viewportPresetId]);
+    // Even equal dimensions must be sent to a newly selected page.
+    pushViewportToHost(lastViewportRef.current, { force: true });
+  }, [active, livePageLabel, hasLiveSession, pushViewportToHost, portalItem?.aiBrowserOwnership, portalItem?.id, space?.ownership, viewportPresetId]);
 
   // Guard incoming direct portal frames against 1-frame aspect/scale echoes (zero per-frame React re-renders).
   useEffect(() => {

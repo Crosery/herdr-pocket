@@ -18,6 +18,9 @@
 //! Native views draw above the React UI: the UI hides panels while a dialog or
 //! menu covers them (`browser_set_visible`).
 
+mod surface;
+use surface::{apply_panel_bounds_atomic, set_panel_visible};
+
 use crate::logging;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -141,6 +144,7 @@ pub struct NavOp {
 #[derive(Debug, Clone, Serialize)]
 pub struct PanelInfo {
     pub id: String,
+    pub zoom: f64,
     pub url: String,
 }
 
@@ -207,6 +211,7 @@ pub struct BrowserFindResult {
 
 #[derive(Debug, Clone)]
 struct PanelState {
+    surface: surface::Presentation,
     guest_token: String,
     grab_mode: String,
     pins: Vec<BrowserGuestPin>,
@@ -219,6 +224,7 @@ struct PanelState {
 impl PanelState {
     fn new() -> Self {
         Self {
+            surface: surface::Presentation::default(),
             guest_token: generate_guest_token(),
             grab_mode: "off".to_string(),
             pins: Vec::new(),
@@ -1019,6 +1025,7 @@ pub(crate) fn build_isolated_new_window_script(token: &str) -> String {
 if(window.__hpIsolatedNewWinInstalled)return;
 window.__hpIsolatedNewWinInstalled=true;
 var TOKEN={tok_json};
+{zoom_shortcuts}
 function resolveHttp(raw){{
   if(raw==null)return "";
   var s=String(raw).trim();
@@ -1081,7 +1088,8 @@ window.addEventListener("__hp_open_popup__",function(ev){{
   if(href)postNewWin(href);
 }},false);
 }})();"##,
-        tok_json = tok_json
+        tok_json = tok_json,
+        zoom_shortcuts = include_str!("browser/zoom-shortcuts.js")
     )
 }
 
@@ -1629,98 +1637,6 @@ pub(crate) fn apply_frame_rate_policy_to_all_panels(app: &AppHandle, is_low_powe
     }
 }
 
-/// Applies `(pos, size)` atomically on macOS inside a disabled-actions `CATransaction` so
-/// AppKit never animates/stretches or white-flashes the child `WKWebView` during resize/switch.
-fn apply_panel_bounds_atomic(
-    _app: &AppHandle,
-    id: &str,
-    w: &Webview,
-    rect: Rect,
-) -> Result<(), String> {
-    let (pos, size) = clamp(rect);
-    let clamped_rect = Rect {
-        x: pos.x,
-        y: pos.y,
-        width: size.width,
-        height: size.height,
-    };
-    #[cfg(target_os = "macos")]
-    {
-        let x = pos.x;
-        let y = pos.y;
-        let width = size.width;
-        let height = size.height;
-        let id_owned = id.to_string();
-        let applied_via_appkit = w
-            .with_webview(move |platform| {
-                use objc2::msg_send;
-                use objc2::runtime::{AnyClass, AnyObject};
-                use objc2_app_kit::NSView;
-                use objc2_foundation::{NSPoint, NSRect, NSSize};
-                let p = platform.inner();
-                if p.is_null() {
-                    invalidate_panel_bounds(&id_owned);
-                    return;
-                }
-                let view = unsafe { &*(p as *const NSView) };
-                let Some(superview) = (unsafe { view.superview() }) else {
-                    // View is not attached to a superview yet; never cache unapplied bounds.
-                    invalidate_panel_bounds(&id_owned);
-                    return;
-                };
-                let is_flipped = superview.isFlipped();
-                let parent_h = if is_flipped {
-                    0.0
-                } else {
-                    superview.bounds().size.height
-                };
-                if !should_apply_panel_bounds_update(&id_owned, clamped_rect, parent_h) {
-                    return;
-                }
-                let appkit_y = if is_flipped {
-                    y
-                } else {
-                    parent_h - y - height
-                };
-                let frame = NSRect::new(NSPoint::new(x, appkit_y), NSSize::new(width, height));
-                unsafe {
-                    if let Some(tx_cls) = AnyClass::get(c"CATransaction") {
-                        let _: () = msg_send![tx_cls, begin];
-                        let _: () = msg_send![tx_cls, setDisableActions: true];
-                        view.setFrame(frame);
-                        let _: () = msg_send![tx_cls, commit];
-                    } else {
-                        view.setFrame(frame);
-                    }
-                    let layer: *mut AnyObject = msg_send![view, layer];
-                    if !layer.is_null() {
-                        let _: () = msg_send![layer, removeAllAnimations];
-                    }
-                }
-                record_panel_bounds(&id_owned, clamped_rect, parent_h);
-            })
-            .is_ok();
-        if !applied_via_appkit {
-            if !should_apply_panel_bounds_update(id, clamped_rect, 0.0) {
-                return Ok(());
-            }
-            w.set_position(pos).map_err(|e| e.to_string())?;
-            w.set_size(size).map_err(|e| e.to_string())?;
-            record_panel_bounds(id, clamped_rect, 0.0);
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        if !should_apply_panel_bounds_update(id, clamped_rect, 0.0) {
-            return Ok(());
-        }
-        w.set_position(pos).map_err(|e| e.to_string())?;
-        w.set_size(size).map_err(|e| e.to_string())?;
-        record_panel_bounds(id, clamped_rect, 0.0);
-    }
-    Ok(())
-}
-
 fn open(app: &AppHandle, id: &str, url: &str, rect: Rect) -> Result<(), String> {
     let label = label_for(id)?;
     // A second open for the same id: the UI came back to the page. Show it where it is now, no reload.
@@ -1731,7 +1647,7 @@ fn open(app: &AppHandle, id: &str, url: &str, rect: Rect) -> Result<(), String> 
         }
         invalidate_panel_bounds(id);
         apply_panel_bounds_atomic(app, id, &w, rect)?;
-        return w.show().map_err(|e| e.to_string());
+        return set_panel_visible(&w, id, true);
     }
     // A new tab (empty or about:blank) starts on `browser.homePage` when one is set.
     let input = if url.trim().is_empty() || url.trim() == "about:blank" {
@@ -2011,7 +1927,7 @@ pub async fn browser_set_visible(app: AppHandle, id: String, visible: bool) -> R
     if !visible {
         invalidate_panel_bounds(&id);
     }
-    if visible { w.show() } else { w.hide() }.map_err(|e| e.to_string())
+    set_panel_visible(&w, &id, visible)
 }
 
 #[tauri::command]
@@ -2033,6 +1949,7 @@ pub async fn browser_list(app: AppHandle) -> Vec<PanelInfo> {
         .into_iter()
         .map(|w| PanelInfo {
             id: w.label().trim_start_matches(PREFIX).to_string(),
+            zoom: surface::effective_zoom(w.label().trim_start_matches(PREFIX)),
             url: w.url().map(|u| u.to_string()).unwrap_or_default(),
         })
         .collect()
@@ -2317,6 +2234,12 @@ fn handle_guest_message_json(app: &AppHandle, panel_id: &str, expected_token: &s
         }
         return;
     }
+    if kind == "zoom-step" {
+        if let Some(step @ ("in" | "out" | "reset")) = obj.get("step").and_then(Value::as_str) {
+            emit(app, panel_id, kind, json!({ "step": step }));
+        }
+        return;
+    }
     if !is_allowed_guest_event_kind(kind) {
         return;
     }
@@ -2371,6 +2294,7 @@ mod mac_guest {
     };
 
     pub(super) struct GuestHandlerIvars {
+        _surface: Retained<surface::Observer>,
         app: AppHandle,
         panel_id: String,
         token: String,
@@ -2406,11 +2330,13 @@ mod mac_guest {
     impl HpGuestMessageHandler {
         pub(super) fn new(
             mtm: MainThreadMarker,
+            wk: &WKWebView,
             app: AppHandle,
             panel_id: String,
             token: String,
         ) -> Retained<Self> {
             let this = Self::alloc(mtm).set_ivars(GuestHandlerIvars {
+                _surface: surface::observe(mtm, wk, &app, &panel_id),
                 app,
                 panel_id,
                 token,
@@ -2434,7 +2360,7 @@ mod mac_guest {
             unsafe {
                 ucc.removeScriptMessageHandlerForName_contentWorld(&name, &world);
             }
-            let handler = HpGuestMessageHandler::new(mtm, app_c, id_c, tok_c.clone());
+            let handler = HpGuestMessageHandler::new(mtm, wk, app_c, id_c, tok_c.clone());
             let proto = ProtocolObject::from_ref(&*handler);
             let isolated_src = NSString::from_str(&build_isolated_new_window_script(&tok_c));
             let user_script = unsafe {
@@ -3521,6 +3447,7 @@ fn reapply_panel_state_after_load(w: &Webview, id: &str) {
     let Some(st) = snapshot else {
         return;
     };
+    let _ = surface::apply_zoom(w, id, None);
     if st.color_scheme != "match" {
         apply_color_scheme_to_webview(w, &st.color_scheme);
     }
@@ -3721,7 +3648,7 @@ pub async fn browser_pins_sync(
 pub async fn browser_set_zoom(app: AppHandle, id: String, factor: f64) -> Result<(), String> {
     let w = panel(&app, &id)?;
     let clamped = clamp_zoom_factor(factor);
-    let res = w.set_zoom(clamped).map_err(|e| e.to_string());
+    let res = surface::apply_zoom(&w, &id, Some(clamped));
     logging::info(
         "browser",
         "panel zoom updated",
@@ -3833,6 +3760,10 @@ pub async fn browser_open_devtools(app: AppHandle, id: String) -> Result<(), Str
                 return;
             }
             let wk = unsafe { &*(p as *const objc2_web_kit::WKWebView) };
+            if surface::fullscreen(wk) {
+                send_res(Err("请先退出网页全屏再打开开发者工具".into()));
+                return;
+            }
             let orig_frame = wk.frame();
 
             // 1) Force WebKit to open Web Inspector detached in its own window.
@@ -3943,6 +3874,7 @@ pub async fn browser_open_devtools(app: AppHandle, id: String) -> Result<(), Str
                         return;
                     }
                     let wk = unsafe { &*(p as *const objc2_web_kit::WKWebView) };
+                    if surface::fullscreen(wk) { return; }
                     unsafe {
                         if wk.respondsToSelector(sel!(_inspector)) {
                             let insp: *mut AnyObject = msg_send![wk, _inspector];
@@ -4061,7 +3993,7 @@ pub fn open_headless_panel(app: &AppHandle, id: &str, url: &str) -> Result<(), S
         },
     )?;
     if let Ok(w) = panel(app, id) {
-        let _ = w.hide();
+        let _ = set_panel_visible(&w, id, false);
     }
     Ok(())
 }

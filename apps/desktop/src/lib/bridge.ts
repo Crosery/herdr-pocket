@@ -1594,11 +1594,11 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
 
 // Built-in browser -----------------------------------------------------------------------------------
 
-export interface BrowserRect {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
+export interface BrowserRect { x: number; y: number; width: number; height: number }
+
+export async function browserPanelZoom(id: string): Promise<number> {
+  const panels = isTauri() ? await call<{id: string; zoom: number}[]>("browser_list") : [];
+  return panels.find((p) => p.id === id)?.zoom ?? 1;
 }
 
 export interface BrowserNavOp {
@@ -1609,7 +1609,12 @@ export interface BrowserNavOp {
   stop?: true;
 }
 
-export interface BrowserEvent {
+export type BrowserEvent =
+  | { id: string; kind: "zoom"; zoom: number }
+  | { id: string; kind: "zoom-step"; step: "in" | "out" | "reset" }
+  | BrowserNavigationEvent;
+
+interface BrowserNavigationEvent {
   id: string;
   kind: "url" | "title" | "loading" | "loaded" | "error" | "download" | "new_window";
   url?: string;
@@ -1647,12 +1652,7 @@ export function browserSnapshot(id: string): Promise<string | null> {
   return isTauri() ? call<string | null>("browser_snapshot", { id }).catch(() => null) : Promise.resolve(null);
 }
 
-export interface BrowserGuestPinRect {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
+export type BrowserGuestPinRect = BrowserRect;
 
 export interface BrowserGuestPin {
   id: string;
@@ -1683,10 +1683,7 @@ export interface BrowserFindOptions {
   clear?: boolean;
 }
 
-export interface BrowserFindResult {
-  activeMatchOrdinal: number;
-  matches: number;
-}
+export interface BrowserFindResult { activeMatchOrdinal: number; matches: number }
 
 /** Captures a full-resolution lossless PNG data URL (`data:image/png;base64,...`) of an open native WebView panel. */
 export function browserCaptureScreenshot(id: string): Promise<string | null> {
