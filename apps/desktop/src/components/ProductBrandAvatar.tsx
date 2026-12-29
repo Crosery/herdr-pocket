@@ -78,7 +78,6 @@ export const ProductBrandAvatar = memo(function ProductBrandAvatar({
         borderRadius: resolvedRadius,
         backgroundColor: "#FFFFFF",
         objectFit: "cover",
-        display: "block",
         flexShrink: 0,
         ...style,
       }}

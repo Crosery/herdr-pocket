@@ -38,7 +38,7 @@ pub mod qos;
 mod redact;
 mod relaylog;
 mod resources;
-mod tea_keys;
+mod tea_keys; mod traffic_lights;
 pub mod updater;
 pub mod updater_prune;
 mod voice;
@@ -1149,7 +1149,7 @@ fn on_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
             mainwin::focus_changed(window.app_handle(), *focused);
             mainwin::visibility_changed(window.app_handle());
             if *focused {
-                mainwin::sync_traffic_light_metrics(window.app_handle());
+                mainwin::sync_traffic_light_metrics_force(window.app_handle());
                 mainwin::wake(window.app_handle(), "focus");
             }
         }
