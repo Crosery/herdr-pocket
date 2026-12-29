@@ -165,7 +165,7 @@
     "apps/hostd/src/portal/osCapture.ts": 4281,
     "apps/hostd/src/portal/shims.ts": 973,
     "apps/hostd/src/portal/thumbResize.ts": 1437,
-    "apps/hostd/src/ports.ts": 1897,
+    "apps/hostd/src/ports.ts": 1876,
     "apps/hostd/src/sessionhint.ts": 1587,
     "apps/hostd/src/sessionRestore.ts": 3716,
     "apps/hostd/src/spatialLayout.ts": 1636,

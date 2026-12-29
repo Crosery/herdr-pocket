@@ -70,14 +70,27 @@ export function isInternalHarnessHelper(
   return false;
 }
 
-function ancestor(agents: readonly Agent[], pid: number, rows: ReadonlyMap<number, ProcessInfo>): Agent | undefined {
+const sharedDaemon = Symbol("codex managed daemon");
+
+function ancestor(agents: readonly Agent[], pid: number, rows: ReadonlyMap<number, ProcessInfo>): Agent | typeof sharedDaemon | undefined {
   const seen = new Set<number>();
   const crossedHarnesses: ProcessInfo[] = [];
   while (pid > 1 && !seen.has(pid)) {
     seen.add(pid);
     const row = rows.get(pid);
     if (!row) break;
-    if (/^(?:ssh|sshd|sshd-session|mosh|mosh-server)$/i.test(row.name)) return unbound("remote shell");
+    if (/^(?:ssh|sshd|sshd-session|mosh|mosh-server)(?:\.exe)?$/i.test(row.name)) return unbound("remote shell");
+    // The first client that started this server is not necessarily the caller.
+    // A code-mode host can be an intermediate process, never proof by itself.
+    if (/^codex(?:\.exe)?$/i.test(row.name) && row.helperToken === "app-server" && row.managedDaemon) {
+      if (crossedHarnesses.some(h => !h.helperToken || !isInternalHarnessHelper(h, "codex"))) {
+        return unbound("nested agent below shared daemon");
+      }
+      return sharedDaemon;
+    }
+    if (/^codex(?:\.exe)?$/i.test(row.name) && !row.helperToken && row.commPath && CODEX_APP_SERVER_PATH_RE.test(row.commPath)) {
+      return unbound("unverified app-server command");
+    }
     const candidates = agents.filter(a => a.programPid === pid);
     if (candidates.length) {
       const matched = only(candidates, "process");
@@ -87,9 +100,24 @@ function ancestor(agents: readonly Agent[], pid: number, rows: ReadonlyMap<numbe
       return matched;
     }
     // A separate unindexed harness is a child session, not proof of its parent.
-    if (isKnownAgentHarness(row.name)) crossedHarnesses.push(row);
+    if (isKnownAgentHarness(row.name.replace(/\.exe$/i, ""))) crossedHarnesses.push(row);
     pid = row.ppid;
   }
+}
+
+/** A shared server proves provenance, never which one of its clients issued the command. */
+function daemonClient(
+  hint: SelfHint, exact: Agent | undefined, terminals: Lookup["terminals"], processes: ReadonlyMap<number, ProcessInfo>,
+): Agent {
+  if (!hint.terminal || !hint.nativeSession?.startsWith("codex:") || !exact || exact.harness !== "codex" || exact.source !== "hc") {
+    return unbound("shared daemon needs terminal and nativeSession for a local Codex agent");
+  }
+  const term = terminals.get(exact.localId);
+  if (!term?.pid || term.state === "finished" || !exact.programPid || term.foreground?.pid !== exact.programPid ||
+      !processes.has(exact.programPid) || exact.dormant || exact.exitedToShell || exact.isShell) {
+    return unbound("shared daemon needs a live terminal foreground");
+  }
+  return exact;
 }
 
 interface AttachedLaunch {
@@ -180,8 +208,8 @@ export class SessionBindings {
     if (hint.remote) return unbound("remote shell");
     const local = agents.filter(a => a.deviceId === deviceId);
     let exact: Agent | undefined;
-    const requireMatch = (a: Agent) => {
-      if (exact && exact.key !== a.key) return unbound("conflicting instance markers");
+    const requireMatch = (a: Agent, source = "terminal/session") => {
+      if (exact && exact.key !== a.key) return unbound("conflicting instance markers: " + source);
       exact = a;
     };
     const { terminal, session, nativeSession } = hint;
@@ -189,19 +217,26 @@ export class SessionBindings {
       try {
         requireMatch(identifySelf(local, { terminal, session, nativeSession }));
       } catch (error) {
-        return unbound((error as Error).message);
+        const sources = [terminal && "terminal", session && "session", nativeSession && "nativeSession"].filter(Boolean);
+        return unbound((error as Error).message + ": " + sources.join("/"));
       }
     }
     if (hint.pane) {
       if (paneTerminals?.length !== 1) return unbound("unknown or ambiguous pane");
-      requireMatch(only(local.filter(a => a.localId === paneTerminals[0]), "pane"));
+      requireMatch(only(local.filter(a => a.localId === paneTerminals[0]), "pane"), "pane");
     }
 
-    const parent = hint.pid && processes ? ancestor(local, hint.pid, processes) : undefined;
-    if (parent) requireMatch(parent);
+    const origin = hint.pid && processes ? ancestor(local, hint.pid, processes) : undefined;
+    const parent = origin === sharedDaemon ? daemonClient(hint, exact, terminals, processes!) : origin;
+    if (parent) requireMatch(parent, "process ancestry");
+    if (origin === sharedDaemon && parent && !hint.generation) {
+      const sealed = this.launches.get(parent.localId);
+      if (sealed && !this.matches(sealed, terminals.get(parent.localId), parent)) return unbound("launch instance changed");
+    }
+    if (!parent && terminal && nativeSession) return unbound("terminal/nativeSession need live process ancestry");
     if (hint.ptyOwner) {
       if (!hint.generation) return unbound("missing PTY generation");
-      requireMatch(only(local.filter(a => a.source === "hc" && String(terminals.get(a.localId)?.pid ?? "") === hint.ptyOwner), "PTY owner"));
+      requireMatch(only(local.filter(a => a.source === "hc" && String(terminals.get(a.localId)?.pid ?? "") === hint.ptyOwner), "PTY owner"), "PTY owner");
     }
     if (hint.generation) {
       if (!isLaunchGeneration(hint.generation)) return unbound("invalid launch generation");
@@ -223,7 +258,7 @@ export class SessionBindings {
           matches.push(parent);
         }
       }
-      requireMatch(only(matches, "launch generation"));
+      requireMatch(only(matches, "launch generation"), "launch generation");
     }
     if (!exact) return unbound("a directory is not an instance");
     const a: Agent = exact;

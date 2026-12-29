@@ -928,7 +928,7 @@ export class Host {
       if (next) next();
     }
   }
-  private readProcessTable = () => this.processReads.get("processes", defaultListProcessParents);
+  private readProcessTable = (targetPid?: number) => targetPid ? defaultListProcessParents(process.platform, { targetPid }) : this.processReads.get("processes", defaultListProcessParents);
   private async refreshProcessViews() {
     const agents = this.agents;
     const roots = agents.filter(a => a.programPid && !a.isShell && !a.exitedToShell);
@@ -3107,7 +3107,7 @@ export class Host {
     if ((hint.generation || hint.nativeSession) && !this.sessionBindings.hasSubject(hint, this.agents)) {
       await this.refreshHcAgentsOnce();
     }
-    const processes = hint.pid ? await (writing || hint.generation ? defaultListProcessParents(process.platform, { targetPid: hint.pid }) : this.readProcessTable()) : undefined;
+    const processes = hint.pid ? await this.readProcessTable(hint.pid) : undefined;
     return this.sessionBindings.locate({
       hint, writing, ticketed, deviceId: this.deviceId, agents: this.agents, terminals: this.hc.terminals, processes,
       paneTerminals: hint.pane ? this.herdr.agents.filter(a => a.pane_id === hint.pane).map(a => a.terminal_id) : undefined,

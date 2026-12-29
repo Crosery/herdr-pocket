@@ -1,3 +1,5 @@
+import { annotateCodexHelpersInChain, PS_PID_CHAIN_MAX_HOPS, PS_PID_CHAIN_TIMEOUT_MS } from "./processHelpers.ts";
+export { extractInternalHelperToken } from "./processHelpers.ts";
 import { execFile } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { readdir, readFile, readlink } from "node:fs/promises";
@@ -35,6 +37,8 @@ export interface ProcessInfo {
   commPath?: string;
   /** Allowlisted internal helper subcommand (e.g. `app-server`, `sandbox`), never raw args/secrets. */
   helperToken?: string;
+  /** Observed on the app-server command itself, not inferred from path or parent. */
+  managedDaemon?: true;
 }
 
 export interface PortScannerDeps {
@@ -984,14 +988,8 @@ export function parsePsEnvMarkers(
 }
 
 // Timeout and buffer caps sized for busy multi-agent hosts where `ps -axo` scans >1000 processes.
-const PS_PROCESS_TABLE_TIMEOUT_MS = 5_000, PS_PROCESS_TABLE_MAX_BUFFER = 8 * 1024 * 1024, PS_PID_CHAIN_TIMEOUT_MS = 2_000, PS_PID_CHAIN_MAX_HOPS = 16;
-const CODEX_HELPER_ARGS_RE = /(?:^|[\\/])codex(?:\.exe)?\s+(app-server|sandbox|exec-server|mcp|--codex-run-as-[\w-]+)(?=\s|$)/i;
-type ExecPsFn = (file: string, args: readonly string[], opts: { timeout: number; maxBuffer: number; windowsHide?: boolean }) => Promise<{ stdout: string }>;
-
-/** Extracts ONLY an allowlisted internal Codex helper token from a `ps -o args=` line (never raw prompts/secrets). */
-export function extractInternalHelperToken(argsLine: string): string | undefined {
-  return CODEX_HELPER_ARGS_RE.exec(argsLine)?.[1]?.toLowerCase();
-}
+const PS_PROCESS_TABLE_TIMEOUT_MS = 5_000, PS_PROCESS_TABLE_MAX_BUFFER = 8 * 1024 * 1024;
+export type ExecPsFn = (file: string, args: readonly string[], opts: { timeout: number; maxBuffer: number; windowsHide?: boolean }) => Promise<{ stdout: string }>;
 
 async function traceLiveProcessChain(startPid: number, execFn: ExecPsFn): Promise<Map<number, ProcessInfo>> {
   const out = new Map<number, ProcessInfo>();
@@ -1006,28 +1004,6 @@ async function traceLiveProcessChain(startPid: number, execFn: ExecPsFn): Promis
     } catch { break; }
   }
   return out;
-}
-
-async function annotateCodexHelpersInChain(map: Map<number, ProcessInfo>, targetPid: number, execFn: ExecPsFn): Promise<void> {
-  const codexPids: number[] = [];
-  const seen = new Set<number>();
-  for (let pid = targetPid; pid > 1 && !seen.has(pid) && seen.size < PS_PID_CHAIN_MAX_HOPS;) {
-    seen.add(pid);
-    const row = map.get(pid);
-    if (!row) break;
-    if (row.name.toLowerCase() === "codex" && !row.helperToken) codexPids.push(pid);
-    pid = row.ppid;
-  }
-  if (!codexPids.length) return;
-  try {
-    const { stdout } = await execFn("ps", ["-o", "pid=,args=", "-p", codexPids.join(",")], { timeout: PS_PID_CHAIN_TIMEOUT_MS, maxBuffer: 256 * 1024 });
-    for (const line of stdout.split(/\r?\n/)) {
-      const m = /^\s*(\d+)\s+(.+)$/.exec(line);
-      if (!m) continue;
-      const pid = Number.parseInt(m[1]!, 10), token = extractInternalHelperToken(m[2]!);
-      if (token && map.has(pid)) map.get(pid)!.helperToken = token;
-    }
-  } catch { /* commPath fallback remains available */ }
 }
 
 export async function defaultListProcessParents(
@@ -1047,7 +1023,10 @@ export async function defaultListProcessParents(
           const pid = Number.parseInt(m[1]!, 10), ppid = Number.parseInt(m[2]!, 10);
           if (pid > 0) map.set(pid, { ppid, name: m[3]!.replace(/\.exe$/i, "") });
         }
-        if (map.size > 0) return map;
+        if (map.size > 0) {
+          if (opts?.targetPid) await annotateCodexHelpersInChain(map, opts.targetPid, execFn, plat);
+          return map;
+        }
       } catch { /* retry once on transient PowerShell stall */ }
     }
     return map;
@@ -1070,7 +1049,7 @@ export async function defaultListProcessParents(
   if (!resolved) {
     try { resolved = parsePsProcesses((await execFn("ps", ["-axo", "pid=,ppid=,pgid=,tty=,etime=,comm="], psOpts)).stdout); } catch { resolved = map; }
   }
-  if (opts?.targetPid && opts.targetPid > 1 && resolved.has(opts.targetPid)) await annotateCodexHelpersInChain(resolved, opts.targetPid, execFn);
+  if (opts?.targetPid && opts.targetPid > 1 && resolved.has(opts.targetPid)) await annotateCodexHelpersInChain(resolved, opts.targetPid, execFn, plat);
   return resolved;
 }
 
