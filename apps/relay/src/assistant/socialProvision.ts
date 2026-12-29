@@ -1,9 +1,12 @@
-import { createDecipheriv, randomBytes, randomUUID } from "node:crypto";
-import { gzipSync } from "node:zlib";
+import { randomBytes, randomUUID } from "node:crypto";
 import {
   SOCIAL_QR_PLATFORMS,
   type AssistantConnectorConfig,
   type AssistantConnectorKind,
+  type FeishuChannelRegion,
+  type FeishuProvisionAttemptView,
+  type FeishuScenarioMode,
+  type FeishuTargetKind,
   type SocialProvisionAttemptView,
   type SocialProvisionErrorCode,
   type SocialProvisionStage,
@@ -11,16 +14,46 @@ import {
   type SocialQrPlatform,
 } from "@herdr-pocket/protocol";
 import type { ConnectorSecretRecord } from "./configstore.ts";
-import { FEISHU_REQUIRED_EVENTS, FEISHU_REQUIRED_TENANT_SCOPES } from "./feishuBridge.ts";
+import {
+  FEISHU_QR_ADDONS,
+  QQ_AES_KEY_BYTES,
+  buildFeishuQrAddons,
+  decryptQqBindSecret,
+  encodeFeishuAddons,
+  fetchFeishuBotProfileBestEffort,
+  pinHttpsHost,
+  pinHttpsOriginOnly,
+  sanitizeFeishuProvisionDesc,
+  sanitizeFeishuProvisionName,
+} from "./socialProvisionHelpers.ts";
 
 export {
+  FEISHU_QR_ADDONS,
   SOCIAL_QR_PLATFORMS,
+  buildFeishuQrAddons,
+  decryptQqBindSecret,
+  encodeFeishuAddons,
+  pinHttpsHost,
+  pinHttpsOriginOnly,
   type SocialProvisionAttemptView,
   type SocialProvisionErrorCode,
   type SocialProvisionStage,
   type SocialProvisionStatus,
   type SocialQrPlatform,
 };
+
+export interface SocialProvisionTargetOptions {
+  targetKind?: FeishuTargetKind;
+  targetBotId?: string;
+  botGeneration?: number;
+  botGenerationUid?: string;
+  region?: FeishuChannelRegion;
+  name?: string;
+  desc?: string;
+  scenario?: FeishuScenarioMode;
+  includeBotEvents?: boolean;
+  expectedBindingVersion?: number;
+}
 
 export interface SocialProvisionDiagnostic {
   attemptId: string;
@@ -36,10 +69,13 @@ export interface ProvisionedConnectorPayload {
   kind: AssistantConnectorKind;
   label: string;
   botName?: string;
+  feishuAvatarUrl?: string;
   endpoint?: string;
   accountHint?: string;
   note: string;
   region?: "feishu" | "lark";
+  target?: SocialProvisionTargetOptions;
+  requestedScopes?: string[];
   /** Server-side credentials sealed immediately into ConfigStore; NEVER surfaced in status views. */
   credentials?: ConnectorSecretRecord;
 }
@@ -53,8 +89,10 @@ export interface SocialProvisionDeps {
   now?: () => number;
 }
 
-interface InternalAttempt extends SocialProvisionAttemptView {
+interface InternalAttempt extends FeishuProvisionAttemptView {
   actor: string;
+  scopeKey: string;
+  target?: SocialProvisionTargetOptions;
   controller: AbortController;
   qrReady: Promise<void>;
   resolveQrReady: () => void;
@@ -92,16 +130,14 @@ class ProvisionFailure extends Error {
 const DEFAULT_TTL_MS = 5 * 60_000;
 /** Minimum QR session lifetime clamp in seconds for platforms returning small/invalid expires_in. */
 const MIN_QR_TTL_S = 60;
-/** Maximum simultaneous tracked provisioning attempts per relay instance. */
-const MAX_ATTEMPTS = 6;
+/** Maximum simultaneous tracked provisioning attempts per relay instance (supports parallel multi-bot QR scans). */
+const MAX_ATTEMPTS = 12;
 /** Finished attempts retained briefly so in-flight UI poll requests observe terminal state. */
 const ATTEMPT_RETENTION_AFTER_DONE_MS = 60_000;
 /** Default bounded wait in beginReady() for upstream QR URL issuance. */
 const BEGIN_READY_WAIT_MS = 6_000;
 /** Standard HTTP timeout for short JSON registration/poll requests. */
 const HTTP_TIMEOUT_MS = 15_000;
-/** Best-effort Feishu /bot/v3/info profile lookup timeout after QR approval. */
-const FEISHU_BOT_INFO_TIMEOUT_MS = 5_000;
 /** WeChat iLink get_qrcode_status long-poll hold duration. */
 const WECHAT_LONG_POLL_TIMEOUT_MS = 35_000;
 /** WeChat status poll sleep between requests (ms). */
@@ -120,10 +156,6 @@ const FEISHU_SLOW_DOWN_INCREMENT_MS = 2_000;
 /** WeChat iLink protocol application headers. */
 const WECHAT_ILINK_APP_ID = "bot";
 const WECHAT_ILINK_CLIENT_VERSION = String((2 << 16) | (4 << 8) | 6);
-/** QQ AES-256-GCM bind secret parameters: key(32B), raw = iv(12B) + ciphertext + tag(16B). */
-const QQ_AES_KEY_BYTES = 32;
-const QQ_GCM_IV_BYTES = 12;
-const QQ_GCM_TAG_BYTES = 16;
 /** Safe upper bounds for public UI metadata fields. */
 const SAFE_ERROR_TEXT_MAX_CHARS = 160;
 const ACCOUNT_HINT_MAX_CHARS = 48;
@@ -131,32 +163,10 @@ const ACCOUNT_HINT_MAX_CHARS = 48;
 const PROVISION_SOURCE_ID = "herdr-pocket";
 
 const FEISHU_REGISTRATION_PATH = "/oauth/v1/app/registration";
-const FEISHU_OPEN_API_BASE = "https://open.feishu.cn";
-const LARK_OPEN_API_BASE = "https://open.larksuite.com";
 const QQ_CREATE_BIND_TASK_URL = "https://q.qq.com/lite/create_bind_task";
 const QQ_POLL_BIND_RESULT_URL = "https://q.qq.com/lite/poll_bind_result";
 const QQ_CONNECT_PAGE_BASE = "https://q.qq.com/qqbot/openclaw/connect.html";
 const WECHAT_ILINK_DEFAULT_BASE = "https://ilinkai.weixin.qq.com/";
-
-/** Pre-authorized Feishu tenant scopes and event subscriptions embedded in QR addons. */
-export const FEISHU_QR_ADDONS = {
-  scopes: {
-    tenant: [
-      ...new Set([
-        ...FEISHU_REQUIRED_TENANT_SCOPES,
-        "im:message",
-        "im:message.group_msg",
-        "im:chat:readonly",
-      ]),
-    ],
-  },
-  events: {
-    items: {
-      tenant: [...FEISHU_REQUIRED_EVENTS],
-    },
-  },
-  callbacks: { items: [] as string[] },
-} as const;
 
 const INSTRUCTIONS: Record<SocialQrPlatform, string> = {
   wechat: "用手机微信扫一扫，确认授权后自动接入私人助理。",
@@ -170,73 +180,11 @@ export function isSocialQrPlatform(value: unknown): value is SocialQrPlatform {
   return typeof value === "string" && (SOCIAL_QR_PLATFORMS as readonly string[]).includes(value);
 }
 
-/** Encodes Feishu QR pre-authorization addons payload as gzip + base64url (no padding). */
-export function encodeFeishuAddons(addons: unknown = FEISHU_QR_ADDONS): string {
-  const json = Buffer.from(JSON.stringify(addons), "utf8");
-  return gzipSync(json).toString("base64url");
-}
-
-/**
- * Decrypts QQ official QR bind secret (`bot_encrypt_secret`) using AES-256-GCM.
- * Wire layout: base64(`iv(12) + ciphertext + authTag(16)`).
- */
-export function decryptQqBindSecret(encryptedSecretB64: string, aesKeyB64: string): string {
-  const key = Buffer.from(aesKeyB64.trim(), "base64");
-  const raw = Buffer.from(encryptedSecretB64.trim(), "base64");
-  if (key.byteLength !== QQ_AES_KEY_BYTES || raw.byteLength < QQ_GCM_IV_BYTES + QQ_GCM_TAG_BYTES) {
-    throw new Error("invalid qq encrypted secret payload");
+function buildAttemptScopeKey(platform: SocialQrPlatform, target?: SocialProvisionTargetOptions): string {
+  if (!target?.targetKind && !target?.targetBotId && target?.botGeneration === undefined) {
+    return platform;
   }
-  const iv = raw.subarray(0, QQ_GCM_IV_BYTES);
-  const tag = raw.subarray(raw.byteLength - QQ_GCM_TAG_BYTES);
-  const ciphertext = raw.subarray(QQ_GCM_IV_BYTES, raw.byteLength - QQ_GCM_TAG_BYTES);
-  const decipher = createDecipheriv("aes-256-gcm", key, iv);
-  decipher.setAuthTag(tag);
-  const plain = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8").trim();
-  if (!plain) throw new Error("empty qq secret after decryption");
-  return plain;
-}
-
-/** Strict HTTPS host allowlist so upstream redirects or tampered URLs can never become QR targets. */
-export function pinHttpsHost(
-  value: string | undefined,
-  allowedHosts: readonly string[],
-  opts: { allowSubdomains?: boolean } = {},
-): string | undefined {
-  if (!value || typeof value !== "string") return undefined;
-  try {
-    const url = new URL(value.trim());
-    if (url.protocol !== "https:" || url.username || url.password) return undefined;
-    if (url.port !== "" && url.port !== "443") return undefined;
-    const host = url.hostname.toLowerCase().replace(/\.$/, "");
-    const ok = allowedHosts.some((allowed) =>
-      opts.allowSubdomains ? host === allowed || host.endsWith(`.${allowed}`) : host === allowed,
-    );
-    return ok ? url.href : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * Strict HTTPS origin-only allowlist for API base URLs carrying Bearer credentials.
- * Rejects any non-root path, query string, or fragment so tokens can never leak to tampered paths.
- */
-export function pinHttpsOriginOnly(
-  value: string | undefined,
-  allowedHosts: readonly string[],
-  opts: { allowSubdomains?: boolean } = {},
-): string | undefined {
-  const pinned = pinHttpsHost(value, allowedHosts, opts);
-  if (!pinned) return undefined;
-  try {
-    const url = new URL(pinned);
-    if ((url.pathname !== "" && url.pathname !== "/") || url.search !== "" || url.hash !== "") {
-      return undefined;
-    }
-    return url.origin;
-  } catch {
-    return undefined;
-  }
+  return `${platform}:${target.targetKind ?? "main"}:${target.targetBotId ?? ""}:${target.botGeneration ?? 1}`;
 }
 
 function safeProviderCode(value: unknown): string | undefined {
@@ -379,56 +327,6 @@ async function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
-async function fetchFeishuBotProfileBestEffort(
-  fetchImpl: typeof fetch,
-  region: "feishu" | "lark",
-  appId: string,
-  appSecret: string,
-  outerSignal: AbortSignal,
-): Promise<{ appName?: string; openId?: string } | null> {
-  const apiBase = region === "lark" ? LARK_OPEN_API_BASE : FEISHU_OPEN_API_BASE;
-  try {
-    const tokenRes = await fetchImpl(`${apiBase}/open-apis/auth/v3/tenant_access_token/internal`, {
-      method: "POST",
-      headers: { "content-type": "application/json", accept: "application/json" },
-      body: JSON.stringify({ app_id: appId, app_secret: appSecret }),
-      redirect: "error",
-      signal: AbortSignal.any([outerSignal, AbortSignal.timeout(FEISHU_BOT_INFO_TIMEOUT_MS)]),
-    });
-    if (!tokenRes.ok) return null;
-    const tokenJson = (await tokenRes.json().catch(() => null)) as {
-      code?: number;
-      tenant_access_token?: string;
-    } | null;
-    if (!tokenJson || tokenJson.code !== 0 || typeof tokenJson.tenant_access_token !== "string" || !tokenJson.tenant_access_token) {
-      return null;
-    }
-    const infoRes = await fetchImpl(`${apiBase}/open-apis/bot/v3/info`, {
-      method: "GET",
-      headers: {
-        authorization: `Bearer ${tokenJson.tenant_access_token}`,
-        accept: "application/json",
-      },
-      redirect: "error",
-      signal: AbortSignal.any([outerSignal, AbortSignal.timeout(FEISHU_BOT_INFO_TIMEOUT_MS)]),
-    });
-    if (!infoRes.ok) return null;
-    const infoJson = (await infoRes.json().catch(() => null)) as {
-      code?: number;
-      bot?: { app_name?: string; open_id?: string };
-      data?: { bot?: { app_name?: string; open_id?: string } };
-    } | null;
-    if (!infoJson || (infoJson.code !== undefined && infoJson.code !== 0)) return null;
-    const bot = infoJson.bot ?? infoJson.data?.bot;
-    const appName = typeof bot?.app_name === "string" && bot.app_name.trim() ? bot.app_name.trim().slice(0, 64) : undefined;
-    const openId = typeof bot?.open_id === "string" && bot.open_id.trim() ? bot.open_id.trim() : undefined;
-    if (!appName && !openId) return null;
-    return { ...(appName ? { appName } : {}), ...(openId ? { openId } : {}) };
-  } catch {
-    return null;
-  }
-}
-
 /**
  * Pure-HTTPS QR quick-connect provisioner for all 5 Chinese & enterprise IM channels
  * (WeChat, Feishu/Lark, QQ, WeCom, DingTalk).
@@ -449,14 +347,23 @@ export class SocialProvisioner {
     this.now = deps.now ?? Date.now;
   }
 
-  begin(platform: SocialQrPlatform, actor = "user"): SocialProvisionAttemptView {
-    const attempt = this.createAttempt(platform, actor);
+  begin(
+    platform: SocialQrPlatform,
+    actor = "user",
+    target?: SocialProvisionTargetOptions,
+  ): FeishuProvisionAttemptView {
+    const attempt = this.createAttempt(platform, actor, target);
     return this.toView(attempt);
   }
 
   /** Starts QR provisioning and awaits the initial QR code (typically ~150-300ms) so the UI renders immediately. */
-  async beginReady(platform: SocialQrPlatform, actor = "user", waitMs = BEGIN_READY_WAIT_MS): Promise<SocialProvisionAttemptView> {
-    const attempt = this.createAttempt(platform, actor);
+  async beginReady(
+    platform: SocialQrPlatform,
+    actor = "user",
+    waitMs = BEGIN_READY_WAIT_MS,
+    target?: SocialProvisionTargetOptions,
+  ): Promise<FeishuProvisionAttemptView> {
+    const attempt = this.createAttempt(platform, actor, target);
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([attempt.qrReady, new Promise<void>((r) => { timer = setTimeout(r, waitMs); timer.unref?.(); })]);
@@ -466,11 +373,17 @@ export class SocialProvisioner {
     return this.toView(attempt);
   }
 
-  private createAttempt(platform: SocialQrPlatform, actor: string): InternalAttempt {
+  private createAttempt(
+    platform: SocialQrPlatform,
+    actor: string,
+    target?: SocialProvisionTargetOptions,
+  ): InternalAttempt {
     this.evict();
-    // Supersede any existing open non-saving attempt for the same platform so rapid retries cannot race.
+    const scopeKey = buildAttemptScopeKey(platform, target);
+    // Supersede only open non-saving attempts sharing the EXACT same `(platform, targetKind, targetBotId, botGeneration)` scope
+    // so parallel QR scans for Bot A and Bot B never cancel each other.
     for (const prev of this.attempts.values()) {
-      if (prev.platform === platform && this.isOpen(prev) && prev.status !== "saving") {
+      if (prev.scopeKey === scopeKey && this.isOpen(prev) && prev.status !== "saving") {
         prev.status = "cancelled";
         prev.statusText = "已被新的扫码会话替代";
         prev.controller.abort();
@@ -481,16 +394,30 @@ export class SocialProvisioner {
     let resolveQrReady!: () => void;
     const qrReady = new Promise<void>((resolve) => { resolveQrReady = resolve; });
     const attempt: InternalAttempt = {
-      id, platform, status: "starting", instruction: INSTRUCTIONS[platform],
-      statusText: "正在向平台申请二维码…", createdAt, expiresAt: createdAt + this.ttlMs,
-      actor, controller: new AbortController(), qrReady, resolveQrReady,
+      id,
+      platform,
+      scopeKey,
+      ...(target ? { target } : {}),
+      ...(target?.targetKind ? { targetKind: target.targetKind } : {}),
+      ...(target?.targetBotId ? { targetBotId: target.targetBotId } : {}),
+      ...(target?.botGeneration !== undefined ? { botGeneration: target.botGeneration } : {}),
+      ...(target?.scenario ? { scenario: target.scenario } : {}),
+      status: "starting",
+      instruction: INSTRUCTIONS[platform],
+      statusText: "正在向平台申请二维码…",
+      createdAt,
+      expiresAt: createdAt + this.ttlMs,
+      actor,
+      controller: new AbortController(),
+      qrReady,
+      resolveQrReady,
     };
     this.attempts.set(id, attempt);
     void this.run(attempt);
     return attempt;
   }
 
-  poll(id: string): SocialProvisionAttemptView | null {
+  poll(id: string): FeishuProvisionAttemptView | null {
     const attempt = this.attempts.get(id);
     if (!attempt) return null;
     if (this.isOpen(attempt) && attempt.status !== "saving" && this.now() > attempt.expiresAt) {
@@ -501,7 +428,7 @@ export class SocialProvisioner {
     return this.toView(attempt);
   }
 
-  cancel(id: string): SocialProvisionAttemptView | null {
+  cancel(id: string): FeishuProvisionAttemptView | null {
     const attempt = this.attempts.get(id);
     if (!attempt) return null;
     if (attempt.status === "saving" || attempt.status === "connected") return this.toView(attempt);
@@ -511,6 +438,19 @@ export class SocialProvisioner {
     }
     attempt.controller.abort();
     return this.toView(attempt);
+  }
+
+  /** Cancels any open attempts targeted at a specific deleted/revoked project bot. */
+  cancelByTarget(targetKind: FeishuTargetKind, targetBotId?: string): void {
+    for (const attempt of this.attempts.values()) {
+      if (attempt.target?.targetKind === targetKind && (targetBotId === undefined || attempt.target?.targetBotId === targetBotId)) {
+        if (this.isOpen(attempt)) {
+          attempt.status = "cancelled";
+          attempt.statusText = "目标助理已变更或删除，扫码会话已失效";
+          attempt.controller.abort();
+        }
+      }
+    }
   }
 
   close(): void {
@@ -556,11 +496,15 @@ export class SocialProvisioner {
     }
   }
 
-  private toView(a: InternalAttempt): SocialProvisionAttemptView {
+  private toView(a: InternalAttempt): FeishuProvisionAttemptView {
     return {
       id: a.id,
       platform: a.platform,
       status: a.status,
+      ...(a.targetKind ? { targetKind: a.targetKind } : {}),
+      ...(a.targetBotId ? { targetBotId: a.targetBotId } : {}),
+      ...(a.botGeneration !== undefined ? { botGeneration: a.botGeneration } : {}),
+      ...(a.scenario ? { scenario: a.scenario } : {}),
       ...(a.qrUrl && a.status !== "saving" && a.status !== "connected" ? { qrUrl: a.qrUrl } : {}),
       instruction: a.instruction,
       ...(a.statusText ? { statusText: a.statusText } : {}),
@@ -807,7 +751,14 @@ export class SocialProvisioner {
   }
 
   private async runFeishu(attempt: InternalAttempt): Promise<ProvisionedConnectorPayload> {
-    let baseUrl = "https://accounts.feishu.cn";
+    const target = attempt.target;
+    let baseUrl = target?.region === "lark" ? "https://accounts.larksuite.com" : "https://accounts.feishu.cn";
+    const addons = buildFeishuQrAddons({
+      scenario: target?.scenario,
+      includeBotEvents: target?.includeBotEvents,
+    });
+    const prefillName = sanitizeFeishuProvisionName(target?.name);
+    const prefillDesc = sanitizeFeishuProvisionDesc(target?.desc);
     const form = new URLSearchParams({
       action: "begin",
       archetype: "PersonalAgent",
@@ -856,9 +807,9 @@ export class SocialProvisioner {
     qrTarget.searchParams.set("source", PROVISION_SOURCE_ID);
     qrTarget.searchParams.set("tp", "sdk");
     qrTarget.searchParams.set("createOnly", "true");
-    qrTarget.searchParams.set("name", "Herdr Pocket 助理");
-    qrTarget.searchParams.set("desc", "在飞书里直接对话的私人 AI 助理");
-    qrTarget.searchParams.set("addons", encodeFeishuAddons(FEISHU_QR_ADDONS));
+    qrTarget.searchParams.set("name", prefillName);
+    qrTarget.searchParams.set("desc", prefillDesc);
+    qrTarget.searchParams.set("addons", encodeFeishuAddons(addons));
     const safeQrHref = pinHttpsHost(qrTarget.href, ["feishu.cn", "larksuite.com"], { allowSubdomains: true });
     if (!safeQrHref) {
       throw new ProvisionFailure(
@@ -921,9 +872,12 @@ export class SocialProvisioner {
           kind: "feishu",
           label: profile?.appName || (isLark ? "Lark" : "飞书"),
           ...(profile?.appName ? { botName: profile.appName } : {}),
+          ...(profile?.avatarUrl ? { feishuAvatarUrl: profile.avatarUrl } : {}),
           endpoint: `feishu://${region}/${appId}`,
           accountHint: appId.slice(0, ACCOUNT_HINT_MAX_CHARS),
           region,
+          ...(target ? { target } : {}),
+          requestedScopes: [...addons.scopes.tenant],
           note: "飞书扫码创建机器人 · 长连接双向收发",
           credentials: {
             kind: "feishu",
