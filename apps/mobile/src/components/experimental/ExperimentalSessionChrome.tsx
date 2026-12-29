@@ -180,7 +180,7 @@ const ExperimentalSessionSwitcherSheet = memo(function ExperimentalSessionSwitch
                 <Text numberOfLines={1} style={{ fontFamily: active ? fonts.bodyBold : fonts.bodySemi, fontSize: 14.5, color: active ? p.accentText : p.ink }}>
                   {agentTitle(a)}
                 </Text>
-                <Text numberOfLines={1} style={{ fontSize: 12, color: p.muted }}>
+                <Text numberOfLines={1} ellipsizeMode="middle" style={{ fontSize: 12, color: p.muted }}>
                   {[dName, a.where || basename(a.cwd)].filter(Boolean).join(" · ")}
                 </Text>
               </View>
@@ -567,6 +567,7 @@ export function ExperimentalSessionChrome({
             icon="folder-outline"
             title="文件与代码"
             sub={tab === "files" ? "当前正在浏览工作区文件" : "浏览项目目录与查看源码"}
+            right={tab === "files" ? <MaterialCommunityIcons name="check" size={17} color={p.accentText} /> : undefined}
             onPress={() => {
               setDrawerOpen(false);
               onSelectTab("files");
@@ -587,6 +588,7 @@ export function ExperimentalSessionChrome({
             icon="information-outline"
             title="会话信息"
             sub={runtimeTotal > 0 ? `参数、目录、费用与 ${runtimeTotal} 项实例` : "参数、目录、模型与费用"}
+            right={tab === "info" ? <MaterialCommunityIcons name="check" size={17} color={p.accentText} /> : undefined}
             onPress={() => {
               setDrawerOpen(false);
               onSelectTab("info");
@@ -599,6 +601,7 @@ export function ExperimentalSessionChrome({
                 icon="lan"
                 title={`运行实例 (${runtimeTotal})`}
                 sub="查看任务、进程、监听端口与子代理"
+                right={tab === "subs" ? <MaterialCommunityIcons name="check" size={17} color={p.accentText} /> : undefined}
                 onPress={() => {
                   setDrawerOpen(false);
                   onSelectTab("subs");

@@ -6,8 +6,8 @@
  * - `MobileAttachPickerSheet`: Pocket action sheet offering "添加图片" and "添加文件"
  * - `MobilePendingFileChips`: non-image file badges on pending chat bubbles
  */
-import { memo } from "react";
-import { Image, Pressable, ScrollView, View } from "react-native";
+import { memo, useState } from "react";
+import { Image, Modal, Pressable, ScrollView, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { PUT_LIMITS } from "@herdr-pocket/protocol";
@@ -16,16 +16,17 @@ import { formatMobileByteSize } from "../lib/filePreview";
 import type { PendingAttachmentMeta } from "../lib/store";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
-import { PocketActionSheet, type SheetAction } from "./pocket";
+import { resolveMobileFileBadgeMeta } from "./MobileFilePreviewChrome";
+import { PocketActionSheet, PocketButton, type SheetAction } from "./pocket";
 
 type MciIconName = keyof typeof MaterialCommunityIcons.glyphMap;
 
-const IMAGE_THUMB_SIZE = 60;
-const FILE_CHIP_MIN_WIDTH = 136;
-const FILE_CHIP_MAX_WIDTH = 216;
-const FILE_CHIP_HEIGHT = 60;
+const IMAGE_THUMB_SIZE = 64;
+const FILE_CHIP_MIN_WIDTH = 148;
+const FILE_CHIP_MAX_WIDTH = 228;
+const FILE_CHIP_HEIGHT = 64;
 const REMOVE_BADGE_SIZE = 22;
-const QUEUED_THUMB_SIZE = 24;
+const QUEUED_THUMB_SIZE = 26;
 
 const CODE_EXTS = new Set([
   "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "rs", "go", "java", "kt", "swift",
@@ -78,59 +79,183 @@ export const MobileAttachmentPreviewStrip = memo(function MobileAttachmentPrevie
   padRight,
   onRemove,
   onPreviewImage,
+  onInspectFile,
 }: {
   attachments: readonly Attachment[];
   padLeft: number;
   padRight: number;
   onRemove: (id: string) => void;
   onPreviewImage: (attachments: readonly Attachment[], index: number) => void;
+  onInspectFile?: (attachment: Attachment) => void;
 }) {
   const p = usePalette();
+  const [inspectedFile, setInspectedFile] = useState<Attachment | null>(null);
   if (!attachments.length) return null;
 
+  const activeInspected = inspectedFile
+    ? attachments.find((a) => a.id === inspectedFile.id) ?? null
+    : null;
+  const inspectedBadge = activeInspected
+    ? resolveMobileFileBadgeMeta({ name: activeInspected.name || "文件", kind: "file", mime: activeInspected.mime }, p)
+    : null;
+
   return (
-    <View style={{ flexDirection: "row", alignItems: "center", marginTop: space.xs }}>
-      <ScrollView
-        horizontal
-        showsHorizontalScrollIndicator={false}
-        contentContainerStyle={{
-          gap: space.md,
-          paddingLeft: padLeft,
-          paddingRight: space.sm,
-          paddingTop: 8,
-          paddingBottom: 2,
-          alignItems: "center",
-        }}
-        keyboardShouldPersistTaps="always"
-      >
-        {attachments.map((att, i) => {
-          if (isImageAttachment(att) && att.data) {
+    <>
+      <View testID="mobile-attachment-preview-strip" style={{ flexDirection: "row", alignItems: "center", marginTop: space.xs }}>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          contentContainerStyle={{
+            gap: space.md,
+            paddingLeft: padLeft,
+            paddingRight: space.md,
+            paddingTop: 10,
+            paddingBottom: 4,
+            alignItems: "center",
+          }}
+          keyboardShouldPersistTaps="always"
+        >
+          {attachments.map((att, i) => {
+            if (isImageAttachment(att) && att.data) {
+              return (
+                <View key={att.id} style={{ width: IMAGE_THUMB_SIZE, height: IMAGE_THUMB_SIZE }}>
+                  <Pressable
+                    accessibilityRole="button"
+                    accessibilityLabel={`预览要发送的第 ${i + 1} 张图片`}
+                    onPress={() => onPreviewImage(attachments, i)}
+                    style={({ pressed }) => ({
+                      opacity: pressed ? 0.82 : 1,
+                      transform: [{ scale: pressed ? 0.96 : 1 }],
+                    })}
+                  >
+                    <Image
+                      source={{ uri: `data:${att.mime};base64,${att.data}` }}
+                      accessibilityLabel={`要发送的第 ${i + 1} 张图片`}
+                      resizeMode="cover"
+                      style={{
+                        width: IMAGE_THUMB_SIZE,
+                        height: IMAGE_THUMB_SIZE,
+                        borderRadius: radius.md,
+                        backgroundColor: p.surface2,
+                        borderWidth: 1,
+                        borderColor: p.divider,
+                      }}
+                    />
+                  </Pressable>
+                  <Pressable
+                    onPress={() => onRemove(att.id)}
+                    hitSlop={10}
+                    accessibilityRole="button"
+                    accessibilityLabel={`移除第 ${i + 1} 张图片`}
+                    style={({ pressed }) => ({
+                      position: "absolute",
+                      top: -7,
+                      right: -7,
+                      width: REMOVE_BADGE_SIZE,
+                      height: REMOVE_BADGE_SIZE,
+                      borderRadius: REMOVE_BADGE_SIZE / 2,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      backgroundColor: pressed ? p.primaryPressed : p.primary,
+                      borderWidth: 2,
+                      borderColor: p.surface,
+                    })}
+                  >
+                    <MaterialCommunityIcons name="close" size={12} color={p.onPrimary} />
+                  </Pressable>
+                </View>
+              );
+            }
+
+            const iconName = fileAttachmentIcon(att.name, att.mime);
+            const badge = resolveMobileFileBadgeMeta({ name: att.name || "文件", kind: "file", mime: att.mime }, p);
+            const sizeText = formatMobileByteSize(att.bytes) || `${att.bytes} B`;
+            const isLarge = att.bytes > PUT_LIMITS.fileBytes;
             return (
-              <View key={att.id} style={{ width: IMAGE_THUMB_SIZE, height: IMAGE_THUMB_SIZE }}>
+              <View key={att.id} style={{ position: "relative" }}>
                 <Pressable
+                  testID={`mobile-staged-file-${att.id}`}
                   accessibilityRole="button"
-                  accessibilityLabel={`预览要发送的第 ${i + 1} 张图片`}
-                  onPress={() => onPreviewImage(attachments, i)}
-                  style={({ pressed }) => ({ opacity: pressed ? 0.82 : 1 })}
+                  accessibilityLabel={`查看待发送文件 ${att.name || "文件"}`}
+                  onPress={() => {
+                    if (onInspectFile) onInspectFile(att);
+                    else setInspectedFile(att);
+                  }}
+                  style={({ pressed }) => ({
+                    minWidth: FILE_CHIP_MIN_WIDTH,
+                    maxWidth: FILE_CHIP_MAX_WIDTH,
+                    height: FILE_CHIP_HEIGHT,
+                    borderRadius: radius.md,
+                    backgroundColor: pressed ? p.surface3 : p.surface,
+                    borderWidth: 1,
+                    borderColor: p.divider,
+                    paddingHorizontal: 10,
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 9,
+                  })}
                 >
-                  <Image
-                    source={{ uri: `data:${att.mime};base64,${att.data}` }}
-                    accessibilityLabel={`要发送的第 ${i + 1} 张图片`}
+                  <View
                     style={{
-                      width: IMAGE_THUMB_SIZE,
-                      height: IMAGE_THUMB_SIZE,
-                      borderRadius: radius.sm,
-                      backgroundColor: p.surface2,
-                      borderWidth: 1,
-                      borderColor: p.divider,
+                      width: 36,
+                      height: 36,
+                      borderRadius: 10,
+                      backgroundColor: badge.bg,
+                      alignItems: "center",
+                      justifyContent: "center",
+                      flexShrink: 0,
                     }}
-                  />
+                  >
+                    <MaterialCommunityIcons name={iconName} size={20} color={badge.fg} />
+                  </View>
+                  <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                    <Text
+                      numberOfLines={1}
+                      ellipsizeMode="middle"
+                      style={{ color: p.ink, fontFamily: fonts.bodySemi, fontSize: 12.5 }}
+                    >
+                      {att.name || "文件"}
+                    </Text>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                      {badge.extLabel ? (
+                        <View
+                          style={{
+                            paddingHorizontal: 5,
+                            paddingVertical: 1,
+                            borderRadius: 4,
+                            backgroundColor: badge.bg,
+                          }}
+                        >
+                          <Text style={{ color: badge.fg, fontFamily: fonts.monoBold, fontSize: 9.5 }}>
+                            {badge.extLabel}
+                          </Text>
+                        </View>
+                      ) : null}
+                      <Text numberOfLines={1} style={{ color: p.muted, fontFamily: fonts.mono, fontSize: 10.5, flexShrink: 1 }}>
+                        {sizeText}
+                      </Text>
+                      {isLarge ? (
+                        <View
+                          style={{
+                            paddingHorizontal: 5,
+                            paddingVertical: 1,
+                            borderRadius: 4,
+                            backgroundColor: p.accentContainer,
+                          }}
+                        >
+                          <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 9.5 }}>
+                            分片
+                          </Text>
+                        </View>
+                      ) : null}
+                    </View>
+                  </View>
                 </Pressable>
                 <Pressable
                   onPress={() => onRemove(att.id)}
                   hitSlop={10}
                   accessibilityRole="button"
-                  accessibilityLabel={`移除第 ${i + 1} 张图片`}
+                  accessibilityLabel={`移除文件 ${att.name || "附件"}`}
                   style={({ pressed }) => ({
                     position: "absolute",
                     top: -7,
@@ -149,89 +274,129 @@ export const MobileAttachmentPreviewStrip = memo(function MobileAttachmentPrevie
                 </Pressable>
               </View>
             );
-          }
+          })}
+        </ScrollView>
+        <View
+          style={{
+            marginRight: padRight,
+            paddingHorizontal: 8,
+            paddingVertical: 3,
+            borderRadius: radius.pill,
+            backgroundColor: p.surface2,
+            borderWidth: 1,
+            borderColor: p.divider,
+            flexShrink: 0,
+          }}
+        >
+          <Text accessibilityLiveRegion="polite" style={{ color: p.muted, fontFamily: fonts.monoBold, fontSize: 11 }}>
+            {`${attachments.length}/${PUT_LIMITS.files}`}
+          </Text>
+        </View>
+      </View>
 
-          const iconName = fileAttachmentIcon(att.name, att.mime);
-          const sizeText = formatMobileByteSize(att.bytes) || `${att.bytes} B`;
-          const isLarge = att.bytes > PUT_LIMITS.fileBytes;
-          return (
-            <View
-              key={att.id}
+      {activeInspected && inspectedBadge ? (
+        <Modal
+          visible
+          transparent
+          animationType="fade"
+          onRequestClose={() => setInspectedFile(null)}
+        >
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="关闭附件详情"
+            onPress={() => setInspectedFile(null)}
+            style={{
+              flex: 1,
+              backgroundColor: p.scrim,
+              justifyContent: "center",
+              padding: space.xl,
+            }}
+          >
+            <Pressable
+              onPress={() => {}}
+              testID="mobile-staged-file-inspector"
               style={{
-                minWidth: FILE_CHIP_MIN_WIDTH,
-                maxWidth: FILE_CHIP_MAX_WIDTH,
-                height: FILE_CHIP_HEIGHT,
-                borderRadius: radius.sm,
-                backgroundColor: p.surface2,
+                backgroundColor: p.surface,
+                borderRadius: radius.card,
                 borderWidth: 1,
                 borderColor: p.divider,
-                paddingHorizontal: 10,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 8,
+                padding: space.lg,
+                gap: space.md,
               }}
             >
-              <View
-                style={{
-                  width: 34,
-                  height: 34,
-                  borderRadius: radius.xs,
-                  backgroundColor: p.accentContainer,
-                  alignItems: "center",
-                  justifyContent: "center",
-                  flexShrink: 0,
-                }}
-              >
-                <MaterialCommunityIcons name={iconName} size={19} color={p.accentText} />
-              </View>
-              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                <Text
-                  numberOfLines={1}
-                  ellipsizeMode="middle"
-                  style={{ color: p.ink, fontFamily: fonts.bodySemi, fontSize: 12.5 }}
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
+                <View
+                  style={{
+                    width: 44,
+                    height: 44,
+                    borderRadius: 12,
+                    backgroundColor: inspectedBadge.bg,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    flexShrink: 0,
+                  }}
                 >
-                  {att.name || "文件"}
-                </Text>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-                  <Text numberOfLines={1} style={{ color: p.muted, fontFamily: fonts.mono, fontSize: 10.5 }}>
-                    {sizeText}
+                  <MaterialCommunityIcons
+                    name={fileAttachmentIcon(activeInspected.name, activeInspected.mime)}
+                    size={24}
+                    color={inspectedBadge.fg}
+                  />
+                </View>
+                <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                  <Text numberOfLines={2} ellipsizeMode="middle" style={{ color: p.ink, fontFamily: fonts.bodyBold, fontSize: 15 }}>
+                    {activeInspected.name || "文件"}
                   </Text>
-                  {isLarge ? (
-                    <Text style={{ color: p.accentText, fontFamily: fonts.bodySemi, fontSize: 10 }}>
-                      分片
-                    </Text>
-                  ) : null}
+                  <Text style={{ color: p.muted, fontSize: 12 }}>
+                    {`${inspectedBadge.categoryLabel} · ${formatMobileByteSize(activeInspected.bytes) || `${activeInspected.bytes} B`}`}
+                  </Text>
                 </View>
               </View>
-              <Pressable
-                onPress={() => onRemove(att.id)}
-                hitSlop={10}
-                accessibilityRole="button"
-                accessibilityLabel={`移除文件 ${att.name || "附件"}`}
-                style={({ pressed }) => ({
-                  position: "absolute",
-                  top: -7,
-                  right: -7,
-                  width: REMOVE_BADGE_SIZE,
-                  height: REMOVE_BADGE_SIZE,
-                  borderRadius: REMOVE_BADGE_SIZE / 2,
-                  alignItems: "center",
-                  justifyContent: "center",
-                  backgroundColor: pressed ? p.primaryPressed : p.primary,
-                  borderWidth: 2,
-                  borderColor: p.surface,
-                })}
+
+              <View
+                style={{
+                  backgroundColor: p.surface2,
+                  borderRadius: radius.md,
+                  borderWidth: 1,
+                  borderColor: p.divider,
+                  padding: space.md,
+                  gap: 6,
+                }}
               >
-                <MaterialCommunityIcons name="close" size={12} color={p.onPrimary} />
-              </Pressable>
-            </View>
-          );
-        })}
-      </ScrollView>
-      <Text accessibilityLiveRegion="polite" style={{ color: p.muted, fontSize: 12, paddingRight: padRight }}>
-        {`${attachments.length}/${PUT_LIMITS.files}`}
-      </Text>
-    </View>
+                <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8 }}>
+                  <Text style={{ color: p.muted, fontSize: 12 }}>文件类型</Text>
+                  <Text numberOfLines={1} style={{ color: p.ink, fontFamily: fonts.mono, fontSize: 12, flexShrink: 1 }}>
+                    {activeInspected.mime || inspectedBadge.extLabel}
+                  </Text>
+                </View>
+                <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8 }}>
+                  <Text style={{ color: p.muted, fontSize: 12 }}>传输方式</Text>
+                  <Text style={{ color: p.ink, fontFamily: fonts.bodySemi, fontSize: 12 }}>
+                    {activeInspected.bytes > PUT_LIMITS.fileBytes ? "大文件分片并发传输" : "即时单包直传"}
+                  </Text>
+                </View>
+              </View>
+
+              <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: space.sm }}>
+                <PocketButton
+                  size="sm"
+                  variant="danger"
+                  onPress={() => {
+                    const id = activeInspected.id;
+                    setInspectedFile(null);
+                    onRemove(id);
+                  }}
+                >
+                  移除附件
+                </PocketButton>
+                <PocketButton size="sm" variant="soft" onPress={() => setInspectedFile(null)}>
+                  知道了
+                </PocketButton>
+              </View>
+            </Pressable>
+          </Pressable>
+        </Modal>
+      ) : null}
+    </>
   );
 });
 
@@ -360,32 +525,48 @@ export const MobilePendingFileChips = memo(function MobilePendingFileChips({
   const files = attachments.filter((a) => a.kind === "file");
   if (!files.length) return null;
   return (
-    <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 6, maxWidth: "100%" }}>
+    <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 6, maxWidth: "88%" }}>
       {files.map((f) => {
         const sizeLabel = formatMobileByteSize(f.bytes);
+        const badge = resolveMobileFileBadgeMeta({ name: f.name, kind: "file", mime: f.mime }, p);
         return (
           <View
             key={f.id}
             style={{
               flexDirection: "row",
               alignItems: "center",
-              gap: 5,
+              gap: 7,
               maxWidth: "100%",
-              paddingHorizontal: 9,
-              paddingVertical: 5,
-              borderRadius: radius.pill,
-              backgroundColor: p.surface2,
+              paddingLeft: 7,
+              paddingRight: 10,
+              paddingVertical: 6,
+              borderRadius: radius.md,
+              backgroundColor: p.surface,
               borderWidth: 1,
               borderColor: p.divider,
             }}
           >
-            <MaterialCommunityIcons name={fileAttachmentIcon(f.name, f.mime)} size={14} color={p.accentText} />
-            <Text numberOfLines={1} ellipsizeMode="middle" style={{ flexShrink: 1, color: p.ink, fontSize: 12, fontFamily: fonts.bodySemi }}>
-              {f.name}
-            </Text>
-            {sizeLabel ? (
-              <Text style={{ color: p.muted, fontSize: 10.5, fontFamily: fonts.mono }}>{sizeLabel}</Text>
-            ) : null}
+            <View
+              style={{
+                width: 26,
+                height: 26,
+                borderRadius: 7,
+                backgroundColor: badge.bg,
+                alignItems: "center",
+                justifyContent: "center",
+                flexShrink: 0,
+              }}
+            >
+              <MaterialCommunityIcons name={fileAttachmentIcon(f.name, f.mime)} size={15} color={badge.fg} />
+            </View>
+            <View style={{ flexShrink: 1, minWidth: 0, gap: 1 }}>
+              <Text numberOfLines={1} ellipsizeMode="middle" style={{ color: p.ink, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
+                {f.name}
+              </Text>
+              <Text numberOfLines={1} style={{ color: p.muted, fontSize: 10.5, fontFamily: fonts.mono }}>
+                {[badge.extLabel, sizeLabel].filter(Boolean).join(" · ")}
+              </Text>
+            </View>
           </View>
         );
       })}

@@ -148,6 +148,12 @@ import { imageReadKey, thumbnailProse } from "../lib/documentMedia";
 import { ReplyDots, SendMark } from "./outbox";
 import { MobileCommandCard as MobileCommandCardView } from "./MobileCommandCard";
 import { MobilePendingFileChips } from "./MobileComposerAttachments";
+import {
+  MobileSentFileChips,
+  MobileSentImageGrid,
+  MobileSentMediaCards,
+  resolveMobilePhotoGridLayout,
+} from "./MobileChatAttachmentBubbles";
 import { CuteIcon } from "./icons";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 
@@ -493,12 +499,18 @@ function extractImagePathsFromText(text: string): string[] {
 const MobileInlineImageThumb = memo(function MobileInlineImageThumb({
   path,
   size = 76,
+  width,
+  height,
   galleryPaths,
 }: {
   path: string;
   size?: number;
+  width?: number;
+  height?: number;
   galleryPaths?: readonly string[];
 }) {
+  const tileW = width ?? size;
+  const tileH = height ?? size;
   const p = usePalette();
   const subs = useContext(SubCtx);
   const deviceId = subs?.deviceId;
@@ -595,22 +607,37 @@ const MobileInlineImageThumb = memo(function MobileInlineImageThumb({
         subs?.onOpenFile?.(toParsedFileTarget(path), siblingImages ? { siblingImages } : undefined);
       }}
       style={({ pressed }) => ({
-        width: size,
-        height: size,
-        borderRadius: radius.sm,
+        width: tileW,
+        height: tileH,
+        borderRadius: radius.md,
         overflow: "hidden",
         borderWidth: 1,
         borderColor: p.divider,
         backgroundColor: p.surface2,
-        opacity: pressed ? 0.8 : 1,
+        opacity: pressed ? 0.82 : 1,
         alignItems: "center",
         justifyContent: "center",
+        paddingHorizontal: uri ? 0 : 6,
       })}
     >
       {uri ? (
-        <Image source={{ uri }} style={{ width: size, height: size }} resizeMode="cover" />
+        <Image source={{ uri }} style={{ width: tileW, height: tileH }} resizeMode="cover" />
+      ) : transientErr ? (
+        <View style={{ alignItems: "center", justifyContent: "center", gap: 3 }}>
+          <MaterialCommunityIcons name="image-broken-variant" size={20} color={p.muted} />
+          <Text numberOfLines={1} style={{ fontSize: 10.5, color: p.accentText, fontFamily: fonts.bodySemi }}>
+            点按重试
+          </Text>
+        </View>
       ) : (
-        <MaterialCommunityIcons name="image-outline" size={20} color={p.faint} />
+        <View style={{ alignItems: "center", justifyContent: "center", gap: 3 }}>
+          <MaterialCommunityIcons name="image-outline" size={20} color={p.faint} />
+          {tileW >= 96 ? (
+            <Text numberOfLines={1} style={{ fontSize: 10.5, color: p.faint }}>
+              加载中…
+            </Text>
+          ) : null}
+        </View>
       )}
     </Pressable>
   );
@@ -855,8 +882,17 @@ const UserBubble = memo(function UserBubble({
 
   const remoteImagePaths = useMemo(() => {
     if (pictures?.length || !classified.images.length) return [];
-    return classified.images.filter((l) => /^(?:\/|~\/|[A-Za-z]:[\\/])/.test(l.trim())).slice(0, 6);
+    return classified.images.filter((l) => /^(?:\/|~\/|[A-Za-z]:[\\/])/.test(l.trim())).slice(0, 9);
   }, [classified.images, pictures?.length]);
+  const hasRenderedImages = Boolean(pictures?.length || (remoteImagePaths.length > 0 && subs?.deviceId && subs?.agentKey));
+  const renderedFileLines = useMemo(
+    () => (hasRenderedImages ? classified.others : nonVideoLines),
+    [classified.others, hasRenderedImages, nonVideoLines],
+  );
+  const remoteGridLayout = useMemo(
+    () => resolveMobilePhotoGridLayout(remoteImagePaths.length),
+    [remoteImagePaths.length],
+  );
 
   return (
     <View style={{ alignItems: "flex-end", gap: space.xs }}>
@@ -880,103 +916,50 @@ const UserBubble = memo(function UserBubble({
           ) : null}
         </View>
       ) : null}
-      {classified.videos.length > 0 || classified.audios.length > 0 ? (
-        <View style={{ alignItems: "flex-end", gap: space.xs, maxWidth: "100%" }}>
-          {[
-            ...classified.videos.map((v) => ({ kind: "video" as const, ...v })),
-            ...classified.audios.map((a) => ({ kind: "audio" as const, ...a })),
-          ].map((m) => (
-            <Pressable
-              key={`${m.kind}:${m.path}`}
-              accessibilityRole="button"
-              accessibilityLabel={`${m.kind === "video" ? "预览视频" : "播放音频"} ${m.name}`}
-              onPress={() => subs?.onOpenFile?.(toParsedFileTarget(m.path))}
-              style={({ pressed }) => ({
-                flexDirection: "row", alignItems: "center", gap: space.sm, maxWidth: "100%",
-                paddingVertical: space.sm, paddingHorizontal: space.md, borderRadius: radius.card,
-                backgroundColor: pressed ? p.surface3 : p.surface2, borderWidth: 1, borderColor: p.divider,
-              })}
-            >
-              <View style={{ width: 38, height: 38, borderRadius: radius.sm, backgroundColor: p.accentContainer, alignItems: "center", justifyContent: "center" }}>
-                <MaterialCommunityIcons name={m.kind === "video" ? "play-circle-outline" : "music-note-outline"} size={22} color={p.accentText} />
-              </View>
-              <View style={{ flexShrink: 1, minWidth: 0, gap: 2 }}>
-                <Text numberOfLines={1} style={{ color: p.ink, fontFamily: fonts.bodySemi, fontSize: 13.5 }}>{m.name}</Text>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                  <MaterialCommunityIcons name={m.kind === "video" ? "video-outline" : "waveform"} size={12} color={p.accentText} />
-                  <Text style={{ color: p.accentText, fontFamily: fonts.monoBold, fontSize: 11 }}>{m.ext}</Text>
-                  <Text style={{ color: p.muted, fontSize: 11 }}>{m.kind === "video" ? "点按预览视频" : "点按播放音频"}</Text>
-                </View>
-              </View>
-            </Pressable>
+      <MobileSentMediaCards
+        videos={classified.videos}
+        audios={classified.audios}
+        audioIcon="music-note-outline"
+        audioActionLabel="点按播放音频"
+        onOpenPath={subs?.onOpenFile ? (mp) => subs.onOpenFile?.(toParsedFileTarget(mp)) : undefined}
+      />
+      {pictures?.length ? (
+        <MobileSentImageGrid
+          pictures={pictures}
+          onOpenIndex={(i) =>
+            subs?.onOpenLightbox?.(
+              pictures.map((u, idx) => ({ id: `sent-pic-${idx}`, name: `图片 ${idx + 1}`, uri: u })),
+              i,
+            )
+          }
+        />
+      ) : remoteImagePaths.length > 0 && subs?.deviceId && subs?.agentKey ? (
+        <View
+          style={{
+            flexDirection: "row",
+            flexWrap: "wrap",
+            justifyContent: "flex-end",
+            gap: 6,
+            maxWidth: remoteGridLayout.maxGridWidth,
+          }}
+        >
+          {remoteImagePaths.map((imgPath) => (
+            <MobileInlineImageThumb
+              key={imgPath}
+              path={imgPath}
+              width={remoteGridLayout.tileWidth}
+              height={remoteGridLayout.tileHeight}
+              galleryPaths={remoteImagePaths}
+            />
           ))}
         </View>
       ) : null}
-      {pictures?.length ? (
-        <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: space.xs }}>
-          {pictures.map((uri, i) => (
-            <Pressable
-              key={i}
-              accessibilityRole="button"
-              accessibilityLabel={`预览发送的第 ${i + 1} 张图片`}
-              onPress={() =>
-                subs?.onOpenLightbox?.(
-                  pictures.map((u, idx) => ({
-                    id: `sent-pic-${idx}`,
-                    name: `图片 ${idx + 1}`,
-                    uri: u,
-                  })),
-                  i,
-                )
-              }
-              style={({ pressed }) => ({ opacity: pressed ? 0.8 : 1 })}
-            >
-              <Image
-                source={{ uri }}
-                accessibilityLabel={`发送的第 ${i + 1} 张图片`}
-                style={{ width: 68, height: 68, borderRadius: radius.sm, backgroundColor: p.surface2 }}
-              />
-            </Pressable>
-          ))}
-        </View>
-      ) : remoteImagePaths.length > 0 && subs?.deviceId && subs?.agentKey ? (
-        <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: space.xs }}>
-          {remoteImagePaths.map((imgPath) => (
-            <MobileInlineImageThumb key={imgPath} path={imgPath} size={68} galleryPaths={remoteImagePaths} />
-          ))}
-        </View>
-      ) : nonVideoLines.length > 0 ? (
-        <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 6, maxWidth: "100%" }}>
-          {nonVideoLines.slice(0, 6).map((line, idx) => {
-            const name = line.split(/[\\/]/).filter(Boolean).pop() || line;
-            const clickable = Boolean(subs?.onOpenFile && /^(?:\/|~\/|[A-Za-z]:[\\/])/.test(line.trim()));
-            return (
-              <Pressable
-                key={`${idx}-${line.slice(0, 24)}`}
-                disabled={!clickable}
-                onPress={() => clickable && subs?.onOpenFile?.(toParsedFileTarget(line))}
-                style={({ pressed }) => ({
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 4,
-                  maxWidth: "100%",
-                  paddingHorizontal: 9,
-                  paddingVertical: 4,
-                  borderRadius: radius.pill,
-                  backgroundColor: pressed ? p.surface3 : p.surface2,
-                  borderWidth: 1,
-                  borderColor: p.divider,
-                })}
-              >
-                <MaterialCommunityIcons name="paperclip" size={12} color={p.accentText} />
-                <Text numberOfLines={1} style={{ flexShrink: 1, color: p.muted, fontSize: 11.5, fontFamily: fonts.bodySemi }}>
-                  {name}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
-      ) : shown.count > 0 && classified.videos.length === 0 ? (
+      {renderedFileLines.length > 0 ? (
+        <MobileSentFileChips
+          lines={renderedFileLines}
+          onOpenPath={subs?.onOpenFile ? (fp) => subs.onOpenFile?.(toParsedFileTarget(fp)) : undefined}
+        />
+      ) : !hasRenderedImages && shown.count > 0 && classified.videos.length === 0 && classified.audios.length === 0 ? (
         <FoldChip
           label={`附件 ×${shown.count}`}
           icon="paperclip"
@@ -1253,13 +1236,22 @@ const AssistantBlock = memo(function AssistantBlock({
           <Md style={styles} onLinkPress={subs?.onLinkPress}>{md}</Md>
         </View>
       )}
-      {inlineImages.length > 0 ? (
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.xs, paddingLeft: 2 }}>
-          {inlineImages.map((imgPath) => (
-            <MobileInlineImageThumb key={imgPath} path={imgPath} size={84} galleryPaths={inlineImages} />
-          ))}
-        </View>
-      ) : null}
+      {inlineImages.length > 0 ? (() => {
+        const grid = resolveMobilePhotoGridLayout(inlineImages.length);
+        return (
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6, paddingLeft: 2, maxWidth: grid.maxGridWidth }}>
+            {inlineImages.map((imgPath) => (
+              <MobileInlineImageThumb
+                key={imgPath}
+                path={imgPath}
+                width={grid.tileWidth}
+                height={grid.tileHeight}
+                galleryPaths={inlineImages}
+              />
+            ))}
+          </View>
+        );
+      })() : null}
       {!activeStreaming && (ts || modelShort || text.trim().length > 0) ? (
         <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 10, paddingLeft: 2, paddingTop: 1 }}>
           {ts ? <Text style={{ color: p.faint, fontSize: 11, fontFamily: fonts.mono }}>{clock(ts)}</Text> : null}

@@ -410,15 +410,15 @@ export function ExperimentalSessionsHub() {
     if (item.kind === "spaceHeader") {
       const label = item.spaceName ?? "未分空间";
       return (
-        <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: space.md, paddingVertical: 10, gap: 8, backgroundColor: p.surface, borderLeftWidth: StyleSheet.hairlineWidth, borderRightWidth: StyleSheet.hairlineWidth, borderTopWidth: StyleSheet.hairlineWidth, borderBottomWidth: item.folded ? StyleSheet.hairlineWidth : 0, borderColor: p.divider, borderTopLeftRadius: radius.card, borderTopRightRadius: radius.card, borderBottomLeftRadius: item.folded ? radius.card : 0, borderBottomRightRadius: item.folded ? radius.card : 0, marginBottom: item.folded ? space.sm : 0 }}>
-          <Pressable onPress={() => toggleFold(item.foldKey)} style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 8 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", paddingHorizontal: space.md, paddingVertical: 6, minHeight: 46, gap: 8, backgroundColor: p.surface, borderLeftWidth: StyleSheet.hairlineWidth, borderRightWidth: StyleSheet.hairlineWidth, borderTopWidth: StyleSheet.hairlineWidth, borderBottomWidth: item.folded ? StyleSheet.hairlineWidth : 0, borderColor: p.divider, borderTopLeftRadius: radius.card, borderTopRightRadius: radius.card, borderBottomLeftRadius: item.folded ? radius.card : 0, borderBottomRightRadius: item.folded ? radius.card : 0, marginBottom: item.folded ? space.sm : 0 }}>
+          <Pressable onPress={() => toggleFold(item.foldKey)} style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 36, flexDirection: "row", alignItems: "center", gap: 8, opacity: pressed ? 0.72 : 1 })}>
             {item.spaceName ? <SpaceBadge name={item.spaceName} size={20} /> : <MaterialCommunityIcons name="folder-outline" size={17} color={p.muted} />}
-            <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>{label}</Text>
-            <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>{item.count}</Text>
+            <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>{label}</Text>
+            <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.faint, flexShrink: 0 }}>{item.count}</Text>
             <MaterialCommunityIcons name={item.folded ? "chevron-right" : "chevron-down"} size={16} color={p.faint} />
           </Pressable>
           {item.canDelete && item.spaceName ? (
-            <Pressable accessibilityRole="button" accessibilityLabel={`关闭空间 ${item.spaceName}`} onPress={() => requestDeleteSpace(item.hostId, item.spaceName!, item.count)} hitSlop={6} style={{ padding: 4 }}>
+            <Pressable accessibilityRole="button" accessibilityLabel={`关闭空间 ${item.spaceName}`} onPress={() => requestDeleteSpace(item.hostId, item.spaceName!, item.count)} hitSlop={6} style={({ pressed }) => ({ width: 32, height: 32, borderRadius: 16, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.surface3 : "transparent" })}>
               <MaterialCommunityIcons name="trash-can-outline" size={15} color={p.faint} />
             </Pressable>
           ) : null}
@@ -432,7 +432,7 @@ export function ExperimentalSessionsHub() {
         accessibilityRole="button"
         testID={`experimental-extra-needs-you-${item.item.id}`}
         onPress={() => openExtra(item.item, item.targetAgent)}
-        style={({ pressed }) => [styles.row, { backgroundColor: pressed ? p.surface3 : p.surface, borderLeftWidth: StyleSheet.hairlineWidth, borderRightWidth: StyleSheet.hairlineWidth, borderLeftColor: p.accentBorder, borderRightColor: p.accentBorder, borderTopWidth: item.firstInCard ? StyleSheet.hairlineWidth : item.showDivider ? StyleSheet.hairlineWidth : 0, borderTopColor: item.firstInCard ? p.accentBorder : p.divider, borderBottomWidth: item.lastInCard ? StyleSheet.hairlineWidth : 0, borderBottomColor: p.accentBorder, borderTopLeftRadius: item.firstInCard ? radius.card : 0, borderTopRightRadius: item.firstInCard ? radius.card : 0, borderBottomLeftRadius: item.lastInCard ? radius.card : 0, borderBottomRightRadius: item.lastInCard ? radius.card : 0, marginBottom: item.lastInCard ? space.md : 0 }]}
+        style={({ pressed }) => [styles.row, { alignItems: "center", backgroundColor: pressed ? p.surface3 : p.surface, borderLeftWidth: StyleSheet.hairlineWidth, borderRightWidth: StyleSheet.hairlineWidth, borderLeftColor: p.accentBorder, borderRightColor: p.accentBorder, borderTopWidth: item.firstInCard ? StyleSheet.hairlineWidth : item.showDivider ? StyleSheet.hairlineWidth : 0, borderTopColor: item.firstInCard ? p.accentBorder : p.divider, borderBottomWidth: item.lastInCard ? StyleSheet.hairlineWidth : 0, borderBottomColor: p.accentBorder, borderTopLeftRadius: item.firstInCard ? radius.card : 0, borderTopRightRadius: item.firstInCard ? radius.card : 0, borderBottomLeftRadius: item.lastInCard ? radius.card : 0, borderBottomRightRadius: item.lastInCard ? radius.card : 0, marginBottom: item.lastInCard ? space.md : 0 }]}
       >
         {item.targetAgent ? (
           <View style={{ width: 34, height: 34, flexShrink: 0, position: "relative", alignItems: "center", justifyContent: "center" }}>
@@ -440,7 +440,9 @@ export function ExperimentalSessionsHub() {
             <MobileStatusCornerBadge status={resolveMobileAgentStatusKey(item.targetAgent, item.targetOnline)} palette={p} />
           </View>
         ) : (
-          <View style={{ paddingTop: 2 }}><PocketStatusMark status="blocked" palette={p} size={18} /></View>
+          <View style={{ width: 34, height: 34, borderRadius: 10, backgroundColor: p.accentContainer, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+            <PocketStatusMark status="blocked" palette={p} size={18} />
+          </View>
         )}
         <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
@@ -448,12 +450,16 @@ export function ExperimentalSessionsHub() {
             {item.targetAgent ? (
               <PocketStatusMark status={resolveMobileAgentStatusKey(item.targetAgent, item.targetOnline)} palette={p} size={16} />
             ) : null}
-            <Text style={{ fontSize: 11, fontFamily: fonts.bodySemi, color: item.item.urgency === "now" ? p.accentText : p.muted }}>{sourceLabel}</Text>
+            <View style={{ paddingHorizontal: 6, paddingVertical: 1.5, borderRadius: radius.pill, backgroundColor: item.item.urgency === "now" ? p.accentContainer : p.surface2, flexShrink: 0 }}>
+              <Text numberOfLines={1} style={{ fontSize: 10.5, fontFamily: fonts.bodySemi, color: item.item.urgency === "now" ? p.accentText : p.muted }}>{sourceLabel}</Text>
+            </View>
           </View>
           <Text numberOfLines={1} style={{ fontSize: 12.5, color: p.accentText }}>{sessionPreview(item.item.summary || item.item.subtitle) || actionLabel}</Text>
         </View>
-        <Text style={{ fontSize: 12, fontFamily: fonts.bodySemi, color: p.accentText }}>{actionLabel}</Text>
-        <MaterialCommunityIcons name="chevron-right" size={16} color={p.faint} />
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0 }}>
+          <Text numberOfLines={1} style={{ fontSize: 12, fontFamily: fonts.bodySemi, color: p.accentText }}>{actionLabel}</Text>
+          <MaterialCommunityIcons name="chevron-right" size={16} color={p.faint} />
+        </View>
       </Pressable>
     );
   }, [copySessionPath, minuteBucket, openExtra, openSession, openSessionTerminal, p, requestDeleteSpace, toggleFold]);

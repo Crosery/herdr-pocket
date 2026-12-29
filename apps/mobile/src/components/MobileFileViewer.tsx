@@ -2,7 +2,7 @@
  * PC-parity zero-dependency Mobile File Browser (`MobileFileBrowser`) and
  * Full-Screen Syntax-Highlighted File Viewer (`MobileFileViewerModal`).
  */
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
 import { Image, Linking, Modal, Pressable, RefreshControl, ScrollView, TextInput, View } from "react-native";
 import { FlashList, type FlashListRef, type ListRenderItem } from "@shopify/flash-list";
 import { Text } from "react-native-paper";
@@ -77,6 +77,11 @@ import { Md, MdImageContext } from "./md";
 import { DocumentImage, useHtmlImageResolver } from "./DocumentImage";
 import { chooseImageUri, imageReadKey, isDocumentIllustration, resolveDocumentLink } from "../lib/documentMedia";
 import { MobileLightboxModal, type MobileLightboxItem } from "./MobileLightboxModal";
+import {
+  buildMobileViewerMetaSummary,
+  formatMobileFileMtime,
+  resolveMobileFileBadgeMeta,
+} from "../lib/mobileFileBadgeMeta.ts";
 import {
   MobileDataGrid,
   MobileDocViewer,
@@ -284,141 +289,6 @@ function isMarkdownTarget(path: string, lang?: string): boolean {
   return /\.(?:md|markdown|mdx)$/i.test(path);
 }
 
-function fileEntryIcon(entry: FileEntry): { name: PocketIcon; tone: "accent" | "muted" | "sky" | "warn" | "dusk" } {
-  if (entry.kind === "dir") return { name: "folder-outline", tone: "accent" };
-  if (entry.kind === "link") return { name: "link-variant", tone: "muted" };
-  const ext = entry.name.includes(".") ? entry.name.split(".").pop()?.toLowerCase() ?? "" : "";
-  switch (ext) {
-    case "ts":
-    case "tsx":
-    case "mts":
-    case "cts":
-      return { name: "language-typescript", tone: "sky" };
-    case "js":
-    case "jsx":
-    case "mjs":
-    case "cjs":
-      return { name: "language-javascript", tone: "warn" };
-    case "css":
-    case "scss":
-    case "less":
-      return { name: "language-css3", tone: "sky" };
-    case "html":
-    case "htm":
-    case "xml":
-    case "svg":
-      return { name: "language-html5", tone: "warn" };
-    case "json":
-    case "jsonc":
-    case "jsonl":
-    case "ndjson":
-      return { name: "code-json", tone: "warn" };
-    case "csv":
-    case "tsv":
-    case "psv":
-    case "xlsx":
-    case "xls":
-    case "ods":
-      return { name: "file-excel-outline", tone: "sky" };
-    case "docx":
-    case "doc":
-    case "odt":
-    case "rtf":
-      return { name: "file-word-outline", tone: "sky" };
-    case "pptx":
-      return { name: "file-powerpoint-outline", tone: "warn" };
-    case "md":
-    case "markdown":
-    case "mdx":
-      return { name: "language-markdown-outline", tone: "dusk" };
-    case "py":
-      return { name: "language-python", tone: "sky" };
-    case "rs":
-      return { name: "language-rust", tone: "warn" };
-    case "go":
-      return { name: "language-go", tone: "sky" };
-    case "sh":
-    case "bash":
-    case "zsh":
-      return { name: "console", tone: "muted" };
-    case "png":
-    case "jpg":
-    case "jpeg":
-    case "gif":
-    case "webp":
-    case "bmp":
-    case "avif":
-    case "ico":
-    case "heic":
-    case "heif":
-      return { name: "file-image-outline", tone: "dusk" };
-    case "mp4":
-    case "mov":
-    case "webm":
-    case "m4v":
-    case "mkv":
-    case "avi":
-    case "ogv":
-    case "mpg":
-    case "mpeg":
-      return { name: "file-video-outline", tone: "accent" };
-    case "mp3":
-    case "wav":
-    case "m4a":
-    case "aac":
-    case "flac":
-    case "ogg":
-    case "oga":
-    case "opus":
-    case "wma":
-      return { name: "file-music-outline", tone: "accent" };
-    case "pdf":
-      return { name: "file-pdf-box", tone: "warn" };
-    case "yaml":
-    case "yml":
-    case "toml":
-    case "ini":
-      return { name: "cog-outline", tone: "muted" };
-    case "sql":
-      return { name: "database-outline", tone: "sky" };
-    case "diff":
-    case "patch":
-      return { name: "file-compare", tone: "dusk" };
-    default:
-      return { name: "file-document-outline", tone: "muted" };
-  }
-}
-
-function toneColor(p: Palette, tone: "accent" | "muted" | "sky" | "warn" | "dusk"): string {
-  switch (tone) {
-    case "accent":
-      return p.accentText;
-    case "sky":
-      return p.sky;
-    case "warn":
-      return p.warn;
-    case "dusk":
-      return p.dusk;
-    default:
-      return p.muted;
-  }
-}
-
-function gitBadgeColors(code: GitFileStatusCode, p: Palette): { fg: string; bg: string } {
-  switch (code) {
-    case "M":
-    case "R":
-      return { fg: p.warn, bg: p.warnContainer };
-    case "A":
-      return { fg: p.accentText, bg: p.accentContainer };
-    case "D":
-    case "U":
-      return { fg: p.error, bg: p.errorContainer };
-    default:
-      return { fg: p.muted, bg: p.surface3 };
-  }
-}
-
 function buildSyntaxColors(p: Palette): Record<SyntaxTokenKind, string> {
   const syn = (p as PaletteWithSyntax).syntax;
   if (p.dark) {
@@ -426,7 +296,7 @@ function buildSyntaxColors(p: Palette): Record<SyntaxTokenKind, string> {
       plain: p.ink,
       keyword: syn?.keyword ?? "#93C5FD",
       string: syn?.string ?? "#7EE2B8",
-      comment: syn?.comment ?? p.faint,
+      comment: syn?.comment ?? p.muted,
       number: syn?.number ?? "#F8C078",
       boolean: syn?.number ?? "#F8C078",
       type: syn?.type ?? "#A5B4FC",
@@ -445,7 +315,7 @@ function buildSyntaxColors(p: Palette): Record<SyntaxTokenKind, string> {
     plain: p.ink,
     keyword: syn?.keyword ?? "#1D4ED8",
     string: syn?.string ?? "#157347",
-    comment: syn?.comment ?? p.faint,
+    comment: syn?.comment ?? p.muted,
     number: syn?.number ?? "#A65200",
     boolean: syn?.number ?? "#A65200",
     type: syn?.type ?? "#4338CA",
@@ -557,6 +427,7 @@ export function MobileFileBrowser({
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const reqSeqRef = useRef(0);
   const lastJumpSeqRef = useRef(0);
+  const breadcrumbScrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
 
   const loadDirectory = useCallback(
     async (
@@ -821,12 +692,19 @@ export function MobileFileBrowser({
     }
   }, [agent.deviceId, agent.key, deleteEntry, deleting, dirPath, externalDir, loadDirectory, resolveEntryPath, showHidden]);
 
+  const gitBadgeStyle = (code: GitFileStatusCode) =>
+    code === "M" || code === "R" ? { fg: p.warn, bg: p.warnContainer }
+      : code === "A" ? { fg: p.mint, bg: p.mintContainer }
+      : code === "D" || code === "U" ? { fg: p.error, bg: p.errorContainer }
+      : { fg: p.muted, bg: p.surface3 };
+
   const renderEntry: ListRenderItem<FileEntry> = useCallback(
     ({ item }) => {
-      const iconMeta = fileEntryIcon(item);
-      const iconColor = item.private ? p.faint : toneColor(p, iconMeta.tone);
-      const gitBadge = item.gitStatus ? gitBadgeColors(item.gitStatus, p) : null;
-      const metaText = item.kind === "file" ? humanBytes(item.size) : item.kind === "link" ? "外部链接" : "";
+      const badge = resolveMobileFileBadgeMeta({ name: item.name, kind: item.kind, private: item.private }, p);
+      const gitBadge = item.gitStatus ? gitBadgeStyle(item.gitStatus) : null;
+      const sizeText = item.kind === "file" ? humanBytes(item.size) : item.kind === "link" ? "外部链接" : "";
+      const mtimeText = formatMobileFileMtime(item.mtime);
+      const metaParts = [sizeText, mtimeText].filter(Boolean);
       const canActOnRow = !externalDir && !item.private && item.kind !== "link";
 
       return (
@@ -836,90 +714,47 @@ export function MobileFileBrowser({
           onPress={() => handlePressEntry(item)}
           onLongPress={canActOnRow ? () => setActionEntry(item) : undefined}
           style={({ pressed }) => ({
-            flexDirection: "row",
-            alignItems: "center",
-            gap: space.sm,
-            minHeight: 46,
-            paddingHorizontal: space.md,
-            paddingVertical: 8,
-            borderRadius: radius.sm,
-            backgroundColor: pressed ? p.surface3 : p.surface,
-            borderWidth: 1,
-            borderColor: p.divider,
-            marginBottom: 6,
+            flexDirection: "row", alignItems: "center", gap: 10, minHeight: 52,
+            paddingLeft: space.md, paddingRight: canActOnRow ? 6 : space.md, paddingVertical: 8,
+            borderRadius: radius.md, backgroundColor: pressed ? p.surface3 : p.surface,
+            borderWidth: 1, borderColor: p.divider, marginBottom: 6,
             opacity: item.private || item.kind === "link" ? 0.65 : 1,
           })}
         >
-          <View
-            style={{
-              width: 30,
-              height: 30,
-              borderRadius: radius.xs,
-              backgroundColor: item.kind === "dir" ? p.accentContainer : p.surface2,
-              alignItems: "center",
-              justifyContent: "center",
-              flexShrink: 0,
-            }}
-          >
-            <MaterialCommunityIcons name={iconMeta.name} size={17} color={iconColor} />
+          <View style={{ width: 34, height: 34, borderRadius: 10, backgroundColor: badge.bg, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+            <MaterialCommunityIcons name={badge.icon} size={18} color={badge.fg} />
           </View>
-          <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-              <Text
-                numberOfLines={1}
-                style={{
-                  flexShrink: 1,
-                  color: p.ink,
-                  fontFamily: item.kind === "dir" ? fonts.bodyBold : fonts.bodySemi,
-                  fontSize: 13.5,
-                }}
-              >
+              <Text numberOfLines={1} ellipsizeMode="middle" style={{ flexShrink: 1, minWidth: 0, color: p.ink, fontFamily: item.kind === "dir" ? fonts.bodyBold : fonts.bodySemi, fontSize: 13.5 }}>
                 {item.name}
               </Text>
               {item.private ? <MaterialCommunityIcons name="lock-outline" size={12} color={p.faint} /> : null}
               {item.symlink ? <MaterialCommunityIcons name="link-variant" size={12} color={p.faint} /> : null}
             </View>
-            {metaText ? (
+            {metaParts.length > 0 ? (
               <Text numberOfLines={1} style={{ color: p.faint, fontFamily: fonts.mono, fontSize: 11 }}>
-                {metaText}
+                {metaParts.join(" · ")}
               </Text>
             ) : null}
           </View>
           {gitBadge && item.gitStatus ? (
-            <View
-              style={{
-                paddingHorizontal: 6,
-                paddingVertical: 2,
-                borderRadius: radius.xs,
-                backgroundColor: gitBadge.bg,
-              }}
-            >
-              <Text style={{ color: gitBadge.fg, fontFamily: fonts.monoBold, fontSize: 11 }}>
-                {item.gitStatus}
-              </Text>
+            <View style={{ minWidth: 22, paddingHorizontal: 6, paddingVertical: 2, borderRadius: radius.xs, backgroundColor: gitBadge.bg, alignItems: "center" }}>
+              <Text style={{ color: gitBadge.fg, fontFamily: fonts.monoBold, fontSize: 11 }}>{item.gitStatus}</Text>
             </View>
           ) : null}
           {canActOnRow ? (
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={`更多操作 ${item.name}`}
-              hitSlop={6}
+              hitSlop={4}
               onPress={() => setActionEntry(item)}
-              style={({ pressed }) => ({
-                width: 30,
-                height: 30,
-                borderRadius: radius.pill,
-                alignItems: "center",
-                justifyContent: "center",
-                backgroundColor: pressed ? p.surface3 : "transparent",
-              })}
+              style={({ pressed }) => ({ width: 36, height: 40, borderRadius: radius.pill, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.surface3 : "transparent" })}
             >
               <MaterialCommunityIcons name="dots-vertical" size={17} color={p.faint} />
             </Pressable>
           ) : null}
-          {item.kind === "dir" ? (
-            <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint} />
-          ) : null}
+          {item.kind === "dir" ? <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint} /> : null}
         </Pressable>
       );
     },
@@ -927,75 +762,45 @@ export function MobileFileBrowser({
   );
 
   const canGoUp = Boolean(externalDir ? externalParentDir : dirPath);
+  const breadcrumbKey = breadcrumbs.map((b) => b.path).join("/");
+  useEffect(() => {
+    const timer = setTimeout(() => breadcrumbScrollRef.current?.scrollToEnd?.({ animated: true }), 30);
+    return () => clearTimeout(timer);
+  }, [breadcrumbKey]);
 
   return (
     <View style={{ flex: 1, minHeight: 0, paddingLeft: padLeft, paddingRight: padRight, paddingTop: space.xs }}>
-      {/* Breadcrumb bar + Up button */}
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          gap: space.xs,
-          marginBottom: space.xs,
-        }}
-      >
+      <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs, marginBottom: space.xs }}>
         <Pressable
           accessibilityRole="button"
           accessibilityLabel="返回上一级目录"
           disabled={!canGoUp}
           onPress={navigateUp}
-          hitSlop={4}
-          style={({ pressed }) => ({
-            width: 34,
-            height: 34,
-            borderRadius: radius.sm,
-            alignItems: "center",
-            justifyContent: "center",
-            backgroundColor: pressed ? p.surface3 : p.surface2,
-            borderWidth: 1,
-            borderColor: p.divider,
-            opacity: canGoUp ? 1 : 0.4,
-          })}
+          style={({ pressed }) => ({ width: 40, height: 40, borderRadius: radius.sm, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.surface3 : p.surface2, borderWidth: 1, borderColor: p.divider, opacity: canGoUp ? 1 : 0.4 })}
         >
-          <MaterialCommunityIcons name="arrow-up" size={17} color={p.ink} />
+          <MaterialCommunityIcons name="arrow-up" size={18} color={p.ink} />
         </Pressable>
 
         <ScrollView
+          ref={breadcrumbScrollRef}
           horizontal
           showsHorizontalScrollIndicator={false}
-          contentContainerStyle={{ alignItems: "center", gap: 2, paddingHorizontal: 2 }}
-          style={{
-            flex: 1,
-            minHeight: 34,
-            borderRadius: radius.sm,
-            backgroundColor: p.surface2,
-            borderWidth: 1,
-            borderColor: p.divider,
-          }}
+          onContentSizeChange={() => breadcrumbScrollRef.current?.scrollToEnd?.({ animated: false })}
+          contentContainerStyle={{ alignItems: "center", gap: 2, paddingHorizontal: 6 }}
+          style={{ flex: 1, minHeight: 40, borderRadius: radius.sm, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider }}
         >
           {breadcrumbs.map((crumb, idx) => {
             const isLast = idx === breadcrumbs.length - 1;
             return (
               <View key={`${crumb.path}-${idx}`} style={{ flexDirection: "row", alignItems: "center" }}>
-                {idx > 0 ? <Text style={{ color: p.faint, fontSize: 12, paddingHorizontal: 1 }}>/</Text> : null}
+                {idx > 0 ? <MaterialCommunityIcons name="chevron-right" size={14} color={p.faint} /> : null}
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={`打开目录 ${crumb.label}`}
                   onPress={() => navigateTo(crumb.path, crumb.portal)}
-                  style={({ pressed }) => ({
-                    paddingHorizontal: 7,
-                    paddingVertical: 5,
-                    borderRadius: radius.xs,
-                    backgroundColor: pressed ? p.surface3 : "transparent",
-                  })}
+                  style={({ pressed }) => ({ paddingHorizontal: 8, paddingVertical: 6, borderRadius: radius.xs, backgroundColor: isLast ? p.surface : pressed ? p.surface3 : "transparent", borderWidth: isLast ? 1 : 0, borderColor: isLast ? p.divider : "transparent" })}
                 >
-                  <Text
-                    style={{
-                      color: isLast ? p.ink : p.accentText,
-                      fontFamily: isLast ? fonts.bodyBold : fonts.bodySemi,
-                      fontSize: 12.5,
-                    }}
-                  >
+                  <Text numberOfLines={1} style={{ color: isLast ? p.ink : p.accentText, fontFamily: isLast ? fonts.bodyBold : fonts.bodySemi, fontSize: 12.5 }}>
                     {crumb.label}
                   </Text>
                 </Pressable>
@@ -1009,20 +814,10 @@ export function MobileFileBrowser({
             accessibilityRole="button"
             accessibilityLabel="回到工作区根目录"
             onPress={() => navigateTo("", false)}
-            style={({ pressed }) => ({
-              height: 34,
-              paddingHorizontal: 9,
-              borderRadius: radius.sm,
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 4,
-              backgroundColor: pressed ? p.surface3 : p.accentContainer,
-              borderWidth: 1,
-              borderColor: p.divider,
-            })}
+            style={({ pressed }) => ({ height: 40, paddingHorizontal: 10, borderRadius: radius.sm, flexDirection: "row", alignItems: "center", gap: 4, backgroundColor: pressed ? p.surface3 : p.accentContainer, borderWidth: 1, borderColor: p.divider })}
           >
-            <MaterialCommunityIcons name="home-outline" size={14} color={p.accentText} />
-            <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 11.5 }}>工作区</Text>
+            <MaterialCommunityIcons name="home-outline" size={15} color={p.accentText} />
+            <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 12 }}>工作区</Text>
           </Pressable>
         ) : null}
       </View>
@@ -1035,7 +830,7 @@ export function MobileFileBrowser({
             flexDirection: "row",
             alignItems: "center",
             gap: 6,
-            height: 36,
+            height: 40,
             paddingHorizontal: space.sm,
             borderRadius: radius.sm,
             backgroundColor: p.surface2,
@@ -1078,12 +873,12 @@ export function MobileFileBrowser({
           accessibilityLabel={showHidden ? "隐藏点文件" : "显示隐藏文件"}
           onPress={() => setShowHidden((v) => !v)}
           style={({ pressed }) => ({
-            height: 36,
-            paddingHorizontal: 10,
+            height: 40,
+            paddingHorizontal: 11,
             borderRadius: radius.sm,
             flexDirection: "row",
             alignItems: "center",
-            gap: 4,
+            gap: 5,
             backgroundColor: showHidden ? p.accentContainer : pressed ? p.surface3 : p.surface2,
             borderWidth: 1,
             borderColor: showHidden ? p.accentText : p.divider,
@@ -1108,9 +903,16 @@ export function MobileFileBrowser({
 
       {/* Main directory listing */}
       {loading && entries.length === 0 ? (
-        <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: space.sm }}>
-          <PocketSpinner size={24} />
-          <Text style={{ color: p.faint, fontSize: 12.5 }}>正在读取目录…</Text>
+        <View testID="mobile-file-browser-skeleton" style={{ flex: 1, paddingTop: 2, gap: 6 }}>
+          {(["58%", "72%", "46%", "66%", "52%"] as const).map((w, idx) => (
+            <View key={idx} style={{ flexDirection: "row", alignItems: "center", gap: 10, minHeight: 52, paddingHorizontal: space.md, paddingVertical: 8, borderRadius: radius.md, backgroundColor: p.surface, borderWidth: 1, borderColor: p.divider }}>
+              <View style={{ width: 34, height: 34, borderRadius: 10, backgroundColor: p.surface2 }} />
+              <View style={{ flex: 1, gap: 6 }}>
+                <View style={{ width: w, height: 12, borderRadius: 6, backgroundColor: p.surface2 }} />
+                <View style={{ width: "32%", height: 9, borderRadius: 5, backgroundColor: p.surface3 }} />
+              </View>
+            </View>
+          ))}
         </View>
       ) : error && entries.length === 0 ? (
         <View style={{ flex: 1, justifyContent: "center" }}>
@@ -1337,11 +1139,13 @@ const CodeLineRow = memo(function CodeLineRow({
       <View
         style={{
           width: gutterWidth,
-          paddingRight: 8,
+          paddingRight: 9,
           paddingLeft: isRangeHit || isActiveSearch ? 5 : 8,
           borderRightWidth: 1,
           borderRightColor: p.divider,
+          backgroundColor: isRangeHit || isActiveSearch ? "transparent" : p.surface2,
           alignItems: "flex-end",
+          alignSelf: "stretch",
           flexShrink: 0,
         }}
       >
@@ -1350,20 +1154,20 @@ const CodeLineRow = memo(function CodeLineRow({
             fontFamily: fonts.mono,
             fontSize: Math.max(10.5, fontSize - 1),
             lineHeight,
-            color: isRangeHit ? p.accentText : p.faint,
+            color: isRangeHit ? p.accentText : isActiveSearch ? p.warn : p.faint,
           }}
         >
           {item.lineNumber}
         </Text>
       </View>
       {softWrap ? (
-        <View style={{ flex: 1, minWidth: 0, paddingLeft: 10 }}>{lineContent}</View>
+        <View style={{ flex: 1, minWidth: 0, paddingLeft: 12, paddingVertical: 1 }}>{lineContent}</View>
       ) : (
         <ScrollView
           horizontal
           nestedScrollEnabled
           showsHorizontalScrollIndicator={false}
-          contentContainerStyle={{ paddingLeft: 10, paddingRight: space.md }}
+          contentContainerStyle={{ paddingLeft: 12, paddingRight: space.lg, paddingVertical: 1 }}
           style={{ flex: 1 }}
         >
           {lineContent}
@@ -2390,194 +2194,104 @@ export function MobileFileViewerModal({
         }}
       >
         {/* Header */}
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: space.sm,
-            paddingLeft: padLeft,
-            paddingRight: padRight,
-            paddingVertical: space.sm,
-            borderBottomWidth: 1,
-            borderBottomColor: p.divider,
-            backgroundColor: p.surface,
-          }}
-        >
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="关闭文件查看器"
-            onPress={handleRequestDismiss}
-            hitSlop={6}
-            style={({ pressed }) => ({
-              width: 36,
-              height: 36,
-              borderRadius: radius.pill,
-              alignItems: "center",
-              justifyContent: "center",
-              backgroundColor: pressed ? p.surface3 : p.surface2,
-            })}
-          >
-            <MaterialCommunityIcons name="close" size={20} color={p.ink} />
-          </Pressable>
+        {(() => {
+          const headerBadge = resolveMobileFileBadgeMeta(
+            { name: activeTarget?.displayName || activeTarget?.path || "file", kind: "file", mime: slice?.mime ?? mediaMeta?.mime },
+            p,
+          );
+          const headerMeta = buildMobileViewerMetaSummary({
+            ext: fileExt, lang, isImage, imgNatural,
+            linesCount: editing ? draft.split(/\r?\n/).length : lines.length,
+            isBinary: Boolean(slice?.binary || isMedia),
+            isPdf, pdfPageCount,
+            sizeBytes: editing ? utf8ByteCount(draft) : (slice?.size ?? mediaMeta?.size),
+            routeBadge: formatMobilePreviewRouteBadge(previewRoute),
+          });
+          return (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: padLeft, paddingRight: padRight, paddingVertical: 8, borderBottomWidth: 1, borderBottomColor: p.divider, backgroundColor: p.surface }}>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="关闭文件查看器"
+                onPress={handleRequestDismiss}
+                style={({ pressed }) => ({ width: 40, height: 40, borderRadius: radius.pill, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.surface3 : p.surface2, borderWidth: 1, borderColor: p.divider, flexShrink: 0 })}
+              >
+                <MaterialCommunityIcons name="close" size={20} color={p.ink} />
+              </Pressable>
 
-          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-              {isImage && resolvedImageUri ? (
-                <Image
-                  source={{ uri: resolvedImageUri }}
-                  accessibilityLabel={activeTarget?.displayName || "图片缩略图"}
-                  resizeMode="cover"
-                  style={{
-                    width: 22,
-                    height: 22,
-                    borderRadius: 5,
-                    backgroundColor: p.surface2,
-                    borderWidth: 1,
-                    borderColor: p.divider,
-                  }}
-                />
-              ) : null}
-              <Text numberOfLines={1} style={{ flexShrink: 1, color: p.ink, fontFamily: fonts.bodyBold, fontSize: 15 }}>
-                {activeTarget?.displayName || "文件预览"}
-              </Text>
-              {editing && dirty ? (
-                <View
-                  style={{
-                    paddingHorizontal: 6,
-                    paddingVertical: 1,
-                    borderRadius: radius.xs,
-                    backgroundColor: p.warnContainer,
-                  }}
-                >
-                  <Text style={{ color: p.warn, fontFamily: fonts.bodyBold, fontSize: 11 }}>
-                    未保存
+              <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  {isImage && resolvedImageUri ? (
+                    <Image source={{ uri: resolvedImageUri }} accessibilityLabel={activeTarget?.displayName || "图片缩略图"} resizeMode="cover" style={{ width: 22, height: 22, borderRadius: 6, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider, flexShrink: 0 }} />
+                  ) : (
+                    <View style={{ width: 22, height: 22, borderRadius: 6, backgroundColor: headerBadge.bg, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+                      <MaterialCommunityIcons name={headerBadge.icon} size={13} color={headerBadge.fg} />
+                    </View>
+                  )}
+                  <Text numberOfLines={1} ellipsizeMode="middle" style={{ flexShrink: 1, minWidth: 0, color: p.ink, fontFamily: fonts.bodyBold, fontSize: 15 }}>
+                    {activeTarget?.displayName || "文件预览"}
                   </Text>
+                  {editing && dirty ? (
+                    <View style={{ paddingHorizontal: 6, paddingVertical: 1, borderRadius: radius.xs, backgroundColor: p.warnContainer, flexShrink: 0 }}>
+                      <Text style={{ color: p.warn, fontFamily: fonts.bodyBold, fontSize: 10.5 }}>未保存</Text>
+                    </View>
+                  ) : null}
+                  {lineRangeTag && !editing ? (
+                    <View style={{ paddingHorizontal: 6, paddingVertical: 1, borderRadius: radius.xs, backgroundColor: p.accentContainer, flexShrink: 0 }}>
+                      <Text style={{ color: p.accentText, fontFamily: fonts.monoBold, fontSize: 10.5 }}>{lineRangeTag}</Text>
+                    </View>
+                  ) : null}
                 </View>
-              ) : null}
-              {lineRangeTag && !editing ? (
-                <View
-                  style={{
-                    paddingHorizontal: 6,
-                    paddingVertical: 1,
-                    borderRadius: radius.xs,
-                    backgroundColor: p.accentContainer,
-                  }}
+                <Text numberOfLines={1} ellipsizeMode="middle" style={{ color: p.muted, fontFamily: fonts.mono, fontSize: 11 }}>
+                  {headerMeta || activeTarget?.path || ""}
+                </Text>
+              </View>
+
+              {editing ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={saving ? "保存中" : "保存修改"}
+                  disabled={saving || !dirty}
+                  onPress={() => void handleSaveEdit(false)}
+                  style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 4, minHeight: 40, paddingHorizontal: 12, borderRadius: radius.pill, backgroundColor: dirty ? p.primary : p.surface2, opacity: saving || !dirty ? 0.55 : pressed ? 0.85 : 1, flexShrink: 0 })}
                 >
-                  <Text style={{ color: p.accentText, fontFamily: fonts.monoBold, fontSize: 11 }}>
-                    {lineRangeTag}
-                  </Text>
-                </View>
+                  <MaterialCommunityIcons name="content-save-outline" size={15} color={dirty ? p.onPrimary : p.muted} />
+                  <Text style={{ color: dirty ? p.onPrimary : p.muted, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>{saving ? "保存中…" : "保存"}</Text>
+                </Pressable>
+              ) : canEdit ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="编辑文件"
+                  onPress={handleStartEdit}
+                  style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 4, minHeight: 40, paddingHorizontal: 12, borderRadius: radius.pill, backgroundColor: pressed ? p.primaryPressed : p.primary, flexShrink: 0 })}
+                >
+                  <MaterialCommunityIcons name="pencil-outline" size={14} color={p.onPrimary} />
+                  <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>编辑</Text>
+                </Pressable>
+              ) : readOnlyReason ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`只读：${readOnlyReason}`}
+                  onPress={() => setToastMsg(`只读：${readOnlyReason}`)}
+                  style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 4, minHeight: 34, paddingHorizontal: 10, borderRadius: radius.pill, backgroundColor: pressed ? p.surface3 : p.surface2, borderWidth: 1, borderColor: p.divider, flexShrink: 0 })}
+                >
+                  <MaterialCommunityIcons name="lock-outline" size={13} color={p.muted} />
+                  <Text style={{ color: p.muted, fontFamily: fonts.bodyBold, fontSize: 11.5 }}>只读</Text>
+                </Pressable>
+              ) : null}
+
+              {!editing && !isImage && !isMedia && !slice?.binary ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={searchOpen ? "关闭文内搜索" : "文内搜索"}
+                  onPress={() => { if (showingRichNonCodeBody) { setPreviewMode("source"); setJsonAsTable(false); } setSearchOpen((v) => !v); }}
+                  style={({ pressed }) => ({ width: 40, height: 40, borderRadius: radius.pill, alignItems: "center", justifyContent: "center", backgroundColor: searchOpen ? p.accentContainer : pressed ? p.surface3 : p.surface2, borderWidth: 1, borderColor: searchOpen ? p.accentText : p.divider, flexShrink: 0 })}
+                >
+                  <MaterialCommunityIcons name="magnify" size={19} color={searchOpen ? p.accentText : p.ink} />
+                </Pressable>
               ) : null}
             </View>
-            <Text numberOfLines={1} style={{ color: p.muted, fontFamily: fonts.mono, fontSize: 11.5 }}>
-              {activeTarget?.path ?? ""}
-            </Text>
-          </View>
-
-          {editing ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={saving ? "保存中" : "保存修改"}
-              disabled={saving || !dirty}
-              onPress={() => void handleSaveEdit(false)}
-              hitSlop={4}
-              style={({ pressed }) => ({
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 4,
-                height: 32,
-                paddingHorizontal: 11,
-                borderRadius: radius.pill,
-                backgroundColor: dirty ? p.primary : p.surface2,
-                opacity: saving || !dirty ? 0.55 : pressed ? 0.85 : 1,
-              })}
-            >
-              <MaterialCommunityIcons
-                name="content-save-outline"
-                size={15}
-                color={dirty ? p.onPrimary : p.muted}
-              />
-              <Text
-                style={{
-                  color: dirty ? p.onPrimary : p.muted,
-                  fontFamily: fonts.bodyBold,
-                  fontSize: 12.5,
-                }}
-              >
-                {saving ? "保存中…" : "保存"}
-              </Text>
-            </Pressable>
-          ) : canEdit ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="编辑文件"
-              onPress={handleStartEdit}
-              hitSlop={4}
-              style={({ pressed }) => ({
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 4,
-                height: 32,
-                paddingHorizontal: 11,
-                borderRadius: radius.pill,
-                backgroundColor: pressed ? p.accentContainer : p.primary,
-              })}
-            >
-              <MaterialCommunityIcons name="pencil-outline" size={14} color={p.onPrimary} />
-              <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>
-                编辑
-              </Text>
-            </Pressable>
-          ) : readOnlyReason ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`只读：${readOnlyReason}`}
-              onPress={() => setToastMsg(`只读：${readOnlyReason}`)}
-              hitSlop={4}
-              style={({ pressed }) => ({
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 4,
-                height: 28,
-                paddingHorizontal: 9,
-                borderRadius: radius.pill,
-                backgroundColor: pressed ? p.surface3 : p.surface2,
-                borderWidth: 1,
-                borderColor: p.divider,
-              })}
-            >
-              <MaterialCommunityIcons name="lock-outline" size={13} color={p.muted} />
-              <Text style={{ color: p.muted, fontFamily: fonts.bodyBold, fontSize: 11.5 }}>
-                只读
-              </Text>
-            </Pressable>
-          ) : null}
-
-          {!editing && !isImage && !isMedia && !slice?.binary ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={searchOpen ? "关闭文内搜索" : "文内搜索"}
-              onPress={() => {
-                if (showingRichNonCodeBody) {
-                  setPreviewMode("source");
-                  setJsonAsTable(false);
-                }
-                setSearchOpen((v) => !v);
-              }}
-              hitSlop={4}
-              style={({ pressed }) => ({
-                width: 36,
-                height: 36,
-                borderRadius: radius.pill,
-                alignItems: "center",
-                justifyContent: "center",
-                backgroundColor: searchOpen ? p.accentContainer : pressed ? p.surface3 : p.surface2,
-              })}
-            >
-              <MaterialCommunityIcons name="magnify" size={18} color={searchOpen ? p.accentText : p.ink} />
-            </Pressable>
-          ) : null}
-        </View>
+          );
+        })()}
 
         {/* Toolbar strip */}
         <ScrollView
@@ -2927,38 +2641,45 @@ export function MobileFileViewerModal({
 
         {/* Partial / ceiling notice */}
         {loadNotice ? (
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 6,
-              paddingHorizontal: padLeft,
-              paddingVertical: 6,
-              backgroundColor: p.warnContainer,
-              borderBottomWidth: 1,
-              borderBottomColor: p.divider,
-            }}
-          >
-            <MaterialCommunityIcons name="information-outline" size={15} color={p.warn} />
-            <Text style={{ flex: 1, color: p.warn, fontSize: 12 }}>{loadNotice}</Text>
+          <View style={{ paddingLeft: padLeft, paddingRight: padRight, paddingVertical: 8, backgroundColor: p.warnContainer, borderBottomWidth: 1, borderBottomColor: p.divider, gap: 6 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <MaterialCommunityIcons name="alert-circle-outline" size={16} color={p.warn} />
+              <Text style={{ flex: 1, minWidth: 0, color: p.warn, fontFamily: fonts.bodySemi, fontSize: 12, lineHeight: 17 }}>{loadNotice}</Text>
+              <Pressable accessibilityRole="button" accessibilityLabel="重新加载全文" onPress={() => setRetryRev((v) => v + 1)} style={({ pressed }) => ({ paddingHorizontal: 10, paddingVertical: 5, borderRadius: radius.pill, backgroundColor: pressed ? p.surface3 : p.surface, borderWidth: 1, borderColor: p.warn, flexShrink: 0 })}>
+                <Text style={{ color: p.warn, fontFamily: fonts.bodyBold, fontSize: 11.5 }}>重试加载</Text>
+              </Pressable>
+            </View>
           </View>
         ) : null}
 
         {/* Body */}
         <View style={{ flex: 1, minHeight: 0 }}>
-          {loading || (slice && loadedKey !== readKey) ? (
-            <View style={{ flex: 1, alignItems: "center", justifyContent: "center", gap: space.sm }}>
-              <PocketSpinner size={26} />
-              <Text style={{ color: p.muted, fontSize: 13 }}>
-                {progress && progress.totalBytes > 0
-                  ? `正在加载 ${humanBytes(progress.loadedBytes)} / ${humanBytes(progress.totalBytes)}…`
-                  : "正在读取文件…"}
-              </Text>
-              {formatMobilePreviewRouteBadge(previewRoute) ? (
-                <Text style={{ color: p.muted, fontSize: 11 }}>{formatMobilePreviewRouteBadge(previewRoute)}</Text>
-              ) : null}
-            </View>
-          ) : error ? (
+          {loading || (slice && loadedKey !== readKey) ? (() => {
+            const hasTotals = Boolean(progress && progress.totalBytes > 0);
+            const pct = hasTotals && progress ? Math.min(100, Math.max(4, Math.round((progress.loadedBytes / progress.totalBytes) * 100))) : 16;
+            const routeLabel = formatMobilePreviewRouteBadge(previewRoute);
+            return (
+              <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: space.xl }}>
+                <View style={{ width: "100%", maxWidth: 300, padding: space.lg, borderRadius: radius.card, backgroundColor: p.surface, borderWidth: 1, borderColor: p.divider, alignItems: "center", gap: space.sm }}>
+                  <PocketSpinner size={26} />
+                  <Text style={{ color: p.ink, fontFamily: fonts.bodyBold, fontSize: 13.5, textAlign: "center" }}>
+                    {hasTotals && progress ? `正在加载全文 ${humanBytes(progress.loadedBytes)} / ${humanBytes(progress.totalBytes)}` : "正在读取文件…"}
+                  </Text>
+                  <View style={{ width: "100%", height: 6, borderRadius: radius.pill, backgroundColor: p.surface3, overflow: "hidden" }}>
+                    <View style={{ width: `${pct}%`, height: "100%", borderRadius: radius.pill, backgroundColor: p.primary }} />
+                  </View>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                    {hasTotals ? <Text style={{ color: p.muted, fontFamily: fonts.monoBold, fontSize: 11 }}>{`${pct}%`}</Text> : null}
+                    {routeLabel ? (
+                      <View style={{ paddingHorizontal: 8, paddingVertical: 2, borderRadius: radius.pill, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider }}>
+                        <Text style={{ color: p.muted, fontFamily: fonts.bodySemi, fontSize: 10.5 }}>{routeLabel}</Text>
+                      </View>
+                    ) : null}
+                  </View>
+                </View>
+              </View>
+            );
+          })() : error ? (
             <View style={{ flex: 1, justifyContent: "center" }}>
               <EmptyState
                 mood="waiting"
@@ -3107,6 +2828,7 @@ export function MobileFileViewerModal({
               key={readKey}
               uri={resolvedImageUri}
               alt={activeTarget?.displayName || "图片预览"}
+              darkBackdrop
               checker={imgChecker}
               scale={imgScale}
               rotationDeg={imgRotation}
@@ -3115,6 +2837,8 @@ export function MobileFileViewerModal({
               onStageSize={setImgStage}
               onSwipePrev={siblingGallery.length > 1 ? () => navigateSiblingImage(-1) : undefined}
               onSwipeNext={siblingGallery.length > 1 ? () => navigateSiblingImage(1) : undefined}
+              onRetry={() => setRetryRev((v) => v + 1)}
+              onOpenExternal={() => void handleOpenExternalBinary()}
             />
           ) : isPdf && slice ? (
             <MobilePdfPreviewCard
@@ -3131,6 +2855,7 @@ export function MobileFileViewerModal({
               onOpenCached={() => void handleOpenExternalBinary()}
               onDownloadAndOpen={() => void handleOpenExternalBinary()}
               onOpenFolder={onOpenFolder && activeTarget ? handleOpenParentFolder : undefined}
+              onRetry={() => { setBinaryCacheError(null); void handleOpenExternalBinary(); }}
             />
           ) : previewKind === "table" && (slice?.binary || previewMode === "preview") && parsedTable ? (
             <MobileDataGrid data={parsedTable} onCopyNotice={(msg) => setToastMsg(msg)} />
@@ -3173,6 +2898,11 @@ export function MobileFileViewerModal({
                 }
                 action={
                   <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: space.sm }}>
+                    {binaryParseErr ? (
+                      <PocketButton variant="soft" size="sm" icon="refresh" onPress={() => setRetryRev((v) => v + 1)}>
+                        重新解析
+                      </PocketButton>
+                    ) : null}
                     <PocketButton
                       variant="primary"
                       size="sm"
@@ -3423,21 +3153,7 @@ function MarkdownDocument({ agent, directory, fullText, style, padLeft, padRight
   );
 }
 
-function ToolbarChip({
-  icon,
-  label,
-  active,
-  danger,
-  disabled,
-  onPress,
-}: {
-  icon: PocketIcon;
-  label: string;
-  active?: boolean;
-  danger?: boolean;
-  disabled?: boolean;
-  onPress: () => void;
-}) {
+function ToolbarChip({ icon, label, active, danger, disabled, onPress }: { icon: PocketIcon; label: string; active?: boolean; danger?: boolean; disabled?: boolean; onPress: () => void }) {
   const p = usePalette();
   const fg = danger ? p.error : active ? p.accentText : p.ink;
   const bg = danger ? p.errorContainer : active ? p.accentContainer : p.surface;
@@ -3448,30 +3164,12 @@ function ToolbarChip({
       accessibilityLabel={label}
       accessibilityState={{ disabled: !!disabled, selected: active }}
       disabled={disabled}
+      hitSlop={{ top: 4, bottom: 4, left: 2, right: 2 }}
       onPress={onPress}
-      style={({ pressed }) => ({
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 4,
-        height: 30,
-        paddingHorizontal: 10,
-        borderRadius: radius.pill,
-        backgroundColor: pressed && !disabled ? p.surface3 : bg,
-        borderWidth: 1,
-        borderColor,
-        opacity: disabled ? 0.45 : 1,
-      })}
+      style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 5, minHeight: 34, paddingHorizontal: 11, borderRadius: radius.pill, backgroundColor: pressed && !disabled ? p.surface3 : bg, borderWidth: 1, borderColor, opacity: disabled ? 0.45 : 1 })}
     >
-      <MaterialCommunityIcons name={icon} size={14} color={fg} />
-      <Text
-        style={{
-          color: fg,
-          fontFamily: active || danger ? fonts.bodyBold : fonts.bodySemi,
-          fontSize: 12,
-        }}
-      >
-        {label}
-      </Text>
+      <MaterialCommunityIcons name={icon} size={15} color={fg} />
+      <Text style={{ color: fg, fontFamily: active || danger ? fonts.bodyBold : fonts.bodySemi, fontSize: 12 }}>{label}</Text>
     </Pressable>
   );
 }

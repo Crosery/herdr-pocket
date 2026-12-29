@@ -82,18 +82,18 @@ function Capability({ title, onPress, hint, children }: {
   title: string; onPress?: () => void; hint?: string; children: ReactNode;
 }) {
   const p = usePalette();
-  const label = <Text style={{ color: p.ink, fontFamily: fonts.bodySemi, flexShrink: 1 }}>{title}</Text>;
-  const line = { flexDirection: "row", minHeight: 44, alignItems: "center", gap: space.xs } as const;
+  const label = <Text numberOfLines={1} style={{ color: p.ink, fontFamily: fonts.bodySemi, flexShrink: 1, minWidth: 0 }}>{title}</Text>;
+  const line = { flexDirection: "row", minHeight: 46, alignItems: "center", gap: space.xs } as const;
   return (
     <View style={line}>
       {onPress ? (
         <Pressable accessibilityRole="button" accessibilityLabel={title} accessibilityHint={hint} onPress={onPress}
-          style={({ pressed }) => [line, { flex: 1, opacity: pressed ? .72 : 1 }]}>
+          style={({ pressed }) => [line, { flex: 1, minWidth: 0, opacity: pressed ? .72 : 1 }]}>
           {label}
           <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint} />
         </Pressable>
-      ) : <View style={{ flex: 1 }}>{label}</View>}
-      {children}
+      ) : <View style={{ flex: 1, minWidth: 0 }}>{label}</View>}
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>{children}</View>
     </View>
   );
 }
