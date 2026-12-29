@@ -16,12 +16,13 @@ export class ActionChainProbeCoordinator {
 
   async run(
     host: { id: string; name: string }, params: ActionChainProbeParams,
-    probe: Probe, now: () => number = Date.now,
+    probe: Probe, now: () => number = Date.now, opts?: { allowCachedSuccess?: boolean },
   ): Promise<ActionChainProbeResult> {
+    const allowCachedSuccess = opts?.allowCachedSuccess !== false;
     const timeoutMs = actionChainProbeTimeoutMs(params.timeoutMs);
     const key = createHash("sha256")
       .update(JSON.stringify([host.id, params.backend, params.apiKey, timeoutMs])).digest("hex");
-    if (this.last?.key === key && this.last.expires > now()) return { ...this.last.result };
+    if (allowCachedSuccess && this.last?.key === key && this.last.expires > now()) return { ...this.last.result };
     const pending = this.flights.get(key);
     if (pending) return { ...await pending };
     const secrets = params.apiKey ? [params.apiKey] : [];
@@ -29,7 +30,7 @@ export class ActionChainProbeCoordinator {
       try {
         const raw = await probe({ ...params, timeoutMs }, timeoutMs + ACTION_CHAIN_PROBE_TRANSIT_MS);
         const result = redactPluginSecretsDeep(raw, secrets);
-        if (result.ok && params.apiKey) {
+        if (result.ok && params.apiKey && allowCachedSuccess) {
           this.last = { key, expires: now() + ACTION_CHAIN_API_TIMEOUT_MS, result };
         }
         return result;

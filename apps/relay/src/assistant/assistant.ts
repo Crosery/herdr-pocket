@@ -2362,7 +2362,7 @@ export class Assistant {
     };
     const apiKey = inherited?.apiKey ?? this.resolveActionChainApiKey(backend, opts.apiKey);
     return this.chainProbes.run(chosen, { backend, apiKey, timeoutMs: opts.timeoutMs },
-      (p, deadline) => this.ask(chosen.id, "actionChain.probe", p, deadline), () => this.now());
+      (p, deadline) => this.ask(chosen.id, "actionChain.probe", p, deadline), () => this.now(), { allowCachedSuccess: opts.backend === null });
   }
 
   private event(e: EventInput): void {
