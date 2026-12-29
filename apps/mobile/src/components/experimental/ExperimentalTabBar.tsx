@@ -10,6 +10,7 @@ import { computeV3TabBarMetrics } from "../../lib/layoutMetrics";
 import { useAssistant } from "../../lib/assistant";
 import { computeNeedsYouBadgeCount } from "../../lib/mobileBotCollaborationClient";
 import { openAgentGuarded } from "../../lib/mobileNavGuard";
+import { notifyMobileTap } from "../../lib/mobileTapHook";
 import { normalizePhoneOrder, type PhoneSlot } from "../../lib/phoneNavigation";
 import { useSettings } from "../../lib/store";
 import { useKeyboardState } from "../../lib/useKeyboardState";
@@ -151,6 +152,7 @@ export const ExperimentalTabBar = memo(function ExperimentalTabBar(
     if (!route) return;
     const event = curProps.emitter.emit({ type: "tabPress", target: route.key, canPreventDefault: true });
     if (!event.defaultPrevented && route.name !== curRoute) {
+      notifyMobileTap(`tab:${route.name}`);
       triggerCommitHaptic(reducedRef.current);
       curProps.navigateToTab(route.key);
     }

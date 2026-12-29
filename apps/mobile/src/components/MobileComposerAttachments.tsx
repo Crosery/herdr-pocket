@@ -326,6 +326,7 @@ export const MobileAttachPickerSheet = memo(function MobileAttachPickerSheet({
       sub: count ? `已选 ${count}/${PUT_LIMITS.files} 个附件` : "从相册选取图片并压缩发送",
       icon: "image-outline",
       disabled,
+      deferForNativeModal: true,
       onPress: onPickImages,
     },
     {
@@ -334,6 +335,7 @@ export const MobileAttachPickerSheet = memo(function MobileAttachPickerSheet({
       sub: "支持 PDF、代码、文档、表格、压缩包等任意文件",
       icon: "file-plus-outline",
       disabled,
+      deferForNativeModal: true,
       onPress: onPickFiles,
     },
   ];

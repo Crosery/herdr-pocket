@@ -4949,8 +4949,8 @@ export const Composer = memo(function Composer({
         const v3LineH = Math.round(24 * v3Scale);
         const v3MaxH = v3Expanded ? Math.max(v3LineH * 6 + 16, Math.min(280, Math.round(composerBoundary.maxComposerInputHeight * 1.6))) : Math.max(v3LineH + 16, Math.min(v3LineH * 6 + 16, composerBoundary.maxComposerInputHeight));
         const v3PlusActions: SheetAction[] = [
-          { key: "image", label: "添加图片", sub: pictures.length ? `已选 ${pictures.length}/${PUT_LIMITS.files} 个附件` : "从相册选取并随消息发送", icon: "image-outline", disabled: !online || picking, onPress: attach },
-          { key: "file", label: "添加文件", sub: "PDF、代码、文档、压缩包等任意文件", icon: "file-plus-outline", disabled: !online || picking, onPress: attachFiles },
+          { key: "image", label: "添加图片", sub: pictures.length ? `已选 ${pictures.length}/${PUT_LIMITS.files} 个附件` : "从相册选取并随消息发送", icon: "image-outline", disabled: !online || picking, deferForNativeModal: true, onPress: attach },
+          { key: "file", label: "添加文件", sub: "PDF、代码、文档、压缩包等任意文件", icon: "file-plus-outline", disabled: !online || picking, deferForNativeModal: true, onPress: attachFiles },
           { key: "keys", label: extra ? "收起快捷按键" : "快捷按键", sub: "回车、Esc、方向键与控制键", icon: "keyboard-outline", onPress: () => setExtra((v) => !v) },
           ...(!agent.isShell && (agent.source === "hc" || agent.source === "herdr") ? [
             { key: "model", label: "切换模型", sub: effectiveCurrentModel ? effectiveCurrentModel.split("/").pop() : "选择会话模型", icon: "tune-variant" as const, disabled: !online, onPress: () => openModelPicker("model") },

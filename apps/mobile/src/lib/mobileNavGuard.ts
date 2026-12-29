@@ -11,9 +11,9 @@
 
 export type AgentNavTab = "chat" | "terminal" | "files" | "subs" | "info";
 
-export const AGENT_OPEN_LOCK_MS = 450;
-export const AGENT_SAME_TARGET_LOCK_MS = 900;
-export const GO_BACK_LOCK_MS = 350;
+export const AGENT_OPEN_LOCK_MS = 220;
+export const AGENT_SAME_TARGET_LOCK_MS = 350;
+export const GO_BACK_LOCK_MS = 220;
 
 export interface AgentRouteTarget {
   key: string;

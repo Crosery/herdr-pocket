@@ -253,7 +253,7 @@
     "packages/protocol/src/portalVideoCodec.ts": 1579,
     "packages/protocol/src/quotaSummary.ts": 3698,
     "packages/protocol/src/slash.ts": 1286,
-    "packages/protocol/src/teaCrypto.ts": 1961,
+    "packages/protocol/src/teaCrypto.ts": 1953,
     "packages/protocol/src/teaEngine.ts": 2374,
     "packages/protocol/src/teaProtocol.ts": 859,
     "packages/protocol/src/themePresets.ts": 2522,

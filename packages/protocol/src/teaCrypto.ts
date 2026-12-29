@@ -12,6 +12,23 @@
  *   transparently to bit-identical pure TypeScript AES-256-GCM on Hermes / non-HTTPS runtimes.
  */
 
+import {
+  derivePbkdf2Sha256Async,
+  getNativePbkdf2Sha256Provider,
+  PBKDF2_ASYNC_YIELD_CHUNK_ITERATIONS,
+  pbkdf2Sha256AsyncChunked,
+  setNativePbkdf2Sha256Provider,
+  type NativePbkdf2Sha256Provider,
+} from "./teaPbkdf2.ts";
+
+export {
+  getNativePbkdf2Sha256Provider,
+  PBKDF2_ASYNC_YIELD_CHUNK_ITERATIONS,
+  pbkdf2Sha256AsyncChunked,
+  setNativePbkdf2Sha256Provider,
+  type NativePbkdf2Sha256Provider,
+};
+
 export const TEA_AES_KEY_BYTES = 32;
 export const TEA_AES_IV_BYTES = 12;
 export const TEA_AES_TAG_BYTES = 16;
@@ -400,8 +417,7 @@ export function pbkdf2Sha256Pure(
 }
 
 /**
- * RFC 2898 PBKDF2-HMAC-SHA256 using hardware-accelerated WebCrypto `crypto.subtle`
- * when available, falling back transparently to bit-identical `pbkdf2Sha256Pure`.
+ * RFC 2898 PBKDF2-HMAC-SHA256: WebCrypto `crypto.subtle` -> native background PBKDF2 -> cooperative chunked fallback.
  */
 export async function pbkdf2Sha256(
   password: Uint8Array,
@@ -409,31 +425,7 @@ export async function pbkdf2Sha256(
   iterations: number,
   dkLen: number = TEA_AES_KEY_BYTES,
 ): Promise<Uint8Array> {
-  if (!Number.isInteger(iterations) || iterations < 1) {
-    throw new RangeError("PBKDF2 iterations must be a positive integer");
-  }
-  if (!Number.isInteger(dkLen) || dkLen < 1) {
-    throw new RangeError("PBKDF2 dkLen must be a positive integer");
-  }
-  const subtle = globalThis.crypto?.subtle;
-  if (subtle) {
-    try {
-      const pwCopy = new Uint8Array(password.length);
-      pwCopy.set(password);
-      const saltCopy = new Uint8Array(salt.length);
-      saltCopy.set(salt);
-      const baseKey = await subtle.importKey("raw", pwCopy, "PBKDF2", false, ["deriveBits"]);
-      const bits = await subtle.deriveBits(
-        { name: "PBKDF2", hash: "SHA-256", salt: saltCopy, iterations },
-        baseKey,
-        dkLen * 8,
-      );
-      return new Uint8Array(bits);
-    } catch {
-      // Fall back to pure-TS implementation on restricted WebViews / Hermes.
-    }
-  }
-  return pbkdf2Sha256Pure(password, salt, iterations, dkLen);
+  return derivePbkdf2Sha256Async(sha256, password, salt, iterations, dkLen);
 }
 
 // ============================================================================

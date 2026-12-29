@@ -3,7 +3,7 @@
     "name": "Atmamis",
     "slug": "herdr-pocket",
     "scheme": "herdrpocket",
-    "version": "0.3.46-beta.23",
+    "version": "0.3.46-beta.24",
     "orientation": "portrait",
     "icon": "./assets/brand/icon-1024.png",
     "userInterfaceStyle": "automatic",
@@ -19,7 +19,7 @@
           "audio"
         ]
       },
-      "buildNumber": "304623"
+      "buildNumber": "304624"
     },
     "android": {
       "package": "dev.crosery.herdrpocket",

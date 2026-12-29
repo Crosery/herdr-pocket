@@ -145,10 +145,13 @@ interface PocketNativeModule {
   readonly supportsNativeChaCha20Poly1305?: boolean;
   /** Native OS CSPRNG (`SecRandomCopyBytes` on iOS / `java.security.SecureRandom` on Android). */
   readonly supportsNativeCsprng?: boolean;
+  /** Native background-thread RFC 2898 PBKDF2-HMAC-SHA256 (iOS CommonCrypto / Android BoringSSL). */
+  readonly supportsNativePbkdf2Sha256?: boolean;
   chacha20Poly1305Seal?(key: Uint8Array, nonce: Uint8Array, plain: Uint8Array): Uint8Array;
   chacha20Poly1305Open?(key: Uint8Array, nonce: Uint8Array, sealed: Uint8Array): Uint8Array | null;
   bytesToBase64?(bytes: Uint8Array): string;
   randomBytes?(length: number): Uint8Array;
+  pbkdf2Sha256?(password: Uint8Array, salt: Uint8Array, iterations: number, dkLen: number): Promise<Uint8Array>;
   startCall(server: string, token: string): void;
   hangup(): void;
   setMuted(muted: boolean): void;

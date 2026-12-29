@@ -11,7 +11,7 @@ import { router } from "expo-router";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import type { Agent, Device } from "@herdr-pocket/protocol";
 import { PocketDialog, PocketSheet } from "../pocket";
-import { MobileStatusCornerBadge } from "../MobileSessionRow";
+import { MobileStatusCornerBadge, PocketStatusMark } from "../MobileSessionRow";
 import { Row, RowDivider } from "../rows";
 import { HarnessAvatar } from "../ui";
 import { agentTitle, basename } from "../../lib/format";
@@ -184,6 +184,7 @@ const ExperimentalSessionSwitcherSheet = memo(function ExperimentalSessionSwitch
                   {[dName, a.where || basename(a.cwd)].filter(Boolean).join(" · ")}
                 </Text>
               </View>
+              <PocketStatusMark status={statusKey} palette={p} size={18} />
               {active ? <MaterialCommunityIcons name="check" size={17} color={p.accentText} /> : null}
             </Pressable>
           );

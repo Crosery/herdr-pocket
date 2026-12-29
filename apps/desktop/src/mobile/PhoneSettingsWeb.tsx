@@ -7,6 +7,7 @@ import { PROTOCOL_VERSION, RELEASE_REPO } from "@herdr-pocket/protocol";
 import { phoneGroups, SETTING_LABELS, type PhoneSetting, type SettingSummary } from "@herdr-pocket/protocol";
 import { PocketButton, PocketIconButton, PocketModal, PocketSwitch, useToast } from "../components/PocketUI";
 import { PhoneAssistantSettingsWeb, PhoneColorPresets } from "../components/mobile/PhoneAssistantSettingsWeb";
+import { StatusIndicatorSkinPicker } from "../components/StatusIndicator";
 import { ActiveAgentIconThemeRow } from "../components/ThemeStorePanel";
 import { VoiceInputSetup } from "../components/VoiceInput";
 import { assistantStore } from "../lib/assistant";
@@ -216,6 +217,7 @@ export function PhoneSettingsWeb({ onBack, onPairPhone, onConnectRelay, onDevice
                 <Choice label="明暗模式" selected={s.theme} values={THEMES} onChange={theme => updateSettings({ theme })} />
                 <PhoneColorPresets more={() => setDetail("themes")} />
                 <ActiveAgentIconThemeRow compact onOpenMarketplace={() => setDetail("icon-themes")} />
+                <StatusIndicatorSkinPicker />
               </>
             ) : null}
             {panel === "alerts" ? (

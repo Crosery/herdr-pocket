@@ -101,8 +101,8 @@ export default function AgentDetail() {
   const navigation = useNavigation();
   const params = useLocalSearchParams<{ key: string; tab?: Tab; sub?: string; trail?: string; fresh?: string; notice?: string; instance?: string }>();
   useEffect(() => {
-    const unsub = (navigation as { addListener?: (ev: string, fn: () => void) => () => void }).addListener?.("beforeRemove", () => releaseAgentOpenGuard());
-    return () => { unsub?.(); releaseAgentOpenGuard(); };
+    const nav = navigation as { addListener?: (ev: string, fn: () => void) => () => void }, off = [nav.addListener?.("beforeRemove", releaseAgentOpenGuard), nav.addListener?.("blur", releaseAgentOpenGuard)];
+    return () => { off.forEach((f) => f?.()); releaseAgentOpenGuard(); };
   }, [navigation]);
   const key = safeDecodeAgentKey(params.key);
   const hydrated = useSettings(s => s.hydrated);

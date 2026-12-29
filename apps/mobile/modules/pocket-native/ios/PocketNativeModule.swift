@@ -18,6 +18,7 @@ public class PocketNativeModule: Module {
     Constant("supportsHtmlPreview") { true }
     Constant("supportsNativeChaCha20Poly1305") { true }
     Constant("supportsNativeCsprng") { true }
+    Constant("supportsNativePbkdf2Sha256") { true }
     Constant("supportsNativeAnimatedImage") { true }
     Constant("supportsRtcChannels") { true }
     View(PocketHtmlPreview.self) {
@@ -92,6 +93,16 @@ public class PocketNativeModule: Module {
     /// OS CSPRNG (`SecRandomCopyBytes`) for WebCrypto `crypto.getRandomValues` on Hermes.
     Function("randomBytes") { (length: Int) -> Data in
       try DirectCrypto.randomBytes(length)
+    }
+    /// Background-thread hardware-accelerated PBKDF2-HMAC-SHA256 (0ms JS thread block on Hermes).
+    AsyncFunction("pbkdf2Sha256") { (password: Data, salt: Data, iterations: Int, dkLen: Int, promise: Promise) in
+      DispatchQueue.global(qos: .userInitiated).async {
+        do {
+          promise.resolve(try DirectCrypto.pbkdf2Sha256(password: password, salt: salt, iterations: iterations, dkLen: dkLen))
+        } catch {
+          promise.reject("E_PBKDF2", error.localizedDescription)
+        }
+      }
     }
 
     /// Starts a voice call (needs the microphone allowed first: requestMicrophone).

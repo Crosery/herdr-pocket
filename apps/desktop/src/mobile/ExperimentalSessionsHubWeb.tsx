@@ -14,6 +14,7 @@ import { ArrowUp, Check, ChevronDown, ChevronRight, Clock, Folder, Laptop, Monit
 import type { Agent, Device } from "@herdr-pocket/protocol";
 import { VendorAvatar } from "../components/MascotAndVendor";
 import { EmptyState, PocketBadge, PocketButton, PocketIconButton, PocketInput, fs, useToast } from "../components/PocketUI";
+import { StatusIndicatorGlyph, type StatusIndicatorKind } from "../components/StatusIndicator";
 import { sessionPreview } from "@herdr-pocket/protocol";
 import { reviewWebSchedule, useWebSessionInbox } from "./useWebSessionInbox";
 import {
@@ -324,6 +325,15 @@ export function ExperimentalSessionsHubWeb({
             : meta.statusKey === "done"
               ? " is-done"
               : "";
+    const glyphKind: StatusIndicatorKind = !online
+      ? "offline"
+      : isError || isBlocked
+        ? "blocked"
+        : isWorking
+          ? "working"
+          : meta.statusKey === "done"
+            ? "done"
+            : "idle";
     return (
       <button
         key={agent.key}
@@ -340,7 +350,12 @@ export function ExperimentalSessionsHubWeb({
         <span className="grow" style={{ minWidth: 0 }}>
           <span className="between" style={{ gap: 8 }}>
             <span className="mp-v3-task-title truncate">{sessionPreview(agentTitle(agent))}</span>
-            <span className="mp-v3-task-time num">{relTime(recentTs(agent))}</span>
+            <span className="row" style={{ gap: 6, flexShrink: 0, alignItems: "center" }}>
+              <span data-testid="mp-exp-row-status-glyph" style={{ display: "inline-flex", alignItems: "center" }}>
+                <StatusIndicatorGlyph kind={glyphKind} size="sm" compact decorative />
+              </span>
+              <span className="mp-v3-task-time num">{relTime(recentTs(agent))}</span>
+            </span>
           </span>
           {meta.semanticHead ? (
             <span className="mp-v3-task-sub is-semantic">

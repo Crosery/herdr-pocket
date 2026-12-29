@@ -731,6 +731,7 @@ export interface SheetAction {
   onPress: () => void;
   danger?: boolean;
   disabled?: boolean;
+  deferForNativeModal?: boolean;
 }
 
 /** A short list of things to do with one item (long-press menus, "more" buttons). */
@@ -764,8 +765,7 @@ export function PocketActionSheet({
                 disabled={a.disabled}
                 onPress={() => {
                   onDismiss();
-                  // iOS cannot present a new modal (a dialog, another sheet) while this one is still sliding away.
-                  if (Platform.OS === "ios") setTimeout(a.onPress, 350);
+                  if (Platform.OS === "ios" && a.deferForNativeModal) setTimeout(a.onPress, 120);
                   else a.onPress();
                 }}
                 android_ripple={{ color: p.surface3 }}

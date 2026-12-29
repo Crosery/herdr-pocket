@@ -24,7 +24,7 @@ import { CompanionPickerSheet } from "../MobileLivingCompanion";
 import { MobilePortalModal } from "../MobilePortalModal";
 import { PocketButton, PocketDialog, PocketSegmented, PocketSheet, PocketSpinner } from "../pocket";
 import { Row, RowDivider, Toggle } from "../rows";
-import { StatusIndicatorSkinPickerSheet } from "../StatusIndicatorGlyph";
+import * as StatusIndicatorGlyphMod from "../StatusIndicatorGlyph";
 import { HarnessAvatar, PageBackground } from "../ui";
 import { alertsInBackground, alertsSupported, askNotificationPermission, useAlerts } from "../../lib/alerts";
 import { loadAssistant, loadAssistantSettings, pushGlobalAppearanceSettings, setAssistantConfirm, setTeaHouseEnabled, updateAssistantPlugins, useAssistant } from "../../lib/assistant";
@@ -278,7 +278,12 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
               </Pressable>
             ))}
           </View>
-          <Row icon="shape-outline" title="状态样式" sub={`当前：${statusIndicatorSkin}`} onPress={() => { setOpenSheet(null); setSkinSheetOpen(true); }} />
+          <Row
+            icon="shape-outline"
+            title="状态样式"
+            right={StatusIndicatorGlyphMod.StatusIndicatorSkinPreviewStrip ? <StatusIndicatorGlyphMod.StatusIndicatorSkinPreviewStrip skin={statusIndicatorSkin} palette={p} compact size={14} /> : undefined}
+            onPress={() => { setOpenSheet(null); setSkinSheetOpen(true); }}
+          />
         </View>
       </PocketSheet>
 
@@ -376,7 +381,7 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
         </View>
       </PocketSheet>
 
-      {skinSheetOpen ? <StatusIndicatorSkinPickerSheet visible onDismiss={() => setSkinSheetOpen(false)} onSelectSkin={(next) => { void pushGlobalAppearanceSettings({ statusIndicatorSkin: next }); }} /> : null}
+      {skinSheetOpen && StatusIndicatorGlyphMod.StatusIndicatorSkinPickerSheet ? <StatusIndicatorGlyphMod.StatusIndicatorSkinPickerSheet visible onDismiss={() => setSkinSheetOpen(false)} onSelectSkin={(next) => { void pushGlobalAppearanceSettings({ statusIndicatorSkin: next }); }} /> : null}
       {companionOpen ? <CompanionPickerSheet visible mood="idle" onDismiss={() => setCompanionOpen(false)} /> : null}
       {metricsHost ? <HostMetricsSheet visible host={metricsHost} onDismiss={() => setMetricsHost(null)} onOpenRemoteDesktop={(h) => { setMetricsHost(null); setRemoteHost(h); }} /> : null}
       {toolsHost ? <HostToolsSheet visible host={toolsHost} onDismiss={() => setToolsHost(null)} /> : null}

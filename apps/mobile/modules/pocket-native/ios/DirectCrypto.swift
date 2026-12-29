@@ -1,3 +1,4 @@
+import CommonCrypto
 import CryptoKit
 import Foundation
 import Security
@@ -14,12 +15,16 @@ enum DirectCrypto {
   static let nonceBytes = 12
   static let tagBytes = 16
   static let maxRandomBytes = 65_536
+  static let maxPbkdf2Iterations = 10_000_000
+  static let maxPbkdf2DkLen = 1_024
 
   enum CryptoError: Error, LocalizedError {
     case invalidKeyLength
     case invalidNonceLength
     case invalidRandomByteLength
     case randomBytesFailed(OSStatus)
+    case invalidPbkdf2Params
+    case pbkdf2Failed(Int32)
 
     var errorDescription: String? {
       switch self {
@@ -31,6 +36,10 @@ enum DirectCrypto {
         return "randomBytes length must be between 0 and \(DirectCrypto.maxRandomBytes)"
       case .randomBytesFailed(let status):
         return "SecRandomCopyBytes failed with OSStatus \(status)"
+      case .invalidPbkdf2Params:
+        return "invalid PBKDF2-HMAC-SHA256 iterations or derived key length"
+      case .pbkdf2Failed(let status):
+        return "CCKeyDerivationPBKDF failed with status \(status)"
       }
     }
   }
@@ -88,5 +97,44 @@ enum DirectCrypto {
   static func bytesToBase64(_ bytes: Data) -> String {
     if bytes.isEmpty { return "" }
     return bytes.base64EncodedString()
+  }
+
+  /// Derives an RFC 2898 PBKDF2-HMAC-SHA256 key via Apple CommonCrypto hardware SHA-256.
+  static func pbkdf2Sha256(password: Data, salt: Data, iterations: Int, dkLen: Int) throws -> Data {
+    guard iterations >= 1 && iterations <= maxPbkdf2Iterations && dkLen >= 1 && dkLen <= maxPbkdf2DkLen else {
+      throw CryptoError.invalidPbkdf2Params
+    }
+    var derived = Data(count: dkLen)
+    let emptyByte: UInt8 = 0
+    let status: Int32 = derived.withUnsafeMutableBytes { dkRaw in
+      guard let dkPtr = dkRaw.bindMemory(to: UInt8.self).baseAddress else { return Int32(kCCParamError) }
+      return password.withUnsafeBytes { pwRaw in
+        let pwPtr = pwRaw.bindMemory(to: Int8.self).baseAddress
+        return salt.withUnsafeBytes { saltRaw in
+          let saltPtr = saltRaw.bindMemory(to: UInt8.self).baseAddress
+          return withUnsafePointer(to: emptyByte) { fallbackByte in
+            let safePw = password.isEmpty
+              ? UnsafeRawPointer(fallbackByte).assumingMemoryBound(to: Int8.self)
+              : pwPtr!
+            let safeSalt = salt.isEmpty ? fallbackByte : saltPtr!
+            return CCKeyDerivationPBKDF(
+              CCPBKDFAlgorithm(kCCPBKDF2),
+              safePw,
+              password.count,
+              safeSalt,
+              salt.count,
+              CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
+              UInt32(iterations),
+              dkPtr,
+              dkLen
+            )
+          }
+        }
+      }
+    }
+    guard status == Int32(kCCSuccess) else {
+      throw CryptoError.pbkdf2Failed(status)
+    }
+    return derived
   }
 }

@@ -1,6 +1,13 @@
-import { AppState, Dimensions, PixelRatio, Platform } from "react-native";
+import * as ReactNative from "react-native";
 import { JS_LAG_FREEZE_THRESHOLD_MS, JS_LAG_SAMPLE_INTERVAL_MS } from "@herdr-pocket/protocol";
 import { applog, DEFERRED_LOG_UPLOAD_MS } from "./applog";
+import { registerMobileTapTracker } from "./mobileTapHook";
+
+const getAppState = () => (ReactNative as { AppState?: typeof ReactNative.AppState }).AppState;
+const getDimensions = () => (ReactNative as { Dimensions?: typeof ReactNative.Dimensions }).Dimensions;
+const getPixelRatio = () => (ReactNative as { PixelRatio?: typeof ReactNative.PixelRatio }).PixelRatio;
+const getPlatformOs = () => (ReactNative as { Platform?: { OS?: string; Version?: unknown } }).Platform?.OS ?? "ios";
+const getPlatformVersion = () => String((ReactNative as { Platform?: { Version?: unknown } }).Platform?.Version ?? "");
 
 const STARTUP_DELAY_MS = 3500;
 const INTERVAL_MS = 30_000;
@@ -9,6 +16,13 @@ const SLEEP_JUMP_GUARD_MS = 3_000;
 
 let activePerfRoute = "unknown";
 let sessionFreezeCount = 0;
+let lastTapAction = "none";
+let lastTapAtMs = 0;
+let lastSlowTapReportAtMs = 0;
+
+/** Minimum tap-to-next-frame duration (ms) reported as `perf.tap` telemetry on real phones. */
+export const MOBILE_SLOW_TAP_THRESHOLD_MS = 150;
+const MOBILE_SLOW_TAP_COOLDOWN_MS = 1_000;
 
 /** Records a safe, non-sensitive active screen/surface label for perf.freeze diagnostics. */
 export function setMobilePerfContext(route: string): void {
@@ -16,8 +30,38 @@ export function setMobilePerfContext(route: string): void {
   if (clean) activePerfRoute = clean;
 }
 
-export function getMobilePerfContext(): { route: string; freezeCount: number } {
-  return { route: activePerfRoute, freezeCount: sessionFreezeCount };
+/** Records the most recent user tap target and reports `perf.tap` when the next paint lags >= 150ms. */
+export function trackMobileTapResponsiveness(target: string): void {
+  const clean = target.trim().replace(/[^a-zA-Z0-9._:/-]/g, "").slice(0, 48) || "tap";
+  const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+  lastTapAction = clean;
+  lastTapAtMs = now;
+  if (typeof requestAnimationFrame !== "function") return;
+  requestAnimationFrame(() => {
+    const done = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const latencyMs = Math.max(0, Math.round(done - now));
+    if (latencyMs < MOBILE_SLOW_TAP_THRESHOLD_MS) return;
+    if (done - lastSlowTapReportAtMs < MOBILE_SLOW_TAP_COOLDOWN_MS) return;
+    lastSlowTapReportAtMs = done;
+    applog(
+      "warn",
+      "perf.tap",
+      `slow mobile tap ${clean} (${latencyMs}ms)`,
+      {
+        target: clean,
+        latencyMs,
+        route: activePerfRoute,
+        os: getPlatformOs(),
+      },
+      { deferUploadMs: DEFERRED_LOG_UPLOAD_MS },
+    );
+  });
+}
+
+registerMobileTapTracker(trackMobileTapResponsiveness);
+
+export function getMobilePerfContext(): { route: string; freezeCount: number; lastAction: string } {
+  return { route: activePerfRoute, freezeCount: sessionFreezeCount, lastAction: lastTapAction };
 }
 
 export function makeMobileLagTracker(opts: {
@@ -32,7 +76,7 @@ export function makeMobileLagTracker(opts: {
   const thresholdMs = opts.thresholdMs ?? JS_LAG_FREEZE_THRESHOLD_MS;
   const monoNow = opts.monotonicNowMs ?? (() => (typeof performance !== "undefined" ? performance.now() : Date.now()));
   const wallNow = opts.wallNowMs ?? (() => Date.now());
-  const isActive = opts.isActive ?? (() => AppState.currentState === "active");
+  const isActive = opts.isActive ?? (() => (getAppState()?.currentState ?? "active") === "active");
   let prevMono = monoNow();
   let prevWall = wallNow();
   let stopped = false;
@@ -73,9 +117,10 @@ export function makeMobileLagTracker(opts: {
     (timer as { unref?: () => void }).unref?.();
   };
 
+  const appStateApi = getAppState();
   const appStateSub =
-    typeof AppState?.addEventListener === "function"
-      ? AppState.addEventListener("change", (next) => {
+    typeof appStateApi?.addEventListener === "function"
+      ? appStateApi.addEventListener("change", (next) => {
           if (next === "active" && isActive()) resume();
           else pause();
         })
@@ -130,17 +175,17 @@ export function startMobilePerfTelemetry(): () => void {
   if (started) return () => {};
   started = true;
 
-  const win = Dimensions.get("window");
+  const win = getDimensions()?.get?.("window") ?? { width: 390, height: 844 };
   applog("info", "sys.mobile_boot", "mobile device profile", {
-    os: Platform.OS,
-    osVersion: String(Platform.Version),
+    os: getPlatformOs(),
+    osVersion: getPlatformVersion(),
     viewport: `${Math.round(win.width)}x${Math.round(win.height)}`,
-    dpr: PixelRatio.get(),
+    dpr: getPixelRatio()?.get?.() ?? 1,
   });
 
   let activeRaf = 0;
   let stateSub: { remove(): void } | null = null;
-  let appState = AppState.currentState;
+  let appState = getAppState()?.currentState ?? "active";
 
   const cancelSample = () => {
     if (activeRaf) {
@@ -187,10 +232,10 @@ export function startMobilePerfTelemetry(): () => void {
     activeRaf = requestAnimationFrame(step);
   };
 
-  stateSub = AppState.addEventListener("change", (next) => {
+  stateSub = getAppState()?.addEventListener?.("change", (next) => {
     appState = next;
     if (next !== "active") cancelSample();
-  });
+  }) ?? null;
 
   const lagTracker = makeMobileLagTracker({
     isActive: () => appState === "active",
@@ -203,9 +248,11 @@ export function startMobilePerfTelemetry(): () => void {
         {
           source: "mobile_lag_tracker",
           blockMs,
-          os: Platform.OS,
+          os: getPlatformOs(),
           route: activePerfRoute,
           freezeCount: sessionFreezeCount,
+          lastAction: lastTapAction,
+          sinceLastTapMs: lastTapAtMs > 0 ? Math.max(0, Math.round((typeof performance !== "undefined" ? performance.now() : Date.now()) - lastTapAtMs)) : null,
           appState,
           viewport: `${Math.round(win.width)}x${Math.round(win.height)}`,
         },

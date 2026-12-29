@@ -21,24 +21,28 @@ import type { Agent } from "@herdr-pocket/protocol";
 import { agentSpace, agentTitle, canUseMobileChatUi, relTime } from "../lib/format";
 import { resolveMobileAgentStatusKey, resolveMobileAgentStatusStyle, type MobileSemanticAgentStatus } from "../lib/mobileUiHelpers";
 import { prefetchMobileSessionEvents } from "../lib/mobileSessionEventsCache";
+import { notifyMobileTap } from "../lib/mobileTapHook";
 import { useSettings } from "../lib/store";
 import { POCKET_MOTION_MS, resolveMotionDuration, triggerCommitHaptic, useAppActiveFlag, useReducedMotionFlag } from "../theme/pocketMotion";
 import { agentStatusLabel, fonts, radius, space, type Palette } from "../theme/tokens";
+import { StatusIndicatorGlyph, type StatusIndicatorGlyphState } from "./StatusIndicatorGlyph";
+
+function toStatusGlyphState(status: MobileSemanticAgentStatus): StatusIndicatorGlyphState {
+  return status === "unknown" ? "idle" : status;
+}
 
 const SWIPE_REVEAL_WIDTH_DP = 148;
 const SWIPE_SNAP_THRESHOLD_DP = 56;
 const SWIPE_ACTIVATE_DX = 14;
 
 /**
- * Pure geometric leading status mark (20×20 optical lane aligned to line 1).
- * Uses ONLY theme tokens (zero emojis, zero forbidden green hexes, zero cartoon stickers).
+ * Pure leading status mark (optical lane aligned to line 1) backed by the shared
+ * 6-skin `StatusIndicatorGlyph` so Experimental UI matches the user's selected status style.
  */
 const PocketStatusMarkCore = memo(function PocketStatusMarkCore({
   status,
   palette: p,
   size = 18,
-  reducedMotion,
-  appActive,
 }: {
   status: MobileSemanticAgentStatus;
   palette: Palette;
@@ -46,100 +50,12 @@ const PocketStatusMarkCore = memo(function PocketStatusMarkCore({
   reducedMotion: boolean;
   appActive: boolean;
 }) {
-  const AnimatedApi = (ReactNative as { Animated?: typeof ReactNative.Animated }).Animated;
-  const pulseRef = useRef<ReactNative.Animated.Value | null>(null);
-  if (!pulseRef.current && AnimatedApi?.Value) {
-    pulseRef.current = new AnimatedApi.Value(1);
-  }
-
-  useEffect(() => {
-    const val = pulseRef.current;
-    if (!val || !AnimatedApi || status !== "working" || reducedMotion || !appActive) {
-      val?.setValue?.(1);
-      return;
-    }
-    const loop = AnimatedApi.loop(
-      AnimatedApi.sequence([
-        AnimatedApi.timing(val, { toValue: 0.38, duration: 700, useNativeDriver: true }),
-        AnimatedApi.timing(val, { toValue: 1, duration: 700, useNativeDriver: true }),
-      ]),
-    );
-    loop.start();
-    return () => loop.stop();
-  }, [AnimatedApi, appActive, reducedMotion, status]);
-
-  if (status === "blocked" || status === "error") {
-    const color = status === "error" ? p.error : p.primary;
-    const haloBg = status === "error" ? p.errorContainer : p.accentContainer;
-    return (
-      <View
-        style={{
-          width: size,
-          height: size,
-          borderRadius: size / 2,
-          backgroundColor: haloBg,
-          alignItems: "center",
-          justifyContent: "center",
-          flexShrink: 0,
-        }}
-      >
-        <View style={{ width: 8, height: 8, borderRadius: 4, backgroundColor: color }} />
-      </View>
-    );
-  }
-
-  if (status === "working") {
-    const workingColor = p.almaDotWorking;
-    const ringStyle = {
-      width: 12,
-      height: 12,
-      borderRadius: 6,
-      borderWidth: 2,
-      borderColor: workingColor,
-      borderTopColor: "transparent",
-    } as const;
-    return (
-      <View style={{ width: size, height: size, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
-        {AnimatedApi?.View && pulseRef.current ? (
-          <AnimatedApi.View style={[ringStyle, { opacity: pulseRef.current }]} />
-        ) : (
-          <View style={ringStyle} />
-        )}
-      </View>
-    );
-  }
-
-  if (status === "done") {
-    return (
-      <View
-        style={{
-          width: size,
-          height: size,
-          borderRadius: size / 2,
-          backgroundColor: p.surface2,
-          borderWidth: StyleSheet.hairlineWidth,
-          borderColor: p.divider,
-          alignItems: "center",
-          justifyContent: "center",
-          flexShrink: 0,
-        }}
-      >
-        <MaterialCommunityIcons name="check" size={11} color={p.ink} />
-      </View>
-    );
-  }
-
   return (
-    <View style={{ width: size, height: size, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
-      <View
-        style={{
-          width: 7,
-          height: 7,
-          borderRadius: 3.5,
-          backgroundColor: status === "offline" ? p.divider : p.faint,
-          opacity: status === "offline" ? 0.85 : 0.55,
-        }}
-      />
+    <View
+      testID="pocket-status-mark"
+      style={{ width: size, height: size, alignItems: "center", justifyContent: "center", flexShrink: 0 }}
+    >
+      <StatusIndicatorGlyph state={toStatusGlyphState(status)} palette={p} compact size={Math.max(14, size - 2)} />
     </View>
   );
 });
@@ -397,6 +313,7 @@ export const MobileSessionRow = memo(function MobileSessionRow({
             closeSwipe();
             return;
           }
+          notifyMobileTap("session-row:open");
           onPress(agent);
         }}
         onLongPress={
@@ -429,8 +346,8 @@ export const MobileSessionRow = memo(function MobileSessionRow({
         )}
 
         <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-          {/* Line 1: Title (16/22) + calm muted recency (11.5) */}
-          <View style={{ flexDirection: "row", alignItems: "baseline", gap: 8, minWidth: 0 }}>
+          {/* Line 1: Title (16/22) + live 6-skin status glyph + calm muted recency (11.5) */}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, minWidth: 0 }}>
             <Text
               numberOfLines={1}
               style={{
@@ -444,17 +361,24 @@ export const MobileSessionRow = memo(function MobileSessionRow({
             >
               {agentTitle(agent)}
             </Text>
-            <Text
-              numberOfLines={1}
-              style={{
-                flexShrink: 0,
-                fontFamily: fonts.mono,
-                fontSize: Math.round(11.5 * Math.min(1.25, scale) * 10) / 10,
-                color: p.faint,
-              }}
-            >
-              {timeText}
-            </Text>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+              {avatar ? (
+                <View testID="mobile-session-row-status-glyph" style={{ alignItems: "center", justifyContent: "center" }}>
+                  <StatusIndicatorGlyph state={toStatusGlyphState(statusKey)} palette={p} compact size={15} />
+                </View>
+              ) : null}
+              <Text
+                numberOfLines={1}
+                style={{
+                  flexShrink: 0,
+                  fontFamily: fonts.mono,
+                  fontSize: Math.round(11.5 * Math.min(1.25, scale) * 10) / 10,
+                  color: p.faint,
+                }}
+              >
+                {timeText}
+              </Text>
+            </View>
           </View>
 
           {/* Line 2 (13/18): Non-shrinking error/needs-you status head ahead of yielding cross-host origin, or neutral Space · Device + progress */}

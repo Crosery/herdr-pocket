@@ -445,6 +445,9 @@ export function ExperimentalSessionsHub() {
         <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink }}>{sessionPreview(item.item.title)}</Text>
+            {item.targetAgent ? (
+              <PocketStatusMark status={resolveMobileAgentStatusKey(item.targetAgent, item.targetOnline)} palette={p} size={16} />
+            ) : null}
             <Text style={{ fontSize: 11, fontFamily: fonts.bodySemi, color: item.item.urgency === "now" ? p.accentText : p.muted }}>{sourceLabel}</Text>
           </View>
           <Text numberOfLines={1} style={{ fontSize: 12.5, color: p.accentText }}>{sessionPreview(item.item.summary || item.item.subtitle) || actionLabel}</Text>

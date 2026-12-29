@@ -40,6 +40,9 @@ export interface MobileCsprngProvider {
   getRandomValues?: <T extends MobileCryptoIntegerTypedArray>(typedArray: T) => T;
   /** Optional native UUIDv4 generator. */
   randomUUID?: () => string;
+  /** Optional native background-thread RFC 2898 PBKDF2-HMAC-SHA256 bridge (`PocketNative.pbkdf2Sha256`). */
+  readonly supportsNativePbkdf2Sha256?: boolean;
+  pbkdf2Sha256?: (password: Uint8Array, salt: Uint8Array, iterations: number, dkLen: number) => Promise<Uint8Array | ArrayBufferView | ArrayBuffer>;
 }
 
 export interface InstallMobileCryptoPolyfillOptions {
@@ -183,6 +186,10 @@ function resolveDefaultNativeCsprng(): {
     }
   }
   if (pocketNative && typeof pocketNative.randomBytes === "function") {
+    if (pocketNative.supportsNativePbkdf2Sha256 !== false && typeof pocketNative.pbkdf2Sha256 === "function") {
+      const boundPbkdf2 = pocketNative.pbkdf2Sha256.bind(pocketNative);
+      (globalThis as Record<string, unknown>).__pocketNativePbkdf2Sha256 = boundPbkdf2;
+    }
     return { provider: pocketNative, source: "pocket-native" };
   }
 
