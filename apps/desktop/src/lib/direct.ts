@@ -182,6 +182,7 @@ export const WEBRTC_LONG_SERVER_METHODS = new Set<RpcMethod>([
   "agent.models",
   "agent.commands",
   "spaces.list",
+  "browser.status", "browser.act", "browser.run", "browser.net",
   "portal.frame",
   "portal.bundleHtml",
   "portal.fileTicket",
@@ -503,19 +504,16 @@ export interface DirectLocalLongRpcDeferInput {
 
 /**
  * On an open, bidirectionally proven `127.0.0.1` loopback WS link with a low send buffer, slow
- * backend read/scan RPC timeouts (`session.events`, `session.children`, etc.) must NOT evict the
- * loopback socket before the dedicated ping/pong watchdog hits `MISSED_PONG_LIMIT`. Prevents local
- * history scrolls from falsely tearing down `127.0.0.1` and looping through reconnect + full stream
- * resync storms while still evicting newly-opened zombie sockets that never reply.
+ * backend RPC timeouts (`browser.status`, `portal.*`, `session.*`, `agent.*`, `files.*`, `spaces.*`,
+ * etc.) MUST NOT evict the loopback socket before the dedicated ping/pong watchdog hits
+ * `MISSED_PONG_LIMIT`. Failing `127.0.0.1` over to a remote cloud Relay never speeds up local
+ * `hostd`; only interactive input timeouts, unverified zombie sockets, congestion, or missed pongs evict.
  */
 export function shouldDeferLocalLongRpcEvictionToPing(input: DirectLocalLongRpcDeferInput): boolean {
-  if (input.transportKind !== "ws") return false;
-  if (input.linkKind !== "local") return false;
-  if (!WEBRTC_LONG_SERVER_METHODS.has(input.method)) return false;
-  if (!input.wsOpen) return false;
-  if (input.hasProvenBidirectional === false) return false;
-  if (input.missedPongs >= MISSED_PONG_LIMIT) return false;
-  if (input.bufferedBytes > WS_LONG_RPC_HEALTHY_BUFFER_BYTES) return false;
+  if (input.transportKind !== "ws" || input.linkKind !== "local") return false;
+  if (WEBRTC_INTERACTIVE_INPUT_METHODS.has(input.method)) return false;
+  if (!input.wsOpen || input.hasProvenBidirectional === false) return false;
+  if (input.missedPongs >= MISSED_PONG_LIMIT || input.bufferedBytes > WS_LONG_RPC_HEALTHY_BUFFER_BYTES) return false;
   return true;
 }
 

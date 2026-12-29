@@ -59,6 +59,7 @@ export interface MobilePortalControlsBarProps {
   onSelectRoutePreference: (pref: DirectRoutePreference) => void;
   freezeBanner?: MobileFreezeBannerState | null;
   onManualRebuild?: () => void;
+  onForceRefreshFrame?: () => void;
   controlMode?: "trackpad" | "touch" | "view";
   onToggleControlMode?: () => void;
   zoomScale?: number;
@@ -96,6 +97,7 @@ export function MobilePortalControlsBar(props: MobilePortalControlsBarProps) {
     onSelectRoutePreference,
     freezeBanner,
     onManualRebuild,
+    onForceRefreshFrame,
     controlMode,
     onToggleControlMode,
     zoomScale,
@@ -360,6 +362,24 @@ export function MobilePortalControlsBar(props: MobilePortalControlsBarProps) {
             >
               {hideRemoteCursor ? "已隐藏远端光标" : "隐藏远端光标"}
             </Text>
+          </Pressable>
+        ) : null}
+
+        {onForceRefreshFrame ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="强制刷新画面"
+            onPress={onForceRefreshFrame}
+            style={{
+              paddingHorizontal: 10,
+              paddingVertical: 5,
+              borderRadius: 999,
+              backgroundColor: p.surface2,
+              borderWidth: 1,
+              borderColor: p.divider,
+            }}
+          >
+            <Text style={{ fontSize: 11.5, fontWeight: "600", color: p.ink }}>强制刷新画面</Text>
           </Pressable>
         ) : null}
 

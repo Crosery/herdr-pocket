@@ -28,13 +28,7 @@ import {
   shouldFailoverDirectErrorToRelay,
   shouldPreserveVerifiedDirectOnRelayHostOffline,
 } from "./direct";
-import {
-  computeNativeUdpStallBackoffMs,
-  isWanUdpDirectLinkKind,
-  resolveDirectHttpEndpoint,
-  shouldSuppressNativeUdpForStall,
-  shouldSuppressWebRtcForHairpin,
-} from "./directNativeP2p";
+import { computeNativeUdpTransientStallBackoffMs, isWanUdpDirectLinkKind, resolveDirectHttpEndpoint, shouldResetNativeUdpBackoffOnRecovery, shouldSuppressNativeUdpForStall, shouldSuppressWebRtcForHairpin } from "./directNativeP2p";
 import {
   DIRECT_STALL_BACKOFF_MAX_MS,
   PORTAL_DIRECT_REPROBE_COOLDOWN_MS,
@@ -1213,6 +1207,13 @@ class SocketClient {
         resetBackoff = true;
       }
     }
+    if (cause.includes("focus") || isNetwork || isUser) {
+      for (const entry of this.directTry.values()) {
+        if (shouldResetNativeUdpBackoffOnRecovery({ hairpinBlockedUntil: entry.hairpinBlockedUntil, nativeUdpBlockedUntil: entry.nativeUdpBlockedUntil, now })) {
+          entry.nativeUdpBlockedUntil = 0; entry.nativeUdpStallEvictions = 0;
+        }
+      }
+    }
     this.tryDirectAll(resetBackoff);
     const ws = this.ws;
     if (ws?.readyState === WebSocket.OPEN) {
@@ -2113,16 +2114,12 @@ class SocketClient {
       lastError: null,
     };
     this.directTry.set(to, t);
+    const resetUdp = shouldResetNativeUdpBackoffOnRecovery({ hairpinBlockedUntil: t.hairpinBlockedUntil, nativeUdpBlockedUntil: t.nativeUdpBlockedUntil, now });
+    if (resetUdp) { t.nativeUdpBlockedUntil = 0; t.nativeUdpStallEvictions = 0; }
     if (
       !shouldNudgeDirectForPortal({
-        now,
-        hasOpenDirect: false,
-        busy: t.busy,
-        nextAllowedAt: t.next,
-        lastFailAt: t.lastFailAt,
-        lastStallEvictAt: t.lastStallEvictAt,
-        lastPortalNudgeAt: t.lastPortalNudgeAt,
-        hairpinBlockedUntil: t.hairpinBlockedUntil,
+        now, hasOpenDirect: false, busy: t.busy, nextAllowedAt: t.next, lastFailAt: t.lastFailAt,
+        lastStallEvictAt: resetUdp ? 0 : t.lastStallEvictAt, lastPortalNudgeAt: t.lastPortalNudgeAt, hairpinBlockedUntil: t.hairpinBlockedUntil,
       })
     ) {
       return false;
@@ -2390,11 +2387,10 @@ class SocketClient {
       const state = t ?? { busy: false, next: 0, fails: 0, stallEvictions: 0, lastFailAt: 0, lastStallEvictAt: 0, lastPortalNudgeAt: 0, lastError: null };
       if (!t) this.directTry.set(link.to, state);
       const evictedAt = Date.now();
-      const nextUdpEvictions = (state.nativeUdpStallEvictions ?? 0) + 1;
-      const udpBackoffMs = computeNativeUdpStallBackoffMs(nextUdpEvictions);
-      state.nativeUdpStallEvictions = nextUdpEvictions;
-      state.nativeUdpBlockedUntil = evictedAt + udpBackoffMs;
-      state.lastStallEvictAt = evictedAt;
+      const { backoffMs: udpBackoffMs, effectiveEvictions } = computeNativeUdpTransientStallBackoffMs({
+        evictions: (state.nativeUdpStallEvictions ?? 0) + 1, connectedDurationMs: link.connectedDurationMs, hasProvenHealthyTraffic: Boolean(link.hasProvenHealthyTraffic),
+      });
+      state.nativeUdpStallEvictions = effectiveEvictions; state.nativeUdpBlockedUntil = evictedAt + udpBackoffMs; state.lastStallEvictAt = evictedAt;
       logger.warn("link", `native-udp-p2p evicted for stall (${link.to}), suppressing UDP for ${Math.round(udpBackoffMs / 1000)}s and allowing WebRTC fallback`);
       if (state.next !== Infinity) state.next = evictedAt + REMOTE_CLOSE_RETRY_MS;
     } else if (isLocal) {

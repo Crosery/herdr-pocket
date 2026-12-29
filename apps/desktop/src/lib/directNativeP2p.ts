@@ -111,13 +111,57 @@ export function resolveDirectHttpEndpoint(
   return { addr: link.addr, port: link.port };
 }
 
-/** Progressive stall backoff (ms) applied ONLY to `native-udp-p2p` after stall eviction so WebRTC P2P can take over cleanly. */
+/** Legacy stall backoff ladder preserved for backward-compatible direct policy callers. */
 export const NATIVE_UDP_STALL_BACKOFF_STEPS_MS = [60_000, 300_000, 600_000] as const;
 
-/** Computes cooldown duration (ms) for suppressing a stalled `native-udp-p2p` tunnel while letting WebRTC/LAN dial normally. */
+/** Progressive rapid recovery ladder (ms) for transient `native-udp-p2p` stalls (`15s -> 45s -> 120s`, capped at 120s). */
+export const NATIVE_UDP_TRANSIENT_STALL_BACKOFF_STEPS_MS = [15_000, 45_000, 120_000] as const;
+
+/** Minimum sustained healthy duration (ms) on `native-udp-p2p` before resetting stall escalation back to step 1 (`15s`). */
+export const NATIVE_UDP_STABLE_RESET_MS = 30_000;
+
+/** Computes legacy cooldown duration (ms) for suppressing a stalled `native-udp-p2p` tunnel. */
 export function computeNativeUdpStallBackoffMs(evictions: number): number {
   const idx = Math.max(0, Math.min(NATIVE_UDP_STALL_BACKOFF_STEPS_MS.length - 1, Math.floor(evictions) - 1));
   return NATIVE_UDP_STALL_BACKOFF_STEPS_MS[idx]!;
+}
+
+export interface NativeUdpTransientStallBackoffInput {
+  evictions: number;
+  connectedDurationMs?: number;
+  hasProvenHealthyTraffic?: boolean;
+}
+
+/**
+ * Computes rapid progressive cooldown (`15s -> 45s -> 120s`, cap `120s`) for transient
+ * `native-udp-p2p` stall evictions so a brief host CPU spike never traps Remote Desktop on Relay
+ * for 5–10 minutes. Resets escalation back to `15s` when the tunnel already sustained healthy
+ * traffic (`>= NATIVE_UDP_STABLE_RESET_MS`).
+ */
+export function computeNativeUdpTransientStallBackoffMs(
+  input: NativeUdpTransientStallBackoffInput,
+): { backoffMs: number; effectiveEvictions: number } {
+  const stableReset =
+    Boolean(input.hasProvenHealthyTraffic) &&
+    typeof input.connectedDurationMs === "number" &&
+    input.connectedDurationMs >= NATIVE_UDP_STABLE_RESET_MS;
+  const effectiveEvictions = stableReset ? 1 : Math.max(1, Math.floor(input.evictions));
+  const idx = Math.min(NATIVE_UDP_TRANSIENT_STALL_BACKOFF_STEPS_MS.length - 1, effectiveEvictions - 1);
+  return { backoffMs: NATIVE_UDP_TRANSIENT_STALL_BACKOFF_STEPS_MS[idx]!, effectiveEvictions };
+}
+
+/**
+ * True when opening/expanding a Remote Desktop Portal or regaining focus/network may reset
+ * transient `native-udp-p2p` stall backoff while keeping strict proxy-hairpin WebRTC cooldowns intact.
+ */
+export function shouldResetNativeUdpBackoffOnRecovery(opts: {
+  hairpinBlockedUntil?: number;
+  nativeUdpBlockedUntil?: number;
+  now?: number;
+}): boolean {
+  const now = opts.now ?? Date.now();
+  if (opts.hairpinBlockedUntil && now < opts.hairpinBlockedUntil) return false;
+  return Boolean(opts.nativeUdpBlockedUntil && now < opts.nativeUdpBlockedUntil);
 }
 
 /** True when a host's native UDP stall cooldown should suppress ONLY `native-udp-p2p` (allowing WebRTC P2P / LAN TCP). */

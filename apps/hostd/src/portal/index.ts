@@ -26,6 +26,22 @@ import {
   type EgoTaskSpaceEntry,
 } from "./egoSpace.ts";
 import { openEgoPage, type EgoPageReader } from "./egoPage.ts";
+import {
+  APP_ALIASES,
+  BROWSER_INITIAL_FALLBACK_CAPTURE_DELAY_MS,
+  BROWSER_WINDOW_HINTS,
+  EGO_PAGE_PREWARM_QUALITY,
+  TERMINAL_APP_NAMES,
+  buildEgoSubtitle,
+  canServePrewarmedEgoFrame,
+  expandAppHints,
+  shouldPrewarmEgoPortal,
+  shouldSyncRelayBrowserScreencast,
+  titleMatchesHint,
+  warmAiBrowserPortalFirstFrame,
+  type AgentEgoSpaceBinding,
+  type EgoPageWarmCacheEntry,
+} from "./egoPageWarmup.ts";
 import { OsCaptureDriver, computeCapabilities, linuxDisplayKey, withLinuxUserDisplay, type OsCaptureDeps } from "./osCapture.ts";
 import { computePortalFrameFingerprint, normalizePortalWatcherTransport, resolvePortalTransportBudget, shouldSkipIdenticalPortalFrame, type PortalWatcherTransport } from "./lowBwProfile.ts";
 import { PORTAL_BACKPRESSURE_RETRY_MS, PORTAL_CAPTURE_BACKPRESSURE_BYTES, PORTAL_RELAY_PRE_ACK_MAX_INFLIGHT, hasRenderablePortalPayload, isPortalVideoMime, resolveWatcherWireSeq, resolveWindowCreditEscapeMs, resolveWindowMaxInflight, shouldPausePortalForBackpressure } from "./watcherFlowControl.ts";
@@ -106,20 +122,6 @@ const POST_ACTION_POKE_DELAYS_MS = [16, 120] as const;
 const SCREEN_FOREGROUND_THROTTLE_MS = 8000;
 const PROCESS_TREE_MAX_HOPS = 14;
 const XSERVER_APP_RE = /\b(?:vcxsrv|x410|xming|xwin|mobaxterm|msrdc|wslg)\b/i;
-const BROWSER_WINDOW_HINTS = ["ego lite", "google chrome", "safari", "tabbit", "arc", "microsoft edge", "brave browser", "firefox", "chromium"];
-const TERMINAL_APP_NAMES = new Set(["herdr", "herdr pocket", "ghostty", "iterm2", "terminal", "终端", "wezterm", "alacritty", "kitty", "warp", "windowsterminal", "conhost", "cmd", "powershell", "pwsh"]);
-const APP_ALIASES: Record<string, string[]> = {
-  "ego lite": ["ego lite", "ego"],
-  chrome: ["google chrome", "chrome", "chromium"],
-  "google chrome": ["google chrome", "chrome", "chromium"],
-  finder: ["访达", "finder"],
-  "访达": ["访达", "finder"],
-  preview: ["预览", "preview"],
-  "预览": ["预览", "preview"],
-  tabbit: ["tabbit"],
-  safari: ["safari"],
-  x11: ["vcxsrv", "x410", "xming", "xwin", "mobaxterm", "msrdc", "wslg", "x11", "xeyes", "xclock", "xcalc"],
-};
 
 interface PendingWindowIntent {
   agentKey: string;
@@ -128,60 +130,6 @@ interface PendingWindowIntent {
   titleHint?: string;
   urlHint?: string;
   isWsl?: boolean;
-}
-
-interface AgentEgoSpaceBinding {
-  agentKey: string;
-  serverName?: string;
-  spaceId?: number;
-  spaceName?: string;
-  pageLabel?: string;
-  screenPageTitle?: string;
-  url?: string;
-  lastAction?: string;
-  handoffHint?: boolean;
-  beforeSpaceIds?: Set<number>;
-  confirmedInEgoLite?: boolean;
-  taskId?: string;
-  portalId?: string;
-  updatedAt: number;
-}
-
-function expandAppHints(hints: string[]): string[] {
-  return hints.flatMap((h) => {
-    const lower = h.trim().toLowerCase();
-    return APP_ALIASES[lower] ?? (lower ? [lower] : []);
-  });
-}
-
-function titleMatchesHint(w: RemoteWindowInfo, hint?: string): boolean {
-  const clean = hint?.trim().toLowerCase();
-  if (!clean) return false;
-  const app = w.appName.toLowerCase();
-  const title = w.title.toLowerCase();
-  if (app.includes(clean) || title.includes(clean)) return true;
-  const dot = clean.lastIndexOf(".");
-  if (dot > 2) {
-    const stem = clean.slice(0, dot);
-    if (stem.length >= 3 && (title.includes(stem) || app.includes(stem))) return true;
-  }
-  return false;
-}
-
-function buildEgoSubtitle(egoSpace: PortalEgoSpaceState, url?: string): string {
-  const phaseLabel =
-    egoSpace.phase === "handoff"
-      ? "等你接管"
-      : egoSpace.phase === "user"
-        ? "已移交"
-        : egoSpace.phase === "idle"
-          ? "空间就绪"
-          : "AI 操作中";
-  const parts = [phaseLabel];
-  if (egoSpace.activeTabTitle) parts.push(egoSpace.activeTabTitle);
-  else if (url) parts.push(url);
-  if (egoSpace.lastAction) parts.push(egoSpace.lastAction);
-  return parts.join(" · ");
 }
 
 function delayMs(ms: number): Promise<void> {
@@ -231,6 +179,7 @@ interface PortalWatcher {
   slowStreak: number;
   fastStreak: number;
   lastAbrChangeAt: number;
+  lastRelayBudgetSig?: string;
   initialCaptureTimer?: NodeJS.Timeout;
   qualityMode: PortalQualityMode;
   encoderFrames: number;
@@ -309,6 +258,7 @@ export class PortalManager {
       inFlightCallers?: Set<() => boolean>;
       desiredQuality?: number;
       desiredGen: number;
+      warmCache?: EgoPageWarmCacheEntry;
     }
   >();
   private egoBindings = new Map<string, AgentEgoSpaceBinding>();
@@ -660,6 +610,16 @@ export class PortalManager {
           this.aiBrowserSessionByPortal.set(portalId, session);
           this.emitEvent("opened", item);
           this.attachBrowserWatchersForPortal(portalId);
+          warmAiBrowserPortalFirstFrame({
+            item,
+            session,
+            isCurrent: () => this.items.get(portalId) === item && this.aiBrowserSessionByPortal.get(portalId) === session,
+            bindFrame: (frame) => this.bindBrowserFrame(portalId, session!, frame),
+            emitFrame: (frame) => this.emitPortalFrame(item, frame),
+            allowCaptureIfEmpty: Boolean(
+              item.url && item.url !== "about:blank" && (this.deps.hasRemoteViewers() || [...this.streamWatchers.values()].some((w) => w.portalId === portalId)),
+            ),
+          });
           return;
         }
 
@@ -728,14 +688,14 @@ export class PortalManager {
           this.aiBrowserSessionByPortal.set(portalId, session);
           this.attachBrowserWatchersForPortal(portalId);
           prevSession?.pauseScreencastIfIdle?.();
-          if (session) {
-            void session.captureOnce().then((frame) => {
-              if (!frame) return;
-              if (this.aiBrowserSessionByPortal.get(portalId) !== session) return;
-              const bound = this.bindBrowserFrame(portalId, session, frame);
-              this.emitPortalFrame(existing, bound);
-            }).catch(() => {});
-          }
+          warmAiBrowserPortalFirstFrame({
+            item: existing,
+            session,
+            isCurrent: () => this.items.get(portalId) === existing && this.aiBrowserSessionByPortal.get(portalId) === session,
+            bindFrame: (frame) => this.bindBrowserFrame(portalId, session!, frame),
+            emitFrame: (frame) => this.emitPortalFrame(existing, frame),
+            allowCaptureIfEmpty: true,
+          });
         }
         this.emitEvent("updated", existing);
       },
@@ -1535,6 +1495,8 @@ export class PortalManager {
     this.attachBrowserWatchersForPortal(portalId);
     if (initialFrame) {
       this.emitPortalFrame(item, initialFrame);
+    } else if (item.egoSpace?.pagePreview) {
+      this.scheduleEgoPagePrewarm(item);
     }
     return { item, ...(ticket ? { ticket } : {}) };
   }
@@ -1606,17 +1568,31 @@ export class PortalManager {
     return req;
   }
 
+  private scheduleEgoPagePrewarm(item: PortalItem): void {
+    const binding = item.agentKey ? this.egoBindings.get(item.agentKey) : undefined;
+    if (!shouldPrewarmEgoPortal(item, binding)) return;
+    void this.readEgoPage(item, EGO_PAGE_PREWARM_QUALITY, () => this.items.get(item.id) !== item, { isPrewarm: true })
+      .then((frame) => {
+        if (frame && this.items.get(item.id) === item) this.emitPortalFrame(item, frame);
+      })
+      .catch(() => {});
+  }
+
   private async readEgoPage(
     item: PortalItem,
     quality: number,
     isStale?: () => boolean,
+    opts?: { isPrewarm?: boolean; skipWarmCache?: boolean },
   ): Promise<PortalFramePayload | null> {
     const { id, egoSpace: space } = item;
     const binding = item.agentKey ? this.egoBindings.get(item.agentKey) : undefined;
-    if (!space?.pagePreview || !binding?.taskId || binding.portalId !== id || space.spaceId === undefined ||
-        binding.spaceId !== space.spaceId || binding.pageLabel !== space.pageLabel || binding.serverName !== space.serverName) return null;
+    if (!shouldPrewarmEgoPortal(item, binding)) return null;
     if (isStale?.() || this.items.get(id) !== item) return null;
     const requestedQ = Math.max(40, Math.min(92, Math.round(quality)));
+    const existingWarm = this.egoPages.get(id)?.warmCache;
+    if (canServePrewarmedEgoFrame(existingWarm, { requestedQuality: requestedQ, skipWarmCache: opts?.skipWarmCache })) {
+      return existingWarm!.frame;
+    }
     const callerStale = () => Boolean(isStale?.()) || this.items.get(id) !== item;
     const resolvePortalQuality = () => {
       let best = requestedQ;
@@ -1634,21 +1610,22 @@ export class PortalManager {
       let state = this.egoPages.get(id);
       if (!state || state.reader.closed) {
         const open = this.deps.openEgoPage ?? openEgoPage;
-        state = {
-          reader: open({
-            spaceId: space.spaceId,
-            taskId: binding.taskId,
-            pageLabel: space.pageLabel,
-            serverName: space.serverName,
-          }),
-          desiredGen: 0,
-        };
+        let reader: EgoPageReader;
+        try {
+          reader = open({
+            spaceId: space!.spaceId!,
+            taskId: binding!.taskId!,
+            pageLabel: space!.pageLabel,
+            serverName: space!.serverName,
+          });
+        } catch {
+          return null;
+        }
+        state = { reader, desiredGen: 0 };
         this.egoPages.set(id, state);
       }
 
       if (state.inFlight) {
-        // Coalesce onto an active read whenever its quality already satisfies this caller AND no higher
-        // quality upgrade is queued (prevents ping-pong starvation between concurrent Q54 & Q90 viewers).
         const inFlightQ = state.inFlightQuality ?? 0;
         if (inFlightQ >= requestedQ && (state.desiredQuality === undefined || state.desiredQuality <= inFlightQ)) {
           state.inFlightCallers?.add(callerStale);
@@ -1656,8 +1633,6 @@ export class PortalManager {
           if (this.egoPages.get(id) !== state || callerStale()) return null;
           return shared;
         }
-        // Strictly serialize against egoPage.ts single-flight reader: record desired quality and wait
-        // for the current socket read to settle before issuing ONE fresh read at the upgraded quality.
         state.desiredQuality = Math.max(state.desiredQuality ?? 0, targetQ);
         state.desiredGen += 1;
         await state.inFlight.catch(() => null);
@@ -1679,7 +1654,7 @@ export class PortalManager {
           if (!frame) {
             if (!anyLive) return null;
             this.stopEgoPage(id);
-            this.syncItemStreamError(item, "等待任务页面");
+            if (!opts?.isPrewarm) this.syncItemStreamError(item, "等待任务页面");
             return null;
           }
           if (!anyLive) return null;
@@ -1695,7 +1670,7 @@ export class PortalManager {
             item.updatedAt = Date.now();
             this.emitEvent("updated", item);
           }
-          return {
+          const built: PortalFramePayload = {
             portalId: id,
             seq: ++this.windowSeq,
             mime: "image/jpeg" as const,
@@ -1707,6 +1682,8 @@ export class PortalManager {
             displayScale: 1,
             at: Date.now(),
           };
+          current.warmCache = { frame: built, quality: targetQ, at: built.at };
+          return built;
         })
         .finally(() => {
           if (current.inFlight === run) {
@@ -1736,6 +1713,7 @@ export class PortalManager {
       preferredVideoCodec?: "h264" | "hevc";
       forceKeyframe?: boolean;
       targetBitrateBps?: number;
+      skipWarmCache?: boolean;
     },
     isStale?: () => boolean,
   ): Promise<{ frame: PortalFramePayload | null; item: PortalItem | null; unchanged?: boolean; nativeSeq?: string }> {
@@ -1777,7 +1755,7 @@ export class PortalManager {
     }
     if (item.kind === "window") {
       if (item.egoSpace?.pagePreview) {
-        const frame = await this.readEgoPage(item, opts?.quality ?? 70, isStale);
+        const frame = await this.readEgoPage(item, opts?.quality ?? 70, isStale, { skipWarmCache: opts?.skipWarmCache });
         return { frame, item };
       }
       if (item.egoSpace && !item.windowId) {
@@ -2088,6 +2066,7 @@ export class PortalManager {
           quality: capQuality, showCursor: w.showCursor, fps: captureFps,
           sinceNativeSeq: refineTick?.shouldRefine ? undefined : w.lastNativeSeq,
           skipBase64: Boolean(w.binaryFrames),
+          skipWarmCache: w.lastSentSeq > 0,
           ...(preferredVideoCodec ? { preferredVideoCodec, forceKeyframe: wantForceKey, targetBitrateBps: budget.targetBitrateBps } : {}),
         },
         isCaptureStale,
@@ -2338,9 +2317,13 @@ export class PortalManager {
           } else {
             w.slowStreak = 0;
           }
-          if ((abrChanged || w.transport === "relay") && item.kind === "browser") {
-            if (abrChanged) resetMotionSample(w);
-            this.syncBestBrowserScreencastConfig(portalId);
+          if (item.kind === "browser") {
+            const nextRelaySig = w.transport === "relay" ? (() => { const b = this.watcherBudget(w, item); return `${b.maxWidthCap}:${b.qualityCap}`; })() : undefined;
+            if (shouldSyncRelayBrowserScreencast({ transport: w.transport, abrChanged, now, lastAbrChangeAt: w.lastAbrChangeAt, lastRelayBudgetSig: w.lastRelayBudgetSig, nextRelayBudgetSig: nextRelaySig })) {
+              if (abrChanged) resetMotionSample(w);
+              if (nextRelaySig) { w.lastRelayBudgetSig = nextRelaySig; w.lastAbrChangeAt = now; }
+              this.syncBestBrowserScreencastConfig(portalId);
+            }
           }
         }
       }
@@ -2609,7 +2592,7 @@ export class PortalManager {
                 }
               })
               .catch(() => {});
-          }, 250);
+          }, BROWSER_INITIAL_FALLBACK_CAPTURE_DELAY_MS);
           entry.initialCaptureTimer.unref?.();
         }
       } else if (item?.kind === "window" && (!item.egoSpace || item.windowId || item.egoSpace.pagePreview)) {
@@ -3707,13 +3690,18 @@ export class PortalManager {
       existing.title = nextTitle;
       existing.subtitle = nextSubtitle;
       if (binding.url) existing.url = binding.url;
-      if (existing.egoSpace?.pagePreview !== egoSpace.pagePreview || existing.egoSpace?.pageLabel !== egoSpace.pageLabel) {
+      const prevPagePreview = existing.egoSpace?.pagePreview;
+      const prevPageLabel = existing.egoSpace?.pageLabel;
+      if (prevPagePreview !== egoSpace.pagePreview || prevPageLabel !== egoSpace.pageLabel) {
         this.stopEgoPage(existing.id);
         delete existing.aiBrowserCursor;
         delete existing.aiBrowserOwnership;
         delete existing.streamError;
       }
       existing.egoSpace = egoSpace;
+      if (egoSpace.pagePreview && (!prevPagePreview || prevPageLabel !== egoSpace.pageLabel || forceRefreshFrame)) {
+        this.scheduleEgoPagePrewarm(existing);
+      }
 
       if (matchedWin) {
         existing.windowId = matchedWin.id;
@@ -3758,6 +3746,7 @@ export class PortalManager {
       egoSpace,
     });
     binding.portalId = item.id;
+    if (item.egoSpace?.pagePreview) this.scheduleEgoPagePrewarm(item);
     return item;
   }
 
