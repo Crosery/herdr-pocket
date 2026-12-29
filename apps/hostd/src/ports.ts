@@ -991,24 +991,18 @@ export function parsePsEnvMarkers(
 const PS_PROCESS_TABLE_TIMEOUT_MS = 5_000, PS_PROCESS_TABLE_MAX_BUFFER = 8 * 1024 * 1024;
 export type ExecPsFn = (file: string, args: readonly string[], opts: { timeout: number; maxBuffer: number; windowsHide?: boolean }) => Promise<{ stdout: string }>;
 
-async function traceLiveProcessChain(startPid: number, execFn: ExecPsFn): Promise<Map<number, ProcessInfo>> {
-  const out = new Map<number, ProcessInfo>();
-  let pid = startPid;
-  for (let hop = 0; hop < PS_PID_CHAIN_MAX_HOPS && Number.isFinite(pid) && pid > 1 && !out.has(pid); hop++) {
-    try {
-      const { stdout } = await execFn("ps", ["-o", "pid=,ppid=,pgid=,tty=,etime=,comm=", "-p", String(pid)], { timeout: PS_PID_CHAIN_TIMEOUT_MS, maxBuffer: 64 * 1024 });
-      const row = parsePsProcesses(stdout).get(pid);
-      if (!row) break;
-      out.set(pid, row);
-      pid = row.ppid;
-    } catch { break; }
-  }
-  return out;
+const PS_COLUMNS = "pid=,ppid=,pgid=,tty=,etime=,comm=";
+async function liveProcessRow(pid: number, execFn: ExecPsFn): Promise<ProcessInfo | undefined> {
+  if (!Number.isSafeInteger(pid) || pid <= 1) return;
+  try {
+    const { stdout } = await execFn("ps", ["-o", PS_COLUMNS, "-p", String(pid)], { timeout: PS_PID_CHAIN_TIMEOUT_MS, maxBuffer: 64 * 1024 });
+    return parsePsProcesses(stdout).get(pid);
+  } catch { return undefined; }
 }
 
 export async function defaultListProcessParents(
   plat: NodeJS.Platform = process.platform,
-  opts?: { targetPid?: number; execFile?: ExecPsFn },
+  opts?: { targetPid?: number; foregroundPid?: number; execFile?: ExecPsFn },
 ): Promise<Map<number, ProcessInfo>> {
   const execFn: ExecPsFn = opts?.execFile ?? execFileAsync;
   const map = new Map<number, ProcessInfo>();
@@ -1032,24 +1026,30 @@ export async function defaultListProcessParents(
     return map;
   }
   const psOpts = { timeout: PS_PROCESS_TABLE_TIMEOUT_MS, maxBuffer: PS_PROCESS_TABLE_MAX_BUFFER };
-  let resolved: Map<number, ProcessInfo> | null = null;
-  try {
-    const parsed = parsePsProcesses((await execFn("ps", ["-axo", "pid=,ppid=,pgid=,tty=,etime=,comm="], psOpts)).stdout);
-    if (parsed.size > 0 && (!opts?.targetPid || parsed.has(opts.targetPid))) resolved = parsed;
-    else if (opts?.targetPid && opts.targetPid > 1) {
-      for (const [k, v] of await traceLiveProcessChain(opts.targetPid, execFn)) parsed.set(k, v);
-      if (parsed.size > 0) resolved = parsed;
-    }
-  } catch {
-    if (opts?.targetPid && opts.targetPid > 1) {
-      const chain = await traceLiveProcessChain(opts.targetPid, execFn);
-      if (chain.size > 0) resolved = chain;
+  const fullScan = async () => parsePsProcesses((await execFn("ps", ["-axo", PS_COLUMNS], psOpts)).stdout);
+  const { targetPid, foregroundPid } = opts ?? {};
+  let resolved = await fullScan().catch(() => map);
+  const degraded = targetPid && targetPid > 1 && !resolved.has(targetPid);
+  if (degraded) {
+    const seen = new Set<number>();
+    for (let pid = targetPid; seen.size < PS_PID_CHAIN_MAX_HOPS && !seen.has(pid);) {
+      const row = await liveProcessRow(pid, execFn);
+      if (!row) break;
+      seen.add(pid);
+      resolved.set(pid, row);
+      pid = row.ppid;
     }
   }
-  if (!resolved) {
-    try { resolved = parsePsProcesses((await execFn("ps", ["-axo", "pid=,ppid=,pgid=,tty=,etime=,comm="], psOpts)).stdout); } catch { resolved = map; }
+  if (!resolved.size) resolved = await fullScan().catch(() => map);
+  if (targetPid && targetPid > 1 && resolved.has(targetPid)) {
+    await annotateCodexHelpersInChain(resolved, targetPid, execFn, plat);
+    // A managed server's other clients are siblings, never proof of caller ancestry.
+    if (degraded && foregroundPid && !resolved.has(foregroundPid) && [...resolved.values()].some(row => row.managedDaemon)) {
+      const client = await liveProcessRow(foregroundPid, execFn);
+      // A lone PID query cannot establish a generic runtime's script identity.
+      if (client && /^codex$/i.test(client.name)) resolved.set(foregroundPid, client);
+    }
   }
-  if (opts?.targetPid && opts.targetPid > 1 && resolved.has(opts.targetPid)) await annotateCodexHelpersInChain(resolved, opts.targetPid, execFn, plat);
   return resolved;
 }
 

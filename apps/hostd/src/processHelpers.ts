@@ -5,9 +5,20 @@ export const PS_PID_CHAIN_TIMEOUT_MS = 2_000;
 export const PS_PID_CHAIN_MAX_HOPS = 16;
 const HELPER_ARGS = /^(?:"(?:[^"\r\n]*[\\/])?codex(?:\.exe)?"|(?:[^\s"]*[\\/])?codex(?:\.exe)?)\s+(app-server|sandbox|exec-server|mcp|--codex-run-as-[\w-]+)(?=\s|$)/i;
 
+/** POSIX ps can flatten an unquoted argv0. Only the exact OS path can disambiguate spaces. */
+function helperArgs(line: string, commPath?: string) {
+  if (commPath?.startsWith("/") && /\s/.test(commPath)) {
+    const argv0 = line.startsWith('"') ? '"' + commPath + '"' : commPath;
+    if (!commPath.endsWith("/codex") || !line.startsWith(argv0 + " ")) return;
+    line = "codex" + line.slice(argv0.length);
+  }
+  const match = HELPER_ARGS.exec(line);
+  if (match) return { token: match[1]!.toLowerCase(), tail: line.slice(match[0].length) };
+}
+
 /** Never search the rest of a prompt for embedded command lines. */
 export function extractInternalHelperToken(argsLine: string): string | undefined {
-  return HELPER_ARGS.exec(argsLine)?.[1]?.toLowerCase();
+  return helperArgs(argsLine)?.token;
 }
 
 export async function annotateCodexHelpersInChain(
@@ -36,11 +47,16 @@ export async function annotateCodexHelpersInChain(
       const m = /^\s*(\d+)\s+(.+)$/.exec(line);
       if (!m || !codexPids.has(Number(m[1]))) continue;
       const row = map.get(Number(m[1]))!;
-      const token = extractInternalHelperToken(m[2]!);
-      if (!token) continue;
-      row.helperToken = token;
-      if (token === "app-server" && m[2]!.split(/\s+--(?:\s|$)/, 1)[0]!.split(/\s+/).includes("--managed-daemon")) {
-        row.managedDaemon = true;
+      const helper = helperArgs(m[2]!, row.commPath);
+      if (!helper) continue;
+      row.helperToken = helper.token;
+      if (helper.token !== "app-server") continue;
+      for (const arg of helper.tail.trim().split(/\s+/)) {
+        if (arg === "--" || /["']/.test(arg)) break;
+        if (arg === "--managed-daemon") {
+          row.managedDaemon = true;
+          break;
+        }
       }
     }
   } catch { /* Without live argv, do not promote a path to a shared daemon. */ }

@@ -928,7 +928,8 @@ export class Host {
       if (next) next();
     }
   }
-  private readProcessTable = (targetPid?: number) => targetPid ? defaultListProcessParents(process.platform, { targetPid }) : this.processReads.get("processes", defaultListProcessParents);
+  private readProcessTable = (targetPid?: number, foregroundPid?: number) => targetPid
+    ? defaultListProcessParents(process.platform, { targetPid, foregroundPid }) : this.processReads.get("processes", defaultListProcessParents);
   private async refreshProcessViews() {
     const agents = this.agents;
     const roots = agents.filter(a => a.programPid && !a.isShell && !a.exitedToShell);
@@ -3104,10 +3105,9 @@ export class Host {
   }
 
   private async locateSelf(hint: SelfHint, writing = false, ticketed = false): Promise<Agent> {
-    if ((hint.generation || hint.nativeSession) && !this.sessionBindings.hasSubject(hint, this.agents)) {
-      await this.refreshHcAgentsOnce();
-    }
-    const processes = hint.pid ? await this.readProcessTable(hint.pid) : undefined;
+    if ((hint.generation || hint.nativeSession) && !this.sessionBindings.hasSubject(hint, this.agents)) await this.refreshHcAgentsOnce();
+    const foregroundPid = this.sessionBindings.daemonForegroundPid(hint, this.agents, this.deviceId, this.hc.terminals);
+    const processes = hint.pid ? await this.readProcessTable(hint.pid, foregroundPid) : undefined;
     return this.sessionBindings.locate({
       hint, writing, ticketed, deviceId: this.deviceId, agents: this.agents, terminals: this.hc.terminals, processes,
       paneTerminals: hint.pane ? this.herdr.agents.filter(a => a.pane_id === hint.pane).map(a => a.terminal_id) : undefined,

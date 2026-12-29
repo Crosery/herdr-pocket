@@ -105,16 +105,29 @@ function ancestor(agents: readonly Agent[], pid: number, rows: ReadonlyMap<numbe
   }
 }
 
+/** Both the probe and final lookup must use the same local terminal and thread. */
+const hasDaemonMarkers = (hint: SelfHint) => !hint.remote && !!hint.terminal && hint.nativeSession?.startsWith("codex:");
+
+function daemonCandidate(exact: Agent, terminals: Lookup["terminals"]): number | undefined {
+  if (exact.harness !== "codex" || exact.source !== "hc") return;
+  const term = terminals.get(exact.localId);
+  if (!term?.pid || term.state === "finished" || !exact.programPid || term.foreground?.pid !== exact.programPid ||
+      exact.dormant || exact.exitedToShell || exact.isShell) return;
+  return exact.programPid;
+}
+
 /** A shared server proves provenance, never which one of its clients issued the command. */
 function daemonClient(
   hint: SelfHint, exact: Agent | undefined, terminals: Lookup["terminals"], processes: ReadonlyMap<number, ProcessInfo>,
 ): Agent {
-  if (!hint.terminal || !hint.nativeSession?.startsWith("codex:") || !exact || exact.harness !== "codex" || exact.source !== "hc") {
+  if (!hasDaemonMarkers(hint) || !exact) {
     return unbound("shared daemon needs terminal and nativeSession for a local Codex agent");
   }
-  const term = terminals.get(exact.localId);
-  if (!term?.pid || term.state === "finished" || !exact.programPid || term.foreground?.pid !== exact.programPid ||
-      !processes.has(exact.programPid) || exact.dormant || exact.exitedToShell || exact.isShell) {
+  const pid = daemonCandidate(exact, terminals);
+  const client = pid && processes.get(pid);
+  // hc can still carry the last foreground snapshot after a return to shell.
+  // Accept the native executable or its Node/Bun CLI launcher, never a shell.
+  if (!client || !/^(?:codex|node|bun)(?:\.exe)?$/i.test(client.name) || client.helperToken) {
     return unbound("shared daemon needs a live terminal foreground");
   }
   return exact;
@@ -155,6 +168,16 @@ export class SessionBindings {
   hasSubject(hint: SelfHint, agents: readonly Agent[]): boolean {
     return agents.some(a => (!hint.nativeSession || a.sessionKey === hint.nativeSession)
       && (!hint.generation || this.launches.get(a.localId)?.generation === hint.generation));
+  }
+
+  /** A query target only. locate() independently rechecks live state after the async probe. */
+  daemonForegroundPid(hint: SelfHint, agents: readonly Agent[], deviceId: string, terminals: Lookup["terminals"]): number | undefined {
+    if (!hasDaemonMarkers(hint)) return;
+    const { terminal, session, nativeSession } = hint;
+    try {
+      const local = agents.filter(a => a.deviceId === deviceId);
+      return daemonCandidate(identifySelf(local, { terminal, session, nativeSession }), terminals);
+    } catch { return undefined; }
   }
 
   begin(enabled: boolean, argv: readonly string[]): string | undefined {
