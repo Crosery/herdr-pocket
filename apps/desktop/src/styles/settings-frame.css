@@ -1081,7 +1081,7 @@ html[data-app-focused="false"] .settings-frame .sf-page.sf-page-enter,
 }
 
 .settings-frame .sf-nav-list {
-  gap: 14px;
+  gap: 8px;
   padding: 2px 0 4px;
 }
 
@@ -1092,7 +1092,7 @@ html[data-app-focused="false"] .settings-frame .sf-page.sf-page-enter,
 }
 
 .sf-nav-group-label {
-  padding: 0 10px 3px;
+  padding: 0 10px 2px;
   font-size: calc(11.5px * var(--ts, 1));
   line-height: 16px;
   font-weight: 600;
@@ -1101,8 +1101,8 @@ html[data-app-focused="false"] .settings-frame .sf-page.sf-page-enter,
 }
 
 .settings-frame .sf-nav-item {
-  height: 34px;
-  min-height: 34px;
+  height: 31px;
+  min-height: 31px;
   padding: 0 10px;
   border-radius: 8px;
   font-size: calc(13px * var(--ts, 1));

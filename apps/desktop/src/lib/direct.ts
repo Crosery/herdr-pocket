@@ -55,6 +55,7 @@ export type { UdpPunchSignaler };
 
 export { formatDirectWsHost, canPortalUseWebRtc, canStreamUseDirectTransport, type DirectStreamPolicyInput, type PortalWebRtcPolicyInput };
 import { native, type LocalDirectBootstrap } from "./native";
+import { DIAL_LOCAL_BOOTSTRAP_MS } from "./localDirectSync";
 import { logger } from "./log";
 import { transportTraffic } from "./transportTraffic";
 
@@ -1937,16 +1938,7 @@ export class DirectLink {
     if (bootstrap.hostId !== to) throw new DirectError("offline", "本机直连引导不属于这台电脑");
     const auth = await deriveLocalDirectAuth(bootstrap.token);
     if (!auth) throw new DirectError("unsupported", "本机直连需要 WebCrypto");
-    const win = await dialCandidate(
-      "127.0.0.1",
-      bootstrap.port,
-      "",
-      auth.key,
-      DIAL_LOCAL_MS,
-      "127.0.0.1",
-      localDirectQuery(deviceId, auth),
-      to,
-    );
+    const win = await dialCandidate("127.0.0.1", bootstrap.port, "", auth.key, DIAL_LOCAL_BOOTSTRAP_MS, "127.0.0.1", localDirectQuery(deviceId, auth), to);
     return new DirectLink(to, win, handlers);
   }
 

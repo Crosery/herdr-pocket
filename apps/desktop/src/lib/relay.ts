@@ -53,6 +53,11 @@ export {
 };
 import { createIdentityProof } from "./h5Identity";
 import { canFailoverDirectToRelayNow, computeLocalDirectWaitCapMs } from "./olderHistoryResilience";
+import {
+  LOCAL_DIRECT_BOOTSTRAP_TIMEOUT_MS, shouldAcceptDirectAgentsPollResult, shouldBootstrapLocalDirectOnOpen,
+  shouldFallbackToRelayOfferOnLocalDialFail, shouldPollHostAgentsOverDirect, shouldPreserveDirectAgentsOnRelaySnapshot,
+  shouldVerifyDirectBeforeEmptyRelayAgents,
+} from "./localDirectSync";
 import { localHostIdStore, refreshLocalHostIdFast } from "./fonts";
 import { mergeOptimisticAgents } from "./optimisticAgents";
 import {
@@ -625,8 +630,6 @@ const TICK_MS = 5_000;
 const DIRECT_AGENTS_POLL_MS = 2_000;
 /** How long one such `agents.list` read may take before the next poll tries again. */
 const DIRECT_AGENTS_TIMEOUT_MS = 8_000;
-/** Per-RPC timeout (ms) for instant localhost cold-start bootstrap reads (`host.info` / `agents.list` / `spaces.list`). */
-const LOCAL_DIRECT_BOOTSTRAP_TIMEOUT_MS = 5_000;
 /** An open socket with no frame and no pong for this long is dead. */
 const SILENT_DEAD_MS = 2 * HEARTBEAT_MS;
 /** A watchdog tick this late means timers were throttled or the page was frozen, not that the link died. */
@@ -1418,9 +1421,16 @@ class SocketClient {
         }
         for (const hostId of snapshotHostIds) {
           const incoming = grouped[hostId];
-          if (survivingIds.has(hostId) && (!incoming || incoming.length === 0) && prev.agents[hostId]?.length) {
-            const preserved = mergeOptimisticAgents(hostId, prev.agents[hostId]!);
-            const reconciled = reconcileAgentList(prev.agents[hostId], preserved);
+          const surviving = this.isVerifiedDirectSurviving(hostId);
+          const snapDecision = shouldPreserveDirectAgentsOnRelaySnapshot({
+            incomingCount: incoming?.length ?? 0, prevCount: prev.agents[hostId]?.length ?? 0,
+            survivingLinkKind: surviving?.linkKind ?? null, relayHostOnline: this.relayOnlineByHost.get(hostId) === true,
+          });
+          if (snapDecision.triggerDirectPoll && surviving && !survivingIds.has(hostId)) {
+            survivingDirectHosts.push({ id: hostId, link: surviving });
+          }
+          if (snapDecision.preservePrev && prev.agents[hostId]?.length) {
+            const reconciled = reconcileAgentList(prev.agents[hostId], mergeOptimisticAgents(hostId, prev.agents[hostId]!));
             agents[hostId] = reconciled;
             this.spaceTopoSig.set(hostId, agentSpaceTopologySig(reconciled));
             continue;
@@ -1436,12 +1446,11 @@ class SocketClient {
         }
         liveStore.set({ hasSnapshot: true, devices, agents, rev: prev.rev + 1 });
         maybeAutoUpgradeLocalHost();
-        for (const hostId of offlineHostsToCheck) {
-          this.closeDirectForOfflineHost(hostId);
-        }
+        for (const hostId of offlineHostsToCheck) this.closeDirectForOfflineHost(hostId);
         for (const { id, link } of survivingDirectHosts) {
-          logger.info("link", `relay reports ${id} offline; keeping healthy ${link.linkKind} direct link`);
-          void this.pollHostAgentsOverDirect(id, link);
+          const force = this.relayOnlineByHost.get(id) === true;
+          if (!force) logger.info("link", `relay reports ${id} offline; keeping healthy ${link.linkKind} direct link`);
+          void this.pollHostAgentsOverDirect(id, link, force);
         }
         // Respect backoff for unreachable remote hosts across reconnects; local loopback still dials immediately.
         this.tryDirectAll(false);
@@ -1896,22 +1905,15 @@ class SocketClient {
   private applyHostAgents(deviceId: string, agents: Agent[], fromDirect = false): void {
     const prev = liveStore.get();
     const prevList = prev.agents[deviceId];
-    if (!fromDirect && agents.length === 0 && (prevList?.length ?? 0) > 0) {
-      const surviving = this.isVerifiedDirectSurviving(deviceId);
-      if (surviving) {
-        // Relay clears a host's agents right before emitting `device(online: false)` on a hostd flap.
-        // Verify directly over the surviving direct link before wiping the live list.
-        void this.pollHostAgentsOverDirect(deviceId, surviving, true);
-        return;
-      }
-    }
+    const surviving = !fromDirect && agents.length === 0 ? this.isVerifiedDirectSurviving(deviceId) : null;
+    const guard = shouldVerifyDirectBeforeEmptyRelayAgents({
+      fromDirect, incomingCount: agents.length, prevCount: prevList?.length ?? 0, survivingLinkKind: surviving?.linkKind ?? null,
+    });
+    if (guard.triggerDirectPoll && surviving) void this.pollHostAgentsOverDirect(deviceId, surviving, true);
+    if (guard.skipEmptyApply) return;
     const nextList = reconcileAgentList(prevList, mergeOptimisticAgents(deviceId, agents));
     if (nextList !== prevList) {
-      liveStore.set({
-        ...prev,
-        agents: { ...prev.agents, [deviceId]: nextList },
-        rev: prev.rev + 1,
-      });
+      liveStore.set({ ...prev, agents: { ...prev.agents, [deviceId]: nextList }, rev: prev.rev + 1 });
     }
     const nextTopoSig = agentSpaceTopologySig(nextList);
     const topoChanged = this.spaceTopoSig.get(deviceId) !== nextTopoSig;
@@ -1921,7 +1923,7 @@ class SocketClient {
     }
   }
 
-  /** Polls `agents.list` directly for a single host whose Relay push channel is absent or offline. */
+  /** Polls `agents.list` directly for a single host whose Relay push channel is absent, offline, or desynced. */
   private pollHostAgentsOverDirect(to: string, link: DirectLink, force = false): Promise<void> {
     if (this.closed || !link.open || this.directAgentsBusy.has(to)) return Promise.resolve();
     this.directAgentsBusy.add(to);
@@ -1929,30 +1931,34 @@ class SocketClient {
       .call("agents.list", { includeShells: true }, DIRECT_AGENTS_TIMEOUT_MS)
       .then((res) => {
         if (this.closed || this.direct.get(to) !== link) return;
-        if (!force && this.isRelayUp() && this.relayOnlineByHost.get(to) === true) return;
         const agents = agentsFromDirectList(to, res);
-        if (agents) this.applyHostAgents(to, agents, true);
+        if (!agents) return;
+        const accept = shouldAcceptDirectAgentsPollResult({
+          force, relayUp: this.isRelayUp(), relayHostOnline: this.relayOnlineByHost.get(to),
+          currentAgentCount: liveStore.get().agents[to]?.length ?? 0, incomingAgentCount: agents.length,
+        });
+        if (accept) this.applyHostAgents(to, agents, true);
       })
       .catch((e) => logger.debug("link.direct", `agents.list over direct link failed: ${(e as Error)?.message ?? String(e)}`))
-      .finally(() => {
-        this.directAgentsBusy.delete(to);
-      });
+      .finally(() => { this.directAgentsBusy.delete(to); });
   }
 
   /**
    * Agent changes reach the app as `agents` frames, and only the relay sends those. With the relay
-   * away — or while a specific host is offline on the relay but alive on a verified direct link —
-   * poll `agents.list` directly so agent lists never freeze.
+   * away — or while a specific host is offline/desynced on the relay but alive on a verified direct link —
+   * poll `agents.list` directly so agent lists never freeze or stay empty.
    */
   private pollAgentsOverDirect(): void {
-    if (this.closed) return;
-    if (this.direct.size === 0) return;
+    if (this.closed || this.direct.size === 0) return;
     const relayUp = this.isRelayUp();
-    if (relayUp && isWindowEffectivelyHidden()) return;
+    const hidden = isWindowEffectivelyHidden();
+    const snapAgents = liveStore.get().agents;
     for (const [to, link] of this.direct) {
-      if (!link.open) continue;
-      if (relayUp && this.relayOnlineByHost.get(to) !== false) continue;
-      void this.pollHostAgentsOverDirect(to, link);
+      const decision = shouldPollHostAgentsOverDirect({
+        linkOpen: link.open, linkKind: link.linkKind, relayUp, windowHidden: hidden,
+        relayHostOnline: this.relayOnlineByHost.get(to), currentAgentCount: snapAgents[to]?.length ?? 0,
+      });
+      if (decision.poll) void this.pollHostAgentsOverDirect(to, link, decision.force);
     }
   }
 
@@ -2054,16 +2060,17 @@ class SocketClient {
 
   private tryDirectAll(now: boolean): void {
     if (this.closed) return;
-    if (this.ws?.readyState !== WebSocket.OPEN) {
-      this.tryLocalDirect();
-      return;
-    }
+    if (this.ws?.readyState !== WebSocket.OPEN) { this.tryLocalDirect(); return; }
     const localId = localHostIdStore.get();
+    let triedLocal = false;
     for (const d of Object.values(liveStore.get().devices)) {
-      if (d.kind === "host" && d.online) {
-        this.tryDirect(d.id, now || (localId !== null && d.id === localId));
+      const isLocal = localId !== null && d.id === localId;
+      if (d.kind === "host" && (d.online || isLocal)) {
+        if (isLocal) triedLocal = true;
+        this.tryDirect(d.id, now || isLocal);
       }
     }
+    if (!triedLocal) this.tryLocalDirect();
   }
 
   forceDirectNow(to: string, manual = false): void {
@@ -2103,16 +2110,7 @@ class SocketClient {
     const knownLocal = native.available() && localHostIdStore.get() === to;
     if (!relayUp && !knownLocal) return false;
     const now = Date.now();
-    const t = this.directTry.get(to) ?? {
-      busy: false,
-      next: 0,
-      fails: 0,
-      stallEvictions: 0,
-      lastFailAt: 0,
-      lastStallEvictAt: 0,
-      lastPortalNudgeAt: 0,
-      lastError: null,
-    };
+    const t = this.directTry.get(to) ?? { busy: false, next: 0, fails: 0, stallEvictions: 0, lastFailAt: 0, lastStallEvictAt: 0, lastPortalNudgeAt: 0, lastError: null };
     this.directTry.set(to, t);
     const resetUdp = shouldResetNativeUdpBackoffOnRecovery({ hairpinBlockedUntil: t.hairpinBlockedUntil, nativeUdpBlockedUntil: t.nativeUdpBlockedUntil, now });
     if (resetUdp) { t.nativeUdpBlockedUntil = 0; t.nativeUdpStallEvictions = 0; }
@@ -2163,16 +2161,7 @@ class SocketClient {
     const knownLocal = native.available() && localHostIdStore.get() === to;
     // Without the relay only this computer's own hostd is reachable (loopback bootstrap).
     if (!relayUp && !knownLocal) return Promise.resolve(null);
-    const t = this.directTry.get(to) ?? {
-      busy: false,
-      next: 0,
-      fails: 0,
-      stallEvictions: 0,
-      lastFailAt: 0,
-      lastStallEvictAt: 0,
-      lastPortalNudgeAt: 0,
-      lastError: null,
-    };
+    const t = this.directTry.get(to) ?? { busy: false, next: 0, fails: 0, stallEvictions: 0, lastFailAt: 0, lastStallEvictAt: 0, lastPortalNudgeAt: 0, lastError: null };
     this.directTry.set(to, t);
     if (t.busy) return this.directInflight.get(to) ?? Promise.resolve(null);
     if (t.next === Infinity || (!now && Date.now() < t.next)) return Promise.resolve(null);
@@ -2204,6 +2193,7 @@ class SocketClient {
           getRelayRttMs: () => liveStore.get().rttMs ?? null,
         };
         let link: DirectLink | null = null;
+        let localBootstrapErr: unknown = null;
         if (preferLoopback && native.available()) {
           // Zero relay dependency: the 0600 bootstrap file hostd wrote for this computer.
           const boot = await native.localDirectBootstrap();
@@ -2211,13 +2201,16 @@ class SocketClient {
             try {
               link = await DirectLink.openLocal(to, boot, settingsStore.get().deviceId || "local-desktop", handlers);
             } catch (e) {
+              localBootstrapErr = e;
               logger.debug("link.direct", `loopback bootstrap dial failed: ${(e as Error)?.message ?? String(e)}`);
             }
           }
         }
         if (!link) {
-          if (this.ws?.readyState !== WebSocket.OPEN) {
-            throw new RelayError("offline", "当前未连上服务器，本机直连引导也不可用");
+          if (!shouldFallbackToRelayOfferOnLocalDialFail({
+            preferLoopback, relayUp: this.ws?.readyState === WebSocket.OPEN, relayHostOnline: this.relayOnlineByHost.get(to),
+          })) {
+            throw localBootstrapErr instanceof Error ? localBootstrapErr : new RelayError("offline", "本机直连暂时未响应，正在重试 127.0.0.1");
           }
           const skipDirectOffer = !preferLoopback && !native.available() && isHttpsOrigin();
           const offer = skipDirectOffer ? null : ((await this.relayCall(to, "direct.offer", {}, 8_000)) as DirectOffer);
@@ -2231,17 +2224,10 @@ class SocketClient {
             this.relayCall(to, "direct.udp_punch", punchParams, DIRECT_UDP_PUNCH_RPC_TIMEOUT_MS) as Promise<DirectUdpPunchResult>;
           link = await DirectLink.open(to, offer, handlers, { preferLoopback, signalWebRtc, signalUdpPunch, quietProbe: !preferLoopback && t.fails > 0, relayStunUrls: this.relayStunUrls });
         }
-        if (this.closed) {
-          link.close();
-          return null;
-        }
-        if (link.transportKind !== "webrtc") {
-          t.fails = 0;
-        }
-        t.next = 0;
-        t.lastError = null;
+        if (this.closed) { link.close(); return null; }
+        if (link.transportKind !== "webrtc") t.fails = 0;
+        t.next = 0; t.lastError = null;
         this.direct.set(to, link);
-        // Reads that cooled down after relay timeouts may go again right away over the new link.
         readCoalescer.resetHost(to);
         const nowAt = Date.now();
         liveStore.set((prev) => ({
@@ -2249,28 +2235,20 @@ class SocketClient {
           direct: { ...prev.direct, [to]: link.displayAddr },
           directMeta: {
             ...prev.directMeta,
-            [to]: {
-              addr: link.displayAddr,
-              linkKind: link.linkKind,
-              rttMs: link.getRttMs(),
-              connectedAt: nowAt,
-              lastError: null,
-              lastAttemptAt: nowAt,
-            },
+            [to]: { addr: link.displayAddr, linkKind: link.linkKind, rttMs: link.getRttMs(), connectedAt: nowAt, lastError: null, lastAttemptAt: nowAt },
           },
         }));
         logger.info("link", `direct link to ${liveStore.get().devices[to]?.name ?? to} via ${link.displayAddr}`);
         if (link.linkKind === "local") {
           const snap = liveStore.get();
-          if (!this.isRelayUp() || !snap.hasSnapshot || !snap.devices[to]?.online) {
-            void this.bootstrapLocalDirectHost(to, link);
-          }
+          if (shouldBootstrapLocalDirectOnOpen({
+            linkKind: link.linkKind, relayUp: this.isRelayUp(), hasSnapshot: snap.hasSnapshot,
+            deviceOnline: Boolean(snap.devices[to]?.online), relayHostOnline: this.relayOnlineByHost.get(to),
+            currentAgentCount: snap.agents[to]?.length ?? 0,
+          })) void this.bootstrapLocalDirectHost(to, link);
         }
-        if (link.transportKind === "webrtc") {
-          void this.verifyWebRtcBeforeRehome(to, link);
-        } else {
-          this.rehome(to);
-        }
+        if (link.transportKind === "webrtc") void this.verifyWebRtcBeforeRehome(to, link);
+        else this.rehome(to);
         return link;
       } catch (e) {
         t.fails += 1;
