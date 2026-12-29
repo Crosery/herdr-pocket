@@ -1,3 +1,6 @@
+/* Standalone renderers also need measurable glyphs; keep CSS out of the SSR component graph. */
+@import "./status-indicator.css";
+
 *,
 *::before,
 *::after {
