@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { Linking, Pressable, ScrollView, View } from "react-native";
 import { Text } from "react-native-paper";
 import { Stack, useLocalSearchParams } from "expo-router";
@@ -40,7 +40,7 @@ import { MobileSettingsQuickConnectSection } from "../../components/MobileSettin
 import { Row, RowDivider, Toggle, type RowIcon } from "../../components/rows";
 import { ConfigSnackbar, Field, Input, Pill } from "../../components/configParts";
 import { PocketButton, PocketChip, PocketChips, PocketSegmented, PocketSheet, RowAction } from "../../components/pocket";
-import { MobileFeishuBotCard } from "../../components/MobileFeishuBotCard";
+import type { MobileFeishuBotCardProps } from "../../components/MobileFeishuBotCard";
 import {
   MOBILE_SOCIAL_PLATFORMS,
   brandForMobileConnector,
@@ -191,6 +191,13 @@ export default function PluginsScreen() {
   }, [probeWindow, acApiKey, acBaseUrl, acKeyEnv, acModel, acProvider, acSupportsImages, acBypassProxy, assistantCfg,
     assistantModel, actionChainEnabled, actionChainBackend, actionChainHasApiKey, actionChainKeyPreview, actionChainInheritedFromAssistant]);
   const [activeSocial, setActiveSocial] = useState<MobileSocialPlatformSpec | null>(null);
+  const [FeishuCardComp, setFeishuCardComp] = useState<ComponentType<MobileFeishuBotCardProps> | null>(null);
+  useEffect(() => {
+    if (activeSocial?.id !== "feishu" || FeishuCardComp) return;
+    let alive = true;
+    void import("../../components/MobileFeishuBotCard").then((m) => { if (alive) setFeishuCardComp(() => m.MobileFeishuBotCard); }).catch(() => {});
+    return () => { alive = false; };
+  }, [activeSocial?.id, FeishuCardComp]);
   const [socialMode, setSocialMode] = useState<"qr" | "manual">("qr");
   const [socialQr, setSocialQr] = useState<MobileSocialProvisionAttemptView | null>(null);
   const [socialQrStarting, setSocialQrStarting] = useState(false);
@@ -205,20 +212,10 @@ export default function PluginsScreen() {
   const socialAttemptIdRef = useRef<string | null>(null);
   const socialStartSeqRef = useRef(0);
   const socialReturnTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-
   const allConnectors = useMemo(() => assistantCfg?.connectors ?? [], [assistantCfg?.connectors]);
-  const activeSocialConns = useMemo(
-    () => (activeSocial ? allConnectors.filter((c) => brandForMobileConnector(c) === activeSocial.id) : []),
-    [activeSocial, allConnectors],
-  );
+  const activeSocialConns = useMemo(() => (activeSocial ? allConnectors.filter((c) => brandForMobileConnector(c) === activeSocial.id) : []), [activeSocial, allConnectors]);
   const socialQrComplete = isSocialProvisionCompleteStatus(socialQr?.status);
-
-  const clearSocialReturnTimer = useCallback(() => {
-    if (socialReturnTimerRef.current !== null) {
-      clearTimeout(socialReturnTimerRef.current);
-      socialReturnTimerRef.current = null;
-    }
-  }, []);
+  const clearSocialReturnTimer = useCallback(() => { if (socialReturnTimerRef.current !== null) { clearTimeout(socialReturnTimerRef.current); socialReturnTimerRef.current = null; } }, []);
 
   useEffect(() => {
     if (!assistantCfg || assistantCfgStale) void loadConfig();
@@ -2240,9 +2237,7 @@ export default function PluginsScreen() {
               </Card>
             ) : null}
 
-            {activeSocial.id === "feishu" ? (
-              <MobileFeishuBotCard targetKind="main" assistantName={assistantCfg?.name || "小羊"} palette={p} onBindingChange={() => { void loadConfig(); }} />
-            ) : null}
+            {activeSocial.id === "feishu" && FeishuCardComp ? <FeishuCardComp targetKind="main" assistantName={assistantCfg?.name || "小羊"} palette={p} onBindingChange={() => { void loadConfig(); }} /> : null}
 
             <PocketSegmented compact segments={[{ value: "qr", label: "扫码接入" }, { value: "manual", label: "手动填凭证" }]} value={socialMode} onChange={(v) => {
                 const next = v as "qr" | "manual";
