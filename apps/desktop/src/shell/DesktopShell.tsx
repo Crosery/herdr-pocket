@@ -131,7 +131,7 @@ import { PureAssistantStage } from "../components/PureAssistantStage";
 import { QuotaAlertDock } from "../components/QuotaAlertDock";
 import { PROJECT_BOT_ENTER_EVENT, type ExtendedProjectBotRecord } from "../lib/projectBotClient";
 import { matchLiveAgentsForBot } from "../lib/botCollaborationClient";
-import { PeekOverlay, ShellMain, ShellPanel, ShellStatus, ShellTabs, requestClosePane, requestCloseShellTab } from "./ShellWork";
+import { PeekOverlay, ShellMain, ShellPanel, ShellStatus, ShellTabs, requestClosePane, requestCloseShellTab, useWorkbenchPressure } from "./ShellWork";
 import { clearPendingRemoteFocus, consumeRemoteChangedAgentModeKeys, resolveSyncedAgentPaneMode, syncedUiStateStore } from "../lib/uiStateSync";
 import {
   activeTabIdForSpace,
@@ -1201,6 +1201,7 @@ export const DesktopShell = memo(function DesktopShell({
   const toast = useToast();
   const palette = shellStore.use((s) => s.palette);
   const settingsOpen = shellStore.use((s) => s.settings !== null);
+  const memoryPressureLevel = useWorkbenchPressure();
   const browserHubOpen = shellStore.use((s) => s.browserHubOpen);
   const sidebarWidth = settingsStore.use((s) => s.sidebarWidth);
   const [create, setCreate] = useState<{ host: string | null; space: string | null; preferNewSpace?: boolean } | null>(null);
@@ -1433,11 +1434,9 @@ export const DesktopShell = memo(function DesktopShell({
     return () => {
       cancelled = true;
       unlistenMemoryPressure?.();
-      unlistenMemoryPressure = null;
       unlistenMemoryPressureClear?.();
-      unlistenMemoryPressureClear = null;
       unlistenWindowVisibility?.();
-      unlistenWindowVisibility = null;
+
       if (hiddenCleanupTimer !== null) window.clearTimeout(hiddenCleanupTimer);
       window.clearInterval(timer);
       window.removeEventListener("focus", onFocus);
@@ -2526,6 +2525,7 @@ export const DesktopShell = memo(function DesktopShell({
             <ShellTabs onNewTerminal={handleShellNewTerminal} onNewAgent={handleShellNewAgent} padForLights={collapsed} />
             <div className="v3-body">
               <ShellMain
+                memoryPressureLevel={memoryPressureLevel}
                 onNewTerminal={handleShellNewTerminal}
                 onNewAgent={handleShellNewAgent}
                 onSplitNewTerminal={handleShellSplitNewTerminal}

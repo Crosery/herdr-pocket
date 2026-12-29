@@ -17,12 +17,13 @@ import {
   PORTAL_VIEWER_LOG_MAX_PER_MIN,
   PORTAL_VIEWER_LOG_WINDOW_MS,
   type PortalFreezeCause,
+  type PortalInputAction,
   type PortalPulseMessage,
   type PortalViewerLogCategory,
   type PortalViewerLogEntry,
 } from "@herdr-pocket/protocol";
 
-/** Maximum consecutive automatic surface rebuilds without a newly rendered frame before stopping loop. */
+/** Maximum automatic surface rebuilds before a live frame sequence resumes. */
 export const PORTAL_FREEZE_MAX_AUTO_REBUILDS = 3;
 
 export interface FreezeBannerState {
@@ -35,7 +36,7 @@ export interface FreezeBannerState {
 
 export interface PortalFreezeWatchCallbacks {
   onBannerChange?: (banner: FreezeBannerState | null) => void;
-  onRebuildSurface?: (surfaceEpoch: number, cause: PortalFreezeCause) => void;
+  onRebuildSurface?: (surfaceEpoch: number, cause: PortalFreezeCause, config: Extract<PortalInputAction, { type: "config" }>) => void;
   onViewerLog?: (entry: PortalViewerLogEntry) => void;
 }
 
@@ -91,6 +92,7 @@ export class PortalFreezeWatch {
   private surfaceEpoch = 0;
   private lastAutoRebuildAtMs = 0;
   private consecutiveAutoRebuilds = 0;
+  private framesAtLastRebuild = 0;
   private activeBanner: FreezeBannerState | null = null;
   private startedAtMs: number;
 
@@ -127,7 +129,9 @@ export class PortalFreezeWatch {
     this.lastRenderedAtMs = t;
     this.lastPacketAtMs = Math.max(this.lastPacketAtMs, t);
     this.encoderFramesAdvancedAtMs = 0;
-    this.consecutiveAutoRebuilds = 0;
+    // A PiP recovery requests one still via portal.frame. Clear the visible
+    // warning on that paint, but only a subsequent paint proves continued flow.
+    if (this.renderedFrames > this.framesAtLastRebuild + 1) this.consecutiveAutoRebuilds = 0;
     if (this.activeBanner !== null) {
       this.activeBanner = null;
       this.callbacks.onBannerChange?.(null);
@@ -276,6 +280,7 @@ export class PortalFreezeWatch {
     ) {
       this.surfaceEpoch += 1;
       this.consecutiveAutoRebuilds += 1;
+      this.framesAtLastRebuild = this.renderedFrames;
       this.lastAutoRebuildAtMs = t;
       this.lastRenderedAtMs = t;
       this.lastPacketAtMs = 0;
@@ -289,7 +294,11 @@ export class PortalFreezeWatch {
         t,
         cause,
       );
-      this.callbacks.onRebuildSurface?.(this.surfaceEpoch, cause);
+      // Recreating a canvas cannot repair a missing video stream. Renegotiate
+      // image delivery on that subscription, even if no decoder was ever fed.
+      this.callbacks.onRebuildSurface?.(this.surfaceEpoch, cause, {
+        type: "config", keyframe: true, ...(cause === "video_lost" ? { videoCodecs: [] } : {}),
+      });
     }
 
     const copy = PORTAL_FREEZE_BANNER_COPY[cause];

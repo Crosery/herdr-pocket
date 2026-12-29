@@ -175,6 +175,8 @@ jobs:
       # The app is its own project, outside the root workspace.
       - run: pnpm install --frozen-lockfile --ignore-workspace
       - run: pnpm typecheck
+      - name: Check Chromium startup and warm the runner before browser gates
+        run: node ../../scripts/verify/prepare-chromium.mjs
       - run: pnpm test
       - name: Bug regression tests (mobile, theme parity, file browser/links & v0.3.19 UI redesign)
         run: node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test ../../tests/bugs/mobile-bugs.test.ts ../../tests/bugs/mobile-theme-complete-parity-bugs.test.ts ../../tests/bugs/mobile-file-browser-and-links-bugs.test.ts ../../tests/bugs/v0319-mobile-ui-redesign-and-occlusion-bugs.test.ts ../../tests/bugs/mobile-walkthrough-route-sync-bugs.test.ts
@@ -195,6 +197,8 @@ jobs:
           cache-dependency-path: apps/desktop/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
+      - name: Check Chromium startup and warm the runner before browser gates
+        run: node ../../scripts/verify/prepare-chromium.mjs
       - run: node --import ./test/_loader.mjs --test --test-concurrency=1 "test/*.test.ts"
       - name: Bug regression tests (desktop)
         working-directory: .

@@ -416,10 +416,10 @@ export function UiFontSettingsSection() {
   const toast = useToast();
   const fontFamily = useClientConfig().general.fontFamily;
   const catalog = useTerminalFontCatalog();
-  const webFallback = useMemo(() => detectInstalledUiFonts(), []);
+  // Only probe canvas metrics when the native catalog lacks this family list.
   const installed = useMemo(
-    () => (catalog?.uiFamilies && catalog.uiFamilies.length > 0 ? catalog.uiFamilies : webFallback),
-    [catalog?.uiFamilies, webFallback],
+    () => catalog?.uiFamilies?.length ? catalog.uiFamilies : detectInstalledUiFonts(),
+    [catalog?.uiFamilies],
   );
   const [previewTick, setPreviewTick] = useState(0);
   const loadUiFont = useCallback(async (fam: string) => {
@@ -458,10 +458,9 @@ export function TerminalSettingsSection() {
   const toast = useToast();
   const term = useClientConfig().terminal;
   const catalog = useTerminalFontCatalog();
-  const webFallback = useMemo(() => detectInstalledMonoFonts(), []);
   const installed = useMemo(
-    () => (catalog?.families && catalog.families.length > 0 ? catalog.families : webFallback),
-    [catalog, webFallback],
+    () => catalog?.families?.length ? catalog.families : detectInstalledMonoFonts(),
+    [catalog?.families],
   );
   const [previewTick, setPreviewTick] = useState(0);
   const loadTermFont = useCallback(

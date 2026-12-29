@@ -713,17 +713,15 @@ export function PortalRemoteStage({
       portalId: item.id,
       callbacks: {
         onBannerChange: setFreezeBanner,
-        onRebuildSurface: () => {
+        onRebuildSurface: (_epoch, _cause, config) => {
           preserveCanvasBeforeRebuild();
           rendererRef.current?.dispose();
           rendererRef.current = null;
           setCanvasEpoch((e) => e + 1);
-          if (videoDecoderRef.current?.isFallbackToImage()) {
-            void Promise.resolve(onSendInputRef.current({ type: "config", videoCodecs: [] })).catch(() => {});
-          } else {
-            videoDecoderRef.current?.reset();
-            void Promise.resolve(onSendInputRef.current({ type: "config", keyframe: true })).catch(() => {});
-          }
+          const decoder = videoDecoderRef.current;
+          if (decoder?.isFallbackToImage()) config.videoCodecs = [];
+          else decoder?.reset();
+          void Promise.resolve(onSendInputRef.current(config)).catch(() => {});
         },
         onViewerLog: sendViewerLog,
       },

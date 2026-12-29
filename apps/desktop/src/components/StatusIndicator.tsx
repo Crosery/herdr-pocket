@@ -4,7 +4,6 @@ import {
   type StatusIndicatorSkin,
 } from "@herdr-pocket/protocol";
 import { settingsStore, updateSettings } from "../lib/store";
-import "../styles/status-indicator.css";
 
 export type StatusIndicatorKind = "working" | "done" | "blocked" | "idle" | "offline";
 

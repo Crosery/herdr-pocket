@@ -4381,11 +4381,42 @@ const TabStage = memo(
   },
 );
 
+type WorkbenchPressure = "none" | "soft" | "hard";
+
+// The workbench unmounts in assistant mode. Listen in the persistent shell so
+// a remount cannot prewarm tabs before the next native pressure sample.
+export function useWorkbenchPressure(): WorkbenchPressure {
+  const [level, setLevel] = useState<WorkbenchPressure>("none");
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    // Kernel and process footprint have independent recovery signals. Retain
+    // each source's strongest level until *that* source announces recovery.
+    const active = new Map<"kernel" | "footprint", "hard" | "soft">();
+    const update = (event: Event) => {
+      const detail = (event as CustomEvent<{ source?: string; level?: string }>).detail;
+      const source = detail?.source === "macos-kernel" ? "kernel" : "footprint";
+      if (event.type === "pocket:memory-pressure-clear") active.delete(source);
+      else if (active.get(source) !== "hard") active.set(source, detail?.level === "soft" ? "soft" : "hard");
+      setLevel(active.get("kernel") === "hard" || active.get("footprint") === "hard"
+        ? "hard" : active.size ? "soft" : "none");
+    };
+    window.addEventListener("pocket:memory-pressure", update);
+    window.addEventListener("pocket:memory-pressure-clear", update);
+    return () => {
+      window.removeEventListener("pocket:memory-pressure", update);
+      window.removeEventListener("pocket:memory-pressure-clear", update);
+    };
+  }, []);
+  return level;
+}
+
 export const ShellMain = memo(function ShellMain({
+  memoryPressureLevel = "none",
   onNewTerminal,
   onNewAgent,
   onSplitNewTerminal,
 }: {
+  memoryPressureLevel?: WorkbenchPressure;
   onNewTerminal: () => void;
   onNewAgent: () => void;
   onSplitNewTerminal: (tabId: string, paneId: string, direction: SplitDirection) => void;
@@ -4407,48 +4438,14 @@ export const ShellMain = memo(function ShellMain({
   const keptAgentIdsRef = useRef<string[]>([]);
   const keptNonAgentIdsRef = useRef<string[]>([]);
   const [prewarmedIds, setPrewarmedIds] = useState<string[]>([]);
-  const [memoryPressureLevel, setMemoryPressureLevel] = useState<"none" | "soft" | "hard">("none");
-  const memoryPressureLevelRef = useRef<"none" | "soft" | "hard">("none");
+  const memoryPressureLevelRef = useRef(memoryPressureLevel);
   memoryPressureLevelRef.current = memoryPressureLevel;
-  const [pressureTrimNonce, setPressureTrimNonce] = useState(0);
   const [bootHydrated, setBootHydrated] = useState(false);
   const mountedCountRef = useRef(0);
-  const activeIdRef = useRef(activeId);
-  activeIdRef.current = activeId;
 
   useEffect(() => {
-    if (typeof window === "undefined") return;
-    const onMemoryPressure = (ev: Event) => {
-      const detailLevel = (ev as CustomEvent<{ level?: unknown }> | undefined)?.detail?.level;
-      const incoming: "soft" | "hard" = detailLevel === "soft" ? "soft" : "hard";
-      const nextLevel: "soft" | "hard" =
-        memoryPressureLevelRef.current === "hard" && incoming === "soft" ? "hard" : incoming;
-      memoryPressureLevelRef.current = nextLevel;
-      setMemoryPressureLevel(nextLevel);
-      const curActive = activeIdRef.current;
-      if (nextLevel === "hard") {
-        keptAgentIdsRef.current = curActive ? [curActive] : [];
-      } else {
-        const others = keptAgentIdsRef.current.filter((id) => id !== curActive);
-        keptAgentIdsRef.current = (curActive ? [curActive, ...others] : others).slice(
-          0,
-          SOFT_MEMORY_PRESSURE_HOT_AGENT_TABS,
-        );
-      }
-      setPrewarmedIds([]);
-      setPressureTrimNonce((n) => n + 1);
-    };
-    const onMemoryPressureClear = () => {
-      memoryPressureLevelRef.current = "none";
-      setMemoryPressureLevel("none");
-    };
-    window.addEventListener("pocket:memory-pressure", onMemoryPressure);
-    window.addEventListener("pocket:memory-pressure-clear", onMemoryPressureClear);
-    return () => {
-      window.removeEventListener("pocket:memory-pressure", onMemoryPressure);
-      window.removeEventListener("pocket:memory-pressure-clear", onMemoryPressureClear);
-    };
-  }, []);
+    if (memoryPressureLevel !== "none") setPrewarmedIds(prev => prev.length ? [] : prev);
+  }, [memoryPressureLevel]);
 
   const pressureCapOpts = useMemo(
     () => ({
@@ -4503,10 +4500,10 @@ export const ShellMain = memo(function ShellMain({
         ordered.push(id);
       }
     }
-    const next = ordered.slice(0, MAX_KEPT_AGENT_TABS);
+    const next = ordered.slice(0, memoryPressureLevel === "none" ? MAX_KEPT_AGENT_TABS : resolveHotAgentTabCap(pressureCapOpts));
     keptAgentIdsRef.current = next;
     return next;
-  }, [activeId, agentTabIds, prewarmedIds, pressureTrimNonce]);
+  }, [activeId, agentTabIds, prewarmedIds, memoryPressureLevel, pressureCapOpts]);
 
   const keptNonAgentIds = useMemo(() => {
     const pruned = keptNonAgentIdsRef.current.filter((id) => retainableNonAgentTabIds.has(id));
@@ -4603,7 +4600,7 @@ export const ShellMain = memo(function ShellMain({
         paneCountByTab,
         maxHotTotalPanes: resolveHotTotalPaneCap(pressureCapOpts),
       }),
-    [activeId, bootHydrated, keptAgentIds, keptNonAgentIds, paneCountByTab, pressureCapOpts, pressureTrimNonce],
+    [activeId, bootHydrated, keptAgentIds, keptNonAgentIds, paneCountByTab, pressureCapOpts],
   );
 
   const mountedTabs = useMemo(

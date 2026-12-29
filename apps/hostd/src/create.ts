@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { HERDR_COMMANDS, type HerdrCommand, type HerdrDoc, type LaunchOption, type SpaceInfo } from "@herdr-pocket/protocol";
 import {
   CloseTargetError, collectTerminalIdsFromRoot, editCloseDocument, findSpace, finishTerminals,
@@ -95,7 +95,7 @@ export function commonBins(home = homedir()): string[] {
     `${h}/bin`,
     "/opt/homebrew/bin",
     "/usr/local/bin",
-    ...(process.env.PATH ?? "").split(":").filter(Boolean),
+    ...(process.env.PATH ?? "").split(delimiter).filter(Boolean),
   ];
 }
 

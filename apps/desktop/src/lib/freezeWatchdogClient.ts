@@ -196,7 +196,7 @@ export function makeLagTracker(opts: LagTrackerOptions): LagTrackerHandle {
 /** Emits a structured `perf.freeze` telemetry record at `warn` level so it flushes immediately to disk/relay without polluting `console.error`. */
 export function reportDesktopJsLagFreeze(
   blockMs: number,
-  shell: { pagePath: string; totalTabs: number },
+  shell: { pagePath: string; totalTabs: number; mountedTabs?: number },
 ): void {
   const rt = getWatchdogRuntimeContext();
   logger.warn("perf.freeze", `main thread blocked ${blockMs}ms`, {
@@ -206,12 +206,13 @@ export function reportDesktopJsLagFreeze(
     lastClickLabel: rt.lastClickLabel || undefined,
     activePreview: rt.activePreview ?? undefined,
     totalTabs: shell.totalTabs,
+    mountedTabs: shell.mountedTabs,
     wvRssMb: rt.wvRssMb ?? undefined,
   });
 }
 
 export function startDesktopFreezeWatchdogClient(opts: {
-  readShellInfo: () => { pagePath: string; activeTabKind: string; totalTabs: number; activeFileExt?: string };
+  readShellInfo: () => { pagePath: string; activeTabKind: string; totalTabs: number; mountedTabs?: number; activeFileExt?: string };
   sendHeartbeat?: (ctx: NativeHeartbeatPayload) => Promise<void> | void;
 }): () => void {
   const onMemPressure = (ev: Event) => {

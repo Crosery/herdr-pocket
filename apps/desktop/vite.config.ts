@@ -23,7 +23,9 @@ export default defineConfig(({ mode }) => {
   const isHarmony = mode === "harmony";
   const isWeb = mode === "web" || process.env.POCKET_WEB_TARGET === "relay";
   return {
-    plugins: [react(), sanitizeWorkerJSDocUrls()],
+    // An isolated Vite cache can live outside node_modules. Its pre-bundled
+    // dependencies are already transformed and must not run through React Refresh.
+    plugins: [react({ exclude: /\/deps(?:_temp_[^/]+)?\/[^/]+\.js$/ }), sanitizeWorkerJSDocUrls()],
     esbuild: {
       // Pass a serialized string so Vite skips per-file tsconfig discovery across
       // sibling workspaces (e.g. apps/mobile/tsconfig.json extending expo/tsconfig.base

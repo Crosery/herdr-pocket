@@ -314,7 +314,7 @@
   transition: color 120ms ease, background-color 140ms ease;
 }
 
-@media (hover: hover) and (pointer: fine) {
+@media (hover: hover) and (pointer: fine), (pointer: none) {
   .assistant-pane-root[data-conversation] .pk-trace-motion .ctv-root.mode-deepseek .ctv-ds-head-btn {
     min-height: 30px;
   }

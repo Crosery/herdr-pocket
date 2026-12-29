@@ -16,6 +16,7 @@ import {
   type QuotaFocusTier,
   type UsageRow,
 } from "@herdr-pocket/protocol";
+import { windowsQuotaCliCandidates, WINDOWS_EXECUTABLE_EXTS } from "./windowsQuotaCli.ts";
 import { commonBins, findPrograms } from "./create.ts";
 import { harnessId } from "./uniflo.ts";
 import { measureHostStage } from "./hostStages.ts";
@@ -49,8 +50,6 @@ const MIN_VALID_RESET_EPOCH_MS = Date.UTC(2000, 0, 1);
 const MAX_AGY_GROUP_TAG_LEN = 20;
 /** POSIX file mode bitmask checking execute permission (user/group/other). */
 const POSIX_EXEC_MODE_MASK = 0o111;
-/** Executable file extensions probed per directory on Windows. */
-const WINDOWS_EXECUTABLE_EXTS = [".exe", ".cmd", ".bat", ""] as const;
 /** Email redaction visible prefix length and mask suffix. */
 const EMAIL_VISIBLE_PREFIX_CHARS = 2;
 const EMAIL_MASK_SUFFIX = "***";
@@ -3619,42 +3618,25 @@ async function resolveQuotaCliCandidatesAsync(name: QuotaCliName, epoch: number)
   const isWin = process.platform === "win32";
   const cached = binPathCache.get(name);
   const hasFreshCache = Boolean(cached && Date.now() - cached.at < BIN_PATH_CACHE_MS);
-  const syncCandidates = resolveQuotaCliCandidates(name);
-
-  const ordered: string[] = [];
-  const seenCanonical = new Set<string>();
-  const pushCandidate = (candidate: string) => {
-    if (!isExecutableCandidate(candidate, isWin)) return;
-    let canonical: string;
-    try {
-      canonical = realpathSync(candidate);
-    } catch {
-      canonical = normalize(candidate);
-    }
-    if (seenCanonical.has(canonical)) return;
-    seenCanonical.add(canonical);
-    ordered.push(candidate);
-  };
-
-  if (hasFreshCache && cached?.bin) {
-    pushCandidate(cached.bin);
+  if (isWin) {
+    const hits = await windowsQuotaCliCandidates(name, {
+      preferred: hasFreshCache ? cached?.bin ?? undefined : undefined,
+      skipFallback: hasFreshCache && cached?.bin === null,
+    });
+    if (!hits.length && !hasFreshCache && epoch === quotaCacheEpoch) binPathCache.set(name, { at: Date.now(), bin: null });
+    return hits;
   }
-  for (const candidate of syncCandidates) {
-    pushCandidate(candidate);
+  const ordered = resolveQuotaCliCandidates(name);
+  if (hasFreshCache && cached?.bin && isExecutableCandidate(cached.bin, false)) {
+    const canonical = (file: string) => {
+      try { return realpathSync(file); } catch { return normalize(file); }
+    };
+    const preferred = canonical(cached.bin);
+    return [cached.bin, ...ordered.filter(file => canonical(file) !== preferred)];
   }
-  if (ordered.length > 0) {
-    return ordered;
-  }
-
-  if (hasFreshCache && cached?.bin === null) {
-    return [];
-  }
-
-  const found = await findPrograms([name]);
-  const shellBin = found.get(name) ?? null;
-  if (shellBin) {
-    pushCandidate(shellBin);
-  }
+  if (ordered.length || (hasFreshCache && cached?.bin === null)) return ordered;
+  const shellBin = (await findPrograms([name])).get(name);
+  if (shellBin && isExecutableCandidate(shellBin, false)) ordered.push(shellBin);
   if (ordered.length === 0 && epoch === quotaCacheEpoch) {
     binPathCache.set(name, { at: Date.now(), bin: null });
   }

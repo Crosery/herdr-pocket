@@ -1,7 +1,7 @@
 import { activeTabIdForSpace, shellStore, tabLeaves } from "../shell/shellStore";
 import { recordLastClickLabel, startDesktopFreezeWatchdogClient } from "./freezeWatchdogClient";
 import { logger } from "./log";
-import { allAgents, liveStore, lookupAgentByKey } from "./store";
+import { getAgentByKeyIndex, liveStore } from "./store";
 export { makeLagTracker, setActivePreviewContext, setActiveUploadContext, adjustInFlightRpcCount } from "./freezeWatchdogClient";
 
 export interface FrameStats {
@@ -291,25 +291,24 @@ function summarizeRpcWindow(): Record<string, unknown> {
   };
 }
 
-function collectShellContext() {
+export function collectShellContext() {
   const shell = shellStore.get();
-  const live = liveStore.get();
-  const all = allAgents(live.agents);
-  const byKey = new Map(all.map((a) => [a.key, a] as const));
-  const lookup = (k: string) => byKey.get(k);
-  const activeTabId = activeTabIdForSpace(shell, lookup, live.spaces);
-  const activeTab = shell.tabs.find((t) => t.id === activeTabId) ?? null;
+  const live = liveStore.get(), byKey = getAgentByKeyIndex(live.agents);
+  const mountedTabs = mountedTabsCountProvider?.() ?? 0;
+  const activeTabId = mountedTabs ? activeTabIdForSpace(shell, k => byKey.get(k), live.spaces) : null;
+  const activeTab = activeTabId ? shell.tabs.find(t => t.id === activeTabId) : null;
   const leaves = activeTab ? tabLeaves(activeTab) : [];
   let termPanes = 0;
   let chatPanes = 0;
   for (const leaf of leaves) {
     if (leaf.content.kind !== "agent") continue;
-    const ag = lookupAgentByKey(live.agents, leaf.content.agentKey);
+    const ag = byKey.get(leaf.content.agentKey);
     const mode = leaf.content.mode ?? (ag?.isShell ? "term" : "chat");
     if (mode === "term") termPanes += 1;
     else chatPanes += 1;
   }
-  const workingAgents = all.filter((a) => a.status === "working").length;
+  let workingAgents = 0;
+  for (const agent of byKey.values()) if (agent.status === "working") workingAgents++;
   return {
     layout: {
       isSplit: leaves.length > 1,
@@ -317,10 +316,10 @@ function collectShellContext() {
       termPanes,
       chatPanes,
       webglTerminals: webglCountProvider(),
-      mountedTabs: mountedTabsCountProvider ? mountedTabsCountProvider() : Math.min(shell.tabs.length, 6),
+      mountedTabs,
       totalTabs: shell.tabs.length,
     },
-    totalAgents: all.length,
+    totalAgents: byKey.size,
     workingAgents,
     ...(typeof window !== "undefined"
       ? {
@@ -536,15 +535,16 @@ export function startDesktopPerfTelemetry(): () => void {
   const stopFreezeWatchdog = startDesktopFreezeWatchdogClient({
     readShellInfo: () => {
       const shell = shellStore.get(), live = liveStore.get();
-      const byKey = new Map(allAgents(live.agents).map((a) => [a.key, a] as const));
-      const activeId = activeTabIdForSpace(shell, (k) => byKey.get(k), live.spaces);
+      const mountedTabs = mountedTabsCountProvider?.() ?? 0;
+      const byKey = getAgentByKeyIndex(live.agents);
+      const activeId = mountedTabs ? activeTabIdForSpace(shell, k => byKey.get(k), live.spaces) : null;
       const tab = shell.tabs.find((t) => t.id === activeId);
       const leaves = tab ? tabLeaves(tab) : [];
       const leaf = (tab?.split?.focusedPaneId ? leaves.find((l) => l.id === tab.split!.focusedPaneId) : undefined) ?? leaves[0];
       return {
         pagePath: typeof window !== "undefined" ? window.location?.pathname || "/" : "/",
         activeTabKind: leaf?.content.kind ?? "idle",
-        totalTabs: shell.tabs.length,
+        totalTabs: shell.tabs.length, mountedTabs,
         activeFileExt: leaf?.content.kind === "file" ? leaf.content.path : undefined,
       };
     },

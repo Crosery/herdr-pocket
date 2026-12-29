@@ -973,6 +973,9 @@ pub mod mac_vt {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+mod worker_reaper;
+
 #[cfg(target_os = "macos")]
 mod mac {
     use crate::local_term::{base64_decode, base64_encode};
@@ -1070,10 +1073,6 @@ mod mac {
         Some(hostd_state_dir()?.join("bin").join("hp-mac-portal-v3"))
     }
 
-    /// Minimum idle grace (seconds) before force-reaping an active portal worker while the main
-    /// window is visible, preventing telemetry pressure sweeps from killing in-use workers at 0..1s.
-    const FORCE_REAP_VISIBLE_ACTIVE_GRACE_SECS: u64 = 10;
-
     pub(super) fn is_allowed_subcommand(cmd: &str) -> bool {
         matches!(
             cmd,
@@ -1165,7 +1164,7 @@ mod mac {
     }
 
     /// Reaps persistent `hp-mac-portal-v3` workers that have been idle longer than the visibility
-    /// TTL (or immediately when `force` is true, e.g. under hard memory pressure).
+    /// TTL (or after the active grace period under hard memory pressure).
     /// Returns the number of worker processes stopped.
     pub fn reap_idle_workers(force: bool) -> usize {
         let now = Instant::now();
@@ -1183,13 +1182,7 @@ mod mac {
             };
             let should_reap = slot.worker.as_ref().is_some_and(|w| {
                 let idle_for = now.saturating_duration_since(w.last_used);
-                if force
-                    && window_visible
-                    && idle_for < Duration::from_secs(FORCE_REAP_VISIBLE_ACTIVE_GRACE_SECS)
-                {
-                    return false;
-                }
-                crate::energy::should_reap_portal_worker(idle_for, force, window_visible)
+                super::worker_reaper::eligible(idle_for, force, window_visible)
             });
             if should_reap {
                 if let Some(old) = slot.worker.take() {
