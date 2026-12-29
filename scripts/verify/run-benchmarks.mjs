@@ -76,6 +76,11 @@ const SUITES = [
     title: "插件 SDK v1 全量契约 + 生图/生视频/表情包跨插件联动 + 红队安全基准（15 插件）",
     file: "tests/e2e/plugin-sdk-and-media-composition.bench.test.ts",
   },
+  {
+    id: "feishu-scenario-multibot",
+    title: "飞书多助理独立建号/漂移同步 + 纯模型共享仲裁 + 话题内双通路防环接力基准（B1–B5 真实传输）",
+    file: "tests/e2e/feishu-scenario-multibot.bench.test.ts",
+  },
 ];
 
 const { values } = parseArgs({

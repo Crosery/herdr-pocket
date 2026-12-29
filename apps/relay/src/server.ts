@@ -160,6 +160,9 @@ import { DingtalkBridgeManager } from "./assistant/dingtalkBridge.ts";
 import { FeishuBridgeManager, type FeishuRegion } from "./assistant/feishuBridge.ts";
 import { FeishuUserOAuthManager } from "./assistant/feishuUserOAuth.ts";
 import { handleSocialProvisionAndFeishuOAuthRoutes } from "./assistant/feishuUserOAuthRoutes.ts";
+import { createRelayFeishuScenario, handleFeishuScenarioRoutes } from "./assistant/feishuScenarioRoutes.ts";
+import type { FeishuScenarioCoordinator } from "./assistant/feishuScenario.ts";
+import type { ArbiterModelCapabilityDescriptor } from "./assistant/feishuReplyArbiter.ts";
 import { QqBridgeManager } from "./assistant/qqBridge.ts";
 import { SocialProvisioner } from "./assistant/socialProvision.ts";
 import { WechatBridgeManager } from "./assistant/wechatBridge.ts";
@@ -267,7 +270,7 @@ export interface RelayOptions {
   stunPort?: number | null; stunHost?: string; stunPublicUrls?: string[];
   /** Optional injectable connector probes & dynamic/QR/OAuth fetch overrides for deterministic zero-network testing. */
   connectorProbe?: ConnectorProbeFn; connectorDynamicFetch?: typeof fetch; connectorDynamicLookup?: LookupFn; githubOAuthClientId?: string; connectorQuickAuthFetch?: typeof fetch; connectorQuickAuthLookup?: LookupFn; connectorQuickAuthPollIntervalMs?: number;
-  socialProvisionFetch?: typeof fetch; socialProvisionPollIntervalMs?: number; feishuUserOAuthFetch?: typeof fetch; feishuUserOAuthPollIntervalMs?: number; feishuBridgeFetch?: typeof fetch;
+  socialProvisionFetch?: typeof fetch; socialProvisionPollIntervalMs?: number; feishuUserOAuthFetch?: typeof fetch; feishuUserOAuthPollIntervalMs?: number; feishuBridgeFetch?: typeof fetch; feishuBridgeBaseUrl?: string; feishuBridgeReconnectBaseMs?: number; feishuArbiterLlm?: Llm; feishuExecutorLlm?: Llm; feishuArbiterDeadlineMs?: number; feishuArbiterCoalesceMs?: number; feishuProbeModelCapability?: () => ArbiterModelCapabilityDescriptor; feishuClock?: () => number;
   pluginModelFetchImpl?: typeof fetch; pluginModelLookup?: LookupFn; pluginModelAllowTestLoopbackOrigins?: ReadonlySet<string>; pluginModelSyncIntervalMs?: number;
   /** Official server hardening options (OSS CDN offload, OAuth 2.0 login, E2EE vault, fast file transfer). */
   official?: OfficialServerOptions;
@@ -455,6 +458,7 @@ export class Relay {
   readonly connectorSetupFlow: ConnectorSetupFlow;
   readonly connectorQuickAuth!: ConnectorQuickAuthManager;
   readonly feishuUserOAuth!: FeishuUserOAuthManager;
+  readonly feishuScenario!: FeishuScenarioCoordinator;
   private feishuBridge!: FeishuBridgeManager;
   private wechatBridge!: WechatBridgeManager;
   private qqBridge!: QqBridgeManager;
@@ -496,10 +500,19 @@ export class Relay {
         const nextConnectors = matchIdx >= 0 ? existing.map((c, idx) => (idx === matchIdx ? saved : c)) : [...existing, saved];
         this.connectorSetupFlow.beginExternalConnect(savedId);
         try {
+          if (payload.kind === "feishu" && payload.target && this.feishuScenario) {
+            this.feishuScenario.completeProvisionedBinding(savedId, payload);
+          }
           const said = this.applyConnectorWithSecretRollback(savedId, payload.credentials, nextConnectors, actor);
           this.reconfigure("config", actor, `social provision: ${said}`, {
-            welcomeFeishuConnectorIds: payload.kind === "feishu" && payload.credentials ? new Set([savedId]) : undefined,
+            welcomeFeishuConnectorIds: payload.kind === "feishu" && payload.credentials && !payload.target ? new Set([savedId]) : undefined,
           });
+        } catch (err) {
+          if (payload.kind === "feishu" && payload.target && this.feishuScenario) {
+            const b = this.feishuScenario.store.getBindingByConnector(savedId);
+            if (b) this.feishuScenario.store.revokeBinding(b.bindingId);
+          }
+          throw err;
         } finally {
           this.connectorSetupFlow.endExternalConnect(savedId);
         }
@@ -852,62 +865,43 @@ export class Relay {
       onEvent: (ev) => this.events.record(ev), ...opts.portalStream,
     });
     this.feishuBridge = new FeishuBridgeManager({
-      getSecret: (id) => {
-        const rec = this.config.getConnectorSecret(id);
-        return rec?.kind === "feishu" ? rec : null;
-      },
+      getSecret: (id) => { const rec = this.config.getConnectorSecret(id); return rec?.kind === "feishu" ? rec : null; },
       saveSecret: (id, secret, actor) => this.config.setConnectorSecret(id, secret, actor),
       getUserAccessToken: (id) => this.feishuUserOAuth.getValidUserAccessToken(id),
       resolveFallbackUserOAuthConnectorId: () => this.feishuUserOAuth.getFirstAuthorizedConnectorId(),
+      interceptInboundEvent: (ctx) => this.feishuScenario?.handleBridgeInbound(ctx) ?? false,
+      ...(opts.feishuBridgeBaseUrl ? { baseUrlOverride: opts.feishuBridgeBaseUrl } : {}),
       ...(opts.feishuBridgeFetch ? { fetchImpl: opts.feishuBridgeFetch } : {}),
+      ...(opts.feishuBridgeReconnectBaseMs !== undefined ? { reconnectBaseMs: opts.feishuBridgeReconnectBaseMs } : {}),
+      ...(opts.feishuClock ? { now: opts.feishuClock } : {}),
       onMetadataUpdated: (connectorId, patch) => {
         const cur = this.eff.view.connectors ?? [];
-        const target = cur.find((c) => c.id === connectorId);
-        if (!target) return;
-        const nextConnectors = cur.map((c) =>
-          c.id === connectorId
-            ? {
-                ...c,
-                ...(patch.botName ? { botName: patch.botName } : {}),
-                ...(patch.ownerPaired !== undefined ? { ownerPaired: patch.ownerPaired } : {}),
-                ...(patch.region ? { region: patch.region } : {}),
-              }
-            : c,
-        );
-        try {
-          this.config.apply({ rev: this.eff.view.rev, connectors: nextConnectors }, "feishu-bridge");
-          this.eff = this.config.effective();
-        } catch {
-          // Ignore concurrent rev conflict; next read still enriches live state from secret store.
-        }
+        if (!cur.some((c) => c.id === connectorId)) return;
+        const nextConnectors = cur.map((c) => c.id === connectorId ? { ...c, ...(patch.botName ? { botName: patch.botName } : {}), ...(patch.ownerPaired !== undefined ? { ownerPaired: patch.ownerPaired } : {}), ...(patch.region ? { region: patch.region } : {}) } : c);
+        try { this.config.apply({ rev: this.eff.view.rev, connectors: nextConnectors }, "feishu-bridge"); this.eff = this.config.effective(); } catch {}
       },
       askAssistant: async (req) => {
         const res = await this.assistant.ingestChannelMessage({
           text: req.text,
-          origin: req.origin ?? {
-            channel: "feishu",
-            chatType: req.isGroup ? "group" : "dm",
-            senderId: req.senderOpenId,
-            threadId: req.chatId,
-            ...(req.messageId ? { externalMessageId: req.messageId } : {}),
-            connectorId: req.connectorId,
-            channelLabel: req.channelLabel,
-            direction: "inbound",
-          },
+          origin: req.origin ?? { channel: "feishu", chatType: req.isGroup ? "group" : "dm", senderId: req.senderOpenId, threadId: req.threadId ?? req.chatId, ...(req.messageId ? { externalMessageId: req.messageId } : {}), connectorId: req.connectorId, channelLabel: req.channelLabel, direction: "inbound" },
           senderRole: req.isOwner === true ? "owner" : "external",
-          isMentioned: true,
+          isMentioned: req.mentionedBot ?? !req.isGroup,
         });
         return res.reply;
       },
-      onStateChanged: () => {
-        if (!this.closing) {
-          this.syncSocialOutboundAdapters();
-          this.toViewers({ type: "assistant_config", rev: this.eff.view.rev, by: "feishu-bridge", what: "config" });
-        }
-      },
-      onEvent: (level, msg, data) => {
-        this.events.record({ kind: "assistant.feishu", level, msg, ...(data ? { data } : {}) });
-      },
+      onStateChanged: () => { if (!this.closing) { this.syncSocialOutboundAdapters(); this.toViewers({ type: "assistant_config", rev: this.eff.view.rev, by: "feishu-bridge", what: "config" }); } },
+      onEvent: (level, msg, data) => { this.events.record({ kind: "assistant.feishu", level, msg, ...(data ? { data } : {}) }); },
+    });
+    this.feishuScenario = createRelayFeishuScenario({
+      store: this.store, config: this.config, assistant: this.assistant, feishuBridge: this.feishuBridge, socialProvisioner: this.socialProvisioner,
+      resolveArbiterLlm: () => opts.feishuArbiterLlm ?? opts.sideLlm ?? this.buildSubLlm() ?? this.buildLlm() ?? null,
+      ...(opts.feishuExecutorLlm ? { resolveExecutorLlm: () => opts.feishuExecutorLlm! } : {}),
+      ...(opts.feishuProbeModelCapability ? { probeModelCapability: opts.feishuProbeModelCapability } : {}),
+      ...(opts.feishuBridgeFetch ? { fetchImpl: opts.feishuBridgeFetch } : {}),
+      ...(opts.feishuArbiterDeadlineMs !== undefined ? { arbiterDeadlineMs: opts.feishuArbiterDeadlineMs } : {}),
+      ...(opts.feishuArbiterCoalesceMs !== undefined ? { arbiterCoalesceMs: opts.feishuArbiterCoalesceMs } : {}),
+      ...(opts.feishuClock ? { now: opts.feishuClock } : {}),
+      onEvent: (level, msg, data) => { this.events.record({ kind: "assistant.feishu.scenario", level, msg, ...(data ? { data } : {}) }); },
     });
 
     const patchConnectorMetadata = (
@@ -1462,6 +1456,7 @@ export class Relay {
     this.connectorSetupFlow.dispose();
     this.portalStreams.close(); disposeRelayHostGrace(this);
     for (const s of this.streams.values()) disposeStreamPortalQueues(s);
+    this.feishuScenario?.close();
     this.feishuBridge?.close();
     this.wechatBridge?.close();
     this.qqBridge?.close();
@@ -3784,9 +3779,13 @@ export class Relay {
       }
       return;
     }
+    if (await handleFeishuScenarioRoutes({
+      req, res, path, actorName: auth === "admin" ? "admin" : auth.name,
+      coordinator: this.feishuScenario, socialProvisioner: this.socialProvisioner, readJson, sendJson, sendError,
+    })) return;
     if (await handleSocialProvisionAndFeishuOAuthRoutes({
       req, res, path, actorName: auth === "admin" ? "admin" : auth.name,
-      socialProvisioner: this.socialProvisioner, feishuUserOAuth: this.feishuUserOAuth, readJson, sendJson, sendError,
+      socialProvisioner: this.socialProvisioner, feishuUserOAuth: this.feishuUserOAuth, feishuScenario: this.feishuScenario, readJson, sendJson, sendError,
     })) return;
     if (req.method === "POST" && path === "/v1/assistant/connectors/ingest") {
       const body = (await readJson(req, 64 * 1024)) ?? {};

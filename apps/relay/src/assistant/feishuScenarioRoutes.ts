@@ -1,0 +1,332 @@
+/**
+ * Authenticated HTTP Route Dispatcher for T-072 Feishu Scenario, Per-Bot Provisioning,
+ * Identity Drift Sync, Room Policy, Group Discovery, and Multi-Bot Invite APIs.
+ *
+ * Implements ALL 8 endpoints in the locked T-072 API Contract plus backward-compatible
+ * `/v1/assistant/channels/provision`.
+ */
+import type { IncomingMessage, ServerResponse } from "node:http";
+import {
+  isFeishuScenarioMode,
+  isFeishuTargetKind,
+  type FeishuChannelRegion,
+  type FeishuScenarioMode,
+  type FeishuTargetKind,
+  type RpcErrorCode,
+} from "@herdr-pocket/protocol";
+import type { Assistant } from "./assistant.ts";
+import type { ConfigStore } from "./configstore.ts";
+import { FeishuBindingStore, FeishuBindingStoreError } from "./feishuBindingStore.ts";
+import type { FeishuBridgeManager } from "./feishuBridge.ts";
+import type { ArbiterModelCapabilityDescriptor } from "./feishuReplyArbiter.ts";
+import { FeishuScenarioCoordinator } from "./feishuScenario.ts";
+import type { Llm } from "./llm.ts";
+import { isSocialQrPlatform, type SocialProvisioner } from "./socialProvision.ts";
+import type { Store } from "../store.ts";
+
+const FEISHU_BINDING_ITEM_RE = /^\/v1\/assistant\/feishu\/bindings\/(fb_[A-Za-z0-9_-]{4,48})$/;
+const FEISHU_BINDING_SYNC_RE = /^\/v1\/assistant\/feishu\/bindings\/(fb_[A-Za-z0-9_-]{4,48})\/sync$/;
+const FEISHU_ROOM_POLICY_RE = /^\/v1\/assistant\/feishu\/rooms\/([^/]{1,128})\/policy$/;
+const FEISHU_GROUP_INVITE_RE = /^\/v1\/assistant\/feishu\/groups\/([^/]{1,128})\/invite-bots$/;
+const MAX_FEISHU_SCENARIO_BODY_BYTES = 32 * 1024;
+
+export interface FeishuScenarioRouteDeps {
+  req: IncomingMessage;
+  res: ServerResponse;
+  path: string;
+  actorName: string;
+  coordinator: FeishuScenarioCoordinator;
+  socialProvisioner: SocialProvisioner;
+  readJson: (req: IncomingMessage, maxBytes: number) => Promise<Record<string, unknown> | null | undefined>;
+  sendJson: (res: ServerResponse, status: number, body: unknown) => void;
+  sendError: (res: ServerResponse, status: number, code: RpcErrorCode, message: string) => void;
+}
+
+function optString(value: unknown, maxLen = 128): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed.slice(0, maxLen) : undefined;
+}
+
+function optNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+export async function handleFeishuScenarioRoutes(deps: FeishuScenarioRouteDeps): Promise<boolean> {
+  const { req, res, path, actorName, coordinator, socialProvisioner, readJson, sendJson, sendError } = deps;
+
+  const isFeishuRoute =
+    path === "/v1/assistant/feishu/bindings" ||
+    path === "/v1/assistant/feishu/provision/begin" ||
+    path === "/v1/assistant/feishu/groups" ||
+    path === "/v1/assistant/channels/provision" ||
+    FEISHU_BINDING_ITEM_RE.test(path) ||
+    FEISHU_BINDING_SYNC_RE.test(path) ||
+    FEISHU_ROOM_POLICY_RE.test(path) ||
+    FEISHU_GROUP_INVITE_RE.test(path);
+
+  if (!isFeishuRoute) return false;
+
+  try {
+    // 1. GET /v1/assistant/feishu/bindings
+    if (path === "/v1/assistant/feishu/bindings") {
+      if (req.method !== "GET") {
+        sendError(res, 405, "bad_request", "method not allowed");
+        return true;
+      }
+      const data = coordinator.listBindingsAndPolicies();
+      sendJson(res, 200, { ok: true, ...data });
+      return true;
+    }
+
+    // 2. POST /v1/assistant/feishu/provision/begin
+    if (path === "/v1/assistant/feishu/provision/begin") {
+      if (req.method !== "POST") {
+        sendError(res, 405, "bad_request", "method not allowed");
+        return true;
+      }
+      const body = (await readJson(req, MAX_FEISHU_SCENARIO_BODY_BYTES)) ?? {};
+      const targetKind: FeishuTargetKind = isFeishuTargetKind(body.targetKind) ? body.targetKind : "main";
+      const botId = optString(body.botId, 64);
+      const region: FeishuChannelRegion = body.region === "lark" ? "lark" : "feishu";
+      const name = optString(body.name, 64);
+      const desc = optString(body.desc, 160);
+      const scenario: FeishuScenarioMode | undefined = isFeishuScenarioMode(body.scenario)
+        ? body.scenario
+        : undefined;
+      const attempt = await coordinator.beginProvision({
+        targetKind,
+        ...(botId ? { botId } : {}),
+        region,
+        ...(name ? { name } : {}),
+        ...(desc ? { desc } : {}),
+        ...(scenario ? { scenario } : {}),
+        actor: actorName,
+      });
+      sendJson(res, 200, { ok: true, attempt });
+      return true;
+    }
+
+    // Backward-compatible POST /v1/assistant/channels/provision
+    if (path === "/v1/assistant/channels/provision") {
+      if (req.method !== "POST") {
+        sendError(res, 405, "bad_request", "method not allowed");
+        return true;
+      }
+      const body = (await readJson(req, MAX_FEISHU_SCENARIO_BODY_BYTES)) ?? {};
+      const platform = isSocialQrPlatform(body.platform) ? body.platform : "feishu";
+      if (platform === "feishu" && (body.targetKind !== undefined || body.botId !== undefined || body.name !== undefined || body.scenario !== undefined)) {
+        const targetKind: FeishuTargetKind = isFeishuTargetKind(body.targetKind) ? body.targetKind : "main";
+        const attempt = await coordinator.beginProvision({
+          targetKind,
+          ...(optString(body.botId, 64) ? { botId: optString(body.botId, 64) } : {}),
+          region: body.region === "lark" ? "lark" : "feishu",
+          ...(optString(body.name, 64) ? { name: optString(body.name, 64) } : {}),
+          ...(optString(body.desc, 160) ? { desc: optString(body.desc, 160) } : {}),
+          ...(isFeishuScenarioMode(body.scenario) ? { scenario: body.scenario } : {}),
+          actor: actorName,
+        });
+        sendJson(res, 200, { ok: true, attempt });
+        return true;
+      }
+      const attempt = await socialProvisioner.beginReady(platform, actorName);
+      sendJson(res, 200, { ok: true, attempt });
+      return true;
+    }
+
+    // 3. POST /v1/assistant/feishu/bindings/:bindingId/sync
+    const syncMatch = FEISHU_BINDING_SYNC_RE.exec(path);
+    if (syncMatch) {
+      if (req.method !== "POST") {
+        sendError(res, 405, "bad_request", "method not allowed");
+        return true;
+      }
+      const body = (await readJson(req, MAX_FEISHU_SCENARIO_BODY_BYTES)) ?? {};
+      const direction = body.direction === "pull_to_assistant" ? "pull_to_assistant" : "probe";
+      const result = await coordinator.syncBinding(syncMatch[1]!, direction, actorName);
+      sendJson(res, 200, { ok: true, ...result });
+      return true;
+    }
+
+    // 4 & 5. PATCH / DELETE /v1/assistant/feishu/bindings/:bindingId
+    const bindingMatch = FEISHU_BINDING_ITEM_RE.exec(path);
+    if (bindingMatch) {
+      const bindingId = bindingMatch[1]!;
+      if (req.method === "PATCH") {
+        const body = (await readJson(req, MAX_FEISHU_SCENARIO_BODY_BYTES)) ?? {};
+        if (body.defaultScenario !== undefined && !isFeishuScenarioMode(body.defaultScenario)) {
+          sendError(res, 400, "bad_request", "无效的 defaultScenario 场景模式");
+          return true;
+        }
+        const binding = coordinator.patchBinding(bindingId, {
+          ...(body.defaultScenario !== undefined ? { defaultScenario: body.defaultScenario as FeishuScenarioMode } : {}),
+          ...(typeof body.pureLlmReplyEnabled === "boolean" ? { pureLlmReplyEnabled: body.pureLlmReplyEnabled } : {}),
+          ...(typeof body.botToBotThreadEnabled === "boolean" ? { botToBotThreadEnabled: body.botToBotThreadEnabled } : {}),
+          ...(optNumber(body.maxBotChainDepth) !== undefined ? { maxBotChainDepth: optNumber(body.maxBotChainDepth) } : {}),
+        });
+        sendJson(res, 200, { ok: true, binding });
+        return true;
+      }
+      if (req.method === "DELETE") {
+        const result = coordinator.revokeBinding(bindingId);
+        sendJson(res, 200, { ok: true, ...result });
+        return true;
+      }
+      sendError(res, 405, "bad_request", "method not allowed");
+      return true;
+    }
+
+    // 6. PUT /v1/assistant/feishu/rooms/:roomId/policy
+    const policyMatch = FEISHU_ROOM_POLICY_RE.exec(path);
+    if (policyMatch) {
+      if (req.method !== "PUT") {
+        sendError(res, 405, "bad_request", "method not allowed");
+        return true;
+      }
+      const roomId = decodeURIComponent(policyMatch[1]!);
+      const body = (await readJson(req, MAX_FEISHU_SCENARIO_BODY_BYTES)) ?? {};
+      const bindingId = optString(body.bindingId, 64);
+      if (!bindingId) {
+        sendError(res, 400, "bad_request", "必须提供 bindingId");
+        return true;
+      }
+      if (!isFeishuScenarioMode(body.scenario)) {
+        sendError(res, 400, "bad_request", "必须提供有效的 scenario 场景模式");
+        return true;
+      }
+      const policy = coordinator.upsertRoomPolicy(roomId, {
+        bindingId,
+        ...(optString(body.roomName, 128) ? { roomName: optString(body.roomName, 128) } : {}),
+        scenario: body.scenario,
+        pureLlmEnabled: body.pureLlmEnabled === true,
+        allowBotToBotInThread: body.allowBotToBotInThread === true,
+        ...(typeof body.allowInternalConsult === "boolean" ? { allowInternalConsult: body.allowInternalConsult } : {}),
+        ...(optNumber(body.maxBotChainDepth) !== undefined ? { maxBotChainDepth: optNumber(body.maxBotChainDepth) } : {}),
+        ...(optNumber(body.cooldownMs) !== undefined ? { cooldownMs: optNumber(body.cooldownMs) } : {}),
+        ...(optNumber(body.hourlyMax) !== undefined ? { hourlyMax: optNumber(body.hourlyMax) } : {}),
+        ...(optNumber(body.quietStartHour) !== undefined ? { quietStartHour: optNumber(body.quietStartHour) } : {}),
+        ...(optNumber(body.quietEndHour) !== undefined ? { quietEndHour: optNumber(body.quietEndHour) } : {}),
+        ...(typeof body.enabled === "boolean" ? { enabled: body.enabled } : {}),
+      });
+      sendJson(res, 200, { ok: true, policy });
+      return true;
+    }
+
+    // 7. GET /v1/assistant/feishu/groups?bindingId=...
+    if (path === "/v1/assistant/feishu/groups") {
+      if (req.method !== "GET") {
+        sendError(res, 405, "bad_request", "method not allowed");
+        return true;
+      }
+      const query = new URL(req.url ?? path, "http://relay").searchParams;
+      const bindingId = optString(query.get("bindingId"), 64);
+      const groups = await coordinator.listGroups(bindingId);
+      sendJson(res, 200, { ok: true, groups });
+      return true;
+    }
+
+    // 8. POST /v1/assistant/feishu/groups/:chatId/invite-bots
+    const inviteMatch = FEISHU_GROUP_INVITE_RE.exec(path);
+    if (inviteMatch) {
+      if (req.method !== "POST") {
+        sendError(res, 405, "bad_request", "method not allowed");
+        return true;
+      }
+      const chatId = decodeURIComponent(inviteMatch[1]!);
+      const body = (await readJson(req, MAX_FEISHU_SCENARIO_BODY_BYTES)) ?? {};
+      const bindingIds = Array.isArray(body.bindingIds)
+        ? body.bindingIds.filter((v): v is string => typeof v === "string" && v.trim().length > 0)
+        : [];
+      if (bindingIds.length === 0) {
+        sendError(res, 400, "bad_request", "bindingIds 不能为空");
+        return true;
+      }
+      const result = await coordinator.inviteBotsToGroup(chatId, bindingIds);
+      sendJson(res, 200, { ok: true, ...result });
+      return true;
+    }
+  } catch (err) {
+    if (err instanceof FeishuBindingStoreError) {
+      sendError(res, err.status, err.code, err.message);
+      return true;
+    }
+    sendError(res, 500, "internal", err instanceof Error ? err.message : "飞书多助理操作失败");
+    return true;
+  }
+
+  return false;
+}
+
+export interface RelayFeishuScenarioFactoryOpts {
+  store: Store;
+  config: ConfigStore;
+  assistant: Assistant;
+  feishuBridge: FeishuBridgeManager;
+  socialProvisioner: SocialProvisioner;
+  resolveArbiterLlm: () => Llm | null;
+  resolveExecutorLlm?: () => Llm | null;
+  probeModelCapability?: () => ArbiterModelCapabilityDescriptor;
+  fetchImpl?: typeof fetch;
+  arbiterDeadlineMs?: number;
+  arbiterCoalesceMs?: number;
+  now?: () => number;
+  onEvent?: (level: "info" | "warn" | "error", msg: string, data?: Record<string, unknown>) => void;
+}
+
+/** Builds a Relay-wired `FeishuScenarioCoordinator` without inflating `server.ts`. */
+export function createRelayFeishuScenario(opts: RelayFeishuScenarioFactoryOpts): FeishuScenarioCoordinator {
+  const bindingStore = new FeishuBindingStore(opts.store, { ...(opts.now ? { now: opts.now } : {}) });
+  return new FeishuScenarioCoordinator({
+    store: bindingStore,
+    feishuBridge: opts.feishuBridge,
+    socialProvisioner: opts.socialProvisioner,
+    getConnectorSecret: (id) => {
+      const rec = opts.config.getConnectorSecret(id);
+      return rec?.kind === "feishu" ? rec : null;
+    },
+    saveConnectorSecret: (id, secret, actor) => opts.config.setConnectorSecret(id, secret, actor),
+    getMainAssistantInfo: () => {
+      const s = opts.assistant.settings();
+      const cfgName = opts.config.effective().name;
+      return { name: s.customName || cfgName || "Herdr Pocket 助理", ...(s.avatarId ? { avatarId: s.avatarId } : {}) };
+    },
+    updateMainAssistantName: (name, actor) => { opts.assistant.updateSettings({ customName: name }, actor); },
+    getProjectBot: (botId) => {
+      const bot = opts.assistant.projectBots.store.getBot(botId);
+      if (!bot) return null;
+      return {
+        projectId: bot.projectId, name: bot.name, roleKind: bot.roleKind, specialty: bot.specialty,
+        skills: bot.skills, enabled: bot.enabled, dailyTurnLimit: bot.dailyTurnLimit,
+      };
+    },
+    getProjectBotGenerationUid: (botId) => opts.assistant.projectBots.store.collaboration.generation(botId) ?? null,
+    updateProjectBotName: (botId, name) => { opts.assistant.projectBots.store.updateBot(botId, { name }); },
+    resolveArbiterLlm: opts.resolveArbiterLlm,
+    ...(opts.resolveExecutorLlm ? { resolveExecutorLlm: () => opts.resolveExecutorLlm!() } : {}),
+    ...(opts.probeModelCapability ? { probeModelCapability: opts.probeModelCapability } : {}),
+    onAskMainOwnerDm: async (req) => {
+      const res = await opts.assistant.ingestChannelMessage({
+        text: req.text,
+        origin: {
+          channel: "feishu", chatType: "dm", senderId: req.senderOpenId, threadId: req.chatId,
+          ...(req.messageId ? { externalMessageId: req.messageId } : {}),
+          connectorId: req.connectorId, channelLabel: req.channelLabel, direction: "inbound",
+        },
+        senderRole: req.isOwner === true ? "owner" : "external",
+        isMentioned: false,
+      });
+      return res.reply;
+    },
+    notifyOwnerEscalation: async (info) => {
+      opts.onEvent?.("warn", "feishu group escalated to owner", {
+        bindingId: info.bindingId, roomId: info.roomId, messageId: info.messageId,
+        reason: info.reason, ...(info.approvalId ? { approvalId: info.approvalId } : {}),
+      });
+    },
+    ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
+    ...(opts.arbiterDeadlineMs !== undefined ? { arbiterDeadlineMs: opts.arbiterDeadlineMs } : {}),
+    ...(opts.arbiterCoalesceMs !== undefined ? { arbiterCoalesceMs: opts.arbiterCoalesceMs } : {}),
+    ...(opts.now ? { now: opts.now } : {}),
+    ...(opts.onEvent ? { onEvent: opts.onEvent } : {}),
+  });
+}
