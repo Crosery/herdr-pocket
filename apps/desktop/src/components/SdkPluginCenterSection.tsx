@@ -3,7 +3,7 @@ import { ArrowLeft, ArrowRight, BadgeCheck, Blocks, ChevronRight, Link2 } from "
 import {
   ASSISTANT_PLUGIN_CATEGORY_GROUPS,
   OFFICIAL_ASSISTANT_PLUGIN_CATALOG,
-  PLUGIN_AUDIENCE_META,
+  matchesMarketplaceCatalog,
   getOfficialAssistantPluginMeta,
   resolveAssistantPluginReadiness,
   type AssistantPluginConfigView,
@@ -583,6 +583,7 @@ export interface SdkPluginCenterSectionProps {
   layout?: "catalog" | "master-detail" | "gallery";
   /** Optional external detail-page navigation callback (used by PluginsPane to open full-pane subpage). */
   onOpenPlugin?: (id: AssistantPluginId) => void;
+  hasBrowserPack?: boolean;
   /** Optional cards prepended into the same gallery grid (used to unify shared extension packs + shared SDK plugins). */
   leadingCards?: ReactNode;
   /** Optional cards appended into the same gallery grid. */
@@ -610,7 +611,7 @@ export function SdkPluginCenterSection({
   onTogglePlugin,
   controller: externalController,
   layout = "catalog",
-  onOpenPlugin,
+  onOpenPlugin, hasBrowserPack = false,
   leadingCards,
   trailingCards,
   audienceFilter = "all",
@@ -644,12 +645,9 @@ export function SdkPluginCenterSection({
     return OFFICIAL_ASSISTANT_PLUGIN_CATALOG.filter((item) => {
       if (audienceFilter !== "all" && item.audience !== audienceFilter) return false;
       if (enabledOnly && plugins[item.id] !== true) return false;
-      if (queryWords.length === 0) return true;
-      const audienceLabel = PLUGIN_AUDIENCE_META[item.audience].labelZh;
-      const hay = `${item.id} ${item.name} ${item.nameZh} ${item.summary} ${item.summaryZh} ${item.category} ${audienceLabel} ${item.tools.join(" ")}`.toLowerCase();
-      return queryWords.every((w) => hay.includes(w));
+      return matchesMarketplaceCatalog(item, queryWords, hasBrowserPack);
     });
-  }, [audienceFilter, enabledOnly, plugins, queryWords]);
+  }, [audienceFilter, enabledOnly, plugins, queryWords, hasBrowserPack]);
 
   const displayGroups = useMemo(() => {
     if (audienceFilter === "shared") {

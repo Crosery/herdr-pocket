@@ -1,4 +1,4 @@
-import type { AssistantPluginConfigView, OfficialAssistantPluginCatalogEntry } from "./pluginSdk.ts";
+import { PLUGIN_AUDIENCE_META, type AssistantPluginConfigView, type OfficialAssistantPluginCatalogEntry } from "./pluginSdk.ts";
 
 export type PluginReadinessTone = "mint" | "sky" | "warn" | "blush" | "neutral";
 
@@ -55,4 +55,26 @@ export function resolveAssistantPluginReadiness(
     }
   }
   return { state: "ready", label: "已就绪", tone: "mint" };
+}
+
+/** A browser runtime and the browser permission are different controls on ONE card.
+ * The runtime list is already filtered by installation and search before this check. */
+export function matchesMarketplaceCatalog(
+  entry: OfficialAssistantPluginCatalogEntry,
+  queryWords: readonly string[],
+  hasBrowserPack: boolean,
+): boolean {
+  if (hasBrowserPack && entry.id === "browser") return false;
+  if (queryWords.length === 0) return true;
+  const audience = PLUGIN_AUDIENCE_META[entry.audience].labelZh;
+  const hay = [entry.id, entry.name, entry.nameZh, entry.summary, entry.summaryZh, entry.category, audience, ...entry.tools].join(" ").toLowerCase();
+  return queryWords.every(word => hay.includes(word));
+}
+
+export function builtinCapabilityLabel(
+  entry: OfficialAssistantPluginCatalogEntry, readiness: PluginReadinessSummary,
+): string {
+  if (entry.isSdkPlugin || entry.configFields?.length) return "";
+  const kind = entry.id === "webfetch" ? "联网检索" : "内置能力";
+  return (readiness.state === "ready" ? "已就绪" : readiness.label) + " · " + kind;
 }

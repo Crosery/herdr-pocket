@@ -22,7 +22,7 @@ import {
   Zap,
 } from "lucide-react";
 import {
-  getOfficialAssistantPluginMeta,
+  getOfficialAssistantPluginMeta, builtinCapabilityLabel,
   resolveAssistantPluginReadiness,
   type AssistantPluginId,
   type OfficialAssistantPluginCatalogEntry,
@@ -106,6 +106,7 @@ export function SdkPluginGalleryCard({
   const readiness = resolveAssistantPluginReadiness(entry, enabled, savedCfg, plugins);
   const autoReuse = resolvePluginAutoReuseState(savedCfg, entry.configFields);
   const showCardReuse = autoReuse.autoReusing && savedCfg?.health?.state !== "error";
+  const builtinLabel = builtinCapabilityLabel(entry, readiness);
   const { label: catLabel, Icon: CatIcon } = galleryCategoryChipFor(entry);
   const actionLabel = galleryActionLabelFor(enabled, readiness.state);
   const coverBadge = enabled ? (readiness.state === "needs_config" ? "待设置" : "已启用") : null;
@@ -145,15 +146,9 @@ export function SdkPluginGalleryCard({
           <BadgeCheck size={13.5} className="mkt-card-verified" aria-hidden="true" />
         </div>
         <div className="mkt-card-meta">{metaLine}</div>
-        {showCardReuse ? (
-          <div style={{ marginTop: 4 }}>
-            <span
-              className="sdk-status-word is-ready"
-              data-testid={`sdk-plugin-auto-reuse-badge-${entry.id}`}
-              style={{ fontSize: "calc(11px * var(--ts, 1))", fontWeight: 550 }}
-            >
-              {autoReuse.badgeLabel}
-            </span>
+        {builtinLabel || showCardReuse ? (
+          <div className="mkt-capability-status" data-testid={builtinLabel ? undefined : `sdk-plugin-auto-reuse-badge-${entry.id}`}>
+            {builtinLabel || autoReuse.badgeLabel}
           </div>
         ) : null}
         <p className="mkt-card-desc" title={entry.summaryZh}>

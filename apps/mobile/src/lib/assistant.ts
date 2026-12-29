@@ -15,7 +15,7 @@ import * as ReactNative from "react-native";
 import { create } from "zustand";
 
 const { Platform } = ReactNative;
-import { ALL_ASSISTANT_PLUGIN_IDS, SDK_ASSISTANT_PLUGIN_IDS, SOCIAL_QR_PLATFORMS, getOfficialAssistantPluginMeta, isLiveAvatarId, isSameUnreadNoticeIds, normalizeAssistantViewerPlatform, normalizeLiveAvatarRigConfig, normalizeStatusIndicatorSkin, normalizeSyncedAgentIconThemeId, normalizeSyncedAssistantCustomName, normalizeSyncedAvatarId, normalizeTeaHouseEnabled, reconcileAssistantUnreadIds, sanitizeDecisionBackendConfig, type AssistantConfigView, type AssistantConfirm, type AssistantConnectorConfig, type AssistantConnectorTestResult, type AssistantImageUploadInput, type AssistantItem, type AssistantItemAttachment, type AssistantOriginChannel, type AssistantPluginConfigPatch, type AssistantPluginConfigView, type AssistantPluginHealth, type AssistantPluginId, type CoreAssistantPluginId, type SdkAssistantPluginId, type AssistantSettings, type AssistantSourceDeviceHint, type AssistantState, type AssistantWebhookTool, type DecisionBackendConfig, type LiveAvatarRigConfigV1, type Reminder, type ServerFrame, type SocialProvisionAttemptView, type SocialQrPlatform, type StatusIndicatorSkin } from "@herdr-pocket/protocol";
+import { ALL_ASSISTANT_PLUGIN_IDS, SDK_ASSISTANT_PLUGIN_IDS, SOCIAL_QR_PLATFORMS, getOfficialAssistantPluginMeta, isLiveAvatarId, isSameUnreadNoticeIds, normalizeAssistantViewerPlatform, normalizeLiveAvatarRigConfig, normalizeStatusIndicatorSkin, normalizeSyncedAgentIconThemeId, normalizeSyncedAssistantCustomName, normalizeSyncedAvatarId, normalizeTeaHouseEnabled, reconcileAssistantUnreadIds, sanitizeDecisionBackendConfig, type AssistantConfigView, type AssistantConfirm, type AssistantConnectorConfig, type AssistantConnectorTestResult, type AssistantImageUploadInput, type AssistantItem, type AssistantItemAttachment, type AssistantOriginChannel, type AssistantPluginConfigPatch, type AssistantPluginConfigView, type AssistantPluginHealth, type AssistantPluginId, type CoreAssistantPluginId, type SdkAssistantPluginId, type AssistantSettings, type ActionChainProbeRequest, type ActionChainProbeResult, type AssistantSourceDeviceHint, type AssistantState, type AssistantWebhookTool, type DecisionBackendConfig, type LiveAvatarRigConfigV1, type Reminder, type ServerFrame, type SocialProvisionAttemptView, type SocialQrPlatform, type StatusIndicatorSkin } from "@herdr-pocket/protocol";
 import { applyMobileConnectorReadyToItems, pruneMobileConnectorReadyByActiveKinds, publishMobileConnectorReadyEvent, resetMobileConnectorReadyState } from "./connectorSetupClient";
 import { normalizeAssistantItemSetupCard, readMobilePluginSetupCard } from "./mobilePluginSetupClient";
 import { nextAssistantDraftAfterSend } from "./almaMobile";
@@ -129,12 +129,26 @@ interface AssistantStore {
   actionChainBackend: DecisionBackendConfig | null;
   actionChainHasApiKey: boolean;
   actionChainKeyPreview?: string;
+  actionChainInheritedFromAssistant?: boolean;
   loaded: boolean;
   error: string | null;
   /** Visible actionable unacknowledged notice IDs contributing to `unread`. */
   unreadNoticeIds: readonly string[];
   /** Things the assistant brought up on its own while its screen was not in view. */
   unread: number;
+}
+
+function chainSettings(s?: AssistantSettings, prev?: AssistantStore) {
+  const backend = sanitizeDecisionBackendConfig(s?.actionChainBackend);
+  const same = prev && JSON.stringify(prev.actionChainBackend) === JSON.stringify(backend);
+  const next = {
+    actionChainEnabled: s?.actionChainEnabled === true,
+    actionChainBackend: same ? prev.actionChainBackend : backend,
+    actionChainHasApiKey: s?.actionChainHasApiKey === true,
+    actionChainKeyPreview: s?.actionChainKeyPreview,
+    actionChainInheritedFromAssistant: s?.actionChainInheritedFromAssistant === true,
+  };
+  return prev && (Object.keys(next) as (keyof typeof next)[]).every(k => next[k] === prev[k]) ? null : next;
 }
 
 export const useAssistant = create<AssistantStore>()(() => ({
@@ -1120,9 +1134,7 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
       meta?.startedTeaHouseSeq !== undefined && meta.startedTeaHouseSeq < localTeaHouseMutationSeq;
     const incomingTeaHouse = normalizeTeaHouseEnabled(s.settings?.teaHouseEnabled);
     const nextTeaHouseEnabled = isStaleTeaSnapshot ? prev.teaHouseEnabled : (incomingTeaHouse ?? false);
-    const nextActionChainEnabled = s.settings?.actionChainEnabled === true;
-    const nextActionChainBackend = sanitizeDecisionBackendConfig(s.settings?.actionChainBackend);
-    const sameBackend = JSON.stringify(prev.actionChainBackend) === JSON.stringify(nextActionChainBackend);
+    const chain = chainSettings(s.settings, prev);
     const unreadPatch = reconcileMobileUnread(prev, nextItems);
     const sameUnread =
       unreadPatch.unread === prev.unread && isSameUnreadNoticeIds(prev.unreadNoticeIds, unreadPatch.unreadNoticeIds);
@@ -1141,8 +1153,7 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
       nextWebhooks === prev.webhooks &&
       nextTeaHouseEnabled === prev.teaHouseEnabled &&
       prev.settingsHydrated === true &&
-      nextActionChainEnabled === prev.actionChainEnabled &&
-      sameBackend &&
+      !chain &&
       sameUnread &&
       prev.loaded === true &&
       prev.error === null
@@ -1164,10 +1175,7 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
       webhooks: nextWebhooks,
       teaHouseEnabled: nextTeaHouseEnabled,
       settingsHydrated: true,
-      actionChainEnabled: nextActionChainEnabled,
-      actionChainBackend: sameBackend ? prev.actionChainBackend : nextActionChainBackend,
-      actionChainHasApiKey: s.settings?.actionChainHasApiKey === true,
-      actionChainKeyPreview: s.settings?.actionChainKeyPreview,
+      ...chain,
       loaded: true,
       error: null,
       ...(sameUnread ? {} : unreadPatch),
@@ -1323,9 +1331,7 @@ export function onAssistantFrame(f: ServerFrame): boolean {
         const incomingWebhooks = f.settings.webhooks !== undefined ? f.settings.webhooks : prev.webhooks;
         const nextWebhooks = isSameWebhooks(prev.webhooks, incomingWebhooks) ? prev.webhooks : incomingWebhooks;
         const nextTeaHouseEnabled = incomingTeaHouse !== undefined ? incomingTeaHouse : prev.teaHouseEnabled;
-        const nextActionChainEnabled = f.settings.actionChainEnabled === true;
-        const nextActionChainBackend = sanitizeDecisionBackendConfig(f.settings.actionChainBackend);
-        const sameBackend = JSON.stringify(prev.actionChainBackend) === JSON.stringify(nextActionChainBackend);
+        const chain = chainSettings(f.settings, prev);
         if (
           nextConfirm === prev.confirm &&
           nextPlugins === prev.plugins &&
@@ -1333,8 +1339,7 @@ export function onAssistantFrame(f: ServerFrame): boolean {
           nextWebhooks === prev.webhooks &&
           nextTeaHouseEnabled === prev.teaHouseEnabled &&
           prev.settingsHydrated === true &&
-          nextActionChainEnabled === prev.actionChainEnabled &&
-          sameBackend
+          !chain
         ) {
           return prev;
         }
@@ -1345,10 +1350,7 @@ export function onAssistantFrame(f: ServerFrame): boolean {
           webhooks: nextWebhooks,
           teaHouseEnabled: nextTeaHouseEnabled,
           settingsHydrated: true,
-          actionChainEnabled: nextActionChainEnabled,
-          actionChainBackend: sameBackend ? prev.actionChainBackend : nextActionChainBackend,
-          actionChainHasApiKey: f.settings.actionChainHasApiKey === true,
-          actionChainKeyPreview: f.settings.actionChainKeyPreview,
+          ...chain,
         };
       });
       return true;
@@ -1774,23 +1776,19 @@ export async function loadAssistantSettings(): Promise<AssistantSettings | null>
   if (isMockServer(server)) {
     const s = mockAssistant.state().settings ?? { confirm: "never" };
     const nextTea = normalizeTeaHouseEnabled(s.teaHouseEnabled) ?? false;
-    const nextActionChainEnabled = s.actionChainEnabled === true;
-    const nextActionChainBackend = sanitizeDecisionBackendConfig(s.actionChainBackend);
     useAssistant.setState((prev) => {
-      const sameBackend = JSON.stringify(prev.actionChainBackend) === JSON.stringify(nextActionChainBackend);
+      const chain = chainSettings(s, prev);
       if (
         prev.teaHouseEnabled === nextTea &&
         prev.settingsHydrated === true &&
-        prev.actionChainEnabled === nextActionChainEnabled &&
-        sameBackend
+        !chain
       ) {
         return prev;
       }
       return {
         teaHouseEnabled: nextTea,
         settingsHydrated: true,
-        actionChainEnabled: nextActionChainEnabled,
-        actionChainBackend: sameBackend ? prev.actionChainBackend : nextActionChainBackend,
+        ...chain,
       };
     });
     return s;
@@ -1815,9 +1813,7 @@ export async function loadAssistantSettings(): Promise<AssistantSettings | null>
       startedTeaHouseSeq < localTeaHouseMutationSeq
         ? prev.teaHouseEnabled
         : (incomingTea ?? false);
-    const nextActionChainEnabled = r.actionChainEnabled === true;
-    const nextActionChainBackend = sanitizeDecisionBackendConfig(r.actionChainBackend);
-    const sameBackend = JSON.stringify(prev.actionChainBackend) === JSON.stringify(nextActionChainBackend);
+    const chain = chainSettings(r, prev);
     if (
       nextConfirm === prev.confirm &&
       nextPlugins === prev.plugins &&
@@ -1825,8 +1821,7 @@ export async function loadAssistantSettings(): Promise<AssistantSettings | null>
       nextWebhooks === prev.webhooks &&
       nextTea === prev.teaHouseEnabled &&
       prev.settingsHydrated === true &&
-      nextActionChainEnabled === prev.actionChainEnabled &&
-      sameBackend
+      !chain
     ) {
       return prev;
     }
@@ -1837,10 +1832,7 @@ export async function loadAssistantSettings(): Promise<AssistantSettings | null>
       webhooks: nextWebhooks,
       teaHouseEnabled: nextTea,
       settingsHydrated: true,
-      actionChainEnabled: nextActionChainEnabled,
-      actionChainBackend: sameBackend ? prev.actionChainBackend : nextActionChainBackend,
-      actionChainHasApiKey: r.actionChainHasApiKey === true,
-      actionChainKeyPreview: r.actionChainKeyPreview,
+      ...chain,
     };
   });
   return r;
@@ -1926,21 +1918,11 @@ export async function updateActionChainSettings(patch: {
   try {
     if (isMockServer(useSettings.getState().server)) {
       const saved = mockAssistant.setActionChainSettings(patch);
-      useAssistant.setState({
-        actionChainEnabled: saved.actionChainEnabled === true,
-        actionChainBackend: sanitizeDecisionBackendConfig(saved.actionChainBackend),
-        actionChainHasApiKey: saved.actionChainHasApiKey === true,
-        actionChainKeyPreview: saved.actionChainKeyPreview,
-      });
+      useAssistant.setState(chainSettings(saved)!);
       return saved;
     }
     const r = await api<AssistantSettings>("/v1/assistant/settings", { body: patch });
-    useAssistant.setState({
-      actionChainEnabled: r.actionChainEnabled === true,
-      actionChainBackend: sanitizeDecisionBackendConfig(r.actionChainBackend),
-      actionChainHasApiKey: r.actionChainHasApiKey === true,
-      actionChainKeyPreview: r.actionChainKeyPreview,
-    });
+    useAssistant.setState(chainSettings(r)!);
     return r;
   } catch (e) {
     useAssistant.setState({ actionChainEnabled: prevEnabled, actionChainBackend: prevBackend });
@@ -1948,14 +1930,11 @@ export async function updateActionChainSettings(patch: {
   }
 }
 
-export async function probeActionChainBackend(opts: {
-  backend: DecisionBackendConfig;
-  apiKey?: string;
-}): Promise<{ ok: boolean; latencyMs: number; model?: string; error?: string }> {
+export async function probeActionChainBackend(opts: ActionChainProbeRequest): Promise<ActionChainProbeResult> {
   if (isMockServer(useSettings.getState().server)) {
-    return { ok: true, latencyMs: 128, model: opts.backend.model || "demo-decision" };
+    return { ok: true, provider: "mock", latencyMs: 128, model: opts.backend?.model || "demo-decision" };
   }
-  return await api<{ ok: boolean; latencyMs: number; model?: string; error?: string }>(
+  return await api<ActionChainProbeResult>(
     "/v1/assistant/action-chain/probe",
     { body: opts },
   );

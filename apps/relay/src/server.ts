@@ -3185,19 +3185,19 @@ export class Relay {
     }
     if (path === "/v1/assistant/action-chain/probe" && req.method === "POST") {
       const body = await readJson(req);
-      if (!body || typeof body !== "object" || !body.backend) {
+      if (!body || typeof body !== "object" || body.backend === undefined || (body.backend === null && body.apiKey !== undefined)) {
         sendError(res, 400, "bad_request", "需要提供 backend 参数");
         return;
       }
       let cleanBackend: DecisionBackendConfig | null = null;
       try {
-        cleanBackend = sanitizeDecisionBackendConfig(body.backend, { strict: true });
+        if (body.backend !== null) cleanBackend = sanitizeDecisionBackendConfig(body.backend, { strict: true });
       } catch (err) {
         const msg = err instanceof ActionChainValidationError ? err.message : "backend 格式无效";
         sendError(res, 400, "bad_request", msg);
         return;
       }
-      if (!cleanBackend) {
+      if (!cleanBackend && body.backend !== null) {
         sendError(res, 400, "bad_request", "backend 格式无效");
         return;
       }
@@ -3209,8 +3209,7 @@ export class Relay {
         200,
         await this.assistant.probeActionChainBackend({
           deviceId,
-          backend: cleanBackend,
-          apiKey,
+          ...(cleanBackend ? { backend: cleanBackend, apiKey } : { backend: null }),
           timeoutMs,
         }),
       );

@@ -348,9 +348,9 @@ export interface ActionChainProbeParams {
   apiKey?: string;
   timeoutMs?: number;
 }
-
 export interface ActionChainProbeResult {
   ok: boolean;
+  quickTimeout?: true;
   latencyMs: number;
   provider: DecisionBackendProvider;
   model?: string;

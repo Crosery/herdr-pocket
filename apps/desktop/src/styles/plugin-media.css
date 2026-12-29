@@ -2402,3 +2402,27 @@
 .sdk-dyn-spin {
   animation: sdk-dyn-spin-kf 900ms linear infinite;
 }
+
+/* Keep lifecycle controls independent of metadata, font zoom and footer chips. */
+.mkt-pack-tools {
+  position: absolute;
+  inset: 7px 8px auto auto;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 5px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--divider);
+}
+.mkt-pack-tools .mkt-card-icon-btn { border: 0; }
+.mkt-pack-tools [role="switch"] { flex: none; margin: 0; }
+.mkt-capability-status {
+  min-width: 0;
+  font-size: calc(11px * var(--ts, 1));
+  line-height: 1.45;
+  font-weight: 550;
+  overflow-wrap: anywhere;
+  color: var(--ink);
+}

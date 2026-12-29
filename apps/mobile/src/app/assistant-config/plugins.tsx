@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Linking, Pressable, ScrollView, View } from "react-native";
 import { Text } from "react-native-paper";
 import { Stack, useLocalSearchParams } from "expo-router";
@@ -6,12 +6,12 @@ import * as Clipboard from "expo-clipboard";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import QRCode from "react-native-qrcode-svg";
 import {
-  ACTION_CHAIN_DESKTOP_BENCHMARK,
+  ACTION_CHAIN_DESKTOP_BENCHMARK, ACTION_CHAIN_FULL_PROBE_MS,
   ACTION_CHAIN_PLUGIN_ID,
   ACTION_CHAIN_PLUGIN_SEARCH_TEXT,
   ACTION_CHAIN_QUICK_PRESETS,
   OFFICIAL_ASSISTANT_PLUGIN_CATALOG,
-  PLUGIN_AUDIENCE_META,
+  matchesMarketplaceCatalog, actionChainModelLabel,
   QR_COMPLETE_AUTO_RETURN_MS,
   getOfficialAssistantPluginMeta,
   actionChainBenchmarkMetrics,
@@ -31,6 +31,7 @@ import {
   type PluginCapabilityBinding,
   type SocialQrPlatform,
 } from "@herdr-pocket/protocol";
+import { MobileActionChainProbe, type MobileDecisionNote } from "../../lib/mobileActionChainProbe";
 import { Card, PageBackground, SectionHeader } from "../../components/ui";
 import { MOBILE_COVER_DEFAULT_HEIGHT, MobilePluginCoverArt } from "../../components/MobilePluginCoverArt";
 import { MobileOpenCuRuntimePanel } from "../../components/MobileOpenCuRuntimePanel";
@@ -141,6 +142,7 @@ export default function PluginsScreen() {
   const actionChainEnabled = useAssistant((s) => s.actionChainEnabled);
   const actionChainBackend = useAssistant((s) => s.actionChainBackend);
   const actionChainHasApiKey = useAssistant((s) => s.actionChainHasApiKey);
+  const actionChainInheritedFromAssistant = useAssistant((s) => s.actionChainInheritedFromAssistant);
   const actionChainKeyPreview = useAssistant((s) => s.actionChainKeyPreview);
 
   const ext = useExtensions();
@@ -173,11 +175,20 @@ export default function PluginsScreen() {
   const [acError, setAcError] = useState<string | null>(null);
   const [acSaving, setAcSaving] = useState(false);
   const [acProbing, setAcProbing] = useState(false);
-  const [acProbeNote, setAcProbeNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const [probeWindow] = useState(() => new MobileActionChainProbe());
+  const [acProbeNote, setAcProbeNote] = useState<MobileDecisionNote | null>(null);
+  const chainModelLabel = actionChainModelLabel({ actionChainBackend, actionChainHasApiKey, actionChainInheritedFromAssistant },
+    acProbeNote?.inherited && actionChainInheritedFromAssistant ? acProbeNote : undefined);
   const [acChecks, setAcChecks] = useState<ActionChainSelfCheckResult[] | null>(null);
-
+  const assistantModel = useAssistant((s) => s.model);
   const assistantCfg = useAssistantConfig((s) => s.config);
   const assistantCfgStale = useAssistantConfig((s) => s.configStale);
+  useLayoutEffect(() => {
+    setAcProbeNote(null);
+    setAcProbing(false);
+    return () => probeWindow.discard();
+  }, [probeWindow, acApiKey, acBaseUrl, acKeyEnv, acModel, acProvider, acSupportsImages, acBypassProxy, assistantCfg,
+    assistantModel, actionChainEnabled, actionChainBackend, actionChainHasApiKey, actionChainKeyPreview, actionChainInheritedFromAssistant]);
   const [activeSocial, setActiveSocial] = useState<MobileSocialPlatformSpec | null>(null);
   const [socialMode, setSocialMode] = useState<"qr" | "manual">("qr");
   const [socialQr, setSocialQr] = useState<MobileSocialProvisionAttemptView | null>(null);
@@ -813,8 +824,7 @@ export default function PluginsScreen() {
     }
   };
 
-  const handleSaveActionChainBackend = async () => {
-    const validated = validateActionChainManualForm(
+  const validateDecisionForm = () => validateActionChainManualForm(
       {
         provider: acProvider,
         model: acModel,
@@ -826,6 +836,9 @@ export default function PluginsScreen() {
       },
       actionChainBackend,
     );
+
+  const handleSaveActionChainBackend = async () => {
+    const validated = validateDecisionForm();
     if (!validated.ok) {
       setAcError(validated.message);
       setToast(validated.message);
@@ -854,18 +867,7 @@ export default function PluginsScreen() {
   };
 
   const handleClearActionChainApiKey = async () => {
-    const validated = validateActionChainManualForm(
-      {
-        provider: acProvider,
-        model: acModel,
-        baseUrl: acBaseUrl,
-        apiKeyEnv: acKeyEnv,
-        localAuthSource: "",
-        bypassProxy: acBypassProxy,
-        supportsImages: acSupportsImages,
-      },
-      actionChainBackend,
-    );
+    const validated = validateDecisionForm();
     setAcError(null);
     setAcSaving(true);
     try {
@@ -885,18 +887,9 @@ export default function PluginsScreen() {
   };
 
   const handleProbeActionChain = async () => {
-    const validated = validateActionChainManualForm(
-      {
-        provider: acProvider,
-        model: acModel,
-        baseUrl: acBaseUrl,
-        apiKeyEnv: acKeyEnv,
-        localAuthSource: "",
-        bypassProxy: acBypassProxy,
-        supportsImages: acSupportsImages,
-      },
-      actionChainBackend,
-    );
+    const inherited = actionChainInheritedFromAssistant === true && !actionChainBackend && !acApiKey.trim() &&
+      !acBaseUrl.trim() && !acKeyEnv.trim() && !acModel.trim() && acProvider === initialAcDraft.provider;
+    const validated = inherited ? { ok: true as const, backend: null } : validateDecisionForm();
     if (!validated.ok) {
       setAcError(validated.message);
       setToast(validated.message);
@@ -904,23 +897,13 @@ export default function PluginsScreen() {
     }
     setAcError(null);
     setAcProbing(true);
-    try {
-      const res = await probeActionChainBackend({
-        backend: validated.backend,
-        ...(acApiKey.trim() ? { apiKey: acApiKey.trim() } : {}),
-      });
-      const text = res.ok
-        ? `连通正常 · ${res.latencyMs}ms${res.model ? ` · ${res.model}` : ""}`
-        : res.error || "连通测试未通过";
-      setAcProbeNote({ ok: res.ok, text });
-      setToast(text);
-    } catch (e) {
-      const msg = (e as Error).message || "连通测试失败";
-      setAcProbeNote({ ok: false, text: msg });
-      setToast(msg);
-    } finally {
+    const timeoutMs = acProbeNote?.quickTimeout ? ACTION_CHAIN_FULL_PROBE_MS : undefined;
+    await probeWindow.run(() => probeActionChainBackend(validated.backend
+      ? { backend: validated.backend, apiKey: acApiKey.trim() || undefined, timeoutMs } : { backend: null, timeoutMs }), inherited, note => {
+      setAcProbeNote(note);
+      setToast(note.text);
       setAcProbing(false);
-    }
+    });
   };
 
   const showThemes = tab === "all" || tab === "themes" || tab === "installed";
@@ -955,22 +938,20 @@ export default function PluginsScreen() {
   const showAssistantSlice = showPlugins && (audienceFilter === "all" || audienceFilter === "assistant");
   const showSharedSlice = showPlugins && (audienceFilter === "all" || audienceFilter === "shared");
 
+  const hasBrowserPack = sharedMobilePlugins.some(item => item.isAiBrowser);
   const mobileAudienceCounts = useMemo(() => {
     const countSdk = (aud: "assistant" | "shared") =>
       OFFICIAL_ASSISTANT_PLUGIN_CATALOG.filter((entry) => {
         if (entry.audience !== aud) return false;
         if (tab === "installed" && plugins[entry.id] !== true) return false;
-        if (queryWords.length === 0) return true;
-        const audLabel = PLUGIN_AUDIENCE_META[entry.audience].labelZh;
-        const hay = `${entry.id} ${entry.name} ${entry.nameZh} ${entry.summary} ${entry.summaryZh} ${entry.category} ${audLabel} ${entry.tools.join(" ")}`.toLowerCase();
-        return queryWords.every((w) => hay.includes(w));
+        return matchesMarketplaceCatalog(entry, queryWords, hasBrowserPack);
       }).length;
     const assistantSdk = countSdk("assistant");
     const sharedSdk = countSdk("shared");
     const assistant = assistantSdk + notificationMobilePlugins.length + otherMobilePlugins.length;
     const shared = sharedSdk + sharedMobilePlugins.length;
     return { all: assistant + shared, assistant, shared, assistantSdk, sharedSdk };
-  }, [notificationMobilePlugins.length, otherMobilePlugins.length, plugins, queryWords, sharedMobilePlugins.length, tab]);
+  }, [hasBrowserPack, notificationMobilePlugins.length, otherMobilePlugins.length, plugins, queryWords, sharedMobilePlugins.length, tab]);
 
   const renderMobilePluginCardList = (items: typeof pluginCards) => (
     <View style={{ gap: 12 }}>
@@ -1006,6 +987,9 @@ export default function PluginsScreen() {
               <Text numberOfLines={1} style={{ fontSize: 11.5, lineHeight: 16, color: p.faint ?? p.muted }}>
                 {metaLine}
               </Text>
+              {item.isActionChain && item.installed ? (
+                <Text style={{ fontSize: 11.5, fontWeight: "600", color: p.ink }}>{chainModelLabel}</Text>
+              ) : null}
               <Text numberOfLines={2} style={{ fontSize: 12.5, lineHeight: 18, minHeight: 36, color: p.muted, marginTop: 2 }}>
                 {item.descriptionZh}
               </Text>
@@ -1025,11 +1009,12 @@ export default function PluginsScreen() {
               overflow: "hidden",
             }}
           >
-            {item.isActionChain ? (
+            {item.isActionChain || item.isAiBrowser ? (
               <Pressable
+                testID={item.isAiBrowser ? "mobile-sdk-card-browser" : undefined}
                 accessibilityRole="button"
                 accessibilityLabel={`${item.nameZh} ${metaLine}`}
-                onPress={() => setActionChainSheetOpen(true)}
+                onPress={() => item.isAiBrowser ? setActiveSdkPluginId("browser") : setActionChainSheetOpen(true)}
                 style={({ pressed }) => ({ opacity: pressed ? 0.92 : 1 })}
               >
                 {coverAndMeta}
@@ -1060,7 +1045,12 @@ export default function PluginsScreen() {
                 </Pressable>
               ) : null}
 
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: queryWords.length > 0 ? "space-between" : "flex-end", gap: 8, paddingTop: 2 }}>
+              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: queryWords.length > 0 ? "space-between" : "flex-end", gap: 8, paddingTop: 2 }}>
+                {item.isAiBrowser ? (
+                  <PocketButton size="sm" variant="soft" onPress={() => setActiveSdkPluginId("browser")}>
+                    <Text style={{ color: p.accentText, fontSize: 12 }}>操作权限</Text>
+                  </PocketButton>
+                ) : null}
                 {queryWords.length > 0 ? (
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 4, height: 22, paddingHorizontal: 7, borderRadius: 4, borderWidth: 1, borderColor: p.divider, backgroundColor: p.surface2 }}>
                     <MaterialCommunityIcons name={catChip.icon as never} size={11} color={p.muted} />
@@ -1068,7 +1058,7 @@ export default function PluginsScreen() {
                   </View>
                 ) : null}
 
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
                   {item.installed ? (
                     <>
                       {item.isActionChain ? (
@@ -1475,7 +1465,7 @@ export default function PluginsScreen() {
                   pluginConfigs={pluginConfigs}
                   savingId={saving}
                   queryWords={queryWords}
-                  audienceFilter="shared"
+                  audienceFilter="shared" hasBrowserPack={hasBrowserPack}
                   enabledOnly={tab === "installed"}
                   layout="gallery"
                   testID={audienceFilter === "shared" ? "mobile-sdk-plugin-center" : "mobile-sdk-plugin-center-shared"}
@@ -1912,7 +1902,7 @@ export default function PluginsScreen() {
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.sm }}>
               <View style={{ flex: 1, gap: 3 }}>
                 <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>
-                  状态：{actionChainState.label}
+                  状态：{actionChainState.label} {actionChainState.installed ? chainModelLabel : ""}
                 </Text>
                 <Text style={{ fontSize: 12, color: p.muted }}>
                   未安装或停用时零后台占用；安装后多端同步参数，移动鼠标即刻让权。
@@ -2092,7 +2082,7 @@ export default function PluginsScreen() {
                 loading={acProbing}
                 onPress={() => void handleProbeActionChain()}
               >
-                <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>测试连通</Text>
+                <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>{acProbeNote?.quickTimeout ? "完整测试" : "测试连通"}</Text>
               </PocketButton>
               <PocketButton
                 size="sm"

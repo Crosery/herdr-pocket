@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -15,7 +15,7 @@ import {
   Zap,
 } from "lucide-react";
 import {
-  ACTION_CHAIN_DESKTOP_BENCHMARK,
+  ACTION_CHAIN_DESKTOP_BENCHMARK, ACTION_CHAIN_FULL_PROBE_MS,
   ACTION_CHAIN_QUICK_PRESETS,
   actionChainBenchmarkMetrics,
   actionChainDraftFromBackend,
@@ -76,7 +76,8 @@ export interface ActionChainPluginModalProps {
   onClearApiKey?: () => Promise<void>;
   /** @deprecated Unused compatibility prop; host discovery has been removed. */
   onDiscoverModels?: () => Promise<ActionChainDiscoverResult>;
-  onProbeBackend?: (backend: DecisionBackendConfig, apiKey?: string) => Promise<ActionChainProbeResult>;
+  savedProbe?: ActionChainProbeResult;
+  onProbeBackend?: (backend: DecisionBackendConfig | null, apiKey?: string, timeoutMs?: number) => Promise<ActionChainProbeResult>;
 }
 
 const ACTION_CHAIN_HUMAN_SUBTITLE =
@@ -96,7 +97,7 @@ export function ActionChainPluginPanel({
   onUninstall,
   onSaveBackend,
   onClearApiKey,
-  onProbeBackend,
+  onProbeBackend, savedProbe,
 }: Omit<ActionChainPluginModalProps, "open" | "onOpenChange" | "inline">) {
   const toast = useToast();
   const initialDraft = useMemo(() => actionChainDraftFromBackend(savedBackend), [savedBackend]);
@@ -113,10 +114,14 @@ export function ActionChainPluginPanel({
   const [probeResult, setProbeResult] = useState<ActionChainProbeResult | null>(null);
   const [selfTestBusy, setSelfTestBusy] = useState(false);
   const [selfTestReport, setSelfTestReport] = useState<ActionChainSelfTestReport | null>(null);
-  const storeSettings = assistantStore.use((s) => s.settings) as {
-    actionChainInheritedFromAssistant?: boolean;
-    actionChainEffectiveProviderLabel?: string;
-  };
+  const storeSettings = assistantStore.use((s) => s.settings);
+  const inherited = (actionChainInheritedFromAssistant ?? storeSettings.actionChainInheritedFromAssistant) === true && !hasApiKey;
+  const probeGeneration = useRef(0);
+  useEffect(() => {
+    setProbeResult(null);
+    setProbeBusy(false);
+    return () => { probeGeneration.current++; };
+  }, [inherited, hasApiKey, provider, model, baseUrl, apiKeyEnv, apiKeyDraft, bypassProxy, supportsImages, storeSettings]);
   const autoReuse = useMemo(
     () =>
       resolveActionChainAutoReuseState({
@@ -126,7 +131,9 @@ export function ActionChainPluginPanel({
       }),
     [apiKeyDraft, apiKeyEnv, baseUrl, actionChainEffectiveProviderLabel, actionChainInheritedFromAssistant, hasApiKey, savedBackend, storeSettings.actionChainEffectiveProviderLabel, storeSettings.actionChainInheritedFromAssistant],
   );
-  const [customExpanded, setCustomExpanded] = useState<boolean>(autoReuse.expanded);
+  const usingAssistant = inherited && autoReuse.autoReusing;
+  const fullProbe = probeResult?.quickTimeout === true;
+  const [customExpanded, setCustomExpanded] = useState<boolean>(autoReuse.expanded || !inherited);
   useEffect(() => { if (autoReuse.hasCustomOverride) setCustomExpanded(true); }, [autoReuse.hasCustomOverride]);
 
   useEffect(() => {
@@ -242,9 +249,9 @@ export function ActionChainPluginPanel({
     }
   }, [apiKeyEnv, baseUrl, bypassProxy, model, onClearApiKey, onSaveBackend, provider, savedBackend, supportsImages, toast]);
 
-  const handleProbeBackend = useCallback(async () => {
+  const handleProbeBackend = useCallback(async (useAssistant = false) => {
     if (!onProbeBackend) return;
-    const validated = validateActionChainManualForm(
+    const validated = useAssistant ? { ok: true as const, backend: null } : validateActionChainManualForm(
       { provider, model, baseUrl, apiKeyEnv, localAuthSource: "", bypassProxy, supportsImages },
       savedBackend,
     );
@@ -254,9 +261,12 @@ export function ActionChainPluginPanel({
       return;
     }
     setValidationError(null);
+    const generation = ++probeGeneration.current;
     setProbeBusy(true);
     try {
-      const res = await onProbeBackend(validated.backend, apiKeyDraft.trim() || undefined);
+      const res = await onProbeBackend(validated.backend, useAssistant ? undefined : apiKeyDraft.trim() || undefined,
+        fullProbe ? ACTION_CHAIN_FULL_PROBE_MS : undefined);
+      if (generation !== probeGeneration.current) return;
       setProbeResult(res);
       toast(
         res.ok
@@ -265,11 +275,12 @@ export function ActionChainPluginPanel({
         !res.ok,
       );
     } catch (err) {
+      if (generation !== probeGeneration.current) return;
       const msg = (err as Error).message || "连通测试失败";
-      setProbeResult({ ok: false, latencyMs: 0, provider: validated.backend.provider, error: msg });
+      setProbeResult({ ok: false, latencyMs: 0, provider: validated.backend?.provider ?? "systemone", error: msg });
       toast(msg, true);
     } finally {
-      setProbeBusy(false);
+      if (generation === probeGeneration.current) setProbeBusy(false);
     }
   }, [
     apiKeyDraft,
@@ -277,7 +288,7 @@ export function ActionChainPluginPanel({
     baseUrl,
     bypassProxy,
     model,
-    onProbeBackend,
+    onProbeBackend, fullProbe,
     provider,
     savedBackend,
     supportsImages,
@@ -314,7 +325,7 @@ export function ActionChainPluginPanel({
         <div className="ac-modal-status-copy">
           <span
             className="ac-modal-icon"
-            style={{ backgroundColor: "#FFFFFF", overflow: "hidden", padding: 0 }}
+            style={{ backgroundColor: "var(--surface)", overflow: "hidden", padding: 0 }}
             aria-hidden="true"
           >
             <img
@@ -388,24 +399,30 @@ export function ActionChainPluginPanel({
             <span>决策模型与协议设置</span>
           </div>
           <span data-testid="action-chain-reuse-status-badge">
-            <PocketBadge tone={autoReuse.autoReusing ? "mint" : savedBackend ? "sky" : "neutral"}>
-              {autoReuse.autoReusing ? "默认复用小羊" : savedBackend ? `已同步 · ${savedBackend.provider}` : "默认参数"}
+            <PocketBadge tone={usingAssistant ? "mint" : savedBackend ? "sky" : "neutral"}>
+              {usingAssistant ? "默认复用小羊" : savedBackend ? `独立快决策模型 · ${savedBackend.provider}` : "待接入决策模型"}
             </PocketBadge>
           </span>
         </div>
 
-        {autoReuse.autoReusing ? (
+        {usingAssistant ? (
           <div
             data-testid="action-chain-auto-reuse-banner"
             style={{ display: "flex", flexDirection: "column", gap: 4, padding: "9px 12px", borderRadius: 10, background: "var(--mint-soft)", color: "var(--mint-text)", border: "1px solid color-mix(in srgb, var(--mint-text) 20%, transparent)" }}
           >
             <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", fontSize: "calc(12.5px * var(--ts, 1))", fontWeight: 700 }}>
               <Sparkles size={13} aria-hidden="true" />
-              <span>{autoReuse.badgeLabel}</span>
+              <span>{savedProbe ? autoReuse.badgeLabel.replace("待联网测试", savedProbe.ok ? "已联网测通" : savedProbe.quickTimeout ? "快速测试超时" : "测试未通过") : autoReuse.badgeLabel}</span>
             </div>
             <span style={{ fontSize: "calc(11.5px * var(--ts, 1))", color: "var(--muted)" }}>
-              未填写独立决策地址与密钥时默认复用小羊当前模型，开启后即可使用。
+              复用小羊当前服务。多步桌面任务优先使用快速决策或支持图像的模型，其他模型保留单步操控。
             </span>
+            {onProbeBackend ? (
+              <PocketButton size="sm" variant="soft" disabled={probeBusy || busy || saving}
+                data-testid="action-chain-probe-inherited-btn" onClick={() => void handleProbeBackend(true)}>
+                <Wifi size={12} />{probeBusy ? "测试中…" : fullProbe ? "完整测试当前模型" : "测试当前模型"}
+              </PocketButton>
+            ) : null}
           </div>
         ) : null}
 
@@ -602,20 +619,6 @@ export function ActionChainPluginPanel({
           </div>
         ) : null}
 
-        {probeResult ? (
-          <div
-            className={`ac-probe-banner ${probeResult.ok ? "is-ok" : "is-fail"}`}
-            data-testid="action-chain-probe-result"
-          >
-            {probeResult.ok ? <CheckCircle2 size={14} /> : <XCircle size={14} />}
-            <span>
-              {probeResult.ok
-                ? `连通正常 · ${probeResult.latencyMs}ms${probeResult.model ? ` · ${probeResult.model}` : ""}${probeResult.viaProxy ? " · 经代理" : ""}`
-                : probeResult.error || "连通测试失败"}
-            </span>
-          </div>
-        ) : null}
-
         <div className="ac-card-foot" style={{ justifyContent: "flex-end" }}>
           <div className="ac-foot-actions">
             {onProbeBackend ? (
@@ -627,7 +630,7 @@ export function ActionChainPluginPanel({
                 onClick={() => void handleProbeBackend()}
               >
                 {probeBusy ? <RefreshCw size={12} className="pk-spin" /> : <Wifi size={12} />}
-                <span>{probeBusy ? "测试中…" : "测试连通"}</span>
+                <span>{probeBusy ? "测试中…" : fullProbe ? "完整测试" : "测试连通"}</span>
               </PocketButton>
             ) : null}
             <PocketButton
@@ -643,6 +646,20 @@ export function ActionChainPluginPanel({
         </div>
           </div>
         </details>
+        {probeResult ? (
+          <div
+            className={`ac-probe-banner ${probeResult.ok ? "is-ok" : "is-fail"}`}
+            data-testid="action-chain-probe-result"
+          >
+            {probeResult.ok ? <CheckCircle2 size={14} /> : <XCircle size={14} />}
+            <span>
+              {probeResult.ok
+                ? `连通正常 · ${probeResult.latencyMs}ms${probeResult.model ? ` · ${probeResult.model}` : ""}${probeResult.viaProxy ? " · 经代理" : ""}`
+                : probeResult.error || "连通测试失败"}
+            </span>
+          </div>
+        ) : null}
+
       </PocketCard>
 
       {/* 4. Native desktop benchmark & non-intrusive self-test */}

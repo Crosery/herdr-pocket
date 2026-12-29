@@ -163,7 +163,7 @@ export function resolvePluginAutoReuseState(
     trimmedString(pluginState?.apiKeyEnv).length > 0 ||
     hasAnySecretSet(pluginState?.secrets, pluginState?.draftSecrets) ||
     hasCustomUrlOrAuthValue(pluginState?.values, pluginState?.draftValues, advancedSet);
-  const supportsModelReuse = inheritedFlag || settingsFields === undefined || advancedFieldKeys.length > 0;
+  const supportsModelReuse = inheritedFlag || advancedFieldKeys.length > 0;
   const autoReusing = supportsModelReuse && !hasCustomOverride;
   const badgeLabel = autoReusing ? formatPluginAutoReuseBadge(effectiveProviderLabel) : "";
   const expanded = hasCustomOverride || (!autoReusing && advancedFieldKeys.length > 0);

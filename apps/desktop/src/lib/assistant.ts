@@ -1,6 +1,6 @@
 import { ACP_CLIENT_EMPTY_RETRY_MS, ACP_CLIENT_FASTSCAN_SWR_FRESH_MS, ACP_CLIENT_SWR_FRESH_MS, createAcpCatalogClient, type AcpHarnessesResult } from "./acpCatalogClient";
 import { applyConnectorReadyToItems, pruneConnectorReadyByActiveKinds, publishConnectorReadyEvent, resetConnectorReadyClientState } from "./connectorSetupClient";
-import { ACP_DISCOVERY_CLIENT_TIMEOUT_MS, ASSISTANT_ONBOARDING_FLOW_VERSION, SDK_ASSISTANT_PLUGIN_IDS, SOCIAL_QR_PLATFORMS, STATUS_INDICATOR_SKINS, computeMemoryMeshHitSummary, getOfficialAssistantPluginMeta, normalizeLiveAvatarRigConfig, normalizeAssistantViewerPlatform, normalizeStatusIndicatorSkin, normalizeSyncedAgentIconThemeId, normalizeSyncedAssistantCustomName, normalizeSyncedAvatarId, normalizeTeaHouseEnabled, readPluginSetupCard as readProtocolPluginSetupCard, reconcileAssistantUnreadIds, sanitizeAssistantBusyLabel, sanitizeDecisionBackendConfig, sanitizeUserLifecycleState, shouldEnterAssistantOnboarding, type AcpHarnessInfoView, type AcpModelOptionView, type ActionChainProbeResult, type AssistantAcpConfig, type DecisionBackendConfig, type AssistantClientKind, type AssistantConfigChange, type AssistantConfigView, type AssistantConnectorConfig, type AssistantExecutionMode, type AssistantImageUploadInput, type AssistantItem, type AssistantItemAttachment, type AssistantOriginChannel, type AssistantOnboardingPatch, type AssistantSourceDeviceHint, type AssistantSubAssistantConfig, type SideAssistantAuditEntry, type SocialProvisionAttemptView as ProtocolSocialProvisionAttemptView, type SocialProvisionStatus, type SocialQrPlatform, type UserLifecycleState, type AssistantMemoryConsolidationResult, type AssistantMemoryCreateInput, type AssistantMemoryEdge, type AssistantMemoryEdgeInput, type AssistantMemoryListResponse, type AssistantMemoryMeshStats, type AssistantMemoryNode, type AssistantMemoryPatchInput, type AssistantMemoryResetResult, type AssistantMemorySearchHit, type AssistantMemorySearchResponse, type AssistantMemoryTier, type AssistantPluginConfigPatch, type AssistantPluginConfigView, type AssistantPluginHealth, type AssistantPluginId, type CoreAssistantPluginId, type PluginSetupCard, type SdkAssistantPluginId, type AssistantSettings, type AssistantState, type LiveAvatarRigConfigV1, type ModelTestResult, type PromptId, type PromptView, type ProviderPatch, type Reminder, type ServerFrame, type VoiceCatalogResponse, type WorkspaceTaskRecurrence } from "@herdr-pocket/protocol";
+import { ACP_DISCOVERY_CLIENT_TIMEOUT_MS, ASSISTANT_ONBOARDING_FLOW_VERSION, SDK_ASSISTANT_PLUGIN_IDS, SOCIAL_QR_PLATFORMS, STATUS_INDICATOR_SKINS, computeMemoryMeshHitSummary, getOfficialAssistantPluginMeta, normalizeLiveAvatarRigConfig, normalizeAssistantViewerPlatform, normalizeStatusIndicatorSkin, normalizeSyncedAgentIconThemeId, normalizeSyncedAssistantCustomName, normalizeSyncedAvatarId, normalizeTeaHouseEnabled, readPluginSetupCard as readProtocolPluginSetupCard, reconcileAssistantUnreadIds, sanitizeAssistantBusyLabel, sanitizeDecisionBackendConfig, sanitizeUserLifecycleState, shouldEnterAssistantOnboarding, type AcpHarnessInfoView, type AcpModelOptionView, type ActionChainProbeResult, type ActionChainProbeRequest, type AssistantAcpConfig, type DecisionBackendConfig, type AssistantClientKind, type AssistantConfigChange, type AssistantConfigView, type AssistantConnectorConfig, type AssistantExecutionMode, type AssistantImageUploadInput, type AssistantItem, type AssistantItemAttachment, type AssistantOriginChannel, type AssistantOnboardingPatch, type AssistantSourceDeviceHint, type AssistantSubAssistantConfig, type SideAssistantAuditEntry, type SocialProvisionAttemptView as ProtocolSocialProvisionAttemptView, type SocialProvisionStatus, type SocialQrPlatform, type UserLifecycleState, type AssistantMemoryConsolidationResult, type AssistantMemoryCreateInput, type AssistantMemoryEdge, type AssistantMemoryEdgeInput, type AssistantMemoryListResponse, type AssistantMemoryMeshStats, type AssistantMemoryNode, type AssistantMemoryPatchInput, type AssistantMemoryResetResult, type AssistantMemorySearchHit, type AssistantMemorySearchResponse, type AssistantMemoryTier, type AssistantPluginConfigPatch, type AssistantPluginConfigView, type AssistantPluginHealth, type AssistantPluginId, type CoreAssistantPluginId, type PluginSetupCard, type SdkAssistantPluginId, type AssistantSettings, type AssistantState, type LiveAvatarRigConfigV1, type ModelTestResult, type PromptId, type PromptView, type ProviderPatch, type Reminder, type ServerFrame, type VoiceCatalogResponse, type WorkspaceTaskRecurrence } from "@herdr-pocket/protocol";
 import { createStore, liveStore, settingsStore, updateSettings } from "./store";
 import { registerGlobalAppearanceSyncPublisher, type GlobalAppearanceSyncEmitOptions, type GlobalAppearanceSyncPatch } from "./appearanceSyncBus";
 import { hasAssistantAvatarOption, setAssistantAvatarId, setAssistantCustomName, setLiveAvatarDiyEnabled, setLiveAvatarRig } from "./assistantAvatarStore";
@@ -109,6 +109,9 @@ function normalizeAssistantSettings(s?: AssistantSettings): AssistantSettings {
     ...(liveAvatarRig !== undefined ? { liveAvatarRig } : {}),
     ...(teaHouseEnabled !== undefined ? { teaHouseEnabled } : {}),
     ...(actionChainEnabled ? { actionChainEnabled: true } : {}),
+    ...(s?.actionChainInheritedFromAssistant === true && !actionChainHasApiKey ? {
+      actionChainInheritedFromAssistant: true, actionChainEffectiveProviderLabel: s.actionChainEffectiveProviderLabel,
+    } : {}),
     ...(actionChainBackend ? { actionChainBackend } : {}),
     ...(actionChainHasApiKey
       ? {
@@ -2576,15 +2579,10 @@ export async function updateAssistantSettings(patch: AssistantSettingsUpdatePatc
   return next;
 }
 
-export async function probeActionChainBackend(opts: {
-  deviceId?: string;
-  backend: DecisionBackendConfig;
-  apiKey?: string;
-  timeoutMs?: number;
-}): Promise<ActionChainProbeResult> {
+export async function probeActionChainBackend(opts: ActionChainProbeRequest): Promise<ActionChainProbeResult> {
   const server = settingsStore.get().server;
   if (!server || isMockServer(server)) {
-    return mockApi.probeActionChainBackend(opts.backend);
+    return mockApi.probeActionChainBackend(opts.backend ?? { provider: "mock" });
   }
   return await assistantApi<ActionChainProbeResult>("/v1/assistant/action-chain/probe", { body: opts });
 }

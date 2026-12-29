@@ -5,7 +5,7 @@ import { MaterialCommunityIcons } from "@expo/vector-icons";
 import {
   ASSISTANT_PLUGIN_CATEGORY_GROUPS,
   OFFICIAL_ASSISTANT_PLUGIN_CATALOG,
-  PLUGIN_AUDIENCE_META,
+  matchesMarketplaceCatalog, builtinCapabilityLabel,
   getOfficialAssistantPluginMeta,
   resolveAssistantPluginReadiness,
   type AssistantPluginConfigPatch,
@@ -85,6 +85,7 @@ export interface MobileSdkPluginCenterProps {
   testID?: string;
   /** Optional external detail-page navigation callback (used by Mobile plugins.tsx for full-screen detail subpage). */
   onOpenPlugin?: (id: AssistantPluginId) => void;
+  hasBrowserPack?: boolean;
   onTogglePlugin: (id: AssistantPluginId, next: boolean) => Promise<void> | void;
   onSavePluginConfig?: (
     pluginId: string,
@@ -637,7 +638,7 @@ export function MobileSdkPluginCenter({
   enabledOnly = false,
   layout = "catalog",
   testID = "mobile-sdk-plugin-center",
-  onOpenPlugin,
+  onOpenPlugin, hasBrowserPack = false,
   onTogglePlugin,
   onSavePluginConfig,
   onTestPluginConfig,
@@ -656,12 +657,9 @@ export function MobileSdkPluginCenter({
     return OFFICIAL_ASSISTANT_PLUGIN_CATALOG.filter((entry) => {
       if (audienceFilter !== "all" && entry.audience !== audienceFilter) return false;
       if (enabledOnly && plugins[entry.id] !== true) return false;
-      if (queryWords.length === 0) return true;
-      const audienceLabel = PLUGIN_AUDIENCE_META[entry.audience].labelZh;
-      const hay = `${entry.id} ${entry.name} ${entry.nameZh} ${entry.summary} ${entry.summaryZh} ${entry.category} ${audienceLabel} ${entry.tools.join(" ")}`.toLowerCase();
-      return queryWords.every((w) => hay.includes(w));
+      return matchesMarketplaceCatalog(entry, queryWords, hasBrowserPack);
     });
-  }, [audienceFilter, enabledOnly, plugins, queryWords]);
+  }, [audienceFilter, enabledOnly, plugins, queryWords, hasBrowserPack]);
 
   // If mounted standalone (without parent onOpenPlugin) and user tapped a row, render dedicated full detail page cleanly.
   if (!onOpenPlugin && localSelectedId) {
@@ -710,7 +708,7 @@ export function MobileSdkPluginCenter({
           const autoReuse = resolvePluginAutoReuseState(savedCfg, entry.configFields);
           const showGalleryReuse = autoReuse.autoReusing && savedCfg?.health?.state !== "error";
           const coverBadge = resolveSdkCoverBadge(enabled, readiness);
-          const metaLine = galleryMetaLine(entry, enabled, readiness, plugins);
+          const metaLine = builtinCapabilityLabel(entry, readiness) || galleryMetaLine(entry, enabled, readiness, plugins);
           const actionLabel = galleryActionLabel(enabled, readiness);
           const cat = galleryCategoryChip(entry);
 

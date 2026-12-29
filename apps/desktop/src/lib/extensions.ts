@@ -393,6 +393,37 @@ export function resolvePluginCardStatusBadge(
   return null;
 }
 
+export function buildAiBrowserFallbackItem(enabled: boolean): PluginMarketplaceItem {
+  return {
+    id: "ai-browser",
+    name: "AI Browser",
+    nameZh: "AI 浏览器",
+    version: "1.0.0",
+    category: "capability",
+    icon: "globe",
+    descriptionZh: "内置浏览器、操作流与抓包",
+    tags: ["browser", "cdp"],
+    platforms: ["desktop", "h5", "mobile"],
+    capability: { pocketPluginId: "ai-browser", assistantPluginId: "browser", cli: "atma plugin browser" },
+    installed: enabled,
+    enabled,
+    source: "store",
+  };
+}
+
+/** Old clients only saved a boolean. Turning a switch off must not uninstall the
+ * capability. Never persist an unverified remote manifest from a gallery card. */
+export function preserveLegacyCapability(id: string): void {
+  const item = id === COMPUTER_USE_PLUGIN_ID ? buildComputerUseFallbackItem(false)
+    : id === "ai-browser" ? buildAiBrowserFallbackItem(false) : undefined;
+  if (!item) return;
+  const { installed, enabled, source, store, updateAvailable, commandCount, ...metadata } = item;
+  installBuiltInPluginPack({
+    ...metadata, schemaVersion: 1, kind: "plugin", description: item.descriptionZh,
+    author: ACTION_CHAIN_PLUGIN_PACK.author, license: ACTION_CHAIN_PLUGIN_PACK.license,
+  }, false);
+}
+
 /** Offline built-in fallback descriptor for Computer Use (`Daily-AC/opencu`, MIT). */
 export function buildComputerUseFallbackItem(enabled: boolean): PluginMarketplaceItem {
   return {

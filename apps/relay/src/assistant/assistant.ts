@@ -54,7 +54,7 @@ import {
   type AssistantReachoutChannel,
   type AssistantTriageTier,
   type ActionChainDiscoverResult,
-  type ActionChainProbeResult,
+  type ActionChainProbeResult, type ActionChainProbeRequest,
   type DecisionBackendConfig,
   type AcpPromptStreamEvent,
   ALL_ASSISTANT_PLUGIN_IDS,
@@ -151,9 +151,11 @@ import {
   type AssistantPluginMap,
 } from "./plugins.ts";
 import {
-  mediaAssetsToAttachments, redactPluginSecrets, redactPluginSecretsDeep,
+  mediaAssetsToAttachments,
   type AssistantPluginRuntime,
 } from "./pluginRuntime.ts";
+import { hasFastDecisionRoute, prioritizeDesktopChain } from "./actionChainRoute.ts";
+import { ActionChainProbeCoordinator } from "./actionChainProbe.ts";
 import { resolveActionChainAccess, type AssistantDecisionAccess } from "./pluginInheritance.ts";
 import {
   GOAL_MODE_MAX_ROUNDS,
@@ -2342,52 +2344,25 @@ export class Assistant {
     return { models: [], hasProxy: false };
   }
 
-  async probeActionChainBackend(opts: {
-    deviceId?: string;
-    backend: DecisionBackendConfig;
-    apiKey?: string;
-    timeoutMs?: number;
-  }): Promise<ActionChainProbeResult> {
+  private readonly chainProbes = new ActionChainProbeCoordinator();
+
+  async probeActionChainBackend(opts: ActionChainProbeRequest): Promise<ActionChainProbeResult> {
+    const inherited = opts.backend === null && !this.opts.actionChainSecrets?.getKey().hasKey
+      && this.store.getSetting(SETTING_ACTION_CHAIN_ENABLED) === true
+      ? this.opts.actionChainSecrets?.resolveAssistantBackend?.(sanitizeDecisionBackendConfig(this.store.getSetting(SETTING_ACTION_CHAIN_BACKEND)))
+      : undefined;
+    const backend = opts.backend ?? inherited?.backend;
+    if (!backend) return { ok: false, latencyMs: 0, provider: "systemone", error: "当前没有可复用的小羊决策模型" };
     const hosts = this.host.devices().filter((d) => d.kind === "host" && d.online);
     const deviceId = opts.deviceId?.trim();
     const chosen = deviceId ? hosts.find(h => h.id === deviceId) : hosts[0];
-    if (!chosen) {
-      return {
-        ok: false,
-        latencyMs: 0,
-        provider: opts.backend.provider,
-        model: opts.backend.model,
-        error: deviceId ? "指定的电脑不在线，未改用其他电脑" : "当前没有在线的电脑端 hostd，请先确认宿主机在线",
-      };
-    }
-    const resolvedKey = this.resolveActionChainApiKey(opts.backend, opts.apiKey);
-    const secrets = resolvedKey ? [resolvedKey] : [];
-    const timeoutMs = Math.max(1_500, Math.min(20_000, opts.timeoutMs ?? 6_500));
-    try {
-      const result = await this.ask(
-        chosen.id,
-        "actionChain.probe" as RpcMethod,
-        {
-          backend: opts.backend,
-          ...(resolvedKey ? { apiKey: resolvedKey } : {}),
-          timeoutMs,
-        } as never,
-        timeoutMs + 3_000,
-      ) as ActionChainProbeResult;
-      return redactPluginSecretsDeep(result, secrets);
-    } catch (err) {
-      const msg = (err as Error).message || "宿主机连通测试失败";
-      const friendly = /unknown method|unsupported/i.test(msg)
-        ? `电脑「${chosen.name}」的 hostd 版本较旧，升级至最新版后即可在线测试连通`
-        : msg;
-      return {
-        ok: false,
-        latencyMs: 0,
-        provider: opts.backend.provider,
-        model: opts.backend.model,
-        error: redactPluginSecrets(friendly, secrets),
-      };
-    }
+    if (!chosen) return {
+      ok: false, latencyMs: 0, provider: backend.provider, model: backend.model,
+      error: deviceId ? "指定的电脑不在线，未改用其他电脑" : "当前没有在线的电脑端 hostd，请先确认宿主机在线",
+    };
+    const apiKey = inherited?.apiKey ?? this.resolveActionChainApiKey(backend, opts.apiKey);
+    return this.chainProbes.run(chosen, { backend, apiKey, timeoutMs: opts.timeoutMs },
+      (p, deadline) => this.ask(chosen.id, "actionChain.probe", p, deadline), () => this.now());
   }
 
   private event(e: EventInput): void {
@@ -4139,6 +4114,9 @@ export class Assistant {
       opts.occasion,
     );
     const actionChainEnabled = this.store.getSetting(SETTING_ACTION_CHAIN_ENABLED) === true;
+    const preferDesktopChain = actionChainEnabled && !turn.isBackgroundTask && !turn.origin && opts.occasion === "text" &&
+      hasFastDecisionRoute(resolveActionChainAccess(this.opts.actionChainSecrets,
+        sanitizeDecisionBackendConfig(this.store.getSetting(SETTING_ACTION_CHAIN_BACKEND))).backend);
     const nowBoardTs = this.now();
     const presenceLines = [...this.socialChannelBoardLines(), ...this.sourceAtlasBoardLines(nowBoardTs)];
     const latestPriorItem = priorEndIdx > 0 ? this.items[priorEndIdx - 1] : undefined;
@@ -4189,7 +4167,7 @@ export class Assistant {
         unlockedTools: turn.unlockedChannelTools, unlockedConnectorTools,
         stickyTools: this.recentTurnTools.length > 0 ? new Set(this.recentTurnTools) : undefined, hasActiveContext,
       });
-      return sortToolsDeterministically(toolsForPluginChat(tiered, turn.pluginChat));
+      return prioritizeDesktopChain(sortToolsDeterministically(toolsForPluginChat(tiered, turn.pluginChat)), preferDesktopChain);
     };
     const tools = resolveCurrentTools();
     let rounds = resolveTurnRoundBudget({
@@ -4815,7 +4793,7 @@ export class Assistant {
     const oscillationSignatures: string[] = [];
     let stagnated = false;
     const adaptiveStrategy = new AdaptiveStrategyTracker({
-      availableTools: tools.map((t) => t.name),
+      availableTools: tools.map((t) => t.name), preferDesktopChain,
     });
     for (let round = 0; round < rounds; round++) {
       if (opts.signal?.aborted) {

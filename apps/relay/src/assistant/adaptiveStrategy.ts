@@ -1,3 +1,4 @@
+import { DESKTOP_CHAIN_HINT } from "./actionChainRoute.ts";
 /**
  * Domain-agnostic Adaptive Strategy & Proactive Resourcefulness Engine.
  *
@@ -155,6 +156,7 @@ export interface AdaptiveStrategySnapshot {
 }
 
 export interface AdaptiveStrategyOptions {
+  preferDesktopChain?: boolean;
   lowProgressPivotRounds?: number;
   postPivotBreakRounds?: number;
   singleStepChurnNudgeRounds?: number;
@@ -255,6 +257,7 @@ export class AdaptiveStrategyTracker {
   private readonly singleStepChurnNudgeRounds: number;
   private readonly availableTools: ReadonlySet<string> | null;
 
+  private maySuggestChain: boolean;
   private pivotStage: AdaptivePivotStage = 0;
   private consecutiveLowProgressRounds = 0;
   private postPivotLowProgressRounds = 0;
@@ -281,6 +284,7 @@ export class AdaptiveStrategyTracker {
       SINGLE_STEP_CHURN_NUDGE_ROUNDS,
     );
     this.availableTools = opts.availableTools ? new Set(opts.availableTools) : null;
+    this.maySuggestChain = opts.preferDesktopChain === true && !!this.availableTools?.has("run_action_chain");
   }
 
   private hasTool(name: string): boolean {
@@ -361,6 +365,19 @@ export class AdaptiveStrategyTracker {
     const nudges: string[] = [];
     let emittedBatchNudge = false;
 
+    // Nudge once at the first successful desktop observation, not after a stall.
+    // Never retry a chain after a handoff, decline, escalation or failed attempt.
+    if (calls.some(c => c.name === "run_action_chain")) this.maySuggestChain = false;
+    if (this.maySuggestChain && calls.length === 1) {
+      const call = calls[0]!;
+      if (call.name === "computer_act" && (!call.input.target || call.input.target === "host") &&
+          (call.input.tool === "get_app_state" || call.input.tool === "activate_app") &&
+          !call.isError && /^sessionId=\S+ ok=true [^\n]*ownership=agentWorking\b/.test(call.out) &&
+          !/consentPending|HANDOFF|TAKEN_OVER|USER_STOPPED|STOPPED_BY_PERSON/.test(call.out)) {
+        nudges.push(DESKTOP_CHAIN_HINT);
+        this.maySuggestChain = false;
+      }
+    }
     const outputs = calls.map((c) => c.out);
     const hasInteractive = calls.some((c) => ADAPTIVE_INTERACTIVE_TOOLS.has(c.name));
     const knowledgeCalls = calls.filter((c) => ADAPTIVE_KNOWLEDGE_TOOLS.has(c.name));

@@ -13,7 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import {
-  sanitizeDecisionBackendConfig,
+  ACTION_CHAIN_PROBE_BUDGET_MS, ACTION_CHAIN_QUICK_TIMEOUT_HINT, actionChainProbeTimeoutMs, sanitizeDecisionBackendConfig,
   type ActionChainDiscoveredModel,
   type ActionChainDiscoverResult,
   type ActionChainProbeResult,
@@ -30,7 +30,6 @@ import { DEFAULT_GEMINI_DECISIONS_URL, matchesDecisionEndpoint, resolveDecisionE
 const DEFAULT_GEMINI_DECISIONS_MODEL = "gemini-decision-2";
 const LOCAL_SYSTEMONE_PROBE_URL = "http://127.0.0.1:8090";
 const LOCAL_SYSTEMONE_PROBE_TIMEOUT_MS = 250;
-const DEFAULT_LIVE_PROBE_TIMEOUT_MS = 6_000;
 const LOGIN_SHELL_ENV_CACHE_TTL_MS = 60_000;
 
 const DECISION_MODEL_NAME_RE = /(?:decision|systemone|startlux|mai-ui|ui-tars|fara|holo|grounding|gui-act|action-chain)/i;
@@ -607,7 +606,9 @@ export async function probeHostActionChainBackend(
     };
   }
 
-  const env = buildEffectiveEnv(opts);
+  // No shell lookup on the normal relay-signed, direct, fully qualified route.
+  const direct = opts?.apiKey?.trim() && clean.bypassProxy === true && clean.baseUrl;
+  const env = direct ? opts?.env ?? process.env : buildEffectiveEnv(opts);
   // Use one snapshot for auth and transport, but never present it as caller-supplied.
   const { apiKey, authMode } = resolveLocalAuth(clean, opts, env);
 
@@ -628,9 +629,10 @@ export async function probeHostActionChainBackend(
   }
 
   const backend = new KeepAliveHttpDecisionBackend(clean, { apiKey, env });
-  const timeoutMs = Math.max(1_000, Math.min(20_000, opts?.timeoutMs ?? DEFAULT_LIVE_PROBE_TIMEOUT_MS));
+  const timeoutMs = actionChainProbeTimeoutMs(opts?.timeoutMs);
   try {
     const res = await backend.decide({
+      probeOnly: true,
       objective: "Connectivity check: return done=true immediately.",
       doneCriteria: "Connectivity check succeeded.",
       antiCriteria: "Connectivity check failed.",
@@ -656,6 +658,7 @@ export async function probeHostActionChainBackend(
     };
   } catch (err) {
     const latencyMs = Math.round(performance.now() - started);
+    const quickTimeout = err instanceof DecisionBackendTimeoutError && timeoutMs <= ACTION_CHAIN_PROBE_BUDGET_MS;
     let message = (err as Error).message || "连通测试失败";
     if (err instanceof DecisionBackendTimeoutError) {
       message = `请求超时（>${timeoutMs}ms），请检查服务地址或代理设置`;
@@ -674,7 +677,7 @@ export async function probeHostActionChainBackend(
       endpointHost,
       viaProxy: backend.viaProxy,
       authMode,
-      error: message,
+      ...(quickTimeout ? { quickTimeout: true, error: ACTION_CHAIN_QUICK_TIMEOUT_HINT } : { error: message }),
     };
   } finally {
     backend.close();

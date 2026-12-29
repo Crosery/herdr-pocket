@@ -37,7 +37,7 @@ import {
   ACTION_CHAIN_PLUGIN_PACK,
   ACTION_CHAIN_PLUGIN_SEARCH_TEXT,
   OFFICIAL_ASSISTANT_PLUGIN_CATALOG,
-  PLUGIN_AUDIENCE_META,
+  matchesMarketplaceCatalog,
   getOfficialAssistantPluginMeta,
   resolveActionChainPluginState,
   resolveMarketplaceItemAudience,
@@ -79,7 +79,6 @@ import {
 import {
   assistantStore,
   loadAssistantSettings,
-  probeActionChainBackend,
   resolveAssistantPlugins,
   updateAssistantSettings,
 } from "../../lib/assistant";
@@ -87,7 +86,9 @@ import {
   BUILT_IN_XIAOYANG_IDS,
   OPENCU_UPSTREAM,
   buildActionChainMarketplaceItem,
+  buildAiBrowserFallbackItem,
   buildComputerUseFallbackItem,
+  preserveLegacyCapability,
   buildPluginMarketplace,
   getInstalledWebhookPresets,
   installBuiltInPluginPack,
@@ -112,6 +113,7 @@ import { availableAgentIconThemes, agentIconThemeStore } from "../../lib/agentIc
 import { availableFileIconThemes, fileIconThemeStore } from "../../lib/fileIconThemes";
 import { availableThemes, refreshAllThemeSources, themeStore } from "../../lib/themes";
 import { closeSettingsFrame, openAiBrowserTab, openSettingsFrame } from "../../shell/shellStore";
+import { useActionChainProbe } from "./useActionChainProbe";
 import { ActionChainPluginModal } from "./ActionChainPluginModal";
 import { OpenCuZeroBurdenPanel } from "../../components/OpenCuZeroBurdenPanel";
 import {
@@ -786,21 +788,7 @@ export function PluginsPane({
       (cfg.plugins.aiBrowser || (native.cefSupported() && tab !== "installed")) &&
       matchesQuery("ai-browser AI 浏览器 browser cdp")
     ) {
-      list.unshift({
-        id: "ai-browser",
-        name: "AI Browser",
-        nameZh: "AI 浏览器",
-        version: "1.0.0",
-        category: "capability",
-        icon: "globe",
-        descriptionZh: "内置浏览器、操作流与抓包",
-        tags: ["browser", "cdp"],
-        platforms: ["desktop", "h5", "mobile"],
-        capability: { pocketPluginId: "ai-browser", assistantPluginId: "browser", cli: "atma plugin browser" },
-        installed: cfg.plugins.aiBrowser,
-        enabled: cfg.plugins.aiBrowser,
-        source: "store",
-      });
+      list.unshift(buildAiBrowserFallbackItem(cfg.plugins.aiBrowser));
     }
     // Optional OpenCU Computer Use plugin: listed even when offline, with explicit Daily-AC/opencu MIT attribution.
     if (
@@ -871,15 +859,15 @@ export function PluginsPane({
     };
   }, [downloadablePlugins]);
 
+  const chainProbe = useActionChainProbe(assistantSettings, selectedCuHostId || initialCuHostId, server);
+  const actionChainPack = downloadablePlugins.find(isActionChainPlugin) ?? buildActionChainMarketplaceItem(actionChainState);
+  const hasBrowserPack = sharedCapabilityPlugins.some(isAiBrowserPlugin);
   const audienceCounts = useMemo(() => {
     const matchCatalog = (aud: "assistant" | "shared") =>
       OFFICIAL_ASSISTANT_PLUGIN_CATALOG.filter((entry) => {
         if (entry.audience !== aud) return false;
         if (tab === "installed" && plugins[entry.id] !== true) return false;
-        if (queryWords.length === 0) return true;
-        const audLabel = PLUGIN_AUDIENCE_META[entry.audience].labelZh;
-        const hay = `${entry.id} ${entry.name} ${entry.nameZh} ${entry.summary} ${entry.summaryZh} ${entry.category} ${audLabel} ${entry.tools.join(" ")}`.toLowerCase();
-        return queryWords.every((w) => hay.includes(w));
+        return matchesMarketplaceCatalog(entry, queryWords, hasBrowserPack);
       }).length;
     const assistantSdk = matchCatalog("assistant");
     const sharedSdk = matchCatalog("shared");
@@ -899,7 +887,7 @@ export function PluginsPane({
     extraAssistantStorePlugins.length,
     filteredWorkflowPlugins.length,
     notificationPlugins.length,
-    plugins,
+    hasBrowserPack, plugins,
     queryWords,
     sharedCapabilityPlugins.length,
     tab,
@@ -1068,6 +1056,8 @@ export function PluginsPane({
     try {
       if (ps.installed.some((p) => p.pack.id === item.id)) {
         setInstalledPluginEnabled(item.id, next);
+      } else if (item.installed && !next) {
+        preserveLegacyCapability(item.id);
       }
       if (isAiBrowserPlugin(item)) {
         await syncAiBrowserState(next);
@@ -1644,6 +1634,7 @@ export function PluginsPane({
       if (!BUILT_IN_XIAOYANG_IDS.has(p.pack.id)) installedPackIds.add(p.pack.id);
     }
     if (cfg.plugins.aiBrowser) installedPackIds.add("ai-browser");
+    if (plugins.browser) installedPackIds.delete("ai-browser");
     if (cfg.plugins.computerUse) installedPackIds.add("computer-use");
     if (actionChainState.installed) installedPackIds.add(ACTION_CHAIN_PLUGIN_ID);
     const enabledWorkflows = AGENT_WORKFLOW_PLUGINS.filter(
@@ -1789,7 +1780,7 @@ export function PluginsPane({
         <article
           key={item.id}
           role="listitem"
-          data-testid={`ext-plugin-card-${item.id}`}
+          data-testid={isAiBrowser ? "sdk-plugin-card-browser" : `ext-plugin-card-${item.id}`}
           data-plugin-icon={FallbackIcon.displayName ?? item.icon}
           className={`mkt-card${item.installed ? " is-installed" : ""}`}
         >
@@ -1799,6 +1790,41 @@ export function PluginsPane({
             badgeLabel={coverBadge}
             badgeTone={coverBadgeTone}
           />
+          {item.installed ? (
+            <div className="mkt-pack-tools">
+              {item.updateAvailable ? (
+                <button
+                  type="button"
+                  className="mkt-card-icon-btn"
+                  data-testid={`ext-plugin-update-btn-${item.id}`}
+                  title={`更新至 v${item.updateAvailable.version}`}
+                  aria-label={`更新 ${item.nameZh} 至 v${item.updateAvailable.version}`}
+                  disabled={busy}
+                  onClick={() => void handleInstallPlugin(item)}
+                >
+                  <RefreshCw size={13} aria-hidden="true" />
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="mkt-card-icon-btn is-danger"
+                title="卸载"
+                aria-label={`卸载 ${item.nameZh}`}
+                data-testid={isActionChain ? "action-chain-card-uninstall-btn" : undefined}
+                disabled={busy}
+                onClick={() => void handleUninstallPlugin(item)}
+              >
+                <Trash2 size={13} aria-hidden="true" />
+              </button>
+              <PocketSwitch
+                checked={item.enabled}
+                disabled={busy}
+                label={item.nameZh}
+                data-testid={isActionChain ? "action-chain-card-switch" : undefined}
+                onCheckedChange={(v) => void handleTogglePlugin(item, v)}
+              />
+            </div>
+          ) : null}
           <div className="mkt-card-body">
             <div className="mkt-card-title-row">
               <h4 className="mkt-card-title">
@@ -1822,6 +1848,13 @@ export function PluginsPane({
             <div className="mkt-card-meta truncate" title={metaPrefix} style={{ minHeight: PLUGIN_CARD_BADGE_ROW_MIN_HEIGHT_PX }}>
               {metaPrefix}
             </div>
+            {isActionChain && item.installed ? (
+              <div className="mkt-capability-status" data-testid="action-chain-model-label">{chainProbe.label}</div>
+            ) : isComputerUse && item.installed ? (
+              <div className="mkt-capability-status">{cuStatus ? statusBadge?.label : "待检查桌面运行环境"}</div>
+            ) : isAiBrowser ? (
+              <div className="mkt-capability-status">{plugins.browser ? "小羊已获操作权限" : "小羊操作权限未开启"}</div>
+            ) : null}
             <p className="mkt-card-desc" title={item.descriptionZh}>
               {item.descriptionZh}
             </p>
@@ -1833,12 +1866,16 @@ export function PluginsPane({
                 </span>
               ) : null}
               <div className="mkt-card-actions">
+                {isAiBrowser ? (
+                  <button type="button" className="mkt-card-btn is-compact" data-testid="sdk-plugin-params-btn-browser"
+                    data-card-trigger="sdk:browser" onClick={() => openSdkPluginDetail("browser")}>操作权限</button>
+                ) : null}
                 {item.installed ? (
                   <>
                     {hasDedicatedDetail ? (
                       <button
                         type="button"
-                        className="mkt-card-btn is-compact"
+                        className="mkt-card-btn"
                         data-testid={isActionChain ? "action-chain-card-config-btn" : undefined}
                         onClick={() => openPackDetail(item)}
                       >
@@ -1854,37 +1891,6 @@ export function PluginsPane({
                         使用模板
                       </button>
                     ) : null}
-                    {item.updateAvailable ? (
-                      <button
-                        type="button"
-                        className="mkt-card-icon-btn"
-                        data-testid={`ext-plugin-update-btn-${item.id}`}
-                        title={`更新至 v${item.updateAvailable.version}`}
-                        aria-label={`更新 ${item.nameZh} 至 v${item.updateAvailable.version}`}
-                        disabled={busy}
-                        onClick={() => void handleInstallPlugin(item)}
-                      >
-                        <RefreshCw size={13} aria-hidden="true" />
-                      </button>
-                    ) : null}
-                    <button
-                      type="button"
-                      className="mkt-card-icon-btn is-danger"
-                      title="卸载"
-                      aria-label={`卸载 ${item.nameZh}`}
-                      data-testid={isActionChain ? "action-chain-card-uninstall-btn" : undefined}
-                      disabled={busy}
-                      onClick={() => void handleUninstallPlugin(item)}
-                    >
-                      <Trash2 size={13} aria-hidden="true" />
-                    </button>
-                    <PocketSwitch
-                      checked={item.enabled}
-                      disabled={busy}
-                      label={item.nameZh}
-                      data-testid={isActionChain ? "action-chain-card-switch" : undefined}
-                      onCheckedChange={(v) => void handleTogglePlugin(item, v)}
-                    />
                   </>
                 ) : (
                   <button
@@ -2091,7 +2097,7 @@ export function PluginsPane({
                     layout="gallery"
                     controller={sdkController}
                     onOpenPlugin={openSdkPluginDetail}
-                    audienceFilter="shared"
+                    audienceFilter="shared" hasBrowserPack={hasBrowserPack}
                     enabledOnly={tab === "installed"}
                     testId={audienceFilter === "shared" ? "sdk-plugin-center" : "sdk-plugin-center-shared"}
                     plugins={plugins}
@@ -2715,34 +2721,16 @@ export function PluginsPane({
             savedBackend={assistantSettings.actionChainBackend ?? null}
             hasApiKey={assistantSettings.actionChainHasApiKey === true}
             keyPreview={assistantSettings.actionChainKeyPreview}
-            onInstall={async () => {
-              const item =
-                downloadablePlugins.find((p) => isActionChainPlugin(p)) ??
-                buildActionChainMarketplaceItem({ installed: false, enabled: false });
-              await handleInstallPlugin(item);
-            }}
-            onToggleEnabled={async (next) => {
-              const item =
-                downloadablePlugins.find((p) => isActionChainPlugin(p)) ??
-                buildActionChainMarketplaceItem({ installed: actionChainState.installed, enabled: actionChainState.enabled });
-              await handleTogglePlugin(item, next);
-            }}
+            onInstall={async () => handleInstallPlugin(actionChainPack)}
+            onToggleEnabled={async (next) => handleTogglePlugin(actionChainPack, next)}
             onUninstall={async () => {
-              const item =
-                downloadablePlugins.find((p) => isActionChainPlugin(p)) ??
-                buildActionChainMarketplaceItem({ installed: actionChainState.installed, enabled: actionChainState.enabled });
-              await handleUninstallPlugin(item);
+              await handleUninstallPlugin(actionChainPack);
               setActionChainModalOpen(false);
             }}
             onSaveBackend={handleSaveActionChainBackend}
             onClearApiKey={handleClearActionChainApiKey}
-            onProbeBackend={(backend, apiKey) =>
-              probeActionChainBackend({
-                deviceId: selectedCuHostId || initialCuHostId || undefined,
-                backend,
-                ...(apiKey ? { apiKey } : {}),
-              })
-            }
+            onProbeBackend={chainProbe.probe}
+            savedProbe={chainProbe.result}
           />
         </div>
       ) : null}

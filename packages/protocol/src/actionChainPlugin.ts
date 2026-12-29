@@ -10,11 +10,12 @@
  */
 import {
   ACTION_CHAIN_MAX_STEPS,
+  ACTION_CHAIN_MIN_API_TIMEOUT_MS,
   ActionChainValidationError,
   DECISION_BACKEND_PROVIDERS,
   sanitizeDecisionBackendConfig,
   validateAndNormalizeActionChainParams,
-  type DecisionBackendConfig,
+  type ActionChainProbeResult, type DecisionBackendConfig,
   type DecisionBackendProvider,
 } from "./actionChain.ts";
 import type { PluginPackV1 } from "./extensions.ts";
@@ -425,4 +426,36 @@ export function runActionChainBuiltInSelfCheck(): ActionChainSelfCheckResult[] {
         : "凭据校验未拦住内嵌账号密码或明文密钥",
   });
   return out;
+}
+
+/** The default check must fit a sub-second interaction, including one relay round trip.
+ * Long diagnostics are explicit; a normal probe never borrows the full execution budget. */
+export const ACTION_CHAIN_PROBE_BUDGET_MS = 800;
+export const ACTION_CHAIN_PROBE_TRANSIT_MS = 150;
+/** Users may explicitly retry a slow service with the original diagnostic timeout. */
+export const ACTION_CHAIN_FULL_PROBE_MS = 6_500;
+export const ACTION_CHAIN_QUICK_TIMEOUT_HINT = "快速测试未及时返回，不影响模型设置。可再做一次完整测试。";
+const ACTION_CHAIN_PROBE_MAX_MS = 20_000; // Existing public probe ceiling.
+export function actionChainProbeTimeoutMs(requested?: number): number {
+  const budget = requested !== undefined && Number.isFinite(requested) ? requested : ACTION_CHAIN_PROBE_BUDGET_MS;
+  return Math.max(ACTION_CHAIN_MIN_API_TIMEOUT_MS, Math.min(ACTION_CHAIN_PROBE_MAX_MS, Math.round(budget)));
+}
+
+/** Viewer HTTP request only. Null asks the relay for the active inherited model, never its key. */
+export type ActionChainProbeRequest = {
+  deviceId?: string;
+  timeoutMs?: number;
+} & ({ backend: DecisionBackendConfig; apiKey?: string } | { backend: null; apiKey?: never });
+
+/** Use the relay's actual binding, not empty form fields, to claim inheritance. */
+export function actionChainModelLabel(settings: {
+  actionChainInheritedFromAssistant?: boolean;
+  actionChainBackend?: DecisionBackendConfig | null;
+  actionChainHasApiKey?: boolean;
+}, result?: Pick<ActionChainProbeResult, "ok" | "quickTimeout">): string {
+  const status = result?.ok ? "已联网测通" : result?.quickTimeout ? "快速测试超时" : result ? "测试未通过" : "待联网测试";
+  if (settings.actionChainInheritedFromAssistant && !settings.actionChainHasApiKey) return "已自动复用小羊模型 · " + status;
+  if (settings.actionChainBackend?.provider === "mock") return "离线模拟引擎 · 仅供测试";
+  if (settings.actionChainBackend) return "独立快决策模型 · " + status;
+  return settings.actionChainHasApiKey ? "独立快决策模型 · 待填写地址" : "待接入可用的决策模型";
 }
