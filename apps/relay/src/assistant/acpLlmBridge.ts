@@ -4,6 +4,7 @@ import { ACP_CANCEL_RPC_TIMEOUT_MS, ACP_MAX_IMAGE_BASE64_CHARS, ACP_MAX_PROMPT_I
 import type { ContentBlock, Llm, LlmRequest, LlmResult, Msg, ToolDef } from "./llm.ts";
 import { buildAcpRecoveryContext, formatAcpRoundPrompt } from "./acpRoundPrompt.ts";
 export { formatAcpRoundPrompt } from "./acpRoundPrompt.ts";
+import { filterRealAcpToolSteps, runAcpPromptWithHeartbeat } from "./acpStreamDeadline.ts";
 import { isPotentialQuietPrefix } from "./quietRuns.ts";
 import { clip, oneLine } from "./speech.ts";
 
@@ -714,12 +715,19 @@ function formatAcpFallbackNoticeReason(harness: string, reason?: string): string
   if (clean === "tool_loop") {
     return `本地智能体 ${harness} 触发循环保护`;
   }
+  if (clean === "empty_reply") {
+    return `本地智能体 ${harness} 返回了空回复`;
+  }
   return `本地智能体 ${harness} 不可用`;
 }
 
 export interface AcpBackedLlmDeps {
   sessionKey: string;
   timeoutMs: number;
+  /** Optional streaming idle timeout override before resetting on heartbeats (defaults to `timeoutMs`). */
+  idleTimeoutMs?: number;
+  /** Optional total hard ceiling for actively streaming ACP turns (defaults to `max(idle*4, 300_000)`). */
+  hardCeilingMs?: number;
   getAcpConfig: () => AssistantAcpConfig | undefined;
   resolveHostDevice: (cfg: AssistantAcpConfig, signal?: AbortSignal) => AcpDestination | Promise<AcpDestination>;
   currentOwner?: (device: Device | undefined, cfg: AssistantAcpConfig) => boolean;
@@ -872,8 +880,24 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
     const effectiveFallbacks = !autoFailoverOn ? [] : explicit.length ? explicit
       : [...((await deps.resolveAutoFallbacks?.(hostDev.id, cfg.harness)) ?? [])];
     recheckRoute(hostDev);
-    let streamUnregistered = false;
-    const rawUnregister = deps.registerStream?.(streamId, hostDev.id, (ev) => {
+
+    const effectiveEffort = (req.reasoningEffortOverride?.trim() || cfg.effort || "").trim();
+    const effortMeta = {
+      ...(cfg.effort ? { configuredEffort: cfg.effort } : {}),
+      ...(effectiveEffort ? { effectiveEffort } : {}),
+    };
+    const clearCooldown = currentRound === 0 && deps.consumeClearCooldown?.() === true;
+    const triedHarnesses = new Set<string>();
+    let attemptHarness = cfg.harness;
+    let attemptModel = cfg.model ?? "";
+    let attemptFallbacks = [...effectiveFallbacks];
+    let attemptForceNew = forceNewSession;
+    let res!: RpcResult<"acp.prompt">;
+    let effectiveHarness = cfg.harness;
+    let acpSteps: string[] = [];
+    let usedModelLabel = "";
+
+    const handleStreamEvent = (ev: AcpPromptStreamEvent) => {
       if (req.signal?.aborted) return;
       if (ev.kind === "reasoning") {
         if (!ev.delta) return;
@@ -886,40 +910,28 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
         const rawCallId = ev.toolCallId?.trim() || "";
         const prev = rawCallId ? seenToolSteps.get(rawCallId) : undefined;
         const incomingTitle = ev.title?.trim();
-        const specificIncomingTitle =
-          incomingTitle && incomingTitle !== ACP_GENERIC_TOOL_STEP_TITLE ? incomingTitle : undefined;
-        const incomingToolName = ev.toolName?.trim() || undefined;
-        const incomingToolKind = ev.toolKind?.trim() || undefined;
-        const incomingDetail = ev.detail?.trim() || undefined;
-
+        const specificIncomingTitle = incomingTitle && incomingTitle !== ACP_GENERIC_TOOL_STEP_TITLE ? incomingTitle : undefined;
         const mergedRaw = {
           title: specificIncomingTitle ?? prev?.title ?? (incomingTitle || undefined),
-          toolName: incomingToolName ?? prev?.toolName,
-          toolKind: incomingToolKind ?? prev?.toolKind,
-          detail: incomingDetail ?? prev?.detail,
+          toolName: ev.toolName?.trim() || prev?.toolName,
+          toolKind: ev.toolKind?.trim() || prev?.toolKind,
+          detail: ev.detail?.trim() || prev?.detail,
         };
         const humanized = humanizeAcpToolStep(mergedRaw);
-        const stepId = rawCallId || `acp_step_${currentRound}_${humanized.title}`;
         const step: AssistantTraceStep = {
-          id: stepId,
+          id: rawCallId || `acp_step_${currentRound}_${humanized.title}`,
           title: humanized.title,
           ...(humanized.kind ? { kind: humanized.kind } : {}),
           ...(humanized.detail ? { detail: humanized.detail } : {}),
           status,
         };
-        if (rawCallId) {
-          seenToolSteps.set(rawCallId, { ...mergedRaw, step });
-        }
+        if (rawCallId) seenToolSteps.set(rawCallId, { ...mergedRaw, step });
         deps.onAcpToolStep?.(step);
-        if (status === "running") {
-          deps.onBusy?.(`正在${humanized.baseTitle}…`);
-        } else if (status === "done") {
-          deps.onBusy?.("正在整理结果…");
-        }
+        if (status === "running") deps.onBusy?.(`正在${humanized.baseTitle}…`);
+        else if (status === "done") deps.onBusy?.("正在整理结果…");
         return;
       }
-      if (ev.kind === "delta") {
-        if (!ev.delta) return;
+      if (ev.kind === "delta" && ev.delta) {
         rawStreamedText += ev.delta;
         const safePrefix = computeSafeStreamedTextPrefix(rawStreamedText);
         if (safePrefix.length > emittedSafeLen) {
@@ -928,102 +940,109 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
           req.onText?.(nextSlice);
         }
       }
-    });
-    const unregister = () => {
-      if (streamUnregistered) return;
-      streamUnregistered = true;
-      rawUnregister?.();
     };
 
-    let cancelSent = false;
-    let onAbort: (() => void) | undefined;
-    let res: RpcResult<"acp.prompt">;
-    const clearCooldown = currentRound === 0 && deps.consumeClearCooldown?.() === true;
-    try {
-      const promptPromise = deps.callAcpPrompt(
-        hostDev.id,
-        {
+    for (let attemptIdx = 0; ; attemptIdx += 1) {
+      if (attemptIdx > 0) recheckRoute(hostDev);
+      triedHarnesses.add(attemptHarness.toLowerCase());
+      const attemptStreamId = attemptIdx === 0 ? streamId : `${streamId}_r${attemptIdx}`;
+      try {
+        res = await runAcpPromptWithHeartbeat({
+          hostDeviceId: hostDev.id,
           sessionKey: deps.sessionKey,
-          streamId,
-          prompt,
-          ...(recoveryContext ? { recoveryContext } : {}),
-          ...(promptImages.length > 0 ? { images: promptImages } : {}),
-          system: systemWithTools,
-          harness: cfg.harness,
-          model: cfg.model ?? "",
-          effort: cfg.effort ?? "",
-          ...(effectiveFallbacks.length ? { fallbacks: effectiveFallbacks } : {}),
-          fallbackToRelayModel: allowModelFallback,
-          permissionMode: cfg.permissionMode ?? "auto",
-          ...(disableNativeTools ? { disableNativeTools: true } : {}),
-          ...(clearCooldown ? { clearCooldown: true } : {}),
-          ...(forceNewSession ? { forceNewSession: true } : {}),
-          timeoutMs: deps.timeoutMs,
-        },
-        deps.timeoutMs + 5_000,
-      );
-      res = await (req.signal
-        ? new Promise<RpcResult<"acp.prompt">>((resolve, reject) => {
-            onAbort = () => {
-              unregister();
-              if (!cancelSent) {
-                cancelSent = true;
-                void Promise.resolve(
-                  deps.callAcpCancel?.(hostDev.id, { sessionKey: deps.sessionKey }, ACP_CANCEL_RPC_TIMEOUT_MS),
-                ).catch(() => {});
-              }
-              promptPromise.catch(() => {});
-              reject(new Error("cancelled"));
-            };
-            if (req.signal!.aborted) {
-              onAbort();
-              return;
-            }
-            req.signal!.addEventListener("abort", onAbort, { once: true });
-            promptPromise.then(resolve, reject);
-          })
-        : promptPromise);
-    } catch (rpcErr) {
-      if (req.signal?.aborted) throw rpcErr instanceof Error ? rpcErr : new Error("cancelled");
-      // A rejected transport is not a negative receipt. The remote command
-      // may already have run. Neither the cloud nor a new ACP session should
-      // silently replay it. Only a structured response below can opt in.
-      deps.clearStatefulSession?.(hostDev.id, deps.sessionKey, cfg.harness);
-      deps.onEvent?.("warn", "ACP prompt delivery unconfirmed");
-      throw new AcpRouteFailure("unconfirmed");
-    } finally {
-      if (onAbort && req.signal) {
-        req.signal.removeEventListener("abort", onAbort);
+          streamId: attemptStreamId,
+          idleTimeoutMs: deps.idleTimeoutMs ?? deps.timeoutMs,
+          hardCeilingMs: deps.hardCeilingMs,
+          signal: req.signal,
+          callAcpPrompt: deps.callAcpPrompt,
+          callAcpCancel: deps.callAcpCancel,
+          registerStream: deps.registerStream,
+          onStreamEvent: handleStreamEvent,
+          onDeadlineExpired: (reason, beats) => {
+            deps.onEvent?.("warn", `ACP stream ${reason} after ${beats} heartbeat(s)`);
+          },
+          params: {
+            sessionKey: deps.sessionKey,
+            streamId: attemptStreamId,
+            prompt,
+            ...(recoveryContext ? { recoveryContext } : {}),
+            ...(promptImages.length > 0 ? { images: promptImages } : {}),
+            system: systemWithTools,
+            harness: attemptHarness,
+            model: attemptModel,
+            effort: effectiveEffort,
+            ...(attemptFallbacks.length ? { fallbacks: attemptFallbacks } : {}),
+            fallbackToRelayModel: allowModelFallback,
+            permissionMode: cfg.permissionMode ?? "auto",
+            ...(disableNativeTools ? { disableNativeTools: true } : {}),
+            ...(clearCooldown && attemptIdx === 0 ? { clearCooldown: true } : {}),
+            ...(attemptForceNew ? { forceNewSession: true } : {}),
+            timeoutMs: deps.timeoutMs,
+          },
+        });
+      } catch (rpcErr) {
+        if (req.signal?.aborted) throw rpcErr instanceof Error ? rpcErr : new Error("cancelled");
+        // A rejected transport is not a negative receipt. The remote command may already have run.
+        deps.clearStatefulSession?.(hostDev.id, deps.sessionKey, attemptHarness);
+        deps.onEvent?.("warn", "ACP prompt delivery unconfirmed");
+        throw new AcpRouteFailure("unconfirmed");
       }
-      unregister();
+
+      if (!res.ok) break;
+      effectiveHarness = res.usedHarness ?? attemptHarness;
+      triedHarnesses.add(effectiveHarness.toLowerCase());
+      acpSteps = Array.isArray(res.steps) ? [...res.steps] : [];
+      if (res.fellBack && res.usedHarness) {
+        const friendlyFallback = formatUserModelDisplayName(res.usedModel, { harnessId: res.usedHarness, fallback: res.usedHarness });
+        acpSteps.unshift(`自动切换至 ${friendlyFallback}`);
+      }
+      usedModelLabel = `acp:${effectiveHarness}/${res.usedModel ?? attemptModel ?? "default"}`;
+
+      if (res.text.trim()) break;
+      const realToolsRan = filterRealAcpToolSteps([
+        ...[...seenToolSteps.values()].map((s) => s.step.title).filter(Boolean),
+        ...acpSteps,
+      ]);
+      if (realToolsRan.length > 0 || currentRound > 0) break;
+
+      // Empty round-0 reply with zero executed tools is an empty-reply model failure:
+      // immediately retry the next healthy fallback candidate instead of emitting a robotic placeholder.
+      deps.clearStatefulSession?.(hostDev.id, deps.sessionKey, effectiveHarness);
+      deps.onEvent?.("warn", `ACP ${effectiveHarness} returned empty reply with zero tools on round 0`);
+      const nextCand = autoFailoverOn
+        ? effectiveFallbacks.find((f) => Boolean(f.harness?.trim()) && !triedHarnesses.has(f.harness!.trim().toLowerCase()))
+        : undefined;
+      if (nextCand?.harness?.trim()) {
+        const nextH = nextCand.harness.trim();
+        attemptHarness = nextH;
+        attemptModel = nextCand.model ?? "";
+        attemptFallbacks = effectiveFallbacks.filter((f) => {
+          const h = f.harness?.trim().toLowerCase();
+          return Boolean(h) && !triedHarnesses.has(h!) && h !== nextH.toLowerCase();
+        });
+        attemptForceNew = true;
+        rawStreamedText = "";
+        emittedSafeLen = 0;
+        streamedReasoning = "";
+        deps.onBusy?.(formatAcpFallbackBusyLabel("empty_reply"));
+        continue;
+      }
+      if (allowModelFallback && deps.fallbackLlm) {
+        return runHttpFallback(`acp:${effectiveHarness}:empty_reply`, "empty_reply", formatAcpFallbackNoticeReason(effectiveHarness, "empty_reply"));
+      }
+      throw new Error(`本地智能体 ${effectiveHarness} 返回了空回复，请重试（empty_reply）`);
     }
 
     if (res.ok) {
-      const effectiveHarness = res.usedHarness ?? cfg.harness;
       deps.markStatefulSession?.(hostDev.id, deps.sessionKey, effectiveHarness);
       if (res.sessionRotated) {
-        deps.onSessionRotated?.({
-          harness: effectiveHarness,
-          reason: res.sessionRotationReason,
-        });
+        deps.onSessionRotated?.({ harness: effectiveHarness, reason: res.sessionRotationReason });
       }
-
-      const acpSteps = Array.isArray(res.steps) ? [...res.steps] : [];
-      if (res.fellBack && res.usedHarness) {
-        const friendlyFallback = formatUserModelDisplayName(res.usedModel, {
-          harnessId: res.usedHarness,
-          fallback: res.usedHarness,
-        });
-        acpSteps.unshift(`自动切换至 ${friendlyFallback}`);
-      }
-      const usedModelLabel = `acp:${effectiveHarness}/${res.usedModel ?? cfg.model ?? "default"}`;
       deps.onEvent?.(
         "info",
         `acp.prompt ok on ${hostDev.name} via ${effectiveHarness}/${res.usedModel ?? cfg.model ?? "default"}${res.fellBack ? ` (fallback: ${res.fallbackReason ?? "yes"})` : ""}`,
       );
-      if (acpSteps.length > 0) {
-        deps.onAcpSteps?.(acpSteps);
-      }
+      if (acpSteps.length > 0) deps.onAcpSteps?.(acpSteps);
 
       if (res.text.trim()) {
         const parsed = req.toolChoice === "none"
@@ -1032,70 +1051,44 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
         if (parsed.calls.length > 0) {
           const content: ContentBlock[] = parsed.cleanText.trim()
             ? [{ type: "text", text: parsed.cleanText.trim() }, ...parsed.calls] : parsed.calls;
-          return { model: usedModelLabel, stopReason: "tool_use", ...(streamedReasoning ? { reasoning: streamedReasoning } : {}), content };
+          return { model: usedModelLabel, stopReason: "tool_use", ...effortMeta, ...(streamedReasoning ? { reasoning: streamedReasoning } : {}), content };
         }
         const cleanOut = parsed.cleanText;
         if (!cleanOut.trim()) {
-          return { model: usedModelLabel, stopReason: "end_turn", ...(streamedReasoning ? { reasoning: streamedReasoning } : {}), content: [] };
+          return { model: usedModelLabel, stopReason: "end_turn", ...effortMeta, ...(streamedReasoning ? { reasoning: streamedReasoning } : {}), content: [] };
         }
         if (emittedSafeLen === 0) req.onText?.(cleanOut);
         else if (cleanOut.startsWith(rawStreamedText.slice(0, emittedSafeLen)) && cleanOut.length > emittedSafeLen) req.onText?.(cleanOut.slice(emittedSafeLen));
-        return { model: usedModelLabel, stopReason: "end_turn", ...(streamedReasoning ? { reasoning: streamedReasoning } : {}), content: [{ type: "text", text: cleanOut }] };
+        return { model: usedModelLabel, stopReason: "end_turn", ...effortMeta, ...(streamedReasoning ? { reasoning: streamedReasoning } : {}), content: [{ type: "text", text: cleanOut }] };
       }
 
-      // Graceful empty-text completion: when native or Relay tool steps completed (or turn settled ok),
-      // avoid crashing the whole turn with a hard error.
-      const completedStepLabels = [
+      const uniqueCompleted = filterRealAcpToolSteps([
         ...[...seenToolSteps.values()].map((s) => s.step.title).filter(Boolean),
-        ...acpSteps.filter(Boolean),
-      ];
-      const uniqueCompleted = [...new Set(completedStepLabels)];
-      const gracefulText =
-        uniqueCompleted.length > 0
-          ? `已完成操作（${clip(oneLine(uniqueCompleted.slice(-2).join("；")), 120)}），没有额外输出文字。`
-          : currentRound > 0
-            ? "刚才的操作已经执行完了，没有额外补充说明。"
-            : streamedReasoning.trim()
-              ? clip(oneLine(streamedReasoning.trim()), 200)
-              : "刚才没有返回文字结果，可以再说一声我重新跑一遍。";
-      if (emittedSafeLen === 0) {
-        req.onText?.(gracefulText);
-      }
+        ...acpSteps,
+      ]);
+      const gracefulText = uniqueCompleted.length > 0
+        ? `已完成操作（${clip(oneLine(uniqueCompleted.slice(-2).join("；")), 120)}）。`
+        : "相关步骤已处理完毕。";
+      if (emittedSafeLen === 0) req.onText?.(gracefulText);
       return {
-        model: usedModelLabel,
-        stopReason: "end_turn",
+        model: usedModelLabel, stopReason: "end_turn", ...effortMeta,
         ...(streamedReasoning ? { reasoning: streamedReasoning } : {}),
         content: [{ type: "text", text: gracefulText }],
       };
     }
 
     const primaryFailureReason = res.reason ?? res.fallbackReason ?? res.error ?? "unavailable";
-    const isStaleTimeoutFailure =
-      primaryFailureReason === "first_token_timeout" || primaryFailureReason === "timeout";
+    const isStaleTimeoutFailure = primaryFailureReason === "first_token_timeout" || primaryFailureReason === "timeout";
     if (isStaleTimeoutFailure || primaryFailureReason === "process_exit" || primaryFailureReason === "resume_failed") {
       deps.clearStatefulSession?.(hostDev.id, deps.sessionKey, cfg.harness);
     }
-
-    // Prefer one clean fresh-session ACP handoff retry before falling back to cloud HTTP LLM
-    // when an auto-resumed stateful session times out on round 0.
     if (statefulSession && isStaleTimeoutFailure && deps.shouldDeferFallbackOnStaleTimeout?.() === true) {
       throw new Error(formatAcpFailureMessage(res, cfg.harness));
     }
-
     if (res.fallbackToModelMode === true && allowModelFallback && deps.fallbackLlm) {
-      deps.onEvent?.(
-        "warn",
-        `ACP returned fallbackToModelMode (${primaryFailureReason}); falling back to relay model mode`,
-      );
-      return runHttpFallback(
-        `acp:${cfg.harness}:${primaryFailureReason}`,
-        primaryFailureReason,
-        formatAcpFallbackNoticeReason(cfg.harness, primaryFailureReason),
-      );
+      deps.onEvent?.("warn", `ACP returned fallbackToModelMode (${primaryFailureReason}); falling back to relay model mode`);
+      return runHttpFallback(`acp:${cfg.harness}:${primaryFailureReason}`, primaryFailureReason, formatAcpFallbackNoticeReason(cfg.harness, primaryFailureReason));
     }
-
-    // Thrown outside the RPC transport try/catch so explicit non-retryable responses
-    // (fallbackToModelMode !== true) never fall back silently to the Relay model.
     throw new Error(formatAcpFailureMessage(res, cfg.harness));
   };
 }

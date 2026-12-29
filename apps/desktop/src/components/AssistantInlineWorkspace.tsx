@@ -1,7 +1,7 @@
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Activity, ArrowLeft, Bell, Calendar, Check, ChevronRight, Clock, Copy, ExternalLink, Globe,
-  Inbox, KeyRound, Laptop, Loader2, MessageSquare, Phone, Plus, QrCode,
+  BookOpen, Inbox, KeyRound, Laptop, Loader2, Phone, Plus, QrCode,
   RefreshCw, ShieldCheck, Sparkles, Trash2, X,
 } from "lucide-react";
 import { SocialBrandIcon, type SocialBrandId } from "./SocialBrandIcons";
@@ -28,7 +28,7 @@ import {
   loadAssistantConfig, pollSocialProvision, resolveAssistantPlugins, saveAssistantConfig, startSocialProvision,
   testAssistantConnector, useTeaHouseEnabled, type SocialProvisionAttemptView, type SocialQrPlatform,
 } from "../lib/assistant";
-import { getTotalTeaUnread, setTeaSideTab, teaHouseStore } from "../lib/teaHouse";
+import { RadioLead, useRadioSummary } from "./RadioCommand";
 import { openBotActivityPanel } from "../lib/botCollaborationClient";
 import { autoResumeStore, setAutoWakeSleepingOnOpen, setDefaultAutoResumeEnabled } from "../lib/autoResume";
 import { liveStore, settingsStore, updateSettings } from "../lib/store";
@@ -53,7 +53,7 @@ import {
 import { BotSidePanel } from "./BotSidePanel";
 import { BotTeamRosterSection } from "./BotTeamRosterSection";
 import { CompanionUtilityRows, createDeviceChecks } from "./CompanionUtilityRows";
-import { TeaHouseSideCardPanel } from "./TeaHouseSurface";
+import { launchPhoneSection } from "../lib/phoneNavigation";
 import {
   botSideSurfaceStore,
   clearBotRosterFreeze,
@@ -132,7 +132,7 @@ export function useAssistantDisplayName() {
 }
 
 export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard({
-  visible = true, stageWidth = Infinity, onSelectSpace, onOpenBrowserHub, onClose, onCall, onExpandTeaHouse,
+  visible = true, stageWidth = Infinity, onSelectSpace, onOpenBrowserHub, onClose, onCall,
 }: {
   visible?: boolean;
   stageWidth?: number;
@@ -145,19 +145,12 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
   const toast = useToast();
   const name = useAssistantDisplayName();
   const teaHouseEnabled = useTeaHouseEnabled();
-  const teaSideTab = teaHouseStore.use(s => s.sideTab);
-  const teaSideSubView = teaHouseStore.use(s => s.sideSubView);
-  const teaSideExpanded = teaHouseStore.use(s => s.sideExpanded);
-  const teaSideThreadRoomId = teaHouseStore.use(s => s.sideThreadRoomId);
-  const teaVaultLocked = teaHouseStore.use(s => s.vaultLocked);
-  const teaUnread = teaHouseStore.use(s => (teaHouseEnabled ? getTotalTeaUnread(s) : 0));
   const botSideTab = botSideSurfaceStore.use(s => s.tab);
   const botSideWide = botSideSurfaceStore.use(s => s.wide);
   const rosterReturnSeq = botSideSurfaceStore.use(s => s.returnPulseSeq);
   const cardRef = useRef<HTMLElement>(null);
   const connectors = assistantConfigStore.use(s => s.config?.connectors);
-  const connected = (connectors ?? []).filter(c => c.enabled).map(c => c.label).join("、");
-  const socialCount = (connectors ?? []).filter(c => c.enabled).length;
+  const { bulletin, accounts, selected } = useRadioSummary(connectors);
   const rawAssistantPlugins = assistantStore.use(s => s.settings.plugins);
   const enabledPluginCount = useMemo(() => {
     const resolved = resolveAssistantPlugins(rawAssistantPlugins);
@@ -211,10 +204,7 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
     }
   }, [mounted, botSideTab, rosterReturnSeq]);
   if (!mounted) return null;
-  const activeSideTab: "assistant" | "bot" | "room" | "teahouse" =
-    teaHouseEnabled && teaSideTab === "teahouse" ? "teahouse" : botSideTab === "bot" || botSideTab === "room" ? botSideTab : "assistant";
-  const inTeaThread = activeSideTab === "teahouse" && !teaVaultLocked && Boolean(teaSideThreadRoomId);
-  const inTeaWide = activeSideTab === "teahouse" && !teaVaultLocked && teaSideExpanded && teaSideSubView === "chats";
+  const activeSideTab = botSideTab === "bot" || botSideTab === "room" ? botSideTab : "assistant";
   const botRailFit = computeBotRailFit(stageWidth);
   const inBotSide = activeSideTab === "bot" || activeSideTab === "room";
   const inBotWide = inBotSide && botSideWide && botRailFit.canWide;
@@ -234,10 +224,7 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
   };
   const cardClass = [
     "v3-dot-card",
-    activeSideTab === "teahouse" ? "is-tea-side" : "",
-    inTeaWide ? "is-tea-wide" : "",
-    inTeaThread ? "is-tea-thread" : "",
-    inBotSide ? "is-bot-side" : "",
+    inBotSide ? "is-bot-side" : "rc-command",
     inBotWide ? "is-bot-wide" : "",
   ].filter(Boolean).join(" ");
   return (
@@ -248,7 +235,7 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
       data-motion={phase}
       data-side-tab={activeSideTab}
       data-testid="assistant-dot-companion-card"
-      aria-label={activeSideTab === "teahouse" ? "伙伴侧栏卡片" : inBotSide ? "协作助理侧栏" : "助理协作与资料"}
+      aria-label={inBotSide ? "协作助理侧栏" : "助理协作与资料"}
       onScroll={(e) => {
         if (activeSideTab === "assistant") setBotRosterScrollTop(e.currentTarget.scrollTop);
       }}
@@ -260,108 +247,78 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
         }
       }}
     >
-      {activeSideTab === "teahouse" ? (
-        <>
-          <div className="v3-dot-tea-head" data-testid="dot-teahouse-head">
-            <button
-              type="button"
-              className="v3-dot-tea-back-btn"
-              data-testid="dot-teahouse-back-btn"
-              onClick={() => setTeaSideTab("assistant")}
-            >
-              <ArrowLeft size={14} aria-hidden="true" />
-              <span>返回</span>
-            </button>
-            <strong className="v3-dot-tea-title truncate">伙伴</strong>
-            <PocketIconButton size="sm" tooltip="收起侧栏卡片" onClick={onClose}><X size={14} /></PocketIconButton>
-          </div>
-          <TeaHouseSideCardPanel onExpandFull={onExpandTeaHouse ?? (() => {})} />
-        </>
-      ) : inBotSide ? (
+      {inBotSide ? (
         <BotSidePanel mode={activeSideTab} canWide={botRailFit.canWide} onCloseCard={onClose} />
       ) : (
         <>
           <BotTeamRosterSection
+            lead={<RadioLead name={name} busy={busy} online={online} status={status} />}
             onCloseCard={onClose}
             onManageTeam={() => openBotActivityPanel("overview")}
           />
           {callActive ? (
-            <button
-              type="button"
-              className="v3-dot-ability-row is-active-call"
+            <PocketButton variant="ghost" className="rc-key rc-call"
               data-testid="dot-quick-call"
               onClick={onCall}
             >
               <Phone size={14} aria-hidden="true" />
               <span className="v3-dot-ability-label truncate">正在通话 · 点击挂断</span>
-            </button>
+            </PocketButton>
           ) : null}
           <CompanionUtilityRows
             assistantName={name}
             statusText={status}
             busy={busy}
             teaHouseEnabled={teaHouseEnabled}
-            teaUnread={teaUnread}
             enabledPluginCount={enabledPluginCount}
             checks={checks}
             onOpenBrowserHub={onOpenBrowserHub}
-            onOpenTeaHouse={() => setTeaSideTab("teahouse")}
+            onOpenTeaHouse={() => launchPhoneSection("partners")}
             onOpenPlugins={() => onSelectSpace("plugins")}
             quickBarSlot={
               <>
-                <button
-                  type="button"
-                  className="v3-dot-utility-item"
-                  data-testid="dot-quick-memories"
-                  aria-label={count == null ? "记忆" : `记忆 · ${count} 条`}
+                <PocketButton variant="ghost" className="rc-key rc-ticket" data-testid="dot-quick-memories"
+                  aria-label={count == null ? "主助理记忆" : `主助理记忆 · ${count} 条`}
                   title={count == null ? "记忆" : `记忆 · ${count} 条`}
-                  onClick={() => onSelectSpace("memories")}
-                >
-                  <Sparkles size={15} aria-hidden="true" />
+                  onClick={() => onSelectSpace("memories")}>
+                  <BookOpen size={21} aria-hidden="true" />
                   <span className="v3-dot-utility-label">记忆</span>
-                  {count != null ? <span className="v3-dot-utility-count num" data-testid="dot-quick-memories-count">{count}</span> : null}
-                </button>
-                <button
-                  type="button"
-                  className="v3-dot-utility-item"
-                  data-testid="dot-subscriptions-btn"
-                  aria-label={connected ? `消息订阅 · ${connected}` : "消息订阅"}
-                  title={connected ? `消息订阅 · ${connected}` : "消息订阅"}
-                  onClick={() => onSelectSpace("subscriptions")}
-                >
-                  <Inbox size={15} aria-hidden="true" />
-                  <span className="v3-dot-utility-label">消息订阅</span>
-                </button>
-                <button
-                  type="button"
-                  className="v3-dot-utility-item"
-                  data-testid="dot-connectors-btn"
-                  aria-label={socialCount > 0 ? `连接 · ${socialCount} 个` : "连接"}
-                  title={socialCount > 0 ? `连接 · ${socialCount} 个` : "连接"}
-                  onClick={() => onSelectSpace("social")}
-                >
-                  <MessageSquare size={15} aria-hidden="true" />
-                  <span className="v3-dot-utility-label">连接</span>
-                  {socialCount > 0 ? <span className="v3-dot-utility-count num" data-testid="dot-connectors-count">{socialCount}</span> : null}
-                </button>
+                  <small>主助理</small>
+                  <span className="rc-ticket-stub">
+                    {count != null ? <span className="mono" data-testid="dot-quick-memories-count">{count}</span> : "—"}
+                  </span>
+                </PocketButton>
+                <PocketButton variant="ghost" className="rc-key rc-feed" data-testid="dot-subscriptions-btn"
+                  aria-current={selected === "subscriptions" ? "page" : undefined}
+                  aria-label={`主助理消息订阅 · ${bulletin.count} · ${bulletin.labels}`} title={bulletin.headline}
+                  onClick={() => launchPhoneSection("subscriptions", "main")}>
+                  <span className="rc-keyline"><Inbox size={16} aria-hidden="true" />
+                    <span className="v3-dot-utility-label">消息订阅</span>
+                    <span className="mono">{bulletin.count}</span>
+                  </span>
+                  <span className="rc-headline truncate">{bulletin.headline}</span>
+                </PocketButton>
+                <PocketButton variant="ghost" className="rc-key rc-accounts" data-testid="dot-connectors-btn"
+                  aria-current={selected === "accounts" ? "page" : undefined}
+                  aria-label={`主助理连接 · ${accounts.count} 个 · ${accounts.online} 个在线`} title={`连接 · ${accounts.online} 个在线`}
+                  onClick={() => launchPhoneSection("accounts", "main")}>
+                  <span className="rc-keyline">
+                    <span className="v3-dot-utility-label">连接</span>
+                    <span className="mono" data-testid="dot-connectors-count">{accounts.count}</span>
+                  </span>
+                  <span className="rc-sockets" aria-hidden="true">{accounts.slots.map(slot => (
+                    <i key={slot.id} data-state={slot.online ? "online" : slot.linked ? "bound" : "empty"} />
+                  ))}</span>
+                </PocketButton>
               </>
             }
             notifySlot={
-              <div className="v3-dot-notify-row">
-                <span className="v3-dot-notify-label">
-                  <Bell size={15} aria-hidden="true" />
-                  <span>桌面通知</span>
-                </span>
-                <button
-                  type="button"
-                  className={`v3-dot-notify-pill${notifyEnabled ? " is-on" : ""}`}
-                  data-testid="dot-desktop-notify-toggle"
-                  aria-pressed={notifyEnabled}
-                  onClick={() => void toggleDesktopNotify()}
-                >
-                  {notifyEnabled ? "已启用" : "未开启"}
-                </button>
-              </div>
+              <PocketButton variant="ghost" className="rc-key rc-notify" data-testid="dot-desktop-notify-toggle"
+                aria-pressed={notifyEnabled} onClick={() => void toggleDesktopNotify()}>
+                <Bell size={14} aria-hidden="true" />
+                <span>桌面通知</span>
+                <span className="rc-indicator">{notifyEnabled ? "已启用" : "未开启"}</span>
+              </PocketButton>
             }
           />
         </>

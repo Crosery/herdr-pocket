@@ -129,12 +129,21 @@ test("onboarding uses the versioned config API on old relays and late reads do n
   assert.equal(assistantConfigStore.get().config?.connectors?.[0]?.id, "new");
 });
 
-test("the centered identity and four icon controls share a symmetric grid, never a second tab strip", () => {
+test("left symmetric tab grid faces right profile and four controls, never a second tab strip", () => {
   const header = stage.slice(stage.indexOf("<header"), stage.indexOf("</header>"));
-  assert.doesNotMatch(header, /space-pill|role="tab/);
+  assert.match(header, /v3-asst-topbar-left[\s\S]*v3-asst-switcher[\s\S]*<\/nav>[\s\S]*v3-asst-topbar-right[\s\S]*assistant-profile-toggle/);
+  assert.doesNotMatch(header, /space-pill|role="tab|radio-hud-readout|v3-asst-topbar-sep/);
   assert.equal(header.match(/<PocketIconButton\b/g)?.length, 4);
-  assert.match(header, /<Phone\b[\s\S]*<Clock\b[\s\S]*<SlidersHorizontal\b[\s\S]*<MoreHorizontal\b/);
-  assert.match(css, /\.v3-asst-topbar\.is-quiet\s*\{[^}]*grid-template-columns:\s*1fr auto 1fr/);
+  assert.match(header, /<Phone\b[\s\S]*<CalendarClock\b[\s\S]*<PanelRight\b[\s\S]*v3-asst-tool-divider[\s\S]*<SlidersHorizontal\b[\s\S]*<MoreHorizontal\b/);
+  assert.match(css, /\.v3-asst-topbar\.is-quiet\s*\{[^}]*display:\s*flex;[^}]*align-items:\s*center/);
+  assert.match(css, /\.v3-asst-topbar-right\s*\{[^}]*justify-content:\s*flex-end/);
+  for (const n of [3, 4]) {
+    const mod = n === 4 ? ".has-4-tabs" : "";
+    const rule = css.split(".v3-asst-switcher" + mod + " {")[1]?.split("}")[0] ?? "";
+    assert.ok(rule.includes("grid-template-columns: repeat(" + n + ", minmax(0, 1fr))"));
+    // Equal 28px controls, four-pixel spacing and 3px insets inside a 1px border.
+    assert.equal(Number(rule.match(/width:\s*(\d+)px/)?.[1]), n * 28 + (n - 1) * 4 + 2 * (3 + 1));
+  }
   assert.match(css, /\.v3-asst-topbar-right\s+\.pk-icon-btn\s*\{[^}]*width:\s*28px;[^}]*height:\s*28px/);
   assert.doesNotMatch(stage + inline, /\/v1\/|Demo MacBook|demo-host|not found/i);
   assert.match(stage, /<AssistantView\s+fullStage/);

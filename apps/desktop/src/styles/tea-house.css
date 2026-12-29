@@ -51,19 +51,15 @@
   --tea-shadow-lg: 0 26px 68px rgba(0, 0, 0, 0.65);
 }
 
-/* 4-Tab Liquid Glass Switcher modifier (applied ONLY when teaHouseEnabled === true) */
-.is-centered-dot .v3-asst-switcher.has-4-tabs {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-}
-.is-centered-dot .v3-asst-switcher.has-4-tabs .v3-asst-switcher-droplet {
-  width: calc((100% - 12px) / 4);
-  transform: translate3d(calc(var(--switcher-idx, 0) * (100% + 2px)), 0, 0);
-}
-.is-centered-dot .v3-asst-switcher.has-4-tabs .pk-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 4px;
+.is-centered-dot .v3-asst-switcher .tea-tab-dot {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  min-width: 13px;
+  height: 13px;
+  padding: 0 3px;
+  font-size: 9px;
+  line-height: 13px;
 }
 
 .tea-tab-dot {

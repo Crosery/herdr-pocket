@@ -7,6 +7,7 @@
  */
 import type { Agent, Device } from "@herdr-pocket/protocol";
 import type { PrimaryActionIntent } from "./mobileBottomBoundary";
+import { classifyMobileToolIconName, type MobileTraceTimelineEntry, type MobileTraceToolIconName } from "./mobileCompanion.ts";
 
 /**
  * Short freshness window (ms) for coalescing redundant background tab-focus REST
@@ -206,6 +207,86 @@ export function resolveMobileExecHeaderSummary(input: {
     return input.toolCount > 0 ? `执行过程 · ${input.toolCount} 步` : "思考过程";
   }
   return input.summary;
+}
+
+export type MobileExecHeaderIconName =
+  | MobileTraceToolIconName
+  | "message-text-outline"
+  | "calendar-check-outline"
+  | "book-open-variant"
+  | "folder-outline";
+
+export interface MobileExecHeaderIconState {
+  readonly useSpinner: boolean;
+  readonly iconName: MobileExecHeaderIconName;
+  readonly isError: boolean;
+}
+
+/** Classifies a mobile tool step title into a semantic MaterialCommunityIcons glyph for trace headers. */
+export function classifyMobileSemanticHeaderIcon(
+  title: string,
+  baseIcon?: MobileTraceToolIconName,
+): MobileExecHeaderIconName {
+  if (/飞书|微信|企微|钉钉|\bqq\b|群聊|私聊|社交|social|feishu|wechat|wecom|dingtalk/i.test(title)) {
+    return "message-text-outline";
+  }
+  if (/日历|日程|提醒|定时|排期|schedule|remind|calendar|timer|cron/i.test(title)) {
+    return "calendar-check-outline";
+  }
+  if (/记忆|记住|回忆|手账|memory|remember|recall/i.test(title)) {
+    return "book-open-variant";
+  }
+  if (baseIcon && baseIcon !== "wrench-outline") return baseIcon;
+  const classified = classifyMobileToolIconName(title);
+  if (classified !== "wrench-outline") return classified;
+  if (/消息|回复|message/i.test(title)) {
+    return "message-text-outline";
+  }
+  if (/目录|列出|文件列表|\bls\b|list_dir|list_files|glob/i.test(title)) {
+    return "folder-outline";
+  }
+  return "wrench-outline";
+}
+
+/**
+ * Resolves the header icon for Mobile `AssistantExecChain`:
+ * - Guarantees at most ONE live `<ActivityIndicator>` across header + expanded rows + footer.
+ * - While live without a header spinner, shows the active/running tool's semantic icon (or thinking icon).
+ * - When settled, shows the LAST-CALLED TOOL'S semantic icon (matching Desktop & Agent Chat parity),
+ *   falling back to `head-lightbulb-outline` for pure thinking turns.
+ */
+export function resolveMobileExecHeaderIcon(input: {
+  readonly isLive: boolean;
+  readonly open: boolean;
+  readonly entries: readonly Pick<MobileTraceTimelineEntry, "kind" | "title" | "iconName" | "status">[];
+  readonly hasRunningThinking: boolean;
+  readonly hasRunningTool: boolean;
+  readonly liveShowFooter: boolean;
+  readonly footerUsesSpinner: boolean;
+}): MobileExecHeaderIconState {
+  const bodyHasSpinner = Boolean(input.open && (input.hasRunningThinking || input.hasRunningTool));
+  const footerHasSpinner = Boolean(input.liveShowFooter && input.footerUsesSpinner);
+  const useSpinner = Boolean(input.isLive && !bodyHasSpinner && !footerHasSpinner);
+
+  let runningTool: Pick<MobileTraceTimelineEntry, "kind" | "title" | "iconName" | "status"> | null = null;
+  let lastTool: Pick<MobileTraceTimelineEntry, "kind" | "title" | "iconName" | "status"> | null = null;
+  for (let i = input.entries.length - 1; i >= 0; i -= 1) {
+    const entry = input.entries[i]!;
+    if (entry.kind !== "tool") continue;
+    if (!lastTool) lastTool = entry;
+    if (!runningTool && entry.status === "running") runningTool = entry;
+    if (lastTool && runningTool) break;
+  }
+
+  const chosen = input.isLive ? (runningTool ?? lastTool) : lastTool;
+  if (!chosen) {
+    return { useSpinner, iconName: "head-lightbulb-outline", isError: false };
+  }
+  return {
+    useSpinner,
+    iconName: classifyMobileSemanticHeaderIcon(chosen.title, chosen.iconName),
+    isError: Boolean(!input.isLive && chosen.status === "error"),
+  };
 }
 
 export interface CoalescedGateRunOptions {

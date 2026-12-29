@@ -2,6 +2,7 @@ import { describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { assistantOnboardingModalStore, closeAssistantOnboardingModal, openAssistantOnboardingModal } from "../src/lib/assistant.ts";
 import { ASSISTANT_CU_AGENT_KEY, selectFloatingAiBrowserItems } from "../src/lib/aiBrowserPip.ts";
 import {
   autoResumeStore,
@@ -122,7 +123,17 @@ describe("Inline Assistant spaces, Codex Dot companion card, and opt-in-only onb
     const inlineWs = readFileSync(join(desktopSrc, "components", "AssistantInlineWorkspace.tsx"), "utf8");
 
     assert.match(stage, /useState<AssistantSpaceId>\("chat"\)/, "Default space must be chat");
-    assert.match(stage, /useState\(false\);\s*\n\s*const \[activeSheet/, "Onboarding MUST start closed (opt-in click only)");
+    assert.equal(assistantOnboardingModalStore.get().manualOpen, false, "Manual onboarding must start closed");
+    assert.match(stage, /data-testid="assistant-onboarding-trigger-btn"\s+onClick=\{\(\) => choose\(\(\) => openAssistantOnboardingModal\(\)\)\}/,
+      "The opt-in menu action must open the real onboarding state");
+    assert.match(stage, /onClick=\{\(\) => selectSpace\("onboarding"\)\}/, "Inline onboarding must require user activation");
+    try {
+      openAssistantOnboardingModal();
+      assert.equal(assistantOnboardingModalStore.get().manualOpen, true);
+    } finally {
+      closeAssistantOnboardingModal();
+    }
+    assert.equal(assistantOnboardingModalStore.get().manualOpen, false, "Dismissing returns to the closed state");
     assert.match(stage, /AssistantDotCompanionCard/, "Must render Codex Dot-inspired floating companion card");
     assert.match(stage, /AssistantInlineConfigSpace/, "Settings must render inline inside Assistant space (no modal)");
     assert.match(stage, /AssistantInlineMemoriesSpace/, "Memories must render inline inside Assistant space");

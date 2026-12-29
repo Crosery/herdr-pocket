@@ -5223,23 +5223,11 @@ export interface AssistantState {
 // Cloud-DB Associative Mesh Memory (HippoRAG PPR + ACT-R / Ebbinghaus + Rust)
 // ---------------------------------------------------------------------------
 
-/** Temporal decay class of a memory node in the memory lifecycle model. */
-export type AssistantMemoryTemporalKind =
-  | "current_state"
-  | "recent_pattern"
-  | "stable_preference"
-  | "episodic"
-  | "commitment"
-  | "understanding";
-
-/** Attention heat tier computed from Ebbinghaus recency + graph link mass. */
-export type AssistantMemoryTier = "hot" | "warm" | "cold" | "dormant";
-
-/** Epistemic validity state — strictly separate from attention/recall frequency. */
-export type AssistantMemoryValidity = "current" | "needs_review" | "disputed" | "historical";
-
-/** Provenance authority — owner rules are never silently overturned by inferred contradictions. */
-export type AssistantMemoryAuthority = "owner" | "assistant" | "inferred";
+export type * from "./memoryLifecycle.ts";
+import type {
+  AssistantMemoryAuthority, AssistantMemoryMetadata, AssistantMemoryTemporalKind,
+  AssistantMemoryTier, AssistantMemoryValidity,
+} from "./memoryLifecycle.ts";
 
 /** Typed associative relation between two memory nodes in the cloud mesh. */
 export type AssistantMemoryEdgeRelation =
@@ -5288,7 +5276,7 @@ export interface AssistantMemoryEvolution {
 }
 
 /** One node in the assistant's cloud-DB associative memory mesh. */
-export interface AssistantMemoryNode {
+export interface AssistantMemoryNode extends AssistantMemoryMetadata {
   id: string;
   fact: string;
   summary?: string;
@@ -5309,6 +5297,8 @@ export interface AssistantMemoryNode {
   version: number;
   recallCount: number;
   lastRecalledAt?: number;
+  /** Exposed rules are retained in rank without pretending that the reply cited them. */
+  silentExposureCount?: number;
   /** Number of turns where this memory genuinely contributed to a reply or was explicitly used (never inflates confidence). */
   usefulCount?: number;
   lastUsedAt?: number;
@@ -5488,14 +5478,14 @@ export function formatMemoryHitRateBadge(
   return `命中率 ${pct}%`;
 }
 
-/** Returns true when a memory node is active (not archived as `historical`). */
-export function isMemoryNodeActive(node: Pick<AssistantMemoryNode, "validity">): boolean {
-  return node.validity !== "historical";
+/** A pre-V3 record is active unless archived. Unverified candidates never count as active hits. */
+export function isMemoryNodeActive(node: Pick<AssistantMemoryNode, "validity" | "memoryStatus">): boolean {
+  return node.validity !== "historical" && (node.memoryStatus === undefined || node.memoryStatus === "active");
 }
 
 /** Single-source predicate matching hit-efficiency buckets & `unhit` strictly over active nodes. */
 export function matchesMemoryHitFilter(
-  node: Pick<AssistantMemoryNode, "recallCount" | "usefulCount" | "validity">,
+  node: Pick<AssistantMemoryNode, "recallCount" | "usefulCount" | "validity" | "memoryStatus">,
   hitFilter: AssistantMemoryHitBucket | "unhit",
 ): boolean {
   if (!isMemoryNodeActive(node)) return false;
@@ -5511,7 +5501,7 @@ export function matchesMemoryHitFilter(
  * - `usefulNodes + unhitNodes === activeNodes`
  */
 export function computeMemoryMeshHitSummary(
-  nodes: Iterable<Pick<AssistantMemoryNode, "recallCount" | "usefulCount" | "validity">>,
+  nodes: Iterable<Pick<AssistantMemoryNode, "recallCount" | "usefulCount" | "validity" | "memoryStatus">>,
 ): AssistantMemoryHitSummary {
   let totalNodes = 0;
   let activeNodes = 0;
@@ -5642,7 +5632,7 @@ export interface AssistantMemorySearchResponse {
   stats: AssistantMemoryMeshStats;
 }
 
-export interface AssistantMemoryCreateInput {
+export interface AssistantMemoryCreateInput extends AssistantMemoryMetadata {
   fact: string;
   summary?: string;
   category?: string;
@@ -5661,7 +5651,7 @@ export interface AssistantMemoryCreateInput {
   linkTo?: Array<{ targetId: string; relation?: AssistantMemoryEdgeRelation; weight?: number; reason?: string }>;
 }
 
-export interface AssistantMemoryPatchInput {
+export interface AssistantMemoryPatchInput extends AssistantMemoryMetadata {
   fact?: string;
   summary?: string;
   category?: string | null;
@@ -6095,7 +6085,7 @@ export type ServerFrame =
   /** Tea House lightweight event push (vault sync, invite consumed, peer pin update). */
   | { type: "tea_event"; event: TeaRelayEvent }
   | { type: "connector_ready"; event: import("./connectorSetup.ts").ConnectorReadyEvent }
-  | { type: "assistant_event"; kind: "connector_ready"; event: import("./connectorSetup.ts").ConnectorReadyEvent; item?: AssistantItem };
+  | { type: "assistant_event"; kind: "connector_ready"; event: import("./connectorSetup.ts").ConnectorReadyEvent; item?: AssistantItem } | { type: "social_phone_event"; event: import("./socialPhone.ts").SocialPhoneActivityEvent };
 
 /** GET /v1/notify (WebSocket, viewers only): background push channel; server -> phone JSON text frames. */
 export type NotifyFrame = { type: "notice"; notice: Notice } | { type: "hello"; ts: number; relayStunUrls?: string[] };
@@ -9554,4 +9544,4 @@ export * from "./portalVideoCodec.ts";
 export * from "./portalSim.ts";
 export * from "./assistantUnread.ts"; export * from "./assistantProse.ts";
 export * from "./webrtcRouting.ts"; export * from "./directP2p.ts";
-export * from "./connectorSetup.ts"; export * from "./fileTransferTelemetry.ts"; export * from "./e2eeEnvelope.ts"; export * from "./brand.ts"; export * from "./phone/index.ts"; export * from "./modelToolMarkup.ts"; export * from "./feishuScenario.ts";
+export * from "./connectorSetup.ts"; export * from "./fileTransferTelemetry.ts"; export * from "./e2eeEnvelope.ts"; export * from "./brand.ts"; export * from "./phone/index.ts"; export * from "./modelToolMarkup.ts"; export * from "./feishuScenario.ts"; export * from "./traceSummary.ts"; export * from "./socialPhone.ts";

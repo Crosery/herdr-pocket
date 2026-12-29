@@ -101,7 +101,7 @@ export const UNIFLO_GET_TIMEOUT_MS = 5_000;
 /** Default timeout for Uniflo harness SVG icon requests. */
 const UNIFLO_ICON_TIMEOUT_MS = 5_000;
 /** Maximum concurrent interactive Uniflo HTTP GET requests (`session.events`, `children`, `usage`) to `:7311`. */
-export const UNIFLO_INTERACTIVE_MAX_CONCURRENCY = 6;
+export const UNIFLO_INTERACTIVE_MAX_CONCURRENCY = 8;
 /** Maximum concurrent background Uniflo HTTP GET requests (named refresh, subagent rollups) to `:7311`. */
 export const UNIFLO_BACKGROUND_MAX_CONCURRENCY = 3;
 
@@ -950,13 +950,10 @@ async function resolveAntigravityFullTranscriptPathAsync(
 }
 
 /** Fully asynchronous `fs.promises` variant used on live `UnifloAdapter.events()` hot paths. */
-export async function hydrateAntigravityEventsAsync(
-  sessionKey: string,
-  events: Array<ConvEvent & Record<string, unknown>>,
-  sourcePath: string | undefined,
-  allowedRoot?: string,
-): Promise<Array<ConvEvent & Record<string, unknown>>> {
+export const ANTIGRAVITY_HYDRATE_BUDGET_MS = 1_500;
+export async function hydrateAntigravityEventsAsync(sessionKey: string, events: Array<ConvEvent & Record<string, unknown>>, sourcePath: string | undefined, allowedRoot?: string, budgetMs = ANTIGRAVITY_HYDRATE_BUDGET_MS): Promise<Array<ConvEvent & Record<string, unknown>>> {
   if (!sourcePath || !sessionKey.startsWith("antigravity:")) return events;
+  const deadline = Number.isFinite(budgetMs) && budgetMs >= 0 ? performance.now() + budgetMs : Infinity;
   const wantedSteps = new Set<number>();
   for (const e of events) {
     if (typeof e.text !== "string" || typeof e.id !== "string") continue;
@@ -1008,13 +1005,13 @@ export async function hydrateAntigravityEventsAsync(
         if (bytesRead > 0) {
           indexCompleteLinesInBuffer(tailBuf, bytesRead, tailStart, tailStart > 0, true, entry.offsets);
         }
-        if (!hasAll()) {
+        if (!hasAll() && performance.now() < deadline) {
           const probeBuf = Buffer.allocUnsafe(BSEARCH_WINDOW_BYTES);
           for (const target of wantedSteps) {
-            if (entry.offsets.has(target)) continue;
+            if (performance.now() >= deadline || entry.offsets.has(target)) continue;
             const ranges: Array<[number, number]> = [[0, st.size]];
             let budget = 32;
-            while (ranges.length > 0 && budget-- > 0 && !entry.offsets.has(target)) {
+            while (ranges.length > 0 && budget-- > 0 && !entry.offsets.has(target) && performance.now() < deadline) {
               let [lo, hi] = ranges.pop()!;
               while (lo < hi && budget > 0) {
                 budget -= 1;
@@ -1098,7 +1095,7 @@ export async function hydrateAntigravityEventsAsync(
       const slot = resolveAntigravityEventSlot(idMatch[2], e.kind);
       const loc = entry.offsets.get(stepIndex);
       let fullText: string | null = null;
-      if (loc && loc.length > 0 && loc.length <= MAX_FULL_TRANSCRIPT_LINE_BYTES) {
+      if (loc && loc.length > 0 && loc.length <= MAX_FULL_TRANSCRIPT_LINE_BYTES && performance.now() < deadline) {
         try {
           const buf = Buffer.allocUnsafe(loc.length);
           const { bytesRead } = await fh.read(buf, 0, loc.length, loc.offset);

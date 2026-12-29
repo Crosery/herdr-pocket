@@ -27,7 +27,7 @@ import { MobileQuietBackgroundNoticeGroup } from "../../components/MobileQuietBa
 import { createHeroScroll } from "../../lib/phoneHeroScroll";
 import { hasMeaningfulLayoutHeightChange } from "../../lib/mobileScrollStability";
 import { releaseAgentOpenGuard } from "../../lib/mobileNavGuard";
-import { resolveMobileExecHeaderSummary } from "../../lib/mobileTapPerf";
+import { resolveMobileExecHeaderIcon, resolveMobileExecHeaderSummary } from "../../lib/mobileTapPerf";
 import { ExperimentalAssistantHub } from "../../components/experimental/ExperimentalAssistantHub";
 import { MobileChannelOriginMicro } from "../../components/MobileChannelOriginMicro";
 import { MobileAssistantMediaAttachments } from "../../components/MobileAssistantMediaAttachments";
@@ -2126,6 +2126,10 @@ const AssistantExecChain = memo(function AssistantExecChain({
     toolCount: timeline.toolCount,
     summary,
   });
+  const headerIcon = resolveMobileExecHeaderIcon({
+    isLive, open, entries: timeline.entries, hasRunningThinking: timeline.hasRunningThinking,
+    hasRunningTool: Boolean(timeline.runningToolTitle), liveShowFooter: livePresentation.showFooter, footerUsesSpinner: livePresentation.footerUsesSpinner,
+  });
 
   return (
     <View style={{ alignSelf: "stretch", gap: 5 }}>
@@ -2147,11 +2151,11 @@ const AssistantExecChain = memo(function AssistantExecChain({
           opacity: pressed ? 0.6 : 1,
         })}
       >
-        <MaterialCommunityIcons
-          name={timeline.toolCount > 0 ? "wrench-outline" : "head-lightbulb-outline"}
-          size={14}
-          color={p.faint}
-        />
+        {headerIcon.useSpinner ? (
+          <ActivityIndicator size={12} color={p.accentText} />
+        ) : (
+          <MaterialCommunityIcons name={headerIcon.iconName} size={14} color={headerIcon.isError ? p.error : isLive ? p.ink : p.faint} />
+        )}
         <Text
           numberOfLines={1}
           style={{
@@ -2333,13 +2337,7 @@ const AssistantExecChain = memo(function AssistantExecChain({
             <ActivityIndicator size={11} color={p.accentText} />
           ) : (
             <MaterialCommunityIcons
-              name={
-                isLive
-                  ? timeline.runningToolTitle
-                    ? "wrench-outline"
-                    : "head-lightbulb-outline"
-                  : "check-circle-outline"
-              }
+              name={isLive ? headerIcon.iconName : "check-circle-outline"}
               size={13}
               color={isLive ? p.muted : p.faint}
             />

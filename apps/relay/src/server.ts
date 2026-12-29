@@ -165,6 +165,8 @@ import type { FeishuScenarioCoordinator } from "./assistant/feishuScenario.ts";
 import type { ArbiterModelCapabilityDescriptor } from "./assistant/feishuReplyArbiter.ts";
 import { QqBridgeManager } from "./assistant/qqBridge.ts";
 import { SocialProvisioner } from "./assistant/socialProvision.ts";
+import { SocialPhoneService } from "./assistant/socialPhoneService.ts";
+import { handleSocialPhoneRoutes } from "./assistant/socialPhoneRoutes.ts";
 import { WechatBridgeManager } from "./assistant/wechatBridge.ts";
 import { WecomBridgeManager } from "./assistant/wecomBridge.ts";
 import { SideAssistant, type SideAuditRecord } from "./assistant/sideAssistant.ts";
@@ -172,6 +174,7 @@ import { OwnerActivityTracker, inferPocketSurfaceFromDevice } from "./assistant/
 import type { TeaSourceSummary } from "./assistant/sourceAtlas.ts";
 import { buildHostTasksFromBody, filterAndSortHostTasks, parseHostTaskListQuery } from "./hostTasks.ts";
 import { listModels, makeLlm, testModel, type Llm, type LlmTarget } from "./assistant/llm.ts";
+import { forgetViewerMemory } from "./assistant/memoryPromptPolicy.ts";
 import { ConfigError, ConfigStore, Sealer, type ConnectorSecretRecord, type EffectiveConfig } from "./assistant/configstore.ts";
 import { isPromptId, promptView, promptViews, setPromptEdits } from "./assistant/prompts.ts";
 import { startCall, endAllCalls, type LiveConfig } from "./assistant/live.ts";
@@ -459,6 +462,7 @@ export class Relay {
   readonly connectorQuickAuth!: ConnectorQuickAuthManager;
   readonly feishuUserOAuth!: FeishuUserOAuthManager;
   readonly feishuScenario!: FeishuScenarioCoordinator;
+  readonly socialPhone!: SocialPhoneService;
   private feishuBridge!: FeishuBridgeManager;
   private wechatBridge!: WechatBridgeManager;
   private qqBridge!: QqBridgeManager;
@@ -806,6 +810,7 @@ export class Relay {
       llm: this.buildLlm(), subLlm: this.buildSubLlm(), executionMode: this.eff.executionMode,
       autoFailover: this.eff.autoFailover, acp: this.eff.acp, subAssistant: this.eff.subAssistant,
       connectors: this.eff.connectors, getSocialChannelSnapshots: () => this.getSocialChannelSnapshots(),
+      onSocialActivity: (ev) => { this.socialPhone?.emitActivity(ev); },
       model: opts.llm ? "test" : (this.eff.targets[0]?.model ?? this.eff.fallbackTargets?.[0]?.model),
       collabTargets: { target: (id, model) => this.config.targetFor(id, model), providerLabels: () => this.config.effective().view.providers },
       configuredEffort: this.primaryConfiguredEffort(), name: this.eff.name, voice: !!this.eff.live?.apiKey, confirm: opts.assistantConfirm, ...opts.assistantTiming,
@@ -880,15 +885,12 @@ export class Relay {
         const nextConnectors = cur.map((c) => c.id === connectorId ? { ...c, ...(patch.botName ? { botName: patch.botName } : {}), ...(patch.ownerPaired !== undefined ? { ownerPaired: patch.ownerPaired } : {}), ...(patch.region ? { region: patch.region } : {}) } : c);
         try { this.config.apply({ rev: this.eff.view.rev, connectors: nextConnectors }, "feishu-bridge"); this.eff = this.config.effective(); } catch {}
       },
-      askAssistant: async (req) => {
-        const res = await this.assistant.ingestChannelMessage({
-          text: req.text,
-          origin: req.origin ?? { channel: "feishu", chatType: req.isGroup ? "group" : "dm", senderId: req.senderOpenId, threadId: req.threadId ?? req.chatId, ...(req.messageId ? { externalMessageId: req.messageId } : {}), connectorId: req.connectorId, channelLabel: req.channelLabel, direction: "inbound" },
-          senderRole: req.isOwner === true ? "owner" : "external",
-          isMentioned: req.mentionedBot ?? !req.isGroup,
-        });
-        return res.reply;
-      },
+      askAssistant: (req) => this.socialPhone.handleBridgeInbound({
+        channel: "feishu", connectorId: req.connectorId, roomId: req.chatId, externalThreadId: req.threadId,
+        chatType: req.threadId ? "thread" : req.isGroup ? "group" : "dm", senderId: req.senderOpenId, senderName: req.origin?.sender,
+        senderRole: req.isOwner === true ? "owner" : "external", text: req.text, externalMessageId: req.messageId, isMentioned: req.mentionedBot ?? !req.isGroup,
+        origin: req.origin ?? { channel: "feishu", chatType: req.isGroup ? "group" : "dm", senderId: req.senderOpenId, threadId: req.threadId ?? req.chatId, ...(req.messageId ? { externalMessageId: req.messageId } : {}), connectorId: req.connectorId, channelLabel: req.channelLabel, direction: "inbound" },
+      }),
       onStateChanged: () => { if (!this.closing) { this.syncSocialOutboundAdapters(); this.toViewers({ type: "assistant_config", rev: this.eff.view.rev, by: "feishu-bridge", what: "config" }); } },
       onEvent: (level, msg, data) => { this.events.record({ kind: "assistant.feishu", level, msg, ...(data ? { data } : {}) }); },
     });
@@ -901,6 +903,7 @@ export class Relay {
       ...(opts.feishuArbiterDeadlineMs !== undefined ? { arbiterDeadlineMs: opts.feishuArbiterDeadlineMs } : {}),
       ...(opts.feishuArbiterCoalesceMs !== undefined ? { arbiterCoalesceMs: opts.feishuArbiterCoalesceMs } : {}),
       ...(opts.feishuClock ? { now: opts.feishuClock } : {}),
+      onSocialEscalation: (info) => this.socialPhone?.onFeishuEscalation(info),
       onEvent: (level, msg, data) => { this.events.record({ kind: "assistant.feishu.scenario", level, msg, ...(data ? { data } : {}) }); },
     });
 
@@ -936,80 +939,30 @@ export class Relay {
       }
     };
 
-    this.wechatBridge = new WechatBridgeManager({
-      getSecret: (id) => this.config.getConnectorSecret(id),
-      saveSecret: (id, secret, actor) => this.config.setConnectorSecret(id, secret, actor),
-      onMetadataUpdated: (id, patch) => patchConnectorMetadata("wechat-bridge", id, patch),
-      askAssistant: async (req) => {
-        const res = await this.assistant.ingestChannelMessage({
-          text: req.text,
-          origin: req.origin,
-          senderRole: req.isOwner ? "owner" : "external",
-          isMentioned: true,
-        });
-        return res.reply;
-      },
-      onStateChanged: () => notifyBridgeState("wechat-bridge"),
-      onEvent: (level, msg, data) => {
-        this.events.record({ kind: "assistant.wechat", level, msg, ...(data ? { data } : {}) });
+    const makeBridgeBase = (ch: "wechat" | "qq" | "dingtalk" | "wecom") => ({
+      getSecret: (id: string) => this.config.getConnectorSecret(id),
+      saveSecret: (id: string, secret: ConnectorSecretRecord, actor: string) => this.config.setConnectorSecret(id, secret, actor),
+      onMetadataUpdated: (id: string, patch: { botName?: string; ownerPaired?: boolean; region?: FeishuRegion }) => patchConnectorMetadata(`${ch}-bridge`, id, patch),
+      askAssistant: (req: { text: string; origin: Parameters<SocialPhoneService["handleBridgeInbound"]>[0]["origin"]; isOwner?: boolean }) => this.socialPhone.handleBridgeInbound({
+        channel: ch, connectorId: req.origin.connectorId, roomId: req.origin.threadId || req.origin.senderId || ch,
+        chatType: req.origin.chatType === "group" || req.origin.chatType === "thread" ? req.origin.chatType : "dm",
+        senderId: req.origin.senderId, senderName: req.origin.sender, senderRole: req.isOwner ? "owner" : "external",
+        text: req.text, externalMessageId: req.origin.externalMessageId, origin: req.origin, isMentioned: true,
+      }),
+      onStateChanged: () => notifyBridgeState(`${ch}-bridge`),
+      onEvent: (level: "info" | "warn" | "error", msg: string, data?: Record<string, unknown>) => {
+        this.events.record({ kind: `assistant.${ch}`, level, msg, ...(data ? { data } : {}) });
       },
     });
-
-    this.qqBridge = new QqBridgeManager({
-      getSecret: (id) => this.config.getConnectorSecret(id),
-      saveSecret: (id, secret, actor) => this.config.setConnectorSecret(id, secret, actor),
-      onMetadataUpdated: (id, patch) => patchConnectorMetadata("qq-bridge", id, patch),
-      askAssistant: async (req) => {
-        const res = await this.assistant.ingestChannelMessage({
-          text: req.text,
-          origin: req.origin,
-          senderRole: req.isOwner ? "owner" : "external",
-          isMentioned: true,
-        });
-        return res.reply;
-      },
-      onStateChanged: () => notifyBridgeState("qq-bridge"),
-      onEvent: (level, msg, data) => {
-        this.events.record({ kind: "assistant.qq", level, msg, ...(data ? { data } : {}) });
-      },
-    });
-
-    this.dingtalkBridge = new DingtalkBridgeManager({
-      getSecret: (id) => this.config.getConnectorSecret(id),
-      saveSecret: (id, secret, actor) => this.config.setConnectorSecret(id, secret, actor),
-      onMetadataUpdated: (id, patch) => patchConnectorMetadata("dingtalk-bridge", id, patch),
-      askAssistant: async (req) => {
-        const res = await this.assistant.ingestChannelMessage({
-          text: req.text,
-          origin: req.origin,
-          senderRole: req.isOwner ? "owner" : "external",
-          isMentioned: true,
-        });
-        return res.reply;
-      },
-      onStateChanged: () => notifyBridgeState("dingtalk-bridge"),
-      onEvent: (level, msg, data) => {
-        this.events.record({ kind: "assistant.dingtalk", level, msg, ...(data ? { data } : {}) });
-      },
-    });
-
-    this.wecomBridge = new WecomBridgeManager({
-      getSecret: (id) => this.config.getConnectorSecret(id),
-      saveSecret: (id, secret, actor) => this.config.setConnectorSecret(id, secret, actor),
-      onMetadataUpdated: (id, patch) => patchConnectorMetadata("wecom-bridge", id, patch),
-      askAssistant: async (req) => {
-        const res = await this.assistant.ingestChannelMessage({
-          text: req.text,
-          origin: req.origin,
-          senderRole: req.isOwner ? "owner" : "external",
-          isMentioned: true,
-        });
-        return res.reply;
-      },
-      onStateChanged: () => notifyBridgeState("wecom-bridge"),
-      onEvent: (level, msg, data) => {
-        this.events.record({ kind: "assistant.wecom", level, msg, ...(data ? { data } : {}) });
-      },
+    this.wechatBridge = new WechatBridgeManager(makeBridgeBase("wechat"));
+    this.qqBridge = new QqBridgeManager(makeBridgeBase("qq"));
+    this.dingtalkBridge = new DingtalkBridgeManager(makeBridgeBase("dingtalk"));
+    this.wecomBridge = new WecomBridgeManager(makeBridgeBase("wecom"));
+    this.socialPhone = new SocialPhoneService({
+      db: this.store.database(), getAssistant: () => this.assistant, getMainAssistantName: () => this.eff.name,
+      getEnrichedConnectors: () => this.getSocialChannelSnapshots(), getFeishuScenario: () => this.feishuScenario,
+      getBridges: () => ({ feishu: this.feishuBridge, wechat: this.wechatBridge, qq: this.qqBridge, dingtalk: this.dingtalkBridge, wecom: this.wecomBridge }),
+      toViewers: (frame) => this.toViewers(frame),
     });
 
     this.syncAllSocialBridges();
@@ -1148,8 +1101,8 @@ export class Relay {
     const subCfg = this.eff.subAssistant;
     const staticSideLlm = this.opts.llm ? this.opts.sideLlm : undefined;
     return new SideAssistant({
-      llm: staticSideLlm,
-      subModel: staticSideLlm,
+      llm: staticSideLlm, subModel: staticSideLlm,
+      autoMemory: () => this.eff.subAssistant.enabled && this.eff.subAssistant.autoMemory,
       ...(!this.opts.llm
         ? {
             resolveLlm: () => ({ llm: this.assistant.getSubAssistantRuntime().llm }),
@@ -1338,6 +1291,8 @@ export class Relay {
         return [] as readonly AcpHarnessInfoView[];
       })
       .catch(() => {
+        const warm = this.lastAcpHarnessesByDevice.get(deviceId)?.harnesses;
+        if (warm?.length) return warm;
         this.acpHarnessEmptyProbeAt.set(deviceId, Date.now());
         return [] as readonly AcpHarnessInfoView[];
       })
@@ -2823,12 +2778,11 @@ export class Relay {
         if (!body || typeof body !== "object" || Array.isArray(body)) {
           throw new ConfigError(400, "bad_request", "请求体需要是有效的记忆对象");
         }
-        const { node, edges, stats } = this.memoryMesh.create(body, { defaultAuthority: "owner" });
+        const { node, edges, stats } = this.memoryMesh.create(body, { defaultAuthority: "owner", explicitRemember: true });
         this.toViewers({ type: "assistant_memories", revision: stats.revision, by });
         sendJson(res, 200, { node, edges, stats });
         return;
       }
-
       const memMatch = /^\/v1\/assistant\/memories\/([^/]+)$/.exec(path);
       if (memMatch) {
         const memId = decodePathId(memMatch[1]!);
@@ -2838,13 +2792,13 @@ export class Relay {
           if (!body || typeof body !== "object" || Array.isArray(body)) {
             throw new ConfigError(400, "bad_request", "请求体需要是有效的更新对象");
           }
-          const out = this.memoryMesh.update(memId, body);
+          const out = this.memoryMesh.update(memId, body, { explicitRemember: !!body.fact });
           this.toViewers({ type: "assistant_memories", revision: out.stats.revision, by });
           sendJson(res, 200, out);
           return;
         }
         if (req.method === "DELETE") {
-          const out = this.memoryMesh.delete(memId);
+          const out = forgetViewerMemory(this.memoryMesh,this.assistant.fiveLayer.structuredMemory,memId,Date.now());
           this.toViewers({ type: "assistant_memories", revision: out.stats.revision, by });
           sendJson(res, 200, out);
           return;
@@ -3782,6 +3736,10 @@ export class Relay {
     if (await handleFeishuScenarioRoutes({
       req, res, path, actorName: auth === "admin" ? "admin" : auth.name,
       coordinator: this.feishuScenario, socialProvisioner: this.socialProvisioner, readJson, sendJson, sendError,
+    })) return;
+    if (await handleSocialPhoneRoutes({
+      req, res, path, actorName: auth === "admin" ? "admin" : auth.name,
+      service: this.socialPhone, readJson, sendJson, sendError,
     })) return;
     if (await handleSocialProvisionAndFeishuOAuthRoutes({
       req, res, path, actorName: auth === "admin" ? "admin" : auth.name,

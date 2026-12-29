@@ -110,16 +110,16 @@ const CONTINUATION_OR_APPROVAL_INTENT_RE =
  * five pure conversational / static-trivia patterns may converge a high configured effort tier.
  */
 const POSITIVE_GREETING_RE =
-  /^(?:(?:你好|您好|哈喽|嗨|嗨呀|在吗|在不在|在么|在呢吗|在嘛|早|早安|早上好|上午好|中午好|午安|下午好|晚上好|晚安|好久不见|我回来了|我来了|来啦|冒泡)(?:呀|啊|呢|嘛|哦|哈|啦|哇|哒)?(?:[，,\s]*(?:小羊|助理|朋友|伙伴|你好|在吗|早安|晚安|在不在))?[。！!？?~～\s]*|(?:hi|hello|hey|yo|howdy|good\s+(?:morning|afternoon|evening|night)|morning|evening|gm|gn|you\s+there|are\s+you\s+there|u\s+there)(?:[,\s]+(?:there|friend|buddy|assistant))?[.,!?~\s]*)$/i;
+  /^(?:(?:你好|您好|哈喽|嗨|嗨呀|在吗|在不在|在么|在呢吗|在嘛|早|早安|早上好|上午好|中午好|午安|下午好|晚上好|晚安|好久不见|我回来了|我来了|来啦|冒泡|你好你好|在吗在吗|哈喽哈喽)(?:呀|啊|呢|嘛|哦|哈|啦|哇|哒)?(?:[，,\s]*(?:小羊|助理|朋友|伙伴|你好|在吗|早安|晚安|在不在|最近怎么样|你还好吗|今天开心吗))?[。！!？?~～\s]*|(?:hi|hello|hey|yo|howdy|good\s+(?:morning|afternoon|evening|night)|morning|evening|gm|gn|you\s+there|are\s+you\s+there|u\s+there)(?:[,\s]+(?:there|friend|buddy|assistant))?[.,!?~\s]*)$/i;
 
 const POSITIVE_IDENTITY_SMALLTALK_RE =
-  /^(?:(?:你是(?:谁|哪位|什么|啥|干嘛的|做什么的|真人吗|人类吗|老百姓吗|ai吗|机器人吗|男的吗|女的吗|哪里人|哪儿人|多大|几岁|从哪来的|小羊吗)|你叫什么(?:名字)?|你名字是什么|你今年几岁|你多大了|介绍一下你自己|你能做什么|你会做什么|你可以干嘛)(?:呀|啊|呢|嘛|哦)?[。！!？?~～\s]*|(?:who\s+are\s+you|what(?:'s|\s+is)\s+your\s+name|are\s+you\s+(?:human|real|a\s+bot|an?\s+ai|here|awake|alive)|how\s+are\s+you(?:\s+doing)?|what\s+can\s+you\s+do|introduce\s+yourself)[?!.~\s]*)$/i;
+  /^(?:(?:你是(?:谁|哪位|什么|啥|干嘛的|做什么的|真人吗|人类吗|老百姓吗|ai吗|机器人吗|男的吗|女的吗|哪里人|哪儿人|多大|几岁|从哪来的|小羊吗)|你叫什么(?:名字)?|你名字是什么|怎么称呼你|你今年几岁|你多大了|介绍一下你自己|你能做什么|你会做什么|你可以干嘛)(?:呀|啊|呢|嘛|哦)?[。！!？?~～\s]*|(?:who\s+are\s+you|what(?:'s|\s+is)\s+your\s+name|are\s+you\s+(?:human|real|a\s+bot|an?\s+ai|here|awake|alive)|how\s+are\s+you(?:\s+doing)?|what\s+can\s+you\s+do|introduce\s+yourself)[?!.~\s]*)$/i;
 
 const POSITIVE_POLITE_ACK_RE =
   /^(?:(?:谢谢|多谢|感谢|非常感谢|太感谢了|谢啦|谢了|辛苦了|辛苦啦|麻烦了|不客气|不用谢|没关系|没事|没事啦|拜拜|再见|回见|先这样|先这样吧|好的谢谢|好滴谢谢|收到谢谢|哈哈+|呵呵|嘿嘿|哈哈+[，,\s]*(?:不错|挺好的|太好了|太棒了)|不错|真不错|太棒了|太好了|挺好的|很棒|嗯嗯|噢噢|哦哦|好哒|好滴|知道了|明白了|了解)(?:呀|啊|呢|嘛|哦|啦|哒)?[。！!？?~～\s]*|(?:thanks|thank\s+you(?:\s+(?:so|very)\s+much)?|thx|ty|appreciate\s+it|bye|goodbye|see\s+you|see\s+ya|cya|take\s+care|have\s+a\s+(?:good|nice|great)\s+(?:day|night|weekend)|lol|lmao|haha+|nice|awesome|great|cool|got\s+it|sounds\s+good|no\s+problem|np|you(?:'re|\s+are)\s+welcome)[.,!?~\s]*)$/i;
 
 const POSITIVE_CASUAL_CHITCHAT_RE =
-  /^(?:(?:你(?:吃了吗|吃饭了吗|吃过饭了吗|睡了吗|困吗|累吗|忙吗|开心吗|高兴吗|在干嘛|在干啥|在忙什么|在忙啥|最近怎么样|今天过得怎么样|心情怎么样|喜欢吃什么|喜欢什么颜色)|今天(?:好累|好困|好开心|挺开心|好无聊|真热|真冷)|陪我聊聊天|聊聊天|讲个笑话|说个笑话|夸夸我)(?:呀|啊|呢|嘛|哦)?[。！!？?~～\s]*|(?:how(?:'s|\s+is)\s+(?:your\s+day|it\s+going|everything)|tell\s+me\s+a\s+joke|i(?:'m|\s+am)\s+(?:bored|tired|happy|sleepy)|let(?:'s|\s+us)\s+chat)[?!.~\s]*)$/i;
+  /^(?:(?:你(?:吃了吗|吃饭了吗|吃过饭了吗|吃午饭了吗|吃晚饭了吗|睡了吗|睡醒了吗|困吗|累吗|忙吗|最近忙吗|还好吗|开心吗|高兴吗|在干嘛|在干啥|在忙什么|在忙啥|最近怎么样|今天过得怎么样|心情怎么样|喜欢吃什么|喜欢什么颜色)|最近(?:忙吗|好吗|怎么样)|今天(?:好累|好困|好开心|挺开心|好无聊|真热|真冷|星期几|周几|几号)|现在几点(?:了)?|(?:中午|晚上|晚饭|午饭|早饭)吃(?:什么|啥)|陪我聊聊天|聊聊天|随便聊聊|好无聊|讲个笑话|说个笑话|说个冷笑话|夸夸我)(?:呀|啊|呢|嘛|哦)?[。！!？?~～\s]*|(?:how(?:'s|\s+is)\s+(?:your\s+day|it\s+going|everything)|tell\s+me\s+a\s+joke|i(?:'m|\s+am)\s+(?:bored|tired|happy|sleepy)|let(?:'s|\s+us)\s+chat|what\s+day\s+is\s+(?:it|today)|what\s+time\s+is\s+it)[?!.~\s]*)$/i;
 
 const POSITIVE_STATIC_TRIVIA_RE =
   /^(?:(?:(?:中国|日本|美国|英国|法国|德国|韩国|俄罗斯|印度|澳大利亚|加拿大|意大利|西班牙|巴西)的首都是(?:哪里|哪儿|哪|什么)|地球(?:有几个大洲|有几个大洋|是什么形状)|太阳系有几颗行星|一年有(?:多少天|几个月|几个季度|几个星期)|一天有(?:多少小时|多少分钟)|水(?:的化学式|在多少度结冰|在多少度沸腾)是(?:什么|多少)|光速是多少|圆周率(?:前几位)?是多少)[？?。！!\s]*|(?:what\s+is\s+the\s+capital\s+of\s+[a-z\s]{2,24}|how\s+many\s+(?:continents|oceans|planets|days\s+in\s+a\s+year|months\s+in\s+a\s+year|hours\s+in\s+a\s+day)|what\s+is\s+the\s+chemical\s+formula\s+(?:for|of)\s+water)[?!.\s]*)$/i;
@@ -177,7 +177,10 @@ export function classifyCloudTurnEffort(input: AdaptiveCloudEffortInput): Adapti
   if (input.hasAttachments || hasAttachmentBlocksInTurn(input.messages)) return keep("has_attachments");
   if (input.hasRecentHandoff || input.hasPendingAction) return keep("recent_handoff_or_pending_action");
 
-  const trimmed = input.userQuery.trim();
+  const trimmed = input.userQuery
+    .replace(/[\u200B-\u200D\uFEFF]/g, "")
+    .replace(/^\[语音\]\s*/u, "")
+    .trim();
   if (!trimmed) return keep("empty_query");
 
   const lines = trimmed.split(/\r?\n/);

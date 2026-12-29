@@ -52,13 +52,11 @@ import {
 import { allAgents, applyThemeAttribute, liveStore, settingsStore, spacedTitle, updateSettings } from "./lib/store";
 import { useEnergyAttributes, useViewportTier } from "./lib/layout";
 import { clientConfigStore, startClientConfig } from "./lib/config";
-import {
-  autoCookieSync,
-  collectLocalAiPortalCookieSyncCandidates,
-  installAutoCookieUserActivityTracker,
-} from "./lib/autoCookieSync";
+import { autoCookieSync, collectLocalAiPortalCookieSyncCandidates, installAutoCookieUserActivityTracker } from "./lib/autoCookieSync";
 import { demoQuestion } from "./lib/onboarding";
 import { openAgentTab, setWorkbenchMode, shellStore, tabLeaves } from "./shell/shellStore";
+import { assistantPhoneStore } from "./lib/assistantPhoneState";
+import { phoneNavigationStore } from "./lib/phoneNavigation";
 import { TeaHouseFriendConfirmModal } from "./components/TeaHouseSurface";
 import {
   checkLocationForTeaInvite, dismissTeaIncomingAlert, handleIncomingTeaInviteUrl,
@@ -323,7 +321,9 @@ function PocketAppShell() {
   }, [boot, server, tutorialServerSynced, tutorialStatus]);
 
   const inAssistantView = mobileLayout ? tab === "assistant" : workbenchMode === "assistant";
-  const showAutoAssistantOnboarding = shouldAutoOpenDesktopAssistantOnboarding({
+  const phoneOpen = assistantPhoneStore.use(s=>s.open);
+  const partnerIntent = teaHouseStore.use(s=>Boolean(s.confirmInvite || s.pendingOpenRoomId || s.inviteEnablePromptUrl));
+  const showAutoAssistantOnboarding = !partnerIntent && !phoneOpen && shouldAutoOpenDesktopAssistantOnboarding({
     bootReady: boot === "ready",
     hasServer: Boolean(server),
     guideOpen: Boolean(guide),
@@ -347,7 +347,7 @@ function PocketAppShell() {
     boot === "ready" &&
       server &&
       !guide &&
-      !tutorialReplayOpen &&
+      !tutorialReplayOpen && !partnerIntent && !(phoneOpen && phoneNavigationStore.get().page?.kind === "room") &&
       !activeAssistantOnboardingMode && !(firstChat && showAutoAssistantOnboarding) &&
       tutorialStatus === 0 &&
       (tutorialServerSynced || tutorialGraceElapsed),
@@ -1009,15 +1009,15 @@ function PocketAppShell() {
 
   const overlays = (
     <>
-      <TeaHouseFriendConfirmModal />
-      {teaIncomingAlert && !teaSurfaceActive ? (
+      <TeaHouseFriendConfirmModal onAccepted={mobileLayout ? undefined : id => { openTeaRoomFromAlert(id, true); setWorkbenchMode("assistant"); }} />
+      {teaIncomingAlert && !teaSurfaceActive && (mobileLayout || !inAssistantView) ? (
         <div className="tea-incoming-toast" data-testid="tea-incoming-alert-toast" role="status">
           <button
             type="button"
             className="tea-incoming-toast-main"
             data-testid="tea-incoming-alert-open-btn"
             onClick={() => {
-              openTeaRoomFromAlert(teaIncomingAlert.roomId);
+              openTeaRoomFromAlert(teaIncomingAlert.roomId, !mobileRef.current);
               if (mobileRef.current) {
                 setTab("assistant");
               } else {

@@ -1,0 +1,22 @@
+:where(.ap-dock, .ap-shell, .ap-screen, .psg-studio, .psg-gallery-wrap) {
+  --radio-base: #e2e9e4;
+  --radio-ink: #102629;
+  --radio-muted: #425958;
+  --radio-carbon: #102629;
+  --radio-signal: #d7fa4b;
+  --radio-alert: #ff7028;
+  --radio-online: #56e7d6;
+  --radio-sheet: #f1f6ed;
+  --radio-edge: 2px solid var(--radio-carbon);
+  --radio-shadow: 3px 3px 0 var(--radio-carbon);
+  --radio-press: 70ms;
+  --radio-lock: 160ms;
+  --radio-seat: 240ms;
+  --radio-slope: 12deg;
+}
+:root[data-theme="dark"] :where(.ap-dock, .ap-shell, .ap-screen, .psg-studio, .psg-gallery-wrap) {
+  --radio-base: #172d31;
+  --radio-ink: #f1f6ed;
+  --radio-muted: #a9bfba;
+  --radio-sheet: #223b3d;
+}

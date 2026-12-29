@@ -13,13 +13,31 @@ import * as ReactNative from "react-native";
 
 export const POCKET_MOTION_MS = {
   press: 95,
+  chipPress: 85,
+  fadeOut: 90,
+  hudTick: 110,
   swap: 160,
+  fadeIn: 210,
   morph: 250,
+  calmDotCycle: 1950,
+  calmDotStagger: 150,
 } as const;
 
 export const POCKET_SPRING = {
   /** Snappy press & small state morph (critically damped, zero overshoot). */
   press: { stiffness: 620, damping: 49.8, mass: 1 },
+  /** Zero-jitter tactical HUD press detent (critically damped, fast release). */
+  tactile: { stiffness: 540, damping: 44, mass: 0.9 },
+  /** Fast-settle HUD rail & surface snap (near-critical, crisp stop with zero wobble). */
+  hudSnap: { stiffness: 760, damping: 52, mass: 1 },
+  /** Zero-relayout tactile card/button press (0.7 damping ratio on scale 0.95). */
+  pressCard: { stiffness: 400, damping: 28, mass: 1 },
+  /** Lively micro-icon button press (0.5 damping ratio on scale 0.86). */
+  pressIcon: { stiffness: 400, damping: 20, mass: 1 },
+  /** 300ms near-critical in-place hero / shared-element morph (damping ratio 0.97). */
+  morph: { stiffness: 438.65, damping: 40.6, mass: 1 },
+  /** Crisp critically-damped side-panel / drawer settle. */
+  panel: { stiffness: 1500, damping: 77.5, mass: 1 },
   /** Default UI transition: sheet snap, header condense, composer expand. */
   snappy: { stiffness: 320, damping: 35.8, mass: 1 },
   /** Weighty container settle: swipe snap-back, section fold. */
@@ -30,6 +48,20 @@ export const POCKET_SPRING = {
 export function resolveMotionDuration(ms: number, reducedMotion: boolean): number {
   if (reducedMotion || !Number.isFinite(ms) || ms <= 0) return 0;
   return Math.round(ms);
+}
+
+/**
+ * Resolves a zero-jitter tactile press scale factor while strictly honoring reduced motion.
+ * Defaults to 0.96 for game-grade HUD tiles; clamps safely within [0.85, 1].
+ */
+export function resolveTactilePressScale(
+  pressed: boolean,
+  reducedMotion: boolean,
+  pressedScale = 0.96,
+): number {
+  if (!pressed || reducedMotion) return 1;
+  if (!Number.isFinite(pressedScale)) return 0.96;
+  return Math.min(1, Math.max(0.85, pressedScale));
 }
 
 type ReducedMotionA11y = {

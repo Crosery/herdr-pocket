@@ -344,9 +344,11 @@ export function decideSemanticReconciliation(
  * strictly in on-demand Archival Memory.
  */
 export function classifyCoreMemoryBlock(
-  node: Pick<AssistantMemoryNode, "validity" | "pinned" | "authority" | "temporalKind" | "category">,
+  node: Pick<AssistantMemoryNode, "validity" | "pinned" | "authority" | "temporalKind" | "category" | "memoryStatus" | "memoryKind">,
 ): CoreMemoryBlockId | null {
-  if (node.validity === "historical" || node.validity === "disputed") return null;
+  if (node.validity === "historical" || node.validity === "disputed" || (node.memoryStatus && node.memoryStatus !== "active")) return null;
+  if (node.memoryKind === "rule") return "rules";
+  if (node.memoryKind === "profile") return "preferences";
 
   const isCoreEligible =
     node.pinned ||
@@ -399,7 +401,9 @@ export function rerankHitsWithRRF(hits: readonly AssistantMemorySearchHit[]): As
     const rGraph = h.graphScore > 0 ? RRF_WEIGHT_GRAPH / (RRF_K + (graphRank.get(h.node.id) ?? hits.length)) : 0;
     const rRec = RRF_WEIGHT_RECENCY / (RRF_K + (recencyRank.get(h.node.id) ?? hits.length));
     const authMult = h.node.authority === "owner" ? 1.15 : h.node.authority === "assistant" ? 1.05 : 0.95;
-    const utilMult = 1 + Math.min(MAX_UTILITY_RANK_BONUS, (h.node.usefulCount ?? 0) * UTILITY_RANK_BONUS_STEP);
+    // Silent compliance is a bounded ranking signal, not an observable reply hit or new evidence.
+    const utility = (h.node.usefulCount ?? 0) + (h.node.silentExposureCount ?? 0);
+    const utilMult = 1 + Math.min(MAX_UTILITY_RANK_BONUS, utility * UTILITY_RANK_BONUS_STEP);
     const rrf = (rLex + rGraph + rRec) * authMult * utilMult;
     return { hit: h, rrf };
   });
@@ -417,6 +421,26 @@ export function hasDurableReflectionSignal(userText: string): boolean {
   if (!clean || PURE_FILLER_RE.test(clean)) return false;
   if (clean.replace(/[\s\p{P}\p{S}]+/gu, "").length < 8) return false;
   return REFLECTION_TRIGGER_RE.test(clean);
+}
+
+const TEMPORAL_KIND_ALIASES: Readonly<Record<string, AssistantMemoryTemporalKind>> = {
+  current_state: "current_state", current: "current_state", state: "current_state", status: "current_state",
+  temporary: "current_state", transient: "current_state", short_term: "current_state", shortterm: "current_state", working: "current_state", now: "current_state",
+  recent_pattern: "recent_pattern", recent: "recent_pattern", pattern: "recent_pattern", trend: "recent_pattern", recurring: "recent_pattern",
+  stable_preference: "stable_preference", durable: "stable_preference", permanent: "stable_preference",
+  long_term: "stable_preference", longterm: "stable_preference", persistent: "stable_preference",
+  preference: "stable_preference", fact: "stable_preference", rule: "stable_preference", stable: "stable_preference",
+  identity: "stable_preference", profile: "stable_preference", habit: "stable_preference",
+  episodic: "episodic", episode: "episodic", event: "episodic", experience: "episodic", log: "episodic", incident: "episodic", history: "episodic",
+  commitment: "commitment", promise: "commitment", todo: "commitment", task: "commitment", plan: "commitment", goal: "commitment", deadline: "commitment", reminder: "commitment",
+  understanding: "understanding", knowledge: "understanding", insight: "understanding", concept: "understanding", context: "understanding", background: "understanding", domain: "understanding", note: "understanding",
+};
+
+/** Normalizes canonical and common model-hallucinated `temporalKind` aliases (e.g. `durable`/`permanent`/`long-term`). */
+export function normalizeMemoryTemporalKind(raw: unknown): AssistantMemoryTemporalKind | undefined {
+  if (typeof raw !== "string") return undefined;
+  const key = raw.trim().toLowerCase().replace(/[\s-]+/g, "_");
+  return key ? TEMPORAL_KIND_ALIASES[key] : undefined;
 }
 
 const VALID_REFLECTION_KINDS = new Set<AssistantMemoryTemporalKind>([
@@ -473,9 +497,7 @@ export function parseSleepTimeReflectionOps(rawText: string): SleepTimeReflectio
     const summary = typeof r.summary === "string" ? r.summary.trim() : undefined;
     const category = typeof r.category === "string" ? r.category.trim() : undefined;
     const rawKind = typeof r.temporalKind === "string" ? r.temporalKind.trim() : typeof r.temporal_kind === "string" ? r.temporal_kind.trim() : undefined;
-    const temporalKind = rawKind && VALID_REFLECTION_KINDS.has(rawKind as AssistantMemoryTemporalKind)
-      ? (rawKind as AssistantMemoryTemporalKind)
-      : undefined;
+    const temporalKind = normalizeMemoryTemporalKind(rawKind);
     const topicKey = typeof r.topicKey === "string" ? r.topicKey.trim() : typeof r.topic_key === "string" ? r.topic_key.trim() : undefined;
     const reason = typeof r.reason === "string" ? r.reason.trim() : undefined;
     const pinned = r.pinned === true;

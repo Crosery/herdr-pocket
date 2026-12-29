@@ -1,45 +1,16 @@
-import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import {
-  ArrowLeft, ArrowUpRight, Blocks, Calendar, ChevronRight, Clock, Database, FolderSearch, GitBranch,
-  Globe, Inbox, KeyRound, Loader2, MessageSquare, Monitor, MoreHorizontal, PanelRight, Phone, Plus,
-  Radio, RefreshCw, Rss, Search, SlidersHorizontal, Sparkles, Terminal, Trash2, Webhook, X,
-} from "lucide-react";
-import {
-  OFFICIAL_ASSISTANT_PLUGIN_CATALOG,
-  resolveAssistantPluginReadiness,
-  type Agent,
-  type AssistantPluginId,
-  type PortalItem,
-} from "@herdr-pocket/protocol";
-import {
-  ASSISTANT_SOURCE_META,
-  addAssistantSource,
-  assistantSourcesStore,
-  refreshAssistantSource,
-  removeAssistantSource,
-  setPocketInternalSourceEnabled,
-  syncLegacyUpstreamFeedsToAssistantSources,
-  toggleAssistantSource,
-  type AssistantSourceKind,
-} from "../lib/assistantSourcesStore";
-import {
-  assistantActionError,
-  assistantConfigStore,
-  assistantStore,
-  loadAssistantSettings,
-  loadAssistantWebSearch,
-  openAssistantOnboardingModal,
-  resolveAssistantPlugins,
-  saveAssistantWebSearch,
-  updateAssistantSettings,
-  useTeaHouseEnabled,
-  type AssistantWebSearchView,
-} from "../lib/assistant";
-import { getTotalTeaUnread, setTeaSideTab, stopTeaHouse, teaHouseStore } from "../lib/teaHouse";
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { ArrowLeft, ArrowUpRight, Blocks, Brain, Calendar, CalendarClock, ChevronRight, Clock, Database, FolderSearch, GitBranch, Globe, Inbox, KeyRound, Loader2, MessageSquare, Monitor, MoreHorizontal, PanelRight, Phone, PictureInPicture2, Plus, Radio, RefreshCw, Rss, Search, SlidersHorizontal, Sparkles, Terminal, Trash2, Users, Webhook, X } from "lucide-react";
+import { OFFICIAL_ASSISTANT_PLUGIN_CATALOG, resolveAssistantPluginReadiness, type Agent, type AssistantPluginId, type PortalItem } from "@herdr-pocket/protocol";
+import { ASSISTANT_SOURCE_META, addAssistantSource, assistantSourcesStore, refreshAssistantSource, removeAssistantSource, setPocketInternalSourceEnabled, syncLegacyUpstreamFeedsToAssistantSources, toggleAssistantSource, type AssistantSourceKind } from "../lib/assistantSourcesStore";
+import { assistantActionError, assistantConfigStore, assistantStore, loadAssistantSettings, loadAssistantWebSearch, openAssistantOnboardingModal, resolveAssistantPlugins, saveAssistantWebSearch, updateAssistantSettings, useTeaHouseEnabled, type AssistantWebSearchView } from "../lib/assistant";
+import { getTotalTeaUnread, stopTeaHouse, teaHouseStore } from "../lib/teaHouse";
 import { botSideSurfaceStore, computeBotRailFit } from "../lib/botLifecycle";
-import { computeStageAnchorFit, measureStageAnchorBounds, sameStageAnchorMeasurement, type StageAnchorMeasurement } from "../lib/assistantStageState";
+import { computeStageAnchorFit, fitPinnedPhone, measureStageAnchorBounds, resolveStageRailReservedPx, sameStageAnchorMeasurement, type StageAnchorMeasurement } from "../lib/assistantStageState";
+import { ASSISTANT_PHONE_GAP, ASSISTANT_PHONE_LEFT_OFFSET, assistantPhoneStore, computeAssistantPhoneLayout, setAssistantPhoneOpen } from "../lib/assistantPhoneState";
+import { launchPhoneSection, openPhone, phoneNavigationStore } from "../lib/phoneNavigation";
+import { AssistantPhoneSurface } from "./AssistantPhoneSurface";
 import { subscribeConnectorReady } from "../lib/connectorSetupClient";
-import { TeaHouseFullStage, TeaHouseModals } from "./TeaHouseSurface";
+import { TeaHouseModals } from "./TeaHouseSurface";
 import {
   ASSISTANT_CU_AGENT_KEY,
   getFloatingPipAiActionAt,
@@ -115,6 +86,7 @@ import {
   type AssistantInlineBrowserTarget,
 } from "../shell/shellStore";
 
+import { useAssistantBannerSlot } from "./useAssistantBannerSlot";
 import { listGroup } from "../shell/agentInfo";
 import { AssistantView as FullStageChat } from "../views/AssistantView";
 import { WebPane } from "../views/WorkbenchView";
@@ -130,6 +102,7 @@ import {
   PocketInput,
   PocketSelect,
   PocketSwitch,
+  PocketTooltip,
   useToast,
 } from "./PocketUI";
 
@@ -201,16 +174,22 @@ const ABILITIES_QUICK_PLUGIN_IDS: readonly AssistantPluginId[] = [
   "rss-radar",
 ];
 
+type PhoneSection = "partners";
+function focusSection(space: AssistantSpaceId) {
+  if (space === "memories") return "memory";
+  return space === "chat" || space === "config" || space === "onboarding" ? "chat" : "capabilities";
+}
+
 const ASSISTANT_SECTIONS = [
-  { id: "chat", label: "对话", testId: "assistant-chat-btn" },
-  { id: "memories", label: "记忆", testId: "assistant-memories-btn" },
-  { id: "abilities", label: "能力", testId: "assistant-abilities-btn" },
+  { id: "chat", label: "对话", testId: "assistant-chat-btn", icon: MessageSquare },
+  { id: "memories", label: "记忆", testId: "assistant-memories-btn", icon: Brain },
+  { id: "abilities", label: "能力", testId: "assistant-abilities-btn", icon: Blocks },
 ] as const;
 
 export const AssistantHeader = memo(function AssistantHeader({
-  working, blocked, drawer, showCard, toggleCard, selectSpace, openSources, openTasks, onCall,
+  drawer, showCard, toggleCard, selectSpace, openTasks, onCall,
   tuckedBrowserLabel, tuckedBrowserUrgent, onRestoreTuckedBrowser,
-  teaHouseEnabled, teaStageOpen, teaUnread, onSelectTeaHouse,
+  teaHouseEnabled, teaUnread, teaStageOpen, onSelectTeaHouse, phoneSection = teaStageOpen ? "partners" : undefined, onSelectPhone,
 }: {
   working?: number;
   blocked?: number;
@@ -227,20 +206,20 @@ export const AssistantHeader = memo(function AssistantHeader({
   tuckedBrowserUrgent?: boolean;
   onRestoreTuckedBrowser?: () => void;
   teaHouseEnabled?: boolean;
-  teaStageOpen?: boolean;
+  phoneSection?: PhoneSection;
+  onSelectPhone?: (route: PhoneSection) => void;
   teaUnread?: number;
+  /** Compatibility for standalone header hosts. The stage always supplies the phone route. */
+  teaStageOpen?: boolean;
   onSelectTeaHouse?: () => void;
 }) {
-  void working;
-  void blocked;
-  void openSources;
   const name = useAssistantDisplayName();
   const inCall = voiceCallStore.use(s => s.status !== "idle");
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const active =
-    teaHouseEnabled && teaStageOpen
+    teaHouseEnabled && phoneSection === "partners"
       ? "teahouse"
       : drawer === "connectors" ||
           drawer === "automation" ||
@@ -250,12 +229,9 @@ export const AssistantHeader = memo(function AssistantHeader({
           drawer === "plugins"
         ? "abilities"
         : drawer ?? "chat";
-  const switcherIdx =
-    active === "teahouse"
-      ? 3
-      : Math.max(0, ASSISTANT_SECTIONS.findIndex((s) => s.id === active));
-  const dropletVisible =
-    active === "teahouse" || ASSISTANT_SECTIONS.some((s) => s.id === active);
+  const channel = active === "teahouse" ? ASSISTANT_SECTIONS.length : ASSISTANT_SECTIONS.findIndex(s => s.id === active);
+  const switcherIdx = Math.max(0, channel);
+  const dropletVisible = channel >= 0;
   useEffect(() => {
     if (!menuOpen) return;
     const dismiss = (event: Event) => {
@@ -277,67 +253,59 @@ export const AssistantHeader = memo(function AssistantHeader({
   };
   return (
     <header className="v3-asst-topbar is-quiet" data-tauri-drag-region="deep">
-      <div className="v3-asst-topbar-left" />
-      <nav
-        className={teaHouseEnabled ? "v3-asst-switcher has-4-tabs" : "v3-asst-switcher"}
-        data-liquid-glass="1"
-        aria-label="助理栏目"
-        data-active-section={active}
-        style={{ "--switcher-idx": String(switcherIdx) } as import("react").CSSProperties}
-      >
-        <span className="v3-asst-switcher-sheen" aria-hidden="true" />
-        <span
-          className="v3-asst-switcher-droplet"
-          data-visible={dropletVisible ? "1" : "0"}
-          aria-hidden="true"
-        />
-        {ASSISTANT_SECTIONS.map(({ id, label, testId }) => (
-          <PocketButton key={id} variant="ghost" data-testid={testId} aria-pressed={active === id}
-            onClick={() => selectSpace(active === id ? "chat" : id)}>{label}</PocketButton>
-        ))}
-        {teaHouseEnabled ? (
-          <PocketButton
-            variant="ghost"
-            data-testid="assistant-teahouse-btn"
-            aria-pressed={active === "teahouse"}
-            onClick={() => onSelectTeaHouse?.()}
-          >
-            <span>伙伴</span>
-            {teaUnread && teaUnread > 0 ? <span className="tea-tab-dot num">{teaUnread}</span> : null}
-          </PocketButton>
-        ) : null}
-      </nav>
+      <div className="v3-asst-topbar-left">
+        <nav
+          className={teaHouseEnabled ? "v3-asst-switcher has-4-tabs" : "v3-asst-switcher"}
+          data-liquid-glass="1"
+          aria-label="助理栏目"
+          data-active-section={active}
+          style={{ "--switcher-idx": String(switcherIdx) } as CSSProperties}
+        >
+          <span className="v3-asst-switcher-sheen" aria-hidden="true" />
+          <span className="v3-asst-switcher-droplet" data-visible={dropletVisible ? "1" : "0"} aria-hidden="true" />
+          {ASSISTANT_SECTIONS.map(({ id, label, testId, icon: Icon }) => (
+            <PocketButton variant="ghost" key={id} data-testid={testId} aria-label={label} title={label} aria-pressed={active === id} onClick={() => selectSpace(active === id ? "chat" : id)}>
+              <Icon size={17} strokeWidth={2} aria-hidden="true" /><span className="v3-asst-tab-label">{label}</span>
+            </PocketButton>
+          ))}
+          {teaHouseEnabled ? (
+            <PocketButton variant="ghost" data-testid="assistant-teahouse-btn" aria-label="伙伴" title="伙伴" aria-pressed={active === "teahouse"} onClick={() => onSelectPhone ? onSelectPhone("partners") : onSelectTeaHouse?.()}>
+              <Users size={17} strokeWidth={2} aria-hidden="true" /><span className="v3-asst-tab-label">伙伴</span>
+              {teaUnread && teaUnread > 0 ? <span className="tea-tab-dot num">{teaUnread > 99 ? "99+" : teaUnread}</span> : null}
+            </PocketButton>
+          ) : null}
+        </nav>
+      </div>
       <div className="v3-asst-topbar-right">
         {tuckedBrowserLabel && onRestoreTuckedBrowser ? (
-          <PocketButton
-            variant="ghost"
-            size="sm"
+          <PocketButton variant="ghost" size="sm"
             className={`v3-asst-pip-restore${tuckedBrowserUrgent ? " is-urgent" : ""}`}
             data-testid="assistant-pip-restore-btn"
             aria-label={`恢复${tuckedBrowserLabel}浮窗`}
             title={`恢复${tuckedBrowserLabel}浮窗`}
             onClick={onRestoreTuckedBrowser}
           >
-            <span className="v3-asst-pip-restore-dot" aria-hidden="true" />
+            <PictureInPicture2 size={16} aria-hidden="true" />
             <span>{tuckedBrowserLabel}</span>
           </PocketButton>
         ) : null}
-        <PocketButton variant="ghost" size="sm" className="v3-dot-identity" data-testid="assistant-profile-toggle"
-          onClick={toggleCard} aria-controls="assistant-profile" aria-expanded={showCard}
-          aria-label={`${showCard ? "收起" : "展开"}${name}资料卡片`} title={`${showCard ? "收起" : "展开"}${name}资料卡片`}>
-          <PanelRight size={16} />
-        </PocketButton>
-
-        <PocketIconButton size="sm" tooltip={inCall ? "挂断通话" : "发起通话"} active={inCall} onClick={onCall}>
-          <Phone size={16} />
-        </PocketIconButton>
-        <PocketIconButton size="sm" tooltip="打开任务日历" data-testid="assistant-open-tasks-btn" onClick={openTasks}><Clock size={16} /></PocketIconButton>
-        <PocketIconButton size="sm" tooltip="助理设置" data-testid="assistant-inline-config-btn" active={drawer === "config"}
-          aria-expanded={drawer === "config"} onClick={() => selectSpace("config")}>
-          <SlidersHorizontal size={16} />
-        </PocketIconButton>
-        <PocketIconButton size="sm" tooltip="更多" ref={trigger} aria-haspopup="menu" aria-expanded={menuOpen}
-          active={menuOpen} onClick={() => setMenuOpen(open => !open)}><MoreHorizontal size={17} /></PocketIconButton>
+        <div className="v3-asst-tools" role="group" aria-label="常用操作">
+          <PocketIconButton size="sm" className="v3-asst-call" tooltip={inCall ? "挂断通话" : "发起通话"} active={inCall} aria-pressed={inCall} onClick={onCall}><Phone size={16} /></PocketIconButton>
+          <PocketIconButton size="sm" className="v3-asst-topbar-secondary" tooltip="打开任务日历" data-testid="assistant-open-tasks-btn" onClick={openTasks}><CalendarClock size={16} /></PocketIconButton>
+          <PocketTooltip label={`${showCard ? "收起" : "展开"}${name}资料与小队`}>
+            <PocketButton variant="ghost" size="sm" className="v3-dot-identity" data-testid="assistant-profile-toggle"
+              onClick={toggleCard} aria-controls="assistant-profile" aria-expanded={showCard} aria-label={`${showCard ? "收起" : "展开"}${name}资料卡片`}>
+              <PanelRight size={16} />
+            </PocketButton>
+          </PocketTooltip>
+        </div>
+        <span className="v3-asst-tool-divider" aria-hidden="true" />
+        <div className="v3-asst-tools" role="group" aria-label="设置与更多">
+          <PocketIconButton size="sm" className="v3-asst-topbar-secondary" tooltip="助理设置" data-testid="assistant-inline-config-btn" active={drawer === "config"}
+            aria-expanded={drawer === "config"} onClick={() => selectSpace("config")}><SlidersHorizontal size={16} /></PocketIconButton>
+          <PocketIconButton size="sm" tooltip="更多" ref={trigger} aria-haspopup="menu" aria-expanded={menuOpen}
+            active={menuOpen} onClick={() => setMenuOpen(open => !open)}><MoreHorizontal size={17} /></PocketIconButton>
+        </div>
         {menuOpen && (
           <div role="menu" aria-label="更多" className="v3-dot-menu" ref={menuRef} onKeyDown={event => {
             if (event.key === "Escape") {
@@ -354,6 +322,8 @@ export const AssistantHeader = memo(function AssistantHeader({
             <PocketButton variant="ghost" role="menuitem" data-testid="assistant-onboarding-trigger-btn"
               onClick={() => choose(() => openAssistantOnboardingModal())}><Sparkles size={14} />使用引导</PocketButton>
             <PocketButton variant="ghost" role="menuitem" onClick={() => choose(openBrowserHub)}><Globe size={14} />AI 浏览器</PocketButton>
+            <PocketButton variant="ghost" role="menuitem" onClick={() => choose(openTasks)}><CalendarClock size={14} />任务日历</PocketButton>
+            <PocketButton variant="ghost" role="menuitem" onClick={() => choose(() => selectSpace("config"))}><SlidersHorizontal size={14} />助理设置</PocketButton>
           </div>
         )}
       </div>
@@ -503,8 +473,8 @@ const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, bac
     drawer === "tools" ||
     drawer === "plugins" ||
     drawer === "connectors";
-  const resolvedBackLabel = backLabel ?? (inAbilities ? "能力" : "资料卡");
-  const handleBackClick = backLabel ? onBack : inAbilities ? () => selectSpace("abilities") : onOpenCard;
+  const resolvedBackLabel = backLabel ?? (drawer === "memories" ? "对话" : inAbilities ? "能力" : "资料卡");
+  const handleBackClick = backLabel ? onBack : drawer === "memories" ? dismiss : inAbilities ? () => selectSpace("abilities") : onOpenCard;
   const sourcesState = assistantSourcesStore.use((s) => s);
   const assistantSettings = assistantStore.use((s) => s.settings);
   const connectors = assistantConfigStore.use((s) => s.config?.connectors);
@@ -837,17 +807,16 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const deviceId = settingsStore.use(s => s.deviceId);
   const teaHouseEnabled = useTeaHouseEnabled();
   const teaUnread = teaHouseStore.use((s) => (teaHouseEnabled ? getTotalTeaUnread(s) : 0));
-  const teaSideTab = teaHouseStore.use((s) => s.sideTab);
-  const teaSideSubView = teaHouseStore.use((s) => s.sideSubView);
-  const teaSideExpanded = teaHouseStore.use((s) => s.sideExpanded);
-  const teaVaultLocked = teaHouseStore.use((s) => s.vaultLocked);
+  const phoneOpen = assistantPhoneStore.use((s) => s.open);
+  const phonePresence = assistantPhoneStore.use((s) => s.presenceMode);
+  const phoneRoute = phoneNavigationStore.use((s) => s.route);
+  const phoneSection = phoneOpen && phoneRoute === "partners" ? phoneRoute : undefined;
+  const yieldedRightRef = useRef<{ space: AssistantSpaceId; profileOpen: boolean } | null>(null);
   const botSideTab = botSideSurfaceStore.use((s) => s.tab);
   const botSideWide = botSideSurfaceStore.use((s) => s.wide);
   const botOpenReqSeq = botSideSurfaceStore.use((s) => s.openRequestSeq);
   const [activeSpace, setActiveSpace] = useState<AssistantSpaceId>("chat");
   const [subTab, setSubTab] = useState<AssistantTab>("reply");
-  const [teaStageOpen, setTeaStageOpen] = useState(false);
-  const [activeSheet] = useState<null>(null); void activeSheet;
   type PanelFrame = { space: AssistantSpaceId; profileOpen: boolean; subTab: AssistantTab };
   const [profileOpen, setProfileOpen] = useState(false);
   const [navStack, setNavStack] = useState<PanelFrame[]>([]);
@@ -859,11 +828,11 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const [bodyWidth, setBodyWidth] = useState(Infinity);
   const body = useRef<HTMLDivElement>(null);
   const effectivePipVisible = pipVisible && !inlineBrowser;
-  const { drawer, showCard } = assistantWorkspaceLayout(
-    activeSpace,
-    inlineBrowser ? false : profileOpen,
-    effectivePipVisible,
-  );
+  const { drawer, showCard } = assistantWorkspaceLayout(activeSpace, inlineBrowser ? false : profileOpen, effectivePipVisible);
+  useEffect(() => {
+    document.documentElement.dataset.asstDrawer = drawer ? "open" : showCard ? "card" : "";
+    return () => { delete document.documentElement.dataset.asstDrawer; };
+  }, [drawer, showCard]);
   const portalItemsByKey = portalStore.use((s) => s.itemsByKey);
   const assistantSpacePortals = useMemo(() => {
     const list: PortalItem[] = [];
@@ -1103,25 +1072,30 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   if (drawer) lastDrawerRef.current = drawer;
   const drawerPresence = useMotionPresence(Boolean(drawer), 280);
   const renderedDrawer = drawer ?? (drawerPresence.mounted ? lastDrawerRef.current : null);
-  const teaSideActive = teaHouseEnabled && teaSideTab === "teahouse";
-  const teaSideWide = teaSideActive && !teaVaultLocked && teaSideExpanded && teaSideSubView === "chats";
-  const teaCardExclusive = teaSideActive && bodyWidth < (teaSideWide ? 1100 : 860);
   const botRailFit = computeBotRailFit(bodyWidth);
-  const botSideActive = !teaSideActive && (botSideTab === "bot" || botSideTab === "room");
+  const botSideActive = botSideTab === "bot" || botSideTab === "room";
   const botSideWideActive = botSideActive && botSideWide && botRailFit.canWide;
   const botCardExclusive = botSideActive && botRailFit.botSideExclusive;
   const exclusive = renderedBrowser
     ? browserExclusive
     : renderedDrawer
       ? fit.drawerExclusive
-      : showCard && (fit.profileExclusive || teaCardExclusive || botCardExclusive);
+      : showCard && (fit.profileExclusive || botCardExclusive);
+  // An explicit new destination takes priority over the panel parked by a pinned phone.
+  const leavePhoneSection = useCallback((force = false) => {
+    const route = phoneNavigationStore.get().route;
+    if (assistantPhoneStore.get().open && (force || route === "partners" || route === "sources")) {
+      yieldedRightRef.current = null;
+      setAssistantPhoneOpen(false);
+    }
+  }, []);
   useEffect(() => {
     if (botOpenReqSeq <= 0) return;
+    leavePhoneSection();
     if (inlineBrowser) closeAssistantInlineBrowser();
-    setTeaStageOpen(false);
     setActiveSpace("chat");
     setProfileOpen(true);
-  }, [botOpenReqSeq]);
+  }, [botOpenReqSeq, leavePhoneSection]);
   const pushCurrentFrame = useCallback(() => {
     if (activeSpace === "chat" && !profileOpen) return;
     setNavStack((prev) => {
@@ -1133,16 +1107,20 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     });
   }, [activeSpace, profileOpen, subTab]);
   useEffect(() => {
-    if (!teaHouseEnabled) { setTeaStageOpen(false); stopTeaHouse(); }
+    if (!teaHouseEnabled) {
+      if (assistantPhoneStore.get().open && phoneNavigationStore.get().route === "partners") setAssistantPhoneOpen(false);
+      stopTeaHouse();
+    }
   }, [teaHouseEnabled]);
   useEffect(() => subscribeConnectorReady((ev) => {
     const label = ev.label || ev.connectorKind;
     toast(`已连接「${label}」，正在继续任务`);
   }), [toast]);
-  const selectSpace = useCallback((target: AssistantSpaceId) => {
-    setTeaStageOpen(false);
+  const selectSpace = useCallback((target: AssistantSpaceId, management = false) => {
+    const direct = management || target === "memories";
+    leavePhoneSection(direct);
     if (inlineBrowser && target !== "chat") closeAssistantInlineBrowser();
-    const next = toggleAssistantSpace(activeSpace, target);
+    const next = direct ? target : toggleAssistantSpace(activeSpace, target);
     if (next === "chat") {
       setNavStack([]);
       if (fit.profileExclusive) setProfileOpen(false);
@@ -1152,40 +1130,20 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     if (target === "config") setSubTab("reply");
     setActiveSpace(next);
     if (!isOutboundUiStateSyncSuppressed()) {
-      const section =
-        next === "memories"
-          ? "memory"
-          : next === "chat" || next === "config" || next === "onboarding"
-            ? "chat"
-            : "capabilities";
+      recordLocalFocusPosition({ workbenchMode: "assistant", assistantSection: focusSection(next) });
+    }
+  }, [activeSpace, fit.profileExclusive, inlineBrowser, leavePhoneSection, pushCurrentFrame]);
+  const openManagement = useCallback((route: "social" | "subscriptions") => selectSpace(route, true), [selectSpace]);
+  const selectPhone = useCallback((route: PhoneSection) => {
+    if (!teaHouseEnabled) return;
+    const closing = phoneSection === route;
+    if (closing) setAssistantPhoneOpen(false);
+    else openPhone(route);
+    if (!isOutboundUiStateSyncSuppressed()) {
+      const section = closing ? focusSection(yieldedRightRef.current?.space ?? activeSpace) : "teahouse";
       recordLocalFocusPosition({ workbenchMode: "assistant", assistantSection: section });
     }
-  }, [activeSpace, fit.profileExclusive, inlineBrowser, pushCurrentFrame]);
-  const toggleTeaHouseStage = useCallback(() => {
-    if (!teaHouseEnabled) return;
-    if (inlineBrowser) closeAssistantInlineBrowser();
-    setProfileOpen(false);
-    setNavStack([]);
-    setActiveSpace("chat");
-    setTeaStageOpen(true);
-    if (!isOutboundUiStateSyncSuppressed()) {
-      recordLocalFocusPosition({
-        workbenchMode: "assistant",
-        assistantSection: "teahouse",
-      });
-    }
-  }, [inlineBrowser, teaHouseEnabled]);
-  const expandTeaToFull = useCallback(() => {
-    if (!teaHouseEnabled) return;
-    if (inlineBrowser) closeAssistantInlineBrowser();
-    setProfileOpen(false);
-    setNavStack([]);
-    setActiveSpace("chat");
-    setTeaStageOpen(true);
-    if (!isOutboundUiStateSyncSuppressed()) {
-      recordLocalFocusPosition({ workbenchMode: "assistant", assistantSection: "teahouse" });
-    }
-  }, [inlineBrowser, teaHouseEnabled]);
+  }, [activeSpace, phoneSection, teaHouseEnabled]);
   const remoteHydrationSeq = syncedUiStateStore.use((s) => s.remoteHydrationSeq);
   useEffect(() => {
     const { state, localLastInteractionAt } = syncedUiStateStore.get();
@@ -1193,27 +1151,12 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     if (!section) return;
     if (localLastInteractionAt > 0 && (state.lastFocus?.updatedAt ?? 0) <= localLastInteractionAt) return;
     if (section === "teahouse") {
-      if (teaHouseEnabled) {
-        setActiveSpace("chat");
-        setTeaStageOpen(true);
-      }
-    } else if (section === "memory") {
-      setTeaStageOpen(false);
-      setActiveSpace("memories");
-    } else if (section === "capabilities") {
-      setTeaStageOpen(false);
-      setActiveSpace("abilities");
+      if (teaHouseEnabled) openPhone("partners");
     } else {
-      setTeaStageOpen(false);
-      setActiveSpace("chat");
+      leavePhoneSection(section === "memory");
+      setActiveSpace(section === "memory" ? "memories" : section === "capabilities" ? "abilities" : "chat");
     }
-  }, [remoteHydrationSeq, teaHouseEnabled]);
-  const shrinkTeaToSideCard = useCallback(() => {
-    setTeaStageOpen(false);
-    setTeaSideTab("teahouse");
-    setActiveSpace("chat");
-    setProfileOpen(true);
-  }, []);
+  }, [remoteHydrationSeq, teaHouseEnabled, leavePhoneSection]);
   const navStackRef = useRef(navStack);
   navStackRef.current = navStack;
   const profileOpenRef = useRef(profileOpen);
@@ -1230,6 +1173,9 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     setActiveSpace(target.space);
     setProfileOpen(target.profileOpen);
     setSubTab(target.subTab);
+    if (!isOutboundUiStateSyncSuppressed()) {
+      recordLocalFocusPosition({ workbenchMode: "assistant", assistantSection: focusSection(target.space) });
+    }
   }, []);
   const backLabel = useMemo(() => {
     const top = navStack[navStack.length - 1];
@@ -1239,6 +1185,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     return null;
   }, [navStack]);
   const toggleCard = useCallback(() => {
+    leavePhoneSection();
     if (inlineBrowser) {
       closeAssistantInlineBrowser();
     }
@@ -1253,7 +1200,6 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
       return;
     }
     setNavStack([]);
-    setTeaStageOpen(false);
     setActiveSpace("chat");
     const next = drawer ? true : !profileOpenRef.current;
     setProfileOpen(next);
@@ -1261,15 +1207,9 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
       autoTuckedPipRef.current = false;
       setAgentFloatingTucked(ASSISTANT_CU_AGENT_KEY, false);
     }
-  }, [drawer, effectivePipVisible, inlineBrowser]);
-  const openSources = useCallback(() => {
-    pushCurrentFrame();
-    setActiveSpace("subscriptions");
-  }, [pushCurrentFrame]);
-  const openMemories = useCallback(() => {
-    pushCurrentFrame();
-    setActiveSpace("memories");
-  }, [pushCurrentFrame]);
+  }, [drawer, effectivePipVisible, inlineBrowser, leavePhoneSection]);
+  const openSources = useCallback(() => launchPhoneSection("subscriptions", "main"), []);
+  const openMemories = useCallback(() => selectSpace("memories"), [selectSpace]);
   const openConfig = useCallback((tab: AssistantTab = "models") => {
     pushCurrentFrame();
     setSubTab(tab);
@@ -1343,10 +1283,30 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     pip.observe(node, { childList: true });
     return () => { observer.disconnect(); pip.disconnect(); };
   }, []);
-
-  const showTeaFullStage = teaHouseEnabled && teaStageOpen;
-  const railMode = showTeaFullStage || exclusive ? "none" : inlineBrowser ? "browser" : drawer ? "drawer" : showCard ? (teaSideWide ? "tea-side-wide" : teaSideActive ? "tea-side" : botSideWideActive ? "bot-side-wide" : botSideActive ? "bot-side" : "card") : "none";
-  const anchorFit = computeStageAnchorFit(bodyWidth, railMode, anchorMetrics);
+  const railMode = exclusive ? "none" : inlineBrowser ? "browser" : drawer ? "drawer" : showCard ? (botSideWideActive ? "bot-side-wide" : botSideActive ? "bot-side" : "card") : "none";
+  const phoneLayout = useMemo(() => {
+    const layout = computeAssistantPhoneLayout(bodyWidth, resolveStageRailReservedPx(bodyWidth, railMode), phoneOpen);
+    return phonePresence === "pinned" ? fitPinnedPhone(layout, exclusive, Boolean(inlineBrowser)) : layout;
+  }, [bodyWidth, railMode, phoneOpen, phonePresence, exclusive, inlineBrowser]);
+  // Manual phone open reversibly yields conflicting right rail when chat would fall below 440px; auto-preview NEVER closes owner panels.
+  useLayoutEffect(() => {
+    if (phoneOpen && phonePresence === "pinned" && phoneLayout.shouldYieldRightRail && (drawer || showCard)) {
+      if (!yieldedRightRef.current) yieldedRightRef.current = { space: activeSpace, profileOpen };
+      setActiveSpace("chat");
+      setProfileOpen(false);
+    } else if (!phoneOpen && yieldedRightRef.current) {
+      const prev = yieldedRightRef.current;
+      yieldedRightRef.current = null;
+      setActiveSpace(prev.space);
+      setProfileOpen(prev.profileOpen);
+    }
+  }, [phoneOpen, phonePresence, phoneLayout.shouldYieldRightRail, drawer, showCard, activeSpace, profileOpen]);
+  const leftPhoneFootprintPx = phoneLayout.mode === "docked" ? ASSISTANT_PHONE_LEFT_OFFSET + phoneLayout.phoneWidth + ASSISTANT_PHONE_GAP : 0;
+  useAssistantBannerSlot(body, exclusive, railMode, leftPhoneFootprintPx);
+  const anchorFit = computeStageAnchorFit(bodyWidth, railMode, anchorMetrics, leftPhoneFootprintPx);
+  const bodyStyle = (phoneLayout.padLeft > 0 || leftPhoneFootprintPx > 0)
+    ? ({ ...(phoneLayout.padLeft > 0 ? { "--asst-pad-left": `${phoneLayout.padLeft}px` } : {}), ...(leftPhoneFootprintPx > 0 ? { "--asst-anchor-left": `${leftPhoneFootprintPx}px` } : {}) } as CSSProperties)
+    : undefined;
   const assistantPortalOwnership = assistantPortal?.computerUse?.ownership ?? assistantPortal?.aiBrowserOwnership;
   const tuckedBrowserLabel =
     assistantPortal && pipTucked && !inlineBrowser
@@ -1360,14 +1320,13 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
       <AssistantHeader working={fleet.working.length} blocked={fleet.blocked.length} drawer={drawer} showCard={showCard}
         toggleCard={toggleCard} selectSpace={selectSpace} openSources={openSources} openTasks={openTasks} onCall={onCall}
         tuckedBrowserLabel={tuckedBrowserLabel} tuckedBrowserUrgent={tuckedBrowserUrgent} onRestoreTuckedBrowser={restoreTuckedPip}
-        teaHouseEnabled={teaHouseEnabled} teaStageOpen={showTeaFullStage} teaUnread={teaHouseEnabled ? teaUnread : 0} onSelectTeaHouse={toggleTeaHouseStage} />
+        teaHouseEnabled={teaHouseEnabled} phoneSection={phoneSection} teaUnread={teaUnread} onSelectPhone={selectPhone} />
       <AssistantInlineBrowserContext.Provider value={inlineBrowserCtx}>
-      <div className={`v3-asst-body is-centered${exclusive ? " is-exclusive" : ""}`} data-rail={railMode} data-anchor-fit={anchorFit} ref={body}>
+      <div className={`v3-asst-body is-centered${exclusive ? " is-exclusive" : ""}`} data-rail={railMode} data-anchor-fit={anchorFit} data-phone-dock={phoneLayout.mode === "docked" ? "open" : "closed"} style={bodyStyle} ref={body}>
         <AiBrowserFloatingPiP scopeAgentKeys={[ASSISTANT_CU_AGENT_KEY]} strictScopeOnly />
-        <main
-          className="v3-asst-center"
-          style={showTeaFullStage ? { display: "none" } : undefined}
-        >
+        <AssistantPhoneSurface layout={phoneLayout} onOpenConnectionsDrawer={() => openManagement("social")} onOpenManagement={openManagement}
+          onDismiss={() => { setAssistantPhoneOpen(false); recordLocalFocusPosition({ workbenchMode: "assistant", assistantSection: focusSection(yieldedRightRef.current?.space ?? activeSpace) }); }} />
+        <main className="v3-asst-center">
           <AssistantView
             fullStage
             blockedCount={fleet.blocked.length}
@@ -1381,7 +1340,6 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
             profileOpen={showCard}
           />
         </main>
-        {showTeaFullStage ? <TeaHouseFullStage onShrinkToSideCard={shrinkTeaToSideCard} /> : null}
         {renderedBrowser ? (
           <aside
             className="v3-asst-inline-browser"
@@ -1494,7 +1452,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
           </aside>
         ) : null}
         <AssistantDotCompanionCard visible={showCard} stageWidth={bodyWidth} onSelectSpace={selectSpace} onOpenBrowserHub={openBrowserHub}
-          onClose={toggleCard} onCall={onCall} onExpandTeaHouse={expandTeaToFull} />
+          onClose={toggleCard} onCall={onCall} />
         {renderedDrawer && (
           <AssistantDrawer
             key={JSON.stringify([server, deviceId])}

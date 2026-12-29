@@ -846,11 +846,11 @@ export async function sendTeaMessage(roomId: string, text: string): Promise<TeaD
   return eng.sendMessage(roomId, text);
 }
 
-export async function createTeaGroup(title: string, memberIds: string[]): Promise<TeaRoomSummary> {
+export async function createTeaGroup(title: string, memberIds: string[], activate = true): Promise<TeaRoomSummary> {
   const eng = await ensureTeaHouseStarted();
   if (!eng) throw new Error("请先在实验性功能中开启伙伴");
   const room = await eng.createGroup(title, memberIds);
-  eng.setActiveRoom(room.id);
+  if (activate) eng.setActiveRoom(room.id);
   teaHouseStore.set((prev) => ({
     ...prev,
     activeRoomId: room.id,
@@ -1060,13 +1060,13 @@ export async function triggerDemoIncomingTeaInvite(): Promise<TeaPendingConfirmI
   return previewTeaInviteLink(incoming.url);
 }
 
-export async function acceptPendingTeaInvite(): Promise<{ room: TeaRoomSummary; peer: TeaPublicIdentity }> {
+export async function acceptPendingTeaInvite(activate = true): Promise<{ room: TeaRoomSummary; peer: TeaPublicIdentity }> {
   const eng = await ensureTeaHouseStarted();
   if (!eng) throw new Error("请先在实验性功能中开启伙伴");
   const pending = teaHouseStore.get().confirmInvite;
   if (!pending) throw new Error("当前没有待确认的邀请");
   const accepted = await eng.acceptInvite(pending.rawLink);
-  eng.setActiveRoom(accepted.room.id);
+  if (activate) eng.setActiveRoom(accepted.room.id);
   teaHouseStore.set((prev) => ({
     ...prev,
     confirmInvite: null,
@@ -1122,21 +1122,20 @@ export function dismissTeaIncomingAlert(): void {
   teaHouseStore.set((prev) => (prev.latestIncomingAlert ? { ...prev, latestIncomingAlert: null } : prev));
 }
 
-export function openTeaRoomFromAlert(roomId: string): void {
-  activeEngine?.setActiveRoom(roomId);
-  teaHouseStore.set((prev) => {
-    const nextUnread = { ...prev.unreadByRoom };
-    delete nextUnread[roomId];
-    return {
-      ...prev,
-      activeRoomId: roomId,
-      sideTab: "teahouse",
-      sideThreadRoomId: roomId,
-      unreadByRoom: nextUnread,
-      latestIncomingAlert: null,
-      pendingOpenRoomId: roomId,
-    };
-  });
+export function openTeaRoomFromAlert(roomId: string, deferUntilVisible = false): void {
+  if (!deferUntilVisible) activeEngine?.setActiveRoom(roomId);
+  teaHouseStore.set(prev => ({...prev, latestIncomingAlert: null, pendingOpenRoomId: roomId,
+    ...(!deferUntilVisible ? {activeRoomId:roomId, sideTab:"teahouse" as const, sideThreadRoomId:roomId,
+      unreadByRoom: {...prev.unreadByRoom, [roomId]:0}} : {})}));
+}
+
+export function acquirePhoneRoom(id: string) {
+  selectTeaFullRoom(id);
+  const release = acquireTeaSurfaceActive("phone");
+  return () => {
+    release();
+    if (!teaHouseStore.get().teaSurfaceActive && teaHouseStore.get().activeRoomId === id) activeEngine?.setActiveRoom(null);
+  };
 }
 
 export function consumePendingTeaOpenRoom(): string | null {

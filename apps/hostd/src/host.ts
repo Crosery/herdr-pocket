@@ -40,58 +40,28 @@ import {
   installHrpSkillForDetectedHarnesses,
 } from "./hrpSkill.ts";
 import { SessionBindings } from "./sessionBinding.ts";
+import { HerdrDocCoalescer, loadPersistedLaunches, savePersistedLaunches } from "./sessionBindingPersistence.ts";
 import { assertStillBound, discoverTabPeers } from "./peerDiscovery.ts";
 import { HostMetricsSampler } from "./hostMetrics.ts";
 import { AssistantServiceManager, AssistantWorkspaceError, handleAssistantServiceRpc } from "./assistantWorkspace.ts";
 import { assertHcTargetAcceptsInput, formatOperatorTargetGuardError } from "./hcTargetGuard.ts";
 import { PeerTimeline, peerEnvelope, peerReplyEnvelope } from "./peerTimeline.ts";
 import { createHostDirectP2pStack, type HostDirectP2pStack } from "./udpDirect.ts";
+import { ReplacedRecoveryTracker, detachPreviousRelaySocket, type ReplacedEventInfo } from "./replacedRecovery.ts";
 import { mkdirSync, statSync } from "node:fs";
 import { homedir, hostname, platform, tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { WebSocket } from "ws";
 import {
-  privateRpcPayload, safePrivateRpcError,
-  FILES_LIMITS,
-  HOST_WS_CLOSE_REPLACED_CODE,
-  SILENT_USAGE_SAMPLE_LIMIT,
-  SILENT_USAGE_SAMPLE_TIMEOUT_MS,
-  isModelSelectionCurrent,
-  rankHarnessesByUsage,
-  type OnboardingUsageSample,
-  matchesSwitchTarget,
-  hasVerifiedModelHandoff,
-  HARNESS_ICON_MAX,
-  PROTOCOL_VERSION,
-  WEBRTC_GATHER_BUDGET_MS,
-  agentKey,
-  buildSubagentRelayMessage,
-  classifySlashAction,
-  encodeBinaryPortalStreamFrame,
-  encodePortalVideoFrame,
-  portalMimeToCodec,
-  extractTerminalQueuedMessages,
-  getRewindCapabilityInfo,
-  isAntigravityHarness,
-  isKnownAgentHarness,
-  parseAgentKey,
-  resolveHcSenderAgentKey,
-  rowsChange,
-  sanitizePlausibleModelId,
-  sanitizeSwarmRosterName,
-  type Agent,
-  normalizeSwitchHarness,
-  parseTerminalModelAndThinking,
-  parseModelSwitchText,
-  parseConvPos,
-  type AgentModelsResult,
-  type AgentProcessInfo,
-  type AgentInteraction,
-  type AgentListeningPort,
-  type AgentSource,
-  type AgentStatus,
-  type ConvEvent,
-  type HerdrDoc,
+  privateRpcPayload, safePrivateRpcError, FILES_LIMITS, HOST_WS_CLOSE_REPLACED_CODE, SILENT_USAGE_SAMPLE_LIMIT,
+  SILENT_USAGE_SAMPLE_TIMEOUT_MS, isModelSelectionCurrent, rankHarnessesByUsage, type OnboardingUsageSample,
+  matchesSwitchTarget, hasVerifiedModelHandoff, HARNESS_ICON_MAX, PROTOCOL_VERSION, WEBRTC_GATHER_BUDGET_MS,
+  agentKey, buildSubagentRelayMessage, classifySlashAction, encodeBinaryPortalStreamFrame, encodePortalVideoFrame,
+  portalMimeToCodec, extractTerminalQueuedMessages, getRewindCapabilityInfo, isAntigravityHarness,
+  isKnownAgentHarness, parseAgentKey, resolveHcSenderAgentKey, rowsChange, sanitizePlausibleModelId,
+  sanitizeSwarmRosterName, type Agent, normalizeSwitchHarness, parseTerminalModelAndThinking, parseModelSwitchText,
+  parseConvPos, type AgentModelsResult, type AgentProcessInfo, type AgentInteraction, type AgentListeningPort,
+  type AgentSource, type AgentStatus, type ConvEvent, type HerdrDoc,
   type HostToolId,
   type HostUsageResult,
   type HostUsageWindow,
@@ -511,6 +481,12 @@ export interface HostOptions {
   peerSteerVerifyIntervalMs?: number;
   /** Override poll interval (ms) while awaiting interrupt unwind before delivery (tests set `0`). */
   peerInterruptPollMs?: number;
+  /** Invoked when a confirmed competing live local `hostd` replaces this daemon so CLI can exit cleanly. */
+  onReplaced?: (info: ReplacedEventInfo) => void;
+  /** Test hooks for deterministic polite `4000 (replaced)` recovery timing & PID probing. */
+  replacedRecoveryDelaysMs?: readonly number[];
+  replacedStableResetMs?: number;
+  isPidAlive?: (pid: number) => boolean;
   log?: (msg: string) => void;
 }
 
@@ -767,6 +743,7 @@ export class Host {
   private shellCwdHints = new Map<string, { cwd: string; prevCwd?: string; observedTerminalCwd?: string }>();
   private static readonly MAX_SHELL_CWD_HINTS = 256;
   private reconnectTimer: NodeJS.Timeout | null = null;
+  private replacedRecovery = new ReplacedRecoveryTracker();
   private resetRefreshTimers = new Set<NodeJS.Timeout>();
   private settingsFileStat: ReturnType<Host["statSettingsFile"]> | null = null;
   /** Keys whose raw `hc` non-error `"blocked"` state was verified against live screen as idle/finished. */
@@ -848,20 +825,11 @@ export class Host {
   private peerTimeline = new PeerTimeline();
   private peerInbox = new PeerInbox();
   private modelHandoffs = new ModelHandoffs();
-  private sessionBindings = new SessionBindings(MAX_CONCURRENT_PTYS);
-  private get hrpEnabled(): boolean {
-    return canSyncSkillSettings(this.settings) && this.settings.config.experimental?.hrpAutoCollab !== false;
-  }
+  private sessionBindings = new SessionBindings(MAX_CONCURRENT_PTYS, { onChange: (entries) => { if (!process.env.NODE_TEST_CONTEXT) { try { savePersistedLaunches(join(stateDir(), "hrp-launches.json"), entries); } catch {} } } });
+  private herdrDocCoalescer = new HerdrDocCoalescer<HerdrDoc>();
+  private get hrpEnabled(): boolean { return canSyncSkillSettings(this.settings) && this.settings.config.experimental?.hrpAutoCollab !== false; }
   private peerSentTargetById = new Map<string, string>();
-  private spatialReceipts = new Map<
-    string,
-    {
-      fingerprint: string;
-      stage: "spawning" | "committed";
-      createdTerminals: Array<{ terminalId: string; paneId: string; harness: string }>;
-      receipt?: Record<string, unknown>;
-    }
-  >();
+  private spatialReceipts = new Map<string, { fingerprint: string; stage: "spawning" | "committed"; createdTerminals: Array<{ terminalId: string; paneId: string; harness: string }>; receipt?: Record<string, unknown> }>();
   private selfByKey = new Map<string, Agent>();
   private selfByLocal = new Map<string, Agent | null>();
   private observedModels = new ObservedModels();
@@ -1593,6 +1561,8 @@ export class Host {
   async start(): Promise<void> {
     await this.peerTimeline.load(join(stateDir(), "peer-timeline.json"));
     if (!process.env.NODE_TEST_CONTEXT) {
+      const savedLaunches = loadPersistedLaunches(join(stateDir(), "hrp-launches.json"));
+      if (savedLaunches.length > 0) this.sessionBindings.hydrateLaunches(savedLaunches);
       const savedAcp = loadAcpSavedSessions(this.acpSessionsFilePath());
       if (savedAcp.length > 0) {
         this.acpRunner.restoreSessions(savedAcp);
@@ -1798,10 +1768,8 @@ export class Host {
 
   stop(): void {
     this.stopped = true;
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
+    this.replacedRecovery.clearStableTimer();
+    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
     for (const t of this.resetRefreshTimers) clearTimeout(t);
     this.resetRefreshTimers.clear();
     this.postSwitchModelRechecks.clearAll();
@@ -2618,6 +2586,13 @@ export class Host {
 
   private connect(): void {
     if (this.stopped) return;
+    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
+    if (this.ws) {
+      const prevWs = this.ws;
+      this.ws = null; this.welcomedSocket = null;
+      this.replacedRecovery.clearStableTimer();
+      detachPreviousRelaySocket(prevWs);
+    }
     const { server, token } = this.opts.config;
     const url = `${server.replace(/^http/, "ws").replace(/\/+$/, "")}/v1/ws`;
     // A handshake that never gets an answer must not wait forever either.
@@ -2669,6 +2644,7 @@ export class Host {
           this.welcomedSocket = ws;
           this.relaySupportsBinaryPortal = Boolean(f.binaryPortal);
           this.webrtc.setRelayStunUrls(f.relayStunUrls); this.directP2p.setRelayStunUrls(f.relayStunUrls);
+          this.replacedRecovery.noteWelcomed(() => !this.stopped && this.welcomedSocket === ws, this.opts.replacedStableResetMs);
         }
         const changed = this.deviceId !== f.device.id;
         this.deviceId = f.device.id;
@@ -2724,12 +2700,23 @@ export class Host {
       clearInterval(beat);
       if (this.ws !== ws) return;
       this.ws = null; this.welcomedSocket = null;
+      this.replacedRecovery.clearStableTimer();
       this.failAllCalls("offline: relay connection closed");
       this.stopStreams((id) => !this.streamReply.has(id));
       const closeReason = Buffer.isBuffer(reasonBuf) ? reasonBuf.toString("utf8").trim() : String(reasonBuf ?? "").trim();
       if (code === HOST_WS_CLOSE_REPLACED_CODE) {
-        this.log(`relay closed socket with code ${HOST_WS_CLOSE_REPLACED_CODE} (${closeReason || "replaced"}): another hostd instance took over this device; stopping reconnect loop.`);
-        this.stopped = true;
+        this.replacedRecovery.handleClose({
+          closeReason, bootstrapPath: this.opts.directBootstrapPath, isPidAlive: this.opts.isPidAlive,
+          delaysMs: this.opts.replacedRecoveryDelaysMs, isStopped: () => this.stopped, log: (m) => this.log(m),
+          stopHost: () => { this.stopped = true; }, onReplaced: this.opts.onReplaced,
+          scheduleReconnect: (ms, fn) => {
+            if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = setTimeout(() => { this.reconnectTimer = null; fn(); }, ms);
+            this.reconnectTimer.unref?.();
+          },
+          reconnect: () => this.connect(),
+        });
+        return;
       } else if (code === 4001) {
         this.log("this computer was removed from the relay. Run `herdr-pocket login` to pair again.");
         this.stopped = true;
@@ -3105,13 +3092,17 @@ export class Host {
   }
 
   private async locateSelf(hint: SelfHint, writing = false, ticketed = false): Promise<Agent> {
-    if ((hint.generation || hint.nativeSession) && !this.sessionBindings.hasSubject(hint, this.agents)) await this.refreshHcAgentsOnce();
-    const foregroundPid = this.sessionBindings.daemonForegroundPid(hint, this.agents, this.deviceId, this.hc.terminals);
-    const processes = hint.pid ? await this.readProcessTable(hint.pid, foregroundPid) : undefined;
-    return this.sessionBindings.locate({
-      hint, writing, ticketed, deviceId: this.deviceId, agents: this.agents, terminals: this.hc.terminals, processes,
-      paneTerminals: hint.pane ? this.herdr.agents.filter(a => a.pane_id === hint.pane).map(a => a.terminal_id) : undefined,
-    });
+    let refreshed = false;
+    if ((hint.generation || hint.nativeSession) && !this.sessionBindings.hasSubject(hint, this.agents)) { await this.refreshHcAgentsOnce(); refreshed = true; }
+    const attempt = async () => {
+      const foregroundPid = this.sessionBindings.daemonForegroundPid(hint, this.agents, this.deviceId, this.hc.terminals);
+      const processes = hint.pid ? await this.readProcessTable(hint.pid, foregroundPid) : undefined;
+      return this.sessionBindings.locate({ hint, writing, ticketed, deviceId: this.deviceId, agents: this.agents, terminals: this.hc.terminals, processes, paneTerminals: hint.pane ? this.herdr.agents.filter(a => a.pane_id === hint.pane).map(a => a.terminal_id) : undefined });
+    };
+    try { return await attempt(); } catch (err) {
+      if (!refreshed && err instanceof SpatialControlError && err.code === SPATIAL_ERROR_CODES.UNBOUND_INSTANCE) { await this.refreshHcAgentsOnce(); return attempt(); }
+      throw err;
+    }
   }
 
   private async handleReadThreadControl(req: {
@@ -8046,13 +8037,11 @@ export class Host {
     },
     "herdr.doc.get": async () => {
       this.needApp();
-      const live = await this.hc.docGet("herdr-app").catch(() => null);
-      if (live) {
-        const val = live.value && typeof live.value === "object" && Array.isArray((live.value as HerdrDoc).spaces) ? (live.value as HerdrDoc) : null;
-        return { value: val, version: live.version };
-      }
-      const disk = this.app.readHerdrDocFromDisk();
-      return disk ?? { value: null, version: 0 };
+      return this.herdrDocCoalescer.get(
+        () => this.hc.docGet("herdr-app"),
+        (v): v is HerdrDoc => Boolean(v && typeof v === "object" && Array.isArray((v as HerdrDoc).spaces)),
+        () => this.app.readHerdrDocFromDisk(),
+      );
     },
     "herdr.doc.set": async (p) => {
       this.writable();

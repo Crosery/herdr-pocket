@@ -293,7 +293,7 @@
   ],
   "legacyDeadVoidCounts": {
     "apps/desktop/src/components/AssistantInlineWorkspace.tsx": 2,
-    "apps/desktop/src/components/PureAssistantStage.tsx": 5,
+    "apps/desktop/src/components/PureAssistantStage.tsx": 1,
     "apps/desktop/src/components/SessionRecoveryModal.tsx": 1,
     "apps/desktop/src/components/UpdatePrompt.tsx": 1,
     "apps/desktop/src/lib/accountRegistryStore.ts": 1,

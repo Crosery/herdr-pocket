@@ -10,7 +10,7 @@ import { detectPlatform, isH5Web, isHarmony } from "./bridge";
 import { localHostIdStore } from "./fonts";
 import { addDaysToDateKey, computeTaskTriggerAt, createTaskCard, deleteTaskCard, formatDateKey, syncTaskBoard, taskBoardStore, updateTaskCard, type TaskCard } from "./taskBoardStore";
 import { isMockServer, mockApi } from "./mock";
-
+import { dispatchSocialPhoneWsFrame } from "./assistantPhoneClient";
 export type DesktopAssistantPluginMap = Record<CoreAssistantPluginId, boolean> & Partial<Record<SdkAssistantPluginId, boolean>>;
 export type { PluginSetupCard };
 export type AssistantItemWithPluginSetupCard = AssistantItem;
@@ -856,6 +856,7 @@ export function onAssistantFrame(f: ServerFrame): boolean {
       for (const listener of teaFrameListeners) listener(f);
       return true;
     }
+    case "social_phone_event": return dispatchSocialPhoneWsFrame(f);
     case "connector_ready":
     case "assistant_event": {
       if (f.type === "assistant_event" && f.item) upsertAssistantItem(f.item);
@@ -863,8 +864,7 @@ export function onAssistantFrame(f: ServerFrame): boolean {
       if (publishConnectorReadyEvent(f.event)) void loadAssistantConfig();
       return true;
     }
-    default:
-      return false;
+    default: return false;
   }
 }
 

@@ -7,18 +7,19 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Blocks,
-  ChevronRight,
+  ChevronDown,
   Globe,
   Laptop,
   MoreHorizontal,
   Pencil,
-  Users,
+  ScanLine,
 } from "lucide-react";
 import { OFFICIAL_ASSISTANT_PLUGIN_CATALOG } from "@herdr-pocket/protocol";
 import { rpcCall } from "../lib/relay";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import { liveStore } from "../lib/store";
 import { openSettingsFrame } from "../shell/shellStore";
+import { RadioPartnersKey } from "./RadioCommand";
 import { AssistantAvatarChooser } from "./AssistantAvatarChooser";
 import { PocketButton, PocketIconButton } from "./PocketUI";
 
@@ -140,7 +141,7 @@ export const CompanionDeviceSummary = memo(function CompanionDeviceSummary({
         </span>
         <span className="v3-dot-device-summary-right">
           <span className="v3-dot-row-count num">{summaryText}</span>
-          <ChevronRight size={13} className="v3-dot-device-chevron" aria-hidden="true" />
+          <ChevronDown size={13} className="v3-dot-device-chevron" aria-hidden="true" />
         </span>
       </summary>
       <div className="v3-dot-devices">
@@ -214,7 +215,6 @@ export interface CompanionUtilityRowsProps {
   statusText: string;
   busy: boolean;
   teaHouseEnabled: boolean;
-  teaUnread: number;
   enabledPluginCount: number;
   quickBarSlot: ReactNode;
   notifySlot: ReactNode;
@@ -224,18 +224,11 @@ export interface CompanionUtilityRowsProps {
   onOpenPlugins: () => void;
 }
 
-/**
- * Low-contrast secondary section of `.v3-dot-card`:
- * 1. Borderless quick horizontal utility strip (memory count, subscriptions, connections)
- * 2. Same-scale ability rows strictly ordered: dot-browser-row < dot-teahouse-row < dot-plugins-row
- * 3. Secondary preferences at bottom: on-demand profile editor trigger, desktop notification row, collapsible devices
- */
 export const CompanionUtilityRows = memo(function CompanionUtilityRows({
   assistantName,
   statusText,
   busy,
   teaHouseEnabled,
-  teaUnread,
   enabledPluginCount,
   quickBarSlot,
   notifySlot,
@@ -256,65 +249,36 @@ export const CompanionUtilityRows = memo(function CompanionUtilityRows({
   }, [editingProfile]);
 
   return (
-    <div className="v3-dot-secondary-section" data-testid="dot-utility-section">
-      <div className="v3-dot-utility-bar" data-testid="dot-utility-bar">
+    <div className="rc-console" data-testid="dot-utility-section">
+      <div className="rc-bank" data-testid="dot-utility-bar" role="group" aria-label="主助理">
         {quickBarSlot}
       </div>
-
-      <div className="v3-dot-ability-rows" role="group" aria-label="助理能力">
-        <button
-          type="button"
-          className="v3-dot-ability-row"
-          data-testid="dot-browser-row"
-          onClick={onOpenBrowserHub}
-        >
-          <Globe size={15} aria-hidden="true" />
-          <span className="v3-dot-ability-label truncate">{assistantName}的浏览器</span>
-          <ChevronRight size={14} className="v3-dot-row-chevron" aria-hidden="true" />
-        </button>
-
-        {teaHouseEnabled ? (
-          <button
-            type="button"
-            className="v3-dot-ability-row"
-            data-testid="dot-teahouse-row"
-            onClick={onOpenTeaHouse}
-          >
-            <Users size={15} aria-hidden="true" />
-            <span className="v3-dot-ability-label truncate">伙伴</span>
-            {teaUnread > 0 ? <span className="v3-dot-row-count num">{teaUnread}</span> : null}
-            <ChevronRight size={14} className="v3-dot-row-chevron" aria-hidden="true" />
-          </button>
-        ) : null}
-
-        <button
-          type="button"
-          className="v3-dot-ability-row"
-          data-testid="dot-plugins-row"
-          onClick={onOpenPlugins}
-        >
+      <div className="rc-abilities" role="group" aria-label="助理能力">
+        <PocketButton variant="ghost" className="rc-key rc-browser" data-testid="dot-browser-row"
+          onClick={onOpenBrowserHub}>
+          <Globe size={16} aria-hidden="true" />
+          <span className="truncate">{assistantName}的浏览器</span>
+          <ScanLine size={16} aria-hidden="true" />
+        </PocketButton>
+        {teaHouseEnabled && <RadioPartnersKey onOpen={onOpenTeaHouse} />}
+        <PocketButton variant="ghost" className="rc-key rc-plugins" data-testid="dot-plugins-row"
+          onClick={onOpenPlugins}>
           <Blocks size={15} aria-hidden="true" />
-          <span className="v3-dot-ability-label truncate">助理插件</span>
-          <span className="v3-dot-row-count num">
-            {enabledPluginCount}/{OFFICIAL_ASSISTANT_PLUGIN_CATALOG.length}
+          <span>助理插件</span>
+          <span className="rc-scale" aria-hidden="true">
+            {OFFICIAL_ASSISTANT_PLUGIN_CATALOG.map((entry, index) => (
+              <i key={entry.id} data-lit={index < enabledPluginCount} />
+            ))}
           </span>
-          <ChevronRight size={14} className="v3-dot-row-chevron" aria-hidden="true" />
-        </button>
+          <span className="mono">{enabledPluginCount}/{OFFICIAL_ASSISTANT_PLUGIN_CATALOG.length}</span>
+        </PocketButton>
       </div>
-
-      <div className="v3-dot-prefs-section">
-        <button
-          type="button"
-          className="v3-dot-ability-row v3-dot-profile-edit-row"
-          data-testid="dot-edit-profile-btn"
-          aria-expanded={editingProfile}
-          onClick={() => setEditingProfile((prev) => !prev)}
-        >
+      <div className="rc-prefs">
+        <PocketButton variant="ghost" className="rc-key rc-edit" data-testid="dot-edit-profile-btn"
+          aria-expanded={editingProfile} onClick={() => setEditingProfile((prev) => !prev)}>
           <Pencil size={14} aria-hidden="true" />
-          <span className="v3-dot-ability-label truncate">编辑资料</span>
-          <span className="v3-dot-row-count truncate">{assistantName}</span>
-          <ChevronRight size={14} className="v3-dot-row-chevron" aria-hidden="true" />
-        </button>
+          <span>编辑资料</span>
+        </PocketButton>
 
         {editingProfile ? (
           <div

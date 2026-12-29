@@ -1,13 +1,9 @@
 /**
  * Permanent P0 Regression & Real Headless Chrome Acceptance Suite (`v0.3.46` Track D):
- * - Empty-shell `vaultLocked` (0 peers/rooms/messages): 0 fake Invite button, 0 narrow duplicate black box,
- *   0 useless filter tabs, 0 duplicate empty-state copy, 1-click「一键初始化茶话会」immediately unlocks & opens Invite modal
- * - Populated `vaultLocked` (real social data): shows origin device name & counts summary, requires explicit confirmation
- *   before resetting, never silently deletes data
- * - Initialized empty state (0 peers/rooms): left rail shows concise light hint, right canvas shows single welcome card
- *   with zero duplicated welcome paragraph
- * - `.tea-self-card` and `.tea-self-bar` zero-pixel vertical/horizontal clipping across Full (1440x900) / 640px / 396px
- *   in BOTH Light and Dark themes (`scrollHeight <= clientHeight` + `rect.bottom <= cardRect.bottom`)
+ * - Empty-shell cloud vault silently self-heals. Populated vault waits for key sync;
+ *   only a second, explicit confirmation may delete data.
+ * - Exercise the real desktop phone at 1440/640/396 plus both legacy components
+ *   (full & 396/640 side card), with hit-tests and text geometry in Light + Dark.
  * - Isolated `os.tmpdir()` Vite `cacheDir`, Chrome `userDataDir`, and Relay SQLite dir (cleaned in `finally`)
  */
 import assert from "node:assert/strict";
@@ -126,6 +122,7 @@ class HeadlessCdpSession {
   private ws: WebSocket;
   private userDataDir: string;
   private nextId = 1;
+  private navigation = 0;
   private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   public readonly pageErrors: string[] = [];
   public readonly consoleErrors: string[] = [];
@@ -294,16 +291,19 @@ class HeadlessCdpSession {
   }
 
   async navigate(url: string, initScript?: string): Promise<void> {
+    // Two different viewer sessions visit the same URL. readyState alone can belong to the previous document.
+    const visit = ++this.navigation;
     let scriptId: string | null = null;
-    if (initScript) {
-      const added = (await this.send("Page.addScriptToEvaluateOnNewDocument", { source: initScript })) as {
+    {
+      const source = (initScript ?? "") + "\nwindow.__teaVisit = " + visit + ";";
+      const added = (await this.send("Page.addScriptToEvaluateOnNewDocument", { source })) as {
         identifier?: string;
       };
       scriptId = added.identifier ?? null;
     }
     try {
       await this.send("Page.navigate", { url });
-      await this.waitUntil("document.readyState === 'complete'", "readyState complete");
+      await this.waitUntil(`window.__teaVisit === ${visit} && document.readyState === 'complete'`, "new viewer document loaded");
     } finally {
       if (scriptId) {
         await this.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: scriptId }).catch(() => {});
@@ -399,7 +399,7 @@ async function dismissAnyFirstRunModal(browser: HeadlessCdpSession): Promise<voi
   await browser.eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
 }
 
-async function openFullTeaCircle(browser: HeadlessCdpSession): Promise<void> {
+async function openPhonePartners(browser: HeadlessCdpSession): Promise<void> {
   await dismissAnyFirstRunModal(browser);
   await browser.waitUntil<boolean>(
     `(() => {
@@ -416,15 +416,14 @@ async function openFullTeaCircle(browser: HeadlessCdpSession): Promise<void> {
       const later = [...document.querySelectorAll("button")].find((b) => (b.textContent || "").trim() === "稍后再说");
       if (later instanceof HTMLElement) later.click();
       const tab = document.querySelector('[data-testid="assistant-teahouse-btn"]');
-      if (tab instanceof HTMLElement && tab.getClientRects().length > 0) { tab.click(); return true; }
-      return false;
+      if (!tab?.getClientRects().length) return false;
+      const rect = tab.getBoundingClientRect();
+      return tab.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
     })()`,
-    "click assistant-teahouse-btn 4th tab",
+    "partner entry available after first-run modals close",
   );
-  await browser.waitUntil<boolean>(
-    `Boolean(document.querySelector('[data-testid="tea-full-stage"]'))`,
-    "tea-full-stage mounted",
-  );
+  await clickPhoneControl(browser, "assistant-teahouse-btn");
+  await browser.waitUntil(`Boolean(document.querySelector('[data-testid="assistant-phone-shell"]'))`, "real partner phone open");
   await dismissAnyFirstRunModal(browser);
 }
 
@@ -440,13 +439,45 @@ async function assertButtonUnoccluded(browser: HeadlessCdpSession, selector: str
     const cx = r.left + r.width / 2;
     const cy = r.top + r.height / 2;
     const topEl = document.elementFromPoint(cx, cy);
-    const ok = Boolean(topEl && (topEl === el || el.contains(topEl) || topEl.contains(el)));
+    const ok = Boolean(topEl && (topEl === el || el.contains(topEl)));
     return {
       ok,
       detail: ok ? "hit" : "occluded-by:" + (topEl ? (topEl.getAttribute("data-testid") || topEl.className || topEl.tagName) : "null"),
     };
   })()`);
   assert.equal(hit.ok, true, `${label} (${selector}) failed unoccluded hit-test: ${hit.detail}`);
+}
+
+async function settleLayout(browser: HeadlessCdpSession, selector: string): Promise<void> {
+  // Wait for the active route and its ancestors, not a fixed transition delay.
+  await browser.eval(`(async () => {
+    await document.fonts.ready;
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    for (let el = document.querySelector('${selector}'); el; el = el.parentElement) {
+      await Promise.allSettled(el.getAnimations().filter(a => Number.isFinite(a.effect?.getComputedTiming().endTime)).map(a => a.finished));
+    }
+  })()`);
+}
+
+async function clickPhoneControl(browser: HeadlessCdpSession, id: string): Promise<void> {
+  const selector = `[data-testid="${id}"]`;
+  await browser.waitUntil<boolean>(
+    `document.querySelector('${selector}:not(:disabled)')?.getClientRects().length`, `${id} available`,
+  );
+  await settleLayout(browser, selector);
+  await assertButtonUnoccluded(browser, selector, id);
+  const point = await browser.eval<{ x: number; y: number }>(`(() => {
+    const r = document.querySelector('${selector}').getBoundingClientRect();
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+  })()`);
+  for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
+    await browser.send("Input.dispatchMouseEvent", { type, ...point, button: "left", clickCount: 1 });
+  }
+}
+
+async function mountCompatibilitySurface(browser: HeadlessCdpSession): Promise<void> {
+  await browser.eval(`import("/tea-compat.js").then(({ mount }) => { window.unmountCompat = mount(); })`);
+  await browser.waitUntil(`Boolean(document.querySelector('[data-testid="tea-full-stage"]'))`, "legacy full stage mounted separately");
 }
 
 describe("P0 Track D: Tea Circle One-Click Init, Zero-Contradiction Locked States & Zero-Clip Box Model (Real Chrome + Real Relay)", () => {
@@ -588,6 +619,42 @@ describe("P0 Track D: Tea Circle One-Click Init, Zero-Contradiction Locked State
     vite = await createViteServer({
       root: DESKTOP_ROOT,
       cacheDir: viteCacheDir,
+      // Production desktop now uses the phone. Keep testing the actual
+      // compatibility components in an isolated host with the same live store;
+      // do not synthesize a full-stage trigger or substitute mock data.
+      plugins: [{
+        name: "tea-compat-geometry",
+        resolveId(id) { if (id === "/tea-compat.js") return id; },
+        load(id) {
+          if (id !== "/tea-compat.js") return;
+          return `
+            import { createElement as h, useState } from "react";
+            import { createRoot } from "react-dom/client";
+            import { ToastProvider } from "/src/components/PocketUI.tsx";
+            import { TeaHouseFullStage, TeaHouseSideCardPanel } from "/src/components/TeaHouseSurface.tsx";
+            import { teaHouseStore } from "/src/lib/teaHouse.ts";
+            export function mount() {
+              const host = document.createElement("dialog");
+              host.style.cssText = "position:fixed;inset:0;margin:0;padding:0;border:none;width:100%;height:100%;max-width:none;max-height:none;display:flex;background:var(--page)";
+              document.body.append(host);
+              host.showModal();
+              const root = createRoot(host);
+              function View() {
+                const [side, setSide] = useState(false);
+                const wide = teaHouseStore.use(s => s.sideExpanded);
+                if (!side) return h(TeaHouseFullStage, {onShrinkToSideCard: () => setSide(true)});
+                return h("aside", {
+                  "data-testid": "compat-side-host",
+                  className: "v3-dot-card is-tea-side" + (wide ? " is-tea-wide" : ""),
+                  style: {height:"100%", display:"flex", flexDirection:"column"},
+                }, h(TeaHouseSideCardPanel, {onExpandFull: () => setSide(false)}));
+              }
+              root.render(h(ToastProvider, null, h(View)));
+              return () => { root.unmount(); host.close(); host.remove(); };
+            }
+          `;
+        },
+      }],
       server: { host: "127.0.0.1", port: vitePort, strictPort: true },
       logLevel: "silent",
     });
@@ -624,15 +691,16 @@ describe("P0 Track D: Tea Circle One-Click Init, Zero-Contradiction Locked State
       appUrl,
       buildSessionInitScript("light", newDesktopDev.device.id, newDesktopDev.device.name, newDesktopDev.token),
     );
-    await openFullTeaCircle(browser);
+    await openPhonePartners(browser);
 
     await browser.waitUntil<boolean>(
       `Boolean(document.querySelector('[data-testid="tea-welcome-empty"]')) && !document.querySelector('[data-testid="tea-sync-waiting-card"]')`,
       "empty-shell silently self-heals straight into ready welcome state without one-click init",
     );
     await dismissAnyFirstRunModal(browser);
+    await settleLayout(browser, '[data-testid="tea-welcome-invite-btn"]');
     await assertButtonUnoccluded(browser, '[data-testid="tea-welcome-invite-btn"]', "welcome invite button");
-    await assertButtonUnoccluded(browser, '[data-testid="tea-full-invite-btn"]', "rail invite button");
+    await assertButtonUnoccluded(browser, '[data-testid="phone-add-partner"]', "add partner button");
 
     if (captureDir) {
       await browser.screenshotTo(path.join(captureDir, "02-initialized-empty-light.png"));
@@ -642,16 +710,16 @@ describe("P0 Track D: Tea Circle One-Click Init, Zero-Contradiction Locked State
       welcomePhraseCount: number;
       railHintText: string;
       hasWelcomeInviteBtn: boolean;
-      hasRailInviteBtn: boolean;
+      hasAddPartnerBtn: boolean;
       hasRemovedOneClickText: boolean;
     }>(`(() => {
-      const stage = document.querySelector('[data-testid="tea-full-stage"]');
+      const stage = document.querySelector('[data-testid="assistant-phone-partners"]');
       const text = stage.innerText || "";
       return {
         welcomePhraseCount: (text.match(/点一下「邀请好友」发个链接/g) || []).length,
         railHintText: stage.querySelector('[data-testid="tea-rail-empty-hint"]')?.textContent || "",
         hasWelcomeInviteBtn: Boolean(stage.querySelector('[data-testid="tea-welcome-invite-btn"]')),
-        hasRailInviteBtn: Boolean(stage.querySelector('[data-testid="tea-full-invite-btn"]:not(:disabled)')),
+        hasAddPartnerBtn: Boolean(stage.querySelector('[data-testid="phone-add-partner"]:not(:disabled)')),
         hasRemovedOneClickText: text.includes("一键初始化"),
       };
     })()`);
@@ -659,13 +727,13 @@ describe("P0 Track D: Tea Circle One-Click Init, Zero-Contradiction Locked State
     assert.equal(emptyReadyAudit.hasRemovedOneClickText, false, "Must NEVER render removed 一键初始化 CTA");
     assert.ok(emptyReadyAudit.railHintText.includes("暂无好友会话"), `Expected concise left rail hint, got: ${emptyReadyAudit.railHintText}`);
     assert.equal(emptyReadyAudit.hasWelcomeInviteBtn, true);
-    assert.equal(emptyReadyAudit.hasRailInviteBtn, true);
+    assert.equal(emptyReadyAudit.hasAddPartnerBtn, true);
 
-    // Click 邀请好友 -> real invite URL generated without error toast!
-    await browser.eval(`document.querySelector('[data-testid="tea-welcome-invite-btn"]').click()`);
+    // Click 邀请好友 -> real invitation generated in the isolated Relay.
+    await clickPhoneControl(browser, "tea-welcome-invite-btn");
     await browser.waitUntil<boolean>(
       `((document.querySelector('[data-testid="tea-invite-url-text"]')?.textContent || "").includes("#k="))`,
-      "real invite link generated after one-click init",
+      "real invite link generated after automatic init",
     );
     await browser.eval(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
     await browser.waitUntil<boolean>(
@@ -676,10 +744,68 @@ describe("P0 Track D: Tea Circle One-Click Init, Zero-Contradiction Locked State
     // =========================================================================
     // SCENARIO 2: Zero-Clip Self-Card Audit across Light + Dark & Full / 640px / 396px
     // =========================================================================
+    // Both physical entry points lead to explicit invitations. Navigating into
+    // the add page alone must never create one.
+    await clickPhoneControl(browser, "phone-add-partner");
+    await browser.waitUntil(`Boolean(document.querySelector('[data-testid="phone-new-invite"]'))`, "add-partner page");
+    assert.equal(await browser.eval(`Boolean(document.querySelector('[data-testid="tea-invite-modal"]'))`), false);
+    await clickPhoneControl(browser, "phone-new-invite");
+    await browser.waitUntil(
+      `document.querySelector('[data-testid="tea-invite-url-text"]')?.textContent.includes("#k=")`,
+      "explicit add-partner action also creates a real invitation",
+    );
+    await browser.eval(`document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
+    await browser.waitUntil(`!document.querySelector('[data-testid="tea-invite-modal"]')`, "invitation closes");
+    await clickPhoneControl(browser, "phone-partner-back");
+
     for (const theme of ["light", "dark"] as const) {
+      await browser.setColorScheme(theme);
+      await browser.eval(`import("/src/lib/store.ts").then(m => m.updateSettings({theme: ${JSON.stringify(theme)}}))`);
+      await browser.waitUntil(`document.documentElement.dataset.theme === ${JSON.stringify(theme)}`, `${theme} applied to page and phone`);
+      for (const width of [1440, 640, 396]) {
+        await browser.setViewport(width, 900);
+        const label = `${theme} ${width}px`;
+        await browser.waitUntil(
+          `Boolean(document.querySelector('[data-testid="assistant-phone-partners"] [data-testid="phone-self-card"]'))`,
+          label + " self card visible",
+        );
+        await settleLayout(browser, '[data-testid="phone-self-card"]');
+        for (const id of ["phone-self-card", "phone-add-partner", "tea-welcome-invite-btn", "assistant-phone-collapse-btn"]) {
+          await assertButtonUnoccluded(browser, `[data-testid="${id}"]`, label);
+        }
+        const clipping = await browser.eval<string[]>(`(() => {
+          const card = document.querySelector('[data-testid="phone-self-card"]');
+          const r = card.getBoundingClientRect();
+          const problems = [];
+          for (const selector of [".ap-line-copy strong", ".ap-line-copy small"]) {
+            const line = card.querySelector(selector);
+            const b = line.getBoundingClientRect();
+            if (!line.innerText.trim() || !line.clientHeight || !line.clientWidth ||
+                line.scrollHeight > line.clientHeight + 1 || line.scrollWidth > line.clientWidth + 1 ||
+                b.top < r.top || b.bottom > r.bottom - 2 || b.left < r.left || b.right > r.right) {
+              problems.push(selector + ": " + JSON.stringify({bounds:b, card:r, text:line.innerText}));
+            }
+          }
+          return problems;
+        })()`);
+        assert.deepEqual(clipping, [], label + " real self-card name and subtitle fit");
+        if (captureDir) await browser.screenshotTo(path.join(captureDir, `phone-${width}-${theme}.png`));
+      }
+    }
+    await browser.setViewport(1440, 900);
+    await clickPhoneControl(browser, "assistant-phone-collapse-btn");
+    await browser.waitUntil(`!document.querySelector('[data-testid="assistant-phone-shell"]')`, "phone dismissed");
+    assert.equal(await browser.eval(`import("/src/lib/uiStateSync.ts").then(m =>
+      m.syncedUiStateStore.get().state.lastFocus?.assistantSection)`), "chat",
+      "closing the phone must not leave a partner focus for the next viewer to restore");
+
+    // Preserve the full/side compatibility coverage independently of the desktop phone.
+    for (const theme of ["light", "dark"] as const) {
+      await mountCompatibilitySurface(browser);
       await browser.setViewport(1440, 900);
       await browser.setColorScheme(theme);
-      await browser.eval(`document.documentElement.setAttribute("data-theme", ${JSON.stringify(theme)})`);
+      await browser.eval(`import("/src/lib/store.ts").then(m => m.updateSettings({theme: ${JSON.stringify(theme)}}))`);
+      await browser.waitUntil(`document.documentElement.dataset.theme === ${JSON.stringify(theme)}`, `${theme} applied to page and phone`);
       await browser.eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
 
       // Full-stage .tea-self-card box audit
@@ -715,21 +841,21 @@ describe("P0 Track D: Tea Circle One-Click Init, Zero-Contradiction Locked State
       );
 
       // Shrink to side card (396px) -> audit .tea-self-bar zero clip
-      await browser.eval(`document.querySelector('[data-testid="tea-shrink-to-sidecard-btn"]').click()`);
+      await clickPhoneControl(browser, "tea-shrink-to-sidecard-btn");
       await browser.waitUntil<boolean>(
         `Boolean(document.querySelector('[data-testid="tea-side-panel"]'))`,
         `[${theme}] side panel visible at 396px`,
       );
-      await new Promise((r) => setTimeout(r, 260));
+      await settleLayout(browser, '[data-testid="compat-side-host"]');
 
       for (const sideMode of ["396px", "640px"] as const) {
         if (sideMode === "640px") {
-          await browser.eval(`document.querySelector('[data-testid="tea-side-toggle-wide-btn"]').click()`);
+          await clickPhoneControl(browser, "tea-side-toggle-wide-btn");
           await browser.waitUntil<boolean>(
-            `Boolean(document.querySelector('#assistant-profile.is-tea-wide'))`,
+            `Boolean(document.querySelector('[data-testid="compat-side-host"].is-tea-wide'))`,
             `[${theme}] side panel expanded to 640px`,
           );
-          await new Promise((r) => setTimeout(r, 260));
+          await settleLayout(browser, '[data-testid="compat-side-host"]');
         }
         const sideBox = await browser.eval<SelfCardBoxAudit>(`(() => {
           const bar = document.querySelector('[data-testid="tea-type-card-account"]');
@@ -763,9 +889,9 @@ describe("P0 Track D: Tea Circle One-Click Init, Zero-Contradiction Locked State
         );
       }
 
-      // Collapse back to 396px and reopen full stage for next theme iteration
-      await browser.eval(`document.querySelector('[data-testid="tea-side-toggle-wide-btn"]').click()`);
-      await openFullTeaCircle(browser);
+      // Close the compatibility fixture between themes.
+      await clickPhoneControl(browser, "tea-side-toggle-wide-btn");
+      await browser.eval(`window.unmountCompat()`);
     }
 
     // =========================================================================
@@ -806,15 +932,18 @@ describe("P0 Track D: Tea Circle One-Click Init, Zero-Contradiction Locked State
       appUrl,
       buildSessionInitScript("dark", thirdDesktopDev.device.id, thirdDesktopDev.device.name, thirdDesktopDev.token),
     );
-    await openFullTeaCircle(browser);
+    await openPhonePartners(browser);
 
     await browser.waitUntil<boolean>(
       `Boolean(document.querySelector('[data-testid="tea-sync-waiting-card"][data-sync-mode="has-data"]'))`,
       "has-data calm sync waiting card visible",
     );
     await dismissAnyFirstRunModal(browser);
+    await settleLayout(browser, '[data-testid="tea-sync-waiting-card"]');
+    assert.equal(await browser.eval(`[...document.querySelectorAll(".toast-item.error")].some(el => el.innerText.includes("同步加密钥匙"))`),
+      false, "expected automatic key sync is not an error");
     await assertButtonUnoccluded(browser, '[data-testid="tea-open-sync-settings-btn"]', "sync & security settings button");
-    await assertButtonUnoccluded(browser, '[data-testid="tea-shrink-to-sidecard-btn"]', "shrink to sidecard button");
+    await assertButtonUnoccluded(browser, '[data-testid="assistant-phone-collapse-btn"]', "collapse phone button");
 
     if (captureDir) {
       await browser.screenshotTo(path.join(captureDir, "03-populated-locked-dark.png"));
@@ -826,7 +955,7 @@ describe("P0 Track D: Tea Circle One-Click Init, Zero-Contradiction Locked State
       hasOneClickBtn: boolean;
       fakeInviteCount: number;
     }>(`(() => {
-      const stage = document.querySelector('[data-testid="tea-full-stage"]');
+      const stage = document.querySelector('[data-testid="assistant-phone-shell"]');
       const card = stage.querySelector('[data-testid="tea-sync-waiting-card"]');
       const buttons = [...stage.querySelectorAll("button")];
       return {
@@ -845,12 +974,12 @@ describe("P0 Track D: Tea Circle One-Click Init, Zero-Contradiction Locked State
     assert.equal(richAudit.fakeInviteCount, 0, "Populated locked state must render ZERO 邀请好友 buttons");
 
     // Open secondary 同步与安全设置 modal -> click tucked dangerous reset -> MUST open confirmation modal without wiping Relay data!
-    await browser.eval(`document.querySelector('[data-testid="tea-open-sync-settings-btn"]').click()`);
+    await clickPhoneControl(browser, "tea-open-sync-settings-btn");
     await browser.waitUntil<boolean>(
       `Boolean(document.querySelector('[data-testid="tea-modal-reset-trigger-btn"]'))`,
       "secondary sync & security settings modal visible",
     );
-    await browser.eval(`document.querySelector('[data-testid="tea-modal-reset-trigger-btn"]').click()`);
+    await clickPhoneControl(browser, "tea-modal-reset-trigger-btn");
     await browser.waitUntil<boolean>(
       `Boolean(document.querySelector('[data-testid="tea-reset-confirm-modal"]'))`,
       "destructive reset confirmation modal visible",
@@ -859,7 +988,7 @@ describe("P0 Track D: Tea Circle One-Click Init, Zero-Contradiction Locked State
     assert.equal(beforeConfirmVault.hasSocialData, true, "Data MUST NOT be wiped before explicit confirmation");
 
     // Click 确认清空并重新初始化 -> wipes and initializes cleanly!
-    await browser.eval(`document.querySelector('[data-testid="tea-reset-confirm-submit-btn"]').click()`);
+    await clickPhoneControl(browser, "tea-reset-confirm-submit-btn");
     await browser.waitUntil<boolean>(
       `Boolean(document.querySelector('[data-testid="tea-welcome-empty"]')) && !document.querySelector('[data-testid="tea-reset-confirm-modal"]')`,
       "confirmed reset completes and transitions to ready welcome state",
@@ -871,19 +1000,20 @@ describe("P0 Track D: Tea Circle One-Click Init, Zero-Contradiction Locked State
     // =========================================================================
     // SCENARIO 4 [P1-2]: 640px Wide Split Side Card -> transitions to vaultLocked -> MUST collapse to single-col (0 empty 403px void, 0 dead tabs, visible Back/Close)
     // =========================================================================
-    await browser.eval(`document.querySelector('[data-testid="tea-shrink-to-sidecard-btn"]').click()`);
+    await mountCompatibilitySurface(browser);
+    await clickPhoneControl(browser, "tea-shrink-to-sidecard-btn");
     await browser.waitUntil<boolean>(
       `Boolean(document.querySelector('[data-testid="tea-side-panel"]'))`,
       "shrunk to side card before wide-split lock transition",
     );
-    await browser.eval(`document.querySelector('[data-testid="tea-side-toggle-wide-btn"]').click()`);
+    await clickPhoneControl(browser, "tea-side-toggle-wide-btn");
     await browser.waitUntil<boolean>(
-      `Boolean(document.querySelector('#assistant-profile.is-tea-wide'))`,
+      `Boolean(document.querySelector('[data-testid="compat-side-host"].is-tea-wide'))`,
       "side card expanded to 640px wide split while unlocked",
     );
-    await new Promise((r) => setTimeout(r, 260));
+    await settleLayout(browser, '[data-testid="compat-side-host"]');
     const wideBeforeLock = await browser.eval<number>(
-      `Math.round(document.getElementById("assistant-profile").getBoundingClientRect().width)`,
+      `Math.round(document.querySelector('[data-testid="compat-side-host"]').getBoundingClientRect().width)`,
     );
     assert.ok(wideBeforeLock >= 560, `Expected 640px wide split before lock, got ${wideBeforeLock}px`);
 
@@ -901,12 +1031,17 @@ describe("P0 Track D: Tea Circle One-Click Init, Zero-Contradiction Locked State
       displayName: "我的 Mac 2",
     });
     await fourthEngine.init();
+    // A fresh empty vault may legitimately self-heal when the compatibility
+    // surface is remounted. Give it a real offline peer before opening full view.
+    const pendingInvite = await fourthEngine.createInvite("dm");
+    await bobEngine.acceptInvite(pendingInvite.url);
+    assert.equal(relay.tea.getVault(thirdDesktopDev.device.id, "default").hasSocialData, true);
 
     await browser.waitUntil<boolean>(
       `Boolean(document.querySelector('[data-testid="tea-side-sync-waiting-card"]'))`,
       "640px side card transitioned live into calm sync waiting card",
     );
-    await new Promise((r) => setTimeout(r, 280));
+    await settleLayout(browser, '[data-testid="compat-side-host"]');
 
     const lockedSideAudit = await browser.eval<{
       cardWidth: number;
@@ -915,14 +1050,11 @@ describe("P0 Track D: Tea Circle One-Click Init, Zero-Contradiction Locked State
       deadTabCount: number;
       initCardWidth: number;
       panelWidth: number;
-      hasBackBtn: boolean;
-      hasCloseBtn: boolean;
       hasExpandFullBtn: boolean;
     }>(`(() => {
-      const card = document.getElementById("assistant-profile");
+      const card = document.querySelector('[data-testid="compat-side-host"]');
       const panel = document.querySelector('[data-testid="tea-side-panel"]');
       const initCard = document.querySelector('[data-testid="tea-side-sync-waiting-card"]');
-      const closeBtn = card?.querySelector('[data-testid="dot-teahouse-head"] button[aria-label="收起侧栏卡片"], [data-testid="dot-teahouse-head"] .pk-icon-btn');
       return {
         cardWidth: Math.round(card.getBoundingClientRect().width),
         hasWideCardClass: card.classList.contains("is-tea-wide"),
@@ -930,8 +1062,6 @@ describe("P0 Track D: Tea Circle One-Click Init, Zero-Contradiction Locked State
         deadTabCount: panel.querySelectorAll('[data-testid^="tea-comp-tab-"]').length,
         initCardWidth: Math.round(initCard.getBoundingClientRect().width),
         panelWidth: Math.round(panel.getBoundingClientRect().width),
-        hasBackBtn: Boolean(card.querySelector('[data-testid="dot-teahouse-back-btn"]')),
-        hasCloseBtn: Boolean(closeBtn),
         hasExpandFullBtn: Boolean(panel.querySelector('[data-testid="tea-side-open-full-btn"]')),
       };
     })()`);
@@ -947,11 +1077,29 @@ describe("P0 Track D: Tea Circle One-Click Init, Zero-Contradiction Locked State
       lockedSideAudit.initCardWidth >= lockedSideAudit.panelWidth * 0.85,
       `Locked init card (${lockedSideAudit.initCardWidth}px) must fill side panel (${lockedSideAudit.panelWidth}px) cleanly without empty right void`,
     );
-    assert.equal(lockedSideAudit.hasBackBtn, true, "Back button must stay visible");
-    assert.equal(lockedSideAudit.hasCloseBtn, true, "Close button must stay visible");
     assert.equal(lockedSideAudit.hasExpandFullBtn, true, "Expand-full button must stay visible");
-    await assertButtonUnoccluded(browser, '[data-testid="dot-teahouse-back-btn"]', "locked side back button");
     await assertButtonUnoccluded(browser, '[data-testid="tea-side-open-full-btn"]', "locked side expand-full button");
+
+    await clickPhoneControl(browser, "tea-side-open-full-btn");
+    await browser.waitUntil(`Boolean(document.querySelector('[data-testid="tea-full-stage"]'))`, "compatibility expands to full view");
+    await browser.eval(`window.unmountCompat()`);
+    await browser.waitUntil(
+      `Boolean(document.querySelector('[data-testid="assistant-phone-shell"] [data-testid="tea-sync-waiting-card"]'))`,
+      "live reset locked the real phone as well",
+    );
+    for (const id of ["phone-partner-back", "assistant-phone-collapse-btn", "tea-open-sync-settings-btn"]) {
+      await assertButtonUnoccluded(browser, `[data-testid="${id}"]`, "locked phone navigation");
+    }
+    for (const id of ["assistant-phone-partners", "phone-add-partner", "phone-new-group", "phone-new-invite", "phone-self-card"]) {
+      assert.equal(await browser.eval(`Boolean(document.querySelector('[data-testid="${id}"]'))`), false, `locked phone hides ${id}`);
+    }
+    await clickPhoneControl(browser, "phone-partner-back");
+    await browser.waitUntil(`Boolean(document.querySelector('[data-testid="assistant-phone-tab-messages"][aria-current="page"]'))`, "locked back returns to messages");
+    await clickPhoneControl(browser, "assistant-phone-tab-partners");
+    await browser.waitUntil(`Boolean(document.querySelector('[data-testid="tea-sync-waiting-card"]'))`, "locked partners still protected");
+    await clickPhoneControl(browser, "assistant-phone-collapse-btn");
+    await browser.waitUntil(`!document.querySelector('[data-testid="assistant-phone-shell"]')`, "locked phone dismissed");
+    assert.equal(relay.tea.getVault(thirdDesktopDev.device.id, "default").hasSocialData, true);
 
     assert.deepEqual(browser.pageErrors, [], `Zero page errors allowed: ${JSON.stringify(browser.pageErrors)}`);
     assert.deepEqual(browser.consoleErrors, [], `Zero console errors allowed: ${JSON.stringify(browser.consoleErrors)}`);

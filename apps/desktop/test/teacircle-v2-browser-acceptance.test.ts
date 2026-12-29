@@ -1,6 +1,6 @@
 /**
  * Wave 2 Module #1 — Real Headless Chromium Light+Dark & Wide+Narrow Acceptance Gate
- * for Tea Circle v2 (Desktop Companion Panel + Full Stage + Modals + Real Relay Invite Landing Page).
+ * for Tea Circle v2 (Companion launcher + Phone partners + Modals + Real Relay Invite Landing Page).
  *
  * CI-safe invariants:
  * - Built-in Node global `WebSocket` (zero external `ws` import)
@@ -18,6 +18,7 @@ import path from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createServer as createViteServer, type ViteDevServer } from "vite";
+import { computeAssistantPhoneLayout } from "../src/lib/assistantPhoneTypes.ts";
 import { deriveTeaIdentityId } from "@herdr-pocket/protocol";
 import {
   acquireTeaSurfaceActive,
@@ -290,6 +291,50 @@ class HeadlessCdpSession {
     });
   }
 
+
+  /** Dispatch real pointer input only after the requested control wins its center hit test. */
+  async clickVisible(selector: string, label: string): Promise<void> {
+    const point = await this.waitUntil<{ x: number; y: number }>(
+      `(async () => {
+        const el = document.querySelector(${JSON.stringify(selector)});
+        if (!(el instanceof HTMLElement) || el.matches(":disabled,[aria-disabled=true]")) return false;
+        if (!el.checkVisibility({checkOpacity:true, checkVisibilityCSS:true})) return false;
+        el.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+        const rect = el.getBoundingClientRect();
+        if (!rect.width || !rect.height || rect.left < 0 || rect.top < 0 || rect.right > innerWidth || rect.bottom > innerHeight) return false;
+        await new Promise(ok => requestAnimationFrame(ok));
+        const next = el.getBoundingClientRect();
+        // A breathing avatar can change dimensions continuously; require a stable center hit,
+        // not exact subpixel equality of its animated bounding box.
+        if (!el.contains(document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2))) return false;
+        if (next.left < 0 || next.top < 0 || next.right > innerWidth || next.bottom > innerHeight) return false;
+        const x = next.left + next.width / 2, y = next.top + next.height / 2;
+        return el.contains(document.elementFromPoint(x,y)) && {x,y};
+      })()`, label,
+    );
+    await this.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
+    await this.send("Input.dispatchMouseEvent", { type: "mousePressed", ...point, button: "left", clickCount: 1 });
+    await this.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...point, button: "left", clickCount: 1 });
+  }
+
+  async escape(): Promise<void> {
+    for (const type of ["keyDown", "keyUp"]) {
+      await this.send("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
+    }
+  }
+
+  async settlePhone(): Promise<void> {
+    await this.eval(`(async () => {
+      const frame = () => new Promise(ok => requestAnimationFrame(ok));
+      await document.fonts.ready;
+      await frame();
+      const moving = document.getAnimations().filter(a => a.playState === "running" && a.timeline === document.timeline &&
+        Number.isFinite(a.effect?.getComputedTiming().endTime) && a.playbackRate !== 0 &&
+        a.effect?.target?.closest?.(".v3-asst-body,.v3-asst-topbar,.ap-modal-sheet,[role=dialog]"));
+      await Promise.allSettled(moving.map(a => a.finished));
+      await frame();
+    })()`);
+  }
   async setViewport(width: number, height: number, mobile = false): Promise<void> {
     await this.send("Emulation.setDeviceMetricsOverride", {
       width,
@@ -446,7 +491,7 @@ function buildSurfaceAuditScript(rootSelector: string): string {
       const r = el.getBoundingClientRect();
       if (r.width < 4 || r.height < 4) continue;
       // Skip items scrolled partially/fully beyond a vertical scroll container's fold
-      const scrollHost = el.closest(".tea-roster-col, .tea-side-thread-msgs, .tea-roster-list, .tea-chat-body");
+      const scrollHost = el.closest(".tea-roster-col, .tea-side-thread-msgs, .tea-roster-list, .tea-chat-body, .ap-page-scroll, .ap-messages");
       if (scrollHost && scrollHost !== el && root.contains(scrollHost)) {
         const sr = scrollHost.getBoundingClientRect();
         if (r.top < sr.top - 1 || r.bottom > sr.bottom + 1) continue;
@@ -513,7 +558,7 @@ describe("Wave 2 Module #1: Tea Circle v2 Real Headless Chrome Light+Dark & Wide
     assert.equal(teaHouseStore.get().sideThreadRoomId, null);
   });
 
-  test("Desktop Tea Circle (Light + Dark, Wide 1440x900 + Narrow 960x780): monochrome hairline, phone-companion & 2-col split, pulsing pure-white avatars, 0 clipping/occlusion/errors", async (t) => {
+  test("Desktop Tea Circle (Light + Dark, Wide 1440x900 + Narrow 960x780): monochrome hairline, partner phone & message home, pulsing pure-white avatars, 0 clipping/occlusion/errors", async (t) => {
     const chromeBin = findHeadlessChromeBinary();
     if (!chromeBin) {
       t.skip("No Chrome/Chromium binary found on runner");
@@ -623,106 +668,85 @@ describe("Wave 2 Module #1: Tea Circle v2 Real Headless Chrome Light+Dark & Wide
           `[${theme}] open #assistant-profile companion card`,
         );
 
-        await browser.waitUntil<boolean>(
-          `(() => {
-            const row = document.querySelector('[data-testid="dot-teahouse-row"]');
-            if (row instanceof HTMLElement && row.getClientRects().length > 0) { row.click(); return true; }
-            return false;
-          })()`,
-          `[${theme}] click dot-teahouse-row`,
+        const session = browser;
+        const byId = (id: string) => `[data-testid="${id}"]`;
+        const click = (id: string) => session.clickVisible(byId(id), `[${theme}] click ${id}`);
+        const visible = (id: string) => session.waitUntil<boolean>(
+          `Boolean(document.querySelector(${JSON.stringify(byId(id))})?.checkVisibility({checkOpacity:true,checkVisibilityCSS:true}))`,
+          `[${theme}] ${id} visible`,
         );
-
-        await browser.waitUntil<boolean>(
-          `(() => {
-            const card = document.getElementById("assistant-profile");
-            if (!card || card.getAttribute("data-motion") !== "open") return false;
-            const hasRow = Boolean(card.querySelector('[data-testid="tea-side-panel"] [data-testid="tea-side-dm-row"]'));
-            if (!hasRow) return false;
-            const r = card.getBoundingClientRect();
-            return r.width >= 360 && r.right <= window.innerWidth - 10;
-          })()`,
-          `[${theme}] Tea Circle phone-companion panel settled and populated`,
+        const gone = (id: string) => session.waitUntil<boolean>(
+          `!document.querySelector(${JSON.stringify(byId(id))})`, `[${theme}] ${id} closed`,
         );
+        const audit = async (id: string, minimum: number) => {
+          await visible(id);
+          await session.settlePhone();
+          const result = await session.eval<SurfaceAuditResult>(buildSurfaceAuditScript(byId(id)));
+          assert.ok(result.checkedControls >= minimum, `[${theme}] ${id} expected at least ${minimum} visible controls`);
+          for (const group of ["clipped", "occluded", "pinkViolations", "forbiddenTextHits"] as const) {
+            assert.deepEqual(result[group], [], `[${theme}] ${id} ${group}: ${JSON.stringify(result[group])}`);
+          }
+        };
 
-        // Assert phone-companion width (~396px), zero clipping, zero occlusion, zero pink, zero awkward copy
-        const companionWidth = await browser.eval<number>(
-          `Math.round(document.getElementById("assistant-profile").getBoundingClientRect().width)`,
-        );
-        assert.ok(
-          companionWidth >= 360 && companionWidth <= 424,
-          `[${theme}] Expected phone-companion side width 360..424px, got ${companionWidth}px`,
-        );
-
-        const sideAudit = await browser.eval<SurfaceAuditResult>(buildSurfaceAuditScript("#assistant-profile"));
-        assert.ok(sideAudit.checkedControls >= 6, `[${theme}] expected >= 6 visible controls in side panel`);
-        assert.deepEqual(sideAudit.clipped, [], `[${theme}] side panel clipped: ${JSON.stringify(sideAudit.clipped)}`);
-        assert.deepEqual(sideAudit.occluded, [], `[${theme}] side panel occluded: ${JSON.stringify(sideAudit.occluded)}`);
-        assert.deepEqual(sideAudit.pinkViolations, [], `[${theme}] side panel pink violations: ${JSON.stringify(sideAudit.pinkViolations)}`);
-        assert.deepEqual(sideAudit.forbiddenTextHits, [], `[${theme}] side panel awkward copy: ${JSON.stringify(sideAudit.forbiddenTextHits)}`);
-
-        const topbarAudit = await browser.eval<SurfaceAuditResult>(buildSurfaceAuditScript(".v3-asst-topbar"));
+        await click("dot-teahouse-row");
+        await visible("phone-contact-row");
+        await audit("assistant-phone-partners", 6);
+        await gone("tea-side-panel");
+        // The new phone reserves only its solver-defined dock, not an extra 396px right card.
+        const dock = await session.eval<{ width: number; body: number; right: number; left: number; vw: number }>(`(() => {
+          const rect = document.querySelector('[data-testid="assistant-phone-dock"]').getBoundingClientRect();
+          return { width: Math.round(rect.width), body: document.querySelector(".v3-asst-body").clientWidth,
+            left: rect.left, right: rect.right, vw: innerWidth };
+        })()`);
+        assert.equal(dock.width, computeAssistantPhoneLayout(dock.body, 0, true).phoneWidth);
+        assert.ok(dock.left >= 0 && dock.right <= dock.vw, `[${theme}] phone must fit the viewport`);
+        const topbarAudit = await session.eval<SurfaceAuditResult>(buildSurfaceAuditScript(".v3-asst-topbar"));
         assert.deepEqual(topbarAudit.clipped, [], `[${theme}] topbar clipped`);
         assert.deepEqual(topbarAudit.occluded, [], `[${theme}] topbar occluded: ${JSON.stringify(topbarAudit.occluded)}`);
 
-        // 3. Switch segmented tabs (好友 -> 名片 -> 消息) and verify clean state transitions
-        await browser.eval(`document.querySelector('[data-testid="tea-comp-tab-contacts"]').click()`);
-        await browser.waitUntil<boolean>(
-          `Boolean(document.querySelector('[data-testid="tea-side-contacts-view"] [data-testid="tea-contact-row"]'))`,
-          `[${theme}] contacts tab renders friends`,
-        );
-        await browser.eval(`document.querySelector('[data-testid="tea-comp-tab-card"]').click()`);
-        await browser.waitUntil<boolean>(
-          `document.querySelector('[data-testid="tea-comp-tab-card"]')?.getAttribute("aria-selected") === "true"`,
-          `[${theme}] card tab selected`,
-        );
-        await browser.eval(`document.querySelector('[data-testid="tea-comp-tab-chats"]').click()`);
-
-        // 4. Click 展开双栏 -> verify 2-column split (~640px) with BOTH roster + thread visible, 0 occlusion, then 收为单栏
-        await browser.eval(`document.querySelector('[data-testid="tea-side-toggle-wide-btn"]').click()`);
-        await browser.waitUntil<boolean>(
-          `Boolean(document.querySelector('#assistant-profile.is-tea-wide') && document.querySelector('[data-testid="tea-side-thread"]'))`,
-          `[${theme}] 2-column expanded split visible`,
-        );
-        // Wait for width transition to settle
-        await new Promise((r) => setTimeout(r, 280));
-        const wideWidth = await browser.eval<number>(
-          `Math.round(document.getElementById("assistant-profile").getBoundingClientRect().width)`,
-        );
-        assert.ok(wideWidth >= 560, `[${theme}] Expected expanded 2-column width >= 560px, got ${wideWidth}px`);
-        // P1-2 regression: active row in 2-col expanded view must have 0 ghost unread badge
-        const activeRowUnread = await browser.eval<string | null>(
-          `document.querySelector('#assistant-profile.is-tea-wide .tea-row.is-active .tea-unread')?.textContent?.trim() ?? null`,
-        );
-        assert.equal(activeRowUnread, null, `[${theme}] Active row after 2-col expand must have zero ghost unread badge`);
-        const wideAudit = await browser.eval<SurfaceAuditResult>(buildSurfaceAuditScript("#assistant-profile"));
-        assert.deepEqual(wideAudit.clipped, [], `[${theme}] 2-col clipped: ${JSON.stringify(wideAudit.clipped)}`);
-        assert.deepEqual(wideAudit.occluded, [], `[${theme}] 2-col occluded: ${JSON.stringify(wideAudit.occluded)}`);
-        assert.deepEqual(wideAudit.pinkViolations, [], `[${theme}] 2-col pink violations: ${JSON.stringify(wideAudit.pinkViolations)}`);
-
-        // Verify pure-white avatar flash pulse & zero idle animation when blurred
-        await browser.eval(`document.querySelector('[data-testid="tea-self-avatar-pulse-btn"]').click()`);
-        await browser.waitUntil<boolean>(
-          `document.querySelector('[data-testid="tea-self-avatar-pulse-btn"]')?.classList.contains("is-flash")`,
-          `[${theme}] avatar click triggers flash pulse`,
-        );
-        const blurFrozenAnim = await browser.eval<string>(`(() => {
-          document.documentElement.setAttribute("data-app-focused", "false");
-          const btn = document.querySelector('[data-testid="tea-self-avatar-pulse-btn"]');
-          const anim = btn ? getComputedStyle(btn).animationName : "";
-          document.documentElement.setAttribute("data-app-focused", "true");
-          return anim;
+        // 3. Roster, editable personal profile, key controls and a real friend's room are all reachable and reversible.
+        const frame = await session.eval<{ borderW: string; bgClip: string } | null>(`(() => {
+          const el = document.querySelector('[data-testid="assistant-phone-partners"] .ap-picked img');
+          if (!el) return null;
+          const cs = getComputedStyle(el);
+          return { borderW: cs.borderTopWidth, bgClip: cs.backgroundClip };
         })()`);
-        assert.equal(blurFrozenAnim, "none", `[${theme}] Unfocused window must freeze avatar animation to 0 idle wakeups`);
+        if (frame) {
+          assert.equal(frame.borderW, "1px", `[${theme}] pinned avatar needs its hairline border`);
+          assert.equal(frame.bgClip, "padding-box", `[${theme}] pinned avatar background must stay inside its hairline`);
+        }
+        await click("phone-self-card");
+        await audit("tea-account-editor", 2);
+        await visible("tea-profile-name-input");
+        await visible("tea-profile-status-input");
+        await click("phone-partner-back");
+        await visible("assistant-phone-partners");
+        await session.clickVisible('[data-testid="assistant-phone-partners"] [aria-label="设备与同步"]', `[${theme}] open sync settings`);
+        await visible("tea-e2ee-modal");
+        await visible("tea-vault-sync-section");
+        await visible("tea-vault-key-input");
+        await session.escape();
+        await gone("tea-e2ee-modal");
 
-        // Collapse back to single column (bidirectional reversibility)
-        await browser.eval(`document.querySelector('[data-testid="tea-side-toggle-wide-btn"]').click()`);
-        await browser.waitUntil<boolean>(
-          `!document.querySelector('#assistant-profile.is-tea-wide')`,
-          `[${theme}] collapse back to single column`,
+        await click("phone-contact-row");
+        await audit("phone-peer-profile", 3);
+        await click("phone-peer-message");
+        await audit("phone-partner-room", 3);
+        await click("phone-partner-back");
+        await visible("assistant-phone-partners");
+        await session.clickVisible('[data-testid="assistant-phone-partners"] .ap-button-pair button:last-child', `[${theme}] group roster`);
+        await click("phone-group-row");
+        await audit("phone-partner-room", 4);
+        await session.clickVisible('[data-testid="phone-partner-room"] [aria-label="群成员"]', `[${theme}] group members`);
+        await session.waitUntil<boolean>(
+          `document.querySelector('[data-testid="phone-partner-room"]')?.innerText.includes("邀请入群")`, `[${theme}] group actions visible`,
         );
+        await click("phone-partner-back");
+        await visible("assistant-phone-partners");
 
-        // 5. Open Invite Modal -> verify real pure-white animated avatar loaded + click flash + zero pink + zero awkward copy
-        await browser.eval(`document.querySelector('[data-testid="tea-side-quick-invite-btn"]').click()`);
+        // 4. Real, one-time invitation, no fake rows. Reuse the live profile/avatar controls in the modal.
+        await click("phone-add-partner");
+        await click("phone-new-invite");
         await browser.waitUntil<boolean>(
           `(() => {
             const img = document.querySelector('[data-testid="tea-invite-avatar-pulse-btn"] img');
@@ -757,8 +781,41 @@ describe("Wave 2 Module #1: Tea Circle v2 Real Headless Chrome Light+Dark & Wide
           `[${theme}] tea-preview-invite-btn must be monochrome, got bg=${openCardBtnChroma.bg} fg=${openCardBtnChroma.fg}`,
         );
 
-        // Trigger Friend Confirm Card -> verify dual-avatar monochrome bridge -> accept friend
-        await browser.eval(`document.querySelector('[data-testid="tea-demo-incoming-invite-btn"]').click()`);
+        await click("tea-invite-avatar-pulse-btn");
+        await session.waitUntil<boolean>(
+          `document.querySelector('[data-testid="tea-invite-avatar-pulse-btn"]')?.classList.contains("is-flash")`,
+          `[${theme}] avatar click triggers flash pulse`,
+        );
+        const blurFrozenAnim = await session.eval<string>(`(() => {
+          const root = document.documentElement;
+          const previous = root.getAttribute("data-app-focused");
+          root.setAttribute("data-app-focused", "false");
+          const btn = document.querySelector('[data-testid="tea-invite-avatar-pulse-btn"]');
+          const anim = getComputedStyle(btn).animationName;
+          if (previous === null) root.removeAttribute("data-app-focused"); else root.setAttribute("data-app-focused", previous);
+          return anim;
+        })()`);
+        assert.equal(blurFrozenAnim, "none", `[${theme}] unfocused window must freeze avatar animation`);
+        await visible("tea-invite-countdown");
+        await session.eval(`(() => {
+          const link = document.querySelector('[data-testid="tea-invite-url-text"]')?.textContent;
+          if (!link?.includes("#k=")) throw Error("missing private invite fragment");
+          window.__previousDemoInvite = link;
+        })()`);
+        await click("tea-rotate-invite-btn");
+        await session.waitUntil<boolean>(
+          `(() => {
+            const current = document.querySelector('[data-testid="tea-invite-url-text"]')?.textContent;
+            if (!current?.includes("#k=") || current === window.__previousDemoInvite) return false;
+            delete window.__previousDemoInvite;
+            return true;
+          })()`, `[${theme}] rotate one-time invitation`,
+        );
+
+        // 5. Test the phone's own incoming invitation path after closing the outgoing modal.
+        await session.escape();
+        await gone("tea-invite-modal");
+        await click("phone-demo-invite");
         await browser.waitUntil<boolean>(
           `Boolean(document.querySelector('[data-testid="tea-confirm-invite-modal"]'))`,
           `[${theme}] Confirm add friend modal visible`,
@@ -767,103 +824,56 @@ describe("Wave 2 Module #1: Tea Circle v2 Real Headless Chrome Light+Dark & Wide
         assert.deepEqual(confirmAudit.pinkViolations, [], `[${theme}] confirm card pink: ${JSON.stringify(confirmAudit.pinkViolations)}`);
         assert.deepEqual(confirmAudit.forbiddenTextHits, [], `[${theme}] confirm card awkward copy: ${JSON.stringify(confirmAudit.forbiddenTextHits)}`);
         assert.deepEqual(confirmAudit.occluded, [], `[${theme}] confirm card occluded`);
-        await browser.eval(`document.querySelector('[data-testid="tea-accept-invite-btn"]').click()`);
+        await click("tea-accept-invite-btn");
         await browser.waitUntil<boolean>(
           `!document.querySelector('[data-testid="tea-confirm-invite-modal"]')`,
           `[${theme}] Confirm modal closed after accepting friend`,
         );
 
-        // 6. Open a side thread, then expand from side card -> full stage via tea-side-expand-full-btn and wait 400ms (>210ms side unmount race!)
-        await browser.waitUntil<boolean>(
-          `(() => {
-            const btn = document.querySelector('[data-testid="tea-side-expand-full-btn"]');
-            if (btn instanceof HTMLElement && btn.getClientRects().length > 0) return true;
-            const dmRow = document.querySelector('[data-testid="tea-side-dm-row"]');
-            if (dmRow instanceof HTMLElement) dmRow.click();
-            return false;
-          })()`,
-          `[${theme}] side thread open with tea-side-expand-full-btn visible`,
+        // 6. Acceptance must navigate to the actual room. Check quota suppression after motion unmounts settle.
+        await audit("phone-partner-room", 3);
+        await session.waitUntil<boolean>(
+          `!document.querySelector('[data-testid="tea-side-panel"],[data-testid="tea-full-stage"]')`,
+          `[${theme}] old panel does not cover the phone`,
         );
-        await browser.eval(`document.querySelector('[data-testid="tea-side-expand-full-btn"]').click()`);
-        await browser.waitUntil<boolean>(
-          `Boolean(document.querySelector('[data-testid="tea-full-stage"]'))`,
-          `[${theme}] Full-stage Tea Circle visible after clicking side expand button`,
-        );
-        // P0-4 regression: wait well past 210ms useMotionPresence side-card unmount -> QuotaAlertDock MUST stay hidden!
-        await new Promise((r) => setTimeout(r, 400));
-        const quotaVisibleAfterTransition = await browser.eval<boolean>(
+        const quotaVisibleAfterTransition = await session.eval<boolean>(
           `Boolean(document.querySelector('[data-testid="quota-alert-card"]'))`,
         );
-        assert.equal(
-          quotaVisibleAfterTransition,
-          false,
-          `[${theme}] QuotaAlertDock must remain hidden 400ms after side->full transition (zero boolean overwrite race)`,
-        );
-        // P2-2 regression: dark full-stage pinned pure-white avatars keep crisp 1px hairline + padding-box clip
-        const pinnedAvatarStyle = await browser.eval<{ borderW: string; bgClip: string } | null>(`(() => {
-          const el = document.querySelector('[data-testid="tea-full-stage"] .tea-pinned-shell');
-          if (!el) return null;
-          const cs = getComputedStyle(el);
-          return { borderW: cs.borderTopWidth, bgClip: cs.backgroundClip };
-        })()`);
-        if (pinnedAvatarStyle) {
-          assert.equal(pinnedAvatarStyle.borderW, "1px", `[${theme}] pinned avatar must have 1px hairline border`);
-          assert.equal(pinnedAvatarStyle.bgClip, "padding-box", `[${theme}] pinned avatar must use padding-box clip`);
-        }
-        const fullAudit = await browser.eval<SurfaceAuditResult>(buildSurfaceAuditScript('[data-testid="tea-full-stage"]'));
-        assert.deepEqual(fullAudit.clipped, [], `[${theme}] full-stage clipped: ${JSON.stringify(fullAudit.clipped)}`);
-        assert.deepEqual(fullAudit.occluded, [], `[${theme}] full-stage occluded: ${JSON.stringify(fullAudit.occluded)}`);
-        assert.deepEqual(fullAudit.pinkViolations, [], `[${theme}] full-stage pink: ${JSON.stringify(fullAudit.pinkViolations)}`);
-        assert.deepEqual(fullAudit.forbiddenTextHits, [], `[${theme}] full-stage awkward copy: ${JSON.stringify(fullAudit.forbiddenTextHits)}`);
+        assert.equal(quotaVisibleAfterTransition, false, `[${theme}] quota alert must stay hidden in the active partner surface`);
 
-        // Send a message in full-stage Tea Circle
+        // Use real Chromium input, not a React setter or a mock thread.
         const probeMsg = `真浏览器端到端消息-${theme}`;
-        await browser.eval(`(() => {
-          const inp = document.querySelector('[data-testid="tea-full-input"]');
-          const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-          setter.call(inp, ${JSON.stringify(probeMsg)});
-          inp.dispatchEvent(new Event("input", { bubbles: true }));
-        })()`);
-        await browser.waitUntil<boolean>(
-          `(() => {
-            const btn = document.querySelector('[data-testid="tea-full-send-btn"]');
-            if (btn instanceof HTMLButtonElement && !btn.disabled) { btn.click(); return true; }
-            return false;
-          })()`,
-          `[${theme}] submit full-stage Tea Circle message`,
+        await click("phone-partner-input");
+        await session.send("Input.insertText", { text: probeMsg });
+        await click("phone-partner-send");
+        const sentBubble = `[...document.querySelectorAll('[data-testid="phone-partner-room"] .ap-bubble')].some(b=>b.textContent === ${JSON.stringify(probeMsg)})`;
+        await session.waitUntil<boolean>(sentBubble, `[${theme}] sent and verified bubble`);
+        await click("phone-partner-back");
+        await gone("phone-partner-room");
+        await click("assistant-phone-tab-messages");
+        await visible("phone-partner-row");
+        const messageRow = `[data-testid="phone-partner-row"]`;
+        await session.waitUntil<boolean>(
+          `document.querySelector('${messageRow}')?.innerText.includes(${JSON.stringify(probeMsg)})`,
+          `[${theme}] the most recent partner room is on the real message home`,
         );
-        await browser.waitUntil<boolean>(
-          `(document.querySelector('[data-testid="tea-message-list"]')?.innerText || "").includes(${JSON.stringify(probeMsg)})`,
-          `[${theme}] sent message visible in Tea Circle timeline`,
-        );
+        assert.equal(await session.eval(`Boolean(document.querySelector('${messageRow} .ap-unread-pill'))`), false,
+          `[${theme}] active row must have no ghost unread badge`);
+        await click("phone-partner-row");
+        await session.waitUntil<boolean>(sentBubble, `[${theme}] the same sent message survived reopening from home`);
+        await click("phone-partner-back");
+        await visible("phone-partner-row");
 
-        // Shrink back to side card (bidirectional reversibility)
-        await browser.eval(`document.querySelector('[data-testid="tea-shrink-to-sidecard-btn"]').click()`);
-        await browser.waitUntil<boolean>(
-          `!document.querySelector('[data-testid="tea-full-stage"]') && Boolean(document.getElementById("assistant-profile"))`,
-          `[${theme}] shrink back to side card cleanly`,
-        );
-
-        // 7. Narrow viewport (960x780) zero-clipping & zero-occlusion gate (re-open profile if resize closed it)
-        await browser.setViewport(960, 780);
-        await new Promise((r) => setTimeout(r, 260));
-        await browser.waitUntil<boolean>(
-          `(() => {
-            const card = document.getElementById("assistant-profile");
-            if (card && card.getAttribute("data-motion") === "open" && card.getClientRects().length > 0) return true;
-            const toggle = document.querySelector('[data-testid="assistant-profile-toggle"]');
-            if (toggle instanceof HTMLElement && toggle.getAttribute("aria-expanded") !== "true") toggle.click();
-            return false;
-          })()`,
-          `[${theme}][960x780] narrow exclusive Tea Circle panel open`,
-        );
-        await new Promise((r) => setTimeout(r, 260));
-        const narrowAudit = await browser.eval<SurfaceAuditResult>(buildSurfaceAuditScript("#assistant-profile"));
-        assert.ok(narrowAudit.checkedControls >= 4, `[${theme}][960x780] expected >= 4 visible controls`);
-        assert.deepEqual(narrowAudit.clipped, [], `[${theme}][960x780] narrow side panel clipped: ${JSON.stringify(narrowAudit.clipped)}`);
-        assert.deepEqual(narrowAudit.occluded, [], `[${theme}][960x780] narrow side panel occluded: ${JSON.stringify(narrowAudit.occluded)}`);
-        assert.deepEqual(narrowAudit.pinkViolations, [], `[${theme}][960x780] narrow side panel pink: ${JSON.stringify(narrowAudit.pinkViolations)}`);
-        assert.deepEqual(narrowAudit.forbiddenTextHits, [], `[${theme}][960x780] narrow side panel awkward copy: ${JSON.stringify(narrowAudit.forbiddenTextHits)}`);
+        // 7. The same real roster and room must be reachable inside a narrow phone.
+        await session.setViewport(960, 780);
+        await session.settlePhone();
+        await click("assistant-phone-tab-partners");
+        await audit("assistant-phone-partners", 6);
+        await click("phone-contact-row");
+        await click("phone-peer-message");
+        await audit("phone-partner-room", 3);
+        await click("phone-partner-back");
+        await audit("assistant-phone-partners", 6);
       }
 
       assert.deepEqual(browser.pageErrors, [], `Zero uncaught page errors allowed: ${JSON.stringify(browser.pageErrors)}`);

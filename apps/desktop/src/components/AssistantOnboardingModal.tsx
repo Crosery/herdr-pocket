@@ -1,3 +1,4 @@
+import { CompanionTourOffer } from "./CompanionTourOffer";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
@@ -292,16 +293,16 @@ export function AssistantOnboardingModal({
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [finishing, setFinishing] = useState(false);
   const prevOpenRef = useRef(false);
+  const [offerPhone, setOfferPhone] = useState(false);
 
   // Reset draft cleanly whenever modal opens.
   useEffect(() => {
     const justOpened = open && !prevOpenRef.current;
     prevOpenRef.current = open;
     if (!justOpened) return;
+    setOfferPhone(false);
 
-    if (!cfgLoaded) {
-      void loadAssistantConfig();
-    }
+    if (!cfgLoaded) void loadAssistantConfig();
     setStep("engine");
     setMaxVisitedIdx(0);
     setSkipping(false);
@@ -626,12 +627,10 @@ export function AssistantOnboardingModal({
       }
       setAssistantAvatarId(effectiveAvatarId, { fromRemote: true });
       setAssistantCustomName(resolvedName, { fromRemote: true });
-      if (onEnterAssistant) {
-        onEnterAssistant();
-      } else {
-        setWorkbenchMode("assistant");
-      }
-      toast(legacyToast ? LEGACY_RELAY_ONBOARDING_LOCAL_TOAST : `${resolvedName} 已就绪`);
+      if (onEnterAssistant) onEnterAssistant();
+      else setWorkbenchMode("assistant");
+      if (legacyToast) toast(LEGACY_RELAY_ONBOARDING_LOCAL_TOAST);
+      setOfferPhone(true);
       closeAssistantOnboardingModal();
       onClose();
     };
@@ -744,6 +743,7 @@ export function AssistantOnboardingModal({
     }
   };
 
+  if (!open && offerPhone) return <CompanionTourOffer dismiss={() => setOfferPhone(false)} />;
   const currentIdx = Math.max(0, MINIMAL_ONBOARDING_STEPS.indexOf(step));
   const step1Title =
     activeChoice?.ready

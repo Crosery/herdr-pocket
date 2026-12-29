@@ -25,9 +25,13 @@ import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  buildMinimalSettledSummary,
+  classifyMinimalTraceAction,
   extractAskQuestionAnswers,
   extractTodoListFromEvents,
+  hasInlineLiveTraceTail,
   isAskQuestionResultOutput,
+  mobileTraceActionIconName,
   isQuestionToolName,
   parseAskQuestionInput,
   summarizeAskQuestionAnswer,
@@ -399,9 +403,26 @@ function makeThinkingMdStyles(p: Palette, scale: number) {
   };
 }
 
-/** Small tappable chip that expands into a monospace, height-capped, scrollable block. */
+/** Translucent porcelain / smoked-obsidian task chip tokens with semantic status dot (no heavy fills). */
+function tacticalChipLook(p: Palette, tone: "sky" | "jade" | "amber" | "vermilion" | "neutral") {
+  const dot =
+    tone === "amber" ? (p.dark ? "#F59E0B" : "#D97706")
+    : tone === "sky" ? (p.dark ? "#38BDF8" : "#0284C7")
+    : tone === "jade" ? (p.dark ? "#10B981" : "#059669")
+    : tone === "vermilion" ? (p.dark ? "#F87171" : "#DC2626")
+    : (p.dark ? "#9CA3AF" : "#525C6B");
+  return {
+    bg: p.dark ? "rgba(26, 30, 40, 0.90)" : "rgba(247, 248, 250, 0.94)",
+    pressedBg: p.dark ? "#252B39" : "#EBEEF4",
+    border: p.dark ? "#2A3040" : "#DCE1EA",
+    dot,
+  };
+}
+
+/** Small tappable translucent porcelain chip that expands into a monospace, height-capped, scrollable block. */
 const FoldChip = memo(function FoldChip({ resetKey, label, icon, body, align = "center", a11y }: { resetKey?: string; label: string; icon: "information-outline" | "paperclip" | "image-outline"; body: string; align?: "center" | "flex-end"; a11y: string }) {
   const p = usePalette();
+  const chip = tacticalChipLook(p, icon === "information-outline" ? "sky" : "neutral");
   const [open, setOpen] = useState(false);
   useEffect(() => { setOpen(false); }, [resetKey]);
   return (
@@ -412,32 +433,17 @@ const FoldChip = memo(function FoldChip({ resetKey, label, icon, body, align = "
         accessibilityLabel={`${a11y}，${open ? "点按收起" : "点按展开"}`}
         onPress={() => setOpen((v) => !v)}
         hitSlop={6}
-        style={({ pressed }) => ({
-          alignSelf: open ? (align === "center" ? "center" : "flex-end") : undefined,
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 4,
-          maxWidth: "100%",
-          minHeight: 30,
-          paddingHorizontal: space.md,
-          borderRadius: radius.pill,
-          backgroundColor: pressed ? p.surface3 : p.surface2,
-          borderWidth: 1,
-          borderColor: p.divider,
-        })}
+        style={({ pressed }) => ({ alignSelf: open ? (align === "center" ? "center" : "flex-end") : undefined, flexDirection: "row", alignItems: "center", gap: 5, maxWidth: "100%", minHeight: 28, paddingHorizontal: 9, borderRadius: 8, backgroundColor: pressed ? chip.pressedBg : chip.bg, borderWidth: 1, borderColor: chip.border, transform: [{ scale: pressed ? 0.97 : 1 }] })}
       >
-        <MaterialCommunityIcons name={icon} size={13} color={p.faint} />
-        <Text numberOfLines={1} style={{ flexShrink: 1, color: p.faint, fontSize: 12, fontFamily: fonts.bodySemi }}>
-          {label}
-        </Text>
-        <MaterialCommunityIcons name={open ? "chevron-up" : "chevron-down"} size={14} color={p.faint} />
+        <View style={{ width: 5.5, height: 5.5, borderRadius: 3, backgroundColor: chip.dot }} />
+        <MaterialCommunityIcons name={icon} size={12.5} color={p.muted} />
+        <Text numberOfLines={1} style={{ flexShrink: 1, color: p.ink, fontSize: 12, fontFamily: fonts.bodySemi }}>{label}</Text>
+        <MaterialCommunityIcons name={open ? "chevron-up" : "chevron-down"} size={13} color={p.faint} />
       </Pressable>
       {open ? (
-        <View style={{ backgroundColor: p.surface2, borderRadius: radius.sm, borderWidth: 1, borderColor: p.divider, maxHeight: 280, overflow: "hidden" }}>
+        <View style={{ backgroundColor: chip.bg, borderRadius: 8, borderWidth: 1, borderColor: chip.border, maxHeight: 280, overflow: "hidden" }}>
           <ScrollView nestedScrollEnabled contentContainerStyle={{ padding: space.md }}>
-            <Text selectable style={{ fontFamily: fonts.mono, fontSize: 11.5, lineHeight: 17, color: p.muted }}>
-              {body}
-            </Text>
+            <Text selectable style={{ fontFamily: fonts.mono, fontSize: 11.5, lineHeight: 17, color: p.muted }}>{body}</Text>
           </ScrollView>
         </View>
       ) : null}
@@ -643,7 +649,7 @@ const MobileInlineImageThumb = memo(function MobileInlineImageThumb({
   );
 });
 
-/** Compact 1-line collapsible TodoWrite progress bar (default collapsed so chat stays scannable; expands smoothly on tap). */
+/** Compact 1-line collapsible TodoWrite tactical porcelain task chip (default collapsed; expands smoothly on tap). */
 const MobileTodoChecklistCard = memo(function MobileTodoChecklistCard({ items, resetKey }: { items: MobileParsedTodoEntry[]; resetKey?: string }) {
   const p = usePalette();
   const [expanded, setExpanded] = useState(false);
@@ -651,139 +657,47 @@ const MobileTodoChecklistCard = memo(function MobileTodoChecklistCard({ items, r
   if (!items.length) return null;
   const doneCount = items.filter((i) => i.done).length;
   const allDone = doneCount === items.length;
+  const chip = tacticalChipLook(p, allDone ? "jade" : "sky");
   const progressPct = Math.round((doneCount / items.length) * 100);
   const activeEntry = items.find((i) => i.active) ?? items.find((i) => !i.done) ?? null;
   const summaryText = allDone ? "全部已完成" : (activeEntry?.text ?? "");
   const visibleItems = items.slice(0, 12);
   return (
-    <View
-      style={{
-        alignSelf: "stretch",
-        marginTop: 3,
-        marginBottom: 4,
-        borderRadius: 10,
-        borderWidth: 1,
-        borderColor: expanded ? p.divider : "transparent",
-        backgroundColor: expanded ? p.surface2 : "transparent",
-        overflow: "hidden",
-      }}
-    >
+    <View style={{ alignSelf: "stretch", marginTop: 4, marginBottom: 4, borderRadius: 8, borderWidth: 1, borderColor: chip.border, backgroundColor: chip.bg, overflow: "hidden" }}>
       <Pressable
         accessibilityRole="button"
         accessibilityState={{ expanded }}
         accessibilityLabel={`任务清单，已完成 ${doneCount}/${items.length}，${expanded ? "点按收起" : "点按展开"}`}
         onPress={() => setExpanded((v) => !v)}
-        style={({ pressed }) => ({
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 7,
-          paddingHorizontal: expanded ? 10 : 4,
-          paddingVertical: expanded ? 8 : 5,
-          borderRadius: 10,
-          backgroundColor: pressed ? p.surface2 : expanded ? p.surface2 : "transparent",
-        })}
+        style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 28, paddingHorizontal: 9, paddingVertical: 5, backgroundColor: pressed ? chip.pressedBg : "transparent", transform: [{ scale: pressed ? 0.97 : 1 }] })}
       >
-        <View
-          style={{
-            width: 22,
-            height: 22,
-            borderRadius: 7,
-            backgroundColor: allDone ? p.mintContainer : p.surface2,
-            alignItems: "center",
-            justifyContent: "center",
-            flexShrink: 0,
-          }}
-        >
-          <MaterialCommunityIcons
-            name={allDone ? "check" : "format-list-checks"}
-            size={13}
-            color={allDone ? p.mint : p.accentText}
-          />
-        </View>
-        <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.ink, flexShrink: 0 }}>
-          任务 {doneCount}/{items.length}
-        </Text>
+        <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: chip.dot, flexShrink: 0 }} />
+        <MaterialCommunityIcons name={allDone ? "check" : "format-list-checks"} size={13} color={p.muted} />
+        <Text style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: p.ink, flexShrink: 0 }}>任务 {doneCount}/{items.length}</Text>
         {summaryText ? (
-          <Text
-            numberOfLines={1}
-            style={{
-              flex: 1,
-              minWidth: 0,
-              fontFamily: fonts.body,
-              fontSize: 12,
-              color: allDone ? p.mint : p.muted,
-            }}
-          >
-            {summaryText}
-          </Text>
-        ) : (
-          <View style={{ flex: 1 }} />
-        )}
-        <MaterialCommunityIcons
-          name={expanded ? "chevron-down" : "chevron-right"}
-          size={14}
-          color={p.faint}
-        />
+          <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodySemi, fontSize: 12, color: allDone ? chip.dot : p.muted }}>{summaryText}</Text>
+        ) : <View style={{ flex: 1 }} />}
+        <MaterialCommunityIcons name={expanded ? "chevron-down" : "chevron-right"} size={14} color={p.faint} />
       </Pressable>
 
       {expanded ? (
         <View style={{ paddingHorizontal: 8, paddingBottom: 7, paddingTop: 2, gap: 4 }}>
           <View style={{ height: 3, borderRadius: 999, backgroundColor: p.divider, overflow: "hidden", marginHorizontal: 4 }}>
-            <View
-              style={{
-                height: "100%",
-                width: `${progressPct}%`,
-                borderRadius: 999,
-                backgroundColor: allDone ? p.mint : p.accentText,
-                opacity: 0.72,
-              }}
-            />
+            <View style={{ height: "100%", width: `${progressPct}%`, borderRadius: 999, backgroundColor: chip.dot, opacity: 0.78 }} />
           </View>
           <View style={{ gap: 2 }}>
             {visibleItems.map((item, idx) => (
-              <View
-                key={`${idx}-${item.text.slice(0, 20)}`}
-                style={{
-                  flexDirection: "row",
-                  alignItems: "flex-start",
-                  gap: 8,
-                  paddingHorizontal: 8,
-                  paddingVertical: 5,
-                  borderRadius: 7,
-                  borderLeftWidth: item.active ? 2.5 : 0,
-                  borderLeftColor: item.active ? p.accentText : "transparent",
-                  backgroundColor: item.active ? p.surface : "transparent",
-                }}
-              >
-                <View
-                  style={{
-                    width: 14,
-                    height: 17,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    flexShrink: 0,
-                  }}
-                >
+              <View key={`${idx}-${item.text.slice(0, 20)}`} style={{ flexDirection: "row", alignItems: "flex-start", gap: 8, paddingHorizontal: 8, paddingVertical: 5, borderRadius: 8, borderLeftWidth: item.active ? 2.5 : 0, borderLeftColor: item.active ? chip.dot : "transparent", backgroundColor: item.active ? p.surface : "transparent" }}>
+                <View style={{ width: 14, height: 17, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
                   {item.done ? (
-                    <MaterialCommunityIcons name="check" size={13} color={p.mint} />
+                    <MaterialCommunityIcons name="check" size={13} color={chip.dot} />
                   ) : item.active ? (
-                    <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: p.accentText }} />
+                    <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: chip.dot }} />
                   ) : (
                     <View style={{ width: 5, height: 5, borderRadius: 2.5, backgroundColor: p.faint, opacity: 0.45 }} />
                   )}
                 </View>
-                <Text
-                  style={{
-                    flex: 1,
-                    minWidth: 0,
-                    fontSize: 12,
-                    lineHeight: 17,
-                    color: item.active ? p.ink : item.done ? p.faint : p.muted,
-                    fontFamily: item.active ? fonts.bodySemi : fonts.body,
-                  }}
-                >
-                  {item.text}
-                </Text>
+                <Text style={{ flex: 1, minWidth: 0, fontSize: 12, lineHeight: 17, color: item.active ? p.ink : item.done ? p.faint : p.muted, fontFamily: item.active ? fonts.bodySemi : fonts.body }}>{item.text}</Text>
               </View>
             ))}
           </View>
@@ -1890,63 +1804,30 @@ const ToolGroup = memo(function ToolGroup({
   const hiddenEntryCount = !showAllSteps && totalEntryCount > STEP_WINDOW ? totalEntryCount - STEP_WINDOW : 0;
   const visibleEntries = entries ? (hiddenEntryCount > 0 ? entries.slice(-STEP_WINDOW) : entries) : undefined;
   const visibleTools = hiddenEntryCount > 0 ? tools.slice(-STEP_WINDOW) : tools;
+  const lastToolKind = tools.length > 0 ? classifyMinimalTraceAction(tools[tools.length - 1]!.call.name) : "thinking";
+  const settledSummary = tools.length > 0
+    ? buildMinimalSettledSummary(tools.map((t) => classifyMinimalTraceAction(t.call.name)), { thoughtCount: thoughts?.length ?? 0, failedCount: failed })
+    : `思考与分析（${thoughts?.length ?? 0}）`;
   return (
     <View style={{ alignSelf: "stretch", paddingRight: 14 }}>
       <Pressable
         accessibilityRole="button"
         accessibilityState={{ expanded: open }}
-        accessibilityLabel={`${tools.length ? `用了 ${tools.length} 个工具` : `思考与记录（${entries?.length ?? thoughts?.length ?? 0}）`}${failed ? `，${failed} 个失败` : ""}${activeGroup ? "，还在运行" : ""}，${open ? "点按收起" : "点按展开"}`}
+        accessibilityLabel={`${tools.length ? settledSummary : `思考与记录（${entries?.length ?? thoughts?.length ?? 0}）`}${activeGroup ? "，还在运行" : ""}，${open ? "点按收起" : "点按展开"}`}
         onPress={() => {
           userToggledRef.current = true;
           setToggleState((prev) => toggleCollapsibleOpen(prev));
         }}
-        style={({ pressed }) => ({
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 7,
-          paddingHorizontal: 4,
-          paddingVertical: 3,
-          minHeight: 30,
-          borderRadius: 9,
-          backgroundColor: pressed ? p.surface2 : "transparent",
-        })}
+        style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 7, paddingHorizontal: 6, paddingVertical: 3, minHeight: 28, borderRadius: 8, backgroundColor: pressed ? p.surface2 : "transparent", transform: [{ scale: pressed ? 0.97 : 1 }] })}
       >
-        <View
-          style={{
-            width: 22,
-            height: 22,
-            borderRadius: 7,
-            backgroundColor: failed ? p.errorContainer : activeGroup ? p.accentContainer : p.lavenderContainer,
-            alignItems: "center",
-            justifyContent: "center",
-            flexShrink: 0,
-          }}
-        >
-          {activeGroup ? (
-            <PocketSpinner size={12} color={p.primary} />
-          ) : (
-            <MaterialCommunityIcons
-              name={failed ? "alert-circle-outline" : "wrench-outline"}
-              size={13}
-              color={failed ? p.error : p.dusk}
-            />
-          )}
+        <View style={{ width: 22, height: 22, borderRadius: 7, borderWidth: 1, borderColor: p.dark ? "#2A3040" : "#DCE1EA", backgroundColor: p.dark ? "rgba(26, 30, 40, 0.90)" : "rgba(247, 248, 250, 0.94)", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+          {activeGroup ? <PocketSpinner size={12} color={p.dark ? "#38BDF8" : "#0284C7"} /> : <MaterialCommunityIcons name={mobileTraceActionIconName(lastToolKind) as never} size={13} color={failed ? (p.dark ? "#F87171" : "#DC2626") : p.muted} />}
         </View>
-        <Text style={{ fontFamily: fonts.bodySemi, color: failed ? p.error : isThinkingLive ? p.accentText : p.ink, fontSize: 12.5, flexShrink: 0 }}>
-          {running.length
-            ? `执行中 · ${tools.length} 步`
-            : isThinkingLive
-              ? tools.length
-                ? `思考中… · ${tools.length} 步`
-                : "思考中…"
-              : tools.length
-                ? `${tools.length} 个步骤`
-                : `思考与分析（${thoughts?.length ?? 0}）`}
+        <Text numberOfLines={1} style={{ fontFamily: fonts.bodySemi, color: failed ? p.error : isThinkingLive ? p.accentText : p.ink, fontSize: 12.5, flex: !activeGroup ? 1 : undefined, flexShrink: activeGroup ? 0 : 1 }}>
+          {running.length ? `执行中 · ${tools.length} 步` : isThinkingLive ? (tools.length ? `思考中… · ${tools.length} 步` : "思考中…") : settledSummary}
         </Text>
-        <Text numberOfLines={1} style={{ flex: 1, fontSize: 12, color: p.faint }}>
-          {names}
-        </Text>
-        {failed ? <Text style={{ color: p.error, fontFamily: fonts.bodyBold, fontSize: 11.5 }}>{failed} 失败</Text> : null}
+        {activeGroup ? <Text numberOfLines={1} style={{ flex: 1, fontSize: 12, color: p.faint }}>{names}</Text> : null}
+        {failed && activeGroup ? <Text style={{ color: p.error, fontFamily: fonts.bodyBold, fontSize: 11.5 }}>{failed} 失败</Text> : null}
         <MaterialCommunityIcons name={open ? "chevron-down" : "chevron-right"} size={14} color={p.faint} />
       </Pressable>
       {!open && current && currentMeta ? (
@@ -2019,59 +1900,42 @@ const ToolGroup = memo(function ToolGroup({
 
 function SubLink({ s, onPress }: { s: SubSession; onPress: () => void }) {
   const p = usePalette();
-  const c = statusColors(s.status === "working" ? "working" : "idle", p);
+  const chip = tacticalChipLook(
+    p,
+    s.status === "working" ? "sky"
+      : s.status === "done" ? "jade"
+      : s.status === "failed" ? "vermilion"
+      : s.status === "waiting" || s.status === "approval" || s.status === "review" ? "amber"
+      : "neutral",
+  );
   return (
     <Pressable
+      testID={`mobile-sub-task-chip-${s.key}`}
       accessibilityRole="button"
       accessibilityLabel={`查看子 agent 对话，${SUB_STATUS[s.status]}`}
       onPress={onPress}
-      style={({ pressed }) => ({
-        flexDirection: "row",
-        alignItems: "center",
-        gap: space.sm,
-        minHeight: 44,
-        marginHorizontal: space.sm,
-        marginBottom: space.sm,
-        paddingHorizontal: space.md,
-        borderRadius: radius.sm,
-        backgroundColor: pressed ? p.surface3 : p.lavenderContainer,
-      })}
+      style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 7, minHeight: 28, marginHorizontal: space.sm, marginBottom: space.xs, paddingHorizontal: 10, paddingVertical: 5, borderRadius: 8, borderWidth: 1, borderColor: chip.border, backgroundColor: pressed ? chip.pressedBg : chip.bg, transform: [{ scale: pressed ? 0.97 : 1 }] })}
     >
-      <MaterialCommunityIcons name="robot-outline" size={16} color={p.ink} />
-      <Text style={{ flex: 1, color: p.ink, fontFamily: fonts.bodyBold, fontSize: 13.5 }}>查看子 agent 对话</Text>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 4, backgroundColor: c.bg, borderRadius: radius.pill, paddingHorizontal: 8, paddingVertical: 2 }}>
-        <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: c.fg }} />
-        <Text style={{ color: c.fg, fontFamily: fonts.bodyBold, fontSize: 11.5 }}>{SUB_STATUS[s.status]}</Text>
-      </View>
-      <MaterialCommunityIcons name="chevron-right" size={18} color={p.muted} />
+      <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: chip.dot }} />
+      <MaterialCommunityIcons name="robot-outline" size={14} color={p.muted} />
+      <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, color: p.ink, fontFamily: fonts.bodySemi, fontSize: 12.5 }}>查看子 agent 对话</Text>
+      <Text style={{ color: chip.dot, fontFamily: fonts.monoBold, fontSize: 11 }}>{SUB_STATUS[s.status]}</Text>
+      <MaterialCommunityIcons name="arrow-top-right" size={13} color={p.faint} />
     </Pressable>
   );
 }
 
 const ModelSwitchBanner = memo(function ModelSwitchBanner({ label, ts }: { label: string; ts: number }) {
   const p = usePalette();
+  const chip = tacticalChipLook(p, "sky");
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingVertical: 2 }}>
       <View style={{ flex: 1, height: 1, backgroundColor: p.divider }} />
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 5,
-          maxWidth: "82%",
-          backgroundColor: p.surface2,
-          borderWidth: 1,
-          borderColor: p.divider,
-          borderRadius: radius.pill,
-          paddingHorizontal: 10,
-          paddingVertical: 3,
-        }}
-      >
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 5, maxWidth: "82%", minHeight: 26, backgroundColor: chip.bg, borderWidth: 1, borderColor: chip.border, borderRadius: 8, paddingHorizontal: 9, paddingVertical: 3 }}>
+        <View style={{ width: 5.5, height: 5.5, borderRadius: 3, backgroundColor: chip.dot }} />
         <ModelBrandIcon model={label} size={13} color={p.muted} />
-        <Text numberOfLines={1} style={{ flexShrink: 1, color: p.ink, fontSize: 11.5, fontFamily: fonts.bodyBold }}>
-          {label}
-        </Text>
-        <Text style={{ color: p.faint, fontSize: 11, fontFamily: fonts.mono }}>{clock(ts)}</Text>
+        <Text numberOfLines={1} style={{ flexShrink: 1, color: p.ink, fontSize: 11.5, fontFamily: fonts.bodySemi }}>{label}</Text>
+        <Text style={{ color: p.faint, fontSize: 10.5, fontFamily: fonts.mono }}>{clock(ts)}</Text>
       </View>
       <View style={{ flex: 1, height: 1, backgroundColor: p.divider }} />
     </View>
@@ -2080,28 +1944,15 @@ const ModelSwitchBanner = memo(function ModelSwitchBanner({ label, ts }: { label
 
 const CompactNoticeDivider = memo(function CompactNoticeDivider({ summary, ts }: { summary: string; ts: number }) {
   const p = usePalette();
+  const chip = tacticalChipLook(p, "neutral");
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingVertical: 2 }}>
       <View style={{ flex: 1, height: 1, backgroundColor: p.divider }} />
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 5,
-          maxWidth: "82%",
-          backgroundColor: p.surface2,
-          borderWidth: 1,
-          borderColor: p.divider,
-          borderRadius: radius.pill,
-          paddingHorizontal: 10,
-          paddingVertical: 3,
-        }}
-      >
-        <MaterialCommunityIcons name="arrow-collapse-vertical" size={13} color={p.accentText} />
-        <Text numberOfLines={1} style={{ flexShrink: 1, color: p.muted, fontSize: 11.5, fontFamily: fonts.bodySemi }}>
-          {summary || "上下文已压缩"}
-        </Text>
-        {ts > 0 ? <Text style={{ color: p.faint, fontSize: 11, fontFamily: fonts.mono }}>{clock(ts)}</Text> : null}
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 5, maxWidth: "82%", minHeight: 26, backgroundColor: chip.bg, borderWidth: 1, borderColor: chip.border, borderRadius: 8, paddingHorizontal: 9, paddingVertical: 3 }}>
+        <View style={{ width: 5.5, height: 5.5, borderRadius: 3, backgroundColor: chip.dot }} />
+        <MaterialCommunityIcons name="arrow-collapse-vertical" size={12.5} color={p.muted} />
+        <Text numberOfLines={1} style={{ flexShrink: 1, color: p.ink, fontSize: 11.5, fontFamily: fonts.bodySemi }}>{summary || "上下文已压缩"}</Text>
+        {ts > 0 ? <Text style={{ color: p.faint, fontSize: 10.5, fontFamily: fonts.mono }}>{clock(ts)}</Text> : null}
       </View>
       <View style={{ flex: 1, height: 1, backgroundColor: p.divider }} />
     </View>
@@ -2110,28 +1961,15 @@ const CompactNoticeDivider = memo(function CompactNoticeDivider({ summary, ts }:
 
 const SessionClearedDivider = memo(function SessionClearedDivider({ label, ts }: { label: string; ts: number }) {
   const p = usePalette();
+  const chip = tacticalChipLook(p, "jade");
   return (
     <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, paddingVertical: 2 }}>
       <View style={{ flex: 1, height: 1, backgroundColor: p.divider }} />
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 5,
-          maxWidth: "82%",
-          backgroundColor: p.accentContainer,
-          borderWidth: 1,
-          borderColor: p.divider,
-          borderRadius: radius.pill,
-          paddingHorizontal: 10,
-          paddingVertical: 3,
-        }}
-      >
-        <MaterialCommunityIcons name="eraser" size={13} color={p.accentText} />
-        <Text numberOfLines={1} style={{ flexShrink: 1, color: p.accentText, fontSize: 11.5, fontFamily: fonts.bodyBold }}>
-          {label || "已开启新对话"}
-        </Text>
-        {ts > 0 ? <Text style={{ color: p.faint, fontSize: 11, fontFamily: fonts.mono }}>{clock(ts)}</Text> : null}
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 5, maxWidth: "82%", minHeight: 26, backgroundColor: chip.bg, borderWidth: 1, borderColor: chip.border, borderRadius: 8, paddingHorizontal: 9, paddingVertical: 3 }}>
+        <View style={{ width: 5.5, height: 5.5, borderRadius: 3, backgroundColor: chip.dot }} />
+        <MaterialCommunityIcons name="eraser" size={12.5} color={p.muted} />
+        <Text numberOfLines={1} style={{ flexShrink: 1, color: p.ink, fontSize: 11.5, fontFamily: fonts.bodySemi }}>{label || "已开启新对话"}</Text>
+        {ts > 0 ? <Text style={{ color: p.faint, fontSize: 10.5, fontFamily: fonts.mono }}>{clock(ts)}</Text> : null}
       </View>
       <View style={{ flex: 1, height: 1, backgroundColor: p.divider }} />
     </View>
@@ -3249,18 +3087,14 @@ function SessionChatView({
       .finally(() => setStopping(false));
   }, [agent.deviceId, agent.key, stopping]);
 
+  const hasInlineLiveTrace = hasInlineLiveTraceTail(streamRows[0] as never);
   const end = useMemo(
     (): EndRow => ({
-      type: "end",
-      id: END_ID,
-      working,
-      since: agent.statusSince,
-      awaiting: !working && !!sends.awaiting,
-      inset: bottomInset + MOBILE_CHAT_BOTTOM_CLEARANCE_PX,
-      onStop: !sub ? stopTurn : undefined,
-      stopping,
+      type: "end", id: END_ID, working: working && !hasInlineLiveTrace, since: agent.statusSince,
+      awaiting: !working && !!sends.awaiting, inset: bottomInset + MOBILE_CHAT_BOTTOM_CLEARANCE_PX,
+      onStop: !sub ? stopTurn : undefined, stopping,
     }),
-    [working, agent.statusSince, sends.awaiting, bottomInset, sub, stopTurn, stopping],
+    [working, hasInlineLiveTrace, agent.statusSince, sends.awaiting, bottomInset, sub, stopTurn, stopping],
   );
   const more = olderCursor === undefined ? q.data?.more : olderCursor !== null;
 
@@ -3805,22 +3639,12 @@ const WorkingBadge = memo(function WorkingBadge({
   stopping?: boolean;
 }) {
   const p = usePalette();
+  const chip = tacticalChipLook(p, "sky");
+  const stopChip = tacticalChipLook(p, "vermilion");
   return (
-    <View
-      accessibilityLiveRegion="polite"
-      style={{ flexDirection: "row", alignItems: "center", gap: 7, paddingTop: space.sm, paddingHorizontal: 4, paddingRight: 14 }}
-    >
-      <View
-        style={{
-          width: 22,
-          height: 22,
-          borderRadius: 7,
-          backgroundColor: p.accentContainer,
-          alignItems: "center",
-          justifyContent: "center",
-        }}
-      >
-        <PocketSpinner size={12} color={p.primary} />
+    <View accessibilityLiveRegion="polite" style={{ flexDirection: "row", alignItems: "center", gap: 7, paddingTop: space.sm, paddingHorizontal: 4, paddingRight: 14 }}>
+      <View style={{ width: 22, height: 22, borderRadius: 7, borderWidth: 1, borderColor: chip.border, backgroundColor: chip.bg, alignItems: "center", justifyContent: "center" }}>
+        <PocketSpinner size={12} color={chip.dot} />
       </View>
       <WorkingElapsedText since={since} />
       {onStop ? (
@@ -3830,20 +3654,10 @@ const WorkingBadge = memo(function WorkingBadge({
           disabled={stopping}
           onPress={onStop}
           hitSlop={6}
-          style={({ pressed }) => ({
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 4,
-            paddingHorizontal: 9,
-            paddingVertical: 3.5,
-            borderRadius: radius.pill,
-            backgroundColor: pressed ? p.surface3 : p.accentContainer,
-            opacity: stopping ? 0.55 : 1,
-            marginLeft: "auto",
-          })}
+          style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 5, minHeight: 26, paddingHorizontal: 9, borderRadius: 8, borderWidth: 1, borderColor: stopChip.border, backgroundColor: pressed ? stopChip.pressedBg : stopChip.bg, opacity: stopping ? 0.55 : 1, marginLeft: "auto", transform: [{ scale: pressed ? 0.97 : 1 }] })}
         >
-          <View style={{ width: 8, height: 8, borderRadius: 2, backgroundColor: p.accentText }} />
-          <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 11.5 }}>停止</Text>
+          <View style={{ width: 6.5, height: 6.5, borderRadius: 2, backgroundColor: stopChip.dot }} />
+          <Text style={{ color: p.ink, fontFamily: fonts.bodySemi, fontSize: 11.5 }}>停止</Text>
         </Pressable>
       ) : null}
     </View>

@@ -55,7 +55,7 @@ export type { UdpPunchSignaler };
 
 export { formatDirectWsHost, canPortalUseWebRtc, canStreamUseDirectTransport, type DirectStreamPolicyInput, type PortalWebRtcPolicyInput };
 import { native, type LocalDirectBootstrap } from "./native";
-import { DIAL_LOCAL_BOOTSTRAP_MS } from "./localDirectSync";
+import { DIAL_LOCAL_BOOTSTRAP_MS, LOCAL_LOOPBACK_EVICTABLE_INPUT_METHODS } from "./localDirectSync";
 import { logger } from "./log";
 import { transportTraffic } from "./transportTraffic";
 
@@ -289,7 +289,7 @@ interface PartialBinaryFrame {
   expiresAt: number;
 }
 
-const DIAL_LOCAL_MS = 1800;
+const DIAL_LOCAL_MS = 5_000;
 const DIAL_REMOTE_MS = 2800;
 // Bound connection establishment separately from relay signaling. A valid
 // answer near the relay deadline must still get the full ICE/DTLS/SCTP budget.
@@ -512,7 +512,7 @@ export interface DirectLocalLongRpcDeferInput {
  */
 export function shouldDeferLocalLongRpcEvictionToPing(input: DirectLocalLongRpcDeferInput): boolean {
   if (input.transportKind !== "ws" || input.linkKind !== "local") return false;
-  if (WEBRTC_INTERACTIVE_INPUT_METHODS.has(input.method)) return false;
+  if (LOCAL_LOOPBACK_EVICTABLE_INPUT_METHODS.has(input.method)) return false;
   if (!input.wsOpen || input.hasProvenBidirectional === false) return false;
   if (input.missedPongs >= MISSED_PONG_LIMIT || input.bufferedBytes > WS_LONG_RPC_HEALTHY_BUFFER_BYTES) return false;
   return true;
@@ -540,7 +540,7 @@ export function shouldFailoverDirectErrorToRelay(input: DirectRelayFailoverInput
     input.linkKind === "local" &&
     input.linkOpen &&
     input.errCode === "timeout" &&
-    WEBRTC_LONG_SERVER_METHODS.has(input.method)
+    (WEBRTC_LONG_SERVER_METHODS.has(input.method) || input.method === "agent.seen")
   ) {
     return false;
   }

@@ -31,6 +31,7 @@ import {
 } from "./feishuBindingStore.ts";
 import {
   parseFeishuMessageText,
+  splitFeishuReplyChunks,
   type FeishuBridgeInboundRequest,
   type FeishuBridgeInterceptContext,
   type FeishuBridgeManager,
@@ -90,6 +91,8 @@ export interface FeishuScenarioCoordinatorDeps {
   resolveExecutorLlm?: (binding: FeishuBindingRecord) => Llm | null;
   probeModelCapability?: () => ArbiterModelCapabilityDescriptor;
   onAskMainOwnerDm?: (req: FeishuBridgeInboundRequest) => Promise<string>;
+  /** Direct `@mention` handler for the main assistant in unconfigured rooms or when no standalone arbiter LLM is configured (e.g. pure ACP mode). */
+  onAskMainGroupMention?: (req: FeishuBridgeInboundRequest) => Promise<string>;
   notifyOwnerEscalation?: (info: {
     bindingId: string;
     roomId: string;
@@ -576,17 +579,45 @@ export class FeishuScenarioCoordinator {
       const isAllowed = isVerifiedOwner || Boolean(ctx.allowedOpenIds?.includes(sender.openId));
       if (!isAllowed || !text) return;
       if (binding.targetKind === "main" && this.deps.onAskMainOwnerDm) {
-        const reply = await this.deps.onAskMainOwnerDm({
-          connectorId: binding.connectorId, region: binding.region, channelLabel: binding.region === "lark" ? "Lark" : "飞书",
-          senderOpenId: sender.openId, isOwner: isVerifiedOwner, mentionedBot: false, chatId, messageId, isGroup: false, text,
+        await this.replyViaMainAssistant({
+          ask: this.deps.onAskMainOwnerDm,
+          binding, ctx, senderOpenId: sender.openId, isOwner: isVerifiedOwner,
+          chatId, messageId, isGroup: false, mentionedBot: false, text,
         });
-        if (reply?.trim()) { await ctx.api.replyTextMessage(messageId, reply.trim()); ctx.markOutbound(); }
       }
       return;
     }
 
     const policy = this.store.getRoomPolicy(binding.bindingId, chatId);
-    if (!policy || !policy.enabled) { this.arbiter.metrics.noPermission += 1; return; }
+    const isVerifiedOwner = Boolean(sender.kind === "human" && sender.openId && ctx.ownerOpenId && sender.openId === ctx.ownerOpenId);
+    const isAllowedHuman = isVerifiedOwner || Boolean(sender.kind === "human" && sender.openId && ctx.allowedOpenIds?.includes(sender.openId));
+
+    if (!policy) {
+      if (binding.targetKind === "main" && mentionedBot && isAllowedHuman && sender.openId && text && this.deps.onAskMainGroupMention) {
+        await this.replyViaMainAssistant({
+          ask: this.deps.onAskMainGroupMention,
+          binding, ctx, senderOpenId: sender.openId, isOwner: isVerifiedOwner,
+          chatId, ...(threadId ? { threadId } : {}), messageId, isGroup: true, mentionedBot: true, text,
+        });
+        return;
+      }
+      this.arbiter.metrics.noPermission += 1;
+      if (mentionedBot) {
+        this.deps.onEvent?.("info", "feishu group mention ignored: room policy not configured", {
+          bindingId: binding.bindingId, targetKind: binding.targetKind, roomId: chatId, isAllowedHuman,
+        });
+      }
+      return;
+    }
+    if (!policy.enabled) {
+      this.arbiter.metrics.noPermission += 1;
+      if (mentionedBot) {
+        this.deps.onEvent?.("info", "feishu group mention ignored: room policy disabled", {
+          bindingId: binding.bindingId, roomId: chatId,
+        });
+      }
+      return;
+    }
     if (sender.kind === "bot" && binding.groupMsgCapability !== "include_bot") {
       this.store.updateBinding(binding.bindingId, { groupMsgCapability: "include_bot", bumpVersion: false });
     }
@@ -626,6 +657,16 @@ export class FeishuScenarioCoordinator {
       return;
     }
 
+    // Pure ACP mode (no standalone HTTP arbiter LLM): still serve direct authorized `@mention` on main assistant.
+    if (binding.targetKind === "main" && mentionedBot && isAllowedHuman && sender.openId && text && this.deps.onAskMainGroupMention && !this.deps.resolveArbiterLlm()) {
+      await this.replyViaMainAssistant({
+        ask: this.deps.onAskMainGroupMention,
+        binding, ctx, senderOpenId: sender.openId, isOwner: isVerifiedOwner,
+        chatId, ...(threadId ? { threadId } : {}), messageId, isGroup: true, mentionedBot: true, text,
+      });
+      return;
+    }
+
     const expectedEligible = this.store.listActiveRoomBindings(binding.authDomain, chatId)
       .filter((p) => p.policy.scenario !== "quiet_observer" && p.policy.pureLlmEnabled && p.binding.pureLlmReplyEnabled).length;
 
@@ -642,6 +683,59 @@ export class FeishuScenarioCoordinator {
           roomId: chatId, threadId, rootId, messageId, senderId: sender.senderId, senderLabel, text,
         }),
     });
+  }
+
+  private async replyViaMainAssistant(input: {
+    ask: (req: FeishuBridgeInboundRequest) => Promise<string>;
+    binding: FeishuBindingRecord;
+    ctx: FeishuBridgeInterceptContext;
+    senderOpenId: string;
+    isOwner: boolean;
+    chatId: string;
+    threadId?: string;
+    messageId: string;
+    isGroup: boolean;
+    mentionedBot: boolean;
+    text: string;
+  }): Promise<void> {
+    const { ask, binding, ctx, senderOpenId, isOwner, chatId, threadId, messageId, isGroup, mentionedBot, text } = input;
+    const channelLabel = binding.region === "lark" ? "Lark" : "飞书";
+    let reactionId = "";
+    try {
+      reactionId = await ctx.api.addReaction(messageId, "THINKING").catch(() => "");
+      const reply = await ask({
+        connectorId: binding.connectorId,
+        region: binding.region,
+        channelLabel,
+        senderOpenId,
+        isOwner,
+        mentionedBot,
+        chatId,
+        ...(threadId ? { threadId } : {}),
+        messageId,
+        isGroup,
+        text,
+      });
+      const chunks = splitFeishuReplyChunks(reply?.trim() || "");
+      const pinThread = Boolean(threadId);
+      for (const chunk of chunks) {
+        await ctx.api.replyTextMessage(messageId, chunk, pinThread ? { replyInThread: true } : undefined);
+      }
+      if (chunks.length > 0) {
+        ctx.markOutbound();
+        this.deps.onEvent?.("info", isGroup ? "feishu group mention replied" : "feishu dm replied", {
+          bindingId: binding.bindingId, connectorId: binding.connectorId, chatId, chunks: chunks.length,
+        });
+      }
+    } catch (err) {
+      this.deps.onEvent?.("error", isGroup ? "feishu group mention failed" : "feishu dm failed", {
+        bindingId: binding.bindingId, connectorId: binding.connectorId, chatId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      await ctx.api.replyTextMessage(messageId, "消息收到了，但助理暂时没能回复，请稍后再试。").catch(() => {});
+    } finally {
+      if (reactionId) void ctx.api.deleteReaction(messageId, reactionId).catch(() => {});
+    }
   }
 
   private resolveSenderBinding(authDomain: string, sender: DecodedFeishuSender): FeishuBindingRecord | null {

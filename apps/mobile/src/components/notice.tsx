@@ -47,6 +47,7 @@ import { fonts, radius, space, statusColors, type Palette } from "../theme/token
 import { mdStyles } from "./chat";
 import { Md } from "./md";
 import { CuteIcon, type CuteIconName } from "./icons";
+import { resolveRadioHudPalette } from "./experimental/MobileHudChrome";
 import { MobileInlineMarkdownSpans } from "./MobileInlineMarkdownText";
 
 /** Icon and colours for what the assistant found; older notices only carry their kind. Same icon family as the agent status chips. */
@@ -192,21 +193,17 @@ export const InlineAnchorStrip = memo(function InlineAnchorStrip({
   onSelectAnchor: (anchor: AssistantInlineAnchor) => void;
 }) {
   const p = usePalette();
+  const radio = resolveRadioHudPalette(p.dark);
   if (!anchors.length) return null;
   return (
     <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
       {anchors.map((a) => {
-        const dotColor = p[resolveMobileDotColorKey(a.status)];
+        const isUrgent = a.status === "urgent";
+        const isWaiting = a.status === "waiting";
+        const dotColor = isUrgent ? radio.signalOrange : isWaiting ? radio.amber : a.status === "running" || a.status === "done" ? radio.signalCyan : p[resolveMobileDotColorKey(a.status)];
+        const tagBorder = isUrgent ? radio.signalOrangeBorder : isWaiting ? radio.amberBorder : radio.border;
         const displayLabel = resolveMobileAnchorDisplayLabel(a, agentTitles);
-        const chPrefix =
-          a.channel &&
-          a.channel !== "app" &&
-          a.channel !== "system" &&
-          a.channel !== "terminal" &&
-          a.channel !== "agent" &&
-          !displayLabel.includes(channelDisplayLabel(a.channel))
-            ? channelDisplayLabel(a.channel)
-            : null;
+        const chPrefix = a.channel && a.channel !== "app" && a.channel !== "system" && a.channel !== "terminal" && a.channel !== "agent" && !displayLabel.includes(channelDisplayLabel(a.channel)) ? channelDisplayLabel(a.channel) : null;
         return (
           <Pressable
             key={a.id}
@@ -216,28 +213,22 @@ export const InlineAnchorStrip = memo(function InlineAnchorStrip({
             hitSlop={CAPSULE_HIT_SLOP}
             onPress={() => onSelectAnchor(a)}
             style={({ pressed }) => ({
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 5,
-              minHeight: 32,
-              paddingHorizontal: 10,
-              paddingVertical: 5,
-              borderRadius: radius.pill,
-              backgroundColor: pressed ? p.surface3 : p.surface2,
-              borderWidth: StyleSheet.hairlineWidth,
-              borderColor: a.status === "urgent" ? p.errorBorder : p.divider,
-              maxWidth: "100%",
-              opacity: quiet ? 0.84 : 1,
+              flexDirection: "row", alignItems: "center", gap: 6, minHeight: 28, paddingHorizontal: 9, paddingVertical: 4,
+              borderRadius: 8, backgroundColor: pressed ? radio.platePressed : radio.surface, borderWidth: 1,
+              borderColor: tagBorder, maxWidth: "100%", opacity: quiet ? 0.84 : 1, transform: [{ scale: pressed ? 0.97 : 1 }],
             })}
           >
-            <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: dotColor }} />
-            {chPrefix ? (
-              <Text style={{ color: p.muted, fontSize: 11.5, fontFamily: fonts.bodySemi }}>{chPrefix}</Text>
-            ) : null}
-            <Text numberOfLines={1} style={{ flexShrink: 1, color: p.ink, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
-              {displayLabel}
-            </Text>
-            <MaterialCommunityIcons name="arrow-top-right" size={12} color={p.faint} />
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+              <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: dotColor }} />
+              <MaterialCommunityIcons
+                name={a.targetKind === "task" ? "checkbox-marked-circle-outline" : a.targetKind === "agent" ? "console" : "message-outline"}
+                size={12}
+                color={isUrgent ? radio.signalOrange : radio.mutedInk}
+              />
+            </View>
+            {chPrefix ? <Text style={{ color: radio.mutedInk, fontSize: 11, fontFamily: fonts.bodySemi }}>{chPrefix}</Text> : null}
+            <Text numberOfLines={1} style={{ flexShrink: 1, color: radio.ink, fontSize: 12.5, fontFamily: fonts.bodySemi }}>{displayLabel}</Text>
+            <MaterialCommunityIcons name="arrow-top-right" size={12} color={isUrgent ? radio.signalOrange : radio.mutedInk} />
           </Pressable>
         );
       })}

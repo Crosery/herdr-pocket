@@ -277,6 +277,7 @@ export const ChatInlineImageThumb = memo(function ChatInlineImageThumb({
     };
   }, [agentKey, cwd, deviceId, dimKey, localUrl, markGone, remoteUrl, retryNonce, scopedCachePath, target, visible]);
 
+  const cardStyle = useMemo(() => buildInlineImageCardStyle(dims) as CSSProperties | undefined, [dims]);
   if (status === "gone") {
     if (!fallbackPath) return null;
     const normalizedTarget = normalizeFileUriPath(target);
@@ -311,7 +312,6 @@ export const ChatInlineImageThumb = memo(function ChatInlineImageThumb({
   }
   const name = normalizedTarget.split(/[\\/]/).filter(Boolean).pop() || normalizedTarget;
 
-  const cardStyle = useMemo(() => buildInlineImageCardStyle(dims) as CSSProperties | undefined, [dims]);
   return (
     <button ref={ref} type="button" data-has-dims={dims ? "true" : undefined} style={cardStyle} className={`chat-img-card${status === "loading" || (!src && status !== "error") ? " loading" : ""}${status === "error" ? " is-retry" : ""}`} title={status === "error" ? `预览加载超时，点击重试或查看 ${target}` : `查看图片 ${target}`} onClick={() => { if (status === "error" && !localUrl) { setStatus("idle"); setRetryNonce((n) => n + 1); return; } onOpenFile?.(target); }}>
       {src ? (
@@ -1295,12 +1295,12 @@ function SubLinkCard({
         onClick={() => onOpenSub?.(sub)}
       >
         <GitBranch size={13} className="act-sub-ic" />
-        <span className="act-sub-label truncate">查看子 Agent 对话 · {label}</span>
+        <span className="act-sub-label truncate">子任务 · {label}</span>
         <span className={`act-sub-pill${working ? " working" : ""}`}>
           <span className={`sub-dot ${working ? "working" : "done"}`} />
-          <span>{working ? "工作中" : "已完成"}</span>
+          <span>{working ? "运行中" : "已完成"}</span>
         </span>
-        <ChevronRight size={14} className="act-sub-chev" />
+        <ChevronRight size={13} className="act-sub-chev" />
       </button>
       {onOpenSubAside ? (
         <button

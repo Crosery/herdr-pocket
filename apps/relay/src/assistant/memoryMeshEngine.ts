@@ -1,3 +1,4 @@
+import { SYNONYM_CLUSTERS, expandMemoryQuery, indexMemorySynonyms } from "./memorySynonyms.ts";
 import { readFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 import {
@@ -177,70 +178,6 @@ const ASCII_STOPWORDS = new Set([
   "at", "to", "of", "an", "it", "be", "as", "by", "or", "not", "but", "if", "my", "your", "we",
   "they", "you",
 ]);
-
-const SYNONYM_CLUSTERS: Readonly<Record<string, string>> = {
-  熬夜: "sleep_fatigue",
-  失眠: "sleep_fatigue",
-  睡眠: "sleep_fatigue",
-  通宵: "sleep_fatigue",
-  困倦: "sleep_fatigue",
-  疲惫: "sleep_fatigue",
-  疲倦: "sleep_fatigue",
-  好累: "sleep_fatigue",
-  很累: "sleep_fatigue",
-  sleep: "sleep_fatigue",
-  insomnia: "sleep_fatigue",
-  tired: "sleep_fatigue",
-  fatigue: "sleep_fatigue",
-  exhausted: "sleep_fatigue",
-  sleepy: "sleep_fatigue",
-  日程: "schedule",
-  排期: "schedule",
-  会议: "schedule",
-  开会: "schedule",
-  提醒: "schedule",
-  待办: "schedule",
-  截止: "schedule",
-  闹钟: "schedule",
-  schedule: "schedule",
-  calendar: "schedule",
-  meeting: "schedule",
-  deadline: "schedule",
-  reminder: "schedule",
-  todo: "schedule",
-  喜欢: "preference",
-  偏好: "preference",
-  习惯: "preference",
-  讨厌: "preference",
-  忌口: "preference",
-  过敏: "preference",
-  prefer: "preference",
-  preference: "preference",
-  favorite: "preference",
-  habit: "preference",
-  dislike: "preference",
-  allergy: "preference",
-  焦虑: "mood_stress",
-  压力: "mood_stress",
-  崩溃: "mood_stress",
-  烦躁: "mood_stress",
-  低落: "mood_stress",
-  紧张: "mood_stress",
-  anxious: "mood_stress",
-  anxiety: "mood_stress",
-  stress: "mood_stress",
-  stressed: "mood_stress",
-  burnout: "mood_stress",
-  跑步: "health_fitness",
-  健身: "health_fitness",
-  运动: "health_fitness",
-  锻炼: "health_fitness",
-  减肥: "health_fitness",
-  workout: "health_fitness",
-  fitness: "health_fitness",
-  running: "health_fitness",
-  exercise: "health_fitness",
-};
 
 const TEXT_ENCODER = new TextEncoder();
 const TEXT_DECODER = new TextDecoder("utf-8", { fatal: false });
@@ -1271,8 +1208,9 @@ export class MemoryMeshEngine {
     }
   }
 
-  sync(nodes: readonly MemoryMeshNodeInput[], edges: readonly MemoryMeshEdgeInput[]): void {
+  sync(inputs: readonly MemoryMeshNodeInput[], edges: readonly MemoryMeshEdgeInput[]): void {
     const t0 = performance.now();
+    const nodes = inputs.map(indexMemorySynonyms);
     if (this.wasm) {
       const estCap = 16 + nodes.length * 160 + edges.length * 48;
       const w = new BinWriter(estCap);
@@ -1301,6 +1239,7 @@ export class MemoryMeshEngine {
 
   search(query: string, opts?: MemoryMeshQueryOptions): MemoryMeshRawHit[] {
     const t0 = performance.now();
+    query = expandMemoryQuery(query);
     let hits: MemoryMeshRawHit[];
     if (this.wasm) {
       const limit = clamp(
@@ -1384,6 +1323,7 @@ export class MemoryMeshEngine {
     candidate: MemoryMeshNodeInput,
     maxLinks: number = ASSISTANT_MEMORY_LIMITS.maxAutoLinksPerWrite,
   ): MemoryMeshAutoLinkSuggestion[] {
+    candidate = indexMemorySynonyms(candidate);
     if (this.wasm) {
       const cap = clamp(Math.floor(maxLinks), 1, MAX_AUTO_LINKS_CAP);
       const w = new BinWriter(512);

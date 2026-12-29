@@ -1,0 +1,755 @@
+@import "./phone-os.css";
+@import "./assistant-phone-shell.css";
+
+/* Left-docked clearance reservation on main stage lower area (zero overlap with center chat/composer) */
+.v3-asst-body[data-phone-dock="open"] .asst-stage-lower {
+  padding-left: var(--asst-pad-left, 0px);
+  box-sizing: border-box;
+}
+
+.v3-asst-body[data-phone-dock="open"][data-anchor-fit="compact-safe"] .asst-avatar-stage.is-stage {
+  padding-left: var(--asst-anchor-left, 0px);
+}
+
+/* ==========================================================================
+   Searchable Full App/Account Roster Sheet
+   ========================================================================== */
+.ap-roster-sheet {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  background: var(--ap-screen);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  animation: ap-thread-push 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.ap-roster-head {
+  flex: none;
+  padding: 9px 10px 8px 12px;
+  border-bottom: 1px solid var(--ap-line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.ap-roster-title {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ap-ink);
+}
+
+.ap-roster-search {
+  flex: none;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--ap-line);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--ap-muted);
+}
+
+.ap-roster-search .pk-input {
+  flex: 1 1 auto;
+  height: 30px;
+  font-size: 12px;
+}
+
+.ap-roster-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ap-roster-row {
+  appearance: none;
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 14px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ap-ink);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ap-roster-row:hover {
+  background: var(--ap-surface-soft);
+}
+
+.ap-roster-row.is-selected {
+  background: var(--ap-online-soft);
+  border-color: color-mix(in srgb, var(--ap-online) 38%, transparent);
+}
+
+.ap-roster-all-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--ap-bubble-asst);
+  color: var(--ap-bubble-asst-ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.ap-roster-brand-box {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.ap-roster-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ap-roster-meta strong {
+  font-size: 12.5px;
+  font-weight: 650;
+}
+
+.ap-roster-meta small {
+  font-size: 10.5px;
+  color: var(--ap-muted);
+}
+
+.ap-roster-state {
+  flex: none;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 650;
+  background: var(--ap-surface-soft);
+  color: var(--ap-muted);
+}
+
+.ap-roster-state.is-connected {
+  background: var(--ap-online-soft);
+  color: var(--ap-online);
+}
+
+.ap-roster-state.is-needs_pairing,
+.ap-roster-state.is-connecting {
+  background: var(--ap-approval-soft);
+  color: var(--ap-approval);
+}
+
+.ap-roster-state.is-error {
+  background: rgba(239, 68, 68, 0.14);
+  color: var(--ap-badge-red);
+}
+
+.ap-roster-empty {
+  padding: 24px 12px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--ap-muted);
+}
+
+/* ==========================================================================
+   Thread Detail View (Game-Messenger Style — Zero OA Approval Clutter)
+   ========================================================================== */
+.ap-thread-pane {
+  position: absolute;
+  inset: 0;
+  background: var(--ap-screen);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  animation: ap-thread-push 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes ap-thread-push {
+  from { opacity: 0; transform: translate3d(24px, 0, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+.ap-thread-head {
+  flex: none;
+  padding: 7px 10px 7px 6px;
+  border-bottom: 1px solid var(--ap-line);
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  background: var(--ap-surface-soft);
+}
+
+.ap-thread-avatar-mini {
+  width: 28px;
+  height: 28px;
+  border-radius: 9px;
+  background: var(--ap-online-soft);
+  color: var(--ap-online);
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+}
+
+.ap-thread-avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.ap-thread-head-info {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.ap-thread-name {
+  font-size: calc(12.5px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--ap-ink);
+}
+
+.ap-thread-sub {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  color: var(--ap-muted);
+}
+
+/* 1-line thread account route strip */
+.ap-route-bar {
+  flex: none;
+  height: 26px;
+  padding: 0 11px;
+  border-bottom: 1px solid var(--ap-line);
+  background: var(--ap-screen);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 10.5px;
+  color: var(--ap-muted);
+}
+
+.ap-route-acct {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 56%;
+  font-weight: 620;
+  color: var(--ap-ink);
+}
+
+.ap-route-avatar {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  object-fit: cover;
+  flex: none;
+}
+
+.ap-route-arrow { flex: none; opacity: 0.55; }
+.ap-route-target { min-width: 0; flex: 1 1 auto; }
+
+.ap-messages {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ap-msg {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: 88%;
+}
+
+.ap-msg.is-external { align-self: flex-start; }
+.ap-msg.is-assistant,
+.ap-msg.is-owner_takeover { align-self: flex-end; align-items: flex-end; }
+
+.ap-msg-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.5px;
+  color: var(--ap-muted);
+}
+
+.ap-msg-mini-avatar {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  object-fit: cover;
+  object-position: center 18%;
+  border: 1px solid var(--ap-line);
+  flex: none;
+}
+
+.ap-msg-sender { color: var(--ap-muted); font-weight: 600; }
+
+.ap-msg-tag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 620;
+  background: var(--ap-surface-soft);
+  color: var(--ap-muted);
+  border: 1px solid var(--ap-line);
+}
+
+.ap-msg-tag.is-live {
+  background: var(--ap-online-soft);
+  color: var(--ap-online);
+  border-color: transparent;
+}
+
+.ap-msg-check {
+  color: var(--ap-online);
+}
+
+.ap-msg-quote {
+  max-width: 100%;
+  padding: 3px 8px;
+  border-left: 2px solid var(--ap-online);
+  font-size: 10.5px;
+  color: var(--ap-muted);
+}
+
+.ap-bubble {
+  padding: 9px 12px;
+  border-radius: 17px;
+  font-size: calc(12.2px * var(--ts, 1));
+  line-height: 1.48;
+  color: var(--ap-ink);
+  overflow-wrap: anywhere;
+}
+
+.ap-msg.is-external .ap-bubble {
+  background: var(--ap-bubble-ext);
+  color: var(--ap-ink);
+  border-top-left-radius: 6px;
+  border: 1px solid var(--ap-line);
+}
+
+.ap-msg.is-assistant .ap-bubble {
+  background: var(--ap-bubble-asst);
+  color: var(--ap-bubble-asst-ink);
+  border-top-right-radius: 6px;
+  box-shadow: 0 3px 10px var(--ap-online-soft);
+}
+
+.ap-msg.is-owner_takeover .ap-bubble {
+  background: var(--ap-bubble-owner);
+  color: var(--ap-bubble-asst-ink);
+  border-top-right-radius: 6px;
+  box-shadow: 0 3px 10px var(--ap-online-soft);
+}
+
+/* Pure-image attachments & lightbox */
+.ap-att-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+  max-width: 214px;
+}
+
+.ap-att-img-btn {
+  appearance: none;
+  padding: 0;
+  width: 100%;
+  max-width: 204px;
+  max-height: 168px;
+  border-radius: 14px;
+  overflow: hidden;
+  border: 1px solid var(--ap-line);
+  background: var(--ap-surface-soft);
+  cursor: zoom-in;
+  display: block;
+  box-shadow: 0 3px 10px var(--ap-shadow-near);
+}
+
+.ap-att-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.ap-att-file {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--ap-line);
+  background: var(--ap-surface-soft);
+  font-size: 11px;
+  color: var(--ap-ink);
+  max-width: 100%;
+}
+
+.ap-lightbox-body {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px 0;
+}
+
+.ap-lightbox-img {
+  max-width: 100%;
+  max-height: 70vh;
+  border-radius: 12px;
+  object-fit: contain;
+}
+
+/* Calm 1950ms 3-act drafting wave inside companion bubble */
+.ap-drafting-wave {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 58px;
+  min-height: 34px;
+  justify-content: center;
+}
+
+.ap-drafting-wave span {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--ap-bubble-asst-ink);
+  animation: ap-calm-dot 1950ms cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.ap-drafting-wave span:nth-child(2) { animation-delay: 150ms; }
+.ap-drafting-wave span:nth-child(3) { animation-delay: 300ms; }
+
+@keyframes ap-calm-dot {
+  0%, 74%, 100% { transform: translate3d(0, 0, 0); opacity: 0.92; }
+  15% { transform: translate3d(0, -5px, 0); opacity: 1; }
+  31% { transform: translate3d(0, 0, 0); opacity: 0.95; }
+  52% { transform: translate3d(0, 0, 0); opacity: 0.42; }
+}
+
+/* Explicit promote-to-main preview confirmation */
+.ap-promote-confirm {
+  flex: none;
+  margin: 0 8px 6px;
+  padding: 9px 10px;
+  border-radius: 14px;
+  border: 1px solid color-mix(in srgb, var(--ap-online) 30%, transparent);
+  background: var(--ap-surface-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ap-promote-title {
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--ap-online);
+}
+
+.ap-promote-snippet {
+  font-size: 11.5px;
+  color: var(--ap-ink);
+  line-height: 1.4;
+  max-height: 54px;
+  overflow: hidden;
+}
+
+.ap-promote-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.ap-btn-accent {
+  background: var(--ap-online) !important;
+  color: #ffffff !important;
+  border-color: transparent !important;
+}
+
+/* Clean Bottom Messenger Input Bar */
+.ap-composer {
+  flex: none;
+  padding: 8px 10px 6px;
+  border-top: 1px solid var(--ap-line);
+  background: var(--ap-surface-soft);
+}
+
+.ap-composer-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ap-composer-row .pk-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 34px;
+  border-radius: 999px !important;
+  padding-inline: 12px !important;
+  font-size: calc(12px * var(--ts, 1));
+}
+
+.ap-send-btn {
+  width: 34px !important;
+  height: 34px !important;
+  border-radius: 999px !important;
+  background: var(--ap-bubble-asst) !important;
+  color: var(--ap-bubble-asst-ink) !important;
+  border-color: transparent !important;
+  box-shadow: 0 3px 8px var(--ap-online-soft);
+}
+
+.ap-send-btn:disabled {
+  opacity: 0.42;
+  box-shadow: none;
+}
+
+/* ==========================================================================
+   Narrow-Screen Left-Anchored PocketModal
+   ========================================================================== */
+.ap-modal-overlay {
+  justify-content: flex-start !important;
+  align-items: stretch !important;
+  padding: 52px 12px 12px 12px !important;
+}
+
+.pk-dialog.ap-modal-sheet {
+  position: fixed !important;
+  top: calc(52px + var(--safe-top, 0px)) !important;
+  left: 12px !important;
+  right: auto !important;
+  bottom: auto !important;
+  transform: none;
+  display: flex !important;
+  flex-direction: column !important;
+  padding: 0 !important;
+  border-radius: 20px 20px 20px 8px !important;
+  background: transparent !important;
+  border: 0 !important;
+  box-shadow: none !important;
+  height: min(704px, calc(100vh - 64px - var(--safe-top, 0px))) !important;
+  max-height: calc(100vh - 64px - var(--safe-top, 0px)) !important;
+  /* Only the inner glass clips scrolling content; the strap projects past the rim. */
+  overflow: visible !important;
+  animation: ap-dock-enter 280ms cubic-bezier(0.22, 1.04, 0.36, 1) both;
+}
+
+/* ==========================================================================
+   Extensions Marketplace -> Themes -> Phone Skin Gallery (Game Smartphone Cards)
+   ========================================================================== */
+.ap-skin-gallery-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ap-skin-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+}
+
+.ap-skin-target {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: calc(12.5px * var(--ts, 1));
+  font-weight: 560;
+  color: var(--ink);
+}
+
+.ap-skin-toolbar-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ap-skin-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(256px, 1fr));
+  gap: 12px;
+}
+
+.ap-skin-card {
+  padding: 12px;
+  border-radius: 16px;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transition: border-color 160ms ease, box-shadow 160ms ease, transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ap-skin-card:hover {
+  border-color: color-mix(in srgb, var(--ink) 22%, var(--divider));
+  transform: translate3d(0, -1px, 0);
+}
+
+.ap-skin-card.is-active {
+  border-color: color-mix(in srgb, #2563eb 48%, var(--divider));
+  box-shadow: 0 4px 16px rgba(37, 99, 235, 0.10);
+}
+
+.ap-skin-preview-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  padding: 10px;
+  border-radius: 14px;
+  background: var(--surface-2);
+}
+
+.ap-skin-mini {
+  height: 124px;
+  padding: 4px;
+  border-radius: 18px;
+  border: 1.5px solid;
+  display: flex;
+}
+
+.ap-skin-mini-screen {
+  flex: 1 1 auto;
+  border-radius: 14px;
+  border: 1px solid;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 5px 6px 4px;
+  gap: 6px;
+}
+
+.ap-skin-mini-island {
+  width: 28px;
+  height: 7px;
+  border-radius: 999px;
+  flex: none;
+}
+
+.ap-skin-mini-apps {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 0 2px;
+}
+
+.ap-skin-mini-app {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  flex: none;
+}
+
+.ap-skin-mini-body {
+  width: 100%;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ap-skin-mini-msg {
+  height: 14px;
+  border-radius: 8px;
+}
+
+.ap-skin-mini-msg.is-l { width: 68%; align-self: flex-start; }
+.ap-skin-mini-msg.is-l.is-short { width: 46%; }
+.ap-skin-mini-msg.is-r { width: 64%; align-self: flex-end; }
+
+.ap-skin-mini-home {
+  width: 34px;
+  height: 3px;
+  border-radius: 999px;
+  flex: none;
+}
+
+.ap-skin-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ap-skin-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.ap-skin-name {
+  font-size: calc(13.5px * var(--ts, 1));
+  font-weight: 660;
+  color: var(--ink);
+}
+
+.ap-skin-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ap-skin-tagline {
+  margin: 0;
+  font-size: calc(11.5px * var(--ts, 1));
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.ap-skin-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: auto;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ap-dock,
+  .ap-row,
+  .ap-thread-pane,
+  .ap-roster-sheet,
+  .pk-dialog.ap-modal-sheet,
+  .ap-ear.is-live,
+  .ap-drafting-wave span {
+    animation: none !important;
+  }
+  .ap-list-pane,
+  .ap-ear,
+  .ap-island {
+    transition-duration: 80ms !important;
+  }
+}

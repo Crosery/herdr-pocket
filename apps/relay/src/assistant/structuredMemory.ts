@@ -22,6 +22,7 @@ import {
   type MemoryConsolidationResult, type StructuredMemoryEntry, type StructuredMemoryTier,
 } from "@herdr-pocket/protocol";
 import type { Sealer } from "./configstore.ts";
+import { MemoryDismissals } from "./memoryDismissals.ts";
 import { escapeTagPayload } from "./promptCompiler.ts";
 import { formatLocalDateTime } from "./scheduledDispatch.ts";
 import { zonedDateKey } from "./timezone.ts";
@@ -64,6 +65,7 @@ interface StructuredMemoryDbRow {
 }
 export interface StructuredMemoryStoreOptions { now?: () => number; tzOffsetMinutes?: number }
 export interface UpsertStructuredMemoryInput {
+  explicitRemember?: boolean;
   tier: StructuredMemoryTier; key?: string; content: string; priority?: number;
   tags?: string[]; dateKey?: string; source?: string; confidence?: number;
 }
@@ -136,14 +138,16 @@ function inferRuleKeyFromNote(entry: StructuredMemoryEntry): string {
 export class StructuredMemoryStore {
   private readonly db: DatabaseSync;
   private readonly sealer: Sealer;
+  private readonly dismissals: MemoryDismissals;
   private readonly now: () => number;
   private readonly explicitTzOffsetMinutes?: number;
   private revision = 0;
-  private promptBlockCache?: { revision: number; text: string };
+  private promptBlockCache?: { revision: number; dismissed: string; text: string };
 
   constructor(db: DatabaseSync, sealer: Sealer, opts: StructuredMemoryStoreOptions = {}) {
     this.db = db;
     this.sealer = sealer;
+    this.dismissals = new MemoryDismissals(db, sealer);
     this.now = opts.now ?? (() => Date.now());
     this.explicitTzOffsetMinutes =
       typeof opts.tzOffsetMinutes === "number" && Number.isInteger(opts.tzOffsetMinutes)
@@ -259,7 +263,10 @@ export class StructuredMemoryStore {
     const key = typeof input.key === "string" && input.key.trim()
       ? normalizeExplicitKey(input.key, prefix, content)
       : hashContentKey(prefix, content);
-    const entry = this.runImmediate(() => this.upsertUnlocked({ tier: input.tier, key, content, priority, tags, dateKey, source, confidence, now }));
+    const entry = this.runImmediate(() => {
+      this.dismissals.admit(content, "global", input.explicitRemember === true);
+      return this.upsertUnlocked({ tier: input.tier, key, content, priority, tags, dateKey, source, confidence, now });
+    });
     if (input.tier === "owner_rules" || input.tier === "profiles") this.bumpRevision();
     return entry;
   }
@@ -335,15 +342,29 @@ export class StructuredMemoryStore {
    * durable `owner_rules` and `profiles` for `compileSystemPrompt` (zero timestamps/IDs,
    * preserving prefix KV-cache stability).
    */
-  buildStablePromptBlock(opts: { maxRules?: number; maxProfiles?: number } = {}): string {
-    const useDefaults = opts.maxRules === undefined && opts.maxProfiles === undefined;
-    if (useDefaults && this.promptBlockCache?.revision === this.revision) {
+  buildStablePromptBlock(opts: {
+    maxRules?: number; maxProfiles?: number;
+    excludeFact?: (text: string, key: string) => boolean;
+  } = {}): string {
+    const useDefaults = !opts.excludeFact && opts.maxRules === undefined && opts.maxProfiles === undefined;
+    const dismissed = this.dismissals.revision;
+    if (useDefaults && this.promptBlockCache?.revision === this.revision && this.promptBlockCache.dismissed === dismissed) {
       return this.promptBlockCache.text;
     }
-    const rules = this.list({ tier: "owner_rules", limit: opts.maxRules ?? PROMPT_MAX_OWNER_RULES });
-    const profiles = this.list({ tier: "profiles", limit: opts.maxProfiles ?? PROMPT_MAX_PROFILES });
+    // Stop as soon as the budget is filled: the caller may reserve a deduplication key in the predicate.
+    const select = (tier: StructuredMemoryTier, limit: number) => {
+      const selected: StructuredMemoryEntry[] = [];
+      for (const entry of this.list({ tier })) {
+        if (selected.length >= limit) break;
+        if (this.dismissals.has(entry.content, "global") || opts.excludeFact?.(entry.content, entry.key)) continue;
+        selected.push(entry);
+      }
+      return selected;
+    };
+    const rules = select("owner_rules", opts.maxRules ?? PROMPT_MAX_OWNER_RULES);
+    const profiles = select("profiles", opts.maxProfiles ?? PROMPT_MAX_PROFILES);
     if (rules.length === 0 && profiles.length === 0) {
-      if (useDefaults) this.promptBlockCache = { revision: this.revision, text: "" };
+      if (useDefaults) this.promptBlockCache = { revision: this.revision, dismissed, text: "" };
       return "";
     }
     const lines: string[] = [];
@@ -362,7 +383,7 @@ export class StructuredMemoryStore {
       }
     }
     const text = lines.join("\n");
-    if (useDefaults) this.promptBlockCache = { revision: this.revision, text };
+    if (useDefaults) this.promptBlockCache = { revision: this.revision, dismissed, text };
     return text;
   }
 
@@ -389,7 +410,7 @@ export class StructuredMemoryStore {
 
       const keyDaySpread = new Map<string, Set<string>>();
       for (const n of notes) {
-        if (!n.dateKey || n.archived) continue;
+        if (!n.dateKey || n.archived || this.dismissals.has(n.content)) continue;
         const set = keyDaySpread.get(n.key) ?? new Set<string>();
         set.add(n.dateKey);
         keyDaySpread.set(n.key, set);
@@ -407,7 +428,7 @@ export class StructuredMemoryStore {
           prunedNotes += 1;
           continue;
         }
-        if (note.archived || isNoise) continue;
+        if (note.archived || isNoise || this.dismissals.has(note.content)) continue;
         processedNotes += 1;
 
         const isProfile = [...lowerTags].some((t) => PROFILE_TAGS.has(t)) || PROFILE_SIGNAL_RE.test(note.content);

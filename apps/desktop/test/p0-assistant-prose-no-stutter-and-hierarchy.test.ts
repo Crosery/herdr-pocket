@@ -6,7 +6,7 @@
  * - Verifies:
  *   1. Zero double-prefix stuttering on unreferenced lead anchors (`AI Real-time`, `VOD开发`,
  *      `AI Real-`, `Colleagu`, `PartyOS`) with clean whitespace separation between anchor pill and prose.
- *   2. Clear visual hierarchy (`urgent` 2px blush left bar + ink, `waiting` 2px warn left bar + ink,
+ *   2. Clear visual hierarchy (distinct urgent/waiting lamps on neutral, borderless ceramic targets,
  *      `quiet` Tier-0 muted tone + 0.84 chip opacity, distinctly quieter than urgent/waiting).
  *   3. Zero forced `已收起 N 条后台巡检记录 · 展开查看` group folding: all 7 notices render directly
  *      in chronological order without forcing the user to click expand.
@@ -700,9 +700,12 @@ describe("P0 Track 4 Desktop UI: Zero Double-Prefix Stutter, Visual Hierarchy, Q
           waitingTone: string | null;
           quietTones: Array<string | null>;
           urgentBorderLeftWidth: string;
-          urgentBorderLeftColor: string;
+          urgentLampColor: string;
           waitingBorderLeftWidth: string;
-          waitingBorderLeftColor: string;
+          waitingLampColor: string;
+          sameSurface: boolean;
+          unframed: boolean;
+          visibleSymbols: boolean;
           quietBorderLeftWidth: string;
           urgentBodyColor: string;
           waitingBodyColor: string;
@@ -727,6 +730,10 @@ describe("P0 Track 4 Desktop UI: Zero Double-Prefix Stutter, Visual Hierarchy, Q
           }
           const csUrgentWrap = getComputedStyle(urgent.querySelector('.asst-inline-prose-wrap'));
           const csWaitingWrap = getComputedStyle(waiting.querySelector('.asst-inline-prose-wrap'));
+          const targets = [urgent, waiting].map(row => row.querySelector('.asst-inline-anchor'));
+          const surfaces = targets.map(el => getComputedStyle(el));
+          const lamps = targets.map(el => el.querySelector('.asst-inline-dot'));
+          const icons = targets.map(el => el.querySelector('.asst-inline-anchor-icon'));
           const csUrgentBody = getComputedStyle(urgent.querySelector('.asst-inline-prose-body'));
           const csWaitingBody = getComputedStyle(waiting.querySelector('.asst-inline-prose-body'));
           const csQ1Body = getComputedStyle(q1.querySelector('.asst-inline-prose-body'));
@@ -769,9 +776,13 @@ describe("P0 Track 4 Desktop UI: Zero Double-Prefix Stutter, Visual Hierarchy, Q
             waitingTone: waiting.getAttribute('data-notice-tone'),
             quietTones: qItems.map((el) => el.getAttribute('data-notice-tone')),
             urgentBorderLeftWidth: csUrgentWrap.borderLeftWidth,
-            urgentBorderLeftColor: csUrgentWrap.borderLeftColor,
+            urgentLampColor: getComputedStyle(lamps[0]).backgroundColor,
             waitingBorderLeftWidth: csWaitingWrap.borderLeftWidth,
-            waitingBorderLeftColor: csWaitingWrap.borderLeftColor,
+            waitingLampColor: getComputedStyle(lamps[1]).backgroundColor,
+            sameSurface: surfaces[0].background === surfaces[1].background,
+            unframed: surfaces.every(s => s.borderWidth === '0px'),
+            visibleSymbols: [...lamps, ...icons].every(el => el && el.getBoundingClientRect().width > 0 &&
+              el.getBoundingClientRect().height > 0 && el.checkVisibility({ opacityProperty: true, visibilityProperty: true })),
             quietBorderLeftWidth: csQ1Wrap.borderLeftWidth,
             urgentBodyColor: csUrgentBody.color,
             waitingBodyColor: csWaitingBody.color,
@@ -805,14 +816,17 @@ describe("P0 Track 4 Desktop UI: Zero Double-Prefix Stutter, Visual Hierarchy, Q
         assert.equal(initialAudit.urgentTone, "urgent");
         assert.equal(initialAudit.waitingTone, "waiting");
         assert.deepEqual(initialAudit.quietTones, ["quiet", "quiet", "quiet", "quiet"]);
-        assert.equal(initialAudit.urgentBorderLeftWidth, "2px", `[${tag}] urgent notice must have 2px left accent bar`);
-        assert.equal(initialAudit.waitingBorderLeftWidth, "2px", `[${tag}] waiting notice must have 2px left accent bar`);
+        assert.equal(initialAudit.urgentBorderLeftWidth, "0px", `[${tag}] urgent notice must not have a left accent bar`);
+        assert.equal(initialAudit.waitingBorderLeftWidth, "0px", `[${tag}] waiting notice must not have a left accent bar`);
         assert.equal(initialAudit.quietBorderLeftWidth, "0px", `[${tag}] quiet notice must not show urgent/waiting accent border`);
         assert.notEqual(
-          initialAudit.urgentBorderLeftColor,
-          initialAudit.waitingBorderLeftColor,
-          `[${tag}] urgent blush border and waiting warn border must be visually distinct`,
+          initialAudit.urgentLampColor,
+          initialAudit.waitingLampColor,
+          `[${tag}] urgent and waiting lamps must be visually distinct`,
         );
+        assert.ok(initialAudit.sameSurface, `[${tag}] urgency must not tint the target surface`);
+        assert.ok(initialAudit.unframed, `[${tag}] neither target should have a colored border`);
+        assert.ok(initialAudit.visibleSymbols, `[${tag}] both lamps and semantic glyphs must be visible`);
         assert.notEqual(
           initialAudit.quietBodyColor,
           initialAudit.urgentBodyColor,

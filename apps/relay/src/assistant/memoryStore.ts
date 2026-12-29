@@ -14,7 +14,6 @@
  * - Contradiction edges mark non-owner/unpinned nodes `validity = "disputed"`, NEVER silently revoking
  *   `authority === "owner"` or `pinned === true` memories (RFC A3).
  */
-import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
   ASSISTANT_MEMORY_LIMITS,
@@ -39,7 +38,6 @@ import {
   type AssistantMemorySearchHit,
   type AssistantMemorySearchResponse,
   type AssistantMemorySortKey,
-  type AssistantMemorySource,
   type AssistantMemorySourceKind,
   type AssistantMemoryTemporalKind,
   type AssistantMemoryTier,
@@ -55,24 +53,19 @@ import {
   RECONCILE_NOOP_CONTAINMENT_MIN,
   RECONCILE_NOOP_JACCARD_MIN,
   RECONCILE_UPDATE_MIN_SHARED_TOKENS,
-  classifyCoreMemoryBlock,
-  computeSemanticOverlap,
-  decideSemanticReconciliation,
+  classifyCoreMemoryBlock, computeSemanticOverlap, decideSemanticReconciliation, normalizeMemoryTemporalKind,
 } from "./memoryPolicy.ts";
-import { noEmoji } from "./speech.ts";
+import {
+  cleanText, cleanSingleLine, normalizeTopicKey, normalizeLinkedTaskIds, mergeMemorySources,
+  normalizeMemorySources, normalizeTags, makeMemoryId, VALID_SOURCE_KINDS, MEMORY_ID_RE,
+} from "./memoryStoreInputs.ts";
+import { inMemoryScope, isActiveMemory, isSilentMemoryRule, resolveMemoryMetadata } from "./memoryMetadata.ts";
+import { MemoryDismissals } from "./memoryDismissals.ts";
 
 const LEGACY_USER_MEMORY_KEY = "assistant.userMemory";
 const LEGACY_MIGRATION_MARKER_KEY = "assistant.userMemory.migrated";
 const REVISION_SETTING_KEY = "assistant.memoryMesh.revision";
 
-const VALID_TEMPORAL_KINDS = new Set<AssistantMemoryTemporalKind>([
-  "current_state",
-  "recent_pattern",
-  "stable_preference",
-  "episodic",
-  "commitment",
-  "understanding",
-]);
 const VALID_AUTHORITIES = new Set<AssistantMemoryAuthority>(["owner", "assistant", "inferred"]);
 const VALID_VALIDITIES = new Set<AssistantMemoryValidity>(["current", "needs_review", "disputed", "historical"]);
 const VALID_EDGE_RELATIONS = new Set<AssistantMemoryEdgeRelation>([
@@ -85,14 +78,6 @@ const VALID_EDGE_RELATIONS = new Set<AssistantMemoryEdgeRelation>([
 ]);
 const VALID_EDGE_ORIGINS = new Set<AssistantMemoryEdgeOrigin>(["auto", "assistant", "owner"]);
 const VALID_TIERS = new Set<AssistantMemoryTier>(["hot", "warm", "cold", "dormant"]);
-const VALID_SOURCE_KINDS = new Set<AssistantMemorySourceKind>([
-  "chat",
-  "voice",
-  "agent_turn",
-  "calendar_task",
-  "notice",
-  "manual",
-]);
 const VALID_HIT_BUCKETS = new Set<AssistantMemoryHitBucket | "unhit">([
   "high_hit",
   "needs_verification",
@@ -136,19 +121,6 @@ const DEAD_CO_RECALL_EDGE_MAX_WEIGHT = 0.4;
 const CORROBORATION_PROMOTE_MIN_SOURCES = 3;
 const CORROBORATION_PROMOTE_MIN_USEFUL = 2;
 const CORROBORATION_PROMOTED_CONFIDENCE = 0.85;
-const MEMORY_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,95}$/;
-const CTRL_CHAR_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
-const PROMPT_INJECTION_PATTERNS: readonly RegExp[] = [
-  /ignore\s+(?:all\s+|any\s+)?(?:previous|prior)\s+instructions?/gi,
-  /disregard\s+(?:all\s+|any\s+)?(?:previous|prior)\s+instructions?/gi,
-  /^\s*(?:system|developer)\s*:\s*/gim,
-  /<\s*\/?\s*(?:system|instruction|prompt)\s*>/gi,
-];
-const SECRET_LEAK_PATTERNS: readonly RegExp[] = [
-  /\bsk-[A-Za-z0-9_-]{16,}\b/g,
-  /\b(?:bearer|api[_-]?key|secret[_-]?key)\s*[:=]\s*[^\s,;"']{12,}/gi,
-];
-
 type StoredMemoryRow = { id: string; created_at: number; updated_at: number; payload: string };
 type StoredEdgeRow = { id: string; source_id: string; target_id: string; updated_at: number; payload: string };
 
@@ -156,6 +128,8 @@ type StoredEdgeRow = { id: string; source_id: string; target_id: string; updated
 type StoredMemoryNode = Omit<AssistantMemoryNode, "attention" | "tier">;
 
 export interface MemoryMeshListFilter {
+  scopes?: readonly string[];
+  activeOnly?: boolean;
   q?: string;
   tier?: AssistantMemoryTier;
   category?: string;
@@ -173,6 +147,7 @@ export interface MemoryMeshListFilter {
 }
 
 export interface MemoryMeshSearchOptions {
+  scopes?: readonly string[];
   limit?: number;
   nowMs?: number;
   includeDormant?: boolean;
@@ -190,141 +165,6 @@ export interface MemoryMeshStoreOptions {
 function clampUnit(value: number, min = 0, max = 1): number {
   if (!Number.isFinite(value)) return min;
   return Math.max(min, Math.min(max, value));
-}
-
-function sanitizeMemoryPayloadText(text: string): string {
-  let out = text.replace(CTRL_CHAR_RE, "");
-  for (const pat of PROMPT_INJECTION_PATTERNS) out = out.replace(pat, "[已过滤指令]");
-  for (const pat of SECRET_LEAK_PATTERNS) out = out.replace(pat, "[已脱敏凭据]");
-  return out;
-}
-
-function cleanText(raw: unknown, maxChars: number): string {
-  if (typeof raw !== "string") return "";
-  return sanitizeMemoryPayloadText(noEmoji(raw)).replace(/\r\n?/g, "\n").trim().slice(0, maxChars);
-}
-
-function cleanSingleLine(raw: unknown, maxChars: number): string {
-  if (typeof raw !== "string") return "";
-  return sanitizeMemoryPayloadText(noEmoji(raw)).replace(/[\r\n\t]+/g, " ").trim().slice(0, maxChars);
-}
-
-function normalizeTopicKey(raw: unknown): string | undefined {
-  if (typeof raw !== "string") return undefined;
-  const cleaned = cleanSingleLine(raw, ASSISTANT_MEMORY_LIMITS.maxTopicKeyChars)
-    .toLowerCase()
-    .replace(/\s+/g, "-");
-  return cleaned || undefined;
-}
-
-function normalizeLinkedTaskIds(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (const item of raw) {
-    const id = typeof item === "string" ? item.trim() : "";
-    if (!id || !MEMORY_ID_RE.test(id) || seen.has(id)) continue;
-    seen.add(id);
-    out.push(id);
-    if (out.length >= ASSISTANT_MEMORY_LIMITS.maxLinkedTaskIds) break;
-  }
-  return out;
-}
-
-function normalizeMemorySource(raw: unknown, fallbackAt: number): AssistantMemorySource | null {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
-  const r = raw as Record<string, unknown>;
-  const kind = typeof r.kind === "string" ? (r.kind.trim() as AssistantMemorySourceKind) : null;
-  if (!kind || !VALID_SOURCE_KINDS.has(kind)) return null;
-  const deviceId = cleanSingleLine(r.deviceId, ASSISTANT_MEMORY_LIMITS.maxSourceLabelChars) || undefined;
-  const deviceName = cleanSingleLine(r.deviceName, ASSISTANT_MEMORY_LIMITS.maxSourceLabelChars) || undefined;
-  const spaceName = cleanSingleLine(r.spaceName, ASSISTANT_MEMORY_LIMITS.maxSourceLabelChars) || undefined;
-  const agentKey = typeof r.agentKey === "string" ? r.agentKey.trim().slice(0, 160) || undefined : undefined;
-  const agentTitle = cleanSingleLine(r.agentTitle, ASSISTANT_MEMORY_LIMITS.maxSourceLabelChars) || undefined;
-  const harness = cleanSingleLine(r.harness, ASSISTANT_MEMORY_LIMITS.maxSourceLabelChars) || undefined;
-  const sessionKey = typeof r.sessionKey === "string" ? r.sessionKey.trim().slice(0, 160) || undefined : undefined;
-  const taskId = typeof r.taskId === "string" && MEMORY_ID_RE.test(r.taskId.trim()) ? r.taskId.trim() : undefined;
-  const taskTitle = cleanSingleLine(r.taskTitle, ASSISTANT_MEMORY_LIMITS.maxSourceLabelChars) || undefined;
-  const noticeId = typeof r.noticeId === "string" && MEMORY_ID_RE.test(r.noticeId.trim()) ? r.noticeId.trim() : undefined;
-  const excerpt = cleanSingleLine(r.excerpt, ASSISTANT_MEMORY_LIMITS.maxSourceExcerptChars) || undefined;
-  const at = typeof r.at === "number" && Number.isSafeInteger(r.at) && r.at >= 0 ? r.at : fallbackAt;
-  return {
-    kind,
-    ...(deviceId ? { deviceId } : {}),
-    ...(deviceName ? { deviceName } : {}),
-    ...(spaceName ? { spaceName } : {}),
-    ...(agentKey ? { agentKey } : {}),
-    ...(agentTitle ? { agentTitle } : {}),
-    ...(harness ? { harness } : {}),
-    ...(sessionKey ? { sessionKey } : {}),
-    ...(taskId ? { taskId } : {}),
-    ...(taskTitle ? { taskTitle } : {}),
-    ...(noticeId ? { noticeId } : {}),
-    ...(excerpt ? { excerpt } : {}),
-    at,
-  };
-}
-
-function sourceIdentityKey(src: AssistantMemorySource): string {
-  if (src.noticeId) return `${src.kind}:notice:${src.noticeId}`;
-  if (src.kind === "calendar_task" && src.taskId) return `${src.kind}:task:${src.taskId}:${src.at}`;
-  if (src.kind === "agent_turn" && src.agentKey) return `${src.kind}:agent:${src.agentKey}:${src.sessionKey ?? ""}:${src.excerpt ?? ""}`;
-  return `${src.kind}:${src.agentKey ?? ""}:${src.taskId ?? ""}:${src.excerpt ?? ""}:${src.at}`;
-}
-
-function mergeMemorySources(
-  existing: readonly AssistantMemorySource[] | undefined,
-  incoming: readonly AssistantMemorySource[] | undefined,
-): { merged: AssistantMemorySource[]; addedCount: number } {
-  const byKey = new Map<string, AssistantMemorySource>();
-  for (const s of existing ?? []) {
-    byKey.set(sourceIdentityKey(s), s);
-  }
-  let addedCount = 0;
-  for (const s of incoming ?? []) {
-    const key = sourceIdentityKey(s);
-    if (!byKey.has(key)) {
-      addedCount += 1;
-      byKey.set(key, s);
-    } else {
-      const prev = byKey.get(key)!;
-      byKey.set(key, { ...prev, ...s, at: Math.max(prev.at, s.at) });
-    }
-  }
-  const merged = [...byKey.values()]
-    .sort((a, b) => b.at - a.at)
-    .slice(0, ASSISTANT_MEMORY_LIMITS.maxSourcesPerNode);
-  return { merged, addedCount };
-}
-
-function normalizeMemorySources(raw: unknown, fallbackAt: number): AssistantMemorySource[] {
-  if (!Array.isArray(raw)) return [];
-  const parsed: AssistantMemorySource[] = [];
-  for (const item of raw) {
-    const src = normalizeMemorySource(item, fallbackAt);
-    if (src) parsed.push(src);
-  }
-  return mergeMemorySources(undefined, parsed).merged;
-}
-
-function normalizeTags(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (const item of raw) {
-    const tag = cleanSingleLine(item, ASSISTANT_MEMORY_LIMITS.maxTagChars);
-    if (!tag) continue;
-    const key = tag.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(tag);
-    if (out.length >= ASSISTANT_MEMORY_LIMITS.maxTagsPerNode) break;
-  }
-  return out;
-}
-
-function makeMemoryId(prefix: "mem" | "edge"): string {
-  return `${prefix}_${Date.now().toString(36)}_${randomUUID().slice(0, 8)}`;
 }
 
 function toEngineNode(node: StoredMemoryNode): MemoryMeshNodeInput {
@@ -358,6 +198,7 @@ export class MemoryMeshStore {
   private readonly db: DatabaseSync;
   private readonly sealer: Sealer;
   private readonly engine: MemoryMeshEngine;
+  private readonly dismissals: MemoryDismissals;
   private readonly nowFn: () => number;
   private readonly nodes = new Map<string, StoredMemoryNode>();
   private readonly edges = new Map<string, AssistantMemoryEdge>();
@@ -367,6 +208,7 @@ export class MemoryMeshStore {
   constructor(db: DatabaseSync, sealer: Sealer, opts: MemoryMeshStoreOptions = {}) {
     this.db = db;
     this.sealer = sealer;
+    this.dismissals = new MemoryDismissals(db, sealer);
     this.engine = opts.engine ?? new MemoryMeshEngine();
     this.nowFn = opts.now ?? (() => Date.now());
 
@@ -444,6 +286,7 @@ export class MemoryMeshStore {
       if (node && typeof node.id === "string" && typeof node.fact === "string") {
         this.nodes.set(node.id, {
           ...node,
+          ...resolveMemoryMetadata(node),
           tags: Array.isArray(node.tags) ? node.tags : [],
           createdAt: typeof node.createdAt === "number" ? node.createdAt : row.created_at,
           updatedAt: typeof node.updatedAt === "number" ? node.updatedAt : row.updated_at,
@@ -518,9 +361,8 @@ export class MemoryMeshStore {
           fact,
           ...(category ? { category } : {}),
           tags: category ? [category] : [],
-          temporalKind: "stable_preference",
+          ...resolveMemoryMetadata({ category, temporalKind: "stable_preference" }),
           authority: "owner",
-          validity: "current",
           confidence: DEFAULT_CONFIDENCE_BY_AUTHORITY.owner,
           sourceCount: 1,
           pinned: false,
@@ -569,12 +411,20 @@ export class MemoryMeshStore {
       .run(REVISION_SETTING_KEY, JSON.stringify(this.revision));
   }
 
-  private syncEngine(): void {
-    const nodeInputs: MemoryMeshNodeInput[] = [];
-    for (const n of this.nodes.values()) nodeInputs.push(toEngineNode(n));
-    const edgeInputs: MemoryMeshEdgeInput[] = [];
-    for (const e of this.edges.values()) edgeInputs.push(toEngineEdge(e));
-    this.engine.sync(nodeInputs, edgeInputs);
+  /** Scope is an index boundary, not a top-K post-filter. Excluded terms/edges must not
+   * affect lexical statistics, consume slots, or become PPR bridges between projects. */
+  private syncEngine(engine = this.engine, scopes?: readonly string[]): void {
+    const nodes = [...this.nodes.values()].filter(n => isActiveMemory(n, scopes));
+    const ids = new Set(nodes.map(n => n.id));
+    const edges = [...this.edges.values()].filter(e => ids.has(e.sourceId) && ids.has(e.targetId));
+    engine.sync(nodes.map(toEngineNode), edges.map(toEngineEdge));
+  }
+
+  private retrievalEngine(scopes?: readonly string[]): MemoryMeshEngine {
+    if (!scopes || [...this.nodes.values()].every(n => !isActiveMemory(n) || inMemoryScope(n, scopes))) return this.engine;
+    const isolated = new MemoryMeshEngine({ forceFallback: this.engine.backend === "ts-fallback" });
+    this.syncEngine(isolated, scopes);
+    return isolated;
   }
 
   private projectNodes(nowMs: number): Map<string, AssistantMemoryNode> {
@@ -612,7 +462,7 @@ export class MemoryMeshStore {
       byTier[n.tier] += 1;
       byValidity[n.validity] += 1;
       if (n.pinned) pinnedCount += 1;
-      if (n.validity !== "historical") {
+      if (isActiveMemory(n)) {
         if (classifyCoreMemoryBlock(n) !== null) coreNodes += 1;
         else archivalNodes += 1;
       }
@@ -622,13 +472,13 @@ export class MemoryMeshStore {
         n.temporalKind === "stable_preference" ||
         n.temporalKind === "commitment" ||
         n.temporalKind === "understanding";
-      if (isDurable && n.validity !== "historical") durableNodes += 1;
+      if (isDurable && isActiveMemory(n)) durableNodes += 1;
       const isTransientAgentLog =
         !n.pinned &&
         n.authority === "inferred" &&
         (n.temporalKind === "episodic" || n.temporalKind === "current_state") &&
         Boolean(n.sources?.some((s) => s.kind === "agent_turn"));
-      if (isTransientAgentLog && n.validity !== "historical") transientNodes += 1;
+      if (isTransientAgentLog && isActiveMemory(n)) transientNodes += 1;
     }
     const hitSummary = computeMemoryMeshHitSummary(projected.values());
     return {
@@ -704,11 +554,12 @@ export class MemoryMeshStore {
 
     const query = typeof filter.q === "string" ? filter.q.trim() : "";
     let hits: AssistantMemorySearchHit[] | undefined;
-    let list = [...projected.values()];
+    let list = [...projected.values()].filter(n => filter.activeOnly ? isActiveMemory(n, filter.scopes) : inMemoryScope(n, filter.scopes));
 
     if (query) {
       const searched = this.search(query, {
         limit: filter.limit ?? ASSISTANT_MEMORY_LIMITS.maxSearchLimit,
+        scopes: filter.scopes,
         nowMs,
         includeDormant: true,
         includeDisputed: true,
@@ -725,8 +576,9 @@ export class MemoryMeshStore {
     if (filter.tier && VALID_TIERS.has(filter.tier)) {
       list = list.filter((n) => n.tier === filter.tier);
     }
-    if (filter.kind && VALID_TEMPORAL_KINDS.has(filter.kind)) {
-      list = list.filter((n) => n.temporalKind === filter.kind);
+    const filterKind = filter.kind ? normalizeMemoryTemporalKind(filter.kind) : undefined;
+    if (filterKind) {
+      list = list.filter((n) => n.temporalKind === filterKind);
     }
     if (filter.validity && VALID_VALIDITIES.has(filter.validity)) {
       list = list.filter((n) => n.validity === filter.validity);
@@ -797,10 +649,11 @@ export class MemoryMeshStore {
 
   private applyEpistemicEdgeEffectInTx(edge: AssistantMemoryEdge, now: number): void {
     const target = this.nodes.get(edge.targetId);
-    if (!target) return;
+    const source = this.nodes.get(edge.sourceId);
+    if (!target || !source || !isActiveMemory(source) || target.scope !== source.scope) return;
     if (edge.relation === "contradict") {
       // RFC A3: NEVER silently revoke or dispute owner rules or pinned memories.
-      if (target.authority === "owner" || target.pinned) return;
+      if (target.authority === "owner" || target.pinned || target.validity === "historical") return;
       if (target.validity !== "disputed") {
         const updated: StoredMemoryNode = { ...target, validity: "disputed", updatedAt: now };
         this.nodes.set(updated.id, updated);
@@ -813,7 +666,7 @@ export class MemoryMeshStore {
     if (edge.relation === "supersedes") {
       if ((target.authority === "owner" || target.pinned) && edge.origin !== "owner") return;
       if (target.validity !== "historical") {
-        const updated: StoredMemoryNode = { ...target, validity: "historical", updatedAt: now };
+        const updated: StoredMemoryNode = { ...target, validity: "historical", memoryStatus: "superseded", supersededBy: edge.sourceId, updatedAt: now };
         this.nodes.set(updated.id, updated);
         this.db
           .prepare("INSERT OR REPLACE INTO assistant_memories (id, created_at, updated_at, payload) VALUES (?, ?, ?, ?)")
@@ -905,12 +758,12 @@ export class MemoryMeshStore {
   }
 
   private discoverAutoLinksInTx(node: StoredMemoryNode, now: number): AssistantMemoryEdge[] {
-    if (this.nodes.size < 2 || this.edges.size >= ASSISTANT_MEMORY_LIMITS.maxEdges) return [];
+    if (!isActiveMemory(node) || this.nodes.size < 2 || this.edges.size >= ASSISTANT_MEMORY_LIMITS.maxEdges) return [];
     const suggestions = this.engine.suggestAutoLinks(toEngineNode(node), ASSISTANT_MEMORY_LIMITS.maxAutoLinksPerWrite);
     const created: AssistantMemoryEdge[] = [];
     for (const s of suggestions) {
       if (this.edges.size >= ASSISTANT_MEMORY_LIMITS.maxEdges) break;
-      if (!s.targetId || s.targetId === node.id || !this.nodes.has(s.targetId)) continue;
+      if (!s.targetId || s.targetId === node.id || this.nodes.get(s.targetId)?.scope !== node.scope) continue;
       if (this.findEdgeBetween(node.id, s.targetId)) continue;
       const terms = (s.sharedTerms ?? []).slice(0, MAX_AUTO_LINK_SHARED_TERMS_IN_REASON);
       const reason = terms.length ? `共同主题：${terms.join("、")}` : "语义关联";
@@ -935,7 +788,7 @@ export class MemoryMeshStore {
       const mySpaces = new Set((node.sources ?? []).map((s) => s.spaceName?.toLowerCase()).filter((x): x is string => Boolean(x)));
       if (myTasks.size > 0 || myAgents.size > 0 || mySpaces.size > 0) {
         const peers = [...this.nodes.values()]
-          .filter((other) => other.id !== node.id && other.validity !== "historical")
+          .filter((other) => other.id !== node.id && other.scope === node.scope && isActiveMemory(other))
           .sort((a, b) => b.updatedAt - a.updatedAt);
         for (const other of peers) {
           if (created.length >= ASSISTANT_MEMORY_LIMITS.maxAutoLinksPerWrite) break;
@@ -973,7 +826,10 @@ export class MemoryMeshStore {
 
   create(
     input: AssistantMemoryCreateInput,
-    opts: { nowMs?: number; defaultAuthority?: AssistantMemoryAuthority; skipAutoLinks?: boolean; reconcileSemantic?: boolean } = {},
+    opts: {
+      nowMs?: number; defaultAuthority?: AssistantMemoryAuthority; skipAutoLinks?: boolean;
+      reconcileSemantic?: boolean; explicitRemember?: boolean; distinct?: boolean;
+    } = {},
   ): { node: AssistantMemoryNode; edges: AssistantMemoryEdge[]; stats: AssistantMemoryMeshStats; replaced: boolean; action?: "ADD" | "UPDATE" | "NOOP" } {
     const now = this.now(opts.nowMs);
     const fact = cleanText(input?.fact, ASSISTANT_MEMORY_LIMITS.maxFactChars);
@@ -983,8 +839,8 @@ export class MemoryMeshStore {
     const summary = cleanSingleLine(input.summary, ASSISTANT_MEMORY_LIMITS.maxSummaryChars) || undefined;
     const category = cleanSingleLine(input.category, ASSISTANT_MEMORY_LIMITS.maxCategoryChars) || undefined;
     const tags = normalizeTags(input.tags);
-    const temporalKind: AssistantMemoryTemporalKind = input.temporalKind ?? "stable_preference";
-    if (!VALID_TEMPORAL_KINDS.has(temporalKind)) {
+    const temporalKind = normalizeMemoryTemporalKind(input.temporalKind);
+    if (input.temporalKind !== undefined && !temporalKind) {
       throw new ConfigError(400, "bad_request", `无效的记忆类型：${String(input.temporalKind)}`);
     }
     const authority: AssistantMemoryAuthority = input.authority ?? opts.defaultAuthority ?? "owner";
@@ -1001,6 +857,15 @@ export class MemoryMeshStore {
     const falsifiedBy = cleanSingleLine(input.falsifiedBy, MAX_FALSIFIED_BY_CHARS) || undefined;
     const topicKey = normalizeTopicKey(input.topicKey);
     const incomingSources = normalizeMemorySources(input.sources, now);
+    const metadata = resolveMemoryMetadata({
+      scope: input.scope, memoryKind: input.memoryKind, memoryStatus: input.memoryStatus, supersededBy: input.supersededBy,
+      category, temporalKind, sources: incomingSources,
+    });
+    if (metadata.memoryStatus === "forgotten") {
+      throw new ConfigError(400, "bad_request", "请通过遗忘操作移除已有记忆");
+    }
+    const why = cleanSingleLine(input.why, ASSISTANT_MEMORY_LIMITS.maxQuoteChars);
+    const explicit = opts.explicitRemember ?? (authority === "owner" && incomingSources.every(s => s.kind === "manual"));
     const incomingTaskIds = normalizeLinkedTaskIds([
       ...(Array.isArray(input.linkedTaskIds) ? input.linkedTaskIds : []),
       ...incomingSources.map((s) => s.taskId).filter((x): x is string => Boolean(x)),
@@ -1012,8 +877,11 @@ export class MemoryMeshStore {
     //    strictly respecting RFC A3: inferred auto-capture NEVER overwrites an owner or pinned rule.
     // 2) Exact normalized fact match (merges tags, provenance sources, and linked tasks).
     const normFact = fact.toLowerCase();
+    // A provisional observation cannot overwrite a verified fact, even with the same topic key.
+    const peers = opts.distinct || metadata.validity === "historical" ? [] : [...this.nodes.values()].filter(n =>
+      n.scope === metadata.scope && n.memoryStatus === metadata.memoryStatus && n.validity !== "historical");
     const topicMatch = topicKey
-      ? [...this.nodes.values()].find((n) => n.validity !== "historical" && n.topicKey === topicKey)
+      ? peers.find(n => n.topicKey === topicKey)
       : undefined;
     const protectedTopicOwner =
       Boolean(topicMatch) &&
@@ -1021,13 +889,13 @@ export class MemoryMeshStore {
       (topicMatch!.authority === "owner" || topicMatch!.pinned) &&
       topicMatch!.fact.toLowerCase() !== normFact;
     let existing = protectedTopicOwner
-      ? [...this.nodes.values()].find((n) => n.fact.toLowerCase() === normFact)
-      : topicMatch ?? [...this.nodes.values()].find((n) => n.fact.toLowerCase() === normFact);
+      ? peers.find(n => n.fact.toLowerCase() === normFact)
+      : topicMatch ?? peers.find(n => n.fact.toLowerCase() === normFact);
     let reconcileAction: "ADD" | "UPDATE" | "NOOP" = existing ? "UPDATE" : "ADD";
     if (!existing && opts.reconcileSemantic) {
       const decision = decideSemanticReconciliation(
         { fact, category, topicKey, authority },
-        [...this.nodes.values()],
+        peers,
       );
       reconcileAction = decision.action;
       if ((decision.action === "NOOP" || decision.action === "UPDATE") && decision.targetId) {
@@ -1042,6 +910,7 @@ export class MemoryMeshStore {
     let replaced = false;
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      this.dismissals.admit(fact, metadata.scope, explicit);
       if (existing) {
         replaced = true;
         const mergedTags = normalizeTags([...existing.tags, ...tags]);
@@ -1068,9 +937,10 @@ export class MemoryMeshStore {
           ...(summary ? { summary } : existing.summary ? { summary: existing.summary } : {}),
           ...(category ? { category } : existing.category ? { category: existing.category } : {}),
           tags: mergedTags,
-          temporalKind: input.temporalKind ?? existing.temporalKind,
+          ...(input.memoryKind || temporalKind ? metadata : {}),
+          ...(why ? { why } : {}),
           authority: authority === "owner" ? "owner" : existing.authority,
-          validity: "current",
+          validity: metadata.validity,
           confidence: input.confidence !== undefined ? confidence : existing.confidence,
           sourceCount: existing.sourceCount + sourceIncrement,
           pinned: input.pinned !== undefined ? pinned : existing.pinned,
@@ -1091,9 +961,9 @@ export class MemoryMeshStore {
           ...(summary ? { summary } : {}),
           ...(category ? { category } : {}),
           tags: tags.length ? tags : category ? [category] : [],
-          temporalKind,
+          ...metadata,
+          ...(why ? { why } : {}),
           authority,
-          validity: "current",
           confidence,
           sourceCount: Math.max(1, incomingSources.length),
           pinned,
@@ -1179,13 +1049,23 @@ export class MemoryMeshStore {
   update(
     id: string,
     patch: AssistantMemoryPatchInput,
-    opts: { nowMs?: number } = {},
+    opts: { nowMs?: number; explicitRemember?: boolean } = {},
   ): { node: AssistantMemoryNode; edges: AssistantMemoryEdge[]; stats: AssistantMemoryMeshStats } {
     const existing = this.nodes.get(id);
     if (!existing) {
       throw new ConfigError(404, "not_found", "没有找到这条记忆");
     }
     const now = this.now(opts.nowMs);
+    if (patch.memoryStatus === "forgotten") {
+      const { stats } = this.forgetByQuery(id, { nowMs: now });
+      const node: AssistantMemoryNode = {
+        id, fact: "", tags: [], memoryStatus: "forgotten", validity: "historical",
+        temporalKind: existing.temporalKind, authority: existing.authority, confidence: 0, sourceCount: 1,
+        pinned: false, tier: "dormant", attention: 0, version: existing.version, recallCount: 0,
+        createdAt: existing.createdAt, updatedAt: now,
+      };
+      return { node, stats, edges: [] };
+    }
     let nextFact = existing.fact;
     let nextVersion = existing.version;
     let nextEvolution: AssistantMemoryEvolution[] | undefined = existing.evolution ? [...existing.evolution] : undefined;
@@ -1207,7 +1087,8 @@ export class MemoryMeshStore {
       }
     }
 
-    if (patch.temporalKind !== undefined && !VALID_TEMPORAL_KINDS.has(patch.temporalKind)) {
+    const patchedTemporalKind = patch.temporalKind !== undefined ? normalizeMemoryTemporalKind(patch.temporalKind) : undefined;
+    if (patch.temporalKind !== undefined && !patchedTemporalKind) {
       throw new ConfigError(400, "bad_request", `无效的记忆类型：${String(patch.temporalKind)}`);
     }
     if (patch.validity !== undefined && !VALID_VALIDITIES.has(patch.validity)) {
@@ -1259,14 +1140,23 @@ export class MemoryMeshStore {
         ? normalizeLinkedTaskIds(patch.linkedTaskIds)
         : existing.linkedTaskIds;
 
+    const memoryStatus = patch.memoryStatus ?? (patch.supersededBy || patch.validity === "historical" ? "superseded"
+      : patch.validity === "current" ? "active" : existing.memoryStatus);
+    const metadata = resolveMemoryMetadata({
+      scope: patch.scope ?? existing.scope, category: nextCategory, sources: nextSources,
+      memoryKind: patch.memoryKind ?? (patchedTemporalKind ? undefined : existing.memoryKind),
+      temporalKind: patchedTemporalKind ?? (patch.memoryKind ? undefined : existing.temporalKind),
+      memoryStatus, validity: patch.validity ?? (memoryStatus === existing.memoryStatus ? existing.validity : "current"),
+      supersededBy: patch.supersededBy ?? existing.supersededBy,
+    });
     const updated: StoredMemoryNode = {
       ...existing,
+      ...metadata,
       fact: nextFact,
       ...(nextSummary ? { summary: nextSummary } : { summary: undefined }),
       ...(nextCategory ? { category: nextCategory } : { category: undefined }),
       tags: patch.tags !== undefined ? normalizeTags(patch.tags) : existing.tags,
-      temporalKind: patch.temporalKind ?? existing.temporalKind,
-      validity: patch.validity ?? existing.validity,
+      why: patch.why !== undefined ? cleanSingleLine(patch.why, ASSISTANT_MEMORY_LIMITS.maxQuoteChars) || undefined : existing.why,
       confidence: patch.confidence !== undefined ? clampUnit(Number(patch.confidence)) : existing.confidence,
       sourceCount: existing.sourceCount + (sourceMerge?.addedCount ?? 0),
       pinned: patch.pinned !== undefined ? patch.pinned === true : existing.pinned,
@@ -1281,6 +1171,8 @@ export class MemoryMeshStore {
       ...(nextEvolution?.length ? { evolution: nextEvolution } : {}),
     };
     // Strip explicit undefined optional keys for compact sealed JSON.
+    if (updated.memoryStatus !== "superseded") delete updated.supersededBy;
+    if (updated.why === undefined) delete updated.why;
     if (updated.summary === undefined) delete updated.summary;
     if (updated.category === undefined) delete updated.category;
     if (updated.sourceQuote === undefined) delete updated.sourceQuote;
@@ -1292,6 +1184,7 @@ export class MemoryMeshStore {
 
     this.db.exec("BEGIN IMMEDIATE");
     try {
+      this.dismissals.admit(nextFact, metadata.scope, opts.explicitRemember === true);
       this.db
         .prepare("INSERT OR REPLACE INTO assistant_memories (id, created_at, updated_at, payload) VALUES (?, ?, ?, ?)")
         .run(updated.id, updated.createdAt, updated.updatedAt, this.sealJson(updated));
@@ -1350,13 +1243,26 @@ export class MemoryMeshStore {
     return { ok: true, removedId: id, stats: this.stats(now) };
   }
 
-  deleteByQuery(idOrKeywordRaw: string, opts: { nowMs?: number } = {}): { removed: number; stats: AssistantMemoryMeshStats } {
+  rememberForgotten(fact: string, scope: string, nowMs: number): void {
+    this.dismissals.remember(fact, scope, nowMs);
+  }
+
+  isForgotten(fact: string, scope?: string): boolean {
+    return this.dismissals.has(fact, scope);
+  }
+
+  forgetByQuery(query: string, opts: { nowMs?: number; scopes?: readonly string[] } = {}) {
+    return this.deleteByQuery(query, { ...opts, soft: true });
+  }
+
+  deleteByQuery(idOrKeywordRaw: string, opts: { nowMs?: number; soft?: boolean; scopes?: readonly string[] } = {}): { removed: number; stats: AssistantMemoryMeshStats } {
     const q = idOrKeywordRaw.trim().toLowerCase();
     const now = this.now(opts.nowMs);
     if (!q) return { removed: 0, stats: this.stats(now) };
     const matchedIds: string[] = [];
     for (const n of this.nodes.values()) {
-      if (n.id.toLowerCase() === q || n.fact.toLowerCase().includes(q)) {
+      if (!inMemoryScope(n, opts.scopes)) continue;
+      if (this.nodes.has(idOrKeywordRaw) ? n.id === idOrKeywordRaw : n.id.toLowerCase() === q || n.fact.toLowerCase().includes(q)) {
         matchedIds.push(n.id);
       }
     }
@@ -1367,6 +1273,11 @@ export class MemoryMeshStore {
       const delEdge = this.db.prepare("DELETE FROM assistant_memory_edges WHERE source_id = ? OR target_id = ?");
       const dead = new Set(matchedIds);
       for (const id of matchedIds) {
+        if (opts.soft) {
+          const node = this.nodes.get(id)!;
+          this.dismissals.remember(node.fact, node.scope!, now);
+          for (const old of node.evolution ?? []) this.dismissals.remember(old.previousFact, node.scope!, now);
+        }
         delMem.run(id);
         delEdge.run(id, id);
         this.nodes.delete(id);
@@ -1452,7 +1363,7 @@ export class MemoryMeshStore {
     );
 
     const rawHits = query
-      ? this.engine.search(query, {
+      ? this.retrievalEngine(opts.scopes).search(query, {
           limit,
           nowMs: now,
           includeDormant: opts.includeDormant,
@@ -1527,8 +1438,13 @@ export class MemoryMeshStore {
    * Record real reply/tool utilization (`usefulCount`, `lastUsedAt`) for memories that genuinely
    * contributed to a turn — strictly NEVER modifying `confidence` or `sourceCount` (RFC A1).
    */
-  recordUsefulHits(ids: readonly string[], nowMs = this.now()): number {
-    const validIds = [...new Set(ids)].filter((id) => this.nodes.has(id));
+  recordUsefulHits(ids: readonly string[], nowMs = this.now(), opts: { exposedIds?: readonly string[] } = {}): number {
+    const explicit = new Set(ids);
+    const silent = (opts.exposedIds ?? []).filter(id => {
+      const node = this.nodes.get(id);
+      return node && isSilentMemoryRule(node);
+    });
+    const validIds = [...new Set([...ids, ...silent])].filter(id => this.nodes.has(id) && isActiveMemory(this.nodes.get(id)!));
     if (validIds.length === 0) return 0;
     this.db.exec("BEGIN IMMEDIATE");
     try {
@@ -1539,8 +1455,9 @@ export class MemoryMeshStore {
         const prev = this.nodes.get(id)!;
         const next: StoredMemoryNode = {
           ...prev,
-          usefulCount: (prev.usefulCount ?? 0) + 1,
-          lastUsedAt: nowMs,
+          ...(explicit.has(id)
+            ? { usefulCount: (prev.usefulCount ?? 0) + 1, lastUsedAt: nowMs }
+            : { silentExposureCount: (prev.silentExposureCount ?? 0) + 1 }),
         };
         updateMem.run(next.id, next.createdAt, next.updatedAt, this.sealJson(next));
         this.nodes.set(id, next);
@@ -1590,7 +1507,7 @@ export class MemoryMeshStore {
         if (prev.temporalKind !== "episodic" && prev.temporalKind !== "current_state") continue;
         if (!prev.sources?.some((s) => s.kind === "agent_turn")) continue;
         if (now - prev.updatedAt < maxAgeMs) continue;
-        const next: StoredMemoryNode = { ...prev, validity: "historical" };
+        const next: StoredMemoryNode = { ...prev, validity: "historical", memoryStatus: "superseded" };
         updateMem.run(next.id, next.createdAt, next.updatedAt, this.sealJson(next));
         this.nodes.set(next.id, next);
         archived += 1;
@@ -1599,7 +1516,7 @@ export class MemoryMeshStore {
       // 2. Semantic deduplication among remaining active nodes (stronger survivor absorbs weaker duplicate).
       const authorityRank = (a: AssistantMemoryAuthority): number => (a === "owner" ? 3 : a === "assistant" ? 2 : 1);
       const active = [...this.nodes.values()]
-        .filter((n) => n.validity !== "historical")
+        .filter(n => isActiveMemory(n))
         .sort(
           (a, b) =>
             Number(b.pinned) - Number(a.pinned) ||
@@ -1614,7 +1531,7 @@ export class MemoryMeshStore {
         if (supersededIds.has(keep.id)) continue;
         for (let j = i + 1; j < active.length; j += 1) {
           const dup = active[j]!;
-          if (supersededIds.has(dup.id)) continue;
+          if (dup.scope !== keep.scope || supersededIds.has(dup.id)) continue;
           // RFC A3: never auto-archive pinned or owner memories during background consolidation.
           if (dup.pinned || dup.authority === "owner") continue;
           const overlap = computeSemanticOverlap(keep.fact, dup.fact);
@@ -1650,7 +1567,7 @@ export class MemoryMeshStore {
             ...(mergedTaskIds.length ? { linkedTaskIds: mergedTaskIds } : {}),
             updatedAt: Math.max(latestKeep.updatedAt, dup.updatedAt),
           };
-          const nextDup: StoredMemoryNode = { ...dup, validity: "historical" };
+          const nextDup: StoredMemoryNode = { ...dup, validity: "historical", memoryStatus: "superseded", supersededBy: nextKeep.id };
           updateMem.run(nextKeep.id, nextKeep.createdAt, nextKeep.updatedAt, this.sealJson(nextKeep));
           updateMem.run(nextDup.id, nextDup.createdAt, nextDup.updatedAt, this.sealJson(nextDup));
           this.nodes.set(nextKeep.id, nextKeep);
@@ -1766,6 +1683,7 @@ export class MemoryMeshStore {
         removedEdges += 1;
       }
 
+      if (!keepOwnerPinned) this.dismissals.clear();
       this.admissionBlockedCount = 0;
       this.persistRevisionInTx();
       this.db.exec("COMMIT");
@@ -1828,7 +1746,7 @@ export class MemoryMeshStore {
         "INSERT OR REPLACE INTO assistant_memories (id, created_at, updated_at, payload) VALUES (?, ?, ?, ?)",
       );
       for (const prev of targets) {
-        const next: StoredMemoryNode = { ...prev, validity: "historical" };
+        const next: StoredMemoryNode = { ...prev, validity: "historical", memoryStatus: "superseded" };
         updateMem.run(next.id, next.createdAt, next.updatedAt, this.sealJson(next));
         this.nodes.set(next.id, next);
       }
@@ -1852,7 +1770,7 @@ export class MemoryMeshStore {
     now: number,
     opts: { coreOnly?: boolean; coreExposureIds?: ReadonlySet<string> },
   ): number {
-    const validIds = [...new Set(recalledIds)].filter((id) => this.nodes.has(id));
+    const validIds = [...new Set(recalledIds)].filter(id => this.nodes.has(id) && isActiveMemory(this.nodes.get(id)!));
     const countIds = validIds.filter((id) => !opts.coreExposureIds?.has(id));
     const topIds = opts.coreOnly ? [] : validIds.slice(0, CO_RECALL_MAX_PAIR_NODES);
     if (!countIds.length && topIds.length < 2) return 0;
@@ -1882,6 +1800,7 @@ export class MemoryMeshStore {
         for (let j = i + 1; j < topIds.length; j += 1) {
           const a = topIds[i]!;
           const b = topIds[j]!;
+          if (this.nodes.get(a)?.scope !== this.nodes.get(b)?.scope) continue;
           const hasConflicting =
             this.findEdgeBetween(a, b, "contradict") || this.findEdgeBetween(a, b, "supersedes");
           if (hasConflicting) continue;

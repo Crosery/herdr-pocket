@@ -5,8 +5,13 @@ import {
 import type { AssistantHost } from "./assistant.ts";
 
 type Directory = readonly AcpHarnessInfoView[];
-type HostSnapshot = { device: Device; rows?: Directory; failed?: boolean };
+type HostSnapshot = { device: Device; rows?: Directory; failed?: boolean; staleCache?: boolean };
 export type AcpDestination = Device | AcpRouteFailure | undefined;
+export interface PooledAcpCandidate {
+  device: Device;
+  harness: AcpHarnessInfoView;
+  staleCache: boolean;
+}
 const routingMessages = {
   owner: "本轮使用的电脑已离线或更换",
   pin: "指定的电脑已离线，请重新选择电脑",
@@ -40,18 +45,24 @@ function candidates(host: AssistantHost, pin?: string) {
 }
 
 async function inspect(host: AssistantHost, device: Device, multi: boolean, zero = false): Promise<HostSnapshot> {
+  const cachedRows = host.acpHarnesses?.(device.id);
+  const warmFallback = (): HostSnapshot =>
+    cachedRows?.length && cachedRows.some(usable)
+      ? { device, rows: cachedRows, staleCache: true }
+      : { device, failed: true };
   try {
-    let rows = host.acpHarnesses?.(device.id);
+    let rows = cachedRows;
     if (host.resolveAcpHarnesses) {
       const found = await host.resolveAcpHarnesses(device.id, multi);
       if (found.length) rows = found;
+      else if (cachedRows?.length && cachedRows.some(usable)) return { device, rows: cachedRows, staleCache: true };
       else if (multi) return { device, failed: true };
     } else if (!rows && (multi || zero)) {
       rows = (await host.call(device.id, "acp.harnesses", {}, ACP_ZERO_STATE_DISCOVERY_TIMEOUT_MS)).harnesses;
     }
     return { device, rows };
   } catch {
-    return { device, failed: true };
+    return warmFallback();
   }
 }
 
@@ -59,17 +70,50 @@ function usable(row: AcpHarnessInfoView): boolean {
   return Boolean(row?.id?.trim() && row.available && !acpCatalogIssue(row));
 }
 
-/** Auto-configuration uses exactly one computer's harness IDs. A backup
- * installed only on another host is not a valid fallback for this RPC. */
+/**
+ * Pools healthy ACP `(device, harness)` candidates across ALL online host devices, falling back
+ * to warm cached healthy harnesses whenever a busy host's 2.5s `acp.harnesses` probe times out.
+ */
+export async function poolHealthyAcpCandidates(
+  host: AssistantHost,
+  opts?: { pinDeviceId?: string; preferredHarness?: string; signal?: AbortSignal },
+): Promise<PooledAcpCandidate[]> {
+  const pin = opts?.pinDeviceId?.trim();
+  const hosts = candidates(host, pin);
+  if (!hosts.length) return [];
+  const snapshots = await Promise.all(hosts.map(d => inspect(host, d, hosts.length > 1, true)));
+  if (opts?.signal?.aborted) throw new Error("cancelled");
+  const pref = opts?.preferredHarness?.trim().toLowerCase();
+  const pooled: PooledAcpCandidate[] = [];
+  for (const snap of snapshots) {
+    if (snap.failed || !snap.rows?.length || !sameAcpOwner(host, snap.device)) continue;
+    for (const h of snap.rows) {
+      if (!usable(h)) continue;
+      pooled.push({ device: snap.device, harness: h, staleCache: Boolean(snap.staleCache) });
+    }
+  }
+  pooled.sort((a, b) =>
+    Number(a.staleCache) - Number(b.staleCache) ||
+    Number(b.harness.health === "healthy") - Number(a.harness.health === "healthy") ||
+    Number(Boolean(pref && b.harness.id.toLowerCase() === pref)) - Number(Boolean(pref && a.harness.id.toLowerCase() === pref)) ||
+    Number(Boolean(b.harness.models?.length)) - Number(Boolean(a.harness.models?.length)),
+  );
+  return pooled;
+}
+
+/** Auto-configuration uses one computer's harness IDs from the healthiest online host. */
 export async function discoverAcpDefault(host: AssistantHost) {
   const hosts = candidates(host);
   const snapshots = await Promise.all(hosts.map(d => inspect(host, d, hosts.length > 1, true)));
-  const ready = snapshots.flatMap(({ device, rows }) => {
+  const ready = snapshots.flatMap(({ device, rows, staleCache }) => {
     if (!rows?.length || !sameAcpOwner(host, device)) return [];
     const choices = rows.filter(usable);
-    return choices.length ? [{ device, choices, live: choices.some(h => h.health === "healthy") }] : [];
+    return choices.length
+      ? [{ device, choices, live: choices.some(h => h.health === "healthy"), fresh: !staleCache }]
+      : [];
   });
-  const best = ready.find(s => s.live) ?? ready[0];
+  ready.sort((a, b) => Number(b.fresh) - Number(a.fresh) || Number(b.live) - Number(a.live));
+  const best = ready[0];
   if (!best) return;
   const {device,choices} = best;
   const primary = choices.find(h => h.health === "healthy") ?? choices[0]!;
@@ -88,12 +132,31 @@ export class AcpDeviceRouter {
   private readonly host: AssistantHost;
   private readonly sticky: boolean;
   private selected?: HostSnapshot;
+  private snapshots: HostSnapshot[] = [];
   constructor(host: AssistantHost, sticky: boolean) {
     this.host = host;
     this.sticky = sticky;
   }
   directory(id: string) {
-    return this.selected?.device.id === id ? this.selected.rows : undefined;
+    return this.snapshots.find(s => s.device.id === id)?.rows ??
+      (this.selected?.device.id === id ? this.selected.rows : undefined);
+  }
+
+  /** All inspected healthy `(device, harness)` candidates pooled across online hosts in this turn. */
+  healthyPool(): PooledAcpCandidate[] {
+    const out: PooledAcpCandidate[] = [];
+    for (const snap of this.snapshots) {
+      if (snap.failed || !snap.rows?.length || !sameAcpOwner(this.host, snap.device)) continue;
+      for (const h of snap.rows) {
+        if (!usable(h)) continue;
+        out.push({ device: snap.device, harness: h, staleCache: Boolean(snap.staleCache) });
+      }
+    }
+    return out.sort((a, b) =>
+      Number(a.staleCache) - Number(b.staleCache) ||
+      Number(b.harness.health === "healthy") - Number(a.harness.health === "healthy") ||
+      Number(Boolean(b.harness.models?.length)) - Number(Boolean(a.harness.models?.length)),
+    );
   }
 
   async resolve(cfg: AssistantAcpConfig, signal?: AbortSignal): Promise<AcpDestination> {
@@ -106,10 +169,11 @@ export class AcpDeviceRouter {
     if (!hosts.length) return pin ? new AcpRouteFailure("pin") : undefined;
     const snapshots = await Promise.all(hosts.map(d => inspect(this.host, d, hosts.length > 1)));
     if (signal?.aborted) throw new Error("cancelled");
+    this.snapshots = snapshots;
     const reasons = new Set<RouteIssue>();
     const targetModel = cfg.model?.trim();
     const ranked = snapshots.flatMap(snapshot => {
-      const {device, rows, failed} = snapshot;
+      const {device, rows, failed, staleCache} = snapshot;
       if (!sameAcpOwner(this.host, device)) { reasons.add("offline"); return []; }
       if (failed || (hosts.length > 1 && !rows?.length)) { reasons.add("probe"); return []; }
       const match = rows?.find(h => h.id === cfg.harness);
@@ -122,10 +186,10 @@ export class AcpDeviceRouter {
       // Legacy hosts and user-entered model IDs remain usable. An exact
       // match includes the provider: never equate two same-named suffixes.
       const exact = !targetModel || match?.models?.some(m => m.id === targetModel);
-      return [{snapshot, advertised: Boolean(match), exact: Boolean(exact),
+      return [{snapshot, fresh: !staleCache, advertised: Boolean(match), exact: Boolean(exact),
         verified: match?.health === "healthy", listed: Boolean(match?.models?.length)}];
     });
-    ranked.sort((a,b) => Number(b.advertised) - Number(a.advertised) ||
+    ranked.sort((a,b) => Number(b.fresh) - Number(a.fresh) || Number(b.advertised) - Number(a.advertised) ||
       Number(b.exact) - Number(a.exact) || Number(b.verified) - Number(a.verified) ||
       Number(b.listed) - Number(a.listed));
     if (!ranked.length) return new AcpRouteFailure(...reasons);

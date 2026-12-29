@@ -187,31 +187,103 @@ function measure(selector) {
     const el = [...document.querySelectorAll(selector)].find(visible);
     if (!el || el.matches(':disabled,[aria-disabled="true"]')) return null;
     el.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
+    // At a fractional scroll boundary the nearest edge can still be clipped. Scroll to the
+    // middle of the actual list and remeasure; the same strict hit and clipping gate applies.
+    if (rect(el).clipped) el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
     return rect(el);
   }
   const bars = [...document.querySelectorAll(".v3-asst-topbar")].filter(visible);
   if (bars.length !== 1) throw new Error(`Expected one visible assistant topbar, found ${bars.length}`);
   const bar = bars[0];
-  const center = bar.querySelector(".v3-asst-switcher") ?? bar.querySelector('[data-testid="assistant-profile-toggle"]');
-  if (!center || !visible(center)) throw new Error("Missing center control");
+  const center = bar.querySelector(":scope > .v3-asst-topbar-left > .v3-asst-switcher");
+  const tools = bar.querySelector(":scope > .v3-asst-topbar-right");
+  if (!center || !visible(center) || !tools || !visible(tools) || bar.querySelectorAll(".v3-asst-switcher").length !== 1 ||
+      bar.querySelector(".v3-asst-topbar-sep,.radio-hud-readout")) throw new Error("Expected one left switcher and right tools");
+  const groups = [...tools.querySelectorAll(':scope > .v3-asst-tools[role="group"]')];
+  const actions = groups.flatMap(group => [...group.querySelectorAll(":scope > button")]);
+  const order = [".v3-asst-call", '[data-testid="assistant-open-tasks-btn"]', '[data-testid="assistant-profile-toggle"]',
+    '[data-testid="assistant-inline-config-btn"]', '[aria-haspopup="menu"]'];
+  if (groups.length !== 2 || actions.length !== order.length || !order.every((selector, i) =>
+    actions[i].matches(selector) && actions[i].parentElement === groups[i < 3 ? 0 : 1])) throw new Error("Unexpected action groups");
+  const divider = tools.querySelector(":scope > .v3-asst-tool-divider")?.getBoundingClientRect();
+  if (divider?.width !== 1 || divider.height !== 14 || groups[0].getBoundingClientRect().right > divider.left ||
+      groups[1].getBoundingClientRect().left < divider.right) throw new Error("Missing or misplaced tool divider");
+  const bounds = bar.getBoundingClientRect();
+  const wideLabels = innerWidth >= 780 && bounds.width >= 680;
+  for (const key of center.querySelectorAll("button")) {
+    const label = key.querySelector(".v3-asst-tab-label");
+    if (!key.ariaLabel || !label || !!visible(label) !== wideLabels || label.textContent !== key.ariaLabel ||
+        (wideLabels && key.scrollWidth > key.clientWidth)) throw new Error("Missing or clipped view label");
+  }
   const controls = 'button,a[href],input,select,[role="button"],[role="tab"],[role="switch"],[role="menuitem"],[tabindex="0"]';
   const items = [...bar.querySelectorAll(controls)].filter(el => {
     const ancestor = el.parentElement.closest(controls);
     return visible(el) && (!ancestor || !bar.contains(ancestor));
   }).map(rect);
   const tabs = [...center.querySelectorAll("button")].filter(visible).map(rect);
+  const selected = center.querySelector('button[aria-pressed="true"]');
+  const highlight = center.querySelector('.v3-asst-switcher-droplet[data-visible="1"]');
+  const activeKey = selected && rect(selected);
+  const indicator = highlight && rect(highlight);
   const avatarEl = document.querySelector('[data-testid="assistant-stage-profile"] .asst-bighead-frame') ??
     document.querySelector('[data-testid="assistant-stage-profile"]');
   const avatar = avatarEl && visible(avatarEl) ? rect(avatarEl) : null;
-  return { bar: rect(bar), center: rect(center), avatar, items, tabs, width: innerWidth, height: innerHeight, theme: document.documentElement.dataset.theme };
+  const inset = getComputedStyle(bar);
+  const overlay = document.documentElement.matches('[data-titlebar="overlay"]:not([data-fullscreen])');
+  const windowInset = overlay ? parseFloat(inset.getPropertyValue("--tl-safe-left") || "88") : 0;
+  const brand = [...document.querySelectorAll(".v3-brand button")].filter(visible);
+  const safeLeft = Math.max(bounds.left, windowInset, ...brand.map(key => key.getBoundingClientRect().right));
+  const banner = document.querySelector(".pk-quota-alert-dock.is-assistant .pk-quota-alert-card");
+  const notice = banner && visible(banner) ? {
+    box: rect(banner), buttons: [...banner.querySelectorAll("button")].filter(visible).map(rect),
+    avoid: [...document.querySelectorAll(".v3-asst-topbar,.asst-stage-caption,.asst-bighead-frame,.ap-dock,.v3-asst-body > .v3-dot-card,.v3-asst-body > .v3-dot-drawer,.v3-asst-center .asst-stage-lower")].filter(visible).map(rect),
+  } : null;
+  const docking = { tools: rect(tools), notice, safeLeft, start: bounds.left + parseFloat(inset.paddingLeft),
+    end: bounds.right - parseFloat(inset.paddingRight), actionCount: actions.filter(visible).length,
+    restored: !!tools.querySelector(':scope > [data-testid="assistant-pip-restore-btn"]') };
+  // In a collision the portrait stays full size and centers in the remaining area. Use the
+  // actual phone and drawer edges, independently of the portrait's own CSS/padding.
+  const body = avatarEl?.closest('.v3-asst-body[data-anchor-fit="compact-safe"]:not(.is-exclusive)');
+  const right = body?.querySelector(":scope > :is(.v3-dot-drawer,.v3-dot-card,.v3-asst-inline-browser)");
+  const left = body?.querySelector(":scope > .ap-dock");
+  const phoneGapPx = 16; // ASSISTANT_PHONE_GAP
+  const safeTrack = body && (right || left) ? {
+    left: left ? left.getBoundingClientRect().right + phoneGapPx : bar.getBoundingClientRect().left,
+    right: (right ?? bar).getBoundingClientRect()[right ? "left" : "right"],
+  } : null;
+  return { bar: rect(bar), center: rect(center), avatar, safeTrack, items, tabs, activeKey, indicator, docking, width: innerWidth, height: innerHeight, theme: document.documentElement.dataset.theme };
 }
 
-export function auditGeometry({ width, height, bar, center, items }) {
+export function auditGeometry({ width, height, bar, center, items, docking, tabs }) {
   const inside = r => r.left >= 0 && r.right <= width && r.top >= 0 && r.bottom <= height &&
     r.left < r.right && r.top < r.bottom && !r.clipped;
   if (!inside(bar) || !inside(center) || center.left < bar.left || center.right > bar.right) throw new Error(`clipped bar or center: ${JSON.stringify({ bar, center })}`);
-  const offset = Math.abs(center.left + center.right - bar.left - bar.right) / 2;
-  if (offset > CENTER_LIMIT_PX) throw new Error(`center offset ${offset}px exceeds ${CENTER_LIMIT_PX}px`);
+  let offset = Math.abs(center.left + center.right - bar.left - bar.right) / 2;
+  if (docking) {
+    const { tools, notice, safeLeft, start, end, actionCount, restored } = docking;
+    if (notice) {
+      const { box, buttons, avoid } = notice;
+      if (!inside(box) || buttons.some(button => !inside(button) || !button.hit)) throw new Error("clipped or obstructed quota notice");
+      for (const r of avoid) {
+        if (box.left < r.right && r.left < box.right && box.top < r.bottom && r.top < box.bottom)
+          throw new Error("quota notice overlaps " + r.name.slice(0, 48));
+      }
+    }
+    if (!inside(tools) || tools.right > bar.right || tools.top < bar.top || tools.bottom > bar.bottom ||
+        center.top < bar.top || center.bottom > bar.bottom || !(center.left >= safeLeft && center.right < tools.left))
+      throw new Error("unsafe left navigation or right tools");
+    const midpoint = (bar.left + bar.right) / 2;
+    // The full desktop toolbar reserves 14px per edge before window insets.
+    const edgePadding = 14;
+    if (Math.max(safeLeft - bar.left + center.right - center.left, tools.right - tools.left) + edgePadding <= (bar.right - bar.left) / 2 &&
+        (center.right > midpoint || tools.left < midpoint)) throw new Error("occupied drag region");
+    offset = Math.max(Math.abs(center.left - start), Math.abs(tools.right - end),
+      Math.abs(center.top + center.bottom - bar.top - bar.bottom) / 2,
+      Math.abs(tools.top + tools.bottom - bar.top - bar.bottom) / 2);
+    if (!(offset < 1)) throw new Error(`topbar docking offset ${offset}px`);
+    if (actionCount !== (bar.right - bar.left <= 480 ? 3 : 5) || items.length !== tabs.length + actionCount + Number(restored))
+      throw new Error("Unexpected topbar action count");
+  } else if (offset > CENTER_LIMIT_PX) throw new Error(`center offset ${offset}px exceeds ${CENTER_LIMIT_PX}px`);
   if (!items.some(r => r.left >= center.right)) throw new Error("Missing topbar side controls");
   for (const [i, a] of items.entries()) {
     if (!inside(a) || a.left < bar.left || a.right > bar.right || a.top < bar.top || a.bottom > bar.bottom)
@@ -228,8 +300,11 @@ export function auditGeometry({ width, height, bar, center, items }) {
 
 // Sample only the requested surface (or its actual dialog shell), never a spinner, hover, or child button.
 // Start before mouse-down so a transient nested modal cannot be missed by the eventual DOM check.
-export function observeInteraction(selector, modal = ".pk-modal,.pk-dialog") {
-  let modalAdded = document.querySelectorAll(modal).length;
+export function observeInteraction(selector, modal = ".pk-modal,.pk-dialog", phoneOrigin) {
+  // On narrow stages management starts inside the phone. Exclude that specific pre-existing
+  // sheet, never newly mounted dialogs; the final drawer must still have zero modals.
+  const departing = phoneOrigin && document.querySelector(phoneOrigin)?.closest(".ap-modal-sheet");
+  let modalAdded = [...document.querySelectorAll(modal)].filter(el => el !== departing).length;
   const observe = records => {
     for (const record of records) {
       for (const node of record.addedNodes) if (node.nodeType === Node.ELEMENT_NODE) {
@@ -411,10 +486,33 @@ export function auditAssistantStageClickFlash({
   return { clickFlashClean: true };
 }
 
-export function auditAssistantNavigation({ bar, center, tabs, avatar }) {
-  if (tabs.length !== 3) throw new Error(`Expected three assistant tabs, got ${tabs.length}`);
+export function auditAssistantNavigation({ bar, center, tabs, avatar, safeTrack, activeKey, indicator, docking }) {
   const midpoint = r => (r.left + r.right) / 2;
   const width = r => r.right - r.left;
+  if (docking) {
+    if (tabs.length < 3 || tabs.length > 4) throw new Error(`Expected 3 or 4 assistant icon tabs, got ${tabs.length}`);
+    for (const [index, tab] of tabs.entries()) {
+      if (!tab.hit) throw new Error("obstructed assistant tab");
+      if (tab.clipped || tab.left < center.left - 0.5 || tab.right > center.right + 0.5 || tab.top < center.top - 0.5 || tab.bottom > center.bottom + 0.5 ||
+          !(width(tab) >= 24 && tab.bottom - tab.top >= 24)) throw new Error("clipped or undersized assistant tab");
+      if (index && tabs[index - 1].right > tab.left + 0.5) throw new Error("overlap or unordered assistant tabs");
+    }
+    const widthSpread = Math.max(...tabs.map(width)) - Math.min(...tabs.map(width));
+    const rowSpread = Math.max(...tabs.map(t => t.top)) - Math.min(...tabs.map(t => t.top));
+    if (widthSpread > 1 || rowSpread > 1) throw new Error(`uneven assistant icon tabs (widthSpread=${widthSpread}px, rowSpread=${rowSpread}px)`);
+    const hudCenterError = Math.abs(midpoint(center) - (midpoint(tabs[0]) + midpoint(tabs.at(-1))) / 2);
+    if (!(hudCenterError < 1)) throw new Error(`asymmetric HUD: ${hudCenterError}px off its own axis`);
+    const indicatorError = activeKey && indicator ? Math.max(Math.abs(midpoint(activeKey) - midpoint(indicator)),
+      Math.abs(width(activeKey) - width(indicator)), Math.abs(activeKey.top - indicator.top), Math.abs(activeKey.bottom - indicator.bottom)) : 0;
+    if (!!activeKey !== !!indicator || !(indicatorError < 1)) throw new Error(`misaligned assistant tab indicator: ${indicatorError}px`);
+    const track = safeTrack ?? bar;
+    if (avatar && (avatar.hit === false || avatar.clipped || avatar.left < track.left || avatar.right > track.right))
+      throw new Error("clipped or obstructed assistant portrait");
+    const avatarOffset = avatar ? Math.abs(midpoint(track) - midpoint(avatar)) : 0;
+    if (avatar && !(avatarOffset <= 2)) throw new Error(`stage/avatar center offset ${avatarOffset}px exceeds 2px`);
+    return { tabCount: tabs.length, widthSpread, rowSpread, avatarOffset, hudCenterError, indicatorError };
+  }
+  if (tabs.length !== 3) throw new Error(`Expected three assistant tabs, got ${tabs.length}`);
   const [a, b, c] = tabs;
   for (const [index, tab] of tabs.entries()) {
     if (!tab.hit) throw new Error("obstructed assistant tab");
@@ -508,7 +606,7 @@ async function exercise(send, url, { server, probes }, dir, report) {
     for (const type of ["keyDown", "keyUp"]) await send("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
     await settle();
   };
-  const click = async (label, selector, expected, { motion, panel, overlay, title, workbench } = {}) => {
+  const click = async (label, selector, expected, { motion, panel, overlay, title, workbench, phoneHandoff } = {}) => {
     const point = await until(`${label} button ${selector}`, () => evaluate(`(${measure})(${JSON.stringify(selector)})`));
     if (!point.hit || point.clipped || point.left < 0 || point.top < 0 || point.right > width || point.bottom > height)
       throw new Error(`Cannot click ${label}: ${JSON.stringify(point)}`);
@@ -516,7 +614,7 @@ async function exercise(send, url, { server, probes }, dir, report) {
     if (title && !point.text.includes(title)) report.violations.push(`${label}: expected label ${title}, got ${point.text}`);
     const { x, y } = point;
     const entry = { label, selector, x, y };
-    if (motion || panel) await evaluate(`(${observeInteraction})(${JSON.stringify(motion ?? null)})`);
+    if (motion || panel) await evaluate(`(${observeInteraction})(${JSON.stringify(motion ?? null)}, undefined, ${JSON.stringify(phoneHandoff ? selector : null)})`);
     await send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
     for (const type of ["mousePressed", "mouseReleased"]) {
       await send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
@@ -524,7 +622,7 @@ async function exercise(send, url, { server, probes }, dir, report) {
     report.clicks.push(entry);
     await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0 });
     const modal = ".pk-modal,.pk-dialog";
-    await until(`${label} state change`, () => evaluate(panel ? `(${expected}) || ${visible(modal)}` : expected));
+    await until(`${label} state change`, () => evaluate(panel && !phoneHandoff ? `(${expected}) || ${visible(modal)}` : expected));
     await settle();
     entry.changed = await evaluate(expected);
     if (motion || panel) Object.assign(entry, await evaluate("window.finishQaProbe()"));
@@ -766,16 +864,16 @@ async function exercise(send, url, { server, probes }, dir, report) {
     report.clickFlash = flashSummary;
     verify("stage-click-flash", () => auditAssistantStageClickFlash(flashSummary));
     await shot("chat", "assistant");
-    // Verify simplified 3-tab center switcher labels (对话 / 记忆 / 能力) and zero retired copy or ugly sidebar sleeping block
+    // Verify the left switcher accessible labels (对话 / 记忆 / 能力) and zero retired copy or ugly sidebar sleeping block
     const navCheck = await evaluate(`(() => {
-      const labels = Array.from(document.querySelectorAll('.v3-asst-switcher button'), b => b.textContent.trim());
+      const labels = Array.from(document.querySelectorAll('.v3-asst-switcher button'), b => (b.getAttribute('aria-label') || b.textContent || '').trim());
       const hasUglySleeping = Boolean(document.querySelector('[data-testid="sidebar-sleeping-sessions"]'));
       const removedClutter = ['mode-switch-work', 'assistant-sources-open-btn', 'tea-dock-pill'].filter(id => Boolean(document.querySelector('[data-testid="' + id + '"]')));
       const text = document.body.innerText || '';
       const banned = ['\u8fde\u63a5\u5668', '\u5b9a\u65f6\u4e0e\u8fde\u63a5', '\u5de5\u5177\u7bb1', '\u914d\u7f6e'].filter(w => text.includes(w));
       return { labels, hasUglySleeping, removedClutter, banned };
     })()`);
-    if (navCheck.labels.join("/") !== "对话/记忆/能力") throw new Error(`Unexpected center switcher tabs: ${navCheck.labels.join("/")}`);
+    if (navCheck.labels.slice(0, 3).join("/") !== "对话/记忆/能力") throw new Error(`Unexpected switcher icon tabs: ${navCheck.labels.join("/")}`);
     if (navCheck.hasUglySleeping) throw new Error("Removed sidebar-sleeping-sessions reappeared");
     if (navCheck.removedClutter.length) throw new Error(`Removed topbar clutter reappeared: ${navCheck.removedClutter.join(", ")}`);
     if (navCheck.banned.length) throw new Error(`Retired UI wording visible: ${navCheck.banned.join(", ")}`);
@@ -789,10 +887,16 @@ async function exercise(send, url, { server, probes }, dir, report) {
     if (await shown(profile)) await click("hide profile", toggle, `!${visible(profile)}`);
     await click("show profile", toggle, visible(profile), { motion: profile });
     await shot("profile");
+    const edit = `${profile} ${byId("dot-edit-profile-btn")}`;
+    const editor = `${profile} ${byId("dot-profile-editor")}`;
     const picker = byId("assistant-avatar-picker-modal");
     const sheet = `${picker} .asst-avatar-picker-sheet`;
     const reel = byId("assistant-avatar-reel");
-    await click("avatar", `${profile} ${byId("assistant-avatar-trigger")}`, visible(reel), { overlay: true, motion: sheet });
+    // The profile editor opens its picker on entry. Exercise that user action before the in-editor trigger.
+    await click("edit profile", edit,
+      `${visible(editor)} && ${visible(reel)} && ${visible(sheet + '[data-motion="open"]')}`, { overlay: true });
+    await click("close initial avatar picker", `${picker} [aria-label="关闭头像选择"]`, `!${visible(reel)}`);
+    await click("avatar", `${editor} ${byId("assistant-avatar-trigger")}`, visible(reel), { overlay: true, motion: sheet });
     report.avatar = await evaluate(`(() => {
       const el = document.querySelector('${sheet}');
       const r = el?.getBoundingClientRect();
@@ -809,13 +913,68 @@ async function exercise(send, url, { server, probes }, dir, report) {
       if (await shown(reel)) throw new Error("Avatar picker did not close on Escape");
       await audit("close avatar");
     }
+    await click("close profile editor", byId("dot-edit-profile-done-btn"), `!${visible(editor)}`);
     const subscriptions = byId("assistant-sources-panel");
-    if (!await shown(profile)) await click("open profile for subscriptions", toggle, visible(profile), { motion: profile });
-    if (await openPanel("header-subscriptions", `${profile} ${byId("dot-subscriptions-btn")}`, subscriptions)) await shot("header-subscriptions");
+    const ear = byId("assistant-phone-ear");
+    const phoneDock = byId("assistant-phone-dock");
+    const phoneModal = ".ap-modal-sheet";
+    const phoneClosed = `!${visible(phoneDock)} && !${visible(phoneModal)}`;
+    const memories = byId("assistant-inline-memories-space");
+    const memoriesActive = visible(`${memoriesBtn}[aria-pressed="true"]`);
+    const drawerBack = `${drawer} ${byId("assistant-drawer-back-btn")}`;
+    const checkMemories = async (label, trigger, fromCard) => {
+      await click(label, trigger, `${visible(memories)} && ${memoriesActive} && (${phoneClosed})`, { panel: memories, motion: drawer });
+      await shot(label);
+      const target = fromCard ? visible(profile) : `!${visible(profile)} && ${visible(`${stage} .asst-composer-wrap`)}`;
+      await click(`return from ${label}`, `${drawerBack}[aria-label="${fromCard ? "返回资料卡" : "返回对话"}"]`,
+        `!${visible(drawer)} && ${target} && !${memoriesActive} && (${phoneClosed})`);
+    };
+    const sourceHub = byId("phone-source-hub");
+    const phoneSubscriptions = `${sourceHub} ${byId("assistant-phone-subscriptions")}`;
+    const messagesTab = byId("assistant-phone-tab-messages");
+    const sourcesTab = byId("assistant-phone-tab-sources");
+    const activeTab = tab => visible(`${tab}[aria-current="page"]`);
+    const allFilter = byId("phone-filter-all");
+    const updatesFilter = byId("phone-filter-updates");
+    const selectedFilter = filter => `${filter}[aria-pressed="true"]`;
+    const studio = byId("phone-dressup-studio");
+    const openPhonePage = async (label, trigger, page, condition = "true") => {
+      // Only a narrow, intentional phone modal can cover the HUD. Docked states retain the full audit.
+      await click(label, trigger, `${visible(page)} && (${condition})`, { overlay: true });
+      const docked = await shown(phoneDock), modal = await shown(phoneModal);
+      if (docked === modal || !await shown(`${docked ? phoneDock : phoneModal} ${page}`))
+        throw new Error(`${label}: expected page inside exactly one phone`);
+      if (docked) await audit(label);
+      await shot(label);
+    };
+    if (!await shown(profile)) await click("open profile for memories", toggle, visible(profile), { motion: profile });
+    await checkMemories("profile-memories", `${profile} ${byId("dot-quick-memories")}`, true);
+    await click("hide profile after memories", toggle, `!${visible(profile)} && ${visible(ear)}`);
+
+    // Start from the rail before using the subscription shortcut, which can restore Sources.
+    await openPhonePage("phone-inbox", ear, selectedFilter(allFilter), activeTab(messagesTab));
+    await openPhonePage("phone-updates", updatesFilter, selectedFilter(updatesFilter),
+      `${activeTab(messagesTab)} && !${visible(selectedFilter(allFilter))}`);
+    await openPhonePage("phone-all", allFilter, selectedFilter(allFilter),
+      `${activeTab(messagesTab)} && !${visible(selectedFilter(updatesFilter))}`);
+    await openPhonePage("phone-sources", sourcesTab, sourceHub, activeTab(sourcesTab));
+    await openPhonePage("phone-dress", byId("assistant-phone-skin-btn"), studio, `!${visible(sourceHub)}`);
+    await openPhonePage("phone-cancel-dress", byId("dressup-cancel-btn"), sourceHub,
+      `${activeTab(sourcesTab)} && !${visible(studio)}`);
+    await openPhonePage("phone-messages", messagesTab, selectedFilter(allFilter),
+      `${activeTab(messagesTab)} && !${visible(sourceHub)}`);
+    await click("collapse messages", byId("assistant-phone-collapse-btn"), `(${phoneClosed}) && ${visible(ear)}`);
+
+    await click("open profile for subscriptions", toggle, visible(profile), { motion: profile });
+    await openPhonePage("phone-subscriptions", `${profile} ${byId("dot-subscriptions-btn")}`, phoneSubscriptions, activeTab(sourcesTab));
+    await click("header-subscriptions", `${phoneSubscriptions} ${byId("assistant-phone-manage-subscriptions")}`,
+      `(${phoneClosed}) && ${visible(subscriptions)}`, { panel: subscriptions, motion: drawer, phoneHandoff: true });
+    await shot("header-subscriptions");
     await closePanel("header subscriptions");
     if (await shown(profile)) await click("hide profile again", toggle, `!${visible(profile)}`);
-    await openPanel("memories", memoriesBtn, byId("assistant-inline-memories-space"));
-    await shot("memories");
+    if (!await shown(ear)) throw new Error("Missing collapsed assistant phone rail");
+    await checkMemories("memories", memoriesBtn, false);
+    await openPanel("reopen memories", memoriesBtn, memories);
     await openPanel("abilities", abilitiesBtn, abilities, undefined, `${drawer} .v3-dot-drawer-stage`);
     const presets = await evaluate(`Array.from(document.querySelectorAll('${abilities} [data-preset]'), r => r.dataset.preset)`);
     if (!presets.length || new Set(presets).size !== presets.length) throw new Error("Missing or duplicate presets");
@@ -894,6 +1053,13 @@ async function exercise(send, url, { server, probes }, dir, report) {
     // Verify 扩展市场 -> 行动链快决策 inline drill-down & 订阅与额度 (ZERO modal-on-modal!)
     await click("settings plugins", `${frame} [data-section="plugins"]`, visible(`${frame} .ext-mkt`), overlay);
     await click("settings plugins tab", `${frame} .ext-mkt-tabs button[role="tab"]:nth-child(4)`, visible(`${frame} .ext-mkt-tabs button[role="tab"]:nth-child(4)[aria-selected="true"]`), overlay);
+    // Fresh demo profiles can start with the built-in pack uninstalled. Install through the
+    // UI and return from its automatic detail view before testing the management action.
+    const installChain = `${frame} ${byId("action-chain-card-install-btn")}`;
+    if (await shown(installChain)) {
+      await click("install demo action-chain", installChain, visible(`${frame} ${byId("ext-detail-action-chain")}`), overlay);
+      await click("return to installed action-chain", `${frame} ${byId("ext-detail-back-btn")}`, visible(`${frame} ${byId("action-chain-card-config-btn")}`), overlay);
+    }
     await click("action-chain inline config", `${frame} ${byId("action-chain-card-config-btn")}`, visible(`${frame} ${byId("ext-detail-action-chain")}`), overlay);
     await click("action-chain back", `${frame} ${byId("ext-detail-back-btn")}`, visible(`${frame} ${byId("ext-plugin-card-action-chain")}`), overlay);
     await click("settings quotas", `${frame} [data-section="quotas"]`, visible(`${frame} ${byId("quotas-pane")}`), overlay);
@@ -974,7 +1140,11 @@ async function main() {
         current.errors.push(...current.violations);
         const label = `${width}x${height} ${theme}`;
         if (current.errors.length) console.error(`[ui] FAIL ${label} ${current.errors.join(" | ")}`);
-        else console.log(`[ui] PASS ${label} ${current.clicks.length} clicks, ${current.states.reduce((s, v) => s + v.pairs, 0)} pairs, max center offset ${Math.max(...current.states.map(v => v.offset))}px`);
+        else {
+          const maxError = Math.max(...current.states.map(v => v.docking
+            ? Math.max(v.offset, v.hudCenterError, v.indicatorError, v.avatarOffset) : v.offset));
+          console.log(`[ui] PASS ${label} ${current.clicks.length} clicks, ${current.states.reduce((s, v) => s + v.pairs, 0)} pairs, max alignment error ${maxError}px`);
+        }
         const complete = reports.length === viewports.length * themes.length;
         const passed = complete && reports.every(r => !r.errors.length);
         const screenshots = reports.flatMap(r => r.artifacts);

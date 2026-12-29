@@ -14,7 +14,7 @@ import { hasFileJumpModifier, openAgentFileTarget } from "../lib/openFileTarget"
 import { setConfig, useClientConfig } from "../lib/config";
 import { computeExactTerminalGrid, getCachedActiveTerminalPaneBox, recordActiveTerminalPaneBox, recordMeasuredTerminalCellCss } from "../lib/terminalGrid";
 import { COMPOSITION_FINALIZE_DELAY_MS, attachTerminalImeBridge, chunkTerminalInputPayload, isImeKeyEvent, patchXtermCompositionHelper, shouldResetTerminalImeOnKeyDown, type XtermCompositionHelperLike } from "../lib/terminalIme";
-import { computeVerticalCenterMarginPx, createTerminalWheelController, focusTerminalWithoutScroll, isTerminalBareModifierKey, isTerminalMouseReport, isTerminalNonInputReport, isTerminalRendererReady, measureTerminalCellCss, needsTerminalBottomSnap, paintTerminalViewportImmediate, reconcileTerminalBottomSticky, resolveLiveResizeContentWidth, snapTerminalViewportImmediate, wakeTerminalRendererImmediate } from "../lib/terminalScroll";
+import { computeVerticalCenterMarginPx, createTerminalWheelController, focusTerminalWithoutScroll, hasXtermRendererDims, isTerminalBareModifierKey, isTerminalMouseReport, isTerminalNonInputReport, isTerminalRendererReady, measureTerminalCellCss, needsTerminalBottomSnap, paintTerminalViewportImmediate, reconcileTerminalBottomSticky, resolveLiveResizeContentWidth, safeFitTerminal, safeProposeDimensions, safeResizeTerminal, snapTerminalViewportImmediate, wakeTerminalRendererImmediate } from "../lib/terminalScroll";
 import { shouldReportTerminalLayoutJump, trackTerminalImeEvent, trackTerminalLayoutJump, trackTerminalReveal } from "../lib/uiTelemetry";
 import { canPromoteTerminal, createTerminalBacking, createTerminalReplay, paintTerminalHandoff } from "../lib/terminalFrameHandoff";
 import { formatFallbackScreenWrite, isRawTerminalSeqOutOfOrder } from "../lib/terminalSeq";
@@ -566,47 +566,7 @@ function hasDropFiles(dt: DataTransfer | null | undefined): boolean {
   return types.includes("Files") || types.includes("public.file-url");
 }
 
-type XtermRenderServiceLike = { _renderer?: { value?: { dimensions?: unknown } } | null; dimensions?: unknown };
-
-export function hasXtermRendererDims(term: unknown): boolean {
-  const core = (term as { _core?: { _renderService?: XtermRenderServiceLike } } | null | undefined)?._core;
-  const rs = core?._renderService;
-  if (!rs) return true;
-  if ("_renderer" in rs) return Boolean(rs._renderer?.value?.dimensions);
-  return true;
-}
-
-export function safeProposeDimensions(
-  fit: Pick<FitAddon, "proposeDimensions"> | null | undefined,
-  term: unknown,
-): { cols: number; rows: number } | undefined {
-  if (!fit || !hasXtermRendererDims(term)) return undefined;
-  try {
-    return fit.proposeDimensions();
-  } catch {
-    return undefined;
-  }
-}
-
-export function safeFitTerminal(fit: Pick<FitAddon, "fit"> | null | undefined, term: unknown): boolean {
-  if (!fit || !hasXtermRendererDims(term)) return false;
-  try {
-    fit.fit();
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export function safeResizeTerminal(term: Pick<XTerm, "resize"> | null | undefined, cols: number, rows: number): boolean {
-  if (!term || cols <= 0 || rows <= 0 || !hasXtermRendererDims(term)) return false;
-  try {
-    term.resize(cols, rows);
-    return true;
-  } catch {
-    return false;
-  }
-}
+export { hasXtermRendererDims, safeFitTerminal, safeProposeDimensions, safeResizeTerminal };
 
 export function isBenignCanceledRejection(reason: unknown): boolean {
   if (reason === "Canceled" || reason === "Cancelled") return true;
@@ -4594,7 +4554,7 @@ export function TerminalSurface({
             lastResizeSigRef.current = "";
             flushPendingBytes();
             externalSizeOverrideRef.current = true;
-            if (hasXtermRendererDims(term)) term.resize(cols, rows);
+            if (hasXtermRendererDims(term)) { try { term.resize(cols, rows); } catch {} }
             if (wasAtBottomRef.current) snapTerminalViewportImmediate(term, true, 0);
             refreshCachedCellSize(term);
             scheduleOverlay();

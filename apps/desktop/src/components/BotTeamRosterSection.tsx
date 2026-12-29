@@ -3,7 +3,7 @@
  * plus reusable 24-avatar pure-white portrait primitives (`BotAvatarImg`,
  * `BotAvatarPickerGrid`) and evidence-only `BotSpawnInlineCard`.
  */
-import { memo, useMemo, useState, type CSSProperties } from "react";
+import { memo, useMemo, useState, type CSSProperties, type ReactNode } from "react";
 import { ChevronRight, MessagesSquare, Plus, X } from "lucide-react";
 import type { BotRoleKind, BotTemplateId } from "@herdr-pocket/protocol";
 import {
@@ -198,6 +198,7 @@ export const BotSpawnInlineCard = memo(function BotSpawnInlineCard({
 });
 
 export interface BotTeamRosterSectionProps {
+  lead?: ReactNode;
   onCloseCard?: () => void;
   onManageTeam?: () => void;
 }
@@ -223,6 +224,7 @@ function formatRosterRecency(ts: number): string {
 }
 
 export const BotTeamRosterSection = memo(function BotTeamRosterSection({
+  lead,
   onCloseCard,
   onManageTeam,
 }: BotTeamRosterSectionProps = {}) {
@@ -372,6 +374,7 @@ export const BotTeamRosterSection = memo(function BotTeamRosterSection({
 
   return (
     <section className="bot-team-roster" aria-label="协作小队" data-testid="bot-team-roster">
+      {lead}
       <div className="bot-team-roster-head">
         <span className="bot-team-roster-title">
           <span>协作小队</span>
@@ -404,6 +407,7 @@ export const BotTeamRosterSection = memo(function BotTeamRosterSection({
               size="sm"
               tooltip="收起资料卡片"
               aria-label="收起资料卡片"
+              className="rc-close"
               data-testid="dot-card-close-btn"
               onClick={onCloseCard}
             >
@@ -500,6 +504,7 @@ export const BotTeamRosterSection = memo(function BotTeamRosterSection({
                 title={bot.specialty ? `${bot.name} · ${bot.specialty}` : bot.name}
                 onClick={(e) => openBotDirectSideSurface(bot.projectId, "chat", captureRowOrigin(e.currentTarget, bot.projectId))}
               >
+                {lead && <span className="rc-seat mono" aria-hidden="true">{String(idx + 1).padStart(2, "0")}</span>}
                 <BotAvatarImg bot={bot} size={28} status={status} alt={bot.name} className="is-still" />
                 <span className="bot-team-row-meta">
                   <strong className="truncate">{bot.name}</strong>
@@ -544,7 +549,7 @@ export const BotTeamRosterSection = memo(function BotTeamRosterSection({
         >
           <MessagesSquare size={14} aria-hidden="true" />
           <span className="truncate">协作房间 ({groupRooms.length})</span>
-          <ChevronRight size={13.5} className="bot-team-row-chevron" aria-hidden="true" />
+          {!lead && <ChevronRight size={13.5} className="bot-team-row-chevron" aria-hidden="true" />}
         </button>
       ) : null}
     </section>

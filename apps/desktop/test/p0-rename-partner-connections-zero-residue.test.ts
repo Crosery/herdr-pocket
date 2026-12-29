@@ -4,7 +4,7 @@
  *
  * ZERO `readFileSync` on `.tsx`/`.jsx`/`.css`. Boots real Desktop UI surfaces in Headless Chromium
  * across Light & Dark themes:
- * 1. Topbar (`AssistantHeader` with `teaHouseEnabled=true`) -> `伙伴`, 0 retired wording.
+ * 1. Topbar partner icon -> accessible `伙伴`, real phone partner page and visible `伙伴` tab, 0 retired wording.
  * 2. Companion Side Card (`AssistantDotCompanionCard`) -> `连接` & `伙伴`, 0 `data-compat-label`.
  * 3. Abilities / Plugins / Tools / Social drawers (`PureAssistantStage`) -> `连接`, `前往扩展市场`, 0 `社交账号`.
  * 4. Tea House Full Stage (`TeaHouseFullStage` — both empty-shell init & ready states) + `TeaHouseModals`
@@ -52,6 +52,7 @@ describe("P0 TICK-B8: Desktop Rename Partner & Connections Zero Residue (Real Ch
       import "./src/styles/app.css";
       import "./src/styles/settings-frame.css";
       import "./src/styles/tea-house.css";
+      import "./src/styles/assistant-phone.css";
       import "./src/styles/plugin-media.css";
       import { ToastProvider } from "./src/components/PocketUI";
       import { AssistantHeader, PureAssistantStage } from "./src/components/PureAssistantStage";
@@ -121,7 +122,7 @@ describe("P0 TICK-B8: Desktop Rename Partner & Connections Zero Residue (Real Ch
       (window as unknown as Record<string, unknown>).__SET_SURFACE__ = (s: string) => {
         setSurfaceGlobal?.(s);
       };
-      (window as unknown as Record<string, unknown>).__SET_TEA_MODAL_STATE__ = (mode: "enable" | "confirm" | "locked" | "ready") => {
+      (window as unknown as Record<string, unknown>).__SET_TEA_MODAL_STATE__ = async (mode: "enable" | "confirm" | "locked" | "ready") => {
         if (mode === "enable") {
           teaHouseStore.set((prev) => ({
             ...prev,
@@ -167,13 +168,18 @@ describe("P0 TICK-B8: Desktop Rename Partner & Connections Zero Residue (Real Ch
             inviteEnablePromptUrl: null,
           }));
         } else {
+          // Undo the locked fixture even if the live engine is already ready and won't emit another snapshot.
+          const engine = await ensureTeaHouseStarted();
+          if (!engine) throw new Error("Missing demo partner engine");
+          const { ready, vaultLocked, vaultMeta } = engine.getSnapshot();
           teaHouseStore.set((prev) => ({
             ...prev,
-            vaultLocked: false,
+            ready,
+            vaultLocked,
+            vaultMeta,
             confirmInvite: null,
             inviteEnablePromptUrl: null,
           }));
-          void ensureTeaHouseStarted();
         }
       };
 
@@ -336,8 +342,33 @@ describe("P0 TICK-B8: Desktop Rename Partner & Connections Zero Residue (Real Ch
       await cdp.setViewport(1440, 900);
       await cdp.evalJson(`window.__SET_SURFACE__('stage'); window.__SET_TEA_MODAL_STATE__('ready');`);
       await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"assistant-teahouse-btn\"]'))");
-      const stageSnap = await auditDomClean(`${theme}/stage`);
-      assert.ok(stageSnap.text.includes("伙伴"), `${theme}/stage: topbar must show 伙伴`);
+      await auditDomClean(`${theme}/stage`);
+      // The compact icon replaces the old inline label, not the accessible name or the visible destination.
+      const session = cdp;
+      const togglePartners = async (pressed: boolean) => {
+        const target = await session.evalJson<{ x: number; y: number; label: string; title: string; ready: boolean }>(`(() => {
+          const btn = document.querySelector('.v3-asst-topbar [data-testid="assistant-teahouse-btn"]');
+          const r = btn.getBoundingClientRect();
+          const x = r.left + r.width / 2, y = r.top + r.height / 2;
+          return { x, y, label: btn.getAttribute("aria-label"), title: btn.title,
+            ready: btn.contains(document.elementFromPoint(x, y)) && r.width > 0 && r.height > 0 &&
+              r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight };
+        })()`);
+        assert.equal(target.label, "伙伴", `${theme}/stage: accessible name must be 伙伴`);
+        assert.equal(target.title, "伙伴", `${theme}/stage: hover title must be 伙伴`);
+        assert.equal(target.ready, true, `${theme}/stage: partner launcher must be visible and clickable`);
+        for (const type of ["mousePressed", "mouseReleased"]) {
+          await session.send("Input.dispatchMouseEvent", { type, x: target.x, y: target.y, button: "left", clickCount: 1 });
+        }
+        await session.waitFor(`document.querySelector('[data-testid="assistant-teahouse-btn"]')?.getAttribute('aria-pressed') === '${pressed}'`);
+      };
+      await togglePartners(true);
+      await cdp.waitFor(`document.querySelector('[data-testid="assistant-phone-partners"] [data-testid="phone-self-card"]')`);
+      const phoneSnap = await auditDomClean(`${theme}/partner-phone`);
+      assert.ok(phoneSnap.text.includes("伙伴"), `${theme}/stage: phone must show 伙伴`);
+      assert.equal(await cdp.evalJson(`document.querySelector('[data-testid="assistant-phone-tab-partners"][aria-current="page"]')?.innerText.trim()`), "伙伴");
+      await togglePartners(false);
+      await cdp.waitFor(`!document.querySelector('[data-testid="assistant-phone-partners"]')`);
 
       await cdp.evalJson(`document.querySelector('[data-testid="assistant-abilities-btn"]')?.click()`);
       await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"assistant-abilities-space\"]'))");
@@ -391,7 +422,7 @@ describe("P0 TICK-B8: Desktop Rename Partner & Connections Zero Residue (Real Ch
       assert.ok(confirmSnap.text.includes("伙伴空间即时互通"), `${theme}/tea-confirm-modal: must show 伙伴空间即时互通`);
 
       // Surface 5: Experimental Pane
-      await cdp.evalJson(`window.__SET_TEA_MODAL_STATE__('ready'); window.__SET_SURFACE__('experimental');`);
+      await cdp.evalJson(`window.__SET_TEA_MODAL_STATE__('ready').then(() => window.__SET_SURFACE__('experimental'));`);
       await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"experimental-settings-pane\"]'))");
       const expSnap = await auditDomClean(`${theme}/experimental`);
       assert.ok(expSnap.text.includes("伙伴（实验性）"), `${theme}/experimental: must show 伙伴（实验性）`);

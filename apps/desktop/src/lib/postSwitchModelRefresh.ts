@@ -9,7 +9,7 @@ export const MODEL_SWITCH_TIMEOUT_PENDING_NOTICE = "切换指令已发出，正�
 /** Calm non-red status copy shown while cold-start `session.events` runs bounded automatic retries. */
 export const COLD_START_AUTO_RETRY_BANNER_TEXT = "连接暂时超时，正在自动重连…";
 /** Bounded automatic retry base delays (ms) when cold-start `session.events` hits a transient error. */
-export const COLD_START_EVENTS_AUTO_RETRY_DELAYS_MS = [800, 1_800, 3_500] as const;
+export const COLD_START_EVENTS_AUTO_RETRY_DELAYS_MS = [800, 1_800, 3_500, 5_000, 7_000] as const;
 /** Maximum jitter (ms) added to cold-start `session.events` auto-retry delays to avoid synchronized spikes. */
 export const COLD_START_EVENTS_AUTO_RETRY_JITTER_MS = 400;
 

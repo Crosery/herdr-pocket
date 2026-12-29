@@ -1,3 +1,4 @@
+import { PhoneInviteCode } from "./PhoneInviteCode";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
@@ -2390,6 +2391,7 @@ export const TeaHouseModals = memo(function TeaHouseModals({
       >
         <div className="stack" data-testid="tea-invite-modal">
           <div className="tea-invite-ticket">
+            <PhoneInviteCode invite={state.activeInvite} now={now}>
             <div className="tea-orbit-stage">
               <div className="tea-orbit-ring r2" aria-hidden="true" />
               <div className="tea-orbit-ring r1" aria-hidden="true" />
@@ -2400,14 +2402,12 @@ export const TeaHouseModals = memo(function TeaHouseModals({
                 title="点击触发头像光晕脉冲"
                 onClick={triggerOrbitFlash}
               >
-                <img
-                  src={selfAnimatedSrc}
-                  alt={selfName}
+                <img src={selfAnimatedSrc} alt={selfName}
                   data-avatar-id={selfAvatar.avatarId}
-                  data-avatar-kind={selfAvatar.sourceKind}
-                />
+                  data-avatar-kind={selfAvatar.sourceKind} />
               </button>
             </div>
+            </PhoneInviteCode>
             <div className="tea-link-bridge" aria-hidden="true">
               <span className="tea-bridge-node">{selfName}</span>
               <span className="tea-bridge-line" />
@@ -2816,7 +2816,7 @@ export const TeaHouseModals = memo(function TeaHouseModals({
  * Mounted uniquely at root `App.tsx` overlays across all desktop modes and mobile H5 shells
  * (strictly 1 PocketModal at any time; `visibleModalCount <= 1`).
  */
-export const TeaHouseFriendConfirmModal = memo(function TeaHouseFriendConfirmModal() {
+export const TeaHouseFriendConfirmModal = memo(function TeaHouseFriendConfirmModal({ onAccepted }: { onAccepted?: (roomId:string) => void } = {}) {
   const toast = useToast();
   const confirmInvite = teaHouseStore.use((s) => s.confirmInvite);
   const inviteEnablePromptUrl = teaHouseStore.use((s) => s.inviteEnablePromptUrl);
@@ -2833,7 +2833,7 @@ export const TeaHouseFriendConfirmModal = memo(function TeaHouseFriendConfirmMod
   const handleAccept = async () => {
     setBusy(true);
     try {
-      const res = await acceptPendingTeaInvite();
+      const res = await acceptPendingTeaInvite(!onAccepted); onAccepted?.(res.room.id);
       toast(
         res.room.kind === "group"
           ? `已加入群聊「${res.room.title}」`

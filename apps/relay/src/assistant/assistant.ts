@@ -181,14 +181,13 @@ import { timeZone, utcOffset, zoneName, zonedDateKey, zonedDateTimeToEpochMs } f
 import type { WebSearchConfig } from "./websearch.ts";
 import type { WorkspaceStore } from "./workspace.ts";
 import type { MemoryMeshStore } from "./memoryStore.ts";
+import { MemoryDistiller, isOwnerMemoryItem } from "./memoryDistiller.ts";
+import { emptyReflection, reflectOwnerEvidence, type ReflectionContext, type ReflectionResult } from "./memoryReflection.ts";
 import { DEFAULT_BUSY_MESSAGE_MODE, MAILBOX_MAX_TEXT_CHARS, SETTING_BUSY_MESSAGE_MODE, buildUserChatItem, createQueuedUserItem, normalizeBusyMessageMode, type MailboxChannel, type MailboxEntry, type TurnMailbox } from "./turnMailbox.ts";
 import { buildAssistantQueueListResponse, dispatchAssistantQueueAction, type AssistantQueueActionResponse, type AssistantQueueHttpContext } from "./queueHttp.ts";
 import { TurnSlots } from "./turnSlots.ts";
 import {
-  classifyCoreMemoryBlock,
   evaluateMemoryAdmission,
-  hasDurableReflectionSignal,
-  parseSleepTimeReflectionOps,
 } from "./memoryPolicy.ts";
 import { AssistantTelemetryTree, type AssistantSpanHandle, type AssistantTelemetryStats, type AssistantTraceSummary } from "./telemetryTree.ts";
 import { computeNextScheduledOccurrence, evaluateAssistantSelfVsDelegate, normalizeHHMM } from "./scheduledDispatch.ts";
@@ -287,13 +286,13 @@ import {
   compileSystemPrompt,
   extractUtilizationTerms,
   formatMemorySourceTag,
-  PROMPT_CORE_MEMORY_BUDGET,
   renderCompiledSystemPrompt,
   splitTriageDirectiveStableAndVolatile,
   type CompiledSystemPrompt,
   type CoreMemoryCacheEntry,
   type TurnMemoryContext,
 } from "./promptCompiler.ts";
+import { explicitMemoryRequest, forgetAcrossStores, turnMemoryScopes, withActiveProject, canUseTurnMemory } from "./memoryPromptPolicy.ts";
 import {
   argSummary, buildCalendarTaskFromInput, buildQuietGoalProgressEvent, buildScheduledTaskPromptLines,
   CALENDAR_BRIEFING_FULL_BODY_MAX_CHARS, CALENDAR_NOTICE_BODY_MAX_CHARS, findPendingBlockedToolCall,
@@ -429,8 +428,10 @@ export interface AssistantOptions {
   acp?: AssistantAcpConfig;
   subAssistant?: AssistantSubAssistantConfig;
   connectors?: AssistantConnectorConfig[];
-  /** Live enriched snapshot of all social IM connectors (aggregated from active bridge runtimes). */
+  /** Live enriched snapshot of all external IM connectors (aggregated from active bridge runtimes). */
   getSocialChannelSnapshots?: () => AssistantConnectorConfig[];
+  /** Optional observer invoked when assistant executes external IM channel tools (pushes live social_phone_event frames). */
+  onSocialActivity?: (ev: { opId?: string; turnId?: string; channel: "feishu" | "wechat" | "qq" | "dingtalk" | "wecom"; threadId: string; phase: "reading" | "drafting" | "pending_approval" | "sending" | "sent" | "failed" | "unverified"; targetLabel: string; detail?: string }) => void;
   /** Shared Relay live owner presence & activity tracker. */
   ownerActivity?: OwnerActivityTracker;
   /** Optional provider summarizing Tea House online peers & specialties for the Unified Source Atlas. */
@@ -731,6 +732,7 @@ export class Assistant {
   private host: AssistantHost;
   private workspace?: WorkspaceStore;
   private memoryMesh: MemoryMeshStore;
+  private readonly memoryDistiller: MemoryDistiller;
   private attachments?: AssistantAttachmentStore;
   private pluginRuntime?: AssistantPluginRuntime;
   private llm?: Llm;
@@ -1023,6 +1025,14 @@ export class Assistant {
       syncActionItemInMemory(this.items, updated);
     }
     this.drainFollowThroughMailbox();
+    this.memoryDistiller = new MemoryDistiller({
+      state: this.store, mesh: this.memoryMesh, now: () => this.now(), items: () => this.items,
+      enabled: () => this.autoMemoryEnabled() && Boolean(this.llm || this.subLlm || this.zeroStateAcpCache?.config?.harness ||
+        (this.executionMode === "acp" && this.acpConfig?.harness)), idle: () => !this.busy && !this.activeForegroundTurn,
+      runtime: () => this.getSubAssistantRuntime(), debounce: () => this.subAssistantConfig?.debounceMs,
+      reflect: (text, runner, context) => this.reflectConversationTurn(text, "", runner, context),
+      changed: () => this.notifyMemoryRevision(),
+    });
     this.reminderTimer = setInterval(() => this.tickReminders(), opts.reminderTickMs ?? 15_000);
   }
 
@@ -1071,6 +1081,7 @@ export class Assistant {
       if (changed || effortChanged) this.zeroStateAcpCache = undefined;
     }
     if (m.subAssistant !== undefined) this.subAssistantConfig = m.subAssistant;
+    if (!this.autoMemoryEnabled()) this.memoryDistiller.clear();
     if (m.connectors !== undefined) this.connectors = m.connectors;
     this.opts = { ...this.opts, model: m.model, configuredEffort: m.configuredEffort, voice: m.voice, name: m.name };
   }
@@ -1665,6 +1676,7 @@ export class Assistant {
     }
     this.healInterruptedStreamingItems();
     this.closed = true;
+    this.memoryDistiller.close();
     this.turnSlots.close();
     for (const entry of this.activeGoals.values()) {
       entry.abort.abort();
@@ -1803,7 +1815,7 @@ export class Assistant {
       linkedTaskIds?: string[];
       evolutionReason?: string;
       relatedTo?: string[];
-      reconcileSemantic?: boolean;
+      reconcileSemantic?: boolean; explicitRemember?: boolean;
     } = {},
   ): { entry: AssistantUserMemoryEntry; node: AssistantMemoryNode; autoLinked: number; replaced: boolean } {
     const fact = noEmoji(factRaw).trim().slice(0, MAX_USER_MEMORY_TEXT_CHARS);
@@ -1838,7 +1850,7 @@ export class Assistant {
         ...(extra.evolutionReason ? { evolutionReason: extra.evolutionReason } : {}),
         ...(linkTo?.length ? { linkTo } : {}),
       },
-      { nowMs: this.now(), defaultAuthority: authority, reconcileSemantic: extra.reconcileSemantic },
+      { nowMs: this.now(), defaultAuthority: authority, explicitRemember: extra.explicitRemember, reconcileSemantic: extra.reconcileSemantic },
     );
     if (node.linkedTaskIds?.length) {
       for (const tid of node.linkedTaskIds) this.linkTaskToMemory(tid, node.id);
@@ -1901,11 +1913,9 @@ export class Assistant {
     }
   }
 
-  forgetUserFact(idOrKeywordRaw: string): number {
-    const { removed, stats } = this.memoryMesh.deleteByQuery(idOrKeywordRaw, { nowMs: this.now() });
-    if (removed > 0) {
-      this.host.toViewers({ type: "assistant_memories", revision: stats.revision, by: "assistant" });
-    }
+  forgetUserFact(idOrKeywordRaw: string, scopes?: readonly string[]): number {
+    const removed = forgetAcrossStores(this.memoryMesh, this.fiveLayer.structuredMemory, idOrKeywordRaw, this.now(), scopes);
+    if (removed) this.host.toViewers({ type: "assistant_memories", revision: this.memoryMesh.stats().revision, by: "assistant" });
     return removed;
   }
 
@@ -1916,6 +1926,7 @@ export class Assistant {
     replyText: string,
     tools: readonly string[],
     explicitCtx?: TurnMemoryContext | null,
+    confirmedOwnerReply = false,
   ): void {
     const ctx = explicitCtx !== undefined ? explicitCtx : this.lastDirectPromptMemoryContext;
     if (explicitCtx === undefined) this.lastDirectPromptMemoryContext = null;
@@ -1929,8 +1940,9 @@ export class Assistant {
       }
     }
     const matchedInReplyCount = matchedIds.length;
-    if (matchedIds.length > 0) {
-      this.memoryMesh.recordUsefulHits(matchedIds, this.now());
+    // Only a delivered, trusted owner reply proves silent adherence, not a preview, draft or mirrored DM.
+    if (matchedIds.length || (confirmedOwnerReply && ctx.injectedNodes.length)) {
+      this.memoryMesh.recordUsefulHits(matchedIds, this.now(), { exposedIds: confirmedOwnerReply ? ctx.injectedNodes.map(n => n.id) : [] });
     }
     const memoryToolCalls = tools.filter((t) => MEMORY_TOOL_NAMES.has(t)).length;
     const injectedCount = ctx.injectedNodes.length;
@@ -1951,156 +1963,30 @@ export class Assistant {
     });
   }
 
-  /**
-   * Sleep-Time asynchronous conversation reflection (Letta Sleep-Time Compute + Mem0 ADD/UPDATE/DELETE):
-   * Extracts ONLY genuinely durable user preferences, rules, commitments, or project mental models
-   * from real owner chat turns, skipping greetings/status chatter at 0 token cost.
-   */
+  private autoMemoryEnabled(): boolean {
+    return !this.closed && this.subAssistantConfig?.enabled !== false && this.subAssistantConfig?.autoMemory !== false;
+  }
+
+  private notifyMemoryRevision(): void {
+    this.host.toViewers({ type: "assistant_memories", revision: this.memoryMesh.stats(this.now()).revision, by: "assistant" });
+  }
+
+  /** Only confirmed app and voice items enqueue this path. The assistant reply may contain external data. */
   async reflectConversationTurn(
-    userText: string,
-    replyText: string,
-    llmOverride?: Llm,
-  ): Promise<{ applied: number; blocked: number; ops: Array<{ op: string; id?: string; reason?: string }> }> {
-    const cleanUser = userText.trim();
-    if (!hasDurableReflectionSignal(cleanUser)) {
-      return { applied: 0, blocked: 0, ops: [] };
-    }
+    userText: string, _replyText: string, llmOverride?: Llm, context?: ReflectionContext,
+  ): Promise<ReflectionResult> {
+    if (!this.autoMemoryEnabled()) return emptyReflection();
     const runner = llmOverride ?? this.getSubAssistantRuntime().llm;
-    if (!runner) {
-      return { applied: 0, blocked: 0, ops: [] };
-    }
-
-    const now = this.now();
-    const listed = this.memoryMesh.list({ nowMs: now });
-    const coreSnapshot = listed.nodes
-      .filter((n) => classifyCoreMemoryBlock(n) !== null)
-      .slice(0, PROMPT_CORE_MEMORY_BUDGET)
-      .map((n) => `- ${n.id} [${n.category ?? "通用"}/${n.temporalKind}] ${n.fact}`)
-      .join("\n");
-
-    const system = [
-      "你是后台睡眠记忆整理器（Sleep-Time Reflector）。",
-      "任务：根据用户本轮亲口说的话，对比已有核心记忆，只提炼真正长期可复用的信息：用户偏好习惯、明确规则/红线、长期约定、或核心项目认知。",
-      "严禁记录一次性任务状态、构建/CI/测试日志、临时报错、客套寒暄。",
-      "严格只输出一个 JSON 对象：{\"ops\":[{\"op\":\"ADD|UPDATE|DELETE|NOOP\",\"targetId\":\"已有id(仅UPDATE/DELETE)\",\"fact\":\"一句精炼事实\",\"category\":\"偏好|规则|项目|约定\",\"temporalKind\":\"stable_preference|commitment|understanding|recent_pattern\",\"topicKey\":\"可选稳定主题键\",\"reason\":\"简短原因\"}]}。",
-      "如果没有值得长期记住的新增或更新，输出 {\"ops\":[]}。",
-    ].join("\n");
-
-    const res = await runner({
-      system,
-      messages: [
-        {
-          role: "user",
-          content: [
-            `已有核心记忆：\n${coreSnapshot || "（空）"}`,
-            `用户原话：${clip(cleanUser, 600)}`,
-            `助理回复：${clip(replyText.trim(), 400)}`,
-          ].join("\n\n"),
-        },
-      ],
-      tools: [],
-      adaptiveLightweightEffort: true,
-      promptCacheKey: formatPromptCacheKey("reflect", 1),
-      maxTokens: 512,
+    if (!runner) return emptyReflection();
+    const seq = this.clearSeq;
+    const result = await reflectOwnerEvidence({
+      userText, runner, mesh: this.memoryMesh, now: () => this.now(),
+      current: () => this.autoMemoryEnabled() && seq === this.clearSeq,
+      forget: (id, scopes) => forgetAcrossStores(this.memoryMesh, this.fiveLayer.structuredMemory, id, this.now(), scopes),
+      context: context ?? { source: { kind: "chat", at: this.now(), spaceName: this.projectBots.store.getActiveProjectId() ?? undefined } },
     });
-    const rawText = res.content
-      .filter((b): b is { type: "text"; text: string } => b.type === "text")
-      .map((b) => b.text)
-      .join("\n");
-    const parsedOps = parseSleepTimeReflectionOps(rawText);
-    if (parsedOps.length === 0) {
-      return { applied: 0, blocked: 0, ops: [] };
-    }
-
-    let applied = 0;
-    let blocked = 0;
-    const summaryOps: Array<{ op: string; id?: string; reason?: string }> = [];
-    for (const op of parsedOps) {
-      if (op.op === "DELETE" && op.targetId) {
-        const target = this.memoryMesh.get(op.targetId, now);
-        if (!target || target.authority === "owner" || target.pinned) {
-          blocked += 1;
-          this.memoryMesh.recordAdmissionBlocked();
-          continue;
-        }
-        const del = this.memoryMesh.delete(op.targetId, { nowMs: now });
-        this.host.toViewers({ type: "assistant_memories", revision: del.stats.revision, by: "assistant" });
-        applied += 1;
-        summaryOps.push({ op: "DELETE", id: op.targetId, reason: op.reason });
-        continue;
-      }
-
-      if (op.op === "UPDATE" && op.targetId && op.fact) {
-        const target = this.memoryMesh.get(op.targetId, now);
-        if (!target || target.authority === "owner" || target.pinned) {
-          blocked += 1;
-          this.memoryMesh.recordAdmissionBlocked();
-          continue;
-        }
-        const admission = evaluateMemoryAdmission(
-          {
-            fact: op.fact,
-            category: op.category ?? target.category,
-            temporalKind: op.temporalKind ?? target.temporalKind,
-            authority: "assistant",
-            topicKey: op.topicKey ?? target.topicKey,
-          },
-          { origin: "reflection", hasExplicitTopicKey: Boolean(op.topicKey) },
-        );
-        if (!admission.admit) {
-          blocked += 1;
-          this.memoryMesh.recordAdmissionBlocked();
-          continue;
-        }
-        const upd = this.memoryMesh.update(
-          op.targetId,
-          {
-            fact: op.fact,
-            ...(op.category ? { category: op.category } : {}),
-            ...(op.temporalKind ? { temporalKind: op.temporalKind } : {}),
-            ...(op.topicKey ? { topicKey: op.topicKey } : {}),
-            evolutionReason: op.reason ?? "睡眠反思整理更新",
-            sources: [{ kind: "chat", excerpt: clip(oneLine(cleanUser), WAKE_SOURCE_EXCERPT_MAX_CHARS), at: now }],
-          },
-          { nowMs: now },
-        );
-        this.host.toViewers({ type: "assistant_memories", revision: upd.stats.revision, by: "assistant" });
-        applied += 1;
-        summaryOps.push({ op: "UPDATE", id: upd.node.id, reason: op.reason });
-        continue;
-      }
-
-      if (op.op === "ADD" && op.fact) {
-        const admission = evaluateMemoryAdmission(
-          {
-            fact: op.fact,
-            category: op.category,
-            temporalKind: op.temporalKind ?? "stable_preference",
-            authority: "assistant",
-            topicKey: op.topicKey,
-          },
-          { origin: "reflection", hasExplicitTopicKey: Boolean(op.topicKey) },
-        );
-        if (!admission.admit) {
-          blocked += 1;
-          this.memoryMesh.recordAdmissionBlocked();
-          continue;
-        }
-        const created = this.rememberUserFact(op.fact, op.category ?? "偏好", {
-          summary: op.summary,
-          temporalKind: op.temporalKind ?? "stable_preference",
-          authority: "assistant",
-          topicKey: op.topicKey,
-          sourceQuote: clip(oneLine(cleanUser), WAKE_SOURCE_EXCERPT_MAX_CHARS),
-          sources: [{ kind: "chat", excerpt: clip(oneLine(cleanUser), WAKE_SOURCE_EXCERPT_MAX_CHARS), at: now }],
-          evolutionReason: op.reason ?? "睡眠反思提炼",
-          reconcileSemantic: true,
-        });
-        applied += 1;
-        summaryOps.push({ op: created.replaced ? "UPDATE" : "ADD", id: created.node.id, reason: op.reason });
-      }
-    }
-    return { applied, blocked, ops: summaryOps };
+    if (result.applied) this.notifyMemoryRevision();
+    return result;
   }
 
   private userMemoryPromptBlock(currentQuery: string, recordRecall: boolean, occasion?: string): string {
@@ -2109,15 +1995,13 @@ export class Assistant {
     return built.block;
   }
 
-  private buildUserMemoryPrompt(currentQuery: string, recordRecall: boolean, occasion?: string): { block: string; stableCoreBlock: string; dynamicRecalledBlock: string; memoryContext: TurnMemoryContext } {
+  private buildUserMemoryPrompt(currentQuery: string, recordRecall: boolean, occasion?: string, scopes?: readonly string[]): { block: string; stableCoreBlock: string; dynamicRecalledBlock: string; memoryContext: TurnMemoryContext } {
     const built = buildSplitUserMemoryPrompt({
-      memoryMesh: this.memoryMesh, nowMs: this.now(), currentQuery, recordRecall, occasion, cachedCore: this.coreMemoryPromptCache,
+      memoryMesh: this.memoryMesh, nowMs: this.now(), currentQuery, recordRecall, occasion, cachedCore: this.coreMemoryPromptCache, scopes, structuredMemory: this.fiveLayer.structuredMemory,
       onTelemetry: (data) => { this.event({ kind: "assistant.memory", level: "info", msg: "memory prompt injection", data }); },
     });
     this.coreMemoryPromptCache = built.nextCache;
-    const structuredBlock = this.fiveLayer.structuredMemory.buildStablePromptBlock();
-    const stableCoreBlock = [built.stableCoreBlock, structuredBlock].filter(Boolean).join("\n\n");
-    return { block: built.block, stableCoreBlock, dynamicRecalledBlock: built.dynamicRecalledBlock, memoryContext: built.memoryContext };
+    return built;
   }
 
   settings(): AssistantSettings {
@@ -2398,6 +2282,7 @@ export class Assistant {
 
   clear(): void {
     this.clearSeq += 1;
+    this.memoryDistiller.clear();
     this.pendingMailboxEntryId = null;
     this.turnMailbox.clearChannel("main");
     this.stopActiveTurn("thread_cleared");
@@ -2522,6 +2407,11 @@ export class Assistant {
   listQueue(query?: { channel?: string; includeDone?: boolean; limit?: number }): AssistantQueueActionResponse { return buildAssistantQueueListResponse(this.queueController(), query); }
   handleQueueAction(body: Record<string, unknown>, ctx?: AssistantQueueHttpContext): AssistantQueueActionResponse { return dispatchAssistantQueueAction(this.queueController(), body, ctx); }
   handleProjectBotHttp(deps: Omit<ProjectBotRouteDeps, "runtime">): Promise<boolean> { return handleProjectBotRoutes({ ...deps, runtime: this.projectBots }); }
+  /** Explicitly appends ONLY an owner-confirmed excerpt from an isolated external IM thread to the main chat timeline. */
+  appendPromotedSocialExcerpt(input: { threadId: string; channelLabel: string; title: string; excerpt: string; note?: string; actor?: string }): AssistantItem {
+    const body = input.note?.trim() ? `[来自${input.channelLabel} · ${input.title}] ${input.note.trim()}\n> ${input.excerpt.trim()}` : `[来自${input.channelLabel} · ${input.title}]\n> ${input.excerpt.trim()}`;
+    return this.put({ id: newId("sp"), ts: this.now(), role: "user", text: body, ...(input.actor ? { by: input.actor } : {}), via: "text" });
+  }
 
   private dispatchUserChat(text: string, from?: Asker, sourceDevice?: AssistantSourceDevice, attachments?: AssistantItemAttachment[], mailboxEntryId?: string): AssistantItem {
     this.queuedTurnCancelled = false; if (mailboxEntryId) this.pendingMailboxEntryId = mailboxEntryId;
@@ -3186,14 +3076,7 @@ export class Assistant {
           },
         });
         scheduleReplyTelemetry("external_im", clean, said, run, () => this.closed, e => this.event(e));
-        this.sideHook?.({
-          sourceKind: "user_chat",
-          speaker: "owner",
-          userText: clean,
-          reply: said,
-          dedupKey: `channel:${draftId}`,
-          toolNames: run.tools,
-        });
+        // Channel turns are not authenticated app-owner evidence, including mirrored DMs.
         return said;
       } catch (e) {
         if (this.closed || this.clearSeq !== turnClearSeq) return "";
@@ -3273,6 +3156,8 @@ export class Assistant {
       }
     } else if (!old) {
       this.checkVoiceClaim(clean);
+      const owner = this.items.findLast(item => item.role === "user");
+      if (owner?.via === "voice") this.memoryDistiller.owner(owner, this.projectBots.store.getActiveProjectId() ?? undefined);
     }
   }
 
@@ -3368,6 +3253,7 @@ export class Assistant {
     const resumeEntry = this.pendingResumeEntry;
     this.pendingResumeEntry = null;
     const isSyntheticWake = Boolean(resumeEntry || internalWakePrompt);
+    const memoryProject = isSyntheticWake ? undefined : this.projectBots.store.getActiveProjectId() ?? undefined;
     const who = internalWakePrompt ? "system_wake" : ([...new Set(this.askers.splice(0))].join(",") || (resumeEntry ? "connector_ready" : "app"));
     const latestUser = [...this.items].reverse().find((i) => i.role === "user");
     const asked = internalWakePrompt ?? (resumeEntry?.text?.trim() || latestUser?.text?.trim() || (latestUser?.attachments?.length ? `[附带 ${latestUser.attachments.length} 张图片]` : ""));
@@ -3466,17 +3352,16 @@ export class Assistant {
         via: "text",
       });
       image?.noteDelivered(delivered);
-      this.recordTurnMemoryUtilization(said, run.tools, run.memoryContext);
+      this.recordTurnMemoryUtilization(said, run.tools, run.memoryContext, !isSyntheticWake && !image && isOwnerMemoryItem(latestUser));
       this.event(textTurnEvent(who, Math.max(0, Date.now() - t0), run, image ? undefined : { asked, said }));
       scheduleReplyTelemetry("text", asked, said, run, () => this.closed, e => this.event(e));
-      this.sideHook?.({
-        sourceKind: "user_chat",
-        speaker: "owner",
-        userText: asked,
-        reply: said,
-        dedupKey: `chat:${draftId}`,
-        toolNames: run.tools,
-      });
+      if (!isSyntheticWake && !image && isOwnerMemoryItem(latestUser)) {
+        this.memoryDistiller.owner(latestUser, memoryProject);
+        this.sideHook?.({
+          sourceKind: "user_chat", speaker: "owner", userText: latestUser.text, alreadySurfaced: true,
+          dedupKey: `chat:${draftId}`, toolNames: run.tools, sourceSpaceName: memoryProject,
+        });
+      }
     } catch (e) {
       if (this.closed || this.clearSeq !== turnClearSeq) return;
       if (controller.signal.aborted) {
@@ -4076,7 +3961,7 @@ export class Assistant {
       ownerDelivery: opts.ownerDelivery,
       occasion: opts.occasion,
       facts: newFacts(),
-      sourceContext: opts.sourceContext,
+      sourceContext: withActiveProject(opts.sourceContext, !opts.origin && !isBackgroundTask ? this.projectBots.store.getActiveProjectId() : null),
       capturedMemoryIds: [],
       userQuery: currentUserQuery,
       priorHandoffItems,
@@ -4109,9 +3994,7 @@ export class Assistant {
     const splitTriage = splitTriageDirectiveStableAndVolatile(rawTriageDirective);
     const recordRecall = opts.occasion === "text" || opts.occasion === "call";
     const { stableCoreBlock, dynamicRecalledBlock, memoryContext } = this.buildUserMemoryPrompt(
-      currentUserQuery,
-      recordRecall,
-      opts.occasion,
+      currentUserQuery, recordRecall, opts.occasion, turnMemoryScopes(turn.sourceContext),
     );
     const actionChainEnabled = this.store.getSetting(SETTING_ACTION_CHAIN_ENABLED) === true;
     const preferDesktopChain = actionChainEnabled && !turn.isBackgroundTask && !turn.origin && opts.occasion === "text" &&
@@ -4375,11 +4258,7 @@ export class Assistant {
       emergencyReason?: "context_overflow" | "stale_acp_timeout",
     ) => {
       const priorOwnerUtterances = isMainTextThread
-        ? messages
-            .slice(0, Math.max(0, messages.length - 1))
-            .filter((m) => m.role === "user" && typeof m.content === "string" && !m.content.startsWith(HANDOFF_MESSAGE_PREFIX))
-            .map((m) => scrubHandoffText(String(m.content)).trim())
-            .filter(Boolean)
+        ? this.items.slice(0, priorEndIdx).filter(isOwnerMemoryItem).map(item => scrubHandoffText(item.text).trim()).filter(Boolean)
         : [];
       const alignMainRound0Anchor = isMainTextThread && currentRound === 0 && priorEndIdx > 0;
       const packet = buildStructuredHandoffPacket(messages, {
@@ -4419,7 +4298,7 @@ export class Assistant {
         }
         if (this.sideHook) {
           const distillSource = clip(
-            [...priorOwnerUtterances.slice(-8), packet.summary].filter(Boolean).join("\n"),
+            priorOwnerUtterances.join("\n"),
             HANDOFF_SIDE_DISTILL_MAX_CHARS,
           );
           if (distillSource) {
@@ -4551,29 +4430,19 @@ export class Assistant {
       }
       const dispatchForceNewSession = forceNewSessionNextCall;
       forceNewSessionNextCall = false;
-      const hasPendingAction = this.items.some((it) => it.action?.state === "pending");
+      const effortNowMs = this.now();
+      const hasPendingAction = this.items.some((it) => it.action?.state === "pending" && effortNowMs - it.action.createdAt <= ACTION_TTL_MS && (!it.action.expiresAt || it.action.expiresAt > effortNowMs));
       const hasRecentHandoff = hasRecentAssistantBrowserHandoff(turn.priorHandoffItems ?? []);
-      const effortDecision = !useAcpEngine
-        ? classifyCloudTurnEffort({
-            occasion: opts.occasion,
-            userQuery: currentUserQuery,
-            messages: compacted,
-            round: currentRound,
-            goalMode: Boolean(goalLedger),
-            isBackgroundTask: turn.isBackgroundTask,
-            hasRecentHandoff,
-            hasPendingAction,
-            configuredEffort: this.opts.configuredEffort,
-          })
-        : null;
+      const activeConfiguredEffort = useAcpEngine ? effectiveAcpConfig?.effort : this.opts.configuredEffort;
+      const effortDecision = classifyCloudTurnEffort({
+        occasion: opts.occasion, userQuery: currentUserQuery, messages: compacted, round: currentRound,
+        goalMode: Boolean(goalLedger), isBackgroundTask: turn.isBackgroundTask, hasRecentHandoff, hasPendingAction,
+        configuredEffort: activeConfiguredEffort,
+      });
       const wokenLightweightFallback = !useAcpEngine && !preferSubLlmForWoken && opts.occasion === "woken";
       const promptCacheKey = resolvePromptCacheKey();
-      if (effortDecision?.configuredEffort) {
-        turnMetrics.configuredEffort = effortDecision.configuredEffort;
-      }
-      if (effortDecision?.effectiveEffort) {
-        turnMetrics.effectiveEffort = effortDecision.effectiveEffort;
-      }
+      if (effortDecision.configuredEffort) turnMetrics.configuredEffort = effortDecision.configuredEffort;
+      if (effortDecision.effectiveEffort) turnMetrics.effectiveEffort = effortDecision.effectiveEffort;
       const modelSpan = rootSpan.child("model", "llm.round", {
         round: currentRound,
         ...(goalId ? { goalId } : {}),
@@ -5533,7 +5402,7 @@ export class Assistant {
             step: `查看了「${titleOf(a)}」目录`,
           };
         }
-        const id = this.resolveDevice(input.device);
+        const id = this.resolveDevice(input.device, turn.sourceDevice?.localHostId);
         const r = await this.host.call(id, "files.list", { ...(cwd ? { cwd } : {}), ...(path ? { path } : { cwd: cwd ?? "~" }), hidden, limit }, 15_000);
         turn.outreach?.observe(r.entries[0]?.path);
         const lines = r.entries.slice(0, limit).map((e) => `${e.kind === "dir" ? "dir " : "file"} ${e.path}${e.size !== undefined ? ` (${e.size}B)` : ""}`);
@@ -5558,7 +5427,7 @@ export class Assistant {
           r = await this.host.call(a.deviceId, "files.read", { agent: a.key, path, offset, maxBytes }, 15_000);
           label = `${titleOf(a)}/${r.path}`;
         } else {
-          const id = this.resolveDevice(input.device);
+          const id = this.resolveDevice(input.device, turn.sourceDevice?.localHostId);
           r = await this.host.call(id, "files.read", { ...(cwd ? { cwd } : {}), path, offset, maxBytes }, 15_000);
           label = `${this.deviceName(id)}:${r.path}`;
         }
@@ -6114,8 +5983,8 @@ export class Assistant {
           sources,
           linkedTaskIds,
           evolutionReason,
-          relatedTo,
-          reconcileSemantic: true,
+          relatedTo, reconcileSemantic: true,
+          explicitRemember: !turn.origin && !turn.isBackgroundTask && explicitMemoryRequest(turn.userQuery),
         });
         turn.capturedMemoryIds.push(node.id);
         const linkNote = autoLinked > 0 ? `（已建立 ${autoLinked} 条网状关联）` : "";
@@ -6128,7 +5997,7 @@ export class Assistant {
         const memId = typeof input.id === "string" ? input.id.trim() : "";
         if (!memId) throw new Error("需要提供要更新的记忆 id");
         const existing = this.memoryMesh.get(memId, this.now());
-        if (!existing) throw new Error(`没有找到记忆 ${memId}`);
+        if (!existing || !canUseTurnMemory(existing, turn.sourceContext)) throw new Error(`没有找到记忆 ${memId}`);
         const explicitTaskId = typeof input.task_id === "string" ? input.task_id.trim() || undefined : undefined;
         const now = this.now();
         const linkedTaskIds = explicitTaskId
@@ -6174,7 +6043,7 @@ export class Assistant {
         const filterSourceKind = typeof input.source_kind === "string" ? (input.source_kind.trim() as AssistantMemorySourceKind) : undefined;
         const filterTaskId = typeof input.task_id === "string" ? input.task_id.trim() || undefined : undefined;
         const res = this.memoryMesh.search(query, {
-          limit: filterSourceKind || filterTaskId ? Math.min(limit * 3, 40) : limit,
+          scopes: turnMemoryScopes(turn.sourceContext), limit: filterSourceKind || filterTaskId ? Math.min(limit * 3, 40) : limit,
           nowMs: this.now(),
           includeDormant: input.include_dormant === true,
           includeDisputed: input.include_disputed !== false,
@@ -6214,6 +6083,7 @@ export class Assistant {
             ? (input.relation.trim() as AssistantMemoryEdgeRelation)
             : "related";
         const reason = typeof input.reason === "string" ? input.reason : undefined;
+        if (![sourceId, targetId].every(id => canUseTurnMemory(this.memoryMesh.get(id, this.now()), turn.sourceContext))) throw new Error("没有找到对应的记忆");
         const { edge, stats } = this.memoryMesh.createEdge(
           { sourceId, targetId, relation, origin: "assistant", reason },
           { nowMs: this.now(), defaultOrigin: "assistant" },
@@ -6229,7 +6099,7 @@ export class Assistant {
         const taskId = typeof input.task_id === "string" ? input.task_id.trim() || undefined : undefined;
         const listed = this.memoryMesh.list({
           nowMs: this.now(),
-          limit: LIST_MEMORY_DISPLAY_LIMIT,
+          limit: LIST_MEMORY_DISPLAY_LIMIT, scopes: turnMemoryScopes(turn.sourceContext), activeOnly: true,
           ...(sourceKind ? { sourceKind } : {}),
           ...(taskId ? { taskId } : {}),
         });
@@ -6249,7 +6119,7 @@ export class Assistant {
       }
       case "forget_about_user": {
         const key = typeof input.id_or_keyword === "string" ? input.id_or_keyword : "";
-        const removed = this.forgetUserFact(key);
+        const removed = this.forgetUserFact(key, turnMemoryScopes(turn.sourceContext));
         return {
           out: removed > 0 ? `已忘掉 ${removed} 条相关记忆` : "没找到对应的记忆条目",
           step: removed > 0 ? "清理了一条记忆" : undefined,
@@ -6917,31 +6787,31 @@ export class Assistant {
             : sameOriginChannel
               ? turn.origin?.externalMessageId
               : undefined;
+        const socialTargetLabel = `${channelDisplayLabel(targetChannel)}${chatType === "group" ? "群聊" : "私聊"}`;
+        const activity = {opId: newId("social"), turnId: turn.replyTurnId, channel: targetChannel, threadId: threadId ?? targetChannel, targetLabel: socialTargetLabel};
+        this.opts.onSocialActivity?.({ ...activity, phase: "sending" });
         const res = await this.outboundGateway.sendChannelReply({
           turnId: turn.replyTurnId, userExplicitDualChannel: turn.ownerDelivery === "dual",
           ownerDirectedSplitMedia: turn.ownerDelivery === "split_media",
-          targetChannel,
-          chatType,
-          threadId,
-          replyToMessageId,
-          text,
-          ...(mediaPayload ? { media: mediaPayload } : {}),
-          originChannel: turn.origin?.channel,
-          confirmed: input.confirmed === true,
+          targetChannel, chatType, threadId, replyToMessageId, text,
+          ...(mediaPayload ? { media: mediaPayload } : {}), originChannel: turn.origin?.channel, confirmed: input.confirmed === true,
+        }).catch(error => {
+          this.opts.onSocialActivity?.({ ...activity, phase: "unverified" });
+          throw error;
         });
-        if (res.status === "suppressed_dedup") return { out: res.reason!, step: "避免重复发送" };
+        if (res.status === "suppressed_dedup") {
+          this.opts.onSocialActivity?.({ ...activity, phase: "unverified", detail: res.reason });
+          return { out: res.reason!, step: "避免重复发送" };
+        }
         if (res.status === "needs_confirm") {
-          return {
-            out: `未发送：${res.reason}。请先用一句自然话向主人确认，收到同意后再带 confirmed=true 调用。`,
-            step: "等待跨群发送确认",
-          };
+          this.opts.onSocialActivity?.({ ...activity, phase: "pending_approval", targetLabel: socialTargetLabel, detail: res.reason });
+          return { out: `未发送：${res.reason}。请先用一句自然话向主人确认，收到同意后再带 confirmed=true 调用。`, step: "等待跨群发送确认" };
         }
         if (res.status !== "sent") {
-          return {
-            out: `${channelDisplayLabel(targetChannel)}回复未发出：${res.reason ?? "对应渠道适配器未就绪"}。`,
-            step: `${channelDisplayLabel(targetChannel)}发送失败`,
-          };
+          this.opts.onSocialActivity?.({ ...activity, phase: "failed", targetLabel: socialTargetLabel, detail: res.reason });
+          return { out: `${channelDisplayLabel(targetChannel)}回复未发出：${res.reason ?? "对应渠道适配器未就绪"}。`, step: `${channelDisplayLabel(targetChannel)}发送失败` };
         }
+        this.opts.onSocialActivity?.({ ...activity, phase: "sent" });
         const mediaNote = mediaPayload?.[0]
           ? `（附带媒体资产 ${mediaPayload[0].assetId} · ${mediaPayload[0].kind}）`
           : "";
@@ -6968,7 +6838,7 @@ export class Assistant {
           actionChainEnabled, actionChainBackend: access?.backend, actionChainApiKey: access?.apiKey,
           webSearchConfig: this.opts.webSearch?.(),
           pluginRuntime: this.pluginRuntime, imageLease: turn.image,
-          resolveDevice: (ref) => desktop ? checkDesktopHost(this.host.devices(), desktop) : this.resolveDevice(ref),
+          resolveDevice: (ref) => desktop ? checkDesktopHost(this.host.devices(), desktop) : this.resolveDevice(ref, turn.sourceDevice?.localHostId),
           deviceName: (id) => this.deviceName(id),
           callHost: <T = unknown>(id: string, method: string, params: Record<string, unknown>, timeoutMs?: number) =>
             this.ask(id, method as RpcMethod, params as never, timeoutMs, turn.signal) as unknown as Promise<T>,
@@ -7090,10 +6960,12 @@ export class Assistant {
     return lines.join("\n");
   }
 
-  private resolveDevice(ref: unknown): string {
+  private resolveDevice(ref: unknown, fallbackHostId?: string): string {
     const hosts = this.host.devices().filter((d) => d.kind === "host");
     if (typeof ref !== "string" || !ref.trim()) {
       const online = hosts.filter((d) => d.online);
+      const preferred = fallbackHostId ? online.find((d) => d.id === fallbackHostId) : undefined;
+      if (preferred) return preferred.id;
       if (online.length === 1) return online[0]!.id;
       throw new Error(`要指定电脑：${hosts.map((d) => `${d.id}=${d.name}`).join("、")}`);
     }
@@ -7866,6 +7738,7 @@ export class Assistant {
       {
         scopeKey: `agent:${stop.key}`,
         localOnly: outreach.explicitOutreachDone || (!isErroredAgent && (!told || !outreach.inspected)),
+        suppressChatTimeline: !told && !isErroredAgent && !watching.length,
         stateFingerprint,
         bypassBackstop: watching.length > 0,
         interactionToken,
@@ -7894,6 +7767,11 @@ export class Assistant {
     }
     if (told) {
       this.captureAgentTurnMemories(a, emitted, told, finished?.askedExcerpt);
+      if (verdict === "ok" && !isErroredAgent && finished?.lastEventId) {
+        try {
+          this.memoryDistiller.completed(this.buildAgentMemorySource(a, { noticeId: emitted.id }), [told.say, told.details].join("\n"));
+        } catch { /* Completion and task reconciliation do not depend on background memory. */ }
+      }
       await this.strikeCompletedTasksFromAgentTurn(a, handle, told, finished);
     } else if (looked === null && !isErroredAgent && finished?.saidText && this.hasOpenReconcilableCalendarTasks()) {
       await this.reconcileOpenCalendarTasksWithSessions({ agentKeys: [a.key], allowLlmJudge: false });
@@ -8029,6 +7907,7 @@ export class Assistant {
       {
         scopeKey: batchKey,
         localOnly: outreach.explicitOutreachDone || !outreach.inspected || !told,
+        suppressChatTimeline: !told,
         stateFingerprint: batchStateHash,
       },
     );
@@ -9112,6 +8991,7 @@ export class Assistant {
     looked: { verdict: string; say: string; details: string; memories: ParsedWakeMemory[] },
     askedExcerpt: string | undefined,
   ): void {
+    if (!this.autoMemoryEnabled()) return;
     const now = this.now();
     const space = spaceOf(a);
     const matchingTasks = this.openCalendarTasksForAgent(a);
@@ -9237,6 +9117,7 @@ export class Assistant {
     dedupOpts?: {
       scopeKey?: string;
       localOnly?: boolean;
+      suppressChatTimeline?: boolean;
       stateFingerprint?: string;
       bypassBackstop?: boolean;
       interactionToken?: string;
@@ -9425,19 +9306,19 @@ export class Assistant {
         this.followThrough.recordBackstopDedup(scopeKey, { textHash: normalizedTextHash, stateFingerprint: derivedStateFingerprint, noticeId: deliveredNotice.id });
         if (bodyDedup) this.followThrough.recordNoticeBodyDedup({ scopeKey, interactionToken: resolvedInteractionToken, lastEventId: resolvedLastEventId, normalizedBodyHash: bodyDedup.normalizedBodyHash, noticeId: deliveredNotice.id });
         this.store.putNotice(deliveredNotice.id, deliveredNotice.ts, deliveredNotice);
-        this.put({
-          id: `item-${deliveredNotice.id}`,
-          ts: deliveredNotice.ts,
-          role: "notice",
-          text: [deliveredNotice.body, deliveredNotice.details].filter(Boolean).join("\n"),
-          notice: deliveredNotice,
-          ...(deliveredNotice.origin ? { origin: deliveredNotice.origin } : {}),
-          triageTier: resolvedTier,
-          ...(derivedAnchors.length > 0 ? { anchors: derivedAnchors } : {}),
-          ...(derivedDetails.length > 0 ? { collapsibleDetails: derivedDetails } : {}),
-          ...(derivedActions.length > 0 ? { actions: derivedActions } : {}),
-          ...(deliveredNotice.incidentKey ? { incidentKey: deliveredNotice.incidentKey } : {}),
-        });
+        if (dedupOpts?.suppressChatTimeline) {
+          this.event({ kind: "wake", level: "info", msg: `suppressed bare stopped notice from chat timeline (${scopeKey})`, data: { scopeKey, agent: deliveredNotice.agent, verdict: deliveredNotice.verdict } });
+        } else {
+          this.put({
+            id: `item-${deliveredNotice.id}`, ts: deliveredNotice.ts, role: "notice",
+            text: [deliveredNotice.body, deliveredNotice.details].filter(Boolean).join("\n"),
+            notice: deliveredNotice, ...(deliveredNotice.origin ? { origin: deliveredNotice.origin } : {}),
+            triageTier: resolvedTier, ...(derivedAnchors.length > 0 ? { anchors: derivedAnchors } : {}),
+            ...(derivedDetails.length > 0 ? { collapsibleDetails: derivedDetails } : {}),
+            ...(derivedActions.length > 0 ? { actions: derivedActions } : {}),
+            ...(deliveredNotice.incidentKey ? { incidentKey: deliveredNotice.incidentKey } : {}),
+          });
+        }
       },
     });
     const deliveredNotice: Notice = gatewayRes.notice ?? committedNotice;
@@ -9519,12 +9400,16 @@ export class Assistant {
     }
     void this.tickCalendarTasks();
     this.tickPeriodicCalendarReconcile();
-    if (!this.closed && !this.busy) this.fiveLayer.maybeRunNightlyConsolidation(t);
+    if (!this.closed && !this.busy) {
+      this.fiveLayer.maybeRunNightlyConsolidation(t);
+      this.memoryDistiller.idle();
+    }
     // Deterministic idle Sleep-Time Consolidation (zero LLM tokens, at most once per 6 hours).
     const SLEEP_CONSOLIDATION_INTERVAL_MS = 6 * 3_600_000;
     if (!this.closed && !this.busy && t - this.lastSleepConsolidationAt >= SLEEP_CONSOLIDATION_INTERVAL_MS) {
       this.lastSleepConsolidationAt = t;
       try {
+        this.memoryDistiller.dream(t);
         const res = this.memoryMesh.consolidate({ nowMs: t });
         if (res.archived > 0 || res.merged > 0 || res.prunedEdges > 0 || res.promoted > 0) {
           this.host.toViewers({ type: "assistant_memories", revision: res.stats.revision, by: "assistant" });

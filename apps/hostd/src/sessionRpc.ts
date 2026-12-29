@@ -49,14 +49,23 @@ export function scopedSessionPage(page: EventsPageResult, belongs: (event: ConvE
   return { ...page, events };
 }
 
+/** Maximum age (ms) an in-flight head read may be joined before a retry supersedes it with a fresh fetch. */
+export const SESSION_READ_HEAD_MAX_JOIN_AGE_MS = 8_000;
+
 /** Each read is pinned to one process, root and clear generation. Joined viewers
  * share both the HTTP request and expensive projection, but never a page cursor. */
 export class SessionRpcReader {
   private readonly source: Source;
-  private readonly heads = new Map<string, { revision: number; result: Promise<Page>; lineage?: LineageGrant }>();
+  private readonly heads = new Map<string, { revision: number; startedAt: number; result: Promise<Page>; lineage?: LineageGrant }>();
   private readonly reported = new WeakSet<object>();
+  private readonly maxJoinAgeMs: number;
+  private readonly now: () => number;
 
-  constructor(source: Source) { this.source = source; }
+  constructor(source: Source, opts?: { maxJoinAgeMs?: number; now?: () => number }) {
+    this.source = source;
+    this.maxJoinAgeMs = opts?.maxJoinAgeMs ?? SESSION_READ_HEAD_MAX_JOIN_AGE_MS;
+    this.now = opts?.now ?? Date.now;
+  }
 
   async events(params: Params): Promise<Page> {
     const target = await this.source.target(params.agent, params.sub);
@@ -66,19 +75,25 @@ export class SessionRpcReader {
     const id = JSON.stringify([target.owner, params.sub, target.key, limit]);
     const revision = this.source.revision(target.key);
     const joined = this.heads.get(id);
-    if (joined?.revision === revision && (!joined.lineage || joined.lineage())) {
+    const nowMs = this.now();
+    if (
+      joined &&
+      joined.revision === revision &&
+      nowMs - joined.startedAt < this.maxJoinAgeMs &&
+      (!joined.lineage || joined.lineage())
+    ) {
       return joined.result.catch((err) => {
         if (err instanceof SessionReadFailure) throw new SessionReadFailure(err, true);
         throw err;
       });
     }
     // A live invalidation alone must not starve a busy reader. Once another
-    // read starts at the newer revision, the old one may no longer project.
+    // read starts at the newer revision or supersedes a wedged flight, the old one may no longer project.
     const active = (): boolean => this.heads.get(id)?.result === flight;
     const flight: Promise<Page> = this.fetch(params, target, limit, active, revision).finally(() => {
       if (active()) this.heads.delete(id);
     });
-    this.heads.set(id, { revision, result: flight, lineage: target.lineage });
+    this.heads.set(id, { revision, startedAt: nowMs, result: flight, lineage: target.lineage });
     return flight;
   }
 

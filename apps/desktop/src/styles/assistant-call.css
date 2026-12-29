@@ -2329,7 +2329,7 @@ html[data-app-focused="false"] .asst-think-media-video,
   align-self: center;
   flex: none;
   max-width: 100%;
-  margin: clamp(4px, 1.8vh, 20px) 0 10px;
+  margin: 4px 0 10px;
   z-index: auto;
 }
 .asst-avatar-stage.is-stage .asst-dot-mascot-anchor {
@@ -5938,76 +5938,60 @@ html[data-platform="linux-webkit"][data-window-inactive="true"] .asst-live-turn-
   transform: translateY(-1px);
 }
 
-.asst-inline-dot.is-urgent {
-  background: var(--blush-text);
-  box-shadow: 0 0 0 3px var(--blush-soft);
-}
+.asst-inline-dot.is-urgent { background: var(--blush-text); }
+.asst-inline-dot.is-waiting { background: var(--warn-text); }
+.asst-inline-dot.is-done { background: var(--mint-text); }
+.asst-inline-dot.is-running { background: var(--ink); }
+.asst-inline-dot.is-info { background: var(--muted); }
 
-.asst-inline-dot.is-waiting {
-  background: var(--warn-text);
-  box-shadow: 0 0 0 2px var(--warn-soft);
-}
-
-.asst-inline-dot.is-done {
-  background: var(--mint-text);
-}
-
-.asst-inline-dot.is-running {
-  background: var(--accent-text);
-}
-
-.asst-inline-dot.is-info {
-  background: var(--faint);
-}
-
-.asst-inline-anchor {
-  appearance: none;
-  position: static;
+/* One ceramic surface for every target. The lamp carries state; the glyph identifies the destination. */
+.pk-btn.asst-inline-anchor {
   display: inline-flex;
   align-items: center;
   gap: 5px;
   max-width: 100%;
-  margin: 0 4px 2px 0;
-  padding: 1px 7px 1px 6px;
-  border-radius: 7px;
-  border: 1px solid var(--divider);
-  background: var(--surface-2);
+  height: auto;
+  min-height: 23px;
+  margin: 0 3px 1px 0;
+  padding: 2px 6px 2px 7px;
+  border: 0;
+  border-radius: 7px 3px 7px 3px;
+  background: linear-gradient(150deg, var(--surface), color-mix(in srgb, var(--ink) 5%, var(--surface)));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 12%, transparent), 0 1px 2px rgb(0 0 0 / 5%);
   color: var(--ink);
   font-family: inherit;
   font-size: calc(12.5px * var(--ts, 1));
-  font-weight: 600;
-  line-height: 1.48;
+  font-weight: 620;
+  line-height: 1.45;
   vertical-align: baseline;
   cursor: pointer;
-  transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+  transition: transform 160ms var(--ease-spring), box-shadow 140ms ease;
 }
 
-.asst-inline-anchor:hover {
-  border-color: color-mix(in srgb, var(--accent-text) 36%, var(--divider));
-  background: var(--surface-3);
+.asst-inline-anchor > .asst-inline-dot {
+  width: 5px;
+  height: 5px;
+  box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--ink) 6%, transparent);
 }
 
-.asst-inline-anchor:focus-visible {
-  outline: none;
-  border-color: color-mix(in srgb, var(--accent-text) 48%, var(--divider));
-  box-shadow: var(--ring-focus);
+.asst-inline-anchor-icon {
+  color: var(--ink);
+  flex: none;
 }
 
-.asst-inline-anchor:active {
-  outline: none;
-  border-color: color-mix(in srgb, var(--accent-text) 48%, var(--divider));
-  background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface-2));
-  box-shadow: var(--ring-focus);
+.pk-btn.asst-inline-anchor.ghost:hover:not(:disabled) {
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 36%, transparent), 0 2px 5px rgb(0 0 0 / 9%);
+  transform: translateY(-1px);
 }
 
-.asst-inline-anchor.is-urgent {
-  border-color: color-mix(in srgb, var(--blush-text) 34%, var(--divider));
-  background: color-mix(in srgb, var(--blush-soft) 55%, var(--surface));
+.pk-btn.asst-inline-anchor:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
 }
 
-.asst-inline-anchor.is-waiting {
-  border-color: color-mix(in srgb, var(--warn-text) 34%, var(--divider));
-  background: color-mix(in srgb, var(--warn-soft) 55%, var(--surface));
+.pk-btn.asst-inline-anchor.ghost:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
 .asst-inline-anchor-ch {
@@ -6026,7 +6010,7 @@ html[data-platform="linux-webkit"][data-window-inactive="true"] .asst-live-turn-
 }
 
 .asst-inline-anchor-arrow {
-  color: var(--faint);
+  color: var(--muted);
   flex: none;
 }
 
@@ -6389,18 +6373,6 @@ html[data-platform="linux-webkit"][data-window-inactive="true"] .asst-live-turn-
   background: var(--syn-prop, var(--sky-text));
 }
 
-.bubble-row.assistant.is-inline-prose[data-notice-tone="urgent"] .asst-inline-prose-wrap {
-  box-sizing: border-box;
-  padding-left: 11px;
-  border-left: 2px solid var(--blush-text);
-}
-
-.bubble-row.assistant.is-inline-prose[data-notice-tone="waiting"] .asst-inline-prose-wrap {
-  box-sizing: border-box;
-  padding-left: 11px;
-  border-left: 2px solid var(--warn-text);
-}
-
 .bubble-row.assistant.is-inline-prose[data-notice-tone="urgent"] .asst-inline-prose-body,
 .bubble-row.assistant.is-inline-prose[data-notice-tone="waiting"] .asst-inline-prose-body {
   color: var(--ink);
@@ -6491,9 +6463,13 @@ html[data-platform="linux-webkit"][data-window-inactive="true"] .asst-live-turn-
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .pk-btn.asst-inline-anchor,
   .asst-inline-meta-link,
   .asst-quiet-group-toggle {
     transition: none;
+  }
+  .pk-btn.asst-inline-anchor.ghost:is(:hover, :active):not(:disabled) {
+    transform: none;
   }
 }
 
@@ -6505,7 +6481,7 @@ html[data-platform="linux-webkit"][data-window-inactive="true"] .asst-live-turn-
     font-size: calc(13px * var(--ts, 1));
     line-height: 1.68;
   }
-  .asst-inline-anchor {
+  .pk-btn.asst-inline-anchor {
     font-size: calc(12px * var(--ts, 1));
   }
   .asst-inline-meta {

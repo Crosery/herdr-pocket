@@ -2706,6 +2706,28 @@ const AssistantBubble = memo(function AssistantBubble({
     (rawTarget: string) => openAssistantNoticeFile(rawTarget, item.notice?.agent ?? item.action?.agent),
     [item.action?.agent, item.notice?.agent],
   );
+  const server = settingsStore.use((s) => s.server);
+  const attachmentCacheEpoch = assistantAttachmentCacheStore.use((s) => s.epoch);
+  const directImageItems = useMemo<InlineDirectImageItem[]>(() => {
+    const imgs = (item.attachments ?? []).filter((a) => a.kind === "image");
+    if (imgs.length === 0) return [];
+    const token = getActiveToken(server);
+    return imgs.map((att) => ({
+      id: att.id, name: att.name, mime: att.mime, size: att.size, width: att.width, height: att.height,
+      src: getCachedAssistantAttachmentUrl(att, server, token) ?? undefined,
+      loadSrc: () => collabImageSource(att) ?? loadAssistantAttachmentBlobUrl(att, server, getActiveToken(server)),
+      onEvictSrc: (failedSrc?: string) => evictAssistantAttachmentBlobUrl(att, server, failedSrc ? { expectedUrl: failedSrc, expectedEpoch: attachmentCacheEpoch } : { expectedEpoch: attachmentCacheEpoch }),
+    }));
+  }, [item.attachments, server, attachmentCacheEpoch]);
+  const isUser = item.role === "user";
+  const displayUserText = useMemo(
+    () => (isUser ? stripRedundantChannelPrefix(item.text || "", item.origin) : item.text || ""),
+    [isUser, item.origin, item.text],
+  );
+  const originMicroLabel = useMemo(
+    () => formatOriginMicroIndicator(item.origin, isUser ? "user" : "assistant"),
+    [isUser, item.origin],
+  );
 
   if (item.action) {
     const a = item.action;
@@ -2877,33 +2899,10 @@ const AssistantBubble = memo(function AssistantBubble({
     );
   }
 
-  const server = settingsStore.use((s) => s.server);
-  const attachmentCacheEpoch = assistantAttachmentCacheStore.use((s) => s.epoch);
-  const directImageItems = useMemo<InlineDirectImageItem[]>(() => {
-    const imgs = (item.attachments ?? []).filter((a) => a.kind === "image");
-    if (imgs.length === 0) return [];
-    const token = getActiveToken(server);
-    return imgs.map((att) => ({
-      id: att.id, name: att.name, mime: att.mime, size: att.size, width: att.width, height: att.height,
-      src: getCachedAssistantAttachmentUrl(att, server, token) ?? undefined,
-      loadSrc: () => collabImageSource(att) ?? loadAssistantAttachmentBlobUrl(att, server, getActiveToken(server)),
-      onEvictSrc: (failedSrc?: string) => evictAssistantAttachmentBlobUrl(att, server, failedSrc ? { expectedUrl: failedSrc, expectedEpoch: attachmentCacheEpoch } : { expectedEpoch: attachmentCacheEpoch }),
-    }));
-  }, [item.attachments, server, attachmentCacheEpoch]);
-
-  const isUser = item.role === "user";
   const activeTurn = !isUser && (isTurnActive || resolveIsAssistantTurnActive(item));
   const hasProgress = Boolean(
     !isUser &&
       (item.thinking?.trim() || (item.traceSteps?.length ?? 0) > 0 || (item.steps?.length ?? 0) > 0),
-  );
-  const displayUserText = useMemo(
-    () => (isUser ? stripRedundantChannelPrefix(item.text || "", item.origin) : item.text || ""),
-    [isUser, item.origin, item.text],
-  );
-  const originMicroLabel = useMemo(
-    () => formatOriginMicroIndicator(item.origin, isUser ? "user" : "assistant"),
-    [isUser, item.origin],
   );
   const hasText = Boolean((isUser ? displayUserText : item.text)?.trim());
   const pluginSetupCard = !isUser ? readPluginSetupCard(item) : undefined;

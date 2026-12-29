@@ -1,5 +1,5 @@
 import { memo, useCallback, useMemo, useState } from "react";
-import { ArrowUpRight, Check, CornerDownLeft, X } from "lucide-react";
+import { ArrowUpRight, Bot, Check, ClipboardList, CornerDownLeft, FileText, Link2, MessageSquare, Terminal, X } from "lucide-react";
 import {
   channelDisplayLabel,
   deriveMeaningfulDetailLabel,
@@ -15,6 +15,7 @@ import {
   type AssistantOrigin,
   type Notice,
 } from "@herdr-pocket/protocol";
+import { PocketButton } from "./PocketUI";
 import { agentTitle, liveStore, lookupAgentByKey } from "../lib/store";
 import {
   anchorStatusLabel,
@@ -225,6 +226,7 @@ const InlineAnchorPeekBox = memo(function InlineAnchorPeekBox({
   );
 });
 
+const TARGET_ICONS = { agent: Bot, task: ClipboardList, channel_thread: MessageSquare, session: Terminal, file: FileText, none: Link2 };
 const InlineAnchorButton = memo(function InlineAnchorButton({
   anchor,
   displayLabel,
@@ -234,6 +236,7 @@ const InlineAnchorButton = memo(function InlineAnchorButton({
   displayLabel: string;
   onActivate: (anchor: AssistantInlineAnchor) => void;
 }) {
+  const Target = TARGET_ICONS[anchor.targetKind] ?? Link2;
   const channelPrefix =
     anchor.channel &&
     anchor.channel !== "app" &&
@@ -247,21 +250,21 @@ const InlineAnchorButton = memo(function InlineAnchorButton({
     ? sanitizeInlineDisplayText(anchor.detail)
     : `${anchorStatusLabel(anchor.status)} · ${displayLabel}`;
   return (
-    <button
-      type="button"
+    <PocketButton variant="ghost"
       className={`asst-inline-anchor is-${anchor.status}`}
       data-testid="inline-prose-anchor"
       data-anchor-id={anchor.id}
       data-anchor-status={anchor.status}
       data-channel={anchor.channel ?? ""}
-      title={fullTitle}
+      aria-label={`${anchorStatusLabel(anchor.status)} · ${channelPrefix ?? ""}${displayLabel}`} title={fullTitle}
       onClick={() => onActivate(anchor)}
     >
-      <span className={`asst-inline-dot is-${anchor.status}`} aria-hidden="true" />
+      <span className="asst-inline-relay" aria-hidden="true"><Target className="asst-inline-anchor-icon" size={13} />
+        <span className={`asst-inline-dot is-${anchor.status}`} /></span>
       {channelPrefix ? <span className="asst-inline-anchor-ch">{channelPrefix}</span> : null}
       <span className="asst-inline-anchor-label">{displayLabel}</span>
       <ArrowUpRight size={11} className="asst-inline-anchor-arrow" aria-hidden="true" />
-    </button>
+    </PocketButton>
   );
 });
 
@@ -546,14 +549,7 @@ export const AssistantInlineExtras = memo(function AssistantInlineExtras({
   );
 });
 
-/**
- * Natural human-assistant inline prose notice:
- * - Natural Chinese prose first (no heavy stacked card boxes, zero forced expanders).
- * - Semantic light status dot (red = urgent, yellow = waiting, green = autonomous done).
- * - Clickable inline channel/task anchors with runtime whole-word handle recovery.
- * - Useful deduplicated details rendered directly inline (max 3 concise lines).
- * - Quiet `不再提醒` button only while unacknowledged; silent timestamp once acknowledged.
- */
+/** Natural prose first; status lives on the inline target. Details and acknowledgement stay in flow. */
 export const AssistantInlineProseNotice = memo(function AssistantInlineProseNotice({
   notice,
   agentTitles,

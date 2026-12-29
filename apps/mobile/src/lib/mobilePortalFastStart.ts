@@ -137,13 +137,15 @@ export interface MobileWsLongRpcDeferInput {
 /**
  * Mirrors Desktop's healthy local/LAN WS direct-link guard on mobile: an open non-WebRTC direct
  * WS link (`local`, `lan-p2p`, `vpn-p2p`) with fresh bidirectional liveness and `missedPongs < limit`
- * must NOT be evicted because a heavy backend read RPC (`browser.status`, `session.events`, etc.) timed out.
+ * must NOT be evicted because a heavy backend read RPC (`browser.status`, `session.events`, `cu.status`)
+ * or passive read-receipt (`agent.seen`) timed out.
  */
 export function shouldDeferMobileWsLongRpcEviction(input: MobileWsLongRpcDeferInput): boolean {
   if (input.kind === "webrtc-p2p" || input.kind === "native-udp-p2p") {
     return false;
   }
-  if (!input.wsOpen || !input.isLongServerMethod) return false;
+  const deferrable = input.isLongServerMethod || input.method === "agent.seen" || input.method === "cu.status";
+  if (!input.wsOpen || !deferrable) return false;
   if (input.staleBidirectional || input.missedPongs >= input.missedPongLimit) return false;
   return true;
 }

@@ -36,13 +36,8 @@ import {
   Wifi,
   Wrench,
 } from "lucide-react";
-import {
-  extractInlineEditDiff,
-  prettyMaybeJson,
-  toolInputFilePath,
-  type ToolStep,
-  type TurnEntry,
-} from "../lib/chatFold";
+import { buildMinimalSettledSummary, classifyMinimalTraceAction } from "@herdr-pocket/protocol";
+import { extractInlineEditDiff, prettyMaybeJson, toolInputFilePath, type ToolStep, type TurnEntry } from "../lib/chatFold";
 import {
   buildDeepSeekFooterPhase,
   buildDeepSeekHeaderSummary,
@@ -632,13 +627,12 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
         ? Math.round((row.endTs - row.ts) / 1000)
         : elapsedSec;
     const durLabel = settledSec >= 1 ? formatCompactDuration(settledSec) : "";
+    const settledActions = row.tools.map((t) => classifyMinimalTraceAction(t.name, t.category));
+    const lastToolEntry = [...classified].reverse().find((c) => c.kind === "tool");
+    const lastT3Icon: TraceActionIconKind = activeAction?.iconKind ?? lastToolEntry?.iconKind ?? (row.thoughts.length > 0 ? "thinking" : "tool");
     const barTitle = groupActive
-      ? activeAction
-        ? activeAction.summary
-          ? `${activeAction.verb} · ${activeAction.summary}`
-          : activeAction.verb
-        : dsHeader.leadText
-      : row.headline || dsHeader.leadText;
+      ? activeAction ? (activeAction.summary ? `${activeAction.verb} · ${activeAction.summary}` : activeAction.verb) : dsHeader.leadText
+      : row.tools.length > 0 ? buildMinimalSettledSummary(settledActions, { thoughtCount: row.thoughts.length, failedCount: row.failedCount }) : (row.headline || dsHeader.leadText);
 
     return (
       <div
@@ -658,13 +652,11 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
               setOpen((v) => !v);
             }}
           >
-            <span className="ctv-t3-ic" aria-hidden="true">
+            <span className="ctv-t3-ic" data-icon-kind={lastT3Icon} aria-hidden="true">
               {groupActive ? (
                 activeAction ? <TraceActionIcon kind={activeAction.iconKind} size={13} /> : <Brain size={13} />
-              ) : row.failedCount > 0 ? (
-                <AlertCircle size={13} />
               ) : (
-                <CheckCircle2 size={13} />
+                <TraceActionIcon kind={lastT3Icon} size={13} />
               )}
             </span>
             <span className="ctv-t3-title" title={barTitle}>
@@ -771,12 +763,13 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
     !groupActive && row.endTs > 0 && row.ts > 0 && row.endTs > row.ts
       ? Math.round((row.endTs - row.ts) / 1000)
       : 0;
-  const latestActivityIcon: TraceActionIconKind =
-    row.activeStep
-      ? classifyTraceEntry({ kind: "tool", id: row.activeStep.id, step: row.activeStep, ts: row.activeStep.ts }).iconKind
-      : groupActive
-        ? "thinking"
-        : streamView.visibleEntries[streamView.visibleEntries.length - 1]?.iconKind ?? "thinking";
+  const lastCalledTool = [...classified].reverse().find((c) => c.kind === "tool");
+  const latestActivityIcon: TraceActionIconKind = row.activeStep
+    ? classifyTraceEntry({ kind: "tool", id: row.activeStep.id, step: row.activeStep, ts: row.activeStep.ts }).iconKind
+    : groupActive ? "thinking" : (lastCalledTool?.iconKind ?? streamView.visibleEntries[streamView.visibleEntries.length - 1]?.iconKind ?? "thinking");
+  const minimalSettledLead = !groupActive && row.tools.length > 0 && !/^已执行\s+\d+\s+个步骤/.test(dsHeader.leadText)
+    ? buildMinimalSettledSummary(row.tools.map((t) => classifyMinimalTraceAction(t.name, t.category)), { thoughtCount: row.thoughts.length, failedCount: row.failedCount })
+    : dsHeader.leadText;
 
   // Single pure-thinking turn (live OR settled): render ONE breathable single-line disclosure row
   // (never 3 stacked Header + Viewport + Footer rows), expanding directly into the thought body on click.
@@ -871,30 +864,11 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
             setOpen((v) => !v);
           }}
         >
-          <span
-            className={`ctv-ds-head-ic${dsFooter.phaseKind === "error" ? " is-error" : ""}`}
-            data-icon-kind={settledCollapsed ? undefined : latestActivityIcon}
-            aria-hidden="true"
-          >
-            {settledCollapsed ? (
-              dsFooter.phaseKind === "error" ? (
-                <AlertCircle size={13} />
-              ) : isPureThinking || (!hasAnyTool && !hasOnlyNotes) ? (
-                <Brain size={14} />
-              ) : hasOnlyNotes ? (
-                <Info size={13} />
-              ) : (
-                <Wrench size={13} />
-              )
-            ) : (
-              <TraceActionIcon kind={latestActivityIcon} size={13} />
-            )}
+          <span className={`ctv-ds-head-ic${dsFooter.phaseKind === "error" ? " is-error" : ""}`} data-icon-kind={latestActivityIcon} aria-hidden="true">
+            {settledCollapsed && hasOnlyNotes ? <Info size={13} /> : <TraceActionIcon kind={latestActivityIcon} size={13} />}
           </span>
-          <TraceShimmerText
-            active={groupActive}
-            className={`ctv-ds-head-lead${isPureThinking ? " is-thinking" : ""}`}
-          >
-            {dsHeader.leadText}
+          <TraceShimmerText active={groupActive} className={`ctv-ds-head-lead${isPureThinking ? " is-thinking" : ""}`}>
+            {settledCollapsed ? minimalSettledLead : dsHeader.leadText}
           </TraceShimmerText>
           {!settledCollapsed && streamView.headerSnippet ? (
             <>

@@ -1,9 +1,17 @@
 import type { Terminal as XTerm } from "@xterm/xterm";
 
+interface XTermRenderDimensionsLike {
+  css?: {
+    cell?: { width?: number; height?: number };
+    canvas?: { width?: number; height?: number };
+  };
+}
+
 interface XTermCoreInternals {
   _renderService?: {
     _isPaused?: boolean;
     _needsFullRefresh?: boolean;
+    _renderer?: { value?: { dimensions?: XTermRenderDimensionsLike } } | null;
     _charSizeService?: {
       hasValidSize?: boolean;
       measure?: () => void;
@@ -14,12 +22,7 @@ interface XTermCoreInternals {
     hasRenderer?: () => boolean;
     handleResize?: (cols: number, rows: number) => void;
     _renderRows?: (start: number, end: number) => void;
-    dimensions?: {
-      css?: {
-        cell?: { width?: number; height?: number };
-        canvas?: { width?: number; height?: number };
-      };
-    };
+    dimensions?: XTermRenderDimensionsLike;
   };
   _viewport?: {
     _latestYDisp?: number;
@@ -47,6 +50,55 @@ interface XTermCoreInternals {
  * becomes active (before IntersectionObserver fires asynchronously post-paint), flushing deferred
  * resize/char-size tasks so dimensions and viewport sync can complete immediately.
  */
+/**
+ * Safely reads xterm.js `RenderService.dimensions` without triggering
+ * `TypeError: undefined is not an object (evaluating 'this._renderer.value.dimensions')`
+ * when the renderer is unmounted, disposed, or mid-WebGL swap.
+ */
+export function readSafeXtermRenderDimensions(term: unknown): XTermRenderDimensionsLike | undefined {
+  const rs = (term as { _core?: XTermCoreInternals } | null | undefined)?._core?._renderService;
+  if (!rs) return undefined;
+  try {
+    if (typeof rs.hasRenderer === "function" && !rs.hasRenderer()) return undefined;
+    if ("_renderer" in rs && !rs._renderer?.value?.dimensions) return undefined;
+    return rs.dimensions;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Returns true only when xterm's active renderer is attached with readable dimensions (guards `_renderer.value.dimensions` crashes). */
+export function hasXtermRendererDims(term: unknown): boolean {
+  if (!term) return false;
+  const rs = (term as { _core?: XTermCoreInternals })._core?._renderService;
+  if (!rs) return true;
+  try {
+    if (typeof rs.hasRenderer === "function" && !rs.hasRenderer()) return false;
+    if ("_renderer" in rs && !rs._renderer?.value?.dimensions) return false;
+    return "dimensions" in rs ? Boolean(rs.dimensions) : true;
+  } catch {
+    return false;
+  }
+}
+
+export function safeProposeDimensions(
+  fit: { proposeDimensions: () => { cols: number; rows: number } | undefined } | null | undefined,
+  term: unknown,
+): { cols: number; rows: number } | undefined {
+  if (!fit || !hasXtermRendererDims(term)) return undefined;
+  try { return fit.proposeDimensions(); } catch { return undefined; }
+}
+
+export function safeFitTerminal(fit: { fit: () => void } | null | undefined, term: unknown): boolean {
+  if (!fit || !hasXtermRendererDims(term)) return false;
+  try { fit.fit(); return true; } catch { return false; }
+}
+
+export function safeResizeTerminal(term: { resize: (cols: number, rows: number) => void } | null | undefined, cols: number, rows: number): boolean {
+  if (!term || cols <= 0 || rows <= 0 || !hasXtermRendererDims(term)) return false;
+  try { term.resize(cols, rows); return true; } catch { return false; }
+}
+
 export function wakeTerminalRendererImmediate(term: Pick<XTerm, "cols" | "rows"> | null | undefined): boolean {
   if (!term) return false;
   try {
@@ -61,8 +113,9 @@ export function wakeTerminalRendererImmediate(term: Pick<XTerm, "cols" | "rows">
       }
       rs._pausedResizeTask?.flush?.();
     }
-    const cellH = rs.dimensions?.css?.cell?.height ?? 0;
-    const canvasH = rs.dimensions?.css?.canvas?.height ?? 0;
+    const dims = readSafeXtermRenderDimensions(term);
+    const cellH = dims?.css?.cell?.height ?? 0;
+    const canvasH = dims?.css?.canvas?.height ?? 0;
     if ((cellH <= 0 || canvasH <= 0) && term.cols > 0 && term.rows > 0) {
       rs.handleResize?.(term.cols, term.rows);
     }
@@ -100,9 +153,9 @@ export function isTerminalRendererReady(term: Pick<XTerm, "buffer"> | null | und
   const rs = (term as unknown as { _core?: XTermCoreInternals })._core?._renderService;
   if (!rs) return true;
   if (rs._isPaused) return false;
-  if (typeof rs.hasRenderer === "function" && !rs.hasRenderer()) return false;
-  const cellH = rs.dimensions?.css?.cell?.height ?? 0;
-  const canvasH = rs.dimensions?.css?.canvas?.height ?? 0;
+  const dims = readSafeXtermRenderDimensions(term);
+  const cellH = dims?.css?.cell?.height ?? 0;
+  const canvasH = dims?.css?.canvas?.height ?? 0;
   return cellH > 0 && canvasH > 0;
 }
 
@@ -271,7 +324,7 @@ export function needsTerminalBottomSnap(term: Pick<XTerm, "buffer"> | null | und
 
   const core = (term as unknown as { _core?: XTermCoreInternals })._core;
   const scrollable = core?._viewport?._scrollableElement;
-  const cellH = core?._renderService?.dimensions?.css?.cell?.height ?? 0;
+  const cellH = readSafeXtermRenderDimensions(term)?.css?.cell?.height ?? 0;
   if (!scrollable || cellH <= 0) return true;
 
   const pos = scrollable.getScrollPosition?.();
@@ -520,8 +573,9 @@ export function createTerminalWheelController(options: TerminalWheelControllerOp
       vp?._sync?.();
       dims = scrollable.getScrollDimensions();
     }
-    const cellH = core?._renderService?.dimensions?.css?.cell?.height ?? 16;
-    const viewportH = dims.height > 0 ? dims.height : (core?._renderService?.dimensions?.css?.canvas?.height ?? cellH * 24);
+    const renderDims = readSafeXtermRenderDimensions(term);
+    const cellH = renderDims?.css?.cell?.height ?? 16;
+    const viewportH = dims.height > 0 ? dims.height : (renderDims?.css?.canvas?.height ?? cellH * 24);
     const maxTop = Math.max(0, dims.scrollHeight - dims.height);
     const now = getNow();
 
@@ -618,7 +672,7 @@ export function measureTerminalCellCss(
   hostEl: Pick<HTMLElement, "querySelector"> | null | undefined,
   term: Pick<XTerm, "cols" | "rows" | "options">,
 ): [number, number] {
-  const cell = (term as unknown as { _core?: XTermCoreInternals })._core?._renderService?.dimensions?.css?.cell;
+  const cell = readSafeXtermRenderDimensions(term)?.css?.cell;
   if (
     cell &&
     typeof cell.width === "number" &&

@@ -1277,51 +1277,67 @@
   color: var(--muted);
 }
 
-/* Inline SubLink card (Mobile parity) ------------------------------------------- */
+/* Inline SubLink row — aligned with airy borderless execution trace rows --------- */
 
 .act-sub-card {
   display: flex;
   align-items: center;
-  gap: 6px;
-  border-radius: 9px;
-  border: 1px solid color-mix(in srgb, var(--primary) 26%, var(--divider));
-  background: color-mix(in srgb, var(--accent-soft) 55%, var(--surface));
+  gap: 4px;
+  margin: 4px 0;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: transparent;
   overflow: hidden;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.act-sub-card:hover,
+.act-sub-card:focus-within {
+  background: color-mix(in srgb, var(--surface-2) 72%, transparent);
+  border-color: color-mix(in srgb, var(--divider) 75%, transparent);
 }
 
 .act-sub-card.inset {
-  margin: 0 8px 8px;
+  margin: 4px 4px 6px;
 }
 
 .act-sub-card-main {
   flex: 1 1 0;
   min-width: 0;
-  min-height: 34px;
+  min-height: 28px;
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 4px 10px;
+  gap: 6px;
+  padding: 2px 6px;
   border: 0;
   background: transparent;
-  color: var(--ink);
+  color: var(--muted);
   text-align: left;
   cursor: pointer;
 }
 
 .act-sub-card-main:hover {
-  background: color-mix(in srgb, var(--primary) 8%, transparent);
+  color: var(--ink);
 }
 
 .act-sub-ic {
   flex: none;
-  color: var(--accent-text);
+  color: var(--faint);
+}
+
+.act-sub-card:hover .act-sub-ic {
+  color: var(--muted);
 }
 
 .act-sub-label {
   flex: 1 1 0;
   min-width: 0;
-  font-size: calc(12px * var(--ts, 1));
-  font-weight: 700;
+  font-size: calc(12.5px * var(--ts, 1));
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.act-sub-card:hover .act-sub-label {
   color: var(--ink);
 }
 
@@ -1330,42 +1346,50 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 20px;
-  padding: 0 8px;
+  height: 18px;
+  padding: 0 6px;
   border-radius: 999px;
-  background: var(--mint-soft);
-  color: var(--mint-text);
-  font-size: calc(11px * var(--ts, 1));
-  font-weight: 700;
+  background: transparent;
+  color: var(--faint);
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 500;
 }
 
 .act-sub-pill.working {
-  background: var(--accent-soft);
-  color: var(--accent-text);
+  background: color-mix(in srgb, var(--surface-2) 85%, transparent);
+  color: var(--muted);
 }
 
 .act-sub-chev {
   flex: none;
   color: var(--faint);
+  opacity: 0.72;
 }
 
 .act-sub-aside-btn {
   flex: none;
-  width: 28px;
-  height: 28px;
-  margin-right: 4px;
+  width: 26px;
+  height: 26px;
+  margin-right: 2px;
   display: grid;
   place-items: center;
   border: 0;
-  border-radius: 7px;
+  border-radius: 6px;
   background: transparent;
-  color: var(--muted);
+  color: var(--faint);
+  opacity: 0.72;
   cursor: pointer;
+  transition: opacity 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+
+.act-sub-card:hover .act-sub-aside-btn,
+.act-sub-aside-btn:focus-visible {
+  opacity: 1;
 }
 
 .act-sub-aside-btn:hover {
   background: var(--surface);
-  color: var(--accent-text);
+  color: var(--ink);
 }
 
 /* Subagent header pill, catalog popover, lineage & footer -- */

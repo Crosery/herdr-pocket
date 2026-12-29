@@ -1,0 +1,337 @@
+/* One row for the active identity and transport keys, even on the narrow dock. */
+.ap-receiver, .ap-navigation {
+  --ap-key-ink: #f1f6ed;
+  --ap-key-muted: #bfd0ce;
+  --ap-key-hover: color-mix(in srgb, var(--ap-key-ink) 12%, transparent);
+  display: flex;
+  flex: none;
+  min-width: 0;
+  align-items: center;
+  gap: 3px;
+  background: var(--ap-island-bg, var(--radio-carbon));
+  color: var(--ap-key-ink);
+}
+.ap-receiver { padding: 6px 10px 6px 6px; }
+.ap-head-owner {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  align-items: center;
+  gap: 6px;
+}
+.ap-head .ap-head-avatar {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 25px;
+  height: 25px;
+  border-radius: 50%;
+  background: var(--radio-signal);
+  color: var(--radio-carbon);
+  overflow: hidden;
+}
+.ap-head-avatar img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.ap-head-title, .ap-head .pk-select-trigger.ap-asst-select {
+  color: var(--ap-key-ink);
+  font-size: min(15px, calc(13px * var(--ts, 1)));
+  font-weight: 780;
+  line-height: 1.2;
+}
+.ap-head .pk-select-trigger.ap-asst-select, .ap-head .pk-icon-btn {
+  height: 28px;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--ap-key-ink);
+  box-shadow: none;
+  transition: background-color var(--radio-lock), transform var(--radio-press);
+}
+.ap-head .pk-icon-btn { flex: none; width: 28px; }
+.ap-head .pk-select-trigger.ap-asst-select {
+  width: fit-content;
+  max-width: 100%;
+  gap: 3px;
+}
+.ap-head .pk-select-icon { color: var(--radio-signal); }
+.ap-head .pk-icon-btn:enabled:hover,
+.ap-head .pk-select-trigger.ap-asst-select:is(:hover,[data-state="open"]) {
+  color: var(--ap-key-ink);
+  background: var(--ap-key-hover);
+}
+/* Keep room for the name, switch chevron, back button and the two fixed keys.
+   A long status is still available in full to assistive tech and on hover. */
+.ap-island {
+  display: flex;
+  flex: none;
+  min-width: 0;
+  max-width: clamp(64px, 100cqi - 187px, 112px);
+}
+.ap-head-owner:first-child + .ap-island { max-width: clamp(80px, 100cqi - 156px, 128px); }
+.ap-conn-line {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 3px;
+  color: var(--ap-key-muted);
+  font-size: min(12px, calc(11px * var(--ts, 1)));
+  font-weight: 580;
+  line-height: 1.35;
+}
+.ap-conn-line > :is(i,svg) { flex: none; }
+.ap-conn-line i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  border: 1px solid;
+}
+.ap-conn-line[data-online="true"], .ap-island.is-expanded .ap-conn-line { color: var(--radio-online); }
+.ap-conn-line[data-online="true"] i { background: currentColor; }
+.ap-island.is-expanded .ap-conn-line { animation: ap-lock var(--radio-lock) ease-out; }
+
+/* The filter strip and account dismissal sit above the only scrollport. */
+.ap-inbox-filter {
+  flex: none;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 7px 8px;
+  background: var(--radio-base);
+  border-bottom: 1px solid var(--ap-line);
+}
+.ap-inbox-filter .pk-btn {
+  min-width: 0;
+  flex: 1 1 auto;
+  height: 29px;
+  padding: 0 4px;
+  border-radius: 5px;
+  border: 0;
+  background: transparent;
+  color: var(--radio-muted);
+  font-size: min(14px, calc(12px * var(--ts, 1)));
+  font-weight: 660;
+  line-height: 1.1;
+  transition: color var(--radio-lock), background-color var(--radio-lock), transform var(--radio-press);
+}
+.ap-screen .ap-inbox-filter .pk-btn:enabled:hover,
+.ap-screen .ap-inbox-choice.pk-btn:enabled:hover {
+  color: var(--radio-ink);
+  background: var(--radio-sheet);
+}
+.ap-screen .ap-inbox-filter .pk-btn[aria-pressed="true"]:enabled {
+  color: var(--radio-signal);
+  background: var(--radio-carbon);
+  font-weight: 800;
+  box-shadow: inset 0 -2px var(--radio-signal);
+}
+.ap-screen .ap-inbox-choice.pk-btn {
+  display: flex;
+  align-self: flex-start;
+  flex: none;
+  min-width: 0;
+  max-width: calc(100% - 16px);
+  margin: 5px 8px 0;
+  height: 28px;
+  padding: 0 7px;
+  gap: 6px;
+  border: 1px solid var(--ap-line);
+  border-radius: 5px;
+  color: var(--radio-ink);
+  background: var(--radio-sheet);
+  font-size: min(14px, calc(12px * var(--ts, 1)));
+  font-weight: 640;
+}
+.ap-inbox-choice > svg { flex: none; }
+.ap-list-pane {
+  container: receiver / size;
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overscroll-behavior: contain;
+  overflow: hidden auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--radio-muted) transparent;
+}
+.ap-list-pane > * { flex-shrink: 0; min-width: 0; }
+
+.ap-thread-list { margin: 0; padding: 0 8px; list-style: none; }
+.ap-thread-list > li { min-width: 0; }
+.ap-thread-list > li + li,
+.ap-thread-list + .ap-thread-list > li:first-child { border-top: 1px solid var(--ap-line); }
+.ap-thread-list > li:nth-child(-n+3) { animation: ap-lock var(--radio-seat) ease-out; }
+.ap-thread-list .pk-btn.ap-row {
+  display: flex;
+  min-width: 0;
+  width: 100%;
+  height: auto;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 9px;
+  padding: 9px 3px;
+  border: 0;
+  border-radius: 4px;
+  color: var(--radio-ink);
+  background: transparent;
+  box-shadow: none;
+  text-align: left;
+  white-space: normal;
+  line-height: 1.3;
+  transition: background-color var(--radio-lock), transform var(--radio-press);
+}
+.ap-thread-list .pk-btn.ap-row:enabled:hover, .ap-thread-list .pk-btn.ap-row.is-live-target {
+  background: var(--radio-sheet);
+}
+.ap-row-avatar-wrap { position: relative; flex: none; }
+.ap-row-avatar, .ap-row-avatar-img {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  border-radius: 9px 9px 9px 3px;
+  object-fit: cover;
+  color: var(--radio-carbon);
+  background: var(--radio-online);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--radio-carbon) 30%, transparent);
+}
+.ap-row-source-badge {
+  position: absolute;
+  right: -3px;
+  bottom: -3px;
+  width: 17px;
+  height: 17px;
+  border-radius: 5px;
+  background: var(--ap-screen);
+  border: 1px solid var(--ap-line);
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+}
+.ap-row-main { flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(0,1fr); gap: 2px; }
+.ap-row-top, .ap-row-foot {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+}
+.ap-row-title { min-width: 0; font-size: calc(13px * var(--ts,1)); font-weight: 760; }
+.ap-row-time {
+  flex: none;
+  max-width: 46%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: min(12px, calc(11px * var(--ts,1)));
+  color: var(--radio-muted);
+  font-weight: 540;
+}
+.ap-row-snippet { font-size: calc(12px * var(--ts,1)); color: var(--radio-muted); font-weight: 510; }
+.ap-status-chip { min-width: 0; font-size: min(13px, calc(11px * var(--ts,1))); color: var(--radio-muted); font-weight: 600; }
+.ap-status-chip[data-status="pending_approval"], .is-live-target .ap-status-chip {
+  padding: 1px 4px;
+  color: var(--radio-carbon);
+  background: var(--radio-online);
+}
+.ap-status-chip[data-status="pending_approval"] { background: var(--radio-alert); }
+.ap-unread-pill, .ap-nav-count {
+  flex: none;
+  min-width: 16px;
+  height: 16px;
+  display: inline-grid;
+  place-items: center;
+  padding: 0 3px;
+  box-sizing: border-box;
+  border-radius: 5px 5px 5px 1px;
+  color: var(--radio-carbon);
+  background: var(--radio-alert);
+  font: 800 10px/1 var(--font-mono,monospace);
+}
+
+.ap-empty {
+  flex: 1 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  overflow-wrap: anywhere;
+  color: var(--radio-ink);
+  text-align: center;
+  padding: 14px;
+}
+.ap-empty strong { font-size: calc(16px * var(--ts,1)); font-weight: 810; }
+.ap-empty p {
+  margin: 0;
+  max-width: 16em;
+  text-wrap: balance;
+  font-size: calc(13px * var(--ts,1));
+  line-height: 1.5;
+  color: var(--radio-muted);
+}
+.ap-empty .pk-btn {
+  margin-top: 7px;
+  background: var(--radio-signal);
+  color: var(--radio-carbon);
+  border: var(--radio-edge);
+  border-radius: 5px;
+  box-shadow: var(--radio-shadow);
+  height: 34px;
+  font-weight: 780;
+  transition: transform var(--radio-press);
+}
+.ap-empty .pk-btn:enabled:hover { background: var(--radio-online); color: var(--radio-carbon); }
+@container receiver (max-height: 280px) {
+  .ap-empty { gap: 4px; padding: 7px; }
+  .ap-empty > svg { display: none; }
+  .ap-empty p { font-size: min(14px, calc(12px * var(--ts,1))); line-height: 1.35; max-width: 19em; }
+  .ap-empty strong { font-size: min(16px, calc(14px * var(--ts,1))); }
+  .ap-empty .pk-btn { margin-top: 2px; height: 30px; }
+}
+
+.ap-navigation { padding: 4px 6px 1px; }
+.ap-navigation .pk-btn {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 0;
+  height: 34px;
+  gap: 3px;
+  border: none;
+  border-radius: 5px;
+  font-size: min(13px, calc(12px * var(--ts, 1)));
+  font-weight: 680;
+  line-height: 1;
+  color: var(--ap-key-muted);
+  background: transparent;
+  transition: color var(--radio-lock), transform var(--radio-press);
+}
+.ap-screen .ap-navigation .pk-btn:enabled:hover {
+  color: var(--ap-key-ink);
+  background: var(--ap-key-hover);
+}
+.ap-screen .ap-navigation .pk-btn[aria-current]:enabled {
+  color: var(--radio-carbon);
+  background: var(--radio-signal);
+  font-weight: 800;
+}
+.ap-screen .ap-home-bar { background: var(--ap-island-bg, var(--radio-carbon)); }
+.ap-shell :is(.ap-navigation,.ap-thread-list,.ap-head,.ap-empty,.ap-inbox-filter) button:active {
+  transform: translateY(1px);
+}
+.ap-shell :is(.ap-navigation,.ap-head) button:focus-visible { outline: 2px solid var(--radio-online); outline-offset: 1px; }
+.ap-screen :is(.ap-inbox-filter button, .ap-inbox-choice, .ap-row):focus-visible {
+  outline: 2px solid var(--radio-ink);
+  outline-offset: -2px;
+}
+@keyframes ap-lock { from { transform: translateX(-4px); } }
+@media (prefers-reduced-motion: reduce) {
+  .ap-shell *, .ap-shell *::after, .ap-shell *::before { animation: none !important; transition: none !important; }
+}
+:is(html[data-app-focused="false"], :root[data-idle], :root[data-calm], :root[data-blurred], :root[data-user-idle]) .ap-shell * {
+  animation: none !important;
+  transition: none !important;
+}

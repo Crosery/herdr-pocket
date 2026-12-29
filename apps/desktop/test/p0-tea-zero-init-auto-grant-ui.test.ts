@@ -2,10 +2,10 @@
  * Permanent P0 Real-Browser UI/UX Acceptance Suite (`v0.3.46-beta.15`):
  * Real Vite + Headless Chrome (Light + Dark) + Real Relay verifying:
  * 1. Online primary device -> fresh Desktop Chrome opens Partner tab -> automatic X25519 grant
- *    reaches decrypted chat list seamlessly (0 "一键初始化" button, 0 lock screen, 0 clicks!)
+ *    unlocks the contact list seamlessly (0 "一键初始化" button, 0 lock screen, 0 clicks!)
  * 2. Offline populated state (`hasSocialData === true`) -> shows calm "正在自动同步加密钥匙…"
  *    card (0 "一键初始化" button, 0 clip, 0 occlusion in BOTH Light & Dark) -> primary device
- *    wakes up & fulfills pending X25519 grant -> Chrome AUTOMATICALLY enters decrypted chat with 0 clicks!
+ *    wakes up & fulfills pending X25519 grant -> Chrome AUTOMATICALLY unlocks contacts without user action, then opens verified chat on request.
  */
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
@@ -347,12 +347,14 @@ async function openPartnerStage(browser: HeadlessCdpSession): Promise<void> {
       const later = [...document.querySelectorAll("button")].find((b) => (b.textContent || "").trim() === "稍后再说");
       if (later instanceof HTMLElement) later.click();
       const tab = document.querySelector('[data-testid="assistant-teahouse-btn"]');
-      if (tab instanceof HTMLElement && tab.getClientRects().length > 0) { tab.click(); return true; }
-      return false;
+      if (!tab?.getClientRects().length) return false;
+      const rect = tab.getBoundingClientRect();
+      return tab.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
     })()`,
-    "click Partner tab",
+    "partner entry available after first-run modals close",
   );
-  await browser.waitUntil<boolean>(`Boolean(document.querySelector('[data-testid="tea-full-stage"]'))`, "tea-full-stage visible");
+  await clickPhoneControl(browser, "assistant-teahouse-btn");
+  await browser.waitUntil<boolean>(`Boolean(document.querySelector('[data-testid="assistant-phone-shell"]'))`, "phone shell visible");
 }
 
 async function assertUnoccludedInViewport(browser: HeadlessCdpSession, selector: string, label: string): Promise<void> {
@@ -365,10 +367,60 @@ async function assertUnoccludedInViewport(browser: HeadlessCdpSession, selector:
       return { ok: false, detail: "clipped:" + JSON.stringify(r) };
     }
     const topEl = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
-    const ok = Boolean(topEl && (topEl === el || el.contains(topEl) || topEl.contains(el)));
-    return { ok, detail: ok ? "ok" : "occluded-by:" + (topEl ? (topEl.getAttribute("data-testid") || topEl.tagName) : "null") };
+    const ok = Boolean(topEl && (topEl === el || el.contains(topEl)));
+    return { ok, detail: ok ? "ok" : "occluded-by:" + (topEl ? (topEl.getAttribute("data-testid") || topEl.className || topEl.tagName) : "null") };
   })()`);
   assert.equal(res.ok, true, `${label} (${selector}) failed viewport/occlusion check: ${res.detail}`);
+}
+
+async function clickPhoneControl(browser: HeadlessCdpSession, id: string): Promise<void> {
+  const selector = `[data-testid="${id}"]`;
+  await browser.waitUntil<boolean>(
+    `document.querySelector('${selector}:not(:disabled)')?.getClientRects().length`, `${id} available`,
+  );
+  // Route transitions can move the target during a real pointer press. Wait for
+  // just its own finite animations and ancestors, never a guessed sleep.
+  await browser.eval(`(async () => {
+    await document.fonts.ready;
+    await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+    for (let el = document.querySelector('${selector}'); el; el = el.parentElement) {
+      await Promise.allSettled(el.getAnimations().filter(a => Number.isFinite(a.effect?.getComputedTiming().endTime)).map(a => a.finished));
+    }
+  })()`);
+  await assertUnoccludedInViewport(browser, selector, id);
+  const point = await browser.eval<{ x: number; y: number }>(`(() => {
+    const r = document.querySelector('${selector}').getBoundingClientRect();
+    return { x: r.x + r.width / 2, y: r.y + r.height / 2 };
+  })()`);
+  for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
+    await browser.send("Input.dispatchMouseEvent", { type, ...point, button: "left", clickCount: 1 });
+  }
+}
+
+async function assertAutoGrantedChat(browser: HeadlessCdpSession, msg: string): Promise<void> {
+  // The grant itself must not require a click. The phone no longer selects a
+  // conversation without consent: explicitly navigate once contacts are ready.
+  await browser.waitUntil<boolean>(
+    `!document.querySelector('[data-testid="tea-sync-waiting-card"]') &&
+      document.querySelector('[data-testid="assistant-phone-partners"] [data-testid="phone-contact-row"]')?.innerText.includes("Bob")`,
+    "X25519 auto-grant unlocks the real contact list without manual intervention",
+  );
+  assert.equal(await browser.eval(`document.querySelector('[data-testid="assistant-phone-shell"]').innerText.includes("一键初始化")`), false);
+  assert.equal(await browser.eval(`Boolean(document.querySelector('[data-testid="phone-partner-room"]'))`), false);
+  await clickPhoneControl(browser, "phone-contact-row");
+  await browser.waitUntil(`document.querySelector('[data-testid="phone-peer-profile"]')?.innerText.includes("Bob")`, "Bob's profile opens");
+  await clickPhoneControl(browser, "phone-peer-message");
+  await browser.waitUntil(
+    `[...document.querySelectorAll('[data-testid="phone-partner-room"] .ap-bubble')].some(el => el.innerText === ${JSON.stringify(msg)})`,
+    "Bob chat displays the exact decrypted message in a bubble",
+  );
+  await assertUnoccludedInViewport(browser, '[data-testid="phone-partner-input"]', "decrypted message composer");
+  await assertUnoccludedInViewport(browser, '[data-testid="phone-partner-back"]', "chat back button");
+  assert.equal(await browser.eval(`document.querySelector('[data-testid="phone-partner-send"]').disabled`), true, "empty draft must not send");
+  await clickPhoneControl(browser, "phone-partner-back");
+  await browser.waitUntil(`Boolean(document.querySelector('[data-testid="assistant-phone-partners"]'))`, "return to partners");
+  await clickPhoneControl(browser, "assistant-phone-collapse-btn");
+  await browser.waitUntil(`!document.querySelector('[data-testid="assistant-phone-shell"]')`, "phone collapsed");
 }
 
 describe("P0 Zero-Init Auto-Grant Real Chrome UI Acceptance (Light + Dark)", () => {
@@ -503,6 +555,15 @@ describe("P0 Zero-Init Auto-Grant Real Chrome UI Acceptance (Light + Dark)", () 
     const buildInitScript = (theme: "light" | "dark", dev: typeof freshChromeA) => `
       localStorage.clear();
       sessionStorage.clear();
+      // Remember transients too: a briefly exposed reset CTA, waiting screen
+      // during an online grant, or erroneous lock toast must not pass by timing.
+      const audit = window.partnerAudit = { waiting: false, oneClick: false, lockError: false };
+      new MutationObserver(() => {
+        const shell = document.querySelector('[data-testid="assistant-phone-shell"]');
+        audit.waiting ||= !!shell?.querySelector('[data-testid="tea-sync-waiting-card"]');
+        audit.oneClick ||= !!shell?.textContent.includes("一键初始化");
+        audit.lockError ||= [...document.querySelectorAll(".toast-item.error")].some(el => el.textContent.includes("同步加密钥匙"));
+      }).observe(document, { childList: true, subtree: true, characterData: true });
       localStorage.setItem("herdr-pocket-client-session-v1", JSON.stringify({
         server: ${JSON.stringify(relayUrl)},
         lastServer: ${JSON.stringify(relayUrl)},
@@ -519,7 +580,7 @@ describe("P0 Zero-Init Auto-Grant Real Chrome UI Acceptance (Light + Dark)", () 
     `;
 
     // SCENARIO A (Light): Primary Mac is ONLINE on WS -> Fresh Chrome A opens Partner tab
-    // -> Automatic X25519 grant reaches decrypted Bob chat with 0 clicks & 0 一键初始化!
+    // -> Automatic X25519 grant unlocks Bob contact with 0 clicks & 0 一键初始化!
     let primaryWs = await connectGranterWs(NodeWsCtor, relayPort, primaryMac.token, primaryEng);
     t.after(async () => { await primaryWs.close(); });
 
@@ -528,23 +589,13 @@ describe("P0 Zero-Init Auto-Grant Real Chrome UI Acceptance (Light + Dark)", () 
     await browser.navigate(appUrl, buildInitScript("light", freshChromeA));
     await openPartnerStage(browser);
 
-    await browser.waitUntil<boolean>(
-      `(document.querySelector('[data-testid="tea-full-stage"]')?.innerText || "").includes(${JSON.stringify(secretChatMsg)})`,
-      "Chrome A auto-granted via X25519 and decrypted Bob chat seamlessly",
-    );
-    const scenarioAAudit = await browser.eval<{ hasOneClick: boolean; hasWaiting: boolean }>(`(() => {
-      const t = document.querySelector('[data-testid="tea-full-stage"]')?.innerText || "";
-      return {
-        hasOneClick: t.includes("一键初始化"),
-        hasWaiting: Boolean(document.querySelector('[data-testid="tea-sync-waiting-card"]')),
-      };
-    })()`);
-    assert.equal(scenarioAAudit.hasOneClick, false, "Must have 0 一键初始化 copy");
-    assert.equal(scenarioAAudit.hasWaiting, false, "Online auto-grant must skip waiting card completely");
+    await assertAutoGrantedChat(browser, secretChatMsg);
+    assert.deepEqual(await browser.eval("window.partnerAudit"), { waiting: false, oneClick: false, lockError: false },
+      "online auto-grant must skip waiting and error states completely");
 
     // SCENARIO B (Dark -> Light): Primary Mac is OFFLINE -> Fresh Chrome B opens Partner tab
     // -> Shows calm "正在自动同步加密钥匙…" banner (0 一键初始化, 0 clip/occlusion)
-    // -> Primary Mac comes back online & calls syncAll() -> Chrome B AUTOMATICALLY enters decrypted chat with 0 clicks!
+    // -> Primary Mac comes back online & calls syncAll() -> Chrome B AUTOMATICALLY unlocks contacts without user action, then opens verified chat on request.
     await primaryWs.close();
     await browser.setColorScheme("dark");
     await browser.navigate(appUrl, buildInitScript("dark", freshChromeB));
@@ -556,22 +607,22 @@ describe("P0 Zero-Init Auto-Grant Real Chrome UI Acceptance (Light + Dark)", () 
     );
     for (const theme of ["dark", "light"] as const) {
       await browser.setColorScheme(theme);
-      await browser.eval(`document.documentElement.setAttribute("data-theme", ${JSON.stringify(theme)})`);
+      await browser.eval(`import("/src/lib/store.ts").then(m => m.updateSettings({theme: ${JSON.stringify(theme)}}))`);
+      await browser.waitUntil(`document.documentElement.dataset.theme === ${JSON.stringify(theme)}`, `${theme} applied to page and phone`);
       await assertUnoccludedInViewport(browser, '[data-testid="tea-open-sync-settings-btn"]', `${theme} sync settings btn`);
-      await assertUnoccludedInViewport(browser, '[data-testid="tea-shrink-to-sidecard-btn"]', `${theme} shrink btn`);
+      await assertUnoccludedInViewport(browser, '[data-testid="assistant-phone-collapse-btn"]', `${theme} collapse phone`);
     }
-    const waitText = await browser.eval<string>(`document.querySelector('[data-testid="tea-full-stage"]')?.innerText || ""`);
+    const waitText = await browser.eval<string>(`document.querySelector('[data-testid="assistant-phone-shell"]')?.innerText || ""`);
     assert.ok(waitText.includes("正在自动同步加密钥匙…"));
     assert.ok(waitText.includes("主力 Mac"));
     assert.equal(waitText.includes("一键初始化"), false);
 
-    // Primary Mac wakes up -> syncAll() fulfills pending X25519 grant -> Chrome B automatically jumps straight into Bob chat!
+    // Primary Mac wakes up -> syncAll() fulfills pending X25519 grant -> Chrome B automatically unlocks contacts and lets the user open the decrypted chat.
     primaryWs = await connectGranterWs(NodeWsCtor, relayPort, primaryMac.token, primaryEng);
     await primaryEng.syncAll();
-    await browser.waitUntil<boolean>(
-      `!document.querySelector('[data-testid="tea-sync-waiting-card"]') && (document.querySelector('[data-testid="tea-full-stage"]')?.innerText || "").includes(${JSON.stringify(secretChatMsg)})`,
-      "Chrome B auto-entered decrypted Bob chat with 0 user clicks when primary Mac came online",
-    );
+    await assertAutoGrantedChat(browser, secretChatMsg);
+    assert.deepEqual(await browser.eval("window.partnerAudit"), { waiting: true, oneClick: false, lockError: false },
+      "offline primary must show the waiting card, not an error or reset action");
 
     assert.deepEqual(browser.pageErrors, [], `Zero page errors allowed: ${JSON.stringify(browser.pageErrors)}`);
     assert.deepEqual(browser.consoleErrors, [], `Zero console errors allowed: ${JSON.stringify(browser.consoleErrors)}`);

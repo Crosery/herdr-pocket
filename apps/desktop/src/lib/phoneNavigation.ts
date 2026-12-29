@@ -1,0 +1,174 @@
+import { createStore, settingsStore } from "./store";
+import {
+  assistantPhoneStore,
+  resetAssistantPhoneSession,
+  selectAssistantPhoneIdentity,
+  setAssistantPhoneOpen,
+} from "./assistantPhoneState";
+
+export type PhoneTab = "messages" | "partners" | "sources";
+export type PhoneRoute = PhoneTab | "dress";
+export type InboxFilter = "all" | "partners" | "social" | "updates";
+export type SourceFocus = "accounts" | "subscriptions";
+export type PartnerPage =
+  | { kind: "room"; id: string; from: "partners" | "messages" }
+  | { kind: "profile"; id: string }
+  | { kind: "add" | "group" | "self" };
+
+interface Location {
+  route: PhoneRoute;
+  page: PartnerPage | null;
+  sourceFocus: SourceFocus | null;
+  filter: InboxFilter;
+  briefKey: string | null;
+}
+type Position = Pick<
+  ReturnType<typeof assistantPhoneStore.get>,
+  "activeThreadId" | "activeChannel" | "activeAccountId" | "accountSearchQuery"
+>;
+type Ticket = { key: string; position: Position; view: Location };
+type View = Location & { dressing: Ticket | null };
+interface PhoneNavigation extends View {
+  // Shortcuts borrow the screen. The palette may temporarily cover a shortcut too.
+  command: (Ticket & {
+    view: View;
+    collapse: boolean;
+    returnTo: { id: string; key: string } | null;
+  }) | null;
+}
+const home: PhoneNavigation = {
+  route: "messages", page: null, sourceFocus: null, filter: "all", briefKey: null, dressing: null, command: null,
+};
+export const phoneNavigationStore = createStore<PhoneNavigation>(home);
+const positions = new Map<string, Position & { nav: PhoneNavigation }>();
+
+function identityKey(id: string) {
+  const state = assistantPhoneStore.get();
+  const assistant = state.assistants.find((a) => a.id === id);
+  const generation = assistant?.generationUid ?? assistant?.generation ?? 1;
+  return JSON.stringify([settingsStore.get().server, state.previewActive, id, generation]);
+}
+
+function position(): Position {
+  const { activeThreadId, activeChannel, activeAccountId, accountSearchQuery } = assistantPhoneStore.get();
+  return { activeThreadId, activeChannel, activeAccountId, accountSearchQuery };
+}
+
+/** Only change whose phone is on screen. Never switch the main composer or the active project. */
+export function showAssistantPhone(id: string) {
+  const { activeAssistantId } = assistantPhoneStore.get();
+  if (activeAssistantId !== id) {
+    positions.set(identityKey(activeAssistantId), { ...position(), nav: phoneNavigationStore.get() });
+    selectAssistantPhoneIdentity(id);
+    const pos = positions.get(identityKey(id));
+    if (pos) {
+      const { nav, ...saved } = pos;
+      assistantPhoneStore.set(saved);
+    }
+    phoneNavigationStore.set(pos?.nav ?? home);
+  }
+  assistantPhoneStore.set({ accountRosterOpen: phoneNavigationStore.get().route === "sources" });
+  setAssistantPhoneOpen(true);
+}
+
+function present(nav: PhoneNavigation, saved?: Partial<Position>) {
+  assistantPhoneStore.set({
+    activeThreadId: null,
+    activeAccountId: null,
+    activeChannel: "all",
+    accountSearchQuery: "",
+    ...saved,
+    accountRosterOpen: nav.route === "sources",
+    editingApprovalId: null,
+    promotePreview: null,
+    lightboxImage: null,
+  });
+  phoneNavigationStore.set(nav);
+}
+
+const destination = (route: PhoneTab | SourceFocus): PhoneNavigation =>
+  route === "subscriptions" || route === "accounts"
+    ? { ...home, route: "sources", sourceFocus: route }
+    : { ...home, route };
+
+export function openPhone(route: PhoneRoute | SourceFocus, assistantId = assistantPhoneStore.get().activeAssistantId) {
+  showAssistantPhone(assistantId);
+  if (route === "sources") return present(destination(route), { activeAccountId: assistantPhoneStore.get().activeAccountId });
+  if (route !== "dress") return present(destination(route));
+  const { command, dressing, ...view } = phoneNavigationStore.get();
+  if (view.route === "dress") return;
+  present({ ...home, route, command, dressing: { key: identityKey(assistantId), position: position(), view } });
+}
+
+export function filterInbox(filter: InboxFilter, accountId: string | null = null) {
+  present({ ...home, filter }, { activeAccountId: filter === "social" ? accountId : null });
+}
+
+export function openPhoneBrief(briefKey: string) {
+  const nav = phoneNavigationStore.get();
+  if (nav.route === "messages" && !nav.page && !assistantPhoneStore.get().activeThreadId)
+    phoneNavigationStore.set({ briefKey });
+}
+
+/** A right-card shortcut returns to the interrupted view, not a stack of shortcuts. */
+export function launchPhoneSection(route: PhoneTab | SourceFocus, assistantId = assistantPhoneStore.get().activeAssistantId) {
+  const { open, activeAssistantId } = assistantPhoneStore.get();
+  const returnTo = open && activeAssistantId !== assistantId ? { id: activeAssistantId, key: identityKey(activeAssistantId) } : null;
+  showAssistantPhone(assistantId);
+  const { command, ...view } = phoneNavigationStore.get();
+  const key = identityKey(assistantId);
+  present({
+    ...destination(route),
+    command: command?.key === key && open && !returnTo
+      ? command : { key, view, position: position(), collapse: !open, returnTo },
+  });
+}
+
+export function openPartnerPage(page: PartnerPage) {
+  const route = page.kind === "room" ? page.from : "partners";
+  const nav = phoneNavigationStore.get();
+  if (route !== nav.route || assistantPhoneStore.get().activeThreadId || !assistantPhoneStore.get().open) {
+    openPhone(route);
+  }
+  phoneNavigationStore.set({ page, briefKey: null });
+}
+
+export function backInPhone() {
+  const { page, briefKey, dressing, command } = phoneNavigationStore.get();
+  const key = identityKey(assistantPhoneStore.get().activeAssistantId);
+  if (dressing) {
+    if (dressing.key === key) present({ ...dressing.view, dressing: null, command }, dressing.position);
+    else present(home);
+  } else if (page || briefKey) {
+    phoneNavigationStore.set({ page: null, briefKey: null });
+  } else if (command) {
+    if (command.key === key) present({ ...command.view, command: null }, command.position);
+    else present(home);
+    const back = command.returnTo;
+    if (command.collapse) setAssistantPhoneOpen(false);
+    else if (back && identityKey(back.id) === back.key && positions.has(back.key)) showAssistantPhone(back.id);
+  } else return false;
+  return true;
+}
+
+// A manual collapse ends the shortcut, even when it comes from the stage toolbar.
+assistantPhoneStore.subscribe(() => {
+  if (!assistantPhoneStore.get().open && phoneNavigationStore.get().command) {
+    phoneNavigationStore.set({ command: null });
+  }
+});
+
+export function resetPhoneNavigation() {
+  positions.clear();
+  phoneNavigationStore.set(home);
+}
+
+// Phone snapshots, nested routes and drafts belong to the viewer, not to the window.
+let viewer = settingsStore.get();
+settingsStore.subscribe(() => {
+  const next = settingsStore.get();
+  if (viewer.server === next.server && viewer.deviceId === next.deviceId) return;
+  viewer = next;
+  resetPhoneNavigation();
+  resetAssistantPhoneSession();
+});

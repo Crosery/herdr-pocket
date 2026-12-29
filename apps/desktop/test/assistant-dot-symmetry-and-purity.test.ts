@@ -56,7 +56,7 @@ test("the full source tree passes the same watchdog as the release gate", () => 
   assert.deepEqual(result.findings, []);
 });
 
-test("one symmetric header places the switcher in the middle and the profile in the actions column", async () => {
+test("one quiet header separates the left icon switcher from the five right tools", async () => {
   const { AssistantHeader } = await import("../src/components/PureAssistantStage.tsx");
   const { ToastProvider } = await import("../src/components/PocketUI.tsx");
   const noop = () => {};
@@ -64,21 +64,24 @@ test("one symmetric header places the switcher in the middle and the profile in 
     ["connectors", "能力"], ["config", null], ["abilities", "能力"], ["onboarding", null]] as const) {
     const html = renderToStaticMarkup(createElement(ToastProvider, null, createElement(AssistantHeader, {
       working: 17, blocked: 2, drawer, showCard: false, toggleCard: noop, selectSpace: noop,
-      openSources: noop, onCall: noop, onClear: noop, openTools: noop,
+      openSources: noop, openTasks: noop, onCall: noop, onClear: noop,
     })));
     const left = html.indexOf('class="v3-asst-topbar-left"');
-    const center = html.indexOf('class="v3-asst-switcher"');
     const right = html.indexOf('class="v3-asst-topbar-right"');
-    assert.ok(left >= 0 && left < center && center < right && right < html.indexOf('aria-controls="assistant-profile"'));
-    const buttons = [...html.slice(center, right).matchAll(/<button\b([^>]*)>(.*?)<\/button>/g)];
-    assert.deepEqual(buttons.map(m => m[2]!.replace(/<[^>]+>/g, "")), ["对话", "记忆", "能力"]);
-    assert.deepEqual(buttons.filter(m => m[1]!.includes('aria-pressed="true"')).map(m => m[2]!.replace(/<[^>]+>/g, "")), active ? [active] : []);
+    const switcher = html.indexOf('class="v3-asst-switcher"');
+    const navEnd = html.indexOf("</nav>", switcher);
+    assert.ok(left >= 0 && left < switcher && switcher < navEnd && navEnd < right && right < html.indexOf('aria-controls="assistant-profile"'));
+    assert.doesNotMatch(html, /v3-asst-topbar-sep|radio-hud-readout/);
+    const navButtons = [...html.slice(switcher, navEnd).matchAll(/<button\b([^>]*)>/g)];
+    const labels = navButtons.map((m) => m[1]!.match(/aria-label="([^"]+)"/)?.[1] ?? "");
+    assert.deepEqual(labels, ["对话", "记忆", "能力"]);
+    const pressedLabels = navButtons.filter((m) => m[1]!.includes('aria-pressed="true"')).map((m) => m[1]!.match(/aria-label="([^"]+)"/)?.[1] ?? "");
+    assert.deepEqual(pressedLabels, active ? [active] : []);
     assert.equal(html.slice(right).match(/<button\b/g)?.length, 5);
   }
-  assert.match(css, /\.v3-asst-topbar\.is-quiet\s*\{[^}]*grid-template-columns:\s*1fr auto 1fr/);
+  assert.match(css, /\.v3-asst-topbar\.is-quiet\s*\{[^}]*display:\s*flex/);
   assert.match(css, /\.v3-asst-topbar-right\s*\{[^}]*justify-content:\s*flex-end/);
   assert.match(css, /\.v3-asst-topbar-right\s+\.pk-icon-btn\s*\{[^}]*flex:\s*none/);
-  assert.match(css, /@container assistant-stage[^{}]*\{\s*[^{}]*\.v3-asst-topbar\.is-quiet\s*\{[^}]*grid-template-areas/);
   assert.doesNotMatch(stage + inline, /(?:not found|\/v1\/|demo-host)/i);
 });
 
@@ -275,9 +278,9 @@ test("the three abilities and a separate preferences entry have readable names a
   assert.match(source("views/settings/AssistantMemoryPane.tsx"), /assistantActionError\(.*state\.error/);
 });
 
-test("compact header reserves both rows and the model name shrinks before the task and send buttons", () => {
+test("compact header folds secondary controls in a single 44px row and the model name shrinks before the task and send buttons", () => {
   const callStyles = source("styles/assistant-call.css");
-  assert.match(css, /@container assistant-stage \(max-width: 780px\)\s*\{\s*\.v3-assistant-stage\.is-centered-dot > \.v3-asst-topbar\.is-quiet\s*\{[^}]*height: 82px/);
+  assert.match(css, /@container assistant-stage \(max-width: 480px\)\s*\{\s*\.is-centered-dot \.v3-asst-topbar-right \.v3-asst-topbar-secondary\s*\{\s*display:\s*none;/);
   assert.match(callStyles, /\.asst-driver-picker-wrap\s*\{[^}]*min-width:\s*0;/);
   assert.match(callStyles, /\.asst-quick-task-chip\s*\{[^}]*flex:\s*none;[^}]*white-space:\s*nowrap/);
   assert.match(source("styles/shell.css"), /\.v3-root:has\(\.is-assistant-mode\) ~ \.toast-viewport\s*\{[^}]*left: 14px/);

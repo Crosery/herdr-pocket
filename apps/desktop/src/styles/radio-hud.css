@@ -1,0 +1,145 @@
+/* Desktop chrome follows the surrounding workspace. Device finishes stay inside the phone. */
+.v3-asst-body > .asst-party-rail {
+  /* Keep 40px seats, 1px of clearance and the 1px casing on either side. */
+  border: 1px solid var(--divider);
+  border-radius: 22px;
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  box-shadow: var(--shadow-sm);
+}
+.v3-asst-body .asst-party-rail .pk-btn.asst-party-slot {
+  border-radius: 50%;
+  color: var(--ink);
+  background: transparent;
+  transform: none;
+  transition: background-color 160ms ease;
+}
+.v3-asst-body .asst-party-rail .asst-party-slot:not(:disabled):hover { background: var(--surface-3); }
+.v3-asst-body .asst-party-rail .asst-party-slot[aria-current]::before { content: none; }
+.asst-party-rail .asst-party-latch {
+  position: absolute;
+  pointer-events: none;
+  inset: 1px;
+  border-radius: 50%;
+  border: 1px solid color-mix(in srgb, var(--ink) 40%, transparent);
+  transition: border-color 160ms ease;
+}
+.asst-party-rail .asst-party-slot:is(:hover, :focus-visible) .asst-party-latch { border-color: var(--muted); }
+:is(.asst-party-rail, .asst-party-picker) .asst-party-portrait {
+  border-radius: 50%;
+  background: var(--surface-2);
+  box-shadow: 0 0 0 1px var(--line-soft);
+}
+.asst-party-rail .asst-party-slot:hover .asst-party-portrait { transform: scale(1.035); }
+.asst-party-rail .asst-party-slot:active .asst-party-portrait { transform: scale(.96); }
+.asst-party-rail .asst-party-state {
+  left: 3px;
+  bottom: 3px;
+  border-radius: 50%;
+  color: var(--muted);
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--divider);
+}
+.asst-party-rail .asst-party-slot[data-live] .asst-party-state {
+  background: var(--mint-soft);
+  color: var(--mint-text);
+}
+:is(.asst-party-rail, .asst-party-picker) .asst-party-count {
+  flex: none;
+  border-radius: 999px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+  background: var(--blush-soft);
+  color: var(--blush-text);
+  box-shadow: 0 0 0 1px var(--surface), inset 0 0 0 1px color-mix(in srgb, var(--blush-text) 23%, transparent);
+}
+.asst-party-rail .asst-party-slot .asst-party-count {
+  top: 1px;
+  right: 3px;
+}
+.asst-party-rail[data-solo] .asst-party-slot .asst-party-count { top: 3px; }
+/* Keep the unseen count and +N on separate baselines even when text is scaled. */
+.v3-asst-body .asst-party-rail .asst-party-more[data-badged] {
+  padding-top: 16px; /* 1px inset + 15px badge line */
+  font-size: min(14px, calc(12px * var(--ts, 1)));
+  line-height: 1;
+}
+.asst-party-rail .asst-party-more .asst-party-count {
+  left: 50%;
+  right: auto;
+  translate: -50% 0;
+}
+.asst-party-picker .asst-party-search .pk-input { background: var(--surface-2); }
+.asst-party-picker .asst-party-search > svg { pointer-events: none; }
+.asst-party-picker .asst-party-results .pk-btn.asst-party-result {
+  border-radius: 12px;
+  color: var(--ink);
+}
+.asst-party-picker .asst-party-results .pk-btn.asst-party-result:hover:not(:disabled) { background: var(--surface-2); }
+.asst-party-picker .asst-party-results .pk-btn.asst-party-result[aria-current] { background: var(--surface-3); }
+
+/* One ceramic surface for every destination. The lamp alone varies by urgency. */
+.asst-inline-relay { display: contents; }
+.is-centered-dot .v3-asst-center .pk-btn.asst-inline-anchor {
+  min-width: 0;
+  max-width: calc(100% - 3px);
+  height: auto;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 7px;
+  background: var(--surface-2);
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px var(--line-soft), 0 1px 2px color-mix(in srgb, var(--ink) 4%, transparent);
+  transition: background-color 160ms ease, box-shadow 160ms ease;
+}
+.is-centered-dot .v3-asst-center .asst-inline-relay {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 5px;
+  pointer-events: none;
+}
+.is-centered-dot .asst-inline-relay .asst-inline-anchor-icon { color: var(--muted); }
+.is-centered-dot .asst-inline-relay .asst-inline-dot {
+  order: -1;
+  width: 5px;
+  height: 5px;
+  box-shadow: 0 0 0 1.5px var(--line-soft);
+}
+.is-centered-dot .asst-inline-relay .asst-inline-dot.is-urgent { border-radius: 1px; transform: rotate(45deg); }
+.is-centered-dot .asst-inline-relay .asst-inline-dot.is-waiting { border-radius: 1px; }
+.is-centered-dot .asst-inline-relay .asst-inline-dot.is-running { background: var(--sky-text); }
+.is-centered-dot .asst-inline-anchor .asst-inline-anchor-ch {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.is-centered-dot .v3-asst-center .pk-btn.asst-inline-anchor.ghost:is(:hover,:focus-visible):not(:disabled) {
+  color: var(--ink);
+  background: var(--surface-3);
+  box-shadow: inset 0 0 0 1px var(--divider);
+  transform: none;
+}
+.is-centered-dot .v3-asst-center .pk-btn.asst-inline-anchor.ghost:active:not(:disabled) {
+  background: color-mix(in srgb, var(--surface-2) 91%, var(--ink));
+  transition-duration: 70ms;
+  transform: none;
+}
+.is-centered-dot .v3-asst-center .asst-inline-peek-box { border-left-color: var(--divider); }
+
+:is(html[data-app-focused="false"], :root[data-idle], :root[data-calm], :root[data-blurred], :root[data-user-idle]) .asst-party-rail,
+:is(html[data-app-focused="false"], :root[data-idle], :root[data-calm], :root[data-blurred], :root[data-user-idle]) .asst-party-picker,
+:is(html[data-app-focused="false"], :root[data-idle], :root[data-calm], :root[data-blurred], :root[data-user-idle]) :is(.asst-party-rail, .asst-party-picker, .v3-asst-topbar, .asst-avatar-stage.is-stage) *,
+:is(html[data-app-focused="false"], :root[data-idle], :root[data-calm], :root[data-blurred], :root[data-user-idle]) .is-centered-dot :is(.asst-inline-anchor, .asst-avatar-stage.is-stage, .composer-card.is-dot-pill) {
+  animation: none !important;
+  transition: none !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  .asst-party-rail, .asst-party-picker,
+  :is(.asst-party-rail, .asst-party-picker, .v3-asst-topbar, .asst-avatar-stage.is-stage) *,
+  .is-centered-dot :is(.asst-inline-anchor, .asst-avatar-stage.is-stage, .composer-card.is-dot-pill) {
+    animation: none !important;
+    transition: none !important;
+  }
+  .asst-party-rail .asst-party-latch { transform: none !important; }
+}

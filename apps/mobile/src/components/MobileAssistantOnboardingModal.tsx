@@ -62,6 +62,7 @@ import { LiveAvatarDiySheet } from "./LiveAvatarDiySheet";
 import { LiveDynamicAvatar } from "./LiveDynamicAvatar";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 import { MobileLivingCompanion } from "./MobileLivingCompanion";
+import { MobileOnboardingPhoneCard, requestPendingMobilePhoneLaunch } from "./MobileOnboardingPhoneCard";
 import { PocketButton, PocketSheet, PocketSpinner } from "./pocket";
 import { Row, RowDivider, Toggle } from "./rows";
 import { HarnessAvatar } from "./ui";
@@ -220,7 +221,7 @@ function MobileAssistantOnboardingModalContent({
     () => savedLiveRig ?? createDefaultLiveAvatarRig(DEFAULT_MOBILE_ONBOARDING_LIVE_PRESET_ID),
   );
   const [diySheetOpen, setDiySheetOpen] = useState(false);
-
+  const [phoneCardDismissed, setPhoneCardDismissed] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [finishing, setFinishing] = useState<boolean>(false);
 
@@ -456,7 +457,7 @@ function MobileAssistantOnboardingModalContent({
     }
   };
 
-  const handleFinish = async () => {
+  const handleFinish = async (openPhoneAfter = false) => {
     setFinishing(true);
     setSubmitError(null);
     const activeLive = liveDiyEnabled && useLiveRig ? liveRigDraft : null;
@@ -469,6 +470,7 @@ function MobileAssistantOnboardingModalContent({
         companionId: effectiveAvatarId,
         assistantCustomName: resolvedName,
       });
+      if (openPhoneAfter) requestPendingMobilePhoneLaunch({ tab: "messages", assistantId: "main" });
       closeModal();
       router.navigate("/");
       showAppToast(legacyToast ? LEGACY_RELAY_ONBOARDING_LOCAL_TOAST : `${resolvedName} 已就绪`);
@@ -618,44 +620,10 @@ function MobileAssistantOnboardingModalContent({
     >
       <KeyboardAvoidingView
         behavior={Platform.OS === "ios" ? "padding" : undefined}
-        style={{
-          flex: 1,
-          backgroundColor: p.dark ? "rgba(0, 0, 0, 0.64)" : "rgba(15, 23, 42, 0.38)",
-          justifyContent: "center",
-          alignItems: "center",
-          paddingHorizontal: space.md,
-          paddingTop: Math.max(insets.top, 16),
-          paddingBottom: Math.max(insets.bottom, 16),
-        }}
+        style={{ flex: 1, backgroundColor: p.dark ? "rgba(0, 0, 0, 0.64)" : "rgba(15, 23, 42, 0.38)", justifyContent: "center", alignItems: "center", paddingHorizontal: space.md, paddingTop: Math.max(insets.top, 16), paddingBottom: Math.max(insets.bottom, 16) }}
       >
-        <View
-          style={{
-            width: "100%",
-            maxWidth: MOBILE_ONBOARDING_CARD_MAX_WIDTH,
-            maxHeight: "90%",
-            borderRadius: 20,
-            backgroundColor: p.surface,
-            borderWidth: 1,
-            borderColor: p.divider,
-            overflow: "hidden",
-            shadowColor: p.shadow,
-            shadowOpacity: p.dark ? 0.55 : 0.16,
-            shadowRadius: 24,
-            shadowOffset: { width: 0, height: 12 },
-            elevation: 14,
-          }}
-        >
-          {/* Minimal top bar: 2 progress bars + quiet skip/close */}
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
-              paddingHorizontal: 20,
-              paddingTop: 18,
-              paddingBottom: 6,
-            }}
-          >
+        <View style={{ width: "100%", maxWidth: MOBILE_ONBOARDING_CARD_MAX_WIDTH, maxHeight: "90%", borderRadius: 20, backgroundColor: p.surface, borderWidth: 1, borderColor: p.divider, overflow: "hidden", shadowColor: p.shadow, shadowOpacity: p.dark ? 0.55 : 0.16, shadowRadius: 24, shadowOffset: { width: 0, height: 12 }, elevation: 14 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 20, paddingTop: 18, paddingBottom: 6 }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
               {MINIMAL_ONBOARDING_STEPS.map((stepId, idx) => {
                 const isOn = idx <= currentIdx;
@@ -1384,56 +1352,25 @@ function MobileAssistantOnboardingModalContent({
                   ) : null}
                 </View>
 
-                {submitError ? (
-                  <Text style={{ color: p.error, fontSize: 12.5 }}>{submitError}</Text>
+                {!phoneCardDismissed ? (
+                  <MobileOnboardingPhoneCard palette={p} assistantName={resolvedName} disabled={finishing} onOpenPhone={() => void handleFinish(true)} onDismiss={() => setPhoneCardDismissed(true)} />
                 ) : null}
+
+                {submitError ? <Text style={{ color: p.error, fontSize: 12.5 }}>{submitError}</Text> : null}
               </View>
             )}
           </ScrollView>
 
-          {/* Clean bottom footer */}
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
-              paddingHorizontal: 20,
-              paddingVertical: 13,
-              borderTopWidth: StyleSheet.hairlineWidth,
-              borderTopColor: p.divider,
-              gap: 10,
-            }}
-          >
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 20, paddingVertical: 13, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: p.divider, gap: 10 }}>
             {step === "engine" ? (
-              <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.faint, flex: 1 }}>
-                随时可在输入框底部修改
-              </Text>
+              <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.faint, flex: 1 }}>随时可在输入框底部修改</Text>
             ) : (
-              <PocketButton
-                size="sm"
-                variant="ghost"
-                disabled={finishing}
-                onPress={() => goToStep("engine")}
-              >
-                上一步
-              </PocketButton>
+              <PocketButton size="sm" variant="ghost" disabled={finishing} onPress={() => goToStep("engine")}>上一步</PocketButton>
             )}
-
             {step === "engine" ? (
-              <PocketButton
-                variant="primary"
-                onPress={() => goToStep("identity")}
-              >
-                下一步
-              </PocketButton>
+              <PocketButton variant="primary" onPress={() => goToStep("identity")}>下一步</PocketButton>
             ) : (
-              <PocketButton
-                variant="primary"
-                loading={finishing}
-                onPress={() => void handleFinish()}
-              >
-                开始对话
-              </PocketButton>
+              <PocketButton variant="primary" loading={finishing} onPress={() => void handleFinish(false)}>开始对话</PocketButton>
             )}
           </View>
         </View>

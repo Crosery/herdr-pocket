@@ -16,6 +16,7 @@ export type HumanLikenessViolationKind =
   | "robotic_self_audit"
   | "premature_bailout"
   | "servile_or_robot_persona"
+  | "empty_or_placeholder_fallback"
   | "emoji_violation"
   | "rigid_bullet_wall"
   | "flat_sentence_cadence";
@@ -120,6 +121,24 @@ const SERVILE_OR_ROBOT_PERSONA_PATTERNS: ReadonlyArray<{ re: RegExp; penalty: nu
   },
 ];
 
+const EMPTY_OR_PLACEHOLDER_FALLBACK_PATTERNS: ReadonlyArray<{ re: RegExp; penalty: number; guidance: string }> = [
+  {
+    re: /^(?:已完成操作\s*)?(?:[（(][^）)\n]{0,140}[）)])?[，,。\s]*(?:没有额外输出文字|没有额外补充说明|暂无额外输出)[。！.!\s]*$/g,
+    penalty: 60,
+    guidance: "禁止输出机械的“已完成操作（…），没有额外输出文字。”占位语；空回复应视作模型失败并立即重跑或换备用模型。",
+  },
+  {
+    re: /^(?:刚才的操作已经执行完了|刚才没有返回文字结果|已完成操作)[，,。\s]*(?:没有额外补充说明|没有额外输出文字|可以再说一声我重新跑一遍)?[。！.!\s]*$/g,
+    penalty: 60,
+    guidance: "禁止输出空转兜底话术，应直接返回真实结果或切备用候选重试。",
+  },
+  {
+    re: /^自动切换至\s*\S[^\n]{0,120}$/g,
+    penalty: 60,
+    guidance: "模型切换状态注释不能当作正文回复。",
+  },
+];
+
 const EMOJI_RE = /\p{Extended_Pictographic}/gu;
 
 function clampScore(value: number): number {
@@ -173,6 +192,19 @@ export function evaluateHumanLikeness(text: string, opts: HumanLikenessOptions =
       }
     }
   };
+
+  if (!trimmed) {
+    violations.push({
+      kind: "empty_or_placeholder_fallback",
+      penalty: 60,
+      evidence: "(empty reply)",
+      guidance: "回复不能为空白，应重试下一个健康候选模型。",
+    });
+    completenessTone -= 60;
+    naturalness -= 60;
+  } else {
+    collect(EMPTY_OR_PLACEHOLDER_FALLBACK_PATTERNS, "empty_or_placeholder_fallback", "completenessTone");
+  }
 
   collect(AI_SLOP_PATTERNS, "ai_slop_cliche", "naturalness");
   collect(COMPLIANCE_DISCLAIMER_PATTERNS, "compliance_disclaimer", "antiDisclaimer");
@@ -228,7 +260,8 @@ export function evaluateHumanLikeness(text: string, opts: HumanLikenessOptions =
     (v) =>
       v.kind === "premature_bailout" ||
       v.kind === "compliance_disclaimer" ||
-      v.kind === "servile_or_robot_persona",
+      v.kind === "servile_or_robot_persona" ||
+      v.kind === "empty_or_placeholder_fallback",
   );
 
   return {

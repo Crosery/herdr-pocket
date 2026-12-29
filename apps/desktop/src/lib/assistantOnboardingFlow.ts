@@ -151,3 +151,19 @@ export function summarizeLiveEnvironment(
       : "当前暂无在线电脑，连接后将自动同步";
   return { onlineHosts, activeAgents, summaryText };
 }
+
+/** Independent of the two setup steps and their persisted completion flag. */
+export type CompanionTourStep = "open" | "switch" | "receipt" | "partner" | "sources" | "dress";
+
+export function companionTourSteps(available: {
+  teammate: boolean;
+  activity: boolean;
+  partner: boolean;
+}): CompanionTourStep[] {
+  const steps: CompanionTourStep[] = ["open"];
+  if (available.teammate) steps.push("switch");
+  if (available.activity) steps.push("receipt");
+  if (available.partner) steps.push("partner");
+  steps.push("sources", "dress");
+  return steps;
+}

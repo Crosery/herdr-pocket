@@ -22,6 +22,7 @@ import {
 import { redact } from "../eventlog.ts";
 import { formatPromptCacheKey, type Llm, type LlmResult } from "./llm.ts";
 import type { MemoryMeshStore } from "./memoryStore.ts";
+import { turnMemoryScopes } from "./memoryPromptPolicy.ts";
 import { redactOutboundSecrets } from "./outboundGateway.ts";
 import {
   DEFAULT_SCHEDULE_OFFSET_MINUTES, SCHEDULE_MINUTE_MS, parseScheduleTime, scheduleWallTime, type ParsedScheduleTime,
@@ -48,6 +49,7 @@ const DEFAULTS = {
   debounceMs: 20_000, modelTimeoutMs: 30_000, maxBatchSize: 32, maxConcurrent: 2,
   maxPending: 4096, dedupLimit: 8192, auditLimit: 100,
 };
+export { safe as isSafeMemoryEvidence, protectedNode as isProtectedMemory, DEFAULTS as SIDE_BACKGROUND_DEFAULTS };
 const MAX_EVENT_CHARS = 4096;
 const MAX_BATCH_CHARS = 16_384;
 const MAX_KEY_CHARS = 256;
@@ -220,6 +222,7 @@ export interface SideAuditRecord {
   rejectedOps: string[];
 }
 export interface SideAssistantOptions extends Partial<typeof DEFAULTS> {
+  autoMemory?: () => boolean;
   llm?: Llm;
   subModel?: Llm;
   /** Optional dynamic runtime resolver invoked per batch so live engine switches (e.g. into ACP mode) apply immediately. */
@@ -364,8 +367,6 @@ function writeMemory(options: SideAssistantOptions, ctx: Context, raw: unknown, 
   const derivedKey = `${sourceType}:${digest(normal(fact))}`;
   const slot = personal && requested ? requested : fact ? derivedKey : requested;
   const store = options.memoryMesh;
-  // Mirror both of the store's consolidation paths, including historical exact facts.
-  // A stale model must not re-create a deleted fact, or merge into an unseen successor.
   const resolve = (nodes: AssistantMemoryNode[]) => {
     const found = nodes.filter(n => n.id === id || (slot && n.topicKey && topic(n.topicKey) === slot) ||
       (fact && normal(n.fact) === normal(fact)));
@@ -377,12 +378,12 @@ function writeMemory(options: SideAssistantOptions, ctx: Context, raw: unknown, 
     return match;
   };
   const before = resolve(ctx.memories);
-  const existing = resolve(store.list({nowMs}).nodes);
+  const existing = resolve(store.list({nowMs,activeOnly:true,scopes:personal ? turnMemoryScopes({kind:sourceType,at:nowMs,spaceName:event.sourceSpaceName}) : undefined}).nodes);
   check(before?.id === existing?.id && before?.version === existing?.version && before?.updatedAt === existing?.updatedAt, "stale-memory");
   check(!existing || personal, "untrusted-memory-source");
   check(action === "upsert" || existing, "missing-memory");
-  const { sourceAgentKey, sourceTaskId } = event;
-  const src: AssistantMemorySource = { kind: sourceType, at: event.receivedAt, excerpt: evidence,
+  const { sourceAgentKey, sourceTaskId, sourceSpaceName: spaceName } = event;
+  const src: AssistantMemorySource = { kind: sourceType, at: event.receivedAt, excerpt: evidence, spaceName,
     agentKey: sourceAgentKey, taskId: sourceTaskId, noticeId: event.sourceNoticeId };
   const topicKey = existing?.topicKey ?? slot ?? derivedKey;
   let revision: number;
@@ -391,7 +392,7 @@ function writeMemory(options: SideAssistantOptions, ctx: Context, raw: unknown, 
     check(existing && [existing.fact, existing.topicKey].some(subject => subject &&
       actionClause(event.text, evidence, subject, FORGET, KEEP)), "unproven-deletion");
     savedId = existing.id;
-    revision = store.delete(savedId, { nowMs }).stats.revision;
+    revision = store.forgetByQuery(savedId, { nowMs }).stats.revision;
   } else {
     const payload = { fact, topicKey, sourceQuote: evidence, sources: [src], evolutionReason: "从助理依据本轮原话更新" };
     const saved = existing ? store.update(existing.id, { ...payload, summary: fact,
@@ -1082,13 +1083,12 @@ export class SideAssistant {
         MAX_TIMER_MS,
       ),
     );
-    // Zero-Trust Privacy Wall (P0-1): NEVER expose owner private memories, live terminal/activity
-    // details, or internal host/agent/task source atlas to untrusted external or Tea House prompts.
+    // Never expose owner state to untrusted external prompts.
     const isExternalOrTea = input.senderRole !== "owner" || input.origin.channel === "tea";
-    const ownerMemories = isExternalOrTea
+    const ownerMemories = isExternalOrTea || opts.autoMemory?.() === false
       ? undefined
       : opts.memoryMesh
-          .list({ nowMs: startedAt })
+          .list({ nowMs: startedAt, activeOnly:true, scopes:["global"] })
           .nodes.filter((m) => m.validity === "current")
           .slice(0, 8)
           .map((m) => redact(m.fact).slice(0, 100));
@@ -1249,7 +1249,7 @@ export class SideAssistant {
         };
       }
       if (
-        !isExternalOrTea &&
+        !isExternalOrTea && opts.autoMemory?.() !== false &&
         safeFact &&
         safe(safeFact) &&
         cleanText.includes(safeFact) &&
@@ -1348,7 +1348,7 @@ export class SideAssistant {
     const personal = owner(events[0]!);
     const canTouchTasks = personal || events.some(verifiedOkAgentNotice);
     const ctx: Context = { events,
-      memories: personal ? opts.memoryMesh.list({ nowMs: audit.ts }).nodes : [],
+      memories: personal && opts.autoMemory?.() !== false ? opts.memoryMesh.list({ nowMs: audit.ts, activeOnly:true, scopes:turnMemoryScopes({kind:"chat",at:audit.ts,spaceName:events[0]?.sourceSpaceName}) }).nodes : [],
       tasks: canTouchTasks ? opts.workspace?.listTasks() ?? [] : [] };
     if (!models.size) {
       if (canTouchTasks) {
@@ -1384,7 +1384,7 @@ export class SideAssistant {
     }
     this.stop.signal.throwIfAborted();
     check(output, "invalid-output");
-    const memories = output.memories as unknown[] | undefined ?? [];
+    const memories = opts.autoMemory?.() === false ? [] : output.memories as unknown[] | undefined ?? [];
     const calendar = output.calendarActions as unknown[] | undefined ?? [];
     const wake = output.wakeMain ?? output.wake_main;
     check(memories.length + calendar.length + Number(wake != null) <= MAX_ACTIONS, "too-many-actions");

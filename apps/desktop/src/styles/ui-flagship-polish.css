@@ -151,6 +151,9 @@
   html[data-asst-drawer="open"] .pk-quota-alert-dock.is-assistant {
     right: 500px;
   }
+  html[data-asst-drawer="card"] .pk-quota-alert-dock.is-assistant {
+    right: 344px;
+  }
 }
 
 /* Mobile / H5 quota alert dock: never cover the 72px centered hero avatar or Settings top card; float cleanly above composer. */

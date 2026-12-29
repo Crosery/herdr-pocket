@@ -5,6 +5,7 @@
  */
 import { readPluginSetupCard, type AssistantExecutionMode, type AssistantItem } from "@herdr-pocket/protocol";
 import { voiceCallStore, type VoiceCallState } from "./voiceCall";
+import type { AssistantPhoneIdentityOption, AssistantPhoneLayout } from "./assistantPhoneTypes";
 
 export type CallStateView = VoiceCallState & { startedAt?: number | null };
 
@@ -237,15 +238,8 @@ export function resolveAssistantStageState(input: AssistantStageStateInput): Ass
   };
 }
 
-export type StageRailMode =
-  | "none"
-  | "card"
-  | "bot-side"
-  | "bot-side-wide"
-  | "tea-side"
-  | "tea-side-wide"
-  | "drawer"
-  | "browser";
+import { resolveStageRailReservedPx, type StageRailMode } from "./assistantStageRail";
+export { resolveStageRailReservedPx, type StageRailMode };
 
 export type StageAnchorFit = "full" | "compact" | "compact-safe";
 
@@ -264,27 +258,6 @@ const ANCHOR_COMPACT_HALF_WIDTH_PX = 35;
 const ANCHOR_FULL_CLEARANCE_PX = 12;
 const ANCHOR_COMPACT_CLEARANCE_PX = 10;
 const RAIL_OUTER_GUTTER_PX = 16;
-
-export function resolveStageRailReservedPx(stageWidth: number, railMode: StageRailMode): number {
-  switch (railMode) {
-    case "card":
-      return 292;
-    case "bot-side":
-    case "tea-side":
-      return 424;
-    case "drawer":
-      return 516;
-    case "bot-side-wide":
-    case "tea-side-wide":
-      return 596;
-    case "browser": {
-      if (!Number.isFinite(stageWidth)) return 520;
-      return Math.max(436, Math.min(716, Math.round(stageWidth * 0.5 - 56)));
-    }
-    default:
-      return 0;
-  }
-}
 
 /**
  * Measures the real rendered top identity anchor (58px portrait + caption) and open right rail
@@ -324,23 +297,28 @@ export function sameStageAnchorMeasurement(
 }
 
 /**
- * Ensures the stationary 58px top identity anchor never collides with an open right card/drawer:
+ * Ensures the stationary 58px top identity anchor never collides with an open right card/drawer
+ * or an open left-docked assistant phone:
  * 1. `"full"`: 58px avatar + vertical caption centered on full stage width.
  * 2. `"compact"`: collapses caption ONLY while keeping the full 58px portrait centered on stage.
- * 3. `"compact-safe"`: shifts the 58px portrait safely clear of wide right panels without ever shrinking it.
+ * 3. `"compact-safe"`: shifts the 58px portrait safely clear of open left/right rails without ever shrinking it.
  */
 export function computeStageAnchorFit(
   stageWidth: number,
   railMode: StageRailMode,
   measured?: StageAnchorMeasurement,
+  leftReservedPx = 0,
 ): StageAnchorFit {
-  if (railMode === "none" || !Number.isFinite(stageWidth)) return "full";
+  const safeLeft = Number.isFinite(leftReservedPx) && leftReservedPx > 0 ? leftReservedPx : 0;
+  if ((railMode === "none" && safeLeft <= 0) || !Number.isFinite(stageWidth)) return "full";
   const fallbackReserved = resolveStageRailReservedPx(stageWidth, railMode);
   const reserved =
-    typeof measured?.railReservedPx === "number" && Number.isFinite(measured.railReservedPx) && measured.railReservedPx > 0
-      ? Math.max(fallbackReserved, measured.railReservedPx)
-      : fallbackReserved;
-  if (reserved <= 0) return "full";
+    railMode === "none"
+      ? 0
+      : typeof measured?.railReservedPx === "number" && Number.isFinite(measured.railReservedPx) && measured.railReservedPx > 0
+        ? Math.max(fallbackReserved, measured.railReservedPx)
+        : fallbackReserved;
+  if (reserved <= 0 && safeLeft <= 0) return "full";
   const fullHalf =
     typeof measured?.fullHalfWidthPx === "number" && Number.isFinite(measured.fullHalfWidthPx) && measured.fullHalfWidthPx > 0
       ? measured.fullHalfWidthPx
@@ -351,10 +329,14 @@ export function computeStageAnchorFit(
       : ANCHOR_COMPACT_HALF_WIDTH_PX;
   const centerX = stageWidth / 2;
   const railLeft = stageWidth - reserved;
-  if (centerX + fullHalf <= railLeft - ANCHOR_FULL_CLEARANCE_PX) {
+  const fitsRightFull = reserved <= 0 || centerX + fullHalf <= railLeft - ANCHOR_FULL_CLEARANCE_PX;
+  const fitsLeftFull = safeLeft <= 0 || centerX - fullHalf >= safeLeft + ANCHOR_FULL_CLEARANCE_PX;
+  if (fitsRightFull && fitsLeftFull) {
     return "full";
   }
-  if (centerX + compactHalf <= railLeft - ANCHOR_COMPACT_CLEARANCE_PX) {
+  const fitsRightCompact = reserved <= 0 || centerX + compactHalf <= railLeft - ANCHOR_COMPACT_CLEARANCE_PX;
+  const fitsLeftCompact = safeLeft <= 0 || centerX - compactHalf >= safeLeft + ANCHOR_COMPACT_CLEARANCE_PX;
+  if (fitsRightCompact && fitsLeftCompact) {
     return "compact";
   }
   return "compact-safe";
@@ -526,4 +508,43 @@ export function selectCompanionTeamPreview<T extends CompanionTeamSortableEntry>
     totalCount: all.length,
     overflowCount: Math.max(0, all.length - visible.length),
   };
+}
+
+/** Exclusive panels have no reserved track in the grid but still occupy the whole stage.
+ * Park ordinary panels. A live browser is not a disposable panel: keep its session mounted. */
+export function fitPinnedPhone(layout: AssistantPhoneLayout, exclusive: boolean, browserOpen: boolean): AssistantPhoneLayout {
+  if (layout.mode !== "docked" || (!exclusive && !layout.shouldYieldRightRail)) return layout;
+  return browserOpen
+    ? { ...layout, mode: "modal", padLeft: 0, shouldYieldRightRail: false }
+    : { ...layout, shouldYieldRightRail: true };
+}
+
+/** The rail is five hit targets tall. Above this size the last target opens the full roster. */
+const PARTY_SLOT_LIMIT = 5;
+
+export function resolveAssistantParty(
+  assistants: readonly AssistantPhoneIdentityOption[],
+  activeId: string,
+  unreadById: Readonly<Record<string, number>>,
+) {
+  // Pin the owner first, then freeze by durable ID, not display name, timestamps, activity or unread.
+  // Reopening a phone unmounts the rail, so this order must not depend on a component's lifetime.
+  const unique = new Map(assistants.filter(a => a.id).map(a => [a.id, a]));
+  const members = [...unique.values()]
+    .sort((a, b) => {
+      if (a.id === b.id) return 0;
+      if (a.id === "main" || b.id === "main") return a.id === "main" ? -1 : 1;
+      return a.id < b.id ? -1 : 1;
+    })
+    .map(assistant => {
+      const unread = unreadById[assistant.id] ?? 0;
+      return { assistant, unread: Number.isSafeInteger(unread) && unread > 0 ? unread : 0 };
+    });
+  const current = members.find(m => m.assistant.id === activeId) ?? members[0];
+  const overflow = members.length > PARTY_SLOT_LIMIT;
+  const visible = members.slice(0, overflow ? PARTY_SLOT_LIMIT - 1 : PARTY_SLOT_LIMIT);
+  // Keep the active identity available even when chosen through search.
+  if (current && !visible.includes(current)) visible[visible.length - 1] = current;
+  const hiddenUnread = members.reduce((sum, member) => visible.includes(member) ? sum : sum + member.unread, 0);
+  return { members, visible, current, hiddenCount: members.length - visible.length, hiddenUnread };
 }

@@ -5,6 +5,7 @@ import { HRP_INSTANCE_ENV, HRP_OWNER_ENV, inPlaceLaunch, isLaunchGeneration, new
 import { identifySelf, peerRef, sameRef, type SelfHint } from "./peers.ts";
 import type { ProcessInfo } from "./ports.ts";
 import { SPATIAL_ERROR_CODES, SpatialControlError } from "./spatialLayout.ts";
+import type { PersistedLaunchEntry } from "./sessionBindingPersistence.ts";
 
 export function selfHintFromEnv(env = process.env): SelfHint {
   const generation = env[HRP_INSTANCE_ENV] || undefined;
@@ -160,9 +161,46 @@ interface Lookup {
 export class SessionBindings {
   private readonly launches = new Map<string, AttachedLaunch>();
   private readonly capacity: number;
+  private readonly onChange?: (entries: PersistedLaunchEntry[]) => void;
 
-  constructor(capacity: number) {
+  constructor(capacity: number, opts?: { onChange?: (entries: PersistedLaunchEntry[]) => void }) {
     this.capacity = capacity;
+    this.onChange = opts?.onChange;
+  }
+
+  exportLaunches(): PersistedLaunchEntry[] {
+    const out: PersistedLaunchEntry[] = [];
+    for (const [address, l] of this.launches.entries()) {
+      out.push({
+        address,
+        generation: l.generation,
+        ...(l.owner !== undefined ? { owner: l.owner } : {}),
+        ...(l.created !== undefined ? { created: l.created } : {}),
+        ...(l.ref ? { ref: { ...l.ref } } : {}),
+      });
+    }
+    return out;
+  }
+
+  /** Restores persisted launch receipts after a hostd restart; `matches()` still enforces live PTY pid + created_ms. */
+  hydrateLaunches(entries: readonly PersistedLaunchEntry[]): number {
+    let loaded = 0;
+    for (const e of entries) {
+      if (!e.address || !isLaunchGeneration(e.generation) || this.launches.has(e.address)) continue;
+      if (this.launches.size >= this.capacity) this.launches.delete(this.launches.keys().next().value!);
+      this.launches.set(e.address, {
+        generation: e.generation,
+        ...(e.owner !== undefined ? { owner: e.owner } : {}),
+        ...(e.created !== undefined ? { created: e.created } : {}),
+        ...(e.ref ? { ref: { ...e.ref } } : {}),
+      });
+      loaded += 1;
+    }
+    return loaded;
+  }
+
+  private notifyChanged(): void {
+    this.onChange?.(this.exportLaunches());
   }
 
   hasSubject(hint: SelfHint, agents: readonly Agent[]): boolean {
@@ -185,10 +223,14 @@ export class SessionBindings {
   }
 
   attach(address: string, generation?: string, term?: HcTerminal): void {
-    this.launches.delete(address);
-    if (!generation) return;
+    const deleted = this.launches.delete(address);
+    if (!generation) {
+      if (deleted) this.notifyChanged();
+      return;
+    }
     if (this.launches.size >= this.capacity) this.launches.delete(this.launches.keys().next().value!);
     this.launches.set(address, { generation, owner: term?.pid, created: term?.created_ms });
+    this.notifyChanged();
   }
 
   resume(address: string, command: string, enabled: boolean, shell: string, term?: HcTerminal): string {
@@ -222,9 +264,15 @@ export class SessionBindings {
   }
 
   private seal(launch: AttachedLaunch, term: HcTerminal | undefined, a: Agent): void {
+    const prevOwner = launch.owner;
+    const prevCreated = launch.created;
+    const prevRef = launch.ref;
     launch.owner ??= term?.pid;
     launch.created ??= term?.created_ms;
     if (a.programPid && (!launch.ref || !launch.ref.sessionKey)) launch.ref = peerRef(a);
+    if (launch.owner !== prevOwner || launch.created !== prevCreated || launch.ref !== prevRef) {
+      this.notifyChanged();
+    }
   }
 
   locate({ hint, deviceId, writing, agents, terminals, paneTerminals, processes, ticketed }: Lookup): Agent {
@@ -328,6 +376,7 @@ export class SessionBindings {
           return unbound("launch instance changed");
         }
         launch.ref = peerRef(a);
+        this.notifyChanged();
       }
       if (!parent && !hint.nativeSession) return unbound("launch requires independent process or thread evidence");
       this.seal(launch, term, a);

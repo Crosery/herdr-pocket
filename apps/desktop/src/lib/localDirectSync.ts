@@ -1,17 +1,129 @@
+import type { RpcMethod } from "@herdr-pocket/protocol";
 import type { DirectLinkKind } from "./direct";
 
 /**
  * Handshake timeout (ms) for 127.0.0.1 loopback bootstrap WS dials.
- * Wider than ordinary remote probe caps so transient local hostd CPU spikes (e.g. builds/tests)
+ * Wider than ordinary remote probe caps so real local hostd CPU spikes (2.5–4.7s+ under builds/tests)
  * do not falsely abort loopback setup and fall through to Cloud Relay `direct.offer`.
  */
-export const DIAL_LOCAL_BOOTSTRAP_MS = 4_500;
+export const DIAL_LOCAL_BOOTSTRAP_MS = 9_000;
 
 /**
  * Per-RPC timeout (ms) for cold-start and self-heal bootstrap reads (`host.info` / `agents.list` /
  * `spaces.list`) over the 127.0.0.1 loopback link.
  */
 export const LOCAL_DIRECT_BOOTSTRAP_TIMEOUT_MS = 10_000;
+
+/** Fast re-read delay (ms) when `hostd-direct.json` is briefly absent or rotated during a daemon restart. */
+export const LOCAL_DIRECT_BOOTSTRAP_RETRY_DELAY_MS = 250;
+
+/** Immediate loopback redial delay (ms) after a `127.0.0.1` direct link drops unexpectedly. */
+export const LOCAL_LOOPBACK_REDIAL_DELAY_MS = 300;
+
+/**
+ * Strict user-driven terminal keystroke/control RPCs that may evict a `127.0.0.1` loopback socket on
+ * consecutive timeouts. Passive read-receipt RPCs such as `agent.seen` are intentionally excluded so
+ * background UI acks during local CPU spikes never tear down a healthy loopback link.
+ */
+export const LOCAL_LOOPBACK_EVICTABLE_INPUT_METHODS: ReadonlySet<RpcMethod> = new Set<RpcMethod>([
+  "terminal.input",
+  "terminal.resize",
+  "terminal.send",
+  "terminal.keys",
+  "terminal.interrupt",
+]);
+
+export function isLocalLoopbackEvictableInputMethod(method: RpcMethod): boolean {
+  return LOCAL_LOOPBACK_EVICTABLE_INPUT_METHODS.has(method);
+}
+
+/**
+ * True when a `DirectLink.openLocal` failure looks like a fast auth/refused/closed error (e.g., `hostd`
+ * mid-restart or freshly rotated loopback token in `hostd-direct.json`) rather than a full handshake timeout.
+ */
+export function isFastRetryableLocalBootstrapError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return true;
+  const code = (err as { code?: unknown }).code;
+  if (code === "timeout" || code === "unsupported") return false;
+  const msg = String((err as { message?: unknown }).message ?? "");
+  return !/\btimed out\b|超时/i.test(msg);
+}
+
+export interface LocalDirectFastRetryOptions<TBoot extends { hostId: string; port: number; token: string }, TLink> {
+  to: string;
+  readBootstrap: () => Promise<TBoot | null>;
+  openLocal: (boot: TBoot) => Promise<TLink>;
+  isClosed?: () => boolean;
+  retryDelayMs?: number;
+  /** Retry once after `retryDelayMs` when `readBootstrap()` initially returns `null` (default `true`; set `false` when Relay is already open so missing bootstrap never adds a 250ms stall). */
+  retryOnMissingBootstrap?: boolean;
+  sleep?: (ms: number) => Promise<void>;
+  onAttemptError?: (err: unknown, attempt: 1 | 2) => void;
+}
+
+/**
+ * Attempts `127.0.0.1` loopback bootstrap open with one fast (`250ms`) re-read retry when the
+ * bootstrap file is briefly `null` (daemon restarting) or `openLocal` fails with auth/refused or
+ * observes a rotated port/token in `hostd-direct.json`.
+ */
+export async function openLocalDirectWithFastRetry<
+  TBoot extends { hostId: string; port: number; token: string },
+  TLink,
+>(
+  opts: LocalDirectFastRetryOptions<TBoot, TLink>,
+): Promise<{ link: TLink | null; error: unknown; attempts: number }> {
+  const sleepFn = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const retryDelayMs = opts.retryDelayMs ?? LOCAL_DIRECT_BOOTSTRAP_RETRY_DELAY_MS;
+  let firstErr: unknown = null;
+  let attempts = 0;
+
+  const boot1 = await opts.readBootstrap();
+  if (boot1 && boot1.hostId === opts.to) {
+    attempts = 1;
+    try {
+      return { link: await opts.openLocal(boot1), error: null, attempts };
+    } catch (e1) {
+      firstErr = e1;
+      opts.onAttemptError?.(e1, 1);
+    }
+  } else if (opts.retryOnMissingBootstrap === false) {
+    return { link: null, error: null, attempts };
+  }
+  if (opts.isClosed?.()) return { link: null, error: firstErr, attempts };
+
+  await sleepFn(retryDelayMs);
+  if (opts.isClosed?.()) return { link: null, error: firstErr, attempts };
+
+  const boot2 = await opts.readBootstrap();
+  if (!boot2 || boot2.hostId !== opts.to) {
+    return { link: null, error: firstErr, attempts };
+  }
+  const bootChanged = !boot1 || boot1.hostId !== opts.to || boot2.port !== boot1.port || boot2.token !== boot1.token;
+  if (!bootChanged && !isFastRetryableLocalBootstrapError(firstErr)) {
+    return { link: null, error: firstErr, attempts };
+  }
+  attempts += 1;
+  try {
+    return { link: await opts.openLocal(boot2), error: null, attempts };
+  } catch (e2) {
+    opts.onAttemptError?.(e2, 2);
+    return { link: null, error: e2, attempts };
+  }
+}
+
+/**
+ * Resets stale failure backoff on an unexpected `127.0.0.1` loopback drop so the immediate `300ms`
+ * redial is never gated by `Date.now() < t.next` or multi-second retry ladders.
+ */
+export function prepareLocalLoopbackDirectGoneState(
+  t: { next: number; fails: number; stallEvictions: number } | undefined,
+  wasExplicitClose = false,
+): void {
+  if (!t || wasExplicitClose || t.next === Infinity) return;
+  t.next = 0;
+  t.fails = 0;
+  t.stallEvictions = 0;
+}
 
 export interface LocalDirectBootstrapTriggerInput {
   linkKind: DirectLinkKind;

@@ -54,7 +54,8 @@ export {
 import { createIdentityProof } from "./h5Identity";
 import { canFailoverDirectToRelayNow, computeLocalDirectWaitCapMs } from "./olderHistoryResilience";
 import {
-  LOCAL_DIRECT_BOOTSTRAP_TIMEOUT_MS, shouldAcceptDirectAgentsPollResult, shouldBootstrapLocalDirectOnOpen,
+  LOCAL_DIRECT_BOOTSTRAP_TIMEOUT_MS, LOCAL_LOOPBACK_REDIAL_DELAY_MS, openLocalDirectWithFastRetry,
+  prepareLocalLoopbackDirectGoneState, shouldAcceptDirectAgentsPollResult, shouldBootstrapLocalDirectOnOpen,
   shouldFallbackToRelayOfferOnLocalDialFail, shouldPollHostAgentsOverDirect, shouldPreserveDirectAgentsOnRelaySnapshot,
   shouldVerifyDirectBeforeEmptyRelayAgents,
 } from "./localDirectSync";
@@ -2195,16 +2196,15 @@ class SocketClient {
         let link: DirectLink | null = null;
         let localBootstrapErr: unknown = null;
         if (preferLoopback && native.available()) {
-          // Zero relay dependency: the 0600 bootstrap file hostd wrote for this computer.
-          const boot = await native.localDirectBootstrap();
-          if (boot && boot.hostId === to) {
-            try {
-              link = await DirectLink.openLocal(to, boot, settingsStore.get().deviceId || "local-desktop", handlers);
-            } catch (e) {
-              localBootstrapErr = e;
-              logger.debug("link.direct", `loopback bootstrap dial failed: ${(e as Error)?.message ?? String(e)}`);
-            }
-          }
+          // Zero relay dependency: 0600 bootstrap file with one fast 250ms re-read retry for hostd restarts/token rotations.
+          const res = await openLocalDirectWithFastRetry({
+            to, isClosed: () => this.closed,
+            readBootstrap: () => native.localDirectBootstrap(),
+            openLocal: (boot) => DirectLink.openLocal(to, boot, settingsStore.get().deviceId || "local-desktop", handlers),
+            retryOnMissingBootstrap: this.localOnly || this.ws?.readyState !== WebSocket.OPEN,
+            onAttemptError: (e, n) => logger.debug("link.direct", `loopback bootstrap dial #${n} failed: ${(e as Error)?.message ?? String(e)}`),
+          });
+          link = res.link; localBootstrapErr = res.error;
         }
         if (!link) {
           if (!shouldFallbackToRelayOfferOnLocalDialFail({
@@ -2373,12 +2373,9 @@ class SocketClient {
       if (state.next !== Infinity) state.next = evictedAt + REMOTE_CLOSE_RETRY_MS;
     } else if (isLocal) {
       logger.info("link", `local loopback link closed (${link.to}), redialing 127.0.0.1`);
-      if (t && t.next !== Infinity) t.next = Date.now() + 250;
+      prepareLocalLoopbackDirectGoneState(t);
       if (this.localRetryTimer) clearTimeout(this.localRetryTimer);
-      this.localRetryTimer = setTimeout(() => {
-        this.localRetryTimer = null;
-        this.tryLocalDirect();
-      }, 300);
+      this.localRetryTimer = setTimeout(() => { this.localRetryTimer = null; if (!this.closed) this.tryLocalDirect(); }, LOCAL_LOOPBACK_REDIAL_DELAY_MS);
     } else {
       const durationMs = link.connectedDurationMs;
       const isShortLivedWebRtc =

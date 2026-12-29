@@ -14,6 +14,7 @@ import { usePalette } from "../../theme/theme";
 import { motion, radius, space } from "../../theme/tokens";
 import { POCKET_SPRING, useReducedMotionFlag } from "../../theme/pocketMotion";
 import { PocketKeyboardAvoidingView } from "../PocketKeyboardAvoidingView";
+import { resolveRadioHudPalette } from "./MobileHudChrome";
 import { PhoneIdentityFields, ProfileSummary, usePhoneProfile } from "./PhoneIdentityFields";
 
 export type PhoneHeroProps = {
@@ -28,11 +29,13 @@ export type PhoneHeroProps = {
 
 type Origin = { x: number; y: number; size: number };
 const EXPANDED = 112;
-// A slight overshoot for the portrait only; the form itself never moves under a finger.
-const REVEAL = { ...POCKET_SPRING.snappy, damping: 26 };
+// Near-critical morph spring for portrait reveal; form never moves under a finger.
+const REVEAL = POCKET_SPRING?.morph ?? POCKET_SPRING?.hudSnap ?? { ...POCKET_SPRING.snappy, damping: 26 };
+const HUD_SNAP = POCKET_SPRING?.hudSnap ?? POCKET_SPRING.snappy;
 
 export function PhoneAssistantHero(props: PhoneHeroProps) {
   const { name, scroll, active, compact, status, renderCompanion } = props;
+  const p = usePalette();
   const [origin, setOrigin] = useState<Origin | null>(null);
   const [foreground, setForeground] = useState(() => AppState.currentState === "active");
   const ref = useRef<ComponentRef<typeof View>>(null);
@@ -42,6 +45,7 @@ export function PhoneAssistantHero(props: PhoneHeroProps) {
   const breath = useSharedValue(1);
   const scale = useSharedValue(1);
   const lastScaleTargetRef = useRef(1);
+  const hubPalette = resolveRadioHudPalette(Boolean(p?.dark));
 
   useEffect(() => {
     const sub = AppState.addEventListener("change", state => setForeground(state === "active"));
@@ -65,7 +69,7 @@ export function PhoneAssistantHero(props: PhoneHeroProps) {
       }
       if (target === lastScaleTargetRef.current) return;
       lastScaleTargetRef.current = target;
-      scale.set(withSpring(target, POCKET_SPRING.snappy));
+      scale.set(withSpring(target, HUD_SNAP));
     };
     if (scroll) {
       const unsubscribe = scroll.subscribe(move);
@@ -96,9 +100,22 @@ export function PhoneAssistantHero(props: PhoneHeroProps) {
       <Pressable
         onPress={open} testID="assistant-hero" ref={ref} collapsable={false}
         accessibilityRole="button" accessibilityLabel={`编辑${name}的身份，${status}`} accessibilityState={{ expanded: !!origin }}
-        style={({ pressed }) => ({ opacity: origin ? 0 : pressed ? .78 : 1 })}
+        style={({ pressed }) => ({
+          opacity: origin ? 0 : pressed ? 0.88 : 1,
+          transform: [{ scale: pressed && !reduced ? 0.96 : 1 }],
+        })}
       >
         <View style={styles.frame}>
+          <View
+            pointerEvents="none"
+            style={[
+              styles.heroHalo,
+              {
+                backgroundColor: p?.surface2 ?? hubPalette.surface,
+                borderColor: p?.divider ?? hubPalette.border,
+              },
+            ]}
+          />
           <Animated.View style={[styles.portrait, image]}>{renderCompanion(PORTRAIT)}</Animated.View>
         </View>
       </Pressable>
@@ -130,6 +147,7 @@ function IdentityModal({ origin, close, status, workspace, renderCompanion, redu
   origin: Origin; reduced: boolean; close: () => void;
 }) {
   const p = usePalette();
+  const hubPalette = resolveRadioHudPalette(Boolean(p?.dark));
   const profile = usePhoneProfile();
   const insets = useSafeAreaInsets();
   const { height } = useWindowDimensions();
@@ -191,9 +209,16 @@ function IdentityModal({ origin, close, status, workspace, renderCompanion, redu
           accessibilityViewIsModal onAccessibilityEscape={dismiss}
         >
           <Animated.View testID="assistant-identity-card" style={[styles.card, card]}>
-            <Animated.View style={[StyleSheet.absoluteFill, styles.surface, { backgroundColor: p.surface, borderColor: p.divider }, fade]} />
+            <Animated.View
+              style={[
+                StyleSheet.absoluteFill,
+                styles.surface,
+                { backgroundColor: p?.surface ?? hubPalette.plate, borderColor: p?.divider ?? hubPalette.border },
+                fade,
+              ]}
+            />
             <View testID="identity-drag" style={styles.grab} {...swipe.panHandlers}>
-              <Animated.View style={[styles.handle, { backgroundColor: p.divider }, fade]} />
+              <Animated.View style={[styles.handle, { backgroundColor: p?.sheetHandle ?? hubPalette.borderSoft }, fade]} />
               <View ref={destination} collapsable={false} onLayout={measure} style={{ width: avatarSize, height: avatarSize }}>
                 <Animated.View style={zoom}>{renderCompanion(avatarSize)}</Animated.View>
               </View>
@@ -216,12 +241,21 @@ function IdentityModal({ origin, close, status, workspace, renderCompanion, redu
 
 const styles = StyleSheet.create({
   frame: { width: PORTRAIT, height: PORTRAIT, alignItems: "center", justifyContent: "center" },
+  heroHalo: {
+    position: "absolute",
+    top: 4,
+    right: 4,
+    bottom: 4,
+    left: 4,
+    borderRadius: PORTRAIT / 2,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
   portrait: { width: PORTRAIT, height: PORTRAIT, flexShrink: 0 },
   stage: { flex: 1, alignItems: "center", justifyContent: "center" },
   card: { width: "100%", maxWidth: 424, maxHeight: "100%", flexShrink: 1 },
   surface: { borderRadius: radius.xl, borderWidth: StyleSheet.hairlineWidth },
   grab: { alignItems: "center", gap: space.md, paddingVertical: space.md },
-  handle: { width: 40, height: 4, borderRadius: radius.pill },
+  handle: { width: 38, height: 4, borderRadius: radius.pill },
   close: { position: "absolute", right: space.xs, top: space.xs },
   details: { flexShrink: 1, minHeight: 0 },
   content: { paddingHorizontal: space.lg, paddingBottom: space.lg, gap: space.md },

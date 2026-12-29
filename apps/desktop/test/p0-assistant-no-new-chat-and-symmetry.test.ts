@@ -512,7 +512,8 @@ describe("Track 6 Desktop UI: zero '开始新对话 / 清空对话' buttons + to
           menuItemLabels: string[];
           clippedButtons: string[];
           occludedButtons: string[];
-          switcherCenterDeltaPx: number | null;
+          switcherInsideLeftSafeArea: boolean;
+          avatarCenterDeltaPx: number | null;
         }>(`(async () => {
           const stage = document.querySelector('[data-testid="pure-assistant-stage"]');
           const header = stage.querySelector('header.v3-asst-topbar');
@@ -545,12 +546,25 @@ describe("Track 6 Desktop UI: zero '开始新对话 / 清空对话' buttons + to
             }
           }
 
-          let switcherCenterDeltaPx = null;
+          let switcherInsideLeftSafeArea = false;
+          let avatarCenterDeltaPx = null;
           const nav = header.querySelector('.v3-asst-switcher');
           if (nav) {
             const hr = header.getBoundingClientRect();
             const nr = nav.getBoundingClientRect();
-            switcherCenterDeltaPx = Math.abs((nr.left + nr.width / 2) - (hr.left + hr.width / 2));
+            const tools = header.querySelector('.v3-asst-topbar-right').getBoundingClientRect();
+            const style = getComputedStyle(header);
+            const mid = hr.left + hr.width / 2;
+            switcherInsideLeftSafeArea = nav.matches('.v3-asst-topbar-left > .v3-asst-switcher') &&
+              Math.abs(nr.left - hr.left - parseFloat(style.paddingLeft)) < 1 &&
+              Math.abs(tools.right - hr.right + parseFloat(style.paddingRight)) < 1 &&
+              nr.right <= mid && mid <= tools.left && nr.top >= hr.top - 0.5 && nr.bottom <= hr.bottom + 0.5;
+          }
+          const avatarEl = stage.querySelector('[data-testid="assistant-stage-profile"] .asst-bighead-frame') || stage.querySelector('[data-testid="assistant-stage-profile"]');
+          if (avatarEl) {
+            const hr = header.getBoundingClientRect();
+            const ar = avatarEl.getBoundingClientRect();
+            avatarCenterDeltaPx = Math.abs((ar.left + ar.width / 2) - (hr.left + hr.width / 2));
           }
 
           const moreBtn = [...header.querySelectorAll('button')].find((b) =>
@@ -575,7 +589,8 @@ describe("Track 6 Desktop UI: zero '开始新对话 / 清空对话' buttons + to
             menuItemLabels,
             clippedButtons,
             occludedButtons,
-            switcherCenterDeltaPx,
+            switcherInsideLeftSafeArea,
+            avatarCenterDeltaPx,
           };
         })()`);
 
@@ -585,10 +600,11 @@ describe("Track 6 Desktop UI: zero '开始新对话 / 清空对话' buttons + to
         assert.ok(menuAudit.menuItemLabels.includes("AI 浏览器"), "更多 menu must keep AI 浏览器");
         assert.deepEqual(menuAudit.clippedButtons, [], `${theme} ${vp.width}x${vp.height}: topbar buttons clipped`);
         assert.deepEqual(menuAudit.occludedButtons, [], `${theme} ${vp.width}x${vp.height}: topbar buttons occluded`);
-        if (vp.checkCenterSymmetry) {
+        assert.equal(menuAudit.switcherInsideLeftSafeArea, true, `${theme} ${vp.width}x${vp.height}: misaligned left switcher or right tools`);
+        if (vp.checkCenterSymmetry && menuAudit.avatarCenterDeltaPx !== null) {
           assert.ok(
-            menuAudit.switcherCenterDeltaPx !== null && menuAudit.switcherCenterDeltaPx <= TOPBAR_SYMMETRY_TOLERANCE_PX,
-            `${theme} ${vp.width}x${vp.height}: switcher center offset ${menuAudit.switcherCenterDeltaPx}px exceeded ${TOPBAR_SYMMETRY_TOLERANCE_PX}px`,
+            menuAudit.avatarCenterDeltaPx <= TOPBAR_SYMMETRY_TOLERANCE_PX,
+            `${theme} ${vp.width}x${vp.height}: avatar center offset ${menuAudit.avatarCenterDeltaPx}px exceeded ${TOPBAR_SYMMETRY_TOLERANCE_PX}px`,
           );
         }
       }

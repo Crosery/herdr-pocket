@@ -7,7 +7,7 @@ import { subscribeSecondTick } from "../lib/energyClock";
 import { resolveChatCtrlCDomContext, shouldForwardChatCtrlC } from "../lib/chatCtrlC";
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent } from "react";
 import { AlertCircle, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bot, Brain, ChevronDown, ChevronRight, Clock, Folder, FolderGit2, FolderOpen, FolderTree, Gauge, GitBranch, Laptop, Menu, Paperclip, Pencil, Plus, Radio, RefreshCw, ScreenShare, Search, Send, Square, Terminal, Trash2, X, Zap } from "lucide-react";
-import { PUT_LIMITS, agentProgram, createUsageRequests, mergeLiteUsageReport, applyRows, buildHarnessSwitchCommands, formatEffortLabel, isModelSelectionCurrent, isModelSwitchConfirmed, codexSwitchTarget, matchesSwitchTarget, shouldQueueChatPrompt, normalizeSwitchHarness, parseModelSwitchText, pickInlineQuotaSummary, resolveEffectiveModelId, resolveThinkingLevelsForModel, sameMessage, sanitizePlausibleModelId, stripModelEffortSuffix, textWithFiles, type Agent, type AgentModelsResult, type AgentStatus, type AgentUsageReport, type ConvEvent, type Device, type LaunchOption, type OmpModelRole, type SlashCommandItem, type SpaceInfo, type SubSession } from "@herdr-pocket/protocol";
+import { PUT_LIMITS, agentProgram, createUsageRequests, mergeLiteUsageReport, applyRows, buildHarnessSwitchCommands, formatEffortLabel, hasInlineLiveTraceTail, isModelSelectionCurrent, isModelSwitchConfirmed, codexSwitchTarget, matchesSwitchTarget, shouldQueueChatPrompt, normalizeSwitchHarness, parseModelSwitchText, pickInlineQuotaSummary, resolveEffectiveModelId, resolveThinkingLevelsForModel, sameMessage, sanitizePlausibleModelId, stripModelEffortSuffix, textWithFiles, type Agent, type AgentModelsResult, type AgentStatus, type AgentUsageReport, type ConvEvent, type Device, type LaunchOption, type OmpModelRole, type SlashCommandItem, type SpaceInfo, type SubSession } from "@herdr-pocket/protocol";
 import { EmptyState, PocketBadge, PocketButton, PocketCard, PocketErrorBoundary, PocketIconButton, PocketTooltip, PocketInput, PocketModal, PocketSelect, PocketSwitch, fs, overlayStore, useToast } from "../components/PocketUI";
 import { ChatTurnRail } from "../components/ChatTurnRail";
 import { hasMultipleTurns } from "../lib/chatTurnGeometry";
@@ -1781,7 +1781,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     const fetchOpts = resolveInitialSessionFetchOptions({ sessionSwitched, hydratedFromSwr: hydratedFromSwrRef.current, cachedEventCount: eventsLenRef.current });
     const fetchInitialEvents = (attempt: number) => {
       if (!alive || coldGen !== coldRetryGenRef.current) return;
-      void rpcCall(agent.deviceId, "session.events", { agent: agent.key, limit: fetchOpts.limit })
+      void rpcCall(agent.deviceId, "session.events", { agent: agent.key, limit: attempt > 0 ? Math.min(fetchOpts.limit, 80) : fetchOpts.limit })
         .then((res) => {
           if (!alive || coldGen !== coldRetryGenRef.current) return;
           clearColdRetryTimer();
@@ -6472,7 +6472,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             </>
           )}
 
-          {isTurnBusy ? (
+          {isTurnBusy && !hasInlineLiveTraceTail(foldedRows[foldedRows.length - 1]) ? (
             <div className="t3-working-row" role="status" aria-live="polite">
               <Brain size={13} className="t3-working-ic" />
               <span className="t3-live-shine">
@@ -6831,7 +6831,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                       >
                         插队
                       </button>
-                      {isTurnBusy ? (
+                      {isTurnBusy && !hasInlineLiveTraceTail(foldedRows[foldedRows.length - 1]) ? (
                         <button
                           type="button"
                           className="composer-queue-steer subtle"

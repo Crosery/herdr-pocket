@@ -59,12 +59,8 @@ import {
   useToast,
 } from "../../components/PocketUI";
 import { PluginCoverArt } from "../../components/PluginCoverArt";
-import {
-  AgentIconThemeStorePanel,
-  ExtensionSourcesSection,
-  FileIconThemeStorePanel,
-  ThemeStorePanel,
-} from "../../components/ThemeStorePanel";
+import { AgentIconThemeStorePanel, ExtensionSourcesSection, FileIconThemeStorePanel, ThemeStorePanel } from "../../components/ThemeStorePanel";
+import { PhoneSkinGallery } from "../../components/PhoneSkinGallery";
 import { autoResumeStore, setAutoWakeSleepingOnOpen, setDefaultAutoResumeEnabled } from "../../lib/autoResume";
 import { quotaAlertPrefsStore, setQuotaAlertsEnabled } from "../../lib/hostQuotasStore";
 import { assetUrl, openExternalUrl } from "../../lib/bridge";
@@ -2321,27 +2317,16 @@ export function PluginsPane({
             ) : null}
 
             {showThemes && (tab === "themes" || showAudienceAll) ? (
-              <section className="ext-mkt-sec" data-testid="mkt-section-themes">
-                {showSectionTitles
-                  ? renderSectionHead(
-                      "外观主题",
-                      tab === "all"
-                        ? {
-                            label: "查看全部",
-                            onClick: () => setTab("themes"),
-                          }
-                        : undefined,
-                    )
-                  : null}
-                <ThemeStorePanel
-                  hideActiveRow
-                  hideToolbar
-                  hideSources
-                  externalQuery={query}
-                  externalFilter={tab === "installed" ? "installed" : "all"}
-                  maxItems={tab === "all" ? 4 : undefined}
-                />
-              </section>
+              <>
+                <section className="ext-mkt-sec" data-testid="mkt-section-themes">
+                  {showSectionTitles ? renderSectionHead("外观主题", tab === "all" ? { label: "查看全部", onClick: () => setTab("themes") } : undefined) : null}
+                  <ThemeStorePanel hideActiveRow hideToolbar hideSources externalQuery={query} externalFilter={tab === "installed" ? "installed" : "all"} maxItems={tab === "all" ? 4 : undefined} />
+                </section>
+                <section className="ext-mkt-sec" data-testid="mkt-section-phone-skins">
+                  {renderSectionHead("手机皮肤", tab === "all" ? { label: "查看全部", onClick: () => setTab("themes") } : undefined)}
+                  <PhoneSkinGallery externalQuery={query} externalFilter={tab === "installed" ? "installed" : "all"} maxItems={tab === "all" ? 3 : undefined} />
+                </section>
+              </>
             ) : null}
 
             {showIconThemes && (tab === "icon-themes" || showAudienceAll) ? (

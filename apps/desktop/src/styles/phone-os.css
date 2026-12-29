@@ -1,0 +1,107 @@
+/* Shared device grid. Surface colors come exclusively from the owner's fitted palette. */
+.ap-shell .ap-screen { position: relative; isolation: isolate; container-type: inline-size; }
+.ap-wallpaper { position:absolute; inset:0; width:100%; height:100%; z-index:-1; opacity:.13; color:var(--ap-accent-ring); pointer-events:none }
+.ap-shell .ap-msg.is-owner_takeover .ap-bubble { color:var(--ap-bubble-owner-ink,white) }
+.ap-page button:not(.pk-btn),.ap-list-pane .ap-line {
+  font:inherit; color:inherit; cursor:pointer; transition:transform 140ms ease-out,background-color 140ms ease-out;
+}
+.ap-page,.ap-studio {
+  min-width:0; min-height:0; flex:1 1 0; display:flex; flex-direction:column;
+  overflow:hidden; color:var(--ap-ink); font-size:13px; line-height:1.45;
+}
+.ap-page { animation:ap-route-in 210ms cubic-bezier(.19,.9,.3,1) both }
+.ap-page-head {
+  display:flex; align-items:center; flex:none; gap:4px; box-sizing:border-box;
+  min-height:40px; border-bottom:1px solid var(--ap-line); padding:3px 10px;
+}
+.ap-page-head strong { flex:1; font-size:14px; letter-spacing:.02em; }
+.ap-page-scroll {
+  flex:1; min-height:0; overflow:auto; padding:10px; scrollbar-width:thin;
+  display:flex; flex-direction:column; gap:8px; overscroll-behavior:contain; overflow-wrap:anywhere;
+}
+.ap-page-scroll > * { flex-shrink:0; max-width:100%; box-sizing:border-box; min-width:0; }
+.ap-page-scroll input { max-width:100%; min-width:0; box-sizing:border-box; }
+.ap-page-scroll .pk-input { width:100%; font-size:12px; }
+.ap-page-scroll .pk-btn,.ap-page-scroll .pk-button { max-width:100%; }
+.ap-page small,.ap-line small,.ap-address,.ap-note { color:var(--ap-muted); font-size:11.5px; line-height:1.55; }
+.ap-note { padding:12px; text-align:center; text-wrap:pretty; }
+.ap-address { margin:4px 12px; flex:none; }
+.ap-page .ap-line,.ap-list-pane .ap-line {
+  width:100%; display:flex; align-items:center; gap:9px; min-width:0; border:1px solid transparent;
+  padding:7px; min-height:42px; border-radius:13px 6px; box-sizing:border-box; background:transparent;
+  text-align:left; font-size:13px;
+}
+.ap-line-copy { display:flex; min-width:0; flex:1; flex-direction:column; gap:1px; }
+.ap-line > strong { flex:1; min-width:0; }
+.ap-face {
+  position:relative; display:grid; place-items:center; width:35px; height:35px; border-radius:13px;
+  flex:none; object-fit:cover; background:var(--ap-surface-soft); color:var(--ap-online);
+}
+.ap-face img { width:100%; height:100%; object-fit:cover; border-radius:inherit; }
+.ap-face svg:last-child { position:absolute; bottom:-2px; right:-2px; background:var(--ap-screen); padding:1px; border-radius:4px; }
+.ap-page .ap-profile,.ap-entry,.ap-page .ap-ticket {
+  border:1px solid var(--ap-line); background:linear-gradient(125deg,var(--ap-surface-soft),var(--ap-screen));
+  box-shadow:inset 0 1px var(--ap-highlight),0 3px 8px var(--ap-shadow-near);
+}
+.ap-page .ap-profile { padding:10px; border-radius:18px 6px; }
+.ap-profile .ap-face { width:42px; height:42px; }
+.ap-page .ap-ticket {
+  display:flex; flex-wrap:wrap; align-items:center; justify-content:center; gap:8px;
+  padding:20px 12px; border-radius:22px 7px; text-align:center;
+  background:radial-gradient(ellipse at 82% 15%,var(--ap-online-soft),transparent 60%),var(--ap-screen);
+}
+.ap-ticket img { width:72px; height:72px; border-radius:41%; object-fit:cover; box-shadow:0 0 0 3px var(--ap-screen),0 0 0 4px var(--ap-line); }
+.ap-ticket strong,.ap-ticket small { flex-basis:100%; overflow-wrap:anywhere; }
+.ap-ticket strong { font-size:16px; }
+.ap-bridge { width:34px; border-top:2px dashed var(--ap-online); }
+.ap-invite-code { max-width:100%; height:auto; display:block; margin-inline:auto; border-radius:6px; }
+.ap-picked { display:flex; gap:8px; overflow-x:auto; padding:3px 1px; scrollbar-width:thin; }
+.ap-picked:empty { display:none; }
+.ap-picked button { position:relative; border:0; background:transparent; padding:0; }
+.ap-picked img { display:block; box-sizing:border-box; border:1px solid var(--ap-line); background-clip:padding-box; width:36px; height:36px; object-fit:cover; border-radius:50%; }
+.ap-picked svg { position:absolute; right:0; bottom:0; color:var(--ap-ink); background:var(--ap-screen); border-radius:50%; }
+.ap-picked span { white-space:nowrap; font-size:11px; background:var(--ap-surface-soft); padding:3px 8px; border-radius:10px 4px; }
+.ap-button-pair { display:flex; gap:5px; }
+.ap-button-pair > button { min-width:0; flex:1; }
+.ap-button-pair > button[aria-pressed] { background:transparent; border:0; padding:6px; border-radius:11px 5px; color:var(--ap-muted); }
+.ap-button-pair > button[aria-pressed=true] { color:var(--ap-ink); font-weight:650; background:var(--ap-online-soft); }
+.ap-kicker { display:flex; align-items:center; gap:6px; margin:8px 2px; font-weight:650; font-size:12px; }
+.ap-kicker::before { content:""; width:10px; height:6px; transform:skew(-28deg); background:var(--ap-online); }
+.ap-entry { border-radius:12px 5px; padding:10px; font-size:12px; }
+.ap-entry summary { cursor:pointer; font-weight:560; }
+.ap-entry p,.ap-entry blockquote { white-space:pre-wrap; margin:6px 0; }
+.ap-entry article { margin-top:9px; padding-top:6px; border-top:1px solid var(--ap-line); }
+.ap-entry a { color:var(--ap-online); text-decoration:underline; }
+.ap-page button:enabled:hover,.ap-list-pane .ap-line:hover { background-color:var(--ap-online-soft); }
+.ap-page button:enabled:active,.ap-list-pane .ap-line:active { transform:scale(.968); }
+.ap-screen button:focus-visible { outline:2px solid var(--ap-online); outline-offset:-2px; }
+.ap-arrival {
+  position:absolute; z-index:15; left:58px; top:24px; max-width:160px;
+  background:var(--surface); color:var(--ink); border-radius:7px 13px; padding:6px 10px;
+  box-shadow:0 4px 14px rgb(0 0 0 / 9%); pointer-events:none; font-size:12px;
+  animation:ap-arrive 2.4s ease both;
+}
+@container assistant-stage (max-width: 920px) { .ap-arrival { display:none; } }
+@keyframes ap-arrive { 0%,100% { opacity:0; transform:translateX(-6px); } 12%,80% { opacity:1; transform:none; } }
+@keyframes ap-route-in { from { opacity:0; transform:translateX(9px); } }
+.ap-page .ap-msg:last-child { animation:ap-message-in 160ms ease-out both; }
+@keyframes ap-message-in { from { opacity:0; transform:translateY(6px); } }
+@media (prefers-reduced-motion:reduce) {
+  .ap-shell *,.ap-page,.ap-page .ap-msg:last-child { animation:none !important; transition:none !important; }
+  .ap-arrival { display:none; }
+}
+.ap-page .ap-profile,.ap-page .ap-ticket { background-clip:padding-box; }
+.ap-page .ap-profile .ap-face,.ap-page .ap-ticket img { border:1px solid var(--ap-line); background-clip:padding-box; }
+
+/* Freeze ambient loops, never freeze an entering control on its transparent first frame. */
+:is(html[data-app-focused="false"], :root[data-idle], :root[data-calm], :root[data-blurred], :root[data-user-idle]) .asst-party-rail,
+:is(html[data-app-focused="false"], :root[data-idle], :root[data-calm], :root[data-blurred], :root[data-user-idle]) .ap-dock,
+:is(html[data-app-focused="false"], :root[data-idle], :root[data-calm], :root[data-blurred], :root[data-user-idle]) .ap-row,
+:is(html[data-app-focused="false"], :root[data-idle], :root[data-calm], :root[data-blurred], :root[data-user-idle]) .ap-roster-sheet,
+:is(html[data-app-focused="false"], :root[data-idle], :root[data-calm], :root[data-blurred], :root[data-user-idle]) .ap-thread-pane,
+:is(html[data-app-focused="false"], :root[data-idle], :root[data-calm], :root[data-blurred], :root[data-user-idle]) .pk-dialog.ap-modal-sheet,
+:is(html[data-app-focused="false"], :root[data-idle], :root[data-calm], :root[data-blurred], :root[data-user-idle]) .ap-page,
+:is(html[data-app-focused="false"], :root[data-idle], :root[data-calm], :root[data-blurred], :root[data-user-idle]) .ap-arrival,
+:is(html[data-app-focused="false"], :root[data-idle], :root[data-calm], :root[data-blurred], :root[data-user-idle]) .ap-page .ap-msg:last-child,
+:is(html[data-app-focused="false"], :root[data-idle], :root[data-calm], :root[data-blurred], :root[data-user-idle]) .psg-msg.is-incoming-anim { animation:none !important; }
+:is(html[data-app-focused="false"], :root[data-idle], :root[data-calm], :root[data-blurred], :root[data-user-idle]) .ap-arrival { display:none; }

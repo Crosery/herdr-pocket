@@ -270,6 +270,7 @@ export interface RelayFeishuScenarioFactoryOpts {
   arbiterDeadlineMs?: number;
   arbiterCoalesceMs?: number;
   now?: () => number;
+  onSocialEscalation?: (info: { bindingId: string; roomId: string; messageId: string; reason: string; draftText?: string; approvalId?: string }) => void;
   onEvent?: (level: "info" | "warn" | "error", msg: string, data?: Record<string, unknown>) => void;
 }
 
@@ -327,7 +328,26 @@ export function createRelayFeishuScenario(opts: RelayFeishuScenarioFactoryOpts):
       });
       return res.reply;
     },
+    onAskMainGroupMention: async (req) => {
+      const res = await opts.assistant.ingestChannelMessage({
+        text: req.text,
+        origin: {
+          channel: "feishu",
+          chatType: req.threadId ? "thread" : "group",
+          senderId: req.senderOpenId,
+          threadId: req.threadId ?? req.chatId,
+          ...(req.messageId ? { externalMessageId: req.messageId } : {}),
+          connectorId: req.connectorId,
+          channelLabel: req.channelLabel,
+          direction: "inbound",
+        },
+        senderRole: req.isOwner === true ? "owner" : "external",
+        isMentioned: true,
+      });
+      return res.reply;
+    },
     notifyOwnerEscalation: async (info) => {
+      opts.onSocialEscalation?.(info);
       opts.onEvent?.("warn", "feishu group escalated to owner", {
         bindingId: info.bindingId, roomId: info.roomId, messageId: info.messageId,
         reason: info.reason, ...(info.approvalId ? { approvalId: info.approvalId } : {}),

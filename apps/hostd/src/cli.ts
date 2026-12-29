@@ -1061,6 +1061,8 @@ async function runDaemon(argv: string[]): Promise<void> {
     options: { "read-only": { type: "boolean", default: false }, allow: { type: "string" } },
   });
   const cfg = needConfig();
+  let shutdownRef: ((replaced?: boolean) => void) | null = null;
+  let replacedBeforeReady = false;
   const host = new Host({
     config: cfg,
     // Spread release announcements across the same window as the initial background check.
@@ -1068,6 +1070,7 @@ async function runDaemon(argv: string[]): Promise<void> {
     directBootstrapPath: join(CONFIG_DIR, DIRECT_LOCAL_BOOTSTRAP_FILE),
     readOnly: values["read-only"],
     allow: values.allow?.split(",").map((s) => s.trim()).filter(Boolean),
+    onReplaced: () => { if (shutdownRef) shutdownRef(true); else replacedBeforeReady = true; },
   });
 
   // A Unix socket file outlives a crash; a Windows named pipe goes with its process.
@@ -1093,20 +1096,10 @@ async function runDaemon(argv: string[]): Promise<void> {
           } else if (req.op === "state") {
             const agents = host.stateAgents();
             res = {
-              ok: true,
-              deviceId: host.deviceId,
-              connected: host.connected,
-              sources: host.sources,
-              local: host.agents.length,
-              tools: host.tools(),
-              capabilities: {
-                spatialWhere: true,
-                tabSplit: true,
-                tabRebalance: true,
-                threadRead: true,
-              },
-              devices: [...host.devices.values()],
-              agents,
+              ok: true, deviceId: host.deviceId, connected: host.connected, sources: host.sources,
+              local: host.agents.length, tools: host.tools(),
+              capabilities: { spatialWhere: true, tabSplit: true, tabRebalance: true, threadRead: true },
+              devices: [...host.devices.values()], agents,
             };
           } else if (req.op === "peer") {
             res = { ok: true, result: await host.peerControl(req) };
@@ -1184,16 +1177,18 @@ async function runDaemon(argv: string[]): Promise<void> {
   }, "hrp update");
   // Report by default. Only this computer's explicit policy may schedule guarded installation.
   watchUpstream(() => host.checkAndInstallUpstream());
-  const shutdown = () => {
-    setBrowserPluginLogger(null);
-    getResidentAiBrowserEngine().setLogger(null);
-    host.stop();
-    server.close();
-    if (!IS_WINDOWS) rmSync(CONTROL_SOCKET, { force: true });
+  let shuttingDown = false;
+  const shutdown = (replaced = false) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    setBrowserPluginLogger(null); getResidentAiBrowserEngine().setLogger(null);
+    host.stop(); server.close();
+    if (!IS_WINDOWS && !replaced) rmSync(CONTROL_SOCKET, { force: true });
     process.exit(0);
   };
-  process.on("SIGINT", shutdown);
-  process.on("SIGTERM", shutdown);
+  shutdownRef = shutdown;
+  if (replacedBeforeReady) { shutdown(true); return; }
+  process.on("SIGINT", () => shutdown(false)); process.on("SIGTERM", () => shutdown(false));
 }
 
 // ---------------------------------------------------------------------------

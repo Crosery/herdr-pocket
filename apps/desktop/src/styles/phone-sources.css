@@ -1,0 +1,132 @@
+/* One scroll plane for accounts and feeds; top and bottom navigation stay outside it. */
+.ap-screen .phone-sources .ap-page-scroll {
+  gap: 16px;
+  padding: 8px 12px 14px 10px;
+}
+.phone-sources .phone-source-heading {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  padding-bottom: 5px;
+  border-bottom: var(--radio-edge);
+}
+.phone-sources .phone-source-heading strong {
+  min-width: 0;
+  flex: 1;
+  font-size: var(--rd-body);
+}
+.ap-screen .phone-sources .phone-source-heading .pk-btn {
+  flex: none;
+  padding: 4px 8px;
+  gap: 4px;
+  font-size: var(--rd-small);
+  min-height: 29px;
+}
+.phone-sources.rd-matrix .ap-roster-search {
+  padding: 8px 0;
+}
+.phone-sources.rd-matrix .ap-roster-list {
+  overflow: visible;
+  padding: 0;
+  gap: 8px;
+}
+.ap-screen .phone-sources.rd-matrix .pk-btn.ap-roster-row {
+  padding: 7px;
+  gap: 4px;
+  box-sizing: border-box;
+  text-align: left;
+}
+.ap-screen .phone-sources.rd-matrix .pk-btn.rd-all-channels {
+  gap: 8px;
+  justify-content: flex-start;
+}
+.phone-sources .ap-roster-row .ap-roster-meta strong {
+  font-size: var(--rd-body);
+}
+.phone-sources .ap-roster-row .ap-roster-meta small {
+  color: inherit;
+}
+.phone-sources .ap-roster-brand-box img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.phone-sources .ap-roster-empty {
+  grid-column: 1 / -1;
+  padding: 8px 0;
+  color: var(--radio-muted);
+  font-size: var(--rd-small);
+}
+.phone-sources .phone-source-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.phone-sources .phone-source-list li {
+  display: flex;
+  align-items: center;
+  padding: 9px 6px;
+  gap: 8px;
+  border-bottom: 1px dashed var(--rd-rule);
+}
+.phone-sources .phone-source-list li::before {
+  content: "";
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1px solid var(--radio-muted);
+}
+.phone-sources .phone-source-list [data-status="active"]::before {
+  background: var(--radio-online);
+}
+.phone-sources .phone-source-list [data-status="error"]::before {
+  background: var(--radio-alert);
+}
+.phone-sources .phone-source-list span {
+  min-width: 0;
+  flex: 1;
+  font-weight: 650;
+}
+.phone-sources .phone-source-list small {
+  flex: none;
+  color: var(--radio-muted);
+  font-size: var(--rd-small);
+}
+.phone-brief .phone-brief-copy {
+  padding: 12px;
+  background: var(--radio-sheet);
+  box-shadow: var(--radio-shadow);
+  border: var(--radio-edge);
+  overflow-wrap: anywhere;
+}
+.phone-brief .phone-brief-copy h3 {
+  margin: 0;
+  font-size: calc(16px * var(--ts, 1));
+  line-height: 1.45;
+}
+.phone-brief .phone-brief-copy time {
+  display: block;
+  margin-top: 6px;
+  font-size: var(--rd-small);
+  color: var(--radio-muted);
+}
+.phone-brief .phone-brief-copy p {
+  margin: 10px 0 0;
+  padding-top: 10px;
+  border-top: 1px dashed var(--rd-rule);
+  line-height: 1.7;
+  white-space: pre-wrap;
+}
+.ap-screen .phone-brief .pk-btn.phone-brief-open {
+  width: 100%;
+  min-width: 0;
+  margin-top: 14px;
+  gap: 6px;
+  font-size: var(--rd-body);
+}
+.phone-brief .phone-brief-open span {
+  min-width: 0;
+  font-size: var(--rd-small);
+}
