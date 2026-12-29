@@ -415,8 +415,25 @@ const ExperimentalWorkspaceSheet = memo(function ExperimentalWorkspaceSheet({
       <View style={{ gap: space.md }}>
         <View style={{ flexDirection: "row", gap: 6 }}>
           {WS_TABS.map((t) => (
-            <Pressable key={t.id} onPress={() => onSelectTab(t.id)} style={{ flex: 1, paddingVertical: 7, borderRadius: radius.pill, alignItems: "center", backgroundColor: workspaceTab === t.id ? p.primary : p.surface2 }}>
-              <Text style={{ fontSize: 12, fontFamily: fonts.bodyBold, color: workspaceTab === t.id ? p.onPrimary : p.muted }}>{t.label}</Text>
+            <Pressable
+              key={t.id}
+              accessibilityRole="tab"
+              accessibilityState={{ selected: workspaceTab === t.id }}
+              onPress={() => onSelectTab(t.id)}
+              style={({ pressed }) => ({
+                flex: 1,
+                minWidth: 0,
+                minHeight: 36,
+                paddingHorizontal: 4,
+                borderRadius: radius.pill,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: workspaceTab === t.id ? p.primary : pressed ? p.surface3 : p.surface2,
+              })}
+            >
+              <Text numberOfLines={1} style={{ fontSize: 12, fontFamily: fonts.bodyBold, color: workspaceTab === t.id ? p.onPrimary : p.muted }}>
+                {t.label}
+              </Text>
             </Pressable>
           ))}
         </View>
@@ -733,7 +750,7 @@ const styles = StyleSheet.create({
   teamRow: { flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 14, paddingVertical: 11, minHeight: 62 },
   teamInsetDivider: { height: StyleSheet.hairlineWidth, marginLeft: 66 },
   teamAvatarFrame: { width: 40, height: 40, borderRadius: 20, borderWidth: StyleSheet.hairlineWidth, alignItems: "center", justifyContent: "center", overflow: "hidden", flexShrink: 0 },
-  teamRolePill: { paddingHorizontal: 7, paddingVertical: 2, borderRadius: radius.pill },
+  teamRolePill: { paddingHorizontal: 7, paddingVertical: 2, borderRadius: radius.pill, flexShrink: 0 },
   teamCountPill: { paddingHorizontal: 8, paddingVertical: 3, borderRadius: radius.pill, flexShrink: 0 },
   teamCheckBadge: { width: 22, height: 22, borderRadius: 11, alignItems: "center", justifyContent: "center", flexShrink: 0 },
   teamActionRow: { flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 14, paddingVertical: 12, borderRadius: 16, borderWidth: StyleSheet.hairlineWidth },

@@ -56,6 +56,7 @@ import {
 } from "../lib/filePreview";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space, type Palette } from "../theme/tokens";
+import { MobileTableScrollHint } from "./MobileFilePreviewChrome";
 import { PocketButton, PocketSpinner } from "./pocket";
 
 // ---------------------------------------------------------------------------
@@ -435,6 +436,9 @@ export function MobileDataGrid({
           </View>
         ) : null}
       </View>
+
+      {/* Wide table horizontal scroll hint */}
+      {totalWidth > screenWidth ? <MobileTableScrollHint columnCount={sheet.columns.length} /> : null}
 
       {/* Horizontally scrollable grid with vertically virtualized FlashList */}
       <ScrollView horizontal showsHorizontalScrollIndicator style={{ flex: 1 }} contentContainerStyle={{ flexGrow: 1 }}>
@@ -1170,6 +1174,8 @@ export interface MobileInteractiveImageStageProps {
   onSwipeNext?: () => void;
   onSingleTap?: () => void;
   onError?: () => void;
+  onRetry?: () => void;
+  onOpenExternal?: () => void;
 }
 
 type ImageGestureContext = Pick<
@@ -1301,6 +1307,8 @@ export function MobileInteractiveImageStage({
   onSwipeNext,
   onSingleTap,
   onError,
+  onRetry,
+  onOpenExternal,
 }: MobileInteractiveImageStageProps) {
   const p = usePalette();
   const [stage, setStage] = useState<LightboxSize>({ w: 0, h: 0 });
@@ -1308,6 +1316,8 @@ export function MobileInteractiveImageStage({
   const natural = isLightboxSize(initialNatural) ? initialNatural : decoded;
   const [pan, setPan] = useState<LightboxPoint>({ x: 0, y: 0 });
   const [imgError, setImgError] = useState(false);
+  const [imgLoaded, setImgLoaded] = useState(false);
+  const [retrySeq, setRetrySeq] = useState(0);
 
   const normRot = normalizeRotationDeg(rotationDeg);
   const fitted = useMemo(() => computeFittedImageBox(natural, stage, normRot), [natural, normRot, stage]);
@@ -1320,6 +1330,7 @@ export function MobileInteractiveImageStage({
     setDecoded(null);
     setPan({ x: 0, y: 0 });
     setImgError(false);
+    setImgLoaded(false);
   } else if (clamped.x !== pan.x || clamped.y !== pan.y) {
     setPan({ x: clamped.x, y: clamped.y });
   }
@@ -1342,15 +1353,15 @@ export function MobileInteractiveImageStage({
   return (
     <View
       onLayout={handleLayout}
-      pointerEvents="box-only"
-      {...panResponder.panHandlers}
+      pointerEvents={imgError ? "box-none" : "box-only"}
+      {...(imgError ? {} : panResponder.panHandlers)}
       style={{
         flex: 1,
         minHeight: 0,
         alignItems: "center",
         justifyContent: "center",
         overflow: "hidden",
-        backgroundColor: darkBackdrop ? "transparent" : p.surface2,
+        backgroundColor: darkBackdrop ? "#0E0F12" : p.dark ? "#0B0C0F" : p.surface2,
       }}
     >
       {checker && stage.w > 0 && stage.h > 0 ? (
@@ -1358,15 +1369,35 @@ export function MobileInteractiveImageStage({
       ) : null}
 
       {imgError ? (
-        <View style={{ alignItems: "center", gap: space.sm, padding: space.lg }}>
+        <View testID="mobile-image-stage-error" style={{ alignItems: "center", gap: space.sm, padding: space.lg }}>
           <MaterialCommunityIcons
             name="image-broken-variant"
             size={38}
             color={darkBackdrop ? "#A1A1AA" : p.faint}
           />
-          <Text style={{ color: darkBackdrop ? "#D4D4D8" : p.muted, fontSize: 13 }}>
-            图片解码失败，可尝试使用系统应用打开
+          <Text style={{ color: darkBackdrop ? "#D4D4D8" : p.muted, fontSize: 13, textAlign: "center" }}>
+            图片解码失败，可重试加载或使用系统应用打开
           </Text>
+          <View style={{ flexDirection: "row", gap: space.sm, marginTop: 4 }}>
+            <PocketButton
+              size="sm"
+              variant="soft"
+              icon="refresh"
+              onPress={() => {
+                setImgError(false);
+                setImgLoaded(false);
+                setRetrySeq((n) => n + 1);
+                onRetry?.();
+              }}
+            >
+              重试加载
+            </PocketButton>
+            {onOpenExternal ? (
+              <PocketButton size="sm" variant="ghost" icon="open-in-new" onPress={onOpenExternal}>
+                系统打开
+              </PocketButton>
+            ) : null}
+          </View>
         </View>
       ) : stage.w > 0 && stage.h > 0 ? (
         <View
@@ -1384,13 +1415,16 @@ export function MobileInteractiveImageStage({
           }}
         >
           <Image
+            key={`${uri}#${retrySeq}`}
             source={{ uri }}
             accessibilityLabel={alt || "图片预览"}
             resizeMode="contain"
             style={{ width: fitted.base.w, height: fitted.base.h }}
             onLoad={(e) => {
+              if (!panResponder.isCurrent(uri)) return;
+              setImgLoaded(true);
               const src = e.nativeEvent?.source;
-              if (!panResponder.isCurrent(uri) || !src || isLightboxSize(initialNatural)) return;
+              if (!src || isLightboxSize(initialNatural)) return;
               const measured = { w: src.width, h: src.height };
               if (!isLightboxSize(measured)) return;
               setDecoded(measured);
@@ -1398,10 +1432,33 @@ export function MobileInteractiveImageStage({
             }}
             onError={() => {
               if (!panResponder.isCurrent(uri)) return;
+              setImgLoaded(false);
               setImgError(true);
               onError?.();
             }}
           />
+        </View>
+      ) : null}
+
+      {!imgError && !imgLoaded && stage.w > 0 && stage.h > 0 ? (
+        <View
+          testID="mobile-image-stage-skeleton"
+          pointerEvents="none"
+          style={{
+            position: "absolute",
+            width: Math.min(220, Math.max(120, fitted.base.w * 0.7)),
+            height: Math.min(150, Math.max(96, fitted.base.h * 0.55)),
+            borderRadius: radius.md,
+            backgroundColor: darkBackdrop ? "rgba(255, 255, 255, 0.06)" : p.surface3,
+            borderWidth: 1,
+            borderColor: darkBackdrop ? "rgba(255, 255, 255, 0.1)" : p.divider,
+            alignItems: "center",
+            justifyContent: "center",
+            gap: 6,
+          }}
+        >
+          <PocketSpinner size={22} />
+          <Text style={{ color: darkBackdrop ? "#A1A1AA" : p.muted, fontSize: 11.5 }}>正在解码图片…</Text>
         </View>
       ) : null}
     </View>
@@ -1426,6 +1483,7 @@ export function MobilePdfPreviewCard({
   onOpenCached,
   onDownloadAndOpen,
   onOpenFolder,
+  onRetry,
 }: {
   fileName: string;
   sizeBytes?: number;
@@ -1440,6 +1498,7 @@ export function MobilePdfPreviewCard({
   onOpenCached?: () => void;
   onDownloadAndOpen?: () => void;
   onOpenFolder?: () => void;
+  onRetry?: () => void;
 }) {
   const p = usePalette();
   const metaParts = [
@@ -1454,119 +1513,89 @@ export function MobilePdfPreviewCard({
       : 12;
 
   return (
-    <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: space.lg, gap: space.md }}>
+    <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: space.lg }}>
       <View
         style={{
-          width: 76,
-          height: 76,
+          width: "100%",
+          maxWidth: 340,
+          padding: space.xl,
           borderRadius: radius.card,
-          backgroundColor: p.warnContainer,
+          backgroundColor: p.surface,
+          borderWidth: 1,
+          borderColor: p.divider,
           alignItems: "center",
-          justifyContent: "center",
+          gap: space.md,
         }}
       >
-        <MaterialCommunityIcons name="file-pdf-box" size={42} color={p.warn} />
-      </View>
-
-      <Text style={{ color: p.ink, fontFamily: fonts.bodyBold, fontSize: 16, textAlign: "center" }}>
-        {fileName}
-      </Text>
-
-      <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: 6 }}>
-        {metaParts.map((label) => (
-          <View
-            key={label}
-            style={{
-              paddingHorizontal: 9,
-              paddingVertical: 3,
-              borderRadius: radius.pill,
-              backgroundColor: p.surface2,
-              borderWidth: 1,
-              borderColor: p.divider,
-            }}
-          >
-            <Text style={{ color: p.muted, fontFamily: fonts.mono, fontSize: 11.5 }}>{label}</Text>
-          </View>
-        ))}
-      </View>
-
-      {caching ? (
-        <View style={{ alignItems: "center", gap: space.xs, width: "100%", maxWidth: 280 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
-            <PocketSpinner size={16} />
-            <Text style={{ color: p.muted, fontSize: 12.5 }}>
-              {cacheProgress && cacheProgress.totalBytes > 0
-                ? `正在缓存 PDF ${formatMobileByteSize(cacheProgress.loadedBytes)} / ${formatMobileByteSize(cacheProgress.totalBytes)}…`
-                : "正在通过中继缓存 PDF…"}
-            </Text>
-          </View>
-          <View
-            style={{
-              width: "100%",
-              height: 6,
-              borderRadius: radius.pill,
-              backgroundColor: p.surface3,
-              overflow: "hidden",
-            }}
-          >
-            <View style={{ width: `${pct}%`, height: "100%", backgroundColor: p.primary }} />
-          </View>
+        <View style={{ width: 72, height: 72, borderRadius: radius.card, backgroundColor: p.errorContainer, alignItems: "center", justifyContent: "center" }}>
+          <MaterialCommunityIcons name="file-pdf-box" size={40} color={p.error} />
         </View>
-      ) : (
-        <Text
-          style={{
-            color: cacheError ? p.error : p.muted,
-            fontSize: 12.5,
-            textAlign: "center",
-            maxWidth: 310,
-            lineHeight: 19,
-          }}
-        >
-          {cacheError
-            ? `缓存失败：${cacheError}`
-            : streamUrl
-              ? "已建立局域网直连地址，点按即可通过系统 PDF 阅读器流式浏览。"
-              : cachedReady
-                ? "PDF 已安全缓存至本地，点按立即唤起系统 QuickLook / PDF 阅读器预览或分享。"
-                : overLimit
-                  ? "文件超过中继缓存上限，请在局域网直连环境下查看。"
-                  : "点按下方按钮即可通过中继分片缓存并调起系统 PDF 阅读器完整浏览。"}
+        <Text numberOfLines={2} ellipsizeMode="middle" style={{ color: p.ink, fontFamily: fonts.bodyBold, fontSize: 16, textAlign: "center" }}>
+          {fileName}
         </Text>
-      )}
-
-      <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: space.sm }}>
-        {cachedReady && onOpenCached ? (
-          <PocketButton variant="primary" size="sm" icon="file-eye-outline" onPress={onOpenCached}>
-            用系统阅读 PDF
-          </PocketButton>
-        ) : streamUrl && onOpenDirect ? (
-          <PocketButton variant="primary" size="sm" icon="open-in-new" onPress={onOpenDirect}>
-            直连查看 PDF
-          </PocketButton>
-        ) : onDownloadAndOpen ? (
-          <PocketButton
-            variant="primary"
-            size="sm"
-            icon="cloud-download-outline"
-            loading={caching}
-            disabled={overLimit}
-            onPress={onDownloadAndOpen}
-          >
-            下载并用系统预览
-          </PocketButton>
-        ) : null}
-
-        {streamUrl && cachedReady && onOpenDirect ? (
-          <PocketButton variant="soft" size="sm" icon="open-in-new" onPress={onOpenDirect}>
-            浏览器打开
-          </PocketButton>
-        ) : null}
-
-        {onOpenFolder ? (
-          <PocketButton variant="soft" size="sm" icon="folder-open-outline" onPress={onOpenFolder}>
-            查看所在目录
-          </PocketButton>
-        ) : null}
+        <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: 6 }}>
+          {metaParts.map((label) => (
+            <View key={label} style={{ paddingHorizontal: 9, paddingVertical: 3, borderRadius: radius.pill, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider }}>
+              <Text style={{ color: p.muted, fontFamily: fonts.mono, fontSize: 11.5 }}>{label}</Text>
+            </View>
+          ))}
+        </View>
+        {caching ? (
+          <View style={{ alignItems: "center", gap: space.xs, width: "100%", maxWidth: 280 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: space.xs }}>
+              <PocketSpinner size={16} />
+              <Text style={{ color: p.muted, fontSize: 12.5 }}>
+                {cacheProgress && cacheProgress.totalBytes > 0
+                  ? `正在缓存 PDF ${formatMobileByteSize(cacheProgress.loadedBytes)} / ${formatMobileByteSize(cacheProgress.totalBytes)}…`
+                  : "正在通过中继缓存 PDF…"}
+              </Text>
+            </View>
+            <View style={{ width: "100%", height: 6, borderRadius: radius.pill, backgroundColor: p.surface3, overflow: "hidden" }}>
+              <View style={{ width: `${pct}%`, height: "100%", backgroundColor: p.primary }} />
+            </View>
+          </View>
+        ) : (
+          <Text style={{ color: cacheError ? p.error : p.muted, fontSize: 12.5, textAlign: "center", maxWidth: 300, lineHeight: 19 }}>
+            {cacheError
+              ? `缓存失败：${cacheError}`
+              : streamUrl
+                ? "已建立局域网直连地址，点按即可通过系统 PDF 阅读器流式浏览。"
+                : cachedReady
+                  ? "PDF 已安全缓存至本地，点按立即唤起系统 QuickLook / PDF 阅读器预览或分享。"
+                  : overLimit
+                    ? "文件超过中继缓存上限，请在局域网直连环境下查看。"
+                    : "点按下方按钮即可通过中继分片缓存并调起系统 PDF 阅读器完整浏览。"}
+          </Text>
+        )}
+        <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: space.sm }}>
+          {cacheError && onRetry ? (
+            <PocketButton variant="primary" size="sm" icon="refresh" onPress={onRetry}>
+              重试加载
+            </PocketButton>
+          ) : cachedReady && onOpenCached ? (
+            <PocketButton variant="primary" size="sm" icon="file-eye-outline" onPress={onOpenCached}>
+              用系统阅读 PDF
+            </PocketButton>
+          ) : streamUrl && onOpenDirect ? (
+            <PocketButton variant="primary" size="sm" icon="open-in-new" onPress={onOpenDirect}>
+              直连查看 PDF
+            </PocketButton>
+          ) : onDownloadAndOpen ? (
+            <PocketButton variant="primary" size="sm" icon="cloud-download-outline" loading={caching} disabled={overLimit} onPress={onDownloadAndOpen}>
+              下载并用系统预览
+            </PocketButton>
+          ) : null}
+          {streamUrl && cachedReady && onOpenDirect ? (
+            <PocketButton variant="soft" size="sm" icon="open-in-new" onPress={onOpenDirect}>
+              浏览器打开
+            </PocketButton>
+          ) : null}
+          {onOpenFolder ? (
+            <PocketButton variant="soft" size="sm" icon="folder-open-outline" onPress={onOpenFolder}>
+              查看所在目录
+            </PocketButton>
+          ) : null}
+        </View>
       </View>
     </View>
   );
@@ -1652,34 +1681,14 @@ export function MobileSvgViewer({
 
   return (
     <View style={{ flex: 1, minHeight: 0, backgroundColor: p.page }}>
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: space.xs,
-          paddingHorizontal: space.md,
-          paddingVertical: 7,
-          borderBottomWidth: 1,
-          borderBottomColor: p.divider,
-          backgroundColor: p.surface2,
-        }}
-      >
+      <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: space.xs, paddingHorizontal: space.md, paddingVertical: 7, borderBottomWidth: 1, borderBottomColor: p.divider, backgroundColor: p.surface2 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="缩小 SVG"
+            hitSlop={4}
             onPress={() => setZoom((z) => Math.max(SVG_MIN_ZOOM, Number((z - SVG_ZOOM_STEP).toFixed(2))))}
-            style={{
-              width: 30,
-              height: 30,
-              borderRadius: radius.sm,
-              alignItems: "center",
-              justifyContent: "center",
-              backgroundColor: p.surface,
-              borderWidth: 1,
-              borderColor: p.divider,
-            }}
+            style={{ width: 32, height: 32, borderRadius: radius.sm, alignItems: "center", justifyContent: "center", backgroundColor: p.surface, borderWidth: 1, borderColor: p.divider }}
           >
             <MaterialCommunityIcons name="magnify-minus-outline" size={16} color={p.ink} />
           </Pressable>
@@ -1689,69 +1698,35 @@ export function MobileSvgViewer({
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="放大 SVG"
+            hitSlop={4}
             onPress={() => setZoom((z) => Math.min(SVG_MAX_ZOOM, Number((z + SVG_ZOOM_STEP).toFixed(2))))}
-            style={{
-              width: 30,
-              height: 30,
-              borderRadius: radius.sm,
-              alignItems: "center",
-              justifyContent: "center",
-              backgroundColor: p.surface,
-              borderWidth: 1,
-              borderColor: p.divider,
-            }}
+            style={{ width: 32, height: 32, borderRadius: radius.sm, alignItems: "center", justifyContent: "center", backgroundColor: p.surface, borderWidth: 1, borderColor: p.divider }}
           >
             <MaterialCommunityIcons name="magnify-plus-outline" size={16} color={p.ink} />
           </Pressable>
           <Pressable
             accessibilityRole="button"
             accessibilityLabel="重置 SVG 缩放"
+            hitSlop={4}
             onPress={() => setZoom(1)}
-            style={{
-              height: 30,
-              paddingHorizontal: 9,
-              borderRadius: radius.sm,
-              alignItems: "center",
-              justifyContent: "center",
-              backgroundColor: zoom === 1 ? p.accentContainer : p.surface,
-              borderWidth: 1,
-              borderColor: zoom === 1 ? p.accentText : p.divider,
-            }}
+            style={{ height: 32, paddingHorizontal: 10, borderRadius: radius.sm, alignItems: "center", justifyContent: "center", backgroundColor: zoom === 1 ? p.accentContainer : p.surface, borderWidth: 1, borderColor: zoom === 1 ? p.accentText : p.divider }}
           >
-            <Text style={{ color: zoom === 1 ? p.accentText : p.ink, fontFamily: fonts.bodySemi, fontSize: 11.5 }}>
-              适应
-            </Text>
+            <Text style={{ color: zoom === 1 ? p.accentText : p.ink, fontFamily: fonts.bodySemi, fontSize: 11.5 }}>适应</Text>
           </Pressable>
         </View>
-
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
           <Pressable
             accessibilityRole="switch"
             accessibilityState={{ checked: checker }}
             accessibilityLabel="切换透明网格背景"
+            hitSlop={4}
             onPress={() => setChecker((v) => !v)}
-            style={{
-              height: 30,
-              paddingHorizontal: 9,
-              borderRadius: radius.sm,
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 4,
-              backgroundColor: checker ? p.accentContainer : p.surface,
-              borderWidth: 1,
-              borderColor: checker ? p.accentText : p.divider,
-            }}
+            style={{ height: 32, paddingHorizontal: 10, borderRadius: radius.sm, flexDirection: "row", alignItems: "center", gap: 4, backgroundColor: checker ? p.accentContainer : p.surface, borderWidth: 1, borderColor: checker ? p.accentText : p.divider }}
           >
             <MaterialCommunityIcons name="checkerboard" size={14} color={checker ? p.accentText : p.muted} />
-            <Text style={{ color: checker ? p.accentText : p.muted, fontFamily: fonts.bodySemi, fontSize: 11.5 }}>
-              底纹
-            </Text>
+            <Text style={{ color: checker ? p.accentText : p.muted, fontFamily: fonts.bodySemi, fontSize: 11.5 }}>底纹</Text>
           </Pressable>
-          {onOpenExternal ? (
-            <PocketButton size="sm" variant="soft" icon="open-in-new" onPress={onOpenExternal}>
-              打开
-            </PocketButton>
-          ) : null}
+          {onOpenExternal ? <PocketButton size="sm" variant="soft" icon="open-in-new" onPress={onOpenExternal}>打开</PocketButton> : null}
         </View>
       </View>
 

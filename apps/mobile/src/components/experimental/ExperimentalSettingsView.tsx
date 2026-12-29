@@ -107,7 +107,7 @@ const styles = StyleSheet.create({
   group: { borderRadius: radius.card, borderWidth: StyleSheet.hairlineWidth, overflow: "hidden" },
   row: { flexDirection: "row", alignItems: "center", paddingLeft: space.lg, gap: space.md },
   icon: { width: 24, alignItems: "center" },
-  line: { flex: 1, minHeight: 44, flexDirection: "row", alignItems: "center", gap: space.xs, paddingVertical: space.sm, paddingRight: space.md },
+  line: { flex: 1, minHeight: 48, flexDirection: "row", alignItems: "center", gap: space.xs, paddingVertical: space.sm, paddingRight: space.md },
   label: { flex: 1, minWidth: 0, fontFamily: fonts.bodySemi, fontSize: 15 },
-  value: { maxWidth: "42%", flexShrink: 1, fontFamily: fonts.body, fontSize: 13 },
+  value: { maxWidth: "44%", flexShrink: 1, textAlign: "right", fontFamily: fonts.body, fontSize: 13 },
 });

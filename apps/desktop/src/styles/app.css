@@ -4463,7 +4463,53 @@ html[data-app-focused="false"] .pair-success-card,
 }
 
 .wb-shell.mobile {
-  padding: 10px 12px calc(12px + var(--safe-bottom));
+  padding: 6px 8px calc(8px + var(--safe-bottom));
+}
+
+.wb-shell.mobile .wb-tree,
+.wb-shell.mobile .wb-main {
+  border-radius: 16px;
+}
+
+.wb-shell.mobile .tree-row {
+  min-height: 42px;
+  padding: 6px 10px;
+  gap: 8px;
+  border-radius: 10px;
+}
+
+.wb-shell.mobile .wb-tabs {
+  padding: 6px 8px;
+  gap: 6px;
+}
+
+.wb-shell.mobile .wb-tabs .side-icon-btn {
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+}
+
+.wb-shell.mobile .wb-tab {
+  height: 36px;
+  padding: 0 8px 0 11px;
+  border-radius: 10px;
+}
+
+.wb-shell.mobile .wb-tab-x {
+  width: 26px;
+  height: 26px;
+  border-radius: 8px;
+}
+
+.wb-shell.mobile .viewer-head {
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 8px 10px;
+}
+
+.wb-shell.mobile .viewer-head > .truncate {
+  flex: 1 1 140px;
+  min-width: 0;
 }
 
 .wb-tree,

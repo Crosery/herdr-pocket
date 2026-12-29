@@ -444,3 +444,38 @@ tr.pk-grid-spacer td {
   background-size: 16px 16px;
   background-position: 0 0, 0 8px, 8px -8px, -8px 0;
 }
+
+/* Mobile H5 / HarmonyOS narrow viewport refinements (320px-430px) */
+.wb-shell.mobile .pk-pv-bar {
+  padding: 8px 10px;
+  gap: 6px;
+}
+
+.wb-shell.mobile .pk-pv-search {
+  flex: 1 1 140px;
+  min-width: 0;
+}
+
+.wb-shell.mobile .pk-pv-search-input {
+  width: 100%;
+  height: 34px !important;
+  min-height: 34px !important;
+}
+
+.wb-shell.mobile .pk-pv-tab {
+  min-height: 32px;
+  padding: 4px 10px;
+}
+
+.wb-shell.mobile .pk-doc-scroll {
+  padding: 10px 10px 24px;
+}
+
+.wb-shell.mobile .pk-slide-card {
+  padding: 16px;
+  border-radius: 12px;
+}
+
+.wb-shell.mobile .pk-grid-inspector {
+  padding: 8px 10px;
+}

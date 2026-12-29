@@ -671,30 +671,80 @@
 .chat-att-list {
   display: flex;
   flex-wrap: wrap;
-  gap: 5px;
+  gap: 6px;
   justify-content: flex-end;
   margin-top: 4px;
+  max-width: 100%;
 }
 
 .chat-att-chip {
   margin-top: 0;
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  max-width: 240px;
-  font-family: var(--font-mono);
+  gap: 6px;
+  min-height: 30px;
+  max-width: min(268px, 100%);
+  padding: 4px 9px;
+  border-radius: 10px;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  color: var(--ink);
+  font-family: var(--font-body);
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 600;
   cursor: pointer;
   transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
+}
+
+.chat-att-chip.is-static {
+  cursor: default;
+}
+
+.chat-att-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.chat-att-name {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.chat-att-ext {
+  flex-shrink: 0;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: calc(10px * var(--ts, 1));
+  font-weight: 700;
+  line-height: 1.3;
+}
+
+.chat-att-chev {
+  flex-shrink: 0;
+  color: var(--faint);
 }
 
 .chat-att-chip svg {
   flex-shrink: 0;
 }
 
-.chat-att-chip:hover {
+.chat-att-chip:not(.is-static):hover {
   border-color: var(--line-pink);
   color: var(--accent-text);
   background: var(--accent-soft);
+}
+
+.chat-att-chip:not(.is-static):hover .chat-att-ext {
+  background: var(--surface);
+  color: var(--accent-text);
+}
+
+.chat-att-chip:not(.is-static):hover .chat-att-chev {
+  color: var(--accent-text);
 }
 
 .chat-scroll.agent-chat {

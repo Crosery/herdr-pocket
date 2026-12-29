@@ -1,4 +1,5 @@
 import { PeerMessageRow } from "./PeerMessageRow";
+import { MobileAttachmentChipWeb } from "../mobile/MobileAttachmentChipWeb";
 import { subscribeSecondTick } from "../lib/energyClock";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
@@ -2337,25 +2338,9 @@ export const UserRowItem = memo(function UserRowItem({
       {attachTargets.length > 0 ? (
         onOpenFile ? (
           <div className="chat-att-list" title={row.attachedLines.join("\n")}>
-            {attachTargets.map((att, idx) =>
-              att.target ? (
-                <button
-                  key={`${att.raw}-${idx}`}
-                  type="button"
-                  className="chat-attach-note chat-att-chip"
-                  title={`在标签页打开 ${att.target}`}
-                  onClick={() => onOpenFile(att.target!)}
-                >
-                  <Paperclip size={11} />
-                  <span className="truncate">{att.label}</span>
-                </button>
-              ) : (
-                <span key={`${att.raw}-${idx}`} className="chat-attach-note row" style={{ gap: 5 }}>
-                  <Paperclip size={11} />
-                  <span>{att.label}</span>
-                </span>
-              ),
-            )}
+            {attachTargets.map((att, idx) => (
+              <MobileAttachmentChipWeb key={`${att.raw}-${idx}`} label={att.label} target={att.target} onOpenFile={onOpenFile} />
+            ))}
           </div>
         ) : (
           <div className="chat-attach-note row" style={{ gap: 5 }} title={row.attachedLines.join("\n")}>

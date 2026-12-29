@@ -2691,6 +2691,7 @@ const Bubble = memo(function Bubble({
   }, [activeStream, displayedText, streamKey]);
   const [copied, setCopied] = useState(false);
   const [selectOpen, setSelectOpen] = useState(false);
+  const [mediaLightbox, setMediaLightbox] = useState<MobileLightboxItem | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -2717,25 +2718,21 @@ const Bubble = memo(function Bubble({
   if (item.role === "user") {
     const cleanUserText = stripRedundantChannelPrefix(item.text || "", item.origin);
     const hasImages = Boolean(item.attachments?.some((att) => att.kind === "image"));
+    const hasNonImages = Boolean(item.attachments?.some((att) => att.kind !== "image"));
     const hasText = Boolean(cleanUserText.trim());
     return (
-      <View
-        style={{ alignSelf: "flex-end", maxWidth: "78%", gap: 4, alignItems: "flex-end" }}
-      >
-        {hasText || !hasImages ? (
-          <View
-            style={{
-              backgroundColor: p.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider, borderRadius: 18,
-              borderBottomRightRadius: 6,
-              paddingHorizontal: 14,
-              paddingVertical: 9,
-            }}
-          >
+      <View style={{ alignSelf: "flex-end", maxWidth: "78%", gap: 4, alignItems: "flex-end" }}>
+        {hasText || (!hasImages && !hasNonImages) ? (
+          <View style={{ backgroundColor: p.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider, borderRadius: 18, borderBottomRightRadius: 6, paddingHorizontal: 14, paddingVertical: 9 }}>
             <Text selectable style={{ color: p.ink, fontSize: 15.5 * scale, lineHeight: 23.5 * scale }}>{cleanUserText}</Text>
           </View>
         ) : null}
         {hasImages && item.attachments ? <MobileAssistantBubbleImages attachments={item.attachments} /> : null}
+        {hasNonImages && item.attachments ? (
+          <MobileAssistantMediaAttachments attachments={item.attachments} palette={p} server={server} viewerId={viewerId} getCachedUri={getCachedMediaUri} loadMediaUri={loadMediaUri} onRetryMedia={retryMediaUri} onMediaLoadError={handleMediaLoadError} onOpenMedia={openSignedMedia} onPreviewImage={(att, uri) => setMediaLightbox({ id: att.id, name: att.caption || att.name, uri, mime: att.mime, sizeBytes: att.size })} />
+        ) : null}
         <Meta item={item} />
+        {mediaLightbox ? <MobileLightboxModal visible items={[mediaLightbox]} index={0} onClose={() => setMediaLightbox(null)} /> : null}
       </View>
     );
   }
@@ -2793,19 +2790,9 @@ const Bubble = memo(function Bubble({
         </View>
       ) : null}
       {item.attachments?.length ? (
-        <MobileAssistantMediaAttachments
-          attachments={item.attachments}
-          palette={p}
-          server={server}
-          viewerId={viewerId}
-          includeImages
-          getCachedUri={getCachedMediaUri}
-          loadMediaUri={loadMediaUri}
-          onRetryMedia={retryMediaUri}
-          onMediaLoadError={handleMediaLoadError}
-          onOpenMedia={openSignedMedia}
-        />
+        <MobileAssistantMediaAttachments attachments={item.attachments} palette={p} server={server} viewerId={viewerId} includeImages getCachedUri={getCachedMediaUri} loadMediaUri={loadMediaUri} onRetryMedia={retryMediaUri} onMediaLoadError={handleMediaLoadError} onOpenMedia={openSignedMedia} onPreviewImage={(att, uri) => setMediaLightbox({ id: att.id, name: att.caption || att.name, uri, mime: att.mime, sizeBytes: att.size })} />
       ) : null}
+      {mediaLightbox ? <MobileLightboxModal visible items={[mediaLightbox]} index={0} onClose={() => setMediaLightbox(null)} /> : null}
       {item.connectorSetupCard ? <MobileConnectorSetupCard card={item.connectorSetupCard} palette={p} onOpenSettings={() => router.push("/assistant-config/plugins?tab=sources" as Href)} /> : null}
       {pluginSetupCard ? <MobilePluginSetupCard card={pluginSetupCard} palette={p} onOpenDetails={(pluginId) => router.push(`/assistant-config/plugins?tab=plugins&plugin=${encodeURIComponent(pluginId)}` as Href)} /> : null}
       {item.incidentKey ? <MobileInlineProjectProxyReceipt incidentKey={item.incidentKey} palette={p} onEnterProject={() => router.navigate("/agents")} /> : null}
