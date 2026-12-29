@@ -49,10 +49,18 @@
   border-right: 1px solid var(--v3-border);
 }
 
+:root[data-titlebar="overlay"]:not([data-fullscreen]) .v3:not(.collapsed) .v3-brand {
+  padding: 0 8px 0 calc(var(--tl-safe-left, 88px) - 4px);
+}
+
+:root[data-fullscreen] .v3:not(.collapsed) .v3-brand {
+  padding: 0 8px 0 12px;
+}
+
 :root[data-titlebar="overlay"]:not([data-fullscreen]) .v3.collapsed .v3-brand {
   width: auto;
-  padding: 0 8px 0 var(--tl-safe-left, 88px);
-  gap: 4px;
+  padding: 0 6px 0 calc(var(--tl-safe-left, 88px) - 4px);
+  gap: 2px;
   background: transparent;
   border-bottom: 0;
 }
@@ -80,7 +88,7 @@
 }
 
 :root[data-titlebar="overlay"]:not([data-fullscreen]) .v3.collapsed .v3-tabs.lights {
-  padding-left: calc(var(--tl-safe-left, 88px) + 76px - 48px);
+  padding-left: calc(var(--tl-safe-left, 88px) + 65px - 48px);
 }
 
 :root:not([data-titlebar="overlay"]) .v3.collapsed .v3-brand,
@@ -88,6 +96,10 @@
   height: 42px;
   padding: 0;
   justify-content: center;
+}
+
+:root[data-fullscreen] .v3.collapsed .v3-tabs.lights {
+  padding-left: 10px;
 }
 
 :root:not([data-titlebar="overlay"]) .v3.collapsed .v3-brand .v3-icon-btn,

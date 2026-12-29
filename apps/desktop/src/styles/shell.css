@@ -1249,6 +1249,17 @@ button.v3-row {
   background: linear-gradient(to bottom, var(--v3-sidebar-bg, var(--surface)), transparent);
 }
 
+/* T-066: Keep Agent group headers flowing statically with scrolled rows instead of following along. */
+.v3-block-agents .v3-block-body .v3-group-head {
+  position: relative;
+  top: auto;
+  box-shadow: none;
+}
+
+.v3-block-agents .v3-block-body .v3-group-head::after {
+  display: none;
+}
+
 .v3-group-meta {
   flex: none;
   padding: 1px 5px;

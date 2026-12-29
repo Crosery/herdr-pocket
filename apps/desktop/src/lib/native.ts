@@ -1570,25 +1570,15 @@ export const native = {
           detail: e instanceof Error ? e.message : String(e),
         }))
       : null,
-  onTrafficLightMetrics: (cb: (metrics: TrafficLightMetrics) => void): (() => void) => {
+  onTrafficLightMetrics: (cb: (metrics: TrafficLightMetrics) => void, onReady?: () => void): (() => void) => {
     if (!inTauri()) return () => {};
     let alive = true;
     let unlisten: (() => void) | null = null;
     void import("@tauri-apps/api/event")
-      .then(({ listen }) =>
-        listen<TrafficLightMetrics>("app://traffic-lights", (ev) => {
-          if (alive && ev.payload) cb(ev.payload);
-        }),
-      )
-      .then((fn) => {
-        if (alive) unlisten = fn;
-        else fn();
-      })
+      .then(({ listen }) => listen<TrafficLightMetrics>("app://traffic-lights", (ev) => { if (alive && ev.payload) cb(ev.payload); }))
+      .then((fn) => { if (alive) { unlisten = fn; onReady?.(); } else fn(); })
       .catch(() => {});
-    return () => {
-      alive = false;
-      unlisten?.();
-    };
+    return () => { alive = false; unlisten?.(); };
   },
 
   // Standalone CEF 158 browser engine plugin

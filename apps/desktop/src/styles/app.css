@@ -6157,6 +6157,11 @@ html[data-app-focused="false"] .pair-success-card,
   color: var(--accent-text);
 }
 
+/* ProductBrandAvatar default display via CSS (never inline style) so overlay-titlebar CSS can hide it cleanly. */
+img[data-product-brand-avatar="true"] {
+  display: block;
+}
+
 /* macOS overlay title bar (Tauri): the window has no title strip, so views without the v3
    sidebar keep their content below the traffic lights and get a strip to drag the window by. */
 :root[data-titlebar="overlay"] {

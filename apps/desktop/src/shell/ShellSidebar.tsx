@@ -542,7 +542,6 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
       data-dormant={agentDormant ? "true" : "false"}
       className={`v3-row v3-agent${agentDormant ? " is-dormant" : ""}${hasSubLine && !collapsed ? " has-sub" : ""}${hasActivityRow && !collapsed ? " has-activity" : ""}${isFocusedAgent ? " selected" : isInSplit ? " in-split" : ""}${joinClass}${splitPeerClass}${group === "offline" ? " dim" : ""}`}
       title={effectiveTooltip}
-
       onMouseEnter={(e) => {
         if (isInScrollingSidebarBody(e.currentTarget)) return;
         if (showTopology && placement?.isSplit && placement.tabId) onHoverSplit(placement.tabId);
@@ -959,8 +958,9 @@ export const ShellSidebar = memo(function ShellSidebar({
   const showTopology = settingsStore.use((s) => s.showSidebarTopology);
   const [expandedSpaceDrawers, setExpandedSpaceDrawers] = useState<string[]>([]);
   const [hoveredSplitTabId, setHoveredSplitTabId] = useState<string | null>(null);
-  const agentsScrollGuard = useSidebarScrollGuard();
-  const spacesScrollGuard = useSidebarScrollGuard();
+  const onSidebarScrollStart = useCallback(() => { setHoveredSplitTabId((prev) => (prev === null ? prev : null)); sidebarSessionPrefetcher.cancelHover(); }, []);
+  const agentsScrollGuard = useSidebarScrollGuard(undefined, onSidebarScrollStart);
+  const spacesScrollGuard = useSidebarScrollGuard(undefined, onSidebarScrollStart);
   const handleHoverSplit = useCallback((tabId: string | null) => {
     if (!agentsScrollGuard.isScrolling()) setHoveredSplitTabId((prev) => (prev === tabId ? prev : tabId));
   }, [agentsScrollGuard]);
@@ -1759,7 +1759,7 @@ export const ShellSidebar = memo(function ShellSidebar({
               ) : null}
             </div>
           ) : null}
-          <div className="v3-block-body" onScroll={(e) => spacesScrollGuard.onScroll(e.currentTarget)} onPointerDown={(e) => spacesScrollGuard.onPointerDown(e.currentTarget)}>
+          <div className="v3-block-body" onScroll={(e) => spacesScrollGuard.onScroll(e.currentTarget)} onWheel={(e) => spacesScrollGuard.onWheel(e.currentTarget, e.deltaY)} onPointerDown={(e) => spacesScrollGuard.onPointerDown(e.currentTarget)}>
             {notice && !collapsed ? (
               <div className="v3-notice" role="status">
                 <span className={`v3-dot ${link === "connecting" ? "warn" : "off"}`} />
@@ -2210,7 +2210,7 @@ export const ShellSidebar = memo(function ShellSidebar({
               </div>
             </div>
           )}
-          <div className="v3-block-body" onScroll={(e) => agentsScrollGuard.onScroll(e.currentTarget)} onPointerDown={(e) => agentsScrollGuard.onPointerDown(e.currentTarget)}>
+          <div className="v3-block-body" onScroll={(e) => agentsScrollGuard.onScroll(e.currentTarget)} onWheel={(e) => agentsScrollGuard.onWheel(e.currentTarget, e.deltaY)} onPointerDown={(e) => agentsScrollGuard.onPointerDown(e.currentTarget)}>
             {sections.map((g) => {
               const id = `g:${g.groupKey}`;
               const isFolded = folded.includes(id) && g.groupKey !== "recent";
