@@ -1,11 +1,11 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Activity, ArrowLeft, Bell, Calendar, Check, ChevronRight, Clock, Copy, ExternalLink, Globe,
   Inbox, KeyRound, Laptop, Loader2, MessageSquare, Phone, Plus, QrCode,
   RefreshCw, ShieldCheck, Sparkles, Trash2, X,
 } from "lucide-react";
 import { SocialBrandIcon, type SocialBrandId } from "./SocialBrandIcons";
-import { FeishuSocialAccountsEnhance } from "./FeishuSocialAccountsEnhance";
+const LazyFeishuSocialAccountsEnhance = lazy(() => import("./FeishuSocialAccountsEnhance").then((m) => ({ default: m.FeishuSocialAccountsEnhance })));
 import { SettingsNonImConnectorDetail, SettingsQuickServiceStrip } from "./SettingsQuickConnectPanel";
 import {
   ACP_INLINE_INITIAL_VISIBLE_MODELS, ACP_INLINE_SEARCH_THRESHOLD, ACP_PICKER_PAGE_INCREMENT,
@@ -1949,7 +1949,7 @@ export function AssistantSocialAccountsSpace() {
         ) : (
           <SettingsNonImConnectorDetail key={activeSpec.kind} kind={activeSpec.kind} name={activeSpec.name} />
         )}
-        {activeSpec.id === "feishu" ? <FeishuSocialAccountsEnhance /> : null}
+        {activeSpec.id === "feishu" ? <Suspense fallback={null}><LazyFeishuSocialAccountsEnhance /></Suspense> : null}
       </div>
       </div>
     );
