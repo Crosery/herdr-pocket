@@ -45,6 +45,7 @@ import {
 } from "../lib/floatingDock";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import { previewFps } from "../lib/previewFrames";
+import { startPipStreamWithFastFirstFrame } from "../lib/pipFastStart";
 import { native } from "../lib/native";
 import {
   capturePortalFrameOnce,
@@ -768,15 +769,11 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
     };
   }, [activeItem?.id, activeItem?.hostId, anchored, box, collapsed, docHidden, isPortraitCu, isTucked, suspendedByInline]);
 
-  // Subscribe live frames ONLY when expanded, visible, unoccluded, untucked, and document visible
+  // Subscribe live frames + parallel one-shot first frame when expanded, visible, unoccluded, untucked, and document visible
   useEffect(() => {
     if (!canDisplayPip || !activeItem || collapsed || docHidden) return;
-    return subscribePortalFrames(activeItem.hostId, activeItem.id, {
-      fps: streamFps,
-      maxWidth: PIP_STREAM_MAX_WIDTH,
-      quality: PIP_STREAM_QUALITY,
-    });
-  }, [activeItem?.hostId, activeItem?.id, canDisplayPip, collapsed, docHidden, streamFps]);
+    return startPipStreamWithFastFirstFrame({ hostId: activeItem.hostId, portalId: activeItem.id, fps: streamFps, maxWidth: PIP_STREAM_MAX_WIDTH, quality: PIP_STREAM_QUALITY, hasCachedFrame: Boolean(selectPortalFrame(portalStore.get(), activeItem.hostId, activeItem.id)), streamError: activeItem.streamError, subscribeFrames: subscribePortalFrames, captureOnce: capturePortalFrameOnce });
+  }, [activeItem?.hostId, activeItem?.id, activeItem?.streamError, canDisplayPip, collapsed, docHidden, streamFps]);
 
   // Telemetry: browser.pip.scope_mismatch (edge-triggered per suppressed portal, never re-spammed per agent tab click)
   useEffect(() => {

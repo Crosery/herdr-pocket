@@ -37,11 +37,8 @@ import {
   type MobileRtcPutFileOptions,
   type MobileRtcPutFileSource,
 } from "./mobileRtcFileTransfer.ts";
-import {
-  computeMobileNetworkFingerprint, detectMobileNetworkTopology, enforceMobileRoutePreferenceOnActiveLink,
-  evictMobileDirectLinkForBypass, mobileRouteKey, mobileRouteMemory,
-  registerActiveMobileDirectLink, unregisterActiveMobileDirectLink,
-} from "./routeMemory.ts";
+import { shouldDeferMobileWsLongRpcEviction } from "./mobilePortalFastStart.ts";
+import { computeMobileNetworkFingerprint, detectMobileNetworkTopology, enforceMobileRoutePreferenceOnActiveLink, evictMobileDirectLinkForBypass, mobileRouteKey, mobileRouteMemory, registerActiveMobileDirectLink, unregisterActiveMobileDirectLink } from "./routeMemory.ts";
 export { enforceMobileRoutePreferenceOnActiveLink, evictMobileDirectLinkForBypass };
 
 export const DIRECT_AEAD_KEY_BYTES = 32;
@@ -243,7 +240,7 @@ export const MOBILE_WEBRTC_LONG_SERVER_METHODS: ReadonlySet<RpcMethod> = new Set
   "agent.create", "tools.update", "sessions.resume", "cu.act", "cu.install", "cu.setup", "cu.doctor",
   "session.events", "session.children", "sessions.list", "sessions.search", "sessions.read", "sessions.usage",
   "agent.usage", "agent.runtime", "host.metrics", "host.quotas", "host.usage", "agent.models", "agent.commands",
-  "spaces.list", "portal.frame", "files.read", "files.readChunk", "git.status", "git.diff", "git.log",
+  "spaces.list", "browser.status", "browser.act", "browser.run", "browser.net", "portal.frame", "files.read", "files.readChunk", "git.status", "git.diff", "git.log",
 ]);
 
 /** Wall-clock timer overrun threshold indicating OS lockscreen/background timer suspension (matches Desktop direct.ts). */
@@ -939,14 +936,16 @@ export class DirectLink {
         }
         this.pending.delete(id);
         const timerThrottled = wakeExtended;
+        const staleBidirectional = !timerThrottled && firedAt - this.lastBidirectionalRxAt > PING_EVERY_MS + PONG_WAIT_MS;
+        if (shouldDeferMobileWsLongRpcEviction({ kind: this.kind, method, wsOpen: this.open, missedPongs: this.missedPongs, missedPongLimit: MISSED_PONG_LIMIT, staleBidirectional, isLongServerMethod: MOBILE_WEBRTC_LONG_SERVER_METHODS.has(method) })) {
+          reject(new DirectError("timeout", "电脑那边没有及时回应", true, timerThrottled || undefined));
+          this.ping();
+          return;
+        }
         this.consecutiveTimeouts += 1;
         if (this.kind === "webrtc-p2p" && !timerThrottled) {
-          this.slowRpcCount += 1;
-          this.lastSlowRpcAt = firedAt;
-          this.notifyDegradedOnce(`rpc-timeout-${method}`);
+          this.slowRpcCount += 1; this.lastSlowRpcAt = firedAt; this.notifyDegradedOnce(`rpc-timeout-${method}`);
         }
-        const staleBidirectional =
-          !timerThrottled && firedAt - this.lastBidirectionalRxAt > PING_EVERY_MS + PONG_WAIT_MS;
         reject(new DirectError("timeout", "电脑那边没有及时回应", true, timerThrottled || undefined));
         if (this.consecutiveTimeouts >= TIMEOUT_EVICT_LIMIT || staleBidirectional) {
           if (!timerThrottled) this.evictedForStall = true;

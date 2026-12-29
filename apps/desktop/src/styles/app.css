@@ -9867,6 +9867,48 @@ html[data-app-focused="false"] .usage-vial-bubble,
   justify-content: center;
 }
 
+.session-portal-pip-loading {
+  gap: 8px;
+  background: linear-gradient(135deg, var(--surface) 0%, var(--surface-2) 100%);
+}
+
+.session-portal-pip-loading-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.session-portal-pip-spinner {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  border-radius: 999px;
+  border: 2px solid var(--divider);
+  border-top-color: var(--primary);
+  animation: session-portal-pip-spin 0.8s linear infinite;
+}
+
+.session-portal-pip-skeleton-bar {
+  height: 6px;
+  width: 68%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--surface-2) 0%, var(--divider) 50%, var(--surface-2) 100%);
+  background-size: 200% 100%;
+  animation: session-portal-pip-shimmer 1.4s ease-in-out infinite;
+}
+
+@keyframes session-portal-pip-spin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes session-portal-pip-shimmer {
+  0% { background-position: 100% 0; }
+  100% { background-position: -100% 0; }
+}
+
 .session-portal-pip-card.is-perm {
   padding: 12px;
   gap: 8px;

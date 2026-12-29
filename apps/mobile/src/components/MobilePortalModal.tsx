@@ -16,6 +16,11 @@ import {
   type PortalStreamEvent, type RemoteWindowInfo,
 } from "@herdr-pocket/protocol";
 import { encodeBytesToBase64Native } from "../lib/direct";
+import {
+  MOBILE_STAGE_DECODE_WATCHDOG_MS, detectMobilePortalTransportSwitch, formatEgoPhaseText,
+  formatMobileTransportFpsBadge, resolveMobileInitialCaptureConfig, resolveMobilePointerActionTarget,
+  startMobilePortalFastHydration,
+} from "../lib/mobilePortalFastStart";
 import { resolvePortalRotateTransform } from "../lib/portalRotateTransform";
 import { MobilePortalFreezeWatch, MobilePortalInputWatch, type MobileFreezeBannerState } from "../lib/portalFreezeWatch";
 import {
@@ -622,14 +627,25 @@ export const PortalFrameStage = memo(
 
     const handleLoadEnd = useCallback(
       (slotIndex: 0 | 1, generation: number, slotSeq?: number) => {
-        // Defensive recovery: if RN completes a decode cycle without firing onLoad or onError,
-        // settle the in-flight slot so the double buffer can never deadlock.
         if (bufRef.current.loadingSlot === slotIndex && bufRef.current.loadingGen === generation) {
           handleError(slotIndex, generation, slotSeq);
         }
       },
       [handleError],
     );
+
+    useEffect(() => {
+      if (buf.loadingSlot === null) return;
+      const slotIndex = buf.loadingSlot;
+      const gen = buf.loadingGen;
+      const slotSeq = buf.slots[slotIndex].frame?.seq;
+      const timer = setTimeout(() => {
+        if (bufRef.current.loadingSlot === slotIndex && bufRef.current.loadingGen === gen) {
+          handleError(slotIndex, gen, slotSeq);
+        }
+      }, MOBILE_STAGE_DECODE_WATCHDOG_MS);
+      return () => clearTimeout(timer);
+    }, [buf.loadingGen, buf.loadingSlot, buf.slots, handleError]);
 
     const slot0 = buf.slots[0];
     const slot1 = buf.slots[1];
@@ -1138,20 +1154,7 @@ const SafeKeyboardAvoidingView: ComponentType<ViewProps & { behavior?: "padding"
 const IS_IOS_PLATFORM =
   (ReactNative as unknown as { Platform?: { OS?: string } }).Platform?.OS === "ios";
 
-function egoPhaseText(phase?: string): string {
-  switch (phase) {
-    case "handoff":
-      return "等你接管";
-    case "user":
-      return "已移交";
-    case "finished":
-      return "已完成";
-    case "idle":
-      return "空间就绪";
-    default:
-      return "AI 操作中";
-  }
-}
+const egoPhaseText = formatEgoPhaseText;
 
 function computeContainedBox(boxW: number, boxH: number, imgW?: number, imgH?: number): {
   drawX: number;
@@ -1660,6 +1663,9 @@ function MobilePortalModalContent({
   }, [activePreset]);
 
   const frameSizeRef = useRef<{ width?: number; height?: number }>({});
+  const hasFrameRef = useRef(false);
+  const progressRef = useRef<PortalFrameProgress | null>(null);
+  const lastTransportKeyRef = useRef<string | null>(null);
   const statSamplesRef = useRef<Array<{ at: number; bytes: number }>>([]);
   const lastFrameSeqRef = useRef(-1);
   const currentPortalId = active?.id ?? "";
@@ -1710,6 +1716,7 @@ function MobilePortalModalContent({
 
   const handleStageVisualReady = useCallback((dims: { width?: number; height?: number }) => {
     frameSizeRef.current = dims;
+    hasFrameRef.current = true;
     setHasFrame(true);
     freezeWatchRef.current?.recordRenderedFrame();
     setFrameDims((prev) => (prev.width === dims.width && prev.height === dims.height ? prev : dims));
@@ -1777,6 +1784,7 @@ function MobilePortalModalContent({
     setCuActionBusy(null);
     resetViewport();
     setHeartbeat(null);
+    hasFrameRef.current = false;
     setHasFrame(false);
     setFrameDims({});
     lastFrameRef.current = null;
@@ -1834,16 +1842,19 @@ function MobilePortalModalContent({
       flushAck();
     };
 
-    const progress = new PortalFrameProgress();
+    let progress = new PortalFrameProgress();
+    const resetProgress = () => { progress = new PortalFrameProgress(); progressRef.current = progress; };
+    progressRef.current = progress;
     let capturing = false;
-    const capture = () => {
+    const capture = (fastFirstFrame = false) => {
       if (capturing || !alive) return;
       capturing = true;
       const latestCfg = sharpHoldActiveRef.current ? PORTAL_SHARP_HOLD_PRESET : presetRef.current;
+      const capCfg = resolveMobileInitialCaptureConfig({ hasFrame: !fastFirstFrame || hasFrameRef.current, presetMaxWidth: latestCfg.maxWidth, presetQuality: latestCfg.quality });
       void call(
         deviceId,
         "portal.frame",
-        { portalId: active.id, maxWidth: latestCfg.maxWidth, quality: latestCfg.quality, showCursor: !hideRemoteCursorRef.current },
+        { portalId: active.id, maxWidth: capCfg.maxWidth, quality: capCfg.quality, showCursor: !hideRemoteCursorRef.current },
         PORTAL_FRAME_CAPTURE_TIMEOUT_MS,
       )
         .then((res) => {
@@ -1853,12 +1864,12 @@ function MobilePortalModalContent({
               mergeMobilePortalItemPatch(prev, normalizeIncomingPortalItemCursor(res.item!, lastRawCursorByKeyRef.current)),
             );
           }
-          if (
-            res.frame &&
-            res.frame.portalId === active.id &&
-            (res.frame.rawBytes?.byteLength || res.frame.data) &&
-            progress.accept(res.frame.seq)
-          ) {
+            if (
+              res.frame &&
+              res.frame.portalId === active.id &&
+              (res.frame.rawBytes?.byteLength || res.frame.data) &&
+              (progressRef.current ?? progress).accept(res.frame.seq)
+            ) {
             lastFrameRef.current = res.frame;
             stageRef.current?.pushFrame(res.frame);
           }
@@ -1868,7 +1879,6 @@ function MobilePortalModalContent({
           capturing = false;
         });
     };
-    capture();
 
     const buildStreamParams = () => {
       const latestCfg = sharpHoldActiveRef.current ? PORTAL_SHARP_HOLD_PRESET : presetRef.current;
@@ -1885,7 +1895,7 @@ function MobilePortalModalContent({
       portalId: active.id,
       callbacks: {
         onBannerChange: setFreezeBanner,
-        onRebuildSurface: (nextEpoch) => { setSurfaceEpoch(nextEpoch); stageRef.current?.reset(); capture(); },
+        onRebuildSurface: (nextEpoch) => { resetProgress(); setSurfaceEpoch(nextEpoch); stageRef.current?.reset(); capture(false); },
         onViewerLog: emitViewerLog,
       },
     });
@@ -1904,41 +1914,48 @@ function MobilePortalModalContent({
         })
       : null;
 
-    const unsub = subscribe(
-      deviceId,
-      "portal",
-      buildStreamParams,
-      (raw) => {
-        const ev = raw as Partial<PortalStreamEvent> & { kind?: string };
-        if (!alive || !ev) return;
-        const pulse = sanitizePortalPulseMessage(raw);
-        if (pulse && pulse.portalId === active.id) { hasSeenPulseRef.current = true; fw.recordPulse(pulse); iw.recordPulseInputSeq(pulse.inputSeq); return; }
-        if ((raw as { kind?: string } | null)?.kind === "host_resumed") { void call(deviceId, "portal.input", { portalId: active.id, input: { type: "config", keyframe: true } }).catch(() => {}); capture(); return; }
-        if (ev.kind === "portal_event" && ev.item && ev.item.id === active.id) {
-          if (ev.action === "opened" || ev.action === "closed") {
-            lastRawCursorByKeyRef.current.delete(`${ev.item.id}:cu`); lastRawCursorByKeyRef.current.delete(`${ev.item.id}:aib`);
-          }
-          setItemPatch((prev) =>
-            mergeMobilePortalItemPatch(prev, normalizeIncomingPortalItemCursor(ev.item!, lastRawCursorByKeyRef.current)),
-          );
-        } else if (ev.kind === "portal_heartbeat" && ev.portalId === active.id) {
-          fw.recordHeartbeat();
-          setHeartbeat(ev as PortalHeartbeatPayload);
-          if (ev.idle && !capturing && progress.requestRepair(ev.lastSentSeq)) capture();
-        } else if (ev.kind === "portal_frame" && ev.portalId === active.id && (Boolean(ev.rawBytes?.byteLength) || Boolean(ev.data))) {
-          const f = ev as PortalFramePayload;
-          if (!progress.accept(f.seq)) return;
-          fw.recordPacketReceived();
-          lastFrameRef.current = f;
-          stageRef.current?.pushFrame(f);
-        }
+    const stopHydration = startMobilePortalFastHydration({
+      hasFrame: () => hasFrameRef.current,
+      capture,
+      subscribeStream: () => {
+        const sub = subscribe(
+          deviceId,
+          "portal",
+          buildStreamParams,
+          (raw) => {
+            const ev = raw as Partial<PortalStreamEvent> & { kind?: string };
+            if (!alive || !ev) return;
+            const pulse = sanitizePortalPulseMessage(raw);
+            if (pulse && pulse.portalId === active.id) { hasSeenPulseRef.current = true; fw.recordPulse(pulse); iw.recordPulseInputSeq(pulse.inputSeq); return; }
+            if ((raw as { kind?: string } | null)?.kind === "host_resumed") { resetProgress(); void call(deviceId, "portal.input", { portalId: active.id, input: { type: "config", keyframe: true } }).catch(() => {}); capture(false); return; }
+            if (ev.kind === "portal_event" && ev.item && ev.item.id === active.id) {
+              if (ev.action === "opened" || ev.action === "closed") {
+                lastRawCursorByKeyRef.current.delete(`${ev.item.id}:cu`); lastRawCursorByKeyRef.current.delete(`${ev.item.id}:aib`);
+              }
+              setItemPatch((prev) =>
+                mergeMobilePortalItemPatch(prev, normalizeIncomingPortalItemCursor(ev.item!, lastRawCursorByKeyRef.current)),
+              );
+            } else if (ev.kind === "portal_heartbeat" && ev.portalId === active.id) {
+              fw.recordHeartbeat();
+              setHeartbeat(ev as PortalHeartbeatPayload);
+              if (ev.idle && !capturing && (progressRef.current ?? progress).requestRepair(ev.lastSentSeq)) capture(false);
+            } else if (ev.kind === "portal_frame" && ev.portalId === active.id && (Boolean(ev.rawBytes?.byteLength) || Boolean(ev.data))) {
+              const f = ev as PortalFramePayload;
+              if (!(progressRef.current ?? progress).accept(f.seq)) return;
+              fw.recordPacketReceived();
+              lastFrameRef.current = f;
+              stageRef.current?.pushFrame(f);
+            }
+          },
+        );
+        streamSubRef.current = sub;
+        return sub;
       },
-    );
-    streamSubRef.current = unsub;
+    });
     return () => {
       alive = false; clearInterval(freezeTimer); appStateSub?.remove?.();
       freezeWatchRef.current = null; inputWatchRef.current = null; setFreezeBanner(null);
-      ackSinkRef.current = null; streamSubRef.current = null; unsub();
+      progressRef.current = null; ackSinkRef.current = null; streamSubRef.current = null; stopHydration();
     };
   }, [active?.id, active?.kind, deviceId, visible]);
 
@@ -2436,6 +2453,7 @@ function MobilePortalModalContent({
       onStartShouldSetPanResponder: () => true,
       onMoveShouldSetPanResponder: () => true,
       onPanResponderTerminationRequest: () => false,
+      onShouldBlockNativeResponder: () => true,
       onPanResponderGrant: (evt) => {
         setStageTouching(true);
         pendingMoveRef.current = null;
@@ -2463,19 +2481,13 @@ function MobilePortalModalContent({
             longPressTimerRef.current = null;
             const lp = gestureClassifierRef.current.checkLongPress(Date.now());
             if (lp.kind === "drag_start") {
-              const pt = resolveTargetNxNy(lp.x, lp.y);
+              const pt = resolveMobilePointerActionTarget({ controlMode: controlModeRef.current, cursor: cursorRef.current, touchTarget: resolveTargetNxNy(lp.x, lp.y) });
               if (!pt.inside) return;
               cursorRef.current = { nx: pt.nx, ny: pt.ny };
               setCursorNxNy({ nx: pt.nx, ny: pt.ny });
               setLongPressDragging(true);
               void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-              void sendInputRef.current({
-                type: "pointer",
-                action: "down",
-                nx: pt.nx,
-                ny: pt.ny,
-                button: "left",
-              });
+              void sendInputRef.current({ type: "pointer", action: "down", nx: pt.nx, ny: pt.ny, button: "left" });
             }
           }, PORTAL_LONG_PRESS_DRAG_MS);
         }
@@ -2519,19 +2531,13 @@ function MobilePortalModalContent({
           case "drag_start": {
             clearLongPressTimer();
             if (controlModeRef.current === "view") break;
-            const pt = resolveTargetNxNy(decision.x, decision.y);
+            const pt = resolveMobilePointerActionTarget({ controlMode: controlModeRef.current, cursor: cursorRef.current, touchTarget: resolveTargetNxNy(decision.x, decision.y) });
             if (!pt.inside) break;
             cursorRef.current = { nx: pt.nx, ny: pt.ny };
             setCursorNxNy({ nx: pt.nx, ny: pt.ny });
             setLongPressDragging(true);
             void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
-            void sendInputRef.current({
-              type: "pointer",
-              action: "down",
-              nx: pt.nx,
-              ny: pt.ny,
-              button: "left",
-            });
+            void sendInputRef.current({ type: "pointer", action: "down", nx: pt.nx, ny: pt.ny, button: "left" });
             break;
           }
           case "drag_move": {
@@ -2612,19 +2618,12 @@ function MobilePortalModalContent({
         }
         if (decision.kind === "right_click") {
           if (controlModeRef.current !== "view") {
-            const pt = resolveTargetNxNy(decision.x, decision.y);
+            const pt = resolveMobilePointerActionTarget({ controlMode: controlModeRef.current, cursor: cursorRef.current, touchTarget: resolveTargetNxNy(decision.x, decision.y) });
             if (!pt.inside) return;
             cursorRef.current = { nx: pt.nx, ny: pt.ny };
             setCursorNxNy({ nx: pt.nx, ny: pt.ny });
             const mods = latchedModsRef.current;
-            void sendInputRef.current({
-              type: "pointer",
-              action: "click",
-              nx: pt.nx,
-              ny: pt.ny,
-              button: "right",
-              ...(mods.length ? { modifiers: mods } : {}),
-            });
+            void sendInputRef.current({ type: "pointer", action: "click", nx: pt.nx, ny: pt.ny, button: "right", ...(mods.length ? { modifiers: mods } : {}) });
             if (mods.length) setLatchedMods([]);
           }
           return;
@@ -2632,27 +2631,16 @@ function MobilePortalModalContent({
         if (decision.kind === "left_click") {
           if (controlModeRef.current !== "view") {
             pendingMoveRef.current = null;
-            const pt = resolveTargetNxNy(decision.x, decision.y);
+            const pt = resolveMobilePointerActionTarget({ controlMode: controlModeRef.current, cursor: cursorRef.current, touchTarget: resolveTargetNxNy(decision.x, decision.y) });
             if (!pt.inside) return;
             const nowMs = Date.now();
             const prevTap = lastTapRef.current;
-            const isDoubleTap = Boolean(
-              prevTap &&
-                nowMs - prevTap.at <= 280 &&
-                Math.hypot(decision.x - prevTap.x, decision.y - prevTap.y) <= 18,
-            );
+            const isDoubleTap = Boolean(prevTap && nowMs - prevTap.at <= 280 && Math.hypot(decision.x - prevTap.x, decision.y - prevTap.y) <= 18);
             lastTapRef.current = isDoubleTap ? null : { at: nowMs, x: decision.x, y: decision.y };
             cursorRef.current = { nx: pt.nx, ny: pt.ny };
             setCursorNxNy({ nx: pt.nx, ny: pt.ny });
             const mods = latchedModsRef.current;
-            void sendInputRef.current({
-              type: "pointer",
-              action: isDoubleTap ? "dblclick" : "click",
-              nx: pt.nx,
-              ny: pt.ny,
-              button: "left",
-              ...(mods.length ? { modifiers: mods } : {}),
-            });
+            void sendInputRef.current({ type: "pointer", action: isDoubleTap ? "dblclick" : "click", nx: pt.nx, ny: pt.ny, button: "left", ...(mods.length ? { modifiers: mods } : {}) });
             if (mods.length) setLatchedMods([]);
           }
           return;
@@ -2693,7 +2681,21 @@ function MobilePortalModalContent({
   const primaryCopyMod = isRemoteMac ? ["meta"] : ["ctrl"];
   const transport = getDirectTransportInfo(deviceId);
   const effectiveRtt = transport.rttMs ?? (typeof relayRttMs === "number" ? relayRttMs : null);
-  const transportPillText = formatMobileTransportPill(transport, effectiveRtt);
+  const transportPillText = formatMobileTransportFpsBadge(formatMobileTransportPill(transport, effectiveRtt), metrics.fps, hasFrame);
+  const transportSwitchKey = `${transport.kind}:${transport.isDirect ? "1" : "0"}`;
+  useEffect(() => {
+    if (!visible || !active || !deviceId) { lastTransportKeyRef.current = null; return; }
+    const switched = detectMobilePortalTransportSwitch(lastTransportKeyRef.current, transportSwitchKey);
+    lastTransportKeyRef.current = transportSwitchKey;
+    if (!switched) return;
+    progressRef.current = new PortalFrameProgress();
+    void sendInputRef.current({ type: "config", keyframe: true });
+    void fetchFrameOnce();
+  }, [active, deviceId, fetchFrameOnce, transportSwitchKey, visible]);
+  const handleForceRefreshFrame = useCallback(() => {
+    setFreezeBanner(null); progressRef.current = new PortalFrameProgress(); setSurfaceEpoch((e) => e + 1);
+    stageRef.current?.reset(); void sendInputRef.current({ type: "config", keyframe: true }); void fetchFrameOnce();
+  }, [fetchFrameOnce]);
 
   const activeCu = active?.computerUse ?? null;
   const activeCuTone = activeCu ? cuOwnershipTone(activeCu.ownership, p) : null;
@@ -2969,13 +2971,8 @@ function MobilePortalModalContent({
       onToggleControlMode={toggleControlMode}
       zoomScale={zoom}
       onResetZoom={resetViewport}
-      onManualRebuild={() => {
-        setFreezeBanner(null);
-        setSurfaceEpoch((e) => e + 1);
-        stageRef.current?.reset();
-        void sendInput({ type: "config", keyframe: true });
-        void fetchFrameOnce();
-      }}
+      onManualRebuild={handleForceRefreshFrame}
+      onForceRefreshFrame={handleForceRefreshFrame}
       isAndroidTarget={isAndroidCu}
       cuSummary={activeCu ? `${cuPlatformModeLabel(activeCu)} · ${cuOwnershipLabel(activeCu.ownership)}` : null}
       cuOwnership={activeCu?.ownership ?? null}
@@ -3984,11 +3981,11 @@ function MobilePortalModalContent({
                     variant="ghost"
                     icon="refresh"
                     onPress={() => {
-                      void fetchFrameOnce();
+                      handleForceRefreshFrame();
                       setMoreSheetOpen(false);
                     }}
                   >
-                    刷新画面
+                    强制刷新画面
                   </PocketButton>
                 </View>
               </View>

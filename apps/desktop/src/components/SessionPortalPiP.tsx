@@ -16,8 +16,16 @@ import {
   Rows3,
   X,
 } from "lucide-react";
-import type { Agent, EgoSpacePhase, PortalFramePayload, PortalItem } from "@herdr-pocket/protocol";
+import type { Agent, PortalFramePayload, PortalItem } from "@herdr-pocket/protocol";
 import { detectPlatform, isTauri } from "../lib/bridge";
+import {
+  compactTransportLabel,
+  decodePreview,
+  egoPhaseMeta,
+  putBitmapCache,
+  resolveSessionPipPlaceholderMode,
+  startPipStreamWithFastFirstFrame,
+} from "../lib/pipFastStart";
 import { subscribeSecondTick } from "../lib/energyClock";
 import { decodeBase64Fast } from "../lib/filePreview";
 import {
@@ -89,7 +97,6 @@ const PIP_DEFAULT_W = 328;
 const PIP_DEFAULT_H = 224;
 /** Right-edge tolerance (px) to decide whether a split pane shares `.v3-main`'s right edge with AiBrowserFloatingPiP. */
 const AIB_RIGHT_EDGE_OVERLAP_TOLERANCE_PX = 48;
-const PIP_BITMAP_CACHE_MAX = 8;
 const PIP_FAN_STEP_Y = 34;
 const PIP_FAN_STEP_X = 8;
 const PIP_IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|svg|bmp|ico|avif)$/i;
@@ -125,27 +132,6 @@ function clampPipPos(x: number, y: number, w: number, h: number, parentW?: numbe
   };
 }
 
-function egoPhaseMeta(phase: EgoSpacePhase): { label: string; shortLabel: string; cls: string } {
-  switch (phase) {
-    case "handoff":
-      return { label: "等你接管", shortLabel: "等你", cls: "is-handoff" };
-    case "user":
-      return { label: "已移交", shortLabel: "接管", cls: "is-user" };
-    case "finished":
-      return { label: "已完成", shortLabel: "完成", cls: "is-idle" };
-    case "idle":
-      return { label: "空间就绪", shortLabel: "就绪", cls: "is-idle" };
-    default:
-      return { label: "AI 操作中", shortLabel: "AI", cls: "is-running" };
-  }
-}
-
-function compactTransportLabel(kind: string): string {
-  if (kind === "local" || kind === "mapped-tcp-p2p" || kind === "native-udp-p2p") return "直连";
-  if (kind === "lan-p2p" || kind === "vpn-p2p" || kind === "webrtc-p2p") return "P2P";
-  return "中继";
-}
-
 function portalIcon(item: Pick<PortalItem, "kind" | "egoSpace">) {
   if (item.egoSpace) return <Compass size={13} />;
   switch (item.kind) {
@@ -157,45 +143,6 @@ function portalIcon(item: Pick<PortalItem, "kind" | "egoSpace">) {
       return <FolderSearch size={13} />;
     default:
       return <FileCode2 size={13} />;
-  }
-}
-
-async function decodePreview(frame: PortalFramePayload): Promise<ImageBitmap | HTMLImageElement> {
-  const bytes = frame.rawBytes?.byteLength ? frame.rawBytes : decodeBase64Fast(frame.data);
-  const blob = new Blob([bytes as Uint8Array<ArrayBuffer>], { type: frame.mime });
-  if (typeof createImageBitmap === "function") {
-    try { return await createImageBitmap(blob); } catch { /* WebKit may require the image decoder. */ }
-  }
-  const image = new Image();
-  const url = URL.createObjectURL(blob);
-  try {
-    image.src = url;
-    await image.decode();
-    return image;
-  } finally {
-    URL.revokeObjectURL(url);
-  }
-}
-
-function putBitmapCache(
-  cache: Map<string, ImageBitmap | HTMLImageElement>,
-  portalId: string,
-  src: ImageBitmap | HTMLImageElement,
-): void {
-  const prev = cache.get(portalId);
-  if (prev && prev !== src && "close" in prev && typeof prev.close === "function") {
-    prev.close();
-  }
-  cache.delete(portalId);
-  cache.set(portalId, src);
-  while (cache.size > PIP_BITMAP_CACHE_MAX) {
-    const oldestKey = cache.keys().next().value;
-    if (!oldestKey) break;
-    const evicted = cache.get(oldestKey);
-    cache.delete(oldestKey);
-    if (evicted && "close" in evicted && typeof evicted.close === "function") {
-      evicted.close();
-    }
   }
 }
 
@@ -281,14 +228,20 @@ function PortalMiniCard({
   const itemCompositeKey = makePortalKey(item.hostId, item.id);
   useEffect(() => {
     if (!visible || collapsed || !canPreview) return;
-    if (fps <= 0) {
-      if (!bitmapCacheRef.current.has(itemCompositeKey) && !selectPortalFrame(portalStore.get(), item.hostId, item.id)) {
-        void capturePortalFrameOnce(item.hostId, item.id, { maxWidth, quality }).catch(() => {});
-      }
-      return;
-    }
-    return subscribePortalFrames(item.hostId, item.id, { fps, maxWidth, quality, allowVideoCodecs: false });
-  }, [bitmapCacheRef, collapsed, fps, canPreview, item.hostId, item.id, item.windowId, itemCompositeKey, maxWidth, quality, visible]);
+    return startPipStreamWithFastFirstFrame({
+      hostId: item.hostId,
+      portalId: item.id,
+      fps,
+      maxWidth,
+      quality,
+      allowVideoCodecs: false,
+      hasCachedFrame: Boolean(selectPortalFrame(portalStore.get(), item.hostId, item.id)),
+      hasBitmapCache: bitmapCacheRef.current.has(itemCompositeKey),
+      streamError: item.streamError,
+      subscribeFrames: subscribePortalFrames,
+      captureOnce: capturePortalFrameOnce,
+    });
+  }, [bitmapCacheRef, collapsed, fps, canPreview, item.hostId, item.id, item.streamError, item.windowId, itemCompositeKey, maxWidth, quality, visible]);
 
   useEffect(() => {
     if (!visible || collapsed) return;
@@ -952,6 +905,20 @@ function PortalMiniCard({
                 tabIndex={-1}
                 {...(activeHtml.url ? { src: activeHtml.url } : { srcDoc: activeHtml.srcDoc })}
               />
+            </div>
+          ) : resolveSessionPipPlaceholderMode({ item, canPreview, hasStreamFrame }) === "loading_live_preview" ? (
+            <div className="session-portal-pip-card session-portal-pip-loading" role="status" aria-live="polite">
+              <div className="session-portal-pip-loading-head">
+                <span className="session-portal-pip-spinner" aria-hidden="true" />
+                <span>正在加载实时画面…</span>
+              </div>
+              <div className="session-portal-pip-skeleton-bar" aria-hidden="true" />
+              <div
+                className="session-portal-pip-sub mono truncate"
+                title={egoSummaryText || item.subtitle || item.url || item.title}
+              >
+                {egoSpace ? egoSpace.activeTabTitle || item.url || egoSpace.spaceName : item.subtitle || item.url || item.title}
+              </div>
             </div>
           ) : (
             <div className={`session-portal-pip-card${needsMacScreenPerm ? " is-perm" : ""}`}>
