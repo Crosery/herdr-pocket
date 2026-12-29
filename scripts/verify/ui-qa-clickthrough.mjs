@@ -12,7 +12,8 @@ import { isDirectRun, normalizeCliArgs, REPO_ROOT } from "./lib.mjs";
 export const viewports = [[1440, 900], [1280, 800], [1024, 768]];
 export const themes = ["light", "dark"];
 const CENTER_LIMIT_PX = 4; // Acceptance prompt, layout symmetry.
-const STEP_TIMEOUT_MS = 12_000; // Bound browser startup, CDP responses and DOM readiness independently.
+const STEP_TIMEOUT_MS = 12_000; // Bound CDP responses and DOM readiness independently.
+const BROWSER_LAUNCH_TIMEOUT_MS = 30_000; // Cold CI Linux runners may need >12s for first Chromium binary launch.
 const POLL_MS = 40; // Probe readiness without delaying transitions that already completed.
 const LOOPBACK = "127.0.0.1";
 const MIME = {
@@ -87,8 +88,8 @@ async function serve(dist) {
   return server;
 }
 
-async function until(label, probe) {
-  const end = performance.now() + STEP_TIMEOUT_MS;
+async function until(label, probe, timeoutMs = STEP_TIMEOUT_MS) {
+  const end = performance.now() + timeoutMs;
   do {
     const ready = await probe();
     if (ready) return ready;
@@ -109,7 +110,7 @@ async function connect(browser, dir, onEvent) {
     if (!port) return;
     const pages = await fetch(`http://${LOOPBACK}:${port}/json/list`, { signal: AbortSignal.timeout(STEP_TIMEOUT_MS) }).then(r => r.json());
     return pages.find(p => p.type === "page" && p.url === "about:blank")?.webSocketDebuggerUrl;
-  });
+  }, BROWSER_LAUNCH_TIMEOUT_MS);
   const ws = new WebSocket(socketUrl);
   const pending = new Map();
   let sequence = 0;
@@ -925,7 +926,8 @@ export async function withQaBrowser(chrome, run, onEvent = () => {}) {
   process.once("SIGINT", stop);
   process.once("SIGTERM", stop);
   try {
-    browser = spawn(executable, ["--headless=new", "--mute-audio", `--user-data-dir=${profileDir}`, `--remote-debugging-address=${LOOPBACK}`,
+    const linuxCiSandboxFlags = process.platform === "linux" && process.env.CI ? ["--no-sandbox", "--disable-gpu"] : [];
+    browser = spawn(executable, ["--headless=new", ...linuxCiSandboxFlags, "--mute-audio", `--user-data-dir=${profileDir}`, `--remote-debugging-address=${LOOPBACK}`,
       "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
       "--disable-component-update", "--disable-sync", "--disable-extensions", "--disable-dev-shm-usage", "about:blank"], { stdio: "ignore" });
     client = await connect(browser, profileDir, onEvent);
