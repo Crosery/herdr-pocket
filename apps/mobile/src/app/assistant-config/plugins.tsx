@@ -40,6 +40,7 @@ import { MobileSettingsQuickConnectSection } from "../../components/MobileSettin
 import { Row, RowDivider, Toggle, type RowIcon } from "../../components/rows";
 import { ConfigSnackbar, Field, Input, Pill } from "../../components/configParts";
 import { PocketButton, PocketChip, PocketChips, PocketSegmented, PocketSheet, RowAction } from "../../components/pocket";
+import { MobileFeishuBotCard } from "../../components/MobileFeishuBotCard";
 import {
   MOBILE_SOCIAL_PLATFORMS,
   brandForMobileConnector,
@@ -2239,14 +2240,11 @@ export default function PluginsScreen() {
               </Card>
             ) : null}
 
-            <PocketSegmented
-              compact
-              segments={[
-                { value: "qr", label: "扫码接入" },
-                { value: "manual", label: "手动填凭证" },
-              ]}
-              value={socialMode}
-              onChange={(v) => {
+            {activeSocial.id === "feishu" ? (
+              <MobileFeishuBotCard targetKind="main" assistantName={assistantCfg?.name || "小羊"} palette={p} onBindingChange={() => { void loadConfig(); }} />
+            ) : null}
+
+            <PocketSegmented compact segments={[{ value: "qr", label: "扫码接入" }, { value: "manual", label: "手动填凭证" }]} value={socialMode} onChange={(v) => {
                 const next = v as "qr" | "manual";
                 setSocialMode(next);
                 if (next === "qr") {

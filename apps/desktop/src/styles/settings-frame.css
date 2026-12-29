@@ -1101,8 +1101,8 @@ html[data-app-focused="false"] .settings-frame .sf-page.sf-page-enter,
 }
 
 .settings-frame .sf-nav-item {
-  height: 31px;
-  min-height: 31px;
+  height: 34px;
+  min-height: 34px;
   padding: 0 10px;
   border-radius: 8px;
   font-size: calc(13px * var(--ts, 1));

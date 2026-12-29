@@ -148,6 +148,9 @@
     transform: none;
     max-width: min(380px, calc(100vw - var(--v3-sidebar-effective, 248px) - 36px));
   }
+  html[data-asst-drawer="open"] .pk-quota-alert-dock.is-assistant {
+    right: 500px;
+  }
 }
 
 /* Mobile / H5 quota alert dock: never cover the 72px centered hero avatar or Settings top card; float cleanly above composer. */

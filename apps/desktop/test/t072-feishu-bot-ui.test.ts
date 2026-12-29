@@ -55,6 +55,7 @@ registerHooks({
 
 const { ToastProvider } = await import("../src/components/PocketUI.tsx");
 const { FeishuBotBindingCard } = await import("../src/components/FeishuBotBindingCard.tsx");
+const { FeishuSocialAccountsEnhance } = await import("../src/components/FeishuSocialAccountsEnhance.tsx");
 const { CollabProfileFields, collabProfileDraft } = await import("../src/components/CollabBotConfigPanel.tsx");
 const { AssistantSettings } = await import("../src/views/settings/AssistantSettings.tsx");
 const { BOT_AVATAR_IDS } = await import("../src/lib/botAvatars.ts");
@@ -306,19 +307,23 @@ describe("T-072 Desktop component render & UI/CSS guardrails", () => {
     const settingsHtml = renderToStaticMarkup(
       h(ToastProvider, null, h(AssistantSettings, { subTab: "voice", onSubTab: () => {} })),
     );
-    assert.match(settingsHtml, /data-testid="feishu-bot-binding-card"/);
-    assert.match(settingsHtml, /data-target-kind="main"/);
+    assert.equal(settingsHtml.includes('data-testid="feishu-bot-binding-card"'), false, "AssistantSettings(voice) must stay clean without duplicate Feishu card");
+
+    const socialFeishuHtml = renderToStaticMarkup(h(ToastProvider, null, h(FeishuSocialAccountsEnhance, null)));
+    assert.match(socialFeishuHtml, /data-testid="social-feishu-scenario-enhance"/);
+    assert.match(socialFeishuHtml, /data-testid="feishu-bot-binding-card"/);
+    assert.match(socialFeishuHtml, /data-target-kind="main"/);
 
     const visibleNativeSelects = (html: string) =>
       [...html.matchAll(/<select\b[^>]*>/gi)].filter((m) => !/aria-hidden=["']true["']/i.test(m[0]));
 
-    for (const [label, html] of [["CollabProfileFields", collabHtml], ["AssistantSettings(voice)", settingsHtml]] as const) {
+    for (const [label, html] of [["CollabProfileFields", collabHtml], ["FeishuSocialAccountsEnhance", socialFeishuHtml], ["AssistantSettings(voice)", settingsHtml]] as const) {
       assert.equal(EMOJI_RE.test(html), false, `${label} rendered HTML must contain zero Emoji`);
       assert.deepEqual(visibleNativeSelects(html), [], `${label} must render zero visible native <select>`);
       assert.equal(/<input\b[^>]*type\s*=\s*["']checkbox["']/i.test(html), false, `${label} must render zero native checkbox`);
       assert.equal(html.includes("/v1/assistant/"), false, `${label} must never leak raw internal API paths`);
     }
-    assert.match(settingsHtml, /role="combobox"[^>]*aria-label="选择飞书区域"/);
+    assert.match(socialFeishuHtml, /role="combobox"[^>]*aria-label="选择飞书区域"/);
 
     const cssSrc = readSrc("styles/feishu-bot-binding.css");
     assert.equal(EMOJI_RE.test(cssSrc), false, "feishu-bot-binding.css must contain zero Emoji");

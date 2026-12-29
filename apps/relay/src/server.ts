@@ -500,15 +500,15 @@ export class Relay {
         const nextConnectors = matchIdx >= 0 ? existing.map((c, idx) => (idx === matchIdx ? saved : c)) : [...existing, saved];
         this.connectorSetupFlow.beginExternalConnect(savedId);
         try {
-          if (payload.kind === "feishu" && payload.target && this.feishuScenario) {
-            this.feishuScenario.completeProvisionedBinding(savedId, payload);
+          if (payload.kind === "feishu" && this.feishuScenario) {
+            this.feishuScenario.completeProvisionedBinding(savedId, payload.target ? payload : { ...payload, target: { targetKind: "main", scenario: "owner_dm" } });
           }
           const said = this.applyConnectorWithSecretRollback(savedId, payload.credentials, nextConnectors, actor);
           this.reconfigure("config", actor, `social provision: ${said}`, {
             welcomeFeishuConnectorIds: payload.kind === "feishu" && payload.credentials && !payload.target ? new Set([savedId]) : undefined,
           });
         } catch (err) {
-          if (payload.kind === "feishu" && payload.target && this.feishuScenario) {
+          if (payload.kind === "feishu" && this.feishuScenario) {
             const b = this.feishuScenario.store.getBindingByConnector(savedId);
             if (b) this.feishuScenario.store.revokeBinding(b.bindingId);
           }

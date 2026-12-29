@@ -5,6 +5,7 @@ import {
   RefreshCw, ShieldCheck, Sparkles, Trash2, X,
 } from "lucide-react";
 import { SocialBrandIcon, type SocialBrandId } from "./SocialBrandIcons";
+import { FeishuSocialAccountsEnhance } from "./FeishuSocialAccountsEnhance";
 import { SettingsNonImConnectorDetail, SettingsQuickServiceStrip } from "./SettingsQuickConnectPanel";
 import {
   ACP_INLINE_INITIAL_VISIBLE_MODELS, ACP_INLINE_SEARCH_THRESHOLD, ACP_PICKER_PAGE_INCREMENT,
@@ -1650,45 +1651,19 @@ export function AssistantSocialAccountsSpace() {
                     </div>
                   </div>
                   {isBridge && c.pairingCode && !c.ownerPaired ? (
-                    brand === "feishu" ? (
-                      <div
-                        className="v3-social-guide-box"
-                        data-testid="social-feishu-pairing-box"
-                        style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
-                      >
-                        <div className="stack" style={{ gap: 2 }}>
-                          <strong>主人认主配对码：<span className="mono">{c.pairingCode}</span></strong>
-                          <span className="faint">打开{activeSpec.name}给机器人私聊发送这个配对码，收到回复即完成绑定。</span>
-                        </div>
-                        <PocketButton
-                          size="sm"
-                          variant="soft"
-                          onClick={() => handleCopyText(c.pairingCode!, "已复制配对码")}
-                        >
-                          <Copy size={12} />
-                          <span>复制</span>
-                        </PocketButton>
+                    <div
+                      className="v3-social-guide-box"
+                      data-testid={brand === "feishu" ? "social-feishu-pairing-box" : "social-pairing-box"}
+                      style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
+                    >
+                      <div className="stack" style={{ gap: 2 }}>
+                        <strong>主人认主配对码：<span className="mono">{c.pairingCode}</span></strong>
+                        <span className="faint">打开{activeSpec.name}给机器人私聊发送这个配对码，收到回复即完成绑定。</span>
                       </div>
-                    ) : (
-                      <div
-                        className="v3-social-guide-box"
-                        data-testid="social-pairing-box"
-                        style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}
-                      >
-                        <div className="stack" style={{ gap: 2 }}>
-                          <strong>主人认主配对码：<span className="mono">{c.pairingCode}</span></strong>
-                          <span className="faint">打开{activeSpec.name}给机器人私聊发送这个配对码，收到回复即完成绑定。</span>
-                        </div>
-                        <PocketButton
-                          size="sm"
-                          variant="soft"
-                          onClick={() => handleCopyText(c.pairingCode!, "已复制配对码")}
-                        >
-                          <Copy size={12} />
-                          <span>复制</span>
-                        </PocketButton>
-                      </div>
-                    )
+                      <PocketButton size="sm" variant="soft" onClick={() => handleCopyText(c.pairingCode!, "已复制配对码")}>
+                        <Copy size={12} /><span>复制</span>
+                      </PocketButton>
+                    </div>
                   ) : null}
                 </div>
               );
@@ -1976,6 +1951,7 @@ export function AssistantSocialAccountsSpace() {
         ) : (
           <SettingsNonImConnectorDetail key={activeSpec.kind} kind={activeSpec.kind} name={activeSpec.name} />
         )}
+        {activeSpec.id === "feishu" ? <FeishuSocialAccountsEnhance /> : null}
       </div>
       </div>
     );

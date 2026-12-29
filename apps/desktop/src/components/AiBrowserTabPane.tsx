@@ -1028,46 +1028,29 @@ export function AiBrowserTabPane({
     (vp: { width: number; height: number; dpr: number }, opts?: { force?: boolean }) => {
       const clamped = aiBrowserViewport(vp, isLocalHost, isDirectLink);
       if (!hasLiveSessionRef.current) return;
-      if (
-        !opts?.force &&
-        !shouldCommitResizedMeasurement(lastPushedViewportRef.current, clamped, RESIZE_HYSTERESIS_PX)
-      ) {
-        return;
-      }
+      if (!opts?.force && !shouldCommitResizedMeasurement(lastPushedViewportRef.current, clamped, RESIZE_HYSTERESIS_PX)) return;
       lastPushedViewportRef.current = clamped;
       frameGuardRef.current.setExpectedTarget({ width: clamped.width, height: clamped.height });
-      void rpcCall(
-        hostId,
-        "portal.input",
-        {
-          portalId: resolvedPortalId,
-          input: { type: "viewport", width: clamped.width, height: clamped.height, dpr: clamped.dpr },
-        },
-        4_000,
-      ).catch(() => {
-        // Ignore transient viewport sync errors without imposing a global blackout.
-      });
+      void rpcCall(hostId, "portal.input", { portalId: resolvedPortalId, input: { type: "viewport", width: clamped.width, height: clamped.height, dpr: clamped.dpr } }, 4_000).catch(() => {});
     },
     [hostId, isDirectLink, isLocalHost, resolvedPortalId],
   );
 
-  const syncViewportToHost = useCallback(
-    (vp: { width: number; height: number; dpr: number }) => {
-      // Retain the measurement, not a relay-capped value, while loopback is still connecting.
-      lastViewportRef.current = vp;
-      if (!activeRef.current || activeViewportPresetRef.current) return;
-      pushViewportToHost(vp);
-    },
-    [pushViewportToHost],
-  );
+  const syncViewportToHost = useCallback((vp: { width: number; height: number; dpr: number }) => {
+    lastViewportRef.current = vp;
+    if (!activeRef.current || activeViewportPresetRef.current) return;
+    pushViewportToHost(vp);
+  }, [pushViewportToHost]);
 
   // Sync stage viewport when a space becomes live, active page switches, or ownership transitions.
   useEffect(() => {
     const activePreset = resolveViewportPreset(viewportPresetId);
     if (!active || !hasLiveSession || !lastViewportRef.current || activePreset) return;
-    // Even equal dimensions must be sent to a newly selected page.
-    pushViewportToHost(lastViewportRef.current, { force: true });
-  }, [active, livePageLabel, hasLiveSession, pushViewportToHost, portalItem?.aiBrowserOwnership, portalItem?.id, space?.ownership, viewportPresetId]);
+    const clamped = aiBrowserViewport(lastViewportRef.current, isLocalHost, isDirectLink);
+    lastPushedViewportRef.current = clamped;
+    frameGuardRef.current.setExpectedTarget({ width: clamped.width, height: clamped.height });
+    void rpcCall(hostId, "portal.input", { portalId: resolvedPortalId, input: { type: "viewport", width: clamped.width, height: clamped.height, dpr: clamped.dpr } }, 4_000).catch(() => {});
+  }, [active, livePageLabel, hasLiveSession, hostId, isDirectLink, isLocalHost, portalItem?.aiBrowserOwnership, portalItem?.id, resolvedPortalId, space?.ownership, viewportPresetId]);
 
   // Guard incoming direct portal frames against 1-frame aspect/scale echoes (zero per-frame React re-renders).
   useEffect(() => {

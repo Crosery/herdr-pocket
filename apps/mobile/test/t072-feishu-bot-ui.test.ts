@@ -170,7 +170,7 @@ describe("T-072 Mobile <MobileFeishuBotCard /> Light + Dark render & interactive
       surfaceBgByMode[String(dark)] = flattenStyle(cardNode.props.style).backgroundColor;
 
       const text = collectText(tree);
-      assert.match(text, /专属飞书机器人/);
+      assert.match(text, /飞书接入与群聊协作/);
       assert.match(text, /未绑定/);
       assert.match(text, /为该助理申请飞书 Bot/);
       assert.equal(EMOJI_RE.test(text), false, `dark=${dark}: must contain zero emoji`);

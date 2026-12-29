@@ -74,6 +74,13 @@ export interface FeishuScenarioCoordinatorDeps {
   socialProvisioner: SocialProvisioner;
   getConnectorSecret: (connectorId: string) => FeishuConnectorSecret | null;
   saveConnectorSecret: (connectorId: string, secret: FeishuConnectorSecret, actor: string) => void;
+  listConfiguredFeishuConnectors?: () => Array<{
+    id: string;
+    label?: string;
+    botName?: string;
+    region?: FeishuChannelRegion;
+    enabled: boolean;
+  }>;
   getMainAssistantInfo: () => { name: string; avatarId?: string };
   updateMainAssistantName: (name: string, actor: string) => void;
   getProjectBot: (botId: string) => FeishuProjectBotSummary | null;
@@ -319,7 +326,44 @@ export class FeishuScenarioCoordinator {
     };
   }
 
+  /** Automatically backfills pre-existing `feishu` social connectors into active `main` bindings (zero re-scan). */
+  syncLegacyFeishuConnectors(): number {
+    const configured = this.deps.listConfiguredFeishuConnectors?.() ?? [];
+    let created = 0;
+    for (const c of configured) {
+      if (!c.enabled) continue;
+      if (this.store.getBindingByConnector(c.id)) continue;
+      const secret = this.deps.getConnectorSecret(c.id);
+      if (!secret?.appId) continue;
+      const region: FeishuChannelRegion = secret.region === "lark" || c.region === "lark" ? "lark" : "feishu";
+      if (this.store.getActiveBindingByApp(region, secret.appId)) continue;
+      try {
+        this.store.createBinding({
+          authDomain: buildFeishuAuthDomain(region),
+          targetKind: "main",
+          botGenerationUid: "main",
+          connectorId: c.id,
+          region,
+          appId: secret.appId,
+          ...(secret.botOpenId ? { botOpenId: secret.botOpenId } : {}),
+          ...(secret.botName || c.botName || c.label ? { feishuName: secret.botName || c.botName || c.label } : {}),
+          groupMsgCapability: "unknown",
+          defaultScenario: "owner_dm",
+          pureLlmReplyEnabled: false,
+          botToBotThreadEnabled: false,
+          maxBotChainDepth: FEISHU_GROUP_MAX_BOT_CHAIN_DEPTH,
+          status: "active",
+        });
+        created += 1;
+      } catch {
+        // Ignore uniqueness conflict when another assistant already owns this appId.
+      }
+    }
+    return created;
+  }
+
   listBindingsAndPolicies(): { bindings: FeishuBotIdentityView[]; roomPolicies: FeishuRoomPolicyView[] } {
+    this.syncLegacyFeishuConnectors();
     return {
       bindings: this.store.listBindings().map((b) => this.buildBindingView(b)),
       roomPolicies: this.store.listRoomPolicies().map((p) => this.toRoomPolicyView(p)),

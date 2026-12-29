@@ -16,9 +16,9 @@ import {
   type FeishuBotProvisionAttemptView, type FeishuBotRegion, type FeishuTargetKind,
   type MobileFeishuBindingClientOptions,
 } from "../lib/feishuBotBindings";
-import { usePalette } from "../theme/theme";
-import { fonts, radius, space, type Palette } from "../theme/tokens";
-import { PocketActionSheet, PocketButton, PocketDialog, type SheetAction } from "./pocket";
+import { fonts, makePalette, radius, space, type Palette } from "../theme/tokens";
+import * as Pocket from "./pocket";
+import type { SheetAction } from "./pocket";
 
 export type MobileFeishuQrComponent = ComponentType<{ value?: string; size?: number; color?: string; backgroundColor?: string }>;
 export interface MobileFeishuBotCardProps {
@@ -58,8 +58,8 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
   apiOptions, pollIntervalMs = MOBILE_QR_POLL_INTERVAL_MS, QrComponent,
   onOpenExternalUrl, onCopyText, onAssistantNameSynced, onBindingChange,
 }: MobileFeishuBotCardProps) {
-  const ctxPalette = usePalette();
-  const p = paletteOverride ?? ctxPalette;
+  const { PocketButton, PocketDialog, PocketActionSheet } = Pocket;
+  const p = paletteOverride ?? makePalette(false);
   const demo = isMobileDemoMode(apiOptions);
   const [binding, setBinding] = useState<FeishuBotIdentityView | null>(initialBinding ?? null);
   const [loading, setLoading] = useState(initialBinding === undefined);
@@ -76,19 +76,24 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
   const mountedRef = useRef(true);
   const attemptIdRef = useRef<string | null>(null);
   const pollingRef = useRef(false);
+  const onBindingChangeRef = useRef(onBindingChange);
+  onBindingChangeRef.current = onBindingChange;
+  const onAssistantNameSyncedRef = useRef(onAssistantNameSynced);
+  onAssistantNameSyncedRef.current = onAssistantNameSynced;
 
-  const loadBinding = useCallback(async () => {
+  const loadBinding = useCallback(async (notify = false) => {
     setErrorText(null);
     setLoading(true);
     try {
       const res = await fetchMobileFeishuBindings(apiOptions);
       if (!mountedRef.current) return;
       const hit = findFeishuBindingForAssistant(res.bindings ?? [], targetKind, botId) ?? null;
-      setBinding(hit); setAvatarFailed(false); onBindingChange?.(hit);
+      setBinding(hit); setAvatarFailed(false);
+      if (notify) onBindingChangeRef.current?.(hit);
     } catch (err) {
       if (mountedRef.current) setErrorText(err instanceof Error && err.message.trim() ? err.message.trim() : "暂时无法读取飞书机器人状态");
     } finally { if (mountedRef.current) setLoading(false); }
-  }, [apiOptions, botId, onBindingChange, targetKind]);
+  }, [apiOptions, botId, targetKind]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -119,7 +124,7 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
       const next = await pollMobileFeishuBotProvision(id, apiOptions);
       if (!mountedRef.current || attemptIdRef.current !== id) return;
       if (next.status === "connected") {
-        attemptIdRef.current = null; setAttempt(null); await loadBinding(); setNoticeText("已绑定专属飞书机器人"); return;
+        attemptIdRef.current = null; setAttempt(null); await loadBinding(true); setNoticeText("已接入飞书机器人"); return;
       }
       if (next.status === "expired" || next.status === "failed" || next.status === "cancelled") attemptIdRef.current = null;
       setAttempt(next);
@@ -159,13 +164,13 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
     try {
       const res = await syncMobileFeishuBotIdentity(binding.bindingId, direction, apiOptions);
       if (!mountedRef.current) return;
-      setBinding(res.binding); setAvatarFailed(false); onBindingChange?.(res.binding);
-      if (res.updatedAssistant?.name) onAssistantNameSynced?.(res.updatedAssistant.name);
+      setBinding(res.binding); setAvatarFailed(false); onBindingChangeRef.current?.(res.binding);
+      if (res.updatedAssistant?.name) onAssistantNameSyncedRef.current?.(res.updatedAssistant.name);
       setNoticeText(direction === "pull_to_assistant" ? "已将飞书机器人名称同步到当前助理" : "已刷新飞书机器人资料");
     } catch (err) {
       if (mountedRef.current) setErrorText(err instanceof Error && err.message.trim() ? err.message.trim() : "同步飞书资料失败");
     } finally { if (mountedRef.current) setBusy(null); }
-  }, [apiOptions, binding, onAssistantNameSynced, onBindingChange]);
+  }, [apiOptions, binding]);
 
   const handleOpenConsole = useCallback(async () => {
     if (!binding) return;
@@ -181,11 +186,11 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
     try {
       const res = await updateMobileFeishuBotBinding(binding.bindingId, patch, apiOptions);
       if (!mountedRef.current) return;
-      setBinding(res.binding); onBindingChange?.(res.binding);
+      setBinding(res.binding); onBindingChangeRef.current?.(res.binding);
     } catch (err) {
       if (mountedRef.current) setErrorText(err instanceof Error && err.message.trim() ? err.message.trim() : "保存飞书机器人设置失败");
     } finally { if (mountedRef.current) setBusy(null); }
-  }, [apiOptions, binding, onBindingChange]);
+  }, [apiOptions, binding]);
 
   const handleRevoke = useCallback(async () => {
     if (!binding) return;
@@ -193,11 +198,11 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
     try {
       await revokeMobileFeishuBotBinding(binding.bindingId, apiOptions);
       if (!mountedRef.current) return;
-      setRevokeOpen(false); setBinding(null); onBindingChange?.(null); setNoticeText("已解除飞书机器人绑定");
+      setRevokeOpen(false); setBinding(null); onBindingChangeRef.current?.(null); setNoticeText("已解除飞书机器人绑定");
     } catch (err) {
       if (mountedRef.current) setErrorText(err instanceof Error && err.message.trim() ? err.message.trim() : "解除绑定失败，请重试");
     } finally { if (mountedRef.current) setBusy(null); }
-  }, [apiOptions, binding, onBindingChange]);
+  }, [apiOptions, binding]);
 
   const drift = useMemo(() => (binding ? describeFeishuSyncDrift(binding.syncStates) : null), [binding]);
   const chainDepth = clampFeishuBotChainDepth(binding?.maxBotChainDepth);
@@ -228,7 +233,7 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
         <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
           <View style={styles.pillRow}>
             <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: p.ink, flexShrink: 1 }}>
-              {binding ? (binding.feishuName || binding.assistantName) : "专属飞书机器人"}
+              {binding ? (binding.feishuName || binding.assistantName) : "飞书接入与群聊协作"}
             </Text>
             <View style={[styles.pill, { backgroundColor: pillTone(binding ? "sky" : "neutral").bg }]}>
               <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11, color: pillTone(binding ? "sky" : "neutral").fg }}>
@@ -345,8 +350,8 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
       {noticeText ? <Text testID="mobile-feishu-notice" style={{ fontFamily: fonts.body, fontSize: 12, color: p.mint }}>{noticeText}</Text> : null}
       {errorText ? <Text testID="mobile-feishu-error" style={{ fontFamily: fonts.body, fontSize: 12, color: p.error }}>{errorText}</Text> : null}
 
-      <PocketActionSheet visible={scenarioSheetOpen} onDismiss={() => setScenarioSheetOpen(false)} title="选择飞书对话场景" actions={scenarioActions} />
-      <PocketActionSheet visible={regionSheetOpen} onDismiss={() => setRegionSheetOpen(false)} title="选择飞书区域" actions={regionActions} />
+      {PocketActionSheet ? <PocketActionSheet visible={scenarioSheetOpen} onDismiss={() => setScenarioSheetOpen(false)} title="选择飞书对话场景" actions={scenarioActions} /> : null}
+      {PocketActionSheet ? <PocketActionSheet visible={regionSheetOpen} onDismiss={() => setRegionSheetOpen(false)} title="选择飞书区域" actions={regionActions} /> : null}
       <PocketDialog visible={revokeOpen} onDismiss={() => setRevokeOpen(false)} title="解除飞书机器人绑定？"
         body="解除后该助理将停止接收飞书私聊与群聊消息，不会删除已有历史记录，之后可随时重新绑定。"
         actions={[

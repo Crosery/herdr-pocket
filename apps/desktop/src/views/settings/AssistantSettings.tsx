@@ -10,7 +10,6 @@ import {
   useToast,
 } from "../../components/PocketUI";
 import { AssistantInlineOnboarding } from "../../components/AssistantInlineWorkspace";
-import { FeishuBotBindingCard } from "../../components/FeishuBotBindingCard";
 import { AssistantReplyEnginePanel } from "../../components/AcpHarnessGridPicker";
 import { assistantActionError, assistantConfigStore, loadAssistantConfig, saveAssistantConfig } from "../../lib/assistant";
 import { SOTA_VOICE_PRESETS, matchVoicePresetId } from "../../lib/voicePresets";
@@ -301,13 +300,6 @@ export function AssistantSettings({ subTab, onSubTab, replyPanel, drawerModelsPa
           </PocketCard>
 
           <AssistantStyleInstructionCard defaultExpanded={legacyPromptLink} />
-
-          <FeishuBotBindingCard
-            targetKind="main"
-            assistantName={assistantName}
-            assistantDesc="日常规划、跨机调度与提醒"
-            onAssistantNameSynced={setAssistantName}
-          />
         </div>
       ) : null}
 

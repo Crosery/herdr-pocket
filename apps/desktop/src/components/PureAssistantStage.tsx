@@ -535,9 +535,9 @@ const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, bac
   useLayoutEffect(() => {
     const last = document.activeElement;
     closeButton.current?.focus({ preventScroll: true });
-    overlayStore.set(p => ({ open: p.open + 1 }));
+    overlayStore.set(p => ({ open: p.open + 1 })); document.documentElement.dataset.asstDrawer = "open";
     return () => {
-      overlayStore.set(p => ({ open: Math.max(0, p.open - 1) }));
+      overlayStore.set(p => ({ open: Math.max(0, p.open - 1) })); delete document.documentElement.dataset.asstDrawer;
       if (last instanceof HTMLElement && last.isConnected) last.focus({ preventScroll: true });
     };
   }, []);

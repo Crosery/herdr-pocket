@@ -285,6 +285,16 @@ export function createRelayFeishuScenario(opts: RelayFeishuScenarioFactoryOpts):
       return rec?.kind === "feishu" ? rec : null;
     },
     saveConnectorSecret: (id, secret, actor) => opts.config.setConnectorSecret(id, secret, actor),
+    listConfiguredFeishuConnectors: () =>
+      (opts.config.effective().view.connectors ?? [])
+        .filter((c) => c.kind === "feishu")
+        .map((c) => ({
+          id: c.id,
+          ...(c.label ? { label: c.label } : {}),
+          ...(c.botName ? { botName: c.botName } : {}),
+          ...(c.region === "lark" || c.region === "feishu" ? { region: c.region } : {}),
+          enabled: c.enabled !== false,
+        })),
     getMainAssistantInfo: () => {
       const s = opts.assistant.settings();
       const cfgName = opts.config.effective().name;

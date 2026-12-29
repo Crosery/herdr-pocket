@@ -189,7 +189,7 @@ export function CollabProfileFields({ botId, draft, update, addRoutine, setConfi
       </PocketButton>
     </PocketDisclosure>
     {botId ? (
-      <PocketDisclosure title="飞书机器人" sectionId="FEISHU" icon={<Bot size={18} />} description="独立身份 · 私聊与项目群自主协作">
+      <PocketDisclosure title="连接 · 飞书机器人" sectionId="FEISHU" icon={<Bot size={18} />} description="独立飞书连接 · 私聊与项目群自主协作">
         <FeishuBotBindingCard
           targetKind="project"
           botId={botId}

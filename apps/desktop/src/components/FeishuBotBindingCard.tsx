@@ -61,8 +61,12 @@ export const FeishuBotBindingCard = memo(function FeishuBotBindingCard({
   const mountedRef = useRef(true);
   const attemptIdRef = useRef<string | null>(null);
   const pollingRef = useRef(false);
+  const onBindingChangeRef = useRef(onBindingChange);
+  onBindingChangeRef.current = onBindingChange;
+  const onAssistantNameSyncedRef = useRef(onAssistantNameSynced);
+  onAssistantNameSyncedRef.current = onAssistantNameSynced;
 
-  const loadBinding = useCallback(async () => {
+  const loadBinding = useCallback(async (notify = false) => {
     setErrorText(null);
     setLoading(true);
     try {
@@ -71,13 +75,13 @@ export const FeishuBotBindingCard = memo(function FeishuBotBindingCard({
       const hit = findFeishuBindingForAssistant(res.bindings ?? [], targetKind, botId) ?? null;
       setBinding(hit);
       setAvatarFailed(false);
-      onBindingChange?.(hit);
+      if (notify) onBindingChangeRef.current?.(hit);
     } catch (err) {
       if (mountedRef.current) setErrorText(err instanceof Error && err.message.trim() ? err.message.trim() : "暂时无法读取飞书机器人状态");
     } finally {
       if (mountedRef.current) setLoading(false);
     }
-  }, [apiOptions, botId, onBindingChange, targetKind]);
+  }, [apiOptions, botId, targetKind]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -123,8 +127,8 @@ export const FeishuBotBindingCard = memo(function FeishuBotBindingCard({
       if (next.status === "connected") {
         attemptIdRef.current = null;
         setAttempt(null);
-        await loadBinding();
-        toast("已为该助理绑定专属飞书机器人");
+        await loadBinding(true);
+        toast("已为该助理接入飞书机器人");
         return;
       }
       if (next.status === "expired" || next.status === "failed" || next.status === "cancelled") attemptIdRef.current = null;
@@ -183,15 +187,15 @@ export const FeishuBotBindingCard = memo(function FeishuBotBindingCard({
       if (!mountedRef.current) return;
       setBinding(res.binding);
       setAvatarFailed(false);
-      onBindingChange?.(res.binding);
-      if (res.updatedAssistant?.name) onAssistantNameSynced?.(res.updatedAssistant.name);
+      onBindingChangeRef.current?.(res.binding);
+      if (res.updatedAssistant?.name) onAssistantNameSyncedRef.current?.(res.updatedAssistant.name);
       toast(direction === "pull_to_assistant" ? "已将飞书机器人名称同步到当前助理" : "已刷新飞书机器人资料与权限状态");
     } catch (err) {
       if (mountedRef.current) setErrorText(err instanceof Error && err.message.trim() ? err.message.trim() : "同步飞书资料失败");
     } finally {
       if (mountedRef.current) setBusy(null);
     }
-  }, [apiOptions, binding, onAssistantNameSynced, onBindingChange, toast]);
+  }, [apiOptions, binding, toast]);
 
   const handleOpenConsole = useCallback(async () => {
     if (!binding) return;
@@ -209,13 +213,13 @@ export const FeishuBotBindingCard = memo(function FeishuBotBindingCard({
       const res = await updateFeishuBotBinding(binding.bindingId, patch, apiOptions);
       if (!mountedRef.current) return;
       setBinding(res.binding);
-      onBindingChange?.(res.binding);
+      onBindingChangeRef.current?.(res.binding);
     } catch (err) {
       if (mountedRef.current) setErrorText(err instanceof Error && err.message.trim() ? err.message.trim() : "保存飞书机器人设置失败");
     } finally {
       if (mountedRef.current) setBusy(null);
     }
-  }, [apiOptions, binding, onBindingChange]);
+  }, [apiOptions, binding]);
 
   const handleRevoke = useCallback(async () => {
     if (!binding) return;
@@ -226,14 +230,14 @@ export const FeishuBotBindingCard = memo(function FeishuBotBindingCard({
       if (!mountedRef.current) return;
       setRevokeOpen(false);
       setBinding(null);
-      onBindingChange?.(null);
+      onBindingChangeRef.current?.(null);
       toast("已解除该助理的飞书机器人绑定");
     } catch (err) {
       if (mountedRef.current) setErrorText(err instanceof Error && err.message.trim() ? err.message.trim() : "解除绑定失败，请重试");
     } finally {
       if (mountedRef.current) setBusy(null);
     }
-  }, [apiOptions, binding, onBindingChange, toast]);
+  }, [apiOptions, binding, toast]);
 
   const drift = useMemo(() => (binding ? describeFeishuSyncDrift(binding.syncStates) : null), [binding]);
   const chainDepth = clampFeishuBotChainDepth(binding?.maxBotChainDepth);
@@ -257,7 +261,7 @@ export const FeishuBotBindingCard = memo(function FeishuBotBindingCard({
           )}
           <div className="fbb-head-copy">
             <div className="fbb-title-row">
-              <strong className="fbb-title truncate">{binding ? (binding.feishuName || binding.assistantName) : "专属飞书机器人"}</strong>
+              <strong className="fbb-title truncate">{binding ? (binding.feishuName || binding.assistantName) : "飞书接入与群聊协作"}</strong>
               {binding ? (
                 <>
                   <PocketBadge tone="sky">{binding.region === "lark" ? "Lark" : "飞书"}</PocketBadge>
