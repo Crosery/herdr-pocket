@@ -18,6 +18,7 @@ import {
 import { availableThemes, setActiveTheme, themeStore } from "../../lib/themes";
 import { PocketButton, PocketIconButton, PocketSelect, PocketTextarea, useToast } from "../PocketUI";
 import { IdentityFields, PhonePortrait, ProfileInput, SaveNote } from "./PhoneIdentityWeb";
+import { FeishuBotBindingCard } from "../FeishuBotBindingCard";
 import { PhoneEngineWeb } from "./PhoneEngineWeb";
 import { usePhoneProfile, type PhoneProfile } from "./usePhoneProfile";
 
@@ -214,7 +215,18 @@ export function PhoneAssistantSettingsWeb({ more }: { more: OpenTool }) {
           </PocketButton>
           {section === key ? (
             <div className="hp-section-body">
-              {key === "identity" ? <IdentityFields profile={profile} /> :
+              {key === "identity" ? (
+                <>
+                  <IdentityFields profile={profile} />
+                  <FeishuBotBindingCard
+                    targetKind="main"
+                    compact
+                    assistantName={profile.values.name || "小羊"}
+                    assistantDesc={profile.values.style}
+                    onAssistantNameSynced={name => profile.journal.edit("name", name)}
+                  />
+                </>
+              ) :
                 key === "memory" ? <Memories profile={profile} more={more} /> :
                 <PhoneEngineWeb cfg={profile.cfg} more={more} />}
             </div>

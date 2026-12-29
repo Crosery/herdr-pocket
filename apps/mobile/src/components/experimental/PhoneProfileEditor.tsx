@@ -14,6 +14,7 @@ import { usePalette } from "../../theme/theme";
 import { fonts, radius, space } from "../../theme/tokens";
 import { triggerCommitHaptic, useReducedMotionFlag } from "../../theme/pocketMotion";
 import { PocketButton, PocketInput, PocketSegmented } from "../pocket";
+import { MobileFeishuBotCard } from "../MobileFeishuBotCard";
 import { Toggle } from "../rows";
 import { PhoneIdentityFields, ProfileInput, SaveNote, usePhoneProfile, type PhoneProfile } from "./PhoneIdentityFields";
 import type { ProfileBodyProps } from "./PhoneProfileSections";
@@ -223,6 +224,12 @@ function Fields({ subject, open }: ProfileBodyProps) {
   if (subject === "identity") return (
     <View style={{ gap: space.sm }}>
       <PhoneIdentityFields profile={profile} />
+      <MobileFeishuBotCard
+        targetKind="main"
+        assistantName={profile.values.name || "小羊"}
+        assistantDesc={profile.values.style}
+        onAssistantNameSynced={name => profile.edit("name", name)}
+      />
       {diy ? <PocketButton size="sm" variant="ghost" onPress={() => open("portrait")}>动态形象工坊</PocketButton> : null}
     </View>
   );
