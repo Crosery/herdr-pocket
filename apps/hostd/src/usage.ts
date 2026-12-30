@@ -21,6 +21,11 @@ import { windowsQuotaCliCandidates, WINDOWS_EXECUTABLE_EXTS } from "./windowsQuo
 import { commonBins, findPrograms } from "./create.ts";
 import { harnessId } from "./uniflo.ts";
 import { measureHostStage } from "./hostStages.ts";
+import {
+  computeAntigravityAuthStamp,
+  notifyExternalAccountCredentialChange,
+  readAntigravityOAuthSummary,
+} from "./accountVaultAgy.ts";
 import { MAX_AUTH_FILE_BYTES, readSmallJsonFile, readNonEmptySmallFile } from "./usageLocalAuth.ts";
 import { QuotaProjectionMemo } from "./hotReadCache.ts";
 import {
@@ -323,6 +328,7 @@ let codexAuth: {
   requireAccountId: boolean;
 } | undefined;
 let piAuthStamp: string | undefined;
+let agyAuthStamp: string | undefined;
 const quotaCircuitBreaker = new QuotaSourceCircuitBreaker();
 const quotaProjectionMemo = new QuotaProjectionMemo();
 let hostQuotaSyncHook: ((source: QuotaSourceId, bars: readonly AgentQuotaBar[], meta?: Pick<HostQuotaSyncNotification, "status" | "statusNote" | "retryAfterMs">) => void) | null = null;
@@ -1016,49 +1022,16 @@ export function parseAgyUsageJson(raw: string): AgentQuotaBar[] {
   return bars;
 }
 
-function readAntigravityTokenFile(filePath: string): { exists: boolean; account?: string; accountKey?: string; plan?: string } {
-  const raw = readNonEmptySmallFile(filePath);
-  if (!raw) return { exists: false };
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    // Plain non-JSON token file: valid presence marker, never expose raw token contents.
-    return { exists: true };
-  }
-
-  if (!isRecord(parsed)) return { exists: true };
-
-  const tokenObj = isRecord(parsed.token) ? parsed.token : null;
-  const topJwt = extractJwtClaims(parsed.id_token ?? parsed.idToken);
-  const nestedJwt = tokenObj ? extractJwtClaims(tokenObj.id_token ?? tokenObj.idToken) : {};
-  const rawEmail = nonEmptyString(parsed.id_token_email ?? parsed.idTokenEmail ?? parsed.email ?? parsed.account) ?? topJwt.rawEmail ?? nestedJwt.rawEmail;
-  const account = sanitizeAccountLabel(rawEmail) ?? findOptionalSanitizedAccount(parsed) ?? topJwt.accountLabel ?? nestedJwt.accountLabel ?? (tokenObj ? findOptionalSanitizedAccount(tokenObj) : undefined);
-  const accountKey = deriveQuotaIdentityKey("google", rawEmail ?? topJwt.accountId ?? nestedJwt.accountId, topJwt.workspaceId ?? nestedJwt.workspaceId);
-  const plan = sanitizeSafeText(parsed.plan ?? parsed.tier ?? parsed.plan_name ?? parsed.planName ?? parsed.subscription_tier, MAX_ACCOUNT_PLAN_LEN);
-  return { exists: true, ...(account ? { account } : {}), ...(accountKey ? { accountKey } : {}), ...(plan ? { plan } : {}) };
-}
-
 export function readAntigravityOAuthInfo(homeDir = homedir()): AntigravityOAuthInfo {
-  const tokenPaths = [join(homeDir, ".gemini", "antigravity", "antigravity-oauth-token"), join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token")];
-  let hasOAuth = false, account: string | undefined, accountKey: string | undefined, plan: string | undefined;
-  for (const tokenPath of tokenPaths) {
-    const info = readAntigravityTokenFile(tokenPath);
-    if (!info.exists) continue;
-    hasOAuth = true;
-    if (!account && info.account) account = info.account;
-    if (!accountKey && info.accountKey) accountKey = info.accountKey;
-    if (!plan && info.plan) plan = info.plan;
-    if (account && accountKey && plan) break;
-  }
+  const summary = readAntigravityOAuthSummary(homeDir);
+  let hasOAuth = summary.hasOAuth, account = summary.account, accountKey = summary.accountKey, plan = summary.plan;
   if (!hasOAuth || !account || !accountKey) {
     const piAgy = detectPiOAuthProviders(join(homeDir, ".pi")).find((p) => p.provider === "google-antigravity" || p.provider === "google-ai-ultra");
     if (piAgy) {
       hasOAuth = true;
       if (!account && piAgy.account) account = sanitizeAccountLabel(piAgy.account);
       if (!accountKey && piAgy.accountKey) accountKey = piAgy.accountKey;
-      if (!plan && piAgy.provider === "google-ai-ultra") plan = "Google AI Ultra";
+      if ((!plan || plan === "Antigravity") && piAgy.provider === "google-ai-ultra") plan = "Google AI Ultra";
     }
   }
   if (!hasOAuth) return { hasOAuth: false };
@@ -1168,7 +1141,7 @@ function authFileStamp(path: string) {
   return { stamp: path, mtimeMs: 0, changedMs: 0 };
 }
 
-function retireQuotaSource(source: "codex" | "pi"): void {
+function retireQuotaSource(source: "codex" | "pi" | "agy"): void {
   const old = sourceInFlight.get(source);
   sourceInFlight.delete(source);
   sourceQuotaCache.delete(source);
@@ -1203,9 +1176,11 @@ function validateUsageIdentity(force: boolean): number {
     // continuity. A masked label alone is never proof of account ownership.
     const retained = codexChanged && auth.isOAuth && auth.accountId && codexAuth?.identity === identity
       ? sourceQuotaCache.get("codex") : undefined;
+    const prevCodexStamp = codexAuth?.stamp;
     codexAuth = { ...file, identity, isOAuth: auth.isOAuth, requireAccountId };
     if (codexChanged) {
       retireQuotaSource("codex");
+      if (prevCodexStamp !== undefined) notifyExternalAccountCredentialChange("codex");
       if (retained?.whamVerified && retained.bars.length) setSourceQuotaCache("codex", {
         ...retained, at: 0, ttlMs: 0,
         bars: retained.bars.map(bar => ({ ...bar, stale: true })),
@@ -1213,6 +1188,12 @@ function validateUsageIdentity(force: boolean): number {
       });
     }
   }
+  const agyStamp = computeAntigravityAuthStamp();
+  if (agyAuthStamp !== undefined && agyStamp !== agyAuthStamp) {
+    retireQuotaSource("agy");
+    notifyExternalAccountCredentialChange("google");
+  }
+  agyAuthStamp = agyStamp;
   const pi = authFileStamp(join(defaultPiHome(), "agent", "auth.json"));
   // Pi's decision to delegate a matching account to Codex depends on both files.
   if (codexChanged || pi.stamp !== piAuthStamp) {
@@ -4606,6 +4587,9 @@ export function invalidateQuotaSourceCache(
   if (provider === "claude" || provider === "google") {
     piAuthStamp = undefined;
   }
+  if (provider === "google" || provider === "all") {
+    agyAuthStamp = undefined;
+  }
   hostQuotasSnapshot = null; quotaProjectionMemo.clear();
   usageQuotaRevision += 1;
 
@@ -4633,6 +4617,7 @@ export function clearUsageCachesForTest(): void {
   for (const { controller } of sourceInFlight.values()) controller.abort();
   codexAuth = undefined;
   piAuthStamp = undefined;
+  agyAuthStamp = undefined;
   usageQuotaRevision++;
   sourceQuotaCache.clear();
   sourceInFlight.clear();

@@ -221,6 +221,7 @@ import {
 } from "./usage.ts";
 import { shouldSkipSessionOfInAgentUsage } from "./usagePerformanceHelpers.ts";
 import { AccountRegistryManager } from "./accountRegistry.ts";
+import { registerExternalAccountChangeHook } from "./accountVaultAgy.ts"; import { createHostQuotaRecoveryManager, QuotaAccountRecoveryManager } from "./quotaAccountRecovery.ts";
 import { scanAgentListeningPorts, stopAgentListeningPort } from "./ports.ts";
 import { runPaletteSearch, searchWorkspaceFiles, type PaletteSearchLiveTranscript, type PaletteSearchRoot } from "./paletteSearch.ts";
 import { mergeHerdrWorkspacesIntoSpaces, syncCoreAgentsToHerdr, syncSpacesBidirectional } from "./spaceBridge.ts";
@@ -269,7 +270,7 @@ const MUTATING = new Set([
   "files.write", "files.delete", "portal.open", "portal.input", "portal.close", "browser.act",
   "browser.run", "cu.act", "cu.takeover", "cu.resume", "cu.stop", "cu.install", "cu.setup",
   "cu.setEnabled", "cu.setWindowMoveConsent", "skill.install", "acp.prompt", "acp.cancel", "actionChain.run", "actionChain.cancel",
-  "accounts.capture", "accounts.switch", "accounts.remove",
+  "accounts.capture", "accounts.switch", "accounts.remove", "accounts.rename", "accounts.switchAndRecover", "accounts.recoverStuck", "accounts.policy.set", "accounts.loginStart",
   "assistant.service.register", "assistant.service.restart", "assistant.service.stop",
 ]);
 
@@ -647,7 +648,7 @@ export class Host {
   private activeControlRpcMethods = new Map<string, number>();
   toolUpdater: ToolUpdateManager;
   sessionRestorer: AgentSessionRestorer;
-  private accountRegistryInstance: AccountRegistryManager | null = null;
+  private accountRegistryInstance: AccountRegistryManager | null = null; private quotaRecoveryInstance: QuotaAccountRecoveryManager | null = null;
   private getAccountRegistry(): AccountRegistryManager {
     if (!this.accountRegistryInstance) {
       this.accountRegistryInstance = new AccountRegistryManager({
@@ -661,10 +662,12 @@ export class Host {
           const provider: ManagedAccountProvider | null = source === "claude" ? "claude" : source === "codex" ? "codex" : source === "agy" ? "google" : null;
           if (provider) this.accountRegistryInstance?.syncActiveQuotaBars(provider, bars, meta);
         });
+        registerExternalAccountChangeHook((p) => { void this.accountRegistryInstance?.syncExternalCredentialChange(p); });
       }
     }
     return this.accountRegistryInstance;
   }
+  private getQuotaRecovery(): QuotaAccountRecoveryManager { return (this.quotaRecoveryInstance ??= createHostQuotaRecoveryManager({ registry: this.getAccountRegistry(), vaultRoot: join(stateDir(), "account-vault"), hostId: () => this.deviceId || undefined, hc: this.hc, uniflo: this.uniflo, listAgents: () => this.collect(), hasInlineQuotaError: (k) => this.inlineQuotaErrorByAgent.has(k), clearInlineQuotaError: (k) => { this.inlineQuotaErrorByAgent.delete(k); }, getProgramStartedAt: (a, t) => (a.programPid ? this.procStarts.get(a.programPid) : undefined) ?? t?.created_ms, wrapShellCommand: (addr, cmd, shell, term) => this.sessionBindings.resume(addr, cmd, this.hrpEnabled, shell, term), refreshProviderQuota: (p) => refreshProviderQuotaNow(p).then(() => undefined), onAutoSwitchNotice: (r) => this.note("info", "accounts.auto_switch", r.summaryText, { provider: r.provider, activeAccountId: r.activeAccountId }) })); }
   private waking = new Map<string, { initial: Agent; promise: Promise<WakeBinding> }>();
   // The requester knows the pre-launch address/session. Local reply authorization still requires the new PID.
   private peerWakeRecipients = new Map<string, PeerAgentRef>();
@@ -1825,7 +1828,7 @@ export class Host {
     stopSharedOpenCuAutoUpdater();
     void shutdownComputerUsePlugin();
     this.chunkedPut.dispose();
-    this.accountRegistryInstance?.stop();
+    this.accountRegistryInstance?.stop(); this.quotaRecoveryInstance?.stop();
     this.assistantServices.close();
     void this.directP2p.stop(); this.direct.stop(); this.webrtc.stop();
     for (const stop of this.streamStops.values()) stop();
@@ -5055,6 +5058,7 @@ export class Host {
                   `detected inline ${inlineQuotaErr.kind} error on ${a.localId} (${rawHarness}): ${inlineQuotaErr.statusNote}`,
                   { agent: a.key, harness: rawHarness, kind: inlineQuotaErr.kind },
                 );
+                if (!process.env.NODE_TEST_CONTEXT) void this.getQuotaRecovery().maybeAutoSwitchForHarness(rawHarness);
               } else if (prevQuota && prevQuota.rawSig !== beforeRawSig) {
                 this.inlineQuotaErrorByAgent.set(a.key, { rawSig: beforeRawSig, error: inlineQuotaErr });
               }
@@ -7329,6 +7333,10 @@ export class Host {
         allowActive: p?.allowActive === true,
       });
     },
+    "accounts.rename": async (p) => { this.writable(); if (!isManagedAccountProvider(p?.provider)) throw new RpcFailure("bad_request", `unsupported account provider: ${String(p?.provider)}`); return this.getAccountRegistry().renameAccount(p.provider, String(p?.accountId ?? "").trim(), String(p?.label ?? "")); },
+    "accounts.switchAndRecover": (p) => { this.writable(); return this.getQuotaRecovery().switchAndRecover(p); }, "accounts.recoverStuck": (p) => { this.writable(); return this.getQuotaRecovery().recoverStuck(p); },
+    "accounts.policy.get": async () => this.getQuotaRecovery().getPolicy(), "accounts.policy.set": async (p) => { this.writable(); return this.getQuotaRecovery().setPolicy(p); },
+    "accounts.loginStart": (p) => { this.writable(); return this.getQuotaRecovery().startManagedLogin(p); }, "accounts.loginPoll": async (p) => { if (p?.cancel) this.writable(); return this.getQuotaRecovery().pollManagedLogin(p); },
     "host.usage": async (p) => {
       const HOST_USAGE_SWR_TTL_MS = 30_000;
       const HOST_USAGE_GROUP_LIMIT = 12;

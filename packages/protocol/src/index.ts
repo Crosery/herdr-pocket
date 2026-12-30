@@ -1657,25 +1657,20 @@ export interface RpcMethods {
     result: HostUsageResult;
   };
   /** Lists non-secret locally registered multi-account metadata on this host (zero tokens/secrets). */
-  "accounts.list": {
-    params: AccountsListParams;
-    result: AccountsListResult;
-  };
+  "accounts.list": { params: AccountsListParams; result: AccountsListResult };
   /** Captures the host's currently logged-in OAuth credential(s) into the local private account vault. */
-  "accounts.capture": {
-    params: AccountsCaptureParams;
-    result: AccountsCaptureResult;
-  };
+  "accounts.capture": { params: AccountsCaptureParams; result: AccountsCaptureResult };
   /** Atomically switches a managed provider's active local credential slot with automatic rollback on failure. */
-  "accounts.switch": {
-    params: AccountsSwitchParams;
-    result: AccountSwitchResult;
-  };
+  "accounts.switch": { params: AccountsSwitchParams; result: AccountSwitchResult };
   /** Removes a registered account slot and its local vaulted snapshot from the host. */
-  "accounts.remove": {
-    params: AccountsRemoveParams;
-    result: AccountsRemoveResult;
-  };
+  "accounts.remove": { params: AccountsRemoveParams; result: AccountsRemoveResult };
+  "accounts.rename": import("./accountRegistry.ts").AccountsRenameRpc;
+  "accounts.switchAndRecover": import("./accountRecovery.ts").AccountsSwitchAndRecoverRpc;
+  "accounts.recoverStuck": import("./accountRecovery.ts").AccountsRecoverStuckRpc;
+  "accounts.policy.get": import("./accountRecovery.ts").AccountsPolicyGetRpc;
+  "accounts.policy.set": import("./accountRecovery.ts").AccountsPolicySetRpc;
+  "accounts.loginStart": import("./accountRecovery.ts").AccountsLoginStartRpc;
+  "accounts.loginPoll": import("./accountRecovery.ts").AccountsLoginPollRpc;
   /**
    * The person looked at this agent: a finished turn stops counting as "done"
    * here and in the desktop app (herdr keeps this on the terminal for every client).
@@ -3903,7 +3898,7 @@ export const SAFE_IDEMPOTENT_READ_RPCS: ReadonlySet<RpcMethod> = new Set<RpcMeth
   "host.metrics",
   "host.quotas",
   "host.usage",
-  "accounts.list",
+  "accounts.list", "accounts.policy.get", "accounts.loginPoll",
   "agents.list",
   "spaces.list",
   "terminal.read",
@@ -9539,4 +9534,4 @@ export * from "./sessionEventProjection.ts";
 export * from "./agentSearchTarget.ts";
 export * from "./hostMetricsSanitizer.ts";
 export * from "./demoAssistantIntent.ts";
-export * from "./pluginReadinessModel.ts"; export * from "./agentDeliveryFence.ts"; export * from "./assistantMemo.ts"; export * from "./sessionDelta.ts";
+export * from "./pluginReadinessModel.ts"; export * from "./agentDeliveryFence.ts"; export * from "./assistantMemo.ts"; export * from "./sessionDelta.ts"; export * from "./accountRecovery.ts"; export * from "./actionCardCompact.ts";
