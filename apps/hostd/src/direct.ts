@@ -1,6 +1,6 @@
 /**
- * Direct links: a phone on the same network (or the same VPN, such as Tailscale) talks to this
- * computer without the relay, so calls, streams and files go as fast as the network between them.
+ * Direct links: a client on the same LAN (or mesh VPN such as NetBird/WireGuard/Tailscale) talks to
+ * this computer without the relay, so calls, streams and files go as fast as the network between them.
  *
  * Nobody can open one without the relay's help: the phone asks the relay (which has authenticated it)
  * for `direct.offer`, gets a single-use ticket and a fresh 32-byte key, and must connect within a
@@ -193,6 +193,8 @@ const PHYSICAL_NIC_INTERFACE_PREFIXES = [
 ] as const;
 
 const VPN_INTERFACE_PREFIXES = [
+  "wt",
+  "netbird",
   "tailscale",
   "wg",
   "utun",
@@ -202,6 +204,8 @@ const VPN_INTERFACE_PREFIXES = [
   "ipsec",
   "ppp",
 ] as const;
+
+const DIRECT_VPN_MIN_QUOTA = 2;
 
 const DIRECT_PRIORITY_PHYSICAL_LAN = 0;
 const DIRECT_PRIORITY_GENERIC_LAN = 1;
@@ -249,8 +253,8 @@ export function isNonRoutableDirectAddress(address: string): boolean {
 
 /**
  * Deterministic priority for direct-link and WebRTC ICE interface selection (lower is preferred):
- * physical LAN (`en0`/`eth0`/`wlan0`) < generic LAN < VPN private (`utun*`/`wg*`) <
- * CGNAT VPN (`100.64.0.0/10`, Tailscale) < physical public < other < virtual bridges.
+ * physical LAN (`en0`/`eth0`/`wlan0`) < generic LAN < VPN private (`wt*`/`netbird*`/`utun*`/`wg*`) <
+ * CGNAT VPN (`100.64.0.0/10`, NetBird/WireGuard/Tailscale) < physical public < other < virtual bridges.
  */
 export function rankDirectInterfacePriority(name: string, address: string): number {
   if (isVirtualBridgeInterface(name)) return DIRECT_PRIORITY_VIRTUAL_BRIDGE;
@@ -296,11 +300,14 @@ function compareInterfaceNames(a: string, b: string): number {
   return a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
 }
 
-/** IPv4 addresses a phone could reach this computer at: physical LAN first, then VPN, then the rest. */
-export function directAddrs(nets = networkInterfaces()): string[] {
-  const candidates: Array<{ name: string; address: string; rank: number }> = [];
+function collectRankedDirectCandidates(
+  nets = networkInterfaces(),
+): Array<{ name: string; address: string; rank: number; isVpnEntry: boolean }> {
+  const candidates: Array<{ name: string; address: string; rank: number; isVpnEntry: boolean }> = [];
   for (const [name, entries] of Object.entries(nets)) {
     if (!entries || isVirtualBridgeInterface(name)) continue;
+    const lower = name.trim().toLowerCase();
+    const vpnIface = VPN_INTERFACE_PREFIXES.some((prefix) => lower.startsWith(prefix));
     for (const n of entries) {
       if (
         !n ||
@@ -314,6 +321,7 @@ export function directAddrs(nets = networkInterfaces()): string[] {
         name,
         address: n.address,
         rank: rankDirectInterfacePriority(name, n.address),
+        isVpnEntry: vpnIface || isVpn(n.address),
       });
     }
   }
@@ -321,14 +329,54 @@ export function directAddrs(nets = networkInterfaces()): string[] {
     (a, b) => a.rank - b.rank || compareInterfaceNames(a.name, b.name) || a.address.localeCompare(b.address),
   );
   const seen = new Set<string>();
-  const out: string[] = [];
+  const unique: Array<{ name: string; address: string; rank: number; isVpnEntry: boolean }> = [];
   for (const c of candidates) {
     if (seen.has(c.address)) continue;
     seen.add(c.address);
-    out.push(c.address);
-    if (out.length >= MAX_DIRECT_ADDRS) break;
+    unique.push(c);
   }
+  if (unique.length <= MAX_DIRECT_ADDRS) return unique;
+  // Reserve VPN quota so hosts with 8+ LAN adapters never starve NetBird/WireGuard/CGNAT VPN endpoints.
+  const vpnEntries = unique.filter((c) => c.isVpnEntry);
+  const vpnReserve = Math.min(vpnEntries.length, Math.min(DIRECT_VPN_MIN_QUOTA, MAX_DIRECT_ADDRS - 1));
+  const nonVpnBudget = MAX_DIRECT_ADDRS - vpnReserve;
+  const picked = new Set<string>();
+  const out: Array<{ name: string; address: string; rank: number; isVpnEntry: boolean }> = [];
+  for (const c of unique) {
+    if (out.length >= nonVpnBudget) break;
+    if (c.isVpnEntry) continue;
+    picked.add(c.address);
+    out.push(c);
+  }
+  for (let i = 0; i < vpnReserve; i += 1) {
+    const v = vpnEntries[i]!;
+    if (!picked.has(v.address) && out.length < MAX_DIRECT_ADDRS) {
+      picked.add(v.address);
+      out.push(v);
+    }
+  }
+  for (const c of unique) {
+    if (out.length >= MAX_DIRECT_ADDRS) break;
+    if (picked.has(c.address)) continue;
+    picked.add(c.address);
+    out.push(c);
+  }
+  out.sort((a, b) => a.rank - b.rank || compareInterfaceNames(a.name, b.name) || a.address.localeCompare(b.address));
   return out;
+}
+
+/** IPv4 addresses a client could reach this computer at: physical LAN first, with reserved VPN quota. */
+export function directAddrs(nets = networkInterfaces()): string[] {
+  return collectRankedDirectCandidates(nets).map((c) => c.address);
+}
+
+/** Typed direct endpoints preserving VPN interface classification even on RFC1918 mesh VPN subnets. */
+export function directTypedEndpoints(port: number, nets = networkInterfaces()): DirectEndpoint[] {
+  return collectRankedDirectCandidates(nets).map((c) => ({
+    host: c.address,
+    port,
+    kind: c.isVpnEntry ? "vpn" : isPrivate(c.address) ? "lan" : "public",
+  }));
 }
 
 export class DirectServer {
@@ -547,7 +595,7 @@ export class DirectServer {
   }
 
   /** A ticket for `deviceId` (the caller the relay authenticated). */
-  offer(deviceId: string): DirectOffer {
+  offer(deviceId: string, nets = networkInterfaces()): DirectOffer {
     if (!this.port) throw new Error("direct links are off");
     const now = Date.now();
     for (const [k, v] of this.tickets) {
@@ -562,10 +610,11 @@ export class DirectServer {
     const key = randomBytes(32);
     const expiresAt = now + TICKET_MS;
     this.tickets.set(ticket, { deviceId, key, expiresAt });
-    const addrs = directAddrs();
+    const addrs = directAddrs(nets);
     const rawExtra = [
+      ...directTypedEndpoints(this.port, nets),
       ...(this.opts.extraEndpoints?.() ?? []),
-      ...buildIpv6DirectEndpoints(this.port),
+      ...buildIpv6DirectEndpoints(this.port, nets),
     ];
     const endpoints = sanitizeDirectEndpoints(rawExtra, addrs, this.port);
     const udpPunch = this.opts.udpOffer?.(deviceId, ticket, key, expiresAt);

@@ -629,7 +629,10 @@ export class HerdrAdapter extends EventEmitter {
     labels?: { workspace?: (id?: string) => string | undefined; tab?: (id?: string) => string | undefined },
   ): Agent {
     const harness = a.display_agent || a.agent || "agent";
+    const wsId = typeof a.workspace_id === "string" && a.workspace_id.trim() ? a.workspace_id.trim() : undefined;
     const wsName = labels?.workspace?.(a.workspace_id) ?? a.workspace_id;
+    const cleanWsName = typeof wsName === "string" && wsName.trim() ? wsName.trim() : undefined;
+    const tabId = typeof a.tab_id === "string" && a.tab_id.trim() ? a.tab_id.trim() : undefined;
     const tabName = labels?.tab?.(a.tab_id) ?? a.tab_id;
     return {
       key: `${deviceId}/herdr:${a.terminal_id}`,
@@ -639,6 +642,9 @@ export class HerdrAdapter extends EventEmitter {
       harness,
       title: cleanTitle(a.title ?? a.terminal_title) ?? a.name ?? undefined,
       where: [wsName, tabName].filter(Boolean).join(" / ") || undefined,
+      ...(wsId ? { spaceId: wsId } : {}),
+      ...(cleanWsName ? { spaceName: cleanWsName } : {}),
+      ...(tabId ? { tabId } : {}),
       cwd: a.foreground_cwd ?? a.cwd ?? undefined,
       status: normalizeStatus(a.agent_status),
       isShell: false,

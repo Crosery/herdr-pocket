@@ -24,6 +24,7 @@ import { encodeFastPtyKeys } from "./fastPtyKeys.ts";
 import { findAntigravityReviewComposerRange, hasAntigravityNonWorkingFooter } from "./agyReviewBlockGate.ts";
 import { guardAgentPaste, type AgentPasteOptions } from "./hcWriteGuard.ts";
 import { clipBlockedNote, extractHcCompletionMeta } from "./hcCompletionMeta.ts";
+import { extractHcSpaceIdentity } from "./hcSpaceIdentity.ts";
 import { runVerifiedHcPaste } from "./pasteEnterGuard.ts";
 import {
   AGY_MODAL_APPROVAL_BASE_RE, AUTH_MODAL_RE, AUTH_PROMPT_TAIL_LINES, INTERACTIVE_APPROVAL_BASE_RE,
@@ -1691,7 +1692,14 @@ export class HcAdapter extends EventEmitter {
 
   async docGet(name: string): Promise<{ value: unknown; version: number } | null> {
     const r = await this.oneShot("doc.get", { name });
-    if (r?.error || !r?.result) return null;
+    if (r?.error) {
+      const msg = String(r.error?.message ?? "doc.get failed");
+      if (r.error?.data?.kind === "not_found" || /(?:^|\b)(?:doc(?:ument)?\s+)?(?:not\s*found|no\s+such\s+doc(?:ument)?)(?:\b|$)/i.test(msg)) return null;
+      throw new Error(msg);
+    }
+    if (!r || typeof r !== "object" || !("result" in r)) throw new Error("doc.get malformed response");
+    if (r.result === null) return null;
+    if (!r.result || typeof r.result !== "object") throw new Error("doc.get malformed response");
     return { value: r.result.value, version: Number(r.result.version ?? 0) };
   }
 
@@ -1702,11 +1710,7 @@ export class HcAdapter extends EventEmitter {
   }
 
   /** Atomic CAS write against `doc.set`; returns latest doc + version on conflict instead of throwing. */
-  async docSetCas(
-    name: string,
-    value: unknown,
-    version: number,
-  ): Promise<{ ok: boolean; conflict?: boolean; value?: unknown; version: number }> {
+  async docSetCas(name: string, value: unknown, version: number): Promise<{ ok: boolean; conflict?: boolean; value?: unknown; version: number }> {
     const r = await this.oneShot("doc.set", { name, value, version });
     if (r?.error) {
       const kind = r.error?.data?.kind;
@@ -1717,10 +1721,7 @@ export class HcAdapter extends EventEmitter {
       }
       throw new Error(msg);
     }
-    return {
-      ok: true,
-      version: typeof r?.result?.version === "number" ? r.result.version : version + 1,
-    };
+    return { ok: true, version: typeof r?.result?.version === "number" ? r.result.version : version + 1 };
   }
 
   async snapshotText(address: string, lines = 0): Promise<string> {
@@ -2101,7 +2102,7 @@ export class HcAdapter extends EventEmitter {
       turn: t.turn,
       isShell: !t.status && !restoredApp && SHELL_HARNESSES.has(harness.toLowerCase()),
       ...(exitedToShell ? { exitedToShell: true } : {}),
-      ...extractHcCompletionMeta(t, exitedToShell),
+      ...(typeof t.created_ms === "number" && Number.isFinite(t.created_ms) ? { terminalCreatedMs: t.created_ms } : {}), ...(typeof t.pid === "number" && Number.isFinite(t.pid) ? { terminalPid: t.pid } : {}), ...extractHcSpaceIdentity(t, names), ...extractHcCompletionMeta(t, exitedToShell),
       updatedAt: t.status_ms ?? t.created_ms ?? Date.now(),
     };
   }

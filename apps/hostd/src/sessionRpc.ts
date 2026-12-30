@@ -1,4 +1,4 @@
-import type { Agent, ConvEvent, RpcError, RpcMethods } from "@herdr-pocket/protocol";
+import { sliceSessionEventsDelta, type Agent, type ConvEvent, type RpcError, type RpcMethods } from "@herdr-pocket/protocol";
 import { isTerminalNotFoundUnifloError, isTransientUnifloEventsError, SessionRevisionMissing, type EventsPageResult } from "./unifloEventsResilience.ts";
 import { sessionOwner, type LineageGrant } from "./sessionReadPolicy.ts";
 import { measureHostStage } from "./hostStages.ts";
@@ -84,10 +84,11 @@ export class SessionRpcReader {
       nowMs - joined.startedAt < this.maxJoinAgeMs &&
       (!joined.lineage || joined.lineage())
     ) {
-      return joined.result.catch((err) => {
+      const fullPage = await joined.result.catch((err) => {
         if (err instanceof SessionReadFailure) throw new SessionReadFailure(err, true);
         throw err;
       });
+      return params.afterId ? sliceSessionEventsDelta(fullPage, params) : fullPage;
     }
     // A live invalidation alone must not starve a busy reader. Once another
     // read starts at the newer revision or supersedes a wedged flight, the old one may no longer project.
@@ -96,7 +97,8 @@ export class SessionRpcReader {
       if (active()) this.heads.delete(id);
     });
     this.heads.set(id, { revision, startedAt: nowMs, result: flight, lineage: target.lineage });
-    return flight;
+    const fullPage = await flight;
+    return params.afterId ? sliceSessionEventsDelta(fullPage, params) : fullPage;
   }
 
   private async fetch(params: Params, target: SessionTarget, limit: number, active?: () => boolean, revision?: number): Promise<Page> {

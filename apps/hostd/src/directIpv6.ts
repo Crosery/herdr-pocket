@@ -15,7 +15,7 @@ import {
 } from "@herdr-pocket/protocol";
 import { isPhysicalLanInterface, isVirtualBridgeInterface } from "./direct.ts";
 
-const TUN_OR_VPN_IFACE_RE = /^(?:utun|tun|tap|tailscale|wg|zt|ppp|ipsec|wsl|vethernet)/i;
+const TUN_OR_VPN_IFACE_RE = /^(?:utun|tun|tap|wt\d*|netbird|tailscale|wg|zt|ppp|ipsec|wsl|vethernet)/i;
 const FIREWALL_CMD_TIMEOUT_MS = 2_000;
 const GLOBAL_UNICAST_V6_MASK = 0xe000;
 const GLOBAL_UNICAST_V6_PREFIX = 0x2000;

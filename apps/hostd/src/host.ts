@@ -187,7 +187,7 @@ import {
 import { HotRead } from "./hotRead.ts";
 import { BoundedUnifloSemaphore } from "./unifloTransport.ts";
 import { binding, ObservedModels, projectModelReadback } from "./observedModels.ts";
-import { modelSwitchReceipt, type ModelSwitchOutcome } from "@herdr-pocket/protocol";
+import { buildHostScopedQueueId, checkAgentDeliveryTarget, modelSwitchReceipt, type AgentDeliveryTargetFence, type ModelSwitchOutcome } from "@herdr-pocket/protocol";
 import { defaultListProcessParents } from "./ports.ts";
 import { checkModelComposer } from "./modelComposer.ts";
 import { modelCatalogCache, supportsCatalogProbe } from "./modelCatalogCache.ts";
@@ -720,7 +720,7 @@ export class Host {
   unifloSupervisor: UnifloDaemonSupervisor;
   private sendQueues = new Map<
     string,
-    Array<{ id: string; text: string; enter: boolean; delivery?: "auto" | "steer"; run?: () => Promise<void> }>
+    Array<{ id: string; text: string; enter: boolean; delivery?: "auto" | "steer"; expectedTarget?: AgentDeliveryTargetFence; run?: () => Promise<void> }>
   >();
   private queueSeq = 0;
   private subscreenByAgent = new Map<string, "viewer" | "pager">();
@@ -4617,14 +4617,17 @@ export class Host {
   }
 
   private queueEvent(agent: string, event: unknown): void {
+    const payload = event as Record<string, unknown>;
+    const cur = this.selfByKey.get(agent) ?? this.agents.find((x) => x.key === agent);
+    const enriched = { kind: "queue", deviceId: this.deviceId, agentKey: agent, ...(cur?.sessionKey ? { sessionKey: cur.sessionKey } : {}), ...payload, at: Date.now() };
     for (const [id, meta] of this.streamMeta) {
-      if (meta.kind === "terminal" && meta.agent === agent) this.sendStream(id, { kind: "queue", ...event as Record<string, unknown>, at: Date.now() });
+      if (meta.kind === "terminal" && meta.agent === agent) this.sendStream(id, enriched);
     }
   }
 
   /** Serializes a custom terminal operation (e.g. slash execution) through per-agent `sendQueues` so keystrokes never interleave. */
   private enqueueSerializedTask<T>(a: Agent, text: string, task: () => Promise<T>): Promise<T> {
-    const id = `q${Date.now().toString(36)}${(++this.queueSeq).toString(36)}`;
+    const id = buildHostScopedQueueId(this.deviceId, ++this.queueSeq, Date.now(), globalThis.crypto?.randomUUID?.().slice(0, 6));
     return new Promise<T>((resolve, reject) => {
       const q = this.sendQueues.get(a.key) ?? [];
       q.push({
@@ -4773,19 +4776,26 @@ export class Host {
     text: string,
     enter: boolean,
     delivery: "auto" | "steer" = "auto",
+    expectedTarget?: AgentDeliveryTargetFence,
   ): { id: string; position: number } {
-    const id = `q${Date.now().toString(36)}${(++this.queueSeq).toString(36)}`;
+    const id = buildHostScopedQueueId(this.deviceId, ++this.queueSeq, Date.now(), globalThis.crypto?.randomUUID?.().slice(0, 6));
+    const fence: AgentDeliveryTargetFence = expectedTarget ?? {
+      deviceId: this.deviceId,
+      ...(a.sessionKey ? { sessionKey: a.sessionKey } : {}),
+      ...(a.programPid ? { programPid: a.programPid } : {}),
+      ...(!a.isShell && !isExitedToShell(a) ? { requireAgent: true } : {}),
+    };
     const q = this.sendQueues.get(a.key) ?? [];
     let position = q.length;
     if (delivery === "steer" && q.length > 0) {
       // Insert soft-steer right behind the currently draining head so it cuts ahead without killing the turn.
-      q.splice(1, 0, { id, text, enter, delivery });
+      q.splice(1, 0, { id, text, enter, delivery, expectedTarget: fence });
       position = 1;
     } else {
-      q.push({ id, text, enter, delivery });
+      q.push({ id, text, enter, delivery, expectedTarget: fence });
     }
     this.sendQueues.set(a.key, q);
-    this.queueEvent(a.key, { queueId: id, status: "queued", position });
+    this.queueEvent(a.key, { queueId: id, status: "queued", position, ...(fence.sessionKey ? { sessionKey: fence.sessionKey } : {}) });
     if (q.length === 1) void this.drainSendQueue(a);
     return { id, position };
   }
@@ -4804,9 +4814,12 @@ export class Host {
         q.shift();
         continue;
       }
-      this.queueEvent(a.key, { queueId: item.id, status: "sending", position: 0 });
+      const evSession = item.expectedTarget?.sessionKey ?? a.sessionKey;
+      this.queueEvent(a.key, { queueId: item.id, status: "sending", position: 0, ...(evSession ? { sessionKey: evSession } : {}) });
       try {
         const liveA = this.selfByKey.get(a.key) ?? this.agents.find((x) => x.key === a.key) ?? a;
+        const targetCheck = checkAgentDeliveryTarget(item.expectedTarget, { deviceId: this.deviceId, sessionKey: liveA.sessionKey, programPid: liveA.programPid, harness: liveA.harness, isShell: liveA.isShell, exitedToShell: isExitedToShell(liveA) }, { requireOnline: false });
+        if (!targetCheck.ok) throw new Error(targetCheck.reason);
         const wasWorking = liveA.status === "working";
         if (liveA.source === "hc") {
           if (liveA.isShell || isExitedToShell(liveA)) throw new Error("agent exited to shell");
@@ -4836,9 +4849,9 @@ export class Host {
           await this.herdr.send(liveA.localId, item.text, item.enter);
         }
         if (this.subscreenByAgent.delete(a.key)) this.publish();
-        this.queueEvent(a.key, { queueId: item.id, status: "sent", position: 0 });
+        this.queueEvent(a.key, { queueId: item.id, status: "sent", position: 0, ...(evSession ? { sessionKey: evSession } : {}) });
       } catch (e) {
-        this.queueEvent(a.key, { queueId: item.id, status: "failed", position: 0, message: (e as Error).message });
+        this.queueEvent(a.key, { queueId: item.id, status: "failed", position: 0, message: (e as Error).message, ...(evSession ? { sessionKey: evSession } : {}) });
       }
       q.shift();
     }
@@ -6018,9 +6031,17 @@ export class Host {
       if (p.text.length > MAX_TERMINAL_SEND_CHARS) {
         throw new RpcFailure("bad_request", `消息过长（最多 ${MAX_TERMINAL_SEND_CHARS} 字符）`);
       }
+      if (p.expectedSessionKey || p.expectedProgramPid !== undefined) {
+        const check = checkAgentDeliveryTarget({ deviceId: this.deviceId, sessionKey: p.expectedSessionKey, programPid: p.expectedProgramPid, requireAgent: p.requireAgent }, { deviceId: this.deviceId, sessionKey: initial.sessionKey, programPid: initial.programPid, harness: initial.harness, isShell: initial.isShell, exitedToShell: isExitedToShell(initial) }, { requireOnline: false });
+        if (!check.ok) throw new RpcFailure("conflict", check.reason);
+      }
       this.sessionRestorer.preferExplicitInput(initial);
       const wake = initial.dormant || this.waking.has(initial.key) ? await this.wakeDormantAgent(initial) : undefined;
       const a = wake?.agent ?? initial;
+      if (wake && (p.expectedSessionKey || p.expectedProgramPid !== undefined)) {
+        const check = checkAgentDeliveryTarget({ deviceId: this.deviceId, sessionKey: p.expectedSessionKey, programPid: p.expectedProgramPid, requireAgent: p.requireAgent }, { deviceId: this.deviceId, sessionKey: a.sessionKey, programPid: a.programPid, harness: a.harness, isShell: a.isShell, exitedToShell: isExitedToShell(a) }, { requireOnline: false });
+        if (!check.ok) throw new RpcFailure("conflict", check.reason);
+      }
       // Capture host-authoritative causal watermark strictly BEFORE injecting text into PTY (<0.1ms in-memory).
       // Included for all viewer clients (`from !== "relay"`) and any agent bound to a Uniflo session.
       const hostTs = Date.now();
@@ -6069,7 +6090,7 @@ export class Host {
             this.portal.observeSubmittedCommand(a, p.text, "user_send");
             this.bumpForegroundGen(a.key);
           }
-          return { ok: true as const, position: 0, agentStatus: status, waiting: false, ...causalWatermark };
+          return { ok: true as const, deviceId: this.deviceId, position: 0, agentStatus: status, waiting: false, ...causalWatermark };
         });
       }
       const parsedSlash =
@@ -6169,14 +6190,14 @@ export class Host {
             this.scheduleInteractionRescan();
           }
         }
-        return { ok: true as const, position: 0, agentStatus: status, waiting: false, ...causalWatermark };
+        return { ok: true as const, deviceId: this.deviceId, position: 0, agentStatus: status, waiting: false, ...causalWatermark };
       }
       if (a.source === "hc") this.quietRestoredByAddr.delete(a.localId);
       if (a.isShell || isExitedToShell(a)) {
         await this.preTrustShellCommand(a, p.text, p.enter !== false);
       }
       const delivery = p.delivery === "steer" ? "steer" : "auto";
-      const queued = this.enqueueSend(a, p.text, p.enter !== false, delivery);
+      const queued = this.enqueueSend(a, p.text, p.enter !== false, delivery, { deviceId: this.deviceId, ...(p.expectedSessionKey ?? a.sessionKey ? { sessionKey: p.expectedSessionKey ?? a.sessionKey } : {}), ...(p.expectedProgramPid ?? a.programPid ? { programPid: p.expectedProgramPid ?? a.programPid } : {}), ...(p.requireAgent || (!a.isShell && !isExitedToShell(a)) ? { requireAgent: true } : {}) });
       if (p.enter !== false) {
         this.portal.observeSubmittedCommand(a, p.text, "user_send");
       }
@@ -6205,7 +6226,7 @@ export class Host {
       ) {
         this.scheduleInteractionRescan();
       }
-      return { ok: true as const, queueId: queued.id, position: queued.position, agentStatus: status, waiting, ...causalWatermark };
+      return { ok: true as const, deviceId: this.deviceId, queueId: queued.id, position: queued.position, agentStatus: status, waiting, ...causalWatermark };
     },
     "terminal.keys": async (p) => {
       this.writable();
@@ -7786,21 +7807,35 @@ export class Host {
     },
     "space.delete": async (p) => {
       this.writable();
+      const scheduleRefresh = () => {
+        void Promise.resolve().then(() => Promise.resolve()).then(() =>
+          Promise.all([
+            this.hc.list().catch(() => undefined),
+            this.refreshNames().catch(() => undefined),
+            this.sources.includes("herdr") ? this.herdr.refreshNow().catch(() => undefined) : Promise.resolve(),
+          ]).then(() => this.publishNow()),
+        );
+      };
       if (this.hc.terminals.size === 0) await this.hc.list().catch(() => undefined);
       const res = await this.app.deleteSpace(p, this.hc, { names: this.names, herdr: this.herdr }).catch((e) => {
-        if (e instanceof CloseTargetError) throw new RpcFailure(e.code, e.message);
+        if (e instanceof CloseTargetError) {
+          if (e.partial) {
+            const pid = e.spaceId;
+            this.sessionRestorer.forgetSpace(pid, pid ? undefined : p.spaceName);
+            this.appSpacesReads.clear();
+            this.publishNow();
+            scheduleRefresh();
+          }
+          throw new RpcFailure(e.code, e.message);
+        }
         throw e;
       });
       if (p.spaceName?.trim() === "~") this.dismissedDefaultHomeSpace = true;
       const id = res.spaceId;
       this.sessionRestorer.forgetSpace(id, id ? undefined : p.spaceName);
       this.appSpacesReads.clear();
-      await Promise.all([
-        this.hc.list().catch(() => undefined),
-        this.refreshNames().catch(() => undefined),
-        this.sources.includes("herdr") ? this.herdr.refreshNow().catch(() => undefined) : Promise.resolve(),
-      ]);
       this.publishNow();
+      scheduleRefresh();
       return { ok: true as const, closedTerminals: res.closedTerminals };
     },
     "git.status": async (p) => {
@@ -7927,6 +7962,10 @@ export class Host {
     "terminal.interrupt": async (p) => {
       this.writable();
       const a = this.resolve(p.agent);
+      if (p.expectedSessionKey || p.expectedProgramPid !== undefined) {
+        const check = checkAgentDeliveryTarget({ deviceId: this.deviceId, sessionKey: p.expectedSessionKey, programPid: p.expectedProgramPid }, { deviceId: this.deviceId, sessionKey: a.sessionKey, programPid: a.programPid, harness: a.harness, isShell: a.isShell, exitedToShell: isExitedToShell(a) }, { requireOnline: false });
+        if (!check.ok) throw new RpcFailure("conflict", check.reason);
+      }
       if (a.source !== "hc") {
         await this.herdr.keys(a.localId, ["esc"]);
         return { ok: true as const };

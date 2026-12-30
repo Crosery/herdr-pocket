@@ -24,6 +24,7 @@ import {
 } from "@herdr-pocket/protocol";
 import { boundedMap, FS_READ_WIDTH } from "./boundedMap.ts";
 import { annotateEntriesGitStatus } from "./git.ts";
+import { evaluateConditionalFileReadHandle } from "./fileReadConditional.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -1257,7 +1258,7 @@ function utf8Cut(buf: Uint8Array, end: number): number {
 
 export async function readFileSlice(
   root: string | undefined,
-  p: { path?: string; maxBytes?: number; offset?: number; encoding?: string; thumbnail?: boolean; thumbMaxPx?: number; allowDirectory?: boolean },
+  p: { path?: string; maxBytes?: number; offset?: number; encoding?: string; thumbnail?: boolean; thumbMaxPx?: number; allowDirectory?: boolean; ifNoneMatchVersion?: string; ifNoneMatchMtime?: number; ifNoneMatchSize?: number },
   o: FilesOptions = {},
 ): Promise<RpcResult<"files.read">> {
   if (typeof p.path !== "string" || !p.path) throw new FilesError("bad_request", "需要 path");
@@ -1314,18 +1315,15 @@ export async function readFileSlice(
   const language =
     (Object.hasOwn(LANGUAGE, ext) ? LANGUAGE[ext] : undefined) ??
     (Object.hasOwn(LANGUAGE_BY_NAME, lowerName) ? LANGUAGE_BY_NAME[lowerName] : undefined);
-  const base = { path: rel, resolvedPath: real, size, mtime, ...(language ? { language } : {}) };
-  let fh;
+  const imgMime = Object.hasOwn(IMAGE_MIME, ext) ? IMAGE_MIME[ext] : undefined;
+  const mediaPre = !imgMime && Object.hasOwn(MEDIA_MIME, ext) ? MEDIA_MIME[ext] : undefined;
+  let rawFh;
+  try { rawFh = await open(real, "r"); } catch (e) { if (isMacDatalessError(e)) { triggerMacICloudDownload(real); throw new FilesError("not_found", ICLOUD_DATALESS_MESSAGE); } throw new FilesError("forbidden", `读不了这个文件（${(e as NodeJS.ErrnoException).code ?? "error"}）`); }
   try {
-    fh = await open(real, "r");
-  } catch (e) {
-    if (isMacDatalessError(e)) {
-      triggerMacICloudDownload(real);
-      throw new FilesError("not_found", ICLOUD_DATALESS_MESSAGE);
-    }
-    throw new FilesError("forbidden", `读不了这个文件（${(e as NodeJS.ErrnoException).code ?? "error"}）`);
-  }
-  try {
+    const cond = await evaluateConditionalFileReadHandle(rawFh, real, st, p, { path: rel, resolvedPath: real, size, mtime, maxBytes, ...(language ? { language } : {}), binary: Boolean(imgMime || mediaPre), mime: imgMime ?? mediaPre?.mime, kind: imgMime ? "image" : mediaPre?.kind, isRichBinary: Boolean(imgMime || mediaPre || (Object.hasOwn(OFFICE_MIME, ext) && ext !== "doc" && ext !== "rtf" && ext !== "odt")) });
+    if (cond.unchangedHit) return cond.unchangedHit;
+    const fh = cond.readFh;
+    const base = { path: rel, resolvedPath: real, size, mtime, ...(language ? { language } : {}), ...(cond.version ? { version: cond.version } : {}) };
     const mime = Object.hasOwn(IMAGE_MIME, ext) ? IMAGE_MIME[ext] : undefined;
     if (mime) {
       if (p.thumbnail === true) {
@@ -1524,7 +1522,7 @@ export async function readFileSlice(
       bom: hasBom,
     };
   } finally {
-    await fh.close();
+    await rawFh.close();
   }
 }
 

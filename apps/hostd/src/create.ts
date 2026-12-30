@@ -5,8 +5,9 @@ import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { HERDR_COMMANDS, type HerdrCommand, type HerdrDoc, type LaunchOption, type SpaceInfo } from "@herdr-pocket/protocol";
 import {
-  CloseTargetError, collectTerminalIdsFromRoot, editCloseDocument, findSpace, finishTerminals,
-  resolveSpaceClose, spaceCloseTerminals, terminalCloseTargets, type CloseCore,
+  assertExpectedTerminalsSubset, assertExpectedWorkspaceAgentsSubset, assertNativeSpaceCloseReply, CloseTargetError,
+  collectTerminalIdsFromRoot, editCloseDocument, findSpace, finishTerminals, parseExpectedTerminals, resolveSpaceClose,
+  spaceCloseTerminals, spaceFolderIdentity, terminalCloseTargets, type CloseCore,
 } from "./closeTargets.ts";
 export { collectTerminalIdsFromRoot } from "./closeTargets.ts";
 import type { AppNames, AppTerminalMeta, HcTerminal } from "./hc.ts";
@@ -1299,30 +1300,20 @@ export class HerdrApp {
     return { id: spaceId, name: resolvedName };
   }
 
-  /**
-   * Closes a space and ends its terminals (matching `herdr-app`'s `space.close`):
-   * uses `herdr-app do space.close` when open, falls back to mutating the `herdr-app`
-   * doc via `hc` when closed, and cleans up standalone orphan `hc` / `herdr` terminals.
-   * Never deletes any folders or files on disk.
-   */
+  /** Closes a space and ends its terminals without touching any folders or files on disk. */
   async deleteSpace(
-    opts: { spaceId?: string; spaceName?: string },
+    opts: { spaceId?: string; spaceName?: string; expectedTerminals?: readonly string[]; expectedTerminalGenerations?: Record<string, { createdMs?: number; created_ms?: number; pid?: number }> },
     hc: CloseCore,
     deps: {
       names?: AppNames;
-      herdr?: {
-        agents: Array<{ workspace_id?: string }>;
-        workspaces?: Array<{ id: string; label: string }>;
-        call: (method: string, params: unknown) => Promise<unknown>;
-      };
+      herdr?: { agents: Array<{ workspace_id?: string; terminal_id?: string }>; workspaces?: Array<{ id: string; label: string }>; call: (method: string, params: unknown) => Promise<unknown> };
     } = {},
   ): Promise<{ closedTerminals: number; spaceId?: string }> {
-    const requestedId = opts.spaceId?.trim() ?? "";
-    const name = opts.spaceName?.trim() ?? "";
+    const requestedId = opts.spaceId?.trim() ?? "", name = opts.spaceName?.trim() ?? "";
     if (!requestedId && !name) throw new CloseTargetError("bad_request", "需要提供 spaceId 或 spaceName");
-    // A real ID pins a space. Older clients sometimes copied the display name
-    // into the ID field, including display names starting with "herdr:".
-    const initial = await hc.docGet?.("herdr-app");
+    const expectedTerminals = parseExpectedTerminals(opts.expectedTerminals, opts.expectedTerminalGenerations);
+    let initial: { value: unknown; version: number } | null | undefined;
+    try { initial = await hc.docGet?.("herdr-app"); } catch { throw new CloseTargetError("internal", "无法读取空间布局，请刷新后重试"); }
     const raw = (initial?.value as { spaces?: unknown } | null)?.spaces;
     const documents: Record<string, unknown>[] | undefined = Array.isArray(raw) ? raw : undefined;
     const hasLabel = requestedId && requestedId !== name &&
@@ -1335,8 +1326,8 @@ export class HerdrApp {
       display, core: hc, names: deps.names?.spaces, bridge: deps.herdr,
     });
     if (target.kind === "workspace") {
-      const wsId = target.id;
-      const bridge = deps.herdr!;
+      const wsId = target.id, bridge = deps.herdr!;
+      assertExpectedWorkspaceAgentsSubset(expectedTerminals, bridge.agents, wsId);
       const count = bridge.agents.filter((a) => a.workspace_id === wsId).length;
       try {
         const res = await bridge.call("workspace.close", { workspace_id: wsId, close_group: true });
@@ -1347,60 +1338,64 @@ export class HerdrApp {
       return { closedTerminals: count, spaceId: `herdr:${wsId}` };
     }
 
-    const { id } = target;
-    let acknowledged = false;
+    const { id } = target, preResolvedName = name || (target.space && display(target.space)) || deps.names?.spaces.get(id) || "";
+    const expectedFolder = spaceFolderIdentity(target.space);
+    let retained = documents?.filter(s => s !== target.space) ?? [], acknowledged = false, removed: Record<string, unknown> | undefined;
+    assertExpectedTerminalsSubset(expectedTerminals, spaceCloseTerminals(hc, id, preResolvedName, target.space, target.space, retained), hc);
     if (id && (target.space || !documents)) {
-      try {
-        await this.command("space.close", { id, confirmed: true });
-        acknowledged = true;
-      } catch (e) {
+      try { assertNativeSpaceCloseReply(await this.command("space.close", { id, confirmed: true })); acknowledged = true; } catch (e) {
         if (!(e instanceof NoDesktopApp) && !isHerdrWindowClosedError(e)) throw e;
       }
     }
-    // On every CAS retry, revalidate the pinned ID and take both the removed
-    // and preserved references from the *same* document, never an earlier try.
-    let retained = documents?.filter(s => s !== target.space) ?? [];
-    const removed = target.space && id ? await editCloseDocument(hc, (doc, spaces) => {
-      retained = spaces;
-      const current = findSpace(spaces, id, name, display);
-      if (!current) return;
-      retained = spaces.filter(s => s !== current);
-      const next = { ...doc, spaces: retained };
-      if (doc.activeSpaceId === id) {
-        Object.assign(next, { activeSpaceId: retained.find(s => s && !s.machine && typeof s.id === "string")?.id ?? null });
+    // On every CAS retry, revalidate pinned ID, folder identity, and confirmed terminal subset from the *same* doc.
+    if (target.space && id) {
+      try {
+        removed = await editCloseDocument(hc, (doc, spaces) => {
+          retained = spaces;
+          const current = findSpace(spaces, id, name, display);
+          if (!current) return;
+          const curFolder = spaceFolderIdentity(current);
+          if ((expectedFolder || curFolder) && expectedFolder !== curFolder) throw new CloseTargetError("conflict", "空间目录已变化，请刷新后重试");
+          retained = spaces.filter(s => s !== current);
+          assertExpectedTerminalsSubset(expectedTerminals, spaceCloseTerminals(hc, id, name || display(current) || preResolvedName, target.space, current, retained), hc);
+          const next = { ...doc, spaces: retained };
+          if (doc.activeSpaceId === id) {
+            Object.assign(next, { activeSpaceId: retained.find(s => s && !s.machine && typeof s.id === "string")?.id ?? null });
+          }
+          return { next, receipt: current };
+        }, acknowledged ? undefined : initial);
+      } catch (e) {
+        if (acknowledged) {
+          this.invalidateSpaces();
+          if (e instanceof CloseTargetError) throw new CloseTargetError(e.code, e.message, { partial: true, spaceId: id });
+        }
+        throw e;
       }
-      return { next, receipt: current };
-    }, acknowledged ? undefined : initial) : undefined;
+    }
     if (documents && target.space && !acknowledged && !removed) {
       throw new CloseTargetError("conflict", "空间已变化，请刷新后重试");
     }
     const resolvedName = name || (target.space && display(target.space)) || deps.names?.spaces.get(id) || "";
     const doomed = spaceCloseTerminals(hc, id, resolvedName, target.space, removed, retained);
+    assertExpectedTerminalsSubset(expectedTerminals, doomed, hc, acknowledged || removed ? { partial: true, spaceId: id || undefined } : undefined);
     if (!acknowledged && !removed && !doomed.size) {
       throw new CloseTargetError("not_found", "找不到要关闭的空间，请刷新后重试");
     }
-    await finishTerminals(hc, doomed);
+    let closedTerminals = 0;
+    try { closedTerminals = await finishTerminals(hc, doomed, { id, name: resolvedName, generations: expectedTerminals?.generations }); } catch (e) {
+      if (acknowledged || removed) this.invalidateSpaces();
+      if (e instanceof CloseTargetError && (acknowledged || removed)) throw new CloseTargetError(e.code, e.message, { partial: true, spaceId: id || undefined });
+      throw e;
+    }
     this.invalidateSpaces();
-    return { closedTerminals: doomed.size, ...(id ? { spaceId: id } : {}) };
+    return { closedTerminals, ...(id ? { spaceId: id } : {}) };
   }
 
-  /**
-   * Closes a single agent/terminal tab (matching `herdr-app`'s `tab.close` / `pane.close`):
-   * - Uses `herdr-app do tab.close` (or `pane.close` for shared split panes) when `Herdr.app` is open.
-   * - Falls back to mutating the `herdr-app` doc via `hc` when `Herdr.app` is closed, pruning `localId`
-   *   from split panes and removing empty tabs cleanly while updating `activeTabId`.
-   * - Recursively collects un-kept child sub-agents, clears `herdr.space`/`herdr.tab`/`where` labels
-   *   first so `Herdr.app reconcile()` cannot resurrect the closed tab, then runs `hc.kill` and `hc.rm`.
-   */
+  /** Closes a single agent/terminal tab via `herdr-app` or `herdr-app` doc fallback + `hc` cleanup. */
   async closeAgentTerminal(
     opts: { localId: string },
     hc: CloseCore,
-    _deps: {
-      herdr?: {
-        agents: Array<{ terminal_id?: string; pane_id?: string; workspace_id?: string; tab_id?: string }>;
-        call: (method: string, params: unknown) => Promise<unknown>;
-      };
-    } = {},
+    _deps: { herdr?: { agents: Array<{ terminal_id?: string; pane_id?: string; workspace_id?: string; tab_id?: string }>; call: (method: string, params: unknown) => Promise<unknown> } } = {},
   ): Promise<{ closedTab: boolean; closedTerminals: number }> {
     const localId = opts.localId?.trim();
     if (!localId) return { closedTab: false, closedTerminals: 0 };

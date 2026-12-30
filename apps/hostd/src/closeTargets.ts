@@ -5,9 +5,13 @@ import type { HerdrAdapter } from "./herdr.ts";
 /** A verified close failure must not fall through to a second, less specific destructive action. */
 export class CloseTargetError extends Error {
   code: RpcErrorCode;
-  constructor(code: RpcErrorCode, message: string) {
+  partial?: boolean;
+  spaceId?: string;
+  constructor(code: RpcErrorCode, message: string, meta?: { partial?: boolean; spaceId?: string }) {
     super(message);
     this.code = code;
+    if (meta?.partial) this.partial = true;
+    if (meta?.spaceId) this.spaceId = meta.spaceId;
   }
 }
 
@@ -32,7 +36,12 @@ export async function editCloseDocument<T>(
 ): Promise<T | undefined> {
   if (!core.docGet) return;
   for (let attempt = 0; attempt < MAX_CLOSE_CAS_ATTEMPTS; attempt++) {
-    const snapshot = attempt === 0 && initial !== undefined ? initial : await core.docGet("herdr-app");
+    let snapshot: DocRead | null;
+    try {
+      snapshot = attempt === 0 && initial !== undefined ? initial : await core.docGet("herdr-app");
+    } catch {
+      throw new CloseTargetError("internal", "无法读取空间布局，请刷新后重试");
+    }
     if (!snapshot) {
       if (attempt) throw new CloseTargetError("conflict", "空间布局已变化，无法重新读取，请刷新后重试");
       return;
@@ -92,6 +101,16 @@ export function findSpace(
   if (match?.machine) throw new CloseTargetError("forbidden", "不能在本机关闭其他电脑的空间，请切换到所属电脑");
   if (match && name && display(match) !== name) conflict();
   return match;
+}
+
+/** Extracts the normalized root folder identity of a doc space to guard CAS retries against replacement under the same ID. */
+export function spaceFolderIdentity(space: Document | undefined): string {
+  if (!space || typeof space !== "object") return "";
+  for (const key of ["folder", "cwd", "root", "path", "dir"]) {
+    const val = space[key];
+    if (typeof val === "string" && val.trim()) return val.trim().replace(/[\\/]+$/, "");
+  }
+  return "";
 }
 
 type CloseIdentity = { kind: "workspace"; id: string } | { kind: "core"; id: string; space?: Document };
@@ -244,12 +263,66 @@ function includeDetached(
   return doomed;
 }
 
+export interface TerminalGenerationExpectation {
+  createdMs?: number;
+  pid?: number;
+}
+
+export interface ExpectedTerminalSpec {
+  allowed: Set<string>;
+  generations: Map<string, TerminalGenerationExpectation>;
+}
+
+/** True when a live terminal at the same address has a newer/different birth generation (`created_ms` or root `pid`). */
+export function isTerminalGenerationMismatch(
+  term: Pick<HcTerminal, "created_ms" | "pid"> | undefined,
+  expected: TerminalGenerationExpectation | undefined,
+): boolean {
+  if (!term || !expected) return false;
+  if (typeof expected.createdMs === "number" && typeof term.created_ms === "number" && term.created_ms !== expected.createdMs) {
+    return true;
+  }
+  if (typeof expected.pid === "number" && typeof term.pid === "number" && term.pid !== expected.pid) {
+    return true;
+  }
+  return false;
+}
+
 /** Only the final, verified receipt is destructive. Never re-expand a stale child graph here. */
-export async function finishTerminals(core: CloseCore, doomed: ReadonlySet<string>): Promise<void> {
+export async function finishTerminals(
+  core: CloseCore,
+  doomed: ReadonlySet<string>,
+  expectedOwner?: { id?: string; name?: string; generations?: ReadonlyMap<string, TerminalGenerationExpectation> },
+): Promise<number> {
+  const killed: string[] = [];
   const results = await Promise.allSettled([...doomed].map(async (addr) => {
-    const labels = core.terminals.get(addr)?.labels;
+    const before = core.terminals.get(addr);
+    const labels = before?.labels;
+    const expectedId = expectedOwner?.id || (before ? spaceKey(before) : "");
+    const expectedWhere = expectedOwner?.name || (before ? whereName(before) : "");
+    const beforeCreatedMs = typeof before?.created_ms === "number" ? before.created_ms : undefined;
+    const beforePid = typeof before?.pid === "number" ? before.pid : undefined;
+    const expectedGen = expectedOwner?.generations?.get(addr);
+    if (isTerminalGenerationMismatch(before, expectedGen)) return;
     const clear = { "herdr.space": "", "herdr.tab": "", where: "" };
     await core.label?.(addr, clear).catch(() => {});
+    // Re-check live ownership AND terminal generation right before kill: if the terminal moved to
+    // another space OR the address was reused by a newer terminal instance while clearing labels was
+    // in flight, abort rather than killing the new terminal.
+    const liveAfter = core.terminals.get(addr);
+    if (liveAfter) {
+      const liveOwner = spaceKey(liveAfter);
+      const liveWhere = whereName(liveAfter);
+      const whereMoved = Boolean(expectedWhere && liveWhere && liveWhere !== expectedWhere);
+      const reassigned = expectedId
+        ? Boolean((liveOwner && liveOwner !== expectedId) || (!liveOwner && whereMoved))
+        : Boolean(liveOwner || whereMoved);
+      const reusedDuringLabel =
+        (beforeCreatedMs !== undefined && typeof liveAfter.created_ms === "number" && liveAfter.created_ms !== beforeCreatedMs) ||
+        (beforePid !== undefined && typeof liveAfter.pid === "number" && liveAfter.pid !== beforePid) ||
+        isTerminalGenerationMismatch(liveAfter, expectedGen);
+      if (reassigned || reusedDuringLabel) return;
+    }
     try {
       await core.kill(addr);
     } catch (err) {
@@ -263,10 +336,135 @@ export async function finishTerminals(core: CloseCore, doomed: ReadonlySet<strin
         throw err;
       }
     }
-    await core.rm?.(addr).catch(() => {});
+    killed.push(addr);
   }));
   const failures = results.filter((r) => r.status === "rejected").length;
-  if (failures) throw new CloseTargetError("internal", `仍有 ${failures} 个终端未能关闭，请刷新后重试`);
+  if (failures) {
+    // Do not block error reporting on slow cleanup of other already-killed terminals.
+    if (killed.length && core.rm) {
+      void Promise.resolve().then(() => Promise.resolve()).then(() => Promise.allSettled(killed.map((addr) => core.rm?.(addr).catch(() => {}))));
+    }
+    throw new CloseTargetError("internal", `仍有 ${failures} 个终端未能关闭，请刷新后重试`, { partial: true });
+  }
+  if (killed.length && core.rm) {
+    await Promise.allSettled(killed.map((addr) => core.rm!(addr).catch(() => {})));
+  }
+  return killed.length;
+}
+
+function normalizeExpectedTerminalAddress(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const hcIdx = trimmed.indexOf("/hc:");
+  const herdrIdx = hcIdx < 0 ? trimmed.indexOf("/herdr:") : -1;
+  if (hcIdx >= 0) return trimmed.slice(hcIdx + 4).trim();
+  if (herdrIdx >= 0) return trimmed.slice(herdrIdx + 7).trim();
+  if (trimmed.startsWith("hc:")) return trimmed.slice(3).trim();
+  if (trimmed.startsWith("herdr:")) return trimmed.slice(6).trim();
+  return trimmed;
+}
+
+/**
+ * Normalizes optional client-confirmed terminal IDs and optional per-terminal birth generations
+ * (`createdMs` / `created_ms`, `pid`). Returns `null` when omitted (legacy clients), or an
+ * `ExpectedTerminalSpec` (including empty `allowed` when the user confirmed an empty space).
+ */
+export function parseExpectedTerminals(raw: unknown, rawGenerations?: unknown): ExpectedTerminalSpec | null {
+  if (raw === undefined && rawGenerations === undefined) return null;
+  if (raw !== undefined && !Array.isArray(raw)) {
+    throw new CloseTargetError("bad_request", "空间成员校验参数无效，请刷新后重试");
+  }
+  const allowed = new Set<string>();
+  const generations = new Map<string, TerminalGenerationExpectation>();
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      if (typeof item === "string") {
+        const local = normalizeExpectedTerminalAddress(item);
+        if (local) allowed.add(local);
+      } else if (item && typeof item === "object" && !Array.isArray(item)) {
+        const rec = item as Record<string, unknown>;
+        const rawId = typeof rec.id === "string" ? rec.id : typeof rec.address === "string" ? rec.address : "";
+        const local = normalizeExpectedTerminalAddress(rawId);
+        if (!local) throw new CloseTargetError("bad_request", "空间成员校验参数无效，请刷新后重试");
+        allowed.add(local);
+        const cm = typeof rec.createdMs === "number" ? rec.createdMs : typeof rec.created_ms === "number" ? rec.created_ms : undefined;
+        const p = typeof rec.pid === "number" ? rec.pid : undefined;
+        if (cm !== undefined || p !== undefined) generations.set(local, { ...(cm !== undefined ? { createdMs: cm } : {}), ...(p !== undefined ? { pid: p } : {}) });
+      } else {
+        throw new CloseTargetError("bad_request", "空间成员校验参数无效，请刷新后重试");
+      }
+    }
+  }
+  if (rawGenerations !== undefined) {
+    if (!rawGenerations || typeof rawGenerations !== "object" || Array.isArray(rawGenerations)) {
+      throw new CloseTargetError("bad_request", "空间成员代次校验参数无效，请刷新后重试");
+    }
+    for (const [k, v] of Object.entries(rawGenerations as Record<string, unknown>)) {
+      const local = normalizeExpectedTerminalAddress(k);
+      if (!local || !v || typeof v !== "object" || Array.isArray(v)) continue;
+      const rec = v as Record<string, unknown>;
+      const cm = typeof rec.createdMs === "number" && Number.isFinite(rec.createdMs)
+        ? rec.createdMs
+        : typeof rec.created_ms === "number" && Number.isFinite(rec.created_ms)
+          ? rec.created_ms
+          : undefined;
+      const p = typeof rec.pid === "number" && Number.isFinite(rec.pid) ? rec.pid : undefined;
+      if (cm !== undefined || p !== undefined) {
+        if (raw === undefined) allowed.add(local);
+        generations.set(local, { ...(cm !== undefined ? { createdMs: cm } : {}), ...(p !== undefined ? { pid: p } : {}) });
+      }
+    }
+  }
+  return { allowed, generations };
+}
+
+/**
+ * Conditional membership + generation guard: rejects closing whenever ANY terminal in `doomed` was
+ * NOT in the user-confirmed set OR its address was reused by a newer terminal (`created_ms` / `pid`).
+ * Pure removals / move-aways (`doomed ⊆ allowed`) and ordinary status changes of the same terminal instance remain allowed.
+ */
+export function assertExpectedTerminalsSubset(
+  expected: ExpectedTerminalSpec | null,
+  doomed: ReadonlySet<string>,
+  core?: Pick<CloseCore, "terminals">,
+  opts?: { partial?: boolean; spaceId?: string },
+): void {
+  if (!expected) return;
+  for (const addr of doomed) {
+    if (!expected.allowed.has(addr)) {
+      throw new CloseTargetError("conflict", "空间内新增或更换了运行中的终端，请刷新后重新确认", opts);
+    }
+    if (core && isTerminalGenerationMismatch(core.terminals.get(addr), expected.generations.get(addr))) {
+      throw new CloseTargetError("conflict", "空间内已有重新创建的终端，请刷新后重新确认", opts);
+    }
+  }
+}
+
+export function assertExpectedWorkspaceAgentsSubset(
+  expected: ExpectedTerminalSpec | null,
+  agents: readonly { workspace_id?: string; terminal_id?: string }[],
+  wsId: string,
+): void {
+  if (!expected) return;
+  for (const agent of agents) {
+    if (agent.workspace_id !== wsId) continue;
+    const id = typeof agent.terminal_id === "string" ? agent.terminal_id.trim() : "";
+    if (!id || !expected.allowed.has(id)) {
+      throw new CloseTargetError("conflict", "空间内新增或更换了运行中的终端，请刷新后重新确认");
+    }
+  }
+}
+
+/** Rejects explicit `false` or `{ ok: false }` business refusals returned by `herdr-app do space.close`. */
+export function assertNativeSpaceCloseReply(reply: unknown): void {
+  if (reply === false) {
+    throw new CloseTargetError("conflict", "关闭空间被桌面端拒绝");
+  }
+  if (reply && typeof reply === "object" && (reply as { ok?: unknown }).ok === false) {
+    const rawMsg = (reply as { message?: unknown }).message;
+    const msg = typeof rawMsg === "string" && rawMsg.trim() ? rawMsg.trim() : "关闭空间被桌面端拒绝";
+    throw new CloseTargetError("conflict", msg);
+  }
 }
 
 /** Accept an exact terminal mapping or a direct pane address, never an unrelated row by position. */
