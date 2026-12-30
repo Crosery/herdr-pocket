@@ -105,7 +105,9 @@ import {
 } from "@herdr-pocket/protocol";
 import { VERSION } from "@herdr-pocket/update";
 import { Store, type PairCodeRow } from "./store.ts";
-import { authenticateRequest, sameViewer, canMutateTeaFederationConfig, readHttpBody as readBody, readHttpJson as readJson, safeEqual, toLegacyAuth } from "./httpAuth.ts";
+import { authenticateDeviceBearerOnly, authenticateRequest, sameViewer, canMutateTeaFederationConfig, readHttpBody as readBody, readHttpJson as readJson, safeEqual, toLegacyAuth } from "./httpAuth.ts";
+import { StreamTicketStore, handleStreamTicketRequest, selectWsSubprotocol, streamEndpointForPath, type StreamTicketEndpoint } from "./streamTickets.ts";
+import { normalizeTelemetryPlatform, resolvePersistedDevicePlatform } from "./telemetryPersistence.ts";
 import { OfficialServerController, type OfficialServerOptions } from "./officialServerController.ts"; import { OPAQUE_TENANT_DENIAL_MESSAGE, TenantAccessGuard } from "./tenantAccessGuard.ts"; import type { TenantId } from "./tenantIsolation.ts";
 import type { RelayBinaryPortalQueue } from "./binaryPortalQueue.ts";
 import { disposeStreamPortalQueues, ensureStreamBinaryPortalQueue, ensureStreamJsonPortalQueue, isJsonPortalFrameKeyframe, type RelayJsonPortalQueue } from "./portalJsonQueue.ts";
@@ -184,7 +186,7 @@ import { ConfigError, ConfigStore, Sealer, type ConnectorSecretRecord, type Effe
 import { isPromptId, promptView, promptViews, setPromptEdits } from "./assistant/prompts.ts";
 import { startCall, endAllCalls, type LiveConfig } from "./assistant/live.ts";
 import type { WebSearchConfig } from "./assistant/websearch.ts";
-import { EventLog, levelsFrom, parseSince, type EventInput } from "./eventlog.ts";
+import { EventLog, buildEventLogQuery, parseSince, type EventInput } from "./eventlog.ts";
 import { adminPage, adminAsset, setAdminDistDir } from "./admin.ts";
 import { webAsset, webPage, setWebDistDir } from "./web/index.ts";
 import {
@@ -695,6 +697,7 @@ export class Relay {
   private dictation: TranscribeLimiter;
   private releases: ReleaseCache;
   private stun: RelayStunController;
+  private readonly streamTickets = new StreamTicketStore();
   private ownUiBundleSynced = false;
 
   private opts: RelayOptions;
@@ -704,7 +707,7 @@ export class Relay {
     this.dictation = new TranscribeLimiter(opts.transcribeLimits?.perMinute, opts.transcribeLimits?.concurrent);
     this.store = new Store(opts.dbPath);
     const journal = opts.log ?? ((m: string) => console.log(`[relay] ${m}`));
-    this.events = new EventLog(this.store, { journal, deviceName: (id) => (id === "relay" ? "relay" : this.store.getDevice(id)?.name) });
+    this.events = new EventLog(this.store, { journal, deviceName: (id) => (id === "relay" ? "relay" : this.store.getDevice(id)?.name), relayVersion: VERSION, onTelemetryEvent: (ev) => { this.official?.telemetry.recordInternal(ev); } });
     // Plain lines ("paired ...", "live: ...") are events too: kind from their prefix, trouble from their words.
     this.log = (m) => this.events.record(plainEvent(m));
     this.stun = createRelayStunController({ stunPort: opts.stunPort, stunHost: opts.stunHost, stunPublicUrls: opts.stunPublicUrls, log: this.log });
@@ -736,6 +739,7 @@ export class Relay {
     this.wss = new WebSocketServer({
       noServer: true,
       maxPayload: 32 * 1024 * 1024,
+      handleProtocols: selectWsSubprotocol,
       perMessageDeflate: {
         serverNoContextTakeover: true,
         clientNoContextTakeover: true,
@@ -756,7 +760,7 @@ export class Relay {
         }
       }
     });
-    this.notifyWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+    this.notifyWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024, handleProtocols: selectWsSubprotocol });
     this.heartbeatAnchor = performance.now();
     // Keys and prompt edits are sealed with a key in a file of its own next to the database.
     const memory = opts.dbPath === ":memory:" || opts.dbPath.startsWith("file::memory:");
@@ -1957,6 +1961,11 @@ export class Relay {
       return;
     }
 
+    if (req.method === "POST" && path === "/v1/auth/stream-ticket") {
+      await handleStreamTicketRequest(req, res, { authenticateDeviceBearer: (r) => authenticateDeviceBearerOnly(r, (t) => this.store.deviceByToken(t)), readBody, tickets: this.streamTickets });
+      return;
+    }
+
     if (await this.official.handleHttp(req, res, path, url)) return;
     // Everything below needs a device token (or the admin token where noted).
     const auth = this.authenticate(req, url);
@@ -2142,8 +2151,16 @@ export class Relay {
           sendError(res, 400, "bad_request", "需要 entries 数组（太大也会被拒，每批最多 200 条）");
           return;
         }
-        try { sendJson(res, 200, { stored: this.events.ingest(auth, body.entries) }); }
-        catch { sendError(res, 503, "internal", "日志写入失败，请稍后重试"); }
+        try {
+          sendJson(res, 200, {
+            stored: this.events.ingest(auth, body.entries, {
+              userAgent: typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : undefined,
+              appVersionHeader: typeof req.headers["x-pocket-app-version"] === "string" ? req.headers["x-pocket-app-version"] : undefined,
+            }),
+          });
+        } catch {
+          sendError(res, 503, "internal", "日志写入失败，请稍后重试");
+        }
         return;
       }
       if (req.method === "GET") {
@@ -3959,27 +3976,7 @@ export class Relay {
     });
   }
 
-  private logQuery(q: URLSearchParams) {
-    const now = Date.now();
-    let device = q.get("device")?.trim() || undefined;
-    if (device && !this.store.getDevice(device)) {
-      const all = this.store.listDevices();
-      const want = device.toLowerCase();
-      device = (all.find((d) => d.name.toLowerCase() === want) ?? all.find((d) => d.name.toLowerCase().includes(want)))?.id ?? device;
-    }
-    const after = Number(q.get("after"));
-    return {
-      since: parseSince(q.get("since"), now) ?? (Number.isFinite(after) && after > 0 ? undefined : now - 3_600_000),
-      until: parseSince(q.get("until"), now),
-      after: Number.isFinite(after) && after > 0 ? after : undefined,
-      device,
-      source: ["relay", "host", "viewer"].includes(q.get("source") ?? "") ? q.get("source")! : undefined,
-      kind: q.get("kind")?.trim().slice(0, 40) || undefined,
-      levels: levelsFrom(q.get("level") as LogLevel | null),
-      text: q.get("text")?.trim().slice(0, 80) || undefined,
-      limit: Math.min(Math.max(Number(q.get("limit")) || 200, 1), 2000),
-    };
-  }
+  private logQuery(q: URLSearchParams) { return buildEventLogQuery(q, this.store); }
 
   /** What the control panel shows at the top: health and how the relay is set up (never keys). */
   private overview() {
@@ -5731,7 +5728,7 @@ export class Relay {
   private removeDevice(id: string, why: string): boolean {
     const removedTenant = this.official.tenants.getDeviceTenant(id); this.paired.delete(id);
     if (!this.store.deleteDevice(id)) return false;
-    this.official.tenants.deleteDeviceBinding(id); this.portalStreams.revokeDevice(id); cancelRelayHostGrace(this, id, (oldConn: Conn) => this.endStreams(oldConn));
+    this.official.tenants.deleteDeviceBinding(id); this.portalStreams.revokeDevice(id); this.streamTickets.revokeDevice(id); cancelRelayHostGrace(this, id, (oldConn: Conn) => this.endStreams(oldConn));
     this.log(`removed ${id}: ${why}`);
     const hc = this.hostConns.get(id);
     if (hc) {
@@ -5758,11 +5755,12 @@ export class Relay {
     return true;
   }
 
-  private authenticate(req: IncomingMessage, url: URL): Device | "admin" | null {
+  private authenticate(req: IncomingMessage, url: URL, streamEndpoint?: StreamTicketEndpoint): Device | "admin" | null {
     return toLegacyAuth(
       authenticateRequest(req, url, {
         adminToken: this.opts.adminToken,
         deviceByToken: (token) => this.store.deviceByToken(token),
+        ...(streamEndpoint ? { streamEndpoint, consumeStreamTicket: (t, ep) => this.streamTickets.consume(t, ep, (id) => this.store.getDevice(id)) } : {}),
       }),
     );
   }
@@ -5917,11 +5915,12 @@ export class Relay {
       return;
     }
     const path = url.pathname.replace(/\/+$/, "");
-    if (path !== "/v1/ws" && path !== "/v1/notify" && path !== "/v1/assistant/live") {
+    const streamEndpoint = streamEndpointForPath(path);
+    if (!streamEndpoint) {
       socket.end("HTTP/1.1 404 Not Found\r\n\r\n");
       return;
     }
-    const auth = this.authenticate(req, url);
+    const auth = this.authenticate(req, url, streamEndpoint);
     if (!auth || auth === "admin") {
       socket.end("HTTP/1.1 401 Unauthorized\r\n\r\n");
       return;
@@ -6068,31 +6067,22 @@ export class Relay {
     if (!this.isActiveConn(conn)) return;
     switch (frame.type) {
       case "hello": {
-        conn.device.platform = str(frame.platform, 32) ?? conn.device.platform;
+        conn.device.platform = resolvePersistedDevicePlatform(str(frame.platform, 32), { existingPlatform: conn.device.platform, deviceName: conn.device.name }) ?? conn.device.platform;
         conn.device.sources = Array.isArray(frame.sources) ? frame.sources.slice(0, 8) : undefined;
-        conn.device.version = str(frame.appVersion, 32);
+        conn.device.version = str(frame.appVersion, 32) ?? conn.device.version;
         conn.device.appBuild = str(frame.appBuild, 32);
         if (conn.device.kind === "host") {
           conn.device.tools = publicVersions(frame.tools);
           conn.device.capabilities = hostCapabilities(frame.capabilities);
         }
-        this.store.touch(conn.device.id, conn.device.platform);
-        const versionLabel = conn.device.appBuild
-          ? `${conn.device.version ?? "?"} (${conn.device.appBuild})`
-          : (conn.device.version ?? "?");
+        this.store.touch(conn.device.id, conn.device.platform, conn.device.version);
+        const telPlatform = normalizeTelemetryPlatform(conn.device.platform, { deviceName: conn.device.name });
+        if (telPlatform && conn.device.version) this.official.telemetry.recordInternal({ event: "ws.connect", durationMs: 0, platform: telPlatform, appVersion: conn.device.version.replace(/^v/i, "") });
+        const versionLabel = conn.device.appBuild ? `${conn.device.version ?? "?"} (${conn.device.appBuild})` : (conn.device.version ?? "?");
         this.events.record({
-          kind: "device",
-          level: "debug",
-          msg: `hello "${conn.device.name}" ${versionLabel} ${conn.device.platform ?? ""}`.trim(),
-          device: conn.device.id,
-          ...(conn.device.version || conn.device.appBuild
-            ? {
-                data: {
-                  ...(conn.device.version ? { appVersion: conn.device.version } : {}),
-                  ...(conn.device.appBuild ? { appBuild: conn.device.appBuild } : {}),
-                },
-              }
-            : {}),
+          kind: "device", level: "debug", msg: `hello "${conn.device.name}" ${versionLabel} ${conn.device.platform ?? ""}`.trim(),
+          device: conn.device.id, platform: conn.device.platform, appVersion: conn.device.version,
+          ...(conn.device.version || conn.device.appBuild ? { data: { ...(conn.device.version ? { appVersion: conn.device.version } : {}), ...(conn.device.appBuild ? { appBuild: conn.device.appBuild } : {}) } } : {}),
         });
         this.broadcast({ type: "device", seq: ++this.seq, device: this.decorate(conn.device) });
         return;

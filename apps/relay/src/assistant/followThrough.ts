@@ -135,10 +135,21 @@ export interface DelegatedFollowUpAuditRecord {
   settledAt: number;
 }
 
+export interface WakeBudgetLease {
+  readonly pool: WakeBudgetPool;
+  readonly ts: number;
+  /** Refunds this reserved budget slot when a wake was suppressed, skipped, empty, timed out, or cancelled. */
+  release: () => void;
+  /** Marks this budget slot permanently committed (delivered to user). */
+  commit: () => void;
+}
+
 /**
  * Isolated two-pool wake rate limiter.
  * Ambient `background` storms can exhaust the background ceiling without ever starving
  * `user_delegated` follow-through wakes. Explicit zero ceilings (`0`) are respected by both pools.
+ * Supports lease-based reserve/commit/release so suppressed bare-stopped or cancelled wakes
+ * never consume user-visible budget.
  */
 export class WakeBudgetGate {
   private readonly now: () => number;
@@ -157,24 +168,49 @@ export class WakeBudgetGate {
     this.userDelegatedPerDay = opts.userDelegatedPerDay ?? USER_DELEGATED_WAKES_PER_DAY;
   }
 
-  tryConsume(pool: WakeBudgetPool): boolean {
+  canConsume(pool: WakeBudgetPool): boolean {
     if (this.backgroundPerHour === 0 || this.backgroundPerDay === 0) return false;
     const t = this.now();
     if (pool === "user_delegated") {
       this.userDelegatedTimes = this.userDelegatedTimes.filter((x) => x <= t && t - x < WAKE_WINDOW_DAY_MS);
       if (this.userDelegatedTimes.length >= this.userDelegatedPerDay) return false;
       const inHour = this.userDelegatedTimes.filter((x) => x <= t && t - x < WAKE_WINDOW_HOUR_MS).length;
-      if (inHour >= this.userDelegatedPerHour) return false;
-      this.userDelegatedTimes.push(t);
-      return true;
+      return inHour < this.userDelegatedPerHour;
     }
     const hourCap = this.backgroundPerHour ?? BACKGROUND_WAKES_PER_HOUR_DEFAULT;
     const dayCap = this.backgroundPerDay ?? BACKGROUND_WAKES_PER_DAY_DEFAULT;
     this.backgroundTimes = this.backgroundTimes.filter((x) => x <= t && t - x < WAKE_WINDOW_DAY_MS);
     if (this.backgroundTimes.length >= dayCap) return false;
     const inHour = this.backgroundTimes.filter((x) => x <= t && t - x < WAKE_WINDOW_HOUR_MS).length;
-    if (inHour >= hourCap) return false;
-    this.backgroundTimes.push(t);
+    return inHour < hourCap;
+  }
+
+  acquireLease(pool: WakeBudgetPool): WakeBudgetLease | null {
+    if (!this.canConsume(pool)) return null;
+    const t = this.now();
+    const list = pool === "user_delegated" ? this.userDelegatedTimes : this.backgroundTimes;
+    list.push(t);
+    let settled = false;
+    return {
+      pool,
+      ts: t,
+      commit: () => {
+        settled = true;
+      },
+      release: () => {
+        if (settled) return;
+        settled = true;
+        const target = pool === "user_delegated" ? this.userDelegatedTimes : this.backgroundTimes;
+        const idx = target.lastIndexOf(t);
+        if (idx >= 0) target.splice(idx, 1);
+      },
+    };
+  }
+
+  tryConsume(pool: WakeBudgetPool): boolean {
+    const lease = this.acquireLease(pool);
+    if (!lease) return false;
+    lease.commit();
     return true;
   }
 

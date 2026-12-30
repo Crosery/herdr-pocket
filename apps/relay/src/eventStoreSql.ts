@@ -50,7 +50,7 @@ export function putEventsAtomicSql(db: DatabaseSync, rows: EventRow[]): void {
     "INSERT OR IGNORE INTO event_dedup (device, dedup_key, ts) VALUES (?, ?, ?)",
   );
   const insertEvent = db.prepare(
-    "INSERT INTO events (ts, source, device, kind, level, msg, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    "INSERT INTO events (ts, source, device, kind, level, msg, data, platform, app_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
   );
   db.exec("BEGIN IMMEDIATE");
   try {
@@ -60,7 +60,7 @@ export function putEventsAtomicSql(db: DatabaseSync, rows: EventRow[]): void {
         const res = insertDedup.run(r.device, dedupKey, r.ts) as { changes?: number | bigint };
         if (Number(res.changes ?? 0) === 0) continue;
       }
-      insertEvent.run(r.ts, r.source, r.device ?? null, r.kind, r.level, r.msg, r.data ?? null);
+      insertEvent.run(r.ts, r.source, r.device ?? null, r.kind, r.level, r.msg, r.data ?? null, r.platform ?? null, r.appVersion ?? null);
     }
     db.exec("COMMIT");
   } catch (err) {

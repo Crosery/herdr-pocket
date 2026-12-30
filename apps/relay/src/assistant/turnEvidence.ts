@@ -1,6 +1,5 @@
 import { usageLogSuffix, usageTelemetryData } from "./turnUsage.ts";
 import type { LlmUsage } from "./llm.ts";
-import { clip, oneLine } from "./speech.ts";
 import type { AssistantActionState, AssistantTraceStep } from "@herdr-pocket/protocol";
 import type { EventInput } from "../eventlog.ts";
 import { evaluateHumanLikeness } from "./humanLikeness.ts";
@@ -70,30 +69,108 @@ export function scheduleReplyTelemetry(
   });
 }
 
+export function classifyTurnErrorCode(err: unknown): string {
+  if (err && typeof err === "object") {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === "string" && /^[a-z0-9_.-]{1,48}$/i.test(code.trim())) {
+      return code.trim().toLowerCase();
+    }
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  const lower = msg.toLowerCase();
+  if (lower.includes("first_token_timeout")) return "first_token_timeout";
+  if (lower.includes("empty_reply")) return "empty_reply";
+  if (lower.includes("cancelled") || lower.includes("abort")) return "cancelled";
+  if (/timeout|timed out|超时/.test(lower)) return "timeout";
+  if (/\b429\b|rate[ _-]?limit|quota/.test(lower)) return "rate_limit";
+  if (/\b401\b|\b403\b|auth_required|unauthorized/.test(lower)) return "auth_error";
+  if (/\b5\d\d\b|bad gateway|unavailable/.test(lower)) return "upstream_5xx";
+  if (/no displayable answer/.test(lower)) return "empty_reply";
+  return "turn_error";
+}
+
+function charLen(text?: string): number | undefined {
+  return typeof text === "string" ? Array.from(text).length : undefined;
+}
+
+/**
+ * Structured metadata-only `assistant.turn` event (M-01).
+ * Never writes raw user prompts or assistant prose into the global `events` table.
+ */
 export function textTurnEvent(
-  who: string, totalMs: number,
+  who: string,
+  totalMs: number,
   run: Pick<Evidence, "tools" | "guard"> & {
-    ttftMs: number | null; usage?: LlmUsage; effectiveEffort?: string; configuredEffort?: string;
+    ttftMs: number | null;
+    usage?: LlmUsage;
+    effectiveEffort?: string;
+    configuredEffort?: string;
   },
   sample?: { asked: string; said: string },
+  opts?: { label?: string; occasion?: "text" | "call" | "external_im"; extraCounts?: { sayChars?: number; keepChars?: number } },
 ): EventInput {
-  const excerpt = sample ? ': "' + clip(oneLine(sample.asked), 120) + '" -> "' + clip(oneLine(sample.said), 120) + '"' : "";
   const ttftMs = run.ttftMs;
   const effortSuffix = run.effectiveEffort ? ` effort=${run.effectiveEffort}` : "";
+  const askedChars = charLen(sample?.asked);
+  const saidChars = opts?.extraCounts?.sayChars ?? charLen(sample?.said);
+  const keepChars = opts?.extraCounts?.keepChars;
+  const label = opts?.label ?? `text from ${who}`;
+  const lenSuffix = [
+    askedChars !== undefined ? `in=${askedChars}` : "",
+    saidChars !== undefined ? `out=${saidChars}` : "",
+    keepChars !== undefined ? `keep=${keepChars}` : "",
+    `tools=${run.tools.length}`,
+  ]
+    .filter(Boolean)
+    .join(" ");
   return {
     kind: "assistant.turn",
-    msg: `text from ${who} ${totalMs}ms ttft=${ttftMs ?? "null"}ms${effortSuffix}${usageLogSuffix(run.usage)}${excerpt}`,
+    msg: `${label} ${totalMs}ms ttft=${ttftMs ?? "null"}ms${effortSuffix} ${lenSuffix}${usageLogSuffix(run.usage)}`,
     data: {
-      occasion: "text",
+      occasion: opts?.occasion ?? "text",
       from: who,
       ms: totalMs,
       totalMs,
       ttftMs,
+      toolCount: run.tools.length,
+      guardCount: run.guard.length,
+      ...(askedChars !== undefined ? { askedChars } : {}),
+      ...(saidChars !== undefined ? { saidChars } : {}),
+      ...(keepChars !== undefined ? { keepChars } : {}),
       ...(run.configuredEffort ? { configuredEffort: run.configuredEffort } : {}),
       ...(run.effectiveEffort ? { effectiveEffort: run.effectiveEffort } : {}),
       ...usageTelemetryData(run.usage),
       tools: run.tools.join(",") || undefined,
       guard: run.guard.join(",") || undefined,
+    },
+  };
+}
+
+/** Structured metadata-only failed/timed-out `assistant.turn` event (M-01). */
+export function failedTurnEvent(input: {
+  label: string;
+  level: "warn" | "error";
+  occasion: "text" | "call" | "external_im";
+  totalMs: number;
+  ttftMs: number | null;
+  errorCode: string;
+  askedChars?: number;
+  configuredEffort?: string;
+  effectiveEffort?: string;
+}): EventInput {
+  return {
+    kind: "assistant.turn",
+    level: input.level,
+    msg: `${input.label} (${input.errorCode}) after ${input.totalMs}ms`,
+    data: {
+      occasion: input.occasion,
+      errorCode: input.errorCode,
+      ms: input.totalMs,
+      totalMs: input.totalMs,
+      ttftMs: input.ttftMs,
+      ...(input.askedChars !== undefined ? { askedChars: input.askedChars } : {}),
+      ...(input.configuredEffort ? { configuredEffort: input.configuredEffort } : {}),
+      ...(input.effectiveEffort ? { effectiveEffort: input.effectiveEffort } : {}),
     },
   };
 }

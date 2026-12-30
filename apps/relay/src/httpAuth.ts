@@ -13,16 +13,27 @@ import { timingSafeEqual } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import type { Device } from "@herdr-pocket/protocol";
 
+import {
+  extractWsSubprotocolCredential,
+  type StreamTicketEndpoint,
+} from "./streamTickets.ts";
+
 const BEARER_PREFIX = "Bearer ";
 
 export type AuthContext =
   | { readonly kind: "admin"; readonly source: "bearer" }
-  | { readonly kind: "device"; readonly device: Device; readonly source: "bearer" | "query" }
+  | {
+      readonly kind: "device";
+      readonly device: Device;
+      readonly source: "bearer" | "subprotocol" | "ticket" | "query";
+    }
   | { readonly kind: "none" };
 
 export interface AuthenticateRequestDeps {
   readonly adminToken?: string;
   readonly deviceByToken: (token: string) => Device | null;
+  readonly consumeStreamTicket?: (ticket: string, endpoint: StreamTicketEndpoint) => Device | null;
+  readonly streamEndpoint?: StreamTicketEndpoint;
 }
 
 /** Constant-time string comparison for bearer tokens and secrets. */
@@ -60,11 +71,24 @@ export function authenticateAdminBearerOnly(
 }
 
 /**
+ * Authenticates a paired device strictly from `Authorization: Bearer <deviceToken>`.
+ * Never accepts `adminToken`, URL query `?token=`, or subprotocols.
+ */
+export function authenticateDeviceBearerOnly(
+  req: IncomingMessage,
+  deviceByToken: (token: string) => Device | null,
+): Device | null {
+  const bearer = extractBearerToken(req);
+  if (!bearer) return null;
+  return deviceByToken(bearer);
+}
+
+/**
  * Authenticates an incoming HTTP or WebSocket upgrade request:
- * - When `Authorization: Bearer <token>` is present, checks `adminToken` first and
- *   then `deviceByToken` (never falls back to `?token=`).
- * - When no Bearer header is present, checks `?token=` ONLY against `deviceByToken`
- *   (NEVER against `adminToken`).
+ * 1. `Authorization: Bearer <token>` (checks `adminToken` first, then `deviceByToken`; never falls back).
+ * 2. `Sec-WebSocket-Protocol` (`herdr-ticket.<ticket>` or `herdr-auth.<deviceToken>`; device-only).
+ * 3. URL query `?ticket=<hst_...>` (short-lived single-use stream ticket; device-only).
+ * 4. Legacy URL query `?token=<hp_...>` (backward compatibility only; NEVER accepted for `adminToken`).
  */
 export function authenticateRequest(
   req: IncomingMessage,
@@ -79,6 +103,28 @@ export function authenticateRequest(
     }
     const device = deps.deviceByToken(bearer);
     return device ? { kind: "device", device, source: "bearer" } : { kind: "none" };
+  }
+
+  const subCred = extractWsSubprotocolCredential(req);
+  if (subCred) {
+    if (subCred.kind === "ticket") {
+      if (deps.streamEndpoint && deps.consumeStreamTicket) {
+        const device = deps.consumeStreamTicket(subCred.value, deps.streamEndpoint);
+        if (device) return { kind: "device", device, source: "ticket" };
+      }
+      return { kind: "none" };
+    }
+    const device = deps.deviceByToken(subCred.value);
+    return device ? { kind: "device", device, source: "subprotocol" } : { kind: "none" };
+  }
+
+  const queryTicket = url.searchParams.get("ticket")?.trim() ?? "";
+  if (queryTicket) {
+    if (deps.streamEndpoint && deps.consumeStreamTicket) {
+      const device = deps.consumeStreamTicket(queryTicket, deps.streamEndpoint);
+      if (device) return { kind: "device", device, source: "ticket" };
+    }
+    return { kind: "none" };
   }
 
   const queryToken = url.searchParams.get("token")?.trim() ?? "";

@@ -17,6 +17,7 @@ import { Sealer } from "./assistant/configstore.ts";
 import { PluginSetupStore } from "./assistant/pluginSetupStore.ts";
 import { TeaStore } from "./teaStore.ts";
 import { ensureEventDedupTableSql, hasEventDedupSql, pruneEventDedupSql, putEventsAtomicSql } from "./eventStoreSql.ts";
+import { pruneEventsTieredSql, type TieredEventPruneOptions, type TieredEventPruneResult } from "./eventRetention.ts";
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
 import {
@@ -54,6 +55,8 @@ export interface EventRow {
   data?: string;
   /** Optional idempotency key (`_run:_seq`) persisted atomically with the event row. */
   dedupKey?: string;
+  platform?: string;
+  appVersion?: string;
 }
 
 export interface EventQuery {
@@ -65,6 +68,8 @@ export interface EventQuery {
   kind?: string;
   levels?: string[];
   text?: string;
+  platform?: string;
+  appVersion?: string;
   limit?: number;
 }
 
@@ -73,6 +78,7 @@ interface DeviceRow {
   name: string;
   kind: string;
   platform: string | null;
+  app_version?: string | null;
   token_hash: string;
   created_at: number;
   last_seen_at: number;
@@ -106,7 +112,6 @@ export class Store {
   readonly pluginSetup: PluginSetupStore;
   private fallbackSealer?: Sealer;
   private readonly deviceByIdStmt: ReturnType<DatabaseSync["prepare"]>;
-  private insertEventStmt: ReturnType<DatabaseSync["prepare"]> | null = null;
 
   /** Immutable birth marker: enabling the experiment after an upgrade must not reinterpret old data. */
   readonly firstConversation: "new-install" | "existing" | undefined;
@@ -196,15 +201,18 @@ export class Store {
       ["passkey_cose_pub", "TEXT"],
       ["passkey_sign_count", "INTEGER NOT NULL DEFAULT 0"],
       ["identity_fp", "TEXT"],
+      ["app_version", "TEXT"],
     ];
     for (const [col, def] of add) {
-      if (!cols.has(col)) {
-        this.db.exec(`ALTER TABLE devices ADD COLUMN ${col} ${def}`);
-      }
+      if (!cols.has(col)) this.db.exec(`ALTER TABLE devices ADD COLUMN ${col} ${def}`);
     }
+    const evCols = new Set((this.db.prepare("PRAGMA table_info(events)").all() as Array<{ name: string }>).map((c) => c.name));
+    if (!evCols.has("platform")) this.db.exec("ALTER TABLE events ADD COLUMN platform TEXT");
+    if (!evCols.has("app_version")) this.db.exec("ALTER TABLE events ADD COLUMN app_version TEXT");
     this.db.exec(`
       CREATE INDEX IF NOT EXISTS devices_identity_pub ON devices (identity_pubkey);
       CREATE INDEX IF NOT EXISTS devices_passkey_cred ON devices (passkey_cred_id);
+      CREATE INDEX IF NOT EXISTS events_level_kind_ts ON events (level, kind, ts);
     `);
   }
 
@@ -295,6 +303,8 @@ export class Store {
     if (q.after !== undefined) (where.push("id > ?"), args.push(q.after));
     if (q.device) (where.push("device = ?"), args.push(q.device));
     if (q.source) (where.push("source = ?"), args.push(q.source));
+    if (q.platform) (where.push("platform = ?"), args.push(q.platform));
+    if (q.appVersion) (where.push("app_version = ?"), args.push(q.appVersion));
     const escapeLike = (s: string) => s.replace(/[\\%_]/g, "\\$&");
     if (q.kind) (where.push("(kind = ? OR kind LIKE ? ESCAPE '\\')"), args.push(q.kind, `${escapeLike(q.kind)}.%`));
     if (q.levels?.length) (where.push(`level IN (${q.levels.map(() => "?").join(",")})`), args.push(...q.levels));
@@ -306,9 +316,19 @@ export class Store {
     const limit = Math.min(Math.max(q.limit ?? 200, 1), MAX_EVENT_ROWS);
     // Following (`after`) reads forward; otherwise the newest `limit` lines are what matters.
     const order = q.after !== undefined ? "ASC" : "DESC";
-    const sql = `SELECT id, ts, source, device, kind, level, msg, data FROM events ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY id ${order} LIMIT ?`;
-    const rows = this.db.prepare(sql).all(...args, limit) as unknown as Array<Omit<EventRow, "device" | "data"> & { id: number; device: string | null; data: string | null }>;
-    const out = rows.map((r) => ({ ...r, device: r.device ?? undefined, data: r.data ?? undefined }));
+    const sql = `SELECT id, ts, source, device, kind, level, msg, data, platform, app_version FROM events ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY id ${order} LIMIT ?`;
+    const rows = this.db.prepare(sql).all(...args, limit) as unknown as Array<
+      Omit<EventRow, "device" | "data" | "platform" | "appVersion"> & {
+        id: number; device: string | null; data: string | null; platform: string | null; app_version: string | null;
+      }
+    >;
+    const out = rows.map(({ app_version, platform, device, data, ...rest }) => ({
+      ...rest,
+      device: device ?? undefined,
+      data: data ?? undefined,
+      ...(platform ? { platform } : {}),
+      ...(app_version ? { appVersion: app_version } : {}),
+    }));
     return order === "DESC" ? out.reverse() : out;
   }
 
@@ -330,6 +350,11 @@ export class Store {
     pruneEventDedupSql(this.db, before);
     const row = this.db.prepare("SELECT id FROM events ORDER BY id DESC LIMIT 1 OFFSET ?").get(keep) as { id: number } | undefined;
     if (row) this.db.prepare("DELETE FROM events WHERE id <= ?").run(row.id);
+  }
+
+  /** Tiered retention pruning preserving 14-day warn/error and core metrics under info floods. */
+  pruneEventsTiered(opts: TieredEventPruneOptions): TieredEventPruneResult {
+    return pruneEventsTieredSql(this.db, opts);
   }
 
   // Assistant thread, reminders and notices: opaque JSON rows owned by assistant/.
@@ -733,12 +758,9 @@ export class Store {
     return row?.id ?? null;
   }
 
-  touch(id: string, platform?: string): void {
-    if (platform) {
-      this.db.prepare("UPDATE devices SET last_seen_at = ?, platform = ? WHERE id = ?").run(Date.now(), platform, id);
-    } else {
-      this.db.prepare("UPDATE devices SET last_seen_at = ? WHERE id = ?").run(Date.now(), id);
-    }
+  touch(id: string, platform?: string, appVersion?: string): void {
+    this.db.prepare("UPDATE devices SET last_seen_at = ?, platform = COALESCE(?, platform), app_version = COALESCE(?, app_version) WHERE id = ?")
+      .run(Date.now(), platform ?? null, appVersion ?? null, id);
   }
 
   rename(id: string, name: string): void {
@@ -765,6 +787,7 @@ export class Store {
       name: r.name,
       kind: r.kind as DeviceKind,
       platform: r.platform ?? undefined,
+      ...(r.app_version ? { version: r.app_version } : {}),
       online: false,
       createdAt: r.created_at,
       lastSeenAt: r.last_seen_at,

@@ -190,7 +190,7 @@ import {
   type GoalPhase,
 } from "./goalLoop.ts";
 import { AdaptiveStrategyTracker } from "./adaptiveStrategy.ts";
-import { classifyCloudTurnEffort } from "./adaptiveEffort.ts";
+import { classifyAcpTurnEffort, classifyCloudTurnEffort } from "./adaptiveEffort.ts";
 import { MAX_KEEP, clip, filterTalk, noEmoji, normName, oneLine, parseWakeWithMemories, splitScript, stripMd, type ParsedWakeMemory, type ParsedWakeWithMemories } from "./speech.ts";
 import { timeZone, utcOffset, zoneName, zonedDateKey, zonedDateTimeToEpochMs } from "./timezone.ts";
 import type { WebSearchConfig } from "./websearch.ts";
@@ -207,6 +207,9 @@ import {
   evaluateMemoryAdmission,
 } from "./memoryPolicy.ts";
 import { AssistantTelemetryTree, type AssistantSpanHandle, type AssistantTelemetryStats, type AssistantTraceSummary } from "./telemetryTree.ts";
+import { AssistantTelemetryTreeStore } from "./telemetryTreeStore.ts";
+import { WakeQueueManager, WakeStormCoalescer, deriveWakeCauseKey } from "./wakeCoalescer.ts";
+import { formatAgentCostsSummary, isAllHostsSelector, resolveHostDeviceWithContext, type HostDeviceResolveContext } from "./hostDeviceResolver.ts";
 import { computeNextScheduledOccurrence, evaluateAssistantSelfVsDelegate, normalizeHHMM } from "./scheduledDispatch.ts";
 import { DEFAULT_SCHEDULE_OFFSET_MINUTES } from "./scheduleNlp.ts";
 import { AcpDeviceRouter, AcpRouteFailure, discoverAcpDefault, sameAcpOwner } from "./acpDeviceRouter.ts";
@@ -294,7 +297,7 @@ import {
   textOf,
 } from "./historyCompactor.ts";
 import { imagePermissionsForChat, isImageOperation, takeImageChat, type ImageChatTurn } from "./imageChat.ts";
-import { scheduleReplyTelemetry, textTurnEvent } from "./turnEvidence.ts";
+import { classifyTurnErrorCode, failedTurnEvent, scheduleReplyTelemetry, textTurnEvent } from "./turnEvidence.ts";
 import { projectChatRequest, runProjectChat } from "./projectChat.ts";
 import { parseProjectRequest } from "./projectChatIntent.ts";
 import {
@@ -357,6 +360,7 @@ import {
   DelegatedFollowThroughStore,
   WAKE_TOOL_ROUNDS,
   WakeBudgetGate,
+  type WakeBudgetLease,
   buildFollowThroughPromptSection,
   computeNormalizedNoticeBodyHash,
   drainDelegatedFollowThroughMailbox,
@@ -558,6 +562,8 @@ interface Turn {
   goalId?: string;
   /** Verified sender-device metadata for this turn (derived by Relay from auth + host registry). */
   sourceDevice?: AssistantSourceDevice;
+  /** Online host ID bound during this turn (e.g., resolved ACP host or prior tool target). */
+  boundHostId?: string;
   /** Latest user message belonging strictly to this turn (prevents cross-turn contamination with background goals). */
   userQuery?: string;
   /** Immutable snapshot of recent conversation items prior to this turn for handoff-resume attribution. */
@@ -808,10 +814,10 @@ export class Assistant {
   /** Agents that stopped and passed the thresholds, waiting to be looked at (possibly together). */
   private stops: Stop[] = [];
   private readonly wakeBudget: WakeBudgetGate;
+  private readonly wakeCoalescer: WakeStormCoalescer;
+  private readonly wakeQueueMgr = new WakeQueueManager({ concurrency: WAKE_CONCURRENCY });
   private readonly followThrough: DelegatedFollowThroughStore;
   private wakeQuotaCooldownUntil = 0;
-  private wakesRunning = 0;
-  private wakeQueue: Array<() => void> = [];
   private readonly phoneTurns = new Set<AbortController>();
   private activeWakeAborts = new Set<AbortController>();
   private readonly sendLedger = new AssistantSendLedger();
@@ -867,6 +873,7 @@ export class Assistant {
   private connectorSetupFlow?: ConnectorSetupFlow;
   private pendingResumeEntry: MailboxEntry | null = null;
   private readonly ownerActivity: OwnerActivityTracker;
+  private readonly telemetryTreeStore: AssistantTelemetryTreeStore;
   private readonly telemetryTree: AssistantTelemetryTree;
   private readonly activeGoals = new Map<
     string,
@@ -889,7 +896,8 @@ export class Assistant {
         now: () => this.now(),
         getOnlineViewers: () => this.host.devices().filter((d) => d.kind === "viewer" && d.online),
       });
-    this.telemetryTree = new AssistantTelemetryTree({ now: () => this.now() });
+    this.telemetryTreeStore = new AssistantTelemetryTreeStore(opts.store.database(), { now: () => this.now() });
+    this.telemetryTree = new AssistantTelemetryTree({ now: () => this.now(), sink: { onTraceComplete: (s) => this.telemetryTreeStore.save(s) }, initialCompleted: this.telemetryTreeStore.listRecent(120) });
     this.store = opts.store;
     this.host = opts.host;
     this.workspace = opts.workspace;
@@ -932,6 +940,7 @@ export class Assistant {
     this.healInterruptedStreamingItems();
     this.reminders = this.store.listReminders<Reminder>();
     this.wakeBudget = new WakeBudgetGate({ now: () => this.now(), backgroundPerHour: opts.wakesPerHour, backgroundPerDay: opts.wakesPerDay });
+    this.wakeCoalescer = new WakeStormCoalescer({ now: () => this.now(), ...(opts.batchWindowMs !== undefined ? { stormWindowMs: opts.batchWindowMs } : {}), ...(opts.batchSize !== undefined ? { stormThreshold: opts.batchSize } : {}) });
     this.followThrough = new DelegatedFollowThroughStore(this.store, { now: () => this.now() });
     this.handoffCheckpoint = sanitizePersistedHandoffCheckpoint(
       this.store.getSetting(this.handoffKey()),
@@ -1741,6 +1750,7 @@ export class Assistant {
     }
     this.healInterruptedStreamingItems();
     this.closed = true;
+    this.wakeQueueMgr.cancelAll();
     this.memoryDistiller.close();
     this.turnSlots.close();
     for (const entry of this.activeGoals.values()) {
@@ -2546,9 +2556,9 @@ export class Assistant {
   /** Who typed the messages the next answer is for, for the log. */
   private askers: string[] = [];
 
-  /** Preempts in-flight background wake lookups so live voice/text turns never queue behind idle wakes. */
+  /** Preempts in-flight & queued background wake lookups so live voice/text turns never queue behind idle wakes. */
   private preemptBackgroundWakes(): void {
-    for (const ac of this.activeWakeAborts) ac.abort();
+    this.wakeQueueMgr.cancelAll();
   }
 
   /**
@@ -3200,24 +3210,7 @@ export class Assistant {
         });
         this.recordTurnMemoryUtilization(said, run.tools, run.memoryContext);
         const totalMs = Math.max(0, Date.now() - t0);
-        const ttftMs = run.ttftMs;
-        const effortSuffix = run.effectiveEffort ? ` effort=${run.effectiveEffort}` : "";
-        this.event({
-          kind: "assistant.turn",
-          msg: `channel(${who}) ${totalMs}ms ttft=${ttftMs ?? "null"}ms${effortSuffix}${usageLogSuffix(run.usage)}: "${clip(oneLine(clean), 120)}" -> "${clip(oneLine(said), 120)}"`,
-          data: {
-            occasion: "text",
-            from: who,
-            ms: totalMs,
-            totalMs,
-            ttftMs,
-            ...(run.configuredEffort ? { configuredEffort: run.configuredEffort } : {}),
-            ...(run.effectiveEffort ? { effectiveEffort: run.effectiveEffort } : {}),
-            ...usageTelemetryData(run.usage),
-            tools: run.tools.join(",") || undefined,
-            guard: run.guard.join(",") || undefined,
-          },
-        });
+        this.event(textTurnEvent(who, totalMs, run, { asked: clean, said }, { label: `channel(${who})`, occasion: "external_im" }));
         scheduleReplyTelemetry("external_im", clean, said, run, () => this.closed, e => this.event(e));
         // Channel turns are not authenticated app-owner evidence, including mirrored DMs.
         return said;
@@ -3228,19 +3221,7 @@ export class Assistant {
         }
         const totalMs = Math.max(0, Date.now() - t0);
         const ttftMs = turnMetrics.firstTextAtMs !== null ? Math.max(0, turnMetrics.firstTextAtMs - t0) : null;
-        this.event({
-          kind: "assistant.turn",
-          level: "error",
-          msg: `channel(${who}) failed after ${totalMs}ms: ${(e as Error).message.slice(0, 200)}`,
-          data: {
-            asked: clip(oneLine(clean), 200),
-            ms: totalMs,
-            totalMs,
-            ttftMs,
-            ...(turnMetrics.configuredEffort ? { configuredEffort: turnMetrics.configuredEffort } : {}),
-            ...(turnMetrics.effectiveEffort ? { effectiveEffort: turnMetrics.effectiveEffort } : {}),
-          },
-        });
+        this.event(failedTurnEvent({ label: `channel(${who}) failed`, level: "error", occasion: "external_im", totalMs, ttftMs, errorCode: classifyTurnErrorCode(e), askedChars: Array.from(clean).length, configuredEffort: turnMetrics.configuredEffort, effectiveEffort: turnMetrics.effectiveEffort }));
         const failReply = e instanceof AcpRouteFailure ? e.message : formatUserFacingAssistantError(e, {
           executionMode: this.executionMode,
           harness: this.acpConfig?.harness,
@@ -3515,20 +3496,7 @@ export class Assistant {
       }
       const totalMs = Math.max(0, Date.now() - t0);
       const ttftMs = turnMetrics.firstTextAtMs !== null ? Math.max(0, turnMetrics.firstTextAtMs - t0) : null;
-      // The raw error is for the log; the bubble receives a safe, actionable Chinese diagnostic.
-      this.event({
-        kind: "assistant.turn",
-        level: "error",
-        msg: image ? "image request failed" : `text from ${who} failed after ${totalMs}ms: ${(e as Error).message.slice(0, 200)}`,
-        data: {
-          asked: image ? undefined : clip(oneLine(asked), 200),
-          ms: totalMs,
-          totalMs,
-          ttftMs,
-          ...(turnMetrics.configuredEffort ? { configuredEffort: turnMetrics.configuredEffort } : {}),
-          ...(turnMetrics.effectiveEffort ? { effectiveEffort: turnMetrics.effectiveEffort } : {}),
-        },
-      });
+      this.event(failedTurnEvent({ label: image ? "image request failed" : `text from ${who} failed`, level: "error", occasion: "text", totalMs, ttftMs, errorCode: classifyTurnErrorCode(e), ...(image ? {} : { askedChars: Array.from(asked).length }), configuredEffort: turnMetrics.configuredEffort, effectiveEffort: turnMetrics.effectiveEffort }));
       this.put({
         id: draftId,
         ts: this.now(),
@@ -3809,57 +3777,18 @@ export class Assistant {
         // Notes are what the voice answers follow-up questions from: without them it can only ask again.
         if (!script.keep.trim() && run.notes.length) script = { ...script, keep: clip(run.notes.slice(-4).join("\n"), MAX_KEEP) };
         const totalMs = Math.max(0, Date.now() - t0);
-        const ttftMs = run.ttftMs;
-        // 4.11: how long, and how much the voice was given to say.
-        this.event({
-          kind: "assistant.turn",
-          msg: `call task ${totalMs}ms ttft=${ttftMs ?? "null"}ms say=${Array.from(script.say).length} keep=${Array.from(script.keep).length}${usageLogSuffix(run.usage)}: "${clip(oneLine(objective), 120)}" -> "${clip(script.say, 120)}"`,
-          data: {
-            occasion: "call",
-            ms: totalMs,
-            totalMs,
-            ttftMs,
-            ...(run.configuredEffort ? { configuredEffort: run.configuredEffort } : {}),
-            ...(run.effectiveEffort ? { effectiveEffort: run.effectiveEffort } : {}),
-            ...usageTelemetryData(run.usage),
-            tools: run.tools.join(",") || undefined,
-            guard: run.guard.join(",") || undefined,
-          },
-        });
+        // 4.11: how long, and how much the voice was given to say (metadata only, no raw prose).
+        this.event(textTurnEvent("voice", totalMs, run, { asked: objective, said: script.say }, { label: "call task", occasion: "call", extraCounts: { sayChars: Array.from(script.say).length, keepChars: Array.from(script.keep).length } }));
         return script;
       } catch (e) {
         const totalMs = Math.max(0, Date.now() - t0);
         const ttftMs = turnMetrics.firstTextAtMs !== null ? Math.max(0, turnMetrics.firstTextAtMs - t0) : null;
         if (timedOut && !signal.aborted) {
-          this.event({
-            kind: "assistant.turn",
-            level: "warn",
-            msg: `call task timed out after ${totalMs}ms`,
-            data: {
-              objective: clip(oneLine(objective), 200),
-              ms: totalMs,
-              totalMs,
-              ttftMs,
-              ...(turnMetrics.configuredEffort ? { configuredEffort: turnMetrics.configuredEffort } : {}),
-              ...(turnMetrics.effectiveEffort ? { effectiveEffort: turnMetrics.effectiveEffort } : {}),
-            },
-          });
+          this.event(failedTurnEvent({ label: "call task timed out", level: "warn", occasion: "call", totalMs, ttftMs, errorCode: "timeout", askedChars: Array.from(objective).length, configuredEffort: turnMetrics.configuredEffort, effectiveEffort: turnMetrics.effectiveEffort }));
           return { say: "后台这会儿响应有点慢，你稍后再问我一次吧。", keep: "" };
         }
         if (!signal.aborted) {
-          this.event({
-            kind: "assistant.turn",
-            level: "error",
-            msg: `call task failed after ${totalMs}ms: ${(e as Error).message.slice(0, 200)}`,
-            data: {
-              objective: clip(oneLine(objective), 200),
-              ms: totalMs,
-              totalMs,
-              ttftMs,
-              ...(turnMetrics.configuredEffort ? { configuredEffort: turnMetrics.configuredEffort } : {}),
-              ...(turnMetrics.effectiveEffort ? { effectiveEffort: turnMetrics.effectiveEffort } : {}),
-            },
-          });
+          this.event(failedTurnEvent({ label: "call task failed", level: "error", occasion: "call", totalMs, ttftMs, errorCode: classifyTurnErrorCode(e), askedChars: Array.from(objective).length, configuredEffort: turnMetrics.configuredEffort, effectiveEffort: turnMetrics.effectiveEffort }));
         }
         throw e;
       } finally {
@@ -4353,6 +4282,7 @@ export class Assistant {
             acpConfigOverride: explicitAcpEngine ? undefined : effectiveAcpConfig,
             onResolved: (device, cfg) => {
               round0HadStatefulAcp = this.statefulAcpSessions.has(`${device.id}:${acpSessionKey}:${cfg.harness}`);
+              if (!turn.boundHostId) turn.boundHostId = device.id;
             },
             lightweight: opts.occasion === "woken",
             ...(senderDeviceContext ? { senderDeviceContext } : {}),
@@ -4615,11 +4545,12 @@ export class Assistant {
       const hasPendingAction = this.items.some((it) => it.action?.state === "pending" && effortNowMs - it.action.createdAt <= ACTION_TTL_MS && (!it.action.expiresAt || it.action.expiresAt > effortNowMs));
       const hasRecentHandoff = hasRecentAssistantBrowserHandoff(turn.priorHandoffItems ?? []);
       const activeConfiguredEffort = useAcpEngine ? effectiveAcpConfig?.effort : this.opts.configuredEffort;
-      const effortDecision = classifyCloudTurnEffort({
+      const effortInput = {
         occasion: opts.occasion, userQuery: currentUserQuery, messages: compacted, round: currentRound,
         goalMode: Boolean(goalLedger), isBackgroundTask: turn.isBackgroundTask, hasRecentHandoff, hasPendingAction,
         configuredEffort: activeConfiguredEffort,
-      });
+      };
+      const effortDecision = useAcpEngine ? classifyAcpTurnEffort(effortInput) : classifyCloudTurnEffort(effortInput);
       const wokenLightweightFallback = !useAcpEngine && !preferSubLlmForWoken && opts.occasion === "woken";
       const promptCacheKey = resolvePromptCacheKey();
       if (effortDecision.configuredEffort) turnMetrics.configuredEffort = effortDecision.configuredEffort;
@@ -5379,9 +5310,9 @@ export class Assistant {
   }
 
   /** The named computer, or every online one when none is named; a failing computer becomes a line, not a failure. */
-  private async onHosts<T>(device: unknown, fn: (id: string) => Promise<T>): Promise<{ got: Array<{ id: string; value: T }>; failed: string[] }> {
-    if (typeof device === "string" && device.trim()) {
-      const id = this.resolveDevice(device);
+  private async onHosts<T>(device: unknown, fn: (id: string) => Promise<T>, fallbackHostId?: string, extraCtx?: HostDeviceResolveContext): Promise<{ got: Array<{ id: string; value: T }>; failed: string[] }> {
+    if (!isAllHostsSelector(device)) {
+      const id = this.resolveDevice(device, fallbackHostId, extraCtx);
       return { got: [{ id, value: await fn(id) }], failed: [] };
     }
     const hosts = this.host.devices().filter((d) => d.kind === "host" && d.online);
@@ -5661,7 +5592,7 @@ export class Assistant {
             step: `查看了「${titleOf(a)}」目录`,
           };
         }
-        const id = this.resolveDevice(input.device, turn.sourceDevice?.localHostId);
+        const id = this.resolveTurnDevice(input.device, turn, cwd ?? path);
         const r = await this.host.call(id, "files.list", { ...(cwd ? { cwd } : {}), ...(path ? { path } : { cwd: cwd ?? "~" }), hidden, limit }, 15_000);
         turn.outreach?.observe(r.entries[0]?.path);
         const lines = r.entries.slice(0, limit).map((e) => `${e.kind === "dir" ? "dir " : "file"} ${e.path}${e.size !== undefined ? ` (${e.size}B)` : ""}`);
@@ -5686,7 +5617,7 @@ export class Assistant {
           r = await this.host.call(a.deviceId, "files.read", { agent: a.key, path, offset, maxBytes }, 15_000);
           label = `${titleOf(a)}/${r.path}`;
         } else {
-          const id = this.resolveDevice(input.device, turn.sourceDevice?.localHostId);
+          const id = this.resolveTurnDevice(input.device, turn, cwd ?? path);
           r = await this.host.call(id, "files.read", { ...(cwd ? { cwd } : {}), path, offset, maxBytes }, 15_000);
           label = `${this.deviceName(id)}:${r.path}`;
         }
@@ -6561,7 +6492,7 @@ export class Assistant {
       }
       case "computer_devices": {
         const { got, failed } = await this.onHosts(input.device, id =>
-          describeOpenCuHost(id, this.deviceName(id), this.ask.bind(this), turn.signal));
+          describeOpenCuHost(id, this.deviceName(id), this.ask.bind(this), turn.signal), turn.sourceDevice?.localHostId, this.turnDeviceCtx(turn));
         if (turn.signal?.aborted) throw new Error("cancelled");
         got.sort((a, b) => a.id.localeCompare(b.id));
         return { out: [...got.map(row => row.value), ...failed].join("\n\n"), step: "查看了 OpenCU 可操控设备" };
@@ -6836,7 +6767,7 @@ export class Assistant {
           readUploadedAttachment: (id) => this.attachments?.readForDownload(id) ?? null,
           userQuery: turn.userQuery,
           currentTurnImageAttachmentIds: turn.occasion === "text" && !turn.isBackgroundTask ? (this.items.findLast((it) => it.role === "user")?.attachments ?? []).filter((a) => a.kind === "image" && a.id.startsWith("att_")).map((a) => a.id) : undefined,
-          resolveDevice: (ref) => desktop ? checkDesktopHost(this.host.devices(), desktop) : this.resolveDevice(ref, turn.sourceDevice?.localHostId),
+          resolveDevice: (ref) => desktop ? checkDesktopHost(this.host.devices(), desktop) : this.resolveTurnDevice(ref, turn, typeof input.cwd === "string" ? input.cwd : undefined),
           deviceName: (id) => this.deviceName(id),
           callHost: <T = unknown>(id: string, method: string, params: Record<string, unknown>, timeoutMs?: number) =>
             this.ask(id, method as RpcMethod, params as never, timeoutMs, turn.signal) as unknown as Promise<T>,
@@ -6922,57 +6853,25 @@ export class Assistant {
 
   /** Live cost and context of the open agents, by agent, space or computer. */
   private costs(input: Record<string, unknown>): string {
-    let list = this.host.agents().filter((a) => !a.isShell);
-    if (typeof input.device === "string" && input.device.trim()) {
-      const id = this.resolveDevice(input.device);
-      list = list.filter((a) => a.deviceId === id);
-    }
-    if (typeof input.space === "string" && input.space.trim()) {
-      const want = foldName(input.space);
-      list = list.filter((a) => foldName(spaceOf(a) ?? "") === want || rank(input.space as string, [a], (x) => [spaceOf(x)])[0]?.score! >= MATCH_MIN);
-    }
-    if (!list.length) return "没有对得上的 agent。";
-    const by = input.group_by === "agent" || input.group_by === "device" ? input.group_by : "space";
-    const money = (n: number) => `$${n.toFixed(2)}`;
-    const ctx = (a: Agent) => (a.contextTokens ? ` | 上下文 ${tokens(a.contextTokens)}${a.contextLimit ? `/${tokens(a.contextLimit)}（${Math.round((100 * a.contextTokens) / a.contextLimit)}%）` : ""}` : "");
-    const known = list.filter((a) => a.costUsd !== undefined);
-    const total = known.reduce((n, a) => n + (a.costUsd ?? 0), 0);
-    const lines = [`开着的 ${list.length} 个 agent 合计 ${money(total)}${known.length < list.length ? `（${list.length - known.length} 个没有花费记录）` : ""}`];
-    if (by === "agent") {
-      for (const a of [...list].sort((x, y) => (y.costUsd ?? 0) - (x.costUsd ?? 0)).slice(0, 30)) {
-        lines.push(`${this.handleOf(a)} | ${this.deviceName(a.deviceId)} / ${spaceOf(a) ?? "没有空间"} | ${a.costUsd !== undefined ? money(a.costUsd) : "无记录"}${a.model ? ` | ${a.model}` : ""}${ctx(a)}`);
-      }
-    } else {
-      const groups = new Map<string, Agent[]>();
-      for (const a of list) {
-        const k = by === "device" ? this.deviceName(a.deviceId) : `${this.deviceName(a.deviceId)} / ${spaceOf(a) ?? "没有空间"}`;
-        groups.set(k, [...(groups.get(k) ?? []), a]);
-      }
-      const rows = [...groups].map(([k, as]) => ({ k, as, sum: as.reduce((n, a) => n + (a.costUsd ?? 0), 0) })).sort((x, y) => y.sum - x.sum);
-      for (const g of rows.slice(0, 30)) {
-        const top = [...g.as].sort((x, y) => (y.costUsd ?? 0) - (x.costUsd ?? 0))[0]!;
-        lines.push(`${g.k} | ${money(g.sum)} | ${g.as.length} 个 agent | 最贵：${this.handleOf(top)} ${top.costUsd !== undefined ? money(top.costUsd) : ""}`);
-      }
-    }
-    lines.push("（这是每个 agent 当前会话累计的花费；按天、按程序的历史花费用 usage 查。）");
-    return lines.join("\n");
+    return formatAgentCostsSummary(this.host.agents(), input, {
+      resolveDevice: (ref) => this.resolveDevice(ref),
+      deviceName: (id) => this.deviceName(id),
+      handleOf: (a) => this.handleOf(a),
+    });
   }
 
-  private resolveDevice(ref: unknown, fallbackHostId?: string): string {
-    const hosts = this.host.devices().filter((d) => d.kind === "host");
-    if (typeof ref !== "string" || !ref.trim()) {
-      const online = hosts.filter((d) => d.online);
-      const preferred = fallbackHostId ? online.find((d) => d.id === fallbackHostId) : undefined;
-      if (preferred) return preferred.id;
-      if (online.length === 1) return online[0]!.id;
-      throw new Error(`要指定电脑：${hosts.map((d) => `${d.id}=${d.name}`).join("、")}`);
-    }
-    const r = ref.trim();
-    const hit = hosts.find((d) => d.id === r) ?? hosts.find((d) => d.name.toLowerCase().includes(r.toLowerCase()));
-    if (hit) return hit.id;
-    const pick = pickOne(r, hosts, (d) => [d.name]);
-    if ("hit" in pick) return pick.hit.id;
-    throw new Error(`没有叫「${r}」的电脑，现有：${hosts.map((d) => `${d.name}${d.online ? "" : "（离线）"}`).join("、")}`);
+  private turnDeviceCtx(turn: Turn, cwdHint?: string): HostDeviceResolveContext {
+    return { boundHostId: turn.boundHostId, pinnedBrowserHostIds: turn.browserSpaces?.size ? [...turn.browserSpaces.keys()] : undefined, ...(cwdHint ? { cwdHint } : {}) };
+  }
+
+  private resolveTurnDevice(ref: unknown, turn: Turn, cwdHint?: string): string {
+    const id = this.resolveDevice(ref, turn.sourceDevice?.localHostId, this.turnDeviceCtx(turn, cwdHint));
+    turn.boundHostId = id;
+    return id;
+  }
+
+  private resolveDevice(ref: unknown, fallbackHostId?: string, extraCtx?: HostDeviceResolveContext): string {
+    return resolveHostDeviceWithContext(this.host.devices(), ref, { fallbackHostId, agents: this.host.agents(), ...extraCtx });
   }
 
   /** A card in the thread. `pending` waits for the person; `running` is about to run (no confirmation needed). */
@@ -7086,6 +6985,8 @@ export class Assistant {
     for (const { agent: a, prior, becameErrored, lease } of this.runs.observe(deviceId, agents, t)) {
       if (a.status === "working" || prior === "blocked") this.reasons.delete(a.key);
       if (a.status === "working") {
+        this.wakeQueueMgr.cancelKey(a.key);
+        this.wakeCoalescer.recordProgress(a.key);
         const pending = this.silentReconcileTimers.get(a.key);
         if (pending) { clearTimeout(pending); this.silentReconcileTimers.delete(a.key); }
       }
@@ -7436,25 +7337,29 @@ export class Assistant {
 
     // Preserve `until: "finished"` reminders across transient blocked/quota pauses; only consume `until: "blocked"`.
     for (const r of watching) if (r.until === "blocked") this.cancelReminder(r.id, { preserveCommitment: true });
+    const blockCauseKey = deriveWakeCauseKey({ deviceId: a.deviceId, errored: Boolean(a.errored), statusNote: a.statusNote, kind: "block" });
+    const blockCoalesce = this.wakeCoalescer.check({ agentKey: key, causeKey: blockCauseKey, interactionToken, lastEventId: blocked?.lastEventId, isUserDelegated: isUserDelegated || hasExplicitBlockedWatcher });
     let looked: ParsedWakeWithMemories | null = null;
+    const wakeLease: { current?: WakeBudgetLease } = {};
     try {
-      looked = blocked
-        ? await this.look(blocked.material, isUserDelegated ? WAKE_TOOLS : false, this.opts.blockedWakeTimeoutMs ?? 25_000, isUserDelegated ? ACP_REMINDER_SESSION_KEY : ACP_WOKEN_SESSION_KEY, isUserDelegated ? "user_delegated" : "background")
+      looked = blocked && blockCoalesce.allow
+        ? await this.look(blocked.material, isUserDelegated ? WAKE_TOOLS : false, this.opts.blockedWakeTimeoutMs ?? 25_000, isUserDelegated ? ACP_REMINDER_SESSION_KEY : ACP_WOKEN_SESSION_KEY, isUserDelegated ? "user_delegated" : "background", undefined, { wakeKey: key, onLease: (l) => { wakeLease.current = l; } })
         : null;
+      if (!blockCoalesce.allow) this.event({ kind: "wake", msg: `coalesced ambient blocked wake for ${handle} (${blockCoalesce.reason})`, data: { agent: key, reason: blockCoalesce.reason } });
     } finally {
       if (inFlightSig) this.releaseInFlightWake(key, inFlightSig);
     }
 
     const latestAgent = this.agentByKey(key);
-    if (this.closed || (lease && !this.runs.current(lease, latestAgent))) return;
+    if (this.closed || (lease && !this.runs.current(lease, latestAgent))) { wakeLease.current?.release(); return; }
     const isErroredAgent = Boolean(latestAgent?.errored ?? a.errored) || isQuotaOrRateLimitErrorText(latestAgent?.statusNote ?? a.statusNote);
-    // A summary is not proof that a live user prompt or an explicit error
-    // was resolved. Never convert either to a quiet routine completion.
     if ((isErroredAgent || latestAgent?.interaction) && looked &&
-        looked.verdict !== "failed" && looked.verdict !== "paused" && looked.verdict !== "decide") looked = null;
+        looked.verdict !== "failed" && looked.verdict !== "paused" && looked.verdict !== "decide") { wakeLease.current?.release(); looked = null; }
     const delegatedCompleted = isUserDelegated && looked?.verdict === "ok";
-    if (!hasExplicitBlockedWatcher && latestAgent?.status !== "blocked" && !delegatedCompleted) return;
+    if (!hasExplicitBlockedWatcher && latestAgent?.status !== "blocked" && !delegatedCompleted) { wakeLease.current?.release(); return; }
     if (!hasExplicitBlockedWatcher && !isErroredAgent && !delegatedCompleted && looked && (looked.verdict === "skip" || looked.verdict === "running" || looked.verdict === "ok" || looked.verdict === "progress")) {
+      wakeLease.current?.release();
+      this.wakeCoalescer.recordSuppressedOrFailed({ agentKey: key, causeKey: blockCauseKey, interactionToken, lastEventId: blocked?.lastEventId });
       if (blocked && priorFp && blocked.lastEventId === priorFp.lastEventId && blocked.wants === priorFp.wants) {
         this.recordWakeFingerprint(key, { ...priorFp, terminalHash: blocked.terminalHash, interactionToken });
       }
@@ -7468,6 +7373,8 @@ export class Assistant {
       hasActiveVoice: this.voices.size > 0, errNote: (latestAgent?.statusNote ?? a.statusNote)?.trim(), verdictTitle: VERDICT_TITLE,
     });
     if (blockedOut.silent) {
+      wakeLease.current?.release();
+      this.wakeCoalescer.recordSuppressedOrFailed({ agentKey: key, causeKey: blockCauseKey, interactionToken, lastEventId: blocked?.lastEventId });
       this.event({ kind: "wake", msg: `kept silent on blocked wake without concrete decision for ${handle}`, data: { agent: key } });
       if (!priorFp && looked !== null) this.recordWakeFingerprint(key, { lastEventId: blocked?.lastEventId ?? (this.lastWakeEventId.get(key) ?? ""), wants: blocked?.wants ?? "", terminalHash: blocked?.terminalHash ?? fallbackTerminalHash, verdict: "paused", interactionToken });
       return;
@@ -7475,7 +7382,9 @@ export class Assistant {
     const { verdict, title, say } = blockedOut;
     const latestPriorFp = this.activeWakeFingerprint(key, interactionToken).fp ?? priorFp;
     if (!hasExplicitBlockedWatcher && !delegatedCompleted && blocked && latestPriorFp && this.isUnchangedNonProgressRepeat(latestPriorFp, verdict, blocked.lastEventId, blocked.wants, blocked.terminalHash, told === null)) {
-      if (told !== null) this.recordWakeFingerprint(key, { lastEventId: blocked.lastEventId, wants: blocked.wants, terminalHash: blocked.terminalHash, verdict: latestPriorFp.verdict, interactionToken });
+      wakeLease.current?.release();
+      this.wakeCoalescer.recordSuppressedOrFailed({ agentKey: key, causeKey: blockCauseKey, interactionToken, lastEventId: blocked.lastEventId });
+      if (told !== null || !blockCoalesce.allow) this.recordWakeFingerprint(key, { lastEventId: blocked.lastEventId, wants: blocked.wants, terminalHash: blocked.terminalHash, verdict: latestPriorFp.verdict, interactionToken });
       this.event({ kind: "wake", msg: `suppressed repeat ${verdict} blocked notice for ${handle} (state unchanged)`, data: { agent: key, verdict, lastEventId: blocked.lastEventId } });
       return;
     }
@@ -7487,19 +7396,20 @@ export class Assistant {
         ? `${interactionToken}:no-material:${fallbackTerminalHash}:${this.runs.since(key) ?? 0}`
         : `${interactionToken}:no-material:${fallbackTerminalHash}`;
     if (delegatedCompleted) for (const r of watching) this.cancelReminder(r.id, { preserveCommitment: true });
+    let blockedNoticeSuppressed = false;
     const emitted = await this.emit(
       { kind: watching.length ? "reminder" : delegatedCompleted ? "done" : "blocked", title, body: say, verdict,
         details: told?.details || undefined, ...this.runs.member(delegatedCompleted ? lease : undefined, a) },
       {
-        scopeKey: `agent:${key}`,
-        localOnly: blockedOut.localOnly || (!isErroredAgent && !blocked),
-        ...(told?.externalImText ? { externalImText: told.externalImText } : {}),
-        stateFingerprint,
-        bypassBackstop: hasExplicitBlockedWatcher || delegatedCompleted,
-        interactionToken,
+        scopeKey: `agent:${key}`, localOnly: blockedOut.localOnly || (!isErroredAgent && !blocked),
+        ...(told?.externalImText ? { externalImText: told.externalImText } : {}), stateFingerprint,
+        bypassBackstop: hasExplicitBlockedWatcher || delegatedCompleted, interactionToken,
         lastEventId: blocked ? blocked.lastEventId : allowBlindFallbackRepeat && !isErroredAgent && !isUserDelegated ? `blind:${this.runs.since(key) ?? 0}` : (this.lastWakeEventId.get(key) ?? ""),
+        onSuppressed: () => { blockedNoticeSuppressed = true; wakeLease.current?.release(); },
       },
     );
+    if (!blockedNoticeSuppressed && told) { wakeLease.current?.commit(); this.wakeCoalescer.recordProgress(key); }
+    else { wakeLease.current?.release(); if (!isUserDelegated) this.wakeCoalescer.recordSuppressedOrFailed({ agentKey: key, causeKey: blockCauseKey, interactionToken, lastEventId: blocked?.lastEventId }); }
     if (delegatedCompleted) {
       if (activeCommitments.length > 0) this.settleDelegatedFollowThrough(key, emitted, { verdict: "ok", lastEventId: blocked?.lastEventId || undefined, hasSubstantiveOutcome: true, isQuotaPause: false, hasTold: Boolean(told) });
     } else if (activeCommitments.length > 0) {
@@ -7637,87 +7547,49 @@ export class Assistant {
 
     const evidence = finished?.saidText ?? finished?.terminal;
     const outreach = new WakeOutreach(evidence && finished?.material && clip(finished.material, WAKE_MATERIAL_MAX_CHARS).includes(evidence) ? evidence : undefined);
+    const stopCauseKey = deriveWakeCauseKey({ deviceId: a.deviceId, errored: initialIsErrored, statusNote: a.statusNote, kind: "stop" });
+    const stopCoalesce = this.wakeCoalescer.check({ agentKey: stop.key, causeKey: stopCauseKey, interactionToken, lastEventId: finished?.lastEventId ?? fallbackLastEv, isUserDelegated: isUserDelegated || initialIsErrored });
     let looked: ParsedWakeWithMemories | null = null;
+    const wakeLease: { current?: WakeBudgetLease } = {};
     try {
-      looked = finished?.material
-        ? await this.look(finished.material, isUserDelegated ? WAKE_TOOLS : BACKGROUND_WAKE_TOOLS, this.opts.wakeTimeoutMs ?? 60_000, isUserDelegated ? ACP_REMINDER_SESSION_KEY : ACP_WOKEN_SESSION_KEY, isUserDelegated ? "user_delegated" : "background", outreach)
-        : null;
+      if (!stopCoalesce.allow) {
+        this.event({ kind: "wake", msg: `coalesced ambient stop wake for ${handle} (${stopCoalesce.reason})`, data: { agent: stop.key, reason: stopCoalesce.reason, stormCount: stopCoalesce.stormCount } });
+      } else {
+        looked = finished?.material
+          ? await this.look(finished.material, isUserDelegated ? WAKE_TOOLS : BACKGROUND_WAKE_TOOLS, this.opts.wakeTimeoutMs ?? 60_000, isUserDelegated ? ACP_REMINDER_SESSION_KEY : ACP_WOKEN_SESSION_KEY, isUserDelegated ? "user_delegated" : "background", outreach, { wakeKey: stop.key, onLease: (l) => { wakeLease.current = l; } })
+          : null;
+      }
     } finally {
       if (inFlightSig) this.releaseInFlightWake(stop.key, inFlightSig);
     }
 
-    if (this.closed || !this.runs.current(stop.lease, this.agentByKey(stop.key))) return;
-    if (finished?.lastEventId) {
-      this.lastWakeEventId.set(stop.key, finished.lastEventId);
-    }
+    if (this.closed || !this.runs.current(stop.lease, this.agentByKey(stop.key))) { wakeLease.current?.release(); return; }
+    if (finished?.lastEventId) this.lastWakeEventId.set(stop.key, finished.lastEventId);
     const latestAgent = this.agentByKey(stop.key);
-    const isErroredAgent =
-      Boolean(latestAgent?.errored ?? a.errored) ||
-      isQuotaOrRateLimitErrorText(latestAgent?.statusNote ?? a.statusNote);
+    const isErroredAgent = Boolean(latestAgent?.errored ?? a.errored) || isQuotaOrRateLimitErrorText(latestAgent?.statusNote ?? a.statusNote);
     if ((looked?.verdict === "skip" || (looked && isBoilerplate(looked.say))) && !watching.length && !isErroredAgent) {
+      wakeLease.current?.release();
+      this.wakeCoalescer.recordSuppressedOrFailed({ agentKey: stop.key, causeKey: stopCauseKey, interactionToken, lastEventId: finished?.lastEventId });
       if (finished && priorFp && finished.lastEventId === priorFp.lastEventId && finished.wants === priorFp.wants) {
-        this.recordWakeFingerprint(stop.key, {
-          ...priorFp,
-          terminalHash: finished.terminalHash,
-          interactionToken,
-        });
+        this.recordWakeFingerprint(stop.key, { ...priorFp, terminalHash: finished.terminalHash, interactionToken });
       }
       this.event({ kind: "wake", msg: `looked at ${this.handleOf(a)}: nothing to tell`, data: { agent: stop.key } });
       return;
     }
     const told = looked && looked.verdict !== "skip" && looked.say && !(isErroredAgent && looked.verdict === "ok") ? looked : null;
-    // Not looked at (no material, timeout, over the limit): it stopped, nothing more is known,
-    // EXCEPT when `isErroredAgent` is true — preserve `verdict: "failed"` and `statusNote` symmetrically with `onBlocked()`.
-    const verdict: NoticeVerdict = told
-      ? isErroredAgent && told.verdict !== "failed" && told.verdict !== "paused"
-        ? "failed"
-        : (told.verdict as NoticeVerdict)
-      : isErroredAgent
-        ? "failed"
-        : "stopped";
+    const verdict: NoticeVerdict = told ? (isErroredAgent && told.verdict !== "failed" && told.verdict !== "paused" ? "failed" : (told.verdict as NoticeVerdict)) : isErroredAgent ? "failed" : "stopped";
 
-    // Post-LLM repeat guard: suppress re-emitting identical non-progress verdict (or timeout fallback)
-    // when lastEventId & wants (or terminal-only hash) have not advanced.
     const latestPriorFp = this.activeWakeFingerprint(stop.key, interactionToken).fp ?? priorFp;
-    if (
-      !watching.length &&
-      !isErroredAgent &&
-      finished &&
-      latestPriorFp &&
-      this.isUnchangedNonProgressRepeat(
-        latestPriorFp,
-        verdict,
-        finished.lastEventId,
-        finished.wants,
-        finished.terminalHash,
-        told === null,
-      )
-    ) {
-      if (told !== null) {
-        this.recordWakeFingerprint(stop.key, {
-          lastEventId: finished.lastEventId,
-          wants: finished.wants,
-          terminalHash: finished.terminalHash,
-          verdict: latestPriorFp.verdict,
-          interactionToken,
-        });
-      }
-      this.event({
-        kind: "wake",
-        msg: `suppressed repeat ${verdict} stop notice for ${handle} (state unchanged)`,
-        data: { agent: stop.key, verdict, lastEventId: finished.lastEventId },
-      });
+    if (!watching.length && !isErroredAgent && finished && latestPriorFp && this.isUnchangedNonProgressRepeat(latestPriorFp, verdict, finished.lastEventId, finished.wants, finished.terminalHash, told === null)) {
+      wakeLease.current?.release();
+      this.wakeCoalescer.recordSuppressedOrFailed({ agentKey: stop.key, causeKey: stopCauseKey, interactionToken, lastEventId: finished.lastEventId });
+      if (told !== null || !stopCoalesce.allow) this.recordWakeFingerprint(stop.key, { lastEventId: finished.lastEventId, wants: finished.wants, terminalHash: finished.terminalHash, verdict: latestPriorFp.verdict, interactionToken });
+      this.event({ kind: "wake", msg: `suppressed repeat ${verdict} stop notice for ${handle} (state unchanged)`, data: { agent: stop.key, verdict, lastEventId: finished.lastEventId } });
       return;
     }
 
     const errNote = (latestAgent?.statusNote ?? a.statusNote)?.trim();
-    const say =
-      told?.say ??
-      (isErroredAgent
-        ? errNote
-          ? `${handle}已暂停：${errNote}`
-          : `${handle}出错已暂停。`
-        : `${handle}停了。`);
+    const say = told?.say ?? (isErroredAgent ? (errNote ? `${handle}已暂停：${errNote}` : `${handle}出错已暂停。`) : `${handle}停了。`);
     if (this.stillStopped(stop.key)) this.reasons.set(stop.key, say);
     this.lastNotice.set(`${stop.key}:done`, this.now());
     const stateFingerprint = finished
@@ -7726,30 +7598,21 @@ export class Assistant {
         ? `${interactionToken}:no-material:${fallbackLastEv}:${fallbackTerminalHash}:${this.runs.since(stop.key) ?? 0}`
         : `${interactionToken}:no-material:${fallbackLastEv}:${fallbackTerminalHash}`;
     const hasQuotaNote = isQuotaOrRateLimitErrorText(latestAgent?.statusNote ?? a.statusNote);
-    const keepWatching =
-      hasQuotaNote ||
-      ((finished?.hasNewEvents ?? true) &&
-        (verdict === "paused" || verdict === "running" || verdict === "progress" || (verdict === "stopped" && !told)));
+    const keepWatching = hasQuotaNote || ((finished?.hasNewEvents ?? true) && (verdict === "paused" || verdict === "running" || verdict === "progress" || (verdict === "stopped" && !told)));
     if (!keepWatching) for (const r of watching) this.cancelReminder(r.id, { preserveCommitment: true });
+    let stopNoticeSuppressed = false;
+    const suppressChatTimeline = !told && !isErroredAgent && !watching.length;
     const emitted = await this.emit(
+      { kind: watching.length ? "reminder" : "done", ...this.runs.member(stop.lease, a), title: `${handle} · ${VERDICT_TITLE[verdict]}`, body: say, verdict, details: told?.details || undefined },
       {
-        kind: watching.length ? "reminder" : "done",
-        ...this.runs.member(stop.lease, a),
-        title: `${handle} · ${VERDICT_TITLE[verdict]}`,
-        body: say,
-        verdict,
-        details: told?.details || undefined,
-      },
-      {
-        scopeKey: `agent:${stop.key}`,
-        localOnly: outreach.explicitOutreachDone || (!isErroredAgent && (!told || !outreach.inspected)),
-        suppressChatTimeline: !told && !isErroredAgent && !watching.length,
-        stateFingerprint,
-        bypassBackstop: watching.length > 0,
-        interactionToken,
+        scopeKey: `agent:${stop.key}`, localOnly: outreach.explicitOutreachDone || (!isErroredAgent && (!told || !outreach.inspected)),
+        suppressChatTimeline, stateFingerprint, bypassBackstop: watching.length > 0, interactionToken,
         lastEventId: finished?.lastEventId ?? fallbackLastEv,
+        onSuppressed: () => { stopNoticeSuppressed = true; wakeLease.current?.release(); },
       },
     );
+    if (!stopNoticeSuppressed && !suppressChatTimeline && told) { wakeLease.current?.commit(); this.wakeCoalescer.recordProgress(stop.key); }
+    else { wakeLease.current?.release(); if (!isUserDelegated) this.wakeCoalescer.recordSuppressedOrFailed({ agentKey: stop.key, causeKey: stopCauseKey, interactionToken, lastEventId: finished?.lastEventId ?? fallbackLastEv }); }
     if (activeCommitments.length > 0) {
       this.settleDelegatedFollowThrough(stop.key, emitted, { verdict, lastEventId: finished?.lastEventId || undefined, hasSubstantiveOutcome: Boolean(told), isQuotaPause: hasQuotaNote || verdict === "paused", hasTold: Boolean(told) });
     }
@@ -7864,17 +7727,17 @@ export class Assistant {
     }
     const outreach = new WakeOutreach(...said.map(s => s.text));
     let looked: ParsedWakeWithMemories | null = null;
+    const batchWakeLease: { current?: WakeBudgetLease } = {};
     try {
-      looked = said.length ? await this.look(wakeBatch(handles, said), true, this.opts.wakeTimeoutMs ?? 60_000, ACP_WOKEN_SESSION_KEY, "background", outreach) : null;
+      looked = said.length ? await this.look(wakeBatch(handles, said), true, this.opts.wakeTimeoutMs ?? 60_000, ACP_WOKEN_SESSION_KEY, "background", outreach, { wakeKey: batchKey, onLease: (l) => { batchWakeLease.current = l; } }) : null;
     } finally {
       this.releaseInFlightWake(batchKey, batchStateHash);
     }
-    if (this.closed) return;
+    if (this.closed) { batchWakeLease.current?.release(); return; }
     const survivors = sortedEntries.filter(active);
-    if (!survivors.length) return;
+    if (!survivors.length) { batchWakeLease.current?.release(); return; }
     if (survivors.length !== sortedEntries.length) {
-      // Once membership changes, neither the prose nor the verdict is safe
-      // to reuse. Keep a local factual fallback; never repeat a tool run.
+      batchWakeLease.current?.release();
       sortedEntries = survivors;
       looked = null;
       ({ batchKey, batchInteractionToken, batchStateHash, handles } = batchEvidence(sortedEntries));
@@ -7883,39 +7746,32 @@ export class Assistant {
     }
     for (const e of sortedEntries) this.lastNotice.set(`${e.agent.key}:done`, this.now());
     if (looked?.verdict === "skip" || (looked && isBoilerplate(looked.say))) {
-      for (const e of sortedEntries) {
-        if (e.lastEventId) this.lastWakeEventId.set(e.agent.key, e.lastEventId);
-      }
+      batchWakeLease.current?.release();
+      for (const e of sortedEntries) if (e.lastEventId) this.lastWakeEventId.set(e.agent.key, e.lastEventId);
       this.event({ kind: "wake", msg: `looked at batch (${sortedEntries.length}): nothing to tell` });
       return;
     }
     const told = looked?.say ? looked : null;
     const verdict: NoticeVerdict = told ? (told.verdict as NoticeVerdict) : "stopped";
     if (told === null && prevBatchFp && NON_PROGRESS_WAKE_VERDICTS.has(prevBatchFp.verdict)) {
+      batchWakeLease.current?.release();
       this.event({ kind: "wake", msg: `suppressed repeat fallback batch notice (${sortedEntries.length} agents)` });
       return;
     }
     const say = told?.say ?? `${sortedEntries.length} 个停了：${handles.slice(0, 3).join("、")}。`;
-    for (const e of sortedEntries) {
-      if (this.stillStopped(e.agent.key)) this.reasons.set(e.agent.key, say);
-    }
+    for (const e of sortedEntries) if (this.stillStopped(e.agent.key)) this.reasons.set(e.agent.key, say);
+    let batchSuppressed = false;
     await this.emit(
       {
-        kind: "done",
-        targetIdentity: batchKey,
+        kind: "done", targetIdentity: batchKey,
         completionMembers: sortedEntries.map(e => this.runs.member(cohort.get(e.agent.key)?.lease, e.agent)),
         title: told && verdict !== "stopped" ? `${sortedEntries.length} 个 · ${VERDICT_TITLE[verdict]}` : `${sortedEntries.length} 个停了`,
-        body: say,
-        verdict,
-        details: told?.details || `停下的：${handles.join("、")}`,
+        body: say, verdict, details: told?.details || `停下的：${handles.join("、")}`,
       },
-      {
-        scopeKey: batchKey,
-        localOnly: outreach.explicitOutreachDone || !outreach.inspected || !told,
-        suppressChatTimeline: !told,
-        stateFingerprint: batchStateHash,
-      },
+      { scopeKey: batchKey, localOnly: outreach.explicitOutreachDone || !outreach.inspected || !told, suppressChatTimeline: !told, stateFingerprint: batchStateHash, onSuppressed: () => { batchSuppressed = true; batchWakeLease.current?.release(); } },
     );
+    if (!batchSuppressed && told) batchWakeLease.current?.commit();
+    else batchWakeLease.current?.release();
     this.recordWakeFingerprint(batchKey, {
       lastEventId: "",
       wants: "",
@@ -7954,13 +7810,14 @@ export class Assistant {
     acpSessionKey = ACP_WOKEN_SESSION_KEY,
     pool: WakeBudgetPool = "background",
     outreach = new WakeOutreach(),
+    wakeOpts?: { wakeKey?: string; onLease?: (lease: WakeBudgetLease) => void },
   ): Promise<ParsedWakeWithMemories | null> {
     const acpReady = this.executionMode === "acp" && Boolean(this.acpConfig?.harness);
     if (!this.llm && !this.subLlm && !acpReady) return null;
     if (this.now() < this.wakeQuotaCooldownUntil) {
       return null;
     }
-    if (!this.wakeBudget.tryConsume(pool)) {
+    if (!this.wakeBudget.canConsume(pool)) {
       this.event({ kind: "wake", level: "warn", msg: "wake-up limit reached, using the fixed sentence" });
       return null;
     }
@@ -7968,14 +7825,28 @@ export class Assistant {
       await this.turnSlots.waitForForegroundIdle();
       if (this.closed) return null;
     }
-    if (this.wakesRunning >= WAKE_CONCURRENCY) await new Promise<void>((r) => this.wakeQueue.push(r));
-    this.wakesRunning++;
+    const wakeKey = wakeOpts?.wakeKey ?? `${pool}:${acpSessionKey}`;
+    const slot = await this.wakeQueueMgr.acquire({ key: wakeKey, priority: pool });
+    if (slot.status !== "acquired") {
+      if (slot.status === "dropped_overflow" || slot.status === "queue_timeout") {
+        this.event({ kind: "wake", level: "info", msg: `dropped stale queued wake (${slot.status})`, data: { wakeKey, status: slot.status } });
+      }
+      return null;
+    }
+    if (this.closed) { slot.release(); return null; }
+    const budgetLease = this.wakeBudget.acquireLease(pool);
+    if (!budgetLease) {
+      slot.release();
+      this.event({ kind: "wake", level: "warn", msg: "wake-up limit reached, using the fixed sentence" });
+      return null;
+    }
     const ac = new AbortController();
-    this.activeWakeAborts.add(ac);
+    const untrackAbort = this.wakeQueueMgr.trackActiveAbort(wakeKey, ac);
     let timer: NodeJS.Timeout | undefined;
     const t0 = Date.now();
     const requested = tools === true ? BACKGROUND_WAKE_TOOLS : tools === false ? new Set<string>() : tools;
     const allowSet = requested === BACKGROUND_WAKE_TOOLS && !this.outboundGateway.availableChannels().some(isSocialChannel) ? LOCAL_WAKE_TOOLS : requested;
+    let leaseHandedOff = false;
     try {
       const running = this.run([{ role: "user", content: clip(material, WAKE_MATERIAL_MAX_CHARS) }], {
         occasion: "woken", outreach,
@@ -7994,12 +7865,21 @@ export class Assistant {
       running.catch(() => undefined);
       const run = await Promise.race([running, late]);
       if (!run) {
+        budgetLease.release();
         this.event({ kind: "wake", level: "warn", msg: `wake-up gave no answer in ${timeoutMs}ms` });
         return null;
       }
-      if (!run.text.trim()) return null;
+      if (!run.text.trim()) { budgetLease.release(); return null; }
       const out = parseWakeWithMemories(run.text);
-      if (out.verdict !== "skip" && !out.say.trim()) return null;
+      if (out.verdict !== "skip" && !out.say.trim()) { budgetLease.release(); return null; }
+      if (out.verdict === "skip" || isBoilerplate(out.say)) {
+        budgetLease.release();
+      } else if (wakeOpts?.onLease) {
+        leaseHandedOff = true;
+        wakeOpts.onLease(budgetLease);
+      } else {
+        budgetLease.commit();
+      }
       this.event({
         kind: "wake",
         msg: `woke ${Date.now() - t0}ms verdict=${out.verdict}${usageLogSuffix(run.usage)}: ${clip(out.say, 120)}`,
@@ -8007,19 +7887,20 @@ export class Assistant {
       });
       return out;
     } catch (e) {
+      budgetLease.release();
       const errMsg = ((e as Error)?.message ?? String(e)).slice(0, 200);
       if (/(?:\b429\b|quota exhausted|insufficient_quota|rate[ _-]?limit)/i.test(errMsg)) {
         this.wakeQuotaCooldownUntil = this.now() + 5 * 60_000;
         this.event({ kind: "wake", level: "warn", msg: `wake-up paused 5m (quota/rate limit): ${errMsg}` });
-      } else {
+      } else if (!ac.signal.aborted) {
         this.event({ kind: "wake", level: "error", msg: `wake-up failed after ${Date.now() - t0}ms: ${errMsg}` });
       }
       return null;
     } finally {
-      this.activeWakeAborts.delete(ac);
+      if (!leaseHandedOff) budgetLease.release();
+      untrackAbort();
       clearTimeout(timer);
-      this.wakesRunning--;
-      this.wakeQueue.shift()?.();
+      slot.release();
     }
   }
 
@@ -9143,6 +9024,7 @@ export class Assistant {
     dedupOpts?: {
       scopeKey?: string; localOnly?: boolean; suppressChatTimeline?: boolean;
       stateFingerprint?: string; bypassBackstop?: boolean; interactionToken?: string; lastEventId?: string; externalImText?: string;
+      onSuppressed?: () => void;
     },
   ): Promise<Notice> {
     const scopeKey =
@@ -9163,6 +9045,7 @@ export class Assistant {
       ? this.followThrough.checkNoticeBodyDedup({ scopeKey, interactionToken: resolvedInteractionToken, lastEventId: resolvedLastEventId, body: n.body, details: n.details })
       : null;
     if (bodyDedup?.suppress) {
+      dedupOpts?.onSuppressed?.();
       this.event({ kind: "wake", msg: `suppressed repeated notice body in emit() (${scopeKey})`, data: { scopeKey, agent: n.agent, taskId: n.taskId, noticeId: bodyDedup.priorNoticeId } });
       return { ...n, title: redactOutboundSecrets(n.title), body: redactOutboundSecrets(n.body), ...(n.details !== undefined ? { details: redactOutboundSecrets(n.details) } : {}), id: bodyDedup.priorNoticeId ?? newId("n"), ts: this.now() };
     }
@@ -9181,6 +9064,7 @@ export class Assistant {
       prior.textHash === normalizedTextHash &&
       prior.stateFingerprint === derivedStateFingerprint
     ) {
+      dedupOpts?.onSuppressed?.();
       this.event({
         kind: "wake",
         msg: `suppressed duplicate notice in emit() backstop (${scopeKey})`,
@@ -9309,6 +9193,7 @@ export class Assistant {
       ...(dedupOpts?.externalImText ? { externalImText: dedupOpts.externalImText } : {}),
     });
     if (prepared.suppressed) {
+      dedupOpts?.onSuppressed?.();
       this.event({
         kind: "wake",
         msg: `proactive notice suppressed by SingleOutboundGateway (${prepared.result.status}: ${scopeKey})`,
@@ -9330,6 +9215,7 @@ export class Assistant {
         if (bodyDedup) this.followThrough.recordNoticeBodyDedup({ scopeKey, interactionToken: resolvedInteractionToken, lastEventId: resolvedLastEventId, normalizedBodyHash: bodyDedup.normalizedBodyHash, noticeId: deliveredNotice.id });
         this.store.putNotice(deliveredNotice.id, deliveredNotice.ts, deliveredNotice);
         if (dedupOpts?.suppressChatTimeline) {
+          dedupOpts.onSuppressed?.();
           this.event({ kind: "wake", level: "info", msg: `suppressed bare stopped notice from chat timeline (${scopeKey})`, data: { scopeKey, agent: deliveredNotice.agent, verdict: deliveredNotice.verdict } });
         } else {
           this.put({
