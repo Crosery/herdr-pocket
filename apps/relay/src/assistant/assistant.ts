@@ -2971,7 +2971,7 @@ export class Assistant {
       isMentioned: req.isMentioned ?? true,
       flushImmediately: req.flushImmediately ?? true,
     });
-    const safeReply = res.reply ? redactTeaConsultSecrets(redactOutboundSecrets(res.reply)) : "";
+    const safeReply = res.reply ? redactTeaConsultSecrets(redactOutboundSecrets(redactTeaConsultSecrets(res.reply))) : "";
     return {
       ...res,
       reply: safeReply,

@@ -843,10 +843,12 @@ describe("T-072 Real-Transport Feishu Multi-Bot Benchmarks (B1–B5)", () => {
 
       // B2.4 Negative complaint -> ZERO flippant reaction, ZERO reply
       const repliesBeforeComplaint = cluster.replies.length;
+      const reactionsBeforeComplaint = cluster.reactions.length;
       await cluster.pushGroupEvent({ appIds: allApps, roomId: "oc_work_oncall", messageId: "om_b2_complaint", senderType: "user", senderOpenId: "ou_colleague_2", text: "昨晚发布导致订单丢失，太离谱了！" });
       await relay.feishuScenario.waitIdle();
       assert.equal(cluster.replies.length, repliesBeforeComplaint);
-      assert.equal(cluster.reactions.length, 0, "negative complaint must trigger ZERO flippant emoji reactions");
+      assert.equal(cluster.reactions.length, reactionsBeforeComplaint, "negative complaint must trigger ZERO flippant emoji reactions");
+      assert.equal(cluster.reactions.filter((r) => r.messageId === "om_b2_complaint").length, 0, "zero reactions on complaint message");
 
       // B2.5 Hung/timeout arbiter -> WS ACK still < 50ms AND fail-closed silent (ZERO apology/placeholder)
       const hangAcks = await cluster.pushGroupEvent({ appIds: allApps, roomId: "oc_work_oncall", messageId: "om_b2_hang", senderType: "user", senderOpenId: "ou_colleague_1", text: "挂起超时测试" });

@@ -101,9 +101,9 @@ const SECRET_REDACTION_PATTERNS: ReadonlyArray<{ pattern: RegExp; replacement: s
     pattern: /\b(password|passwd|pwd|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|auth[_-]?token|secret|cookie)\b\s*[:=]\s*["']?[^\s"',;}{]{4,}["']?/gi,
     replacement: "$1=[REDACTED]",
   },
-  // Local machine home directories (macOS, Linux, Windows)
-  { pattern: /\/(?:Users|home)\/[A-Za-z0-9._-]+\/[^\s"'`<>|]+/g, replacement: "[REDACTED_LOCAL_PATH]" },
-  { pattern: /[A-Za-z]:\\Users\\[^\\\s"'`<>|]+\\[^\s"'`<>|]+/g, replacement: "[REDACTED_LOCAL_PATH]" },
+  // Local machine home directories (macOS, Linux, Windows — also matches post-eventlog <redacted> username placeholders)
+  { pattern: /\/(?:Users|home)\/(?:<redacted>|[A-Za-z0-9._-]+)\/[^\s"'`<>|]+/g, replacement: "[REDACTED_LOCAL_PATH]" },
+  { pattern: /[A-Za-z]:\\Users\\(?:<redacted>|[^\\\s"'`<>|]+)\\[^\s"'`<>|]+/g, replacement: "[REDACTED_LOCAL_PATH]" },
 ];
 
 /**

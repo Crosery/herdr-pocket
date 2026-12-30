@@ -633,7 +633,7 @@ export class FeishuScenarioCoordinator {
       }
     };
 
-    if (!parsed.hasProseContent && attachments.length === 0) {
+    if (!parsed.hasProseContent && attachments.length === 0 && !mentionedBot) {
       recordConfiguredInbound();
       return true;
     }

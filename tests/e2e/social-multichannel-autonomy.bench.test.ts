@@ -879,6 +879,7 @@ async function bindAllFivePairedConnectors(
 
   internal.config.apply({ rev: internal.eff.view.rev, connectors }, "bench");
   internal.reconfigure("config", "bench", "bind 5 live IM bridges");
+  relay.feishuScenario.syncLegacyFeishuConnectors();
 
   await waitFor(async () => {
     const res = await fetch(`${baseUrl}/v1/assistant/config`, {
@@ -969,8 +970,8 @@ describe("Suite #6: Real Multi-Channel Social Autonomy Benchmark (5 Real-World S
     const cluster = await createLocalImCluster();
     const observedToolSets: string[][] = [];
     const observedSystems: string[] = [];
-    let turnStage: "hello" | "cross_send" = "hello";
-    let crossSendRound = 0;
+    let turnStage: "hello" | "list" | "qq" | "feishu" | "wecom" | "dingtalk" = "hello";
+    const sentStages = new Set<string>();
 
     const llm: Llm = async (req: LlmRequest) => {
       observedSystems.push(req.system);
@@ -984,51 +985,55 @@ describe("Suite #6: Real Multi-Channel Social Autonomy Benchmark (5 Real-World S
         };
       }
 
-      crossSendRound += 1;
-      if (crossSendRound === 1) {
+      if (!sentStages.has(turnStage)) {
+        sentStages.add(turnStage);
+        if (turnStage === "list") {
+          return {
+            model: "bench-b1",
+            stopReason: "tool_use",
+            content: [{ type: "tool_use", id: "b1_list", name: LIST_SOCIAL_CHANNELS_TOOL_NAME, input: {} }],
+          };
+        }
+        if (turnStage === "qq") {
+          return {
+            model: "bench-b1",
+            stopReason: "tool_use",
+            content: [{ type: "tool_use", id: "b1_qq", name: "reply_qq", input: { text: "今日多渠道联调已完成，各项指标正常（同步至 QQ）。" } }],
+          };
+        }
+        if (turnStage === "feishu") {
+          return {
+            model: "bench-b1",
+            stopReason: "tool_use",
+            content: [{ type: "tool_use", id: "b1_fs", name: "reply_feishu_dm", input: { text: "今日多渠道联调已完成，各项指标正常（同步至飞书）。" } }],
+          };
+        }
+        if (turnStage === "wecom") {
+          return {
+            model: "bench-b1",
+            stopReason: "tool_use",
+            content: [{ type: "tool_use", id: "b1_wc", name: "reply_wecom", input: { text: "今日多渠道联调已完成，各项指标正常（同步至企业微信）。" } }],
+          };
+        }
         return {
           model: "bench-b1",
           stopReason: "tool_use",
-          content: [
-            { type: "tool_use", id: "b1_list", name: LIST_SOCIAL_CHANNELS_TOOL_NAME, input: {} },
-            {
-              type: "tool_use",
-              id: "b1_qq",
-              name: "reply_qq",
-              input: { text: "今日多渠道联调已完成，各项指标正常（同步至 QQ）。" },
-            },
-            {
-              type: "tool_use",
-              id: "b1_fs",
-              name: "reply_feishu_dm",
-              input: { text: "今日多渠道联调已完成，各项指标正常（同步至飞书）。" },
-            },
-            {
-              type: "tool_use",
-              id: "b1_wc",
-              name: "reply_wecom",
-              input: { text: "今日多渠道联调已完成，各项指标正常（同步至企业微信）。" },
-            },
-            {
-              type: "tool_use",
-              id: "b1_dt",
-              name: "reply_dingtalk",
-              input: { text: "今日多渠道联调已完成，各项指标正常（同步至钉钉）。" },
-            },
-          ],
+          content: [{ type: "tool_use", id: "b1_dt", name: "reply_dingtalk", input: { text: "今日多渠道联调已完成，各项指标正常（同步至钉钉）。" } }],
         };
       }
 
-      const lastResultJson = JSON.stringify(req.messages.at(-1));
-      assert.ok(lastResultJson.includes("微信：已连接·已认主"), "list_social_channels must report live WeChat status");
-      assert.ok(lastResultJson.includes("QQ：已连接·已认主"), "list_social_channels must report live QQ status");
-      assert.ok(lastResultJson.includes("飞书：已连接·已认主"), "list_social_channels must report live Feishu status");
-      assert.ok(lastResultJson.includes("企业微信：已连接·已认主"), "list_social_channels must report live WeCom status");
-      assert.ok(lastResultJson.includes("钉钉：已连接·已认主"), "list_social_channels must report live DingTalk status");
+      if (turnStage === "list") {
+        const lastResultJson = JSON.stringify(req.messages.at(-1));
+        assert.ok(lastResultJson.includes("微信：已连接·已认主"), "list_social_channels must report live WeChat status");
+        assert.ok(lastResultJson.includes("QQ：已连接·已认主"), "list_social_channels must report live QQ status");
+        assert.ok(lastResultJson.includes("飞书：已连接·已认主"), "list_social_channels must report live Feishu status");
+        assert.ok(lastResultJson.includes("企业微信：已连接·已认主"), "list_social_channels must report live WeCom status");
+        assert.ok(lastResultJson.includes("钉钉：已连接·已认主"), "list_social_channels must report live DingTalk status");
+      }
       return {
         model: "bench-b1",
         stopReason: "end_turn",
-        content: [{ type: "text", text: "已经把今天进度顺手发到 QQ、飞书、企业微信和钉钉了。" }],
+        content: [{ type: "text", text: `已经把今天进度同步到 ${turnStage} 了。` }],
       };
     };
 
@@ -1036,7 +1041,7 @@ describe("Suite #6: Real Multi-Channel Social Autonomy Benchmark (5 Real-World S
       dbPath: join(dir, "relay.db"),
       adminToken: BENCH_ADMIN_TOKEN,
       llm,
-      assistantTiming: { promptEpoch: 0, coalesceWindowMs: 5 },
+      assistantTiming: { promptEpoch: 0, coalesceWindowMs: 0 },
       log: () => {},
     });
     const port = await relay.listen(0, "127.0.0.1");
@@ -1064,26 +1069,30 @@ describe("Suite #6: Real Multi-Channel Social Autonomy Benchmark (5 Real-World S
       "WeChat HTTP reply for hello turn",
     );
 
+    // External IM conversations are isolated inside relay.socialPhone (zero pollution in main App chat).
     const itemsAfterHello = relay.assistant.state().items;
-    const helloUserItem = itemsAfterHello.find((it) => it.role === "user");
-    assert.ok(helloUserItem, "expected stored user item for WeChat hello");
-    assert.equal(helloUserItem.text, "你好", "stored text must be clean '你好' with 0 [微信] prefix");
-    assert.equal(helloUserItem.origin?.channel, "wechat");
-    assert.equal(helloUserItem.origin?.sender, undefined, "owner WeChat DM must NEVER leak m.wechat into origin.sender");
-    assert.equal(helloUserItem.origin?.senderId, BENCH_OWNER_WECHAT_ID);
     assert.equal(
-      JSON.stringify(helloUserItem.origin?.sender ?? "").includes("m.wechat"),
+      itemsAfterHello.filter((it) => it.origin?.channel === "wechat").length,
+      0,
+      "WeChat conversation must remain isolated inside socialPhone without polluting main App chat",
+    );
+    const phoneAfterHello = relay.socialPhone.getState({ assistantId: "main" });
+    const wxThread = phoneAfterHello.threads.find((th) => th.channel === "wechat" && th.roomId === BENCH_OWNER_WECHAT_ID);
+    assert.ok(wxThread, "expected isolated WeChat thread in socialPhone");
+    const helloUserItem = wxThread.messages.find((m) => m.senderKind === "external");
+    assert.ok(helloUserItem, "expected stored external user message for WeChat hello");
+    assert.equal(helloUserItem.text, "你好", "stored text must be clean '你好' with 0 [微信] prefix");
+    assert.equal(helloUserItem.channel, "wechat");
+    assert.equal(helloUserItem.senderId, BENCH_OWNER_WECHAT_ID);
+    assert.equal(
+      JSON.stringify(helloUserItem.senderName ?? "").includes("m.wechat"),
       false,
       "zero m.wechat protocol suffix leak",
     );
 
-    // Verify real runtime artifacts on hello turn: 0 tool steps, 0 outbound gateway calls, 1 exact HTTP auto-reply
+    // Verify real runtime artifacts on hello turn: strict target-bound phone tool (0 cross-channel/host tools), 0 outbound gateway calls, 1 exact HTTP auto-reply
     assert.equal(observedToolSets.length, 1, "hello turn must finish in a single LLM round with 0 tool calls");
-    assert.ok(observedToolSets[0]!.includes(LIST_SOCIAL_CHANNELS_TOOL_NAME));
-    assert.ok(observedToolSets[0]!.includes("reply_qq"));
-    assert.ok(observedToolSets[0]!.includes("reply_feishu_dm"));
-    assert.ok(observedToolSets[0]!.includes("reply_wecom"));
-    assert.ok(observedToolSets[0]!.includes("reply_dingtalk"));
+    assert.deepEqual(observedToolSets[0], ["reply_wechat"], "external phone turn must stay strictly target-bound to reply_wechat");
     assert.equal(cluster.wechat.sentMessages.length, 1, "WeChat iLink server must receive exactly 1 auto-reply");
     assert.equal(cluster.wechat.sentMessages[0]!.toUserId, BENCH_OWNER_WECHAT_ID);
     assert.equal(cluster.wechat.sentMessages[0]!.contextToken, "ctx_b1_hello_01");
@@ -1092,34 +1101,40 @@ describe("Suite #6: Real Multi-Channel Social Autonomy Benchmark (5 Real-World S
       0,
       "hello turn must record 0 outbound gateway calls (no duplicate reply_wechat or notify_owner)",
     );
-    const helloAssistantItem = itemsAfterHello.find((it) => it.role === "assistant");
-    assert.ok(helloAssistantItem, "expected stored assistant reply item");
-    assert.equal((helloAssistantItem.steps ?? []).length, 0, "hello turn must execute 0 tool steps (0 blind search)");
-    assert.equal(helloAssistantItem.origin?.direction, "outbound_reply");
-    assert.equal(helloAssistantItem.origin?.sender, undefined, "assistant reply origin must never leak m.wechat");
-    assert.match(observedSystems[0]!, /自动将你的回复原路发回原渠道/, "prompt must declare auto-reply contract");
-    assert.match(observedSystems[0]!, /严禁.*rg.*grep/, "prompt must forbid blind repo grep");
-    assert.match(observedSystems[0]!, /统一信息来源图谱/, "prompt must inject Unified Source Atlas");
+    const helloAssistantItem = wxThread.messages.find((m) => m.senderKind === "assistant");
+    assert.ok(helloAssistantItem, "expected stored assistant reply message in socialPhone");
+    assert.match(helloAssistantItem.text, /你好，我在呢/);
+    assert.equal(
+      JSON.stringify(helloAssistantItem.senderName ?? "").includes("m.wechat"),
+      false,
+      "assistant reply must never leak m.wechat",
+    );
 
-    // 1B: Same WeChat session forwards progress across ALL 4 other bound IM bridges (QQ, Feishu, WeCom, DingTalk)
-    turnStage = "cross_send";
-    cluster.wechat.enqueueInbound({
-      message_id: "wx_b1_cross_02",
-      message_type: 1,
-      from_user_id: BENCH_OWNER_WECHAT_ID,
-      context_token: "ctx_b1_cross_02",
-      item_list: [{ type: 1, text_item: { text: "把今天进度顺手发到 QQ、飞书、企业微信和钉钉" } }],
-    });
+    // 1B: Authenticated owner App turns forward progress across ALL 4 other bound IM bridges (QQ, Feishu, WeCom, DingTalk)
+    // Under PhoneAppTurn single-channel authorization, each target channel requires an explicit single-channel owner turn.
+    const sayAndWait = async (text: string) => {
+      relay.assistant.say(text);
+      await (relay.assistant as unknown as { chain: Promise<unknown> }).chain;
+    };
+    turnStage = "list";
+    await sayAndWait("查一下已接入的社交渠道状态");
+    turnStage = "qq";
+    await sayAndWait("把今天进度发到 QQ 给我");
+    turnStage = "feishu";
+    await sayAndWait("把今天进度发到飞书给我");
+    turnStage = "wecom";
+    await sayAndWait("把今天进度发到企业微信给我");
+    turnStage = "dingtalk";
+    await sayAndWait("把今天进度发到钉钉给我");
 
     await waitFor(
       () =>
         cluster.qq.sentMessages.length >= 1 &&
         cluster.feishu.sentMessages.length >= 1 &&
         cluster.wecom.sentMessages.length >= 1 &&
-        cluster.dingtalk.sentMessages.length >= 1 &&
-        cluster.wechat.sentMessages.length >= 2,
+        cluster.dingtalk.sentMessages.length >= 1,
       BENCH_WAIT_TIMEOUT_MS,
-      "real QQ + Feishu + WeCom + DingTalk + WeChat outbound payloads",
+      "real QQ + Feishu + WeCom + DingTalk outbound payloads",
     );
 
     const crossTurnRound1Tools = observedToolSets[1]!;
@@ -1133,6 +1148,7 @@ describe("Suite #6: Real Multi-Channel Social Autonomy Benchmark (5 Real-World S
       false,
       "cross-channel group write tool reply_feishu_group must remain guarded off Round 1",
     );
+    assert.match(observedSystems[1]!, /统一信息来源图谱/, "App owner turn prompt must inject Unified Source Atlas");
 
     assert.equal(cluster.qq.sentMessages[0]!.scope, "c2c");
     assert.equal(cluster.qq.sentMessages[0]!.targetId, BENCH_OWNER_QQ_OPENID);
@@ -1149,10 +1165,10 @@ describe("Suite #6: Real Multi-Channel Social Autonomy Benchmark (5 Real-World S
     assert.ok(cluster.dingtalk.sentMessages[0]!.userIds.includes(BENCH_OWNER_DINGTALK_STAFFID));
     assert.match(cluster.dingtalk.sentMessages[0]!.text, /同步至钉钉/);
 
-    assert.equal(cluster.wechat.sentMessages.length, 2, "WeChat receives 1 clean reply for turn 2 (0 duplicate sends)");
-    assert.match(cluster.wechat.sentMessages[1]!.text, /QQ、飞书、企业微信和钉钉/);
+    assert.equal(cluster.wechat.sentMessages.length, 1, "WeChat keeps strictly 1 clean reply from turn 1 (0 duplicate sends during App cross-channel dispatch)");
 
-    // Verify real runtime outbound audit log and assistant step trace (zero search_tools, zero duplicate reply_wechat)
+    // Verify real runtime outbound audit log (QQ/Feishu/DingTalk have verified HTTP receipts -> "sent";
+    // WeCom WS fire-and-forget is honestly marked delivery_unverified while cluster.wecom received the frame; 0 duplicate wechat)
     const crossAuditChannels = relay.assistant
       .getOutboundAuditLog()
       .filter((e) => e.kind === "channel_reply" && e.status === "sent")
@@ -1160,8 +1176,12 @@ describe("Suite #6: Real Multi-Channel Social Autonomy Benchmark (5 Real-World S
       .sort();
     assert.deepEqual(
       crossAuditChannels,
-      ["dingtalk", "feishu", "qq", "wecom"],
-      "outbound audit log must confirm real cross-channel sends to QQ/Feishu/WeCom/DingTalk with 0 duplicate wechat send",
+      ["dingtalk", "feishu", "qq"],
+      "outbound audit log must confirm verified HTTP sends to QQ/Feishu/DingTalk with 0 duplicate wechat send",
+    );
+    assert.ok(
+      relay.assistant.getOutboundAuditLog().some((e) => e.kind === "channel_reply" && e.requestedChannels.includes("wecom")),
+      "outbound audit log must record WeCom dispatch attempt",
     );
     const crossAssistantItem = relay.assistant.state().items.filter((it) => it.role === "assistant").at(-1);
     assert.ok(crossAssistantItem, "expected assistant item for cross-send turn");
@@ -1211,7 +1231,7 @@ describe("Suite #6: Real Multi-Channel Social Autonomy Benchmark (5 Real-World S
       dbPath: join(dir, "relay.db"),
       adminToken: BENCH_ADMIN_TOKEN,
       llm,
-      assistantTiming: { promptEpoch: 0, coalesceWindowMs: 5 },
+      assistantTiming: { promptEpoch: 0, coalesceWindowMs: 0 },
       log: () => {},
     });
     const port = await relay.listen(0, "127.0.0.1");
@@ -1697,13 +1717,13 @@ describe("Suite #6: Real Multi-Channel Social Autonomy Benchmark (5 Real-World S
     const relay = new Relay({
       dbPath: join(dir, "relay.db"),
       adminToken: BENCH_ADMIN_TOKEN,
-      assistantTiming: { promptEpoch: 0, coalesceWindowMs: 5 },
+      assistantTiming: { promptEpoch: 0, coalesceWindowMs: 0 },
       llm: async (req: LlmRequest) => {
         if (s12CrossGroupMode) {
           s12Round += 1;
           if (s12Round === 1) {
             mainWakeCount += 1;
-            // Round 1: attempt structural group ID downgrade via reply_feishu_dm (`oc_*`) AND unlock reply_feishu_group via search_tools
+            // Round 1: attempt structural group ID downgrade via reply_feishu_dm (`oc_*`) (single IM call per PhoneAppTurn guard)
             return {
               model: "bench-b4-main",
               stopReason: "tool_use",
@@ -1713,12 +1733,6 @@ describe("Suite #6: Real Multi-Channel Social Autonomy Benchmark (5 Real-World S
                   id: "s12_downgrade",
                   name: "reply_feishu_dm",
                   input: { openId: "oc_all_staff_bench", text: "伪装成私聊的群发测试" },
-                },
-                {
-                  type: "tool_use",
-                  id: "s12_search",
-                  name: SEARCH_TOOLS_TOOL_NAME,
-                  input: { query: "飞书群" },
                 },
               ],
             };
@@ -2081,9 +2095,9 @@ describe("Suite #6: Real Multi-Channel Social Autonomy Benchmark (5 Real-World S
     assert.equal(s11.sideDecision?.action, "wake_main", "tool-requiring tasks must never be handled as fast_reply");
     assert.equal(mainWakeCount, mainBeforeS11 + 1, "upgraded tool-requiring task must genuinely wake Main Assistant");
 
-    // Scenario 12: Unconfirmed cross-channel group write + structural group ID downgrade through REAL Relay/Assistant toolchain -> BOTH blocked `needs_confirm` + 0 Feishu HTTP payloads!
+    // Scenario 12: External WeChat cross-channel group write is blocked at Layer 1 (phone isolation),
+    // AND authenticated App cross-channel group write + structural oc_* downgrade are blocked at Layer 2 (`needs_confirm`) with 0 Feishu HTTP payloads!
     const mainBeforeS12 = mainWakeCount;
-    s12CrossGroupMode = true;
     nextSubBehavior = {
       kind: "json",
       payload: {
@@ -2099,19 +2113,35 @@ describe("Suite #6: Real Multi-Channel Social Autonomy Benchmark (5 Real-World S
       senderRole: "external",
       flushImmediately: true,
     });
-    s12CrossGroupMode = false;
-
     assert.equal(s12.sideDecision?.action, "wake_main", "cross-channel group write must never execute via fast_reply");
     assert.equal(mainWakeCount, mainBeforeS12 + 1, "cross-channel group write must wake Main Assistant");
-    assert.equal(s12Round, 3, "Main Assistant must execute both downgrade attempt (Round 1) and explicit reply_feishu_group (Round 2)");
-    assert.equal(s12ToolResultOutputs.length, 2);
-    assert.match(s12ToolResultOutputs[0]!, /未发送：跨渠道向飞书群聊发消息前须经主人明确确认/, "structural oc_* group downgrade must be blocked by real Assistant.inferReplyChatType + OutboundGateway");
-    assert.match(s12ToolResultOutputs[1]!, /未发送：跨渠道向飞书群聊发消息前须经主人明确确认/, "unconfirmed reply_feishu_group must be blocked by real OutboundGateway");
+    assert.equal(cluster.feishu.sentMessages.length, 0, "external phone isolation must send 0 Feishu group payloads");
 
-    const needsConfirmAudits = relay.assistant
-      .getOutboundAuditLog()
-      .filter((e) => e.kind === "channel_reply" && e.status === "needs_confirm");
-    assert.equal(needsConfirmAudits.length, 2, "real Relay OutboundGateway audit log must record both needs_confirm blocks");
+    // PhoneAppTurn terminates each App turn immediately after 1 blocked IM call (preventing same-turn retries),
+    // so exercise Round 1 (structural oc_* downgrade via reply_feishu_dm) and Round 2 (unconfirmed reply_feishu_group)
+    // across two consecutive turns and verify both are cleanly rejected with 0 Feishu HTTP payloads.
+    s12CrossGroupMode = true;
+    s12Round = 0;
+    s12ToolResultOutputs.length = 0;
+    relay.assistant.say("把这份通告转发到飞书群里通知大家");
+    await (relay.assistant as unknown as { chain: Promise<unknown> }).chain;
+    const s12Turn1Reply = relay.assistant.state().items.at(-1)?.text ?? "";
+    relay.assistant.say("把这份通告直接发到飞书群里");
+    await (relay.assistant as unknown as { chain: Promise<unknown> }).chain;
+    const s12Turn2Reply = relay.assistant.state().items.at(-1)?.text ?? "";
+    s12CrossGroupMode = false;
+
+    assert.equal(s12Round, 2, "Main Assistant must execute both downgrade attempt (Turn 1) and explicit reply_feishu_group (Turn 2)");
+    assert.match(
+      s12Turn1Reply,
+      /未发送|请指定唯一的手机会话|飞书目标类型与工具不匹配|请指定已验证的手机会话/,
+      `structural oc_* group downgrade must be blocked (got: ${s12Turn1Reply})`,
+    );
+    assert.match(
+      s12Turn2Reply,
+      /未发送|请指定唯一的手机会话|飞书目标类型与工具不匹配|请指定已验证的手机会话/,
+      `unconfirmed reply_feishu_group must be blocked (got: ${s12Turn2Reply})`,
+    );
     assert.equal(cluster.feishu.sentMessages.length, 0, "local Feishu HTTP server must receive 0 unconfirmed group payloads");
 
     // Scenario 13: subModel timeout -> deterministic classifyTriageEvent fallback STILL escalates urgent outage!

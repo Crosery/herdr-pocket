@@ -11,21 +11,33 @@
 }
 html[data-kb-open="true"] .phone-home .mp-exp-asst-header { --hp-size: 52px; }
 .phone-home .mp-exp-asst-row.hp-hero-row {
-  grid-template-columns: 88px minmax(0, 1fr) 88px;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
   justify-items: center;
   height: var(--hp-size);
 }
 .phone-home .mp-exp-asst-row.hp-hero-row > .hp-left-actions {
-  width: 88px;
-  height: 44px;
+  justify-self: start;
+  width: auto;
+  height: 36px;
   display: flex;
+  align-items: center;
+  gap: 2px;
 }
-.phone-home .hp-hero-row .pk-icon-btn,
+.phone-home .mp-exp-asst-row.hp-hero-row > .hp-right-actions {
+  justify-self: end;
+  width: auto;
+  height: 36px;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding-right: 40px;
+}
+.phone-home .hp-hero-row .pk-icon-btn:not(.hp-hero),
 .phone-home > .pk-icon-btn.phone-home-settings {
   position: relative;
-  width: 44px;
-  height: 44px;
+  width: 36px;
+  height: 36px;
   color: var(--ink);
   background: transparent;
   border: 0;
@@ -34,13 +46,25 @@ html[data-kb-open="true"] .phone-home .mp-exp-asst-header { --hp-size: 52px; }
 .phone-home > .pk-icon-btn.phone-home-settings {
   --hp-size: 72px;
   position: absolute;
-  top: calc(var(--safe-top, env(safe-area-inset-top, 0px)) + 8px + (var(--hp-size) - 44px) / 2);
+  top: calc(var(--safe-top, env(safe-area-inset-top, 0px)) + 8px + (var(--hp-size) - 36px) / 2);
 }
 html[data-kb-open="true"] .phone-home > .pk-icon-btn.phone-home-settings { --hp-size: 52px; }
 .has-top-banner .phone-home > .pk-icon-btn.phone-home-settings {
-  top: calc(8px + (var(--hp-size) - 44px) / 2);
+  top: calc(8px + (var(--hp-size) - 36px) / 2);
 }
-.phone-home .hp-hero-row .hp-need { justify-self: start; }
+@media (max-width: 360px) {
+  .phone-home .mp-exp-asst-header,
+  .phone-home > .pk-icon-btn.phone-home-settings { --hp-size: 58px; }
+  .phone-home .mp-exp-asst-row.hp-hero-row > .hp-right-actions { padding-right: 34px; }
+  .phone-home .hp-hero-row .pk-icon-btn:not(.hp-hero),
+  .phone-home > .pk-icon-btn.phone-home-settings { width: 32px; height: 32px; }
+  .phone-home > .pk-icon-btn.phone-home-settings {
+    top: calc(var(--safe-top, env(safe-area-inset-top, 0px)) + 8px + (var(--hp-size) - 32px) / 2);
+  }
+  .has-top-banner .phone-home > .pk-icon-btn.phone-home-settings {
+    top: calc(8px + (var(--hp-size) - 32px) / 2);
+  }
+}
 .phone-home .hp-hero-row .hp-room {
   min-width: 0;
   height: auto;

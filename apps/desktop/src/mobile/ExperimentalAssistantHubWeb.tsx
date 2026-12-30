@@ -341,12 +341,13 @@ export function ExperimentalAssistantHubWeb({
         <div className="mp-exp-asst-row hp-hero-row">
           <div className="hp-left-actions">
             <PocketIconButton tooltip="团队与对话" active={Boolean(activeRoom)} onClick={() => setTeamOpen(true)}>
-              <Users size={20} />
+              <Users size={19} />
             </PocketIconButton>
             <PocketIconButton tooltip={workspace} data-testid="experimental-web-workspace-pill" onClick={() => setWorkspaceOpen(true)}>
-              <Monitor size={20} />
+              <Monitor size={19} />
               {onlineHosts.length ? <span className="hp-station-dot" aria-hidden /> : null}
             </PocketIconButton>
+            <MobileQuotaStatusDotWeb testId="experimental-web-assistant-quota-dot" onOpen={() => setQuotasOpen(true)} />
           </div>
           {activeRoom ? (
             <PocketButton variant="ghost" className="hp-room" onClick={() => setTeamOpen(true)}>
@@ -355,20 +356,21 @@ export function ExperimentalAssistantHubWeb({
                 activeRoom.memberBotIds.length + " 位助理 · " + REPLY_MODES.find(m => m.value === activeRoom.replyMode)?.label}</small>
             </PocketButton>
           ) : <PhoneAssistantHeroWeb name={assistantName} status={statusLine} workspace={workspace} onOpenChange={setHeroOpen} />}
-          <MobileQuotaStatusDotWeb testId="experimental-web-assistant-quota-dot" onOpen={() => setQuotasOpen(true)} />
-          <PocketIconButton
-            tooltip="备忘录" aria-label="备忘录"
-            data-testid="experimental-web-memo-btn" onClick={() => setMemoOpen(true)}
-          >
-            <BookOpen size={18} />
-          </PocketIconButton>
-          <PocketIconButton
-            tooltip={statusLine} aria-label={`需要你，${totalNeedsYou} 项，${statusLine}`}
-            className="hp-need" data-testid="experimental-web-needs-bell" onClick={() => setNeedsOpen(true)}
-          >
-            <Bell size={20} />
-            {totalNeedsYou > 0 ? <span className="hp-need-dot" aria-hidden /> : null}
-          </PocketIconButton>
+          <div className="hp-right-actions">
+            <PocketIconButton
+              tooltip="备忘录" aria-label="备忘录"
+              data-testid="experimental-web-memo-btn" onClick={() => setMemoOpen(true)}
+            >
+              <BookOpen size={18} />
+            </PocketIconButton>
+            <PocketIconButton
+              tooltip={statusLine} aria-label={`需要你，${totalNeedsYou} 项，${statusLine}`}
+              className="hp-need" data-testid="experimental-web-needs-bell" onClick={() => setNeedsOpen(true)}
+            >
+              <Bell size={19} />
+              {totalNeedsYou > 0 ? <span className="hp-need-dot" aria-hidden /> : null}
+            </PocketIconButton>
+          </div>
         </div>
       </div>
 

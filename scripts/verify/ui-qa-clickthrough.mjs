@@ -205,11 +205,12 @@ function measure(selector) {
     '[data-testid="assistant-inline-config-btn"]', '[aria-haspopup="menu"]'];
   if (groups.length !== 2 || actions.length !== order.length || !order.every((selector, i) =>
     actions[i].matches(selector) && actions[i].parentElement === groups[i < 3 ? 0 : 1])) throw new Error("Unexpected action groups");
+  const pureIconBar = center.dataset.pureIconBar === "1" || tools.dataset.pureIconBar === "1";
   const divider = tools.querySelector(":scope > .v3-asst-tool-divider")?.getBoundingClientRect();
-  if (divider?.width !== 1 || divider.height !== 14 || groups[0].getBoundingClientRect().right > divider.left ||
-      groups[1].getBoundingClientRect().left < divider.right) throw new Error("Missing or misplaced tool divider");
+  if (!pureIconBar && (divider?.width !== 1 || divider.height !== 14 || groups[0].getBoundingClientRect().right > divider.left ||
+      groups[1].getBoundingClientRect().left < divider.right)) throw new Error("Missing or misplaced tool divider");
   const bounds = bar.getBoundingClientRect();
-  const wideLabels = innerWidth >= 780 && bounds.width >= 680;
+  const wideLabels = !pureIconBar && innerWidth >= 780 && bounds.width >= 680;
   for (const key of center.querySelectorAll("button")) {
     const label = key.querySelector(".v3-asst-tab-label");
     if (!key.ariaLabel || !label || !!visible(label) !== wideLabels || label.textContent !== key.ariaLabel ||
@@ -224,7 +225,7 @@ function measure(selector) {
   const selected = center.querySelector('button[aria-pressed="true"]');
   const highlight = center.querySelector('.v3-asst-switcher-droplet[data-visible="1"]');
   const activeKey = selected && rect(selected);
-  const indicator = highlight && rect(highlight);
+  const indicator = pureIconBar ? activeKey : (highlight && rect(highlight));
   const avatarEl = document.querySelector('[data-testid="assistant-stage-profile"] .asst-bighead-frame') ??
     document.querySelector('[data-testid="assistant-stage-profile"]');
   const avatar = avatarEl && visible(avatarEl) ? rect(avatarEl) : null;
