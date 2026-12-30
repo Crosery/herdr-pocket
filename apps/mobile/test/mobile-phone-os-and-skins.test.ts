@@ -35,6 +35,9 @@ installMobileTsxHooks({
     if (specifier === "./MobileAssistantMediaAttachments") return { url: `virtual-${NS}:media-att`, shortCircuit: true };
     if (specifier === "./MobilePhonePartnerTab") return { url: `virtual-${NS}:partner-tab`, shortCircuit: true };
     if (specifier === "./MobilePhoneSkinShowcase") return { url: `virtual-${NS}:skin-showcase`, shortCircuit: true };
+    if (specifier === "./PocketKeyboardAvoidingView") return { url: `virtual-${NS}:kav`, shortCircuit: true };
+    if (specifier === "./MobileOnboardingPhoneCard") return { url: `virtual-${NS}:onb-phone-card`, shortCircuit: true };
+    if (specifier === "../lib/filePreview") return { url: `virtual-${NS}:file-preview`, shortCircuit: true };
     if (specifier === "../lib/assistantAttachments") return { url: `virtual-${NS}:att-lib`, shortCircuit: true };
     if (specifier === "../lib/auth") return { url: `virtual-${NS}:auth`, shortCircuit: true };
     if (specifier === "../lib/teaHouse") return { url: `virtual-${NS}:tea-house`, shortCircuit: true };
@@ -69,9 +72,12 @@ installMobileTsxHooks({
     "react-native-reanimated": `export const Easing = { bezier: () => (t) => t }; export default {};`,
     "expo-router": `export const router = { push(p) { globalThis[${JSON.stringify(ROUTER_LOG_KEY)}].push(String(p)); } };`,
     "living-companion": `import { createElement } from "react"; export function MobileLivingCompanion(props) { return createElement("MobileLivingCompanion", props); } export function resolveMobileCompanionStaticPoster() { return 1; }`,
-    "media-att": `import { createElement } from "react"; export function MobileAssistantMediaAttachments(props) { return createElement("MobileAssistantMediaAttachments", props); }`,
+    "media-att": `import { createElement } from "react"; export function MobileAssistantMediaAttachments(props) { return createElement("MobileAssistantMediaAttachments", props); } export function formatMobileMediaDuration() { return null; }`,
     "partner-tab": `import { createElement } from "react"; export function MobilePhonePartnerTab(props) { return createElement("MobilePhonePartnerTab", { testID: "phone-partner-tab-view", ...props }); }`,
     "skin-showcase": `import { createElement } from "react"; export function MobilePhoneSkinShowcase(props) { return createElement("MobilePhoneSkinShowcase", { testID: "phone-dressup-studio", ...props }); } export function MobilePhoneWallpaperBackdrop() { return null; }`,
+    kav: `import { createElement } from "react"; export function PocketKeyboardAvoidingView(props) { return createElement("PocketKeyboardAvoidingView", props, props?.children); }`,
+    "onb-phone-card": `export function MobileSinglePhoneEntryButton() { return null; }`,
+    "file-preview": `export function formatMobileByteSize(n) { return n ? String(n) + " B" : ""; }`,
     "att-lib": `export function getCachedMobileAssistantAttachmentUri() { return null; } export async function loadMobileAssistantAttachmentUri() { return null; }`,
     auth: `export async function loadToken() { return "tok"; }`,
     motion: `export function useReducedMotionFlag() { return true; } export function resolveTactilePressScale() { return 1; } export function triggerCommitHaptic() {}`,
@@ -901,8 +907,9 @@ describe("Real Compiled <MobileAssistantPhoneSheet /> & <MobilePhoneJournalTab /
   const EMOJI_RE = /\p{Extended_Pictographic}/u;
   const FORBIDDEN_COPY_RE = /连接器|定时与连接|工具箱|配置|茶话会|社交账号|茶友|茶桌/u;
 
-  test("renders slim compact identity header, 2/3-tab bottom bar, Palette Dress-Up toggle with ← 返回消息, initialTab aliases & Sources hub across Light & Dark", () => {
+  test("renders slim compact identity header, 2/3-tab bottom bar, Palette Dress-Up toggle with ← 返回消息, initialTab aliases, Sources hub, and 100% internal-only ZERO external-jump controls across Light & Dark", () => {
     const RenderSheet = MobileAssistantPhoneSheet as unknown as (props: Record<string, unknown>) => unknown;
+    const EXTERNAL_JUMP_COPY_RE = /管理连接|管理订阅|管理消息来源|带到主对话|去接入外部应用/u;
 
     for (const dark of [false, true]) {
       const palette = makePalette(dark);
@@ -911,7 +918,17 @@ describe("Real Compiled <MobileAssistantPhoneSheet /> & <MobilePhoneJournalTab /
       host.reset();
       host.setDark(dark);
       routerLog.length = 0;
-      const baseProps = { visible: true, palette, assistantName: "小羊", onDismiss: () => {} };
+      let dismissCount = 0;
+      let legacyCallbackCalls = 0;
+      const baseProps = {
+        visible: true,
+        palette,
+        assistantName: "小羊",
+        onDismiss: () => { dismissCount += 1; },
+        onPromoteToMainChat: () => { legacyCallbackCalls += 1; },
+        onManageConnections: () => { legacyCallbackCalls += 1; },
+        onManageSubscriptions: () => { legacyCallbackCalls += 1; },
+      };
       const tree = host.render(RenderSheet, baseProps);
 
       assert.equal(findNodes(tree, (n) => n.props.testID === "phone-live-cover").length, 0, "half-screen hero cover must be removed");
@@ -921,19 +938,35 @@ describe("Real Compiled <MobileAssistantPhoneSheet /> & <MobilePhoneJournalTab /
       assert.equal(findNodes(tree, (n) => n.props.testID === "phone-tab-partners").length, 0, "partners tab hidden when partnersEnabled=false");
       assert.equal(findNodes(tree, (n) => n.props.testID === "phone-tab-sources").length, 1);
       assert.equal(findNodes(tree, (n) => n.props.testID === "phone-tab-dressup").length, 0, "dressup must NEVER occupy bottom bar");
+      assert.equal(findNodes(tree, (n) => n.props.testID === "phone-promote-confirm-bar").length, 0, "promote confirm bar must be removed");
 
       const firstScreenText = collectText(tree);
-      assert.ok(firstScreenText.includes("小羊的手机 · 消息来源"));
+      assert.ok(firstScreenText.includes("小羊的手机"));
+      assert.equal(firstScreenText.includes("小羊的手机 · 消息来源"), false, "messages tab header must not mislabel itself as 消息来源");
       assert.ok(firstScreenText.includes("发版大群"), "chats/groups must appear immediately on screen 1");
       assert.ok(firstScreenText.includes("今日简报"), "dynamic updates must appear immediately on screen 1");
       assert.equal(EMOJI_RE.test(firstScreenText), false, `dark=${dark}: zero emojis allowed`);
       assert.equal(FORBIDDEN_COPY_RE.test(firstScreenText), false, `dark=${dark}: zero forbidden retired words allowed`);
+      assert.equal(EXTERNAL_JUMP_COPY_RE.test(firstScreenText), false, `dark=${dark}: zero external-jump copy allowed on inbox`);
 
-      // Tap dynamic update -> detail view -> ← 返回消息
-      const updateRow = findNodes(tree, (n) => n.props.testID === "phone-update-row-brief:n_1")[0]!;
+      // Tap thread row -> thread view has ZERO `带到主对话` button -> back inside phone
+      const threadRow = findNodes(tree, (n) => String(n.props.testID ?? "").startsWith("phone-thread-row-"))[0]!;
+      (threadRow.props.onPress as () => void)();
+      const threadTree = host.render(RenderSheet, baseProps);
+      assert.equal(findNodes(threadTree, (n) => n.props.testID === "phone-thread-pane").length, 1);
+      assert.equal(findNodes(threadTree, (n) => n.props.testID === "phone-promote-trigger-btn").length, 0, "thread promote button must be removed");
+      assert.equal(EXTERNAL_JUMP_COPY_RE.test(collectText(threadTree)), false, `dark=${dark}: zero external-jump copy in thread view`);
+      const backFromThread = findNodes(threadTree, (n) => n.props.testID === "phone-thread-back-btn")[0]!;
+      (backFromThread.props.onPress as () => void)();
+      const backAfterThread = host.render(RenderSheet, baseProps);
+
+      // Tap dynamic update -> detail view has ZERO `带到主对话` button -> ← 返回消息
+      const updateRow = findNodes(backAfterThread, (n) => n.props.testID === "phone-update-row-brief:n_1")[0]!;
       (updateRow.props.onPress as () => void)();
       const detailTree = host.render(RenderSheet, baseProps);
       assert.equal(findNodes(detailTree, (n) => n.props.testID === "phone-update-detail").length, 1);
+      assert.equal(findNodes(detailTree, (n) => n.props.testID === "phone-update-promote-btn").length, 0, "update promote button must be removed");
+      assert.equal(EXTERNAL_JUMP_COPY_RE.test(collectText(detailTree)), false, `dark=${dark}: zero external-jump copy in update detail`);
       const backFromDetail = findNodes(detailTree, (n) => n.props.testID === "phone-update-back-btn")[0]!;
       (backFromDetail.props.onPress as () => void)();
       const backToInboxTree = host.render(RenderSheet, baseProps);
@@ -951,22 +984,30 @@ describe("Real Compiled <MobileAssistantPhoneSheet /> & <MobilePhoneJournalTab /
       const returnedTree = host.render(RenderSheet, baseProps);
       assert.equal(findNodes(returnedTree, (n) => n.props.testID === "phone-tab-messages").length, 1);
 
-      // Switch to 来源 tab -> displays Social IM Accounts + Subscription Sources & manage links
+      // Switch to 来源 tab -> displays External Apps + Subscription Sources with ZERO external-jump manage buttons
       const sourcesTabBtn = findNodes(returnedTree, (n) => n.props.testID === "phone-tab-sources")[0]!;
       (sourcesTabBtn.props.onPress as () => void)();
       const sourcesTree = host.render(RenderSheet, baseProps);
       assert.equal(findNodes(sourcesTree, (n) => n.props.testID === "phone-sources-tab").length, 1);
       assert.equal(findNodes(sourcesTree, (n) => n.props.testID === "phone-sources-accounts-section").length, 1);
       assert.equal(findNodes(sourcesTree, (n) => n.props.testID === "phone-sources-feeds-section").length, 1);
+      assert.equal(findNodes(sourcesTree, (n) => n.props.testID === "phone-sources-manage-social-btn").length, 0, "管理连接 must be removed");
+      assert.equal(findNodes(sourcesTree, (n) => n.props.testID === "phone-sources-manage-feeds-btn").length, 0, "管理订阅 must be removed");
       const sourcesText = collectText(sourcesTree);
+      assert.ok(sourcesText.includes("小羊的手机 · 消息来源"), "sources tab header should display 消息来源");
       assert.ok(sourcesText.includes("小羊飞书") && sourcesText.includes("科技早报"));
       assert.equal(EMOJI_RE.test(sourcesText), false);
       assert.equal(FORBIDDEN_COPY_RE.test(sourcesText), false, `dark=${dark}: sources tab must have zero forbidden words`);
+      assert.equal(EXTERNAL_JUMP_COPY_RE.test(sourcesText), false, `dark=${dark}: sources tab must have zero external-jump buttons`);
 
-      // Tap manage link -> navigates cleanly to /assistant-config/plugins?tab=social
-      const manageSocialBtn = findNodes(sourcesTree, (n) => n.props.testID === "phone-sources-manage-social-btn")[0]!;
-      (manageSocialBtn.props.onPress as () => void)();
-      assert.equal(routerLog.at(-1), "/assistant-config/plugins?tab=social");
+      // Tap account row inside 来源 -> switches cleanly INSIDE the phone to filtered 消息 tab (zero router push / dismiss)
+      const acctRow = findNodes(sourcesTree, (n) => n.props.testID === "phone-source-account-c_fs")[0]!;
+      (acctRow.props.onPress as () => void)();
+      const filteredInboxTree = host.render(RenderSheet, baseProps);
+      assert.equal(findNodes(filteredInboxTree, (n) => n.props.testID === "phone-inbox-filter-bar").length, 1);
+      assert.equal(routerLog.length, 0, "phone interactions must NEVER push external routes");
+      assert.equal(dismissCount, 0, "phone interactions must NEVER dismiss the phone");
+      assert.equal(legacyCallbackCalls, 0, "deprecated external-jump callbacks must NEVER be invoked");
 
       // 2. Partners enabled + initialTab="journal" alias -> 3-tab bottom bar & opens 来源 seamlessly
       useAssistant.setState({ teaHouseEnabled: true });

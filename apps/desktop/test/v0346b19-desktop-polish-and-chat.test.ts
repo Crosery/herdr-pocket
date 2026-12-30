@@ -354,7 +354,7 @@ describe("v0.3.46-beta.19 Track A: 58px anchor fit, zero-bar approvals, first-cl
       assert.ok(cardHtml.includes('data-testid="dot-quick-memories-count">41<'));
       assert.ok(cardHtml.includes('<span class="v3-dot-utility-label">消息订阅</span>'));
       assert.ok(cardHtml.includes('<span class="v3-dot-utility-label">连接</span>'));
-      assert.ok(cardHtml.includes('data-testid="dot-connectors-count">2<'));
+      assert.match(cardHtml, /data-testid="dot-connectors-count"[^>]*>2</);
       assert.equal(cardHtml.includes('<span class="v3-dot-utility-label">记忆 ·'), false, "count must be separated out of visible utility label");
       assert.equal(cardHtml.includes('<span class="v3-dot-utility-label">连接 ·'), false, "count must be separated out of visible utility label");
 

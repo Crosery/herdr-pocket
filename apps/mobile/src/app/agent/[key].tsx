@@ -1,18 +1,19 @@
-import { noticeIdentity } from "@herdr-pocket/protocol";
 import { noticeDestination } from "../../lib/noticeDestination";
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
 import { Pressable, TextInput as RNTextInput, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import { router, Stack, useLocalSearchParams, useNavigation, type ErrorBoundaryProps } from "expo-router";
+import { Stack, useLocalSearchParams, useNavigation, type ErrorBoundaryProps } from "expo-router";
+import { mobileRouter as router } from "../../lib/routerReadiness";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useHeaderHeight } from "expo-router/react-navigation";
 import { useQuery } from "@tanstack/react-query";
-import { resolveSubagentRouteTarget, type Agent, type PortalItem } from "@herdr-pocket/protocol";
+import { noticeIdentity, resolveSubagentRouteTarget, type Agent, type PortalItem } from "@herdr-pocket/protocol";
 import { ChatView } from "../../components/chat";
 import { Composer, InfoView, TerminalView, type ComposerExternalCommand } from "../../components/detail";
 import { MemoExperimentalSessionChrome } from "../../components/experimental/ExperimentalSessionChrome";
 import { MobileFileBrowser, MobileFileViewerModal } from "../../components/MobileFileViewer";
+import { AgentDetailTopChrome } from "../../components/AgentDetailTopChrome";
 import { MobilePortalBanner, MobilePortalModal, useAgentPortals } from "../../components/MobilePortalModal";
 import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoidingView";
 import { Breadcrumb, SubagentList } from "../../components/subagents";
@@ -24,7 +25,7 @@ import { call, pingNow } from "../../lib/relay";
 import { safeDecodeAgentKey } from "../../lib/chatSessionState";
 import { CuteIcon } from "../../components/icons";
 import type { ParsedFileTarget } from "../../lib/fileLinks";
-import { agentSpace, agentTitle, canUseMobileChatUi, money, relTime } from "../../lib/format";
+import { agentTitle, canUseMobileChatUi, money, relTime } from "../../lib/format";
 import { recordMobileAgentViewMode, recordMobileFocusPosition, resolveMobileAgentSurfaceMode, useSyncedUiState } from "../../lib/uiStateSync";
 import { horizontalPad } from "../../lib/layoutMetrics";
 import { parseTrail, SUB_STATUS, type Crumb } from "../../lib/subnav";
@@ -109,6 +110,9 @@ export default function AgentDetail() {
   const link = useLive(s => s.link);
   const paired = useSettings(s => !!s.server);
   const agent = useLive((s) => s.agents[key.split("/")[0] ?? ""]?.find((a) => a.key === key));
+  useEffect(() => {
+    if (agent?.key) useSettings.getState().recordRecentAgentKey?.(agent.key);
+  }, [agent?.key]);
   const trail = useMemo(() => parseTrail(params.trail), [params.trail]);
 
   // Just created from the phone: it shows up in agents.list a moment later.
@@ -242,31 +246,20 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   const runtimeTotal = ports.length + subs + procCount + todoCount;
   const showRuntimeTab = runtimeTotal > 0;
 
-  // Opening a finished agent is looking at it: synchronize same-space "done" siblings too so the
-  // user doesn't have to tap every finished instance one by one to clear completed badges.
+  // Opening a finished agent marks ONLY this agent as seen — never clears unviewed "done" siblings in the same space.
   useEffect(() => {
     if (agent.status !== "done") return;
-    const spaceName = agentSpace(agent);
-    const sameHost = useLive.getState().agents[agent.deviceId] ?? [];
-    const targets = [
-      agent,
-      ...(spaceName
-        ? sameHost.filter((a) => a.key !== agent.key && !a.isShell && a.status === "done" && agentSpace(a) === spaceName)
-        : []),
-    ];
-    for (const target of targets) {
-      const mark = `${target.key}:${target.turn ?? ""}`;
-      if (seenSent.has(mark)) continue;
-      seenSent.add(mark);
-      call(target.deviceId, "agent.seen", {
-        agent: target.key,
-        ...(typeof target.turn === "number" ? { turn: target.turn } : {}),
-      }).catch(() => {
-        /* failed (offline/timeout) or unsupported: reset dedupe so re-viewing retries cleanly */
-        seenSent.delete(mark);
-      });
-    }
-  }, [agent.key, agent.deviceId, agent.status, agent.turn, agent.where]);
+    const mark = `${agent.key}:${agent.turn ?? ""}`;
+    if (seenSent.has(mark)) return;
+    seenSent.add(mark);
+    call(agent.deviceId, "agent.seen", {
+      agent: agent.key,
+      ...(typeof agent.turn === "number" ? { turn: agent.turn } : {}),
+    }).catch(() => {
+      /* failed (offline/timeout) or unsupported: reset dedupe so re-viewing retries cleanly */
+      seenSent.delete(mark);
+    });
+  }, [agent.key, agent.deviceId, agent.status, agent.turn]);
 
   const meta = [agent.where, money(agent.costUsd)].filter(Boolean).join(" · ");
   // Four or five tabs stay compact without icons so every label fits cleanly on a phone.
@@ -347,55 +340,34 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
             </View>
           ) : null
         ) : (
-          <>
-            <View style={{ flexShrink: 0, paddingLeft: padLeft, paddingRight: padRight, paddingTop: space.xs, gap: space.sm }}>
-              <View style={{ flexDirection: "row", gap: space.sm, alignItems: "center", minHeight: 30 }}>
-                <HarnessAvatar harness={agent.harness} isShell={agent.isShell} dim={!hostOnline} size={28} />
-                <View style={{ flexShrink: 1, minWidth: 0, maxWidth: "42%" }}>
-                  <DeviceLine agent={agent} />
-                </View>
-                {ports.length > 0 ? (
-                  <Pressable
-                    accessibilityRole="button"
-                    accessibilityLabel={`监听端口 :${ports[0]?.port}，点按查看实例端口`}
-                    onPress={() => setTab("subs")}
-                    style={({ pressed }) => ({
-                      flexShrink: 0,
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 3,
-                      backgroundColor: p.surface2,
-                      borderWidth: 1,
-                      borderColor: p.divider,
-                      borderRadius: radius.pill,
-                      paddingHorizontal: 7,
-                      paddingVertical: 3,
-                      opacity: pressed ? 0.7 : 1,
-                    })}
-                  >
-                    <MaterialCommunityIcons name="access-point" size={12} color={p.muted} />
-                    <Text style={{ color: p.ink, fontFamily: fonts.monoBold, fontSize: 11.5 }}>
-                      :{ports[0]?.port}
-                      {ports.length > 1 ? ` +${ports.length - 1}` : ""}
-                    </Text>
-                  </Pressable>
-                ) : null}
-                <Text numberOfLines={1} style={{ flex: 1, minWidth: 32, color: p.muted, fontSize: 12.5 }}>
-                  {meta}
-                </Text>
-                <StatusPill status={effectiveAgentStatus(agent)} label={agentStatusLabel(agent)} compact />
-              </View>
-              <PocketSegmented value={tab} onChange={setTab} segments={buttons} compact />
-            </View>
-            <MobilePortalBanner
-              agent={agent}
-              items={portalItems}
-              onOpenModal={(item) => {
-                setPortalFocus(item ?? null);
-                setPortalOpen(true);
-              }}
-            />
-          </>
+          <AgentDetailTopChrome
+            agent={agent}
+            hostOnline={hostOnline}
+            padLeft={padLeft}
+            padRight={padRight}
+            meta={meta}
+            ports={ports}
+            tab={tab}
+            segments={buttons}
+            deviceLine={<DeviceLine agent={agent} />}
+            portalItems={portalItems}
+            expandedPortalBanner={
+              <MobilePortalBanner
+                agent={agent}
+                items={portalItems}
+                onOpenModal={(item) => {
+                  setPortalFocus(item ?? null);
+                  setPortalOpen(true);
+                }}
+              />
+            }
+            onChangeTab={setTab}
+            onOpenPorts={() => setTab("subs")}
+            onOpenPortal={(item) => {
+              setPortalFocus(item ?? null);
+              setPortalOpen(true);
+            }}
+          />
         )}
         <View style={{ flex: 1, minHeight: 0, overflow: "hidden" }}>
           {chatVisited ? (

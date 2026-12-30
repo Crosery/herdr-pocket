@@ -5,6 +5,7 @@ import { sanitizePlausibleModelId, type Agent, type Device } from "@herdr-pocket
 import type { HostQuotaTarget } from "../lib/hostQuotasStore";
 import { isWindowEffectivelyHidden } from "../lib/energyClock";
 import { HOST_USAGE_POLL_MS, fetchMultiHostUsage, useMultiHostUsage } from "../lib/hostUsageStore";
+import { hasPromptEvidence } from "../lib/agentPromptEvidence";
 import { liveStore } from "../lib/store";
 import { openSettingsFrame } from "../shell/shellStore";
 import { VendorIcon } from "./MascotAndVendor";
@@ -108,7 +109,7 @@ export const StatusRightTelemetry = memo(function StatusRightTelemetry({
       }
     }
     const working = allLive.filter((a) => a.status === "working");
-    const blocked = allLive.filter((a) => a.status === "blocked");
+    const blocked = allLive.filter((a) => devicesMap[a.deviceId]?.online && a.status === "blocked" && hasPromptEvidence(a));
     return {
       hostDevices,
       onlineCount,

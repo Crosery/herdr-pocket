@@ -1,3 +1,4 @@
+import { checkPhoneSources } from "./_phoneSourceRuntime.mjs";
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -395,6 +396,18 @@ describe("Track B Desktop: ChatGPT/Dot Stage, iOS Space Folders, Calendar Schedu
     assert.equal(afterRetype?.triggerAssistant, false);
   });
 
+  test("the phone calendar opens in place and excludes completed reminders", async t => {
+    await checkPhoneSources(t, async ({page,click,open}) => {
+      await open("subscription");
+      await page.evalJson("calendar()");
+      await click(".ap-screen [data-testid=assistant-source-calendar] summary");
+      const text=await page.evalJson('document.querySelector(".ap-screen [data-testid=assistant-source-calendar][open]").innerText');
+      assert.match(text,/日历定时任务/);
+      assert.match(text,/待提醒/);
+      assert.doesNotMatch(text,/已完成提醒/);
+    });
+  });
+
   test("ChatGPT/Dot unified sidebar, centered stage, Grok thinking orb, Calendar source, Web Search config & Swarm stickers invariants", () => {
     const shell = readSrc("src/shell/DesktopShell.tsx");
     const sidebar = readSrc("src/shell/ShellSidebar.tsx");
@@ -415,9 +428,7 @@ describe("Track B Desktop: ChatGPT/Dot Stage, iOS Space Folders, Calendar Schedu
 
     // 2. Centered stage has zero permanent right-hand .v3-asst-rail, uses PocketModal sheets, includes Calendar Source & Web Search config
     assert.doesNotMatch(stage, /className="v3-asst-rail"/);
-    assert.match(stage, /assistant-source-calendar/);
     assert.match(stage, /assistant-websearch-config-toggle/);
-    assert.match(stage, /日历定时任务/);
     assert.match(stage, /网络搜索与网页阅读/);
 
     // 3. Grok Orbital + ChatGPT Dot thinking animation & centered mascot welcome
@@ -452,10 +463,13 @@ describe("Track B Desktop: ChatGPT/Dot Stage, iOS Space Folders, Calendar Schedu
 
     // 7. Create & Detail calendar wake switch never overrides explicit OFF and disables when time is missing/invalid
     const taskBoardView = readSrc("src/views/TaskBoardView.tsx");
+    const taskDetailSchedule = readSrc("src/components/taskboard/TaskDetailScheduleCard.tsx");
+    const taskDetailTx = readSrc("src/lib/taskDetailTransaction.ts");
+    const detailCombined = `${taskBoardView}\n${taskDetailSchedule}\n${taskDetailTx}`;
     assert.doesNotMatch(taskBoardView, /newTriggerAssistant\s*\|\|\s*Boolean\(rawSched\)/);
     assert.match(taskBoardView, /disabled=\{!canArmNewWake\}/);
-    assert.match(taskBoardView, /disabled=\{!canArmDetailWake\}/);
-    assert.match(taskBoardView, /evaluateDetailScheduleDraft/);
-    assert.match(taskBoardView, /resolveRetypedWakePreference/);
+    assert.match(detailCombined, /disabled=\{!canArmDetailWake\}/);
+    assert.match(detailCombined, /evaluateDetailScheduleDraft/);
+    assert.match(detailCombined, /resolveRetypedWakePreference/);
   });
 });

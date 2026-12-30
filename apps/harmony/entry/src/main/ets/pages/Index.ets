@@ -23,8 +23,17 @@ function mimeForPath(path: string): MimeMeta {
   if (lower.endsWith('.json')) {
     return { mime: 'application/json', isText: true };
   }
+  if (lower.endsWith('.webmanifest')) {
+    return { mime: 'application/manifest+json', isText: true };
+  }
   if (lower.endsWith('.svg')) {
     return { mime: 'image/svg+xml', isText: true };
+  }
+  if (lower.endsWith('.mp4')) {
+    return { mime: 'video/mp4', isText: false };
+  }
+  if (lower.endsWith('.webm')) {
+    return { mime: 'video/webm', isText: false };
   }
   if (lower.endsWith('.woff2')) {
     return { mime: 'font/woff2', isText: false };
@@ -78,6 +87,59 @@ function resolveRawPath(requestUrl: string): string | null {
   return tail;
 }
 
+interface ByteRangeResult {
+  valid: boolean;
+  start: number;
+  end: number;
+}
+
+function parseByteRange(rangeHeader: string, totalLength: number): ByteRangeResult {
+  if (totalLength <= 0) {
+    return { valid: false, start: 0, end: 0 };
+  }
+  const match: RegExpExecArray | null = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+  if (!match) {
+    return { valid: false, start: 0, end: 0 };
+  }
+  const rawStart: string = match[1] ?? '';
+  const rawEnd: string = match[2] ?? '';
+  if (!rawStart && !rawEnd) {
+    return { valid: false, start: 0, end: 0 };
+  }
+  let start: number = 0;
+  let end: number = totalLength - 1;
+  if (!rawStart) {
+    const suffix: number = Number(rawEnd);
+    if (!Number.isFinite(suffix) || suffix <= 0) {
+      return { valid: false, start: 0, end: 0 };
+    }
+    start = Math.max(0, totalLength - suffix);
+  } else {
+    start = Number(rawStart);
+    if (!Number.isFinite(start) || start < 0 || start >= totalLength) {
+      return { valid: false, start: 0, end: 0 };
+    }
+    if (rawEnd) {
+      const parsedEnd: number = Number(rawEnd);
+      if (!Number.isFinite(parsedEnd) || parsedEnd < start) {
+        return { valid: false, start: 0, end: 0 };
+      }
+      end = Math.min(totalLength - 1, parsedEnd);
+    }
+  }
+  return { valid: start <= end, start: start, end: end };
+}
+
+function findRequestHeader(reqHeaders: Array<Header>, keyLower: string): string | null {
+  for (let i = 0; i < reqHeaders.length; i += 1) {
+    const h: Header | undefined = reqHeaders[i];
+    if (h && h.headerKey && h.headerKey.toLowerCase() === keyLower) {
+      return h.headerValue ?? '';
+    }
+  }
+  return null;
+}
+
 const PROXY_SYNC_METHODS: Array<string> = [
   'platform',
   'deviceName',
@@ -85,19 +147,26 @@ const PROXY_SYNC_METHODS: Array<string> = [
   'getPref',
   'setPref',
   'deletePref',
-  'notify',
   'openExternal',
   'getSafeArea',
+  'getKeyboardHeight',
   'consumePendingOpenUrl',
+  'takePendingOpenUrl',
 ];
 
-const PROXY_ASYNC_METHODS: Array<string> = ['requestMicrophone', 'requestCamera'];
+const PROXY_ASYNC_METHODS: Array<string> = [
+  'notify',
+  'requestNotificationPermission',
+  'requestMicrophone',
+  'requestCamera',
+];
 
 @Entry
 @Component
 struct Index {
   @StorageProp('pocketIsDark') isDark: boolean = false;
   private controller: webview.WebviewController = new webview.WebviewController();
+  private downloadDelegate: webview.WebDownloadDelegate = new webview.WebDownloadDelegate();
   private bridge: PocketHarmonyBridge = PocketHarmonyBridge.getInstance();
   private pageReady: boolean = false;
   private recoveryTimer: number = -1;
@@ -116,6 +185,11 @@ struct Index {
 
   private scheduleWebRecovery(): void {
     this.pageReady = false;
+    // Detach live URL/metric listeners during renderer recovery so incoming OAuth callbacks
+    // buffer in PocketHarmonyBridge.pendingUrl instead of being silently dropped.
+    this.bridge.setOpenUrlListener(null);
+    this.bridge.setSafeAreaListener(null);
+    this.bridge.setKeyboardListener(null);
     if (this.recoveryTimer >= 0 || this.recoveryAttempts >= 5) {
       return;
     }
@@ -146,8 +220,23 @@ struct Index {
     }
   }
 
+  private pushKeyboard(heightDip: number, open: boolean): void {
+    if (!this.pageReady) {
+      return;
+    }
+    try {
+      const h: number = Math.max(0, Math.round(heightDip));
+      const flag: string = open && h > 0 ? 'true' : 'false';
+      this.controller.runJavaScript(`window.__POCKET_SET_KEYBOARD__&&window.__POCKET_SET_KEYBOARD__(${h},${flag})`);
+    } catch (_err) {
+      // ignore script bridge errors before load
+    }
+  }
+
   private pushOpenUrl(url: string): void {
     if (!this.pageReady) {
+      this.bridge.setOpenUrlListener(null);
+      this.bridge.setPendingOpenUrl(url);
       return;
     }
     try {
@@ -156,13 +245,35 @@ struct Index {
         `(function(u){if(typeof window.__POCKET_OPEN_URL__==='function'){window.__POCKET_OPEN_URL__(u);}else{window.__POCKET_PENDING_OPEN_URL__=u;}})(${encoded})`
       );
     } catch (_err) {
-      // ignore script bridge errors
+      // Re-buffer URL if WebView controller failed mid-navigation
+      this.bridge.setOpenUrlListener(null);
+      this.bridge.setPendingOpenUrl(url);
+    }
+  }
+
+  private attachDownloadDelegate(): void {
+    try {
+      this.downloadDelegate.onBeforeDownload((item: webview.WebDownloadItem) => {
+        try {
+          const destPath: string = this.bridge.resolveDownloadPath(item.getSuggestedFileName());
+          item.start(destPath);
+        } catch (_err) {
+          // ignore download start failure
+        }
+      });
+      this.downloadDelegate.onDownloadUpdated((_item: webview.WebDownloadItem) => {});
+      this.downloadDelegate.onDownloadFailed((_item: webview.WebDownloadItem) => {});
+      this.downloadDelegate.onDownloadFinish((_item: webview.WebDownloadItem) => {});
+      this.controller.setDownloadDelegate(this.downloadDelegate);
+    } catch (_err) {
+      // ignore download delegate registration errors on older SDKs
     }
   }
 
   aboutToDisappear(): void {
     this.clearRecoveryTimer();
     this.bridge.setSafeAreaListener(null);
+    this.bridge.setKeyboardListener(null);
     this.bridge.setOpenUrlListener(null);
     try {
       this.controller.deleteJavaScriptRegister('PocketHarmony');
@@ -211,6 +322,43 @@ struct Index {
             const payload: ArrayBuffer | null = this.bridge.readRawFile(relPath);
             if (payload) {
               const meta: MimeMeta = mimeForPath(relPath);
+              const totalLen: number = payload.byteLength;
+              const reqHeaders: Array<Header> = event.request.getRequestHeader() ?? [];
+              const rangeHeader: string | null = findRequestHeader(reqHeaders, 'range');
+              headers.push({ headerKey: 'Accept-Ranges', headerValue: 'bytes' });
+
+              if (rangeHeader) {
+                const parsedRange: ByteRangeResult = parseByteRange(rangeHeader, totalLen);
+                if (!parsedRange.valid) {
+                  headers.push({ headerKey: 'Content-Range', headerValue: `bytes */${totalLen}` });
+                  response.setResponseData('');
+                  response.setResponseMimeType('text/plain');
+                  response.setResponseEncoding('utf-8');
+                  response.setResponseCode(416);
+                  response.setReasonMessage('Range Not Satisfiable');
+                  response.setResponseHeader(headers);
+                  response.setResponseIsReady(true);
+                  return response;
+                }
+                const slice: ArrayBuffer = payload.slice(parsedRange.start, parsedRange.end + 1);
+                headers.push({
+                  headerKey: 'Content-Range',
+                  headerValue: `bytes ${parsedRange.start}-${parsedRange.end}/${totalLen}`,
+                });
+                headers.push({ headerKey: 'Content-Length', headerValue: `${slice.byteLength}` });
+                response.setResponseData(slice);
+                response.setResponseMimeType(meta.mime);
+                if (meta.isText) {
+                  response.setResponseEncoding('utf-8');
+                }
+                response.setResponseCode(206);
+                response.setReasonMessage('Partial Content');
+                response.setResponseHeader(headers);
+                response.setResponseIsReady(true);
+                return response;
+              }
+
+              headers.push({ headerKey: 'Content-Length', headerValue: `${totalLen}` });
               response.setResponseData(payload);
               response.setResponseMimeType(meta.mime);
               if (meta.isText) {
@@ -244,6 +392,7 @@ struct Index {
           } catch (_err) {
             // ignore duplicate registration
           }
+          this.attachDownloadDelegate();
         })
         .onPageEnd(() => {
           this.pageReady = true;
@@ -252,9 +401,16 @@ struct Index {
           this.bridge.setSafeAreaListener((top: number, bottom: number) => {
             this.pushSafeArea(top, bottom);
           });
+          this.bridge.setKeyboardListener((heightDip: number, open: boolean) => {
+            this.pushKeyboard(heightDip, open);
+          });
           this.bridge.setOpenUrlListener((url: string) => {
             this.pushOpenUrl(url);
           });
+          const pending: string = this.bridge.takePendingOpenUrl();
+          if (pending) {
+            this.pushOpenUrl(pending);
+          }
         })
         .onRenderExited(() => {
           this.onRenderProcessExited();

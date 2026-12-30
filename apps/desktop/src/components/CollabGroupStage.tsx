@@ -121,6 +121,11 @@ function GroupThread({ room, bots }: Members & { room: BotRoomRecord }) {
   const send = () => {
     const text = draft.trim();
     if (!text || busy) return;
+    const activeId = botCollaborationStore.get().activeRoomId;
+    if (activeId && activeId !== roomId && botCollaborationStore.get().rooms.some(r => r.roomId === activeId && isGroup(r))) {
+      toast("当前房间已切换，请确认后再发送。", true);
+      return;
+    }
     const version = botSideSurfaceStore.get().draftVersionByKey[key];
     void act(async () => {
       const id = retry.current?.text === text ? retry.current.id : createBotRoomMessageRequestId(roomId);
@@ -129,13 +134,13 @@ function GroupThread({ room, bots }: Members & { room: BotRoomRecord }) {
       const saved = await sendBotRoomMessage(roomId, text, id);
       if (saved && botSideSurfaceStore.get().draftVersionByKey[key] === version) setBotSideDraft(key, "");
       retry.current = null;
-    }, "房间消息未发送，草稿已保留。");
+    }, `「${room.name}」消息未发送，草稿已保留。`);
   };
   const remove = () => act(async () => {
     await deleteBotRoom(roomId);
     setBotSideDraft(key, "");
     setDeleting(false);
-  }, "未能删除房间，请稍后重试。");
+  }, `未能删除「${room.name}」，请稍后重试。`);
   const history = () => act(async () => {
     const el = feed.current;
     const previous = el && { top: el.scrollTop, height: el.scrollHeight };
@@ -144,7 +149,7 @@ function GroupThread({ room, bots }: Members & { room: BotRoomRecord }) {
     if (previous && el) requestAnimationFrame(() => {
       if (feed.current === el) el.scrollTop = previous.top + el.scrollHeight - previous.height;
     });
-  }, "暂时无法读取更早消息");
+  }, `暂时无法读取「${room.name}」的更早消息`);
   return <div className="bot-activity-section" data-testid="bot-room-active-view">
     <div className="bot-activity-section-head">
       <div className="cb-line">

@@ -1,12 +1,20 @@
 import { onLang, t } from "./i18n";
+import { slowNetwork } from "./util";
 
-type PhoneScreen = "list" | "detail";
+type PhoneScreen = "list" | "assistant" | "detail";
 type PhoneAppearance = "light" | "dark";
+
+const SCREEN_ORDER: readonly PhoneScreen[] = ["list", "assistant", "detail"];
+const APPEARANCES: readonly PhoneAppearance[] = ["light", "dark"];
+
+function screenSrc(screen: PhoneScreen, appearance: PhoneAppearance): string {
+  return `assets/showcase/mobile-${screen}-${appearance}.webp`;
+}
 
 function bindSwipeGesture(
   img: HTMLImageElement,
   canAnimate: () => boolean,
-  onSwipe: (next: PhoneScreen) => void,
+  onStep: (delta: -1 | 1) => void,
 ): () => void {
   const frame = img.parentElement;
   if (!frame) return () => {};
@@ -52,12 +60,12 @@ function bindSwipeGesture(
     if (currentTransform && canAnimate()) {
       bounce = frame.animate([{ transform: currentTransform }, { transform: "none" }], {
         duration: 180,
-        easing: "cubic-bezier(.2,.75,.3,1)",
+        easing: "cubic-bezier(0.22, 1, 0.36, 1)",
       });
     }
     if (committed) {
       moved = true;
-      onSwipe(dx < 0 ? "detail" : "list");
+      onStep(dx < 0 ? 1 : -1);
     }
   });
 
@@ -73,7 +81,7 @@ function bindSwipeGesture(
   return reset;
 }
 
-/** 01 / Mobile interactive light/dark + list/detail screenshot showcase. */
+/** 01 / Mobile interactive light/dark + list/assistant/detail screenshot showcase. */
 export function initMobilePreview(): void {
   const section = document.getElementById("pocket-preview");
   const img = document.querySelector<HTMLImageElement>("#phone-image");
@@ -88,10 +96,12 @@ export function initMobilePreview(): void {
   let appearance: PhoneAppearance = "light";
   let visible = false;
   let seq = 0;
-  let loadedKey = "";
+  let committedKey = "";
   let anim: Animation | undefined;
+  let warmed = false;
+  const preloadCache = new Map<string, HTMLImageElement>();
 
-  const canAnimate = () => visible && !motionQuery.matches && !document.hidden && document.hasFocus();
+  const canAnimate = () => visible && !motionQuery.matches && !document.hidden;
 
   const stopMotion = () => {
     resetSwipe();
@@ -99,105 +109,156 @@ export function initMobilePreview(): void {
     section.removeAttribute("data-moving");
   };
 
-  const syncAlt = () => {
-    if (!loadedKey) return;
-    img.alt = [
-      loadedKey.startsWith("list") ? t("会话列表", "Session list") : t("对话详情", "Conversation"),
-      loadedKey.endsWith("dark") ? t("深色", "dark") : t("浅色", "light"),
-    ].join(" · ");
+  const altFor = (s: PhoneScreen, a: PhoneAppearance): string => {
+    const screenLabel =
+      s === "list"
+        ? t("全部电脑与会话列表", "All computers and sessions")
+        : s === "assistant"
+          ? t("随身小羊助理", "Mobile Xiaoyang assistant")
+          : t("现场确认与回复", "In-context approval and reply");
+    return `${screenLabel} · ${a === "dark" ? t("深色", "dark") : t("浅色", "light")}`;
   };
 
-  const update = async () => {
+  const syncAlt = () => {
+    img.alt = altFor(screen, appearance);
+  };
+
+  const warmVariants = () => {
+    if (warmed || slowNetwork()) return;
+    warmed = true;
+    for (const s of SCREEN_ORDER) {
+      for (const a of APPEARANCES) {
+        const key = `${s}-${a}`;
+        if (preloadCache.has(key)) continue;
+        const pre = new Image();
+        pre.decoding = "async";
+        pre.src = screenSrc(s, a);
+        preloadCache.set(key, pre);
+      }
+    }
+  };
+
+  const animateSwap = (prevScreen: PhoneScreen | null, nextScreen: PhoneScreen) => {
+    if (!prevScreen || !canAnimate()) return;
+    const prevIdx = SCREEN_ORDER.indexOf(prevScreen);
+    const nextIdx = SCREEN_ORDER.indexOf(nextScreen);
+    const shift = prevIdx !== nextIdx ? `translateX(${nextIdx > prevIdx ? "5px" : "-5px"})` : "none";
+    anim?.cancel();
+    anim = img.animate(
+      [
+        { opacity: 0.84, transform: shift },
+        { opacity: 1, transform: "none" },
+      ],
+      { duration: 165, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+    );
+  };
+
+  const applyView = (forceReload = false) => {
     const token = ++seq;
     const key = `${screen}-${appearance}`;
-    const shouldAnimate = !!loadedKey && canAnimate();
+    const prevScreen = committedKey ? (committedKey.split("-")[0] as PhoneScreen) : null;
+    const shouldAnimate = Boolean(committedKey) && canAnimate();
+
     section.toggleAttribute("data-moving", shouldAnimate);
     anim?.cancel();
 
+    // Update controls, theme surface, and alt synchronously so rapid clicks never desync UI state.
     appearanceBtns.forEach((btn) => btn.setAttribute("aria-pressed", String(btn.dataset.appearance === appearance)));
     screenBtns.forEach((btn) => btn.setAttribute("aria-pressed", String(btn.dataset.screen === screen)));
+    section.dataset.picture = key;
+    syncAlt();
     reloadBtn.hidden = true;
 
-    if (key === loadedKey) {
+    const baseSrc = screenSrc(screen, appearance);
+    const targetSrc = forceReload ? `${baseSrc}?r=${Date.now()}` : baseSrc;
+
+    if (!forceReload && key === committedKey && img.getAttribute("src") === baseSrc && img.complete && img.naturalWidth > 0) {
       img.hidden = false;
       section.ariaBusy = "false";
       return;
     }
 
-    section.ariaBusy = "true";
-    const src = `assets/showcase/mobile-${key}.webp`;
-    const loader = new Image();
-    loader.src = src;
-    try {
-      await loader.decode();
+    const finalizeOk = () => {
       if (token !== seq) return;
-      const screenChanged = loadedKey.split("-")[0] !== screen;
-      section.dataset.picture = key;
-      loadedKey = key;
-      img.src = src;
+      committedKey = key;
       img.hidden = false;
-      syncAlt();
-      if (shouldAnimate && canAnimate()) {
-        const shift = screenChanged ? `translateX(${screen === "list" ? "-4px" : "4px"})` : "none";
-        anim = img.animate(
-          [
-            { opacity: 0.77, transform: shift },
-            { opacity: 1, transform: "none" },
-          ],
-          { duration: 180, easing: "cubic-bezier(.2,.75,.3,1)" },
-        );
-      }
-    } catch {
+      reloadBtn.hidden = true;
+      section.ariaBusy = "false";
+      animateSwap(prevScreen, screen);
+    };
+
+    const finalizeErr = () => {
       if (token !== seq) return;
       img.hidden = true;
       reloadBtn.hidden = false;
-    } finally {
-      if (token === seq) section.ariaBusy = "false";
+      section.ariaBusy = "false";
+    };
+
+    section.ariaBusy = "true";
+    img.hidden = false;
+    img.onload = finalizeOk;
+    img.onerror = finalizeErr;
+    img.setAttribute("src", targetSrc);
+
+    if (img.complete && img.naturalWidth > 0) {
+      finalizeOk();
     }
   };
 
-  const resetSwipe = bindSwipeGesture(img, canAnimate, (next) => {
-    if (screen !== next) {
-      screen = next;
-      void update();
+  const resetSwipe = bindSwipeGesture(img, canAnimate, (delta) => {
+    const idx = SCREEN_ORDER.indexOf(screen);
+    const nextIdx = Math.max(0, Math.min(SCREEN_ORDER.length - 1, idx + delta));
+    if (nextIdx !== idx) {
+      screen = SCREEN_ORDER[nextIdx];
+      applyView();
     }
   });
 
   appearanceBtns.forEach((btn) =>
     btn.addEventListener("click", () => {
       resetSwipe();
-      appearance = (btn.dataset.appearance as PhoneAppearance) || "light";
-      void update();
+      const next = btn.dataset.appearance as PhoneAppearance | undefined;
+      if (next === "light" || next === "dark") {
+        appearance = next;
+        warmVariants();
+        applyView();
+      }
     }),
   );
 
   screenBtns.forEach((btn) =>
     btn.addEventListener("click", () => {
       resetSwipe();
-      screen = (btn.dataset.screen as PhoneScreen) || "list";
-      void update();
+      const next = btn.dataset.screen as PhoneScreen | undefined;
+      if (next && SCREEN_ORDER.includes(next)) {
+        screen = next;
+        warmVariants();
+        applyView();
+      }
     }),
   );
 
-  reloadBtn.addEventListener("click", () => {
-    void update();
-  });
+  reloadBtn.addEventListener("click", () => applyView(true));
 
   document.addEventListener("visibilitychange", stopMotion);
   motionQuery.addEventListener("change", stopMotion);
   window.addEventListener("blur", stopMotion);
   onLang(syncAlt);
 
+  // Hydrate initial screen immediately so direct clicks or anchors never see a hidden placeholder.
+  applyView();
+
   new IntersectionObserver(
     ([entry]) => {
       visible = entry.isIntersecting;
       if (visible) {
-        if (!loadedKey && section.ariaBusy !== "true" && reloadBtn.hidden) void update();
+        warmVariants();
+        if (!committedKey && section.ariaBusy !== "true" && reloadBtn.hidden) applyView();
       } else {
         stopMotion();
       }
     },
-    { threshold: 0 },
+    { rootMargin: "320px 0px", threshold: 0 },
   ).observe(img.parentElement ?? section);
 }
 

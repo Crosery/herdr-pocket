@@ -21,6 +21,9 @@ import {
   type WorkspaceTask,
   type WorkspaceTaskRecurrence,
 } from "@herdr-pocket/protocol";
+import { stripWorkspaceTaskForPersistence } from "./mobileCalendarMutation.ts";
+
+export { stripWorkspaceTaskForPersistence };
 
 export type MobileCalendarViewMode = "week" | "month";
 
@@ -415,11 +418,12 @@ export interface WorkspaceTaskPatch {
  * and 1:1 parity with `apps/relay/src/assistant/workspace.ts:50-54`).
  */
 export function applyWorkspaceTaskPatch(
-  task: WorkspaceTask,
+  rawTask: WorkspaceTask,
   patch: WorkspaceTaskPatch,
   now = Date.now(),
   timeZone?: string,
 ): WorkspaceTask {
+  const task = stripWorkspaceTaskForPersistence(rawTask);
   const nextTitle = patch.title !== undefined ? patch.title.trim() : task.title;
   if (!nextTitle) throw new Error("任务标题不能为空");
 

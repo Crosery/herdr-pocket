@@ -1,4 +1,5 @@
 import type { SpaceInfo } from "./workspaceImport.ts";
+import type { AssistantStopReason, Reminder } from "./assistantWorkspace.ts";
 export * from "./workspaceImport.ts";
 export * from "./firstConversation.ts";
 export { PAIR_CODE_WORDS } from "./pairingMaterial.ts";
@@ -216,6 +217,7 @@ export interface Agent {
   where?: string;
   cwd?: string;
   status: AgentStatus;
+  /** Underlying terminal is still in finished `done` state even after `herdr.seen` lowers `status` to `"idle"`. */ lastTurnDone?: boolean;
   statusKind?: "permission" | "question" | "auth";
   statusSince?: number;
   /**
@@ -2655,6 +2657,7 @@ export interface RpcMethods {
       targetAddress?: string;
       /** When true, resume in-place in `targetAddress` (if bare shell) or replace idle `targetAddress` after spawn succeeds. */
       replaceTarget?: boolean;
+      expectedTargetSessionKey?: string;
       all?: boolean;
     };
     result: RestoreResumeResult;
@@ -2685,6 +2688,8 @@ export interface RpcMethods {
       targetEventId?: string;
       /** Optional step count (`1..50`) for harnesses supporting `/undo N` (e.g. Hermes). */
       undoSteps?: number;
+      expectedSessionKey?: string;
+      expectedProgramPid?: number;
     };
     result: {
       ok: true;
@@ -3308,6 +3313,10 @@ export interface PortalHeartbeatPayload {
   lastSentSeq?: number;
   fps: number;
   idle: boolean;
+  /** True when host capture is blocked in flight or stalled rather than confirmed unchanged. */
+  captureStalled?: boolean;
+  /** Elapsed stall duration (ms) when `captureStalled` is true. */
+  captureStalledMs?: number;
   captureMs?: number;
   rttMs?: number;
   quality?: number;
@@ -3436,45 +3445,39 @@ export interface AgentUsageModelRow {
 }
 
 export interface AgentQuotaBar {
-  /** Last known values retained after a transient refresh failure. */
   stale?: boolean;
   provider: string;
   account?: string;
+  accountKey?: string;
+  workspaceKey?: string;
+  sampledAt?: number;
+  lastSuccessAt?: number;
   label: string;
   usedPct: number;
   resetAt?: number;
   note?: string;
   windowMinutes?: number;
-  source?: string; // e.g. "agy" | "codex" | "claude" | "omp" | "pi" | "gemini"
-  /** Focus tier separating primary provider buckets from optional secondary buckets (omitted = `"primary"`). */
+  source?: string;
   focusTier?: QuotaFocusTier;
-  /** Originating multi-model platform (e.g. `"antigravity"`) so bundled secondary buckets never impersonate native providers. */
   originProvider?: string;
   hostId?: string;
   hostName?: string;
 }
 
-export type HostSubscriptionAccountStatus =
-  | "ok"
-  | "no_quota_api"
-  | "needs_cli_upgrade"
-  | "expired"
-  | "error";
+export type HostSubscriptionAccountStatus = "ok" | "no_quota_api" | "needs_cli_upgrade" | "expired" | "error";
 
 export interface HostSubscriptionAccount {
-  /** Last known values retained after a transient refresh failure. */
   stale?: boolean;
   id: string;
   provider: string;
   source: string;
   account?: string;
-  /** Deterministic non-secret account deduplication key when linked to the local account registry. */
   accountKey?: string;
-  /** True when this account is the host's currently active login for its provider. */
+  workspaceKey?: string;
+  sampledAt?: number;
+  lastSuccessAt?: number;
   isActive?: boolean;
-  /** True when a local vaulted credential exists for atomic fast switch. */
   switchable?: boolean;
-  /** Epoch ms when this account was last observed active or refreshed. */
   lastSeenAt?: number;
   plan?: string;
   status: HostSubscriptionAccountStatus;
@@ -5178,6 +5181,8 @@ export interface AssistantItem {
   traceSteps?: AssistantTraceStep[];
   /** True while this assistant turn is still actively streaming or executing tools. */
   streaming?: boolean;
+  stopped?: boolean;
+  stopReason?: import("./assistantWorkspace.ts").AssistantStopReason;
   action?: AssistantAction;
   connectorSetupCard?: import("./connectorSetup.ts").ConnectorSetupCardPayload;
   setupCard?: import("./pluginSetup.ts").PluginSetupCard;
@@ -5185,17 +5190,7 @@ export interface AssistantItem {
   error?: boolean;
 }
 export type AssistantMessage = AssistantItem;
-
-/** Something the person asked to be reminded of: at a time, or when an agent stops. */
-export interface Reminder {
-  id: string;
-  text: string;
-  createdAt: number;
-  dueAt?: number;
-  agent?: string;
-  /** With `agent`: fire when it needs you (`blocked`) or stops working (`finished`). */
-  until?: "blocked" | "finished";
-}
+export type { AssistantStopReason, Reminder } from "./assistantWorkspace.ts";
 
 export interface AssistantState {
   items: AssistantItem[];
@@ -9544,4 +9539,7 @@ export * from "./portalVideoCodec.ts";
 export * from "./portalSim.ts";
 export * from "./assistantUnread.ts"; export * from "./assistantProse.ts";
 export * from "./webrtcRouting.ts"; export * from "./directP2p.ts";
-export * from "./connectorSetup.ts"; export * from "./fileTransferTelemetry.ts"; export * from "./e2eeEnvelope.ts"; export * from "./brand.ts"; export * from "./phone/index.ts"; export * from "./modelToolMarkup.ts"; export * from "./feishuScenario.ts"; export * from "./traceSummary.ts"; export * from "./socialPhone.ts";
+export * from "./connectorSetup.ts"; export * from "./fileTransferTelemetry.ts"; export * from "./e2eeEnvelope.ts"; export * from "./brand.ts"; export * from "./phone/index.ts"; export * from "./modelToolMarkup.ts"; export * from "./feishuScenario.ts"; export * from "./traceSummary.ts"; export * from "./socialPhone.ts"; export * from "./sessionEventProjection.ts";
+export * from "./hostMetricsSanitizer.ts";
+export * from "./demoAssistantIntent.ts";
+export * from "./pluginReadinessModel.ts";

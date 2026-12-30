@@ -560,7 +560,7 @@ function matchTitlesTier(
       a.where,
       a.model,
       a.thinkingLevel,
-      STATUS_LABEL[a.status],
+      group === "offline" ? "离线" : a.errored ? "出错了" : STATUS_LABEL[group],
       a.isShell ? "shell 终端" : "",
     ]
       .filter(Boolean)

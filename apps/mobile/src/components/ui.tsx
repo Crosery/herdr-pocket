@@ -592,17 +592,7 @@ export function EmptyState({ title, body, mood = "sleepy", action }: { title: st
   );
 }
 
-/** Full-screen "配对成功" moment with the cheering sticker; shown briefly before entering the app. */
-export function PairSuccess({ sub }: { sub?: string }) {
-  const p = usePalette();
-  return (
-    <View accessibilityLiveRegion="assertive" style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, alignItems: "center", justifyContent: "center", gap: space.md, backgroundColor: p.page }}>
-      <Mascot mood="yay" size={180} />
-      <Text style={{ fontFamily: fonts.cute, fontSize: 26, lineHeight: 34, color: p.ink }}>配对成功</Text>
-      {sub ? <Text style={{ color: p.muted }}>{sub}</Text> : null}
-    </View>
-  );
-}
+export { PairSuccess } from "./MobilePairSuccessOverlay";
 
 export function SectionHeader({ title, right, dot, dim, compact }: { title: string; right?: ReactNode; dot?: string; dim?: boolean; compact?: boolean }) {
   const p = usePalette();

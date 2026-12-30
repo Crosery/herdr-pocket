@@ -12,12 +12,15 @@ import type {
   AssistantItem,
   AssistantMemoryNode,
   Reminder,
+  SocialPhoneStateResponse,
+  SocialPhoneThread,
 } from "@herdr-pocket/protocol";
 import {
   MOBILE_PHONE_CHANNELS,
   deriveMobileJournalEntries,
   formatJournalDateSpine,
   type MobilePhoneExternalThread,
+  type MobilePhoneMessage,
   type MobilePhonePartnerThread,
   type MobilePhoneTabId,
   type MobilePhoneThread,
@@ -27,6 +30,8 @@ export type MobilePhoneCanonicalTab = "messages" | "partners" | "sources" | "dre
 export type MobilePhoneBottomTabId = "messages" | "partners" | "sources";
 export type MobilePhoneInboxFilter = "all" | "partner" | "social" | "updates";
 export type MobilePhoneSocialChannel = "feishu" | "wechat" | "qq" | "dingtalk" | "wecom";
+export type MobilePhoneSocialAccountFilter = `${MobilePhoneSocialChannel}:${string}`;
+export type MobilePhoneSocialFilter = MobilePhoneSocialChannel | MobilePhoneSocialAccountFilter;
 
 export type MobilePhoneAccountLiveState =
   | "connected"
@@ -39,6 +44,8 @@ export type MobilePhoneAccountLiveState =
 export interface MobilePhoneSocialAccount {
   id: string;
   channel: MobilePhoneSocialChannel;
+  /** Account-scoped inbox filter token (`${channel}:${connectorId}`) for strict per-account isolation. */
+  filterKey: MobilePhoneSocialAccountFilter;
   channelLabel: string;
   icon: "send-circle-outline" | "wechat" | "qqchat" | "flash" | "office-building-outline";
   badgeColor: string;
@@ -126,6 +133,37 @@ export function isMobilePhoneSocialChannel(value: unknown): value is MobilePhone
   return value === "feishu" || value === "wechat" || value === "qq" || value === "dingtalk" || value === "wecom";
 }
 
+/** Parses a channel-level (`"feishu"`) or account-scoped (`"feishu:A"`) social inbox filter token. */
+export function parseMobileSocialFilter(
+  raw: MobilePhoneSocialFilter | string | null | undefined,
+): { channel: MobilePhoneSocialChannel | null; connectorId: string | null } {
+  if (typeof raw !== "string" || !raw.trim()) return { channel: null, connectorId: null };
+  const trimmed = raw.trim();
+  if (isMobilePhoneSocialChannel(trimmed)) return { channel: trimmed, connectorId: null };
+  const sep = trimmed.indexOf(":");
+  if (sep > 0) {
+    const ch = trimmed.slice(0, sep);
+    const conn = trimmed.slice(sep + 1).trim();
+    if (isMobilePhoneSocialChannel(ch) && conn) return { channel: ch, connectorId: conn };
+  }
+  return { channel: null, connectorId: null };
+}
+
+/** Canonical 4-tuple identity key (`assistantId + bindingId + channel + threadId`) for strict target isolation. */
+export function buildSocialPhoneIdentityQuadKey(parts: {
+  assistantId?: string | null;
+  bindingId?: string | null;
+  channel?: string | null;
+  threadId?: string | null;
+}): string | null {
+  const a = typeof parts.assistantId === "string" ? parts.assistantId.trim() : "";
+  const b = typeof parts.bindingId === "string" ? parts.bindingId.trim() : "";
+  const c = typeof parts.channel === "string" ? parts.channel.trim() : "";
+  const t = typeof parts.threadId === "string" ? parts.threadId.trim() : "";
+  if (!a || !b || !c || !t) return null;
+  return `${a}\u0000${b}\u0000${c}\u0000${t}`;
+}
+
 function resolveSocialChannelFromConnector(c: AssistantConnectorConfig): MobilePhoneSocialChannel | null {
   if (c.role === "subscription") return null;
   const ep = (c.endpoint ?? "").toLowerCase();
@@ -202,6 +240,7 @@ export function deriveMobilePhoneSocialAccounts(
     out.push({
       id: c.id,
       channel,
+      filterKey: `${channel}:${c.id}`,
       channelLabel: meta.label,
       icon: meta.icon,
       badgeColor: meta.badgeColor,
@@ -316,9 +355,10 @@ export function buildMobileUnifiedInboxEntries(opts: {
   externalThreads: readonly MobilePhoneExternalThread[];
   dynamicUpdates: readonly MobilePhoneDynamicUpdate[];
   filter: MobilePhoneInboxFilter;
-  socialChannel?: MobilePhoneSocialChannel | null;
+  socialChannel?: MobilePhoneSocialFilter | null;
 }): MobilePhoneInboxEntry[] {
   const entries: MobilePhoneInboxEntry[] = [];
+  const parsedSocial = opts.filter === "social" ? parseMobileSocialFilter(opts.socialChannel) : { channel: null, connectorId: null };
   if (opts.filter === "all" || opts.filter === "partner") {
     for (const th of opts.partnerThreads) {
       entries.push({ kind: "thread", id: th.id, thread: th, updatedAt: th.updatedAt });
@@ -326,7 +366,10 @@ export function buildMobileUnifiedInboxEntries(opts: {
   }
   if (opts.filter === "all" || opts.filter === "social") {
     for (const th of opts.externalThreads) {
-      if (opts.filter === "social" && opts.socialChannel && th.channel !== opts.socialChannel) continue;
+      if (opts.filter === "social" && parsedSocial.channel) {
+        if (th.channel !== parsedSocial.channel) continue;
+        if (parsedSocial.connectorId && th.connectorId !== parsedSocial.connectorId) continue;
+      }
       entries.push({ kind: "thread", id: th.id, thread: th, updatedAt: th.updatedAt });
     }
   }
@@ -341,7 +384,7 @@ export function buildMobileUnifiedInboxEntries(opts: {
       entries.push({ kind: "update", id: up.id, update: up, updatedAt: up.ts });
     }
   }
-  return entries.sort((a, b) => b.updatedAt - a.updatedAt);
+  return entries.sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
 }
 
 /** Lists social channel chips (with active unread totals) for the `IM 账号` inbox filter strip. */
@@ -386,4 +429,356 @@ export function summarizeMobilePhoneHeaderStatus(opts: {
           : "离线待机";
   const unreadPart = opts.totalUnread > 0 ? `${opts.totalUnread > 99 ? "99+" : opts.totalUnread} 条未读` : "暂无未读";
   return `${linkPart} · ${unreadPart}`;
+}
+
+export interface MobileSinglePhoneEntrySpec {
+  /** Invariant: outer mobile/H5 stage always renders strictly 1 companion-phone entry (never stacked multi-avatar rails). */
+  readonly entryCount: 1;
+  readonly showsMultiAvatarRail: false;
+  readonly label: string;
+  readonly subLabel: string;
+  readonly unreadBadge: string | null;
+  readonly accessibilityLabel: string;
+}
+
+/**
+ * Layer-1 T-05 single-entry solver: regardless of how many collaboration assistants exist (1..N),
+ * the outer surface renders strictly ONE phone entry; multi-assistant switching lives inside the phone.
+ */
+export function resolveMobileSinglePhoneEntrySpec(opts: {
+  assistantName: string;
+  assistantCount: number;
+  unreadCount: number;
+}): MobileSinglePhoneEntrySpec {
+  const cleanName = opts.assistantName.trim() || "小羊";
+  const count = Math.max(1, Math.trunc(Number.isFinite(opts.assistantCount) ? opts.assistantCount : 1));
+  const unread = Math.max(0, Math.trunc(Number.isFinite(opts.unreadCount) ? opts.unreadCount : 0));
+  const unreadBadge = unread > 0 ? (unread > 99 ? "99+" : String(unread)) : null;
+  const subLabel = count > 1 ? `含 ${count} 位协作助理 · 机内切换` : "随身手机";
+  return {
+    entryCount: 1,
+    showsMultiAvatarRail: false,
+    label: `${cleanName}的手机`,
+    subLabel,
+    unreadBadge,
+    accessibilityLabel: `打开${cleanName}的随身手机${count > 1 ? `（共 ${count} 位助理）` : ""}`,
+  };
+}
+
+// ---- Real Relay Social-Phone State & Outbound Reply Client (Zero Fake Local Sends) ----
+
+const SOCIAL_PHONE_API_PREFIX = "/v1/assistant/social-phone";
+const SOCIAL_PHONE_HTTP_TIMEOUT_MS = 10_000;
+
+export type MobileSocialPhoneCapabilityStatus = "idle" | "loading" | "ready" | "unsupported" | "offline";
+
+export type MobileThreadComposerState =
+  | { readonly mode: "editable"; readonly placeholder: string; readonly sendLabel: string }
+  | { readonly mode: "readonly"; readonly reason: string };
+
+export interface MobileSocialPhoneStateResult {
+  readonly status: "ready" | "unsupported" | "offline";
+  readonly threads: readonly SocialPhoneThread[];
+  readonly error?: string;
+}
+
+export type MobileSocialPhoneReplyResult =
+  | { readonly ok: true; readonly deliveryState: "sent"; readonly thread?: SocialPhoneThread }
+  | { readonly ok: true; readonly deliveryState: "unverified"; readonly thread?: SocialPhoneThread; readonly detail: string }
+  | {
+      readonly ok: false;
+      readonly deliveryState: "failed";
+      readonly code: "offline" | "unsupported" | "unauthorized" | "not_found" | "failed";
+      readonly error: string;
+    };
+
+function normalizeSocialPhoneBaseUrl(server: string | null | undefined): string | null {
+  if (typeof server !== "string") return null;
+  const trimmed = server.trim().replace(/\/+$/, "");
+  if (!trimmed || /^mock:\/\//i.test(trimmed)) return null;
+  return /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+}
+
+/** Maps real Relay `SocialPhoneThread` entries (scoped to `assistantId`) into mobile external threads. */
+export function mapSocialPhoneThreadsToMobileExternal(
+  threads: readonly SocialPhoneThread[],
+  assistantId: string,
+): MobilePhoneExternalThread[] {
+  const out: MobilePhoneExternalThread[] = [];
+  for (const t of threads) {
+    if ((t.assistantId || "main") !== assistantId) continue;
+    const messages: MobilePhoneMessage[] = (t.messages ?? []).map((m) => ({
+      id: m.id,
+      source: "external",
+      senderKind: m.senderKind,
+      senderName: m.senderName,
+      text: m.text,
+      timeLabel: formatHhMm(m.createdAt),
+      ts: m.createdAt,
+      ...(m.externalMessageId?.trim() ? { externalMessageId: m.externalMessageId.trim() } : {}),
+      ...(m.replyToMessageId?.trim() ? { replyToMessageId: m.replyToMessageId.trim() } : {}),
+      ...(m.deliveryState ? { deliveryState: m.deliveryState } : {}),
+      ...(m.deliveryError?.trim() ? { deliveryError: m.deliveryError.trim() } : {}),
+      ...(m.statusTag?.trim() ? { statusTag: m.statusTag.trim() } : {}),
+      ...(m.attachments && m.attachments.length > 0
+        ? {
+            attachments: m.attachments.map((att) => ({
+              id: att.id,
+              kind: att.kind === "image" || att.kind === "video" || att.kind === "audio" ? att.kind : "file",
+              name: att.name || "附件",
+              mime: att.mimeType || "application/octet-stream",
+              size: att.sizeBytes ?? 0,
+              ...(att.url ? { url: att.url } : {}),
+              ...(att.caption ? { caption: att.caption } : {}),
+            })),
+          }
+        : {}),
+    }));
+    const updatedAt = t.lastMessageAt || t.updatedAt || Date.now();
+    out.push({
+      id: t.id,
+      source: "external",
+      channel: t.channel,
+      channelLabel: t.channelLabel || SOCIAL_CHANNEL_META[t.channel].label,
+      assistantId: t.assistantId || "main",
+      ...(t.bindingId ? { bindingId: t.bindingId } : {}),
+      ...(t.connectorId ? { connectorId: t.connectorId } : {}),
+      ...(t.roomId ? { roomId: t.roomId } : {}),
+      ...(t.externalThreadId?.trim() ? { externalThreadId: t.externalThreadId.trim() } : {}),
+      identityOrigin: "remote_verified",
+      chatType: t.chatType,
+      takenOver: Boolean(t.takenOver),
+      ...(t.takenOverBy?.trim() ? { takenOverBy: t.takenOverBy.trim() } : {}),
+      ...(t.status ? { status: t.status } : {}),
+      title: t.title || `${SOCIAL_CHANNEL_META[t.channel].label}会话`,
+      snippet: (t.snippet || messages[messages.length - 1]?.text || "").slice(0, 64),
+      timeLabel: formatHhMm(updatedAt),
+      updatedAt,
+      unreadCount: Math.max(0, t.unreadCount ?? 0),
+      messages,
+    });
+  }
+  return out.sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
+}
+
+/** Extracts the latest verifiable external message ID anchor inside a thread (required for sub-topic replies). */
+export function resolveExternalThreadReplyAnchor(
+  thread: Pick<SocialPhoneThread, "messages"> | Pick<MobilePhoneExternalThread, "messages"> | null | undefined,
+): string | undefined {
+  const msgs = thread?.messages ?? [];
+  for (let i = msgs.length - 1; i >= 0; i -= 1) {
+    const m = msgs[i];
+    if (m?.senderKind === "external" && typeof m.externalMessageId === "string" && m.externalMessageId.trim()) {
+      return m.externalMessageId.trim();
+    }
+  }
+  for (let i = msgs.length - 1; i >= 0; i -= 1) {
+    const m = msgs[i];
+    const cand = (typeof m?.externalMessageId === "string" && m.externalMessageId.trim()) ||
+      (typeof m?.replyToMessageId === "string" && m.replyToMessageId.trim()) || "";
+    if (cand) return cand;
+  }
+  return undefined;
+}
+
+/**
+ * Strictly resolves a mobile external thread to a unique remote `SocialPhoneThread` using the exact
+ * 4-tuple identity (`assistantId + bindingId + channel + threadId`).
+ *
+ * Fail-closed invariants:
+ * - Never matches by title, roomId suffix, or fuzzy substring.
+ * - Legacy local records (`identityOrigin === "legacy_local"` or missing `bindingId`) always return `null`.
+ * - Ambiguous matches (`>= 2` distinct targets) always return `null` regardless of input ordering.
+ */
+export function resolveExternalThreadRemoteTarget(
+  thread: MobilePhoneExternalThread,
+  remoteThreads: readonly SocialPhoneThread[],
+  expectedAssistantId?: string | null,
+): SocialPhoneThread | null {
+  if (thread.identityOrigin === "legacy_local") return null;
+  const cleanExpected = expectedAssistantId?.trim() || "";
+  const threadAssistant = thread.assistantId?.trim() || "";
+  if (cleanExpected && threadAssistant && threadAssistant !== cleanExpected) return null;
+  const ownerAssistant = cleanExpected || threadAssistant;
+  const wantedQuad = buildSocialPhoneIdentityQuadKey({
+    assistantId: ownerAssistant,
+    bindingId: thread.bindingId,
+    channel: thread.channel,
+    threadId: thread.roomId,
+  });
+  if (!wantedQuad) return null;
+
+  const matched = new Map<string, SocialPhoneThread>();
+  for (const candidate of remoteThreads) {
+    if (!candidate || candidate.id !== thread.id) continue;
+    if (thread.connectorId && candidate.connectorId && candidate.connectorId !== thread.connectorId) continue;
+    const candQuad = buildSocialPhoneIdentityQuadKey({
+      assistantId: candidate.assistantId || "main",
+      bindingId: candidate.bindingId,
+      channel: candidate.channel,
+      threadId: candidate.roomId,
+    });
+    if (candQuad !== wantedQuad) continue;
+    matched.set(`${candQuad}\u0000${candidate.connectorId ?? ""}\u0000${candidate.id}`, candidate);
+  }
+  return matched.size === 1 ? [...matched.values()][0]! : null;
+}
+
+/**
+ * Deterministically decides whether a companion phone thread composer is genuinely sendable
+ * or must display an honest read-only status banner (zero fake local-only sends).
+ */
+export function resolveMobileThreadComposerState(opts: {
+  thread: MobilePhoneThread;
+  assistantName: string;
+  server: string | null | undefined;
+  linkStatus: string;
+  socialPhoneStatus: MobileSocialPhoneCapabilityStatus;
+  hasRemoteThreadTarget: boolean;
+}): MobileThreadComposerState {
+  if (opts.thread.source === "partner") {
+    return {
+      mode: "editable",
+      placeholder: `发送端到端加密消息给 ${opts.thread.title}…`,
+      sendLabel: "发送伙伴消息",
+    };
+  }
+  if (opts.thread.identityOrigin === "legacy_local") {
+    return {
+      mode: "readonly",
+      reason: "该历史记录缺少精确渠道绑定身份，当前仅供只读查看，不可发送到外部渠道。",
+    };
+  }
+  if (!opts.server || /^mock:\/\//i.test(opts.server.trim())) {
+    return {
+      mode: "readonly",
+      reason: "当前为演示或未连接模式，外部渠道会话仅供只读查看。",
+    };
+  }
+  if (opts.linkStatus !== "online") {
+    return {
+      mode: "readonly",
+      reason: "当前中继未在线，外部渠道会话暂为只读，恢复在线后可真实发送。",
+    };
+  }
+  if (opts.socialPhoneStatus === "unsupported") {
+    return {
+      mode: "readonly",
+      reason: "当前服务器版本暂不支持在手机内直发外部渠道，此会话为只读模式。",
+    };
+  }
+  if (opts.socialPhoneStatus === "loading" || opts.socialPhoneStatus === "idle") {
+    return {
+      mode: "readonly",
+      reason: "正在核对外部渠道绑定与在线状态，核验完成后可发送。",
+    };
+  }
+  if (opts.socialPhoneStatus === "offline") {
+    return {
+      mode: "readonly",
+      reason: "暂未获取到外部渠道发信状态，当前仅供只读查看。",
+    };
+  }
+  if (!opts.hasRemoteThreadTarget) {
+    return { mode: "readonly", reason: "该历史记录未绑定可回执的外部渠道会话，当前仅供只读查看。" };
+  }
+  if ((opts.thread.chatType === "thread" || Boolean(opts.thread.externalThreadId)) && !resolveExternalThreadReplyAnchor(opts.thread)) {
+    return { mode: "readonly", reason: "该子话题缺少可验证的消息锚点，为避免误发到父群，当前仅供只读查看。" };
+  }
+  return {
+    mode: "editable",
+    placeholder: `通过 ${opts.thread.channelLabel} 向 ${opts.thread.title} 发送回复…`,
+    sendLabel: `发送到${opts.thread.channelLabel}`,
+  };
+}
+
+/** Fetches real isolated external IM threads from `GET /v1/assistant/social-phone/state`. */
+export async function fetchMobileSocialPhoneState(opts: {
+  server: string | null | undefined;
+  token: string | null | undefined;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}): Promise<MobileSocialPhoneStateResult> {
+  const base = normalizeSocialPhoneBaseUrl(opts.server);
+  const token = opts.token?.trim() ?? "";
+  if (!base || !token) return { status: "offline", threads: [] };
+  const fetchFn = opts.fetchImpl ?? globalThis.fetch;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? SOCIAL_PHONE_HTTP_TIMEOUT_MS);
+  (timer as { unref?: () => void }).unref?.();
+  try {
+    const res = await fetchFn(`${base}${SOCIAL_PHONE_API_PREFIX}/state`, {
+      method: "GET",
+      headers: { Accept: "application/json", Authorization: `Bearer ${token}` },
+      signal: controller.signal,
+    });
+    if (res.status === 404 || res.status === 405 || res.status === 501) {
+      return { status: "unsupported", threads: [] };
+    }
+    if (!res.ok) return { status: "offline", threads: [], error: `HTTP ${res.status}` };
+    const body = (await res.json().catch(() => null)) as Partial<SocialPhoneStateResponse> | null;
+    if (!body || !Array.isArray(body.threads)) return { status: "offline", threads: [] };
+    return { status: "ready", threads: body.threads };
+  } catch (err) {
+    return { status: "offline", threads: [], error: err instanceof Error ? err.message : "network_error" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Sends a real outbound external IM reply via `POST /v1/assistant/social-phone/threads/:threadId/reply`. */
+export async function sendMobileSocialPhoneReply(opts: {
+  server: string | null | undefined;
+  token: string | null | undefined;
+  threadId: string;
+  text: string;
+  replyToMessageId?: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}): Promise<MobileSocialPhoneReplyResult> {
+  const base = normalizeSocialPhoneBaseUrl(opts.server);
+  const token = opts.token?.trim() ?? "";
+  const cleanText = opts.text.trim();
+  const cleanThreadId = opts.threadId.trim();
+  const cleanAnchor = opts.replyToMessageId?.trim() || undefined;
+  if (!base || !token) return { ok: false, deliveryState: "failed", code: "offline", error: "当前未连接服务器，无法发送到外部渠道" };
+  if (!cleanThreadId || !cleanText) return { ok: false, deliveryState: "failed", code: "failed", error: "消息内容或会话编号无效" };
+  const fetchFn = opts.fetchImpl ?? globalThis.fetch;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? SOCIAL_PHONE_HTTP_TIMEOUT_MS);
+  (timer as { unref?: () => void }).unref?.();
+  try {
+    const res = await fetchFn(`${base}${SOCIAL_PHONE_API_PREFIX}/threads/${encodeURIComponent(cleanThreadId)}/reply`, {
+      method: "POST",
+      headers: { Accept: "application/json", "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify(cleanAnchor ? { text: cleanText, replyToMessageId: cleanAnchor } : { text: cleanText }),
+      signal: controller.signal,
+    });
+    const body = (await res.json().catch(() => null)) as
+      | { ok?: boolean; deliveryState?: "sent" | "failed" | "unverified"; error?: string | { message?: string }; thread?: SocialPhoneThread }
+      | null;
+    if (res.status === 404 || res.status === 405 || res.status === 501) {
+      return { ok: false, deliveryState: "failed", code: res.status === 404 && body?.error ? "not_found" : "unsupported", error: "当前服务器不支持该会话直发或会话已失效" };
+    }
+    if (res.status === 401 || res.status === 403) {
+      return { ok: false, deliveryState: "failed", code: "unauthorized", error: "登录授权已失效，无法发送外部消息" };
+    }
+    const errMsg = typeof body?.error === "string" ? body.error : typeof body?.error === "object" && body?.error && typeof body.error.message === "string" ? body.error.message : undefined;
+    if (res.status === 202 || body?.deliveryState === "unverified") {
+      return {
+        ok: true,
+        deliveryState: "unverified",
+        ...(body?.thread ? { thread: body.thread } : {}),
+        detail: "消息已提交但发送状态待核实，请稍后核对原渠道",
+      };
+    }
+    if (res.ok && body?.deliveryState === "sent") {
+      return { ok: true, deliveryState: "sent", ...(body?.thread ? { thread: body.thread } : {}) };
+    }
+    return { ok: false, deliveryState: "failed", code: "failed", error: errMsg || `外部渠道发送失败（HTTP ${res.status}）` };
+  } catch {
+    return { ok: false, deliveryState: "failed", code: "offline", error: "网络异常或响应超时，消息未发送" };
+  } finally {
+    clearTimeout(timer);
+  }
 }

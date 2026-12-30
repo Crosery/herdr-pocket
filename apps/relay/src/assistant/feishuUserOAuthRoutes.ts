@@ -43,7 +43,7 @@ export async function handleSocialProvisionAndFeishuOAuthRoutes(deps: SocialAndO
       return true;
     }
     const startActor = body.source === "inline_card" ? "connector_setup_card" : actorName;
-    if (body.platform === "feishu" && feishuScenario && (body.targetKind !== undefined || body.botId !== undefined || body.name !== undefined || body.scenario !== undefined)) {
+    if (body.platform === "feishu" && feishuScenario) {
       const view = await feishuScenario.beginProvision({
         targetKind: isFeishuTargetKind(body.targetKind) ? body.targetKind : "main",
         ...(typeof body.botId === "string" && body.botId.trim() ? { botId: body.botId.trim().slice(0, 64) } : {}),

@@ -1,7 +1,7 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Keyboard, Modal, Text, View } from "react-native";
-import { router } from "expo-router";
+import { mobileRouter as router } from "../../lib/routerReadiness";
 import {
   FirstConversation, FirstDraftBridge, firstRunPath, firstRunStorageKey, parsePairInput,
   saveFirstProfile, type FirstNoteStorage,
@@ -11,6 +11,7 @@ import { sendToAssistant, useAssistant } from "../../lib/assistant";
 import { patchOnboardingLifecycle, useAssistantConfig } from "../../lib/assistantConfig";
 import { completePairing, defaultDeviceName } from "../../lib/session";
 import { usePalette } from "../../theme/theme";
+import { MobileOfficialServerCard } from "../MobileOfficialServerCard";
 import { PocketButton, PocketInput } from "../pocket";
 import { FirstMobileStage } from "./FirstMobileStage";
 import { FirstMobileEngine } from "./FirstMobileEngine";
@@ -29,11 +30,16 @@ function scope() {
 
 function ConnectInline({session}:{session:FirstConversation}) {
   const p=usePalette();
+  const lastServer=useSettings(s=>s.lastServer);
   const [invitation,edit]=useState("");
+  const [serverAddr,setServerAddr]=useState(lastServer ?? "");
+  const [showServerLogin,setShowServerLogin]=useState(Boolean(lastServer));
   const pending=session.snapshot().input.trim();
   const [problem,warn]=useState("");
   const [busy,setBusy]=useState(false);
   const latch=useRef(false);
+  const parsedInvite=parsePairInput(invitation);
+  const oauthServerUrl=parsedInvite?.server ?? (serverAddr.trim() || lastServer || "");
   const accept=async()=>{
     if(latch.current || useSettings.getState().server) return;
     const pair=parsePairInput(invitation);
@@ -70,6 +76,31 @@ function ConnectInline({session}:{session:FirstConversation}) {
         onChangeText={v=>{edit(v);warn("")}}/>
       {problem ? <Text accessibilityRole="alert" style={{color:p.error}}>{problem}</Text> : null}
       <PocketButton variant="soft" disabled={!invitation.trim()} loading={busy} onPress={accept}>使用邀请链接连接</PocketButton>
+      {!parsedInvite?.server ? (
+        <PocketButton variant="text" icon="shield-account-outline" disabled={busy}
+          onPress={()=>setShowServerLogin(v=>!v)}>
+          {showServerLogin ? "收起服务器账号登录" : "使用服务器账号登录"}
+        </PocketButton>
+      ) : null}
+      {showServerLogin && !parsedInvite?.server ? (
+        <PocketInput icon="server-network" accessibilityLabel="服务器地址" placeholder="https://pocket.example.com"
+          autoComplete="off" autoCorrect={false} autoCapitalize="none" keyboardType="url" mono
+          value={serverAddr} editable={!busy} onChangeText={setServerAddr}/>
+      ) : null}
+      {oauthServerUrl ? (
+        <MobileOfficialServerCard
+          serverUrl={oauthServerUrl}
+          compact
+          onSignedIn={(oauthSession,enrolled)=>{
+            if (!enrolled) return;
+            const text=session.snapshot().input;
+            const key=firstRunStorageKey(oauthSession.serverUrl,enrolled.device.id);
+            if (key && text) draft.deposit(key,text);
+            Keyboard.dismiss();
+            router.replace("/");
+          }}
+        />
+      ) : null}
     </View>
   );
 }
@@ -100,7 +131,7 @@ function Chat({paired,onExit}: ConversationProps) {
         current,
         save:(profile,rev)=>key?saveFirstProfile(notebook,key,current,profile,rev):Promise.resolve("unavailable"),
       },raw);
-      if (paired && key && draft.peek(key)) void first.dispatch({type:"type",value:draft.peek(key)});
+      if (key && draft.peek(key)) void first.dispatch({type:"type",value:draft.peek(key)});
       draft.clear();
       start(first);
     };
@@ -112,7 +143,10 @@ function Chat({paired,onExit}: ConversationProps) {
     if(session.snapshot().delivered && current()) onExit(true);
   }),[session,onExit,current]);
   if (!session) return null;
-  return <FirstMobileStage session={session} paired={paired} onExit={()=>onExit(false)}
+  return <FirstMobileStage session={session} paired={paired} onExit={()=>{
+    if (!paired && key && !session.snapshot().delivered) draft.deposit(key, session.snapshot().input);
+    onExit(false);
+  }}
     connection={paired ? <FirstMobileEngine current={current}/> : <ConnectInline session={session}/>}/>;
 }
 

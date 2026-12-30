@@ -1,3 +1,4 @@
+import { checkPhoneSources } from "./_phoneSourceRuntime.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -52,20 +53,27 @@ describe("v0.3.33 companion 1:1 avatar picker, silky drawer decoupling, settings
     assert.equal(assistantAvatarStore.get().avatarId, "xiaoyang-color");
   });
 
-  it("eliminates nested PocketModal sheets from PureAssistantStage and decouples Subscriptions, Social Accounts, and Tools inside the right drawer", () => {
-    const stageSrc = readFileSync(resolve(DESKTOP_SRC, "components/PureAssistantStage.tsx"), "utf8");
-    const inlineSrc = readFileSync(resolve(DESKTOP_SRC, "components/AssistantInlineWorkspace.tsx"), "utf8");
+  it("keeps both source forms on the phone, tools on the stage and the profile shortcuts reachable", async t => {
+    await checkPhoneSources(t, async ({page,click,wait,open}) => {
+      for (const type of ["subscription","connection"]) {
+        await open(type);
+        await click("phone-source-setup-back");
+        await wait("phone-source-hub");
+        await click("phone-command-back");
+        await page.waitFor('!document.querySelector(".ap-screen")');
+        await wait("assistant-abilities-space");
+      }
+      await click("assistant-tools-open-btn");
+      await wait("assistant-tools-panel");
+      assert.equal(await page.evalJson('!!document.querySelector(".v3-dot-drawer [data-testid=assistant-tools-panel]")'),true);
+      await click("assistant-chat-btn");
+      await page.waitFor('!document.querySelector(".v3-dot-drawer")');
+      if (!await page.evalJson('!!document.querySelector("#assistant-profile")')) await click("assistant-profile-toggle");
+      if (!await page.evalJson('Boolean(document.querySelector("#assistant-profile details.rc-tools")?.open)')) await click("dot-utility-toggle");
+      for (const id of ["dot-subscriptions-btn","dot-connectors-btn","dot-desktop-notify-toggle"]) await wait(id);
+      assert.equal(await page.evalJson('!!document.querySelector(".pk-modal,.pk-dialog")'),false);
+    });
     const appCss = readFileSync(resolve(DESKTOP_SRC, "styles/app.css"), "utf8");
-
-    assert.ok(!stageSrc.includes("function AssistantSheets("), "Legacy nested PocketModal sheet must be removed");
-    assert.match(stageSrc, /data-testid="assistant-space-tab-subscriptions"/);
-    assert.match(stageSrc, /data-testid="assistant-space-tab-connectors"/);
-    assert.match(stageSrc, /data-testid="assistant-tools-open-btn"/);
-    assert.match(stageSrc, /data-testid="assistant-add-source-inline"/);
-    assert.match(inlineSrc, /data-testid="dot-subscriptions-btn"/);
-    assert.match(inlineSrc, /data-testid="dot-connectors-btn"/);
-    assert.match(inlineSrc, /data-testid="dot-desktop-notify-toggle"/);
-    assert.match(inlineSrc, /data-testid="social-account-inline-form"/);
     assert.match(appCss, /\.is-centered-dot \.v3-asst-body > :is\(\.v3-dot-card, \.v3-dot-drawer\)\[data-motion="closing"\]/);
   });
 

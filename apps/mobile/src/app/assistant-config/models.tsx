@@ -9,12 +9,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, TextInput, View } from "react-native";
 import { Text } from "react-native-paper";
-import { router, Stack } from "expo-router";
+import { Stack } from "expo-router";
+import { mobileRouter as router } from "../../lib/routerReadiness";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import {
-  ACP_INLINE_INITIAL_VISIBLE_MODELS,
-  ACP_INLINE_SEARCH_THRESHOLD,
-  ACP_PICKER_PAGE_INCREMENT,
+  ACP_INLINE_INITIAL_VISIBLE_MODELS, ACP_INLINE_SEARCH_THRESHOLD, ACP_PICKER_PAGE_INCREMENT,
   acpCatalogIssue, acpIssueLabel, clampAcpModelEffort,
   filterAndWindowAcpModels,
   formatAcpHarnessLabel,

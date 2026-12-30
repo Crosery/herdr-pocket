@@ -335,8 +335,25 @@ export function CollabModelFields({ value, change, part }: Choice & { part?: "mo
   </>;
 }
 
+export function readCollabAnchorSpace(anchor: HTMLElement | null) {
+  if (!anchor || typeof window === "undefined") return undefined;
+  const editor = anchor.closest(".composer-card");
+  if (!editor) return undefined;
+  const pane = editor.closest(".assistant-pane-root");
+  const header = pane?.querySelector(".cb-header, .asst-dot-mascot-anchor");
+  const bounds = pane?.getBoundingClientRect();
+  const top = Math.max(header?.getBoundingClientRect().bottom ?? 0, bounds?.top ?? 0);
+  return {
+    ...composerClearance(anchor.getBoundingClientRect().top, editor.getBoundingClientRect().top, top),
+    left: (bounds?.left ?? 0) + POPOVER_GAP_PX,
+    right: (bounds?.right ?? window.innerWidth) - POPOVER_GAP_PX,
+  };
+}
+
 function useComposerAnchorSpace(triggerRef: React.RefObject<HTMLButtonElement | null>, open: boolean) {
-  const [space, setSpace] = useState<{ rise: number; height: number; left: number; right: number }>();
+  const [space, setSpace] = useState<{ rise: number; height: number; left: number; right: number } | undefined>(() =>
+    open ? readCollabAnchorSpace(triggerRef.current) : undefined,
+  );
   useLayoutEffect(() => {
     const anchor = triggerRef.current;
     const editor = anchor?.closest(".composer-card");
@@ -344,13 +361,8 @@ function useComposerAnchorSpace(triggerRef: React.RefObject<HTMLButtonElement | 
     const pane = editor.closest(".assistant-pane-root");
     const header = pane?.querySelector(".cb-header, .asst-dot-mascot-anchor");
     const measure = () => {
-      const bounds = pane?.getBoundingClientRect();
-      const top = Math.max(header?.getBoundingClientRect().bottom ?? 0, bounds?.top ?? 0);
-      const next = {
-        ...composerClearance(anchor.getBoundingClientRect().top, editor.getBoundingClientRect().top, top),
-        left: (bounds?.left ?? 0) + POPOVER_GAP_PX,
-        right: (bounds?.right ?? window.innerWidth) - POPOVER_GAP_PX,
-      };
+      const next = readCollabAnchorSpace(anchor);
+      if (!next) return;
       setSpace((prev) => prev?.rise === next.rise && prev.height === next.height &&
         prev.left === next.left && prev.right === next.right ? prev : next);
     };
@@ -363,7 +375,7 @@ function useComposerAnchorSpace(triggerRef: React.RefObject<HTMLButtonElement | 
       window.removeEventListener("resize", measure);
     };
   }, [triggerRef, open]);
-  return space;
+  return space ?? (open ? readCollabAnchorSpace(triggerRef.current) : undefined);
 }
 
 export function CollabBotModelControls({ settings, save, disabled }: {

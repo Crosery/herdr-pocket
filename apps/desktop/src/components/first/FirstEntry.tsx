@@ -37,6 +37,7 @@ export default function FirstEntry(props:Props) {
 }
 
 function FirstPage({paired,onPaired,onLeave}:Props) {
+  const guestDraftScope = "__unbound__";
   const alive = useRef(true);
   const ready = assistantStore.use(s=>s.ready);
   const [session] = useState(()=>{
@@ -51,7 +52,8 @@ function FirstPage({paired,onPaired,onLeave}:Props) {
       current, send:paired && ready ? send : undefined, save:(profile,rev)=>
         scope ? saveFirstProfile(notebook,scope,current,profile,rev) : Promise.resolve("unavailable"),
     },readProfile(scope));
-    if (paired && scope && drafts.peek(scope)) void conversation.dispatch({type:"type",value:drafts.peek(scope)});
+    const restoredDraft = (paired && scope ? drafts.peek(scope) : "") || drafts.peek(guestDraftScope);
+    if (restoredDraft) void conversation.dispatch({type:"type",value:restoredDraft});
     return {current,send,conversation};
   });
   const { current, send, conversation } = session;
@@ -63,6 +65,11 @@ function FirstPage({paired,onPaired,onLeave}:Props) {
   useLayoutEffect(()=>{conversation.updateSender(paired && ready ? send : undefined)},[paired,ready,conversation,send]);
   const leave = (finished:boolean)=>{
     if (!current()) return;
+    if (!paired && !finished) {
+      const pendingDraft = conversation.snapshot().input;
+      if (pendingDraft) drafts.deposit(guestDraftScope, pendingDraft);
+      else drafts.clear();
+    }
     updateSettings({onboarding:"done"});
     if(paired) {
       if (settingsStore.get().tutorialStatus === 0) void setTutorialStatus(2).catch(()=>{});
@@ -78,7 +85,7 @@ function FirstPage({paired,onPaired,onLeave}:Props) {
       nextLabel={paired ? "进入对话" : isH5Web() ? "直接登录" : "进入工作台"}
       connection={paired ? <MeetingEngine current={current}/> :
         <section className="fc-connect">
-          <h2>连上你的电脑</h2>
+          <h2>登录或连接电脑</h2>
           <p>草稿等你发送，笔记留在本机。</p>
           <ConnectRelayPanel hideDeviceBanner onConnected={res=>{
             const bound=owner();

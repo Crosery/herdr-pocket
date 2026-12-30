@@ -48,6 +48,19 @@ export const PORTAL_ASPECT_MISMATCH_TOLERANCE = 0.025;
 /** Upper bound for normalized pointer-move deadzone so 4K/ultrawide sub-pixel movement is never dropped. */
 export const PORTAL_POINTER_MOVE_MAX_DEADZONE = 0.0004;
 
+/** Minimum interactive stage pinch/wheel zoom (1.0 = exact fit-to-stage). */
+export const PORTAL_STAGE_MIN_ZOOM = 1;
+/** Maximum interactive stage pinch/wheel zoom (4.0x). */
+export const PORTAL_STAGE_MAX_ZOOM = 4;
+/** Snap band around 1.0x so pinching back to fit settles cleanly at exact 1.0. */
+const PORTAL_ZOOM_UNIT_SNAP_EPSILON = 0.015;
+/** Trackpad pinch sensitivity converting continuous pixel deltaY into exponential zoom factor. */
+const PORTAL_TRACKPAD_PINCH_EXP_GAIN = 0.01;
+/** Discrete mouse-wheel zoom ratio per Ctrl/Meta+Wheel notch. */
+const PORTAL_WHEEL_STEP_FACTOR = 1.15;
+/** Threshold distinguishing smooth trackpad pinch events (small fractional deltaY) from notched wheel ticks. */
+const PORTAL_TRACKPAD_PINCH_MAX_ABS_DELTA = 40;
+
 function normalizeZero(n: number): number {
   return n === 0 ? 0 : n;
 }
@@ -464,4 +477,106 @@ export function shouldShowPortalOverlayCursor(input: PortalOverlayCursorInput): 
   if (input.controlMode === "trackpad") return true;
   if (!input.showRemoteCursor) return input.hovering;
   return input.agentCursorActive && !input.hovering;
+}
+
+/**
+ * Clamps `(panX, panY)` so the zoomed remote frame can NEVER be panned off-canvas into a black void.
+ * Whenever the scaled dimension fits inside the stage (`scaledW <= stageW`), that axis snaps to `0`.
+ */
+export function clampPortalPan(
+  pan: { x: number; y: number },
+  m: Pick<StageFrameMetrics, "stageWidth" | "stageHeight" | "contentWidth" | "contentHeight" | "zoom">,
+): { x: number; y: number } {
+  const sw = safePositive(m.stageWidth, 1);
+  const sh = safePositive(m.stageHeight, 1);
+  const base = computePortalFrameRect({
+    stageWidth: sw,
+    stageHeight: sh,
+    contentWidth: m.contentWidth,
+    contentHeight: m.contentHeight,
+    zoom: 1,
+    panX: 0,
+    panY: 0,
+  });
+  const zoom = safePositive(m.zoom as number, 1);
+  const maxPanX = Math.max(0, (base.width * zoom - sw) / 2);
+  const maxPanY = Math.max(0, (base.height * zoom - sh) / 2);
+  const px = safeFinite(pan.x, 0);
+  const py = safeFinite(pan.y, 0);
+  return {
+    x: normalizeZero(Math.max(-maxPanX, Math.min(maxPanX, px))),
+    y: normalizeZero(Math.max(-maxPanY, Math.min(maxPanY, py))),
+  };
+}
+
+/**
+ * Computes the next stage zoom from a `wheel` event (supporting both continuous macOS trackpad
+ * pinch-zoom with `ctrlKey: true` and discrete Ctrl/Meta+Wheel notches).
+ * Returns `currentZoom` unchanged when `deltaY === 0` so horizontal gestures never shrink the stage.
+ */
+export function computeWheelPinchNextZoom(
+  currentZoom: number,
+  deltaY: number,
+  deltaMode = 0,
+  opts?: { minZoom?: number; maxZoom?: number },
+): number {
+  const minZoom = safePositive(opts?.minZoom ?? PORTAL_STAGE_MIN_ZOOM, PORTAL_STAGE_MIN_ZOOM);
+  const maxZoom = Math.max(minZoom, safePositive(opts?.maxZoom ?? PORTAL_STAGE_MAX_ZOOM, PORTAL_STAGE_MAX_ZOOM));
+  const cur = Math.max(0.25, Math.min(maxZoom, safePositive(currentZoom, 1)));
+  if (!Number.isFinite(deltaY) || deltaY === 0) return cur;
+  const px = deltaMode === 1 ? deltaY * 16 : deltaMode === 2 ? deltaY * 240 : deltaY;
+  const clampedPx = Math.max(-120, Math.min(120, px));
+  const isSmoothPinch = deltaMode === 0 && Math.abs(px) < PORTAL_TRACKPAD_PINCH_MAX_ABS_DELTA;
+  const factor = isSmoothPinch
+    ? Math.exp(-clampedPx * PORTAL_TRACKPAD_PINCH_EXP_GAIN)
+    : clampedPx < 0
+      ? PORTAL_WHEEL_STEP_FACTOR
+      : 1 / PORTAL_WHEEL_STEP_FACTOR;
+  const raw = cur * factor;
+  const effectiveMin = Math.min(minZoom, cur);
+  let clamped = Math.max(effectiveMin, Math.min(maxZoom, raw));
+  if (clamped >= minZoom && Math.abs(clamped - 1) <= PORTAL_ZOOM_UNIT_SNAP_EPSILON) {
+    clamped = 1;
+  }
+  return Math.round(clamped * 1000) / 1000;
+}
+
+/**
+ * Anchors a zoom transition around stage CSS point `(anchorStageX, anchorStageY)` so the exact
+ * remote desktop pixel under the user's cursor stays pinned in place while clamping pan safely.
+ */
+export function computeAnchoredPortalZoom(opts: {
+  stageWidth: number;
+  stageHeight: number;
+  contentWidth: number;
+  contentHeight: number;
+  currentZoom: number;
+  currentPanX: number;
+  currentPanY: number;
+  nextZoom: number;
+  anchorStageX: number;
+  anchorStageY: number;
+}): { zoom: number; panX: number; panY: number } {
+  const sw = safePositive(opts.stageWidth, 1);
+  const sh = safePositive(opts.stageHeight, 1);
+  const z0 = safePositive(opts.currentZoom, 1);
+  const z1 = safePositive(opts.nextZoom, 1);
+  const px0 = safeFinite(opts.currentPanX, 0);
+  const py0 = safeFinite(opts.currentPanY, 0);
+  const ax = safeFinite(opts.anchorStageX, sw / 2);
+  const ay = safeFinite(opts.anchorStageY, sh / 2);
+  const ratio = z1 / z0;
+  const rawPanX = px0 * ratio + (ax - sw / 2) * (1 - ratio);
+  const rawPanY = py0 * ratio + (ay - sh / 2) * (1 - ratio);
+  const clamped = clampPortalPan(
+    { x: rawPanX, y: rawPanY },
+    {
+      stageWidth: sw,
+      stageHeight: sh,
+      contentWidth: opts.contentWidth,
+      contentHeight: opts.contentHeight,
+      zoom: z1,
+    },
+  );
+  return { zoom: z1, panX: clamped.x, panY: clamped.y };
 }

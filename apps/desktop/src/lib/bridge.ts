@@ -38,6 +38,7 @@ import { logger } from "./log";
 import { isAgentAlertRecentlyNotified, markAgentAlertNotified, resetSoundEventGateForTest } from "./soundEventGate";
 export { isAgentAlertRecentlyNotified, markAgentAlertNotified };
 import { OPTIONAL_IMAGE_ATTR, resourceErrorLevel } from "./chatImages";
+import { dispatchHarmonyNotification } from "./harmonyNotification";
 import type { ElementGrabPayload } from "./browserAnnotations";
 
 declare const __POCKET_TARGET__: "desktop" | "harmony" | "web";
@@ -94,12 +95,15 @@ export interface HarmonyBridgeApi {
   getPref?: (key: string) => string;
   setPref?: (key: string, val: string) => void;
   deletePref?: (key: string) => void;
-  notify?: (title: string, body: string) => void;
+  notify?: (title: string, body: string) => Promise<string | boolean | void> | string | boolean | void;
+  requestNotificationPermission?: () => Promise<boolean> | boolean;
   openExternal?: (url: string) => void;
   requestMicrophone?: () => Promise<boolean> | boolean;
   requestCamera?: () => Promise<boolean> | boolean;
   getSafeArea?: () => string;
+  getKeyboardHeight?: () => number;
   consumePendingOpenUrl?: () => string;
+  takePendingOpenUrl?: () => string;
 }
 
 declare global {
@@ -111,6 +115,7 @@ declare global {
     __POCKET_LOCAL_HOST_ID__?: string | null;
     PocketHarmony?: HarmonyBridgeApi;
     __POCKET_SET_SAFE_AREA__?: (topPx: number, bottomPx: number) => void;
+    __POCKET_SET_KEYBOARD__?: (heightPx: number, open: boolean) => void;
     __POCKET_OPEN_URL__?: (url: string) => void;
     __POCKET_DRAIN_OPEN_URLS__?: () => void;
     __POCKET_PENDING_OPEN_URL__?: string;
@@ -128,6 +133,8 @@ export function isHarmony(): boolean {
   if (IS_HARMONY_TARGET) return true;
   return typeof window !== "undefined" && Boolean(window.PocketHarmony);
 }
+
+export const isHarmonyClient = isHarmony;
 
 export function isH5Web(): boolean {
   return typeof window !== "undefined" && !isTauri() && !isHarmony();
@@ -387,18 +394,7 @@ export async function pushSystemNotification(
   }
 
   if (typeof window !== "undefined" && window.PocketHarmony?.notify) {
-    try {
-      window.PocketHarmony.notify(title, body);
-      return {
-        ok: true,
-        status: "sent",
-        permission: "granted",
-        backend: "harmony",
-        soundPlayed: opts?.osSound === "default",
-      };
-    } catch {
-      // fallback
-    }
+    return dispatchHarmonyNotification(window.PocketHarmony, title, body, opts);
   }
   if (isTauri()) {
     try {

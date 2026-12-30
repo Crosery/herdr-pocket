@@ -24,6 +24,7 @@ import type { ToolDef } from "./llm.ts";
 import { PLUGIN_READ_ONLY_TOOLS } from "./plugins.ts";
 import { FIVE_LAYER_READ_ONLY_TOOLS } from "./fiveLayerTools.ts";
 import { isCasualChatQuery, isShortContinuationQuery } from "./promptCompiler.ts";
+import { isExplicitReadOnlyUserQuery } from "./structuredTurnOutcomeVerifier.ts";
 import { CHAT_PLUGIN_IDS, DIAGNOSE_PLUGIN, SETUP_PLUGIN, type PluginChatIntent } from "./pluginChatIntent.ts";
 import { herdrCommandList, type Occasion } from "./prompts.ts";
 import { clip, oneLine } from "./speech.ts";
@@ -184,11 +185,13 @@ export function selectToolsForTurn(
   );
   if (opts.allow) return gatedTools.filter((t) => opts.allow!.has(t.name));
   const query = opts.userQuery?.trim() ?? "";
+  const readOnlyIntent = opts.occasion === "text" && isExplicitReadOnlyUserQuery(query);
+  const candidateTools = readOnlyIntent ? gatedTools.filter((t) => READ_ONLY_TOOLS.has(t.name)) : gatedTools;
   const hasSticky = Boolean(opts.stickyTools && opts.stickyTools.size > 0);
   const isContinuation = (hasSticky || opts.hasActiveContext === true) && isShortContinuationQuery(query);
   const casual = opts.occasion === "text" && isCasualChatQuery(query) && !isContinuation;
   const lightweightOccasion = opts.occasion === "side_question" || opts.occasion === "background_review";
-  if (!opts.strictTiered && !casual && !lightweightOccasion) return [...gatedTools];
+  if (!opts.strictTiered && !casual && !lightweightOccasion) return [...candidateTools];
 
   const allowedNames = new Set<string>(CORE_TOOL_NAMES);
   if (opts.unlockedTools) {
@@ -204,7 +207,7 @@ export function selectToolsForTurn(
   for (const pack of matchedPacks) {
     for (const name of TOOL_DOMAIN_PACKS[pack]) allowedNames.add(name);
   }
-  const selected = gatedTools.filter((t) => allowedNames.has(t.name));
+  const selected = candidateTools.filter((t) => allowedNames.has(t.name));
   const hasExpansion =
     Boolean(opts.unlockedTools?.size) ||
     Boolean(opts.unlockedConnectorTools?.size) ||
@@ -710,6 +713,41 @@ export function describeRelayToolRunningTitle(name: string, input: Record<string
     memory_rule_list: "查看主人规则列表", memory_profile_upsert: "更新人物与项目档案",
     memory_profile_list: "查看人物与项目档案", memory_daily_append: "记录今日交互要点",
     memory_daily_consolidate: "静默整理结构化记忆",
+    image_generate: "生成图片", image_edit: "编辑图片", video_generate: "生成视频",
+    video_job_status: "查看视频进度", tts_speak: "合成语音", audio_transcribe: "转写语音内容",
+    sticker_create: "制作表情包", sticker_search_library: "搜索表情素材", diagram_render_svg: "绘制示意图",
+    rss_fetch_feed: "拉取订阅内容", brief_compose_digest: "整理摘要简报", fetch_webpage: "读取网页内容",
+    set_reminder: "设置定时提醒", list_reminders: "查看提醒列表", cancel_reminder: "取消提醒",
+    delete_calendar_task: "删除日历任务", batch_update_calendar_tasks: "批量更新日程",
+    read_logs: "查看运行日志", search_sessions: "检索历史会话", forget_about_user: "清理个人记忆",
+    link_memories: "关联相关记忆", create_agent: "启动新会话", create_space: "创建工作空间",
+    close_agent: "关闭会话", interrupt_agent: "暂停会话执行", press_keys: "向终端发送按键",
+    costs: "查看费用汇总", resume_session: "恢复历史会话", list_launchers: "查看可用程序",
+    list_spaces: "查看工作空间", inspect_workspace: "巡检项目工作区", goal_status: "查看后台目标进度",
+    goal_steer: "调整后台目标", goal_stop: "停止后台目标", set_ask_first: "调整确认偏好",
+    confirm_action: "确认待执行操作", cancel_action: "取消待执行操作",
+    tea_list_peers: "查看在线伙伴", tea_ask_peer: "向伙伴咨询", tea_send_peer_message: "给伙伴发消息",
+    tea_reply_peer: "回复伙伴消息", tea_poll_peer_reply: "查看伙伴回复",
   };
-  return map[name] ?? `执行 ${name}`;
+  if (map[name]) return map[name]!;
+  if (name.startsWith("webhook_")) return "触发外部回调";
+  if (name.startsWith("connector_")) return "调用外部连接能力";
+  return "调用辅助能力";
+}
+
+/** Builds a natural Chinese busy-status label for single or parallel tool batches without exposing internal names. */
+export function describeRelayBatchBusyLabel(calls: ReadonlyArray<{ name: string; input?: unknown }>): string {
+  if (!calls.length) return "正在核对中…";
+  if (calls.length === 1) {
+    const c = calls[0]!;
+    const inp = c.input && typeof c.input === "object" && !Array.isArray(c.input) ? (c.input as Record<string, unknown>) : {};
+    return `正在${describeRelayToolRunningTitle(c.name, inp)}…`;
+  }
+  const titles = [...new Set(calls.map((c) => {
+    const inp = c.input && typeof c.input === "object" && !Array.isArray(c.input) ? (c.input as Record<string, unknown>) : {};
+    return describeRelayToolRunningTitle(c.name, inp);
+  }))];
+  if (titles.length === 1) return `正在${titles[0]}…`;
+  if (titles.length === 2 && titles[0]!.length + titles[1]!.length <= 22) return `正在${titles[0]}并${titles[1]}…`;
+  return `正在同步${titles[0]}与相关核查…`;
 }

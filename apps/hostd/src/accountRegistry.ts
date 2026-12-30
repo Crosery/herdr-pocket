@@ -523,6 +523,8 @@ export class AccountRegistryManager {
     ManagedAccountProvider,
     { controller: AbortController; promise: Promise<void> }
   >();
+  private readonly standbyBgTimers = new Map<ManagedAccountProvider, ReturnType<typeof setTimeout>>();
+  private providerSweepCursor = 0;
   private readonly recoveredProviders = new Set<ManagedAccountProvider>();
 
   constructor(opts: AccountRegistryOptions) {
@@ -595,12 +597,19 @@ export class AccountRegistryManager {
   private bumpStandbyGeneration(provider: ManagedAccountProvider): number {
     const next = (this.standbyGeneration.get(provider) ?? 0) + 1;
     this.standbyGeneration.set(provider, next);
+    const bgTimer = this.standbyBgTimers?.get(provider);
+    if (bgTimer) { clearTimeout(bgTimer); this.standbyBgTimers.delete(provider); }
     const active = this.standbyInFlight.get(provider);
     if (active) {
       active.controller.abort();
       this.standbyInFlight.delete(provider);
     }
     return next;
+  }
+
+  /** Cancels any active or queued standby sweeps (safe to call on host shutdown). */
+  stop(): void {
+    for (const p of MANAGED_ACCOUNT_PROVIDERS) this.bumpStandbyGeneration(p);
   }
 
   private loadRegistry(provider: ManagedAccountProvider): ProviderRegistryFile {
@@ -1076,47 +1085,55 @@ export class AccountRegistryManager {
     return record;
   }
 
-  private toView(
+  private evaluateWindowResetState(
     record: StoredAccountRecord,
-    activeAccountId: string | undefined,
-  ): RegisteredAccountView {
-    const slotExists = existsSync(this.slotPath(record.provider, record.id));
-    const hostId = this.hostIdProvider?.();
-    const hostName = this.hostNameProvider?.();
-    const nowMs = this.now();
-
-    // Auto-recover exhausted cooldown display once local clock passes `primaryResetAt`.
-    let status: RegisteredAccountStatus = record.status;
-    let statusNote = record.statusNote;
-    if (
-      (status === "cooldown" || status === "exhausted") &&
-      typeof record.primaryResetAt === "number" &&
-      nowMs >= record.primaryResetAt
-    ) {
-      status = "ok";
-      statusNote = "已过重置时间，可切换使用";
+    nowMs: number,
+    opts?: { slotExists?: boolean; isActive?: boolean },
+  ): { status: RegisteredAccountStatus; statusNote?: string; primaryRemainPct?: number; primaryResetAt?: number; retryAfterUntilMs?: number; resetElapsed?: boolean } {
+    const status = record.status, statusNote = record.statusNote;
+    if (typeof record.retryAfterUntilMs === "number" && record.retryAfterUntilMs > nowMs) {
+      return { status, statusNote, primaryRemainPct: record.primaryRemainPct, primaryResetAt: record.primaryResetAt, retryAfterUntilMs: record.retryAfterUntilMs };
     }
+    const postResetNote = opts?.slotExists === false
+      ? "已过重置时间（缺少本地凭据快照，请重新登记）"
+      : opts?.isActive === true
+        ? "已过重置时间，待重新检测"
+        : "已过重置时间，可切换使用";
+    const primaryBars = (record.quotaBars ?? []).filter((b) => b.focusTier !== "secondary");
+    const exhaustedBars = primaryBars.filter((b) => b.usedPct >= 100);
+    if (exhaustedBars.length > 0 && (status === "cooldown" || status === "exhausted")) {
+      const stillBlocked = exhaustedBars.filter((b) => typeof b.resetAt !== "number" || b.resetAt > nowMs);
+      if (stillBlocked.length > 0) {
+        const blockingResets = stillBlocked.map((b) => b.resetAt).filter((r): r is number => typeof r === "number" && Number.isFinite(r) && r > nowMs);
+        const latestBlockingReset = blockingResets.length > 0 ? Math.max(...blockingResets) : record.primaryResetAt;
+        return { status, statusNote, primaryRemainPct: record.primaryRemainPct, primaryResetAt: latestBlockingReset };
+      }
+      return { status: "ok", statusNote: postResetNote, resetElapsed: true };
+    }
+    if ((status === "cooldown" || status === "exhausted") && typeof record.primaryResetAt === "number" && nowMs >= record.primaryResetAt) {
+      return { status: "ok", statusNote: postResetNote, resetElapsed: true };
+    }
+    return { status, statusNote, primaryRemainPct: record.primaryRemainPct, primaryResetAt: record.primaryResetAt };
+  }
 
+  private toView(record: StoredAccountRecord, activeAccountId: string | undefined): RegisteredAccountView {
+    const slotExists = existsSync(this.slotPath(record.provider, record.id));
+    const hostId = this.hostIdProvider?.(), hostName = this.hostNameProvider?.();
+    const isActive = record.id === activeAccountId;
+    const resolved = this.evaluateWindowResetState(record, this.now(), { slotExists, isActive });
     return sanitizeRegisteredAccountView({
-      id: record.id,
-      provider: record.provider,
-      accountKey: record.accountKey,
-      label: record.label,
+      id: record.id, provider: record.provider, accountKey: record.accountKey, label: record.label,
       ...(record.maskedEmail ? { maskedEmail: record.maskedEmail } : {}),
       ...(record.plan ? { plan: record.plan } : {}),
-      isActive: record.id === activeAccountId,
-      switchable: slotExists && record.status !== "signed_out",
-      status,
-      ...(statusNote ? { statusNote } : {}),
-      ...(record.primaryRemainPct !== undefined ? { primaryRemainPct: record.primaryRemainPct } : {}),
-      ...(record.primaryResetAt !== undefined
-        ? { primaryResetAt: record.primaryResetAt, resetAt: record.primaryResetAt }
-        : {}),
+      isActive, switchable: slotExists && record.status !== "signed_out", slotAvailable: slotExists,
+      ...(resolved.resetElapsed ? { resetElapsed: true } : {}),
+      status: resolved.status, ...(resolved.statusNote ? { statusNote: resolved.statusNote } : {}),
+      ...(resolved.primaryRemainPct !== undefined ? { primaryRemainPct: resolved.primaryRemainPct } : {}),
+      ...(resolved.primaryResetAt !== undefined ? { primaryResetAt: resolved.primaryResetAt, resetAt: resolved.primaryResetAt } : {}),
+      ...(resolved.retryAfterUntilMs !== undefined ? { retryAfterUntilMs: resolved.retryAfterUntilMs } : {}),
       ...(record.quotaBars ? { quotaBars: record.quotaBars, primaryQuotaWindows: record.quotaBars } : {}),
-      lastSeenAt: record.lastSeenAt,
-      ...(record.lastProbedAt !== undefined ? { lastProbedAt: record.lastProbedAt } : {}),
-      ...(hostId ? { hostId } : {}),
-      ...(hostName ? { hostName } : {}),
+      lastSeenAt: record.lastSeenAt, ...(record.lastProbedAt !== undefined ? { lastProbedAt: record.lastProbedAt } : {}),
+      ...(hostId ? { hostId } : {}), ...(hostName ? { hostName } : {}),
     });
   }
 
@@ -1127,19 +1144,10 @@ export class AccountRegistryManager {
       .sort((a, b) => Number(b.isActive) - Number(a.isActive) || b.lastSeenAt - a.lastSeenAt);
   }
 
-  /**
-   * Captures currently active logged-in OAuth credential(s) into the local private vault.
-   * Deduplicates strictly by `accountKey` so repeated captures update snapshots in-place.
-   */
-  async captureCurrent(
-    provider?: ManagedAccountProvider,
-    customLabel?: string,
-  ): Promise<{ captured: RegisteredAccountView[]; accounts: RegisteredAccountView[] }> {
-    const targets: readonly ManagedAccountProvider[] = provider
-      ? [provider]
-      : MANAGED_ACCOUNT_PROVIDERS;
+  /** Captures currently active logged-in OAuth credential(s) into the local private vault (deduped by accountKey). */
+  async captureCurrent(provider?: ManagedAccountProvider, customLabel?: string): Promise<{ captured: RegisteredAccountView[]; accounts: RegisteredAccountView[] }> {
+    const targets: readonly ManagedAccountProvider[] = provider ? [provider] : MANAGED_ACCOUNT_PROVIDERS;
     const captured: RegisteredAccountView[] = [];
-
     for (const p of targets) {
       await this.recoverStrandedIfNeeded(p);
       const view = await this.withProviderLock(p, async () => {
@@ -1151,73 +1159,64 @@ export class AccountRegistryManager {
       });
       if (view) captured.push(view);
     }
-
-    const accounts = provider
-      ? this.listProviderViews(provider)
-      : MANAGED_ACCOUNT_PROVIDERS.flatMap((p) => this.listProviderViews(p));
+    const accounts = provider ? this.listProviderViews(provider) : MANAGED_ACCOUNT_PROVIDERS.flatMap((p) => this.listProviderViews(p));
     return { captured, accounts };
   }
 
-  /**
-   * Syncs freshly fetched active quota bars from `usage.ts` into the currently active
-   * vault record so standby reset countdowns are preserved before switching away.
-   */
-  syncActiveQuotaBars(provider: ManagedAccountProvider, bars: readonly AgentQuotaBar[]): void {
+  /** Syncs freshly fetched active quota bars or live 401/429 failure state into the active vault slot. */
+  syncActiveQuotaBars(provider: ManagedAccountProvider, bars: readonly AgentQuotaBar[], meta?: { status?: "ok" | "expired" | "rate_limited" | "error"; statusNote?: string; retryAfterMs?: number }): void {
     const reg = this.loadRegistry(provider);
     if (!reg.activeAccountId) return;
     const rec = reg.accounts.find((a) => a.id === reg.activeAccountId);
     if (!rec) return;
+    const nowMs = this.now();
+    if (meta?.status === "expired") {
+      rec.status = "expired"; rec.lastProbedAt = nowMs; rec.statusNote = meta.statusNote ?? "登录凭证已过期，请重新登录";
+      delete rec.quotaBars; delete rec.primaryRemainPct; this.saveRegistry(reg); return;
+    }
+    if (meta?.status === "rate_limited") {
+      rec.status = "cooldown"; rec.lastProbedAt = nowMs;
+      rec.retryAfterUntilMs = nowMs + Math.max(ACCOUNT_RETRY_AFTER_MIN_MS, meta.retryAfterMs ?? ACCOUNT_RETRY_AFTER_MIN_MS);
+      rec.statusNote = meta.statusNote ?? "额度接口限流中（429），稍后自动恢复";
+      this.saveRegistry(reg); return;
+    }
     const metrics = computePrimaryQuotaMetrics(bars);
     if (metrics.primaryBars.length === 0) return;
-
-    rec.quotaBars = metrics.primaryBars;
-    rec.primaryRemainPct = metrics.primaryRemainPct;
-    if (metrics.primaryResetAt !== undefined) {
-      rec.primaryResetAt = metrics.primaryResetAt;
-    }
-    rec.status = metrics.status;
-    rec.lastProbedAt = this.now();
-    delete rec.statusNote;
+    rec.quotaBars = metrics.primaryBars; rec.primaryRemainPct = metrics.primaryRemainPct;
+    if (metrics.primaryResetAt !== undefined) rec.primaryResetAt = metrics.primaryResetAt;
+    rec.status = metrics.status; rec.lastProbedAt = nowMs;
+    delete rec.statusNote; delete rec.retryAfterUntilMs;
     this.saveRegistry(reg);
   }
 
-  /**
-   * Lists non-secret registered accounts on this host.
-   * Auto-captures any newly observed active login first, and optionally triggers
-   * a foreground-gated, staggered standby quota sweep (ZERO idle wakeups).
-   */
-  async listAccounts(opts?: {
-    provider?: ManagedAccountProvider;
-    forceRefresh?: boolean;
-    sweepStandby?: boolean;
-  }): Promise<RegisteredAccountView[]> {
-    const targets: readonly ManagedAccountProvider[] = opts?.provider
-      ? [opts.provider]
-      : MANAGED_ACCOUNT_PROVIDERS;
-
+  /** Lists non-secret registered accounts on this host (auto-captures live logins & staggered standby sweeps). */
+  async listAccounts(opts?: { provider?: ManagedAccountProvider; forceRefresh?: boolean; sweepStandby?: boolean }): Promise<RegisteredAccountView[]> {
+    const targets: readonly ManagedAccountProvider[] = opts?.provider ? [opts.provider] : MANAGED_ACCOUNT_PROVIDERS;
     for (const p of targets) {
       await this.recoverStrandedIfNeeded(p);
-      // Silently auto-capture currently active login so users never have to manually import before switching.
       await this.withProviderLock(p, async () => {
         const extracted = await this.readLiveCredential(p);
         if (!extracted) return;
         const reg = this.loadRegistry(p);
-        try {
-          this.upsertCapturedLocked(reg, extracted);
-        } catch {
-          // Capacity cap reached: still update active pointer if already registered.
+        try { this.upsertCapturedLocked(reg, extracted); } catch {
           const existing = reg.accounts.find((a) => a.accountKey === extracted.accountKey);
-          if (existing) {
-            reg.activeAccountId = existing.id;
-            this.saveRegistry(reg);
-          }
+          if (existing) { reg.activeAccountId = existing.id; this.saveRegistry(reg); }
         }
       });
     }
-
     if (opts?.sweepStandby !== false) {
-      for (const p of targets) {
-        await this.maybeSweepStandbyQuotas(p, { forceRefresh: opts?.forceRefresh === true });
+      // Single shared foreground budget across ALL providers (<= 2s stagger so first paint never stalls behind slow networks or multi-provider lists).
+      const deadlineMs = this.now() + STANDBY_ACCOUNT_STAGGER_MS;
+      const ordered = targets.length > 1
+        ? (() => {
+            const start = (this.providerSweepCursor ?? 0) % targets.length;
+            this.providerSweepCursor = (start + 1) % targets.length;
+            return [...targets.slice(start), ...targets.slice(0, start)];
+          })()
+        : targets;
+      for (const p of ordered) {
+        if (this.now() >= deadlineMs && ordered.length > 1) break;
+        await this.maybeSweepStandbyQuotas(p, { forceRefresh: opts?.forceRefresh === true, deadlineMs });
       }
     }
 
@@ -1343,13 +1342,11 @@ export class AccountRegistryManager {
       // Step 4: Persist new active slot, bump standby sweep generation, invalidate quota caches.
       const nowMs = this.now();
       target.lastSeenAt = nowMs;
-      if (
-        (target.status === "cooldown" || target.status === "exhausted") &&
-        typeof target.primaryResetAt === "number" &&
-        nowMs >= target.primaryResetAt
-      ) {
+      if (this.evaluateWindowResetState(target, nowMs).status === "ok" && (target.status === "cooldown" || target.status === "exhausted")) {
         target.status = "ok";
         delete target.statusNote;
+        delete target.primaryRemainPct;
+        delete target.primaryResetAt;
       }
       reg.activeAccountId = target.id;
       this.saveRegistry(reg);
@@ -1430,7 +1427,7 @@ export class AccountRegistryManager {
    */
   async maybeSweepStandbyQuotas(
     provider: ManagedAccountProvider,
-    opts?: { forceRefresh?: boolean },
+    opts?: { forceRefresh?: boolean; deadlineMs?: number },
   ): Promise<void> {
     const existing = this.standbyInFlight.get(provider);
     if (existing) {
@@ -1445,14 +1442,19 @@ export class AccountRegistryManager {
     }
 
     const regSnapshot = this.loadRegistry(provider);
-    const standbys = regSnapshot.accounts.filter((a) => a.id !== regSnapshot.activeAccountId);
+    // Stalest/unprobed first (stable sort) so budget-capped sweeps make steady forward progress without starving tail slots.
+    const standbys = regSnapshot.accounts
+      .filter((a) => a.id !== regSnapshot.activeAccountId)
+      .sort((a, b) => (a.lastProbedAt ?? 0) - (b.lastProbedAt ?? 0));
     if (standbys.length === 0) return;
 
     const generation = this.standbyGeneration.get(provider) ?? 0;
     const controller = new AbortController();
+    const deadlineMs = opts?.deadlineMs;
     let finished = false;
     const run = (async () => {
       let probedCount = 0;
+      let truncatedByBudget = false;
       try {
         for (const candidate of standbys) {
           if (controller.signal.aborted) return;
@@ -1460,32 +1462,19 @@ export class AccountRegistryManager {
 
           const curNow = this.now();
           const skipDecision = shouldSkipStandbyQuotaProbe(
-            {
-              primaryRemainPct: candidate.primaryRemainPct,
-              primaryResetAt: candidate.primaryResetAt,
-              status: candidate.status,
-            },
+            { primaryRemainPct: candidate.primaryRemainPct, primaryResetAt: candidate.primaryResetAt, status: candidate.status },
             curNow,
-            {
-              retryAfterUntilMs: candidate.retryAfterUntilMs,
-              credHash: candidate.credHash,
-              rejectedCredHash: candidate.rejectedCredHash,
-            },
+            { retryAfterUntilMs: candidate.retryAfterUntilMs, credHash: candidate.credHash, rejectedCredHash: candidate.rejectedCredHash },
           );
           if (skipDecision.skip) continue;
-
-          // Google / Antigravity standby tokens cannot query live CLI quota without swapping live files:
-          // preserve captured reset countdown cleanly without destructive swaps.
-          if (provider === "google" && !this.hasCustomProbeFn()) {
-            continue;
-          }
+          if (provider === "google" && !this.hasCustomProbeFn()) continue;
 
           if (probedCount > 0) {
-            try {
-              await this.sleepFn(STANDBY_ACCOUNT_STAGGER_MS, controller.signal);
-            } catch {
-              return;
-            }
+            if (typeof deadlineMs === "number" && this.now() + STANDBY_ACCOUNT_STAGGER_MS > deadlineMs) { truncatedByBudget = true; break; }
+            try { await this.sleepFn(STANDBY_ACCOUNT_STAGGER_MS, controller.signal); } catch { return; }
+          } else if (typeof deadlineMs === "number" && this.now() > deadlineMs) {
+            truncatedByBudget = true;
+            break;
           }
           if (controller.signal.aborted) return;
           if ((this.standbyGeneration.get(provider) ?? 0) !== generation) return;
@@ -1545,20 +1534,24 @@ export class AccountRegistryManager {
               const metrics = computePrimaryQuotaMetrics(res.bars);
               rec.quotaBars = metrics.primaryBars;
               rec.primaryRemainPct = metrics.primaryRemainPct;
-              if (metrics.primaryResetAt !== undefined) {
-                rec.primaryResetAt = metrics.primaryResetAt;
-              } else {
-                delete rec.primaryResetAt;
-              }
+              if (metrics.primaryResetAt !== undefined) rec.primaryResetAt = metrics.primaryResetAt;
+              else delete rec.primaryResetAt;
               rec.status = metrics.status;
               delete rec.statusNote;
               delete rec.retryAfterUntilMs;
-              this.saveRegistry(liveReg);
             }
+            this.saveRegistry(liveReg);
           });
         }
-        if (probedCount > 0) {
+        if (probedCount > 0 && !truncatedByBudget) {
           this.lastSweepAtMs.set(provider, this.now());
+        } else if (truncatedByBudget && this.sleepFn === defaultAbortableSleep && !controller.signal.aborted && (this.standbyGeneration.get(provider) ?? 0) === generation && this.standbyBgTimers && !this.standbyBgTimers.has(provider)) {
+          const t = setTimeout(() => {
+            this.standbyBgTimers.delete(provider);
+            if ((this.standbyGeneration.get(provider) ?? 0) === generation) void this.maybeSweepStandbyQuotas(provider, { forceRefresh: false });
+          }, STANDBY_ACCOUNT_STAGGER_MS);
+          t.unref?.();
+          this.standbyBgTimers.set(provider, t);
         }
       } finally {
         finished = true;

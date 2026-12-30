@@ -4,7 +4,9 @@
  */
 import { SOCIAL_PHONE_ACTIVITY_WINDOW } from "@herdr-pocket/protocol";
 import { createStore } from "./store";
+import { uniquePhoneThread } from "./phoneReplyAccess";
 import {
+  ASSISTANT_PHONE_TRACE_LIMIT_PER_ASSISTANT,
   shouldAutoExpandPhoneForActivity,
   type AssistantPhoneAccount,
   type AssistantPhoneChannel,
@@ -40,6 +42,7 @@ const INITIAL_STATE: AssistantPhoneState = {
   settledApprovalIds: {},
   liveActivity: null,
   seenOpSeqByOpId: {},
+  recentTracesByAssistant: {},
   dismissedTurnIds: {},
   hoverPaused: false,
   lastCloseWasManual: false,
@@ -106,9 +109,50 @@ export function isPhoneReceipt(event: AssistantPhoneLiveActivity | null): boolea
   );
 }
 
-export function completeAssistantPhoneReceiptHold(): void {
+function recordAssistantPhoneTerminalTrace(
+  prev: Readonly<Record<string, AssistantPhoneLiveActivity[]>> | undefined,
+  event: AssistantPhoneLiveActivity,
+): Record<string, AssistantPhoneLiveActivity[]> {
+  const map: Record<string, AssistantPhoneLiveActivity[]> = { ...(prev ?? {}) };
+  const list = map[event.assistantId] ?? [];
+  const filtered = list.filter((item) => item.opId !== event.opId);
+  const next = [{ ...event }, ...filtered]
+    .sort((a, b) => (b.updatedAt - a.updatedAt) || (b.seq - a.seq))
+    .slice(0, ASSISTANT_PHONE_TRACE_LIMIT_PER_ASSISTANT);
+  map[event.assistantId] = next;
+  return map;
+}
+
+/**
+ * Returns the complete isolated activity trace list for `assistantId`: active in-flight ops
+ * followed by retained terminal traces (`sent` / `failed` / `unverified` / `awaiting_approval` / `settled`),
+ * deduplicated by `opId` so switching assistants or letting the 3s receipt banner expire never loses traces.
+ */
+export function getAssistantPhoneTraces(
+  state: Pick<AssistantPhoneState, "runningOps" | "recentTracesByAssistant">,
+  assistantId: string,
+): AssistantPhoneLiveActivity[] {
+  const out: AssistantPhoneLiveActivity[] = [];
+  const seen = new Set<string>();
+  const running = Object.values(state.runningOps ?? {})
+    .filter((op) => op.assistantId === assistantId)
+    .sort((a, b) => (b.updatedAt - a.updatedAt) || (b.seq - a.seq));
+  for (const op of running) {
+    if (seen.has(op.opId)) continue;
+    seen.add(op.opId);
+    out.push(op);
+  }
+  for (const trace of state.recentTracesByAssistant?.[assistantId] ?? []) {
+    if (seen.has(trace.opId)) continue;
+    seen.add(trace.opId);
+    out.push(trace);
+  }
+  return out;
+}
+
+export function completeAssistantPhoneReceiptHold(opts?: { phoneInputActive?: boolean }): void {
   assistantPhoneStore.set((s) => {
-    if (s.hoverPaused) return s;
+    if (s.hoverPaused || opts?.phoneInputActive) return s;
     if (s.presenceMode !== "receipt_hold") return isPhoneReceipt(s.liveActivity) ? { ...s, liveActivity: null } : s;
     return {
       ...s,
@@ -141,11 +185,14 @@ export function applySocialPhoneLiveEvent(
     if (isTerminal) delete runningOps[event.opId];
     else runningOps[event.opId] = event;
     for (const id of Object.keys(runningOps)) if (!Object.hasOwn(seenOpSeqByOpId, id)) delete runningOps[id];
+    const recentTracesByAssistant = isTerminal
+      ? recordAssistantPhoneTerminalTrace(s.recentTracesByAssistant, event)
+      : s.recentTracesByAssistant ?? {};
     const others = Object.values(runningOps).filter(
       (op) => op.assistantId === s.activeAssistantId && op.opId !== event.opId,
     );
     const stillRunning = others.at(-1);
-    const base = { ...s, runningOps, seenOpSeqByOpId, nudgeTick: s.nudgeTick + 1 };
+    const base = { ...s, runningOps, recentTracesByAssistant, seenOpSeqByOpId, nudgeTick: s.nudgeTick + 1 };
     if (event.assistantId !== s.activeAssistantId) return base;
     if (isTerminal && stillRunning)
       return { ...base, liveActivity: { ...stillRunning, extraActiveCount: others.length - 1 } };
@@ -217,14 +264,27 @@ export function setAssistantPhoneLightboxImage(img: { src: string; alt: string }
   assistantPhoneStore.set((s) => ({ ...s, lightboxImage: img }));
 }
 
+export function currentPhoneThread(state: AssistantPhoneState, id: string | null) {
+  if (!id) return;
+  return uniquePhoneThread(state.threads.filter(t => t.assistantId === state.activeAssistantId), id);
+}
+
+export function samePhoneThread(a: AssistantPhoneThread, b: AssistantPhoneThread): boolean {
+  return a.id === b.id && a.assistantId === b.assistantId && a.channel === b.channel &&
+    a.chatType === b.chatType && a.roomId === b.roomId && a.externalThreadId === b.externalThreadId &&
+    a.bindingId === b.bindingId && a.connectorId === b.connectorId &&
+    a.bindingVersion === b.bindingVersion && a.assistantGeneration === b.assistantGeneration;
+}
+
 export function openAssistantPhoneThread(threadId: string | null): void {
+  const current = currentPhoneThread(assistantPhoneStore.get(), threadId);
   assistantPhoneStore.set((s) => ({
     ...s,
     activeThreadId: threadId,
     accountRosterOpen: false,
     promotePreview: null,
     editingApprovalId: null,
-    threads: threadId ? s.threads.map((t) => (t.id === threadId ? { ...t, unreadCount: 0 } : t)) : s.threads,
+    threads: current ? s.threads.map((t) => (t === current ? { ...t, unreadCount: 0 } : t)) : s.threads,
   }));
 }
 
@@ -243,10 +303,12 @@ export function saveAssistantPhoneScroll(isolationKey: string, scrollTop: number
 }
 
 export function toggleAssistantPhoneTakeover(threadId: string, nextTakenOverOverride?: boolean): void {
+  const current = currentPhoneThread(assistantPhoneStore.get(), threadId);
+  if (!current) return;
   assistantPhoneStore.set((s) => ({
     ...s,
     threads: s.threads.map((t) => {
-      if (t.id !== threadId) return t;
+      if (t !== current) return t;
       const nextTakenOver = nextTakenOverOverride ?? !t.takenOver;
       return {
         ...t,
@@ -267,7 +329,8 @@ export function sendOwnerTakeoverMessage(
   opts?: { isolationKey?: string; deliveryState?: "sending" | "sent" | "failed" | "unverified" },
 ): boolean {
   const clean = text.trim();
-  if (!clean) return false;
+  const current = currentPhoneThread(assistantPhoneStore.get(), threadId);
+  if (!clean || !current) return false;
   const now = new Date();
   const timeLabel = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
   const draftKey = opts?.isolationKey ?? threadId;
@@ -275,7 +338,7 @@ export function sendOwnerTakeoverMessage(
     ...s,
     draftsByKey: { ...s.draftsByKey, [draftKey]: "" },
     threads: s.threads.map((t) => {
-      if (t.id !== threadId) return t;
+      if (t !== current) return t;
       const msg: AssistantPhoneMessage = {
         id: `owner_${Date.now()}_${t.messages.length + 1}`,
         senderKind: "owner_takeover",
@@ -313,19 +376,25 @@ export function resolveAssistantPhoneApproval(
   deliveryState: "sent" | "failed" | "unverified" = "sent",
 ): boolean {
   const cur = assistantPhoneStore.get();
-  if (cur.settledApprovalIds[approvalId]) return false;
+  const current = currentPhoneThread(cur, threadId);
+  if (!current?.pendingApproval || current.pendingApproval.approvalId !== approvalId || current.pendingApproval.resolved) return false;
+  const receipt = JSON.stringify([
+    current.assistantId, current.assistantGeneration, current.channel, current.bindingId,
+    current.bindingVersion, current.connectorId, threadId, approvalId,
+  ]);
+  if (cur.settledApprovalIds[receipt]) return false;
   const now = new Date();
   const timeLabel = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
 
   assistantPhoneStore.set((s) => {
-    if (s.settledApprovalIds[approvalId]) return s;
+    if (s.settledApprovalIds[receipt]) return s;
     return {
       ...s,
       editingApprovalId: null,
       approvalEditText: "",
-      settledApprovalIds: { ...s.settledApprovalIds, [approvalId]: action },
+      settledApprovalIds: { ...s.settledApprovalIds, [receipt]: action },
       threads: s.threads.map((t) => {
-        if (t.id !== threadId || !t.pendingApproval || t.pendingApproval.approvalId !== approvalId) return t;
+        if (t !== current || !t.pendingApproval || t.pendingApproval.approvalId !== approvalId) return t;
         const sentText = (finalText ?? t.pendingApproval.draftText).trim();
         const tag =
           deliveryState === "unverified"
@@ -425,16 +494,28 @@ export function hydrateSocialPhoneSnapshot(snapshot: {
   accounts: AssistantPhoneAccount[];
   threads: AssistantPhoneThread[];
   onlineChannelCount: number;
+  recentActivity?: AssistantPhoneLiveActivity[];
 }): void {
   assistantPhoneStore.set((s) => {
     if (s.previewActive) return s;
     const activeExists = snapshot.assistants.some((a) => a.id === s.activeAssistantId);
+    const previous = currentPhoneThread(s, s.activeThreadId);
+    const next = currentPhoneThread({ ...s, threads: snapshot.threads }, s.activeThreadId);
+    const retained = activeExists && next && (!previous || samePhoneThread(next, previous));
+    let recentTracesByAssistant = s.recentTracesByAssistant ?? {};
+    for (const act of snapshot.recentActivity ?? []) {
+      if (act?.opId && act.assistantId && isPhoneReceipt(act)) {
+        recentTracesByAssistant = recordAssistantPhoneTerminalTrace(recentTracesByAssistant, act);
+      }
+    }
     return {
       ...s,
+      activeThreadId: retained ? s.activeThreadId : null,
       serverBacked: true,
       assistants: snapshot.assistants,
       accounts: snapshot.accounts,
       threads: snapshot.threads,
+      recentTracesByAssistant,
       previewOnlineCount: snapshot.onlineChannelCount,
       activeAssistantId: activeExists ? s.activeAssistantId : snapshot.assistants[0]?.id ?? "main",
     };
@@ -443,8 +524,11 @@ export function hydrateSocialPhoneSnapshot(snapshot: {
 
 export function upsertSocialPhoneThread(thread: AssistantPhoneThread): void {
   assistantPhoneStore.set((s) => {
-    const idx = s.threads.findIndex((t) => t.id === thread.id);
-    const nextThreads = idx >= 0 ? s.threads.map((t, i) => (i === idx ? thread : t)) : [thread, ...s.threads];
-    return { ...s, serverBacked: true, threads: nextThreads };
+    if (s.previewActive || !s.serverBacked) return s;
+    // A response may arrive after a rebind, another read or an identity removal.
+    // Only full snapshots can introduce a room; a receipt cannot revive it.
+    const previous = s.threads.find(t => samePhoneThread(t, thread));
+    if (!previous || (previous.lastMessageAt ?? 0) > (thread.lastMessageAt ?? 0)) return s;
+    return { ...s, threads: s.threads.map(t => t === previous ? thread : t) };
   });
 }

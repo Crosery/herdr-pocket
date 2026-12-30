@@ -15,7 +15,10 @@ import type {
 import { CONFIG_DIR } from "../config.ts";
 import { findPrograms } from "../create.ts";
 import { HUMAN_INPUT_CDP_TIMEOUT_MS, HumanInputLane, HumanInputTimeoutError, resolveHumanInputViewport, withBoundedViewportFlush, type HumanInputBudget, type HumanInputLaneStats } from "./humanInputLane.ts";
+import { findChromiumBinary, resolvePlaywrightBrowserRoots, type FindChromiumOptions } from "./chromiumDiscovery.ts";
 import { downscaleJpegToFit } from "./thumbResize.ts";
+
+export { findChromiumBinary, resolvePlaywrightBrowserRoots, type FindChromiumOptions };
 
 export interface RunningCefEndpoint {
   wsEndpoint: string;
@@ -621,13 +624,16 @@ export function buildChromiumLaunchArgs(opts: {
   backingScale?: 1 | 2;
   muteAudio?: boolean;
   forceMuteHeaded?: boolean;
+  platform?: NodeJS.Platform;
 }): string[] {
   const headed = Boolean(opts.headed);
+  const platform = opts.platform ?? process.platform;
   const rawUa = typeof opts.userAgent === "string" ? opts.userAgent.trim() : "";
   const cleanUa = rawUa ? buildCleanChromiumUserAgent(rawUa) : "";
   const shouldMute = (opts.forceMuteHeaded === true || !headed) && opts.muteAudio !== false;
   return [
     ...(!headed && !opts.isHeadlessShell ? ["--headless=new", "--no-startup-window"] : []),
+    ...(!headed && platform === "darwin" ? ["--use-mock-keychain"] : []),
     ...(!headed && opts.backingScale === 2 ? ["--force-device-scale-factor=2"] : []),
     "--remote-debugging-port=0",
     `--user-data-dir=${opts.runtimeDir}`,
@@ -1101,13 +1107,6 @@ export function clearBinaryDiscoveryCache(): void {
   binaryDiscoveryCache = null;
 }
 
-export interface FindChromiumOptions {
-  /** Prefer headless-shell binary first (zero Dock icon / zero focus steal on macOS/Windows/Linux). */
-  preferHeadlessShell?: boolean;
-  /** Require a full GUI browser binary (skip headless-shell, e.g. for headed pop-out windows). */
-  headedOnly?: boolean;
-}
-
 export interface CdpKeyDef {
   key: string;
   code: string;
@@ -1388,27 +1387,6 @@ export function buildCdpKeyDownPayload(input: {
   };
 }
 
-function findPlaywrightBinary(roots: string[], prefix: string, relCandidates: string[]): string | null {
-  for (const root of roots) {
-    if (!existsSync(root)) continue;
-    let dirs: string[];
-    try {
-      dirs = readdirSync(root)
-        .filter((name) => name.startsWith(prefix))
-        .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-    } catch {
-      continue;
-    }
-    for (const dir of dirs) {
-      for (const rel of relCandidates) {
-        const candidate = join(root, dir, rel);
-        if (existsSync(candidate)) return candidate;
-      }
-    }
-  }
-  return null;
-}
-
 function findBinaryInEnvPath(names: string[], env: NodeJS.ProcessEnv, delimiter: string): string | null {
   const rawPath = env.PATH || env.Path || "";
   if (!rawPath) return null;
@@ -1510,131 +1488,6 @@ export async function findFullCodecChromiumBinary(
     "/opt/brave.com/brave/brave-browser",
   ]) {
     if (existsSync(p) && !/headless[_-]?shell/i.test(p)) return p;
-  }
-  return null;
-}
-
-export async function findChromiumBinary(
-  platform = process.platform,
-  env = process.env,
-  opts: FindChromiumOptions = {},
-): Promise<string | null> {
-  if (env.HERDR_POCKET_CHROME_BIN && existsSync(env.HERDR_POCKET_CHROME_BIN)) {
-    return env.HERDR_POCKET_CHROME_BIN;
-  }
-  const home = env.HOME || homedir();
-  const findPwHeadlessShell = (): string | null => {
-    if (opts.headedOnly) return null;
-    if (platform === "darwin") {
-      return findPlaywrightBinary([join(home, "Library/Caches/ms-playwright")], "chromium_headless_shell-", [
-        "chrome-headless-shell-mac-arm64/chrome-headless-shell",
-        "chrome-headless-shell-mac-x64/chrome-headless-shell",
-        "chrome-mac/headless_shell",
-      ]);
-    }
-    if (platform === "win32") {
-      const local = env.LOCALAPPDATA || join(home, "AppData\\Local");
-      return findPlaywrightBinary([join(local, "ms-playwright")], "chromium_headless_shell-", [
-        "chrome-headless-shell-win64/chrome-headless-shell.exe",
-      ]);
-    }
-    const cacheRoot = env.XDG_CACHE_HOME ? join(env.XDG_CACHE_HOME, "ms-playwright") : join(home, ".cache/ms-playwright");
-    return findPlaywrightBinary([cacheRoot], "chromium_headless_shell-", [
-      "chrome-linux/chrome-headless-shell",
-      "chrome-headless-shell-linux-x64/chrome-headless-shell",
-      "chrome-headless-shell-linux-arm64/chrome-headless-shell",
-    ]);
-  };
-
-  if (opts.preferHeadlessShell && !opts.headedOnly) {
-    const shellBin = findPwHeadlessShell();
-    if (shellBin) return shellBin;
-  }
-
-  if (platform === "darwin") {
-    const candidates = [
-      "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-      "/Applications/Chromium.app/Contents/MacOS/Chromium",
-      "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-      "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-      "/Applications/Arc.app/Contents/MacOS/Arc",
-      "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
-      join(home, "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
-      join(home, "Applications/Chromium.app/Contents/MacOS/Chromium"),
-      join(home, "Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
-      join(home, "Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
-      join(home, "Applications/Arc.app/Contents/MacOS/Arc"),
-    ];
-    for (const c of candidates) if (existsSync(c)) return c;
-
-    const pwShell = findPwHeadlessShell();
-    if (pwShell) return pwShell;
-    const pwFull = findPlaywrightBinary([join(home, "Library/Caches/ms-playwright")], "chromium-", [
-      "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
-      "chrome-mac/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
-      "chrome-mac/Chromium.app/Contents/MacOS/Chromium",
-    ]);
-    if (pwFull) return pwFull;
-
-    const extraApps = [
-      "/Applications/Tabbit Browser.app/Contents/MacOS/Tabbit Browser",
-      "/Applications/Tabbit.app/Contents/MacOS/Tabbit",
-      "/Applications/ego lite.app/Contents/MacOS/ego lite",
-      join(home, "Applications/Tabbit Browser.app/Contents/MacOS/Tabbit Browser"),
-      join(home, "Applications/Tabbit.app/Contents/MacOS/Tabbit"),
-      join(home, "Applications/ego lite.app/Contents/MacOS/ego lite"),
-    ];
-    for (const c of extraApps) if (existsSync(c)) return c;
-  } else if (platform === "win32") {
-    const pf = env.ProgramFiles || "C:\\Program Files";
-    const pf86 = env["ProgramFiles(x86)"] || "C:\\Program Files (x86)";
-    const local = env.LOCALAPPDATA || join(home, "AppData\\Local");
-    const candidates = [
-      join(pf, "Google\\Chrome\\Application\\chrome.exe"),
-      join(pf86, "Google\\Chrome\\Application\\chrome.exe"),
-      join(local, "Google\\Chrome\\Application\\chrome.exe"),
-      join(pf86, "Microsoft\\Edge\\Application\\msedge.exe"),
-      join(pf, "Microsoft\\Edge\\Application\\msedge.exe"),
-      join(pf, "BraveSoftware\\Brave-Browser\\Application\\brave.exe"),
-      join(local, "Chromium\\Application\\chrome.exe"),
-    ];
-    for (const c of candidates) if (existsSync(c)) return c;
-
-    const pwWin = findPlaywrightBinary([join(local, "ms-playwright")], "chromium-", [
-      "chrome-win/chrome.exe",
-      "chrome-win64/chrome.exe",
-    ]);
-    if (pwWin) return pwWin;
-    const pwWinShell = findPwHeadlessShell();
-    if (pwWinShell) return pwWinShell;
-  }
-
-  const binNames = [
-    "google-chrome",
-    "google-chrome-stable",
-    "chromium",
-    "chromium-browser",
-    "microsoft-edge",
-    "microsoft-edge-stable",
-    "brave-browser",
-  ];
-  const bins = await findPrograms(binNames);
-  for (const name of binNames) {
-    const p = bins.get(name);
-    if (p) return p;
-  }
-  for (const p of ["/usr/bin/google-chrome", "/usr/bin/chromium", "/usr/bin/chromium-browser", "/snap/bin/chromium"]) {
-    if (existsSync(p)) return p;
-  }
-  if (platform === "linux") {
-    const pwShell = findPwHeadlessShell();
-    if (pwShell) return pwShell;
-    const cacheRoot = env.XDG_CACHE_HOME ? join(env.XDG_CACHE_HOME, "ms-playwright") : join(home, ".cache/ms-playwright");
-    const pwFull = findPlaywrightBinary([cacheRoot], "chromium-", [
-      "chrome-linux/chrome",
-      "chrome-linux64/chrome",
-    ]);
-    if (pwFull) return pwFull;
   }
   return null;
 }

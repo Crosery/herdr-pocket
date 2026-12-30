@@ -43,6 +43,11 @@ import { ASSISTANT_SDK_PLUGINS } from "../../../../plugins/sdkRegistry.ts";
 import type { Store } from "../store.ts";
 import type { ToolDef } from "./llm.ts";
 import { assertPublicHttpUrl, isBlockedIp, type LookupFn } from "./plugins.ts";
+import {
+  attachPluginExecMeta, composeFetchSignal, extractLateJobIdFromResponse, ObservedPluginJobTracker, raceFetchWithAbort,
+  readUploadedAttachmentAsMediaAsset, type ObservedPluginJob, type PluginToolExecOptions, type UploadedAttachmentReader,
+} from "./pluginExecControl.ts";
+export type { ObservedPluginJob, PluginToolExecOptions, UploadedAttachmentReader };
 
 const MEDIA_STORE_SETTING_KEY = "assistant.pluginMediaIndex.v1";
 const MEDIA_ID_RANDOM_BYTES = 12;
@@ -464,6 +469,8 @@ export interface AssistantPluginRuntimeOptions {
   allowTestLoopbackOrigins?: ReadonlySet<string>;
   /** Optional sanitized outcome observer for usage-driven model capability learning. */
   onToolOutcome?: (event: PluginToolOutcomeEvent) => void;
+  /** Optional read-only resolver for user-uploaded chat attachments (`att_*`). */
+  readUploadedAttachment?: UploadedAttachmentReader;
 }
 
 /** Redacts every secret value (raw and URL-encoded) from any string output or error message. */
@@ -622,6 +629,9 @@ export class AssistantPluginRuntime {
   private readonly maxFetchResponseBytes: number;
   private readonly allowTestLoopbackOrigins: ReadonlySet<string>;
   private readonly onToolOutcome?: (event: PluginToolOutcomeEvent) => void;
+  private readonly readUploadedAttachment?: UploadedAttachmentReader;
+  private readonly runtimeToken = {};
+  readonly observedJobs = new ObservedPluginJobTracker();
 
   constructor(opts: AssistantPluginRuntimeOptions = {}) {
     if (opts.mediaStore) { this.mediaStore = opts.mediaStore; this.ownedMediaStore = false; }
@@ -634,6 +644,7 @@ export class AssistantPluginRuntime {
         ? Math.floor(opts.maxFetchResponseBytes) : DEFAULT_PLUGIN_FETCH_MAX_RESPONSE_BYTES;
     this.allowTestLoopbackOrigins = opts.allowTestLoopbackOrigins ?? new Set();
     this.onToolOutcome = opts.onToolOutcome;
+    this.readUploadedAttachment = opts.readUploadedAttachment;
     for (const def of opts.plugins ?? ASSISTANT_SDK_PLUGINS) this.registerPlugin(def);
   }
 
@@ -738,92 +749,67 @@ export class AssistantPluginRuntime {
   private async fetchSafeInternal(
     rawUrl: string,
     init: AssistantPluginFetchInit = {}, guard?: ReturnType<typeof inheritedGuard>,
-    lease?: ImageLease,
+    lease?: ImageLease, execOpts?: PluginToolExecOptions, pluginId?: string,
   ): Promise<AssistantPluginFetchResponse> {
     const fetchFn = this.fetchImpl ?? fetch;
-    const timeoutMs =
-      typeof init.timeoutMs === "number" && Number.isFinite(init.timeoutMs)
-        ? Math.max(1_000, Math.min(MAX_PLUGIN_FETCH_TIMEOUT_MS, Math.round(init.timeoutMs)))
-        : DEFAULT_PLUGIN_FETCH_TIMEOUT_MS;
-
+    const execSignal = execOpts?.signal;
+    if (execSignal?.aborted) throw new Error("cancelled");
+    const timeoutMs = typeof init.timeoutMs === "number" && Number.isFinite(init.timeoutMs)
+      ? Math.max(1_000, Math.min(MAX_PLUGIN_FETCH_TIMEOUT_MS, Math.round(init.timeoutMs))) : DEFAULT_PLUGIN_FETCH_TIMEOUT_MS;
     let current = await this.validateTargetUrl(rawUrl);
     let currentMethod: NonNullable<AssistantPluginFetchInit["method"]> = init.method ?? "GET";
     let currentHeaders: Record<string, string> | undefined = init.headers ? { ...init.headers } : undefined;
     let currentBody: string | Uint8Array | undefined = init.body;
 
     for (let hop = 0; hop <= MAX_PLUGIN_FETCH_REDIRECTS; hop += 1) {
+      if (execSignal?.aborted) throw new Error("cancelled");
       guard?.request(current, hasSensitiveAuthHeader(currentHeaders));
       if (lease && currentMethod !== "POST") throw new Error("本次只允许提交一张图片");
       lease?.authorizePost();
-      const res = await fetchFn(current.toString(), {
-        method: currentMethod,
-        headers: currentHeaders,
-        body:
-          currentBody !== undefined
-            ? typeof currentBody === "string"
-              ? currentBody
-              : Buffer.from(currentBody)
-            : undefined,
-        redirect: "manual",
-        signal: lease ? AbortSignal.any([lease.signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
-      });
+      const onLateResponse = execSignal && currentMethod === "POST" && pluginId
+        ? async (lateRes: Response) => {
+            const found = await extractLateJobIdFromResponse(lateRes);
+            if (found) this.observedJobs.record({ pluginId, toolName: `${pluginId}:submit`, jobId: found.jobId, status: found.status, turnId: execOpts?.turnId, signal: execSignal, aborted: true });
+          }
+        : undefined;
+      const res = await raceFetchWithAbort(fetchFn(current.toString(), {
+        method: currentMethod, headers: currentHeaders,
+        body: currentBody !== undefined ? (typeof currentBody === "string" ? currentBody : Buffer.from(currentBody)) : undefined,
+        redirect: "manual", signal: composeFetchSignal(timeoutMs, lease?.signal, execSignal),
+      }), execSignal, onLateResponse);
       if (res.status >= 300 && res.status < 400) {
-        try {
-          await res.body?.cancel();
-        } catch {
-          // ignore
-        }
+        try { await res.body?.cancel(); } catch { /* ignore */ }
         if (guard && hasSensitiveAuthHeader(currentHeaders)) throw new Error("使用助理密钥的请求禁止重定向");
         const loc = res.headers.get("location");
-        if (!loc || hop === MAX_PLUGIN_FETCH_REDIRECTS) {
-          throw new Error(`请求重定向次数过多或缺少目标地址（HTTP ${res.status}）`);
-        }
-        const nextUrlStr = new URL(loc, current).toString();
-        const nextParsed = await this.validateTargetUrl(nextUrlStr);
-        const isCrossOrigin = nextParsed.origin !== current.origin;
-
-        if (isCrossOrigin && hasSensitiveAuthHeader(currentHeaders)) {
-          // Fail-closed for authenticated mutating/307/308 cross-origin redirects; strip auth for GET/HEAD.
-          if (currentMethod !== "GET" && currentMethod !== "HEAD") {
-            throw new Error("出于安全限制，禁止将带鉴权凭据的请求跨源重定向至其他域名");
-          }
-          if (res.status === 307 || res.status === 308) {
+        if (!loc || hop === MAX_PLUGIN_FETCH_REDIRECTS) throw new Error(`请求重定向次数过多或缺少目标地址（HTTP ${res.status}）`);
+        const nextParsed = await this.validateTargetUrl(new URL(loc, current).toString());
+        if (nextParsed.origin !== current.origin && hasSensitiveAuthHeader(currentHeaders)) {
+          if ((currentMethod !== "GET" && currentMethod !== "HEAD") || res.status === 307 || res.status === 308) {
             throw new Error("出于安全限制，禁止将带鉴权凭据的请求跨源重定向至其他域名");
           }
           currentHeaders = stripSensitiveAuthHeaders(currentHeaders);
         }
-
         if (init.redirect === "error") throw new Error("本次请求不允许重定向，未重新发送");
-        // Standard RFC 9110 redirect method/body transitions for 303 and POST 301/302
         if (res.status === 303 || ((res.status === 301 || res.status === 302) && currentMethod === "POST")) {
-          currentMethod = "GET";
-          currentBody = undefined;
-          currentHeaders = stripBodyHeaders(currentHeaders);
+          currentMethod = "GET"; currentBody = undefined; currentHeaders = stripBodyHeaders(currentHeaders);
         }
-
         current = nextParsed;
         continue;
       }
-
       const headers: Record<string, string> = {};
-      res.headers.forEach((v, k) => {
-        headers[k.toLowerCase()] = v;
-      });
-      const contentType = headers["content-type"] ?? "";
+      res.headers.forEach((v, k) => { headers[k.toLowerCase()] = v; });
       let cachedBuf: Uint8Array | null = null;
       const readBytes = async (): Promise<Uint8Array> => {
+        if (execSignal?.aborted) throw new Error("cancelled");
         if (!cachedBuf) {
           cachedBuf = await readResponseBytesBounded(res, this.maxFetchResponseBytes);
+          if (execSignal?.aborted) throw new Error("cancelled");
           guard?.response(cachedBuf);
         }
         return cachedBuf;
       };
       return {
-        ok: res.ok,
-        status: res.status,
-        finalUrl: current.toString(),
-        contentType,
-        headers,
+        ok: res.ok, status: res.status, finalUrl: current.toString(), contentType: headers["content-type"] ?? "", headers,
         bytes: readBytes,
         text: async () => Buffer.from(await readBytes()).toString("utf8"),
         json: async <T = unknown>() => JSON.parse(Buffer.from(await readBytes()).toString("utf8")) as T,
@@ -838,34 +824,32 @@ export class AssistantPluginRuntime {
     callDepth: number,
     draftOverride?: PluginRuntimeConfigSlice,
     lease?: ImageLease,
+    execOpts?: PluginToolExecOptions,
   ): AssistantPluginContext {
     const def = this.definitions.get(pluginId);
     const config = resolveContextConfig(def, this.getPluginConfigFn(pluginId), draftOverride);
     const { values, secrets } = config;
     const guard = inheritedGuard(pluginId, config, () => this.getPluginConfigFn(pluginId));
 
-    return {
-      pluginId,
-      callDepth,
+    const imgCfg = pluginId === "video-gen" && enabledPlugins["image-gen"] !== true && execOpts?.strictMediaDelivery ? this.getPluginConfigFn("image-gen") : null;
+    const imageAutoBlockedByPolicy = Boolean(imgCfg && imgCfg.secrets.apiKey?.trim() && String(imgCfg.values.baseUrl ?? "").trim());
+    return attachPluginExecMeta({
+      pluginId, callDepth,
       getConfig: key => values[key] ?? def?.manifest.configFields?.find(f => f.key === key)?.defaultValue,
-      getSecret: (key) => {
-        const val = secrets[key];
-        return typeof val === "string" && val.trim() ? val.trim() : undefined;
-      },
+      getSecret: (key) => { const val = secrets[key]; return typeof val === "string" && val.trim() ? val.trim() : undefined; },
       isPluginEnabled: (targetId) => enabledPlugins[targetId] === true,
       isDependencyConfigured: id => dependencyConfigured(def, id, enabledPlugins, this.getPluginConfigFn),
       invokePluginTool: async (targetToolName, targetInput) => {
         if (lease) throw new Error("本次图片操作不能嵌套调用");
         const nextDepth = callDepth + 1;
         if (nextDepth >= MAX_PLUGIN_CALL_DEPTH) {
-          throw new Error(
-            `插件工具嵌套调用超过最大深度限制（MAX_PLUGIN_CALL_DEPTH=${MAX_PLUGIN_CALL_DEPTH}），已熔断防止循环递归`,
-          );
+          throw new Error(`插件工具嵌套调用超过最大深度限制（MAX_PLUGIN_CALL_DEPTH=${MAX_PLUGIN_CALL_DEPTH}），已熔断防止循环递归`);
         }
-        return this.executeToolAtDepth(targetToolName, targetInput, enabledPlugins, nextDepth);
+        return this.executeToolAtDepth(targetToolName, targetInput, enabledPlugins, nextDepth, undefined, execOpts);
       },
       ...(lease?.readSelectedImage ? { readSelectedImage: lease.readSelectedImage } : {}),
       saveMediaAsset: async (input) => {
+        if (execOpts?.signal?.aborted) throw new Error("cancelled");
         lease?.check();
         if (guard) {
           const { bytes, ...meta } = input;
@@ -875,9 +859,17 @@ export class AssistantPluginRuntime {
         return this.mediaStore.save(input, pluginId);
       },
       listMediaAssets: async (query) => this.mediaStore.list(query),
-      getMediaAsset: async (assetId) => this.mediaStore.readForDownload(assetId),
-      fetchSafe: (url, init) => this.fetchSafeInternal(url, init, guard, lease),
-    };
+      getMediaAsset: async (assetId) =>
+        this.mediaStore.readForDownload(assetId) ??
+        readUploadedAttachmentAsMediaAsset(assetId, execOpts?.readUploadedAttachment ?? this.readUploadedAttachment),
+      fetchSafe: (url, init) => this.fetchSafeInternal(url, init, guard, lease, execOpts, pluginId),
+    }, {
+      runtimeToken: this.runtimeToken, turnId: execOpts?.turnId, signal: execOpts?.signal,
+      strictMediaDelivery: execOpts?.strictMediaDelivery, imageAutoBlockedByPolicy,
+      userQuery: execOpts?.userQuery, currentTurnImageAttachmentIds: execOpts?.currentTurnImageAttachmentIds,
+      onJobObserved: (job) => { this.observedJobs.record({ ...job, signal: execOpts?.signal }); },
+      onTurnRefusal: (refusal) => { this.observedJobs.recordRefusal({ ...refusal, signal: execOpts?.signal }); },
+    });
   }
 
   toolDefs(enabledPlugins: Partial<Record<string, boolean>>): ToolDef[] {
@@ -952,9 +944,10 @@ export class AssistantPluginRuntime {
     input: Record<string, unknown>,
     enabledPlugins: Partial<Record<string, boolean>>,
     lease?: ImageLease,
+    execOpts?: PluginToolExecOptions,
   ): Promise<AssistantPluginToolExecutionResult | null> {
     if (!this.toolIndex.has(toolName)) return null;
-    return this.executeToolAtDepth(toolName, input, enabledPlugins, 0, lease);
+    return this.executeToolAtDepth(toolName, input, enabledPlugins, 0, lease, execOpts);
   }
 
   private async executeToolAtDepth(
@@ -963,7 +956,9 @@ export class AssistantPluginRuntime {
     enabledPlugins: Partial<Record<string, boolean>>,
     callDepth: number,
     lease?: ImageLease,
+    execOpts?: PluginToolExecOptions,
   ): Promise<AssistantPluginToolExecutionResult> {
+    if (execOpts?.signal?.aborted) throw new Error("cancelled");
     const hit = this.toolIndex.get(toolName);
     if (!hit) throw new Error(`未找到插件工具：${toolName}`);
     const pluginId = hit.plugin.manifest.id;
@@ -973,7 +968,7 @@ export class AssistantPluginRuntime {
     const secrets = this.collectAllSecrets();
     if (lease && (callDepth || pluginId !== "image-gen" || toolName !== lease.name)) throw new Error("本次图片操作不匹配");
     lease?.check();
-    const ctx = this.buildContext(pluginId, enabledPlugins, callDepth, undefined, lease);
+    const ctx = this.buildContext(pluginId, enabledPlugins, callDepth, undefined, lease, execOpts);
     const effective = this.getPluginConfigFn(pluginId);
     if (effective.inheritedFromAssistant && typeof input.model === "string" && input.model.trim() &&
         input.model.trim() !== effective.values.model) throw new Error("复用助理凭据时不能更换模型");
@@ -983,6 +978,7 @@ export class AssistantPluginRuntime {
     const t0 = performance.now();
     try {
       const res = await toolSpec.execute(input, ctx);
+      if (execOpts?.signal?.aborted) throw new Error("cancelled");
       const safeRes = redactPluginSecretsDeep(res, secrets);
       if (this.onToolOutcome && hasDynamicModels && toolSpec.readOnly !== true) {
         const usedModel = (typeof safeRes.data?.model === "string" && safeRes.data.model.trim()) || configuredModel;
@@ -990,6 +986,7 @@ export class AssistantPluginRuntime {
       }
       return safeRes;
     } catch (err) {
+      if (execOpts?.signal?.aborted) throw new Error("cancelled");
       const safeErr = redactPluginSecrets(err instanceof Error ? err.message : String(err), secrets);
       if (this.onToolOutcome && hasDynamicModels && toolSpec.readOnly !== true) {
         try { this.onToolOutcome({ pluginId, toolName, modelId: configuredModel || undefined, ok: false, latencyMs: Math.round(performance.now() - t0), errorMessage: safeErr, scenarioTag }); } catch { /* ignore observer errors */ }
@@ -998,6 +995,7 @@ export class AssistantPluginRuntime {
     }
   }
 
+  appendTurnReplyNotices(replyText: string, key?: AbortSignal | string): string { return this.observedJobs.appendReplyNotices(replyText, key); }
   close(): void { if (this.ownedMediaStore) this.mediaStore.close(); }
 }
 

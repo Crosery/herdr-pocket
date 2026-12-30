@@ -27,8 +27,6 @@ import {
   ensureTeaHouseStarted,
   formatTeaClock,
   leaveTeaRoom,
-  openTeaInviteModal,
-  previewTeaInviteLink,
   removeTeaPeer,
   resolveTeaAnimatedAvatarSrc,
   resolveTeaAvatarSrc,
@@ -36,10 +34,14 @@ import {
   resolveTeaSelfName,
   selectPinnedTeaPeers,
   sendTeaMessage,
-  setTeaE2eeModalOpen,
   teaHouseStore,
-  triggerDemoIncomingTeaInvite,
 } from "../lib/teaHouse";
+import {
+  openTeaInviteModal,
+  previewTeaInviteLink,
+  setTeaE2eeModalOpen,
+  triggerDemoIncomingTeaInvite,
+} from "./phonePartnerSheets";
 import { assistantPhoneStore, updateAssistantPhoneDraft } from "../lib/assistantPhoneState";
 import { backInPhone, openPartnerPage, openPhone, phoneNavigationStore } from "../lib/phoneNavigation";
 import { useImeKeyGuard } from "../lib/composerKeys";
@@ -80,9 +82,11 @@ function PageBar({ title, children }: { title: string; children?: ReactNode }) {
 function PartnerGroups({ query }: { query: string }) {
   const state = teaHouseStore.use((s) => s);
   if (state.vaultLocked || !state.ready) return null;
+  const term = query.trim().toLowerCase();
   const rooms = state.rooms
-    .filter((room) => room.kind === "group" && room.title.toLowerCase().includes(query.toLowerCase()))
+    .filter((room) => room.kind === "group" && room.title.toLowerCase().includes(term))
     .sort((a, b) => b.updatedAt - a.updatedAt);
+  if (!rooms.length) return <p className="ap-note">{term ? "没有匹配的结果" : "从右上角发起群聊。"}</p>;
   return (
     <>
       {rooms.map((room) => {
@@ -596,6 +600,7 @@ export function AssistantPhonePartnerTab() {
       </section>
     );
   }
+  const visiblePeers = groups ? [] : peers.filter((p) => matches(p, query));
   const profile = (p: TeaPeerView) => openPartnerPage({ kind: "profile", id: p.peerIdentityId });
   return (
     <section className="ap-page rd-panel" data-testid="assistant-phone-partners">
@@ -659,26 +664,24 @@ export function AssistantPhonePartnerTab() {
         {groups ? (
           <PartnerGroups query={query} />
         ) : (
-          peers
-            .filter((p) => matches(p, query))
-            .map((p) => (
-              <PocketButton variant="ghost"
-                type="button"
-                className="ap-line"
-                data-testid="phone-contact-row"
-                key={p.peerIdentityId}
-                onClick={() => profile(p)}
-              >
-                <img src={resolveTeaAvatarSrc(p.avatarId)} className="ap-face" alt="" />
-                <span className="ap-line-copy">
-                  <strong className="truncate">{p.displayName}</strong>
-                  <small className="truncate">{p.statusText || p.specialties?.join(" · ") || "伙伴"}</small>
-                </span>
-                <ChevronRight size={14} />
-              </PocketButton>
-            ))
+          visiblePeers.map((p) => (
+            <PocketButton variant="ghost"
+              type="button"
+              className="ap-line"
+              data-testid="phone-contact-row"
+              key={p.peerIdentityId}
+              onClick={() => profile(p)}
+            >
+              <img src={resolveTeaAvatarSrc(p.avatarId)} className="ap-face" alt="" />
+              <span className="ap-line-copy">
+                <strong className="truncate">{p.displayName}</strong>
+                <small className="truncate">{p.statusText || p.specialties?.join(" · ") || "伙伴"}</small>
+              </span>
+              <ChevronRight size={14} />
+            </PocketButton>
+          ))
         )}
-        {!groups && !query && !peers.length && (
+        {!groups && !query.trim() && !peers.length && (
           <div className="ap-ticket rd-pass" data-testid="tea-welcome-empty">
             <Handshake size={26} aria-hidden/>
             <strong data-testid="tea-rail-empty-hint">暂无好友会话</strong>
@@ -694,14 +697,7 @@ export function AssistantPhonePartnerTab() {
             </PocketButton>
           </div>
         )}
-        {(query || groups) &&
-          (!groups
-            ? !peers.some((p) => matches(p, query))
-            : !state.rooms.some((r) => r.kind === "group" && r.title.includes(query))) && (
-            <p className="ap-note">
-              {query ? "没有匹配的结果" : groups ? "从右上角发起群聊。" : "点右上角加号，送出第一张邀请。"}
-            </p>
-          )}
+        {!groups && query.trim() && !visiblePeers.length && <p className="ap-note">没有匹配的结果</p>}
       </div>
     </section>
   );

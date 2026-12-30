@@ -1,4 +1,4 @@
-:where(.ap-dock, .ap-shell, .ap-screen, .psg-studio, .psg-gallery-wrap) {
+:where(.ap-dock, .ap-shell, .ap-screen, .psg-studio) {
   --radio-base: #e2e9e4;
   --radio-ink: #102629;
   --radio-muted: #425958;
@@ -14,7 +14,7 @@
   --radio-seat: 240ms;
   --radio-slope: 12deg;
 }
-:root[data-theme="dark"] :where(.ap-dock, .ap-shell, .ap-screen, .psg-studio, .psg-gallery-wrap) {
+:root[data-theme="dark"] :where(.ap-dock, .ap-shell, .ap-screen, .psg-studio) {
   --radio-base: #172d31;
   --radio-ink: #f1f6ed;
   --radio-muted: #a9bfba;

@@ -1,12 +1,13 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Activity, ChevronRight, MessagesSquare, Plus, Users } from "lucide-react";
 import { loadProjectBotOverview, projectBotStore } from "../lib/projectBotClient";
 import { defaultBotAvatarIdForRole } from "../lib/botAvatars";
-import { openBotActivityPanel } from "../lib/botCollaborationClient";
+import { botCollaborationStore, openBotActivityPanel } from "../lib/botCollaborationClient";
+import { summarizeBotDirectTopics } from "../lib/botLifecycle";
 import { BotAvatarImg } from "./BotTeamRosterSection";
 import { CollabIdentity } from "./CollabBotConfigPanel";
 import { createIndependentBot } from "./collabBotClient";
-import { PocketButton, PocketIconButton, PocketModal } from "./PocketUI";
+import { PocketButton, PocketIconButton, PocketInput, PocketModal } from "./PocketUI";
 import { PocketArrival, PocketMotionScope } from "./PocketMotion";
 
 export function CollabRosterButton({ onClick }: { onClick: () => void }) {
@@ -19,11 +20,25 @@ export function CollabBotRoster({ close, enter, create = false }: {
   close: () => void; enter: (id: string) => void; create?: boolean;
 }) {
   const bots = projectBotStore.use(s => s.overview?.projects);
+  const rooms = botCollaborationStore.use(s => s.rooms);
   const loading = projectBotStore.use(s => s.loading);
   const [creating, setCreating] = useState(create);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const [query, setQuery] = useState("");
   const [draft, setDraft] = useState({ name: "", specialty: "", avatarId: defaultBotAvatarIdForRole("specialist") });
+  const filteredBots = useMemo(() => {
+    const list = bots ?? [];
+    const q = query.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter(({ bot }) => {
+      if (bot.name.toLowerCase().includes(q)) return true;
+      if ((bot.specialty ?? "").toLowerCase().includes(q)) return true;
+      if ((bot.spaceName ?? "").toLowerCase().includes(q)) return true;
+      const summary = summarizeBotDirectTopics(bot.projectId, rooms);
+      return summary.topicNames.some(topic => topic.toLowerCase().includes(q));
+    });
+  }, [bots, query, rooms]);
   const root = useRef<HTMLDivElement>(null);
   const current = useRef(true);
   useEffect(() => {
@@ -51,15 +66,26 @@ export function CollabBotRoster({ close, enter, create = false }: {
     subtitle={creating ? "无需绑定项目。创建后可以单独选择模型，再补充工作原则。" : "选择一位助理开始单独对话。"}
     className="cb-modal" onOpenChange={v => { if (!v) back(); }}>
     <PocketMotionScope anchor={root}>
+      {!creating && bots?.length ? (
+        <PocketInput
+          type="search"
+          aria-label="搜索协作助理"
+          placeholder="按名称、专长或话题搜索…"
+          value={query}
+          onChange={e => setQuery(e.currentTarget.value)}
+        />
+      ) : null}
       <div ref={root} className="cb-scroll cb-fields">
         {creating ? <CollabIdentity {...draft} change={fields => setDraft(old => ({ ...old, ...fields }))} />
-          : bots?.length ? bots.map(({ bot }) => <PocketArrival interactive key={bot.projectId}>
-            <PocketButton variant="ghost" className="cb-member" onClick={() => enter(bot.projectId)}>
-              <BotAvatarImg bot={bot} size={36} />
-              <span><strong>{bot.name}</strong><small>{bot.specialty || bot.spaceName || "协作助理"}</small></span>
-              <ChevronRight size={16} />
-            </PocketButton>
-          </PocketArrival>) : <small>{loading ? "正在读取助理" : "还没有协作助理。可以先新建一位。"}</small>}
+          : bots?.length ? (
+            filteredBots.length ? filteredBots.map(({ bot }) => <PocketArrival interactive key={bot.projectId}>
+              <PocketButton variant="ghost" className="cb-member" onClick={() => enter(bot.projectId)}>
+                <BotAvatarImg bot={bot} size={36} />
+                <span><strong>{bot.name}</strong><small>{bot.specialty || bot.spaceName || "协作助理"}</small></span>
+                <ChevronRight size={16} />
+              </PocketButton>
+            </PocketArrival>) : <small>没有匹配的协作助理</small>
+          ) : <small>{loading ? "正在读取助理" : "还没有协作助理。可以先新建一位。"}</small>}
       </div>
       {error && <small role="alert" className="cb-error">{error}</small>}
       <div className="cb-actions">

@@ -5,6 +5,7 @@
  * their file-size ratchets while ensuring single-flight hydration and clean logout resets.
  */
 import { useEffect, useRef } from "react";
+import type { BotTurnFailureCode } from "@herdr-pocket/protocol";
 import {
   loadBotRooms,
   loadNeedsYouSnapshot,
@@ -344,7 +345,220 @@ export function setBotSideScrollTop(key: string, scrollTop: number): void {
 }
 
 export function resetBotSideSurface(): void {
+  lastDirectRoomByBotId.clear();
+  advanceCollabNavigation(null);
   botSideSurfaceStore.set({ ...INITIAL_BOT_SIDE_STATE });
+}
+
+export interface CollabNavigationTarget {
+  kind: "direct" | "group";
+  roomId: string;
+  botId?: string;
+}
+
+let collabNavEpoch = 0;
+let collabNavTarget: CollabNavigationTarget | null = null;
+const lastDirectRoomByBotId = new Map<string, string>();
+
+/** Monotonic global navigation epoch shared across direct topics, bot switches, and group rooms. */
+export function advanceCollabNavigation(target?: CollabNavigationTarget | null): number {
+  collabNavEpoch += 1;
+  if (target !== undefined) collabNavTarget = target;
+  return collabNavEpoch;
+}
+
+export function currentCollabNavigationEpoch(): number {
+  return collabNavEpoch;
+}
+
+export function getCollabNavigationTarget(): CollabNavigationTarget | null {
+  return collabNavTarget;
+}
+
+export function rememberBotLastDirectRoom(botId: string, roomId: string): void {
+  const cleanBot = botId.trim();
+  const cleanRoom = roomId.trim();
+  if (cleanBot && cleanRoom) lastDirectRoomByBotId.set(cleanBot, cleanRoom);
+}
+
+export function getBotLastDirectRoom(botId: string): string | null {
+  const cleanBot = botId.trim();
+  return cleanBot ? (lastDirectRoomByBotId.get(cleanBot) ?? null) : null;
+}
+
+export function clearBotLastDirectRoom(botId: string): void {
+  const cleanBot = botId.trim();
+  if (cleanBot) lastDirectRoomByBotId.delete(cleanBot);
+}
+
+/** Opens a specific direct topic `roomId` for `botId` in 1 click (used by failure/busy jump links). */
+export function openBotDirectTopicSideSurface(
+  botId: string,
+  roomId: string,
+  origin?: BotSideTransitionOrigin,
+): void {
+  const cleanBot = botId.trim();
+  const cleanRoom = roomId.trim();
+  if (!cleanBot) return;
+  if (cleanRoom) {
+    rememberBotLastDirectRoom(cleanBot, cleanRoom);
+    advanceCollabNavigation({ kind: "direct", roomId: cleanRoom, botId: cleanBot });
+  }
+  openBotDirectSideSurface(cleanBot, "chat", origin);
+}
+
+export interface BotDirectTopicRoomLike {
+  roomId: string;
+  kind?: string;
+  directBotId?: string;
+  topicName?: string;
+  busy?: boolean;
+  sequence?: number;
+  stoppedThroughSequence?: number;
+  updatedAt?: number;
+  messages?: ReadonlyArray<{
+    roomId?: string;
+    messageId?: string;
+    role?: string;
+    botId?: string;
+    sequence?: number;
+    runStatus?: string;
+    failureCode?: string;
+    replyToMessageId?: string;
+  }>;
+}
+
+export interface BotDirectTopicAttention {
+  busy: boolean;
+  hasFailure: boolean;
+  failureCode?: BotTurnFailureCode;
+  unresolvedFailureCount: number;
+  needsAttention: boolean;
+}
+
+export interface BotDirectTopicsSummary {
+  botId: string;
+  topicCount: number;
+  anyBusy: boolean;
+  busyRoomId: string | null;
+  hasFailure: boolean;
+  failedRoomId: string | null;
+  failureCode?: BotTurnFailureCode;
+  unresolvedFailureCount: number;
+  needsAttention: boolean;
+  latestUpdatedAt: number;
+  topicNames: string[];
+}
+
+/** Pure topic-level busy/failure inspection (zero private message text exposed). */
+export function inspectDirectTopicAttention(
+  room: BotDirectTopicRoomLike | null | undefined,
+  botId?: string,
+): BotDirectTopicAttention {
+  if (!room) return { busy: false, hasFailure: false, unresolvedFailureCount: 0, needsAttention: false };
+  const stopped =
+    typeof room.stoppedThroughSequence === "number" &&
+    room.stoppedThroughSequence > 0 &&
+    room.stoppedThroughSequence >= (room.sequence ?? 0);
+  const busy = Boolean(room.busy) && !stopped;
+  const ownerId = botId?.trim() || room.directBotId || "";
+  const msgs = Array.isArray(room.messages) ? room.messages : [];
+  const latestReplySeqByQuestion = new Map<string, number>();
+  for (const m of msgs) {
+    if (m.roomId && m.roomId !== room.roomId) continue;
+    if (ownerId && m.botId && m.botId !== ownerId) continue;
+    if (m.role !== "user" && m.replyToMessageId && typeof m.sequence === "number") {
+      latestReplySeqByQuestion.set(
+        m.replyToMessageId,
+        Math.max(m.sequence, latestReplySeqByQuestion.get(m.replyToMessageId) ?? 0),
+      );
+    }
+  }
+  let unresolvedFailureCount = 0;
+  let failureCode: BotTurnFailureCode | undefined;
+  let latestFailSeq = -1;
+  for (const m of msgs) {
+    if (m.roomId && m.roomId !== room.roomId) continue;
+    if (ownerId && m.botId && m.botId !== ownerId) continue;
+    if (m.role !== "system") continue;
+    if (m.runStatus !== "failed" && m.runStatus !== "unverified") continue;
+    const seq = typeof m.sequence === "number" ? m.sequence : 0;
+    if (m.replyToMessageId && (latestReplySeqByQuestion.get(m.replyToMessageId) ?? seq) > seq) continue;
+    unresolvedFailureCount += 1;
+    if (seq >= latestFailSeq) {
+      latestFailSeq = seq;
+      if (typeof m.failureCode === "string" && m.failureCode.trim()) {
+        failureCode = m.failureCode.trim() as BotTurnFailureCode;
+      }
+    }
+  }
+  const hasFailure = unresolvedFailureCount > 0;
+  return {
+    busy,
+    hasFailure,
+    ...(failureCode ? { failureCode } : {}),
+    unresolvedFailureCount,
+    needsAttention: hasFailure,
+  };
+}
+
+/** Pure per-bot aggregation across ALL direct topics (never leaks private text to shared feeds). */
+export function summarizeBotDirectTopics(
+  botId: string,
+  rooms: readonly BotDirectTopicRoomLike[],
+): BotDirectTopicsSummary {
+  const cleanId = botId.trim();
+  let topicCount = 0;
+  let anyBusy = false;
+  let busyRoomId: string | null = null;
+  let busyUpdatedAt = -1;
+  let hasFailure = false;
+  let failedRoomId: string | null = null;
+  let failedUpdatedAt = -1;
+  let failureCode: BotTurnFailureCode | undefined;
+  let unresolvedFailureCount = 0;
+  let latestUpdatedAt = 0;
+  const topicNameSet = new Set<string>();
+
+  for (const room of rooms) {
+    if (!cleanId || room.kind !== "direct" || room.directBotId !== cleanId) continue;
+    topicCount += 1;
+    const updated = typeof room.updatedAt === "number" && Number.isFinite(room.updatedAt) ? room.updatedAt : 0;
+    if (updated > latestUpdatedAt) latestUpdatedAt = updated;
+    const cleanName = room.topicName?.trim();
+    if (cleanName) topicNameSet.add(cleanName);
+    const att = inspectDirectTopicAttention(room, cleanId);
+    if (att.busy) {
+      anyBusy = true;
+      if (updated >= busyUpdatedAt) {
+        busyUpdatedAt = updated;
+        busyRoomId = room.roomId;
+      }
+    }
+    if (att.hasFailure) {
+      hasFailure = true;
+      unresolvedFailureCount += att.unresolvedFailureCount;
+      if (updated >= failedUpdatedAt) {
+        failedUpdatedAt = updated;
+        failedRoomId = room.roomId;
+        if (att.failureCode) failureCode = att.failureCode;
+      }
+    }
+  }
+
+  return {
+    botId: cleanId,
+    topicCount,
+    anyBusy,
+    busyRoomId,
+    hasFailure,
+    failedRoomId,
+    ...(failureCode ? { failureCode } : {}),
+    unresolvedFailureCount,
+    needsAttention: hasFailure,
+    latestUpdatedAt,
+    topicNames: [...topicNameSet],
+  };
 }
 
 let inFlightHydrationKey: string | null = null;

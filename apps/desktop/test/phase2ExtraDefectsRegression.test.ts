@@ -103,7 +103,13 @@ test("PortalRemoteStage clears latestSourceRef, liveFrameRef, decodeSeqRef, and 
     fileURLToPath(new URL("../src/components/PortalRemoteStage.tsx", import.meta.url)),
     "utf8",
   );
-  assert.match(src, /const switchedPortal = activePortalKeyRef\.current !== portalKey;/);
-  assert.match(src, /if \(switchedPortal\)\s*\{[\s\S]{0,600}decodeSeqRef\.current \+= 1;[\s\S]{0,400}latestSourceRef\.current = null;[\s\S]{0,400}liveFrameRef\.current = undefined;/);
+  assert.match(
+    src,
+    /const switchedPortal = (?:activePortalKeyRef\.current|prevPortalKey) !== portalKey;/,
+  );
+  assert.match(
+    src,
+    /if \(switchedPortal(?:\s*\|\|\s*switchedWindowOnly)?\)\s*\{[\s\S]{0,600}decodeSeqRef\.current \+= 1;[\s\S]{0,400}latestSourceRef\.current = null;[\s\S]{0,400}liveFrameRef\.current = undefined;/,
+  );
   assert.match(src, /if \(incoming\.portalId && incoming\.portalId !== itemIdRef\.current\)/);
 });

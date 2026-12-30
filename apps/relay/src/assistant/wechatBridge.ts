@@ -20,6 +20,14 @@ import type {
 } from "@herdr-pocket/protocol";
 import type { ConnectorSecretRecord, WechatConnectorSecret } from "./configstore.ts";
 import {
+  emitBridgeTurnError,
+  emitBridgeTurnSilent,
+  enqueueBridgeOutbound,
+  resolveBridgeReplyDisposition,
+  trackBridgeChatTurn,
+  type BridgeRawReply,
+} from "./bridgeReplySemantics.ts";
+import {
   generatePairingCode,
   normalizePairingCandidate,
   splitFeishuReplyChunks,
@@ -133,7 +141,7 @@ export interface WechatBridgeDeps {
     connectorId: string,
     patch: { botName?: string; ownerPaired?: boolean },
   ) => void;
-  askAssistant: (req: WechatBridgeInboundRequest) => Promise<string>;
+  askAssistant: (req: WechatBridgeInboundRequest) => Promise<BridgeRawReply>;
   onStateChanged?: () => void;
   onEvent?: (level: "info" | "warn" | "error", msg: string, data?: Record<string, unknown>) => void;
   baseUrlOverride?: string;
@@ -176,6 +184,7 @@ export class WechatBridgeManager {
   private readonly runtimes = new Map<string, ManagedWechatRuntime>();
   private readonly seenMessageIds = new Map<string, number>();
   private readonly chatQueues = new Map<string, Promise<void>>();
+  private readonly outboundQueues = new Map<string, Promise<void>>();
   private readonly noticeCooldowns = new Map<string, number>();
   private activeInbound = 0;
   private queuedInbound = 0;
@@ -245,6 +254,7 @@ export class WechatBridgeManager {
     }
     this.runtimes.clear();
     this.chatQueues.clear();
+    this.outboundQueues.clear();
   }
 
   private stopRuntime(rt: ManagedWechatRuntime): void {
@@ -861,75 +871,54 @@ export class WechatBridgeManager {
     },
   ): void {
     const queueKey = `${rt.connectorId}:${turn.fromUserId}`;
-    const prev = this.chatQueues.get(queueKey) ?? Promise.resolve();
-    const next = prev
-      .catch(() => {})
-      .then(async () => {
-        if (this.closed) return;
-        const acquired = await this.acquireSlot();
-        if (!acquired) {
-          await this.sendTextChunks(
-            rt,
-            turn.fromUserId,
-            "现在同时处理的消息太多了，稍等几秒再发给我试试。",
-            turn.contextToken,
-          ).catch(() => {});
-          return;
-        }
-        if (this.closed) {
-          this.releaseSlot();
-          return;
-        }
-        try {
-          const replyText = await this.deps.askAssistant({
+    trackBridgeChatTurn(this.chatQueues, queueKey, async () => {
+      if (this.closed) return;
+      const acquired = await this.acquireSlot();
+      if (!acquired) {
+        await enqueueBridgeOutbound(this.outboundQueues, queueKey, () =>
+          this.sendTextChunks(rt, turn.fromUserId, "现在同时处理的消息太多了，稍等几秒再发给我试试。", turn.contextToken),
+        ).catch(() => {});
+        return;
+      }
+      if (this.closed) {
+        this.releaseSlot();
+        return;
+      }
+      try {
+        const rawReply = await this.deps.askAssistant({
+          connectorId: rt.connectorId,
+          channelLabel: rt.label || "微信",
+          senderIlinkId: turn.fromUserId,
+          isOwner: turn.isOwner,
+          messageId: turn.messageId,
+          text: turn.text,
+          ...(turn.contextToken ? { contextToken: turn.contextToken } : {}),
+          origin: {
+            channel: "wechat",
+            chatType: "dm",
+            senderId: turn.fromUserId,
+            threadId: turn.fromUserId,
+            externalMessageId: turn.messageId,
             connectorId: rt.connectorId,
             channelLabel: rt.label || "微信",
-            senderIlinkId: turn.fromUserId,
-            isOwner: turn.isOwner,
-            messageId: turn.messageId,
-            text: turn.text,
-            ...(turn.contextToken ? { contextToken: turn.contextToken } : {}),
-            origin: {
-              channel: "wechat",
-              chatType: "dm",
-              senderId: turn.fromUserId,
-              threadId: turn.fromUserId,
-              externalMessageId: turn.messageId,
-              connectorId: rt.connectorId,
-              channelLabel: rt.label || "微信",
-              direction: "inbound",
-            },
-          });
-          await this.sendTextChunks(
-            rt,
-            turn.fromUserId,
-            replyText || "收到，但这次没生成可显示的回复。",
-            turn.contextToken,
-          );
-          this.deps.onEvent?.("info", "wechat turn replied", {
-            connectorId: rt.connectorId,
-            peer: turn.fromUserId.slice(-8),
-          });
-        } catch (err) {
-          this.deps.onEvent?.("error", "wechat turn failed", {
-            connectorId: rt.connectorId,
-            error: (err as Error).message,
-          });
-          await this.sendTextChunks(
-            rt,
-            turn.fromUserId,
-            "消息收到了，但助理暂时没能回复，请稍后再试。",
-            turn.contextToken,
-          ).catch(() => {});
-        } finally {
-          this.releaseSlot();
+            direction: "inbound",
+          },
+        });
+        const disposition = resolveBridgeReplyDisposition(rawReply);
+        if (disposition.kind !== "reply") {
+          emitBridgeTurnSilent(this.deps.onEvent, "wechat", disposition, { connectorId: rt.connectorId, peer: turn.fromUserId.slice(-8) });
+          return;
         }
-      })
-      .finally(() => {
-        if (this.chatQueues.get(queueKey) === next) {
-          this.chatQueues.delete(queueKey);
-        }
-      });
-    this.chatQueues.set(queueKey, next);
+        await enqueueBridgeOutbound(this.outboundQueues, queueKey, async () => {
+          if (this.closed) return;
+          await this.sendTextChunks(rt, turn.fromUserId, disposition.text, turn.contextToken);
+          this.deps.onEvent?.("info", "wechat turn replied", { connectorId: rt.connectorId, peer: turn.fromUserId.slice(-8) });
+        });
+      } catch (err) {
+        emitBridgeTurnError(this.deps.onEvent, "wechat", err, { connectorId: rt.connectorId, peer: turn.fromUserId.slice(-8) });
+      } finally {
+        this.releaseSlot();
+      }
+    });
   }
 }

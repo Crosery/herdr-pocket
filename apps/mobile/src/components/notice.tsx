@@ -8,7 +8,7 @@ import { memo, useCallback, useMemo, useState } from "react";
 import { Pressable, StyleSheet, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import { router } from "expo-router";
+import { mobileRouter as router } from "../lib/routerReadiness";
 import {
   channelDisplayLabel,
   deriveMeaningfulDetailLabel,

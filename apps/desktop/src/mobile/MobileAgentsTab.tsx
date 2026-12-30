@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, Menu, Plus, Search, Terminal, X } from "lucide-react";
 import type { Agent, AgentStatus, Device } from "@herdr-pocket/protocol";
-import { XiaoyangOrb } from "../components/MascotAndVendor";
 import { EmptyState, PocketButton, PocketIconButton, PocketInput, useToast } from "../components/PocketUI";
 import { copyToClipboard } from "../lib/bridge";
 import {
@@ -15,12 +14,34 @@ import {
   spacedTitle,
   updateSettings,
 } from "../lib/store";
-import { canUseChatUi, hasWorkingSubagents, listGroup } from "../shell/agentInfo";
+import { canUseChatUi } from "../shell/agentInfo";
 import { SpaceTileIcon } from "../shell/spaceIcon";
 import { AgentRow, CreateAgentModal } from "../views/AgentsView";
 import { ExperimentalSessionsHubWeb } from "./ExperimentalSessionsHubWeb";
+import { MobileProjectPickerModal } from "./MobileProjectPickerModal";
+import { MobileQuickSessionStrip } from "./MobileQuickSessionStrip";
+import { MobileSessionFilterBar } from "./MobileSessionFilterBar";
 import { MobileSidebarDrawer } from "./MobileSidebarDrawer";
 import { MOBILE_SEARCH_PLACEHOLDER, MobileSmartSearchPanel } from "./MobileSmartSearchPanel";
+import {
+  isEligibleWebQuickSessionAgent,
+  isWebPinnedAgentKey,
+  toggleWebPinnedAgentKey,
+} from "./mobileQuickSessions";
+import {
+  buildProjectDirectory,
+  buildSessionRowSubtitle,
+  classifyDisplaySessionGroup,
+  classifySessionGroup,
+  isCompletedSession,
+  isQuietGroupFolded,
+  isQuietSessionGroup,
+  isSpaceDirectoryRowFolded,
+  matchesSessionStatusMode,
+  shouldAutoCollapseQuietSessions,
+  shouldAutoCollapseSpaceDirectory,
+  summarizeSessionCounts,
+} from "./mobileSessionFilters";
 
 type GroupMode = "space" | "status";
 type GroupKey = "blocked" | "working" | "done" | "idle" | "offline";
@@ -62,12 +83,15 @@ export function MobileAgentsTab({
   const mobileUiV3 = settingsStore.use((s) => s.mobileUiV3);
   const dark = settingsStore.use((s) => s.theme) === "dark";
 
+  const [activeOnly, setActiveOnly] = useState(false);
   const [statusFilter, setStatusFilter] = useState<AgentStatus | null>(null);
   const [spaceFilter, setSpaceFilter] = useState<string | null>(null);
   const [groupMode, setGroupMode] = useState<GroupMode>("space");
   const [searching, setSearching] = useState(false);
   const [query, setQuery] = useState("");
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [projectPickerOpen, setProjectPickerOpen] = useState(false);
+  const [collapseAllSpaces, setCollapseAllSpaces] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
   const [createTarget, setCreateTarget] = useState<{ host: string | null; space: string | null }>({ host: null, space: null });
   const [menu, setMenu] = useState<Agent | null>(null);
@@ -80,8 +104,9 @@ export function MobileAgentsTab({
       return [];
     }
   });
-  const [foldedSpaces, setFoldedSpaces] = useState<string[]>([]);
-  const [foldedGroups, setFoldedGroups] = useState<GroupKey[]>([]);
+  const [manualSpaceDirFold, setManualSpaceDirFold] = useState<Record<string, boolean>>({});
+  const [manualGroupFold, setManualGroupFold] = useState<Partial<Record<GroupKey, boolean>>>({});
+  const [manualQuietSpaces, setManualQuietSpaces] = useState<Record<string, boolean>>({});
   const toggleFoldHost = useCallback((deviceId: string) => {
     setFoldedHosts((prev) => {
       const next = prev.includes(deviceId) ? prev.filter((x) => x !== deviceId) : [...prev, deviceId];
@@ -128,38 +153,37 @@ export function MobileAgentsTab({
   }, [all]);
 
   const onHost = useMemo(() => all.filter((a) => !hostFilter || a.deviceId === hostFilter), [all, hostFilter]);
-  const spaces = useMemo(() => {
-    const m = new Map<string, number>();
-    for (const a of onHost) {
-      const sp = agentSpace(a);
-      if (sp) m.set(sp, (m.get(sp) ?? 0) + 1);
-    }
-    return [...m.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-  }, [onHost]);
+  const spaceFilterChips = useMemo(() => buildProjectDirectory(onHost, devices), [onHost, devices]);
+  const spaces = useMemo(() => spaceFilterChips.map((s) => [s.space, s.count] as [string, number]), [spaceFilterChips]);
 
-  const activeSpace = spaceFilter && spaces.some(([s]) => s === spaceFilter) ? spaceFilter : null;
+  const activeSpace = spaceFilter && spaceFilterChips.some((s) => s.space === spaceFilter) ? spaceFilter : null;
+  const activeSpaceCount = activeSpace ? spaceFilterChips.find((s) => s.space === activeSpace)?.count : undefined;
   const inScope = useMemo(() => onHost.filter((a) => !activeSpace || agentSpace(a) === activeSpace), [onHost, activeSpace]);
 
-  const counts = useMemo(() => {
-    const c: Record<AgentStatus, number> = { blocked: 0, working: 0, done: 0, idle: 0, unknown: 0 };
-    for (const a of inScope) {
-      if (!isOnline(a)) continue;
-      const effective: AgentStatus =
-        a.status === "blocked" ? "blocked" : a.status === "working" || hasWorkingSubagents(a) ? "working" : a.status;
-      c[effective]++;
-    }
-    return c;
-  }, [inScope, isOnline]);
-
-  const groupOf = useCallback((a: Agent): GroupKey => listGroup(a, devices), [devices]);
+  const groupOf = useCallback((a: Agent): GroupKey => classifyDisplaySessionGroup(a, devices), [devices]);
+  const counts = useMemo(() => summarizeSessionCounts(inScope, devices), [inScope, devices]);
+  const hostCountsSummary = useMemo(() => summarizeSessionCounts(onHost, devices), [onHost, devices]);
 
   const q = query.trim().toLowerCase();
+  const hasFilter = Boolean(statusFilter || activeOnly || activeSpace);
+  const autoCollapseQuiet = shouldAutoCollapseQuietSessions({
+    totalCount: inScope.length,
+    activeCount: counts.active,
+    hasSearch: Boolean(q),
+    hasFilter,
+  });
+  const autoCollapseSpaces = shouldAutoCollapseSpaceDirectory({
+    spaceCount: spaceFilterChips.length,
+    totalCount: inScope.length,
+    hasSearch: Boolean(q),
+    hasFilter,
+  });
 
   const spaceGroups = useMemo(() => {
     const byDevice = new Map<string, Map<string, Agent[]>>();
     for (const a of inScope) {
       if (q && ![spacedTitle(a), a.harness, a.where, a.cwd, a.preview].some((s) => s?.toLowerCase().includes(q))) continue;
-      if (statusFilter && groupOf(a) !== statusFilter) continue;
+      if (!matchesSessionStatusMode(groupOf(a), { activeOnly, statusFilter })) continue;
       const perSpace = byDevice.get(a.deviceId) ?? new Map<string, Agent[]>();
       const sp = agentSpace(a) ?? "";
       perSpace.set(sp, [...(perSpace.get(sp) ?? []), a]);
@@ -170,10 +194,11 @@ export function MobileAgentsTab({
         const groups = [...perSpace.entries()]
           .map(([space, list]) => {
             list.sort((x, y) => STATUS_RANK[groupOf(x)] - STATUS_RANK[groupOf(y)] || byRecent(x, y));
-            const tally = { blocked: 0, working: 0, done: 0 };
+            const tally = { blocked: 0, working: 0, done: 0, unreadDone: 0 };
             for (const a of list) {
               const g = groupOf(a);
               if (g === "blocked" || g === "working" || g === "done") tally[g]++;
+              if (classifySessionGroup(a, devices) === "done" && !a.isShell && !a.dormant && !a.exitedToShell) tally.unreadDone++;
             }
             const id = `${deviceId}:${space}`;
             return {
@@ -181,7 +206,15 @@ export function MobileAgentsTab({
               space,
               list,
               tally,
-              folded: !q && !statusFilter && foldedSpaces.includes(id),
+              folded: isSpaceDirectoryRowFolded({
+                blocked: tally.blocked,
+                working: tally.working,
+                unreadDone: tally.unreadDone,
+                autoCollapseDirectory: autoCollapseSpaces,
+                collapseAllSpaces,
+                manualOverride: manualSpaceDirFold[id],
+                hasSearchOrFilter: Boolean(q || statusFilter || activeOnly || activeSpace),
+              }),
             };
           })
           .sort((a, b) => Number(Boolean(b.space)) - Number(Boolean(a.space)) || byRecent(a.list[0]!, b.list[0]!));
@@ -198,12 +231,12 @@ export function MobileAgentsTab({
           online: dev?.online ?? false,
           count: groups.reduce((n, g) => n + g.list.length, 0),
           tally,
-          folded: !q && !statusFilter && foldedHosts.includes(deviceId),
+          folded: !q && !statusFilter && !activeOnly && foldedHosts.includes(deviceId),
           groups,
         };
       })
       .sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
-  }, [devices, foldedHosts, foldedSpaces, groupOf, inScope, q, statusFilter]);
+  }, [activeOnly, activeSpace, autoCollapseSpaces, collapseAllSpaces, devices, foldedHosts, groupOf, inScope, manualSpaceDirFold, q, statusFilter]);
 
   const sections = useMemo(() => {
     const by: Record<GroupKey, Agent[]> = { blocked: [], working: [], done: [], idle: [], offline: [] };
@@ -211,8 +244,15 @@ export function MobileAgentsTab({
       if (q && ![spacedTitle(a), a.harness, a.where, a.cwd, a.preview].some((s) => s?.toLowerCase().includes(q))) continue;
       by[groupOf(a)].push(a);
     }
-    return GROUPS.filter((g) => by[g.key].length && (!statusFilter || g.key === statusFilter)).map((g) => {
-      const folded = !q && !statusFilter && foldedGroups.includes(g.key);
+    return GROUPS.filter(
+      (g) => by[g.key].length && matchesSessionStatusMode(g.key, { activeOnly, statusFilter }),
+    ).map((g) => {
+      const folded = isQuietGroupFolded({
+        group: g.key,
+        autoCollapseQuiet,
+        manualFoldOverride: manualGroupFold[g.key],
+        hasSearchOrFilter: Boolean(q || statusFilter || activeOnly),
+      });
       return {
         key: g.key,
         title: g.title,
@@ -221,7 +261,7 @@ export function MobileAgentsTab({
         data: folded ? [] : by[g.key].sort(byRecent),
       };
     });
-  }, [foldedGroups, groupOf, inScope, q, statusFilter]);
+  }, [activeOnly, autoCollapseQuiet, groupOf, inScope, manualGroupFold, q, statusFilter]);
 
   const openCreate = (host: string | null, space: string | null) => {
     setCreateTarget({ host, space });
@@ -233,21 +273,23 @@ export function MobileAgentsTab({
 
   const rowFor = (agent: Agent, showSpace: boolean) => {
     const offline = !isOnline(agent);
-    const sub = [
-      showSpace ? agentSpace(agent) : null,
-      groupMode === "status" ? devices[agent.deviceId]?.name : null,
-      agent.turn ? `第 ${agent.turn} 轮` : null,
-    ]
-      .filter(Boolean)
-      .join(" · ");
+    const displayAgent =
+      isCompletedSession(agent, devices) && agent.status !== "done"
+        ? { ...agent, status: "done" as const }
+        : agent;
+    const sub = buildSessionRowSubtitle(agent, {
+      showSpace,
+      hostName: groupMode === "status" ? devices[agent.deviceId]?.name : null,
+      includePreview: true,
+    });
     return (
       <AgentRow
         key={agent.key}
-        agent={agent}
+        agent={displayAgent}
         offline={offline}
         selected={false}
         dark={dark}
-        sub={sub || agent.cwd || agent.harness}
+        sub={sub}
         onOpen={() => onSelectAgent(agent.key, agent.isShell ? "term" : "chat")}
         onMenu={() => setMenu(agent)}
       />
@@ -354,19 +396,35 @@ export function MobileAgentsTab({
             />
           ) : (
             <>
-          {activeSpace ? (
-            <div className="row" style={{ gap: 6 }}>
-              <button
-                type="button"
-                className="mp-host-pill active"
-                onClick={() => setSpaceFilter(null)}
-              >
-                <SpaceTileIcon spaceKey={`${hostFilter ?? ""}\u0000${activeSpace}`} name={activeSpace} size="sm" />
-                <span>{activeSpace}</span>
-                <X size={12} />
-              </button>
-            </div>
-          ) : null}
+          <MobileQuickSessionStrip agents={all} devices={devices} onSelectAgent={onSelectAgent} />
+          <MobileSessionFilterBar
+            totalCount={onHost.length}
+            activeCount={hostCountsSummary.active}
+            blockedCount={hostCountsSummary.blocked}
+            doneCount={hostCountsSummary.done}
+            activeOnly={activeOnly}
+            doneOnly={!activeOnly && statusFilter === "done"}
+            hasStatusFilter={Boolean(statusFilter)}
+            activeSpace={activeSpace}
+            activeSpaceCount={activeSpaceCount}
+            spaces={spaceFilterChips}
+            onOpenProjectPicker={() => setProjectPickerOpen(true)}
+            onClearSpace={() => setSpaceFilter(null)}
+            onResetAll={() => {
+              setActiveOnly(false);
+              setStatusFilter(null);
+              setSpaceFilter(null);
+            }}
+            onToggleActiveOnly={() => {
+              setStatusFilter(null);
+              setActiveOnly((v) => !v);
+            }}
+            onToggleDoneOnly={() => {
+              setActiveOnly(false);
+              setStatusFilter((prev) => (prev === "done" ? null : "done"));
+            }}
+            onToggleSpace={(sp) => setSpaceFilter((prev) => (prev === sp ? null : sp))}
+          />
 
           <div className="mp-stat-row">
             {(
@@ -376,13 +434,16 @@ export function MobileAgentsTab({
                 { key: "done", label: STATUS_LABEL.done },
               ] as const
             ).map((s) => {
-              const active = statusFilter === s.key;
+              const active = !activeOnly && statusFilter === s.key;
               return (
                 <button
                   key={s.key}
                   type="button"
                   className={`mp-stat-pill${active ? " active" : ""}`}
-                  onClick={() => setStatusFilter(active ? null : s.key)}
+                  onClick={() => {
+                    setActiveOnly(false);
+                    setStatusFilter(active ? null : s.key);
+                  }}
                 >
                   <span className="mp-stat-label">{s.label}</span>
                   <span className="mp-stat-num num">{counts[s.key]}</span>
@@ -391,25 +452,40 @@ export function MobileAgentsTab({
             })}
           </div>
 
-          <div className="mp-seg" role="tablist" aria-label="分组方式">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={groupMode === "space"}
-              className={`mp-seg-btn${groupMode === "space" ? " active" : ""}`}
-              onClick={() => setGroupMode("space")}
-            >
-              按空间
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={groupMode === "status"}
-              className={`mp-seg-btn${groupMode === "status" ? " active" : ""}`}
-              onClick={() => setGroupMode("status")}
-            >
-              按状态
-            </button>
+          <div className="between" style={{ gap: 8 }}>
+            <div className="mp-seg grow" role="tablist" aria-label="分组方式">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={groupMode === "space"}
+                className={`mp-seg-btn${groupMode === "space" ? " active" : ""}`}
+                onClick={() => setGroupMode("space")}
+              >
+                按空间
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={groupMode === "status"}
+                className={`mp-seg-btn${groupMode === "status" ? " active" : ""}`}
+                onClick={() => setGroupMode("status")}
+              >
+                按状态
+              </button>
+            </div>
+            {groupMode === "space" && !activeSpace && spaceFilterChips.length >= 6 ? (
+              <button
+                type="button"
+                className={`mp-collapse-all-btn${collapseAllSpaces ? " is-active" : ""}`}
+                data-testid="mp-toggle-collapse-all-spaces"
+                onClick={() => {
+                  setCollapseAllSpaces((v) => !v);
+                  setManualSpaceDirFold({});
+                }}
+              >
+                {collapseAllSpaces ? "展开活跃" : "全部收起"}
+              </button>
+            ) : null}
           </div>
 
           {hosts.length > 1 ? (
@@ -457,10 +533,27 @@ export function MobileAgentsTab({
                 ) : undefined
               }
             />
+          ) : (groupMode === "space" ? spaceGroups.length === 0 : sections.length === 0) ? (
+            <EmptyState
+              mood="hello"
+              title="当前筛选下没有匹配的会话"
+              body="点击下方按钮切回全部会话查看。"
+              action={
+                <PocketButton
+                  variant="primary"
+                  onClick={() => {
+                    setActiveOnly(false);
+                    setStatusFilter(null);
+                  }}
+                >
+                  查看全部会话
+                </PocketButton>
+              }
+            />
           ) : groupMode === "space" ? (
             <div className="stack" style={{ gap: 12 }}>
               {spaceGroups.map((dev) => {
-                const canToggleHost = !q && !statusFilter;
+                const canToggleHost = !q && !statusFilter && !activeOnly;
                 return (
                   <div key={dev.deviceId} className="stack" style={{ gap: 8 }}>
                     <button
@@ -489,20 +582,29 @@ export function MobileAgentsTab({
                       ? null
                       : dev.groups.map((g) => {
                           const label = g.space || "未分空间";
+                          const collapseSpaceQuiet = autoCollapseQuiet && !manualQuietSpaces[g.id];
+                          const visibleRows = collapseSpaceQuiet
+                            ? g.list.filter((a) => !isQuietSessionGroup(groupOf(a)))
+                            : g.list;
+                          const hiddenQuietCount = g.list.length - visibleRows.length;
                           return (
                             <div key={g.id} className="stack" style={{ gap: 8 }}>
                               <div className="between" style={{ padding: "0 2px" }}>
                                 <button
                                   type="button"
                                   className="row"
+                                  data-testid={`mp-space-toggle-${g.id}`}
+                                  aria-expanded={!g.folded}
                                   style={{ border: 0, background: "transparent", padding: 0, cursor: "pointer", gap: 8, color: "var(--mp-ink)" }}
                                   onClick={() =>
-                                    setFoldedSpaces((prev) => (prev.includes(g.id) ? prev.filter((x) => x !== g.id) : [...prev, g.id]))
+                                    setManualSpaceDirFold((prev) => ({ ...prev, [g.id]: !g.folded }))
                                   }
                                 >
                                   <SpaceTileIcon spaceKey={`${dev.deviceId}\u0000${label}`} name={label} blocked={g.tally.blocked > 0} size="md" />
                                   <span style={{ fontWeight: 800, fontSize: 13.5 }}>{label}</span>
                                   <span className="faint num" style={{ fontSize: 12 }}>{g.list.length}</span>
+                                  {g.folded ? <span className="mp-quiet-fold-hint">已收起</span> : null}
+                                  {g.folded ? <ChevronRight size={14} className="faint" /> : <ChevronDown size={14} className="faint" />}
                                 </button>
                                 {g.space && dev.online ? (
                                   <PocketIconButton size="sm" tooltip={`在 ${g.space} 新建`} onClick={() => openCreate(dev.deviceId, g.space)}>
@@ -510,7 +612,22 @@ export function MobileAgentsTab({
                                   </PocketIconButton>
                                 ) : null}
                               </div>
-                              {g.folded ? null : g.list.map((agent) => rowFor(agent, false))}
+                              {g.folded ? null : (
+                                <>
+                                  {visibleRows.map((agent) => rowFor(agent, false))}
+                                  {hiddenQuietCount > 0 ? (
+                                    <button
+                                      type="button"
+                                      className="mp-quiet-fold-btn"
+                                      data-testid={`mp-quiet-fold-${g.id}`}
+                                      onClick={() => setManualQuietSpaces((prev) => ({ ...prev, [g.id]: true }))}
+                                    >
+                                      <span>空闲/离线 · {hiddenQuietCount} 个</span>
+                                      <span className="mp-quiet-fold-hint">展开</span>
+                                    </button>
+                                  ) : null}
+                                </>
+                              )}
                             </div>
                           );
                         })}
@@ -525,12 +642,18 @@ export function MobileAgentsTab({
                   <button
                     type="button"
                     className="between"
+                    data-testid={`mp-status-section-${sec.key}`}
+                    aria-expanded={!sec.folded}
                     style={{ border: 0, background: "transparent", padding: "2px 4px", cursor: "pointer", color: "var(--mp-muted)", fontWeight: 800, fontSize: 13 }}
                     onClick={() =>
-                      setFoldedGroups((prev) => (prev.includes(sec.key) ? prev.filter((x) => x !== sec.key) : [...prev, sec.key]))
+                      setManualGroupFold((prev) => ({ ...prev, [sec.key]: !sec.folded }))
                     }
                   >
                     <span>{sec.title} · {sec.count}</span>
+                    <span className="row" style={{ gap: 4 }}>
+                      {sec.folded ? <span className="mp-quiet-fold-hint">已收起</span> : null}
+                      {sec.folded ? <ChevronRight size={14} /> : <ChevronDown size={14} />}
+                    </span>
                   </button>
                   {sec.data.map((agent) => rowFor(agent, true))}
                 </div>
@@ -570,6 +693,21 @@ export function MobileAgentsTab({
             >
               打开终端
             </button>
+            {isEligibleWebQuickSessionAgent(menu) ? (
+              <button
+                type="button"
+                className="menu-item"
+                data-testid="mobile-menu-toggle-pin"
+                onClick={() => {
+                  const key = menu.key;
+                  const pinned = toggleWebPinnedAgentKey(key);
+                  setMenu(null);
+                  toast(pinned ? "已置顶到快捷栏" : "已取消置顶");
+                }}
+              >
+                {isWebPinnedAgentKey(menu.key) ? "取消置顶" : "置顶到快捷栏"}
+              </button>
+            ) : null}
             <button
               type="button"
               className="menu-item"
@@ -615,6 +753,15 @@ export function MobileAgentsTab({
         onNewInSpace={(space) => openCreate(hostFilter, space)}
         onOpenDevices={onOpenDevices}
         onOpenSettings={onOpenSettings}
+      />
+
+      <MobileProjectPickerModal
+        open={projectPickerOpen}
+        onOpenChange={setProjectPickerOpen}
+        projects={spaceFilterChips}
+        totalSessions={onHost.length}
+        activeSpace={activeSpace}
+        onSelectSpace={(sp) => setSpaceFilter(sp)}
       />
 
       <CreateAgentModal

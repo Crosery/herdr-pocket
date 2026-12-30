@@ -663,7 +663,17 @@ describe("networkMeta, deviceRole & h5Identity", () => {
     assert.equal(partitioned.desktop[0]!.device.id, "host-local");
     assert.equal(partitioned.desktop[0]!.isCurrentDevice, true);
     assert.equal(partitioned.desktop[0]!.mergedViewer?.id, "viewer-me");
-    assert.equal(partitioned.desktopOnlineCount, 2);
+    // Local host is offline without a direct link -> only host-remote is reachable; directMap promotes local host to online.
+    assert.equal(partitioned.desktopOnlineCount, 1);
+    const withDirect = partitionDevices(
+      {
+        "host-local": makeDevice({ id: "host-local", name: "MainMac", kind: "host", platform: "darwin", online: false }),
+        "viewer-me": makeDevice({ id: "viewer-me", name: "MainMac", kind: "viewer", platform: "darwin", online: true }),
+        "host-remote": makeDevice({ id: "host-remote", name: "RemoteBox", kind: "host", platform: "linux", online: true }),
+      },
+      { myId: "viewer-me", localHostId: "host-local", directMap: { "host-local": "http://127.0.0.1:4100" } },
+    );
+    assert.equal(withDirect.desktopOnlineCount, 2);
     assert.equal(partitioned.desktop[1]!.device.id, "host-remote");
     assert.equal(partitioned.desktop[2]!.device.id, "viewer-desk");
 

@@ -32,6 +32,7 @@ interface PhoneNavigation extends View {
   // Shortcuts borrow the screen. The palette may temporarily cover a shortcut too.
   command: (Ticket & {
     view: View;
+    setup?: SourceFocus;
     collapse: boolean;
     returnTo: { id: string; key: string } | null;
   }) | null;
@@ -69,6 +70,13 @@ export function showAssistantPhone(id: string) {
   }
   assistantPhoneStore.set({ accountRosterOpen: phoneNavigationStore.get().route === "sources" });
   setAssistantPhoneOpen(true);
+}
+
+/** The key resumes a conversation, not a utility page left open by a shortcut. */
+export function resumePhoneInbox(id: string) {
+  showAssistantPhone(id);
+  const { route, page } = phoneNavigationStore.get();
+  if (route !== "messages" && page?.kind !== "room") openPhone("messages");
 }
 
 function present(nav: PhoneNavigation, saved?: Partial<Position>) {
@@ -122,6 +130,14 @@ export function launchPhoneSection(route: PhoneTab | SourceFocus, assistantId = 
     command: command?.key === key && open && !returnTo
       ? command : { key, view, position: position(), collapse: !open, returnTo },
   });
+}
+
+/** Connection and subscription edits are owner-scoped. Borrow the main phone
+ * explicitly and restore the caller and its scroll/draft context on Back. */
+export function startPhoneSourceSetup(setup: SourceFocus) {
+  launchPhoneSection(setup, "main");
+  const { command } = phoneNavigationStore.get();
+  if (command) phoneNavigationStore.set({ command: { ...command, setup } });
 }
 
 export function openPartnerPage(page: PartnerPage) {

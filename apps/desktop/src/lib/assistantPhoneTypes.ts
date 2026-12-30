@@ -6,6 +6,7 @@
  * the owner explicitly confirms "带到主对话".
  */
 import type { AssistantConnectorConfig, AssistantItem } from "@herdr-pocket/protocol";
+import { threadAccount } from "./phoneInbox";
 import type { SocialBrandId } from "../components/SocialBrandIcons";
 
 export type AssistantPhoneChannel = "feishu" | "wechat" | "qq" | "dingtalk" | "wecom";
@@ -92,6 +93,9 @@ export interface AssistantPhoneThread {
   bindingId?: string;
   bindingVersion?: number;
   connectorId?: string;
+  roomId?: string;
+  externalThreadId?: string;
+  topicReplyToMessageId?: string;
   /** Source time for merging channels. Display labels are not sortable across days. */
   lastMessageAt?: number;
   accountDisplayName?: string;
@@ -145,6 +149,7 @@ export interface AssistantPhoneWakeGuards {
   bodyWidth: number;
   hasOpenModal: boolean;
   isComposingMain: boolean;
+  isComposingPhone?: boolean;
   isImeActive: boolean;
   isOwnerEditingApproval: boolean;
   isOwnerInTakeover: boolean;
@@ -189,6 +194,8 @@ export interface AssistantPhoneState {
   liveActivity: AssistantPhoneLiveActivity | null;
   seenOpSeqByOpId: Record<string, number>;
   runningOps?: Record<string, AssistantPhoneLiveActivity>;
+  /** Per-assistant retained terminal activity traces (sent/failed/unverified/settled), newest first. */
+  recentTracesByAssistant?: Record<string, AssistantPhoneLiveActivity[]>;
   dismissedTurnIds: Record<string, true>;
   hoverPaused: boolean;
   lastCloseWasManual: boolean;
@@ -204,6 +211,7 @@ export const ASSISTANT_PHONE_MODAL_BREAKPOINT = 820;
 export const ASSISTANT_PHONE_LEFT_OFFSET = 12;
 export const ASSISTANT_PHONE_GAP = 16;
 export const ASSISTANT_PHONE_RECEIPT_HOLD_MS = 3_000;
+export const ASSISTANT_PHONE_TRACE_LIMIT_PER_ASSISTANT = 12;
 
 export interface AssistantPhoneLayout {
   mode: "closed" | "docked" | "modal";
@@ -347,13 +355,14 @@ export function makePhoneIsolationKey(parts: {
   assistantGeneration?: number | string;
   bindingId?: string;
   bindingVersion?: number;
+  connectorId?: string;
   threadId: string;
 }): string {
-  const ws = parts.workspaceId || "default";
-  const gen = parts.assistantGeneration ?? 1;
-  const bid = parts.bindingId || "default";
-  const bver = parts.bindingVersion ?? 1;
-  return JSON.stringify([ws, parts.assistantId, gen, bid, bver, parts.threadId]);
+  // Missing keys serialize as null, not as a valid account id or version.
+  return JSON.stringify([
+    parts.workspaceId, parts.assistantId, parts.assistantGeneration,
+    parts.bindingId, parts.bindingVersion, parts.connectorId, parts.threadId,
+  ]);
 }
 
 export function extractConnectedSocialChannels(
@@ -391,17 +400,9 @@ export function extractSocialPhoneAccounts(
     } else if (c.liveState === "failed" || c.liveState === "expired" || c.lastTestOk === false) {
       liveState = "error";
     }
-    let unreadCount = 0;
-    let pendingCount = 0;
-    for (const t of threads) {
-      if (t.assistantId !== assistantId) continue;
-      if (t.channel === c.kind && (t.bindingId ? t.bindingId === c.id : connectors?.filter(other => other.kind === c.kind).length === 1)) {
-        unreadCount += Math.max(0, t.unreadCount);
-        if (t.pendingApproval && !t.pendingApproval.resolved) pendingCount += 1;
-      }
-    }
     accounts.push({
       id: c.id,
+      connectorId: c.id,
       assistantId,
       channel: c.kind,
       channelLabel: channelLabelOf(c.kind),
@@ -410,9 +411,16 @@ export function extractSocialPhoneAccounts(
       liveState,
       liveError: c.liveError || (c.lastTestOk === false ? c.lastTestMessage : undefined),
       enabled: c.enabled !== false,
-      unreadCount,
-      pendingCount,
+      unreadCount: 0,
+      pendingCount: 0,
     });
+  }
+  // Resolve against the complete roster, exactly as the account filter does.
+  for (const thread of threads) {
+    const account = threadAccount(thread, accounts);
+    if (!account) continue;
+    account.unreadCount += Math.max(0, thread.unreadCount);
+    if (thread.pendingApproval && !thread.pendingApproval.resolved) account.pendingCount++;
   }
   return accounts;
 }
@@ -472,8 +480,15 @@ export function deriveLivePhoneThreadsFromItems(
     const origin = item.origin;
     if (!origin || !isAssistantPhoneChannel(origin.channel)) continue;
     const channel = origin.channel;
-    const bindingId = origin.connectorId || channel;
-    const threadKey = JSON.stringify([channel, bindingId, origin.threadId || origin.senderId || bindingId]);
+    const connectorId = origin.connectorId?.trim() || undefined;
+    // Legacy mirrors use the connector as their only binding identity. Never invent one.
+    const bindingId = connectorId;
+    const chatType = origin.chatType === "group" || origin.chatType === "thread" ? origin.chatType : "dm";
+    const room = origin.threadId?.trim();
+    const peer = origin.chatType === "dm" && origin.senderId?.trim();
+    // A sender may post to multiple rooms. Without a room or a direct peer, keep messages separate.
+    const target = room ? ["room", room] : peer ? ["peer", peer] : ["item", item.id];
+    const threadKey = JSON.stringify([assistantId, channel, connectorId, chatType, ...target]);
     const ts = typeof item.ts === "number" && Number.isFinite(item.ts) ? item.ts : Date.now();
     const d = new Date(ts);
     const timeLabel = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
@@ -487,14 +502,14 @@ export function deriveLivePhoneThreadsFromItems(
     let thread = byKey.get(threadKey);
     if (!thread) {
       const chLabel = origin.channelLabel || channelLabelOf(channel);
-      const chatType = origin.chatType === "group" || origin.chatType === "thread" ? origin.chatType : "dm";
       const title =
         origin.sender?.trim() || (chatType === "group" || chatType === "thread" ? `${chLabel}群聊` : `${chLabel}私聊`);
       thread = {
         id: threadKey,
-        isolationKey: makePhoneIsolationKey({ assistantId, bindingId, threadId: threadKey }),
+        isolationKey: makePhoneIsolationKey({ assistantId, bindingId, connectorId, threadId: threadKey }),
         assistantId,
         bindingId,
+        connectorId,
         channel,
         channelLabel: chLabel,
         title,
@@ -546,6 +561,7 @@ export function shouldAutoExpandPhoneForActivity(
   if (
     guards.hasOpenModal ||
     guards.isComposingMain ||
+    guards.isComposingPhone ||
     guards.isImeActive ||
     guards.isOwnerEditingApproval ||
     guards.isOwnerInTakeover ||

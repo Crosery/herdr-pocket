@@ -29,6 +29,12 @@ export interface FeishuScenarioDispatcherDeps {
   telemetry: FeishuHandoffTelemetry;
   buildCandidateCard: (binding: FeishuBindingRecord, policy: FeishuRoomPolicyRecord, mentionedDirectly: boolean) => ArbiterCandidatePublicCard;
   trackAsync: (task: Promise<void>) => void;
+  isSocialThreadTakenOver?: (scope: { assistantId: string; bindingId: string; roomId: string; externalThreadId?: string }) => boolean;
+  isSocialMessageRecalled?: (scope: { bindingId: string; connectorId?: string; roomId: string; messageId: string }) => boolean;
+  recordSocialOutbound?: (input: {
+    assistantId: string; bindingId: string; connectorId: string; roomId: string; externalThreadId?: string;
+    chatType: "group" | "thread" | "dm"; senderName: string; text: string; externalMessageId: string; replyToMessageId: string;
+  }) => void;
   notifyOwnerEscalation?: (info: {
     bindingId: string;
     roomId: string;
@@ -44,6 +50,16 @@ export class FeishuScenarioDispatcher {
 
   constructor(deps: FeishuScenarioDispatcherDeps) {
     this.deps = deps;
+  }
+
+  private isSourceRecalled(binding: FeishuBindingRecord, roomId: string, targetMessageId: string, rootMessageId?: string): boolean {
+    const ids = rootMessageId && rootMessageId !== targetMessageId ? [targetMessageId, rootMessageId] : [targetMessageId];
+    for (const mid of ids) {
+      if (!mid) continue;
+      if (this.deps.contextStore.isMessageRecalled(binding.authDomain, roomId, mid)) return true;
+      if (this.deps.isSocialMessageRecalled?.({ bindingId: binding.bindingId, connectorId: binding.connectorId, roomId, messageId: mid })) return true;
+    }
+    return false;
   }
 
   async executeArbitratedDecision(input: {
@@ -65,6 +81,7 @@ export class FeishuScenarioDispatcher {
     if (decision.action === "escalate_owner") {
       const speaker = (decision.speakerBindingId ? candidatesByBindingId.get(decision.speakerBindingId) : undefined) ?? candidatesByBindingId.values().next().value;
       if (!speaker) return;
+      if (this.isSourceRecalled(speaker.binding, roomId, messageId, rootId)) return;
       const approval = this.deps.store.createPendingApproval({
         bindingId: speaker.binding.bindingId,
         roomId,
@@ -85,10 +102,15 @@ export class FeishuScenarioDispatcher {
 
     const speaker = decision.speakerBindingId ? candidatesByBindingId.get(decision.speakerBindingId) : undefined;
     if (!speaker) return;
+    const speakerAssistantId = speaker.binding.targetKind === "project" && speaker.binding.botId ? speaker.binding.botId : "main";
+    if (this.deps.isSocialThreadTakenOver?.({ assistantId: speakerAssistantId, bindingId: speaker.binding.bindingId, roomId, externalThreadId: threadId })) {
+      return;
+    }
     const api = this.deps.feishuBridge.getApiClient(speaker.binding.connectorId);
     if (!api) return;
 
     if (decision.action === "react_only" && decision.reaction) {
+      if (this.isSourceRecalled(speaker.binding, roomId, messageId, rootId)) return;
       const recheck = this.deps.loopGuard.preSendRecheck({
         bindingId: speaker.binding.bindingId,
         expectedBindingVersion: speaker.binding.bindingVersion,
@@ -142,6 +164,7 @@ export class FeishuScenarioDispatcher {
       });
 
       if (stage2.outcome === "silent") return;
+      if (this.isSourceRecalled(speaker.binding, roomId, messageId, rootId)) return;
 
       if (stage2.outcome === "needs_approval") {
         const approval = this.deps.store.createPendingApproval({
@@ -173,6 +196,7 @@ export class FeishuScenarioDispatcher {
         speaker: speaker.binding,
         api,
         roomId,
+        ...(threadId ? { threadId } : {}),
         targetMessageId: messageId,
         rootMessageId: rootId ?? messageId,
         replyInThread: pinInThread,
@@ -416,6 +440,7 @@ export class FeishuScenarioDispatcher {
     speaker: FeishuBindingRecord;
     api: FeishuApiClient;
     roomId: string;
+    threadId?: string;
     targetMessageId: string;
     rootMessageId: string;
     replyInThread: boolean;
@@ -430,6 +455,11 @@ export class FeishuScenarioDispatcher {
       requireBotToBot: input.requireBotToBot,
     });
     if (!preSend.allowed) return null;
+    if (this.isSourceRecalled(input.speaker, input.roomId, input.targetMessageId, input.rootMessageId)) return null;
+    const speakerAssistantId = input.speaker.targetKind === "project" && input.speaker.botId ? input.speaker.botId : "main";
+    if (this.deps.isSocialThreadTakenOver?.({ assistantId: speakerAssistantId, bindingId: input.speaker.bindingId, roomId: input.roomId, ...(input.threadId ? { externalThreadId: input.threadId } : {}) })) {
+      return null;
+    }
 
     const qps = this.deps.loopGuard.checkAndReserveSharedRoomQps(input.roomId);
     if (!qps.allowed) await new Promise((r) => setTimeout(r, qps.retryAfterMs));
@@ -453,30 +483,50 @@ export class FeishuScenarioDispatcher {
           ...(input.replyInThread ? { replyInThread: true } : {}),
           uuid: i === 0 ? slotRes.slot.requestUuid : `${slotRes.slot.requestUuid}_c${i}`,
         });
-        if (i === 0) firstResult = res;
+        const chunkMid = typeof res?.messageId === "string" ? res.messageId.trim() : "";
+        if (!chunkMid) {
+          this.deps.store.finalizePublishSlot(slotRes.slot.slotKey, "failed");
+          return null;
+        }
+        if (i === 0) firstResult = { ...res, messageId: chunkMid };
       }
-      this.deps.store.finalizePublishSlot(slotRes.slot.slotKey, "sent", firstResult?.messageId, firstResult?.threadId);
+      if (!firstResult?.messageId) {
+        this.deps.store.finalizePublishSlot(slotRes.slot.slotKey, "failed");
+        return null;
+      }
+      this.deps.store.finalizePublishSlot(slotRes.slot.slotKey, "sent", firstResult.messageId, firstResult.threadId);
       this.deps.store.recordRateEvent(input.speaker.bindingId, input.roomId, input.requireBotToBot ? "handoff" : "reply");
       this.deps.feishuBridge.markRuntimeOutbound(input.speaker.connectorId);
 
-      if (firstResult?.messageId) {
-        const policy = this.deps.store.getRoomPolicy(input.speaker.bindingId, input.roomId);
-        const card = policy ? this.deps.buildCandidateCard(input.speaker, policy, false) : null;
-        this.deps.contextStore.recordMessage({
-          authDomain: input.speaker.authDomain,
-          roomId: input.roomId,
-          ...(firstResult.threadId ? { threadId: firstResult.threadId } : {}),
-          rootId: input.rootMessageId,
-          parentId: input.targetMessageId,
-          messageId: firstResult.messageId,
-          senderKind: "bot",
-          senderId: input.speaker.botOpenId || input.speaker.appId,
-          senderLabel: card?.displayName ?? input.speaker.feishuName ?? input.speaker.bindingId,
-          senderAppId: input.speaker.appId,
-          text: input.text,
-          visibleToBindingId: input.speaker.bindingId,
-        });
-      }
+      const policy = this.deps.store.getRoomPolicy(input.speaker.bindingId, input.roomId);
+      const card = policy ? this.deps.buildCandidateCard(input.speaker, policy, false) : null;
+      const senderLabel = card?.displayName ?? input.speaker.feishuName ?? input.speaker.bindingId;
+      this.deps.contextStore.recordMessage({
+        authDomain: input.speaker.authDomain,
+        roomId: input.roomId,
+        ...(firstResult.threadId ? { threadId: firstResult.threadId } : {}),
+        rootId: input.rootMessageId,
+        parentId: input.targetMessageId,
+        messageId: firstResult.messageId,
+        senderKind: "bot",
+        senderId: input.speaker.botOpenId || input.speaker.appId,
+        senderLabel,
+        senderAppId: input.speaker.appId,
+        text: input.text,
+        visibleToBindingId: input.speaker.bindingId,
+      });
+      this.deps.recordSocialOutbound?.({
+        assistantId: speakerAssistantId,
+        bindingId: input.speaker.bindingId,
+        connectorId: input.speaker.connectorId,
+        roomId: input.roomId,
+        ...(input.threadId ? { externalThreadId: input.threadId } : {}),
+        chatType: input.threadId ? "thread" : "group",
+        senderName: senderLabel,
+        text: input.text,
+        externalMessageId: firstResult.messageId,
+        replyToMessageId: input.targetMessageId,
+      });
       return firstResult;
     } catch {
       this.deps.store.finalizePublishSlot(slotRes.slot.slotKey, "failed");

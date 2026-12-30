@@ -3,6 +3,7 @@ import type { Agent, AssistantTraceStep } from "@herdr-pocket/protocol";
 import { isMockServer } from "./mock";
 import { rpcCall } from "./relay";
 import { settingsStore } from "./store";
+import { userStopFields } from "./assistantStopReceipt";
 
 export type AssistantDriverMode = "model" | "agent";
 
@@ -165,7 +166,7 @@ export async function stopAgentDriverTurn(
     );
     return {
       ...m,
-      text: m.text.trim() ? m.text : "已停止当前回复。",
+      ...userStopFields(m.text),
       streaming: false,
       thinkingStreaming: false,
       ...(finalizedTrace ? { traceSteps: finalizedTrace } : {}),

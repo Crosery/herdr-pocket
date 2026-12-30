@@ -78,6 +78,7 @@ export const FEISHU_HANDOFF_LEDGER_DDL = `
     sender_kind TEXT NOT NULL,
     sender_id TEXT,
     mentioned_bot INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending',
     received_at INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_feishu_inbox_msg ON feishu_inbox_receipts (auth_domain, room_id, message_id);
@@ -159,6 +160,7 @@ export class FeishuHandoffLedger {
   private readonly atomic: <T>(fn: () => T) => T;
   private readonly withRetry: <T>(fn: () => T) => T;
   private readonly now: () => number;
+  private readonly inFlightReceipts = new Set<string>();
 
   constructor(deps: {
     db: DatabaseSync;
@@ -170,6 +172,14 @@ export class FeishuHandoffLedger {
     this.atomic = deps.atomic;
     this.withRetry = deps.withRetry;
     this.now = deps.now;
+    this.ensureReceiptStatusColumn();
+  }
+
+  private ensureReceiptStatusColumn(): void {
+    const cols = this.db.prepare("PRAGMA table_info(feishu_inbox_receipts)").all() as Array<{ name?: string }>;
+    if (cols.length > 0 && !cols.some((c) => c.name === "status")) {
+      this.db.exec("ALTER TABLE feishu_inbox_receipts ADD COLUMN status TEXT NOT NULL DEFAULT 'processed'");
+    }
   }
 
   recordInboxReceipt(input: {
@@ -184,21 +194,49 @@ export class FeishuHandoffLedger {
     mentionedBot: boolean;
   }): { inserted: boolean; receiptKey: string } {
     const receiptKey = `${input.authDomain}/${input.bindingId}@v${input.bindingVersion}/${input.messageId}`;
-    return this.withRetry(() => {
-      const res = this.db
+    if (this.inFlightReceipts.has(receiptKey)) {
+      return { inserted: false, receiptKey };
+    }
+    return this.atomic(() => {
+      const existing = this.db
+        .prepare("SELECT status FROM feishu_inbox_receipts WHERE receipt_key = ?")
+        .get(receiptKey) as { status?: string } | undefined;
+      if (existing) {
+        if (existing.status === "pending") {
+          this.db
+            .prepare("UPDATE feishu_inbox_receipts SET received_at = ? WHERE receipt_key = ?")
+            .run(this.now(), receiptKey);
+          this.inFlightReceipts.add(receiptKey);
+          return { inserted: true, receiptKey };
+        }
+        return { inserted: false, receiptKey };
+      }
+      this.db
         .prepare(
-          `INSERT OR IGNORE INTO feishu_inbox_receipts (
+          `INSERT INTO feishu_inbox_receipts (
             receipt_key, auth_domain, binding_id, binding_version, room_id, message_id,
-            thread_id, sender_kind, sender_id, mentioned_bot, received_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            thread_id, sender_kind, sender_id, mentioned_bot, status, received_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
         )
         .run(
           receiptKey, input.authDomain, input.bindingId, input.bindingVersion, input.roomId,
           input.messageId, input.threadId ?? null, input.senderKind, input.senderId ?? null,
           input.mentionedBot ? 1 : 0, this.now(),
         );
-      return { inserted: Number(res.changes ?? 0) > 0, receiptKey };
+      this.inFlightReceipts.add(receiptKey);
+      return { inserted: true, receiptKey };
     });
+  }
+
+  markInboxReceiptProcessed(receiptKey: string): void {
+    this.inFlightReceipts.delete(receiptKey);
+    this.withRetry(() => {
+      this.db.prepare("UPDATE feishu_inbox_receipts SET status = 'processed' WHERE receipt_key = ?").run(receiptKey);
+    });
+  }
+
+  releaseInboxReceiptInFlight(receiptKey: string): void {
+    this.inFlightReceipts.delete(receiptKey);
   }
 
   tryClaimArbitration(input: {

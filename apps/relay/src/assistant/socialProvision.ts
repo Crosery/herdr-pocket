@@ -181,9 +181,8 @@ export function isSocialQrPlatform(value: unknown): value is SocialQrPlatform {
 }
 
 function buildAttemptScopeKey(platform: SocialQrPlatform, target?: SocialProvisionTargetOptions): string {
-  if (!target?.targetKind && !target?.targetBotId && target?.botGeneration === undefined) {
-    return platform;
-  }
+  if (platform === "feishu" && (!target?.targetKind || target.targetKind === "main")) return "feishu:main";
+  if (!target?.targetKind && !target?.targetBotId && target?.botGeneration === undefined) return platform;
   return `${platform}:${target.targetKind ?? "main"}:${target.targetBotId ?? ""}:${target.botGeneration ?? 1}`;
 }
 

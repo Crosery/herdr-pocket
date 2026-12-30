@@ -1,5 +1,19 @@
-import { isH5Web } from "./bridge";
+import { isH5Web, isHarmonyClient } from "./bridge";
 import { createStore } from "./store";
+
+const HARMONY_KEYBOARD_STYLE_ID = "pocket-harmony-keyboard-css";
+const HARMONY_KEYBOARD_CSS =
+  'html[data-client="harmony"][data-kb-open="true"]{--safe-bottom:0px;}' +
+  'html[data-client="harmony"][data-kb-open="true"] body,html[data-client="harmony"][data-kb-open="true"] #root{' +
+  "min-height:0;height:var(--h5-vv-height,calc(100dvh - var(--harmony-kb-height,0px)));bottom:auto;overscroll-behavior-y:none;}";
+
+function ensureHarmonyKeyboardStyle(doc: Document): void {
+  if (!doc.head || doc.getElementById(HARMONY_KEYBOARD_STYLE_ID)) return;
+  const style = doc.createElement("style");
+  style.id = HARMONY_KEYBOARD_STYLE_ID;
+  style.textContent = HARMONY_KEYBOARD_CSS;
+  doc.head.appendChild(style);
+}
 
 interface BeforeInstallPromptEvent extends Event {
   prompt(): Promise<void>;
@@ -181,17 +195,21 @@ function readNativeSafeAreaInsets(): { top: number; bottom: number } {
   }
 }
 
-/** Syncs PWA standalone state, iOS safe-area/keyboard layout, captures install prompt events, registers `./sw.js`, and silently follows upstream H5 updates. */
+/** Syncs PWA standalone state, iOS/Harmony safe-area & soft-keyboard layout, install prompts, `./sw.js`, and upstream H5 updates. */
 export function initH5Pwa(opts?: { canReloadNow?: () => boolean }): () => void {
-  if (!isH5Web() || typeof window === "undefined" || typeof document === "undefined") {
+  const h5 = isH5Web();
+  const harmony = isHarmonyClient();
+  if ((!h5 && !harmony) || typeof window === "undefined" || typeof document === "undefined") {
     return () => {};
   }
 
-  canReloadHook = opts?.canReloadNow ?? null;
+  canReloadHook = h5 ? (opts?.canReloadNow ?? null) : null;
   const root = document.documentElement;
+  if (harmony) ensureHarmonyKeyboardStyle(document);
 
   let appliedFallbackSafe = false;
   const syncSafeAreaFallback = (standalone: boolean) => {
+    if (harmony) return;
     const ua = navigator.userAgent || "";
     const isIosPhone = /iPhone|iPod/i.test(ua);
     const maxDim = Math.max(window.screen?.width ?? 0, window.screen?.height ?? 0);
@@ -234,6 +252,8 @@ export function initH5Pwa(opts?: { canReloadNow?: () => boolean }): () => void {
 
   let lastLandscape = window.innerWidth > window.innerHeight;
   let baselineHeight = Math.max(window.innerHeight || 0, window.visualViewport?.height || 0);
+  let nativeHarmonyKbHeight = 0;
+  let nativeHarmonyKbOpen = false;
   let blurTimer: number | null = null;
   let orientTimer: number | null = null;
 
@@ -249,9 +269,16 @@ export function initH5Pwa(opts?: { canReloadNow?: () => boolean }): () => void {
 
     const editableFocused = isEditableTarget(document.activeElement);
     const heightDelta = baselineHeight - vvHeight;
-    if (editableFocused && heightDelta > 110) {
+    if (harmony && nativeHarmonyKbOpen && nativeHarmonyKbHeight > 0) {
+      const effectiveHeight = Math.max(120, Math.round(Math.min(vvHeight, baselineHeight - nativeHarmonyKbHeight)));
+      root.setAttribute("data-kb-open", "true");
+      root.style.setProperty("--harmony-kb-height", `${Math.round(nativeHarmonyKbHeight)}px`);
+      root.style.setProperty("--h5-vv-height", `${effectiveHeight}px`);
+      if (window.scrollY !== 0 || vvOffsetTop > 0) window.scrollTo(0, 0);
+    } else if (editableFocused && heightDelta > 110) {
       root.setAttribute("data-kb-open", "true");
       root.style.setProperty("--h5-vv-height", `${Math.round(vvHeight)}px`);
+      if (harmony) root.style.setProperty("--harmony-kb-height", `${Math.round(heightDelta)}px`);
       if (window.scrollY !== 0 || vvOffsetTop > 0) {
         window.scrollTo(0, 0);
       }
@@ -259,12 +286,25 @@ export function initH5Pwa(opts?: { canReloadNow?: () => boolean }): () => void {
       const wasOpen = root.getAttribute("data-kb-open") === "true";
       root.removeAttribute("data-kb-open");
       root.style.removeProperty("--h5-vv-height");
+      if (harmony) root.style.removeProperty("--harmony-kb-height");
       if (wasOpen && (window.scrollY !== 0 || vvOffsetTop > 0)) {
         window.scrollTo(0, 0);
       }
     }
     syncSafeAreaFallback(detectStandaloneDisplay());
   };
+
+  const applyHarmonyKeyboard = (heightPx: number, open: boolean) => {
+    const clean = Number.isFinite(heightPx) && heightPx > 0 ? Math.round(heightPx) : 0;
+    nativeHarmonyKbOpen = Boolean(open && clean > 0);
+    nativeHarmonyKbHeight = nativeHarmonyKbOpen ? clean : 0;
+    updateViewportMetrics();
+  };
+  if (harmony) {
+    window.__POCKET_SET_KEYBOARD__ = applyHarmonyKeyboard;
+    const initialKb = window.PocketHarmony?.getKeyboardHeight?.() ?? 0;
+    if (initialKb > 0) applyHarmonyKeyboard(initialKb, true);
+  }
 
   const onViewportResize = () => updateViewportMetrics();
   const onFocusIn = () => updateViewportMetrics();
@@ -313,10 +353,11 @@ export function initH5Pwa(opts?: { canReloadNow?: () => boolean }): () => void {
   window.addEventListener("appinstalled", onAppInstalled);
 
   let swReg: ServiceWorkerRegistration | null = null;
-  const swContainer = window.isSecureContext && "serviceWorker" in navigator ? navigator.serviceWorker : null;
+  const swContainer = h5 && window.isSecureContext && "serviceWorker" in navigator ? navigator.serviceWorker : null;
   const hadController = Boolean(swContainer?.controller);
 
   const checkUpstream = (force = false) => {
+    if (!h5) return;
     void swReg?.update().catch(() => {});
     void checkAndApplyH5Update({ force });
   };
@@ -365,16 +406,21 @@ export function initH5Pwa(opts?: { canReloadNow?: () => boolean }): () => void {
       .catch(() => {});
   }
 
-  const bootTimer = window.setTimeout(() => {
-    void checkAndApplyH5Update({ force: false });
-  }, 2_500);
+  const bootTimer = h5
+    ? window.setTimeout(() => {
+        void checkAndApplyH5Update({ force: false });
+      }, 2_500)
+    : null;
 
   return () => {
     canReloadHook = null;
+    if (harmony && window.__POCKET_SET_KEYBOARD__ === applyHarmonyKeyboard) {
+      window.__POCKET_SET_KEYBOARD__ = undefined;
+    }
     if (safeRaf && typeof window.cancelAnimationFrame === "function") window.cancelAnimationFrame(safeRaf);
     if (blurTimer !== null) window.clearTimeout(blurTimer);
     if (orientTimer !== null) window.clearTimeout(orientTimer);
-    window.clearTimeout(bootTimer);
+    if (bootTimer !== null) window.clearTimeout(bootTimer);
     window.visualViewport?.removeEventListener("resize", onViewportResize);
     window.visualViewport?.removeEventListener("scroll", onViewportResize);
     window.removeEventListener("resize", onViewportResize);

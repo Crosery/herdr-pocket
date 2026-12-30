@@ -308,14 +308,15 @@ describe("T-053: Main AssistantSettings 4-tab topbar, style card, and upgraded M
     assert.equal(reversed.length, 1);
     assert.equal(reversed[0]!.primary.id, "dup-a");
 
-    // Full Memory Studio SSR includes quick-add, semantic categories, auto-memory status, duplicate banner, and privacy notice
+    // Full Memory Studio SSR includes unified create button, compact overview disclosure with semantic categories, auto-memory status, duplicate banner, and privacy notice
     const prevMem = assistantMemoryStore.get();
     try {
       assistantMemoryStore.set({ ...prevMem, nodes: [...res.nodes, dupA, dupB] });
       const html = render(h(ToastProvider, null, h(AssistantMemoryPane)));
       for (const id of [
-        "memory-quick-add-form",
-        "memory-quick-add-input",
+        "memory-create-btn",
+        "memory-overview-disclosure",
+        "memory-overview-toggle",
         "memory-studio-category-bar",
         "memory-studio-cat-all",
         "memory-studio-cat-preference",
@@ -738,9 +739,9 @@ describe("Real Headless Chrome E2E: Collab unified popover + AssistantSettings 4
       await cdp.eval(`document.querySelector('[data-testid="assistant-style-toggle-btn"]').click(); true`);
       await cdp.waitUntil(`Boolean(document.querySelector('[data-testid="assistant-style-instruction-input"]'))`, "style input expanded");
 
-      // 3. Switch to Memory Studio tab, test quick-add, category filter, inline edit, duplicate merge, Light & Dark overflow=0
+      // 3. Switch to Memory Studio tab, test unified inline create, category filter, inline edit, duplicate merge, Light & Dark overflow=0
       await cdp.eval(`window.__setTab("memories"); true`);
-      await cdp.waitUntil(`Boolean(document.querySelector('[data-testid="memory-quick-add-input"]'))`, "memory quick-add");
+      await cdp.waitUntil(`Boolean(document.querySelector('[data-testid="memory-create-btn"]'))`, "memory create button");
 
       for (const theme of ["light", "dark"] as const) {
         await cdp.eval(`window.__setTheme(${JSON.stringify(theme)}); new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);
@@ -748,18 +749,26 @@ describe("Real Headless Chrome E2E: Collab unified popover + AssistantSettings 4
         assert.ok(overflow <= 1, `[${theme}] horizontal overflow: ${overflow}px`);
       }
 
-      // Quick-add a rule memory
+      // Open unified inline create form and add a rule memory
+      await cdp.eval(`document.querySelector('[data-testid="memory-create-btn"]').click(); true`);
+      await cdp.waitUntil(`Boolean(document.querySelector('#amm-fact-input'))`, "inline create form open");
       await cdp.eval(`(() => {
-        const input = document.querySelector('[data-testid="memory-quick-add-input"]');
-        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+        const input = document.querySelector('#amm-fact-input');
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set;
         setter.call(input, '正式发版前必须跑完整验收测试');
         input.dispatchEvent(new Event('input', { bubbles: true }));
         return true;
       })()`);
-      await cdp.eval(`document.querySelector('[data-testid="memory-quick-add-submit"]').click(); true`);
-      await cdp.waitUntil(`(document.querySelector('[data-testid="memory-stats-summary"]')?.textContent || '').includes('13 条记忆')`, "13 memories after quick-add");
+      await cdp.eval(`document.querySelector('[data-testid="memory-form-submit"]').click(); true`);
+      await cdp.waitUntil(`(document.querySelector('[data-testid="memory-stats-summary"]')?.textContent || '').includes('13 条记忆')`, "13 memories after create");
 
-      // Filter by 工作规则
+      // Expand compact overview disclosure & filter by 工作规则
+      await cdp.eval(`(() => {
+        const d = document.querySelector('[data-testid="memory-overview-disclosure"]');
+        if (d && !d.open) document.querySelector('[data-testid="memory-overview-toggle"]')?.click();
+        return true;
+      })()`);
+      await cdp.waitUntil(`Boolean(document.querySelector('[data-testid="memory-studio-cat-rule"]')?.getBoundingClientRect()?.height)`, "category bar expanded");
       await cdp.eval(`document.querySelector('[data-testid="memory-studio-cat-rule"]').click(); true`);
       const ruleText = await cdp.eval<string>(`document.querySelector('[data-testid="assistant-memory-list"]')?.textContent || ''`);
       assert.match(ruleText, /正式发版前必须跑完整验收测试/);

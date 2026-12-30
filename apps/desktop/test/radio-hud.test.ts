@@ -34,15 +34,13 @@ const roster = [main, ...Array.from({length:31}, (_,i)=>member("member"+i, "助�
 function Stage({partners,tucked,many,exclusive=false}) {
   const body = useRef(null);
   useAssistantBannerSlot(body,exclusive,exclusive ? "none" : "card",0);
-  const [phone, setPhone] = useState(undefined);
   const [drawer, setDrawer] = useState(null);
   const [card, setCard] = useState(false);
   const [restored, setRestored] = useState(false);
   const toggle = () => setCard(old => !old);
   return h("div", {className:"v3-assistant-stage is-centered-dot"},
     h(AssistantHeader, {drawer, showCard:card, toggleCard:toggle, onCall:()=>window.action="call", openTasks:()=>window.action="calendar",
-      selectSpace:space=>{setPhone(undefined); setDrawer(space==="chat"?null:space);},
-      teaHouseEnabled:partners, teaUnread:partners ? 1 : 0, phoneSection:phone, onSelectPhone:setPhone,
+      selectSpace:space=>setDrawer(space==="chat"?null:space),
       tuckedBrowserLabel:tucked && !restored ? "展开浮窗" : null, onRestoreTuckedBrowser:()=>setRestored(true)}),
     h("div", {ref:body, className:"v3-asst-body is-centered"+(exclusive?" is-exclusive":""), "data-anchor-fit":"full", "data-rail":"none"},
       h(AssistantPartyRail,{assistants:many ? roster : partners ? [main,side] : [main], onSelect:id=>window.opened=id,
@@ -159,7 +157,8 @@ window.inspect = async () => {
       Math.abs(tools.right-bar.right+parseFloat(getComputedStyle(header).paddingRight))<1,
     overrun:tools.right-innerWidth,
     seats:[seat.offsetWidth,seat.offsetHeight,slot.offsetWidth,slot.offsetHeight,one(".asst-party-portrait").offsetWidth],
-    latched:one(".asst-party-latch").offsetWidth>0 && getComputedStyle(one(".asst-party-latch")).pointerEvents==="none",
+    solo:seat.dataset.solo==="1" && slot.dataset.testid==="assistant-phone-ear" && Boolean(one(".asst-party-portrait svg")),
+    earBadge:one('[data-testid="assistant-phone-ear-badge"]')?.textContent ?? null,
     frame:[nav.offsetWidth,nav.offsetHeight,selected.offsetWidth,selected.offsetHeight],
     active:getComputedStyle(indicator).backgroundColor, stage:getComputedStyle(panel).backgroundColor,
     lights:chip.map(el=>getComputedStyle(el.querySelector(".asst-inline-dot")).backgroundColor),
@@ -185,7 +184,7 @@ test("radio HUD: true tab registration, portrait seats, reachable labels and sta
       await page.setViewport(width,height);
       for (const theme of ["light","dark"]) for (const partners of [false,true]) {
         await page.evalJson(`run("${theme}",${partners},${scale})`);
-        const cases = [["memories","记忆"],["abilities","能力"], ...(partners ? [["teahouse","伙伴"]] : []), ["chat","对话"]];
+        const cases = [["memories","记忆"],["abilities","能力"], ["chat","对话"]];
         for (const [id,label] of cases) {
           await click("assistant-"+id+"-btn");
           const state = await page.evalJson("inspect()");
@@ -198,14 +197,14 @@ test("radio HUD: true tab registration, portrait seats, reachable labels and sta
           assert.equal(state.barColor,state.stage);
           assert.deepEqual(state.groups,[["发起通话","assistant-open-tasks-btn","assistant-profile-toggle"],["assistant-inline-config-btn","更多"]]);
           assert.deepEqual(state.divider,[1,14]);
-          assert.deepEqual(state.labeled,width<780 ? [] : (partners ? ["对话","记忆","能力","伙伴"] : ["对话","记忆","能力"]));
+          assert.deepEqual(state.labeled,width<780 ? [] : ["对话","记忆","能力"]);
           assert.ok(state.offset<1, "moving insert must match selected key: "+[width,theme,label,state.offset]);
           const key = width<780 ? 28 : 76;
-          assert.deepEqual(state.frame,[(partners ? 4 : 3)*(key+4)+4,36,key,28]);
+          assert.deepEqual(state.frame,[3*(key+4)+4,36,key,28]);
           assert.deepEqual(state.seats.slice(2),[40,40,32]);
           assert.equal(state.seats[0],44);
-          if (!partners) assert.equal(state.seats[1],44);
-          assert.equal(state.latched,true);
+          assert.equal(state.seats[1],44);
+          assert.equal(state.solo,true);
           assert.equal(state.scaled,true);
           assert.equal(state.surfaces[0],state.surfaces[1]);
           assert.deepEqual(state.borders,["0px","0px"]);
@@ -244,10 +243,13 @@ test("radio HUD: true tab registration, portrait seats, reachable labels and sta
     for (const width of [320,360,420,779,780]) {
       await page.setViewport(width,640);
       await page.evalJson(`run("dark",true,1.6,true,${width===420})`);
-      await click("assistant-teahouse-btn");
+      assert.equal(await page.evalJson('document.querySelectorAll(".v3-asst-switcher button").length'),3);
+      await click("assistant-abilities-btn");
+      await click("assistant-phone-ear");
+      assert.equal(await page.evalJson("window.opened"),"main");
       const state = await page.evalJson("inspect()");
-      assert.deepEqual(state.overflow,["+28","99+",true,true]);
-      assert.equal(state.labeled.length,width<780 ? 0 : 4);
+      assert.equal(state.solo,true);
+      assert.equal(state.labeled.length,width<780 ? 0 : 3);
       assert.ok(state.safe && state.overrun<=0 && state.offset<1,"overlay clearance and tab registration at "+width);
       assert.deepEqual(state.missed,[],[width,state.label,JSON.stringify(state.missed)].join(" "));
     }
@@ -285,6 +287,10 @@ test("split topbar rejects docking, divider-side count, portrait clearance and r
     const docking={tools,start:center.left,end:tools.right,safeLeft:0,actionCount:5,restored:false};
     const data={width,height:768,bar,center,items,docking,tabs,activeKey:tabs[1],indicator:tabs[1]};
     assert.equal(auditGeometry(data).offset,0);
+    if (count === 4) {
+      assert.throws(()=>auditAssistantNavigation(data),/three assistant/);
+      continue;
+    }
     assert.equal(auditAssistantNavigation(data).indicatorError,0);
     assert.throws(()=>auditGeometry({...data,docking:{...docking,safeLeft:center.left+0.25}}),/unsafe/);
     assert.throws(()=>auditGeometry({...data,docking:{...docking,start:center.left+1}}),/offset/);

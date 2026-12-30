@@ -49,6 +49,7 @@ describe("attentionCenter quiet-restored suppression (zero false '需要你处�
           status: "blocked",
           statusKind: "permission",
           statusNote: "Approve plan",
+          interaction: { kind: "permission", source: "terminal", prompt: "Approve plan" },
           restoredQuiet: true,
         }),
         makeAgent({
@@ -56,6 +57,7 @@ describe("attentionCenter quiet-restored suppression (zero false '需要你处�
           status: "blocked",
           statusKind: "question",
           statusNote: "Deploy now?",
+          interaction: { kind: "question", source: "terminal", prompt: "Deploy now?" },
         }),
       ],
       new Set(),
@@ -93,6 +95,7 @@ describe("attentionCenter quiet-restored suppression (zero false '需要你处�
           status: "blocked",
           statusKind: "permission",
           statusNote: "Allow write?",
+          interaction: { kind: "permission", source: "terminal", prompt: "Allow write?" },
           restoredQuiet: undefined,
         }),
       ],

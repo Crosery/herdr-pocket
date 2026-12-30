@@ -23,6 +23,10 @@ export interface CoalesceInboundItem {
   flushImmediately?: boolean;
   /** Logical handler identity allowing closures from the same ingress pipeline to coalesce safely. */
   handlerKey?: string;
+  /** Sender role aggregated across a coalesced burst (`owner` dominates `system` and `external`). */
+  senderRole?: "owner" | "external" | "system";
+  /** Mention flag aggregated across a coalesced burst (`true` if any item mentioned the bot). */
+  isMentioned?: boolean;
 }
 
 export interface CoalescedBatch<T = string> {
@@ -31,13 +35,21 @@ export interface CoalescedBatch<T = string> {
   origin: AssistantOrigin;
   parts: number;
   externalMessageIds: string[];
+  /** Aggregated senderRole across all merged items (`owner` if any item is from owner). */
+  senderRole?: "owner" | "external" | "system";
+  /** True if any merged item explicitly mentioned the assistant. */
+  isMentioned?: boolean;
+  /** True for non-final waiters in a merged burst so callers never send duplicate replies. */
+  coalescedFollower?: boolean;
   result?: T;
 }
 
 interface PendingBucket<T> {
   conversationKey: string;
+  senderScopeKey: string;
   firstEnqueuedAt: number;
   items: CoalesceInboundItem[];
+  dedupKeys: string[];
   timer: ReturnType<typeof setTimeout> | null;
   waiters: Array<{
     resolve: (val: CoalescedBatch<T>) => void;
@@ -47,10 +59,17 @@ interface PendingBucket<T> {
   handlerKey?: string;
 }
 
-/** Deterministic conversation key scoping coalescing & serial locks to one channel thread. */
+/** Deterministic conversation key scoping serial execution to one channel thread. */
 export function buildConversationKey(origin: AssistantOrigin): string {
   const scope = origin.threadId || origin.senderId || origin.sender || "default";
   return `${origin.channel}:${origin.connectorId ?? "default"}:${origin.chatType}:${scope}`;
+}
+
+/** Trusted sender isolation key ensuring owner and external speakers NEVER coalesce into one batch. */
+function buildSenderScopeKey(item: CoalesceInboundItem): string {
+  const role = item.senderRole ?? "external";
+  const sid = item.origin.senderId?.trim() || item.origin.sender?.trim() || "";
+  return `${role}:${sid}`;
 }
 
 export class ChannelIngressCoalescer<T = string> {
@@ -59,6 +78,7 @@ export class ChannelIngressCoalescer<T = string> {
   private readonly now: () => number;
   private readonly pending = new Map<string, PendingBucket<T>>();
   private readonly serialQueues = new Map<string, Promise<void>>();
+  private readonly inFlightExternalIds = new Set<string>();
   private readonly seenExternalIds = new Map<string, number>();
   private closed = false;
 
@@ -90,21 +110,17 @@ export class ChannelIngressCoalescer<T = string> {
     if (!cleanText) return Promise.resolve(null);
 
     const extId = item.origin.externalMessageId?.trim();
-    if (extId) {
-      const dedupKey = `${item.origin.channel}:${item.origin.connectorId ?? ""}:${extId}`;
-      if (this.seenExternalIds.has(dedupKey)) {
+    const dedupKey = extId ? `${item.origin.channel}:${item.origin.connectorId ?? ""}:${extId}` : undefined;
+    if (dedupKey) {
+      if (this.seenExternalIds.has(dedupKey) || this.inFlightExternalIds.has(dedupKey)) {
         return Promise.resolve(null);
       }
-      this.seenExternalIds.set(dedupKey, this.now());
-      while (this.seenExternalIds.size > OUTBOUND_LEDGER_MAX_ENTRIES) {
-        const oldest = this.seenExternalIds.keys().next().value;
-        if (oldest) this.seenExternalIds.delete(oldest);
-        else break;
-      }
+      this.inFlightExternalIds.add(dedupKey);
     }
 
     const normalizedItem: CoalesceInboundItem = { ...item, text: cleanText };
     const convKey = buildConversationKey(normalizedItem.origin);
+    const senderScopeKey = buildSenderScopeKey(normalizedItem);
     const windowMs =
       normalizedItem.flushImmediately
         ? 0
@@ -115,10 +131,11 @@ export class ChannelIngressCoalescer<T = string> {
     return new Promise<CoalescedBatch<T>>((resolve, reject) => {
       const nowMs = this.now();
       let bucket = this.pending.get(convKey);
-      // Never silently overwrite a pending bucket's distinct handler: flush the prior bucket first
-      // so both handlers execute in strict serial FIFO order on `convKey`.
+      // Never silently overwrite a pending bucket's distinct handler OR coalesce distinct senders/roles
+      // (prevents privilege escalation when an external speaker and owner post in the same group).
       const sameLogicalHandler =
         bucket !== undefined &&
+        bucket.senderScopeKey === senderScopeKey &&
         (bucket.handlerKey !== undefined || normalizedItem.handlerKey !== undefined
           ? bucket.handlerKey === normalizedItem.handlerKey
           : bucket.handler === handler);
@@ -129,8 +146,10 @@ export class ChannelIngressCoalescer<T = string> {
       if (!bucket) {
         bucket = {
           conversationKey: convKey,
+          senderScopeKey,
           firstEnqueuedAt: nowMs,
           items: [],
+          dedupKeys: [],
           timer: null,
           waiters: [],
           handler,
@@ -139,6 +158,7 @@ export class ChannelIngressCoalescer<T = string> {
         this.pending.set(convKey, bucket);
       }
       bucket.items.push(normalizedItem);
+      if (dedupKey) bucket.dedupKeys.push(dedupKey);
       bucket.waiters.push({ resolve, reject });
 
       const totalChars = bucket.items.reduce((acc, it) => acc + it.text.length, 0);
@@ -175,6 +195,7 @@ export class ChannelIngressCoalescer<T = string> {
     this.closed = true;
     for (const bucket of this.pending.values()) {
       if (bucket.timer) clearTimeout(bucket.timer);
+      for (const dk of bucket.dedupKeys) this.inFlightExternalIds.delete(dk);
       for (const w of bucket.waiters) {
         w.resolve({
           conversationKey: bucket.conversationKey,
@@ -186,7 +207,25 @@ export class ChannelIngressCoalescer<T = string> {
       }
     }
     this.pending.clear();
+    this.inFlightExternalIds.clear();
     this.serialQueues.clear();
+  }
+
+  private commitDedupKeys(keys: readonly string[]): void {
+    const ts = this.now();
+    for (const k of keys) {
+      this.inFlightExternalIds.delete(k);
+      this.seenExternalIds.set(k, ts);
+    }
+    while (this.seenExternalIds.size > OUTBOUND_LEDGER_MAX_ENTRIES) {
+      const oldest = this.seenExternalIds.keys().next().value;
+      if (oldest) this.seenExternalIds.delete(oldest);
+      else break;
+    }
+  }
+
+  private releaseDedupKeys(keys: readonly string[]): void {
+    for (const k of keys) this.inFlightExternalIds.delete(k);
   }
 
   private flushBucket(convKey: string): void {
@@ -204,14 +243,24 @@ export class ChannelIngressCoalescer<T = string> {
       .catch(() => {})
       .then(async () => {
         if (this.closed) {
+          this.releaseDedupKeys(bucket.dedupKeys);
           for (const w of bucket.waiters) w.resolve(merged);
           return;
         }
         try {
           const result = await bucket.handler(merged);
-          const resolved: CoalescedBatch<T> = { ...merged, result };
-          for (const w of bucket.waiters) w.resolve(resolved);
+          this.commitDedupKeys(bucket.dedupKeys);
+          const lastIdx = bucket.waiters.length - 1;
+          for (let i = 0; i < bucket.waiters.length; i += 1) {
+            const w = bucket.waiters[i]!;
+            if (i === lastIdx) {
+              w.resolve({ ...merged, result, coalescedFollower: false });
+            } else {
+              w.resolve({ ...merged, result: undefined, coalescedFollower: true });
+            }
+          }
         } catch (err) {
+          this.releaseDedupKeys(bucket.dedupKeys);
           for (const w of bucket.waiters) w.reject(err);
         }
       })
@@ -249,12 +298,27 @@ export class ChannelIngressCoalescer<T = string> {
       ...(urgencySignals.length > 0 ? { urgencySignals } : {}),
     };
 
+    const mergedSenderRole: "owner" | "external" | "system" | undefined = items.some((it) => it.senderRole === "owner")
+      ? "owner"
+      : items.some((it) => it.senderRole === "system")
+        ? "system"
+        : items.some((it) => it.senderRole === "external")
+          ? "external"
+          : undefined;
+    const mergedIsMentioned = items.some((it) => it.isMentioned === true)
+      ? true
+      : items.some((it) => it.isMentioned === false)
+        ? false
+        : undefined;
+
     return {
       conversationKey: convKey,
       text: combinedText,
       origin: mergedOrigin,
       parts: items.length,
       externalMessageIds,
+      ...(mergedSenderRole !== undefined ? { senderRole: mergedSenderRole } : {}),
+      ...(mergedIsMentioned !== undefined ? { isMentioned: mergedIsMentioned } : {}),
     };
   }
 }

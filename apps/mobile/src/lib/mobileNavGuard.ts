@@ -23,6 +23,14 @@ export interface AgentRouteTarget {
   trail?: string;
 }
 
+const IMPERATIVE_ROUTER_UNAVAILABLE_RE =
+  /imperative router is unavailable|before the first render|attempted to navigate before mounting/i;
+
+function isUnboundRouterError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  return IMPERATIVE_ROUTER_UNAVAILABLE_RE.test(msg);
+}
+
 export interface AgentOpenRouter {
   push: (href: {
     pathname: "/agent/[key]";
@@ -33,14 +41,14 @@ export interface AgentOpenRouter {
       sub?: string;
       trail?: string;
     };
-  }) => void;
+  }) => unknown;
 }
 
 export interface AgentBackRouter {
-  back: () => void;
+  back: () => unknown;
   canGoBack: () => boolean;
-  replace: (href: "/agents" | "/") => void;
-  dismiss?: (count?: number) => void;
+  replace: (href: "/agents" | "/") => unknown;
+  dismiss?: (count?: number) => unknown;
 }
 
 export interface NavRouteLike {
@@ -180,8 +188,18 @@ export function createMobileNavGuard(nowMs: () => number = () => Date.now()): Mo
     if (target.sub) params.sub = target.sub;
     if (target.trail) params.trail = target.trail;
 
-    router.push({ pathname: "/agent/[key]", params });
-    return true;
+    try {
+      const dispatched = router.push({ pathname: "/agent/[key]", params });
+      if (dispatched === false) {
+        lastOpen = null;
+        return false;
+      }
+      return true;
+    } catch (err) {
+      lastOpen = null;
+      if (isUnboundRouterError(err)) return false;
+      throw err;
+    }
   };
 
   const releaseAgentOpen = () => {
@@ -202,19 +220,32 @@ export function createMobileNavGuard(nowMs: () => number = () => Date.now()): Mo
   const goBackFromAgent: MobileNavGuard["goBackFromAgent"] = (router, fallbackHref, nav) => {
     if (!acquireBackLock()) return false;
     const dupCount = countTrailingDuplicateAgentRoutes(nav?.getState?.());
-    if (dupCount > 1) {
-      if (typeof router.dismiss === "function") {
-        router.dismiss(dupCount);
-        return true;
+    try {
+      if (dupCount > 1) {
+        if (typeof router.dismiss === "function") {
+          const ok = router.dismiss(dupCount);
+          if (ok !== false) return true;
+        }
+        if (typeof nav?.pop === "function") {
+          nav.pop(dupCount);
+          return true;
+        }
       }
-      if (typeof nav?.pop === "function") {
-        nav.pop(dupCount);
-        return true;
+      if (router.canGoBack()) {
+        const ok = router.back();
+        if (ok !== false) return true;
       }
+      const fallbackOk = router.replace(fallbackHref);
+      if (fallbackOk === false) {
+        lastBackAt = null;
+        return false;
+      }
+      return true;
+    } catch (err) {
+      lastBackAt = null;
+      if (isUnboundRouterError(err)) return false;
+      throw err;
     }
-    if (router.canGoBack()) router.back();
-    else router.replace(fallbackHref);
-    return true;
   };
 
   const goBackFromHeader: MobileNavGuard["goBackFromHeader"] = (navigation) => {
@@ -242,3 +273,4 @@ export const openAgentGuarded = defaultNavGuard.openAgent;
 export const releaseAgentOpenGuard = defaultNavGuard.releaseAgentOpen;
 export const goBackFromAgentDetail = defaultNavGuard.goBackFromAgent;
 export const goBackFromStackHeader = defaultNavGuard.goBackFromHeader;
+export const resetMobileNavGuard = defaultNavGuard.reset;

@@ -39,6 +39,8 @@ export interface MobileAssistantMediaAttachmentsProps {
   onMediaLoadError?: (att: AssistantItemAttachment, failedUri: string, failedEpoch: number) => void;
   onOpenMedia?: (att: AssistantItemAttachment, uri?: string) => Promise<void> | void;
   onPreviewImage?: (att: AssistantItemAttachment, uri: string) => void;
+  /** When true (e.g. inside the Companion Phone), never fall back to `Linking.openURL`. */
+  blockExternalOpen?: boolean;
 }
 
 const STICKER_CARD_WIDTH_PX = 184;
@@ -159,6 +161,7 @@ export function MobileAssistantMediaAttachments({
   onMediaLoadError,
   onOpenMedia,
   onPreviewImage,
+  blockExternalOpen = false,
 }: MobileAssistantMediaAttachmentsProps) {
   const items = useMemo(
     () =>
@@ -311,7 +314,7 @@ export function MobileAssistantMediaAttachments({
       }
       return;
     }
-    if (uri && /^https?:\/\//.test(uri)) {
+    if (!blockExternalOpen && uri && /^https?:\/\//.test(uri)) {
       void Linking.openURL(uri).catch(() => undefined);
     }
   };

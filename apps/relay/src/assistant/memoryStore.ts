@@ -57,54 +57,19 @@ import {
 } from "./memoryPolicy.ts";
 import {
   cleanText, cleanSingleLine, normalizeTopicKey, normalizeLinkedTaskIds, mergeMemorySources,
-  normalizeMemorySources, normalizeTags, makeMemoryId, VALID_SOURCE_KINDS, MEMORY_ID_RE,
+  normalizeMemorySources, normalizeTags, makeMemoryId,
+  DEFAULT_CONFIDENCE_BY_AUTHORITY, DEFAULT_EDGE_WEIGHT_BY_RELATION,
+  VALID_AUTHORITIES, VALID_EDGE_ORIGINS, VALID_EDGE_RELATIONS, VALID_HIT_BUCKETS,
+  VALID_SORT_KEYS, VALID_SOURCE_KINDS, VALID_TIERS, VALID_VALIDITIES, MEMORY_ID_RE,
 } from "./memoryStoreInputs.ts";
 import { inMemoryScope, isActiveMemory, isSilentMemoryRule, resolveMemoryMetadata } from "./memoryMetadata.ts";
 import { MemoryDismissals } from "./memoryDismissals.ts";
+import { explicitMemoryRequestForFact, partitionEvolutionByQuery } from "./memoryLifecycleGuard.ts";
 
 const LEGACY_USER_MEMORY_KEY = "assistant.userMemory";
 const LEGACY_MIGRATION_MARKER_KEY = "assistant.userMemory.migrated";
 const REVISION_SETTING_KEY = "assistant.memoryMesh.revision";
 
-const VALID_AUTHORITIES = new Set<AssistantMemoryAuthority>(["owner", "assistant", "inferred"]);
-const VALID_VALIDITIES = new Set<AssistantMemoryValidity>(["current", "needs_review", "disputed", "historical"]);
-const VALID_EDGE_RELATIONS = new Set<AssistantMemoryEdgeRelation>([
-  "related",
-  "support",
-  "contradict",
-  "supplement",
-  "co_recalled",
-  "supersedes",
-]);
-const VALID_EDGE_ORIGINS = new Set<AssistantMemoryEdgeOrigin>(["auto", "assistant", "owner"]);
-const VALID_TIERS = new Set<AssistantMemoryTier>(["hot", "warm", "cold", "dormant"]);
-const VALID_HIT_BUCKETS = new Set<AssistantMemoryHitBucket | "unhit">([
-  "high_hit",
-  "needs_verification",
-  "never_recalled",
-  "unhit",
-]);
-const VALID_SORT_KEYS = new Set<AssistantMemorySortKey>([
-  "default",
-  "hit_rate_desc",
-  "useful_desc",
-  "recall_desc",
-  "updated_desc",
-]);
-
-const DEFAULT_CONFIDENCE_BY_AUTHORITY: Record<AssistantMemoryAuthority, number> = {
-  owner: 0.95,
-  assistant: 0.78,
-  inferred: 0.55,
-};
-const DEFAULT_EDGE_WEIGHT_BY_RELATION: Record<AssistantMemoryEdgeRelation, number> = {
-  related: 0.65,
-  support: 0.8,
-  contradict: 0.75,
-  supplement: 0.72,
-  co_recalled: 0.32,
-  supersedes: 0.85,
-};
 const MIN_EDGE_WEIGHT = 0.05;
 const MAX_EDGE_WEIGHT = 1.0;
 const CO_RECALL_WEIGHT_STEP = 0.08;
@@ -865,7 +830,11 @@ export class MemoryMeshStore {
       throw new ConfigError(400, "bad_request", "请通过遗忘操作移除已有记忆");
     }
     const why = cleanSingleLine(input.why, ASSISTANT_MEMORY_LIMITS.maxQuoteChars);
-    const explicit = opts.explicitRemember ?? (authority === "owner" && incomingSources.every(s => s.kind === "manual"));
+    const chatExcerpt = incomingSources.find((s) => (s.kind === "chat" || s.kind === "voice") && s.excerpt?.trim())?.excerpt;
+    const explicit =
+      opts.explicitRemember === true && chatExcerpt
+        ? explicitMemoryRequestForFact(chatExcerpt, fact)
+        : (opts.explicitRemember ?? (authority === "owner" && incomingSources.every(s => s.kind === "manual")));
     const incomingTaskIds = normalizeLinkedTaskIds([
       ...(Array.isArray(input.linkedTaskIds) ? input.linkedTaskIds : []),
       ...incomingSources.map((s) => s.taskId).filter((x): x is string => Boolean(x)),
@@ -1184,7 +1153,7 @@ export class MemoryMeshStore {
 
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      this.dismissals.admit(nextFact, metadata.scope, opts.explicitRemember === true);
+      if (updated.memoryStatus !== "superseded" && updated.memoryStatus !== "forgotten" && (nextFact !== existing.fact || (patch.memoryStatus !== undefined && patch.memoryStatus !== existing.memoryStatus))) this.dismissals.admit(nextFact, metadata.scope, opts.explicitRemember === true);
       this.db
         .prepare("INSERT OR REPLACE INTO assistant_memories (id, created_at, updated_at, payload) VALUES (?, ?, ?, ?)")
         .run(updated.id, updated.createdAt, updated.updatedAt, this.sealJson(updated));
@@ -1266,7 +1235,35 @@ export class MemoryMeshStore {
         matchedIds.push(n.id);
       }
     }
-    if (!matchedIds.length) return { removed: 0, stats: this.stats(now) };
+    if (!matchedIds.length) {
+      if (!opts.soft) return { removed: 0, stats: this.stats(now) };
+      const evoEdits: Array<{ node: StoredMemoryNode; kept: AssistantMemoryEvolution[]; purged: AssistantMemoryEvolution[] }> = [];
+      for (const n of this.nodes.values()) {
+        if (!inMemoryScope(n, opts.scopes) || !n.evolution?.length) continue;
+        const part = partitionEvolutionByQuery(n.evolution, q);
+        if (part.purged.length) evoEdits.push({ node: n, kept: part.kept, purged: part.purged });
+      }
+      if (!evoEdits.length) return { removed: 0, stats: this.stats(now) };
+      let purgedCount = 0;
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        const updateMem = this.db.prepare("INSERT OR REPLACE INTO assistant_memories (id, created_at, updated_at, payload) VALUES (?, ?, ?, ?)");
+        for (const edit of evoEdits) {
+          for (const evo of edit.purged) { this.dismissals.remember(evo.previousFact, edit.node.scope!, now); purgedCount += 1; }
+          const next: StoredMemoryNode = { ...edit.node, updatedAt: now, ...(edit.kept.length ? { evolution: edit.kept } : { evolution: undefined }) };
+          updateMem.run(next.id, next.createdAt, next.updatedAt, this.sealJson(next));
+          this.nodes.set(next.id, next);
+        }
+        this.persistRevisionInTx();
+        this.db.exec("COMMIT");
+      } catch (err) {
+        try { this.db.exec("ROLLBACK"); } catch { /* ignore */ }
+        this.loadFromDb();
+        throw err;
+      }
+      this.syncEngine();
+      return { removed: purgedCount, stats: this.stats(now) };
+    }
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const delMem = this.db.prepare("DELETE FROM assistant_memories WHERE id = ?");

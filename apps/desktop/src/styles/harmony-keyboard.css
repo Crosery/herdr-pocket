@@ -1,0 +1,16 @@
+/*
+ * HarmonyOS NEXT ArkWeb keyboard avoidance & virtual-navigation-bar layout overrides.
+ * Applied when `html[data-client="harmony"]` has soft keyboard open (`data-kb-open="true"`),
+ * synchronized from both `visualViewport` and native `AvoidAreaType.TYPE_KEYBOARD`.
+ */
+html[data-client="harmony"][data-kb-open="true"] {
+  --safe-bottom: 0px;
+}
+
+html[data-client="harmony"][data-kb-open="true"] body,
+html[data-client="harmony"][data-kb-open="true"] #root {
+  min-height: 0;
+  height: var(--h5-vv-height, calc(100dvh - var(--harmony-kb-height, 0px)));
+  bottom: auto;
+  overscroll-behavior-y: none;
+}

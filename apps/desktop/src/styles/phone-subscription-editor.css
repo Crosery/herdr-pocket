@@ -1,0 +1,44 @@
+.ap-screen .phone-feed-editor,
+.ap-screen .phone-feed-form,
+.ap-screen .phone-feed-form label {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  color: var(--radio-ink);
+  font-size: var(--rd-body);
+  overflow-wrap: anywhere;
+}
+.ap-screen .phone-feed-form label { gap: 4px; }
+.ap-screen .phone-feed-form .pk-input { min-width: 0; width: 100%; }
+.ap-screen .phone-feed-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.ap-screen .phone-feed-options .pk-btn {
+  padding: 0 4px;
+  font-size: var(--rd-small);
+  color: var(--radio-ink);
+  background: var(--radio-sheet);
+}
+.ap-screen .phone-feed-options .pk-btn[aria-pressed="true"],
+.ap-screen .phone-feed-form .pk-btn.primary {
+  background: var(--radio-signal);
+  color: var(--radio-carbon);
+  box-shadow: inset 0 0 0 1px var(--radio-carbon);
+}
+.ap-screen .phone-feed-line {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.ap-screen .phone-feed-line strong { flex: 1; min-width: 0; }
+.ap-screen .phone-feed-line .pk-btn { color: inherit; padding: 4px; }
+.ap-screen .phone-feed-editor :is(summary, .phone-feed-entry) {
+  padding-block: 8px;
+  border-top: 1px dashed var(--rd-rule);
+}
+.ap-screen .phone-feed-editor summary { cursor: pointer; }
+.ap-screen .phone-feed-editor summary svg { display: inline-block; vertical-align: middle; }
+.ap-screen .phone-feed-editor p { margin: 6px 0; font-size: var(--rd-small); }

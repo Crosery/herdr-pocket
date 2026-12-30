@@ -304,17 +304,18 @@ describe("v0.3.47-beta.1 Phase 2B: Desktop Plugin Zero-Burden & Experimental Web
     const audioTts = getOfficialAssistantPluginMeta("audio-tts")!;
     const diagram = getOfficialAssistantPluginMeta("diagram-craft")!;
 
-    // Empty custom fields -> autoReusing + collapsed advanced section
+    // Empty custom fields with no compatible model context -> honestly unconfigured (never fabricates auto-reuse)
     const emptyRes = resolvePluginAutoReuseState(undefined, imageGen.configFields);
-    assert.equal(emptyRes.autoReusing, true);
+    assert.equal(emptyRes.autoReusing, false);
+    assert.equal(emptyRes.readinessState, "unconfigured");
     assert.equal(emptyRes.hasCustomOverride, false);
-    assert.equal(emptyRes.expanded, false);
-    assert.equal(emptyRes.badgeLabel, PLUGIN_AUTO_REUSE_BADGE_BASE);
+    assert.equal(emptyRes.expanded, true);
     assert.deepEqual(emptyRes.advancedFieldKeys, ["provider", "baseUrl", "apiKey", "model"]);
 
     // Audio TTS keeps user-facing defaultVoice outside advancedFieldKeys
     const audioRes = resolvePluginAutoReuseState({}, audioTts.configFields);
-    assert.equal(audioRes.autoReusing, true);
+    assert.equal(audioRes.autoReusing, false);
+    assert.equal(audioRes.readinessState, "unconfigured");
     assert.equal(audioRes.advancedFieldKeys.includes("defaultVoice"), false);
     assert.equal(audioRes.advancedFieldKeys.includes("apiKey"), true);
 
@@ -680,10 +681,12 @@ describe("v0.3.47-beta.1 Phase 2B: Desktop Plugin Zero-Burden & Experimental Web
         "image-gen": {
           values: {},
           secrets: {},
+          inheritedFromAssistant: true,
+          effectiveProviderLabel: "Claude",
           health: {
-            ok: false,
-            state: "needs_config",
-            message: "需启用联动能力",
+            ok: true,
+            state: "ready",
+            message: "已复用主模型",
             inheritedFromAssistant: true,
             effectiveProviderLabel: "Claude",
             repairAction: "enable_dependency",
@@ -710,8 +713,6 @@ describe("v0.3.47-beta.1 Phase 2B: Desktop Plugin Zero-Burden & Experimental Web
     assert.ok(defaultHtml.includes("已自动复用小羊模型（Claude）· 待联网测试"));
     assert.ok(defaultHtml.includes(PLUGIN_CUSTOM_SECTION_TITLE));
     assert.ok(defaultHtml.includes(PLUGIN_DEFAULT_MODEL_HINT));
-    assert.ok(defaultHtml.includes('data-testid="sdk-plugin-repair-btn-image-gen"'));
-    assert.ok(defaultHtml.includes("一键启用「AI 生图」"));
     const closedDetails = defaultHtml.match(/<details[^>]*data-testid="sdk-plugin-advanced-disclosure-image-gen"[^>]*>/);
     assert.ok(closedDetails, "Expected collapsible advanced disclosure element");
     assert.equal(/\bopen\b/.test(closedDetails[0]!), false, "Advanced disclosure must default collapsed when auto-reusing");
@@ -723,6 +724,8 @@ describe("v0.3.47-beta.1 Phase 2B: Desktop Plugin Zero-Burden & Experimental Web
       savedCfg: {
         values: {},
         secrets: {},
+        inheritedFromAssistant: true,
+        effectiveProviderLabel: "OpenAI",
         health: {
           ok: false,
           state: "needs_config",
@@ -746,21 +749,20 @@ describe("v0.3.47-beta.1 Phase 2B: Desktop Plugin Zero-Burden & Experimental Web
         toggledPlugins.push([id, next]);
       },
     });
-    const formCollapsedHtml = formMount.toHtml();
-    assert.ok(formCollapsedHtml.includes('data-testid="sdk-plugin-auto-reuse-banner-image-gen"'));
-    assert.equal(
-      /\bopen\b/.test(formCollapsedHtml.match(/<details[^>]*data-testid="sdk-plugin-advanced-disclosure-image-gen"[^>]*>/)?.[0] ?? ""),
-      false,
-    );
+    const formInitialHtml = formMount.toHtml();
+    assert.ok(formInitialHtml.includes('data-testid="sdk-plugin-readiness-banner-image-gen"'));
+    assert.ok(formInitialHtml.includes('data-testid="sdk-plugin-repair-btn-image-gen"'));
+    assert.ok(formInitialHtml.includes(`一键启用「${sticker.nameZh}」`));
     const summaryEl = formMount.find((el) => el.props["data-testid"] === "sdk-plugin-advanced-summary-image-gen");
     assert.ok(summaryEl, "SdkPluginSettingsForm must expose clickable advanced summary");
+    const wasOpen = /\bopen\b/.test(formInitialHtml.match(/<details[^>]*data-testid="sdk-plugin-advanced-disclosure-image-gen"[^>]*>/)?.[0] ?? "");
     (summaryEl.props.onClick as (e: { preventDefault: () => void }) => void)({ preventDefault() {} });
     formMount.render();
-    const formExpandedHtml = formMount.toHtml();
+    const formToggledHtml = formMount.toHtml();
     assert.equal(
-      /\bopen\b/.test(formExpandedHtml.match(/<details[^>]*data-testid="sdk-plugin-advanced-disclosure-image-gen"[^>]*>/)?.[0] ?? ""),
-      true,
-      "Clicking disclosure summary must expand advanced fields",
+      /\bopen\b/.test(formToggledHtml.match(/<details[^>]*data-testid="sdk-plugin-advanced-disclosure-image-gen"[^>]*>/)?.[0] ?? ""),
+      !wasOpen,
+      "Clicking disclosure summary must toggle advanced fields",
     );
     const repairBtn = formMount.find((el) => el.props["data-testid"] === "sdk-plugin-repair-btn-image-gen");
     assert.ok(repairBtn);
@@ -790,7 +792,8 @@ describe("v0.3.47-beta.1 Phase 2B: Desktop Plugin Zero-Burden & Experimental Web
     );
     const openDetails = customHtml.match(/<details[^>]*data-testid="sdk-plugin-advanced-disclosure-image-gen"[^>]*>/);
     assert.ok(openDetails && /\bopen\b/.test(openDetails[0]!), "Advanced disclosure must auto-expand when custom creds exist");
-    assert.equal(customHtml.includes('data-testid="sdk-plugin-auto-reuse-banner-image-gen"'), false);
+    assert.equal(customHtml.includes("已自动复用小羊模型"), false);
+    assert.ok(customHtml.includes("参数已填"));
 
     // Gallery + catalog layouts render auto-reuse badge text AND ZERO `.pk-badge` inside `[data-testid^="sdk-plugin-card-"]`
     const galleryHtml = renderToStaticMarkup(
@@ -822,6 +825,13 @@ describe("v0.3.47-beta.1 Phase 2B: Desktop Plugin Zero-Burden & Experimental Web
         React.createElement(SdkPluginCenterSection, {
           layout: "catalog",
           plugins,
+          pluginConfigs: {
+            "image-gen": {
+              values: {},
+              secrets: {},
+              inheritedFromAssistant: true,
+            } as never,
+          },
           serverConnected: false,
           savingKey: null,
           queryWords: [],
@@ -987,7 +997,7 @@ describe("v0.3.47-beta.1 Phase 2B: Desktop Plugin Zero-Burden & Experimental Web
       assert.ok(modalHtml.includes("AI 浏览器"));
       assert.ok(modalHtml.includes("扩展能力"));
       assert.match(modalHtml, /data-testid="experimental-web-status-opencu"[^>]*>[\s\S]*?已就绪/);
-      assert.match(modalHtml, /data-testid="experimental-web-status-plugins"[^>]*>[\s\S]*?自动复用模型/);
+      assert.match(modalHtml, /data-testid="experimental-web-status-plugins"[^>]*>[\s\S]*?(?:待设置|可复用|已验证|已自定义)/);
       const openCuSwitchTag = modalHtml.match(/<button\b[^>]*data-testid="experimental-web-toggle-opencu"[^>]*>/)?.[0] ?? "";
       const aiBrowserSwitchTag = modalHtml.match(/<button\b[^>]*data-testid="experimental-web-toggle-aibrowser"[^>]*>/)?.[0] ?? "";
       assert.ok(openCuSwitchTag.includes('role="switch"') && openCuSwitchTag.includes('aria-checked="true"'));

@@ -1,0 +1,106 @@
+.asst-day-divider {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  align-self: stretch;
+  margin-block: 4px;
+  color: var(--muted);
+  font-size: calc(12px * var(--ts, 1));
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+
+.asst-day-divider::before,
+.asst-day-divider::after {
+  content: "";
+  flex: 0 1 76px;
+  border-top: 1px solid var(--divider);
+}
+
+.asst-direct-failure {
+  align-self: flex-start;
+  box-sizing: border-box;
+  width: fit-content;
+  min-width: 0;
+  max-width: min(100%, 38em);
+  padding-inline-start: 12px;
+  border-inline-start: 2px solid var(--divider);
+  overflow-wrap: anywhere;
+  font-size: calc(13px * var(--ts, 1));
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+.asst-direct-failure-head,
+.asst-direct-failure-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.asst-direct-failure-head strong {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.asst-direct-failure-head .num {
+  margin-inline-start: 4px;
+  font-size: calc(11px * var(--ts, 1));
+}
+
+.asst-direct-failure p {
+  margin: 4px 0 0;
+}
+
+.asst-direct-failure-actions {
+  margin-block-start: 8px;
+}
+
+/* Keep the pointer target fixed, including during rapid re-presses. The
+   button responds immediately; only the icon settles back on release. */
+.asst-direct-failure,
+.asst-direct-failure * {
+  transition: none;
+}
+
+.asst-direct-failure-actions .pk-btn:enabled:active {
+  transform: none;
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--on-primary);
+}
+
+.asst-direct-failure-actions .pk-btn:disabled {
+  opacity: 1;
+  background: var(--surface-2);
+  border-color: var(--divider);
+  color: var(--muted);
+}
+
+.asst-direct-failure[aria-busy="true"] {
+  border-inline-start-color: var(--accent-text);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .asst-direct-failure-actions .pk-btn:enabled > svg {
+    transition: transform 120ms var(--ease-out);
+  }
+
+  .asst-direct-failure-actions .pk-btn:enabled:active > svg {
+    transition: none;
+    transform: translateY(1px);
+  }
+
+  :root:is([data-window-hidden="1"], [data-window-idle="1"], [data-window-inactive="true"],
+    [data-app-focused="false"], [data-idle], [data-calm], [data-blurred], [data-user-idle]),
+  .chat-pane-layer.is-hidden,
+  .v3-tab-layer.is-hidden,
+  .assistant-pane-root[inert] {
+    & .asst-direct-failure-actions .pk-btn > svg {
+      transition: none;
+      transform: none;
+    }
+  }
+}

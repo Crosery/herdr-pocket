@@ -3,9 +3,11 @@
  * plus reusable 24-avatar pure-white portrait primitives (`BotAvatarImg`,
  * `BotAvatarPickerGrid`) and evidence-only `BotSpawnInlineCard`.
  */
-import { memo, useMemo, useState, type CSSProperties, type ReactNode } from "react";
-import { ChevronRight, MessagesSquare, Plus, X } from "lucide-react";
-import type { BotRoleKind, BotTemplateId } from "@herdr-pocket/protocol";
+import { Fragment, memo, useMemo, useRef, useState, type CSSProperties } from "react";
+import { ChevronDown, ChevronRight, MessagesSquare, Plus, Search, X } from "lucide-react";
+import { PROFILE_ICON } from "./RadioCommand";
+import { PROJECT_BOT_LIMITS, UNBOUND_BOT_REPO, type BotRoleKind, type BotTemplateId } from "@herdr-pocket/protocol";
+import { buildUniqueTopicMenuLabels, createIndependentBot } from "./collabBotClient";
 import {
   BOT_AVATAR_OPTIONS,
   defaultBotAvatarIdForRole,
@@ -18,7 +20,6 @@ import {
 } from "../lib/botAvatars";
 import {
   BOT_PRESET_TEMPLATES,
-  BOT_ROLE_KIND_LABELS,
   CUSTOM_SPACE_BINDING_VALUE,
   botCollaborationStore,
   buildBotBindingPatch,
@@ -28,6 +29,7 @@ import {
   applyRosterOrderFreeze,
   botSideSurfaceStore,
   openBotDirectSideSurface,
+  openBotDirectTopicSideSurface,
   openBotRoomSideSurface,
   setBotRosterShowAll,
   type BotSideTransitionOrigin,
@@ -35,13 +37,15 @@ import {
 import {
   COMPANION_TEAM_DEFAULT_PREVIEW_LIMIT,
   selectCompanionTeamPreview,
-  type CompanionTeamSortableEntry,
 } from "../lib/assistantStageState";
 import { assetUrl } from "../lib/bridge";
 import { createProjectBot, projectBotStore, type ExtendedProjectBotRecord } from "../lib/projectBotClient";
-import { liveStore, relTime } from "../lib/store";
+import { directRoomIndex, filterRosterBySearch } from "../lib/botRosterSearch";
+import { rosterMember } from "../lib/botRosterFocus";
+import { liveStore } from "../lib/store";
 import { PocketBadge, PocketButton, PocketIconButton, PocketInput, PocketSelect, useToast, type SelectOption } from "./PocketUI";
 import "../styles/bot-collaboration.css";
+import "../styles/team-create.css";
 
 export type BotAvatarVisualState = "idle" | "working" | "needs_you";
 
@@ -198,38 +202,19 @@ export const BotSpawnInlineCard = memo(function BotSpawnInlineCard({
 });
 
 export interface BotTeamRosterSectionProps {
-  lead?: ReactNode;
   onCloseCard?: () => void;
   onManageTeam?: () => void;
-}
-
-interface RosterMemberItem extends CompanionTeamSortableEntry {
-  bot: ExtendedProjectBotRecord;
-  recentAt: number | null;
-}
-
-function stripInlineMarkdownPreview(raw: string): string {
-  return raw
-    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
-    .replace(/[`*_~]+/g, "")
-    .replace(/(^|\s)#+\s*/g, "$1")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function formatRosterRecency(ts: number): string {
-  const diff = Date.now() - ts;
-  if (diff < 60_000) return "刚刚";
-  return relTime(ts);
+  search?: { query: string; change: (query: string) => void };
 }
 
 export const BotTeamRosterSection = memo(function BotTeamRosterSection({
-  lead,
   onCloseCard,
   onManageTeam,
+  search,
 }: BotTeamRosterSectionProps = {}) {
   const toast = useToast();
   const overview = projectBotStore.use((s) => s.overview);
+  const items = projectBotStore.use((s) => s.itemsByProject);
   const needsYou = botCollaborationStore.use((s) => s.needsYou);
   const rooms = botCollaborationStore.use((s) => s.rooms);
   const devices = liveStore.use((s) => s.devices);
@@ -243,7 +228,10 @@ export const BotTeamRosterSection = memo(function BotTeamRosterSection({
   const groupRooms = useMemo(() => rooms.filter((r) => r.kind !== "direct"), [rooms]);
   const spaceChoices = useMemo(() => buildSpaceBindingChoices(devices, spaces, agents), [devices, spaces, agents]);
   const spaceOptions = useMemo<SelectOption[]>(
-    () => spaceChoices.map((c) => ({ value: c.value, label: c.label, group: c.group, badge: c.badge })),
+    () => [
+      { value: UNBOUND_BOT_REPO, label: "不绑定工作空间", group: "独立助理" },
+      ...spaceChoices.map(({ value, label, group, badge }) => ({ value, label, group, badge })),
+    ],
     [spaceChoices],
   );
 
@@ -257,53 +245,55 @@ export const BotTeamRosterSection = memo(function BotTeamRosterSection({
   const [roleKind, setRoleKind] = useState<BotRoleKind>("project");
   const [name, setName] = useState("");
   const [avatarId, setAvatarId] = useState<BotAvatarId>(() => defaultBotAvatarIdForRole("project", "project_pm"));
-  const [binding, setBinding] = useState<string>(() => spaceChoices[0]?.value ?? CUSTOM_SPACE_BINDING_VALUE);
-  const [repoPath, setRepoPath] = useState<string>(() => spaceChoices[0]?.repoPath ?? "");
+  const form = useRef<HTMLDivElement>(null);
+  const [binding, setBinding] = useState<string>(UNBOUND_BOT_REPO);
+  const [repoPath, setRepoPath] = useState("");
+  const [avatarsOpen, setAvatarsOpen] = useState(false);
+  const [createError, setCreateError] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
-  const sortableMembers = useMemo<RosterMemberItem[]>(() => {
-    const needsItems = needsYou?.items ?? [];
-    return entries.map((entry) => {
-      const bot = entry.bot as ExtendedProjectBotRecord;
-      const feedNeeds = needsItems.filter((it) => it.botId === bot.projectId && it.urgency === "now").length;
-      const needsCount = Math.max(entry.counts?.needs_you ?? 0, feedNeeds);
-      const workingCount = entry.counts?.working ?? 0;
-      const directRoom = rooms.find((r) => r.kind === "direct" && r.directBotId === bot.projectId);
-      const directBusy = Boolean(directRoom?.busy);
-      const lastDirectMsg = directRoom?.messages?.at(-1);
-      const lastDirectLine = lastDirectMsg?.text ? stripInlineMarkdownPreview(lastDirectMsg.text) : "";
-      const roleLabel = bot.roleKind ? (BOT_ROLE_KIND_LABELS[bot.roleKind] ?? bot.roleKind) : "协作助理";
-      const taskLine =
-        entry.latestNeedsYouItem?.title?.trim() ||
-        lastDirectLine ||
-        bot.spaceName?.trim() ||
-        bot.specialty?.trim() ||
-        bot.soulSummary?.trim() ||
-        roleLabel;
-      const recentAt = lastDirectMsg?.createdAt ?? (entry.latestUpdatedAt && entry.latestUpdatedAt > 1_000_000_000_000 ? entry.latestUpdatedAt : null);
-      return {
-        projectId: bot.projectId,
-        name: bot.name,
-        needsCount,
-        workingCount,
-        directBusy,
-        latestUpdatedAt: Math.max(entry.latestUpdatedAt ?? 0, lastDirectMsg?.createdAt ?? 0, bot.updatedAt ?? 0),
-        taskLine,
-        bot,
-        recentAt,
-      };
-    });
-  }, [entries, needsYou, rooms]);
+  const [localQuery, setLocalQuery] = useState("");
+  const query = search?.query ?? localQuery;
+  const changeQuery = search?.change ?? setLocalQuery;
+  const indexed = useMemo(() => {
+    const byId = directRoomIndex(rooms);
+    const byMember = new Map<string, typeof rooms>();
+    for (const room of byId.values()) {
+      const id = room.directBotId!;
+      if (!byMember.has(id)) byMember.set(id, []);
+      byMember.get(id)!.push(room);
+    }
+    const labels = new Map<string, string>();
+    for (const topics of byMember.values()) {
+      for (const item of buildUniqueTopicMenuLabels(topics)) labels.set(item.roomId, item.displayLabel);
+    }
+    return { byMember, labels };
+  }, [rooms]);
+  const sortableMembers = useMemo(
+    () => entries.map(entry => {
+      const records = items?.[entry.bot.projectId];
+      return rosterMember(entry, Array.isArray(records) ? records : [], needsYou?.items ?? [],
+        indexed.byMember.get(entry.bot.projectId) ?? []);
+    }),
+    [entries, items, needsYou, indexed],
+  );
 
   const orderedAll = useMemo(() => {
     const full = selectCompanionTeamPreview(sortableMembers, Infinity);
+    // Surface unresolved replies before idle history, without inventing a pending approval.
+    for (const row of full.visible) {
+      if (row.status === "idle" && row.entry.failedRooms.length) row.status = "needs_you";
+    }
+    full.visible.sort((a, b) => Number(a.status === "idle") - Number(b.status === "idle"));
     return applyRosterOrderFreeze(full.visible, rosterOrderSnapshot);
   }, [sortableMembers, rosterOrderSnapshot]);
 
   const preview = useMemo(() => {
-    const visible = showAll ? orderedAll : orderedAll.slice(0, COMPANION_TEAM_DEFAULT_PREVIEW_LIMIT);
-    return { visible, totalCount: orderedAll.length };
-  }, [orderedAll, showAll]);
+    const matches = filterRosterBySearch(orderedAll, rooms, query);
+    const visible = showAll || query.trim() ? matches : matches.slice(0, COMPANION_TEAM_DEFAULT_PREVIEW_LIMIT);
+    const pending = matches.slice(visible.length).filter(row => row.entry.failedRooms.length || row.entry.needsCount);
+    return { visible, totalCount: orderedAll.length, pending: pending.length };
+  }, [orderedAll, showAll, rooms, query]);
 
   const captureRowOrigin = (target: HTMLElement | null, botId?: string | null): BotSideTransitionOrigin => {
     const orderSnapshot = orderedAll.map((m) => m.entry.projectId);
@@ -319,6 +309,14 @@ export const BotTeamRosterSection = memo(function BotTeamRosterSection({
     };
   };
 
+  const openMember = (button: HTMLButtonElement, id: string, roomId?: string) => {
+    const origin = captureRowOrigin(button, id);
+    if (!roomId) return openBotDirectSideSurface(id, "chat", origin);
+    const room = directRoomIndex(botCollaborationStore.get().rooms).get(roomId);
+    if (room?.directBotId !== id) return toast("话题已变更，请重新选择。", true);
+    openBotDirectTopicSideSurface(id, roomId, origin);
+  };
+
   const applyTemplate = (tplId: BotTemplateId) => {
     const tpl = BOT_PRESET_TEMPLATES.find((t) => t.id === tplId);
     if (!tpl) return;
@@ -329,44 +327,50 @@ export const BotTeamRosterSection = memo(function BotTeamRosterSection({
   };
 
   const openInlineCreate = () => {
-    const first = spaceChoices[0];
-    setBinding(first?.value ?? CUSTOM_SPACE_BINDING_VALUE);
-    setRepoPath(first?.repoPath ?? "");
+    const first = spaceChoices.find(choice => choice.deviceId && devices[choice.deviceId]?.online && choice.repoPath);
+    setBinding(first?.value ?? UNBOUND_BOT_REPO);
+    setRepoPath("");
+    setCreateError("");
+    setAvatarsOpen(false);
     setCreating(true);
   };
 
+  const independent = binding === UNBOUND_BOT_REPO;
+  const chosen = spaceChoices.find(c => c.value === binding);
+  const missing = !independent && !chosen;
+  const needsPath = !!chosen && !chosen.repoPath;
+  const cleanPath = (chosen?.repoPath || repoPath).trim();
+  const cleanName = name.trim();
+  const nameError = cleanName && entries.some(entry => entry.bot.name === cleanName) ? "小队里已有同名助理，请换一个名称。" : "";
+  const pathError = independent ? "" : !cleanPath ? "请输入项目文件夹的路径。" :
+    cleanPath === UNBOUND_BOT_REPO ? "请填写实际路径，或选择不绑定工作空间。" :
+    cleanPath.length > PROJECT_BOT_LIMITS.maxRepoPathChars ? `路径不能超过 ${PROJECT_BOT_LIMITS.maxRepoPathChars} 个字符。` : "";
+  const canCreate = !submitting && !!cleanName && !nameError && !missing && !pathError;
   const handleCreate = async () => {
-    const cleanName = name.trim();
-    const chosen = spaceChoices.find((c) => c.value === binding);
-    const cleanPath = (chosen && chosen.value !== CUSTOM_SPACE_BINDING_VALUE && chosen.repoPath ? chosen.repoPath : repoPath).trim();
-    if (!cleanName) {
-      toast("请先填写协作助理名称", true);
-      return;
-    }
-    if (!cleanPath) {
-      toast("请先填写工作空间本地路径", true);
-      return;
-    }
+    if (!canCreate) return;
     setSubmitting(true);
+    setCreateError("");
     try {
       const tpl = BOT_PRESET_TEMPLATES.find((t) => t.id === templateId);
-      const created = await createProjectBot({
-        name: cleanName,
-        repoPath: cleanPath,
-        roleKind,
-        templateId,
-        avatarId,
-        specialty: tpl?.specialty,
-        soulSummary: tpl?.soulSummary,
-        color: tpl?.color,
-        ...buildBotBindingPatch({ mode: "create", choice: chosen, repoPath: cleanPath }),
-      });
+      const created = independent
+        ? await createIndependentBot(cleanName, tpl?.specialty ?? "", avatarId)
+        : await createProjectBot({
+            name: cleanName,
+            repoPath: cleanPath,
+            roleKind,
+            templateId,
+            avatarId,
+            specialty: tpl?.specialty,
+            soulSummary: tpl?.soulSummary,
+            color: tpl?.color,
+            ...buildBotBindingPatch({ mode: "create", choice: chosen, repoPath: cleanPath }),
+          });
       setName("");
       setCreating(false);
       toast(`已添加协作助理「${created.name}」`);
       openBotDirectSideSurface(created.projectId, "chat");
     } catch {
-      toast("添加协作助理失败，请稍后重试", true);
+      setCreateError("未能添加助理，请检查连接后重试。");
     } finally {
       setSubmitting(false);
     }
@@ -374,22 +378,18 @@ export const BotTeamRosterSection = memo(function BotTeamRosterSection({
 
   return (
     <section className="bot-team-roster" aria-label="协作小队" data-testid="bot-team-roster">
-      {lead}
       <div className="bot-team-roster-head">
-        <span className="bot-team-roster-title">
-          <span>协作小队</span>
-          {entries.length > 0 ? <em className="bot-team-count num">{entries.length}</em> : null}
-        </span>
+        <span className="bot-team-roster-title">协作小队</span>
         <div className="bot-team-roster-actions">
           {!creating && entries.length > 0 && onManageTeam ? (
-            <button
-              type="button"
+            <PocketButton
+              size="sm" variant="ghost" aria-label="管理协作小队"
               className="bot-team-head-link"
               data-testid="bot-team-manage-btn"
               onClick={onManageTeam}
             >
               管理
-            </button>
+            </PocketButton>
           ) : null}
           {!creating && entries.length > 0 ? (
             <PocketIconButton
@@ -399,78 +399,114 @@ export const BotTeamRosterSection = memo(function BotTeamRosterSection({
               data-testid="bot-team-add-toggle-btn"
               onClick={openInlineCreate}
             >
-              <Plus size={13} aria-hidden="true" />
+              <Plus {...PROFILE_ICON} />
             </PocketIconButton>
           ) : null}
           {onCloseCard ? (
             <PocketIconButton
               size="sm"
-              tooltip="收起资料卡片"
-              aria-label="收起资料卡片"
+              tooltip="收起协作侧栏"
+              aria-label="收起协作侧栏"
               className="rc-close"
               data-testid="dot-card-close-btn"
               onClick={onCloseCard}
             >
-              <X size={14} aria-hidden="true" />
+              <X {...PROFILE_ICON} />
             </PocketIconButton>
           ) : null}
         </div>
       </div>
 
       {creating ? (
-        <div className="bot-team-create-form" data-testid="bot-team-inline-create">
-          <div className="bot-preset-pills">
-            {BOT_PRESET_TEMPLATES.map((tpl) => (
-              <button
-                key={tpl.id}
-                type="button"
-                className={`bot-preset-pill${templateId === tpl.id ? " is-selected" : ""}`}
-                onClick={() => applyTemplate(tpl.id)}
-              >
-                {tpl.label}
-              </button>
-            ))}
+        <div ref={form} className="bot-team-create-form" data-testid="bot-team-inline-create" aria-busy={submitting}>
+          <label className="bt-field">
+            <span>助理名称 <small>必填</small></span>
+            <PocketInput
+              value={name} required autoFocus disabled={submitting}
+              maxLength={PROJECT_BOT_LIMITS.maxNameChars} placeholder="例如：策展助手"
+              data-testid="bot-team-create-name-input" aria-invalid={!!nameError}
+              onChange={e => { setName(e.target.value); setCreateError(""); }}
+            />
+            {nameError && <small className="bt-error" role="alert">{nameError}</small>}
+          </label>
+          <div className="bt-field">
+            <span>工作空间 <small>可选</small></span>
+            <PocketSelect
+              size="sm" ariaLabel="绑定工作空间" disabled={submitting}
+              value={binding} options={spaceOptions}
+              onValueChange={value => {
+                if (value !== binding) setRepoPath("");
+                setBinding(value);
+                setCreateError("");
+              }}
+            />
+            {independent ? (
+              <small>
+                {spaceChoices.some(c => c.deviceId) ? "可直接聊天，不读取项目进度。" :
+                  "暂无可选工作空间。不连接电脑也能聊天，无需填写路径。"}
+              </small>
+            ) : missing ? (
+              <small className="bt-error" role="alert">原工作空间已不可用，请重新选择。</small>
+            ) : needsPath ? (
+              <small>{binding === CUSTOM_SPACE_BINDING_VALUE ? "用项目目录匹配电脑上的会话。只聊天可选「不绑定工作空间」。" :
+                "这个工作空间没有提供目录，请填写对应电脑上的项目路径。"}</small>
+            ) : (
+              <small>项目目录：<bdi className="mono">{cleanPath}</bdi></small>
+            )}
           </div>
-          <PocketInput
-            value={name}
-            placeholder="助理名称（如：产品小兔）"
-            data-testid="bot-team-create-name-input"
-            onChange={(e) => setName(e.target.value)}
-          />
-          <PocketSelect
-            size="sm"
-            ariaLabel="绑定工作空间"
-            value={binding}
-            options={spaceOptions}
-            onValueChange={(v) => {
-              setBinding(v);
-              const hit = spaceChoices.find((c) => c.value === v);
-              if (hit && v !== CUSTOM_SPACE_BINDING_VALUE) setRepoPath(hit.repoPath);
+          {needsPath && (
+            <label className="bt-field">
+              <span>项目目录 <small>必填</small></span>
+              <PocketInput
+                mono required disabled={submitting} value={repoPath} placeholder="项目文件夹路径"
+                data-testid="bot-team-create-path-input" aria-invalid={!!repoPath && !!pathError}
+                onChange={e => { setRepoPath(e.target.value); setCreateError(""); }}
+              />
+            </label>
+          )}
+          {!missing && pathError && (!needsPath || repoPath) && <small className="bt-error" role="alert">{pathError}</small>}
+          <div className="bt-field" role="group" aria-label="选择分工">
+            <span>分工</span>
+            <div className="bot-preset-pills">
+              {BOT_PRESET_TEMPLATES.map(tpl => (
+                <PocketButton
+                  key={tpl.id} size="sm" variant="ghost" disabled={submitting}
+                  aria-pressed={templateId === tpl.id}
+                  className={`bot-preset-pill${templateId === tpl.id ? " is-selected" : ""}`}
+                  onClick={() => { applyTemplate(tpl.id); setCreateError(""); }}
+                >
+                  {tpl.label}
+                </PocketButton>
+              ))}
+            </div>
+          </div>
+          <PocketButton
+            variant="ghost" size="sm" disabled={submitting}
+            className="bt-avatar-toggle" data-testid="bot-team-avatar-toggle"
+            aria-expanded={avatarsOpen} onClick={() => setAvatarsOpen(open => !open)}
+          >
+            <BotAvatarImg avatarId={avatarId} size={28} alt={getBotAvatarOption(avatarId).label} />
+            <span>{avatarsOpen ? "收起头像" : "选择头像"}</span>
+            <ChevronDown {...PROFILE_ICON} />
+          </PocketButton>
+          {avatarsOpen && <BotAvatarPickerGrid
+            selectedId={avatarId} testId="bot-team-create-avatar-grid"
+            onSelect={id => {
+              setAvatarId(id);
+              setAvatarsOpen(false);
+              form.current?.querySelector<HTMLButtonElement>(".bt-avatar-toggle")?.focus();
             }}
-          />
-          {binding === CUSTOM_SPACE_BINDING_VALUE || !(spaceChoices.find((c) => c.value === binding)?.repoPath) ? (
-            <PocketInput mono value={repoPath} placeholder="本地空间目录（如：/workspace/demo）" onChange={(e) => setRepoPath(e.target.value)} />
-          ) : null}
-          <div className="bot-team-picker-label">选择萌系头像（24 款）</div>
-          <BotAvatarPickerGrid selectedId={avatarId} onSelect={setAvatarId} testId="bot-team-create-avatar-grid" />
+          />}
+          {createError && <small role="alert" className="bt-error" data-testid="bot-team-create-error">{createError}</small>}
           <div className="bot-team-create-actions">
             <PocketButton
-              size="sm"
-              variant="ghost"
-              data-testid="bot-team-create-cancel-btn"
-              onClick={() => setCreating(false)}
-            >
-              取消
-            </PocketButton>
+              size="sm" variant="ghost" disabled={submitting}
+              data-testid="bot-team-create-cancel-btn" onClick={() => setCreating(false)}
+            >取消</PocketButton>
             <PocketButton
-              size="sm"
-              variant="primary"
-              disabled={submitting || !name.trim()}
-              data-testid="bot-team-create-submit-btn"
-              onClick={() => void handleCreate()}
-            >
-              {submitting ? "添加中…" : "确认添加"}
-            </PocketButton>
+              size="sm" variant="primary" disabled={!canCreate}
+              data-testid="bot-team-create-submit-btn" onClick={() => void handleCreate()}
+            >{submitting ? "添加中…" : "确认添加"}</PocketButton>
           </div>
         </div>
       ) : entries.length === 0 ? (
@@ -483,59 +519,76 @@ export const BotTeamRosterSection = memo(function BotTeamRosterSection({
             data-testid="bot-team-empty-add-btn"
             onClick={openInlineCreate}
           >
-            <Plus size={13} aria-hidden="true" />
+            <Plus {...PROFILE_ICON} />
             <span>添加协作助理</span>
           </PocketButton>
         </div>
       ) : (
-        <div className="bot-team-list" role="list">
-          {preview.visible.map(({ entry, status, statusLabel }, idx) => {
-            const { bot, needsCount, taskLine } = entry;
+        <div className="bot-team-list" role="group" aria-label="小队成员">
+          {(preview.totalCount > COMPANION_TEAM_DEFAULT_PREVIEW_LIMIT || query) && (
+            <div className="bot-team-search">
+              <Search {...PROFILE_ICON} />
+              <PocketInput autoComplete="off" aria-label="搜索小队成员或话题" data-testid="bot-team-search"
+                placeholder="姓名、专长或话题" value={query} onChange={e => changeQuery(e.target.value)}
+                onKeyDown={e => {
+                  if (e.key !== "Escape" || e.nativeEvent.isComposing || !query) return;
+                  e.stopPropagation();
+                  changeQuery("");
+                }} />
+              {query && <PocketIconButton size="sm" tooltip="清除搜索" aria-label="清除搜索"
+                onClick={() => changeQuery("")}><X {...PROFILE_ICON} /></PocketIconButton>}
+            </div>
+          )}
+          {!preview.visible.length && <p className="bot-team-empty-copy" role="status">没有匹配的成员或话题</p>}
+          {preview.visible.map(({ entry, status, searchRoomId, searchTopic }, idx) => {
+            const { bot, needsCount, targetRoomId, failedRooms } = entry;
+            const id = bot.projectId;
+            const target = searchRoomId ?? targetRoomId;
+            const chosenTopic = searchRoomId ? indexed.labels.get(searchRoomId) ?? searchTopic : undefined;
+            const topicFailed = !!searchRoomId && failedRooms.includes(searchRoomId);
+            const caption = chosenTopic ? (topicFailed ? "待处理 · " : "话题 · ") + chosenTopic : entry.taskLine;
+            const action = (roomId?: string) => (e: React.MouseEvent<HTMLButtonElement>) =>
+              openMember(e.currentTarget, id, roomId);
             return (
-              <button
-                key={bot.projectId}
-                type="button"
-                role="listitem"
-                className={`bot-team-row${returnPulseSeq > 0 && anchorBotId === bot.projectId ? " is-anchor-restored" : ""}`}
-                style={{ "--stagger-i": idx } as CSSProperties}
-                data-testid={`bot-team-item-${bot.projectId}`}
-                data-status={status}
-                data-roster-anchor={returnPulseSeq > 0 && anchorBotId === bot.projectId ? "true" : undefined}
-                title={bot.specialty ? `${bot.name} · ${bot.specialty}` : bot.name}
-                onClick={(e) => openBotDirectSideSurface(bot.projectId, "chat", captureRowOrigin(e.currentTarget, bot.projectId))}
-              >
-                {lead && <span className="rc-seat mono" aria-hidden="true">{String(idx + 1).padStart(2, "0")}</span>}
-                <BotAvatarImg bot={bot} size={28} status={status} alt={bot.name} className="is-still" />
-                <span className="bot-team-row-meta">
-                  <strong className="truncate">{bot.name}</strong>
-                  <span className="truncate">{taskLine}</span>
-                </span>
-                <span className="bot-team-row-status" data-status={status}>
-                  <span className={`bot-team-status-dot is-${status}`} aria-hidden="true" />
-                  <span
-                    className={`bot-team-status-text${needsCount > 0 ? " is-needs" : ""}`}
-                    data-testid={needsCount > 0 ? `bot-team-needs-${bot.projectId}` : undefined}
-                  >
-                    {needsCount > 1
-                      ? `${statusLabel} ${needsCount}`
-                      : status === "idle" && entry.recentAt
-                        ? formatRosterRecency(entry.recentAt)
-                        : statusLabel}
+              <Fragment key={JSON.stringify([id, searchRoomId])}>
+                <PocketButton variant="ghost"
+                  data-focus={chosenTopic ? topicFailed ? "failed" : "message" : entry.focus}
+                  aria-label={`与${bot.name}对话，${caption}`}
+                  className={`bot-team-row${returnPulseSeq > 0 && anchorBotId === id ? " is-anchor-restored" : ""}`}
+                  style={{ "--stagger-i": idx } as CSSProperties}
+                  data-testid={searchRoomId ? "bot-team-topic" : `bot-team-item-${id}`}
+                  data-member={id} data-room={target}
+                  data-status={status}
+                  data-roster-anchor={returnPulseSeq > 0 && anchorBotId === id ? "true" : undefined}
+                  title={`${bot.name} · ${caption}`} onClick={action(target)}
+                >
+                  <BotAvatarImg bot={bot} size={32} status={status} alt="" className="is-still" />
+                  <span className="bot-team-row-meta">
+                    <strong className="truncate">{bot.name}</strong>
+                    <span className="bot-team-focus truncate"
+                      data-testid={!searchRoomId && needsCount > 0 ? `bot-team-needs-${id}` : undefined}>
+                      {caption}
+                    </span>
                   </span>
-                </span>
-              </button>
+                </PocketButton>
+                {!searchRoomId && failedRooms.filter(roomId => roomId !== target).map(roomId => (
+                  <PocketButton key={roomId} variant="ghost" size="sm" className="bot-team-issue"
+                    data-member={id} data-room={roomId} data-testid="bot-team-needs-topic"
+                    onClick={action(roomId)} aria-label={`${bot.name} · 待处理 · ${indexed.labels.get(roomId)}`}>
+                    <span className="truncate">待处理 · {indexed.labels.get(roomId)}</span>
+                    <ChevronRight {...PROFILE_ICON} />
+                  </PocketButton>
+                ))}
+              </Fragment>
             );
           })}
-          {preview.totalCount > COMPANION_TEAM_DEFAULT_PREVIEW_LIMIT ? (
-            <button
-              type="button"
-              className="bot-team-show-all-btn"
-              data-testid="bot-team-show-all-btn"
-              onClick={() => setBotRosterShowAll(!showAll)}
-            >
+          {!query.trim() && preview.totalCount > COMPANION_TEAM_DEFAULT_PREVIEW_LIMIT ? (
+            <PocketButton variant="ghost" size="sm" className="bot-team-show-all-btn"
+              data-testid="bot-team-show-all-btn" aria-expanded={showAll} onClick={() => setBotRosterShowAll(!showAll)}>
               <span>{showAll ? "收起" : `查看全部（${preview.totalCount}）`}</span>
-              <ChevronRight size={13} className={showAll ? "is-rotated" : undefined} aria-hidden="true" />
-            </button>
+              {preview.pending > 0 && <span>{preview.pending} 人待处理</span>}
+              <ChevronRight {...PROFILE_ICON} className={showAll ? "is-rotated" : undefined} />
+            </PocketButton>
           ) : null}
         </div>
       )}
@@ -547,9 +600,8 @@ export const BotTeamRosterSection = memo(function BotTeamRosterSection({
           data-testid="bot-team-rooms-entry"
           onClick={(e) => openBotRoomSideSurface(groupRooms[0]?.roomId ?? null, captureRowOrigin(e.currentTarget, null))}
         >
-          <MessagesSquare size={14} aria-hidden="true" />
-          <span className="truncate">协作房间 ({groupRooms.length})</span>
-          {!lead && <ChevronRight size={13.5} className="bot-team-row-chevron" aria-hidden="true" />}
+          <MessagesSquare {...PROFILE_ICON} />
+          <span className="truncate">协作房间{groupRooms.length > 0 ? ` (${groupRooms.length})` : ""}</span>
         </button>
       ) : null}
     </section>

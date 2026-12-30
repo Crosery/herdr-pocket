@@ -1,4 +1,4 @@
-import { router } from "expo-router";
+import { mobileRouter as router } from "./routerReadiness";
 import type { SubSession } from "@herdr-pocket/protocol";
 
 /** One breadcrumb step below the main agent: a subagent session key and its label. */

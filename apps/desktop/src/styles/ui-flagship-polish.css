@@ -133,10 +133,43 @@
   }
 }
 
-/* Split work mode quota alert dock: anchor cleanly above bottom status bar so it never collides with portal chips or PiP windows. */
+/* Split work mode overlay quota alert dock (standalone overlay placement): anchor cleanly above bottom status bar. */
 .pk-quota-alert-dock.is-work.is-split {
   top: auto;
   bottom: 34px;
+}
+
+/* Work-mode in-flow quota alert bar: sits in normal document flow between .v3-tabs and .v3-body
+   so it NEVER occludes file editor toolbars, split-pane headers, right file drawer, or floating PiP. */
+.pk-quota-alert-dock.is-flow,
+.pk-quota-alert-dock.is-work.is-flow,
+.pk-quota-alert-dock.is-work.is-split.is-flow {
+  position: relative;
+  top: auto;
+  right: auto;
+  bottom: auto;
+  left: auto;
+  transform: none;
+  z-index: 10;
+  flex: none;
+  width: 100%;
+  max-width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 5px 12px;
+  pointer-events: auto;
+  background: var(--v3-canvas);
+  border-bottom: 1px solid var(--v3-border);
+  box-sizing: border-box;
+}
+
+.pk-quota-alert-dock.is-flow .pk-quota-alert-card {
+  max-width: min(620px, 100%);
+  height: 32px;
+  min-height: 32px;
+  max-height: 36px;
+  box-shadow: var(--shadow-sm, 0 1px 4px rgba(0, 0, 0, 0.08));
 }
 
 /* Assistant mode quota alert dock: anchor cleanly in upper-right margin below collab header (y=106) so it never covers header buttons or centered avatar. */
@@ -242,12 +275,14 @@
   transform: translateX(-50%);
   align-items: center;
   max-width: min(460px, calc(100vw - 48px));
+  z-index: 420;
 }
 
 .pk-toast-hud .toast-item {
   background: var(--pk-hud-bg);
   border: 1px solid var(--pk-hud-border);
   border-radius: 14px;
+  min-height: 40px;
   padding: 9px 15px 9px 11px;
   gap: 9px;
   backdrop-filter: blur(18px) saturate(1.45);
@@ -257,15 +292,30 @@
     var(--shadow-lg);
   font-size: calc(13px * var(--ts, 1));
   font-weight: 600;
+  letter-spacing: -0.005em;
   line-height: 1.45;
   max-width: 100%;
   overflow-wrap: anywhere;
+  box-sizing: border-box;
   animation: pk-toast-hud-in 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
+.pk-toast-hud .toast-badge {
+  width: 22px;
+  height: 22px;
+  flex: none;
+  border: 1px solid color-mix(in srgb, var(--ink) 8%, transparent);
+}
+
 .pk-toast-hud .toast-item.error {
-  border-color: color-mix(in srgb, var(--blush-text) 32%, var(--pk-hud-border));
-  background: color-mix(in srgb, var(--blush-soft) 34%, var(--surface));
+  border-color: color-mix(in srgb, var(--blush-text) 34%, var(--pk-hud-border));
+  background: color-mix(in srgb, var(--blush-soft) 36%, var(--surface));
+}
+
+:root[data-theme="dark"] .pk-toast-hud .toast-item {
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--ink) 7%, transparent),
+    var(--shadow-lg);
 }
 
 @keyframes pk-toast-hud-in {
@@ -307,11 +357,20 @@ html[data-app-focused="false"] .pk-toast-hud .toast-item,
 
 .pk-dialog:not(.is-portal):not(.is-immersive):not(.hp-identity-modal) {
   border-radius: 20px;
-  border: 1px solid color-mix(in srgb, var(--ink) 10%, var(--divider));
+  border: 1px solid color-mix(in srgb, var(--ink) 11%, var(--divider));
   padding: 22px 24px;
   box-shadow:
-    inset 0 1px 0 color-mix(in srgb, var(--surface) 55%, transparent),
-    var(--shadow-lg);
+    inset 0 1px 0 color-mix(in srgb, var(--surface) 65%, transparent),
+    0 18px 44px -14px rgba(15, 23, 42, 0.18),
+    0 4px 12px -4px rgba(15, 23, 42, 0.08);
+}
+
+:root[data-theme="dark"] .pk-dialog:not(.is-portal):not(.is-immersive):not(.hp-identity-modal) {
+  border-color: color-mix(in srgb, var(--ink) 15%, var(--divider));
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--ink) 7%, transparent),
+    0 22px 52px -12px rgba(6, 7, 10, 0.68),
+    0 6px 16px -4px rgba(6, 7, 10, 0.42);
 }
 
 /* T-030 + Energy Care guard: never freeze PhoneIdentityWeb entrance at opacity:0 when window is unfocused/headless. */
@@ -337,14 +396,20 @@ html[data-app-focused="false"] .hp-identity-modal .hp-destination > .hp-portrait
 }
 
 .pk-dialog-head {
-  gap: 12px;
-  margin-bottom: 14px;
+  display: flex;
+  align-items: flex-start;
+  gap: 13px;
+  margin-bottom: 16px;
+}
+
+.pk-dialog-head-copy {
+  padding-top: 1px;
 }
 
 .pk-dialog-badge {
-  width: 38px;
-  height: 38px;
-  border-radius: 12px;
+  width: 36px;
+  height: 36px;
+  border-radius: 11px;
   display: inline-grid;
   place-items: center;
   flex: none;
@@ -354,25 +419,26 @@ html[data-app-focused="false"] .hp-identity-modal .hp-destination > .hp-portrait
 .pk-dialog-badge.is-danger {
   background: var(--blush-soft);
   color: var(--blush-text);
-  border: 1px solid color-mix(in srgb, var(--blush-text) 22%, transparent);
+  border: 1px solid color-mix(in srgb, var(--blush-text) 24%, transparent);
 }
 
 .pk-dialog-badge.is-warn {
   background: var(--warn-soft);
   color: var(--warn-text);
-  border: 1px solid color-mix(in srgb, var(--warn-text) 22%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warn-text) 24%, transparent);
 }
 
 .pk-dialog-title {
   font-family: var(--font-body);
-  font-size: calc(17px * var(--ts, 1));
+  font-size: calc(16.5px * var(--ts, 1));
   font-weight: 700;
   letter-spacing: -0.015em;
   line-height: 1.35;
+  color: var(--ink);
 }
 
 .pk-dialog-subtitle {
-  margin-top: 4px;
+  margin-top: 5px;
   font-size: calc(13px * var(--ts, 1));
   line-height: 1.55;
   color: var(--muted);
@@ -381,14 +447,23 @@ html[data-app-focused="false"] .hp-identity-modal .hp-destination > .hp-portrait
 .pk-btn.danger {
   background: var(--pk-danger-bg);
   color: var(--pk-danger-ink);
-  border-color: transparent;
-  box-shadow: 0 2px 8px color-mix(in srgb, var(--pk-danger-bg) 28%, transparent);
+  border-color: color-mix(in srgb, var(--pk-danger-bg) 82%, var(--ink));
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--pk-danger-bg) 26%, transparent);
   transition: background-color 140ms ease, transform 110ms var(--ease-spring), opacity 140ms ease, box-shadow 140ms ease;
+}
+
+:root[data-theme="dark"] .pk-btn.danger {
+  border-color: color-mix(in srgb, var(--pk-danger-ink) 14%, transparent);
 }
 
 .pk-btn.danger:hover:not(:disabled) {
   background: var(--pk-danger-bg-hover);
   box-shadow: 0 4px 12px color-mix(in srgb, var(--pk-danger-bg) 36%, transparent);
+}
+
+.pk-btn.danger:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--pk-danger-bg) 34%, transparent);
 }
 
 .pk-btn.danger:disabled {
@@ -403,32 +478,64 @@ html[data-app-focused="false"] .hp-identity-modal .hp-destination > .hp-portrait
   gap: 16px;
 }
 
+.cb-confirm-modal.pk-dialog .pk-dialog-head {
+  align-items: flex-start;
+  margin-bottom: 2px;
+}
+
+.cb-confirm-modal.pk-dialog .pk-dialog-head .pk-icon-btn {
+  width: 32px;
+  height: 32px;
+  min-width: 32px;
+  min-height: 32px;
+  border-radius: 9px;
+  margin-top: 2px;
+  flex: none;
+  color: var(--muted);
+}
+
+.cb-confirm-modal.pk-dialog .pk-dialog-head .pk-icon-btn:hover {
+  color: var(--ink);
+  background: var(--surface-2);
+}
+
+.cb-confirm-modal.pk-dialog .pk-input {
+  min-height: 38px;
+  height: 38px;
+  padding: 0 12px;
+  border-radius: 10px;
+  font-size: calc(13.5px * var(--ts, 1));
+}
+
 .cb-confirm-impact {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 12px 14px;
+  gap: 5px;
+  padding: 13px 15px;
   border-radius: 12px;
-  background: var(--surface-2);
-  border: 1px solid var(--divider);
+  background: color-mix(in srgb, var(--blush-soft) 24%, var(--surface-2));
+  border: 1px solid color-mix(in srgb, var(--blush-text) 18%, var(--divider));
   font-size: calc(12.5px * var(--ts, 1));
-  line-height: 1.55;
+  line-height: 1.6;
   color: var(--muted);
 }
 
 .cb-confirm-impact strong {
   color: var(--ink);
+  font-size: calc(13px * var(--ts, 1));
   font-weight: 650;
 }
 
 .cb-confirm-token {
   display: inline-block;
-  padding: 1px 6px;
-  margin-inline: 2px;
+  padding: 1px 7px;
+  margin-inline: 3px;
   border-radius: 6px;
   background: var(--surface-2);
-  border: 1px solid var(--divider);
+  border: 1px solid color-mix(in srgb, var(--ink) 10%, var(--divider));
   color: var(--ink);
+  font-family: var(--font-mono);
+  font-size: calc(12px * var(--ts, 1));
   font-weight: 650;
 }
 
@@ -437,6 +544,231 @@ html[data-app-focused="false"] .hp-identity-modal .hp-destination > .hp-portrait
   margin-top: 2px;
   border-top: 1px solid var(--divider);
   gap: 10px;
+}
+
+.cb-confirm-modal.pk-dialog .cb-confirm-actions .pk-btn {
+  min-height: 36px;
+  height: 36px;
+  padding: 0 16px;
+  border-radius: 10px;
+  font-size: calc(13px * var(--ts, 1));
+  font-weight: 650;
+}
+
+.pk-dialog .amm-modal-footer.amm-modal-footer,
+.pk-dialog .file-modal-actions.file-modal-actions {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--divider);
+  gap: 10px;
+}
+
+/* ---------------------------------------------------------------------------
+ * D4-1: Model/Effort Picker compact footer buttons & stable horizontal origin
+ * --------------------------------------------------------------------------- */
+.v3-ump-shell .v3-ump-foot.has-effort-slider {
+  align-items: center;
+}
+
+.v3-ump-shell .v3-ump-foot.has-effort-slider .asst-effort-default-btn {
+  align-self: center;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  min-height: 28px;
+  max-height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--ink) 10%, var(--divider));
+  background: var(--surface);
+  color: var(--ink);
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  box-sizing: border-box;
+}
+
+.v3-ump-shell .v3-ump-foot.has-effort-slider .asst-effort-default-btn:hover {
+  border-color: color-mix(in srgb, var(--ink) 24%, var(--divider));
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+.v3-ump-shell .v3-ump-foot.has-effort-slider .asst-effort-default-btn.is-active {
+  border-color: color-mix(in srgb, var(--ink) 28%, var(--divider));
+  background: color-mix(in srgb, var(--ink) 8%, var(--surface));
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.v3-ump-shell .v3-ump-foot.has-effort-slider .v3-ump-settings-btn {
+  align-self: center;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
+  line-height: 1;
+  white-space: nowrap;
+  box-sizing: border-box;
+}
+
+.model-pop.model-pop {
+  transform-origin: bottom left;
+}
+
+/* ---------------------------------------------------------------------------
+ * D4-2: SubLinkCard calm native porcelain/obsidian surface harmonization
+ * --------------------------------------------------------------------------- */
+.act-sub-card.act-sub-card,
+.sub-link-card.sub-link-card {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 5px 0;
+  padding: 2px 3px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--ink) 9%, var(--divider));
+  background: color-mix(in srgb, var(--surface-2) 72%, var(--surface));
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--surface) 70%, transparent),
+    0 1px 2px color-mix(in srgb, var(--ink) 4%, transparent);
+  overflow: hidden;
+  transition: background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+
+:root[data-theme="dark"] .act-sub-card.act-sub-card,
+:root[data-theme="dark"] .sub-link-card.sub-link-card {
+  border-color: color-mix(in srgb, var(--ink) 12%, var(--divider));
+  background: color-mix(in srgb, var(--surface-2) 86%, var(--surface));
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, var(--ink) 5%, transparent),
+    0 1px 3px rgba(6, 7, 10, 0.24);
+}
+
+.act-sub-card.act-sub-card.inset,
+.sub-link-card.sub-link-card.inset {
+  margin: 5px 2px 6px;
+}
+
+.act-sub-card.act-sub-card:hover,
+.act-sub-card.act-sub-card:focus-within,
+.sub-link-card.sub-link-card:hover,
+.sub-link-card.sub-link-card:focus-within {
+  background: var(--surface-2);
+  border-color: color-mix(in srgb, var(--ink) 18%, var(--divider));
+  box-shadow: 0 2px 6px color-mix(in srgb, var(--ink) 6%, transparent);
+}
+
+:root[data-theme="dark"] .act-sub-card.act-sub-card:hover,
+:root[data-theme="dark"] .act-sub-card.act-sub-card:focus-within,
+:root[data-theme="dark"] .sub-link-card.sub-link-card:hover,
+:root[data-theme="dark"] .sub-link-card.sub-link-card:focus-within {
+  background: color-mix(in srgb, var(--surface-3) 68%, var(--surface-2));
+  border-color: color-mix(in srgb, var(--ink) 22%, var(--divider));
+}
+
+.act-sub-card.act-sub-card .act-sub-card-main {
+  min-height: 30px;
+  padding: 4px 8px;
+  gap: 7px;
+  border-radius: 7px;
+  color: var(--ink);
+}
+
+.act-sub-card.act-sub-card .act-sub-card-main:focus-visible,
+.act-sub-card.act-sub-card .act-sub-aside-btn:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px color-mix(in srgb, var(--ink) 36%, transparent);
+}
+
+.act-sub-card.act-sub-card .act-sub-ic {
+  color: var(--muted);
+  transition: color 140ms ease;
+}
+
+.act-sub-card.act-sub-card:hover .act-sub-ic {
+  color: var(--ink);
+}
+
+.act-sub-card.act-sub-card .act-sub-label {
+  color: var(--ink);
+  font-size: calc(12.5px * var(--ts, 1));
+  font-weight: 550;
+  letter-spacing: -0.005em;
+}
+
+.act-sub-card.act-sub-card .act-sub-pill {
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--ink) 8%, var(--divider));
+  background: color-mix(in srgb, var(--surface) 88%, var(--surface-2));
+  color: var(--muted);
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 550;
+}
+
+.act-sub-card.act-sub-card .act-sub-pill.working {
+  border-color: color-mix(in srgb, var(--ink) 14%, var(--divider));
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.act-sub-card.act-sub-card .sub-dot {
+  width: 6px;
+  height: 6px;
+  background: var(--v3-done, var(--mint-text));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--mint-text) 16%, transparent);
+}
+
+.act-sub-card.act-sub-card .sub-dot.working {
+  background: var(--primary);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--ink) 15%, transparent);
+}
+
+.act-sub-card.act-sub-card .act-sub-chev {
+  color: var(--faint);
+  opacity: 0.82;
+  transition: transform 140ms ease, color 140ms ease;
+}
+
+.act-sub-card.act-sub-card:hover .act-sub-chev {
+  color: var(--muted);
+  transform: translateX(1px);
+}
+
+.act-sub-card.act-sub-card .act-sub-aside-btn {
+  width: 26px;
+  height: 26px;
+  margin-right: 2px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  color: var(--faint);
+}
+
+.act-sub-card.act-sub-card .act-sub-aside-btn:hover {
+  background: var(--surface);
+  border-color: color-mix(in srgb, var(--ink) 12%, var(--divider));
+  color: var(--ink);
+}
+
+.act-sub-btn.act-sub-btn {
+  border: 1px solid color-mix(in srgb, var(--ink) 10%, var(--divider));
+  background: var(--surface-2);
+  color: var(--ink);
+  border-radius: 7px;
+}
+
+.act-sub-btn.act-sub-btn:hover {
+  border-color: color-mix(in srgb, var(--ink) 20%, var(--divider));
+  background: var(--surface-3);
 }
 
 /* ---------------------------------------------------------------------------
@@ -523,7 +855,13 @@ html[data-app-focused="false"] .hp-identity-modal .hp-destination > .hp-portrait
   .pk-toast-hud .toast-item {
     animation: none;
   }
-  .cb-hero-avatar-btn {
+  .cb-hero-avatar-btn,
+  .act-sub-card.act-sub-card,
+  .sub-link-card.sub-link-card,
+  .act-sub-card.act-sub-card .act-sub-chev {
     transition: none;
+  }
+  .act-sub-card.act-sub-card:hover .act-sub-chev {
+    transform: none;
   }
 }

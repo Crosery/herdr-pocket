@@ -1,3 +1,5 @@
+@import "./phone-standard.css";
+
 /* One row for the active identity and transport keys, even on the narrow dock. */
 .ap-receiver, .ap-navigation {
   --ap-key-ink: #f1f6ed;
@@ -19,7 +21,7 @@
   align-items: center;
   gap: 6px;
 }
-.ap-head .ap-head-avatar {
+.ap-head .ap-head-avatar, .ap-identities .ap-head-avatar {
   display: grid;
   place-items: center;
   flex: none;
@@ -31,13 +33,13 @@
   overflow: hidden;
 }
 .ap-head-avatar img { display: block; width: 100%; height: 100%; object-fit: cover; }
-.ap-head-title, .ap-head .pk-select-trigger.ap-asst-select {
+.ap-head-title, .ap-head .pk-btn.ap-asst-select {
   color: var(--ap-key-ink);
   font-size: min(15px, calc(13px * var(--ts, 1)));
   font-weight: 780;
   line-height: 1.2;
 }
-.ap-head .pk-select-trigger.ap-asst-select, .ap-head .pk-icon-btn {
+.ap-head .pk-btn.ap-asst-select, .ap-head .pk-icon-btn {
   height: 28px;
   min-width: 0;
   padding: 0;
@@ -49,16 +51,62 @@
   transition: background-color var(--radio-lock), transform var(--radio-press);
 }
 .ap-head .pk-icon-btn { flex: none; width: 28px; }
-.ap-head .pk-select-trigger.ap-asst-select {
+.ap-head .pk-btn.ap-asst-select {
   width: fit-content;
   max-width: 100%;
   gap: 3px;
 }
-.ap-head .pk-select-icon { color: var(--radio-signal); }
+.ap-head .ap-asst-select > svg { color: var(--radio-signal); flex: none; }
 .ap-head .pk-icon-btn:enabled:hover,
-.ap-head .pk-select-trigger.ap-asst-select:is(:hover,[data-state="open"]) {
+.ap-head .pk-btn.ap-asst-select:is(:hover,[aria-expanded="true"]) {
   color: var(--ap-key-ink);
   background: var(--ap-key-hover);
+}
+.ap-head .ap-head-title { min-width: 0; }
+.ap-head .ap-asst-select[aria-expanded="true"] > svg { transform: rotate(180deg); }
+.ap-screen .ap-identities .pk-btn.ap-identity {
+  display: flex;
+  flex: none;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+  height: auto;
+  padding: 8px;
+  gap: 8px;
+  text-align: left;
+  color: var(--radio-ink);
+  background: var(--radio-sheet);
+  border: 1px solid var(--rd-rule);
+}
+.ap-screen .ap-identities .ap-identity[aria-pressed="true"] {
+  background: var(--radio-signal);
+  border-color: var(--radio-carbon);
+  color: var(--radio-carbon);
+}
+.ap-identities .ap-identity-label {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+  line-height: 1.45;
+  font-size: var(--rd-small);
+}
+.ap-identities .ap-identity-unread {
+  min-width: 20px;
+  padding: 2px 5px;
+  border-radius: 10px;
+  background: var(--radio-alert);
+  color: var(--radio-carbon);
+  font-size: var(--rd-small);
+  font-weight: 750;
+  text-align: center;
+}
+.ap-identities .ap-identity-label strong {
+  font-size: var(--rd-body);
+}
+.ap-screen .ap-identities .ap-identity:focus-visible {
+  outline: 2px solid var(--radio-ink);
+  outline-offset: 1px;
 }
 /* Keep room for the name, switch chevron, back button and the two fixed keys.
    A long status is still available in full to assistive tech and on hover. */
@@ -162,7 +210,7 @@
 .ap-thread-list > li { min-width: 0; }
 .ap-thread-list > li + li,
 .ap-thread-list + .ap-thread-list > li:first-child { border-top: 1px solid var(--ap-line); }
-.ap-thread-list > li:nth-child(-n+3) { animation: ap-lock var(--radio-seat) ease-out; }
+
 .ap-thread-list .pk-btn.ap-row {
   display: flex;
   min-width: 0;
@@ -267,11 +315,27 @@
 .ap-empty strong { font-size: calc(16px * var(--ts,1)); font-weight: 810; }
 .ap-empty p {
   margin: 0;
-  max-width: 16em;
-  text-wrap: balance;
+  max-width: 100%;
+  word-break: keep-all;
   font-size: calc(13px * var(--ts,1));
   line-height: 1.5;
   color: var(--radio-muted);
+}
+.ap-empty p > span { display: inline-block; max-width: 100%; }
+.ap-empty .ap-sync-account {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  font-size: calc(13px * var(--ts,1));
+}
+.ap-empty .ap-sync-account svg { flex: none; }
+.ap-shell .ap-screen .ap-empty .pk-btn.ap-sync-back {
+  margin-top: 0;
+  color: var(--radio-ink);
+  background: transparent;
+  border: none;
+  box-shadow: none;
 }
 .ap-empty .pk-btn {
   margin-top: 7px;
@@ -288,7 +352,7 @@
 @container receiver (max-height: 280px) {
   .ap-empty { gap: 4px; padding: 7px; }
   .ap-empty > svg { display: none; }
-  .ap-empty p { font-size: min(14px, calc(12px * var(--ts,1))); line-height: 1.35; max-width: 19em; }
+  .ap-empty p { font-size: min(14px, calc(12px * var(--ts,1))); line-height: 1.35; }
   .ap-empty strong { font-size: min(16px, calc(14px * var(--ts,1))); }
   .ap-empty .pk-btn { margin-top: 2px; height: 30px; }
 }
@@ -334,4 +398,21 @@
 :is(html[data-app-focused="false"], :root[data-idle], :root[data-calm], :root[data-blurred], :root[data-user-idle]) .ap-shell * {
   animation: none !important;
   transition: none !important;
+}
+
+
+/* Only the current page moves. Press state is immediate, including keyboard access. */
+.ap-shell { --ap-page-inset: 12px; }
+.ap-shell .ap-screen :is(.pk-btn,.pk-icon-btn):enabled:active {
+  filter: brightness(.92);
+  transition: none;
+}
+:root[data-theme="dark"] .ap-shell .ap-screen :is(.pk-btn,.pk-icon-btn):enabled:active {
+  filter: brightness(1.18);
+}
+.ap-return-surface {
+  /* Below a subsequent modal, above the returned workspace. */
+  position: fixed;
+  pointer-events: none;
+  z-index: 149;
 }

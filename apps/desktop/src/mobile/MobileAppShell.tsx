@@ -1,3 +1,4 @@
+import { promptStatus } from "../lib/agentPromptEvidence";
 import { PHONE_PAPER_CSS } from "@herdr-pocket/protocol";
 import { PeerNavigator } from "../components/PeerMessageRow";
 import { Suspense, lazy, useEffect, useRef, useState, type ReactNode } from "react";
@@ -21,12 +22,23 @@ import { ExperimentalSessionsHubWeb } from "./ExperimentalSessionsHubWeb";
 import { MobileAgentsTab } from "./MobileAgentsTab";
 import { MobileAgentDetail } from "./MobileAgentDetail";
 import { MobileDevicesTab } from "./MobileDevicesTab";
-import { MobileSettingsTab } from "./MobileSettingsTab";
+import { MobileSettingsTab, type MobileAssistantSettingsDeepLink } from "./MobileSettingsTab";
+import { isEligibleWebQuickSessionAgent, recordWebRecentAgentKey } from "./mobileQuickSessions";
+import type { AssistantTab } from "../views/settings/AssistantSettings";
 import { AssistantView } from "../views/AssistantView";
+import type {} from "../lib/bridge";
 import "../styles/mobile-v3.css";
 import "./phoneLayout.css";
 
+declare const __POCKET_TARGET__: string | undefined;
+
+function isH5WebRuntime(): boolean {
+  if (typeof __POCKET_TARGET__ !== "undefined" && __POCKET_TARGET__ === "harmony") return false;
+  return typeof window !== "undefined" && !window.__TAURI_INTERNALS__ && !window.PocketHarmony;
+}
+
 const WorkbenchView = lazy(() => import("../views/WorkbenchView").then((m) => ({ default: m.WorkbenchView })));
+const MobileTasksPane = lazy(() => import("./MobileTasksPane").then((m) => ({ default: m.MobileTasksPane })));
 
 export type MobileTabId = "assistant" | "agents" | "devices" | "workbench" | "settings";
 
@@ -84,11 +96,27 @@ export function MobileAppShell({
 
   const [detailInitialTab, setDetailInitialTab] = useState<"chat" | "term">(defaultAgentMode);
   const [settingsSubOpen, setSettingsSubOpen] = useState(false);
+  const [mobileTasksOpen, setMobileTasksOpen] = useState(false);
+  const [assistantSettingsLink, setAssistantSettingsLink] = useState<MobileAssistantSettingsDeepLink | null>(null);
+  useEffect(() => {
+    if (tab !== "assistant" || mobileUiV3) setMobileTasksOpen(false);
+  }, [tab, mobileUiV3]);
+  const assistantLinkSeqRef = useRef(0);
   const settingsReturn = useRef<MobileTabId>("assistant");
   const detailReturn = useRef<MobileTabId>("agents");
   const openSettings = () => {
     if (tab === "settings") return;
     settingsReturn.current = tab;
+    setAssistantSettingsLink(null);
+    setSettingsSubOpen(false);
+    onTab("settings");
+  };
+  const openAssistantSettingsTab = (subTab: AssistantTab) => {
+    const returnTo: MobileTabId = tab === "settings" ? settingsReturn.current : tab;
+    settingsReturn.current = returnTo;
+    assistantLinkSeqRef.current += 1;
+    setAssistantSettingsLink({ tab: subTab, seq: assistantLinkSeqRef.current, returnTo });
+    setSettingsSubOpen(true);
     onTab("settings");
   };
   const closeAgent = () => {
@@ -99,12 +127,19 @@ export function MobileAppShell({
 
   const all = allAgents(agentsMap);
   const nonShell = all.filter((a) => !a.isShell);
-  const blockedAgents = nonShell.filter((a) => devices[a.deviceId]?.online && a.status === "blocked");
+  const blockedAgents = nonShell.filter((a) => devices[a.deviceId]?.online && promptStatus(a) === "blocked");
   const blockedCount = blockedAgents.length;
   const onlineHostsCount = Object.values(devices).filter((d) => d.kind === "host" && d.online).length;
   const selectedAgent = selectedAgentKey ? all.find((a) => a.key === selectedAgentKey) ?? null : null;
 
+  useEffect(() => {
+    if (selectedAgent && isEligibleWebQuickSessionAgent(selectedAgent)) {
+      recordWebRecentAgentKey(selectedAgent.key);
+    }
+  }, [selectedAgent]);
+
   const hideTabs =
+    (tab === "assistant" && !mobileUiV3 && mobileTasksOpen) ||
     (tab === "agents" && selectedAgent !== null) ||
     (tab === "settings" && (mobileUiV3 || settingsSubOpen)) ||
     tab === "workbench";
@@ -112,6 +147,10 @@ export function MobileAppShell({
   const assistantBadge = unread + pendingActions || undefined;
 
   const openAgent = (key: string, initialTab?: "chat" | "term") => {
+    const match = all.find((a) => a.key === key);
+    if (!match || isEligibleWebQuickSessionAgent(match)) {
+      recordWebRecentAgentKey(key);
+    }
     if (tab !== "agents" || !selectedAgentKey) detailReturn.current = tab;
     setDetailInitialTab(initialTab ?? defaultAgentMode);
     onSelectAgent(key);
@@ -146,7 +185,7 @@ export function MobileAppShell({
       ) : null}
 
       <div className="mp-body">
-        {tab === "assistant" && !mobileUiV3 && teaHouseEnabled ? (
+        {tab === "assistant" && !mobileUiV3 && !mobileTasksOpen && teaHouseEnabled ? (
           <div
             style={{
               display: "flex",
@@ -194,15 +233,26 @@ export function MobileAppShell({
         {!mobileUiV3 ? (
           <div
             style={
-              tab === "assistant" && teaHouseEnabled && mobileAssistantSub === "teahouse"
+              tab === "assistant" && (mobileTasksOpen || (teaHouseEnabled && mobileAssistantSub === "teahouse"))
                 ? { display: "none" }
                 : { display: "contents" }
             }
           >
-            {tab === "assistant" ? <AssistantView onOpenAgent={(k) => openAgent(k, "chat")} /> : null}
+            {tab === "assistant" ? <AssistantView
+              onOpenAgent={(k) => openAgent(k, "chat")}
+              onOpenMemories={() => openAssistantSettingsTab("memories")}
+              onOpenTasks={() => setMobileTasksOpen(true)}
+              onOpenConfig={() => openAssistantSettingsTab("models")}
+              compactPhone={isH5WebRuntime() && mobileAssistantSub === "chat"}
+            /> : null}
           </div>
         ) : null}
-        {tab === "assistant" && !mobileUiV3 && teaHouseEnabled && mobileAssistantSub === "teahouse" ? (
+        {tab === "assistant" && !mobileUiV3 && mobileTasksOpen ? (
+          <Suspense fallback={<MobileFallback />}>
+            <MobileTasksPane onBack={() => setMobileTasksOpen(false)} />
+          </Suspense>
+        ) : null}
+        {tab === "assistant" && !mobileUiV3 && !mobileTasksOpen && teaHouseEnabled && mobileAssistantSub === "teahouse" ? (
           <TeaHouseFullStage onShrinkToSideCard={() => setMobileAssistantSub("chat")} />
         ) : null}
         {teaHouseEnabled ? <TeaHouseModals includeFriendConfirm={false} /> : null}
@@ -285,6 +335,12 @@ export function MobileAppShell({
               onPairPhone={onPairPhone}
               onConnectRelay={onConnectRelay}
               onSubPaneChange={setSettingsSubOpen}
+              assistantDeepLink={assistantSettingsLink}
+              onBackToTab={(targetTab) => {
+                setAssistantSettingsLink(null);
+                setSettingsSubOpen(false);
+                onTab(targetTab);
+              }}
             />
           ) : null}
         </Suspense>
@@ -316,6 +372,10 @@ export function MobileAppShell({
                 data-tour={`mp-tab-${item.id}`}
                 className={`mp-tab-btn${active ? " active" : ""}`}
                 onClick={() => {
+                  if (item.id === "settings") {
+                    setAssistantSettingsLink(null);
+                    setSettingsSubOpen(false);
+                  }
                   if (item.id === "agents" && tab === "agents") {
                     onSelectAgent(null);
                   }

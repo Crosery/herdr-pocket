@@ -1,12 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { runRendererProbe } from "./_v0347Renderer.mjs";
 
-// Exercise the real stores and link router. Only the OS handoff is replaced; no network fixture.
+// Exercise real stores. Even a valid article URL must never offer a handoff out of the phone.
 const entry = String.raw`
 import { createElement as h, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { flushSync } from "react-dom";
+import { ToastProvider } from "/src/components/PocketUI.tsx";
+import { SOCIAL_QR_PLATFORMS } from "@herdr-pocket/protocol";
+import { settingsStore } from "/src/lib/store.ts";
+import { DEMO_URL } from "/src/lib/mock.ts";
 import { AssistantPhoneAccountRoster } from "/src/components/AssistantPhoneAccountRoster.tsx";
 import { PhoneBriefDetail, usePhoneBriefs } from "/src/components/AssistantPhoneJournalTab.tsx";
 import { assistantPhoneStore, computeAssistantPhoneLayout } from "/src/lib/assistantPhoneState.ts";
@@ -20,6 +26,7 @@ import "/src/styles/assistant-phone.css";
 import "/src/styles/radio-tokens.css";
 import "/src/styles/radio-pages.css";
 
+settingsStore.set({server:DEMO_URL});
 const account = (id, displayName, assistantId = "main") => ({
   id, assistantId, displayName, channelLabel: "工作号", enabled: true, liveState: "connected", unreadCount: 0,
 });
@@ -42,6 +49,7 @@ assistantConfigStore.set({config:{ connectors:[
   { id:"duplicate", label:"旧刊", kind:"rss", enabled:true },
   { id:"notify", label:"活动提醒", role:"subscription", enabled:true },
   { id:"social", label:"不是订阅", role:"im", kind:"webhook", enabled:true },
+  { id:"managed", label:"导赏报名与讲解机器人", role:"im", kind:"qq", enabled:true, liveState:"needs_credentials" },
 ]}});
 const feed = (id, title, enabled = true) => ({
   id, enabled, items:[{ id:"item", feedId:id, title, summary:"第一段\n<em>第二段</em>" }],
@@ -57,6 +65,7 @@ function refresh(url) {
 }
 const root = createRoot(document.getElementById("test"));
 window.calls = [];
+window.expectedPlatforms = SOCIAL_QR_PLATFORMS.map(id => "social-platform-" + id);
 window.open = (...args) => { calls.push(args); return null; };
 window.byId = id => document.querySelector('[data-testid="' + id + '"]');
 window.inbox = () => [phoneNavigationStore.get().filter, assistantPhoneStore.get().activeAccountId];
@@ -65,6 +74,7 @@ function View({focus, detail}) {
   const id = assistantPhoneStore.use(s => s.activeAssistantId);
   const activeAccountId = assistantPhoneStore.use(s => s.activeAccountId);
   const [query, search] = useState("");
+  const [setup, onSetup] = useState(null);
   const news = usePhoneBriefs(id);
   window.headlines = news.map(row => row.item.title);
   if (!retained) retained = news[0];
@@ -72,9 +82,8 @@ function View({focus, detail}) {
   return h("div",{className:"ap-screen",style:{width,flex:"none",position:"relative"}},
     detail ? h(PhoneBriefDetail,{brief:retained, onBack:() => calls.push("back")}) :
       h(AssistantPhoneAccountRoster,{
-        assistantId:id, accounts, activeAccountId, searchQuery:query, onSearchChange:search, focus,
+        assistantId:id, accounts, activeAccountId, searchQuery:query, onSearchChange:search, focus, setup, onSetup,
         onSelectAccount:accountId => filterInbox(accountId ? "social" : "all",accountId),
-        onManage:() => calls.push("accounts"), onManageSubscriptions:() => calls.push("sources"),
       }));
 }
 document.documentElement.dataset.calm = "";
@@ -82,7 +91,7 @@ window.run = ({id = "main", focus = "accounts", detail = false, theme = "light"}
   document.documentElement.dataset.theme = theme;
   flushSync(() => {
     assistantPhoneStore.set({activeAssistantId:id});
-    root.render(h(View,{key:id,focus,detail}));
+    root.render(h(ToastProvider,null,h(View,{key:id,focus,detail})));
   });
 };
 window.refresh = url => flushSync(() => refresh(url));
@@ -92,7 +101,7 @@ window.unsubscribe = () => flushSync(() => assistantSourcesStore.set({
 refresh("https://pocket.example.com/story");
 `;
 
-test("source hub: owner-specific matrix, status/search, real selection, safe brief and live revocation", async t => {
+test("source hub: owner-specific matrix, status/search, real selection, in-phone brief and live revocation", async t => {
   await runRendererProbe(t, {
     entry,
     entries: ["src/components/AssistantPhoneAccountRoster.tsx", "src/components/AssistantPhoneJournalTab.tsx"],
@@ -112,6 +121,37 @@ test("source hub: owner-specific matrix, status/search, real selection, safe bri
       for (const type of ["mousePressed", "mouseReleased"])
         await page.send("Input.dispatchMouseEvent", { type, x:hit.x, y:hit.y, button:"left", clickCount:1 });
     };
+    const inspectPage = async (id: string, label: string) => {
+      await page.waitFor(`byId("${id}")?.getClientRects().length`);
+      const result = await page.evalJson(`(async () => {
+        await document.fonts.ready;
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        const section = byId("phone-source-setup");
+        const root = section.closest(".ap-screen");
+        const {x,y,width,height} = root.getBoundingClientRect();
+        const clip = {x,y,width,height,scale:1};
+        const targets = [...section.querySelectorAll("button, input")].filter(el=>el.getClientRects().length);
+        return {
+          clip,
+          hosted:section.contains(byId("${id}")) && !byId("phone-source-hub").getClientRects().length,
+          escaped:targets.filter(el=> {
+            const r = el.getBoundingClientRect();
+            return r.left < x || r.right > x + width;
+          }).map(el=>el.dataset.testid || el.tagName),
+          external:!!document.querySelector("a[href], [role=dialog], .v3-dot-drawer, [data-testid=settings-quick-connect-strip]"),
+          disallowed:/过期消息|已禁用消息|混入的旧条目/.test(section.innerText),
+          calls:window.calls,
+        };
+      })()`);
+      const dir = process.env.PHONE_SCREENSHOT_DIR;
+      if (dir) {
+        const shot = await page.send("Page.captureScreenshot",{format:"png",clip:result.clip});
+        writeFileSync(join(dir,label+".png"),Buffer.from(shot.data,"base64"));
+      }
+      assert.deepEqual(result.escaped,[],label);
+      assert.ok(result.hosted && !result.external && !result.disallowed,label + JSON.stringify(result));
+      assert.deepEqual(result.calls,[]);
+    };
     // The device metrics change precedes the layout of vh-based ancestors. Never measure
     // the short dock against the preceding tall root, even when innerHeight already changed.
     for (const [width, height] of [[1440, 900], [820, 420]]) for (const theme of ["light", "dark"]) {
@@ -121,7 +161,7 @@ test("source hub: owner-specific matrix, status/search, real selection, safe bri
       await page.evalJson(`run({theme:"${theme}",focus:"subscriptions"})`);
       const matrix = await page.evalJson(`(() => {
         const hub = byId("phone-source-hub");
-        const anchor = byId("assistant-phone-manage-subscriptions").getBoundingClientRect();
+        const anchor = byId("assistant-phone-subscriptions").querySelector("header").getBoundingClientRect();
         return {
           widths:[hub.scrollWidth, hub.clientWidth],
           focused:anchor.top >= hub.getBoundingClientRect().top && anchor.bottom <= hub.getBoundingClientRect().bottom,
@@ -140,15 +180,40 @@ test("source hub: owner-specific matrix, status/search, real selection, safe bri
         工作动态:"paused", 展讯:"active", 旧刊:"paused", 停止同步:"paused",
         同步中断:"error", 旧订阅:"paused", 活动提醒:"active",
       });
+      const label = `${width}-${theme}`;
+      await click("phone-add-subscription");
+      await inspectPage("assistant-add-source-inline", label+"-subscriptions");
+      await click("phone-source-setup-back");
+      assert.equal(await page.evalJson('document.activeElement === byId("phone-add-subscription")'),true);
       await page.evalJson(`run({theme:"${theme}"})`);
       assert.equal(await page.evalJson('byId("phone-source-hub").scrollTop'), 0);
+      await click("phone-add-connection");
+      await inspectPage("assistant-connector-space", label+"-connections");
+      assert.deepEqual(await page.evalJson('Array.from(byId("social-platform-list").querySelectorAll("button"),el=>el.dataset.testid)'),
+        await page.evalJson("expectedPlatforms"));
+      assert.equal(await page.evalJson('!!byId("social-overview-rescan-qq")'),true);
+      await click("social-account-add-btn");
+      await inspectPage("social-account-inline-form", label+"-manual");
+      assert.ok(await page.evalJson(`(() => {
+        const controls = byId("social-account-inline-form").querySelectorAll("[aria-pressed]");
+        return controls.length === 2 && controls[0].ariaPressed === "true" && controls[1].ariaPressed === "false"
+          && getComputedStyle(controls[0]).backgroundColor !== getComputedStyle(controls[1]).backgroundColor;
+      })()`));
+      await click("social-mode-qr");
+      await page.waitFor('document.querySelector(".v3-social-qr-frame img")?.naturalWidth > 0');
+      await inspectPage("social-qr-provision-stage", label+"-qr");
+      await click("social-detail-back");
+      await click("phone-source-setup-back");
+      assert.equal(await page.evalJson('!!byId("phone-source-setup")'), false);
     }
     assert.equal(await page.evalJson('!!byId("phone-source-account-primary").querySelector("img")'), true);
     assert.equal(await page.evalJson('!!byId("phone-source-subscription-duplicate")'), false);
-    await click("assistant-phone-manage-subscriptions");
-    assert.deepEqual(await page.evalJson("calls"), ["sources"]);
-    await click("assistant-phone-manage-accounts");
-    assert.deepEqual(await page.evalJson("calls"), ["sources", "accounts"]);
+    assert.deepEqual(await page.evalJson(`Array.from(byId("phone-source-hub").querySelectorAll("button, a"),
+      el => el.dataset.testid)`), [
+      "phone-source-all", "phone-source-account-visits", "phone-source-account-guides",
+      "phone-source-account-paused", "phone-source-account-backup", "phone-source-account-primary",
+      "phone-add-connection", "phone-add-subscription",
+    ]);
     await click("phone-source-account-primary");
     assert.deepEqual(await page.evalJson("inbox()"), ["social", "primary"]);
     assert.deepEqual(await page.evalJson(`[...document.querySelectorAll('[aria-pressed="true"]')].map(el=>el.dataset.testid)`),
@@ -159,7 +224,10 @@ test("source hub: owner-specific matrix, status/search, real selection, safe bri
     await page.send("Input.insertText", {text:"已暂停"});
     await page.waitFor('!byId("phone-source-account-primary") && byId("phone-source-account-paused")');
     assert.ok(await page.evalJson('!!byId("phone-source-subscription-old")'));
+    await click("phone-add-connection");
+    await page.waitFor('!!byId("assistant-connector-space")');
     await page.evalJson('run({id:"other"})');
+    assert.equal(await page.evalJson('!!byId("phone-source-setup") || !!byId("phone-add-connection") || !!byId("phone-add-subscription")'), false);
     assert.equal(await page.evalJson('!!byId("assistant-phone-subscriptions")'), false);
     assert.equal(await page.evalJson('!!byId("phone-source-account-other")'), true);
     assert.deepEqual(await page.evalJson("headlines"), []);
@@ -167,13 +235,12 @@ test("source hub: owner-specific matrix, status/search, real selection, safe bri
     await page.evalJson("run({detail:true})");
     assert.equal(await page.evalJson("document.querySelector('article p').textContent"), "第一段\n<em>第二段</em>");
     assert.equal(await page.evalJson("!!document.querySelector('article em,article time')"), false);
-    await click("phone-brief-original");
-    assert.deepEqual(await page.evalJson("calls"), [
-      "sources", "accounts", ["https://pocket.example.com/story","_blank","noopener,noreferrer"],
-    ]);
+    assert.deepEqual(await page.evalJson(`Array.from(byId("phone-brief-detail").querySelectorAll("button, a"),
+      el => el.dataset.testid)`), ["phone-brief-back"]);
+    assert.deepEqual(await page.evalJson("calls"), []);
     for (const raw of ["javascript:void(0)", "data:text/plain,hello", "/relative", "https://user@pocket.example.com", "https://"]) {
       await page.evalJson(`refresh(${JSON.stringify(raw)})`);
-      assert.equal(await page.evalJson('!!byId("phone-brief-original")'), false, raw);
+      assert.equal(await page.evalJson('!!document.querySelector("article button, article a")'), false, raw);
     }
     await page.evalJson('run({id:"other",detail:true})');
     assert.doesNotMatch(await page.evalJson("document.body.innerText"), /展讯|本期原文|第一段/);

@@ -230,13 +230,14 @@ function readableOnBg(fg: string, bg: string): string {
  * states before `blocked` / `working` / `done` / `idle` so crashed agents never appear blue or black.
  */
 export function resolveMobileAgentStatusKey(
-  agent: { status: AgentStatus; errored?: boolean; subagentsWorking?: number },
+  agent: { status: AgentStatus; errored?: boolean; subagentsWorking?: number; isShell?: boolean; lastTurnDone?: boolean },
   online: boolean,
 ): MobileSemanticAgentStatus {
   if (!online) return "offline";
   if (agent.errored) return "error";
   if (agent.status === "blocked") return "blocked";
   if (agent.status === "working" || (agent.subagentsWorking ?? 0) > 0) return "working";
+  if (agent.status === "idle" && !agent.isShell && agent.lastTurnDone === true) return "done";
   return agent.status;
 }
 

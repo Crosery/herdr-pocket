@@ -31,8 +31,8 @@ import {
   extractTodoListFromEvents,
   hasInlineLiveTraceTail,
   isAskQuestionResultOutput,
-  mobileTraceActionIconName,
   isQuestionToolName,
+  mobileTraceActionIconName,
   parseAskQuestionInput,
   summarizeAskQuestionAnswer,
   unwrapPastedContent,
@@ -56,7 +56,6 @@ import { planStreamRetry } from "../lib/streamRetry";
 import { splitPictures } from "../lib/attach";
 import { classifyMobileAttachmentLines, isPseudoMediaPath } from "../lib/videoAttachments";
 import { followSends, forget, forgetAllForAgent, useCapturedCommands, useUploadProgress } from "../lib/outbox";
-import { isMobileSlashText } from "../lib/mobileChatDedup";
 import { clearMobileQueueForAgent, isMobileAgentEffectivelyWorking, recordMobileSessionEvents, useMobileQueue, type MobileQueuedPrompt } from "../lib/chatQueue";
 import {
   getMobileSessionReset,
@@ -68,7 +67,6 @@ import {
   MOBILE_PARTIAL_JSON_KEY_RE,
   combineOlderAndLiveEvents,
   extractMobileInlineEditDiff,
-  extractMobileTodoEntries,
   filterMobileTerminalQueuedItems,
   foldEvents,
   foldMobileConvEventsIncremental,
@@ -141,7 +139,38 @@ import { CHAT_SCROLL_EVENT_THROTTLE_MS, beginChatJumpToStart, beginChatScrollDra
 import { openSub, SUB_STATUS, type Crumb } from "../lib/subnav";
 import { parseTerminalChatTranscript } from "../lib/terminalChat";
 import { usePalette } from "../theme/theme";
+import { useReducedMotionFlag } from "../theme/pocketMotion";
 import { fonts, radius, space, statusColors, type Palette } from "../theme/tokens";
+import {
+  findActiveInlineTraceTailRow,
+  formatTurnElapsedCompact,
+  planTransientNotFoundRetry,
+  resolveTurnElapsedSec,
+  shouldRenderBottomThinkingIndicator,
+} from "../lib/mobileMusePhysics";
+import {
+  classifyMobileReplyOutcome,
+  createMobileRetryIdempotencyGuard,
+  findRetrySourcePromptForChatRows,
+  projectInvertedWithDateDividers,
+  type MobileModelSwitchChoice,
+} from "../lib/mobileChatRecoveryAndDate";
+import {
+  FOLLOW_DEADLINE_MARGIN_MS,
+  FOLLOW_MAX_TIMER_DELAY_MS,
+  computeNextPendingFollowDeadlineMs,
+  describeMobileMessageToolState,
+  extractMobileToolTodoEntries,
+  friendlyToolMeta,
+  getWarmMobileFoldCache,
+  isMobileTodoToolName,
+  setWarmMobileFoldCache,
+  shortModelLabel,
+  tacticalChipLook,
+  toParsedFileTarget,
+} from "../lib/mobileChatToolHelpers";
+import { MobileDateDivider, MobileFailedReplyCard, MobileSwitchModelRetrySheet } from "./MobileChatRecoveryElements";
+import { CalmWaitingBubble, ComposerSwipeDismissSurface } from "./MobileMuseElements";
 import { EmptyState, PocketToast } from "./ui";
 import { PocketButton, PocketSpinner } from "./pocket";
 import { MobileLightboxModal, type MobileLightboxItem } from "./MobileLightboxModal";
@@ -149,9 +178,10 @@ import { MobileTextSelectModal } from "./MobileTextSelectModal";
 import { Md, MdImageContext } from "./md";
 import { DocumentImage } from "./DocumentImage";
 import { imageReadKey, thumbnailProse } from "../lib/documentMedia";
-import { ReplyDots, SendMark } from "./outbox";
+import { SendMark } from "./outbox";
 import { MobileCommandCard as MobileCommandCardView } from "./MobileCommandCard";
 import { MobilePendingFileChips } from "./MobileComposerAttachments";
+import { MOBILE_CHAT_LIST_CONTENT_STYLE_KB as CHAT_LIST_CONTENT_STYLE, shouldPinInvertedChatOnHeightShrink } from "../lib/mobileAttachmentPreview";
 import {
   MobileSentFileChips,
   MobileSentImageGrid,
@@ -183,116 +213,7 @@ const clock = (ts: number) => {
 };
 
 // ---------------------------------------------------------------------------
-// Tool metadata (folding/merging live in `../lib/chatFold`)
-// ---------------------------------------------------------------------------
-
-const MOBILE_TODO_TOOL_NAME_RE =
-  /^(?:todo_?write|write_?todos|update_?plan|plan_?update|update_?steps|update_?todo_?list|todo_?list|task_?create|task_?update|todo)$/i;
-
-function isMobileTodoToolName(name: string): boolean {
-  const clean = name.trim();
-  if (!clean) return false;
-  const tail = clean.split(/[:./]/).pop() ?? clean;
-  return MOBILE_TODO_TOOL_NAME_RE.test(clean) || MOBILE_TODO_TOOL_NAME_RE.test(tail);
-}
-
-function extractMobileToolTodoEntries(name: string, input: unknown): MobileParsedTodoEntry[] {
-  if (!isMobileTodoToolName(name)) return [];
-  const extracted = extractMobileTodoEntries(input);
-  if (extracted.length > 0) return extracted;
-  let obj: Record<string, unknown> | null = null;
-  if (input && typeof input === "object" && !Array.isArray(input)) {
-    obj = input as Record<string, unknown>;
-  } else if (typeof input === "string") {
-    const trimmed = input.trim();
-    if (trimmed.startsWith("{")) {
-      try {
-        const parsed = JSON.parse(trimmed);
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          obj = parsed as Record<string, unknown>;
-        }
-      } catch {
-        obj = null;
-      }
-    }
-  }
-  if (!obj) return [];
-  if (Array.isArray(obj.ops) && obj.ops.length > 0) {
-    const opsOut: MobileParsedTodoEntry[] = [];
-    for (const rawOp of obj.ops) {
-      if (!rawOp || typeof rawOp !== "object" || Array.isArray(rawOp)) continue;
-      const rec = rawOp as Record<string, unknown>;
-      const nested = extractMobileTodoEntries(rec);
-      if (nested.length > 0) {
-        opsOut.push(...nested);
-        continue;
-      }
-      const text = String(rec.content ?? rec.subject ?? rec.step ?? rec.description ?? rec.task ?? rec.title ?? "").trim();
-      if (!text) continue;
-      const status = String(rec.status ?? "").toLowerCase();
-      if (status === "deleted" || status === "cancelled") continue;
-      const opKind = String(rec.op ?? "").trim().toLowerCase();
-      opsOut.push({
-        text,
-        done: status === "completed" || status === "done" || opKind === "done" || opKind === "complete" || opKind === "completed",
-        active: status === "in_progress" || status === "active" || opKind === "start" || opKind === "in_progress",
-      });
-    }
-    if (opsOut.length > 0) return opsOut;
-  }
-  const singleText = String(obj.subject ?? obj.content ?? obj.title ?? obj.description ?? "").trim();
-  if (!singleText) return [];
-  const status = String(obj.status ?? "").toLowerCase();
-  if (status === "deleted" || status === "cancelled") return [];
-  return [
-    {
-      text: singleText,
-      done: status === "completed" || status === "done" || obj.completed === true || obj.done === true,
-      active: status === "in_progress" || status === "active",
-    },
-  ];
-}
-
-function friendlyToolMeta(
-  name: string,
-  p: Palette,
-): { label: string; icon: "console-line" | "file-edit-outline" | "file-document-outline" | "magnify" | "web" | "robot-outline" | "format-list-checks" | "wrench-outline"; bg: string; fg: string } {
-  const n = name.trim().toLowerCase();
-  if (/^(bash|shell|exec|run_command|command|command_status|send_command_input|terminal)$/.test(n)) {
-    const c = statusColors("working", p);
-    return { label: "执行命令", icon: "console-line", bg: c.bg, fg: c.fg };
-  }
-  if (/^(read|read_file|view_file|view_file_outline|view_code_item|list_dir|files\.read|files\.list|cat)$/.test(n)) {
-    return { label: "读取文件", icon: "file-document-outline", bg: p.dark ? "#22394D" : "#E5F3FF", fg: p.dark ? "#9CD0FA" : "#2D6A9E" };
-  }
-  if (/^(write|write_file|create_file)$/.test(n)) {
-    return { label: "创建文件", icon: "file-edit-outline", bg: p.dark ? "#473026" : "#FFEADF", fg: p.dark ? "#FFB88F" : "#B0522A" };
-  }
-  if (/^(edit|edit_file|multiedit|apply_patch|replace_file_content|multi_replace_file_content)$/.test(n)) {
-    return { label: "修改代码", icon: "file-edit-outline", bg: p.dark ? "#473026" : "#FFEADF", fg: p.dark ? "#FFB88F" : "#B0522A" };
-  }
-  if (/^(grep|glob|search|grep_search|find_by_name|ripgrep|rg|find)$/.test(n)) {
-    return { label: "搜索代码", icon: "magnify", bg: p.dark ? "#22394D" : "#E5F3FF", fg: p.dark ? "#9CD0FA" : "#2D6A9E" };
-  }
-  if (/^(webfetch|websearch|search_web|read_url_content|fetch)$/.test(n)) {
-    return { label: "浏览网页", icon: "web", bg: p.dark ? "#22394D" : "#E5F3FF", fg: p.dark ? "#9CD0FA" : "#2D6A9E" };
-  }
-  if (/^(task|agent|invoke_subagent|send_message|spawn_agent|subagent)$/.test(n)) {
-    return { label: "子任务", icon: "robot-outline", bg: p.accentContainer, fg: p.primary };
-  }
-  if (isMobileTodoToolName(n)) {
-    return { label: "更新清单", icon: "format-list-checks", bg: p.lavenderContainer, fg: p.dusk };
-  }
-  if (isQuestionToolName(n)) {
-    return { label: "向你确认", icon: "format-list-checks", bg: p.accentContainer, fg: p.primary };
-  }
-  return { label: name, icon: "wrench-outline", bg: p.lavenderContainer, fg: p.dusk };
-}
-
-// Step icon & tint styling is provided uniformly by `friendlyToolMeta`.
-
-// ---------------------------------------------------------------------------
-// Rows
+// Rows (pure tool/todo/scheduler helpers live in `../lib/mobileChatToolHelpers`)
 // ---------------------------------------------------------------------------
 
 const mdCache = new WeakMap<Palette, Map<number, ReturnType<typeof makeMdStyles>>>();
@@ -403,22 +324,6 @@ function makeThinkingMdStyles(p: Palette, scale: number) {
   };
 }
 
-/** Translucent porcelain / smoked-obsidian task chip tokens with semantic status dot (no heavy fills). */
-function tacticalChipLook(p: Palette, tone: "sky" | "jade" | "amber" | "vermilion" | "neutral") {
-  const dot =
-    tone === "amber" ? (p.dark ? "#F59E0B" : "#D97706")
-    : tone === "sky" ? (p.dark ? "#38BDF8" : "#0284C7")
-    : tone === "jade" ? (p.dark ? "#10B981" : "#059669")
-    : tone === "vermilion" ? (p.dark ? "#F87171" : "#DC2626")
-    : (p.dark ? "#9CA3AF" : "#525C6B");
-  return {
-    bg: p.dark ? "rgba(26, 30, 40, 0.90)" : "rgba(247, 248, 250, 0.94)",
-    pressedBg: p.dark ? "#252B39" : "#EBEEF4",
-    border: p.dark ? "#2A3040" : "#DCE1EA",
-    dot,
-  };
-}
-
 /** Small tappable translucent porcelain chip that expands into a monospace, height-capped, scrollable block. */
 const FoldChip = memo(function FoldChip({ resetKey, label, icon, body, align = "center", a11y }: { resetKey?: string; label: string; icon: "information-outline" | "paperclip" | "image-outline"; body: string; align?: "center" | "flex-end"; a11y: string }) {
   const p = usePalette();
@@ -456,26 +361,6 @@ const STEP_WINDOW = 50;
 const USER_LONG_CHARS = 700;
 const USER_LONG_LINES = 10;
 const EMPTY_MOBILE_QUEUE: MobileQueuedPrompt[] = [];
-
-function shortModelLabel(model?: string): string {
-  const raw = (model ?? "").trim();
-  if (!raw) return "";
-  const base = raw.includes("/") ? raw.slice(raw.lastIndexOf("/") + 1) : raw;
-  return base.replace(/-\d{8}$/, "");
-}
-
-function toParsedFileTarget(rawPath: string): ParsedFileTarget {
-  const clean = rawPath.trim().replace(/^["'`<]+|["'`>]+$/g, "");
-  const parsed = parseClickableFileTarget(clean);
-  if (parsed) return parsed;
-  const cut = Math.max(clean.lastIndexOf("/"), clean.lastIndexOf("\\"));
-  return {
-    path: clean,
-    displayName: cut >= 0 ? clean.slice(cut + 1) || clean : clean,
-    dirPath: cut > 0 ? clean.slice(0, cut) : cut === 0 ? "/" : "",
-    isAbsolute: clean.startsWith("/") || clean.startsWith("~/") || /^[A-Za-z]:[\\/]/.test(clean),
-  };
-}
 
 const IMAGE_PATH_IN_TEXT_RE =
   /(?:^|[\s(`"'<])((?:\/|~\/|[A-Za-z]:[\\/])[^\s`"'<>()[\]]+\.(?:png|jpe?g|webp|gif|bmp|avif))(?=$|[\s)`"',.;:!?])/gi;
@@ -933,6 +818,9 @@ const SubCtx = createContext<{
   onOpenLightbox?: (items: MobileLightboxItem[], index: number) => void;
   onLinkPress?: (url: string) => boolean;
   onRewindToMessage?: (eventId: string) => void;
+  retryingRowId?: string | null;
+  onRetryAssistantRow?: (rowId: string) => void;
+  onSwitchModelAssistantRow?: (rowId: string) => void;
 } | null>(null);
 
 /** Subtle native-driven neutral indicator for live streaming thinking headers. */
@@ -1078,6 +966,7 @@ const StreamingMobileAssistantBody = memo(function StreamingMobileAssistantBody(
 
 /** The agent's reply, always in full on the canvas surface with a footer, copy action, model and image previews. */
 const AssistantBlock = memo(function AssistantBlock({
+  rowId,
   text,
   ts,
   model,
@@ -1086,6 +975,7 @@ const AssistantBlock = memo(function AssistantBlock({
   freshLive,
   streamKey,
 }: {
+  rowId?: string;
   text: string;
   ts?: number;
   model?: string;
@@ -1112,11 +1002,15 @@ const AssistantBlock = memo(function AssistantBlock({
   const explicitPartial = Boolean(streaming);
   const activeStreaming = explicitPartial || Boolean(liveTail);
   const useLiveStream = Boolean(freshLive) || activeStreaming;
-  const md = useMemo(() => (useLiveStream ? "" : fixCjkEmphasis(text)), [text, useLiveStream]);
+  const replyOutcome = useMemo(
+    () => classifyMobileReplyOutcome({ role: "assistant", text, streaming: activeStreaming }),
+    [activeStreaming, text],
+  );
+  const md = useMemo(() => (useLiveStream || replyOutcome.kind !== "ok" ? "" : fixCjkEmphasis(text)), [replyOutcome.kind, text, useLiveStream]);
   const modelShort = useMemo(() => shortModelLabel(model), [model]);
   const inlineImages = useMemo(
-    () => (!activeStreaming && subs?.deviceId && subs?.agentKey ? extractImagePathsFromText(text) : []),
-    [activeStreaming, subs?.agentKey, subs?.deviceId, text],
+    () => (!activeStreaming && replyOutcome.kind === "ok" && subs?.deviceId && subs?.agentKey ? extractImagePathsFromText(text) : []),
+    [activeStreaming, replyOutcome.kind, subs?.agentKey, subs?.deviceId, text],
   );
   const handleCopy = useCallback(() => {
     if (!text) return;
@@ -1126,6 +1020,25 @@ const AssistantBlock = memo(function AssistantBlock({
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     copyTimerRef.current = setTimeout(() => setCopied(false), 1500);
   }, [text]);
+
+  if (replyOutcome.kind !== "ok") {
+    return (
+      <MobileFailedReplyCard
+        outcome={replyOutcome}
+        palette={p}
+        scale={scale}
+        timeLabel={ts ? clock(ts) : null}
+        retrying={Boolean(rowId && subs?.retryingRowId === rowId)}
+        canRetry={Boolean(rowId && subs?.onRetryAssistantRow)}
+        canSwitchModel={Boolean(rowId && subs?.onSwitchModelAssistantRow)}
+        copied={copied}
+        onRetry={rowId && subs?.onRetryAssistantRow ? () => subs.onRetryAssistantRow?.(rowId) : undefined}
+        onSwitchModelRetry={rowId && subs?.onSwitchModelAssistantRow ? () => subs.onSwitchModelAssistantRow?.(rowId) : undefined}
+        onCopy={handleCopy}
+        testIDPrefix={`mobile-chat-failed-${rowId ?? "reply"}`}
+      />
+    );
+  }
 
   return (
     <View style={{ alignItems: "flex-start", gap: 5 }}>
@@ -1445,9 +1358,10 @@ const ToolCard = memo(function ToolCard({ call: c, result, orphaned, bare }: { c
     setOpen(false);
     setShowOtherOptions(false);
   }, [c.id]);
-  const failed = result?.is_error;
+  const msgToolState = useMemo(() => describeMobileMessageToolState(c, result, orphaned), [c, result, orphaned]);
+  const failed = Boolean(result?.is_error || msgToolState?.isError);
   const pending = !result && !orphaned;
-  const meta = friendlyToolMeta(c.name, p);
+  const meta = friendlyToolMeta(c.name, p, c.input);
   const category = toolCategory(c.name);
   const questionItems = useMemo(
     () => (isQuestionToolName(c.name) ? parseAskQuestionInput(c.input).questions : []),
@@ -1476,10 +1390,14 @@ const ToolCard = memo(function ToolCard({ call: c, result, orphaned, bare }: { c
         active: item.status === "in_progress",
       }));
   }, [bare, c, result]);
-  const summary = questionAnswerSummary ? `已选：${questionAnswerSummary}` : toolSummary(c.input);
+  const summary = questionAnswerSummary
+    ? `已选：${questionAnswerSummary}`
+    : msgToolState
+      ? msgToolState.preview
+      : toolSummary(c.input);
   const input = useMemo(() => (open ? prettyMaybeJson(c.input) : ""), [open, c.input]);
   const output = useMemo(() => (open ? prettyMaybeJson(result?.output ?? "") : ""), [open, result?.output]);
-  const state = failed ? "失败" : pending ? "进行中" : orphaned ? "已结束" : "完成";
+  const state = msgToolState ? msgToolState.statusLabel : failed ? "失败" : pending ? "进行中" : orphaned ? "已结束" : "完成";
   const subs = useContext(SubCtx);
   const fileTarget = useMemo(() => {
     if (!subs?.onOpenFile || (category !== "read" && category !== "edit")) return null;
@@ -1531,9 +1449,14 @@ const ToolCard = memo(function ToolCard({ call: c, result, orphaned, bare }: { c
           <Text style={{ fontFamily: fonts.bodySemi, color: failed ? p.error : pending ? p.ink : p.muted, fontSize: 12.5, flexShrink: 0 }}>
             {meta.label}
           </Text>
-          <Text numberOfLines={1} style={{ flex: 1, fontFamily: fonts.mono, fontSize: 11.5, color: p.faint }}>
+          <Text numberOfLines={1} style={{ flex: 1, fontFamily: msgToolState ? fonts.body : fonts.mono, fontSize: 11.5, color: p.faint }}>
             {summary}
           </Text>
+          {msgToolState ? (
+            <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11, color: failed ? p.error : pending ? p.accentText : p.muted, flexShrink: 0 }}>
+              {msgToolState.statusLabel}
+            </Text>
+          ) : null}
           {pending ? (
             <PocketSpinner size={12} />
           ) : failed ? (
@@ -1755,7 +1678,7 @@ const ToolGroup = memo(function ToolGroup({
   }, [autoOpenTarget, groupId]);
   const open = toggleState.open;
   const subs = useContext(SubCtx);
-  const failed = tools.filter((t) => t.result?.is_error).length;
+  const failed = tools.filter((t) => Boolean(t.result?.is_error || describeMobileMessageToolState(t.call, t.result, t.orphaned)?.isError)).length;
   const running = tools.filter((t) => !t.result && !t.orphaned);
   const isThinkingLive = Boolean(streamingThinking && running.length === 0);
   const activeGroup = running.length > 0 || isThinkingLive;
@@ -1763,7 +1686,7 @@ const ToolGroup = memo(function ToolGroup({
     if (categorySummary) return categorySummary;
     const counts = new Map<string, number>();
     for (const t of tools) {
-      const lbl = friendlyToolMeta(t.call.name, p).label;
+      const lbl = friendlyToolMeta(t.call.name, p, t.call.input).label;
       counts.set(lbl, (counts.get(lbl) ?? 0) + 1);
     }
     return [...counts].map(([n, c]) => (c > 1 ? `${n} ×${c}` : n)).join(" · ");
@@ -1798,8 +1721,9 @@ const ToolGroup = memo(function ToolGroup({
   const rawThoughtText = latestThought || (thoughts?.length ? thoughts[thoughts.length - 1] : undefined);
   const thoughtText = rawThoughtText ? extractThinkingPreview(rawThoughtText, isThinkingLive) : undefined;
   const guideColor = p.divider;
-  const currentMeta = current ? friendlyToolMeta(current.call.name, p) : null;
-  const currentSummary = current ? toolSummary(current.call.input) : "";
+  const currentMsgTool = current ? describeMobileMessageToolState(current.call, current.result, current.orphaned) : null;
+  const currentMeta = current ? friendlyToolMeta(current.call.name, p, current.call.input) : null;
+  const currentSummary = current ? (currentMsgTool ? currentMsgTool.preview : toolSummary(current.call.input)) : "";
   const totalEntryCount = entries?.length ?? tools.length;
   const hiddenEntryCount = !showAllSteps && totalEntryCount > STEP_WINDOW ? totalEntryCount - STEP_WINDOW : 0;
   const visibleEntries = entries ? (hiddenEntryCount > 0 ? entries.slice(-STEP_WINDOW) : entries) : undefined;
@@ -1831,8 +1755,8 @@ const ToolGroup = memo(function ToolGroup({
         <MaterialCommunityIcons name={open ? "chevron-down" : "chevron-right"} size={14} color={p.faint} />
       </Pressable>
       {!open && current && currentMeta ? (
-        <Text numberOfLines={1} style={{ paddingLeft: 33, paddingBottom: 3, fontFamily: fonts.mono, fontSize: 11.5, color: p.muted }}>
-          {currentMeta.label}{currentSummary ? ` · ${currentSummary}` : ""}
+        <Text numberOfLines={1} style={{ paddingLeft: 33, paddingBottom: 3, fontFamily: currentMsgTool ? fonts.body : fonts.mono, fontSize: 11.5, color: p.muted }}>
+          {currentMeta.label}{currentMsgTool ? ` · ${currentMsgTool.statusLabel}` : ""}{currentSummary ? ` · ${currentSummary}` : ""}
         </Text>
       ) : !open && activeGroup && thoughtText ? (
         <Text numberOfLines={1} style={{ paddingLeft: 33, paddingBottom: 3, fontSize: 11.5, color: p.muted }}>
@@ -1986,13 +1910,27 @@ type EndRow = {
   id: string;
   working: boolean;
   since?: number;
+  turnKey?: string;
+  lastUserTurnTsMs?: number;
   awaiting: boolean;
   inset: number;
   onStop?: () => void;
   stopping?: boolean;
 };
-type ListRow = Row | EndRow;
+type DateDividerRow = {
+  type: "date_divider";
+  id: string;
+  dayKey: string;
+  label: string;
+  ts: number;
+};
+type ListRow = Row | EndRow | DateDividerRow;
 const END_ID = "\u0000end";
+
+const ChatDateDividerRow = memo(function ChatDateDividerRow({ label, dayKey }: { label: string; dayKey: string }) {
+  const p = usePalette();
+  return <MobileDateDivider label={label} palette={p} testID={`mobile-chat-date-${dayKey}`} />;
+});
 
 const ROW_GAP = { height: space.md };
 
@@ -2014,30 +1952,31 @@ const NO_MVCP = { disabled: true };
 
 const rowType = (r: ListRow) => r.type;
 
-const MobileCommandCard = memo(function MobileCommandCard({
-  row,
-}: {
-  row: Extract<Row, { type: "command_result" }>;
-}) {
+const MobileCommandCard = memo(function MobileCommandCard({ row }: { row: Extract<Row, { type: "command_result" }> }) {
   const ctx = useContext(SubCtx);
+  return <MobileCommandCardView row={row} agentKey={ctx?.agentKey} deviceId={ctx?.deviceId} onSwitchToTerminal={ctx?.onSwitchToTerminal} />;
+});
+
+const ChatEndRowView = memo(function ChatEndRowView({ item }: { item: EndRow }) {
+  const p = usePalette();
+  const reducedMotion = useReducedMotionFlag();
   return (
-    <MobileCommandCardView
-      row={row}
-      agentKey={ctx?.agentKey}
-      deviceId={ctx?.deviceId}
-      onSwitchToTerminal={ctx?.onSwitchToTerminal}
-    />
+    <View style={{ paddingBottom: item.inset }}>
+      {item.working ? (
+        <WorkingBadge since={item.since} turnKey={item.turnKey} lastUserTurnTsMs={item.lastUserTurnTsMs} onStop={item.onStop} stopping={item.stopping} />
+      ) : item.awaiting ? (
+        <View style={{ paddingTop: space.sm }}><CalmWaitingBubble palette={p} reducedMotion={reducedMotion} active /></View>
+      ) : null}
+    </View>
   );
 });
 
 const renderRow: ListRenderItem<ListRow> = ({ item }) => {
   switch (item.type) {
     case "end":
-      return (
-        <View style={{ paddingBottom: item.inset }}>
-          {item.working ? <WorkingBadge since={item.since} onStop={item.onStop} stopping={item.stopping} /> : item.awaiting ? <ReplyDots /> : null}
-        </View>
-      );
+      return <ChatEndRowView item={item} />;
+    case "date_divider":
+      return <ChatDateDividerRow label={item.label} dayKey={item.dayKey} />;
     case "peer":
       return <PeerMessageRow row={item} />;
     case "user":
@@ -2065,6 +2004,7 @@ const renderRow: ListRenderItem<ListRow> = ({ item }) => {
     case "assistant":
       return (
         <AssistantBlock
+          rowId={item.id}
           text={item.text}
           ts={item.ts}
           model={item.model}
@@ -2165,6 +2105,7 @@ export const ChatView = memo(function ChatView({
 
 function ShellChatView({ agent, active, bottomInset }: { agent: Agent; active: boolean; bottomInset: number }) {
   const p = usePalette();
+  const reducedMotion = useReducedMotionFlag();
   const scrollRef = useRef<ComponentRef<typeof ScrollView>>(null);
   const { keyboardOpen } = useKeyboardState();
   const prevKbOpenRef = useRef(keyboardOpen);
@@ -2294,7 +2235,7 @@ function ShellChatView({ agent, active, bottomInset }: { agent: Agent; active: b
               <Text style={{ color: p.muted, fontSize: 12, fontFamily: fonts.bodySemi }}>已执行（无输出）</Text>
             </View>
           ) : (
-            <ReplyDots />
+            <CalmWaitingBubble palette={p} reducedMotion={reducedMotion} active />
           )}
         </View>
       ))}
@@ -2302,7 +2243,7 @@ function ShellChatView({ agent, active, bottomInset }: { agent: Agent; active: b
       {unmatchedPending.map((item) => (
         <View key={item.id} style={{ gap: space.xs }}>
           <UserBubble text={item.text} send={item} agentKey={agent.key} />
-          {item.state === "sent" ? <ReplyDots /> : null}
+          {item.state === "sent" ? <CalmWaitingBubble palette={p} reducedMotion={reducedMotion} active /> : null}
         </View>
       ))}
 
@@ -2511,6 +2452,7 @@ function SessionChatView({
           forceReplace: false,
         });
         if (verdict.resetOlder) {
+          sessionGuardRef.current = { ...sessionGuardRef.current, gen: (sessionGuardRef.current.gen ?? 0) + 1 };
           setOlder([]);
           setOlderCursor(undefined);
           failedOlderCursorRef.current = null;
@@ -2519,15 +2461,17 @@ function SessionChatView({
       });
     }
   }, [agent.key, agent.sessionKey, conv, effectivePageData, effectiveSession, qSync.pageEvents, resSessionKey, sessionCleared, sessionSwitchedByPage, sub, transition.shellExited]);
-  const sessionGuardRef = useRef<{ agentKey: string; sub: string | null; session: string | null }>({
+  const sessionGuardRef = useRef<{ agentKey: string; sub: string | null; session: string | null; gen?: number }>({
     agentKey: agent.key,
     sub: sub ?? null,
     session: effectiveSession ?? null,
+    gen: 0,
   });
   sessionGuardRef.current = {
     agentKey: agent.key,
     sub: sub ?? null,
     session: effectiveSession ?? null,
+    gen: sessionGuardRef.current.gen ?? 0,
   };
   useEffect(() => {
     const existing = !sub ? (getMobileSessionReset(agent.key) ?? null) : null;
@@ -2588,6 +2532,7 @@ function SessionChatView({
   }, [agent.key, agent.sessionKey, program, sub, qc]);
   const [attempt, setAttempt] = useState(0);
   const failures = useRef(0);
+  const notFoundRetriesRef = useRef(0);
   const hostClockOffsetMsRef = useRef<number | undefined>(undefined);
   const lastLiveStreamEventAtRef = useRef(Date.now());
   const hasPageDataRef = useRef(q.data !== undefined);
@@ -2683,6 +2628,8 @@ function SessionChatView({
         });
         setStreamState("live");
       } else if (event?.kind === "session_replace" && !sub) {
+        sessionGuardRef.current = { ...sessionGuardRef.current, gen: (sessionGuardRef.current.gen ?? 0) + 1 };
+        failedOlderCursorRef.current = null;
         clearTimeout(bufferTimer);
         clearTimeout(liveFlushTimer);
         bufferTimer = undefined;
@@ -2744,6 +2691,7 @@ function SessionChatView({
     }, (state) => {
       const noSession = state.code === "not_found" && !sub;
       let waitingAfterState = noSession;
+      let nfShouldWipe = false;
       if (state.code === "not_found" && !sub) {
         const nf = resolveMobileNotFoundAction({
           exitedToShell,
@@ -2753,6 +2701,7 @@ function SessionChatView({
           cleanCleared: sessionClearedRef.current && !exitedToShell,
         });
         waitingAfterState = nf.waitingForSession;
+        nfShouldWipe = nf.shouldWipe;
         if (nf.shouldWipe) {
           setHydratedSwr({ fromSwr: false, count: 0 });
           invalidateMobileSessionCache(agent.key);
@@ -2776,24 +2725,33 @@ function SessionChatView({
       if (state.status === "open") {
         lastLiveStreamEventAtRef.current = Date.now();
         failures.current = 0;
+        notFoundRetriesRef.current = 0;
         clearTimeout(retry);
         retry = undefined;
         setSessionEnded(false);
         if (opened) void q.refetch();
         opened = true;
+      } else if (state.code === "not_found") {
+        const nfPlan = planTransientNotFoundRetry({
+          code: state.code,
+          hostOnline: useLive.getState().devices[agent.deviceId]?.online !== false,
+          exitedToShell,
+          isShell: Boolean(agent.isShell),
+          agentAlive: !nfShouldWipe && !sessionClearedRef.current,
+          retries: notFoundRetriesRef.current,
+        });
+        if (nfPlan.retry) {
+          notFoundRetriesRef.current += 1;
+          retry ??= setTimeout(() => { setStreamState("connecting"); setAttempt((n) => n + 1); }, nfPlan.delayMs);
+        }
       } else if (!noSession) {
-        // Dropped or refused: retry later, unless it is terminal (not_found until the session changes)
-        // or the host is known offline (presence coming back re-runs this effect).
         const plan = planStreamRetry(state.code, {
           hostOnline: useLive.getState().devices[agent.deviceId]?.online !== false,
           failures: failures.current,
         });
         if (plan.retry) {
           failures.current += 1;
-          retry ??= setTimeout(() => {
-            setStreamState("connecting");
-            setAttempt((n) => n + 1);
-          }, plan.delayMs);
+          retry ??= setTimeout(() => { setStreamState("connecting"); setAttempt((n) => n + 1); }, plan.delayMs);
         }
       }
     });
@@ -2806,6 +2764,18 @@ function SessionChatView({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, agent.deviceId, agent.key, sub, session, attempt, hostOnline]);
+  const prevStreamRecoverRef = useRef({ hostOnline, status: agent.status });
+  useEffect(() => {
+    const prev = prevStreamRecoverRef.current;
+    prevStreamRecoverRef.current = { hostOnline, status: agent.status };
+    const hostRecovered = !prev.hostOnline && hostOnline;
+    const statusBecameActive = prev.status !== agent.status && (agent.status === "working" || agent.status === "blocked");
+    if (active && (session || sub) && streamState === "error" && hostOnline && !exitedToShell && !agent.isShell && (hostRecovered || statusBecameActive)) {
+      notFoundRetriesRef.current = 0;
+      setStreamState("connecting");
+      setAttempt((n) => n + 1);
+    }
+  }, [active, agent.isShell, agent.status, exitedToShell, hostOnline, session, streamState, sub]);
   const prevLinkOnlineRef = useRef(linkOnline);
   useEffect(() => {
     const becameOnline = !prevLinkOnlineRef.current && linkOnline;
@@ -2883,6 +2853,72 @@ function SessionChatView({
     for (const s of list) if (s.parentCall) map.set(s.parentCall, s);
     return map.size > 0 ? map : EMPTY_SUB_CALL_MAP;
   }, [kids.data?.sessions]);
+  const chatRetryGuardRef = useRef(createMobileRetryIdempotencyGuard());
+  const streamRowsRef = useRef<Row[]>([]);
+  const [retryingRowId, setRetryingRowId] = useState<string | null>(null);
+  const [retryToast, setRetryToast] = useState<string | null>(null);
+  const [switchRowState, setSwitchRowState] = useState<{ rowId: string; promptText: string } | null>(null);
+  const [switchChoices, setSwitchChoices] = useState<MobileModelSwitchChoice[]>([]);
+  const [switchLoading, setSwitchLoading] = useState(false);
+  const [switchSubmitting, setSwitchSubmitting] = useState(false);
+
+  const handleRetryAssistantRow = useCallback((rowId: string) => {
+    if (sub) return;
+    const source = findRetrySourcePromptForChatRows(streamRowsRef.current, rowId);
+    if (!source) { setRetryToast("未找到对应的原提问，请重新输入发送"); return; }
+    const guardKey = `${agent.key}:${rowId}`;
+    if (!chatRetryGuardRef.current.begin(guardKey)) return;
+    setRetryingRowId(rowId);
+    void call(agent.deviceId, "terminal.send", { agent: agent.key, text: source.promptText, enter: true })
+      .catch((err) => setRetryToast((err as Error).message || "重试发送失败"))
+      .finally(() => {
+        chatRetryGuardRef.current.end(guardKey);
+        setRetryingRowId((cur) => (cur === rowId ? null : cur));
+      });
+  }, [agent.deviceId, agent.key, sub]);
+
+  const handleSwitchModelAssistantRow = useCallback((rowId: string) => {
+    if (sub) return;
+    const source = findRetrySourcePromptForChatRows(streamRowsRef.current, rowId);
+    if (!source) { setRetryToast("未找到对应的原提问，请重新输入发送"); return; }
+    setSwitchRowState({ rowId, promptText: source.promptText });
+    setSwitchLoading(true);
+    void call(agent.deviceId, "agent.models", { agent: agent.key })
+      .then((res) => {
+        const current = (res?.currentModel ?? agent.model ?? "").trim();
+        const list = (res?.models ?? []).map((m): MobileModelSwitchChoice => ({
+          key: `${m.provider ?? "agent"}:${m.id}`,
+          kind: "cloud",
+          providerId: m.provider ?? "agent",
+          model: m.id,
+          label: m.label || m.id,
+          subtitle: m.provider || agent.harness || "可用模型",
+          isCurrent: Boolean(current) && (m.id === current || m.label === current),
+        }));
+        setSwitchChoices(list);
+      })
+      .catch(() => setSwitchChoices([]))
+      .finally(() => setSwitchLoading(false));
+  }, [agent.deviceId, agent.harness, agent.key, agent.model, sub]);
+
+  const handleSelectAgentModelAndRetry = useCallback((choice: MobileModelSwitchChoice) => {
+    if (!switchRowState || choice.kind !== "cloud") return;
+    const { rowId, promptText } = switchRowState;
+    const guardKey = `${agent.key}:${rowId}`;
+    if (!chatRetryGuardRef.current.begin(guardKey)) return;
+    setSwitchSubmitting(true);
+    setRetryingRowId(rowId);
+    void call(agent.deviceId, "agent.setModel", { agent: agent.key, modelId: choice.model })
+      .then(() => call(agent.deviceId, "terminal.send", { agent: agent.key, text: promptText, enter: true }))
+      .then(() => setSwitchRowState(null))
+      .catch((err) => setRetryToast((err as Error).message || "换模型重试失败"))
+      .finally(() => {
+        chatRetryGuardRef.current.end(guardKey);
+        setSwitchSubmitting(false);
+        setRetryingRowId((cur) => (cur === rowId ? null : cur));
+      });
+  }, [agent.deviceId, agent.key, switchRowState]);
+
   const subCtx = useMemo(
     () => ({
       byCall,
@@ -2894,8 +2930,11 @@ function SessionChatView({
       onOpenLightbox: openLightboxCb,
       onLinkPress: handleLinkPress,
       onRewindToMessage,
+      retryingRowId,
+      onRetryAssistantRow: sub ? undefined : handleRetryAssistantRow,
+      onSwitchModelAssistantRow: sub ? undefined : handleSwitchModelAssistantRow,
     }),
-    [byCall, agent.key, agent.deviceId, openSubCb, onSwitchToTerminal, onOpenFile, openLightboxCb, handleLinkPress, onRewindToMessage],
+    [byCall, agent.key, agent.deviceId, openSubCb, onSwitchToTerminal, onOpenFile, openLightboxCb, handleLinkPress, onRewindToMessage, retryingRowId, sub, handleRetryAssistantRow, handleSwitchModelAssistantRow],
   );
 
   const events = useMemo(() => combineOlderAndLiveEvents(older, liveEvents), [older, liveEvents]);
@@ -3078,6 +3117,7 @@ function SessionChatView({
     const marked = markMobileTailStreaming(rows, working);
     return applyMobileSingleTailFreshLive(marked, freshLiveIds, active, conv, working);
   }, [active, conv, freshLiveIds, rows, working]);
+  streamRowsRef.current = streamRows;
   const [stopping, setStopping] = useState(false);
   const stopTurn = useCallback(() => {
     if (stopping) return;
@@ -3087,14 +3127,25 @@ function SessionChatView({
       .finally(() => setStopping(false));
   }, [agent.deviceId, agent.key, stopping]);
 
-  const hasInlineLiveTrace = hasInlineLiveTraceTail(streamRows[0] as never);
+  const activeTailRow = useMemo(() => findActiveInlineTraceTailRow(streamRows), [streamRows]);
+  const hasInlineLiveTrace = hasInlineLiveTraceTail(activeTailRow as never);
+  const showBottomWorking = shouldRenderBottomThinkingIndicator({ isWorking: working, tailRow: activeTailRow, hasInlineTraceActive: hasInlineLiveTrace });
+  const latestUserRow = useMemo(() => {
+    for (let i = 0; i < streamRows.length; i += 1) {
+      const r = streamRows[i]!;
+      if (r.type === "user" || r.type === "pending") return r;
+    }
+    return null;
+  }, [streamRows]);
+  const { keyboardOpen } = useKeyboardState();
   const end = useMemo(
     (): EndRow => ({
-      type: "end", id: END_ID, working: working && !hasInlineLiveTrace, since: agent.statusSince,
-      awaiting: !working && !!sends.awaiting, inset: bottomInset + MOBILE_CHAT_BOTTOM_CLEARANCE_PX,
+      type: "end", id: END_ID, working: showBottomWorking, since: agent.statusSince,
+      turnKey: `${conv}:${latestUserRow?.id ?? "idle"}`, lastUserTurnTsMs: latestUserRow?.ts,
+      awaiting: !working && !!sends.awaiting, inset: bottomInset + MOBILE_CHAT_BOTTOM_CLEARANCE_PX + (keyboardOpen ? -(bottomInset + MOBILE_CHAT_BOTTOM_CLEARANCE_PX) : 8),
       onStop: !sub ? stopTurn : undefined, stopping,
     }),
-    [working, hasInlineLiveTrace, agent.statusSince, sends.awaiting, bottomInset, sub, stopTurn, stopping],
+    [showBottomWorking, working, agent.statusSince, conv, latestUserRow?.id, latestUserRow?.ts, sends.awaiting, bottomInset, keyboardOpen, sub, stopTurn, stopping],
   );
   const more = olderCursor === undefined ? q.data?.more : olderCursor !== null;
 
@@ -3118,7 +3169,6 @@ function SessionChatView({
     listRef.current?.scrollToOffset({ offset: 0, animated: true });
     setEdges((e) => (e.bottom ? e : { ...e, bottom: true }));
   }, []);
-  const { keyboardOpen } = useKeyboardState();
   const prevKbOpenRef = useRef(keyboardOpen);
   useEffect(() => {
     const opened = keyboardOpen && !prevKbOpenRef.current;
@@ -3243,7 +3293,20 @@ function SessionChatView({
   // Away from the newest message, rows that arrive wait below until the reader comes back (the jump button
   // counts them): FlashList keeps row sizes by position, so a row inserted under a reader would shift the
   // rows on screen for a frame or two. Rows already shown still grow in place, and keepReading holds the view.
-  const data = useMemo((): ListRow[] => [end, ...(unread ? streamRows.slice(unread) : streamRows)], [end, streamRows, unread]);
+  const data = useMemo((): ListRow[] => {
+    const visibleRows = unread ? streamRows.slice(unread) : streamRows;
+    const projected = projectInvertedWithDateDividers(visibleRows, (r) => ("ts" in r ? r.ts : undefined));
+    const list: ListRow[] = [end];
+    for (let i = 0; i < projected.length; i += 1) {
+      const entry = projected[i]!;
+      list.push(
+        entry.kind === "date_divider"
+          ? { type: "date_divider", id: entry.key, dayKey: entry.dayKey, label: entry.label, ts: entry.ts }
+          : entry.item,
+      );
+    }
+    return list;
+  }, [end, streamRows, unread]);
 
   const mountedRef = useRef(true);
   const jumpTimersRef = useRef<Array<ReturnType<typeof setTimeout>>>([]);
@@ -3263,10 +3326,11 @@ function SessionChatView({
   /** Fetch one older page; returns the next cursor (null at the beginning). */
   async function fetchOlder(before: string, limit: number): Promise<{ next: string | null; count: number }> {
     const req = sessionGuardRef.current;
+    const reqGen = req.gen ?? 0;
     const res = await call(agent.deviceId, "session.events", { agent: req.agentKey, sub, limit, before });
     if (!mountedRef.current) return { next: null, count: 0 };
     const cur = sessionGuardRef.current;
-    if (cur.agentKey !== req.agentKey || cur.sub !== req.sub || cur.session !== req.session) {
+    if (cur.agentKey !== req.agentKey || cur.sub !== req.sub || cur.session !== req.session || (cur.gen ?? 0) !== reqGen) {
       return { next: null, count: 0 };
     }
     const resSession = res.sessionKey?.trim() || null;
@@ -3282,6 +3346,7 @@ function SessionChatView({
       beforeCursor: before,
       eventCount: res.events.length,
       fallbackPos: res.events[0]?.pos ?? null,
+      allowFilteredEmpty: true,
     });
     failedOlderCursorRef.current = null;
     setOlderCursor(next);
@@ -3315,14 +3380,18 @@ function SessionChatView({
 
   async function loadOlder() {
     const first = events[0];
-    const cursor = olderCursor ?? q.data?.nextBefore ?? first?.pos ?? null;
+    let cursor = olderCursor ?? q.data?.nextBefore ?? first?.pos ?? null;
     if (!cursor || !shouldTriggerMobileLoadOlder({ more, busy: busyRef.current, cursor, failedCursor: failedOlderCursorRef.current })) {
       return;
     }
     busyRef.current = true;
     setLoadingOlder(true);
     try {
-      await fetchOlder(cursor, 120);
+      for (let hops = 0; cursor && hops < 8; hops += 1) {
+        const r = await fetchOlder(cursor, 120);
+        if (r.count > 0 || !r.next || r.next === cursor) break;
+        cursor = r.next;
+      }
     } catch {
       // Stop spinning on every onEndReached tick for the same failing cursor until cursor/session changes.
       failedOlderCursorRef.current = cursor;
@@ -3332,31 +3401,35 @@ function SessionChatView({
     }
   }
 
-  /** Load pages (300 each) until the beginning or ~5000 events, then scroll to the very top. */
+  /** Load pages (300 each) until the beginning or ~5000 new events, then scroll to the very top. */
   async function jumpToStart() {
     if (busyRef.current || !mountedRef.current) return;
     const req = sessionGuardRef.current;
+    const reqGen = req.gen ?? 0;
     busyRef.current = true;
+    failedOlderCursorRef.current = null;
     let cursor: string | null = more ? olderCursor ?? q.data?.nextBefore ?? events[0]?.pos ?? null : null;
-    let total = events.length;
-    setJumping({ loaded: total });
+    let fetched = 0;
+    let emptyHops = 0;
+    setJumping({ loaded: events.length });
     setCapped(false);
     try {
-      while (cursor && total < JUMP_CAP) {
+      while (cursor && fetched < JUMP_CAP && emptyHops < 16) {
         if (!mountedRef.current) return;
         const curBefore = sessionGuardRef.current;
-        if (curBefore.agentKey !== req.agentKey || curBefore.sub !== req.sub || curBefore.session !== req.session) {
+        if (curBefore.agentKey !== req.agentKey || curBefore.sub !== req.sub || curBefore.session !== req.session || (curBefore.gen ?? 0) !== reqGen) {
           return;
         }
         const r = await fetchOlder(cursor, 300);
         if (!mountedRef.current) return;
         const curAfter = sessionGuardRef.current;
-        if (curAfter.agentKey !== req.agentKey || curAfter.sub !== req.sub || curAfter.session !== req.session) {
+        if (curAfter.agentKey !== req.agentKey || curAfter.sub !== req.sub || curAfter.session !== req.session || (curAfter.gen ?? 0) !== reqGen) {
           return;
         }
-        total += r.count;
-        cursor = r.count ? r.next : null;
-        setJumping({ loaded: total });
+        fetched += r.count;
+        emptyHops = r.count > 0 ? 0 : emptyHops + 1;
+        cursor = r.next && r.next !== cursor ? r.next : null;
+        setJumping({ loaded: events.length + fetched });
       }
       if (cursor && mountedRef.current) setCapped(true);
     } catch {
@@ -3403,7 +3476,11 @@ function SessionChatView({
   });
   const handleRetryEvents = useCallback(() => { void q.refetch(); }, [q]);
   const onListContentSizeChange = useCallback((_: number, height: number) => { view.current.content = height; settle(); }, [settle]);
-  const onListLayout = useCallback((e: { nativeEvent: { layout: { height: number } } }) => { view.current.h = e.nativeEvent.layout.height; settle(); }, [settle]);
+  const onListLayout = useCallback((e: { nativeEvent: { layout: { height: number } } }) => {
+    const prevHeight = view.current.h; const nextHeight = e.nativeEvent.layout.height; view.current.h = nextHeight;
+    if (shouldPinInvertedChatOnHeightShrink({ prevHeight, nextHeight, stickToBottom: scrollGuardRef.current.stick, gestureActive: isChatScrollGestureActive(scrollGuardRef.current, Date.now()) })) listRef.current?.scrollToOffset({ offset: 0, animated: false });
+    settle();
+  }, [settle]);
   const onListScrollBeginDrag = useCallback(() => {
     if (scrollToBottomTimerRef.current !== null) { clearTimeout(scrollToBottomTimerRef.current); scrollToBottomTimerRef.current = null; }
     scrollGuardRef.current = beginChatScrollDrag(scrollGuardRef.current);
@@ -3449,7 +3526,7 @@ function SessionChatView({
   return (
     <MdImageContext.Provider value={renderMarkdownImage}>
     <SubCtx.Provider value={subCtx}>
-      <View style={{ flex: 1 }}>
+      <ComposerSwipeDismissSurface style={{ flex: 1 }}>
         {showEndedRecovery ? (
           <View style={{ flexShrink: 0, marginTop: 6, marginHorizontal: space.lg, marginBottom: 4, flexDirection: "row", alignItems: "center", gap: space.sm, paddingHorizontal: space.md, paddingVertical: space.xs, borderRadius: radius.md, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider }}>
             <MaterialCommunityIcons name="alert-circle-outline" size={16} color={p.accentText} />
@@ -3523,12 +3600,21 @@ function SessionChatView({
           </View>
         ) : null}
         <PocketToast
-          visible={capped}
-          message={`对话太长，只载入了最近约 ${JUMP_CAP} 条，这里是已载入部分的开头`}
-          tone="info"
+          visible={capped || Boolean(retryToast)}
+          message={retryToast ?? `对话太长，只载入了最近约 ${JUMP_CAP} 条，这里是已载入部分的开头`}
+          tone={retryToast ? "error" : "info"}
           duration={2800}
           bottom={bottomInset + 64}
-          onDismiss={() => setCapped(false)}
+          onDismiss={() => { setCapped(false); setRetryToast(null); }}
+        />
+        <MobileSwitchModelRetrySheet
+          visible={switchRowState !== null}
+          palette={p}
+          choices={switchChoices}
+          loading={switchLoading}
+          submitting={switchSubmitting}
+          onSelect={handleSelectAgentModelAndRetry}
+          onDismiss={() => setSwitchRowState(null)}
         />
         <MobileLightboxModal
           visible={lightboxState !== null}
@@ -3537,7 +3623,7 @@ function SessionChatView({
           onIndexChange={(next) => setLightboxState((prev) => (prev ? { ...prev, index: next } : null))}
           onClose={() => setLightboxState(null)}
         />
-      </View>
+      </ComposerSwipeDismissSurface>
     </SubCtx.Provider>
     </MdImageContext.Provider>
   );
@@ -3546,98 +3632,39 @@ function SessionChatView({
 const JUMP_CAP = 5000;
 const MOBILE_SWR_WRITE_DEBOUNCE_MS = 600;
 const SCROLL_TO_BOTTOM_GUARD_MS = 600;
-/** Named TTL / grace boundaries mirroring `mobileChatDedup.ts` for precision one-shot followSends deadlines. */
-const FOLLOW_DEADLINE_MARGIN_MS = 100;
-const FOLLOW_MAX_TIMER_DELAY_MS = 2 * 3_600_000;
-const FOLLOW_SLASH_SENT_TTL_MS = 8_000;
-const FOLLOW_WAIT_GRACE_MS = 10_000;
-const FOLLOW_SHORT_GRACE_MS = 15_000;
-const FOLLOW_AWAIT_MS = 60_000;
-const FOLLOW_SENT_TTL_MS = 3 * 60_000;
-const FOLLOW_ECHO_KEEP_MS = 15 * 60_000;
-const FOLLOW_FAILED_TTL_MS = 30 * 60_000;
-const FOLLOW_QUEUED_TTL_MS = 2 * 3_600_000;
 /** Refresh interval for the isolated working elapsed leaf ticker (0 parent Chat re-renders). */
 const WORKING_ELAPSED_TICK_MS = 1_000;
 /** Stall-recovery cadence when a working agent receives no live SSE frames on Mobile. */
 const MOBILE_WORKING_STREAM_STALL_POLL_MS = 6_000;
 const MOBILE_WORKING_STREAM_STALL_CHECK_MS = 3_000;
-const MOBILE_WARM_FOLD_CACHE_MAX = 16;
 const EMPTY_SUB_CALL_MAP = new Map<string, SubSession>();
-const CHAT_LIST_CONTENT_STYLE = { paddingHorizontal: space.lg, paddingTop: space.md, paddingBottom: space.xxl } as const;
-const warmMobileFoldCache = new Map<string, MobileIncrementalFoldCache>();
 function extractListRowKey(r: ListRow): string { return r.id; }
-function getWarmMobileFoldCache(key: string): MobileIncrementalFoldCache | null {
-  const hit = warmMobileFoldCache.get(key);
-  if (!hit) return null;
-  warmMobileFoldCache.delete(key); warmMobileFoldCache.set(key, hit);
-  return hit;
-}
-function setWarmMobileFoldCache(key: string, cache: MobileIncrementalFoldCache): void {
-  warmMobileFoldCache.delete(key); warmMobileFoldCache.set(key, cache);
-  if (warmMobileFoldCache.size > MOBILE_WARM_FOLD_CACHE_MAX) {
-    const oldest = warmMobileFoldCache.keys().next().value;
-    if (oldest !== undefined) warmMobileFoldCache.delete(oldest);
-  }
-}
 const MOBILE_FOLD_OPTS: FoldEventsOptions = { isAskResult: (output, questions) => isAskQuestionResultOutput(output, questions) };
 
-function computeNextPendingFollowDeadlineMs(sendsAll: readonly PendingSend[] | undefined, awaiting: boolean, agentStatus: Agent["status"], nowMs: number): number | null {
-  if (!sendsAll?.length) return null;
-  let earliest = Infinity;
-  const consider = (ts: number) => { if (ts > nowMs && ts < earliest) earliest = ts; };
-  let latestNonFailedTs = 0;
-  for (let i = 0; i < sendsAll.length; i += 1) {
-    const x = sendsAll[i]!;
-    if (x.state !== "failed" && x.ts > latestNonFailedTs) latestNonFailedTs = x.ts;
-    if (x.echo) { consider(x.ts + FOLLOW_ECHO_KEEP_MS); continue; }
-    const sinceSent = x.sentAt ?? x.ts;
-    if (x.state === "queued") {
-      if (x.waiting && agentStatus !== "working") consider(sinceSent + FOLLOW_WAIT_GRACE_MS);
-      consider(x.ts + FOLLOW_QUEUED_TTL_MS);
-    } else if (x.state === "sent") {
-      if (isMobileSlashText(x.text)) consider(sinceSent + FOLLOW_SLASH_SENT_TTL_MS);
-      else { if (!x.waiting) consider(sinceSent + FOLLOW_SHORT_GRACE_MS); consider(sinceSent + FOLLOW_SENT_TTL_MS); }
-    } else if (x.state === "uncertain") {
-      if (isMobileSlashText(x.text)) consider(x.ts + FOLLOW_SHORT_GRACE_MS);
-      consider(x.ts + FOLLOW_FAILED_TTL_MS);
-    } else if (x.state === "failed") consider(x.ts + FOLLOW_FAILED_TTL_MS);
-  }
-  if (awaiting && latestNonFailedTs > 0) consider(latestNonFailedTs + (agentStatus === "blocked" ? FOLLOW_SHORT_GRACE_MS : FOLLOW_AWAIT_MS));
-  return Number.isFinite(earliest) ? earliest : null;
-}
-
-function workedFor(ms: number): string {
-  const s = Math.max(0, Math.round(ms / 1000));
-  if (s < 60) return "刚开始";
-  const m = Math.floor(s / 60);
-  return m < 60 ? `${m} 分钟` : m % 60 ? `${Math.floor(m / 60)} 小时 ${m % 60} 分` : `${Math.floor(m / 60)} 小时`;
-}
-
-/** Isolated 1Hz elapsed ticker leaf component so `SessionChatView` never re-renders on timer ticks. */
-const WorkingElapsedText = memo(function WorkingElapsedText({ since }: { since?: number }) {
+/** Isolated 1Hz per-turn elapsed ticker leaf component (resets cleanly per turn; 0 parent re-renders). */
+const WorkingElapsedText = memo(function WorkingElapsedText({ since, turnKey, lastUserTurnTsMs }: { since?: number; turnKey?: string; lastUserTurnTsMs?: number }) {
   const p = usePalette();
-  const [label, setLabel] = useState(() => (since ? workedFor(Date.now() - since) : "刚开始"));
+  const anchorRef = useRef<{ key: string; startedAt: number; prevSec: number }>({ key: turnKey ?? "", startedAt: Date.now(), prevSec: 0 });
+  if (anchorRef.current.key !== (turnKey ?? "")) {
+    anchorRef.current = { key: turnKey ?? "", startedAt: Date.now(), prevSec: 0 };
+  }
+  const computeSec = useCallback((isNewTurn: boolean) => {
+    const sec = resolveTurnElapsedSec({ active: true, nowMs: Date.now(), turnStartedAtMs: anchorRef.current.startedAt, lastUserTurnTsMs, statusSinceMs: since, prevElapsedSec: anchorRef.current.prevSec, isNewTurn });
+    anchorRef.current.prevSec = sec;
+    return sec;
+  }, [lastUserTurnTsMs, since]);
+  const [label, setLabel] = useState(() => formatTurnElapsedCompact(computeSec(true)));
   useEffect(() => {
-    if (!since) { setLabel("刚开始"); return; }
-    const update = () => { const next = workedFor(Date.now() - since); setLabel((prev) => (prev === next ? prev : next)); };
-    update();
-    const t = setInterval(update, WORKING_ELAPSED_TICK_MS);
+    const update = (isNewTurn = false) => { const next = formatTurnElapsedCompact(computeSec(isNewTurn)); setLabel((prev) => (prev === next ? prev : next)); };
+    update(true);
+    const t = setInterval(() => update(false), WORKING_ELAPSED_TICK_MS);
     return () => clearInterval(t);
-  }, [since]);
+  }, [computeSec, turnKey]);
   return <Text style={{ color: p.muted, fontSize: 12.5, fontFamily: fonts.bodySemi }}>正在思考 · {label}</Text>;
 });
 
 /** Flat one-line working status without a surrounding card. */
-const WorkingBadge = memo(function WorkingBadge({
-  since,
-  onStop,
-  stopping,
-}: {
-  since?: number;
-  onStop?: () => void;
-  stopping?: boolean;
-}) {
+const WorkingBadge = memo(function WorkingBadge({ since, turnKey, lastUserTurnTsMs, onStop, stopping }: { since?: number; turnKey?: string; lastUserTurnTsMs?: number; onStop?: () => void; stopping?: boolean }) {
   const p = usePalette();
   const chip = tacticalChipLook(p, "sky");
   const stopChip = tacticalChipLook(p, "vermilion");
@@ -3646,16 +3673,9 @@ const WorkingBadge = memo(function WorkingBadge({
       <View style={{ width: 22, height: 22, borderRadius: 7, borderWidth: 1, borderColor: chip.border, backgroundColor: chip.bg, alignItems: "center", justifyContent: "center" }}>
         <PocketSpinner size={12} color={chip.dot} />
       </View>
-      <WorkingElapsedText since={since} />
+      <WorkingElapsedText since={since} turnKey={turnKey} lastUserTurnTsMs={lastUserTurnTsMs} />
       {onStop ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="停止当前轮"
-          disabled={stopping}
-          onPress={onStop}
-          hitSlop={6}
-          style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 5, minHeight: 26, paddingHorizontal: 9, borderRadius: 8, borderWidth: 1, borderColor: stopChip.border, backgroundColor: pressed ? stopChip.pressedBg : stopChip.bg, opacity: stopping ? 0.55 : 1, marginLeft: "auto", transform: [{ scale: pressed ? 0.97 : 1 }] })}
-        >
+        <Pressable accessibilityRole="button" accessibilityLabel="停止当前轮" disabled={stopping} onPress={onStop} hitSlop={6} style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 5, minHeight: 26, paddingHorizontal: 9, borderRadius: 8, borderWidth: 1, borderColor: stopChip.border, backgroundColor: pressed ? stopChip.pressedBg : stopChip.bg, opacity: stopping ? 0.55 : 1, marginLeft: "auto", transform: [{ scale: pressed ? 0.97 : 1 }] })}>
           <View style={{ width: 6.5, height: 6.5, borderRadius: 2, backgroundColor: stopChip.dot }} />
           <Text style={{ color: p.ink, fontFamily: fonts.bodySemi, fontSize: 11.5 }}>停止</Text>
         </Pressable>
@@ -3668,28 +3688,7 @@ const WorkingBadge = memo(function WorkingBadge({
 function JumpButton({ icon, label, badge, onPress }: { icon: "arrow-collapse-up" | "arrow-collapse-down"; label: string; badge?: number; onPress: () => void }) {
   const p = usePalette();
   return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityLabel={label}
-      onPress={onPress}
-      hitSlop={6}
-      style={({ pressed }) => ({
-        width: 32,
-        height: 32,
-        borderRadius: 16,
-        alignItems: "center",
-        justifyContent: "center",
-        backgroundColor: pressed ? p.surface3 : p.surface,
-        borderWidth: 1,
-        borderColor: p.lineSoft,
-        opacity: pressed ? 0.96 : 0.84,
-        shadowColor: p.shadow,
-        shadowOpacity: p.dark ? 0 : 0.1,
-        shadowRadius: 4,
-        shadowOffset: { width: 0, height: 1 },
-        elevation: p.dark ? 0 : 1,
-      })}
-    >
+    <Pressable accessibilityRole="button" accessibilityLabel={label} onPress={onPress} hitSlop={6} style={({ pressed }) => ({ width: 32, height: 32, borderRadius: 16, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.surface3 : p.surface, borderWidth: 1, borderColor: p.lineSoft, opacity: pressed ? 0.96 : 0.84, shadowColor: p.shadow, shadowOpacity: p.dark ? 0 : 0.1, shadowRadius: 4, shadowOffset: { width: 0, height: 1 }, elevation: p.dark ? 0 : 1 })}>
       <MaterialCommunityIcons name={icon} size={15} color={p.muted} />
       {badge ? (
         <View style={{ position: "absolute", top: -4, right: -4, minWidth: 16, height: 16, borderRadius: 8, paddingHorizontal: 4, alignItems: "center", justifyContent: "center", backgroundColor: p.primary, borderWidth: 1.5, borderColor: p.surface }}>

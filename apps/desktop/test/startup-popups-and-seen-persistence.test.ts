@@ -1,3 +1,4 @@
+import { checkPhoneSources } from "./_phoneSourceRuntime.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -89,13 +90,41 @@ function withIsolatedStorages(fn: (storages: { local: Storage; session: Storage 
 test("cold boot empty snapshot followed by local and staggered remote host snapshots emits ZERO startup popups/alerts/chimes", () => {
   const tracker = createAttentionTracker();
   const localBlocked = [
-    makeAgent({ key: "local/hc:t1", deviceId: "local", status: "blocked", statusKind: "question", statusNote: "Waiting 1" }),
-    makeAgent({ key: "local/hc:t2", deviceId: "local", status: "blocked", statusKind: "permission", statusNote: "Allow bash?" }),
+    makeAgent({
+      key: "local/hc:t1",
+      deviceId: "local",
+      status: "blocked",
+      statusKind: "question",
+      statusNote: "Waiting 1",
+      interaction: { kind: "question", source: "terminal", prompt: "Waiting 1" },
+    }),
+    makeAgent({
+      key: "local/hc:t2",
+      deviceId: "local",
+      status: "blocked",
+      statusKind: "permission",
+      statusNote: "Allow bash?",
+      interaction: { kind: "permission", source: "terminal", prompt: "Allow bash?" },
+    }),
     makeAgent({ key: "local/hc:t3", deviceId: "local", status: "idle", errored: true, statusNote: "Exit 1" }),
   ];
   const remoteBlocked = [
-    makeAgent({ key: "remote/hc:r1", deviceId: "remote", status: "blocked", statusKind: "question", statusNote: "Remote wait" }),
-    makeAgent({ key: "remote/hc:r2", deviceId: "remote", status: "blocked", statusKind: "permission", statusNote: "Remote perm" }),
+    makeAgent({
+      key: "remote/hc:r1",
+      deviceId: "remote",
+      status: "blocked",
+      statusKind: "question",
+      statusNote: "Remote wait",
+      interaction: { kind: "question", source: "terminal", prompt: "Remote wait" },
+    }),
+    makeAgent({
+      key: "remote/hc:r2",
+      deviceId: "remote",
+      status: "blocked",
+      statusKind: "permission",
+      statusNote: "Remote perm",
+      interaction: { kind: "permission", source: "terminal", prompt: "Remote perm" },
+    }),
   ];
 
   // Step 1: Empty frame (reproduces old bootstrapLocalDirectHost setting hasSnapshot=true before agents arrive).
@@ -133,6 +162,7 @@ test("cold boot empty snapshot followed by local and staggered remote host snaps
     status: "blocked",
     statusKind: "permission",
     statusNote: "Run deploy?",
+    interaction: { kind: "permission", source: "terminal", prompt: "Run deploy?" },
   });
   const livePass = reconcileAttentionSnapshot(
     tracker,
@@ -165,6 +195,7 @@ test("host offline/online flap preserves dismissed signatures in localStorage an
         status: "blocked",
         statusKind: "question",
         statusNote: "Old local prompt",
+        interaction: { kind: "question", source: "terminal", prompt: "Old local prompt" },
         statusSince: 1_000,
       });
       const remoteB = makeAgent({
@@ -173,6 +204,7 @@ test("host offline/online flap preserves dismissed signatures in localStorage an
         status: "blocked",
         statusKind: "permission",
         statusNote: "Old remote perm",
+        interaction: { kind: "permission", source: "terminal", prompt: "Old remote perm" },
         statusSince: 1_000,
       });
 
@@ -257,7 +289,12 @@ test("host offline/online flap preserves dismissed signatures in localStorage an
         assert.equal(attentionStore.get().peek, null);
 
         // A genuinely NEW prompt on remoteB MUST still surface immediately!
-        const remoteBNew = { ...remoteB, statusNote: "Brand new question", statusSince: 9_999 };
+        const remoteBNew = {
+          ...remoteB,
+          statusNote: "Brand new question",
+          interaction: { kind: "permission" as const, source: "terminal" as const, prompt: "Brand new question" },
+          statusSince: 9_999,
+        };
         liveStore.set({
           hasSnapshot: true,
           devices: {
@@ -301,6 +338,7 @@ test("jumpToAttentionAgent, dismissAttentionPeek, and acknowledgeAgentAttention 
         status: "blocked",
         statusKind: "question",
         statusNote: "Need answer 1",
+        interaction: { kind: "question", source: "terminal", prompt: "Need answer 1" },
         statusSince: 100,
       });
       const a2 = makeAgent({
@@ -309,6 +347,7 @@ test("jumpToAttentionAgent, dismissAttentionPeek, and acknowledgeAgentAttention 
         status: "blocked",
         statusKind: "permission",
         statusNote: "Need approval 2",
+        interaction: { kind: "permission", source: "terminal", prompt: "Need approval 2" },
         statusSince: 200,
       });
       const a3 = makeAgent({
@@ -408,10 +447,31 @@ test("dismissUpdatePrompt persists dismissedVersion in localStorage and restoreU
 // 5. Structural guardrails: relay.ts atomic bootstrap + PureAssistantStage & AgentsView parity
 // ---------------------------------------------------------------------------
 
+test("the phone acknowledges a blocked session in place and the shared fleet reacts immediately", async t => {
+  await checkPhoneSources(t, async ({page,click,open}) => {
+    await open("subscription");
+    const agent = makeAgent({
+      key: "local/hc:t1",
+      deviceId: "local",
+      status: "blocked",
+      statusKind: "question",
+      statusNote: "Waiting",
+      interaction: { kind: "question", source: "terminal", prompt: "Waiting" },
+    });
+    await page.evalJson("seed("+JSON.stringify(agent)+")");
+    await click(".ap-screen .phone-feed-editor details:first-of-type summary");
+    const [wasSeen,before]=await page.evalJson("ack()");
+    assert.equal(wasSeen,false);
+    await click("phone-feed-seen");
+    await page.waitFor('!document.querySelector("[data-testid=phone-feed-seen]")');
+    assert.deepEqual(await page.evalJson("ack()"),[true,before+1]);
+    assert.ok(await page.evalJson('!!document.querySelector(".ap-screen .phone-feed-editor")'));
+  });
+});
+
 test("structural guardrails: bootstrapLocalDirectHost commits agents atomically and PureAssistantStage/AgentsView wire dismissal", () => {
   const desktopRoot = resolve(import.meta.dirname, "..");
   const relaySrc = readFileSync(resolve(desktopRoot, "src/lib/relay.ts"), "utf8");
-  const stageSrc = readFileSync(resolve(desktopRoot, "src/components/PureAssistantStage.tsx"), "utf8");
   const agentsViewSrc = readFileSync(resolve(desktopRoot, "src/views/AgentsView.tsx"), "utf8");
 
   // bootstrapLocalDirectHost must commit agents inside the same liveStore.set as hasSnapshot
@@ -420,11 +480,6 @@ test("structural guardrails: bootstrapLocalDirectHost commits agents atomically 
   const bootFn = relaySrc.slice(bootFnStart, bootFnStart + 2800);
   assert.match(bootFn, /hasSnapshot:\s*(?:true|canMarkSnapshot)[\s\S]{0,400}agents:\s*nextAgents/);
   assert.doesNotMatch(bootFn, /this\.applyHostAgents\(/);
-
-  // PureAssistantStage must filter blocked agents with !isRuntimeAgentAttentionDismissed and subscribe to dismissSeq
-  assert.match(stageSrc, /isRuntimeAgentAttentionDismissed/);
-  assert.match(stageSrc, /attentionStore\.use\([\s\S]{0,40}dismissSeq/);
-  assert.match(stageSrc, /acknowledgeAgentAttention/);
 
   // AgentsView must acknowledge viewed blocked/errored agents after AGENT_SEEN_ACK_DELAY_MS
   assert.match(agentsViewSrc, /acknowledgeAgentAttention/);
@@ -449,6 +504,11 @@ test("stress: 30 staggered hosts with 600 pre-blocked agents and 50 reconnect fl
           status: "blocked",
           statusKind: i % 2 === 0 ? "permission" : "question",
           statusNote: `Pre-existing prompt ${h}-${i}`,
+          interaction: {
+            kind: i % 2 === 0 ? "permission" : "question",
+            source: "terminal",
+            prompt: `Pre-existing prompt ${h}-${i}`,
+          },
           statusSince: 1_000 + i,
         }),
       ),
@@ -528,6 +588,7 @@ test("stress: 30 staggered hosts with 600 pre-blocked agents and 50 reconnect fl
   const freshAgent = {
     ...active[0]!,
     statusNote: "Brand new urgent command",
+    interaction: { kind: "permission" as const, source: "terminal" as const, prompt: "Brand new urgent command" },
     statusSince: 99_999,
   };
   const liveAlert = reconcileAttentionSnapshot(

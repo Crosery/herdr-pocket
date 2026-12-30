@@ -12,7 +12,8 @@ import { logger } from "./log";
 import { native } from "./native";
 import { getDirectEndpoint, getDirectLink, nudgeDirectForPortal, rpcCall, subscribeStream } from "./relay";
 import { liveStore } from "./store";
-import { isNonHttpPortalDirectAddr, isNonHttpPortalDirectLink } from "./portalStageResilience";
+import { fetchPortalHttpWithHeadersTimeout, hasPortalItemTargetSwitched, isNonHttpPortalDirectAddr, isNonHttpPortalDirectLink, parseLocalPortalCaptureMeta, shouldAllowPortalResubscribe, shouldRunPortalRpcFallbackPoll, type LocalPortalCaptureMeta } from "./portalStageResilience";
+export { parseLocalPortalCaptureMeta, type LocalPortalCaptureMeta };
 
 export function encodePortalRelPath(rel: string): string {
   return rel
@@ -53,33 +54,33 @@ export async function fetchPortalFileP2p(
     start?: number;
     end?: number;
     signal?: AbortSignal;
+    headersTimeoutMs?: number;
     onProgress?: (loaded: number, total: number) => void;
   },
 ): Promise<{ blob: Blob; mime: string; size: number; via: "http-p2p" | "webrtc" } | null> {
   if (ticket.isDir) return null;
-  const directUrl = buildPortalP2pUrl(hostId, ticket);
+  const directUrl = buildPortalP2pUrl(hostId, opts?.relPath ? { ...ticket, entryPath: opts.relPath } : ticket);
   if (directUrl) {
-    const targetUrl = opts?.relPath
-      ? `${directUrl.replace(/\/$/, "")}/${encodePortalRelPath(opts.relPath)}`
-      : directUrl;
     const headers: Record<string, string> = {};
     if (opts?.start !== undefined) {
-      headers.Range =
-        opts.end !== undefined ? `bytes=${opts.start}-${opts.end}` : `bytes=${opts.start}-`;
+      headers.Range = opts.end !== undefined ? `bytes=${opts.start}-${opts.end}` : `bytes=${opts.start}-`;
     }
-    const resp = await fetch(targetUrl, {
-      cache: "no-store", ...(Object.keys(headers).length ? { headers } : {}),
-      ...(opts?.signal ? { signal: opts.signal } : {}),
-    }).catch(() => null);
+    const resp = await fetchPortalHttpWithHeadersTimeout(directUrl, {
+      headers,
+      signal: opts?.signal,
+      headersTimeoutMs: opts?.headersTimeoutMs,
+    });
     if (resp && resp.ok) {
-      const blob = await resp.blob();
-      const total = Number.parseInt(resp.headers.get("content-length") ?? "", 10) || blob.size || ticket.size;
-      return {
-        blob,
-        mime: resp.headers.get("content-type") || ticket.mime || blob.type || "application/octet-stream",
-        size: total,
-        via: "http-p2p",
-      };
+      const blob = await resp.blob().catch(() => null);
+      if (blob) {
+        const total = Number.parseInt(resp.headers.get("content-length") ?? "", 10) || blob.size || ticket.size;
+        return {
+          blob,
+          mime: resp.headers.get("content-type") || ticket.mime || blob.type || "application/octet-stream",
+          size: total,
+          via: "http-p2p",
+        };
+      }
     }
   }
   const link = getDirectLink(hostId);
@@ -93,7 +94,7 @@ export async function fetchPortalFileP2p(
       },
       opts?.onProgress,
       { signal: opts?.signal },
-    );
+    ).catch(() => null);
     if (got) return { ...got, via: "webrtc" };
   }
   return null;
@@ -770,9 +771,11 @@ interface HostPortalWatcherEntry {
   suspended?: boolean;
 }
 interface HostPortalFrameSubController {
+  portalId: string;
   suspend: () => void;
   resume: () => void;
   isSuspended: () => boolean;
+  forceResubscribe?: (opts?: { disableVideoCodecs?: boolean }) => void;
 }
 const hostPortalWatchers = new Map<string, HostPortalWatcherEntry>();
 const hostPortalSuspensions = new Map<string, number>();
@@ -1181,13 +1184,9 @@ export function ingestPortalStreamEvent(ev: unknown, hostId?: string): void {
           e.action === "opened" || !prevItem
             ? normalizedItem
             : mergePortalItemUpdatedAt(prevItem, normalizedItem, e.at);
-        return {
-          ...prev,
-          itemsByKey: { ...prev.itemsByKey, [key]: storedItem },
-          dismissedByKey,
-          openSeqByKey,
-          openedAtByKey,
-        };
+        const evictStaleFrame = Boolean(prev.framesByKey[key] && hasPortalItemTargetSwitched(prevItem, storedItem));
+        const framesByKey = evictStaleFrame ? (({ [key]: _drop, ...rest }) => rest)(prev.framesByKey) : prev.framesByKey;
+        return { ...prev, itemsByKey: { ...prev.itemsByKey, [key]: storedItem }, framesByKey, dismissedByKey, openSeqByKey, openedAtByKey };
       });
     }
     return;
@@ -2113,56 +2112,6 @@ export function isLocalBinaryCaptureSupported(): boolean {
 const PORTAL_ACK_COALESCE_LOCAL_MS = 10;
 const PORTAL_ACK_COALESCE_REMOTE_MS = 10;
 
-export interface LocalPortalCaptureMeta {
-  width: number;
-  height: number;
-  logicalWidth?: number;
-  logicalHeight?: number;
-  displayScale?: number;
-  seq?: string;
-  cursor?: { x: number; y: number; visible: boolean };
-}
-
-/**
- * Parses metadata lines emitted by `hp-mac-portal-v3` (`dims:`, `bounds:`, `cursor:`, `seq:`)
- * into canonical logical + pixel dimensions so PiP/Tab/Modal maxWidth changes never cause
- * stage aspect-ratio or size oscillation.
- */
-export function parseLocalPortalCaptureMeta(
-  meta: string,
-  fallback?: { width?: number; height?: number; logicalWidth?: number; logicalHeight?: number } | null,
-): LocalPortalCaptureMeta {
-  const dims = /dims:(\d+)x(\d+)/.exec(meta);
-  const bounds = /bounds:[-0-9.]+,[-0-9.]+,([0-9.]+),([0-9.]+)/.exec(meta);
-  const cur = /cursor:([0-9.]+),([0-9.]+),([01])/.exec(meta);
-  const seqMatch = /seq:(\d+)/.exec(meta);
-  const w = dims ? Number(dims[1]) : (fallback?.width ?? 1280);
-  const h = dims ? Number(dims[2]) : (fallback?.height ?? 800);
-  const rawLw = bounds ? Math.round(Number(bounds[1])) : fallback?.logicalWidth;
-  const rawLh = bounds ? Math.round(Number(bounds[2])) : fallback?.logicalHeight;
-  const hasLogical =
-    typeof rawLw === "number" && Number.isFinite(rawLw) && rawLw > 0 &&
-    typeof rawLh === "number" && Number.isFinite(rawLh) && rawLh > 0;
-  const displayScale = hasLogical
-    ? (w / Math.max(1, rawLw!) >= 1.75 ? 2 : 1)
-    : undefined;
-  return {
-    width: w,
-    height: h,
-    ...(hasLogical ? { logicalWidth: rawLw, logicalHeight: rawLh, displayScale } : {}),
-    ...(seqMatch?.[1] ? { seq: seqMatch[1] } : {}),
-    ...(cur
-      ? {
-          cursor: {
-            x: Math.min(1, Math.max(0, Number(cur[1]))),
-            y: Math.min(1, Math.max(0, Number(cur[2]))),
-            visible: cur[3] === "1",
-          },
-        }
-      : {}),
-  };
-}
-
 export interface LocalPortalCaptureOptions {
   fps: number;
   maxWidth: number;
@@ -2203,6 +2152,7 @@ interface LocalPortalCaptureGroup {
   sinceSeq?: string;
   lastIdleBeatAt: number;
   consecutiveLocalMisses: number;
+  consecutiveDeniedWhileGranted: number;
   loopTimer: ReturnType<typeof setTimeout> | null;
   running: boolean;
 }
@@ -2276,6 +2226,15 @@ function startLocalPortalCaptureGroupLoop(groupKey: string, group: LocalPortalCa
             .catch(() => null)
             .then((perms) => {
               if (!group.running || localPortalCaptureGroups.get(groupKey) !== group) return;
+              if (perms?.screenRecording === "granted") {
+                group.consecutiveDeniedWhileGranted += 1;
+                if (group.consecutiveDeniedWhileGranted >= 4) {
+                  fallbackAllToRemote();
+                  return;
+                }
+              } else {
+                group.consecutiveDeniedWhileGranted = 0;
+              }
               const latestItem = selectPortalItem(state, group.hostId, group.portalId);
               const nextMsg =
                 perms?.screenRecording === "granted"
@@ -2301,6 +2260,7 @@ function startLocalPortalCaptureGroupLoop(groupKey: string, group: LocalPortalCa
 
         if (status === LOCAL_CAPTURE_STATUS_UNCHANGED) {
           group.consecutiveLocalMisses = 0;
+          group.consecutiveDeniedWhileGranted = 0;
           if (parsed.seq) group.sinceSeq = parsed.seq;
           const now = Date.now();
           if (((localPortalMonotonicSeq.get(groupKey) ?? 0) > 0 || Boolean(selectPortalFrame(state, group.hostId, group.portalId))) && now - group.lastIdleBeatAt >= 400) {
@@ -2325,6 +2285,7 @@ function startLocalPortalCaptureGroupLoop(groupKey: string, group: LocalPortalCa
 
         if (status === LOCAL_CAPTURE_STATUS_FRAME && bytes.byteLength > metaEnd) {
           group.consecutiveLocalMisses = 0;
+          group.consecutiveDeniedWhileGranted = 0;
           if (parsed.seq) group.sinceSeq = parsed.seq;
           if (curItem?.streamError) {
             const { streamError: _clearedError, ...clearedItem } = curItem;
@@ -2436,6 +2397,8 @@ export function subscribePortalFrames(
     let pollTimer: ReturnType<typeof setInterval> | null = null;
     let initialFallbackTimer: ReturnType<typeof setTimeout> | null = null;
     let streamSuspended = false;
+    let videoCodecsDisabled = opts.allowVideoCodecs === false;
+    let lastAttachAt = 0;
 
     const detachStreamAndTimers = () => {
       streamLive = false;
@@ -2460,6 +2423,7 @@ export function subscribePortalFrames(
     };
 
     const frameSubCtrl: HostPortalFrameSubController = {
+      portalId,
       suspend: () => {
         if (!alive || streamSuspended) return;
         streamSuspended = true;
@@ -2471,6 +2435,15 @@ export function subscribePortalFrames(
         attachStreamAndTimers();
       },
       isSuspended: () => streamSuspended,
+      forceResubscribe: (resubOpts) => {
+        if (!alive || isPortalMarkedClosed(hostId, portalId)) return;
+        const nextDisabled = resubOpts?.disableVideoCodecs ? true : videoCodecsDisabled;
+        if (!shouldAllowPortalResubscribe({ lastAttachAt, prevVideoDisabled: videoCodecsDisabled, nextVideoDisabled: nextDisabled, now: Date.now() })) return;
+        videoCodecsDisabled = nextDisabled;
+        if (streamSuspended) return;
+        lastStreamActivityAt = 0;
+        attachStreamAndTimers();
+      },
     };
     let hostFrameSet = activePortalFrameSubscriptions.get(hostId);
     if (!hostFrameSet) {
@@ -2572,14 +2545,11 @@ export function subscribePortalFrames(
     const attachStreamAndTimers = () => {
       if (!alive || streamSuspended || isPortalMarkedClosed(hostId, portalId)) return;
       detachStreamAndTimers();
-      // Politely reprobe P2P on remote Portal viewport open when outside cooldown so video media
-      // streams can upgrade off Relay without hammering fresh stall bans.
+      lastAttachAt = Date.now();
       nudgeDirectForPortal(hostId);
-      // Defer the one-shot fallback RPC capture briefly so a live push frame from subscribeStream
-      // wins without triggering a redundant 3s synchronous Page.captureScreenshot stall on open.
       initialFallbackTimer = setTimeout(() => {
         initialFallbackTimer = null;
-        if (!alive || streamSuspended || lastStreamActivityAt > 0 || selectPortalFrame(state, hostId, portalId) || isPortalMarkedClosed(hostId, portalId)) {
+        if (!alive || streamSuspended || streamLive || lastStreamActivityAt > 0 || selectPortalFrame(state, hostId, portalId) || isPortalMarkedClosed(hostId, portalId)) {
           return;
         }
         void capture().catch((err) => {
@@ -2605,7 +2575,7 @@ export function subscribePortalFrames(
         });
       }, 350);
 
-      const canDecodeWebCodecs = opts.allowVideoCodecs !== false && typeof VideoDecoder === "function" && typeof EncodedVideoChunk === "function";
+      const canDecodeWebCodecs = !videoCodecsDisabled && typeof VideoDecoder === "function" && typeof EncodedVideoChunk === "function";
       unsubStream = subscribeStream(
         hostId,
         "portal",
@@ -2686,7 +2656,7 @@ export function subscribePortalFrames(
       pollTimer = setInterval(() => {
         if (!alive || streamSuspended || busy || isPortalMarkedClosed(hostId, portalId)) return;
         const hasFrame = Boolean(selectPortalFrame(state, hostId, portalId));
-        if (hasFrame && streamLive && lastStreamActivityAt > 0 && Date.now() - lastStreamActivityAt < 2600) return;
+        if (!shouldRunPortalRpcFallbackPoll({ streamLive, hasFrame, lastStreamActivityAt, subscribedAt: lastAttachAt, now: Date.now() })) return;
         if (selectPortalItem(state, hostId, portalId)?.streamError) {
           const now = Date.now();
           if (now - lastErrorPollAt < 4000) return;
@@ -2760,6 +2730,7 @@ export function subscribePortalFrames(
         subs: new Map([[subToken, subEntry]]),
         lastIdleBeatAt: 0,
         consecutiveLocalMisses: 0,
+        consecutiveDeniedWhileGranted: 0,
         loopTimer: null,
         running: true,
       };
@@ -2788,4 +2759,27 @@ export function subscribePortalFrames(
     alive = false;
     stopImpl?.();
   };
+}
+
+/** Forces active frame subscriptions for `(hostId, portalId)` to clear stale diff watermarks and re-establish live capture. */
+export function resubscribePortalFrameStreams(
+  hostId: string,
+  portalId: string,
+  opts?: { disableVideoCodecs?: boolean },
+): number {
+  let count = 0;
+  const localGroup = localPortalCaptureGroups.get(`${hostId}\u0000${portalId}`);
+  if (localGroup && localGroup.running) {
+    localGroup.sinceSeq = undefined;
+    count += 1;
+  }
+  const set = activePortalFrameSubscriptions.get(hostId);
+  if (set) {
+    for (const sub of set) {
+      if (sub.portalId !== portalId) continue;
+      sub.forceResubscribe?.(opts);
+      count += 1;
+    }
+  }
+  return count;
 }

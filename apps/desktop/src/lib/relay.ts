@@ -30,20 +30,23 @@ import {
 } from "./direct";
 import { computeNativeUdpTransientStallBackoffMs, isWanUdpDirectLinkKind, resolveDirectHttpEndpoint, shouldResetNativeUdpBackoffOnRecovery, shouldSuppressNativeUdpForStall, shouldSuppressWebRtcForHairpin } from "./directNativeP2p";
 import {
-  DIRECT_STALL_BACKOFF_MAX_MS,
-  PORTAL_DIRECT_REPROBE_COOLDOWN_MS,
-  RELAY_FAILOVER_LONG_RPC_MIN_TIMEOUT_MS,
-  RELAY_FAILOVER_MIN_TIMEOUT_MS,
-  REMOTE_DIRECT_BACKOFF_STEPS_MS,
-  WEBRTC_STALL_BACKOFF_STEPS_MS,
+  MAX_SEEN_NOTICE_IDS, OPTIONAL_PROBE_RPC_METHODS, computeFastSessionBindRetryDelayMs, executeSessionStreamCatchup,
+  isCacheableUnsupportedProbeMethod, loadPersistedSeenNotices, savePersistedSeenNotices,
+  shouldPreserveLocalDirectOnRemoteAuthFailure, shouldScheduleDesktopFastBindRetry, wsUrlFor,
+} from "./sessionSyncRouting";
+export {
+  OPTIONAL_PROBE_RPC_METHODS, isCacheableUnsupportedProbeMethod, shouldPreserveLocalDirectOnRemoteAuthFailure, wsUrlFor,
+};
+import {
+  DIRECT_STALL_BACKOFF_MAX_MS, PORTAL_DIRECT_REPROBE_COOLDOWN_MS, RELAY_FAILOVER_LONG_RPC_MIN_TIMEOUT_MS,
+  RELAY_FAILOVER_MIN_TIMEOUT_MS, REMOTE_DIRECT_BACKOFF_STEPS_MS, SESSION_STREAM_CATCHUP_LIMIT,
+  SESSION_STREAM_CATCHUP_WAKE_MIN_GAP_MS, WEBRTC_STALL_BACKOFF_STEPS_MS,
+  DirectRelayPreferenceTracker, SessionStreamCursorTracker,
   computeRelayFailoverTimeoutMs as computeRelayFailoverTimeoutWithLongCheck,
-  computeWebRtcStallEvictionBackoffMs,
-  directRetryBackoffMs,
-  remoteDirectRetryBackoffMs,
-  shouldNudgeDirectForPortal,
-  webrtcStallBackoffMs,
-  type PortalDirectNudgeInput,
-  type WebRtcStallEvictionBackoffInput,
+  computeWebRtcStallEvictionBackoffMs, directRetryBackoffMs, extractSessionResyncParams,
+  isDirectRttWorseThanRelay, isWanP2pDirectLink, remoteDirectRetryBackoffMs,
+  resolveSessionControlDirectTimeoutMs, shouldNudgeDirectForPortal, shouldTriggerInstantSessionFailoverOnTimeout,
+  webrtcStallBackoffMs, type PortalDirectNudgeInput, type SessionCatchupPage, type WebRtcStallEvictionBackoffInput,
 } from "./directRouting";
 export {
   DIRECT_STALL_BACKOFF_MAX_MS, PORTAL_DIRECT_REPROBE_COOLDOWN_MS, RELAY_FAILOVER_LONG_RPC_MIN_TIMEOUT_MS,
@@ -54,7 +57,7 @@ export {
 import { createIdentityProof } from "./h5Identity";
 import { canFailoverDirectToRelayNow, computeLocalDirectWaitCapMs } from "./olderHistoryResilience";
 import {
-  LOCAL_DIRECT_BOOTSTRAP_TIMEOUT_MS, LOCAL_LOOPBACK_REDIAL_DELAY_MS, openLocalDirectWithFastRetry,
+  LOCAL_DIRECT_BOOTSTRAP_TIMEOUT_MS, LOCAL_LOOPBACK_REDIAL_DELAY_MS, isHostReachableViaRelay, openLocalDirectWithFastRetry,
   prepareLocalLoopbackDirectGoneState, shouldAcceptDirectAgentsPollResult, shouldBootstrapLocalDirectOnOpen,
   shouldFallbackToRelayOfferOnLocalDialFail, shouldPollHostAgentsOverDirect, shouldPreserveDirectAgentsOnRelaySnapshot,
   shouldVerifyDirectBeforeEmptyRelayAgents,
@@ -108,46 +111,6 @@ import { native, onNativeEvent } from "./native";
 import { isWindowEffectivelyHidden } from "./energyClock";
 import { recordClientRpcSample } from "./perfTelemetry";
 import { notifyReleaseAvailable } from "./updates";
-
-const RELAY_SEEN_NOTICES_STORAGE_KEY = "pocket.relay.seen-notices.v1";
-const MAX_SEEN_NOTICE_IDS = 100;
-
-function loadPersistedSeenNotices(): { ids: Set<string>; lastTs: number } {
-  const ids = new Set<string>();
-  let lastTs = 0;
-  if (typeof localStorage === "undefined") return { ids, lastTs };
-  try {
-    const raw = localStorage.getItem(RELAY_SEEN_NOTICES_STORAGE_KEY);
-    if (!raw) return { ids, lastTs };
-    const parsed = JSON.parse(raw) as { ids?: unknown; lastTs?: unknown } | null;
-    if (parsed && typeof parsed === "object") {
-      if (Array.isArray(parsed.ids)) {
-        for (const id of parsed.ids) {
-          if (typeof id === "string" && id) ids.add(id);
-          if (ids.size >= MAX_SEEN_NOTICE_IDS) break;
-        }
-      }
-      if (typeof parsed.lastTs === "number" && Number.isFinite(parsed.lastTs) && parsed.lastTs > 0) {
-        lastTs = parsed.lastTs;
-      }
-    }
-  } catch {
-    // Ignore storage errors cleanly.
-  }
-  return { ids, lastTs };
-}
-
-function savePersistedSeenNotices(ids: ReadonlySet<string>, lastTs: number): void {
-  if (typeof localStorage === "undefined") return;
-  try {
-    localStorage.setItem(
-      RELAY_SEEN_NOTICES_STORAGE_KEY,
-      JSON.stringify({ ids: [...ids].slice(-MAX_SEEN_NOTICE_IDS), lastTs }),
-    );
-  } catch {
-    // Ignore storage errors cleanly.
-  }
-}
 
 export type RelayNoticePayload = SoundGateNoticeLike;
 
@@ -418,44 +381,13 @@ export function normalizeServer(input: string): string {
   return /^https?:\/\//i.test(s) ? s : `https://${s}`;
 }
 
-export function wsUrlFor(server: string, path: string, token: string): string {
-  const base = server.trim().replace(/\/+$/, "");
-  const proto = /^http:\/\//i.test(base) ? "ws://" : "wss://";
-  const host = base.replace(/^https?:\/\//i, "");
-  const sep = path.includes("?") ? "&" : "?";
-  return `${proto}${host}${path}${sep}token=${encodeURIComponent(token)}`;
-}
-
-export const OPTIONAL_PROBE_RPC_METHODS: ReadonlySet<string> = new Set([
-  "host.quotas",
-  "host.metrics",
-  "restore.list",
-  "restore.settings.get",
-  "herdr.doc.get",
-]);
-
-/** Optional background probe RPCs that older hostd daemons may not implement (`code: "unsupported"`). */
-export function isCacheableUnsupportedProbeMethod(method: string): boolean {
-  return OPTIONAL_PROBE_RPC_METHODS.has(method);
-}
-
 /** Returns true when a `fetch()` error is a transport/ATS failure eligible for native Rust HTTP fallback (never explicit 4xx HTTP errors). */
 export function shouldUseNativeRelayHttpFallback(err: unknown): boolean {
-  if (!err) return false;
-  if (err instanceof RelayError) return false;
+  if (!err || err instanceof RelayError) return false;
   const rec = err as { name?: unknown; status?: unknown; httpStatus?: unknown };
   if (rec.name === "AbortError") return false;
   const httpStatus = typeof rec.httpStatus === "number" ? rec.httpStatus : typeof rec.status === "number" ? rec.status : 0;
-  if (httpStatus >= 400 && httpStatus < 500) return false;
-  return true;
-}
-
-/**
- * Local loopback direct links (`127.0.0.1` via `hostd-direct.json`) must survive remote relay
- * auth revocation or outage so local terminals, spaces, and agents are never disrupted.
- */
-export function shouldPreserveLocalDirectOnRemoteAuthFailure(linkKind?: string | null): boolean {
-  return linkKind === "local";
+  return !(httpStatus >= 400 && httpStatus < 500);
 }
 
 export async function restRequest<T>(
@@ -474,52 +406,35 @@ export async function restRequest<T>(
   const fetchFn = init.fetchImpl ?? fetch;
   const nativeFn = init.nativeRequestImpl ?? relayHttpRequestNative;
   const abort = new AbortController();
+  const callerSignal = init.signal;
+  const onCallerAbort = () => abort.abort();
+  if (callerSignal?.aborted) abort.abort();
+  else callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
   const timer = setTimeout(() => abort.abort(), timeoutMs);
+  (timer as { unref?: () => void }).unref?.();
   let status = 0;
   let body: ({ error?: RpcError } & T) | null = null;
   let resOk = false;
   let gotHttpResponse = false;
   try {
-    const res = await fetchFn(`${server}${path}`, {
-      credentials: "same-origin",
-      ...init,
-      signal: abort.signal,
-      headers: { ...headers, ...(init.headers as Record<string, string> | undefined) },
-    });
-    gotHttpResponse = true;
-    status = res.status;
-    resOk = res.ok;
+    const res = await fetchFn(`${server}${path}`, { credentials: "same-origin", ...init, signal: abort.signal, headers: { ...headers, ...(init.headers as Record<string, string> | undefined) } });
+    gotHttpResponse = true; status = res.status; resOk = res.ok;
     body = (await res.json().catch(() => ({}))) as { error?: RpcError } & T;
   } catch (err) {
+    if (callerSignal?.aborted) throw err;
     if (!gotHttpResponse && shouldUseNativeRelayHttpFallback(err)) {
       let nativeRes: NativeRelayHttpResponse | null = null;
       try {
-        nativeRes = await nativeFn({
-          server,
-          path,
-          method: init.method ?? "GET",
-          token: init.token,
-          body: typeof init.body === "string" ? init.body : undefined,
-          timeoutMs,
-        });
+        nativeRes = await nativeFn({ server, path, method: init.method ?? "GET", token: init.token, body: typeof init.body === "string" ? init.body : undefined, timeoutMs });
       } catch (nativeErr) {
-        logger.warn(
-          "relay",
-          `${init.method ?? "GET"} ${path} failed (webview: ${String(err)}; native: ${String(nativeErr)})`,
-        );
+        logger.warn("relay", `${init.method ?? "GET"} ${path} failed (webview: ${String(err)}; native: ${String(nativeErr)})`);
         throw new RelayError("offline", `连不上 ${server.replace(/^https?:\/\//i, "")}：检查地址是否写对、服务器是否在运行；公司网络可能需要代理`);
       }
+      if (callerSignal?.aborted) throw err;
       if (nativeRes) {
-        status = nativeRes.status;
-        resOk = status >= 200 && status < 300;
-        try {
-          body = (nativeRes.bodyText ? JSON.parse(nativeRes.bodyText) : {}) as { error?: RpcError } & T;
-        } catch {
-          body = {} as { error?: RpcError } & T;
-        }
-        if (resOk) {
-          logger.info("relay", `${init.method ?? "GET"} ${path} recovered via native HTTP fallback (HTTP ${status})`);
-        }
+        status = nativeRes.status; resOk = status >= 200 && status < 300;
+        try { body = (nativeRes.bodyText ? JSON.parse(nativeRes.bodyText) : {}) as { error?: RpcError } & T; } catch { body = {} as { error?: RpcError } & T; }
+        if (resOk) logger.info("relay", `${init.method ?? "GET"} ${path} recovered via native HTTP fallback (HTTP ${status})`);
       } else {
         logger.warn("relay", `${init.method ?? "GET"} ${path} failed: ${String(err)}`);
         throw new RelayError("offline", `连不上 ${server.replace(/^https?:\/\//i, "")}：检查地址是否写对、服务器是否在运行；公司网络可能需要代理`);
@@ -530,19 +445,13 @@ export async function restRequest<T>(
     }
   } finally {
     clearTimeout(timer);
+    callerSignal?.removeEventListener("abort", onCallerAbort);
   }
   const safeBody = (body ?? {}) as { error?: RpcError } & T;
   if (!resOk) {
     const err = safeBody.error;
     logger.warn("relay", `${init.method ?? "GET"} ${path} -> HTTP ${status} ${err?.code ?? ""} ${err?.message ?? ""}`);
-    const fallbackCode: RpcError["code"] =
-      status === 401
-        ? "unauthorized"
-        : status === 404
-          ? "not_found"
-          : status === 400
-            ? "bad_request"
-            : "internal";
+    const fallbackCode: RpcError["code"] = status === 401 ? "unauthorized" : status === 404 ? "not_found" : status === 400 ? "bad_request" : "internal";
     throw new RelayError(err?.code ?? fallbackCode, err?.message ?? `HTTP ${status}`, undefined, undefined, status || undefined);
   }
   return safeBody;
@@ -684,6 +593,8 @@ interface Sub {
   lastTermSeq?: number;
   /** Relay `wsGen` on which a `stream_subscribe` is already in flight awaiting `stream_open` (prevents welcome+snapshot duplicate unsub+sub). */
   openRequestedWsGen?: number;
+  bindRetryAttempt?: number;
+  bindRetryTimer?: ReturnType<typeof setTimeout>;
 }
 
 interface DirectTryState {
@@ -764,6 +675,10 @@ class SocketClient {
   private localBootstrapInflight = new Map<string, Promise<void>>();
   private directTry = new Map<string, DirectTryState>();
   private directInflight = new Map<string, Promise<DirectLink | null>>();
+  private relayPref = new DirectRelayPreferenceTracker();
+  private streamCursors = new SessionStreamCursorTracker();
+  private resyncInflight = new Map<string, Promise<SessionCatchupPage>>();
+  private lastHiddenAt = 0;
   private localRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private spaceInflight = new Map<string, Promise<void>>();
   private spaceTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -801,7 +716,16 @@ class SocketClient {
   private readonly offLocalHostId: () => void;
   private readonly offClientConfig: () => void;
   private readonly onVisible = () => {
-    if (document.visibilityState === "visible") this.wake("window visible");
+    if (document.visibilityState === "visible") {
+      const hiddenMs = this.lastHiddenAt > 0 ? Date.now() - this.lastHiddenAt : 0;
+      this.lastHiddenAt = 0;
+      this.wake("window visible");
+      if (hiddenMs >= SESSION_STREAM_CATCHUP_WAKE_MIN_GAP_MS) this.resyncActiveSessionStreams("visibility");
+    } else {
+      this.lastHiddenAt = Date.now();
+      this.relayPref.pruneExpired();
+      void import("./sessionEventsCache").then((m) => m.trimSessionEventsCacheForBackground()).catch(() => {});
+    }
   };
   private readonly onFocus = () => this.wake("window focus");
   private readonly onOnline = () => this.wake("network online");
@@ -1357,14 +1281,12 @@ class SocketClient {
           void hydrateServerUiStateFallback();
         }
         void import("./taskBoardStore").then(m => m.syncTaskBoard()).catch(() => {});
-        void loadAssistant();
+        void loadAssistant({ force: true });
         // Config + settings too (thread load above is single-flight coalesced), on every welcome
         // instead of when the Assistant view mounts, so the post-update guide and reminders
         // resolve on whatever tab the app opens.
         void import("./assistant").then((m) => m.hydrateAssistantOnWelcome?.()).catch(() => {});
-        for (const s of this.subs.values()) {
-          if (!s.via) this.openStream(s);
-        }
+        for (const s of this.subs.values()) if (!s.via) { if (s.bindRetryTimer) { clearTimeout(s.bindRetryTimer); s.bindRetryTimer = undefined; } this.openStream(s); }
         this.tryDirectAll(false);
         if (this.initPingTimer) clearTimeout(this.initPingTimer);
         this.initPingTimer = setTimeout(() => {
@@ -1411,15 +1333,22 @@ class SocketClient {
           }
           devices[d.id] = d;
         }
+        // Preserve verified surviving direct hosts omitted by Relay's snapshot (e.g. local loopback bootstrapped before Relay registration).
+        for (const [id, prevDev] of Object.entries(prev.devices)) {
+          if (prevDev.kind !== "host" || Object.hasOwn(devices, id)) continue;
+          const surviving = this.isVerifiedDirectSurviving(id);
+          if (!surviving) continue;
+          this.relayOnlineByHost.set(id, false);
+          devices[id] = { ...prevDev, online: true };
+          survivingDirectHosts.push({ id, link: surviving });
+        }
         const survivingIds = new Set(survivingDirectHosts.map((s) => s.id));
         const grouped: Record<string, Agent[]> = {};
         for (const a of f.agents) (grouped[a.deviceId] ??= []).push(a);
         const agents: Record<string, Agent[]> = {};
         this.spaceTopoSig.clear();
         const snapshotHostIds = new Set<string>(Object.keys(grouped));
-        for (const d of f.devices) {
-          if (d.kind === "host") snapshotHostIds.add(d.id);
-        }
+        for (const d of Object.values(devices)) { if (d.kind === "host") snapshotHostIds.add(d.id); }
         for (const hostId of snapshotHostIds) {
           const incoming = grouped[hostId];
           const surviving = this.isVerifiedDirectSurviving(hostId);
@@ -1548,21 +1477,29 @@ class SocketClient {
         if (!s) break;
         s.openRequestedWsGen = undefined;
         if (f.error) {
-          if (
-            f.error.code === "not_found" ||
-            f.error.code === "bad_request" ||
-            f.error.code === "forbidden" ||
-            f.error.code === "unsupported"
-          ) {
-            this.subs.delete(f.id);
-          } else {
-            s.needsFullResync = true;
-            s.lastTermSeq = undefined;
+          if (f.error.code === "not_found" && s.stream === "session") {
+            const req = extractSessionResyncParams(s.params);
+            const ag = req ? (liveStore.get().agents[s.to] ?? []).find((x) => x.key === req.agent) : undefined;
+            const attempt = s.bindRetryAttempt ?? 0;
+            if (shouldScheduleDesktopFastBindRetry(ag, attempt)) {
+              s.bindRetryAttempt = attempt + 1;
+              if (s.bindRetryTimer) clearTimeout(s.bindRetryTimer);
+              const expectedId = s.id;
+              s.bindRetryTimer = setTimeout(() => { s.bindRetryTimer = undefined; if (!this.closed && s.id === expectedId && this.subs.get(expectedId) === s) this.openStream(s); }, computeFastSessionBindRetryDelayMs(attempt));
+              s.onState?.({ kind: "error", code: f.error.code, error: f.error.message }); break;
+            }
           }
+          if (f.error.code === "not_found" || f.error.code === "bad_request" || f.error.code === "forbidden" || f.error.code === "unsupported") { if (s.bindRetryTimer) { clearTimeout(s.bindRetryTimer); s.bindRetryTimer = undefined; } this.subs.delete(f.id); }
+          else { s.needsFullResync = true; s.lastTermSeq = undefined; }
           s.onState?.({ kind: "error", code: f.error.code, error: f.error.message });
         } else {
-          s.needsFullResync = false;
+          if (s.bindRetryTimer) { clearTimeout(s.bindRetryTimer); s.bindRetryTimer = undefined; }
+          s.bindRetryAttempt = 0; s.needsFullResync = false;
           s.lastTermSeq = undefined;
+          if (s.stream === "session" && f.result && typeof f.result === "object") {
+            const sk = (f.result as { sessionKey?: unknown }).sessionKey;
+            if (typeof sk === "string" && sk.trim()) this.streamCursors.setSession(s.id, sk);
+          }
           s.onState?.({ kind: "live", result: f.result });
         }
         break;
@@ -1570,6 +1507,10 @@ class SocketClient {
       case "stream_event": {
         const sub = this.subs.get(f.id);
         if (sub) {
+          if (sub.stream === "session") {
+            if (this.streamCursors.isLateCrossSessionEvent(sub.id, f.event)) break;
+            this.streamCursors.observe(sub.id, f.event);
+          }
           const ev = f.event as { kind?: string; seq?: number } | null | undefined;
           if (sub.stream === "terminal" && ev?.kind === "terminal_data" && typeof ev.seq === "number") {
             if (sub.lastTermSeq !== undefined && ev.seq > sub.lastTermSeq + 1) {
@@ -1671,7 +1612,29 @@ class SocketClient {
       const transport = s.via ? (s.via.linkKind === "local" ? "local" : "p2p") : "relay";
       return { ...(s.params as Record<string, unknown>), transport };
     }
+    if (s.stream === "session") return this.streamCursors.buildSubscribeParams(s.id, s.params, Boolean(s.needsFullResync));
     return s.params;
+  }
+
+  private resyncActiveSessionStreams(reason: string): void {
+    if (this.closed) return;
+    for (const s of [...this.subs.values()]) {
+      if (s.stream === "session") this.resyncSessionStream(s, reason);
+    }
+  }
+
+  private resyncSessionStream(s: Sub, reason: string): void {
+    if (this.closed || s.stream !== "session") return;
+    const req = extractSessionResyncParams(s.params);
+    if (!req) return;
+    const key = `${s.to}\0${req.agent}\0${req.sub ?? ""}\0${this.streamCursors.get(s.id)?.sessionKey ?? ""}\0${this.streamCursors.getEpoch(s.id)}`;
+    let pagePromise = this.resyncInflight.get(key);
+    if (!pagePromise) {
+      const p = (this.call(s.to, "session.events", { ...req, limit: SESSION_STREAM_CATCHUP_LIMIT }, 12_000) as Promise<SessionCatchupPage>).finally(() => { if (this.resyncInflight.get(key) === p) this.resyncInflight.delete(key); });
+      this.resyncInflight.set(key, p); pagePromise = p;
+    }
+    const subRef = s;
+    void executeSessionStreamCatchup({ subId: () => subRef.id, isStillActive: () => !this.closed && this.subs.get(subRef.id) === subRef, fetchPage: () => pagePromise!, cursors: this.streamCursors, onEvent: (ev) => safely(() => subRef.onEvent(ev)), onError: (err) => logger.debug("stream", `session catch-up (${reason}) failed for ${req.agent}: ${(err as Error)?.message ?? String(err)}`) });
   }
 
   private openStream(s: Sub): void {
@@ -1693,10 +1656,12 @@ class SocketClient {
     const link = this.direct.get(s.to);
     const activeDirect = this.canHostStreamsOnDirect(link, s.stream) ? link : undefined;
     const relayReady = this.ws?.readyState === WebSocket.OPEN;
-    if (s.via) s.via.unsubscribe(s.id);
-    else if (relayReady) this.send({ type: "stream_unsubscribe", id: s.id, to: s.to });
-    this.subs.delete(s.id);
+    if (s.bindRetryTimer) { clearTimeout(s.bindRetryTimer); s.bindRetryTimer = undefined; }
+    if (s.via) s.via.unsubscribe(s.id); else if (relayReady) this.send({ type: "stream_unsubscribe", id: s.id, to: s.to });
+    const oldId = s.id;
+    this.subs.delete(oldId);
     s.id = `s${++this.seq}`;
+    this.streamCursors.rename(oldId, s.id);
     s.via = activeDirect;
     s.needsFullResync = true;
     s.lastTermSeq = undefined;
@@ -1704,6 +1669,7 @@ class SocketClient {
     this.subs.set(s.id, s);
     if (s.via || relayReady) {
       this.openStream(s);
+      if (s.stream === "session") this.resyncSessionStream(s, "resubscribe");
     }
   }
 
@@ -1716,25 +1682,33 @@ class SocketClient {
       if (!forceAll && !s.needsFullResync) continue;
       const activeDirect = this.canHostStreamsOnDirect(link, s.stream) ? link : undefined;
       if (!activeDirect && !relayReady) continue;
-      // Avoid duplicate unsub+sub when `welcome` just opened this relay stream on the current socket.
       if (!forceAll && !s.via && !activeDirect && s.openRequestedWsGen === this.wsGen) continue;
+      if (s.bindRetryTimer) { clearTimeout(s.bindRetryTimer); s.bindRetryTimer = undefined; }
       if (s.via) s.via.unsubscribe(s.id);
       else if (relayReady) this.send({ type: "stream_unsubscribe", id: s.id, to: hostId });
-      this.subs.delete(s.id);
+      const oldId = s.id;
+      this.subs.delete(oldId);
       s.id = `s${++this.seq}`;
+      this.streamCursors.rename(oldId, s.id);
       s.via = activeDirect;
       s.needsFullResync = true;
       s.lastTermSeq = undefined;
       s.openRequestedWsGen = undefined;
       this.subs.set(s.id, s);
       this.openStream(s);
+      if (s.stream === "session") this.resyncSessionStream(s, "host-reconnect");
     }
   }
 
   private canHostStreamsOnDirect(link: DirectLink | undefined, stream?: StreamKind): link is DirectLink {
     if (!link?.open) return false;
+    const hostRelayReady = this.ws?.readyState === WebSocket.OPEN && this.relayOnlineByHost?.get(link.to) !== false;
+    const relayRtt = liveStore.get().rttMs;
+    if (stream !== "portal" && hostRelayReady && isWanP2pDirectLink(link.linkKind, link.transportKind)) {
+      if (this.relayPref.shouldPreferRelay(link.to, link.linkId) || isDirectRttWorseThanRelay(link.getRttMs(), relayRtt)) return false;
+    }
     if (link.transportKind !== "webrtc") return true;
-    return link.canHostStream(stream, liveStore.get().rttMs);
+    return link.canHostStream(stream, relayRtt);
   }
 
   private rehome(to: string, allowDirect = true): void {
@@ -1743,14 +1717,19 @@ class SocketClient {
       if (s.to !== to) continue;
       const active = allowDirect && this.canHostStreamsOnDirect(link, s.stream) ? link : undefined;
       if (s.via === active) continue;
+      if (s.bindRetryTimer) { clearTimeout(s.bindRetryTimer); s.bindRetryTimer = undefined; }
       if (s.via) s.via.unsubscribe(s.id);
       else if (this.ws?.readyState === WebSocket.OPEN) this.send({ type: "stream_unsubscribe", id: s.id, to });
-      this.subs.delete(s.id);
+      const oldId = s.id;
+      this.subs.delete(oldId);
       s.id = `s${++this.seq}`;
+      this.streamCursors.rename(oldId, s.id);
       s.via = active;
+      if (s.stream === "session") s.needsFullResync = true;
       s.openRequestedWsGen = undefined;
       this.subs.set(s.id, s);
       this.openStream(s);
+      if (s.stream === "session") this.resyncSessionStream(s, "rehome");
     }
   }
 
@@ -2131,6 +2110,13 @@ class SocketClient {
 
   private directRttUpdated(link: DirectLink, rttMs: number): void {
     if (this.direct.get(link.to) !== link) return;
+    if (this.ws?.readyState === WebSocket.OPEN && isWanP2pDirectLink(link.linkKind, link.transportKind) && isDirectRttWorseThanRelay(rttMs, liveStore.get().rttMs)) {
+      if (!this.relayPref.shouldPreferRelay(link.to, link.linkId)) {
+        logger.warn("link", `${link.linkKind} RTT (${rttMs}ms) > 3x relay RTT (${liveStore.get().rttMs}ms) for ${link.to}; routing session/control traffic over relay`);
+      }
+      this.relayPref.markPreferRelay(link.to, link.linkId, "rtt>3x-relay");
+      this.rehome(link.to, false);
+    }
     liveStore.set((prev) => {
       const cur = prev.directMeta[link.to];
       if (cur && cur.rttMs === rttMs && cur.addr === link.displayAddr && cur.linkKind === link.linkKind) {
@@ -2292,27 +2278,14 @@ class SocketClient {
   private directGone(link: DirectLink): void {
     if (this.direct.get(link.to) !== link) return;
     this.direct.delete(link.to);
-    const relayMarkedOffline = this.relayOnlineByHost.get(link.to) === false;
+    const noRelayRoute = this.localOnly || !this.isRelayUp() || this.relayOnlineByHost?.get(link.to) === false;
     liveStore.set((prev) => {
-      const direct = { ...prev.direct };
-      delete direct[link.to];
+      const direct = { ...prev.direct }; delete direct[link.to];
       const directMeta = { ...prev.directMeta };
-      if (directMeta[link.to]) {
-        directMeta[link.to] = {
-          ...directMeta[link.to]!,
-          rttMs: null,
-          lastAttemptAt: Date.now(),
-        };
-      }
+      if (directMeta[link.to]) directMeta[link.to] = { ...directMeta[link.to]!, rttMs: null, lastAttemptAt: Date.now() };
       const curDev = prev.devices[link.to];
-      if (relayMarkedOffline && curDev?.online) {
-        return {
-          ...prev,
-          direct,
-          directMeta,
-          devices: { ...prev.devices, [link.to]: { ...curDev, online: false } },
-          rev: prev.rev + 1,
-        };
+      if (noRelayRoute && curDev?.online) {
+        return { ...prev, direct, directMeta, devices: { ...prev.devices, [link.to]: { ...curDev, online: false } }, rev: prev.rev + 1 };
       }
       return { ...prev, direct, directMeta };
     });
@@ -2487,60 +2460,38 @@ class SocketClient {
       if (waitTimer) clearTimeout(waitTimer);
     }
     const link = this.direct.get(to);
-    const relayReady = this.ws?.readyState === WebSocket.OPEN;
+    const hostRelayReachable = isHostReachableViaRelay(this.ws?.readyState === WebSocket.OPEN, this.relayOnlineByHost?.get(to));
     const relayRtt = liveStore.get().rttMs;
     const isFileTransferMethod = WEBRTC_FILE_TRANSFER_METHODS.has(method);
-    const avoidWebRtcBulkOnRpc =
-      relayReady &&
-      link?.transportKind === "webrtc" &&
-      (method === "terminal.put" || method === "terminal.putChunk");
-    const bypassCongestedDirect = Boolean(
-      relayReady &&
-        link?.open &&
-        (isFileTransferMethod ? link.isDegradedForFileTransfer(relayRtt) : link.isCongested()),
-    );
-    const webRtcDegraded = Boolean(
-      relayReady &&
-        link?.open &&
-        link.transportKind === "webrtc" &&
-        (isFileTransferMethod
-          ? link.isDegradedForFileTransfer(relayRtt)
-          : link.isDegradedForInteractive(relayRtt)),
-    );
-
+    const avoidWebRtcBulkOnRpc = hostRelayReachable && link?.transportKind === "webrtc" && (method === "terminal.put" || method === "terminal.putChunk");
+    const bypassCongestedDirect = Boolean(hostRelayReachable && link?.open && (isFileTransferMethod ? link.isDegradedForFileTransfer(relayRtt) : link.isCongested()));
+    const webRtcDegraded = Boolean(hostRelayReachable && link?.open && link.transportKind === "webrtc" && (isFileTransferMethod ? link.isDegradedForFileTransfer(relayRtt) : link.isDegradedForInteractive(relayRtt)));
+    const wanP2pPreferRelay = Boolean(!isFileTransferMethod && hostRelayReachable && link?.open && isWanP2pDirectLink(link.linkKind, link.transportKind) && (this.relayPref.shouldPreferRelay(to, link.linkId) || isDirectRttWorseThanRelay(link.getRttMs(), relayRtt)));
     const route = chooseRpcRoute({
-      linkOpen: Boolean(link?.open),
-      relayReady,
-      signalingMethod,
-      preferRelay: avoidWebRtcBulkOnRpc || bypassCongestedDirect || webRtcDegraded,
+      linkOpen: Boolean(link?.open), relayReady: hostRelayReachable, signalingMethod,
+      preferRelay: avoidWebRtcBulkOnRpc || bypassCongestedDirect || webRtcDegraded || wanP2pPreferRelay,
     });
     if (route === "relay" || !link) {
       try {
         const out = await this.relayCall(to, method, params, timeoutMs);
         const dur = elapsed();
-        recordClientRpcSample(method, dur, false, true, {
-          local: isLocalTarget,
-          linkKind: "relay",
-          timerThrottled: dur > timeoutMs + DIRECT_RPC_TIMER_GAP_MS,
-        });
+        recordClientRpcSample(method, dur, false, true, { local: isLocalTarget, linkKind: "relay", timerThrottled: dur > timeoutMs + DIRECT_RPC_TIMER_GAP_MS });
         return out;
       } catch (err) {
         const dur = elapsed();
-        const timerThrottled =
-          (err instanceof RelayError && Boolean(err.timerThrottled)) || dur > timeoutMs + DIRECT_RPC_TIMER_GAP_MS;
-        recordClientRpcSample(method, dur, false, false, {
-          local: isLocalTarget,
-          linkKind: "relay",
-          timerThrottled,
-        });
+        const timerThrottled = (err instanceof RelayError && Boolean(err.timerThrottled)) || dur > timeoutMs + DIRECT_RPC_TIMER_GAP_MS;
+        recordClientRpcSample(method, dur, false, false, { local: isLocalTarget, linkKind: "relay", timerThrottled });
         recordUnsupportedIfNeeded(err);
         throw err;
       }
     }
-    const baseDirectTimeoutMs = resolveDirectCallTimeoutMs(link.transportKind, method, params, timeoutMs, relayReady, link.linkKind);
-    const directTimeoutMs = isWanUdpDirectLinkKind(link.linkKind, link.transportKind)
-      ? resolveReadRpcWebRtcTimeoutMs(method, baseDirectTimeoutMs, relayReady, false)
+    const baseDirectTimeoutMs = resolveDirectCallTimeoutMs(link.transportKind, method, params, timeoutMs, hostRelayReachable, link.linkKind);
+    const wanTimeoutMs = isWanUdpDirectLinkKind(link.linkKind, link.transportKind)
+      ? resolveReadRpcWebRtcTimeoutMs(method, baseDirectTimeoutMs, hostRelayReachable, false)
       : baseDirectTimeoutMs;
+    const directTimeoutMs = resolveSessionControlDirectTimeoutMs({
+      linkKind: link.linkKind, transportKind: link.transportKind, method, baseTimeoutMs: wanTimeoutMs, relayReady: hostRelayReachable,
+    });
     try {
       const out = await link.call(method, params, directTimeoutMs);
       const dur = elapsed();
@@ -2563,9 +2514,14 @@ class SocketClient {
       if (!(err instanceof DirectError)) {
         throw err;
       }
+      const hostRelayNow = isHostReachableViaRelay(this.ws?.readyState === WebSocket.OPEN, this.relayOnlineByHost?.get(to));
+      if (err.code === "timeout" && shouldTriggerInstantSessionFailoverOnTimeout({ linkKind: link.linkKind, transportKind: link.transportKind, method, relayReady: hostRelayNow, timerThrottled })) {
+        this.relayPref.markPreferRelay(to, link.linkId, `${method}:timeout`);
+        this.rehome(to, false);
+      }
       if (
         canFailoverDirectToRelayNow({
-          relayReady: this.ws?.readyState === WebSocket.OPEN,
+          relayReady: hostRelayNow,
           localOnly: this.localOnly,
           shouldFailover: shouldFailoverDirectErrorToRelay({
             linkKind: link.linkKind, linkOpen: link.open, method,
@@ -2708,7 +2664,9 @@ class SocketClient {
       const activeId = sub.id;
       const cur = this.subs.get(activeId);
       if (cur !== sub) return;
+      if (sub.bindRetryTimer) { clearTimeout(sub.bindRetryTimer); sub.bindRetryTimer = undefined; }
       this.subs.delete(activeId);
+      this.streamCursors.delete(activeId);
       if (sub.via) sub.via.unsubscribe(activeId);
       else if (this.ws?.readyState === WebSocket.OPEN) {
         this.send({ type: "stream_unsubscribe", id: activeId, to });
@@ -2750,6 +2708,9 @@ class SocketClient {
     this.relayOnlineByHost.clear(); this.relayStunUrls = [];
     this.unsupportedMethodsByHost.clear();
     this.localBootstrapInflight.clear();
+    this.relayPref.clear(); this.streamCursors.clear(); this.resyncInflight.clear();
+    for (const s of this.subs.values()) if (s.bindRetryTimer) clearTimeout(s.bindRetryTimer);
+    this.subs.clear(); this.directTry.clear(); this.spaceInflight.clear(); this.directAgentsBusy.clear();
     for (const d of [...this.direct.values()]) d.close();
     this.direct.clear();
     for (const t of this.spaceTimers.values()) clearTimeout(t);
@@ -3082,35 +3043,23 @@ export async function setTutorialStatus(next: TutorialStatus, opts?: { reset?: b
 export async function applyAuthenticatedPairResponse(serverInput: string, res: PairResponse): Promise<void> {
   const server = normalizeServer(serverInput);
   if (!server) throw new RelayError("bad_request", "请填写服务器地址");
-  await saveSession({
-    server,
-    token: res.token,
-    deviceId: res.device.id,
-    deviceName: res.device.name,
-    lastServer: isMockServer(server) ? settingsStore.get().lastServer ?? undefined : server,
-  });
+  (pairWithLocalHost as { _gen?: number })._gen = ((pairWithLocalHost as { _gen?: number })._gen ?? 0) + 1;
+  const curSettings = settingsStore.get();
+  const mockTarget = isMockServer(server);
+  const leavingMock = !mockTarget && isMockServer(curSettings.server);
+  const safeLast = mockTarget ? (isMockServer(curSettings.lastServer) ? null : curSettings.lastServer) : server;
+  await saveSession({ server, token: res.token, deviceId: res.device.id, deviceName: res.device.name, lastServer: safeLast ?? undefined });
   const mergedTutorial = res.tutorialStatus !== undefined
-    ? mergeTutorialStatus(settingsStore.get().tutorialStatus, res.tutorialStatus)
-    : settingsStore.get().tutorialStatus;
+    ? (leavingMock ? normalizeTutorialStatus(res.tutorialStatus) : mergeTutorialStatus(curSettings.tutorialStatus, res.tutorialStatus))
+    : (leavingMock ? 0 : curSettings.tutorialStatus);
   updateSettings({
-    server,
-    deviceId: res.device.id,
-    deviceName: res.device.name,
-    ...(mergedTutorial !== settingsStore.get().tutorialStatus ? { tutorialStatus: mergedTutorial } : {}),
-    ...(isMockServer(server) ? {} : { lastServer: server }),
+    server, deviceId: res.device.id, deviceName: res.device.name,
+    ...(mergedTutorial !== curSettings.tutorialStatus ? { tutorialStatus: mergedTutorial } : {}),
+    ...(mockTarget ? (isMockServer(curSettings.lastServer) ? { lastServer: null } : {}) : { lastServer: server }),
   });
-  if (res.tutorialStatus !== undefined || isMockServer(server)) {
-    liveStore.set({ tutorialServerSynced: true });
-  }
-  if (res.lifecycle) {
-    applyServerLifecycleState(res.lifecycle);
-  } else if (isMockServer(server)) {
-    liveStore.set({
-      lifecycle: mockApi.getLifecycle(),
-      lifecycleServerSynced: true,
-      lifecycleLegacyFallback: false,
-    });
-  }
+  if (res.tutorialStatus !== undefined || mockTarget) liveStore.set({ tutorialServerSynced: true });
+  if (res.lifecycle) applyServerLifecycleState(res.lifecycle);
+  else if (mockTarget) liveStore.set({ lifecycle: mockApi.getLifecycle(), lifecycleServerSynced: true, lifecycleLegacyFallback: false });
   startRelayLink(server, res.token);
 }
 
@@ -3123,14 +3072,8 @@ export async function requestWebJoinTicket(serverInput: string, customName?: str
   const prevToken = prevServer === server ? currentToken ?? undefined : undefined;
   const identity = await createIdentityProof();
   return restRequest<JoinTicket>(server, "/v1/join", {
-    method: "POST",
-    token: prevToken,
-    body: JSON.stringify({
-      name,
-      kind: "viewer",
-      platform: detectPlatform(),
-      ...(identity ? { identity } : {}),
-    }),
+    method: "POST", token: prevToken,
+    body: JSON.stringify({ name, kind: "viewer", platform: detectPlatform(), ...(identity ? { identity } : {}) }),
   });
 }
 
@@ -3161,46 +3104,65 @@ export async function completePairing(serverInput: string, code: string, customN
   return res;
 }
 
+export function cancelPendingLocalHostPairing(): void {
+  (pairWithLocalHost as { _gen?: number })._gen = ((pairWithLocalHost as { _gen?: number })._gen ?? 0) + 1;
+}
+
 /**
  * Pairs this app through the computer's own herdr-pocket login: the daemon's device token
  * asks its relay for a one-time viewer code, which then pairs this app like a typed code.
  */
-export async function pairWithLocalHost(customName?: string): Promise<PairResponse> {
+export async function pairWithLocalHost(customName?: string, isCancelled?: () => boolean): Promise<PairResponse> {
+  const startGen = (pairWithLocalHost as { _gen?: number })._gen ?? 0;
+  const aborted = () => Boolean(isCancelled?.()) || ((pairWithLocalHost as { _gen?: number })._gen ?? 0) !== startGen;
   // The native side makes the code with the daemon's token; the token never comes here.
   const local = await getLocalPairCode().catch((err: LocalPairError) => {
     throw new RelayError(err.code === "unauthorized" || err.code === "offline" ? err.code : "internal", err.message);
   });
+  if (aborted()) throw new RelayError("timeout", "本机自动连接已取消");
   const server = normalizeServer(local.server);
   logger.info("pair", `using this computer's herdr-pocket login for ${server}`);
-  return await completePairing(server, local.code, customName, "local-login");
+  const name = customName?.trim() || defaultDeviceName();
+  const prevServer = settingsStore.get().server;
+  const prevToken = prevServer === server ? currentToken ?? undefined : undefined;
+  const res = await pairDevice(server, local.code, name, detectPlatform(), prevToken, "local-login");
+  if (aborted()) throw new RelayError("timeout", "本机自动连接已取消");
+  await applyAuthenticatedPairResponse(server, res);
+  return res;
 }
 
 /** pairWithLocalHost with a deadline, for the unattended first-launch attempt. */
 export async function pairWithLocalHostWithin(ms: number, customName?: string): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
   const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new RelayError("timeout", `${Math.round(ms / 1000)} 秒内没连上本机登录的服务器：检查网络后重试，或在下面手动连接`)), ms);
+    timer = setTimeout(() => {
+      timedOut = true;
+      (pairWithLocalHost as { _gen?: number })._gen = ((pairWithLocalHost as { _gen?: number })._gen ?? 0) + 1;
+      reject(new RelayError("timeout", `${Math.round(ms / 1000)} 秒内没连上本机登录的服务器：检查网络后重试，或在下面手动连接`));
+    }, ms);
   });
-  try {
-    await Promise.race([pairWithLocalHost(customName), deadline]);
-  } finally {
-    clearTimeout(timer);
-  }
+  const attempt = pairWithLocalHost(customName, () => timedOut);
+  attempt.catch(() => {});
+  try { await Promise.race([attempt, deadline]); } finally { clearTimeout(timer); }
 }
 
 export async function signOut(): Promise<void> {
   logger.info("pair", "signing out");
-  const server = settingsStore.get().server;
-  const deviceId = settingsStore.get().deviceId;
-  const token = currentToken;
+  (pairWithLocalHost as { _gen?: number })._gen = ((pairWithLocalHost as { _gen?: number })._gen ?? 0) + 1;
+  const cur = settingsStore.get();
+  const server = cur.server, deviceId = cur.deviceId, token = currentToken;
+  const wasMock = isMockServer(server), clearDemoLast = isMockServer(cur.lastServer);
   stopRelayLink();
   clearSoundEventGateScope(normalizeSoundGateScope(server, deviceId));
   resetUiStateSyncSession();
-  if (server && !isMockServer(server) && token && deviceId) {
-    void revokeDevice(server, token, deviceId).catch(() => {});
-  }
+  if (server && !wasMock && token && deviceId) void revokeDevice(server, token, deviceId).catch(() => {});
   await clearSession();
-  updateSettings({ server: null, deviceId: null, hostFilter: null });
+  updateSettings({
+    server: null, deviceId: null, hostFilter: null,
+    ...(wasMock ? { tutorialStatus: 0 } : {}),
+    ...(clearDemoLast ? { lastServer: null } : {}),
+  });
 }
 
 setUiStateSyncTransport({

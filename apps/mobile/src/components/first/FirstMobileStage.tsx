@@ -24,7 +24,7 @@ const tone=(dark:boolean)=>dark
   : {ink:"#a9325d",sheet:"#ffffff",paper:"#fcfaf8",wash:"#fbf1f3"};
 
 type Actions = { act: FirstConversation["dispatch"]; scene: FirstScene };
-type Props = { session: FirstConversation; paired: boolean; onExit(): void; connection: ReactNode };
+type Props = { session: FirstConversation; paired: boolean; onExit(): void; connection: ReactNode; officialAuth?: ReactNode };
 type Tap = { label: string; icon: PocketIcon; disabled?: boolean; raised?: boolean; onPress(): void };
 
 function Tool({ label, icon, disabled, raised, onPress, show }: Tap & {show?:boolean}) {
@@ -152,7 +152,7 @@ function Greeting({scene,compact,initial}:{scene:FirstScene;compact:boolean;init
   );
 }
 
-export function FirstMobileStage({session,paired,onExit,connection}:Props) {
+export function FirstMobileStage({session,paired,onExit,connection,officialAuth}:Props) {
   const p=usePalette();
   const insets=useSafeAreaInsets();
   const {fontScale,width,height}=useWindowDimensions();
@@ -229,7 +229,13 @@ export function FirstMobileStage({session,paired,onExit,connection}:Props) {
               <PocketButton variant="text" icon={paired?"power-plug-outline":"monitor"} onPress={connect}>{topic}</PocketButton>
             </View>
           )}
-          {edit && <View onLayout={ev=>{anchor.current=ev.nativeEvent.layout.y}}>{panel==="pair" ? connection : <Notes scene={scene} act={act}/>}</View>}
+          {edit && (
+            <View onLayout={ev=>{anchor.current=ev.nativeEvent.layout.y}}>
+              {panel==="pair"
+                ? (officialAuth ? <View style={s.stack}>{connection}{officialAuth}</View> : connection)
+                : <Notes scene={scene} act={act}/>}
+            </View>
+          )}
           {scene.hint && <Text accessibilityLiveRegion="polite" style={[s.hint,{color:p.accentText}]}>{scene.hint}</Text>}
         </ScrollView>
         {!edit && <View style={[s.chin,{paddingBottom:keyboard?8:Math.max(insets.bottom,14)}]}>

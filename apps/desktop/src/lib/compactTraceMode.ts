@@ -156,7 +156,7 @@ export interface ClassifiedTraceEntry {
   ts: number;
 }
 
-const CANCEL_TOOL_NAME_RE = /(?:cancel|kill|stop|abort|terminate|manage_task)/i;
+const CANCEL_TOOL_NAME_RE = /(?:cancel|kill|stop|abort|terminate)/i;
 const ACTION_CHAIN_TOOL_NAME_RE = /^(?:run_action_chain|action_chain|actionChain(?:\.run)?)$/i;
 const SHELL_TOOL_NAME_RE = /(?:^|[_-])(?:bash|shell|exec|run_command|command|terminal|cmd|sh|zsh|powershell)(?:$|[_-])/i;
 const READ_TOOL_NAME_RE = /(?:^|[_-])(?:read|view|cat|open|list_dir|ls|stat)(?:$|[_-])/i;
@@ -331,14 +331,26 @@ function stripRedundantVerbPrefix(verb: string, rawSummary: string): string {
   return clean;
 }
 
-function looksLikeCancelTaskTool(step: ToolStep): boolean {
-  const name = step.name.trim();
-  if (/(?:cancel|kill|stop|abort|terminate)/i.test(name)) return true;
-  if (/manage_task/i.test(name)) {
-    const rawInput = typeof step.input === "string" ? step.input : JSON.stringify(step.input ?? "");
-    if (/"action"\s*:\s*"kill"/i.test(rawInput) || /cancel|kill/i.test(step.summary)) return true;
+// Some tools serialize the argument object and its individual values separately.
+// Decode only the payload and the top-level Action, never task IDs, stdin or summaries.
+function unwrapTaskArgument(value: unknown): unknown {
+  for (let depth = 0; depth < 3 && typeof value === "string"; depth++) {
+    const raw = value.trim();
+    try { value = JSON.parse(raw); }
+    catch {
+      const unescaped = raw.replace(/\\"/g, '"');
+      if (unescaped === raw) return raw;
+      value = unescaped;
+    }
   }
-  return false;
+  return value;
+}
+
+function taskAction(input: unknown) {
+  const args = unwrapTaskArgument(input);
+  if (!args || typeof args !== "object" || Array.isArray(args)) return "";
+  const value = unwrapTaskArgument(Object.entries(args).find(([k]) => k.toLowerCase() === "action")?.[1]);
+  return typeof value === "string" ? value.trim().toLowerCase() : "";
 }
 
 function mapCategoryToIconAndVerb(cat: ToolCategory): { iconKind: TraceActionIconKind; verb: string } {
@@ -360,11 +372,22 @@ function mapCategoryToIconAndVerb(cat: ToolCategory): { iconKind: TraceActionIco
   }
 }
 
+export function isManagedTask(name: string): boolean {
+  return /(?:^|[._:/-])manage_task$/i.test(name.trim());
+}
+
 export function classifyToolStepAction(step: ToolStep): { iconKind: TraceActionIconKind; verb: string } {
-  if (looksLikeCancelTaskTool(step)) {
-    return { iconKind: "cancel", verb: "取消后台任务" };
-  }
   const name = step.name.trim();
+  if (isManagedTask(name)) {
+    switch (taskAction(step.input)) {
+      case "kill": return { iconKind: "cancel", verb: "取消后台任务" };
+      case "send_input": return { iconKind: "input", verb: "向后台任务输入" };
+      case "status":
+      case "list": return { iconKind: "inspect", verb: "查看后台任务" };
+      default: return { iconKind: "tool", verb: "管理后台任务" };
+    }
+  }
+  if (CANCEL_TOOL_NAME_RE.test(name)) return { iconKind: "cancel", verb: "取消后台任务" };
   const summary = (step.summary ?? "").trim();
   const signal = `${name} ${summary}`;
 
@@ -420,7 +443,6 @@ export function classifyToolStepAction(step: ToolStep): { iconKind: TraceActionI
   if (SEARCH_TOOL_NAME_RE.test(name)) return { iconKind: "search", verb: "搜索代码" };
   if (WEB_TOOL_NAME_RE.test(name)) return { iconKind: "web", verb: "查阅网页" };
   if (SUBAGENT_TOOL_NAME_RE.test(name)) return { iconKind: "subagent", verb: "调度子任务" };
-  if (CANCEL_TOOL_NAME_RE.test(name)) return { iconKind: "cancel", verb: "取消后台任务" };
   return mapCategoryToIconAndVerb(step.category);
 }
 

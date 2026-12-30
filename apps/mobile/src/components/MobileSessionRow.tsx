@@ -19,6 +19,7 @@ import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import type { Agent } from "@herdr-pocket/protocol";
 import { agentSpace, agentTitle, canUseMobileChatUi, relTime } from "../lib/format";
+import { buildSessionDisambiguatorParts, isAgentCompleted, isAgentUnreadDone } from "../lib/mobileProjectLocator";
 import { resolveMobileAgentStatusKey, resolveMobileAgentStatusStyle, type MobileSemanticAgentStatus } from "../lib/mobileUiHelpers";
 import { prefetchMobileSessionEvents } from "../lib/mobileSessionEventsCache";
 import { notifyMobileTap } from "../lib/mobileTapHook";
@@ -185,21 +186,34 @@ export const MobileSessionRow = memo(function MobileSessionRow({
   const statusKey = resolveMobileAgentStatusKey(agent, online);
   const hasSubagentsWorking =
     agent.status !== "working" && agent.status !== "blocked" && (agent.subagentsWorking ?? 0) > 0;
-  const statusText = !online ? "离线" : hasSubagentsWorking ? "后台运行中" : agentStatusLabel(agent);
+  const completed = !hasSubagentsWorking && isAgentCompleted(agent, online);
+  const unreadDone = !hasSubagentsWorking && isAgentUnreadDone(agent, online);
+  const statusText = !online ? "离线" : hasSubagentsWorking ? "后台运行中" : completed ? "已完成" : agentStatusLabel(agent);
   const needsAttention = statusKey === "blocked" || statusKey === "error";
 
   const spaceName = showSpaceName ? agentSpace(agent) : null;
-  const originPrefix = [spaceName, hostName].filter(Boolean).join(" · ");
   const previewText = sessionPreview(agent.preview) || "";
   const semanticTail =
     statusKey === "error"
       ? "出错了"
       : statusKey === "blocked" && !inNeedsYouSection
         ? "需要你"
-        : null;
+        : completed
+          ? "已完成"
+          : null;
   const distinctPreview = previewText && previewText !== semanticTail ? previewText : "";
-  const statusTrailingOrigin = (distinctPreview && distinctPreview !== agent.preview?.trim()
-    ? [distinctPreview, hostName, spaceName] : [hostName, spaceName, distinctPreview]).filter(Boolean).join(" · ");
+  const spaceDisambig = buildSessionDisambiguatorParts(agent, {
+    includeSpace: showSpaceName,
+    deviceName: null,
+    preview: null,
+  });
+  const originPrefix = [...spaceDisambig, hostName].filter(Boolean).join(" · ");
+  const trailingScopeParts = needsAttention && showSpaceName ? [spaceName] : spaceDisambig;
+  const statusTrailingParts =
+    distinctPreview && distinctPreview !== agent.preview?.trim()
+      ? [distinctPreview, hostName, ...trailingScopeParts]
+      : [hostName, ...trailingScopeParts, distinctPreview];
+  const statusTrailingOrigin = statusTrailingParts.filter(Boolean).join(" · ");
   const plainProgress =
     statusKey === "blocked" && inNeedsYouSection
       ? previewText
@@ -386,14 +400,14 @@ export const MobileSessionRow = memo(function MobileSessionRow({
             {semanticTail ? (
               <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 4 }}>
                 <Text
-                  testID="mobile-session-row-status-head"
+                  testID={completed ? "mobile-session-row-completed-head" : "mobile-session-row-status-head"}
                   numberOfLines={1}
                   style={{
                     flexShrink: 0,
-                    fontFamily: fonts.bodySemi,
+                    fontFamily: completed && !unreadDone ? fonts.bodySemi : fonts.bodyBold,
                     fontSize: subSize,
                     lineHeight: subLineHeight,
-                    color: statusKey === "error" ? p.error : p.accentText,
+                    color: statusKey === "error" ? p.error : completed ? p.mint : p.accentText,
                   }}
                 >
                   {semanticTail}

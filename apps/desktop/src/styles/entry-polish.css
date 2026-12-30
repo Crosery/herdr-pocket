@@ -1,0 +1,169 @@
+/* Entry-screen compact layout & WCAG AA light/dark contrast overrides (T-26). */
+
+.h5-auth-card {
+  gap: 11px;
+  padding: 18px 18px 16px;
+}
+
+.h5-auth-hero {
+  gap: 6px;
+  padding: 0 2px 2px;
+}
+
+.h5-auth-meta-row {
+  justify-content: center;
+  gap: 6px;
+}
+
+.h5-target-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 700;
+  line-height: 1.45;
+  color: #334155;
+  background: #f1f5f9;
+  border: 1px solid #cbd5e1;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.h5-choice-stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 9px;
+}
+
+.h5-choice-stack .choice-card-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.h5-choice-stack .choice-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.h5-choice-stack .choice-card-actions > .pk-btn {
+  flex: 1 1 136px;
+  justify-content: center;
+}
+
+.h5-compact-secondary {
+  padding: 10px 13px;
+  gap: 8px;
+}
+
+.h5-compact-secondary .choice-title {
+  font-size: calc(13.5px * var(--ts, 1));
+}
+
+/* Keep compact secondary single-row on narrow screens instead of inflating height */
+.choice-card.h5-compact-secondary:not(.column) {
+  flex-direction: row;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.choice-card.h5-compact-secondary:not(.column) > .pk-btn {
+  width: auto;
+  flex-shrink: 0;
+}
+
+/* Light mode: lift .faint on tinted entry cards above WCAG AA 4.5:1 */
+.h5-auth-screen .faint,
+.h5-auth-screen .h5-auth-subtitle,
+.h5-auth-screen .field-hint,
+.fc-connect .faint,
+.fc-connect .field-hint {
+  color: #52525b;
+}
+
+.h5-auth-screen .choice-card-copy .faint,
+.h5-auth-screen .h5-install-strip .faint {
+  color: #475569;
+  line-height: 1.48;
+}
+
+/* Dark mode: high-contrast typography, borders, and secondary controls (WCAG AA >= 4.5:1) */
+:root[data-theme="dark"] .h5-auth-card {
+  border-color: rgba(148, 163, 184, 0.3);
+  background: #161920;
+}
+
+:root[data-theme="dark"] .h5-target-pill {
+  color: #e2e8f0;
+  background: #1e293b;
+  border-color: rgba(148, 163, 184, 0.36);
+}
+
+:root[data-theme="dark"] .h5-auth-screen .faint,
+:root[data-theme="dark"] .h5-auth-screen .h5-auth-subtitle,
+:root[data-theme="dark"] .h5-auth-screen .field-hint,
+:root[data-theme="dark"] .h5-auth-screen .muted,
+:root[data-theme="dark"] .fc-connect .faint,
+:root[data-theme="dark"] .fc-connect .field-hint,
+:root[data-theme="dark"] .fc-connect .muted {
+  color: #b8c4d4;
+}
+
+:root[data-theme="dark"] .h5-auth-screen .field-label,
+:root[data-theme="dark"] .h5-auth-screen .choice-toggle,
+:root[data-theme="dark"] .h5-auth-screen .choice-title,
+:root[data-theme="dark"] .h5-auth-screen .h5-install-title {
+  color: #f1f5f9;
+}
+
+:root[data-theme="dark"] .h5-auth-screen .choice-card {
+  background: #1c212b;
+  border-color: rgba(148, 163, 184, 0.28);
+}
+
+:root[data-theme="dark"] .h5-auth-screen .choice-card.primary {
+  background: #1e293b;
+  border-color: rgba(96, 165, 250, 0.48);
+}
+
+:root[data-theme="dark"] .h5-auth-screen .h5-install-strip {
+  background: #1b2432;
+  border-color: rgba(148, 163, 184, 0.38);
+}
+
+:root[data-theme="dark"] .h5-auth-screen .link-btn {
+  color: #93c5fd;
+}
+
+@media (max-width: 520px) {
+  .h5-auth-card {
+    padding: 13px 12px;
+    gap: 9px;
+    border-radius: 18px;
+  }
+  .h5-auth-title {
+    font-size: calc(20px * var(--ts, 1));
+  }
+  .h5-auth-screen .choice-card {
+    padding: 10px 12px;
+    border-radius: 16px;
+  }
+  .h5-auth-screen .h5-install-strip {
+    padding: 9px 12px;
+    gap: 8px;
+  }
+}
+
+@media (max-width: 360px) {
+  .h5-choice-stack .choice-card-actions > .pk-btn {
+    flex: 1 1 110px;
+    padding-left: 8px;
+    padding-right: 8px;
+    font-size: calc(12.5px * var(--ts, 1));
+  }
+}

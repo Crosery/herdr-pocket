@@ -60,7 +60,7 @@ import {
   sendPortalInput,
   subscribePortalFrames,
 } from "../lib/portalClient";
-import { createConfigOnlyPortalInputSender } from "../lib/portalStageResilience";
+import { createConfigOnlyPortalInputSender, resolvePipSecondaryMetaText } from "../lib/portalStageResilience";
 import type { ContainedFrameRect } from "../lib/portalStageCoords";
 import { rpcCall } from "../lib/relay";
 import { liveStore } from "../lib/store";
@@ -305,11 +305,7 @@ function PipPreviewStage({ item, hidden, streamFps }: { item: PortalItem; hidden
       placeholder={(
         <div className="aib-pip-placeholder">
           <Icon size={18} />
-          <span>
-            {cu
-              ? cu.statusText || "正在连接桌面操作实时画面…"
-              : item.aiBrowserStatusText || "正在连接 AI 浏览器实时画面…"}
-          </span>
+          <span>{item.streamError || (cu ? cu.statusText || "正在连接桌面操作实时画面…" : item.aiBrowserStatusText || "正在连接 AI 浏览器实时画面…")}</span>
         </div>
       )}
     />
@@ -772,7 +768,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
   // Subscribe live frames + parallel one-shot first frame when expanded, visible, unoccluded, untucked, and document visible
   useEffect(() => {
     if (!canDisplayPip || !activeItem || collapsed || docHidden) return;
-    return startPipStreamWithFastFirstFrame({ hostId: activeItem.hostId, portalId: activeItem.id, fps: streamFps, maxWidth: PIP_STREAM_MAX_WIDTH, quality: PIP_STREAM_QUALITY, hasCachedFrame: Boolean(selectPortalFrame(portalStore.get(), activeItem.hostId, activeItem.id)), streamError: activeItem.streamError, subscribeFrames: subscribePortalFrames, captureOnce: capturePortalFrameOnce });
+    return startPipStreamWithFastFirstFrame({ hostId: activeItem.hostId, portalId: activeItem.id, fps: streamFps, maxWidth: PIP_STREAM_MAX_WIDTH, quality: PIP_STREAM_QUALITY, allowVideoCodecs: false, hasCachedFrame: Boolean(selectPortalFrame(portalStore.get(), activeItem.hostId, activeItem.id)), streamError: activeItem.streamError, subscribeFrames: subscribePortalFrames, captureOnce: capturePortalFrameOnce });
   }, [activeItem?.hostId, activeItem?.id, activeItem?.streamError, canDisplayPip, collapsed, docHidden, streamFps]);
 
   // Telemetry: browser.pip.scope_mismatch (edge-triggered per suppressed portal, never re-spammed per agent tab click)
@@ -1286,6 +1282,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
   const inlineStyle = collapsed ? undefined : { width: preferred.w, height: preferred.h };
 
   const cuModeLabel = cu ? formatComputerUseModeLabel(cu.platform, cu.mode, cu.displayId) : "";
+  const cuSecondaryMeta = cu ? resolvePipSecondaryMetaText({ displayTitle, modeLabel: cuModeLabel, targetApp: cu.targetApp, statusText: cu.statusText }) : null;
   return (
     <aside
       ref={rootRef}
@@ -1435,7 +1432,7 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
               )}
               {cu ? (
                 <div className="aib-pip-cu-meta">
-                  {items.length > 1 ? (
+                  {orderedSpaceItems.length > 1 ? (
                     <span className="aib-pip-mode-pill" title={cuModeLabel}>
                       {cuModeLabel}
                     </span>
@@ -1448,9 +1445,9 @@ export function AiBrowserFloatingPiP(props: AiBrowserFloatingPiPProps = {}) {
                       <AlertTriangle size={11} />
                       <span>等待授权 · {cu.consentPending.app}</span>
                     </span>
-                  ) : cu.targetApp ? (
-                    <span className="aib-pip-url mono" title={cu.targetApp}>
-                      {cu.targetApp}
+                  ) : cuSecondaryMeta ? (
+                    <span className="aib-pip-url mono" title={cuSecondaryMeta}>
+                      {cuSecondaryMeta}
                     </span>
                   ) : null}
                 </div>

@@ -644,7 +644,13 @@ describe("P0 hc turn-advance completion sound gate (0->1 / 96->97, strict guards
       const errRes = reconcileAttentionSnapshot(
         errTracker,
         [],
-        [{ ...errStart, status: "blocked", statusKind: "permission", statusNote: "Allow command?" }],
+        [{
+          ...errStart,
+          status: "blocked",
+          statusKind: "permission",
+          statusNote: "Allow command?",
+          interaction: { kind: "permission", source: "terminal", prompt: "Allow command?" },
+        }],
         new Set(),
         false,
         t0 + 2_000,

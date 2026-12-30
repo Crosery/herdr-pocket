@@ -75,3 +75,68 @@ export function computeAvatarTrayBounds(
   const clampedLeft = Math.max(safeLeft, Math.min(safeRight - renderedWidth, rawLeft));
   return { maxWidth, shiftX: Math.round(clampedLeft - rawLeft) };
 }
+
+export interface ModelSwitchCoords {
+  left: number;
+  bottom: number;
+  width: number;
+  maxHeight: number;
+}
+
+export interface AnchorRectLike {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
+
+const MODEL_SWITCH_MARGIN_PX = 12;
+const MODEL_SWITCH_MIN_WIDTH_PX = 200;
+const MODEL_SWITCH_MAX_HEIGHT_PX = 380;
+const MODEL_SWITCH_FALLBACK_LEFT_PX = 24;
+const MODEL_SWITCH_FALLBACK_BOTTOM_PX = 84;
+const MODEL_SWITCH_FALLBACK_HEIGHT_PX = 320;
+const MODEL_SWITCH_GAP_PX = 6;
+const MODEL_SWITCH_TOP_GUTTER_PX = 18;
+
+/**
+ * Computes horizontally stable popover coordinates for `ModelSwitchDropdown`.
+ * Prefers a non-degenerate anchor rect (falling back to `fallbackRect` or preserving
+ * `previous` when an anchor transiently measures 0×0) so opening or switching modes
+ * never snaps leftward to hardcoded fallback coordinates.
+ */
+export function computeModelSwitchCoords(
+  anchorRect: AnchorRectLike | null | undefined,
+  fallbackRect: AnchorRectLike | null | undefined,
+  targetWidth: number,
+  viewport?: { width: number; height: number },
+  previous?: ModelSwitchCoords | null,
+): ModelSwitchCoords {
+  const vw = viewport?.width ?? (typeof window !== "undefined" ? window.innerWidth : 1280);
+  const vh = viewport?.height ?? (typeof window !== "undefined" ? window.innerHeight : 800);
+  const width = Math.min(targetWidth, Math.max(MODEL_SWITCH_MIN_WIDTH_PX, vw - MODEL_SWITCH_MARGIN_PX * 2));
+  const isValid = (r: AnchorRectLike | null | undefined): r is AnchorRectLike =>
+    Boolean(r && (r.width > 0 || r.height > 0));
+  const rect = isValid(anchorRect) ? anchorRect : isValid(fallbackRect) ? fallbackRect : null;
+  if (!rect) {
+    if (previous) {
+      const left = Math.max(MODEL_SWITCH_MARGIN_PX, Math.min(previous.left, vw - width - MODEL_SWITCH_MARGIN_PX));
+      return { ...previous, left: Number(left.toFixed(2)), width: Number(width.toFixed(2)) };
+    }
+    return {
+      left: MODEL_SWITCH_FALLBACK_LEFT_PX,
+      bottom: MODEL_SWITCH_FALLBACK_BOTTOM_PX,
+      width: Number(width.toFixed(2)),
+      maxHeight: MODEL_SWITCH_FALLBACK_HEIGHT_PX,
+    };
+  }
+  const left = Math.max(MODEL_SWITCH_MARGIN_PX, Math.min(rect.left, vw - width - MODEL_SWITCH_MARGIN_PX));
+  const bottom = Math.max(MODEL_SWITCH_MARGIN_PX, vh - rect.top + MODEL_SWITCH_GAP_PX);
+  const maxHeight = Math.max(120, Math.min(MODEL_SWITCH_MAX_HEIGHT_PX, rect.top - MODEL_SWITCH_TOP_GUTTER_PX));
+  return {
+    left: Number(left.toFixed(2)),
+    bottom: Number(bottom.toFixed(2)),
+    width: Number(width.toFixed(2)),
+    maxHeight: Number(maxHeight.toFixed(2)),
+  };
+}

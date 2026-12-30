@@ -1,6 +1,6 @@
 import {
   ASSISTANT_ATTACHMENT_LIMITS, ASSISTANT_NEEDS_YOU_PATH, BOT_DIRECT_ROOM_PATH, BOT_HANDOFFS_API_PREFIX, BOT_ROOMS_API_PREFIX,
-  collabBotHeader, type BotHandoffRequest,
+  botRoomRetryPath, collabBotHeader, type BotHandoffRequest,
 } from "@herdr-pocket/protocol";
 import { deleteCollabBot, readCollabSettings, saveCollabSettings } from "./collabBotSettings.ts";
 import { botId, conflict, forbidden, invalid, required } from "./botCollaborationProfile.ts";
@@ -100,12 +100,12 @@ export async function handleBotCollaborationRoutes(deps: ProjectBotRouteDeps): P
     if ((roomFilter && id !== roomFilter) || runtime.store.room(id).kind !== "direct") forbidden("无法读取该直聊图片");
     return ok(runtime.store.images.read(id, required(extra[0])));
   }
-  if (extra.length || (child && !id) || (action !== undefined && action !== "messages" && action !== "stop")) {
+  if (extra.length || (child && !id) || (action !== undefined && action !== "messages" && action !== "stop" && action !== "retry")) {
     sendError(res, 404, "not_found", "地址不存在");
     return true;
   }
   if (id && roomFilter !== undefined && roomFilter !== id) forbidden("房间标识不符");
-  if (method === "GET" && action !== "stop") {
+  if (method === "GET" && action !== "stop" && action !== "retry") {
     const roomId = id ?? roomFilter;
     if (!roomId) return ok({ rooms: runtime.store.listRooms(filter) });
     collectionGuard(roomId);
@@ -145,6 +145,25 @@ export async function handleBotCollaborationRoutes(deps: ProjectBotRouteDeps): P
   if (!id || !action) return badMethod();
   if (payload.roomId !== undefined && payload.roomId !== id) forbidden("房间标识不符");
   if (action === "stop") return ok({ room: runtime.stopRoom(id) });
+  if (action === "retry") {
+    if (path !== botRoomRetryPath(id)) {
+      sendError(res, 404, "not_found", "地址不存在");
+      return true;
+    }
+    if (Object.keys(payload).some(key => key !== "requestId" && key !== "messageId" && key !== "runId")) {
+      invalid("重试仅接受 requestId、messageId 与 runId");
+    }
+    const retried = runtime.retryDirectRoomMessage(
+      id,
+      {
+        requestId: typeof payload.requestId === "string" ? payload.requestId : "",
+        messageId: typeof payload.messageId === "string" ? payload.messageId : "",
+        runId: typeof payload.runId === "string" ? payload.runId : "",
+      },
+      deps.authorized,
+    );
+    return ok({ room: retried.room, runId: retried.runId }, retried.deduplicated ? 200 : 202);
+  }
   const reserved = ["role", "botId", "fromBotId", "runId", "incidentKey", "sequence",
     "senderType", "senderId", "senderName", "messageId", "id", "createdAt", "runStatus", "failureReason", "replyToMessageId"];
   if (reserved.some(key => Object.hasOwn(payload, key))) invalid("房间消息不能指定发送身份或序号");

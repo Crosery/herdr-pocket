@@ -6,11 +6,11 @@ import {
 } from "@herdr-pocket/protocol";
 import { CollabBotImages } from "./collabBotImages.ts";
 import { CollabBotArchives } from "./collabBotArchives.ts";
-import { safeModelError } from "./collabBotModelResolver.ts";
+import { classifyBotFailureFromReason, safeModelError } from "./collabBotModelResolver.ts";
 import { conflict, missing, required } from "./botCollaborationProfile.ts";
 import {
-  directReceipt, installRoomSchema, readRoom, DIRECT_ROOM, PUBLIC_HANDOFF, ROOM_OWNER,
-  ROOM_QUERY, VISIBLE_HANDOFF, VISIBLE_ROOM,
+  directReceipt, installRoomSchema, readRoom, runQuestionSequence, DIRECT_ROOM, PUBLIC_HANDOFF, ROOM_OWNER,
+  ROOM_QUERY, VISIBLE_HANDOFF, VISIBLE_ROOM, type DirectRunRecord,
 } from "./botCollaborationRooms.ts";
 
 export interface BotExecution {
@@ -198,6 +198,23 @@ export class BotCollaborationStore {
     return row && decode<BotRoomMessage>(row);
   }
 
+  findMessageById(roomId: string, messageId: string): BotRoomMessage | undefined {
+    this.room(roomId);
+    const row = this.db.prepare("SELECT data FROM bot_room_messages WHERE room_id=? AND json_extract(data,'$.messageId')=?").get(roomId, messageId);
+    return row && decode<BotRoomMessage>(row);
+  }
+
+  findUserMessageBySequence(roomId: string, sequence: number): BotRoomMessage | undefined {
+    const row = this.db.prepare("SELECT data FROM bot_room_messages WHERE room_id=? AND sequence=? AND json_extract(data,'$.role')='user'").get(roomId, sequence);
+    return row && decode<BotRoomMessage>(row);
+  }
+
+  findRetryForRun(roomId: string, parentRunId: string): BotHandoffRecord | undefined {
+    const row = this.db.prepare(`SELECT data FROM bot_handoffs h WHERE h.room_id=?
+      AND json_extract(h.data,'$.parentRunId')=? AND ${VISIBLE_HANDOFF} ORDER BY h.rowid DESC LIMIT 1`).get(roomId, parentRunId);
+    return row && decode<BotHandoffRecord>(row);
+  }
+
   nextSequence(roomId: string): number {
     const row = this.db.prepare(`UPDATE bot_rooms AS r SET sequence=sequence+1,updated_at=?
       WHERE room_id=? AND ${VISIBLE_ROOM} RETURNING sequence`).get(this.now(), roomId);
@@ -218,7 +235,7 @@ export class BotCollaborationStore {
       this.db.prepare("UPDATE bot_rooms SET stopped=sequence,updated_at=?,run_revision=run_revision+(stopped<sequence) WHERE room_id=?")
         .run(this.now(), roomId);
       const rows = this.db.prepare("SELECT data FROM bot_handoffs WHERE room_id=? AND status IN ('queued','running')").all(roomId);
-      for (const row of rows) this.updateHandoff({ ...decode<BotHandoffRecord>(row), status: "stopped" });
+      for (const row of rows) this.updateHandoff({ ...decode<BotHandoffRecord>(row), status: "stopped", failureCode: "stopped" });
       return this.room(roomId);
     });
   }
@@ -233,6 +250,13 @@ export class BotCollaborationStore {
     });
   }
 
+  roomIdsForBot(id: string): string[] {
+    const rows = this.db
+      .prepare(`SELECT DISTINCT r.room_id FROM bot_rooms r LEFT JOIN bot_room_members m ON m.room_id=r.room_id WHERE r.direct_bot_id=? OR m.bot_id=?`)
+      .all(id, id) as Array<{ room_id?: string }>;
+    return rows.map((r) => String(r.room_id ?? "")).filter(Boolean);
+  }
+
   removeBot(id: string): void {
     for (const row of this.db.prepare(`SELECT r.room_id FROM bot_room_members m JOIN bot_rooms r ON r.room_id=m.room_id
         WHERE m.bot_id=? AND ${VISIBLE_ROOM}`).all(id)) {
@@ -244,7 +268,15 @@ export class BotCollaborationStore {
         if (room.leadBotId === id) this.db.prepare("UPDATE bot_rooms SET lead=? WHERE room_id=?").run(next, room.roomId);
       }
     }
-    this.db.prepare("DELETE FROM bot_handoffs AS h WHERE (sender=? OR target=?) AND " + PUBLIC_HANDOFF).run(id, id);
+    // Also clean orphaned / stale-generation direct rooms and handoffs not matched by VISIBLE_ROOM / PUBLIC_HANDOFF.
+    for (const row of this.db.prepare("SELECT room_id FROM bot_rooms WHERE direct_bot_id=?").all(id)) {
+      const staleRoomId = String(row.room_id);
+      this.db.prepare("DELETE FROM bot_handoffs WHERE room_id=?").run(staleRoomId);
+      this.db.prepare("DELETE FROM bot_room_messages WHERE room_id=?").run(staleRoomId);
+      this.db.prepare("DELETE FROM bot_room_members WHERE room_id=?").run(staleRoomId);
+      this.db.prepare("DELETE FROM bot_rooms WHERE room_id=?").run(staleRoomId);
+    }
+    this.db.prepare("DELETE FROM bot_handoffs WHERE sender=? OR target=?").run(id, id);
     this.db.prepare("DELETE FROM bot_executions WHERE project_id=?").run(id);
     // A replacement with the same public id must never inherit incoming grants.
     for (const row of this.db.prepare("SELECT project_id,collaboration_json FROM project_bots WHERE project_id<>?").all(id)) {
@@ -259,7 +291,7 @@ export class BotCollaborationStore {
   /** Commit the fence with the profile write; engine cancellation follows COMMIT. */
   fenceBot(id: string): void {
     for (const run of this.activeHandoffs()) {
-      if (run.toBotId === id || run.fromBotId === id) this.updateHandoff({ ...run, status: "stopped" });
+      if (run.toBotId === id || run.fromBotId === id) this.updateHandoff({ ...run, status: "stopped", failureCode: "stopped" });
     }
     for (const run of this.activeExecutions()) {
       if (run.projectId === id && !run.agentKey) this.updateExecution({ ...run, status: "stopped" });
@@ -268,7 +300,7 @@ export class BotCollaborationStore {
       .run(this.now(), id);
   }
 
-  insertHandoff(run: BotHandoffRecord): void {
+  insertHandoff(run: DirectRunRecord): void {
     // A disabled group participant must not roll back the other participants' submissions.
     if (!run.roomId || this.room(run.roomId)?.kind !== "group") this.archives.reserve(run.toBotId, this.now());
     this.db.prepare(`INSERT INTO bot_handoffs(run_id,request_id,room_id,sequence,sender,target,status,data)
@@ -304,11 +336,13 @@ export class BotCollaborationStore {
   }
 
   /** Most recent complete pairs first; a direct handoff contains the full (never excerpted) question. */
-  *directHistory(run: BotHandoffRecord) {
+  *directHistory(run: DirectRunRecord) {
     if (!run.roomId || this.room(run.roomId).directBotId !== run.toBotId) conflict("直聊目标已变更");
+    const qSeq = runQuestionSequence(run);
     const rows = this.db.prepare(`SELECT h.data FROM bot_handoffs h WHERE h.room_id=? AND h.target=?
-      AND h.sequence<? AND h.status='answered' ORDER BY h.sequence DESC LIMIT ?`)
-      .iterate(run.roomId, run.toBotId, run.sequence, Math.floor(PROJECT_BOT_LIMITS.maxHandoverMessages / 2));
+      AND h.sequence<? AND COALESCE(CAST(json_extract(h.data,'$.questionSequence') AS INTEGER), h.sequence)<>?
+      AND h.status='answered' ORDER BY h.sequence DESC LIMIT ?`)
+      .iterate(run.roomId, run.toBotId, run.sequence, qSeq, Math.floor(PROJECT_BOT_LIMITS.maxHandoverMessages / 2));
     for (const row of rows) {
       const turn = decode<BotHandoffRecord>(row);
       if (turn.answer) yield { question: turn.text, answer: turn.answer };
@@ -320,7 +354,7 @@ export class BotCollaborationStore {
     this.db.prepare("UPDATE bot_handoffs SET data=json_set(data,'$.readProgress',1) WHERE run_id=? AND status='running'").run(runId);
   }
 
-  updateHandoff(run: BotHandoffRecord & { readProgress?: number }): BotHandoffRecord {
+  updateHandoff(run: DirectRunRecord & { readProgress?: number }): BotHandoffRecord {
     return this.atomic(() => {
       const next = { ...run, updatedAt: this.now() };
       const room = run.roomId ? this.room(run.roomId) : undefined;
@@ -329,17 +363,18 @@ export class BotCollaborationStore {
         .run(next.status, JSON.stringify(next), run.runId, run.roomId ?? null, run.sequence, run.fromBotId, run.toBotId);
       if (!written.changes) conflict("转交已结束");
       if (room?.kind === "direct") {
-        const row = this.db.prepare("SELECT data FROM bot_room_messages WHERE room_id=? AND sequence=?").get(room.roomId, run.sequence);
+        const questionSeq = runQuestionSequence(next);
+        const row = this.db.prepare("SELECT data FROM bot_room_messages WHERE room_id=? AND sequence=?").get(room.roomId, questionSeq);
         if (!row || room.directBotId !== run.toBotId) conflict("直聊目标已变更");
         const receipt = directReceipt(next, decode<BotRoomMessage>(row));
-        const reason = next.status === "failed" && safeModelError(next.error);
         if (receipt) this.appendMessage({
-          ...receipt, ...(reason && { text: reason, failureReason: reason }),
+          ...receipt,
           ...(next.status === "answered" && run.readProgress === 1 && { step: "read_project_progress" as const }),
         });
       } else if (room && next.status === "failed" && safeModelError(next.error)) {
+        const cls = classifyBotFailureFromReason(next.error, next.status);
         this.appendMessage({ role: "system", roomId: room.roomId, botId: next.toBotId, runId: next.runId,
-          runStatus: "failed", text: next.error!, failureReason: next.error });
+          runStatus: "failed", failureCode: next.failureCode ?? cls.code, text: next.error!, failureReason: next.error });
       }
       return next;
     });

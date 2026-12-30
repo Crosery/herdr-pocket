@@ -1,4 +1,5 @@
 import type { Agent, Device, SpaceInfo } from "@herdr-pocket/protocol";
+import { isSpaceDeleted, reconcileSpaceTombstonesWithLiveSpaces } from "../lib/deletionTombstones";
 import { agentSpace } from "../lib/store";
 import { GROUP_RANK, lastChange, listGroup, type ListGroup } from "./agentInfo";
 
@@ -126,6 +127,7 @@ export function buildHostSpaces(
   devices: Record<string, Device>,
 ): SidebarSpace[] {
   const rawSpaces = hostSpaces ?? [];
+  reconcileSpaceTombstonesWithLiveSpaces(hostId, rawSpaces);
   const cleanCandidates: string[] = [];
   for (let i = 0; i < rawSpaces.length; i++) {
     const n = rawSpaces[i]!.name.trim();
@@ -153,9 +155,10 @@ export function buildHostSpaces(
   const out: SidebarSpace[] = [];
   const consumed = new Set<string>();
   const emittedNames = new Set<string>();
+  const recreatedNames = new Set<string>();
   const hasNamedSpaces = rawSpaces.some((s) => {
     const n = recoverCorruptedSidebarSpaceName(s.name, cleanCandidates);
-    return n !== "" && n !== "~";
+    return n !== "" && n !== "~" && !isSpaceDeleted(hostId, s.id, n);
   });
   const hostOnline = devices[hostId]?.online !== false;
 
@@ -163,6 +166,8 @@ export function buildHostSpaces(
     const sp = rawSpaces[i]!;
     const name = recoverCorruptedSidebarSpaceName(sp.name, cleanCandidates);
     if (!name || emittedNames.has(name)) continue;
+    if (isSpaceDeleted(hostId, sp.id, name)) continue;
+    if (sp.id) recreatedNames.add(name);
     emittedNames.add(name);
     const list = per.get(name) ?? [];
     if (per.has(name)) consumed.add(name);
@@ -191,6 +196,7 @@ export function buildHostSpaces(
   const orphans: SidebarSpace[] = [];
   for (const [name, list] of per.entries()) {
     if (!name.trim() || consumed.has(name)) continue;
+    if (!recreatedNames.has(name) && isSpaceDeleted(hostId, null, name)) continue;
     if (name.trim() === "~" && out.length > 0 && !list.some((a) => !a.isShell)) continue;
     const { blocked, best, latest } = summarizeSpaceAgents(list, hostOnline, devices);
     orphans.push({

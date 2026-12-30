@@ -203,43 +203,61 @@ export class E2eeVaultStore {
 
     const ossObjectKey = validateTenantOssObjectKey(ctx, rawOssKey, this.ossKeyPrefix);
     const now = opts?.nowMs ?? Date.now();
-    let blobId = rawBlobId?.trim() || "";
-    if (blobId) {
-      if (!BLOB_ID_RE.test(blobId)) {
-        throw new E2eeVaultError(400, "invalid_blob_id", "invalid blobId format");
-      }
-      const existingById = this.db
-        .prepare("SELECT tenant_id FROM e2ee_blobs WHERE id = ?")
-        .get(blobId) as { tenant_id: string } | undefined;
+    const explicitBlobId = rawBlobId?.trim() || "";
+    if (explicitBlobId && !BLOB_ID_RE.test(explicitBlobId)) {
+      throw new E2eeVaultError(400, "invalid_blob_id", "invalid blobId format");
+    }
+
+    let blobId = explicitBlobId;
+    let createdAt = now;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const existingById = blobId
+        ? (this.db
+            .prepare("SELECT tenant_id, resource_kind, resource_id, ciphertext_bytes, created_at FROM e2ee_blobs WHERE id = ?")
+            .get(blobId) as
+            | { tenant_id: string; resource_kind: string; resource_id: string; ciphertext_bytes: number; created_at: number }
+            | undefined)
+        : undefined;
       if (existingById && existingById.tenant_id !== ctx.tenantId) {
         throw new TenantIsolationError(403, "forbidden", OPAQUE_TENANT_DENIAL_MESSAGE);
       }
-    }
+      if (
+        existingById &&
+        (existingById.resource_kind !== envelope.resourceKind || existingById.resource_id !== envelope.resourceId)
+      ) {
+        throw new E2eeVaultError(409, "conflict", "blobId is already bound to a different resource");
+      }
 
-    const existingByResource = this.db
-      .prepare("SELECT id, ciphertext_bytes, created_at FROM e2ee_blobs WHERE tenant_id = ? AND resource_kind = ? AND resource_id = ?")
-      .get(ctx.tenantId, envelope.resourceKind, envelope.resourceId) as
-      | { id: string; ciphertext_bytes: number; created_at: number }
-      | undefined;
+      const existingByResource = this.db
+        .prepare("SELECT id, ciphertext_bytes, created_at FROM e2ee_blobs WHERE tenant_id = ? AND resource_kind = ? AND resource_id = ?")
+        .get(ctx.tenantId, envelope.resourceKind, envelope.resourceId) as
+        | { id: string; ciphertext_bytes: number; created_at: number }
+        | undefined;
 
-    if (!blobId) {
-      blobId = existingByResource?.id ?? `b_${randomBytes(16).toString("base64url")}`;
-    }
+      if (blobId && existingByResource && existingByResource.id !== blobId) {
+        throw new E2eeVaultError(409, "conflict", "resource already exists under a different blobId");
+      }
+      if (!blobId) {
+        blobId = existingByResource?.id ?? `b_${randomBytes(16).toString("base64url")}`;
+      }
 
-    const usage = this.getTenantUsage(ctx);
-    const replacedBytes = existingByResource ? existingByResource.ciphertext_bytes : 0;
-    const projectedBytes = usage.usedBytes - replacedBytes + ciphertextBytes;
-    if (projectedBytes > this.maxTenantQuotaBytes) {
-      throw new E2eeVaultError(
-        413,
-        "tenant_quota_exceeded",
-        `tenant ciphertext quota exceeded (${projectedBytes} > ${this.maxTenantQuotaBytes} bytes)`,
-      );
-    }
+      const usage = this.getTenantUsage(ctx);
+      const replacedBytes = existingById
+        ? existingById.ciphertext_bytes
+        : existingByResource
+          ? existingByResource.ciphertext_bytes
+          : 0;
+      const projectedBytes = usage.usedBytes - replacedBytes + ciphertextBytes;
+      if (projectedBytes > this.maxTenantQuotaBytes) {
+        throw new E2eeVaultError(
+          413,
+          "tenant_quota_exceeded",
+          `tenant ciphertext quota exceeded (${projectedBytes} > ${this.maxTenantQuotaBytes} bytes)`,
+        );
+      }
 
-    const createdAt = existingByResource?.created_at ?? now;
-    this.db.exec("BEGIN");
-    try {
+      createdAt = existingById?.created_at ?? existingByResource?.created_at ?? now;
       this.db
         .prepare(
           `INSERT INTO e2ee_blobs
@@ -282,7 +300,11 @@ export class E2eeVaultStore {
       }
       this.db.exec("COMMIT");
     } catch (err) {
-      this.db.exec("ROLLBACK");
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback error
+      }
       throw err;
     }
 

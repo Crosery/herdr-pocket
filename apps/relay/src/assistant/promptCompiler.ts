@@ -29,6 +29,9 @@ import type { MemoryMeshStore } from "./memoryStore.ts";
 import { systemPrompt, type Occasion } from "./prompts.ts";
 import { clip, oneLine } from "./speech.ts";
 
+export const EMPTY_USER_MEMORY_STABLE_BLOCK =
+  "# 关于你我记着的事\n目前还没记下你的个人偏好或日常习惯；聊到合适的空档时，可以像熟悉你的朋友那样自然了解一下，再用 remember_about_user 记下来。";
+
 declare const STATIC_PREFIX_BRAND: unique symbol;
 declare const DYNAMIC_CTX_BRAND: unique symbol;
 
@@ -81,6 +84,7 @@ export interface TurnMemoryContext {
 
 export interface CoreMemoryCacheEntry {
   revision: number;
+  scopeKey: string;
   lines: string[];
   cleanLines: string[];
   ids: Set<string>;
@@ -432,7 +436,8 @@ export function buildSplitUserMemoryPrompt(opts: {
     const taskTag = n.linkedTaskIds?.length ? `[关联任务 ${n.linkedTaskIds[0]}]` : "";
     const validity =
       n.validity === "disputed" ? "（旧推断有冲突，待核实）" : n.validity === "needs_review" ? "（待复核）" : "";
-    const lastEvo = n.evolution?.[n.evolution.length - 1];
+    const activeEvo = n.evolution?.filter((e) => !memoryMesh.isForgotten(e.previousFact, memoryScope(n)));
+    const lastEvo = activeEvo?.[activeEvo.length - 1];
     const evo = lastEvo
       ? `（曾觉得「${clip(oneLine(lastEvo.previousFact), 60)}」→ 现在觉得「${clip(oneLine(n.fact), 80)}」）`
       : "";
@@ -445,12 +450,16 @@ export function buildSplitUserMemoryPrompt(opts: {
 
   const boundaryLine =
     "使用边界：当前你明确说的话优先于旧记忆和旧推断；旧记忆只说明过去，不拿来强行反驳或硬念清单，聊天里也不要报出记忆 ID 或内部字段。";
-  // Reserve headers, separators and the owner-priority boundary before allocating complete facts.
+  // Reserve headers, separators, structured memory block and the owner-priority boundary before allocating complete facts.
+  const structuredPreview = opts.structuredMemory?.buildStablePromptBlock() ?? "";
+  const structuredReserveBytes = structuredPreview
+    ? Math.min(Buffer.byteLength(structuredPreview) + 2, Math.floor(STATIC_MEMORY_BYTES * 0.45))
+    : 0;
   const coreHeaders = ["# 关于你我记着的事", ...Object.values(CORE_MEMORY_BLOCK_LABELS).map(l => "【"+l+"】"), boundaryLine];
   const projectHeading = "当前项目与会话：";
   const recallHeading = "当前话题联想到的记忆：";
   const within = (budget:number, headers:string[]) => {
-    let left = budget - Buffer.byteLength(headers.join("\n"));
+    let left = Math.max(0, budget - Buffer.byteLength(headers.join("\n")));
     return (node: AssistantMemoryNode) => {
       const bytes = Buffer.byteLength(formatNodeLine(node, undefined, false)) + 1;
       if (bytes > left) return false;
@@ -458,11 +467,13 @@ export function buildSplitUserMemoryPrompt(opts: {
       return true;
     };
   };
-  const fitCore = within(STATIC_MEMORY_BYTES, coreHeaders);
+  const fitCore = within(STATIC_MEMORY_BYTES - structuredReserveBytes, coreHeaders);
   const fitDynamic = within(TURN_MEMORY_BYTES, [projectHeading,recallHeading,boundaryLine]);
 
   const rev = listed.stats.revision;
-  let frozenCore = opts.cachedCore?.revision === rev ? opts.cachedCore : undefined;
+  const hasGlobalScope = scopes.includes("global");
+  const scopeKey = `${hasGlobalScope ? "global" : [...new Set(scopes)].sort().join("\0")}|sb:${structuredReserveBytes}`;
+  let frozenCore = opts.cachedCore?.revision === rev && opts.cachedCore?.scopeKey === scopeKey ? opts.cachedCore : undefined;
   if (!frozenCore) {
     const selected = new Set<string>();
     const coreCandidates = globalNodes
@@ -528,6 +539,7 @@ export function buildSplitUserMemoryPrompt(opts: {
 
     frozenCore = {
       revision: rev,
+      scopeKey,
       lines,
       cleanLines,
       ids: new Set(coreCandidates.map((n) => n.id)),
@@ -537,19 +549,32 @@ export function buildSplitUserMemoryPrompt(opts: {
     };
   }
 
-  // De-duplicate raw facts before escaping or truncating structured entries. Project material
-  // never participates in this set: switching the workspace cannot change a single prefix byte.
-  const emitted = new Set(globalNodes.filter(n => frozenCore.ids.has(n.id) || frozenCore.fallbackIds.has(n.id))
-    .map(n => memoryFactKey(n.fact)));
+  // De-duplicate raw facts (plus superseded evolution facts & topic keys) before escaping or truncating
+  // structured entries. Project material never participates in this set so workspace switches preserve prefix bytes.
+  const coreGlobalNodes = globalNodes.filter(n => frozenCore.ids.has(n.id) || frozenCore.fallbackIds.has(n.id));
+  const emitted = new Set(coreGlobalNodes.map(n => memoryFactKey(n.fact)));
+  const supersededFacts = new Set<string>();
+  const activeTopicKeys = new Set<string>();
+  for (const n of globalNodes) {
+    if (n.topicKey?.trim()) activeTopicKeys.add(n.topicKey.trim().toLowerCase());
+    for (const evo of n.evolution ?? []) supersededFacts.add(memoryFactKey(evo.previousFact));
+  }
   const structured = opts.structuredMemory?.buildStablePromptBlock({
-    excludeFact: text => {
+    excludeFact: (text, entryKey) => {
       const key = memoryFactKey(text);
-      if (emitted.has(key)) return true;
+      if (emitted.has(key) || supersededFacts.has(key)) return true;
+      if (entryKey && activeTopicKeys.has(entryKey.trim().toLowerCase())) return true;
       emitted.add(key);
       return false;
     },
   }) ?? "";
-  const stable = (core: string) => fitMemoryLines([core,structured].filter(Boolean).join("\n\n"), STATIC_MEMORY_BYTES);
+  const stable = (core: string, trailingBoundary = false) => {
+    const joined = [core, structured].filter(Boolean).join("\n\n");
+    if (!trailingBoundary) return fitMemoryLines(joined, STATIC_MEMORY_BYTES);
+    const tailBytes = Buffer.byteLength(boundaryLine) + 1;
+    const head = fitMemoryLines(joined, Math.max(0, STATIC_MEMORY_BYTES - tailBytes));
+    return head ? `${head}\n${boundaryLine}` : fitMemoryLines(boundaryLine, STATIC_MEMORY_BYTES);
+  };
 
   const query = currentQuery.trim();
   const rawRecalled =
@@ -627,7 +652,7 @@ export function buildSplitUserMemoryPrompt(opts: {
     injectedNodes,
   };
 
-  const emptyBlock = "# 关于你我记着的事\n目前还没记下你的个人偏好或日常习惯；聊到合适的空档时，可以像熟悉你的朋友那样自然了解一下，再用 remember_about_user 记下来。";
+  const emptyBlock = EMPTY_USER_MEMORY_STABLE_BLOCK;
   if (listed.nodes.length === 0) {
     return {
       block: `\n\n${emptyBlock}`,
@@ -644,9 +669,9 @@ export function buildSplitUserMemoryPrompt(opts: {
 
   const stableCoreLines: string[] = [];
   if (frozenCore.cleanLines.length) {
-    stableCoreLines.push("# 关于你我记着的事", ...frozenCore.cleanLines, boundaryLine);
+    stableCoreLines.push("# 关于你我记着的事", ...frozenCore.cleanLines);
   } else if (frozenCore.cleanFallbackLines.length) {
-    stableCoreLines.push("# 关于你我记着的事", ...frozenCore.cleanFallbackLines, boundaryLine);
+    stableCoreLines.push("# 关于你我记着的事", ...frozenCore.cleanFallbackLines);
   }
 
   const dynamicRecalledLines: string[] = [];
@@ -666,13 +691,13 @@ export function buildSplitUserMemoryPrompt(opts: {
   if (dynamicIds.length && !stableCoreLines.length) dynamicRecalledLines.push(boundaryLine);
 
   if (!frozenCore.lines.length && !frozenCore.fallbackLines.length && !dynamicIds.length) {
-    return { block: "", stableCoreBlock: stable(globalNodes.length ? "" : emptyBlock), dynamicRecalledBlock: "", memoryContext, nextCache: frozenCore };
+    return { block: "", stableCoreBlock: stable(globalNodes.length ? "" : emptyBlock, Boolean(structured)), dynamicRecalledBlock: "", memoryContext, nextCache: frozenCore };
   }
   legacyBlocks.push(boundaryLine);
 
   return {
     block: `\n\n${legacyBlocks.join("\n")}`,
-    stableCoreBlock: stable(globalNodes.length ? stableCoreLines.join("\n") : emptyBlock),
+    stableCoreBlock: stable(globalNodes.length ? stableCoreLines.join("\n") : emptyBlock, globalNodes.length > 0),
     dynamicRecalledBlock: fitMemoryLines(dynamicRecalledLines.join("\n"), TURN_MEMORY_BYTES),
     memoryContext,
     nextCache: frozenCore,

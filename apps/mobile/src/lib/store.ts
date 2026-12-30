@@ -20,6 +20,13 @@ import {
   type UserLifecycleState,
 } from "@herdr-pocket/protocol";
 import { fitPersistenceBudget } from "./persistenceBudget.ts";
+import {
+  MOBILE_PINNED_AGENTS_MAX,
+  MOBILE_RECENT_AGENTS_MAX,
+  normalizeAgentKeyList,
+  pushRecentAgentKey,
+  togglePinnedAgentKey,
+} from "./mobileQuickSessions.ts";
 import { normalizeMobileCompanionId } from "./mobileCompanion";
 import type { TermKeyLayout } from "./termkeys";
 import { clampTermFontSize, normalizeTermViewMode, type TermViewMode } from "./terminalZoom";
@@ -168,6 +175,8 @@ interface SettingsState {
   voiceprint: SavedVoiceprint | null;
   /** First-run real-UI walkthrough progress synced monotonically with the relay (0=new, 1=skipped, 2=done). */
   tutorialStatus: TutorialStatus;
+  /** Last active walkthrough step index persisted across Android Activity recreation (0..3). */
+  walkthroughStep: number;
   /** Opt-in experimental Mobile UI v3 (session hub, edge-to-edge navigation, assistant pulse). */
   mobileUiV3: boolean;
   /** Local by design: reordering one phone must not rearrange another device. */
@@ -187,8 +196,14 @@ interface SettingsState {
   statusIndicatorSkin: StatusIndicatorSkin;
   /** Selected agent icon theme ID (default `"default"`, Official brand vectors). */
   agentIconTheme: string;
+  /** Most recently opened agent keys on the current server (MRU order, persisted). */
+  recentAgentKeys: string[];
+  /** User-pinned agent keys on the current server (pin order, persisted). */
+  pinnedAgentKeys: string[];
   hydrated: boolean;
-  set: (patch: Partial<Omit<SettingsState, "set" | "hydrated">>) => void;
+  set: (patch: Partial<Omit<SettingsState, "set" | "hydrated" | "signOut" | "recordRecentAgentKey" | "togglePinnedAgentKey">>) => void;
+  recordRecentAgentKey: (key: string) => void;
+  togglePinnedAgentKey: (key: string) => void;
   signOut: () => void;
 }
 
@@ -233,6 +248,7 @@ export const useSettings = create<SettingsState>()(
       voiceFirstSpeaker: false,
       voiceprint: null,
       tutorialStatus: 0,
+      walkthroughStep: 0,
       mobileUiV3: false,
       phoneTabOrder: normalizePhoneOrder(null),
       confirmBrowserLinks: false,
@@ -243,10 +259,31 @@ export const useSettings = create<SettingsState>()(
       assistantCustomName: "",
       statusIndicatorSkin: DEFAULT_STATUS_INDICATOR_SKIN,
       agentIconTheme: DEFAULT_AGENT_ICON_THEME_ID,
+      recentAgentKeys: [],
+      pinnedAgentKeys: [],
       hydrated: false,
       set: (patch) =>
-        set({
+        set((prev) => ({
           ...patch,
+          ...("server" in patch && patch.server !== prev.server
+            ? {
+                recentAgentKeys:
+                  "recentAgentKeys" in patch
+                    ? normalizeAgentKeyList(patch.recentAgentKeys, MOBILE_RECENT_AGENTS_MAX)
+                    : [],
+                pinnedAgentKeys:
+                  "pinnedAgentKeys" in patch
+                    ? normalizeAgentKeyList(patch.pinnedAgentKeys, MOBILE_PINNED_AGENTS_MAX)
+                    : [],
+              }
+            : {
+                ...("recentAgentKeys" in patch
+                  ? { recentAgentKeys: normalizeAgentKeyList(patch.recentAgentKeys, MOBILE_RECENT_AGENTS_MAX) }
+                  : {}),
+                ...("pinnedAgentKeys" in patch
+                  ? { pinnedAgentKeys: normalizeAgentKeyList(patch.pinnedAgentKeys, MOBILE_PINNED_AGENTS_MAX) }
+                  : {}),
+              }),
           ...("companionId" in patch && typeof patch.companionId === "string" && patch.companionId
             ? isLiveAvatarId(patch.companionId)
               ? { companionId: patch.companionId }
@@ -288,20 +325,43 @@ export const useSettings = create<SettingsState>()(
           ...("termViewMode" in patch
             ? { termViewMode: normalizeTermViewMode(patch.termViewMode) }
             : {}),
+          ...("walkthroughStep" in patch
+            ? {
+                walkthroughStep:
+                  typeof patch.walkthroughStep === "number" && Number.isFinite(patch.walkthroughStep)
+                    ? Math.max(0, Math.min(3, Math.trunc(patch.walkthroughStep)))
+                    : 0,
+              }
+            : {}),
+        })),
+      recordRecentAgentKey: (key) =>
+        set((s) => {
+          const next = pushRecentAgentKey(s.recentAgentKeys, key, MOBILE_RECENT_AGENTS_MAX);
+          if (next.length === s.recentAgentKeys.length && next.every((item, idx) => item === s.recentAgentKeys[idx])) {
+            return s;
+          }
+          return { recentAgentKeys: next };
         }),
+      togglePinnedAgentKey: (key) =>
+        set((s) => ({
+          pinnedAgentKeys: togglePinnedAgentKey(s.pinnedAgentKeys, key, MOBILE_PINNED_AGENTS_MAX),
+        })),
       signOut: () =>
         set((s) => ({
           server: null,
           deviceId: null,
           deviceName: null,
           hostFilter: null,
+          walkthroughStep: 0,
+          recentAgentKeys: [],
+          pinnedAgentKeys: [],
           lastServer: s.server && !s.server.startsWith("mock://") ? s.server : s.lastServer,
         })),
     }),
     {
       name: "herdr-pocket.settings",
       storage: createJSONStorage(() => safeAsyncStorage),
-      partialize: ({ hydrated: _h, set: _s, signOut: _o, ...rest }) => rest,
+      partialize: ({ hydrated: _h, set: _s, signOut: _o, recordRecentAgentKey: _r, togglePinnedAgentKey: _p, ...rest }) => rest,
       onRehydrateStorage: () => (rehydrated) => {
         const rawCompanion = rehydrated?.companionId;
         const normalizedCompanion =
@@ -332,6 +392,12 @@ export const useSettings = create<SettingsState>()(
               ? clampTermFontSize(rehydrated.termFontSize)
               : null,
           termViewMode: normalizeTermViewMode(rehydrated?.termViewMode),
+          walkthroughStep:
+            typeof rehydrated?.walkthroughStep === "number" && Number.isFinite(rehydrated.walkthroughStep)
+              ? Math.max(0, Math.min(3, Math.trunc(rehydrated.walkthroughStep)))
+              : 0,
+          recentAgentKeys: normalizeAgentKeyList(rehydrated?.recentAgentKeys, MOBILE_RECENT_AGENTS_MAX),
+          pinnedAgentKeys: normalizeAgentKeyList(rehydrated?.pinnedAgentKeys, MOBILE_PINNED_AGENTS_MAX),
         });
       },
     },

@@ -1,4 +1,5 @@
 import { PhoneInviteCode } from "./PhoneInviteCode";
+import * as phoneSheets from "./phonePartnerSheets";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
@@ -2183,6 +2184,9 @@ export const TeaHouseModals = memo(function TeaHouseModals({
   includeFriendConfirm?: boolean;
 } = {}) {
   const toast = useToast();
+  const inviteHost = phoneSheets.usePhoneSheetHost("invite");
+  const syncHost = phoneSheets.usePhoneSheetHost("sync");
+  const resetHost = phoneSheets.usePhoneSheetHost("reset");
   const state = teaHouseStore.use((s) => s);
   const assistantCustomName = assistantAvatarStore.use((s) => s.customName);
   const deviceName = settingsStore.use((s) => s.deviceName);
@@ -2264,7 +2268,7 @@ export const TeaHouseModals = memo(function TeaHouseModals({
     if (!pasteLink.trim()) return;
     setBusyAction(true);
     try {
-      await previewTeaInviteLink(pasteLink.trim());
+      await (inviteHost ? phoneSheets.previewTeaInviteLink : previewTeaInviteLink)(pasteLink.trim());
       setPasteLink("");
     } catch (err) {
       toast((err instanceof Error && err.message) ? err.message : "解析邀请链接失败，请确认链接完整且未过期", true);
@@ -2294,7 +2298,7 @@ export const TeaHouseModals = memo(function TeaHouseModals({
   const handleDemoIncoming = async () => {
     setBusyAction(true);
     try {
-      await triggerDemoIncomingTeaInvite();
+      await (inviteHost ? phoneSheets.triggerDemoIncomingTeaInvite : triggerDemoIncomingTeaInvite)();
     } catch {
       toast("演示邀请失败", true);
     } finally {
@@ -2379,9 +2383,8 @@ export const TeaHouseModals = memo(function TeaHouseModals({
 
   return (
     <>
-      {/* Modal 1: Monochrome Minimal Hairline Universal Invite */}
       <PocketModal
-        open={state.inviteModalOpen}
+        open={state.inviteModalOpen} containedIn={inviteHost}
         onOpenChange={(open) => {
           if (!open) closeTeaInviteModal();
         }}
@@ -2575,10 +2578,8 @@ export const TeaHouseModals = memo(function TeaHouseModals({
         </div>
       </PocketModal>
 
-      {/* Modal 2: Compact Friend Invite Confirmation Card (omitted when root App overlay hosts the singleton) */}
       {includeFriendConfirm ? <TeaHouseFriendConfirmModal /> : null}
 
-      {/* Modal 3: Create Group Chat */}
       <PocketModal
         open={state.createGroupOpen}
         onOpenChange={setTeaCreateGroupOpen}
@@ -2643,9 +2644,8 @@ export const TeaHouseModals = memo(function TeaHouseModals({
         </div>
       </PocketModal>
 
-      {/* Modal 4: Secondary Sync & Security Settings */}
       <PocketModal
-        open={state.e2eeModalOpen}
+        open={state.e2eeModalOpen} containedIn={syncHost}
         onOpenChange={setTeaE2eeModalOpen}
         title="同步与安全设置"
         subtitle="好友私聊/群聊采用加密传输与本地密文存储；向助理咨询仅提交脱敏摘录，不走双方加密通道"
@@ -2755,7 +2755,7 @@ export const TeaHouseModals = memo(function TeaHouseModals({
                   disabled={resetBusy}
                   onClick={() => {
                     setTeaE2eeModalOpen(false);
-                    setTeaResetConfirmOpen(true);
+                    if (syncHost) phoneSheets.openReset(); else setTeaResetConfirmOpen(true);
                   }}
                 >
                   清空旧记录并重置身份
@@ -2769,9 +2769,8 @@ export const TeaHouseModals = memo(function TeaHouseModals({
         </div>
       </PocketModal>
 
-      {/* Modal 5: Confirm Destructive Local Re-Initialization (only when cloud vault has real social data) */}
       <PocketModal
-        open={state.resetConfirmOpen}
+        open={state.resetConfirmOpen} containedIn={resetHost}
         onOpenChange={(open) => {
           if (!resetBusy) setTeaResetConfirmOpen(open);
         }}
@@ -2818,6 +2817,7 @@ export const TeaHouseModals = memo(function TeaHouseModals({
  */
 export const TeaHouseFriendConfirmModal = memo(function TeaHouseFriendConfirmModal({ onAccepted }: { onAccepted?: (roomId:string) => void } = {}) {
   const toast = useToast();
+  const confirmHost = phoneSheets.usePhoneSheetHost("confirm");
   const confirmInvite = teaHouseStore.use((s) => s.confirmInvite);
   const inviteEnablePromptUrl = teaHouseStore.use((s) => s.inviteEnablePromptUrl);
   const incomingInviteError = teaHouseStore.use((s) => s.incomingInviteError);
@@ -2872,7 +2872,7 @@ export const TeaHouseFriendConfirmModal = memo(function TeaHouseFriendConfirmMod
 
   return (
     <PocketModal
-      open={showConfirm || showEnablePrompt}
+      open={showConfirm || showEnablePrompt} containedIn={showConfirm ? confirmHost : undefined}
       onOpenChange={(open) => {
         if (!open && !busy) {
           if (showConfirm) dismissPendingTeaInvite();

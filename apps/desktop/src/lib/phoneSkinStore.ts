@@ -371,6 +371,8 @@ export interface PhoneSkinTryOnDraft {
 
 export interface PhoneSkinState {
   installedIds: string[];
+  /** A first launch and an explicit choice of the first catalogue item are different. */
+  globalSkinChosen: boolean;
   globalSkinId: string;
   perAssistantSkinId: Record<string, string>;
   globalCustomization: PhoneSkinCustomization;
@@ -383,13 +385,14 @@ export interface PhoneSkinState {
 
 type PersistedSkinSlice = Pick<
   PhoneSkinState,
-  "installedIds" | "globalSkinId" | "perAssistantSkinId" | "globalCustomization" | "perAssistantCustomization"
+  "installedIds" | "globalSkinChosen" | "globalSkinId" | "perAssistantSkinId" | "globalCustomization" | "perAssistantCustomization"
 >;
 
 function readPersistedSkinState(): PersistedSkinSlice {
   const builtinIds = BUILTIN_PHONE_SKINS.map((s) => s.id);
   const empty: PersistedSkinSlice = {
     installedIds: builtinIds,
+    globalSkinChosen: false,
     globalSkinId: DEFAULT_PHONE_SKIN_ID,
     perAssistantSkinId: {},
     globalCustomization: {},
@@ -422,6 +425,8 @@ function readPersistedSkinState(): PersistedSkinSlice {
     }
     return {
       installedIds,
+      // Preserve legacy user selections even when the chosen item was AT-01.
+      globalSkinChosen: parsed.globalSkinChosen ?? (parsed.globalSkinId === globalSkinId),
       globalSkinId,
       perAssistantSkinId,
       globalCustomization: sanitizePhoneSkinCustomization(parsed.globalCustomization),
@@ -439,6 +444,7 @@ function persistSkinState(s: PhoneSkinState): void {
       STORAGE_KEY,
       JSON.stringify({
         installedIds: s.installedIds,
+        globalSkinChosen: s.globalSkinChosen,
         globalSkinId: s.globalSkinId,
         perAssistantSkinId: s.perAssistantSkinId,
         globalCustomization: s.globalCustomization,
@@ -477,6 +483,16 @@ function resolveSavedCustomizationOverride(assistantId: string, state: PhoneSkin
   if (assistantId in state.perAssistantCustomization) return state.perAssistantCustomization[assistantId] ?? {};
   if (assistantId in state.perAssistantSkinId) return {};
   return state.globalCustomization ?? {};
+}
+
+export function usesStandardPhoneFinish(assistantId: string, state = phoneSkinStore.get()): boolean {
+  if (state.globalSkinChosen || state.globalSkinId !== DEFAULT_PHONE_SKIN_ID ||
+      state.perAssistantSkinId[assistantId] || state.perAssistantCustomization[assistantId] ||
+      Object.keys(state.globalCustomization).length) return false;
+  if (state.tryOnHoldOriginal) return true;
+  return state.tryOnTargetAssistantId === null
+    ? !state.tryOnSkinId
+    : state.tryOnTargetAssistantId !== assistantId || !state.tryOnDraft;
 }
 
 export function resolveEffectivePhoneSkin(assistantId: string, state = phoneSkinStore.get()): PhoneSkinDefinition {
@@ -575,7 +591,8 @@ export function commitPhoneSkinTryOn(mode: "assistant" | "global" | "follow"): v
     const cleanCustom = sanitizePhoneSkinCustomization(draft.customization);
     const installedIds = s.installedIds.includes(skin.id) ? s.installedIds : [...s.installedIds, skin.id];
     if (mode === "global") {
-      const next: PhoneSkinState = { ...s, installedIds, globalSkinId: skin.id, globalCustomization: cleanCustom, ...CLEAR_TRY_ON };
+      const next: PhoneSkinState = { ...s, installedIds, globalSkinChosen: true,
+        globalSkinId: skin.id, globalCustomization: cleanCustom, ...CLEAR_TRY_ON };
       persistSkinState(next);
       return next;
     }
@@ -610,6 +627,7 @@ export function setGlobalDefaultPhoneSkin(skinId: string, customization?: PhoneS
     const next: PhoneSkinState = {
       ...s,
       installedIds,
+      globalSkinChosen: true,
       globalSkinId: skin.id,
       globalCustomization: customization !== undefined ? sanitizePhoneSkinCustomization(customization) : {},
       ...CLEAR_TRY_ON,
@@ -672,6 +690,7 @@ export function uninstallPhoneSkin(skinId: string): void {
     const dropDraft = s.tryOnDraft?.skinId === skinId;
     const next: PhoneSkinState = {
       installedIds,
+      globalSkinChosen: s.globalSkinId !== skinId && s.globalSkinChosen,
       globalSkinId,
       perAssistantSkinId,
       globalCustomization: s.globalSkinId === skinId ? {} : s.globalCustomization,

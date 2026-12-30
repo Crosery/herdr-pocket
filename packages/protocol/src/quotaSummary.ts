@@ -54,8 +54,11 @@ export interface QuotaAlertItem {
   providerTitle: string;
   source?: string;
   account?: string;
+  accountKey?: string;
+  workspaceKey?: string;
   hostId?: string;
   hostName?: string;
+  hostIds?: string[];
   hostNames?: string[];
   windowLabel: string;
   remainPct: number;
@@ -75,11 +78,20 @@ export interface HostQuotaGroupBar {
   remainText: string;
   resetAt?: number;
   resetText: string;
+  resetElapsed?: boolean;
+  effectiveRemainPct?: number;
+  constrainedByLabel?: string;
+  constrainedUntilAt?: number;
   account?: string;
+  accountKey?: string;
+  workspaceKey?: string;
+  sampledAt?: number;
+  lastSuccessAt?: number;
   note?: string;
   windowMinutes?: number;
   hostId?: string;
   hostName?: string;
+  hostIds?: string[];
   hostNames?: string[];
   stale?: boolean;
   focusTier?: QuotaFocusTier;
@@ -96,8 +108,13 @@ export interface HostQuotaProviderGroup {
   title: string;
   source?: string;
   account?: string;
+  accountKey?: string;
+  workspaceKey?: string;
+  lastSuccessAt?: number;
+  constrainedUntilAt?: number;
   hostId?: string;
   hostName?: string;
+  hostIds?: string[];
   hostNames?: string[];
   stale?: boolean;
   minRemainPct: number;
@@ -106,7 +123,6 @@ export interface HostQuotaProviderGroup {
   alertSeverity: QuotaAlertSeverity | null;
   primaryResetText: string;
   bars: HostQuotaGroupBar[];
-  /** Secondary/third-party quota buckets preserved for optional expansion without polluting primary bars or alerts. */
   secondaryBars?: HostQuotaGroupBar[];
 }
 
@@ -762,25 +778,52 @@ export function resolveQuotaProvidersForAgent(harness?: string, model?: string):
   return [];
 }
 
-/**
- * Pure countdown formatter for a quota window reset timestamp.
- * Accepts explicit `nowMs` (defaulting to `Date.now()`) for deterministic testing across any clock skew.
- */
+const MASKED_ACCOUNT_RE = /\*{3,}/;
+const RESET_ELAPSED_DISPLAY_GRACE_MS = 60_000;
+const RESET_COUNTDOWN_ELAPSED_MS = 15 * 60_000;
+
+/** Deterministic portable non-secret identity hash (`acct:<24hex>`) for account/workspace disambiguation. */
+export function deriveQuotaIdentityKey(scope: string, rawIdentifier?: string | null, workspace?: string | null): string | undefined {
+  const cleanId = typeof rawIdentifier === "string" ? rawIdentifier.trim().toLowerCase() : "";
+  const cleanWs = typeof workspace === "string" ? workspace.trim().toLowerCase() : "";
+  if (!cleanId && !cleanWs) return undefined;
+  const input = `${scope.trim().toLowerCase()}|${cleanId}|${cleanWs}`;
+  let h1 = 0xcbf29ce484222325n, h2 = 0x100000001b3n ^ 0x9e3779b97f4a7c15n;
+  const P1 = 0x100000001b3n, P2 = 0x100000001b5n, M = 0xffffffffffffffffn;
+  for (let i = 0; i < input.length; i += 1) {
+    const c = BigInt(input.charCodeAt(i));
+    h1 = ((h1 ^ c) * P1) & M;
+    h2 = ((h2 ^ (c + BigInt(i * 31))) * P2) & M;
+  }
+  return `acct:${h1.toString(16).padStart(16, "0")}${h2.toString(16).padStart(16, "0").slice(0, 8)}`;
+}
+
+/** Pure countdown formatter for a quota window reset timestamp. */
 export function formatQuotaResetCountdown(resetAt?: number, nowMs: number = Date.now()): string {
   if (typeof resetAt !== "number" || !Number.isFinite(resetAt) || resetAt <= 0) return "";
   if (typeof nowMs !== "number" || !Number.isFinite(nowMs)) return "";
   const remainingMs = resetAt - nowMs;
+  if (remainingMs <= -RESET_COUNTDOWN_ELAPSED_MS) return "已过重置";
   if (remainingMs <= 0) return "即将重置";
   const totalMinutes = Math.max(MIN_COUNTDOWN_MINUTES, Math.round(remainingMs / MS_PER_MINUTE));
   if (totalMinutes < MINUTES_PER_HOUR) return `${totalMinutes}m`;
   const totalHours = Math.floor(totalMinutes / MINUTES_PER_HOUR);
   const remMinutes = totalMinutes % MINUTES_PER_HOUR;
-  if (totalHours < HOURS_PER_DAY) {
-    return remMinutes > 0 ? `${totalHours}h${remMinutes}m` : `${totalHours}h`;
-  }
+  if (totalHours < HOURS_PER_DAY) return remMinutes > 0 ? `${totalHours}h${remMinutes}m` : `${totalHours}h`;
   const totalDays = Math.floor(totalHours / HOURS_PER_DAY);
   const remHours = totalHours % HOURS_PER_DAY;
   return remHours > 0 ? `${totalDays}d${remHours}h` : `${totalDays}d`;
+}
+
+/** User-facing reset display formatter separating elapsed reset (>60s past) from imminent/upcoming reset. */
+export function formatQuotaResetDisplay(resetAt?: number, nowMs: number = Date.now()): string {
+  if (typeof resetAt !== "number" || !Number.isFinite(resetAt) || resetAt <= 0) return "";
+  if (typeof nowMs !== "number" || !Number.isFinite(nowMs)) return "";
+  const remainingMs = resetAt - nowMs;
+  if (remainingMs <= -RESET_ELAPSED_DISPLAY_GRACE_MS) return "已过重置 · 待刷新";
+  if (remainingMs <= 0) return "即将重置";
+  const countdown = formatQuotaResetCountdown(resetAt, nowMs);
+  return countdown ? `${countdown} 后重置` : "";
 }
 
 function normalizeSourceKey(source?: string): string {
@@ -2146,24 +2189,16 @@ interface MergedMultiHostBarRecord {
   firstSeen: number;
 }
 
-function shouldReplaceMergedBar(
-  cur: MergedMultiHostBarRecord,
-  cand: MergedMultiHostBarRecord,
-): boolean {
-  if (cand.updatedAt !== cur.updatedAt) {
-    return cand.updatedAt > cur.updatedAt;
-  }
-  if (cand.remainPct !== cur.remainPct) {
-    return cand.remainPct < cur.remainPct;
-  }
-  if (cand.hostId !== cur.hostId) {
-    return cand.hostId.localeCompare(cur.hostId) < 0;
-  }
+function shouldReplaceMergedBar(cur: MergedMultiHostBarRecord, cand: MergedMultiHostBarRecord): boolean {
+  const curStale = Boolean((cur.bar as { stale?: boolean }).stale);
+  const candStale = Boolean((cand.bar as { stale?: boolean }).stale);
+  if (curStale !== candStale) return curStale;
+  if (cand.updatedAt !== cur.updatedAt) return cand.updatedAt > cur.updatedAt;
+  if (cand.remainPct !== cur.remainPct) return cand.remainPct < cur.remainPct;
+  if (cand.hostId !== cur.hostId) return cand.hostId.localeCompare(cur.hostId) < 0;
   const curIsAgg = AGGREGATOR_QUOTA_SOURCES.has(normalizeSourceKey(cur.bar.source));
   const candIsAgg = AGGREGATOR_QUOTA_SOURCES.has(normalizeSourceKey(cand.bar.source));
-  if (curIsAgg !== candIsAgg) {
-    return !candIsAgg;
-  }
+  if (curIsAgg !== candIsAgg) return !candIsAgg;
   if (cur.bar.resetAt === undefined && cand.bar.resetAt !== undefined) return true;
   if (cur.bar.windowMinutes === undefined && cand.bar.windowMinutes !== undefined) return true;
   return false;
@@ -2176,24 +2211,17 @@ interface MergedAccountRecord {
   firstSeen: number;
 }
 
-function shouldReplaceMergedAccount(
-  cur: MergedAccountRecord,
-  cand: MergedAccountRecord,
-): boolean {
+function shouldReplaceMergedAccount(cur: MergedAccountRecord, cand: MergedAccountRecord): boolean {
   const curRank = SUBSCRIPTION_ACCOUNT_STATUS_RANK[cur.account.status];
   const candRank = SUBSCRIPTION_ACCOUNT_STATUS_RANK[cand.account.status];
-  if (candRank !== curRank) {
-    return candRank < curRank;
-  }
-  if (cand.updatedAt !== cur.updatedAt) {
-    return cand.updatedAt > cur.updatedAt;
-  }
+  if (candRank !== curRank) return candRank < curRank;
+  const curStale = Boolean((cur.account as { stale?: boolean }).stale);
+  const candStale = Boolean((cand.account as { stale?: boolean }).stale);
+  if (curStale !== candStale) return curStale;
+  if (cand.updatedAt !== cur.updatedAt) return cand.updatedAt > cur.updatedAt;
   const curHostId = cur.account.hostId ?? "";
   const candHostId = cand.account.hostId ?? "";
-  if (candHostId !== curHostId) {
-    return candHostId.localeCompare(curHostId) < 0;
-  }
-  return false;
+  return candHostId !== curHostId ? candHostId.localeCompare(curHostId) < 0 : false;
 }
 
 /**
@@ -2280,53 +2308,37 @@ export function aggregateMultiHostQuotas(
       for (const rawBar of rawInput.quotas) {
         if (!isValidQuotaBar(rawBar)) continue;
         const usedPct = roundTenths(clampPct(rawBar.usedPct));
+        const rawAccountStr = typeof rawBar.account === "string" ? rawBar.account.trim() : "";
         const account = sanitizeAccountLabel(rawBar.account);
         const note = sanitizeQuotaText(rawBar.note);
-        const source =
-          normalizeHostField(rawBar.source) ??
-          normalizeHostField((rawBar as { sourceId?: string }).sourceId);
-        const resetAt =
-          typeof rawBar.resetAt === "number" &&
-          Number.isFinite(rawBar.resetAt) &&
-          rawBar.resetAt > 0
-            ? rawBar.resetAt
+        const source = normalizeHostField(rawBar.source) ?? normalizeHostField((rawBar as { sourceId?: string }).sourceId);
+        const provNorm = normalizeQuotaProviderKey(rawBar.provider) || rawBar.provider.trim().toLowerCase();
+        const explicitWsKey = normalizeHostField(rawBar.workspaceKey);
+        const explicitAccKey = normalizeHostField(rawBar.accountKey);
+        const derivedAccKey =
+          !explicitAccKey && account && rawAccountStr && !MASKED_ACCOUNT_RE.test(rawAccountStr)
+            ? deriveQuotaIdentityKey(provNorm, rawAccountStr, explicitWsKey)
             : undefined;
-        const windowMinutes =
-          typeof rawBar.windowMinutes === "number" &&
-          Number.isFinite(rawBar.windowMinutes) &&
-          rawBar.windowMinutes > 0
-            ? rawBar.windowMinutes
-            : undefined;
-
-        if (source) {
-          hostEntry.sources.push(source);
-          globalSources.push(source);
-        }
-
+        const accountKey = explicitAccKey ?? derivedAccKey;
+        const resetAt = typeof rawBar.resetAt === "number" && Number.isFinite(rawBar.resetAt) && rawBar.resetAt > 0 ? rawBar.resetAt : undefined;
+        const windowMinutes = typeof rawBar.windowMinutes === "number" && Number.isFinite(rawBar.windowMinutes) && rawBar.windowMinutes > 0 ? rawBar.windowMinutes : undefined;
+        const sampledAt = typeof rawBar.sampledAt === "number" && Number.isFinite(rawBar.sampledAt) && rawBar.sampledAt > 0 ? rawBar.sampledAt : undefined;
+        const lastSuccessAt = typeof rawBar.lastSuccessAt === "number" && Number.isFinite(rawBar.lastSuccessAt) && rawBar.lastSuccessAt > 0 ? rawBar.lastSuccessAt : undefined;
+        if (source) { hostEntry.sources.push(source); globalSources.push(source); }
         const rawBarStale = Boolean((rawBar as { stale?: boolean }).stale);
-        const rawFocusTier =
-          rawBar.focusTier === "primary" || rawBar.focusTier === "secondary"
-            ? rawBar.focusTier
-            : undefined;
+        const rawFocusTier = rawBar.focusTier === "primary" || rawBar.focusTier === "secondary" ? rawBar.focusTier : undefined;
         const rawOriginProvider = normalizeHostField(rawBar.originProvider);
         const legacySecondaryAgy = !rawFocusTier && isLegacySecondaryAntigravityBar({ ...rawBar, source });
         const effectiveFocusTier = rawFocusTier ?? (legacySecondaryAgy ? "secondary" : undefined);
-        const effectiveOriginProvider =
-          rawOriginProvider ?? (legacySecondaryAgy ? "antigravity" : undefined);
+        const effectiveOriginProvider = rawOriginProvider ?? (legacySecondaryAgy ? "antigravity" : undefined);
         hostEntry.quotas.push({
-          provider: rawBar.provider.trim(),
-          label: typeof rawBar.label === "string" ? rawBar.label.trim() : "",
-          usedPct,
-          ...(account ? { account } : {}),
-          ...(resetAt !== undefined ? { resetAt } : {}),
-          ...(note ? { note } : {}),
-          ...(windowMinutes !== undefined ? { windowMinutes } : {}),
-          ...(source ? { source } : {}),
-          ...(effectiveFocusTier ? { focusTier: effectiveFocusTier } : {}),
-          ...(effectiveOriginProvider ? { originProvider: effectiveOriginProvider } : {}),
-          ...(rawBarStale ? { stale: true } : {}),
-          hostId: hostEntry.hostId,
-          hostName: hostEntry.hostName,
+          provider: rawBar.provider.trim(), label: typeof rawBar.label === "string" ? rawBar.label.trim() : "", usedPct,
+          ...(account ? { account } : {}), ...(accountKey ? { accountKey } : {}), ...(explicitWsKey ? { workspaceKey: explicitWsKey } : {}),
+          ...(sampledAt !== undefined ? { sampledAt } : {}), ...(lastSuccessAt !== undefined ? { lastSuccessAt } : {}),
+          ...(resetAt !== undefined ? { resetAt } : {}), ...(note ? { note } : {}), ...(windowMinutes !== undefined ? { windowMinutes } : {}),
+          ...(source ? { source } : {}), ...(effectiveFocusTier ? { focusTier: effectiveFocusTier } : {}),
+          ...(effectiveOriginProvider ? { originProvider: effectiveOriginProvider } : {}), ...(rawBarStale ? { stale: true } : {}),
+          hostId: hostEntry.hostId, hostName: hostEntry.hostName,
         } as AgentQuotaBar);
       }
     }
@@ -2339,49 +2351,37 @@ export function aggregateMultiHostQuotas(
         if (!providerRaw && !sourceRaw) continue;
         const provider = providerRaw ?? sourceRaw!;
         const source = sourceRaw ?? providerRaw!;
+        const rawAccountStr = typeof rawAcc.account === "string" ? rawAcc.account.trim() : "";
         const account = sanitizeAccountLabel(rawAcc.account);
         const plan = sanitizeQuotaText(rawAcc.plan);
         const statusNote = sanitizeQuotaText(rawAcc.statusNote);
         const balanceText = sanitizeQuotaText(rawAcc.balanceText);
         const status = normalizeSubscriptionAccountStatus(rawAcc.status);
-        const quotaCount =
-          typeof rawAcc.quotaCount === "number" &&
-          Number.isFinite(rawAcc.quotaCount) &&
-          rawAcc.quotaCount >= 0
-            ? Math.floor(rawAcc.quotaCount)
-            : 0;
-        const sanitizedId =
-          sanitizeQuotaText(rawAcc.id) ??
-          `${normalizeQuotaProviderKey(provider) || provider.toLowerCase()}:${normalizeSourceKey(source)}:${account ?? hostEntry.hostId}`;
-
-        hostEntry.sources.push(source);
-        globalSources.push(source);
-
+        const quotaCount = typeof rawAcc.quotaCount === "number" && Number.isFinite(rawAcc.quotaCount) && rawAcc.quotaCount >= 0 ? Math.floor(rawAcc.quotaCount) : 0;
+        const sanitizedId = sanitizeQuotaText(rawAcc.id) ?? `${normalizeQuotaProviderKey(provider) || provider.toLowerCase()}:${normalizeSourceKey(source)}:${account ?? hostEntry.hostId}`;
+        hostEntry.sources.push(source); globalSources.push(source);
         const rawAccStale = Boolean((rawAcc as { stale?: boolean }).stale);
-        const rawAccountKey = normalizeHostField(rawAcc.accountKey);
-        const rawLastSeenAt =
-          typeof rawAcc.lastSeenAt === "number" &&
-          Number.isFinite(rawAcc.lastSeenAt) &&
-          rawAcc.lastSeenAt > 0
-            ? rawAcc.lastSeenAt
+        const explicitWsKey = normalizeHostField(rawAcc.workspaceKey);
+        const explicitAccKey = normalizeHostField(rawAcc.accountKey);
+        const provNorm = normalizeQuotaProviderKey(provider) || provider.toLowerCase();
+        const derivedAccKey =
+          !explicitAccKey && account && rawAccountStr && !MASKED_ACCOUNT_RE.test(rawAccountStr)
+            ? deriveQuotaIdentityKey(provNorm, rawAccountStr, explicitWsKey)
             : undefined;
+        const rawAccountKey = explicitAccKey ?? derivedAccKey;
+        const rawLastSeenAt = typeof rawAcc.lastSeenAt === "number" && Number.isFinite(rawAcc.lastSeenAt) && rawAcc.lastSeenAt > 0 ? rawAcc.lastSeenAt : undefined;
+        const rawSampledAt = typeof rawAcc.sampledAt === "number" && Number.isFinite(rawAcc.sampledAt) && rawAcc.sampledAt > 0 ? rawAcc.sampledAt : undefined;
+        const rawLastSuccessAt = typeof rawAcc.lastSuccessAt === "number" && Number.isFinite(rawAcc.lastSuccessAt) && rawAcc.lastSuccessAt > 0 ? rawAcc.lastSuccessAt : undefined;
         hostEntry.accounts.push({
-          id: sanitizedId,
-          provider,
-          source,
-          ...(account ? { account } : {}),
-          ...(rawAccountKey ? { accountKey: rawAccountKey } : {}),
+          id: sanitizedId, provider, source,
+          ...(account ? { account } : {}), ...(rawAccountKey ? { accountKey: rawAccountKey } : {}), ...(explicitWsKey ? { workspaceKey: explicitWsKey } : {}),
           ...(rawAcc.isActive !== undefined ? { isActive: Boolean(rawAcc.isActive) } : {}),
           ...(rawAcc.switchable !== undefined ? { switchable: Boolean(rawAcc.switchable) } : {}),
           ...(rawLastSeenAt !== undefined ? { lastSeenAt: rawLastSeenAt } : {}),
-          ...(plan ? { plan } : {}),
-          status,
-          ...(statusNote ? { statusNote } : {}),
-          ...(balanceText ? { balanceText } : {}),
-          ...(rawAccStale ? { stale: true } : {}),
-          quotaCount,
-          hostId: hostEntry.hostId,
-          hostName: hostEntry.hostName,
+          ...(rawSampledAt !== undefined ? { sampledAt: rawSampledAt } : {}),
+          ...(rawLastSuccessAt !== undefined ? { lastSuccessAt: rawLastSuccessAt } : {}),
+          ...(plan ? { plan } : {}), status, ...(statusNote ? { statusNote } : {}), ...(balanceText ? { balanceText } : {}),
+          ...(rawAccStale ? { stale: true } : {}), quotaCount, hostId: hostEntry.hostId, hostName: hostEntry.hostName,
         } as HostSubscriptionAccount);
       }
     }
@@ -2408,64 +2408,81 @@ export function aggregateMultiHostQuotas(
     accountCount: h.accounts.length,
   }));
 
-  // 2. Cross-host bar deduplication & attribution (zero magic time windows).
+  // 2. Cross-host bar deduplication & attribution: merge ONLY on real stable identity
+  // (explicit/derived `accountKey` + `workspaceKey`), falling back conservatively to per-host separation.
   const mergedBarMap = new Map<string, MergedMultiHostBarRecord>();
   let barSeq = 0;
 
   for (const host of normalizedHosts) {
-    for (const bar of host.quotas) {
-      const firstSeen = barSeq;
-      barSeq += 1;
+    // Inherit unique same-host ledger accountKey/workspaceKey onto matching bars that omitted it
+    // (including multi-provider aggregator groups such as Antigravity where secondary Claude/GPT bars
+    // share the same `(groupId, source, account)` ledger identity as the primary Gemini account).
+    const hostLedgerIdentity = new Map<string, { accountKey?: string; workspaceKey?: string } | null>();
+    const hostGroupLedgerIdentity = new Map<string, { accountKey?: string; workspaceKey?: string } | null>();
+    const recordLedgerHint = (
+      map: Map<string, { accountKey?: string; workspaceKey?: string } | null>,
+      key: string,
+      hint: { accountKey?: string; workspaceKey?: string },
+    ) => {
+      const prev = map.get(key);
+      if (prev === undefined) map.set(key, hint);
+      else if (prev && (prev.accountKey !== hint.accountKey || prev.workspaceKey !== hint.workspaceKey)) map.set(key, null);
+    };
+    for (const acc of host.accounts) {
+      if (!acc.accountKey && !acc.workspaceKey) continue;
+      const pKey = normalizeQuotaProviderKey(acc.provider) || acc.provider.trim().toLowerCase();
+      const sKey = normalizeSourceKey(acc.source) || pKey;
+      const acctLow = (acc.account ?? "").toLowerCase();
+      const hint = { accountKey: acc.accountKey, workspaceKey: acc.workspaceKey };
+      recordLedgerHint(hostLedgerIdentity, `${pKey}|${sKey}|${acctLow}`, hint);
+      const accDesc = resolveStatusBarGroupDescriptor({ provider: acc.provider, source: acc.source, label: "", usedPct: 0 });
+      recordLedgerHint(hostGroupLedgerIdentity, `${accDesc.id}|${sKey}|${acctLow}`, hint);
+    }
 
-      const descriptor = resolveStatusBarGroupDescriptor(bar);
-      const barProviderKey =
-        normalizeQuotaProviderKey(bar.provider) || bar.provider.trim().toLowerCase();
+    for (const rawHostBar of host.quotas) {
+      const firstSeen = barSeq++;
+      const descriptor = resolveStatusBarGroupDescriptor(rawHostBar);
+      const barProviderKey = normalizeQuotaProviderKey(rawHostBar.provider) || rawHostBar.provider.trim().toLowerCase();
+      const barSourceKey = normalizeSourceKey(rawHostBar.source) || barProviderKey;
+      const acctLow = (rawHostBar.account ?? "").toLowerCase();
+      const ledgerHint =
+        hostLedgerIdentity.get(`${barProviderKey}|${barSourceKey}|${acctLow}`) ??
+        hostGroupLedgerIdentity.get(`${descriptor.id}|${barSourceKey}|${acctLow}`);
+      const resolvedAccountKey = rawHostBar.accountKey ?? ledgerHint?.accountKey;
+      const resolvedWorkspaceKey = rawHostBar.workspaceKey ?? ledgerHint?.workspaceKey;
+      const bar: AgentQuotaBar =
+        resolvedAccountKey !== rawHostBar.accountKey || resolvedWorkspaceKey !== rawHostBar.workspaceKey
+          ? { ...rawHostBar, ...(resolvedAccountKey ? { accountKey: resolvedAccountKey } : {}), ...(resolvedWorkspaceKey ? { workspaceKey: resolvedWorkspaceKey } : {}) }
+          : rawHostBar;
+
       const win = classifyQuotaWindow(bar.label);
       const winKey = normalizeMultiHostWindowKey(bar, win);
       const remainPct = roundTenths(clampPct(PCT_MAX - bar.usedPct));
-      const accountKey = bar.account ? bar.account.toLowerCase() : "";
-      const hasExactReset =
-        typeof bar.resetAt === "number" && Number.isFinite(bar.resetAt) && bar.resetAt > 0;
-
-      const dedupKey = accountKey
-        ? `${descriptor.id}|${barProviderKey}|acct:${accountKey}|${winKey}`
-        : hasExactReset
-          ? `${descriptor.id}|${barProviderKey}|exact:${bar.usedPct}|${bar.resetAt}|${winKey}`
-          : `${descriptor.id}|${barProviderKey}|host:${host.hostId}|${winKey}`;
+      const identityToken = resolvedAccountKey
+        ? `id:${resolvedAccountKey}${resolvedWorkspaceKey ? `|ws:${resolvedWorkspaceKey}` : ""}`
+        : bar.account
+          ? `acct:${bar.account.toLowerCase()}`
+          : `host:${host.hostId}`;
+      const dedupKey = `${descriptor.id}|${barProviderKey}|${identityToken}|${winKey}`;
+      const barUpdatedAt = bar.lastSuccessAt ?? bar.sampledAt ?? host.updatedAt;
 
       const candidate: MergedMultiHostBarRecord = {
-        bar,
-        descriptor,
-        barProviderKey,
-        win,
-        updatedAt: host.updatedAt,
-        remainPct,
-        hostId: host.hostId,
-        hostName: host.hostName,
-        hostIds: [host.hostId],
-        hostNames: [host.hostName],
-        sources: bar.source ? [bar.source] : [],
-        firstSeen,
+        bar, descriptor, barProviderKey, win, updatedAt: barUpdatedAt, remainPct,
+        hostId: host.hostId, hostName: host.hostName, hostIds: [host.hostId], hostNames: [host.hostName],
+        sources: bar.source ? [bar.source] : [], firstSeen,
       };
 
       const existing = mergedBarMap.get(dedupKey);
-      if (!existing) {
-        mergedBarMap.set(dedupKey, candidate);
-        continue;
-      }
-
+      if (!existing) { mergedBarMap.set(dedupKey, candidate); continue; }
       const replace = shouldReplaceMergedBar(existing, candidate);
       const winner = replace ? candidate : existing;
       const loser = replace ? existing : candidate;
-
       const nextBar: AgentQuotaBar =
         winner.bar.windowMinutes === undefined && loser.bar.windowMinutes !== undefined
           ? { ...winner.bar, windowMinutes: loser.bar.windowMinutes }
           : winner.bar;
-
       mergedBarMap.set(dedupKey, {
-        ...winner,
-        bar: nextBar,
+        ...winner, bar: nextBar,
         hostIds: mergeUniqueStrings(existing.hostIds, candidate.hostIds),
         hostNames: mergeUniqueStrings(existing.hostNames, candidate.hostNames),
         sources: mergeUniqueStrings(existing.sources, candidate.sources),
@@ -2492,18 +2509,26 @@ export function aggregateMultiHostQuotas(
   }> = [];
 
   for (const [baseId, records] of recordsByBaseId.entries()) {
-    // Identify single-host explicit accounts within this provider group so an unlabelled sibling bar
-    // on the exact same single host attaches cleanly instead of fragmenting single-host groups (e.g. AGY).
     const accountsBySingleHost = new Map<string, Set<string>>();
+    const windowsByHostAccount = new Map<string, Set<string>>();
     for (const rec of records) {
-      if (rec.hostIds.length === 1 && rec.bar.account) {
-        const hid = rec.hostIds[0]!;
-        let set = accountsBySingleHost.get(hid);
-        if (!set) {
-          set = new Set();
-          accountsBySingleHost.set(hid, set);
+      if (rec.hostIds.length === 1) {
+        const idTag = rec.bar.accountKey
+          ? `id:${rec.bar.accountKey}${rec.bar.workspaceKey ? `|ws:${rec.bar.workspaceKey}` : ""}`
+          : rec.bar.account
+            ? `acct:${rec.bar.account.toLowerCase()}`
+            : undefined;
+        if (idTag) {
+          const hid = rec.hostIds[0]!;
+          let set = accountsBySingleHost.get(hid);
+          if (!set) { set = new Set(); accountsBySingleHost.set(hid, set); }
+          set.add(idTag);
+          const winKey = normalizeMultiHostWindowKey(rec.bar, rec.win);
+          const wk = `${hid}\0${idTag}`;
+          let wset = windowsByHostAccount.get(wk);
+          if (!wset) { wset = new Set(); windowsByHostAccount.set(wk, wset); }
+          wset.add(winKey);
         }
-        set.add(rec.bar.account.toLowerCase());
       }
     }
 
@@ -2518,177 +2543,148 @@ export function aggregateMultiHostQuotas(
     const subBuckets = new Map<string, MultiHostSubBucket>();
     for (const rec of records) {
       let subKey: string;
-      if (rec.bar.account) {
+      if (rec.bar.accountKey) {
+        subKey = `id:${rec.bar.accountKey}${rec.bar.workspaceKey ? `|ws:${rec.bar.workspaceKey}` : ""}`;
+      } else if (rec.bar.account) {
         subKey = `acct:${rec.bar.account.toLowerCase()}`;
       } else if (rec.hostIds.length === 1) {
         const hid = rec.hostIds[0]!;
         const singleAccounts = accountsBySingleHost.get(hid);
-        subKey =
-          singleAccounts && singleAccounts.size === 1
-            ? `acct:${[...singleAccounts][0]!}`
-            : `hosts:${hid}`;
+        const onlyId = singleAccounts && singleAccounts.size === 1 ? [...singleAccounts][0]! : undefined;
+        const winKey = normalizeMultiHostWindowKey(rec.bar, rec.win);
+        const conflictsWithKeyed = Boolean(onlyId && windowsByHostAccount.get(`${hid}\0${onlyId}`)?.has(winKey));
+        subKey = onlyId && !conflictsWithKeyed ? onlyId : `hosts:${hid}`;
       } else {
         subKey = `hosts:${rec.hostIds.join(",")}`;
       }
 
       let sub = subBuckets.get(subKey);
-      if (!sub) {
-        sub = {
-          subKey,
-          descriptor: rec.descriptor,
-          firstSeen: rec.firstSeen,
-          sources: [],
-          records: [],
-        };
-        subBuckets.set(subKey, sub);
-      }
-      if (rec.sources.length > 0) {
-        sub.sources = mergeUniqueStrings(sub.sources, rec.sources);
-      }
+      if (!sub) { sub = { subKey, descriptor: rec.descriptor, firstSeen: rec.firstSeen, sources: [], records: [] }; subBuckets.set(subKey, sub); }
+      if (rec.sources.length > 0) sub.sources = mergeUniqueStrings(sub.sources, rec.sources);
       sub.records.push(rec);
     }
 
-    const orderedSubBuckets = [...subBuckets.values()].sort(
-      (a, b) => a.firstSeen - b.firstSeen,
-    );
+    const orderedSubBuckets = [...subBuckets.values()].sort((a, b) => a.firstSeen - b.firstSeen);
     const usedGroupIds = new Set<string>();
-    const priority = Object.hasOwn(STATUS_BAR_GROUP_PRIORITY, baseId)
-      ? STATUS_BAR_GROUP_PRIORITY[baseId]!
-      : STATUS_BAR_GROUP_FALLBACK_PRIORITY;
+    const priority = Object.hasOwn(STATUS_BAR_GROUP_PRIORITY, baseId) ? STATUS_BAR_GROUP_PRIORITY[baseId]! : STATUS_BAR_GROUP_FALLBACK_PRIORITY;
 
     for (let subIdx = 0; subIdx < orderedSubBuckets.length; subIdx += 1) {
       const sub = orderedSubBuckets[subIdx]!;
-      const ranked = [...sub.records].sort(
-        (a, b) => a.win.priority - b.win.priority || a.firstSeen - b.firstSeen,
-      );
-
+      const ranked = [...sub.records].sort((a, b) => a.win.priority - b.win.priority || a.firstSeen - b.firstSeen);
       const allGroupBars: HostQuotaGroupBar[] = [];
-      let firstAccount: string | undefined;
-      let firstHostId: string | undefined;
-      let firstHostName: string | undefined;
-      let groupHostNames: string[] = [];
+      let firstAccount: string | undefined, firstAccountKey: string | undefined, firstWorkspaceKey: string | undefined;
+      let firstHostId: string | undefined, firstHostName: string | undefined, groupLastSuccessAt = 0;
+      let groupHostIds: string[] = [], groupHostNames: string[] = [];
 
       for (const rec of ranked) {
-        const usedPct = rec.bar.usedPct;
-        const remainPct = rec.remainPct;
-        const resetAt = rec.bar.resetAt;
+        const usedPct = rec.bar.usedPct, remainPct = rec.remainPct, resetAt = rec.bar.resetAt;
         const resetText = formatQuotaResetCountdown(resetAt, effectiveNow);
+        const resetElapsed = typeof resetAt === "number" && resetAt > 0 && effectiveNow >= resetAt + RESET_ELAPSED_DISPLAY_GRACE_MS;
         const windowMinutes = inferQuotaWindowMinutes(rec.bar);
         const stalePostResetExhausted = isStalePostResetExhaustedBar(remainPct, resetAt, effectiveNow);
         const pace = computeQuotaPace(usedPct, resetAt, windowMinutes, effectiveNow);
-        const alertSeverity = stalePostResetExhausted
-          ? null
-          : classifyQuotaAlertSeverity(remainPct, thresholds);
+        const alertSeverity = stalePostResetExhausted ? null : classifyQuotaAlertSeverity(remainPct, thresholds);
         const cleanLabel = (rec.bar.label ?? "").trim() || rec.win.tooltipLabel;
-        const windowShort = resolveGroupBarWindowShort(
-          baseId,
-          rec.barProviderKey,
-          cleanLabel,
-          rec.win,
-        );
-
+        const windowShort = resolveGroupBarWindowShort(baseId, rec.barProviderKey, cleanLabel, rec.win);
         const recBarStale = Boolean((rec.bar as { stale?: boolean }).stale) || stalePostResetExhausted;
-        const rawFocusTier =
-          rec.bar.focusTier === "primary" || rec.bar.focusTier === "secondary"
-            ? rec.bar.focusTier
-            : undefined;
+        const rawFocusTier = rec.bar.focusTier === "primary" || rec.bar.focusTier === "secondary" ? rec.bar.focusTier : undefined;
         const rawOriginProvider = normalizeHostField(rec.bar.originProvider);
         const legacySecondaryAgy = !rawFocusTier && isLegacySecondaryAntigravityBar(rec.bar);
         const focusTier = rawFocusTier ?? (legacySecondaryAgy ? "secondary" : undefined);
         const originProvider = rawOriginProvider ?? (legacySecondaryAgy ? "antigravity" : undefined);
+        const barLastSuccess = rec.bar.lastSuccessAt ?? (!recBarStale ? (rec.bar.sampledAt ?? rec.updatedAt) : undefined);
+        if (typeof barLastSuccess === "number" && barLastSuccess > groupLastSuccessAt) groupLastSuccessAt = barLastSuccess;
         const groupBar: HostQuotaGroupBar = {
-          label: cleanLabel,
-          windowShort,
-          remainPct,
-          usedPct,
-          remainText: formatPctClean(remainPct),
-          ...(resetAt !== undefined ? { resetAt } : {}),
-          resetText,
+          label: cleanLabel, windowShort, remainPct, usedPct, remainText: formatPctClean(remainPct),
+          ...(resetAt !== undefined ? { resetAt } : {}), resetText, ...(resetElapsed ? { resetElapsed: true } : {}),
           ...(rec.bar.account ? { account: rec.bar.account } : {}),
-          ...(rec.bar.note ? { note: rec.bar.note } : {}),
-          ...(windowMinutes !== undefined ? { windowMinutes } : {}),
-          hostId: rec.hostId,
-          hostName: rec.hostName,
-          hostNames: [...rec.hostNames],
-          ...(recBarStale ? { stale: true } : {}),
-          ...(focusTier ? { focusTier } : {}),
-          ...(originProvider ? { originProvider } : {}),
-          pace,
-          alertSeverity,
+          ...(rec.bar.accountKey ? { accountKey: rec.bar.accountKey } : {}),
+          ...(rec.bar.workspaceKey ? { workspaceKey: rec.bar.workspaceKey } : {}),
+          ...(rec.bar.sampledAt !== undefined ? { sampledAt: rec.bar.sampledAt } : {}),
+          ...(barLastSuccess !== undefined && barLastSuccess > 0 ? { lastSuccessAt: barLastSuccess } : {}),
+          ...(rec.bar.note ? { note: rec.bar.note } : {}), ...(windowMinutes !== undefined ? { windowMinutes } : {}),
+          hostId: rec.hostId, hostName: rec.hostName, hostIds: [...rec.hostIds], hostNames: [...rec.hostNames],
+          ...(recBarStale ? { stale: true } : {}), ...(focusTier ? { focusTier } : {}), ...(originProvider ? { originProvider } : {}),
+          pace, alertSeverity,
         };
         allGroupBars.push(groupBar);
-
         if (!firstAccount && groupBar.account) firstAccount = groupBar.account;
+        if (!firstAccountKey && groupBar.accountKey) firstAccountKey = groupBar.accountKey;
+        if (!firstWorkspaceKey && groupBar.workspaceKey) firstWorkspaceKey = groupBar.workspaceKey;
         if (!firstHostId && groupBar.hostId) firstHostId = groupBar.hostId;
         if (!firstHostName && groupBar.hostName) firstHostName = groupBar.hostName;
+        groupHostIds = mergeUniqueStrings(groupHostIds, rec.hostIds);
         groupHostNames = mergeUniqueStrings(groupHostNames, rec.hostNames);
       }
 
       if (allGroupBars.length === 0) continue;
-
       const primaryGroupBars = allGroupBars.filter(isPrimaryQuotaBar);
       const secondaryGroupBars = allGroupBars.filter((b) => !isPrimaryQuotaBar(b));
       const groupBars = includeSecondary ? allGroupBars : primaryGroupBars;
       if (groupBars.length === 0) continue;
 
-      let minRemainPct = PCT_MAX;
-      let maxUsedPct = PCT_MIN;
-      let groupAlertSeverity: QuotaAlertSeverity | null = null;
-      let lowestRemainBar: HostQuotaGroupBar | undefined;
-      let firstResetText = "";
+      // Annotate effective cap when a longer window (e.g. weekly) is exhausted while shorter window (e.g. 5h) still shows raw remaining %.
+      let blockingLongBar: HostQuotaGroupBar | undefined;
+      for (const gb of groupBars) {
+        if (gb.remainPct > PCT_MIN || gb.stale || gb.resetElapsed) continue;
+        const mins = gb.windowMinutes ?? 0;
+        const dk = classifyQuotaWindow(gb.label).dedupKey;
+        if (mins >= WINDOW_MINUTES_DAY || dk === "week" || dk === "month") {
+          if (!blockingLongBar || (gb.resetAt ?? 0) > (blockingLongBar.resetAt ?? 0)) blockingLongBar = gb;
+        }
+      }
+      if (blockingLongBar) {
+        const blockMins = blockingLongBar.windowMinutes ?? WINDOW_MINUTES_WEEK;
+        for (const gb of groupBars) {
+          if (gb === blockingLongBar || gb.remainPct <= PCT_MIN) continue;
+          if ((gb.windowMinutes ?? 0) < blockMins) {
+            gb.effectiveRemainPct = 0;
+            gb.constrainedByLabel = blockingLongBar.label;
+            if (blockingLongBar.resetAt !== undefined) gb.constrainedUntilAt = blockingLongBar.resetAt;
+          }
+        }
+      }
 
+      let minRemainPct = PCT_MAX, maxUsedPct = PCT_MIN, groupAlertSeverity: QuotaAlertSeverity | null = null;
+      let lowestRemainBar: HostQuotaGroupBar | undefined, firstResetText = "";
       for (const groupBar of groupBars) {
-        if (!lowestRemainBar || groupBar.remainPct < minRemainPct) {
-          minRemainPct = groupBar.remainPct;
-          lowestRemainBar = groupBar;
-        }
-        if (groupBar.usedPct > maxUsedPct) {
-          maxUsedPct = groupBar.usedPct;
-        }
+        if (!lowestRemainBar || groupBar.remainPct < minRemainPct) { minRemainPct = groupBar.remainPct; lowestRemainBar = groupBar; }
+        if (groupBar.usedPct > maxUsedPct) maxUsedPct = groupBar.usedPct;
         groupAlertSeverity = worstAlertSeverity(groupAlertSeverity, groupBar.alertSeverity);
         if (!firstResetText && groupBar.resetText) firstResetText = groupBar.resetText;
       }
-      if (!firstResetText) {
-        firstResetText = allGroupBars.find((b) => b.resetText)?.resetText ?? "";
-      }
+      if (!firstResetText) firstResetText = allGroupBars.find((b) => b.resetText)?.resetText ?? "";
 
       let groupId: string;
-      if (subIdx === 0 && !usedGroupIds.has(baseId)) {
-        groupId = baseId;
-      } else {
+      if (!usedGroupIds.has(baseId)) groupId = baseId;
+      else {
         const suffix = firstHostId || String(subIdx);
         const candidateId = `${baseId}:${suffix}`;
         groupId = usedGroupIds.has(candidateId) ? `${candidateId}:${subIdx}` : candidateId;
       }
       usedGroupIds.add(groupId);
-
       const primaryResetText = lowestRemainBar?.resetText || firstResetText;
       const preferredSource = pickPreferredGroupSource(sub.sources);
 
       builtGroups.push({
-        priority,
-        firstSeen: sub.firstSeen,
+        priority, firstSeen: sub.firstSeen,
         group: {
-          id: groupId,
-          providerKey: sub.descriptor.providerKey,
-          brandProvider: sub.descriptor.brandProvider,
-          shortLabel: sub.descriptor.shortLabel,
-          title: sub.descriptor.title,
+          id: groupId, providerKey: sub.descriptor.providerKey, brandProvider: sub.descriptor.brandProvider,
+          shortLabel: sub.descriptor.shortLabel, title: sub.descriptor.title,
           ...(preferredSource ? { source: preferredSource } : {}),
           ...(firstAccount ? { account: firstAccount } : {}),
+          ...(firstAccountKey ? { accountKey: firstAccountKey } : {}),
+          ...(firstWorkspaceKey ? { workspaceKey: firstWorkspaceKey } : {}),
+          ...(groupLastSuccessAt > 0 ? { lastSuccessAt: groupLastSuccessAt } : {}),
+          ...(blockingLongBar?.resetAt !== undefined ? { constrainedUntilAt: blockingLongBar.resetAt } : {}),
           ...(firstHostId ? { hostId: firstHostId } : {}),
           ...(firstHostName ? { hostName: firstHostName } : {}),
+          ...(groupHostIds.length > 0 ? { hostIds: groupHostIds } : {}),
           ...(groupHostNames.length > 0 ? { hostNames: groupHostNames } : {}),
           ...(groupBars.some((b) => b.stale) ? { stale: true } : {}),
-          minRemainPct,
-          maxUsedPct,
-          tone: toneForMinRemain(minRemainPct),
-          alertSeverity: groupAlertSeverity,
-          primaryResetText,
-          bars: groupBars,
-          ...(!includeSecondary && secondaryGroupBars.length > 0
-            ? { secondaryBars: secondaryGroupBars }
-            : {}),
+          minRemainPct, maxUsedPct, tone: toneForMinRemain(minRemainPct), alertSeverity: groupAlertSeverity,
+          primaryResetText, bars: groupBars,
+          ...(!includeSecondary && secondaryGroupBars.length > 0 ? { secondaryBars: secondaryGroupBars } : {}),
         },
       });
     }
@@ -2722,38 +2718,30 @@ export function aggregateMultiHostQuotas(
     const resetText = formatQuotaResetCountdown(resetAt, effectiveNow);
     const windowMinutes = inferQuotaWindowMinutes(rec.bar);
     const pace = computeQuotaPace(rec.bar.usedPct, resetAt, windowMinutes, effectiveNow);
-    const alertKey = `${providerKey}|${account ?? ""}|${windowLabel}|${resetAt ?? 0}|${severity}`;
+    const alertIdentity = rec.bar.accountKey
+      ? `${rec.bar.accountKey}${rec.bar.workspaceKey ? `:${rec.bar.workspaceKey}` : ""}`
+      : (account ?? "");
+    const alertKey = `${providerKey}|${alertIdentity}|${windowLabel}|${resetAt ?? 0}|${severity}`;
 
     const item: QuotaAlertItem = {
-      alertKey,
-      providerKey,
-      providerTitle,
-      ...(source ? { source } : {}),
-      ...(account ? { account } : {}),
-      hostId: rec.hostId,
-      hostName: rec.hostName,
-      hostNames: [...rec.hostNames],
-      windowLabel,
-      remainPct: rec.remainPct,
-      usedPct: rec.bar.usedPct,
-      ...(resetAt !== undefined ? { resetAt } : {}),
-      resetText,
-      severity,
-      pace,
+      alertKey, providerKey, providerTitle,
+      ...(source ? { source } : {}), ...(account ? { account } : {}),
+      ...(rec.bar.accountKey ? { accountKey: rec.bar.accountKey } : {}),
+      ...(rec.bar.workspaceKey ? { workspaceKey: rec.bar.workspaceKey } : {}),
+      hostId: rec.hostId, hostName: rec.hostName, hostIds: [...rec.hostIds], hostNames: [...rec.hostNames],
+      windowLabel, remainPct: rec.remainPct, usedPct: rec.bar.usedPct,
+      ...(resetAt !== undefined ? { resetAt } : {}), resetText, severity, pace,
       headline: formatAlertHeadline(providerTitle, windowLabel, rec.remainPct, severity, resetText),
     };
 
     const existing = alertMap.get(alertKey);
-    if (!existing) {
-      alertMap.set(alertKey, { item, index: idx });
-    } else {
+    if (!existing) { alertMap.set(alertKey, { item, index: idx }); }
+    else {
+      const mergedHostIds = mergeUniqueStrings(existing.item.hostIds, item.hostIds);
       const mergedHostNames = mergeUniqueStrings(existing.item.hostNames, item.hostNames);
       const winner = item.remainPct < existing.item.remainPct ? item : existing.item;
       alertMap.set(alertKey, {
-        item: {
-          ...winner,
-          ...(mergedHostNames.length > 0 ? { hostNames: mergedHostNames } : {}),
-        },
+        item: { ...winner, ...(mergedHostIds.length > 0 ? { hostIds: mergedHostIds } : {}), ...(mergedHostNames.length > 0 ? { hostNames: mergedHostNames } : {}) },
         index: existing.index,
       });
     }
@@ -2788,13 +2776,17 @@ export function aggregateMultiHostQuotas(
         normalizeQuotaProviderKey(acc.provider) ||
         acc.provider.trim().toLowerCase();
       const sourceNorm = normalizeSourceKey(acc.source) || providerKey;
-      const dedupKey = `${providerKey}|${sourceNorm}|${
-        acc.account ? acc.account.toLowerCase() : `host:${host.hostId}`
-      }`;
+      const accIdentity = acc.accountKey
+        ? `id:${acc.accountKey}${acc.workspaceKey ? `|ws:${acc.workspaceKey}` : ""}`
+        : acc.account
+          ? `acct:${acc.account.toLowerCase()}`
+          : `host:${host.hostId}`;
+      const dedupKey = `${providerKey}|${sourceNorm}|${accIdentity}`;
+      const accUpdatedAt = acc.lastSuccessAt ?? acc.sampledAt ?? acc.lastSeenAt ?? host.updatedAt;
 
       const candidate: MergedAccountRecord = {
         groupId: descriptor.id,
-        updatedAt: host.updatedAt,
+        updatedAt: accUpdatedAt,
         firstSeen,
         account: {
           ...acc,
@@ -2830,22 +2822,16 @@ export function aggregateMultiHostQuotas(
         (existing.account as { stale?: boolean }).stale && (candidate.account as { stale?: boolean }).stale,
       );
       const mergedAccountKey = winner.account.accountKey || loser.account.accountKey;
+      const mergedWorkspaceKey = winner.account.workspaceKey || loser.account.workspaceKey;
+      const mergedSampledAt = Math.max(existing.account.sampledAt ?? 0, candidate.account.sampledAt ?? 0);
+      const mergedLastSuccessAt = Math.max(existing.account.lastSuccessAt ?? 0, candidate.account.lastSuccessAt ?? 0);
       const mergedIsActive =
-        existing.account.isActive || candidate.account.isActive
-          ? true
-          : existing.account.isActive === false || candidate.account.isActive === false
-            ? false
-            : undefined;
+        existing.account.isActive || candidate.account.isActive ? true
+          : existing.account.isActive === false || candidate.account.isActive === false ? false : undefined;
       const mergedSwitchable =
-        existing.account.switchable || candidate.account.switchable
-          ? true
-          : existing.account.switchable === false || candidate.account.switchable === false
-            ? false
-            : undefined;
-      const mergedLastSeenAt = Math.max(
-        existing.account.lastSeenAt ?? 0,
-        candidate.account.lastSeenAt ?? 0,
-      );
+        existing.account.switchable || candidate.account.switchable ? true
+          : existing.account.switchable === false || candidate.account.switchable === false ? false : undefined;
+      const mergedLastSeenAt = Math.max(existing.account.lastSeenAt ?? 0, candidate.account.lastSeenAt ?? 0);
       accountMap.set(dedupKey, {
         groupId: winner.groupId,
         updatedAt: Math.max(existing.updatedAt, candidate.updatedAt),
@@ -2857,6 +2843,9 @@ export function aggregateMultiHostQuotas(
           source: winner.account.source,
           ...(winner.account.account ? { account: winner.account.account } : {}),
           ...(mergedAccountKey ? { accountKey: mergedAccountKey } : {}),
+          ...(mergedWorkspaceKey ? { workspaceKey: mergedWorkspaceKey } : {}),
+          ...(mergedSampledAt > 0 ? { sampledAt: mergedSampledAt } : {}),
+          ...(mergedLastSuccessAt > 0 ? { lastSuccessAt: mergedLastSuccessAt } : {}),
           ...(mergedIsActive !== undefined ? { isActive: mergedIsActive } : {}),
           ...(mergedSwitchable !== undefined ? { switchable: mergedSwitchable } : {}),
           ...(mergedLastSeenAt > 0 ? { lastSeenAt: mergedLastSeenAt } : {}),
@@ -3540,7 +3529,7 @@ function classifyStatusChipWindowKind(bar: HostQuotaGroupBar): {
 }
 
 function isStalePostResetGroupBar(bar: HostQuotaGroupBar): boolean {
-  return bar.stale === true && bar.remainPct <= PCT_MIN && bar.resetText === "即将重置";
+  return bar.stale === true && bar.remainPct <= PCT_MIN && (bar.resetElapsed === true || bar.resetText === "即将重置" || bar.resetText === "已过重置");
 }
 
 function shouldPreferTighterWindowBar(

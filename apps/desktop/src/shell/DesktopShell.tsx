@@ -1895,7 +1895,7 @@ export const DesktopShell = memo(function DesktopShell({
     }
     const live = liveStore.get();
     const list = allAgents(live.agents)
-      .filter((a) => a.status === "blocked")
+      .filter((a) => listGroup(a, live.devices) === "blocked")
       .sort((a, b) => lastChange(b) - lastChange(a));
     if (!list.length) {
       toast("当前没有待处理的审批、提问、报错或完成提醒");
@@ -2523,6 +2523,7 @@ export const DesktopShell = memo(function DesktopShell({
         ) : (
           <div key="stage-work" className="v3-stage-surface is-work-enter">
             <ShellTabs onNewTerminal={handleShellNewTerminal} onNewAgent={handleShellNewAgent} padForLights={collapsed} />
+            <QuotaAlertDock variant="desktop" placement="work-flow" />
             <div className="v3-body">
               <ShellMain
                 memoryPressureLevel={memoryPressureLevel}
@@ -2537,14 +2538,13 @@ export const DesktopShell = memo(function DesktopShell({
           </div>
         )}
       </div>
-
       <DesktopShellLiveSync />
       {palette ? (
         <DesktopPaletteHost mode={palette} collapsed={collapsed} onClose={handleClosePalette} onToggleSidebar={onToggleSidebar} onPairPhone={onPairPhone} onConnectRelay={onConnectRelay} onReopenGuide={onReopenGuide} onAddComputer={handleOpenAddComputer} onOpenHelp={handleOpenHelp} onNewAgent={newAgent} onNewSpace={newSpace} onSpawnTerminal={handleShellNewTerminal} onSplitFocusedTerminal={splitFocusedTerminal} onJumpUrgent={jumpUrgentAgent} cachedContentSearch={cachedContentSearch} onDeepSearch={handleDeepPaletteSearch} />
       ) : null}
       {browserHubOpen ? <BrowserSpacesHub /> : null}
       <AiBrowserPluginNotice />
-      <QuotaAlertDock variant="desktop" />
+      {workbenchMode === "assistant" ? <QuotaAlertDock variant="desktop" /> : null}
       <SessionRecoveryModal />
       <ModifierChordHud />
       <PocketDroplet />

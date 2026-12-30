@@ -29,18 +29,42 @@ import {
   type AssistantPluginId,
   type AssistantWebhookTool,
   type PluginCapabilityBinding,
+  type ProjectBotRecord,
   type SocialQrPlatform,
 } from "@herdr-pocket/protocol";
 import { MobileActionChainProbe, type MobileDecisionNote } from "../../lib/mobileActionChainProbe";
+import {
+  BUILT_IN_ASSISTANT_CAPABILITY_IDS,
+  MARKET_TAB_MIN_ITEM_WIDTH_PX,
+  MARKET_TABS,
+  SOCIAL_QR_POLL_FAST_MS,
+  SOCIAL_QR_POLL_NORMAL_MS,
+  SOCIAL_QR_POLL_SLOW_MS,
+  buildManualSocialConnectPayload,
+  parseTabParam,
+  slugifyHookId,
+  type MarketTab,
+} from "../../lib/mobileMarketHelpers";
 import { Card, PageBackground, SectionHeader } from "../../components/ui";
 import { MOBILE_COVER_DEFAULT_HEIGHT, MobilePluginCoverArt } from "../../components/MobilePluginCoverArt";
 import { MobileOpenCuRuntimePanel } from "../../components/MobileOpenCuRuntimePanel";
-import { MobileSdkPluginCenter, MobileSdkPluginDetailPage } from "../../components/MobileSdkPluginCenter";
+import {
+  MobilePluginAudienceBar,
+  MobilePluginCompactCard,
+  MobilePluginDetailBackButton,
+} from "../../components/MobilePluginCompactCard";
+import {
+  MobileSdkPluginCenter,
+  MobileSdkPluginDetailPage,
+  groupLabelForPlugin,
+} from "../../components/MobileSdkPluginCenter";
+import { computeAssistantPrimaryModelSignature } from "../../lib/mobilePluginZeroBurdenHelper";
 import { MobileSettingsQuickConnectSection } from "../../components/MobileSettingsQuickConnectSection";
 import { Row, RowDivider, Toggle, type RowIcon } from "../../components/rows";
 import { ConfigSnackbar, Field, Input, Pill } from "../../components/configParts";
 import { PocketButton, PocketChip, PocketChips, PocketSegmented, PocketSheet, RowAction } from "../../components/pocket";
 import type { MobileFeishuBotCardProps } from "../../components/MobileFeishuBotCard";
+import type { MobileFeishuTargetBarProps } from "../../components/MobileFeishuTargetBar";
 import {
   MOBILE_SOCIAL_PLATFORMS,
   brandForMobileConnector,
@@ -87,52 +111,6 @@ import {
 import { usePalette } from "../../theme/theme";
 import { fonts, radius, space } from "../../theme/tokens";
 
-type MarketTab = "all" | "social" | "themes" | "plugins" | "installed" | "sources";
-
-/** Per-tab minimum pill width (px) so 6-tab bar scrolls cleanly on 360px phones instead of clipping labels. */
-const MARKET_TAB_MIN_ITEM_WIDTH_PX = 74;
-const MARKET_TABS: Array<{ value: MarketTab; label: string }> = [
-  { value: "all", label: "全部" },
-  { value: "social", label: "连接" },
-  { value: "themes", label: "主题" },
-  { value: "plugins", label: "插件" },
-  { value: "installed", label: "已安装" },
-  { value: "sources", label: "扩展源" },
-];
-
-const SOCIAL_QR_POLL_FAST_MS = 800;
-const SOCIAL_QR_POLL_NORMAL_MS = 1_800;
-const SOCIAL_QR_POLL_SLOW_MS = 4_000;
-
-const BUILT_IN_ASSISTANT_CAPABILITY_IDS = new Set([
-  "xiaoyang-herdr",
-  "xiaoyang-uniflo",
-  "xiaoyang-workspace",
-  "xiaoyang-webfetch",
-  "xiaoyang-webhooks",
-]);
-
-function slugifyHookId(raw: string, existing: AssistantWebhookTool[]): string {
-  const base =
-    raw
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9_]+/g, "_")
-      .replace(/^_+|_+$/g, "")
-      .slice(0, 24) || "hook";
-  const taken = new Set(existing.map((h) => h.id));
-  if (!taken.has(base)) return base;
-  let i = 2;
-  while (taken.has(`${base.slice(0, 20)}_${i}`)) i += 1;
-  return `${base.slice(0, 20)}_${i}`;
-}
-
-function parseTabParam(raw: string | string[] | undefined): MarketTab {
-  const v = Array.isArray(raw) ? raw[0] : raw;
-  if (v === "social" || v === "themes" || v === "plugins" || v === "installed" || v === "sources" || v === "all") return v;
-  return "all";
-}
-
 export default function PluginsScreen() {
   const p = usePalette();
   const params = useLocalSearchParams<{ tab?: string; plugin?: string }>();
@@ -157,7 +135,10 @@ export default function PluginsScreen() {
   });
   const [busyId, setBusyId] = useState<string | null>(null);
   const [saving, setSaving] = useState<string | null>(null);
-  const [toast, setToast] = useState<string | null>(null);
+  const [toastState, setToastState] = useState<{ text: string; tone?: "info" | "error" } | null>(null);
+  const setToast = useCallback((msg: string | null, isError?: boolean) => {
+    setToastState(msg ? { text: msg, tone: isError ? "error" : undefined } : null);
+  }, []);
   const [adding, setAdding] = useState(false);
   const [name, setName] = useState("");
   const [desc, setDesc] = useState("");
@@ -184,6 +165,14 @@ export default function PluginsScreen() {
   const assistantModel = useAssistant((s) => s.model);
   const assistantCfg = useAssistantConfig((s) => s.config);
   const assistantCfgStale = useAssistantConfig((s) => s.configStale);
+  const assistantContext = useMemo(
+    () => ({ activeModel: assistantModel, config: assistantCfg }),
+    [assistantCfg, assistantModel],
+  );
+  const assistantModelSig = useMemo(
+    () => computeAssistantPrimaryModelSignature(assistantModel, assistantCfg),
+    [assistantCfg, assistantModel],
+  );
   useLayoutEffect(() => {
     setAcProbeNote(null);
     setAcProbing(false);
@@ -192,12 +181,23 @@ export default function PluginsScreen() {
     assistantModel, actionChainEnabled, actionChainBackend, actionChainHasApiKey, actionChainKeyPreview, actionChainInheritedFromAssistant]);
   const [activeSocial, setActiveSocial] = useState<MobileSocialPlatformSpec | null>(null);
   const [FeishuCardComp, setFeishuCardComp] = useState<ComponentType<MobileFeishuBotCardProps> | null>(null);
+  const [FeishuTargetBarComp, setFeishuTargetBarComp] = useState<ComponentType<MobileFeishuTargetBarProps> | null>(null);
+  const [feishuTarget, setFeishuTarget] = useState<string>("main");
+  const [feishuMainName, setFeishuMainName] = useState<string>("");
+  const [activeBot, setActiveBot] = useState<ProjectBotRecord | null>(null);
   useEffect(() => {
-    if (activeSocial?.id !== "feishu" || FeishuCardComp) return;
+    if (activeSocial?.id !== "feishu" || (FeishuCardComp && FeishuTargetBarComp)) return;
     let alive = true;
-    void import("../../components/MobileFeishuBotCard").then((m) => { if (alive) setFeishuCardComp(() => m.MobileFeishuBotCard); }).catch(() => {});
+    void Promise.all([
+      import("../../components/MobileFeishuBotCard"),
+      import("../../components/MobileFeishuTargetBar"),
+    ]).then(([cardMod, barMod]) => {
+      if (!alive) return;
+      setFeishuCardComp(() => cardMod.MobileFeishuBotCard);
+      setFeishuTargetBarComp(() => barMod.MobileFeishuTargetBar);
+    }).catch(() => {});
     return () => { alive = false; };
-  }, [activeSocial?.id, FeishuCardComp]);
+  }, [activeSocial?.id, FeishuCardComp, FeishuTargetBarComp]);
   const [socialMode, setSocialMode] = useState<"qr" | "manual">("qr");
   const [socialQr, setSocialQr] = useState<MobileSocialProvisionAttemptView | null>(null);
   const [socialQrStarting, setSocialQrStarting] = useState(false);
@@ -302,6 +302,8 @@ export default function PluginsScreen() {
   const closeSocialSheet = useCallback(() => {
     stopSocialQr();
     setSocialManualSecret("");
+    setFeishuTarget("main");
+    setActiveBot(null);
     setActiveSocial(null);
   }, [stopSocialQr]);
 
@@ -333,12 +335,16 @@ export default function PluginsScreen() {
     stopSocialQr();
     setActiveSocial(spec);
     setSocialMode("qr");
+    setFeishuTarget("main");
+    setActiveBot(null);
     setSocialManualRegion("feishu");
     setSocialManualLabel(spec.name);
     setSocialManualId("");
     setSocialManualSecret("");
     setSocialManualExtra("");
-    void beginSocialQr(spec.id);
+    if (spec.id !== "feishu") {
+      void beginSocialQr(spec.id);
+    }
   };
 
   const handleSaveMobileSocialManual = async () => {
@@ -358,43 +364,14 @@ export default function PluginsScreen() {
     setSocialSaving(true);
     try {
       const res = await connectSocialManual(
-        activeSocial.id === "feishu"
-          ? {
-              platform: "feishu",
-              appId: primary,
-              appSecret: secretVal,
-              region: socialManualRegion,
-              label: socialManualLabel.trim() || undefined,
-            }
-          : activeSocial.id === "qq"
-            ? {
-                platform: "qq",
-                appId: primary,
-                appSecret: secretVal,
-                ...(extra ? { ownerOpenId: extra } : {}),
-                label: socialManualLabel.trim() || undefined,
-              }
-            : activeSocial.id === "wechat"
-              ? {
-                  platform: "wechat",
-                  botToken: secretVal,
-                  ...(primary ? { baseUrl: primary } : {}),
-                  ...(extra ? { ownerIlinkId: extra } : {}),
-                  label: socialManualLabel.trim() || undefined,
-                }
-              : activeSocial.id === "wecom"
-                ? {
-                    platform: "wecom",
-                    botId: primary,
-                    secret: secretVal,
-                    label: socialManualLabel.trim() || undefined,
-                  }
-                : {
-                    platform: "dingtalk",
-                    clientId: primary,
-                    clientSecret: secretVal,
-                    label: socialManualLabel.trim() || undefined,
-                  },
+        buildManualSocialConnectPayload({
+          platform: activeSocial.id,
+          primary,
+          secretVal,
+          extra,
+          region: socialManualRegion,
+          label: socialManualLabel,
+        }),
       );
       setSocialManualSecret("");
       setToast(
@@ -952,261 +929,236 @@ export default function PluginsScreen() {
   }, [hasBrowserPack, notificationMobilePlugins.length, otherMobilePlugins.length, plugins, queryWords, sharedMobilePlugins.length, tab]);
 
   const renderMobilePluginCardList = (items: typeof pluginCards) => (
-    <View style={{ gap: 12 }}>
+    <View style={{ gap: 8 }}>
       {items.map((item) => {
         const isNotify = item.category === "webhook";
-        const coverKind = isNotify ? "notification" : "capability";
-        const catChip = isNotify
-          ? { label: "消息通知", icon: "bell-outline" }
-          : { label: "通用能力", icon: "layers-outline" };
-        const metaLine = item.isComputerUse
-          ? item.upstream?.name ?? "Daily-AC/opencu"
-          : item.isActionChain && actionChainBackend?.model
-            ? `官方 · v${item.version} · ${actionChainBackend.model}`
-            : `官方 · v${item.version}`;
+        const iconAudience = isNotify ? "notification" : "shared";
+        const iconName = isNotify
+          ? "bell-outline"
+          : item.isAiBrowser
+            ? "web"
+            : item.isComputerUse
+              ? "monitor"
+              : item.isActionChain
+                ? "lightning-bolt-outline"
+                : "puzzle-outline";
+        const statusLabel = item.isActionChain
+          ? item.statusLabel || (item.enabled ? "已启用" : "未安装")
+          : item.installed
+            ? item.enabled
+              ? "已启用"
+              : "已安装"
+            : undefined;
+        const statusTone = item.installed && item.enabled ? "mint" : "neutral";
+        const subtitle = item.isActionChain && item.installed ? `${chainModelLabel} · ${item.descriptionZh}` : item.descriptionZh;
 
-        const coverAndMeta = (
-          <>
-            <MobilePluginCoverArt
-              pluginId={item.id}
-              kind={coverKind}
-              palette={p}
-              height={MOBILE_COVER_DEFAULT_HEIGHT}
-              badgeLabel={item.installed ? (item.enabled ? "已启用" : "已安装") : undefined}
-              badgeActive={item.installed && item.enabled}
-            />
-            <View style={{ paddingHorizontal: 14, paddingTop: 12, paddingBottom: 4, gap: 4 }}>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-                <Text numberOfLines={1} style={{ fontSize: 14, fontWeight: "700", color: p.ink, flexShrink: 1 }}>
-                  {item.nameZh}
-                </Text>
-                <MaterialCommunityIcons name="check-decagram-outline" size={14} color={p.faint ?? p.muted} />
-              </View>
-              <Text numberOfLines={1} style={{ fontSize: 11.5, lineHeight: 16, color: p.faint ?? p.muted }}>
-                {metaLine}
-              </Text>
-              {item.isActionChain && item.installed ? (
-                <Text style={{ fontSize: 11.5, fontWeight: "600", color: p.ink }}>{chainModelLabel}</Text>
+        const footerNode =
+          item.isComputerUse || item.upstream || item.isAiBrowser ? (
+            <>
+              {item.isComputerUse ? (
+                <MobileOpenCuRuntimePanel
+                  palette={p}
+                  fallbackVersion={item.upstream?.version ?? OPENCU_UPSTREAM_ATTRIBUTION.version}
+                  onToast={setToast}
+                />
               ) : null}
-              <Text numberOfLines={2} style={{ fontSize: 12.5, lineHeight: 18, minHeight: 36, color: p.muted, marginTop: 2 }}>
-                {item.descriptionZh}
-              </Text>
-            </View>
-          </>
+              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
+                {item.upstream ? (
+                  <Pressable
+                    accessibilityRole="link"
+                    accessibilityLabel={`Powered by ${item.upstream.name} · ${item.upstream.license}`}
+                    onPress={() => {
+                      const repoUrl = item.upstream?.repoUrl;
+                      if (repoUrl && /^https:\/\//.test(repoUrl)) void Linking.openURL(repoUrl).catch(() => setToast("无法打开外部链接", true));
+                    }}
+                    hitSlop={6}
+                    style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
+                  >
+                    <MaterialCommunityIcons name="open-in-new" size={11} color={p.accentText} />
+                    <Text numberOfLines={1} style={{ fontSize: 11, color: p.accentText }}>
+                      {`Powered by ${item.upstream.name} · ${item.upstream.license}`}
+                    </Text>
+                  </Pressable>
+                ) : null}
+                {item.isAiBrowser ? (
+                  <PocketButton size="sm" variant="soft" onPress={() => setActiveSdkPluginId("browser")}>
+                    <Text style={{ color: p.accentText, fontSize: 11.5 }}>操作权限</Text>
+                  </PocketButton>
+                ) : null}
+              </View>
+            </>
+          ) : undefined;
+
+        const rightControls = (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            {item.installed ? (
+              <>
+                {item.isActionChain ? (
+                  <Pressable
+                    testID="mobile-action-chain-settings-btn"
+                    accessibilityRole="button"
+                    onPress={() => setActionChainSheetOpen(true)}
+                    style={{
+                      height: 28,
+                      paddingHorizontal: 8,
+                      borderRadius: 6,
+                      borderWidth: 1,
+                      borderColor: p.divider,
+                      backgroundColor: p.surface2,
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Text style={{ fontSize: 11.5, fontWeight: "600", color: p.ink }}>设置</Text>
+                  </Pressable>
+                ) : null}
+                {item.updateVersion && item.store ? (
+                  <Pressable
+                    accessibilityRole="button"
+                    disabled={busyId === item.id}
+                    onPress={async () => {
+                      if (!item.store) return;
+                      setBusyId(item.id);
+                      try {
+                        const pack = await ext.installPlugin(item.store.sourceId, item.store.entry);
+                        setToast(`已更新至 v${pack.version}`);
+                      } catch (e) {
+                        setToast((e as Error).message, true);
+                      } finally {
+                        setBusyId(null);
+                      }
+                    }}
+                    style={{
+                      height: 28,
+                      paddingHorizontal: 8,
+                      borderRadius: 6,
+                      borderWidth: 1,
+                      borderColor: p.divider,
+                      backgroundColor: p.surface2,
+                      justifyContent: "center",
+                    }}
+                  >
+                    <Text style={{ fontSize: 11, fontWeight: "600", color: p.accentText }}>
+                      {`更新 v${item.updateVersion}`}
+                    </Text>
+                  </Pressable>
+                ) : null}
+                <Toggle
+                  value={item.enabled}
+                  label={item.nameZh}
+                  onChange={async (v) => {
+                    if (item.isActionChain) {
+                      await handleToggleActionChain(v);
+                      return;
+                    }
+                    if (ext.installedPlugins.some((inst) => inst.pack.id === item.id)) {
+                      ext.setPluginEnabled(item.id, v);
+                    }
+                    if (item.isAiBrowser) {
+                      ext.setPocketPluginEnabled("ai-browser", v);
+                      await updateAssistantPlugins({ plugins: { ...plugins, browser: v } }).catch(() => undefined);
+                    }
+                    if (item.isComputerUse) {
+                      ext.setPocketPluginEnabled("computer-use", v);
+                    }
+                    setToast(v ? `已启用「${item.nameZh}」` : `已停用「${item.nameZh}」`);
+                  }}
+                />
+                <RowAction
+                  icon="trash-can-outline"
+                  danger
+                  a11y={`卸载 ${item.nameZh}`}
+                  onPress={async () => {
+                    if (item.isActionChain) {
+                      await handleUninstallActionChain();
+                      return;
+                    }
+                    ext.uninstallPlugin(item.id);
+                    if (item.isAiBrowser) {
+                      ext.setPocketPluginEnabled("ai-browser", false);
+                      if (plugins.browser) {
+                        await updateAssistantPlugins({ plugins: { ...plugins, browser: false } }).catch(() => undefined);
+                      }
+                    }
+                    if (item.isComputerUse) {
+                      ext.setPocketPluginEnabled("computer-use", false);
+                    }
+                    setToast(`已卸载「${item.nameZh}」`);
+                  }}
+                />
+              </>
+            ) : (
+              <Pressable
+                testID={`mobile-ext-install-btn-${item.id}`}
+                accessibilityRole="button"
+                disabled={busyId === item.id}
+                onPress={async () => {
+                  if (item.isActionChain) {
+                    await handleInstallActionChain();
+                    return;
+                  }
+                  if (!item.store && !item.isComputerUse) return;
+                  setBusyId(item.id);
+                  try {
+                    const pack = item.store
+                      ? await ext.installPlugin(item.store.sourceId, item.store.entry)
+                      : ext.installBuiltinPlugin(MOBILE_BUILTIN_COMPUTER_USE_PACK);
+                    if (item.isAiBrowser) {
+                      ext.setPocketPluginEnabled("ai-browser", true);
+                      await updateAssistantPlugins({ plugins: { ...plugins, browser: true } }).catch(() => undefined);
+                    }
+                    if (item.isComputerUse) {
+                      ext.setPocketPluginEnabled("computer-use", true);
+                    }
+                    setToast(`已安装「${pack.nameZh}」`);
+                  } catch (e) {
+                    setToast((e as Error).message, true);
+                  } finally {
+                    setBusyId(null);
+                  }
+                }}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 2,
+                  height: 28,
+                  paddingHorizontal: 10,
+                  borderRadius: 7,
+                  borderWidth: 1,
+                  borderColor: p.divider,
+                  backgroundColor: p.surface2,
+                  opacity: busyId === item.id ? 0.6 : 1,
+                }}
+              >
+                <Text style={{ fontSize: 11.5, fontWeight: "600", color: p.ink }}>
+                  {busyId === item.id ? "安装中…" : "安装"}
+                </Text>
+              </Pressable>
+            )}
+          </View>
         );
 
         return (
-          <View
+          <MobilePluginCompactCard
             key={item.id}
+            palette={p}
             testID={`mobile-ext-card-${item.id}`}
-            style={{
-              borderRadius: 12,
-              borderWidth: 1,
-              borderColor: p.divider,
-              backgroundColor: p.surface,
-              overflow: "hidden",
-            }}
-          >
-            {item.isActionChain || item.isAiBrowser ? (
-              <Pressable
-                testID={item.isAiBrowser ? "mobile-sdk-card-browser" : undefined}
-                accessibilityRole="button"
-                accessibilityLabel={`${item.nameZh} ${metaLine}`}
-                onPress={() => item.isAiBrowser ? setActiveSdkPluginId("browser") : setActionChainSheetOpen(true)}
-                style={({ pressed }) => ({ opacity: pressed ? 0.92 : 1 })}
-              >
-                {coverAndMeta}
-              </Pressable>
-            ) : (
-              coverAndMeta
-            )}
-
-            <View style={{ paddingHorizontal: 14, paddingBottom: 12, gap: 8 }}>
-              {item.isComputerUse ? (
-                <MobileOpenCuRuntimePanel palette={p} fallbackVersion={item.upstream?.version ?? OPENCU_UPSTREAM_ATTRIBUTION.version} onToast={setToast} />
-              ) : null}
-              {item.upstream ? (
-                <Pressable
-                  accessibilityRole="link"
-                  accessibilityLabel={`Powered by ${item.upstream.name} · ${item.upstream.license}`}
-                  onPress={() => {
-                    const repoUrl = item.upstream?.repoUrl;
-                    if (repoUrl && /^https:\/\//.test(repoUrl)) void Linking.openURL(repoUrl).catch(() => setToast("无法打开外部链接"));
-                  }}
-                  hitSlop={6}
-                  style={{ flexDirection: "row", alignItems: "center", gap: 4, alignSelf: "flex-start" }}
-                >
-                  <MaterialCommunityIcons name="open-in-new" size={11} color={p.accentText} />
-                  <Text numberOfLines={1} style={{ fontSize: 11, color: p.accentText }}>
-                    {`Powered by ${item.upstream.name} · ${item.upstream.license}`}
-                  </Text>
-                </Pressable>
-              ) : null}
-
-              <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: queryWords.length > 0 ? "space-between" : "flex-end", gap: 8, paddingTop: 2 }}>
-                {item.isAiBrowser ? (
-                  <PocketButton size="sm" variant="soft" onPress={() => setActiveSdkPluginId("browser")}>
-                    <Text style={{ color: p.accentText, fontSize: 12 }}>操作权限</Text>
-                  </PocketButton>
-                ) : null}
-                {queryWords.length > 0 ? (
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 4, height: 22, paddingHorizontal: 7, borderRadius: 4, borderWidth: 1, borderColor: p.divider, backgroundColor: p.surface2 }}>
-                    <MaterialCommunityIcons name={catChip.icon as never} size={11} color={p.muted} />
-                    <Text numberOfLines={1} style={{ fontSize: 10.5, color: p.muted }}>{catChip.label}</Text>
-                  </View>
-                ) : null}
-
-                <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
-                  {item.installed ? (
-                    <>
-                      {item.isActionChain ? (
-                        <Pressable
-                          testID="mobile-action-chain-settings-btn"
-                          accessibilityRole="button"
-                          onPress={() => setActionChainSheetOpen(true)}
-                          style={{
-                            flexDirection: "row",
-                            alignItems: "center",
-                            gap: 3,
-                            height: 28,
-                            paddingHorizontal: 9,
-                            borderRadius: 6,
-                            borderWidth: 1,
-                            borderColor: p.divider,
-                            backgroundColor: p.surface,
-                          }}
-                        >
-                          <Text style={{ fontSize: 11.5, fontWeight: "600", color: p.ink }}>模型参数与自检</Text>
-                        </Pressable>
-                      ) : null}
-                      {item.updateVersion && item.store ? (
-                        <Pressable
-                          accessibilityRole="button"
-                          disabled={busyId === item.id}
-                          onPress={async () => {
-                            if (!item.store) return;
-                            setBusyId(item.id);
-                            try {
-                              const pack = await ext.installPlugin(item.store.sourceId, item.store.entry);
-                              setToast(`已更新至 v${pack.version}`);
-                            } catch (e) {
-                              setToast((e as Error).message);
-                            } finally {
-                              setBusyId(null);
-                            }
-                          }}
-                          style={{
-                            height: 28,
-                            paddingHorizontal: 9,
-                            borderRadius: 6,
-                            borderWidth: 1,
-                            borderColor: p.divider,
-                            backgroundColor: p.surface2,
-                            justifyContent: "center",
-                          }}
-                        >
-                          <Text style={{ fontSize: 11.5, fontWeight: "600", color: p.accentText }}>
-                            {`更新 v${item.updateVersion}`}
-                          </Text>
-                        </Pressable>
-                      ) : null}
-                      <Toggle
-                        value={item.enabled}
-                        label={item.nameZh}
-                        onChange={async (v) => {
-                          if (item.isActionChain) {
-                            await handleToggleActionChain(v);
-                            return;
-                          }
-                          if (ext.installedPlugins.some((inst) => inst.pack.id === item.id)) {
-                            ext.setPluginEnabled(item.id, v);
-                          }
-                          if (item.isAiBrowser) {
-                            ext.setPocketPluginEnabled("ai-browser", v);
-                            await updateAssistantPlugins({ plugins: { ...plugins, browser: v } }).catch(() => undefined);
-                          }
-                          if (item.isComputerUse) {
-                            ext.setPocketPluginEnabled("computer-use", v);
-                          }
-                          setToast(v ? `已启用「${item.nameZh}」` : `已停用「${item.nameZh}」`);
-                        }}
-                      />
-                      <RowAction
-                        icon="trash-can-outline"
-                        danger
-                        a11y={`卸载 ${item.nameZh}`}
-                        onPress={async () => {
-                          if (item.isActionChain) {
-                            await handleUninstallActionChain();
-                            return;
-                          }
-                          ext.uninstallPlugin(item.id);
-                          if (item.isAiBrowser) {
-                            ext.setPocketPluginEnabled("ai-browser", false);
-                            if (plugins.browser) {
-                              await updateAssistantPlugins({ plugins: { ...plugins, browser: false } }).catch(() => undefined);
-                            }
-                          }
-                          if (item.isComputerUse) {
-                            ext.setPocketPluginEnabled("computer-use", false);
-                          }
-                          setToast(`已卸载「${item.nameZh}」`);
-                        }}
-                      />
-                    </>
-                  ) : (
-                    <Pressable
-                      testID={`mobile-ext-install-btn-${item.id}`}
-                      accessibilityRole="button"
-                      disabled={busyId === item.id}
-                      onPress={async () => {
-                        if (item.isActionChain) {
-                          await handleInstallActionChain();
-                          return;
-                        }
-                        if (!item.store && !item.isComputerUse) return;
-                        setBusyId(item.id);
-                        try {
-                          const pack = item.store
-                            ? await ext.installPlugin(item.store.sourceId, item.store.entry)
-                            : ext.installBuiltinPlugin(MOBILE_BUILTIN_COMPUTER_USE_PACK);
-                          if (item.isAiBrowser) {
-                            ext.setPocketPluginEnabled("ai-browser", true);
-                            await updateAssistantPlugins({ plugins: { ...plugins, browser: true } }).catch(() => undefined);
-                          }
-                          if (item.isComputerUse) {
-                            ext.setPocketPluginEnabled("computer-use", true);
-                          }
-                          setToast(`已安装「${pack.nameZh}」`);
-                        } catch (e) {
-                          setToast((e as Error).message);
-                        } finally {
-                          setBusyId(null);
-                        }
-                      }}
-                      style={{
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 3,
-                        height: 28,
-                        paddingHorizontal: 11,
-                        borderRadius: 6,
-                        borderWidth: 1,
-                        borderColor: p.divider,
-                        backgroundColor: p.surface,
-                        opacity: busyId === item.id ? 0.6 : 1,
-                      }}
-                    >
-                      <Text style={{ fontSize: 12, fontWeight: "600", color: p.ink }}>
-                        {busyId === item.id ? "安装中…" : "安装"}
-                      </Text>
-                      <MaterialCommunityIcons name="chevron-right" size={14} color={p.faint ?? p.muted} />
-                    </Pressable>
-                  )}
-                </View>
-              </View>
-            </View>
-          </View>
+            pressTestID={item.isAiBrowser ? "mobile-sdk-card-browser" : undefined}
+            iconName={iconName}
+            iconAudience={iconAudience}
+            title={item.nameZh}
+            official
+            statusLabel={statusLabel}
+            statusTone={statusTone}
+            subtitle={subtitle}
+            categoryLabel={queryWords.length > 0 ? (isNotify ? "消息通知" : "通用能力") : undefined}
+            rightSlot={rightControls}
+            footer={footerNode}
+            onPress={
+              item.isActionChain || item.isAiBrowser
+                ? () => (item.isAiBrowser ? setActiveSdkPluginId("browser") : setActionChainSheetOpen(true))
+                : undefined
+            }
+          />
         );
       })}
     </View>
@@ -1220,7 +1172,14 @@ export default function PluginsScreen() {
   if (activeSdkPlugin) {
     return (
       <PageBackground>
-        <Stack.Screen options={{ title: activeSdkPlugin.nameZh }} />
+        <Stack.Screen
+          options={{
+            title: groupLabelForPlugin(activeSdkPlugin.group),
+            headerLeft: () => (
+              <MobilePluginDetailBackButton palette={p} onPress={() => setActiveSdkPluginId(null)} />
+            ),
+          }}
+        />
         <ScrollView contentContainerStyle={{ padding: space.lg, paddingBottom: 48, gap: space.md }}>
           <MobileSdkPluginDetailPage
             key={activeSdkPlugin.id}
@@ -1229,6 +1188,10 @@ export default function PluginsScreen() {
             plugins={plugins}
             pluginConfigs={pluginConfigs}
             savingId={saving}
+            hideTopBar
+            assistantModelSig={assistantModelSig}
+            assistantContext={assistantContext}
+            onRefreshPluginConfigs={async () => (await loadMobilePluginConfigs()).configs}
             onBack={() => setActiveSdkPluginId(null)}
             onNavigatePlugin={(depId) => setActiveSdkPluginId(depId)}
             onTogglePlugin={toggle}
@@ -1251,10 +1214,21 @@ export default function PluginsScreen() {
             }}
           />
         </ScrollView>
-        <ConfigSnackbar message={toast} onDismiss={() => setToast(null)} />
+        <ConfigSnackbar message={toastState?.text ?? null} tone={toastState?.tone} onDismiss={() => setToast(null)} />
       </PageBackground>
     );
   }
+
+  const renderEmptyStateCard = (label: string) => (
+    <Card style={{ paddingHorizontal: space.lg, paddingVertical: space.lg, alignItems: "center", gap: space.sm }}>
+      <Text style={{ fontSize: 13, lineHeight: 19, color: p.muted, textAlign: "center" }}>{label}</Text>
+      {queryWords.length > 0 ? (
+        <PocketButton size="sm" variant="soft" onPress={() => setQuery("")}>
+          <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>清空搜索</Text>
+        </PocketButton>
+      ) : null}
+    </Card>
+  );
 
   return (
     <PageBackground>
@@ -1320,76 +1294,13 @@ export default function PluginsScreen() {
           />
         </ScrollView>
 
-        {showPlugins ? (
-          <View
-            testID="mobile-marketplace-audience-filter"
-            accessibilityRole="tablist"
-            style={{
-              flexDirection: "row",
-              flexWrap: "wrap",
-              alignItems: "center",
-              gap: 18,
-              borderBottomWidth: 1,
-              borderBottomColor: p.divider,
-            }}
-          >
-            {(
-              [
-                ["all", "全部插件", mobileAudienceCounts.all, "view-grid-outline"],
-                ["assistant", "小羊专属", mobileAudienceCounts.assistant, "auto-fix"],
-                ["shared", "智能体与小羊通用", mobileAudienceCounts.shared, "layers-outline"],
-              ] as const
-            ).map(([id, label, count, iconName]) => {
-              const active = audienceFilter === id;
-              return (
-                <Pressable
-                  key={id}
-                  testID={`mobile-audience-${id}`}
-                  accessibilityRole="tab"
-                  accessibilityState={{ selected: active }}
-                  onPress={() => setAudienceFilter(id)}
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 5,
-                    paddingHorizontal: 2,
-                    paddingTop: 6,
-                    paddingBottom: 9,
-                    marginBottom: -1,
-                    borderRadius: 0,
-                    borderWidth: 0,
-                    borderBottomWidth: 2,
-                    borderBottomColor: active ? p.ink : "transparent",
-                    backgroundColor: "transparent",
-                  }}
-                >
-                  <MaterialCommunityIcons
-                    name={iconName as never}
-                    size={14}
-                    color={active ? p.ink : p.muted}
-                  />
-                  <Text
-                    style={{
-                      fontSize: 13.5,
-                      fontFamily: active ? fonts.bodyBold : fonts.bodySemi,
-                      color: active ? p.ink : p.muted,
-                    }}
-                  >
-                    {label}
-                  </Text>
-                  <Text
-                    style={{
-                      fontSize: 11.5,
-                      fontFamily: fonts.mono,
-                      color: active ? p.muted : p.faint ?? p.muted,
-                    }}
-                  >
-                    {String(count)}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
+        {showPlugins && queryWords.length === 0 && mobileAudienceCounts.assistant > 0 && mobileAudienceCounts.shared > 0 ? (
+          <MobilePluginAudienceBar
+            palette={p}
+            value={audienceFilter}
+            counts={mobileAudienceCounts}
+            onChange={setAudienceFilter}
+          />
         ) : null}
 
         {showAssistantSlice &&
@@ -1397,13 +1308,9 @@ export default function PluginsScreen() {
           otherMobilePlugins.length > 0 ||
           (audienceFilter === "assistant" && notificationMobilePlugins.length === 0)) ? (
           <View testID="mobile-mkt-section-assistant-sdk" style={{ gap: space.sm }}>
-            <SectionHeader title="小羊专属" />
+            {queryWords.length === 0 ? <SectionHeader title="小羊专属" /> : null}
             {mobileAudienceCounts.assistantSdk === 0 && otherMobilePlugins.length === 0 ? (
-              <Card>
-                <Text style={{ fontSize: 12.5, color: p.muted }}>
-                  {tab === "installed" ? "暂无已启用的小羊专属插件" : "无匹配的小羊专属插件"}
-                </Text>
-              </Card>
+              renderEmptyStateCard(tab === "installed" ? "暂无已启用的小羊专属插件" : "无匹配的小羊专属插件")
             ) : (
               <>
                 <MobileSdkPluginCenter
@@ -1416,6 +1323,8 @@ export default function PluginsScreen() {
                   enabledOnly={tab === "installed"}
                   layout="gallery"
                   testID="mobile-sdk-plugin-center"
+                  assistantModelSig={assistantModelSig}
+                  assistantContext={assistantContext}
                   onOpenPlugin={(id) => setActiveSdkPluginId(id)}
                   onTogglePlugin={toggle}
                   onSavePluginConfig={saveMobilePluginConfig}
@@ -1447,13 +1356,9 @@ export default function PluginsScreen() {
           mobileAudienceCounts.sharedSdk > 0 ||
           audienceFilter === "shared") ? (
           <View testID="mobile-mkt-section-shared" style={{ gap: space.sm }}>
-            <SectionHeader title="通用能力" />
+            {queryWords.length === 0 ? <SectionHeader title="通用能力" /> : null}
             {sharedMobilePlugins.length === 0 && mobileAudienceCounts.sharedSdk === 0 ? (
-              <Card>
-                <Text style={{ fontSize: 12.5, color: p.muted }}>
-                  {tab === "installed" ? "暂无已启用的通用能力插件" : "无匹配的通用能力插件"}
-                </Text>
-              </Card>
+              renderEmptyStateCard(tab === "installed" ? "暂无已启用的通用能力插件" : "无匹配的通用能力插件")
             ) : (
               <>
                 {sharedMobilePlugins.length > 0 ? renderMobilePluginCardList(sharedMobilePlugins) : null}
@@ -1467,6 +1372,8 @@ export default function PluginsScreen() {
                   enabledOnly={tab === "installed"}
                   layout="gallery"
                   testID={audienceFilter === "shared" ? "mobile-sdk-plugin-center" : "mobile-sdk-plugin-center-shared"}
+                  assistantModelSig={assistantModelSig}
+                  assistantContext={assistantContext}
                   onOpenPlugin={(id) => setActiveSdkPluginId(id)}
                   onTogglePlugin={toggle}
                   onSavePluginConfig={saveMobilePluginConfig}
@@ -1494,17 +1401,13 @@ export default function PluginsScreen() {
 
         {showAssistantSlice && notificationMobilePlugins.length > 0 ? (
           <View testID="mobile-mkt-section-notifications" style={{ gap: space.sm }}>
-            <SectionHeader title="消息通知" />
+            {queryWords.length === 0 ? <SectionHeader title="消息通知" /> : null}
             {renderMobilePluginCardList(notificationMobilePlugins)}
           </View>
         ) : null}
 
         {showPlugins && audienceFilter === "all" && mobileAudienceCounts.all === 0 && tab !== "all" ? (
-          <Card>
-            <Text style={{ fontSize: 12.5, color: p.muted }}>
-              {tab === "installed" ? "暂无已启用的插件" : "无匹配的插件"}
-            </Text>
-          </Card>
+          renderEmptyStateCard(tab === "installed" ? "暂无已启用的插件" : "无匹配的插件")
         ) : null}
 
         {showSocialSection && (tab === "social" || audienceFilter === "all") ? (
@@ -2191,7 +2094,8 @@ export default function PluginsScreen() {
                             variant="primary"
                             onPress={() => {
                               setSocialMode("qr");
-                              void beginSocialQr(activeSocial.id);
+                              if (activeSocial.id === "feishu") stopSocialQr();
+                              else void beginSocialQr(activeSocial.id);
                             }}
                           >
                             <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 12 }}>
@@ -2237,13 +2141,13 @@ export default function PluginsScreen() {
               </Card>
             ) : null}
 
-            {activeSocial.id === "feishu" && FeishuCardComp ? <FeishuCardComp targetKind="main" assistantName={assistantCfg?.name || "小羊"} palette={p} onBindingChange={() => { void loadConfig(); }} /> : null}
-
             <PocketSegmented compact segments={[{ value: "qr", label: "扫码接入" }, { value: "manual", label: "手动填凭证" }]} value={socialMode} onChange={(v) => {
                 const next = v as "qr" | "manual";
                 setSocialMode(next);
                 if (next === "qr") {
-                  if (!socialQr || socialQr.platform !== activeSocial.id || socialQr.status === "failed" || socialQr.status === "expired") {
+                  if (activeSocial.id === "feishu") {
+                    stopSocialQr();
+                  } else if (!socialQr || socialQr.platform !== activeSocial.id || socialQr.status === "failed" || socialQr.status === "expired") {
                     void beginSocialQr(activeSocial.id);
                   }
                 } else {
@@ -2252,7 +2156,35 @@ export default function PluginsScreen() {
               }}
             />
 
-            {socialMode === "qr" ? (
+            {socialMode === "qr" && activeSocial.id === "feishu" ? (
+              <View style={{ gap: space.sm }}>
+                {FeishuTargetBarComp ? (
+                  <FeishuTargetBarComp
+                    palette={p}
+                    selectedTarget={feishuTarget}
+                    onSelectTarget={setFeishuTarget}
+                    onMainNameChange={setFeishuMainName}
+                    onActiveBotChange={setActiveBot}
+                  />
+                ) : null}
+                {FeishuCardComp ? (
+                  <FeishuCardComp
+                    key={activeBot ? `project:${activeBot.projectId}` : "main"}
+                    targetKind={activeBot ? "project" : "main"}
+                    botId={activeBot?.projectId}
+                    assistantName={activeBot ? activeBot.name : (typeof feishuMainName === "string" && feishuMainName.trim() ? feishuMainName.trim() : "")}
+                    assistantDesc={activeBot ? (activeBot.specialty || activeBot.soulSummary || "协作助理") : "日常规划、跨机调度与提醒"}
+                    palette={p}
+                    onProvisionStart={stopSocialQr}
+                    onBindingChange={() => { void loadConfig(); }}
+                  />
+                ) : (
+                  <Card style={{ padding: space.md }}>
+                    <Text style={{ fontSize: 12.5, color: p.muted, textAlign: "center" }}>正在加载飞书机器人绑定卡片…</Text>
+                  </Card>
+                )}
+              </View>
+            ) : socialMode === "qr" ? (
               <Card style={{ padding: space.lg, alignItems: "center", gap: space.md }}>
                 <View
                   style={{
@@ -2409,7 +2341,7 @@ export default function PluginsScreen() {
         ) : null}
       </PocketSheet>
 
-      <ConfigSnackbar message={toast} onDismiss={() => setToast(null)} />
+      <ConfigSnackbar message={toastState?.text ?? null} tone={toastState?.tone} onDismiss={() => setToast(null)} />
     </PageBackground>
   );
 }

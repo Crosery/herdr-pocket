@@ -218,6 +218,8 @@ export function createDeltaBuffer(opts: DeltaBufferOptions): DeltaBuffer {
     streaming: !isTerminal,
   });
 
+  let emittedInitialSnapshot = false;
+  let roundResetPendingSnapshot = false;
   const emitPendingDelta = (reason: DeltaFlushReason): boolean => {
     if (disposed) return false;
     const isTerminal = reason === "terminal";
@@ -230,13 +232,29 @@ export function createDeltaBuffer(opts: DeltaBufferOptions): DeltaBuffer {
     if (firstVisibleNow) {
       releasedFirstVisible = true;
     }
+    const needsInitialSnapshot = !emittedInitialSnapshot && Boolean(opts.onSnapshot);
+    const needsRoundResetSnapshot = roundResetPendingSnapshot && textDelta.length > 0 && Boolean(opts.onSnapshot);
     emittedTextLen = safeText.length;
     emittedThinkingLen = rawThinking.length;
     lastDeltaEmitMs = now();
     dirtyForPersist = true;
 
-    seq += 1;
-    if (opts.onDelta) {
+    let emittedSnap = false;
+    if (needsInitialSnapshot) {
+      emittedInitialSnapshot = true;
+      roundResetPendingSnapshot = false;
+      snapshotFramesSent += 1;
+      opts.onSnapshot!(makeSnapshot(false), "first_visible");
+      emittedSnap = true;
+    } else if (needsRoundResetSnapshot) {
+      roundResetPendingSnapshot = false;
+      snapshotFramesSent += 1;
+      opts.onSnapshot!(makeSnapshot(false), "round_boundary");
+      emittedSnap = true;
+    }
+
+    if (opts.onDelta && !needsRoundResetSnapshot) {
+      seq += 1;
       deltaFramesSent += 1;
       opts.onDelta({
         itemId: opts.itemId,
@@ -245,12 +263,12 @@ export function createDeltaBuffer(opts: DeltaBufferOptions): DeltaBuffer {
         seq,
       });
     }
-    if (opts.onSnapshot && (firstVisibleNow || reason === "timer" || reason === "size")) {
+    if (!emittedSnap && opts.onSnapshot && (firstVisibleNow || reason === "timer" || reason === "size")) {
       snapshotFramesSent += 1;
       opts.onSnapshot(makeSnapshot(false), firstVisibleNow ? "first_visible" : reason);
       return true;
     }
-    return false;
+    return emittedSnap;
   };
 
   const persistNow = (reason: DeltaFlushReason) => {
@@ -368,9 +386,13 @@ export function createDeltaBuffer(opts: DeltaBufferOptions): DeltaBuffer {
     },
 
     resetRoundText() {
+      const hadText = rawText.length > 0 || emittedTextLen > 0;
       rawText = "";
       emittedTextLen = 0;
       releasedFirstVisible = false;
+      if (hadText && emittedInitialSnapshot) {
+        roundResetPendingSnapshot = true;
+      }
     },
 
     flush(reason: DeltaFlushReason) {

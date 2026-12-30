@@ -47,6 +47,22 @@ import {
   planMobilePresetSeedAndHeal,
 } from "./mobileCalendarFilter";
 import { updateWorkspaceItem, useAssistantWorkspace } from "./assistantWorkspace";
+import {
+  MOBILE_SOCIAL_PLATFORMS,
+  brandForMobileConnector,
+  filterMobileSocialPlatforms,
+  formatMobileSocialLiveState,
+  shouldShowMobileSocialSection,
+  type MobileSocialPlatformSpec,
+} from "./mobileSocialPlatforms";
+export {
+  MOBILE_SOCIAL_PLATFORMS,
+  brandForMobileConnector,
+  filterMobileSocialPlatforms,
+  formatMobileSocialLiveState,
+  shouldShowMobileSocialSection,
+  type MobileSocialPlatformSpec,
+};
 
 bindLocalOnboardingDismissalStorage(safeAsyncStorage);
 
@@ -176,36 +192,141 @@ export const useAssistant = create<AssistantStore>()(() => ({
 }));
 
 /**
- * Isolated composer draft store so typing in the Assistant input NEVER re-renders
- * `AssistantScreen` or its `FlatList` message rows while still preserving unsent
- * drafts across segment switches (`对话` / `今日` / `日历`).
+ * Isolated composer draft store scoped strictly by `(mode, server, deviceId, assistant, session)`
+ * so typing in the Assistant input NEVER re-renders `AssistantScreen` or its `FlatList` message rows,
+ * preserves unsent drafts + pictures across same-identity reconnects and segment switches,
+ * and NEVER leaks drafts or pictures across accounts or demo/live mode boundaries.
  */
 interface AssistantDraftStore {
   draft: string;
   pictures: Attachment[];
+  scopeKey: string | null;
   setDraft: (text: string) => void;
   setPictures: (next: Attachment[] | ((prev: Attachment[]) => Attachment[])) => void;
   clearPictures: () => void;
   clearDraft: () => void;
   applySendResult: (sentText: string, sent: boolean) => void;
+  syncScope: (
+    server: string | null | undefined,
+    deviceId: string | null | undefined,
+    assistantSlot?: string,
+    sessionSlot?: string,
+  ) => void;
 }
 
-export const useAssistantDraft = create<AssistantDraftStore>()((set) => ({
-  draft: "",
-  pictures: [],
-  setDraft: (text) => set({ draft: text }),
-  setPictures: (next) =>
-    set((s) => ({
-      pictures: typeof next === "function" ? next(s.pictures) : next,
-    })),
-  clearPictures: () => set({ pictures: [] }),
-  clearDraft: () => set({ draft: "", pictures: [] }),
-  applySendResult: (sentText, sent) =>
-    set((s) => {
-      const next = nextAssistantDraftAfterSend(s.draft, sentText, sent);
-      return next === s.draft ? s : { draft: next };
-    }),
-}));
+export const useAssistantDraft = create<AssistantDraftStore>()((set, get) => {
+  const MAX_DRAFT_SCOPES = 16;
+  const slots = new Map<string, { draft: string; pictures: Attachment[] }>();
+  const resolveScopeKey = (
+    server: string | null | undefined,
+    deviceId: string | null | undefined,
+    assistantSlot = "default",
+    sessionSlot = "main",
+  ): string | null => {
+    const cleanServer = typeof server === "string" ? server.trim() : "";
+    if (!cleanServer) return null;
+    const mode = isMockServer(cleanServer) ? "demo" : "live";
+    const cleanDevice = typeof deviceId === "string" ? deviceId.trim() : "";
+    return `${mode}\0${cleanServer}\0${cleanDevice}\0${assistantSlot}\0${sessionSlot}`;
+  };
+  const currentActiveScope = (): string | null => {
+    const { server, deviceId } = useSettings.getState();
+    return resolveScopeKey(server, deviceId);
+  };
+  const writeSlot = (key: string | null, entry: { draft: string; pictures: Attachment[] }) => {
+    if (!key) return;
+    if (!entry.draft && entry.pictures.length === 0) {
+      slots.delete(key);
+      return;
+    }
+    slots.delete(key);
+    slots.set(key, { draft: entry.draft, pictures: [...entry.pictures] });
+    while (slots.size > MAX_DRAFT_SCOPES) {
+      const oldest = slots.keys().next().value;
+      if (oldest !== undefined) slots.delete(oldest);
+      else break;
+    }
+  };
+  const readBaseForScope = (key: string): { draft: string; pictures: Attachment[] } => {
+    const cur = get();
+    if (cur.scopeKey === key) return { draft: cur.draft, pictures: cur.pictures };
+    const saved = slots.get(key);
+    return saved ? { draft: saved.draft, pictures: [...saved.pictures] } : { draft: "", pictures: [] };
+  };
+  const initialScopeKey = currentActiveScope();
+  return {
+    draft: "",
+    pictures: [],
+    scopeKey: initialScopeKey,
+    setDraft: (text) => {
+      const key = currentActiveScope();
+      if (!key) {
+        set({ draft: "", pictures: [], scopeKey: null });
+        return;
+      }
+      const base = readBaseForScope(key);
+      const next = { draft: text, pictures: base.pictures };
+      writeSlot(key, next);
+      set({ draft: next.draft, pictures: next.pictures, scopeKey: key });
+    },
+    setPictures: (updater) => {
+      const key = currentActiveScope();
+      if (!key) {
+        set({ draft: "", pictures: [], scopeKey: null });
+        return;
+      }
+      const base = readBaseForScope(key);
+      const nextPictures = typeof updater === "function" ? updater(base.pictures) : updater;
+      const next = { draft: base.draft, pictures: nextPictures };
+      writeSlot(key, next);
+      set({ draft: next.draft, pictures: next.pictures, scopeKey: key });
+    },
+    clearPictures: () => {
+      const key = currentActiveScope();
+      if (!key) {
+        set({ draft: "", pictures: [], scopeKey: null });
+        return;
+      }
+      const base = readBaseForScope(key);
+      const next = { draft: base.draft, pictures: [] as Attachment[] };
+      writeSlot(key, next);
+      set({ draft: next.draft, pictures: next.pictures, scopeKey: key });
+    },
+    clearDraft: () => {
+      const key = currentActiveScope();
+      if (key) slots.delete(key);
+      set({ draft: "", pictures: [], scopeKey: key });
+    },
+    applySendResult: (sentText, sent) => {
+      const key = currentActiveScope();
+      if (!key) {
+        set({ draft: "", pictures: [], scopeKey: null });
+        return;
+      }
+      const base = readBaseForScope(key);
+      const nextDraft = nextAssistantDraftAfterSend(base.draft, sentText, sent);
+      const cur = get();
+      if (cur.scopeKey === key && nextDraft === base.draft) return;
+      const next = { draft: nextDraft, pictures: base.pictures };
+      writeSlot(key, next);
+      set({ draft: next.draft, pictures: next.pictures, scopeKey: key });
+    },
+    syncScope: (server, deviceId, assistantSlot, sessionSlot) => {
+      const nextKey = resolveScopeKey(server, deviceId, assistantSlot, sessionSlot);
+      const cur = get();
+      if (cur.scopeKey === nextKey) return;
+      if (cur.scopeKey) {
+        writeSlot(cur.scopeKey, { draft: cur.draft, pictures: cur.pictures });
+      }
+      const restored = nextKey ? slots.get(nextKey) : undefined;
+      set({
+        scopeKey: nextKey,
+        draft: restored?.draft ?? "",
+        pictures: restored?.pictures ? [...restored.pictures] : [],
+      });
+    },
+  };
+});
 
 const OPTIMISTIC_ITEM_PREFIX = "__opt_u_";
 const DEFAULT_OPTIMISTIC_BUSY_LABEL = "正在思考";
@@ -844,12 +965,14 @@ export function resetAssistantThreadFences(mode: "server-switch" | "reset-clear"
 
 let lastObservedDeviceId = useSettings.getState().deviceId;
 syncMobileAssistantAttachmentScope(lastObservedServer, lastObservedDeviceId);
+useAssistantDraft.getState().syncScope(lastObservedServer, lastObservedDeviceId);
 useSettings.subscribe(() => {
   const { server: nextServer, deviceId: nextDeviceId } = useSettings.getState();
   if (nextServer !== lastObservedServer || nextDeviceId !== lastObservedDeviceId) {
     const serverChanged = nextServer !== lastObservedServer;
     lastObservedServer = nextServer; lastObservedDeviceId = nextDeviceId;
     syncMobileAssistantAttachmentScope(nextServer, nextDeviceId);
+    useAssistantDraft.getState().syncScope(nextServer, nextDeviceId);
     if (serverChanged) { cancelPendingWarmSnapshotSave(); resetAssistantThreadFences("server-switch"); }
   }
 });
@@ -870,9 +993,13 @@ export function setAssistantWatching(on: boolean): void {
 }
 
 mockAssistant.bind({
-  upsert: (item) => upsertItem(item),
+  upsert: (item) => {
+    if (!isMockServer(useSettings.getState().server)) return;
+    upsertItem(item);
+  },
   busy: (busy, label) => {
     const activeServer = useSettings.getState().server;
+    if (!isMockServer(activeServer)) return;
     serverBusy = busy;
     serverBusyLabel = busy ? (label ?? null) : null;
     serverBusyMutationSeq = ++liveMutationSeq;
@@ -882,7 +1009,10 @@ mockAssistant.bind({
     const effective = computeEffectiveBusyState(activeServer, threadResetEpoch);
     useAssistant.setState(effective);
   },
-  reset: (s) => applyAssistantState(s),
+  reset: (s) => {
+    if (!isMockServer(useSettings.getState().server)) return;
+    applyAssistantState(s);
+  },
 });
 
 export interface ApplyAssistantStateMeta {
@@ -1975,146 +2105,7 @@ export interface MobileSocialProvisionAttemptView extends SocialProvisionAttempt
   demoMode?: boolean;
 }
 
-export interface MobileSocialPlatformSpec {
-  id: SocialQrPlatform;
-  kind: AssistantConnectorConfig["kind"];
-  name: string;
-  tagline: string;
-  instruction: string;
-  icon: "wechat" | "send-circle-outline" | "qqchat" | "office-building-outline" | "bell-ring-outline";
-  idLabel: string;
-  idPlaceholder: string;
-  secretLabel: string;
-  secretPlaceholder: string;
-  extraLabel?: string;
-  extraPlaceholder?: string;
-}
-
 const MOBILE_DEMO_QR_TTL_MS = 5 * 60_000;
-
-export const MOBILE_SOCIAL_PLATFORMS: readonly MobileSocialPlatformSpec[] = [
-  {
-    id: "wechat",
-    kind: "wechat",
-    name: "微信",
-    tagline: "扫码一键接入，iLink 长轮询私聊收发",
-    instruction: "用手机微信扫一扫，确认授权后自动接入私人助理。",
-    icon: "wechat",
-    idLabel: "iLink 服务地址（可选）",
-    idPlaceholder: "https://ilinkai.weixin.qq.com",
-    secretLabel: "Bot Token（加密封存）",
-    secretPlaceholder: "输入微信机器人 Bot Token",
-    extraLabel: "主人微信标识（可选）",
-    extraPlaceholder: "留空时用认主口令绑定",
-  },
-  {
-    id: "feishu",
-    kind: "feishu",
-    name: "飞书 / Lark",
-    tagline: "扫码一键初始化机器人，长连接双向收发",
-    instruction: "用手机飞书 / Lark 扫一扫，确认创建机器人后自动接入。",
-    icon: "send-circle-outline",
-    idLabel: "App ID",
-    idPlaceholder: "cli_xxxxxxxxxxxxxxxx",
-    secretLabel: "App Secret（加密封存）",
-    secretPlaceholder: "输入飞书应用 App Secret",
-  },
-  {
-    id: "qq",
-    kind: "qq",
-    name: "QQ",
-    tagline: "扫码一键绑定 QQ 机器人，长连接私聊与群聊",
-    instruction: "用手机 QQ 扫一扫，按提示确认创建并绑定机器人后自动接入。",
-    icon: "qqchat",
-    idLabel: "App ID",
-    idPlaceholder: "输入 QQ 开放平台机器人 AppID",
-    secretLabel: "App Secret（加密封存）",
-    secretPlaceholder: "输入 QQ 机器人 AppSecret",
-    extraLabel: "主人 QQ OpenID（可选）",
-    extraPlaceholder: "留空时用 6 位配对码绑定",
-  },
-  {
-    id: "wecom",
-    kind: "wecom",
-    name: "企业微信",
-    tagline: "扫码创建智能机器人，长连接同步工作群与私聊",
-    instruction: "用企业微信扫一扫，确认创建智能机器人后自动接入。",
-    icon: "office-building-outline",
-    idLabel: "Bot ID",
-    idPlaceholder: "输入企业微信智能机器人 Bot ID",
-    secretLabel: "Secret（加密封存）",
-    secretPlaceholder: "输入智能机器人 Secret",
-  },
-  {
-    id: "dingtalk",
-    kind: "dingtalk",
-    name: "钉钉",
-    tagline: "扫码初始化机器人，Stream 长连接群内 @ 与私聊",
-    instruction: "用手机钉钉扫一扫，确认授权机器人应用后自动接入。",
-    icon: "bell-ring-outline",
-    idLabel: "Client ID",
-    idPlaceholder: "输入钉钉应用 Client ID",
-    secretLabel: "Client Secret（加密封存）",
-    secretPlaceholder: "输入钉钉应用 Client Secret",
-  },
-];
-
-export function filterMobileSocialPlatforms(query: string): MobileSocialPlatformSpec[] {
-  const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-  if (words.length === 0) return [...MOBILE_SOCIAL_PLATFORMS];
-  return MOBILE_SOCIAL_PLATFORMS.filter((item) => {
-    const hay = `${item.id} ${item.name} ${item.tagline}`.toLowerCase();
-    return words.every((w) => hay.includes(w));
-  });
-}
-
-export function shouldShowMobileSocialSection(
-  tab: "all" | "social" | "themes" | "plugins" | "installed" | "sources",
-  filteredCount: number,
-): boolean {
-  if (tab === "social") return true;
-  return tab === "all" && filteredCount > 0;
-}
-
-export function brandForMobileConnector(c: AssistantConnectorConfig): SocialQrPlatform | null {
-  const ep = (c.endpoint ?? "").toLowerCase();
-  const lbl = (c.label ?? "").toLowerCase();
-  if (c.kind === "wecom" || ep.startsWith("wecom://") || lbl.includes("企业微信")) return "wecom";
-  if (c.kind === "dingtalk" || ep.startsWith("dingtalk://") || lbl.includes("钉钉")) return "dingtalk";
-  if (c.kind === "wechat") return "wechat";
-  if (c.kind === "feishu") return "feishu";
-  if (c.kind === "qq") return "qq";
-  return null;
-}
-
-export function formatMobileSocialLiveState(c: AssistantConnectorConfig): {
-  label: string;
-  tone: "good" | "soft" | "plain";
-} {
-  if (!c.enabled || c.liveState === "paused") return { label: "已暂停", tone: "plain" };
-  const brand = brandForMobileConnector(c);
-  switch (c.liveState) {
-    case "connected":
-      if (c.ownerPaired === false) {
-        return { label: "待认主", tone: "soft" };
-      }
-      return { label: brand === "wechat" ? "长轮询在线" : "长连接在线", tone: "good" };
-    case "needs_pairing":
-      return { label: "待认主", tone: "soft" };
-    case "expired":
-      return { label: "已过期需重扫", tone: "plain" };
-    case "needs_credentials":
-      return { label: "需补全密钥", tone: "plain" };
-    case "connecting":
-    case "reconnecting":
-      return { label: "连接中", tone: "soft" };
-    case "failed":
-      return { label: "连接异常", tone: "plain" };
-    default:
-      // Never falsely render green "已启用" for a managed 5-IM connector without an active liveState.
-      return brand ? { label: "需重新扫码", tone: "plain" } : { label: "已启用", tone: "good" };
-  }
-}
 
 const mobileDemoQrAttempts = new Map<string, MobileSocialProvisionAttemptView>();
 

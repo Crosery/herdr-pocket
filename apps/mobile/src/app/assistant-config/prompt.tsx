@@ -7,7 +7,8 @@
 import { useState } from "react";
 import { TextInput, View } from "react-native";
 import { Text } from "react-native-paper";
-import { router, Stack, useLocalSearchParams } from "expo-router";
+import { Stack, useLocalSearchParams } from "expo-router";
+import { mobileRouter as router } from "../../lib/routerReadiness";
 import { useHeaderHeight } from "expo-router/react-navigation";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import type { PromptId, PromptView } from "@herdr-pocket/protocol";

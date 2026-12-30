@@ -88,18 +88,15 @@ window.run = async (assistants,theme) => {
     return width===40 && height===40 && left>=0 && right<=innerWidth && top>=0 && bottom<=innerHeight &&
       el.contains(document.elementFromPoint((left+right)/2,(top+bottom)/2));
   });
-  const photos = [...nav.querySelectorAll("img")];
-  await Promise.all(photos.map(a=>a.decode()));
+  const icons = [...nav.querySelectorAll(".asst-party-portrait svg")];
   return {width:rect.width,height:rect.height,hit, buttons:buttons.length,
-    photos:photos.filter(el=>el.width===32 && el.height===32).length,
-    counts:[...nav.querySelectorAll(".asst-party-count")].map(a=>Number(a.textContent))};
+    solo:nav.dataset.solo === "1",
+    icons:icons.length,
+    counts:[...nav.querySelectorAll(".asst-party-count")].map(a=>a.textContent)};
 };`;
 
-test("real rail: solo, full and overflow at both theme and viewport scales; search, click, keyboard and escape", async t => {
+test("real rail: single-ear phone launcher renders cleanly at both theme and viewport scales and opens phone on click", async t => {
   await runRendererProbe(t, { entry, entries:["src/components/AssistantPartyRail.tsx","src/lib/phoneNavigation.ts"] }, async page => {
-    const key = async (key: string, windowsVirtualKeyCode: number) => {
-      for (const type of ["keyDown","keyUp"]) await page.send("Input.dispatchKeyEvent", {type,key,code:key,windowsVirtualKeyCode, text:key==="Enter" && type==="keyDown" ? "\r" : ""});
-    };
     const click = async (selector: string) => {
       const point = await page.evalJson(`(()=>{
         const el=document.querySelector(${JSON.stringify(selector)});
@@ -115,26 +112,15 @@ test("real rail: solo, full and overflow at both theme and viewport scales; sear
       for (const size of [1, 5, 7]) {
         const layout = await page.evalJson(`run(${JSON.stringify(roster(size))},"${theme}")`);
         assert.equal(layout.width,44);
+        assert.equal(layout.height,44);
+        assert.equal(layout.solo,true);
         assert.equal(layout.hit,true);
-        assert.equal(layout.buttons,Math.min(5, size));
-        assert.equal(layout.photos,size > 5 ? 4 : size);
-        if (size === 1) assert.equal(layout.height,44);
-        assert.deepEqual(layout.counts,size === 1 ? [] : size === 5 ? [1,2,3,4] : [1,2,3,4+5+6]);
+        assert.equal(layout.buttons,1);
+        assert.equal(layout.icons,1);
+        assert.deepEqual(layout.counts,[]);
       }
-      await click('[data-testid="assistant-party-more"]');
-      await page.waitFor('document.activeElement.matches(".asst-party-search input")');
-      await key("Escape",27);
-      await page.waitFor('!document.querySelector(".asst-party-picker")');
-      await click('[data-testid="assistant-party-more"]');
-      await page.waitFor('document.activeElement.matches(".asst-party-search input")');
-      await page.send("Input.insertText", {text:"协作助理 6"});
-      await page.waitFor('document.querySelectorAll(".asst-party-result").length === 1');
-      await key("ArrowDown",40);
-      assert.equal(await page.evalJson("document.activeElement.dataset.partyItem"),"bot-6");
-      await key("Enter",13);
-      await page.waitFor('phoneState().open && phoneState().activeAssistantId === "bot-6" && !document.querySelector(".asst-party-picker")');
       await click('[data-testid="assistant-phone-ear"]');
-      await page.waitFor('phoneState().activeAssistantId === "main"');
+      await page.waitFor('phoneState().open && phoneState().activeAssistantId === "main"');
     }
   });
 });

@@ -4,7 +4,7 @@ import { ACP_CANCEL_RPC_TIMEOUT_MS, ACP_MAX_IMAGE_BASE64_CHARS, ACP_MAX_PROMPT_I
 import type { ContentBlock, Llm, LlmRequest, LlmResult, Msg, ToolDef } from "./llm.ts";
 import { buildAcpRecoveryContext, formatAcpRoundPrompt } from "./acpRoundPrompt.ts";
 export { formatAcpRoundPrompt } from "./acpRoundPrompt.ts";
-import { filterRealAcpToolSteps, runAcpPromptWithHeartbeat } from "./acpStreamDeadline.ts";
+import { AcpStreamDeadlineError, filterRealAcpToolSteps, runAcpPromptWithHeartbeat, selectNextAcpFallbackCandidate } from "./acpStreamDeadline.ts";
 import { isPotentialQuietPrefix } from "./quietRuns.ts";
 import { clip, oneLine } from "./speech.ts";
 
@@ -681,6 +681,9 @@ function formatAcpFailureMessage(res: RpcResult<"acp.prompt">, harness: string):
   if (reason === "harness_unavailable") {
     return `当前电脑未检测到可用的 ${harness} 程序（harness_unavailable）`;
   }
+  if (reason === "first_token_timeout") {
+    return `本地智能体 ${harness} 未能及时响应，执行状态尚未确认（first_token_timeout）`;
+  }
   if (reason === "cancelled") {
     return "cancelled";
   }
@@ -982,10 +985,15 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
         });
       } catch (rpcErr) {
         if (req.signal?.aborted) throw rpcErr instanceof Error ? rpcErr : new Error("cancelled");
-        // A rejected transport is not a negative receipt. The remote command may already have run.
         deps.clearStatefulSession?.(hostDev.id, deps.sessionKey, attemptHarness);
-        deps.onEvent?.("warn", "ACP prompt delivery unconfirmed");
-        throw new AcpRouteFailure("unconfirmed");
+        if (rpcErr instanceof AcpStreamDeadlineError && rpcErr.beats === 0) {
+          triedHarnesses.add(attemptHarness.toLowerCase());
+          const deferStale = statefulSession && deps.shouldDeferFallbackOnStaleTimeout?.() === true;
+          const picked = !deferStale && autoFailoverOn ? selectNextAcpFallbackCandidate(effectiveFallbacks, triedHarnesses) : null;
+          if (picked) { attemptHarness = picked.next.harness!.trim(); attemptModel = picked.next.model ?? ""; attemptFallbacks = picked.remaining; attemptForceNew = true; rawStreamedText = ""; emittedSafeLen = 0; streamedReasoning = ""; deps.onBusy?.(formatAcpFallbackBusyLabel("first_token_timeout")); continue; }
+          res = { ok: false, text: "", reason: "first_token_timeout", error: "first_token_timeout", fallbackToModelMode: allowModelFallback }; break;
+        }
+        deps.onEvent?.("warn", "ACP prompt delivery unconfirmed"); throw new AcpRouteFailure("unconfirmed");
       }
 
       if (!res.ok) break;
@@ -1009,21 +1017,12 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
       // immediately retry the next healthy fallback candidate instead of emitting a robotic placeholder.
       deps.clearStatefulSession?.(hostDev.id, deps.sessionKey, effectiveHarness);
       deps.onEvent?.("warn", `ACP ${effectiveHarness} returned empty reply with zero tools on round 0`);
-      const nextCand = autoFailoverOn
-        ? effectiveFallbacks.find((f) => Boolean(f.harness?.trim()) && !triedHarnesses.has(f.harness!.trim().toLowerCase()))
-        : undefined;
-      if (nextCand?.harness?.trim()) {
-        const nextH = nextCand.harness.trim();
-        attemptHarness = nextH;
-        attemptModel = nextCand.model ?? "";
-        attemptFallbacks = effectiveFallbacks.filter((f) => {
-          const h = f.harness?.trim().toLowerCase();
-          return Boolean(h) && !triedHarnesses.has(h!) && h !== nextH.toLowerCase();
-        });
-        attemptForceNew = true;
-        rawStreamedText = "";
-        emittedSafeLen = 0;
-        streamedReasoning = "";
+      const pickedEmpty = autoFailoverOn ? selectNextAcpFallbackCandidate(effectiveFallbacks, triedHarnesses) : null;
+      if (pickedEmpty) {
+        attemptHarness = pickedEmpty.next.harness!.trim();
+        attemptModel = pickedEmpty.next.model ?? "";
+        attemptFallbacks = pickedEmpty.remaining;
+        attemptForceNew = true; rawStreamedText = ""; emittedSafeLen = 0; streamedReasoning = "";
         deps.onBusy?.(formatAcpFallbackBusyLabel("empty_reply"));
         continue;
       }

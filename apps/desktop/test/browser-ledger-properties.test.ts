@@ -129,6 +129,7 @@ test("offline and blocked parents keep priority over any positive child activity
       harness: "example",
       title: "test",
       status,
+      ...(status === "blocked" ? { interaction: { kind: "permission", source: "terminal", prompt: "Allow action?" } } : {}),
       isShell: false,
       subagentsWorking: n,
       updatedAt: 0,

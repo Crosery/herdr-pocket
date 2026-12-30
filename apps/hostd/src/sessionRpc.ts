@@ -51,6 +51,8 @@ export function scopedSessionPage(page: EventsPageResult, belongs: (event: ConvE
 
 /** Maximum age (ms) an in-flight head read may be joined before a retry supersedes it with a fresh fetch. */
 export const SESSION_READ_HEAD_MAX_JOIN_AGE_MS = 8_000;
+/** Bounded upstream hops when an entire page is stripped by event cleaning (usage/empty stdout noise) while `more: true`. */
+const MAX_EMPTY_FILTERED_PAGE_SKIPS = 8;
 
 /** Each read is pinned to one process, root and clear generation. Joined viewers
  * share both the HTTP request and expensive projection, but never a page cursor. */
@@ -102,9 +104,21 @@ export class SessionRpcReader {
     const checkFlight = () => {
       if (active && !active()) throw new RpcFailure("conflict", "对话已更新，请重新读取");
     };
+    let cursor = params.before;
+    const visited = new Set<string>(cursor ? [cursor] : []);
     let page: EventsPageResult;
     try {
-      page = await this.source.read(key, limit, params.before);
+      page = await this.source.read(key, limit, cursor);
+      for (let hops = 0; hops < MAX_EMPTY_FILTERED_PAGE_SKIPS; hops += 1) {
+        if (page.events.length > 0 || !page.more) break;
+        const next = typeof page.nextBefore === "string" && page.nextBefore.trim() ? page.nextBefore.trim() : undefined;
+        if (!next || visited.has(next)) break;
+        checkFlight();
+        requireSessionOwner(target, this.source.current(agent));
+        visited.add(next);
+        cursor = next;
+        page = await this.source.read(key, limit, cursor);
+      }
     } catch (err) {
       checkFlight();
       requireSessionOwner(target, this.source.current(agent));
@@ -135,7 +149,7 @@ export class SessionRpcReader {
       throw err;
     }
     checkFlight();
-    return this.finish(target, page, Boolean(params.sub), Boolean(params.before) || revision !== this.source.revision(key));
+    return this.finish(target, page, Boolean(params.sub), Boolean(cursor) || revision !== this.source.revision(key));
   }
 
   private async replacement(target: SessionTarget, limit: number, checkFlight: () => void): Promise<Page> {

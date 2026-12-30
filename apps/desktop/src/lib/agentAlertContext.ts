@@ -1,4 +1,5 @@
-import { canonicalUnifloHarnessId, type Agent, type SpaceInfo } from "@herdr-pocket/protocol";
+import { hasPromptEvidence } from "./agentPromptEvidence";
+import { noticeIdentity, type Agent, type SpaceInfo } from "@herdr-pocket/protocol";
 import { activeTabIdForSpace, shellStore, tabLeaves, type ShellState } from "../shell/shellStore";
 import { getAgentByKeyIndex, liveStore } from "./store";
 
@@ -40,14 +41,19 @@ export function silenceForFocus(
   return (visible === undefined ? visibleAgentKeys() : visible)?.has(agentKey) ?? suppressUnknown;
 }
 
-// hc can publish a speculative review block before its host finishes reading the
-// terminal. Do not infer an actionable prompt from a status label or free text.
-export function needsPromptEvidence(agent: Pick<Agent, "harness">): boolean {
-  return canonicalUnifloHarnessId(agent.harness) === "antigravity";
+/** A snapshot label cannot trigger an approval chime. Errors have their own category. */
+export function unconfirmedPrompt(agent?: Partial<Agent>): boolean {
+  return !agent || !hasPromptEvidence(agent);
 }
 
-export function unconfirmedPrompt(
-  agent?: Pick<Agent, "harness" | "interaction" | "errored">,
-): boolean {
-  return !!agent && !agent.errored && !agent.interaction?.kind && needsPromptEvidence(agent);
+/** An explicit relay decision may be independent of the terminal (or precede the first
+ * snapshot). Never use it to resurrect a withdrawn request or retarget a different turn. */
+export function unconfirmedRelayPrompt(agent: Agent | undefined, verdict?: string, targetIdentity?: string): boolean {
+  if (!agent) return verdict !== "decide";
+  const current = targetIdentity && noticeIdentity(agent);
+  if (current && current !== targetIdentity) return true;
+  if (agent.status === "blocked" || agent.interaction || agent.errored || agent.dormant || agent.isShell || agent.exitedToShell || agent.subscreen) {
+    return !hasPromptEvidence(agent);
+  }
+  return verdict !== "decide";
 }

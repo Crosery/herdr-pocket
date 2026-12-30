@@ -3,6 +3,7 @@
  * Centered identity editing; team, live workspace and attention use independent actions.
  * Delegates Multi-Bot Rooms (`{ roomId, name, memberBotIds, leadBotId, replyMode }`) & 5-source `需要你` to `botCollaborationClient`.
  */
+import { hasPromptEvidence, promptStatus } from "../lib/agentPromptEvidence";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Bell, ChevronRight, Folder, Monitor, Plus, Square, Trash2, Users } from "lucide-react";
 import type { BotRoomReplyMode, Device } from "@herdr-pocket/protocol";
@@ -36,7 +37,7 @@ import { isMockServer } from "../lib/mock";
 import { openPortalSurface } from "../lib/portalClient";
 import { loadProjectBotOverview, openProjectBotDrawer, projectBotStore, type ExtendedProjectBotRecord } from "../lib/projectBotClient";
 import { agentSpace, agentTitle, allAgents, liveStore, relTime, settingsStore } from "../lib/store";
-import { hasWorkingSubagents } from "../shell/agentInfo";
+import { listGroup } from "../shell/agentInfo";
 import { AssistantView } from "../views/AssistantView";
 
 export type WebBotRoomReplyMode = "lead" | "all" | "mentions";
@@ -51,6 +52,7 @@ const REPLY_MODES: ReadonlyArray<{ value: BotRoomReplyMode & WebBotRoomReplyMode
 export function resolveWebAssistantStatusLine(input: {
   pendingActionSummary?: string | null;
   blockedTitle?: string | null;
+  errorTitle?: string | null;
   busy: boolean;
   busyLabel?: string | null;
   workingCount: number;
@@ -58,6 +60,7 @@ export function resolveWebAssistantStatusLine(input: {
 }): string {
   if (!input.online) return "等待重连…";
   if (input.pendingActionSummary) return `等待确认 · ${input.pendingActionSummary}`;
+  if (input.errorTitle) return `出错了 · ${input.errorTitle}`;
   if (input.blockedTitle) return `需要输入 · ${input.blockedTitle}`;
   if (input.busy) return `正在执行 · ${input.busyLabel && input.busyLabel !== "在想" ? input.busyLabel : "处理中"}`;
   if (input.workingCount > 0) return `${input.workingCount} 个会话运行中`;
@@ -127,13 +130,18 @@ export function ExperimentalAssistantHubWeb({
 
   const allLive = useMemo(() => allAgents(agentsMap).filter((a) => !a.isShell), [agentsMap]);
   const onlineHosts = useMemo<Device[]>(() => Object.values(devices).filter((d) => d.kind === "host" && d.online), [devices]);
-  const blockedAgents = useMemo(() => allLive.filter((a) => devices[a.deviceId]?.online && a.status === "blocked"), [allLive, devices]);
-  const workingAgents = useMemo(() => allLive.filter((a) => devices[a.deviceId]?.online && (a.status === "working" || hasWorkingSubagents(a))), [allLive, devices]);
+  const blockedAgents = useMemo(() => allLive.filter((a) => devices[a.deviceId]?.online && promptStatus(a) === "blocked"), [allLive, devices]);
+  const workingAgents = useMemo(() => allLive.filter(a => listGroup(a, devices) === "working"), [allLive, devices]);
   const pendingActions = useMemo(() => items.filter((it) => it.action?.state === "pending"), [items]);
 
   const unifiedNeedsYou = useMemo<NeedsYouItem[]>(() => {
     const base = remoteNeedsYou?.items ?? buildLocalNeedsYouFallback().items;
-    const map = new Map<string, NeedsYouItem>(base.map((it) => [it.id, it]));
+    const current = new Set(allLive.filter(a => devices[a.deviceId]?.online && (a.errored || hasPromptEvidence(a))).map(a => a.key));
+    const map = new Map<string, NeedsYouItem>();
+    for (const item of base) {
+      if (item.source === "agent_blocked" && (!item.agentKey || !current.has(item.agentKey))) continue;
+      map.set(item.id, item);
+    }
     for (const it of pendingActions) {
       const aid = it.action?.id;
       if (!aid) continue;
@@ -148,7 +156,7 @@ export function ExperimentalAssistantHubWeb({
       }
     }
     return [...map.values()].sort((a, b) => Number(a.urgency !== "now") - Number(b.urgency !== "now") || b.createdAt - a.createdAt);
-  }, [pendingActions, remoteNeedsYou]);
+  }, [allLive, devices, pendingActions, remoteNeedsYou]);
 
   const totalNeedsYou = Math.max(unifiedNeedsYou.length, blockedAgents.length + pendingActions.length + (projectOverview?.totals.needs_you ?? 0));
 
@@ -156,7 +164,8 @@ export function ExperimentalAssistantHubWeb({
     () =>
       resolveWebAssistantStatusLine({
         pendingActionSummary: pendingActions[0]?.action?.summary ?? null,
-        blockedTitle: blockedAgents[0] ? agentTitle(blockedAgents[0]) : null,
+        errorTitle: blockedAgents[0]?.errored ? agentTitle(blockedAgents[0]) : null,
+        blockedTitle: blockedAgents[0] && !blockedAgents[0].errored ? agentTitle(blockedAgents[0]) : null,
         busy,
         busyLabel,
         workingCount: workingAgents.length,

@@ -9,7 +9,7 @@ import {
   type Server,
 } from "./config";
 import { getLang, onLang, t } from "./i18n";
-import { $, $$, bindTabKeys, copyText, h, reducedMotion } from "./util";
+import { $, $$, bindTabKeys, copyText, h } from "./util";
 
 // ------------------------------------------------------------------ 39-tool ecosystem grid
 export function initMarquee(): void {
@@ -309,119 +309,7 @@ export function initReveal(): void {
   $$("[data-reveal]").forEach((el) => io.observe(el));
 }
 
-// ------------------------------------------------------------------ cinema promo video modal (HLS)
-export function initVideo(): void {
-  const modal = $("#video-modal");
-  const frame = $("#video-frame");
-  const video = $<HTMLVideoElement>("#intro-video");
-  const unavailable = $("#video-unavailable");
-  if (!modal || !frame || !video || !unavailable) return;
-
-  const inertSiblings = $$<HTMLElement>("body > main, body > header, body > footer, body > .skip");
-  let opener: HTMLElement | null = null;
-  let prevOverflow = "";
-  let session = 0;
-  let cleanup: (() => void) | undefined;
-
-  const stop = () => {
-    session += 1;
-    video.pause();
-    cleanup?.();
-    cleanup = undefined;
-    video.removeAttribute("src");
-    video.load();
-  };
-
-  const attachAndPlay = async () => {
-    const token = ++session;
-    const isAlive = () => token === session && !modal.hidden;
-    const fail = () => {
-      if (!isAlive()) return;
-      stop();
-      video.hidden = true;
-      unavailable.hidden = false;
-    };
-
-    unavailable.hidden = true;
-    video.hidden = false;
-    video.poster = SITE.video.poster;
-    frame.style.backgroundImage = `url("${SITE.video.poster}")`;
-
-    const tryPlay = () => {
-      if (!isAlive() || reducedMotion()) return;
-      video.currentTime = 0;
-      video.muted = false;
-      video.play().catch(() => {
-        video.muted = true;
-        video.play().catch(() => {});
-      });
-    };
-
-    if (video.canPlayType("application/vnd.apple.mpegurl")) {
-      video.addEventListener("error", fail);
-      cleanup = () => video.removeEventListener("error", fail);
-      video.preload = "auto";
-      video.src = SITE.video.hls;
-      tryPlay();
-      return;
-    }
-
-    try {
-      const { default: Hls } = await import("hls.js/light");
-      if (!isAlive()) return;
-      if (!Hls.isSupported()) {
-        fail();
-        return;
-      }
-      const hls = new Hls({ capLevelToPlayerSize: true, maxBufferLength: 12, maxMaxBufferLength: 24 });
-      let retries = 3;
-      hls.on(Hls.Events.ERROR, (_e, d) => {
-        if (!d.fatal) return;
-        if (retries-- > 0) {
-          if (d.type === Hls.ErrorTypes.MEDIA_ERROR) hls.recoverMediaError();
-          else hls.startLoad();
-        } else {
-          fail();
-        }
-      });
-      hls.on(Hls.Events.MANIFEST_PARSED, () => tryPlay());
-      hls.loadSource(SITE.video.hls);
-      hls.attachMedia(video);
-      cleanup = () => hls.destroy();
-    } catch {
-      fail();
-    }
-  };
-
-  const openModal = (trigger: HTMLElement) => {
-    if (!modal.hidden) return;
-    opener = trigger;
-    prevOverflow = document.body.style.overflow;
-    for (const el of inertSiblings) el.inert = true;
-    modal.hidden = false;
-    modal.classList.remove("is-hidden");
-    document.body.style.overflow = "hidden";
-    modal.querySelector<HTMLButtonElement>("button[data-close-video]")?.focus({ preventScroll: true });
-    void attachAndPlay();
-  };
-
-  const closeModal = () => {
-    if (modal.hidden) return;
-    stop();
-    modal.classList.add("is-hidden");
-    modal.hidden = true;
-    document.body.style.overflow = prevOverflow;
-    for (const el of inertSiblings) el.inert = false;
-    opener?.focus({ preventScroll: true });
-    opener = null;
-  };
-
-  $$("[data-play-video]").forEach((btn) => btn.addEventListener("click", () => openModal(btn)));
-  $$("[data-close-video]", modal).forEach((el) => el.addEventListener("click", closeModal));
-  document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !modal.hidden) closeModal();
-  });
-}
+export { initVideo } from "./videoModal";
 
 // ------------------------------------------------------------------ downloads hub (protected contract)
 type VisitorOs = "macos" | "windows" | "linux" | "android" | "harmony" | "ios";
@@ -441,6 +329,7 @@ function detectVisitorOs(): VisitorOs | null {
 
 export function initDownloads(): void {
   const versionNumber = $("#dl-version-number");
+  const channelLabel = $("#dl-channel-label");
   const notesLink = $<HTMLAnchorElement>("#dl-notes-link");
   const sumsLink = $<HTMLAnchorElement>("#dl-sums-link");
   const assetLinks = $$<HTMLAnchorElement>("a[data-asset]");
@@ -454,30 +343,71 @@ export function initDownloads(): void {
 
   if (typeof location !== "undefined" && location.protocol === "file:") return;
 
+  type ReleaseEntry = {
+    tag_name?: unknown;
+    html_url?: unknown;
+    draft?: unknown;
+    prerelease?: unknown;
+    assets?: Array<{ name?: unknown; browser_download_url?: unknown }>;
+  };
+
+  const parseSemver = (raw: string): [number, number, number, number, number] | null => {
+    const clean = raw.trim().replace(/^v/i, "");
+    const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(clean);
+    if (!m) return null;
+    const pre = m[4] ?? "";
+    const preNum = pre ? Number(/(\d+)/.exec(pre)?.[1] ?? 0) : 0;
+    return [Number(m[1]), Number(m[2]), Number(m[3]), pre ? 0 : 1, Number.isFinite(preNum) ? preNum : 0];
+  };
+
+  const cmpSemver = (a: string, b: string): number => {
+    const pa = parseSemver(a);
+    const pb = parseSemver(b);
+    if (!pa || !pb) return 0;
+    for (let i = 0; i < pa.length; i += 1) {
+      if (pa[i] !== pb[i]) return pa[i] - pb[i];
+    }
+    return 0;
+  };
+
   const ctrl = typeof AbortController === "function" ? new AbortController() : null;
   const timer = ctrl && typeof window !== "undefined" ? window.setTimeout(() => ctrl.abort(), 4500) : 0;
-  fetch(`https://api.github.com/repos/${SITE.repo}/releases/latest`, {
+  fetch(`https://api.github.com/repos/${SITE.repo}/releases?per_page=10`, {
     headers: { Accept: "application/vnd.github+json" },
     ...(ctrl ? { signal: ctrl.signal } : {}),
   })
     .then(async (res) => {
       if (!res.ok) return;
-      const data = (await res.json()) as {
-        tag_name?: unknown;
-        html_url?: unknown;
-        draft?: unknown;
-        prerelease?: unknown;
-        assets?: Array<{ name?: unknown; browser_download_url?: unknown }>;
-      };
-      if (data.draft || data.prerelease) return;
-      const tag = typeof data.tag_name === "string" ? data.tag_name.trim() : "";
-      if (!tag.startsWith("v")) return;
+      const rawList = (await res.json()) as ReleaseEntry | ReleaseEntry[];
+      const list = Array.isArray(rawList) ? rawList : [rawList];
+      const candidates = list.filter(
+        (entry) =>
+          entry &&
+          !entry.draft &&
+          typeof entry.tag_name === "string" &&
+          entry.tag_name.trim().startsWith("v") &&
+          Array.isArray(entry.assets) &&
+          entry.assets.length > 0 &&
+          parseSemver(entry.tag_name) !== null,
+      );
+      if (!candidates.length) return;
+      candidates.sort((a, b) => cmpSemver(String(b.tag_name), String(a.tag_name)));
+      const best = candidates[0];
+      const tag = String(best.tag_name).trim();
       const ver = tag.slice(1);
+      // Never downgrade the site below the pinned latestVersion baked into this release.
+      if (cmpSemver(ver, SITE.latestVersion) < 0) return;
+
       if (versionNumber && ver) versionNumber.textContent = ` v${ver}`;
-      if (notesLink && typeof data.html_url === "string" && data.html_url) {
-        notesLink.href = data.html_url;
+      if (channelLabel) {
+        const isEn = typeof document !== "undefined" && document.documentElement?.dataset?.lang === "en";
+        const isPre = Boolean(best.prerelease) || ver.includes("-");
+        channelLabel.textContent = isPre ? (isEn ? "Latest preview" : "最新预览版") : isEn ? "Stable" : "稳定版";
       }
-      const assets = Array.isArray(data.assets) ? data.assets : [];
+      if (notesLink && typeof best.html_url === "string" && best.html_url) {
+        notesLink.href = best.html_url;
+      }
+      const assets = Array.isArray(best.assets) ? best.assets : [];
       const sums = assets.find((x) => x.name === "SHA256SUMS" && typeof x.browser_download_url === "string");
       if (sumsLink && typeof sums?.browser_download_url === "string") {
         sumsLink.href = sums.browser_download_url;

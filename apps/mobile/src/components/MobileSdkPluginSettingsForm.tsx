@@ -14,9 +14,11 @@ import {
   resolvePluginHardBlockRepairCta,
   resolvePluginOptionalEnhancement,
   resolvePluginVerificationStatus,
+  type AssistantModelContextLike,
   type MobilePluginConfigWithReuse,
   type MobilePluginHealthWithReuse,
 } from "../lib/mobilePluginZeroBurdenHelper";
+import { resolveCompactToneColors } from "./MobilePluginCompactCard";
 import { MobilePluginDynamicModelField } from "./MobilePluginDynamicModelField";
 import type { MobileSdkPluginCenterUi, MobileSdkPluginPalette } from "./MobileSdkPluginCenter";
 
@@ -35,6 +37,8 @@ export interface MobileSdkPluginSettingsFormProps {
   testing: boolean;
   hasSaveHandler: boolean;
   hasTestHandler: boolean;
+  dirtySinceVerification?: boolean;
+  assistantContext?: AssistantModelContextLike | null;
   onSetField: (key: string, val: string | number | boolean) => void;
   onSetSecret: (key: string, val: string) => void;
   onClearSecret: (key: string) => void;
@@ -42,8 +46,17 @@ export interface MobileSdkPluginSettingsFormProps {
   onTest: () => void;
   onTogglePlugin?: (id: AssistantPluginId, next: boolean) => Promise<void> | void;
   onNavigatePlugin?: (id: AssistantPluginId) => void;
-  onToast?: (msg: string) => void;
+  onToast?: (msg: string, isError?: boolean) => void;
   ui?: MobileSdkPluginCenterUi;
+}
+
+function disclosureModeLabel(
+  autoReuse: ReturnType<typeof resolvePluginAutoReuseState>,
+): string {
+  if (autoReuse.hasCustomOverride) return "已自定义";
+  if (autoReuse.autoReusing) return "已复用主模型";
+  if (autoReuse.readinessState === "inheritable") return "可复用主模型";
+  return "待填写";
 }
 
 export function MobileSdkPluginSettingsForm({
@@ -56,6 +69,8 @@ export function MobileSdkPluginSettingsForm({
   testing,
   hasSaveHandler,
   hasTestHandler,
+  dirtySinceVerification = false,
+  assistantContext,
   onSetField,
   onSetSecret,
   onClearSecret,
@@ -77,10 +92,12 @@ export function MobileSdkPluginSettingsForm({
           draftValues: draft.values,
           draftSecrets: draft.secrets,
           health: activeHealth,
+          dirtySinceVerification,
+          assistantContext,
         },
         fields,
       ),
-    [activeHealth, draft.secrets, draft.values, fields, savedCfg],
+    [activeHealth, assistantContext, dirtySinceVerification, draft.secrets, draft.values, fields, savedCfg],
   );
 
   const verificationStatus = useMemo(
@@ -90,8 +107,9 @@ export function MobileSdkPluginSettingsForm({
         inheritedFromAssistant: savedCfg?.inheritedFromAssistant,
         autoReusing: autoReuse.autoReusing,
         hasExplicitConfig: autoReuse.hasCustomOverride,
+        dirtySinceVerification,
       }),
-    [activeHealth, autoReuse.autoReusing, autoReuse.hasCustomOverride, savedCfg?.inheritedFromAssistant],
+    [activeHealth, autoReuse.autoReusing, autoReuse.hasCustomOverride, dirtySinceVerification, savedCfg?.inheritedFromAssistant],
   );
 
   const optionalEnhancement = useMemo(
@@ -207,7 +225,7 @@ export function MobileSdkPluginSettingsForm({
             autoReusing={autoReuse.autoReusing}
             effectiveProviderLabel={autoReuse.effectiveProviderLabel}
             onChange={(nextVal) => onSetField(field.key, nextVal)}
-            onToast={onToast}
+            onToast={(msg) => onToast?.(msg)}
             renderInput={ui?.renderInput}
           />
         </View>
@@ -249,14 +267,38 @@ export function MobileSdkPluginSettingsForm({
     );
   };
 
+  const bannerToneColors = resolveCompactToneColors(autoReuse.readinessTone, p);
+  const showSingleStateBanner = autoReuse.readinessState !== null;
+  const bannerIcon =
+    autoReuse.readinessState === "verified"
+      ? "check-circle-outline"
+      : autoReuse.readinessState === "inherited_unverified" || autoReuse.readinessState === "inheritable"
+        ? "auto-fix"
+        : autoReuse.readinessState === "unconfigured" || autoReuse.readinessState === "incomplete_config"
+          ? "alert-circle-outline"
+          : "information-outline";
+
+  // Deduplicate: do NOT repeat activeHealth.message when the primary 5-state banner already shows it.
+  const showDistinctRepairBar = Boolean(
+    hardRepairCta &&
+      !(hardRepairCta.action === "configure_plugin" && advancedOpen),
+  );
+  const distinctHealthMessage =
+    health?.message &&
+    health.message.trim() !== autoReuse.nextStep.trim() &&
+    !(showDistinctRepairBar && activeHealth?.message?.trim() === health.message.trim())
+      ? health.message.trim()
+      : null;
+  const healthMessageIsErr = Boolean(health && (!health.ok || health.state === "error" || health.state === "needs_config"));
+
   return (
     <View
       testID={`mobile-sdk-form-${entry.id}`}
-      style={{ borderRadius: 14, backgroundColor: p.surface, borderWidth: 1, borderColor: p.divider, padding: 16, gap: 14 }}
+      style={{ borderRadius: 14, backgroundColor: p.surface, borderWidth: 1, borderColor: p.divider, padding: 15, gap: 12 }}
     >
       <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
         <Text style={{ fontSize: 14, fontWeight: "700", color: p.ink }}>参数设置</Text>
-        {verificationStatus ? (
+        {!showSingleStateBanner && verificationStatus ? (
           <Text
             testID={`mobile-sdk-verification-badge-${entry.id}`}
             style={{ fontSize: 11.5, fontWeight: "600", color: p.accentText }}
@@ -266,12 +308,13 @@ export function MobileSdkPluginSettingsForm({
         ) : null}
       </View>
 
-      {autoReuse.autoReusing && activeHealth?.state !== "error" ? (
+      {/* Single truthful 5-state readiness banner (never contradicts itself or repeats copy) */}
+      {showSingleStateBanner ? (
         <View
-          testID={`mobile-sdk-auto-reuse-banner-${entry.id}`}
+          testID={autoReuse.autoReusing ? `mobile-sdk-auto-reuse-banner-${entry.id}` : `mobile-sdk-readiness-banner-${entry.id}`}
           style={{
             borderRadius: 10,
-            backgroundColor: p.accentContainer ?? p.surface2,
+            backgroundColor: bannerToneColors.bg,
             borderWidth: 1,
             borderColor: p.divider,
             paddingHorizontal: 12,
@@ -279,13 +322,26 @@ export function MobileSdkPluginSettingsForm({
             gap: 4,
           }}
         >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-            <MaterialCommunityIcons name="auto-fix" size={14} color={p.accentText} />
-            <Text style={{ fontSize: 12.5, fontWeight: "700", color: p.accentText }}>{autoReuse.badgeLabel}</Text>
+          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
+              <MaterialCommunityIcons name={bannerIcon as never} size={15} color={bannerToneColors.fg} />
+              <Text numberOfLines={1} style={{ fontSize: 12.5, fontWeight: "700", color: bannerToneColors.fg, flexShrink: 1 }}>
+                {autoReuse.readinessLabel}
+              </Text>
+            </View>
+            {!advancedOpen &&
+            (autoReuse.readinessState === "unconfigured" || autoReuse.readinessState === "incomplete_config") ? (
+              <Pressable
+                testID={`mobile-sdk-expand-custom-cta-${entry.id}`}
+                accessibilityRole="button"
+                onPress={() => setAdvancedOpen(true)}
+                style={{ paddingHorizontal: 8, paddingVertical: 4, borderRadius: 7, backgroundColor: p.surface }}
+              >
+                <Text style={{ fontSize: 11.5, fontWeight: "700", color: p.ink }}>填写参数</Text>
+              </Pressable>
+            ) : null}
           </View>
-          <Text style={{ fontSize: 11.5, lineHeight: 16, color: p.muted }}>
-            默认复用小羊主模型，可点「测试连接」验证联网连通；如需独立接口或密钥，可展开下方可选项。
-          </Text>
+          <Text style={{ fontSize: 12, lineHeight: 17, color: p.muted }}>{autoReuse.nextStep}</Text>
         </View>
       ) : null}
 
@@ -302,8 +358,8 @@ export function MobileSdkPluginSettingsForm({
           >
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
               <Text style={{ fontSize: 13, fontWeight: "700", color: p.ink }}>{MOBILE_PLUGIN_CUSTOM_SECTION_TITLE}</Text>
-              <Text style={{ fontSize: 11, fontWeight: "600", color: p.accentText }}>
-                {autoReuse.hasCustomOverride ? "已自定义" : "默认复用中"}
+              <Text style={{ fontSize: 11, fontWeight: "600", color: bannerToneColors.fg }}>
+                {disclosureModeLabel(autoReuse)}
               </Text>
             </View>
             <MaterialCommunityIcons name={advancedOpen ? "chevron-up" : "chevron-down"} size={18} color={p.muted} />
@@ -317,7 +373,17 @@ export function MobileSdkPluginSettingsForm({
         </View>
       ) : null}
 
-      {health?.message ? <Text style={{ fontSize: 12.5, color: p.accentText }}>{health.message}</Text> : null}
+      {distinctHealthMessage ? (
+        <Text
+          testID={`mobile-sdk-probe-message-${entry.id}`}
+          style={{
+            fontSize: 12.5,
+            color: healthMessageIsErr ? resolveCompactToneColors("blush", p).fg : p.accentText,
+          }}
+        >
+          {distinctHealthMessage}
+        </Text>
+      ) : null}
 
       {optionalEnhancement ? (
         <View
@@ -362,7 +428,7 @@ export function MobileSdkPluginSettingsForm({
         </View>
       ) : null}
 
-      {hardRepairCta ? (
+      {showDistinctRepairBar && hardRepairCta ? (
         <View
           testID={`mobile-sdk-repair-bar-${entry.id}`}
           style={{
@@ -379,7 +445,9 @@ export function MobileSdkPluginSettingsForm({
           }}
         >
           <Text style={{ fontSize: 12, color: p.muted, flex: 1 }}>
-            {activeHealth?.message || "可一键处理当前能力状态"}
+            {hardRepairCta.action === "configure_plugin"
+              ? "展开填写服务地址与 API 密钥后可测试连接"
+              : activeHealth?.message || "可一键处理当前能力状态"}
           </Text>
           <Pressable
             testID={`mobile-sdk-repair-btn-${entry.id}`}
@@ -396,8 +464,17 @@ export function MobileSdkPluginSettingsForm({
         {hasTestHandler ? (
           <Pressable
             testID={`mobile-sdk-test-btn-${entry.id}`}
+            disabled={testing}
             onPress={onTest}
-            style={{ paddingHorizontal: 14, paddingVertical: 9, borderRadius: 10, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider }}
+            style={{
+              paddingHorizontal: 14,
+              paddingVertical: 9,
+              borderRadius: 10,
+              backgroundColor: p.surface2,
+              borderWidth: 1,
+              borderColor: p.divider,
+              opacity: testing ? 0.6 : 1,
+            }}
           >
             <Text style={{ fontSize: 13, fontWeight: "600", color: p.ink }}>{testing ? "测试中…" : "测试连接"}</Text>
           </Pressable>
@@ -405,8 +482,15 @@ export function MobileSdkPluginSettingsForm({
         {hasSaveHandler ? (
           <Pressable
             testID={`mobile-sdk-save-btn-${entry.id}`}
+            disabled={saving}
             onPress={onSave}
-            style={{ paddingHorizontal: 16, paddingVertical: 9, borderRadius: 10, backgroundColor: p.primary }}
+            style={{
+              paddingHorizontal: 16,
+              paddingVertical: 9,
+              borderRadius: 10,
+              backgroundColor: p.primary,
+              opacity: saving ? 0.6 : 1,
+            }}
           >
             <Text style={{ fontSize: 13, fontWeight: "700", color: p.onPrimary }}>{saving ? "保存中…" : "保存参数"}</Text>
           </Pressable>

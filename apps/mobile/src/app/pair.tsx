@@ -2,13 +2,15 @@
 import { useEffect, useRef, useState } from "react";
 import { View } from "react-native";
 import { Text } from "react-native-paper";
-import { router, useLocalSearchParams } from "expo-router";
+import { useLocalSearchParams } from "expo-router";
 import { PageBackground, PairSuccess } from "../components/ui";
 import { PocketButton, PocketSpinner } from "../components/pocket";
 import { Mascot } from "../components/Mascot";
 import { usePalette } from "../theme/theme";
 import { fonts, space } from "../theme/tokens";
 import { completePairing, defaultDeviceName, friendlyError, takeScannedInvite } from "../lib/session";
+import { resolvePairSuccessPresentation } from "../lib/mobilePairingMode";
+import { mobileRouter as router, tryImperativeRouterCall } from "../lib/routerReadiness";
 import { normalizeServer } from "../lib/relay";
 import { isMockServer } from "../lib/mock";
 import { useSettings } from "../lib/store";
@@ -30,6 +32,11 @@ export default function PairLinkScreen() {
 
   // A pair code works once: never send the same link twice (effects can re-run).
   const tried = useRef<string | null>(null);
+  const redirectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => () => {
+    if (redirectTimerRef.current) clearTimeout(redirectTimerRef.current);
+  }, []);
 
   useEffect(() => {
     if (!server || !code || !go) return;
@@ -39,12 +46,16 @@ export default function PairLinkScreen() {
     completePairing(String(server), String(code), defaultDeviceName())
       .then(() => {
         setPaired(true);
-        setTimeout(() => router.replace("/"), 1200);
+        if (redirectTimerRef.current) clearTimeout(redirectTimerRef.current);
+        redirectTimerRef.current = setTimeout(() => {
+          tryImperativeRouterCall(() => router.replace("/"));
+        }, 1200);
       })
       .catch((e) => setError(friendlyError(e)));
   }, [server, code, go]);
 
   const problem = !server || !code ? "这个邀请链接不完整" : error;
+  const pairSuccess = resolvePairSuccessPresentation(server ? String(server) : null, "");
   const back = () => (mine ? router.replace("/") : router.replace("/connect"));
 
   if (!problem && !go) {
@@ -92,12 +103,20 @@ export default function PairLinkScreen() {
         ) : (
           <>
             <PocketSpinner size={28} />
-            <Text style={{ fontFamily: fonts.cute, fontSize: 22, color: p.ink }}>正在配对…</Text>
+            <Text style={{ fontFamily: fonts.cute, fontSize: 22, color: p.ink }}>
+              {pairSuccess.isDemo ? "正在进入演示模式…" : "正在配对…"}
+            </Text>
             <Text style={{ color: p.faint }}>{bare(String(server ?? ""))}</Text>
           </>
         )}
       </View>
-      {paired ? <PairSuccess /> : null}
+      {paired ? (
+        <PairSuccess
+          badge={pairSuccess.badge}
+          title={pairSuccess.title}
+          sub={pairSuccess.sub || undefined}
+        />
+      ) : null}
     </PageBackground>
   );
 }

@@ -14,8 +14,8 @@
   height: min(95dvh, 1340px);
   max-width: 100%;
   max-height: 100%;
-  background: #19181e;
-  color: #fff;
+  background: #14191f;
+  color: #f8fafc;
 }
 
 .reader[open] {
@@ -24,7 +24,7 @@
 }
 
 .reader::backdrop {
-  background: #130f1ad9;
+  background: rgba(15, 23, 28, 0.86);
 }
 
 .read-top {
@@ -116,7 +116,7 @@
 .vmodal-backdrop {
   position: absolute;
   inset: 0;
-  background: #07080bc2;
+  background: rgba(15, 23, 28, 0.78);
   -webkit-backdrop-filter: blur(12px);
   backdrop-filter: blur(12px);
 }
@@ -127,10 +127,10 @@
   width: min(100%, 1040px, calc((100dvh - 120px) * 16 / 9));
   max-height: calc(100dvh - 40px);
   border-radius: var(--r-xl);
-  background: #0d0f14;
-  color: #f4f5f8;
+  background: #14191f;
+  color: #f8fafc;
   border: 1px solid rgba(255, 255, 255, 0.14);
-  box-shadow: 0 40px 100px #000000bf;
+  box-shadow: 0 40px 100px rgba(0, 0, 0, 0.72);
   overflow: hidden;
 }
 
@@ -187,7 +187,7 @@
 .vmodal-frame {
   position: relative;
   aspect-ratio: 16 / 9;
-  background: #090a0d center / cover no-repeat;
+  background: #14191f center / cover no-repeat;
 }
 
 .vmodal-frame video {
@@ -197,16 +197,73 @@
   object-fit: cover;
 }
 
+.vmodal-status {
+  position: absolute;
+  left: 16px;
+  bottom: 16px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 13px;
+  border-radius: 999px;
+  background: rgba(20, 25, 31, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #f8fafc;
+  font-size: 12.5px;
+  font-weight: 550;
+  pointer-events: none;
+}
+
 #video-unavailable {
   position: absolute;
   inset: 0;
-  display: grid;
-  place-items: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
   text-align: center;
-  padding: 1em;
-  line-height: 1.5;
-  color: inherit;
+  padding: 24px;
+  background: rgba(20, 25, 31, 0.88);
+  line-height: 1.55;
+  color: #f8fafc;
   text-wrap: balance;
+}
+
+.vmodal-fallback-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+}
+
+.vmodal-fallback-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 42px;
+  padding: 8px 18px;
+  border-radius: 12px;
+  font-size: 14px;
+  font-weight: 620;
+  color: #ffffff;
+  background: var(--brand);
+  transition:
+    background-color var(--dur-fast) var(--ease-fluid),
+    transform var(--dur-press) var(--ease-fluid);
+}
+
+.vmodal-fallback-btn:hover {
+  background: var(--brand-hover);
+}
+
+.vmodal-fallback-btn.is-ghost {
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+}
+
+.vmodal-fallback-btn.is-ghost:hover {
+  background: rgba(255, 255, 255, 0.18);
 }
 
 @media (max-width: 560px), (max-height: 480px) {

@@ -27,10 +27,11 @@ import {
 } from "../lib/botCollaborationClient";
 import { openPortalSurface } from "../lib/portalClient";
 import { loadProjectBotOverview, openProjectBotDrawer, projectBotStore } from "../lib/projectBotClient";
-import { STATUS_LABEL, agentSpace, agentTitle, allAgents, liveStore, relTime, settingsStore, updateSettings } from "../lib/store";
-import { canUseChatUi, hasWorkingSubagents } from "../shell/agentInfo";
+import { agentSpace, agentTitle, allAgents, liveStore, relTime, settingsStore, updateSettings } from "../lib/store";
+import { canUseChatUi } from "../shell/agentInfo";
 import { SpaceTileIcon } from "../shell/spaceIcon";
 import { CreateAgentModal } from "../views/AgentsView";
+import { MobileProjectPickerModal } from "./MobileProjectPickerModal";
 import { MOBILE_SEARCH_PLACEHOLDER, MobileSmartSearchPanel } from "./MobileSmartSearchPanel";
 import {
   QUEUE_PILL_HIDE_HYSTERESIS_PX,
@@ -38,12 +39,25 @@ import {
   computeQueuePillCompensatedScrollTop,
   evaluateQueuePillVisibility,
 } from "./mobileScrollHysteresis";
+import {
+  buildWebSessionRowMeta,
+  partitionWebSessions,
+  resolveWebSessionStatusKey,
+  type WebSessionRowMeta,
+  type WebSessionSemanticStatus,
+} from "./experimentalSessionsTriage";
+import { buildProjectDirectory } from "./mobileSessionFilters";
 
 export {
   QUEUE_PILL_HIDE_HYSTERESIS_PX,
   QUEUE_PILL_SHOW_HYSTERESIS_PX,
   computeQueuePillCompensatedScrollTop,
   evaluateQueuePillVisibility,
+  buildWebSessionRowMeta,
+  partitionWebSessions,
+  resolveWebSessionStatusKey,
+  type WebSessionRowMeta,
+  type WebSessionSemanticStatus,
 };
 
 function nextPastQueueState(scroll: HTMLElement, queue: HTMLElement | null, prevVisible: boolean): boolean {
@@ -59,80 +73,6 @@ function nextPastQueueState(scroll: HTMLElement, queue: HTMLElement | null, prev
 }
 const useIsoLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 const recentTs = (a: Agent) => a.statusSince ?? a.updatedAt;
-const byRecent = (x: Agent, y: Agent) => recentTs(y) - recentTs(x);
-
-export type WebSessionSemanticStatus = "offline" | "error" | "blocked" | "working" | "done" | "idle" | "unknown";
-
-export function resolveWebSessionStatusKey(
-  agent: Pick<Agent, "status" | "errored" | "subagentsWorking">,
-  online: boolean,
-): WebSessionSemanticStatus {
-  if (!online) return "offline";
-  if (agent.errored) return "error";
-  if (agent.status === "blocked") return "blocked";
-  if (agent.status === "working" || hasWorkingSubagents(agent)) return "working";
-  return agent.status;
-}
-
-export interface WebSessionRowMeta {
-  statusKey: WebSessionSemanticStatus;
-  statusWord: string;
-  semanticHead: "出错了" | "需要你" | null;
-  statusTrailingOrigin: string;
-  plainSub: string;
-  ariaLabel: string;
-}
-
-/**
- * Pure row metadata builder mirroring Native B2 `MobileSessionRow` (`e48859d6`):
- * - For `error` (`出错了`) or non-`需要你`-section `blocked` (`需要你`), keeps the short status
- *   as a non-shrinking leading segment ahead of yielding `[hostName, spaceName, preview]`.
- * - Preserves complete title + status + origin detail in `ariaLabel` for screen readers.
- */
-export function buildWebSessionRowMeta(
-  agent: Agent,
-  opts: { online: boolean; hostName: string | null; inNeedsYouSection: boolean },
-): WebSessionRowMeta {
-  const { online, hostName, inNeedsYouSection } = opts;
-  const statusKey = resolveWebSessionStatusKey(agent, online);
-  const hasSubWorking = agent.status !== "working" && agent.status !== "blocked" && hasWorkingSubagents(agent);
-  const statusWord = !online ? "离线" : statusKey === "error" ? "出错了" : hasSubWorking ? "后台运行中" : STATUS_LABEL[agent.status];
-  const spaceName = agentSpace(agent) ?? null;
-  const previewText = sessionPreview(agent.preview);
-  const semanticHead: "出错了" | "需要你" | null =
-    statusKey === "error"
-      ? "出错了"
-      : statusKey === "blocked" && !inNeedsYouSection
-        ? "需要你"
-        : null;
-  const distinctPreview = previewText && previewText !== semanticHead ? previewText : "";
-  const statusTrailingOrigin = (distinctPreview && distinctPreview !== agent.preview?.trim()
-    ? [distinctPreview, hostName, spaceName] : [hostName, spaceName, distinctPreview]).filter(Boolean).join(" · ");
-  const plainSubParts =
-    statusKey === "blocked" && inNeedsYouSection
-      ? [hostName, spaceName, previewText || statusWord]
-      : [spaceName, hostName, previewText || statusWord];
-  const plainSub = plainSubParts.filter(Boolean).join(" · ") || statusWord;
-  const a11yDetail = semanticHead ? statusTrailingOrigin : plainSub !== statusWord ? plainSub : "";
-  const ariaLabel = [sessionPreview(agentTitle(agent)), semanticHead ?? statusWord, a11yDetail].filter(Boolean).join("，");
-  return { statusKey, statusWord, semanticHead, statusTrailingOrigin, plainSub, ariaLabel };
-}
-
-export function partitionWebSessions(agents: readonly Agent[], devices: Record<string, Device>) {
-  const needsYou: Agent[] = [];
-  const working: Agent[] = [];
-  const rest: Agent[] = [];
-  for (const a of agents) {
-    if (!devices[a.deviceId]?.online) { rest.push(a); continue; }
-    if (a.status === "blocked" && !a.isShell && !a.dormant && !a.exitedToShell) needsYou.push(a);
-    else if (a.status === "working" || hasWorkingSubagents(a)) working.push(a);
-    else rest.push(a);
-  }
-  needsYou.sort(byRecent);
-  working.sort(byRecent);
-  rest.sort(byRecent);
-  return { needsYou, working, rest };
-}
 
 export function ExperimentalSessionsHubWeb({
   onSelectAgent,
@@ -170,6 +110,8 @@ export function ExperimentalSessionsHubWeb({
 
   const [groupBySpace, setGroupBySpace] = useState(false);
   const [scopeOpen, setScopeOpen] = useState(false);
+  const [spaceFilter, setSpaceFilter] = useState<string | null>(null);
+  const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [searching, setSearching] = useState(false);
   const [query, setQuery] = useState("");
   const [showQueuePill, setShowQueuePill] = useState(false);
@@ -192,8 +134,6 @@ export function ExperimentalSessionsHubWeb({
   const onlineHostsCount = hosts.filter((h) => h.online).length;
   const hostFilter = hostFilterSaved && hosts.some((h) => h.id === hostFilterSaved) ? hostFilterSaved : null;
   const activeHost = hostFilter ? hosts.find((h) => h.id === hostFilter) ?? null : null;
-  const scopeTitle = activeHost ? activeHost.name : "全部会话";
-  const scopeAriaLabel = activeHost ? `${activeHost.name}，切换电脑` : "全部电脑，切换电脑";
   const scopeOnline = activeHost ? activeHost.online : onlineHostsCount > 0;
 
   const all = useMemo(() => allAgents(agentsMap).filter((a) => showShells || !a.isShell), [agentsMap, showShells]);
@@ -202,7 +142,21 @@ export function ExperimentalSessionsHubWeb({
     for (const a of all) out[a.deviceId] = (out[a.deviceId] ?? 0) + 1;
     return out;
   }, [all]);
-  const scoped = useMemo(() => all.filter((a) => !hostFilter || a.deviceId === hostFilter), [all, hostFilter]);
+  const hostScoped = useMemo(() => all.filter((a) => !hostFilter || a.deviceId === hostFilter), [all, hostFilter]);
+  const projectDirectory = useMemo(() => buildProjectDirectory(hostScoped, devices), [hostScoped, devices]);
+  const activeSpace = spaceFilter && projectDirectory.some((p) => p.space === spaceFilter) ? spaceFilter : null;
+  const scoped = useMemo(
+    () => (activeSpace ? hostScoped.filter((a) => agentSpace(a) === activeSpace) : hostScoped),
+    [hostScoped, activeSpace],
+  );
+  const scopeTitle = activeSpace
+    ? activeHost
+      ? `${activeHost.name} · ${activeSpace}`
+      : activeSpace
+    : activeHost
+      ? activeHost.name
+      : "全部会话";
+  const scopeAriaLabel = activeHost ? `${activeHost.name}，切换电脑` : "全部电脑，切换电脑";
   const triage = useMemo(() => partitionWebSessions(scoped, devices), [scoped, devices]);
 
   const { extras: extraNeedsYou, count: totalNeedsYou } = useWebSessionInbox();
@@ -524,6 +478,27 @@ export function ExperimentalSessionsHubWeb({
             </div>
           ) : null}
 
+          {projectDirectory.length > 0 ? (
+            <div className="mp-exp-scope-collab">
+              <div className="mp-exp-scope-sec-label">按项目定位</div>
+              <button
+                type="button"
+                className={`mp-exp-scope-opt${activeSpace ? " is-active" : ""}`}
+                data-testid="mp-exp-scope-open-projects"
+                onClick={() => {
+                  closeScopePanel(false);
+                  setProjectPickerOpen(true);
+                }}
+              >
+                <Folder size={14} className="faint" aria-hidden="true" />
+                <span className="grow truncate" style={{ fontWeight: 700 }}>
+                  {activeSpace ? `当前项目：${activeSpace}` : `打开项目目录（${projectDirectory.length} 个项目）`}
+                </span>
+                <ChevronRight size={14} className="faint" aria-hidden="true" />
+              </button>
+            </div>
+          ) : null}
+
           {botEntries.length > 0 || rooms.length > 0 ? (
             <div className="mp-exp-scope-collab">
               <div className="mp-exp-scope-sec-label">协作助理与房间</div>
@@ -586,6 +561,34 @@ export function ExperimentalSessionsHubWeb({
           <PocketIconButton size="sm" tooltip="取消搜索" data-testid="mp-exp-search-cancel" onClick={() => exitSearch(true)}>
             <X size={14} />
           </PocketIconButton>
+        </div>
+      ) : null}
+
+      {activeSpace && !searching ? (
+        <div className="mp-exp-active-project-bar" data-testid="mp-exp-active-project-bar">
+          <span className="row truncate" style={{ gap: 6, minWidth: 0 }}>
+            <Folder size={13} aria-hidden="true" />
+            <span className="truncate">{activeSpace}</span>
+            <span className="num" style={{ opacity: 0.85 }}>({scoped.length})</span>
+          </span>
+          <span className="mp-exp-active-project-actions">
+            <button
+              type="button"
+              className="mp-exp-active-project-btn"
+              data-testid="mp-exp-switch-project-btn"
+              onClick={() => setProjectPickerOpen(true)}
+            >
+              切换项目
+            </button>
+            <button
+              type="button"
+              className="mp-exp-active-project-btn"
+              data-testid="mp-exp-clear-project-btn"
+              onClick={() => setSpaceFilter(null)}
+            >
+              全部项目
+            </button>
+          </span>
         </div>
       ) : null}
 
@@ -692,6 +695,13 @@ export function ExperimentalSessionsHubWeb({
               </div>
             ) : null}
 
+            {triage.done.length > 0 ? (
+              <div className="stack" style={{ gap: 6 }} data-testid="mp-exp-done-section">
+                <div className="mp-v3-sec-head" style={{ color: "var(--mint-text)" }}><span>已完成 · {triage.done.length}</span></div>
+                <div className="mp-v3-list">{triage.done.map((agent) => renderRow(agent, false))}</div>
+              </div>
+            ) : null}
+
             {triage.rest.length > 0 ? (
               groupBySpace ? (
                 <div className="stack" style={{ gap: 8 }}>
@@ -724,12 +734,21 @@ export function ExperimentalSessionsHubWeb({
         </div>
       </div>
 
+      <MobileProjectPickerModal
+        open={projectPickerOpen}
+        onOpenChange={setProjectPickerOpen}
+        projects={projectDirectory}
+        totalSessions={hostScoped.length}
+        activeSpace={activeSpace}
+        onSelectSpace={(sp) => setSpaceFilter(sp)}
+      />
+
       <CreateAgentModal
         open={createOpen}
         onOpenChange={setCreateOpen}
         hosts={hosts}
         defaultHost={hostFilter}
-        defaultSpace={null}
+        defaultSpace={activeSpace}
         onCreated={(info) => onSelectAgent(info.agentKey, defaultAgentMode)}
       />
     </div>

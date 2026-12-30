@@ -8,7 +8,7 @@ import { ActivityIndicator, BackHandler, Pressable, ScrollView, useWindowDimensi
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { LinearGradient } from "expo-linear-gradient";
-import { router } from "expo-router";
+import { mobileRouter as router } from "../lib/routerReadiness";
 import Animated, { FadeIn, FadeInDown, FadeOut, LinearTransition } from "react-native-reanimated";
 import type { Notice } from "@herdr-pocket/protocol";
 import { callPhase, hangup, toggleMute, useVoice, type CallLine, type CallPhase } from "../lib/voice";

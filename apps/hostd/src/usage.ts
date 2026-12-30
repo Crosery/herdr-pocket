@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { delimiter, dirname, join, normalize } from "node:path";
 import { promisify } from "node:util";
 import {
+  deriveQuotaIdentityKey,
   inferQuotaWindowMinutes,
   type Agent,
   type AgentQuotaBar,
@@ -21,6 +22,11 @@ import { commonBins, findPrograms } from "./create.ts";
 import { harnessId } from "./uniflo.ts";
 import { measureHostStage } from "./hostStages.ts";
 import { MAX_AUTH_FILE_BYTES, readSmallJsonFile, readNonEmptySmallFile } from "./usageLocalAuth.ts";
+import {
+  EXPLICIT_QUOTA_REFRESH_WAIT_MS, FORCE_REFRESH_COALESCE_MS, HTTP_STATUS_TOO_MANY_REQUESTS, QuotaSourceCircuitBreaker,
+  awaitBoundedQuotaProbes, parseQuotaRetryAfterMs, primaryQuotaSourceForProvider,
+  type HostQuotaSyncNotification,
+} from "./usagePerformanceHelpers.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -229,6 +235,8 @@ interface SourceQuotaCacheEntry {
 export interface CodexOAuthDetection {
   isOAuth: boolean;
   accountLabel?: string;
+  accountKey?: string;
+  workspaceKey?: string;
   accessToken?: string;
   accountId?: string;
   plan?: string;
@@ -237,6 +245,8 @@ export interface CodexOAuthDetection {
 export interface PiOAuthProvider {
   provider: string;
   account?: string;
+  accountKey?: string;
+  workspaceKey?: string;
   accessToken?: string;
   accountId?: string;
 }
@@ -245,12 +255,15 @@ export interface ClaudeOAuthDetection {
   isOAuth: boolean;
   accessToken?: string;
   account?: string;
+  accountKey?: string;
+  workspaceKey?: string;
   plan?: string;
 }
 
 export interface AntigravityOAuthInfo {
   hasOAuth: boolean;
   account?: string;
+  accountKey?: string;
   plan?: string;
 }
 
@@ -296,7 +309,7 @@ export type ClaudeKeychainExec = (
 const windowCache = new Map<string, CachedWindow>();
 const windowInFlight = new Map<string, Promise<{ rows: UsageRow[]; total: UsageRow } | null>>();
 const sourceQuotaCache = new Map<QuotaSourceId, SourceQuotaCacheEntry>();
-const sourceInFlight = new Map<QuotaSourceId, { controller: AbortController; promise: Promise<AgentQuotaBar[]> }>();
+const sourceInFlight = new Map<QuotaSourceId, { controller: AbortController; promise: Promise<AgentQuotaBar[]>; startedAt: number }>();
 const binPathCache = new Map<string, { at: number; bin: string | null }>();
 let hostQuotasSnapshot: HostQuotasResult | null = null;
 let quotaCacheEpoch = 0;
@@ -309,29 +322,21 @@ let codexAuth: {
   requireAccountId: boolean;
 } | undefined;
 let piAuthStamp: string | undefined;
-let hostQuotaSyncHook: ((source: QuotaSourceId, bars: readonly AgentQuotaBar[]) => void) | null = null;
+const quotaCircuitBreaker = new QuotaSourceCircuitBreaker();
+let hostQuotaSyncHook: ((source: QuotaSourceId, bars: readonly AgentQuotaBar[], meta?: Pick<HostQuotaSyncNotification, "status" | "statusNote" | "retryAfterMs">) => void) | null = null;
 let quotaSyncHookDepth = 0;
 
-/** Registers a lightweight non-blocking listener notified when a quota source refreshes. */
 export function registerHostQuotaSyncHook(
-  hook: ((source: QuotaSourceId, bars: readonly AgentQuotaBar[]) => void) | null,
-): void {
-  hostQuotaSyncHook = hook;
-}
+  hook: ((source: QuotaSourceId, bars: readonly AgentQuotaBar[], meta?: Pick<HostQuotaSyncNotification, "status" | "statusNote" | "retryAfterMs">) => void) | null,
+): void { hostQuotaSyncHook = hook; }
 
-function setSourceQuotaCache(source: QuotaSourceId, entry: SourceQuotaCacheEntry): void {
+function setSourceQuotaCache(source: QuotaSourceId, entry: SourceQuotaCacheEntry, syncMeta?: Pick<HostQuotaSyncNotification, "status" | "statusNote" | "retryAfterMs">): void {
   sourceQuotaCache.set(source, entry);
   hostQuotasSnapshot = null;
   if (source === "codex" || source === "pi") usageQuotaRevision++;
   if (hostQuotaSyncHook && quotaSyncHookDepth === 0 && (source === "claude" || source === "codex" || source === "agy")) {
     quotaSyncHookDepth += 1;
-    try {
-      hostQuotaSyncHook(source, entry.bars);
-    } catch {
-      // Never allow sync observers to disrupt quota caching.
-    } finally {
-      quotaSyncHookDepth -= 1;
-    }
+    try { hostQuotaSyncHook(source, entry.bars, syncMeta); } catch {} finally { quotaSyncHookDepth -= 1; }
   }
 }
 
@@ -469,28 +474,22 @@ function decodeJwtPayload(token: unknown): Record<string, unknown> | null {
   }
 }
 
-function extractJwtClaims(token: unknown): { accountLabel?: string; accountId?: string; planType?: string } {
+function extractJwtClaims(token: unknown): { accountLabel?: string; rawEmail?: string; accountId?: string; workspaceId?: string; planType?: string } {
   const payload = decodeJwtPayload(token);
   if (!payload) return {};
   const authClaim = isRecord(payload["https://api.openai.com/auth"])
-    ? (payload["https://api.openai.com/auth"] as Record<string, unknown>)
-    : undefined;
+    ? (payload["https://api.openai.com/auth"] as Record<string, unknown>) : undefined;
   const profileClaim = isRecord(payload["https://api.openai.com/profile"])
-    ? (payload["https://api.openai.com/profile"] as Record<string, unknown>)
-    : undefined;
-  const emailCandidate =
-    payload.email ??
-    profileClaim?.email ??
-    authClaim?.email ??
-    payload.preferred_username ??
-    payload.upn;
+    ? (payload["https://api.openai.com/profile"] as Record<string, unknown>) : undefined;
+  const emailCandidate = payload.email ?? profileClaim?.email ?? authClaim?.email ?? payload.preferred_username ?? payload.upn;
+  const rawEmail = nonEmptyString(emailCandidate);
   const accountLabel = sanitizeAccountLabel(emailCandidate);
   const accountId = nonEmptyString(authClaim?.chatgpt_account_id ?? payload.account_id);
+  const workspaceId = nonEmptyString(authClaim?.chatgpt_org_id ?? authClaim?.organization_id ?? authClaim?.workspace_id ?? payload.org_id ?? payload.workspace_id);
   const planType = nonEmptyString(authClaim?.chatgpt_plan_type ?? payload.plan_type);
   return {
-    ...(accountLabel ? { accountLabel } : {}),
-    ...(accountId ? { accountId } : {}),
-    ...(planType ? { planType } : {}),
+    ...(accountLabel ? { accountLabel } : {}), ...(rawEmail ? { rawEmail } : {}),
+    ...(accountId ? { accountId } : {}), ...(workspaceId ? { workspaceId } : {}), ...(planType ? { planType } : {}),
   };
 }
 
@@ -582,7 +581,16 @@ export function parseOmpUsageReport(raw: string): {
       const rec = r as Record<string, unknown>;
       const provider = String(rec.provider ?? rec.providerId ?? rec.id ?? "").trim();
       if (!provider) continue;
-      const account = sanitizeAccountLabel(rec.account ?? rec.label ?? rec.credentialId ?? rec.redactedAccount);
+      const rawAccountInput = rec.account ?? rec.email ?? rec.label ?? rec.credentialId ?? rec.redactedAccount;
+      const rawAccountStr = nonEmptyString(rawAccountInput);
+      const rawWorkspaceStr = nonEmptyString(rec.workspaceId ?? rec.workspace ?? rec.orgId ?? rec.organizationId);
+      const account = sanitizeAccountLabel(rawAccountInput);
+      const canonProvider = canonicalQuotaProvider(provider);
+      const ompWorkspaceKey = rawWorkspaceStr ? deriveQuotaIdentityKey("ws", rawWorkspaceStr) : undefined;
+      const ompAccountKey =
+        rawAccountStr && account && !/\*{3,}/.test(rawAccountStr)
+          ? deriveQuotaIdentityKey(canonProvider, rawAccountStr, rawWorkspaceStr)
+          : undefined;
       const plan = sanitizeSafeText(rec.plan ?? rec.tier ?? rec.planName ?? inferOmpSpecialPlan(provider), MAX_ACCOUNT_PLAN_LEN);
 
       const bucketList: unknown[] = [];
@@ -659,6 +667,8 @@ export function parseOmpUsageReport(raw: string): {
           bars.push({
             provider,
             ...(account ? { account } : {}),
+            ...(ompAccountKey ? { accountKey: ompAccountKey } : {}),
+            ...(ompWorkspaceKey ? { workspaceKey: ompWorkspaceKey } : {}),
             label,
             usedPct: clamped,
             ...(resetAt ? { resetAt } : {}),
@@ -671,12 +681,13 @@ export function parseOmpUsageReport(raw: string): {
         }
       }
 
-      const canonProvider = canonicalQuotaProvider(provider);
       accounts.push({
-        id: `omp:${provider.toLowerCase()}${account ? `:${account}` : ""}`,
+        id: `omp:${provider.toLowerCase()}${ompAccountKey ? `:${ompAccountKey}${ompWorkspaceKey ? `:${ompWorkspaceKey}` : ""}` : account ? `:${account}` : ""}`,
         provider: canonProvider,
         source: "omp",
         ...(account ? { account } : {}),
+        ...(ompAccountKey ? { accountKey: ompAccountKey } : {}),
+        ...(ompWorkspaceKey ? { workspaceKey: ompWorkspaceKey } : {}),
         ...(plan ? { plan } : {}),
         status: reportBarCount > 0 ? "ok" : "no_quota_api",
         ...(reportBarCount === 0 ? { statusNote: "OMP 已登记账号，暂无实时百分比接口" } : {}),
@@ -690,6 +701,8 @@ export function parseOmpUsageReport(raw: string): {
     for (const entry of withoutUsage) {
       let rawProvider = "";
       let account: string | undefined;
+      let rawAccountStr: string | undefined;
+      let rawWorkspaceStr: string | undefined;
       let plan: string | undefined;
       let reason: string | undefined;
 
@@ -698,9 +711,10 @@ export function parseOmpUsageReport(raw: string): {
         plan = inferOmpSpecialPlan(rawProvider);
       } else if (isRecord(entry)) {
         rawProvider = String(entry.provider ?? entry.providerId ?? entry.id ?? "").trim();
-        account = sanitizeAccountLabel(
-          entry.account ?? entry.email ?? entry.label ?? entry.credentialId ?? entry.redactedAccount,
-        );
+        const rawAcc = entry.account ?? entry.email ?? entry.label ?? entry.credentialId ?? entry.redactedAccount;
+        rawAccountStr = nonEmptyString(rawAcc);
+        rawWorkspaceStr = nonEmptyString(entry.workspaceId ?? entry.workspace ?? entry.orgId ?? entry.organizationId);
+        account = sanitizeAccountLabel(rawAcc);
         plan = sanitizeSafeText(
           entry.plan ?? entry.tier ?? entry.planName ?? inferOmpSpecialPlan(rawProvider),
           MAX_ACCOUNT_PLAN_LEN,
@@ -710,11 +724,18 @@ export function parseOmpUsageReport(raw: string): {
 
       if (!rawProvider || isSecretLikeString(rawProvider)) continue;
       const canonProvider = canonicalQuotaProvider(rawProvider);
+      const ompWorkspaceKey = rawWorkspaceStr ? deriveQuotaIdentityKey("ws", rawWorkspaceStr) : undefined;
+      const ompAccountKey =
+        rawAccountStr && account && !/\*{3,}/.test(rawAccountStr)
+          ? deriveQuotaIdentityKey(canonProvider, rawAccountStr, rawWorkspaceStr)
+          : undefined;
       accounts.push({
-        id: `omp:${rawProvider.toLowerCase()}${account ? `:${account}` : ""}`,
+        id: `omp:${rawProvider.toLowerCase()}${ompAccountKey ? `:${ompAccountKey}${ompWorkspaceKey ? `:${ompWorkspaceKey}` : ""}` : account ? `:${account}` : ""}`,
         provider: canonProvider,
         source: "omp",
         ...(account ? { account } : {}),
+        ...(ompAccountKey ? { accountKey: ompAccountKey } : {}),
+        ...(ompWorkspaceKey ? { workspaceKey: ompWorkspaceKey } : {}),
         ...(plan ? { plan } : {}),
         status: "no_quota_api",
         statusNote: reason ?? "OMP 已登记账号，暂无实时百分比接口",
@@ -993,7 +1014,7 @@ export function parseAgyUsageJson(raw: string): AgentQuotaBar[] {
   return bars;
 }
 
-function readAntigravityTokenFile(filePath: string): { exists: boolean; account?: string; plan?: string } {
+function readAntigravityTokenFile(filePath: string): { exists: boolean; account?: string; accountKey?: string; plan?: string } {
   const raw = readNonEmptySmallFile(filePath);
   if (!raw) return { exists: false };
 
@@ -1008,72 +1029,38 @@ function readAntigravityTokenFile(filePath: string): { exists: boolean; account?
   if (!isRecord(parsed)) return { exists: true };
 
   const tokenObj = isRecord(parsed.token) ? parsed.token : null;
-  const account =
-    sanitizeAccountLabel(parsed.id_token_email ?? parsed.idTokenEmail ?? parsed.email ?? parsed.account) ??
-    findOptionalSanitizedAccount(parsed) ??
-    extractJwtClaims(parsed.id_token ?? parsed.idToken).accountLabel ??
-    (tokenObj
-      ? (extractJwtClaims(tokenObj.id_token ?? tokenObj.idToken).accountLabel ??
-          findOptionalSanitizedAccount(tokenObj))
-      : undefined);
-
-  const plan = sanitizeSafeText(
-    parsed.plan ?? parsed.tier ?? parsed.plan_name ?? parsed.planName ?? parsed.subscription_tier,
-    MAX_ACCOUNT_PLAN_LEN,
-  );
-
-  return {
-    exists: true,
-    ...(account ? { account } : {}),
-    ...(plan ? { plan } : {}),
-  };
+  const topJwt = extractJwtClaims(parsed.id_token ?? parsed.idToken);
+  const nestedJwt = tokenObj ? extractJwtClaims(tokenObj.id_token ?? tokenObj.idToken) : {};
+  const rawEmail = nonEmptyString(parsed.id_token_email ?? parsed.idTokenEmail ?? parsed.email ?? parsed.account) ?? topJwt.rawEmail ?? nestedJwt.rawEmail;
+  const account = sanitizeAccountLabel(rawEmail) ?? findOptionalSanitizedAccount(parsed) ?? topJwt.accountLabel ?? nestedJwt.accountLabel ?? (tokenObj ? findOptionalSanitizedAccount(tokenObj) : undefined);
+  const accountKey = deriveQuotaIdentityKey("google", rawEmail ?? topJwt.accountId ?? nestedJwt.accountId, topJwt.workspaceId ?? nestedJwt.workspaceId);
+  const plan = sanitizeSafeText(parsed.plan ?? parsed.tier ?? parsed.plan_name ?? parsed.planName ?? parsed.subscription_tier, MAX_ACCOUNT_PLAN_LEN);
+  return { exists: true, ...(account ? { account } : {}), ...(accountKey ? { accountKey } : {}), ...(plan ? { plan } : {}) };
 }
 
-/**
- * Reads Antigravity OAuth presence and sanitized account/plan metadata in priority order:
- * 1) `~/.gemini/antigravity/antigravity-oauth-token`
- * 2) `~/.gemini/antigravity-cli/antigravity-oauth-token`
- * 3) `~/.pi/agent/auth.json` (`google-antigravity` oauth entry)
- * Never leaks raw emails or OAuth tokens.
- */
 export function readAntigravityOAuthInfo(homeDir = homedir()): AntigravityOAuthInfo {
-  const tokenPaths = [
-    join(homeDir, ".gemini", "antigravity", "antigravity-oauth-token"),
-    join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
-  ];
-
-  let hasOAuth = false;
-  let account: string | undefined;
-  let plan: string | undefined;
-
+  const tokenPaths = [join(homeDir, ".gemini", "antigravity", "antigravity-oauth-token"), join(homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token")];
+  let hasOAuth = false, account: string | undefined, accountKey: string | undefined, plan: string | undefined;
   for (const tokenPath of tokenPaths) {
     const info = readAntigravityTokenFile(tokenPath);
     if (!info.exists) continue;
     hasOAuth = true;
     if (!account && info.account) account = info.account;
+    if (!accountKey && info.accountKey) accountKey = info.accountKey;
     if (!plan && info.plan) plan = info.plan;
-    if (account && plan) break;
+    if (account && accountKey && plan) break;
   }
-
-  if (!hasOAuth || !account) {
-    const piProviders = detectPiOAuthProviders(join(homeDir, ".pi"));
-    const piAgy = piProviders.find(
-      (p) => p.provider === "google-antigravity" || p.provider === "google-ai-ultra",
-    );
+  if (!hasOAuth || !account || !accountKey) {
+    const piAgy = detectPiOAuthProviders(join(homeDir, ".pi")).find((p) => p.provider === "google-antigravity" || p.provider === "google-ai-ultra");
     if (piAgy) {
       hasOAuth = true;
       if (!account && piAgy.account) account = sanitizeAccountLabel(piAgy.account);
+      if (!accountKey && piAgy.accountKey) accountKey = piAgy.accountKey;
       if (!plan && piAgy.provider === "google-ai-ultra") plan = "Google AI Ultra";
     }
   }
-
   if (!hasOAuth) return { hasOAuth: false };
-
-  return {
-    hasOAuth: true,
-    ...(account ? { account } : {}),
-    plan: plan ?? "Antigravity",
-  };
+  return { hasOAuth: true, ...(account ? { account } : {}), ...(accountKey ? { accountKey } : {}), plan: plan ?? "Antigravity" };
 }
 
 /**
@@ -1147,24 +1134,19 @@ function parseCodexOAuth(parsed: Record<string, unknown> | null): CodexOAuthDete
 
   const idClaims = extractJwtClaims(idToken);
   const accessClaims = extractJwtClaims(accessToken);
-  const accountId =
-    nonEmptyString(tokens.account_id ?? tokens.accountId ?? parsed.account_id) ??
-    idClaims.accountId ??
-    accessClaims.accountId;
+  const accountId = nonEmptyString(tokens.account_id ?? tokens.accountId ?? parsed.account_id) ?? idClaims.accountId ?? accessClaims.accountId;
+  const workspaceId = nonEmptyString(tokens.workspace_id ?? tokens.workspaceId ?? parsed.workspace_id ?? parsed.org_id) ?? idClaims.workspaceId ?? accessClaims.workspaceId;
+  const rawEmail = idClaims.rawEmail ?? accessClaims.rawEmail ?? nonEmptyString(parsed.email ?? tokens.email ?? parsed.account);
   const planType = idClaims.planType ?? accessClaims.planType ?? nonEmptyString(parsed.plan_type);
   const plan = sanitizeSafeText(planType, MAX_ACCOUNT_PLAN_LEN);
-  const accountLabel =
-    idClaims.accountLabel ??
-    accessClaims.accountLabel ??
-    sanitizeAccountLabel(parsed.email ?? tokens.email ?? parsed.account) ??
-    sanitizeAccountLabel(planType);
+  const accountLabel = idClaims.accountLabel ?? accessClaims.accountLabel ?? sanitizeAccountLabel(parsed.email ?? tokens.email ?? parsed.account) ?? sanitizeAccountLabel(planType);
+  const workspaceKey = workspaceId ? deriveQuotaIdentityKey("ws", workspaceId) : undefined;
+  const accountKey = deriveQuotaIdentityKey("openai", accountId ?? rawEmail, workspaceId ?? accountId);
 
   return {
     isOAuth: true,
-    ...(accountLabel ? { accountLabel } : {}),
-    ...(accessToken ? { accessToken } : {}),
-    ...(accountId ? { accountId } : {}),
-    ...(plan ? { plan } : {}),
+    ...(accountLabel ? { accountLabel } : {}), ...(accountKey ? { accountKey } : {}), ...(workspaceKey ? { workspaceKey } : {}),
+    ...(accessToken ? { accessToken } : {}), ...(accountId ? { accountId } : {}), ...(plan ? { plan } : {}),
   };
 }
 
@@ -1188,6 +1170,7 @@ function retireQuotaSource(source: "codex" | "pi"): void {
   const old = sourceInFlight.get(source);
   sourceInFlight.delete(source);
   sourceQuotaCache.delete(source);
+  quotaCircuitBreaker.reset(source);
   hostQuotasSnapshot = null;
   usageQuotaRevision++;
   old?.controller.abort();
@@ -1718,7 +1701,7 @@ async function fetchCodexWhamQuotasWithStatus(opts: {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   signal?: AbortSignal;
-}): Promise<{ bars: AgentQuotaBar[]; expired: boolean }> {
+}): Promise<{ bars: AgentQuotaBar[]; expired: boolean; rateLimited?: boolean; retryAfterMs?: number }> {
   const token = opts.accessToken.trim();
   if (!token) return { bars: [], expired: false };
   const fetchFn = opts.fetchImpl ?? globalThis.fetch;
@@ -1726,34 +1709,22 @@ async function fetchCodexWhamQuotasWithStatus(opts: {
 
   const { controller, cleanup } = linkTimeoutAbort(opts.timeoutMs ?? QUOTA_HTTP_TIMEOUT_MS, opts.signal);
   try {
-    const headers: Record<string, string> = {
-      Authorization: `Bearer ${token}`,
-      Accept: "application/json",
-      "User-Agent": "herdr-pocket",
-    };
-    if (opts.accountId?.trim()) {
-      headers["ChatGPT-Account-Id"] = opts.accountId.trim();
-    }
-    // Some transports only notice cancellation on the next read. Bound both
-    // phases even if a stalled transport never observes the abort.
+    const headers: Record<string, string> = { Authorization: `Bearer ${token}`, Accept: "application/json", "User-Agent": "herdr-pocket" };
+    if (opts.accountId?.trim()) headers["ChatGPT-Account-Id"] = opts.accountId.trim();
+    // Some transports only notice cancellation on the next read. Bound both phases even if a stalled transport never observes abort.
     const { signal } = controller;
     signal.throwIfAborted();
-    const aborted = new Promise<never>((_, reject) => {
-      signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-    });
+    const aborted = new Promise<never>((_, reject) => { signal.addEventListener("abort", () => reject(signal.reason), { once: true }); });
     const res = await Promise.race([fetchFn(CODEX_WHAM_USAGE_URL, { method: "GET", headers, signal }), aborted]);
-    if (res.status === HTTP_STATUS_UNAUTHORIZED || res.status === HTTP_STATUS_FORBIDDEN) {
-      return { bars: [], expired: true };
+    if (res.status === HTTP_STATUS_UNAUTHORIZED || res.status === HTTP_STATUS_FORBIDDEN) return { bars: [], expired: true };
+    if (res.status === HTTP_STATUS_TOO_MANY_REQUESTS) {
+      return { bars: [], expired: false, rateLimited: true, retryAfterMs: parseQuotaRetryAfterMs(res.headers?.get?.("retry-after")) };
     }
     if (!res.ok) return { bars: [], expired: false };
     const text = await Promise.race([readBoundedResponseText(res), aborted]);
     if (!text) return { bars: [], expired: false };
     return { bars: parseCodexWhamUsageJson(text, opts.accountLabel), expired: false };
-  } catch {
-    return { bars: [], expired: false };
-  } finally {
-    cleanup();
-  }
+  } catch { return { bars: [], expired: false }; } finally { cleanup(); }
 }
 
 /**
@@ -1786,20 +1757,15 @@ export function detectPiOAuthProviders(piHome = defaultPiHome()): PiOAuthProvide
     const idToken = nonEmptyString(entry.id_token ?? entry.idToken);
     const idClaims = extractJwtClaims(idToken);
     const accessClaims = extractJwtClaims(accessToken);
-    const accountId =
-      nonEmptyString(entry.accountId ?? entry.account_id ?? entry.projectId) ??
-      idClaims.accountId ??
-      accessClaims.accountId;
-    const account =
-      sanitizeAccountLabel(entry.email ?? entry.account ?? entry.label) ??
-      idClaims.accountLabel ??
-      accessClaims.accountLabel;
-
+    const accountId = nonEmptyString(entry.accountId ?? entry.account_id ?? entry.projectId) ?? idClaims.accountId ?? accessClaims.accountId;
+    const workspaceId = nonEmptyString(entry.workspaceId ?? entry.workspace_id ?? entry.orgId) ?? idClaims.workspaceId ?? accessClaims.workspaceId;
+    const rawId = nonEmptyString(entry.email ?? entry.account) ?? idClaims.rawEmail ?? accessClaims.rawEmail ?? accountId;
+    const account = sanitizeAccountLabel(entry.email ?? entry.account ?? entry.label) ?? idClaims.accountLabel ?? accessClaims.accountLabel;
+    const accountKey = deriveQuotaIdentityKey(canonicalQuotaProvider(provider), rawId, workspaceId);
+    const workspaceKey = workspaceId ? deriveQuotaIdentityKey("ws", workspaceId) : undefined;
     providers.push({
-      provider,
-      ...(account ? { account } : {}),
-      ...(accessToken ? { accessToken } : {}),
-      ...(accountId ? { accountId } : {}),
+      provider, ...(account ? { account } : {}), ...(accountKey ? { accountKey } : {}), ...(workspaceKey ? { workspaceKey } : {}),
+      ...(accessToken ? { accessToken } : {}), ...(accountId ? { accountId } : {}),
     });
   }
   return providers;
@@ -1844,15 +1810,21 @@ function extractClaudeOAuthFromObject(
   const accessToken = nonEmptyString(oauth.accessToken ?? oauth.access_token);
   if (!accessToken) return { isOAuth: false };
 
+  const rawIdentity = nonEmptyString(oauth.email ?? oauth.account ?? parsed.email ?? parsed.account ?? oauth.accountUuid ?? parsed.accountUuid);
+  const rawWorkspace = nonEmptyString(oauth.organizationUuid ?? oauth.orgId ?? oauth.workspaceId ?? parsed.organizationUuid ?? parsed.workspaceId);
   const account = sanitizeAccountLabel(
     oauth.email ?? oauth.account ?? parsed.email ?? parsed.account ?? oauth.subscriptionType ?? oauth.rateLimitTier,
   );
+  const workspaceKey = rawWorkspace ? deriveQuotaIdentityKey("ws", rawWorkspace) : undefined;
+  const accountKey = deriveQuotaIdentityKey("claude", rawIdentity, rawWorkspace);
   const plan = sanitizeSafeText(oauth.subscriptionType ?? oauth.rateLimitTier, MAX_ACCOUNT_PLAN_LEN);
 
   return {
     isOAuth: true,
     accessToken,
     ...(account ? { account } : {}),
+    ...(accountKey ? { accountKey } : {}),
+    ...(workspaceKey ? { workspaceKey } : {}),
     ...(plan ? { plan } : {}),
   };
 }
@@ -2022,62 +1994,30 @@ async function fetchClaudeOAuthQuotasWithStatus(opts: {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
   signal?: AbortSignal;
-}): Promise<{ bars: AgentQuotaBar[]; status: HostSubscriptionAccountStatus; statusNote?: string }> {
+}): Promise<{ bars: AgentQuotaBar[]; status: HostSubscriptionAccountStatus; statusNote?: string; rateLimited?: boolean; retryAfterMs?: number }> {
   const token = opts.accessToken.trim();
   if (!token) return { bars: [], status: "no_quota_api" };
   const fetchFn = opts.fetchImpl ?? globalThis.fetch;
   if (typeof fetchFn !== "function") return { bars: [], status: "no_quota_api" };
-
   const { controller, cleanup } = linkTimeoutAbort(opts.timeoutMs ?? QUOTA_HTTP_TIMEOUT_MS, opts.signal);
   try {
     const res = await fetchFn(ANTHROPIC_OAUTH_USAGE_URL, {
       method: "GET",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "anthropic-beta": ANTHROPIC_OAUTH_BETA_HEADER,
-        Accept: "application/json",
-        "User-Agent": "herdr-pocket",
-      },
+      headers: { Authorization: `Bearer ${token}`, "anthropic-beta": ANTHROPIC_OAUTH_BETA_HEADER, Accept: "application/json", "User-Agent": "herdr-pocket" },
       signal: controller.signal,
     });
     if (res.status === HTTP_STATUS_UNAUTHORIZED || res.status === HTTP_STATUS_FORBIDDEN) {
-      return {
-        bars: [],
-        status: "expired",
-        statusNote: "Claude OAuth 登录已过期，请重新运行 claude login",
-      };
+      return { bars: [], status: "expired", statusNote: "Claude OAuth 登录已过期，请重新运行 claude login" };
     }
-    if (!res.ok) {
-      return {
-        bars: [],
-        status: "no_quota_api",
-        statusNote: "已登录 Claude OAuth，额度接口暂不可用",
-      };
+    if (res.status === HTTP_STATUS_TOO_MANY_REQUESTS) {
+      return { bars: [], status: "error", rateLimited: true, retryAfterMs: parseQuotaRetryAfterMs(res.headers?.get?.("retry-after")), statusNote: "Claude 额度接口限流中（429），稍后自动恢复" };
     }
+    if (!res.ok) return { bars: [], status: "no_quota_api", statusNote: "已登录 Claude OAuth，额度接口暂不可用" };
     const text = await readBoundedResponseText(res);
-    if (!text) {
-      return {
-        bars: [],
-        status: "no_quota_api",
-        statusNote: "已登录 Claude OAuth，暂无实时额度数据",
-      };
-    }
+    if (!text) return { bars: [], status: "no_quota_api", statusNote: "已登录 Claude OAuth，暂无实时额度数据" };
     const bars = parseClaudeOAuthUsageJson(text, opts.account);
-    if (bars.length > 0) return { bars, status: "ok" };
-    return {
-      bars: [],
-      status: "no_quota_api",
-      statusNote: "已登录 Claude OAuth，暂无实时额度数据",
-    };
-  } catch {
-    return {
-      bars: [],
-      status: "no_quota_api",
-      statusNote: "已登录 Claude OAuth，额度接口暂不可用",
-    };
-  } finally {
-    cleanup();
-  }
+    return bars.length > 0 ? { bars, status: "ok" } : { bars: [], status: "no_quota_api", statusNote: "已登录 Claude OAuth，暂无实时额度数据" };
+  } catch { return { bars: [], status: "no_quota_api", statusNote: "已登录 Claude OAuth，额度接口暂不可用" }; } finally { cleanup(); }
 }
 
 /**
@@ -3327,38 +3267,29 @@ interface TimedQuotaBar {
 }
 
 function deduplicateTimedQuotaBars(items: TimedQuotaBar[]): AgentQuotaBar[] {
-  interface KeptEntry {
-    bar: AgentQuotaBar;
-    at: number;
-    baseKey: string;
-    accountKey: string;
-  }
+  interface KeptEntry { bar: AgentQuotaBar; at: number; baseKey: string; identityKey: string; }
   const kept: KeptEntry[] = [];
-
   for (const item of items) {
     const baseKey = `${canonicalQuotaProvider(item.bar.provider)}|${canonicalWindowAndQualifier(item.bar.label)}`;
-    const accountKey = (item.bar.account ?? "").trim().toLowerCase();
-
+    const identityKey = item.bar.accountKey
+      ? `id:${item.bar.accountKey}${item.bar.workspaceKey ? `|ws:${item.bar.workspaceKey}` : ""}`
+      : (item.bar.account ?? "").trim().toLowerCase();
+    const itemAt = item.bar.lastSuccessAt ?? item.bar.sampledAt ?? item.at;
     const existingIdx = kept.findIndex((k) => {
       if (k.baseKey !== baseKey) return false;
-      // Distinct non-empty accounts represent different accounts and must both stay.
-      if (k.accountKey && accountKey && k.accountKey !== accountKey) return false;
+      if (k.identityKey !== identityKey) {
+        if (k.identityKey.startsWith("id:") || identityKey.startsWith("id:")) return false;
+        if (k.identityKey && identityKey) return false;
+      }
       return true;
     });
-
-    if (existingIdx < 0) {
-      kept.push({ bar: item.bar, at: item.at, baseKey, accountKey });
-      continue;
-    }
-
+    if (existingIdx < 0) { kept.push({ bar: item.bar, at: itemAt, baseKey, identityKey }); continue; }
     const existing = kept[existingIdx]!;
-    const newScore = barSpecificityScore(item.bar);
-    const oldScore = barSpecificityScore(existing.bar);
-    const shouldReplace =
-      item.at > existing.at || (item.at === existing.at && newScore > oldScore);
-    if (shouldReplace) {
-      kept[existingIdx] = { bar: item.bar, at: item.at, baseKey, accountKey };
-    }
+    const curStale = Boolean(existing.bar.stale), newStale = Boolean(item.bar.stale);
+    const shouldReplace = curStale !== newStale
+      ? curStale
+      : itemAt > existing.at || (itemAt === existing.at && barSpecificityScore(item.bar) > barSpecificityScore(existing.bar));
+    if (shouldReplace) kept[existingIdx] = { bar: item.bar, at: itemAt, baseKey, identityKey };
   }
   return kept.map((k) => k.bar);
 }
@@ -3416,7 +3347,9 @@ export function deduplicateSubscriptionAccounts(
   for (const acc of accounts) {
     const providerKey = canonicalQuotaProvider(acc.provider);
     const sourceKey = acc.source.trim().toLowerCase();
-    const accountKey = (acc.account ?? "").trim().toLowerCase();
+    const accountKey = acc.accountKey
+      ? `id:${acc.accountKey}${acc.workspaceKey ? `|ws:${acc.workspaceKey}` : ""}`
+      : (acc.account ?? "").trim().toLowerCase();
     const key = `${providerKey}|${sourceKey}|${accountKey}`;
     const existing = byKey.get(key);
     if (!existing || compareAccountPriority(acc, existing) < 0) {
@@ -3657,10 +3590,11 @@ function yieldBackgroundTick(): Promise<void> {
 
 function startSourceRefresh(
   source: QuotaSourceId,
-  opts?: { codexSessionId?: string },
+  opts?: { codexSessionId?: string; forceRefresh?: boolean; bypassRateLimit?: boolean },
 ): Promise<AgentQuotaBar[]> {
   const existing = sourceInFlight.get(source);
   if (existing) return existing.promise;
+  let syncMeta: Pick<HostQuotaSyncNotification, "status" | "statusNote" | "retryAfterMs"> | undefined;
 
   const epoch = quotaCacheEpoch;
   const ac = new AbortController();
@@ -3793,18 +3727,21 @@ function startSourceRefresh(
 
           if (resolvedBars !== null) {
             const agyAccount = resolvedBars.find((b) => b.account)?.account ?? agyInfo.account;
+            const agyIdField = agyInfo.accountKey ? { accountKey: agyInfo.accountKey } : {};
+            const taggedAgyBars = resolvedBars.map((b) => ({ ...agyIdField, ...b }));
             result = {
-              bars: resolvedBars,
+              bars: taggedAgyBars,
               accounts: [
                 {
                   id: "agy:antigravity",
                   provider: "google",
                   source: "agy",
                   ...(agyAccount ? { account: agyAccount } : {}),
+                  ...agyIdField,
                   plan: agyPlan,
-                  status: resolvedBars.length > 0 ? "ok" : "no_quota_api",
-                  ...(resolvedBars.length === 0 ? { statusNote: "Antigravity 暂未返回实时额度数据" } : {}),
-                  quotaCount: resolvedBars.length,
+                  status: taggedAgyBars.length > 0 ? "ok" : "no_quota_api",
+                  ...(taggedAgyBars.length === 0 ? { statusNote: "Antigravity 暂未返回实时额度数据" } : {}),
+                  quotaCount: taggedAgyBars.length,
                 },
               ],
               ttlMs: QUOTA_CACHE_MS,
@@ -3871,108 +3808,84 @@ function startSourceRefresh(
         case "codex": {
           const codexHome = defaultCodexHome(home);
           const auth = detectCodexOAuth(codexHome);
-          if (!auth.isOAuth) {
-            result = { bars: [], accounts: [], ttlMs: QUOTA_UNCONFIGURED_TTL_MS };
+          if (!auth.isOAuth) { result = { bars: [], accounts: [], ttlMs: QUOTA_UNCONFIGURED_TTL_MS }; break; }
+          const previous = sourceQuotaCache.get("codex");
+          const breaker = quotaCircuitBreaker.shouldSkipProbe("codex", Date.now(), { forceRefresh: opts?.forceRefresh, bypassRateLimit: opts?.bypassRateLimit });
+          if (breaker.skip) {
+            const rlAcc: HostSubscriptionAccount = { id: auth.accountLabel ? `codex:${auth.accountLabel}` : "codex:openai", provider: "openai", source: "codex", ...(auth.accountLabel ? { account: auth.accountLabel } : {}), ...(auth.plan ? { plan: auth.plan } : {}), status: "error", statusNote: breaker.statusNote, quotaCount: previous?.bars.length ?? 0, stale: true };
+            syncMeta = { status: "rate_limited", statusNote: breaker.statusNote, retryAfterMs: breaker.remainingMs };
+            result = { whamVerified: previous?.whamVerified, bars: (previous?.bars ?? []).map((b) => ({ ...b, stale: true })), accounts: [rlAcc], ttlMs: breaker.remainingMs ?? QUOTA_CACHE_MS };
             break;
           }
           const wham = auth.accessToken
-            ? await fetchCodexWhamQuotasWithStatus({
-                accessToken: auth.accessToken,
-                accountId: auth.accountId,
-                accountLabel: auth.accountLabel,
-                timeoutMs: sourceQuotaCache.has("codex") ? QUOTA_HTTP_TIMEOUT_MS : CODEX_COLD_WHAM_TIMEOUT_MS,
-                signal: ac.signal,
-              })
+            ? await fetchCodexWhamQuotasWithStatus({ accessToken: auth.accessToken, accountId: auth.accountId, accountLabel: auth.accountLabel, timeoutMs: sourceQuotaCache.has("codex") ? QUOTA_HTTP_TIMEOUT_MS : CODEX_COLD_WHAM_TIMEOUT_MS, signal: ac.signal })
             : { bars: [], expired: false };
           if (!current()) return [];
-          // Only an authoritative login failure invalidates previously verified
-          // windows. A failed or partial read must not drop previously verified
-          // same-account windows (e.g. HTTP 200 with primary 5h present and secondary week null).
-          const previous = sourceQuotaCache.get("codex");
-          if (!wham.expired && !wham.bars.length && previous?.bars.length) {
-            result = {
-              whamVerified: previous.whamVerified,
-              bars: previous.bars.map(bar => ({ ...bar, stale: true })),
-              accounts: previous.accounts.map(account => ({ ...account, stale: true })),
-              ttlMs: QUOTA_CACHE_MS,
-            };
+          if (wham.rateLimited) {
+            const rl = quotaCircuitBreaker.recordRateLimit("codex", Date.now(), wham.retryAfterMs);
+            const rlAcc: HostSubscriptionAccount = { id: auth.accountLabel ? `codex:${auth.accountLabel}` : "codex:openai", provider: "openai", source: "codex", ...(auth.accountLabel ? { account: auth.accountLabel } : {}), ...(auth.plan ? { plan: auth.plan } : {}), status: "error", statusNote: rl.statusNote, quotaCount: previous?.bars.length ?? 0, stale: true };
+            syncMeta = { status: "rate_limited", statusNote: rl.statusNote, retryAfterMs: rl.backoffMs };
+            result = { whamVerified: previous?.whamVerified, bars: (previous?.bars ?? []).map((b) => ({ ...b, stale: true })), accounts: [rlAcc], ttlMs: rl.backoffMs };
             break;
           }
-          const rawBars = wham.expired || wham.bars.length ? wham.bars : await readCodexRolloutRateLimits(codexHome, {
-            sessionId: opts?.codexSessionId,
-            account: auth.accountLabel,
-            accountId: auth.accountId,
-            requireAccountId: codexAuth?.requireAccountId,
-            minMtimeMs: codexAuth?.mtimeMs,
-          });
+          if (wham.bars.length > 0) quotaCircuitBreaker.recordSuccess("codex");
+          if (!wham.expired && !wham.bars.length && previous?.bars.length) {
+            result = { whamVerified: previous.whamVerified, bars: previous.bars.map(bar => ({ ...bar, stale: true })), accounts: previous.accounts.map(account => ({ ...account, stale: true })), ttlMs: QUOTA_CACHE_MS };
+            break;
+          }
+          const rawBars = wham.expired || wham.bars.length ? wham.bars : await readCodexRolloutRateLimits(codexHome, { sessionId: opts?.codexSessionId, account: auth.accountLabel, accountId: auth.accountId, requireAccountId: codexAuth?.requireAccountId, minMtimeMs: codexAuth?.mtimeMs });
+          const codexIdFields = { ...(auth.accountKey ? { accountKey: auth.accountKey } : {}), ...(auth.workspaceKey ? { workspaceKey: auth.workspaceKey } : {}) };
+          const sameCodexOwner = (b: AgentQuotaBar): boolean => {
+            if (auth.accountKey || b.accountKey) { if (!auth.accountKey || b.accountKey !== auth.accountKey) return false; }
+            if (auth.workspaceKey || b.workspaceKey) { if (!auth.workspaceKey || b.workspaceKey !== auth.workspaceKey) return false; }
+            return !auth.accountLabel || !b.account || b.account === auth.accountLabel;
+          };
           const bars = (() => {
             if (wham.expired || !previous?.bars.length || rawBars.length === 0) return rawBars;
-            const barKey = (b: AgentQuotaBar): string =>
-              `${b.provider}:${b.source ?? ""}:${b.windowMinutes ?? b.label}`;
+            const barKey = (b: AgentQuotaBar): string => `${b.provider}:${b.source ?? ""}:${b.windowMinutes ?? b.label}`;
             const presentKeys = new Set(rawBars.map(barKey));
-            const missingPrev = previous.bars
-              .filter(
-                (b) =>
-                  !presentKeys.has(barKey(b)) &&
-                  (!auth.accountLabel || !b.account || b.account === auth.accountLabel),
-              )
-              .map((b) => ({ ...b, stale: true }));
+            const missingPrev = previous.bars.filter((b) => !presentKeys.has(barKey(b)) && sameCodexOwner(b)).map((b) => ({ ...b, stale: true }));
             return missingPrev.length > 0 ? [...rawBars, ...missingPrev] : rawBars;
-          })();
+          })().map((b) => ({ ...codexIdFields, ...b }));
           const plan = sanitizeSafeText(bars[0]?.note ?? auth.plan, MAX_ACCOUNT_PLAN_LEN);
-          const codexAccount: HostSubscriptionAccount = {
-            id: auth.accountLabel ? `codex:${auth.accountLabel}` : "codex:openai",
-            provider: "openai",
-            source: "codex",
-            ...(auth.accountLabel ? { account: auth.accountLabel } : {}),
-            ...(plan ? { plan } : {}),
-            status: bars.length > 0 ? "ok" : wham.expired ? "expired" : "no_quota_api",
-            ...(bars.length === 0
-              ? {
-                  statusNote: wham.expired
-                    ? "Codex OAuth 登录已过期，请重新运行 codex login"
-                    : "已登录 Codex OAuth，暂无近期额度记录",
-                }
-              : {}),
-            quotaCount: bars.length,
-          };
+          const statusNote = bars.length === 0 ? (wham.expired ? "Codex OAuth 登录已过期，请重新运行 codex login" : "已登录 Codex OAuth，暂无近期额度记录") : undefined;
+          const codexAccountId = auth.accountKey ? `codex:${auth.accountKey}${auth.workspaceKey ? `:${auth.workspaceKey}` : ""}` : auth.accountLabel ? `codex:${auth.accountLabel}` : "codex:openai";
+          const codexAccount: HostSubscriptionAccount = { id: codexAccountId, provider: "openai", source: "codex", ...(auth.accountLabel ? { account: auth.accountLabel } : {}), ...codexIdFields, ...(plan ? { plan } : {}), status: bars.length > 0 ? "ok" : wham.expired ? "expired" : "no_quota_api", ...(statusNote ? { statusNote } : {}), quotaCount: bars.length };
+          if (wham.expired) syncMeta = { status: "expired", statusNote };
           result = { bars, accounts: [codexAccount], ttlMs: QUOTA_CACHE_MS, whamVerified: wham.bars.length > 0 };
           break;
         }
 
         case "claude": {
           const claudeHome = defaultClaudeHome(home);
-          // Host-level Claude OAuth subscription probing always targets hardcoded official
-          // `api.anthropic.com/api/oauth/usage` even when the user's shell routes via a 3rd-party proxy.
           let auth = detectClaudeOAuth(claudeHome, process.env, { ignoreThirdPartyBaseUrl: true });
           if (!auth.isOAuth || !auth.accessToken) {
-            auth = await readClaudeOAuthFromMacosKeychain({
-              claudeHome,
-              ignoreThirdPartyBaseUrl: true,
-              signal: ac.signal,
-            });
+            auth = await readClaudeOAuthFromMacosKeychain({ claudeHome, ignoreThirdPartyBaseUrl: true, signal: ac.signal });
             if (epoch !== quotaCacheEpoch) return [];
           }
-          if (!auth.isOAuth || !auth.accessToken) {
-            result = { bars: [], accounts: [], ttlMs: QUOTA_UNCONFIGURED_TTL_MS };
+          if (!auth.isOAuth || !auth.accessToken) { result = { bars: [], accounts: [], ttlMs: QUOTA_UNCONFIGURED_TTL_MS }; break; }
+          const previous = sourceQuotaCache.get("claude");
+          const breaker = quotaCircuitBreaker.shouldSkipProbe("claude", Date.now(), { forceRefresh: opts?.forceRefresh, bypassRateLimit: opts?.bypassRateLimit });
+          if (breaker.skip) {
+            const rlAcc: HostSubscriptionAccount = { id: auth.account ? `claude:${auth.account}` : "claude:oauth", provider: "claude", source: "claude", ...(auth.account ? { account: auth.account } : {}), ...(auth.plan ? { plan: auth.plan } : {}), status: "error", statusNote: breaker.statusNote, quotaCount: previous?.bars.length ?? 0, stale: true };
+            syncMeta = { status: "rate_limited", statusNote: breaker.statusNote, retryAfterMs: breaker.remainingMs };
+            result = { bars: (previous?.bars ?? []).map((b) => ({ ...b, stale: true })), accounts: [rlAcc], ttlMs: breaker.remainingMs ?? QUOTA_CACHE_MS };
             break;
           }
-          const fetched = await fetchClaudeOAuthQuotasWithStatus({
-            accessToken: auth.accessToken,
-            account: auth.account,
-            signal: ac.signal,
-          });
-          const claudeAccount: HostSubscriptionAccount = {
-            id: auth.account ? `claude:${auth.account}` : "claude:oauth",
-            provider: "claude",
-            source: "claude",
-            ...(auth.account ? { account: auth.account } : {}),
-            ...(auth.plan ? { plan: auth.plan } : {}),
-            status: fetched.status,
-            ...(fetched.statusNote ? { statusNote: fetched.statusNote } : {}),
-            quotaCount: fetched.bars.length,
-          };
-          result = { bars: fetched.bars, accounts: [claudeAccount], ttlMs: QUOTA_CACHE_MS };
+          const fetched = await fetchClaudeOAuthQuotasWithStatus({ accessToken: auth.accessToken, account: auth.account, signal: ac.signal });
+          if (fetched.rateLimited) {
+            const rl = quotaCircuitBreaker.recordRateLimit("claude", Date.now(), fetched.retryAfterMs);
+            const rlAcc: HostSubscriptionAccount = { id: auth.account ? `claude:${auth.account}` : "claude:oauth", provider: "claude", source: "claude", ...(auth.account ? { account: auth.account } : {}), ...(auth.plan ? { plan: auth.plan } : {}), status: "error", statusNote: rl.statusNote, quotaCount: previous?.bars.length ?? 0, stale: true };
+            syncMeta = { status: "rate_limited", statusNote: rl.statusNote, retryAfterMs: rl.backoffMs };
+            result = { bars: (previous?.bars ?? []).map((b) => ({ ...b, stale: true })), accounts: [rlAcc], ttlMs: rl.backoffMs };
+            break;
+          }
+          if (fetched.bars.length > 0) quotaCircuitBreaker.recordSuccess("claude");
+          else if (fetched.status === "expired") syncMeta = { status: "expired", statusNote: fetched.statusNote };
+          const claudeIdFields = { ...(auth.accountKey ? { accountKey: auth.accountKey } : {}), ...(auth.workspaceKey ? { workspaceKey: auth.workspaceKey } : {}) };
+          const claudeBars = fetched.bars.map((b) => ({ ...claudeIdFields, ...b }));
+          const claudeAccount: HostSubscriptionAccount = { id: auth.account ? `claude:${auth.account}` : "claude:oauth", provider: "claude", source: "claude", ...(auth.account ? { account: auth.account } : {}), ...claudeIdFields, ...(auth.plan ? { plan: auth.plan } : {}), status: fetched.status, ...(fetched.statusNote ? { statusNote: fetched.statusNote } : {}), quotaCount: claudeBars.length };
+          result = { bars: claudeBars, accounts: [claudeAccount], ttlMs: QUOTA_CACHE_MS };
           break;
         }
 
@@ -4299,20 +4212,22 @@ function startSourceRefresh(
       }
 
       if (current()) {
-        setSourceQuotaCache(source, { ...result, at: Date.now() });
+        setSourceQuotaCache(source, { ...result, at: Date.now() }, syncMeta);
       }
       return result.bars;
     } catch {
       const prev = sourceQuotaCache.get(source);
-      const fallback = prev?.bars ?? [];
-      const fallbackAccounts = prev?.accounts ?? [];
+      const prevSuccessAt = prev?.at;
+      const fallback = (prev?.bars ?? []).map((b) => ({
+        ...b, stale: true,
+        ...(b.lastSuccessAt !== undefined ? {} : prevSuccessAt ? { lastSuccessAt: prevSuccessAt } : {}),
+      }));
+      const fallbackAccounts = (prev?.accounts ?? []).map((a) => ({
+        ...a, stale: true,
+        ...(a.lastSuccessAt !== undefined ? {} : prevSuccessAt ? { lastSuccessAt: prevSuccessAt } : {}),
+      }));
       if (current()) {
-        setSourceQuotaCache(source, {
-          at: Date.now(),
-          ttlMs: QUOTA_CACHE_MS,
-          bars: fallback,
-          accounts: fallbackAccounts,
-        });
+        setSourceQuotaCache(source, { at: Date.now(), ttlMs: QUOTA_CACHE_MS, bars: fallback, accounts: fallbackAccounts });
       }
       return fallback;
     } finally {
@@ -4320,16 +4235,31 @@ function startSourceRefresh(
     }
   })();
 
-  sourceInFlight.set(source, { controller: ac, promise: job });
+  sourceInFlight.set(source, { controller: ac, promise: job, startedAt: Date.now() });
   return job;
 }
 
-function scheduleAllQuotaRefreshes(opts?: { codexSessionId?: string; forceRefresh?: boolean }): void {
+function shouldReuseCachedSourceOnForce(
+  source: QuotaSourceId,
+  now: number,
+  bypassRateLimit = false,
+  providerScoped = false,
+): boolean {
+  if (bypassRateLimit) return false;
+  if (quotaCircuitBreaker.shouldSkipProbe(source, now, { forceRefresh: true, bypassRateLimit }).skip) return true;
+  if (!providerScoped) return false;
+  const cached = sourceQuotaCache.get(source);
+  return Boolean(cached && now - cached.at < FORCE_REFRESH_COALESCE_MS);
+}
+
+function scheduleAllQuotaRefreshes(opts?: { codexSessionId?: string; forceRefresh?: boolean; bypassRateLimit?: boolean }): void {
   const now = Date.now();
   const force = opts?.forceRefresh === true;
   for (const source of ALL_QUOTA_SOURCES) {
     if (sourceInFlight.has(source)) continue;
-    if (!force) {
+    if (force) {
+      if (shouldReuseCachedSourceOnForce(source, now, opts?.bypassRateLimit, false)) continue;
+    } else {
       const cached = sourceQuotaCache.get(source);
       if (cached && now - cached.at < cached.ttlMs) continue;
     }
@@ -4414,10 +4344,7 @@ export function reconcileQuotaAccountsWithLiveBars(
 }
 
 function computeHostQuotasSnapshot(): HostQuotasResult {
-  if (hostQuotasSnapshot !== null) {
-    return hostQuotasSnapshot;
-  }
-
+  if (hostQuotasSnapshot !== null) return hostQuotasSnapshot;
   const timed: TimedQuotaBar[] = [];
   const rawAccounts: HostSubscriptionAccount[] = [];
   const activeSources = new Set<string>();
@@ -4426,17 +4353,31 @@ function computeHostQuotasSnapshot(): HostQuotasResult {
   for (const source of ALL_QUOTA_SOURCES) {
     const entry = sourceQuotaCache.get(source);
     if (!entry) continue;
-    if (entry.at > latestAt) latestAt = entry.at;
+    const hasPayload = entry.bars.length > 0 || entry.accounts.length > 0;
+    if (hasPayload && entry.at > latestAt) latestAt = entry.at;
     if (entry.bars.length > 0) {
       activeSources.add(source);
-      for (const bar of entry.bars) {
-        timed.push({ bar, at: entry.at });
+      for (const rawBar of entry.bars) {
+        const sampledAt = rawBar.sampledAt ?? entry.at;
+        const lastSuccessAt = rawBar.stale ? rawBar.lastSuccessAt : (rawBar.lastSuccessAt ?? sampledAt);
+        const bar: AgentQuotaBar = {
+          ...rawBar,
+          ...(sampledAt > 0 ? { sampledAt } : {}),
+          ...(lastSuccessAt !== undefined && lastSuccessAt > 0 ? { lastSuccessAt } : {}),
+        };
+        timed.push({ bar, at: lastSuccessAt ?? sampledAt });
       }
     }
     if (entry.accounts.length > 0) {
-      for (const acc of entry.accounts) {
-        rawAccounts.push(acc);
-        activeSources.add(source === "local_accounts" ? acc.source : source);
+      for (const rawAcc of entry.accounts) {
+        const sampledAt = rawAcc.sampledAt ?? entry.at;
+        const lastSuccessAt = rawAcc.stale ? rawAcc.lastSuccessAt : (rawAcc.lastSuccessAt ?? sampledAt);
+        rawAccounts.push({
+          ...rawAcc,
+          ...(sampledAt > 0 ? { sampledAt } : {}),
+          ...(lastSuccessAt !== undefined && lastSuccessAt > 0 ? { lastSuccessAt } : {}),
+        });
+        activeSources.add(source === "local_accounts" ? rawAcc.source : source);
       }
     }
   }
@@ -4444,13 +4385,7 @@ function computeHostQuotasSnapshot(): HostQuotasResult {
   const quotas = timed.length > 0 ? deduplicateTimedQuotaBars(timed).slice(0, MAX_HOST_QUOTA_BARS) : [];
   const reconciledAccounts = rawAccounts.length > 0 ? reconcileQuotaAccountsWithLiveBars(rawAccounts, quotas) : [];
   const accounts = reconciledAccounts.length > 0 ? deduplicateSubscriptionAccounts(reconciledAccounts) : [];
-  const sources = [...activeSources].sort();
-  hostQuotasSnapshot = {
-    quotas,
-    updatedAt: latestAt,
-    sources,
-    accounts,
-  };
+  hostQuotasSnapshot = { quotas, updatedAt: latestAt, sources: [...activeSources].sort(), accounts };
   return hostQuotasSnapshot;
 }
 
@@ -4490,12 +4425,56 @@ export function getHostOAuthQuotas(opts?: { forceRefresh?: boolean }): HostQuota
   };
 }
 
-/** An explicit refresh can wait for the bounded account probe. Polling stays non-blocking. */
-export async function refreshHostOAuthQuotas(): Promise<HostQuotasResult> {
-  const snapshot = getHostOAuthQuotas({ forceRefresh: true });
-  if (!codexAuth?.isOAuth) return snapshot;
-  await sourceInFlight.get("codex")?.promise;
-  return getHostOAuthQuotas();
+function buildHostQuotasSnapshotResult(): HostQuotasResult {
+  const snapshot = computeHostQuotasSnapshot();
+  return {
+    quotas: snapshot.quotas.slice(),
+    updatedAt: snapshot.updatedAt,
+    sources: snapshot.sources.slice(),
+    accounts: (snapshot.accounts ?? []).slice(),
+  };
+}
+
+/** An explicit refresh waits boundedly for primary OAuth probes (or a single managed provider) in one RPC. */
+export async function refreshHostOAuthQuotas(opts?: { provider?: ManagedAccountProvider; timeoutMs?: number; bypassRateLimit?: boolean }): Promise<HostQuotasResult> {
+  const timeoutMs = opts?.timeoutMs ?? EXPLICIT_QUOTA_REFRESH_WAIT_MS;
+  if (opts?.provider) {
+    return refreshProviderQuotaNow(opts.provider, timeoutMs, { bypassRateLimit: opts.bypassRateLimit });
+  }
+  getUsageQuotaRevision(true);
+  scheduleAllQuotaRefreshes({ forceRefresh: true, bypassRateLimit: opts?.bypassRateLimit });
+  const now = Date.now();
+  const entries = (["codex", "claude", "agy"] as const)
+    .map((s) => sourceInFlight.get(s))
+    .filter((e): e is { controller: AbortController; promise: Promise<AgentQuotaBar[]>; startedAt: number } => Boolean(e));
+  if (entries.length > 0) {
+    const oldestStart = Math.min(...entries.map((e) => e.startedAt));
+    const remainingMs = Math.max(0, timeoutMs - Math.max(0, now - oldestStart));
+    if (remainingMs > 0) await awaitBoundedQuotaProbes(entries.map((e) => e.promise), remainingMs);
+  }
+  return buildHostQuotasSnapshotResult();
+}
+
+/** Triggers and boundedly awaits a single-source live quota probe for one managed provider without waking unrelated sources. */
+export async function refreshProviderQuotaNow(
+  provider: ManagedAccountProvider,
+  timeoutMs: number = EXPLICIT_QUOTA_REFRESH_WAIT_MS,
+  opts?: { bypassRateLimit?: boolean },
+): Promise<HostQuotasResult> {
+  const src = primaryQuotaSourceForProvider(provider);
+  validateUsageIdentity(false);
+  const now = Date.now();
+  if (opts?.bypassRateLimit) quotaCircuitBreaker.reset(src);
+  let entry = sourceInFlight.get(src);
+  if (!entry && !shouldReuseCachedSourceOnForce(src, now, opts?.bypassRateLimit, true)) {
+    void startSourceRefresh(src, { forceRefresh: true, bypassRateLimit: opts?.bypassRateLimit });
+    entry = sourceInFlight.get(src);
+  }
+  if (entry) {
+    const remainingMs = Math.max(0, timeoutMs - Math.max(0, Date.now() - entry.startedAt));
+    if (remainingMs > 0) await awaitBoundedQuotaProbes([entry.promise], remainingMs);
+  }
+  return buildHostQuotasSnapshotResult();
 }
 
 /**
@@ -4609,13 +4588,15 @@ export function invalidateQuotaSourceCache(
     const inFlight = sourceInFlight.get(src);
     sourceInFlight.delete(src);
     sourceQuotaCache.delete(src);
+    quotaCircuitBreaker.reset(src);
     inFlight?.controller.abort();
   }
 
   if (provider === "codex" || provider === "all") {
-    codexAuth = undefined;
+    codexAuth = codexAuth ? { ...codexAuth, stamp: "", requireAccountId: true } : undefined;
+    validateUsageIdentity(true);
   }
-  if (provider === "codex" || provider === "claude" || provider === "google" || provider === "all") {
+  if (provider === "claude" || provider === "google") {
     piAuthStamp = undefined;
   }
   hostQuotasSnapshot = null;
@@ -4648,6 +4629,7 @@ export function clearUsageCachesForTest(): void {
   usageQuotaRevision++;
   sourceQuotaCache.clear();
   sourceInFlight.clear();
+  quotaCircuitBreaker.reset();
   binPathCache.clear();
   hostQuotasSnapshot = null;
 }
@@ -4788,7 +4770,8 @@ export async function getAgentUsageReport(
   }
 
   const resolvedModel = detail?.model ?? cachedSummary?.model ?? agent.model;
-  const hostSnapshot = getHostOAuthQuotas();
+  validateUsageIdentity(false);
+  const hostSnapshot = computeHostQuotasSnapshot();
   // Re-prioritize using resolvedModel when using the default SWR cache (keep custom non-lite readOmpQuotas exact).
   const quotas =
     (isLite || !hasCustomQuotaReader) && (resolvedModel !== agent.model || revision !== usageQuotaRevision)

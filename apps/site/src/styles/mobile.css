@@ -1,24 +1,29 @@
 /* ==================== 01 / Mobile Preview ==================== */
 .pocket-preview {
-  --photo-ink: #28202d;
-  --photo-copy: #5b505d;
-  --photo-key: #9c2650;
-  --photo-line: #30222e24;
-  --photo-well: #55233b0d;
-  --photo-paper: #fff;
-  background: #f8eff0;
+  --photo-ink: #161b22;
+  --photo-copy: #4b5563;
+  --photo-key: #0f766e;
+  --photo-line: #d8d1c7;
+  --photo-well: #e5e0d8;
+  --photo-paper: #ffffff;
+  background: var(--paper-warm);
   color: var(--photo-ink);
-  border-block: 1px solid #48243710;
+  border-block: 1px solid var(--paper-line);
+  transition:
+    background-color var(--dur-med) var(--ease-fluid),
+    color var(--dur-med) var(--ease-fluid),
+    border-color var(--dur-med) var(--ease-fluid);
 }
 
 .pocket-preview[data-picture$="dark"] {
-  --photo-ink: #fff9fc;
-  --photo-copy: #d3cbd6;
-  --photo-key: #ffb6cf;
-  --photo-line: #fff4ff32;
-  --photo-well: #ffffff0d;
-  --photo-paper: #403947;
-  background: #241f2a;
+  --photo-ink: #f8fafc;
+  --photo-copy: #cbd5e1;
+  --photo-key: #5eead4;
+  --photo-line: rgba(248, 250, 252, 0.16);
+  --photo-well: rgba(248, 250, 252, 0.1);
+  --photo-paper: #23303a;
+  background: #14191f;
+  border-block-color: rgba(248, 250, 252, 0.08);
 }
 
 .preview-grid {
@@ -68,29 +73,31 @@
 }
 
 .preview-screen {
-  width: min(331px, 35.5svh, 35vw);
+  width: min(334px, 37svh, 36vw);
   margin-inline: auto;
   display: grid;
   align-items: center;
-  background: #201d24;
-  border-radius: 11% / 5%;
-  padding: 6px;
+  background: #161b22;
+  border-radius: 36px;
+  padding: 7px;
   box-shadow:
-    0 0 0 1px #68616a,
-    0 17px 38px -16px #32182964,
-    0 32px 58px -31px #1d13275c;
+    0 0 0 1px rgba(22, 27, 34, 0.24),
+    0 18px 40px -16px rgba(22, 27, 34, 0.34),
+    0 32px 58px -31px rgba(22, 27, 34, 0.28);
 }
 
 .preview-screen:has(img[hidden]) {
-  aspect-ratio: 9 / 20;
+  aspect-ratio: 390 / 844;
 }
 
 .preview-screen img {
   display: block;
   width: 100%;
   height: auto;
-  aspect-ratio: 9 / 20;
-  border-radius: 9.5% / 4.4%;
+  aspect-ratio: 390 / 844;
+  border-radius: 30px;
+  object-fit: cover;
+  object-position: top center;
 }
 
 #phone-image {
@@ -264,23 +271,23 @@
 
   .preview-choices {
     display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 14px;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
   }
 
   .preview-choices button {
     align-content: start;
-    gap: 5px;
-    padding: 13px 0;
+    gap: 4px;
+    padding: 12px 0;
   }
 
   .preview-choices button b {
-    font-size: 15px;
+    font-size: 14px;
   }
 
   .preview-choices button span {
-    font-size: 13px;
-    line-height: 1.52;
+    font-size: 12px;
+    line-height: 1.48;
   }
 
   .preview-choices button span:lang(en) {

@@ -227,6 +227,18 @@ export function computeMobileEventsRetryDelayMs(
   return base + Math.floor(frac * MOBILE_COLD_START_EVENTS_RETRY_JITTER_MS);
 }
 
+export {
+  MOBILE_DIRECT_VS_RELAY_RTT_MIN_FLOOR_MS,
+  MOBILE_DIRECT_VS_RELAY_RTT_MULTIPLIER,
+  MOBILE_FAST_BIND_RETRY_DELAYS_MS,
+  MobileSessionCatchupTracker,
+  computeMobileFastBindRetryDelayMs,
+  shouldMobileFailoverDirectSessionToRelay,
+  type MobileCatchupPage,
+  type MobileCatchupVerdict,
+  type MobileSessionCursor,
+} from "./sessionSyncHelpers";
+
 /** Relay messages are already written for people; only fill in when there is none. */
 export function friendlyError(e: unknown): string {
   if (e instanceof RelayError) return e.message || "出了点小问题，再试一次吧";

@@ -13,7 +13,7 @@ import type { KeyView } from "@herdr-pocket/protocol";
 import { flash, keyLine, useAssistantConfig } from "../lib/assistantConfig";
 import { useKeyboardState } from "../lib/useKeyboardState";
 import { Mascot } from "./Mascot";
-import { PocketToast } from "./ui";
+import { PocketToast, type PocketToastTone } from "./ui";
 import { PocketButton, PocketChip, PocketChips, PocketDialog, PocketSpinner } from "./pocket";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space, statusColors } from "../theme/tokens";
@@ -225,16 +225,31 @@ export function ConfirmDialog({
  * error), else what the store has to tell (another phone's change, a save made
  * on the screen just closed). Only the screen in view shows it.
  */
-export function ConfigSnackbar({ message, onDismiss, action, bottom = 0 }: { message: string | null; onDismiss: () => void; action?: { label: string; onPress: () => void }; bottom?: number }) {
+export function ConfigSnackbar({
+  message,
+  onDismiss,
+  action,
+  bottom = 0,
+  tone,
+}: {
+  message: string | null;
+  onDismiss: () => void;
+  action?: { label: string; onPress: () => void };
+  bottom?: number;
+  tone?: PocketToastTone;
+}) {
   const focused = useIsFocused();
   const shared = useAssistantConfig((s) => s.flash);
   const text = message ?? (focused ? shared : null);
-  const isErr = !!text && /(失败|错误|无效|不能|没法|断|超时|冲突|不对)/.test(text);
+  const isErr =
+    !!text &&
+    /(失败|错误|无效|不能|没法|断|超时|冲突|不对|待填写|缺少|未设置|参数不足|异常|未就绪|不可用)/.test(text);
+  const resolvedTone: PocketToastTone = message && tone ? tone : isErr ? "error" : "info";
   return (
     <PocketToast
       visible={focused && !!text}
       message={text}
-      tone={isErr ? "error" : "info"}
+      tone={resolvedTone}
       bottom={Math.max(24, bottom)}
       action={message && action ? action : undefined}
       onDismiss={() => (message ? onDismiss() : flash(null))}

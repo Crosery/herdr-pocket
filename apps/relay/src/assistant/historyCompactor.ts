@@ -26,6 +26,10 @@ import {
 } from "@herdr-pocket/protocol";
 import type { AssistantAttachmentStore } from "./attachments.ts";
 import {
+  buildChannelContextPartitionId, filterMessagesForChannelPartition, formatPartitionSummaryTag,
+  resolveThreadItemsForPartition, type ChannelContextPartitionKey, type ChannelPartitionThreadScope,
+} from "./channelContextBoundary.ts";
+import {
   APPEND_ONLY_CONTEXT_HARD_CAP_CHARS,
   APPEND_ONLY_CONTEXT_HARD_CAP_ITEMS,
   HANDOFF_ACK_ASSISTANT_TEXT,
@@ -300,36 +304,38 @@ export function buildMessagesFromThread(opts: {
   attachments?: AssistantAttachmentStore;
   agents: readonly Agent[];
   handleOf: (a: Agent) => string;
+  /** Optional channel/contact partition boundary isolating external sessions & injecting bounded same-partition prior turns. */
+  partitionBoundary?: ChannelPartitionThreadScope;
 }): Msg[] {
-  const { freshItems, explicitLimit, handoffCheckpoint, attachments, agents, handleOf } = opts;
+  const { freshItems, explicitLimit, handoffCheckpoint, attachments, agents, handleOf, partitionBoundary } = opts;
+  const scoped = resolveThreadItemsForPartition({ freshItems, handoffCheckpoint, partitionBoundary });
+  const scopedItems = scoped.scopedItems;
   const out: Msg[] = [];
+  for (const pm of scoped.priorMessages) {
+    const contentText = typeof pm.content === "string" ? pm.content : textOf(pm.content);
+    if (pm.role === "user") pushUser(out, contentText); else pushAssistant(out, contentText);
+  }
   let sourceItems: readonly AssistantItem[];
 
   if (typeof explicitLimit === "number" && Number.isFinite(explicitLimit) && explicitLimit > 0) {
-    sourceItems = freshItems.slice(-Math.floor(explicitLimit));
+    sourceItems = scopedItems.slice(-Math.floor(explicitLimit));
   } else {
-    sourceItems = freshItems;
-    if (handoffCheckpoint && freshItems.length > 0) {
+    sourceItems = scopedItems;
+    if (scoped.allowHandoffCheckpoint && handoffCheckpoint && scopedItems.length > 0) {
       let sliceFrom = -1;
       if (handoffCheckpoint.anchorItemId) {
-        const idx = freshItems.findIndex((i) => i.id === handoffCheckpoint.anchorItemId);
+        const idx = scopedItems.findIndex((i) => i.id === handoffCheckpoint.anchorItemId);
         if (idx >= 0) sliceFrom = idx + 1;
       }
       if (sliceFrom < 0) {
-        const idx = freshItems.findIndex((i) => i.ts > handoffCheckpoint.anchorTs);
+        const idx = scopedItems.findIndex((i) => i.ts > handoffCheckpoint.anchorTs);
         if (idx >= 0) sliceFrom = idx;
-        else if (freshItems.every((i) => i.ts <= handoffCheckpoint.anchorTs)) sliceFrom = freshItems.length;
+        else if (scopedItems.every((i) => i.ts <= handoffCheckpoint.anchorTs)) sliceFrom = scopedItems.length;
       }
       if (sliceFrom >= 0) {
-        out.push({
-          role: "user",
-          content: `${formatHandoffHeaderLine(handoffCheckpoint.usagePct, handoffCheckpoint.emergency)}\n${handoffCheckpoint.summary}`,
-        });
-        out.push({
-          role: "assistant",
-          content: HANDOFF_ACK_ASSISTANT_TEXT,
-        });
-        sourceItems = freshItems.slice(sliceFrom);
+        out.push({ role: "user", content: `${formatHandoffHeaderLine(handoffCheckpoint.usagePct, handoffCheckpoint.emergency)}\n${handoffCheckpoint.summary}` });
+        out.push({ role: "assistant", content: HANDOFF_ACK_ASSISTANT_TEXT });
+        sourceItems = scopedItems.slice(sliceFrom);
       }
     }
     if (sourceItems.length > APPEND_ONLY_CONTEXT_HARD_CAP_ITEMS) {
@@ -360,10 +366,23 @@ export function buildMessagesFromThread(opts: {
   }
 
   let loadedTurnImages = 0;
+  let skippedErrorSinceLastAssistant = false;
   for (let idx = 0; idx < sourceItems.length; idx += 1) {
     const it = sourceItems[idx]!;
-    if (it.error) continue;
+    if (it.error) {
+      skippedErrorSinceLastAssistant = true;
+      continue;
+    }
     if (it.role === "user") {
+      // Never merge an earlier unanswered/timed-out/silent user turn into the current turn's `role: "user"` message:
+      // preserve history while keeping `messages[last]` strictly bound to the current turn's instruction.
+      if (out.length > 0 && out[out.length - 1]!.role === "user") {
+        out.push({
+          role: "assistant",
+          content: skippedErrorSinceLastAssistant ? "（上一轮回复超时或失败，未完成）" : "（上一轮未回复）",
+        });
+      }
+      skippedErrorSinceLastAssistant = false;
       const originTag = formatUserOriginTagForLlm(it.origin);
       const bodyForLlm = originTag ? stripRedundantChannelPrefix(it.text, it.origin) : it.text;
       const withOrigin = originTag ? `${originTag} ${bodyForLlm}` : bodyForLlm;
@@ -396,15 +415,25 @@ export function buildMessagesFromThread(opts: {
         pushUser(out, baseText);
       }
     } else if (it.role === "notice") {
+      skippedErrorSinceLastAssistant = false;
       pushAssistant(out, formatNoticeLineForHistory(it, agents, handleOf));
     } else if (it.action) {
       // Never inject `[操作 act_xxx：...]` telemetry brackets into `role: "assistant"`.
       const cleanSpeech = it.text ? asAssistantSpeech(it.text) : ("" as SanitizedAssistantSpeech);
-      if (cleanSpeech) pushAssistant(out, cleanSpeech);
+      if (cleanSpeech) {
+        skippedErrorSinceLastAssistant = false;
+        pushAssistant(out, cleanSpeech);
+      }
     } else if (it.text) {
       // Never prepend `[已查：...]` step telemetry into `role: "assistant"`.
       const cleanSpeech = asAssistantSpeech(it.text);
-      if (cleanSpeech) pushAssistant(out, cleanSpeech);
+      const genImages = (it.attachments ?? []).filter((a) => a.kind === "image" && a.id.startsWith("med_"));
+      const mediaNote = genImages.length > 0 ? `（已生成图片编号：${genImages.map((a) => a.id).join("、")}）` : "";
+      const combined = [cleanSpeech, mediaNote].filter(Boolean).join("\n") as SanitizedAssistantSpeech;
+      if (combined) {
+        skippedErrorSinceLastAssistant = false;
+        pushAssistant(out, combined);
+      }
     }
   }
 
@@ -586,6 +615,8 @@ export interface CrossTurnCompactionInput {
   triggerRatio?: number;
   minRetainedUnits?: number;
   customSummarizer?: (archivedUnits: readonly HistoryUnit[]) => string;
+  /** Optional channel/contact partition boundary keeping compaction strictly isolated per partition. */
+  partitionKey?: ChannelContextPartitionKey;
 }
 
 export interface CrossTurnCompactionResult {
@@ -611,18 +642,23 @@ export interface CrossTurnCompactionResult {
 export class CrossTurnRollingCompactor {
   private consecutiveNonShrinking = 0;
   private circuitOpen = false;
+  private readonly partitionFailures = new Map<string, number>();
 
   get state(): { circuitOpen: boolean; consecutiveFailures: number } {
     return { circuitOpen: this.circuitOpen, consecutiveFailures: this.consecutiveNonShrinking };
   }
 
-  resetCircuit(): void {
+  resetCircuit(partitionKey?: ChannelContextPartitionKey): void {
+    if (partitionKey) { this.partitionFailures.delete(buildChannelContextPartitionId(partitionKey)); return; }
     this.consecutiveNonShrinking = 0;
     this.circuitOpen = false;
+    this.partitionFailures.clear();
   }
 
   compact(input: CrossTurnCompactionInput): CrossTurnCompactionResult {
-    const units = foldHistoryIntoAtomicUnits(input.messages);
+    const partId = input.partitionKey ? buildChannelContextPartitionId(input.partitionKey) : null;
+    const scopedMessages = input.partitionKey ? filterMessagesForChannelPartition(input.messages, input.partitionKey) : input.messages;
+    const units = foldHistoryIntoAtomicUnits(scopedMessages);
     const tokensBefore = units.reduce((sum, u) => sum + estimateUnitTokens(u), 0);
     const rawWindow = Number.isFinite(input.contextWindowTokens) ? input.contextWindowTokens : 0;
     const windowTokens = Math.max(1_024, Math.floor(rawWindow));
@@ -641,29 +677,21 @@ export class CrossTurnRollingCompactor {
         ? input.cacheTtlMs
         : DEFAULT_PROMPT_CACHE_TTL_MS;
     const elapsedSinceCache =
-      typeof input.nowMs === "number" &&
-      Number.isFinite(input.nowMs) &&
-      typeof input.lastCacheHitMs === "number" &&
-      Number.isFinite(input.lastCacheHitMs)
-        ? Math.max(0, input.nowMs - input.lastCacheHitMs)
-        : 0;
+      typeof input.nowMs === "number" && Number.isFinite(input.nowMs) &&
+      typeof input.lastCacheHitMs === "number" && Number.isFinite(input.lastCacheHitMs)
+        ? Math.max(0, input.nowMs - input.lastCacheHitMs) : 0;
     const ttlPrecompactDue =
       cacheTtlMs > 0 &&
       elapsedSinceCache >= cacheTtlMs * CACHE_TTL_PRECOMPACT_RATIO &&
       windowRatio >= CACHE_TTL_PRECOMPACT_MIN_WINDOW_RATIO;
+    const failures = partId ? (this.partitionFailures.get(partId) ?? 0) : this.consecutiveNonShrinking;
+    const isCircuitOpen = partId ? failures >= COMPACTION_MAX_CONSECUTIVE_FAILURES : this.circuitOpen;
 
-    if (this.circuitOpen) {
+    if (isCircuitOpen) {
       return {
-        compacted: false,
-        reason: "circuit_open",
-        messages: [...input.messages],
-        tokensBefore,
-        tokensAfter: tokensBefore,
-        archivedUnits: 0,
-        retainedUnits: units.length,
-        circuitOpen: true,
-        consecutiveFailures: this.consecutiveNonShrinking,
-        replyLanguageAnchor: "",
+        compacted: false, reason: "circuit_open", messages: [...scopedMessages],
+        tokensBefore, tokensAfter: tokensBefore, archivedUnits: 0, retainedUnits: units.length,
+        circuitOpen: true, consecutiveFailures: failures, replyLanguageAnchor: "",
       };
     }
 
@@ -672,16 +700,9 @@ export class CrossTurnRollingCompactor {
 
     if (!triggerReason || units.length <= minRetained) {
       return {
-        compacted: false,
-        reason: "below_threshold",
-        messages: [...input.messages],
-        tokensBefore,
-        tokensAfter: tokensBefore,
-        archivedUnits: 0,
-        retainedUnits: units.length,
-        circuitOpen: false,
-        consecutiveFailures: this.consecutiveNonShrinking,
-        replyLanguageAnchor: "",
+        compacted: false, reason: "below_threshold", messages: [...scopedMessages],
+        tokensBefore, tokensAfter: tokensBefore, archivedUnits: 0, retainedUnits: units.length,
+        circuitOpen: false, consecutiveFailures: failures, replyLanguageAnchor: "",
       };
     }
 
@@ -709,34 +730,19 @@ export class CrossTurnRollingCompactor {
 
     const summaryBody = input.customSummarizer
       ? input.customSummarizer(archivedUnits)
-      : clip(
-          archivedUnits
-            .map(summarizeHistoryUnit)
-            .filter(Boolean)
-            .join("\n"),
-          ROLLING_SUMMARY_MAX_CHARS,
-        );
+      : clip(archivedUnits.map(summarizeHistoryUnit).filter(Boolean).join("\n"), ROLLING_SUMMARY_MAX_CHARS);
 
     const usagePct = Math.min(100, Math.round(windowRatio * 100));
-    const summaryContent = [
-      formatHandoffHeaderLine(usagePct, false),
-      summaryBody || "- 已归档较早对话上下文。",
-      languageAnchor,
-    ]
-      .filter(Boolean)
-      .join("\n");
+    const headerLine = input.partitionKey
+      ? `${formatHandoffHeaderLine(usagePct, false)} ${formatPartitionSummaryTag(input.partitionKey)}`
+      : formatHandoffHeaderLine(usagePct, false);
+    const summaryContent = [headerLine, summaryBody || "- 已归档较早对话上下文。", languageAnchor].filter(Boolean).join("\n");
 
     const firstRetainedRole =
-      retainedUnits[0]?.kind === "tool_exchange"
-        ? "assistant"
-        : retainedUnits[0]?.messages[0].role;
-    // Avoid emitting back-to-back assistant -> assistant messages when retainedUnits starts with assistant.
+      retainedUnits[0]?.kind === "tool_exchange" ? "assistant" : retainedUnits[0]?.messages[0].role;
     const nextUnits: HistoryUnit[] =
       firstRetainedRole === "assistant"
-        ? [
-            { kind: "single", messages: [{ role: "user", content: summaryContent }] },
-            ...retainedUnits,
-          ]
+        ? [{ kind: "single", messages: [{ role: "user", content: summaryContent }] }, ...retainedUnits]
         : [
             { kind: "single", messages: [{ role: "user", content: summaryContent }] },
             { kind: "single", messages: [{ role: "assistant", content: HANDOFF_ACK_ASSISTANT_TEXT }] },
@@ -746,36 +752,23 @@ export class CrossTurnRollingCompactor {
     const tokensAfter = nextUnits.reduce((sum, u) => sum + estimateUnitTokens(u), 0);
 
     if (tokensAfter >= tokensBefore) {
-      this.consecutiveNonShrinking += 1;
-      if (this.consecutiveNonShrinking >= COMPACTION_MAX_CONSECUTIVE_FAILURES) {
-        this.circuitOpen = true;
-      }
+      const nextFailures = failures + 1;
+      const nextOpen = nextFailures >= COMPACTION_MAX_CONSECUTIVE_FAILURES;
+      if (partId) this.partitionFailures.set(partId, nextFailures);
+      else { this.consecutiveNonShrinking = nextFailures; this.circuitOpen = nextOpen; }
       return {
-        compacted: false,
-        reason: "non_shrinking",
-        messages: [...input.messages],
-        tokensBefore,
-        tokensAfter,
-        archivedUnits: 0,
-        retainedUnits: units.length,
-        circuitOpen: this.circuitOpen,
-        consecutiveFailures: this.consecutiveNonShrinking,
-        replyLanguageAnchor: languageAnchor,
+        compacted: false, reason: "non_shrinking", messages: [...scopedMessages],
+        tokensBefore, tokensAfter, archivedUnits: 0, retainedUnits: units.length,
+        circuitOpen: nextOpen, consecutiveFailures: nextFailures, replyLanguageAnchor: languageAnchor,
       };
     }
 
-    this.consecutiveNonShrinking = 0;
+    if (partId) this.partitionFailures.set(partId, 0);
+    else this.consecutiveNonShrinking = 0;
     return {
-      compacted: true,
-      reason: triggerReason,
-      messages: nextMessages,
-      tokensBefore,
-      tokensAfter,
-      archivedUnits: archivedUnits.length,
-      retainedUnits: retainedUnits.length,
-      circuitOpen: false,
-      consecutiveFailures: 0,
-      replyLanguageAnchor: languageAnchor,
+      compacted: true, reason: triggerReason, messages: nextMessages,
+      tokensBefore, tokensAfter, archivedUnits: archivedUnits.length, retainedUnits: retainedUnits.length,
+      circuitOpen: false, consecutiveFailures: 0, replyLanguageAnchor: languageAnchor,
     };
   }
 }

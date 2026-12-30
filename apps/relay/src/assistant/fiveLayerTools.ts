@@ -539,11 +539,13 @@ export async function executeFiveLayerTool(
           return { out: JSON.stringify(entry), step: "更新主人长期规则" };
         }
         case "memory_rule_list": {
-          const entries = runtime.structuredMemory.list({
-            tier: "owner_rules",
-            ...(typeof args.query === "string" ? { query: args.query } : {}),
-            ...(typeof args.limit === "number" ? { limit: args.limit } : {}),
-          });
+          const entries = runtime.structuredMemory
+            .list({
+              tier: "owner_rules",
+              ...(typeof args.query === "string" ? { query: args.query } : {}),
+              ...(typeof args.limit === "number" ? { limit: args.limit } : {}),
+            })
+            .filter((e) => !runtime.structuredMemory.isDismissed(e.content));
           return { out: JSON.stringify({ entries }), step: `查看主人规则（${entries.length} 条）` };
         }
         case "memory_profile_upsert": {

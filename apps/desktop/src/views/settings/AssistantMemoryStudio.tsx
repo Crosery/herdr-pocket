@@ -627,11 +627,14 @@ export function MemoryInlineEditor({
 
 export function MemoryPrivacyNotice() {
   return (
-    <section className="ams-privacy-card" data-testid="memory-privacy-notice" aria-label="记忆隐私与边界说明">
-      <div className="ams-privacy-head">
-        <ShieldCheck size={14} aria-hidden="true" />
-        <span>记忆边界与隐私说明</span>
-      </div>
+    <details className="ams-privacy-disclosure" data-testid="memory-privacy-notice" aria-label="记忆隐私与边界说明">
+      <summary className="ams-privacy-summary">
+        <span className="ams-privacy-head">
+          <ShieldCheck size={13.5} aria-hidden="true" />
+          <span>记忆边界与隐私说明</span>
+        </span>
+        <ChevronDown size={13} className="ams-privacy-chevron" aria-hidden="true" />
+      </summary>
       <div className="ams-privacy-grid">
         <div className="ams-privacy-item">
           <strong>会记住什么</strong>
@@ -646,6 +649,6 @@ export function MemoryPrivacyNotice() {
           <span>每条记忆都支持行内改写、单条删除、重复项合并或一键清空重建，删除后立即停止注入。</span>
         </div>
       </div>
-    </section>
+    </details>
   );
 }

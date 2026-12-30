@@ -15,7 +15,7 @@
 .cb-header {
   box-sizing: border-box;
   flex: none;
-  inline-size: min(680px, calc(100% - 48px));
+  inline-size: min(960px, calc(100% - 48px));
   align-self: center;
   padding-block: 8px;
   margin-block: 4px;
@@ -32,7 +32,7 @@
   flex: 1;
   text-align: start;
 }
-.cb-title strong, .cb-title small, .cb-member strong, .cb-member small, .cb-topic span,
+.cb-title strong, .cb-member strong, .cb-member small, .cb-topic span,
 .cb-section-label strong, .cb-section-label small, .cb-model-trigger span, .cb-menu-item span {
   display: block;
   overflow: hidden;
@@ -40,6 +40,23 @@
   white-space: nowrap;
   min-width: 0;
 }
+.cb-title small {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+.cb-header .cb-context-tool.pk-btn {
+  flex: none;
+  gap: 6px;
+  padding-inline: 10px;
+  border-radius: 12px;
+  color: var(--muted);
+  font-weight: 500;
+}
+.cb-header .cb-context-tool.pk-btn:hover { background: var(--surface-2); color: var(--ink); }
 .cb-title strong { font-size: calc(16px * var(--ts, 1)); line-height: 1.5; }
 .cb-header small, .cb-modal small, .cb-popover small, .cb-status {
   font-size: calc(12px * var(--ts, 1));
@@ -424,13 +441,17 @@
   .assistant-pane-root[data-conversation] .composer-tools .asst-quick-task-chip span { display: inline; }
   .assistant-pane-root[data-conversation] .asst-composer-wrap .composer-actions { margin-inline-start: auto; }
 }
+@container asst-stage-lower (max-width: 680px) {
+  .cb-header .cb-context-tool.pk-btn { width: 44px; padding: 0; }
+  .cb-context-tool span { display: none; }
+}
 @container asst-stage-lower (max-width: 560px) {
   .cb-header { gap: 4px; inline-size: calc(100% - 16px); }
   .cb-header .cb-topic span, .cb-header .cb-topic svg:last-child { display: none; }
   .cb-header .cb-topic { width: 44px; padding: 0; flex: none; }
 }
 @container asst-stage-lower (max-width: 456px) {
-  .cb-title small span { display: none; }
+  .cb-title small { -webkit-line-clamp: 1; }
   .cb-portrait .bot-avatar-ring { max-width: 32px; max-height: 32px; }
   .cb-portrait .bot-avatar-img { width: 100%; height: 100%; }
   .cb-header { gap: 0; }
@@ -486,20 +507,13 @@
 .pk-thought { color: var(--muted); font-size: calc(14px * var(--ts, 1)); line-height: 1.5; }
 .pk-thought svg { flex: none; color: var(--accent-text); }
 .pk-thought svg * { transform-box: fill-box; transform-origin: center; }
+/* One cue per active turn. The status and the first text stay readable
+   from the first frame; neither rows nor the whole transcript fade in. */
+.assistant-pane-root .asst-chat-column.is-first-msg-entering { animation: none; }
 .pk-thought-face { animation: cb-thought 2.8s ease-in-out infinite; }
-.pk-thought-eyes { animation: cb-blink 3.6s ease-in-out infinite; }
-.pk-thought-glint { animation: cb-glint 2.8s ease-in-out infinite; }
 @keyframes cb-thought {
   0%, 100% { transform: translateY(0); }
   42% { transform: translateY(-1.5px); }
-}
-@keyframes cb-blink {
-  0%, 45%, 51%, 100% { transform: scaleY(1); }
-  48% { transform: scaleY(.12); }
-}
-@keyframes cb-glint {
-  0%, 100% { transform: scale(.72) rotate(-12deg); opacity: .45; }
-  44% { transform: scale(1) rotate(4deg); opacity: 1; }
 }
 .pk-trace-motion > div { display: flow-root; }
 .assistant-pane-root[data-conversation] :is(.pk-trace-motion .ctv-ds-head-btn, .pk-trace-motion .ctv-ds-row,
@@ -508,16 +522,23 @@
   min-width: 44px;
 }
 .assistant-pane-root[data-conversation] .asst-msg-meta .asst-save-task-link { justify-content: center; }
-.pk-trace-motion .ctv-root.is-live .ctv-ds-row-live-dot {
+/* The trace header takes over from the waiting icon. Detail rows remain
+   readable without their own loops or invisible highlight sweeps. */
+.pk-trace-motion .ctv-shimmer-decor { display: none; }
+.pk-trace-motion .ctv-root .ctv-ds-row-live-dot,
+.pk-trace-motion .ctv-root .ctv-ds-footer.is-live .ctv-ds-footer-ic { animation: none; }
+.pk-trace-motion :where(.ctv-root.is-live) .ctv-ds-head-btn > .ctv-ds-row-live-dot {
   animation: cb-breathe 2.4s ease-in-out infinite;
   background: var(--accent-text);
 }
 @keyframes cb-breathe {
-  0%, 100% { transform: scale(.9); opacity: .52; }
-  50% { transform: scale(1); opacity: 1; }
+  0%, 100% { transform: scale(.82); }
+  50% { transform: scale(1); }
 }
 
-:root:is([data-window-hidden="1"], [data-window-idle="1"], [data-app-focused="false"], [data-idle], [data-calm]),
+:root:is([data-window-hidden="1"], [data-window-idle="1"], [data-window-inactive="true"],
+  [data-app-focused="false"], [data-idle], [data-calm], [data-blurred], [data-user-idle]),
+.chat-pane-layer.is-hidden,
 .v3-tab-layer.is-hidden,
 .assistant-pane-root[inert] {
   & :is(.pk-thought *, .cb-spin, .cb-portrait, .pk-trace-motion .ctv-ds-row-live-dot) {
@@ -525,7 +546,8 @@
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  :is(.pk-thought *, .cb-spin, .cb-portrait, .pk-trace-motion .ctv-ds-row-live-dot) { animation: none; }
+  :is(.pk-thought *, .cb-spin, .cb-portrait, .pk-trace-motion .ctv-root .ctv-ds-row-live-dot) { animation: none; }
+  .asst-exec-chain, .pk-trace-motion * { transition-property: none; }
   .cb-modal.pk-dialog { animation: none; }
 }
 

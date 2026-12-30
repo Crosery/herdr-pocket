@@ -116,6 +116,12 @@ export interface PortalPulseMessage {
   mode: PortalQualityMode;
   parked?: boolean;
   refining?: boolean;
+  /** True only when host capture recently completed and confirmed healthy/unchanged. */
+  captureHealthy?: boolean;
+  /** True when host capture is currently blocked/stalled without completing a sample. */
+  captureStalled?: boolean;
+  /** Elapsed duration (ms) of the blocked host capture when `captureStalled` is true. */
+  captureStalledMs?: number;
   at: number;
 }
 
@@ -197,6 +203,11 @@ export function sanitizePortalPulseMessage(raw: unknown): PortalPulseMessage | n
     mode,
     ...(typeof obj.parked === "boolean" ? { parked: obj.parked } : {}),
     ...(typeof obj.refining === "boolean" ? { refining: obj.refining } : {}),
+    ...(typeof obj.captureHealthy === "boolean" ? { captureHealthy: obj.captureHealthy } : {}),
+    ...(typeof obj.captureStalled === "boolean" ? { captureStalled: obj.captureStalled } : {}),
+    ...(typeof obj.captureStalledMs === "number" && Number.isFinite(obj.captureStalledMs)
+      ? { captureStalledMs: Math.max(0, Math.floor(obj.captureStalledMs)) }
+      : {}),
     at,
   };
 }

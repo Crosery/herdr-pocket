@@ -4,9 +4,9 @@
  *
  * ZERO `readFileSync` on `.tsx`/`.jsx`/`.css`. Boots real Desktop UI surfaces in Headless Chromium
  * across Light & Dark themes:
- * 1. Topbar partner icon -> accessible `伙伴`, real phone partner page and visible `伙伴` tab, 0 retired wording.
+ * 1. Three desktop tabs -> phone ear -> accessible `伙伴` tab and real partner page, 0 retired wording.
  * 2. Companion Side Card (`AssistantDotCompanionCard`) -> `连接` & `伙伴`, 0 `data-compat-label`.
- * 3. Abilities / Plugins / Tools / Social drawers (`PureAssistantStage`) -> `连接`, `前往扩展市场`, 0 `社交账号`.
+ * 3. Abilities / Plugins / Tools drawers + phone account management (`PureAssistantStage`) -> `连接`, `前往扩展市场`, 0 `社交账号`.
  * 4. Tea House Full Stage (`TeaHouseFullStage` — both empty-shell init & ready states) + `TeaHouseModals`
  *    + `TeaHouseFriendConfirmModal` (both `收到伙伴邀请` enable guide & `确认添加好友` confirmation).
  * 5. Experimental Settings (`ExperimentalPane`) -> `伙伴（实验性）`, 0 `data-compat-label`.
@@ -49,10 +49,17 @@ describe("P0 TICK-B8: Desktop Rename Partner & Connections Zero Residue (Real Ch
       import { createRoot } from "react-dom/client";
       import * as Tooltip from "@radix-ui/react-tooltip";
       import "./src/styles/tokens.css";
+      import "./src/styles/shell.css";
       import "./src/styles/app.css";
       import "./src/styles/settings-frame.css";
       import "./src/styles/tea-house.css";
       import "./src/styles/assistant-phone.css";
+      import "./src/styles/ui-flagship-polish.css";
+      import "./src/styles/radio-tokens.css";
+      import "./src/styles/radio-phone.css";
+      import "./src/styles/radio-hud.css";
+      import "./src/styles/radio-command.css";
+      import "./src/styles/radio-pages.css";
       import "./src/styles/plugin-media.css";
       import { ToastProvider } from "./src/components/PocketUI";
       import { AssistantHeader, PureAssistantStage } from "./src/components/PureAssistantStage";
@@ -193,7 +200,9 @@ describe("P0 TICK-B8: Desktop Rename Partner & Connections Zero Residue (Real Ch
             <ToastProvider>
               <div data-testid="b8-rename-root" data-surface={surface} style={{ height: "100vh", display: "flex", flexDirection: "column" }}>
                 {surface === "stage" ? (
-                  <PureAssistantStage />
+                  <div className="v3">
+                    <div className="v3-work"><div className="v3-stage-surface is-assistant-enter"><PureAssistantStage /></div></div>
+                  </div>
                 ) : surface === "card" ? (
                   <>
                     <AssistantHeader
@@ -203,10 +212,6 @@ describe("P0 TICK-B8: Desktop Rename Partner & Connections Zero Residue (Real Ch
                       selectSpace={() => undefined}
                       openTasks={() => undefined}
                       onCall={() => undefined}
-                      teaHouseEnabled
-                      teaStageOpen={false}
-                      teaUnread={2}
-                      onSelectTeaHouse={() => undefined}
                     />
                     <AssistantDotCompanionCard
                       motionPhase="open"
@@ -338,65 +343,168 @@ describe("P0 TICK-B8: Desktop Rename Partner & Connections Zero Residue (Real Ch
     for (const theme of ["light", "dark"] as const) {
       await cdp.evalJson(`document.documentElement.setAttribute('data-theme', ${JSON.stringify(theme)})`);
 
-      // Surface 1 & 3: PureAssistantStage (Topbar + Abilities + Plugins + Social + Tools drawers)
+      // Surface 1 & 3: real toolbar, phone and abilities. Exercise the public
+      // controls rather than injecting a route or synthesizing a keyboard event.
       await cdp.setViewport(1440, 900);
       await cdp.evalJson(`window.__SET_SURFACE__('stage'); window.__SET_TEA_MODAL_STATE__('ready');`);
-      await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"assistant-teahouse-btn\"]'))");
-      await auditDomClean(`${theme}/stage`);
-      // The compact icon replaces the old inline label, not the accessible name or the visible destination.
       const session = cdp;
-      const togglePartners = async (pressed: boolean) => {
-        const target = await session.evalJson<{ x: number; y: number; label: string; title: string; ready: boolean }>(`(() => {
-          const btn = document.querySelector('.v3-asst-topbar [data-testid="assistant-teahouse-btn"]');
+      const capture = async (label: string) => {
+        const dir = process.env.P0_TEA_SCREENSHOT_DIR;
+        if (!dir) return;
+        const { data } = await session.send("Page.captureScreenshot", { format: "png" });
+        fs.writeFileSync(path.join(dir, `phone-${label}-${theme}.png`), Buffer.from(data, "base64"));
+      };
+      const byId = (id: string) => `[data-testid="${id}"]`;
+      const shell = byId("assistant-phone-shell");
+      const locate = async (id: string) => {
+        const selector = byId(id);
+        await session.waitFor(`document.querySelector('${selector}:not(:disabled)')?.getClientRects().length`);
+        const target = await session.evalJson<{ x: number; y: number; ready: boolean }>(`(async () => {
+          const btn = document.querySelector('${selector}');
+          await document.fonts.ready;
+          await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+          for (let el = btn; el; el = el.parentElement) {
+            await Promise.allSettled(el.getAnimations().filter(a => Number.isFinite(a.effect?.getComputedTiming().endTime)).map(a => a.finished));
+          }
+          // Only the abilities list needs to scroll; never displace an enclosing phone shell.
+          if (btn.closest('[data-testid="assistant-abilities-space"]')) {
+            btn.scrollIntoView({block:"center",inline:"nearest",behavior:"instant"});
+          }
+          await new Promise(r => requestAnimationFrame(r));
           const r = btn.getBoundingClientRect();
           const x = r.left + r.width / 2, y = r.top + r.height / 2;
-          return { x, y, label: btn.getAttribute("aria-label"), title: btn.title,
-            ready: btn.contains(document.elementFromPoint(x, y)) && r.width > 0 && r.height > 0 &&
+          const hit = document.elementFromPoint(x, y);
+          return { x, y, width:r.width, height:r.height, hit:hit?.dataset.testid || hit?.className,
+            phone:btn.closest(".ap-shell")?.getBoundingClientRect().toJSON(),
+            ready: btn.contains(hit) && r.width > 0 && r.height > 0 &&
               r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight };
         })()`);
-        assert.equal(target.label, "伙伴", `${theme}/stage: accessible name must be 伙伴`);
-        assert.equal(target.title, "伙伴", `${theme}/stage: hover title must be 伙伴`);
-        assert.equal(target.ready, true, `${theme}/stage: partner launcher must be visible and clickable`);
-        for (const type of ["mousePressed", "mouseReleased"]) {
+        assert.equal(target.ready, true, `${theme}/${id}: must be visible and clickable ${JSON.stringify(target)}`);
+        return target;
+      };
+      const click = async (id: string, accessibleName?: string) => {
+        const selector = byId(id);
+        const target = await locate(id);
+        if (accessibleName) {
+          const { root } = await session.send("DOM.getDocument");
+          const { nodeId } = await session.send("DOM.querySelector", { nodeId: root.nodeId, selector });
+          const { nodes } = await session.send("Accessibility.getPartialAXTree", { nodeId, fetchRelatives: false });
+          assert.equal(nodes[0].role.value, "button");
+          assert.equal(nodes[0].name.value, accessibleName);
+          assert.equal(await session.evalJson(`document.querySelector('${selector}').innerText.trim()`), accessibleName);
+        }
+        for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
           await session.send("Input.dispatchMouseEvent", { type, x: target.x, y: target.y, button: "left", clickCount: 1 });
         }
-        await session.waitFor(`document.querySelector('[data-testid="assistant-teahouse-btn"]')?.getAttribute('aria-pressed') === '${pressed}'`);
       };
-      await togglePartners(true);
-      await cdp.waitFor(`document.querySelector('[data-testid="assistant-phone-partners"] [data-testid="phone-self-card"]')`);
+      await cdp.waitFor(`document.querySelector('${byId("assistant-phone-ear")}')`);
+      await auditDomClean(`${theme}/stage`);
+      assert.deepEqual(await cdp.evalJson(`[...document.querySelectorAll('.v3-asst-switcher button')].map(b => [b.ariaLabel, b.title])`),
+        ["对话", "记忆", "能力"].map(label => [label, label]));
+      assert.equal(await cdp.evalJson(`document.querySelectorAll('[data-testid="assistant-teahouse-btn"]').length`), 0);
+      await click("assistant-phone-ear");
+      await cdp.waitFor(`document.querySelector('${shell} ${byId("assistant-phone-tab-messages")}[aria-current="page"]')`);
+      await click("assistant-phone-tab-partners", "伙伴");
+      await cdp.waitFor(`document.querySelector('${shell} [data-testid="assistant-phone-partners"] [data-testid="phone-self-card"]')`);
       const phoneSnap = await auditDomClean(`${theme}/partner-phone`);
       assert.ok(phoneSnap.text.includes("伙伴"), `${theme}/stage: phone must show 伙伴`);
       assert.equal(await cdp.evalJson(`document.querySelector('[data-testid="assistant-phone-tab-partners"][aria-current="page"]')?.innerText.trim()`), "伙伴");
-      await togglePartners(false);
-      await cdp.waitFor(`!document.querySelector('[data-testid="assistant-phone-partners"]')`);
+      await capture("partners");
+      await click("assistant-phone-collapse-btn");
+      await cdp.waitFor(`!document.querySelector('${shell}') && document.querySelector('${byId("assistant-phone-ear")}')`);
 
-      await cdp.evalJson(`document.querySelector('[data-testid="assistant-abilities-btn"]')?.click()`);
+      await click("assistant-abilities-btn");
       await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"assistant-abilities-space\"]'))");
       const abSnap = await auditDomClean(`${theme}/abilities`);
       assert.ok(abSnap.text.includes("连接"), `${theme}/abilities: abilities drawer must show 连接`);
 
-      await cdp.evalJson(`document.querySelector('[data-testid="assistant-plugins-open-btn"]')?.click()`);
+      await click("assistant-plugins-open-btn");
       await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"assistant-plugins-space\"]'))");
       const plSnap = await auditDomClean(`${theme}/assistant-plugins`);
       assert.ok(plSnap.text.includes("前往扩展市场"), `${theme}/assistant-plugins: footer must show concise 前往扩展市场`);
       assert.equal(plSnap.text.includes("共 15 个官方标准插件"), false, `${theme}/assistant-plugins: tutorial banner must be deleted`);
 
-      await cdp.evalJson(`document.querySelector('[data-testid="assistant-drawer-back-btn"]')?.click()`);
+      await click("assistant-drawer-back-btn");
       await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"assistant-tools-open-btn\"]'))");
-      await cdp.evalJson(`document.querySelector('[data-testid="assistant-tools-open-btn"]')?.click()`);
+      await click("assistant-tools-open-btn");
       await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"assistant-tools-panel\"]'))");
       await auditDomClean(`${theme}/tools`);
 
-      await cdp.evalJson(`document.querySelector('[data-testid="assistant-drawer-back-btn"]')?.click()`);
-      await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"assistant-space-tab-connectors\"]'))");
-      await cdp.evalJson(`document.querySelector('[data-testid="assistant-space-tab-connectors"]')?.click()`);
-      await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"assistant-connector-space\"]'))");
-      const socialSnap = await auditDomClean(`${theme}/social`);
-      assert.ok(socialSnap.text.includes("连接"), `${theme}/social: drawer title must show 连接`);
+      await click("assistant-drawer-back-btn");
+      await click("assistant-space-tab-connectors");
+      const hub = `${shell} ${byId("phone-source-hub")}`;
+      await cdp.waitFor(`document.querySelector('${hub}') && document.querySelector('${shell} ${byId("assistant-phone-tab-sources")}[aria-current="page"]')`);
+      const sources = await auditDomClean(`${theme}/phone-sources`);
+      assert.ok(sources.text.includes("连接"), `${theme}/sources: phone must show 连接`);
+      await click("phone-add-connection");
+      await cdp.waitFor(`document.querySelector('${shell} ${byId("assistant-connector-space")}')`);
+      assert.equal(await cdp.evalJson(`document.querySelectorAll('${byId("assistant-connector-space")}').length`), 1);
+      const socialSnap = await auditDomClean(`${theme}/phone-connection`);
+      await capture("connections");
+      assert.ok(socialSnap.text.includes("连接"), `${theme}/social: phone must show 连接`);
+      await click("phone-source-setup-back");
+      await cdp.waitFor(`document.querySelector('${hub}') && !document.querySelector('${byId("assistant-connector-space")}')`);
+      await click("phone-command-back");
+      await cdp.waitFor(`!document.querySelector('${shell}') && document.querySelector('${byId("assistant-abilities-space")}')`);
+
+      // Repeat the handoff through both profile shortcuts. A long form may
+      // scroll inside the screen, but no control may spill outside the phone.
+      await click("assistant-profile-toggle");
+      const profile = byId("assistant-dot-companion-card");
+      await cdp.waitFor(`document.querySelector('${profile}[data-motion="open"]')`);
+      if (!await cdp.evalJson(`Boolean(document.querySelector('${profile} details.rc-tools')?.open)`)) {
+        await click("dot-utility-toggle");
+      }
+      await locate("dot-desktop-notify-toggle");
+      await capture("profile");
+      for (const [shortcut, add, form] of [
+        ["dot-subscriptions-btn", "phone-add-subscription", "assistant-add-source-inline"],
+        ["dot-connectors-btn", "phone-add-connection", "social-account-inline-form"],
+      ]) {
+        await click(shortcut);
+        await cdp.waitFor(`document.querySelector('${hub}:not([hidden])') && document.querySelector('${profile} ${byId(shortcut)}[aria-current="page"]')`);
+        await click(add);
+        if (form === "social-account-inline-form") await click("social-account-add-btn");
+        const formSelector = byId(form);
+        await cdp.waitFor(`document.querySelector('${shell} .ap-screen ${formSelector}')?.getClientRects().length`);
+        await capture(form);
+        const audit = await cdp.evalJson(`(async()=>{
+          const form = document.querySelector('${formSelector}');
+          const screen = form.closest(".ap-screen");
+          const bounds = screen.getBoundingClientRect();
+          const controls = [...form.querySelectorAll("input,button,textarea")];
+          const misses = [];
+          for (const control of controls) {
+            control.scrollIntoView({block:"nearest",inline:"nearest",behavior:"instant"});
+            await new Promise(r => requestAnimationFrame(r));
+            const r = control.getBoundingClientRect();
+            const hit = document.elementFromPoint(r.left+r.width/2, r.top+r.height/2);
+            if (!r.width || !r.height || r.top<bounds.top || r.bottom>bounds.bottom ||
+                r.left<bounds.left || r.right>bounds.right || (!control.disabled && !control.contains(hit))) {
+              misses.push({control:control.dataset.testid || control.tagName, rect:r.toJSON(),hit:hit?.className});
+            }
+          }
+          return {count:document.querySelectorAll('${formSelector}').length,
+            dialogs:document.querySelectorAll('[role="dialog"],[role="alertdialog"],dialog[open]').length,
+            fields:form.querySelectorAll("input").length,misses};
+        })()`);
+        assert.equal(audit.count, 1, form);
+        assert.equal(audit.dialogs, 0, form);
+        assert.ok(audit.fields > 0, form);
+        assert.deepEqual(audit.misses, [], form);
+        await click("phone-source-setup-back");
+        await cdp.waitFor(`document.querySelector('${hub}:not([hidden])') && !document.querySelector('${formSelector}')`);
+        await click("phone-command-back");
+        await cdp.waitFor(`!document.querySelector('${shell}') && document.querySelector('${profile}[data-motion="open"]')`);
+      }
+      await locate("dot-desktop-notify-toggle");
 
       // Surface 2: Companion Side Card
       await cdp.evalJson(`window.__SET_SURFACE__('card')`);
       await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"assistant-dot-companion-card\"]'))");
+      if (!await cdp.evalJson(`Boolean(document.querySelector('[data-testid="assistant-dot-companion-card"] details.rc-tools')?.open)`)) {
+        await click("dot-utility-toggle");
+      }
       const cardSnap = await auditDomClean(`${theme}/side-card`);
       assert.ok(cardSnap.text.includes("伙伴"), `${theme}/side-card: must show 伙伴`);
       assert.ok(cardSnap.text.includes("连接"), `${theme}/side-card: must show 连接`);

@@ -106,13 +106,18 @@ import {
   MemoryDuplicateBanner,
   MemoryInlineEditor,
   MemoryPrivacyNotice,
-  MemoryStudioCategoryBar,
-  MemoryStudioQuickAdd,
   classifyMemoryStudioBucket,
   detectDuplicateMemoryClusters,
   getMemoryStudioBucketLabel,
   type MemoryStudioBucket,
 } from "./AssistantMemoryStudio";
+import {
+  MemoryCompactOverview,
+  MemoryInlineCreateForm,
+  MemoryNeighborsContent,
+  MemoryUnifiedCompactCard,
+  useCompactSingleColumn,
+} from "./MemoryCompactControls";
 import "../../styles/assistant-memory.css";
 import "../../styles/assistant-memory-studio.css";
 
@@ -242,6 +247,8 @@ export function AssistantMemoryPane({
   const [edgeReason, setEdgeReason] = useState<string>("");
   const [savingEdge, setSavingEdge] = useState(false);
   const [pruningStale, setPruningStale] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const compactSingleCol = useCompactSingleColumn(rootRef, drawerMode);
   const [consolidating, setConsolidating] = useState(false);
   const [resetModalOpen, setResetModalOpen] = useState(false);
   const [resetKeepOwnerPinned, setResetKeepOwnerPinned] = useState(true);
@@ -556,6 +563,8 @@ export function AssistantMemoryPane({
   }, [selectedNode, state.nodes]);
 
   const openCreateModal = () => {
+    setInlineEditing(false);
+    setAddingEdge(false);
     setEditingNodeId(null);
     setDraft(emptyDraft());
     setEditorMode("create");
@@ -588,6 +597,8 @@ export function AssistantMemoryPane({
           authority: "owner",
         });
         setSelectedId(created.node.id);
+        setInlineEditing(false);
+        setAddingEdge(false);
         toast("已保存记忆");
       } else if (editingNodeId) {
         const original = nodeById.get(editingNodeId);
@@ -632,6 +643,8 @@ export function AssistantMemoryPane({
     try {
       await deleteAssistantMemory(deletingNode.id);
       if (selectedId === deletingNode.id) setSelectedId(null);
+      setInlineEditing(false);
+      setAddingEdge(false);
       setDeletingNode(null);
       toast("已删除");
     } catch (err) {
@@ -713,7 +726,7 @@ export function AssistantMemoryPane({
   ];
 
   return (
-    <div className="amm-root" data-testid="assistant-memory-pane">
+    <div ref={rootRef} className="amm-root" data-testid="assistant-memory-pane">
       {/* Single compact toolbar: Search + List/Graph switch + Refresh + New */}
       <div className="amm-toolbar">
         <div className="amm-search-wrap">
@@ -759,114 +772,74 @@ export function AssistantMemoryPane({
         <PocketIconButton size="sm" tooltip="刷新" disabled={state.loading} onClick={() => void loadAssistantMemories()}>
           <RefreshCw size={14} />
         </PocketIconButton>
-        <PocketButton size="sm" variant="primary" data-testid="memory-create-btn" onClick={openCreateModal}>
-          <Plus size={14} /><span>新建</span>
+        <PocketButton
+          size="sm"
+          variant="primary"
+          data-testid="memory-create-btn"
+          onClick={() => {
+            if (!drawerMode && editorMode === "create") setEditorMode("closed");
+            else openCreateModal();
+          }}
+        >
+          <Plus size={14} /><span>{!drawerMode && editorMode === "create" ? "收起" : "新建"}</span>
         </PocketButton>
       </div>
 
-      {/* Quiet secondary bar & studio workbench: full-page Settings mode only (drawer uses 2-level portrait directory) */}
+      {/* Single in-place create form & collapsed 1-line overview in full-page Settings mode */}
       {!drawerMode ? (
         <>
-          <MemoryStudioQuickAdd onCreated={(nodeId) => { setSelectedId(nodeId); setStudioBucket("all"); setFilter("all"); setInlineEditing(false); }} />
-          <MemoryStudioCategoryBar bucket={studioBucket} counts={studioBucketCounts} autoMemoryEnabled={autoMemoryEnabled} onSelect={(next) => { setStudioBucket(next); setViewMode("list"); }} />
+          {editorMode === "create" ? (
+            <MemoryInlineCreateForm
+              draft={draft}
+              saving={savingForm}
+              onChangeDraft={(updater) => setDraft((prev) => ({ ...prev, ...updater(prev) }))}
+              onSubmit={() => void submitForm()}
+              onCancel={() => { if (!savingForm) setEditorMode("closed"); }}
+            />
+          ) : null}
           {utilizationStats.total > 0 ? (
-            <section className="amm-hitrate-hero" data-testid="memory-hitrate-hero" aria-label="记忆命中率概览">
-              <div className="amm-hitrate-card" data-testid="memory-stat-hitrate">
-                <span className="amm-hitrate-label">整体命中率</span>
-                <strong className="amm-hitrate-value mono" data-testid="memory-utilization-rate-pct">{utilizationStats.utilizationRatePct}%</strong>
-                <span className="amm-hitrate-sub mono">采用 {utilizationStats.totalUseful} 次 · 召回 {utilizationStats.totalRecalls} 次</span>
-              </div>
-              <div className="amm-hitrate-card" data-testid="memory-stat-effective">
-                <span className="amm-hitrate-label">高效采用</span>
-                <strong className="amm-hitrate-value mono">{utilizationStats.highHitNodes} / {utilizationStats.activeNodes}</strong>
-                <span className="amm-hitrate-sub">
-                  实际采用 {utilizationStats.usefulNodes}/{utilizationStats.activeNodes} 条（{utilizationStats.effectivePct}%） · 曾被召回 {utilizationStats.ratePct}%（{utilizationStats.recalled}/{utilizationStats.activeNodes}）
-                </span>
-              </div>
-              <div className="amm-hitrate-card" data-testid="memory-stat-distribution">
-                <span className="amm-hitrate-label">命中分布</span>
-                <div className="amm-hitrate-dist-row">
-                  <button type="button" className={`amm-hitrate-chip${filter === "high_hit" ? " is-active" : ""}`} data-testid="memory-quick-high-hit" onClick={() => { handleClearSearch(); setStudioBucket("all"); setFilter("high_hit"); setSortBy("useful_desc"); }}>
-                    <span>高命中</span><span className="mono">{utilizationStats.highHitNodes}</span>
-                  </button>
-                  <button type="button" className={`amm-hitrate-chip${filter === "needs_verification" ? " is-active" : ""}`} data-testid="memory-quick-needs-verification" onClick={() => { handleClearSearch(); setStudioBucket("all"); setFilter("needs_verification"); setSortBy("recall_desc"); }}>
-                    <span>待验证</span><span className="mono">{utilizationStats.needsVerificationNodes}</span>
-                  </button>
-                  <button type="button" className={`amm-hitrate-chip${filter === "never_recalled" ? " is-active" : ""}`} data-testid="memory-quick-never-recalled" onClick={() => { handleClearSearch(); setStudioBucket("all"); setFilter("never_recalled"); setSortBy("default"); }}>
-                    <span>尚未召回</span><span className="mono">{utilizationStats.neverRecalled}</span>
-                  </button>
+            <MemoryCompactOverview
+              totalNodes={totalNodes}
+              totalEdges={totalEdges}
+              engineTooltip={engineTooltip}
+              utilizationStats={utilizationStats}
+              filter={filter}
+              filterItems={filterItems}
+              onSelectFilter={(next) => setFilter(next)}
+              studioBucket={studioBucket}
+              studioBucketCounts={studioBucketCounts}
+              autoMemoryEnabled={autoMemoryEnabled}
+              onSelectBucket={(next) => { setStudioBucket(next); setViewMode("list"); }}
+              sortBy={sortBy}
+              sortOptions={MEMORY_SORT_OPTIONS}
+              onSelectSort={(next) => setSortBy(next)}
+              maintenanceBar={
+                <div className="amm-util-bar" data-testid="memory-utilization-bar">
+                  <div className="amm-util-metrics">
+                    <span>长期沉淀 <strong>{utilizationStats.durable}</strong>（核心常驻 {utilizationStats.coreNodes} · 按需 {utilizationStats.archivalNodes}）</span>
+                    <span className="amm-util-sep" aria-hidden="true">·</span>
+                    <span>临时动态 <strong>{utilizationStats.transient}</strong></span>
+                    <span className="amm-util-sep" aria-hidden="true">·</span>
+                    <span>实际命中 <strong>{utilizationStats.effectivePct}%</strong></span>
+                  </div>
+                  <div className="amm-util-actions">
+                    {utilizationStats.transient > 0 ? (
+                      <PocketButton size="sm" variant="ghost" data-testid="memory-prune-stale-btn" disabled={pruningStale} onClick={() => void handlePruneStale()}>
+                        <span>{pruningStale ? "归档中…" : "归档过期动态"}</span>
+                      </PocketButton>
+                    ) : null}
+                    <PocketButton size="sm" variant="ghost" data-testid="memory-consolidate-btn" disabled={consolidating} onClick={() => void handleConsolidate()}>
+                      <span>{consolidating ? "整理中…" : "睡眠整理"}</span>
+                    </PocketButton>
+                    <PocketButton size="sm" variant="ghost" data-testid="memory-reset-btn" disabled={resetting} onClick={() => setResetModalOpen(true)}>
+                      <span>清空重建</span>
+                    </PocketButton>
+                  </div>
                 </div>
-                <span className="amm-hitrate-sub">点按快速按命中效率筛选</span>
-              </div>
-            </section>
+              }
+            />
           ) : null}
           <MemoryDuplicateBanner clusters={duplicateClusters} busy={mergingDuplicates} onMergeAll={() => void handleMergeDuplicates()} onSelectNode={(id) => { setSelectedId(id); setStudioBucket("all"); setFilter("all"); setInlineEditing(false); }} />
-
-          <div className="amm-subbar">
-            <div className="amm-filters" role="group" aria-label="筛选记忆">
-              {filterItems.map((opt) => {
-                const active = filter === opt.id;
-                return (
-                  <button key={opt.id} type="button" className={`amm-filter-tab${active ? " is-active" : ""}`} aria-pressed={active} data-testid={`memory-filter-${opt.id}`} onClick={() => setFilter(opt.id)}>
-                    <span>{opt.label}</span><span className="amm-filter-count">{opt.count}</span>
-                  </button>
-                );
-              })}
-            </div>
-            <div className="amm-subbar-right">
-              <div className="amm-sort-wrap" data-testid="memory-sort-select">
-                <PocketSelect size="sm" ariaLabel="按命中效率排序" value={sortBy} options={[...MEMORY_SORT_OPTIONS]} onValueChange={(next) => setSortBy(next as MemorySortKey)} />
-              </div>
-              <span className="amm-quiet-summary" data-testid="memory-stats-summary" title={`云端记忆同步 · ${engineTooltip}`}>
-                {`${totalNodes} 条记忆 · ${totalEdges} 关联`}
-              </span>
-            </div>
-          </div>
-
-          {utilizationStats.total > 0 ? (
-            <div className="amm-util-bar" data-testid="memory-utilization-bar">
-              <div className="amm-util-metrics">
-                <span>长期沉淀 <strong>{utilizationStats.durable}</strong>（核心常驻 {utilizationStats.coreNodes} · 按需 {utilizationStats.archivalNodes}）</span>
-                <span className="amm-util-sep" aria-hidden="true">·</span>
-                <span>临时动态 <strong>{utilizationStats.transient}</strong></span>
-                <span className="amm-util-sep" aria-hidden="true">·</span>
-                <span>曾被召回 <strong>{utilizationStats.ratePct}%</strong>（{utilizationStats.recalled}/{utilizationStats.activeNodes}）</span>
-                <span className="amm-util-sep" aria-hidden="true">·</span>
-                <span>实际命中 <strong>{utilizationStats.effectivePct}%</strong></span>
-              </div>
-              <div className="amm-util-actions">
-                {utilizationStats.transient > 0 ? (
-                  <PocketButton
-                    size="sm"
-                    variant="ghost"
-                    data-testid="memory-prune-stale-btn"
-                    disabled={pruningStale}
-                    onClick={() => void handlePruneStale()}
-                  >
-                    <span>{pruningStale ? "归档中…" : "归档过期动态"}</span>
-                  </PocketButton>
-                ) : null}
-                <PocketButton
-                  size="sm"
-                  variant="ghost"
-                  data-testid="memory-consolidate-btn"
-                  disabled={consolidating}
-                  onClick={() => void handleConsolidate()}
-                >
-                  <span>{consolidating ? "整理中…" : "睡眠整理"}</span>
-                </PocketButton>
-                <PocketButton
-                  size="sm"
-                  variant="ghost"
-                  data-testid="memory-reset-btn"
-                  disabled={resetting}
-                  onClick={() => setResetModalOpen(true)}
-                >
-                  <span>清空重建</span>
-                </PocketButton>
-              </div>
-            </div>
-          ) : null}
         </>
       ) : null}
 
@@ -1083,7 +1056,7 @@ export function AssistantMemoryPane({
             </div>
           )
         ) : (
-        <div className={`amm-workspace${drawerMode ? " is-drawer-mode" : ""}`}>
+        <div className={`amm-workspace${drawerMode ? " is-drawer-mode" : ""}${compactSingleCol ? " is-single-col" : ""}`}>
           {drawerMode && !drawerDetailOpen && !isSearchingActive && effectiveCategoryId ? (
             <>
               <div className="amm-dir-subhead" data-testid="memory-dir-subhead">
@@ -1164,29 +1137,82 @@ export function AssistantMemoryPane({
             </div>
           ) : null}
           {filteredNodes.length === 0 ? (
-            <div className="amm-empty-card" data-testid="assistant-memory-list">
-              <span>
+            <div className="amm-empty-card amm-empty-hero" data-testid="assistant-memory-list">
+              <strong className="amm-empty-title">
+                {isSearchingActive
+                  ? "没有找到相关记忆"
+                  : filter !== "all" || studioBucket !== "all"
+                    ? "当前筛选下暂无记忆"
+                    : "还没有长期记忆"}
+              </strong>
+              <span className="amm-empty-sub">
                 {isSearchingActive
                   ? filter !== "all" && state.searchHits.length > 0
                     ? `当前命中筛选下暂无搜索结果（共搜到 ${state.searchHits.length} 条）`
-                    : "没有找到相关记忆"
-                  : filter !== "all"
-                    ? "当前命中筛选下暂无记忆"
-                    : "还没有记录，点右上角「新建」或聊天时让小羊记下"}
+                    : "换个关键词试试，或清空搜索查看全部记忆。"
+                  : filter !== "all" || studioBucket !== "all"
+                    ? "可点下方按钮恢复显示全部记忆。"
+                    : "点上方「新建」手动记下偏好与规则，或聊天时让小羊自动记住。"}
               </span>
               {filter !== "all" || studioBucket !== "all" ? (
                 <PocketButton size="sm" variant="soft" onClick={() => { setFilter("all"); setStudioBucket("all"); }}>
                   {isSearchingActive ? "显示全部结果" : "查看全部"}
                 </PocketButton>
+              ) : !drawerMode && !isSearchingActive ? (
+                <span className="ams-status-pill" data-testid="memory-auto-status-pill">
+                  <span className={`ams-status-dot${autoMemoryEnabled ? " is-on" : ""}`} aria-hidden="true" />
+                  <span>{autoMemoryEnabled ? "自动记忆与注入 · 已开启" : "自动记忆 · 已暂停"}</span>
+                </span>
               ) : null}
             </div>
           ) : (
           <>
           {(!drawerMode || !drawerDetailOpen) ? (
-          <div className="amm-list-col" data-testid="assistant-memory-list">
+          <div className={`amm-list-col${compactSingleCol ? " is-single-col" : ""}`} data-testid="assistant-memory-list">
             {filteredNodes.map((node) => {
                 const selected = !drawerMode && node.id === effectiveSelectedId;
                 const hit = hitByNodeId.get(node.id);
+                if (compactSingleCol && selected) {
+                  return (
+                    <MemoryUnifiedCompactCard
+                      key={node.id}
+                      node={node}
+                      hopBadge={hit ? { hop: hit.hop } : null}
+                      temporalLabel={TEMPORAL_KIND_LABELS[node.temporalKind]}
+                      updatedLabel={formatMemoryTimestamp(node.updatedAt)}
+                      validityLabel={
+                        node.validity === "needs_review" || node.validity === "disputed"
+                          ? { label: VALIDITY_LABELS[node.validity], tone: node.validity === "disputed" ? "blush" : "warn" }
+                          : null
+                      }
+                      inlineEditing={inlineEditing}
+                      onTogglePin={() => void togglePinSelected()}
+                      onToggleEdit={() => setInlineEditing((v) => !v)}
+                      onOpenFullEditModal={() => { setInlineEditing(false); openEditModal(node); }}
+                      onRequestDelete={() => setDeletingNode(node)}
+                      onCloseInlineEdit={() => setInlineEditing(false)}
+                      meta={{
+                        neighbors: selectedNeighbors,
+                        confidenceLabel: formatMemoryPercent(node.confidence),
+                        addingEdge,
+                        edgeTargetId,
+                        edgeTargetOptions,
+                        edgeRelation,
+                        edgeRelationOptions: EDGE_RELATION_OPTIONS,
+                        edgeReason,
+                        savingEdge,
+                        onSelectNeighbor: (otherId) => { setSelectedId(otherId); setAddingEdge(false); setInlineEditing(false); },
+                        onRemoveEdge: (edgeId) => void handleRemoveEdge(edgeId),
+                        onToggleAddEdge: () => (addingEdge ? setAddingEdge(false) : handleOpenAddEdge()),
+                        onChangeTarget: setEdgeTargetId,
+                        onChangeRelation: setEdgeRelation,
+                        onChangeReason: setEdgeReason,
+                        onCancelEdge: () => setAddingEdge(false),
+                        onSaveEdge: () => void handleSaveEdge(),
+                      }}
+                    />
+                  );
+                }
                 const hitBucket = classifyMemoryHitBucket(node);
                 const usagePairText = formatMemoryUsagePair(node);
                 const hitBadgeText = formatMemoryHitRateBadge(node);
@@ -1243,7 +1269,7 @@ export function AssistantMemoryPane({
           </div>
           ) : null}
 
-          {(!drawerMode || drawerDetailOpen) ? (
+          {(!compactSingleCol && (!drawerMode || drawerDetailOpen)) ? (
           <section className="amm-detail-col" data-testid="assistant-memory-detail" aria-label="记忆详情">
             {drawerMode ? (
               <div className="amm-drawer-detail-bar">
@@ -1325,23 +1351,32 @@ export function AssistantMemoryPane({
                 )}
 
                 <div className="amm-detail-usage" data-testid="memory-detail-usage">
-                  <div className="amm-detail-usage-main">
-                    <span className="amm-detail-usage-counts mono">
-                      {formatMemoryUsagePair(selectedNode)}
-                    </span>
-                    <span className={`amm-hit-pill is-${classifyMemoryHitBucket(selectedNode)}`}>
-                      {formatMemoryHitRateBadge(selectedNode)}
-                    </span>
-                  </div>
-                  <div className="amm-detail-usage-times">
-                    <span>
-                      最近采用：{selectedNode.lastUsedAt ? formatMemoryTimestamp(selectedNode.lastUsedAt) : "尚未采用"}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span>
-                      最近召回：{selectedNode.lastRecalledAt ? formatMemoryTimestamp(selectedNode.lastRecalledAt) : "尚未召回"}
-                    </span>
-                  </div>
+                  {normalizeMemoryHitCount(selectedNode.recallCount) === 0 && normalizeMemoryHitCount(selectedNode.usefulCount) === 0 ? (
+                    <div className="amm-detail-usage-main">
+                      <span className="amm-detail-usage-counts mono">{formatMemoryUsagePair(selectedNode)}</span>
+                      <span className="amm-detail-usage-quiet">· 暂无使用记录</span>
+                    </div>
+                  ) : (
+                    <>
+                      <div className="amm-detail-usage-main">
+                        <span className="amm-detail-usage-counts mono">
+                          {formatMemoryUsagePair(selectedNode)}
+                        </span>
+                        <span className={`amm-hit-pill is-${classifyMemoryHitBucket(selectedNode)}`}>
+                          {formatMemoryHitRateBadge(selectedNode)}
+                        </span>
+                      </div>
+                      <div className="amm-detail-usage-times">
+                        <span>
+                          最近采用：{selectedNode.lastUsedAt ? formatMemoryTimestamp(selectedNode.lastUsedAt) : "暂无"}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>
+                          最近召回：{selectedNode.lastRecalledAt ? formatMemoryTimestamp(selectedNode.lastRecalledAt) : "暂无"}
+                        </span>
+                      </div>
+                    </>
+                  )}
                 </div>
 
                 {selectedNode.tags.length > 0 ? (
@@ -1513,91 +1548,32 @@ export function AssistantMemoryPane({
                       <span>关联记忆（{selectedNeighbors.length}）</span>
                     </span>
                     {edgeTargetOptions.length > 0 ? (
-                      <PocketButton
-                        size="sm"
-                        variant="ghost"
-                        data-testid="memory-add-edge-toggle"
-                        onClick={() => (addingEdge ? setAddingEdge(false) : handleOpenAddEdge())}
-                      >
-                        <Plus size={12.5} />
-                        <span>{addingEdge ? "收起" : "添加关联"}</span>
+                      <PocketButton size="sm" variant="ghost" data-testid="memory-add-edge-toggle" onClick={() => (addingEdge ? setAddingEdge(false) : handleOpenAddEdge())}>
+                        <Plus size={12.5} /><span>{addingEdge ? "收起" : "添加关联"}</span>
                       </PocketButton>
                     ) : null}
                   </div>
-
-                  {addingEdge ? (
-                    <div className="amm-edge-picker" data-testid="memory-edge-picker">
-                      <div className="amm-edge-picker-grid">
-                        <PocketSelect
-                          ariaLabel="选择目标记忆"
-                          value={edgeTargetId}
-                          options={edgeTargetOptions}
-                          placeholder="选择记忆"
-                          onValueChange={setEdgeTargetId}
-                        />
-                        <PocketSelect
-                          ariaLabel="选择关联关系"
-                          value={edgeRelation}
-                          options={[...EDGE_RELATION_OPTIONS]}
-                          onValueChange={(v) => setEdgeRelation(v as AssistantMemoryEdgeRelation)}
-                        />
-                      </div>
-                      <PocketInput
-                        value={edgeReason}
-                        onChange={(e) => setEdgeReason(e.target.value)}
-                        placeholder="关联说明（可选）"
-                        aria-label="关联原因"
-                      />
-                      <div className="amm-edge-picker-actions">
-                        <PocketButton size="sm" variant="ghost" onClick={() => setAddingEdge(false)}>
-                          取消
-                        </PocketButton>
-                        <PocketButton
-                          size="sm"
-                          variant="primary"
-                          disabled={savingEdge || !edgeTargetId}
-                          data-testid="memory-edge-save-btn"
-                          onClick={() => void handleSaveEdge()}
-                        >
-                          {savingEdge ? "保存中…" : "确认"}
-                        </PocketButton>
-                      </div>
-                    </div>
-                  ) : null}
-
-                  {selectedNeighbors.length === 0 ? (
-                    <div className="amm-empty-inline">暂无关联记忆</div>
-                  ) : (
-                    <div className="amm-neighbor-list">
-                      {selectedNeighbors.map(({ edge, other }) => (
-                        <div key={edge.id} className="amm-neighbor-row">
-                          <button
-                            type="button"
-                            className="amm-neighbor-pill"
-                            data-testid={`memory-neighbor-${other.id}`}
-                            onClick={() => {
-                              setSelectedId(other.id);
-                              setAddingEdge(false);
-                            }}
-                          >
-                            <span className="amm-neighbor-label">{other.summary || other.fact}</span>
-                            <span className={`amm-neighbor-rel rel-${edge.relation}`}>
-                              {EDGE_RELATION_LABELS[edge.relation]}
-                            </span>
-                            <ArrowUpRight size={12.5} className="amm-neighbor-arrow" />
-                          </button>
-                          <PocketIconButton
-                            size="sm"
-                            tooltip="移除关联"
-                            data-testid={`memory-edge-remove-${edge.id}`}
-                            onClick={() => void handleRemoveEdge(edge.id)}
-                          >
-                            <X size={12.5} />
-                          </PocketIconButton>
-                        </div>
-                      ))}
-                    </div>
-                  )}
+                  <MemoryNeighborsContent
+                    meta={{
+                      neighbors: selectedNeighbors,
+                      addingEdge,
+                      edgeTargetId,
+                      edgeTargetOptions,
+                      edgeRelation,
+                      edgeRelationOptions: EDGE_RELATION_OPTIONS,
+                      edgeRelationLabels: EDGE_RELATION_LABELS,
+                      edgeReason,
+                      savingEdge,
+                      onSelectNeighbor: (otherId) => { setSelectedId(otherId); setAddingEdge(false); },
+                      onRemoveEdge: (edgeId) => void handleRemoveEdge(edgeId),
+                      onToggleAddEdge: () => (addingEdge ? setAddingEdge(false) : handleOpenAddEdge()),
+                      onChangeTarget: setEdgeTargetId,
+                      onChangeRelation: setEdgeRelation,
+                      onChangeReason: setEdgeReason,
+                      onCancelEdge: () => setAddingEdge(false),
+                      onSaveEdge: () => void handleSaveEdge(),
+                    }}
+                  />
                 </div>
                 )}
 
@@ -1819,9 +1795,9 @@ export function AssistantMemoryPane({
 
       {!drawerMode ? <MemoryPrivacyNotice /> : null}
 
-      {/* Create / Edit Memory Modal */}
+      {/* Edit Memory Modal (and Create Modal in drawerMode; full-page Create expands in-place) */}
       <PocketModal
-        open={editorMode !== "closed"}
+        open={editorMode === "edit" || (drawerMode && editorMode === "create")}
         onOpenChange={(nextOpen) => {
           if (!nextOpen && !savingForm) setEditorMode("closed");
         }}

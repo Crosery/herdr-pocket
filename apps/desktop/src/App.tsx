@@ -1,5 +1,6 @@
-import { lazy, Suspense, memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
-import { AlertCircle, AppWindow, Bot, Fingerprint, Laptop, MessageSquare, Moon, QrCode, Server, Settings, Sun, X } from "lucide-react";
+import { promptStatus } from "./lib/agentPromptEvidence";
+import { lazy, Suspense, memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType } from "react";
+import { AlertCircle, AppWindow, Bot, Laptop, MessageSquare, Moon, QrCode, Server, Settings, Sun, X } from "lucide-react";
 import { parsePairLink, parseTeaInviteLink, type IdentityHintResponse, type PairResponse } from "@herdr-pocket/protocol";
 import { overlayStore, PocketBadge, PocketButton, PocketErrorBoundary, PocketInput, PocketModal, ToastProvider, useToast } from "./components/PocketUI";
 import { XiaoyangOrb } from "./components/MascotAndVendor";
@@ -13,6 +14,8 @@ import { AssistantOnboardingModal } from "./components/AssistantOnboardingModal"
 import { BotActivityPanel } from "./components/BotActivityPanel";
 import { ProjectBotDrawer } from "./components/ProjectBotDrawer";
 import { H5InstallAppCard } from "./components/H5InstallAppCard";
+import { H5PasskeyPromptModal } from "./components/H5PasskeyPromptModal";
+import { classifyAccountServerTarget } from "./lib/entryScreenMeta";
 import { TutorialSandboxStage, closeInteractiveTutorialReplay, tutorialReplayStore } from "./components/TutorialSandboxStage";
 import { UpdatePrompt } from "./components/UpdatePrompt";
 import { VoiceHud } from "./components/VoiceInput";
@@ -24,11 +27,17 @@ import {
 } from "./lib/assistant";
 import { useBotCollaborationLifecycle } from "./lib/botLifecycle";
 import { detectPlatform, getHostdStatus, isH5Web, isHarmony, isTauri, loadSession, resolveDocumentPlatformAttr } from "./lib/bridge";
+import { forwardOfficialBrowserReturn, handleOfficialOpenUrl } from "./lib/officialServerAuth";
 import { initH5Pwa } from "./lib/pwa";
 import {
   fetchIdentityHint, inferRelayUrlFromLocation, isPasskeySupported, recognizeWebDevice,
-  reconfirmWithPasskey, registerDevicePasskey, trySilentReconfirm,
+  trySilentReconfirm,
 } from "./lib/h5Identity";
+import {
+  clearFirstRunPasskeyPrompt, firstRunOverlayScopeKey, getFirstRunOverlaySnapshot, getHandledFirstRunAutoOverlays,
+  isFirstRunSessionDeferred, markFirstRunAutoOverlayHandled, queueFirstRunPasskeyPrompt, resetAllFirstRunOverlays,
+  resetFirstRunOverlaysForScope, resolveActiveFirstRunOverlay, subscribeFirstRunOverlay,
+} from "./lib/firstRunOverlayCoordinator";
 import { isMockServer } from "./lib/mock";
 import { native } from "./lib/native";
 import { startTrafficLightSync } from "./lib/trafficLightSync";
@@ -46,7 +55,7 @@ import { hydrateWorkspaceState } from "./lib/workspacePersist";
 import { portalStore } from "./lib/portalClient";
 import { startAutoUpdateChecks } from "./lib/updates";
 import {
-  answerJoinRequest, applyAuthenticatedPairResponse, completePairing, getActiveToken, getJoinRequest,
+  answerJoinRequest, applyAuthenticatedPairResponse, cancelPendingLocalHostPairing, completePairing, getActiveToken, getJoinRequest,
   pairWithLocalHostWithin, pingRelay, setTutorialStatus, signOut, startLocalDirectOnly, startRelayLink, stopRelayLink,
 } from "./lib/relay";
 import { allAgents, applyThemeAttribute, liveStore, settingsStore, spacedTitle, updateSettings } from "./lib/store";
@@ -116,13 +125,12 @@ const MobileCommandPaletteModal = memo(function MobileCommandPaletteModal({
   const pendingActions = assistantStore.use((s) => s.items.filter((i) => i.action?.state === "pending").length);
   const [cmdQuery, setCmdQuery] = useState("");
   const [cmdIndex, setCmdIndex] = useState(0);
-
   useEffect(() => {
     document.getElementById(`cmdk-${cmdIndex}`)?.scrollIntoView({ block: "nearest" });
   }, [cmdIndex]);
 
   const agents = useMemo(() => allAgents(agentsMap).filter((a) => !a.isShell), [agentsMap]);
-  const blockedCount = useMemo(() => agents.filter((a) => a.status === "blocked").length, [agents]);
+  const blockedCount = useMemo(() => agents.filter((a) => promptStatus(a) === "blocked").length, [agents]);
   const cmdMatches = useMemo(() => {
     const kq = cmdQuery.trim().toLowerCase();
     return agents.filter((a) => !kq || spacedTitle(a).toLowerCase().includes(kq) || a.harness.toLowerCase().includes(kq)).slice(0, 8);
@@ -222,6 +230,7 @@ const MobileCommandPaletteModal = memo(function MobileCommandPaletteModal({
 function PocketAppShell() {
   const toast = useToast();
   const server = settingsStore.use((s) => s.server);
+  const deviceId = settingsStore.use((s) => s.deviceId);
   const theme = settingsStore.use((s) => s.theme);
   const textScale = settingsStore.use((s) => s.textScale);
   const uiFontFamily = clientConfigStore.use((s) => s.config.general.fontFamily);
@@ -270,12 +279,13 @@ function PocketAppShell() {
   const [pendingApproveId, setPendingApproveId] = useState<string | null>(null);
   const [approveReq, setApproveReq] = useState<{ id: string; name: string; platform?: string } | null>(null);
   const [approveBusy, setApproveBusy] = useState(false);
-  const [passkeyPrompt, setPasskeyPrompt] = useState<{ server: string; deviceId: string; deviceName: string } | null>(null);
-  const [passkeyBusy, setPasskeyBusy] = useState<"register" | "switch" | null>(null);
-  const [passkeyErr, setPasskeyErr] = useState<string | null>(null);
   // Desktop without a relay: the guide floats over the (empty) shell and can be closed.
   const [firstGuideClosed, setFirstGuideClosed] = useState(false);
-  const [tutorialGraceElapsed, setTutorialGraceElapsed] = useState(false);
+  const [autoSyncGraceElapsed, setAutoSyncGraceElapsed] = useState(false);
+  const autoLoginEpochRef = useRef(0);
+  const overlayCoord = useSyncExternalStore(subscribeFirstRunOverlay, getFirstRunOverlaySnapshot, getFirstRunOverlaySnapshot);
+  const overlayScopeKey = firstRunOverlayScopeKey(server, deviceId);
+  const prevOverlayScopeRef = useRef<string | null>(overlayScopeKey);
   const mobileRef = useRef(mobileLayout);
   mobileRef.current = mobileLayout;
   const tabRef = useRef(tab);
@@ -310,17 +320,26 @@ function PocketAppShell() {
     }
   }, [mobileLayout, tab, workbenchMode]);
 
-  // Give the relay up to 1200ms after boot to send welcome.tutorialStatus so cleared-cache returning users never flash the tutorial.
+  // Reset all first-run overlay state whenever the user signs out so re-pairing starts clean.
   useEffect(() => {
-    if (boot !== "ready" || !server || tutorialStatus !== 0 || tutorialServerSynced) {
-      setTutorialGraceElapsed(false);
-      return;
-    }
-    const t = window.setTimeout(() => setTutorialGraceElapsed(true), 1200);
-    return () => window.clearTimeout(t);
-  }, [boot, server, tutorialServerSynced, tutorialStatus]);
+    const prevScope = prevOverlayScopeRef.current;
+    prevOverlayScopeRef.current = overlayScopeKey;
+    if (boot === "ready" && prevScope && !overlayScopeKey) resetAllFirstRunOverlays();
+  }, [boot, overlayScopeKey]);
 
   const inAssistantView = mobileLayout ? tab === "assistant" : workbenchMode === "assistant";
+  // Give the relay up to 1200ms after boot to send welcome.tutorialStatus & welcome.lifecycle so
+  // cleared-cache returning users never flash the tutorial or out-of-order passkey prompt.
+  useEffect(() => {
+    if (boot !== "ready" || !server || (tutorialServerSynced && (!inAssistantView || lifecycleServerSynced))) {
+      setAutoSyncGraceElapsed(false);
+      return;
+    }
+    const t = window.setTimeout(() => setAutoSyncGraceElapsed(true), 1200);
+    return () => window.clearTimeout(t);
+  }, [boot, inAssistantView, lifecycleServerSynced, server, tutorialServerSynced]);
+  const autoSyncSettled = Boolean((tutorialServerSynced || autoSyncGraceElapsed) && (!inAssistantView || lifecycleServerSynced || autoSyncGraceElapsed));
+
   const phoneOpen = assistantPhoneStore.use(s=>s.open);
   const partnerIntent = teaHouseStore.use(s=>Boolean(s.confirmInvite || s.pendingOpenRoomId || s.inviteEnablePromptUrl));
   const showAutoAssistantOnboarding = !partnerIntent && !phoneOpen && shouldAutoOpenDesktopAssistantOnboarding({
@@ -337,22 +356,28 @@ function PocketAppShell() {
     // Keep reactive dependency on `assistantOnboardingDismissSeq` so local dismissal closes synchronously.
     localDismissed: assistantOnboardingDismissSeq < 0 ? true : undefined,
   });
-  const activeAssistantOnboardingMode: "auto" | "manual" | null = manualAssistantOnboardingOpen
-    ? "manual"
-    : showAutoAssistantOnboarding && !(firstChat && (!assistantCfgLoaded || assistantCfg?.firstConversation))
-      ? "auto"
-      : null;
-
-  const showAutoTutorial = Boolean(
-    boot === "ready" &&
-      server &&
-      !guide &&
-      !tutorialReplayOpen && !partnerIntent && !(phoneOpen && phoneNavigationStore.get().page?.kind === "room") &&
-      !activeAssistantOnboardingMode && !(firstChat && showAutoAssistantOnboarding) &&
-      tutorialStatus === 0 &&
-      (tutorialServerSynced || tutorialGraceElapsed),
+  const autoAssistantEligible = Boolean(showAutoAssistantOnboarding && !(firstChat && (!assistantCfgLoaded || assistantCfg?.firstConversation)));
+  const autoTutorialEligible = Boolean(
+    boot === "ready" && server && !guide && !partnerIntent &&
+    !(phoneOpen && phoneNavigationStore.get().page?.kind === "room") &&
+    !(firstChat && showAutoAssistantOnboarding) && tutorialStatus === 0 && (tutorialServerSynced || autoSyncGraceElapsed),
   );
-  const activeTutorialMode = tutorialReplayOpen ? "replay" : showAutoTutorial ? "auto" : null;
+  const pendingPasskeyMatchesScope = Boolean(
+    overlayCoord.pendingPasskey && overlayScopeKey &&
+    firstRunOverlayScopeKey(overlayCoord.pendingPasskey.server, overlayCoord.pendingPasskey.deviceId) === overlayScopeKey,
+  );
+  const activeFirstRunOverlay = resolveActiveFirstRunOverlay({
+    bootReady: boot === "ready", scopeKey: overlayScopeKey, guideOpen: Boolean(guide),
+    manualAssistantOnboardingOpen, tutorialReplayOpen,
+    autoAssistantOnboardingEligible: autoAssistantEligible, autoTutorialEligible,
+    autoPasskeyEligible: pendingPasskeyMatchesScope, autoSyncSettled,
+    sessionDeferred: isFirstRunSessionDeferred(overlayCoord, overlayScopeKey),
+    handledAutoKinds: getHandledFirstRunAutoOverlays(overlayCoord, overlayScopeKey),
+  });
+  const activeAssistantOnboardingMode: "auto" | "manual" | null =
+    activeFirstRunOverlay === "assistant_onboarding_manual" ? "manual" : activeFirstRunOverlay === "assistant_onboarding" ? "auto" : null;
+  const activeTutorialMode = activeFirstRunOverlay === "tutorial_replay" ? "replay" : activeFirstRunOverlay === "tutorial" ? "auto" : null;
+  const passkeyModalOpen = activeFirstRunOverlay === "passkey";
 
   useEffect(() => {
     if (boot === "loading") {
@@ -408,11 +433,12 @@ function PocketAppShell() {
   }, [activeTutorialMode]);
 
   const maybePromptH5Passkey = useCallback((pairedServer: string, res?: PairResponse | null) => {
+    const nextScope = firstRunOverlayScopeKey(pairedServer, res?.device.id ?? settingsStore.get().deviceId);
+    resetFirstRunOverlaysForScope(nextScope);
     if (!isH5Web() || !res || res.device.passkeyLinked || isMockServer(pairedServer) || !isPasskeySupported()) {
       return;
     }
-    setPasskeyErr(null);
-    setPasskeyPrompt({ server: pairedServer, deviceId: res.device.id, deviceName: res.device.name });
+    queueFirstRunPasskeyPrompt({ server: pairedServer, deviceId: res.device.id, deviceName: res.device.name });
   }, []);
 
   useEffect(() => {
@@ -536,7 +562,7 @@ function PocketAppShell() {
     }
     const dispatchOpenUrl = (url: string) => {
       const clean = url.trim();
-      if (!clean) return;
+      if (!clean || handleOfficialOpenUrl(clean)) return;
       if (parseTeaInviteLink(clean)) {
         void handleIncomingTeaInviteUrl(clean).catch((e) => {
           toast((e as Error).message || "邀请链接已失效或过期", true);
@@ -557,9 +583,7 @@ function PocketAppShell() {
     const drainNativeOpenUrls = () => {
       if (!isTauri()) return;
       void native.takePendingOpenUrls().then((urls) => {
-        for (const u of urls) {
-          dispatchOpenUrl(u);
-        }
+        for (const u of urls) dispatchOpenUrl(u);
       }).catch(() => {});
     };
     window.__POCKET_OPEN_URL__ = dispatchOpenUrl;
@@ -688,7 +712,8 @@ function PocketAppShell() {
         const saved = await loadSession();
         if (!alive) return;
         if (saved) {
-          updateSettings({ server: saved.server, deviceId: saved.deviceId, deviceName: saved.deviceName, lastServer: saved.lastServer ?? saved.server });
+          const persistedLast = saved.lastServer && !isMockServer(saved.lastServer) ? saved.lastServer : !isMockServer(saved.server) ? saved.server : undefined;
+          updateSettings({ server: saved.server, deviceId: saved.deviceId, deviceName: saved.deviceName, ...(persistedLast ? { lastServer: persistedLast } : {}) });
           startRelayLink(saved.server, saved.token);
           setBoot("ready");
           return;
@@ -718,7 +743,8 @@ function PocketAppShell() {
       const s = await loadSession();
       if (!alive) return;
       if (s) {
-        updateSettings({ server: s.server, deviceId: s.deviceId, deviceName: s.deviceName, lastServer: s.lastServer ?? s.server });
+        const persistedLast = s.lastServer && !isMockServer(s.lastServer) ? s.lastServer : !isMockServer(s.server) ? s.server : undefined;
+        updateSettings({ server: s.server, deviceId: s.deviceId, deviceName: s.deviceName, ...(persistedLast ? { lastServer: persistedLast } : {}) });
         startRelayLink(s.server, s.token);
         setBoot("ready");
         return;
@@ -731,20 +757,21 @@ function PocketAppShell() {
         return;
       }
       startLocalDirectOnly();
+      const attemptEpoch = ++autoLoginEpochRef.current;
       setBoot("auto");
       try {
         await pairWithLocalHostWithin(8000);
-        if (!alive) return;
+        if (!alive || autoLoginEpochRef.current !== attemptEpoch) return;
         toast(`已用这台电脑的 atma 登录连上 ${(local.server ?? "").replace(/^https?:\/\//, "")}`);
         logger.info("startup", "connected through the local herdr-pocket login");
         if (!firstChat && settingsStore.get().onboarding !== "done") setGuide({ step: "phone", error: null });
       } catch (err) {
-        if (!alive) return;
+        if (!alive || autoLoginEpochRef.current !== attemptEpoch) return;
         const msg = (err as Error).message;
         logger.warn("startup", `automatic local login failed: ${msg}`);
         startLocalDirectOnly(); setAutoError(msg);
       } finally {
-        if (alive) setBoot("ready");
+        if (alive && autoLoginEpochRef.current === attemptEpoch) setBoot("ready");
       }
     })();
     return () => {
@@ -933,14 +960,14 @@ function PocketAppShell() {
         <TitlebarStrip />
         <XiaoyangOrb mood="working" size={104} />
         <div className="boot-line">正在用这台电脑的 atma 登录连接…</div>
-        <PocketButton variant="ghost" size="sm" onClick={() => setBoot("ready")}>
+        <PocketButton variant="ghost" size="sm" onClick={() => { autoLoginEpochRef.current += 1; cancelPendingLocalHostPairing(); setBoot("ready"); }}>
           不等了，手动连接
         </PocketButton>
       </div>
     );
   }
-
   const paired = (res?: PairResponse) => {
+    autoLoginEpochRef.current += 1;
     setAutoError(null);
     const srv = settingsStore.get().server;
     if (srv) maybePromptH5Passkey(srv, res);
@@ -954,15 +981,23 @@ function PocketAppShell() {
   }
   if (!server && isH5Web()) {
     const recognized = recognizeWebDevice();
+    const inferredOrigin = typeof window !== "undefined" ? inferRelayUrlFromLocation(window.location) : "";
+    const targetMeta = inferredOrigin && !isMockServer(inferredOrigin) ? classifyAccountServerTarget(inferredOrigin) : null;
     return (
       <div className="h5-auth-screen" style={{ fontSize: `${Math.round(14 * textScale)}px` }}>
         <div className="h5-auth-card">
           <div className="h5-auth-hero">
-            <XiaoyangOrb mood="hello" size={64} />
+            <XiaoyangOrb mood="hello" size={52} />
             <h1 className="cute-font h5-auth-title">Atmamis</h1>
-            <div className="row wrap" style={{ justifyContent: "center", gap: 6 }}>
+            <div className="row wrap h5-auth-meta-row">
               <PocketBadge tone="pink">{recognized.name}</PocketBadge>
-              <span className="h5-auth-subtitle">扫码连接 · 通行密钥确认唯一身份</span>
+              {targetMeta?.shortLabel ? (
+                <span className="h5-target-pill mono" data-testid="h5-entry-target-pill" dir="ltr">
+                  {targetMeta.shortLabel}
+                </span>
+              ) : (
+                <span className="h5-auth-subtitle">扫码或填配对码连接</span>
+              )}
             </div>
           </div>
           <ConnectRelayPanel
@@ -1154,94 +1189,27 @@ function PocketAppShell() {
           </div>
         ) : null}
       </PocketModal>
-      <PocketModal
-        open={Boolean(passkeyPrompt)}
-        onOpenChange={(open) => {
-          if (!open && !passkeyBusy) {
-            setPasskeyErr(null);
-            setPasskeyPrompt(null);
-          }
+      <H5PasskeyPromptModal
+        open={passkeyModalOpen}
+        prompt={passkeyModalOpen ? overlayCoord.pendingPasskey : null}
+        onCompleted={() => {
+          markFirstRunAutoOverlayHandled(overlayScopeKey, "passkey", "completed");
+          clearFirstRunPasskeyPrompt();
         }}
-        title="使用通行密钥确认唯一身份"
-        subtitle="绑定后，后续在任何新设备或新浏览器都可用通行密钥直接回到当前身份，避免重复设备。"
-        width={440}
-      >
-        {passkeyPrompt ? (
-          <div className="stack" style={{ gap: 14 }}>
-            {passkeyErr ? (
-              <div className="inline-alert" role="alert">
-                <AlertCircle size={16} />
-                <span>{passkeyErr}</span>
-              </div>
-            ) : null}
-            <div className="muted">
-              当前已接入身份 <strong style={{ color: "var(--ink)" }}>{passkeyPrompt.deviceName}</strong>（
-              <span className="mono">{passkeyPrompt.deviceId}</span>）。你可以用 Face ID / Touch ID / 指纹锁定此身份，或直接切回之前绑定过通行密钥的旧身份。
-            </div>
-            <div className="stack" style={{ gap: 8 }}>
-              <PocketButton
-                variant="primary"
-                disabled={passkeyBusy !== null}
-                onClick={async () => {
-                  const tok = getActiveToken();
-                  if (!tok) return;
-                  setPasskeyBusy("register");
-                  setPasskeyErr(null);
-                  try {
-                    const updated = await registerDevicePasskey(passkeyPrompt.server, tok);
-                    liveStore.set({ devices: { ...liveStore.get().devices, [updated.id]: updated } });
-                    toast("已用通行密钥锁定唯一身份");
-                    setPasskeyPrompt(null);
-                  } catch (e) {
-                    setPasskeyErr((e as Error)?.message || "通行密钥绑定失败，可稍后在“设置 -> 本机唯一身份锁”绑定");
-                  } finally {
-                    setPasskeyBusy(null);
-                  }
-                }}
-              >
-                <Fingerprint size={15} />
-                <span>{passkeyBusy === "register" ? "正在验证通行密钥…" : "创建并绑定通行密钥"}</span>
-              </PocketButton>
-              <PocketButton
-                variant="soft"
-                disabled={passkeyBusy !== null}
-                onClick={async () => {
-                  const tok = getActiveToken();
-                  setPasskeyBusy("switch");
-                  setPasskeyErr(null);
-                  try {
-                    const switched = await reconfirmWithPasskey(passkeyPrompt.server, tok ?? undefined);
-                    await applyAuthenticatedPairResponse(passkeyPrompt.server, switched);
-                    toast(`已回到原身份 ${switched.device.name}`);
-                    setPasskeyPrompt(null);
-                  } catch (e) {
-                    setPasskeyErr((e as Error)?.message || "未匹配到已有通行密钥或验证已取消");
-                  } finally {
-                    setPasskeyBusy(null);
-                  }
-                }}
-              >
-                <Fingerprint size={15} />
-                <span>{passkeyBusy === "switch" ? "正在恢复原身份…" : "已有通行密钥？回到上一个身份"}</span>
-              </PocketButton>
-              <PocketButton
-                variant="ghost"
-                disabled={passkeyBusy !== null}
-                onClick={() => {
-                  setPasskeyErr(null);
-                  setPasskeyPrompt(null);
-                }}
-              >
-                稍后再说
-              </PocketButton>
-            </div>
-          </div>
-        ) : null}
-      </PocketModal>
+        onDeferred={() => {
+          markFirstRunAutoOverlayHandled(overlayScopeKey, "passkey", "deferred");
+          clearFirstRunPasskeyPrompt();
+        }}
+      />
       <AssistantOnboardingModal
         open={Boolean(activeAssistantOnboardingMode)}
         mode={activeAssistantOnboardingMode ?? "manual"}
-        onClose={closeAssistantOnboardingModal}
+        onClose={() => {
+          if (activeAssistantOnboardingMode === "auto" && overlayScopeKey) {
+            markFirstRunAutoOverlayHandled(overlayScopeKey, "assistant_onboarding", "dismissed");
+          }
+          closeAssistantOnboardingModal();
+        }}
         onEnterAssistant={() => {
           if (mobileRef.current) {
             setTab("assistant");
@@ -1266,7 +1234,8 @@ function PocketAppShell() {
               closeInteractiveTutorialReplay();
               return;
             }
-            void setTutorialStatus(2);
+            markFirstRunAutoOverlayHandled(overlayScopeKey, "tutorial", "completed");
+            if (!isMockServer(server)) void setTutorialStatus(2);
             toast("新手引导已完成，开始使用工作台吧");
           }}
           onSkip={() => {
@@ -1274,7 +1243,8 @@ function PocketAppShell() {
               closeInteractiveTutorialReplay();
               return;
             }
-            void setTutorialStatus(1);
+            markFirstRunAutoOverlayHandled(overlayScopeKey, "tutorial", "dismissed");
+            if (!isMockServer(server)) void setTutorialStatus(1);
             toast("已退出引导，随时可在「设置 → 重温新手引导」再次查看");
           }}
         />
@@ -1355,7 +1325,9 @@ function TitlebarStrip() {
   );
 }
 
+const officialReturn = forwardOfficialBrowserReturn();
 export function App() {
+  if (officialReturn) return <p role="status">请返回原来的窗口查看登录结果。</p>;
   return (
     <ToastProvider>
       <PocketErrorBoundary title="界面渲染出错">

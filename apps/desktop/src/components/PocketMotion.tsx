@@ -288,8 +288,25 @@ export function composerClearance(buttonTop: number, editorTop: number, headerBo
   return { rise, height: room - rise };
 }
 
+function readComposerClearance(anchor: HTMLElement | null) {
+  if (!anchor || typeof window === "undefined") return undefined;
+  const editor = anchor.closest(".composer-card");
+  if (!editor) return undefined;
+  const pane = editor.closest(".assistant-pane-root");
+  const header = pane?.querySelector(".cb-header, .asst-dot-mascot-anchor");
+  const bounds = pane?.getBoundingClientRect();
+  const top = Math.max(header?.getBoundingClientRect().bottom ?? 0, bounds?.top ?? 0);
+  return {
+    ...composerClearance(anchor.getBoundingClientRect().top, editor.getBoundingClientRect().top, top),
+    left: (bounds?.left ?? 0) + editorGap,
+    right: (bounds?.right ?? window.innerWidth) - editorGap,
+  };
+}
+
 function useComposerClearance(button: RefObject<HTMLElement | null>, open: boolean) {
-  const [space, setSpace] = useState<{ rise: number; height: number; left: number; right: number }>();
+  const [space, setSpace] = useState<{ rise: number; height: number; left: number; right: number } | undefined>(() =>
+    open ? readComposerClearance(button.current) : undefined,
+  );
   useLayoutEffect(() => {
     const anchor = button.current;
     const editor = anchor?.closest(".composer-card");
@@ -297,13 +314,8 @@ function useComposerClearance(button: RefObject<HTMLElement | null>, open: boole
     const pane = editor.closest(".assistant-pane-root");
     const header = pane?.querySelector(".cb-header, .asst-dot-mascot-anchor");
     const measure = () => {
-      const bounds = pane?.getBoundingClientRect();
-      const top = Math.max(header?.getBoundingClientRect().bottom ?? 0, bounds?.top ?? 0);
-      const next = {
-        ...composerClearance(anchor.getBoundingClientRect().top, editor.getBoundingClientRect().top, top),
-        left: (bounds?.left ?? 0) + editorGap,
-        right: (bounds?.right ?? window.innerWidth) - editorGap,
-      };
+      const next = readComposerClearance(anchor);
+      if (!next) return;
       setSpace(prev => prev?.rise === next.rise && prev.height === next.height &&
         prev.left === next.left && prev.right === next.right ? prev : next);
     };
@@ -316,7 +328,7 @@ function useComposerClearance(button: RefObject<HTMLElement | null>, open: boole
       window.removeEventListener("resize", measure);
     };
   }, [button, open]);
-  return space;
+  return space ?? (open ? readComposerClearance(button.current) : undefined);
 }
 
 export function PocketComposerArrival({ trigger, children }: {
@@ -372,3 +384,5 @@ export function PocketActions({ trigger, title, choices }: {
     </Menu.Portal>
   </Menu.Root>;
 }
+
+export { playPocketTravel, pocketMotionAllowed } from "./PocketSurfaceMotion";

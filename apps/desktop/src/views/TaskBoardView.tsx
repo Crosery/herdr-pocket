@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useState, type DragEvent } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import {
   AlertTriangle,
   Bot,
@@ -33,18 +33,13 @@ import {
   buildCalendarDayKeys,
   buildMonthGridDays,
   canArmTaskScheduleWake,
-  computeTaskTriggerAt,
   createTaskCard,
   deleteTaskCard,
   ensureDemoTaskSeedIfEmpty,
-  evaluateDetailScheduleDraft,
-  formatDateKey,
   formatDayColumnLabel,
   hasValidScheduledTimeOrder,
   moveTaskCard,
-  recordTaskExecutionResult,
   resolveBoardConflict,
-  resolveRetypedWakePreference,
   syncTaskBoard,
   taskBoardStore,
   updateTaskCard,
@@ -54,19 +49,33 @@ import {
   type TaskPriority,
   type TaskStatus,
 } from "../lib/taskBoardStore";
+import { parseLocalDateKey, useLiveCalendarDayFocus } from "../lib/liveCalendarDate";
 import {
-  adoptRemoteFieldInDraft,
   computeDetailSavePlan,
-  createDetailDraft,
   deriveBoardSyncBanner,
   deriveTaskTraceSyncState,
-  editDetailDraftField,
   findTaskConflictKey,
   parseConflictKey,
   reconcileDetailDraftOnRemoteUpdate,
-  type DetailDraftState,
   type DetailEditableField,
 } from "../lib/taskSyncUi";
+import {
+  adoptAllRemotePropsInTransaction,
+  adoptRemoteFieldInTransaction,
+  buildAtomicDetailCommitPlan,
+  createDetailTransaction,
+  editDetailTxTextField,
+  hasDirtyPropertyFields,
+  listConcurrentTransactionFields,
+  listRemotePropConflictLabels,
+  projectDetailDisplayTask,
+  rebaseDetailTransactionAfterSave,
+  reconcileDetailTransactionOnRemoteUpdate,
+  stageDetailTxExecutor,
+  stageDetailTxProps,
+  type DetailPropValues,
+  type DetailTransactionState,
+} from "../lib/taskDetailTransaction";
 import { isMockServer } from "../lib/mock";
 import { assetUrl } from "../lib/bridge";
 import { resolveInkSceneArt } from "../lib/assistantAvatarStore";
@@ -96,7 +105,6 @@ import {
   MAX_MONTH_CELL_PILLS,
   STATUS_LABEL,
   WEEKDAY_HEADERS,
-  formatTimestampShort,
   sortTasksForDay,
   summarizeDayDensity,
   type TasksViewMode,
@@ -120,6 +128,7 @@ import { TaskRowCard } from "../components/taskboard/TaskRowCard";
 import { TaskAgendaView } from "../components/taskboard/TaskAgendaView";
 import { TaskFocusView } from "../components/taskboard/TaskFocusView";
 import { TaskDetailDrawer } from "../components/taskboard/TaskDetailDrawer";
+import { TaskDetailScheduleCard } from "../components/taskboard/TaskDetailScheduleCard";
 import "../styles/task-board.css";
 
 type SideListTab = "day" | "backlog";
@@ -239,26 +248,24 @@ export const TaskBoardView = memo(function TaskBoardView() {
     }
   }, [isDemo, syncBusy, isOnline, toast]);
 
-  const todayKey = useMemo(() => formatDateKey(), []);
-  const nowDate = useMemo(() => new Date(), []);
+  const cal = useLiveCalendarDayFocus();
+  const { todayKey, selectedDateKey, cursorYear, cursorMonth0 } = cal;
   const [viewMode, setViewMode] = useState<TasksViewMode>(loadInitialViewMode);
   const selectViewMode = useCallback((next: TasksViewMode) => {
+    cal.calibrateNow();
     setViewMode(next);
     try {
       localStorage.setItem(VIEW_MODE_STORAGE_KEY, next);
     } catch {
       // ignore unavailable storage
     }
-  }, []);
+  }, [cal.calibrateNow]);
   const [filterCategory, setFilterCategory] = useState<TaskCalendarCategory>(DEFAULT_CALENDAR_FILTER_STATE.category);
   const [hideDone, setHideDone] = useState<boolean>(DEFAULT_CALENDAR_FILTER_STATE.hideDone);
   const [priorityFilter, setPriorityFilter] = useState<TaskPriorityFilter>(DEFAULT_CALENDAR_FILTER_STATE.priority);
   const [searchQuery, setSearchQuery] = useState(DEFAULT_CALENDAR_FILTER_STATE.query);
   const [routineGroupOpen, setRoutineGroupOpen] = useState(true);
-  const [cursorYear, setCursorYear] = useState(() => nowDate.getFullYear());
-  const [cursorMonth0, setCursorMonth0] = useState(() => nowDate.getMonth());
   const { bindDay, revealSelected } = useMonthSelection();
-  const [selectedDateKey, setSelectedDateKey] = useState(todayKey);
   const [sideTab, setSideTab] = useState<SideListTab>("day");
   const [weekOffset, setWeekOffset] = useState(0);
   const [draggedTaskId, setDraggedTaskId] = useState<string | null>(null);
@@ -266,21 +273,51 @@ export const TaskBoardView = memo(function TaskBoardView() {
   const [quickTitle, setQuickTitle] = useState("");
   const [inlineDraftByCol, setInlineDraftByCol] = useState<Record<string, string>>({});
 
-  // Slide-over Task Detail Drawer state (tracks per-field dirty flags + remote conflict reconciliation)
+  // Slide-over Task Detail Drawer state (unified 10-field transactional draft + remote conflict reconciliation)
   const [detailTaskId, setDetailTaskId] = useState<string | null>(null);
   const detailTask = useMemo(
     () => (detailTaskId ? tasks.find((t) => t.id === detailTaskId) ?? null : null),
     [detailTaskId, tasks],
   );
-  const [detailDraft, setDetailDraft] = useState<DetailDraftState | null>(null);
+  const detailTaskRef = useRef<TaskCard | null>(null);
+  detailTaskRef.current = detailTask;
+  const [detailTx, setDetailTx] = useState<DetailTransactionState | null>(null);
+  const detailTxRef = useRef<DetailTransactionState | null>(null);
+  const detailSavingRef = useRef(false);
+  const [detailSaving, setDetailSaving] = useState(false);
   const [dispatchAgentKey, setDispatchAgentKey] = useState("");
   const [dispatchBusy, setDispatchBusy] = useState(false);
 
+  const commitDetailTx = useCallback((next: DetailTransactionState | null) => {
+    detailTxRef.current = next;
+    setDetailTx(next);
+  }, []);
+
+  const mutateDetailTx = useCallback(
+    (updater: (base: DetailTransactionState) => DetailTransactionState) => {
+      const currentTask = detailTaskRef.current;
+      if (!currentTask) return;
+      const base =
+        detailTxRef.current && detailTxRef.current.taskId === currentTask.id
+          ? detailTxRef.current
+          : createDetailTransaction(currentTask);
+      const next = updater(base);
+      detailTxRef.current = next;
+      setDetailTx(next);
+    },
+    [],
+  );
+
   const [createOpen, setCreateOpen] = useState(false);
+  const createSubmittingRef = useRef(false);
+  const createSessionIdRef = useRef(0);
+  const createSubmittedSessionRef = useRef(-1);
+  const [createSubmitting, setCreateSubmitting] = useState(false);
   const [newTitle, setNewTitle] = useState("");
   const [newGoal, setNewGoal] = useState("");
   const [newNotes, setNewNotes] = useState("");
   const [newDateKey, setNewDateKey] = useState(todayKey);
+  const [newModalFollowsToday, setNewModalFollowsToday] = useState(true);
   const [newScheduledTime, setNewScheduledTime] = useState("");
   const [newRangeEnabled, setNewRangeEnabled] = useState(false);
   const [newExecutor, setNewExecutor] = useState<TaskExecutor>("human");
@@ -288,41 +325,24 @@ export const TaskBoardView = memo(function TaskBoardView() {
   const [newTriggerTouched, setNewTriggerTouched] = useState(false);
   const [newPriority, setNewPriority] = useState<TaskPriority>("p1");
   const [newAssigneeKey, setNewAssigneeKey] = useState("");
-  const [detailScheduleDraft, setDetailScheduleDraft] = useState("");
-  const [detailRangeEnabled, setDetailRangeEnabled] = useState(false);
-  const [detailWakePref, setDetailWakePref] = useState<boolean | null>(null);
 
   useEffect(() => {
     if (!detailTask) {
-      setDetailDraft(null);
+      commitDetailTx(null);
       return;
     }
-    setDetailDraft((prev) =>
+    const prev = detailTxRef.current;
+    const next =
       prev && prev.taskId === detailTask.id
-        ? reconcileDetailDraftOnRemoteUpdate(prev, detailTask)
-        : createDetailDraft(detailTask),
-    );
-  }, [detailTask]);
-
-  useEffect(() => {
-    if (!detailTask) {
-      setDetailWakePref(null);
-      setDetailRangeEnabled(false);
-      return;
-    }
-    setDispatchAgentKey(detailTask.assigneeAgentKey || "");
-    setDetailScheduleDraft(detailTask.scheduledTime || "");
-    setDetailRangeEnabled(Boolean(detailTask.scheduledTime?.trim()));
-    setDetailWakePref(
-      typeof detailTask.triggerAssistant === "boolean" ? detailTask.triggerAssistant : null,
-    );
-  }, [detailTask?.id]);
+        ? reconcileDetailTransactionOnRemoteUpdate(prev, detailTask, reconcileDetailDraftOnRemoteUpdate)
+        : createDetailTransaction(detailTask);
+    commitDetailTx(next);
+  }, [detailTask, commitDetailTx]);
 
   useEffect(() => {
     if (!detailTask) return;
-    setDetailScheduleDraft(detailTask.scheduledTime || "");
-    if (detailTask.scheduledTime?.trim()) setDetailRangeEnabled(true);
-  }, [detailTask?.scheduledTime]);
+    setDispatchAgentKey(detailTask.assigneeAgentKey || "");
+  }, [detailTask?.id]);
 
   const { onlineAgents, devicesMap } = useMemo(() => {
     void onlineAgentSig;
@@ -435,7 +455,10 @@ export const TaskBoardView = memo(function TaskBoardView() {
     [filterCategory, selectedDaySplit],
   );
   const backlogTasks = useMemo(() => tasksByDate.get("backlog") ?? [], [tasksByDate]);
-  const dayKeys = useMemo(() => buildCalendarDayKeys(weekOffset), [weekOffset]);
+  const dayKeys = useMemo(
+    () => buildCalendarDayKeys(weekOffset, parseLocalDateKey(todayKey)),
+    [weekOffset, todayKey],
+  );
   const weekColumns = useMemo(() => ["backlog", ...dayKeys], [dayKeys]);
   const projectedWeekTasksByDate = useMemo(() => {
     const map = new Map<string, ProjectedCalendarTask<TaskCard>[]>();
@@ -446,7 +469,13 @@ export const TaskBoardView = memo(function TaskBoardView() {
   }, [weekColumns, visibleTasks, todayKey]);
 
   const openCreateModalForDate = useCallback((targetDateKey: string) => {
-    setNewDateKey(targetDateKey || todayKey);
+    if (createSubmittingRef.current) return;
+    const calibrated = cal.calibrateNow();
+    const isTodayTarget = !targetDateKey || targetDateKey === calibrated.todayKey || (calibrated.followToday && targetDateKey === todayKey);
+    const resolvedTarget = targetDateKey === "backlog" ? "backlog" : isTodayTarget ? calibrated.todayKey : targetDateKey;
+    createSessionIdRef.current += 1;
+    setNewDateKey(resolvedTarget);
+    setNewModalFollowsToday(isTodayTarget && resolvedTarget !== "backlog");
     setNewScheduledTime("");
     setNewRangeEnabled(false);
     setNewExecutor("human");
@@ -455,19 +484,12 @@ export const TaskBoardView = memo(function TaskBoardView() {
     setNewPriority("p1");
     setNewAssigneeKey("");
     setCreateOpen(true);
-  }, [todayKey]);
+  }, [cal.calibrateNow, todayKey]);
 
-  const stepMonth = (delta: -1 | 1) => {
-    const dt = new Date(cursorYear, cursorMonth0 + delta, 1);
-    setCursorYear(dt.getFullYear());
-    setCursorMonth0(dt.getMonth());
-  };
+  const stepMonth = cal.stepMonth;
   const jumpToday = () => {
-    const d = new Date();
-    setCursorYear(d.getFullYear());
-    setCursorMonth0(d.getMonth());
-    if (selectedDateKey === todayKey) revealSelected();
-    setSelectedDateKey(todayKey);
+    const { wasAlreadySelectedToday } = cal.jumpToToday();
+    if (wasAlreadySelectedToday) revealSelected();
     setWeekOffset(0);
     setSideTab("day");
   };
@@ -508,53 +530,69 @@ export const TaskBoardView = memo(function TaskBoardView() {
   const handleQuickAdd = () => {
     const title = quickTitle.trim();
     if (!title) return;
-    const dateKey = sideTab === "backlog" ? "backlog" : selectedDateKey;
+    const dateKey = cal.resolveQuickAdd(sideTab);
     createTaskCard({ title, dateKey, source: "manual", executor: "human" });
     setQuickTitle("");
   };
 
   const handleQuickAddFocusToday = useCallback(
     (title: string) => {
-      createTaskCard({ title, dateKey: todayKey, source: "manual", executor: "human" });
+      const freshTodayKey = cal.resolveFocusToday();
+      createTaskCard({ title, dateKey: freshTodayKey, source: "manual", executor: "human" });
       toast("已加入今天我要做的事");
     },
-    [todayKey, toast],
+    [cal.resolveFocusToday, toast],
   );
 
   const handleDetailExecutorChange = useCallback(
     (nextExec: TaskExecutor) => {
-      if (!detailTask) return;
-      if (nextExec === "human") {
-        setDetailWakePref(false);
-        updateTaskCard(detailTask.id, { executor: "human", triggerAssistant: false });
-        toast("已切换为「我来做」");
-        return;
-      }
-      setDetailWakePref(true);
-      if (detailTask.dateKey === "backlog") {
-        updateTaskCard(detailTask.id, { executor: "assistant" });
-        toast("已切换为「助理自动做」，请补充排期日期与执行时间");
-        return;
-      }
-      const nextTime = detailScheduleDraft.trim() || detailTask.scheduledTime || DEFAULT_START_TIME;
-      if (!hasValidScheduledTimeOrder(nextTime) || computeTaskTriggerAt(detailTask.dateKey, nextTime) === undefined) {
-        updateTaskCard(detailTask.id, { executor: "assistant" });
-        toast("已切换为「助理自动做」，请先设置有效执行时间");
-        return;
-      }
-      setDetailRangeEnabled(true);
-      setDetailScheduleDraft(nextTime);
-      updateTaskCard(detailTask.id, {
-        executor: "assistant",
-        scheduledTime: nextTime,
-        triggerAssistant: true,
+      if (!detailTaskRef.current) return;
+      let feedback = "";
+      mutateDetailTx((base) => {
+        const res = stageDetailTxExecutor(base, nextExec);
+        feedback = res.feedback;
+        return res.tx;
       });
-      toast("已切换为「助理自动做」，到点将自动执行");
+      if (feedback) toast(feedback);
     },
-    [detailTask, detailScheduleDraft, toast],
+    [mutateDetailTx, toast],
   );
 
-  const effectiveNewDateKey = (newDateKey || selectedDateKey || todayKey).trim();
+  const handleDetailStagePatch = useCallback(
+    (patch: Partial<Omit<TaskCard, "id" | "createdAt">>) => {
+      if (!detailTaskRef.current) return;
+      const propPatch: Partial<DetailPropValues> = {};
+      if (patch.title !== undefined) propPatch.title = patch.title;
+      if (patch.status !== undefined) propPatch.status = patch.status;
+      if (patch.priority !== undefined) propPatch.priority = patch.priority;
+      if (patch.executor !== undefined) propPatch.executor = patch.executor;
+      if (patch.dateKey !== undefined) propPatch.dateKey = patch.dateKey;
+      if (patch.scheduledTime !== undefined) propPatch.scheduledTime = patch.scheduledTime;
+      if (patch.triggerAssistant !== undefined) propPatch.triggerAssistant = patch.triggerAssistant;
+      if (Object.keys(propPatch).length > 0) {
+        mutateDetailTx((base) => stageDetailTxProps(base, propPatch));
+      }
+    },
+    [mutateDetailTx],
+  );
+
+  const handleDetailTitleChange = useCallback(
+    (value: string) => {
+      mutateDetailTx((base) => stageDetailTxProps(base, { title: value }));
+    },
+    [mutateDetailTx],
+  );
+
+  const handleDetailReschedule = useCallback(
+    (targetDateKey: string) => {
+      mutateDetailTx((base) => stageDetailTxProps(base, { dateKey: targetDateKey }));
+    },
+    [mutateDetailTx],
+  );
+
+  const effectiveNewDateKey = newModalFollowsToday && newDateKey !== "backlog"
+    ? todayKey
+    : (newDateKey || selectedDateKey || todayKey).trim();
   const trimmedNewSched = newScheduledTime.trim();
   const canArmNewWake = canArmTaskScheduleWake(effectiveNewDateKey, trimmedNewSched);
   const newWakeHelperText =
@@ -573,11 +611,14 @@ export const TaskBoardView = memo(function TaskBoardView() {
                 : "仅记录排期时段，不自动唤醒小羊";
 
   const handleSubmitCreate = async () => {
+    const submitSessionId = createSessionIdRef.current;
+    if (createSubmittingRef.current || createSubmittedSessionRef.current === submitSessionId) return;
     const title = newTitle.trim();
     if (!title) return;
+    const submitDateKey = cal.resolveCreateModalDate(effectiveNewDateKey, newModalFollowsToday);
     const wantAssistantWake = newExecutor === "assistant" && Boolean(trimmedNewSched) && newTriggerAssistant;
     const schedule = validateCreateTaskSchedule({
-      dateKey: effectiveNewDateKey,
+      dateKey: submitDateKey,
       scheduledTime: newScheduledTime,
       triggerAssistant: wantAssistantWake,
     });
@@ -585,125 +626,135 @@ export const TaskBoardView = memo(function TaskBoardView() {
       toast(schedule.error, true);
       return;
     }
-    const assignedAgent = newAssigneeKey ? agentByKey.get(newAssigneeKey) : undefined;
-    const created = createTaskCard({
-      title,
-      goal: newGoal,
-      notes: newNotes,
-      dateKey: schedule.dateKey,
-      ...(schedule.scheduledTime ? { scheduledTime: schedule.scheduledTime } : {}),
-      ...(schedule.triggerAssistant !== undefined ? { triggerAssistant: schedule.triggerAssistant } : {}),
-      executor: newExecutor,
-      priority: newPriority,
-      assigneeAgentKey: assignedAgent?.key,
-      assigneeLabel: assignedAgent ? assignedAgent.title || assignedAgent.localId : undefined,
-      source: assignedAgent ? "hrp" : "manual",
-    });
-    if (schedule.dateKey !== "backlog") {
-      setSelectedDateKey(schedule.dateKey);
-      const [y, m] = schedule.dateKey.split("-").map(Number);
-      if (y && m) {
-        setCursorYear(y);
-        setCursorMonth0(m - 1);
+    createSubmittingRef.current = true;
+    createSubmittedSessionRef.current = submitSessionId;
+    setCreateSubmitting(true);
+    try {
+      const assignedAgent = newAssigneeKey ? agentByKey.get(newAssigneeKey) : undefined;
+      const created = createTaskCard({
+        title,
+        goal: newGoal,
+        notes: newNotes,
+        dateKey: schedule.dateKey,
+        ...(schedule.scheduledTime ? { scheduledTime: schedule.scheduledTime } : {}),
+        ...(schedule.triggerAssistant !== undefined ? { triggerAssistant: schedule.triggerAssistant } : {}),
+        executor: newExecutor,
+        priority: newPriority,
+        assigneeAgentKey: assignedAgent?.key,
+        assigneeLabel: assignedAgent ? assignedAgent.title || assignedAgent.localId : undefined,
+        source: assignedAgent ? "hrp" : "manual",
+      });
+      if (schedule.dateKey !== "backlog") {
+        cal.selectDate(schedule.dateKey, { syncCursorToTarget: true });
+        setSideTab("day");
+      } else {
+        setSideTab("backlog");
       }
-      setSideTab("day");
-    } else {
-      setSideTab("backlog");
+      if (assignedAgent) {
+        const res = await assignAndDispatchTaskViaHrp(created.id, assignedAgent);
+        toast(
+          res.ok
+            ? `已创建并派发给 ${assignedAgent.title || assignedAgent.localId}`
+            : `已创建（派发失败：${res.error}）`,
+          !res.ok,
+        );
+      } else {
+        toast(resolveTaskExecutor(created) === "assistant" ? "已创建助理定时任务，到点将自动执行" : "已加入我的任务");
+      }
+      if (createSessionIdRef.current === submitSessionId) {
+        setCreateOpen(false);
+        setNewTitle("");
+        setNewGoal("");
+        setNewNotes("");
+        setNewScheduledTime("");
+        setNewRangeEnabled(false);
+        setNewExecutor("human");
+        setNewTriggerAssistant(false);
+        setNewTriggerTouched(false);
+        setNewAssigneeKey("");
+      }
+    } finally {
+      createSubmittingRef.current = false;
+      setCreateSubmitting(false);
     }
-    if (assignedAgent) {
-      const res = await assignAndDispatchTaskViaHrp(created.id, assignedAgent);
-      toast(
-        res.ok
-          ? `已创建并派发给 ${assignedAgent.title || assignedAgent.localId}`
-          : `已创建（派发失败：${res.error}）`,
-        !res.ok,
-      );
-    } else {
-      toast(resolveTaskExecutor(created) === "assistant" ? "已创建助理定时任务，到点将自动执行" : "已加入我的任务");
-    }
-    setCreateOpen(false);
-    setNewTitle("");
-    setNewGoal("");
-    setNewNotes("");
-    setNewScheduledTime("");
-    setNewRangeEnabled(false);
-    setNewExecutor("human");
-    setNewTriggerAssistant(false);
-    setNewTriggerTouched(false);
-    setNewAssigneeKey("");
   };
 
   const handleDetailFieldChange = useCallback(
     (field: DetailEditableField, value: string) => {
-      if (!detailTask) return;
-      setDetailDraft((prev) => {
-        const base = prev && prev.taskId === detailTask.id ? prev : createDetailDraft(detailTask);
-        return editDetailDraftField(base, field, value);
-      });
+      mutateDetailTx((base) => editDetailTxTextField(base, field, value));
     },
-    [detailTask],
+    [mutateDetailTx],
   );
 
   const handleAdoptRemoteField = useCallback(
     (field: DetailEditableField) => {
-      if (!detailTask) return;
-      setDetailDraft((prev) =>
-        prev ? adoptRemoteFieldInDraft(prev, field, detailTask) : createDetailDraft(detailTask),
-      );
+      const currentTask = detailTaskRef.current;
+      if (!currentTask) return;
+      mutateDetailTx((base) => adoptRemoteFieldInTransaction(base, field, currentTask));
     },
-    [detailTask],
+    [mutateDetailTx],
   );
+
+  const handleAdoptRemoteProps = useCallback(() => {
+    const currentTask = detailTaskRef.current;
+    if (!currentTask) return;
+    mutateDetailTx((base) => adoptAllRemotePropsInTransaction(base, currentTask));
+  }, [mutateDetailTx]);
+
+  const handleDiscardDetailEdits = useCallback(() => {
+    const currentTask = detailTaskRef.current;
+    if (!currentTask) return;
+    const latestTask = taskBoardStore.get().tasks.find((t) => t.id === currentTask.id) ?? currentTask;
+    commitDetailTx(createDetailTransaction(latestTask));
+  }, [commitDetailTx]);
 
   const handleSaveDetailEdits = useCallback(
     (forceOverwrite = false): boolean => {
-      if (!detailTask || !detailDraft) return false;
-      const detailSchedState = evaluateDetailScheduleDraft({
-        dateKey: detailTask.dateKey,
-        draftTime: detailScheduleDraft,
-        triggerAssistant: detailTask.triggerAssistant,
+      if (detailSavingRef.current) return false;
+      const currentTask = detailTaskRef.current;
+      const tx = detailTxRef.current;
+      if (!currentTask || !tx || tx.taskId !== currentTask.id) return false;
+      const latestTask = taskBoardStore.get().tasks.find((t) => t.id === currentTask.id) ?? currentTask;
+      const plan = buildAtomicDetailCommitPlan(tx, latestTask, {
+        forceOverwrite,
+        computeTextPlan: computeDetailSavePlan,
       });
-      if (detailSchedState.isInvalid) {
-        const bad = detailScheduleDraft.trim();
-        toast(
-          detailTask.scheduledTime
-            ? `触发时段「${bad}」无效（${detailSchedState.helperText}），已恢复为 ${detailTask.scheduledTime}`
-            : `触发时段「${bad}」无效：${detailSchedState.helperText}`,
-          true,
-        );
-        setDetailScheduleDraft(detailTask.scheduledTime || "");
+      if (!plan.ok) {
+        if (plan.reason === "concurrent_conflict") {
+          commitDetailTx(
+            reconcileDetailTransactionOnRemoteUpdate(tx, latestTask, reconcileDetailDraftOnRemoteUpdate),
+          );
+        }
+        toast(plan.message, true);
         return false;
       }
-      const plan = computeDetailSavePlan(detailDraft, detailTask, { forceOverwrite });
-      if (plan.blockedByConcurrentFields.length > 0) {
-        setDetailDraft((prev) => (prev ? reconcileDetailDraftOnRemoteUpdate(prev, detailTask) : prev));
-        const names = plan.blockedByConcurrentFields
-          .map((f) => (f === "goal" ? "完成目标" : f === "notes" ? "详细说明" : "AI 执行结果"))
-          .join("、");
-        toast(`「${names}」已被另一设备更新，请先选择采用云端值或确认覆盖保存`, true);
-        return false;
-      }
-      if (!plan.hasCardPatch && plan.executionResultUpdate === undefined) {
+      if (!plan.hasChanges) {
         toast("没有需要保存的本地修改");
         return true;
       }
-      let updated: TaskCard | null = detailTask;
-      if (plan.hasCardPatch) {
-        updated = updateTaskCard(detailTask.id, plan.cardPatch) ?? updated;
+      detailSavingRef.current = true;
+      setDetailSaving(true);
+      try {
+        const updated = updateTaskCard(latestTask.id, plan.atomicPatch);
+        if (!updated) {
+          toast("保存失败：该任务可能已被删除", true);
+          return false;
+        }
+        const savedTask = taskBoardStore.get().tasks.find((t) => t.id === latestTask.id) ?? updated;
+        const latestTx = detailTxRef.current;
+        commitDetailTx(
+          latestTx && latestTx.taskId === savedTask.id
+            ? rebaseDetailTransactionAfterSave(latestTx, savedTask, plan.submittedProps, plan.submittedText)
+            : createDetailTransaction(savedTask),
+        );
+        toast("任务修改已保存");
+        return true;
+      } finally {
+        detailSavingRef.current = false;
+        setDetailSaving(false);
       }
-      if (plan.executionResultUpdate !== undefined) {
-        updated =
-          recordTaskExecutionResult(detailTask.id, plan.executionResultUpdate, {
-            clearResult: plan.executionResultUpdate === "",
-          }) ?? updated;
-      }
-      const latestTask = taskBoardStore.get().tasks.find((t) => t.id === detailTask.id) ?? updated;
-      if (latestTask) {
-        setDetailDraft(createDetailDraft(latestTask));
-      }
-      toast("任务修改已保存");
-      return true;
     },
-    [detailTask, detailDraft, detailScheduleDraft, toast],
+    [commitDetailTx, toast],
   );
 
   const handleDispatchFromDetail = useCallback(async () => {
@@ -748,191 +799,26 @@ export const TaskBoardView = memo(function TaskBoardView() {
   const detailAgentKey = detailTask?.assigneeAgentKey || detailTask?.trace?.sessionSnapshot?.agentKey;
   const detailLiveAgent = detailAgentKey ? agentByKey.get(detailAgentKey) : undefined;
 
-  const detailScheduleBlock = detailTask ? (() => {
-    const detailExecutor = resolveTaskExecutor(detailTask);
-    const detailSchedState = evaluateDetailScheduleDraft({
-      dateKey: detailTask.dateKey,
-      draftTime: detailScheduleDraft,
-      triggerAssistant: detailExecutor === "assistant" && Boolean(detailTask.triggerAssistant),
-      lastTriggeredLabel: detailTask.lastTriggeredAt
-        ? formatTimestampShort(detailTask.lastTriggeredAt)
-        : undefined,
-    });
-    const canArmDetailWake = detailSchedState.canArmWake;
-    const parsedDetailRange = parseTaskTimeRange(detailScheduleDraft);
-    const detailDuration = computeRangeDurationLabel(parsedDetailRange.start, parsedDetailRange.end);
-    const applyDetailScheduleValue = (val: string, opts?: { commitEmpty?: boolean }) => {
-      setDetailScheduleDraft(val);
-      const trimmed = val.trim();
-      if (!trimmed) {
-        if (opts?.commitEmpty) {
-          updateTaskCard(detailTask.id, { scheduledTime: "" });
-        }
-        return;
-      }
-      if (hasValidScheduledTimeOrder(trimmed)) {
-        if (detailTask.dateKey === "backlog") {
-          toast("待排期任务没有具体日期，请先选择具体排期日期", true);
-          return;
-        }
-        if (computeTaskTriggerAt(detailTask.dateKey, trimmed) === undefined) {
-          toast("该时段在当前时区不存在（如夏令时跳变空窗），请调整时间", true);
-          return;
-        }
-        const nextWake =
-          detailExecutor === "assistant"
-            ? resolveRetypedWakePreference(detailWakePref, detailTask.triggerAssistant)
-            : false;
-        updateTaskCard(detailTask.id, {
-          scheduledTime: trimmed,
-          ...(detailExecutor === "human" ? { executor: "human" as const } : {}),
-          triggerAssistant: nextWake,
-        });
-      }
-    };
-    const wakeArmed = detailExecutor === "assistant" && canArmDetailWake && Boolean(detailTask.triggerAssistant);
-    return (
-      <div className="tb-sched-card" data-testid="task-detail-schedule-row">
-        <div className="tb-sched-top">
-          <div className="tb-sched-top-meta">
-            <strong>{detailExecutor === "assistant" ? "助理执行时间" : "指定提醒时间段（可选）"}</strong>
-            <small>
-              {detailRangeEnabled
-                ? detailExecutor === "assistant"
-                  ? "到点自动由助理执行并同步结果"
-                  : "支持起止时间段或单一准点，仅作本人日程提醒"
-                : "未设时段，作为全天任务排期"}
-            </small>
-          </div>
-          <PocketSwitch
-            data-testid="task-detail-range-toggle"
-            checked={detailRangeEnabled}
-            label="为该任务启用起止时段"
-            onCheckedChange={(on) => {
-              setDetailRangeEnabled(on);
-              if (!on) applyDetailScheduleValue("", { commitEmpty: true });
-              else
-                applyDetailScheduleValue(
-                  detailTask.scheduledTime || (detailExecutor === "assistant" ? DEFAULT_START_TIME : DEFAULT_TIME_RANGE),
-                );
-            }}
-          />
-        </div>
-        {detailRangeEnabled ? (
-          <div className="tb-sched-body">
-            <div className="tb-time-presets">
-              {TASK_TIME_PRESETS.map((preset) => (
-                <button
-                  key={preset.value}
-                  type="button"
-                  className={`tb-time-preset${detailScheduleDraft.trim() === preset.value ? " is-active" : ""}`}
-                  onClick={() => applyDetailScheduleValue(preset.value)}
-                >
-                  {preset.label}
-                </button>
-              ))}
-            </div>
-            <div className="tb-time-range-grid">
-              <label className="tb-field">
-                <span>开始时间</span>
-                <PocketSelect
-                  ariaLabel="开始时间"
-                  value={parsedDetailRange.start || DEFAULT_START_TIME}
-                  options={buildStartTimeOptions(parsedDetailRange.start)}
-                  onValueChange={(nextStart) => {
-                    const sMin = toMinutes(nextStart);
-                    const eMin = toMinutes(parsedDetailRange.end);
-                    const nextEnd =
-                      parsedDetailRange.end && sMin !== null && eMin !== null && eMin <= sMin
-                        ? addMinutesClamped(nextStart, DEFAULT_RANGE_STEP_MINUTES)
-                        : parsedDetailRange.end;
-                    applyDetailScheduleValue(formatTaskTimeRange(nextStart, nextEnd));
-                  }}
-                />
-              </label>
-              <span className="tb-time-range-sep" aria-hidden="true">→</span>
-              <label className="tb-field">
-                <span>结束时间（可选）</span>
-                <PocketSelect
-                  ariaLabel="结束时间"
-                  value={parsedDetailRange.end}
-                  options={buildEndTimeOptions(parsedDetailRange.start, parsedDetailRange.end)}
-                  onValueChange={(nextEnd) => {
-                    const baseStart = parsedDetailRange.start || DEFAULT_START_TIME;
-                    applyDetailScheduleValue(formatTaskTimeRange(baseStart, nextEnd));
-                  }}
-                />
-              </label>
-              {detailDuration ? <span className="tb-time-dur-pill">{detailDuration}</span> : null}
-            </div>
-            <div className="tb-time-custom-row">
-              <span>自定义微调</span>
-              <PocketInput
-                mono
-                aria-invalid={detailSchedState.isInvalid || undefined}
-                value={detailScheduleDraft}
-                onChange={(e) => applyDetailScheduleValue(e.target.value)}
-                onBlur={() => {
-                  const trimmed = detailScheduleDraft.trim();
-                  if (!trimmed) {
-                    if (detailTask.scheduledTime) {
-                      setDetailScheduleDraft(detailTask.scheduledTime);
-                    }
-                    return;
-                  }
-                  if (!detailSchedState.isInvalid) return;
-                  toast(
-                    detailTask.scheduledTime
-                      ? `触发时段「${trimmed}」无效（${detailSchedState.helperText}），已恢复为 ${detailTask.scheduledTime}`
-                      : `触发时段「${trimmed}」无效：${detailSchedState.helperText}`,
-                    true,
-                  );
-                  setDetailScheduleDraft(detailTask.scheduledTime || "");
-                }}
-                placeholder="如 09:30 或 14:00-15:00"
-              />
-            </div>
-          </div>
-        ) : null}
-        {detailExecutor === "assistant" ? (
-          <div className="tb-sched-wake" data-testid="task-detail-assistant-wake-row">
-            <div className="tb-sched-switch-meta">
-              <div className="tb-sched-wake-head">
-                <strong>到点自动执行</strong>
-                <span className={`tb-wake-state-pill${wakeArmed ? " is-armed" : ""}`}>
-                  {detailTask.lastTriggeredAt
-                    ? "已触发"
-                    : wakeArmed
-                      ? "助理自动执行中"
-                      : "待补齐时间"}
-                </span>
-              </div>
-              <small>{detailSchedState.helperText}</small>
-            </div>
-            <PocketSwitch
-              data-testid="task-detail-trigger-switch"
-              checked={wakeArmed}
-              disabled={!canArmDetailWake}
-              onCheckedChange={(checked) => {
-                setDetailWakePref(checked);
-                if (!checked) {
-                  updateTaskCard(detailTask.id, { executor: "human", triggerAssistant: false });
-                } else {
-                  updateTaskCard(detailTask.id, { executor: "assistant", triggerAssistant: true });
-                }
-              }}
-              label="到点由助理自动执行"
-            />
-          </div>
-        ) : (
-          <div className="tb-sched-human-hint" data-testid="task-detail-human-hint">
-            <Clock size={12} />
-            <span>当前由「我来做」执行，时段仅作日程提醒；在上方切为「助理自动做」即可到点自动执行。</span>
-          </div>
-        )}
-      </div>
-    );
-  })() : null;
+  const detailDisplayTask = useMemo(
+    () => (detailTask && detailTx ? projectDetailDisplayTask(detailTask, detailTx) : detailTask),
+    [detailTask, detailTx],
+  );
+  const detailHasPendingProps = useMemo(() => hasDirtyPropertyFields(detailTx), [detailTx]);
+  const detailConcurrentFields = useMemo(() => listConcurrentTransactionFields(detailTx), [detailTx]);
+  const detailRemotePropConflictLabels = useMemo(
+    () => listRemotePropConflictLabels(detailTx),
+    [detailTx],
+  );
+
+  const detailScheduleBlock =
+    detailTask && detailTx ? (
+      <TaskDetailScheduleCard
+        task={detailTask}
+        tx={detailTx}
+        onUpdateTx={mutateDetailTx}
+        onWarn={(msg) => toast(msg, true)}
+      />
+    ) : null;
 
   return (
     <div className="tb-root" data-testid="task-board-view">
@@ -1298,15 +1184,8 @@ export const TaskBoardView = memo(function TaskBoardView() {
                     data-testid={`task-month-cell-${cell.dateKey}`}
                     className={`tb-month-cell${cell.inMonth ? "" : " is-outside"}${cell.isToday ? " is-today" : ""}${isSelected ? " is-selected" : ""}${isDrop ? " is-drop-target" : ""}${isWeekend ? " is-weekend" : ""}`}
                     onClick={() => {
-                      setSelectedDateKey(cell.dateKey);
+                      cal.selectDate(cell.dateKey, { syncCursorToTarget: !cell.inMonth });
                       setSideTab("day");
-                      if (!cell.inMonth) {
-                        const [y, m] = cell.dateKey.split("-").map(Number);
-                        if (y && m) {
-                          setCursorYear(y);
-                          setCursorMonth0(m - 1);
-                        }
-                      }
                     }}
                     onDoubleClick={() => openCreateModalForDate(cell.dateKey)}
                     onDragOver={(e) => {
@@ -1348,7 +1227,7 @@ export const TaskBoardView = memo(function TaskBoardView() {
                           title={`在 ${cell.dateKey} 新建任务`}
                           onClick={(e) => {
                             e.stopPropagation();
-                            setSelectedDateKey(cell.dateKey);
+                            cal.selectDate(cell.dateKey, { syncCursorToTarget: !cell.inMonth });
                             openCreateModalForDate(cell.dateKey);
                           }}
                         >
@@ -1374,7 +1253,7 @@ export const TaskBoardView = memo(function TaskBoardView() {
                             onDragEnd={handleCardDragEnd}
                             onClick={(e) => {
                               e.stopPropagation();
-                              setSelectedDateKey(cell.dateKey);
+                              cal.selectDate(cell.dateKey, { syncCursorToTarget: !cell.inMonth });
                               setSideTab("day");
                               setDetailTaskId(t.id);
                             }}
@@ -1400,7 +1279,7 @@ export const TaskBoardView = memo(function TaskBoardView() {
                               title={`还有 ${cellPrimary.length - MAX_MONTH_CELL_PILLS} 项任务`}
                               onClick={(e) => {
                                 e.stopPropagation();
-                                setSelectedDateKey(cell.dateKey);
+                                cal.selectDate(cell.dateKey, { syncCursorToTarget: !cell.inMonth });
                                 setSideTab("day");
                               }}
                             >
@@ -1416,7 +1295,7 @@ export const TaskBoardView = memo(function TaskBoardView() {
                               title={routineTooltip}
                               onClick={(e) => {
                                 e.stopPropagation();
-                                setSelectedDateKey(cell.dateKey);
+                                cal.selectDate(cell.dateKey, { syncCursorToTarget: !cell.inMonth });
                                 setSideTab("day");
                                 setFilterCategory("routine");
                                 setRoutineGroupOpen(true);
@@ -1816,9 +1695,9 @@ export const TaskBoardView = memo(function TaskBoardView() {
 
       {/* Spacious Slide-Over Task Detail Drawer */}
       <TaskDetailDrawer
-        task={detailTask}
+        task={detailDisplayTask}
         todayKey={todayKey}
-        draft={detailDraft}
+        draft={detailTx?.textDraft ?? null}
         sync={sync}
         isDemo={isDemo}
         syncBusy={syncBusy}
@@ -1830,22 +1709,21 @@ export const TaskBoardView = memo(function TaskBoardView() {
         dispatchAgentKey={dispatchAgentKey}
         dispatchBusy={dispatchBusy}
         scheduleBlock={detailScheduleBlock}
+        hasPendingPropChanges={detailHasPendingProps}
+        hasDirtyTitle={Boolean(detailTx?.dirtyProps.title)}
+        concurrentFieldCount={detailConcurrentFields.length}
+        remotePropConflictLabels={detailRemotePropConflictLabels}
+        saving={detailSaving}
+        onTitleDraftChange={handleDetailTitleChange}
+        onAdoptRemoteProps={handleAdoptRemoteProps}
         onClose={() => setDetailTaskId(null)}
-        onUpdateTask={(patch) => {
-          if (!detailTask) return;
-          updateTaskCard(detailTask.id, patch);
-        }}
+        onUpdateTask={handleDetailStagePatch}
         onExecutorChange={handleDetailExecutorChange}
-        onReschedule={(targetDateKey, label) => {
-          if (!detailTask) return;
-          handleRescheduleTask(detailTask.id, targetDateKey, label);
-        }}
+        onReschedule={(targetDateKey) => handleDetailReschedule(targetDateKey)}
         onFieldChange={handleDetailFieldChange}
         onAdoptRemoteField={handleAdoptRemoteField}
         onSaveEdits={handleSaveDetailEdits}
-        onDiscardDraft={() => {
-          if (detailTask) setDetailDraft(createDetailDraft(detailTask));
-        }}
+        onDiscardDraft={handleDiscardDetailEdits}
         onDeleteTask={(id) => {
           deleteTaskCard(id);
           setDetailTaskId(null);
@@ -1867,7 +1745,11 @@ export const TaskBoardView = memo(function TaskBoardView() {
       {/* Create Task Modal */}
       <PocketModal
         open={createOpen}
-        onOpenChange={setCreateOpen}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen && createSubmittingRef.current) return;
+          if (!nextOpen) createSessionIdRef.current += 1;
+          setCreateOpen(nextOpen);
+        }}
         title="新建任务"
         subtitle="规划日期与可选起止时段，到点自动唤醒小羊查看、分析或派发 Agent"
         width={600}
@@ -1876,6 +1758,7 @@ export const TaskBoardView = memo(function TaskBoardView() {
           <PocketInput
             data-testid="task-create-title-input"
             placeholder="任务标题"
+            disabled={createSubmitting}
             value={newTitle}
             onChange={(e) => setNewTitle(e.target.value)}
             autoFocus
@@ -1883,6 +1766,7 @@ export const TaskBoardView = memo(function TaskBoardView() {
           <PocketInput
             data-testid="task-create-goal-input"
             placeholder="完成目标（明确验收标准，可选）"
+            disabled={createSubmitting}
             value={newGoal}
             onChange={(e) => setNewGoal(e.target.value)}
           />
@@ -1890,6 +1774,7 @@ export const TaskBoardView = memo(function TaskBoardView() {
             rows={3}
             data-testid="task-create-notes-input"
             placeholder="详细说明或上下文（支持 Markdown，可选）"
+            disabled={createSubmitting}
             value={newNotes}
             onChange={(e) => setNewNotes(e.target.value)}
           />
@@ -1902,7 +1787,9 @@ export const TaskBoardView = memo(function TaskBoardView() {
                 testId="task-create-date-picker"
                 ariaLabel="新建任务排期日期"
                 onChange={(nextDate) => {
+                  const calibrated = cal.calibrateNow();
                   setNewDateKey(nextDate);
+                  setNewModalFollowsToday(nextDate === calibrated.todayKey);
                   if (!newTriggerTouched && canArmTaskScheduleWake(nextDate.trim(), newScheduledTime.trim())) {
                     setNewTriggerAssistant(true);
                   }
@@ -2104,16 +1991,24 @@ export const TaskBoardView = memo(function TaskBoardView() {
             />
           </label>
           <div className="row" style={{ justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
-            <PocketButton variant="ghost" onClick={() => setCreateOpen(false)}>
+            <PocketButton
+              variant="ghost"
+              disabled={createSubmitting}
+              onClick={() => {
+                if (createSubmittingRef.current) return;
+                createSessionIdRef.current += 1;
+                setCreateOpen(false);
+              }}
+            >
               取消
             </PocketButton>
             <PocketButton
               variant="primary"
               data-testid="task-create-submit-btn"
-              disabled={!newTitle.trim()}
+              disabled={!newTitle.trim() || createSubmitting}
               onClick={() => void handleSubmitCreate()}
             >
-              创建任务
+              {createSubmitting ? "创建中…" : "创建任务"}
             </PocketButton>
           </div>
         </div>

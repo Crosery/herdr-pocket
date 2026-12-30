@@ -3,6 +3,7 @@ import {
   BOT_ANSWER_PREFIX, BOT_HANDOFF_MAX_DEPTH, BOT_MENTION_CONTEXT_AFTER, BOT_MENTION_CONTEXT_BEFORE, PROJECT_BOT_LIMITS,
   extractBotMentions, sliceMentionContext,
   type BotHandoffRecord, type BotHandoffRequest, type BotRoomBusyResponse, type BotRoomDetail, type BotRoomRecord,
+  type BotRoomRetryRequest, type BotRoomRetryResponse, type BotTurnFailureCode,
   type NeedsYouItem, type NeedsYouOverview, type ProjectBotRecord,
 } from "@herdr-pocket/protocol";
 import { ASSISTANT_ACTION_TTL_MS } from "./actionGuard.ts";
@@ -11,7 +12,7 @@ import type { BotCollaborationStore } from "./botCollaborationStore.ts";
 import { ProjectBotStoreError, botId, botIds, conflict, forbidden, invalid, missing, required } from "./botCollaborationProfile.ts";
 import { botTask, BotExecutionBridge, resultOf, type CollaborationServices } from "./botCollaborationBridge.ts";
 import { directQuestion, directRequestId, type RoomTurn } from "./roomContext.ts";
-import { USER_ORIGIN } from "./botCollaborationRooms.ts";
+import { isRunStoppedByRoom, nextRetryGeneration, runQuestionSequence, USER_ORIGIN, type DirectRunRecord } from "./botCollaborationRooms.ts";
 import { RoomLiveFeed } from "./botRoomLive.ts";
 
 // Groups use excerpts; a direct room validates the complete question before reserving a turn.
@@ -116,7 +117,12 @@ export class BotCollaborationRuntime {
     this.store.atomic(() => {
       for (const run of this.store.activeHandoffs()) {
         const direct = run.roomId && this.store.room(run.roomId).kind === "direct";
-        this.store.updateHandoff({ ...run, status: direct ? "unverified" : "failed", error: "转交被中断，未自动重试" });
+        this.store.updateHandoff({
+          ...run,
+          status: direct ? "unverified" : "failed",
+          failureCode: direct ? "unverified" : "cloud_error",
+          error: "转交被中断，未自动重试",
+        });
       }
     });
   }
@@ -262,6 +268,95 @@ export class BotCollaborationRuntime {
     return { message: result.message, handoffs, room: this.store.room(roomId), deduplicated: result.duplicate };
   }
 
+  /**
+   * Idempotently retries a terminal failed/stopped/unverified direct-room turn in place:
+   * reuses the original user question & attachments and reads the bot's latest model config
+   * without inserting a duplicate user bubble.
+   */
+  retryDirectRoomMessage(
+    roomId: string,
+    input: BotRoomRetryRequest,
+    authorized: () => boolean = () => true,
+  ): BotRoomRetryResponse & { deduplicated: boolean } {
+    const requestId = directRequestId(input.requestId);
+    const messageId = required(input.messageId);
+    const targetRunId = required(input.runId);
+    const retryKey = `retry:${roomId}:${requestId}`;
+
+    const result = this.store.atomic(() => {
+      const room = this.store.room(roomId);
+      if (room.kind !== "direct" || !room.directBotId) forbidden("仅直聊房间支持原地重试");
+      if (!authorized()) forbidden("房间授权已失效");
+
+      const existingByReq = this.store.handoff(retryKey, true) as DirectRunRecord | undefined;
+      if (existingByReq) {
+        if (existingByReq.roomId !== roomId || existingByReq.parentRunId !== targetRunId) {
+          conflict("重试请求标识已被其他重试使用");
+        }
+        const origUser = this.store.findUserMessageBySequence(roomId, runQuestionSequence(existingByReq));
+        if (!origUser || origUser.messageId !== messageId) conflict("重试请求标识与原消息不匹配");
+        return { run: existingByReq, deduplicated: true };
+      }
+
+      const activeRunId = this.store.activeRunId(roomId);
+      if (activeRunId) {
+        throw new ProjectBotStoreError(409, "conflict", "上一条仍在处理",
+          { error: "busy", activeRunId } satisfies BotRoomBusyResponse);
+      }
+
+      const targetRun = this.store.handoff(targetRunId) as DirectRunRecord | undefined;
+      if (!targetRun || targetRun.roomId !== roomId || targetRun.toBotId !== room.directBotId) {
+        missing("未找到目标故障记录");
+      }
+      if (targetRun.status !== "failed" && targetRun.status !== "stopped" && targetRun.status !== "unverified") {
+        conflict("仅失败、已停止或未确认的回复可重试");
+      }
+
+      const superseded = this.store.findRetryForRun(roomId, targetRunId);
+      if (superseded) {
+        conflict("该故障记录已被更新的重试取代");
+      }
+
+      const question = this.store.findMessageById(roomId, messageId);
+      const targetQuestionSeq = runQuestionSequence(targetRun);
+      if (!question || question.role !== "user" || question.sequence !== targetQuestionSeq
+        || (targetRun.questionMessageId && targetRun.questionMessageId !== question.messageId)
+        || question.text !== targetRun.text) {
+        conflict("原提问消息与目标故障记录不匹配");
+      }
+
+      // Allocate a fresh monotonic turn sequence strictly above any prior stop watermark so
+      // live previews and receipts are fenced per run generation while old runs stay blocked.
+      const turnSequence = this.store.nextSequence(roomId);
+      const now = this.now();
+      const newRunId = randomUUID();
+      const retryRun: DirectRunRecord = {
+        kind: "question",
+        fromBotId: USER_ORIGIN,
+        toBotId: room.directBotId,
+        text: question.text,
+        roomId,
+        parentRunId: targetRunId,
+        requestId: retryKey,
+        runId: newRunId,
+        status: "queued",
+        sequence: turnSequence,
+        questionSequence: question.sequence,
+        questionMessageId: question.messageId,
+        retryGeneration: nextRetryGeneration(targetRun),
+        depth: 1,
+        createdAt: now,
+        updatedAt: now,
+      };
+      this.store.insertHandoff(retryRun);
+      return { run: retryRun, deduplicated: false };
+    });
+
+    const launched = result.deduplicated ? result.run : this.launch(result.run, authorized);
+    if (!result.deduplicated) this.live.changed(roomId);
+    return { room: this.store.room(roomId), runId: launched.runId, deduplicated: result.deduplicated };
+  }
+
   private launch(run: BotHandoffRecord, authorized: () => boolean = () => true): BotHandoffRecord {
     try {
       const room = run.roomId ? this.store.room(run.roomId) : undefined;
@@ -279,24 +374,29 @@ export class BotCollaborationRuntime {
     }
   }
 
-  private finish(runId: string, result: { answer?: string; error?: string }): void {
+  private finish(runId: string, result: { answer?: string; error?: string; failureCode?: BotTurnFailureCode }): void {
     this.jobs.delete(runId);
     if (this.closed || !this.store.open) return;
     const published = this.store.atomic(() => {
       const turn = this.roomTurn(runId);
       this.roomAccess.delete(runId);
-      const run = this.store.handoff(runId);
+      const run = this.store.handoff(runId) as DirectRunRecord | undefined;
       if (!run || (run.status !== "running" && run.status !== "queued")) return;
       const room = run.roomId ? this.store.room(run.roomId) : undefined;
       if ((room && !turn) || (room?.kind === "direct" && room.directBotId !== run.toBotId)
-        || (room && (run.sequence <= room.stoppedThroughSequence || !room.memberBotIds.includes(run.toBotId)))
+        || (room && (isRunStoppedByRoom(run, room) || !room.memberBotIds.includes(run.toBotId)))
         || (run.fromBotId !== USER_ORIGIN && !this.projects.getBot(run.fromBotId)?.handoffGrants?.includes(run.toBotId))) {
-        this.store.updateHandoff({ ...run, status: "stopped" });
+        this.store.updateHandoff({ ...run, status: "stopped", failureCode: "stopped" });
         return;
       }
       const answer = room && result.answer ? turn?.answer : result.answer;
       if (!answer || Buffer.byteLength(answer) > MAX_PROJECT_BOT_BODY_BYTES) {
-        this.store.updateHandoff({ ...run, status: "failed", error: result.error });
+        this.store.updateHandoff({
+          ...run,
+          status: "failed",
+          error: result.error,
+          failureCode: result.failureCode ?? (answer ? "cloud_error" : "empty_reply"),
+        });
         return;
       }
       const incidentKey = BOT_ANSWER_PREFIX + run.toBotId + ":" + runId;
@@ -347,10 +447,12 @@ export class BotCollaborationRuntime {
 
   deleteBot(projectId: string): boolean {
     const active = this.store.activeExecutions().filter(run => run.projectId === projectId);
+    const affectedRoomIds = this.store.roomIdsForBot(projectId);
     const removed = this.projects.deleteBot(projectId);
     if (removed) {
       for (const run of active) if (run.jobId) this.bridge.engine.cancel(run.jobId);
       this.cancelFenced();
+      for (const roomId of affectedRoomIds) this.live.changed(roomId, true);
     }
     return removed;
   }

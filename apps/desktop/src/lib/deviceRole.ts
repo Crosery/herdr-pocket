@@ -26,12 +26,32 @@ export interface PartitionedDevices {
 }
 
 /**
+ * Evaluates whether a classified device is currently reachable over an active route:
+ * either a host with an active direct link, or a device marked online while the relay link is connected.
+ */
+export function isDesktopDeviceReachable(
+  item: Pick<ClassifiedDevice, "device">,
+  options?: { relayOnline?: boolean; directMap?: Readonly<Record<string, string | undefined>> },
+): boolean {
+  const relayOnline = options?.relayOnline ?? true;
+  if (item.device.kind === "host" && Boolean(options?.directMap?.[item.device.id])) {
+    return true;
+  }
+  return relayOnline && item.device.online;
+}
+
+/**
  * Classifies relay devices into execution-capable desktop nodes vs portable mobile controllers,
  * merging this computer's local hostd record with its own desktop viewer record into one row.
  */
 export function partitionDevices(
   devicesMap: Record<string, Device>,
-  options: { myId?: string | null; localHostId?: string | null },
+  options: {
+    myId?: string | null;
+    localHostId?: string | null;
+    relayOnline?: boolean;
+    directMap?: Readonly<Record<string, string | undefined>>;
+  },
 ): PartitionedDevices {
   const all = Object.values(devicesMap);
   const myId = options.myId?.trim() || null;
@@ -98,7 +118,7 @@ export function partitionDevices(
   return {
     desktop,
     mobile,
-    desktopOnlineCount: desktop.filter((item) => item.device.online || Boolean(item.mergedViewer?.online)).length,
-    mobileOnlineCount: mobile.filter((item) => item.device.online).length,
+    desktopOnlineCount: desktop.filter((item) => isDesktopDeviceReachable(item, options)).length,
+    mobileOnlineCount: mobile.filter((item) => isDesktopDeviceReachable(item, options)).length,
   };
 }

@@ -35,7 +35,12 @@ import {
   type GoogleIdTokenVerifier,
   type OAuthConfig,
 } from "./oauthAccounts.ts";
+import {
+  OAuthDeviceBridge,
+  type OAuthDeviceBridgeOptions,
+} from "./oauthDeviceBridge.ts";
 import { OAuthStore } from "./oauthStore.ts";
+import type { Store } from "./store.ts";
 import { PrivacyTelemetryCollector } from "./privacyTelemetry.ts";
 import {
   OPAQUE_TENANT_DENIAL_MESSAGE,
@@ -68,6 +73,7 @@ export interface OfficialServerOptions {
   readonly googleIdTokenVerifier?: GoogleIdTokenVerifier;
   readonly oauthJwksCacheTtlMs?: number;
   readonly oauthJwksFetchTimeoutMs?: number;
+  readonly oauthDeviceBridge?: OAuthDeviceBridgeOptions;
   readonly authorizeDeviceBind?: DeviceBindAuthorizer;
   readonly requireDeviceBindProof?: boolean;
   readonly e2eeVault?: E2eeVaultOptions;
@@ -83,8 +89,10 @@ export interface OfficialServerOptions {
 
 export interface OfficialServerControllerDeps extends OfficialServerOptions {
   readonly db: DatabaseSync;
+  readonly store?: Store;
   readonly getPublicUrl: (req?: IncomingMessage) => string;
   readonly authenticateLegacy: (req: IncomingMessage, url: URL) => Device | "admin" | null;
+  readonly onDeviceEnrolled?: (device: Device) => Device;
   readonly callHost: <M extends RpcMethod>(
     to: string,
     method: M,
@@ -121,6 +129,7 @@ export class OfficialServerController {
   readonly telemetry: PrivacyTelemetryCollector;
   readonly oauthStore: OAuthStore;
   readonly oauth: OAuthAccountsService;
+  readonly oauthDeviceBridge: OAuthDeviceBridge | null;
   readonly dirCache: DirectoryEtagRelayCache;
 
   private readonly authenticateLegacy: OfficialServerControllerDeps["authenticateLegacy"];
@@ -163,7 +172,29 @@ export class OfficialServerController {
       jwksFetchTimeoutMs: deps.oauthJwksFetchTimeoutMs,
       now: this.now,
     });
+    this.oauthDeviceBridge = deps.store
+      ? new OAuthDeviceBridge({
+          db: deps.db,
+          store: deps.store,
+          oauth: this.oauth,
+          oauthStore: this.oauthStore,
+          tenants: this.tenants,
+          getPublicUrl: deps.getPublicUrl,
+          onDeviceEnrolled: deps.onDeviceEnrolled,
+          now: this.now,
+          ...deps.oauthDeviceBridge,
+        })
+      : null;
     this.dirCache = new DirectoryEtagRelayCache({ ttlMs: deps.dirCacheTtlMs });
+  }
+
+  /** Automatically binds a host paired with an OAuth-minted pair code to its owning tenant. */
+  bindPairedDeviceForOAuthCode(
+    createdBy: string | null | undefined,
+    device: Device,
+    token: string,
+  ): boolean {
+    return this.oauthDeviceBridge?.bindPairedDeviceForOAuthCode(createdBy, device, token) ?? false;
   }
 
   /** Resolves a strict control-plane `TenantContext` from either an OAuth Bearer session or a paired device token. */
@@ -179,6 +210,9 @@ export class OfficialServerController {
   /** Handles all `/v1/auth/*`, `/v1/security/boundary`, `/v1/tenant/*`, `/v1/e2ee/*`, `/v1/oss/*`, `/v1/telemetry/*`, and `/v1/files-fast/*` routes. */
   async handleHttp(req: IncomingMessage, res: ServerResponse, path: string, url: URL): Promise<boolean> {
     if (path.startsWith("/v1/auth/")) {
+      if (this.oauthDeviceBridge && (await this.oauthDeviceBridge.handleHttp(req, res, path))) {
+        return true;
+      }
       return this.oauth.handleHttp(req, res, path, url);
     }
 

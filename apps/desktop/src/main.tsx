@@ -17,6 +17,10 @@ import "./styles/radio-phone.css";
 import "./styles/radio-command.css";
 import "./styles/radio-hud.css";
 import "./styles/radio-pages.css";
+import "./styles/assistant-conversation-marks.css";
+import "./styles/assistant-compact-header.css";
+import "./styles/mobile-tasks.css";
+import "./styles/mobile-quick-sessions.css";
 import { appVersion, detectPlatform, installErrorLogging } from "./lib/bridge";
 import { logger } from "./lib/log";
 

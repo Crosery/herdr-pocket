@@ -6,10 +6,42 @@
  * deltas (`delta` / `reasoning` / `tool`) arrive, while enforcing a bounded hard ceiling.
  */
 
-import type { AcpPromptStreamEvent, RpcParams, RpcResult } from "@herdr-pocket/protocol";
+import type { AcpFallbackCandidate, AcpPromptStreamEvent, RpcParams, RpcResult } from "@herdr-pocket/protocol";
 import { ACP_CANCEL_RPC_TIMEOUT_MS } from "@herdr-pocket/protocol";
 
 export type StreamingDeadlineReason = "idle_timeout" | "hard_ceiling";
+
+/**
+ * Typed deadline error thrown by `runAcpPromptWithHeartbeat` preserving the heartbeat count
+ * so callers can distinguish zero-beat stalls (`first_token_timeout` -> safe emergency handoff /
+ * fallback) from mid-stream stalls after remote activity has already begun.
+ */
+export class AcpStreamDeadlineError extends Error {
+  readonly reason: StreamingDeadlineReason;
+  readonly beats: number;
+
+  constructor(reason: StreamingDeadlineReason, beats: number) {
+    super(beats === 0 ? "first_token_timeout" : `acp_stream_${reason}`);
+    this.name = "AcpStreamDeadlineError";
+    this.reason = reason;
+    this.beats = beats;
+  }
+}
+
+/** Picks the next untried ACP fallback candidate and returns remaining candidates. */
+export function selectNextAcpFallbackCandidate(
+  fallbacks: readonly AcpFallbackCandidate[],
+  triedHarnesses: ReadonlySet<string>,
+): { next: AcpFallbackCandidate; remaining: AcpFallbackCandidate[] } | null {
+  const next = fallbacks.find((f) => Boolean(f.harness?.trim()) && !triedHarnesses.has(f.harness!.trim().toLowerCase()));
+  if (!next?.harness?.trim()) return null;
+  const nextLower = next.harness.trim().toLowerCase();
+  const remaining = fallbacks.filter((f) => {
+    const h = f.harness?.trim().toLowerCase();
+    return Boolean(h) && !triedHarnesses.has(h!) && h !== nextLower;
+  });
+  return { next, remaining };
+}
 
 export interface StreamingHeartbeatDeadlineOptions {
   /** Idle budget without any stream activity before expiring. `<= 0` disables timers. */
@@ -233,9 +265,10 @@ export async function runAcpPromptWithHeartbeat(
             finish(() => {
               unregister();
               sendCancelOnce();
-              input.onDeadlineExpired?.(reason, deadline?.beatCount() ?? 0);
+              const beats = deadline?.beatCount() ?? 0;
+              input.onDeadlineExpired?.(reason, beats);
               promptPromise.catch(() => {});
-              reject(new Error(`acp_stream_${reason}`));
+              reject(new AcpStreamDeadlineError(reason, beats));
             });
           },
         });

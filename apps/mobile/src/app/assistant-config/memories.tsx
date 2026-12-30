@@ -10,17 +10,10 @@
  * - Zero emojis, zero bright green indicators, 100% Pocket UI primitives.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  Platform,
-  Pressable,
-  RefreshControl,
-  ScrollView,
-  StyleSheet,
-  TextInput,
-  View,
-} from "react-native";
+import { Platform, Pressable, RefreshControl, ScrollView, StyleSheet, TextInput, View } from "react-native";
 import { Text } from "react-native-paper";
-import { router, Stack } from "expo-router";
+import { Stack } from "expo-router";
+import { mobileRouter as router } from "../../lib/routerReadiness";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import * as Haptics from "expo-haptics";
 import {

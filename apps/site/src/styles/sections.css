@@ -228,7 +228,7 @@
 }
 
 .wb-chap.is-on .wb-chap-num {
-  color: var(--rose);
+  color: var(--brand);
 }
 
 .wb-chap-head strong {
@@ -267,12 +267,12 @@
   width: 100%;
   aspect-ratio: 16 / 10;
   margin-inline: auto;
-  background: #fff;
+  background: #ffffff;
   border-radius: clamp(8px, 1.1vw, 16px);
   box-shadow:
-    0 0 0 clamp(3px, 0.48vw, 7px) #f1e9e7,
-    0 20px 54px -21px #35172e3d;
-  border: 1px solid #2916271c;
+    0 0 0 clamp(3px, 0.48vw, 7px) var(--paper-warm),
+    0 20px 54px -21px rgba(22, 27, 34, 0.22);
+  border: 1px solid var(--paper-line);
   overflow: hidden;
   transform-origin: center top;
   transition: transform 0.35s var(--ease-out);
@@ -359,7 +359,7 @@
 }
 
 .wb-xy-dock-q {
-  color: var(--rose);
+  color: var(--brand);
   background: transparent;
   padding: 0;
   font-size: 12.5px;
@@ -424,8 +424,9 @@
 }
 
 .wb-xy-chip.is-on {
-  background: var(--rose-paper);
-  color: var(--key);
+  background: var(--brand-soft);
+  border-color: var(--brand-border);
+  color: var(--brand);
 }
 
 @media (min-width: 901px) {

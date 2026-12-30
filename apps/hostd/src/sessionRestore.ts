@@ -1,30 +1,13 @@
 import { execFileSync } from "node:child_process";
 import {
-  chmodSync,
-  closeSync,
-  existsSync,
-  fsyncSync,
-  mkdirSync,
-  openSync,
-  readdirSync,
-  readFileSync,
-  renameSync,
-  statSync,
-  unlinkSync,
-  writeFileSync,
+  chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync,
+  readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { cpus, homedir, loadavg, uptime } from "node:os";
 import { basename, dirname, join } from "node:path";
 import {
-  SHELL_HARNESSES,
-  agentKey,
-  canonicalUnifloHarnessId,
-  type Agent,
-  type AgentStatus,
-  type RestorableSession,
-  type RestoreListParams,
-  type RestoreResumeResult,
-  type SessionInfo,
+  SHELL_HARNESSES, agentKey, canonicalUnifloHarnessId,
+  type Agent, type AgentStatus, type RestorableSession, type RestoreListParams, type RestoreResumeResult, type SessionInfo,
 } from "@herdr-pocket/protocol";
 import { CONFIG_DIR } from "./config.ts";
 import { ensureWorkspaceTrustForCommand } from "./codexTrust.ts";
@@ -99,65 +82,18 @@ const SAFE_FLAG_VALUE_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@[\]-]{0,119}$/;
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 
 export const RESUMABLE_HARNESSES = new Set([
-  "claude",
-  "claude-code",
-  "omp",
-  "oh-my-pi",
-  "pi",
-  "codex",
-  "antigravity",
-  "agy",
-  "opencode",
-  "kilo",
-  "kilocode",
-  "gemini",
-  "minimax",
-  "mcode",
-  "mimocode",
-  "mimo",
-  "mimo-code",
-  "qoder",
-  "qodercli",
-  "qwen",
-  "qwen-code",
-  "workbuddy",
-  "codebuddy",
-  "hermes",
-  "factory",
-  "droid",
-  "cursor",
-  "cursor-agent",
-  "grok",
-  "kimi",
-  "kimi-code",
-  "prime",
-  "dsh",
-  "dsh-tui",
-  "deepseek-harness",
-  "kiro",
-  "kiro-cli",
-  "deveco",
-  "deveco-code",
+  "claude", "claude-code", "omp", "oh-my-pi", "pi", "codex", "antigravity", "agy",
+  "opencode", "kilo", "kilocode", "gemini", "minimax", "mcode", "mimocode", "mimo", "mimo-code",
+  "qoder", "qodercli", "qwen", "qwen-code", "workbuddy", "codebuddy", "hermes", "factory", "droid",
+  "cursor", "cursor-agent", "grok", "kimi", "kimi-code", "prime", "dsh", "dsh-tui",
+  "deepseek-harness", "kiro", "kiro-cli", "deveco", "deveco-code",
 ]);
 
 /** Known AI agent harnesses tracked for crash/reboot recovery (excludes plain CLI tools like vim/ssh/npm). */
 export const TRACKABLE_HARNESSES = new Set([
   ...RESUMABLE_HARNESSES,
-  "aider",
-  "amp",
-  "goose",
-  "crush",
-  "zcode",
-  "commandcode",
-  "reasonix",
-  "crosery",
-  "roo",
-  "copilot",
-  "devin",
-  "craft",
-  "openclaw",
-  "cline",
-  "iflow",
+  "aider", "amp", "goose", "crush", "zcode", "commandcode", "reasonix", "crosery",
+  "roo", "copilot", "devin", "craft", "openclaw", "cline", "iflow",
 ]);
 
 const HARNESS_LAUNCHER_ALIASES: Readonly<Record<string, readonly string[]>> = {
@@ -2571,16 +2507,17 @@ export class AgentSessionRestorer {
     space?: string;
     targetAddress?: string;
     replaceTarget?: boolean;
+    expectedTargetSessionKey?: string;
     all?: boolean;
   }): Promise<RestoreResumeResult> {
     // Concurrent clicks/sends on the same sleeping session share one launch
     // and every follower receives `existingAgent` once the leader resolves (preserving `resumed: 1, skipped: N-1`).
     const coalesceKey = !opts.all
-      ? opts.id?.trim() ||
-        (opts.address?.trim() ? `term:${opts.address.trim()}` : undefined) ||
-        (opts.sessionKey?.trim()
+      ? (opts.sessionKey?.trim()
           ? `uniflo:${this.canonicalSessionKey(opts.sessionKey.trim()) ?? opts.sessionKey.trim()}`
-          : undefined)
+          : undefined) ||
+        opts.id?.trim() ||
+        (opts.address?.trim() ? `term:${opts.address.trim()}` : undefined)
       : undefined;
     if (coalesceKey) {
       const inflight = this.inFlightManualResumes.get(coalesceKey);
@@ -2614,6 +2551,7 @@ export class AgentSessionRestorer {
     space?: string;
     targetAddress?: string;
     replaceTarget?: boolean;
+    expectedTargetSessionKey?: string;
     all?: boolean;
   }): Promise<RestoreResumeResult> {
     await this.deps.refreshLiveTerminals().catch(() => {});
@@ -2689,8 +2627,10 @@ export class AgentSessionRestorer {
       const isExplicitChildSession = Boolean(
         !addr && !keyFromId && rawSessionKey && canonicalSKey && rawSessionKey !== canonicalSKey,
       );
-      if (addr && this.state.entries[addr]) {
-        targets.push({ id: `term:${addr}`, entry: this.state.entries[addr] });
+      const addrEntry = addr ? this.state.entries[addr] : undefined;
+      const addrEntryCanonical = addrEntry ? this.canonicalSessionKey(addrEntry.sessionKey) : undefined;
+      if (addrEntry && (!canonicalSKey || (addrEntryCanonical !== undefined && addrEntryCanonical === canonicalSKey))) {
+        targets.push({ id: `term:${addr}`, entry: addrEntry });
       } else if (isExplicitChildSession && rawSessionKey) {
         targets.push({
           id: `uniflo:${rawSessionKey}`,
@@ -2824,10 +2764,38 @@ export class AgentSessionRestorer {
         // Prefer in-place shell resume when the tracked terminal OR explicit `targetAddress` is alive and idle at a bare shell.
         const targetT = targetAddr ? freshTerms.get(targetAddr) : undefined;
         const targetAgent = targetAddr ? freshAgents.find((a) => a.source === "hc" && a.localId === targetAddr) : undefined;
+        const targetTermStatus = typeof targetT?.status === "string" ? targetT.status : targetT?.status?.state;
+        const expectedTargetCanon = opts.expectedTargetSessionKey?.trim()
+          ? this.canonicalSessionKey(opts.expectedTargetSessionKey.trim()) ?? opts.expectedTargetSessionKey.trim()
+          : undefined;
+        const targetCanon = targetAgent?.sessionKey
+          ? this.canonicalSessionKey(targetAgent.sessionKey) ?? targetAgent.sessionKey
+          : undefined;
+        const canReplaceTargetBeforeSpawn = Boolean(
+          wantReplaceTarget &&
+            targetAddr &&
+            targetT &&
+            (!targetT.state || targetT.state === "live") &&
+            targetTermStatus !== "working" &&
+            targetTermStatus !== "blocked" &&
+            targetAgent?.status !== "working" &&
+            targetAgent?.status !== "blocked" &&
+            (!expectedTargetCanon || (targetCanon !== undefined && targetCanon === expectedTargetCanon)),
+        );
+        const preTargetSnap = canReplaceTargetBeforeSpawn
+          ? {
+              pid: targetT?.pid,
+              fgPid: targetT?.foreground?.pid,
+              hasAgent: Boolean(targetAgent),
+              programPid: targetAgent?.programPid,
+              sessionKey: targetAgent?.sessionKey,
+              entrySessionKey: targetAddr ? this.state.entries[targetAddr]?.sessionKey : undefined,
+            }
+          : null;
         const inPlaceAddr =
           entry && freshT && (!freshT.state || freshT.state === "live") && isActualBareShell(freshT, freshAgent)
             ? entry.address
-            : wantReplaceTarget && targetAddr && targetT && (!targetT.state || targetT.state === "live") && isActualBareShell(targetT, targetAgent)
+            : canReplaceTargetBeforeSpawn && targetAddr && targetT && isActualBareShell(targetT, targetAgent)
               ? targetAddr
               : undefined;
 
@@ -2914,24 +2882,48 @@ export class AgentSessionRestorer {
           this.dismissedRecentKeys.delete(rootKey);
         }
 
-        // Safely replace an idle current instance strictly AFTER the new resumed terminal spawned cleanly.
-        // Never close a busy (`working`) instance so active work is never lost.
-        if (
-          wantReplaceTarget &&
-          targetAddr &&
-          targetAddr !== spawned.terminal &&
-          targetT &&
-          (!targetT.state || targetT.state === "live") &&
-          targetAgent?.status !== "working" &&
-          this.deps.closeTerminal
-        ) {
-          if (this.state.entries[targetAddr]) {
-            delete this.state.entries[targetAddr];
-            this.dirty = true;
-            this.flushSave();
+        // Safely replace an idle current instance strictly AFTER the new resumed terminal spawned cleanly
+        // AND re-verifying live state/owner right before close (never close working/blocked/swapped panes).
+        if (preTargetSnap && targetAddr && targetAddr !== spawned.terminal && this.deps.closeTerminal) {
+          await this.deps.refreshLiveTerminals().catch(() => {});
+          const postT = this.deps.getTerminals().get(targetAddr);
+          const postAgent = this.deps.collectAgents().find((a) => a.source === "hc" && a.localId === targetAddr);
+          const postTermStatus = typeof postT?.status === "string" ? postT.status : postT?.status?.state;
+          const postCanon = postAgent?.sessionKey
+            ? this.canonicalSessionKey(postAgent.sessionKey) ?? postAgent.sessionKey
+            : undefined;
+          const stillSafeToReplace = Boolean(
+            postT &&
+              (!postT.state || postT.state === "live") &&
+              postTermStatus !== "working" &&
+              postTermStatus !== "blocked" &&
+              (preTargetSnap.hasAgent ? Boolean(postAgent) : !postAgent) &&
+              postAgent?.status !== "working" &&
+              postAgent?.status !== "blocked" &&
+              postT.pid === preTargetSnap.pid &&
+              postT.foreground?.pid === preTargetSnap.fgPid &&
+              postAgent?.programPid === preTargetSnap.programPid &&
+              postAgent?.sessionKey === preTargetSnap.sessionKey &&
+              this.state.entries[targetAddr]?.sessionKey === preTargetSnap.entrySessionKey &&
+              (!expectedTargetCanon || (postCanon !== undefined && postCanon === expectedTargetCanon)),
+          );
+          if (stillSafeToReplace) {
+            let closed = false;
+            try {
+              await this.deps.closeTerminal(targetAddr);
+              closed = true;
+            } catch {
+              closed = false;
+            }
+            if (closed) {
+              if (this.state.entries[targetAddr]) {
+                delete this.state.entries[targetAddr];
+                this.dirty = true;
+                this.flushSave();
+              }
+              replacedAddress = targetAddr;
+            }
           }
-          await this.deps.closeTerminal(targetAddr).catch(() => undefined);
-          replacedAddress = targetAddr;
         }
 
         resumed.push({

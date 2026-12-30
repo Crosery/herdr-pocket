@@ -1,3 +1,4 @@
+import { promptStatus } from "../lib/agentPromptEvidence";
 import type { Agent, Device } from "@herdr-pocket/protocol";
 
 /** Agent groups of the sidebar list, Herdr's "Working 5 / Idle 43" in our words. */
@@ -18,14 +19,15 @@ export function hasWorkingSubagents(a: Pick<Agent, "subagentsWorking">): boolean
 }
 
 export function isOnlySubagentsWorking(a: Pick<Agent, "status" | "subagentsWorking">): boolean {
-  return a.status !== "working" && a.status !== "blocked" && hasWorkingSubagents(a);
+  return a.status !== "working" && promptStatus(a) !== "blocked" && hasWorkingSubagents(a);
 }
 
 export function listGroup(a: Agent, devices: Record<string, Device>): ListGroup {
   if (!devices[a.deviceId]?.online) return "offline";
-  if (a.status === "blocked") return "blocked";
-  if (a.status === "working" || hasWorkingSubagents(a)) return "working";
-  return a.status === "done" ? "done" : "idle";
+  const status = promptStatus(a);
+  if (status === "blocked") return "blocked";
+  if (status === "working" || hasWorkingSubagents(a)) return "working";
+  return status === "done" ? "done" : "idle";
 }
 
 export const lastChange = (a: Agent): number => a.statusSince ?? a.updatedAt;

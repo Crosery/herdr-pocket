@@ -324,6 +324,10 @@ export class MemoryDistiller {
         index.get(k)!.add(node);
       }
     }
+    const liveActiveTopics = new Set<string>();
+    for (const active of mesh.list({ nowMs: at, activeOnly: true }).nodes) {
+      if (active.topicKey) liveActiveTopics.add(`${memoryScope(active)}\0${active.topicKey}`);
+    }
     for (const n of peers) {
       if (n.memoryStatus !== "candidate" || isProtectedMemory(n)) continue;
       const fresh = mesh.get(n.id, at);
@@ -333,16 +337,14 @@ export class MemoryDistiller {
         mesh.isForgotten(fresh.fact, memoryScope(fresh))
       )
         continue;
-      if (
-        fresh.topicKey &&
-        peers.some((p) => isActiveMemory(p) && memoryScope(p) === memoryScope(fresh) && p.topicKey === fresh.topicKey)
-      )
-        continue;
+      const topicScopeKey = fresh.topicKey ? `${memoryScope(fresh)}\0${fresh.topicKey}` : "";
+      if (topicScopeKey && liveActiveTopics.has(topicScopeKey)) continue;
       mesh.update(
         n.id,
         { memoryStatus: "active", validity: "current", evolutionReason: "独立来源一致，转为有效记忆" },
         { nowMs: at },
       );
+      if (topicScopeKey) liveActiveTopics.add(topicScopeKey);
       this.audit("PROMOTE", n.id, [n.id], "独立来源印证", at);
       changed++;
     }

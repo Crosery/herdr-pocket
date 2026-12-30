@@ -1,27 +1,13 @@
 import {
-  appendPeer,
-  type PeerRow,
-  compareConvEvents,
-  formatModelSwitchSummary,
-  isAskQuestionResultOutput,
-  isCommandErrorOutput,
-  isDismissedCommandOutput,
-  isOtherProgram,
-  isQuestionToolName,
-  parseAskQuestionInput,
-  parseHcPeerEnvelope,
-  parseLocalCommandOutputTag,
-  parseModelSwitchEvent,
-  parsePeerProtocolEnvelope,
-  parseSlashCommandTag,
-  parseStructuredUserBlock,
-  resolveHcSenderAgentKey,
-  sanitizeAntigravityUserMessageText,
-  splitFiles,
-  summarizeAskQuestionInput,
-  unwrapPastedContent,
-  type ChatDisplayMode,
-  type ConvEvent,
+  appendPeer, type PeerRow, canCoalesceFinalDuplicateAssistant, compareConvEvents, FINAL_ASSISTANT_DUP_WINDOW_MS,
+  formatModelSwitchSummary, isAskQuestionResultOutput, isAsyncUserVisibleMessageToolName, isCommandErrorOutput,
+  isConfirmedUserVisibleMessageResult, isDismissedCommandOutput, isInteractiveQuestionToolName, isOtherProgram,
+  isQuestionToolName, isUserVisibleMessageToolName, mergeAdjacentSplitCommandLabel, normalizeAssistantDedupText,
+  parseAskQuestionInput, parseHcPeerEnvelope, parseLocalCommandOutputTag, parseModelSwitchEvent,
+  parsePeerProtocolEnvelope, parseSlashCommandTag, parseStructuredUserBlock, resolveHcSenderAgentKey,
+  resolveUserVisibleToolPromotions, sanitizeAntigravityUserMessageText, splitFiles, summarizeAskQuestionInput,
+  summarizeUserVisibleMessageToolInput, unwrapPastedContent,
+  type ChatDisplayMode, type ConvEvent, type PromotedToolMessageMeta,
 } from "@herdr-pocket/protocol";
 
 export type ToolCallEvent = Extract<ConvEvent, { kind: "tool_call" }>;
@@ -33,6 +19,7 @@ export interface ToolStep {
   id: string;
   callId: string;
   name: string;
+  session?: string;
   category: ToolCategory;
   input: unknown;
   summary: string;
@@ -70,7 +57,7 @@ export type ChatRow =
       /** The transcript copy as the agent got it, when it differs from `text`: matching optimistic sends needs the paste boundaries. */
       matchText?: string;
     }
-  | { kind: "assistant"; id: string; text: string; ts: number; pos?: string; partial?: boolean; streaming?: boolean; model?: string }
+  | { kind: "assistant"; id: string; text: string; ts: number; pos?: string; partial?: boolean; streaming?: boolean; model?: string; projectedTool?: PromotedToolMessageMeta }
   | { kind: "thinking"; id: string; text: string; ts: number; pos?: string; defaultOpen?: boolean; streaming?: boolean }
   | { kind: "system"; id: string; summary: string; text: string; ts: number; pos?: string }
   | {
@@ -112,7 +99,7 @@ export type ChatRow =
   | { kind: "turn_end"; id: string; ts: number; pos?: string };
 
 export const KEEP_EVENTS = 4000;
-const MAX_PAGINATED_EVENTS = 20_000;
+export const MAX_PAGINATED_EVENTS = 20_000;
 
 function sameToolInput(a: unknown, b: unknown): boolean {
   if (a === b) return true;
@@ -503,8 +490,10 @@ export function reconcileSessionEventsBatch(
       maxEvents: Math.min(MAX_PAGINATED_EVENTS, Math.max(KEEP_EVENTS, prevEvents.length + responseEvents.length)),
     });
     const hitCap = merged.length >= MAX_PAGINATED_EVENTS;
+    // Keep advancing through filtered pure-noise pages (`responseEvents.length === 0`) as long as
+    // `more` is true and `nextBefore` strictly moved past `beforeCursor`.
     const nextCursor =
-      hitCap || !more || !nextBefore || nextBefore === beforeCursor || responseEvents.length === 0
+      hitCap || !more || !nextBefore || nextBefore === beforeCursor
         ? null
         : nextBefore;
     return {
@@ -748,16 +737,7 @@ function shortPath(raw: string): string {
   return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
 }
 
-const FILE_INPUT_KEYS = [
-  "file_path",
-  "path",
-  "Path",
-  "TargetFile",
-  "AbsolutePath",
-  "file",
-  "SearchPath",
-  "SearchDirectory",
-] as const;
+const FILE_INPUT_KEYS = ["file_path", "path", "Path", "TargetFile", "AbsolutePath", "file", "SearchPath", "SearchDirectory"] as const;
 
 const PARTIAL_FILE_KEY_RE =
   /"(?:file_path|path|Path|TargetFile|AbsolutePath|file|SearchPath|SearchDirectory)"\s*:\s*"((?:\\.|[^"])*)/i;
@@ -812,6 +792,9 @@ export function toolInputSummary(input: unknown, toolName?: string): string {
   if (isQuestionToolName(toolName)) {
     return summarizeAskQuestionInput(input, 96);
   }
+  if (isUserVisibleMessageToolName(toolName)) {
+    return summarizeUserVisibleMessageToolInput(input, 96);
+  }
   if (typeof input === "string") {
     const t = input.trim();
     if (!t) return "";
@@ -835,16 +818,7 @@ export function toolInputSummary(input: unknown, toolName?: string): string {
   if ("questions" in o || ("question" in o && ("options" in o || "choices" in o || "follow_up" in o || "suggestions" in o)) || typeof o.html === "string") {
     return summarizeAskQuestionInput(o, 96);
   }
-  for (const k of [
-    "file_path",
-    "path",
-    "Path",
-    "TargetFile",
-    "AbsolutePath",
-    "file",
-    "SearchPath",
-    "SearchDirectory",
-  ]) {
+  for (const k of FILE_INPUT_KEYS) {
     const v = o[k];
     if (typeof v === "string" && v.trim()) return clipChars(shortPath(v), 72);
   }
@@ -1077,6 +1051,7 @@ export interface IncrementalFoldCache {
   prefixRows: ChatRow[];
   prefixCallIds: Set<string>;
   prefixResultIds: Set<string>;
+  prefixPromotedScopeCalls?: Set<string>;
   allEvents?: ConvEvent[];
   allRows?: ChatRow[];
   allResultIds?: Set<string>;
@@ -1095,6 +1070,7 @@ interface InternalFoldResult {
   lastBarrierRowCount: number;
   barrierCallIds: Set<string>;
   barrierResultIds: Set<string>;
+  barrierPromotedScopeCalls: Set<string>;
   allResultIds: Set<string>;
   hasAssistantRow: boolean;
   mutatedPriorAssistant?: boolean;
@@ -1569,10 +1545,7 @@ export function extractTodoEntries(input: unknown): ParsedTodoEntry[] {
 const APPROVAL_TOOL_NAME_RE = /(?:^|[_-])(?:approve|approval|confirm|permission|request_approval|ask_permission)(?:$|[_-])/i;
 function isUnfoldableInteractiveTool(name: string | undefined): boolean {
   if (!name) return false;
-  return isQuestionToolName(name) || APPROVAL_TOOL_NAME_RE.test(name.trim());
-}
-function stripWsNorm(s: string): string {
-  return s.replace(/[\s\u200B-\u200D\uFEFF]+/g, "");
+  return isInteractiveQuestionToolName(name) || APPROVAL_TOOL_NAME_RE.test(name.trim());
 }
 
 function finalizeRowsPass(rows: ChatRow[], initialSawAssistantAfter = false): boolean {
@@ -1601,7 +1574,12 @@ function foldConvEventsInternal(
   collectBarrierCallIds = true,
   priorAssistant?: Extract<ChatRow, { kind: "assistant" }>,
   initialSawAssistantAfter = false,
+  priorPromotedScopeCalls?: ReadonlySet<string>,
 ): InternalFoldResult {
+  const promoPlan = resolveUserVisibleToolPromotions(events, priorPromotedScopeCalls);
+  const activePromotedScopeCalls = new Set<string>(priorPromotedScopeCalls);
+  let barrierPromotedScopeCalls = new Set<string>();
+  let maxPromotedResultIdx = -1;
   const rows: ChatRow[] = [];
   const openByCallId = new Map<string, ToolStep[]>();
   const lastCompletedByCallId = new Map<string, ToolStep>();
@@ -1659,10 +1637,14 @@ function foldConvEventsInternal(
     q.push(step);
   };
 
-  const shiftOpenCall = (callId: string): ToolStep | undefined => {
+  const shiftOpenCall = (callId: string, session?: string): ToolStep | undefined => {
     const q = openByCallId.get(callId);
     if (!q || q.length === 0) return undefined;
-    const step = q.length === 1 ? q.pop()! : q.shift()!;
+    const matchIdx = session
+      ? q.findIndex((s) => !s.session || s.session === session)
+      : 0;
+    if (matchIdx < 0) return undefined;
+    const step = q.splice(matchIdx, 1)[0]!;
     if (q.length === 0) openByCallId.delete(callId);
     return step;
   };
@@ -1956,6 +1938,7 @@ function foldConvEventsInternal(
           break;
         }
         if (!e.text.trim() && !e.injected?.trim()) break;
+        activePromotedScopeCalls.clear();
         clearPriorStreaming();
         finalizeOpenSteps();
         flushPending();
@@ -2039,9 +2022,9 @@ function foldConvEventsInternal(
         if (!answer.trim()) break;
         flushPending();
         const prevAsst = rows.length > 0 ? rows[rows.length - 1] : priorAssistant;
-        if (prevAsst?.kind === "assistant" && prevAsst.id !== e.id) {
-          const prevNorm = stripWsNorm(prevAsst.text);
-          const nextNorm = stripWsNorm(answer);
+        if (prevAsst?.kind === "assistant" && prevAsst.id !== e.id && !prevAsst.projectedTool) {
+          const prevNorm = normalizeAssistantDedupText(prevAsst.text);
+          const nextNorm = normalizeAssistantDedupText(answer);
           if (prevAsstWasPartial && rows.length > 0 && (nextNorm === prevNorm || nextNorm.startsWith(prevNorm) || prevNorm.startsWith(nextNorm))) {
             prevAsst.text = !e.partial || nextNorm.length >= prevNorm.length ? answer : prevAsst.text;
             prevAsst.ts = Math.max(prevAsst.ts, e.ts);
@@ -2050,13 +2033,22 @@ function foldConvEventsInternal(
             if (e.partial) { prevAsst.streaming = true; activeStreamingRowIdx = rows.length - 1; }
             else delete prevAsst.streaming;
             if (e.model) prevAsst.model = e.model;
-            if (!e.partial && i < events.length - 1) {
+            if (!e.partial && !promoPlan.hasUnconfirmedCall && i >= maxPromotedResultIdx && i < events.length - 1) {
               lastBarrierEventIdx = i; lastBarrierRowCount = rows.length;
               lastBarrierCallIdCount = seenCallIdsList.length; lastBarrierResultIdCount = seenResultIdsList.length;
+              barrierPromotedScopeCalls = new Set(activePromotedScopeCalls);
             }
             break;
           }
-          if (!e.partial && !prevAsst.partial && prevNorm === nextNorm) {
+          if (
+            !e.partial &&
+            !prevAsst.partial &&
+            canCoalesceFinalDuplicateAssistant(
+              { id: prevAsst.id, ts: prevAsst.ts, pos: prevAsst.pos, normText: prevNorm, fromProjectedTool: Boolean(prevAsst.projectedTool) },
+              { id: e.id, ts: e.ts, pos: e.pos, normText: nextNorm, partial: e.partial },
+              FINAL_ASSISTANT_DUP_WINDOW_MS,
+            )
+          ) {
             if (e.model && !prevAsst.model) {
               if (rows.length > 0) {
                 prevAsst.model = e.model;
@@ -2072,9 +2064,10 @@ function foldConvEventsInternal(
         }
         rows.push({ kind: "assistant", id: e.id, text: answer, ts: e.ts, pos: e.pos, partial: e.partial, ...(e.partial ? { streaming: true } : {}), ...(e.model ? { model: e.model } : {}) });
         if (e.partial) activeStreamingRowIdx = rows.length - 1;
-        if (!e.partial && i < events.length - 1) {
+        if (!e.partial && !promoPlan.hasUnconfirmedCall && i >= maxPromotedResultIdx && i < events.length - 1) {
           lastBarrierEventIdx = i; lastBarrierRowCount = rows.length;
           lastBarrierCallIdCount = seenCallIdsList.length; lastBarrierResultIdCount = seenResultIdsList.length;
+          barrierPromotedScopeCalls = new Set(activePromotedScopeCalls);
         }
         break;
       }
@@ -2086,8 +2079,8 @@ function foldConvEventsInternal(
         clearPriorStreaming();
         finalizeOpenSteps();
         if (prevThink?.kind === "thinking" && prevThink.id !== e.id) {
-          const prevNorm = stripWsNorm(prevThink.text);
-          const nextNorm = stripWsNorm(text);
+          const prevNorm = normalizeAssistantDedupText(prevThink.text);
+          const nextNorm = normalizeAssistantDedupText(text);
           const isPartialUpgrade = prevThinkWasStreaming && (nextNorm === prevNorm || nextNorm.startsWith(prevNorm) || prevNorm.startsWith(nextNorm));
           if (isPartialUpgrade || (!prevThinkWasStreaming && !e.partial && prevNorm === nextNorm)) {
             prevThink.text = !e.partial || nextNorm.length >= prevNorm.length ? text : prevThink.text;
@@ -2152,15 +2145,16 @@ function foldConvEventsInternal(
           finalizeOpenSteps();
           flushPending();
           const isError = e.subtype === "command_error" || Boolean(parsedOut?.isError) || isCommandErrorOutput(cleanBody);
-          rows.push({
-            kind: "command_result",
-            id: e.id,
-            command: e.summary?.trim() || (isError ? "命令失败" : "命令输出"),
-            text: cleanBody,
-            isError,
-            ts: e.ts,
-            pos: e.pos,
-          });
+          const command = e.summary?.trim() || (isError ? "命令失败" : "命令输出");
+          const prevCmd = rows[rows.length - 1];
+          if (prevCmd?.kind === "command_result") {
+            const mergedLabel = mergeAdjacentSplitCommandLabel(prevCmd, { command, text: cleanBody, isError, ts: e.ts });
+            if (mergedLabel) {
+              prevCmd.command = mergedLabel;
+              break;
+            }
+          }
+          rows.push({ kind: "command_result", id: e.id, command, text: cleanBody, isError, ts: e.ts, pos: e.pos });
           break;
         }
         const note: Intermediate = {
@@ -2181,26 +2175,27 @@ function foldConvEventsInternal(
       }
       case "tool_call": {
         clearPriorStreaming();
+        const promoted = promoPlan.promotedByCallIndex.get(i);
+        if (promoted) {
+          finalizeOpenSteps();
+          flushPending();
+          if (collectBarrierCallIds) seenCallIdsList.push(e.call_id);
+          if (e.call_id) activePromotedScopeCalls.add(`${e.session}\u0000${e.call_id}`);
+          maxPromotedResultIdx = Math.max(maxPromotedResultIdx, promoted.resultIndex);
+          rows.push({ kind: "assistant", id: e.id, text: promoted.text, ts: e.ts, pos: e.pos, partial: false, projectedTool: promoted });
+          break;
+        }
         if (sawResultSinceLastCall) {
-          // Earlier tool batch already returned results and the model has moved on to a new tool call;
-          // finalize any unreturned orphan calls from that earlier batch while keeping parallel calls in the new batch intact.
           finalizeOpenSteps();
         }
         const step: ToolStep = {
-          id: e.id,
-          callId: e.call_id,
-          name: e.name,
-          category: toolCategory(e.name),
-          input: e.input,
-          summary: toolInputSummary(e.input, e.name),
-          ts: e.ts,
-          running: true,
-          isError: false,
+          id: e.id, callId: e.call_id, name: e.name, session: e.session, category: toolCategory(e.name),
+          input: e.input, summary: toolInputSummary(e.input, e.name), ts: e.ts, running: true, isError: false,
         };
         pushOpenCall(e.call_id, step);
         if (collectBarrierCallIds) seenCallIdsList.push(e.call_id);
         openSteps.add(step);
-        if (isQuestionToolName(step.name)) openQuestions++;
+        if (isInteractiveQuestionToolName(step.name)) openQuestions++;
         if (isUnfoldableInteractiveTool(step.name)) {
           flushPending();
           rows.push({ kind: "tool", id: e.id, ts: e.ts, pos: e.pos, step });
@@ -2215,7 +2210,8 @@ function foldConvEventsInternal(
           seenCallIdsList.push(e.call_id);
           seenResultIdsList.push(e.id);
         }
-        let existing: ToolStep | undefined = shiftOpenCall(e.call_id);
+        if (promoPlan.suppressedResultIndices.has(i)) break;
+        let existing: ToolStep | undefined = shiftOpenCall(e.call_id, e.session);
         const matchedOpen = Boolean(existing);
         if (!existing) {
           // Allow idempotent streaming updates to the exact same tool_result event ID without
@@ -2252,23 +2248,16 @@ function foldConvEventsInternal(
         if (existing) {
           existing.result = e;
           existing.running = false;
-          existing.isError = Boolean(e.is_error);
-          if (openSteps.delete(existing) && isQuestionToolName(existing.name)) openQuestions--;
+          existing.isError =
+            Boolean(e.is_error) ||
+            (isUserVisibleMessageToolName(existing.name) &&
+              !isConfirmedUserVisibleMessageResult(e.output, e.is_error, isAsyncUserVisibleMessageToolName(existing.name)));
+          if (openSteps.delete(existing) && isInteractiveQuestionToolName(existing.name)) openQuestions--;
           lastCompletedByCallId.set(e.call_id, existing);
         } else {
-          // Orphan result whose tool_call sat before the loaded page: synthesize one paired step
-          // instead of rendering a broken standalone result card or clobbering an earlier completed call.
           const step: ToolStep = {
-            id: e.id,
-            callId: e.call_id,
-            name: e.name || "tool",
-            category: toolCategory(e.name || "tool"),
-            input: undefined,
-            summary: "",
-            result: e,
-            ts: e.ts,
-            running: false,
-            isError: Boolean(e.is_error),
+            id: e.id, callId: e.call_id, name: e.name || "tool", session: e.session, category: toolCategory(e.name || "tool"),
+            input: undefined, summary: "", result: e, ts: e.ts, running: false, isError: Boolean(e.is_error),
           };
           lastCompletedByCallId.set(e.call_id, step);
           if (isUnfoldableInteractiveTool(step.name)) {
@@ -2282,6 +2271,7 @@ function foldConvEventsInternal(
         break;
       }
       case "turn_end": {
+        activePromotedScopeCalls.clear();
         clearPriorStreaming();
         finalizeOpenSteps();
         flushPending();
@@ -2314,14 +2304,8 @@ function foldConvEventsInternal(
     lastBarrierEventIdx = -1;
   }
   return {
-    rows,
-    lastBarrierEventIdx,
-    lastBarrierRowCount,
-    barrierCallIds,
-    barrierResultIds,
-    allResultIds,
-    hasAssistantRow,
-    ...(mutatedPriorAssistant ? { mutatedPriorAssistant: true } : {}),
+    rows, lastBarrierEventIdx, lastBarrierRowCount, barrierCallIds, barrierResultIds, barrierPromotedScopeCalls,
+    allResultIds, hasAssistantRow, ...(mutatedPriorAssistant ? { mutatedPriorAssistant: true } : {}),
   };
 }
 
@@ -2376,7 +2360,7 @@ export function foldConvEventsIncremental(
       const tailEvents = events.slice(prevCache.prefixEventCount);
       const lastPrefixRow = prevCache.prefixRows[prevCache.prefixRows.length - 1];
       const priorAssistant = lastPrefixRow?.kind === "assistant" ? lastPrefixRow : undefined;
-      const tailRes = foldConvEventsInternal(tailEvents, mode, true, true, priorAssistant);
+      const tailRes = foldConvEventsInternal(tailEvents, mode, true, true, priorAssistant, false, prevCache.prefixPromotedScopeCalls);
       if (!tailRes.mutatedPriorAssistant) {
         const combinedRows = tailRes.rows.length
           ? [...prevCache.prefixRows, ...tailRes.rows]
@@ -2400,14 +2384,10 @@ export function foldConvEventsIncremental(
             for (const rid of tailRes.barrierResultIds) mergedResultIds.add(rid);
           }
           nextCache = {
-            mode,
-            prefixEventCount: newPrefixEventCount,
-            prefixEvents: events.slice(0, newPrefixEventCount),
-            prefixRows: newPrefixRows,
-            prefixCallIds: mergedCallIds,
-            prefixResultIds: mergedResultIds,
-            allEvents: events.slice(),
-            allRows: combinedRows,
+            mode, prefixEventCount: newPrefixEventCount, prefixEvents: events.slice(0, newPrefixEventCount),
+            prefixRows: newPrefixRows, prefixCallIds: mergedCallIds, prefixResultIds: mergedResultIds,
+            prefixPromotedScopeCalls: tailRes.barrierPromotedScopeCalls,
+            allEvents: events.slice(), allRows: combinedRows,
             allResultIds: prevCache.allResultIds && tailRes.allResultIds.size > 0
               ? new Set([...prevCache.allResultIds, ...tailRes.allResultIds])
               : (prevCache.allResultIds ?? tailRes.allResultIds),
@@ -2532,6 +2512,7 @@ export function foldConvEventsIncremental(
     prefixRows: prefixEventCount > 0 ? full.rows.slice(0, full.lastBarrierRowCount) : [],
     prefixCallIds: prefixEventCount > 0 ? full.barrierCallIds : new Set(),
     prefixResultIds: prefixEventCount > 0 ? full.barrierResultIds : new Set(),
+    prefixPromotedScopeCalls: prefixEventCount > 0 ? full.barrierPromotedScopeCalls : new Set(),
     allEvents: events.slice(), allRows: full.rows, allResultIds: full.allResultIds, hasAssistantRow: full.hasAssistantRow,
   };
   return { rows: full.rows, cache, reusedPrefixRows: 0 };

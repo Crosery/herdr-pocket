@@ -37,6 +37,7 @@ import {
   type MobileRtcPutFileOptions,
   type MobileRtcPutFileSource,
 } from "./mobileRtcFileTransfer.ts";
+import { decodeMobileRelayBinaryPackets } from "./mobileRelayBinaryPortal.ts";
 import { shouldDeferMobileWsLongRpcEviction } from "./mobilePortalFastStart.ts";
 import { computeMobileNetworkFingerprint, detectMobileNetworkTopology, enforceMobileRoutePreferenceOnActiveLink, evictMobileDirectLinkForBypass, mobileRouteKey, mobileRouteMemory, registerActiveMobileDirectLink, unregisterActiveMobileDirectLink } from "./routeMemory.ts";
 export { enforceMobileRoutePreferenceOnActiveLink, evictMobileDirectLinkForBypass };
@@ -427,25 +428,18 @@ export class DirectLink {
         plain.byteLength >= 4 &&
         plain[0] === 0x50 &&
         plain[1] === 0x4b &&
-        plain[2] === 0x46 &&
-        plain[3] === 0x31
+        ((plain[2] === 0x46 && plain[3] === 0x31) ||
+          (plain[2] === 0x56 && plain[3] === 0x32) ||
+          (plain[2] === 0x42 && plain[3] === 0x32))
       ) {
-        const decoded = decodeBinaryPortalStreamFrame(plain);
-        if (decoded && decoded.bytes.byteLength > 0) {
-          this.onFrame({
-            type: "stream_event",
-            id: decoded.id,
-            event: {
-              ...decoded.meta,
-              kind: "portal_frame",
-              data: "",
-              rawBytes: decoded.bytes,
-              byteLength: decoded.bytes.byteLength,
-              transport: this.kind,
-            },
-          });
+        const decodedList = decodeMobileRelayBinaryPackets(plain);
+        if (decodedList.length > 0) {
+          for (const item of decodedList) {
+            this.onFrame({ ...item, event: { ...item.event, transport: this.kind } } as Frame);
+          }
           return;
         }
+        return;
       }
       let f: Frame;
       try {

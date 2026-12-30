@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ComponentRef } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ComponentRef, type ComponentType, type ReactNode } from "react";
 import { ActivityIndicator, AppState, FlatList, Image, Keyboard, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, TextInput, useWindowDimensions, View, type FlatListProps, type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
 import { Text as PaperText } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -7,7 +7,7 @@ import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import * as Linking from "expo-linking";
 import Animated, { FadeIn } from "react-native-reanimated";
-import { groupQuietBackgroundNotices, parseTeaInviteLink, stripRedundantChannelPrefix, type Agent, type AssistantAction, type AssistantItem, type AssistantItemAttachment, type AssistantTraceStep, type Device, type QuietNoticeGroupEntry } from "@herdr-pocket/protocol";
+import { groupQuietBackgroundNotices, parseTeaInviteLink, stripRedundantChannelPrefix, type Agent, type AssistantItem, type AssistantItemAttachment, type AssistantTraceStep, type Device, type QuietNoticeGroupEntry } from "@herdr-pocket/protocol";
 import { Card, HarnessAvatar, IconTile, PageBackground, PocketToast, SendPill } from "../../components/ui";
 import { MobileLightboxModal, type MobileLightboxItem } from "../../components/MobileLightboxModal";
 import { CuteIcon } from "../../components/icons";
@@ -15,11 +15,15 @@ import { CompanionPickerSheet, MobileLivingCompanion } from "../../components/Mo
 import { MobileCalendarTab } from "../../components/MobileCalendarTab";
 import { MobileTeaHouseView } from "../../components/MobileTeaHouseView";
 import { openAgent } from "../../components/agents";
+import { MobileHomeQuickResumePill } from "../../components/MobileQuickSessionStrip";
+import { buildMobileQuickSessions, pickHomeQuickResumeSession, type QuickSessionItem } from "../../lib/mobileQuickSessions";
+import { useSyncedUiState } from "../../lib/uiStateSync";
 import { mdStyles } from "../../components/chat";
 import { Md } from "../../components/md";
 import { MobileTextSelectModal } from "../../components/MobileTextSelectModal";
 import { CallBar, CallScreen } from "../../components/CallScreen";
 import { AgentLink, MobileInlineExtras, NoticeBubble, NoticeIcon, noticeLook } from "../../components/notice";
+import { MobileAssistantActionCard } from "../../components/MobileAssistantActionCard";
 import { MobileConnectorSetupCard } from "../../components/MobileConnectorSetupCard";
 import { MobilePluginSetupCard, readMobilePluginSetupCard } from "../../components/MobilePluginSetupCard";
 import { MobileInlineProjectProxyReceipt, MobileProjectOverviewStrip } from "../../components/MobileProjectBotProxyCard";
@@ -29,6 +33,9 @@ import { hasMeaningfulLayoutHeightChange } from "../../lib/mobileScrollStability
 import { releaseAgentOpenGuard } from "../../lib/mobileNavGuard";
 import { resolveMobileExecHeaderIcon, resolveMobileExecHeaderSummary } from "../../lib/mobileTapPerf";
 import { ExperimentalAssistantHub } from "../../components/experimental/ExperimentalAssistantHub";
+import type { MobileAssistantPhoneSheetProps, MobilePhoneTabId } from "../../components/MobileAssistantPhoneSheet";
+import { MobileDefaultHomeHeader } from "../../components/MobileDefaultHomeHeader";
+import { consumePendingMobilePhoneLaunch, subscribePendingMobilePhoneLaunch } from "../../components/MobileOnboardingPhoneCard";
 import { MobileChannelOriginMicro } from "../../components/MobileChannelOriginMicro";
 import { MobileAssistantMediaAttachments } from "../../components/MobileAssistantMediaAttachments";
 import { formatMobileOriginMicroIndicator } from "../../lib/assistantInlineProse";
@@ -36,8 +43,10 @@ import { RemindersSheet } from "../../components/reminders";
 import { PocketKeyboardAvoidingView } from "../../components/PocketKeyboardAvoidingView";
 import { PocketButton } from "../../components/pocket";
 import { useMobileBottomBoundary } from "../../lib/useMobileBottomBoundary";
-import { router, useFocusEffect, useIsFocused, useLocalSearchParams, type Href } from "expo-router";
+import { useFocusEffect, useIsFocused, useLocalSearchParams, type Href } from "expo-router";
+import { mobileRouter as router } from "../../lib/routerReadiness";
 import { clearAssistant, decideAction, getAssistantItemRenderKey, hydrateWarmAssistantSnapshot, loadAssistant, sendToAssistant, setAssistantWatching, stopAssistantTurn, useAssistant, useAssistantDraft } from "../../lib/assistant";
+import * as assistantConfigMod from "../../lib/assistantConfig";
 import { loadMobileProjectBotOverview } from "../../lib/mobileProjectBotClient";
 
 /** Programmatic maintenance reset helper: clears thread & composer draft atomically (no manual header New Chat button). */
@@ -118,6 +127,19 @@ import { resolvePlatformTextSelectable } from "../../lib/mobileRenderStability";
 import { usePalette } from "../../theme/theme";
 import { useReducedMotionFlag } from "../../theme/pocketMotion";
 import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, type Palette } from "../../theme/tokens";
+import { computeKeyboardCompanionProgress, isAssistantTailLive, shouldRenderBottomThinkingIndicator, type UiRect } from "../../lib/mobileMusePhysics";
+import {
+  buildMobileModelSwitchChoices,
+  classifyMobileReplyOutcome,
+  findRetrySourcePromptForAssistantItem,
+  projectAscendingWithDateDividers,
+  retryMainAssistantTurn,
+  switchModelAndRetryMainAssistant,
+  type MobileModelSwitchChoice,
+  type MobileProjectedEntry,
+} from "../../lib/mobileChatRecoveryAndDate";
+import { MobileDateDivider, MobileFailedReplyCard, MobileSwitchModelRetrySheet } from "../../components/MobileChatRecoveryElements";
+import { CalmWaitingBubble, ComposerSwipeDismissSurface, FeatheredStreamText, FloatingLiveStatusPill, SpringMessageActionBar } from "../../components/MobileMuseElements";
 
 const TITLE = "助理";
 const SUGGESTIONS = ["谁在等我？", "大家都在忙什么？", "最近谁跑完了，结果怎么样？", "帮我把明天上午 10 点的发版加到日历"];
@@ -163,10 +185,14 @@ function Text({ selectable, ...rest }: ComponentProps<typeof PaperText>) {
   return <PaperText {...rest} selectable={resolvePlatformTextSelectable(selectable, Platform.OS)} />;
 }
 
+type AssistantListEntry = MobileProjectedEntry<QuietNoticeGroupEntry<AssistantItem>>;
+function getAssistantEntryTs(entry: QuietNoticeGroupEntry<AssistantItem>): number | undefined {
+  return entry.kind === "quiet_group" ? entry.items[0]?.ts : entry.item.ts;
+}
+
 export default function AssistantScreen() {
   const p = usePalette();
   const insets = useSafeAreaInsets();
-  const items = useAssistant((s) => s.items);
   const busy = useAssistant((s) => s.busy);
   const busyLabel = useAssistant((s) => s.busyLabel);
   const ready = useAssistant((s) => s.ready);
@@ -174,7 +200,21 @@ export default function AssistantScreen() {
   const loaded = useAssistant((s) => s.loaded);
   const error = useAssistant((s) => s.error);
   const reminders = useAssistant((s) => s.reminders);
+  const hasChatItems = useAssistant((s) => s.items.length > 0);
   const teaHouseEnabled = useAssistant((s) => s.teaHouseEnabled);
+  const pendingActionsCount = useAssistant((s) => countPendingAssistantActions(s.items));
+  const baseAssistantMood = useAssistant((s) => {
+    if (s.busy) return deriveMobileCompanionMood({ busy: true, busyLabel: s.busyLabel });
+    const slice = extractCompanionConversationContext(s.items);
+    return deriveMobileCompanionMood({
+      busy: false,
+      busyLabel: null,
+      hasError: Boolean(s.error) || slice.hasError,
+      lastConversationRole: slice.lastConversationRole,
+      lastConversationText: slice.lastConversationText,
+      lastNoticeText: slice.lastNoticeText,
+    });
+  });
   const teaUnread = useTeaHouse((s) => (teaHouseEnabled ? s.totalUnread : 0));
   const link = useLive((s) => s.link);
   const blockedAgentsCount = useLive((s) => countOnlineBlockedEffectiveAgents(s.agents, s.devices));
@@ -252,10 +292,13 @@ export default function AssistantScreen() {
   const [toast, setToast] = useState<string | null>(null);
   const [showReminders, setShowReminders] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [phoneSheetLaunch, setPhoneSheetLaunch] = useState<{ open: boolean; tab: MobilePhoneTabId; assistantId: string }>({ open: false, tab: "messages", assistantId: "main" });
+  const [DefaultPhoneSheetComp, setDefaultPhoneSheetComp] = useState<ComponentType<MobileAssistantPhoneSheetProps> | null>(null);
+  const { width: screenWidth } = useWindowDimensions();
   const [refreshing, setRefreshing] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const focused = useIsFocused();
-  const list = useRef<FlatList<QuietNoticeGroupEntry<AssistantItem>>>(null);
+  const list = useRef<FlatList<AssistantListEntry>>(null);
   const atBottomRef = useRef(true);
   const [heroScroll] = useState(createHeroScroll);
   const { keyboardOpen: screenKeyboardOpen } = useKeyboardState();
@@ -313,10 +356,8 @@ export default function AssistantScreen() {
     }, []),
   );
 
-  const pendingActionsCount = useMemo(() => countPendingAssistantActions(items), [items]);
   const needsYouCount = blockedAgentsCount + pendingActionsCount;
   const assistantName = useMemo(() => resolveAssistantDisplayName(assistantCustomName), [assistantCustomName]);
-  const convoSlice = useMemo(() => extractCompanionConversationContext(items), [items]);
 
   /** Sends `raw` (and optional images); clears matching composer state via optimistic generation-fenced assistant store. */
   const send = useCallback(async (raw: string, pictures: readonly Attachment[] = []): Promise<boolean> => {
@@ -380,16 +421,50 @@ export default function AssistantScreen() {
 
   const handlePickSuggestion = useCallback((s: string) => { void send(s); }, [send]);
   const handleOpenPicker = useCallback(() => setPickerOpen(true), []);
-  const handleOpenV3Task = useCallback(() => setShowReminders(true), []);
-  const handlePrefillReply = useCallback((prompt: string) => useAssistantDraft.getState().setDraft(prompt), []);
+  const handleDismissPicker = useCallback(() => setPickerOpen(false), []);
+  const handleOpenDefaultPhone = useCallback((opts?: { tab?: MobilePhoneTabId; assistantId?: string }) => {
+    Keyboard.dismiss();
+    setPhoneSheetLaunch({ open: true, tab: opts?.tab ?? "messages", assistantId: opts?.assistantId ?? "main" });
+  }, []);
+  const handleDismissDefaultPhone = useCallback(() => setPhoneSheetLaunch((prev) => ({ ...prev, open: false })), []);
+  const handleOpenDefaultPlugins = useCallback(() => { Keyboard.dismiss(); router.push("/assistant-config/plugins?tab=plugins" as Href); }, []);
+  const handleOpenDefaultMemories = useCallback(() => { Keyboard.dismiss(); router.push("/assistant-config/memories" as Href); }, []);
+  const handleSelectDefaultSegment = useCallback((nextSeg: AssistantSegment) => { Keyboard.dismiss(); setSegment(nextSeg); }, []);
 
-  async function call_() {
+  useEffect(() => {
+    if (mobileUiV3 || !phoneSheetLaunch.open || DefaultPhoneSheetComp) return;
+    let alive = true;
+    void import("../../components/MobileAssistantPhoneSheet")
+      .then((m) => { if (alive) setDefaultPhoneSheetComp(() => m.MobileAssistantPhoneSheet); })
+      .catch(() => {});
+    return () => { alive = false; };
+  }, [mobileUiV3, phoneSheetLaunch.open, DefaultPhoneSheetComp]);
+
+  useEffect(() => {
+    if (mobileUiV3) return;
+    const consumePending = () => {
+      const req = consumePendingMobilePhoneLaunch();
+      if (req) setPhoneSheetLaunch({ open: true, tab: req.tab, assistantId: req.assistantId ?? "main" });
+    };
+    consumePending();
+    return subscribePendingMobilePhoneLaunch(consumePending);
+  }, [mobileUiV3, focused]);
+  const handleOpenV3Task = useCallback(() => setShowReminders(true), []);
+  const handleExpandCall = useCallback(() => setCallOpen(true), []);
+  const handlePrefillReply = useCallback((prompt: string) => useAssistantDraft.getState().setDraft(prompt), []);
+  const call_ = useCallback(async () => {
     setCallOpen(true);
     const err = await startCall();
     if (err) setToast(err);
-  }
+  }, []);
+  const handleCallPress = useCallback(() => { void call_(); }, [call_]);
+  const handleDismissToast = useCallback(() => {
+    if (toast) setToast(null);
+    else dismissCallMessage();
+  }, [toast]);
 
   const online = link === "online" || isMockServer(server);
+  const voiceAvailable = voice || isMockServer(server);
   const statusHint = inCall
     ? "通话中"
     : busy
@@ -405,18 +480,39 @@ export default function AssistantScreen() {
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
   const scrollBottomPad = mobileUiV3 ? asstBoundary.listBottomPadding : space.xxl;
-  const currentMood = useMemo(
-    () =>
-      deriveMobileCompanionMood({
-        busy: busy || inCall,
-        busyLabel,
-        blockedCount: needsYouCount,
-        hasError: Boolean(error) || convoSlice.hasError,
-        lastConversationRole: convoSlice.lastConversationRole,
-        lastConversationText: convoSlice.lastConversationText,
-        lastNoticeText: convoSlice.lastNoticeText,
-      }),
-    [busy, busyLabel, convoSlice.hasError, convoSlice.lastConversationRole, convoSlice.lastConversationText, convoSlice.lastNoticeText, error, inCall, needsYouCount],
+  const currentMood = useMemo<MobileCompanionMood>(() => {
+    if (busy || inCall) return deriveMobileCompanionMood({ busy: true, busyLabel });
+    if (error) return "alert";
+    if (baseAssistantMood === "idle" && needsYouCount > 0) return "alert";
+    return baseAssistantMood;
+  }, [baseAssistantMood, busy, busyLabel, error, inCall, needsYouCount]);
+
+  const renderV3Companion = useCallback(
+    (size: number) => <MobileLivingCompanion mood={currentMood} busy={busy || inCall} size={size} />,
+    [busy, currentMood, inCall],
+  );
+  const renderV3KeyboardAvoiding = useCallback(
+    (children: ReactNode) => <PocketKeyboardAvoidingView enabled={focused} style={{ flex: 1 }}>{children}</PocketKeyboardAvoidingView>,
+    [focused],
+  );
+  const renderV3Markdown = useCallback(
+    (mdText: string) => <Md style={asstRoomMdStyles}>{mdText}</Md>,
+    [asstRoomMdStyles],
+  );
+  const renderV3ChatBody = useCallback(
+    () => (
+      <AssistantChatBody listRef={list} atBottomRef={atBottomRef} heroScroll={heroScroll} scopeKey={server ?? "default"} chatVisible={focused} sendScrollSeq={sendScrollSeq} loaded={loaded} busy={busy} busyLabel={busyLabel} voice={voiceAvailable} companionName={assistantName} mood={currentMood} padLeft={padLeft} padRight={padRight} onPickSuggestion={handlePickSuggestion} onOpenPicker={handleOpenPicker} onOpenTask={handleOpenV3Task} onPrefillReply={handlePrefillReply} onError={setToast} />
+    ),
+    [assistantName, busy, busyLabel, currentMood, focused, handleOpenPicker, handleOpenV3Task, handlePickSuggestion, handlePrefillReply, heroScroll, loaded, padLeft, padRight, sendScrollSeq, server, voiceAvailable],
+  );
+  const renderV3Composer = useCallback(
+    () => (
+      <>
+        {inCall && !callOpen ? <CallBar name={assistantName} onExpand={handleExpandCall} /> : null}
+        <AssistantComposerSlot companionName={assistantName} onSend={send} onStop={handleStopTurn} onCall={handleCallPress} onError={setToast} busy={busy} sending={sending} voice={voiceAvailable} inCall={inCall} />
+      </>
+    ),
+    [assistantName, busy, callOpen, handleCallPress, handleExpandCall, handleStopTurn, inCall, send, sending, voiceAvailable],
   );
 
   if (mobileUiV3) {
@@ -429,218 +525,54 @@ export default function AssistantScreen() {
           onOpenPicker={handleOpenPicker}
           onError={setToast}
           onSendFollowUp={send} heroScroll={heroScroll}
-          renderCompanion={size => <MobileLivingCompanion mood={currentMood} busy={busy || inCall} size={size} />}
-          renderKeyboardAvoiding={(children) => <PocketKeyboardAvoidingView enabled={focused} style={{ flex: 1 }}>{children}</PocketKeyboardAvoidingView>}
-          renderMarkdown={(mdText) => <Md style={asstRoomMdStyles}>{mdText}</Md>}
-          renderChatBody={() => (
-            <AssistantChatBody listRef={list} atBottomRef={atBottomRef} heroScroll={heroScroll} scopeKey={server ?? "default"} chatVisible={focused} sendScrollSeq={sendScrollSeq} items={items} loaded={loaded} busy={busy} busyLabel={busyLabel} voice={voice || isMockServer(server)} companionName={assistantName} mood={currentMood} padLeft={padLeft} padRight={padRight} onPickSuggestion={handlePickSuggestion} onOpenPicker={handleOpenPicker} onOpenTask={handleOpenV3Task} onPrefillReply={handlePrefillReply} onError={setToast} />
-          )}
-          renderComposer={() => (
-            <>
-              {inCall && !callOpen ? <CallBar name={assistantName} onExpand={() => setCallOpen(true)} /> : null}
-              <AssistantComposerSlot companionName={assistantName} onSend={send} onStop={handleStopTurn} onCall={() => void call_()} onError={setToast} busy={busy} sending={sending} voice={voice || isMockServer(server)} inCall={inCall} />
-            </>
-          )}
+          renderCompanion={renderV3Companion}
+          renderKeyboardAvoiding={renderV3KeyboardAvoiding}
+          renderMarkdown={renderV3Markdown}
+          renderChatBody={renderV3ChatBody}
+          renderComposer={renderV3Composer}
         />
         {inCall && callOpen ? <CallScreen boundary={asstBoundary} name={assistantName} onMinimize={foldCall} /> : null}
-        {pickerOpen ? <CompanionPickerSheet visible mood={currentMood} onDismiss={() => setPickerOpen(false)} /> : null}
-        <PocketToast visible={!!toast || !!callMessage} message={toast ?? callMessage} tone={!toast && (callMessage === "挂断了" || callMessage === "通话结束了") ? "hangup" : "error"} bottom={asstBoundary.toastBottomOffset} onDismiss={() => (toast ? setToast(null) : dismissCallMessage())} />
+        {pickerOpen ? <CompanionPickerSheet visible mood={currentMood} onDismiss={handleDismissPicker} /> : null}
+        <PocketToast visible={!!toast || !!callMessage} message={toast ?? callMessage} tone={!toast && (callMessage === "挂断了" || callMessage === "通话结束了") ? "hangup" : "error"} bottom={asstBoundary.toastBottomOffset} onDismiss={handleDismissToast} />
       </PageBackground>
     );
   }
 
   return (
     <PageBackground>
-      {/* Editorial monochrome header: balanced left spacer + centered living companion trigger + right shortcuts + 3-segment switcher (对话 | 今日 | 日历) */}
-      <View
-        style={{
-          flexShrink: 0,
-          paddingTop: insets.top + space.sm,
-          paddingLeft: padLeft,
-          paddingRight: padRight,
-          backgroundColor: p.pageTop,
-          borderBottomWidth: StyleSheet.hairlineWidth,
-          borderBottomColor: p.divider,
-        }}
-      >
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", minHeight: 56 }}>
-          {/* Left balanced spacer matching right action cluster width so the living companion stays optically centered */}
-          <View style={{ width: 114 }} pointerEvents="none" />
-
-          {/* Pure centered living companion avatar (zero right-side title/mood/status text chrome) */}
+      <MobileDefaultHomeHeader
+        palette={p}
+        assistantName={assistantName}
+        segment={segment}
+        visibleSegments={visibleSegments}
+        loaded={loaded}
+        hasChatItems={hasChatItems}
+        busy={busy}
+        windowWidth={screenWidth}
+        topInset={insets.top}
+        padLeft={padLeft}
+        padRight={padRight}
+        needsYouCount={needsYouCount}
+        remindersCount={reminders.length}
+        teaHouseEnabled={teaHouseEnabled}
+        teaUnread={teaUnread}
+        centerCompanion={(
           <AssistantHeaderCompanion
             baseMood={currentMood}
             busy={busy || inCall}
             busyLabel={busyLabel}
             blockedCount={needsYouCount}
-            hasError={Boolean(error) || convoSlice.hasError}
-            lastConversationRole={convoSlice.lastConversationRole}
-            lastConversationText={convoSlice.lastConversationText}
-            lastNoticeText={convoSlice.lastNoticeText}
+            hasError={Boolean(error)}
             statusHint={statusHint}
-            onPress={() => setPickerOpen(true)}
+            onPress={handleOpenPicker}
           />
-
-          {/* Right balanced actions: Assistant Plugins shortcut + Memory Mesh shortcut + Reminders bell */}
-          <View style={{ width: 114, flexDirection: "row", alignItems: "center", justifyContent: "flex-end", gap: 6 }}>
-            <Pressable
-              testID="mobile-assistant-plugins-btn"
-              accessibilityRole="button"
-              accessibilityLabel="助理插件"
-              hitSlop={6}
-              onPress={() => {
-                Keyboard.dismiss();
-                router.push("/assistant-config/plugins?tab=plugins" as Href);
-              }}
-              style={({ pressed }) => ({
-                width: 34,
-                height: 34,
-                borderRadius: 17,
-                alignItems: "center",
-                justifyContent: "center",
-                backgroundColor: pressed ? p.surface3 : p.surface2,
-                borderWidth: StyleSheet.hairlineWidth,
-                borderColor: p.divider,
-              })}
-            >
-              <MaterialCommunityIcons name="puzzle-outline" size={17} color={p.ink} />
-            </Pressable>
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="记忆网"
-              hitSlop={6}
-              onPress={() => {
-                Keyboard.dismiss();
-                router.push("/assistant-config/memories" as Href);
-              }}
-              style={({ pressed }) => ({
-                width: 34,
-                height: 34,
-                borderRadius: 17,
-                alignItems: "center",
-                justifyContent: "center",
-                backgroundColor: pressed ? p.surface3 : p.surface2,
-                borderWidth: StyleSheet.hairlineWidth,
-                borderColor: p.divider,
-              })}
-            >
-              <MaterialCommunityIcons name="graph-outline" size={17} color={p.ink} />
-            </Pressable>
-            <View>
-              <IconTile
-                icon="bell"
-                tone="plain"
-                size={34}
-                iconSize={17}
-                onPress={() => setShowReminders(true)}
-                a11y={`提醒，${reminders.length} 个`}
-              />
-              {reminders.length ? (
-                <View
-                  pointerEvents="none"
-                  style={{
-                    position: "absolute",
-                    right: 2,
-                    top: 2,
-                    minWidth: 16,
-                    height: 16,
-                    borderRadius: 8,
-                    backgroundColor: p.primary,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    paddingHorizontal: 3,
-                  }}
-                >
-                  <Text style={{ color: p.onPrimary, fontSize: 10, fontFamily: fonts.monoBold }}>{reminders.length}</Text>
-                </View>
-              ) : null}
-            </View>
-          </View>
-        </View>
-
-        {/* Sleek segment switcher: 对话 | 今日 | 日历 (plus 伙伴 when experimental flag is ON) */}
-        <View
-          accessibilityRole="tablist"
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "center",
-            gap: teaHouseEnabled ? 18 : 24,
-            marginTop: space.xs,
-          }}
-        >
-          {visibleSegments.map((tab) => {
-            const selected = segment === tab.key;
-            const showNeedsDot = tab.key === "today" && needsYouCount > 0;
-            const showTeaBadge = tab.key === "teahouse" && teaUnread > 0;
-            return (
-              <Pressable
-                key={tab.key}
-                accessibilityRole="tab"
-                accessibilityState={{ selected }}
-                accessibilityLabel={tab.a11y}
-                onPress={() => {
-                  Keyboard.dismiss();
-                  setSegment(tab.key);
-                }}
-                hitSlop={{ top: 6, bottom: 4, left: 10, right: 10 }}
-                style={{
-                  alignItems: "center",
-                  paddingHorizontal: 6,
-                  paddingTop: 6,
-                  paddingBottom: 9,
-                  position: "relative",
-                }}
-              >
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-                  <Text
-                    style={{
-                      fontFamily: selected ? fonts.bodyBold : fonts.bodySemi,
-                      fontSize: 14,
-                      color: selected ? p.ink : p.muted,
-                    }}
-                  >
-                    {tab.label}
-                  </Text>
-                  {showNeedsDot ? (
-                    <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: p.almaDotBlocked }} />
-                  ) : null}
-                  {showTeaBadge ? (
-                    <View
-                      style={{
-                        minWidth: 16,
-                        height: 16,
-                        borderRadius: 8,
-                        backgroundColor: p.primary,
-                        alignItems: "center",
-                        justifyContent: "center",
-                        paddingHorizontal: 4,
-                      }}
-                    >
-                      <Text style={{ color: p.onPrimary, fontSize: 10, fontFamily: fonts.monoBold }}>
-                        {teaUnread > 99 ? "99+" : String(teaUnread)}
-                      </Text>
-                    </View>
-                  ) : null}
-                </View>
-                {selected ? (
-                  <View
-                    style={{
-                      position: "absolute",
-                      left: 2,
-                      right: 2,
-                      bottom: 0,
-                      height: 2,
-                      borderRadius: 1,
-                      backgroundColor: p.primary,
-                    }}
-                  />
-                ) : null}
-              </Pressable>
-            );
-          })}
-        </View>
-      </View>
+        )}
+        onSelectSegment={handleSelectDefaultSegment}
+        onOpenPhone={() => handleOpenDefaultPhone()}
+        onOpenPlugins={handleOpenDefaultPlugins}
+        onOpenMemories={handleOpenDefaultMemories}
+        onOpenReminders={() => setShowReminders(true)}
+      />
 
       {segment === "teahouse" ? null : error ? (
         <Card flat style={{ marginLeft: padLeft, marginRight: padRight, marginTop: space.sm, padding: space.md, backgroundColor: p.errorContainer }}>
@@ -660,7 +592,6 @@ export default function AssistantScreen() {
 
       {segment === "today" ? (
         <AlmaTodayTabContainer
-          items={items}
           reminders={reminders}
           now={now}
           padLeft={padLeft}
@@ -695,18 +626,18 @@ export default function AssistantScreen() {
       ) : null}
 
       <PocketKeyboardAvoidingView enabled={segment === "chat"} style={{ flex: 1, display: segment === "chat" ? "flex" : "none" }}>
-        <MobileProjectOverviewStrip palette={p} inlineItems={items} padLeft={padLeft} padRight={padRight} onEnterProject={() => router.navigate("/agents")} />
+        <HomeQuickResumeSlot palette={p} padLeft={padLeft} padRight={padRight} online={online && !error} />
+        <ClassicProjectOverviewSlot palette={p} padLeft={padLeft} padRight={padRight} />
         <AssistantChatBody
           listRef={list}
           atBottomRef={atBottomRef}
           scopeKey={server ?? "default"}
           chatVisible={segment === "chat" && focused}
           sendScrollSeq={sendScrollSeq}
-          items={items}
           loaded={loaded}
           busy={busy}
           busyLabel={busyLabel}
-          voice={voice || isMockServer(server)}
+          voice={voiceAvailable}
           companionName={assistantName}
           mood={currentMood}
           padLeft={padLeft}
@@ -718,16 +649,16 @@ export default function AssistantScreen() {
           onError={setToast}
         />
 
-        {inCall && !callOpen ? <CallBar name={assistantName} onExpand={() => setCallOpen(true)} /> : null}
+        {inCall && !callOpen ? <CallBar name={assistantName} onExpand={handleExpandCall} /> : null}
         <AssistantComposerSlot
           companionName={assistantName}
           onSend={send}
           onStop={handleStopTurn}
-          onCall={() => void call_()}
+          onCall={handleCallPress}
           onError={setToast}
           busy={busy}
           sending={sending}
-          voice={voice || isMockServer(server)}
+          voice={voiceAvailable}
           inCall={inCall}
         />
       </PocketKeyboardAvoidingView>
@@ -738,7 +669,17 @@ export default function AssistantScreen() {
         <RemindersSheet visible reminders={reminders} name={assistantName} onDismiss={() => setShowReminders(false)} />
       ) : null}
       {pickerOpen ? (
-        <CompanionPickerSheet visible mood={currentMood} onDismiss={() => setPickerOpen(false)} />
+        <CompanionPickerSheet visible mood={currentMood} onDismiss={handleDismissPicker} />
+      ) : null}
+      {DefaultPhoneSheetComp && phoneSheetLaunch.open ? (
+        <DefaultPhoneSheetComp
+          visible
+          palette={p}
+          assistantName={assistantName}
+          initialTab={phoneSheetLaunch.tab}
+          initialAssistantId={phoneSheetLaunch.assistantId}
+          onDismiss={handleDismissDefaultPhone}
+        />
       ) : null}
 
       <PocketToast
@@ -746,11 +687,18 @@ export default function AssistantScreen() {
         message={toast ?? callMessage}
         tone={!toast && (callMessage === "挂断了" || callMessage === "通话结束了") ? "hangup" : "error"}
         bottom={asstBoundary.toastBottomOffset}
-        onDismiss={() => (toast ? setToast(null) : dismissCallMessage())}
+        onDismiss={handleDismissToast}
       />
     </PageBackground>
   );
 }
+
+const ClassicProjectOverviewSlot = memo(function ClassicProjectOverviewSlot({
+  palette: p, padLeft, padRight,
+}: { palette: Palette; padLeft: number; padRight: number }) {
+  const items = useAssistant((s) => s.items);
+  return <MobileProjectOverviewStrip palette={p} inlineItems={items} padLeft={padLeft} padRight={padRight} onEnterProject={() => router.navigate("/agents")} />;
+});
 
 /**
  * Isolated header companion slot that subscribes to `useAssistantDraft` so typing
@@ -762,9 +710,6 @@ const AssistantHeaderCompanion = memo(function AssistantHeaderCompanion({
   busyLabel,
   blockedCount,
   hasError,
-  lastConversationRole,
-  lastConversationText,
-  lastNoticeText,
   statusHint,
   onPress,
 }: {
@@ -773,32 +718,27 @@ const AssistantHeaderCompanion = memo(function AssistantHeaderCompanion({
   busyLabel: string | null;
   blockedCount: number;
   hasError: boolean;
-  lastConversationRole: "user" | "assistant" | null;
-  lastConversationText: string | null;
-  lastNoticeText: string | null;
   statusHint: string | null;
   onPress: () => void;
 }) {
   const p = usePalette();
   const draft = useAssistantDraft((s) => s.draft);
   const hasDraft = draft.trim().length > 0;
-  const mood = useMemo(
-    () =>
-      hasDraft
-        ? deriveMobileCompanionMood({
-            busy,
-            busyLabel,
-            userTyping: true,
-            draftText: draft,
-            blockedCount,
-            hasError,
-            lastConversationRole,
-            lastConversationText,
-            lastNoticeText,
-          })
-        : baseMood,
-    [baseMood, blockedCount, busy, busyLabel, draft, hasDraft, hasError, lastConversationRole, lastConversationText, lastNoticeText],
-  );
+  const mood = useMemo(() => {
+    if (!hasDraft) return baseMood;
+    const slice = extractCompanionConversationContext(useAssistant.getState().items);
+    return deriveMobileCompanionMood({
+      busy,
+      busyLabel,
+      userTyping: true,
+      draftText: draft,
+      blockedCount,
+      hasError: hasError || slice.hasError,
+      lastConversationRole: slice.lastConversationRole,
+      lastConversationText: slice.lastConversationText,
+      lastNoticeText: slice.lastNoticeText,
+    });
+  }, [baseMood, blockedCount, busy, busyLabel, draft, hasDraft, hasError]);
   const moodLabel = MOBILE_COMPANION_MOOD_META[mood]?.label;
 
   return (
@@ -826,6 +766,43 @@ const AssistantHeaderCompanion = memo(function AssistantHeaderCompanion({
   );
 });
 
+const EMPTY_HOME_QUICK_KEYS: readonly string[] = [];
+
+const HomeQuickResumeSlot = memo(function HomeQuickResumeSlot({
+  palette: p,
+  padLeft,
+  padRight,
+  online,
+}: {
+  palette: Palette;
+  padLeft: number;
+  padRight: number;
+  online: boolean;
+}) {
+  const agentsByHost = useLive((s) => s.agents);
+  const devices = useLive((s) => s.devices);
+  const recentAgentKeys = useSettings((s) => s.recentAgentKeys) ?? EMPTY_HOME_QUICK_KEYS;
+  const pinnedAgentKeys = useSettings((s) => s.pinnedAgentKeys) ?? EMPTY_HOME_QUICK_KEYS;
+  const showShells = useSettings((s) => s.showShells) ?? false;
+  const remoteFocusAgentKey = useSyncedUiState((s) => s.pendingRemoteFocus?.selectedAgentKey ?? null);
+  const topSession = useMemo(() => {
+    if (!online) return null;
+    const list = buildMobileQuickSessions({
+      agentsByHost,
+      devices,
+      recentAgentKeys,
+      pinnedAgentKeys,
+      remoteFocusAgentKey,
+      showShells,
+    });
+    return pickHomeQuickResumeSession(list);
+  }, [agentsByHost, devices, online, pinnedAgentKeys, recentAgentKeys, remoteFocusAgentKey, showShells]);
+  const handleOpen = useCallback((item: QuickSessionItem) => {
+    openAgent(item.key, item.agent.isShell ? "terminal" : "chat");
+  }, []);
+  return <MobileHomeQuickResumePill item={topSession} palette={p} padLeft={padLeft} padRight={padRight} onOpen={handleOpen} />;
+});
+
 /** Memoized chat FlatList so composer keystrokes or unrelated agent heartbeats NEVER re-render message rows. */
 export function areAssistantChatBodyPropsEqual(a: Readonly<Record<string, unknown>>, b: Readonly<Record<string, unknown>>): boolean {
   return a.heroScroll === b.heroScroll && a.listRef === b.listRef && a.atBottomRef === b.atBottomRef && a.scopeKey === b.scopeKey && a.chatVisible === b.chatVisible && a.sendScrollSeq === b.sendScrollSeq && a.items === b.items && a.loaded === b.loaded && a.busy === b.busy && a.busyLabel === b.busyLabel && a.voice === b.voice && a.companionName === b.companionName && a.mood === b.mood && a.padLeft === b.padLeft && a.padRight === b.padRight && a.onPickSuggestion === b.onPickSuggestion && a.onOpenPicker === b.onOpenPicker && a.onPrefillReply === b.onPrefillReply && a.onError === b.onError && Boolean(a.onOpenTask) === Boolean(b.onOpenTask);
@@ -837,7 +814,7 @@ const AssistantChatBody = memo(function AssistantChatBody({
   scopeKey,
   chatVisible,
   sendScrollSeq,
-  items,
+  items: itemsProp,
   loaded,
   busy,
   busyLabel,
@@ -852,13 +829,13 @@ const AssistantChatBody = memo(function AssistantChatBody({
   onPrefillReply,
   onError,
 }: {
-  listRef: React.RefObject<FlatList<QuietNoticeGroupEntry<AssistantItem>> | null>;
+  listRef: React.RefObject<FlatList<AssistantListEntry> | null>;
   atBottomRef: React.MutableRefObject<boolean>;
   heroScroll?: ReturnType<typeof createHeroScroll>;
   scopeKey: string;
   chatVisible: boolean;
   sendScrollSeq: number;
-  items: readonly AssistantItem[];
+  items?: readonly AssistantItem[];
   loaded: boolean;
   busy: boolean;
   busyLabel: string | null;
@@ -873,10 +850,70 @@ const AssistantChatBody = memo(function AssistantChatBody({
   onPrefillReply?: (prompt: string) => void;
   onError: (msg: string) => void;
 }) {
+  const storeItems = useAssistant((s) => s.items);
+  const items = itemsProp ?? storeItems;
+  const assistantConfig = assistantConfigMod.useAssistantConfig((s) => s.config);
+  const currentAssistantModel = useAssistant((s) => s.model);
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
+  const [retryingItemId, setRetryingItemId] = useState<string | null>(null);
+  const [switchItemTarget, setSwitchItemTarget] = useState<{ itemId: string; promptText: string } | null>(null);
+  const [loadingSwitchModels, setLoadingSwitchModels] = useState(false);
+  const [switchingModel, setSwitchingModel] = useState(false);
   const onOpenTaskRef = useRef(onOpenTask);
   onOpenTaskRef.current = onOpenTask;
   const stableOnOpenTask = useCallback((taskId?: string) => onOpenTaskRef.current?.(taskId), []);
+  const handleRetryItem = useCallback((itemId: string) => {
+    const source = findRetrySourcePromptForAssistantItem(itemsRef.current, itemId);
+    if (!source) { onError("未找到对应的原提问，请重新输入发送"); return; }
+    setRetryingItemId(itemId);
+    void retryMainAssistantTurn({
+      targetItemId: itemId,
+      promptText: source.promptText,
+      attachments: source.attachments,
+      hasAttachments: source.hasAttachments,
+    })
+      .then((res) => { if (!res.ok && !res.deduplicated) onError(res.message); })
+      .finally(() => setRetryingItemId((cur) => (cur === itemId ? null : cur)));
+  }, [onError]);
+  const handleOpenSwitchModelItem = useCallback((itemId: string) => {
+    const source = findRetrySourcePromptForAssistantItem(itemsRef.current, itemId);
+    if (!source) { onError("未找到对应的原提问，请重新输入发送"); return; }
+    if (source.hasAttachments) { onError("原消息包含图片或附件，暂不支持直接重试，请重新附带图片发送"); return; }
+    setSwitchItemTarget({ itemId, promptText: source.promptText });
+    if (!assistantConfigMod.useAssistantConfig.getState?.()?.config && assistantConfigMod.loadConfig) {
+      setLoadingSwitchModels(true);
+      void assistantConfigMod.loadConfig().finally(() => setLoadingSwitchModels(false));
+    }
+  }, [onError]);
+  const switchModelChoices = useMemo(
+    () => buildMobileModelSwitchChoices(assistantConfig, { currentModel: currentAssistantModel ?? assistantConfig?.models?.[0]?.model }),
+    [assistantConfig, currentAssistantModel],
+  );
+  const handleSelectSwitchModel = useCallback((choice: MobileModelSwitchChoice) => {
+    if (!switchItemTarget || choice.kind !== "cloud") return;
+    const { itemId, promptText } = switchItemTarget;
+    setSwitchingModel(true);
+    setRetryingItemId(itemId);
+    void switchModelAndRetryMainAssistant({
+      targetItemId: itemId,
+      promptText,
+      choice,
+      currentModels: assistantConfig?.models ?? [],
+    })
+      .then((res) => {
+        setSwitchItemTarget(null);
+        if (!res.ok && !res.deduplicated) onError(res.message);
+      })
+      .finally(() => {
+        setSwitchingModel(false);
+        setRetryingItemId((cur) => (cur === itemId ? null : cur));
+      });
+  }, [assistantConfig?.models, onError, switchItemTarget]);
   const p = usePalette();
+  const reducedMotion = useReducedMotionFlag();
+  const { width: viewportWidth, height: windowHeight } = useWindowDimensions();
+  const [listViewportHeight, setListViewportHeight] = useState(0);
   const [arrivalTracker] = useState(() => createLiveArrivalTracker(scopeKey));
   const scrollFlowRef = useRef<MobileChatScrollFlowState>(createChatScrollFlowState());
   const [showJumpToLatest, setShowJumpToLatest] = useState(false);
@@ -906,13 +943,16 @@ const AssistantChatBody = memo(function AssistantChatBody({
     return set.size > 0 ? new Set(set) : null;
   }, [arrivalTracker, busy, chatVisible, items, loaded, scopeKey]);
 
-  const streamingTailId = useMemo(() => {
-    if (!busy || items.length === 0) return null;
-    const tail = items[items.length - 1]!;
-    return tail.role === "assistant" && !tail.error && !tail.action && tail.via !== "voice" ? tail.id : null;
-  }, [busy, items]);
+  const tailItem = items.length > 0 ? items[items.length - 1]! : null;
+  const streamingTailId = useMemo(
+    () => (isAssistantTailLive(tailItem, busy) ? tailItem!.id : null),
+    [busy, tailItem],
+  );
 
-  const data = useMemo(() => [...groupQuietBackgroundNotices(items)].reverse(), [items]);
+  const data = useMemo(
+    () => [...projectAscendingWithDateDividers(groupQuietBackgroundNotices(items), getAssistantEntryTs)].reverse(),
+    [items],
+  );
   const contentStyle = useMemo(
     () => ({
       paddingLeft: padLeft,
@@ -922,20 +962,29 @@ const AssistantChatBody = memo(function AssistantChatBody({
     }),
     [padLeft, padRight],
   );
-  const latestOwnsLiveProgress = useMemo(() => {
-    if (!busy || items.length === 0) return false;
-    const tail = items[items.length - 1]!;
-    if (!resolveMobileAssistantTurnActive(tail, { busy, isLatestPending: true })) return false;
-    return Boolean(
-      tail.streaming ||
-      tail.thinkingStreaming ||
-      tail.thinking?.trim() ||
-      (tail.traceSteps?.length ?? 0) > 0 ||
-      (tail.steps?.length ?? 0) > 0 ||
-      tail.text.length === 0,
-    );
-  }, [busy, items]);
-  const showStandaloneThinking = busy && !latestOwnsLiveProgress;
+  const floatingLiveSummary = useMemo(() => {
+    if (!busy || !showJumpToLatest) return null;
+    const activeSteps = tailItem?.role === "assistant" ? (tailItem.steps ?? []) : [];
+    const activeTrace = tailItem?.role === "assistant" ? (tailItem.traceSteps ?? []) : [];
+    const runningStep = activeTrace.find((s) => s.kind !== "thinking" && s.status === "running");
+    if (runningStep) return { label: `正在执行 · ${runningStep.title}`, detail: busyLabel || undefined };
+    if (activeTrace.length > 0 || activeSteps.length > 0) {
+      return {
+        label: formatMobileExecStepsSummary(activeSteps, { isTurnActive: true, busyLabel, totalCount: activeTrace.length || activeSteps.length }),
+        detail: tailItem?.thinking?.trim().slice(0, 120) || undefined,
+      };
+    }
+    return { label: normalizeMobileThinkingLabel(busyLabel), detail: undefined };
+  }, [busy, busyLabel, showJumpToLatest, tailItem]);
+  const showStandaloneThinking = shouldRenderBottomThinkingIndicator({
+    isWorking: busy,
+    tailRow: tailItem,
+    hasFloatingStatusActive: Boolean(floatingLiveSummary),
+  });
+  const floatingReservedRects = useMemo<UiRect[]>(() => {
+    const h = listViewportHeight > 0 ? listViewportHeight : Math.max(240, windowHeight - 200);
+    return showJumpToLatest ? [{ x: Math.max(0, viewportWidth - padRight - 96), y: Math.max(0, h - ASSISTANT_JUMP_LATEST_PILL_HEIGHT - space.sm - 4), width: 96, height: ASSISTANT_JUMP_LATEST_PILL_HEIGHT + 8 }] : [];
+  }, [listViewportHeight, padRight, showJumpToLatest, viewportWidth, windowHeight]);
 
   useEffect(() => {
     if (sendScrollSeq <= 0 || sendScrollSeq === lastHandledSendSeqRef.current) return;
@@ -961,7 +1010,10 @@ const AssistantChatBody = memo(function AssistantChatBody({
 
   const handleListLayout = useCallback((e: LayoutChangeEvent) => {
     const nextHeight = e.nativeEvent.layout.height;
-    if (hasMeaningfulLayoutHeightChange(scrollFlowRef.current.viewportHeight, nextHeight)) syncScrollFlow(reduceChatScrollMetrics(scrollFlowRef.current, { offsetY: scrollFlowRef.current.scrollOffsetY, viewportHeight: nextHeight }));
+    if (hasMeaningfulLayoutHeightChange(scrollFlowRef.current.viewportHeight, nextHeight)) {
+      setListViewportHeight(nextHeight);
+      syncScrollFlow(reduceChatScrollMetrics(scrollFlowRef.current, { offsetY: scrollFlowRef.current.scrollOffsetY, viewportHeight: nextHeight }));
+    }
   }, [syncScrollFlow]);
 
   const handleScroll = useCallback(
@@ -1034,25 +1086,31 @@ const AssistantChatBody = memo(function AssistantChatBody({
   const renderSingleItem = useCallback(
     (it: AssistantItem) => {
       const renderKey = getAssistantItemRenderKey(it);
-      const isTurnActive = resolveMobileAssistantTurnActive(it, { busy, isLatestPending: Boolean(streamingTailId && it.id === streamingTailId) });
+      const isTurnActive = Boolean(streamingTailId && it.id === streamingTailId);
       return (
-        <Bubble item={it} streaming={isTurnActive} busyLabel={isTurnActive ? busyLabel : null} freshLive={Boolean(freshLiveIds?.has(it.id))} streamKey={`${scopeKey}:${renderKey}`} onOpenTask={onOpenTask ? stableOnOpenTask : undefined} onPrefillReply={onPrefillReply} onError={onError} />
+        <Bubble item={it} streaming={isTurnActive} busyLabel={isTurnActive ? busyLabel : null} freshLive={Boolean(freshLiveIds?.has(it.id))} streamKey={`${scopeKey}:${renderKey}`} retrying={retryingItemId === it.id} onRetryItem={handleRetryItem} onSwitchModelRetryItem={handleOpenSwitchModelItem} onOpenTask={onOpenTask ? stableOnOpenTask : undefined} onPrefillReply={onPrefillReply} onError={onError} />
       );
     },
-    [busy, busyLabel, freshLiveIds, onError, Boolean(onOpenTask), onPrefillReply, scopeKey, stableOnOpenTask, streamingTailId],
+    [busyLabel, freshLiveIds, handleOpenSwitchModelItem, handleRetryItem, onError, Boolean(onOpenTask), onPrefillReply, retryingItemId, scopeKey, stableOnOpenTask, streamingTailId],
   );
   const renderItem = useCallback(
-    ({ item }: { item: QuietNoticeGroupEntry<AssistantItem> }) =>
-      item.kind === "quiet_group" ? (
-        <MobileQuietBackgroundNoticeGroup items={item.items} palette={p} renderItem={renderSingleItem} />
+    ({ item }: { item: AssistantListEntry }) =>
+      item.kind === "date_divider" ? (
+        <MobileDateDivider label={item.label} palette={p} testID={`mobile-assistant-date-${item.dayKey}`} />
+      ) : item.item.kind === "quiet_group" ? (
+        <MobileQuietBackgroundNoticeGroup items={item.item.items} palette={p} renderItem={renderSingleItem} />
       ) : (
-        renderSingleItem(item.item)
+        renderSingleItem(item.item.item)
       ),
     [p, renderSingleItem],
   );
   const keyExtractor = useCallback(
-    (item: QuietNoticeGroupEntry<AssistantItem>) =>
-      item.kind === "quiet_group" ? item.key : getAssistantItemRenderKey(item.item),
+    (item: AssistantListEntry) =>
+      item.kind === "date_divider"
+        ? item.key
+        : item.item.kind === "quiet_group"
+          ? item.item.key
+          : getAssistantItemRenderKey(item.item.item),
     [],
   );
   const headerNode = useMemo(
@@ -1097,36 +1155,34 @@ const AssistantChatBody = memo(function AssistantChatBody({
         removeClippedSubviews={false}
         {...scrollDragProps}
       />
+      <FloatingLiveStatusPill
+        visible={Boolean(floatingLiveSummary)}
+        label={floatingLiveSummary?.label ?? ""}
+        detail={floatingLiveSummary?.detail}
+        viewportWidth={viewportWidth}
+        viewportHeight={listViewportHeight > 0 ? listViewportHeight : Math.max(240, windowHeight - 200)}
+        preferredAnchor="top"
+        reservedRects={floatingReservedRects}
+        palette={p}
+        reducedMotion={reducedMotion}
+        onPress={handleJumpToLatest}
+      />
       {showJumpToLatest ? (
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="到最新"
-          onPress={handleJumpToLatest}
-          hitSlop={6}
-          style={({ pressed }) => ({
-            position: "absolute",
-            right: padRight,
-            bottom: space.sm,
-            height: ASSISTANT_JUMP_LATEST_PILL_HEIGHT,
-            paddingHorizontal: ASSISTANT_JUMP_LATEST_PILL_PAD_X,
-            borderRadius: radius.pill,
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 4,
-            backgroundColor: pressed ? p.surface3 : p.surface,
-            borderWidth: 1,
-            borderColor: p.divider,
-            shadowColor: p.shadow,
-            shadowOpacity: p.dark ? 0.22 : 0.08,
-            shadowRadius: 8,
-            shadowOffset: { width: 0, height: 2 },
-            elevation: p.dark ? 0 : 2,
-          })}
-        >
+        <Pressable accessibilityRole="button" accessibilityLabel="到最新" onPress={handleJumpToLatest} hitSlop={6} style={({ pressed }) => ({ position: "absolute", right: padRight, bottom: space.sm, height: ASSISTANT_JUMP_LATEST_PILL_HEIGHT, paddingHorizontal: ASSISTANT_JUMP_LATEST_PILL_PAD_X, borderRadius: radius.pill, flexDirection: "row", alignItems: "center", gap: 4, backgroundColor: pressed ? p.surface3 : p.surface, borderWidth: 1, borderColor: p.divider, shadowColor: p.shadow, shadowOpacity: p.dark ? 0.22 : 0.08, shadowRadius: 8, shadowOffset: { width: 0, height: 2 }, elevation: p.dark ? 0 : 2 })}>
           <MaterialCommunityIcons name="arrow-down" size={ASSISTANT_JUMP_LATEST_ICON_SIZE} color={p.ink} />
           <Text style={{ color: p.ink, fontSize: 12.5, fontFamily: fonts.bodySemi }}>到最新</Text>
         </Pressable>
       ) : null}
+      <MobileSwitchModelRetrySheet
+        visible={switchItemTarget !== null}
+        palette={p}
+        choices={switchModelChoices}
+        loading={loadingSwitchModels}
+        submitting={switchingModel}
+        onSelect={handleSelectSwitchModel}
+        onOpenSettings={() => { setSwitchItemTarget(null); router.push("/assistant-config/models" as Href); }}
+        onDismiss={() => setSwitchItemTarget(null)}
+      />
     </View>
   );
 }, areAssistantChatBodyPropsEqual);
@@ -1240,7 +1296,6 @@ const AssistantComposerSlot = memo(function AssistantComposerSlot({
 
 /** Mounts `useLive.agents` + `summarizeTodayDigest` ONLY while the `今日` segment is visible. */
 function AlmaTodayTabContainer({
-  items,
   reminders,
   now,
   padLeft,
@@ -1253,7 +1308,6 @@ function AlmaTodayTabContainer({
   onJumpChat,
   onOpenAgents,
 }: {
-  items: readonly AssistantItem[];
   reminders: readonly import("@herdr-pocket/protocol").Reminder[];
   now: number;
   padLeft: number;
@@ -1266,6 +1320,7 @@ function AlmaTodayTabContainer({
   onJumpChat: () => void;
   onOpenAgents: () => void;
 }) {
+  const items = useAssistant((s) => s.items);
   const devices = useLive((s) => s.devices);
   const agentsMap = useLive((s) => s.agents);
   const allAgentList = useMemo(() => allAgents(agentsMap), [agentsMap]);
@@ -2615,6 +2670,9 @@ const Bubble = memo(function Bubble({
   busyLabel = null,
   freshLive = false,
   streamKey,
+  retrying = false,
+  onRetryItem,
+  onSwitchModelRetryItem,
   onOpenTask,
   onPrefillReply,
   onError,
@@ -2624,6 +2682,9 @@ const Bubble = memo(function Bubble({
   busyLabel?: string | null;
   freshLive?: boolean;
   streamKey?: string;
+  retrying?: boolean;
+  onRetryItem?: (itemId: string) => void;
+  onSwitchModelRetryItem?: (itemId: string) => void;
   onOpenTask?: (taskId?: string) => void;
   onPrefillReply?: (prompt: string) => void;
   onError: (m: string) => void;
@@ -2689,7 +2750,9 @@ const Bubble = memo(function Bubble({
   }, [activeStream, displayedText, streamKey]);
   const [copied, setCopied] = useState(false);
   const [selectOpen, setSelectOpen] = useState(false);
+  const [actionBarOpen, setActionBarOpen] = useState(false);
   const [mediaLightbox, setMediaLightbox] = useState<MobileLightboxItem | null>(null);
+  const reducedMotion = useReducedMotionFlag();
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -2707,7 +2770,20 @@ const Bubble = memo(function Bubble({
     copyTimerRef.current = setTimeout(() => setCopied(false), 1500);
   }, [item.text]);
 
-  if (item.action) return <ActionCard item={item} onError={onError} />;
+  if (item.action) {
+    return (
+      <MobileAssistantActionCard
+        item={item}
+        palette={p}
+        onDecide={decideAction}
+        onError={onError}
+        renderAgentLink={(agentKey, compact) => {
+          const ag = findAgent(agentKey);
+          return ag ? <AgentLink agentKey={ag.key} compact={compact} /> : null;
+        }}
+      />
+    );
+  }
 
   if (item.role === "notice" && item.notice) {
     return <NoticeBubble item={item} onOpenTask={onOpenTask} onPrefillReply={onPrefillReply} />;
@@ -2736,45 +2812,77 @@ const Bubble = memo(function Bubble({
   }
 
   const isTurnActive = Boolean(streaming || resolveMobileAssistantTurnActive(item));
-  const hasSteps = Boolean(
-    item.thinking?.trim() || (item.traceSteps?.length ?? 0) > 0 || (item.steps?.length ?? 0) > 0,
+  const replyOutcome = useMemo(
+    () => {
+      const metaItem = item as AssistantItem & { stopped?: boolean; stopReason?: string; runStatus?: string; failureCode?: string; failureReason?: string };
+      return classifyMobileReplyOutcome({
+        role: item.role,
+        text: item.text,
+        error: item.error,
+        stopped: metaItem.stopped,
+        stopReason: metaItem.stopReason,
+        runStatus: metaItem.runStatus,
+        failureCode: metaItem.failureCode,
+        failureReason: metaItem.failureReason,
+        streaming: isTurnActive,
+        hasAction: Boolean(item.action),
+        hasNotice: Boolean(item.notice),
+      });
+    },
+    [isTurnActive, item],
   );
+  const hasSteps = Boolean(item.thinking?.trim() || (item.traceSteps?.length ?? 0) > 0 || (item.steps?.length ?? 0) > 0);
   const pluginSetupCard = readMobilePluginSetupCard(item);
   const hasVisibleBody = Boolean(item.text?.trim()) || Boolean(item.error) || (!hasSteps && !item.connectorSetupCard && !pluginSetupCard);
   const liveFooterLabel = normalizeMobileLivePhaseLabel(busyLabel, DEFAULT_MOBILE_LIVE_FOOTER_LABEL);
+  const awaitingFirstToken = Boolean(isTurnActive && !displayedText && !hasSteps && !item.error);
+  const plainFeatheredStream = Boolean(activeStream && !mdSplit?.stable && displayedText && !/[#*`\[\]<>|_~]/.test(displayedText));
+
+  if (replyOutcome.kind !== "ok") {
+    return (
+      <View style={{ alignSelf: "stretch", alignItems: "flex-start", gap: 5 }}>
+        {hasSteps ? (
+          <AssistantExecChain steps={item.steps ?? []} traceSteps={item.traceSteps} thinking={item.thinking} isTurnActive={false} busyLabel={null} startedAt={item.ts} />
+        ) : null}
+        <MobileFailedReplyCard
+          outcome={replyOutcome}
+          palette={p}
+          scale={scale}
+          timeLabel={item.ts ? clock(item.ts) : null}
+          retrying={retrying}
+          canRetry={Boolean(onRetryItem)}
+          canSwitchModel={Boolean(onSwitchModelRetryItem)}
+          copied={copied}
+          onRetry={onRetryItem ? () => onRetryItem(item.id) : undefined}
+          onSwitchModelRetry={onSwitchModelRetryItem ? () => onSwitchModelRetryItem(item.id) : undefined}
+          onCopy={handleCopy}
+          testIDPrefix={`mobile-assistant-failed-${item.id}`}
+        />
+      </View>
+    );
+  }
 
   return (
-    <View
-      style={{ alignSelf: "stretch", alignItems: "flex-start", gap: 5 }}
-    >
+    <View style={{ alignSelf: "stretch", alignItems: "flex-start", gap: 5 }}>
       {hasSteps ? (
-        <AssistantExecChain
-          steps={item.steps ?? []}
-          traceSteps={item.traceSteps}
-          thinking={item.thinking}
-          isTurnActive={isTurnActive}
-          busyLabel={busyLabel}
-          startedAt={item.ts}
-        />
+        <AssistantExecChain steps={item.steps ?? []} traceSteps={item.traceSteps} thinking={item.thinking} isTurnActive={isTurnActive} busyLabel={busyLabel} startedAt={item.ts} />
       ) : null}
       {item.error ? (
-        <View
-          style={{
-            alignSelf: "stretch",
-            backgroundColor: p.errorContainer,
-            borderWidth: 1,
-            borderColor: p.errorBorder,
-            borderRadius: radius.md,
-            paddingHorizontal: space.md,
-            paddingVertical: space.sm,
-          }}
-        >
+        <View style={{ alignSelf: "stretch", backgroundColor: p.errorContainer, borderWidth: 1, borderColor: p.errorBorder, borderRadius: radius.md, paddingHorizontal: space.md, paddingVertical: space.sm }}>
           <Text style={{ color: p.error, fontSize: 14.5 * scale, lineHeight: 21 * scale }}>{item.text || "出错了"}</Text>
         </View>
       ) : hasVisibleBody ? (
-        <View style={{ alignSelf: "stretch", paddingHorizontal: 2, paddingVertical: space.xxs }}>
+        <Pressable
+          disabled={isTurnActive || !item.text?.trim()}
+          onLongPress={() => { if (item.text?.trim()) setActionBarOpen((v) => !v); }}
+          style={{ alignSelf: "stretch", paddingHorizontal: 2, paddingVertical: space.xxs }}
+        >
           {item.via === "voice" ? (
             <Text style={{ color: p.ink, fontSize: 16 * scale, lineHeight: 24 * scale }}>{item.text}</Text>
+          ) : awaitingFirstToken ? (
+            <CalmWaitingBubble palette={p} reducedMotion={reducedMotion} active={isTurnActive} />
+          ) : plainFeatheredStream ? (
+            <FeatheredStreamText text={displayedText} streaming={activeStream} reducedMotion={reducedMotion} palette={p} style={{ fontSize: 16 * scale, lineHeight: 24 * scale }} />
           ) : mdSplit && mdSplit.stable ? (
             <>
               <StableAssistantMdBlock text={mdSplit.stable} styles={styles} />
@@ -2783,10 +2891,20 @@ const Bubble = memo(function Bubble({
           ) : displayedText ? (
             <Md style={styles}>{displayedText}</Md>
           ) : (
-            <Text style={{ color: p.faint, fontSize: 16 * scale, lineHeight: 24 * scale }}>…</Text>
+            <CalmWaitingBubble palette={p} reducedMotion={reducedMotion} active={isTurnActive} />
           )}
-        </View>
+        </Pressable>
       ) : null}
+      <SpringMessageActionBar
+        visible={actionBarOpen && !isTurnActive && Boolean(item.text?.trim())}
+        copied={copied}
+        palette={p}
+        reducedMotion={reducedMotion}
+        onCopy={handleCopy}
+        onRetry={onPrefillReply && item.text?.trim() ? () => onPrefillReply(`请重新整理并回复：${item.text.slice(0, 80)}`) : undefined}
+        onQuote={onPrefillReply && item.text?.trim() ? () => onPrefillReply(`> ${item.text.slice(0, 120)}\n`) : undefined}
+        onDismiss={() => setActionBarOpen(false)}
+      />
       {item.attachments?.length ? (
         <MobileAssistantMediaAttachments attachments={item.attachments} palette={p} server={server} viewerId={viewerId} includeImages getCachedUri={getCachedMediaUri} loadMediaUri={loadMediaUri} onRetryMedia={retryMediaUri} onMediaLoadError={handleMediaLoadError} onOpenMedia={openSignedMedia} onPreviewImage={(att, uri) => setMediaLightbox({ id: att.id, name: att.caption || att.name, uri, mime: att.mime, sizeBytes: att.size })} />
       ) : null}
@@ -2798,15 +2916,10 @@ const Bubble = memo(function Bubble({
         <MobileInlineExtras anchors={item.anchors} collapsibleDetails={item.collapsibleDetails} actions={item.actions} summaryText={item.text} incidentKey={item.incidentKey} acknowledged={item.acknowledged} onOpenAgent={openAgent} onOpenTask={onOpenTask} onPrefillReply={onPrefillReply} />
       ) : null}
       {isTurnActive ? (
-        hasSteps ? null : (
-          <View
-            accessibilityLiveRegion="polite"
-            style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingLeft: 2, paddingTop: 1 }}
-          >
+        hasSteps || awaitingFirstToken ? null : (
+          <View accessibilityLiveRegion="polite" style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingLeft: 2, paddingTop: 1 }}>
             <ActivityIndicator size={11} color={p.muted} />
-            <Text numberOfLines={1} style={{ flexShrink: 1, color: p.muted, fontSize: 11.5, fontFamily: fonts.bodySemi }}>
-              {liveFooterLabel}
-            </Text>
+            <Text numberOfLines={1} style={{ flexShrink: 1, color: p.muted, fontSize: 11.5, fontFamily: fonts.bodySemi }}>{liveFooterLabel}</Text>
             <Text style={{ color: p.faint, fontSize: 11 }}>·</Text>
             <AssistantLiveElapsed active={isTurnActive} startedAt={item.ts} />
           </View>
@@ -2880,162 +2993,6 @@ function Meta({ item }: { item: AssistantItem }) {
   );
 }
 
-const ACTION_STATE: Record<string, string> = { pending: "等你确认", running: "正在执行", done: "已完成", cancelled: "已取消", failed: "失败了", expired: "已作废", outcome_unknown: "结果待确认" };
-
-/** One icon per kind of thing the assistant asks to do. */
-const ACTION_ICONS: Record<AssistantAction["kind"], "send-outline" | "keyboard-outline" | "plus-circle-outline" | "stop-circle-outline" | "close-circle-outline" | "view-dashboard-outline" | "restore" | "tune-variant" | "shield-alert-outline"> = {
-  send: "send-outline",
-  keys: "keyboard-outline",
-  create: "plus-circle-outline",
-  interrupt: "stop-circle-outline",
-  close: "close-circle-outline",
-  herdr: "view-dashboard-outline",
-  resume: "restore",
-  set_model: "tune-variant",
-  safety_boundary: "shield-alert-outline",
-};
-
-function ActionCard({ item, onError }: { item: AssistantItem; onError: (m: string) => void }) {
-  const p = usePalette();
-  const a = item.action!;
-  const [working, setWorking] = useState<"confirm" | "cancel" | null>(null);
-  const [expanded, setExpanded] = useState(false);
-  const pending = a.state === "pending";
-  async function decide(d: "confirm" | "cancel") {
-    setWorking(d);
-    try {
-      await decideAction(a.id, d);
-    } catch (e) {
-      onError((e as Error).message);
-    } finally {
-      setWorking(null);
-    }
-  }
-  const icon = a.state === "outcome_unknown" ? "alert-circle-outline" : (ACTION_ICONS[a.kind] ?? "send-outline");
-  const tone = a.state === "failed" || a.state === "outcome_unknown" ? p.error : a.state === "done" ? p.ink : pending ? p.accentText : p.faint;
-  const send = a.kind === "send" && !!a.text;
-  const who = a.agentName || a.agentTitle;
-  const head = send && who ? `发给「${who}」` : a.summary;
-  const where = send ? [a.deviceName, a.agentTitle && a.agentTitle !== who ? a.agentTitle : undefined].filter(Boolean).join(" · ") : "";
-  const agent = a.agent ? findAgent(a.agent) : undefined;
-  if (!pending) {
-    const settledHead =
-      a.kind === "send" && who
-        ? a.state === "done" ? `已发给「${who}」`
-          : a.state === "cancelled" ? `已取消发给「${who}」`
-            : a.state === "failed" ? `发给「${who}」失败`
-              : a.state === "outcome_unknown" ? `发给「${who}」结果待确认` : `发给「${who}」`
-        : a.summary.replace(/\s+/g, " ").trim();
-    const statusText = stateLine(a);
-    const statusColor = a.state === "failed" || a.state === "outcome_unknown" ? p.error : p.faint;
-    return (
-      <View style={{ gap: 4, paddingVertical: 2 }}>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minHeight: 28 }}>
-          <Pressable
-            accessibilityRole="button"
-            accessibilityState={{ expanded }}
-            accessibilityLabel={`${settledHead}，${statusText}`}
-            accessibilityHint={expanded ? "点按收起详情" : "点按展开详情"}
-            onPress={() => setExpanded((v) => !v)}
-            hitSlop={6}
-            style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }}
-          >
-            <MaterialCommunityIcons name={icon} size={14} color={statusColor} />
-            <Text numberOfLines={1} style={{ flexShrink: 1, color: p.muted, fontSize: 12.5, fontFamily: fonts.bodySemi }}>
-              {settledHead}
-            </Text>
-            {statusText ? (
-              <>
-                <Text style={{ color: p.faint, fontSize: 12 }}>·</Text>
-                <Text numberOfLines={1} style={{ color: statusColor, fontSize: 12 }}>
-                  {statusText}
-                </Text>
-              </>
-            ) : null}
-            <MaterialCommunityIcons name={expanded ? "chevron-up" : "chevron-down"} size={14} color={p.faint} />
-          </Pressable>
-          {agent ? <AgentLink agentKey={agent.key} compact /> : null}
-        </View>
-        {expanded ? (
-          <View style={{ marginLeft: 8, paddingLeft: 10, paddingVertical: 4, borderLeftWidth: 1.5, borderLeftColor: p.divider, gap: 4 }}>
-            <Text style={{ color: p.ink, fontSize: 12.5, lineHeight: 18 }}>{a.summary}</Text>
-            {where ? <Text style={{ color: p.faint, fontSize: 12 }}>{where}</Text> : null}
-            {send ? (
-              <Text selectable style={{ color: p.muted, fontSize: 12.5, lineHeight: 19 }}>
-                {a.text}
-              </Text>
-            ) : null}
-            {a.said ? <SaidLine said={a.said} /> : null}
-          </View>
-        ) : null}
-      </View>
-    );
-  }
-  return (
-    <Card style={{ padding: space.md, gap: space.sm, backgroundColor: p.surface2, borderWidth: pending ? 1.5 : 1, borderColor: pending ? p.accentBorder : p.divider }}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
-        <MaterialCommunityIcons name={icon} size={18} color={p.ink} />
-        <View style={{ flex: 1, minWidth: 0 }}>
-          <Text style={{ fontFamily: fonts.bodyBold, color: p.ink }}>{head}</Text>
-          {where ? (
-            <Text numberOfLines={1} style={{ color: p.faint, fontSize: 12 }}>
-              {where}
-            </Text>
-          ) : null}
-        </View>
-      </View>
-      {send ? (
-        <View style={{ backgroundColor: p.surface, borderWidth: 1, borderColor: p.divider, borderRadius: radius.sm, padding: space.sm }}>
-          <Text selectable style={{ color: p.ink, lineHeight: 21 }}>
-            {a.text}
-          </Text>
-        </View>
-      ) : null}
-      {send && a.said ? <SaidLine said={a.said} /> : null}
-      <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm }}>
-        <Text style={{ flexGrow: 1, flexShrink: 1, minWidth: 120, color: tone, fontSize: 12.5, fontFamily: fonts.bodySemi }}>{stateLine(a)}</Text>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flexShrink: 0, marginLeft: "auto" }}>
-          <PocketButton size="sm" variant="ghost" disabled={!!working} loading={working === "cancel"} onPress={() => void decide("cancel")}>
-            取消
-          </PocketButton>
-          <PocketButton size="sm" icon="check" disabled={!!working} loading={working === "confirm"} onPress={() => void decide("confirm")}>
-            确认执行
-          </PocketButton>
-        </View>
-      </View>
-      {agent ? <AgentLink agentKey={agent.key} /> : null}
-    </Card>
-  );
-}
-
-function stateLine(a: AssistantAction): string {
-  if (a.state === "pending" || !a.result) return ACTION_STATE[a.state] ?? "";
-  return a.state === "done" ? a.result : `${ACTION_STATE[a.state]} · ${a.result}`;
-}
-
-/** The person's own words a relayed message was made from: one line, tap for all of it. */
-function SaidLine({ said }: { said: string }) {
-  const p = usePalette();
-  const [open, setOpen] = useState(false);
-  return (
-    <Pressable
-      accessibilityRole="button"
-      accessibilityState={{ expanded: open }}
-      accessibilityLabel={`你的原话：${said}`}
-      accessibilityHint={open ? "点按收起" : "点按展开全文"}
-      onPress={() => setOpen((v) => !v)}
-      hitSlop={6}
-      style={{ flexDirection: "row", alignItems: "flex-start", gap: 6, minHeight: 32, paddingHorizontal: 2, paddingTop: 2 }}
-    >
-      <MaterialCommunityIcons name="format-quote-open" size={15} color={p.faint} style={{ marginTop: 1 }} />
-      <Text numberOfLines={open ? undefined : 1} style={{ flex: 1, color: p.muted, fontSize: 12.5, lineHeight: 18 }}>
-        你的原话：{said}
-      </Text>
-      <MaterialCommunityIcons name={open ? "chevron-up" : "chevron-down"} size={16} color={p.faint} />
-    </Pressable>
-  );
-}
-
 const COMPOSER_THUMB_SIZE_PX = 60;
 const COMPOSER_THUMB_REMOVE_SIZE_PX = 22;
 
@@ -3081,10 +3038,12 @@ function Composer({
   const textScale = useSettings((x) => x.textScale);
   const mobileUiV3 = useSettings((x) => x.mobileUiV3);
   const focused = useIsFocused();
+  const { keyboardHeight } = useKeyboardState();
   const inputRef = useRef<ComponentRef<typeof TextInput>>(null);
   const empty = !value.trim() && pictures.length === 0;
   const metrics = computeComposerBarMetrics(width, textScale);
   const composerBoundary = useMobileBottomBoundary({ tabBarMode: mobileUiV3 ? "floating" : "docked", keyboardConsumedByAncestor: true, active: focused });
+  const companionProgress = computeKeyboardCompanionProgress({ imeHeight: keyboardHeight, navInset: insets.bottom });
   const padLeft = horizontalPad(metrics.outerMargin, insets.left);
   const padRight = horizontalPad(metrics.outerMargin, insets.right);
   const handlePressSend = () => {
@@ -3092,69 +3051,22 @@ function Composer({
     void onSend(value);
   };
   return (
-    <View style={{ flexShrink: 0 }}>
+    <ComposerSwipeDismissSurface style={{ flexShrink: 0 }}>
       {pictures.length > 0 ? (
         <View style={{ flexDirection: "row", alignItems: "center", marginBottom: space.xs }}>
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={{
-              gap: space.md,
-              paddingLeft: padLeft,
-              paddingRight: space.sm,
-              paddingTop: 8,
-              paddingBottom: 2,
-            }}
-            keyboardShouldPersistTaps="always"
-          >
+          <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: space.md, paddingLeft: padLeft, paddingRight: space.sm, paddingTop: 8, paddingBottom: 2 }} keyboardShouldPersistTaps="always">
             {pictures.map((x, i) => (
               <View key={x.id} style={{ width: COMPOSER_THUMB_SIZE_PX, height: COMPOSER_THUMB_SIZE_PX }}>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityLabel={`预览要发送的第 ${i + 1} 张图片`}
-                  onPress={() => onPreviewPicture(i)}
-                  style={({ pressed }) => ({ opacity: pressed ? 0.82 : 1 })}
-                >
-                  <Image
-                    source={{ uri: `data:${x.mime};base64,${x.data}` }}
-                    accessibilityLabel={`要发送的第 ${i + 1} 张图片`}
-                    style={{
-                      width: COMPOSER_THUMB_SIZE_PX,
-                      height: COMPOSER_THUMB_SIZE_PX,
-                      borderRadius: radius.sm,
-                      backgroundColor: p.surface2,
-                      borderWidth: 1,
-                      borderColor: p.divider,
-                    }}
-                  />
+                <Pressable accessibilityRole="button" accessibilityLabel={`预览要发送的第 ${i + 1} 张图片`} onPress={() => onPreviewPicture(i)} style={({ pressed }) => ({ opacity: pressed ? 0.82 : 1 })}>
+                  <Image source={{ uri: `data:${x.mime};base64,${x.data}` }} accessibilityLabel={`要发送的第 ${i + 1} 张图片`} style={{ width: COMPOSER_THUMB_SIZE_PX, height: COMPOSER_THUMB_SIZE_PX, borderRadius: radius.sm, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider }} />
                 </Pressable>
-                <Pressable
-                  onPress={() => onRemovePicture(x.id)}
-                  hitSlop={10}
-                  accessibilityRole="button"
-                  accessibilityLabel={`移除第 ${i + 1} 张图片`}
-                  style={({ pressed }) => ({
-                    position: "absolute",
-                    top: -7,
-                    right: -7,
-                    width: COMPOSER_THUMB_REMOVE_SIZE_PX,
-                    height: COMPOSER_THUMB_REMOVE_SIZE_PX,
-                    borderRadius: COMPOSER_THUMB_REMOVE_SIZE_PX / 2,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    backgroundColor: pressed ? p.primaryPressed : p.primary,
-                    borderWidth: 2,
-                    borderColor: p.surface,
-                  })}
-                >
+                <Pressable onPress={() => onRemovePicture(x.id)} hitSlop={10} accessibilityRole="button" accessibilityLabel={`移除第 ${i + 1} 张图片`} style={({ pressed }) => ({ position: "absolute", top: -7, right: -7, width: COMPOSER_THUMB_REMOVE_SIZE_PX, height: COMPOSER_THUMB_REMOVE_SIZE_PX, borderRadius: COMPOSER_THUMB_REMOVE_SIZE_PX / 2, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.primaryPressed : p.primary, borderWidth: 2, borderColor: p.surface })}>
                   <MaterialCommunityIcons name="close" size={12} color={p.onPrimary} />
                 </Pressable>
               </View>
             ))}
           </ScrollView>
-          <Text accessibilityLiveRegion="polite" style={{ color: p.muted, fontSize: 12, paddingRight: padRight }}>
-            {`${pictures.length}/${MOBILE_ASSISTANT_MAX_IMAGES}`}
-          </Text>
+          <Text accessibilityLiveRegion="polite" style={{ color: p.muted, fontSize: 12, paddingRight: padRight }}>{`${pictures.length}/${MOBILE_ASSISTANT_MAX_IMAGES}`}</Text>
         </View>
       ) : null}
       <View
@@ -3180,13 +3092,9 @@ function Composer({
           elevation: p.dark ? 0 : 2,
         }}
       >
-        <IconTile
-          icon="image"
-          size={metrics.actionHeight}
-          disabled={!canAttach || picking || sending}
-          onPress={onAttach}
-          a11y="添加图片，和消息一起发给助理"
-        />
+        <View style={{ opacity: 0.55 + 0.45 * companionProgress, transform: [{ scale: 0.88 + 0.12 * companionProgress }] }}>
+          <IconTile icon="image" size={metrics.actionHeight} disabled={!canAttach || picking || sending} onPress={onAttach} a11y="添加图片，和消息一起发给助理" />
+        </View>
         <TextInput
           ref={inputRef}
           value={value}
@@ -3241,6 +3149,6 @@ function Composer({
           )}
         </View>
       </View>
-    </View>
+    </ComposerSwipeDismissSurface>
   );
 }

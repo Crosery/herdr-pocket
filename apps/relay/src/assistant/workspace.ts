@@ -41,7 +41,11 @@ function validCompletionReceipt(r: unknown): boolean {
 }
 
 function validTrace(t: unknown): boolean {
-  if (!record(t) || !only(t, "messages executionResult sessionSnapshot completionReceipt") || !optionalTexts(t, "executionResult")) return false;
+  if (!record(t) || !only(t, "messages executionResult sessionSnapshot completionReceipt lastRunStatus failedStage lastAttemptAt recoverable partialSummary retryCount") || !optionalTexts(t, "executionResult failedStage partialSummary")) return false;
+  if (t.lastRunStatus !== undefined && !oneOf(t.lastRunStatus, "ok partial failed timed_out unverified")) return false;
+  if (t.lastAttemptAt !== undefined && !timestamp(t.lastAttemptAt)) return false;
+  if (t.recoverable !== undefined && typeof t.recoverable !== "boolean") return false;
+  if (t.retryCount !== undefined && !(typeof t.retryCount === "number" && Number.isInteger(t.retryCount) && t.retryCount >= 0)) return false;
   const s = t.sessionSnapshot;
   if (s !== undefined && !(record(s) && only(s, "agentKey title harness sessionKey deviceId deviceName spaceName capturedAt") &&
       text(s.agentKey) && text(s.title) && timestamp(s.capturedAt) && optionalTexts(s, "harness sessionKey deviceId deviceName spaceName"))) return false;

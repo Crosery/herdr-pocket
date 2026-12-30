@@ -16,6 +16,7 @@ import {
   type SocialPhoneThread,
 } from "@herdr-pocket/protocol";
 import type { Store } from "../store.ts";
+import { SOCIAL_PHONE_RECALL_SCHEMA_DDL } from "./feishuRecallAndContent.ts";
 
 export const SQLITE_BUSY_TIMEOUT_MS = 5_000;
 const SQLITE_BUSY_MAX_RETRIES = 16;
@@ -204,6 +205,7 @@ export const SOCIAL_PHONE_SCHEMA_DDL = `
     promoted_by TEXT NOT NULL,
     created_at INTEGER NOT NULL
   );
+  ${SOCIAL_PHONE_RECALL_SCHEMA_DDL}
 `;
 
 export function mapSocialPhoneMessageRow(r: Record<string, unknown>): SocialPhoneMessage {
@@ -241,7 +243,7 @@ export function mapSocialPhoneApprovalRow(r: Record<string, unknown>): SocialPho
   const ch = isSocialPhoneChannel(r.channel) ? r.channel : "feishu";
   const state = String(r.state ?? "pending");
   const resolved: SocialPhoneApprovalResolution | undefined =
-    state === "approved" || state === "edited_and_sent" || state === "rejected" || state === "expired"
+    state === "approved" || state === "edited_and_sent" || state === "rejected" || state === "expired" || state === "unverified"
       ? state
       : undefined;
   const deliveryState =

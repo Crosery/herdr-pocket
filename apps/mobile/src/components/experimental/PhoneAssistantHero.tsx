@@ -15,6 +15,7 @@ import { motion, radius, space } from "../../theme/tokens";
 import { POCKET_SPRING, useReducedMotionFlag } from "../../theme/pocketMotion";
 import { PocketKeyboardAvoidingView } from "../PocketKeyboardAvoidingView";
 import { resolveRadioHudPalette } from "./MobileHudChrome";
+import { DualLayerLivingAvatar } from "../MobileMuseElements";
 import { PhoneIdentityFields, ProfileSummary, usePhoneProfile } from "./PhoneIdentityFields";
 
 export type PhoneHeroProps = {
@@ -106,17 +107,11 @@ export function PhoneAssistantHero(props: PhoneHeroProps) {
         })}
       >
         <View style={styles.frame}>
-          <View
-            pointerEvents="none"
-            style={[
-              styles.heroHalo,
-              {
-                backgroundColor: p?.surface2 ?? hubPalette.surface,
-                borderColor: p?.divider ?? hubPalette.border,
-              },
-            ]}
-          />
-          <Animated.View style={[styles.portrait, image]}>{renderCompanion(PORTRAIT)}</Animated.View>
+          <Animated.View style={[styles.portrait, image]}>
+            <DualLayerLivingAvatar layerKey={`${name}:${status}`} size={PORTRAIT} reducedMotion={reduced}>
+              {renderCompanion(PORTRAIT)}
+            </DualLayerLivingAvatar>
+          </Animated.View>
         </View>
       </Pressable>
       {origin ? (
@@ -241,15 +236,6 @@ function IdentityModal({ origin, close, status, workspace, renderCompanion, redu
 
 const styles = StyleSheet.create({
   frame: { width: PORTRAIT, height: PORTRAIT, alignItems: "center", justifyContent: "center" },
-  heroHalo: {
-    position: "absolute",
-    top: 4,
-    right: 4,
-    bottom: 4,
-    left: 4,
-    borderRadius: PORTRAIT / 2,
-    borderWidth: StyleSheet.hairlineWidth,
-  },
   portrait: { width: PORTRAIT, height: PORTRAIT, flexShrink: 0 },
   stage: { flex: 1, alignItems: "center", justifyContent: "center" },
   card: { width: "100%", maxWidth: 424, maxHeight: "100%", flexShrink: 1 },

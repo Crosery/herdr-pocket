@@ -149,6 +149,7 @@ describe("2. Desktop root render-storm, 6-pane split perf, dead code, & chunking
   test("PureAssistantStage, ShellWork, AiBrowserFloatingPiP, AgentsView, AssistantInlineWorkspace, dead file, & Vite chunking", () => {
     const stageSrc = readDesktop("src/components/PureAssistantStage.tsx");
     const shellWorkSrc = readDesktop("src/shell/ShellWork.tsx");
+    const subStreamSrc = readDesktop("src/lib/useSubagentSessionStream.ts");
     const pipSrc = readDesktop("src/components/AiBrowserFloatingPiP.tsx");
     const agentsSrc = readDesktop("src/views/AgentsView.tsx");
     const inlineWsSrc = readDesktop("src/components/AssistantInlineWorkspace.tsx");
@@ -157,7 +158,12 @@ describe("2. Desktop root render-storm, 6-pane split perf, dead code, & chunking
     assert.match(stageSrc, /!isAssistantPortalAgentKey\(it\.agentKey\)/);
     assert.match(shellWorkSrc, /isAssistantPortalAgentKey\(it\.agentKey\)/);
     assert.match(shellWorkSrc, /focusedUnit=\{modHeld \? focusedUnit : null\}/);
-    assert.match(shellWorkSrc, /document\.visibilityState !== "visible"/);
+    assert.ok(
+      /document\.visibilityState !== "visible"/.test(shellWorkSrc) ||
+        (/useSubagentSessionStream\(/.test(shellWorkSrc) &&
+          /document\.visibilityState\s*(?:===|!==)\s*"visible"/.test(subStreamSrc)),
+      "ShellWork (or extracted useSubagentSessionStream) must guard polling against hidden document.visibilityState",
+    );
 
     // PureAssistantStage goBack / toggleCard must not mutate external state inside setState updaters
     const goBackSlice = stageSrc.slice(stageSrc.indexOf("const goBack = useCallback("), stageSrc.indexOf("const backLabel ="));

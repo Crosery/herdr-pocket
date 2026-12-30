@@ -21,6 +21,8 @@ import {
 } from "@herdr-pocket/protocol";
 
 const PORTAL_IDLE_HEARTBEAT_GAP_MS = 550;
+/** Threshold (ms) after which an unreturned in-flight capture is flagged stalled instead of fake `idle: true`. */
+export const PORTAL_CAPTURE_STALL_SIGNAL_MS = 1_500;
 
 export interface CaptureWatchdogCallbacks {
   onRefresh?: (portalId: string, reason: "stall" | "unpark" | "input_stall") => void;
@@ -261,17 +263,57 @@ export interface PortalWatcherPulseTarget {
 }
 
 /**
+ * Distinguishes confirmed static idle (`unchanged` completed recently, no blocked capture)
+ * from an in-flight blocked/stalled capture so heartbeats NEVER masquerade a hung bridge as `idle: true`.
+ */
+export function evaluatePortalCapturePulseHealth(opts: {
+  parked: boolean;
+  lastSentSeq: number;
+  lastSampleAtMs: number;
+  inFlightElapsedMs: number;
+  consecutiveStalls: number;
+  now: number;
+}): { captureHealthy: boolean; captureStalled: boolean; captureStalledMs: number } {
+  if (opts.parked) {
+    return { captureHealthy: true, captureStalled: false, captureStalledMs: 0 };
+  }
+  const inFlightMs = Math.max(0, Math.floor(opts.inFlightElapsedMs));
+  const sinceSampleMs = opts.lastSampleAtMs > 0 ? Math.max(0, Math.floor(opts.now - opts.lastSampleAtMs)) : 0;
+  const captureStalled =
+    inFlightMs >= PORTAL_CAPTURE_STALL_SIGNAL_MS ||
+    opts.consecutiveStalls > 0 ||
+    (opts.lastSentSeq > 0 && opts.lastSampleAtMs > 0 && sinceSampleMs >= PORTAL_CAPTURE_STALL_REFRESH_MS);
+  if (captureStalled) {
+    return { captureHealthy: false, captureStalled: true, captureStalledMs: Math.max(inFlightMs, sinceSampleMs) };
+  }
+  return { captureHealthy: opts.lastSentSeq > 0 || opts.lastSampleAtMs > 0, captureStalled: false, captureStalledMs: 0 };
+}
+
+/**
  * Evaluates watchdog + adaptive refinement and emits strictly 1Hz `portal_pulse`
- * plus idle `portal_heartbeat` when the stream is active and not background-parked.
+ * plus truthful `portal_heartbeat` (`idle: true` ONLY when capture is confirmed healthy,
+ * never while a capture call is blocked in flight).
  */
 export function tickPortalWatcherPulse(
   portalId: string,
   entry: PortalWatcherPulseTarget,
   itemDims: { width?: number; height?: number },
   now = Date.now(),
+  inFlightCaptureElapsedMs = 0,
 ): void {
   entry.watchdog?.evaluate(now);
   entry.refine?.poll(now);
+  const parked = entry.watchdog?.isParked ?? false;
+  const wdSnap = entry.watchdog?.snapshot();
+  const lastSampleAtMs = Math.max(wdSnap?.lastSampleAtMs ?? 0, entry.lastSentAt ?? 0);
+  const health = evaluatePortalCapturePulseHealth({
+    parked,
+    lastSentSeq: entry.lastSentSeq,
+    lastSampleAtMs,
+    inFlightElapsedMs: inFlightCaptureElapsedMs,
+    consecutiveStalls: wdSnap?.consecutiveStalls ?? 0,
+    now,
+  });
   if (entry.lastPulseSentAt === 0 || now - entry.lastPulseSentAt >= PORTAL_PULSE_INTERVAL_MS) {
     entry.lastPulseSentAt = now;
     const pulse: PortalPulseMessage = {
@@ -280,19 +322,23 @@ export function tickPortalWatcherPulse(
       encoderFrames: entry.encoderFrames,
       inputSeq: entry.inputSeq,
       mode: entry.qualityMode,
-      parked: entry.watchdog?.isParked ?? false,
+      parked,
       refining: entry.refine?.isRefining ?? false,
+      captureHealthy: health.captureHealthy,
+      captureStalled: health.captureStalled,
+      ...(health.captureStalled ? { captureStalledMs: health.captureStalledMs } : {}),
       at: now,
     };
     entry.send(pulse as unknown as PortalStreamEvent);
   }
-  if (entry.lastSentSeq > 0 && !entry.browser?.pending && !entry.watchdog?.isParked && now - (entry.lastSentAt ?? 0) >= PORTAL_IDLE_HEARTBEAT_GAP_MS) {
+  if (entry.lastSentSeq > 0 && !entry.browser?.pending && !parked && now - (entry.lastSentAt ?? 0) >= PORTAL_IDLE_HEARTBEAT_GAP_MS) {
     entry.send({
       kind: "portal_heartbeat",
       portalId,
       lastSentSeq: entry.lastSentSeq,
       fps: entry.fps,
-      idle: true,
+      idle: !health.captureStalled,
+      ...(health.captureStalled ? { captureStalled: true, captureStalledMs: health.captureStalledMs } : {}),
       ...(entry.rttEwmaMs > 0 ? { rttMs: Math.round(entry.rttEwmaMs) } : {}),
       quality: entry.effectiveQuality,
       ...(itemDims.width ? { width: itemDims.width } : {}),

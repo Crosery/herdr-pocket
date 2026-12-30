@@ -22,6 +22,14 @@ import {
 } from "@herdr-pocket/protocol";
 import type { ConnectorSecretRecord, WecomConnectorSecret } from "./configstore.ts";
 import {
+  emitBridgeTurnError,
+  emitBridgeTurnSilent,
+  enqueueBridgeOutbound,
+  resolveBridgeReplyDisposition,
+  trackBridgeChatTurn,
+  type BridgeRawReply,
+} from "./bridgeReplySemantics.ts";
+import {
   generatePairingCode,
   normalizePairingCandidate,
   splitFeishuReplyChunks,
@@ -117,7 +125,7 @@ export interface WecomBridgeDeps {
     connectorId: string,
     patch: { botName?: string; ownerPaired?: boolean },
   ) => void;
-  askAssistant: (req: WecomBridgeInboundRequest) => Promise<string>;
+  askAssistant: (req: WecomBridgeInboundRequest) => Promise<BridgeRawReply>;
   onStateChanged?: () => void;
   onEvent?: (level: "info" | "warn" | "error", msg: string, data?: Record<string, unknown>) => void;
   wsUrlOverride?: string;
@@ -159,6 +167,7 @@ export class WecomBridgeManager {
   private readonly runtimes = new Map<string, ManagedWecomRuntime>();
   private readonly seenMessageIds = new Map<string, number>();
   private readonly chatQueues = new Map<string, Promise<void>>();
+  private readonly outboundQueues = new Map<string, Promise<void>>();
   private readonly noticeCooldowns = new Map<string, number>();
   private activeInbound = 0;
   private queuedInbound = 0;
@@ -225,6 +234,7 @@ export class WecomBridgeManager {
     for (const rt of this.runtimes.values()) this.stopRuntime(rt);
     this.runtimes.clear();
     this.chatQueues.clear();
+    this.outboundQueues.clear();
   }
 
   private clearTimers(rt: ManagedWecomRuntime): void {
@@ -979,78 +989,66 @@ export class WecomBridgeManager {
     },
   ): void {
     const queueKey = `${rt.connectorId}:${turn.chatId}`;
-    const prev = this.chatQueues.get(queueKey) ?? Promise.resolve();
-    const next = prev
-      .catch(() => {})
-      .then(async () => {
-        if (this.closed) return;
-        const acquired = await this.acquireSlot();
-        if (!acquired) {
-          if (turn.reqId) {
-            this.sendRespondStream(rt, turn.reqId, "现在同时处理的消息太多了，稍等几秒再发给我试试。", turn.chatId);
-          }
-          return;
+    trackBridgeChatTurn(this.chatQueues, queueKey, async () => {
+      if (this.closed) return;
+      const acquired = await this.acquireSlot();
+      if (!acquired) {
+        if (turn.reqId) {
+          await enqueueBridgeOutbound(this.outboundQueues, queueKey, async () => {
+            if (!this.closed) this.sendRespondStream(rt, turn.reqId, "现在同时处理的消息太多了，稍等几秒再发给我试试。", turn.chatId);
+          }).catch(() => {});
         }
-        if (this.closed) {
-          this.releaseSlot();
-          return;
-        }
-        try {
-          const cleanSender =
-            !(turn.isOwner && !turn.isGroup) &&
-            turn.senderName &&
-            !isOpaqueProtocolSender(turn.senderName)
-              ? turn.senderName
-              : undefined;
-          const replyText = await this.deps.askAssistant({
+        return;
+      }
+      if (this.closed) {
+        this.releaseSlot();
+        return;
+      }
+      try {
+        const cleanSender =
+          !(turn.isOwner && !turn.isGroup) &&
+          turn.senderName &&
+          !isOpaqueProtocolSender(turn.senderName)
+            ? turn.senderName
+            : undefined;
+        const rawReply = await this.deps.askAssistant({
+          connectorId: rt.connectorId,
+          channelLabel: rt.label || "企业微信",
+          senderUserId: turn.senderUserId,
+          ...(cleanSender ? { senderName: cleanSender } : {}),
+          isOwner: turn.isOwner,
+          chatId: turn.chatId,
+          isGroup: turn.isGroup,
+          messageId: turn.messageId,
+          text: turn.text,
+          origin: {
+            channel: "wecom",
+            chatType: turn.isGroup ? "group" : "dm",
+            ...(cleanSender ? { sender: cleanSender } : {}),
+            senderId: turn.senderUserId,
+            threadId: turn.chatId,
+            externalMessageId: turn.messageId,
             connectorId: rt.connectorId,
             channelLabel: rt.label || "企业微信",
-            senderUserId: turn.senderUserId,
-            ...(cleanSender ? { senderName: cleanSender } : {}),
-            isOwner: turn.isOwner,
-            chatId: turn.chatId,
-            isGroup: turn.isGroup,
-            messageId: turn.messageId,
-            text: turn.text,
-            origin: {
-              channel: "wecom",
-              chatType: turn.isGroup ? "group" : "dm",
-              ...(cleanSender ? { sender: cleanSender } : {}),
-              senderId: turn.senderUserId,
-              threadId: turn.chatId,
-              externalMessageId: turn.messageId,
-              connectorId: rt.connectorId,
-              channelLabel: rt.label || "企业微信",
-              direction: "inbound",
-            },
-          });
-          const reply = replyText || "收到，但这次没生成可显示的回复。";
-          if (turn.reqId) {
-            this.sendRespondStream(rt, turn.reqId, reply, turn.chatId);
-          } else {
-            this.sendProactiveFrame(rt, turn.chatId, reply);
-          }
-          this.deps.onEvent?.("info", "wecom turn replied", {
-            connectorId: rt.connectorId,
-            chatId: turn.chatId.slice(-8),
-          });
-        } catch (err) {
-          this.deps.onEvent?.("error", "wecom turn failed", {
-            connectorId: rt.connectorId,
-            error: (err as Error).message,
-          });
-          if (turn.reqId) {
-            this.sendRespondStream(rt, turn.reqId, "消息收到了，但助理暂时没能回复，请稍后再试。", turn.chatId);
-          }
-        } finally {
-          this.releaseSlot();
+            direction: "inbound",
+          },
+        });
+        const disposition = resolveBridgeReplyDisposition(rawReply);
+        if (disposition.kind !== "reply") {
+          emitBridgeTurnSilent(this.deps.onEvent, "wecom", disposition, { connectorId: rt.connectorId, chatId: turn.chatId.slice(-8) });
+          return;
         }
-      })
-      .finally(() => {
-        if (this.chatQueues.get(queueKey) === next) {
-          this.chatQueues.delete(queueKey);
-        }
-      });
-    this.chatQueues.set(queueKey, next);
+        await enqueueBridgeOutbound(this.outboundQueues, queueKey, async () => {
+          if (this.closed) return;
+          if (turn.reqId) this.sendRespondStream(rt, turn.reqId, disposition.text, turn.chatId);
+          else this.sendProactiveFrame(rt, turn.chatId, disposition.text);
+          this.deps.onEvent?.("info", "wecom turn replied", { connectorId: rt.connectorId, chatId: turn.chatId.slice(-8) });
+        });
+      } catch (err) {
+        emitBridgeTurnError(this.deps.onEvent, "wecom", err, { connectorId: rt.connectorId, chatId: turn.chatId.slice(-8) });
+      } finally {
+        this.releaseSlot();
+      }
+    });
   }
 }

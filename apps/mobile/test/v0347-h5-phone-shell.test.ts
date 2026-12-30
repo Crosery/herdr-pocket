@@ -11,7 +11,12 @@ import {
 // leaf panes and stores are hermetic so the mobile gate needs no desktop install.
 const host = createInteractiveReactHost();
 const agents = [
-  { key: "host/review", status: "blocked", deviceId: "host" },
+  {
+    key: "host/review",
+    status: "blocked",
+    deviceId: "host",
+    interaction: { kind: "permission", source: "terminal", prompt: "Allow push?" },
+  },
   { key: "host/plan", status: "working", deviceId: "host" },
 ];
 const data = {

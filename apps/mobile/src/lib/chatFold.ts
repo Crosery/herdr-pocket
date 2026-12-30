@@ -33,6 +33,18 @@ import {
 } from "@herdr-pocket/protocol";
 import type { CapturedMobileCommand, Followed } from "./outbox";
 import { interleaveMobilePendingSends } from "./mobileChatDedup";
+import {
+  FINAL_ASSISTANT_DUP_WINDOW_MS,
+  KEEP_EVENTS,
+  canCoalesceFinalDuplicateAssistant,
+  compareConvEventsSafe,
+  getTrimmedLiveDroppedWatermark,
+  mergeEvents,
+  normalizeAssistantDedupText,
+  resolveUserVisibleToolPromotions,
+  type PromotedToolMessageMeta,
+} from "./mobileChatFoldProjection";
+export { KEEP_EVENTS, mergeEvents };
 import type { MobileSessionResetNotice } from "./sessionReset";
 import type { PendingSend } from "./store";
 import { shellTurnMatchesCommand, type ShellChatTurn } from "./terminalChat";
@@ -48,7 +60,7 @@ export type MobileTurnEntry =
 export type Row =
   | (PeerRow & { type: "peer" })
   | { type: "user"; id: string; eventId?: string; text: string; ts: number; pos?: string; injected?: string; pictures?: string[] }
-  | { type: "assistant"; id: string; text: string; ts: number; pos?: string; model?: string; partial?: boolean; streaming?: boolean; liveTail?: boolean; freshLive?: boolean; streamKey?: string }
+  | { type: "assistant"; id: string; text: string; ts: number; pos?: string; model?: string; partial?: boolean; streaming?: boolean; liveTail?: boolean; freshLive?: boolean; streamKey?: string; projectedTool?: PromotedToolMessageMeta }
   | { type: "thinking"; id: string; text: string; ts?: number; pos?: string; defaultOpen?: boolean; streaming?: boolean; freshLive?: boolean; streamKey?: string }
   | { type: "tool"; id: string; call: ToolCall; result?: ToolResult; orphaned?: boolean }
   /** A run of tool calls folded into one cohesive progressive block in standard/compact mode. */
@@ -88,8 +100,6 @@ export type Row =
   | { type: "session_cleared"; id: string; label: string; ts: number; pos?: string }
   | { type: "system"; id: string; text: string; summary: string; ts?: number; pos?: string };
 
-export const KEEP_EVENTS = 4000;
-
 /** Module-scope hoisted constants (M1: zero per-fold allocations). */
 export const MOBILE_NOISY_SUBTYPES = new Set(["reminder", "自动插入", "system_message", "developer"]);
 export const MOBILE_NOISY_PREFIX_RE =
@@ -113,8 +123,8 @@ export function systemSummary(text: string): string {
   return first.length > 24 ? `${first.slice(0, 23)}…` : first;
 }
 
-const MODEL_SWITCH_COALESCE_MS = 15_000;
-const DEDUP_WHITESPACE_RE = /[\s\u200B-\u200D\uFEFF]+/g;
+const MODEL_SWITCH_COALESCE_MS = FINAL_ASSISTANT_DUP_WINDOW_MS;
+const USER_ECHO_WHITESPACE_RE = /[\s\u200B\u200C\uFEFF]+/g;
 
 const IMAGE_PLACEHOLDER_LINE_RE = /^\[Image #\d+\]$/i;
 const IMAGE_PATH_EXT_RE = /\.(?:png|jpe?g|webp|gif|bmp|avif)$/i;
@@ -122,16 +132,13 @@ function isAttachmentLineCompatible(a: string, b: string): boolean {
   if (a === b) return true;
   const aPh = IMAGE_PLACEHOLDER_LINE_RE.test(a.trim());
   const bPh = IMAGE_PLACEHOLDER_LINE_RE.test(b.trim());
-  if (aPh && bPh) return true;
+  if (aPh && bPh) return false;
   if (aPh) return IMAGE_PATH_EXT_RE.test(b.trim());
   if (bPh) return IMAGE_PATH_EXT_RE.test(a.trim());
   return false;
 }
 function isPlaceholderRichAttachments(lines: readonly string[]): boolean {
   return lines.some((l) => IMAGE_PLACEHOLDER_LINE_RE.test(l.trim()));
-}
-function normalizeAssistantDedupText(text: string): string {
-  return text.replace(DEDUP_WHITESPACE_RE, "");
 }
 
 /**
@@ -507,8 +514,11 @@ export interface MobileIncrementalFoldCache {
   prefixRows: Row[];
   prefixCallIds: Set<string>;
   prefixResultIds: Set<string>;
+  prefixPromotedScopeCalls: Set<string>;
   barrierAssistantTs: number;
   barrierAssistantId: string;
+  barrierAssistantPos?: string;
+  barrierAssistantFromProjectedTool?: boolean;
   barrierAssistantNormText: string;
 }
 
@@ -523,8 +533,11 @@ interface InternalFoldEventsResult extends FoldEventsStats {
   lastBarrierGroupedRowCount: number;
   barrierCallIds: Set<string>;
   barrierResultIds: Set<string>;
+  barrierPromotedScopeCalls: Set<string>;
   barrierAssistantTs: number;
   barrierAssistantId: string;
+  barrierAssistantPos?: string;
+  barrierAssistantFromProjectedTool?: boolean;
   barrierAssistantNormText: string;
 }
 
@@ -534,8 +547,10 @@ function foldEventsInternal(
   opts?: FoldEventsOptions,
   hasPriorNonTurnEndRow = false,
   collectBarrierIds = false,
+  eventIndexOffset = 0,
 ): InternalFoldEventsResult {
   const matchAskResult = opts?.isAskResult ?? isAskQuestionResultOutput;
+  const promotionPlan = resolveUserVisibleToolPromotions(events);
   const rows: Row[] = [];
   const openToolIdxByCallId = new Map<string, number[]>();
   const lastCompletedToolIdxByCallId = new Map<string, number>();
@@ -551,11 +566,16 @@ function foldEventsInternal(
   let lastBarrierRawRowCount = 0;
   let lastBarrierAssistantTs = 0;
   let lastBarrierAssistantId = "";
+  let lastBarrierAssistantPos: string | undefined;
+  let lastBarrierAssistantFromProjectedTool = false;
   let lastBarrierAssistantNormText = "";
+  let maxPromotedResultIdx = -1;
   const seenCallIdsList: string[] = [];
   let lastBarrierCallIdCount = 0;
   const seenResultIdsList: string[] = [];
   let lastBarrierResultIdCount = 0;
+  const seenPromotedScopeCallsList: string[] = [];
+  let lastBarrierPromotedScopeCallCount = 0;
 
   const clearPriorStreaming = () => {
     if (activeStreamingRowIdx < 0) return;
@@ -787,8 +807,8 @@ function foldEventsInternal(
           if (prevUserRow && (Math.abs((e.ts || 0) - (prevUserRow.ts || 0)) <= 15_000 || (Boolean(e.pos) && prevUserRow.pos === e.pos))) {
             const prevSplit = splitFiles(unwrapPastedContent(prevUserRow.text).text);
             const nextSplit = splitFiles(unwrapPastedContent(sanitizedUserText).text);
-            const prevCore = (prevSplit.text || (prevSplit.count ? "" : unwrapPastedContent(prevUserRow.text).text.trim())).replace(DEDUP_WHITESPACE_RE, "");
-            const nextCore = (nextSplit.text || (nextSplit.count ? "" : unwrapPastedContent(sanitizedUserText).text.trim())).replace(DEDUP_WHITESPACE_RE, "");
+            const prevCore = (prevSplit.text || (prevSplit.count ? "" : unwrapPastedContent(prevUserRow.text).text.trim())).replace(USER_ECHO_WHITESPACE_RE, "");
+            const nextCore = (nextSplit.text || (nextSplit.count ? "" : unwrapPastedContent(sanitizedUserText).text.trim())).replace(USER_ECHO_WHITESPACE_RE, "");
             const sameAtts = prevSplit.count === nextSplit.count && (
               prevSplit.lines.length === 0 || nextSplit.lines.length === 0 ||
               (prevSplit.lines.length === nextSplit.lines.length && prevSplit.lines.every((l, idx) => isAttachmentLineCompatible(l, nextSplit.lines[idx]!)))
@@ -849,7 +869,20 @@ function foldEventsInternal(
               (wasPrevStreamingAsst || prevAsst.partial) &&
                 ((Boolean(e.pos) && prevAsst.pos === e.pos) || nextNorm === prevNorm || (prevNorm.length > 0 && nextNorm.startsWith(prevNorm))),
             );
-            const isIdenticalFinalDup = !wasPrevStreamingAsst && !prevAsst.partial && prevNorm === nextNorm;
+            const isIdenticalFinalDup =
+              !wasPrevStreamingAsst &&
+              !prevAsst.partial &&
+              canCoalesceFinalDuplicateAssistant(
+                {
+                  id: prevAsst.id,
+                  ts: prevAsst.ts,
+                  pos: prevAsst.pos,
+                  normText: prevNorm,
+                  fromProjectedTool: Boolean(prevAsst.projectedTool),
+                },
+                { id: e.id, ts: e.ts, pos: e.pos, normText: nextNorm, partial: e.partial },
+                MODEL_SWITCH_COALESCE_MS,
+              );
             if (isPartialToFinalUpgrade || isIdenticalFinalDup) {
               if (isPartialToFinalUpgrade) {
                 prevAsst.id = e.id;
@@ -861,18 +894,23 @@ function foldEventsInternal(
               }
               if (e.model && !prevAsst.model) prevAsst.model = e.model;
               if (collectBarrierIds && lastBarrierEventIdx >= 0 && lastBarrierRawRowCount === rows.length) {
-                if (i < events.length - 1) {
+                if (i < events.length - 1 && !promotionPlan.hasUnconfirmedCall && i >= maxPromotedResultIdx) {
                   lastBarrierEventIdx = i;
                   lastBarrierCallIdCount = seenCallIdsList.length;
                   lastBarrierResultIdCount = seenResultIdsList.length;
+                  lastBarrierPromotedScopeCallCount = seenPromotedScopeCallsList.length;
                   lastBarrierAssistantTs = prevAsst.ts || 0;
                   lastBarrierAssistantId = prevAsst.id;
+                  lastBarrierAssistantPos = prevAsst.pos;
+                  lastBarrierAssistantFromProjectedTool = Boolean(prevAsst.projectedTool);
                   lastBarrierAssistantNormText = normalizeAssistantDedupText(prevAsst.text);
                 } else {
                   lastBarrierEventIdx = -1;
                   lastBarrierRawRowCount = 0;
                   lastBarrierAssistantTs = 0;
                   lastBarrierAssistantId = "";
+                  lastBarrierAssistantPos = undefined;
+                  lastBarrierAssistantFromProjectedTool = false;
                   lastBarrierAssistantNormText = "";
                 }
               }
@@ -890,15 +928,24 @@ function foldEventsInternal(
             ...(e.partial ? { streaming: true } : {}),
           });
           if (e.partial) activeStreamingRowIdx = rows.length - 1;
-          // Only promote a finalized non-tail assistant message as the incremental barrier so streaming
-          // updates to `events[events.length - 1]` (or `partial: true`) keep reusing the prior prefix cache.
-          if (collectBarrierIds && !e.partial && i < events.length - 1) {
+          // Only promote a finalized non-tail assistant message as the incremental barrier when no
+          // user-visible message tool call is awaiting its confirmation receipt or confirmed later.
+          if (
+            collectBarrierIds &&
+            !e.partial &&
+            i < events.length - 1 &&
+            !promotionPlan.hasUnconfirmedCall &&
+            i >= maxPromotedResultIdx
+          ) {
             lastBarrierEventIdx = i;
             lastBarrierRawRowCount = rows.length;
             lastBarrierCallIdCount = seenCallIdsList.length;
             lastBarrierResultIdCount = seenResultIdsList.length;
+            lastBarrierPromotedScopeCallCount = seenPromotedScopeCallsList.length;
             lastBarrierAssistantTs = e.ts || 0;
             lastBarrierAssistantId = e.id;
+            lastBarrierAssistantPos = e.pos;
+            lastBarrierAssistantFromProjectedTool = false;
             lastBarrierAssistantNormText = normalizeAssistantDedupText(answer);
           }
         }
@@ -914,8 +961,8 @@ function foldEventsInternal(
           finalizeOpenTools();
           const prevThink = rows[rows.length - 1];
           if (prevThink?.type === "thinking" && !e.partial && prevThink.id !== e.id) {
-            const prevNorm = prevThink.text.replace(DEDUP_WHITESPACE_RE, "");
-            const nextNorm = e.text.replace(DEDUP_WHITESPACE_RE, "");
+            const prevNorm = normalizeAssistantDedupText(prevThink.text);
+            const nextNorm = normalizeAssistantDedupText(e.text);
             const isPartialUpgrade = Boolean((wasPrevStreamingThink || prevThink.streaming) && ((Boolean(e.pos) && prevThink.pos === e.pos) || nextNorm === prevNorm || (prevNorm.length > 0 && nextNorm.startsWith(prevNorm))));
             if (isPartialUpgrade) {
               prevThink.id = e.id;
@@ -940,6 +987,28 @@ function foldEventsInternal(
         break;
       case "tool_call": {
         clearPriorStreaming();
+        const promoted = promotionPlan.promotedByCallIndex.get(i);
+        if (promoted) {
+          pendingCommandLabel = null;
+          if (promoted.resultIndex > maxPromotedResultIdx) {
+            maxPromotedResultIdx = promoted.resultIndex;
+          }
+          if (collectBarrierIds && e.call_id) {
+            seenPromotedScopeCallsList.push(`${e.session}\u0000${e.call_id}`);
+          }
+          rows.push({
+            type: "assistant",
+            id: e.id,
+            text: promoted.text.replace(/\r\n?/g, "\n"),
+            ts: e.ts,
+            ...(e.pos ? { pos: e.pos } : {}),
+            projectedTool:
+              eventIndexOffset > 0
+                ? { ...promoted, resultIndex: promoted.resultIndex + eventIndexOffset }
+                : promoted,
+          });
+          break;
+        }
         if (sawResultSinceLastCall) {
           finalizeOpenTools();
         }
@@ -956,6 +1025,9 @@ function foldEventsInternal(
         if (collectBarrierIds) {
           seenCallIdsList.push(e.call_id);
           seenResultIdsList.push(e.id);
+        }
+        if (promotionPlan.suppressedResultIndices.has(i)) {
+          break;
         }
         let matchedIdx = shiftOpenToolIdx(e.call_id);
         let row = matchedIdx == null ? undefined : rows[matchedIdx];
@@ -1079,6 +1151,19 @@ function foldEventsInternal(
             rawSummary && rawSummary !== "命令输出" && rawSummary !== "命令失败"
               ? rawSummary
               : carriedLabel || rawSummary || (isError ? "命令失败" : "命令输出");
+          const prevCmd = rows[rows.length - 1];
+          const prevIsGeneric = prevCmd?.type === "command_result" && (prevCmd.command === "命令输出" || prevCmd.command === "命令失败");
+          const nextIsGeneric = command === "命令输出" || command === "命令失败";
+          if (
+            prevCmd?.type === "command_result" &&
+            prevCmd.isError === isError &&
+            prevCmd.text === cleanBody &&
+            Math.abs(e.ts - prevCmd.ts) <= MODEL_SWITCH_COALESCE_MS &&
+            (prevIsGeneric || nextIsGeneric)
+          ) {
+            if (prevIsGeneric && !nextIsGeneric) prevCmd.command = command;
+            break;
+          }
           rows.push({
             type: "command_result",
             id: e.id,
@@ -1122,6 +1207,10 @@ function foldEventsInternal(
     collectBarrierIds && lastBarrierEventIdx >= 0
       ? new Set(seenResultIdsList.slice(0, lastBarrierResultIdCount))
       : new Set<string>();
+  const barrierPromotedScopeCalls =
+    collectBarrierIds && lastBarrierEventIdx >= 0
+      ? new Set(seenPromotedScopeCallsList.slice(0, lastBarrierPromotedScopeCallCount))
+      : new Set<string>();
   // Because `finalizeOpenTools()` closes all open calls before an assistant barrier, a later turn
   // reusing `call_0` (e.g. DeepSeek) cannot mutate a finalized prefix row; ONLY a tail `tool_result`
   // sharing an already-completed prefix `result.id` can mutate a prefix row.
@@ -1136,8 +1225,11 @@ function foldEventsInternal(
     lastBarrierGroupedRowCount: lastBarrierEventIdx >= 0 ? grouped.barrierGroupedRowCount : 0,
     barrierCallIds,
     barrierResultIds,
+    barrierPromotedScopeCalls,
     barrierAssistantTs: lastBarrierEventIdx >= 0 ? lastBarrierAssistantTs : 0,
     barrierAssistantId: lastBarrierEventIdx >= 0 ? lastBarrierAssistantId : "",
+    barrierAssistantPos: lastBarrierEventIdx >= 0 ? lastBarrierAssistantPos : undefined,
+    barrierAssistantFromProjectedTool: lastBarrierEventIdx >= 0 ? lastBarrierAssistantFromProjectedTool : false,
     barrierAssistantNormText: lastBarrierEventIdx >= 0 ? lastBarrierAssistantNormText : "",
   };
 }
@@ -1205,19 +1297,23 @@ export function foldMobileConvEventsIncremental(
         break;
       }
     }
-    if (canReuse && prevCache.prefixResultIds.size > 0) {
+    if (canReuse && (prevCache.prefixResultIds.size > 0 || prevCache.prefixPromotedScopeCalls.size > 0)) {
       for (let k = prevCache.prefixEventCount; k < events.length; k += 1) {
         const ev = events[k]!;
-        if (ev.kind === "tool_result" && prevCache.prefixResultIds.has(ev.id)) {
-          canReuse = false;
-          break;
+        if (ev.kind === "tool_result") {
+          if (
+            prevCache.prefixResultIds.has(ev.id) ||
+            (ev.call_id && prevCache.prefixPromotedScopeCalls.has(`${ev.session}\u0000${ev.call_id}`))
+          ) {
+            canReuse = false;
+            break;
+          }
         }
       }
     }
     if (canReuse) {
-      // Guard dual-ID duplicate finalized `assistant_message` coalescing across the barrier boundary.
-      // Matches the exact full-fold dedup predicate (id, 15s window, AND normalized answer text)
-      // so distinct adjacent assistant messages <=15s apart reuse the prefix cache without false misses.
+      // Guard dual-ID duplicate finalized `assistant_message` coalescing across the barrier boundary
+      // via the exact shared predicate `canCoalesceFinalDuplicateAssistant`.
       for (let k = prevCache.prefixEventCount; k < events.length; k += 1) {
         const ev = events[k]!;
         if (ev.kind === "assistant_message") {
@@ -1229,10 +1325,23 @@ export function foldMobileConvEventsIncremental(
           // breaking adjacency with the barrier assistant row (no coalescing possible).
           if (splitRes.thoughts.length > 0) break;
           if (
-            !ev.partial &&
-            ev.id !== prevCache.barrierAssistantId &&
-            Math.abs((ev.ts || 0) - prevCache.barrierAssistantTs) <= MODEL_SWITCH_COALESCE_MS &&
-            normalizeAssistantDedupText(answer) === prevCache.barrierAssistantNormText
+            canCoalesceFinalDuplicateAssistant(
+              {
+                id: prevCache.barrierAssistantId,
+                ts: prevCache.barrierAssistantTs,
+                pos: prevCache.barrierAssistantPos,
+                normText: prevCache.barrierAssistantNormText,
+                fromProjectedTool: prevCache.barrierAssistantFromProjectedTool,
+              },
+              {
+                id: ev.id,
+                ts: ev.ts,
+                pos: ev.pos,
+                normText: normalizeAssistantDedupText(answer),
+                partial: ev.partial,
+              },
+              MODEL_SWITCH_COALESCE_MS,
+            )
           ) {
             canReuse = false;
           }
@@ -1285,7 +1394,7 @@ export function foldMobileConvEventsIncremental(
     }
     if (canReuse) {
       const tailEvents = events.slice(prevCache.prefixEventCount);
-      const tailRes = foldEventsInternal(tailEvents, mode, opts, true, true);
+      const tailRes = foldEventsInternal(tailEvents, mode, opts, true, true, prevCache.prefixEventCount);
       const combinedRows = tailRes.rows.length
         ? [...prevCache.prefixRows, ...tailRes.rows]
         : prevCache.prefixRows;
@@ -1307,6 +1416,11 @@ export function foldMobileConvEventsIncremental(
           mergedResultIds = new Set(prevCache.prefixResultIds);
           for (const rid of tailRes.barrierResultIds) mergedResultIds.add(rid);
         }
+        let mergedPromotedScopeCalls = prevCache.prefixPromotedScopeCalls;
+        if (tailRes.barrierPromotedScopeCalls.size > 0) {
+          mergedPromotedScopeCalls = new Set(prevCache.prefixPromotedScopeCalls);
+          for (const sc of tailRes.barrierPromotedScopeCalls) mergedPromotedScopeCalls.add(sc);
+        }
         nextCache = {
           mode,
           isAskResult: matchAskResult,
@@ -1318,8 +1432,11 @@ export function foldMobileConvEventsIncremental(
           prefixRows: newPrefixRows,
           prefixCallIds: mergedCallIds,
           prefixResultIds: mergedResultIds,
+          prefixPromotedScopeCalls: mergedPromotedScopeCalls,
           barrierAssistantTs: tailRes.barrierAssistantTs,
           barrierAssistantId: tailRes.barrierAssistantId,
+          barrierAssistantPos: tailRes.barrierAssistantPos,
+          barrierAssistantFromProjectedTool: tailRes.barrierAssistantFromProjectedTool,
           barrierAssistantNormText: tailRes.barrierAssistantNormText,
         };
       } else {
@@ -1351,8 +1468,11 @@ export function foldMobileConvEventsIncremental(
     prefixRows: prefixEventCount > 0 ? full.rows.slice(0, full.lastBarrierGroupedRowCount) : [],
     prefixCallIds: prefixEventCount > 0 ? full.barrierCallIds : new Set(),
     prefixResultIds: prefixEventCount > 0 ? full.barrierResultIds : new Set(),
+    prefixPromotedScopeCalls: prefixEventCount > 0 ? full.barrierPromotedScopeCalls : new Set(),
     barrierAssistantTs: prefixEventCount > 0 ? full.barrierAssistantTs : 0,
     barrierAssistantId: prefixEventCount > 0 ? full.barrierAssistantId : "",
+    barrierAssistantPos: prefixEventCount > 0 ? full.barrierAssistantPos : undefined,
+    barrierAssistantFromProjectedTool: prefixEventCount > 0 ? full.barrierAssistantFromProjectedTool : false,
     barrierAssistantNormText: prefixEventCount > 0 ? full.barrierAssistantNormText : "",
   };
   return {
@@ -1525,147 +1645,14 @@ function groupToolsWithBarrier(
   return { rows: out, barrierGroupedRowCount };
 }
 
-function sameJsonValueQuick(a: unknown, b: unknown, depth = 0): boolean {
-  if (a === b) return true;
-  if (depth > 4 || a === null || b === null || typeof a !== "object" || typeof b !== "object") {
-    return false;
-  }
-  if (Array.isArray(a)) {
-    if (!Array.isArray(b) || a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i += 1) {
-      if (!sameJsonValueQuick(a[i], b[i], depth + 1)) return false;
-    }
-    return true;
-  }
-  if (Array.isArray(b)) return false;
-  const oa = a as Record<string, unknown>;
-  const ob = b as Record<string, unknown>;
-  const keysA = Object.keys(oa);
-  const keysB = Object.keys(ob);
-  if (keysA.length !== keysB.length) return false;
-  for (let i = 0; i < keysA.length; i += 1) {
-    const k = keysA[i]!;
-    if (!Object.hasOwn(ob, k) || !sameJsonValueQuick(oa[k], ob[k], depth + 1)) return false;
-  }
-  return true;
-}
-
-function sameConvEventQuick(a: ConvEvent, b: ConvEvent): boolean {
-  if (a === b) return true;
-  if (a.id !== b.id || a.kind !== b.kind || a.ts !== b.ts || a.pos !== b.pos || a.partial !== b.partial || a.truncated !== b.truncated) {
-    return false;
-  }
-  if ("text" in a && "text" in b && a.text !== b.text) return false;
-  if ("output" in a && "output" in b && a.output !== b.output) return false;
-  if ("summary" in a && "summary" in b && a.summary !== b.summary) return false;
-  if ("subtype" in a && "subtype" in b && a.subtype !== b.subtype) return false;
-  if ("name" in a && "name" in b && a.name !== b.name) return false;
-  if ("call_id" in a && "call_id" in b && a.call_id !== b.call_id) return false;
-  if ("ok" in a && "ok" in b && a.ok !== b.ok) return false;
-  if ("input" in a && "input" in b && !sameJsonValueQuick(a.input, b.input)) return false;
-  return true;
-}
-
-function sameOrderKey(a: ConvEvent, b: ConvEvent): boolean {
-  if (a.pos !== b.pos || a.kind !== b.kind) return false;
-  if (!a.pos && a.ts !== b.ts) return false;
-  return true;
-}
-
-/**
- * Union by id (newer copy wins), in conversation order.
- * Fast-paths streaming tail updates and chronological appends (<= 16 incoming events)
- * in O(1)/O(tail) without allocating a Map or running O(N log N) sort.
- */
-export function mergeEvents(old: ConvEvent[], add: ConvEvent[]): ConvEvent[] {
-  if (add.length === 0) return old;
-  if (old.length === 0) {
-    if (add.length === 1) return [add[0]!];
-    const byId = new Map<string, ConvEvent>();
-    for (const e of add) byId.set(e.id, e);
-    return [...byId.values()].sort(compareConvEvents).slice(-KEEP_EVENTS);
-  }
-
-  if (add.length <= 16) {
-    let cur = old;
-    let cloned = false;
-    let fastOk = true;
-    for (let i = 0; i < add.length; i += 1) {
-      const e = add[i]!;
-      const len = cur.length;
-      const tailStart = len > 32 ? len - 32 : 0;
-      let hitIdx = -1;
-      for (let j = len - 1; j >= tailStart; j -= 1) {
-        if (cur[j]!.id === e.id) {
-          hitIdx = j;
-          break;
-        }
-      }
-      if (hitIdx >= 0) {
-        const prevItem = cur[hitIdx]!;
-        if (sameConvEventQuick(prevItem, e)) continue;
-        if (!sameOrderKey(prevItem, e)) {
-          fastOk = false;
-          break;
-        }
-        if (!cloned) {
-          cur = cur.slice();
-          cloned = true;
-        }
-        cur[hitIdx] = e;
-        continue;
-      }
-      if (compareConvEvents(cur[len - 1]!, e) < 0) {
-        // Ensure e.id does not also exist earlier in `cur` before tailStart (zero-alloc scan).
-        let earlierCollision = false;
-        for (let k = 0; k < tailStart; k += 1) {
-          if (cur[k]!.id === e.id) {
-            earlierCollision = true;
-            break;
-          }
-        }
-        if (earlierCollision) {
-          fastOk = false;
-          break;
-        }
-        if (!cloned) {
-          cur = cur.slice();
-          cloned = true;
-        }
-        cur.push(e);
-        continue;
-      }
-      fastOk = false;
-      break;
-    }
-    if (fastOk) {
-      if (!cloned) return old;
-      return cur.length > KEEP_EVENTS ? cur.slice(-KEEP_EVENTS) : cur;
-    }
-  }
-
-  const byId = new Map<string, ConvEvent>();
-  for (let i = 0; i < old.length; i += 1) {
-    const item = old[i]!;
-    byId.set(item.id, item);
-  }
-  let changed = false;
-  for (let i = 0; i < add.length; i += 1) {
-    const e = add[i]!;
-    const prev = byId.get(e.id);
-    if (prev && sameConvEventQuick(prev, e)) continue;
-    byId.set(e.id, e);
-    changed = true;
-  }
-  if (!changed) return old;
-  return [...byId.values()].sort(compareConvEvents).slice(-KEEP_EVENTS);
-}
-
 /** Short-circuits to exact `liveEvents` reference when `older` is empty (M1). */
 function convEventSemanticKey(e: ConvEvent): string | null {
   if (!e.pos) return null;
-  if (e.kind === "user_message" || e.kind === "assistant_message" || e.kind === "reasoning") {
-    const compact = e.text.replace(/[\s\u200B-\u200D\uFEFF]+/g, "");
+  if (e.kind === "assistant_message" || e.kind === "reasoning") {
+    return `${e.pos}\u0000${e.kind}\u0000${normalizeAssistantDedupText(e.text)}`;
+  }
+  if (e.kind === "user_message") {
+    const compact = e.text.replace(USER_ECHO_WHITESPACE_RE, "");
     return `${e.pos}\u0000${e.kind}\u0000${compact}`;
   }
   return null;
@@ -1682,6 +1669,12 @@ let lastCombineCache: { older: ConvEvent[]; dedupOlder: ConvEvent[]; liveHead: C
 export function combineOlderAndLiveEvents(older: ConvEvent[], liveEvents: ConvEvent[]): ConvEvent[] {
   if (older.length === 0) return liveEvents;
   if (liveEvents.length === 0) return older;
+  const droppedWatermark = getTrimmedLiveDroppedWatermark(liveEvents);
+  if (droppedWatermark && compareConvEventsSafe(older[older.length - 1]!, droppedWatermark) < 0) {
+    // Live buffer evicted head entries newer than `older.at(-1)`: drop the disconnected older slice
+    // rather than stitching across a vanished middle gap.
+    return liveEvents;
+  }
   if (
     lastCombineCache &&
     lastCombineCache.older === older &&
@@ -1730,10 +1723,15 @@ export function resolveMobileOlderPageNext(input: {
   beforeCursor?: string | null;
   eventCount: number;
   fallbackPos?: string | null;
+  allowFilteredEmpty?: boolean;
 }): string | null {
-  if (!input.more || input.eventCount <= 0) return null;
+  if (!input.more) return null;
+  if (input.eventCount <= 0 && !input.allowFilteredEmpty) return null;
   const rawNext = typeof input.nextBefore === "string" && input.nextBefore.trim() ? input.nextBefore.trim() : null;
-  const rawFallback = typeof input.fallbackPos === "string" && input.fallbackPos.trim() ? input.fallbackPos.trim() : null;
+  const rawFallback =
+    input.eventCount > 0 && typeof input.fallbackPos === "string" && input.fallbackPos.trim()
+      ? input.fallbackPos.trim()
+      : null;
   const candidate = rawNext ?? rawFallback;
   if (!candidate) return null;
   if (typeof input.beforeCursor === "string" && candidate === input.beforeCursor.trim()) return null;
@@ -2633,13 +2631,13 @@ export function prettyMaybeJson(v: unknown): string {
 }
 
 export const MOBILE_PARTIAL_JSON_KEY_RE =
-  /"(?:CommandLine|command|cmd|script|Path|file_path|TargetFile|DirectoryPath|path|Pattern|pattern|Query|query|Url|url|toolSummary|description|Summary|Prompt|prompt|Recipient)"\s*:\s*"((?:\\.|[^"])*)/i;
+  /"(?:CommandLine|command|cmd|script|Path|file_path|TargetFile|DirectoryPath|path|Pattern|pattern|Query|query|Url|url|toolSummary|description|Summary|Prompt|prompt|Recipient|message|text|content|body)"\s*:\s*"((?:\\.|[^"])*)/i;
 
 function cleanStepOneLine(raw: string): string {
   return raw.replace(/\\"/g, '"').replace(/\\n/g, " ").replace(/\\\\/g, "\\").replace(/\s+/g, " ").trim();
 }
 
-const TOOL_SUMMARY_KEYS = ["CommandLine", "command", "cmd", "script", "Path", "file_path", "TargetFile", "DirectoryPath", "path", "Pattern", "pattern", "Query", "query", "Url", "url", "toolSummary", "description", "Summary", "Prompt", "prompt", "Recipient"] as const;
+const TOOL_SUMMARY_KEYS = ["CommandLine", "command", "cmd", "script", "Path", "file_path", "TargetFile", "DirectoryPath", "path", "Pattern", "pattern", "Query", "query", "Url", "url", "toolSummary", "description", "Summary", "Prompt", "prompt", "Recipient", "message", "text", "content", "body"] as const;
 /** One-line human summary of a tool input (also unwraps JSON string payloads and streaming partials). */
 export function toolSummary(input: unknown): string {
   if (input == null) return "";

@@ -12,7 +12,8 @@ import * as ReactNative from "react-native";
 import { Keyboard, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, useWindowDimensions, View, type FlatList as FlatListType } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { router, useIsFocused, useLocalSearchParams } from "expo-router";
+import { useIsFocused, useLocalSearchParams } from "expo-router";
+import { mobileRouter as router } from "../../lib/routerReadiness";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useQueryClient } from "@tanstack/react-query";
 import type { Agent, Device } from "@herdr-pocket/protocol";
@@ -21,10 +22,11 @@ import { CreateAgentSheet, type CreateTarget } from "../CreateAgentSheet";
 import { HostMetricsSheet } from "../HostMetricsSheet";
 import { HostToolsSheet } from "../HostToolsSheet";
 import { MobilePortalModal } from "../MobilePortalModal";
+import { MobileActiveProjectChip, MobileProjectPickerSheet } from "../MobileProjectPickerSheet";
 import { MobileQuietSessionEmpty, MobileStatusCornerBadge, PocketStatusMark } from "../MobileSessionRow";
 import { ExperimentalSessionRow, sameExperimentalSessionRowProps, type ExperimentalSessionRowProps } from "./ExperimentalSessionRow";
 import { MobileSmartSearchResults, useMobileSmartSearch } from "../MobileSmartSearchResults";
-import { PocketDialog, PocketSearch } from "../pocket";
+import { PocketDialog, PocketSearch, PocketSheet } from "../pocket";
 import { HarnessAvatar, PageBackground, PocketToast } from "../ui";
 import {
   ExperimentalHostManageSheet,
@@ -49,16 +51,16 @@ import {
 } from "../../lib/mobileBotCollaborationClient";
 import { loadMobileProjectBotOverview } from "../../lib/mobileProjectBotClient";
 import { buildMobileSpaceDeletePayload, resolveAuthoritativeSpaceId, type MobileSpaceDeletePayload, type SpaceInfoLike } from "../../lib/mobileSpaceDelete";
+import { buildMobileProjectDirectory, partitionSessionsTriageCore } from "../../lib/mobileProjectLocator";
 import { call, pingNow } from "../../lib/relay";
 import { allAgents, useLive, useSettings } from "../../lib/store";
 import { useKeyboardState } from "../../lib/useKeyboardState";
 import { POCKET_MOTION_MS, resolveMotionDuration, useReducedMotionFlag } from "../../theme/pocketMotion";
 import { usePalette } from "../../theme/theme";
-import { effectiveAgentStatus, fonts, radius, space } from "../../theme/tokens";
+import { fonts, radius, space } from "../../theme/tokens";
 
 const NO_SPACE = "__none__";
 const recentTs = (a: Agent) => a.statusSince ?? a.updatedAt;
-const byRecent = (x: Agent, y: Agent) => recentTs(y) - recentTs(x);
 const noopSub = () => () => {};
 const minuteTick = () => Math.floor(Date.now() / 60_000);
 const subMinute = (cb: () => void) => { const t = setInterval(cb, 15_000); return () => clearInterval(t); };
@@ -70,20 +72,7 @@ export function buildSpaceDeleteParams(name: string, spaceId?: string | null): D
 export const buildExperimentalSpaceDeletePayload = buildMobileSpaceDeletePayload;
 
 export function partitionSessionsTriage(agents: readonly Agent[], isOnline: (a: Agent) => boolean) {
-  const needsYou: Agent[] = [];
-  const working: Agent[] = [];
-  const rest: Agent[] = [];
-  for (const a of agents) {
-    if (!isOnline(a)) { rest.push(a); continue; }
-    const st = effectiveAgentStatus(a);
-    if (st === "blocked" && !a.isShell && !a.exitedToShell && !a.dormant) needsYou.push(a);
-    else if (st === "working") working.push(a);
-    else rest.push(a);
-  }
-  needsYou.sort(byRecent);
-  working.sort(byRecent);
-  rest.sort(byRecent);
-  return { needsYou, working, rest };
+  return partitionSessionsTriageCore(agents, isOnline);
 }
 
 export { ExperimentalSessionRow, sameExperimentalSessionRowProps, type ExperimentalSessionRowProps };
@@ -125,6 +114,8 @@ export function ExperimentalSessionsHub() {
   const [searching, setSearching] = useState(false);
   const [query, setQuery] = useState("");
   const [scopeSheetOpen, setScopeSheetOpen] = useState(false);
+  const [projectFilter, setProjectFilter] = useState<string | null>(null);
+  const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [create, setCreate] = useState<CreateTarget | null>(null);
   const [previewAgent, setPreviewAgent] = useState<Agent | null>(null);
@@ -191,13 +182,19 @@ export function ExperimentalSessionsHub() {
   }, [AnimatedApi, hostFilter, reducedMotion, titleFade, titleShift]);
   const isOnline = useCallback((a: Agent) => devices[a.deviceId]?.online ?? false, [devices]);
   const all = useMemo(() => allAgents(agentsByHost).filter((a) => showShells || !a.isShell), [agentsByHost, showShells]);
-  const scoped = useMemo(() => all.filter((a) => !hostFilter || a.deviceId === hostFilter), [all, hostFilter]);
+  const hostScoped = useMemo(() => all.filter((a) => !hostFilter || a.deviceId === hostFilter), [all, hostFilter]);
+  const projectDirectory = useMemo(() => buildMobileProjectDirectory(hostScoped, devices, isOnline), [devices, hostScoped, isOnline]);
+  const activeProject = useMemo(
+    () => (projectFilter && projectDirectory.some((proj) => proj.name === projectFilter) ? projectFilter : null),
+    [projectDirectory, projectFilter],
+  );
+  const scoped = useMemo(() => (!activeProject ? hostScoped : hostScoped.filter((a) => agentSpace(a) === activeProject)), [activeProject, hostScoped]);
   const allTriage = useMemo(() => partitionSessionsTriage(all, isOnline), [all, isOnline]);
   const scopedTriage = useMemo(() => partitionSessionsTriage(scoped, isOnline), [scoped, isOnline]);
   // Never silently narrow urgent `需要你` items when filtering by a single host.
   const triage = useMemo(
-    () => ({ needsYou: allTriage.needsYou, working: scopedTriage.working, rest: scopedTriage.rest }),
-    [allTriage.needsYou, scopedTriage.rest, scopedTriage.working],
+    () => ({ needsYou: allTriage.needsYou, working: scopedTriage.working, done: scopedTriage.done, rest: scopedTriage.rest }),
+    [allTriage.needsYou, scopedTriage.done, scopedTriage.rest, scopedTriage.working],
   );
   const hostCounts = useMemo(() => {
     const map: Record<string, number> = {};
@@ -342,6 +339,13 @@ export function ExperimentalSessionsHub() {
         out.push({ id: `work:${a.key}`, kind: "session", agent: a, online: isOnline(a), hostName: hostNameFor(a), showSpaceName, showDivider: i > 0, firstInCard: i === 0, lastInCard: i === triage.working.length - 1, accentCard: false });
       }
     }
+    if (triage.done.length > 0) {
+      out.push({ id: "sec:done", kind: "section", title: `已完成 · ${triage.done.length}`, accent: false });
+      for (let i = 0; i < triage.done.length; i += 1) {
+        const a = triage.done[i]!;
+        out.push({ id: `done:${a.key}`, kind: "session", agent: a, online: isOnline(a), hostName: hostNameFor(a), showSpaceName, showDivider: i > 0, firstInCard: i === 0, lastInCard: i === triage.done.length - 1, accentCard: false });
+      }
+    }
     if (triage.rest.length > 0) {
       if (grouping === "space" && groupedRest) {
         out.push({ id: "sec:rest-space", kind: "section", title: "全部会话 · 按空间", accent: false });
@@ -364,7 +368,7 @@ export function ExperimentalSessionsHub() {
       }
     }
     return out;
-  }, [all, devices, extraNeedsYou, foldedGroups, groupedRest, grouping, hostNameFor, hosts.length, isOnline, scoped.length, selectedHost, showSpaceName, totalNeedsYou, triage.needsYou, triage.rest, triage.working]);
+  }, [all, devices, extraNeedsYou, foldedGroups, groupedRest, grouping, hostNameFor, hosts.length, isOnline, scoped.length, selectedHost, showSpaceName, totalNeedsYou, triage.done, triage.needsYou, triage.rest, triage.working]);
 
   const renderHubItem = useCallback(({ item }: { item: HubListItem }) => {
     if (item.kind === "empty") {
@@ -612,6 +616,10 @@ export function ExperimentalSessionsHub() {
         )}
       </View>
 
+      {activeProject && !searching ? (
+        <MobileActiveProjectChip palette={p} projectName={activeProject} sessionCount={scoped.length} padLeft={padLeft} padRight={padRight} onPressSwitch={() => setProjectPickerOpen(true)} onClear={() => setProjectFilter(null)} />
+      ) : null}
+
       {q ? (
         <MobileSmartSearchResults
           scrollable characterFree results={smartSearch.results} deepLoading={smartSearch.deepLoading} deepError={smartSearch.deepError}
@@ -705,9 +713,25 @@ export function ExperimentalSessionsHub() {
         hostCounts={hostCounts}
         hostFilter={hostFilter}
         grouping={grouping}
+        projectCount={projectDirectory.length}
+        activeProject={activeProject}
         onSelectHost={(id) => setSettings({ hostFilter: id })}
         onManageHost={(h) => setHostSheet(h)}
         onSelectGrouping={(g) => setSettings({ agentGrouping: g })}
+        onOpenProjectPicker={() => setProjectPickerOpen(true)}
+      />
+
+      <MobileProjectPickerSheet
+        visible={projectPickerOpen}
+        onDismiss={() => setProjectPickerOpen(false)}
+        palette={p}
+        projects={projectDirectory}
+        totalSessions={hostScoped.length}
+        activeProject={activeProject}
+        multiHost={hosts.length > 1 && !hostFilter}
+        onSelectProject={setProjectFilter}
+        SheetComponent={PocketSheet}
+        SearchComponent={PocketSearch}
       />
 
       <ExperimentalSessionPreviewSheet

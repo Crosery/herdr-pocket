@@ -20,9 +20,11 @@ import {
   pairWithLocalHost,
 } from "../lib/relay";
 import { settingsStore } from "../lib/store";
+import { OfficialServerLoginCard } from "./OfficialServerLoginCard";
 import { logger } from "../lib/log";
+import "../styles/entry-polish.css";
 
-export const RELAY_EXPLAINER = "中转服务器是你自己部署的一个小服务，让手机和各台电脑隔着网络也能互相找到。";
+export const RELAY_EXPLAINER = "扫码或输入配对码即可连接当前中继，也可展开服务器账号登录。";
 export const RELAY_DEPLOY_DOCS = "https://github.com/Crosery/herdr-pocket/tree/main/docs/deploy";
 
 /**
@@ -47,11 +49,11 @@ export function ConnectRelayPanel({
   const lastServer = settingsStore.use((s) => s.lastServer);
   const recognized = useMemo(() => (h5 ? recognizeWebDevice() : null), [h5]);
   const [local, setLocal] = useState<HostdLocalStatus | null>(null);
-  const [server, setServer] = useState(() => lastServer || (h5 && typeof window !== "undefined" ? inferRelayUrlFromLocation(window.location) : ""));
+  const [server, setServer] = useState(() => (lastServer && !isMockServer(lastServer) ? lastServer : "") || (h5 && typeof window !== "undefined" ? inferRelayUrlFromLocation(window.location) : ""));
   const [code, setCode] = useState("");
   const [name, setName] = useState(() => defaultDeviceName());
   const [paste, setPaste] = useState("");
-  const [busy, setBusy] = useState<"local" | "manual" | "reconfirm" | "scan" | null>(null);
+  const [busy, setBusy] = useState<"local" | "manual" | "reconfirm" | "scan" | "official" | null>(null);
   const [error, setError] = useState<string | null>(initialError ?? null);
   const [manualOpen, setManualOpen] = useState(Boolean(initialError));
   const [hint, setHint] = useState<IdentityHintResponse | null>(initialHint);
@@ -206,7 +208,8 @@ export function ConnectRelayPanel({
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
-    if (!server.trim()) return setError("先填服务器地址，例如 https://pocket.example.com");
+    if (busy) return;
+    if (!server.trim() || isMockServer(server)) return setError("先填服务器地址，例如 https://pocket.example.com");
     if (!code.trim()) return setError("先填配对码：在已登录的设备上点“扫码连接手机”，或在电脑终端运行 atma invite 生成");
     setBusy("manual");
     setError(null);
@@ -232,7 +235,7 @@ export function ConnectRelayPanel({
   const showH5Recovery = h5 && Boolean(normServer) && !isMockServer(normServer) && Boolean(hint?.anchored || hint?.passkeyLinked || isPasskeySupported());
 
   return (
-    <div className="stack" style={{ gap: 14 }}>
+    <div className="stack h5-connect-stack" style={{ gap: 10 }}>
       {error ? (
         <div className="inline-alert" role="alert">
           <AlertCircle size={16} />
@@ -249,19 +252,17 @@ export function ConnectRelayPanel({
               <PocketBadge tone="pink">{recognized.name}</PocketBadge>
             </div>
             <div className="faint" style={{ fontSize: "calc(12px * var(--ts, 1))", marginTop: 2 }}>
-              将自动适配{recognized.formFactor === "desktop" ? "桌面多窗格" : "手机/平板触控"}界面，并默认使用通行密钥确认本机唯一身份。
+              将自动适配{recognized.formFactor === "desktop" ? "桌面多窗格" : "手机/平板触控"}界面。
             </div>
           </div>
         </div>
       ) : null}
 
       {h5 ? (
-        <div className="choice-card primary">
-          <div className="grow min-w-0">
+        <div className="choice-card primary column h5-choice-stack" data-testid="h5-qr-connect-card">
+          <div className="choice-card-copy">
             <div className="choice-title">摄像头扫码连接</div>
-            <div className="faint wrap-anywhere">
-              像手机 App 一样，直接用摄像头扫描桌面端、命令行或已登录设备上的配对二维码，或从相册导入二维码截图。
-            </div>
+            <div className="faint wrap-anywhere">扫描配对二维码，或从相册选二维码截图。</div>
           </div>
           <input
             ref={qrFileRef}
@@ -299,34 +300,7 @@ export function ConnectRelayPanel({
         </div>
       ) : null}
 
-      {showH5Recovery ? (
-        <div className={`choice-card${hint?.anchored || hint?.passkeyLinked ? " primary" : ""}`}>
-          <div className="grow min-w-0">
-            <div className="choice-title">
-              {hint?.deviceName ? `用通行密钥恢复原身份（${hint.deviceName}）` : "用通行密钥快速回到上一个身份"}
-            </div>
-            <div className="faint wrap-anywhere">
-              {hint?.anchored && !hint?.passkeyLinked
-                ? "检测到当前浏览器曾登录此服务器，验证后将沿用原设备 ID，不产生重复设备。"
-                : "新设备或清理缓存后无需重新配对，通过通行密钥（Face ID / Touch ID / 指纹）即可直接回到上一个唯一身份。"}
-            </div>
-          </div>
-          <PocketButton variant={hint?.anchored || hint?.passkeyLinked ? "primary" : "soft"} disabled={busy !== null} onClick={() => void reconfirmIdentity()}>
-            <Fingerprint size={15} />
-            <span>{busy === "reconfirm" ? "正在验证…" : hint?.anchored && !hint?.passkeyLinked ? "一键恢复身份" : "通行密钥登录"}</span>
-          </PocketButton>
-        </div>
-      ) : null}
-
-      {h5 ? (
-        <H5QrScannerModal
-          open={scannerOpen}
-          onOpenChange={setScannerOpen}
-          onScanned={handleScanned}
-        />
-      ) : null}
-
-      <div className="choice-card column">
+      <div className="choice-card column" data-testid="h5-manual-connect-card">
         <button type="button" className="choice-toggle" onClick={() => setManualOpen((v) => !v)} aria-expanded={manualOpen}>
           {manualOpen ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
           <span className="choice-title">{localReady ? "连接别的服务器" : "填写邀请链接或配对码"}</span>
@@ -372,6 +346,42 @@ export function ConnectRelayPanel({
           </form>
         ) : null}
       </div>
+
+      {showH5Recovery ? (
+        <div
+          className={`choice-card h5-compact-secondary${hint?.anchored || hint?.passkeyLinked ? " primary" : ""}`}
+          data-testid="h5-passkey-recovery-card"
+        >
+          <div className="grow min-w-0">
+            <div className="choice-title">
+              {hint?.deviceName ? `通行密钥恢复（${hint.deviceName}）` : "通行密钥回到原身份"}
+            </div>
+            {hint?.anchored && !hint?.passkeyLinked ? (
+              <div className="faint wrap-anywhere">沿用本机原设备 ID，不产生重复设备。</div>
+            ) : null}
+          </div>
+          <PocketButton
+            size="sm"
+            variant={hint?.anchored || hint?.passkeyLinked ? "primary" : "soft"}
+            disabled={busy !== null}
+            onClick={() => void reconfirmIdentity()}
+          >
+            <Fingerprint size={14} />
+            <span>{busy === "reconfirm" ? "验证中…" : hint?.anchored && !hint?.passkeyLinked ? "一键恢复" : "通行密钥登录"}</span>
+          </PocketButton>
+        </div>
+      ) : null}
+
+      <OfficialServerLoginCard server={server} deviceName={name} disabled={busy !== null}
+        onConnecting={active => setBusy(active ? "official" : null)} onConnected={onConnected} />
+
+      {h5 ? (
+        <H5QrScannerModal
+          open={scannerOpen}
+          onOpenChange={setScannerOpen}
+          onScanned={handleScanned}
+        />
+      ) : null}
     </div>
   );
 }

@@ -8,7 +8,8 @@ import { memo, useEffect, useMemo, useState } from "react";
 import { ArrowUpRight, Bot, CheckCircle2, FolderGit2, Pencil, Plus, ShieldCheck, Sparkles, Trash2, Users, X } from "lucide-react";
 import { PROJECT_BOT_DEFAULT_COLORS, PROJECT_ITEM_STATUS_LABELS, parseProjectProxyMarker, type BotRoleKind, type BotTemplateId, type ProjectBotRecord } from "@herdr-pocket/protocol";
 import { assistantStore } from "../lib/assistant";
-import { BOT_PRESET_TEMPLATES, BOT_ROLE_KIND_LABELS, CUSTOM_SPACE_BINDING_VALUE, buildBotBindingPatch, buildSpaceBindingChoices, matchBotSpaceBindingChoice, openBotActivityPanel } from "../lib/botCollaborationClient";
+import { BOT_PRESET_TEMPLATES, BOT_ROLE_KIND_LABELS, CUSTOM_SPACE_BINDING_VALUE, buildBotBindingPatch, buildSpaceBindingChoices, loadBotRooms, loadNeedsYouSnapshot, matchBotSpaceBindingChoice, openBotActivityPanel } from "../lib/botCollaborationClient";
+import { retireBotTopics } from "./collabBotClient";
 import {
   closeProjectBotDrawer, createProjectBot, deleteProjectBot, listProjectItems, loadProjectBotOverview,
   openProjectBotDrawer, projectBotStore, requestEnterProjectWorkspace, updateProjectBot, type ExtendedProjectBotRecord,
@@ -381,6 +382,9 @@ export const ProjectBotDrawer = memo(function ProjectBotDrawer() {
   const handleDelete = async (projectId: string) => {
     try {
       await deleteProjectBot(projectId);
+      retireBotTopics(projectId);
+      void loadBotRooms({ includeDirect: true }).catch(() => {});
+      void loadNeedsYouSnapshot().catch(() => {});
       setConfirmDeleteId(null);
       if (editingId === projectId) resetForm();
       toast("已移除该协作助理");

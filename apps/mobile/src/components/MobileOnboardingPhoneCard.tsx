@@ -5,27 +5,56 @@
  * Extracted into its own module (<= 800 lines) so `MobileAssistantOnboardingModal.tsx`
  * strictly respects its Single-File Line-Count Ratchet cap.
  */
-import { memo, useMemo } from "react";
+import { memo, useEffect, useMemo, useState, type ComponentType } from "react";
 import { Pressable, StyleSheet, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
+import { useAssistantConfig } from "../lib/assistantConfig";
+import { resolveAssistantDisplayName } from "../lib/mobileCompanion";
+import { MOBILE_PHONE_SIGNALS, type MobilePhoneTabId } from "../lib/mobilePhoneSkins";
+import { resolveMobileSinglePhoneEntrySpec } from "../lib/mobilePhoneSources";
+import { useSettings } from "../lib/store";
 import * as pocketMotion from "../theme/pocketMotion";
-import { fonts, type Palette } from "../theme/tokens";
-import {
-  resolveMobileHudTokens,
-  type MobilePhoneLaunchTab,
-} from "./experimental/MobileAssistantPartyRail";
+import { fonts, makePalette, type Palette } from "../theme/tokens";
+import type { MobileAssistantPhoneSheetProps } from "./MobileAssistantPhoneSheet";
+import { resolveRadioHudPalette } from "./experimental/MobileHudChrome";
+
+export type MobilePhoneLaunchTab = MobilePhoneTabId;
 
 export interface PendingMobilePhoneLaunch {
   tab: MobilePhoneLaunchTab;
   assistantId?: string;
 }
 
-let pendingMobilePhoneLaunch: PendingMobilePhoneLaunch | null = null;
+type PendingMobilePhoneLaunchListener = (req: PendingMobilePhoneLaunch) => void;
 
-/** Schedules one-shot companion phone open after onboarding finishes. */
+let pendingMobilePhoneLaunch: PendingMobilePhoneLaunch | null = null;
+const pendingMobilePhoneLaunchListeners = new Set<PendingMobilePhoneLaunchListener>();
+
+/** Schedules one-shot companion phone open after onboarding finishes and notifies live subscribers immediately. */
 export function requestPendingMobilePhoneLaunch(req: PendingMobilePhoneLaunch): void {
-  pendingMobilePhoneLaunch = { ...req };
+  const next: PendingMobilePhoneLaunch = { ...req };
+  pendingMobilePhoneLaunch = next;
+  for (const listener of Array.from(pendingMobilePhoneLaunchListeners)) {
+    try {
+      listener(next);
+    } catch {
+      // isolate subscriber errors
+    }
+  }
+}
+
+/** Subscribes to live companion-phone launch requests (fires even when `/` is already focused). */
+export function subscribePendingMobilePhoneLaunch(listener: PendingMobilePhoneLaunchListener): () => void {
+  pendingMobilePhoneLaunchListeners.add(listener);
+  return () => {
+    pendingMobilePhoneLaunchListeners.delete(listener);
+  };
+}
+
+/** Non-destructive peek at any pending companion-phone launch request. */
+export function peekPendingMobilePhoneLaunch(): PendingMobilePhoneLaunch | null {
+  return pendingMobilePhoneLaunch ? { ...pendingMobilePhoneLaunch } : null;
 }
 
 /** Consumes any pending one-shot companion phone launch request. */
@@ -34,6 +63,76 @@ export function consumePendingMobilePhoneLaunch(): PendingMobilePhoneLaunch | nu
   pendingMobilePhoneLaunch = null;
   return next;
 }
+
+const FALLBACK_PALETTE: Palette = makePalette(false);
+
+/**
+ * Reactive fallback host mounted alongside `MobileAssistantOnboardingModal`.
+ * If an active hub (e.g. `ExperimentalAssistantHub`) consumes the pending launch synchronously
+ * inside its subscriber, this host yields silently with zero duplicate modal; otherwise it
+ * lazily opens `MobileAssistantPhoneSheet` immediately even when `/` is already focused.
+ */
+export const MobileOnboardingPhoneLaunchHost = memo(function MobileOnboardingPhoneLaunchHost({
+  palette,
+}: {
+  palette?: Palette;
+} = {}) {
+  const p = palette ?? FALLBACK_PALETTE;
+  const customName = useSettings((s) => s.assistantCustomName);
+  const cfgName = useAssistantConfig((s) => s.config?.name);
+  const [activeLaunch, setActiveLaunch] = useState<PendingMobilePhoneLaunch | null>(null);
+  const [SheetComp, setSheetComp] = useState<ComponentType<MobileAssistantPhoneSheetProps> | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    const scheduleFallbackCheck = () => {
+      const timer = setTimeout(() => {
+        if (!alive) return;
+        const unconsumed = consumePendingMobilePhoneLaunch();
+        if (unconsumed) setActiveLaunch(unconsumed);
+      }, 0);
+      return timer;
+    };
+    const timers: Array<ReturnType<typeof setTimeout>> = [];
+    if (peekPendingMobilePhoneLaunch()) {
+      timers.push(scheduleFallbackCheck());
+    }
+    const unsub = subscribePendingMobilePhoneLaunch(() => {
+      timers.push(scheduleFallbackCheck());
+    });
+    return () => {
+      alive = false;
+      unsub();
+      for (const t of timers) clearTimeout(t);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!activeLaunch || SheetComp) return;
+    let alive = true;
+    void import("./MobileAssistantPhoneSheet")
+      .then((m) => {
+        if (alive) setSheetComp(() => m.MobileAssistantPhoneSheet);
+      })
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, [activeLaunch, SheetComp]);
+
+  if (!activeLaunch || !SheetComp) return null;
+  const assistantName = resolveAssistantDisplayName(customName || cfgName || "");
+  return (
+    <SheetComp
+      visible
+      palette={p}
+      assistantName={assistantName}
+      initialTab={activeLaunch.tab}
+      initialAssistantId={activeLaunch.assistantId}
+      onDismiss={() => setActiveLaunch(null)}
+    />
+  );
+});
 
 const PHONE_CAPABILITY_CHIPS: ReadonlyArray<{
   id: MobilePhoneLaunchTab;
@@ -61,6 +160,24 @@ function cardPressScale(pressed: boolean, reducedMotion: boolean, pressedScale =
   return pressed && !reducedMotion ? pressedScale : 1;
 }
 
+function resolveOnboardingCardHud(palette: Pick<Palette, "dark">) {
+  const radio = resolveRadioHudPalette(Boolean(palette.dark));
+  return {
+    cardBg: radio.surface,
+    cardElevated: radio.plate,
+    chipPressed: radio.platePressed,
+    frameBorder: radio.border,
+    specularInner: radio.specularTop,
+    accentInk: radio.ink,
+    mutedInk: radio.mutedInk,
+    telemetryBg: radio.recessed,
+    telemetryInk: radio.telemetryInk,
+    amber: radio.amber,
+    sky: radio.signalCyanText,
+    jade: radio.signalCyan,
+  };
+}
+
 export const MobileOnboardingPhoneCard = memo(function MobileOnboardingPhoneCard({
   palette: p,
   assistantName,
@@ -69,7 +186,7 @@ export const MobileOnboardingPhoneCard = memo(function MobileOnboardingPhoneCard
   onDismiss,
 }: MobileOnboardingPhoneCardProps) {
   const reducedMotion = pocketMotion.useReducedMotionFlag();
-  const hud = useMemo(() => resolveMobileHudTokens(p), [p]);
+  const hud = useMemo(() => resolveOnboardingCardHud(p), [p]);
   const cleanName = assistantName.trim() || "助理";
 
   return (
@@ -180,7 +297,64 @@ export const MobileOnboardingPhoneCard = memo(function MobileOnboardingPhoneCard
   );
 });
 
+export interface MobileSinglePhoneEntryButtonProps {
+  palette: Palette;
+  assistantName: string;
+  assistantCount?: number;
+  unreadCount?: number;
+  onPress: () => void;
+}
+
+/**
+ * T-05 single companion-phone entry trigger: always renders strictly ONE entry button regardless of
+ * assistant count (never a stacked multi-avatar side rail); opening the phone preserves chat draft/scroll.
+ */
+export const MobileSinglePhoneEntryButton = memo(function MobileSinglePhoneEntryButton({
+  palette: p,
+  assistantName,
+  assistantCount = 1,
+  unreadCount = 0,
+  onPress,
+}: MobileSinglePhoneEntryButtonProps) {
+  const reducedMotion = pocketMotion.useReducedMotionFlag();
+  const spec = useMemo(
+    () => resolveMobileSinglePhoneEntrySpec({ assistantName, assistantCount, unreadCount }),
+    [assistantName, assistantCount, unreadCount],
+  );
+  return (
+    <Pressable
+      testID="mobile-single-phone-entry-btn"
+      accessibilityRole="button"
+      accessibilityLabel={spec.accessibilityLabel}
+      onPress={() => {
+        pocketMotion.triggerCommitHaptic?.(reducedMotion);
+        onPress();
+      }}
+      style={({ pressed }) => [
+        styles.singleEntryBtn,
+        {
+          backgroundColor: p.surface,
+          borderColor: p.divider,
+          transform: [{ scale: cardPressScale(pressed, reducedMotion, 0.96) }],
+        },
+      ]}
+    >
+      <MaterialCommunityIcons name="cellphone-message" size={16} color={p.accentText} />
+      <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.ink }}>
+        {spec.label}
+      </Text>
+      {spec.unreadBadge ? (
+        <View style={[styles.singleEntryBadge, { backgroundColor: MOBILE_PHONE_SIGNALS.orange, borderColor: MOBILE_PHONE_SIGNALS.petrolInk }]}>
+          <Text style={{ fontSize: 9, fontFamily: fonts.monoBold, color: MOBILE_PHONE_SIGNALS.orangeInk }}>{spec.unreadBadge}</Text>
+        </View>
+      ) : null}
+    </Pressable>
+  );
+});
+
 const styles = StyleSheet.create({
+  singleEntryBtn: { flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 11, paddingVertical: 7, borderRadius: 999, borderWidth: 1 },
+  singleEntryBadge: { minWidth: 17, height: 16, borderRadius: 5, borderWidth: 1.5, paddingHorizontal: 3.5, alignItems: "center", justifyContent: "center" },
   card: {
     borderRadius: 14,
     borderWidth: 1,

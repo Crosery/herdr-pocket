@@ -1,4 +1,5 @@
 import { createDemoRestoreSettings } from "@herdr-pocket/protocol";
+import { userStopFields } from "./assistantStopReceipt";
 import {
   ASSISTANT_ONBOARDING_FLOW_VERSION,
   applyAssistantOnboardingPatch,
@@ -75,11 +76,34 @@ import {
   type StreamKind,
   type SubSession,
 } from "@herdr-pocket/protocol";
-import { demoChoice, demoEvents } from "./onboarding";
+import { demoEvents } from "./onboarding";
 import { clientConfigStore } from "./config";
 import { browserSpacesStore } from "./browserSpaces";
 import { liveStore, settingsStore } from "./store";
 import { getDemoMemorySummary, mockAssistantMemoriesApi } from "./mockAssistantMemories";
+import {
+  applyDemoTerminalKeys,
+  bindDemoTaskBridge,
+  buildDemoAssistantReply,
+  buildDemoPairCode,
+  resolveDemoTerminalSendReply,
+} from "./mockDemoReplies";
+
+let demoTaskBridgeScheduled = false;
+function ensureDemoTaskBridgeBound(): void {
+  if (demoTaskBridgeScheduled) return;
+  demoTaskBridgeScheduled = true;
+  void import("./taskBoardStore")
+    .then((mod) => {
+      bindDemoTaskBridge({
+        listTasks: () => mod.taskBoardStore.get().tasks,
+        createTask: (title, opts) => mod.createTaskFromAssistant(title, opts),
+        formatDateKey: mod.formatDateKey,
+        addDaysToDateKey: mod.addDaysToDateKey,
+      });
+    })
+    .catch(() => {});
+}
 
 export const DEMO_URL = "demo://local";
 export const isMockServer = (s?: string | null): boolean => s === DEMO_URL;
@@ -460,12 +484,6 @@ const DEMO_TERMINALS: Record<string, string[]> = {
     "\x1b[32m✓\x1b[0m 读取 src/auth/callback.ts",
     "• Explored 1 file (external-delivery-sequence.html)",
     "",
-    "\x1b[33m请选择处理方式：\x1b[0m",
-    "  \x1b[1m1.\x1b[0m 严格校验 state 并拒绝旧令牌",
-    "  \x1b[1m2.\x1b[0m 开启 7 天兼容过渡期并记录告警日志",
-    "  \x1b[1m3.\x1b[0m Write-in...",
-    "",
-    "\x1b[36m›\x1b[0m 等待你的选择…",
   ],
   "dev-mac/hc:t2": [
     "\x1b[38;5;79mCodex CLI\x1b[0m · ~/work/demo-app",
@@ -1784,7 +1802,9 @@ export const mockApi = {
     return { device: me, token: "demo-token" };
   },
   connect(): void {
+    ensureDemoTaskBridgeBound();
     const agents: Record<string, Agent[]> = {};
+    for (const d of DEMO_DEVICES) if (d.kind === "host") agents[d.id] = [];
     for (const a of DEMO_AGENTS) (agents[a.deviceId] ??= []).push(a);
     liveStore.set({
       link: "online",
@@ -1816,8 +1836,7 @@ export const mockApi = {
     });
   },
   createPairCode(kind?: DeviceKind): PairCode {
-    const code = kind === "host" ? "DEMO-2048" : "POCK-5120";
-    return { code, invitationId: `demo-${kind}`, expiresAt: Date.now() + 10 * min, link: `https://pocket.example.com/p/${code}` };
+    return buildDemoPairCode(kind, Date.now());
   },
   async call(to: string, method: RpcMethod, params: any): Promise<any> {
     if (String(method) === "restore.settings.get" || String(method) === "restore.settings.set") {
@@ -1843,11 +1862,15 @@ export const mockApi = {
       return buildDemoHostMetrics(to);
     }
     if (method === "terminal.read") {
-      const lines = DEMO_TERMINALS[params.agent] ?? ["(demo terminal)"];
+      const menu = DEMO_AGENTS.find(a => a.key === params.agent)?.interaction;
+      const lines = [...(DEMO_TERMINALS[params.agent] ?? ["(demo terminal)"])];
+      if (menu?.choices?.length) {
+        lines.push(menu.prompt ?? "", ...menu.choices.map(c => `${c.selected ? "›" : " "} ${c.key}. ${c.label}`));
+      }
       return { text: lines.join("\n"), ansi: lines.join("\n"), cols: 80, rows: 24, complete: true };
     }
     if (method === "session.events") {
-      return { sessionKey: params.agent, events: DEMO_EVENTS[params.agent] ?? [], more: false, nextBefore: null };
+      return { sessionKey: DEMO_AGENTS.find(a => a.key === params.agent)?.sessionKey ?? params.agent, events: DEMO_EVENTS[params.agent] ?? [], more: false, nextBefore: null };
     }
     if (method === "session.children") {
       const children: SubSession[] =
@@ -1979,6 +2002,10 @@ export const mockApi = {
             ]
           : [];
       return { sessions: children };
+    }
+    if (method === "agents.list") {
+      const includeShells = params?.includeShells !== false;
+      return { agents: DEMO_AGENTS.filter((a) => a.deviceId === to && (includeShells || !a.isShell)).map((a) => ({ ...a })) };
     }
     if (method === "spaces.list") {
       return {
@@ -3143,34 +3170,32 @@ export const mockApi = {
     if (method === "terminal.send") {
       const textStr = String(params.text ?? "");
       const modelMatch = /^\/model\s+(\S+)/i.exec(textStr.trim());
-      if (modelMatch) {
-        const targetAgent = DEMO_AGENTS.find((x) => x.key === params.agent);
-        if (targetAgent) {
-          targetAgent.model = modelMatch[1];
-          mockApi.connect();
-        }
-      }
       const hostTs = Date.now();
-      const targetAgent = DEMO_AGENTS.find((x) => x.key === params.agent);
+      const idx = DEMO_AGENTS.findIndex((x) => x.key === params.agent);
+      const targetAgent = idx >= 0 ? DEMO_AGENTS[idx] : undefined;
+      const resolved = resolveDemoTerminalSendReply({
+        agent: targetAgent,
+        text: textStr,
+        modelSwitched: modelMatch?.[1] ?? null,
+        nowTs: hostTs,
+      });
       const prev = DEMO_EVENTS[params.agent] ?? [];
       const tailEvent = prev[prev.length - 1];
       const tailPos = tailEvent ? parseConvPos(tailEvent.pos) : null;
       const nextPos = tailPos !== null ? tailPos + 1 : prev.length + 1;
-      DEMO_EVENTS[params.agent] = [
-        ...prev,
+      const appended: ConvEvent[] = [
         { id: `u-${hostTs}`, session: params.agent, ts: hostTs, pos: String(nextPos), kind: "user_message", text: textStr },
-        {
-          id: `a-${hostTs + 1}`,
-          session: params.agent,
-          ts: hostTs + 1,
-          pos: String(nextPos + 1),
-          kind: "assistant_message",
-          text: modelMatch ? `（演示模式已切换模型为 \`${modelMatch[1]}\`）` : `（演示模式已收到：${textStr}）`,
-        },
+        { id: `a-${hostTs + 1}`, session: params.agent, ts: hostTs + 1, pos: String(nextPos + 1), kind: "assistant_message", text: resolved.replyText },
       ];
+      DEMO_EVENTS[params.agent] = [...prev, ...appended];
+      demoSessions.publish(String(params.agent), appended);
+      if (idx >= 0 && resolved.nextAgent) {
+        DEMO_AGENTS[idx] = resolved.nextAgent;
+        mockApi.connect();
+      }
       const term = DEMO_TERMINALS[params.agent] ?? [];
-      DEMO_TERMINALS[params.agent] = [...term, `> ${textStr}`, "\x1b[32m✓ 演示指令已送达\x1b[0m"];
-      emitMockTermRaw(String(params.agent), `\r\n\x1b[1;34m>\x1b[0m ${textStr}\r\n\x1b[32m✓ 演示指令已送达\x1b[0m\r\n\x1b[1;34m>\x1b[0m `);
+      DEMO_TERMINALS[params.agent] = [...term, `> ${textStr}`, `\x1b[32m✓ ${resolved.replyText}\x1b[0m`];
+      emitMockTermRaw(String(params.agent), `\r\n\x1b[1;34m>\x1b[0m ${textStr}\r\n\x1b[32m✓ ${resolved.replyText}\x1b[0m\r\n\x1b[1;34m>\x1b[0m `);
       return {
         ok: true,
         hostTs,
@@ -3180,34 +3205,31 @@ export const mockApi = {
       };
     }
     if (method === "terminal.keys") {
-      const index = DEMO_AGENTS.findIndex(a => a.key === params.agent);
-      const agent = DEMO_AGENTS[index];
-      const prompt = agent?.interaction;
-      if (agent && agent.status === "blocked" && prompt?.kind === "question" && prompt.choices?.length) {
-        const { choices, answer } = demoChoice(prompt.choices, params.keys ?? []);
+      const index = DEMO_AGENTS.findIndex((a) => a.key === params.agent);
+      const agent = index >= 0 ? DEMO_AGENTS[index] : undefined;
+      if (agent) {
         const events = DEMO_EVENTS[agent.key] ?? [];
-        const ask = events.at(-1);
-        if (answer && ask?.kind === "tool_call" && ask.name === "ask_question") {
-          const ts = Date.now();
-          const text = `演示已选择 · ${answer.replace(/\s*\(Recommended\)$/, "")}`;
-          const response: ConvEvent[] = [
-            { id: `${ask.id}-result`, session: ask.session, ts, kind: "tool_result", name: ask.name, call_id: ask.call_id, output: text, is_error: false },
-            { id: `${ask.id}-done`, session: ask.session, ts, kind: "assistant_message", text },
-          ];
-          DEMO_EVENTS[agent.key] = [...events, ...response];
-          demoSessions.publish(agent.key, response);
-          DEMO_TERMINALS[agent.key] = [text];
-          emitMockTermRaw(agent.key, `\r\n${text}\r\n`);
-          DEMO_AGENTS[index] = { ...agent, status: "done", statusSince: ts, updatedAt: ts, statusNote: text, statusKind: undefined, interaction: undefined };
-        } else {
-          DEMO_AGENTS[index] = { ...agent, interaction: { ...prompt, choices } };
+        const outcome = applyDemoTerminalKeys({ agent, keys: params.keys ?? [], events, nowTs: Date.now() });
+        if (outcome) {
+          DEMO_AGENTS[index] = outcome.nextAgent;
+          if (outcome.appendedEvents.length > 0) {
+            DEMO_EVENTS[agent.key] = [...events, ...outcome.appendedEvents];
+            demoSessions.publish(agent.key, outcome.appendedEvents);
+          }
+          if (outcome.terminalLines.length > 0) {
+            DEMO_TERMINALS[agent.key] = [...outcome.terminalLines];
+          }
+          if (outcome.rawOutput) emitMockTermRaw(agent.key, outcome.rawOutput);
+          mockApi.connect();
+          return { ok: true };
         }
-        mockApi.connect();
-        return { ok: true };
       }
       const term = DEMO_TERMINALS[params.agent] ?? [];
       DEMO_TERMINALS[params.agent] = [...term, `\x1b[90m[key: ${(params.keys ?? []).join(" + ")}]\x1b[0m`];
       return { ok: true };
+    }
+    if (method === "terminal.interrupt") {
+      return mockApi.call(to, "terminal.keys", { agent: params?.agent, keys: ["ctrl+c"] });
     }
     if (method === "terminal.input") {
       if (params?.agent && typeof params?.data === "string") {
@@ -4262,19 +4284,9 @@ export const mockApi = {
         android: [],
       };
     }
-    if (method === "cu.takeover") {
-      return { ok: true, sessionId: String(params?.sessionId ?? "cu-demo-1"), ownership: "user" as const };
-    }
-    if (method === "cu.resume") {
-      return { ok: true, sessionId: String(params?.sessionId ?? "cu-demo-1"), ownership: "agentWorking" as const };
-    }
-    if (method === "cu.stop") {
-      return {
-        ok: true,
-        stoppedSessions: [String(params?.sessionId ?? "cu-demo-1")],
-        ownership: "stoppedByPerson" as const,
-      };
-    }
+    if (method === "cu.takeover") return { ok: true, sessionId: String(params?.sessionId ?? "cu-demo-1"), ownership: "user" as const };
+    if (method === "cu.resume") return { ok: true, sessionId: String(params?.sessionId ?? "cu-demo-1"), ownership: "agentWorking" as const };
+    if (method === "cu.stop") return { ok: true, stoppedSessions: [String(params?.sessionId ?? "cu-demo-1")], ownership: "stoppedByPerson" as const };
     return { ok: true };
   },
   subscribe(
@@ -4469,54 +4481,18 @@ export const mockApi = {
       ...(attachments ? { attachments } : {}),
       ...(sourceDevice ? { sourceDevice } : {}),
     };
-    const keepInFlight = text.includes("实时巡检家里的电脑与当前浏览器页面");
-    const reply: AssistantItem = keepInFlight
-      ? {
-          id: `a-${nowTs + 1}`,
-          ts: nowTs + 1,
-          role: "assistant",
-          text: "",
-          thinking: "先查看在线电脑列表确认家里的 Mac 在线状态，接着读取当前活跃的浏览器标签页与终端会话进展…",
-          thinkingStreaming: true,
-          streaming: true,
-          steps: ["查看在线电脑"],
-          traceSteps: [
-            { id: "demo_st_1", title: "查看在线电脑", kind: "read", status: "done", durationMs: 38 },
-            { id: "demo_st_2", title: "操作浏览器（家里的 Mac）", kind: "browser", status: "running" },
-          ],
-        }
-      : attachments?.length
-        ? {
-            id: `a-${nowTs + 1}`,
-            ts: nowTs + 1,
-            role: "assistant",
-            text: `已收到你上传的 ${attachments.length} 张图片（${attachments.map((a) => a.name).join("、")}），图片像素已通过多模态通道完整接收。需要我重点分析哪一部分？`,
-            thinking: `读取并检查随消息上传的 ${attachments.length} 张真实图片附件，准备结合上下文回答。`,
-            thinkingStreaming: false,
-            streaming: false,
-            steps: [`解析 ${attachments.length} 张图片附件`],
-            traceSteps: [
-              { id: `demo_img_${nowTs}`, title: `解析 ${attachments.length} 张图片附件`, kind: "read", status: "done", durationMs: 24 },
-            ],
-          }
-        : {
-          id: `a-${nowTs + 1}`,
-          ts: nowTs + 1,
-          role: "assistant",
-          text: "刚帮你看了一圈，**workstation** 上「重构登录回调与权限校验」正停在迁移方案确认这一步，等你拍板就能继续往下跑；**buildbox** 那边的构建包已经顺顺当当打完收工了。要不要我现在把迁移对比摘要拉出来给你看一眼？",
-          thinking: "1. 先核对两台在线电脑上的活跃会话与最近一次工具输出；\n2. workstation 会话处于待确认阻塞态，buildbox 已完成构建产物校验；\n3. 用自然口语把结论和下一步可做的动作告诉用户。",
-          thinkingStreaming: false,
-          streaming: false,
-          steps: ["查看 2 台在线电脑", "读取 workstation 会话进展", "核对 buildbox 构建状态"],
-          traceSteps: [
-            { id: "demo_done_1", title: "查看 2 台在线电脑", kind: "read", status: "done", durationMs: 31 },
-            { id: "demo_done_2", title: "读取 workstation 会话进展", kind: "read", status: "done", durationMs: 64 },
-            { id: "demo_done_3", title: "核对 buildbox 构建状态", kind: "terminal", status: "done", durationMs: 49 },
-          ],
-        };
+    ensureDemoTaskBridgeBound();
+    const { reply, busy } = buildDemoAssistantReply({
+      text,
+      nowTs,
+      attachments,
+      agents: DEMO_AGENTS,
+      reminders: demoAssistantState.reminders ?? [],
+      files: DEMO_FILES,
+    });
     demoAssistantState = {
       ...demoAssistantState,
-      busy: keepInFlight,
+      busy,
       items: [...demoAssistantState.items, userItem, reply],
     };
     return userItem;
@@ -4532,7 +4508,7 @@ export const mockApi = {
               ...it,
               streaming: false,
               thinkingStreaming: false,
-              text: it.text.trim() ? it.text : "已停止当前回复。",
+              ...userStopFields(it.text),
               ...(it.traceSteps
                 ? {
                     traceSteps: it.traceSteps.map((s) =>

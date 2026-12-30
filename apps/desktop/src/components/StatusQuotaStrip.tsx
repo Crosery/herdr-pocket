@@ -57,6 +57,7 @@ import {
   useMultiHostUsage,
 } from "../lib/hostUsageStore";
 import { popL3Surface, pushL3Surface } from "../lib/pageTelemetry";
+import { formatResetCountdownText, resolveLiveBarResetCountdown } from "../lib/quotaPresentationHelpers";
 import { relTime } from "../lib/store";
 import { fmtPctClean, normalizeQuotaWindowLabel } from "../lib/turnTelemetry";
 import { openSettingsFrame, shellStore } from "../shell/shellStore";
@@ -454,11 +455,6 @@ function formatOverviewWindowLabel(rawLabel: string): string {
   return normalizeQuotaWindowLabel(clean);
 }
 
-function formatResetCountdownText(resetText: string): string {
-  if (!resetText) return "";
-  return resetText === "即将重置" ? "即将重置" : `${resetText} 后重置`;
-}
-
 function resolveBarTone(bar: HostQuotaGroupBar): "ok" | "warn" | "bad" {
   if (
     bar.alertSeverity === "exhausted" ||
@@ -726,6 +722,8 @@ function QuotaOverviewPopover({
   const [usageWindow, setUsageWindow] = useState<HostUsageWindow>("7d");
   const [selectedHostId, setSelectedHostId] = useState<string>("all");
   const [accountsExpandedOverride, setAccountsExpandedOverride] = useState<boolean | null>(null);
+  const [countdownNowMs, setCountdownNowMs] = useState<number>(() => Date.now());
+  useEffect(() => { const id = setInterval(() => { if (typeof document === "undefined" || !document.hidden) setCountdownNowMs(Date.now()); }, 30_000); return () => clearInterval(id); }, []);
 
   const effectiveSelectedHostId =
     selectedHostId === "all" || hosts.some((h) => h.id === selectedHostId)
@@ -1242,7 +1240,7 @@ function QuotaOverviewPopover({
                         {group.bars.map((bar, idx) => {
                           const barTone = resolveBarTone(bar);
                           const winLabel = formatOverviewWindowLabel(bar.label);
-                          const resetLabel = formatResetCountdownText(bar.resetText);
+                          const resetLabel = resolveLiveBarResetCountdown(bar, countdownNowMs);
                           const remainFillWidth = bar.remainPct > 0 ? Math.max(2, Math.min(100, bar.remainPct)) : 0;
                           const paceRemainPct = bar.pace
                             ? Math.max(0, Math.min(100, 100 - bar.pace.elapsedPct))
@@ -1525,14 +1523,13 @@ export const StatusQuotaStrip = memo(function StatusQuotaStrip({
 
     pollIfVisible();
 
-    if (getMultiHostQuotasSnapshot(effectiveHosts).aggregated.bars.length === 0) {
+    const coldHostsOf = () => effectiveHosts.filter((h) => { const s = getHostQuotasSnapshot(h.id); return s.updatedAt === 0 && s.quotas.length === 0 && s.accounts.length === 0; });
+    if (coldHostsOf().length > 0) {
       coldRetryTimer = setTimeout(() => {
         coldRetryTimer = null;
-        if (cancelled) return;
-        if (isWindowEffectivelyHidden()) return;
-        if (getMultiHostQuotasSnapshot(effectiveHosts).aggregated.bars.length === 0) {
-          void fetchMultiHostQuotas(effectiveHosts);
-        }
+        if (cancelled || isWindowEffectivelyHidden()) return;
+        const stillCold = coldHostsOf();
+        if (stillCold.length > 0) void fetchMultiHostQuotas(stillCold);
       }, COLD_QUOTA_RETRY_DELAY_MS);
     }
 

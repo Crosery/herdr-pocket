@@ -1,7 +1,44 @@
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ArrowLeft, ArrowRight, Check, CheckCircle2, Compass, Laptop, Smartphone, X } from "lucide-react";
 import { PocketButton } from "./PocketUI";
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function isElementVisiblyFocusable(el: HTMLElement): boolean {
+  const r = el.getBoundingClientRect();
+  if (r.width < 2 || r.height < 2) return false;
+  const style = window.getComputedStyle(el);
+  if (style.display === "none" || style.visibility === "hidden" || style.pointerEvents === "none") return false;
+  return !el.hasAttribute("disabled") && el.getAttribute("aria-disabled") !== "true";
+}
+
+function collectAllowedTourFocusables(cardEl: HTMLElement | null, view: ResolvedStepView): HTMLElement[] {
+  const out: HTMLElement[] = [];
+  const seen = new Set<HTMLElement>();
+  const addNode = (node: HTMLElement) => {
+    if (seen.has(node) || !isElementVisiblyFocusable(node)) return;
+    seen.add(node);
+    out.push(node);
+  };
+  const addSubtree = (root: HTMLElement | null) => {
+    if (!root) return;
+    if (root.matches(FOCUSABLE_SELECTOR)) addNode(root);
+    for (const child of root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)) {
+      addNode(child);
+    }
+  };
+  addSubtree(cardEl);
+  const primaryTarget = queryVisibleTarget(view.selectors);
+  addSubtree(primaryTarget);
+  if (view.unionSelectors) {
+    for (const sel of view.unionSelectors) {
+      addSubtree(queryVisibleTarget([sel]));
+    }
+  }
+  return out;
+}
 
 interface TargetRect {
   left: number;
@@ -169,8 +206,25 @@ export function TutorialCoach({
   const [pulseCount, setPulseCount] = useState(0);
   const [rect, setRect] = useState<TargetRect | null>(null);
   const [cardSize, setCardSize] = useState<{ w: number; h: number }>({ w: 356, h: 256 });
+  const layerRef = useRef<HTMLDivElement | null>(null);
   const cardRef = useRef<HTMLDivElement | null>(null);
   const lastScrolledTargetRef = useRef<HTMLElement | null>(null);
+
+  // Radix modal dialogs (e.g. SettingsFrame / AddDeviceModal) stamp `aria-hidden="true"` on
+  // body siblings while open. Keep the top-most interactive tour layer accessible to assistive
+  // tech and keyboard navigation while guiding users inside an open dialog.
+  useEffect(() => {
+    const layer = layerRef.current;
+    if (!layer || typeof MutationObserver === "undefined") return;
+    const clearHidden = () => {
+      if (layer.getAttribute("aria-hidden") === "true") layer.removeAttribute("aria-hidden");
+      if (layer.hasAttribute("inert")) layer.removeAttribute("inert");
+    };
+    clearHidden();
+    const mo = new MutationObserver(clearHidden);
+    mo.observe(layer, { attributes: true, attributeFilter: ["aria-hidden", "inert"] });
+    return () => mo.disconnect();
+  }, []);
   // Measure active target bounding box, scroll instantly into view once per target, and observe target resizes.
   const measureActiveTarget = useCallback(() => {
     const el = queryVisibleTarget(currentView.selectors);
@@ -214,10 +268,10 @@ export function TutorialCoach({
         rawBottom = Math.max(rawBottom, ur.bottom);
       }
     }
-    const left = Math.max(2, Math.round(rawLeft - pad));
-    const top = Math.max(2, Math.round(rawTop - pad));
-    const right = Math.min(vw - 2, Math.round(rawRight + pad));
-    const bottom = Math.min(vh - 2, Math.round(rawBottom + pad));
+    const left = Math.max(2, Math.floor(rawLeft - pad));
+    const top = Math.max(2, Math.floor(rawTop - pad));
+    const right = Math.min(vw - 2, Math.ceil(rawRight + pad));
+    const bottom = Math.min(vh - 2, Math.ceil(rawBottom + pad));
     const next: TargetRect = {
       left,
       top,
@@ -282,6 +336,43 @@ export function TutorialCoach({
     return () => ro.disconnect();
   }, [currentView.id]);
 
+  // Keep keyboard focus strictly contained within the active tour card and its unique
+  // highlighted target so `Tab` never penetrates behind the 4-panel scrim into covered controls.
+  useEffect(() => {
+    const cardEl = cardRef.current;
+    if (!cardEl || typeof document === "undefined") return;
+    const targetEl = queryVisibleTarget(currentView.selectors);
+    const active = document.activeElement as HTMLElement | null;
+    const insideAllowed =
+      Boolean(active && cardEl.contains(active)) ||
+      Boolean(active && targetEl && targetEl.contains(active));
+    if (!insideAllowed) {
+      cardEl.focus({ preventScroll: true });
+    }
+  }, [currentView.id, currentView.selectors]);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Tab") return;
+      const allowed = collectAllowedTourFocusables(cardRef.current, currentView);
+      if (allowed.length === 0) {
+        e.preventDefault();
+        return;
+      }
+      const active = document.activeElement as HTMLElement | null;
+      const idx = active ? allowed.indexOf(active) : -1;
+      e.preventDefault();
+      if (idx < 0) {
+        (e.shiftKey ? allowed[allowed.length - 1] : allowed[0])?.focus();
+        return;
+      }
+      const nextIdx = e.shiftKey ? (idx - 1 + allowed.length) % allowed.length : (idx + 1) % allowed.length;
+      allowed[nextIdx]?.focus();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [currentView]);
+
   const cardPos = computeCardPlacement(rect, cardSize.w || 356, cardSize.h || 256, mobileLayout);
   const StepIcon = currentView.icon;
   const isLastStep = clampedStep >= totalSteps - 1;
@@ -292,6 +383,7 @@ export function TutorialCoach({
 
   const content = (
     <div
+      ref={layerRef}
       className={`tour-layer${exiting ? " is-exiting" : ""}`}
       data-tour-ui="true"
       role="region"
@@ -349,6 +441,7 @@ export function TutorialCoach({
         role="dialog"
         aria-modal="false"
         aria-label={currentView.title}
+        tabIndex={-1}
         style={{ left: cardPos.left, top: cardPos.top, width: cardPos.width, maxHeight: "calc(100dvh - 24px)", overflowY: "auto" }}
       >
         <div className="tour-card-top">

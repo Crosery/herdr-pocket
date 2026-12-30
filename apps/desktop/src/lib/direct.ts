@@ -42,7 +42,7 @@ import {
 import {
   canPortalUseWebRtc, canStreamUseDirectTransport, classifyDirectRouteKind, evaluateWebRtcHairpinEscalation,
   extractSelectedCandidatePair, isValidWebRtcGetFileTransfer, resolveBurstProbePingTimeoutMs,
-  summarizeDirectOpenErrorPayload, waitDcBufferedBelow,
+  summarizeDirectOpenErrorPayload, tryOpenFileDataChannel, waitDcBufferedBelow, watchPeerConnectionClosed,
   type DirectStreamPolicyInput, type PortalWebRtcPolicyInput,
 } from "./directRouting";
 import {
@@ -2223,10 +2223,9 @@ export class DirectLink {
     }
     if (
       plain.byteLength >= 4 &&
-      plain[0] === 0x50 &&
-      plain[1] === 0x4b &&
-      plain[2] === 0x46 &&
-      plain[3] === 0x31
+      ((plain[0] === 0x50 && plain[1] === 0x4b && plain[2] === 0x46 && plain[3] === 0x31) ||
+        isPortalVideoPacket(plain) ||
+        isPortalBatchPacket(plain))
     ) {
       if (this.decodeAndEmitBinaryFrame(plain, this.linkKind)) return;
     }
@@ -2748,44 +2747,38 @@ export class DirectLink {
     onProgress?: (pct: number) => void,
     opts?: { signal?: AbortSignal; openTimeoutMs?: number; idleTimeoutMs?: number; drainStallMs?: number },
   ): Promise<boolean> {
-    if (this.transportKind !== "webrtc" || !this.pc || !this.open || this.isDegradedForFileTransfer() || opts?.signal?.aborted) {
-      return false;
-    }
-    const openTimeoutMs = opts?.openTimeoutMs ?? PUT_OPEN_TIMEOUT_MS;
-    const idleTimeoutMs = opts?.idleTimeoutMs ?? PUT_IDLE_TIMEOUT_MS;
-    const dc = this.pc.createDataChannel(WEBRTC_PUT_CHANNEL, { ordered: true });
-    dc.binaryType = "arraybuffer";
+    if (this.transportKind !== "webrtc" || !this.open || this.isDegradedForFileTransfer() || opts?.signal?.aborted) return false;
+    const dc = tryOpenFileDataChannel(this.pc, WEBRTC_PUT_CHANNEL);
+    if (!dc || !this.pc) return false;
+    const openTimeoutMs = opts?.openTimeoutMs ?? PUT_OPEN_TIMEOUT_MS, idleTimeoutMs = opts?.idleTimeoutMs ?? PUT_IDLE_TIMEOUT_MS;
+    const pc = this.pc;
     this.activeFileTransfers += 1;
 
     return await new Promise<boolean>((resolve) => {
-      let settled = false;
-      let initSent = false;
-      let uploadStarted = false;
+      let settled = false, initSent = false, uploadStarted = false;
       let stallTimer: ReturnType<typeof setTimeout> | null = null;
-      const bumpTimer = (ms: number) => {
-        if (stallTimer) clearTimeout(stallTimer);
-        stallTimer = setTimeout(() => finish(false), ms);
-      };
+      let unwatchPc: (() => void) | null = null;
+      const bumpTimer = (ms: number) => { if (stallTimer) clearTimeout(stallTimer); stallTimer = setTimeout(() => finish(false), ms); };
       const onAbort = () => finish(false);
       const finish = (ok: boolean) => {
         if (settled) return;
         settled = true;
         this.activeFileTransfers = Math.max(0, this.activeFileTransfers - 1);
         if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+        unwatchPc?.(); unwatchPc = null;
         opts?.signal?.removeEventListener("abort", onAbort);
         dc.onopen = dc.onmessage = dc.onclose = dc.onerror = null;
         try { dc.close(); } catch { /* ignore */ }
         resolve(ok);
       };
+      unwatchPc = watchPeerConnectionClosed(pc, () => finish(false));
+      if (settled) return;
       opts?.signal?.addEventListener("abort", onAbort, { once: true });
       bumpTimer(openTimeoutMs);
 
-      const waitDrain = (threshold: number) =>
-        waitDcBufferedBelow(dc, threshold, {
-          signal: opts?.signal,
-          ...(opts?.drainStallMs ? { progressStallMs: opts.drainStallMs } : {}),
-          onDrainProgress: () => bumpTimer(idleTimeoutMs),
-        });
+      const waitDrain = (threshold: number) => waitDcBufferedBelow(dc, threshold, {
+        signal: opts?.signal, ...(opts?.drainStallMs ? { progressStallMs: opts.drainStallMs } : {}), onDrainProgress: () => bumpTimer(idleTimeoutMs),
+      });
 
       const startUpload = async () => {
         if (uploadStarted || settled) return;
@@ -2800,11 +2793,8 @@ export class DirectLink {
               if (!(await waitDrain(DC_LOW_WATER))) { finish(false); return; }
             }
             if (settled || dc.readyState !== "open" || opts?.signal?.aborted) return;
-            dc.send(buf);
-            transportTraffic.add(this.linkKind, "tx", buf);
-            bumpTimer(idleTimeoutMs);
-            sent += buf.byteLength;
-            onProgress?.(Math.min(99, Math.round((sent / total) * 100)));
+            dc.send(buf); transportTraffic.add(this.linkKind, "tx", buf); bumpTimer(idleTimeoutMs);
+            sent += buf.byteLength; onProgress?.(Math.min(99, Math.round((sent / total) * 100)));
           }
           // Drain queued SCTP chunks before sending `eof` so large WAN uploads never time out waiting for `done`.
           while (!settled && dc.readyState === "open" && dc.bufferedAmount > DC_LOW_WATER) {
@@ -2812,37 +2802,28 @@ export class DirectLink {
           }
           if (settled || dc.readyState !== "open" || opts?.signal?.aborted) return;
           const command = JSON.stringify({ type: "eof" });
-          dc.send(command);
-          transportTraffic.add(this.linkKind, "tx", command);
-          bumpTimer(idleTimeoutMs);
-        } catch {
-          finish(false);
-        }
+          dc.send(command); transportTraffic.add(this.linkKind, "tx", command); bumpTimer(idleTimeoutMs);
+        } catch { finish(false); }
       };
 
       const sendPutInit = () => {
         if (initSent || settled || dc.readyState !== "open") return;
-        initSent = true;
-        bumpTimer(openTimeoutMs);
+        initSent = true; bumpTimer(openTimeoutMs);
         try {
           const command = JSON.stringify({ type: "put", token });
-          dc.send(command);
-          transportTraffic.add(this.linkKind, "tx", command);
-        } catch {
-          finish(false);
-        }
+          dc.send(command); transportTraffic.add(this.linkKind, "tx", command);
+        } catch { finish(false); }
       };
 
       dc.onopen = sendPutInit;
       dc.onmessage = (ev) => {
-        this.lastRxAt = Date.now();
-        transportTraffic.add(this.linkKind, "rx", ev.data);
+        this.lastRxAt = Date.now(); transportTraffic.add(this.linkKind, "rx", ev.data);
         if (typeof ev.data !== "string") return;
         bumpTimer(idleTimeoutMs);
         try {
           const msg = JSON.parse(ev.data) as { type?: string; receivedBytes?: number };
           if (msg.type === "ready") void startUpload();
-          else if (msg.type === "done") { onProgress?.(99); finish((msg.receivedBytes ?? 0) === file.size); }
+          else if (msg.type === "done") { onProgress?.(99); finish(typeof msg.receivedBytes === "number" && msg.receivedBytes === file.size); }
           else if (msg.type === "error") finish(false);
         } catch { finish(false); }
       };
@@ -2858,36 +2839,26 @@ export class DirectLink {
     onProgress?: (loaded: number, total: number) => void,
     opts?: { signal?: AbortSignal; openTimeoutMs?: number; idleTimeoutMs?: number; onFirstByte?: () => void },
   ): Promise<{ blob: Blob; mime: string; size: number } | null> {
-    if (this.transportKind !== "webrtc" || !this.pc || !this.open || this.isDegradedForFileTransfer() || opts?.signal?.aborted) {
-      return null;
-    }
-    const openTimeoutMs = opts?.openTimeoutMs ?? WEBRTC_GET_FILE_OPEN_TIMEOUT_MS;
-    const idleTimeoutMs = opts?.idleTimeoutMs ?? WEBRTC_GET_FILE_IDLE_TIMEOUT_MS;
-    const dc = this.pc.createDataChannel(WEBRTC_GET_CHANNEL, { ordered: true });
-    dc.binaryType = "arraybuffer";
+    if (this.transportKind !== "webrtc" || !this.open || this.isDegradedForFileTransfer() || opts?.signal?.aborted) return null;
+    const dc = tryOpenFileDataChannel(this.pc, WEBRTC_GET_CHANNEL);
+    if (!dc || !this.pc) return null;
+    const openTimeoutMs = opts?.openTimeoutMs ?? WEBRTC_GET_FILE_OPEN_TIMEOUT_MS, idleTimeoutMs = opts?.idleTimeoutMs ?? WEBRTC_GET_FILE_IDLE_TIMEOUT_MS;
+    const pc = this.pc;
     this.activeFileTransfers += 1;
 
     return await new Promise<{ blob: Blob; mime: string; size: number } | null>((resolve) => {
-      let settled = false;
-      let cmdSent = false;
-      let firstByteNotified = false;
-      let mime = "application/octet-stream";
-      let totalSize = 0;
-      let metaStart: number | null = null;
-      let metaEnd: number | null = null;
-      let loaded = 0;
-      let rxInFlight = 0;
+      let settled = false, cmdSent = false, gotMeta = false, firstByteNotified = false;
+      let mime = "application/octet-stream", totalSize = 0, loaded = 0, rxInFlight = 0;
+      let metaStart: number | null = null, metaEnd: number | null = null;
       let rxChain: Promise<void> = Promise.resolve();
       const parts: BlobPart[] = [];
       let stallTimer: ReturnType<typeof setTimeout> | null = null;
+      let unwatchPc: (() => void) | null = null;
 
       const notifyFirstByte = () => { if (!firstByteNotified) { firstByteNotified = true; opts?.onFirstByte?.(); } };
       const bumpTimer = (ms: number) => {
         if (stallTimer) clearTimeout(stallTimer);
-        stallTimer = setTimeout(() => {
-          logger.warn("link.direct", `webrtc hp-get timed out after ${ms}ms on ${this.displayAddr}`);
-          finish(null);
-        }, ms);
+        stallTimer = setTimeout(() => { logger.warn("link.direct", `webrtc hp-get timed out after ${ms}ms on ${this.displayAddr}`); finish(null); }, ms);
       };
       const onAbort = () => finish(null);
       const finish = (out: { blob: Blob; mime: string; size: number } | null) => {
@@ -2895,11 +2866,14 @@ export class DirectLink {
         settled = true;
         this.activeFileTransfers = Math.max(0, this.activeFileTransfers - 1);
         if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+        unwatchPc?.(); unwatchPc = null;
         opts?.signal?.removeEventListener("abort", onAbort);
         dc.onopen = dc.onmessage = dc.onclose = dc.onerror = null;
         try { dc.close(); } catch { /* ignore */ }
         resolve(out);
       };
+      unwatchPc = watchPeerConnectionClosed(pc, () => finish(null));
+      if (settled) return;
       opts?.signal?.addEventListener("abort", onAbort, { once: true });
       bumpTimer(openTimeoutMs);
 
@@ -2908,44 +2882,34 @@ export class DirectLink {
         try {
           const msg = JSON.parse(raw) as { type?: string; mime?: string; size?: number; start?: number; end?: number; bytes?: number };
           if (msg.type === "meta") {
-            mime = msg.mime || mime;
-            totalSize = Number(msg.size ?? 0);
+            gotMeta = true; mime = msg.mime || mime; totalSize = Number(msg.size ?? 0);
             metaStart = typeof msg.start === "number" && Number.isFinite(msg.start) ? msg.start : null;
             metaEnd = typeof msg.end === "number" && Number.isFinite(msg.end) ? msg.end : null;
-            notifyFirstByte();
-            bumpTimer(idleTimeoutMs);
+            notifyFirstByte(); bumpTimer(idleTimeoutMs);
           } else if (msg.type === "eof") {
-            if (!isValidWebRtcGetFileTransfer({ loadedBytes: loaded, eofDeclaredBytes: msg.bytes, metaTotalSize: totalSize, metaStart, metaEnd, reqStart: req.start, reqEnd: req.end })) {
-              logger.warn("link.direct", `webrtc hp-get integrity mismatch on ${this.displayAddr} (loaded=${loaded}, eof=${msg.bytes ?? "n/a"}, total=${totalSize})`);
-              finish(null);
-              return;
+            if (!gotMeta || !isValidWebRtcGetFileTransfer({ loadedBytes: loaded, eofDeclaredBytes: msg.bytes, metaTotalSize: totalSize, metaStart, metaEnd, reqStart: req.start, reqEnd: req.end })) {
+              logger.warn("link.direct", `webrtc hp-get integrity mismatch on ${this.displayAddr} (gotMeta=${gotMeta}, loaded=${loaded}, eof=${msg.bytes ?? "n/a"}, total=${totalSize})`);
+              finish(null); return;
             }
             finish({ blob: new Blob(parts, { type: mime }), mime, size: totalSize || loaded });
-          } else if (msg.type === "error") {
-            finish(null);
-          }
+          } else if (msg.type === "error") finish(null);
         } catch { finish(null); }
       };
 
       const appendBytes = (bytes: Uint8Array) => {
         if (settled) return;
-        notifyFirstByte();
-        bumpTimer(idleTimeoutMs);
-        const copy = new Uint8Array(bytes.byteLength);
-        copy.set(bytes);
-        parts.push(copy.buffer);
-        loaded += copy.byteLength;
-        onProgress?.(loaded, totalSize);
+        if (!gotMeta) { finish(null); return; }
+        notifyFirstByte(); bumpTimer(idleTimeoutMs);
+        const copy = new Uint8Array(bytes.byteLength); copy.set(bytes);
+        parts.push(copy.buffer); loaded += copy.byteLength; onProgress?.(loaded, totalSize);
       };
 
       const sendGetCmd = () => {
         if (cmdSent || settled || dc.readyState !== "open") return;
-        cmdSent = true;
-        bumpTimer(openTimeoutMs);
+        cmdSent = true; bumpTimer(openTimeoutMs);
         try {
           const command = JSON.stringify({ type: "get", ...req });
-          dc.send(command);
-          transportTraffic.add(this.linkKind, "tx", command);
+          dc.send(command); transportTraffic.add(this.linkKind, "tx", command);
         } catch { finish(null); }
       };
 
@@ -2967,8 +2931,7 @@ export class DirectLink {
           .then(async () => {
             if (settled) return;
             const bytes = syncBytes ?? (await rawToBytes(ev.data));
-            if (bytes) appendBytes(bytes);
-            else finish(null);
+            if (bytes) appendBytes(bytes); else finish(null);
           })
           .catch(() => finish(null))
           .finally(() => { rxInFlight = Math.max(0, rxInFlight - 1); });

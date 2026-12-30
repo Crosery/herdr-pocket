@@ -313,11 +313,10 @@ describe("Phone Skin Gallery v2 — Pure-data customization & scoped try-on tran
 });
 
 describe("Phone Skin Gallery v2 — Real SSR render, privacy, zero-native-control, and asset guardrails", () => {
-  test("PhoneSkinScene, PhoneDressUpStudio (compact & modal), and PhoneSkinGallery render cleanly with zero native controls or emoji and valid local artwork", async () => {
-    const [{ PhoneSkinScene }, { PhoneDressUpStudio }, { PhoneSkinGallery }, { ToastProvider }] = await Promise.all([
+  test("PhoneSkinScene and PhoneDressUpStudio render all skins in both themes with zero native controls or emoji and valid local artwork", async () => {
+    const [{ PhoneSkinScene }, { PhoneDressUpStudio }, { ToastProvider }] = await Promise.all([
       import("../src/components/PhoneSkinScene"),
       import("../src/components/PhoneDressUpStudio"),
-      import("../src/components/PhoneSkinGallery"),
       import("../src/components/PocketUI"),
     ]);
 
@@ -342,16 +341,24 @@ describe("Phone Skin Gallery v2 — Real SSR render, privacy, zero-native-contro
         createElement(PhoneDressUpStudio, { assistantId: "main", assistantName: "小羊", isDark: false, compact: false }),
       ),
     );
-    const galleryHtml = renderToStaticMarkup(
-      createElement(ToastProvider, null, createElement(PhoneSkinGallery, {})),
-    );
+    const previews = BUILTIN_PHONE_SKINS.flatMap(skin => [false, true].map(isDark => {
+      startPhoneSkinTryOn("main", skin.id);
+      try {
+        const html = renderToStaticMarkup(createElement(ToastProvider, null, createElement(PhoneDressUpStudio, {
+          assistantId: "main", assistantName: "小羊", isDark, compact: true,
+        })));
+        assert.ok(html.includes(`data-skin="${skin.id}"`), "The in-phone preview must reflect the selected skin");
+        assert.ok(html.includes(`当前选中：${skin.name}（${skin.code}）`), "The active specimen must match that preview");
+        return [skin.id + (isDark ? "-dark" : "-light"), html] as const;
+      } finally { cancelPhoneSkinTryOn(); }
+    }));
 
     for (const [label, html] of [
       ["PhoneSkinScene(light)", sceneLightHtml],
       ["PhoneSkinScene(dark)", sceneDarkHtml],
       ["PhoneDressUpStudio(compact)", studioCompactHtml],
       ["PhoneDressUpStudio(modal)", studioModalHtml],
-      ["PhoneSkinGallery", galleryHtml],
+      ...previews,
     ] as const) {
       assert.doesNotMatch(html, /<(?:select|option)\b/i, `${label} must not render native <select>/<option>`);
       assert.doesNotMatch(html, /<input\b[^>]*\btype\s*=\s*["'](?:checkbox|radio|range|color|date)["']/i, `${label} must not render raw native inputs`);
@@ -369,9 +376,8 @@ describe("Phone Skin Gallery v2 — Real SSR render, privacy, zero-native-contro
     }
     assert.ok(existsSync(resolve(DESKTOP_ROOT, "public/assets/companions/color-xiaoyang/yay.webp")));
 
-    // Verify gallery renders all 5 skins and compact studio exposes all core controls.
+    // All skins are selectable directly in the phone, without a second studio.
     for (const s of BUILTIN_PHONE_SKINS) {
-      assert.ok(galleryHtml.includes(`data-testid="phone-skin-card-${s.id}"`), `Missing card for ${s.id}`);
       assert.ok(studioCompactHtml.includes(`data-testid="dressup-skin-${s.id}"`), `Compact studio missing direct skin chip for ${s.id}`);
     }
     for (const token of ["按住看原样", "模拟来信", "仅此助理", "设为默认"]) {
@@ -386,6 +392,16 @@ describe("Phone Skin Gallery v2 — Real SSR render, privacy, zero-native-contro
     assert.ok(studioCompactHtml.includes('data-testid="dressup-specimen-next"'), "Compact studio must render next shoulder slice");
     assert.equal(studioCompactHtml.includes("psg-compact-mini-wrap"), false, "Compact studio must not embed shrunken mini-phone");
     assert.equal(studioCompactHtml.includes("psg-phone is-card"), false, "Compact studio must not double-bezel nested phone chassis");
+  });
+
+  test("the marketplace retains desktop themes and never mounts a second phone skin surface", async () => {
+    const { PluginsPane } = await import("../src/views/settings/PluginsPane");
+    const { ToastProvider } = await import("../src/components/PocketUI");
+    for (const initialTab of ["all", "themes", "installed"] as const) {
+      const html = renderToStaticMarkup(createElement(ToastProvider, null, createElement(PluginsPane, { initialTab })));
+      assert.ok(html.includes('data-testid="mkt-section-themes"'), initialTab + " must retain desktop themes");
+      assert.doesNotMatch(html, /mkt-section-phone-skins|phone-skin-gallery|phone-skin-card-|phone-dressup-studio|dressup-apply-|手机皮肤|手机装扮/);
+    }
   });
 
   test("Dynamic Material Stage and Specimen Deck render all 4 framing modes and all swatch sets cleanly with high-contrast flagship AT-01 palette", async () => {

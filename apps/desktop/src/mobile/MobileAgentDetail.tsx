@@ -1,3 +1,4 @@
+import { promptStatus } from "../lib/agentPromptEvidence";
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import { Activity, AlertTriangle, Bot, CheckCircle2, ChevronLeft, ChevronRight, Circle, Copy, FolderOpen, Gauge, Keyboard, Laptop, ListChecks, Loader2, Power, Radio, ScreenShare, Search, Square, XCircle } from "lucide-react";
 import {
@@ -86,6 +87,7 @@ export function MobileAgentDetail({
   const device = liveStore.use((s) => s.devices[agent.deviceId]);
   const dark = settingsStore.use((s) => s.theme) === "dark";
   const online = device?.online ?? false;
+  const status = promptStatus(agent);
 
   const chatAllowed = canUseChatUi(agent);
   const syncedMode = syncedUiStateStore.use((s) =>
@@ -316,8 +318,8 @@ export function MobileAgentDetail({
               <Keyboard size={16} />
             </PocketIconButton>
           ) : null}
-          <PocketBadge tone={online ? statusTone(agent.status) : "neutral"} pulse={online && (agent.status === "working" || agent.status === "blocked")}>
-            {online ? STATUS_LABEL[agent.status] : "离线"}
+          <PocketBadge tone={online ? statusTone(status) : "neutral"} pulse={online && !agent.errored && (status === "working" || status === "blocked")}>
+            {!online ? "离线" : agent.errored ? "出错了" : STATUS_LABEL[status]}
           </PocketBadge>
         </div>
 

@@ -5,7 +5,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ScrollView, View } from "react-native";
 import { Text } from "react-native-paper";
-import { router } from "expo-router";
+import { mobileRouter as router } from "../lib/routerReadiness";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useQueries, useQuery } from "@tanstack/react-query";
 import type { Device } from "@herdr-pocket/protocol";

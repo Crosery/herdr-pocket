@@ -5,7 +5,7 @@
 import { useEffect } from "react";
 import { AppState } from "react-native";
 import { Text } from "react-native-paper";
-import { router } from "expo-router";
+import { mobileRouter as router } from "../lib/routerReadiness";
 import { isPrereleaseVersion } from "@herdr-pocket/protocol";
 import { checkForUpdate, currentVersion, downloadUpdate, useNewRelease, useUpdate } from "../lib/update";
 import { activeMobileUpdateChannel, shouldShowMobileAutoPrompt } from "../lib/updateChannel";

@@ -26,6 +26,21 @@ export function samePeer(a: PeerAgentRef, b: PeerAgentRef): boolean {
     a?.sessionClearedAt === b?.sessionClearedAt
   );
 }
+/**
+ * Monotonic peer-instance check: matches the exact same live agent & process (`agent`, `programPid`,
+ * `sessionClearedAt`) while permitting a one-way initial bind (`expected.sessionKey === undefined ->
+ * actual.sessionKey` non-empty) when a fresh window received a `peer_message` before its first turn
+ * created a session key. Any `/clear` (`sessionClearedAt`), PID change, or switch between two bound
+ * session keys is strictly rejected.
+ */
+export function matchesPeerInstance(expected: PeerAgentRef, actual: PeerAgentRef): boolean {
+  if (!expected || !actual) return false;
+  if (expected.agent !== actual.agent) return false;
+  if (expected.programPid !== actual.programPid) return false;
+  if (expected.sessionClearedAt !== actual.sessionClearedAt) return false;
+  if (expected.sessionKey === actual.sessionKey) return true;
+  return expected.sessionKey === undefined && typeof actual.sessionKey === "string" && actual.sessionKey.length > 0;
+}
 export interface ParsedHcPeerEnvelope {
   from: string;
   text: string;

@@ -221,6 +221,32 @@ interface ExtractedActionStep {
   labelArgs: Record<string, unknown>;
 }
 
+function finiteCoord(v: unknown): number | undefined {
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (typeof v === "string" && /^-?\d+(?:\.\d+)?$/.test(v.trim())) {
+    const n = Number(v.trim());
+    return Number.isFinite(n) ? n : undefined;
+  }
+  return undefined;
+}
+
+function parsePointLike(raw: unknown): { x: number; y: number } | undefined {
+  if (!raw) return undefined;
+  if (Array.isArray(raw) && raw.length >= 2) {
+    const x = finiteCoord(raw[0]);
+    const y = finiteCoord(raw[1]);
+    if (x !== undefined && y !== undefined) return { x, y };
+    return undefined;
+  }
+  if (typeof raw === "object") {
+    const o = raw as Record<string, unknown>;
+    const x = finiteCoord(o.x ?? o.left);
+    const y = finiteCoord(o.y ?? o.top);
+    if (x !== undefined && y !== undefined) return { x, y };
+  }
+  return undefined;
+}
+
 function extractStepCoords(
   tool: string,
   args: Record<string, unknown>,
@@ -259,13 +285,23 @@ function extractStepCoords(
   }
 
   const op = resolveOpenCuCursorOp(tool, args);
-  if (typeof args.to_x === "number" && typeof args.to_y === "number") {
-    const startX = typeof args.from_x === "number" ? args.from_x : typeof args.x === "number" ? args.x : undefined;
-    const startY = typeof args.from_y === "number" ? args.from_y : typeof args.y === "number" ? args.y : undefined;
-    return { op, x: args.to_x, y: args.to_y, fromX: startX, fromY: startY, labelTool: tool, labelArgs: args };
+  const toX = finiteCoord(args.to_x ?? args.end_x ?? args.endX);
+  const toY = finiteCoord(args.to_y ?? args.end_y ?? args.endY);
+  const endPt = toX !== undefined && toY !== undefined ? { x: toX, y: toY } : parsePointLike(args.to ?? args.end);
+  if (endPt) {
+    const fx = finiteCoord(args.from_x ?? args.start_x ?? args.startX ?? args.x);
+    const fy = finiteCoord(args.from_y ?? args.start_y ?? args.startY ?? args.y);
+    const startPt = fx !== undefined && fy !== undefined ? { x: fx, y: fy } : parsePointLike(args.from ?? args.start ?? args.point);
+    return { op, x: endPt.x, y: endPt.y, ...(startPt ? { fromX: startPt.x, fromY: startPt.y } : {}), labelTool: tool, labelArgs: args };
   }
-  if (typeof args.x === "number" && typeof args.y === "number") {
-    return { op, x: args.x, y: args.y, labelTool: tool, labelArgs: args };
+  const directX = finiteCoord(args.x);
+  const directY = finiteCoord(args.y);
+  const pt =
+    directX !== undefined && directY !== undefined
+      ? { x: directX, y: directY }
+      : parsePointLike(args.point ?? args.position ?? args.coordinate ?? args.coordinates ?? args.target);
+  if (pt) {
+    return { op, x: pt.x, y: pt.y, labelTool: tool, labelArgs: args };
   }
   const elemIdx = Number(args.element_index ?? args.index);
   if (Number.isInteger(elemIdx)) {

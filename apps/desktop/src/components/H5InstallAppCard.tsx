@@ -1,54 +1,25 @@
 import { useMemo, useState } from "react";
-import { Download, Share, Smartphone } from "lucide-react";
+import { Download, Monitor, Share, Smartphone } from "lucide-react";
 import { isH5Web } from "../lib/bridge";
+import { resolveH5InstallCopy } from "../lib/entryScreenMeta";
 import { recognizeWebDevice } from "../lib/h5Identity";
 import { promptNativePwaInstall, pwaStore } from "../lib/pwa";
 import { PocketBadge, PocketButton, PocketModal, useToast } from "./PocketUI";
 import { SetRow } from "../views/settings/rows";
+import "../styles/entry-polish.css";
 
-function useInstallSteps() {
-  return useMemo(() => {
-    const dev = recognizeWebDevice();
-    const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
-    const inAppBrowser = /micromessenger|lark|feishu|dingtalk/i.test(ua);
-    const isIosLike = dev.platform === "h5-ios" || dev.platform === "h5-ipados";
-    if (inAppBrowser) {
-      return {
-        label: "先在系统浏览器中打开再安装",
-        steps: [
-          "点右上角菜单，选择「在默认浏览器中打开」（iPhone/iPad 请选 Safari）。",
-          "打开系统浏览器页面后，点击底部的「添加到主屏幕」或浏览器菜单里的「安装应用」。",
-          "以后直接从手机桌面图标全屏启动，点「通行密钥登录」即可无缝回到当前身份。",
-        ],
-      };
-    }
-    if (isIosLike) {
-      return {
-        label: "iPhone / iPad 添加到主屏幕",
-        steps: [
-          "点击 Safari 底部（或顶部）的「分享」图标（方框加向上箭头）。",
-          "在弹出菜单中向下滑动，点击「添加到主屏幕」，再点右上角「添加」。",
-          "回到手机桌面点击 Atmamis 图标打开，即可无地址栏全屏运行，并通过通行密钥一键恢复原身份。",
-        ],
-      };
-    }
-    return {
-      label: "在手机浏览器里安装为桌面应用",
-      steps: [
-        "点浏览器右上角（或底部）菜单按钮。",
-        "选择「安装应用」「安装 Atmamis」或「添加到主屏幕」。",
-        "添加到手机桌面后即可全屏独立运行，打开后点击「通行密钥登录」即可直连原身份。",
-      ],
-    };
-  }, []);
-}
+const MOBILE_INSTALL_DEFAULT_TITLE = "把 Atmamis 加到手机桌面";
 
-/** Shows a native WebAPK install CTA or Add-to-Home-Screen guide so H5 runs like a standalone phone app. */
+/** Shows a native WebAPK / Desktop PWA install CTA or platform-matched install guide. */
 export function H5InstallAppCard({ compact = false }: { compact?: boolean }) {
   const toast = useToast();
   const { standalone, canPromptInstall } = pwaStore.use((s) => s);
   const [guideOpen, setGuideOpen] = useState(false);
-  const guide = useInstallSteps();
+  const copy = useMemo(() => {
+    const dev = recognizeWebDevice();
+    const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
+    return resolveH5InstallCopy(dev, ua, canPromptInstall);
+  }, [canPromptInstall]);
 
   if (!isH5Web()) return null;
 
@@ -67,7 +38,7 @@ export function H5InstallAppCard({ compact = false }: { compact?: boolean }) {
   if (standalone) {
     if (compact) return null;
     return (
-      <SetRow title="手机桌面应用" about="当前正从主屏幕独立全屏窗口运行 Atmamis">
+      <SetRow title={copy.standaloneTitle} about={copy.standaloneAbout}>
         <PocketBadge tone="mint">独立桌面应用已启用</PocketBadge>
       </SetRow>
     );
@@ -76,21 +47,27 @@ export function H5InstallAppCard({ compact = false }: { compact?: boolean }) {
   return (
     <>
       {compact ? (
-        <div className="h5-install-strip">
+        <div
+          className="h5-install-strip"
+          data-testid="h5-install-strip"
+          data-form-factor={copy.isDesktop ? "desktop" : "mobile"}
+        >
           <div className="grow min-w-0">
-            <div className="h5-install-title">装成手机桌面应用（无地址栏全屏）</div>
-            <div className="faint">添加到主屏幕后像原生 App 一样启动，不占浏览器标签页。</div>
+            <div className="h5-install-title">
+              {copy.compactTitle || (!copy.isDesktop ? MOBILE_INSTALL_DEFAULT_TITLE : "")}
+            </div>
+            <div className="faint">{copy.compactDesc}</div>
           </div>
           <PocketButton size="sm" variant={canPromptInstall ? "primary" : "soft"} onClick={() => void triggerInstall()}>
-            {canPromptInstall ? <Download size={14} /> : <Share size={14} />}
-            <span>{canPromptInstall ? "安装到桌面" : "添加到主屏幕"}</span>
+            {canPromptInstall ? <Download size={14} /> : copy.isDesktop ? <Monitor size={14} /> : <Share size={14} />}
+            <span>{copy.ctaLabel}</span>
           </PocketButton>
         </div>
       ) : (
-        <SetRow title="装成手机桌面应用" about="添加到手机主屏幕后可全屏独立打开，直接通过通行密钥恢复原身份">
+        <SetRow title={copy.rowTitle} about={copy.rowAbout}>
           <PocketButton size="sm" variant={canPromptInstall ? "primary" : "soft"} onClick={() => void triggerInstall()}>
-            <Smartphone size={14} />
-            <span>{canPromptInstall ? "安装到桌面" : "添加到主屏幕"}</span>
+            {copy.isDesktop ? <Monitor size={14} /> : <Smartphone size={14} />}
+            <span>{copy.ctaLabel}</span>
           </PocketButton>
         </SetRow>
       )}
@@ -98,13 +75,13 @@ export function H5InstallAppCard({ compact = false }: { compact?: boolean }) {
       <PocketModal
         open={guideOpen}
         onOpenChange={setGuideOpen}
-        title="把 Atmamis 加到手机桌面"
-        subtitle={guide.label}
+        title={copy.modalTitle}
+        subtitle={copy.guideLabel}
         width={420}
       >
         <div className="stack" style={{ gap: 12 }}>
           <ol className="steps-list h5-install-steps">
-            {guide.steps.map((step, i) => (
+            {copy.steps.map((step, i) => (
               <li key={i}>{step}</li>
             ))}
           </ol>

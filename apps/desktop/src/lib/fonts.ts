@@ -43,10 +43,21 @@ export async function refreshLocalHostIdFast(force = false): Promise<string | nu
   const existing = localHostIdStore.get();
   if (existing && !force) return existing;
   if (!native.available()) return null;
-  const direct = (await native.localHostDeviceId())?.trim() || null;
+  const genHolder = refreshLocalHostIdFast as { _gen?: number };
+  const gen = (genHolder._gen = (genHolder._gen ?? 0) + 1);
+  const direct = (await native.localHostDeviceId().catch(() => null))?.trim() || null;
   if (direct) {
-    if (direct !== existing) localHostIdStore.set(direct);
-    return direct;
+    if (genHolder._gen === gen && direct !== localHostIdStore.get()) localHostIdStore.set(direct);
+    return genHolder._gen === gen ? direct : localHostIdStore.get();
+  }
+  if (force) {
+    const status = await getHostdStatus().catch(() => null);
+    const fallbackId = status?.deviceId?.trim() || null;
+    if (fallbackId && genHolder._gen === gen) {
+      if (fallbackId !== localHostIdStore.get()) localHostIdStore.set(fallbackId);
+      return fallbackId;
+    }
+    return localHostIdStore.get();
   }
   return ensureLocalHostDeviceId();
 }
@@ -57,6 +68,8 @@ export async function ensureLocalHostDeviceId(): Promise<string | null> {
   if (existing) return existing;
   if (!native.available()) return null;
   if (hostIdInflight) return hostIdInflight;
+  const genHolder = refreshLocalHostIdFast as { _gen?: number };
+  const gen = (genHolder._gen = (genHolder._gen ?? 0) + 1);
 
   hostIdInflight = native
     .localHostDeviceId()
@@ -67,8 +80,8 @@ export async function ensureLocalHostDeviceId(): Promise<string | null> {
       return status?.deviceId?.trim() || null;
     })
     .then((id) => {
-      if (id) localHostIdStore.set(id);
-      return id;
+      if (id && genHolder._gen === gen) localHostIdStore.set(id);
+      return genHolder._gen === gen ? id : localHostIdStore.get();
     })
     .catch(() => null)
     .finally(() => {

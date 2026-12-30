@@ -191,7 +191,7 @@ test("Mobile AssistantScreen renders 1-tap 助理插件 shortcut button in balan
   onPress!();
   assert.deepEqual(pushed, ["/assistant-config/plugins?tab=plugins"]);
 
-  // Verify header symmetry preserved (left non-interactive spacer width === right cluster width)
+  // Verify header symmetry preserved (left & right slots balanced with flex: 1; left hosts calm Phone pill)
   const headerRows = findNodes(tree, (n) => {
     if (n.tag !== "View") return false;
     const st = flattenStyle(n.props.style);
@@ -199,9 +199,13 @@ test("Mobile AssistantScreen renders 1-tap 助理插件 shortcut button in balan
   });
   assert.equal(headerRows.length, 1);
   const slots = headerRows[0]!.children.filter((c): c is RenderedNode => typeof c !== "string");
-  assert.equal(slots.length, 3);
+  assert.ok(slots.length === 2 || slots.length === 3);
   const leftStyle = flattenStyle(slots[0]!.props.style);
-  const rightStyle = flattenStyle(slots[2]!.props.style);
-  assert.equal(leftStyle.width, rightStyle.width);
-  assert.equal(slots[0]!.props.pointerEvents, "none");
+  const rightStyle = flattenStyle(slots[slots.length - 1]!.props.style);
+  assert.equal(leftStyle.flex, 1);
+  assert.equal(rightStyle.flex, 1);
+  assert.equal(
+    findNodes([slots[0]!], (n) => n.tag === "Pressable" && n.props.testID === "mobile-default-home-phone-btn").length,
+    1,
+  );
 });

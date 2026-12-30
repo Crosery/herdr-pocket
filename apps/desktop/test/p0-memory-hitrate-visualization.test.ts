@@ -515,7 +515,13 @@ describe("P0 Real Headless Chrome: AssistantMemoryPane Hit-Rate Visualization (F
       cdp = await HeadlessCdpSession.launch(chromeBin);
       await cdp.setViewport(1280, 800);
       await cdp.navigate(`http://127.0.0.1:${port}/__harness__.html`);
-      await cdp.waitUntil("Boolean(document.querySelector('[data-testid=\"memory-hitrate-hero\"]'))", "memory-hitrate-hero");
+      await cdp.waitUntil("Boolean(document.querySelector('[data-testid=\"memory-overview-toggle\"]'))", "memory-overview-toggle");
+      await cdp.eval(`(() => {
+        const d = document.querySelector('[data-testid="memory-overview-disclosure"]');
+        if (d && !d.open) document.querySelector('[data-testid="memory-overview-toggle"]')?.click();
+        return true;
+      })()`);
+      await cdp.waitUntil("Boolean(document.querySelector('[data-testid=\"memory-hitrate-hero\"]')?.getBoundingClientRect()?.height)", "memory-hitrate-hero");
 
       // 1. Audit Light + Dark across Wide (1280x800) & Narrow (720x780) in Full Settings mode
       const matrix: Array<{ theme: "light" | "dark"; width: number; height: number }> = [
@@ -540,9 +546,7 @@ describe("P0 Real Headless Chrome: AssistantMemoryPane Hit-Rate Visualization (F
         }>(`(() => {
           const vw = window.innerWidth, vh = window.innerHeight;
           const ids = [
-            'memory-quick-high-hit',
-            'memory-quick-needs-verification',
-            'memory-quick-never-recalled',
+            'memory-overview-toggle',
             'memory-filter-all',
             'memory-filter-high_hit',
             'memory-filter-needs_verification',
@@ -608,8 +612,12 @@ describe("P0 Real Headless Chrome: AssistantMemoryPane Hit-Rate Visualization (F
         assert.match(audit.hitRateHeroText, /曾被召回 90\.9%（10\/11）/);
         assert.equal(audit.hitRateHeroText.includes("9/12"), false, `${tag} must NEVER mix active numerator with historical-inclusive denominator`);
         assert.match(audit.detailUsageText, /采用 \d+ 次 · 召回 \d+ 次/);
-        assert.match(audit.detailUsageText, /最近采用：/);
-        assert.match(audit.detailUsageText, /最近召回：/);
+        if (cfg.width > 720) {
+          assert.match(audit.detailUsageText, /最近采用：/);
+          assert.match(audit.detailUsageText, /最近召回：/);
+        } else {
+          assert.match(audit.detailUsageText, /命中率 \d+%|尚未召回/);
+        }
         assert.equal(audit.cards.length, 12, `${tag} must render all 12 demo memory cards`);
         assert.ok(audit.overflowX <= 1, `${tag} horizontal overflow detected: ${audit.overflowX}px`);
 
@@ -660,7 +668,8 @@ describe("P0 Real Headless Chrome: AssistantMemoryPane Hit-Rate Visualization (F
       })`);
       assert.deepEqual(neverReadout.ids, ["mem-11"]);
       assert.match(neverReadout.detailText, /采用 0 次 · 召回 0 次/);
-      assert.match(neverReadout.detailText, /尚未召回/);
+      assert.match(neverReadout.detailText, /尚未召回|暂无使用记录/);
+      assert.equal(neverReadout.detailText.includes("0%"), false);
       assert.equal(neverReadout.detailText.includes("NaN"), false);
 
       // Reset to all, then exercise real PocketSelect dropdown sort changes!
@@ -968,11 +977,16 @@ describe("P0 Real Headless Chrome: AssistantMemoryPane Hit-Rate Visualization (F
       })()`);
       await cdp.waitUntil("Boolean(document.querySelector('[data-testid=\"memory-list-item-adv-active-direct\"]'))", "adversarial dataset mounted");
       const advHeroText = await cdp.eval<string>(`document.querySelector('[data-testid="memory-hitrate-hero"]')?.textContent || ''`);
+      const advFilterCounts = await cdp.eval<{ highHit: string; needsVerification: string; neverRecalled: string }>(`({
+        highHit: document.querySelector('[data-testid="memory-filter-high_hit"]')?.textContent || '',
+        needsVerification: document.querySelector('[data-testid="memory-filter-needs_verification"]')?.textContent || '',
+        neverRecalled: document.querySelector('[data-testid="memory-filter-never_recalled"]')?.textContent || '',
+      })`);
       assert.match(advHeroText, /1 \/ 1/, "highHit / activeNodes must be 1 / 1, NEVER 1 / 4");
       assert.match(advHeroText, /实际采用 1\/1 条（100%）/);
-      assert.match(advHeroText, /高命中1/);
-      assert.match(advHeroText, /待验证0/);
-      assert.match(advHeroText, /尚未召回0/, "recall===0 && useful>0 must NOT be counted as 尚未召回 1");
+      assert.match(advFilterCounts.highHit, /高命中1/);
+      assert.match(advFilterCounts.needsVerification, /待验证0/);
+      assert.match(advFilterCounts.neverRecalled, /尚未召回0/, "recall===0 && useful>0 must NOT be counted as 尚未召回 1");
       assert.equal(advHeroText.includes("1/4"), false);
       assert.equal(advHeroText.includes("NaN"), false);
 

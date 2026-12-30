@@ -473,3 +473,79 @@ export function computeWebRtcStallEvictionBackoffMs(input: WebRtcStallEvictionBa
     isZeroLossSampledBurstProbe;
   return shouldCap ? Math.min(rawBackoffMs, DIRECT_STALL_BACKOFF_MAX_MS) : rawBackoffMs;
 }
+
+/**
+ * Watches an `RTCPeerConnection` for `"failed"` / `"closed"` transitions so dynamic file
+ * DataChannels (`hp-get` / `hp-put`) fail fast into HTTP/Relay fallback instead of waiting
+ * 6-20s for a silent channel open/idle timeout when the underlying ICE path drops.
+ */
+export function watchPeerConnectionClosed(
+  pc: Pick<RTCPeerConnection, "connectionState" | "iceConnectionState"> & {
+    addEventListener?: RTCPeerConnection["addEventListener"];
+    removeEventListener?: RTCPeerConnection["removeEventListener"];
+  },
+  onClosed: () => void,
+): () => void {
+  const isDead = () =>
+    pc.connectionState === "closed" ||
+    pc.connectionState === "failed" ||
+    pc.iceConnectionState === "closed" ||
+    pc.iceConnectionState === "failed";
+  if (isDead()) {
+    onClosed();
+    return () => {};
+  }
+  const check = () => {
+    if (isDead()) onClosed();
+  };
+  pc.addEventListener?.("connectionstatechange", check);
+  pc.addEventListener?.("iceconnectionstatechange", check);
+  return () => {
+    pc.removeEventListener?.("connectionstatechange", check);
+    pc.removeEventListener?.("iceconnectionstatechange", check);
+  };
+}
+
+/**
+ * Safely opens an ordered binary DataChannel (`hp-get`/`hp-put`) on an `RTCPeerConnection`,
+ * returning `null` instead of throwing `InvalidStateError` when the peer connection closed
+ * in the race window between `open` check and `createDataChannel`.
+ */
+export function tryOpenFileDataChannel(
+  pc: RTCPeerConnection | null | undefined,
+  label: string,
+): RTCDataChannel | null {
+  if (!pc || pc.connectionState === "closed" || pc.connectionState === "failed") return null;
+  if (pc.iceConnectionState === "closed" || pc.iceConnectionState === "failed") return null;
+  try {
+    const dc = pc.createDataChannel(label, { ordered: true });
+    dc.binaryType = "arraybuffer";
+    return dc;
+  } catch {
+    return null;
+  }
+}
+
+export {
+  DIRECT_SESSION_FAILOVER_COOLDOWN_MS,
+  DIRECT_SESSION_RPC_FAST_TIMEOUT_MS,
+  DIRECT_VS_RELAY_RTT_MIN_FLOOR_MS,
+  DIRECT_VS_RELAY_RTT_MULTIPLIER,
+  DirectRelayPreferenceTracker,
+  FAST_SESSION_BIND_RETRY_DELAYS_MS,
+  MAX_DIRECT_PREFERENCE_ENTRIES,
+  MAX_SESSION_CURSOR_TRACKERS,
+  SESSION_STREAM_CATCHUP_LIMIT,
+  SESSION_STREAM_CATCHUP_WAKE_MIN_GAP_MS,
+  SessionStreamCursorTracker,
+  computeFastSessionBindRetryDelayMs,
+  extractSessionResyncParams,
+  isDirectRttWorseThanRelay,
+  isWanP2pDirectLink,
+  planClientSessionCatchup,
+  resolveSessionControlDirectTimeoutMs,
+  shouldTriggerInstantSessionFailoverOnTimeout,
+  type ClientSessionCatchupPlan,
+  type SessionCatchupPage,
+  type SessionStreamCursor,
+} from "./sessionSyncRouting";

@@ -299,6 +299,21 @@ export class TenantOwnershipStore {
     return Number(res.changes) > 0;
   }
 
+  /** Removes any tenant binding row for a permanently deleted device (prevents ghost bindings). */
+  deleteDeviceBinding(deviceId: string): boolean {
+    if (!DEVICE_ID_RE.test(deviceId)) return false;
+    const res = this.db.prepare("DELETE FROM tenant_device_bindings WHERE device_id = ?").run(deviceId);
+    return Number(res.changes) > 0;
+  }
+
+  /** Returns true if at least one device has been bound to a tenant on this Relay. */
+  hasAnyBinding(): boolean {
+    const row = this.db
+      .prepare("SELECT 1 AS ok FROM tenant_device_bindings LIMIT 1")
+      .get() as { ok: number } | undefined;
+    return Boolean(row?.ok);
+  }
+
   getDeviceTenant(deviceId: string): TenantId | null {
     const row = this.db
       .prepare("SELECT tenant_id FROM tenant_device_bindings WHERE device_id = ?")

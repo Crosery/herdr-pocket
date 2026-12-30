@@ -160,7 +160,7 @@ test("a focused window hides banners, not another space's completion or approval
   assert.deepEqual(h.direct, [{ soundId: sound.done, volume: 0.5 }]);
   assert.equal(h.banners.length, 0);
   h.advance();
-  const ask = { ...b, status: "blocked" as const, interaction: { kind: "permission" as const, source: "terminal" as const } };
+  const ask = { ...b, status: "blocked" as const, interaction: { kind: "permission" as const, source: "terminal" as const, prompt: "Allow command?" } };
   h.publish(done(current), ask);
   await flush();
   assert.deepEqual(h.played, [sound.done, sound.blocked]);
@@ -476,7 +476,7 @@ test("unmeasurable local completion leaves the exact turn open for an authoritat
   assert.equal(await relay(notice(other, { id: "replayed", verdict: "decide" })), false);
 });
 
-test("an idle permission label cannot open a floating peek; a legacy written question is visual only", async t => {
+test("unconfirmed permission labels and legacy written notes cannot open a floating peek until structured prompt evidence arrives", async t => {
   const h = setup(t);
   const idle = agent("review", { harness: "antigravity" });
   h.focus(false);
@@ -488,10 +488,21 @@ test("an idle permission label cannot open a floating peek; a legacy written que
   h.publish(idle);
   h.advance();
   h.publish({ ...blocked, statusNote: "是否应用更改？" });
-  assert.equal(attentionStore.get().peek?.agentKey, idle.key);
+  assert.equal(attentionStore.get().peek, null);
+  assert.equal(attentionStore.get().items.length, 0);
   await flush();
   assert.deepEqual(h.played, []);
   assert.deepEqual(h.banners, []);
+  h.advance();
+  h.publish({
+    ...blocked,
+    statusNote: "是否应用更改？",
+    interaction: { kind: "question" as const, source: "terminal" as const, prompt: "是否应用更改？" },
+  });
+  assert.equal(attentionStore.get().peek?.agentKey, idle.key);
+  await flush();
+  assert.deepEqual(h.played, [sound.blocked]);
+  assert.equal(h.banners.length, 1);
 });
 
 test("completion groups: focus, duration and child policy are invariant under member order and repeats", t => {

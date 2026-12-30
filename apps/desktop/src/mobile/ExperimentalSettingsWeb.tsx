@@ -14,7 +14,7 @@ import { VoiceInputSetup } from "../components/VoiceInput";
 import { assistantConfigStore, assistantStore, loadAssistantSettings, resolveAssistantPlugins, updateAssistantSettings } from "../lib/assistant";
 import { appVersion, isH5Web } from "../lib/bridge";
 import { clientConfigStore, setConfig } from "../lib/config";
-import { computeAssistantPrimaryModelSignature, findPendingPluginRepairCta, type AssistantPluginConfigWithReuse } from "../lib/pluginZeroBurdenHelper";
+import { computeAssistantPrimaryModelSignature, findPendingPluginRepairCta, summarizeExperimentalPluginsReadiness, type AssistantPluginConfigWithReuse } from "../lib/pluginZeroBurdenHelper";
 import { signOut } from "../lib/relay";
 import { liveStore, settingsStore, updateSettings, type ThemeChoice } from "../lib/store";
 import { getThemePack, themeStore } from "../lib/themes";
@@ -105,6 +105,12 @@ export function ExperimentalSettingsWeb({
     assistantSettings.pluginConfigs as Record<string, AssistantPluginConfigWithReuse | undefined> | undefined,
     (depId) => getOfficialAssistantPluginMeta(depId)?.nameZh,
   );
+  const pluginsSummary = summarizeExperimentalPluginsReadiness({
+    enabledPluginCount,
+    pluginConfigs: assistantSettings.pluginConfigs as Record<string, AssistantPluginConfigWithReuse | undefined> | undefined,
+    pendingRepairCta,
+    assistantContext: { activeModel: assistantModel, config: assistantConfig },
+  });
 
   const openAssistantDetail = (tab: "assistant" | "plugins" | "quotas") => {
     setTeamModalTab(tab);
@@ -405,11 +411,11 @@ export function ExperimentalSettingsWeb({
                   <span className="row" style={{ gap: 6, flexWrap: "wrap" }}>
                     <span style={{ fontWeight: 700, fontSize: 13.5 }}>扩展能力</span>
                     <span data-testid="experimental-web-status-plugins">
-                      <PocketBadge tone="mint">自动复用模型</PocketBadge>
+                      <PocketBadge tone={pluginsSummary.badgeTone}>{pluginsSummary.badgeLabel}</PocketBadge>
                     </span>
                   </span>
                   <span className="faint" style={{ display: "block", fontSize: 12 }}>
-                    {pendingRepairCta ? `${pendingRepairCta.label} · 已开启 ${enabledPluginCount} 项` : enabledPluginCount > 0 ? `已开启 ${enabledPluginCount} 项 · 开箱即用` : "已自动复用小羊模型 · 开箱即用"}
+                    {pluginsSummary.subtitle}
                   </span>
                 </span>
               </span>

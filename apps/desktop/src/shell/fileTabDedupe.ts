@@ -1,11 +1,44 @@
+import {
+  isBrowserSpaceDeleted,
+  isBrowserSpaceIdDeleted,
+  isSpaceDeleted,
+  isSpaceKeyDeleted,
+  type ShellCausalOp,
+} from "../lib/deletionTombstones";
 import type { ShellState, ShellTab } from "./shellStore";
 import { listLeaves, removeSplitLeaf, updateLeafContent, type PaneContent, type SplitLeafNode, type SplitNode } from "./splitTree";
 
 type FilePane = Extract<PaneContent, { kind: "file" }> & { resolvedFrom?: string[] };
 type TreeOps = {
   root: (tab: ShellTab) => SplitNode;
-  apply: (tab: ShellTab, root: SplitNode, focus?: string) => ShellTab;
+  apply: (tab: ShellTab, root: SplitNode, focus?: string, zoom?: string | null) => ShellTab;
 };
+
+export interface SameFileMatchOptions {
+  existingCwd?: string;
+  localHostId?: string | null;
+  spaceKey?: string | null;
+}
+
+function sameFileHost(
+  existingKey: string,
+  incomingKey: string,
+  opts?: { localHostId?: string | null; existingSpaceKey?: string | null; incomingSpaceKey?: string | null },
+): boolean {
+  const local = opts?.localHostId?.trim() || "";
+  const h1 = existingKey === "local" ? (local || "local") : existingKey.split("/")[0] || "";
+  const h2 = incomingKey === "local" ? (local || "local") : incomingKey.split("/")[0] || "";
+  if (h1 === h2) return true;
+  if (
+    (existingKey === "local" || incomingKey === "local") &&
+    opts?.existingSpaceKey &&
+    opts?.incomingSpaceKey &&
+    opts.existingSpaceKey === opts.incomingSpaceKey
+  ) {
+    return true;
+  }
+  return false;
+}
 
 /** Lexical only: never use this to authorize a filesystem operation or resolve a symlink. */
 export function normalizeFilePath(raw: string): string {
@@ -47,15 +80,35 @@ export function isResolvedAlias(c: FilePane, key: string, path: string): boolean
   return fileAliases(c).resolvedFrom?.includes(JSON.stringify([key, normalizeFilePath(path)])) ?? false;
 }
 
-export function sameFile(c: PaneContent, key: string, path: string, absolute?: string): boolean {
+export function sameFile(
+  c: PaneContent,
+  key: string,
+  path: string,
+  absolute?: string,
+  opts?: SameFileMatchOptions,
+): boolean {
   if (c.kind !== "file") return false;
+  if (isResolvedAlias(c, key, path)) return true;
+  const existingAbs = fileAbsPath(c.path, c.absPath, opts?.existingCwd);
+  const incomingAbs = absolute || fileAbsPath(path);
+  // Two distinct absolute roots holding the same relative filename (e.g. `draft.md`) are NEVER the same file.
+  if (existingAbs && incomingAbs && existingAbs !== incomingAbs) {
+    return false;
+  }
   const target = normalizeFilePath(path);
-  if ((c.agentKey === key && normalizeFilePath(c.path) === target) || isResolvedAlias(c, key, path)) {
+  if (c.agentKey === key && normalizeFilePath(c.path) === target) {
     return true;
   }
   // Two computers can have identical absolute paths and entirely independent files.
-  return Boolean(absolute && c.agentKey.split("/")[0] === key.split("/")[0] &&
-    fileAbsPath(c.path, c.absPath) === absolute);
+  return Boolean(
+    incomingAbs &&
+      existingAbs === incomingAbs &&
+      sameFileHost(c.agentKey, key, {
+        localHostId: opts?.localHostId,
+        existingSpaceKey: c.spaceKey,
+        incomingSpaceKey: opts?.spaceKey,
+      }),
+  );
 }
 
 /** A tab's identity outlives the first leaf. Never reuse its ID after closing just that leaf. */
@@ -238,4 +291,432 @@ export function closeSpaceLeaves(
     if (root) tabs.push(root === before ? tab : ops.apply(tab, root));
   }
   return tabs;
+}
+
+/** Prunes all file leaves matching `(key, path, absolute)` from `tab`, returning `null` if empty. */
+export function pruneFileFromTab(
+  tab: ShellTab,
+  key: string,
+  path: string,
+  absolute: string | undefined,
+  ops: TreeOps,
+  opts?: { lookupCwd?: (agentKey: string) => string | undefined; localHostId?: string | null; spaceKey?: string | null },
+): ShellTab | null {
+  const before = ops.root(tab);
+  const leaves = listLeaves(before);
+  const matching = leaves.filter(
+    (l) =>
+      l.content.kind === "file" &&
+      sameFile(l.content, key, path, absolute, {
+        existingCwd: opts?.lookupCwd?.(l.content.agentKey),
+        localHostId: opts?.localHostId,
+        spaceKey: opts?.spaceKey,
+      }),
+  );
+  if (matching.length === 0) return tab;
+  if (matching.length >= leaves.length) return null;
+  let root: SplitNode | null = before;
+  for (const leaf of matching) {
+    if (root) root = removeSplitLeaf(root, leaf.id);
+  }
+  if (!root) return null;
+  const remaining = listLeaves(root);
+  const nextFocus =
+    tab.split?.focusedPaneId && remaining.some((l) => l.id === tab.split!.focusedPaneId)
+      ? tab.split.focusedPaneId
+      : remaining[0]!.id;
+  const nextZoom =
+    tab.split?.zoomedPaneId && remaining.some((l) => l.id === tab.split!.zoomedPaneId)
+      ? tab.split.zoomedPaneId
+      : null;
+  return ops.apply(tab, root, nextFocus, nextZoom);
+}
+
+/**
+ * Collapses duplicate file leaves both inside the same split tab and across tabs so corrupt
+ * snapshots, split drags, or `retainLocalPanes` reconciles can never leave duplicate file previews.
+ */
+export function dedupeFileTabs(
+  tabs: ShellTab[],
+  ops: TreeOps,
+  opts?: { lookupCwd?: (agentKey: string) => string | undefined; localHostId?: string | null },
+): { tabs: ShellTab[]; remap: Map<string, string>; removedIds: Set<string> } {
+  const seen: Array<{ tabId: string; content: FilePane; absPath?: string; spaceKey?: string | null }> = [];
+  const remap = new Map<string, string>();
+  const removedIds = new Set<string>();
+  let changed = false;
+  const nextTabs: ShellTab[] = [];
+
+  for (const tab of tabs) {
+    const before = ops.root(tab);
+    const leaves = listLeaves(before);
+    let root: SplitNode | null = before;
+    let tabChanged = false;
+    let firstMatchedTabId: string | null = null;
+
+    for (const leaf of leaves) {
+      if (leaf.content.kind !== "file") continue;
+      const file = leaf.content;
+      const cwd = opts?.lookupCwd?.(file.agentKey);
+      const absPath = fileAbsPath(file.path, file.absPath, cwd);
+      const tabSpace = file.spaceKey ?? (tab.kind !== "agent" ? tab.spaceKey : undefined) ?? null;
+      const dup = seen.find((entry) =>
+        sameFile(entry.content, file.agentKey, file.path, absPath, {
+          existingCwd: opts?.lookupCwd?.(entry.content.agentKey),
+          localHostId: opts?.localHostId,
+          spaceKey: tabSpace,
+        }),
+      );
+      if (dup) {
+        if (root) root = removeSplitLeaf(root, leaf.id);
+        tabChanged = true;
+        if (!firstMatchedTabId) firstMatchedTabId = dup.tabId;
+      } else {
+        seen.push({ tabId: tab.id, content: file, absPath, spaceKey: tabSpace });
+      }
+    }
+
+    if (!tabChanged) {
+      nextTabs.push(tab);
+      continue;
+    }
+    changed = true;
+    if (!root) {
+      removedIds.add(tab.id);
+      if (firstMatchedTabId && firstMatchedTabId !== tab.id) remap.set(tab.id, firstMatchedTabId);
+      continue;
+    }
+    const remaining = listLeaves(root);
+    const nextFocus =
+      tab.split?.focusedPaneId && remaining.some((l) => l.id === tab.split!.focusedPaneId)
+        ? tab.split.focusedPaneId
+        : remaining[0]!.id;
+    const nextZoom =
+      tab.split?.zoomedPaneId && remaining.some((l) => l.id === tab.split!.zoomedPaneId)
+        ? tab.split.zoomedPaneId
+        : null;
+    nextTabs.push(ops.apply(tab, root, nextFocus, nextZoom));
+  }
+
+  return changed ? { tabs: nextTabs, remap, removedIds } : { tabs, remap, removedIds };
+}
+
+/** Returns true when a tab or pane content belongs to a tombstoned workspace or browser space. */
+export function isPaneContentTombstoned(content: PaneContent, tab?: Pick<ShellTab, "docHostId" | "docSpaceId" | "docSpaceName">): boolean {
+  if (tab?.docHostId && isSpaceDeleted(tab.docHostId, tab.docSpaceId, tab.docSpaceName)) return true;
+  if (content.kind === "ai-browser") {
+    return isBrowserSpaceDeleted(content.hostId, content.spaceId);
+  }
+  if (content.kind === "web" && content.browserSpaceId) {
+    return isBrowserSpaceIdDeleted(content.browserSpaceId);
+  }
+  if (content.kind !== "agent" && content.spaceKey && isSpaceKeyDeleted(content.spaceKey)) {
+    return true;
+  }
+  return false;
+}
+
+/** Prunes tabs/leaves belonging to tombstoned workspace or browser spaces from persisted or synced tabs. */
+export function pruneTombstonedShellTabs(
+  tabs: ShellTab[],
+  ops: TreeOps,
+): { tabs: ShellTab[]; removedIds: Set<string> } {
+  const removedIds = new Set<string>();
+  let changed = false;
+  const nextTabs: ShellTab[] = [];
+
+  for (const tab of tabs) {
+    if (
+      (tab.docHostId && isSpaceDeleted(tab.docHostId, tab.docSpaceId, tab.docSpaceName)) ||
+      (tab.kind !== "agent" && tab.spaceKey && isSpaceKeyDeleted(tab.spaceKey))
+    ) {
+      removedIds.add(tab.id);
+      changed = true;
+      continue;
+    }
+    const before = ops.root(tab);
+    const leaves = listLeaves(before);
+    let root: SplitNode | null = before;
+    let tabChanged = false;
+    for (const leaf of leaves) {
+      if (!isPaneContentTombstoned(leaf.content, tab)) continue;
+      if (root) root = removeSplitLeaf(root, leaf.id);
+      tabChanged = true;
+    }
+    if (!tabChanged) {
+      nextTabs.push(tab);
+      continue;
+    }
+    changed = true;
+    if (!root) {
+      removedIds.add(tab.id);
+      continue;
+    }
+    const remaining = listLeaves(root);
+    const nextFocus =
+      tab.split?.focusedPaneId && remaining.some((l) => l.id === tab.split!.focusedPaneId)
+        ? tab.split.focusedPaneId
+        : remaining[0]!.id;
+    const nextZoom =
+      tab.split?.zoomedPaneId && remaining.some((l) => l.id === tab.split!.zoomedPaneId)
+        ? tab.split.zoomedPaneId
+        : null;
+    nextTabs.push(ops.apply(tab, root, nextFocus, nextZoom));
+  }
+
+  return changed ? { tabs: nextTabs, removedIds } : { tabs, removedIds };
+}
+
+/** Cleans persisted `activeBySpace` and `navHistoryBySpace`, dropping tombstoned spaces and remapping deduped tab IDs. */
+export function cleanPersistedSpaceMaps(
+  rawActiveBySpace: unknown,
+  rawNavHistoryBySpace: unknown,
+  validTabIds: ReadonlySet<string>,
+  remap: ReadonlyMap<string, string>,
+  maxNavHistory: number,
+): { activeBySpace: Record<string, string | null>; navHistoryBySpace: Record<string, string[]> } {
+  const mapId = (id: string) => remap.get(id) ?? id;
+  const activeBySpace: Record<string, string | null> = {};
+  if (rawActiveBySpace && typeof rawActiveBySpace === "object" && !Array.isArray(rawActiveBySpace)) {
+    for (const [k, v] of Object.entries(rawActiveBySpace)) {
+      if (isSpaceKeyDeleted(k)) continue;
+      if (v === null) {
+        activeBySpace[k] = null;
+      } else if (typeof v === "string") {
+        const mapped = mapId(v);
+        if (validTabIds.has(mapped)) activeBySpace[k] = mapped;
+      }
+    }
+  }
+  const navHistoryBySpace: Record<string, string[]> = {};
+  if (rawNavHistoryBySpace && typeof rawNavHistoryBySpace === "object" && !Array.isArray(rawNavHistoryBySpace)) {
+    for (const [k, v] of Object.entries(rawNavHistoryBySpace)) {
+      if (isSpaceKeyDeleted(k) || !Array.isArray(v)) continue;
+      const seen = new Set<string>();
+      const cleanedRev: string[] = [];
+      for (let idx = v.length - 1; idx >= 0; idx -= 1) {
+        const rawId = v[idx];
+        if (typeof rawId !== "string") continue;
+        const id = mapId(rawId);
+        if (validTabIds.has(id) && !seen.has(id)) {
+          seen.add(id);
+          cleanedRev.push(id);
+        }
+      }
+      if (cleanedRev.length > 0) navHistoryBySpace[k] = cleanedRev.reverse().slice(-maxNavHistory);
+    }
+  }
+  return { activeBySpace, navHistoryBySpace };
+}
+
+/** Stable cross-window causal key identifying a single pane leaf across same-origin windows. */
+export function canonicalCausalLeafKey(content: PaneContent): string | null {
+  if (content.kind === "file") {
+    const host = content.agentKey === "local" ? "local" : content.agentKey.split("/")[0] || "local";
+    const resolved = fileAbsPath(content.path, content.absPath) ?? normalizeFilePath(content.path);
+    return `file:${host}:${resolved}`;
+  }
+  if (content.kind === "ai-browser") {
+    return `ai-browser:${content.hostId}:${content.spaceId}`;
+  }
+  if (content.kind === "web") {
+    return `web:${content.browserSpaceId || content.webId}`;
+  }
+  if (content.kind === "agent") {
+    return `agent:${content.agentKey}`;
+  }
+  if (content.kind === "diff") {
+    return `diff:${content.deviceId}:${content.cwd}:${content.path}`;
+  }
+  if (content.kind === "portal") {
+    return `portal:${content.hostId}:${content.agentKey}`;
+  }
+  if (content.kind === "tasks") {
+    return "tasks:calendar-board";
+  }
+  return null;
+}
+
+/** Finds an existing matching file leaf in another tab so splitting into `targetTabId` preserves its leaf ID & dirty guard. */
+export function findSameFileLeafInOtherTabs(
+  tabs: readonly ShellTab[],
+  targetTabId: string,
+  key: string,
+  path: string,
+  absolute: string | undefined,
+  ops: TreeOps,
+  opts?: { lookupCwd?: (agentKey: string) => string | undefined; localHostId?: string | null; spaceKey?: string | null },
+): SplitLeafNode | null {
+  for (const t of tabs) {
+    if (t.id === targetTabId) continue;
+    for (const leaf of listLeaves(ops.root(t))) {
+      if (
+        leaf.content.kind === "file" &&
+        sameFile(leaf.content, key, path, absolute, {
+          existingCwd: opts?.lookupCwd?.(leaf.content.agentKey),
+          localHostId: opts?.localHostId,
+          spaceKey: opts?.spaceKey,
+        })
+      ) {
+        return leaf;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Reconciles a window's tabs against newer sibling-window causal close/delete ops before persisting,
+ * so Window B saving an unrelated tab never resurrects an item closed or deleted in Window A.
+ */
+export function pruneShellTabsByCausalOps(
+  tabs: ShellTab[],
+  ops: TreeOps,
+  causalOps: readonly ShellCausalOp[],
+  getKnownSeq: (tab: ShellTab, leaf: SplitLeafNode) => number,
+): { tabs: ShellTab[]; removedIds: Set<string> } {
+  if (causalOps.length === 0 || tabs.length === 0) {
+    return { tabs, removedIds: new Set() };
+  }
+  const removedIds = new Set<string>();
+  let changed = false;
+  const nextTabs: ShellTab[] = [];
+
+  const leafMatchesOp = (tab: ShellTab, leaf: SplitLeafNode, op: ShellCausalOp): boolean => {
+    if (op.kind === "close_leaf") {
+      return canonicalCausalLeafKey(leaf.content) === op.key;
+    }
+    if (op.kind === "delete_space") {
+      if (tab.docHostId && op.deviceId && tab.docHostId === op.deviceId && op.spaceId && tab.docSpaceId === op.spaceId) {
+        return true;
+      }
+      const leafSpace = leaf.content.kind !== "agent" ? leaf.content.spaceKey : undefined;
+      const tabSpace = tab.kind !== "agent" ? tab.spaceKey : undefined;
+      return leafSpace === op.key || tabSpace === op.key;
+    }
+    if (op.kind === "delete_browser") {
+      if (leaf.content.kind === "ai-browser") {
+        return `${leaf.content.hostId}:${leaf.content.spaceId}` === op.key;
+      }
+      if (leaf.content.kind === "web" && leaf.content.browserSpaceId) {
+        return `__local__:${leaf.content.browserSpaceId}` === op.key;
+      }
+    }
+    return false;
+  };
+
+  for (const tab of tabs) {
+    const before = ops.root(tab);
+    const leaves = listLeaves(before);
+    let root: SplitNode | null = before;
+    let tabChanged = false;
+    for (const leaf of leaves) {
+      const knownSeq = getKnownSeq(tab, leaf);
+      const killed = causalOps.some((op) => op.seq > knownSeq && leafMatchesOp(tab, leaf, op));
+      if (!killed) continue;
+      if (root) root = removeSplitLeaf(root, leaf.id);
+      tabChanged = true;
+    }
+    if (!tabChanged) {
+      nextTabs.push(tab);
+      continue;
+    }
+    changed = true;
+    if (!root) {
+      removedIds.add(tab.id);
+      continue;
+    }
+    const remaining = listLeaves(root);
+    const nextFocus =
+      tab.split?.focusedPaneId && remaining.some((l) => l.id === tab.split!.focusedPaneId)
+        ? tab.split.focusedPaneId
+        : remaining[0]!.id;
+    const nextZoom =
+      tab.split?.zoomedPaneId && remaining.some((l) => l.id === tab.split!.zoomedPaneId)
+        ? tab.split.zoomedPaneId
+        : null;
+    nextTabs.push(ops.apply(tab, root, nextFocus, nextZoom));
+  }
+
+  return changed ? { tabs: nextTabs, removedIds } : { tabs, removedIds };
+}
+
+export function isValidPersistedTab(rawTab: unknown): rawTab is ShellTab {
+  if (!rawTab || typeof rawTab !== "object" || Array.isArray(rawTab)) return false;
+  const t = rawTab as Record<string, unknown>;
+  if (typeof t.id !== "string" || !t.id) return false;
+  switch (t.kind) {
+    case "agent":
+      return typeof t.agentKey === "string" && t.agentKey.length > 0;
+    case "file":
+      return typeof t.agentKey === "string" && t.agentKey.length > 0 && typeof t.path === "string" && t.path.length > 0 && typeof t.title === "string";
+    case "web":
+      return typeof t.url === "string" && t.url.length > 0 && typeof t.title === "string";
+    case "portal":
+      return typeof t.hostId === "string" && t.hostId.length > 0 && typeof t.agentKey === "string" && t.agentKey.length > 0 && typeof t.title === "string";
+    case "ai-browser":
+      return typeof t.hostId === "string" && t.hostId.length > 0 && typeof t.spaceId === "string" && t.spaceId.length > 0 && typeof t.title === "string";
+    case "diff":
+      return typeof t.deviceId === "string" && t.deviceId.length > 0 && typeof t.cwd === "string" && typeof t.path === "string" && t.path.length > 0 && typeof t.staged === "boolean" && typeof t.title === "string";
+    case "tasks":
+      return typeof t.title === "string";
+    default:
+      return false;
+  }
+}
+
+const EMPTY_REMOVED_IDS: ReadonlySet<string> = new Set();
+
+export function isShellTabPinned(tab: ShellTab, ops: TreeOps): boolean {
+  if ((tab.kind === "web" || tab.kind === "ai-browser" || tab.kind === "tasks") && tab.globalPinned) return true;
+  if (!tab.split) return false;
+  return listLeaves(ops.root(tab)).some(
+    (leaf) => (leaf.content.kind === "web" || leaf.content.kind === "ai-browser" || leaf.content.kind === "tasks") && Boolean(leaf.content.globalPinned),
+  );
+}
+
+export function pruneShellTabsToCap(
+  tabs: ShellTab[],
+  activeId: string | null | undefined,
+  maxTabs: number,
+  ops: TreeOps,
+): { tabs: ShellTab[]; removedIds: ReadonlySet<string> } {
+  if (tabs.length <= maxTabs) return { tabs, removedIds: EMPTY_REMOVED_IDS };
+  const excess = tabs.length - maxTabs;
+  const removed = new Set<string>();
+  for (let i = 0; i < tabs.length && removed.size < excess; i += 1) {
+    const t = tabs[i]!;
+    if (t.id === activeId || isShellTabPinned(t, ops)) continue;
+    removed.add(t.id);
+  }
+  for (let i = 0; i < tabs.length && removed.size < excess; i += 1) {
+    const t = tabs[i]!;
+    if (t.id === activeId || removed.has(t.id)) continue;
+    removed.add(t.id);
+  }
+  if (removed.size === 0) return { tabs, removedIds: EMPTY_REMOVED_IDS };
+  return { tabs: tabs.filter((t) => !removed.has(t.id)), removedIds: removed };
+}
+
+export function detachDirtySpaceLeaves(
+  tabs: ShellTab[],
+  dirtyMap: Readonly<Record<string, unknown>>,
+  ops: TreeOps,
+  matchesSpace: (tab: ShellTab, leaf: SplitLeafNode) => boolean,
+): { tabs: ShellTab[]; preservedDirtyCount: number } {
+  let preservedDirtyCount = 0;
+  const nextTabs = tabs.map((t) => {
+    let detached = false;
+    let root = ops.root(t);
+    for (const l of listLeaves(root)) {
+      if (l.content.kind !== "file" || !dirtyMap[l.id] || !matchesSpace(t, l)) continue;
+      preservedDirtyCount += 1;
+      detached = true;
+      root = updateLeafContent(root, l.id, (c) => (c.kind === "file" ? { ...c, spaceKey: null } : c));
+    }
+    if (!detached) return t;
+    const { docHostId: _h, docSpaceId: _sid, docSpaceName: _sn, docTabId: _tid, docTabName: _tn, ...cleanTab } = ops.apply(t, root);
+    return cleanTab.kind === "file" ? { ...cleanTab, spaceKey: null } : cleanTab;
+  });
+  return { tabs: nextTabs, preservedDirtyCount };
 }

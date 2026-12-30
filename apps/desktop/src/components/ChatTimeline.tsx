@@ -36,6 +36,8 @@ import {
   isQuestionToolName,
   parseAskQuestionInput,
   summarizeAskQuestionAnswer,
+  type ProjectedInteractiveQuestionItem,
+  type ProjectedStatusUpdateItem,
   type SubSession,
 } from "@herdr-pocket/protocol";
 import { copyToClipboard } from "../lib/bridge";
@@ -69,7 +71,7 @@ import { releaseMediaElement } from "../lib/mediaPlayerController";
 import { native } from "../lib/native";
 import { RichMarkdown } from "../lib/markdown";
 import { looksLikeClickableFilePath } from "../lib/openFileTarget";
-import { buildPortalP2pUrl, fetchPortalFileP2p } from "../lib/portalClient";
+import { useInlineVideoScope, useInlineVideoSource } from "../lib/useInlineVideoSource";
 import {
   extractInlineEditDiff,
   extractTodoEntries,
@@ -99,8 +101,16 @@ import { PocketLightbox, type LightboxItem } from "./PocketLightbox";
 import { PocketVideoPlayer } from "./PocketMediaPlayer";
 import { PocketCheckbox } from "./PocketUI";
 import { subLabel } from "./SubagentNav";
+import { resolveTimelineTurn, type TimelineTurn } from "../lib/liveTurnPresentation";
+import {
+  formatProjectedToolStepLabel,
+  formatProjectedToolStepPreview,
+  projectDesktopTimelineRows,
+  toTodoChecklistEntries,
+  type ProjectedAssistantMeta,
+} from "../lib/timelineEventProjection";
 import { CompactTraceViewport } from "./CompactTraceViewport";
-import { sanitizeThinkingPreviewText, useCompactTraceStyle } from "../lib/compactTraceMode";
+import { classifyToolStepAction, isManagedTask, sanitizeThinkingPreviewText, useCompactTraceStyle } from "../lib/compactTraceMode";
 import "../styles/chat-tools.css";
 import "../styles/chat-video.css";
 import "../styles/chat-stream.css";
@@ -680,8 +690,6 @@ export function InlineImageStrip({
   );
 }
 
-const MAX_WEBRTC_INLINE_VIDEO_BYTES = 32 * 1024 * 1024;
-
 function formatVideoDuration(sec: number): string {
   if (!Number.isFinite(sec) || sec <= 0) return "";
   const total = Math.round(sec);
@@ -717,18 +725,7 @@ function parsePocketLocalTarget(raw: string | null | undefined): { path: string;
   }
 }
 
-export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
-  target,
-  name: nameProp,
-  previewUrl,
-  sizeBytes,
-  agentKey,
-  deviceId,
-  cwd,
-  onOpenFile,
-  uploading = false,
-  uploadPct,
-}: {
+interface InlineVideoProps {
   target: string;
   name?: string;
   previewUrl?: string;
@@ -739,32 +736,40 @@ export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
   onOpenFile?: (target: string) => void;
   uploading?: boolean;
   uploadPct?: number;
-}) {
-  const hasIO = typeof IntersectionObserver !== "undefined";
+}
+
+export const ChatInlineVideoCard = memo(function ChatInlineVideoCard(props: InlineVideoProps) {
   const localId = useLocalHostDeviceId();
-  const isLocal = Boolean(deviceId && localId && deviceId === localId);
+  const isLocal = Boolean(props.deviceId && localId && props.deviceId === localId);
+  const scope = useInlineVideoScope(props, isLocal);
+  return <InlineVideoSurface key={scope} {...props} posterCacheKey={scope} isLocal={isLocal} />;
+});
+
+function InlineVideoSurface({
+  isLocal,
+  posterCacheKey,
+  target,
+  name: nameProp,
+  previewUrl,
+  sizeBytes,
+  agentKey,
+  deviceId,
+  cwd,
+  onOpenFile,
+  uploading = false,
+  uploadPct,
+}: InlineVideoProps & { isLocal: boolean; posterCacheKey: string }) {
+  const hasIO = typeof IntersectionObserver !== "undefined";
   const rawLocalUrl = useMemo(
     () => (previewUrl ? previewUrl : isLocal ? resolveLocalVideoUrl(target, cwd) : null),
     [cwd, isLocal, previewUrl, target],
   );
-  const posterCacheKey = `${deviceId ?? "local"}\u0000${cwd ?? ""}\u0000${previewUrl ?? target}`;
-  const slotIdRef = useRef<string>("");
-  if (!slotIdRef.current) {
-    slotIdRef.current = `ivid:${Math.random().toString(36).slice(2, 10)}:${posterCacheKey}`;
-  }
-  const [loopbackUrl, setLoopbackUrl] = useState<string | null>(null);
-  const [loopbackSettled, setLoopbackSettled] = useState(false);
-  const [remoteUrl, setRemoteUrl] = useState<string | null>(null);
-  const [remoteBlobUrl, setRemoteBlobUrl] = useState<string | null>(null);
-  const [ticketSize, setTicketSize] = useState<number | undefined>(sizeBytes);
+  const slotIdRef = useRef(`ivid:${posterCacheKey}`);
   const [durationSec, setDurationSec] = useState<number | null>(null);
   const [dimensions, setDimensions] = useState<string | null>(null);
   const [posterReady, setPosterReady] = useState(false);
   const [capturedPoster, setCapturedPoster] = useState<string | null>(() => getCachedInlineVideoPoster(posterCacheKey));
-  const knownMissing = !previewUrl && isChatImageKnownMissing(target, cwd);
-  const [status, setStatus] = useState<"idle" | "loading" | "ready" | "gone">(() =>
-    knownMissing ? "gone" : rawLocalUrl ? "ready" : "idle",
-  );
+  const knownMissing = isLocal && !previewUrl && isChatImageKnownMissing(target, cwd);
   // In live browser / WebKit2GTK runtimes (`hasIO`), gate `<video>` mounting strictly behind
   // persistent viewport visibility so off-screen local videos never spawn GStreamer/AVPlayer pipelines.
   // In SSR tests without `IntersectionObserver`, preserve immediate local `<video>` markup.
@@ -823,105 +828,16 @@ export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
     return () => obs.disconnect();
   }, [hasIO, knownMissing]);
 
-  // Upgrade local `pocket-local://` streams to Tauri's HTTP/1.1 loopback Range server only when the
-  // card enters the viewport (or when opening the lightbox), avoiding double-loading `pocket-local://`
-  // followed by `127.0.0.1` and avoiding registering off-screen local files eagerly.
-  const shouldResolveLoopback = Boolean(needsLoopbackRegistration && (visible || lightboxOpen || !hasIO));
+  const { src, ticketSize, loopbackSettled, localMissing, status, onError } = useInlineVideoSource({
+    target, deviceId, agentKey, previewUrl, rawLocalUrl, knownMissing,
+    localPath: needsLoopbackRegistration && typeof document !== "undefined" ? localPathForLoopback : null,
+    localCwd: localCwdForLoopback,
+    requested: visible || lightboxOpen || (!hasIO && needsLoopbackRegistration),
+  });
   useEffect(() => {
-    if (!needsLoopbackRegistration) {
-      setLoopbackUrl(null);
-      setLoopbackSettled(true);
-      return;
-    }
-    if (!shouldResolveLoopback || !localPathForLoopback) {
-      return;
-    }
-    let alive = true;
-    setLoopbackSettled(false);
-    void native.registerLocalMediaUrl(localPathForLoopback, localCwdForLoopback).then((httpUrl) => {
-      if (!alive) return;
-      setLoopbackSettled(true);
-      if (httpUrl) {
-        setLoopbackUrl(httpUrl);
-        setStatus("ready");
-      } else if (!previewUrl && parsedLocalTarget) {
-        markChatImageMissing(target, cwd);
-        setStatus("gone");
-      }
-    });
-    return () => {
-      alive = false;
-    };
-  }, [
-    cwd,
-    localCwdForLoopback,
-    localPathForLoopback,
-    needsLoopbackRegistration,
-    parsedLocalTarget,
-    previewUrl,
-    shouldResolveLoopback,
-    target,
-  ]);
+    if (localMissing) markChatImageMissing(target, cwd);
+  }, [localMissing, target, cwd]);
 
-  const localUrl = loopbackUrl ?? rawLocalUrl;
-
-  useEffect(() => {
-    const miss = !previewUrl && isChatImageKnownMissing(target, cwd);
-    setLoopbackUrl(null);
-    setLoopbackSettled(!needsLoopbackRegistration);
-    setRemoteUrl(null);
-    setRemoteBlobUrl(null);
-    setTicketSize(sizeBytes);
-    setDurationSec(null);
-    setDimensions(null);
-    setPosterReady(false);
-    setCapturedPoster(getCachedInlineVideoPoster(posterCacheKey));
-    setStatus(miss ? "gone" : rawLocalUrl ? "ready" : "idle");
-    if (!hasIO) setVisible(Boolean(rawLocalUrl) && !miss);
-  }, [cwd, hasIO, needsLoopbackRegistration, posterCacheKey, previewUrl, rawLocalUrl, sizeBytes, target]);
-
-  useEffect(() => {
-    if (localUrl || !visible || !deviceId || !agentKey) return;
-    let dead = false;
-    setStatus("loading");
-    const cleanTarget = normalizeFileUriPath(target);
-    void rpcCall(deviceId, "portal.fileTicket", { agent: agentKey, path: cleanTarget }, 20_000)
-      .then(async (ticket) => {
-        if (dead) return;
-        if (ticket.size > 0) setTicketSize(ticket.size);
-        const directHttp = buildPortalP2pUrl(deviceId, ticket);
-        if (directHttp) {
-          setRemoteUrl(directHttp);
-          setStatus("ready");
-          return;
-        }
-        if (ticket.size <= MAX_WEBRTC_INLINE_VIDEO_BYTES) {
-          const got = await fetchPortalFileP2p(deviceId, ticket);
-          if (dead) return;
-          if (got?.blob) {
-            const url = URL.createObjectURL(got.blob);
-            setRemoteBlobUrl(url);
-            setStatus("ready");
-            return;
-          }
-        }
-        setStatus("gone");
-      })
-      .catch(() => {
-        if (!dead) setStatus("gone");
-      });
-    return () => {
-      dead = true;
-    };
-  }, [agentKey, deviceId, localUrl, target, visible]);
-
-  useEffect(() => {
-    return () => {
-      if (remoteBlobUrl) URL.revokeObjectURL(remoteBlobUrl);
-    };
-  }, [remoteBlobUrl]);
-
-  const src = localUrl ?? remoteUrl ?? remoteBlobUrl;
   const hasLoopbackPending = Boolean(hasIO && needsLoopbackRegistration && !loopbackSettled);
   const wantsVideoSlot = Boolean(
     hasIO && status !== "gone" && Boolean(src) && visible && docVisible && !pressurePaused && !hasLoopbackPending,
@@ -1026,7 +942,7 @@ export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
     [dimensions, displayName, durLabel, sizeLabel, src, target],
   );
 
-  if (status === "gone" || (!localUrl && !agentKey)) {
+  if (status === "gone" || (!rawLocalUrl && !agentKey)) {
     const playableFallback = status !== "gone" && src;
     const handleFallbackClick = () => {
       if (playableFallback) {
@@ -1106,14 +1022,8 @@ export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
             onSeeked={(e) => {
               capturePosterFrame(e.currentTarget);
             }}
-            onError={() => {
-              // If a raw `pocket-local://` failed before loopback finished registering, wait for loopback;
-              // once loopback has settled (or returned null), degrade cleanly and cache the miss.
-              if (!loopbackSettled && !loopbackUrl && parsePocketLocalTarget(rawLocalUrl) && native.available()) return;
-              if (!previewUrl) {
-                markChatImageMissing(target, cwd);
-                setStatus("gone");
-              }
+            onError={e => {
+              if (videoRef.current === e.currentTarget && loopbackSettled) onError();
             }}
           />
         ) : capturedPoster ? (
@@ -1167,7 +1077,7 @@ export const ChatInlineVideoCard = memo(function ChatInlineVideoCard({
       ) : null}
     </div>
   );
-});
+}
 
 export function InlineVideoStrip({
   targets,
@@ -1201,7 +1111,10 @@ export function InlineVideoStrip({
   );
 }
 
-function friendlyStepLabel(name: string): string {
+function friendlyStepLabel(name: string, step?: ToolStep): string {
+  if (isManagedTask(name)) return step ? classifyToolStepAction(step).verb : "管理后台任务";
+  const projected = formatProjectedToolStepLabel(name, step);
+  if (projected) return projected;
   const n = name.trim().toLowerCase();
   if (/^(bash|shell|exec|run_command|command|command_status|send_command_input|terminal)$/.test(n)) return "执行命令";
   if (/^(read|read_file|view_file|view_file_outline|view_code_item|list_dir|files\.read|files\.list|cat)$/.test(n)) return "读取文件";
@@ -1318,18 +1231,12 @@ function SubLinkCard({
 }
 
 /** Quiet isolated elapsed-seconds indicator for active streaming thinking rows (0 parent re-renders). */
-const StreamingElapsed = memo(function StreamingElapsed({ active }: { active: boolean }) {
-  const startedAtRef = useRef<number>(Date.now());
-  const [sec, setSec] = useState(0);
-  useEffect(() => {
-    if (!active) return;
-    startedAtRef.current = Date.now();
-    setSec(0);
-    return subscribeSecondTick((nowMs) => {
-      setSec(Math.max(1, Math.floor((nowMs - startedAtRef.current) / 1000)));
-    });
-  }, [active]);
-  if (!active || sec < 1) return null;
+const StreamingElapsed = memo(function StreamingElapsed({ since }: { since?: number | null }) {
+  const [fallback] = useState(Date.now);
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => subscribeSecondTick(setNow), []);
+  const sec = Math.floor((now - (since || fallback)) / 1000);
+  if (sec < 1) return null;
   const label = sec >= 60 ? `${Math.floor(sec / 60)}m ${sec % 60}s` : `${sec}s`;
   return <span className="chat-stream-elapsed mono">{label}</span>;
 });
@@ -1440,7 +1347,7 @@ const StreamingThinkingPreview = memo(function StreamingThinkingPreview({
 
 /** Standalone thinking block matching clean borderless WorkLog style with live SSE streaming & sticky toggle state. */
 const ThinkingRowItem = memo(function ThinkingRowItem({
-  row,
+  turnStartedAt, row,
   isLive = false,
   turnActive = true,
   animateFromStart = false,
@@ -1449,6 +1356,7 @@ const ThinkingRowItem = memo(function ThinkingRowItem({
   agentKey,
   onOpenFile,
 }: {
+  turnStartedAt?: number | null;
   row: Extract<ChatRow, { kind: "thinking" }>;
   isLive?: boolean;
   turnActive?: boolean;
@@ -1502,7 +1410,7 @@ const ThinkingRowItem = memo(function ThinkingRowItem({
           {streaming ? "思考中…" : "思考过程"}
         </span>
         {streaming ? <span className="chat-stream-dot" aria-hidden="true" /> : null}
-        {streaming ? <StreamingElapsed active={streaming} /> : null}
+        {streaming ? <StreamingElapsed since={turnStartedAt} /> : null}
         {!open ? (
           <StreamingThinkingPreview
             text={row.text}
@@ -1532,7 +1440,7 @@ const ThinkingRowItem = memo(function ThinkingRowItem({
 
 /** Expandable thinking entry inside an ActivityGroup with live uncapped-Hz streaming & sticky user expand state. */
 const InlineThinkingEntry = memo(function InlineThinkingEntry({
-  entryId,
+  turnStartedAt, entryId,
   agentKey,
   text,
   streaming = false,
@@ -1542,6 +1450,7 @@ const InlineThinkingEntry = memo(function InlineThinkingEntry({
   labelSuffix,
   onOpenFile,
 }: {
+  turnStartedAt?: number | null;
   entryId?: string;
   agentKey?: string;
   text: string;
@@ -1590,7 +1499,7 @@ const InlineThinkingEntry = memo(function InlineThinkingEntry({
           {streaming ? "思考中…" : `思考过程${labelSuffix ?? ""}`}
         </span>
         {streaming ? <span className="chat-stream-dot" aria-hidden="true" /> : null}
-        {streaming ? <StreamingElapsed active={streaming} /> : null}
+        {streaming ? <StreamingElapsed since={turnStartedAt} /> : null}
         {!open ? (
           <StreamingThinkingPreview
             text={text}
@@ -1661,6 +1570,8 @@ const ToolStepItem = memo(function ToolStepItem({
   cwd,
   activeQuestionCallId,
   turnActive = true,
+  projectedQuestion,
+  projectedStatus,
   onOpenSub,
   onOpenSubAside,
   onOpenFile,
@@ -1674,6 +1585,8 @@ const ToolStepItem = memo(function ToolStepItem({
   cwd?: string;
   activeQuestionCallId?: string | null;
   turnActive?: boolean;
+  projectedQuestion?: ProjectedInteractiveQuestionItem;
+  projectedStatus?: ProjectedStatusUpdateItem;
   onOpenSub?: (sub: SubSession) => void;
   onOpenSubAside?: (sub: SubSession) => void;
   onOpenFile?: (target: string) => void;
@@ -1687,24 +1600,30 @@ const ToolStepItem = memo(function ToolStepItem({
   const formattedInput = useMemo(() => (open ? prettyMaybeJson(step.input) : ""), [open, step.input]);
   const formattedOutput = useMemo(() => (open && step.result ? prettyMaybeJson(step.result.output) : ""), [open, step.result]);
   const diffLines = useMemo(() => extractInlineEditDiff(step), [step]);
-  const todoItems = useMemo(() => (/^todo_?write$/i.test(step.name.trim()) ? extractTodoEntries(step.input) : []), [step.input, step.name]);
+  const todoItems = useMemo(() => {
+    const fromProjected = toTodoChecklistEntries(projectedStatus);
+    if (fromProjected.length > 0) return fromProjected;
+    return /^todo_?write$/i.test(step.name.trim()) ? extractTodoEntries(step.input) : [];
+  }, [projectedStatus, step.input, step.name]);
   const questionItems = useMemo(
-    () => (isQuestionToolName(step.name) ? parseAskQuestionInput(step.input).questions : []),
-    [step.input, step.name],
+    () => projectedQuestion?.questions ?? (isQuestionToolName(step.name) ? parseAskQuestionInput(step.input).questions : []),
+    [projectedQuestion, step.input, step.name],
   );
   const questionAnswers = useMemo(
-    () => (questionItems.length > 0 && step.result ? extractAskQuestionAnswers(step.result.output, questionItems) : []),
-    [questionItems, step.result],
+    () => projectedQuestion?.answers ?? (questionItems.length > 0 && step.result ? extractAskQuestionAnswers(step.result.output, questionItems) : []),
+    [projectedQuestion, questionItems, step.result],
   );
   const questionAnswerSummary = useMemo(
-    () => (questionItems.length > 0 && step.result ? summarizeAskQuestionAnswer(step.result.output, questionItems, 72) : ""),
-    [questionItems, step.result],
+    () => projectedQuestion?.answerSummary ?? (questionItems.length > 0 && step.result ? summarizeAskQuestionAnswer(step.result.output, questionItems, 72) : ""),
+    [projectedQuestion, questionItems, step.result],
   );
-  const isQuestionAnswered = questionItems.length > 0 && Boolean(step.result);
+  const isQuestionAnswered = projectedQuestion ? projectedQuestion.answered : questionItems.length > 0 && Boolean(step.result);
   const isActiveDeckQuestion = Boolean(
     !isQuestionAnswered && activeQuestionCallId && step.callId && activeQuestionCallId === step.callId,
   );
-  const previewText = isQuestionAnswered && questionAnswerSummary ? `已选：${questionAnswerSummary}` : step.summary;
+  const previewText = isQuestionAnswered && questionAnswerSummary
+    ? `已选：${questionAnswerSummary}`
+    : formatProjectedToolStepPreview(step);
   const fileTarget = useMemo(() => {
     if (!onOpenFile || (step.category !== "read" && step.category !== "edit")) return null;
     const full = toolInputFilePath(step.input);
@@ -1718,7 +1637,12 @@ const ToolStepItem = memo(function ToolStepItem({
   );
 
   return (
-    <div data-chat-pos={pos} className={standalone ? "t3-work-block" : "t3-work-step"}>
+    <div
+      data-chat-pos={pos}
+      data-projected-kind={projectedQuestion ? "interactive_question" : projectedStatus ? "status_update" : undefined}
+      data-question-answered={questionItems.length > 0 ? String(isQuestionAnswered) : undefined}
+      className={standalone ? "t3-work-block" : "t3-work-step"}
+    >
       <div className="t3-work-row-wrap">
         <button
           type="button"
@@ -1729,7 +1653,7 @@ const ToolStepItem = memo(function ToolStepItem({
           <span className={`t3-work-ic ${step.category}`}>
             {stepRunning ? <span className="act-spin" aria-label="运行中" /> : <CategoryIcon cat={step.category} />}
           </span>
-          <span className="t3-step-name" title={step.name}>{friendlyStepLabel(step.name)}</span>
+          <span className="t3-step-name" title={step.name}>{friendlyStepLabel(step.name, step)}</span>
           {previewText ? <span className="t3-work-preview mono truncate" title={previewText}>{previewText}</span> : <span className="t3-work-preview" />}
           {step.isError ? (
             <span className="act-step-state error" title="执行失败">
@@ -1829,6 +1753,8 @@ const ToolStepItem = memo(function ToolStepItem({
               <div key={qi} className="chat-q-item">
                 <div className="chat-q-title">
                   {q.header ? <span className="chat-q-tag">{q.header}</span> : null}
+                  {q.multiSelect ? <span className="chat-q-tag">多选</span> : null}
+                  <span className="chat-q-tag">待回复</span>
                   <span>{q.question}</span>
                 </div>
                 {q.options.length > 0 ? (
@@ -1883,10 +1809,11 @@ const ToolStepItem = memo(function ToolStepItem({
 
 /** Group related activities under a compact, borderless work log header. */
 const ActivityGroupItem = memo(function ActivityGroupItem({
-  row, isWorking = false, isLiveTail, turnActive = true, isVisible = true,
+  turnStartedAt, row, isWorking = false, isLiveTail, turnActive = true, isVisible = true,
   scopeKey, freshLiveIds, activeQuestionCallId, subsByCall, agentKey, deviceId, cwd,
   onOpenSub, onOpenSubAside, onOpenFile,
 }: {
+  turnStartedAt?: number | null;
   row: Extract<ChatRow, { kind: "activity_group" }>;
   isWorking?: boolean; isLiveTail?: boolean; turnActive?: boolean; isVisible?: boolean;
   scopeKey?: string; freshLiveIds?: ReadonlySet<string>; activeQuestionCallId?: string | null;
@@ -1946,8 +1873,8 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
   const lastEntryId = row.entries.length > 0 ? row.entries[row.entries.length - 1]!.id : null;
   const livePreview = row.activeStep
     ? row.activeStep.summary
-      ? `${friendlyStepLabel(row.activeStep.name)} · ${row.activeStep.summary}`
-      : friendlyStepLabel(row.activeStep.name)
+      ? `${friendlyStepLabel(row.activeStep.name, row.activeStep)} · ${row.activeStep.summary}`
+      : friendlyStepLabel(row.activeStep.name, row.activeStep)
     : row.latestThought
       ? sanitizeThinkingPreviewText(extractThinkingPreview(row.latestThought, groupStreamingThinking)) ||
         sanitizeThinkingPreviewText(row.latestThought) ||
@@ -1992,6 +1919,7 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
 
     return (
       <CompactTraceViewport
+        turnStartedAt={turnStartedAt}
         mode={traceStyle}
         row={row}
         groupActive={groupActive}
@@ -2092,6 +2020,7 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
                 const entryStreaming = Boolean(groupActive && (entry.streaming || (groupStreamingThinking && entry.id === lastEntryId)));
                 return (
                   <InlineThinkingEntry
+                    turnStartedAt={turnStartedAt}
                     key={entry.id}
                     entryId={entry.id}
                     agentKey={agentKey}
@@ -2132,6 +2061,7 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
             <>
               {row.thoughts.map((t, i) => (
                 <InlineThinkingEntry
+                  turnStartedAt={turnStartedAt}
                   key={i}
                   text={t}
                   streaming={groupActive && groupStreamingThinking && i === row.thoughts.length - 1}
@@ -2475,6 +2405,7 @@ const StreamingAssistantBody = memo(function StreamingAssistantBody({
 
 const AssistantRowItem = memo(function AssistantRowItem({
   row,
+  projectedMeta,
   isLiveTail = false,
   turnActive = true,
   animateFromStart = false,
@@ -2486,6 +2417,7 @@ const AssistantRowItem = memo(function AssistantRowItem({
   onOpenFile,
 }: {
   row: Extract<ChatRow, { kind: "assistant" }>;
+  projectedMeta?: ProjectedAssistantMeta;
   isLiveTail?: boolean;
   turnActive?: boolean;
   animateFromStart?: boolean;
@@ -2518,8 +2450,20 @@ const AssistantRowItem = memo(function AssistantRowItem({
   const assistantVideoTargets = useMemo(() => !mayHaveVideo || mayHaveVideo(row.text)
     ? extractVideoTargets(row.text) : [], [row.text, mayHaveVideo]);
   const shortModel = row.model ? shortModelLabel(row.model) : undefined;
+  const baseMetaTitle = fullTimeTitle(row.ts, row.pos);
+  const metaTitle = projectedMeta
+    ? [baseMetaTitle, projectedMeta.provenanceTitle].filter(Boolean).join(" · ")
+    : baseMetaTitle;
   return (
-    <div data-chat-pos={row.pos} className={`bubble-row assistant t3-assistant-row${explicitPartial ? " is-streaming" : ""}`}>
+    <div
+      data-chat-pos={row.pos}
+      data-projected-kind={projectedMeta ? "user_visible_message" : undefined}
+      data-projected-channel={projectedMeta?.channel}
+      data-delivery-state={projectedMeta?.deliveryState}
+      data-call-id={projectedMeta?.callId}
+      data-projected-retry={projectedMeta?.isRetry ? "true" : undefined}
+      className={`bubble-row assistant t3-assistant-row${explicitPartial ? " is-streaming" : ""}`}
+    >
       {useLiveStream ? (
         <StreamingAssistantBody
           targetText={row.text}
@@ -2556,7 +2500,11 @@ const AssistantRowItem = memo(function AssistantRowItem({
         onOpenFile={onOpenFile}
       />
       {row.ts > 0 || shortModel || row.text ? (
-        <div className="bubble-time-meta t3-hover-meta assistant" title={fullTimeTitle(row.ts, row.pos)}>
+        <div
+          className="bubble-time-meta t3-hover-meta assistant"
+          title={metaTitle}
+          aria-label={projectedMeta?.provenanceTitle}
+        >
           {row.ts > 0 ? <span>{clockStr(row.ts)}</span> : null}
           {shortModel ? <span className="mono truncate">{shortModel}</span> : null}
           {row.text ? (
@@ -2738,6 +2686,7 @@ interface ChatTimelineRowsProps {
   agentErrored?: boolean;
   isVisible?: boolean;
   isTailSegment?: boolean;
+  liveTurn?: TimelineTurn | null;
   activeQuestionCallId?: string | null;
   sessionScopeKey?: string;
   freshLiveIds?: ReadonlySet<string>;
@@ -2762,7 +2711,7 @@ function sameTimelineProps(prev: ChatTimelineRowsProps, next: ChatTimelineRowsPr
   if (keys.length !== Object.keys(next).length) return false;
   for (const key of keys) {
     if (!Object.hasOwn(next, key)) return false;
-    if (canDefer && (key === "rows" || key === "freshLiveIds")) continue;
+    if (canDefer && (key === "rows" || key === "freshLiveIds" || key === "liveTurn")) continue;
     if (!Object.is(prev[key], next[key])) return false;
   }
   if (prev.rows === next.rows) return true;
@@ -2783,7 +2732,7 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
   isWorking = false,
   agentErrored = false,
   isVisible = true,
-  isTailSegment = true,
+  isTailSegment = true, liveTurn,
   activeQuestionCallId = null,
   sessionScopeKey,
   freshLiveIds,
@@ -2821,20 +2770,19 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
   }, [agentKey, freshLiveIds, isVisible, isWorking, rows, sessionScopeKey]);
 
   const effectiveWorking = Boolean(isWorking && !agentErrored);
-  const lastContentIdx = findLastContentRowIndex(rows);
-  let liveTailIdx = -1;
-  if (effectiveWorking && isTailSegment && lastContentIdx >= 0) {
-    const k = rows[lastContentIdx]!.kind;
-    if (k === "thinking" || k === "assistant" || k === "activity_group") {
-      liveTailIdx = lastContentIdx;
-    }
-  }
+  const projectedRows = useMemo(() => projectDesktopTimelineRows(rows), [rows]);
+  const lastContentIdx = useMemo(
+    () => findLastContentRowIndex(projectedRows.map((entry) => entry.row)),
+    [projectedRows],
+  );
+  const turn = liveTurn === undefined && effectiveWorking && isTailSegment ? resolveTimelineTurn(rows) : liveTurn;
   const scopePrefix = sessionScopeKey ?? agentKey ?? "";
 
   return (
     <>
-      {rows.map((row, idx) => {
-        const isTail = idx === liveTailIdx;
+      {projectedRows.map((entry, idx) => {
+        const row = entry.row;
+        const isTail = !agentErrored && entry.isOriginTailPart && turn?.owner === entry.originRow;
         const isSingleTail = idx === lastContentIdx;
         const canAnimateTail = Boolean(isVisible && isTailSegment && isSingleTail);
         const rowStreamKey = scopePrefix ? `${scopePrefix}:${row.id}` : row.id;
@@ -2842,7 +2790,7 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
           case "peer":
             return (
               <PeerMessageRow
-                key={row.id}
+                key={entry.key}
                 row={row}
                 origin={agentKey}
                 renderBody={(text) => <RichMarkdown text={text} onOpenFile={onOpenFile} />}
@@ -2850,20 +2798,20 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
             );
           case "user":
             return (
-              <div key={row.id} data-chat-pos={row.pos} data-turn-row-id={row.id} className="bubble-row user">
+              <div key={entry.key} data-chat-pos={row.pos} data-turn-row-id={row.id} className="bubble-row user">
                 <UserRowItem row={row} agentKey={agentKey} deviceId={deviceId} cwd={cwd}
                   isWorking={isWorking} onOpenFile={onOpenFile} onRewindToMessage={onRewindToMessage} />
               </div>
             );
           case "assistant": {
-            const liveInProgress = Boolean(effectiveWorking && (row.streaming || row.partial === true || isTail)) && row.partial !== false;
             return (
               <AssistantRowItem
-                key={row.id}
+                key={entry.key}
                 row={row}
+                projectedMeta={entry.projectedMeta}
                 isLiveTail={isTail}
-                turnActive={effectiveWorking}
-                animateFromStart={canAnimateTail && liveInProgress && effectiveFreshIds.has(row.id)}
+                turnActive={isTail}
+                animateFromStart={canAnimateTail && isTail && effectiveFreshIds.has(row.id)}
                 isVisible={isVisible}
                 streamKey={rowStreamKey}
                 agentKey={agentKey}
@@ -2876,14 +2824,16 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
           case "tool":
             return (
               <ToolStepItem
-                key={row.id}
+                key={entry.key}
                 step={row.step}
                 sub={subsByCall.get(row.step.callId)}
                 agentKey={agentKey}
                 deviceId={deviceId}
                 cwd={cwd}
                 activeQuestionCallId={activeQuestionCallId}
-                turnActive={effectiveWorking}
+                turnActive={isTail}
+                projectedQuestion={entry.projectedQuestion}
+                projectedStatus={entry.projectedStatus}
                 onOpenSub={onOpenSub}
                 onOpenSubAside={onOpenSubAside}
                 onOpenFile={onOpenFile}
@@ -2894,11 +2844,12 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
           case "activity_group":
             return (
               <ActivityGroupItem
-                key={row.id}
+                turnStartedAt={isTail ? turn?.startedAt : undefined}
+                key={entry.key}
                 row={row}
                 isWorking={isTail && isVisible}
                 isLiveTail={isTail}
-                turnActive={effectiveWorking}
+                turnActive={isTail}
                 isVisible={isVisible}
                 scopeKey={scopePrefix}
                 freshLiveIds={canAnimateTail && effectiveWorking ? effectiveFreshIds : undefined}
@@ -2913,14 +2864,14 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
               />
             );
           case "thinking": {
-            const liveInProgress = Boolean(effectiveWorking && (isTail || row.streaming));
             return (
               <ThinkingRowItem
+                turnStartedAt={isTail ? turn?.startedAt : undefined}
                 key={row.id}
                 row={row}
                 isLive={isTail}
-                turnActive={effectiveWorking}
-                animateFromStart={canAnimateTail && liveInProgress && effectiveFreshIds.has(row.id)}
+                turnActive={isTail}
+                animateFromStart={canAnimateTail && isTail && effectiveFreshIds.has(row.id)}
                 isVisible={isVisible}
                 streamKey={rowStreamKey}
                 agentKey={agentKey}

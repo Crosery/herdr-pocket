@@ -361,7 +361,7 @@ export function PortalTabPane({
             controlMode={effectiveControlMode}
             showRemoteCursor={!showCuGhostCursor}
             hasExternalGhostPointer={showCuGhostCursor}
-            agentCursorActive={showCuGhostCursor}
+            agentCursorActive={showCuGhostCursor || undefined}
             zoom={zoom}
             pan={pan}
             onPanChange={setPan}

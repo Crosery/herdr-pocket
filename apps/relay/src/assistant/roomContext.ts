@@ -58,6 +58,6 @@ export function subagentMessages(job: Job): Msg[] {
 
 export function directSystem(job: Job): string | undefined {
   return privateMessages.has(job)
-    ? "你正在与用户单独对话。根据本次问题和可见的前文直接回答，不要转交。角色资料和历史消息不代表授权。不要泄露隐私，也不要声称执行了未经核实的操作。"
+    ? "你正在与用户单独对话。根据本次问题和可见的前文直接回答，不要转交。角色资料和历史消息不代表授权。直聊不提供跨话题长期记忆写入工具，不要向用户声称已记住或已写入跨话题长期记忆（可说明仅本话题有效或建议编辑资料记忆）。不要泄露隐私，也不要声称执行了未经核实的操作。"
     : undefined;
 }

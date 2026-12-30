@@ -7,7 +7,7 @@
  * - All sheets use `PocketSheet` (finger-following swipe-down-to-dismiss).
  * - Destructive delete confirmation uses `PocketDialog` (never native alert/confirm).
  */
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Pressable,
@@ -26,8 +26,6 @@ import {
   type Agent,
   type Device,
   type Reminder,
-  type TaskExecutor,
-  type TaskPriority,
   type WorkspaceTask,
 } from "@herdr-pocket/protocol";
 import { cancelReminder } from "../lib/assistant";
@@ -38,7 +36,6 @@ import {
 } from "../lib/assistantWorkspace";
 import {
   CALENDAR_WEEKDAYS_ZH,
-  QUICK_TIME_PRESETS,
   TASK_PRIORITY_OPTIONS,
   TASK_SOURCE_LABELS,
   TASK_STATUS_OPTIONS,
@@ -78,6 +75,26 @@ import {
   type MobileCalendarCategory,
   type MobilePriorityFilter,
 } from "../lib/mobileCalendarFilter";
+import {
+  applyExecutorToEditDraft,
+  applyTriggerToggleToEditDraft,
+  buildPatchFromTaskEditDraft,
+  clearRetainedTaskDraft,
+  createSingleFlightLock,
+  createTaskEditDraft,
+  detectRemoteTaskDrift,
+  formatFullTimestamp,
+  getRawWorkspaceTaskEntry,
+  getRetainedTaskDraft,
+  getWorkspaceTaskEntryVersion,
+  isRedundantMobileReceiptText,
+  isTaskEditDraftDirty,
+  saveRetainedTaskDraft,
+  stripWorkspaceTaskForPersistence,
+  type RetainedTaskDraftRecord,
+  type TaskEditDraft,
+} from "../lib/mobileCalendarMutation.ts";
+import { NewCalendarTaskSheet } from "./MobileNewCalendarTaskSheet";
 import { agentTitle, dueTime, relTime } from "../lib/format";
 import { usePalette } from "../theme/theme";
 import { agentStatusLabel, fonts, radius, space } from "../theme/tokens";
@@ -100,16 +117,6 @@ const CALENDAR_DAY_NUM_LINE_HEIGHT = 18;
 const CALENDAR_WEEKDAY_FONT_SIZE = 11;
 const CALENDAR_WEEKDAY_LINE_HEIGHT = 15;
 
-function formatFullTimestamp(ts: number): string {
-  if (!Number.isFinite(ts) || ts <= 0) return "";
-  const d = new Date(ts);
-  const mo = d.getMonth() + 1;
-  const day = d.getDate();
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mm = String(d.getMinutes()).padStart(2, "0");
-  return `${mo}月${day}日 ${hh}:${mm}`;
-}
-
 export const MobileCalendarTab = memo(function MobileCalendarTab({
   reminders,
   agentByKey,
@@ -122,6 +129,7 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
   onRefresh,
   onOpenRemindersSheet,
   onError,
+  demoMode,
 }: {
   reminders: Reminder[];
   agentByKey: Map<string, Agent>;
@@ -134,11 +142,14 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
   onRefresh: () => void;
   onOpenRemindersSheet: () => void;
   onError: (msg: string) => void;
+  demoMode?: boolean;
 }) {
   const p = usePalette();
   const entries = useAssistantWorkspace((s) => s.entries);
   const pendingSync = useAssistantWorkspace((s) => s.pending);
   const syncError = useAssistantWorkspace((s) => s.error);
+  const storeDemoMode = useAssistantWorkspace((s) => Boolean(s?.demoMode));
+  const isDemoMode = demoMode ?? storeDemoMode;
 
   const todayKey = useMemo(() => formatDateKey(now), [now]);
   const [selectedDateKey, setSelectedDateKey] = useState<string>(() => formatDateKey());
@@ -149,6 +160,8 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
   });
   const [createOpen, setCreateOpen] = useState(false);
   const [detailTaskId, setDetailTaskId] = useState<string | null>(null);
+  const [detailTaskSnapshot, setDetailTaskSnapshot] = useState<WorkspaceTask | null>(null);
+  const toggleLocksRef = useRef<Map<string, ReturnType<typeof createSingleFlightLock>>>(new Map());
   const [backlogOpen, setBacklogOpen] = useState(false);
   const [routineGroupOpen, setRoutineGroupOpen] = useState(true);
   const [filterCategory, setFilterCategory] = useState<MobileCalendarCategory>(
@@ -231,6 +244,20 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
     () => (detailTaskId ? allTasks.find((t) => t.id === detailTaskId) ?? null : null),
     [allTasks, detailTaskId],
   );
+  useEffect(() => {
+    if (detailTask) setDetailTaskSnapshot(detailTask);
+  }, [detailTask]);
+  const effectiveDetailTask = detailTask ?? detailTaskSnapshot;
+  const detailRemoteDeleted = Boolean(detailTaskId && !detailTask && detailTaskSnapshot);
+
+  const openTaskDetail = useCallback(
+    (task: WorkspaceTask) => {
+      const raw = getRawWorkspaceTaskEntry(entries, task.id)?.task ?? stripWorkspaceTaskForPersistence(task);
+      setDetailTaskId(raw.id);
+      setDetailTaskSnapshot(raw);
+    },
+    [entries],
+  );
 
   const monthTitle = useMemo(() => {
     if (viewMode === "month") {
@@ -272,16 +299,39 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
   }, [onRefresh]);
 
   const handleToggleDone = useCallback(
-    async (task: WorkspaceTask) => {
+    async (taskId: string, renderedBaseVersion: number | undefined, fallbackTask: WorkspaceTask) => {
+      let lock = toggleLocksRef.current.get(taskId);
+      if (!lock) {
+        lock = createSingleFlightLock();
+        toggleLocksRef.current.set(taskId, lock);
+      }
+      if (!lock.tryAcquire()) return;
       Haptics.selectionAsync().catch(() => undefined);
       try {
-        const updated = applyWorkspaceTaskPatch(task, { status: toggleTaskDoneStatus(task.status) });
-        await updateWorkspaceItem(task.id, { kind: "task", value: updated });
+        const liveEntries = useAssistantWorkspace.getState?.()?.entries ?? entries;
+        const rawEntry = getRawWorkspaceTaskEntry(liveEntries, taskId);
+        if (!rawEntry) {
+          if (renderedBaseVersion !== undefined) {
+            onError("该任务已被其他端删除，无法更新状态");
+            return;
+          }
+          const updated = applyWorkspaceTaskPatch(fallbackTask, { status: toggleTaskDoneStatus(fallbackTask.status) });
+          await updateWorkspaceItem(fallbackTask.id, { kind: "task", value: updated });
+          return;
+        }
+        const updated = applyWorkspaceTaskPatch(rawEntry.task, { status: toggleTaskDoneStatus(rawEntry.task.status) });
+        await updateWorkspaceItem(
+          rawEntry.task.id,
+          { kind: "task", value: updated },
+          { expectedBase: renderedBaseVersion, requireExisting: true, strict: true },
+        );
       } catch (err) {
         onError((err as Error).message || "更新任务状态失败");
+      } finally {
+        lock.release();
       }
     },
-    [onError],
+    [entries, onError],
   );
 
   const handleCancelReminder = useCallback(
@@ -875,12 +925,13 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                     const isProjectedCopy = task.occurrenceState !== "scheduled";
                     const isCompletedToday = task.occurrenceState === "completed_today";
                     const sourceLabel = formatMobileSourceLabel(task, TASK_SOURCE_LABELS);
+                    const renderedVersion = getWorkspaceTaskEntryVersion(entries, task.id);
                     return (
                       <Pressable
                         key={task.id}
                         accessibilityRole="button"
                         accessibilityLabel={`查看任务详情：${displayTitle}`}
-                        onPress={() => setDetailTaskId(task.id)}
+                        onPress={() => openTaskDetail(task)}
                         style={({ pressed }) => ({
                           flexDirection: "row",
                           alignItems: "flex-start",
@@ -905,7 +956,7 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                             }
                             onPress={(e) => {
                               e.stopPropagation();
-                              setDetailTaskId(task.id);
+                              openTaskDetail(task);
                             }}
                             hitSlop={10}
                             style={{
@@ -933,7 +984,7 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                             accessibilityLabel={done ? `标记「${displayTitle}」为待办` : `完成「${displayTitle}」`}
                             onPress={(e) => {
                               e.stopPropagation();
-                              void handleToggleDone(task);
+                              void handleToggleDone(task.id, renderedVersion, task);
                             }}
                             hitSlop={10}
                             style={{
@@ -1173,7 +1224,7 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                           key={task.id}
                           accessibilityRole="button"
                           accessibilityLabel={`查看助理定时任务：${displayTitle}`}
-                          onPress={() => setDetailTaskId(task.id)}
+                          onPress={() => openTaskDetail(task)}
                           style={({ pressed }) => ({
                             flexDirection: "row",
                             alignItems: "center",
@@ -1278,7 +1329,9 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
             <Text style={{ fontSize: 12.5, color: p.muted, textAlign: "center" }}>
               {hasActiveFilter
                 ? "可一键重置筛选或显示已完成任务，查看当日其余排期。"
-                : "点下方按钮创建排期，任务会自动与电脑端日历双向同步。"}
+                : isDemoMode
+                  ? "本地演示日程，仅在本机体验；连接真实服务器后才会与电脑端跨设备同步。"
+                  : "点下方按钮创建排期，任务会自动与电脑端日历双向同步。"}
             </Text>
             <View style={{ flexDirection: "row", gap: 8 }}>
               {hasActiveFilter ? (
@@ -1451,7 +1504,7 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
                   <Pressable
                     key={task.id}
                     accessibilityRole="button"
-                    onPress={() => setDetailTaskId(task.id)}
+                    onPress={() => openTaskDetail(task)}
                     style={({ pressed }) => ({
                       flexDirection: "row",
                       alignItems: "center",
@@ -1483,6 +1536,10 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
           visible
           defaultDateKey={selectedDateKey}
           todayKey={todayKey}
+          demoMode={isDemoMode}
+          palette={p}
+          saveTask={(task) => updateWorkspaceItem(task.id, { kind: "task", value: task }, { expectedBase: 0, strict: true })}
+          ui={{ PocketButton, PocketInput, PocketSheet, Toggle }}
           onDismiss={() => setCreateOpen(false)}
           onCreated={(created) => {
             setCreateOpen(false);
@@ -1493,357 +1550,28 @@ export const MobileCalendarTab = memo(function MobileCalendarTab({
       ) : null}
 
       {/* Rich Task Detail Swipe-Down Sheet */}
-      {detailTask ? (
+      {effectiveDetailTask ? (
         <TaskDetailSheet
+          key={effectiveDetailTask.id}
           visible
-          task={detailTask}
+          task={effectiveDetailTask}
+          remoteDeleted={detailRemoteDeleted}
+          demoMode={isDemoMode}
           todayKey={todayKey}
-          onDismiss={() => setDetailTaskId(null)}
-          onDeleted={() => setDetailTaskId(null)}
+          onDismiss={() => {
+            setDetailTaskId(null);
+            setDetailTaskSnapshot(null);
+          }}
+          onDeleted={() => {
+            setDetailTaskId(null);
+            setDetailTaskSnapshot(null);
+          }}
           onError={onError}
         />
       ) : null}
     </>
   );
 });
-
-function NewCalendarTaskSheet({
-  visible,
-  defaultDateKey,
-  todayKey,
-  onDismiss,
-  onCreated,
-  onError,
-}: {
-  visible: boolean;
-  defaultDateKey: string;
-  todayKey: string;
-  onDismiss: () => void;
-  onCreated: (task: WorkspaceTask) => void;
-  onError: (msg: string) => void;
-}) {
-  const p = usePalette();
-  const [title, setTitle] = useState("");
-  const [dateKey, setDateKey] = useState(defaultDateKey);
-  const [scheduledTime, setScheduledTime] = useState("");
-  const [priority, setPriority] = useState<TaskPriority>("p1");
-  const [executor, setExecutor] = useState<TaskExecutor>("human");
-  const [triggerAssistant, setTriggerAssistant] = useState(false);
-  const [goal, setGoal] = useState("");
-  const [notes, setNotes] = useState("");
-  const [saving, setSaving] = useState(false);
-  const [formErr, setFormErr] = useState<string | null>(null);
-
-  const quickDates = useMemo(
-    () => [
-      { label: "今天", value: todayKey },
-      { label: "明天", value: addDaysToDateKey(todayKey, 1) },
-      { label: "后天", value: addDaysToDateKey(todayKey, 2) },
-    ],
-    [todayKey],
-  );
-
-  const handleCreate = useCallback(async () => {
-    if (saving) return;
-    setFormErr(null);
-    let task: WorkspaceTask;
-    try {
-      task = buildNewWorkspaceTask({
-        title,
-        dateKey,
-        scheduledTime,
-        priority,
-        executor,
-        triggerAssistant: executor === "assistant" && triggerAssistant,
-        goal,
-        notes,
-      });
-    } catch (e) {
-      setFormErr((e as Error).message);
-      return;
-    }
-    setSaving(true);
-    try {
-      await updateWorkspaceItem(task.id, { kind: "task", value: task });
-      onCreated(task);
-    } catch (e) {
-      const msg = (e as Error).message || "创建任务失败";
-      setFormErr(msg);
-      onError(msg);
-    } finally {
-      setSaving(false);
-    }
-  }, [dateKey, executor, goal, notes, onCreated, onError, priority, saving, scheduledTime, title, triggerAssistant]);
-
-  return (
-    <PocketSheet
-      visible={visible}
-      onDismiss={onDismiss}
-      title="新建任务"
-      sub="同步至电脑端与云端任务日历 · 向下滑动关闭"
-      maxHeight="90%"
-      footer={
-        <View style={{ flexDirection: "row", gap: space.sm }}>
-          <PocketButton grow variant="ghost" onPress={onDismiss} disabled={saving}>
-            取消
-          </PocketButton>
-          <PocketButton grow variant="primary" icon="check" loading={saving} disabled={!title.trim()} onPress={() => void handleCreate()}>
-            创建任务
-          </PocketButton>
-        </View>
-      }
-    >
-      <View style={{ gap: space.md }}>
-        <View style={{ gap: 6 }}>
-          <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.muted }}>任务标题</Text>
-          <PocketInput
-            value={title}
-            onChangeText={setTitle}
-            placeholder="例如：审查 PR 并验证移动端日历同步"
-            autoFocus
-          />
-        </View>
-
-        <View style={{ gap: 6 }}>
-          <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.muted }}>排期日期</Text>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-            {quickDates.map((d) => {
-              const on = dateKey === d.value;
-              return (
-                <Pressable
-                  key={d.value}
-                  onPress={() => setDateKey(d.value)}
-                  style={{
-                    paddingHorizontal: 11,
-                    paddingVertical: 6,
-                    borderRadius: radius.pill,
-                    backgroundColor: on ? p.primary : p.surface2,
-                    borderWidth: on ? 0 : StyleSheet.hairlineWidth,
-                    borderColor: p.divider,
-                  }}
-                >
-                  <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: on ? p.onPrimary : p.ink }}>
-                    {d.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-          <PocketInput
-            icon="calendar-outline"
-            mono
-            value={dateKey}
-            onChangeText={setDateKey}
-            placeholder="YYYY-MM-DD"
-          />
-        </View>
-
-        <View style={{ gap: 6 }}>
-          <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.muted }}>时间段（可选）</Text>
-          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-            {QUICK_TIME_PRESETS.map((preset) => {
-              const on = scheduledTime === preset;
-              return (
-                <Pressable
-                  key={preset}
-                  onPress={() => setScheduledTime(on ? "" : preset)}
-                  style={{
-                    paddingHorizontal: 10,
-                    paddingVertical: 5,
-                    borderRadius: radius.pill,
-                    backgroundColor: on ? p.primary : p.surface2,
-                    borderWidth: on ? 0 : StyleSheet.hairlineWidth,
-                    borderColor: p.divider,
-                  }}
-                >
-                  <Text style={{ fontFamily: fonts.mono, fontSize: 12, color: on ? p.onPrimary : p.ink }}>
-                    {preset}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-          <PocketInput
-            icon="clock-outline"
-            mono
-            value={scheduledTime}
-            onChangeText={setScheduledTime}
-            placeholder="09:30 或 14:00-15:00"
-          />
-        </View>
-
-        <View style={{ gap: 6 }}>
-          <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.muted }}>优先级</Text>
-          <View style={{ flexDirection: "row", gap: 8 }}>
-            {TASK_PRIORITY_OPTIONS.map((opt) => {
-              const on = priority === opt.value;
-              return (
-                <Pressable
-                  key={opt.value}
-                  onPress={() => setPriority(opt.value)}
-                  style={{
-                    flex: 1,
-                    minHeight: 38,
-                    borderRadius: radius.pill,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    backgroundColor: on ? p.primary : p.surface2,
-                    borderWidth: on ? 0 : StyleSheet.hairlineWidth,
-                    borderColor: p.divider,
-                  }}
-                >
-                  <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: on ? p.onPrimary : p.ink }}>
-                    {opt.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        </View>
-
-        <View style={{ gap: 6 }}>
-          <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.muted }}>执行方</Text>
-          <View style={{ flexDirection: "row", gap: 8 }}>
-            {[
-              { value: "human" as const, label: "我来做" },
-              { value: "assistant" as const, label: "助理自动做" },
-            ].map((opt) => {
-              const on = executor === opt.value;
-              return (
-                <Pressable
-                  key={opt.value}
-                  accessibilityRole="button"
-                  accessibilityState={{ selected: on }}
-                  accessibilityLabel={`执行方：${opt.label}`}
-                  onPress={() => {
-                    setExecutor(opt.value);
-                    if (opt.value === "human") {
-                      setTriggerAssistant(false);
-                    } else {
-                      if (!scheduledTime.trim()) setScheduledTime("09:30");
-                      setTriggerAssistant(true);
-                    }
-                  }}
-                  style={{
-                    flex: 1,
-                    minHeight: 38,
-                    borderRadius: radius.pill,
-                    alignItems: "center",
-                    justifyContent: "center",
-                    backgroundColor: on ? (opt.value === "assistant" ? p.accentContainer : p.primary) : p.surface2,
-                    borderWidth: on ? (opt.value === "assistant" ? 1 : 0) : StyleSheet.hairlineWidth,
-                    borderColor: on && opt.value === "assistant" ? p.accentBorder : p.divider,
-                  }}
-                >
-                  <Text
-                    style={{
-                      fontFamily: fonts.bodyBold,
-                      fontSize: 12.5,
-                      color: on ? (opt.value === "assistant" ? p.accentText : p.onPrimary) : p.ink,
-                    }}
-                  >
-                    {opt.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-        </View>
-
-        {executor === "assistant" ? (
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: space.md,
-              padding: space.md,
-              borderRadius: radius.md,
-              backgroundColor: p.lavenderContainer,
-              borderWidth: StyleSheet.hairlineWidth,
-              borderColor: p.accentBorder,
-            }}
-          >
-            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.accentText }}>到点自动唤醒助理</Text>
-              <Text style={{ fontSize: 12, color: p.muted }}>
-                设置日期与时间后，到点将由助理自动巡检并汇报
-              </Text>
-            </View>
-            <Toggle
-              label="到点自动唤醒助理"
-              value={triggerAssistant}
-              onChange={(v) => {
-                setTriggerAssistant(v);
-                if (!v) setExecutor("human");
-              }}
-            />
-          </View>
-        ) : (
-          <View
-            style={{
-              padding: space.sm,
-              borderRadius: radius.md,
-              backgroundColor: p.surface2,
-              borderWidth: StyleSheet.hairlineWidth,
-              borderColor: p.divider,
-            }}
-          >
-            <Text style={{ fontSize: 12, color: p.muted }}>
-              当前为「我来做」，时间段仅作日程提醒，不触发助理自动执行。
-            </Text>
-          </View>
-        )}
-
-        <View style={{ gap: 6 }}>
-          <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.muted }}>目标（可选）</Text>
-          <PocketInput value={goal} onChangeText={setGoal} placeholder="希望达成的结果或验收标准" multiline />
-        </View>
-
-        <View style={{ gap: 6 }}>
-          <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.muted }}>详细备注（可选）</Text>
-          <TextInput
-            value={notes}
-            onChangeText={setNotes}
-            placeholder="补充上下文、步骤清单或关键链接"
-            placeholderTextColor={p.faint}
-            multiline
-            textAlignVertical="top"
-            style={{
-              minHeight: 88,
-              padding: space.md,
-              borderRadius: radius.md,
-              backgroundColor: p.surface2,
-              borderWidth: 1,
-              borderColor: p.divider,
-              color: p.ink,
-              fontFamily: fonts.body,
-              fontSize: 14.5,
-              lineHeight: 21,
-            }}
-          />
-        </View>
-
-        {formErr ? <Text style={{ color: p.error, fontSize: 13 }}>{formErr}</Text> : null}
-      </View>
-    </PocketSheet>
-  );
-}
-
-function isRedundantMobileReceiptText(
-  text: string,
-  receipt: NonNullable<NonNullable<WorkspaceTask["trace"]>["completionReceipt"]> | undefined,
-): boolean {
-  if (!receipt) return false;
-  const cleanText = text.trim();
-  const cleanSummary = receipt.summary.trim();
-  if (!cleanText || !cleanSummary) return false;
-  return (
-    cleanText === cleanSummary ||
-    (cleanText.startsWith("自动核销 · 来自") && cleanText.includes(cleanSummary)) ||
-    (cleanText.startsWith("已划掉日历事项。") && cleanText.includes(cleanSummary))
-  );
-}
 
 export function MobileTaskCompletionReceiptCard({
   task,
@@ -1886,6 +1614,8 @@ export function MobileTaskCompletionReceiptCard({
 export function TaskDetailSheet({
   visible,
   task,
+  remoteDeleted = false,
+  demoMode,
   todayKey,
   onDismiss,
   onDeleted,
@@ -1893,89 +1623,193 @@ export function TaskDetailSheet({
 }: {
   visible: boolean;
   task: WorkspaceTask;
+  remoteDeleted?: boolean;
+  demoMode?: boolean;
   todayKey: string;
   onDismiss: () => void;
   onDeleted: () => void;
   onError: (msg: string) => void;
 }) {
   const p = usePalette();
+  const liveEntry = useAssistantWorkspace((s) => s?.entries?.[`task:${task.id}`]);
+  const storeDemoMode = useAssistantWorkspace((s) => Boolean(s?.demoMode));
+  const isDemoMode = demoMode ?? storeDemoMode;
+  const currentEntryVersion = typeof liveEntry?.version === "number" ? liveEntry.version : undefined;
+  const liveRemoteTask = liveEntry && liveEntry.kind === "task" ? liveEntry.value : undefined;
+  const isRemoteDeleted = Boolean(remoteDeleted || (liveEntry && liveEntry.value === null));
   const [editing, setEditing] = useState(false);
-  const [title, setTitle] = useState(task.title);
-  const [goal, setGoal] = useState(task.goal ?? "");
-  const [notes, setNotes] = useState(task.notes ?? "");
-  const [dateKey, setDateKey] = useState(task.dateKey || "backlog");
-  const [scheduledTime, setScheduledTime] = useState(task.scheduledTime ?? "");
+  const [editDraft, setEditDraft] = useState<TaskEditDraft>(() => createTaskEditDraft(task));
+  const [retainedDraft, setRetainedDraft] = useState<RetainedTaskDraftRecord | null>(() => getRetainedTaskDraft(task.id));
   const [saving, setSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [formErr, setFormErr] = useState<string | null>(null);
+  const [editBaseVersion, setEditBaseVersion] = useState<number | undefined>(undefined);
+  const editBaseVersionRef = useRef<number | undefined>(undefined);
+  const deleteBaseVersionRef = useRef<number | undefined>(undefined);
+  const submitLockRef = useRef(createSingleFlightLock());
+  const draftEpochRef = useRef(0);
+  const editDrift = editing
+    ? isRemoteDeleted
+      ? "deleted"
+      : detectRemoteTaskDrift(liveEntry ? { [`task:${task.id}`]: liveEntry } : undefined, task.id, editBaseVersion)
+    : "none";
 
-  const resetEditDraft = useCallback(() => {
-    setTitle(task.title);
-    setGoal(task.goal ?? "");
-    setNotes(task.notes ?? "");
-    setDateKey(task.dateKey || "backlog");
-    setScheduledTime(task.scheduledTime ?? "");
-  }, [task.dateKey, task.goal, task.notes, task.scheduledTime, task.title]);
+  const patchEditDraft = useCallback((updater: (prev: TaskEditDraft) => TaskEditDraft) => {
+    draftEpochRef.current += 1;
+    setEditDraft(updater);
+  }, []);
+
+  const resetEditDraft = useCallback((source: WorkspaceTask = task) => {
+    draftEpochRef.current += 1;
+    setEditDraft(createTaskEditDraft(source));
+  }, [task]);
+
+  const exitEditingClean = useCallback(() => {
+    editBaseVersionRef.current = undefined;
+    setEditBaseVersion(undefined);
+    setFormErr(null);
+    clearRetainedTaskDraft(task.id);
+    setRetainedDraft(null);
+    setEditing(false);
+  }, [task.id]);
+
+  const handleDismissSheet = useCallback(() => {
+    if (editing && (isTaskEditDraftDirty(task, editDraft) || editDrift !== "none" || isRemoteDeleted || Boolean(formErr))) {
+      const saved: RetainedTaskDraftRecord = {
+        taskId: task.id,
+        baseVersion: editBaseVersionRef.current,
+        draft: editDraft,
+        reason: isRemoteDeleted || editDrift === "deleted" ? "deleted" : editDrift === "updated" ? "conflict" : "unsaved",
+        savedAt: Date.now(),
+      };
+      saveRetainedTaskDraft(saved);
+      setRetainedDraft(saved);
+    }
+    setEditing(false);
+    onDismiss();
+  }, [editDraft, editDrift, editing, formErr, isRemoteDeleted, onDismiss, task]);
 
   const applyQuickPatch = useCallback(
     async (patch: Parameters<typeof applyWorkspaceTaskPatch>[1]) => {
-      if (saving) return;
+      if (!submitLockRef.current.tryAcquire()) return;
       setFormErr(null);
       setSaving(true);
       try {
         const next = applyWorkspaceTaskPatch(task, patch);
-        await updateWorkspaceItem(task.id, { kind: "task", value: next });
+        await updateWorkspaceItem(
+          task.id,
+          { kind: "task", value: next },
+          { expectedBase: currentEntryVersion, requireExisting: true, strict: true },
+        );
       } catch (e) {
         const msg = (e as Error).message || "保存失败";
         setFormErr(msg);
         onError(msg);
       } finally {
         setSaving(false);
+        submitLockRef.current.release();
       }
     },
-    [onError, saving, task],
+    [currentEntryVersion, onError, task],
   );
 
   const handleSaveEdit = useCallback(async () => {
-    if (saving) return;
+    if (!submitLockRef.current.tryAcquire()) return;
     setFormErr(null);
     let next: WorkspaceTask;
     try {
-      next = applyWorkspaceTaskPatch(task, {
-        title,
-        goal,
-        notes,
-        dateKey,
-        scheduledTime,
-        ...(resolveTaskExecutor(task) === "human" ? { executor: "human" as const, triggerAssistant: false } : {}),
-      });
+      next = applyWorkspaceTaskPatch(task, buildPatchFromTaskEditDraft(editDraft));
     } catch (e) {
       setFormErr((e as Error).message);
+      submitLockRef.current.release();
       return;
     }
+    const submittedEpoch = draftEpochRef.current;
     setSaving(true);
     try {
-      await updateWorkspaceItem(task.id, { kind: "task", value: next });
-      setEditing(false);
+      await updateWorkspaceItem(
+        task.id,
+        { kind: "task", value: next },
+        { expectedBase: editBaseVersionRef.current, requireExisting: true, strict: true },
+      );
+      clearRetainedTaskDraft(task.id);
+      setRetainedDraft(null);
+      if (draftEpochRef.current === submittedEpoch) {
+        editBaseVersionRef.current = undefined;
+        setEditBaseVersion(undefined);
+        setEditing(false);
+      } else {
+        const latestV = getWorkspaceTaskEntryVersion(useAssistantWorkspace.getState?.()?.entries, task.id);
+        editBaseVersionRef.current = latestV;
+        setEditBaseVersion(latestV);
+      }
     } catch (e) {
       const msg = (e as Error).message || "更新任务失败";
       setFormErr(msg);
       onError(msg);
     } finally {
       setSaving(false);
+      submitLockRef.current.release();
     }
-  }, [dateKey, goal, notes, onError, saving, scheduledTime, task, title]);
+  }, [editDraft, onError, task]);
 
-  const handleDelete = useCallback(async () => {
-    setConfirmDelete(false);
+  const handleSaveAsNewTask = useCallback(async () => {
+    if (!submitLockRef.current.tryAcquire()) return;
+    setFormErr(null);
+    let fresh: WorkspaceTask;
+    try {
+      fresh = buildNewWorkspaceTask({
+        title: editDraft.title,
+        goal: editDraft.goal,
+        notes: editDraft.notes,
+        dateKey: editDraft.dateKey,
+        scheduledTime: editDraft.scheduledTime,
+        status: editDraft.status,
+        priority: editDraft.priority,
+        executor: editDraft.executor,
+        triggerAssistant: editDraft.executor === "assistant" && editDraft.triggerAssistant,
+      });
+    } catch (e) {
+      setFormErr((e as Error).message);
+      submitLockRef.current.release();
+      return;
+    }
     setSaving(true);
     try {
-      await updateWorkspaceItem(task.id, { kind: "task", value: null });
-      onDeleted();
+      await updateWorkspaceItem(fresh.id, { kind: "task", value: fresh }, { expectedBase: 0, strict: true });
+      exitEditingClean();
+      onDismiss();
     } catch (e) {
-      onError((e as Error).message || "删除任务失败");
+      const msg = (e as Error).message || "另存为新任务失败";
+      setFormErr(msg);
+      onError(msg);
     } finally {
       setSaving(false);
+      submitLockRef.current.release();
+    }
+  }, [editDraft, exitEditingClean, onDismiss, onError]);
+
+  const handleDelete = useCallback(async () => {
+    if (!submitLockRef.current.tryAcquire()) return;
+    setConfirmDelete(false);
+    setFormErr(null);
+    setSaving(true);
+    try {
+      await updateWorkspaceItem(
+        task.id,
+        { kind: "task", value: null },
+        { expectedBase: deleteBaseVersionRef.current, requireExisting: true, strict: true },
+      );
+      deleteBaseVersionRef.current = undefined;
+      clearRetainedTaskDraft(task.id);
+      onDeleted();
+    } catch (e) {
+      const msg = (e as Error).message || "删除任务失败";
+      setFormErr(msg);
+      onError(msg);
+    } finally {
+      setSaving(false);
+      submitLockRef.current.release();
     }
   }, [onDeleted, onError, task.id]);
 
@@ -1995,6 +1829,13 @@ export function TaskDetailSheet({
       visibleTraceMessages.length > 0,
   );
   const detailExecutor = resolveTaskExecutor(task);
+  const activeStatus = editing ? editDraft.status : task.status;
+  const activePriority = editing ? editDraft.priority : task.priority;
+  const activeExecutor = editing ? editDraft.executor : detailExecutor;
+  const activeDateKey = editing ? editDraft.dateKey : task.dateKey;
+  const activeScheduledTime = editing ? editDraft.scheduledTime : task.scheduledTime;
+  const activeTriggerAssistant = editing ? editDraft.triggerAssistant : Boolean(task.triggerAssistant);
+  const remoteComparisonTask = liveRemoteTask ?? task;
   const detailDisplayTitle = formatTaskDisplayTitle(task);
   const detailRecurrenceBadge = detailExecutor === "assistant" ? formatMobileRecurrenceBadge(task) : null;
   const detailSourceLabel = formatMobileSourceLabel(task, TASK_SOURCE_LABELS);
@@ -2003,18 +1844,26 @@ export function TaskDetailSheet({
     <>
       <PocketSheet
         visible={visible && !confirmDelete}
-        onDismiss={onDismiss}
+        onDismiss={handleDismissSheet}
         title="任务详情"
-        sub={`${detailSourceLabel}${detailRecurrenceBadge ? ` · ${detailRecurrenceBadge}` : ""} · ${taskStatusLabel(task.status)}`}
+        sub={`${detailSourceLabel}${detailRecurrenceBadge ? ` · ${detailRecurrenceBadge}` : ""} · ${taskStatusLabel(activeStatus)}`}
         maxHeight="92%"
         headerRight={
           <Pressable
             accessibilityRole="button"
             accessibilityLabel={editing ? "取消编辑" : "编辑任务"}
+            disabled={saving}
             onPress={() => {
               setFormErr(null);
-              if (!editing) resetEditDraft();
-              setEditing((v) => !v);
+              if (!editing) {
+                const lockedV = currentEntryVersion ?? getWorkspaceTaskEntryVersion(useAssistantWorkspace.getState?.()?.entries, task.id);
+                editBaseVersionRef.current = lockedV;
+                setEditBaseVersion(lockedV);
+                resetEditDraft(task);
+                setEditing(true);
+              } else {
+                exitEditingClean();
+              }
             }}
             style={({ pressed }) => ({
               paddingHorizontal: 11,
@@ -2031,10 +1880,10 @@ export function TaskDetailSheet({
         footer={
           editing ? (
             <View style={{ flexDirection: "row", gap: space.sm }}>
-              <PocketButton grow variant="ghost" disabled={saving} onPress={() => setEditing(false)}>
+              <PocketButton grow variant="ghost" disabled={saving} onPress={exitEditingClean}>
                 放弃
               </PocketButton>
-              <PocketButton grow variant="primary" icon="check" loading={saving} disabled={!title.trim()} onPress={() => void handleSaveEdit()}>
+              <PocketButton grow variant="primary" icon="check" loading={saving} disabled={!editDraft.title.trim()} onPress={() => void handleSaveEdit()}>
                 保存修改
               </PocketButton>
             </View>
@@ -2044,8 +1893,11 @@ export function TaskDetailSheet({
                 grow
                 variant="danger"
                 icon="trash-can-outline"
-                disabled={saving}
-                onPress={() => setConfirmDelete(true)}
+                disabled={saving || isRemoteDeleted}
+                onPress={() => {
+                  deleteBaseVersionRef.current = currentEntryVersion ?? getWorkspaceTaskEntryVersion(useAssistantWorkspace.getState?.()?.entries, task.id);
+                  setConfirmDelete(true);
+                }}
               >
                 删除任务
               </PocketButton>
@@ -2054,6 +1906,7 @@ export function TaskDetailSheet({
                 variant="primary"
                 icon={task.status === "done" ? "undo" : "check"}
                 loading={saving}
+                disabled={isRemoteDeleted}
                 onPress={() => void applyQuickPatch({ status: toggleTaskDoneStatus(task.status) })}
               >
                 {task.status === "done" ? "重新打开" : "标记完成"}
@@ -2063,11 +1916,71 @@ export function TaskDetailSheet({
         }
       >
         <View style={{ gap: space.md }}>
+          {!editing && retainedDraft ? (
+            <View style={{ padding: space.sm, borderRadius: radius.sm, backgroundColor: p.warnContainer, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider, gap: 6 }}>
+              <Text style={{ fontSize: 12.5, color: p.ink }}>
+                检测到上次未保存草稿（「{retainedDraft.draft.title || task.title}」），可恢复继续编辑或丢弃。
+              </Text>
+              <View style={{ flexDirection: "row", gap: 8 }}>
+                <PocketButton
+                  size="sm"
+                  variant="primary"
+                  onPress={() => {
+                    editBaseVersionRef.current = retainedDraft.baseVersion;
+                    setEditBaseVersion(retainedDraft.baseVersion);
+                    draftEpochRef.current += 1;
+                    setEditDraft({ ...retainedDraft.draft });
+                    setRetainedDraft(null);
+                    setEditing(true);
+                  }}
+                >
+                  恢复未保存草稿
+                </PocketButton>
+                <PocketButton
+                  size="sm"
+                  variant="ghost"
+                  onPress={() => {
+                    clearRetainedTaskDraft(task.id);
+                    setRetainedDraft(null);
+                  }}
+                >
+                  丢弃草稿
+                </PocketButton>
+              </View>
+            </View>
+          ) : null}
+          {isRemoteDeleted || editDrift !== "none" ? (
+            <View style={{ padding: space.sm, borderRadius: radius.sm, backgroundColor: p.errorContainer, borderWidth: StyleSheet.hairlineWidth, borderColor: p.errorBorder, gap: 6 }}>
+              <Text style={{ fontSize: 12.5, color: p.error }}>
+                {isRemoteDeleted || editDrift === "deleted"
+                  ? "该任务已被其他端删除，你的编辑草稿已保留（不会自动覆盖旧记录）。"
+                  : "该任务已被其他端更新（版本冲突），未覆盖对方修改；你的编辑草稿已保留。"}
+              </Text>
+              {editing && editDrift === "updated" ? (
+                <Text style={{ fontSize: 12, color: p.ink }}>
+                  远端最新：{remoteComparisonTask.title} · {taskStatusLabel(remoteComparisonTask.status)} · {taskPriorityShort(remoteComparisonTask.priority)}
+                  {remoteComparisonTask.notes ? ` · 备注：${remoteComparisonTask.notes}` : ""}
+                </Text>
+              ) : null}
+              {editing ? (
+                <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+                  <PocketButton size="sm" variant="primary" loading={saving} disabled={!editDraft.title.trim()} onPress={() => void handleSaveAsNewTask()}>
+                    另存为新任务
+                  </PocketButton>
+                  {editDrift === "updated" ? (
+                    <PocketButton size="sm" variant="ghost" disabled={saving} onPress={exitEditingClean}>
+                      采用远端最新
+                    </PocketButton>
+                  ) : null}
+                </View>
+              ) : null}
+            </View>
+          ) : null}
           {/* Title block */}
           {editing ? (
             <View style={{ gap: 6 }}>
               <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.muted }}>标题</Text>
-              <PocketInput value={title} onChangeText={setTitle} placeholder="任务标题" />
+              <PocketInput value={editDraft.title} onChangeText={(v) => patchEditDraft((d) => ({ ...d, title: v }))} editable={!saving} placeholder="任务标题" />
             </View>
           ) : (
             <Text selectable style={{ fontFamily: fonts.bodyBold, fontSize: 19, lineHeight: 26, color: p.ink }}>
@@ -2080,12 +1993,15 @@ export function TaskDetailSheet({
             <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.muted }}>状态</Text>
             <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
               {TASK_STATUS_OPTIONS.map((st) => {
-                const on = task.status === st.value;
+                const on = activeStatus === st.value;
                 return (
                   <Pressable
                     key={st.value}
-                    disabled={saving}
-                    onPress={() => void applyQuickPatch({ status: st.value })}
+                    disabled={saving || (!editing && isRemoteDeleted)}
+                    onPress={() => {
+                      if (editing) patchEditDraft((d) => ({ ...d, status: st.value }));
+                      else void applyQuickPatch({ status: st.value });
+                    }}
                     style={{
                       paddingHorizontal: 12,
                       paddingVertical: 7,
@@ -2109,12 +2025,15 @@ export function TaskDetailSheet({
             <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.muted }}>优先级</Text>
             <View style={{ flexDirection: "row", gap: 8 }}>
               {TASK_PRIORITY_OPTIONS.map((pr) => {
-                const on = task.priority === pr.value;
+                const on = activePriority === pr.value;
                 return (
                   <Pressable
                     key={pr.value}
-                    disabled={saving}
-                    onPress={() => void applyQuickPatch({ priority: pr.value })}
+                    disabled={saving || (!editing && isRemoteDeleted)}
+                    onPress={() => {
+                      if (editing) patchEditDraft((d) => ({ ...d, priority: pr.value }));
+                      else void applyQuickPatch({ priority: pr.value });
+                    }}
                     style={{
                       flex: 1,
                       minHeight: 36,
@@ -2143,15 +2062,19 @@ export function TaskDetailSheet({
                 { value: "human" as const, label: "我来做" },
                 { value: "assistant" as const, label: "助理自动做" },
               ].map((opt) => {
-                const on = detailExecutor === opt.value;
+                const on = activeExecutor === opt.value;
                 return (
                   <Pressable
                     key={opt.value}
                     accessibilityRole="button"
                     accessibilityState={{ selected: on }}
                     accessibilityLabel={`任务执行方：${opt.label}`}
-                    disabled={saving}
+                    disabled={saving || (!editing && isRemoteDeleted)}
                     onPress={() => {
+                      if (editing) {
+                        patchEditDraft((d) => applyExecutorToEditDraft(d, opt.value));
+                        return;
+                      }
                       if (opt.value === "human") {
                         void applyQuickPatch({ executor: "human", triggerAssistant: false });
                       } else if (task.dateKey !== "backlog") {
@@ -2207,14 +2130,14 @@ export function TaskDetailSheet({
                 <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>排期与自动唤醒</Text>
               </View>
               <Text style={{ fontFamily: fonts.mono, fontSize: 12, color: p.muted }}>
-                {task.dateKey || "待排期"}{task.scheduledTime ? ` · ${task.scheduledTime}` : ""}
+                {activeDateKey || "待排期"}{activeScheduledTime ? ` · ${activeScheduledTime}` : ""}
               </Text>
             </View>
 
             {editing ? (
               <View style={{ gap: 8 }}>
-                <PocketInput icon="calendar-outline" mono value={dateKey} onChangeText={setDateKey} placeholder="YYYY-MM-DD" />
-                <PocketInput icon="clock-outline" mono value={scheduledTime} onChangeText={setScheduledTime} placeholder="HH:MM 或 HH:MM-HH:MM" />
+                <PocketInput icon="calendar-outline" mono value={editDraft.dateKey} onChangeText={(v) => patchEditDraft((d) => ({ ...d, dateKey: v }))} editable={!saving} placeholder="YYYY-MM-DD" />
+                <PocketInput icon="clock-outline" mono value={editDraft.scheduledTime} onChangeText={(v) => patchEditDraft((d) => ({ ...d, scheduledTime: v }))} editable={!saving} placeholder="HH:MM 或 HH:MM-HH:MM" />
               </View>
             ) : (
               <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
@@ -2228,7 +2151,7 @@ export function TaskDetailSheet({
                   return (
                     <Pressable
                       key={q.label}
-                      disabled={saving || active}
+                      disabled={saving || active || isRemoteDeleted}
                       onPress={() => void applyQuickPatch({ dateKey: q.dk })}
                       style={{
                         paddingHorizontal: 10,
@@ -2248,8 +2171,8 @@ export function TaskDetailSheet({
               </View>
             )}
 
-            {detailExecutor === "assistant" ? (() => {
-              const isBacklogTask = !task.dateKey || task.dateKey === "backlog";
+            {activeExecutor === "assistant" ? (() => {
+              const isBacklogTask = !activeDateKey || activeDateKey === "backlog";
               return (
                 <View
                   style={{
@@ -2267,22 +2190,26 @@ export function TaskDetailSheet({
                     <Text style={{ fontSize: 11.5, color: p.muted }}>
                       {isBacklogTask
                         ? "待排期任务需先指定具体日期和时间，才能开启到点自动执行"
-                        : task.lastTriggeredAt
+                        : !editing && task.lastTriggeredAt
                           ? `上次唤醒：${formatFullTimestamp(task.lastTriggeredAt)}`
-                          : task.triggerAssistant
-                            ? typeof task.triggerAt === "number"
+                          : activeTriggerAssistant
+                            ? !editing && typeof task.triggerAt === "number"
                               ? `将于 ${formatFullTimestamp(task.triggerAt)} 唤醒助理`
-                              : task.scheduledTime
-                                ? `将于 ${task.dateKey} ${task.scheduledTime} 唤醒助理`
+                              : activeScheduledTime
+                                ? `将于 ${activeDateKey} ${activeScheduledTime} 唤醒助理`
                                 : "请补充具体时间（HH:MM）以触发定时唤醒"
                             : "开启后将按设定日期与时间自动检查并汇报"}
                     </Text>
                   </View>
                   <Toggle
                     label="到点自动唤醒助理"
-                    value={Boolean(task.triggerAssistant) && !isBacklogTask}
-                    disabled={saving || isBacklogTask}
-                    onChange={(v) =>
+                    value={activeTriggerAssistant && !isBacklogTask}
+                    disabled={saving || isBacklogTask || (!editing && isRemoteDeleted)}
+                    onChange={(v) => {
+                      if (editing) {
+                        patchEditDraft((d) => applyTriggerToggleToEditDraft(d, v));
+                        return;
+                      }
                       void applyQuickPatch(
                         v
                           ? {
@@ -2291,8 +2218,8 @@ export function TaskDetailSheet({
                               triggerAssistant: true,
                             }
                           : { executor: "human", triggerAssistant: false },
-                      )
-                    }
+                      );
+                    }}
                   />
                 </View>
               );
@@ -2325,10 +2252,11 @@ export function TaskDetailSheet({
             <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>目标与详细说明</Text>
             {editing ? (
               <View style={{ gap: 10 }}>
-                <PocketInput value={goal} onChangeText={setGoal} placeholder="任务目标" multiline />
+                <PocketInput value={editDraft.goal} onChangeText={(v) => patchEditDraft((d) => ({ ...d, goal: v }))} editable={!saving} placeholder="任务目标" multiline />
                 <TextInput
-                  value={notes}
-                  onChangeText={setNotes}
+                  value={editDraft.notes}
+                  onChangeText={(v) => patchEditDraft((d) => ({ ...d, notes: v }))}
+                  editable={!saving}
                   placeholder="详细备注、清单或上下文"
                   placeholderTextColor={p.faint}
                   multiline
@@ -2449,7 +2377,11 @@ export function TaskDetailSheet({
         visible={confirmDelete}
         onDismiss={() => setConfirmDelete(false)}
         title="删除这条任务？"
-        body={`「${task.title}」将从本机与电脑端日历同步删除，无法恢复。`}
+        body={
+          isDemoMode
+            ? `「${task.title}」将从本地演示日历移除，不会影响真实电脑。`
+            : `「${task.title}」将从本机与电脑端日历同步删除，无法恢复。`
+        }
         actions={[
           { label: "取消", tone: "ghost", onPress: () => setConfirmDelete(false) },
           { label: "删除", tone: "danger", onPress: () => void handleDelete() },

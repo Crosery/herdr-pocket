@@ -148,7 +148,14 @@ test("palette Agent rows group by live status like the sidebar, with age, comput
     agent({ key: "a-idle", title: "整理文档", status: "idle", statusSince: NOW - 3 * 3600_000 }),
     agent({ key: "z1", harness: "zsh", title: "zsh", isShell: true, cwd: "/Users/someone/work/app", status: "working", statusSince: NOW - 5 * 60_000 }),
     agent({ key: "z2", harness: "zsh", title: "zsh", isShell: true, cwd: "/home/someone/src/api", deviceId: "remote", status: "working", statusSince: NOW - 2 * 60_000 }),
-    agent({ key: "b1", harness: "codex", title: "修复登录", status: "blocked", statusSince: NOW - 30_000 }),
+    agent({
+      key: "b1",
+      harness: "codex",
+      title: "修复登录",
+      status: "blocked",
+      interaction: { kind: "permission", source: "terminal", prompt: "确认登录方案？" },
+      statusSince: NOW - 30_000,
+    }),
   ];
   const rows = buildPaletteAgentEntries(list, devices, { localHostId: "local", now: NOW, pageNumberOf: (a) => (a.key === "b1" ? 2 : null) });
   assert.deepEqual(rows.map((r) => r.group), ["待处理", "运行中", "运行中", "空闲"]);
@@ -169,7 +176,13 @@ test("palette Agent rows group by live status like the sidebar, with age, comput
 
 test("palette search filters across title, space, host, vendor, cwd and status words; jump mode keeps agents + tabs", () => {
   const list = [
-    agent({ key: "b1", harness: "codex", title: "修复登录", status: "blocked" }),
+    agent({
+      key: "b1",
+      harness: "codex",
+      title: "修复登录",
+      status: "blocked",
+      interaction: { kind: "permission", source: "terminal", prompt: "确认登录方案？" },
+    }),
     agent({ key: "z2", harness: "zsh", title: "zsh", isShell: true, cwd: "/home/someone/src/api", deviceId: "remote", status: "working" }),
     agent({ key: "i1", title: "写周报", status: "idle" }),
   ];

@@ -145,8 +145,10 @@ export function useInvitation(kind: DeviceKind, open = true) {
   const issue = useCallback(() => setGeneration(n => n + 1), []);
   const scope = JSON.stringify([server, deviceId, kind, generation, open]);
   const [result, setResult] = useState<{scope: string; pair?: PairCode; qr?: string; error?: string}>();
+  const isDemo = isMockServer(server);
   useEffect(() => {
     if (!open || !server) { setResult(undefined); return; }
+    if (isDemo) { setResult({ scope }); return; }
     let active = true;
     const token = getActiveToken();
     void (async () => {
@@ -159,6 +161,10 @@ export function useInvitation(kind: DeviceKind, open = true) {
         getLocal: getLocalPairCode,
       });
       if (!active) return;
+      if (pair.link.startsWith("demo://")) {
+        setResult({ scope, pair });
+        return;
+      }
       const QRCode = await import("qrcode");
       const qr = await QRCode.toDataURL(pair.link, { width: 400, margin: 1, color: { dark: "#2B2236", light: "#FFFFFF" } });
       if (active) setResult({ scope, pair, qr });
@@ -166,13 +172,13 @@ export function useInvitation(kind: DeviceKind, open = true) {
       if (active) setResult({scope, error: "无法生成配对码，请检查连接后重试"});
     });
     return () => { active = false; };
-  }, [server, scope, kind, open]);
+  }, [server, scope, kind, open, isDemo]);
   const current = result?.scope === scope ? result : undefined;
   const pair = current?.pair;
   const left = useCountdown(pair?.expiresAt ?? null);
   const expired = !!pair && left <= 0;
   const remaining = expired ? "已过期" : `还剩 ${mmss(left)}`;
-  return { server, pair, qr: current?.qr, error: current?.error, loading: !!server && open && !current, issue, expired, remaining };
+  return { server, isDemo: isDemo || Boolean(pair?.link?.startsWith("demo://")), pair, qr: current?.qr, error: current?.error, loading: !!server && !isDemo && open && !current, issue, expired, remaining };
 }
 
 export function PairPhonePanel({
@@ -186,7 +192,7 @@ export function PairPhonePanel({
 }) {
   const toast = useToast();
   const link = liveStore.use((s) => s.link);
-  const { server, pair, qr, error, loading, issue, expired, remaining } = useInvitation("viewer");
+  const { server, isDemo, pair, qr, error, loading, issue, expired, remaining } = useInvitation("viewer");
   const deviceId = settingsStore.use(s => s.deviceId);
   const devices = liveStore.use(s => s.devices);
   const matched = matchedViewer(Object.values(devices), pair?.invitationId, deviceId);
@@ -242,6 +248,23 @@ export function PairPhonePanel({
     );
   }
 
+  if (isDemo) {
+    return (
+      <div className="stack" data-testid="pair-demo-notice" role="status" style={{ alignItems: "center", textAlign: "center", padding: "12px 0", gap: 10 }}>
+        <Smartphone size={28} />
+        <div style={{ fontWeight: 800 }}>演示模式（模拟，不会连接真实设备）</div>
+        <div className="muted" style={{ maxWidth: 360 }}>
+          当前处于本地离线演示环境，不会生成可扫码的真实配对码或链接。连接你自己的真实中转服务器后，即可扫码接入手机或其他电脑。
+        </div>
+        {onNeedRelay ? (
+          <PocketButton variant="primary" onClick={onNeedRelay}>
+            去连接真实服务器
+          </PocketButton>
+        ) : null}
+      </div>
+    );
+  }
+
   return (
     <div className="pair-phone">
       <div className={`pair-qr${expired || loading ? " dim" : ""}`}>
@@ -262,8 +285,8 @@ export function PairPhonePanel({
         {pair ? (
           <div>
             <div className="faint">配对码</div>
-            <div className="pair-code mono">{pair.code}</div>
-            <div className="faint num">{remaining}</div>
+            <div className="pair-code mono num" style={{ fontVariantNumeric: "tabular-nums" }}>{pair.code}</div>
+            <div className="faint num" style={{ fontVariantNumeric: "tabular-nums" }}>{remaining}</div>
           </div>
         ) : null}
         {error ? <div className="inline-alert">{error}</div> : null}

@@ -21,6 +21,7 @@ import { GOAL_MODE_MAX_ROUNDS } from "./goalLoop.ts";
 import type { Occasion } from "./prompts.ts";
 import { computeNextScheduledOccurrence } from "./scheduledDispatch.ts";
 import { clip, noEmoji, oneLine } from "./speech.ts";
+import { detectUnverifiedCompletionClaim } from "./proactivePromiseLedger.ts";
 import { timeZone, utcOffset, zonedDateKey, zonedDateTimeToEpochMs } from "./timezone.ts";
 
 /** Base non-text tool rounds (call / woken / review). */
@@ -109,7 +110,12 @@ export function resolveTurnRoundBudget(opts: {
 export function promisesLookWithoutTools(text: string): boolean {
   const s = text.trim();
   if (!s || s.length > 200) return false;
-  return /(?:我先?|现在|这就|马上|我去|我来|帮你)(?:去|先|把|给)?[^。！？\n]{0,20}(?:看看|看下|看一眼|读一遍|读一下|查一下|查查|翻一下|翻翻)/.test(s);
+  return /(?:我先?|现在|这就|马上|我去|我来|帮你)(?:去|先|把|给)?[^。！？\n]{0,20}(?:看看|看下|看一下|看一眼|读一遍|读一下|查一下|查查|翻一下|翻翻)/.test(s);
+}
+
+/** Returns true when assistant prose falsely claims prior inspection/handling without tool receipts. */
+export function claimsCompletionWithoutTools(text: string): boolean {
+  return Boolean(detectUnverifiedCompletionClaim(text));
 }
 
 /** Canonical silent-exit tokens that suppress user-visible chat output cleanly. */
@@ -621,13 +627,17 @@ export function buildCalendarTaskFromInput(
       throw new Error(`trigger_at 不是合法 ISO 时间，例如 2026-12-14T09:30:00${utcOffset(now)}`);
     }
     triggerAt = Math.round(parsed);
-  } else if (recurrence) {
+  }
+  if (!rawDate && triggerAt !== undefined) {
+    dateKey = zonedDateKey(triggerAt);
+  }
+  if (triggerAt === undefined && recurrence) {
     const occ = computeNextScheduledOccurrence(recurrence, now, rawSched || "09:00");
     if (!occ) throw new Error("周期规则在未来 400 天内没有可触发的时间点，请检查 Cron 或排除日期");
     dateKey = occ.dateKey;
     rawSched = occ.scheduledTime;
     triggerAt = occ.triggerAt;
-  } else if (rawSched && dateKey !== "backlog") {
+  } else if (triggerAt === undefined && rawSched && dateKey !== "backlog") {
     const resolved = zonedDateTimeToEpochMs(dateKey, rawSched);
     if (resolved === null || !Number.isSafeInteger(resolved) || resolved < 0) {
       throw new Error(`排期时间 ${dateKey} ${rawSched} 在当前时区（${timeZone()}）不存在或超出有效时间戳范围，请调整时间或传精确 ISO trigger_at`);

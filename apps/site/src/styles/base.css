@@ -61,7 +61,8 @@ input {
 }
 
 :is(button, a):active:not(:disabled) {
-  opacity: 0.76;
+  opacity: 0.86;
+  transform: scale(0.985);
 }
 
 h1,
@@ -85,7 +86,7 @@ kbd {
 }
 
 :where(button, a, [tabindex]):focus-visible {
-  outline: 2px solid var(--rose);
+  outline: 2px solid var(--brand);
   outline-offset: 3px;
   border-radius: 8px;
 }
@@ -429,14 +430,18 @@ html.has-webgl .atmo-rails {
 }
 
 .btn-primary {
-  background: var(--accent);
+  background: var(--brand);
   color: var(--accent-ink);
-  box-shadow: 0 1px #ffffff24 inset, 0 12px 26px -12px #0a0c1080;
+  box-shadow:
+    0 1px rgba(255, 255, 255, 0.2) inset,
+    0 12px 26px -12px rgba(15, 118, 110, 0.45);
 }
 
 .btn-primary:hover {
-  background: var(--accent-hover);
-  box-shadow: 0 1px #ffffff2e inset, 0 16px 32px -12px #0a0c1094;
+  background: var(--brand-hover);
+  box-shadow:
+    0 1px rgba(255, 255, 255, 0.26) inset,
+    0 16px 32px -12px rgba(15, 118, 110, 0.56);
 }
 
 .btn-glass {
@@ -531,8 +536,8 @@ html.has-webgl .atmo-rails {
 
 .enlarge:not(:disabled):hover,
 #vendor-toggle:hover {
-  color: var(--key);
-  background: #762a3a0c;
+  color: var(--brand);
+  background: var(--brand-soft);
 }
 
 .ink-art {

@@ -121,6 +121,15 @@ export class ProjectBotRuntime {
 
   getOverviewLlmCalls(): number { return this.overviewLlmCalls; }
   collabProviders() { return this.services.models?.providerLabels?.() ?? []; }
+  /** Resolves an isolated LLM (including ACP-backed follow-main or pinned model) for a project bot. */
+  resolveBotLlm(projectId: string): Llm | null {
+    const bot = this.store.getBot(projectId);
+    if (!bot || bot.enabled === false) return null;
+    if (this.services.models) {
+      try { return collabBotModel(bot, this.services.models, randomUUID()); } catch { return null; }
+    }
+    return this.getAdvisorLlm?.() ?? null;
+  }
   listBots(): { bots: ProjectBotRecord[]; activeProjectId: string | null } { return { bots: this.store.listBots(), activeProjectId: this.store.getActiveProjectId() }; }
   getBot(projectId: string): ProjectBotRecord | null { return this.store.getBot(projectId); }
   createBot(input: CreateProjectBotInput): ProjectBotRecord { return this.store.createBot(input); }

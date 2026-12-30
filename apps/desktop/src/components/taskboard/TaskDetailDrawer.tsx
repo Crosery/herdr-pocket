@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   AlertTriangle, ArrowUpRight, Bot, Check, CheckCircle2, Clock, Cloud, CloudOff, Copy, Edit3, ExternalLink,
-  Eye, FileText, GitBranch, Hash, RefreshCw, Send, Sparkles, Target, Trash2, User, X,
+  Eye, FileText, GitBranch, Hash, RefreshCw, Sparkles, Trash2, User, X,
 } from "lucide-react";
 import type { Agent, Device, GovernanceItemSummary, TaskExecutor } from "@herdr-pocket/protocol";
 import { copyToClipboard, openExternalUrl } from "../../lib/bridge";
@@ -10,9 +10,14 @@ import { RichMarkdown } from "../../lib/markdown";
 import type { BoardSync, TaskCard, TaskPriority, TaskStatus } from "../../lib/taskBoardStore";
 import { type DetailDraftState, type DetailEditableField, type TaskTraceSyncPresentation } from "../../lib/taskSyncUi";
 import { VendorIcon } from "../MascotAndVendor";
-import { PocketBadge, PocketButton, PocketIconButton, PocketInput, PocketModal, PocketSelect, PocketTextarea, useToast } from "../PocketUI";
+import { PocketBadge, PocketButton, PocketIconButton, PocketInput, PocketModal, PocketTextarea, useToast } from "../PocketUI";
 import { GovernanceAuditBadge } from "./GovernanceAuditBadge";
 import { MiniDatePicker } from "./MiniDatePicker";
+import {
+  TaskDetailDispatchRow,
+  TaskDetailGoalSection,
+  TaskDetailRemotePropConflictBanner,
+} from "./TaskDetailSubSections";
 import {
   DEFAULT_VISIBLE_TRACE_MESSAGES, PRIORITY_META, SOURCE_META, STATUS_LABEL, STATUS_ORDER, TOGGLE_DONE_STATUS,
   buildTaskTimelineEntries, computeQuickRescheduleTargets, formatTimestampFull, formatTimestampShort,
@@ -55,6 +60,13 @@ export interface TaskDetailDrawerProps {
   governanceSummary?: GovernanceItemSummary | null;
   governanceBusy?: boolean;
   onRefreshGovernance?: () => void;
+  hasPendingPropChanges?: boolean;
+  hasDirtyTitle?: boolean;
+  concurrentFieldCount?: number;
+  remotePropConflictLabels?: readonly string[];
+  saving?: boolean;
+  onTitleDraftChange?: (value: string) => void;
+  onAdoptRemoteProps?: () => void;
   onClose: () => void;
   onUpdateTask: (patch: Partial<Omit<TaskCard, "id" | "createdAt">>) => void;
   onExecutorChange?: (executor: TaskExecutor) => void;
@@ -88,6 +100,13 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
   governanceSummary,
   governanceBusy,
   onRefreshGovernance,
+  hasPendingPropChanges = false,
+  hasDirtyTitle = false,
+  concurrentFieldCount,
+  remotePropConflictLabels,
+  saving = false,
+  onTitleDraftChange,
+  onAdoptRemoteProps,
   onClose,
   onUpdateTask,
   onExecutorChange,
@@ -160,21 +179,25 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
   }, []);
 
   const hasDirtyText = Boolean(
-    draft && (draft.dirty.goal || draft.dirty.notes || draft.dirty.executionResult),
+    hasDirtyTitle || (draft && (draft.dirty.goal || draft.dirty.notes || draft.dirty.executionResult)),
   );
+  const hasAnyDirty = hasDirtyText || hasPendingPropChanges;
 
-  // Cmd/Ctrl+S saves active detail edits cleanly
+  // Cmd/Ctrl+S saves active detail edits cleanly in one atomic commit
   useEffect(() => {
     if (!task) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
+        if (saving) return;
         if (editingTitle) {
-          const trimmed = titleDraft.trim();
-          if (trimmed && trimmed !== task.title) onUpdateTask({ title: trimmed });
+          if (!onTitleDraftChange) {
+            const trimmed = titleDraft.trim();
+            if (trimmed && trimmed !== task.title) onUpdateTask({ title: trimmed });
+          }
           setEditingTitle(false);
         }
-        if (hasDirtyText) {
+        if (hasAnyDirty) {
           const ok = onSaveEdits(false);
           if (ok) {
             setEditingGoal(false);
@@ -186,7 +209,7 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [task, editingTitle, titleDraft, hasDirtyText, onUpdateTask, onSaveEdits]);
+  }, [task, editingTitle, titleDraft, hasAnyDirty, saving, onTitleDraftChange, onUpdateTask, onSaveEdits]);
 
   const visibleCompletionReceipt =
     task?.status === "done" ? task.trace?.completionReceipt : undefined;
@@ -212,8 +235,9 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
 
   const commitTitleEdit = () => {
     if (!task) return;
-    const trimmed = titleDraft.trim();
     setEditingTitle(false);
+    if (onTitleDraftChange) return;
+    const trimmed = titleDraft.trim();
     if (!trimmed) {
       setTitleDraft(task.title);
       toast("任务标题不能为空", true);
@@ -226,11 +250,13 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
   };
 
   const requestClose = () => {
-    if (deleteConfirmOpen || unsavedConfirmOpen) return;
+    if (deleteConfirmOpen || unsavedConfirmOpen || saving) return;
     if (editingTitle && task) {
-      const trimmed = titleDraft.trim();
-      if (trimmed && trimmed !== task.title) {
-        onUpdateTask({ title: trimmed });
+      if (!onTitleDraftChange) {
+        const trimmed = titleDraft.trim();
+        if (trimmed && trimmed !== task.title) {
+          onUpdateTask({ title: trimmed });
+        }
       }
       setEditingTitle(false);
     }
@@ -238,12 +264,18 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
       setUnsavedConfirmOpen(true);
       return;
     }
+    if (hasPendingPropChanges) {
+      const ok = onSaveEdits(false);
+      if (!ok) return;
+    }
     onClose();
   };
 
   const handleSaveAndExitEdit = (forceOverwrite = false) => {
+    if (saving) return;
     const ok = onSaveEdits(forceOverwrite);
     if (ok) {
+      setEditingTitle(false);
       setEditingGoal(false);
       setEditingNotes(false);
       setEditingResult(false);
@@ -256,6 +288,7 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
         (f) => activeDraft.remoteChanged[f] !== null,
       )
     : [];
+  const totalConcurrentCount = concurrentFieldCount ?? concurrentFields.length;
 
   const renderRemoteHint = (field: DetailEditableField) => {
     if (!activeDraft) return null;
@@ -337,7 +370,7 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
                   </button>
                 ) : null}
 
-                {hasDirtyText ? (
+                {hasAnyDirty ? (
                   <span className="tb-detail-dirty-pill" data-testid="task-detail-dirty-badge">
                     未保存修改
                   </span>
@@ -363,9 +396,12 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
                   <div className="tb-detail-title-edit">
                     <PocketInput
                       data-testid="task-detail-title-input"
-                      value={titleDraft}
+                      value={onTitleDraftChange ? task.title : titleDraft}
                       autoFocus
-                      onChange={(e) => setTitleDraft(e.target.value)}
+                      onChange={(e) => {
+                        setTitleDraft(e.target.value);
+                        onTitleDraftChange?.(e.target.value);
+                      }}
                       onBlur={commitTitleEdit}
                       onKeyDown={(e) => {
                         if (e.key === "Enter") {
@@ -374,7 +410,6 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
                         } else if (e.key === "Escape") {
                           e.preventDefault();
                           e.stopPropagation();
-                          setTitleDraft(task.title);
                           setEditingTitle(false);
                         }
                       }}
@@ -391,10 +426,17 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
                       setEditingTitle(true);
                     }}
                   >
-                    <span>{task.title}</span>
+                    <span>{task.title || "（未填写标题）"}</span>
                     <Edit3 size={14} className="tb-detail-title-pencil" />
                   </button>
                 )}
+
+                {remotePropConflictLabels && remotePropConflictLabels.length > 0 ? (
+                  <TaskDetailRemotePropConflictBanner
+                    labels={remotePropConflictLabels}
+                    onAdoptRemoteProps={onAdoptRemoteProps}
+                  />
+                ) : null}
 
                 <div className="tb-detail-prop-grid">
                   <div className="tb-detail-prop-row">
@@ -534,72 +576,15 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
                 {scheduleBlock}
               </section>
 
-              {/* Structured Goal Section */}
-              <section className="tb-detail-section" data-testid="task-detail-goal-section">
-                <div className="tb-detail-section-head">
-                  <span className="tb-detail-section-title">
-                    <Target size={13} />
-                    <strong>完成目标</strong>
-                  </span>
-                  <div className="tb-detail-section-tools">
-                    {activeDraft.values.goal.trim() ? (
-                      <button
-                        type="button"
-                        className="tb-mini-tool-btn"
-                        data-testid="task-detail-goal-copy"
-                        onClick={() => void handleCopy("goal", activeDraft.values.goal, "完成目标")}
-                      >
-                        {copiedKey === "goal" ? <Check size={11.5} /> : <Copy size={11.5} />}
-                        <span>{copiedKey === "goal" ? "已复制" : "复制"}</span>
-                      </button>
-                    ) : null}
-                    <button
-                      type="button"
-                      className="tb-mini-tool-btn"
-                      data-testid="task-detail-goal-edit-toggle"
-                      onClick={() => setEditingGoal((v) => !v)}
-                    >
-                      {editingGoal ? <Eye size={11.5} /> : <Edit3 size={11.5} />}
-                      <span>{editingGoal ? "预览" : "编辑"}</span>
-                    </button>
-                  </div>
-                </div>
-
-                {editingGoal ? (
-                  <div className="tb-detail-edit-wrap">
-                    <PocketTextarea
-                      rows={2}
-                      data-testid="task-detail-goal-input"
-                      value={activeDraft.values.goal}
-                      onChange={(e) => onFieldChange("goal", e.target.value)}
-                      placeholder="明确这项任务做到什么程度算完成…"
-                      autoFocus
-                    />
-                  </div>
-                ) : activeDraft.values.goal.trim() ? (
-                  <div
-                    className="tb-goal-callout"
-                    data-testid="task-detail-goal-rendered"
-                    onClick={() => setEditingGoal(true)}
-                    role="button"
-                    tabIndex={0}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter") setEditingGoal(true);
-                    }}
-                  >
-                    {activeDraft.values.goal}
-                  </div>
-                ) : (
-                  <button
-                    type="button"
-                    className="tb-empty-field-btn"
-                    onClick={() => setEditingGoal(true)}
-                  >
-                    点击补充完成目标与验收标准…
-                  </button>
-                )}
-                {renderRemoteHint("goal")}
-              </section>
+              <TaskDetailGoalSection
+                goalValue={activeDraft.values.goal}
+                editing={editingGoal}
+                copied={copiedKey === "goal"}
+                remoteHint={renderRemoteHint("goal")}
+                onToggleEdit={setEditingGoal}
+                onCopy={() => void handleCopy("goal", activeDraft.values.goal, "完成目标")}
+                onChange={(val) => onFieldChange("goal", val)}
+              />
 
               {/* Rich Notes Section (Markdown read mode + comfortable edit mode) */}
               <section className="tb-detail-section" data-testid="task-detail-notes-section">
@@ -888,34 +873,14 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
                   </div>
                 ) : null}
 
-                {/* Dispatch via HRP */}
-                <div className="tb-trace-dispatch">
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <PocketSelect
-                      ariaLabel="选择派发 Agent"
-                      size="sm"
-                      value={dispatchAgentKey || onlineAgents[0]?.key || ""}
-                      onValueChange={onDispatchAgentChange}
-                      options={
-                        onlineAgents.length > 0
-                          ? onlineAgents.map((a) => ({
-                              value: a.key,
-                              label: `${a.title || a.localId} (${devicesMap[a.deviceId]?.name || a.deviceId})`,
-                            }))
-                          : [{ value: "", label: "暂无在线 Agent" }]
-                      }
-                    />
-                  </div>
-                  <PocketButton
-                    size="sm"
-                    variant="soft"
-                    disabled={dispatchBusy || onlineAgents.length === 0}
-                    onClick={onDispatchHrp}
-                  >
-                    <Send size={12} />
-                    <span>{dispatchBusy ? "派发中…" : "Atma 派发"}</span>
-                  </PocketButton>
-                </div>
+                <TaskDetailDispatchRow
+                  dispatchAgentKey={dispatchAgentKey}
+                  dispatchBusy={dispatchBusy}
+                  onlineAgents={onlineAgents}
+                  devicesMap={devicesMap}
+                  onDispatchAgentChange={onDispatchAgentChange}
+                  onDispatchHrp={onDispatchHrp}
+                />
               </section>
 
               {/* Metadata Footer */}
@@ -960,23 +925,43 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
                   <span>{task.status === "done" ? "重新打开" : "标记完成"}</span>
                 </PocketButton>
 
-                {concurrentFields.length > 0 ? (
+                {hasAnyDirty ? (
+                  <PocketButton
+                    size="sm"
+                    variant="ghost"
+                    data-testid="task-detail-discard-btn"
+                    disabled={saving}
+                    onClick={() => {
+                      setEditingTitle(false);
+                      setEditingGoal(false);
+                      setEditingNotes(false);
+                      setEditingResult(false);
+                      onDiscardDraft();
+                    }}
+                  >
+                    放弃修改
+                  </PocketButton>
+                ) : null}
+
+                {totalConcurrentCount > 0 ? (
                   <PocketButton
                     size="sm"
                     variant="danger"
                     data-testid="task-detail-force-save"
+                    disabled={saving}
                     onClick={() => handleSaveAndExitEdit(true)}
                   >
-                    仍覆盖保存
+                    {saving ? "保存中…" : "仍覆盖保存"}
                   </PocketButton>
-                ) : hasDirtyText ? (
+                ) : hasAnyDirty ? (
                   <PocketButton
                     size="sm"
                     variant="primary"
                     data-testid="task-detail-save-btn"
+                    disabled={saving}
                     onClick={() => handleSaveAndExitEdit(false)}
                   >
-                    保存更改
+                    {saving ? "保存中…" : "保存更改"}
                   </PocketButton>
                 ) : null}
               </div>
@@ -1031,7 +1016,7 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
         open={unsavedConfirmOpen && task !== null}
         onOpenChange={setUnsavedConfirmOpen}
         title="有未保存的编辑内容"
-        subtitle="是否先保存对完成目标、详细说明或执行结论的修改？"
+        subtitle="是否先保存本次对任务标题、属性、排期、目标或说明的修改？放弃将还原全部未保存更改。"
         width={420}
         className="tb-confirm-dialog"
         overlayClassName="tb-confirm-overlay"
@@ -1041,8 +1026,13 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
             <PocketButton
               size="sm"
               variant="ghost"
+              data-testid="task-unsaved-discard-btn"
               onClick={() => {
                 setUnsavedConfirmOpen(false);
+                setEditingTitle(false);
+                setEditingGoal(false);
+                setEditingNotes(false);
+                setEditingResult(false);
                 onDiscardDraft();
                 onClose();
               }}
@@ -1059,6 +1049,8 @@ export const TaskDetailDrawer = memo(function TaskDetailDrawer({
             <PocketButton
               size="sm"
               variant="primary"
+              data-testid="task-unsaved-save-close-btn"
+              disabled={saving}
               onClick={() => {
                 setUnsavedConfirmOpen(false);
                 const ok = onSaveEdits(false);

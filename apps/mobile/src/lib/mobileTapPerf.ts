@@ -8,6 +8,9 @@
 import type { Agent, Device } from "@herdr-pocket/protocol";
 import type { PrimaryActionIntent } from "./mobileBottomBoundary";
 import { classifyMobileToolIconName, type MobileTraceTimelineEntry, type MobileTraceToolIconName } from "./mobileCompanion.ts";
+import { classifyBackgroundTaskAction, shouldRenderBottomThinkingIndicator } from "./mobileMusePhysics.ts";
+
+export { classifyBackgroundTaskAction, shouldRenderBottomThinkingIndicator };
 
 /**
  * Short freshness window (ms) for coalescing redundant background tab-focus REST
@@ -214,7 +217,9 @@ export type MobileExecHeaderIconName =
   | "message-text-outline"
   | "calendar-check-outline"
   | "book-open-variant"
-  | "folder-outline";
+  | "folder-outline"
+  | "keyboard-return"
+  | "close-circle-outline";
 
 export interface MobileExecHeaderIconState {
   readonly useSpinner: boolean;
@@ -226,7 +231,17 @@ export interface MobileExecHeaderIconState {
 export function classifyMobileSemanticHeaderIcon(
   title: string,
   baseIcon?: MobileTraceToolIconName,
+  rawInput?: unknown,
 ): MobileExecHeaderIconName {
+  const bgTask = classifyBackgroundTaskAction(title, rawInput);
+  if (bgTask) {
+    if (bgTask.action === "cancel") return "close-circle-outline";
+    if (bgTask.action === "send_input") return "keyboard-return";
+    return "console";
+  }
+  if (/取消后台任务/i.test(title)) return "close-circle-outline";
+  if (/向后台任务输入/i.test(title)) return "keyboard-return";
+  if (/查看后台任务/i.test(title)) return "console";
   if (/飞书|微信|企微|钉钉|\bqq\b|群聊|私聊|社交|social|feishu|wechat|wecom|dingtalk/i.test(title)) {
     return "message-text-outline";
   }

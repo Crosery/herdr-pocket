@@ -7,6 +7,11 @@ import type { ProcessInfo } from "./ports.ts";
 import { SPATIAL_ERROR_CODES, SpatialControlError } from "./spatialLayout.ts";
 import type { PersistedLaunchEntry } from "./sessionBindingPersistence.ts";
 
+/** True when `agent` is a live, active, non-shell agent currently awaiting its Uniflo session binding. */
+export function isUnboundLiveAgent(agent: Agent): boolean {
+  return !agent.dormant && !agent.isShell && !agent.exitedToShell && !agent.sessionKey;
+}
+
 export function selfHintFromEnv(env = process.env): SelfHint {
   const generation = env[HRP_INSTANCE_ENV] || undefined;
   const ptyOwner = env[HRP_OWNER_ENV] || undefined;
@@ -269,7 +274,16 @@ export class SessionBindings {
     const prevRef = launch.ref;
     launch.owner ??= term?.pid;
     launch.created ??= term?.created_ms;
-    if (a.programPid && (!launch.ref || !launch.ref.sessionKey)) launch.ref = peerRef(a);
+    const sessionGained = Boolean(a.sessionKey && (!launch.ref || !launch.ref.sessionKey));
+    const clearedRotated = Boolean(
+      a.sessionKey &&
+        launch.ref &&
+        launch.ref.programPid === a.programPid &&
+        a.sessionClearedAt &&
+        a.sessionClearedAt > (launch.ref.sessionClearedAt ?? 0) &&
+        a.sessionKey !== launch.ref.sessionKey,
+    );
+    if (a.programPid && (!launch.ref || sessionGained || clearedRotated)) launch.ref = peerRef(a);
     if (launch.owner !== prevOwner || launch.created !== prevCreated || launch.ref !== prevRef) {
       this.notifyChanged();
     }

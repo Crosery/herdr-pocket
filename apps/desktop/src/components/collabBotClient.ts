@@ -1,32 +1,88 @@
 import {
+  botRoomRetryPath, type BotRoomRetryRequest, type BotRoomRetryResponse, type BotTurnFailureCode,
   botModelToChat, collabBotHeader, UNBOUND_BOT_REPO, type CollabBotChanges, type CollabBotHeader, type CollabBotSettings,
   BOT_DIRECT_ROOM_PATH, BOT_ROOMS_API_PREFIX, type AssistantImageUploadInput, type AssistantItemAttachment,
   type BotRoomDetail, type BotRoomMessage, type CollabBotTopicList,
 } from "@herdr-pocket/protocol";
-import { getActiveToken, restRequest } from "../lib/relay";
+import { getActiveToken, RelayError, restRequest } from "../lib/relay";
+import { demoRetry, retryQuestion, type RetryResult, type RetryTarget } from "../lib/directRoomRecovery";
 import { isMockServer } from "../lib/mock";
 import { settingsStore } from "../lib/store";
 import {
   captureProjectIdentity, createProjectBot, deleteProjectBot, detachProjectBot, loadProjectBotOverview, projectBotStore, updateProjectBot,
 } from "../lib/projectBotClient";
-import { botSideSurfaceStore } from "../lib/botLifecycle";
+import {
+  advanceCollabNavigation, botSideSurfaceStore, clearBotLastDirectRoom, currentCollabNavigationEpoch,
+  getBotLastDirectRoom, getCollabNavigationTarget, inspectDirectTopicAttention, openBotDirectTopicSideSurface,
+  rememberBotLastDirectRoom, summarizeBotDirectTopics,
+  type BotDirectTopicAttention, type BotDirectTopicsSummary,
+} from "../lib/botLifecycle";
 import { BOT_COLLAB_API_TIMEOUT_MS } from "../lib/botRoomGuards";
 import { getBotRoomLiveSyncEpoch } from "../lib/botRoomLiveSync";
 import {
   botCollaborationStore, fenceDeletedBotRoom, createBotRoomMessageRequestId, loadBotRoomMessages, loadBotRooms, loadNeedsYouSnapshot,
-  openDirectBotRoom, sendBotRoomMessage, setActiveBotRoomId, stopBotRoom, type BotRoomRecord,
+  isStaleRoomMetadata, normalizeBotRoomRecord, openDirectBotRoom, sendBotRoomMessage, setActiveBotRoomId, stopBotRoom, type BotRoomRecord,
 } from "../lib/botCollaborationClient";
 
 export type { BotChatModel, BotExecutionFields, BotThinkingEffort, CollabBotChanges, CollabBotHeader, CollabBotProfile, CollabBotSettings,
   CollabBotRoutine } from "@herdr-pocket/protocol";
+export {
+  advanceCollabNavigation, currentCollabNavigationEpoch, getBotLastDirectRoom, getCollabNavigationTarget,
+  inspectDirectTopicAttention, openBotDirectTopicSideSurface, rememberBotLastDirectRoom, summarizeBotDirectTopics,
+  type BotDirectTopicAttention, type BotDirectTopicsSummary,
+};
 
-export interface BotTopic { roomId: string; topicName?: string }
+export interface BotTopic {
+  roomId: string;
+  topicName?: string;
+  isDefault?: boolean;
+  busy?: boolean;
+  updatedAt?: number;
+  failureCode?: BotTurnFailureCode;
+  needsAttention?: boolean;
+  unresolvedFailureCount?: number;
+}
 export type RoomExtras = Map<string, Pick<BotRoomMessage, "attachments" | "step">>;
 export const collabDraftKey = (id: string, roomId: string) => "collab:" + encodeURIComponent(id) + ":" + roomId;
+
+export const DEFAULT_COLLAB_TOPIC_LABEL = "默认对话";
+
+/** Formats topic choices with explicit default label and guaranteed unique labels for duplicate topic names. */
+export function buildUniqueTopicMenuLabels(
+  topics: readonly BotTopic[],
+): Array<BotTopic & { displayLabel: string; isDefault: boolean }> {
+  const counts = new Map<string, number>();
+  const baseFor = (t: BotTopic) => {
+    const clean = t.topicName?.trim();
+    return clean ? clean : DEFAULT_COLLAB_TOPIC_LABEL;
+  };
+  for (const t of topics) {
+    const base = baseFor(t);
+    counts.set(base, (counts.get(base) ?? 0) + 1);
+  }
+  const used = new Set<string>();
+  return topics.map((t, idx) => {
+    const base = baseFor(t);
+    const isDefault = !t.topicName?.trim();
+    let label = base;
+    if ((counts.get(base) ?? 0) > 1) {
+      const compact = t.roomId.replace(/[^A-Za-z0-9]/g, "").slice(-4) || String(idx + 1);
+      label = `${base} · #${compact}`;
+      let seq = 2;
+      while (used.has(label)) {
+        label = `${base} · #${compact}-${seq}`;
+        seq += 1;
+      }
+    }
+    used.add(label);
+    return { ...t, isDefault, displayLabel: label };
+  });
+}
 
 /** Drop only this identity's local state. A late failed send now observes a missing
  * version, so it cannot restore its old text after deletion. */
 export function clearBotDrafts(id: string) {
+  clearBotLastDirectRoom(id);
   const prefix = collabDraftKey(id, "");
   const retain = <T,>(entries: Record<string, T>) => Object.fromEntries(
     Object.entries(entries).filter(([key]) => key !== "direct:" + id && !key.startsWith(prefix)),
@@ -47,6 +103,7 @@ export function clearBotDrafts(id: string) {
 export function retireBotTopics(id: string, removed = new Set<string>()) {
   clearBotDrafts(id);
   examples.delete(id);
+  for (const k of defaultDirectRoomByBot.keys()) if (k.endsWith(`:${id}`)) defaultDirectRoomByBot.delete(k);
   for (const room of botCollaborationStore.get().rooms) if (room.directBotId === id) removed.add(room.roomId);
   for (const roomId of removed) fenceDeletedBotRoom(roomId);
   botCollaborationStore.set(prev => ({
@@ -69,6 +126,7 @@ type Demo = {
 };
 // Demo data stays in memory and must never cross a logout or a deleted identity.
 const examples = new Map<string, Demo>();
+const defaultDirectRoomByBot = new Map<string, string>();
 function demoProfile(id: string): Demo {
   const bot = projectBotStore.get().overview?.projects.find(p => p.bot.projectId === id)?.bot;
   if (!bot) throw new Error("这位助理已不存在");
@@ -118,11 +176,12 @@ export function collabClient(id: string) {
     if (!sameSession()) throw new Error("连接已切换，请重新打开会话");
     if (!sameIdentity()) throw new Error("这位助理已变更，请重新打开会话");
   }
-  const request = async <T,>(url: string, method = "GET", body?: unknown) => {
+  const request = async <T,>(url: string, method = "GET", body?: unknown, redirect?: RequestRedirect) => {
     check();
     const result = await restRequest<T>(server!, url, {
       method, token: token ?? undefined, cache: "no-store", timeoutMs: BOT_COLLAB_API_TIMEOUT_MS,
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      ...(redirect && { redirect }),
     });
     check();
     return result;
@@ -191,26 +250,107 @@ export function collabClient(id: string) {
       void loadBotRooms({ includeDirect: true }).catch(() => {});
     }
   };
-  const open = singleFlight(async () => {
+  const pendingOpens = new Map<string, Promise<BotRoomRecord>>();
+  const sessionBotKey = `${epoch}:${server ?? ""}:${id}`;
+  const openImpl = async (opts?: { defaultTopic?: boolean; roomId?: string }) => {
     check();
+    const explicitRoomId = opts?.roomId?.trim() || null;
+    const rememberedRoomId = !opts?.defaultTopic ? getBotLastDirectRoom(id) : null;
+    const preferredRoomId = explicitRoomId || rememberedRoomId;
+    const navEpoch = advanceCollabNavigation({ kind: "direct", roomId: preferredRoomId ?? "", botId: id });
+    if (preferredRoomId && (explicitRoomId || preferredRoomId !== defaultDirectRoomByBot.get(sessionBotKey))) {
+      if (!botCollaborationStore.get().rooms.some(r => r.roomId === preferredRoomId && r.directBotId === id)) {
+        await loadBotRooms({ kind: "direct" }).catch(() => []);
+      }
+      const existing = botCollaborationStore.get().rooms.find(r => r.roomId === preferredRoomId && r.directBotId === id) ?? null;
+      const isSecondaryTopic = Boolean(
+        existing && (explicitRoomId || existing.topicName?.trim() || (defaultDirectRoomByBot.has(sessionBotKey) && existing.roomId !== defaultDirectRoomByBot.get(sessionBotKey))),
+      );
+      if (existing && isSecondaryTopic) {
+        const restored = verify(await loadBotRoomMessages(preferredRoomId));
+        if (navEpoch === currentCollabNavigationEpoch()) {
+          rememberBotLastDirectRoom(id, restored.roomId);
+          setActiveBotRoomId(restored.roomId);
+        }
+        return restored;
+      }
+      if (!existing) clearBotLastDirectRoom(id);
+    }
     const room = verify(await openDirectBotRoom(id));
-    if (mock && !demoProfile(id).topics.length) demoProfile(id).topics.push({ roomId: room.roomId });
+    if (!room.topicName?.trim()) defaultDirectRoomByBot.set(sessionBotKey, room.roomId);
+    if (mock && !demoProfile(id).topics.length) demoProfile(id).topics.push({ roomId: room.roomId, isDefault: true });
+    if (navEpoch === currentCollabNavigationEpoch()) {
+      rememberBotLastDirectRoom(id, room.roomId);
+      setActiveBotRoomId(room.roomId);
+    }
     return room;
-  });
+  };
+  const open = (opts?: { defaultTopic?: boolean; roomId?: string }): Promise<BotRoomRecord> => {
+    const flightKey = `${opts?.defaultTopic ? "1" : "0"}:${opts?.roomId?.trim() ?? ""}`;
+    const inflight = pendingOpens.get(flightKey);
+    if (inflight) return inflight;
+    const task = openImpl(opts).finally(() => {
+      if (pendingOpens.get(flightKey) === task) pendingOpens.delete(flightKey);
+    });
+    pendingOpens.set(flightKey, task);
+    return task;
+  };
   const topics = async (): Promise<{ header: CollabBotHeader; topics: BotTopic[] }> => {
     check();
-    if (mock) return { header: collabBotHeader(demoProfile(id).settings), topics: [...demoProfile(id).topics] };
+    const cachedRooms = botCollaborationStore.get().rooms;
+    if (mock) {
+      const demo = demoProfile(id);
+      return {
+        header: collabBotHeader(demo.settings),
+        topics: demo.topics.map((t) => {
+          const cached = cachedRooms.find(c => c.roomId === t.roomId && c.directBotId === id);
+          const att = inspectDirectTopicAttention(cached, id);
+          return {
+            ...t,
+            isDefault: !t.topicName?.trim(),
+            busy: att.busy,
+            ...(typeof cached?.updatedAt === "number" ? { updatedAt: cached.updatedAt } : {}),
+            ...(att.failureCode ? { failureCode: att.failureCode } : {}),
+            needsAttention: att.needsAttention,
+            ...(att.unresolvedFailureCount > 0 ? { unresolvedFailureCount: att.unresolvedFailureCount } : {}),
+          };
+        }),
+      };
+    }
     const { rooms, header } = await request<CollabBotTopicList>(path + "/topics");
     if (header?.bot.projectId !== id || !header.profile?.revision) throw new Error("未能核对助理档案");
-    const topics = rooms.filter(r => r.directBotId === id && r.kind === "direct").map(({ roomId, topicName }) => ({ roomId, topicName }));
+    const topics: BotTopic[] = rooms
+      .filter(r => r.directBotId === id && r.kind === "direct")
+      .map((r) => {
+        const cached = cachedRooms.find(c => c.roomId === r.roomId && c.directBotId === id);
+        const serverAtt = inspectDirectTopicAttention(r, id);
+        const cachedAtt = cached ? inspectDirectTopicAttention(cached, id) : null;
+        const hasFailure = Boolean(serverAtt.hasFailure || cachedAtt?.hasFailure);
+        const failureCode = serverAtt.failureCode ?? cachedAtt?.failureCode;
+        const unresolvedFailureCount = Math.max(serverAtt.unresolvedFailureCount, cachedAtt?.unresolvedFailureCount ?? 0);
+        return {
+          roomId: r.roomId,
+          ...(r.topicName ? { topicName: r.topicName } : {}),
+          isDefault: !r.topicName?.trim(),
+          busy: serverAtt.busy,
+          ...(typeof r.updatedAt === "number" ? { updatedAt: r.updatedAt } : {}),
+          ...(failureCode ? { failureCode } : {}),
+          needsAttention: hasFailure,
+          ...(unresolvedFailureCount > 0 ? { unresolvedFailureCount } : {}),
+        };
+      });
     return { header, topics };
   };
   const choose = async (roomId: string) => {
     check();
+    const navEpoch = advanceCollabNavigation({ kind: "direct", roomId, botId: id });
     if (!botCollaborationStore.get().rooms.some(r => r.roomId === roomId)) await loadBotRooms({ kind: "direct" });
     roomFor(roomId);
     const room = verify(await loadBotRoomMessages(roomId));
-    setActiveBotRoomId(roomId);
+    if (navEpoch === currentCollabNavigationEpoch()) {
+      rememberBotLastDirectRoom(id, room.roomId);
+      setActiveBotRoomId(room.roomId);
+    }
     return room;
   };
   const newTopic = async (name: string) => {
@@ -224,7 +364,9 @@ export function collabClient(id: string) {
     const demo = demoProfile(id);
     const base = roomFor(demo.topics[0]!.roomId);
     const room = { ...base, roomId: createBotRoomMessageRequestId(id), topicName: name.trim(), messages: [], busy: false, sequence: 0 };
-    demo.topics.push({ roomId: room.roomId, topicName: name.trim() });
+    demo.topics.push({ roomId: room.roomId, topicName: name.trim(), isDefault: false });
+    rememberBotLastDirectRoom(id, room.roomId);
+    advanceCollabNavigation({ kind: "direct", roomId: room.roomId, botId: id });
     botCollaborationStore.set(state => ({ ...state, activeRoomId: room.roomId, rooms: [...state.rooms, room] }));
     return room;
   };
@@ -251,11 +393,89 @@ export function collabClient(id: string) {
   };
   const send = async (roomId: string, text: string, images: AssistantImageUploadInput[], requestId: string) => {
     const room = roomFor(roomId);
+    const target = getCollabNavigationTarget();
+    if (target?.kind === "direct" && target.botId === id && target.roomId && target.roomId !== roomId) {
+      throw new Error("当前话题已切换，请确认后再发送");
+    }
     if (room.busy) throw new Error("请等这轮回复结束，或先停止");
     verify(await sendBotRoomMessage(roomId, text, { requestId, images }));
   };
+  // Retries are a distinct server operation, never a second user message. In
+  // particular, a transport failure cannot fall back to the normal send path.
+  const retryOnce = async (target: RetryTarget, requestId: string): Promise<RetryResult> => {
+    const { roomId, messageId, runId } = target;
+    const initial = roomFor(roomId);
+    const question = retryQuestion(initial, target);
+    if (!question) return { status: "rejected", reason: "话题已有变化，请核对最新记录。" };
+    const body: BotRoomRetryRequest = { requestId, messageId, runId };
+    if (mock) {
+      const { response, reply } = demoRetry(initial, id, body);
+      botCollaborationStore.set(prev => ({
+        ...prev,
+        rooms: prev.rooms.map(room => room === initial ? {
+          ...room,
+          ...response.room,
+          messages: [...room.messages, reply],
+        } : room),
+      }));
+      return { status: "accepted" };
+    }
+    let result: BotRoomRetryResponse;
+    try {
+      result = await request(botRoomRetryPath(roomId), "POST", body, "error");
+    } catch (error) {
+      const latest = roomFor(roomId);
+      if (error instanceof RelayError) {
+        if ((error.httpStatus === 404 || error.httpStatus === 405) && retryQuestion(latest, target)) {
+          return { status: "unsupported", question: question.text, hasImages: !!question.attachments?.length };
+        }
+        if (error.httpStatus === 409) {
+          void loadBotRoomMessages(roomId).catch(() => {});
+          return { status: "rejected", reason: "话题正在回复或本轮已重试，请核对最新记录。" };
+        }
+      }
+      throw error;
+    }
+    const latest = roomFor(roomId);
+    const accepted = normalizeBotRoomRecord(result?.room);
+    if (!accepted || accepted.roomId !== roomId || accepted.kind !== "direct" || accepted.directBotId !== id ||
+        typeof result.runId !== "string" || !result.runId.trim() || result.runId === runId) {
+      throw new Error("无法核对重试结果");
+    }
+    // Merge only the acknowledged status, never user messages from the POST.
+    // History and live replies go through the same generation-fenced GET as usual.
+    if (!isStaleRoomMetadata(latest, accepted) && accepted.busy && retryQuestion(latest, target)) {
+      botCollaborationStore.set(prev => ({
+        ...prev, rooms: prev.rooms.map(room => room === latest ? {
+          ...room, busy: true, runRevision: accepted.runRevision ?? room.runRevision,
+        } : room),
+      }));
+    }
+    void loadBotRoomMessages(roomId).catch(() => {});
+    return { status: "accepted" };
+  };
+  // Scope the deduplication keys to the authenticated client, not a React
+  // mount. Switching topics and returning after a disconnect must reuse the id.
+  const retryAttempts = new Map<string, string>();
+  const retrying = new Set<string>();
+  const retry = async (target: RetryTarget): Promise<RetryResult> => {
+    check();
+    const { roomId, messageId, runId } = target;
+    if (retrying.has(roomId)) return { status: "rejected", reason: "正在提交重试。" };
+    const key = JSON.stringify([roomId, messageId, runId]);
+    const requestId = retryAttempts.get(key) ?? createBotRoomMessageRequestId(roomId);
+    retryAttempts.set(key, requestId);
+    retrying.add(roomId);
+    try {
+      const outcome = await retryOnce(target, requestId);
+      if (outcome.status === "accepted") retryAttempts.delete(key);
+      return outcome;
+    } finally {
+      retrying.delete(roomId);
+    }
+  };
   const stop = async (roomId: string) => { roomFor(roomId); return verify(await stopBotRoom(roomId)); };
-  return { id, current, sameSession, load, save, remove, open, topics, choose, newTopic, extras, send, stop };
+  return { id, current, sameSession, load, save, remove, open, topics, choose, newTopic, extras, send, retry, stop };
 }
 
 export type CollabClient = ReturnType<typeof collabClient>;

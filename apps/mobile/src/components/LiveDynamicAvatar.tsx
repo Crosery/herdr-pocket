@@ -26,7 +26,7 @@ import Animated, {
   withTiming,
   type SharedValue,
 } from "react-native-reanimated";
-import Svg, { Circle } from "react-native-svg";
+import Svg, { Circle, Ellipse } from "react-native-svg";
 import * as Haptics from "expo-haptics";
 import { useIsFocused } from "expo-router";
 import type { LiveAvatarRigConfigV1 } from "@herdr-pocket/protocol";
@@ -37,6 +37,18 @@ import {
 } from "../lib/liveAvatarPresets";
 import type { MobileCompanionMood } from "../lib/mobileCompanion";
 import { useReducedMotionFlag } from "../theme/pocketMotion";
+
+const SAFE_CUSTOM_AVATAR_URI_RE =
+  /^(?:data:image\/(?:png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=\s]+|https?:\/\/\S+|file:\/\/\S+)$/i;
+
+export function resolveLiveAvatarCustomImageUri(
+  rig: (LiveAvatarRigConfigV1 & { customImageDataUrl?: string | null; customSourceDataUrl?: string | null }) | null | undefined,
+  overrideUri?: string | null,
+): string | null {
+  if (!rig || rig.presetId !== "custom-upload") return null;
+  const raw = (overrideUri ?? rig.customImageDataUrl ?? rig.customSourceDataUrl ?? "").trim();
+  return raw && SAFE_CUSTOM_AVATAR_URI_RE.test(raw) ? raw : null;
+}
 
 const LIVE_BG_WHITE = "#FFFFFF";
 export const MOBILE_STATIC_AVATAR_MAX_PX = 44;
@@ -107,7 +119,7 @@ const AnimatedLayerItem = memo(function AnimatedLayerItem({
 
   let visible = true;
   if (layer.role === "accessory") {
-    visible = Boolean(layer.accessoryId && rig.appearance.accessories.includes(layer.accessoryId));
+    visible = Boolean(layer.accessoryId && Array.isArray(rig.appearance?.accessories) && rig.appearance.accessories.includes(layer.accessoryId));
   } else if (isSmileEye) {
     visible = happyEye || winkMode;
   } else if (layer.role === "eye_closed") {
@@ -199,19 +211,12 @@ const AnimatedLayerItem = memo(function AnimatedLayerItem({
         style={{ width: clipLeftHalfWink ? rw * size : "100%", height: "100%" }}
       />
       {tintHex && layer.tintGroup === "iris" ? (
-        <Svg
-          pointerEvents="none"
-          width={rw * size}
-          height={rh * size}
-          style={{ position: "absolute", left: 0, top: 0 }}
-        >
-          <Circle
-            cx={(rw * size) / 2}
-            cy={(rh * size) / 2}
-            r={Math.min(rw, rh) * size * 0.4}
-            fill={tintHex}
-            fillOpacity={0.32}
-          />
+        <Svg pointerEvents="none" width={rw * size} height={rh * size} style={{ position: "absolute", left: 0, top: 0 }}>
+          <Circle cx={(rw * size) / 2} cy={(rh * size) / 2} r={Math.min(rw, rh) * size * 0.4} fill={tintHex} fillOpacity={0.32} />
+        </Svg>
+      ) : tintHex && layer.tintGroup === "hair" ? (
+        <Svg pointerEvents="none" width={rw * size} height={rh * size} style={{ position: "absolute", left: 0, top: 0 }}>
+          <Ellipse cx={(rw * size) / 2} cy={(rh * size) / 2} rx={(rw * size) * 0.42} ry={(rh * size) * 0.42} fill={tintHex} fillOpacity={0.22} />
         </Svg>
       ) : null}
     </Animated.View>
@@ -219,7 +224,8 @@ const AnimatedLayerItem = memo(function AnimatedLayerItem({
 });
 
 interface LiveDynamicAvatarProps {
-  rig: LiveAvatarRigConfigV1;
+  rig: LiveAvatarRigConfigV1 & { customImageDataUrl?: string | null; customSourceDataUrl?: string | null };
+  customImageDataUrl?: string | null;
   size?: number;
   mood?: MobileCompanionMood;
   busy?: boolean;
@@ -232,6 +238,7 @@ interface LiveDynamicAvatarProps {
 
 const LiveDynamicAvatarAnimated = memo(function LiveDynamicAvatarAnimated({
   rig,
+  customImageDataUrl,
   size = 64,
   mood = "idle",
   busy = false,
@@ -349,6 +356,14 @@ const LiveDynamicAvatarAnimated = memo(function LiveDynamicAvatarAnimated({
   const scale = rig.appearance.scale ?? 1;
   const offsetX = (rig.appearance.offsetX ?? 0) * size;
   const offsetY = (rig.appearance.offsetY ?? 0) * size;
+  const customUri = resolveLiveAvatarCustomImageUri(rig, customImageDataUrl);
+  const customAnimStyle = useAnimatedStyle(() => ({
+    transform: [
+      { translateX: headX.value * size * 0.03 },
+      { translateY: headY.value * size * 0.02 + (breath.value * 0.008 + hopY.value * 0.03) * size },
+      { rotate: `${headX.value * 3.2}deg` },
+    ],
+  }), [size]);
 
   const content = (
     <View
@@ -372,7 +387,11 @@ const LiveDynamicAvatarAnimated = memo(function LiveDynamicAvatarAnimated({
           transform: [{ translateX: offsetX }, { translateY: offsetY }, { scale }],
         }}
       >
-        {sortedLayers.map((layer) => (
+        {customUri ? (
+          <Animated.View testID="mobile-live-custom-upload-layer" pointerEvents="none" style={[{ width: size, height: size }, customAnimStyle]}>
+            <Image source={{ uri: customUri }} resizeMode="cover" fadeDuration={0} style={{ width: size, height: size, backgroundColor: LIVE_BG_WHITE }} />
+          </Animated.View>
+        ) : sortedLayers.map((layer) => (
           <AnimatedLayerItem
             key={layer.id}
             layer={layer}
@@ -418,6 +437,7 @@ const LiveDynamicAvatarAnimated = memo(function LiveDynamicAvatarAnimated({
 export const LiveDynamicAvatar = memo(function LiveDynamicAvatar(props: LiveDynamicAvatarProps) {
   const {
     rig,
+    customImageDataUrl,
     size = 64,
     staticOnly = false,
     shape = "circle",
@@ -426,8 +446,9 @@ export const LiveDynamicAvatar = memo(function LiveDynamicAvatar(props: LiveDyna
   } = props;
 
   if (staticOnly || size <= MOBILE_STATIC_AVATAR_MAX_PX) {
+    const customUri = resolveLiveAvatarCustomImageUri(rig, customImageDataUrl);
     const manifest = resolveMobileLiveAvatarPreset(rig.presetId);
-    const previewSrc = MOBILE_LIVE_AVATAR_ASSETS[manifest.previewAsset];
+    const previewSrc = customUri ? { uri: customUri } : MOBILE_LIVE_AVATAR_ASSETS[manifest.previewAsset];
     const radiusPx = shape === "circle" ? size / 2 : Math.round(size * 0.16);
     const staticView = (
       <View

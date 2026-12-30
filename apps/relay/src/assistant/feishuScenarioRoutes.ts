@@ -21,6 +21,7 @@ import type { FeishuBridgeManager } from "./feishuBridge.ts";
 import type { ArbiterModelCapabilityDescriptor } from "./feishuReplyArbiter.ts";
 import { FeishuScenarioCoordinator } from "./feishuScenario.ts";
 import type { Llm } from "./llm.ts";
+import type { SocialPhoneService } from "./socialPhoneService.ts";
 import { isSocialQrPlatform, type SocialProvisioner } from "./socialProvision.ts";
 import type { Store } from "../store.ts";
 
@@ -115,7 +116,7 @@ export async function handleFeishuScenarioRoutes(deps: FeishuScenarioRouteDeps):
       }
       const body = (await readJson(req, MAX_FEISHU_SCENARIO_BODY_BYTES)) ?? {};
       const platform = isSocialQrPlatform(body.platform) ? body.platform : "feishu";
-      if (platform === "feishu" && (body.targetKind !== undefined || body.botId !== undefined || body.name !== undefined || body.scenario !== undefined)) {
+      if (platform === "feishu") {
         const targetKind: FeishuTargetKind = isFeishuTargetKind(body.targetKind) ? body.targetKind : "main";
         const attempt = await coordinator.beginProvision({
           targetKind,
@@ -265,6 +266,7 @@ export interface RelayFeishuScenarioFactoryOpts {
   socialProvisioner: SocialProvisioner;
   resolveArbiterLlm: () => Llm | null;
   resolveExecutorLlm?: () => Llm | null;
+  getSocialPhone?: () => SocialPhoneService | null;
   probeModelCapability?: () => ArbiterModelCapabilityDescriptor;
   fetchImpl?: typeof fetch;
   arbiterDeadlineMs?: number;
@@ -277,7 +279,7 @@ export interface RelayFeishuScenarioFactoryOpts {
 /** Builds a Relay-wired `FeishuScenarioCoordinator` without inflating `server.ts`. */
 export function createRelayFeishuScenario(opts: RelayFeishuScenarioFactoryOpts): FeishuScenarioCoordinator {
   const bindingStore = new FeishuBindingStore(opts.store, { ...(opts.now ? { now: opts.now } : {}) });
-  return new FeishuScenarioCoordinator({
+  const coordinator = new FeishuScenarioCoordinator({
     store: bindingStore,
     feishuBridge: opts.feishuBridge,
     socialProvisioner: opts.socialProvisioner,
@@ -299,52 +301,124 @@ export function createRelayFeishuScenario(opts: RelayFeishuScenarioFactoryOpts):
     getMainAssistantInfo: () => {
       const s = opts.assistant.settings();
       const cfgName = opts.config.effective().name;
-      return { name: s.customName || cfgName || "Herdr Pocket 助理", ...(s.avatarId ? { avatarId: s.avatarId } : {}) };
+      return { name: s.customName || cfgName || "Atmamis 助理", ...(s.avatarId ? { avatarId: s.avatarId } : {}) };
     },
     updateMainAssistantName: (name, actor) => { opts.assistant.updateSettings({ customName: name }, actor); },
     getProjectBot: (botId) => {
       const bot = opts.assistant.projectBots.store.getBot(botId);
       if (!bot) return null;
       return {
-        projectId: bot.projectId, name: bot.name, roleKind: bot.roleKind, specialty: bot.specialty,
+        projectId: bot.projectId, name: bot.name, ...(bot.avatarId ? { avatarId: bot.avatarId } : {}),
+        roleKind: bot.roleKind, specialty: bot.specialty,
         skills: bot.skills, enabled: bot.enabled, dailyTurnLimit: bot.dailyTurnLimit,
       };
     },
     getProjectBotGenerationUid: (botId) => opts.assistant.projectBots.store.collaboration.generation(botId) ?? null,
     updateProjectBotName: (botId, name) => { opts.assistant.projectBots.store.updateBot(botId, { name }); },
     resolveArbiterLlm: opts.resolveArbiterLlm,
-    ...(opts.resolveExecutorLlm ? { resolveExecutorLlm: () => opts.resolveExecutorLlm!() } : {}),
+    resolveExecutorLlm: (binding) =>
+      opts.resolveExecutorLlm?.() ??
+      (binding.targetKind === "project" && binding.botId ? opts.assistant.projectBots.resolveBotLlm(binding.botId) : null) ??
+      opts.resolveArbiterLlm(),
     ...(opts.probeModelCapability ? { probeModelCapability: opts.probeModelCapability } : {}),
     onAskMainOwnerDm: async (req) => {
+      const origin = {
+        channel: "feishu" as const, chatType: "dm" as const, senderId: req.senderOpenId, threadId: req.chatId,
+        ...(req.messageId ? { externalMessageId: req.messageId } : {}),
+        connectorId: req.connectorId, channelLabel: req.channelLabel, direction: "inbound" as const,
+      };
+      const sp = opts.getSocialPhone?.();
+      if (sp) {
+        return sp.handleBridgeInbound({
+          channel: "feishu", connectorId: req.connectorId, roomId: req.chatId, externalThreadId: req.threadId,
+          chatType: "dm", senderId: req.senderOpenId, senderName: req.origin?.sender,
+          senderRole: req.isOwner === true ? "owner" : "external", text: req.text,
+          ...(req.displayText !== undefined ? { displayText: req.displayText } : {}),
+          ...(req.attachments?.length ? { attachments: req.attachments } : {}),
+          externalMessageId: req.messageId, isMentioned: false, origin, deliverReply: req.deliverReply,
+        });
+      }
       const res = await opts.assistant.ingestChannelMessage({
-        text: req.text,
-        origin: {
-          channel: "feishu", chatType: "dm", senderId: req.senderOpenId, threadId: req.chatId,
-          ...(req.messageId ? { externalMessageId: req.messageId } : {}),
-          connectorId: req.connectorId, channelLabel: req.channelLabel, direction: "inbound",
-        },
-        senderRole: req.isOwner === true ? "owner" : "external",
-        isMentioned: false,
+        text: req.text, origin, senderRole: req.isOwner === true ? "owner" : "external", isMentioned: false,
       });
       return res.reply;
     },
     onAskMainGroupMention: async (req) => {
+      const chatType = req.threadId ? ("thread" as const) : ("group" as const);
+      const origin = {
+        channel: "feishu" as const, chatType, senderId: req.senderOpenId, threadId: req.threadId ?? req.chatId,
+        ...(req.messageId ? { externalMessageId: req.messageId } : {}),
+        connectorId: req.connectorId, channelLabel: req.channelLabel, direction: "inbound" as const,
+      };
+      const sp = opts.getSocialPhone?.();
+      if (sp) {
+        return sp.handleBridgeInbound({
+          channel: "feishu", connectorId: req.connectorId, roomId: req.chatId, externalThreadId: req.threadId,
+          chatType, senderId: req.senderOpenId, senderName: req.origin?.sender,
+          senderRole: req.isOwner === true ? "owner" : "external", text: req.text,
+          ...(req.displayText !== undefined ? { displayText: req.displayText } : {}),
+          ...(req.attachments?.length ? { attachments: req.attachments } : {}),
+          externalMessageId: req.messageId, isMentioned: true, origin, deliverReply: req.deliverReply,
+        });
+      }
       const res = await opts.assistant.ingestChannelMessage({
-        text: req.text,
-        origin: {
-          channel: "feishu",
-          chatType: req.threadId ? "thread" : "group",
-          senderId: req.senderOpenId,
-          threadId: req.threadId ?? req.chatId,
-          ...(req.messageId ? { externalMessageId: req.messageId } : {}),
-          connectorId: req.connectorId,
-          channelLabel: req.channelLabel,
-          direction: "inbound",
-        },
-        senderRole: req.isOwner === true ? "owner" : "external",
-        isMentioned: true,
+        text: req.text, origin, senderRole: req.isOwner === true ? "owner" : "external", isMentioned: true,
       });
       return res.reply;
+    },
+    onAskProjectDirect: async (req) => {
+      const chatType = req.isGroup ? (req.threadId ? ("thread" as const) : ("group" as const)) : ("dm" as const);
+      const origin = {
+        channel: "feishu" as const, chatType, senderId: req.senderOpenId, threadId: req.threadId ?? req.chatId,
+        ...(req.messageId ? { externalMessageId: req.messageId } : {}),
+        connectorId: req.connectorId, channelLabel: req.channelLabel, direction: "inbound" as const,
+      };
+      const sp = opts.getSocialPhone?.();
+      if (sp) {
+        return sp.handleBridgeInbound({
+          channel: "feishu", connectorId: req.connectorId, bindingId: req.binding.bindingId, assistantId: req.botId,
+          roomId: req.chatId, externalThreadId: req.threadId, chatType, senderId: req.senderOpenId,
+          senderName: req.origin?.sender, senderRole: req.isOwner === true ? "owner" : "external",
+          text: req.text, ...(req.displayText !== undefined ? { displayText: req.displayText } : {}),
+          ...(req.attachments?.length ? { attachments: req.attachments } : {}),
+          externalMessageId: req.messageId, isMentioned: req.mentionedBot ?? !req.isGroup,
+          origin, askOverride: req.runIsolated, deliverReply: req.deliverReply,
+        });
+      }
+      return req.runIsolated();
+    },
+    isSocialThreadTakenOver: (scope) =>
+      opts.getSocialPhone?.()?.store.isThreadTakenOver({ ...scope, channel: "feishu" }) ?? false,
+    isSocialMessageRecalled: (scope) =>
+      opts.getSocialPhone?.()?.store.isMessageRecalled({
+        channel: "feishu", bindingId: scope.bindingId, connectorId: scope.connectorId,
+        roomId: scope.roomId, externalMessageId: scope.messageId,
+      }) ?? false,
+    onSocialMessageRecalled: (rec) => {
+      opts.getSocialPhone?.()?.handleChannelMessageRecalled({
+        channel: "feishu", bindingId: rec.bindingId, connectorId: rec.connectorId,
+        roomId: rec.roomId, externalMessageId: rec.externalMessageId,
+        ...(rec.recallType ? { recallType: rec.recallType } : {}),
+        ...(rec.recalledAt !== undefined ? { recalledAt: rec.recalledAt } : {}),
+      });
+    },
+    recordSocialInbound: (rec) => {
+      opts.getSocialPhone?.()?.store.recordMessage({
+        assistantId: rec.assistantId, bindingId: rec.bindingId, connectorId: rec.connectorId, channel: "feishu",
+        roomId: rec.roomId, externalThreadId: rec.externalThreadId, chatType: rec.chatType,
+        senderKind: "external", senderId: rec.senderId, senderName: rec.senderName, text: rec.text,
+        ...(rec.attachments?.length ? { attachments: rec.attachments } : {}),
+        externalMessageId: rec.externalMessageId,
+      });
+    },
+    recordSocialOutbound: (rec) => {
+      opts.getSocialPhone?.()?.store.recordMessage({
+        assistantId: rec.assistantId, bindingId: rec.bindingId, connectorId: rec.connectorId, channel: "feishu",
+        roomId: rec.roomId, externalThreadId: rec.externalThreadId, chatType: rec.chatType,
+        senderKind: "assistant", senderName: rec.senderName, text: rec.text,
+        externalMessageId: rec.externalMessageId, replyToMessageId: rec.replyToMessageId,
+        deliveryState: "sent", statusTag: "自动回复",
+      });
     },
     notifyOwnerEscalation: async (info) => {
       opts.onSocialEscalation?.(info);
@@ -359,4 +433,7 @@ export function createRelayFeishuScenario(opts: RelayFeishuScenarioFactoryOpts):
     ...(opts.now ? { now: opts.now } : {}),
     ...(opts.onEvent ? { onEvent: opts.onEvent } : {}),
   });
+  coordinator.reconcileStaleProjectBindings();
+  coordinator.syncLegacyFeishuConnectors();
+  return coordinator;
 }

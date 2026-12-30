@@ -152,83 +152,91 @@ export function extractTerminalPrompt(lines: readonly string[]): string | undefi
 
 /**
  * Returns the latest unanswered structured question tool call from conversation events.
- * Exempts non-answer acceptance receipts (`{"accepted":true}`) from `request_user_input_async`
- * and keeps async calls open while the model continues thinking, replying, or running other tools.
+ * Uses a single chronological pass so:
+ * - partial streaming `tool_result` frames never prematurely close an open question;
+ * - a `tool_result` with an explicit `call_id` only settles that exact `call_id` (interleaved safe);
+ * - reused `call_id`s across turns are never poisoned by an earlier turn's settled answer;
+ * - `turn_end` closes synchronous question calls while exempting async acceptance receipts.
  */
 export function findOpenMobileQuestionToolCall(events: readonly ConvEvent[]): OpenMobileQuestionToolCall | null {
   if (!events.length) return null;
-  const asyncCallIds = new Set<string>();
-  for (const ev of events) {
-    if (ev.kind === "tool_call" && ev.call_id && isAsyncQuestionToolName(ev.name)) {
-      asyncCallIds.add(ev.call_id);
+  const openCalls = new Map<string, OpenMobileQuestionToolCall>();
+  const clearSyncCalls = () => {
+    for (const [cid, q] of openCalls) {
+      if (!q.isAsync) openCalls.delete(cid);
     }
-  }
+  };
 
-  const answeredCallIds = new Set<string>();
-  for (const ev of events) {
-    if (ev.kind === "tool_result" && ev.call_id) {
-      const isAsyncResult = asyncCallIds.has(ev.call_id) || isAsyncQuestionToolName(ev.name);
-      if (isAsyncResult && !ev.is_error && isAsyncQuestionAcceptedOutput(ev.output)) {
-        continue;
-      }
-      answeredCallIds.add(ev.call_id);
-    }
-  }
-
-  let open: OpenMobileQuestionToolCall | null = null;
   for (const ev of events) {
     if (ev.kind === "tool_call" && isSupportedQuestionToolName(ev.name)) {
-      if (ev.call_id && answeredCallIds.has(ev.call_id)) {
-        open = null;
-        continue;
-      }
       const parsed = parseAskQuestionInput(ev.input);
       if (parsed.questions.length > 0) {
+        const callId = ev.call_id || ev.id;
         const isAsync = isAsyncQuestionToolName(ev.name);
-        open = {
-          callId: ev.call_id || ev.id,
+        // Re-insert so Map iteration order tracks most-recently-opened question.
+        openCalls.delete(callId);
+        openCalls.set(callId, {
+          callId,
           questions: parsed.questions,
           ...(isAsync ? { isAsync: true } : {}),
-        };
+        });
       }
     } else if (ev.kind === "tool_result") {
-      if (open) {
-        const matchesCallId = Boolean(ev.call_id && ev.call_id === open.callId);
-        const matchesToolName = Boolean(ev.name && isSupportedQuestionToolName(ev.name));
-        const matchesAsyncReceipt =
-          Boolean(open.isAsync) &&
+      if (ev.partial || openCalls.size === 0) continue;
+      let target: OpenMobileQuestionToolCall | undefined;
+      if (ev.call_id) {
+        target = openCalls.get(ev.call_id);
+      }
+      if (target) {
+        const isReceipt =
+          Boolean(target.isAsync) &&
           !ev.is_error &&
-          (matchesCallId || (Boolean(ev.name) && isAsyncQuestionToolName(ev.name))) &&
           isAsyncQuestionAcceptedOutput(ev.output);
-        if (matchesAsyncReceipt) {
+        if (!isReceipt) openCalls.delete(target.callId);
+        continue;
+      }
+      // Fallback for drifted or call_id-less results: match newest compatible open call.
+      const entries = [...openCalls.values()];
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        const cand = entries[i]!;
+        if (cand.isAsync) {
+          if (!ev.call_id && ev.name && isAsyncQuestionToolName(ev.name)) {
+            if (!ev.is_error && isAsyncQuestionAcceptedOutput(ev.output)) break;
+            openCalls.delete(cand.callId);
+            break;
+          }
           continue;
         }
         if (
-          matchesCallId ||
-          matchesToolName ||
-          isAskQuestionResultOutput(ev.output, open.questions)
+          (ev.name && isSupportedQuestionToolName(ev.name)) ||
+          isAskQuestionResultOutput(ev.output, cand.questions)
         ) {
-          open = null;
+          openCalls.delete(cand.callId);
+          break;
         }
       }
     } else if (ev.kind === "user_message") {
-      open = null;
+      if (!ev.synthetic) openCalls.clear();
     } else if (
+      ev.kind === "turn_end" ||
       ev.kind === "assistant_message" ||
       ev.kind === "reasoning" ||
       (ev.kind === "tool_call" && !isSupportedQuestionToolName(ev.name))
     ) {
-      if (!open?.isAsync) {
-        open = null;
-      }
+      clearSyncCalls();
     }
   }
-  return open;
+
+  let latest: OpenMobileQuestionToolCall | null = null;
+  for (const q of openCalls.values()) latest = q;
+  return latest;
 }
 
 /**
  * Merges live `terminal.read` choices, hostd `agent.interaction`, and open structured
  * question tool calls into a unified mobile Ask state with parity to Desktop's `AskQuestionDeck`.
+ * Live terminal `permission` and `auth` gates strictly preempt historical async question calls so
+ * stale theme/choice prompts can NEVER mask a real permission/auth confirmation.
  */
 export function buildMobileAskState(params: {
   agent: Pick<Agent, "status" | "interaction">;
@@ -240,13 +248,14 @@ export function buildMobileAskState(params: {
   seenLiveMenuCallId?: string | null;
 }): MobileQuestionState | null {
   const { agent, events, tailLines, liveChoices, dismissedCallId, submittedCallId, seenLiveMenuCallId } = params;
-  const openCall = findOpenMobileQuestionToolCall(events);
+  const interaction = agent.interaction;
+  const isPermissionOrAuthGate = interaction?.kind === "permission" || interaction?.kind === "auth";
+  const openCall = isPermissionOrAuthGate ? null : findOpenMobileQuestionToolCall(events);
   const openQuestions = openCall?.questions ?? [];
   const callId = openCall?.callId;
-  const interaction = agent.interaction;
   const hasQuestionInteraction = interaction?.kind === "question";
   const hasPermissionOrAuthChoices =
-    (interaction?.kind === "permission" || interaction?.kind === "auth") &&
+    isPermissionOrAuthGate &&
     Array.isArray(interaction?.choices) &&
     interaction.choices.length > 0;
   const hasInteractiveChoices = hasQuestionInteraction || hasPermissionOrAuthChoices;

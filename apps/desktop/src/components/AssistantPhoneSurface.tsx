@@ -1,6 +1,6 @@
 /** One receiver for the current assistant, with isolated drafts and a shared partner directory. */
-import { lazy, Suspense, memo, useCallback, useEffect, useMemo, useRef, useLayoutEffect } from "react";
-import { assistantConfigStore, assistantStore, sendToAssistant, useTeaHouseEnabled } from "../lib/assistant";
+import { lazy, Suspense, memo, useCallback, useEffect, useMemo, useRef, useLayoutEffect, useState } from "react";
+import { assistantConfigStore, assistantStore, useTeaHouseEnabled } from "../lib/assistant";
 import {
   assistantAvatarStore,
   DEFAULT_ASSISTANT_AVATAR_ID,
@@ -15,12 +15,12 @@ import {
   applyAssistantPhonePreviewSeed,
   assistantPhoneStore,
   clearAssistantPhonePreviewSeed,
-  clearPromoteToMainChat,
   completeAssistantPhoneReceiptHold,
   countOnlinePhoneAccounts,
   deriveLivePhoneThreadsFromItems,
   extractConnectedSocialChannels,
   extractSocialPhoneAccounts,
+  getAssistantPhoneTraces,
   isPhoneReceipt,
   liveStageStatusText,
   makePhoneIsolationKey,
@@ -32,34 +32,40 @@ import {
   setAssistantPhoneHoverPaused,
   setAssistantPhoneLightboxImage,
   setAssistantPhoneOpen,
+  toggleAssistantPhoneTakeover,
   updateAssistantPhoneDraft,
   type AssistantPhoneAccount,
   type AssistantPhoneIdentityOption,
   type AssistantPhoneLayout,
   type AssistantPhonePreviewSeed,
-  type AssistantPhoneThread,
 } from "../lib/assistantPhoneState";
 import {
+  isPhoneInputActivelyComposing,
   loadSocialPhoneState,
   markSocialPhoneThreadReadRemote,
-  promoteSocialPhoneExcerptRemote,
   sendSocialPhoneReplyRemote,
+  toggleSocialPhoneTakeoverRemote,
   trackPhoneComposition,
 } from "../lib/assistantPhoneClient";
 import {
   buildPhoneSkinCssVars,
+  usesStandardPhoneFinish,
   cancelPhoneSkinTryOn,
   phoneSkinStore,
   resolveEffectivePhoneCustomization,
   resolveEffectivePhoneSkin,
 } from "../lib/phoneSkinStore";
 import { settingsStore } from "../lib/store";
+import { assistantPhoneRooms, phoneReplyAccess, uniquePhoneThread } from "../lib/phoneReplyAccess";
+import { phoneSyncEpoch, phoneSyncStore } from "../lib/phoneSyncState";
 import {
   backInPhone,
   filterInbox,
   openPhoneBrief,
   openPhone,
   openPartnerPage,
+  resumePhoneInbox,
+  startPhoneSourceSetup,
   phoneNavigationStore,
 } from "../lib/phoneNavigation";
 import { consumePendingTeaOpenRoom, ensureTeaHouseStarted, getTotalTeaUnread, teaHouseStore } from "../lib/teaHouse";
@@ -72,9 +78,12 @@ import { useAssistantDisplayName } from "./AssistantInlineWorkspace";
 import {
   AssistantPhoneAccountRoster,
   AssistantPhoneImageLightbox,
+  type PhoneSourceSetup,
 } from "./AssistantPhoneAccountRoster";
 import { AssistantPhoneThreadPane } from "./AssistantPhoneThreadPane";
 import { PocketModal, useToast } from "./PocketUI";
+import { attachPhoneSheetHost } from "./phonePartnerSheets";
+import { usePhoneMotion } from "./usePhoneMotion";
 import { RadioPhoneHeader } from "./RadioPhoneHeader";
 import { PhoneInboxFilters, RadioPhoneInbox } from "./RadioPhoneInbox";
 
@@ -91,15 +100,11 @@ declare global {
 
 export interface AssistantPhoneSurfaceProps {
   layout: AssistantPhoneLayout;
-  onOpenConnectionsDrawer: () => void;
   onDismiss?: () => void;
-  onOpenManagement?: (route: "social" | "subscriptions") => void;
 }
 
 export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
   layout,
-  onOpenConnectionsDrawer,
-  onOpenManagement,
   onDismiss,
 }: AssistantPhoneSurfaceProps) {
   const toast = useToast();
@@ -120,7 +125,8 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
 
   const teaEnabled = useTeaHouseEnabled();
   const tea = teaHouseStore.use((s) => s);
-  const { route, page, command, sourceFocus, filter, briefKey } = phoneNavigationStore.use((s) => s);
+  const navigation = phoneNavigationStore.use((s) => s);
+  const { route, page, command, sourceFocus, filter, briefKey } = navigation;
   const partnerOpen = teaEnabled && (route === "partners" || page !== null);
   const partnerUnread = teaEnabled && tea.ready && !tea.vaultLocked ? getTotalTeaUnread(tea) : 0;
   const alert = teaEnabled && !tea.vaultLocked ? tea.latestIncomingAlert : null;
@@ -139,11 +145,22 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
     const id = consumePendingTeaOpenRoom();
     if (id) openPartnerPage({ kind: "room", id, from: "partners" });
   }, [teaEnabled, tea.ready, tea.vaultLocked, tea.pendingOpenRoomId]);
-  const shellRef = useRef<HTMLDivElement | null>(null);
+  const [switching, setSwitching] = useState(false);
+  const [localSetup, setSourceSetup] = useState<PhoneSourceSetup | null>(null);
+  const sourceSetup = command?.setup
+    ? (command.setup === "accounts" ? "connection" : "subscription")
+    : localSetup;
+  const detail = Boolean(page || briefKey || phone.activeThreadId || sourceSetup);
+  const { shell: shellRef, attach, remember, depart } = usePhoneMotion({
+    key: JSON.stringify([route, page?.kind, detail, switching, phone.lightboxImage != null]),
+    depth: switching || phone.lightboxImage ? 3 : route === "dress" ? 2 : Number(detail),
+    index: ["messages", "partners", "sources"].indexOf(route),
+  }, phone.open);
   const listScrollRef = useRef<HTMLDivElement | null>(null);
   const threadScrollRef = useRef<HTMLDivElement | null>(null);
   const wasOpenRef = useRef(phone.open);
   const focusWasInsideRef = useRef(false);
+  const openedFromEar = useRef(false);
 
   // Opt-in visual QA preview injection (no fake data in production).
   useEffect(() => {
@@ -178,45 +195,57 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
     return () => document.removeEventListener("focusin", trackFocus, true);
   }, [phone.open]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (wasOpenRef.current && !phone.open) {
       const st = assistantPhoneStore.get();
-      if (st.lastCloseWasManual && focusWasInsideRef.current) {
-        queueMicrotask(() =>
-          document.querySelector<HTMLElement>('[data-testid="assistant-phone-ear"]')?.focus({ preventScroll: true }),
-        );
+      const returningToEar = openedFromEar.current && document.activeElement === document.body;
+      if (st.lastCloseWasManual && (focusWasInsideRef.current || returningToEar)) {
+        queueMicrotask(() => {
+          if (assistantPhoneStore.get().open || document.activeElement !== document.body) return;
+          const ears = document.querySelectorAll<HTMLElement>('[data-testid="assistant-phone-ear"]');
+          Array.from(ears).find(ear => ear.getClientRects().length && !ear.closest("[inert]"))?.focus({ preventScroll: true });
+        });
       }
+      openedFromEar.current = false;
       focusWasInsideRef.current = false;
     }
     wasOpenRef.current = phone.open;
   }, [phone.open]);
 
-  // Pinned phones only lose the transient receipt, never the owner’s current route.
+  // Pinned phones only lose the transient receipt, never the owner’s current route or active typing.
   useEffect(() => {
     if (phone.hoverPaused || (phone.presenceMode !== "receipt_hold" && !isPhoneReceipt(phone.liveActivity))) return;
-    const timer = window.setTimeout(() => completeAssistantPhoneReceiptHold(), ASSISTANT_PHONE_RECEIPT_HOLD_MS);
+    const timer = window.setTimeout(
+      () => completeAssistantPhoneReceiptHold({ phoneInputActive: isPhoneInputActivelyComposing() }),
+      ASSISTANT_PHONE_RECEIPT_HOLD_MS,
+    );
     return () => window.clearTimeout(timer);
   }, [phone.presenceMode, phone.hoverPaused, phone.liveActivity]);
 
   const closePhone = useCallback(() => {
+    depart();
     if (onDismiss) onDismiss();
     else setAssistantPhoneOpen(false, "manual");
-  }, [onDismiss]);
+  }, [depart, onDismiss]);
 
-  // Escape closes topmost layer first (lightbox -> promote -> subpage -> thread -> phone).
+  useLayoutEffect(() => setSourceSetup(null), [phone.open, phone.activeAssistantId, route, sourceFocus, command, server, deviceId]);
+  useLayoutEffect(() => setSwitching(false), [phone.open, phone.activeAssistantId, navigation, server, deviceId]);
+  const dismissLocalPage = useCallback(() => {
+    if (switching) setSwitching(false);
+    else if (assistantPhoneStore.get().lightboxImage) setAssistantPhoneLightboxImage(null);
+    else if (localSetup) setSourceSetup(null);
+    else return false;
+    return true;
+  }, [switching, localSetup]);
+
+  // Escape closes the topmost page before leaving the phone.
   useEffect(() => {
     if (!phone.open || layout.mode === "modal") return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || document.querySelector('[role="dialog"]'))
         return;
       const st = assistantPhoneStore.get();
-      if (st.lightboxImage) {
-        e.preventDefault();
-        setAssistantPhoneLightboxImage(null);
-      } else if (st.promotePreview) {
-        e.preventDefault();
-        clearPromoteToMainChat();
-      } else if (backInPhone()) {
+      if (dismissLocalPage() || backInPhone()) {
         e.preventDefault();
       } else if (st.activeThreadId) {
         e.preventDefault();
@@ -228,7 +257,7 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [phone.open, layout.mode, closePhone]);
+  }, [phone.open, layout.mode, closePhone, dismissLocalPage]);
 
   const connectedChannels = useMemo(() => extractConnectedSocialChannels(connectors), [connectors]);
   const mainAvatarSrc = useMemo(() => {
@@ -282,6 +311,7 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
     [assistantOptions, phone.activeAssistantId],
   );
 
+  const standard = usesStandardPhoneFinish(currentAssistant.id, skinState);
   const effectiveSkin = useMemo(
     () => resolveEffectivePhoneSkin(currentAssistant.id, skinState),
     [currentAssistant.id, skinState],
@@ -307,12 +337,20 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
     };
   }, [currentAssistant.id, phone.open, route]);
 
-  const allThreads = useMemo<AssistantPhoneThread[]>(() => {
-    if (phone.previewActive || phone.serverBacked) {
-      return phone.threads.filter((t) => t.assistantId === currentAssistant.id);
-    }
-    return deriveLivePhoneThreadsFromItems(items, currentAssistant.id, currentAssistant.name);
-  }, [phone.previewActive, phone.serverBacked, phone.threads, items, currentAssistant]);
+  const { allThreads, ambiguous } = useMemo(() => {
+    if (phone.previewActive || phone.serverBacked || (isMockServer(server) && phone.threads.length))
+      return assistantPhoneRooms(phone.threads, currentAssistant.id);
+    return { allThreads: deriveLivePhoneThreadsFromItems(items, currentAssistant.id, currentAssistant.name), ambiguous: null };
+  }, [phone.previewActive, phone.serverBacked, phone.threads, items, currentAssistant, server]);
+
+  // Once a selection is ambiguous, require a fresh tap even if a later sync
+  // leaves just one of those bindings behind.
+  useLayoutEffect(() => {
+    if (!phone.activeThreadId || !ambiguous?.has(phone.activeThreadId)) return;
+    const live = assistantPhoneStore.get();
+    if (live.threads === phone.threads && live.activeAssistantId === currentAssistant.id &&
+        live.activeThreadId === phone.activeThreadId) openAssistantPhoneThread(null);
+  }, [ambiguous, phone.threads, phone.activeThreadId, currentAssistant.id]);
 
   const accounts = useMemo<AssistantPhoneAccount[]>(() => {
     if (phone.previewActive || phone.serverBacked) {
@@ -339,7 +377,7 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
 
   const showMessages = route === "messages" && !partnerOpen && !activeBrief;
   const activeThread = useMemo(
-    () => showMessages && phone.activeThreadId ? allThreads.find(t => t.id === phone.activeThreadId) ?? null : null,
+    () => showMessages && phone.activeThreadId ? uniquePhoneThread(allThreads, phone.activeThreadId) ?? null : null,
     [showMessages, allThreads, phone.activeThreadId],
   );
   const showList = showMessages && !activeThread;
@@ -356,6 +394,7 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
         assistantId: currentAssistant.id,
         assistantGeneration: generation,
         bindingId: activeThread.bindingId,
+        connectorId: activeThread.connectorId,
         bindingVersion: activeThread.bindingVersion,
         threadId: activeThread.id,
       })
@@ -364,12 +403,17 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
   useLayoutEffect(() => {
     const el = listScrollRef.current;
     if (!showList || !phone.open || !el) return;
-    el.scrollTop = assistantPhoneStore.get().scrollByKey[listScrollKey] ?? 0;
+    let position = assistantPhoneStore.get().scrollByKey[listScrollKey] ?? 0;
+    el.scrollTop = position;
+    const remember = () => { if (el.clientHeight) position = el.scrollTop; };
+    el.addEventListener("scroll", remember, { passive: true });
     return () => {
       const settings = settingsStore.get();
+      el.removeEventListener("scroll", remember);
       if (settings.server !== server || settings.deviceId !== deviceId) return;
-      if (el.isConnected && el.scrollTop !== (assistantPhoneStore.get().scrollByKey[listScrollKey] ?? 0)) {
-        saveAssistantPhoneScroll(listScrollKey, el.scrollTop);
+      remember();
+      if (position !== (assistantPhoneStore.get().scrollByKey[listScrollKey] ?? 0)) {
+        saveAssistantPhoneScroll(listScrollKey, position);
       }
     };
   }, [phone.open, listScrollKey, showList, server, deviceId]);
@@ -387,6 +431,10 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
       ? phone.previewOnlineCount
       : countOnlinePhoneAccounts(accounts);
 
+  const assistantTraces = useMemo(
+    () => getAssistantPhoneTraces(phone, currentAssistant.id),
+    [phone.runningOps, phone.recentTracesByAssistant, currentAssistant.id],
+  );
   const liveActivity =
     phone.liveActivity && phone.liveActivity.assistantId === currentAssistant.id && phone.liveActivity.stage !== "idle"
       ? phone.liveActivity
@@ -437,13 +485,52 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
   );
 
   const sending = useRef(new Set<string>());
+  const [busyRooms, setBusyRooms] = useState<ReadonlySet<string>>(sending.current);
+  const markBusy = useCallback((key: string, busy: boolean) => {
+    const next = new Set(sending.current);
+    if (busy) next.add(key);
+    else next.delete(key);
+    sending.current = next;
+    setBusyRooms(next);
+  }, []);
+  const sync = phoneSyncStore.use(s => s);
+  const epoch = phoneSyncEpoch();
+  const mode = isMockServer(server) ? "demo" : server && deviceId ? "live" : "offline";
+  const reply = phoneReplyAccess(phone, activeThread, currentAssistant, mode, sync.phase);
+  const handoff = activeThread?.takenOver
+    ? phoneReplyAccess(phone, activeThread, currentAssistant, mode, sync.phase, "handoff")
+    : "readonly";
+  const canAct = useCallback((action: "reply" | "handoff") => {
+    // A sync or account switch may have landed before the old button unmounts.
+    const session = settingsStore.get();
+    const live = assistantPhoneStore.get();
+    const required = action === "handoff" ? handoff : reply;
+    return required !== "readonly" && activeThreadIsoKey && !sending.current.has(activeThreadIsoKey) &&
+      session.server === server && session.deviceId === deviceId && epoch === phoneSyncEpoch() &&
+      sync === phoneSyncStore.get() && navigation === phoneNavigationStore.get() &&
+      phoneReplyAccess(live, activeThread, currentAssistant, mode, sync.phase, action) === required;
+  }, [reply, handoff, activeThread, activeThreadIsoKey, currentAssistant, mode, sync, navigation, server, deviceId, epoch]);
+  const handBack = useCallback(() => {
+    if (!activeThread?.takenOver || !activeThreadIsoKey || !canAct("handoff")) return;
+    if (handoff === "local") {
+      toggleAssistantPhoneTakeover(activeThread.id, false);
+      return;
+    }
+    markBusy(activeThreadIsoKey, true);
+    void toggleSocialPhoneTakeoverRemote(activeThread.id, false)
+      .then(ok => {
+        if (!ok && phoneSyncEpoch() === epoch && assistantPhoneStore.get().activeThreadId === activeThread.id)
+          toast("未能交回助理，请稍后重试", true);
+      })
+      .finally(() => markBusy(activeThreadIsoKey, false));
+  }, [activeThread, activeThreadIsoKey, handoff, canAct, markBusy, epoch, toast]);
   const handleSendQuickReply = useCallback(() => {
-    if (!activeThread || !activeThreadIsoKey) return;
+    if (!activeThread || !activeThreadIsoKey || !canAct("reply")) return;
     const original = phone.draftsByKey[activeThreadIsoKey] ?? "";
     const draft = original.trim();
-    if (!draft || sending.current.has(activeThreadIsoKey)) return;
-    if (phone.serverBacked && !phone.previewActive) {
-      sending.current.add(activeThreadIsoKey);
+    if (!draft || assistantPhoneStore.get().draftsByKey[activeThreadIsoKey] !== original) return;
+    if (reply === "remote") {
+      markBusy(activeThreadIsoKey, true);
       void sendSocialPhoneReplyRemote(activeThread.id, draft)
         .then((res) => {
           const session = settingsStore.get();
@@ -461,11 +548,7 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
             toast(`发送失败：${res.error || "渠道暂不可达"}`, true);
           }
         })
-        .finally(() => sending.current.delete(activeThreadIsoKey));
-      return;
-    }
-    if (!phone.previewActive && !isMockServer(server)) {
-      toast("连接尚未就绪，消息未发出", true);
+        .finally(() => markBusy(activeThreadIsoKey, false));
       return;
     }
     if (!sendOwnerTakeoverMessage(activeThread.id, draft, { isolationKey: activeThreadIsoKey })) return;
@@ -474,55 +557,40 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
     activeThread,
     activeThreadIsoKey,
     phone.draftsByKey,
-    phone.serverBacked,
-    phone.previewActive,
+    canAct,
+    markBusy,
+    reply,
     toast,
     server,
     deviceId,
   ]);
 
-  const handleConfirmPromote = useCallback(() => {
-    const preview = phone.promotePreview;
-    if (!preview || assistantPhoneStore.get().promotePreview !== preview) return;
-    clearPromoteToMainChat();
-    if (phone.serverBacked && !phone.previewActive) {
-      // The relay appends the excerpt. Sending it as a new user turn would duplicate it.
-      void promoteSocialPhoneExcerptRemote(preview.threadId, preview.snippet).then((ok) => {
-        if (settingsStore.get().server !== server || settingsStore.get().deviceId !== deviceId) return;
-        toast(ok ? "已带入主对话" : "摘录未带入，请稍后重试", !ok);
-      });
-      return;
-    }
-    if (phone.previewActive || !isMockServer(server)) {
-      toast("当前未连接，摘录未带入主对话", true);
-      return;
-    }
-    const text = `【来自${currentAssistant.name}的手机摘录】\n${preview.snippet}`;
-    void sendToAssistant(text).then(
-      () => toast("已带入主对话"),
-      () => toast("摘录未带入，请稍后重试", true),
-    );
-  }, [phone.promotePreview, phone.serverBacked, phone.previewActive, currentAssistant.name, server, deviceId, toast]);
-
   const activeThreadAccount = activeThread ? threadAccount(activeThread, accounts) ?? null : null;
 
+  const showSwitcher = switching && assistantOptions.length > 1;
   const phoneContent = (
     <div
-      ref={shellRef}
+      ref={attach}
       className={`ap-shell${phone.presenceMode === "auto_preview" ? " is-auto-preview" : ""}${
         liveActivity ? " is-live" : ""
       }`}
       data-testid="assistant-phone-shell"
       data-route={route}
-      data-skin={effectiveSkin.id}
+      data-standard={standard || undefined}
+      data-skin={standard ? "standard" : effectiveSkin.id}
       data-texture={effectiveSkin.texture}
       data-finish={finish.frameFinish}
       data-wallpaper={finish.wallpaper}
       data-charm={finish.charm}
-      style={skinCssVars}
+      style={standard ? undefined : skinCssVars}
       onMouseEnter={() => setAssistantPhoneHoverPaused(true)}
       onMouseLeave={() => setAssistantPhoneHoverPaused(false)}
       onPointerDown={() => {
+        if (phone.presenceMode === "auto_preview" || phone.presenceMode === "receipt_hold") {
+          pinAssistantPhone();
+        }
+      }}
+      onFocusCapture={() => {
         if (phone.presenceMode === "auto_preview" || phone.presenceMode === "receipt_hold") {
           pinAssistantPhone();
         }
@@ -532,100 +600,115 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
       <Suspense fallback={null}>
         <Charm charm={finish.charm} size="stage" />
       </Suspense>
-      <div className="ap-screen">
+      <div className="ap-screen" ref={attachPhoneSheetHost}>
         <Suspense fallback={null}>
-          <Wallpaper wallpaper={finish.wallpaper} className="ap-wallpaper" />
+          {standard
+            ? <div className="ap-wallpaper ap-glass-reflection" aria-hidden />
+            : <Wallpaper wallpaper={finish.wallpaper} className="ap-wallpaper" />}
         </Suspense>
         <RadioPhoneHeader
           assistant={currentAssistant}
           options={assistantOptions}
+          unreadById={unreadById}
+          switching={showSwitcher}
+          onSwitch={setSwitching}
           live={liveStatusLine}
           online={onlineCount}
           accounts={accounts.length}
-          skinName={effectiveSkin.name}
+          skinName={standard ? "原生" : effectiveSkin.name}
           onClose={closePhone}
           avatar={activeCompanionAvatarSrc}
-          onDress={route === "dress" ? undefined : () => openPhone("dress")}
+          onDress={route === "dress" || sourceSetup || phone.lightboxImage ? undefined : () => openPhone("dress")}
           onBack={backInPhone}
-          canReturn={route === "dress" || Boolean(command && !page && !activeThread && !activeBrief)}
+          canReturn={!sourceSetup && !phone.lightboxImage && (route === "dress" || Boolean(command && !page && !activeThread && !activeBrief))}
         />
-        {partnerOpen ? (
-          <AssistantPhonePartnerTab />
-        ) : route === "sources" ? (
-          <AssistantPhoneAccountRoster
-            assistantId={currentAssistant.id}
-            accounts={accounts}
-            focus={sourceFocus ?? undefined}
-            activeAccountId={phone.activeAccountId}
-            searchQuery={phone.accountSearchQuery}
-            onSearchChange={setAssistantPhoneAccountSearch}
-            onManage={currentAssistant.id === "main" ? onOpenConnectionsDrawer : undefined}
-            onManageSubscriptions={currentAssistant.id === "main" && onOpenManagement
-              ? () => onOpenManagement("subscriptions") : undefined}
-            onSelectAccount={id => filterInbox(id ? "social" : "all", id)}
-          />
-        ) : activeBrief ? (
-          <PhoneBriefDetail brief={activeBrief} onBack={backInPhone} />
-        ) : route === "dress" ? (
-          <div className="ap-studio">
-            <Suspense fallback={<div className="ap-note">正在展开装扮台…</div>}>
-              <PhoneDressUpStudio
-                key={currentAssistant.id}
-                assistantId={currentAssistant.id}
-                assistantName={currentAssistant.name}
-                avatarSrc={currentAssistant.avatarSrc}
-                isDark={isDarkTheme}
-                compact
-                onDone={() => { if (!backInPhone()) openPhone("messages"); }}
-              />
-            </Suspense>
-          </div>
-        ) : null}
-        {showMessages && (
-          <div className="ap-body">
-            {showList && (
-              <>
-                <PhoneInboxFilters
-                  filter={filter}
-                  partners={teaEnabled}
-                  accountName={phone.activeAccountId
-                    ? accounts.find(a => a.id === phone.activeAccountId)?.displayName || "账号不可用" : undefined}
-                  onFilter={filterInbox}
+        {!showSwitcher && phone.lightboxImage && (
+          <AssistantPhoneImageLightbox image={phone.lightboxImage} onClose={() => setAssistantPhoneLightboxImage(null)} />
+        )}
+        <div className="ap-route-content" hidden={showSwitcher || Boolean(phone.lightboxImage)}>
+          {partnerOpen ? (
+            <AssistantPhonePartnerTab />
+          ) : route === "sources" ? (
+            <AssistantPhoneAccountRoster
+              assistantId={currentAssistant.id}
+              accounts={accounts}
+              focus={sourceFocus ?? undefined}
+              setup={sourceSetup}
+              onSetup={command?.setup ? () => backInPhone() : setSourceSetup}
+              onOpenMainSetup={() => startPhoneSourceSetup("accounts")}
+              activeAccountId={phone.activeAccountId}
+              searchQuery={phone.accountSearchQuery}
+              onSearchChange={setAssistantPhoneAccountSearch}
+              onSelectAccount={id => filterInbox(id ? "social" : "all", id)}
+            />
+          ) : activeBrief ? (
+            <PhoneBriefDetail brief={activeBrief} onBack={backInPhone} />
+          ) : route === "dress" ? (
+            <div className="ap-studio">
+              <Suspense fallback={<div className="ap-note">正在展开装扮台…</div>}>
+                <PhoneDressUpStudio
+                  key={currentAssistant.id}
+                  assistantId={currentAssistant.id}
+                  assistantName={currentAssistant.name}
+                  avatarSrc={currentAssistant.avatarSrc}
+                  isDark={isDarkTheme}
+                  compact
+                  onDone={() => { if (!backInPhone()) openPhone("messages"); }}
                 />
-                <div className="ap-list-pane" ref={listScrollRef}>
-                  <RadioPhoneInbox
-                    rows={rows}
+              </Suspense>
+            </div>
+          ) : null}
+          {showMessages && (
+            <div className="ap-body">
+              {showList && (
+                <>
+                  <PhoneInboxFilters
                     filter={filter}
-                    name={currentAssistant.name}
-                    onRead={handleOpenThread}
-                    onBrief={key => { saveList(); openPhoneBrief(key); }}
-                    onPartner={id => { saveList(); openPartnerPage({ kind: "room", id, from: "messages" }); }}
-                    liveThread={liveActivity?.threadId}
-                    liveStatus={liveStatusLine}
+                    partners={teaEnabled}
+                    accountName={phone.activeAccountId
+                      ? accounts.find(a => a.id === phone.activeAccountId)?.displayName || "账号不可用" : undefined}
+                    onFilter={filterInbox}
                   />
-                </div>
-              </>
-            )}
-            {activeThread ? (
-              <AssistantPhoneThreadPane
-                thread={activeThread}
-                currentAssistant={currentAssistant}
-                assistantActiveAvatarSrc={activeCompanionAvatarSrc}
-                activeThreadAccount={activeThreadAccount}
-                activeThreadIsoKey={activeThreadIsoKey}
-                phone={phone}
-                isDrafting={isDraftingActiveThread}
-                threadScrollRef={threadScrollRef}
-                onSendTakeover={handleSendQuickReply}
-                onConfirmPromote={handleConfirmPromote}
-              />
-            ) : null}
-          </div>
-        )}
-        {!page && !activeThread && !activeBrief && route !== "dress" && (
-          <PhoneNavigationBar route={route} partners={teaEnabled} unread={totalUnread + partnerUnread} />
-        )}
-
+                  <div className="ap-list-pane" ref={listScrollRef}>
+                    <RadioPhoneInbox
+                      rows={rows}
+                      assistantId={currentAssistant.id}
+                      accounts={phone.activeAccountId
+                        ? accounts.filter(account => account.id === phone.activeAccountId)
+                        : accounts}
+                      filter={filter}
+                      name={currentAssistant.name}
+                      onRead={handleOpenThread}
+                      onBrief={key => { saveList(); openPhoneBrief(key); }}
+                      onPartner={id => { saveList(); openPartnerPage({ kind: "room", id, from: "messages" }); }}
+                      liveThread={liveActivity?.threadId}
+                      liveStatus={liveStatusLine}
+                      traces={assistantTraces}
+                    />
+                  </div>
+                </>
+              )}
+              {activeThread ? (
+                <AssistantPhoneThreadPane
+                  thread={activeThread}
+                  currentAssistant={currentAssistant}
+                  assistantActiveAvatarSrc={activeCompanionAvatarSrc}
+                  activeThreadAccount={activeThreadAccount}
+                  activeThreadIsoKey={activeThreadIsoKey}
+                  phone={phone}
+                  isDrafting={isDraftingActiveThread}
+                  threadScrollRef={threadScrollRef}
+                  onSendTakeover={reply === "readonly" ? undefined : handleSendQuickReply}
+                  onHandoff={handoff === "readonly" ? undefined : handBack}
+                  busy={Boolean(activeThreadIsoKey && busyRooms.has(activeThreadIsoKey))}
+                />
+              ) : null}
+            </div>
+          )}
+          {!sourceSetup && !page && !activeThread && !activeBrief && route !== "dress" && (
+            <PhoneNavigationBar route={route} partners={teaEnabled} unread={totalUnread + partnerUnread} />
+          )}
+        </div>
         <div className="ap-home-bar" aria-hidden="true">
           <span className="ap-home-pill" />
         </div>
@@ -639,10 +722,13 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
         <AssistantPartyRail
           assistants={assistantOptions}
           activeAssistantId={currentAssistant.id}
-          onSelect={id => openPhone("messages", id)}
+          onSelect={(id, button) => {
+            openedFromEar.current = true;
+            remember(button);
+            resumePhoneInbox(id);
+          }}
           unreadById={unreadById}
           liveAssistantId={phone.liveActivity?.assistantId}
-          activeAvatarSrc={activeCompanionAvatarSrc}
         />
       )}
       {!phone.open && alert && (
@@ -666,7 +752,7 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
         <PocketModal
           open={phone.open}
           onOpenChange={(next) => {
-            if (!next && !backInPhone()) {
+            if (!next && !dismissLocalPage() && !backInPhone()) {
               if (activeThread) openAssistantPhoneThread(null);
               else closePhone();
             }
@@ -681,7 +767,6 @@ export const AssistantPhoneSurface = memo(function AssistantPhoneSurface({
         </PocketModal>
       ) : null}
 
-      <AssistantPhoneImageLightbox image={phone.lightboxImage} onClose={() => setAssistantPhoneLightboxImage(null)} />
     </>
   );
 });

@@ -46,6 +46,9 @@ import {
   WEBRTC_DC_DRAIN_POLL_MS,
   WEBRTC_DC_MAX_WAIT_MS,
   WEBRTC_DC_PROGRESS_STALL_MS,
+  WEBRTC_FILE_CHANNEL_IDLE_TIMEOUT_MS,
+  WEBRTC_FILE_CHANNEL_OPEN_TIMEOUT_MS,
+  createResettableChannelTimer,
   enableWeriftSctpPipelining,
   patchWeriftSctpTransport,
   resolveRemoteWebRtcChunkBytes,
@@ -1249,13 +1252,27 @@ export class WebRtcDirectServer {
       if (!active.rpcDc && !active.fastDc && !active.bulkDc) onDone();
     };
 
-    if (dc.readyState === "open") {
+    let welcomed = false;
+    let closedHandled = false;
+    const emitWelcomeOnce = () => {
+      if (welcomed) return;
+      welcomed = true;
       emitWelcome();
-    } else {
-      dc.stateChanged.subscribe((state) => {
-        if (state === "open") emitWelcome();
-        else if (state === "closed" || state === "closing") handleClosed();
-      });
+    };
+    const handleClosedOnce = () => {
+      if (closedHandled) return;
+      closedHandled = true;
+      handleClosed();
+    };
+
+    dc.stateChanged.subscribe((state) => {
+      if (state === "open") emitWelcomeOnce();
+      else if (state === "closed" || state === "closing") handleClosedOnce();
+    });
+    if (dc.readyState === "open") {
+      emitWelcomeOnce();
+    } else if (dc.readyState === "closed" || dc.readyState === "closing") {
+      handleClosedOnce();
     }
 
     dc.onMessage.subscribe((msg) => {
@@ -1334,15 +1351,8 @@ export class WebRtcDirectServer {
   private attachPutChannel(dc: RTCDataChannel, touch: () => void, active?: ActivePeer): void {
     let writer: DirectUploadWriter | null = null;
     let chain: Promise<void> = Promise.resolve();
-    let failed = false;
-    let channelClosed = false;
-    let pendingWriteBytes = 0;
-    let withheldRwnd = 0;
-    let disposed = false;
-
-    const sctp = active
-      ? (active.pc as unknown as { sctpTransport?: { sctp?: WeriftSctpInternals } }).sctpTransport?.sctp
-      : undefined;
+    let failed = false, channelClosed = false, pendingWriteBytes = 0, withheldRwnd = 0, disposed = false;
+    const sctp = active ? (active.pc as unknown as { sctpTransport?: { sctp?: WeriftSctpInternals } }).sctpTransport?.sctp : undefined;
 
     const adjustRwndBackpressure = () => {
       if (!sctp || typeof sctp.advertisedRwnd !== "number") return;
@@ -1353,6 +1363,10 @@ export class WebRtcDirectServer {
           const take = Math.min(delta, Math.max(0, sctp.advertisedRwnd));
           sctp.advertisedRwnd -= take;
           withheldRwnd += take;
+        } else if (delta < 0 && withheldRwnd > 0) {
+          const give = Math.min(withheldRwnd, -delta);
+          sctp.advertisedRwnd += give;
+          withheldRwnd -= give;
         }
       } else if (withheldRwnd > 0) {
         sctp.advertisedRwnd += withheldRwnd;
@@ -1368,17 +1382,16 @@ export class WebRtcDirectServer {
       }
     };
 
+    const watchdog = createResettableChannelTimer(() => fail(writer ? "upload idle timeout" : "upload init timeout"));
     const dispose = (abortReason?: string) => {
       if (disposed) return;
       disposed = true;
+      watchdog.clear();
       active?.fileDisposers?.delete(disposeRef);
       stateSub.unSubscribe();
       msgSub.unSubscribe();
       releaseAllRwnd();
-      if (writer) {
-        writer.abort(abortReason || "peer closed");
-        writer = null;
-      }
+      if (writer) { writer.abort(abortReason || "peer closed"); writer = null; }
     };
     const disposeRef = () => dispose("peer closed");
     active?.fileDisposers?.add(disposeRef);
@@ -1386,46 +1399,37 @@ export class WebRtcDirectServer {
     const fail = (message: string) => {
       if (failed) return;
       failed = true;
+      watchdog.clear();
       releaseAllRwnd();
       writer?.abort(message);
       writer = null;
       sendJson(dc, { type: "error", message });
-      try {
-        dc.close();
-      } catch {
-        // ignore
-      }
+      try { dc.close(); } catch { /* ignore */ }
       dispose(message);
     };
 
     const stateSub = dc.stateChanged.subscribe((st) => {
       if (st === "closed" || st === "closing") {
         channelClosed = true;
+        watchdog.clear();
         // Let any already-received queued chunks + `eof` drain before aborting an incomplete upload.
         void chain.finally(() => {
-          if (writer && channelClosed) {
-            writer.abort("datachannel closed");
-            writer = null;
-          }
+          if (writer && channelClosed) { writer.abort("datachannel closed"); writer = null; }
           dispose("datachannel closed");
         });
       }
     });
 
+    watchdog.arm(WEBRTC_FILE_CHANNEL_OPEN_TIMEOUT_MS);
     const msgSub = dc.onMessage.subscribe((raw) => {
       touch();
       if (failed || disposed) return;
+      watchdog.arm(WEBRTC_FILE_CHANNEL_IDLE_TIMEOUT_MS);
       const chunkBytes = typeof raw === "string" ? 0 : raw.byteLength;
-      if (chunkBytes > 0) {
-        pendingWriteBytes += chunkBytes;
-        adjustRwndBackpressure();
-      }
+      if (chunkBytes > 0) { pendingWriteBytes += chunkBytes; adjustRwndBackpressure(); }
       chain = chain.then(async () => {
         if (failed) {
-          if (chunkBytes > 0) {
-            pendingWriteBytes = Math.max(0, pendingWriteBytes - chunkBytes);
-            adjustRwndBackpressure();
-          }
+          if (chunkBytes > 0) { pendingWriteBytes = Math.max(0, pendingWriteBytes - chunkBytes); adjustRwndBackpressure(); }
           return;
         }
         try {
@@ -1436,64 +1440,50 @@ export class WebRtcDirectServer {
             if (msg.type === "put") {
               if (writer) throw new Error("upload already initialized");
               const w = this.opts.chunkedPut.openDirectStream(typeof msg.token === "string" ? msg.token : "");
-              if (!w) {
-                fail("upload session not found");
-                return;
-              }
+              if (!w) { fail("upload session not found"); return; }
               writer = w;
+              watchdog.arm(WEBRTC_FILE_CHANNEL_IDLE_TIMEOUT_MS);
               sendJson(dc, { type: "ready" });
               return;
             }
             if (msg.type === "eof") {
-              if (!writer) {
-                fail("upload not initialized");
-                return;
-              }
-              const current = writer;
-              writer = null;
+              if (!writer) { fail("upload not initialized"); return; }
+              const current = writer; writer = null;
               const receivedBytes = await current.finish();
+              watchdog.clear();
               releaseAllRwnd();
-              this.opts.log?.("info", "files", `direct-put (webrtc) received ${receivedBytes} bytes`, {
-                name: current.name,
-                total: current.totalBytes,
-              });
+              this.opts.log?.("info", "files", `direct-put (webrtc) received ${receivedBytes} bytes`, { name: current.name, total: current.totalBytes });
               sendJson(dc, { type: "done", receivedBytes });
               return;
             }
             return;
           }
-          if (!writer) {
-            fail("upload not initialized before binary chunk");
-            return;
-          }
+          if (!writer) { fail("upload not initialized before binary chunk"); return; }
           await writer.write(raw);
+          if (!failed && !disposed) watchdog.arm(WEBRTC_FILE_CHANNEL_IDLE_TIMEOUT_MS);
         } catch (err) {
           fail((err as Error)?.message || "webrtc upload failed");
         } finally {
-          if (chunkBytes > 0) {
-            pendingWriteBytes = Math.max(0, pendingWriteBytes - chunkBytes);
-            adjustRwndBackpressure();
-          }
+          if (chunkBytes > 0) { pendingWriteBytes = Math.max(0, pendingWriteBytes - chunkBytes); adjustRwndBackpressure(); }
         }
       });
     });
   }
 
   private attachGetChannel(dc: RTCDataChannel, touch: () => void, active?: ActivePeer): void {
-    let started = false;
+    let started = false, closed = false, disposed = false;
     let stream: import("node:fs").ReadStream | null = null;
-    let closed = false;
-    let disposed = false;
-
-    const chunkBytes = Math.max(
-      4096,
-      Math.min(WEBRTC_BIN_CHUNK_BYTES, active?.remoteChunkBytes ?? WEBRTC_BIN_CHUNK_BYTES),
-    );
+    const chunkBytes = Math.max(4096, Math.min(WEBRTC_BIN_CHUNK_BYTES, active?.remoteChunkBytes ?? WEBRTC_BIN_CHUNK_BYTES));
+    const openWatchdog = createResettableChannelTimer(() => {
+      if (started || disposed) return;
+      try { dc.close(); } catch { /* ignore */ }
+      dispose();
+    });
 
     const dispose = () => {
       if (disposed) return;
-      disposed = true;
-      closed = true;
+      disposed = true; closed = true;
+      openWatchdog.clear();
       active?.fileDisposers?.delete(dispose);
       msgSub.unSubscribe();
       closeSub.unSubscribe();
@@ -1503,13 +1493,10 @@ export class WebRtcDirectServer {
     active?.fileDisposers?.add(dispose);
 
     const closeSub = dc.stateChanged.subscribe((st) => {
-      if (st === "closed" || st === "closing") {
-        closed = true;
-        stream?.destroy();
-        dispose();
-      }
+      if (st === "closed" || st === "closing") { closed = true; stream?.destroy(); dispose(); }
     });
 
+    openWatchdog.arm(WEBRTC_FILE_CHANNEL_OPEN_TIMEOUT_MS);
     const msgSub = dc.onMessage.subscribe((raw) => {
       touch();
       if (started || closed || typeof raw !== "string") return;
@@ -1518,11 +1505,10 @@ export class WebRtcDirectServer {
         const parsed = JSON.parse(raw) as unknown;
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
         msg = parsed as typeof msg;
-      } catch {
-        return;
-      }
+      } catch { return; }
       if (msg.type !== "get" || typeof msg.token !== "string") return;
       started = true;
+      openWatchdog.clear();
 
       void (async () => {
         try {

@@ -6,13 +6,20 @@
  * - `MobileAttachPickerSheet`: Pocket action sheet offering "添加图片" and "添加文件"
  * - `MobilePendingFileChips`: non-image file badges on pending chat bubbles
  */
-import { memo, useState } from "react";
+import { memo, useEffect, useState } from "react";
 import { Image, Modal, Pressable, ScrollView, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { PUT_LIMITS } from "@herdr-pocket/protocol";
+import { PocketNative } from "../../modules/pocket-native";
 import { isFileAttachment, isImageAttachment, type Attachment } from "../lib/attach";
 import { formatMobileByteSize } from "../lib/filePreview";
+import {
+  loadMobileAttachmentPreview,
+  resolveMobileAttachmentPreviewSync,
+  type LocalFileChunkReader,
+  type MobileAttachmentPreviewResult,
+} from "../lib/mobileAttachmentPreview";
 import type { PendingAttachmentMeta } from "../lib/store";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
@@ -22,10 +29,13 @@ import { PocketActionSheet, PocketButton, type SheetAction } from "./pocket";
 type MciIconName = keyof typeof MaterialCommunityIcons.glyphMap;
 
 const IMAGE_THUMB_SIZE = 64;
+const COMPACT_IMAGE_THUMB_SIZE = 36;
 const FILE_CHIP_MIN_WIDTH = 148;
 const FILE_CHIP_MAX_WIDTH = 228;
 const FILE_CHIP_HEIGHT = 64;
+const COMPACT_FILE_CHIP_HEIGHT = 36;
 const REMOVE_BADGE_SIZE = 22;
+const COMPACT_REMOVE_BADGE_SIZE = 18;
 const QUEUED_THUMB_SIZE = 26;
 
 const CODE_EXTS = new Set([
@@ -77,6 +87,8 @@ export const MobileAttachmentPreviewStrip = memo(function MobileAttachmentPrevie
   attachments,
   padLeft,
   padRight,
+  compact = false,
+  readLocalFileChunk,
   onRemove,
   onPreviewImage,
   onInspectFile,
@@ -84,33 +96,63 @@ export const MobileAttachmentPreviewStrip = memo(function MobileAttachmentPrevie
   attachments: readonly Attachment[];
   padLeft: number;
   padRight: number;
+  compact?: boolean;
+  readLocalFileChunk?: LocalFileChunkReader;
   onRemove: (id: string) => void;
   onPreviewImage: (attachments: readonly Attachment[], index: number) => void;
   onInspectFile?: (attachment: Attachment) => void;
 }) {
   const p = usePalette();
   const [inspectedFile, setInspectedFile] = useState<Attachment | null>(null);
-  if (!attachments.length) return null;
+  const [asyncPreview, setAsyncPreview] = useState<{ id: string; result: MobileAttachmentPreviewResult } | null>(null);
 
   const activeInspected = inspectedFile
     ? attachments.find((a) => a.id === inspectedFile.id) ?? null
     : null;
+  const syncPreview = activeInspected ? resolveMobileAttachmentPreviewSync(activeInspected) : null;
+  const effectivePreview =
+    syncPreview ?? (activeInspected && asyncPreview?.id === activeInspected.id ? asyncPreview.result : null);
+
+  useEffect(() => {
+    if (!activeInspected || syncPreview !== null) return;
+    let alive = true;
+    const reader: LocalFileChunkReader | undefined =
+      readLocalFileChunk ??
+      (typeof PocketNative?.readFileChunk === "function"
+        ? (uri, offset, length) => PocketNative!.readFileChunk!(uri, offset, length)
+        : undefined);
+    void loadMobileAttachmentPreview(activeInspected, reader).then((result) => {
+      if (!alive) return;
+      setAsyncPreview({ id: activeInspected.id, result });
+    });
+    return () => {
+      alive = false;
+    };
+  }, [activeInspected, readLocalFileChunk, syncPreview]);
+
+  if (!attachments.length) return null;
+
   const inspectedBadge = activeInspected
     ? resolveMobileFileBadgeMeta({ name: activeInspected.name || "文件", kind: "file", mime: activeInspected.mime }, p)
     : null;
+  const thumbSize = compact ? COMPACT_IMAGE_THUMB_SIZE : IMAGE_THUMB_SIZE;
+  const removeSize = compact ? COMPACT_REMOVE_BADGE_SIZE : REMOVE_BADGE_SIZE;
 
   return (
     <>
-      <View testID="mobile-attachment-preview-strip" style={{ flexDirection: "row", alignItems: "center", marginTop: space.xs }}>
+      <View
+        testID="mobile-attachment-preview-strip"
+        style={{ flexDirection: "row", alignItems: "center", marginTop: compact ? 2 : space.xs }}
+      >
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
           contentContainerStyle={{
-            gap: space.md,
+            gap: compact ? space.sm : space.md,
             paddingLeft: padLeft,
             paddingRight: space.md,
-            paddingTop: 10,
-            paddingBottom: 4,
+            paddingTop: compact ? 4 : 10,
+            paddingBottom: compact ? 2 : 4,
             alignItems: "center",
           }}
           keyboardShouldPersistTaps="always"
@@ -118,7 +160,7 @@ export const MobileAttachmentPreviewStrip = memo(function MobileAttachmentPrevie
           {attachments.map((att, i) => {
             if (isImageAttachment(att) && att.data) {
               return (
-                <View key={att.id} style={{ width: IMAGE_THUMB_SIZE, height: IMAGE_THUMB_SIZE }}>
+                <View key={att.id} style={{ width: thumbSize, height: thumbSize }}>
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={`预览要发送的第 ${i + 1} 张图片`}
@@ -133,9 +175,9 @@ export const MobileAttachmentPreviewStrip = memo(function MobileAttachmentPrevie
                       accessibilityLabel={`要发送的第 ${i + 1} 张图片`}
                       resizeMode="cover"
                       style={{
-                        width: IMAGE_THUMB_SIZE,
-                        height: IMAGE_THUMB_SIZE,
-                        borderRadius: radius.md,
+                        width: thumbSize,
+                        height: thumbSize,
+                        borderRadius: compact ? radius.sm : radius.md,
                         backgroundColor: p.surface2,
                         borderWidth: 1,
                         borderColor: p.divider,
@@ -149,11 +191,11 @@ export const MobileAttachmentPreviewStrip = memo(function MobileAttachmentPrevie
                     accessibilityLabel={`移除第 ${i + 1} 张图片`}
                     style={({ pressed }) => ({
                       position: "absolute",
-                      top: -7,
-                      right: -7,
-                      width: REMOVE_BADGE_SIZE,
-                      height: REMOVE_BADGE_SIZE,
-                      borderRadius: REMOVE_BADGE_SIZE / 2,
+                      top: compact ? -5 : -7,
+                      right: compact ? -5 : -7,
+                      width: removeSize,
+                      height: removeSize,
+                      borderRadius: removeSize / 2,
                       alignItems: "center",
                       justifyContent: "center",
                       backgroundColor: pressed ? p.primaryPressed : p.primary,
@@ -161,7 +203,7 @@ export const MobileAttachmentPreviewStrip = memo(function MobileAttachmentPrevie
                       borderColor: p.surface,
                     })}
                   >
-                    <MaterialCommunityIcons name="close" size={12} color={p.onPrimary} />
+                    <MaterialCommunityIcons name="close" size={compact ? 10 : 12} color={p.onPrimary} />
                   </Pressable>
                 </View>
               );
@@ -182,74 +224,89 @@ export const MobileAttachmentPreviewStrip = memo(function MobileAttachmentPrevie
                     else setInspectedFile(att);
                   }}
                   style={({ pressed }) => ({
-                    minWidth: FILE_CHIP_MIN_WIDTH,
-                    maxWidth: FILE_CHIP_MAX_WIDTH,
-                    height: FILE_CHIP_HEIGHT,
-                    borderRadius: radius.md,
+                    minWidth: compact ? 128 : FILE_CHIP_MIN_WIDTH,
+                    maxWidth: compact ? 204 : FILE_CHIP_MAX_WIDTH,
+                    height: compact ? COMPACT_FILE_CHIP_HEIGHT : FILE_CHIP_HEIGHT,
+                    borderRadius: compact ? radius.pill : radius.md,
                     backgroundColor: pressed ? p.surface3 : p.surface,
                     borderWidth: 1,
                     borderColor: p.divider,
-                    paddingHorizontal: 10,
+                    paddingHorizontal: compact ? 8 : 10,
                     flexDirection: "row",
                     alignItems: "center",
-                    gap: 9,
+                    gap: compact ? 6 : 9,
                   })}
                 >
                   <View
                     style={{
-                      width: 36,
-                      height: 36,
-                      borderRadius: 10,
+                      width: compact ? 22 : 36,
+                      height: compact ? 22 : 36,
+                      borderRadius: compact ? 7 : 10,
                       backgroundColor: badge.bg,
                       alignItems: "center",
                       justifyContent: "center",
                       flexShrink: 0,
                     }}
                   >
-                    <MaterialCommunityIcons name={iconName} size={20} color={badge.fg} />
+                    <MaterialCommunityIcons name={iconName} size={compact ? 14 : 20} color={badge.fg} />
                   </View>
-                  <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-                    <Text
-                      numberOfLines={1}
-                      ellipsizeMode="middle"
-                      style={{ color: p.ink, fontFamily: fonts.bodySemi, fontSize: 12.5 }}
-                    >
-                      {att.name || "文件"}
-                    </Text>
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-                      {badge.extLabel ? (
-                        <View
-                          style={{
-                            paddingHorizontal: 5,
-                            paddingVertical: 1,
-                            borderRadius: 4,
-                            backgroundColor: badge.bg,
-                          }}
-                        >
-                          <Text style={{ color: badge.fg, fontFamily: fonts.monoBold, fontSize: 9.5 }}>
-                            {badge.extLabel}
-                          </Text>
-                        </View>
-                      ) : null}
-                      <Text numberOfLines={1} style={{ color: p.muted, fontFamily: fonts.mono, fontSize: 10.5, flexShrink: 1 }}>
+                  {compact ? (
+                    <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 5 }}>
+                      <Text
+                        numberOfLines={1}
+                        ellipsizeMode="middle"
+                        style={{ flex: 1, minWidth: 0, color: p.ink, fontFamily: fonts.bodySemi, fontSize: 12 }}
+                      >
+                        {att.name || "文件"}
+                      </Text>
+                      <Text style={{ flexShrink: 0, color: p.muted, fontFamily: fonts.mono, fontSize: 10 }}>
                         {sizeText}
                       </Text>
-                      {isLarge ? (
-                        <View
-                          style={{
-                            paddingHorizontal: 5,
-                            paddingVertical: 1,
-                            borderRadius: 4,
-                            backgroundColor: p.accentContainer,
-                          }}
-                        >
-                          <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 9.5 }}>
-                            分片
-                          </Text>
-                        </View>
-                      ) : null}
                     </View>
-                  </View>
+                  ) : (
+                    <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                      <Text
+                        numberOfLines={1}
+                        ellipsizeMode="middle"
+                        style={{ color: p.ink, fontFamily: fonts.bodySemi, fontSize: 12.5 }}
+                      >
+                        {att.name || "文件"}
+                      </Text>
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                        {badge.extLabel ? (
+                          <View
+                            style={{
+                              paddingHorizontal: 5,
+                              paddingVertical: 1,
+                              borderRadius: 4,
+                              backgroundColor: badge.bg,
+                            }}
+                          >
+                            <Text style={{ color: badge.fg, fontFamily: fonts.monoBold, fontSize: 9.5 }}>
+                              {badge.extLabel}
+                            </Text>
+                          </View>
+                        ) : null}
+                        <Text numberOfLines={1} style={{ color: p.muted, fontFamily: fonts.mono, fontSize: 10.5, flexShrink: 1 }}>
+                          {sizeText}
+                        </Text>
+                        {isLarge ? (
+                          <View
+                            style={{
+                              paddingHorizontal: 5,
+                              paddingVertical: 1,
+                              borderRadius: 4,
+                              backgroundColor: p.accentContainer,
+                            }}
+                          >
+                            <Text style={{ color: p.accentText, fontFamily: fonts.bodyBold, fontSize: 9.5 }}>
+                              分片
+                            </Text>
+                          </View>
+                        ) : null}
+                      </View>
+                    </View>
+                  )}
                 </Pressable>
                 <Pressable
                   onPress={() => onRemove(att.id)}
@@ -258,11 +315,11 @@ export const MobileAttachmentPreviewStrip = memo(function MobileAttachmentPrevie
                   accessibilityLabel={`移除文件 ${att.name || "附件"}`}
                   style={({ pressed }) => ({
                     position: "absolute",
-                    top: -7,
-                    right: -7,
-                    width: REMOVE_BADGE_SIZE,
-                    height: REMOVE_BADGE_SIZE,
-                    borderRadius: REMOVE_BADGE_SIZE / 2,
+                    top: compact ? -5 : -7,
+                    right: compact ? -5 : -7,
+                    width: removeSize,
+                    height: removeSize,
+                    borderRadius: removeSize / 2,
                     alignItems: "center",
                     justifyContent: "center",
                     backgroundColor: pressed ? p.primaryPressed : p.primary,
@@ -270,7 +327,7 @@ export const MobileAttachmentPreviewStrip = memo(function MobileAttachmentPrevie
                     borderColor: p.surface,
                   })}
                 >
-                  <MaterialCommunityIcons name="close" size={12} color={p.onPrimary} />
+                  <MaterialCommunityIcons name="close" size={compact ? 10 : 12} color={p.onPrimary} />
                 </Pressable>
               </View>
             );
@@ -279,8 +336,8 @@ export const MobileAttachmentPreviewStrip = memo(function MobileAttachmentPrevie
         <View
           style={{
             marginRight: padRight,
-            paddingHorizontal: 8,
-            paddingVertical: 3,
+            paddingHorizontal: compact ? 7 : 8,
+            paddingVertical: compact ? 2 : 3,
             borderRadius: radius.pill,
             backgroundColor: p.surface2,
             borderWidth: 1,
@@ -309,7 +366,7 @@ export const MobileAttachmentPreviewStrip = memo(function MobileAttachmentPrevie
               flex: 1,
               backgroundColor: p.scrim,
               justifyContent: "center",
-              padding: space.xl,
+              padding: space.lg,
             }}
           >
             <Pressable
@@ -322,14 +379,15 @@ export const MobileAttachmentPreviewStrip = memo(function MobileAttachmentPrevie
                 borderColor: p.divider,
                 padding: space.lg,
                 gap: space.md,
+                maxHeight: "78%",
               }}
             >
               <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
                 <View
                   style={{
-                    width: 44,
-                    height: 44,
-                    borderRadius: 12,
+                    width: 40,
+                    height: 40,
+                    borderRadius: 11,
                     backgroundColor: inspectedBadge.bg,
                     alignItems: "center",
                     justifyContent: "center",
@@ -338,7 +396,7 @@ export const MobileAttachmentPreviewStrip = memo(function MobileAttachmentPrevie
                 >
                   <MaterialCommunityIcons
                     name={fileAttachmentIcon(activeInspected.name, activeInspected.mime)}
-                    size={24}
+                    size={22}
                     color={inspectedBadge.fg}
                   />
                 </View>
@@ -352,29 +410,101 @@ export const MobileAttachmentPreviewStrip = memo(function MobileAttachmentPrevie
                 </View>
               </View>
 
-              <View
-                style={{
-                  backgroundColor: p.surface2,
-                  borderRadius: radius.md,
-                  borderWidth: 1,
-                  borderColor: p.divider,
-                  padding: space.md,
-                  gap: 6,
-                }}
-              >
-                <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8 }}>
-                  <Text style={{ color: p.muted, fontSize: 12 }}>文件类型</Text>
-                  <Text numberOfLines={1} style={{ color: p.ink, fontFamily: fonts.mono, fontSize: 12, flexShrink: 1 }}>
-                    {activeInspected.mime || inspectedBadge.extLabel}
-                  </Text>
+              {effectivePreview?.kind === "text" ? (
+                <View
+                  testID="mobile-staged-file-preview-text"
+                  style={{
+                    backgroundColor: p.surface2,
+                    borderRadius: radius.md,
+                    borderWidth: 1,
+                    borderColor: p.divider,
+                    overflow: "hidden",
+                  }}
+                >
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 8,
+                      paddingHorizontal: space.md,
+                      paddingVertical: 6,
+                      borderBottomWidth: 1,
+                      borderBottomColor: p.divider,
+                    }}
+                  >
+                    <Text style={{ color: p.muted, fontSize: 11.5, fontFamily: fonts.bodySemi }}>
+                      {effectivePreview.sourceLabel}
+                    </Text>
+                    <Text style={{ color: p.faint, fontFamily: fonts.mono, fontSize: 11 }}>
+                      {effectivePreview.truncated
+                        ? `仅预览前 ${formatMobileByteSize(effectivePreview.shownBytes) || `${effectivePreview.shownBytes} B`}`
+                        : `${effectivePreview.lineCount} 行`}
+                    </Text>
+                  </View>
+                  <ScrollView
+                    nestedScrollEnabled
+                    style={{ maxHeight: 260 }}
+                    contentContainerStyle={{ padding: space.md }}
+                  >
+                    <Text
+                      selectable
+                      style={{
+                        color: p.ink,
+                        fontFamily: effectivePreview.monospace ? fonts.mono : fonts.body,
+                        fontSize: effectivePreview.monospace ? 12.5 : 13.5,
+                        lineHeight: effectivePreview.monospace ? 19 : 21,
+                      }}
+                    >
+                      {effectivePreview.text}
+                    </Text>
+                    {effectivePreview.truncated ? (
+                      <Text style={{ color: p.muted, fontSize: 11.5, marginTop: space.sm }}>
+                        已截断显示，完整内容将在发送时按原文件传出。
+                      </Text>
+                    ) : null}
+                  </ScrollView>
                 </View>
-                <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8 }}>
-                  <Text style={{ color: p.muted, fontSize: 12 }}>传输方式</Text>
-                  <Text style={{ color: p.ink, fontFamily: fonts.bodySemi, fontSize: 12 }}>
-                    {activeInspected.bytes > PUT_LIMITS.fileBytes ? "大文件分片并发传输" : "即时单包直传"}
+              ) : effectivePreview?.kind === "unsupported" ? (
+                <View
+                  testID="mobile-staged-file-preview-unsupported"
+                  style={{
+                    backgroundColor: p.surface2,
+                    borderRadius: radius.md,
+                    borderWidth: 1,
+                    borderColor: p.divider,
+                    padding: space.md,
+                    gap: 6,
+                  }}
+                >
+                  <Text style={{ color: p.ink, fontFamily: fonts.bodySemi, fontSize: 13 }}>
+                    {effectivePreview.title}
                   </Text>
+                  <Text style={{ color: p.muted, fontSize: 12, lineHeight: 18 }}>
+                    {effectivePreview.detail}
+                  </Text>
+                  {activeInspected.bytes > PUT_LIMITS.fileBytes ? (
+                    <View style={{ flexDirection: "row", justifyContent: "space-between", gap: 8, paddingTop: 4 }}>
+                      <Text style={{ color: p.muted, fontSize: 12 }}>大文件处理</Text>
+                      <Text style={{ color: p.ink, fontFamily: fonts.bodySemi, fontSize: 12 }}>
+                        大文件分片并发传输
+                      </Text>
+                    </View>
+                  ) : null}
                 </View>
-              </View>
+              ) : (
+                <View
+                  style={{
+                    backgroundColor: p.surface2,
+                    borderRadius: radius.md,
+                    borderWidth: 1,
+                    borderColor: p.divider,
+                    padding: space.md,
+                  }}
+                >
+                  <Text style={{ color: p.muted, fontSize: 12.5 }}>正在读取本地预览…</Text>
+                </View>
+              )}
 
               <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: space.sm }}>
                 <PocketButton
@@ -389,7 +519,7 @@ export const MobileAttachmentPreviewStrip = memo(function MobileAttachmentPrevie
                   移除附件
                 </PocketButton>
                 <PocketButton size="sm" variant="soft" onPress={() => setInspectedFile(null)}>
-                  知道了
+                  关闭
                 </PocketButton>
               </View>
             </Pressable>

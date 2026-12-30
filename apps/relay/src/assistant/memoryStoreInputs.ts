@@ -1,6 +1,17 @@
 /** Canonical sanitization for both migrated and newly written mesh observations. */
 import { randomUUID } from "node:crypto";
-import { ASSISTANT_MEMORY_LIMITS, type AssistantMemorySource, type AssistantMemorySourceKind } from "@herdr-pocket/protocol";
+import {
+  ASSISTANT_MEMORY_LIMITS,
+  type AssistantMemoryAuthority,
+  type AssistantMemoryEdgeOrigin,
+  type AssistantMemoryEdgeRelation,
+  type AssistantMemoryHitBucket,
+  type AssistantMemorySortKey,
+  type AssistantMemorySource,
+  type AssistantMemorySourceKind,
+  type AssistantMemoryTier,
+  type AssistantMemoryValidity,
+} from "@herdr-pocket/protocol";
 import { noEmoji } from "./speech.ts";
 
 export const VALID_SOURCE_KINDS = new Set<AssistantMemorySourceKind>([
@@ -11,6 +22,46 @@ export const VALID_SOURCE_KINDS = new Set<AssistantMemorySourceKind>([
   "notice",
   "manual",
 ]);
+
+export const VALID_AUTHORITIES = new Set<AssistantMemoryAuthority>(["owner", "assistant", "inferred"]);
+export const VALID_VALIDITIES = new Set<AssistantMemoryValidity>(["current", "needs_review", "disputed", "historical"]);
+export const VALID_EDGE_RELATIONS = new Set<AssistantMemoryEdgeRelation>([
+  "related",
+  "support",
+  "contradict",
+  "supplement",
+  "co_recalled",
+  "supersedes",
+]);
+export const VALID_EDGE_ORIGINS = new Set<AssistantMemoryEdgeOrigin>(["auto", "assistant", "owner"]);
+export const VALID_TIERS = new Set<AssistantMemoryTier>(["hot", "warm", "cold", "dormant"]);
+export const VALID_HIT_BUCKETS = new Set<AssistantMemoryHitBucket | "unhit">([
+  "high_hit",
+  "needs_verification",
+  "never_recalled",
+  "unhit",
+]);
+export const VALID_SORT_KEYS = new Set<AssistantMemorySortKey>([
+  "default",
+  "hit_rate_desc",
+  "useful_desc",
+  "recall_desc",
+  "updated_desc",
+]);
+
+export const DEFAULT_CONFIDENCE_BY_AUTHORITY: Record<AssistantMemoryAuthority, number> = {
+  owner: 0.95,
+  assistant: 0.78,
+  inferred: 0.55,
+};
+export const DEFAULT_EDGE_WEIGHT_BY_RELATION: Record<AssistantMemoryEdgeRelation, number> = {
+  related: 0.65,
+  support: 0.8,
+  contradict: 0.75,
+  supplement: 0.72,
+  co_recalled: 0.32,
+  supersedes: 0.85,
+};
 
 export const MEMORY_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,95}$/;
 const CTRL_CHAR_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;

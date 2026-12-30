@@ -81,6 +81,11 @@ const SUITES = [
     title: "飞书多助理独立建号/漂移同步 + 纯模型共享仲裁 + 话题内双通路防环接力基准（B1–B5 真实传输）",
     file: "tests/e2e/feishu-scenario-multibot.bench.test.ts",
   },
+  {
+    id: "human-factual-copy-and-commitments",
+    title: "未核实/未取消真实存储事实文案 + 禁止工程黑话/内部工具名外露基准（Anti-Slop 永久门禁）",
+    file: "tests/e2e/t077-human-factual-copy-and-commitments.bench.test.ts",
+  },
 ];
 
 const { values } = parseArgs({

@@ -1,6 +1,6 @@
 import {
   BOT_TURN_ERRORS, botModelToChat, type AssistantAcpConfig, type BotChatModel,
-  type CollabBotProfile, type Device, type ProjectBotRecord,
+  type BotHandoffStatus, type BotTurnFailureCode, type CollabBotProfile, type Device, type ProjectBotRecord,
 } from "@herdr-pocket/protocol";
 import { createAcpBackedLlm, type AcpBackedLlmDeps } from "./acpLlmBridge.ts";
 import { makeLlm, type ContentBlock, type Llm, type LlmRequest, type LlmTarget } from "./llm.ts";
@@ -36,6 +36,7 @@ export interface CollabBotModels {
 
 export const MODEL_ERRORS = {
   ...BOT_TURN_ERRORS,
+  empty_reply: "模型返回了空内容，未生成有效回复，请点击重试或切换模型。",
   missing: "尚未配置可用模型，请先选择服务商或电脑。",
   provider: "未找到可用的模型服务商，请检查服务商配置。",
   offline: "指定的电脑不在线，请连接这台电脑或改选设备。",
@@ -52,15 +53,45 @@ export function safeModelError(value: unknown): string | undefined {
   return typeof value === "string" && Object.values<string>(MODEL_ERRORS).includes(value) ? value : undefined;
 }
 
+/** Classifies a safe model error string or terminal status into an explicit `BotTurnFailureCode`. */
+export function classifyBotFailureFromReason(
+  reason: string | undefined,
+  runStatus?: BotHandoffStatus,
+): { code: BotTurnFailureCode; reason: string } {
+  if (runStatus === "stopped") {
+    return { code: "stopped", reason: "本次回复已停止。需要继续时，请点击重试或重新发送。" };
+  }
+  if (runStatus === "unverified") {
+    return { code: "unverified", reason: "服务中断，无法确认本次回复，未自动重发。请核对记录后按需重试。" };
+  }
+  const safe = safeModelError(reason);
+  if (safe === MODEL_ERRORS.empty_reply) return { code: "empty_reply", reason: safe };
+  if (safe === MODEL_ERRORS.limited || safe === MODEL_ERRORS.budget) return { code: "rate_limited_429", reason: safe };
+  if (safe === MODEL_ERRORS.timeout) return { code: "timeout", reason: safe };
+  if (safe === MODEL_ERRORS.auth) return { code: "auth", reason: safe };
+  if (safe === MODEL_ERRORS.denied || safe === MODEL_ERRORS.disabled) return { code: "denied", reason: safe };
+  if (safe === MODEL_ERRORS.unknown || safe === MODEL_ERRORS.provider || safe === MODEL_ERRORS.missing) {
+    return { code: "unknown_model", reason: safe };
+  }
+  if (safe === MODEL_ERRORS.offline) return { code: "offline", reason: safe };
+  if (safe === MODEL_ERRORS.local) return { code: "local_error", reason: safe };
+  if (safe === MODEL_ERRORS.cloud) return { code: "cloud_error", reason: safe };
+  if (reason && /empty_reply|空内容|未返回有效/i.test(reason)) return { code: "empty_reply", reason: MODEL_ERRORS.empty_reply };
+  if (reason && /\b429\b|rate.?limit|限流|额度/i.test(reason)) return { code: "rate_limited_429", reason: MODEL_ERRORS.limited };
+  if (reason && /first_token_timeout|timed?\s*out|\btimeout\b|超时/i.test(reason)) return { code: "timeout", reason: MODEL_ERRORS.timeout };
+  return { code: "cloud_error", reason: MODEL_ERRORS.cloud };
+}
+
 /** Collapse diagnostics to fixed, public strings before they reach even the job ledger. */
 export function modelFailure(error: unknown, local: boolean): string {
   const raw = error instanceof Error ? error.message : String(error);
   if (safeModelError(raw)) return raw;
+  if (/empty_reply/i.test(raw)) return MODEL_ERRORS.empty_reply;
   if (/\b401\b/u.test(raw)) return MODEL_ERRORS.auth;
   if (/\b403\b/u.test(raw)) return MODEL_ERRORS.denied;
   if (/\b404\b/u.test(raw)) return MODEL_ERRORS.unknown;
   if (/\b429\b|rate.limit|quota/iu.test(raw)) return MODEL_ERRORS.limited;
-  if (/timed? ?out|超时/iu.test(raw)) return MODEL_ERRORS.timeout;
+  if (/first_token_timeout|timed? ?out|超时/iu.test(raw)) return MODEL_ERRORS.timeout;
   if (local && /没有在线的电脑|已离线/u.test(raw)) return MODEL_ERRORS.offline;
   return local ? MODEL_ERRORS.local : MODEL_ERRORS.cloud;
 }
@@ -79,17 +110,25 @@ function pinnedLocalModel(deps: CollabBotModels, cfg: Local, runId: string): Llm
     resolveHostDevice: device,
     isAutoFailoverEnabled: () => false,
     callAcpPrompt: async (id, params, timeout) => {
-      if (device()?.id !== id) throw new Error(MODEL_ERRORS.offline);
+      if (device()?.id !== id) return { ok: false, text: "", error: MODEL_ERRORS.offline };
       const receipt = await deps.acp.callAcpPrompt(id, { ...params, disableNativeTools: true, forceNewSession: true }, timeout);
       // An older host can still report a fallback despite the empty failover list. Do not
       // present that as a reply from the selected model, or substitute internal reasoning.
-      if (receipt.ok && (receipt.fellBack || !receipt.text?.trim() ||
+      if (receipt.ok && (!receipt.text?.trim() || receipt.fellBack ||
           (receipt.usedHarness && receipt.usedHarness !== cfg.harness) ||
-          (cfg.model && receipt.usedModel && receipt.usedModel !== cfg.model))) throw new Error(MODEL_ERRORS.local);
+          (cfg.model && receipt.usedModel && receipt.usedModel !== cfg.model))) {
+        return { ok: false, text: "", error: MODEL_ERRORS.local };
+      }
       return receipt;
     },
   });
-  return req => llm({ ...req, forceNewSession: true });
+  return async req => {
+    const res = await llm({ ...req, forceNewSession: true });
+    if (!res.content.some(b => (b.type === "text" && b.text.trim()) || b.type === "tool_use")) {
+      throw new Error(MODEL_ERRORS.empty_reply);
+    }
+    return res;
+  };
 }
 
 /**
@@ -126,13 +165,16 @@ function followMainAcpModel(deps: CollabBotModels, botEffort: string | undefined
     isAutoFailoverEnabled,
     ...(router?.resolveAutoFallbacks ? { resolveAutoFallbacks: router.resolveAutoFallbacks } : {}),
     ...(fallbackLlm ? { fallbackLlm } : {}),
-    callAcpPrompt: async (id, params, timeout) => {
-      const receipt = await deps.acp.callAcpPrompt(id, { ...params, disableNativeTools: true, forceNewSession: true }, timeout);
-      if (receipt.ok && !receipt.text?.trim()) throw new Error(MODEL_ERRORS.local);
-      return receipt;
-    },
+    callAcpPrompt: (id, params, timeout) =>
+      deps.acp.callAcpPrompt(id, { ...params, disableNativeTools: true, forceNewSession: true }, timeout),
   });
-  return req => llm({ ...req, forceNewSession: true });
+  return async req => {
+    const res = await llm({ ...req, forceNewSession: true });
+    if (!res.content.some(b => (b.type === "text" && b.text.trim()) || b.type === "tool_use")) {
+      throw new Error(MODEL_ERRORS.empty_reply);
+    }
+    return res;
+  };
 }
 
 function resolve(model: BotChatModel, deps: CollabBotModels, runId: string): { local: boolean; llm: Llm } {

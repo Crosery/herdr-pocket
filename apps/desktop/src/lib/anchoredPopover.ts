@@ -108,7 +108,9 @@ export function toAnchoredPopoverStyle(box: AnchoredPopoverBox): CSSProperties {
     bottom: box.bottom,
     width: box.maxWidth,
     maxWidth: box.maxWidth,
+    transformOrigin: "bottom left",
     ["--asst-popover-width" as string]: `${box.maxWidth}px`,
+    ["--composer-portal-left" as string]: `${box.left}px`,
   };
 }
 
@@ -118,7 +120,9 @@ export function applyPortalStyles(el: HTMLElement | null, box: AnchoredPopoverBo
   el.style.bottom = `${box.bottom}px`;
   el.style.width = `${box.maxWidth}px`;
   el.style.maxWidth = `${box.maxWidth}px`;
+  el.style.transformOrigin = "bottom left";
   el.style.setProperty("--asst-popover-width", `${box.maxWidth}px`);
+  el.style.setProperty("--composer-portal-left", `${box.left}px`);
 }
 
 export function useAnchoredPopoverPosition<TMode extends string>(opts: {

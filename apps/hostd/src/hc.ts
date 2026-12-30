@@ -23,6 +23,7 @@ import { buildZshTtyctlEnv, detectTuiToShellTransition, sanitizeReturnedShellPty
 import { encodeFastPtyKeys } from "./fastPtyKeys.ts";
 import { findAntigravityReviewComposerRange, hasAntigravityNonWorkingFooter } from "./agyReviewBlockGate.ts";
 import { guardAgentPaste, type AgentPasteOptions } from "./hcWriteGuard.ts";
+import { clipBlockedNote, extractHcCompletionMeta } from "./hcCompletionMeta.ts";
 import { runVerifiedHcPaste } from "./pasteEnterGuard.ts";
 import {
   AGY_MODAL_APPROVAL_BASE_RE, AUTH_MODAL_RE, AUTH_PROMPT_TAIL_LINES, INTERACTIVE_APPROVAL_BASE_RE,
@@ -1487,17 +1488,16 @@ export class HcAdapter extends EventEmitter {
     }, 20_000);
   }
 
+  private reconnectTimer: NodeJS.Timeout | null = null;
   stop(): void {
     this.stopped = true;
-    this.listQueued = false;
-    this.listInFlight = null;
-    this.listTrailing = null;
-    if (this.timer) clearInterval(this.timer);
-    if (this.doneResyncTimer) {
-      clearTimeout(this.doneResyncTimer);
-      this.doneResyncTimer = null;
-    }
-    this.child?.kill();
+    this.listQueued = false; this.listInFlight = null; this.listTrailing = null;
+    if (this.timer) { clearInterval(this.timer); this.timer = null; }
+    if (this.doneResyncTimer) { clearTimeout(this.doneResyncTimer); this.doneResyncTimer = null; }
+    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
+    const active = this.child;
+    this.child = null;
+    active?.kill();
     this.closeRpcChild("stopped");
     this.screens.stop();
   }
@@ -1505,37 +1505,37 @@ export class HcAdapter extends EventEmitter {
   /** Non-starvable immediate resync for critical lifecycle transitions (`done`, `finished`, agent exit/launch). */
   private scheduleImmediateResync(): void {
     if (this.doneResyncTimer || this.stopped) return;
-    this.doneResyncTimer = setTimeout(() => {
-      this.doneResyncTimer = null;
-      if (!this.stopped) void this.list();
-    }, HC_IMMEDIATE_RESYNC_DELAY_MS);
+    this.doneResyncTimer = setTimeout(() => { this.doneResyncTimer = null; if (!this.stopped) void this.list(); }, HC_IMMEDIATE_RESYNC_DELAY_MS);
     this.doneResyncTimer.unref?.();
   }
 
   private connect(): void {
+    if (this.stopped) return;
+    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
+    const prev = this.child;
+    if (prev) { this.child = null; try { prev.kill(); } catch {} }
     const child = spawn(this.hcBin, ["connect"], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
     this.child = child;
     this.lastLine = Date.now();
     child.stdin?.on("error", () => {});
-    child.stdout!.on("data", lineSplitter((line) => this.onLine(line)));
+    child.stdout!.on("data", lineSplitter((line) => { if (this.child === child && !this.stopped) this.onLine(line); }));
     child.stderr!.on("data", () => {});
     child.on("exit", () => {
+      if (this.child !== child) return;
       this.child = null;
       for (const r of this.waiting.values()) r({ error: { message: "hc connect exited" } });
       this.waiting.clear();
       if (this.stopped) return;
-      setTimeout(() => this.connect(), this.backoff);
+      this.reconnectTimer = setTimeout(() => { this.reconnectTimer = null; if (!this.stopped) this.connect(); }, this.backoff);
+      this.reconnectTimer.unref?.();
       this.backoff = Math.min(this.backoff * 2, 30_000);
     });
     child.on("error", () => {});
     const subscribeGen = ++this.listGen;
     void this.request("events.subscribe", {}).then((r) => {
-      if (r?.result?.terminals) {
-        this.backoff = 1000;
-        this.setAll(r.result.terminals, subscribeGen);
-      } else {
-        void this.list();
-      }
+      if (this.child !== child || this.stopped) return;
+      if (r?.result?.terminals) { this.backoff = 1000; this.setAll(r.result.terminals, subscribeGen); }
+      else void this.list();
     });
   }
 
@@ -2042,9 +2042,7 @@ export class HcAdapter extends EventEmitter {
 
   /** What the program says while it waits for a person (an error or a question), clipped. */
   static note(t: HcTerminal): string | undefined {
-    if (HcAdapter.status(t) !== "blocked") return undefined;
-    const msg = t.status?.msg?.replace(/\s+/g, " ").trim();
-    return msg ? (msg.length > 300 ? `${msg.slice(0, 300)}…` : msg) : undefined;
+    return HcAdapter.status(t) === "blocked" ? clipBlockedNote(t.status?.msg) : undefined;
   }
 
   /** "space / tab" with the names the desktop app shows now (renames included). */
@@ -2103,6 +2101,7 @@ export class HcAdapter extends EventEmitter {
       turn: t.turn,
       isShell: !t.status && !restoredApp && SHELL_HARNESSES.has(harness.toLowerCase()),
       ...(exitedToShell ? { exitedToShell: true } : {}),
+      ...extractHcCompletionMeta(t, exitedToShell),
       updatedAt: t.status_ms ?? t.created_ms ?? Date.now(),
     };
   }

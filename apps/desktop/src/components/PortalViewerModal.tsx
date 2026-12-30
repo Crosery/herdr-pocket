@@ -47,7 +47,7 @@ import {
   updatePortalStreamConfig,
 } from "../lib/portalClient";
 import type { ContainedFrameRect } from "../lib/portalStageCoords";
-import { isNonUserPortalControlInput } from "../lib/portalStageResilience";
+import { formatPortalCompactStatusPill, isNonUserPortalControlInput } from "../lib/portalStageResilience";
 import { ensureDirectLinkNow, getDirectLink, rpcCall } from "../lib/relay";
 import { liveStore } from "../lib/store";
 import { openFileTab } from "../shell/shellStore";
@@ -500,7 +500,7 @@ export function PortalViewerModal({
   useEffect(() => {
     if (!open || !itemHostId || !itemId || !canPreview) return;
     return subscribePortalFrames(itemHostId, itemId, streamCfgRef.current);
-  }, [item?.windowId, canPreview, itemHostId, itemId, open]);
+  }, [canPreview, itemHostId, itemId, open]);
 
   useEffect(() => {
     if (!open || (!needsMacScreenPerm && !needsMacAccessPerm)) return;
@@ -753,12 +753,7 @@ export function PortalViewerModal({
     : "";
 
   const displayTitle = item ? formatPortalDisplayTitle(item) : "远程窗口与回传预览";
-  const compactStatusPill =
-    metrics.fps > 0 && !(heartbeat?.idle && metrics.fps <= 1)
-      ? `${transportLabel} · ${metrics.fps}fps${typeof rttMs === "number" ? ` · ${rttMs}ms` : ""}`
-      : frame
-        ? `${transportLabel} · 就绪${typeof rttMs === "number" ? ` · ${rttMs}ms` : ""}`
-        : `${transportLabel} · 等待首帧`;
+  const compactStatusPill = formatPortalCompactStatusPill({ transportLabel, fps: metrics.fps, rttMs, hasFrame: Boolean(frame), heartbeat });
 
   return (
     <PocketModal
@@ -1075,9 +1070,9 @@ export function PortalViewerModal({
                         ...(w.bounds ? { badge: `${w.bounds.width}×${w.bounds.height}` } : {}),
                       }))}
                     />
-                  ) : (
+                  ) : hostSessionItems.length === 0 ? (
                     <span className="portal-cap-pill truncate">{displayTitle}</span>
-                  )}
+                  ) : null}
                   {inputBanner.kind === "missing_input_component" ? (
                     <span className="portal-cap-pill" title={inputBanner.message}>
                       {inputBanner.badgeLabel}
@@ -1120,13 +1115,8 @@ export function PortalViewerModal({
                 busy={cuBusy}
                 isLocalPhysicalWindow={cu.ownership === "user" ? controlPolicy.isLocalPhysicalWindow : false}
                 controlMode={controlMode}
+                hideRedundantIdentity={hostSessionItems.length > 0}
                 attributionLabel="Daily-AC/opencu · MIT"
-                stoppedNote={
-                  <span className="portal-cu-pill is-stopped" data-testid="portal-modal-cu-stopped-note">
-                    <OctagonX size={11} />
-                    <span>会话已人工急停，需重新发起</span>
-                  </span>
-                }
                 onToggleLocalPassthrough={() => setControlMode((prev) => (prev === "view" ? "pointer" : "view"))}
                 onAction={(action) => void handleCuAction(action)}
               />
@@ -1353,7 +1343,7 @@ export function PortalViewerModal({
               controlMode={effectiveControlMode}
               showRemoteCursor={showRemoteCursor && !showCuGhostCursor}
               hasExternalGhostPointer={showCuGhostCursor}
-              agentCursorActive={showCuGhostCursor}
+              agentCursorActive={showCuGhostCursor || undefined}
               zoom={zoom}
               pan={pan}
               onPanChange={setPan}

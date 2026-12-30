@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { runRendererProbe } from "./_v0347Renderer.mjs";
 
-// Mount the real thread with an explicit excerpt. The parent callback is an
-// isolated counter: inspecting a receipt must never send anything.
+// Exercise the real reply affordance with a local counter, never an actual recipient.
+// A conversation can no longer be exported into the owner's main chat.
 const entry = String.raw`
 import { createElement as h, createRef } from "react";
 import { createRoot } from "react-dom/client";
@@ -18,21 +18,24 @@ const host = document.querySelector("#test");
 const root = createRoot(host);
 host.className = "ap-screen";
 const thread = { id:"room", chatType:"dm", title:"伙伴", channel:"qq", channelLabel:"消息", messages:[] };
-const action = () => host.querySelector('[data-testid="assistant-phone-promote-confirm-btn"]');
+const action = () => host.querySelector('[data-testid="assistant-phone-reply-send"]');
 window.run = async theme => {
   document.documentElement.dataset.theme = theme;
-  window.confirmations = 0;
+  window.replies = 0;
   flushSync(() => root.render(h(AssistantPhoneThreadPane, {
     key: theme, thread, currentAssistant:{name:"助理"}, activeThreadIsoKey:"room",
     threadScrollRef:createRef(),
-    phone:{draftsByKey:{}, promotePreview:{threadId:thread.id, snippet:"只带入这句话"}},
-    onConfirmPromote: () => window.confirmations++,
+    phone:{ draftsByKey:{ room:"仅回复本会话" } },
+    onSendTakeover: () => window.replies++,
   })));
   await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
   await document.fonts.ready;
   await Promise.allSettled(host.getAnimations({subtree:true}).filter(a => Number.isFinite(a.effect?.getComputedTiming().endTime)).map(a => a.finished));
   const button = action();
-  if (!button) throw Error("The excerpt is not actionable");
+  if (!button || button.disabled) throw Error("The draft cannot be sent");
+  const keys = Array.from(host.querySelectorAll("button,a"), el => el.dataset.testid);
+  if (keys.join() !== ["assistant-phone-back-btn","assistant-phone-reply-send"].join())
+    throw Error("Unexpected thread action: " + JSON.stringify(keys));
   const {x,y,width,height} = button.getBoundingClientRect();
   return {x:x+width/2, y:y+height/2};
 };
@@ -46,13 +49,13 @@ const luminance = color => {
 };
 window.contrast = () => {
   const style = getComputedStyle(action());
-  const text = luminance(getComputedStyle(action().querySelector("span")).color);
+  const text = luminance(getComputedStyle(action().querySelector("svg")).color);
   const fill = luminance(style.backgroundColor);
   return (Math.max(text,fill)+.05)/(Math.min(text,fill)+.05);
 };
 `;
 
-test("the actual quote confirmation keeps normal-text contrast before and during pointer interaction", async t => {
+test("the isolated reply action keeps normal-text contrast before and during pointer interaction", async t => {
   await runRendererProbe(t, { entry, entries:["src/components/AssistantPhoneThreadPane.tsx"] }, async page => {
     const normalTextMinimum = 4.5;
     for (const theme of ["light", "dark"]) {
@@ -61,10 +64,10 @@ test("the actual quote confirmation keeps normal-text contrast before and during
       for (const type of ["mouseMoved","mousePressed","mouseReleased"]) {
         const ratio = await page.evalJson("contrast()");
         assert.ok(ratio >= normalTextMinimum, `${theme} before ${type}: ${ratio}`);
-        assert.equal(await page.evalJson("window.confirmations"), 0);
+        assert.equal(await page.evalJson("window.replies"), 0);
         await page.send("Input.dispatchMouseEvent", { type, ...center, button:"left", clickCount:1 });
       }
-      assert.equal(await page.evalJson("window.confirmations"), 1);
+      assert.equal(await page.evalJson("window.replies"), 1);
     }
   });
 });

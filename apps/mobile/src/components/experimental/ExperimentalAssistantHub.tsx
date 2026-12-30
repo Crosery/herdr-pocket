@@ -9,7 +9,8 @@ import { memo, useCallback, useEffect, useMemo, useState, type ComponentType, ty
 import { ActivityIndicator, Platform, Pressable, ScrollView, StyleSheet, TextInput, useWindowDimensions, View } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { router, useIsFocused, type Href } from "expo-router";
+import { useIsFocused, type Href } from "expo-router";
+import { mobileRouter as router } from "../../lib/routerReadiness";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import type { Agent, Device } from "@herdr-pocket/protocol";
 import { decideAction, useAssistant } from "../../lib/assistant";
@@ -31,9 +32,12 @@ import type { PhoneHeroProps } from "./PhoneAssistantHero";
 import { ExperimentalActiveRoomView } from "./ExperimentalActiveRoomView";
 import type { MobileFeishuBotCardProps } from "../MobileFeishuBotCard";
 import type { MobileAssistantPhoneSheetProps } from "../MobileAssistantPhoneSheet";
-import { consumePendingMobilePhoneLaunch } from "../MobileOnboardingPhoneCard";
 import {
-  MobileAssistantPartyRail,
+  MobileSinglePhoneEntryButton,
+  consumePendingMobilePhoneLaunch,
+  subscribePendingMobilePhoneLaunch,
+} from "../MobileOnboardingPhoneCard";
+import {
   resolveMobileHudBeacon,
   type MobilePhoneLaunchTab,
 } from "./MobileAssistantPartyRail";
@@ -76,7 +80,7 @@ function warmPocketSheetModule(): Promise<ComponentType<PocketSheetProps> | null
   return pocketSheetLoadPromise;
 }
 
-function ExpSheet(props: PocketSheetProps) {
+function ExpSheet({ palette: fallbackPalette, ...props }: PocketSheetProps & { palette?: Palette }) {
   const [SheetImpl, setSheetImpl] = useState<ComponentType<PocketSheetProps> | null>(() => cachedPocketSheet);
   useEffect(() => {
     if (!props.visible || SheetImpl) return;
@@ -89,10 +93,10 @@ function ExpSheet(props: PocketSheetProps) {
   if (!props.visible) return null;
   if (SheetImpl) return <SheetImpl {...props} />;
   return (
-    <View style={styles.fallbackSheet}>
+    <View style={[styles.fallbackSheet, { backgroundColor: fallbackPalette?.scrim ?? "rgba(0, 0, 0, 0.45)" }]}>
       <Pressable onPress={props.onDismiss} style={{ flex: 1 }} />
-      <View style={styles.fallbackSheetCard}>
-        {props.title ? <Text style={{ fontFamily: fonts.bodyBold, fontSize: 16, marginBottom: space.sm }}>{props.title}</Text> : null}
+      <View style={[styles.fallbackSheetCard, { backgroundColor: fallbackPalette?.surface ?? "#16171C", borderTopWidth: StyleSheet.hairlineWidth, borderColor: fallbackPalette?.divider ?? "#2A2D37" }]}>
+        {props.title ? <Text style={{ fontFamily: fonts.bodyBold, fontSize: 16, marginBottom: space.sm, color: fallbackPalette?.ink ?? "#F4F5F8" }}>{props.title}</Text> : null}
         <ScrollView keyboardShouldPersistTaps="handled">{props.children}</ScrollView>
       </View>
     </View>
@@ -185,7 +189,7 @@ const ExperimentalTeamSheet = memo(function ExperimentalTeamSheet({
   );
 
   return (
-    <ExpSheet visible onDismiss={onDismiss} title="团队与对话" sub="切换主助理、专职助理或多助理协作房间">
+    <ExpSheet palette={p} visible onDismiss={onDismiss} title="团队与对话" sub="切换主助理、专职助理或多助理协作房间">
       <View testID="experimental-team-sheet-body" style={{ gap: 14 }}>
         {/* Inset Grouped Assistants section: main companion + specialist bots with real circular avatars */}
         <View style={{ gap: 6 }}>
@@ -372,7 +376,7 @@ const ExperimentalNeedsYouSheet = memo(function ExperimentalNeedsYouSheet({
   }, [agentsByHost, devices, items, projectOverview, remoteNeedsYou]);
 
   return (
-    <ExpSheet visible onDismiss={onDismiss} title={`需要你 (${needsYouItems.length})`} sub="等待输入、待审批、助理请示、协作交接与定时提醒">
+    <ExpSheet palette={p} visible onDismiss={onDismiss} title={`需要你 (${needsYouItems.length})`} sub="等待输入、待审批、助理请示、协作交接与定时提醒">
       <View style={{ gap: space.sm }}>
         {needsYouItems.length === 0 ? (
           <Text style={{ textAlign: "center", color: p.muted, fontSize: 13.5, paddingVertical: space.lg }}>当前没有阻塞项，助理运行平稳。</Text>
@@ -422,7 +426,7 @@ const ExperimentalWorkspaceSheet = memo(function ExperimentalWorkspaceSheet({
   const blockedAgents = useMemo(() => allLiveAgents.filter((a) => devices[a.deviceId]?.online && effectiveAgentStatus(a) === "blocked"), [allLiveAgents, devices]);
 
   return (
-    <ExpSheet visible onDismiss={onDismiss} title="实时工作空间" sub={`${onlineHosts.length} 台电脑在线 · ${workingAgents.length} 个会话运行中`}>
+    <ExpSheet palette={p} visible onDismiss={onDismiss} title="实时工作空间" sub={`${onlineHosts.length} 台电脑在线 · ${workingAgents.length} 个会话运行中`}>
       <View style={{ gap: space.md }}>
         <View style={{ flexDirection: "row", gap: 6 }}>
           {WS_TABS.map((t) => (
@@ -494,7 +498,7 @@ function HeaderPortrait({ fallback, ...props }: PhoneHeroProps & { fallback: () 
   );
 }
 
-export function ExperimentalAssistantHub({
+export const ExperimentalAssistantHub = memo(function ExperimentalAssistantHub({
   palette: p, assistantName, online, busy, busyLabel, coveredByCall = false,
   renderCompanion, heroScroll, renderChatBody, renderComposer, renderKeyboardAvoiding, renderMarkdown, onOpenPicker, onError, onSendFollowUp,
 }: {
@@ -525,6 +529,7 @@ export function ExperimentalAssistantHub({
   const liveSummarySig = useLive((s) => selectExperimentalAssistantLiveSummarySig(s.agents, s.devices));
   const actionSummarySig = useAssistant((s) => selectExperimentalAssistantActionSig(s.items));
   const projectNeedsYouCount = useMobileProjectBots((s) => countProjectBotNeedsYou(s.overview));
+  const projectBotsCount = useMobileProjectBots((s) => s.overview?.projects?.length ?? 0);
   const remoteNeedsYouCount = useMobileBotCollaboration((s) => (s.needsYou && !s.needsYou.fromFallback ? s.needsYou.items.length : null));
   const activeRoom = useMobileBotCollaboration((s) => (s.activeRoomId ? s.rooms.find((r) => r.roomId === s.activeRoomId) ?? null : null));
 
@@ -549,6 +554,11 @@ export function ExperimentalAssistantHub({
     void import("../MobileAssistantPhoneSheet").then((m) => { if (alive) setPhoneSheetComp(() => m.MobileAssistantPhoneSheet as ComponentType<ExtendedPhoneSheetProps>); }).catch(() => {});
     return () => { alive = false; };
   }, [phoneLaunch.open, PhoneSheetComp]);
+
+  useEffect(() => subscribePendingMobilePhoneLaunch(() => {
+    const req = consumePendingMobilePhoneLaunch();
+    if (req) setPhoneLaunch({ open: true, tab: req.tab, assistantId: req.assistantId ?? "main" });
+  }), []);
 
   useEffect(() => {
     if (!focused) return;
@@ -682,10 +692,36 @@ export function ExperimentalAssistantHub({
                 else setWorkspaceOpen(true);
               }}
             />
-            <MobileAssistantPartyRail
-              palette={p} assistantName={assistantName} online={online} busy={busy} urgentCount={needsYouCount}
-              activeAssistantId={phoneLaunch.assistantId} renderMainAvatar={renderCompanion} onOpenPhone={openPhoneSheet}
-            />
+            <View testID="mobile-party-hud-bar" style={{ marginTop: 6, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <MobileSinglePhoneEntryButton
+                palette={p}
+                assistantName={assistantName}
+                assistantCount={1 + projectBotsCount}
+                unreadCount={needsYouCount}
+                onPress={() => openPhoneSheet({ tab: "messages", assistantId: "main" })}
+              />
+              <Pressable
+                testID="mobile-hud-quick-dressup"
+                accessibilityRole="button"
+                accessibilityLabel={`装扮${assistantName}的手机`}
+                onPress={() => openPhoneSheet({ tab: "dressup", assistantId: "main" })}
+                hitSlop={6}
+                style={({ pressed }) => ({
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: radius.pill,
+                  backgroundColor: pressed ? p.surface3 : p.surface,
+                  borderWidth: 1,
+                  borderColor: p.divider,
+                })}
+              >
+                <MaterialCommunityIcons name="palette-outline" size={14} color={p.muted} />
+                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.muted }}>装扮</Text>
+              </Pressable>
+            </View>
           </>
         ) : null}
       </View>
@@ -734,7 +770,7 @@ export function ExperimentalAssistantHub({
       {workspaceOpen ? <ExperimentalWorkspaceSheet palette={p} workspaceTab={workspaceTab} onSelectTab={setWorkspaceTab} onOpenAgent={openAgentRoute} onDismiss={dismissWorkspaceSheet} /> : null}
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   fallbackSheet: { position: "absolute", left: 0, right: 0, bottom: 0, top: 0, justifyContent: "flex-end", zIndex: 40 },

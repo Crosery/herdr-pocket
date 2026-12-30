@@ -67,6 +67,7 @@ import {
   normalizeOnboardingAssistantName,
 } from "../lib/assistantOnboardingFlow";
 import { assetUrl } from "../lib/bridge";
+import { firstRunOverlayScopeKey, markFirstRunAutoOverlayHandled } from "../lib/firstRunOverlayCoordinator";
 import { liveStore, settingsStore } from "../lib/store";
 import { setTutorialStatus } from "../lib/relay";
 import { setWorkbenchMode } from "../shell/shellStore";
@@ -584,21 +585,14 @@ export function AssistantOnboardingModal({
     }
     const activeServer = settingsStore.get().server;
     setSkipping(true);
+    markFirstRunAutoOverlayHandled(firstRunOverlayScopeKey(activeServer, settingsStore.get().deviceId), "assistant_onboarding", "dismissed");
     markLocalAssistantOnboardingDismissed(activeServer, "skipped");
     try {
       const wasLegacy = lifecycleLegacyFallback || liveStore.get().lifecycleLegacyFallback;
-      if (!wasLegacy) {
-        await patchOnboardingLifecycle({ status: "skipped", lastStep: step });
-      }
+      if (!wasLegacy) await patchOnboardingLifecycle({ status: "skipped", lastStep: step });
       const isLegacyNow = wasLegacy || liveStore.get().lifecycleLegacyFallback;
-      if (settingsStore.get().tutorialStatus === 0) {
-        await setTutorialStatus(1).catch(() => {});
-      }
-      toast(
-        isLegacyNow
-          ? LEGACY_RELAY_ONBOARDING_LOCAL_TOAST
-          : "已跳过，随时可在助理菜单「使用引导」重新打开",
-      );
+      if (settingsStore.get().tutorialStatus === 0) await setTutorialStatus(1).catch(() => {});
+      toast(isLegacyNow ? LEGACY_RELAY_ONBOARDING_LOCAL_TOAST : "已跳过，随时可在助理菜单「使用引导」重新打开");
       closeAssistantOnboardingModal();
       onClose();
     } catch (e) {
@@ -620,6 +614,7 @@ export function AssistantOnboardingModal({
     setSubmitError(null);
 
     const finalizeLocalClose = (legacyToast: boolean) => {
+      markFirstRunAutoOverlayHandled(firstRunOverlayScopeKey(activeServer, settingsStore.get().deviceId), "assistant_onboarding", "completed");
       markLocalAssistantOnboardingDismissed(activeServer, "completed");
       setLiveAvatarDiyEnabled(liveDiyEnabled, { fromRemote: true });
       if (liveDiyEnabled) {

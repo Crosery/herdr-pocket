@@ -1,9 +1,9 @@
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
-import { ArrowLeft, ArrowUpRight, Blocks, Brain, Calendar, CalendarClock, ChevronRight, Clock, Database, FolderSearch, GitBranch, Globe, Inbox, KeyRound, Loader2, MessageSquare, Monitor, MoreHorizontal, PanelRight, Phone, PictureInPicture2, Plus, Radio, RefreshCw, Rss, Search, SlidersHorizontal, Sparkles, Terminal, Trash2, Users, Webhook, X } from "lucide-react";
-import { OFFICIAL_ASSISTANT_PLUGIN_CATALOG, resolveAssistantPluginReadiness, type Agent, type AssistantPluginId, type PortalItem } from "@herdr-pocket/protocol";
-import { ASSISTANT_SOURCE_META, addAssistantSource, assistantSourcesStore, refreshAssistantSource, removeAssistantSource, setPocketInternalSourceEnabled, syncLegacyUpstreamFeedsToAssistantSources, toggleAssistantSource, type AssistantSourceKind } from "../lib/assistantSourcesStore";
+import { ArrowLeft, ArrowUpRight, Blocks, Brain, Calendar, CalendarClock, ChevronRight, Database, FolderSearch, Globe, Inbox, KeyRound, MessageSquare, Monitor, MoreHorizontal, PanelRight, Phone, PictureInPicture2, Search, SlidersHorizontal, Sparkles, Terminal, Webhook, X } from "lucide-react";
+import { OFFICIAL_ASSISTANT_PLUGIN_CATALOG, resolveAssistantPluginReadiness, type AssistantPluginId, type PortalItem } from "@herdr-pocket/protocol";
+import { assistantSourcesStore, syncLegacyUpstreamFeedsToAssistantSources } from "../lib/assistantSourcesStore";
 import { assistantActionError, assistantConfigStore, assistantStore, loadAssistantSettings, loadAssistantWebSearch, openAssistantOnboardingModal, resolveAssistantPlugins, saveAssistantWebSearch, updateAssistantSettings, useTeaHouseEnabled, type AssistantWebSearchView } from "../lib/assistant";
-import { getTotalTeaUnread, stopTeaHouse, teaHouseStore } from "../lib/teaHouse";
+import { stopTeaHouse } from "../lib/teaHouse";
 import { botSideSurfaceStore, computeBotRailFit } from "../lib/botLifecycle";
 import { computeStageAnchorFit, fitPinnedPhone, measureStageAnchorBounds, resolveStageRailReservedPx, sameStageAnchorMeasurement, type StageAnchorMeasurement } from "../lib/assistantStageState";
 import { ASSISTANT_PHONE_GAP, ASSISTANT_PHONE_LEFT_OFFSET, assistantPhoneStore, computeAssistantPhoneLayout, setAssistantPhoneOpen } from "../lib/assistantPhoneState";
@@ -46,11 +46,9 @@ import {
 import {
   AssistantAutomationSpace,
   AssistantPresets,
-  AssistantSocialAccountsSpace,
   assistantStageFit,
   assistantWorkspaceLayout,
   toggleAssistantSpace,
-  useAssistantDisplayName,
   useMotionPresence,
   AssistantDotCompanionCard,
   AssistantInlineConfigSpace,
@@ -58,8 +56,8 @@ import {
   AssistantInlineOnboarding,
   type AssistantSpaceId,
 } from "./AssistantInlineWorkspace";
-import { liveStore, settingsStore } from "../lib/store";
-import { acknowledgeAgentAttention, attentionStore, isRuntimeAgentAttentionDismissed } from "../lib/attentionCenter";
+import { settingsStore } from "../lib/store";
+import { useAssistantFleet } from "./useAssistantFleet";
 import type { AssistantTab } from "../views/settings/AssistantSettings";
 import { dismissVoiceMessage, hangupVoiceCall, startVoiceCall, voiceCallStore } from "../lib/voiceCall";
 
@@ -68,7 +66,6 @@ import {
   recordLocalFocusPosition,
   syncedUiStateStore,
 } from "../lib/uiStateSync";
-import { importUpstreamItemToBoard, taskBoardStore } from "../lib/taskBoardStore";
 import {
   closeAssistantInlineBrowser,
   closeBrowserSpaceTabs,
@@ -87,10 +84,8 @@ import {
 } from "../shell/shellStore";
 
 import { useAssistantBannerSlot } from "./useAssistantBannerSlot";
-import { listGroup } from "../shell/agentInfo";
 import { AssistantView as FullStageChat } from "../views/AssistantView";
 import { WebPane } from "../views/WorkbenchView";
-import { VendorIcon } from "./MascotAndVendor";
 import { SdkPluginCenterSection } from "./SdkPluginCenterSection";
 import {
   ModalOverlayDepthContext,
@@ -100,23 +95,10 @@ import {
   PocketHintButton,
   PocketIconButton,
   PocketInput,
-  PocketSelect,
   PocketSwitch,
   PocketTooltip,
   useToast,
 } from "./PocketUI";
-
-const EXTERNAL_SUBSCRIPTION_KINDS: ReadonlyArray<{
-  kind: Exclude<AssistantSourceKind, "pocket">;
-  label: string;
-  desc: string;
-  icon: typeof Globe;
-}> = [
-  { kind: "rss", label: "RSS / Atom", desc: "订阅博客、资讯与更新日志", icon: Rss },
-  { kind: "github", label: "GitHub 动态", desc: "订阅仓库 Releases 与 Issues", icon: GitBranch },
-  { kind: "webhook", label: "外部推送", desc: "接收告警、监控或服务通知", icon: Webhook },
-  { kind: "custom", label: "自定义订阅", desc: "接入任意自定义信息源", icon: Radio },
-];
 
 interface AssistantToolSpec {
   id: string;
@@ -129,41 +111,17 @@ interface AssistantToolSpec {
   externalCheck?: () => { enabled: boolean; actionLabel: string; onAction: () => void };
 }
 
-function useFleet() {
-  const agentsMap = liveStore.use(s => s.agents);
-  const devicesMap = liveStore.use(s => s.devices);
-  const dismissSeq = attentionStore.use(s => s.dismissSeq);
-  return useMemo(() => {
-    void dismissSeq;
-    const blocked: Agent[] = [];
-    const working: Agent[] = [];
-    for (const arr of Object.values(agentsMap)) {
-      for (const a of arr) {
-        if (a.isShell || a.exitedToShell) continue;
-        const g = listGroup(a, devicesMap);
-        if (g === "blocked") {
-          if (!isRuntimeAgentAttentionDismissed(a)) blocked.push(a);
-        } else if (g === "working") working.push(a);
-      }
-    }
-    return { blocked, working };
-  }, [agentsMap, devicesMap, dismissSeq]);
-}
-
 const DRAWER_TITLES = {
   abilities: "能力",
   plugins: "助理插件",
-  subscriptions: "消息订阅",
-  social: "连接",
   tools: "办事工具",
   automation: "日程与提醒",
   config: "助理设置",
   memories: "记忆",
-  connectors: "连接",
   onboarding: "使用引导",
 };
 type DrawerId = keyof typeof DRAWER_TITLES;
-type SelectSpace = (space: AssistantSpaceId) => void;
+type SelectSpace = (space: AssistantSpaceId | "social" | "subscriptions") => void;
 
 const ABILITIES_QUICK_PLUGIN_IDS: readonly AssistantPluginId[] = [
   "image-gen",
@@ -174,7 +132,6 @@ const ABILITIES_QUICK_PLUGIN_IDS: readonly AssistantPluginId[] = [
   "rss-radar",
 ];
 
-type PhoneSection = "partners";
 function focusSection(space: AssistantSpaceId) {
   if (space === "memories") return "memory";
   return space === "chat" || space === "config" || space === "onboarding" ? "chat" : "capabilities";
@@ -189,7 +146,6 @@ const ASSISTANT_SECTIONS = [
 export const AssistantHeader = memo(function AssistantHeader({
   drawer, showCard, toggleCard, selectSpace, openTasks, onCall,
   tuckedBrowserLabel, tuckedBrowserUrgent, onRestoreTuckedBrowser,
-  teaHouseEnabled, teaUnread, teaStageOpen, onSelectTeaHouse, phoneSection = teaStageOpen ? "partners" : undefined, onSelectPhone,
 }: {
   working?: number;
   blocked?: number;
@@ -205,31 +161,15 @@ export const AssistantHeader = memo(function AssistantHeader({
   tuckedBrowserLabel?: string | null;
   tuckedBrowserUrgent?: boolean;
   onRestoreTuckedBrowser?: () => void;
-  teaHouseEnabled?: boolean;
-  phoneSection?: PhoneSection;
-  onSelectPhone?: (route: PhoneSection) => void;
-  teaUnread?: number;
-  /** Compatibility for standalone header hosts. The stage always supplies the phone route. */
-  teaStageOpen?: boolean;
-  onSelectTeaHouse?: () => void;
 }) {
-  const name = useAssistantDisplayName();
+  const glyph = { size: 16, strokeWidth: 1.75 };
   const inCall = voiceCallStore.use(s => s.status !== "idle");
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
-  const active =
-    teaHouseEnabled && phoneSection === "partners"
-      ? "teahouse"
-      : drawer === "connectors" ||
-          drawer === "automation" ||
-          drawer === "subscriptions" ||
-          drawer === "social" ||
-          drawer === "tools" ||
-          drawer === "plugins"
-        ? "abilities"
-        : drawer ?? "chat";
-  const channel = active === "teahouse" ? ASSISTANT_SECTIONS.length : ASSISTANT_SECTIONS.findIndex(s => s.id === active);
+  const active = drawer === "automation" || drawer === "tools" || drawer === "plugins"
+    ? "abilities" : drawer ?? "chat";
+  const channel = ASSISTANT_SECTIONS.findIndex(s => s.id === active);
   const switcherIdx = Math.max(0, channel);
   const dropletVisible = channel >= 0;
   useEffect(() => {
@@ -255,28 +195,21 @@ export const AssistantHeader = memo(function AssistantHeader({
     <header className="v3-asst-topbar is-quiet" data-tauri-drag-region="deep">
       <div className="v3-asst-topbar-left">
         <nav
-          className={teaHouseEnabled ? "v3-asst-switcher has-4-tabs" : "v3-asst-switcher"}
-          data-liquid-glass="1"
-          aria-label="助理栏目"
-          data-active-section={active}
-          style={{ "--switcher-idx": String(switcherIdx) } as CSSProperties}
+          className="v3-asst-switcher"
+          data-liquid-glass="1" aria-label="助理栏目"
+          data-active-section={active} style={{ "--switcher-idx": String(switcherIdx) } as CSSProperties}
         >
           <span className="v3-asst-switcher-sheen" aria-hidden="true" />
           <span className="v3-asst-switcher-droplet" data-visible={dropletVisible ? "1" : "0"} aria-hidden="true" />
           {ASSISTANT_SECTIONS.map(({ id, label, testId, icon: Icon }) => (
             <PocketButton variant="ghost" key={id} data-testid={testId} aria-label={label} title={label} aria-pressed={active === id} onClick={() => selectSpace(active === id ? "chat" : id)}>
-              <Icon size={17} strokeWidth={2} aria-hidden="true" /><span className="v3-asst-tab-label">{label}</span>
+              <Icon {...glyph} aria-hidden="true" /><span className="v3-asst-tab-label">{label}</span>
             </PocketButton>
           ))}
-          {teaHouseEnabled ? (
-            <PocketButton variant="ghost" data-testid="assistant-teahouse-btn" aria-label="伙伴" title="伙伴" aria-pressed={active === "teahouse"} onClick={() => onSelectPhone ? onSelectPhone("partners") : onSelectTeaHouse?.()}>
-              <Users size={17} strokeWidth={2} aria-hidden="true" /><span className="v3-asst-tab-label">伙伴</span>
-              {teaUnread && teaUnread > 0 ? <span className="tea-tab-dot num">{teaUnread > 99 ? "99+" : teaUnread}</span> : null}
-            </PocketButton>
-          ) : null}
         </nav>
       </div>
       <div className="v3-asst-topbar-right">
+        <span className="v3-asst-switcher-sheen" aria-hidden="true" />
         {tuckedBrowserLabel && onRestoreTuckedBrowser ? (
           <PocketButton variant="ghost" size="sm"
             className={`v3-asst-pip-restore${tuckedBrowserUrgent ? " is-urgent" : ""}`}
@@ -285,26 +218,26 @@ export const AssistantHeader = memo(function AssistantHeader({
             title={`恢复${tuckedBrowserLabel}浮窗`}
             onClick={onRestoreTuckedBrowser}
           >
-            <PictureInPicture2 size={16} aria-hidden="true" />
+            <PictureInPicture2 {...glyph} aria-hidden="true" />
             <span>{tuckedBrowserLabel}</span>
           </PocketButton>
         ) : null}
         <div className="v3-asst-tools" role="group" aria-label="常用操作">
-          <PocketIconButton size="sm" className="v3-asst-call" tooltip={inCall ? "挂断通话" : "发起通话"} active={inCall} aria-pressed={inCall} onClick={onCall}><Phone size={16} /></PocketIconButton>
-          <PocketIconButton size="sm" className="v3-asst-topbar-secondary" tooltip="打开任务日历" data-testid="assistant-open-tasks-btn" onClick={openTasks}><CalendarClock size={16} /></PocketIconButton>
-          <PocketTooltip label={`${showCard ? "收起" : "展开"}${name}资料与小队`}>
+          <PocketIconButton size="sm" className="v3-asst-call" tooltip={inCall ? "挂断通话" : "发起通话"} active={inCall} aria-pressed={inCall} onClick={onCall}><Phone {...glyph} /></PocketIconButton>
+          <PocketIconButton size="sm" className="v3-asst-topbar-secondary" tooltip="打开任务日历" data-testid="assistant-open-tasks-btn" onClick={openTasks}><CalendarClock {...glyph} /></PocketIconButton>
+          <PocketTooltip label={`${showCard ? "收起" : "展开"}协作小队与资料`}>
             <PocketButton variant="ghost" size="sm" className="v3-dot-identity" data-testid="assistant-profile-toggle"
-              onClick={toggleCard} aria-controls="assistant-profile" aria-expanded={showCard} aria-label={`${showCard ? "收起" : "展开"}${name}资料卡片`}>
-              <PanelRight size={16} />
+              onClick={toggleCard} aria-controls="assistant-profile" aria-expanded={showCard} aria-label={`${showCard ? "收起" : "展开"}协作小队与资料`}>
+              <PanelRight {...glyph} />
             </PocketButton>
           </PocketTooltip>
         </div>
         <span className="v3-asst-tool-divider" aria-hidden="true" />
         <div className="v3-asst-tools" role="group" aria-label="设置与更多">
           <PocketIconButton size="sm" className="v3-asst-topbar-secondary" tooltip="助理设置" data-testid="assistant-inline-config-btn" active={drawer === "config"}
-            aria-expanded={drawer === "config"} onClick={() => selectSpace("config")}><SlidersHorizontal size={16} /></PocketIconButton>
+            aria-expanded={drawer === "config"} onClick={() => selectSpace("config")}><SlidersHorizontal {...glyph} /></PocketIconButton>
           <PocketIconButton size="sm" tooltip="更多" ref={trigger} aria-haspopup="menu" aria-expanded={menuOpen}
-            active={menuOpen} onClick={() => setMenuOpen(open => !open)}><MoreHorizontal size={17} /></PocketIconButton>
+            active={menuOpen} onClick={() => setMenuOpen(open => !open)}><MoreHorizontal {...glyph} /></PocketIconButton>
         </div>
         {menuOpen && (
           <div role="menu" aria-label="更多" className="v3-dot-menu" ref={menuRef} onKeyDown={event => {
@@ -466,13 +399,7 @@ const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, bac
   const dismiss = useCallback(() => selectSpace("chat"), [selectSpace]);
   const closeButton = useRef<HTMLButtonElement>(null);
   const [focusPluginId, setFocusPluginId] = useState<string | null>(null);
-  const inAbilities =
-    drawer === "automation" ||
-    drawer === "subscriptions" ||
-    drawer === "social" ||
-    drawer === "tools" ||
-    drawer === "plugins" ||
-    drawer === "connectors";
+  const inAbilities = drawer === "automation" || drawer === "tools" || drawer === "plugins";
   const resolvedBackLabel = backLabel ?? (drawer === "memories" ? "对话" : inAbilities ? "能力" : "资料卡");
   const handleBackClick = backLabel ? onBack : drawer === "memories" ? dismiss : inAbilities ? () => selectSpace("abilities") : onOpenCard;
   const sourcesState = assistantSourcesStore.use((s) => s);
@@ -505,9 +432,9 @@ const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, bac
   useLayoutEffect(() => {
     const last = document.activeElement;
     closeButton.current?.focus({ preventScroll: true });
-    overlayStore.set(p => ({ open: p.open + 1 })); document.documentElement.dataset.asstDrawer = "open";
+    overlayStore.set(p => ({ open: p.open + 1 }));
     return () => {
-      overlayStore.set(p => ({ open: Math.max(0, p.open - 1) })); delete document.documentElement.dataset.asstDrawer;
+      overlayStore.set(p => ({ open: Math.max(0, p.open - 1) }));
       if (last instanceof HTMLElement && last.isConnected) last.focus({ preventScroll: true });
     };
   }, []);
@@ -675,8 +602,6 @@ const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, bac
           </div>
         )}
         {drawer === "plugins" && <AssistantPluginsSpace initialExpandedId={focusPluginId} />}
-        {drawer === "subscriptions" && <AssistantSubscriptionsPanel onCloseDrawer={dismiss} />}
-        {(drawer === "social" || drawer === "connectors") && <AssistantSocialAccountsSpace />}
         {drawer === "tools" && <AssistantToolsPanel onCloseDrawer={dismiss} />}
         {drawer === "automation" && <AssistantAutomationSpace />}
         {drawer === "memories" && <AssistantInlineMemoriesSpace />}
@@ -802,15 +727,13 @@ function AssistantInlineNativeBrowserPane({
 const AssistantView = memo(FullStageChat);
 export const PureAssistantStage = memo(function PureAssistantStage() {
   const toast = useToast();
-  const fleet = useFleet();
+  const fleet = useAssistantFleet();
   const server = settingsStore.use(s => s.server);
   const deviceId = settingsStore.use(s => s.deviceId);
   const teaHouseEnabled = useTeaHouseEnabled();
-  const teaUnread = teaHouseStore.use((s) => (teaHouseEnabled ? getTotalTeaUnread(s) : 0));
   const phoneOpen = assistantPhoneStore.use((s) => s.open);
   const phonePresence = assistantPhoneStore.use((s) => s.presenceMode);
   const phoneRoute = phoneNavigationStore.use((s) => s.route);
-  const phoneSection = phoneOpen && phoneRoute === "partners" ? phoneRoute : undefined;
   const yieldedRightRef = useRef<{ space: AssistantSpaceId; profileOpen: boolean } | null>(null);
   const botSideTab = botSideSurfaceStore.use((s) => s.tab);
   const botSideWide = botSideSurfaceStore.use((s) => s.wide);
@@ -829,7 +752,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const body = useRef<HTMLDivElement>(null);
   const effectivePipVisible = pipVisible && !inlineBrowser;
   const { drawer, showCard } = assistantWorkspaceLayout(activeSpace, inlineBrowser ? false : profileOpen, effectivePipVisible);
-  useEffect(() => {
+  useLayoutEffect(() => {
     document.documentElement.dataset.asstDrawer = drawer ? "open" : showCard ? "card" : "";
     return () => { delete document.documentElement.dataset.asstDrawer; };
   }, [drawer, showCard]);
@@ -1081,17 +1004,27 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     : renderedDrawer
       ? fit.drawerExclusive
       : showCard && (fit.profileExclusive || botCardExclusive);
-  // An explicit new destination takes priority over the panel parked by a pinned phone.
-  const leavePhoneSection = useCallback((force = false) => {
-    const route = phoneNavigationStore.get().route;
-    if (assistantPhoneStore.get().open && (force || route === "partners" || route === "sources")) {
-      yieldedRightRef.current = null;
-      setAssistantPhoneOpen(false);
+  // Check the destination, not the current (often empty) rail. The last explicit
+  // action wins; at widths that fit both, a pinned inbox can stay alongside it.
+  const leavePhoneSection = useCallback((target: "card" | "drawer" | "chat" | "memory") => {
+    if (!assistantPhoneStore.get().open) return;
+    yieldedRightRef.current = null;
+    const { route } = phoneNavigationStore.get();
+    if (target !== "memory" && route !== "partners" && route !== "sources") {
+      if (target === "chat") return;
+      const width = body.current?.clientWidth ?? 0;
+      const bot = botSideSurfaceStore.get();
+      const side = bot.tab === "bot" || bot.tab === "room";
+      const rail = target !== "card" || !side ? target
+        : bot.wide && computeBotRailFit(width).canWide ? "bot-side-wide" : "bot-side";
+      const layout = computeAssistantPhoneLayout(width, resolveStageRailReservedPx(width, rail), true);
+      if (layout.mode === "docked" && !layout.shouldYieldRightRail) return;
     }
+    setAssistantPhoneOpen(false);
   }, []);
   useEffect(() => {
     if (botOpenReqSeq <= 0) return;
-    leavePhoneSection();
+    leavePhoneSection("card");
     if (inlineBrowser) closeAssistantInlineBrowser();
     setActiveSpace("chat");
     setProfileOpen(true);
@@ -1116,9 +1049,13 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     const label = ev.label || ev.connectorKind;
     toast(`已连接「${label}」，正在继续任务`);
   }), [toast]);
-  const selectSpace = useCallback((target: AssistantSpaceId, management = false) => {
-    const direct = management || target === "memories";
-    leavePhoneSection(direct);
+  const selectSpace = useCallback((target: Parameters<SelectSpace>[0]) => {
+    if (target === "social" || target === "subscriptions") {
+      launchPhoneSection(target === "social" ? "accounts" : target, "main");
+      return;
+    }
+    const direct = target === "memories";
+    leavePhoneSection(direct ? "memory" : target === "chat" ? "chat" : "drawer");
     if (inlineBrowser && target !== "chat") closeAssistantInlineBrowser();
     const next = direct ? target : toggleAssistantSpace(activeSpace, target);
     if (next === "chat") {
@@ -1133,17 +1070,17 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
       recordLocalFocusPosition({ workbenchMode: "assistant", assistantSection: focusSection(next) });
     }
   }, [activeSpace, fit.profileExclusive, inlineBrowser, leavePhoneSection, pushCurrentFrame]);
-  const openManagement = useCallback((route: "social" | "subscriptions") => selectSpace(route, true), [selectSpace]);
-  const selectPhone = useCallback((route: PhoneSection) => {
-    if (!teaHouseEnabled) return;
-    const closing = phoneSection === route;
-    if (closing) setAssistantPhoneOpen(false);
-    else openPhone(route);
-    if (!isOutboundUiStateSyncSuppressed()) {
-      const section = closing ? focusSection(yieldedRightRef.current?.space ?? activeSpace) : "teahouse";
-      recordLocalFocusPosition({ workbenchMode: "assistant", assistantSection: section });
-    }
-  }, [activeSpace, phoneSection, teaHouseEnabled]);
+  // A partner tab is a phone location, never a workspace drawer. Preserve
+  // the cross-device focus signal when the owner actually enters or leaves it.
+  const inPartners = phoneOpen && phoneRoute === "partners" && teaHouseEnabled;
+  const wasInPartners = useRef(inPartners);
+  useEffect(() => {
+    if (wasInPartners.current === inPartners) return;
+    wasInPartners.current = inPartners;
+    if (isOutboundUiStateSyncSuppressed()) return;
+    const section = inPartners ? "teahouse" : focusSection(yieldedRightRef.current?.space ?? activeSpace);
+    recordLocalFocusPosition({ workbenchMode: "assistant", assistantSection: section });
+  }, [inPartners, activeSpace]);
   const remoteHydrationSeq = syncedUiStateStore.use((s) => s.remoteHydrationSeq);
   useEffect(() => {
     const { state, localLastInteractionAt } = syncedUiStateStore.get();
@@ -1153,7 +1090,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     if (section === "teahouse") {
       if (teaHouseEnabled) openPhone("partners");
     } else {
-      leavePhoneSection(section === "memory");
+      leavePhoneSection(section === "memory" ? "memory" : section === "capabilities" ? "drawer" : "chat");
       setActiveSpace(section === "memory" ? "memories" : section === "capabilities" ? "abilities" : "chat");
     }
   }, [remoteHydrationSeq, teaHouseEnabled, leavePhoneSection]);
@@ -1185,7 +1122,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     return null;
   }, [navStack]);
   const toggleCard = useCallback(() => {
-    leavePhoneSection();
+    leavePhoneSection("card");
     if (inlineBrowser) {
       closeAssistantInlineBrowser();
     }
@@ -1211,10 +1148,11 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const openSources = useCallback(() => launchPhoneSection("subscriptions", "main"), []);
   const openMemories = useCallback(() => selectSpace("memories"), [selectSpace]);
   const openConfig = useCallback((tab: AssistantTab = "models") => {
+    leavePhoneSection("drawer");
     pushCurrentFrame();
     setSubTab(tab);
     setActiveSpace("config");
-  }, [pushCurrentFrame]);
+  }, [leavePhoneSection, pushCurrentFrame]);
   const openTasks = useCallback(() => {
     openTasksTab();
     shellStore.set((s) => ({ ...s, returnToAssistantFromAgent: "tasks" }));
@@ -1319,12 +1257,11 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     <div className="v3-assistant-stage is-centered-dot" data-testid="pure-assistant-stage" onMouseDownCapture={(e) => clearResidualStageSelection(e.target)}>
       <AssistantHeader working={fleet.working.length} blocked={fleet.blocked.length} drawer={drawer} showCard={showCard}
         toggleCard={toggleCard} selectSpace={selectSpace} openSources={openSources} openTasks={openTasks} onCall={onCall}
-        tuckedBrowserLabel={tuckedBrowserLabel} tuckedBrowserUrgent={tuckedBrowserUrgent} onRestoreTuckedBrowser={restoreTuckedPip}
-        teaHouseEnabled={teaHouseEnabled} phoneSection={phoneSection} teaUnread={teaUnread} onSelectPhone={selectPhone} />
+        tuckedBrowserLabel={tuckedBrowserLabel} tuckedBrowserUrgent={tuckedBrowserUrgent} onRestoreTuckedBrowser={restoreTuckedPip} />
       <AssistantInlineBrowserContext.Provider value={inlineBrowserCtx}>
       <div className={`v3-asst-body is-centered${exclusive ? " is-exclusive" : ""}`} data-rail={railMode} data-anchor-fit={anchorFit} data-phone-dock={phoneLayout.mode === "docked" ? "open" : "closed"} style={bodyStyle} ref={body}>
         <AiBrowserFloatingPiP scopeAgentKeys={[ASSISTANT_CU_AGENT_KEY]} strictScopeOnly />
-        <AssistantPhoneSurface layout={phoneLayout} onOpenConnectionsDrawer={() => openManagement("social")} onOpenManagement={openManagement}
+        <AssistantPhoneSurface layout={phoneLayout}
           onDismiss={() => { setAssistantPhoneOpen(false); recordLocalFocusPosition({ workbenchMode: "assistant", assistantSection: focusSection(yieldedRightRef.current?.space ?? activeSpace) }); }} />
         <main className="v3-asst-center">
           <AssistantView
@@ -1473,370 +1410,6 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     </div>
   );
 });
-
-/**
- * Decoupled Subscriptions panel rendered directly inside the right-side drawer (zero nested modals!).
- * Clearly shows built-in Herdr Pocket subscriptions already active, plus inline controls to add more.
- */
-function AssistantSubscriptionsPanel({ onCloseDrawer }: { onCloseDrawer: () => void }) {
-  const toast = useToast();
-  const fleet = useFleet();
-  const devicesMap = liveStore.use(s => s.devices);
-  const tasks = taskBoardStore.use((s) => s.tasks);
-  const feeds = taskBoardStore.use((s) => s.feeds);
-  const sourcesState = assistantSourcesStore.use((s) => s);
-
-  const [addingSource, setAddingSource] = useState(false);
-  const [draftKind, setDraftKind] = useState<Exclude<AssistantSourceKind, "pocket">>("rss");
-  const [draftFeedKind, setDraftFeedKind] = useState<"github-issues" | "github-releases">("github-releases");
-  const [draftName, setDraftName] = useState("");
-  const [draftTarget, setDraftTarget] = useState("");
-  const [draftDesc, setDraftDesc] = useState("");
-  const [syncingId, setSyncingId] = useState<string | null>(null);
-  const [pocketExpanded, setPocketExpanded] = useState(true);
-  const [calendarExpanded, setCalendarExpanded] = useState(false);
-
-  const scheduledCalendarTasks = useMemo(
-    () =>
-      tasks
-        .filter((t) => t.status !== "done" && (t.triggerAssistant || Boolean(t.scheduledTime || t.triggerAt)))
-        .sort((a, b) => a.dateKey.localeCompare(b.dateKey) || (a.scheduledTime ?? "").localeCompare(b.scheduledTime ?? "")),
-    [tasks],
-  );
-
-  const handleAddSource = () => {
-    const target = draftTarget.trim();
-    if (!target) {
-      toast("请填写订阅地址或仓库名称", true);
-      return;
-    }
-    const created = addAssistantSource({
-      kind: draftKind,
-      name: draftName.trim() || target,
-      target,
-      description: draftDesc.trim() || undefined,
-      ...(draftKind === "github" ? { feedKind: draftFeedKind } : {}),
-    });
-    setDraftName("");
-    setDraftTarget("");
-    setDraftDesc("");
-    setAddingSource(false);
-    toast(`已添加订阅：${created.name}`);
-    if (created.kind === "github" || created.kind === "rss") {
-      setSyncingId(created.id);
-      void refreshAssistantSource(created.id)
-        .then((n) => {
-          if (n > 0) toast(`已拉取 ${n} 条动态`);
-        })
-        .catch(e => toast(assistantActionError(e, "订阅已添加，暂时无法读取动态"), true))
-        .finally(() => setSyncingId(null));
-    }
-  };
-
-  const handleRefreshSource = async (id: string) => {
-    setSyncingId(id);
-    try {
-      const n = await refreshAssistantSource(id);
-      toast(n > 0 ? `已拉取 ${n} 条最新条目` : "已检查订阅状态");
-    } catch (e) {
-      toast(assistantActionError(e, "刷新失败"), true);
-    } finally {
-      setSyncingId(null);
-    }
-  };
-
-  return (
-    <div className="v3-asst-inline-page" data-testid="assistant-sources-panel">
-      <div className="v3-asst-panel-head">
-        <span className="v3-asst-panel-desc">内置订阅已默认开启，你也可以随时订阅更多动态</span>
-        <PocketButton
-          size="sm"
-          variant="primary"
-          data-testid="assistant-add-source-btn"
-          onClick={() => setAddingSource((v) => !v)}
-        >
-          <Plus size={12.5} />
-          <span>{addingSource ? "收起" : "添加订阅"}</span>
-        </PocketButton>
-      </div>
-
-      {addingSource ? (
-        <div className="v3-asst-conn-form" data-testid="assistant-add-source-inline">
-          <div className="v3-add-src-kinds" role="radiogroup" aria-label="订阅类型">
-            {EXTERNAL_SUBSCRIPTION_KINDS.map((k) => {
-              const Icon = k.icon;
-              const active = draftKind === k.kind;
-              return (
-                <button
-                  key={k.kind}
-                  type="button"
-                  role="radio"
-                  aria-checked={active}
-                  className={`v3-add-src-kind${active ? " is-active" : ""}`}
-                  onClick={() => setDraftKind(k.kind)}
-                >
-                  <Icon size={14} />
-                  <strong>{k.label}</strong>
-                  <span>{k.desc}</span>
-                </button>
-              );
-            })}
-          </div>
-          {draftKind === "github" ? (
-            <div className="stack" style={{ gap: 4 }}>
-              <label className="faint">订阅内容</label>
-              <PocketSelect
-                ariaLabel="GitHub 订阅类型"
-                value={draftFeedKind}
-                onValueChange={(v) => setDraftFeedKind(v === "github-releases" ? "github-releases" : "github-issues")}
-                options={[
-                  { value: "github-releases", label: "版本发布（Releases）" },
-                  { value: "github-issues", label: "问题与讨论（Issues）" },
-                ]}
-              />
-            </div>
-          ) : null}
-          <div className="v3-asst-inline-grid-2">
-            <div className="stack" style={{ gap: 4 }}>
-              <label className="faint">订阅名称</label>
-              <PocketInput
-                value={draftName}
-                onChange={(e) => setDraftName(e.target.value)}
-                placeholder={`例如：${ASSISTANT_SOURCE_META[draftKind].label}`}
-              />
-            </div>
-            <div className="stack" style={{ gap: 4 }}>
-              <label className="faint">订阅地址 / 标识</label>
-              <PocketInput
-                mono
-                value={draftTarget}
-                onChange={(e) => setDraftTarget(e.target.value)}
-                placeholder={ASSISTANT_SOURCE_META[draftKind].placeholder}
-              />
-            </div>
-          </div>
-          <div className="stack" style={{ gap: 4 }}>
-            <label className="faint">备注（可选）</label>
-            <PocketInput
-              value={draftDesc}
-              onChange={(e) => setDraftDesc(e.target.value)}
-              placeholder="例如：只关注重要版本与安全修复"
-            />
-          </div>
-          <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
-            <PocketButton size="sm" variant="ghost" onClick={() => setAddingSource(false)}>取消</PocketButton>
-            <PocketButton size="sm" variant="primary" disabled={!draftTarget.trim()} onClick={handleAddSource}>
-              <Plus size={12.5} />
-              <span>确认订阅</span>
-            </PocketButton>
-          </div>
-        </div>
-      ) : null}
-
-      <div className="v3-src-section-title">Atmamis 内置订阅</div>
-
-      <div className={`v3-src-card is-builtin${sourcesState.pocketInternalEnabled ? "" : " is-off"}`}>
-        <div className="v3-src-card-top">
-          <button
-            type="button"
-            className="v3-src-card-ident"
-            onClick={() => setPocketExpanded((v) => !v)}
-          >
-            <span className="v3-src-ic is-pink"><Sparkles size={14} /></span>
-            <span className="v3-src-meta">
-              <strong>电脑与会话动态</strong>
-              <small>已订阅 · 同步电脑上在跑与等你确认的任务</small>
-            </span>
-          </button>
-          <PocketSwitch
-            checked={sourcesState.pocketInternalEnabled}
-            onCheckedChange={setPocketInternalSourceEnabled}
-            label="电脑与会话动态"
-          />
-        </div>
-        {sourcesState.pocketInternalEnabled && pocketExpanded ? (
-          <div className="v3-src-pocket-list">
-            {fleet.blocked.length === 0 && fleet.working.length === 0 ? (
-              <div className="v3-src-empty-inline">当前没有进行中或待确认的任务</div>
-            ) : (
-              [...fleet.blocked, ...fleet.working].slice(0, 6).map((a) => {
-                const isBlocked = fleet.blocked.includes(a);
-                const hostName = devicesMap[a.deviceId]?.name || a.deviceId;
-                return (
-                  <button
-                    key={a.key}
-                    type="button"
-                    className={`v3-asst-agent-row${isBlocked ? " is-blocked" : ""}`}
-                    onClick={() => {
-                      if (isBlocked) acknowledgeAgentAttention(a.key);
-                      onCloseDrawer();
-                      jumpFromAssistantToAgent(a.key);
-                    }}
-                  >
-                    <VendorIcon harness={a.harness || "agent"} isShell={false} size={13} />
-                    <div className="v3-asst-agent-meta">
-                      <span className="truncate">{a.title || a.localId}</span>
-                      <span className="v3-asst-agent-sub truncate">
-                        {hostName}{a.where ? ` · ${a.where}` : ""}
-                      </span>
-                    </div>
-                    <span className={`v3-asst-state${isBlocked ? " is-blocked" : " is-working"}`}>
-                      {!isBlocked ? <span className="v3-asst-status-eq" aria-hidden="true"><i /><i /><i /></span> : null}
-                      {isBlocked ? "等你" : "运行"}
-                    </span>
-                    <ArrowUpRight size={11.5} className="v3-asst-jump-ic" />
-                  </button>
-                );
-              })
-            )}
-          </div>
-        ) : null}
-      </div>
-
-      <div className="v3-src-card is-builtin" data-testid="assistant-source-calendar">
-        <div className="v3-src-card-top">
-          <button
-            type="button"
-            className="v3-src-card-ident"
-            onClick={() => setCalendarExpanded((v) => !v)}
-          >
-            <span className="v3-src-ic is-pink"><Calendar size={14} /></span>
-            <span className="v3-src-meta">
-              <strong>日历定时任务</strong>
-              <small>已订阅 · 按设定时间提醒并触发小羊检查进度</small>
-            </span>
-          </button>
-          <div className="v3-src-actions">
-            <PocketBadge tone="pink">{scheduledCalendarTasks.length} 项</PocketBadge>
-            <PocketButton
-              size="sm"
-              variant="soft"
-              onClick={() => {
-                onCloseDrawer();
-                openTasksTab();
-              }}
-            >
-              <span>日历</span>
-            </PocketButton>
-          </div>
-        </div>
-        {calendarExpanded ? (
-          <div className="v3-src-pocket-list">
-            {scheduledCalendarTasks.length === 0 ? (
-              <div className="v3-src-empty-inline">
-                暂无定时任务，可在日历设定触发时间，或直接让小羊帮你排期
-              </div>
-            ) : (
-              scheduledCalendarTasks.slice(0, 6).map((t) => (
-                <button
-                  key={t.id}
-                  type="button"
-                  className="v3-asst-agent-row"
-                  onClick={() => {
-                    onCloseDrawer();
-                    openTasksTab();
-                  }}
-                >
-                  <Clock size={12.5} />
-                  <div className="v3-asst-agent-meta">
-                    <span className="truncate">{t.title}</span>
-                    <span className="v3-asst-agent-sub truncate mono">
-                      {t.dateKey}{t.scheduledTime ? ` · ${t.scheduledTime}` : ""}{t.triggerAssistant ? " · 自动提醒" : ""}
-                    </span>
-                  </div>
-                  <ArrowUpRight size={11.5} className="v3-asst-jump-ic" />
-                </button>
-              ))
-            )}
-          </div>
-        ) : null}
-      </div>
-
-      <div className="v3-src-section-title">更多外部订阅（{sourcesState.sources.length}）</div>
-      {sourcesState.sources.length === 0 ? (
-        <div className="v3-src-empty-box">
-          <p>订阅网站 RSS、GitHub 版本发布或自定义推送，重要动态自动摘要提醒。</p>
-          <PocketButton size="sm" variant="soft" onClick={() => setAddingSource(true)}>
-            <Plus size={12.5} />
-            <span>添加第一条外部订阅</span>
-          </PocketButton>
-        </div>
-      ) : (
-        <div className="v3-src-list">
-          {sourcesState.sources.map((src) => {
-            const meta = ASSISTANT_SOURCE_META[src.kind];
-            const feed = src.linkedFeedId ? feeds.find((f) => f.id === src.linkedFeedId) : null;
-            const feedItems = feed?.items ?? [];
-            return (
-              <div key={src.id} className={`v3-src-card${src.enabled ? "" : " is-off"}`}>
-                <div className="v3-src-card-top">
-                  <div className="v3-src-card-ident">
-                    <PocketBadge tone={meta.badgeTone}>{meta.shortLabel}</PocketBadge>
-                    <span className="v3-src-meta">
-                      <strong className="truncate">{src.name}</strong>
-                      <small className="truncate mono">{src.target}</small>
-                    </span>
-                  </div>
-                  <div className="v3-src-actions">
-                    {src.kind === "github" || src.kind === "rss" ? (
-                      <button
-                        type="button"
-                        className="v3-src-ic-btn"
-                        title="立即拉取最新内容"
-                        disabled={syncingId === src.id}
-                        onClick={() => void handleRefreshSource(src.id)}
-                      >
-                        {syncingId === src.id ? <Loader2 size={12} className="pk-spin" /> : <RefreshCw size={12} />}
-                      </button>
-                    ) : null}
-                    <PocketSwitch
-                      checked={src.enabled}
-                      onCheckedChange={(v) => toggleAssistantSource(src.id, v)}
-                      label={src.name}
-                    />
-                    <button
-                      type="button"
-                      className="v3-src-ic-btn is-danger"
-                      title="移除订阅"
-                      onClick={() => {
-                        removeAssistantSource(src.id);
-                        toast(`已移除订阅：${src.name}`);
-                      }}
-                    >
-                      <Trash2 size={12} />
-                    </button>
-                  </div>
-                </div>
-                {src.lastError ? <div className="v3-src-err">{src.lastError}</div> : null}
-                {src.enabled && feedItems.length > 0 ? (
-                  <div className="v3-src-feed-items">
-                    {feedItems.slice(0, 3).map((fi) => (
-                      <div key={fi.id} className="v3-src-feed-row">
-                        <span className="truncate" title={fi.title}>{fi.title}</span>
-                        <button
-                          type="button"
-                          className="v3-src-import-btn"
-                          disabled={Boolean(fi.importedTaskId)}
-                          onClick={() => {
-                            if (!src.linkedFeedId) return;
-                            const created = importUpstreamItemToBoard(src.linkedFeedId, fi.id);
-                            if (created) toast(`已转为任务：${created.title}`);
-                          }}
-                        >
-                          {fi.importedTaskId ? "已转任务" : "+ 转任务"}
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                ) : null}
-              </div>
-            );
-          })}
-        </div>
-      )}
-    </div>
-  );
-}
 
 /**
  * Decoupled Tools panel rendered directly inside the right-side drawer (zero nested modals!).

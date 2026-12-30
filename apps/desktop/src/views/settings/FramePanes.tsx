@@ -6,6 +6,7 @@ import { VendorIcon } from "../../components/MascotAndVendor";
 import { HostMetricsDetailPanel, HostMetricsSummaryStrip, useHostMetricsPoller, type HostMetricsEntry } from "../../components/HostMetricsPanel";
 import { PortalViewerModal } from "../../components/PortalViewerModal";
 import { PocketBadge, PocketButton, PocketInput, PocketSelect, PocketSwitch, useToast } from "../../components/PocketUI";
+import { OfficialServerLoginCard } from "../../components/OfficialServerLoginCard";
 import { LocalHostDeps } from "../../components/LocalHostDeps";
 import { HrpCliSection } from "../../components/HrpCliSection";
 import { ActiveAgentIconThemeRow, ActiveFileIconThemeRow, ActiveThemeRow } from "../../components/ThemeStorePanel";
@@ -1077,7 +1078,7 @@ function DeviceRow({
   onRemove?: () => void;
 }) {
   const { device: d, isCurrentDevice, isLocalHost, isExecutionHost, roleLabel, mergedViewer } = item;
-  const online = d.online || Boolean(mergedViewer?.online);
+  const online = d.kind === "host" ? d.online : d.online || Boolean(mergedViewer?.online);
   const isHost = d.kind === "host";
   const transport = isHost ? describeHostTransport(directAddr, directMeta) : null;
   const shownRtt = isHost
@@ -1254,7 +1255,7 @@ function RestartSettings({ devices, localId, online }: {
   const target = selected ? hosts.find((host) => host.id === selected) : first;
   const id = online && target?.online ? target.id : "";
   const client = useMemo(() => createRestoreSettings(id, restoreRequest(rpcCall)), [id]);
-  const { settings, legacy, busy, error } = useSyncExternalStore(client.subscribe, client.snapshot);
+  const { settings, legacy, busy, error } = useSyncExternalStore(client.subscribe, client.snapshot, client.snapshot);
   useEffect(() => { void client.load(); }, [client]);
   const mode = restoreCopy.modes.find((entry) => entry.value === settings?.autoResumeMode);
   return (
@@ -1385,7 +1386,7 @@ export function MachinesPane({
   );
   const openHostRemoteDesktop = useCallback(
     async (host: Device) => {
-      if (!host.online || launchingRemoteHostId === host.id) return;
+      if ((!host.online && !directMap[host.id]) || launchingRemoteHostId === host.id) return;
       setLaunchingRemoteHostId(host.id);
       try {
         const res = await openPortalSurface(host.id, buildDirectRemoteDesktopOpenParams(host));
@@ -1396,7 +1397,7 @@ export function MachinesPane({
         setLaunchingRemoteHostId((cur) => (cur === host.id ? null : cur));
       }
     },
-    [launchingRemoteHostId, toast],
+    [directMap, launchingRemoteHostId, toast],
   );
   const directHostCount = useMemo(
     () => onlineHosts.filter((h) => Boolean(directMap[h.id])).length,
@@ -1897,9 +1898,8 @@ export function MachinesPane({
           ) : null}
         </div>
       </div>
-
+      <OfficialServerLoginCard server={server} />
       <H5IdentityLockSection />
-
       {syncTargetHost ? (
         <>
           <SetHeading>Herdr ↔ Herdr Core 双向同步</SetHeading>
@@ -1952,7 +1952,7 @@ export function MachinesPane({
                 openingRemote={launchingRemoteHostId === id}
                 onToggleMetrics={isHost && item.device.online ? () => toggleHostMetrics(id) : undefined}
                 onRefreshMetrics={isHost && item.device.online ? () => refreshHostMetrics(id) : undefined}
-                onOpenRemoteDesktop={isHost && item.device.online ? () => void openHostRemoteDesktop(item.device) : undefined}
+                onOpenRemoteDesktop={isHost && (item.device.online || Boolean(directMap[id])) ? () => void openHostRemoteDesktop(item.device) : undefined}
                 onProbe={isHost ? () => void runProbeSingleHost(id, item.device.name) : undefined}
                 onTryDirect={
                   isHost

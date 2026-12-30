@@ -232,6 +232,18 @@ export function isInlineProseNotice(n: Notice | undefined | null): boolean {
   );
 }
 
+/** Old stop events have a bare status in place of a result. Only project
+ * that exact form in the conversation; never edit stored prose or quotes. */
+export function timelineNotice(notice: Notice): Notice {
+  if (notice.kind !== "done" || notice.verdict !== "stopped" || !notice.agent) return notice;
+  const lead = notice.anchors?.find(a => a.targetKind === "agent" && a.targetId === notice.agent);
+  const handle = lead?.label || notice.title.split("·", 1)[0]?.trim();
+  if (!handle) return notice;
+  const prefix = lead && notice.body === `[[anchor:${lead.id}]]停了。` ? `[[anchor:${lead.id}]]` : handle;
+  if (notice.body !== prefix + "停了。" && notice.body !== "停了。") return notice;
+  return { ...notice, body: prefix + "已停止处理。" };
+}
+
 /** Maps semantic anchor status to a calm Chinese accessibility label. */
 export function anchorStatusLabel(status: AssistantAnchorStatus): string {
   switch (status) {

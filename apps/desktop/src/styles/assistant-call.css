@@ -1182,7 +1182,7 @@
 .asst-driver-trigger .composer-model-label { min-width: 0; }
 @container assistant-pane (max-width: 360px) {
   .asst-quick-task-chip span, .asst-driver-kind-tag { display: none; }
-  .asst-driver-picker-wrap .asst-driver-popover { left: -32px; max-width: calc(100cqw - 44px); }
+  .asst-driver-picker-wrap .asst-driver-popover { left: 0; max-width: calc(100cqw - 16px); }
 }
 
 .asst-driver-trigger:hover,
@@ -3675,6 +3675,7 @@ html[data-app-focused="false"] .asst-think-pill,
 /* Unified 2-Pane Switcher Popover & Embedded Picker */
 .asst-driver-popover.is-unified {
   width: min(476px, calc(100vw - 24px));
+  min-width: min(440px, calc(100vw - 24px));
   max-width: min(476px, calc(100vw - 24px));
   max-height: none;
   padding: 0;
@@ -3683,12 +3684,14 @@ html[data-app-focused="false"] .asst-think-pill,
   border: 1px solid color-mix(in srgb, var(--divider) 92%, var(--ink) 8%);
   background: var(--surface);
   box-shadow: var(--shadow-lg);
+  transform-origin: bottom left;
 }
 
 @container assistant-pane (max-width: 500px) {
   .asst-driver-picker-wrap .asst-driver-popover.is-unified {
-    left: -34px;
+    left: 0;
     width: min(440px, calc(100cqw - 16px));
+    min-width: min(260px, calc(100cqw - 16px));
     max-width: calc(100cqw - 16px);
   }
   .asst-driver-popover.is-unified .v3-ump-rail {
@@ -4623,11 +4626,12 @@ html[data-app-focused="false"] .asst-think-pill,
   bottom: calc(100% + 8px);
   width: 268px;
   max-width: min(296px, 86vw);
+  transform-origin: bottom left;
   z-index: 65;
 }
 
 .v3-ump-foot.has-effort-slider {
-  align-items: stretch;
+  align-items: center;
   padding: 7px 10px;
   gap: 10px;
 }

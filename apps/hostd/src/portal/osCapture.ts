@@ -2286,7 +2286,7 @@ export class PersistBridgeSocket {
 }
 
 /** Persistent child process runner speaking binary HPB1 / JSON (macOS) or base64-TSV (Windows). */
-class PersistServeChild {
+export class PersistServeChild {
   private proc: ChildProcess | null = null;
   private binPath = "";
   private rxChunks: Buffer[] = [];
@@ -2294,6 +2294,9 @@ class PersistServeChild {
   private active: { finish: (res: CaptureExecResult | null) => void } | null = null;
   private chain: Promise<void> = Promise.resolve();
   private unsupported = false;
+  private everServedSuccess = false;
+  private restartTimestamps: number[] = [];
+  private restartCooldownUntil = 0;
   private disposed = false;
   private mode: "json" | "tsv" | "bin";
 
@@ -2307,19 +2310,21 @@ class PersistServeChild {
 
   request(bin: string, args: string[], timeoutMs: number): Promise<CaptureExecResult | null> {
     if (this.disposed || this.unsupported) return Promise.resolve(null);
-    if (this.binPath && this.binPath !== bin) this.killProc();
+    if (this.restartCooldownUntil > 0 && Date.now() < this.restartCooldownUntil) return Promise.resolve(null);
+    if (this.binPath && this.binPath !== bin) { this.everServedSuccess = false; this.restartTimestamps = []; this.restartCooldownUntil = 0; this.killProc(); }
     this.binPath = bin;
 
     const run = async (): Promise<CaptureExecResult | null> => {
       if (this.disposed || this.unsupported) return null;
+      if (this.restartCooldownUntil > 0 && Date.now() < this.restartCooldownUntil) return null;
       return new Promise<CaptureExecResult | null>((resolve) => {
         let done = false;
         let entry: { finish: (res: CaptureExecResult | null) => void } | null = null;
         const finish = (res: CaptureExecResult | null, kill = false) => {
           if (done) return;
-          done = true;
-          clearTimeout(timer);
+          done = true; clearTimeout(timer);
           if (entry && this.active === entry) this.active = null;
+          if (res !== null) { this.everServedSuccess = true; this.restartCooldownUntil = 0; }
           if (kill) this.killProc();
           resolve(res);
         };
@@ -2349,16 +2354,10 @@ class PersistServeChild {
                 try {
                   const parsed = JSON.parse(line) as { code?: number; stdoutBase64?: string; stderr?: string };
                   if (typeof parsed.code === "number") {
-                    this.active.finish({
-                      code: parsed.code,
-                      stdout: Buffer.from(parsed.stdoutBase64 || "", "base64"),
-                      stderr: parsed.stderr || "",
-                    });
+                    this.active.finish({ code: parsed.code, stdout: Buffer.from(parsed.stdoutBase64 || "", "base64"), stderr: parsed.stderr || "" });
                     continue;
                   }
-                } catch {
-                  // fall through
-                }
+                } catch { /* fall through */ }
                 this.active.finish(null);
               } else {
                 const parts = line.split("\t");
@@ -2373,14 +2372,9 @@ class PersistServeChild {
                 }
               }
             }
-            if (offset > 0) {
-              const rem = buf.subarray(offset);
-              this.rxChunks = rem.length > 0 ? [rem] : [];
-              this.rxLen = rem.length;
-            } else {
-              this.rxChunks = [buf];
-              this.rxLen = buf.length;
-            }
+            const rem = offset > 0 ? buf.subarray(offset) : buf;
+            this.rxChunks = rem.length > 0 ? [rem] : [];
+            this.rxLen = rem.length;
           };
 
           const consumeBinaryPackets = () => {
@@ -2388,13 +2382,8 @@ class PersistServeChild {
             const buf = this.rxChunks.length === 1 ? this.rxChunks[0]! : Buffer.concat(this.rxChunks, this.rxLen);
             let offset = 0;
             while (buf.length - offset >= 16) {
-              if (
-                buf[offset] !== 0x48 ||
-                buf[offset + 1] !== 0x50 ||
-                buf[offset + 2] !== 0x42 ||
-                buf[offset + 3] !== 0x31
-              ) {
-                this.unsupported = true;
+              if (buf[offset] !== 0x48 || buf[offset + 1] !== 0x50 || buf[offset + 2] !== 0x42 || buf[offset + 3] !== 0x31) {
+                if (!this.everServedSuccess) this.unsupported = true;
                 this.active?.finish(null);
                 this.killProc();
                 return;
@@ -2404,7 +2393,7 @@ class PersistServeChild {
               const outLen = buf.readUInt32BE(offset + 12);
               const totalLen = 16 + metaLen + outLen;
               if (metaLen > 1024 * 1024 || outLen > 64 * 1024 * 1024) {
-                this.unsupported = true;
+                if (!this.everServedSuccess) this.unsupported = true;
                 this.active?.finish(null);
                 this.killProc();
                 return;
@@ -2423,23 +2412,29 @@ class PersistServeChild {
           child.stdout?.on("data", (chunk: Buffer) => {
             this.rxChunks.push(chunk);
             this.rxLen += chunk.length;
-            if (this.mode === "bin") {
-              consumeBinaryPackets();
-            } else if (chunk.includes(0x0a)) {
-              consumeTextLines();
-            }
+            if (this.mode === "bin") consumeBinaryPackets();
+            else if (chunk.includes(0x0a)) consumeTextLines();
           });
 
           const onExit = () => {
-            if (this.proc === child) this.proc = null;
+            if (this.proc === child) { this.proc = null; this.rxChunks = []; this.rxLen = 0; }
             if (this.active) {
-              // Binary exited before replying to serve request -> old binary without serve/serve-bin support.
-              this.unsupported = true;
+              // Only permanently mark `unsupported` if the helper never succeeded once (old binary without serve/serve-bin).
+              // Transient helper exits after prior success allow bounded restarts with brief cooldown on crash loops.
+              if (!this.everServedSuccess) {
+                this.unsupported = true;
+              } else {
+                const now = Date.now();
+                this.restartTimestamps = this.restartTimestamps.filter((ts) => now - ts < 30_000);
+                this.restartTimestamps.push(now);
+                if (this.restartTimestamps.length >= 5) this.restartCooldownUntil = now + 2_000;
+              }
               const cur = this.active;
               this.active = null;
               cur.finish(null);
             }
           };
+          child.stdin?.on("error", onExit);
           child.once("error", onExit);
           child.once("exit", onExit);
         }

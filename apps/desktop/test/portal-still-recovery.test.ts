@@ -6,6 +6,7 @@ import { settingsStore } from '../src/lib/store.ts';
 import {
   resetPortalClientStateForTest, subscribePortalFrames, subscribePortalFrameDirect,
 } from '../src/lib/portalClient.ts';
+import { PORTAL_LIVE_STREAM_RPC_GRACE_MS } from '../src/lib/portalStageResilience.ts';
 
 const portalId = 'still';
 const host = 'viewer-test';
@@ -46,6 +47,8 @@ test('coalesced first-frame fallback survives the requesting viewer closing and 
   const stop = f.subscribe();
   f.subscribe();
   t.mock.timers.tick(500);
+  assert.equal(f.releases.length, 0);
+  t.mock.timers.tick(PORTAL_LIVE_STREAM_RPC_GRACE_MS);
   assert.equal(f.releases.length, 1);
   stop();
   f.releases[0]!({ frame: image(1) });

@@ -780,11 +780,11 @@ export const AssistantInlineProseNotice = memo(function AssistantInlineProseNoti
         ) : null}
 
         <div className="asst-inline-meta">
-          <span
-            className="asst-inline-meta-time num"
-            data-testid="inline-prose-meta-time"
-            title={deliveredSummary ?? undefined}
-          >
+          {notice.verdict === "stopped" && leadStatus === "info" && (
+            <span data-testid="inline-prose-stop-status">尚未确认任务结果</span>
+          )}
+          <span className="asst-inline-meta-time num" data-testid="inline-prose-meta-time"
+            title={deliveredSummary ?? undefined}>
             {fmtInlineClock(notice.ts)}
           </span>
           {ackAction && !notice.acknowledged ? (

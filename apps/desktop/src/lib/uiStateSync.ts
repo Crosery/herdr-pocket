@@ -24,6 +24,7 @@ import {
   type SyncedUiStateV1,
   type SyncedWorkbenchMode,
 } from "@herdr-pocket/protocol";
+import { isSpaceKeyDeleted } from "./deletionTombstones";
 import { createStore, settingsStore } from "./store";
 
 /** LocalStorage & HarmonyOS preference key for persisted synced UI state. */
@@ -309,7 +310,14 @@ export function applyRemoteUiState(
   raw: SyncedUiStateV1 | null | undefined,
   opts?: { fromSelfPatchResponse?: boolean; selfDeviceId?: string | null },
 ): SyncedUiStateV1 {
-  const remote = sanitizeSyncedUiState(raw);
+  const rawRemote = sanitizeSyncedUiState(raw);
+  const remote: SyncedUiStateV1 =
+    rawRemote.lastFocus?.selectedSpaceKey && isSpaceKeyDeleted(rawRemote.lastFocus.selectedSpaceKey)
+      ? {
+          ...rawRemote,
+          lastFocus: { ...rawRemote.lastFocus, selectedSpaceKey: null },
+        }
+      : rawRemote;
   const prev = syncedUiStateStore.get();
   if (remote.rev > 0 && remote.rev < lastServerRev) {
     return prev.state;

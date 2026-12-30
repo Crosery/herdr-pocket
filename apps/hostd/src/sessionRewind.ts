@@ -11,15 +11,29 @@ export interface SessionPageSnapshot {
 
 export type SessionPageRewindVerdict = "none" | "clear" | "rewind" | "empty_filtered";
 
-const DECIMAL_POS_RE = /^\d+$/;
+const COMPOSITE_POS_RE = /^(\d+)(.*)$/;
+const COMPOSITE_SUFFIX_NUM_RE = /^([:#][^0-9]*)(\d+)$/;
 
-/** Compares two opaque Uniflo `pos` cursors (byte offsets / step sequences) monotonically. */
+/** Compares two opaque Uniflo `pos` cursors (decimal byte offsets or composite `N:c0` / `N#1`) monotonically. */
 export function compareSessionPos(a: string, b: string): number {
   if (a === b) return 0;
-  if (DECIMAL_POS_RE.test(a) && DECIMAL_POS_RE.test(b)) {
-    const ba = BigInt(a);
-    const bb = BigInt(b);
-    return ba < bb ? -1 : ba > bb ? 1 : 0;
+  const ma = COMPOSITE_POS_RE.exec(a);
+  const mb = COMPOSITE_POS_RE.exec(b);
+  if (ma && mb) {
+    const ba = BigInt(ma[1]!);
+    const bb = BigInt(mb[1]!);
+    if (ba !== bb) return ba < bb ? -1 : 1;
+    const sa = ma[2] ?? "";
+    const sb = mb[2] ?? "";
+    if (sa === sb) return 0;
+    const na = COMPOSITE_SUFFIX_NUM_RE.exec(sa);
+    const nb = COMPOSITE_SUFFIX_NUM_RE.exec(sb);
+    if (na && nb && na[1] === nb[1]) {
+      const nsa = BigInt(na[2]!);
+      const nsb = BigInt(nb[2]!);
+      if (nsa !== nsb) return nsa < nsb ? -1 : 1;
+    }
+    return sa < sb ? -1 : 1;
   }
   return a < b ? -1 : 1;
 }

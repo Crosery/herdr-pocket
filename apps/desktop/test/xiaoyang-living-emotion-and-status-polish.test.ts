@@ -567,7 +567,8 @@ test("UX-POLISH-01: green status dots removed, Settings segmented buttons never 
   assert.ok(doneDotRule && !/background:\s*var\(--v3-done\)/.test(doneDotRule[1]!));
   const asstDotRule = shellCss.match(/\.v3-asst-status-dot\.is-working\s*\{([^}]+)\}/);
   assert.ok(asstDotRule && !/background:\s*var\(--mint-text\)/.test(asstDotRule[1]!));
-  assert.match(pureStageSrc, /v3-asst-status-eq/);
+  assert.match(shellCss, /\.v3-asst-status-eq\s*\{/);
+  assert.doesNotMatch(pureStageSrc, /#10b981|#059669|var\(--mint-text\)/);
   assert.match(shellCss, /\.v3-space-dot\s*\{[^}]*width:\s*2\.5px[^}]*height:\s*9px/);
   assert.doesNotMatch(modelsCss, /\.pv-rail-dot\.ok\s*\{[^}]*#10b981/);
   assert.doesNotMatch(assistantCallCss, /\.asst-avatar-motion-dot\s*\{[^}]*var\(--mint-text\)/);

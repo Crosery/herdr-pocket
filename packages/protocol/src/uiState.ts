@@ -421,6 +421,10 @@ export function mergeSyncedUiStatePatch(
 export interface QuotaAlertIdentityInput {
   providerKey?: string;
   provider?: string;
+  accountKey?: string;
+  workspaceKey?: string;
+  account?: string;
+  hostId?: string;
   windowKey?: string;
   windowLabel?: string;
   resetAt?: number | string | null;
@@ -434,6 +438,11 @@ const QUOTA_RESET_ISO_ALIGNMENT_MS = 60_000;
  */
 export const QUOTA_ALERT_RESET_JITTER_TOLERANCE_MS = 30 * 60_000;
 
+function sanitizeAlertScopeToken(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return raw.trim().replace(/[:|/\s]+/g, "_").slice(0, 64);
+}
+
 function resolveAlertPrefixAndResetMs(alert: QuotaAlertIdentityInput): {
   prefix: string;
   resetAtIso: string;
@@ -442,6 +451,14 @@ function resolveAlertPrefixAndResetMs(alert: QuotaAlertIdentityInput): {
   const rawProvider = alert.providerKey || alert.provider || "";
   const normalizedProvider =
     normalizeQuotaProviderKey(rawProvider) || rawProvider.trim().toLowerCase() || "unknown";
+  const cleanAccountKey = sanitizeAlertScopeToken(alert.accountKey);
+  const cleanWorkspaceKey = sanitizeAlertScopeToken(alert.workspaceKey);
+  const cleanAccount = sanitizeAlertScopeToken(alert.account).toLowerCase();
+  const scopePart = cleanAccountKey
+    ? `|${cleanAccountKey}${cleanWorkspaceKey ? `/${cleanWorkspaceKey}` : ""}`
+    : cleanAccount
+      ? `|${cleanAccount}${cleanWorkspaceKey ? `/${cleanWorkspaceKey}` : ""}`
+      : "";
   const rawWindow = (alert.windowKey || alert.windowLabel || "default").trim() || "default";
   let resetAtIso = "none";
   let resetAtMs: number | null = null;
@@ -457,7 +474,7 @@ function resolveAlertPrefixAndResetMs(alert: QuotaAlertIdentityInput): {
     }
   }
   return {
-    prefix: `${normalizedProvider}:${rawWindow}:`,
+    prefix: `${normalizedProvider}${scopePart}:${rawWindow}:`,
     resetAtIso,
     resetAtMs,
   };
@@ -465,23 +482,29 @@ function resolveAlertPrefixAndResetMs(alert: QuotaAlertIdentityInput): {
 
 /**
  * Computes the deterministic quota alert window identity:
- * `${provider}:${windowKey}:${resetAtIso || 'none'}`.
- * Depends solely on `(provider, windowKey, resetAt)` — never on local wall-clock time (`Date.now()`),
- * so clock skew (`±24h` / `±1y`) cannot break suppression or trigger spurious duplicates.
+ * `${provider}[|accountScope]:${windowKey}:${resetAtIso || 'none'}`.
+ * Depends solely on `(provider, accountScope, windowKey, resetAt)` — never on local wall-clock time (`Date.now()`),
+ * so clock skew (`±24h` / `±1y`) cannot break suppression and acknowledging account A never suppresses account B.
  */
 export function buildQuotaAlertWindowKey(alert: QuotaAlertIdentityInput): string {
   const { prefix, resetAtIso } = resolveAlertPrefixAndResetMs(alert);
   return `${prefix}${resetAtIso}`;
 }
 
+export type QuotaAlertEligibilityInput = Pick<
+  QuotaAlertItem,
+  "providerKey" | "windowLabel" | "resetAt" | "severity"
+> &
+  Partial<Pick<QuotaAlertItem, "accountKey" | "workspaceKey" | "account" | "hostId">>;
+
 /**
  * Returns `true` iff this quota alert has not yet been acknowledged at an equal or higher
- * severity tier for its `(provider, windowKey, resetAt)` window (absorbing up to
+ * severity tier for its `(provider, accountScope, windowKey, resetAt)` window (absorbing up to
  * `QUOTA_ALERT_RESET_JITTER_TOLERANCE_MS` multi-host / relative-countdown resetAt jitter).
  * Strictly deterministic: `warn < critical < exhausted`.
  */
 export function isQuotaAlertEligible(
-  alert: Pick<QuotaAlertItem, "providerKey" | "windowLabel" | "resetAt" | "severity">,
+  alert: QuotaAlertEligibilityInput,
   acknowledged?: Readonly<SyncedQuotaAlertAckV1> | null,
 ): boolean {
   if (!alert || !isSyncedQuotaAlertTier(alert.severity)) return false;
@@ -512,9 +535,10 @@ export function isQuotaAlertEligible(
 }
 
 /** Filters active quota alerts to only those eligible to notify under deterministic seen-once rules. */
-export function filterEligibleQuotaAlerts<
-  T extends Pick<QuotaAlertItem, "providerKey" | "windowLabel" | "resetAt" | "severity">,
->(alerts: readonly T[], acknowledged?: Readonly<SyncedQuotaAlertAckV1> | null): T[] {
+export function filterEligibleQuotaAlerts<T extends QuotaAlertEligibilityInput>(
+  alerts: readonly T[],
+  acknowledged?: Readonly<SyncedQuotaAlertAckV1> | null,
+): T[] {
   if (!alerts.length) return [];
   if (!acknowledged) return [...alerts];
   return alerts.filter((alert) => isQuotaAlertEligible(alert, acknowledged));
@@ -526,7 +550,7 @@ export function filterEligibleQuotaAlerts<
  */
 export function acknowledgeQuotaAlertMap(
   base: Readonly<SyncedQuotaAlertAckV1> | undefined | null,
-  alerts: readonly Pick<QuotaAlertItem, "providerKey" | "windowLabel" | "resetAt" | "severity">[],
+  alerts: readonly QuotaAlertEligibilityInput[],
 ): { next: SyncedQuotaAlertAckV1; added: SyncedQuotaAlertAckV1; changed: boolean } {
   const map = new Map<string, SyncedQuotaAlertTier>(Object.entries(base ?? {}));
   const added: SyncedQuotaAlertAckV1 = {};

@@ -11,7 +11,7 @@
  *   5. Secret/credential redaction before any external dispatch.
  *   6. Bidirectional timeline mirroring (external channel + Herdr Pocket timeline stay 100% consistent).
  */
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import {
   INLINE_PROSE_DETAIL_MAX_ITEMS,
   OUTBOUND_LEDGER_MAX_ENTRIES,
@@ -19,9 +19,8 @@ import {
   OUTBOUND_MAX_PER_WINDOW_URGENT,
   OUTBOUND_RATE_LIMIT_WINDOW_MS,
   channelDisplayLabel,
-  formatExternalImSummary,
   normalizeOriginChannel,
-  normalizeReachoutChannel, stripModelToolCallMarkup,
+  normalizeReachoutChannel,
   type AssistantCollapsibleDetail,
   type AssistantInlineAction,
   type AssistantInlineAnchor,
@@ -34,100 +33,39 @@ import {
   type AssistantTriageTier,
   type Notice,
 } from "@herdr-pocket/protocol";
-import { redact } from "../eventlog.ts";
-import { timeZone, zonedParts } from "./timezone.ts";
 import { isBoilerplate, planEscalationWaves, sendFirstAvailable, type EscalationWave, type EscalationOptions } from "./smartOutreachPolicy.ts";
 import { ReplyEscalation } from "./replyEscalation.ts";
-
-/** Structural group thread ID patterns across WeChat, Feishu, QQ, and generic IM channels. */
-export const GROUP_THREAD_ID_RE =
-  /(?:@chatroom$|^oc_|^(?:group|gid|grp)[:_-]|(?:^|[_:-])(?:grp|group|chatroom)(?:[_:-]|$))/i;
-
-/** Returns true when a threadId structurally identifies a group chat (cannot be downgraded to DM). */
-export function isStructuralGroupThreadId(threadId: string | undefined): boolean {
-  return Boolean(threadId && GROUP_THREAD_ID_RE.test(threadId.trim()));
-}
-
-/**
- * Collapses consecutive repeated words/phrases (e.g. "VOD开发 VOD开发" -> "VOD开发",
- * "VOD 开发 VOD 开发" -> "VOD 开发", "VOD开发 · VOD开发" -> "VOD开发").
- */
-export function dedupeConsecutiveAnchorSegments(input: string): string {
-  let text = input.replace(/\s+/g, " ").trim();
-  if (!text) return "";
-  for (const sep of [
-    { re: /\s*[·•]\s*/, joiner: " · " },
-    { re: /\s*\/\s*/, joiner: " / " },
-  ]) {
-    const parts = text.split(sep.re).map((p) => p.trim()).filter(Boolean);
-    if (parts.length > 1) {
-      const deduped: string[] = [];
-      for (const part of parts) {
-        const prev = deduped[deduped.length - 1];
-        if (!prev || prev.toLowerCase() !== part.toLowerCase()) {
-          deduped.push(part);
-        }
-      }
-      if (deduped.length < parts.length) {
-        text = deduped.join(sep.joiner);
-      }
-    }
-  }
-  const tokens = text.split(" ").filter(Boolean);
-  if (tokens.length > 1) {
-    let changed = true;
-    let cur = tokens;
-    while (changed) {
-      changed = false;
-      for (let n = Math.min(4, Math.floor(cur.length / 2)); n >= 1; n -= 1) {
-        let collapsed: string[] | null = null;
-        for (let i = 0; i <= cur.length - 2 * n; i += 1) {
-          let match = true;
-          for (let k = 0; k < n; k += 1) {
-            if (cur[i + k]!.toLowerCase() !== cur[i + n + k]!.toLowerCase()) {
-              match = false;
-              break;
-            }
-          }
-          if (match) {
-            collapsed = [...cur.slice(0, i + n), ...cur.slice(i + 2 * n)];
-            break;
-          }
-        }
-        if (collapsed) {
-          cur = collapsed;
-          changed = true;
-          break;
-        }
-      }
-    }
-    text = cur.join(" ");
-  }
-  return text;
-}
-
-/**
- * Formats a concise, human-friendly anchor label:
- * - Strips redundant "终端 " / "终端 · " prefix and trailing "(设备名)" / "（设备名）" tail for terminal/agent anchors.
- * - Deduplicates consecutive repeated segments (e.g. "VOD开发 VOD开发 (Crosery 的 MacBook)" -> "VOD开发").
- */
-export function formatInlineAnchorLabel(
-  raw: string,
-  channel?: AssistantOriginChannel,
-  targetKind?: AssistantInlineAnchor["targetKind"],
-): string {
-  let text = String(raw || "").replace(/\s+/g, " ").trim();
-  if (!text) return "";
-  const isTerminalLike = channel === "terminal" || channel === "agent" || targetKind === "agent";
-  if (isTerminalLike) {
-    const withoutPrefix = text.replace(/^(?:终端(?:\s*[·•:：\-]\s*|\s+))+/, "").trim();
-    if (withoutPrefix) text = withoutPrefix;
-    const withoutDeviceTail = text.replace(/\s*[（(][^()（）]{2,48}[)）]\s*$/, "").trim();
-    if (withoutDeviceTail) text = withoutDeviceTail;
-  }
-  const deduped = dedupeConsecutiveAnchorSegments(text);
-  return deduped || text;
-}
+import { verifyEvidenceReceipt, type EvidenceReceipt } from "./proactiveEvidenceGate.ts";
+import {
+  evaluateInboundTurnOutreachGuard,
+  mapInboundGuardBlockStatus,
+  type InboundTurnOutreachContext,
+} from "./inboundTurnOutreachGuard.ts";
+import {
+  evaluateOutboundDecisionAndCopyGate,
+  formatCleanExternalOutreachText,
+  sanitizeLocalNoticeForCopyGate,
+} from "./proactiveOutboundCopyGuard.ts";
+import {
+  buildReachoutActions,
+  buildReachoutAnchors,
+  computeStateHash,
+  extractIncidentKeywords,
+  isStructuralGroupThreadId,
+  isWithinQuietHours,
+  normalizeFingerprintInput,
+  sanitizeOutboundProse,
+  selectScopedAckIncidents,
+  serializePendingEscalationState,
+  type SerializedPendingWave,
+} from "./outboundFormatters.ts";
+export {
+  GROUP_THREAD_ID_RE,
+  dedupeConsecutiveAnchorSegments,
+  formatInlineAnchorLabel,
+  isStructuralGroupThreadId,
+  redactOutboundSecrets,
+} from "./outboundFormatters.ts";
 
 export interface OutboundMediaAttachment {
   assetId: string;
@@ -211,6 +149,20 @@ export interface NotifyOwnerRequest {
   collapsibleDetails?: AssistantCollapsibleDetail[];
   anchors?: AssistantInlineAnchor[];
   actions?: AssistantInlineAction[];
+  /** Optional sealed Read-Before-Notify evidence receipt verified by the gateway. */
+  evidenceReceipt?: EvidenceReceipt;
+  /** When true, missing or invalid `evidenceReceipt` hard-blocks outbound dispatch. */
+  requireEvidenceReceipt?: boolean;
+  /** When true and non-urgent, suppresses cross-channel outreach in favor of origin reply. */
+  originResolvable?: boolean;
+  /** True when initiated by a trusted system-verified P0 hardware/platform monitor. */
+  systemVerifiedEmergency?: boolean;
+  /** Opt-in ONLY for system-verified true P0 emergency chasing across backup IMs after Wave 1 succeeds. */
+  allowEmergencyMultiChannelChase?: boolean;
+  /** Optional external-IM-specific text separated from short TTS `summary` and private `details`. */
+  externalImText?: string;
+  /** Optional interactive inbound-turn context enforced on non-`woken` turns before any external/local urgent blast. */
+  inboundTurn?: InboundTurnOutreachContext;
 }
 
 export interface ChannelReplyRequest {
@@ -226,12 +178,18 @@ export interface ChannelReplyRequest {
   originChannel?: AssistantOriginChannel;
   confirmed?: boolean;
   dedupKey?: string;
+  /** Optional linked incident key checked against cross-surface Ack-Stop before sending. */
+  incidentKey?: string;
 }
 
 export type OutboundDispatchStatus =
   | "sent"
   | "suppressed_dedup"
   | "suppressed_acked"
+  | "suppressed_missing_evidence"
+  | "suppressed_origin_first"
+  | "suppressed_copy_gate"
+  | "suppressed_model_fault"
   | "suppressed_quiet_hours"
   | "suppressed_rate_limit"
   | "needs_confirm"
@@ -284,6 +242,9 @@ export interface PersistedIncidentRecord {
   acknowledgedAt?: number;
   acknowledgedBy?: string;
   noticeId?: string;
+  allowEmergencyMultiChannelChase?: boolean;
+  pendingWaves?: SerializedPendingWave[];
+  pendingDeliveryPayload?: { notice: Notice; plainText: string; actionHint?: string };
 }
 
 export interface OutboundGatewayLedgerSnapshot {
@@ -313,8 +274,11 @@ interface ActiveIncidentRecord {
   noticeId?: string;
   superseded?: boolean;
   stopped?: boolean;
+  allowEmergencyMultiChannelChase?: boolean;
   escalationTimer?: ReturnType<typeof setTimeout>;
-  pendingWaves?: Array<{ delayMs: number; channels: AssistantReachoutChannel[] }>;
+  armedWave?: SerializedPendingWave & { dueAt: number };
+  pendingWaves?: SerializedPendingWave[];
+  pendingDeliveryPayload?: { notice: Notice; plainText: string; actionHint?: string };
 }
 
 export interface SingleOutboundGatewayDeps {
@@ -330,85 +294,13 @@ export interface SingleOutboundGatewayDeps {
   initialLedger?: OutboundGatewayLedgerSnapshot | null;
   onLog?: (level: "info" | "warn" | "error", msg: string, data?: Record<string, unknown>) => void;
   quietHours?: { startHour: number; endHour: number };
+  /** When true, every `notifyOwner` call MUST supply a valid sealed `EvidenceReceipt`. */
+  enforceEvidenceGate?: boolean;
   now?: () => number;
 }
 
 const DEFAULT_ADAPTER_CHANNELS: readonly AssistantReachoutChannel[] = ["phone_push", "desktop_notify"];
 const LOCAL_NOTIFY_CHANNEL_SET = new Set<AssistantReachoutChannel>(["phone_push", "desktop_notify"]);
-const EXPLICIT_ACK_PHRASE_RE =
-  /^(?:知道了|收到[了啦]?|好[的了]?，?(?:我来?处理|我去处理|马上看|我来看看|先这样|收到)|我来处理|我去处理|已处理|已解决|不用提醒了|停止提醒|ok(?:ay)?|got it|ack(?:ed)?|handled)[\s!！。.,，~]*$/i;
-const ACK_INTENT_FRAGMENT_RE =
-  /(?:知道了|收到|我来处理|我去处理|先切|重启|让店长|联系|退一下|已经处理|放行|同意|我来看|马上处理|别再提醒)/i;
-
-function computeStateHash(raw: string): string {
-  return createHash("sha256").update(raw).digest("hex").slice(0, 20);
-}
-
-function normalizeFingerprintInput(text: string): string {
-  return text
-    .normalize("NFKC")
-    .replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, "<t>")
-    .replace(/\s+/g, " ")
-    .trim()
-    .toLowerCase();
-}
-
-function extractIncidentKeywords(parts: Array<string | undefined>): string[] {
-  const out = new Set<string>();
-  const joined = parts.filter(Boolean).join(" ");
-  // Extract meaningful CJK 2-4 char chunks and ASCII identifier tokens >= 3 chars for scoped Ack-Stop matching
-  for (const m of joined.matchAll(/[A-Za-z0-9_-]{3,}/g)) {
-    const tok = m[0].toLowerCase();
-    if (!["incident", "notify", "agent", "system", "urgent", "normal", "the", "and", "for"].includes(tok)) {
-      out.add(tok);
-    }
-  }
-  const stopWords = new Set(["紧急", "提醒", "通知", "主人", "老板", "请确认", "确认", "处理", "急找", "异常", "故障", "需要", "已经"]);
-  for (const m of joined.matchAll(/[\u4e00-\u9fa5]{2,8}/g)) {
-    const seg = m[0];
-    if (!stopWords.has(seg)) out.add(seg);
-    // Add 2-char domain roots so e.g. "出酒机离线" matches owner reply "出酒机我重启了"
-    for (let i = 0; i + 2 <= seg.length && i < 6; i += 2) {
-      const sub = seg.slice(i, i + 2);
-      if (!stopWords.has(sub)) out.add(sub);
-    }
-  }
-  return [...out].slice(0, 24);
-}
-
-function isWithinQuietHours(nowMs: number, quiet?: { startHour: number; endHour: number }): boolean {
-  if (!quiet) return false;
-  const { hour } = zonedParts(nowMs, timeZone());
-  if (quiet.startHour === quiet.endHour) return false;
-  if (quiet.startHour < quiet.endHour) {
-    return hour >= quiet.startHour && hour < quiet.endHour;
-  }
-  return hour >= quiet.startHour || hour < quiet.endHour;
-}
-
-/**
- * Full-spectrum secret & credential redaction applied before any outbound gateway dispatch.
- * Covers OpenAI/Anthropic keys, Google AIza keys, GitHub tokens, Slack tokens, Bearer tokens,
- * AWS keys, JWTs, PEM private keys, and base eventlog redactions.
- */
-export function redactOutboundSecrets(raw: string): string {
-  return redact(raw)
-    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED_PRIVATE_KEY]")
-    .replace(/\bsk-ant-[A-Za-z0-9_-]{8,}\b/g, "sk-ant-***")
-    .replace(/\bsk-proj-[A-Za-z0-9_-]{8,}\b/g, "sk-proj-***")
-    .replace(/\bsk-[A-Za-z0-9_-]{12,}\b/g, "sk-***")
-    .replace(/\bAIza[0-9A-Za-z_-]{16,}\b/g, "AIza***")
-    .replace(/\bgithub_pat_[A-Za-z0-9_]{16,}\b/g, "github_pat_***")
-    .replace(/\bgh[pousr]_[A-Za-z0-9]{16,}\b/g, "gh***")
-    .replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}\b/g, "xox***")
-    .replace(/\bAKIA[0-9A-Z]{16}\b/g, "AKIA***")
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]{10,}=*/gi, "Bearer ***")
-    .replace(/\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g, "jwt.***");
-}
-
-function sanitizeOutboundProse(raw: string): string {
-  return redactOutboundSecrets(stripModelToolCallMarkup(raw)).replace(/\r\n?/g, "\n").trim();
-}
 
 export class SingleOutboundGateway {
   private readonly deps: SingleOutboundGatewayDeps;
@@ -488,6 +380,7 @@ export class SingleOutboundGateway {
         ...(rec.acknowledgedAt !== undefined ? { acknowledgedAt: rec.acknowledgedAt } : {}),
         ...(rec.acknowledgedBy ? { acknowledgedBy: rec.acknowledgedBy } : {}),
         ...(rec.noticeId ? { noticeId: rec.noticeId } : {}),
+        ...(serializePendingEscalationState(rec) ?? {}),
       });
     }
     return {
@@ -517,7 +410,7 @@ export class SingleOutboundGateway {
     if (Array.isArray(snapshot.incidents)) {
       for (const item of snapshot.incidents.slice(-OUTBOUND_LEDGER_MAX_ENTRIES)) {
         if (!item?.incidentKey || !item?.dedupKey) continue;
-        this.incidents.set(item.incidentKey, {
+        const rec: ActiveIncidentRecord = {
           incidentKey: item.incidentKey,
           dedupKey: item.dedupKey,
           stateFingerprint: item.stateFingerprint || "",
@@ -535,7 +428,23 @@ export class SingleOutboundGateway {
           ...(item.acknowledgedAt !== undefined ? { acknowledgedAt: item.acknowledgedAt } : {}),
           ...(item.acknowledgedBy ? { acknowledgedBy: item.acknowledgedBy } : {}),
           ...(item.noticeId ? { noticeId: item.noticeId } : {}),
-        });
+          ...(item.allowEmergencyMultiChannelChase ? { allowEmergencyMultiChannelChase: true } : {}),
+        };
+        this.incidents.set(item.incidentKey, rec);
+        if (!rec.acknowledged && Array.isArray(item.pendingWaves) && item.pendingWaves.length > 0 && item.pendingDeliveryPayload) {
+          rec.pendingWaves = item.pendingWaves.map((w) => ({
+            delayMs: w.delayMs,
+            channels: [...w.channels],
+            ...(w.dueAt !== undefined ? { dueAt: w.dueAt } : {}),
+          }));
+          this.scheduleNextEscalationWave(
+            rec,
+            item.pendingDeliveryPayload.notice,
+            item.pendingDeliveryPayload.plainText,
+            item.pendingDeliveryPayload.actionHint,
+            { skipPersist: true },
+          );
+        }
       }
     }
   }
@@ -617,6 +526,8 @@ export class SingleOutboundGateway {
           rec.escalationTimer = undefined;
           stoppedTimers += 1;
         }
+        rec.armedWave = undefined;
+        rec.pendingDeliveryPayload = undefined;
         if (rec.pendingWaves?.length) {
           rec.pendingWaves = [];
         }
@@ -686,72 +597,12 @@ export class SingleOutboundGateway {
       if (res.acknowledged) acked.push(meta.incidentKey);
       return acked;
     }
-    // Silence all pending waves on owner activity; only acknowledge the matching incident(s).
-    this.replies.stop();
     const openIncidents = [...this.incidents.values()].filter((r) => !r.acknowledged);
-    for (const rec of openIncidents) {
-      rec.stopped = true;
-      clearTimeout(rec.escalationTimer);
-      rec.escalationTimer = undefined;
-      rec.pendingWaves = [];
-    }
-    if (openIncidents.length === 0) return acked;
-
-    const cleanText = (meta.text ?? "").trim();
-    const lowerText = cleanText.toLowerCase();
-    const cleanAgentKey = (meta.agentKey ?? "").trim().toLowerCase();
-    const isStandaloneAck = Boolean(cleanText) && EXPLICIT_ACK_PHRASE_RE.test(cleanText);
-    const hasAckIntent = isStandaloneAck || (Boolean(cleanText) && ACK_INTENT_FRAGMENT_RE.test(cleanText));
-
-    const matchedByScope: ActiveIncidentRecord[] = [];
-    for (const rec of openIncidents) {
-      if (meta.threadId && rec.threadId && rec.threadId === meta.threadId) {
-        matchedByScope.push(rec);
-        continue;
-      }
-      if (cleanAgentKey && rec.agent && rec.agent.trim().toLowerCase() === cleanAgentKey) {
-        matchedByScope.push(rec);
-        continue;
-      }
-      if (cleanText) {
-        if (lowerText.includes(rec.incidentKey.toLowerCase()) || lowerText.includes(rec.dedupKey.toLowerCase())) {
-          matchedByScope.push(rec);
-          continue;
-        }
-        const keywordHit =
-          (rec.keywords ?? []).some((kw) => kw.length >= 2 && lowerText.includes(kw.toLowerCase())) ||
-          (Boolean(rec.sender) && rec.sender!.length >= 2 && lowerText.includes(rec.sender!.toLowerCase())) ||
-          (Boolean(rec.agent) && lowerText.includes(rec.agent!.toLowerCase()));
-        if (keywordHit) {
-          matchedByScope.push(rec);
-          continue;
-        }
-      }
-    }
-
-    if (matchedByScope.length > 0) {
-      for (const rec of matchedByScope) {
-        this.acknowledge(rec.incidentKey, { channel: meta.channel, actor: meta.actor });
-        acked.push(rec.incidentKey);
-      }
-      return acked;
-    }
-
-    // Only if the owner sent explicit acknowledgment phrasing (e.g. "知道了" / "收到我来处理")
-    // without naming a specific incident, acknowledge strictly the single unambiguous open incident
-    // on that channel (never mass-clearing multiple unrelated P0s).
-    if (hasAckIntent) {
-      const channelCandidates = openIncidents.filter(
-        (rec) =>
-          openIncidents.length === 1 || meta.channel === "app" ||
-          rec.sourceChannel === meta.channel ||
-          rec.deliveredChannels.has(meta.channel as AssistantReachoutChannel),
-      );
-      if (channelCandidates.length === 1) {
-        const only = channelCandidates[0]!;
-        this.acknowledge(only.incidentKey, { channel: meta.channel, actor: meta.actor });
-        acked.push(only.incidentKey);
-      }
+    const { matched, hasAckIntent } = selectScopedAckIncidents(openIncidents, meta);
+    if (!(meta.text ?? "").trim() || hasAckIntent) this.replies.stop();
+    for (const rec of matched) {
+      this.acknowledge(rec.incidentKey, { channel: meta.channel, actor: meta.actor });
+      acked.push(rec.incidentKey);
     }
     return acked;
   }
@@ -774,6 +625,7 @@ export class SingleOutboundGateway {
     const sourceChannel = req.sourceChannel ? normalizeOriginChannel(req.sourceChannel) : undefined;
     const cleanTitle = sanitizeOutboundProse(req.title).slice(0, 80) || (urgency === "urgent" ? "紧急事项需确认" : "进展同步");
     const cleanSummary = sanitizeOutboundProse(req.summary);
+    const cleanExternalImText = req.externalImText ? sanitizeOutboundProse(req.externalImText) : undefined;
     const cleanActionHint = req.actionHint ? sanitizeOutboundProse(req.actionHint) : undefined;
 
     const stateFingerprint =
@@ -793,6 +645,125 @@ export class SingleOutboundGateway {
       escalateBackup: !custom.length && req.escalateBackup !== false });
     const targetChannels = plan.wave1Channels;
     const waves = custom.length ? custom : plan.followupWaves;
+
+    // 0a. Read-Before-Notify sealed evidence gate (hard fail-closed when enforced or receipt provided).
+    const checkEvidence = Boolean(
+      req.requireEvidenceReceipt || this.deps.enforceEvidenceGate || req.evidenceReceipt !== undefined,
+    );
+    if (checkEvidence) {
+      const rcpt = req.evidenceReceipt;
+      if (!verifyEvidenceReceipt(rcpt) || !rcpt!.hasSubstantiveSourceRead || !rcpt!.hasDispositionCheck) {
+        return this.recordSuppressed({
+          kind: "notify_owner",
+          status: "suppressed_missing_evidence",
+          urgency,
+          tier,
+          dedupKey,
+          incidentKey: explicitIncidentKey ?? dedupKey,
+          sourceChannel,
+          requestedChannels: targetChannels,
+          startedAt,
+          reason: "未通过工具读取源上下文与已处置证据，拒绝外发提醒",
+        });
+      }
+      if (rcpt!.ownerAlreadyHandled) {
+        return this.recordSuppressed({
+          kind: "notify_owner",
+          status: "suppressed_acked",
+          urgency,
+          tier,
+          dedupKey,
+          incidentKey: explicitIncidentKey ?? dedupKey,
+          sourceChannel,
+          requestedChannels: targetChannels,
+          startedAt,
+          reason: "核验回执显示主人已处理或已回复，静默停止外发",
+        });
+      }
+    }
+
+    // 0b. Origin-First resolution gate: non-urgent origin-resolvable items stay in origin.
+    if (req.originResolvable && urgency !== "urgent") {
+      return this.recordSuppressed({
+        kind: "notify_owner",
+        status: "suppressed_origin_first",
+        urgency,
+        tier,
+        dedupKey,
+        incidentKey: explicitIncidentKey ?? dedupKey,
+        sourceChannel,
+        requestedChannels: targetChannels,
+        startedAt,
+        reason: "事项可在原来源渠道闭环答复，禁止跨渠道打扰主人",
+      });
+    }
+
+    // 0a-ack. Early Ack-Stop check so already-acknowledged incidents always record `suppressed_acked`
+    // before secondary inbound/copy hygiene gates can shadow the suppression reason.
+    const preExplicitRec = explicitIncidentKey ? this.incidents.get(explicitIncidentKey) : undefined;
+    if (preExplicitRec?.acknowledged) {
+      return this.recordSuppressed({
+        kind: "notify_owner", status: "suppressed_acked", urgency, tier, dedupKey,
+        incidentKey: preExplicitRec.incidentKey, sourceChannel, requestedChannels: targetChannels, startedAt,
+        reason: `incident ${preExplicitRec.incidentKey} already acknowledged by ${preExplicitRec.acknowledgedBy ?? "owner"} (Ack-Stop active)`,
+      });
+    }
+    const preLatestRec = this.latestIncidentForDedupKey(dedupKey);
+    if (preLatestRec?.acknowledged && (preLatestRec.stateFingerprint === stateFingerprint || (preLatestRec.stateFingerprint === "acked" && !req.stateFingerprint))) {
+      return this.recordSuppressed({
+        kind: "notify_owner", status: "suppressed_acked", urgency, tier, dedupKey,
+        incidentKey: preLatestRec.incidentKey, sourceChannel, requestedChannels: targetChannels, startedAt,
+        reason: `dedupKey ${dedupKey} unchanged state already acknowledged by ${preLatestRec.acknowledgedBy ?? "owner"} (Ack-Stop active)`,
+      });
+    }
+
+    // 0b-inbound. Interactive inbound-turn outreach hard gate (blocks misjudged notify_owner on non-woken turns).
+    if (req.inboundTurn) {
+      const inboundGuard = evaluateInboundTurnOutreachGuard({
+        inboundTurn: req.inboundTurn, requestedUrgency: urgency, requestedChannels: explicitChannels,
+        title: cleanTitle, summary: cleanExternalImText ?? cleanSummary, actionHint: cleanActionHint,
+        systemVerifiedEmergency: req.systemVerifiedEmergency,
+      });
+      if (!inboundGuard.allowed) {
+        return this.recordSuppressed({
+          kind: "notify_owner", status: mapInboundGuardBlockStatus(inboundGuard.reason),
+          urgency, tier, dedupKey, incidentKey: explicitIncidentKey ?? dedupKey, sourceChannel,
+          requestedChannels: targetChannels, startedAt,
+          reason: inboundGuard.detail || `入站回合外发门控拦截（${inboundGuard.reason ?? "blocked"}）`,
+        });
+      }
+    }
+
+    // 0c. External IM Decision & Copy Hygiene Gate: block contradictory settled decisions,
+    // routine task timeouts/raw technical errors, raw English handle stubs, and truncated half-sentences.
+    const targetsExternalIm =
+      targetChannels.some((ch) => !LOCAL_NOTIFY_CHANNEL_SET.has(ch)) ||
+      waves.some((w) => w.channels.some((ch) => !LOCAL_NOTIFY_CHANNEL_SET.has(ch)));
+    if (targetsExternalIm) {
+      const copyGate = evaluateOutboundDecisionAndCopyGate({
+        title: cleanTitle,
+        body: cleanExternalImText ?? cleanSummary,
+        actionHint: cleanActionHint,
+        urgency,
+        anchors: req.anchors,
+        origin: sourceChannel ? { channel: sourceChannel, chatType: "dm", sender: req.sender, threadId: req.threadId } : undefined,
+        systemVerifiedEmergency: req.systemVerifiedEmergency,
+      });
+      if (!copyGate.allowed) {
+        return this.recordSuppressed({
+          kind: "notify_owner",
+          status: "suppressed_copy_gate",
+          urgency,
+          tier,
+          dedupKey,
+          incidentKey: explicitIncidentKey ?? dedupKey,
+          sourceChannel,
+          requestedChannels: targetChannels,
+          startedAt,
+          reason: copyGate.detail || `外发决策与文案卫生闸拦截（${copyGate.reason ?? "invalid_copy"}）`,
+        });
+      }
+    }
 
     // 1. Ack-Stop gate (separated from dedupKey recurrence):
     // - If caller explicitly references an already-acked incidentKey -> always suppress.
@@ -893,11 +864,11 @@ export class SingleOutboundGateway {
     }
 
     // 4. Construct natural inline-prose Notice + clickable anchors + human-only lightweight actions.
-    const anchors = this.buildReachoutAnchors(req, sourceChannel, urgency);
+    const anchors = buildReachoutAnchors(req, sourceChannel, urgency);
     const collapsibleDetails = (req.collapsibleDetails ?? []).slice(0, INLINE_PROSE_DETAIL_MAX_ITEMS);
     const actions: AssistantInlineAction[] = req.actions
       ? [...req.actions]
-      : this.buildReachoutActions(req, incidentKey, urgency);
+      : buildReachoutActions(incidentKey, urgency);
 
     const proseBody = cleanActionHint && !cleanSummary.includes(cleanActionHint)
       ? `${cleanSummary} ${cleanActionHint}`
@@ -936,7 +907,10 @@ export class SingleOutboundGateway {
       deliveredChannels: [],
     };
 
-    const plainText = this.formatReachoutExternalText(baseNotice, cleanActionHint);
+    const plainText = this.formatReachoutExternalText(
+      cleanExternalImText ? { ...baseNotice, body: cleanExternalImText } : baseNotice,
+      cleanActionHint,
+    );
 
     // 5. Two-phase fan-out: dispatch external social channels first so `phone_push` and `desktop_notify`
     // receive the real populated `deliveredChannels` (never empty `[]`).
@@ -965,8 +939,22 @@ export class SingleOutboundGateway {
     for (const channel of delivered) incidentRec.deliveredChannels.add(channel);
     this.persistLedger();
     this.deps.onEmitTimelineNotice?.(finalNotice);
-    incidentRec.pendingWaves = waves;
-    this.scheduleNextEscalationWave(incidentRec, finalNotice, plainText, cleanActionHint);
+    const externalDeliveredCount = delivered.filter((ch) => !LOCAL_NOTIFY_CHANNEL_SET.has(ch)).length;
+    const isSingleTargetInteractiveTurn = Boolean(
+      req.inboundTurn && req.inboundTurn.origin?.channel !== "system" && explicitChannels.length === 1,
+    );
+    const allowMultiChase =
+      req.allowEmergencyMultiChannelChase === false || isSingleTargetInteractiveTurn
+        ? false
+        : Boolean(req.allowEmergencyMultiChannelChase && req.systemVerifiedEmergency) ||
+          custom.length > 0 ||
+          (req.escalateBackup !== false && !req.requireEvidenceReceipt);
+    incidentRec.allowEmergencyMultiChannelChase = allowMultiChase;
+    // Stop on first successful external delivery unless caller opted into staggered multi-wave urgent escalation.
+    incidentRec.pendingWaves = externalDeliveredCount === 0 || allowMultiChase ? waves : [];
+    if (incidentRec.pendingWaves.length > 0) {
+      this.scheduleNextEscalationWave(incidentRec, finalNotice, plainText, cleanActionHint);
+    }
 
     const status: OutboundDispatchStatus = delivered.length > 0 || this.deps.onEmitTimelineNotice ? "sent" : "failed";
     const audit = this.recordAudit({
@@ -1005,6 +993,10 @@ export class SingleOutboundGateway {
       escalateBackup?: boolean;
       bypassAckGate?: boolean;
       explicitIncidentKey?: boolean;
+      /** Optional external-IM-specific prose separated from short TTS `notice.body` and private `notice.details`. */
+      externalImText?: string;
+      /** Opt-in ONLY for system-verified true P0 emergency chasing across backup IMs after Wave 1 succeeds. */
+      allowEmergencyMultiChannelChase?: boolean;
     },
   ):
     | { suppressed: true; result: OutboundDispatchResult; sanitizedNotice: Notice }
@@ -1021,6 +1013,7 @@ export class SingleOutboundGateway {
         targetChannels: AssistantReachoutChannel[];
         externalTargets: AssistantReachoutChannel[];
         waves: EscalationWave[];
+        allowEmergencyMultiChannelChase?: boolean;
         reservation?: ActiveIncidentRecord;
         duplicate?: boolean;
         committed?: boolean;
@@ -1132,23 +1125,55 @@ export class SingleOutboundGateway {
         sourceChannel, requestedChannels: targetChannels, startedAt, reason: "identical proactive state already reserved",
       }) };
     }
-    const plainText = this.formatReachoutExternalText(sanitizedNotice);
-    const externalTargets = targetChannels.filter((ch) => !LOCAL_NOTIFY_CHANNEL_SET.has(ch));
-    const localTargets = targetChannels.filter((ch) => LOCAL_NOTIFY_CHANNEL_SET.has(ch));
+    const externalBody = opts?.externalImText ? sanitizeOutboundProse(opts.externalImText) : sanitizedNotice.body;
+    const copyGate = evaluateOutboundDecisionAndCopyGate({
+      title: sanitizedNotice.title,
+      body: externalBody,
+      urgency,
+      anchors: sanitizedNotice.anchors,
+      origin: sanitizedNotice.origin,
+    });
+    const plainText = copyGate.allowed
+      ? copyGate.formattedText
+      : this.formatReachoutExternalText({ ...sanitizedNotice, body: externalBody });
+    const localGate = copyGate.allowed ? null : sanitizeLocalNoticeForCopyGate(sanitizedNotice, copyGate);
+    if (localGate?.suppressLocal) {
+      return {
+        suppressed: true,
+        sanitizedNotice: localGate.notice,
+        result: this.recordSuppressed({
+          kind: "proactive_notice", status: "suppressed_copy_gate", urgency: "normal", tier: 1,
+          dedupKey, incidentKey, sourceChannel, requestedChannels: targetChannels, startedAt,
+          reason: copyGate.detail || `文案卫生闸拦截（${copyGate.reason ?? "invalid_copy"}）`,
+        }),
+      };
+    }
+    const effectiveUrgency: "normal" | "urgent" = copyGate.allowed ? urgency : "normal";
+    const effectiveTier: AssistantTriageTier = copyGate.allowed ? tier : (localGate!.notice.triageTier ?? 1);
+    const finalSanitizedNotice: Notice = copyGate.allowed ? sanitizedNotice : localGate!.notice;
+    const externalTargets = copyGate.allowed ? targetChannels.filter((ch) => !LOCAL_NOTIFY_CHANNEL_SET.has(ch)) : [];
+    const safeWaves = copyGate.allowed ? waves : [];
+    const rawLocalTargets = targetChannels.filter((ch) => LOCAL_NOTIFY_CHANNEL_SET.has(ch));
+    const localTargets = copyGate.allowed
+      ? rawLocalTargets
+      : rawLocalTargets.includes("desktop_notify")
+        ? (["desktop_notify"] as AssistantReachoutChannel[])
+        : rawLocalTargets.slice(0, 1);
     return {
       suppressed: false,
       startedAt,
       nowMs,
-      urgency,
-      tier,
+      urgency: effectiveUrgency,
+      tier: effectiveTier,
       dedupKey,
       incidentKey,
       stateFingerprint,
       sourceChannel,
-      targetChannels,
-      externalTargets, waves,
+      targetChannels: copyGate.allowed ? targetChannels : localTargets,
+      externalTargets, waves: safeWaves,
+      allowEmergencyMultiChannelChase: opts?.allowEmergencyMultiChannelChase !== false,
       localTargets,
-      sanitizedNotice,
+      sanitizedNotice: finalSanitizedNotice,
       plainText,
       latestRec,
     };
@@ -1231,8 +1256,13 @@ export class SingleOutboundGateway {
     const rec = prepared.reservation ?? this.reserve(finalNotice, prepared.stateFingerprint, prepared.urgency, prepared.latestRec);
     for (const ch of delivered) rec.deliveredChannels.add(ch);
     this.persistLedger();
-    rec.pendingWaves = prepared.waves;
-    this.scheduleNextEscalationWave(rec, finalNotice, prepared.plainText);
+    const allowMultiChase = Boolean(prepared.allowEmergencyMultiChannelChase);
+    rec.allowEmergencyMultiChannelChase = allowMultiChase;
+    // Delivery-stops-escalation: once ONE external IM delivered, do NOT schedule timed chasing to other IMs.
+    rec.pendingWaves = externalDelivered.length === 0 || allowMultiChase ? prepared.waves : [];
+    if (rec.pendingWaves.length > 0) {
+      this.scheduleNextEscalationWave(rec, finalNotice, prepared.plainText);
+    }
 
     opts?.onBeforeLocalDeliver?.(finalNotice);
 
@@ -1293,6 +1323,7 @@ export class SingleOutboundGateway {
       stateFingerprint?: string;
       escalateBackup?: boolean;
       bypassAckGate?: boolean;
+      allowEmergencyMultiChannelChase?: boolean;
       onBeforeLocalDeliver?: (finalNotice: Notice) => void;
     },
   ): Promise<OutboundDispatchResult> {
@@ -1421,7 +1452,22 @@ export class SingleOutboundGateway {
     const dedupKey =
       req.dedupKey?.trim() ||
       `reply:${req.targetChannel}:${req.threadId ?? "dm"}:${computeStateHash(`${normalizeFingerprintInput(effectiveText)}\0${mediaFingerprint}`)}`;
-    const incidentKey = dedupKey;
+    const incidentKey = req.incidentKey?.trim() || dedupKey;
+
+    if (req.incidentKey?.trim() && this.isAcknowledged(req.incidentKey.trim())) {
+      return this.recordSuppressed({
+        kind: "channel_reply",
+        status: "suppressed_acked",
+        urgency: "normal",
+        tier: 1,
+        dedupKey,
+        incidentKey,
+        sourceChannel: req.originChannel,
+        requestedChannels: [req.targetChannel],
+        startedAt,
+        reason: `关联事件 ${incidentKey} 已在任一端确认/处置，跨渠道回复已全局停追`,
+      });
+    }
 
     // Defense-in-depth: structural group thread IDs can NEVER be downgraded to "dm" by caller parameters.
     const effectiveChatType: "dm" | "group" =
@@ -1586,21 +1632,34 @@ export class SingleOutboundGateway {
     notice: Notice,
     plainText: string,
     actionHint?: string,
+    opts?: { skipPersist?: boolean },
   ): void {
     if (this.stopped(rec)) {
+      rec.armedWave = undefined;
       rec.pendingWaves = [];
+      rec.pendingDeliveryPayload = undefined;
       return;
     }
     const nextWave = rec.pendingWaves?.shift();
-    if (!nextWave) return;
-    const waveChannels = nextWave.channels.filter((ch) => !rec.deliveredChannels.has(ch));
-    if (waveChannels.length === 0) {
-      this.scheduleNextEscalationWave(rec, notice, plainText, actionHint);
+    if (!nextWave) {
+      rec.armedWave = undefined;
+      rec.pendingDeliveryPayload = undefined;
+      if (!opts?.skipPersist) this.persistLedger();
       return;
     }
+    const waveChannels = nextWave.channels.filter((ch) => !rec.deliveredChannels.has(ch));
+    if (waveChannels.length === 0) {
+      this.scheduleNextEscalationWave(rec, notice, plainText, actionHint, opts);
+      return;
+    }
+    const effectiveDelayMs =
+      nextWave.dueAt !== undefined ? Math.max(1, Math.round(nextWave.dueAt - this.now())) : nextWave.delayMs;
+    rec.armedWave = { delayMs: effectiveDelayMs, channels: [...waveChannels], dueAt: this.now() + effectiveDelayMs };
+    rec.pendingDeliveryPayload = { notice, plainText, ...(actionHint ? { actionHint } : {}) };
+    if (!opts?.skipPersist) this.persistLedger();
     rec.escalationTimer = setTimeout(() => {
       void this.runFollowupEscalationWave(rec, waveChannels, notice, plainText, actionHint);
-    }, nextWave.delayMs);
+    }, effectiveDelayMs);
     rec.escalationTimer.unref?.();
   }
 
@@ -1612,8 +1671,10 @@ export class SingleOutboundGateway {
     actionHint?: string,
   ): Promise<void> {
     rec.escalationTimer = undefined;
+    rec.armedWave = undefined;
     if (this.closed || rec.superseded || this.incidents.get(rec.incidentKey) !== rec) {
       rec.pendingWaves = [];
+      rec.pendingDeliveryPayload = undefined;
       return;
     }
     const startedAt = this.now();
@@ -1704,93 +1765,28 @@ export class SingleOutboundGateway {
     ) {
       if (!delivered.length && !this.stopped(rec)) {
         await this.runFollowupEscalationWave(rec, rec.pendingWaves.shift()!.channels, notice, plainText, actionHint);
-      } else this.scheduleNextEscalationWave(rec, notice, plainText, actionHint);
+      } else if (rec.allowEmergencyMultiChannelChase) {
+        this.scheduleNextEscalationWave(rec, notice, plainText, actionHint);
+      } else {
+        rec.pendingWaves = [];
+        rec.pendingDeliveryPayload = undefined;
+        this.persistLedger();
+      }
     } else {
       rec.pendingWaves = [];
+      rec.pendingDeliveryPayload = undefined;
+      if (!this.closed && this.incidents.get(rec.incidentKey) === rec) this.persistLedger();
     }
-  }
-
-  private buildReachoutAnchors(
-    req: NotifyOwnerRequest,
-    sourceChannel: AssistantOriginChannel | undefined,
-    urgency: "normal" | "urgent",
-  ): AssistantInlineAnchor[] {
-    if (req.anchors?.length) return [...req.anchors];
-    const anchors: AssistantInlineAnchor[] = [];
-    const status = urgency === "urgent" ? "urgent" : "done";
-    if (sourceChannel && sourceChannel !== "system" && sourceChannel !== "app") {
-      anchors.push({
-        id: "src",
-        channel: sourceChannel,
-        label: formatInlineAnchorLabel(
-          req.sender ? `${channelDisplayLabel(sourceChannel)} · ${req.sender}` : channelDisplayLabel(sourceChannel),
-          sourceChannel,
-          req.threadId ? "channel_thread" : "none",
-        ),
-        status,
-        targetKind: req.threadId ? "channel_thread" : "none",
-        ...(req.threadId ? { targetId: req.threadId } : {}),
-        detail: `来源渠道：${channelDisplayLabel(sourceChannel)}${req.sender ? `（${req.sender}）` : ""}`,
-      });
-    }
-    if (req.agent) {
-      const rawAgentLabel = req.agent.includes(":") ? req.agent.split(":").pop() || req.agent : req.agent;
-      anchors.push({
-        id: "agent",
-        channel: "terminal",
-        label: formatInlineAnchorLabel(rawAgentLabel, "terminal", "agent"),
-        status,
-        targetKind: "agent",
-        targetId: req.agent,
-        detail: "点击直达对应 Agent 会话",
-      });
-    } else if (req.taskId) {
-      anchors.push({
-        id: "task",
-        label: formatInlineAnchorLabel(req.title, undefined, "task"),
-        status,
-        targetKind: "task",
-        targetId: req.taskId,
-        detail: "点击查看关联任务",
-      });
-    }
-    return anchors;
-  }
-
-  private buildReachoutActions(
-    _req: NotifyOwnerRequest,
-    incidentKey: string,
-    urgency: "normal" | "urgent",
-  ): AssistantInlineAction[] {
-    // Natural assistant prose: never auto-attach redundant open_agent ("直达会话") / open_task ("查看任务")
-    // or normal-tier action button rows. Only Tier 2 urgent reachouts with follow-up escalation attach a
-    // single quiet, non-primary Ack-Stop link ("不再提醒") rendered inline in the timestamp footer.
-    if (urgency !== "urgent") return [];
-    return [
-      {
-        id: `ack:${incidentKey}`,
-        label: "不再提醒",
-        kind: "ack",
-        targetId: incidentKey,
-      },
-    ];
   }
 
   private formatReachoutExternalText(notice: Notice, actionHint?: string): string {
-    const srcLabel = notice.origin?.channel ? channelDisplayLabel(notice.origin.channel) : "";
-    const senderPart = notice.origin?.sender ? ` · ${notice.origin.sender}` : "";
-    const head = notice.urgent
-      ? `[紧急] ${srcLabel ? `来源：${srcLabel}${senderPart} | ` : ""}${notice.title}`
-      : notice.title;
-    const body = formatExternalImSummary(notice.body, notice.anchors);
-    const lines = [head, body];
-    if (actionHint && !body.includes(actionHint)) {
-      lines.push(`需你处理：${actionHint}`);
-    }
-    if (notice.urgent) {
-      lines.push("在任意端回复或确认后，后续提醒会自动停止。");
-    }
-    return lines.join("\n");
+    return formatCleanExternalOutreachText({
+      title: notice.title,
+      body: notice.body,
+      actionHint,
+      anchors: notice.anchors,
+      origin: notice.origin,
+    });
   }
 
   private consumeRateSlot(urgency: "normal" | "urgent", nowMs: number): boolean {

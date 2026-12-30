@@ -25,18 +25,29 @@ export interface PartnerInbox {
 
 export function threadAccount(thread: AssistantPhoneThread, accounts: readonly AssistantPhoneAccount[]) {
   const matches = accounts.filter(a => a.assistantId === thread.assistantId && a.channel === thread.channel);
-  // An opaque account id need not equal the binding. Never guess between two accounts.
-  if (thread.bindingId) {
-    const exact = matches.filter(a => a.bindingId === thread.bindingId);
-    if (exact.length) return exact.length === 1 ? exact[0] : undefined;
-    const legacy = matches.filter(a => !a.bindingId && (a.id === thread.bindingId || a.connectorId === thread.bindingId));
-    if (legacy.length) return legacy.length === 1 ? legacy[0] : undefined;
+  const binding = thread.bindingId?.trim();
+  const connector = thread.connectorId?.trim();
+  if (!binding && !connector) return matches.length === 1 ? matches[0] : undefined;
+  const same = connector ? matches.filter(a => (a.connectorId ?? a.id) === connector) : [];
+
+  // A distinct binding is authoritative. A legacy mirror has only one identifier,
+  // carried in both fields; it can still address a bound account by that binding.
+  if (binding) {
+    const exact = matches.filter(a => a.bindingId === binding);
+    if (exact.length) {
+      if (exact.length !== 1) return;
+      const account = exact[0]!;
+      if (!connector || account.connectorId === connector) return account;
+      if (same.length) return same.includes(account) ? account : undefined;
+      return connector === binding || !account.connectorId ? account : undefined;
+    }
   }
-  if (thread.connectorId) {
-    const same = matches.filter(a => (!thread.bindingId || !a.bindingId) && a.connectorId === thread.connectorId);
-    return same.length === 1 ? same[0] : undefined;
-  }
-  return !thread.bindingId && matches.length === 1 ? matches[0] : undefined;
+  // Never fall through a revoked binding to another bound account on the same connector.
+  const legacy = binding ? matches.filter(a => !a.bindingId && (a.id === binding || a.connectorId === binding)) : [];
+  if (!connector) return legacy.length === 1 ? legacy[0] : undefined;
+  if (same.length !== 1 || (binding && same[0]!.bindingId)) return;
+  if (legacy.length && (legacy.length !== 1 || legacy[0] !== same[0])) return;
+  return same[0];
 }
 
 export function mergePhoneInbox(

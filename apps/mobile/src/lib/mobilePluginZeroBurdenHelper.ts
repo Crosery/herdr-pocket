@@ -1,11 +1,43 @@
 /**
  * Pure zero-burden plugin helpers for Mobile (Android & iOS) Plugin Center & Settings.
- * Resolves default assistant-model reuse, honest verification tiers (separating static,
- * local-ready, and live-verified states), optional enhancement separation (never auto-enabling
- * paid dependencies), optional engineering field folding, clean test/model-fetch payloads,
- * primary-model refresh signatures, and hard-block repair CTAs.
+ * Delegates model-inheritance & 5-state readiness strictly to the shared protocol SSOT
+ * (`resolvePluginReadinessModel`) so Mobile never fabricates model reuse when unconfigured,
+ * invalidates stale verification on edits via `PluginProbeEpochFence`, and keeps optional
+ * enhancements cleanly separated from hard blockers.
  */
 import type { AssistantPluginConfigView, AssistantPluginHealth } from "@herdr-pocket/protocol";
+import {
+  PluginConfigOperationFence,
+  PluginProbeEpochFence,
+  computePluginConfigFingerprint,
+  detectCompatibleAssistantModel,
+  isPluginEngineeringField,
+  resolvePluginReadinessModel,
+  type AssistantModelContextLike,
+  type CompatibleAssistantModelMatch,
+  type PluginModelReadinessState,
+  type PluginProbeTicket,
+  type PluginReadinessModelSnapshot,
+  type PluginReadinessVisualTone,
+  type PluginSaveOutcome,
+  type PluginSaveTicket,
+} from "./mobilePluginReadinessModel.ts";
+
+export {
+  PluginConfigOperationFence,
+  PluginProbeEpochFence,
+  computePluginConfigFingerprint,
+  detectCompatibleAssistantModel,
+  resolvePluginReadinessModel,
+  type AssistantModelContextLike,
+  type CompatibleAssistantModelMatch,
+  type PluginModelReadinessState,
+  type PluginProbeTicket,
+  type PluginReadinessModelSnapshot,
+  type PluginReadinessVisualTone,
+  type PluginSaveOutcome,
+  type PluginSaveTicket,
+};
 
 export type MobilePluginRepairAction =
   | "configure_plugin"
@@ -60,6 +92,8 @@ export interface MobilePluginAutoReuseStateInput {
   hasApiKey?: boolean;
   baseUrl?: string | null;
   apiKeyEnv?: string | null;
+  dirtySinceVerification?: boolean;
+  assistantContext?: AssistantModelContextLike | null;
 }
 
 export interface MobilePluginAutoReuseResolution {
@@ -70,6 +104,12 @@ export interface MobilePluginAutoReuseResolution {
   expanded: boolean;
   effectiveProviderLabel: string | null;
   verificationLevel?: MobilePluginVerificationLevel;
+  readinessState: PluginModelReadinessState | null;
+  readinessLabel: string;
+  nextStep: string;
+  readinessTone: PluginReadinessVisualTone;
+  missingFieldLabels: string[];
+  compatibleAssistantModel: CompatibleAssistantModelMatch | null;
 }
 
 export interface MobilePluginRepairActionCta {
@@ -95,7 +135,7 @@ export interface MobilePluginOptionalEnhancementCallout {
   fromLegacyRepairAction: boolean;
 }
 
-export const MOBILE_PLUGIN_AUTO_REUSE_BADGE_BASE = "已自动复用小羊模型 · 开箱即用";
+export const MOBILE_PLUGIN_AUTO_REUSE_BADGE_BASE = "已复用主模型 · 待测试";
 export const MOBILE_PLUGIN_AUTO_REUSE_UNVERIFIED_LABEL = "已自动复用小羊模型 · 待联网测试";
 export const MOBILE_PLUGIN_VERIFIED_LIVE_LABEL = "已联网验证";
 export const MOBILE_PLUGIN_LOCAL_READY_LABEL = "本地可用";
@@ -103,92 +143,63 @@ export const MOBILE_PLUGIN_STATIC_UNVERIFIED_LABEL = "参数已填 · 未联网�
 export const MOBILE_PLUGIN_CUSTOM_SECTION_TITLE = "自定义模型与密钥（可选）";
 export const MOBILE_PLUGIN_DEFAULT_MODEL_HINT = "默认复用小羊当前模型";
 
-const ENGINEERING_FIELD_KEY_RE =
-  /^(?:provider|base_?url|api_?base|endpoint|api_?key(?:_?env)?|auth_?(?:token|header|key)|secret(?:_?key)?|model(?:_?id)?)$/i;
-const ENGINEERING_URL_KEY_RE = /^(?:base_?url|api_?base|endpoint)$/i;
-const ENGINEERING_AUTH_KEY_RE = /(?:api_?key|secret|auth_?token|auth_?header)/i;
-
 const trimmedString = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 
 export function isMobileAdvancedEngineeringField(field: MobilePluginAutoReuseFieldLike): boolean {
-  return field.type === "secret" || Boolean(field.dynamicModels) || ENGINEERING_FIELD_KEY_RE.test(field.key) || ENGINEERING_AUTH_KEY_RE.test(field.key);
+  return isPluginEngineeringField(field);
 }
 
-export function formatPluginAutoReuseBadge(effectiveProviderLabel?: string | null): string {
+export function formatPluginAutoReuseBadge(
+  effectiveProviderLabel?: string | null,
+  verificationLevel?: MobilePluginVerificationLevel,
+): string {
   const provider = trimmedString(effectiveProviderLabel);
-  return provider ? `已自动复用小羊模型（${provider}）· 开箱即用` : MOBILE_PLUGIN_AUTO_REUSE_BADGE_BASE;
-}
-
-function hasAnySecretSet(
-  secrets?: Record<string, { set?: boolean; hint?: string | null } | string | undefined | null>,
-  draftSecrets?: Record<string, string | undefined | null>,
-): boolean {
-  for (const raw of Object.values(secrets ?? {})) {
-    if ((typeof raw === "string" && raw.trim().length > 0) || (raw && typeof raw === "object" && raw.set === true)) return true;
+  if (verificationLevel === "live_verified") {
+    return provider ? `已复用（${provider}）· 已验证` : "已复用主模型 · 已验证";
   }
-  for (const raw of Object.values(draftSecrets ?? {})) {
-    if (typeof raw === "string" && raw.trim().length > 0) return true;
-  }
-  return false;
-}
-
-function hasCustomUrlOrAuthValue(
-  values?: Record<string, string | number | boolean | undefined | null>,
-  draftValues?: Record<string, string | number | boolean | undefined | null>,
-  advancedKeys?: ReadonlySet<string>,
-): boolean {
-  for (const map of [values, draftValues]) {
-    if (!map) continue;
-    for (const [k, raw] of Object.entries(map)) {
-      if (ENGINEERING_URL_KEY_RE.test(k) || ENGINEERING_AUTH_KEY_RE.test(k) || (advancedKeys?.has(k) && /url|endpoint|key|token|secret/i.test(k))) {
-        if (trimmedString(raw).length > 0) return true;
-      }
-    }
-  }
-  return false;
+  return provider ? `已复用（${provider}）· 待测试` : MOBILE_PLUGIN_AUTO_REUSE_BADGE_BASE;
 }
 
 export function resolvePluginAutoReuseState(
   pluginState?: (MobilePluginAutoReuseStateInput & Partial<Omit<MobilePluginConfigWithReuse, "health">>) | null,
   settingsFields?: readonly MobilePluginAutoReuseFieldLike[],
 ): MobilePluginAutoReuseResolution {
-  const advancedFieldKeys = (settingsFields ?? []).filter(isMobileAdvancedEngineeringField).map((f) => f.key);
-  const advancedSet = new Set(advancedFieldKeys);
-  const inheritedFlag = Boolean(pluginState?.inheritedFromAssistant || pluginState?.health?.inheritedFromAssistant);
-  const effectiveProviderLabel = trimmedString(pluginState?.effectiveProviderLabel) || trimmedString(pluginState?.health?.effectiveProviderLabel) || null;
-  const verificationLevel = pluginState?.health?.verificationLevel;
-  const hasCustomOverride =
-    pluginState?.hasApiKey === true ||
-    trimmedString(pluginState?.baseUrl).length > 0 ||
-    trimmedString(pluginState?.apiKeyEnv).length > 0 ||
-    hasAnySecretSet(pluginState?.secrets, pluginState?.draftSecrets) ||
-    hasCustomUrlOrAuthValue(pluginState?.values, pluginState?.draftValues, advancedSet);
-  const supportsModelReuse = inheritedFlag || advancedFieldKeys.length > 0;
-  const autoReusing = supportsModelReuse && !hasCustomOverride;
-  const badgeLabel = autoReusing ? formatPluginAutoReuseBadge(effectiveProviderLabel) : "";
-  const expanded = hasCustomOverride || (!autoReusing && advancedFieldKeys.length > 0);
+  const model = resolvePluginReadinessModel(pluginState, settingsFields);
+  const autoReusing = model.isInheriting;
+  const badgeLabel =
+    model.isInheriting || model.state === "inheritable"
+      ? model.label
+      : "";
   return {
     autoReusing,
     badgeLabel,
-    hasCustomOverride,
-    advancedFieldKeys,
-    expanded,
-    effectiveProviderLabel,
-    ...(verificationLevel ? { verificationLevel } : {}),
+    hasCustomOverride: model.hasCustomOverride,
+    advancedFieldKeys: model.advancedFieldKeys,
+    expanded: model.shouldExpandCustom,
+    effectiveProviderLabel: model.effectiveProviderLabel,
+    ...(model.verificationLevel ? { verificationLevel: model.verificationLevel } : {}),
+    readinessState: model.state,
+    readinessLabel: model.label,
+    nextStep: model.nextStep,
+    readinessTone: model.tone,
+    missingFieldLabels: model.missingFieldLabels,
+    compatibleAssistantModel: model.compatibleAssistantModel,
   };
 }
 
 /**
  * Resolves the honest verification label from server health evidence + local state.
- * Never claims live network verification unless `verificationLevel === "live_verified"`.
+ * Never claims live network verification unless `verificationLevel === "live_verified"`
+ * and never claims assistant inheritance when no real inheritance is active.
  */
 export function resolvePluginVerificationStatus(input: {
   health?: Partial<MobilePluginHealthWithReuse> | null;
   inheritedFromAssistant?: boolean;
   autoReusing?: boolean;
   hasExplicitConfig?: boolean;
+  dirtySinceVerification?: boolean;
 }): MobilePluginVerificationStatus | null {
-  const level = input.health?.verificationLevel;
+  const level = input.dirtySinceVerification ? "unverified" : input.health?.verificationLevel;
   const isHardError = input.health?.ok === false || input.health?.state === "error" || input.health?.state === "needs_config";
   if (level === "live_verified" && !isHardError) {
     return { level: "live_verified", label: MOBILE_PLUGIN_VERIFIED_LIVE_LABEL, tone: "mint", isLiveVerified: true };

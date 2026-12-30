@@ -1,7 +1,7 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { TextInput, Pressable, View } from "react-native";
 import { Text } from "react-native-paper";
-import { router } from "expo-router";
+import { mobileRouter as router } from "../lib/routerReadiness";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { peerLabel, resolvePeerAgent, type PeerAgentRef, type PeerRow } from "@herdr-pocket/protocol";
 import { useLive, showAppToast } from "../lib/store";

@@ -394,13 +394,14 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 8px 8px 8px 12px;
+  padding: 8px 10px 8px 13px;
   border-radius: var(--r-md);
+  border: 1px solid color-mix(in srgb, var(--surface) 14%, transparent);
   background: var(--ink);
   color: var(--surface);
-  box-shadow: var(--shadow);
+  box-shadow: var(--shadow-lg);
   font-size: calc(13px * var(--ts, 1));
-  font-weight: 700;
+  font-weight: 650;
 }
 
 .mm-notice > svg {
@@ -1507,6 +1508,7 @@
 .pv-rail-del.is-confirm {
   background: var(--blush-soft);
   color: var(--blush-text);
+  border: 1px solid color-mix(in srgb, var(--blush-text) 28%, transparent);
 }
 
 .pv-rail-empty {

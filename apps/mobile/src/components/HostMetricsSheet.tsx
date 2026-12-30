@@ -10,20 +10,25 @@ import {
   HostMetricsRequestFence,
   LEGACY_HOST_METRICS_NOTICE,
   clampPct,
-  computeMemoryUsagePct,
-  computeSwapUsagePct,
-  evaluateMetricSeverity,
   evaluatePctSeverity,
   evaluateTempSeverity,
   formatBytesPairCompact,
   formatUptimeCompact,
   isUnsupportedMetricsError,
   resolveActiveMetricsSheetHost,
+  sanitizeHostMetrics,
   severityLabel,
   shouldPollHostMetrics,
-  thermalStateLabel,
   type HostMetricSeverity,
 } from "../lib/hostMetricsFormat";
+import {
+  buildHostMetricsCachedNotice,
+  buildHostMetricsHeroViewModel,
+  buildHostMetricsNetworkTile,
+  buildHostMetricsUnavailableMessage,
+  formatHostMetricsSheetSub,
+} from "../lib/hostMetricsSheetModel";
+import { resolveMobileDeviceAvailability } from "../lib/mobileDeviceAvailability";
 import { call, getDirectTransportInfo } from "../lib/relay";
 import { friendlyError } from "../lib/session";
 import { useLive } from "../lib/store";
@@ -31,12 +36,6 @@ import { usePalette } from "../theme/theme";
 import { fonts, radius, space, type Palette } from "../theme/tokens";
 import { PocketButton, PocketSheet, PocketSpinner } from "./pocket";
 import { Card } from "./ui";
-
-const PLATFORM_LABEL: Record<string, string> = {
-  darwin: "macOS",
-  linux: "Linux",
-  win32: "Windows",
-};
 
 const unsupportedMetricsHosts = new Map<string, string>();
 
@@ -55,16 +54,10 @@ function severityColors(
   if (severity === "warn") {
     return { fg: p.warn, bg: p.warnContainer, bar: p.warn };
   }
+  if (severity === "unknown") {
+    return { fg: p.muted, bg: p.surface2, bar: p.faint };
+  }
   return { fg: p.ink, bg: p.surface2, bar: p.primary };
-}
-
-function formatClock(ts: number): string {
-  if (!Number.isFinite(ts) || ts <= 0) return "";
-  const d = new Date(ts);
-  const hh = String(d.getHours()).padStart(2, "0");
-  const mm = String(d.getMinutes()).padStart(2, "0");
-  const ss = String(d.getSeconds()).padStart(2, "0");
-  return `${hh}:${mm}:${ss}`;
 }
 
 function ProgressTrack({ pct, color, bg }: { pct: number; color: string; bg: string }) {
@@ -108,6 +101,8 @@ function HostMetricsSheetInner({
 }) {
   const p = usePalette();
   const devices = useLive((s) => s.devices);
+  const link = useLive((s) => s.link);
+  const directMap = useLive((s) => s.direct);
   const hostList = useMemo(
     () =>
       Object.values(devices)
@@ -124,11 +119,12 @@ function HostMetricsSheetInner({
     }
   }, [host, removedExplicitHost]);
 
-  const sub = activeHost
-    ? `${activeHost.name} · ${PLATFORM_LABEL[activeHost.platform ?? ""] ?? activeHost.platform ?? "未知平台"}${activeHost.online ? " · 在线" : " · 离线"}`
-    : undefined;
+  const activeAvail = activeHost
+    ? resolveMobileDeviceAvailability(activeHost, { link, hasDirect: Boolean(directMap[activeHost.id]) })
+    : null;
+  const sub = formatHostMetricsSheetSub(activeHost, activeAvail);
 
-  const canOpenRemote = Boolean(activeHost?.online && onOpenRemoteDesktop);
+  const canOpenRemote = Boolean(activeAvail?.canInteractHost && onOpenRemoteDesktop);
 
   return (
     <PocketSheet
@@ -252,8 +248,11 @@ function HeroMetricTile({
 function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) {
   const p = usePalette();
   const verKey = hostVersionKey(host);
+  const link = useLive((s) => s.link);
   const directAddr = useLive((s) => s.direct[host.id]);
   const rttMs = useLive((s) => s.rttMs);
+  const hostAvail = resolveMobileDeviceAvailability(host, { link, hasDirect: Boolean(directAddr) });
+  const hostReachable = hostAvail.canInteractHost;
   const [appActive, setAppActive] = useState(() => AppState.currentState === "active");
   const [metrics, setMetrics] = useState<HostMetrics | null>(null);
   const [loading, setLoading] = useState(false);
@@ -262,6 +261,9 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
   const fenceRef = useRef<HostMetricsRequestFence>(new HostMetricsRequestFence());
   const hostRef = useRef<Device>(host);
   hostRef.current = host;
+  const reachableRef = useRef(hostReachable);
+  reachableRef.current = hostReachable;
+  const prevReachableRef = useRef(hostReachable);
   const aliveRef = useRef(true);
 
   useEffect(() => {
@@ -281,7 +283,9 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
   }, []);
 
   useEffect(() => {
-    const invalidated = fenceRef.current.reconcile([hostRef.current]);
+    const invalidated = fenceRef.current.reconcile([
+      { id: hostRef.current.id, online: reachableRef.current, version: hostRef.current.version },
+    ]);
     if (invalidated.length > 0) {
       unsupportedMetricsHosts.delete(host.id);
     }
@@ -289,60 +293,92 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
     setMetrics(null);
     setError(null);
     setLoading(false);
-  }, [host.id, host.online, verKey]);
+  }, [host.id, verKey]);
 
-  const fetchMetrics = useCallback(
-    (force = false) => {
-      const liveHost = hostRef.current;
-      const invalidated = fenceRef.current.reconcile([liveHost]);
-      if (invalidated.length > 0) {
+  useEffect(() => {
+    const wasReachable = prevReachableRef.current;
+    prevReachableRef.current = hostReachable;
+    if (hostAvail.state === "offline") {
+      fenceRef.current.bump(host.id);
+      unsupportedMetricsHosts.delete(host.id);
+      setMetrics(null);
+      setError(null);
+      setLoading(false);
+      return;
+    }
+    if (!hostReachable && wasReachable) {
+      fenceRef.current.bump(host.id);
+      setLoading(false);
+      return;
+    }
+    if (hostReachable && !wasReachable) {
+      fenceRef.current.bump(host.id);
+      setError(null);
+    }
+  }, [host.id, hostAvail.state, hostReachable]);
+
+  const fetchMetrics = useCallback((force = false) => {
+    const liveHost = hostRef.current;
+    const liveReachable = reachableRef.current;
+    const snap = { id: liveHost.id, online: liveReachable, version: liveHost.version };
+    const invalidated = fenceRef.current.reconcile([snap]);
+    if (invalidated.length > 0) {
+      unsupportedMetricsHosts.delete(liveHost.id);
+    }
+    if (!liveReachable) {
+      if (force) setError("还没连上服务器，连接恢复后将自动刷新");
+      return;
+    }
+    const liveVerKey = hostVersionKey(liveHost);
+    if (!force && unsupportedMetricsHosts.get(liveHost.id) === liveVerKey) {
+      setUnsupported(true);
+      return;
+    }
+    const token = fenceRef.current.begin(liveHost.id, liveVerKey, force);
+    if (!token) return;
+    setLoading(true);
+    // HostMetricsSheet is explicitly opened by the user: run with interactive priority so long
+    // assistant turns never stall or time out the visible hardware sheet.
+    void call(liveHost.id, "host.metrics", {}, HOST_METRICS_RPC_TIMEOUT_MS, { priority: "interactive" })
+      .then((res) => {
+        if (!aliveRef.current) return;
+        const curSnap = { id: hostRef.current.id, online: reachableRef.current, version: hostRef.current.version };
+        if (!fenceRef.current.isCurrent(token, curSnap)) return;
         unsupportedMetricsHosts.delete(liveHost.id);
-      }
-      if (!liveHost.online) return;
-      const liveVerKey = hostVersionKey(liveHost);
-      if (!force && unsupportedMetricsHosts.get(liveHost.id) === liveVerKey) {
-        setUnsupported(true);
-        return;
-      }
-      const token = fenceRef.current.begin(liveHost.id, liveVerKey, force);
-      if (!token) return;
-      setLoading(true);
-      // HostMetricsSheet is explicitly opened by the user: run with interactive priority so long
-      // assistant turns never stall or time out the visible hardware sheet.
-      void call(liveHost.id, "host.metrics", {}, HOST_METRICS_RPC_TIMEOUT_MS, { priority: "interactive" })
-        .then((res) => {
-          if (!aliveRef.current) return;
-          if (!fenceRef.current.isCurrent(token, hostRef.current)) return;
-          unsupportedMetricsHosts.delete(liveHost.id);
-          setUnsupported(false);
+        setUnsupported(false);
+        const sanitized = sanitizeHostMetrics(res);
+        if (!sanitized) {
+          setMetrics(null);
+          setError("主机返回的硬件状态格式不完整");
+          return;
+        }
+        setError(null);
+        setMetrics(sanitized);
+      })
+      .catch((err: unknown) => {
+        if (!aliveRef.current) return;
+        const curSnap = { id: hostRef.current.id, online: reachableRef.current, version: hostRef.current.version };
+        if (!fenceRef.current.isCurrent(token, curSnap)) return;
+        if (isUnsupportedMetricsError(err)) {
+          unsupportedMetricsHosts.set(liveHost.id, token.verSig);
+          setUnsupported(true);
           setError(null);
-          setMetrics(res);
-        })
-        .catch((err: unknown) => {
-          if (!aliveRef.current) return;
-          if (!fenceRef.current.isCurrent(token, hostRef.current)) return;
-          if (isUnsupportedMetricsError(err)) {
-            unsupportedMetricsHosts.set(liveHost.id, token.verSig);
-            setUnsupported(true);
-            setError(null);
-            setMetrics(null);
-            return;
-          }
-          setError(friendlyError(err));
-        })
-        .finally(() => {
-          const cleared = fenceRef.current.finish(token);
-          if (aliveRef.current && cleared) setLoading(false);
-        });
-    },
-    [],
-  );
+          setMetrics(null);
+          return;
+        }
+        setError(friendlyError(err));
+      })
+      .finally(() => {
+        const cleared = fenceRef.current.finish(token);
+        if (aliveRef.current && cleared) setLoading(false);
+      });
+  }, []);
 
   useEffect(() => {
     if (
       !shouldPollHostMetrics({
         visible: visible && appActive,
-        hostOnline: host.online,
+        hostOnline: hostReachable,
         unsupported,
       })
     ) {
@@ -351,13 +387,15 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
     fetchMetrics(false);
     const timer = setInterval(() => fetchMetrics(false), HOST_METRICS_POLL_INTERVAL_MS);
     return () => clearInterval(timer);
-  }, [appActive, fetchMetrics, host.online, unsupported, verKey, visible]);
+  }, [appActive, fetchMetrics, hostReachable, unsupported, verKey, visible]);
 
-  if (!host.online) {
+  const safeMetrics = sanitizeHostMetrics(metrics);
+
+  if (!hostReachable && !safeMetrics) {
     return (
       <Card style={{ padding: space.lg, gap: space.xs }}>
         <Text style={{ color: p.muted, fontSize: 14 }}>
-          {host.name} 当前离线，电脑上线后可查看实时硬件状态。
+          {buildHostMetricsUnavailableMessage(host.name, hostAvail)}
         </Text>
       </Card>
     );
@@ -376,7 +414,7 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
     );
   }
 
-  if (!metrics) {
+  if (!safeMetrics) {
     return (
       <Card style={{ padding: space.lg, alignItems: "center", gap: space.sm }}>
         {error ? (
@@ -396,34 +434,36 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
     );
   }
 
-  const overall = evaluateMetricSeverity(metrics);
-  const overallTone = severityColors(overall, p);
-  const cpuPct = typeof metrics.cpu.usagePct === "number" ? clampPct(metrics.cpu.usagePct) : null;
-  const cpuSev =
-    cpuPct !== null
-      ? evaluatePctSeverity(cpuPct, HOST_METRIC_THRESHOLDS.cpuWarnPct, HOST_METRIC_THRESHOLDS.cpuHotPct)
-      : "normal";
-  const cpuTone = severityColors(cpuSev, p);
-  const memPct = computeMemoryUsagePct(metrics.memory);
-  const memSev = evaluatePctSeverity(
+  const {
+    hasCpu,
+    hasMem,
+    hasTelemetry,
+    overall,
+    cpuPct,
+    cpuSev,
+    cpuSub,
     memPct,
-    HOST_METRIC_THRESHOLDS.memoryWarnPct,
-    HOST_METRIC_THRESHOLDS.memoryHotPct,
-  );
+    memSev,
+    primaryDisk,
+    diskPct,
+    diskSev,
+    swapPct,
+    thermalText,
+    sampleClock,
+  } = buildHostMetricsHeroViewModel(safeMetrics);
+  const overallTone = severityColors(overall, p);
+  const cpuTone = severityColors(cpuSev, p);
   const memTone = severityColors(memSev, p);
-  const primaryDisk = metrics.disks.find((d) => d.mount === "/") ?? metrics.disks[0] ?? null;
-  const diskPct = primaryDisk ? clampPct(primaryDisk.usagePct) : null;
-  const diskSev =
-    diskPct !== null
-      ? evaluatePctSeverity(diskPct, HOST_METRIC_THRESHOLDS.diskWarnPct, HOST_METRIC_THRESHOLDS.diskHotPct)
-      : "normal";
   const diskTone = severityColors(diskSev, p);
-  const swapPct = computeSwapUsagePct(metrics.memory);
-  const thermalText = thermalStateLabel(metrics.thermalState);
   const transport = getDirectTransportInfo(host.id);
-  const effectiveRttMs = transport.isDirect && transport.rttMs != null ? transport.rttMs : rttMs;
-  const netLabel = directAddr && transport.isDirect ? "直连" : "中继";
-  const netValue = effectiveRttMs != null ? `${effectiveRttMs}ms` : netLabel;
+  const netTile = buildHostMetricsNetworkTile({
+    availability: hostAvail,
+    transportIsDirect: transport.isDirect,
+    transportRttMs: transport.rttMs,
+    relayRttMs: link === "online" ? rttMs : null,
+    sampleClock,
+  });
+  const cachedNotice = buildHostMetricsCachedNotice({ availability: hostAvail, error });
 
   return (
     <View style={{ gap: space.md }}>
@@ -444,23 +484,25 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
               {severityLabel(overall)}
             </Text>
           </View>
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 4,
-              paddingHorizontal: 8,
-              paddingVertical: 3,
-              borderRadius: radius.pill,
-              backgroundColor: p.surface2,
-            }}
-          >
-            <MaterialCommunityIcons name="clock-outline" size={13} color={p.muted} />
-            <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.muted }}>
-              {formatUptimeCompact(metrics.uptimeSec)}
-            </Text>
-          </View>
-          {typeof metrics.batteryPct === "number" && Number.isFinite(metrics.batteryPct) ? (
+          {safeMetrics.uptimeSec > 0 ? (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                paddingHorizontal: 8,
+                paddingVertical: 3,
+                borderRadius: radius.pill,
+                backgroundColor: p.surface2,
+              }}
+            >
+              <MaterialCommunityIcons name="clock-outline" size={13} color={p.muted} />
+              <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.muted }}>
+                {formatUptimeCompact(safeMetrics.uptimeSec)}
+              </Text>
+            </View>
+          ) : null}
+          {typeof safeMetrics.batteryPct === "number" && Number.isFinite(safeMetrics.batteryPct) ? (
             <View
               style={{
                 flexDirection: "row",
@@ -474,7 +516,7 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
             >
               <MaterialCommunityIcons name="battery-charging-medium" size={13} color={p.muted} />
               <Text style={{ fontFamily: fonts.mono, fontSize: 11.5, color: p.muted }}>
-                {Math.round(clampPct(metrics.batteryPct))}%
+                {Math.round(clampPct(safeMetrics.batteryPct))}%
               </Text>
             </View>
           ) : null}
@@ -498,13 +540,43 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
         </PocketButton>
       </View>
 
+      {cachedNotice ? (
+        <Card
+          flat
+          style={{
+            padding: space.md,
+            gap: space.xs,
+            backgroundColor: cachedNotice.tone === "error" ? p.errorContainer : p.warnContainer,
+            borderWidth: StyleSheet.hairlineWidth,
+            borderColor: p.divider,
+          }}
+        >
+          <Text style={{ fontSize: 12.5, lineHeight: 18, color: cachedNotice.tone === "error" ? p.error : p.warn }}>
+            {cachedNotice.text}
+          </Text>
+          {cachedNotice.showRetry ? (
+            <PocketButton size="sm" variant="soft" icon="refresh" onPress={() => fetchMetrics(true)}>
+              重试读取
+            </PocketButton>
+          ) : null}
+        </Card>
+      ) : null}
+
+      {!hasTelemetry ? (
+        <Card flat style={{ padding: space.md, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider }}>
+          <Text style={{ fontSize: 12.5, color: p.muted }}>
+            当前主机仅返回了部分状态信息，缺失硬件指标暂缺。
+          </Text>
+        </Card>
+      ) : null}
+
       {/* Crisp 2×2 Hero Telemetry Tiles (CPU / Memory / Disk / Net) */}
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.sm }}>
         <HeroMetricTile
           icon="chip"
           label="处理器 CPU"
-          value={cpuPct !== null ? `${Math.round(cpuPct)}%` : `${metrics.cpu.cores} 核`}
-          sub={[`${metrics.cpu.cores} 核`, metrics.cpu.loadAvg ? `负载 ${metrics.cpu.loadAvg[0].toFixed(1)}` : null].filter(Boolean).join(" · ")}
+          value={cpuPct !== null ? `${Math.round(cpuPct)}%` : safeMetrics.cpu.cores > 0 ? `${safeMetrics.cpu.cores} 核` : "—"}
+          sub={cpuSub}
           pct={cpuPct}
           barColor={cpuTone.bar}
           valueColor={cpuSev === "normal" ? p.ink : cpuTone.fg}
@@ -512,8 +584,8 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
         <HeroMetricTile
           icon="memory"
           label="内存"
-          value={`${Math.round(memPct)}%`}
-          sub={formatBytesPairCompact(metrics.memory.usedBytes, metrics.memory.totalBytes)}
+          value={memPct !== null ? `${Math.round(memPct)}%` : "—"}
+          sub={hasMem ? formatBytesPairCompact(safeMetrics.memory.usedBytes, safeMetrics.memory.totalBytes) : "暂缺"}
           pct={memPct}
           barColor={memTone.bar}
           valueColor={memSev === "normal" ? p.ink : memTone.fg}
@@ -530,48 +602,52 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
         <HeroMetricTile
           icon="lan"
           label="网络链路"
-          value={netValue}
-          sub={`${netLabel} · 采样 ${formatClock(metrics.sampledAt)}`}
+          value={netTile.value}
+          sub={netTile.sub}
         />
       </View>
 
       {/* Detailed CPU & Swap Card */}
-      <Card flat style={{ padding: space.md, gap: space.sm, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider }}>
-        <Text numberOfLines={1} style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.ink }}>
-          {[metrics.cpu.model, `${metrics.cpu.cores} 核`].filter(Boolean).join(" · ")}
-        </Text>
-        {metrics.cpu.loadAvg ? (
-          <Text style={{ fontFamily: fonts.mono, fontSize: 12, color: p.muted }}>
-            平均负载：{metrics.cpu.loadAvg.map((v) => v.toFixed(2)).join(" / ")}
+      {hasCpu || swapPct !== null ? (
+        <Card flat style={{ padding: space.md, gap: space.sm, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider }}>
+          <Text numberOfLines={1} style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.ink }}>
+            {[safeMetrics.cpu.model, safeMetrics.cpu.cores > 0 ? `${safeMetrics.cpu.cores} 核` : null]
+              .filter(Boolean)
+              .join(" · ") || "处理器信息暂缺"}
           </Text>
-        ) : null}
-        {swapPct !== null && typeof metrics.memory.swapTotalBytes === "number" ? (
-          <View style={{ gap: 5, paddingTop: 6, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: p.divider }}>
-            <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
-              <Text style={{ fontSize: 12, color: p.muted }}>Swap 交换区</Text>
-              <Text style={{ fontFamily: fonts.mono, fontSize: 12, color: p.muted }}>
-                {formatBytesPairCompact(metrics.memory.swapUsedBytes ?? 0, metrics.memory.swapTotalBytes)} ({Math.round(swapPct)}%)
-              </Text>
+          {safeMetrics.cpu.loadAvg ? (
+            <Text style={{ fontFamily: fonts.mono, fontSize: 12, color: p.muted }}>
+              平均负载：{safeMetrics.cpu.loadAvg.map((v) => v.toFixed(2)).join(" / ")}
+            </Text>
+          ) : null}
+          {swapPct !== null && typeof safeMetrics.memory.swapTotalBytes === "number" ? (
+            <View style={{ gap: 5, paddingTop: 6, borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: p.divider }}>
+              <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
+                <Text style={{ fontSize: 12, color: p.muted }}>Swap 交换区</Text>
+                <Text style={{ fontFamily: fonts.mono, fontSize: 12, color: p.muted }}>
+                  {formatBytesPairCompact(safeMetrics.memory.swapUsedBytes ?? 0, safeMetrics.memory.swapTotalBytes)} ({Math.round(swapPct)}%)
+                </Text>
+              </View>
+              <ProgressTrack
+                pct={swapPct}
+                color={severityColors(
+                  evaluatePctSeverity(swapPct, HOST_METRIC_THRESHOLDS.memoryWarnPct, HOST_METRIC_THRESHOLDS.memoryHotPct),
+                  p,
+                ).bar}
+                bg={p.surface3}
+              />
             </View>
-            <ProgressTrack
-              pct={swapPct}
-              color={severityColors(
-                evaluatePctSeverity(swapPct, HOST_METRIC_THRESHOLDS.memoryWarnPct, HOST_METRIC_THRESHOLDS.memoryHotPct),
-                p,
-              ).bar}
-              bg={p.surface3}
-            />
-          </View>
-        ) : null}
-      </Card>
+          ) : null}
+        </Card>
+      ) : null}
 
-      {metrics.disks.length > 1 ? (
+      {safeMetrics.disks.length > 1 ? (
         <Card flat style={{ padding: space.md, gap: space.sm, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider }}>
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
             <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>全部磁盘卷</Text>
-            <Text style={{ fontFamily: fonts.mono, fontSize: 12, color: p.faint }}>{metrics.disks.length} 卷</Text>
+            <Text style={{ fontFamily: fonts.mono, fontSize: 12, color: p.faint }}>{safeMetrics.disks.length} 卷</Text>
           </View>
-          {metrics.disks.map((disk) => {
+          {safeMetrics.disks.map((disk) => {
             const pct = clampPct(disk.usagePct);
             const sev = evaluatePctSeverity(
               pct,
@@ -596,14 +672,14 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
         </Card>
       ) : null}
 
-      {metrics.temperatures.length > 0 ? (
+      {safeMetrics.temperatures.length > 0 ? (
         <Card flat style={{ padding: space.md, gap: space.sm, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <MaterialCommunityIcons name="thermometer" size={16} color={p.muted} />
             <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>温度传感器</Text>
           </View>
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: space.xs }}>
-            {metrics.temperatures.map((sensor) => {
+            {safeMetrics.temperatures.map((sensor) => {
               const sev = evaluateTempSeverity(sensor.celsius);
               const tone = severityColors(sev, p);
               return (
@@ -632,13 +708,13 @@ function HostMetricsBody({ host, visible }: { host: Device; visible: boolean }) 
         </Card>
       ) : null}
 
-      {metrics.gpus.length > 0 ? (
+      {safeMetrics.gpus.length > 0 ? (
         <Card flat style={{ padding: space.md, gap: space.sm, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider }}>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <MaterialCommunityIcons name="expansion-card" size={16} color={p.muted} />
             <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>显卡 GPU</Text>
           </View>
-          {metrics.gpus.map((gpu) => {
+          {safeMetrics.gpus.map((gpu) => {
             const gpuPct = typeof gpu.usagePct === "number" ? clampPct(gpu.usagePct) : null;
             const gpuSev =
               gpuPct !== null

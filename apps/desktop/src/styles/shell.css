@@ -636,8 +636,10 @@ html[data-platform="linux-webkit"] .v3-spinner::after {
 .v3-lists-sash {
   position: relative;
   flex: none;
+  /* Fractional split heights can share a painted pixel with a neighboring
+     row. Keep one pixel clear on either side of the whole drag target. */
   height: 7px;
-  margin: -3px 0;
+  margin-block: 1px;
   z-index: 6;
   cursor: row-resize;
   touch-action: none;
@@ -1617,6 +1619,13 @@ button.v3-row {
 .v3-row.v3-agent.has-activity {
   padding-top: 6px;
   padding-bottom: 6px;
+}
+
+/* Compact windows: keep the activity strip above the footer, using the
+   existing interline gap rather than a second margin on three-line rows. */
+@media (max-height: 768px) {
+  .v3-block-agents .v3-row.v3-agent.has-activity { padding-block: 3px; }
+  .v3-block-agents .v3-agent-activity { margin-top: 0; }
 }
 
 .v3-win-glyph.is-page-subtle {

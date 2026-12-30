@@ -75,6 +75,7 @@ function createRng(seed: number): () => number {
 test("Polish-1: assistant cards, bubbles, composer, and tab bar match PC minimal-white surface2/border parity while keeping NoticeBubble/ActionCard invariants", async () => {
   const noticeSrc = await readMobile("../src/components/notice.tsx");
   const indexSrc = await readMobile("../src/app/(tabs)/index.tsx");
+  const actionCardSrc = await readMobile("../src/components/MobileAssistantActionCard.tsx");
   const tabsLayoutSrc = await readMobile("../src/app/(tabs)/_layout.tsx");
 
   // NoticeBubble uses surface2 + divider border and preserves protected overlap-bug invariants
@@ -87,8 +88,14 @@ test("Polish-1: assistant cards, bubbles, composer, and tab bar match PC minimal
   assert.ok(/function Thinking[\s\S]*?<MobileAssistantThinkingOrb\b/.test(indexSrc));
   assert.ok(/backgroundColor:\s*p\.surface2,\s*borderWidth:\s*StyleSheet\.hairlineWidth,\s*borderColor:\s*p\.divider,\s*borderRadius:\s*18/.test(indexSrc));
   assert.ok(/item\.error\s*\?[\s\S]{0,220}backgroundColor:\s*p\.errorContainer/.test(indexSrc));
-  assert.ok(/<Card\s+style=\{\{\s*padding:\s*space\.md,\s*gap:\s*space\.sm,\s*backgroundColor:\s*p\.surface2,\s*borderWidth:\s*pending\s*\?\s*1\.5\s*:\s*1,\s*borderColor:\s*pending\s*\?\s*p\.accentBorder\s*:\s*p\.divider\s*\}\}>/.test(indexSrc));
-  assert.ok(/backgroundColor:\s*p\.surface,\s*borderWidth:\s*1,\s*borderColor:\s*p\.divider,\s*borderRadius:\s*radius\.sm/.test(indexSrc));
+  assert.ok(
+    /<Card\s+style=\{\{\s*padding:\s*space\.md,\s*gap:\s*space\.sm,\s*backgroundColor:\s*p\.surface2,\s*borderWidth:\s*pending\s*\?\s*1\.5\s*:\s*1,\s*borderColor:\s*pending\s*\?\s*p\.accentBorder\s*:\s*p\.divider\s*\}\}>/.test(indexSrc) ||
+      /padding:\s*space\.md,\s*gap:\s*space\.sm,[^}]*backgroundColor:\s*p\.surface2,\s*borderWidth:\s*1\.5,\s*borderColor:\s*p\.accentBorder/.test(actionCardSrc),
+  );
+  assert.ok(
+    /backgroundColor:\s*p\.surface,\s*borderWidth:\s*1,\s*borderColor:\s*p\.divider,\s*borderRadius:\s*radius\.sm/.test(indexSrc) ||
+      /backgroundColor:\s*p\.surface,\s*borderWidth:\s*1,\s*borderColor:\s*p\.divider,\s*borderRadius:\s*radius\.sm/.test(actionCardSrc),
+  );
   assert.ok(/<AgentLink\b/.test(indexSrc));
   assert.ok(/function Composer[\s\S]*?borderWidth:\s*1,[\s\S]*?borderColor:\s*p\.divider,[\s\S]*?shadowOpacity:\s*p\.dark\s*\?\s*0\.2\s*:\s*0\.06/.test(indexSrc));
 

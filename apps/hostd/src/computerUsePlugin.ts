@@ -8,12 +8,24 @@
  */
 
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { LogLevel, RpcError, RpcMethods, RpcResult } from "@herdr-pocket/protocol";
 import { readClientConfig } from "@herdr-pocket/update";
+import {
+  BRIDGE_HEALTH_ENDPOINT,
+  claimOrYieldBridgeDiscoveryFile,
+  closeBridgeHttpServer,
+  createBridgeDiscoveryState,
+  ensureBridgeDiscoveryFileSelfHeal,
+  isBridgeDiscoveryFileIntactForOwner,
+  isProcessAlive,
+  readBridgeDiscoveryFile,
+  releaseBridgeDiscoveryFileIfOwned,
+  startBridgeDiscoverySelfHealWatchdog,
+  type OwnedBridgeDiscoveryState,
+} from "./bridgeDiscoveryFile.ts";
 import {
   ComputerUseEngine,
   MIN_CU_CALL_TIMEOUT_MS,
@@ -87,20 +99,14 @@ export const HOSTD_CU_BRIDGE_FILE = join(CONFIG_DIR, "hostd-cu.json");
 let sharedEngine: ComputerUseEngine | null = null;
 let usedLocalFallback = false;
 let residentServer: Server | null = null;
-let residentBridgePath: string | null = null;
-let residentBridgePid: number | null = null;
+let residentDiscovery: OwnedBridgeDiscoveryState | null = null;
+let residentSelfHealTimer: NodeJS.Timeout | null = null;
 let residentBridgeLogger: ComputerUseLogFn | null = null;
 let residentBridgeEngineWithAttachedLogger: ComputerUseEngine | null = null;
 const activeSseResponses = new Set<ServerResponse>();
 
 export function defaultIsPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return (err as { code?: unknown })?.code === "EPERM";
-  }
+  return isProcessAlive(pid);
 }
 
 /**
@@ -285,7 +291,12 @@ export function usedStandaloneComputerUseEngine(): boolean {
 }
 
 export function isResidentComputerUseBridgeRunning(): boolean {
-  return Boolean(residentServer && residentBridgePath);
+  return Boolean(residentServer?.listening && isBridgeDiscoveryFileIntactForOwner(residentDiscovery));
+}
+
+export async function ensureResidentComputerUseBridgeDiscovery(): Promise<boolean> {
+  const res = await ensureBridgeDiscoveryFileSelfHeal(residentDiscovery, Boolean(residentServer?.listening));
+  return res.healed;
 }
 
 export function isComputerUseEnabled(opts?: ComputerUsePluginOptions): boolean {
@@ -298,21 +309,9 @@ export function isComputerUseEnabled(opts?: ComputerUsePluginOptions): boolean {
 }
 
 function readBridgeFile(bridgePath: string): CuBridgeFileInfo | null {
-  if (!existsSync(bridgePath)) return null;
-  try {
-    const raw = JSON.parse(readFileSync(bridgePath, "utf8")) as Partial<CuBridgeFileInfo>;
-    const port = Number(raw.port);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
-    if (typeof raw.token !== "string" || !raw.token.trim()) return null;
-    return {
-      port,
-      token: raw.token.trim(),
-      pid: typeof raw.pid === "number" ? raw.pid : undefined,
-      kind: raw.kind === "hostd" ? "hostd" : undefined,
-    };
-  } catch {
-    return null;
-  }
+  const rec = readBridgeDiscoveryFile(bridgePath);
+  if (!rec) return null;
+  return { port: rec.port, token: rec.token, pid: rec.pid, kind: rec.kind === "hostd" ? "hostd" : undefined };
 }
 
 async function fetchCuBridge<T>(
@@ -395,21 +394,25 @@ export async function startResidentComputerUseBridge(
     configPath?: string;
     enabledOverride?: boolean;
     bridgePath?: string;
+    selfHealIntervalMs?: number;
     runtimeDeps?: ComputerUseRuntimeDeps;
     onLog?: ComputerUseLogFn;
     logBuffer?: LogBuffer;
   },
-): Promise<{ port: number; path: string; token: string }> {
-  if (residentServer && residentBridgePath) {
-    const addr = residentServer.address() as AddressInfo | null;
-    const existing = readBridgeFile(residentBridgePath);
-    if (addr?.port && existing?.token) {
-      return { port: addr.port, path: residentBridgePath, token: existing.token };
-    }
+): Promise<{ port: number; path: string; token: string; ownsDiscoveryFile: boolean }> {
+  const bridgePath = opts?.bridgePath ?? HOSTD_CU_BRIDGE_FILE;
+  if (residentServer?.listening && residentDiscovery && residentDiscovery.path === bridgePath) {
+    await ensureBridgeDiscoveryFileSelfHeal(residentDiscovery, true);
+    return {
+      port: residentDiscovery.port,
+      path: residentDiscovery.path,
+      token: residentDiscovery.token,
+      ownsDiscoveryFile: residentDiscovery.ownsDiscoveryFile,
+    };
   }
 
   const token = randomBytes(24).toString("hex");
-  const bridgePath = opts?.bridgePath ?? HOSTD_CU_BRIDGE_FILE;
+  let activeDiscovery: OwnedBridgeDiscoveryState | null = null;
 
   const emitBridgeLog: ComputerUseLogFn = (level: LogLevel, kind: string, msg: string, data?: Record<string, unknown>) => {
     const safeMsg = clipChars(redactLine(msg.replace(/\s+/g, " ").trim()), 400);
@@ -442,6 +445,10 @@ export async function startResidentComputerUseBridge(
 
       const rawUrl = req.url ?? "/";
       const [urlPath, queryStr] = rawUrl.split("?");
+      if (req.method === "GET" && urlPath === BRIDGE_HEALTH_ENDPOINT) {
+        sendJson(res, 200, { ok: true, pid: process.pid, instanceId: activeDiscovery?.instanceId });
+        return;
+      }
       const query = new URLSearchParams(queryStr ?? "");
       const enabled = isComputerUseEnabled({
         configPath: opts?.configPath,
@@ -675,59 +682,41 @@ export async function startResidentComputerUseBridge(
   });
 
   const port = (srv.address() as AddressInfo).port;
-  mkdirSync(dirname(bridgePath), { recursive: true });
-  writeFileSync(
-    bridgePath,
-    JSON.stringify({ port, token, pid: process.pid, kind: "hostd", upstream: OPENCU_CURRENT_UPSTREAM }, null, 2),
-    { encoding: "utf8", mode: 0o600 },
-  );
-  if (process.platform !== "win32") {
-    try {
-      chmodSync(bridgePath, 0o600);
-    } catch {
-      // ignore chmod errors on restricted filesystems
-    }
-  }
+  const discovery = createBridgeDiscoveryState({
+    path: bridgePath, port, token, kind: "hostd", extraFields: { upstream: OPENCU_CURRENT_UPSTREAM },
+  });
+  activeDiscovery = discovery;
+  await claimOrYieldBridgeDiscoveryFile(discovery);
 
   residentServer = srv;
-  residentBridgePath = bridgePath;
-  residentBridgePid = process.pid;
-  return { port, path: bridgePath, token };
+  residentDiscovery = discovery;
+  if (residentSelfHealTimer) clearInterval(residentSelfHealTimer);
+  residentSelfHealTimer = startBridgeDiscoverySelfHealWatchdog(
+    () => void ensureResidentComputerUseBridgeDiscovery(),
+    { intervalMs: opts?.selfHealIntervalMs },
+  );
+  return { port, path: bridgePath, token, ownsDiscoveryFile: discovery.ownsDiscoveryFile };
 }
 
 export async function stopResidentComputerUseBridge(): Promise<void> {
   const srv = residentServer;
-  const path = residentBridgePath;
-  const pid = residentBridgePid;
+  const discovery = residentDiscovery;
+  const timer = residentSelfHealTimer;
   const attached = residentBridgeEngineWithAttachedLogger;
   residentServer = null;
-  residentBridgePath = null;
-  residentBridgePid = null;
+  residentDiscovery = null;
+  residentSelfHealTimer = null;
   residentBridgeEngineWithAttachedLogger = null;
+  if (timer) clearInterval(timer);
   if (attached && typeof attached.setLogger === "function") {
     attached.setLogger(null);
   }
   for (const sseRes of [...activeSseResponses]) {
-    try {
-      sseRes.end();
-    } catch {
-      // ignore
-    }
+    try { sseRes.end(); } catch { /* ignore */ }
     activeSseResponses.delete(sseRes);
   }
-  if (srv) {
-    await new Promise<void>((resolvePromise) => srv.close(() => resolvePromise()));
-  }
-  if (path && existsSync(path)) {
-    try {
-      const cur = readBridgeFile(path);
-      if (!cur || !cur.pid || cur.pid === pid) {
-        unlinkSync(path);
-      }
-    } catch {
-      // ignore
-    }
-  }
+  await closeBridgeHttpServer(srv);
+  releaseBridgeDiscoveryFileIfOwned(discovery);
 }
 
 export async function shutdownComputerUsePlugin(): Promise<void> {

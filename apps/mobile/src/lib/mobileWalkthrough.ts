@@ -70,14 +70,16 @@ export function clampWalkthroughStep(step: number): number {
 export function activateWalkthrough(
   _prev: MobileWalkthroughState,
   pathname: string | null | undefined,
+  initialStep = 0,
 ): MobileWalkthroughTransition {
-  const targetRoute = MOBILE_WALKTHROUGH_ROUTES[0]!;
+  const step = clampWalkthroughStep(initialStep);
+  const targetRoute = MOBILE_WALKTHROUGH_ROUTES[step]!;
   const norm = normalizeWalkthroughTabRoute(pathname);
   if (norm !== null && norm !== targetRoute) {
     return {
       state: {
         active: true,
-        step: 0,
+        step,
         pendingRoute: targetRoute,
         pendingFromRoute: norm,
         inFlightRoutes: [targetRoute],
@@ -88,7 +90,7 @@ export function activateWalkthrough(
   return {
     state: {
       active: true,
-      step: 0,
+      step,
       pendingRoute: null,
       pendingFromRoute: null,
       inFlightRoutes: [],

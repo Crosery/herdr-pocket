@@ -2,14 +2,22 @@
 import { useEffect, useRef, useState } from "react";
 import { ScrollView, Share, View } from "react-native";
 import { Text } from "react-native-paper";
+import { MaterialCommunityIcons } from "@expo/vector-icons";
 import QRCode from "react-native-qrcode-svg";
 import * as Clipboard from "expo-clipboard";
-import { router } from "expo-router";
+import { mobileRouter as router } from "../lib/routerReadiness";
 import { useMutation } from "@tanstack/react-query";
-import type { PairCode } from "@herdr-pocket/protocol";
+import type { Device, PairCode } from "@herdr-pocket/protocol";
 import { createPairCode } from "../lib/relay";
 import { loadToken } from "../lib/auth";
-import { friendlyError } from "../lib/session";
+import { mockApi } from "../lib/mock";
+import { friendlyError, signOut } from "../lib/session";
+import {
+  REAL_INVITE_SCAN_CAPTION,
+  buildPairCodeTextStyle,
+  buildPairCountdownTextStyle,
+  resolveInviteScreenMode,
+} from "../lib/mobilePairingMode";
 import { useLive, useSettings } from "../lib/store";
 import { Card } from "../components/ui";
 import { PocketButton, PocketProgress, PocketSpinner } from "../components/pocket";
@@ -36,8 +44,12 @@ function useCountdown(until?: number) {
 export default function InviteScreen() {
   const p = usePalette();
   const server = useSettings((s) => s.server);
+  const isDemo = resolveInviteScreenMode(server) === "demo";
   const [copied, setCopied] = useState(false);
   const [issuedAt, setIssuedAt] = useState(Date.now());
+  const [simBusy, setSimBusy] = useState(false);
+  const [exitingDemo, setExitingDemo] = useState(false);
+  const [simJoined, setSimJoined] = useState<Device | null>(null);
   // Devices that existed when the invite was issued; a new one means the invite was used.
   const known = useRef<Set<string> | null>(null);
   const m = useMutation<PairCode, Error, void>({
@@ -48,25 +60,158 @@ export default function InviteScreen() {
     },
   });
   const devices = useLive((s) => s.devices);
-  const joined = m.data && known.current ? Object.values(devices).find((d) => !known.current!.has(d.id)) : undefined;
-  const cd = useCountdown(m.data?.expiresAt);
+  const joined = !isDemo && m.data && known.current ? Object.values(devices).find((d) => !known.current!.has(d.id)) : undefined;
+  const cd = useCountdown(isDemo ? undefined : m.data?.expiresAt);
   const expired = cd?.left === 0;
   const total = m.data ? Math.max(1, m.data.expiresAt - issuedAt) : TTL_FALLBACK;
 
   useEffect(() => {
-    m.mutate();
+    if (!isDemo) m.mutate();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [isDemo]);
 
   // The link carries the server too, so the computer needs nothing else.
   const hostCmd = m.data ? `hrp up ${m.data.link}` : "";
 
   async function share() {
-    if (!m.data || !cd) return;
+    if (isDemo || !m.data || !cd) return;
     const mins = Math.max(1, Math.floor(cd.left / 60));
     await Share.share({
       message: `用 Atmamis 打开这个链接就能连上（${mins} 分钟内有效，只能用一次）：\n${m.data.link}\n打不开时在 App 里输入配对码 ${m.data.code}`,
     }).catch(() => undefined);
+  }
+
+  async function handleSimulateDemoJoin() {
+    if (simBusy) return;
+    setSimBusy(true);
+    try {
+      const added = await mockApi.simulateDemoDeviceJoin();
+      setSimJoined(added);
+    } finally {
+      setSimBusy(false);
+    }
+  }
+
+  async function handleExitDemoToConnect() {
+    if (exitingDemo) return;
+    setExitingDemo(true);
+    try {
+      await signOut();
+      router.replace("/connect");
+    } finally {
+      setExitingDemo(false);
+    }
+  }
+
+  if (isDemo) {
+    if (simJoined) {
+      return (
+        <View style={{ flex: 1, backgroundColor: p.page, alignItems: "center", justifyContent: "center", padding: space.xxl, gap: space.md }}>
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 6,
+              backgroundColor: p.accentContainer,
+              borderWidth: 1,
+              borderColor: p.accentBorder,
+              borderRadius: radius.pill,
+              paddingHorizontal: space.md,
+              paddingVertical: space.xs,
+            }}
+          >
+            <MaterialCommunityIcons name="flask-outline" size={14} color={p.accentText} />
+            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: p.accentText }}>演示模式 · 本地模拟</Text>
+          </View>
+          <Mascot mood="yay" size={138} />
+          <Text style={{ fontFamily: fonts.cute, fontSize: 24, lineHeight: 32, color: p.ink, textAlign: "center" }}>
+            已模拟接入「{simJoined.name}」
+          </Text>
+          <Text style={{ color: p.muted, textAlign: "center", lineHeight: 21 }}>
+            这是演示模式内的本地模拟设备，仅用于体验设备列表变化，不会连接真实电脑或手机。
+          </Text>
+          <PocketButton size="lg" block onPress={() => router.back()} style={{ marginTop: space.sm }}>
+            返回设备列表
+          </PocketButton>
+          <PocketButton
+            variant="soft"
+            size="lg"
+            block
+            icon="server-network"
+            loading={exitingDemo}
+            disabled={exitingDemo}
+            onPress={() => void handleExitDemoToConnect()}
+          >
+            退出演示，连接真实服务器
+          </PocketButton>
+          <PocketButton variant="text" loading={simBusy} disabled={simBusy} onPress={() => void handleSimulateDemoJoin()}>
+            再模拟一台演示设备
+          </PocketButton>
+        </View>
+      );
+    }
+
+    return (
+      <ScrollView style={{ backgroundColor: p.page }} contentInsetAdjustmentBehavior="automatic" contentContainerStyle={{ padding: space.lg, gap: space.lg }}>
+        <Card style={{ alignItems: "center", gap: space.md, padding: space.xl, borderRadius: radius.xl }}>
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 6,
+              backgroundColor: p.accentContainer,
+              borderWidth: 1,
+              borderColor: p.accentBorder,
+              borderRadius: radius.pill,
+              paddingHorizontal: space.md,
+              paddingVertical: space.xs,
+            }}
+          >
+            <MaterialCommunityIcons name="flask-outline" size={14} color={p.accentText} />
+            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: p.accentText }}>
+              演示模式（模拟，不会连接真实设备）
+            </Text>
+          </View>
+          <Mascot mood="hello" size={96} />
+          <Text style={{ fontFamily: fonts.bodyBold, fontSize: 18, lineHeight: 25, color: p.ink, textAlign: "center" }}>
+            演示模式不会生成真实邀请码
+          </Text>
+          <Text style={{ color: p.muted, fontSize: 13.5, lineHeight: 21, textAlign: "center" }}>
+            当前仅运行本机模拟数据，不会生成可扫二维码、分享链接或电脑接入命令。你可以先在演示内体验模拟接入，或退出演示连接真实服务器。
+          </Text>
+          <View style={{ alignSelf: "stretch", gap: space.sm, marginTop: space.xs }}>
+            <PocketButton
+              size="lg"
+              block
+              icon="laptop"
+              loading={simBusy}
+              disabled={simBusy || exitingDemo}
+              onPress={() => void handleSimulateDemoJoin()}
+            >
+              模拟完成新设备接入
+            </PocketButton>
+            <PocketButton
+              variant="soft"
+              size="lg"
+              block
+              icon="server-network"
+              loading={exitingDemo}
+              disabled={simBusy || exitingDemo}
+              onPress={() => void handleExitDemoToConnect()}
+            >
+              退出演示，连接真实服务器
+            </PocketButton>
+          </View>
+        </Card>
+
+        <Card style={{ padding: space.lg, gap: space.sm }}>
+          <Text style={{ fontFamily: fonts.bodyBold, color: p.ink, fontSize: 15 }}>如何邀请真实电脑或手机？</Text>
+          <Text style={{ color: p.muted, fontSize: 13.5, lineHeight: 20 }}>
+            退出演示并连接到你的真实服务器后，本页才会生成一次性真实配对二维码与电脑接入命令，供你自己的设备安全配对。
+          </Text>
+        </Card>
+      </ScrollView>
+    );
   }
 
   if (joined) {
@@ -106,21 +251,21 @@ export default function InviteScreen() {
           </View>
         ) : m.data ? (
           <>
-            <Text style={{ color: p.muted, textAlign: "center", lineHeight: 21 }}>让另一台手机用相机或 Atmamis 扫这个码，它就连上了</Text>
+            <Text style={{ color: p.muted, textAlign: "center", lineHeight: 21 }}>{REAL_INVITE_SCAN_CAPTION}</Text>
             <View style={{ padding: space.md, backgroundColor: "#FFFFFF", borderRadius: radius.card, borderWidth: 1, borderColor: p.divider, opacity: expired ? 0.3 : 1 }}>
               <QRCode value={m.data.link} size={196} color={p.dark ? "#111827" : p.ink} backgroundColor="#FFFFFF" />
             </View>
             <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm }}>
               <Sparkle size={12} color={p.primary} />
-              <Text selectable style={{ fontFamily: fonts.cute, fontSize: 26, lineHeight: 34, letterSpacing: 2, color: expired ? p.faint : p.ink }}>
+              <Text selectable style={buildPairCodeTextStyle(expired, p)}>
                 {m.data.code}
               </Text>
               <Sparkle size={12} color={p.lavender} />
             </View>
             <View style={{ alignSelf: "stretch", gap: space.sm }}>
-              <View style={{ flexDirection: "row", justifyContent: "space-between" }}>
+              <View style={{ flexDirection: "row", justifyContent: "space-between", alignItems: "center" }}>
                 <Text style={{ color: expired ? p.error : p.muted, fontSize: 13.5 }}>{expired ? "已过期" : "有效期，只能用一次"}</Text>
-                <Text style={{ fontFamily: fonts.cute, fontSize: 16, color: expired ? p.error : p.ink }}>{cd?.text}</Text>
+                <Text style={buildPairCountdownTextStyle(expired, p)}>{cd?.text}</Text>
               </View>
               <PocketProgress progress={cd ? cd.ms / total : 0} color={p.primary} />
             </View>

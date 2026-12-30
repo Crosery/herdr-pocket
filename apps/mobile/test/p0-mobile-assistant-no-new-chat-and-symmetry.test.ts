@@ -288,26 +288,24 @@ describe("P0 Track 6 Mobile: Real <AssistantScreen /> header symmetry, zero '开
       const clearDialogs = findNodes(tree, (n) => n.tag === "PocketDialog");
       assert.equal(clearDialogs.length, 0, `dark=${dark}: rendered AssistantScreen must not mount any clear-chat PocketDialog`);
 
-      // 2. Real 3-slot header row has strictly equal left spacer width & right action cluster width
+      // 2. Real 3-slot header row balances left Phone pill slot & right action cluster with equal flex: 1
       const headerRow = findHeaderRow(tree);
       assert.ok(headerRow, `dark=${dark}: expected rendered 3-slot header row with minHeight: 56`);
       const slots = headerRow.children.filter((c): c is RenderedNode => typeof c !== "string");
-      assert.equal(slots.length, 3, `dark=${dark}: header row must render exactly 3 balanced slots [leftSpacer, companion, rightActions]`);
+      assert.equal(slots.length, 3, `dark=${dark}: header row must render exactly 3 balanced slots [leftPhoneSlot, companion, rightActions]`);
 
       const [leftSlot, centerSlot, rightSlot] = slots;
       assert.ok(leftSlot && centerSlot && rightSlot);
 
       const leftStyle = flattenStyle(leftSlot.props.style);
       const rightStyle = flattenStyle(rightSlot.props.style);
-      assert.equal(typeof leftStyle.width, "number", `dark=${dark}: left spacer must declare explicit numeric width`);
-      assert.equal(typeof rightStyle.width, "number", `dark=${dark}: right actions cluster must declare explicit numeric width`);
+      assert.equal(leftStyle.flex, 1, `dark=${dark}: left header slot must use flex: 1 symmetry`);
+      assert.equal(rightStyle.flex, 1, `dark=${dark}: right header slot must use flex: 1 symmetry`);
       assert.equal(
-        leftStyle.width,
-        rightStyle.width,
-        `dark=${dark}: left spacer width (${String(leftStyle.width)}) must strictly equal right cluster width (${String(rightStyle.width)})`,
+        findNodes([leftSlot], (n) => n.tag === "Pressable" && n.props.testID === "mobile-default-home-phone-btn").length,
+        1,
+        `dark=${dark}: left slot must render the single calm 手机 entry pill`,
       );
-      assert.equal(leftSlot.props.pointerEvents, "none", `dark=${dark}: left spacer must be non-interactive`);
-      assert.equal(findNodes([leftSlot], (n) => n.tag === "Pressable" || n.tag === "IconTile").length, 0, `dark=${dark}: left slot must contain 0 buttons`);
 
       // Center slot renders the living companion trigger
       assert.ok(
@@ -315,11 +313,16 @@ describe("P0 Track 6 Mobile: Real <AssistantScreen /> header symmetry, zero '开
         `dark=${dark}: center header slot must render MobileLivingCompanion`,
       );
 
-      // 3. Right slot retains Memory Mesh ("记忆网") + Reminders ("bell") shortcuts and reminder count badge
+      // 3. Right slot retains Memory Mesh ("记忆网") + Reminders ("bell-outline") shortcuts and reminder count badge
       const memoryBtn = findNodes([rightSlot], (n) => n.tag === "Pressable" && n.props.accessibilityLabel === "记忆网");
-      const bellBtn = findNodes([rightSlot], (n) => n.tag === "IconTile" && n.props.icon === "bell");
+      const bellBtn = findNodes(
+        [rightSlot],
+        (n) =>
+          (n.tag === "IconTile" && n.props.icon === "bell") ||
+          (n.tag === "View" && n.props.testID === "mobile-assistant-reminders-btn"),
+      );
       assert.equal(memoryBtn.length, 1, `dark=${dark}: right slot must render 记忆网 button`);
-      assert.equal(bellBtn.length, 1, `dark=${dark}: right slot must render bell reminders IconTile`);
+      assert.equal(bellBtn.length, 1, `dark=${dark}: right slot must render reminders bell shortcut`);
       assert.match(collectText([rightSlot]), /1/, `dark=${dark}: right slot must show reminder badge count`);
     }
   });

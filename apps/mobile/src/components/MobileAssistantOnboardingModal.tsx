@@ -1,16 +1,13 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import {
-  KeyboardAvoidingView, Modal, Platform, Pressable, ScrollView, StyleSheet, TextInput, View,
-} from "react-native";
+import { Modal, Pressable, ScrollView, StyleSheet, TextInput, View } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import * as Haptics from "expo-haptics";
-import { router, usePathname, useSegments } from "expo-router";
+import { usePathname, useSegments } from "expo-router";
+import { mobileRouter as router } from "../lib/routerReadiness";
 import {
-  LIVE_AVATAR_BACKGROUND_HEX,
-  MINIMAL_ONBOARDING_STEPS,
-  PROVIDER_PRESETS,
+  LIVE_AVATAR_BACKGROUND_HEX, MINIMAL_ONBOARDING_STEPS, PROVIDER_PRESETS,
   buildAutoFailoverCandidates,
   buildOnboardingEnginePlan,
   createDefaultLiveAvatarRig,
@@ -62,8 +59,9 @@ import { LiveAvatarDiySheet } from "./LiveAvatarDiySheet";
 import { LiveDynamicAvatar } from "./LiveDynamicAvatar";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 import { MobileLivingCompanion } from "./MobileLivingCompanion";
-import { MobileOnboardingPhoneCard, requestPendingMobilePhoneLaunch } from "./MobileOnboardingPhoneCard";
+import { MobileOnboardingPhoneCard, MobileOnboardingPhoneLaunchHost, requestPendingMobilePhoneLaunch } from "./MobileOnboardingPhoneCard";
 import { PocketButton, PocketSheet, PocketSpinner } from "./pocket";
+import { PocketKeyboardAvoidingView } from "./PocketKeyboardAvoidingView";
 import { Row, RowDivider, Toggle } from "./rows";
 import { HarnessAvatar } from "./ui";
 
@@ -115,6 +113,7 @@ const FirstPaired = process.env.EXPO_PUBLIC_POCKET_FIRST_CHAT === "1"
   ? lazy(async () => ({default:(await import("./first/FirstMobileEntry")).PairedFirstMobileEntry})) : null;
 
 export function MobileAssistantOnboardingModal() {
+  const p = usePalette();
   const hydrated = useSettings((s) => s.hydrated);
   const server = useSettings((s) => s.server);
   const lifecycle = useLive((s) => s.lifecycle);
@@ -141,7 +140,7 @@ export function MobileAssistantOnboardingModal() {
     inAssistantView: isMobileAssistantTabRoute(pathname, segments),
     localDismissed: isLocalAssistantOnboardingDismissed(server),
   });
-  if (!manualOpen && !autoOpen) return null;
+  if (!manualOpen && !autoOpen) return <MobileOnboardingPhoneLaunchHost palette={p} />;
   const original = () => (
     <MobileAssistantOnboardingModalContent
       server={server}
@@ -618,8 +617,8 @@ function MobileAssistantOnboardingModalContent({
       statusBarTranslucent
       onRequestClose={() => void handleSkipOrClose()}
     >
-      <KeyboardAvoidingView
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
+      <PocketKeyboardAvoidingView
+        insideModal
         style={{ flex: 1, backgroundColor: p.dark ? "rgba(0, 0, 0, 0.64)" : "rgba(15, 23, 42, 0.38)", justifyContent: "center", alignItems: "center", paddingHorizontal: space.md, paddingTop: Math.max(insets.top, 16), paddingBottom: Math.max(insets.bottom, 16) }}
       >
         <View style={{ width: "100%", maxWidth: MOBILE_ONBOARDING_CARD_MAX_WIDTH, maxHeight: "90%", borderRadius: 20, backgroundColor: p.surface, borderWidth: 1, borderColor: p.divider, overflow: "hidden", shadowColor: p.shadow, shadowOpacity: p.dark ? 0.55 : 0.16, shadowRadius: 24, shadowOffset: { width: 0, height: 12 }, elevation: 14 }}>
@@ -1374,7 +1373,7 @@ function MobileAssistantOnboardingModalContent({
             )}
           </View>
         </View>
-      </KeyboardAvoidingView>
+      </PocketKeyboardAvoidingView>
 
       <PocketSheet
         visible={hostSheetOpen}

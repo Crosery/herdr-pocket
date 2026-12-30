@@ -31,10 +31,24 @@ export default class EntryAbility extends UIAbility {
         ? cutoutArea.topRect.top + cutoutArea.topRect.height
         : 0;
       const topDip: number = Math.max(sysArea.topRect.height, cutoutTopPx) / density;
-      const bottomDip: number = navArea.bottomRect.height / density;
+      // Cover both gesture navigation pill (TYPE_NAVIGATION_INDICATOR) and classic 3-button nav bar (TYPE_SYSTEM).
+      const bottomPx: number = Math.max(navArea.bottomRect.height, sysArea.bottomRect.height);
+      const bottomDip: number = bottomPx / density;
       PocketHarmonyBridge.getInstance().setSafeArea(topDip, bottomDip);
     } catch (_err) {
       // ignore display metric read errors
+    }
+  }
+
+  private updateKeyboardArea(win: window.Window, area?: window.AvoidArea): void {
+    try {
+      const density: number = Math.max(1, display.getDefaultDisplaySync().densityPixels);
+      const kbArea: window.AvoidArea = area ?? win.getWindowAvoidArea(window.AvoidAreaType.TYPE_KEYBOARD);
+      const heightPx: number = Math.max(0, kbArea.bottomRect.height);
+      const heightDip: number = heightPx / density;
+      PocketHarmonyBridge.getInstance().setKeyboard(heightDip, heightPx > 0);
+    } catch (_err) {
+      // ignore keyboard avoid area read errors
     }
   }
 
@@ -77,10 +91,16 @@ export default class EntryAbility extends UIAbility {
         this.syncWindowChrome(win, isDark);
         win.setWindowLayoutFullScreen(true).catch((_e: BusinessError) => {});
         this.updateSafeArea(win);
-        win.on('avoidAreaChange', (_data: window.AvoidAreaOptions) => {
-          if (this.mainWin) {
-            this.updateSafeArea(this.mainWin);
+        this.updateKeyboardArea(win);
+        win.on('avoidAreaChange', (data: window.AvoidAreaOptions) => {
+          if (!this.mainWin) {
+            return;
           }
+          if (data && data.type === window.AvoidAreaType.TYPE_KEYBOARD) {
+            this.updateKeyboardArea(this.mainWin, data.area);
+            return;
+          }
+          this.updateSafeArea(this.mainWin);
         });
       } catch (_e) {
         // ignore window setup failure

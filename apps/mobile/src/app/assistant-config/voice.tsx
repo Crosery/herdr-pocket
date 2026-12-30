@@ -5,7 +5,8 @@
 import { useEffect, useState } from "react";
 import { ScrollView, View } from "react-native";
 import { Text } from "react-native-paper";
-import { router, Stack } from "expo-router";
+import { Stack } from "expo-router";
+import { mobileRouter as router } from "../../lib/routerReadiness";
 import { useHeaderHeight } from "expo-router/react-navigation";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import type { AssistantConfigView, VoiceOption, VoicePatch, VoiceProviderId } from "@herdr-pocket/protocol";

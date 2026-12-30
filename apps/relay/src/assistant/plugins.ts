@@ -110,7 +110,7 @@ export const PLUGIN_READ_ONLY_TOOLS = new Set([
   "web_search",
   "fetch_webpage",
   "image_prompt_refine",
-  "video_storyboard",
+  "video_storyboard", "video_job_status",
   "sticker_search_library",
   "tts_list_voices",
   "doc_outline_digest",
@@ -1032,6 +1032,8 @@ export interface PluginExecDeps {
   /** Best-effort fire-and-forget cancellation hook for an in-flight host actionChain.run RPC. */
   cancelActionChain?: (deviceId: string, runId?: string) => void;
   imageLease?: import("./imageChat.ts").ImageLease;
+  readUploadedAttachment?: import("./pluginExecControl.ts").UploadedAttachmentReader;
+  userQuery?: string; currentTurnImageAttachmentIds?: readonly string[];
   teaTools?: TeaToolsRuntime | null;
   pluginRuntime?: AssistantPluginRuntime;
 }
@@ -1711,13 +1713,8 @@ export async function executePluginTool(
 
   const sdkRuntime = deps.pluginRuntime ?? getDefaultAssistantPluginRuntime();
   if (sdkRuntime.hasTool(name)) {
-    const sdkRes = await sdkRuntime.executeTool(name, input, deps.plugins, deps.imageLease);
-    if (sdkRes) return {
-      out: sdkRes.out,
-      step: sdkRes.step ?? `调用了 ${name}`,
-      ...(sdkRes.images?.length ? { images: sdkRes.images } : {}),
-      ...(sdkRes.media?.length ? { media: sdkRes.media } : {}),
-    };
+    const sdkRes = await sdkRuntime.executeTool(name, input, deps.plugins, deps.imageLease, { signal: deps.signal, turnId: deps.traceId, strictMediaDelivery: true, readUploadedAttachment: deps.readUploadedAttachment, userQuery: deps.userQuery, currentTurnImageAttachmentIds: deps.currentTurnImageAttachmentIds });
+    if (sdkRes) return { out: sdkRes.out, step: sdkRes.step ?? `调用了 ${name}`, ...(sdkRes.images?.length ? { images: sdkRes.images } : {}), ...(sdkRes.media?.length ? { media: sdkRes.media } : {}) };
   }
 
   return null;

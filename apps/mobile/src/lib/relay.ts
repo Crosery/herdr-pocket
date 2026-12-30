@@ -42,6 +42,7 @@ import { isMockServer, mockLink, mockApi } from "./mock";
 import * as updateMod from "./update";
 import * as assistantMod from "./assistant";
 import { clearMobileAssistantAttachmentCache } from "./assistantAttachments";
+import { clearMobileSessionEventsCache, setMobileSessionEventsCacheScope } from "./mobileSessionEventsCache";
 import { onLinkBack } from "./assistantConfig";
 import { notifyMobileBotRoomChanged, resetMobileBotRoomLiveSync } from "./mobileBotRoomLiveSync";
 import { applog } from "./applog";
@@ -76,12 +77,15 @@ import {
   type MobileSocketReadyState,
 } from "./mobileLinkPriority";
 import {
-  BASELINE_PING_POST_HYDRATION_DELAY_MS,
-  RTT_MEDIAN_WINDOW,
-  computeMobileBackoffMs,
-  createMobileHeartbeatPolicy,
-  createMobileReadCoalescer,
-  createMobileRttTracker,
+  MobileDirectRelayPreferenceTracker, MobileSessionCatchupTracker, computeMobileFastBindRetryDelayMs,
+  isMobileHostReachableViaRelay, isMobileSessionControlMethod, isMobileWanP2pKind,
+  reconcileMobileSnapshotWithDirect, resolveMobileSessionControlTimeoutMs,
+  shouldMobilePreferRelayOverDirect, shouldPreserveMobileDirectAgentsOnEmptyRelayFrame,
+  shouldScheduleMobileFastBindRetry, verifyMobileDirectAgents,
+} from "./sessionSyncHelpers";
+import {
+  BASELINE_PING_POST_HYDRATION_DELAY_MS, RTT_MEDIAN_WINDOW, computeMobileBackoffMs,
+  createMobileHeartbeatPolicy, createMobileReadCoalescer, createMobileRttTracker,
   isTransientRetryableRpc,
   orderDirectOfferAddrs,
   type MobileHeartbeatController,
@@ -455,14 +459,9 @@ export async function revokeDevice(server: string, token: string, id: string): P
 type Pending = { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout>; method?: string; to?: string };
 /** `via`: the direct link carrying it; none means the relay. */
 type Stream = {
-  id: string;
-  to: string;
-  stream: StreamKind;
-  params: unknown;
-  getParams?: () => unknown;
-  onEvent: StreamEvent;
-  onState?: StreamEvent;
-  via?: DirectLink;
+  id: string; to: string; stream: StreamKind; params: unknown; getParams?: () => unknown;
+  onEvent: StreamEvent; onState?: StreamEvent; via?: DirectLink;
+  needsResync?: boolean; bindRetryAttempt?: number; bindRetryTimer?: ReturnType<typeof setTimeout>;
 };
 
 /**
@@ -553,10 +552,14 @@ class SocketLink implements Link {
   /** True once any inbound frame has arrived on the current socket. */
   private hasReceivedFrame = false;
   /** Direct links by computer id (lib/direct), last winning address, and when to try again. */
-  private direct = new Map<string, DirectLink>();
+  private direct = new Map<string, DirectLink>(); private relayOnlineByHost = new Map<string, boolean>(); private directAgentsBusy = new Set<string>();
   private lastGoodDirectAddr = new Map<string, string>();
   private directTry = new Map<string, DirectAttempt>();
   private suspendedPortalHosts = new Map<string, number>();
+  private sessionCursors?: MobileSessionCatchupTracker;
+  private relayPref?: MobileDirectRelayPreferenceTracker;
+  private cursors() { return (this.sessionCursors ??= new MobileSessionCatchupTracker()); }
+  private pref() { return (this.relayPref ??= new MobileDirectRelayPreferenceTracker()); }
   private readonly dialPool = new DirectDialPool(MAX_DIRECT_DIALS, MAX_QUEUED_DIALS);
   readonly traffic = new TransportTraffic();
 
@@ -567,20 +570,11 @@ class SocketLink implements Link {
     this.server = server;
     this.token = token;
     this.portalCoalescer = new MobileRelayPortalFrameCoalescer({ onFrame: (frame) => this.onFrame(frame) });
-    this.rttTracker = createMobileRttTracker({
-      windowSize: RTT_MEDIAN_WINDOW,
-      maxProbeDurationMs: PONG_WAIT_MS,
-    });
+    this.rttTracker = createMobileRttTracker({ windowSize: RTT_MEDIAN_WINDOW, maxProbeDurationMs: PONG_WAIT_MS });
     this.hb = createMobileHeartbeatPolicy({
-      pongWaitMs: PONG_WAIT_MS,
-      maxMissedPongs: 2,
+      pongWaitMs: PONG_WAIT_MS, maxMissedPongs: 2,
       hasRecentJsStall: () => this.rttTracker.hasRecentJsStall(),
-      sendPing: () => {
-        const sentAt = Date.now();
-        const ok = this.send({ type: "ping", t: sentAt });
-        if (ok) this.rttTracker.onPingSent(sentAt);
-        return ok;
-      },
+      sendPing: () => { const sentAt = Date.now(); const ok = this.send({ type: "ping", t: sentAt }); if (ok) this.rttTracker.onPingSent(sentAt); return ok; },
       onDead: () => {
         applog("warn", "link", `liveness probe timed out, reconnecting immediately`);
         this.reconnectNow();
@@ -704,9 +698,9 @@ class SocketLink implements Link {
     }, delayMs);
   }
 
-  private open() {
+  private open(clearRtt = false) {
     if (this.closed) return;
-    useLive.setState({ link: "connecting", hasSnapshot: false });
+    useLive.setState(clearRtt ? { link: "connecting", hasSnapshot: false, rttMs: null } : { link: "connecting", hasSnapshot: false });
     this.welcomed = false; this.relayStunUrls = []; this.relayBinaryPortal = false;
     this.portalCoalescer.reset();
     this.hasReceivedFrame = false;
@@ -719,7 +713,7 @@ class SocketLink implements Link {
       ws.binaryType = "arraybuffer";
     } catch (e) {
       applog("warn", "link", `WebSocket construction failed: ${(e as Error)?.message ?? String(e)}`);
-      useLive.setState({ link: "offline" });
+      useLive.setState({ link: "offline", rttMs: null });
       if (!this.closed) {
         const delayMs = computeMobileBackoffMs(this.reconnectAttempt++);
         this.retryTimer = setTimeout(() => this.open(), delayMs);
@@ -750,12 +744,13 @@ class SocketLink implements Link {
       for (const s of [...this.streams.values()]) {
         if (s.via) continue;
         if (s.stream === "portal" && (this.suspendedPortalHosts.get(s.to) ?? 0) > 0) continue;
-        this.portalCoalescer.dropStream(s.id);
-        this.streams.delete(s.id);
+        const oldId = s.id; if (s.bindRetryTimer) { clearTimeout(s.bindRetryTimer); s.bindRetryTimer = undefined; }
+        this.portalCoalescer.dropStream(oldId);
+        this.streams.delete(oldId);
         s.id = this.streamId();
+        if (s.stream === "session") { this.cursors().rename(oldId, s.id); s.needsResync = true; }
         this.streams.set(s.id, s);
-        const params = this.formatPortalStreamParams(s, undefined);
-        this.send({ type: "stream_subscribe", id: s.id, to: s.to, stream: s.stream, params });
+        this.send({ type: "stream_subscribe", id: s.id, to: s.to, stream: s.stream, params: this.formatPortalStreamParams(s, undefined) });
       }
       // Baseline ping is intentionally deferred until after welcome / first snapshot hydration completes
       // so cold-start state hydration never inflates initial Relay RTT.
@@ -814,7 +809,7 @@ class SocketLink implements Link {
         this.revoked();
         return;
       }
-      useLive.setState({ link: "offline" });
+      useLive.setState({ link: "offline", rttMs: null });
       this.retryTimer = setTimeout(() => this.open(), delayMs);
       // A token revoked while this phone was away is refused at the HTTP upgrade (401),
       // which a WebSocket only reports as a plain close. Ask the relay so we stop retrying forever.
@@ -848,16 +843,15 @@ class SocketLink implements Link {
     this.appSub?.remove();
     this.appSub = null;
     for (const d of [...this.direct.values()]) d.close();
-    this.direct.clear();
-    this.cancelDials();
-    this.directTry.clear();
+    for (const s of this.streams.values()) if (s.bindRetryTimer) { clearTimeout(s.bindRetryTimer); s.bindRetryTimer = undefined; }
+    this.direct.clear(); this.cancelDials(); this.directTry.clear();
     this.lastGoodDirectAddr.clear(); this.relayStunUrls = [];
     const prevWs = this.ws;
     this.ws = null;
     this.detachWs(prevWs);
     this.failPending("unauthorized", "这台手机的授权已失效，请重新配对");
     clearMobileAssistantAttachmentCache();
-    useLive.setState({ link: "unauthorized", direct: {}, lastError: "这台手机的授权已失效，请重新配对" });
+    useLive.setState({ link: "unauthorized", direct: {}, rttMs: null, lastError: "这台手机的授权已失效，请重新配对" });
   }
 
   private reconnectNow() {
@@ -878,7 +872,7 @@ class SocketLink implements Link {
     // Calls sent on the old socket will never be answered: fail them now so they are asked again on the new one.
     this.failPending("offline", "连接断开了");
     this.notifyRelayStreamsDown("offline", "连接断开了");
-    this.open();
+    this.open(true);
   }
 
   private notifyRelayStreamsDown(code: RpcError["code"], message: string) {
@@ -956,16 +950,22 @@ class SocketLink implements Link {
         break;
       case "snapshot": {
         const live = useLive.getState();
-        const devices = reconcileDeviceMap(live.devices, f.devices);
-        const agents = reconcileAgentsRecord(live.agents, f.agents);
+        const { devices, agents, directRefreshIds } = reconcileMobileSnapshotWithDirect({
+          incomingDevices: f.devices, reconciledDevices: reconcileDeviceMap(live.devices, f.devices),
+          reconciledAgents: reconcileAgentsRecord(live.agents, f.agents), prevAgents: live.agents,
+          direct: this.direct, relayOnlineByHost: (this.relayOnlineByHost ??= new Map()),
+        });
         for (const id of this.directTry.keys()) {
           if (devices[id]?.kind !== "host") this.removeDirect(id);
-          else if (!devices[id].online) this.hostOffline(id);
+          else if (this.relayOnlineByHost?.get(id) === false) this.hostOffline(id);
         }
-        // An identical snapshot keeps every store reference, so subscribers do not rerender.
         const after = useLive.getState();
         if (after.devices !== devices || after.agents !== agents || after.link !== "online" || !after.hasSnapshot) {
           useLive.setState({ devices, agents, link: "online", hasSnapshot: true });
+        }
+        for (const id of directRefreshIds) {
+          const dl = this.direct.get(id);
+          if (dl?.open) verifyMobileDirectAgents<Agent>({ hostId: id, link: dl, isCurrent: () => !this.closed && this.direct.get(id) === dl, busy: (this.directAgentsBusy ??= new Set()), apply: (list) => useLive.setState((s) => { const prev = s.agents[id]; const next = reconcileAgentList(prev, list); return next === prev ? s : { agents: { ...s.agents, [id]: next } }; }) });
         }
         if (!this.baselinePingScheduled) {
           this.baselinePingScheduled = true;
@@ -974,55 +974,67 @@ class SocketLink implements Link {
         this.tryDirectAll(false);
         break;
       }
-      case "device":
-        useLive.setState((s) => ({ devices: { ...s.devices, [f.device.id]: f.device } }));
+      case "device": {
+        if (f.device.kind === "host") (this.relayOnlineByHost ??= new Map()).set(f.device.id, Boolean(f.device.online));
+        const dl = f.device.kind === "host" && !f.device.online ? this.direct.get(f.device.id) : undefined;
+        const stored = dl?.open ? { ...f.device, online: true } : f.device;
+        useLive.setState((s) => ({ devices: { ...s.devices, [f.device.id]: stored } }));
         if (f.device.kind !== "host") this.removeDirect(f.device.id);
-        else if (f.device.online) this.tryDirect(f.device.id, false);
-        else this.hostOffline(f.device.id);
-        break;
-      case "device_removed": {
-        this.removeDirect(f.id);
-        useLive.setState((s) => {
-          const devices = { ...s.devices };
-          const agents = { ...s.agents };
-          const direct = { ...s.direct };
-          delete devices[f.id];
-          delete agents[f.id];
-          delete direct[f.id];
-          return { devices, agents, direct };
-        });
+        else if (f.device.online) { this.tryDirect(f.device.id, false); this.resubscribeHostSessionStreams(f.device.id); }
+        else { this.hostOffline(f.device.id); if (dl?.open) verifyMobileDirectAgents<Agent>({ hostId: f.device.id, link: dl, isCurrent: () => !this.closed && this.direct.get(f.device.id) === dl, busy: (this.directAgentsBusy ??= new Set()), apply: (list) => useLive.setState((s) => { const prev = s.agents[f.device.id]; const next = reconcileAgentList(prev, list); return next === prev ? s : { agents: { ...s.agents, [f.device.id]: next } }; }) }); }
         break;
       }
-      case "agents":
-        useLive.setState((s) => {
-          const prev = s.agents[f.deviceId];
-          const next = reconcileAgentList(prev, f.agents);
-          if (next === prev) return s;
-          return { agents: { ...s.agents, [f.deviceId]: next } };
-        });
+      case "device_removed": {
+        this.relayOnlineByHost?.delete(f.id); this.removeDirect(f.id);
+        useLive.setState((s) => { const devices = { ...s.devices }, agents = { ...s.agents }, direct = { ...s.direct }; delete devices[f.id]; delete agents[f.id]; delete direct[f.id]; return { devices, agents, direct }; });
         break;
+      }
+      case "agents": {
+        const dl = this.direct.get(f.deviceId);
+        if (shouldPreserveMobileDirectAgentsOnEmptyRelayFrame({ incomingCount: f.agents.length, prevCount: useLive.getState().agents[f.deviceId]?.length ?? 0, directOpen: Boolean(dl?.open) })) {
+          verifyMobileDirectAgents<Agent>({ hostId: f.deviceId, link: dl!, isCurrent: () => !this.closed && this.direct.get(f.deviceId) === dl, busy: (this.directAgentsBusy ??= new Set()), apply: (list) => useLive.setState((s) => { const prev = s.agents[f.deviceId]; const next = reconcileAgentList(prev, list); return next === prev ? s : { agents: { ...s.agents, [f.deviceId]: next } }; }) });
+          break;
+        }
+        useLive.setState((s) => { const prev = s.agents[f.deviceId]; const next = reconcileAgentList(prev, f.agents); return next === prev ? s : { agents: { ...s.agents, [f.deviceId]: next } }; });
+        break;
+      }
       case "stream_open": {
         const s = this.streams.get(f.id);
         if (f.error) {
-          const permanent =
-            f.error.code === "not_found" ||
-            f.error.code === "bad_request" ||
-            f.error.code === "forbidden" ||
-            f.error.code === "unsupported";
-          if (permanent) this.streams.delete(f.id);
-          // No entry: the answer is for a stream we already replaced or closed (e.g. re-subscribed under a
-          // new id after reconnecting). Nothing listens to it, so it is not worth a warning ("? stream failed").
-          if (s && f.error.code !== "not_found") {
-            applog("warn", "stream", `${s.stream} stream failed: ${f.error.code}: ${f.error.message}`, { to: s.to });
+          const code = f.error.code;
+          const permanent = code === "bad_request" || code === "forbidden" || code === "unsupported" || (code === "not_found" && s?.stream !== "session");
+          if (permanent) { if (s?.bindRetryTimer) { clearTimeout(s.bindRetryTimer); s.bindRetryTimer = undefined; } this.streams.delete(f.id); }
+          else if (s && code === "not_found") {
+            (s as { transientNotFound?: boolean }).transientNotFound = true;
+            const agKey = s.params && typeof s.params === "object" ? (s.params as { agent?: unknown }).agent : undefined;
+            const ag = typeof agKey === "string" ? (useLive.getState().agents[s.to] ?? []).find((x) => x.key === agKey) : undefined;
+            const attempt = s.bindRetryAttempt ?? 0;
+            if (shouldScheduleMobileFastBindRetry(ag, attempt)) {
+              s.bindRetryAttempt = attempt + 1; if (s.bindRetryTimer) clearTimeout(s.bindRetryTimer);
+              const expectedId = s.id; s.bindRetryTimer = setTimeout(() => { s.bindRetryTimer = undefined; if (!this.closed && s.id === expectedId && this.streams.get(expectedId) === s) this.openStream(s); }, computeMobileFastBindRetryDelayMs(attempt));
+            }
           }
-          s?.onState?.({ status: "error", code: f.error.code, message: f.error.message });
+          if (s && code !== "not_found") applog("warn", "stream", `${s.stream} stream failed: ${code}: ${f.error.message}`, { to: s.to });
+          s?.onState?.({ status: "error", code, message: f.error.message });
         } else {
+          if (s) {
+            if (s.bindRetryTimer) { clearTimeout(s.bindRetryTimer); s.bindRetryTimer = undefined; }
+            s.bindRetryAttempt = 0; s.needsResync = false; (s as { transientNotFound?: boolean }).transientNotFound = false;
+            const sk = f.result && typeof f.result === "object" ? (f.result as { sessionKey?: unknown }).sessionKey : undefined;
+            if (s.stream === "session" && typeof sk === "string" && sk.trim()) this.cursors().setSession(s.id, sk);
+          }
           s?.onState?.({ status: "open", result: f.result });
         }
         break;
       }
       case "stream_event": {
-        this.streams.get(f.id)?.onEvent(f.event);
+        const s = this.streams.get(f.id);
+        if (!s) break;
+        if (s.stream === "session") {
+          if (this.cursors().isLateRawEvent(s.id, f.event)) break;
+          this.cursors().observeRawEvent(s.id, f.event);
+        }
+        s.onEvent(f.event);
         break;
       }
       case "rpc_result": {
@@ -1128,37 +1140,22 @@ class SocketLink implements Link {
     const link = this.direct.get(to);
     const relayRtt = useLive.getState().rttMs;
     const relayOpen = this.ws?.readyState === WebSocket.OPEN;
-    const useDirect = Boolean(link?.open && (!relayOpen || link.canHostStream(stream, relayRtt)));
+    const preferRelay = link ? shouldMobilePreferRelayOverDirect({ relayOpen, hostId: to, link, relayRttMs: relayRtt, stream, relayPref: this.pref() }) : false;
+    const useDirect = Boolean(link?.open && !preferRelay && (!relayOpen || link.canHostStream(stream, relayRtt)));
     const getParams = typeof params === "function" ? (params as () => unknown) : undefined;
     let initialParams: unknown = params;
-    if (getParams) {
-      try {
-        initialParams = getParams();
-      } catch {
-        initialParams = {};
-      }
-    }
-    const entry: Stream = {
-      id: this.streamId(),
-      to,
-      stream,
-      params: initialParams,
-      getParams,
-      onEvent,
-      onState,
-      via: useDirect ? link : undefined,
-    };
+    if (getParams) { try { initialParams = getParams(); } catch { initialParams = {}; } }
+    const entry: Stream = { id: this.streamId(), to, stream, params: initialParams, getParams, onEvent, onState, via: useDirect ? link : undefined };
     this.streams.set(entry.id, entry);
     this.openStream(entry);
     if (!entry.via) this.tryDirect(to, false);
     const unsub: StreamSubscription = () => {
+      if (entry.bindRetryTimer) { clearTimeout(entry.bindRetryTimer); entry.bindRetryTimer = undefined; }
       this.portalCoalescer.dropStream(entry.id);
+      this.cursors().delete(entry.id);
       if (this.streams.get(entry.id) === entry) this.streams.delete(entry.id);
       const attempt = this.directTry.get(to);
-      if (attempt?.retry && !this.subscribed(to)) {
-        clearTimeout(attempt.retry);
-        attempt.retry = undefined;
-      }
+      if (attempt?.retry && !this.subscribed(to)) { clearTimeout(attempt.retry); attempt.retry = undefined; }
       if (entry.via) entry.via.unsubscribe(entry.id);
       else this.send({ type: "stream_unsubscribe", id: entry.id, to });
     };
@@ -1209,9 +1206,9 @@ class SocketLink implements Link {
 
   private formatPortalStreamParams(s: Stream, via?: DirectLink): unknown {
     const rawParams = this.resolveStreamParams(s);
+    if (s.stream === "session") return this.cursors().buildSubscribeParams(s.id, rawParams, Boolean(s.needsResync));
     if (s.stream !== "portal") return rawParams;
-    const relaySupportsBinary = !this.welcomed || this.relayBinaryPortal;
-    return augmentMobilePortalStreamParams(rawParams, via, relaySupportsBinary);
+    return augmentMobilePortalStreamParams(rawParams, via, !this.welcomed || this.relayBinaryPortal);
   }
 
   private openStream(s: Stream) {
@@ -1230,19 +1227,21 @@ class SocketLink implements Link {
   private rehome(to: string) {
     const link = this.direct.get(to);
     const relayRtt = useLive.getState().rttMs;
-    const relayOpen = this.ws?.readyState === WebSocket.OPEN;
+    const relayOpen = isMobileHostReachableViaRelay(this.ws?.readyState === WebSocket.OPEN, this.relayOnlineByHost, to);
     for (const s of [...this.streams.values()]) {
       if (s.to !== to) continue;
-      const target = link?.open && (!relayOpen || link.canHostStream(s.stream, relayRtt)) ? link : undefined;
+      const preferRelay = link ? shouldMobilePreferRelayOverDirect({ relayOpen, hostId: to, link, relayRttMs: relayRtt, stream: s.stream, relayPref: this.pref() }) : false;
+      const target = link?.open && !preferRelay && (!relayOpen || link.canHostStream(s.stream, relayRtt)) ? link : undefined;
       if (s.via === target) continue;
-      this.portalCoalescer.dropStream(s.id);
-      if (s.via) s.via.unsubscribe(s.id);
-      else this.send({ type: "stream_unsubscribe", id: s.id, to });
-      this.streams.delete(s.id);
+      const oldId = s.id; if (s.bindRetryTimer) { clearTimeout(s.bindRetryTimer); s.bindRetryTimer = undefined; }
+      this.portalCoalescer.dropStream(oldId);
+      if (s.via) s.via.unsubscribe(oldId);
+      else this.send({ type: "stream_unsubscribe", id: oldId, to });
+      this.streams.delete(oldId);
       s.id = this.streamId();
+      if (s.stream === "session") { this.cursors().rename(oldId, s.id); s.needsResync = true; }
       s.via = target;
       this.streams.set(s.id, s);
-      // Its viewer reads the page again when the stream reports open (it may have missed something).
       this.openStream(s);
     }
   }
@@ -1274,27 +1273,16 @@ class SocketLink implements Link {
   }
 
   private clearAttemptAuxTimers(t: DirectAttempt) {
-    if (t.healthyResetTimer) {
-      clearTimeout(t.healthyResetTimer);
-      t.healthyResetTimer = undefined;
-    }
-    if (t.burstProbeTimer) {
-      clearTimeout(t.burstProbeTimer);
-      t.burstProbeTimer = undefined;
-    }
+    if (t.healthyResetTimer) { clearTimeout(t.healthyResetTimer); t.healthyResetTimer = undefined; }
+    if (t.burstProbeTimer) { clearTimeout(t.burstProbeTimer); t.burstProbeTimer = undefined; }
   }
 
   private cancelDial(to: string) {
     const t = this.directTry.get(to);
     if (!t) return;
-    clearTimeout(t.retry);
-    t.retry = undefined;
-    if (t.burstProbeTimer) {
-      clearTimeout(t.burstProbeTimer);
-      t.burstProbeTimer = undefined;
-    }
-    t.dial?.abort();
-    t.dial = undefined;
+    clearTimeout(t.retry); t.retry = undefined;
+    if (t.burstProbeTimer) { clearTimeout(t.burstProbeTimer); t.burstProbeTimer = undefined; }
+    t.dial?.abort(); t.dial = undefined;
   }
 
   private cancelDials() {
@@ -1316,9 +1304,22 @@ class SocketLink implements Link {
     }
   }
 
+  private resubscribeHostSessionStreams(to: string) {
+    if (this.closed || this.ws?.readyState !== WebSocket.OPEN) return;
+    for (const s of [...this.streams.values()]) {
+      if (s.to !== to || s.stream !== "session" || s.via || !(s as { transientNotFound?: boolean }).transientNotFound) continue;
+      (s as { transientNotFound?: boolean }).transientNotFound = false;
+      const oldId = s.id; if (s.bindRetryTimer) { clearTimeout(s.bindRetryTimer); s.bindRetryTimer = undefined; }
+      this.streams.delete(oldId);
+      s.id = this.streamId();
+      this.cursors().rename(oldId, s.id); s.needsResync = true;
+      this.streams.set(s.id, s);
+      this.send({ type: "stream_subscribe", id: s.id, to: s.to, stream: s.stream, params: this.formatPortalStreamParams(s, undefined) });
+    }
+  }
+
   private hostOffline(to: string) {
     this.cancelDial(to);
-    // A newly started host may now support one of the transports.
     if (this.directTry.get(to)?.unsupported) this.directTry.delete(to);
   }
 
@@ -1512,10 +1513,11 @@ class SocketLink implements Link {
   private directGone(link: DirectLink) {
     if (this.direct.get(link.to) !== link) return;
     this.direct.delete(link.to);
+    const noRelayRoute = this.ws?.readyState !== WebSocket.OPEN || this.relayOnlineByHost?.get(link.to) === false;
     useLive.setState((s) => {
-      const direct = { ...s.direct };
-      delete direct[link.to];
-      return { direct };
+      const direct = { ...s.direct }; delete direct[link.to];
+      const cur = s.devices[link.to];
+      return noRelayRoute && cur?.online ? { direct, devices: { ...s.devices, [link.to]: { ...cur, online: false } } } : { direct };
     });
     if (this.closed) return;
     const t = this.directTry.get(link.to);
@@ -1621,12 +1623,12 @@ class SocketLink implements Link {
 
   private callOnce(to: string, method: RpcMethod, params: unknown, timeoutMs: number): Promise<unknown> {
     const link = this.direct.get(to);
-    const relayOpen = this.ws?.readyState === WebSocket.OPEN;
+    const hostRelayOpen = isMobileHostReachableViaRelay(this.ws?.readyState === WebSocket.OPEN, this.relayOnlineByHost, to);
     if (!link?.open || method === "direct.offer" || method === "webrtc.offer" || method === "direct.udp_punch") {
       return this.relayCall(to, method, params, timeoutMs);
     }
     const relayRtt = useLive.getState().rttMs;
-    if (relayOpen && link.kind === "webrtc-p2p" && link.isDegradedForInteractive(relayRtt)) {
+    if (hostRelayOpen && (shouldMobilePreferRelayOverDirect({ relayOpen: hostRelayOpen, hostId: to, link, relayRttMs: relayRtt, relayPref: this.pref() }) || (link.kind === "webrtc-p2p" && link.isDegradedForInteractive(relayRtt)))) {
       return this.relayCall(to, method, params, timeoutMs);
     }
     const hasDedupInputId =
@@ -1635,23 +1637,21 @@ class SocketLink implements Link {
     const isSafeRead = SAFE_AGAIN.has(method);
     const canReplayOnRelay = isSafeRead || hasDedupInputId;
     let directTimeoutMs = timeoutMs;
-    if (relayOpen) {
-      if (hasDedupInputId) {
-        directTimeoutMs = Math.min(timeoutMs, MOBILE_DIRECT_INTERACTIVE_FAILOVER_MS);
-      } else if (link.kind === "webrtc-p2p" && isSafeRead) {
-        directTimeoutMs = Math.min(resolveReadRpcWebRtcTimeoutMs(method, timeoutMs, relayOpen, false), MOBILE_DIRECT_READ_FAILOVER_MS);
-      }
+    if (hostRelayOpen) {
+      if (hasDedupInputId) directTimeoutMs = Math.min(timeoutMs, MOBILE_DIRECT_INTERACTIVE_FAILOVER_MS);
+      else if (link.kind === "webrtc-p2p" && isSafeRead) directTimeoutMs = Math.min(resolveReadRpcWebRtcTimeoutMs(method, timeoutMs, hostRelayOpen, false), MOBILE_DIRECT_READ_FAILOVER_MS);
+      else directTimeoutMs = resolveMobileSessionControlTimeoutMs({ kind: link.kind, method, baseTimeoutMs: directTimeoutMs, relayReady: hostRelayOpen });
     }
     const attemptStartedAt = Date.now();
     return link.call(method, params, directTimeoutMs).catch((e: unknown) => {
       if (!(e instanceof DirectError)) throw e;
-      // The link died under a safe read/upload, an idempotent inputId terminal.input, or failed before sending any bytes: replay via relay.
-      if ((e.code === "offline" || e.code === "timeout") && (canReplayOnRelay || !e.uncertain)) {
-        const elapsedMs = Math.max(0, Date.now() - attemptStartedAt);
-        const failoverBudgetMs = Math.max(
-          Math.min(timeoutMs, MOBILE_RPC_MIN_RETRY_BUDGET_MS),
-          timeoutMs - elapsedMs,
-        );
+      const hostRelayNow = isMobileHostReachableViaRelay(this.ws?.readyState === WebSocket.OPEN, this.relayOnlineByHost, to);
+      if (e.code === "timeout" && hostRelayNow && isMobileWanP2pKind(link.kind) && isMobileSessionControlMethod(method)) {
+        this.pref().markPreferRelay(to, link, `timeout:${method}`);
+        this.rehome(to);
+      }
+      if ((e.code === "offline" || e.code === "timeout") && hostRelayNow && (canReplayOnRelay || !e.uncertain)) {
+        const failoverBudgetMs = Math.max(Math.min(timeoutMs, MOBILE_RPC_MIN_RETRY_BUDGET_MS), timeoutMs - Math.max(0, Date.now() - attemptStartedAt));
         return this.relayCall(to, method, params, failoverBudgetMs);
       }
       if (e.code !== "not_found") applog("warn", "rpc", `${method} failed over the direct link: ${e.code}: ${e.message}`, { to });
@@ -1699,6 +1699,7 @@ class SocketLink implements Link {
     this.priorityUnsub?.();
     this.priorityUnsub = null;
     for (const d of [...this.direct.values()]) d.close();
+    for (const s of this.streams.values()) if (s.bindRetryTimer) { clearTimeout(s.bindRetryTimer); s.bindRetryTimer = undefined; }
     this.direct.clear();
     this.cancelDials();
     for (const attempt of this.directTry.values()) this.clearAttemptAuxTimers(attempt);
@@ -1715,7 +1716,8 @@ class SocketLink implements Link {
     this.appSub?.remove();
     this.appSub = null;
     this.failPending("offline", "连接已关闭");
-    this.streams.clear();
+    for (const s of this.streams.values()) if (s.bindRetryTimer) clearTimeout(s.bindRetryTimer);
+    this.streams.clear(); this.sessionCursors?.clear(); this.relayPref?.clear();
     const prevWs = this.ws;
     this.ws = null;
     this.detachWs(prevWs);
@@ -1740,27 +1742,19 @@ export function currentLinkLifetime() {
 
 export function startLink(server: string, token: string) {
   stopLink();
-  currentServerUrl = server;
-  currentAuthToken = token;
+  currentServerUrl = server; currentAuthToken = token; setMobileSessionEventsCacheScope(server);
   current = isMockServer(server) ? mockLink() : new SocketLink(server, token);
   if (isMockServer(server)) {
     void assistantMod.loadAssistant();
     void import("./assistant").then((m) => m.hydrateMobileAssistantOnWelcome?.()).catch(() => {});
-    void import("./mockConfig")
-      .then((m) => applyMobileLifecycleState(m.mockConfig.lifecycle()))
-      .catch(() => {});
+    void import("./mockConfig").then((m) => applyMobileLifecycleState(m.mockConfig.lifecycle())).catch(() => {});
   }
 }
 
 export function stopLink() {
-  linkLifetime.abort();
-  linkLifetime = new AbortController();
-  linkGeneration++;
-  current?.close();
-  current = null;
-  currentServerUrl = null;
-  currentAuthToken = null;
-  mobileLinkPriority.reset(); resetMobileUiStateSyncSession(); clearMobileAssistantAttachmentCache(); resetMobileBotRoomLiveSync(); useLive.getState().reset();
+  linkLifetime.abort(); linkLifetime = new AbortController(); linkGeneration++;
+  current?.close(); current = null; currentServerUrl = null; currentAuthToken = null;
+  mobileLinkPriority.reset(); resetMobileUiStateSyncSession(); clearMobileAssistantAttachmentCache(); clearMobileSessionEventsCache(); setMobileSessionEventsCacheScope(null); resetMobileBotRoomLiveSync(); useLive.getState().reset();
 }
 
 setMobileUiStateSyncTransport({
@@ -1861,7 +1855,9 @@ export function getDirectTransportInfo(to: string): {
 } {
   const link = current instanceof SocketLink ? current.directLink(to) : null;
   const traffic = (current instanceof SocketLink ? current.traffic : new TransportTraffic()).snapshot();
-  const relayRttRaw = useLive.getState().rttMs;
+  const live = useLive.getState();
+  const relayOnline = live.link === "online";
+  const relayRttRaw = relayOnline ? live.rttMs : null;
   const relayRtt = typeof relayRttRaw === "number" && Number.isFinite(relayRttRaw) ? relayRttRaw : null;
   if (link?.open && !(link.kind === "webrtc-p2p" && link.isDegradedForInteractive(relayRtt))) {
     const isRtc = link.kind === "webrtc-p2p";
@@ -1878,7 +1874,7 @@ export function getDirectTransportInfo(to: string): {
     kind: "relay",
     traffic,
     isDirect: false,
-    label: "中继转发",
+    label: relayOnline ? "中继转发" : "中继已断开",
     addr: null,
     rttMs: relayRtt,
   };

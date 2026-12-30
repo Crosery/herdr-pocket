@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Blocks, ChevronLeft, ChevronRight, FlaskConical, Gauge, GraduationCap, Link2, LogOut, Mic, QrCode, RefreshCw, ScrollText, Sliders, Sparkles } from "lucide-react";
 import type { PortalDisplayMode } from "@herdr-pocket/protocol";
 import { ACTION_CHAIN_PLUGIN_ID, PROTOCOL_VERSION, resolveActionChainPluginState } from "@herdr-pocket/protocol";
@@ -55,14 +55,26 @@ const PORTAL_MODES: Array<{ value: PortalDisplayMode; label: string }> = [
   { value: "cascade", label: "叠列" },
 ];
 
+import type { MobileTabId } from "./MobileAppShell";
+
+export interface MobileAssistantSettingsDeepLink {
+  readonly tab: AssistantTab;
+  readonly seq: number;
+  readonly returnTo?: MobileTabId;
+}
+
 export function MobileSettingsTab({
   onPairPhone,
   onConnectRelay,
   onSubPaneChange,
+  assistantDeepLink,
+  onBackToTab,
 }: {
   onPairPhone: () => void;
   onConnectRelay: () => void;
   onSubPaneChange?: (open: boolean) => void;
+  assistantDeepLink?: MobileAssistantSettingsDeepLink | null;
+  onBackToTab?: (tab: MobileTabId) => void;
 }) {
   const server = settingsStore.use((s) => s.server);
   const deviceName = settingsStore.use((s) => s.deviceName);
@@ -88,15 +100,34 @@ export function MobileSettingsTab({
   const activeThemeLabel = getThemePack(themeState.activeId, themeState)?.nameZh ?? "极简纯白";
   const hasUpdate = updateStore.use((s) => !isH5Web() && isDesktopUpdateBadgeVisible(s));
 
-  const [subPane, setSubPaneState] = useState<SubPane>(null);
+  const [subPane, setSubPaneState] = useState<SubPane>(() => (assistantDeepLink ? "assistant" : null));
   const [extTab, setExtTab] = useState<MarketplaceTab>("all");
-  const [assistantTab, setAssistantTab] = useState<AssistantTab>("models");
+  const [assistantTab, setAssistantTab] = useState<AssistantTab>(() => assistantDeepLink?.tab ?? "models");
   const [confirmSignOut, setConfirmSignOut] = useState(false);
+  const deepLinkReturnTabRef = useRef<MobileTabId | null>(assistantDeepLink?.returnTo ?? null);
+  const handledDeepLinkSeqRef = useRef<number>(assistantDeepLink?.seq ?? 0);
+
+  useEffect(() => {
+    if (!assistantDeepLink || assistantDeepLink.seq === handledDeepLinkSeqRef.current) return;
+    handledDeepLinkSeqRef.current = assistantDeepLink.seq;
+    deepLinkReturnTabRef.current = assistantDeepLink.returnTo ?? null;
+    setAssistantTab(assistantDeepLink.tab);
+    setSubPaneState("assistant");
+    onSubPaneChange?.(true);
+  }, [assistantDeepLink, onSubPaneChange]);
 
   const openSubPane = (pane: SubPane, nextExtTab?: MarketplaceTab) => {
     if (pane === "extensions") setExtTab(nextExtTab ?? "all");
+    if (pane !== "assistant") deepLinkReturnTabRef.current = null;
     setSubPaneState(pane);
     onSubPaneChange?.(pane !== null);
+  };
+
+  const handleSubPaneBack = () => {
+    const returnTab = subPane === "assistant" ? deepLinkReturnTabRef.current : null;
+    deepLinkReturnTabRef.current = null;
+    openSubPane(null);
+    if (returnTab && onBackToTab) onBackToTab(returnTab);
   };
 
   if (mobileUiV3) {
@@ -116,7 +147,7 @@ export function MobileSettingsTab({
         : subPane === "experimental"
           ? "实验性功能"
           : subPane === "assistant"
-            ? "小羊助理设置"
+            ? (assistantTab === "memories" ? "小羊记忆" : "小羊助理设置")
             : subPane === "extensions"
               ? "扩展市场"
               : subPane === "display"
@@ -130,7 +161,12 @@ export function MobileSettingsTab({
       <div className="mp-detail-root">
         <div className="mp-detail-header">
           <div className="mp-detail-top">
-            <PocketIconButton size="sm" tooltip="返回设置" onClick={() => openSubPane(null)}>
+            <PocketIconButton
+              size="sm"
+              tooltip={deepLinkReturnTabRef.current ? "返回" : "返回设置"}
+              data-testid="mobile-settings-subpane-back"
+              onClick={handleSubPaneBack}
+            >
               <ChevronLeft size={18} />
             </PocketIconButton>
             <div className="grow truncate" style={{ fontWeight: 800, fontSize: fs(16) }}>{title}</div>

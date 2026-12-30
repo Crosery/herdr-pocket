@@ -6,7 +6,8 @@ const raw = `https://raw.githubusercontent.com/${repo}/main`;
 export const SITE = {
   name: "Atmamis",
   repo,
-  latestVersion: "0.3.46-beta.21",
+  latestVersion: "0.3.46-beta.28",
+  stableVersion: "0.3.45",
   githubUrl: `https://github.com/${repo}`,
   releasesUrl: `https://github.com/${repo}/releases`,
   docsUrl: `https://github.com/${repo}#readme`,
@@ -17,6 +18,8 @@ export const SITE = {
   video: {
     /** HLS, 720p and 1080p60 with stereo AAC audio in 4-second segments. */
     hls: "video/hls/master.m3u8",
+    /** Progressive 720p30 H.264/AAC faststart fallback when HLS is unsupported or stalls. */
+    mp4: "video/intro-720p.mp4",
     poster: "video/intro-poster.webp",
   },
   /** Shown in commands until the visitor enters their own server address. */

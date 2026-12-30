@@ -17,6 +17,7 @@ export type HumanLikenessViolationKind =
   | "premature_bailout"
   | "servile_or_robot_persona"
   | "empty_or_placeholder_fallback"
+  | "engineering_jargon_leak"
   | "emoji_violation"
   | "rigid_bullet_wall"
   | "flat_sentence_cadence";
@@ -139,6 +140,19 @@ const EMPTY_OR_PLACEHOLDER_FALLBACK_PATTERNS: ReadonlyArray<{ re: RegExp; penalt
   },
 ];
 
+const ENGINEERING_JARGON_LEAK_PATTERNS: ReadonlyArray<{ re: RegExp; penalty: number; guidance: string }> = [
+  {
+    re: /(?:核查工具|真实回执|执行回执|工具核查|未落盘|还没有落盘|落盘可自动触发|可自动触发且时间一致|口头停止跟进|委托记录|调用对应领域|调用工具去查|工具实查)/g,
+    penalty: 35,
+    guidance: "禁止把工程内部术语或系统自训黑话直接输出给用户；应按具体对象和真实存储时间用人话直说事实。",
+  },
+  {
+    re: /\b(?:list_calendar_tasks|create_calendar_task|update_calendar_task|delete_calendar_task|batch_create_calendar_tasks|set_reminder|cancel_reminder|list_reminders|read_logs|read_agent|list_agents|browser_act|browser_run|image_generate|video_generate|video_job_status|tts_speak|notify_owner)\b/g,
+    penalty: 30,
+    guidance: "禁止在面向用户的正文或忙态文案里直接暴露内部 snake_case 工具名。",
+  },
+];
+
 const EMOJI_RE = /\p{Extended_Pictographic}/gu;
 
 function clampScore(value: number): number {
@@ -211,6 +225,7 @@ export function evaluateHumanLikeness(text: string, opts: HumanLikenessOptions =
   collect(ROBOTIC_SELF_AUDIT_PATTERNS, "robotic_self_audit", "naturalness");
   collect(PREMATURE_BAILOUT_PATTERNS, "premature_bailout", "completenessTone");
   collect(SERVILE_OR_ROBOT_PERSONA_PATTERNS, "servile_or_robot_persona", "personaFidelity");
+  collect(ENGINEERING_JARGON_LEAK_PATTERNS, "engineering_jargon_leak", "naturalness");
 
   const emojis = trimmed.match(EMOJI_RE);
   if (emojis && emojis.length > 0) {
@@ -261,7 +276,8 @@ export function evaluateHumanLikeness(text: string, opts: HumanLikenessOptions =
       v.kind === "premature_bailout" ||
       v.kind === "compliance_disclaimer" ||
       v.kind === "servile_or_robot_persona" ||
-      v.kind === "empty_or_placeholder_fallback",
+      v.kind === "empty_or_placeholder_fallback" ||
+      v.kind === "engineering_jargon_leak",
   );
 
   return {

@@ -765,8 +765,34 @@ describe("v0.3.47-beta.1 Part 3: AssistantView scroll, streaming markdown, porta
       assert.ok(viewHtml.includes("Completed summary paragraph."));
       assert.ok(viewHtml.includes("chat-stream-caret"));
       assert.ok(viewHtml.includes('data-testid="assistant-thinking-trace"'));
-      assert.ok(viewHtml.includes('data-turn-active="1"'));
+      // When streaming prose has already started, live activity hands off from thinking trace to prose caret (avoiding duplicate spinners).
+      assert.ok(viewHtml.includes('data-turn-active="0"'));
       assert.ok(viewHtml.includes('data-testid="assistant-effort-switcher"'), "AssistantView must render thinking effort switcher");
+
+      // While thinking-only (before streaming prose text arrives), thinking trace keeps data-turn-active="1".
+      assistantStore.set({
+        ...prevAsst,
+        loaded: true,
+        ready: true,
+        busy: true,
+        busyLabel: "整理中",
+        items: [
+          {
+            id: "m-stream-think-only",
+            role: "assistant",
+            ts: 1_700_000_000_000,
+            streaming: true,
+            thinking: "Checking boundary",
+            thinkingStreaming: true,
+            text: "",
+          },
+        ],
+      });
+      const thinkOnlyHtml = renderToStaticMarkup(
+        React.createElement(ToastProvider, null, React.createElement(AssistantView, { onOpenAgent: () => {} })),
+      );
+      assert.ok(thinkOnlyHtml.includes('data-testid="assistant-thinking-trace"'));
+      assert.ok(thinkOnlyHtml.includes('data-turn-active="1"'));
 
       assistantConfigStore.set({
         ...prevCfg,

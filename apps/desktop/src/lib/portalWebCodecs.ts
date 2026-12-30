@@ -44,6 +44,19 @@ export interface WebCodecsQueueWedgeInput {
   hasEverDecoded: boolean;
 }
 
+function isUnsupportedHardwareConfigError(err: unknown): boolean {
+  if (!err) return false;
+  const name = typeof (err as { name?: unknown }).name === "string" ? (err as { name: string }).name : "";
+  const msg =
+    typeof (err as { message?: unknown }).message === "string"
+      ? (err as { message: string }).message
+      : String(err);
+  return (
+    name === "NotSupportedError" ||
+    /unsupported\s+config|not\s+supported|hardware.*decoder.*unavailable|no\s+hardware\s+decoder/i.test(msg)
+  );
+}
+
 /**
  * Pure deterministic queue-wedge detector.
  * Triggers when hardware slots are full for `>= 900ms`, or when first-frame startup
@@ -209,6 +222,8 @@ export class PortalWebCodecsDecoder {
   private waitingForKeySinceMs: number | null = null;
   private lastStructuralKey: Uint8Array | null = null;
   private lastStructuralVps: Uint8Array | null = null;
+  private lastDecoderConfig: { codec: string; description: Uint8Array; codedWidth: number; codedHeight: number } | null = null;
+  private lastKeyframeChunk: PendingChunkEntry | null = null;
   private pendingChunks: PendingChunkEntry[] = [];
   private inFlightMetaByTs = new Map<number, { seq: number; codec: WebCodecsActiveCodec; captureUs: number; decodeStartUs: number; width: number; height: number }>();
 
@@ -397,6 +412,8 @@ export class PortalWebCodecsDecoder {
     this.lastFedSeq = 0;
     this.lastStructuralKey = null;
     this.lastStructuralVps = null;
+    this.lastDecoderConfig = null;
+    this.lastKeyframeChunk = null;
     this.closeDecoder();
   }
 
@@ -413,11 +430,17 @@ export class PortalWebCodecsDecoder {
   }): boolean {
     const DecoderCtor = this.DecoderCtor;
     if (!DecoderCtor) return false;
+    this.lastDecoderConfig = baseConfig;
     this.closeDecoder();
     try {
       const dec = new DecoderCtor({
         output: (frame) => this.handleDecodedFrame(frame),
-        error: () => {
+        error: (err) => {
+          if (this.disposed || this.decoder !== dec) return;
+          if (this.activeCodec === "h264" && this.hwAccel === "prefer-hardware" && isUnsupportedHardwareConfigError(err)) {
+            this.fallbackUnsupportedHardwareToSoftware(this.nowMs());
+            return;
+          }
           this.handleSilentStall("decoder_error_callback", this.nowMs());
         },
       });
@@ -432,10 +455,42 @@ export class PortalWebCodecsDecoder {
       this.decoder = dec;
       this.reconfigures += 1;
       return true;
-    } catch {
+    } catch (err) {
+      if (this.activeCodec === "h264" && this.hwAccel === "prefer-hardware" && isUnsupportedHardwareConfigError(err)) {
+        this.stallsDetected += 1;
+        this.consecutiveStalls = 0;
+        this.hwAccel = "prefer-software";
+        this.lastStallAction = "switch_to_software_h264";
+        return this.configureDecoder(baseConfig);
+      }
       this.handleSilentStall("decoder_configure_threw", this.nowMs());
       return false;
     }
+  }
+
+  private fallbackUnsupportedHardwareToSoftware(now: number): void {
+    this.stallsDetected += 1;
+    this.consecutiveStalls = 0;
+    this.hwAccel = "prefer-software";
+    this.lastStallAction = "switch_to_software_h264";
+    const replayConfig = this.lastDecoderConfig;
+    const replayKey = this.lastKeyframeChunk;
+    const replayDeltas = this.pendingChunks.filter((c) => !c.isKey);
+    this.pendingChunks.length = 0;
+    this.inFlightMetaByTs.clear();
+    this.unansweredSinceMs = null;
+    this.waitingForKey = true;
+    this.waitingForKeySinceMs = null;
+    this.closeDecoder();
+    if (replayConfig && replayKey && this.configureDecoder(replayConfig)) {
+      this.waitingForKey = false;
+      this.submitChunkNow(replayKey);
+      for (const delta of replayDeltas) {
+        this.enqueuePreparedChunk(delta);
+      }
+      return;
+    }
+    this.requestKeyframeThrottled("stall_switch_to_software_h264", now, true);
   }
 
   private enqueuePreparedChunk(entry: PendingChunkEntry): boolean {
@@ -486,10 +541,12 @@ export class PortalWebCodecsDecoder {
       return false;
     }
 
-    // Keyframe fast-forward: drop all stale queued P-frames immediately.
-    if (entry.isKey && this.pendingChunks.length > 0) {
-      this.droppedForBacklog += this.pendingChunks.length;
-      this.pendingChunks.length = 0;
+    if (entry.isKey) {
+      this.lastKeyframeChunk = entry;
+      if (this.pendingChunks.length > 0) {
+        this.droppedForBacklog += this.pendingChunks.length;
+        this.pendingChunks.length = 0;
+      }
     }
 
     if (qSize >= this.maxInFlight || this.pendingChunks.length > 0) {

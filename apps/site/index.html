@@ -8,7 +8,7 @@
       name="description"
       content="Atmamis 把多台电脑上的 Agent（Claude Code、Codex、Gemini、OpenCode……）统一装进 macOS、Windows、Linux、Android、iOS 与 HarmonyOS NEXT 客户端：自托管加密直连、分屏工作台、小羊助理、空间 AI 浏览器与实时硬件遥测。"
     />
-    <meta name="theme-color" content="#F8F7F3" />
+    <meta name="theme-color" content="#F8F7F4" />
     <meta property="og:type" content="website" />
     <meta property="og:title" content="Atmamis" />
     <meta
@@ -185,28 +185,46 @@
         </div>
 
         <div class="hero-last wrap">
-          <section class="handoff" id="handoff" data-scene="ask" aria-labelledby="example-label">
+          <section class="handoff" id="handoff" data-mode="approval" data-scene="initial" aria-labelledby="example-label">
+            <div class="demo-modes">
+              <div class="demo-mode-list" role="tablist" aria-label="网页交互体验">
+                <button type="button" class="demo-mode-btn" role="tab" aria-selected="true" data-demo-mode="approval" data-i18n="hero.mode.approval">
+                  审批确认
+                </button>
+                <button type="button" class="demo-mode-btn" role="tab" aria-selected="false" data-demo-mode="assistant" data-i18n="hero.mode.assistant">
+                  小羊巡检
+                </button>
+                <button type="button" class="demo-mode-btn" role="tab" aria-selected="false" data-demo-mode="terminal" data-i18n="hero.mode.terminal">
+                  终端接管
+                </button>
+                <button type="button" class="demo-mode-btn" role="tab" aria-selected="false" data-demo-mode="headline" data-i18n="hero.mode.headline">
+                  现场改稿
+                </button>
+              </div>
+              <a class="demo-jump" href="#workbench-live" data-i18n="hero.jumpWorkbench">查看完整工作台 ↓</a>
+            </div>
             <div class="hero-spec-bar">
               <span class="demo-origin">
                 <svg class="spec-glyph" viewBox="0 0 16 16" aria-hidden="true">
                   <rect x="2.5" y="3" width="11" height="7.5" rx="1.2" />
                   <path d="M1 12.5h14" />
                 </svg>
-                <span data-i18n="hero.origin">工作电脑</span>
+                <span id="demo-origin-text" data-i18n="hero.origin">workstation</span>
               </span>
-              <span class="demo-context" data-i18n="hero.project">网站首页</span>
+              <span class="demo-context" id="demo-context-text" data-i18n="hero.project">auth/callback.ts</span>
               <span class="demo-tag" id="example-label">
                 <span class="ind-signal" aria-hidden="true"><i></i><i></i><i></i></span>
-                <span data-i18n="hero.demo">接力示例</span>
+                <span id="demo-tag-text" data-i18n="hero.demo">等待确认</span>
               </span>
             </div>
             <div class="demo-copy" aria-live="polite" aria-atomic="true">
-              <h2 class="demo-question">这个首页，换个标题试试？</h2>
-              <p class="demo-reason">直接在这页预览，原稿随时可以换回。</p>
+              <h2 class="demo-question">确认 OAuth state 空参数兼容策略？</h2>
+              <p class="demo-reason">旧回调允许空 state 参数，点击按钮直接体验跨端拍板。</p>
+              <div class="demo-console" id="demo-console">待拍板 · auth/callback.ts&#10;1) 严格校验 state 并拒绝旧令牌（推荐）&#10;2) 开启 7 天兼容过渡期并记录告警</div>
             </div>
             <div class="demo-actions" hidden>
-              <button type="button" id="demo-next" class="demo-go" aria-controls="cover-title"></button>
-              <button type="button" id="demo-back" class="demo-no" aria-controls="cover-title"></button>
+              <button type="button" id="demo-next" class="demo-go" aria-controls="cover-title demo-console"></button>
+              <button type="button" id="demo-back" class="demo-no" aria-controls="cover-title demo-console"></button>
             </div>
             <noscript><a href="#workbench-live">查看工作台</a></noscript>
           </section>
@@ -222,11 +240,15 @@
             <div class="preview-choices" aria-label="手机实拍内容" data-name="name.preview" role="group">
               <button type="button" data-screen="list" aria-pressed="true">
                 <b data-i18n="phone.list">先看谁在等你</b>
-                <span data-i18n="phone.list.desc">各台电脑等你确认的事，集中在列表最上方。</span>
+                <span data-i18n="phone.list.desc">各台电脑的运行状态与待确认事项，一屏汇总。</span>
+              </button>
+              <button type="button" data-screen="assistant" aria-pressed="false">
+                <b data-i18n="phone.assistant">随时问小羊助理</b>
+                <span data-i18n="phone.assistant.desc">汇总多台电脑进展、查记忆设提醒，随时语音通话。</span>
               </button>
               <button type="button" data-screen="detail" aria-pressed="false">
-                <b data-i18n="phone.chat">回到现场回复</b>
-                <span data-i18n="phone.chat.desc">先看上文，再回复消息。文件和终端都在手边。</span>
+                <b data-i18n="phone.chat">回到现场拍板</b>
+                <span data-i18n="phone.chat.desc">直接看上下文与确认卡片，一键回复或切入终端。</span>
               </button>
             </div>
             <div class="preview-tools">
@@ -249,10 +271,10 @@
 
           <figure class="preview-image">
             <div class="preview-screen" aria-live="polite" aria-atomic="true">
-              <img id="phone-image" width="1080" height="2400" hidden alt="" />
+              <img id="phone-image" src="assets/showcase/mobile-list-light.webp" width="780" height="1688" alt="全部电脑与会话列表 · 浅色" />
               <button type="button" hidden id="phone-reload" data-i18n="phone.retry">重新加载</button>
             </div>
-            <figcaption data-i18n="phone.caption">Android 模拟器实拍 · 演示数据</figcaption>
+            <figcaption data-i18n="phone.caption">Atmamis 移动实拍 · 演示数据</figcaption>
           </figure>
         </div>
       </section>
@@ -648,12 +670,12 @@
           </div>
           <div class="dl-meta">
             <span class="dl-ver-pill" id="dl-version-pill">
-              <span data-i18n="dl.stable">稳定版</span><span id="dl-version-number"></span>
+              <span id="dl-channel-label" data-i18n="dl.stable">最新预览版</span><span id="dl-version-number"> v0.3.46-beta.28</span>
             </span>
             <a
               class="dl-meta-link"
               id="dl-notes-link"
-              href="https://github.com/Crosery/herdr-pocket/releases/tag/v0.3.46-beta.21"
+              href="https://github.com/Crosery/herdr-pocket/releases/tag/v0.3.46-beta.28"
               target="_blank"
               rel="noopener"
               data-i18n="dl.notes"
@@ -695,26 +717,26 @@
                   <h3>macOS</h3>
                   <span class="dl-rec-tag" data-i18n="dl.recommended">推荐</span>
                 </div>
-                <div class="dl-system" data-i18n="dl.macos.req">macOS 11 及以上</div>
+                <div class="dl-system" data-i18n="dl.macos.req">macOS 11+ · Apple Silicon (arm64) 与 Intel (x64)</div>
                 <p data-i18n="dl.macos.d">打开「关于本机」查看芯片型号。</p>
                 <div class="dl-card-links">
                   <a
                     class="dl-link is-main"
-                    href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.21/herdr-pocket-0.3.46-beta.21-macos-arm64.dmg"
+                    href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.28/herdr-pocket-0.3.46-beta.28-macos-arm64.dmg"
                     data-asset="-macos-arm64.dmg"
                     target="_blank"
                     rel="noopener"
                   >
-                    <span>Apple Silicon</span><code>.dmg</code>
+                    <span>Apple Silicon (arm64)</span><code>.dmg</code>
                   </a>
                   <a
                     class="dl-link"
-                    href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.21/herdr-pocket-0.3.46-beta.21-macos-x64.dmg"
+                    href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.28/herdr-pocket-0.3.46-beta.28-macos-x64.dmg"
                     data-asset="-macos-x64.dmg"
                     target="_blank"
                     rel="noopener"
                   >
-                    <span>Intel x64</span><code>.dmg</code>
+                    <span>Intel (x64)</span><code>.dmg</code>
                   </a>
                 </div>
                 <p class="dl-tip" data-i18n="dl.macos.tip">打开磁盘映像，把 Atmamis 拖到「应用程序」。</p>
@@ -725,26 +747,26 @@
                   <h3>Windows</h3>
                   <span class="dl-rec-tag" data-i18n="dl.recommended">推荐</span>
                 </div>
-                <div class="dl-system" data-i18n="dl.windows.req">Windows · x64</div>
-                <p data-i18n="dl.windows.d">个人安装选 EXE，集中部署选 MSI。</p>
+                <div class="dl-system" data-i18n="dl.windows.req">Windows 10 / 11 · x64</div>
+                <p data-i18n="dl.windows.d">推荐使用 NSIS 安装向导；如需 MSI 或历史稳定版可在发布页获取。</p>
                 <div class="dl-card-links">
                   <a
                     class="dl-link is-main"
-                    href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.21/herdr-pocket-0.3.46-beta.21-windows-x64-setup.exe"
+                    href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.28/herdr-pocket-0.3.46-beta.28-windows-x64-setup.exe"
                     data-asset="-windows-x64-setup.exe"
                     target="_blank"
                     rel="noopener"
                   >
-                    <span data-i18n="dl.windows.exe">安装向导</span><code>.exe</code>
+                    <span data-i18n="dl.windows.exe">Windows 安装向导 (x64)</span><code>.exe</code>
                   </a>
                   <a
                     class="dl-link"
-                    href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.21/herdr-pocket-0.3.46-beta.21-windows-x64.msi"
+                    href="https://github.com/Crosery/herdr-pocket/releases"
                     data-asset="-windows-x64.msi"
                     target="_blank"
                     rel="noopener"
                   >
-                    <span>MSI</span><code>.msi</code>
+                    <span data-i18n="dl.windows.all">全部版本 / MSI</span><code>Releases</code>
                   </a>
                 </div>
                 <p class="dl-tip" data-i18n="dl.windows.tip">运行安装程序，按向导完成安装。</p>
@@ -755,26 +777,26 @@
                   <h3>Linux</h3>
                   <span class="dl-rec-tag" data-i18n="dl.recommended">推荐</span>
                 </div>
-                <div class="dl-system" data-i18n="dl.linux.req">Linux · x64</div>
-                <p data-i18n="dl.linux.d">Debian 系列选 DEB，其他发行版可试用 AppImage。</p>
+                <div class="dl-system" data-i18n="dl.linux.req">Linux · x64 (AppImage / DEB)</div>
+                <p data-i18n="dl.linux.d">Debian / Ubuntu 选 DEB，其他发行版可直接使用 AppImage。</p>
                 <div class="dl-card-links">
                   <a
                     class="dl-link is-main"
-                    href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.21/herdr-pocket-0.3.46-beta.21-linux-x64.AppImage"
+                    href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.28/herdr-pocket-0.3.46-beta.28-linux-x64.AppImage"
                     data-asset="-linux-x64.AppImage"
                     target="_blank"
                     rel="noopener"
                   >
-                    <span>AppImage</span><code>x64</code>
+                    <span>AppImage (x64)</span><code>.AppImage</code>
                   </a>
                   <a
                     class="dl-link"
-                    href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.21/herdr-pocket-0.3.46-beta.21-linux-x64.deb"
+                    href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.28/herdr-pocket-0.3.46-beta.28-linux-x64.deb"
                     data-asset="-linux-x64.deb"
                     target="_blank"
                     rel="noopener"
                   >
-                    <span>Debian / Ubuntu</span><code>.deb</code>
+                    <span>Debian / Ubuntu (x64)</span><code>.deb</code>
                   </a>
                 </div>
                 <p class="dl-tip" data-i18n="dl.linux.tip">使用 AppImage 时，先在文件属性中允许执行。</p>
@@ -785,17 +807,17 @@
                   <h3>Android</h3>
                   <span class="dl-rec-tag" data-i18n="dl.recommended">推荐</span>
                 </div>
-                <div class="dl-system" data-i18n="dl.android.req">Android · arm64</div>
+                <div class="dl-system" data-i18n="dl.android.req">Android · arm64 APK</div>
                 <p data-i18n="dl.android.d">适用于 64 位 ARM 手机和平板。</p>
                 <div class="dl-card-links">
                   <a
                     class="dl-link is-main"
-                    href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.21/herdr-pocket-0.3.46-beta.21-android-arm64.apk"
+                    href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.28/herdr-pocket-0.3.46-beta.28-android-arm64.apk"
                     data-asset="-android-arm64.apk"
                     target="_blank"
                     rel="noopener"
                   >
-                    <span data-i18n="dl.android.apk">下载 Android 版</span><code>.apk</code>
+                    <span data-i18n="dl.android.apk">下载 Android (arm64)</span><code>.apk</code>
                   </a>
                 </div>
                 <p class="dl-tip" data-i18n="dl.android.tip">在手机上打开安装包。安装后，扫码连接电脑。</p>
@@ -806,17 +828,17 @@
                   <h3>HarmonyOS NEXT</h3>
                   <span class="dl-rec-tag" data-i18n="dl.recommended">推荐</span>
                 </div>
-                <div class="dl-system" data-i18n="dl.harmony.req">HarmonyOS NEXT · arm64</div>
-                <p data-i18n="dl.harmony.d">提供未签名的 HAP，不能直接安装。</p>
+                <div class="dl-system" data-i18n="dl.harmony.req">HarmonyOS NEXT · arm64 HAP</div>
+                <p data-i18n="dl.harmony.d">提供未签名的 Stage 模型 HAP，需配合设备证书签名安装。</p>
                 <div class="dl-card-links">
                   <a
                     class="dl-link is-main"
-                    href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.21/herdr-pocket-0.3.46-beta.21-harmonyos-arm64.hap"
+                    href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.28/herdr-pocket-0.3.46-beta.28-harmonyos-arm64.hap"
                     data-asset="-harmonyos-arm64.hap"
                     target="_blank"
                     rel="noopener"
                   >
-                    <span data-i18n="dl.harmony.hap">下载鸿蒙版</span><code>.hap</code>
+                    <span data-i18n="dl.harmony.hap">下载鸿蒙版 (arm64)</span><code>.hap</code>
                   </a>
                 </div>
                 <p class="dl-tip" data-i18n="dl.harmony.tip">使用与设备匹配的证书签名，再安装到设备。</p>
@@ -827,17 +849,17 @@
                   <h3>iOS</h3>
                   <span class="dl-rec-tag" data-i18n="dl.recommended">推荐</span>
                 </div>
-                <div class="dl-system" data-i18n="dl.ios.req">iOS · arm64</div>
-                <p data-i18n="dl.ios.d">提供未签名的 IPA，不能直接安装。</p>
+                <div class="dl-system" data-i18n="dl.ios.req">iOS · arm64 IPA</div>
+                <p data-i18n="dl.ios.d">提供未签名的 IPA，可使用 AltStore / SideStore 或企业证书签名安装。</p>
                 <div class="dl-card-links">
                   <a
                     class="dl-link is-main"
-                    href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.21/herdr-pocket-0.3.46-beta.21-ios-arm64.ipa"
+                    href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.28/herdr-pocket-0.3.46-beta.28-ios-arm64.ipa"
                     data-asset="-ios-arm64.ipa"
                     target="_blank"
                     rel="noopener"
                   >
-                    <span data-i18n="dl.ios.ipa">下载 iOS 版</span><code>.ipa</code>
+                    <span data-i18n="dl.ios.ipa">下载 iOS 版 (arm64)</span><code>.ipa</code>
                   </a>
                 </div>
                 <p class="dl-tip" data-i18n="dl.ios.tip">使用自己的签名与描述文件，再安装到设备。</p>
@@ -848,12 +870,12 @@
                   <h3 data-i18n="dl.cli.t">Relay &amp; Hostd</h3>
                   <code>CLI</code>
                 </div>
-                <div class="dl-system" data-i18n="dl.cli.req">Relay / Hostd</div>
+                <div class="dl-system" data-i18n="dl.cli.req">Relay / Hostd · 跨平台</div>
                 <p data-i18n="dl.cli.d">在自己的服务器上部署中继，连接工作电脑。</p>
                 <div class="dl-card-links">
                   <a
                     class="dl-link is-main"
-                    href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.21/herdr-pocket-0.3.46-beta.21.tar.gz"
+                    href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.28/herdr-pocket-0.3.46-beta.28.tar.gz"
                     data-asset=".tar.gz"
                     target="_blank"
                     rel="noopener"
@@ -871,7 +893,7 @@
                 <a
                   class="dl-meta-link"
                   id="dl-sums-link"
-                  href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.21/SHA256SUMS"
+                  href="https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.28/SHA256SUMS"
                   target="_blank"
                   rel="noopener"
                 >
@@ -950,7 +972,7 @@
         <div class="vmodal-head">
           <div>
             <strong id="vmodal-title" data-i18n="video.title">Atmamis · 产品宣传片</strong>
-            <span data-i18n="video.sub">产品演示短片</span>
+            <span data-i18n="video.sub">真实产品演示短片 · 1080p60 / 720p 自动回退</span>
           </div>
           <button class="vmodal-close" type="button" data-close-video>
             <span data-i18n="video.close">关闭</span>
@@ -959,9 +981,17 @@
         </div>
         <div class="vmodal-frame" id="video-frame">
           <video id="intro-video" playsinline controls preload="none" poster="video/intro-poster.webp"></video>
-          <p hidden id="video-unavailable" role="status" data-i18n="video.unavailable">
-            影片暂时无法播放。关闭后可以在本页查看实拍画面。
-          </p>
+          <div class="vmodal-status" id="video-status" hidden aria-live="polite">
+            <span class="ind-spin" aria-hidden="true"></span>
+            <span data-i18n="video.loading">正在加载短片…</span>
+          </div>
+          <div hidden id="video-unavailable" role="status">
+            <p data-i18n="video.unavailable">当前网络下短片暂时无法加载。你可以重试播放，或直接浏览本页真实工作台画面。</p>
+            <div class="vmodal-fallback-actions">
+              <button type="button" class="vmodal-fallback-btn" id="video-retry-btn" data-i18n="video.retry">重试播放</button>
+              <button type="button" class="vmodal-fallback-btn is-ghost" id="video-goto-workbench" data-i18n="video.gotoWorkbench">查看工作台实拍</button>
+            </div>
+          </div>
         </div>
       </div>
     </div>

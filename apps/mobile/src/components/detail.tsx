@@ -21,7 +21,7 @@ import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { router } from "expo-router";
+import { mobileRouter as router } from "../lib/routerReadiness";
 import { scheduleAfterMobileInteractions, type MobileInteractionRunner } from "../lib/mobileSessionEventsCache";
 import { resolveV3PrimaryActionTurnKey, shouldNoteV3NaturalEnd } from "../lib/mobileTapPerf";
 import { computeMobilePriorityComposerFit, createPrimaryActionIntentGuard, shouldCondenseWaitingCardForKeyboard, solveMobileBottomBoundary, type PrimaryActionIntent } from "../lib/mobileBottomBoundary";
@@ -140,11 +140,12 @@ import {
   mergeSlashCommands,
   normalizeLeadingBackslashCommand,
   slashCommandIconKind,
-  type SlashIconKind,
 } from "../lib/slashCommands";
+import { mobileSlashGlyph } from "../lib/mobileSlashGlyph";
 import { getMobilePluginSlashCommands, useExtensions } from "../lib/extensions";
 import { filterMobileTerminalQueuedItems, inferMobileFallbackContextLimit, type Row } from "../lib/chatFold";
 import { MobileLightboxModal, type MobileLightboxItem } from "./MobileLightboxModal";
+import { computeMobileComposerViewportBudget } from "../lib/mobileAttachmentPreview";
 import { MobileAttachPickerSheet, MobileAttachmentPreviewStrip, MobileQueuedAttachmentsSummary } from "./MobileComposerAttachments";
 import { MobileModelPickerSheet } from "./MobileModelPickerSheet";
 import { ModelBrandIcon } from "./ModelBrandIcon";
@@ -192,71 +193,6 @@ function getDetailInteractionRunner(): MobileInteractionRunner | undefined {
   return (ReactNative as { InteractionManager?: { runAfterInteractions?: MobileInteractionRunner } }).InteractionManager
     ?.runAfterInteractions;
 }
-
-function mobileSlashGlyph(kind: SlashIconKind): keyof typeof MaterialCommunityIcons.glyphMap {
-  switch (kind) {
-    case "usage":
-      return "gauge";
-    case "context":
-      return "layers-outline";
-    case "help":
-      return "help-circle-outline";
-    case "keyboard":
-      return "keyboard-outline";
-    case "status":
-      return "pulse";
-    case "clear":
-      return "eraser";
-    case "compact":
-      return "arrow-collapse-vertical";
-    case "new":
-      return "plus-circle-outline";
-    case "history":
-      return "history";
-    case "branch":
-      return "source-branch";
-    case "share":
-      return "share-variant-outline";
-    case "exit":
-      return "logout";
-    case "model":
-      return "cpu-64-bit";
-    case "speed":
-      return "lightning-bolt-outline";
-    case "shield":
-      return "shield-check-outline";
-    case "memory":
-      return "brain";
-    case "auth":
-      return "account-check-outline";
-    case "settings":
-      return "cog-outline";
-    case "plan":
-      return "compass-outline";
-    case "review":
-      return "magnify";
-    case "git":
-      return "source-commit";
-    case "mcp":
-      return "power-plug-outline";
-    case "browser":
-      return "web";
-    case "schedule":
-      return "clock-outline";
-    case "workspace":
-      return "folder-open-outline";
-    case "goal":
-      return "target";
-    case "agents":
-      return "robot-outline";
-    case "skill":
-      return "creation-outline";
-    case "custom":
-    default:
-      return "tune-variant";
-  }
-}
-
 
 // ---------------------------------------------------------------------------
 // Terminal
@@ -3396,7 +3332,19 @@ export const Composer = memo(function Composer({
     const openQuestionCallId = openCall?.callId ?? null;
     const telemetry = computeTurnTelemetry(evs, usageData, agent);
     const turnTelemetryKey = `${telemetry.usedPct ?? ""}|${telemetry.contextLimit ?? ""}|${telemetry.contextTokens ?? ""}|${telemetry.cacheHitPct ?? ""}|${telemetry.tps ?? ""}|${telemetry.ttftMs ?? ""}`;
-    const rewindEventCount = rewindOpen ? evs.length : 0;
+    let rewindEventCount = 0;
+    if (rewindOpen) {
+      let h = 2166136261 ^ evs.length;
+      const sk = agent.sessionKey ?? "";
+      for (let i = 0; i < sk.length; i += 1) h = Math.imul(h ^ sk.charCodeAt(i), 16777619);
+      for (let i = 0; i < evs.length; i += 1) {
+        const ev = evs[i]!;
+        const id = ev.id;
+        for (let j = 0; j < id.length; j += 1) h = Math.imul(h ^ id.charCodeAt(j), 16777619);
+        h = Math.imul(h ^ (ev.ts & 0xffffffff), 16777619);
+      }
+      rewindEventCount = (h >>> 0) || 1;
+    }
     const prev = liveSummaryCacheRef.current;
     if (
       prev &&
@@ -3500,11 +3448,16 @@ export const Composer = memo(function Composer({
     [agent.key, rewindEventCount, rewindOpen],
   );
   const {
-    visible: mobileRewindTurns, selected: selectedRewindTurn, priorCount: mobileRewindPriorCount,
-    stepsBack: mobileRewindStepsBack, noMatch: rewindNoMatch,
+    visible: mobileRewindTurns, selected: rawSelectedRewindTurn, priorCount: mobileRewindPriorCount,
+    stepsBack: mobileRewindStepsBack, noMatch: rawRewindNoMatch,
   } = useMemo(() => rewindSelection(mobileRewindChronTurns, rewindQuery, rewindSelectedId),
     [mobileRewindChronTurns, rewindQuery, rewindSelectedId]);
-  const canReset = isKnownAgentHarness(agent.harness) && !rewindNoMatch;
+  const selectedTurnStale = Boolean(
+    rewindSelectedId && !mobileRewindChronTurns.some((t) => t.eventId === rewindSelectedId),
+  );
+  const selectedRewindTurn = selectedTurnStale ? null : rawSelectedRewindTurn;
+  const rewindNoMatch = rawRewindNoMatch || selectedTurnStale;
+  const canReset = isKnownAgentHarness(agent.harness) && !rewindNoMatch && Boolean(!rewindSelectedId || selectedRewindTurn);
 
   const handleMobileResumePick = useCallback(async (item: RestorableSession) => {
     if (item.source === "live" && item.liveAgentKey) {
@@ -3514,13 +3467,18 @@ export const Composer = memo(function Composer({
     }
     setResumeBusyId(item.id);
     try {
+      const canReplaceInPlace = agent.source === "hc" && agent.status !== "working" && agent.status !== "blocked";
       const res = await call(agent.deviceId, "restore.resume", {
         id: item.id,
         ...(item.address ? { address: item.address } : {}),
         ...(item.sessionKey ? { sessionKey: item.sessionKey } : {}),
         ...(agent.where ? { space: agent.where.split(" / ")[0]?.trim() || undefined } : {}),
-        ...(agent.source === "hc" && agent.status !== "working"
-          ? { targetAddress: agent.localId, replaceTarget: true }
+        ...(canReplaceInPlace
+          ? {
+              targetAddress: agent.localId,
+              replaceTarget: true,
+              ...(agent.sessionKey ? { expectedTargetSessionKey: agent.sessionKey } : {}),
+            }
           : {}),
       });
       if (res.resumed[0]?.agent) {
@@ -3540,10 +3498,15 @@ export const Composer = memo(function Composer({
     } finally {
       setResumeBusyId(null);
     }
-  }, [agent.deviceId]);
+  }, [agent.deviceId, agent.localId, agent.sessionKey, agent.source, agent.status, agent.where]);
 
   const handleMobileRewindConfirm = useCallback(async (rewindMode: RewindMode) => {
-    if (rewindBusy || (rewindMode === "context_reset_replay" && !canReset) || (rewindMode === "native_undo" && rewindNoMatch)) return;
+    if (rewindBusy) return;
+    if (rewindSelectedId && !selectedRewindTurn) {
+      setToast("目标消息已变化或不存在，请重新选择回退点");
+      return;
+    }
+    if ((rewindMode === "context_reset_replay" && !canReset) || (rewindMode === "native_undo" && rewindNoMatch)) return;
     setRewindBusy(true);
     const replayText =
       rewindMode === "context_reset_replay" && selectedRewindTurn
@@ -3553,6 +3516,8 @@ export const Composer = memo(function Composer({
       const res = await call(agent.deviceId, "session.rewind", {
         agent: agent.key,
         mode: rewindMode,
+        ...(agent.sessionKey ? { expectedSessionKey: agent.sessionKey } : {}),
+        ...(typeof agent.programPid === "number" ? { expectedProgramPid: agent.programPid } : {}),
         ...(rewindMode === "native_tui" && agyVersion ? { agyVersion } : {}),
         ...(selectedRewindTurn ? { messageText: replayText ?? selectedRewindTurn.text, targetEventId: selectedRewindTurn.eventId } : {}),
         ...(rewindMode === "native_undo" && mobileRewindCap.supportsUndoSteps ? { undoSteps: mobileRewindStepsBack } : {}),
@@ -4135,6 +4100,18 @@ export const Composer = memo(function Composer({
     [bottomInset, height, keyboardHeight, keyboardOpen, mobileUiV3, showWaitingCard, totalQueued],
   );
 
+  const composerViewportBudget = useMemo(
+    () =>
+      computeMobileComposerViewportBudget({
+        windowHeight: height,
+        keyboardOpen,
+        keyboardHeight,
+        textScale,
+        attachmentCount: pictures.length,
+      }),
+    [height, keyboardHeight, keyboardOpen, pictures.length, textScale],
+  );
+
   return (
     <View style={{ flexShrink: 0, paddingBottom: composerBoundary.composerBottomMargin, paddingTop: space.xs }}>
       {mode === "terminal" && !boxOnly ? direct.input : null}
@@ -4200,6 +4177,14 @@ export const Composer = memo(function Composer({
           busy={sending}
           onKey={(k) => press(k)}
           onPickChoice={(choice, all, multiSelect) => {
+            if (
+              (agent.interaction?.kind === "permission" || agent.interaction?.kind === "auth") &&
+              Array.isArray(agent.interaction.choices) &&
+              agent.interaction.choices.length > 0 &&
+              !agent.interaction.choices.some((c) => c.key === choice.key && c.label === choice.label)
+            ) {
+              return;
+            }
             const keys = buildChoiceSelectKeys({
               entries: all,
               targetKey: choice.key,
@@ -4560,6 +4545,7 @@ export const Composer = memo(function Composer({
           attachments={pictures}
           padLeft={padLeft}
           padRight={padRight}
+          compact={composerViewportBudget.compactAttachments}
           onPreviewImage={(_list, i) => openPicturesLightbox(pictures, i)}
           onRemove={(id) => {
             setPictures((cur) => {
@@ -4947,7 +4933,7 @@ export const Composer = memo(function Composer({
         });
         const v3Scale = Math.min(1.6, Math.max(0.85, textScale));
         const v3LineH = Math.round(24 * v3Scale);
-        const v3MaxH = v3Expanded ? Math.max(v3LineH * 6 + 16, Math.min(280, Math.round(composerBoundary.maxComposerInputHeight * 1.6))) : Math.max(v3LineH + 16, Math.min(v3LineH * 6 + 16, composerBoundary.maxComposerInputHeight));
+        const v3MaxH = v3Expanded ? Math.max(v3LineH * 6 + 16, Math.min(280, Math.round(composerBoundary.maxComposerInputHeight * 1.6))) : Math.max(v3LineH + 16, Math.min(v3LineH * 6 + 16, composerBoundary.maxComposerInputHeight, composerViewportBudget.inputMaxHeight));
         const v3PlusActions: SheetAction[] = [
           { key: "image", label: "添加图片", sub: pictures.length ? `已选 ${pictures.length}/${PUT_LIMITS.files} 个附件` : "从相册选取并随消息发送", icon: "image-outline", disabled: !online || picking, deferForNativeModal: true, onPress: attach },
           { key: "file", label: "添加文件", sub: "PDF、代码、文档、压缩包等任意文件", icon: "file-plus-outline", disabled: !online || picking, deferForNativeModal: true, onPress: attachFiles },
@@ -5050,8 +5036,8 @@ export const Composer = memo(function Composer({
           onSubmitEditing={mode === "terminal" ? send : undefined}
           style={
             mode === "chat"
-              ? // Grows to about six lines, then scrolls.
-                { fontFamily: fonts.body, fontSize: 15.5 * textScale, color: p.ink, minHeight: 44, maxHeight: Math.round(15.5 * textScale * 1.4 * 6) + 18, paddingHorizontal: 10, paddingTop: 10, paddingBottom: 8 }
+              ? // Dynamically caps height when keyboard/attachments are active so chat remains readable.
+                { fontFamily: fonts.body, fontSize: 15.5 * textScale, color: p.ink, minHeight: 44, maxHeight: composerViewportBudget.inputMaxHeight, paddingHorizontal: 10, paddingTop: keyboardOpen ? 7 : 10, paddingBottom: keyboardOpen ? 5 : 8, textAlignVertical: "top" }
               : { flex: 1, minWidth: 0, fontFamily: fonts.mono, fontSize: 14, color: p.ink, maxHeight: 120, paddingVertical: 9 }
           }
           accessibilityLabel="发送给 agent 的内容"

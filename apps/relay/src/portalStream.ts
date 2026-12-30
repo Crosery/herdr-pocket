@@ -494,7 +494,7 @@ export interface PortalStreamManagerDeps {
     timeoutMs?: number,
     signal?: AbortSignal,
   ) => Promise<RpcResult<M>>;
-  isHostDevice: (deviceId: string) => boolean;
+  isHostDevice: (deviceId: string, auth?: Device | "admin") => boolean;
   isHostOnline: (deviceId: string) => boolean;
   isViewerValid: (viewerId: string) => boolean;
   onEvent?: (ev: EventInput) => void;
@@ -760,7 +760,7 @@ export class PortalStreamManager {
       }
     }
 
-    if (!this.deps.isHostDevice(deviceId)) {
+    if (!this.deps.isHostDevice(deviceId, auth)) {
       sendStreamError(res, 404, "not_found", "目标宿主机不存在");
       return;
     }

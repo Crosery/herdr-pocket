@@ -19,7 +19,6 @@ import { extractBearerToken, readHttpJson } from "./httpAuth.ts";
 import {
   OAuthStore,
   OAuthStoreError,
-  hashOAuthSecret,
   type OAuthAccountRecord,
   type OAuthIdentityRecord,
   type OAuthProvider,
@@ -37,9 +36,9 @@ export const CANONICAL_DEEP_LINK_CALLBACK = "herdrpocket://auth/callback";
 const CONTROLLED_DEEP_LINK_CALLBACKS = new Set<string>([
   CANONICAL_DEEP_LINK_CALLBACK,
   "herdr-pocket://auth/callback",
+  "atmamis://auth/callback",
 ]);
 const MAX_JWKS_CACHE_ENTRIES = 16;
-const MAX_PENDING_CLIENT_REDIRECTS = 2_048;
 
 const DEFAULT_ENDPOINTS = {
   githubAuthorize: "https://github.com/login/oauth/authorize",
@@ -172,8 +171,13 @@ export function validateOAuthRedirectUri(
   if (publicUrl) {
     try {
       const pub = new URL(publicUrl);
-      const sameOriginCallback = `${pub.origin}${pub.pathname.replace(/\/+$/, "")}/v1/auth/oauth/${provider}/callback`;
-      if (normalized === sameOriginCallback) return normalized;
+      const pubBase = pub.pathname.replace(/\/+$/, "");
+      const sameOriginAllowed = [
+        `${pub.origin}${pubBase}/v1/auth/oauth/${provider}/callback`,
+        `${pub.origin}${pubBase}/app/auth-return`,
+        `${pub.origin}${pubBase}/h5/auth-return`,
+      ];
+      if (sameOriginAllowed.includes(normalized)) return normalized;
     } catch {
       // ignore invalid publicUrl
     }
@@ -303,7 +307,6 @@ export class OAuthAccountsService {
   private readonly jwksCacheTtlMs: number;
   private readonly jwksFetchTimeoutMs: number;
   private readonly jwksCache = new Map<string, JwksCacheEntry>();
-  private readonly pendingClientRedirects = new Map<string, { readonly uri: string; readonly expiresAt: number }>();
   private readonly now: () => number;
 
   constructor(opts: OAuthAccountsOptions) {
@@ -374,12 +377,12 @@ export class OAuthAccountsService {
       codeVerifier,
       nonce,
       redirectUri,
+      ...(validatedClientRedirect && validatedClientRedirect !== defaultRedirect
+        ? { clientRedirectUri: validatedClientRedirect }
+        : {}),
       linkAccountId: params.linkAccountId,
       expiresAt,
     });
-    if (validatedClientRedirect && validatedClientRedirect !== defaultRedirect) {
-      this.rememberClientRedirect(state, validatedClientRedirect, expiresAt, nowMs);
-    }
 
     const ep = this.ep();
     const authUrl = new URL(provider === "github" ? ep.githubAuthorize : ep.googleAuthorize);
@@ -404,7 +407,13 @@ export class OAuthAccountsService {
   /** Completes the OAuth 2.0 / OIDC callback, validates PKCE/state/nonce/email, and mints a control-plane session. */
   async completeCallback(
     provider: OAuthProvider,
-    params: { readonly code: string; readonly state: string; readonly redirectUri?: string; readonly codeVerifierCheck?: string },
+    params: {
+      readonly code: string;
+      readonly state: string;
+      readonly redirectUri?: string;
+      readonly clientRedirectUriCheck?: string;
+      readonly codeVerifierCheck?: string;
+    },
   ): Promise<{
     readonly sessionToken: string;
     readonly expiresAt: number;
@@ -414,6 +423,7 @@ export class OAuthAccountsService {
     readonly identities: readonly OAuthIdentityRecord[];
     readonly authPlane: "control_plane";
     readonly canDecryptE2eeContent: false;
+    readonly clientRedirectUri?: string;
   }> {
     if (!this.isProviderEnabled(provider)) {
       throw new OAuthAccountError(503, "oauth_provider_disabled", `OAuth provider "${provider}" is not configured`);
@@ -430,6 +440,9 @@ export class OAuthAccountsService {
     }
     if (params.redirectUri && params.redirectUri.trim() !== stateRec.redirectUri) {
       throw new OAuthAccountError(400, "redirect_uri_mismatch", "callback redirect_uri does not match authorization request");
+    }
+    if (stateRec.clientRedirectUri && params.clientRedirectUriCheck && params.clientRedirectUriCheck !== stateRec.clientRedirectUri) {
+      throw new OAuthAccountError(400, "redirect_uri_mismatch", "callback client_redirect_uri cannot override state-bound target");
     }
     if (params.codeVerifierCheck !== undefined) {
       const expectedChallenge = computePkceS256Challenge(stateRec.codeVerifier);
@@ -466,6 +479,7 @@ export class OAuthAccountsService {
       identities,
       authPlane: "control_plane",
       canDecryptE2eeContent: false,
+      ...(stateRec.clientRedirectUri ? { clientRedirectUri: stateRec.clientRedirectUri } : {}),
     };
   }
 
@@ -629,22 +643,23 @@ export class OAuthAccountsService {
         const rawState = url.searchParams.get("state") ?? "";
         const rawRedirectParam =
           url.searchParams.get("redirect_uri") ?? url.searchParams.get("client_redirect_uri") ?? undefined;
-        let clientRedirectTarget: string | undefined;
+        let queryClientRedirect: string | undefined;
         let callbackRedirectCheck: string | undefined;
         if (rawRedirectParam !== undefined) {
           const validated = validateOAuthRedirectUri(rawRedirectParam, provider, this.config, pubUrl);
           if (validated === sameOriginCallback) callbackRedirectCheck = validated;
-          else clientRedirectTarget = validated;
+          else queryClientRedirect = validated;
         }
 
         const result = await this.completeCallback(provider, {
           code: url.searchParams.get("code") ?? "",
           state: rawState,
           redirectUri: callbackRedirectCheck,
+          clientRedirectUriCheck: queryClientRedirect,
           codeVerifierCheck: url.searchParams.get("code_verifier") ?? undefined,
         });
-        const pendingTarget = this.takeClientRedirect(rawState, this.now());
-        if (!clientRedirectTarget && pendingTarget) clientRedirectTarget = pendingTarget;
+        // State-bound clientRedirectUri (persisted in SQLite oauth_states) is authoritative and survives restarts.
+        const clientRedirectTarget = result.clientRedirectUri ?? queryClientRedirect;
 
         if (clientRedirectTarget) {
           // Deliver session via URL fragment (#...) so tokens never appear in server access logs or Referer headers.
@@ -653,6 +668,7 @@ export class OAuthAccountsService {
             provider: result.provider,
             tenantId: result.tenantId,
             expiresAt: String(result.expiresAt),
+            ...(rawState ? { state: rawState } : {}),
           });
           res.writeHead(302, {
             Location: `${clientRedirectTarget}#${fragment.toString()}`,
@@ -664,7 +680,8 @@ export class OAuthAccountsService {
           res.end();
           return true;
         }
-        sendJson(res, 200, result);
+        const { clientRedirectUri: _omitRedirect, ...jsonResult } = result;
+        sendJson(res, 200, jsonResult);
       } catch (err) {
         this.sendError(res, err);
       }
@@ -716,27 +733,6 @@ export class OAuthAccountsService {
     }
 
     return false;
-  }
-
-  private rememberClientRedirect(rawState: string, uri: string, expiresAt: number, nowMs: number): void {
-    for (const [k, v] of this.pendingClientRedirects) {
-      if (v.expiresAt <= nowMs) this.pendingClientRedirects.delete(k);
-    }
-    while (this.pendingClientRedirects.size >= MAX_PENDING_CLIENT_REDIRECTS) {
-      const oldest = this.pendingClientRedirects.keys().next().value;
-      if (oldest === undefined) break;
-      this.pendingClientRedirects.delete(oldest);
-    }
-    this.pendingClientRedirects.set(hashOAuthSecret(rawState), { uri, expiresAt });
-  }
-
-  private takeClientRedirect(rawState: string, nowMs: number): string | undefined {
-    const trimmed = rawState.trim();
-    if (!trimmed) return undefined;
-    const key = hashOAuthSecret(trimmed);
-    const rec = this.pendingClientRedirects.get(key);
-    this.pendingClientRedirects.delete(key);
-    return rec && rec.expiresAt > nowMs ? rec.uri : undefined;
   }
 
   private sendError(res: ServerResponse, err: unknown): void {

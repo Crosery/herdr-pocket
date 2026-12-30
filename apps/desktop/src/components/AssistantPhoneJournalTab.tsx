@@ -1,11 +1,10 @@
 import { useMemo } from "react";
-import { ArrowLeft, ExternalLink } from "lucide-react";
+import { ArrowLeft } from "lucide-react";
 import { assistantPhoneStore } from "../lib/assistantPhoneState";
 import { assistantSourcesStore } from "../lib/assistantSourcesStore";
-import { classifyLinkUrl, openChatOrDocUrl } from "../lib/inAppLinkRouter";
 import { briefKey } from "../lib/phoneInbox";
 import { taskBoardStore, type UpstreamFeed } from "../lib/taskBoardStore";
-import { PocketButton, PocketIconButton } from "./PocketUI";
+import { PocketIconButton } from "./PocketUI";
 import "../styles/phone-sources.css";
 
 type Source = { id: string; name: string; enabled: boolean; linkedFeedId?: string; lastError?: string };
@@ -31,13 +30,6 @@ export function usePhoneBriefs(assistantId: string): ReturnType<typeof journalFe
   return useMemo(() => sources && feeds ? journalFeed(sources, feeds).news : [], [sources, feeds]);
 }
 
-function originalLink(value?: string) {
-  const link = classifyLinkUrl(value ?? "");
-  if (link.kind !== "http" || !/^https?:\/\/[^/\\\s]/i.test(link.url)) return null;
-  const url = new URL(link.url);
-  return url.username || url.password ? null : url;
-}
-
 export function PhoneBriefDetail({ brief, onBack }: {
   brief: ReturnType<typeof journalFeed>["news"][number];
   onBack: () => void;
@@ -47,7 +39,6 @@ export function PhoneBriefDetail({ brief, onBack }: {
   const key = briefKey(brief);
   const current = usePhoneBriefs(assistantId).find(entry => briefKey(entry) === key);
   const item = current?.item;
-  const link = originalLink(item?.url);
   return (
     <section className="ap-page rd-panel phone-brief" data-testid="phone-brief-detail">
       <div className="ap-page-head">
@@ -64,19 +55,6 @@ export function PhoneBriefDetail({ brief, onBack }: {
               <time>{new Date(item.publishedAt).toLocaleString()}</time>
             )}
             {item.summary && <p>{item.summary}</p>}
-            {link && (
-              <PocketButton
-                className="phone-brief-open"
-                variant="ghost"
-                data-testid="phone-brief-original"
-                title={link.href}
-                onClick={event => openChatOrDocUrl(link.href, { title: item.title, event })}
-              >
-                <ExternalLink size={14} aria-hidden="true" />
-                打开原文
-                <span className="truncate">{link.host}</span>
-              </PocketButton>
-            )}
           </article>
         ) : <p className="ap-note">这条订阅已不可用</p>}
       </div>

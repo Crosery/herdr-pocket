@@ -446,7 +446,8 @@ function PortalMiniCard({
     let lastSeq = -1;
     let latestFrameMeta: PortalFramePayload | undefined = frame;
     const samples: number[] = [];
-    latestSourceRef.current = bitmapCacheRef.current.get(itemCompositeKey) ?? null;
+    const pipCacheKey = `${itemCompositeKey}\u0000${item.windowId ?? ""}`;
+    latestSourceRef.current = bitmapCacheRef.current.get(pipCacheKey) ?? null;
     const draw = () => {
       const src = latestSourceRef.current;
       if (!src || !width || !height) return;
@@ -482,7 +483,7 @@ function PortalMiniCard({
     const queue = createLatestFrameQueue(decodePreview, (decodedFrame, bitmap) => {
       latestFrameMeta = decodedFrame;
       latestSourceRef.current = bitmap;
-      putBitmapCache(bitmapCacheRef.current, itemCompositeKey, bitmap);
+      putBitmapCache(bitmapCacheRef.current, pipCacheKey, bitmap);
       draw();
       if (width && height) samples.push(performance.now());
     });
@@ -507,7 +508,7 @@ function PortalMiniCard({
       setStageRect(null);
       setPipFps(0);
     };
-  }, [bitmapCacheRef, collapsed, hasStreamFrame, item.hostId, item.id, visible]);
+  }, [bitmapCacheRef, collapsed, hasStreamFrame, item.hostId, item.id, item.windowId, visible]);
 
   const activeHtml = htmlPreview?.key === htmlKey ? htmlPreview : null;
   const activeImg = imgPreview?.portalId === item.id ? imgPreview : null;
@@ -518,7 +519,7 @@ function PortalMiniCard({
       : null;
   const openUrl = safeExternalUrl ?? (activeHtml?.url ?? null);
   const allowDirectControlToggle = Boolean(item.canInteract && !item.egoSpace?.pagePreview && !(isSameLocalHost && item.kind === "window"));
-  const canDirectControl = Boolean(allowDirectControlToggle && directControl && hasStreamFrame && !item.streamError && !needsMacScreenPerm);
+  const canDirectControl = Boolean(allowDirectControlToggle && directControl && hasStreamFrame && stageRect && !item.streamError && !needsMacScreenPerm);
   const transport = resolvePortalTransport(item.hostId, localHostId, frame);
   const p2pLabel = pipFps >= 2 && !heartbeat?.idle ? `${transport.label} · ${pipFps}fps` : transport.label;
   const p2pShortLabel = compactTransportLabel(transport.kind);
@@ -533,9 +534,8 @@ function PortalMiniCard({
     const el = previewRef.current;
     if (!el) return { nx: 0.5, ny: 0.5 };
     const r = el.getBoundingClientRect();
-    const imgW = frame?.width ?? item.width ?? 1280;
-    const imgH = frame?.height ?? item.height ?? 800;
-    const { drawLeft, drawTop, drawW, drawH } = computeContainedRect(r.width, r.height, imgW, imgH);
+    const dims = resolvePortalFrameLayoutDims(frame, { width: item.width, height: item.height });
+    const { drawLeft, drawTop, drawW, drawH } = computeContainedRect(r.width, r.height, dims.width, dims.height);
     const nx = Math.min(1, Math.max(0, (clientX - r.left - drawLeft) / Math.max(1, drawW)));
     const ny = Math.min(1, Math.max(0, (clientY - r.top - drawTop) / Math.max(1, drawH)));
     return { nx, ny };
@@ -803,12 +803,7 @@ function PortalMiniCard({
           onPointerMove={(e) => {
             if (!canDirectControl || !pipDragBtnRef.current) return;
             const { nx, ny } = clientToPipNormalized(e.clientX, e.clientY);
-            pipPendingMoveRef.current = {
-              nx,
-              ny,
-              action: "drag",
-              button: pipDragBtnRef.current,
-            };
+            pipPendingMoveRef.current = { nx, ny, action: "drag", button: pipDragBtnRef.current };
             flushPipMove();
           }}
           onPointerUp={(e) => {
@@ -887,6 +882,11 @@ function PortalMiniCard({
               {stageRect && item.aiBrowserCursor && (
                 <AiBrowserCursorOverlay surface="pip" stageRect={stageRect} cursor={item.aiBrowserCursor}
                   ownership={item.aiBrowserOwnership} portalId={item.id} hidden={canDirectControl || !visible} />
+              )}
+              {stageRect && !item.aiBrowserCursor && !canDirectControl && frame?.cursorVisible && frame.cursorX !== undefined && frame.cursorY !== undefined && (
+                <div className="portal-remote-cursor" style={{ left: `${stageRect.left + frame.cursorX * stageRect.width}px`, top: `${stageRect.top + frame.cursorY * stageRect.height}px` }} aria-hidden>
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M5 3L19 12.2L12.1 13.7L8.6 20L5 3Z" fill="#ffffff" stroke="#18121e" strokeWidth="2" strokeLinejoin="round" /></svg>
+                </div>
               )}
             </>
           ) : activeImg ? (

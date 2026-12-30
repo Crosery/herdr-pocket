@@ -1,12 +1,13 @@
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Activity, ArrowLeft, Bell, Calendar, Check, ChevronRight, Clock, Copy, ExternalLink, Globe,
-  BookOpen, Inbox, KeyRound, Laptop, Loader2, Phone, Plus, QrCode,
+  BookOpen, KeyRound, Laptop, Loader2, Phone, Plug, Plus, QrCode, Radio,
   RefreshCw, ShieldCheck, Sparkles, Trash2, X,
 } from "lucide-react";
-import { SocialBrandIcon, type SocialBrandId } from "./SocialBrandIcons";
-const LazyFeishuSocialAccountsEnhance = lazy(() => import("./FeishuSocialAccountsEnhance").then((m) => ({ default: m.FeishuSocialAccountsEnhance })));
-import { SettingsNonImConnectorDetail, SettingsQuickServiceStrip } from "./SettingsQuickConnectPanel";
+import { SocialBrandIcon } from "./SocialBrandIcons";
+const LazyFeishuSocialAccountsEnhance = lazy(() =>
+  import("./FeishuSocialAccountsEnhance").then((m) => ({ default: m.FeishuSocialAccountsEnhance })),
+);
 import {
   ACP_INLINE_INITIAL_VISIBLE_MODELS, ACP_INLINE_SEARCH_THRESHOLD, ACP_PICKER_PAGE_INCREMENT,
   COMMON_ACP_HARNESS_CATALOG, OFFICIAL_ASSISTANT_PLUGIN_CATALOG, QR_COMPLETE_AUTO_RETURN_MS,
@@ -28,7 +29,7 @@ import {
   loadAssistantConfig, pollSocialProvision, resolveAssistantPlugins, saveAssistantConfig, startSocialProvision,
   testAssistantConnector, useTeaHouseEnabled, type SocialProvisionAttemptView, type SocialQrPlatform,
 } from "../lib/assistant";
-import { RadioLead, useRadioSummary } from "./RadioCommand";
+import { PROFILE_ICON, useRadioSummary } from "./RadioCommand";
 import { openBotActivityPanel } from "../lib/botCollaborationClient";
 import { autoResumeStore, setAutoWakeSleepingOnOpen, setDefaultAutoResumeEnabled } from "../lib/autoResume";
 import { liveStore, settingsStore, updateSettings } from "../lib/store";
@@ -80,8 +81,8 @@ function LabeledCheckRow({ checked, onCheckedChange, label, description }: {
 }
 
 export type AssistantSpaceId =
-  | "chat" | "memories" | "abilities" | "plugins" | "subscriptions"
-  | "social" | "tools" | "automation" | "config" | "connectors" | "onboarding";
+  | "chat" | "memories" | "abilities" | "plugins"
+  | "tools" | "automation" | "config" | "onboarding";
 
 export function useMotionPresence(open: boolean, exitMs = 280): { mounted: boolean; phase: "entering" | "open" | "closing" } {
   const [mounted, setMounted] = useState(open);
@@ -140,7 +141,6 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
   onOpenBrowserHub: () => void;
   onClose: () => void;
   onCall: () => void;
-  onExpandTeaHouse?: () => void;
 }) {
   const toast = useToast();
   const name = useAssistantDisplayName();
@@ -149,6 +149,8 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
   const botSideWide = botSideSurfaceStore.use(s => s.wide);
   const rosterReturnSeq = botSideSurfaceStore.use(s => s.returnPulseSeq);
   const cardRef = useRef<HTMLElement>(null);
+  const [rosterQuery, setRosterQuery] = useState("");
+  const selectedTopic = useRef<string | undefined>(undefined);
   const connectors = assistantConfigStore.use(s => s.config?.connectors);
   const { bulletin, accounts, selected } = useRadioSummary(connectors);
   const rawAssistantPlugins = assistantStore.use(s => s.settings.plugins);
@@ -176,7 +178,11 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
   }, [checks, devices]);
   const prevVisibleRef = useRef(visible);
   useEffect(() => {
-    if (prevVisibleRef.current && !visible) clearBotRosterFreeze();
+    if (prevVisibleRef.current && !visible) {
+      clearBotRosterFreeze();
+      setRosterQuery("");
+      selectedTopic.current = undefined;
+    }
     prevVisibleRef.current = visible;
   }, [visible]);
   useLayoutEffect(() => {
@@ -186,7 +192,9 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
     const { rosterScrollTop, rosterAnchorBotId, rosterAnchorOffsetY } = botSideSurfaceStore.get();
     el.scrollTop = rosterScrollTop;
     if (rosterAnchorBotId) {
-      const row = el.querySelector<HTMLButtonElement>(`[data-testid="bot-team-item-${rosterAnchorBotId}"]`);
+      const memberRows = Array.from(el.querySelectorAll<HTMLButtonElement>("button[data-member]"))
+        .filter(button => button.dataset.member === rosterAnchorBotId);
+      const row = memberRows.find(button => button.dataset.room === selectedTopic.current) ?? memberRows[0];
       if (row) {
         const cardRect = el.getBoundingClientRect();
         const rowRect = row.getBoundingClientRect();
@@ -236,6 +244,11 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
       data-side-tab={activeSideTab}
       data-testid="assistant-dot-companion-card"
       aria-label={inBotSide ? "协作助理侧栏" : "助理协作与资料"}
+      onClickCapture={e => {
+        if (e.target instanceof Element && !inBotSide) {
+          selectedTopic.current = e.target.closest<HTMLButtonElement>("button[data-member]")?.dataset.room;
+        }
+      }}
       onScroll={(e) => {
         if (activeSideTab === "assistant") setBotRosterScrollTop(e.currentTarget.scrollTop);
       }}
@@ -252,7 +265,7 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
       ) : (
         <>
           <BotTeamRosterSection
-            lead={<RadioLead name={name} busy={busy} online={online} status={status} />}
+            search={{ query: rosterQuery, change: setRosterQuery }}
             onCloseCard={onClose}
             onManageTeam={() => openBotActivityPanel("overview")}
           />
@@ -261,7 +274,7 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
               data-testid="dot-quick-call"
               onClick={onCall}
             >
-              <Phone size={14} aria-hidden="true" />
+              <Phone {...PROFILE_ICON} />
               <span className="v3-dot-ability-label truncate">正在通话 · 点击挂断</span>
             </PocketButton>
           ) : null}
@@ -273,7 +286,6 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
             enabledPluginCount={enabledPluginCount}
             checks={checks}
             onOpenBrowserHub={onOpenBrowserHub}
-            onOpenTeaHouse={() => launchPhoneSection("partners")}
             onOpenPlugins={() => onSelectSpace("plugins")}
             quickBarSlot={
               <>
@@ -281,9 +293,8 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
                   aria-label={count == null ? "主助理记忆" : `主助理记忆 · ${count} 条`}
                   title={count == null ? "记忆" : `记忆 · ${count} 条`}
                   onClick={() => onSelectSpace("memories")}>
-                  <BookOpen size={21} aria-hidden="true" />
+                  <BookOpen {...PROFILE_ICON} />
                   <span className="v3-dot-utility-label">记忆</span>
-                  <small>主助理</small>
                   <span className="rc-ticket-stub">
                     {count != null ? <span className="mono" data-testid="dot-quick-memories-count">{count}</span> : "—"}
                   </span>
@@ -292,30 +303,29 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
                   aria-current={selected === "subscriptions" ? "page" : undefined}
                   aria-label={`主助理消息订阅 · ${bulletin.count} · ${bulletin.labels}`} title={bulletin.headline}
                   onClick={() => launchPhoneSection("subscriptions", "main")}>
-                  <span className="rc-keyline"><Inbox size={16} aria-hidden="true" />
+                  <span className="rc-keyline">
+                    <Radio {...PROFILE_ICON} />
                     <span className="v3-dot-utility-label">消息订阅</span>
                     <span className="mono">{bulletin.count}</span>
                   </span>
-                  <span className="rc-headline truncate">{bulletin.headline}</span>
                 </PocketButton>
                 <PocketButton variant="ghost" className="rc-key rc-accounts" data-testid="dot-connectors-btn"
                   aria-current={selected === "accounts" ? "page" : undefined}
                   aria-label={`主助理连接 · ${accounts.count} 个 · ${accounts.online} 个在线`} title={`连接 · ${accounts.online} 个在线`}
                   onClick={() => launchPhoneSection("accounts", "main")}>
                   <span className="rc-keyline">
+                    <Plug {...PROFILE_ICON} />
                     <span className="v3-dot-utility-label">连接</span>
-                    <span className="mono" data-testid="dot-connectors-count">{accounts.count}</span>
+                    <span className="mono" data-testid="dot-connectors-count"
+                      data-state={accounts.online ? "online" : accounts.count ? "bound" : "empty"}>{accounts.count}</span>
                   </span>
-                  <span className="rc-sockets" aria-hidden="true">{accounts.slots.map(slot => (
-                    <i key={slot.id} data-state={slot.online ? "online" : slot.linked ? "bound" : "empty"} />
-                  ))}</span>
                 </PocketButton>
               </>
             }
             notifySlot={
               <PocketButton variant="ghost" className="rc-key rc-notify" data-testid="dot-desktop-notify-toggle"
                 aria-pressed={notifyEnabled} onClick={() => void toggleDesktopNotify()}>
-                <Bell size={14} aria-hidden="true" />
+                <Bell {...PROFILE_ICON} />
                 <span>桌面通知</span>
                 <span className="rc-indicator">{notifyEnabled ? "已启用" : "未开启"}</span>
               </PocketButton>
@@ -858,15 +868,10 @@ export function AssistantInlineOnboarding({
 }
 
 interface SocialPlatformSpec {
-  id: SocialBrandId;
-  kind: AssistantConnectorConfig["kind"];
+  id: SocialQrPlatform;
   name: string;
   tagline: string;
-  qrPlatform?: SocialQrPlatform;
   qrHint?: string;
-  portalUrl?: string;
-  portalLabel?: string;
-  endpointLabel: string;
   endpointPlaceholder: string;
   steps: readonly string[];
 }
@@ -874,154 +879,56 @@ interface SocialPlatformSpec {
 const SOCIAL_PLATFORMS: readonly SocialPlatformSpec[] = [
   {
     id: "wechat",
-    kind: "wechat",
     name: "微信",
     tagline: "扫码一键接入，长轮询双向私聊与提醒",
-    qrPlatform: "wechat",
     qrHint: "打开手机微信扫一扫，确认后自动绑定并开启长轮询。",
-    endpointLabel: "微信 iLink 地址（可选）",
     endpointPlaceholder: "https://ilinkai.weixin.qq.com",
     steps: ["推荐直接使用上方扫码接入自动下发凭证", "若手动接入，请填入 Bot Token 与 iLink 服务地址", "保存后点击测试，未认主时发送认主口令即可绑定"],
   },
   {
     id: "feishu",
-    kind: "feishu",
     name: "飞书 / Lark",
     tagline: "扫码一键初始化机器人，双向长连接私聊与群 @",
-    qrPlatform: "feishu",
     qrHint: "用手机飞书或 Lark 扫一扫，确认创建机器人后自动接入。",
-    portalUrl: "https://open.feishu.cn/app",
-    portalLabel: "打开飞书开放平台",
-    endpointLabel: "Webhook / 机器人地址",
     endpointPlaceholder: "https://open.feishu.cn/open-apis/bot/v2/hook/...",
     steps: ["在飞书开放平台或群设置中创建自定义机器人 / 自建应用", "复制机器人凭证粘贴到下方", "保存并点击测试，确认机器人可正常收发"],
   },
   {
     id: "qq",
-    kind: "qq",
     name: "QQ",
     tagline: "扫码一键绑定 QQ 机器人，双向长连接私聊与群聊",
-    qrPlatform: "qq",
     qrHint: "用手机 QQ 扫一扫，按提示确认创建并绑定 QQ 机器人后自动接入。",
-    portalUrl: "https://q.qq.com/",
-    portalLabel: "打开 QQ 开放平台",
-    endpointLabel: "QQ 机器人 AppID",
     endpointPlaceholder: "输入 QQ 开放平台机器人 AppID",
     steps: ["推荐直接使用上方扫码一键创建并绑定 QQ 机器人", "若手动接入，请在 QQ 开放平台复制 AppID 与 AppSecret", "保存并点击测试，自动建立双向长连接"],
   },
   {
     id: "wecom",
-    kind: "wecom",
     name: "企业微信",
     tagline: "扫码创建智能机器人，长连接同步工作群与私聊",
-    qrPlatform: "wecom",
     qrHint: "用企业微信扫一扫，确认创建智能机器人后自动接入。",
-    portalUrl: "https://work.weixin.qq.com/",
-    portalLabel: "打开企业微信管理台",
-    endpointLabel: "智能机器人 Bot ID",
     endpointPlaceholder: "输入企业微信智能机器人 Bot ID",
     steps: ["推荐直接使用上方扫码一键创建企业微信智能机器人", "若手动接入，请填入智能机器人 Bot ID 与 Secret", "保存后自动发起长连接认证探活"],
   },
   {
     id: "dingtalk",
-    kind: "dingtalk",
     name: "钉钉",
     tagline: "扫码初始化机器人，Stream 长连接群内 @ 与私聊",
-    qrPlatform: "dingtalk",
     qrHint: "用手机钉钉扫一扫，确认初始化机器人后自动接入。",
-    portalUrl: "https://open-dev.dingtalk.com/",
-    portalLabel: "打开钉钉开放平台",
-    endpointLabel: "钉钉应用 Client ID",
     endpointPlaceholder: "输入钉钉机器人应用 Client ID",
     steps: ["推荐直接使用上方扫码一键创建钉钉机器人应用", "若手动接入，请填入应用的 Client ID 与 Client Secret", "保存后自动开启 Stream 模式双向收发"],
   },
-  {
-    id: "telegram",
-    kind: "telegram",
-    name: "Telegram",
-    tagline: "填入 Bot Token，无需公网地址直接对话",
-    portalUrl: "https://t.me/BotFather",
-    portalLabel: "前往 @BotFather",
-    endpointLabel: "Bot Token 或网关地址",
-    endpointPlaceholder: "https://api.telegram.org/bot<TOKEN>/...",
-    steps: ["在 Telegram 打开 @BotFather 发送 /newbot 创建机器人", "复制 Bot Token 或桥接地址填入下方", "保存后点击测试，给机器人发一条消息即可开始"],
-  },
-  {
-    id: "slack",
-    kind: "slack",
-    name: "Slack",
-    tagline: "绑定频道机器人或 Webhook 接收提醒",
-    portalUrl: "https://api.slack.com/apps",
-    portalLabel: "打开 Slack Apps",
-    endpointLabel: "Incoming Webhook 地址",
-    endpointPlaceholder: "https://hooks.slack.com/services/...",
-    steps: ["在 Slack Apps 创建应用并启用 Incoming Webhooks", "复制目标频道的 Webhook URL 粘贴到下方", "保存并点击测试验证消息投递"],
-  },
-  {
-    id: "discord",
-    kind: "discord",
-    name: "Discord",
-    tagline: "同步频道讨论与任务进度摘要",
-    portalUrl: "https://discord.com/developers/applications",
-    portalLabel: "打开 Discord 开发者平台",
-    endpointLabel: "频道 Webhook 地址",
-    endpointPlaceholder: "https://discord.com/api/webhooks/...",
-    steps: ["在频道设置 → 整合中创建 Webhook", "复制 Webhook URL 粘贴到下方", "保存并点击测试确认通知送达"],
-  },
-  {
-    id: "email",
-    kind: "email",
-    name: "电子邮件",
-    tagline: "汇总重要邮件并提醒待回复线程",
-    endpointLabel: "转发邮箱或入站地址",
-    endpointPlaceholder: "inbox@example.com",
-    steps: ["填入用于转发摘要或接收通知的邮箱地址", "可在备注里写明重点关注的发件人或主题", "保存后即可纳入每日摘要与提醒"],
-  },
-  {
-    id: "webhook",
-    kind: "webhook",
-    name: "自定义 Webhook",
-    tagline: "对接内部告警或自建消息接口",
-    endpointLabel: "HTTPS 回调地址",
-    endpointPlaceholder: "https://...",
-    steps: ["填入接收 POST 推送的 HTTPS 地址", "按需填写备注说明用途", "保存后点击测试验证接口可达"],
-  },
 ];
 
-const EXTRA_SERVICE_SPECS: readonly SocialPlatformSpec[] = [
-  { id: "github", kind: "github", name: "GitHub", tagline: "一键授权访问仓库、PR 与 Issue", endpointLabel: "", endpointPlaceholder: "", steps: [] },
-  { id: "calendar", kind: "calendar", name: "日历", tagline: "粘贴日历订阅链接，自动读取近期日程", endpointLabel: "", endpointPlaceholder: "", steps: [] },
-  { id: "rss", kind: "rss", name: "RSS 订阅", tagline: "输入网站首页或订阅地址自动识别接入", endpointLabel: "", endpointPlaceholder: "", steps: [] },
-  { id: "custom_api", kind: "custom_api", name: "自定义接口", tagline: "自动探测服务入口并安全保存访问凭据", endpointLabel: "", endpointPlaceholder: "", steps: [] },
-];
-
-function findServiceSpec(brand: SocialBrandId): SocialPlatformSpec {
-  return SOCIAL_PLATFORMS.find((p) => p.id === brand)
-    ?? EXTRA_SERVICE_SPECS.find((p) => p.id === brand)
-    ?? SOCIAL_PLATFORMS[SOCIAL_PLATFORMS.length - 1]!;
-}
-
-function brandForConnector(c: AssistantConnectorConfig): SocialBrandId {
-  const lbl = (c.label || "").toLowerCase();
-  const ep = (c.endpoint || "").toLowerCase();
-  if (c.kind === "wecom" || lbl.includes("企业微信") || ep.startsWith("wecom://") || ep.includes("qyapi.weixin.qq.com")) return "wecom";
-  if (c.kind === "dingtalk" || lbl.includes("钉钉") || ep.startsWith("dingtalk://") || ep.includes("dingtalk.com")) return "dingtalk";
-  if (c.kind === "wechat") return "wechat";
-  if (c.kind === "feishu") return "feishu";
-  if (c.kind === "qq") return "qq";
-  if (c.kind === "telegram") return "telegram";
-  if (c.kind === "slack") return "slack";
-  if (c.kind === "discord") return "discord";
-  if (c.kind === "email") return "email";
-  if (c.kind === "github") return "github";
-  if (c.kind === "calendar") return "calendar";
-  if (c.kind === "rss") return "rss";
-  if (c.kind === "custom_api") return "custom_api";
-  return "webhook";
-}
-
-function connectorMatchesSpec(c: AssistantConnectorConfig, spec: SocialPlatformSpec): boolean {
-  return brandForConnector(c) === spec.id;
+function socialPlatform(c: AssistantConnectorConfig) {
+  if (c.role === "subscription") return undefined;
+  const spec = SOCIAL_PLATFORMS.find(p => p.id === c.kind);
+  if (spec || c.kind !== "webhook") return spec;
+  // Older managed bridges were stored as webhooks before they had their own kinds.
+  const label = c.label ?? "", ep = (c.endpoint ?? "").toLowerCase();
+  if (label.includes("企业微信") || ep.startsWith("wecom://") || ep.includes("qyapi.weixin.qq.com"))
+    return SOCIAL_PLATFORMS.find(p => p.id === "wecom");
+  if (label.includes("钉钉") || ep.startsWith("dingtalk://") || ep.includes("dingtalk.com"))
+    return SOCIAL_PLATFORMS.find(p => p.id === "dingtalk");
 }
 
 const FEISHU_PERMISSIONS_IMPORT_JSON = JSON.stringify(
@@ -1049,14 +956,11 @@ const FEISHU_PERMISSIONS_IMPORT_JSON = JSON.stringify(
   2,
 );
 
-function socialLiveBadge(c: AssistantConnectorConfig): {
+function socialLiveBadge(c: AssistantConnectorConfig, brand: SocialQrPlatform): {
   tone: "mint" | "sky" | "warn" | "blush" | "neutral";
   label: string;
 } {
   if (!c.enabled || c.liveState === "paused") return { tone: "neutral", label: "已暂停" };
-  const brand = brandForConnector(c);
-  const isManagedBridge = brand === "feishu" || brand === "wechat" || brand === "qq" || brand === "wecom" || brand === "dingtalk";
-  if (!isManagedBridge) return { tone: "mint", label: "已启用" };
   switch (c.liveState as string | undefined) {
     case "connected":
       if (c.ownerPaired === false) {
@@ -1087,9 +991,12 @@ function socialLiveBadge(c: AssistantConnectorConfig): {
 
 export function AssistantSocialAccountsSpace() {
   const toast = useToast();
+  const assistantName = useAssistantDisplayName();
+  const assistantNameRef = useRef(assistantName);
+  assistantNameRef.current = assistantName;
   const cfg = assistantConfigStore.use(s => s.config);
   const loading = assistantConfigStore.use(s => s.loading);
-  const [selectedBrand, setSelectedBrand] = useState<SocialBrandId | null>(null);
+  const [activeSpec, setActiveSpec] = useState<SocialPlatformSpec | null>(null);
   const [setupMode, setSetupMode] = useState<"qr" | "manual">("qr");
   const [connLabel, setConnLabel] = useState("");
   const [feishuRegion, setFeishuRegion] = useState<"feishu" | "lark">("feishu");
@@ -1113,9 +1020,11 @@ export function AssistantSocialAccountsSpace() {
   const qrReturnTimerRef = useRef<number | null>(null);
 
   const allConnectors = cfg?.connectors ?? [];
-  const socialConnectors = allConnectors;
-  const activeSpec = selectedBrand ? findServiceSpec(selectedBrand) : null;
-  const activePlatformConns = activeSpec ? socialConnectors.filter((c) => connectorMatchesSpec(c, activeSpec)) : [];
+  const socialConnectors = allConnectors.flatMap(c => {
+    const spec = socialPlatform(c);
+    return spec ? [{ c, spec }] : [];
+  });
+  const activePlatformConns = socialConnectors.filter(({ spec }) => spec === activeSpec);
   const qrComplete = isSocialProvisionCompleteStatus(qrAttempt?.status);
 
   const clearQrAutoReturnTimer = useCallback(() => {
@@ -1148,7 +1057,11 @@ export function AssistantSocialAccountsSpace() {
     setQrStarting(true);
     setQrError(null);
     try {
-      const attempt = await startSocialProvision(platform);
+      const mainName = typeof assistantNameRef !== "undefined" ? assistantNameRef.current?.trim() : "";
+      const attempt = await startSocialProvision(
+        platform,
+        platform === "feishu" ? { targetKind: "main", ...(mainName ? { name: mainName } : {}) } : undefined,
+      );
       if (startSeqRef.current !== seq) {
         void cancelSocialProvision(attempt.id);
         return;
@@ -1243,7 +1156,7 @@ export function AssistantSocialAccountsSpace() {
     stopActiveQr();
     setFeishuAppSecret("");
     setManualSecretField("");
-    setSelectedBrand(null);
+    setActiveSpec(null);
   }, [stopActiveQr]);
 
   const leavePlatformRef = useRef(leavePlatform);
@@ -1251,7 +1164,7 @@ export function AssistantSocialAccountsSpace() {
 
   useEffect(() => {
     clearQrAutoReturnTimer();
-    if (!selectedBrand || !qrComplete) return;
+    if (!activeSpec || !qrComplete) return;
     qrReturnTimerRef.current = window.setTimeout(() => {
       qrReturnTimerRef.current = null;
       void loadAssistantConfig();
@@ -1263,10 +1176,11 @@ export function AssistantSocialAccountsSpace() {
         qrReturnTimerRef.current = null;
       }
     };
-  }, [qrComplete, selectedBrand]);
+  }, [qrComplete, activeSpec]);
 
   useEffect(() => {
     return () => {
+      startSeqRef.current += 1;
       if (qrReturnTimerRef.current !== null) {
         window.clearTimeout(qrReturnTimerRef.current);
         qrReturnTimerRef.current = null;
@@ -1279,7 +1193,7 @@ export function AssistantSocialAccountsSpace() {
 
   const openPlatform = (spec: SocialPlatformSpec, preferredMode?: "qr" | "manual") => {
     stopActiveQr();
-    setSelectedBrand(spec.id);
+    setActiveSpec(spec);
     setConnLabel(spec.name);
     setFeishuRegion("feishu");
     setFeishuAppId("");
@@ -1289,9 +1203,9 @@ export function AssistantSocialAccountsSpace() {
     setManualSecretField("");
     setManualExtraField("");
     setManualTargetId(undefined);
-    if (spec.qrPlatform && preferredMode !== "manual") {
+    if (preferredMode !== "manual") {
       setSetupMode("qr");
-      void startQrFor(spec.qrPlatform);
+      void startQrFor(spec.id);
     } else {
       setSetupMode("manual");
     }
@@ -1299,9 +1213,9 @@ export function AssistantSocialAccountsSpace() {
 
   const switchSetupMode = (mode: "qr" | "manual") => {
     setSetupMode(mode);
-    if (mode === "qr" && activeSpec?.qrPlatform) {
-      if (!qrAttempt || qrAttempt.platform !== activeSpec.qrPlatform || qrAttempt.status === "failed" || qrAttempt.status === "expired") {
-        void startQrFor(activeSpec.qrPlatform);
+    if (mode === "qr" && activeSpec) {
+      if (!qrAttempt || qrAttempt.platform !== activeSpec.id || qrAttempt.status === "failed" || qrAttempt.status === "expired") {
+        void startQrFor(activeSpec.id);
       }
     } else {
       stopActiveQr();
@@ -1470,7 +1384,7 @@ export function AssistantSocialAccountsSpace() {
 
   if (activeSpec) {
     return (
-      <div className="v3-asst-inline-page" data-testid="assistant-connector-space">
+      <div key={activeSpec.id} className="v3-asst-inline-page" data-testid="assistant-connector-space">
       <div className="stack" style={{ gap: 12 }} data-testid="social-platform-detail">
         <div className="v3-social-detail-head">
           <button
@@ -1482,17 +1396,6 @@ export function AssistantSocialAccountsSpace() {
             <ArrowLeft size={13} />
             <span>所有平台</span>
           </button>
-          {activeSpec.portalUrl ? (
-            <a
-              className="v3-social-portal-link"
-              href={activeSpec.portalUrl}
-              target="_blank"
-              rel="noreferrer"
-            >
-              <span>{activeSpec.portalLabel || "打开官方后台"}</span>
-              <ExternalLink size={11} />
-            </a>
-          ) : null}
         </div>
 
         <div className="v3-social-detail-hero">
@@ -1506,10 +1409,10 @@ export function AssistantSocialAccountsSpace() {
         {activePlatformConns.length > 0 ? (
           <div className="stack" style={{ gap: 8 }}>
             <span className="v3-social-section-label">已接入账号</span>
-            {activePlatformConns.map((c) => {
+            {activePlatformConns.map(({ c }) => {
               const result = testResults[c.id];
-              const brand = brandForConnector(c);
-              const badge = socialLiveBadge(c);
+              const brand = activeSpec.id;
+              const badge = socialLiveBadge(c, brand);
               const isBridge = brand === "feishu" || brand === "wechat" || brand === "qq" || brand === "wecom" || brand === "dingtalk";
               const statusSub =
                 result
@@ -1532,8 +1435,7 @@ export function AssistantSocialAccountsSpace() {
                       <span className="faint mono">{statusSub}</span>
                     </div>
                     <div className="row" style={{ gap: 6, alignItems: "center" }}>
-                      {activeSpec.qrPlatform &&
-                      (c.liveState === "expired" ||
+                      {(c.liveState === "expired" ||
                         c.liveState === "needs_credentials" ||
                         c.liveState === "failed" ||
                         (isBridge && !c.liveState)) ? (
@@ -1543,7 +1445,7 @@ export function AssistantSocialAccountsSpace() {
                           data-testid={c.liveState === "expired" ? "social-rescan-expired-btn" : "social-rescan-btn"}
                           onClick={() => {
                             setSetupMode("qr");
-                            void startQrFor(activeSpec.qrPlatform!);
+                            void startQrFor(activeSpec.id);
                           }}
                         >
                           <span>重新扫码接入</span>
@@ -1626,34 +1528,32 @@ export function AssistantSocialAccountsSpace() {
           </div>
         ) : null}
 
-        {activeSpec.qrPlatform ? (
-          <div className="v3-social-mode-tabs" role="tablist" aria-label="接入方式">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={setupMode === "qr"}
-              data-testid="social-mode-qr"
-              className={`v3-social-mode-tab${setupMode === "qr" ? " is-active" : ""}`}
-              onClick={() => switchSetupMode("qr")}
-            >
-              <QrCode size={14} />
-              <span>扫码快速初始化</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={setupMode === "manual"}
-              data-testid="social-mode-manual"
-              className={`v3-social-mode-tab${setupMode === "manual" ? " is-active" : ""}`}
-              onClick={() => switchSetupMode("manual")}
-            >
-              <KeyRound size={14} />
-              <span>手动填凭证</span>
-            </button>
-          </div>
-        ) : null}
+        <div className="v3-social-mode-tabs" role="tablist" aria-label="接入方式">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={setupMode === "qr"}
+            data-testid="social-mode-qr"
+            className={`v3-social-mode-tab${setupMode === "qr" ? " is-active" : ""}`}
+            onClick={() => switchSetupMode("qr")}
+          >
+            <QrCode size={14} />
+            <span>扫码快速初始化</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={setupMode === "manual"}
+            data-testid="social-mode-manual"
+            className={`v3-social-mode-tab${setupMode === "manual" ? " is-active" : ""}`}
+            onClick={() => switchSetupMode("manual")}
+          >
+            <KeyRound size={14} />
+            <span>手动填凭证</span>
+          </button>
+        </div>
 
-        {activeSpec.qrPlatform && setupMode === "qr" ? (
+        {setupMode === "qr" ? (
           <div className="v3-social-qr-center" data-testid="social-qr-provision-stage">
             <div className="v3-social-qr-frame">
               {qrComplete ? (
@@ -1737,7 +1637,7 @@ export function AssistantSocialAccountsSpace() {
                     variant="soft"
                     data-testid="social-qr-refresh"
                     disabled={qrStarting}
-                    onClick={() => void startQrFor(activeSpec.qrPlatform!)}
+                    onClick={() => void startQrFor(activeSpec.id)}
                   >
                     <RefreshCw size={12} />
                     <span>{qrStarting ? "申请中…" : "刷新二维码"}</span>
@@ -1769,14 +1669,14 @@ export function AssistantSocialAccountsSpace() {
             <div className="row" style={{ gap: 6 }}>
               <PocketButton
                 size="sm"
-                variant={feishuRegion === "feishu" ? "primary" : "soft"}
+                variant={feishuRegion === "feishu" ? "primary" : "soft"} aria-pressed={feishuRegion === "feishu"}
                 onClick={() => setFeishuRegion("feishu")}
               >
                 飞书中国版
               </PocketButton>
               <PocketButton
                 size="sm"
-                variant={feishuRegion === "lark" ? "primary" : "soft"}
+                variant={feishuRegion === "lark" ? "primary" : "soft"} aria-pressed={feishuRegion === "lark"}
                 onClick={() => setFeishuRegion("lark")}
               >
                 Lark 国际版
@@ -1903,10 +1803,12 @@ export function AssistantSocialAccountsSpace() {
               </PocketButton>
             </div>
           </div>
-        ) : (
-          <SettingsNonImConnectorDetail key={activeSpec.kind} kind={activeSpec.kind} name={activeSpec.name} />
-        )}
-        {activeSpec.id === "feishu" ? <Suspense fallback={null}><LazyFeishuSocialAccountsEnhance /></Suspense> : null}
+        ) : null}
+        {activeSpec.id === "feishu" ? (
+          <Suspense fallback={null}>
+            <LazyFeishuSocialAccountsEnhance />
+          </Suspense>
+        ) : null}
       </div>
       </div>
     );
@@ -1926,12 +1828,11 @@ export function AssistantSocialAccountsSpace() {
 
       {socialConnectors.length > 0 ? (
         <div className="stack" style={{ gap: 6 }}>
-          <span className="v3-social-section-label">已接入（{socialConnectors.filter((c) => c.enabled).length}）</span>
+          <span className="v3-social-section-label">已接入（{socialConnectors.filter(({ c }) => c.enabled).length}）</span>
           <div className="v3-social-list">
-            {socialConnectors.map((c) => {
-              const brand = brandForConnector(c);
-              const spec = findServiceSpec(brand);
-              const badge = socialLiveBadge(c);
+            {socialConnectors.map(({ c, spec }) => {
+              const brand = spec.id;
+              const badge = socialLiveBadge(c, brand);
               return (
                 <div key={c.id} className="v3-asst-preset-row">
                   <div className="row" style={{ gap: 10, alignItems: "center", minWidth: 0, flex: 1 }}>
@@ -1945,8 +1846,7 @@ export function AssistantSocialAccountsSpace() {
                     </div>
                   </div>
                   <div className="row" style={{ gap: 6, alignItems: "center" }}>
-                    {spec.qrPlatform &&
-                    c.enabled &&
+                    {c.enabled &&
                     (c.liveState === "expired" ||
                       c.liveState === "needs_credentials" ||
                       c.liveState === "failed" ||
@@ -1990,7 +1890,7 @@ export function AssistantSocialAccountsSpace() {
             variant="ghost"
             data-testid="social-account-add-btn"
             disabled={!cfg}
-            onClick={() => openPlatform(SOCIAL_PLATFORMS[1]!, "manual")}
+            onClick={() => openPlatform(SOCIAL_PLATFORMS.find(p => p.id === "feishu")!, "manual")}
           >
             <Plus size={12} />
             <span>手动接入</span>
@@ -1998,7 +1898,7 @@ export function AssistantSocialAccountsSpace() {
         </div>
         <div className="v3-social-list" data-testid="social-platform-list">
           {SOCIAL_PLATFORMS.map((spec) => {
-            const linked = socialConnectors.some((c) => c.enabled && connectorMatchesSpec(c, spec));
+            const linked = socialConnectors.some(item => item.c.enabled && item.spec === spec);
             return (
               <button
                 key={spec.id}
@@ -2014,7 +1914,7 @@ export function AssistantSocialAccountsSpace() {
                   <span className="v3-social-platform-sub">{spec.tagline}</span>
                 </div>
                 <span className="v3-social-platform-right">
-                  <span>{linked ? "已接入" : spec.qrPlatform ? "扫码接入" : "一键接入"}</span>
+                  <span>{linked ? "已接入" : "扫码接入"}</span>
                   <ChevronRight size={14} />
                 </span>
               </button>
@@ -2022,13 +1922,8 @@ export function AssistantSocialAccountsSpace() {
           })}
         </div>
       </div>
-      <SettingsQuickServiceStrip disabled={!cfg} />
     </div>
   );
-}
-
-export function AssistantConnectorSpace(_props?: { openSources?: () => void }) {
-  return <AssistantSocialAccountsSpace />;
 }
 
 export function AssistantPresets({ onSchedule }: { onSchedule?: () => void }) {

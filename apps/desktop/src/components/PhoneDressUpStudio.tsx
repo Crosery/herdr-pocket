@@ -1,10 +1,8 @@
 /**
  * Interactive Phone Dress-Up Studio (`PhoneDressUpStudio`).
  *
- * Mounted in BOTH:
- * 1. In-phone `装扮` tab (`compact={true}` — Borderless Dynamic Framing Material Stage +
- *    Slanted 4-Tab Blade Strip + Physical Specimen Slice Carousel + Single-Row Tactical Action Bar)
- * 2. Marketplace 1:1 Try-On Studio modal (`compact={false}`, wide two-column stage)
+ * The single entry point lives in the assistant phone. Its compact layout
+ * keeps the material preview, four category tabs and apply controls together.
  *
  * Shares the single scoped try-on transaction in `phoneSkinStore` so previewing
  * never mutates saved preferences or leaks across sibling assistants until committed.

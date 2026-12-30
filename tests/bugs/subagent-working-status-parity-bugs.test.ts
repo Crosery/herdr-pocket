@@ -393,10 +393,11 @@ test("B-SUB-02: Desktop agentInfo.ts exports hasWorkingSubagents / isOnlySubagen
   const onlineDevices: Record<string, Device> = { "host-1": makeDevice({ id: "host-1", online: true }) };
   const offlineDevices: Record<string, Device> = { "host-1": makeDevice({ id: "host-1", online: false }) };
 
+  const blockedInteraction = { kind: "permission" as const, source: "terminal" as const, prompt: "Allow command?" };
   assert.equal(
-    listGroup(makeAgent({ status: "blocked", subagents: 2, subagentsWorking: 1 }), onlineDevices),
+    listGroup(makeAgent({ status: "blocked", interaction: blockedInteraction, subagents: 2, subagentsWorking: 1 }), onlineDevices),
     "blocked",
-    "blocked ('需要你') must always take precedence over working subagents",
+    "blocked ('需要你') with real prompt evidence must always take precedence over working subagents",
   );
   assert.equal(
     listGroup(makeAgent({ status: "done", subagents: 2, subagentsWorking: 1 }), offlineDevices),
@@ -433,7 +434,10 @@ test("B-SUB-02: Desktop agentInfo.ts exports hasWorkingSubagents / isOnlySubagen
   assert.equal(isOnlySubagentsWorking(makeAgent({ status: "idle", subagents: 2, subagentsWorking: 2 })), true);
   assert.equal(isOnlySubagentsWorking(makeAgent({ status: "unknown", subagents: 1, subagentsWorking: 1 })), true);
   assert.equal(isOnlySubagentsWorking(makeAgent({ status: "working", subagents: 2, subagentsWorking: 1 })), false);
-  assert.equal(isOnlySubagentsWorking(makeAgent({ status: "blocked", subagents: 2, subagentsWorking: 1 })), false);
+  assert.equal(
+    isOnlySubagentsWorking(makeAgent({ status: "blocked", interaction: blockedInteraction, subagents: 2, subagentsWorking: 1 })),
+    false,
+  );
   assert.equal(isOnlySubagentsWorking(makeAgent({ status: "done", subagents: 2, subagentsWorking: 0 })), false);
 
   // Core promotion cases in listGroup.
@@ -528,12 +532,17 @@ test("B-SUB-03c: H5 MobileAgentsTab.tsx promotes working subagents in counts & g
   const groupOfSrc = extractBalancedCall(src, /const groupOf\s*=\s*useCallback(?:<[^>]*>)?\s*\(/, "MobileAgentsTab.groupOf");
   const rowForSrc = sliceBetween(src, "const rowFor =", "\n  return (", "MobileAgentsTab.rowFor");
 
+  const mobileSessionFiltersSrc = readRepoFile("apps/desktop/src/mobile/mobileSessionFilters.ts");
   assert.ok(
-    /\b(?:listGroup|groupOf|hasWorkingSubagents|isOnlySubagentsWorking)\s*\(|subagentsWorking/.test(countsSrc),
+    /\b(?:listGroup|groupOf|hasWorkingSubagents|isOnlySubagentsWorking)\s*\(|subagentsWorking/.test(countsSrc) ||
+      (/\bsummarizeSessionCounts\s*\(/.test(countsSrc) &&
+        /subagentsWorking[\s\S]{0,60}["']working["']/.test(mobileSessionFiltersSrc)),
     "B-SUB-03: MobileAgentsTab counts must promote online agents with working subagents to 'working' instead of bucketing raw a.status",
   );
   assert.ok(
-    /\b(?:listGroup|hasWorkingSubagents|isOnlySubagentsWorking)\s*\(|subagentsWorking/.test(groupOfSrc),
+    /\b(?:listGroup|hasWorkingSubagents|isOnlySubagentsWorking)\s*\(|subagentsWorking/.test(groupOfSrc) ||
+      (/\bclassifyDisplaySessionGroup\s*\(/.test(groupOfSrc) &&
+        /subagentsWorking[\s\S]{0,60}["']working["']/.test(mobileSessionFiltersSrc)),
     "B-SUB-03: MobileAgentsTab groupOf must promote online agents with working subagents (non-blocked) to 'working'",
   );
 
@@ -637,18 +646,36 @@ test("B-SUB-04b: Expo Mobile app/(tabs)/agents.tsx and components/agents.tsx wir
   const sectionsSrc = extractBalancedCall(tabSrc, /const sections\s*=\s*useMemo(?:<[^>]*>)?\s*\(/, "mobile agents.sections");
   const spaceGroupsSrc = extractBalancedCall(tabSrc, /const spaceGroups\s*=\s*useMemo(?:<[^>]*>)?\s*\(/, "mobile agents.spaceGroups");
 
+  const quickSessionsSrc = readRepoFile("apps/mobile/src/lib/mobileQuickSessions.ts");
   assert.ok(/\beffectiveAgentStatus\s*\(/.test(countsSrc), "B-SUB-04: mobile agents.tsx counts must use effectiveAgentStatus(a)");
-  assert.ok(/\beffectiveAgentStatus\s*\(/.test(shownSrc), "B-SUB-04: mobile agents.tsx shown filter must use effectiveAgentStatus(a)");
-  assert.ok(/\beffectiveAgentStatus\s*\(/.test(sectionsSrc), "B-SUB-04: mobile agents.tsx sections grouping must use effectiveAgentStatus(a)");
+  assert.ok(
+    /\beffectiveAgentStatus\s*\(/.test(shownSrc) ||
+      (/\bmatchesMobileAgentQuickFilter\s*\(/.test(shownSrc) &&
+        /subagentsWorking[\s\S]{0,60}["']working["']/.test(quickSessionsSrc)),
+    "B-SUB-04: mobile agents.tsx shown filter must use effectiveAgentStatus(a) or matchesMobileAgentQuickFilter with subagentsWorking promotion",
+  );
+  const projectLocatorSrc = readRepoFile("apps/mobile/src/lib/mobileProjectLocator.ts");
+  assert.ok(
+    /\beffectiveAgentStatus\s*\(/.test(sectionsSrc) ||
+      (/\bbuildClassicAgentStatusSections\s*\(/.test(sectionsSrc) &&
+        /function resolveStatus[\s\S]{0,180}subagentsWorking[\s\S]{0,60}["']working["']/.test(projectLocatorSrc)),
+    "B-SUB-04: mobile agents.tsx sections grouping must use effectiveAgentStatus(a) (or buildClassicAgentStatusSections.resolveStatus)",
+  );
 
   const spaceStatusAliases = collectAliases(spaceGroupsSrc, /\beffectiveAgentStatus\s*\(/);
   const spaceStatusToken = `(?:effectiveAgentStatus\\s*\\([^)]+\\)${spaceStatusAliases.length ? `|${spaceStatusAliases.join("|")}` : ""})`;
+  const delegatedSpaceGroups =
+    /\bbuildClassicAgentSpaceGroups\s*\(/.test(spaceGroupsSrc) &&
+    /function resolveStatus[\s\S]{0,180}subagentsWorking[\s\S]{0,60}["']working["']/.test(projectLocatorSrc) &&
+    /SPACE_ITEM_RANK\[resolveStatus\(x\)\]/.test(projectLocatorSrc) &&
+    /SPACE_ITEM_RANK\[resolveStatus\(y\)\]/.test(projectLocatorSrc);
   assert.ok(
-    new RegExp(`c\\[\\s*${spaceStatusToken}\\s*\\]`).test(spaceGroupsSrc),
-    "B-SUB-04: mobile agents.tsx spaceGroups counts must bucket by effectiveAgentStatus(a)",
+    delegatedSpaceGroups || new RegExp(`c\\[\\s*${spaceStatusToken}\\s*\\]`).test(spaceGroupsSrc),
+    "B-SUB-04: mobile agents.tsx spaceGroups counts must bucket by effectiveAgentStatus(a) (or buildClassicAgentSpaceGroups.resolveStatus)",
   );
   assert.ok(
-    new RegExp(`RANK\\[\\s*${spaceStatusToken}\\s*\\]\\s*-\\s*RANK\\[\\s*${spaceStatusToken}\\s*\\]`).test(spaceGroupsSrc),
+    delegatedSpaceGroups ||
+      new RegExp(`RANK\\[\\s*${spaceStatusToken}\\s*\\]\\s*-\\s*RANK\\[\\s*${spaceStatusToken}\\s*\\]`).test(spaceGroupsSrc),
     "B-SUB-04: mobile agents.tsx spaceGroups RANK sort must compare effectiveAgentStatus(x) vs effectiveAgentStatus(y)",
   );
 
@@ -710,7 +737,16 @@ test("B-SUB-05: Desktop listGroup and Mobile effectiveAgentStatus agree on every
   const parityCases: Array<{ label: string; agent: Agent; expected: AgentStatus }> = [
     { label: "idle + working subagents", agent: makeAgent({ status: "idle", subagents: 2, subagentsWorking: 2 }), expected: "working" },
     { label: "idle + 0 working subagents", agent: makeAgent({ status: "idle", subagents: 2, subagentsWorking: 0 }), expected: "idle" },
-    { label: "blocked + working subagents", agent: makeAgent({ status: "blocked", subagents: 2, subagentsWorking: 1 }), expected: "blocked" },
+    {
+      label: "blocked + working subagents",
+      agent: makeAgent({
+        status: "blocked",
+        interaction: { kind: "permission", source: "terminal", prompt: "Allow command?" },
+        subagents: 2,
+        subagentsWorking: 1,
+      }),
+      expected: "blocked",
+    },
     { label: "working + 0 working subagents", agent: makeAgent({ status: "working", subagents: 2, subagentsWorking: 0 }), expected: "working" },
     { label: "unknown + working subagents", agent: makeAgent({ status: "unknown", subagents: 1, subagentsWorking: 1 }), expected: "working" },
   ];

@@ -1,0 +1,100 @@
+.assistant-pane-root .asst-stop-receipt {
+  font-size: calc(13px * var(--ts, 1));
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+/* When the dock uses the natural left margin instead of pushing the chat
+   to the right, keep the actual responsive column inside that margin. The
+   matching space on the other side preserves the stage center. */
+.v3-asst-body[data-phone-dock="open"] .asst-stage-lower {
+  --asst-side-clearance: max(0px, var(--asst-anchor-left, 0px) - var(--asst-pad-left, 0px));
+}
+
+.v3-asst-body[data-phone-dock="open"] .asst-stage-lower[data-stage-layout="thread"]
+:is(.asst-chat-column, .asst-composer-wrap) {
+  width: calc(100% - 2 * var(--asst-side-clearance));
+}
+
+.v3-asst-body[data-phone-dock="open"] .asst-stage-lower > .cb-header {
+  max-inline-size: calc(100% - 2 * var(--asst-side-clearance));
+}
+
+/* Both columns are measured from the same lower pane, after the real side
+   panels have taken their space. Keep the scroll track out of that measure. */
+.assistant-pane-root[data-conversation="main"][data-chatui-parity="1"] .asst-stage-lower[data-stage-layout="thread"] {
+  --thread-inset: 16px;
+  --thread-limit: clamp(740px, 68cqi, 1080px);
+  --thread-width: min(calc(100cqi - 2 * var(--asst-side-clearance, 0px)), var(--thread-limit));
+
+  & > .asst-composer-wrap {
+    width: var(--thread-width);
+    max-width: none;
+    padding-inline: var(--thread-inset);
+  }
+
+  & > .asst-chat-scroll {
+    padding-inline: 0;
+    scrollbar-gutter: stable both-edges;
+  }
+
+  & > .asst-chat-scroll > .asst-chat-column {
+    width: calc(var(--thread-width) - 2 * var(--thread-inset));
+    max-width: none;
+  }
+
+  & :is(.asst-inline-prose-wrap, .asst-inline-extras, .asst-quiet-group-bar, .asst-quiet-group-expanded) {
+    max-width: 100%;
+  }
+
+  & .bubble-row.assistant:not(.is-card) > .bubble.assistant {
+    width: 100%;
+  }
+}
+
+/* Match the lower pane's card reservation and transition in both directions.
+   The phone can consume either the natural gutter or actual left padding. */
+.v3-assistant-stage.is-centered-dot .v3-asst-body.is-centered:not(.is-exclusive)[data-rail="card"]
+.assistant-pane-root.is-full-stage[data-conversation="main"] > .asst-avatar-stage.is-stage {
+  padding-right: 292px;
+  padding-left: var(--asst-pad-left, 0px);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .v3-assistant-stage.is-centered-dot .v3-asst-body:is([data-rail="card"], [data-rail="none"])
+  .assistant-pane-root.is-full-stage[data-conversation="main"] > .asst-avatar-stage.is-stage {
+    transition-duration: 380ms;
+  }
+}
+
+/* The phone key reaches the direct header, not the messages. Reserve its
+   8px inset + 44px face + 4px gap even when the desktop sidebar leaves a
+   narrower lane than the viewport. Center wide headers between equal gutters. */
+.v3-asst-body > .asst-party-rail[data-solo] ~ .v3-asst-center
+.assistant-pane-root[data-conversation="direct"] > .asst-stage-lower {
+  --direct-key-space: 56px;
+  padding-inline-start: 0;
+
+  & > .cb-header {
+    max-inline-size: calc(100% - 2 * var(--direct-key-space));
+  }
+}
+
+@container assistant-pane (max-width: 560px) {
+  .v3-asst-body > .asst-party-rail[data-solo] ~ .v3-asst-center
+  .assistant-pane-root[data-conversation="direct"] > .asst-stage-lower {
+    & > .cb-header {
+      max-inline-size: none;
+      margin-inline-start: var(--direct-key-space);
+      inline-size: calc(100% - var(--direct-key-space) - 16px);
+    }
+
+    & > .cb-header.is-start {
+      inline-size: calc(100% - var(--direct-key-space) - 32px);
+    }
+
+    & > .asst-chat-scroll {
+      padding-inline: 8px;
+    }
+  }
+}

@@ -596,6 +596,37 @@ export async function waitBufferedAmountBelow(
   });
 }
 
+/** Max wait (ms) for a newly opened dynamic file channel (`hp-get`/`hp-put`) to receive its initial command. */
+export const WEBRTC_FILE_CHANNEL_OPEN_TIMEOUT_MS = 15_000;
+/** Max inactivity (ms) on an active `hp-put` channel before aborting leaked writers and releasing withheld rwnd. */
+export const WEBRTC_FILE_CHANNEL_IDLE_TIMEOUT_MS = 45_000;
+
+export interface ResettableChannelTimer {
+  arm(ms: number): void;
+  clear(): void;
+}
+
+/** Creates an unref'd single-slot idle/open watchdog timer for dynamic WebRTC file channels. */
+export function createResettableChannelTimer(onTimeout: () => void): ResettableChannelTimer {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  return {
+    arm(ms: number) {
+      if (timer !== null) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        onTimeout();
+      }, Math.max(10, ms));
+      timer.unref?.();
+    },
+    clear() {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    },
+  };
+}
+
 /** Parses remote SDP `a=max-message-size:<N>` and bounds it safely against `defaultChunkBytes`. */
 export function resolveRemoteWebRtcChunkBytes(sdp: string, defaultChunkBytes: number): number {
   const m = SDP_MAX_MSG_SIZE_RE.exec(sdp);

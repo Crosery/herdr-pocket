@@ -211,7 +211,7 @@ test("5. WorkbenchView FileViewer builds blobUrl from chunked rawBinaryBytes for
   // 5c: Main file-load useEffect must not put `fetchedBytes` directly in its dependency array (causes retryRev>0 data wipe).
   const loadEffectIdx = src.indexOf("const sameLoadedFile =");
   assert.ok(loadEffectIdx > 0);
-  const loadEffectTail = src.slice(loadEffectIdx, loadEffectIdx + 3600);
+  const loadEffectTail = src.slice(loadEffectIdx, loadEffectIdx + 5500);
   const depsMatch = loadEffectTail.match(/\}\s*,\s*\[([^\]]*tab\.path[^\]]*)\]\);/);
   assert.ok(depsMatch, "expected file-load useEffect dependency array");
   assert.doesNotMatch(

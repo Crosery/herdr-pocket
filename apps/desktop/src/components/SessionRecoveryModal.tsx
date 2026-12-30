@@ -233,7 +233,7 @@ export function SessionRecoveryModal() {
   const isSlashResume = seed?.source === "slash_resume";
   const activeSeedCwd = seed?.cwd?.trim() || "";
   const canonicalSeedHarness = canonicalHarnessKey(seed?.harness);
-  const canReplaceInPlace = Boolean(isSlashResume && seed?.localId && seed?.agentStatus !== "working");
+  const canReplaceInPlace = Boolean(isSlashResume && seed?.localId && seed?.agentStatus !== "working" && seed?.agentStatus !== "blocked");
 
   const [hostFilter, setHostFilter] = useState<string>("__all__");
   const [cwdScope, setCwdScope] = useState<"cwd" | "all">("all");
@@ -560,7 +560,7 @@ export function SessionRecoveryModal() {
             ...(row.item.address ? { address: row.item.address } : {}),
             ...(row.item.sessionKey ? { sessionKey: row.item.sessionKey } : {}),
             ...(space ? { space } : {}),
-            ...(wantReplace && seed?.localId ? { targetAddress: seed.localId, replaceTarget: true } : {}),
+            ...(wantReplace && seed?.localId ? { targetAddress: seed.localId, replaceTarget: true, ...(seed.currentSessionKey ? { expectedTargetSessionKey: seed.currentSessionKey } : {}) } : {}),
           },
           30_000,
         );
@@ -596,7 +596,7 @@ export function SessionRecoveryModal() {
         setBusyKey(null);
       }
     },
-    [canReplaceInPlace, fetchHostPool, isSlashResume, seed?.agentKey, seed?.hostId, seed?.localId, seed?.space, toast],
+    [canReplaceInPlace, fetchHostPool, isSlashResume, seed?.agentKey, seed?.currentSessionKey, seed?.hostId, seed?.localId, seed?.space, toast],
   );
 
   const handleResumeAllTracked = async () => {
@@ -900,7 +900,7 @@ export function SessionRecoveryModal() {
               </span>
             ) : null}
             <span className="srec-instance-mode">
-              {canReplaceInPlace ? "空闲 · Enter 原位切换" : "运行中 · Enter 同空间新开"}
+              {canReplaceInPlace ? "空闲 · Enter 原位切换" : seed?.agentStatus === "blocked" ? "等待确认 · Enter 同空间新开" : "运行中 · Enter 同空间新开"}
             </span>
           </div>
         ) : null}

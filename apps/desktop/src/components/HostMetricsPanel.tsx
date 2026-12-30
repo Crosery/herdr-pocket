@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertCircle,
   BatteryCharging,
   Clock,
   Cpu,
@@ -27,7 +28,10 @@ import {
   formatBytesPairCompact,
   formatMetricsSummaryLine,
   formatUptimeCompact,
+  hasAnyHostTelemetry,
+  hasHostMemoryTelemetry,
   isUnsupportedMetricsError,
+  sanitizeHostMetrics,
   severityLabel,
   shouldPollHostMetrics,
   thermalStateLabel,
@@ -63,28 +67,36 @@ function formatSampleClock(ts: number): string {
   return `${hh}:${mm}:${ss}`;
 }
 
-function severityBadgeTone(severity: HostMetricSeverity): "mint" | "warn" | "blush" {
+function severityBadgeTone(severity: HostMetricSeverity): "mint" | "warn" | "blush" | "neutral" {
   if (severity === "hot") return "blush";
   if (severity === "warn") return "warn";
+  if (severity === "unknown") return "neutral";
   return "mint";
 }
 
 /**
  * Visibility-aware, zero-idle live hardware telemetry poller for online hosts.
  * Polls `host.metrics` ONLY while mounted, `enabled`, `document.visibilityState === "visible"`,
- * host is online, and host is not marked legacy-unsupported.
+ * host is reachable (relay connected + online, or active direct link), and host is not legacy-unsupported.
  */
 export function useHostMetricsPoller(
   hosts: readonly Device[],
-  opts: { enabled?: boolean } = {},
+  opts: {
+    enabled?: boolean;
+    relayOnline?: boolean;
+    directMap?: Readonly<Record<string, string | undefined>>;
+  } = {},
 ): {
   byHost: Record<string, HostMetricsEntry>;
   refreshHost: (hostId: string) => void;
 } {
   const enabled = opts.enabled ?? true;
+  const relayOnline = opts.relayOnline ?? true;
+  const directMap = opts.directMap;
   const [visible, setVisible] = useState<boolean>(isDocumentVisible);
   const [byHost, setByHost] = useState<Record<string, HostMetricsEntry>>({});
   const fenceRef = useRef<HostMetricsRequestFence>(new HostMetricsRequestFence());
+  const prevRelayOnlineRef = useRef<boolean>(relayOnline);
   const aliveRef = useRef(true);
 
   useEffect(() => {
@@ -102,9 +114,23 @@ export function useHostMetricsPoller(
   }, []);
 
   const allHostDevices = useMemo(
-    () => hosts.filter((h) => h.kind === "host"),
-    [hosts],
+    () =>
+      hosts
+        .filter((h) => h.kind === "host")
+        .map((h) => {
+          const hasDirect = Boolean(directMap?.[h.id]);
+          const reachable = hasDirect || (relayOnline && h.online);
+          return reachable === h.online ? h : { ...h, online: reachable };
+        }),
+    [directMap, hosts, relayOnline],
   );
+  const rawHostsByIdRef = useRef<Map<string, Device>>(new Map());
+  rawHostsByIdRef.current = new Map(hosts.filter((h) => h.kind === "host").map((h) => [h.id, h]));
+  const relayOnlineRef = useRef<boolean>(relayOnline);
+  relayOnlineRef.current = relayOnline;
+  const directMapRef = useRef<Readonly<Record<string, string | undefined>> | undefined>(directMap);
+  directMapRef.current = directMap;
+
   const allHostsSig = useMemo(
     () => allHostDevices.map((h) => `${h.id}:${h.online ? 1 : 0}:${h.version ?? ""}`).join("|"),
     [allHostDevices],
@@ -125,13 +151,22 @@ export function useHostMetricsPoller(
   const reconcileHostsNow = useCallback(() => {
     const invalidated = fenceRef.current.reconcile(allHostsRef.current);
     if (invalidated.length === 0) return;
-    for (const id of invalidated) {
-      unsupportedHostVersions.delete(id);
-    }
     setByHost((prev) => {
       let changed = false;
       const next = { ...prev };
       for (const id of invalidated) {
+        const raw = rawHostsByIdRef.current.get(id);
+        const keepStaleOnRelayDrop =
+          Boolean(raw?.online) && !relayOnlineRef.current && !directMapRef.current?.[id];
+        if (keepStaleOnRelayDrop) {
+          const cur = next[id];
+          if (cur?.loading) {
+            next[id] = { ...cur, loading: false };
+            changed = true;
+          }
+          continue;
+        }
+        unsupportedHostVersions.delete(id);
         if (id in next) {
           delete next[id];
           changed = true;
@@ -145,10 +180,41 @@ export function useHostMetricsPoller(
     reconcileHostsNow();
   }, [allHostsSig, reconcileHostsNow]);
 
+  useEffect(() => {
+    const wasRelayOnline = prevRelayOnlineRef.current;
+    prevRelayOnlineRef.current = relayOnline;
+    if (relayOnline && !wasRelayOnline) {
+      setByHost((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const [id, cur] of Object.entries(next)) {
+          if (cur.error) {
+            next[id] = { ...cur, error: null };
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    }
+  }, [relayOnline]);
+
   const fetchOne = useCallback((hostId: string, force = false) => {
     reconcileHostsNow();
     const host = hostsByIdRef.current.get(hostId);
-    if (!host || !host.online) return;
+    if (!host || !host.online) {
+      if (force && !relayOnlineRef.current && !directMapRef.current?.[hostId]) {
+        setByHost((prev) => ({
+          ...prev,
+          [hostId]: {
+            metrics: prev[hostId]?.metrics ?? null,
+            loading: false,
+            unsupported: false,
+            error: "与服务器连接已断开，暂时无法刷新",
+          },
+        }));
+      }
+      return;
+    }
     const verSig = hostVersionSig(host);
     if (!force && unsupportedHostVersions.get(hostId) === verSig) {
       setByHost((prev) => {
@@ -184,13 +250,14 @@ export function useHostMetricsPoller(
         const latestHost = hostsByIdRef.current.get(hostId) ?? null;
         if (!fenceRef.current.isCurrent(token, latestHost)) return;
         unsupportedHostVersions.delete(hostId);
+        const sanitized = sanitizeHostMetrics(res);
         setByHost((prev) => ({
           ...prev,
           [hostId]: {
-            metrics: res,
+            metrics: sanitized,
             loading: false,
             unsupported: false,
-            error: null,
+            error: sanitized ? null : "主机返回的硬件状态格式不完整",
           },
         }));
       })
@@ -280,13 +347,14 @@ export function HostMetricsSummaryStrip({
       </div>
     );
   }
-  if (entry.metrics) {
-    const severity = evaluateMetricSeverity(entry.metrics);
-    const line = formatMetricsSummaryLine(entry.metrics);
+  const safe = sanitizeHostMetrics(entry.metrics);
+  if (safe) {
+    const severity = evaluateMetricSeverity(safe);
+    const line = formatMetricsSummaryLine(safe);
     if (!line) return null;
     return (
       <div className="hm-summary-row">
-        <span className={`hm-dot is-${severity}`} aria-hidden />
+        <span className={`hm-dot ${severity === "unknown" ? "is-idle" : `is-${severity}`}`} aria-hidden />
         <span className="hm-summary-text mono" title={line}>
           {line}
         </span>
@@ -308,9 +376,11 @@ export function HostMetricsSummaryStrip({
 export function HostMetricsDetailPanel({
   entry,
   onRefresh,
+  disconnected = false,
 }: {
   entry?: HostMetricsEntry;
   onRefresh: () => void;
+  disconnected?: boolean;
 }) {
   if (entry?.unsupported) {
     return (
@@ -323,13 +393,17 @@ export function HostMetricsDetailPanel({
     );
   }
 
-  const m = entry?.metrics ?? null;
+  const m = sanitizeHostMetrics(entry?.metrics);
   if (!m) {
     return (
       <div className="hm-panel" role="region" aria-label="实时硬件状态">
         <div className="hm-panel-head">
           <span className="faint" style={{ fontSize: "calc(12.5px * var(--ts, 1))" }}>
-            {entry?.error ? `暂时无法读取：${entry.error}` : "正在采集主机硬件遥测…"}
+            {disconnected
+              ? "与服务器连接已断开，暂时无法读取实时硬件状态，重连后将自动恢复"
+              : entry?.error
+                ? `暂时无法读取：${entry.error}`
+                : "正在采集主机硬件遥测…"}
           </span>
           <PocketButton size="sm" variant="ghost" disabled={entry?.loading} onClick={onRefresh}>
             <RefreshCw size={13} className={entry?.loading ? "pk-spin" : undefined} />
@@ -340,20 +414,27 @@ export function HostMetricsDetailPanel({
     );
   }
 
+  const hasMem = hasHostMemoryTelemetry(m);
+  const hasTelemetry = hasAnyHostTelemetry(m);
   const overallSeverity = evaluateMetricSeverity(m);
   const cpuPct = typeof m.cpu.usagePct === "number" ? clampPct(m.cpu.usagePct) : null;
   const cpuSeverity =
     cpuPct !== null
       ? evaluatePctSeverity(cpuPct, HOST_METRIC_THRESHOLDS.cpuWarnPct, HOST_METRIC_THRESHOLDS.cpuHotPct)
       : "normal";
-  const memPct = computeMemoryUsagePct(m.memory);
-  const memSeverity = evaluatePctSeverity(
-    memPct,
-    HOST_METRIC_THRESHOLDS.memoryWarnPct,
-    HOST_METRIC_THRESHOLDS.memoryHotPct,
-  );
+  const memPct = hasMem ? computeMemoryUsagePct(m.memory) : null;
+  const memSeverity =
+    memPct !== null
+      ? evaluatePctSeverity(
+          memPct,
+          HOST_METRIC_THRESHOLDS.memoryWarnPct,
+          HOST_METRIC_THRESHOLDS.memoryHotPct,
+        )
+      : "normal";
   const swapPct = computeSwapUsagePct(m.memory);
   const thermalText = thermalStateLabel(m.thermalState);
+  const cpuMetaLine =
+    [m.cpu.model, m.cpu.cores > 0 ? `${m.cpu.cores} 核` : null].filter(Boolean).join(" · ") || "暂缺";
 
   return (
     <div className="hm-panel" role="region" aria-label="实时硬件状态">
@@ -362,10 +443,12 @@ export function HostMetricsDetailPanel({
           <PocketBadge tone={severityBadgeTone(overallSeverity)}>
             {severityLabel(overallSeverity)}
           </PocketBadge>
-          <span className="hm-meta-chip mono">
-            <Clock size={12} />
-            <span>运行 {formatUptimeCompact(m.uptimeSec)}</span>
-          </span>
+          {m.uptimeSec > 0 ? (
+            <span className="hm-meta-chip mono">
+              <Clock size={12} />
+              <span>运行 {formatUptimeCompact(m.uptimeSec)}</span>
+            </span>
+          ) : null}
           {typeof m.batteryPct === "number" && Number.isFinite(m.batteryPct) ? (
             <span className="hm-meta-chip mono">
               <BatteryCharging size={12} />
@@ -390,6 +473,32 @@ export function HostMetricsDetailPanel({
         </div>
       </div>
 
+      {disconnected || entry?.error ? (
+        <div
+          className="hm-legacy-box"
+          role="alert"
+          style={
+            entry?.error
+              ? { background: "var(--blush-soft)", color: "var(--blush-text)" }
+              : { background: "var(--warn-soft)", color: "var(--warn-text)" }
+          }
+        >
+          <AlertCircle size={14} />
+          <span>
+            {disconnected
+              ? `与服务器连接已断开，以下为上次缓存数据，重连后自动恢复刷新${entry?.error ? `（刷新失败：${entry.error}）` : ""}`
+              : `刷新失败：${entry?.error}（以下为上次缓存数据）`}
+          </span>
+        </div>
+      ) : null}
+
+      {!hasTelemetry ? (
+        <div className="hm-legacy-box">
+          <Info size={14} />
+          <span>当前主机仅返回了部分状态信息，缺失硬件指标暂缺</span>
+        </div>
+      ) : null}
+
       <div className="hm-grid">
         <div className="hm-card">
           <div className="hm-card-head">
@@ -398,7 +507,7 @@ export function HostMetricsDetailPanel({
               <span>处理器</span>
             </span>
             <span className={`hm-card-value mono is-${cpuSeverity}`}>
-              {cpuPct !== null ? `${Math.round(cpuPct)}%` : `${m.cpu.cores} 核`}
+              {cpuPct !== null ? `${Math.round(cpuPct)}%` : m.cpu.cores > 0 ? `${m.cpu.cores} 核` : "—"}
             </span>
           </div>
           {cpuPct !== null ? (
@@ -406,8 +515,8 @@ export function HostMetricsDetailPanel({
               <div className={`hm-bar-fill is-${cpuSeverity}`} style={{ width: `${cpuPct}%` }} />
             </div>
           ) : null}
-          <div className="hm-subline" title={m.cpu.model || `${m.cpu.cores} 核`}>
-            {[m.cpu.model, `${m.cpu.cores} 核`].filter(Boolean).join(" · ")}
+          <div className="hm-subline" title={cpuMetaLine}>
+            {cpuMetaLine}
           </div>
           {m.cpu.loadAvg ? (
             <div className="hm-subline mono">
@@ -423,14 +532,16 @@ export function HostMetricsDetailPanel({
               <span>内存</span>
             </span>
             <span className={`hm-card-value mono is-${memSeverity}`}>
-              {Math.round(memPct)}%
+              {memPct !== null ? `${Math.round(memPct)}%` : "—"}
             </span>
           </div>
-          <div className="hm-bar-track">
-            <div className={`hm-bar-fill is-${memSeverity}`} style={{ width: `${memPct}%` }} />
-          </div>
+          {memPct !== null ? (
+            <div className="hm-bar-track">
+              <div className={`hm-bar-fill is-${memSeverity}`} style={{ width: `${memPct}%` }} />
+            </div>
+          ) : null}
           <div className="hm-subline mono">
-            {formatBytesPairCompact(m.memory.usedBytes, m.memory.totalBytes)}
+            {hasMem ? formatBytesPairCompact(m.memory.usedBytes, m.memory.totalBytes) : "暂缺"}
           </div>
           {swapPct !== null && typeof m.memory.swapTotalBytes === "number" ? (
             <div className="hm-row">

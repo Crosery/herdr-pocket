@@ -3,7 +3,8 @@ import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } fr
 import * as Native from "react-native";
 import { Pressable, View } from "react-native";
 import { Text } from "react-native-paper";
-import { router, type Href } from "expo-router";
+import type { Href } from "expo-router";
+import { mobileRouter as router } from "../../lib/routerReadiness";
 import { PHONE_PRESETS } from "../../lib/phoneAppearance";
 import { PhoneProfileSections } from "./PhoneProfileSections";
 import { ExperimentalSettingsView } from "./ExperimentalSettingsView";
@@ -218,7 +219,7 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
 
       <PocketSheet visible={openSheet === "pair"} onDismiss={() => setOpenSheet(null)} title="配对设备">
         <Row icon="qrcode-scan" title="扫码连接电脑" onPress={() => { setOpenSheet(null); router.push("/scan"); }} />
-        <Row icon="qrcode" title="邀请新设备" onPress={() => { setOpenSheet(null); router.push("/pair-new"); }} />
+        <Row icon="qrcode" title="邀请设备" onPress={() => { setOpenSheet(null); router.push("/pair-new"); }} />
       </PocketSheet>
       <PocketSheet visible={openSheet === "terminal"} onDismiss={() => setOpenSheet(null)} title="终端">
         <Text style={{ color: p.muted }}>显示方式</Text>
@@ -389,11 +390,11 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
       <PocketDialog
         visible={confirmRePair}
         onDismiss={() => setConfirmRePair(false)}
-        title="要重新配对吗？"
-        body="这台手机的授权会作废，之后扫码或输入配对码即可重新连接。"
+        title={demo ? "要退出演示模式吗？" : "要重新配对吗？"}
+        body={demo ? "退出演示后可扫码或输入邀请链接连接真实服务器。" : "这台手机的授权会作废，之后扫码或输入配对码即可重新连接。"}
         actions={[
           { label: "取消", tone: "ghost", onPress: () => setConfirmRePair(false) },
-          { label: "重新配对", tone: "danger", onPress: () => { setConfirmRePair(false); void signOut().then(() => router.replace("/connect")); } },
+          { label: demo ? "退出演示" : "重新配对", tone: "danger", onPress: () => { setConfirmRePair(false); void signOut().then(() => router.replace("/connect")); } },
         ]}
       />
     </PageBackground>

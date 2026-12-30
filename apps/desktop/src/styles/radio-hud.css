@@ -1,3 +1,71 @@
+/* Keep the 36px layout rail and the 28px keys. Both 32px glass tracks share
+   one optical inset; the additional clearance is not a second button border. */
+.is-centered-dot .v3-asst-topbar.is-quiet {
+  --bar-well: color-mix(in srgb, var(--surface-3) 78%, transparent);
+  --bar-key: var(--surface);
+  --bar-shadow: inset 0 1px 0 var(--glass), 0 0 0 1px var(--line-soft),
+    0 1px 3px color-mix(in srgb, var(--ink) 10%, transparent);
+}
+:root[data-theme="dark"] .is-centered-dot .v3-asst-topbar.is-quiet {
+  --bar-well: color-mix(in srgb, var(--surface-2) 80%, transparent);
+  --bar-key: color-mix(in srgb, var(--surface-3) 94%, var(--ink));
+  --bar-shadow: inset 0 0 0 1px var(--line-soft), var(--shadow-sm);
+}
+.is-centered-dot .v3-asst-topbar.is-quiet :is(.v3-asst-switcher, .v3-asst-topbar-right) {
+  position: relative;
+  isolation: isolate;
+  box-sizing: border-box;
+  height: 36px;
+  border: 1px solid transparent;
+  padding: 3px;
+  background: transparent;
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+.is-centered-dot .v3-asst-topbar.is-quiet .v3-asst-switcher-sheen {
+  opacity: 1;
+  position: absolute;
+  inset: 1px 0;
+  z-index: -1;
+  border-radius: 11px;
+  background: linear-gradient(color-mix(in srgb, var(--glass) 32%, transparent), transparent 60%), var(--bar-well);
+  box-shadow: inset 0 0 0 1px var(--line-soft);
+  -webkit-backdrop-filter: blur(16px) saturate(1.1);
+  backdrop-filter: blur(16px) saturate(1.1);
+  pointer-events: none;
+}
+/* In a collapsed window the extra search key already occupies the leading
+   clearance. Extend the surface rather than shrinking any live target. */
+@container assistant-stage (max-width: 420px) {
+  .is-centered-dot .v3-asst-topbar.is-quiet .v3-asst-topbar-right {
+    padding-inline: 0;
+    border-inline-width: 0;
+  }
+  .is-centered-dot .v3-asst-topbar.is-quiet .v3-asst-topbar-right .v3-asst-switcher-sheen {
+    inset-inline: -2px;
+  }
+}
+.is-centered-dot .v3-asst-topbar.is-quiet .v3-dot-menu { right: 0; }
+.is-centered-dot .v3-asst-topbar.is-quiet .v3-asst-tools button {
+  color: var(--muted);
+  border-radius: 9px;
+}
+.is-centered-dot .v3-asst-topbar.is-quiet .v3-asst-tools button:hover:not(:disabled) {
+  color: var(--ink);
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+}
+.is-centered-dot .v3-asst-topbar.is-quiet .v3-asst-switcher-droplet,
+.is-centered-dot .v3-asst-topbar.is-quiet .v3-asst-tools button:is(.active,[aria-expanded="true"]):not(:disabled) {
+  background: var(--bar-key);
+  box-shadow: var(--bar-shadow);
+  color: var(--ink);
+  border-radius: 9px;
+}
+.is-centered-dot .v3-asst-topbar.is-quiet .v3-asst-tools .v3-asst-call:is(:hover,.active) svg {
+  color: var(--mint-text);
+}
+
 /* Desktop chrome follows the surrounding workspace. Device finishes stay inside the phone. */
 .v3-asst-body > .asst-party-rail {
   /* Keep 40px seats, 1px of clearance and the 1px casing on either side. */
@@ -15,19 +83,11 @@
 }
 .v3-asst-body .asst-party-rail .asst-party-slot:not(:disabled):hover { background: var(--surface-3); }
 .v3-asst-body .asst-party-rail .asst-party-slot[aria-current]::before { content: none; }
-.asst-party-rail .asst-party-latch {
-  position: absolute;
-  pointer-events: none;
-  inset: 1px;
-  border-radius: 50%;
-  border: 1px solid color-mix(in srgb, var(--ink) 40%, transparent);
-  transition: border-color 160ms ease;
-}
-.asst-party-rail .asst-party-slot:is(:hover, :focus-visible) .asst-party-latch { border-color: var(--muted); }
-:is(.asst-party-rail, .asst-party-picker) .asst-party-portrait {
-  border-radius: 50%;
-  background: var(--surface-2);
-  box-shadow: 0 0 0 1px var(--line-soft);
+.asst-party-rail .asst-party-portrait {
+  display: grid;
+  place-items: center;
+  color: inherit;
+  background: transparent;
 }
 .asst-party-rail .asst-party-slot:hover .asst-party-portrait { transform: scale(1.035); }
 .asst-party-rail .asst-party-slot:active .asst-party-portrait { transform: scale(.96); }
@@ -43,7 +103,7 @@
   background: var(--mint-soft);
   color: var(--mint-text);
 }
-:is(.asst-party-rail, .asst-party-picker) .asst-party-count {
+.asst-party-rail .asst-party-count {
   flex: none;
   border-radius: 999px;
   font-variant-numeric: tabular-nums;
@@ -57,26 +117,6 @@
   right: 3px;
 }
 .asst-party-rail[data-solo] .asst-party-slot .asst-party-count { top: 3px; }
-/* Keep the unseen count and +N on separate baselines even when text is scaled. */
-.v3-asst-body .asst-party-rail .asst-party-more[data-badged] {
-  padding-top: 16px; /* 1px inset + 15px badge line */
-  font-size: min(14px, calc(12px * var(--ts, 1)));
-  line-height: 1;
-}
-.asst-party-rail .asst-party-more .asst-party-count {
-  left: 50%;
-  right: auto;
-  translate: -50% 0;
-}
-.asst-party-picker .asst-party-search .pk-input { background: var(--surface-2); }
-.asst-party-picker .asst-party-search > svg { pointer-events: none; }
-.asst-party-picker .asst-party-results .pk-btn.asst-party-result {
-  border-radius: 12px;
-  color: var(--ink);
-}
-.asst-party-picker .asst-party-results .pk-btn.asst-party-result:hover:not(:disabled) { background: var(--surface-2); }
-.asst-party-picker .asst-party-results .pk-btn.asst-party-result[aria-current] { background: var(--surface-3); }
-
 /* One ceramic surface for every destination. The lamp alone varies by urgency. */
 .asst-inline-relay { display: contents; }
 .is-centered-dot .v3-asst-center .pk-btn.asst-inline-anchor {
@@ -128,18 +168,21 @@
 .is-centered-dot .v3-asst-center .asst-inline-peek-box { border-left-color: var(--divider); }
 
 :is(html[data-app-focused="false"], :root[data-idle], :root[data-calm], :root[data-blurred], :root[data-user-idle]) .asst-party-rail,
-:is(html[data-app-focused="false"], :root[data-idle], :root[data-calm], :root[data-blurred], :root[data-user-idle]) .asst-party-picker,
-:is(html[data-app-focused="false"], :root[data-idle], :root[data-calm], :root[data-blurred], :root[data-user-idle]) :is(.asst-party-rail, .asst-party-picker, .v3-asst-topbar, .asst-avatar-stage.is-stage) *,
+:is(html[data-app-focused="false"], :root[data-idle], :root[data-calm], :root[data-blurred], :root[data-user-idle]) :is(.asst-party-rail, .v3-asst-topbar, .asst-avatar-stage.is-stage) *,
 :is(html[data-app-focused="false"], :root[data-idle], :root[data-calm], :root[data-blurred], :root[data-user-idle]) .is-centered-dot :is(.asst-inline-anchor, .asst-avatar-stage.is-stage, .composer-card.is-dot-pill) {
   animation: none !important;
   transition: none !important;
 }
 @media (prefers-reduced-motion: reduce) {
-  .asst-party-rail, .asst-party-picker,
-  :is(.asst-party-rail, .asst-party-picker, .v3-asst-topbar, .asst-avatar-stage.is-stage) *,
+  .asst-party-rail,
+  :is(.asst-party-rail, .v3-asst-topbar, .asst-avatar-stage.is-stage) *,
   .is-centered-dot :is(.asst-inline-anchor, .asst-avatar-stage.is-stage, .composer-card.is-dot-pill) {
     animation: none !important;
     transition: none !important;
   }
-  .asst-party-rail .asst-party-latch { transform: none !important; }
+}
+/* Immediate tactile contrast survives pause and reduced-motion modes. */
+.asst-party-rail .asst-party-slot:enabled:active .asst-party-portrait {
+  filter: brightness(.85);
+  transition: none !important;
 }

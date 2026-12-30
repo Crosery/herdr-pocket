@@ -7,23 +7,6 @@
   max-height: calc(100% - 24px);
   display: flex;
   flex-direction: column;
-  will-change: transform, opacity;
-  animation: ap-dock-enter var(--radio-seat) cubic-bezier(0.22, 1.04, 0.36, 1) both;
-}
-
-@keyframes ap-dock-enter {
-  0% {
-    opacity: 0;
-    transform: translate3d(-22px, 0, 0) scale(0.98);
-  }
-  72% {
-    opacity: 1;
-    transform: translate3d(2px, 0, 0) scale(1);
-  }
-  100% {
-    opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
-  }
 }
 
 /* Independent finish on the rim, texture under the glass, wallpaper behind the content. */
@@ -298,3 +281,18 @@
   flex-direction: column;
 }
 
+
+/* One clock for the bezel and the live glass. Invert the bezel's translation
+   and scale about their common centre; the controls keep their final bounds. */
+@property --rim-distance {
+  syntax: "<number>";
+  inherits: true;
+  initial-value: 0;
+}
+.ap-shell > .ap-screen[data-arriving] {
+  transform: scale(
+    calc(1 / (1 + var(--rim-w) * var(--rim-distance))),
+    calc(1 / (1 + var(--rim-h) * var(--rim-distance)))
+  ) translate3d(calc(var(--rim-x) * var(--rim-distance)), calc(var(--rim-y) * var(--rim-distance)), 0);
+  opacity: calc(1 - var(--rim-distance) * .45);
+}

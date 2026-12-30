@@ -135,7 +135,13 @@ test("reconcileAttentionSnapshot suppresses chimes for actively viewed agents an
   const initialAgents = [
     makeAgent({ key: "d1/bg", status: "working", statusSince: 1_000 }),
     makeAgent({ key: "d1/fg", status: "working", statusSince: 1_000 }),
-    makeAgent({ key: "d1/preblocked", status: "blocked", statusKind: "permission", statusNote: "Allow Bash?" }),
+    makeAgent({
+      key: "d1/preblocked",
+      status: "blocked",
+      statusKind: "permission",
+      statusNote: "Allow Bash?",
+      interaction: { kind: "permission", source: "terminal", prompt: "Allow Bash?" },
+    }),
   ];
 
   // Initial seed populates existing blocked agents silently with zero chimes/peeks.
@@ -148,7 +154,13 @@ test("reconcileAttentionSnapshot suppresses chimes for actively viewed agents an
   const nextAgents = [
     makeAgent({ key: "d1/bg", status: "done", updatedAt: 62_000 }),
     makeAgent({ key: "d1/fg", status: "done", updatedAt: 62_000 }),
-    makeAgent({ key: "d1/preblocked", status: "blocked", statusKind: "permission", statusNote: "Allow Bash?" }),
+    makeAgent({
+      key: "d1/preblocked",
+      status: "blocked",
+      statusKind: "permission",
+      statusNote: "Allow Bash?",
+      interaction: { kind: "permission", source: "terminal", prompt: "Allow Bash?" },
+    }),
   ];
   const afterDone = reconcileAttentionSnapshot(
     tracker,

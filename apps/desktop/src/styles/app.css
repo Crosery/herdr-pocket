@@ -11249,7 +11249,7 @@ html[data-app-focused="false"] .ext-detail-stage,
    Only the explicitly opened menu floats over the workspace. */
 .v3-assistant-stage.is-centered-dot {
   container: assistant-stage / inline-size;
-  --asst-scroll-fade-bg: var(--bg, var(--v3-canvas, var(--page)));
+  --asst-scroll-fade-bg: var(--v3-canvas, var(--page));
   background: var(--asst-scroll-fade-bg);
   color: var(--ink);
 }
@@ -11263,7 +11263,7 @@ html[data-app-focused="false"] .ext-detail-stage,
   justify-content: space-between;
   gap: 8px;
   padding: 0 14px;
-  background: var(--bg, var(--v3-canvas, var(--page)));
+  background: var(--v3-canvas, var(--page));
   color: var(--ink);
   isolation: isolate;
 }
@@ -12168,6 +12168,15 @@ html[data-app-focused="false"] .v3-dot-drawer-stage,
   display: grid;
   grid-template-columns: repeat(3, minmax(72px, 1fr));
   gap: 4px;
+  min-width: 0;
+}
+.rc-console,
+.rc-abilities,
+.rc-bank,
+.rc-prefs {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 7px;
   min-width: 0;
 }
 @container (max-width: 224px) {

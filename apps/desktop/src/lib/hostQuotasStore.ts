@@ -396,6 +396,14 @@ function dispatchQuotaAlertNotifications(alerts: readonly QuotaAlertItem[]): voi
 const entriesByHostId = new Map<string, HostQuotaEntry>();
 const listenersByHostId = new Map<string, Set<() => void>>();
 const inflightByKey = new Map<string, Promise<HostQuotasResult | null>>();
+const hostEpochById = new Map<string, number>();
+
+export function invalidateHostQuotasInFlight(hostId: string): void {
+  if (!hostId) return;
+  hostEpochById.set(hostId, (hostEpochById.get(hostId) ?? 0) + 1);
+  inflightByKey.delete(hostId);
+  inflightByKey.delete(`${hostId}\u0000force`);
+}
 
 let allHostsRevision = 0;
 let storeResetEpoch = 0;
@@ -475,8 +483,7 @@ export function setHostQuotasSnapshot(
 ): void {
   if (!hostId) return;
   // An external snapshot (including logout) supersedes every outstanding poll.
-  inflightByKey.delete(hostId);
-  inflightByKey.delete(`${hostId}\u0000force`);
+  invalidateHostQuotasInFlight(hostId);
   if (result === null) {
     if (!entriesByHostId.delete(hostId)) return;
     notifyHostListeners(hostId);
@@ -549,76 +556,47 @@ export function setHostQuotasSnapshot(
  */
 export function fetchHostQuotas(
   hostId: string,
-  opts?: {
-    forceRefresh?: boolean;
-    timeoutMs?: number;
-    hostName?: string;
-    rpcCallImpl?: typeof rpcCall;
-  },
+  opts?: { forceRefresh?: boolean; supersedeInFlight?: boolean; provider?: string; timeoutMs?: number; hostName?: string; rpcCallImpl?: typeof rpcCall },
 ): Promise<HostQuotasResult | null> {
   if (!hostId) return Promise.resolve(null);
   const forceRefresh = Boolean(opts?.forceRefresh);
+  if (opts?.supersedeInFlight) invalidateHostQuotasInFlight(hostId);
   const flightKey = forceRefresh ? `${hostId}\u0000force` : hostId;
   const existing = inflightByKey.get(`${hostId}\u0000force`) ?? inflightByKey.get(flightKey);
   if (existing) return existing;
   if (forceRefresh) inflightByKey.delete(hostId);
+  const myEpoch = hostEpochById.get(hostId) ?? 0;
 
   const prev = entriesByHostId.get(hostId);
-  writeHostEntry(hostId, {
-    quotas: prev?.quotas ?? [],
-    accounts: prev?.accounts ?? [],
-    updatedAt: prev?.updatedAt ?? 0,
-    sources: prev?.sources ?? [],
-    loading: true,
-  });
+  writeHostEntry(hostId, { quotas: prev?.quotas ?? [], accounts: prev?.accounts ?? [], updatedAt: prev?.updatedAt ?? 0, sources: prev?.sources ?? [], loading: true });
 
-  const timeoutMs =
-    typeof opts?.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
-      ? opts.timeoutMs
-      : HOST_QUOTAS_RPC_TIMEOUT_MS;
+  const timeoutMs = typeof opts?.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0 ? opts.timeoutMs : HOST_QUOTAS_RPC_TIMEOUT_MS;
   const callRpc = opts?.rpcCallImpl ?? rpcCall;
+  const rpcParams = { ...(forceRefresh ? { forceRefresh: true } : {}), ...(opts?.provider ? { provider: opts.provider } : {}) };
 
   const promise = Promise.resolve()
-    .then(() =>
-      callRpc(
-        hostId,
-        "host.quotas",
-        forceRefresh ? { forceRefresh: true } : {},
-        timeoutMs,
-      ),
-    )
+    .then(() => callRpc(hostId, "host.quotas", rpcParams as never, timeoutMs))
     .then((res) => {
-      if (inflightByKey.get(flightKey) !== promise) return null;
+      if ((hostEpochById.get(hostId) ?? 0) !== myEpoch || inflightByKey.get(flightKey) !== promise) return null;
       const normalized: HostQuotasResult = {
         quotas: Array.isArray(res?.quotas) ? res.quotas : [],
         accounts: Array.isArray(res?.accounts) ? res.accounts : [],
-        updatedAt:
-          typeof res?.updatedAt === "number" && Number.isFinite(res.updatedAt)
-            ? res.updatedAt
-            : Date.now(),
+        updatedAt: typeof res?.updatedAt === "number" && Number.isFinite(res.updatedAt) ? res.updatedAt : Date.now(),
         sources: Array.isArray(res?.sources) ? res.sources : [],
       };
       setHostQuotasSnapshot(hostId, normalized, opts?.hostName);
       return normalized;
     })
     .catch(() => {
-      if (inflightByKey.get(flightKey) !== promise) return null;
+      if ((hostEpochById.get(hostId) ?? 0) !== myEpoch || inflightByKey.get(flightKey) !== promise) return null;
       const cur = entriesByHostId.get(hostId);
       if (cur && cur.loading) {
-        writeHostEntry(hostId, {
-          ...cur, loading: false,
-          quotas: cur.quotas.map(bar => ({ ...bar, stale: true })),
-          accounts: cur.accounts.map(account => ({ ...account, stale: true })),
-        });
+        writeHostEntry(hostId, { ...cur, loading: false, quotas: cur.quotas.map(bar => ({ ...bar, stale: true })), accounts: cur.accounts.map(account => ({ ...account, stale: true })) });
         reconcileQuotaAlertCenter();
       }
       return null;
     })
-    .finally(() => {
-      if (inflightByKey.get(flightKey) === promise) {
-        inflightByKey.delete(flightKey);
-      }
-    });
+    .finally(() => { if (inflightByKey.get(flightKey) === promise) inflightByKey.delete(flightKey); });
 
   inflightByKey.set(flightKey, promise);
   return promise;
@@ -862,9 +840,7 @@ export function clearHostQuotasStoreForTest(): void {
     ...listenersByHostId.keys(),
   ]);
   const prevGlobalListeners = [...allHostsListeners];
-  entriesByHostId.clear();
-  inflightByKey.clear();
-  notifiedAlertKeys.clear();
+  entriesByHostId.clear(); inflightByKey.clear(); hostEpochById.clear(); notifiedAlertKeys.clear();
   allHostsListeners.clear();
   allHostsRevision = 0;
   storeResetEpoch += 1;

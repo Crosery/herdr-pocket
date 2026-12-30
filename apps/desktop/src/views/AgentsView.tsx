@@ -7,7 +7,7 @@ import { subscribeSecondTick } from "../lib/energyClock";
 import { resolveChatCtrlCDomContext, shouldForwardChatCtrlC } from "../lib/chatCtrlC";
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent } from "react";
 import { AlertCircle, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bot, Brain, ChevronDown, ChevronRight, Clock, Folder, FolderGit2, FolderOpen, FolderTree, Gauge, GitBranch, Laptop, Menu, Paperclip, Pencil, Plus, Radio, RefreshCw, ScreenShare, Search, Send, Square, Terminal, Trash2, X, Zap } from "lucide-react";
-import { PUT_LIMITS, agentProgram, createUsageRequests, mergeLiteUsageReport, applyRows, buildHarnessSwitchCommands, formatEffortLabel, hasInlineLiveTraceTail, isModelSelectionCurrent, isModelSwitchConfirmed, codexSwitchTarget, matchesSwitchTarget, shouldQueueChatPrompt, normalizeSwitchHarness, parseModelSwitchText, pickInlineQuotaSummary, resolveEffectiveModelId, resolveThinkingLevelsForModel, sameMessage, sanitizePlausibleModelId, stripModelEffortSuffix, textWithFiles, type Agent, type AgentModelsResult, type AgentStatus, type AgentUsageReport, type ConvEvent, type Device, type LaunchOption, type OmpModelRole, type SlashCommandItem, type SpaceInfo, type SubSession } from "@herdr-pocket/protocol";
+import { PUT_LIMITS, agentProgram, createUsageRequests, mergeLiteUsageReport, applyRows, buildHarnessSwitchCommands, formatEffortLabel, isModelSelectionCurrent, isModelSwitchConfirmed, codexSwitchTarget, matchesSwitchTarget, shouldQueueChatPrompt, normalizeSwitchHarness, parseModelSwitchText, pickInlineQuotaSummary, resolveEffectiveModelId, resolveThinkingLevelsForModel, sameMessage, sanitizePlausibleModelId, stripModelEffortSuffix, textWithFiles, type Agent, type AgentModelsResult, type AgentStatus, type AgentUsageReport, type ConvEvent, type Device, type LaunchOption, type OmpModelRole, type SlashCommandItem, type SpaceInfo, type SubSession } from "@herdr-pocket/protocol";
 import { EmptyState, PocketBadge, PocketButton, PocketCard, PocketErrorBoundary, PocketIconButton, PocketTooltip, PocketInput, PocketModal, PocketSelect, PocketSwitch, fs, overlayStore, useToast } from "../components/PocketUI";
 import { ChatTurnRail } from "../components/ChatTurnRail";
 import { hasMultipleTurns } from "../lib/chatTurnGeometry";
@@ -25,6 +25,7 @@ import { ChatRuntimePinBar, extractClientFallbackTodoList, type ChatRuntimePinBa
 import { publishAgentRecentEventsForProcessDetail } from "../components/ProcessDetailModal";
 import { canAutoFocusDomTarget } from "../lib/focusGuard";
 import { clearClientFallbackTodoList, publishClientFallbackTodoList, syncClientFallbackTodoScope } from "../lib/floatingDock";
+import { resolveTimelineTurn, type TimelineTurn } from "../lib/liveTurnPresentation";
 import { ChatInlineImageThumb, ChatInlineVideoCard, ChatTimelineRows, UserRowItem, CommandResultCard, InlineImageStrip, InlineVideoStrip, clockStr, collectDesktopLiveArrivalItems } from "../components/ChatTimeline";
 import { createLiveArrivalTracker, updateLiveArrivalTracker } from "../lib/smoothStream";
 import { COMPOSER_SLASH_CHIP_PLACEHOLDER, ComposerSlashChip } from "../components/ComposerSlashChip";
@@ -35,6 +36,8 @@ import { PortalViewerModal } from "../components/PortalViewerModal";
 import { SessionPortalPiP } from "../components/SessionPortalPiP";
 import { FolderExplorerModal, normalizeFolderKey } from "../components/FolderExplorerModal";
 import { VendorAvatar, XiaoyangOrb, statusTone } from "../components/MascotAndVendor";
+import { hasPromptEvidence, promptIdentity, promptStatus } from "../lib/agentPromptEvidence";
+import { CHOICE_SCREEN_LINES, currentPromptDeck, inspectAgentPrompt, sendVerifiedMenuAction } from "../lib/agentPromptGuard";
 import { AskQuestionDeck } from "../components/AskQuestionDeck";
 import { ModelBrandIcon } from "../components/ModelBrandIcon";
 import { ModelSwitchDropdown } from "../components/ModelSwitchDropdown";
@@ -61,16 +64,16 @@ import {
 import { searchChatEvents, resolveInitialChatMatchIndex } from "../lib/chatSearch";
 import { fetchOlderHistoryPageWithRetry } from "../lib/olderHistoryResilience";
 import {
-  buildAskQuestionDeck, buildChoiceSelectKeys, createChoiceReader,
-  findOpenQuestionToolCallWithId, isQuestionToolName,
+  buildChoiceSelectKeys, createChoiceReader, type AskDeckActionKind,
   resolveAsyncQuestionOptionReply, resolveAsyncQuestionWriteInReply,
-  shouldMarkAskCallSubmitted, summarizeAskQuestionInput,
+  shouldMarkAskCallSubmitted,
 } from "../lib/askQuestion";
 import { computeTurnTelemetry, fmtPctClean } from "../lib/turnTelemetry";
 import { copyToClipboard } from "../lib/bridge";
 import { extractImageTargets, extractVideoTargets, computeArrowStepAcrossTokens, findAdjacentAttachmentToken, findStagedAttachmentTokens, snapCollapsedCaretOutsideTokens, formatAttachmentPlaceholder, insertAttachmentPlaceholders, nextAttachmentPlaceholderIndex, parseOutgoingMessageSegments, removeAttachmentPlaceholder, splitComposerAttachmentTokens } from "../lib/chatImages";
-import { createBufferedEventMerger, foldConvEvents, foldConvEventsIncremental, mergeConvEvents, reconcileSessionEventsBatch, resolveSessionTrackTransition, type BufferedEventMerger, type ChatRow, type IncrementalFoldCache, type SessionEventsBatchKind, type SessionOwner } from "../lib/chatFold";
+import { MAX_PAGINATED_EVENTS, createBufferedEventMerger, foldConvEvents, foldConvEventsIncremental, mergeConvEvents, reconcileSessionEventsBatch, resolveSessionTrackTransition, type BufferedEventMerger, type ChatRow, type IncrementalFoldCache, type SessionEventsBatchKind, type SessionOwner } from "../lib/chatFold";
 import { CHAT_AUTO_FILL_BUFFER_PX, CHAT_HISTORY_LOAD_EDGE_PX, CHAT_LAYOUT_GAP_SETTLE_DELAY_MS, CHAT_SMOOTH_SCROLL_SETTLE_MS, CHAT_USER_SCROLL_UP_SLOP_PX, CHAT_USER_WHEEL_UP_GRACE_MS, bufferedChatPosition, captureReadingAnchor, computeClampedBottomScrollTop, computeOverscrollPastBottomPx, computeSessionReplacePagination, createChatLayoutGapReporter, foregroundTailKeep, isPureProgrammaticScrollEcho, pressureTailPosition, reconcilePinnedChatScroll, rememberChatTailSizes, restoreReadingAnchor, shouldAutoFillOlderHistory, shouldPageHistory, type ReadingAnchor } from "../lib/chatLayoutTelemetry";
+import { startInlineSubagentStream } from "../lib/inlineSubagentStream";
 import { canUseChatUi } from "../shell/agentInfo";
 import { resolveLocalDirectLauncherArgv } from "../lib/fastLocalCreate";
 import {
@@ -193,7 +196,7 @@ import { SpatialHint } from "../shell/useModifierHoldHints";
 import { logAction } from "../lib/log";
 import { trackSessionBindRetry, trackSessionUnbound } from "../lib/uiTelemetry";
 import { native } from "../lib/native";
-import { RichMarkdown, parseChoices } from "../lib/markdown";
+import { RichMarkdown } from "../lib/markdown";
 import { getInstalledPluginCommands, pluginStore } from "../lib/extensions";
 import { openAgentFileTarget } from "../lib/openFileTarget";
 import { ingestPortalStreamEvent } from "../lib/portalClient";
@@ -211,6 +214,8 @@ import {
   allAgents,
   greeting,
   liveStore,
+  findAgent,
+  settleAgentPrompt,
   relTime,
   settingsStore,
   spacedTitle,
@@ -314,11 +319,11 @@ export function AgentRow({
   const subWorkingCount = !offline ? (agent.subagentsWorking ?? 0) : 0;
   const subWorking = !offline && hasWorkingSubagents(agent);
   const subagentOnly = !offline && isOnlySubagentsWorking(agent);
-  const effectiveStatus: AgentStatus = subagentOnly ? "working" : agent.status;
+  const effectiveStatus: AgentStatus = subagentOnly ? "working" : promptStatus(agent);
   const totalSubs = Math.max(agent.subagents ?? 0, subWorkingCount);
   return (
     <button
-      className={`agent-row${selected ? " selected" : ""}${agent.status === "blocked" && !offline ? " needs-you" : ""}`}
+      className={`agent-row${selected ? " selected" : ""}${effectiveStatus === "blocked" && !offline ? " needs-you" : ""}`}
       title={title}
       onClick={() => {
         if (press.current?.fired) {
@@ -364,7 +369,7 @@ export function AgentRow({
               tone={offline ? "neutral" : statusTone(effectiveStatus)}
               pulse={!offline && (effectiveStatus === "working" || effectiveStatus === "blocked")}
             >
-              {offline ? "离线" : subagentOnly ? "子 Agent 运行中" : STATUS_LABEL[agent.status]}
+              {offline ? "离线" : subagentOnly ? "子 Agent 运行中" : STATUS_LABEL[effectiveStatus]}
             </PocketBadge>
           </span>
         </div>
@@ -539,6 +544,17 @@ const ElapsedDurationText = memo(function ElapsedDurationText({
   if (!text) return null;
   return <span className={className}>{text}</span>;
 });
+
+export function AgentTurnStatus({ turn, active }: { turn: TimelineTurn; active: boolean }) {
+  if (turn.owner) return null;
+  return (
+    <div className="t3-working-row" role="status" aria-live="polite">
+      <Brain size={13} className="t3-working-ic" />
+      <span className="t3-live-shine">思考中</span>
+      <ElapsedDurationText since={turn.startedAt} active={active} className="t3-working-elapsed mono" />
+    </div>
+  );
+}
 
 export interface SubagentHeadInfo {
   trail: SubSession[];
@@ -960,7 +976,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   }, [agent.key, cancelPendingAutoResume]);
 
   useEffect(() => () => cancelPendingAutoResume(), [cancelPendingAutoResume]);
-  const [choiceLines, setChoiceLines] = useState<string[]>([]);
+  const [choiceScreen, setChoiceScreen] = useState<{ owner: string; lines: string[] } | null>(null);
   const [choiceRefreshNonce, setChoiceRefreshNonce] = useState(0);
   const [dismissedAskCallId, setDismissedAskCallId] = useState<string | null>(null);
   const [seenLiveMenuCallId, setSeenLiveMenuCallId] = useState<string | null>(null);
@@ -1180,16 +1196,6 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const inFlightCursorRef = useRef<string | null>(null);
   const prevScrollTopRef = useRef(0);
   const autoFillCountRef = useRef(0);
-  const workingStartAgentKeyRef = useRef(agent.key);
-  const workingStartRef = useRef<number | null>(agent.status === "working" ? (agent.statusSince ?? Date.now()) : null);
-  if (workingStartAgentKeyRef.current !== agent.key) {
-    workingStartAgentKeyRef.current = agent.key;
-    workingStartRef.current = agent.status === "working" ? (agent.statusSince ?? Date.now()) : null;
-  } else if (agent.status === "working") {
-    if (workingStartRef.current === null) workingStartRef.current = agent.statusSince ?? Date.now();
-  } else if (workingStartRef.current !== null) {
-    workingStartRef.current = null;
-  }
   const streamLiveRef = useRef(false);
   const lastStreamEventAtRef = useRef(0);
   const chatPointerDownRef = useRef(false);
@@ -1199,7 +1205,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   hasSubsRef.current = Boolean(agent.subagents || subs.length);
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
-  const subLiveRef = useRef(false);
+  const subStreamRef = useRef<ReturnType<typeof startInlineSubagentStream> | null>(null);
   const sessionTrackRef = useRef<SessionOwner>({
     agentKey: agent.key,
     sessionKey: agent.sessionKey ?? null,
@@ -1328,7 +1334,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       setSessionEventsError(null); setSubEventsError(null); clearColdRetryTimer();
       goneSessionRef.current = null;
       eventsRetryGuardRef.current.invalidate(); setRetryingEvents(false);
-      setChoiceLines([]); setSubs([]); setSubTrail([]); setActiveChildSubs([]); setSubEvents([]);
+      setChoiceScreen(null); setSubs([]); setSubTrail([]); setActiveChildSubs([]); setSubEvents([]);
       if (opts?.clearAgentTransientState) {
         clearAgentChatQueueState(activeAgentKeyRef.current, { preserveOutgoing: opts.preserveOutgoing });
         dismissBtwTurn(activeAgentKeyRef.current);
@@ -2048,7 +2054,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
 
   useEffect(() => {
     const needsIncidentAck =
-      agent.status === "blocked" || Boolean(agent.errored) || Boolean(agent.interaction?.kind);
+      Boolean(agent.errored) || hasPromptEvidence(agent);
     if (!canMarkSeen || !needsIncidentAck) return;
     const timer = window.setTimeout(() => {
       acknowledgeAgentAttention(agent.key);
@@ -2093,61 +2099,25 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       setSubInitialLoading(false);
       return;
     }
-    let alive = true;
-    subLiveRef.current = false;
     setSubEvents([]);
     setActiveChildSubs([]);
     setSubEventsError(null);
     setSubInitialLoading(true);
-    const merger = createBufferedEventMerger((batch) => {
-      if (alive) setSubEvents((prev) => mergeConvEvents(prev, batch));
+    const target = { agent: agent.key, sub: activeSubKey };
+    const stream = startInlineSubagentStream({
+      deviceId: agent.deviceId, agentKey: agent.key, subKey: activeSubKey,
+      fetchEvents: limit => rpcCall(agent.deviceId, "session.events", { ...target, limit }),
+      fetchChildren: () => rpcCall(agent.deviceId, "session.children", target),
+      subscribe: (onEvent, onState) => subscribeStream(agent.deviceId, "session", target, onEvent, onState),
+      onEventsChange: setSubEvents,
+      onChildrenChange: setActiveChildSubs,
+      onStatus: error => { setSubEventsError(error); setSubInitialLoading(false); },
+      invalidateRetry: () => { eventsRetryGuardRef.current.invalidate(); setRetryingEvents(false); },
     });
-
-    void rpcCall(agent.deviceId, "session.events", { agent: agent.key, sub: activeSubKey, limit: 200 })
-      .then((res) => {
-        if (!alive) return;
-        const cd = extractResponseCooldownFailure(res);
-        setSubEventsError(cd);
-        merger.onInitialPage(res.events);
-      })
-      .catch((err) => {
-        if (!alive) return;
-        merger.onInitialReady();
-        setSubEventsError(parseSessionEventsError(err));
-      })
-      .finally(() => {
-        if (alive) setSubInitialLoading(false);
-      });
-
-    void rpcCall(agent.deviceId, "session.children", { agent: agent.key, sub: activeSubKey })
-      .then((res) => {
-        if (alive) setActiveChildSubs(res.sessions);
-      })
-      .catch(() => {});
-
-    const unsubSub = subscribeStream(
-      agent.deviceId,
-      "session",
-      { agent: agent.key, sub: activeSubKey },
-      (ev) => {
-        if (!alive || !ev) return;
-        if ((ev.kind === "session" || ev.kind === "session_event") && ev.event) {
-          setSubEventsError(null);
-          merger.onStreamEvent(ev.event as ConvEvent);
-        }
-      },
-      (st) => {
-        if (alive) {
-          subLiveRef.current = st?.kind === "live";
-        }
-      },
-    );
-
+    subStreamRef.current = stream;
     return () => {
-      alive = false;
-      subLiveRef.current = false;
-      merger.dispose();
-      unsubSub();
+      subStreamRef.current = null;
+      stream.dispose();
     };
   }, [activeSubKey, agent.deviceId, agent.key]);
 
@@ -2159,21 +2129,11 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       if (!alive || !visibleRef.current) return;
       if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
       subPollTick += 1;
-      const subLive = subLiveRef.current;
-      if (!subLive) {
-        void rpcCall(agent.deviceId, "session.events", { agent: agent.key, sub: activeSubKey, limit: 120 })
-          .then((res) => {
-            if (alive) setSubEvents((prev) => mergeConvEvents(prev, res.events));
-          })
-          .catch(() => {});
-      }
-      if (subPollTick % (subLive ? 5 : 3) === 0) {
-        void rpcCall(agent.deviceId, "session.children", { agent: agent.key, sub: activeSubKey })
-          .then((res) => {
-            if (alive) setActiveChildSubs(res.sessions);
-          })
-          .catch(() => {});
-      }
+      const stream = subStreamRef.current;
+      if (!stream) return;
+      const subLive = stream.isLive();
+      if (!subLive) void stream.recover();
+      if (subPollTick % (subLive ? 5 : 3) === 0) void stream.refreshChildren();
     }, 3_000);
     return () => {
       alive = false;
@@ -2264,17 +2224,10 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         })
         .catch(() => {});
     }
-    if (activeSubKey && !subLiveRef.current) {
-      void rpcCall(agent.deviceId, "session.events", { agent: agent.key, sub: activeSubKey, limit: 120 })
-        .then((res) => {
-          if (alive) setSubEvents((prev) => mergeConvEvents(prev, res.events));
-        })
-        .catch(() => {});
-      void rpcCall(agent.deviceId, "session.children", { agent: agent.key, sub: activeSubKey })
-        .then((res) => {
-          if (alive) setActiveChildSubs(res.sessions);
-        })
-        .catch(() => {});
+    const stream = subStreamRef.current;
+    if (activeSubKey && stream && !stream.isLive()) {
+      void stream.recover();
+      void stream.refreshChildren();
     }
     return () => {
       alive = false;
@@ -2369,103 +2322,41 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   }, [agent.cwd, agent.deviceId, agent.harness, agent.isShell, agent.key, agent.programPid, agent.sessionKey, chatVisited]);
 
   const displayedEvents = activeSub ? subEvents : events;
-  const openQuestionCall = useMemo(
-    () => (!activeSub ? findOpenQuestionToolCallWithId(displayedEvents) : null),
-    [activeSub, displayedEvents],
+  const promptState = useMemo(
+    () => inspectAgentPrompt(agent, eventsState.events, eventsState.sessionKey),
+    [agent, eventsState],
   );
-  const hasOpenQuestionTool = Boolean(openQuestionCall);
-  const shouldPollAskChoices =
-    !agent.errored &&
-    (agent.status === "blocked" ||
-      agent.interaction?.kind === "question" ||
-      agent.interaction?.kind === "permission" ||
-      agent.interaction?.kind === "auth" ||
-      (agent.status === "working" && hasOpenQuestionTool));
-  const askDismissed = Boolean(
-    dismissedAskCallId &&
-      (openQuestionCall ? dismissedAskCallId === openQuestionCall.callId : dismissedAskCallId === "__dismissed__"),
-  );
-
-  useEffect(() => {
+  useLayoutEffect(() => {
+    if (promptState.answered && eventsOwnerRef.current.agentKey === agent.key) settleAgentPrompt(agent);
+  }, [agent, promptState.answered]);
+  const prompt = !activeSub && hostOnline ? promptState.prompt : null;
+  const openQuestionCall = prompt?.call;
+  const promptEpoch = sessionEpochRef.current;
+  const owner = prompt ? JSON.stringify([prompt.identity, promptEpoch]) : null;
+  const actionOwner = openQuestionCall
+    ? JSON.stringify([agent.key, agent.sessionKey, agent.programPid, promptEpoch, openQuestionCall.callId])
+    : owner;
+  const awaitingInput = Boolean(owner && submittedAskCallId !== actionOwner && dismissedAskCallId !== actionOwner);
+  const shouldPollAskChoices = awaitingInput && (!openQuestionCall?.isAsync || !!prompt?.interaction?.choices?.length);
+  const promptBusy = useRef(false);
+  useLayoutEffect(() => {
     setDismissedAskCallId(null);
     setSeenLiveMenuCallId(null);
     setSubmittedAskCallId(null);
-  }, [agent.key]);
-
-  useEffect(() => {
-    const curCallId = openQuestionCall?.callId ?? null;
-    if (!shouldPollAskChoices) {
-      setDismissedAskCallId(null);
-      setSeenLiveMenuCallId(null);
-      setSubmittedAskCallId(null);
-      return;
-    }
-    if (curCallId) {
-      setSeenLiveMenuCallId((prev) => (prev && prev !== curCallId ? null : prev));
-      setSubmittedAskCallId((prev) => (prev && prev !== curCallId ? null : prev));
-    }
-  }, [openQuestionCall?.callId, shouldPollAskChoices]);
+  }, [actionOwner]);
+  useLayoutEffect(() => setChoiceScreen(null), [owner]);
 
   // Preserve the existing terminal prompt polling cadence while the menu is open.
   const CHOICE_POLL_MS = 900;
-  const refreshChoicesTimersRef = useRef<Set<number>>(new Set());
-  const clearRefreshChoicesTimers = useCallback(() => {
-    for (const id of refreshChoicesTimersRef.current) {
-      window.clearTimeout(id);
-    }
-    refreshChoicesTimersRef.current.clear();
-  }, []);
-
+  const readMenu = useCallback(async () => {
+    const res = await rpcCall(agent.deviceId, "terminal.read", { agent: agent.key, lines: CHOICE_SCREEN_LINES });
+    return res.ansi || res.text || "";
+  }, [agent.deviceId, agent.key]);
   useEffect(() => {
-    clearRefreshChoicesTimers();
-    return clearRefreshChoicesTimers;
-  }, [agent.key, clearRefreshChoicesTimers]);
-
-  const refreshChoicesSoon = useCallback(() => {
-    const reqKey = activeAgentKeyRef.current;
-    for (const delay of [160, 420, 860]) {
-      const id = window.setTimeout(() => {
-        refreshChoicesTimersRef.current.delete(id);
-        if (!mountedRef.current || activeAgentKeyRef.current !== reqKey) return;
-        setChoiceRefreshNonce((n) => n + 1);
-      }, delay);
-      refreshChoicesTimersRef.current.add(id);
-    }
-  }, []);
-
-  const refreshChoicesNow = useCallback(
-    async (settleMs = 150) => {
-      const reqKey = agent.key;
-      if (settleMs > 0) {
-        await new Promise((r) => window.setTimeout(r, settleMs));
-      }
-      if (!mountedRef.current || activeAgentKeyRef.current !== reqKey) return;
-      try {
-        const res = await rpcCall(agent.deviceId, "terminal.read", { agent: reqKey, lines: 50 });
-        if (!mountedRef.current || activeAgentKeyRef.current !== reqKey) return;
-        setChoiceLines((res.ansi || res.text || "").split("\n"));
-      } catch {
-        // fallback to scheduled poll
-      }
-      if (!mountedRef.current || activeAgentKeyRef.current !== reqKey) return;
-      refreshChoicesSoon();
-    },
-    [agent.deviceId, agent.key, refreshChoicesSoon],
-  );
-
-  useEffect(() => {
-    if (!visible || activeMode !== "chat" || activeSub || !shouldPollAskChoices || askDismissed) {
-      setChoiceLines([]);
-      return;
-    }
-    // Refresh on a new question or explicit interaction. An incoming text row does not
-    // change which terminal menu is on screen and must not restart the polling loop.
-    const reader = createChoiceReader(async () => {
-      const res = await rpcCall(agent.deviceId, "terminal.read", { agent: agent.key, lines: 50 });
-      return res.ansi || res.text || "";
-    }, setChoiceLines);
+    if (!visible || activeMode !== "chat" || !shouldPollAskChoices || !owner) return;
+    const reader = createChoiceReader(readMenu, lines => setChoiceScreen({ owner, lines }));
     const refresh = () => {
-      if (typeof document === "undefined" || document.visibilityState === "visible") void reader.refresh();
+      if (document.visibilityState === "visible" && !promptBusy.current) void reader.refresh();
     };
     refresh();
     const timer = window.setInterval(refresh, CHOICE_POLL_MS);
@@ -2473,42 +2364,20 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       reader.close();
       window.clearInterval(timer);
     };
-  }, [activeMode, activeSub, agent.deviceId, agent.key, agent.interaction?.kind, agent.interaction?.prompt, askDismissed, choiceRefreshNonce, openQuestionCall?.callId, shouldPollAskChoices, visible]);
+  }, [activeMode, owner, readMenu, choiceRefreshNonce, openQuestionCall?.callId, shouldPollAskChoices, visible]);
 
-  const choices = useMemo(() => (activeMode === "chat" && choiceLines.length ? parseChoices(choiceLines) : []), [activeMode, choiceLines]);
-  const questionDeck = useMemo(
-    () =>
-      activeMode === "chat" && !activeSub && !agent.errored
-        ? buildAskQuestionDeck({
-            events: displayedEvents,
-            choiceLines,
-            choices,
-            agentStatus: agent.status,
-            interaction: agent.interaction,
-            dismissedCallId: dismissedAskCallId,
-            submittedCallId: submittedAskCallId,
-            seenLiveMenuCallId,
-          })
-        : null,
-    [
-      activeMode,
-      activeSub,
-      agent.errored,
-      agent.interaction,
-      agent.status,
-      choiceLines,
-      choices,
-      dismissedAskCallId,
-      displayedEvents,
-      seenLiveMenuCallId,
-      submittedAskCallId,
-    ],
-  );
+  const choiceLines = choiceScreen && choiceScreen.owner === owner ? choiceScreen.lines : undefined;
+  const questionDeck = useMemo(() => {
+    if (activeMode !== "chat" || !prompt || !awaitingInput) return null;
+    const deck = currentPromptDeck(prompt, displayedEvents, choiceLines ?? [], agent.status);
+    // An expanded menu that closed must not fall back to question one.
+    if (deck?.asyncMessageReply && seenLiveMenuCallId && seenLiveMenuCallId === deck.callId) return null;
+    return deck;
+  }, [activeMode, agent.status, awaitingInput, choiceLines, displayedEvents, prompt, seenLiveMenuCallId]);
   useEffect(() => {
-    if (questionDeck?.terminalMenuSynced && questionDeck.callId) {
-      setSeenLiveMenuCallId(questionDeck.callId);
-    }
+    if (questionDeck?.terminalMenuSynced && questionDeck.callId) setSeenLiveMenuCallId(questionDeck.callId);
   }, [questionDeck?.terminalMenuSynced, questionDeck?.callId]);
+  const inputStatus = awaitingInput ? "blocked" : promptStatus(agent);
   const shellChat = useMemo(() => (isPlainShellChat ? parseTerminalChatTranscript(shellRaw) : null), [isPlainShellChat, shellRaw]);
   const foldedRows = useMemo(() => {
     if (isPlainShellChat) return [];
@@ -2527,14 +2396,14 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   );
   const isTurnBusy = useMemo(
     () =>
-      isAgentTurnBusy(agent.status, foldedRows, {
+      isAgentTurnBusy(inputStatus, foldedRows, {
         errored: Boolean(agent.errored),
         statusSince: agent.statusSince,
         events: displayedEvents,
         now: nowTick,
         hasRecentOutgoing,
       }),
-    [agent.errored, agent.status, agent.statusSince, displayedEvents, foldedRows, hasRecentOutgoing, nowTick],
+    [agent.errored, inputStatus, agent.statusSince, displayedEvents, foldedRows, hasRecentOutgoing, nowTick],
   );
   useEffect(() => {
     if (activeMode !== "chat" || !visible || agent.status !== "working" || outgoing.length > 0 || sending) return;
@@ -2970,27 +2839,16 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     };
   }, [onSubHeadChange]);
 
-  const activeToolLabel = useMemo(() => {
-    for (let i = foldedRows.length - 1; i >= Math.max(0, foldedRows.length - 5); i -= 1) {
-      const r = foldedRows[i]!;
-      if (r.kind === "activity_group" && r.running) {
-        if (!r.activeStep) return "工具调用";
-        const label = isQuestionToolName(r.activeStep.name) ? "等待你确认" : r.activeStep.name;
-        const preview = isQuestionToolName(r.activeStep.name)
-          ? summarizeAskQuestionInput(r.activeStep.input, 36)
-          : r.activeStep.summary;
-        return preview ? `${label} · ${clip(preview, 36)}` : label;
-      }
-      if (r.kind === "tool" && r.step.running) {
-        const label = isQuestionToolName(r.step.name) ? "等待你确认" : r.step.name;
-        const preview = isQuestionToolName(r.step.name)
-          ? summarizeAskQuestionInput(r.step.input, 36)
-          : r.step.summary;
-        return preview ? `${label} · ${clip(preview, 36)}` : label;
-      }
-    }
-    return null;
-  }, [foldedRows]);
+  const busyHere = activeSub ? activeSub.status === "working" : isTurnBusy;
+  const turn = useMemo(() => {
+    if (!busyHere) return null;
+    const pendingPrompt = activeSub ? undefined : reconciled.unmatched
+      .filter((s) => (s.state === "sent" || s.state === "sending") && s.delivery !== "steer").at(-1);
+    return resolveTimelineTurn(foldedRows, {
+      events: displayedEvents, hostClockOffsetMs, outgoing: pendingPrompt,
+      statusSince: activeSub ? activeSub.statusSince : agent.status === "working" ? agent.statusSince : undefined,
+    });
+  }, [activeSub, agent.status, agent.statusSince, busyHere, displayedEvents, foldedRows, hostClockOffsetMs, reconciled.unmatched]);
 
   const rawTerminalQueued = useMemo(
     () =>
@@ -3252,10 +3110,18 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     try {
       const pageLimit = isAutoFill ? 300 : 200;
       const maxBurstPages = isAutoFill ? 4 : 1;
+      const maxEmptyPages = 4;
+      const maxEvents = typeof MAX_PAGINATED_EVENTS === "number" ? MAX_PAGINATED_EVENTS : 20_000;
+      const checkCap = (thread: ChatThread, pageEvents: ConvEvent[], nextCur: string | null) =>
+        thread.events.length >= maxEvents &&
+        (Boolean(nextCur) || (pageEvents.length > 0 && !thread.events.some((e) => e.id === pageEvents[0]!.id)));
       let curCursor: string | null = startCursor;
       let latestOwner = eventsOwnerRef.current;
+      let runningThread: ChatThread | null = typeof eventsStateRef !== "undefined" ? eventsStateRef.current : null;
+      let loadedPages = 0;
+      let emptyPages = 0;
 
-      for (let page = 0; page < maxBurstPages && curCursor; page += 1) {
+      while (curCursor && loadedPages < maxBurstPages && emptyPages < maxEmptyPages) {
         const reqCursor = curCursor;
         const fetched = typeof fetchOlderHistoryPageWithRetry === "function"
           ? await fetchOlderHistoryPageWithRetry({
@@ -3276,17 +3142,40 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         latestOwner = verdict.nextOwner;
         curCursor = verdict.olderCursor ?? null;
         eventsOwnerRef.current = latestOwner;
-        setHasLoadedOlder(true);
+        let clippedByCap = false;
         if (res.events.length > 0) {
           accumulated = accumulated.length
             ? mergeConvEvents(accumulated, res.events, { maxEvents: Math.max(4000, accumulated.length + res.events.length) })
             : res.events;
           // Flush each page incrementally so autoFill fills the viewport immediately.
           const pageEvents = res.events, committedSessionKey = latestOwner.sessionKey;
-          setEventsState((prev) => advanceChatThread(prev, committedSessionKey, pageEvents, "older"));
+          if (runningThread) {
+            runningThread = advanceChatThread(runningThread, committedSessionKey, pageEvents, "older");
+            if (checkCap(runningThread, pageEvents, curCursor)) clippedByCap = true;
+          }
+          setEventsState((prev) => {
+            const next = advanceChatThread(prev, committedSessionKey, pageEvents, "older");
+            if (checkCap(next, pageEvents, curCursor)) clippedByCap = true;
+            return next;
+          });
+          loadedPages += 1;
+          emptyPages = 0;
+        } else {
+          emptyPages += 1;
         }
+        if (clippedByCap) {
+          curCursor = null;
+          setHasLoadedOlder(false);
+          olderCursorRef.current = null;
+          setOlderCursor(null);
+          break;
+        }
+        if (res.events.length > 0 || !curCursor) setHasLoadedOlder(true);
         olderCursorRef.current = curCursor; setOlderCursor(curCursor);
-        if (res.events.length === 0) break;
+        if (res.events.length === 0) {
+          if (!curCursor) break;
+          continue;
+        }
         if (!isAutoFill || !curCursor || foldConvEvents(accumulated, chatDisplayMode).length >= 10) break;
       }
     } catch (e) {
@@ -4266,7 +4155,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     return { handled: false, text: normalized };
   };
 
-      const submitComposer = (overrideText?: string) => {
+  const submitComposer = (overrideText?: string) => {
     cancelPendingAutoResume();
     const isOverride = overrideText !== undefined;
     const initialRaw = (overrideText ?? readComposerFullText()).trim();
@@ -4540,28 +4429,62 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     return () => window.removeEventListener("pocket:agent-action", onAgentAction);
   }, [visible]);
 
-  const sendKeys = async (keys: string[]) => {
-    try {
-      if (native.available() && localHostIdStore.get() === agent.deviceId && agent.source === "hc" && agent.localId) {
-        try {
-          await native.localTermKeys(agent.localId, keys);
-          return;
-        } catch {
-          // fall through to RPC
-        }
-      }
-      await rpcCall(agent.deviceId, "terminal.keys", { agent: agent.key, keys });
-    } catch (e) {
-      toast((e as Error).message, true);
+  const submitChoice = async (action: AskDeckActionKind, key: string, writeIn?: string) => {
+    if (!questionDeck || !owner || !prompt || promptBusy.current) return;
+    const current = () => {
+      if (!mountedRef.current || !visibleRef.current || activeModeRef.current !== "chat" ||
+          activeAgentKeyRef.current !== agent.key || activeSubKeyRef.current || sessionEpochRef.current !== promptEpoch ||
+          eventsOwnerRef.current.agentKey !== agent.key || !liveStore.get().devices[agent.deviceId]?.online) return false;
+      const live = findAgent(agent.key);
+      const thread = eventsStateRef.current;
+      if (!live || (!live.sessionKey && !live.programPid)) return false;
+      return inspectAgentPrompt(live, thread.events, thread.sessionKey).prompt?.identity === prompt.identity;
+    };
+    if (!current()) {
+      toast("当前会话或请求已变化，请重新核对", true);
+      return;
     }
-  };
-
-  /** Sends keys sequentially with brief spacing so Ink/Bubbletea/Ratatui TUIs never drop rapid keystrokes. */
-  const sendKeySequence = async (keys: string[], stepDelayMs = 55) => {
-    for (let i = 0; i < keys.length; i += 1) {
-      await sendKeys([keys[i]!]);
-      if (i + 1 < keys.length) {
-        await new Promise((r) => window.setTimeout(r, stepDelayMs));
+    promptBusy.current = true;
+    try {
+      const select = action === "select" || action === "writein";
+      if (select && !questionDeck.entries.some(entry => entry.key === key)) return;
+      const asyncReply = action === "writein"
+        ? resolveAsyncQuestionWriteInReply(questionDeck, writeIn ?? "")
+        : resolveAsyncQuestionOptionReply(questionDeck, key);
+      let ok: boolean;
+      if (asyncReply && questionDeck.callId && openQuestionCall?.isAsync) {
+        // A collapsed question is a chat reply, never terminal navigation or a local slash command.
+        ok = await sendPromptNow(agent, asyncReply, [], "auto", buildSendOptions());
+      } else {
+        const keys = select ? buildChoiceSelectKeys({
+          entries: questionDeck.entries, targetKey: key, harness: agent.harness,
+          multiSelect: action === "select" && questionDeck.multiSelect, confirm: true,
+        }) : [key];
+        ok = await sendVerifiedMenuAction({
+          current,
+          read: async () => (await readMenu()).split("\n"),
+          key: k => rpcCall(agent.deviceId, "terminal.keys", { agent: agent.key, keys: [k] }),
+          input: data => rpcCall(agent.deviceId, "terminal.input", { agent: agent.key, data }),
+          wait: ms => new Promise(resolve => window.setTimeout(resolve, ms)),
+        }, questionDeck, choiceLines ?? [], keys, writeIn);
+      }
+      const submitted = ok && shouldMarkAskCallSubmitted(action, questionDeck);
+      logAction("ask", "ask." + action, {
+        callId: questionDeck.callId ?? null, synced: questionDeck.terminalMenuSynced, submitted,
+        qIdx: questionDeck.currentQuestionIndex, totalQ: questionDeck.totalQuestions,
+      });
+      if (!ok) toast("请求已变化或未能确认，请核对终端", true);
+      if (submitted && current()) {
+        setSubmittedAskCallId(actionOwner);
+        settleAgentPrompt(agent);
+      }
+    } catch {
+      toast("未能确认提交结果，请核对终端", true);
+    } finally {
+      promptBusy.current = false;
+      if (current()) {
+        setChoiceScreen(null);
+        setChoiceRefreshNonce(n => n + 1);
       }
     }
   };
@@ -5315,6 +5238,20 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   subTrailRef.current = subTrail;
   const selectModeRef = useRef(selectMode);
   selectModeRef.current = selectMode;
+  // Explicit interrupt and panel dismissal only. Neither is an answer to a prompt.
+  const sendKeys = async (keys: ["ctrl+c"] | ["esc"]) => {
+    const current = findAgent(agent.key);
+    if (!mountedRef.current || !visibleRef.current || activeModeRef.current !== "chat" || activeSubKeyRef.current ||
+        (embedded && !focused) || sessionEnded || sessionEpochRef.current !== promptEpoch ||
+        !current || (!current.sessionKey && !current.programPid) || current.isShell || current.dormant || current.exitedToShell ||
+        !liveStore.get().devices[agent.deviceId]?.online || promptIdentity(current) !== promptIdentity(agent)) return;
+    if (keys[0] === "esc" && (!agent.subscreen || agent.subscreen !== current.subscreen || current.interaction)) return;
+    try {
+      await rpcCall(current.deviceId, "terminal.keys", { agent: current.key, keys });
+    } catch {
+      toast("未能确认操作结果，请核对终端", true);
+    }
+  };
   const sendKeysRef = useRef(sendKeys);
   sendKeysRef.current = sendKeys;
   const chatPaneRef = useRef<HTMLDivElement | null>(null);
@@ -5929,14 +5866,14 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                   title={
                     agent.subscreen
                       ? "终端正打开子面板（发消息将自动返回）"
-                      : agent.status === "blocked"
+                      : awaitingInput
                         ? "终端正等待确认或输入"
                         : undefined
                   }
                   onClick={() => selectMode("term")}
                 >
                   终端
-                  {Boolean(agent.subscreen) || agent.status === "blocked" ? (
+                  {Boolean(agent.subscreen) || awaitingInput ? (
                     <span className="term-attn-dot" aria-hidden />
                   ) : null}
                 </button>
@@ -6181,7 +6118,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                       key={seg.id}
                       rows={seg.rows}
                       subs={activeSub ? activeChildSubs : subs}
-                      isWorking={page.tail && (activeSub ? activeSub.status === "working" : isTurnBusy) && segIdx === lastRowsSegIdx}
+                      isWorking={page.tail && busyHere && segIdx === lastRowsSegIdx}
+                      liveTurn={page.tail && turn?.owner && seg.rows.includes(turn.owner) ? turn : null}
                       agentErrored={Boolean(!activeSub && agent.errored)}
                       isVisible={isChatVisible}
                       isTailSegment={page.tail && segIdx === lastRowsSegIdx}
@@ -6195,7 +6133,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                       onOpenSubAside={handleTimelineOpenSubAside}
                       onOpenFile={handleTimelineOpenFile}
                       onSwitchToTerminal={handleTimelineSwitchToTerminal}
-                      onDismissCommandPanel={handleTimelineDismissCommandPanel}
+                      onDismissCommandPanel={agent.subscreen && !activeSub && !agent.interaction ? handleTimelineDismissCommandPanel : undefined}
                       onRewindToMessage={!agent.isShell && !activeSub ? handleRewindToMessage : undefined}
                     />
                   ) : seg.kind === "receipt" ? (
@@ -6472,18 +6410,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
             </>
           )}
 
-          {isTurnBusy && !hasInlineLiveTraceTail(foldedRows[foldedRows.length - 1]) ? (
-            <div className="t3-working-row" role="status" aria-live="polite">
-              <Brain size={13} className="t3-working-ic" />
-              <span className="t3-live-shine">
-                {activeToolLabel ? `正在执行 ${activeToolLabel}` : "思考中"}
-              </span>
-              <ElapsedDurationText
-                since={workingStartRef.current}
-                active={activeMode === "chat" && visible && isTurnBusy}
-                className="t3-working-elapsed mono"
-              />
-            </div>
+          {turn ? (
+            <AgentTurnStatus key={threadScope} turn={turn} active={isChatVisible} />
           ) : agent.errored ? (
             <ChatAgentErrorCard
               statusNote={agent.statusNote}
@@ -6496,53 +6424,13 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               <span className="act-spin" aria-hidden />
               <span className="t3-live-shine">{hasSending ? "正在发送…" : "等待响应…"}</span>
             </div>
-          ) : agent.status === "blocked" && !questionDeck ? (
+          ) : awaitingInput && !questionDeck && (!shouldPollAskChoices || choiceLines) ? (
             <div className="t3-blocked-bar" role="status" aria-live="polite">
               <span className="truncate">
-                {agent.interaction?.kind === "permission" ? "等待确认授权" : "等待确认或输入"}
-                {agent.statusNote ? ` · ${clip(agent.statusNote, 48)}` : ""}
+                {prompt?.interaction?.kind === "permission" ? "等待确认授权" : "等待确认或输入"}
+                {prompt?.interaction?.prompt ? ` · ${clip(prompt.interaction.prompt, 48)}` : ""}
               </span>
-              <div className="t3-blocked-acts">
-                <button
-                  type="button"
-                  className="t3-blocked-btn primary"
-                  onClick={() => {
-                    void sendKeySequence(["enter"]).then(() => refreshChoicesNow(150));
-                  }}
-                >
-                  确认 (Enter)
-                </button>
-                <button
-                  type="button"
-                  className="t3-blocked-btn"
-                  onClick={() => {
-                    void sendKeySequence(["y"]).then(() => refreshChoicesNow(150));
-                  }}
-                >
-                  允许 (y)
-                </button>
-                <button
-                  type="button"
-                  className="t3-blocked-btn"
-                  onClick={() => {
-                    void sendKeySequence(["n"]).then(() => refreshChoicesNow(150));
-                  }}
-                >
-                  拒绝 (n)
-                </button>
-                <button
-                  type="button"
-                  className="t3-blocked-btn"
-                  onClick={() => {
-                    void sendKeySequence(["esc"]).then(() => refreshChoicesNow(150));
-                  }}
-                >
-                  取消 (Esc)
-                </button>
-                <button type="button" className="t3-blocked-btn subtle" onClick={() => selectMode("term")}>
-                  切到终端
-                </button>
-              </div>
+              <PocketButton size="sm" variant="ghost" onClick={() => selectMode("term")}>切到终端</PocketButton>
             </div>
           ) : null}
           {activeSub && activeSubOptimistic.length > 0 ? (
@@ -6685,73 +6573,15 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         {questionDeck ? (
           <AskQuestionDeck
             deck={questionDeck}
-            onSelectKey={async (k) => {
-              const asyncReply = resolveAsyncQuestionOptionReply(questionDeck, k);
-              if (asyncReply) {
-                logAction("ask", "ask.select", { callId: questionDeck.callId ?? null, asyncReply: true, synced: false, submitted: true });
-                setSubmittedAskCallId(questionDeck.callId || "__submitted__");
-                submitComposerRef.current(asyncReply);
-                return;
-              }
-              const keys = buildChoiceSelectKeys({
-                entries: questionDeck.entries, targetKey: k, harness: agent.harness,
-                multiSelect: questionDeck.multiSelect, isShell: agent.isShell, confirm: true,
-              });
-              const submitted = shouldMarkAskCallSubmitted("select", questionDeck);
-              logAction("ask", "ask.select", { callId: questionDeck.callId ?? null, qIdx: questionDeck.currentQuestionIndex, totalQ: questionDeck.totalQuestions, synced: questionDeck.terminalMenuSynced, multi: questionDeck.multiSelect, isSubmit: Boolean(questionDeck.isSubmitStep), submitted, keysCount: keys.length });
-              if (submitted) setSubmittedAskCallId(questionDeck.callId || "__submitted__");
-              await sendKeySequence(keys);
-              await refreshChoicesNow(150);
-            }}
-            onSubmitWriteIn={async (k, customAnswer) => {
-              const asyncReply = resolveAsyncQuestionWriteInReply(questionDeck, customAnswer);
-              if (asyncReply) {
-                logAction("ask", "ask.writein", { callId: questionDeck.callId ?? null, asyncReply: true, synced: false, submitted: true, chars: asyncReply.length });
-                setSubmittedAskCallId(questionDeck.callId || "__submitted__");
-                submitComposerRef.current(asyncReply);
-                return;
-              }
-              const navKeys = buildChoiceSelectKeys({
-                entries: questionDeck.entries, targetKey: k, harness: agent.harness,
-                multiSelect: false, isShell: agent.isShell, confirm: true,
-              });
-              const submitted = shouldMarkAskCallSubmitted("writein", questionDeck);
-              logAction("ask", "ask.writein", { callId: questionDeck.callId ?? null, qIdx: questionDeck.currentQuestionIndex, totalQ: questionDeck.totalQuestions, synced: questionDeck.terminalMenuSynced, submitted, chars: customAnswer.length });
-              if (submitted) setSubmittedAskCallId(questionDeck.callId || "__submitted__");
-              await sendKeySequence(navKeys);
-              await new Promise((r) => window.setTimeout(r, 120));
-              await rpcCall(agent.deviceId, "terminal.input", { agent: agent.key, data: customAnswer }).catch((e) => toast((e as Error).message, true));
-              await new Promise((r) => window.setTimeout(r, 70));
-              await sendKeys(["enter"]);
-              await refreshChoicesNow(150);
-            }}
-            onSendRawKey={async (rawKey) => {
-              const actionKind =
-                rawKey === "esc" || rawKey === "enter" || rawKey === "left" || rawKey === "right" ? rawKey : null;
-              const submitted = actionKind ? shouldMarkAskCallSubmitted(actionKind, questionDeck) : false;
-              logAction("ask", "ask.raw_key", {
-                callId: questionDeck.callId ?? null,
-                rawKey,
-                qIdx: questionDeck.currentQuestionIndex,
-                totalQ: questionDeck.totalQuestions,
-                synced: questionDeck.terminalMenuSynced,
-                submitted,
-              });
-              if (submitted) {
-                setSubmittedAskCallId(questionDeck.callId || "__submitted__");
-              }
-              await sendKeys([rawKey]);
-              await refreshChoicesNow(150);
+            onSelectKey={key => submitChoice("select", key)}
+            onSubmitWriteIn={(key, text) => submitChoice("writein", key, text)}
+            onSendRawKey={key => {
+              if (key === "enter" || key === "esc" || key === "left" || key === "right") return submitChoice(key, key);
             }}
             onDismiss={() => {
-              logAction("ask", "ask.dismiss", {
-                callId: questionDeck.callId ?? null,
-                qIdx: questionDeck.currentQuestionIndex,
-                totalQ: questionDeck.totalQuestions,
-                synced: questionDeck.terminalMenuSynced,
-              });
-              setDismissedAskCallId(questionDeck.callId || "__dismissed__");
-              setChoiceLines([]);
+              logAction("ask", "ask.dismiss", { callId: questionDeck.callId ?? null });
+              setDismissedAskCallId(actionOwner);
+              setChoiceScreen(null);
             }}
             onOpenTerminal={() => selectMode("term")}
           />
@@ -6803,7 +6633,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                 <span className="composer-queue-hint">
                   {!hostOnline
                     ? "电脑离线，上线后自动发送"
-                    : agent.status === "blocked" || Boolean(agent.interaction?.kind)
+                    : awaitingInput
                       ? "等待确认，点「立即发送」可直接送入"
                       : "当前轮结束后依次自动发送"}
                 </span>
@@ -6831,7 +6661,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                       >
                         插队
                       </button>
-                      {isTurnBusy && !hasInlineLiveTraceTail(foldedRows[foldedRows.length - 1]) ? (
+                      {isTurnBusy ? (
                         <button
                           type="button"
                           className="composer-queue-steer subtle"
@@ -7236,7 +7066,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
                     : COMPOSER_SLASH_CHIP_PLACEHOLDER
                   : isTurnBusy
                     ? "发送消息（运行中将自动排队 · /btw 旁路提问）"
-                    : agent.status === "blocked"
+                    : awaitingInput
                       ? "直接输入回复或指令（Enter 立即送入终端）"
                       : agent.isShell
                         ? "输入终端命令按 Enter 执行…"
@@ -7758,8 +7588,8 @@ export function AgentsView({
     const c: Record<AgentStatus, number> = { blocked: 0, working: 0, done: 0, idle: 0, unknown: 0 };
     for (const a of inScope) {
       if (!isOnline(a)) continue;
-      const effective: AgentStatus =
-        a.status === "blocked" ? "blocked" : a.status === "working" || hasWorkingSubagents(a) ? "working" : a.status;
+      const status = promptStatus(a);
+      const effective = status !== "blocked" && hasWorkingSubagents(a) ? "working" : status;
       c[effective]++;
     }
     return c;

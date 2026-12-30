@@ -113,6 +113,7 @@ import { claimsDelivery, guardClaims, newFacts, type RunFacts } from "./guard.ts
 import { accumulateTurnUsage, usageLogSuffix, usageTelemetryData } from "./turnUsage.ts";
 import { chatPluginTool, takePluginChat, type PluginChatTurn } from "./pluginChatSetup.ts";
 import { isPluginChatTool, matchesPluginRequest, sanitizePluginCall, SETUP_PLUGIN } from "./pluginChatIntent.ts";
+import { isPluginToolOutputFailure } from "./pluginExecControl.ts";
 import { MATCH_MIN, agentNames, foldName, pickOne, rank } from "./lookup.ts";
 import {
   formatPromptCacheKey,
@@ -201,7 +202,7 @@ import {
   CHANNEL_REPLY_TOOL_MAP,
   LIST_SOCIAL_CHANNELS_TOOL_NAME,
   NOTIFY_OWNER_TOOL_NAME,
-  SEARCH_TOOLS_TOOL_NAME,
+  SEARCH_TOOLS_TOOL_NAME, isAuditableUnconfirmedCrossChannelGroupCall,
   resolveLazyChannelToolDefs,
   searchLazyChannelTools,
 } from "./channelTools.ts";
@@ -288,6 +289,7 @@ import {
   formatMemorySourceTag,
   renderCompiledSystemPrompt,
   splitTriageDirectiveStableAndVolatile,
+  EMPTY_USER_MEMORY_STABLE_BLOCK,
   type CompiledSystemPrompt,
   type CoreMemoryCacheEntry,
   type TurnMemoryContext,
@@ -303,9 +305,29 @@ import {
   resolveTurnRoundBudget, shouldKeepFullCalendarBriefingBody, splitCalendarNoticeBodyAndDetails, tail, toolInput,
 } from "./quietRuns.ts";
 import {
+  ScheduledFenceStaleError, ScheduledRetryManager, ScheduledRunTracker, buildCalendarAutoMemoryOptions,
+  buildCalendarInteractionToken, buildScheduledFailurePlan, buildScheduledNoLlmFallbackText, buildScheduledTaskTrace,
+  detectScheduledCapabilityFailure, extractSeamToolTargetId, formatCalendarTaskListOutput,
+  isScheduledRetrySupersededByNextOccurrence, isScheduledToolCapabilityBlocked, prepareTaskTraceForNewOccurrence,
+  resolveBlockedWakeOutcome, resolveScheduledFailureAlertPolicy, shouldEnforceReplyClaimGate,
+  type ScheduledRetryConfig, type ScheduledTraceMetaPatch,
+} from "./scheduledTaskRecovery.ts";
+import { applyCalendarTaskMetadataPatch, executeBatchCreateCalendarTasks, executeBatchUpdateCalendarTasks } from "./scheduledTaskFormatting.ts";
+import { ProactiveAssistantSeam } from "./proactiveAssistantSeam.ts";
+import { ProactivePromiseLedger, type PromiseLedgerSnapshot } from "./proactivePromiseLedger.ts";
+import { StructuredTurnOutcomeVerifier, extractClaimedDomains, findConflictingReminderTarget } from "./structuredTurnOutcomeVerifier.ts";
+import { runBoundedReadOnlyBackfill, type OutcomeDomainKey } from "./outcomeCopyAndBackfill.ts";
+import { executeValidatedSetReminder, isProseOnlyNoWriteRequest, markReminderJournalFired, markReminderJournalTurnErrored } from "./reminderValidation.ts";
+import { createCalendarTurnWriteLedger, executeValidatedCreateCalendarTask, markCalendarJournalTurnErrored, resolveCalendarWriteReplyGuard, validateCalendarTaskAgainstUserQuery, type CalendarTurnWriteLedger } from "./calendarTaskValidation.ts";
+import {
+  ChannelContextBoundarySeam, buildChannelContextPartitionId, filterToolsForChannelPartition,
+  resolveChannelIsolationPolicy, type BoundedChannelContext, type ChannelPartitionThreadScope,
+} from "./channelContextBoundary.ts";
+import {
   BACKGROUND_WAKE_TOOLS, LOCAL_WAKE_TOOLS,
   buildBuiltinTools,
   CALENDAR_TRIGGER_TOOLS,
+  describeRelayBatchBusyLabel,
   describeRelayToolRunningTitle,
   READ_ONLY_TOOLS,
   selectToolsForTurn, toolsForPluginChat,
@@ -340,6 +362,7 @@ import {
 } from "./contextHandoff.ts";
 
 const SETTING_OUTBOUND_GATEWAY_LEDGER = "assistant_outbound_gateway_ledger_v1";
+const SETTING_PROMISE_LEDGER = "assistant_promise_ledger_v1";
 
 function inferReplyChatType(
   toolName: string,
@@ -478,6 +501,8 @@ export interface AssistantOptions {
   outboundAdapters?: OutboundChannelAdapterMap;
   /** Burst coalescing window (ms) for `ingestChannelMessage`; defaults to CHANNEL_COALESCE_WINDOW_MS (450ms). */
   coalesceWindowMs?: number;
+  /** Optional retry budget/backoff override for read-only scheduled calendar tasks. */
+  scheduledRetry?: ScheduledRetryConfig;
   /** Optional quiet-hours range for non-urgent outbound reachouts (Tier 2 urgent breaks through safely). */
   quietHours?: { startHour: number; endHour: number };
   now?: () => number;
@@ -510,8 +535,12 @@ interface Turn {
   pluginChat?: PluginChatTurn;
   image?: ImageChatTurn;
   outreach?: WakeOutreach;
+  outcomeVerifier?: StructuredTurnOutcomeVerifier;
+  calendarWriteRejection?: string; lastCreatedCalendarTask?: WorkspaceTask; createdCalendarTaskIds?: string[]; calendarLedger?: CalendarTurnWriteLedger;
   replyTurnId?: string;
   ownerDelivery?: OwnerDeliveryIntent;
+  inboundText?: string;
+  senderRole?: "owner" | "external" | "system";
   occasion: Occasion;
   facts: RunFacts;
   /** Agents held once for a look before acting on them at once (readFirst). */
@@ -842,7 +871,10 @@ export class Assistant {
   >();
   private readonly recentGoals: BackgroundGoalSnapshot[] = [];
   private readonly outboundGateway: SingleOutboundGateway;
+  private readonly proactiveSeam: ProactiveAssistantSeam;
+  private readonly channelBoundary = new ChannelContextBoundarySeam();
   private readonly channelCoalescer: ChannelIngressCoalescer<string>;
+  private readonly scheduledRetry: ScheduledRetryManager;
   private closed = false;
   name: string;
 
@@ -901,6 +933,7 @@ export class Assistant {
       windowMs: opts.coalesceWindowMs ?? CHANNEL_COALESCE_WINDOW_MS,
       now: () => this.now(),
     });
+    this.scheduledRetry = new ScheduledRetryManager(opts.scheduledRetry);
     const persistedLedger = this.store.getSetting(SETTING_OUTBOUND_GATEWAY_LEDGER) as
       | OutboundGatewayLedgerSnapshot
       | undefined;
@@ -1011,6 +1044,15 @@ export class Assistant {
         this.event({ kind: "assistant.outbound", level, msg, ...(data ? { data } : {}) });
       },
     });
+    const persistedPromises = this.store.getSetting(SETTING_PROMISE_LEDGER) as PromiseLedgerSnapshot | undefined;
+    this.proactiveSeam = new ProactiveAssistantSeam({
+      gateway: this.outboundGateway, getOwnerActivity: () => this.ownerActivity.snapshot(this.now()),
+      getConfiguredPriority: () => this.outboundGateway.availableChannels(), now: () => this.now(),
+      promiseLedger: new ProactivePromiseLedger({
+        now: () => this.now(), initialSnapshot: persistedPromises ?? null,
+        onPersist: (snap) => { this.store.putSetting(SETTING_PROMISE_LEDGER, snap); },
+      }),
+    });
     this.loadWakeFingerprints();
     // Idempotent startup migration: deduplicate legacy preset:* tasks, attach daily recurrence, and revive stale schedules.
     if (this.workspace) {
@@ -1108,6 +1150,7 @@ export class Assistant {
   getOwnerActivityTracker(): OwnerActivityTracker { return this.ownerActivity; }
   getOwnerActivitySnapshot() { return this.ownerActivity.snapshot(this.now()); }
   onOwnerActivityObserved(meta: { channel: AssistantOriginChannel; actor?: string; threadId?: string; agentKey?: string; text?: string }): string[] {
+    this.proactiveSeam.recordOwnerResolution({ surface: meta.channel === "app" ? "app" : meta.channel as never, resolutionKind: "replied", actor: meta.actor, threadId: meta.threadId });
     return this.outboundGateway.acknowledgeFromOwnerActivity(meta);
   }
 
@@ -1490,7 +1533,7 @@ export class Assistant {
     let lastVersion: number | null = null;
 
     for (const { task } of entries) {
-      if (this.activeCalendarTriggers.has(task.id)) continue;
+      if (this.activeCalendarTriggers.has(task.id) || this.scheduledRetry.hasPendingRetry(task.id)) continue;
       const rec = task.recurrence;
       if (!rec || rec.paused === true) continue;
       if (task.executor === "human") continue;
@@ -1499,16 +1542,15 @@ export class Assistant {
       const dueAt = resolveScheduledTaskDueAt(task, zone);
       const alreadyFiredThisSlot = dueAt !== null && (task.lastTriggeredAt ?? 0) >= dueAt;
       const pastCalendarDate = task.dateKey === "backlog" || task.dateKey < todayKey;
-      const needsAdvance =
-        pastCalendarDate ||
-        dueAt === null ||
-        alreadyFiredThisSlot ||
-        task.status === "done";
+      // Preserve today's recoverable retry across process restarts instead of skipping silently to tomorrow.
+      if (!pastCalendarDate && alreadyFiredThisSlot && task.trace?.recoverable === true &&
+          (task.trace.lastRunStatus === "timed_out" || task.trace.lastRunStatus === "failed")) continue;
+      const needsAdvance = pastCalendarDate || dueAt === null || alreadyFiredThisSlot || task.status === "done";
 
       if (!needsAdvance) continue;
 
       const advanceAfterMs =
-        task.status === "done" && dueAt !== null ? Math.max(now, dueAt) : now;
+        task.status === "done" && dueAt !== null ? Math.max(now, dueAt) : pastCalendarDate ? Math.max(dueAt ?? 0, now - 1) : now;
 
       const rawTime =
         rec.times?.find((t) => Boolean(normalizeHHMM(t))) ??
@@ -1551,6 +1593,7 @@ export class Assistant {
         scheduledTime: nextOcc.scheduledTime,
         triggerAt: nextOcc.triggerAt,
         triggerAssistant: true,
+        ...(pastCalendarDate && task.trace ? { trace: prepareTaskTraceForNewOccurrence(task.trace) } : {}),
         ...(nextExecutor ? { executor: nextExecutor } : {}),
         recurrence: targetRecurrence,
         status: "todo",
@@ -1683,6 +1726,7 @@ export class Assistant {
     }
     this.activeGoals.clear();
     this.channelCoalescer.close();
+    this.scheduledRetry.close();
     this.outboundGateway.close();
     this.projectBots.collaboration.close();
     this.fiveLayer.close();
@@ -1709,10 +1753,8 @@ export class Assistant {
     incidentKey: string,
     meta: { channel?: AssistantOriginChannel; actor?: string } = {},
   ): { acknowledged: boolean; stoppedTimers: number; incidentKey: string } {
-    return this.outboundGateway.acknowledge(incidentKey, {
-      channel: meta.channel ?? "app",
-      actor: meta.actor,
-    });
+    this.proactiveSeam.recordOwnerResolution({ surface: (meta.channel ?? "app") as never, resolutionKind: "acked", actor: meta.actor, incidentKey });
+    return this.outboundGateway.acknowledge(incidentKey, { channel: meta.channel ?? "app", actor: meta.actor });
   }
 
   /** Returns the audited outbound gateway dispatch log (for telemetry and verification). */
@@ -2283,7 +2325,7 @@ export class Assistant {
   clear(): void {
     this.clearSeq += 1;
     this.memoryDistiller.clear();
-    this.pendingMailboxEntryId = null;
+    this.pendingMailboxEntryId = null; this.pendingInternalWakePrompt = null; this.pendingResumeEntry = null; this.askers = [];
     this.turnMailbox.clearChannel("main");
     this.stopActiveTurn("thread_cleared");
     this.items = [];
@@ -2399,7 +2441,7 @@ export class Assistant {
       onDrainChannel: (ch: MailboxChannel) => this.drainMailbox(ch),
       onSteerNowEntry: (entry: MailboxEntry) => {
         this.preemptBackgroundWakes(); if (this.activeForegroundTurn) this.stopActiveTurn("user_steered");
-        if (this.pendingMailboxEntryId && this.pendingMailboxEntryId !== entry.id) this.turnMailbox.requeue(this.pendingMailboxEntryId);
+        if (this.pendingMailboxEntryId && this.pendingMailboxEntryId !== entry.id) { if (this.items.some((x) => x.id === this.pendingMailboxEntryId)) this.turnMailbox.settleInFlight(this.pendingMailboxEntryId); else this.turnMailbox.requeue(this.pendingMailboxEntryId); }
         return this.dispatchUserChat(entry.text, entry.asker, entry.sourceDevice, entry.attachments, entry.id);
       },
     };
@@ -2482,6 +2524,7 @@ export class Assistant {
     const active = this.activeForegroundTurn;
     const isHardStop = reason === "user_stopped" || reason === "thread_cleared" || reason === "server_shutdown";
     if (isHardStop && this.queued) this.queuedTurnCancelled = true;
+    if (isHardStop) { this.pendingInternalWakePrompt = null; this.pendingResumeEntry = null; this.askers = []; }
     if (isHardStop && this.pendingMailboxEntryId) { const id = this.pendingMailboxEntryId; this.pendingMailboxEntryId = null; this.turnMailbox.settleInFlight(id, reason); }
     if (!active) {
       if (isHardStop && this.busy) {
@@ -2541,6 +2584,7 @@ export class Assistant {
     draftId: string,
     reason: ForegroundStopReason,
     turnClearSeq?: number,
+    signal?: AbortSignal,
   ): string {
     if (reason === "thread_cleared" || (turnClearSeq !== undefined && this.clearSeq !== turnClearSeq)) {
       return "";
@@ -2564,6 +2608,8 @@ export class Assistant {
         ...(finalizedTraceSteps ? { traceSteps: finalizedTraceSteps } : {}),
         thinkingStreaming: false,
         streaming: false,
+        stopped: true,
+        stopReason: reason,
         via: existing.via ?? "text",
       });
       return settledText;
@@ -2584,7 +2630,10 @@ export class Assistant {
       });
       return settledText;
     }
-    const stoppedText = existing?.text?.trim() ? existing.text : "已停止当前回复。";
+    const baseText = existing?.text?.trim() ? existing.text : "已停止当前回复。";
+    const observedJobs = signal ? this.pluginRuntime?.observedJobs : undefined;
+    const notice = signal && observedJobs ? observedJobs.formatSignalNotice(signal) : null;
+    const stoppedText = notice && !baseText.includes(notice) ? `${baseText}\n${notice}` : baseText;
     this.put({
       ...(existing ?? {}),
       id: draftId,
@@ -2594,8 +2643,19 @@ export class Assistant {
       ...(finalizedTraceSteps ? { traceSteps: finalizedTraceSteps } : {}),
       thinkingStreaming: false,
       streaming: false,
+      stopped: true,
+      stopReason: reason,
       via: existing?.via ?? "text",
     });
+    if (signal && observedJobs) {
+      const unsub = observedJobs.subscribeSignal(signal, () => {
+        const cur = this.items.find((x) => x.id === draftId);
+        const late = observedJobs.formatSignalNotice(signal);
+        if (!cur || !late || cur.text.includes(late) || this.closed) return;
+        this.put({ ...cur, text: `${cur.text}\n${late}` });
+        unsub();
+      });
+    }
     return stoppedText;
   }
 
@@ -2629,6 +2689,7 @@ export class Assistant {
     coalesceWindowMs?: number;
     flushImmediately?: boolean;
     bypassSideJudge?: boolean;
+    priorPartitionContext?: BoundedChannelContext;
   }): Promise<{
     handled: boolean;
     suppressed: boolean;
@@ -2702,11 +2763,6 @@ export class Assistant {
     }
 
     let recordedSideDecision: SideInboundSourceDecision | undefined;
-    const isLayer0OwnerDirectDm =
-      req.senderRole === "owner" &&
-      enrichedOrigin.chatType === "dm" &&
-      enrichedOrigin.channel !== "tea";
-
     const batch = await this.channelCoalescer.enqueue(
       {
         text: req.text,
@@ -2714,83 +2770,91 @@ export class Assistant {
         coalesceWindowMs: req.coalesceWindowMs,
         flushImmediately: req.flushImmediately ?? initialTriage.tier === 2,
         handlerKey: "ingest_channel_message",
+        senderRole: req.senderRole,
+        isMentioned: req.isMentioned,
       },
       async (merged) => {
+        const mergedSenderRole = merged.senderRole ?? req.senderRole;
+        const mergedIsMentioned = merged.isMentioned ?? req.isMentioned;
+        const mergedLayer0OwnerDm = mergedSenderRole === "owner" && merged.origin.chatType === "dm" && merged.origin.channel !== "tea";
         const mergedTriage = classifyTriageEvent({
-          text: merged.text,
-          origin: merged.origin,
-          isMentioned: req.isMentioned,
-          boundChannels: this.outboundGateway.availableChannels(),
+          text: merged.text, origin: merged.origin, isMentioned: mergedIsMentioned, boundChannels: this.outboundGateway.availableChannels(),
+        });
+        const boundedCtx = req.priorPartitionContext ?? this.channelBoundary.prepareInboundContext({
+          channel: merged.origin.channel, chatType: merged.origin.chatType, roomId: merged.origin.threadId,
+          connectorId: merged.origin.connectorId, senderRole: mergedSenderRole, senderId: merged.origin.senderId,
+          senderName: merged.origin.sender, excludeExternalMessageId: merged.origin.externalMessageId,
         });
 
         // Layer 1 (SideAssistant autonomous multi-source judge) for non-owner / group / Tea House / external sources.
         // Owner direct DMs (Layer 0) skip this step completely with <5ms overhead and go straight to Main Assistant.
-        if (!isLayer0OwnerDirectDm && !req.bypassSideJudge && this.sideSourceJudge) {
-          const isExternalOrTea = req.senderRole !== "owner" || merged.origin.channel === "tea";
+        if (!mergedLayer0OwnerDm && !req.bypassSideJudge && this.sideSourceJudge) {
+          const isExternalOrTea = mergedSenderRole !== "owner" || merged.origin.channel === "tea";
           const atlas = isExternalOrTea ? null : this.buildCurrentSourceAtlas();
           const judgeDecision = await this.sideSourceJudge({
-            text: merged.text,
-            origin: merged.origin,
-            senderRole: req.senderRole,
-            isMentioned: req.isMentioned,
+            text: merged.text, origin: merged.origin, senderRole: mergedSenderRole, isMentioned: mergedIsMentioned,
             ...(atlas ? { sourceAtlasSummary: atlas.promptBlock, ownerActivity: atlas.ownerActivity } : {}),
             boundChannels: this.outboundGateway.availableChannels(),
+            partitionKey: boundedCtx.partitionKey, priorPartitionContext: boundedCtx,
           });
           if (judgeDecision) {
             recordedSideDecision = judgeDecision;
-
             if (judgeDecision.action === "ignore" || judgeDecision.action === "absorb") {
+              if (judgeDecision.action === "absorb") {
+                this.channelBoundary.recordTurn({
+                  partitionKey: boundedCtx.partitionKey, role: "contact", text: merged.text,
+                  senderName: merged.origin.sender, senderId: merged.origin.senderId,
+                  externalMessageId: merged.origin.externalMessageId, createdAt: this.now(), absorbed: true,
+                });
+              }
               return "";
             }
             if (judgeDecision.action === "fast_reply" && judgeDecision.replyText) {
-              const safeFastReply =
-                merged.origin.channel === "tea"
+              const fastGate = this.channelBoundary.evaluateFastReply({
+                replyText: judgeDecision.replyText, inboundText: merged.text, origin: merged.origin,
+                senderRole: mergedSenderRole, isMentioned: mergedIsMentioned,
+              });
+              if (fastGate.allowed) {
+                return merged.origin.channel === "tea"
                   ? redactTeaConsultSecrets(redactOutboundSecrets(judgeDecision.replyText))
                   : redactOutboundSecrets(judgeDecision.replyText);
-              return safeFastReply;
+              }
             }
-          } else if (mergedTriage.tier === 0 && mergedTriage.suppressQuietly && req.senderRole !== "owner") {
+          } else if (mergedTriage.tier === 0 && mergedTriage.suppressQuietly && mergedSenderRole !== "owner") {
             return "";
           }
-        } else if (mergedTriage.tier === 0 && mergedTriage.suppressQuietly && req.senderRole !== "owner") {
+        } else if (mergedTriage.tier === 0 && mergedTriage.suppressQuietly && mergedSenderRole !== "owner") {
           return "";
         }
 
         const effectiveTriage: TriageAssessment =
           recordedSideDecision?.urgency === "urgent" && mergedTriage.tier < 2
             ? {
-                ...mergedTriage,
-                tier: 2,
-                anchorStatus: "urgent",
-                shouldInterruptOwner: true,
-                shouldPreInvestigate: true,
-                suppressQuietly: false,
-                recommendedChannels:
-                  recordedSideDecision.recommendedChannels && recordedSideDecision.recommendedChannels.length > 0
-                    ? recordedSideDecision.recommendedChannels
-                    : mergedTriage.recommendedChannels,
+                ...mergedTriage, tier: 2, anchorStatus: "urgent", shouldInterruptOwner: true,
+                shouldPreInvestigate: true, suppressQuietly: false,
+                recommendedChannels: recordedSideDecision.recommendedChannels?.length
+                  ? recordedSideDecision.recommendedChannels : mergedTriage.recommendedChannels,
               }
             : mergedTriage;
 
-        return this.askFromChannel({
+        const reply = await this.askFromChannel({
           channel: merged.origin.channelLabel || channelDisplayLabel(merged.origin.channel),
-          ...(merged.origin.sender && !(req.senderRole === "owner" && merged.origin.chatType === "dm")
-            ? { senderLabel: merged.origin.sender }
-            : {}),
-          text: merged.text,
-          connectorId: merged.origin.connectorId,
-          origin: merged.origin,
-          triage: effectiveTriage,
-          senderRole: req.senderRole,
+          ...(merged.origin.sender && !(mergedSenderRole === "owner" && merged.origin.chatType === "dm") ? { senderLabel: merged.origin.sender } : {}),
+          text: merged.text, connectorId: merged.origin.connectorId, origin: merged.origin,
+          triage: effectiveTriage, senderRole: mergedSenderRole,
+          partitionBoundary: this.channelBoundary.toThreadScope(boundedCtx, { currentInbound: { text: merged.text, origin: merged.origin, createdAt: this.now() } }),
         });
+        this.channelBoundary.recordTurn({ partitionKey: boundedCtx.partitionKey, role: "contact", text: merged.text, senderName: merged.origin.sender, senderId: merged.origin.senderId, externalMessageId: merged.origin.externalMessageId, createdAt: this.now() });
+        if (reply.trim()) this.channelBoundary.recordTurn({ partitionKey: boundedCtx.partitionKey, role: "assistant", text: reply, createdAt: this.now() });
+        return reply;
       },
     );
 
-    if (!batch) {
+    if (!batch || batch.coalescedFollower) {
       return {
         handled: false,
         suppressed: true,
-        coalescedParts: 0,
+        coalescedParts: batch?.parts ?? 0,
         triage: initialTriage,
         reply: "",
         ackedIncidents,
@@ -2801,7 +2865,7 @@ export class Assistant {
     const finalTriage = classifyTriageEvent({
       text: batch.text,
       origin: batch.origin,
-      isMentioned: req.isMentioned,
+      isMentioned: batch.isMentioned ?? req.isMentioned,
       boundChannels: this.outboundGateway.availableChannels(),
     });
 
@@ -2867,15 +2931,15 @@ export class Assistant {
     origin?: Partial<AssistantOrigin>;
     triage?: TriageAssessment;
     senderRole?: "owner" | "external" | "system";
+    partitionBoundary?: ChannelPartitionThreadScope;
   }): Promise<string> {
     if (this.closed) return "";
     const clean = req.text.trim().slice(0, 4000);
     if (!clean) return "";
     if (parseProjectRequest(clean)) return "涉及协作助理，请从已配对的应用直接操作。";
     this.preemptBackgroundWakes();
-    if (this.activeForegroundTurn) {
-      this.stopActiveTurn("user_steered");
-    }
+    // Cross-channel / cross-contact inbound turns MUST queue FIFO on `this.chain` rather than
+    // globally aborting an in-flight turn from another channel or conversation (`user_steered`).
     const label = req.channel.trim() || "连接";
     const resolvedChannel = normalizeOriginChannel(req.origin?.channel ?? label);
     const resolvedChatType = req.origin?.chatType ?? "dm";
@@ -2935,18 +2999,14 @@ export class Assistant {
         text: cleanBody,
       });
     }
-    this.put({
-      id: newId("u"),
-      ts: this.now(),
-      role: "user",
-      text: cleanBody,
-      via: "text",
-      origin: turnOrigin,
-      triageTier: turnTriage.tier,
-    });
+    const queuedClearSeq = this.clearSeq;
     const runTurn = async (): Promise<string> => {
-      if (this.closed) return "";
+      if (this.closed || this.clearSeq !== queuedClearSeq) return "";
       const turnClearSeq = this.clearSeq;
+      this.put({
+        id: newId("u"), ts: this.now(), role: "user", text: cleanBody,
+        via: "text", origin: turnOrigin, triageTier: turnTriage.tier,
+      });
       const draftId = newId("a");
       const acpReady = this.executionMode === "acp" && Boolean(this.acpConfig?.harness);
       if (!this.llm && !acpReady) {
@@ -2988,13 +3048,16 @@ export class Assistant {
         if (bgReply !== null) {
           return bgReply;
         }
-        const run = await this.run(this.messagesFromThread(), {
+        const run = await this.run(this.messagesFromThread(undefined, req.partitionBoundary), {
           occasion: "text",
           reportBusy: true,
           signal: controller.signal,
           origin: turnOrigin,
           ownerDelivery: isOwnerDm ? ownerDeliveryIntent(cleanBody) : undefined,
+          inboundText: cleanBody,
+          ...(req.senderRole ? { senderRole: req.senderRole } : {}),
           triage: turnTriage,
+          partitionBoundary: req.partitionBoundary,
           turnMetrics,
           draftItemId: draftId,
           sourceContext: {
@@ -3022,7 +3085,7 @@ export class Assistant {
         });
         if (this.closed || this.clearSeq !== turnClearSeq) return "";
         if (controller.signal.aborted) {
-          return this.finalizeAbortedForegroundDraft(draftId, turnHandle.stopReason ?? "user_stopped", turnClearSeq);
+          return this.finalizeAbortedForegroundDraft(draftId, turnHandle.stopReason ?? "user_stopped", turnClearSeq, controller.signal);
         }
         const quietDisp = resolveQuietTurnDisposition(run.text, {
           occasion: "text",
@@ -3038,7 +3101,7 @@ export class Assistant {
           });
           return "";
         }
-        const said = filterTalk(run.text);
+        const said = ((s) => this.pluginRuntime ? this.pluginRuntime.appendTurnReplyNotices(s, controller.signal) : s)(filterTalk(run.text));
         if (!said) throw new Error("model returned no displayable answer");
         this.put({
           id: draftId,
@@ -3081,7 +3144,7 @@ export class Assistant {
       } catch (e) {
         if (this.closed || this.clearSeq !== turnClearSeq) return "";
         if (controller.signal.aborted) {
-          return this.finalizeAbortedForegroundDraft(draftId, turnHandle.stopReason ?? "user_stopped", turnClearSeq);
+          return this.finalizeAbortedForegroundDraft(draftId, turnHandle.stopReason ?? "user_stopped", turnClearSeq, controller.signal);
         }
         const totalMs = Math.max(0, Date.now() - t0);
         const ttftMs = turnMetrics.firstTextAtMs !== null ? Math.max(0, turnMetrics.firstTextAtMs - t0) : null;
@@ -3187,7 +3250,7 @@ export class Assistant {
       .then(async () => {
         this.queued = false;
         if (this.queuedTurnCancelled) {
-          this.queuedTurnCancelled = false;
+          this.queuedTurnCancelled = false; this.pendingInternalWakePrompt = null; this.pendingResumeEntry = null; this.askers = [];
           if (this.pendingMailboxEntryId) { const id = this.pendingMailboxEntryId; this.pendingMailboxEntryId = null; this.turnMailbox.settleInFlight(id, "user_stopped"); }
           return;
         }
@@ -3318,7 +3381,7 @@ export class Assistant {
       });
       if (this.closed || this.clearSeq !== turnClearSeq) return;
       if (controller.signal.aborted) {
-        this.finalizeAbortedForegroundDraft(draftId, turnHandle.stopReason ?? "user_stopped", turnClearSeq);
+        this.finalizeAbortedForegroundDraft(draftId, turnHandle.stopReason ?? "user_stopped", turnClearSeq, controller.signal);
         return;
       }
       const quietDisp = resolveQuietTurnDisposition(run.text, {
@@ -3335,7 +3398,7 @@ export class Assistant {
         });
         return;
       }
-      const said = filterTalk(run.text);
+      const said = ((s) => this.pluginRuntime ? this.pluginRuntime.appendTurnReplyNotices(s, controller.signal) : s)(filterTalk(run.text));
       if (!said) throw new Error("model returned no displayable answer");
       const delivered = this.put({
         id: draftId,
@@ -3365,7 +3428,7 @@ export class Assistant {
     } catch (e) {
       if (this.closed || this.clearSeq !== turnClearSeq) return;
       if (controller.signal.aborted) {
-        this.finalizeAbortedForegroundDraft(draftId, turnHandle.stopReason ?? "user_stopped", turnClearSeq);
+        this.finalizeAbortedForegroundDraft(draftId, turnHandle.stopReason ?? "user_stopped", turnClearSeq, controller.signal);
         return;
       }
       const totalMs = Math.max(0, Date.now() - t0);
@@ -3728,14 +3791,11 @@ export class Assistant {
     return p;
   }
 
-  private messagesFromThread(explicitLimit?: number): Msg[] {
+  private messagesFromThread(explicitLimit?: number, partitionBoundary?: ChannelPartitionThreadScope): Msg[] {
     return buildMessagesFromThread({
-      freshItems: this.fresh(),
-      explicitLimit,
-      handoffCheckpoint: this.handoffCheckpoint ?? undefined,
-      attachments: this.attachments,
-      agents: this.host.agents(),
-      handleOf: (a) => this.handleOf(a),
+      freshItems: this.fresh(), explicitLimit, handoffCheckpoint: this.handoffCheckpoint ?? undefined,
+      attachments: this.attachments, agents: this.host.agents(), handleOf: (a) => this.handleOf(a),
+      ...(partitionBoundary ? { partitionBoundary } : {}),
     });
   }
 
@@ -3747,6 +3807,8 @@ export class Assistant {
       image?: ImageChatTurn;
       outreach?: WakeOutreach;
       ownerDelivery?: OwnerDeliveryIntent;
+      inboundText?: string;
+      senderRole?: "owner" | "external" | "system";
       /** Only foreground interactive chat (`answer`) broadcasts chat-box busy status. */
       reportBusy?: boolean;
       /** Verified sender-device metadata for this turn (injected ONLY into model/ACP prompt context). */
@@ -3796,6 +3858,12 @@ export class Assistant {
       turnMetrics?: TurnMetrics;
       /** Optional draft AssistantItem id for incremental `assistant_delta` emission via `DeltaBuffer`. */
       draftItemId?: string;
+      /** Optional progress & side-effect tracker for scheduled calendar runs. */
+      runTracker?: ScheduledRunTracker;
+      outcomeVerifier?: StructuredTurnOutcomeVerifier;
+  calendarWriteRejection?: string; lastCreatedCalendarTask?: WorkspaceTask; createdCalendarTaskIds?: string[]; calendarLedger?: CalendarTurnWriteLedger;
+      /** Optional external channel partition isolation boundary. */
+      partitionBoundary?: ChannelPartitionThreadScope;
     },
   ): Promise<{
     text: string;
@@ -3954,11 +4022,16 @@ export class Assistant {
     const isBackgroundTask = Boolean(opts.goalId || requiresIsolatedBrowserOpen);
     const liveSourceDevice = refreshLiveAssistantSourceDevice(opts.sourceDevice, this.host.devices());
     const senderDeviceContext = formatAssistantSourceDeviceContext(liveSourceDevice);
+    const outcomeVerifier = opts.outcomeVerifier ?? new StructuredTurnOutcomeVerifier({ now: () => this.now(), workspace: this.workspace, listReminders: () => this.reminders });
+    const calendarLedger = (opts.occasion === "text" || opts.occasion === "call") && currentUserQuery ? createCalendarTurnWriteLedger(currentUserQuery, this.now()) : undefined;
     const turn: Turn = {
       pluginChat: opts.pluginChat, image: opts.image,
       outreach: opts.occasion === "woken" ? opts.outreach ?? new WakeOutreach() : undefined,
+      outcomeVerifier, calendarLedger,
       replyTurnId: opts.draftItemId ?? newId("reply"),
       ownerDelivery: opts.ownerDelivery,
+      ...(opts.inboundText ? { inboundText: opts.inboundText } : {}),
+      ...(opts.senderRole ? { senderRole: opts.senderRole } : {}),
       occasion: opts.occasion,
       facts: newFacts(),
       sourceContext: withActiveProject(opts.sourceContext, !opts.origin && !isBackgroundTask ? this.projectBots.store.getActiveProjectId() : null),
@@ -3992,40 +4065,37 @@ export class Assistant {
           })
         : "";
     const splitTriage = splitTriageDirectiveStableAndVolatile(rawTriageDirective);
-    const recordRecall = opts.occasion === "text" || opts.occasion === "call";
-    const { stableCoreBlock, dynamicRecalledBlock, memoryContext } = this.buildUserMemoryPrompt(
-      currentUserQuery, recordRecall, opts.occasion, turnMemoryScopes(turn.sourceContext),
-    );
+    const isExternalPartition = Boolean(opts.partitionBoundary && !resolveChannelIsolationPolicy(opts.partitionBoundary.partitionKey).allowPersonalMemories);
+    const recordRecall = (opts.occasion === "text" || opts.occasion === "call") && !isExternalPartition;
+    const { stableCoreBlock, dynamicRecalledBlock, memoryContext } = isExternalPartition
+      ? { stableCoreBlock: EMPTY_USER_MEMORY_STABLE_BLOCK, dynamicRecalledBlock: "", memoryContext: { injectedNodes: [], injectedIds: [], matchedTerms: [], totalNodes: 0, coreCount: 0, recalledCount: 0 } as TurnMemoryContext }
+      : this.buildUserMemoryPrompt(currentUserQuery, recordRecall, opts.occasion, turnMemoryScopes(turn.sourceContext));
     const actionChainEnabled = this.store.getSetting(SETTING_ACTION_CHAIN_ENABLED) === true;
     const preferDesktopChain = actionChainEnabled && !turn.isBackgroundTask && !turn.origin && opts.occasion === "text" &&
       hasFastDecisionRoute(resolveActionChainAccess(this.opts.actionChainSecrets,
         sanitizeDecisionBackendConfig(this.store.getSetting(SETTING_ACTION_CHAIN_BACKEND))).backend);
     const nowBoardTs = this.now();
-    const presenceLines = [...this.socialChannelBoardLines(), ...this.sourceAtlasBoardLines(nowBoardTs)];
+    const presenceLines = isExternalPartition ? [] : [...this.socialChannelBoardLines(), ...this.sourceAtlasBoardLines(nowBoardTs)];
     const latestPriorItem = priorEndIdx > 0 ? this.items[priorEndIdx - 1] : undefined;
-    const hasActiveContext =
+    const hasActiveContext = !isExternalPartition && (
       this.recentTurnTools.length > 0 ||
-      Boolean(latestPriorItem && latestPriorItem.role === "assistant" && !latestPriorItem.error && latestPriorItem.text?.trim());
-    const skillPlaybookDyn = opts.occasion === "text" ? this.fiveLayer.skills.buildDynamicContextForQuery(currentUserQuery) : "";
-    const learnedModelsDyn = opts.occasion === "text" ? (this.opts.learnedPluginModelsContext?.(plugins) ?? "") : "";
+      Boolean(latestPriorItem && latestPriorItem.role === "assistant" && !latestPriorItem.error && latestPriorItem.text?.trim()));
+    const skillPlaybookDyn = opts.occasion === "text" && !isExternalPartition ? this.fiveLayer.skills.buildDynamicContextForQuery(currentUserQuery) : "";
+    const learnedModelsDyn = opts.occasion === "text" && !isExternalPartition ? (this.opts.learnedPluginModelsContext?.(plugins) ?? "") : "";
     const combinedGoalAndSkillDyn = [goalPromptBlock.trim(), skillPlaybookDyn, learnedModelsDyn].filter(Boolean).join("\n\n") || undefined;
     const compiledSystem: CompiledSystemPrompt = compileSystemPrompt(
       {
-        assistantName: this.name,
-        occasion: opts.occasion,
-        confirmMode: !this.direct(turn),
+        assistantName: this.name, occasion: opts.occasion, confirmMode: !this.direct(turn),
         stableCoreMemory: stableCoreBlock,
         staticPluginHints: pluginPromptHints(plugins, { actionChainEnabled, pluginRuntime: this.pluginRuntime }),
         staticTriageFramework: splitTriage.stable,
       },
       {
-        occasion: opts.occasion,
-        userQuery: currentUserQuery,
-        hasActiveContext,
-        backendBoard: this.backendBoard(),
-        todoSnapshot: buildTodoOnlyBoard(nowBoardTs, this.workspace, this.items),
+        occasion: opts.occasion, userQuery: currentUserQuery, hasActiveContext,
+        backendBoard: isExternalPartition ? "" : this.backendBoard(),
+        todoSnapshot: isExternalPartition ? "" : buildTodoOnlyBoard(nowBoardTs, this.workspace, this.items),
         presenceSnapshot: presenceLines.length ? presenceLines.join("\n") : undefined,
-        senderDeviceContext: senderDeviceContext || undefined,
+        senderDeviceContext: isExternalPartition ? undefined : (senderDeviceContext || undefined),
         recalledMemory: dynamicRecalledBlock || undefined,
         triageVolatile: splitTriage.volatile || undefined,
         goalDynamicContext: combinedGoalAndSkillDyn,
@@ -4050,7 +4120,8 @@ export class Assistant {
         unlockedTools: turn.unlockedChannelTools, unlockedConnectorTools,
         stickyTools: this.recentTurnTools.length > 0 ? new Set(this.recentTurnTools) : undefined, hasActiveContext,
       });
-      return prioritizeDesktopChain(sortToolsDeterministically(toolsForPluginChat(tiered, turn.pluginChat)), preferDesktopChain);
+      const ordered = prioritizeDesktopChain(sortToolsDeterministically(toolsForPluginChat(tiered, turn.pluginChat)), preferDesktopChain);
+      return isExternalPartition ? [...filterToolsForChannelPartition(ordered, opts.partitionBoundary!.partitionKey), ...ordered.filter((t) => (turn.unlockedChannelTools?.has(t.name) && t.name === CHANNEL_REPLY_TOOL_MAP.feishu_group) || (Boolean(opts.triage?.shouldPreInvestigate) && (t.name === "read_logs" || t.name === "alerts" || t.name === "list_agents")))] : ordered;
     };
     const tools = resolveCurrentTools();
     let rounds = resolveTurnRoundBudget({
@@ -4074,6 +4145,8 @@ export class Assistant {
       opts.explicitTraceId,
     );
     turn.traceId = rootSpan.traceId;
+    const seamTurnId = turn.replyTurnId ?? rootSpan.traceId;
+    this.proactiveSeam.beginTurn(seamTurnId);
     if (goalLedger && goalId) {
       this.event({
         kind: "goal.lifecycle",
@@ -4089,8 +4162,11 @@ export class Assistant {
       });
       routeSpan.end("ok");
     }
+    let finishedCleanly = false;
     /** What is said must match what was done in this run (the guard), and the log says when it did not. */
     const finish = (raw: string) => {
+      finishedCleanly = true;
+      this.proactiveSeam.endTurn(seamTurnId);
       deltaBuf?.dispose();
       closeActiveThinkingStep();
       thinkingStreaming = false;
@@ -4157,13 +4233,15 @@ export class Assistant {
     const useAcpEngine = !preferSubLlmForWoken && Boolean(effectiveAcpConfig?.harness);
     const acpSessionKey =
       opts.acpSessionKey ??
-      (opts.goalId
-        ? `assistant:goal:${opts.goalId}`
-        : opts.sourceContext?.kind === "calendar_task"
-          ? `assistant:cal:${opts.sourceContext.taskId ?? "task"}`
-          : opts.occasion === "woken"
-            ? ACP_WOKEN_SESSION_KEY
-            : ACP_ASSISTANT_SESSION_KEY);
+      (isExternalPartition
+        ? `assistant:ext:${buildChannelContextPartitionId(opts.partitionBoundary!.partitionKey)}`
+        : opts.goalId
+          ? `assistant:goal:${opts.goalId}`
+          : opts.sourceContext?.kind === "calendar_task"
+            ? `assistant:cal:${opts.sourceContext.taskId ?? "task"}`
+            : opts.occasion === "woken"
+              ? ACP_WOKEN_SESSION_KEY
+              : ACP_ASSISTANT_SESSION_KEY);
     messages = [...messages];
     let forceNewSessionNextCall = false;
     let emergencyHandoffUsed = false;
@@ -4344,9 +4422,11 @@ export class Assistant {
       return packet;
     };
 
+    let lastOfferedToolNames: Set<string> | null = null;
     const answer = async (override?: { toolChoice?: "auto" | "none" }): Promise<Awaited<ReturnType<Llm>>> => {
       let live = "";
       currentLiveText = "";
+      outcomeVerifier.resetRoundStream();
       deltaBuf?.resetRoundText();
       let notedReasoning = false;
       let roundStreamedReasoning = false;
@@ -4389,10 +4469,9 @@ export class Assistant {
       } else {
         const rollingWindow = this.opts.contextWindowTokens ?? ASSISTANT_PRACTICAL_INPUT_TOKEN_BUDGET;
         const rolling = this.rollingCompactor.compact({
-          messages,
-          contextWindowTokens: rollingWindow,
-          nowMs: this.now(),
+          messages, contextWindowTokens: rollingWindow, nowMs: this.now(),
           lastCacheHitMs: this.lastCacheTouchMs ?? undefined,
+          ...(opts.partitionBoundary ? { partitionKey: opts.partitionBoundary.partitionKey } : {}),
         });
         if (rolling.compacted) {
           messages = rolling.messages;
@@ -4460,13 +4539,15 @@ export class Assistant {
           : {}),
         ...(dispatchForceNewSession ? { forceNewSession: true } : {}),
       });
+      const roundTools = resolveCurrentTools();
+      lastOfferedToolNames = new Set(roundTools.map((t) => t.name));
       try {
         const out = await raceWithAbortSignal(
           activeLlm({
             system,
             compiledSystem,
             messages: compacted,
-            tools: resolveCurrentTools(),
+            tools: roundTools,
             toolChoice: override?.toolChoice,
             promptCacheKey,
             ...(effortDecision?.isLightweight || wokenLightweightFallback ? { adaptiveLightweightEffort: true } : {}),
@@ -4493,8 +4574,8 @@ export class Assistant {
                 if (!activeThinkingStepId && !delta.trim()) return;
                 const wasEmpty = fullThinking.length === 0;
                 const wasOpen = activeThinkingStepId !== null;
-                if (fullThinking && !thinkingStreaming) fullThinking += `\n${delta}`;
-                else fullThinking += delta;
+                const thinkingChunk = fullThinking && !thinkingStreaming ? `\n${delta}` : delta;
+                fullThinking += thinkingChunk;
                 roundStreamedReasoning = true;
                 thinkingStreaming = true;
                 if (!activeThinkingStepId) {
@@ -4524,10 +4605,8 @@ export class Assistant {
                   });
                 }
                 deltaBuf?.setMetadata({ steps, traceSteps, thinkingStreaming });
-                deltaBuf?.pushThinking(delta);
-                if (wasEmpty || (!wasOpen && activeThinkingStepId !== null)) {
-                  emitLiveDraft(true);
-                }
+                deltaBuf?.pushThinking(thinkingChunk);
+                if (!wasEmpty && !wasOpen && activeThinkingStepId !== null) emitLiveDraft(true);
               }
             },
             onText: (d) => {
@@ -4541,9 +4620,10 @@ export class Assistant {
               thinkingStreaming = false;
               live += d;
               currentLiveText = live;
-              if (deltaBuf) {
+              const safeDelta = outcomeVerifier.filterStreamingChunk(d, { occasion: opts.occasion, hasTools: roundTools.length > 0 });
+              if (deltaBuf && safeDelta) {
                 deltaBuf.setMetadata({ steps, traceSteps, thinkingStreaming });
-                deltaBuf.pushText(d);
+                deltaBuf.pushText(safeDelta);
                 if (closedThinking) {
                   deltaBuf.flush("tool_boundary");
                 }
@@ -4657,6 +4737,7 @@ export class Assistant {
     try {
       let text = "";
       let nudged = false;
+      let readOnlyBackfillUsed = false;
       let lastCallSignature = "";
     let identicalCallStreak = 0;
     const oscillationSignatures: string[] = [];
@@ -4672,6 +4753,8 @@ export class Assistant {
       }
       turn.outreach?.nextRound();
       currentRound = round;
+      if (round > 0) this.proactiveSeam.commitTurnRound(seamTurnId);
+      opts.runTracker?.setRound(round);
       // Agent backends have their own tool namespaces. Never hand the source or dispatch to their terminal.
       const modelAnswer = turn.image && useAcpEngine
         ? { content: [{ type: "tool_use" as const, id: newId("img"), name: turn.image.name, input: { prompt: turn.image.prompt } }], reasoning: undefined }
@@ -4735,16 +4818,61 @@ export class Assistant {
             goalLedger.phase = goalLedger.handoffPending ? "resting" : "blocked";
           }
         }
+        const isNativeAcpReply = "model" in res && typeof res.model === "string" && res.model.startsWith("acp:");
+        if (opts.occasion === "text" && !isNativeAcpReply && !currentUserQuery.startsWith("[系统事件唤醒]")) {
+          const tryReadOnlyBackfill = async (missing: readonly OutcomeDomainKey[], checked: readonly OutcomeDomainKey[]): Promise<string | null> => {
+            if (readOnlyBackfillUsed || missing.length === 0) return null;
+            const summary = await runBoundedReadOnlyBackfill({
+              missingDomains: missing, checkedDomains: checked, offeredTools: lastOfferedToolNames, allowTools: opts.allow,
+              alreadyUsedTools: new Set(used), userQuery: currentUserQuery, replyText: text, nowMs: this.now(),
+              getTasks: () => this.workspace?.listTasks().map((r) => r.task) ?? [], getReminders: () => this.reminders,
+              execReadOnlyTool: async (toolName, args) => {
+                readOnlyBackfillUsed = true;
+                try {
+                  const r = await this.tool(toolName, args, turn);
+                  used.push(toolName);
+                  if (r.step) steps.push(r.step);
+                  outcomeVerifier.recordToolResult(toolName, true, args, r.out);
+                  return { ok: true, out: r.out };
+                } catch (err) {
+                  outcomeVerifier.recordToolResult(toolName, false, args, (err as Error).message);
+                  return { ok: false, out: (err as Error).message };
+                }
+              },
+            });
+            return summary;
+          };
+          const hasCalRejection = Boolean(turn.calendarWriteRejection || turn.calendarLedger?.blockedWriteAttempted || turn.calendarLedger?.rejectedWrites.length);
+          const verified = outcomeVerifier.verifyReply(text, currentUserQuery, { occasion: "text", hasWriteRejection: hasCalRejection });
+          const calGuardReply = resolveCalendarWriteReplyGuard({ rejectedReason: turn.calendarWriteRejection, createdTask: turn.lastCreatedCalendarTask, ledger: turn.calendarLedger, replyText: text, nowMs: this.now() });
+          if (calGuardReply) return finish(calGuardReply);
+          if (verified.isTextTransform) return finish(noEmoji(text));
+          if (!verified.allowed && verified.safeFallbackText) {
+            const backfilled = verified.missingDomains?.length ? await tryReadOnlyBackfill(verified.missingDomains, verified.checkedDomains ?? []) : null;
+            return finish(backfilled ?? verified.safeFallbackText);
+          }
+          const replyGate = this.proactiveSeam.gateReplyAndPromises(seamTurnId, {
+            text, ownerSurface: turn.origin?.channel ?? "app", threadId: turn.origin?.threadId, round: round + 1,
+            ...(verified.verifiedCommitment ? { persistedCommitments: [verified.verifiedCommitment], deadlineMs: verified.deadlineMs, expectedToolsForNewPromise: verified.expectedToolsForPromise } : {}),
+          });
+          if (shouldEnforceReplyClaimGate(replyGate, currentUserQuery, text, used)) {
+            const backfilled = replyGate.violation === "repeated_unbacked_look_promise"
+              ? await tryReadOnlyBackfill(extractClaimedDomains(`${currentUserQuery} ${text}`), []) : null;
+            return finish(backfilled ?? replyGate.safeFallbackText!);
+          }
+        }
         return finish(noEmoji(text));
       }
       messages.push({ role: "assistant", content: res.content, ...(res.reasoning ? { reasoning: res.reasoning } : {}) });
-      if (reportBusy) this.setBusy(true, calls.length > 1 ? `正在执行 ${calls.length} 项操作…` : "正在检查…");
+      if (reportBusy) this.setBusy(true, describeRelayBatchBusyLabel(calls));
       const execCall = async (call: Extract<ContentBlock, { type: "tool_use" }>) => {
         let out: string;
         let step: string | undefined;
         let images: Array<{ mimeType: string; data: string }> | undefined;
         let isError = false;
         const input = (call.input ?? {}) as Record<string, unknown>;
+        const capabilityBlocked = opts.runTracker ? isScheduledToolCapabilityBlocked(call.name, opts.allow, this.pluginMap()) : false;
+        opts.runTracker?.beforeToolCall(call.name, input, { capabilityBlocked });
         const toolMod = call.name.startsWith("browser_") ? "browser" : "tool";
         const stepTraceId = `relay_${round}_${call.id}`;
         const runningTitle = this.describeRelayToolRunningTitle(call.name, input);
@@ -4769,7 +4897,13 @@ export class Assistant {
         const t0 = Date.now();
         try {
           if (opts.signal?.aborted) throw new Error("cancelled");
-          if (opts.allow && !opts.allow.has(call.name)) throw new Error("这次只看不动手，没有这个工具");
+          const allowBoundSplitMedia = Boolean(!opts.allow && isExternalPartition && (call.name === "reply_qq" || call.name === "reply_wechat") && typeof input.mediaAssetId === "string");
+          if ((opts.allow && !opts.allow.has(call.name)) || (lastOfferedToolNames && !lastOfferedToolNames.has(call.name) && !allowBoundSplitMedia && !isAuditableUnconfirmedCrossChannelGroupCall(call.name, input, turn.origin?.channel))) {
+            const disabledMsg = disabledBuiltinToolMessage(call.name, this.pluginMap());
+            if (disabledMsg) throw new Error(disabledMsg);
+            if (turn.calendarLedger && (call.name === "create_calendar_task" || call.name === "batch_create_calendar_tasks" || call.name === "update_calendar_task")) turn.calendarLedger.blockedWriteAttempted = true;
+            throw new Error("本轮未提供该工具，已拒绝执行");
+          }
           const r = await this.tool(call.name, input, turn);
           out = r.out;
           step = r.step;
@@ -4796,7 +4930,7 @@ export class Assistant {
           id: stepTraceId,
           title: step || runningTitle,
           kind: toolMod,
-          status: isError ? "error" : "done",
+          status: isError || isPluginToolOutputFailure(out) ? "error" : "done",
           durationMs: elapsedMs,
           ...(traceDetail ? { detail: traceDetail } : {}),
         });
@@ -4804,7 +4938,7 @@ export class Assistant {
           this.setBusy(true, "正在分析结果，规划下一步…");
         }
         emitLiveDraft(true);
-        return { call, input, out, step, images, isError, ms: elapsedMs };
+        return { call, input, out, step, images, isError, capabilityBlocked, ms: elapsedMs };
       };
       const isParallelReadOnlyCall = (c: Extract<ContentBlock, { type: "tool_use" }>) => {
         if (READ_ONLY_TOOLS.has(c.name)) return true;
@@ -4856,6 +4990,10 @@ export class Assistant {
           },
         });
         if (!item.isError) notes.push(clip(oneLine(item.out), NOTE_CHARS));
+        opts.runTracker?.recordToolCall(item.call.name, item.input, item.isError, item.isError ? undefined : item.out, item.step, { capabilityBlocked: item.capabilityBlocked });
+        outcomeVerifier.recordToolResult(item.call.name, !item.isError, item.input, item.out);
+        const persistedRef = !item.isError ? outcomeVerifier.latestPersistedCommitmentForTool(item.call.name) : undefined;
+        this.proactiveSeam.recordToolExecution(seamTurnId, { toolName: item.call.name, ok: !item.isError, outputSummary: item.out, targetId: persistedRef?.id ?? extractSeamToolTargetId(item.input, item.call.id), ...(persistedRef ? { persistedCommitment: persistedRef } : {}) });
         results.push({ type: "tool_result", tool_use_id: item.call.id, content: clip(item.out, 6000), is_error: item.isError || undefined });
         if (item.images?.length) {
           for (const img of item.images) {
@@ -5043,6 +5181,10 @@ export class Assistant {
       ...finish(opts.occasion === "text" ? `查了几轮还没理清。${tail}你告诉我具体看哪个 agent？` : opts.occasion === "call" ? `查了几轮还没理清。${tail}你说具体看哪个？` : ""),
     };
     } finally {
+      if (!finishedCleanly) {
+        markReminderJournalTurnErrored(this.store, outcomeVerifier.createdReminderIds());
+        if (turn.createdCalendarTaskIds?.length) markCalendarJournalTurnErrored(this.store, turn.createdCalendarTaskIds);
+      }
       deltaBuf?.dispose();
     }
   }
@@ -5901,28 +6043,20 @@ export class Assistant {
         };
       }
       case "set_reminder": {
-        const text = typeof input.text === "string" ? noEmoji(input.text).slice(0, 500) : "";
-        if (!text) throw new Error("提醒内容是空的");
-        const r: Reminder = { id: newId("r"), text, createdAt: this.now() };
-        if (typeof input.agent === "string" && input.agent) {
-          const a = this.resolveAgent(input.agent);
-          r.agent = a.key;
-          r.until = input.until === "blocked" ? "blocked" : "finished";
+        const res = executeValidatedSetReminder({
+          input, userQuery: turn.userQuery ?? "", nowMs: this.now(), store: this.store, reminders: this.reminders, newId,
+          resolveAgent: (ref) => this.resolveAgent(ref), addReminder: (rem) => this.addReminder(rem),
+          cancelReminder: (id) => this.cancelReminder(id),
+          onWatchCreated: (active) => {
+            this.followThrough.registerCommitment({ agentKey: active.agent!, agentHandle: this.handleByKey(active.agent), userOriginalRequest: turn.userQuery || active.text, delegatedText: active.text, reminderId: active.id, mergeExisting: true });
+          },
+        });
+        if (res.kind === "already_fired" && res.firedAt !== undefined) {
+          turn.outcomeVerifier?.recordAlreadyFiredReminderRetry(String(input.text ?? ""), res.firedAt);
+        } else if (res.reminder) {
+          turn.outcomeVerifier?.recordEntity({ kind: res.reminder.agent ? "watch" : "reminder", id: res.reminder.id, toolName: "set_reminder", action: "created", titleOrText: res.reminder.text, dueAt: res.reminder.dueAt });
         }
-        const minutes = Number(input.in_minutes);
-        if (Number.isFinite(minutes) && minutes > 0) r.dueAt = this.now() + Math.min(minutes, 60 * 24 * 14) * 60_000;
-        else if (typeof input.at === "string" && input.at) {
-          const t = Date.parse(input.at);
-          if (!Number.isFinite(t)) throw new Error(`at 不是合法时间，用 ISO 格式并带时区，例如 2026-11-13T18:30:00${utcOffset(this.now())}`);
-          r.dueAt = t;
-        }
-        if (!r.dueAt && !r.agent) throw new Error("需要 in_minutes / at，或者要盯的 agent");
-        this.addReminder(r);
-        if (r.agent && r.until === "finished") {
-          this.followThrough.registerCommitment({ agentKey: r.agent, agentHandle: this.handleByKey(r.agent), userOriginalRequest: turn.userQuery || r.text, delegatedText: r.text, reminderId: r.id, mergeExisting: true });
-        }
-        const when = r.dueAt ? `${zoneName()} ${fmtTime(r.dueAt)}` : r.until === "blocked" ? "它需要你的时候" : "它停下来的时候";
-        return { out: `定好了，${when}提醒（${r.id}）。`, step: "设了一个提醒" };
+        return { out: res.out, step: res.step };
       }
       case "list_reminders": {
         const out = this.reminders.length
@@ -5933,8 +6067,14 @@ export class Assistant {
         return { out, step: "看了提醒" };
       }
       case "cancel_reminder": {
-        const ok = typeof input.id === "string" && this.cancelReminder(input.id);
-        return { out: ok ? "取消了" : "没有这个提醒", step: ok ? "取消了一个提醒" : undefined };
+        const remId = typeof input.id === "string" ? input.id.trim() : "";
+        const conflict = findConflictingReminderTarget(this.reminders, remId, turn.userQuery ?? "");
+        if (conflict.conflict) throw new Error(conflict.reason!);
+        const existingRem = this.reminders.find((x) => x.id === remId);
+        if (!remId || !this.cancelReminder(remId)) throw new Error("没有这个提醒");
+        this.proactiveSeam.promiseLedger.cancelByCommitmentId(remId, "owner_cancelled");
+        turn.outcomeVerifier?.recordEntity({ kind: "reminder", id: remId, toolName: "cancel_reminder", action: "cancelled", titleOrText: existingRem?.text });
+        return { out: "取消了", step: "取消了一个提醒" };
       }
       case "remember_about_user": {
         const fact = typeof input.fact === "string" ? input.fact : "";
@@ -6127,94 +6267,36 @@ export class Assistant {
       }
       case "list_calendar_tasks": {
         if (!this.workspace) throw new Error("日历任务空间未启用");
-        const rawDate = typeof input.date_key === "string" ? input.date_key.trim() : "";
-        const filterDate = rawDate === "today" ? zonedDateKey(this.now()) : rawDate;
-        const filterStatus = typeof input.status === "string" ? input.status.trim() : "";
-        const onlyScheduled = input.only_scheduled === true;
-        const q = typeof input.query === "string" ? input.query.trim().toLowerCase() : "";
-        let list = this.workspace.listTasks().map((e) => e.task);
-        if (filterDate) list = list.filter((t) => t.dateKey === filterDate);
-        if (filterStatus) list = list.filter((t) => t.status === filterStatus);
-        if (onlyScheduled) list = list.filter((t) => Boolean(t.triggerAssistant || t.scheduledTime || t.triggerAt));
-        if (q) {
-          list = list.filter((t) =>
-            `${t.title} ${t.goal ?? ""} ${t.notes ?? ""} ${t.sourceRef ?? ""}`.toLowerCase().includes(q),
-          );
-        }
-        list.sort((a, b) => {
-          const da = resolveScheduledTaskDueAt(a) ?? Number.MAX_SAFE_INTEGER;
-          const db = resolveScheduledTaskDueAt(b) ?? Number.MAX_SAFE_INTEGER;
-          return a.dateKey.localeCompare(b.dateKey) || da - db || b.updatedAt - a.updatedAt;
-        });
-        if (!list.length) return { out: "当前筛选条件下没有日历任务。", step: "查看了日历任务" };
-        const lines = list.slice(0, 40).map((t) => {
-          const sched = t.scheduledTime
-            ? `定时 ${t.scheduledTime}${t.triggerAssistant ? "（到点唤醒小羊）" : ""}`
-            : t.triggerAt
-              ? `定时 ${fmtTime(t.triggerAt)}${t.triggerAssistant ? "（到点唤醒小羊）" : ""}`
-              : "";
-          const goalPart = t.goal ? ` | 目标：${clip(oneLine(t.goal), 60)}` : "";
-          const resPart = t.trace?.executionResult ? ` | 进展：${clip(oneLine(t.trace.executionResult), 60)}` : "";
-          return `${t.id} | ${t.dateKey}${sched ? ` ${sched}` : ""} | ${t.status} | ${t.priority.toUpperCase()} | ${t.title}${goalPart}${resPart}`;
-        });
-        return { out: lines.join("\n"), step: `查看了 ${list.length} 条日历任务` };
+        return formatCalendarTaskListOutput(this.workspace.listTasks().map((e) => e.task), input, this.now());
       }
       case "create_calendar_task": {
         if (!this.workspace) throw new Error("日历任务空间未启用");
-        const now = this.now();
-        const resolveTargetKey = (raw: string) => this.resolveAgent(raw).key;
-        const { task, schedSummary } = buildCalendarTaskFromInput(input, now, undefined, resolveTargetKey);
-        const row = this.workspace.upsertTask(task);
-        this.host.toViewers({ type: "assistant_workspace", version: row.version });
-        if (task.linkedMemoryIds?.length) this.linkMemoriesToTask(task.linkedMemoryIds, task);
-        return {
-          out: `已在日历中创建任务 ${task.id}：${task.title} ${schedSummary}`,
-          step: `在日历创建了「${clip(task.title, 20)}」`,
-        };
+        const res = executeValidatedCreateCalendarTask({ input, userQuery: turn.userQuery ?? "", skipUserQueryValidation: turn.occasion !== "text" && turn.occasion !== "call", ledger: turn.calendarLedger, nowMs: this.now(), store: this.store, workspace: this.workspace, resolveTargetKey: (raw) => this.resolveAgent(raw).key });
+        if (res.kind === "rejected") { turn.calendarWriteRejection = res.reason; return { out: res.out, step: res.step }; }
+        if (res.kind === "blocked_prose") return { out: res.out, step: res.step };
+        if (res.kind === "created") {
+          this.host.toViewers({ type: "assistant_workspace", version: res.version });
+          if (res.task.linkedMemoryIds?.length) this.linkMemoriesToTask(res.task.linkedMemoryIds, res.task);
+          (turn.createdCalendarTaskIds ??= []).push(res.task.id);
+        }
+        turn.lastCreatedCalendarTask = res.task;
+        turn.outcomeVerifier?.recordEntity({ kind: "task", id: res.task.id, toolName: "create_calendar_task", action: "created", titleOrText: res.task.title, dueAt: resolveScheduledTaskDueAt(res.task) ?? undefined });
+        return { out: res.out, step: res.step };
       }
       case "batch_create_calendar_tasks": {
         if (!this.workspace) throw new Error("日历任务空间未启用");
-        const rawList = Array.isArray(input.tasks) ? input.tasks : [];
-        if (rawList.length === 0) throw new Error("tasks 不能为空数组");
-        if (rawList.length > MAX_BATCH_CALENDAR_TASKS) {
-          throw new Error(`单次批量最多创建 ${MAX_BATCH_CALENDAR_TASKS} 条任务（当前传入 ${rawList.length} 条），请分批调用`);
-        }
-        const now = this.now();
-        // Pin one calendar date key for the whole batch so `now + i` across 23:59:59.990 never splits `"today"` into two days.
-        const todayKey = zonedDateKey(now);
-        const resolveTargetKey = (raw: string) => this.resolveAgent(raw).key;
-        const created: string[] = [];
-        const errors: string[] = [];
-        let lastVersion: number | null = null;
-        for (let i = 0; i < rawList.length; i += 1) {
-          const item = rawList[i];
-          if (!item || typeof item !== "object" || Array.isArray(item)) {
-            errors.push(`第 ${i + 1} 条不是对象`);
-            continue;
-          }
-          try {
-            const { task, schedSummary } = buildCalendarTaskFromInput(item as Record<string, unknown>, now + i, todayKey, resolveTargetKey);
-            const row = this.workspace.upsertTask(task);
-            lastVersion = row.version;
-            created.push(`${task.id} | ${task.title} ${schedSummary}`);
-          } catch (e) {
-            errors.push(`第 ${i + 1} 条：${(e as Error).message}`);
-          }
-        }
-        if (lastVersion !== null) {
-          this.host.toViewers({ type: "assistant_workspace", version: lastVersion });
-        }
-        if (created.length === 0) {
-          throw new Error(`批量创建失败：${errors.join("；")}`);
-        }
-        const errBlock = errors.length > 0 ? `\n未创建的 ${errors.length} 条：\n${errors.join("\n")}` : "";
-        return {
-          out: `已批量在日历中创建 ${created.length} 条任务：\n${created.join("\n")}${errBlock}`,
-          step: `批量在日历创建了 ${created.length} 条任务`,
-        };
+        const batchRes = executeBatchCreateCalendarTasks({
+          workspace: this.workspace, store: this.store, rawList: Array.isArray(input.tasks) ? input.tasks : [], maxBatch: MAX_BATCH_CALENDAR_TASKS, nowMs: this.now(), userQuery: turn.userQuery, skipUserQueryValidation: turn.occasion !== "text" && turn.occasion !== "call", ledger: turn.calendarLedger,
+          resolveTargetKey: (raw) => this.resolveAgent(raw).key,
+          onTaskCreated: (task, isNew) => { if (isNew) (turn.createdCalendarTaskIds ??= []).push(task.id); turn.outcomeVerifier?.recordEntity({ kind: "task", id: task.id, toolName: "batch_create_calendar_tasks", action: "created", titleOrText: task.title, dueAt: resolveScheduledTaskDueAt(task) ?? undefined }); },
+        });
+        if (batchRes.rejectedReason && !batchRes.lastTask) turn.calendarWriteRejection = batchRes.rejectedReason;
+        if (batchRes.lastVersion !== null) this.host.toViewers({ type: "assistant_workspace", version: batchRes.lastVersion });
+        return { out: batchRes.out, step: batchRes.step };
       }
       case "update_calendar_task": {
         if (!this.workspace) throw new Error("日历任务空间未启用");
+        if (isProseOnlyNoWriteRequest(turn.userQuery ?? "")) return { out: "用户只要求改写文字，没有修改日历任务。", step: "跳过修改日历任务" };
         const taskId = typeof input.id === "string" ? input.id.trim() : "";
         if (!taskId) throw new Error("需要提供任务 id");
         const existing = this.workspace.getTask(taskId);
@@ -6322,46 +6404,17 @@ export class Assistant {
             this.notifyTaskReopened(cur.id, cur);
           }
         }
-        if (input.priority === "p0" || input.priority === "p1" || input.priority === "p2") {
-          next.priority = input.priority;
-        }
-        if (typeof input.goal === "string") {
-          const g = noEmoji(input.goal).trim().slice(0, 400);
-          if (g) next.goal = g;
-          else delete next.goal;
-        }
-        if (typeof input.notes === "string") {
-          const n = noEmoji(input.notes).trim().slice(0, 2000);
-          if (n) next.notes = n;
-          else delete next.notes;
-        }
-        if (typeof input.execution_result === "string") {
-          const resText = noEmoji(input.execution_result).trim().slice(0, 2000);
-          const prevTrace = next.trace ?? { messages: [] };
-          next.trace = {
-            ...prevTrace,
-            ...(resText ? { executionResult: resText } : {}),
-            messages: resText
-              ? [...prevTrace.messages, { id: newId("tm"), role: "result" as const, text: resText, ts: now }].slice(-200)
-              : prevTrace.messages,
-          };
-        }
-        if (Array.isArray(input.linked_memory_ids)) {
-          const validIds = input.linked_memory_ids
-            .filter((x): x is string => typeof x === "string" && x.trim().length > 0)
-            .map((x) => x.trim())
-            .slice(0, ASSISTANT_MEMORY_LIMITS.maxLinkedTaskIds);
-          if (validIds.length) {
-            next.linkedMemoryIds = [...new Set([...(cur.linkedMemoryIds ?? []), ...validIds])].slice(
-              0,
-              ASSISTANT_MEMORY_LIMITS.maxLinkedTaskIds,
-            );
-          }
-          else delete next.linkedMemoryIds;
+        applyCalendarTaskMetadataPatch(cur, next, input, now, ASSISTANT_MEMORY_LIMITS.maxLinkedTaskIds, () => newId("tm"));
+        if (scheduleMoved && next.status !== "done" && (turn.occasion === "text" || turn.occasion === "call")) {
+          const check = validateCalendarTaskAgainstUserQuery(next, turn.userQuery ?? "", now, { isUpdate: true });
+          if (!check.ok) { turn.calendarWriteRejection = check.reason; return { out: `未更新日历任务：${check.reason}`, step: "未更新日历任务" }; }
+          turn.lastCreatedCalendarTask = next;
         }
         const row = this.workspace.upsertTask(next);
         this.host.toViewers({ type: "assistant_workspace", version: row.version });
         if (next.linkedMemoryIds?.length) this.linkMemoriesToTask(next.linkedMemoryIds, next);
+        turn.outcomeVerifier?.recordEntity({ kind: "task", id: next.id, toolName: "update_calendar_task", action: "updated", titleOrText: next.title, dueAt: resolveScheduledTaskDueAt(next) ?? undefined });
+        if (next.status === "done" || next.triggerAssistant === false || resolveTaskExecutor(next) === "human") this.proactiveSeam.promiseLedger.cancelByCommitmentId(next.id, "owner_updated");
         return {
           out: `已更新日历任务 ${next.id}（${next.title} · ${next.dateKey}${next.scheduledTime ? ` ${next.scheduledTime}` : ""} · ${next.status}）`,
           step: `更新了日历任务「${clip(next.title, 20)}」`,
@@ -6369,87 +6422,23 @@ export class Assistant {
       }
       case "batch_update_calendar_tasks": {
         if (!this.workspace) throw new Error("日历任务空间未启用");
-        const updates = Array.isArray(input.updates) ? input.updates : [];
-        if (updates.length === 0) throw new Error("updates 不能为空数组");
-        if (updates.length > MAX_BATCH_CALENDAR_TASKS) {
-          throw new Error(`单次批量最多更新 ${MAX_BATCH_CALENDAR_TASKS} 条任务（当前传入 ${updates.length} 条）`);
-        }
-        const now = this.now();
-        const doneLines: string[] = [];
-        const errors: string[] = [];
-        let lastVersion: number | null = null;
-        for (let i = 0; i < updates.length; i += 1) {
-          const item = updates[i];
-          if (!item || typeof item !== "object" || Array.isArray(item)) {
-            errors.push(`第 ${i + 1} 条不是对象`);
-            continue;
-          }
-          const rec = item as Record<string, unknown>;
-          const id = typeof rec.id === "string" ? rec.id.trim() : "";
-          const existing = id ? this.workspace.getTask(id) : null;
-          if (!existing) {
-            errors.push(`第 ${i + 1} 条：未找到任务 ${id || "(空id)"}`);
-            continue;
-          }
-          const cur = existing.task;
-          const next: WorkspaceTask = { ...cur, updatedAt: now + i };
-          if (rec.status === "todo" || rec.status === "doing" || rec.status === "review" || rec.status === "done") {
-            next.status = rec.status;
-            if (rec.status === "done" && rec.trigger_assistant !== true && !next.recurrence) {
-              next.triggerAssistant = false;
+        const res = executeBatchUpdateCalendarTasks({
+          workspace: this.workspace,
+          updates: Array.isArray(input.updates) ? input.updates : [],
+          maxBatch: MAX_BATCH_CALENDAR_TASKS,
+          nowMs: this.now(),
+          userQuery: turn.userQuery,
+          newTraceMsgId: () => newId("tm"),
+          onTaskReopened: (taskId, prev) => this.notifyTaskReopened(taskId, prev),
+          onTaskUpdated: (next) => {
+            turn.outcomeVerifier?.recordEntity({ kind: "task", id: next.id, toolName: "batch_update_calendar_tasks", action: "updated", titleOrText: next.title, dueAt: resolveScheduledTaskDueAt(next) ?? undefined });
+            if (next.status === "done" || next.triggerAssistant === false || resolveTaskExecutor(next) === "human") {
+              this.proactiveSeam.promiseLedger.cancelByCommitmentId(next.id, "owner_updated");
             }
-            if (cur.status === "done" && rec.status !== "done") {
-              if (next.trace?.completionReceipt) {
-                const { completionReceipt: _stale, ...cleanTrace } = next.trace;
-                next.trace = cleanTrace;
-              }
-              this.notifyTaskReopened(cur.id, cur);
-            }
-          }
-          if (typeof rec.priority === "string" && (rec.priority === "p0" || rec.priority === "p1" || rec.priority === "p2")) {
-            next.priority = rec.priority;
-          }
-          if (rec.executor === "human" || rec.executor === "assistant") {
-            next.executor = rec.executor;
-            if (rec.executor === "human") {
-              next.triggerAssistant = false;
-            } else if (rec.trigger_assistant === undefined && resolveScheduledTaskDueAt(next) !== null) {
-              next.triggerAssistant = true;
-            }
-          }
-          if (typeof rec.trigger_assistant === "boolean") {
-            next.triggerAssistant = next.executor === "human" ? false : rec.trigger_assistant;
-          }
-          if (next.executor === "human" && next.triggerAssistant === true) {
-            next.triggerAssistant = false;
-          }
-          if (typeof rec.execution_result === "string" && rec.execution_result.trim()) {
-            const cleanRes = clip(noEmoji(rec.execution_result).trim(), 1200);
-            const prevTrace = next.trace ?? { messages: [] };
-            next.trace = {
-              ...prevTrace,
-              executionResult: cleanRes,
-              messages: [
-                ...prevTrace.messages,
-                { id: newId("tm"), role: "assistant" as const, text: cleanRes, ts: now + i },
-              ].slice(-200),
-            };
-          }
-          const row = this.workspace.upsertTask(next);
-          lastVersion = row.version;
-          doneLines.push(`${next.id} | ${next.title} -> ${next.status}`);
-        }
-        if (lastVersion !== null) {
-          this.host.toViewers({ type: "assistant_workspace", version: lastVersion });
-        }
-        if (doneLines.length === 0) {
-          throw new Error(`批量更新失败：${errors.join("；")}`);
-        }
-        const errTail = errors.length ? `\n未更新的 ${errors.length} 条：\n${errors.join("\n")}` : "";
-        return {
-          out: `已批量更新 ${doneLines.length} 条日历任务：\n${doneLines.join("\n")}${errTail}`,
-          step: `批量更新了 ${doneLines.length} 条日历任务`,
-        };
+          },
+        });
+        if (res.lastVersion !== null) this.host.toViewers({ type: "assistant_workspace", version: res.lastVersion });
+        return { out: res.out, step: res.step };
       }
       case "delete_calendar_task": {
         if (!this.workspace) throw new Error("日历任务空间未启用");
@@ -6458,6 +6447,8 @@ export class Assistant {
         const row = this.workspace.deleteTask(taskId);
         if (!row) return { out: `日历里没有找到任务 ${taskId}` };
         this.host.toViewers({ type: "assistant_workspace", version: row.version });
+        this.proactiveSeam.promiseLedger.cancelByCommitmentId(taskId, "owner_deleted");
+        turn.outcomeVerifier?.recordEntity({ kind: "task", id: taskId, toolName: "delete_calendar_task", action: "deleted" });
         return { out: `已从日历删除任务 ${taskId}`, step: "删除了一条日历任务" };
       }
       case "computer_devices": {
@@ -6642,6 +6633,9 @@ export class Assistant {
           taskId,
           escalateBackup,
           ...(collapsibleDetails?.length ? { collapsibleDetails } : {}),
+          ...(turn.occasion !== "woken" && (turn.origin || turn.inboundText || turn.userQuery)
+            ? { inboundTurn: { inboundText: turn.inboundText ?? turn.userQuery ?? "", origin: turn.origin ?? { channel: "app", chatType: "dm" }, senderRole: turn.senderRole ?? (turn.origin ? "external" : "owner"), occasion: turn.occasion } }
+            : {}),
         });
         if (res.status === "sent") {
           const chLabels = res.deliveredChannels.map((c) => channelDisplayLabel(c)).join("、") || "时间线";
@@ -6794,7 +6788,7 @@ export class Assistant {
           turnId: turn.replyTurnId, userExplicitDualChannel: turn.ownerDelivery === "dual",
           ownerDirectedSplitMedia: turn.ownerDelivery === "split_media",
           targetChannel, chatType, threadId, replyToMessageId, text,
-          ...(mediaPayload ? { media: mediaPayload } : {}), originChannel: turn.origin?.channel, confirmed: input.confirmed === true,
+          ...(mediaPayload ? { media: mediaPayload } : {}), originChannel: turn.origin?.channel, confirmed: turn.senderRole !== "external" && input.confirmed === true,
         }).catch(error => {
           this.opts.onSocialActivity?.({ ...activity, phase: "unverified" });
           throw error;
@@ -6838,6 +6832,9 @@ export class Assistant {
           actionChainEnabled, actionChainBackend: access?.backend, actionChainApiKey: access?.apiKey,
           webSearchConfig: this.opts.webSearch?.(),
           pluginRuntime: this.pluginRuntime, imageLease: turn.image,
+          readUploadedAttachment: (id) => this.attachments?.readForDownload(id) ?? null,
+          userQuery: turn.userQuery,
+          currentTurnImageAttachmentIds: turn.occasion === "text" && !turn.isBackgroundTask ? (this.items.findLast((it) => it.role === "user")?.attachments ?? []).filter((a) => a.kind === "image" && a.id.startsWith("att_")).map((a) => a.id) : undefined,
           resolveDevice: (ref) => desktop ? checkDesktopHost(this.host.devices(), desktop) : this.resolveDevice(ref, turn.sourceDevice?.localHostId),
           deviceName: (id) => this.deviceName(id),
           callHost: <T = unknown>(id: string, method: string, params: Record<string, unknown>, timeoutMs?: number) =>
@@ -7463,18 +7460,23 @@ export class Assistant {
       return;
     }
     const told = looked && looked.verdict !== "skip" && looked.say ? looked : null;
-    const verdict: NoticeVerdict = delegatedCompleted && told ? "ok" : told && (told.verdict === "failed" || told.verdict === "paused") ? told.verdict : isErroredAgent ? "failed" : "decide";
-
+    const blockedOut = resolveBlockedWakeOutcome({
+      handle, told, isErroredAgent, delegatedCompleted, hasExplicitBlockedWatcher: hasExplicitBlockedWatcher || isUserDelegated,
+      hasLiveInteraction: Boolean(latestAgent?.interaction), liveInteractionPrompt: latestAgent?.interaction?.prompt,
+      hasActiveVoice: this.voices.size > 0, errNote: (latestAgent?.statusNote ?? a.statusNote)?.trim(), verdictTitle: VERDICT_TITLE,
+    });
+    if (blockedOut.silent) {
+      this.event({ kind: "wake", msg: `kept silent on blocked wake without concrete decision for ${handle}`, data: { agent: key } });
+      if (!priorFp && looked !== null) this.recordWakeFingerprint(key, { lastEventId: blocked?.lastEventId ?? (this.lastWakeEventId.get(key) ?? ""), wants: blocked?.wants ?? "", terminalHash: blocked?.terminalHash ?? fallbackTerminalHash, verdict: "paused", interactionToken });
+      return;
+    }
+    const { verdict, title, say } = blockedOut;
     const latestPriorFp = this.activeWakeFingerprint(key, interactionToken).fp ?? priorFp;
     if (!hasExplicitBlockedWatcher && !delegatedCompleted && blocked && latestPriorFp && this.isUnchangedNonProgressRepeat(latestPriorFp, verdict, blocked.lastEventId, blocked.wants, blocked.terminalHash, told === null)) {
       if (told !== null) this.recordWakeFingerprint(key, { lastEventId: blocked.lastEventId, wants: blocked.wants, terminalHash: blocked.terminalHash, verdict: latestPriorFp.verdict, interactionToken });
       this.event({ kind: "wake", msg: `suppressed repeat ${verdict} blocked notice for ${handle} (state unchanged)`, data: { agent: key, verdict, lastEventId: blocked.lastEventId } });
       return;
     }
-
-    const title = verdict === "decide" ? `${handle} · 等你` : `${handle} · ${VERDICT_TITLE[verdict]}`;
-    const errNote = (latestAgent?.statusNote ?? a.statusNote)?.trim();
-    const say = told?.say ?? (isErroredAgent ? (errNote ? `${handle}已暂停：${errNote}` : `${handle}出错已暂停。`) : `${handle}在等你。`);
     if (this.agentByKey(key)?.status === "blocked") this.reasons.set(key, say);
     this.lastNotice.set(`${key}:blocked`, this.now());
     const stateFingerprint = blocked
@@ -7488,7 +7490,8 @@ export class Assistant {
         details: told?.details || undefined, ...this.runs.member(delegatedCompleted ? lease : undefined, a) },
       {
         scopeKey: `agent:${key}`,
-        localOnly: !isErroredAgent && (!told || !blocked),
+        localOnly: blockedOut.localOnly || (!isErroredAgent && !blocked),
+        ...(told?.externalImText ? { externalImText: told.externalImText } : {}),
         stateFingerprint,
         bypassBackstop: hasExplicitBlockedWatcher || delegatedCompleted,
         interactionToken,
@@ -9115,13 +9118,8 @@ export class Assistant {
   private async emit(
     n: Omit<Notice, "id" | "ts">,
     dedupOpts?: {
-      scopeKey?: string;
-      localOnly?: boolean;
-      suppressChatTimeline?: boolean;
-      stateFingerprint?: string;
-      bypassBackstop?: boolean;
-      interactionToken?: string;
-      lastEventId?: string;
+      scopeKey?: string; localOnly?: boolean; suppressChatTimeline?: boolean;
+      stateFingerprint?: string; bypassBackstop?: boolean; interactionToken?: string; lastEventId?: string; externalImText?: string;
     },
   ): Promise<Notice> {
     const scopeKey =
@@ -9180,7 +9178,7 @@ export class Assistant {
       n.triageTier !== undefined || routineCalendar
         ? null
         : classifyTriageEvent({
-            text: [n.title, n.body, n.details].filter(Boolean).join("\n"),
+            text: [n.title, dedupOpts?.externalImText ?? n.body].filter(Boolean).join("\n"),
             origin: n.origin,
             verdict: n.verdict,
             explicitUrgent: n.urgent,
@@ -9283,7 +9281,9 @@ export class Assistant {
       stateFingerprint: `${normalizedTextHash}:${derivedStateFingerprint}`,
       bypassAckGate: dedupOpts?.bypassBackstop === true,
       escalateBackup: !dedupOpts?.localOnly,
+      allowEmergencyMultiChannelChase: false,
       explicitIncidentKey: Boolean(n.incidentKey),
+      ...(dedupOpts?.externalImText ? { externalImText: dedupOpts.externalImText } : {}),
     });
     if (prepared.suppressed) {
       this.event({
@@ -9373,6 +9373,7 @@ export class Assistant {
       try {
         const removed = this.cancelReminder(r.id);
         if (!removed) continue;
+        markReminderJournalFired(this.store, r.id, t);
         this.recordWakeFingerprint(occKey, {
           lastEventId: String(r.dueAt),
           wants: "",
@@ -9466,6 +9467,7 @@ export class Assistant {
   tickCalendarTasks(): Promise<void>[] {
     if (this.closed || !this.workspace) return [];
     const now = this.now();
+    this.scheduledRetry.retireExpired(now);
     // Read before scanning so any concurrent edit or trigger watermark invalidates this scan.
     const token = this.workspace.changeToken();
     const zone = timeZone();
@@ -9478,10 +9480,12 @@ export class Assistant {
     const launched: Promise<void>[] = [];
     for (const entry of entries) {
       const task = healRes.updatedTasks.get(entry.task.id) ?? entry.task;
-      if (!task.triggerAssistant) continue;
-      if (resolveTaskExecutor(task) === "human") continue;
+      if (!task.triggerAssistant || task.recurrence?.paused === true || resolveTaskExecutor(task) === "human") { this.scheduledRetry.cancelTask(task.id); continue; }
       const dueAt = resolveScheduledTaskDueAt(task, zone);
-      if (dueAt === null || (task.lastTriggeredAt ?? 0) >= dueAt) continue;
+      const isPendingRestartRetry = dueAt !== null && (task.lastTriggeredAt ?? 0) >= dueAt &&
+        task.trace?.recoverable === true && (task.trace.lastRunStatus === "timed_out" || task.trace.lastRunStatus === "failed") &&
+        !this.scheduledRetry.hasPendingRetry(task.id);
+      if (dueAt === null || ((task.lastTriggeredAt ?? 0) >= dueAt && !isPendingRestartRetry)) continue;
       // A manually completed task (never triggered) stays disarmed; an auto-completed task that was
       // explicitly rescheduled forward (dueAt > lastTriggeredAt) re-arms cleanly for the new slot.
       if (task.status === "done" && task.lastTriggeredAt === undefined) continue;
@@ -9490,20 +9494,26 @@ export class Assistant {
       if (dueAt > now || this.activeCalendarTriggers.has(task.id)) continue;
 
       this.activeCalendarTriggers.add(task.id);
+      if (isPendingRestartRetry) {
+        this.scheduledRetry.seedAttemptCount(task.id, dueAt, Math.max(1, task.trace?.retryCount ?? 1));
+      }
       // Persist watermark before launching async analysis so concurrent ticks or crashes never double-fire.
-      const marked: WorkspaceTask = {
+      const marked: WorkspaceTask = isPendingRestartRetry ? task : {
         ...task,
         ...(task.status === "done" ? { status: "todo" as const } : {}),
+        ...(task.trace ? { trace: prepareTaskTraceForNewOccurrence(task.trace) } : {}),
         lastTriggeredAt: now,
         updatedAt: now,
       };
-      try {
-        const markRow = this.workspace.upsertTask(marked);
-        this.host.toViewers({ type: "assistant_workspace", version: markRow.version });
-      } catch (err) {
-        this.activeCalendarTriggers.delete(task.id);
-        this.event({ kind: "reminder", level: "warn", msg: `calendar trigger watermark failed (${task.id}): ${(err as Error).message}` });
-        continue;
+      if (!isPendingRestartRetry) {
+        try {
+          const markRow = this.workspace.upsertTask(marked);
+          this.host.toViewers({ type: "assistant_workspace", version: markRow.version });
+        } catch (err) {
+          this.activeCalendarTriggers.delete(task.id);
+          this.event({ kind: "reminder", level: "warn", msg: `calendar trigger watermark failed (${task.id}): ${(err as Error).message}` });
+          continue;
+        }
       }
 
       const job = this.runCalendarTaskTrigger(marked, {
@@ -9534,8 +9544,8 @@ export class Assistant {
     const cur = found.task;
     // Fence 1: deleted & recreated with the same id -> different createdAt
     if (cur.createdAt !== fence.createdAt) return null;
-    // Fence 2: disarmed, completed, or switched to human ownership while wake was in flight
-    if (!cur.triggerAssistant || cur.status === "done" || resolveTaskExecutor(cur) === "human") return null;
+    // Fence 2: disarmed, paused, completed, or switched to human ownership while wake was in flight
+    if (!cur.triggerAssistant || cur.status === "done" || cur.recurrence?.paused === true || resolveTaskExecutor(cur) === "human") return null;
     // Fence 3: rescheduled to a different instant (e.g. moved 09:30 -> 10:30)
     if (resolveScheduledTaskDueAt(cur) !== fence.dueAt) return null;
     // Fence 4: watermark cleared or superseded by another trigger
@@ -9544,13 +9554,10 @@ export class Assistant {
     return { latest: cur, resultChanged };
   }
 
-  private advanceStructuredRecurrence(fence: {
-    taskId: string;
-    createdAt: number;
-    dueAt: number;
-    triggerWatermark: number;
-    baselineResult?: string;
-  }): void {
+  private advanceStructuredRecurrence(
+    fence: { taskId: string; createdAt: number; dueAt: number; triggerWatermark: number; baselineResult?: string },
+    afterMsOverride?: number,
+  ): void {
     if (!this.workspace) return;
     // Re-verify occurrence fence & live existence so deleted, disarmed, completed, or concurrently
     // rescheduled tasks are NEVER resurrected or overwritten by an in-flight trigger completion.
@@ -9560,7 +9567,7 @@ export class Assistant {
     if (!latest.recurrence || latest.recurrence.paused) return;
     const nextOcc = computeNextScheduledOccurrence(
       latest.recurrence,
-      Math.max(fence.dueAt, this.now()),
+      Math.max(fence.dueAt, afterMsOverride ?? this.now()),
       latest.scheduledTime?.split("-")[0]?.trim() || "09:00",
       isValidCalendarDateKey(latest.dateKey) ? latest.dateKey : undefined,
     );
@@ -9595,10 +9602,7 @@ export class Assistant {
     const titleShort = clip(task.title, 28);
     const schedLabel = task.scheduledTime ? `${task.dateKey} ${task.scheduledTime}` : task.dateKey;
     const calFpKey = `cal:${task.id}`;
-    const calendarInteractionToken = (t: WorkspaceTask): string =>
-      t.recurrence
-        ? `cal-rec:${t.title}\0${t.goal ?? ""}\0${t.notes ?? ""}\0${t.sourceUrl ?? ""}`
-        : `cal-once:${fence.dueAt}:${t.title}\0${t.goal ?? ""}\0${t.notes ?? ""}\0${t.sourceUrl ?? ""}`;
+    const calendarInteractionToken = (t: WorkspaceTask): string => buildCalendarInteractionToken(t, fence.dueAt);
     const calSpan = this.telemetryTree.startTrace("calendar", "calendar.trigger", {
       taskId: task.id,
       schedLabel,
@@ -9682,11 +9686,12 @@ export class Assistant {
         }
         const errMsg = `定时任务「${task.title}」投递失败：${(err as Error).message}`;
         const snapHash = this.computeCalendarObservedSnapshotHash(task);
+        const sendAlert = resolveScheduledFailureAlertPolicy(task);
         await this.emit(
-          { kind: "reminder", taskId: task.id, verdict: "failed", title: `定时投递失败 · ${titleShort}`, body: errMsg },
-          { scopeKey: `task:${task.id}`, stateFingerprint: `err:${snapHash}` },
+          { kind: "reminder", taskId: task.id, verdict: "failed", triageTier: sendAlert.triageTier, urgent: sendAlert.urgent, title: `定时投递失败 · ${titleShort}`, body: errMsg },
+          { scopeKey: `task:${task.id}`, stateFingerprint: `err:${fence.dueAt}:${snapHash}` },
         ).catch(() => {});
-        this.appendCalendarTaskResult(fence, errMsg, { persistExecutionResult: false });
+        this.appendCalendarTaskResult(fence, errMsg, { persistExecutionResult: false, traceMeta: { lastRunStatus: "failed", failedStage: "send_to_agent", lastAttemptAt: this.now(), recoverable: false } });
         this.advanceStructuredRecurrence(fence);
         dispatchSpan.end("error", err);
         calSpan.end("error", err);
@@ -9695,7 +9700,7 @@ export class Assistant {
     }
 
     if (!this.llm && !(this.executionMode === "acp" && this.acpConfig?.harness)) {
-      const fallback = `日历定时任务到点了（${schedLabel}）：${task.title}${task.goal ? `。目标：${task.goal}` : ""}。当前文字模型与电脑智能体均未配置，尚未核查。`;
+      const fallback = buildScheduledNoLlmFallbackText(task, schedLabel);
       const currentCheck = this.isCalendarOccurrenceCurrent(fence);
       if (!currentCheck) return;
       const snapHash = this.computeCalendarObservedSnapshotHash(currentCheck.latest);
@@ -9703,35 +9708,16 @@ export class Assistant {
       const token = calendarInteractionToken(currentCheck.latest);
       const prevFp = this.activeWakeFingerprint(calFpKey, token).fp;
       if (currentCheck.latest.recurrence && prevFp && prevFp.lastEventId === snapHash && prevFp.wants === outHash) {
-        this.event({
-          kind: "wake",
-          msg: `suppressed unchanged no-llm recurring calendar notice (${task.id})`,
-        });
+        this.event({ kind: "wake", msg: `suppressed unchanged no-llm recurring calendar notice (${task.id})` });
         this.advanceStructuredRecurrence(fence);
         return;
       }
       const splitFallback = splitCalendarNoticeBodyAndDetails(fallback);
       await this.emit(
-        {
-          kind: "reminder",
-          taskId: task.id,
-          triageTier: 1,
-          title: `日历任务 · ${titleShort}`,
-          body: splitFallback.body,
-          details: splitFallback.details,
-        },
-        {
-          scopeKey: `task:${task.id}`,
-          stateFingerprint: currentCheck.latest.recurrence ? `nollm-rec:${snapHash}` : `nollm-once:${fence.dueAt}:${snapHash}`,
-        },
+        { kind: "reminder", taskId: task.id, triageTier: 1, title: `日历任务 · ${titleShort}`, body: splitFallback.body, details: splitFallback.details },
+        { scopeKey: `task:${task.id}`, stateFingerprint: currentCheck.latest.recurrence ? `nollm-rec:${snapHash}` : `nollm-once:${fence.dueAt}:${snapHash}` },
       );
-      this.recordWakeFingerprint(calFpKey, {
-        lastEventId: snapHash,
-        wants: outHash,
-        terminalHash: snapHash,
-        verdict: "stopped",
-        interactionToken: token,
-      });
+      this.recordWakeFingerprint(calFpKey, { lastEventId: snapHash, wants: outHash, terminalHash: snapHash, verdict: "stopped", interactionToken: token });
       this.appendCalendarTaskResult(fence, fallback, { persistExecutionResult: false });
       this.advanceStructuredRecurrence(fence);
       return;
@@ -9741,16 +9727,59 @@ export class Assistant {
       string,
       { spaceId: string; createdByBackground: boolean; lastOwnership?: string }
     >();
+    const runTracker = new ScheduledRunTracker(this.now(), {
+      isFenceValid: () => Boolean(this.isCalendarOccurrenceCurrent(fence)),
+      onBeforeSideEffectWrite: (toolName) => {
+        // Persist pre-write intent BEFORE any non-read-only/unknown tool executes (fail-closed on persistence error).
+        this.appendCalendarTaskResult(fence, "", {
+          persistExecutionResult: false, throwOnPersistError: true,
+          traceMeta: { lastRunStatus: "unverified", failedStage: `before_write:${toolName}`, lastAttemptAt: this.now(), recoverable: false },
+        });
+      },
+    });
+    const handleScheduledFailure = async (failTask: WorkspaceTask, err?: unknown, emptyReply = false) => {
+      const plan = buildScheduledFailurePlan({
+        task: failTask, dueAt: fence.dueAt, nowMs: this.now(), tracker: runTracker, retryManager: this.scheduledRetry, err, emptyReply,
+        onRetryExpire: () => { this.advanceStructuredRecurrence(fence, this.now() - 1); },
+        onRetryFire: () => {
+          if (this.closed || this.activeCalendarTriggers.has(fence.taskId)) return;
+          const cur = this.isCalendarOccurrenceCurrent(fence);
+          if (!cur) { this.scheduledRetry.clear(fence.taskId, fence.dueAt); return; }
+          if (isScheduledRetrySupersededByNextOccurrence(cur.latest, fence.dueAt, this.now(), computeNextScheduledOccurrence)) {
+            this.scheduledRetry.clear(fence.taskId, fence.dueAt);
+            this.advanceStructuredRecurrence(fence, this.now() - 1);
+            return;
+          }
+          this.activeCalendarTriggers.add(fence.taskId);
+          void this.runCalendarTaskTrigger(cur.latest, fence).finally(() => this.activeCalendarTriggers.delete(fence.taskId));
+        },
+      });
+      this.appendCalendarTaskResult(fence, plan.traceNote, { persistExecutionResult: false, traceMeta: plan.traceMeta });
+      if (plan.shouldEmitNotice) {
+        const snapHash = this.computeCalendarObservedSnapshotHash(failTask);
+        await this.emit(
+          { kind: "reminder", taskId: failTask.id, verdict: "failed", triageTier: plan.triageTier, urgent: plan.urgent, title: plan.noticeTitle, body: clip(plan.copy, CALENDAR_NOTICE_BODY_MAX_CHARS) },
+          { scopeKey: `task:${failTask.id}`, localOnly: plan.localOnly, stateFingerprint: `${plan.stateFingerprintTag}:${snapHash}` },
+        );
+      }
+      if (!plan.retryScheduled) { this.scheduledRetry.clear(fence.taskId, fence.dueAt); this.advanceStructuredRecurrence(fence); }
+      void this.proactiveSeam.handleModelFailure({ error: err, occasion: "scheduled_task" }).catch(() => {});
+      calSpan.end("error", err instanceof Error ? err : new Error(plan.classification.reason));
+      this.event({ kind: "reminder", level: "warn", msg: `calendar task ${plan.classification.transientKind} (${plan.classification.failedStage}): ${failTask.id} retry=${plan.retryScheduled ? plan.retryAttempt : "none"}` });
+    };
     try {
       if (this.busy && this.turnSlots.isForegroundExclusive()) {
         await this.turnSlots.waitForForegroundIdle();
         if (this.closed || !this.isCalendarOccurrenceCurrent(fence)) return;
       }
+      const calVerifier = new StructuredTurnOutcomeVerifier({ now: () => this.now(), workspace: this.workspace, listReminders: () => this.reminders });
       // Background scheduled execution MUST stay silent on foreground chat busy indicator (`reportBusy: false`).
       const r = await this.run([{ role: "user", content: promptLines.join("\n") }], {
         occasion: "scheduled_task",
         reportBusy: false,
         browserSpaces: calBrowserSpaces,
+        runTracker,
+        outcomeVerifier: calVerifier,
         sourceContext: {
           kind: "calendar_task",
           taskId: task.id,
@@ -9775,66 +9804,46 @@ export class Assistant {
       }
       const latestTitleShort = clip(currentCheck.latest.title, 28);
       const rawReply = noEmoji(r.text).trim();
+      const capFailure = detectScheduledCapabilityFailure({ task: currentCheck.latest, replyText: rawReply, tracker: runTracker });
+      if (capFailure) {
+        await handleScheduledFailure(currentCheck.latest, new Error(capFailure), false);
+        return;
+      }
+      const schedOutcome = calVerifier.verifyReply(rawReply, `${currentCheck.latest.title} ${currentCheck.latest.goal ?? ""}`, { occasion: "scheduled_task", task: currentCheck.latest });
+      if (!schedOutcome.allowed) {
+        await handleScheduledFailure(currentCheck.latest, new Error(`unverified_scheduled_outcome:${schedOutcome.reason ?? ""}`), false);
+        return;
+      }
       const calQuiet = resolveQuietTurnDisposition(rawReply, {
         occasion: "scheduled_task",
         hasActions: r.hadActions,
         hasAttachments: Boolean(r.attachments?.length),
       });
       if (calQuiet.quiet) {
-        this.event({
-          kind: "reminder",
-          level: "info",
-          msg: `calendar task quiet exit (${calQuiet.reason}): ${currentCheck.latest.id} (${latestTitleShort})`,
-          data: { taskId: currentCheck.latest.id, quietReason: calQuiet.reason },
-        });
+        this.scheduledRetry.clear(fence.taskId, fence.dueAt);
+        this.appendCalendarTaskResult(fence, "", { persistExecutionResult: false, traceMeta: { lastRunStatus: "ok", lastAttemptAt: this.now(), recoverable: false } });
+        this.event({ kind: "reminder", level: "info", msg: `calendar task quiet exit (${calQuiet.reason}): ${currentCheck.latest.id} (${latestTitleShort})`, data: { taskId: currentCheck.latest.id, quietReason: calQuiet.reason } });
         this.advanceStructuredRecurrence(fence);
-        try {
-          this.recurringAdvanceHook?.(currentCheck.latest.id, fence.dueAt);
-        } catch {
-          // Non-fatal
-        }
+        try { this.recurringAdvanceHook?.(currentCheck.latest.id, fence.dueAt); } catch { /* Non-fatal */ }
         calSpan.end("ok");
         return;
       }
       const snapshotHash = this.computeCalendarObservedSnapshotHash(currentCheck.latest);
       const token = calendarInteractionToken(currentCheck.latest);
       if (!rawReply) {
-        const honestEmpty = `日历任务「${currentCheck.latest.title}」已到点触发，但本次模型未返回有效回复，尚未得出核查结论，请手动查看或重试。`;
-        await this.emit(
-          {
-            kind: "reminder",
-            taskId: currentCheck.latest.id,
-            verdict: "failed",
-            title: `日历任务未得出结果 · ${latestTitleShort}`,
-            body: clip(honestEmpty, CALENDAR_NOTICE_BODY_MAX_CHARS),
-          },
-          {
-            scopeKey: `task:${currentCheck.latest.id}`,
-            stateFingerprint: currentCheck.latest.recurrence ? `empty-rec:${snapshotHash}` : `empty-once:${fence.dueAt}:${snapshotHash}`,
-          },
-        );
-        // Never persist a fabricated all-clear into executionResult on an empty model reply.
-        this.appendCalendarTaskResult(fence, honestEmpty, { persistExecutionResult: false });
-        this.advanceStructuredRecurrence(fence);
-        this.event({ kind: "reminder", level: "warn", msg: `calendar task empty reply: ${task.id} (${latestTitleShort})` });
+        await handleScheduledFailure(currentCheck.latest, undefined, true);
         return;
       }
 
+      this.scheduledRetry.clear(fence.taskId, fence.dueAt);
       // Deterministic delta gate for periodic calendar patrols: unchanged observed snapshot + unchanged normalized output stays silent.
       const outputHash = hashWakeContent(normalizeNoticeTextForDedup(rawReply));
       const prevCalFp = this.activeWakeFingerprint(calFpKey, token).fp;
       if (prevCalFp && prevCalFp.lastEventId === snapshotHash && prevCalFp.wants === outputHash) {
-        this.event({
-          kind: "wake",
-          msg: `suppressed unchanged periodic calendar patrol notice: ${currentCheck.latest.id} (${latestTitleShort})`,
-          data: { taskId: currentCheck.latest.id, snapshotHash, outputHash },
-        });
+        this.appendCalendarTaskResult(fence, "", { persistExecutionResult: false, traceMeta: { lastRunStatus: "ok", lastAttemptAt: this.now(), recoverable: false } });
+        this.event({ kind: "wake", msg: `suppressed unchanged periodic calendar patrol notice: ${currentCheck.latest.id} (${latestTitleShort})`, data: { taskId: currentCheck.latest.id, snapshotHash, outputHash } });
         this.advanceStructuredRecurrence(fence);
-        try {
-          this.recurringAdvanceHook?.(currentCheck.latest.id, fence.dueAt);
-        } catch {
-          // Non-fatal
-        }
+        try { this.recurringAdvanceHook?.(currentCheck.latest.id, fence.dueAt); } catch { /* Non-fatal */ }
         calSpan.end("ok");
         return;
       }
@@ -9871,7 +9880,9 @@ export class Assistant {
       this.appendCalendarTaskResult(fence, rawReply, {
         persistExecutionResult: true,
         markOneOffDone: oneOffEval.shouldMarkDone,
+        traceMeta: { lastRunStatus: "ok", lastAttemptAt: this.now(), recoverable: false },
       });
+      this.proactiveSeam.promiseLedger.fulfillByCommitmentId(currentCheck.latest.id, rawReply);
       if (oneOffEval.shouldMarkDone) {
         this.event({
           kind: "task.auto_complete",
@@ -9893,26 +9904,11 @@ export class Assistant {
           this.rememberUserFact(
             clip(oneLine(`${currentCheck.latest.title}：${rawReply}`), WAKE_AUTO_MEMORY_FACT_MAX_CHARS),
             "任务",
-            {
-              summary: clip(`任务进展 · ${latestTitleShort}`, MAX_AUTO_MEMORY_SUMMARY_CHARS),
-              temporalKind: "episodic",
-              authority: "inferred",
-              topicKey: `task:${currentCheck.latest.id}`,
-              linkedTaskIds: [currentCheck.latest.id],
-              sources: [
-                {
-                  kind: "calendar_task",
-                  taskId: currentCheck.latest.id,
-                  taskTitle: currentCheck.latest.title,
-                  ...(currentCheck.latest.spaceKey ? { spaceName: currentCheck.latest.spaceKey } : {}),
-                  ...(currentCheck.latest.assigneeAgentKey ? { agentKey: currentCheck.latest.assigneeAgentKey } : {}),
-                  noticeId: emitted.id,
-                  excerpt: clip(oneLine(rawReply), WAKE_SOURCE_EXCERPT_MAX_CHARS),
-                  at: emitted.ts,
-                },
-              ],
-              evolutionReason: "日历任务到点执行后自动记录",
-            },
+            buildCalendarAutoMemoryOptions({
+              task: currentCheck.latest, titleShort: latestTitleShort, rawReply,
+              noticeId: emitted.id, noticeTs: emitted.ts,
+              maxSummaryChars: MAX_AUTO_MEMORY_SUMMARY_CHARS, maxExcerptChars: WAKE_SOURCE_EXCERPT_MAX_CHARS,
+            }),
           );
         } catch {
           // Non-fatal: calendar notice & trace are already persisted.
@@ -9928,7 +9924,8 @@ export class Assistant {
       });
       this.event({ kind: "reminder", msg: `calendar task triggered: ${task.id} (${latestTitleShort})` });
     } catch (err) {
-      if (!this.isCalendarOccurrenceCurrent(fence)) {
+      const curCheck = err instanceof ScheduledFenceStaleError ? null : this.isCalendarOccurrenceCurrent(fence);
+      if (!curCheck) {
         this.event({
           kind: "reminder",
           level: "info",
@@ -9936,16 +9933,7 @@ export class Assistant {
         });
         return;
       }
-      const msg = `日历任务「${task.title}」到点自动检查时出错：${(err as Error).message}`;
-      await this.emit({
-        kind: "reminder",
-        taskId: task.id,
-        verdict: "failed",
-        title: `日历任务出错 · ${titleShort}`,
-        body: clip(msg, CALENDAR_NOTICE_BODY_MAX_CHARS),
-      });
-      this.appendCalendarTaskResult(fence, msg, { persistExecutionResult: false });
-      this.advanceStructuredRecurrence(fence);
+      await handleScheduledFailure(curCheck.latest, err, false);
     } finally {
       for (const [devId, info] of calBrowserSpaces.entries()) {
         if (info.createdByBackground && info.lastOwnership !== "agentHandoff") {
@@ -9962,15 +9950,9 @@ export class Assistant {
   }
 
   private appendCalendarTaskResult(
-    fence: {
-      taskId: string;
-      createdAt: number;
-      dueAt: number;
-      triggerWatermark: number;
-      baselineResult?: string;
-    },
+    fence: { taskId: string; createdAt: number; dueAt: number; triggerWatermark: number; baselineResult?: string },
     reply: string,
-    opts: { persistExecutionResult: boolean; markOneOffDone?: boolean },
+    opts: { persistExecutionResult: boolean; markOneOffDone?: boolean; traceMeta?: ScheduledTraceMetaPatch; throwOnPersistError?: boolean },
   ): void {
     const check = this.isCalendarOccurrenceCurrent(fence);
     if (!check || !this.workspace) return;
@@ -9987,20 +9969,15 @@ export class Assistant {
       ...latest,
       ...(shouldComplete ? { status: "done" as const } : {}),
       updatedAt: now,
-      trace: {
-        ...prevTrace,
-        ...(nextExecutionResult ? { executionResult: nextExecutionResult } : {}),
-        messages: [
-          ...prevTrace.messages,
-          { id: newId("tm"), role: "assistant" as const, text: clip(reply, 2000), ts: now },
-        ].slice(-200),
-      },
+      trace: buildScheduledTaskTrace(prevTrace, {
+        nowMs: now, messageId: newId("tm"), replyText: reply, nextExecutionResult, meta: opts.traceMeta,
+      }),
     };
     try {
       const row = this.workspace.upsertTask(updated);
       this.host.toViewers({ type: "assistant_workspace", version: row.version });
-    } catch {
-      // ignore trace write failure on closed/full store
+    } catch (err) {
+      if (opts.throwOnPersistError) throw err;
     }
   }
 

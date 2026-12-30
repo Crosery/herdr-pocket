@@ -4,6 +4,10 @@ import { clip, oneLine } from "./speech.ts";
 import type { AssistantActionState, AssistantTraceStep } from "@herdr-pocket/protocol";
 import type { EventInput } from "../eventlog.ts";
 import { evaluateHumanLikeness } from "./humanLikeness.ts";
+import {
+  detectUnverifiedCompletionClaim,
+  hasDomainMatchedToolReceipt,
+} from "./proactivePromiseLedger.ts";
 
 interface Evidence {
   traceSteps: readonly Pick<AssistantTraceStep, "status">[];
@@ -16,7 +20,7 @@ interface Evidence {
 
 /** Style is not outcome. No assistant prose, stopped stream or tool invocation
  * can prove a goal completed; that requires an independent domain receipt. */
-export function replyEvidence(request: string, trace: Evidence) {
+export function replyEvidence(request: string, trace: Evidence, replyText?: string) {
   if (/^(?:算了吧?|取消|先停(?:一下)?|停止|不用了|别做了|停下|cancel|stop|never mind)[。.!！]*$/iu.test(request.trim())) return "cancel_requested";
   if (trace.actionStates.includes("outcome_unknown")) return "outcome_unknown";
   if (trace.actionStates.some(s => s === "failed" || s === "expired") ||
@@ -25,13 +29,19 @@ export function replyEvidence(request: string, trace: Evidence) {
   if (trace.goalPhase === "blocked") return "blocked";
   if (trace.actionStates.some(s => s === "pending" || s === "running") || trace.handoffPending) return "pending";
   if (trace.guard.length) return "unverified_claim";
+  if (replyText && detectUnverifiedCompletionClaim(replyText)) {
+    const receipts = trace.tools.map((toolName) => ({ toolName, ok: true }));
+    if (!hasDomainMatchedToolReceipt(replyText, receipts).matched) {
+      return "unverified_claim";
+    }
+  }
   return trace.tools.length || trace.actionStates.length || trace.goalPhase ? "requires_receipt" : "reply_only";
 }
 
 export function replyTelemetry(
   occasion: "text" | "external_im", request: string, reply: string, trace: Evidence,
 ): EventInput {
-  const outcome = replyEvidence(request, trace);
+  const outcome = replyEvidence(request, trace, reply);
   const style = evaluateHumanLikeness(reply.trim());
   // Numeric style scores are comparable only for dialogue. Keep the anti-slop
   // diagnostics on task turns without grading an incomplete task as a success.

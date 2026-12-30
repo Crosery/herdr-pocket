@@ -247,8 +247,14 @@ export interface ComputeFeishuSyncStatesInput {
   assistantName: string;
   feishuName?: string;
   assistantAvatarFingerprint?: string;
+  /** Current local assistant avatar id (e.g. `"xiaoyang-color"`). */
+  assistantAvatarId?: string;
+  /** Persisted baseline local assistant avatar id captured on initial verified probe. */
+  baselineAssistantAvatarId?: string;
   feishuAvatarUrl?: string;
   feishuAvatarFingerprint?: string;
+  /** Persisted baseline remote Feishu avatar fingerprint captured on initial verified probe. */
+  baselineFeishuAvatarFingerprint?: string;
   groupMsgCapability: FeishuGroupCapability;
   defaultScenario: FeishuScenarioMode;
   pureLlmReplyEnabled: boolean;
@@ -273,14 +279,33 @@ export function computeFeishuIdentitySyncStates(input: ComputeFeishuSyncStatesIn
   }
 
   if (input.feishuAvatarUrl) {
-    if (input.assistantAvatarFingerprint && input.feishuAvatarFingerprint) {
+    if (!input.feishuAvatarFingerprint) {
+      // URL exists but binary fingerprint could not be verified: surface unknown honestly.
+      if (!states.includes("unknown")) states.push("unknown");
+    } else if (input.assistantAvatarFingerprint) {
       if (input.assistantAvatarFingerprint !== input.feishuAvatarFingerprint) {
         states.push("avatar_drift");
       }
-    } else if (!input.feishuAvatarFingerprint) {
-      // URL exists but binary fingerprint could not be verified: surface unknown honestly.
-      if (!states.includes("unknown")) states.push("unknown");
+    } else {
+      const localAvatarChanged = Boolean(
+        input.assistantAvatarId &&
+          input.baselineAssistantAvatarId &&
+          input.assistantAvatarId !== input.baselineAssistantAvatarId,
+      );
+      const remoteAvatarChanged = Boolean(
+        input.baselineFeishuAvatarFingerprint &&
+          input.feishuAvatarFingerprint !== input.baselineFeishuAvatarFingerprint,
+      );
+      if (localAvatarChanged || remoteAvatarChanged) {
+        states.push("avatar_drift");
+      }
     }
+  } else if (
+    input.assistantAvatarId &&
+    input.baselineAssistantAvatarId &&
+    input.assistantAvatarId !== input.baselineAssistantAvatarId
+  ) {
+    states.push("avatar_drift");
   }
 
   const needsFullGroup =

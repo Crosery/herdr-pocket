@@ -83,15 +83,15 @@ const CORE_RULE_CATEGORIES = new Set(["规则", "约定", "发布", "安全", "�
 const CORE_PROJECT_CATEGORIES = new Set(["项目", "架构", "技术", "任务", "人脉", "工具", "设备", "环境", "团队"]);
 
 const CJK_STOPWORDS = new Set([
-  "的", "了", "在", "是", "我", "有", "和", "就", "不", "人", "都", "一", "个", "上", "也",
-  "很", "到", "说", "要", "去", "你", "会", "着", "没", "看", "好", "自", "这", "那", "吗",
+  "的", "了", "在", "是", "我", "有", "和", "就", "人", "都", "一", "个", "上", "也",
+  "很", "到", "说", "要", "去", "你", "会", "着", "看", "好", "自", "这", "那", "吗",
   "呢", "吧", "啊", "哦", "嘛", "呀", "啦", "呗", "哈", "嗯", "把", "被", "让", "给", "从",
   "对", "与", "及", "或", "而", "但", "且", "之", "为", "以", "其", "中", "里", "还", "再",
 ]);
 
 const ASCII_STOPWORDS = new Set([
   "the", "and", "for", "with", "this", "that", "from", "are", "was", "were", "is", "in", "on",
-  "at", "to", "of", "an", "it", "be", "as", "by", "or", "not", "but", "if", "my", "your", "we",
+  "at", "to", "of", "an", "it", "be", "as", "by", "or", "but", "if", "my", "your", "we",
   "they", "you", "has", "have", "had", "will", "can", "just", "now", "all",
 ]);
 
@@ -120,7 +120,14 @@ const REFLECTION_TRIGGER_RE =
 
 const CJK_RUN_RE = /[\u3400-\u9fff\uf900-\ufaff]+/g;
 const ASCII_TOKEN_RE = /[a-z0-9][a-z0-9_.:/-]{1,}/gi;
-const DISTINCTIVE_NUM_RE = /(?:#\d+|v\d+(?:\.\d+)+|slot[-_]?\d+|第\s*\d+\s*[轮条步个]|task-[a-z0-9_-]+)/gi;
+const DISTINCTIVE_NUM_RE = /(?:#\d+|v\d+(?:\.\d+)+|slot[-_]?\d+|第\s*\d+\s*[轮条步个]|task-[a-z0-9_-]+|(?<![a-z0-9_.-])\d+(?::\d+)*(?![a-z0-9_.-]))/gi;
+const NEGATION_POLARITY_RE =
+  /(?:不要|别再|别|禁止|严禁|不能|不可|不行|不用|不喜|不吃|不喝|不是|没有|从未|永不|绝不|不|没)|\b(?:not|never|don['’]?t|do\s+not|avoid|forbid|forbidden|prohibit|no\s+longer)\b/iu;
+
+/** Detects whether a fact expresses a negative/prohibitive polarity so opposite rules never merge or suppress each other. */
+export function detectNegationPolarity(text: string): boolean {
+  return NEGATION_POLARITY_RE.test(text);
+}
 
 export function extractSemanticTokens(text: string): Set<string> {
   const tokens = new Set<string>();
@@ -160,6 +167,9 @@ export function computeSemanticOverlap(a: string, b: string): {
   sharedCount: number;
   conflictingIdentifiers: boolean;
 } {
+  if (detectNegationPolarity(a) !== detectNegationPolarity(b)) {
+    return { jaccard: 0, containment: 0, sharedCount: 0, conflictingIdentifiers: true };
+  }
   const idsA = extractDistinctiveIdentifiers(a);
   const idsB = extractDistinctiveIdentifiers(b);
   if (idsA.size > 0 && idsB.size > 0) {

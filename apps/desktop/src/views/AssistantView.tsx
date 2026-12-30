@@ -2,7 +2,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { createPortal } from "react-dom";
 import { subscribeSecondTick } from "../lib/energyClock";
 import {
-  AlertTriangle, ArrowDown, ArrowUp, ArrowUpRight, Bell, Brain, CalendarPlus, Check, CheckCircle2,
+  AlertTriangle, ArrowDown, ArrowUp, ArrowUpRight, Bell, Brain, CalendarDays, CalendarPlus, Check, CheckCircle2,
   ChevronDown, ChevronRight, ChevronUp, Copy, Cpu, Flag, Hand,
   Image as ImageIcon, Moon, PauseCircle, Phone, Plus, Settings, Sparkles, Upload, X,
 } from "lucide-react";
@@ -19,6 +19,8 @@ import { EffortSliderControl } from "../components/ModelSwitchDropdown";
 import { PocketBadge, PocketButton, PocketCard, PocketIconButton, fs, overlayStore, useToast } from "../components/PocketUI";
 import { AssistantThinkingOrb, conversationPresence } from "../components/ConversationPresence";
 import { CollabConversationRouter, type DirectTurn } from "../components/CollabBotDirectStage";
+import { AssistantCompactPhone } from "../components/AssistantCompactPhone";
+import { AssistantConversationRows, useDirectRetryPrefill } from "../components/AssistantConversationMarks";
 import { CollabBotModelControls } from "../components/CollabBotModelControls";
 import { collabImageSource } from "../components/collabBotClient";
 import { CollabRosterButton } from "../components/CollabBotRoster";
@@ -28,6 +30,8 @@ import { AssistantMediaAttachments } from "../components/AssistantMediaAttachmen
 import { ConnectorSetupCard } from "../components/ConnectorSetupCard";
 import { AssistantPluginSetupCard, readPluginSetupCard } from "../components/AssistantPluginSetupCard";
 import { AssistantInlineExtras, AssistantInlineProseNotice, AssistantOriginChip, formatOriginMicroIndicator, isInlineProseNotice } from "../components/AssistantInlineProseNotice";
+import { timelineNotice } from "../lib/assistantInlineProse";
+import { isStopReceipt, STOP_RECEIPT_TEXT } from "../lib/assistantStopReceipt";
 import { AssistantInlineProjectProxyReceipt } from "../components/AssistantProjectProxyCard";
 import {
   AssistantRemindersModal,
@@ -63,8 +67,9 @@ import {
 import { prefersReducedMotion } from "../lib/pipMotion";
 import { projectBotStore } from "../lib/projectBotClient";
 import { assistantAvatarStore, resolveAssistantDisplayName } from "../lib/assistantAvatarStore";
-import { beginInstantProgrammaticScroll, clearProgrammaticScrollLatch, computeAssistantThreadSignature, consumeProgrammaticScrollEcho, createInitialScrollIntentSnapshot, evaluateAssistantScrollTransition, hasActiveUpwardUserIntent, isNearScrollBottom, isPointerInScrollbarTrack, selectLatestConversationContext, shouldRenderStandaloneThinkingOrb, type ScrollIntentSnapshot } from "../lib/assistantScrollFocus";
-import { buildAssistantActivityGroupRow, findLatestPendingAssistantItemId, formatLiveElapsedDuration, hasInterleavedThinkingTraceSteps, normalizeLiveFooterLabel, resolveIsAssistantTurnActive } from "../lib/assistantExecProgress";
+import { beginInstantProgrammaticScroll, clearProgrammaticScrollLatch, computeAssistantThreadSignature, consumeProgrammaticScrollEcho, createInitialScrollIntentSnapshot, evaluateAssistantScrollTransition, hasActiveUpwardUserIntent, isNearScrollBottom, isPointerInScrollbarTrack, selectLatestConversationContext, type ScrollIntentSnapshot } from "../lib/assistantScrollFocus";
+import { resolveAssistantTurn } from "../lib/liveTurnPresentation";
+import { buildAssistantActivityGroupRow, describeAssistantBusyStatus, formatLiveElapsedDuration, hasInterleavedThinkingTraceSteps, normalizeLiveFooterLabel, resolveIsAssistantTurnActive } from "../lib/assistantExecProgress";
 import { CompactTraceViewport, TraceShimmerText } from "../components/CompactTraceViewport";
 import { InlineImageStrip, type InlineDirectImageItem } from "../components/ChatTimeline";
 import { DropRail } from "../components/DropRail";
@@ -102,10 +107,13 @@ import {
   appendAgentDriverNotice, assistantDriverStore, resolveEffectiveDriverAgent,
   sendViaAgentDriver, setAssistantDriverMode, stopAgentDriverTurn,
 } from "../lib/assistantDriver";
-import { createTaskFromAssistant, parseAssistantQuickTaskCommand, taskBoardStore } from "../lib/taskBoardStore";
+import { createTaskFromAssistantDurable, parseAssistantQuickTaskAction, taskBoardStore } from "../lib/taskBoardStore";
+import { isZeroLlmQuickTaskInput } from "../lib/quickTaskCommand";
+import { submitAssistantQuickTaskDurable } from "../lib/taskWritebackOutcome";
 import { RichMarkdown } from "../lib/markdown";
 import { dismissVoiceMessage, hangupVoiceCall, setVoiceMuted, startVoiceCall, voiceCallStore } from "../lib/voiceCall";
 import { useComposerInput } from "../lib/composerKeys";
+import { useAssistantDraft, useMainDraftBoundary } from "../lib/assistantDraftSession";
 import { isMockServer } from "../lib/mock";
 import { allAgents, liveStore, settingsStore } from "../lib/store";
 import "../styles/assistant-call.css";
@@ -173,32 +181,34 @@ const EMPTY_REMINDERS: Reminder[] = [];
 interface AssistantViewProps {
   onOpenAgent: (key: string) => void;
   initialCallExpanded?: boolean;
-  fullStage?: boolean;
+  fullStage?: boolean; compactPhone?: boolean;
   blockedCount?: number;
   workingCount?: number;
   onOpenSources?: () => void;
-  onOpenMemories?: () => void;
+  onOpenMemories?: () => void; onOpenTasks?: () => void;
   onOpenConfig?: () => void;
   onOpenOnboarding?: () => void;
   onToggleProfile?: () => void;
   profileOpen?: boolean;
 }
 
+function AssistantConversationBoundary(p: AssistantViewProps & { direct?: DirectTurn; parked?: boolean; openRoster: () => void }) {
+  const b = useMainDraftBoundary(); return <AssistantConversation key={p.direct ? undefined : b} {...p} />;
+}
 export function AssistantView(props: AssistantViewProps) {
-  return <CollabConversationRouter stage={props.fullStage} profileOpen={props.profileOpen} toggle={props.onToggleProfile}
-    render={scope => <AssistantConversation {...props} {...scope} />} />;
+  return <CollabConversationRouter stage={props.fullStage} profileOpen={props.profileOpen} toggle={props.onToggleProfile} render={scope => <AssistantConversationBoundary {...props} {...scope} />} />;
 }
 
 function AssistantConversation({
   onOpenAgent, initialCallExpanded = true, fullStage = false, blockedCount = 0, workingCount = 0, onOpenSources,
-  onOpenMemories, onOpenConfig, onOpenOnboarding, onToggleProfile, profileOpen, direct, parked, openRoster,
+  onOpenMemories, onOpenTasks, onOpenConfig, onOpenOnboarding, onToggleProfile, profileOpen, direct, parked, openRoster, compactPhone,
 }: AssistantViewProps & { direct?: DirectTurn; parked?: boolean; openRoster: () => void }) {
   const toast = useToast();
   const relayItems = assistantStore.use((s) => direct?.items ?? s.items);
   const relayBusy = assistantStore.use((s) => direct?.busy ?? s.busy);
   const rawBusyLabel = assistantStore.use((s) => direct ? direct.label : s.busyLabel);
   const busyLabel = useMemo(
-    () => (rawBusyLabel ? sanitizeAssistantBusyLabel(rawBusyLabel) : null),
+    () => (rawBusyLabel ? describeAssistantBusyStatus(sanitizeAssistantBusyLabel(rawBusyLabel)) : null),
     [rawBusyLabel],
   );
   const resetSeq = assistantStore.use((s) => s.resetSeq);
@@ -725,7 +735,7 @@ function AssistantConversation({
     [driverAgentKey, onlineAgents],
   );
 
-  const [text, setText] = useState(direct?.initialDraft ?? "");
+  const [text, setText] = useAssistantDraft(direct, resetSeq);
   useEffect(() => { direct?.changeDraft(text); }, [text]);
   const [attachments, setAttachments] = useState<AssistantAttachment[]>([]);
   const [dragOver, setDragOver] = useState(false);
@@ -1194,6 +1204,7 @@ function AssistantConversation({
   }, [driverMessages, driverMode, relayItems]);
 
   const busy = relayBusy || sending || (driverMode === "agent" && driverBusy);
+  const turn = useMemo(() => resolveAssistantTurn(items, direct?.busy ?? busy), [items, direct?.busy, busy]);
   const threadSig = useMemo(
     () => computeAssistantThreadSignature(items, busy, busyLabel),
     [items, busy, busyLabel],
@@ -1429,6 +1440,7 @@ function AssistantConversation({
   const inCall = !direct && !parked && (callStatus === "connecting" || callStatus === "ready");
   const callDuration = useCallClock(callStatus, callStartedAt, inCall);
   const sendLockRef = useRef(false);
+  const quickTaskLockRef = useRef(false);
   const sendSeqRef = useRef(0);
   const clearComposerRef = useRef<() => void>(() => {});
   const readComposerRef = useRef<() => string>(() => "");
@@ -1440,9 +1452,20 @@ function AssistantConversation({
     setSending(false);
   }, [server, resetSeq]);
 
+  const runQuickTask = (
+    channel: "direct" | "main" | "chip", submittedRaw: string, parsed: { title: string; dateKey: string; priority: "p0" | "p1" | "p2" },
+    opts: { submittedEditSeq: number; sendServer: string | null; sendResetSeq: number; clearComposer: () => void; preferTodayLabel?: boolean; assignee?: { assigneeAgentKey: string; assigneeLabel: string }; onAgentNotice?: (r: Awaited<ReturnType<typeof createTaskFromAssistantDurable>>) => void },
+  ) => submitAssistantQuickTaskDurable({
+    scopeKey: `${opts.sendServer}|${settingsStore.get().deviceId}|${channel}`, submittedRaw, ...parsed, ...opts, toast,
+    getCurrentEditSeq: () => composerEditSeqRef.current, getCurrentRaw: () => composer.readValue(),
+    isSameSession: () => settingsStore.get().server === opts.sendServer && assistantStore.get().resetSeq === opts.sendResetSeq,
+    createDurable: (p) => createTaskFromAssistantDurable(p.title, p),
+  });
+
   const send = async (raw: string) => {
-    if (parked || !canSendStageRef.current) return;
     const activeAttachments = attachmentsRef.current;
+    const allowZeroLlmTask = !direct && isZeroLlmQuickTaskInput(raw, activeAttachments.length > 0);
+    if (parked || (!canSendStageRef.current && !allowZeroLlmTask)) return;
     const submission = buildAssistantMultimodalSubmission(raw, activeAttachments);
     const t = submission.text.trim();
     const hasImages = submission.images.length > 0;
@@ -1477,47 +1500,30 @@ function AssistantConversation({
       editSeqAfterClear = composerEditSeqRef.current;
     };
 
+    const submitEditSeq = composerEditSeqRef.current;
     try {
       if (direct) {
-        // Only an explicit task shortcut leaves a direct conversation; regular prose stays private.
-        const shortcut = !activeAttachments.length && /^\/task\s+/i.test(t) ? parseAssistantQuickTaskCommand(t) : null;
-        if (shortcut) {
-          createTaskFromAssistant(shortcut.title, { dateKey: shortcut.dateKey, priority: shortcut.priority });
-          clearInputs();
-          toast("已添加到任务");
-          return;
-        }
+        const shortcut = !activeAttachments.length && /^\/(?:task|todo)(?:\s|$)/i.test(t) ? parseAssistantQuickTaskAction(t) : null;
+        if (shortcut && shortcut.kind !== "none" && shortcut.kind !== "task") { toast(shortcut.message, true); return; }
+        if (shortcut?.kind === "task") { await runQuickTask("direct", raw, shortcut, { submittedEditSeq: submitEditSeq, sendServer, sendResetSeq, clearComposer: clearInputs }); return; }
         clearInputs();
         requestAnimationFrame(() => scrollToLatest(false));
         await direct.send(t, submission.images);
         if (activeAttachments.length) revokeAttachmentPreviews(activeAttachments);
         return;
       }
-      // Capture quick tasks from the main conversation.
-      const parsedTask = t ? parseAssistantQuickTaskCommand(t) : null;
-      if (parsedTask) {
-        const created = createTaskFromAssistant(parsedTask.title, {
-          dateKey: parsedTask.dateKey,
-          priority: parsedTask.priority,
-          ...(driverMode === "agent" && effectiveDriverAgent
-            ? {
-                assigneeAgentKey: effectiveDriverAgent.key,
-                assigneeLabel: effectiveDriverAgent.title || effectiveDriverAgent.localId,
-              }
-            : {}),
+      const quickRes = !activeAttachments.length && t ? parseAssistantQuickTaskAction(t) : null;
+      if (quickRes && quickRes.kind !== "none" && quickRes.kind !== "task") { toast(quickRes.message, true); return; }
+      if (quickRes?.kind === "task") {
+        const assignee = driverMode === "agent" && effectiveDriverAgent ? { assigneeAgentKey: effectiveDriverAgent.key, assigneeLabel: effectiveDriverAgent.title || effectiveDriverAgent.localId } : undefined;
+        await runQuickTask("main", raw, quickRes, {
+          submittedEditSeq: submitEditSeq, sendServer, sendResetSeq, assignee,
+          clearComposer: () => { clearInputs(); requestAnimationFrame(() => scrollToLatest(false)); },
+          onAgentNotice: driverMode === "agent" ? (r) => { if (r.task) appendAgentDriverNotice(r.outcome === "local_pending" ? `已先把「${r.task.title}」暂存在本地待同步，联网后会自动上传。` : `好啦，已经帮你把「${r.task.title}」记到 ${r.task.dateKey.slice(5)} 的任务里了，点开任务页就能看或者直接派给对应 Agent。`, ["解析任务指令", `写入任务 · ${r.task.dateKey}`]); } : undefined,
         });
-        toast(`已添加任务：${created.title}`);
-        if (driverMode === "agent") {
-          appendAgentDriverNotice(
-            `好啦，已经帮你把「${created.title}」记到 ${created.dateKey.slice(5)} 的任务里了，点开任务页就能看或者直接派给对应 Agent。`,
-            ["解析任务指令", `写入任务 · ${created.dateKey}`],
-          );
-          clearInputs();
-          if (activeAttachments.length > 0) revokeAttachmentPreviews(activeAttachments);
-          requestAnimationFrame(() => scrollToLatest(false));
-          return;
-        }
+        return;
       }
+      if (!canSendStageRef.current) return;
 
       if (driverMode === "agent") {
         if (!effectiveDriverAgent) {
@@ -1587,10 +1593,9 @@ function AssistantConversation({
   composerApiRef.current = composer;
   clearComposerRef.current = composer.clearValue;
   readComposerRef.current = composer.readValue;
-  restoreComposerRef.current = (next: string) => {
-    setText(next);
-    composer.setValue(next);
-  };
+  restoreComposerRef.current = (next: string) => { setText(next); composer.setValue(next); };
+  useDirectRetryPrefill(direct?.setRetryPrefill, composerApiRef, sendLockRef,
+    Boolean(parked || busy || text || attachments.length), handleComposerTextChange);
 
   const startCall = async () => {
     setCallExpanded(true);
@@ -1745,18 +1750,20 @@ function AssistantConversation({
       : workingCount > 0
         ? `正盯着 ${workingCount} 个在跑的活`
         : "嗨！";
-  const headerSub = busy
+  const headerSub = busy && !compactPhone
     ? busyLabel || (driverMode === "agent" ? "正在帮你处理…" : "正在帮你看一眼…")
     : driverMode === "agent"
       ? effectiveDriverAgent
         ? `由 ${effectiveDriverAgent.title || effectiveDriverAgent.localId} 回复`
         : "尚未选择在线会话"
-      : voice || isMockServer(server)
+      : !compactPhone && (voice || isMockServer(server))
         ? "盯着所有电脑 · 文字与语音随时可用"
         : "盯着所有电脑";
   const showCallBtn = (voice || isMockServer(server)) && !inCall;
-  const hasHeaderActions = true;
+  const phone = compactPhone && !parked ? <AssistantCompactPhone /> : null;
   const canSendNow = composer.hasText || attachments.length > 0;
+  const zeroLlmTaskReady = !direct && isZeroLlmQuickTaskInput(text, attachments.length > 0);
+  const canDispatchSend = canSendNow && (stageState.canSend || zeroLlmTaskReady);
   const stagedDropRailItems = useMemo(
     () => toDropRailStagedAttachments(attachments),
     [attachments],
@@ -1900,36 +1907,34 @@ function AssistantConversation({
                 </button>
               ) : null}
             </div>
-            <div className="faint assistant-pane-sub" title={headerSub}>
-              {headerSub}
-            </div>
+            <div className="faint assistant-pane-sub" title={headerSub}>{headerSub}</div>
+            {phone}
           </div>
-          {hasHeaderActions ? (
-            <div className="assistant-pane-actions">
-              <AssistantTeamHeaderButton compact={false} />
-              <PocketButton
-                size="sm"
-                variant="soft"
-                data-testid="assistant-memory-shortcut"
-                onClick={() => (onOpenMemories ? onOpenMemories() : openSettingsFrame("assistant", "memories"))}
-              >
-                <Brain size={13} />
-                <span>{memoryCount !== null ? `记忆 ${memoryCount}` : "记忆"}</span>
+          <div className="assistant-pane-actions">
+            <AssistantTeamHeaderButton compact={false} />
+            {onOpenTasks ? (<PocketButton size="sm" variant="soft" data-testid="mobile-open-tasks-btn" onClick={onOpenTasks}><CalendarDays size={13} /><span>任务</span></PocketButton>) : null}
+            <PocketButton
+              size="sm"
+              variant="soft"
+              data-testid="assistant-memory-shortcut"
+              onClick={() => (onOpenMemories ? onOpenMemories() : openSettingsFrame("assistant", "memories"))}
+            >
+              <Brain size={13} />
+              <span>{memoryCount !== null ? `记忆 ${memoryCount}` : "记忆"}</span>
+            </PocketButton>
+            {reminders.length > 0 ? (
+              <PocketButton size="sm" variant="soft" onClick={() => setShowReminders(true)}>
+                <Bell size={13} />
+                <span>提醒 {reminders.length}</span>
               </PocketButton>
-              {reminders.length > 0 ? (
-                <PocketButton size="sm" variant="soft" onClick={() => setShowReminders(true)}>
-                  <Bell size={13} />
-                  <span>提醒 {reminders.length}</span>
-                </PocketButton>
-              ) : null}
-              {showCallBtn ? (
-                <PocketButton size="sm" variant="soft" onClick={() => void startCall()}>
-                  <Phone size={13} />
-                  <span>语音通话</span>
-                </PocketButton>
-              ) : null}
-            </div>
-          ) : null}
+            ) : null}
+            {showCallBtn ? (
+              <PocketButton size="sm" variant="soft" onClick={() => void startCall()}>
+                <Phone size={13} />
+                <span>语音通话</span>
+              </PocketButton>
+            ) : null}
+          </div>
         </div>
       )}
 
@@ -1939,7 +1944,7 @@ function AssistantConversation({
         data-stage-state={stageState.kind}
         data-testid="assistant-stage-lower"
       >
-      {direct?.header(presence)}
+      {direct && phone ? <div className="asst-compact-direct">{direct.header(presence)}{phone}</div> : direct?.header(presence)}
       {!isStartLayout && loaded && !ready && driverMode === "model" && !isMockServer(server) ? (
         <div className="assistant-pane-notice">
           <PocketCard soft>
@@ -2004,7 +2009,8 @@ function AssistantConversation({
               {direct?.before}
               <AssistantMessages
                 items={items}
-                busy={direct?.busy ?? busy}
+                turn={turn}
+                recoveries={direct?.recoveries}
                 busyLabel={busyLabel}
                 onOpenAgent={onOpenAgent}
                 onOpenConfig={onOpenConfig}
@@ -2027,7 +2033,7 @@ function AssistantConversation({
               ) : null}
             </>
           )}
-          {shouldRenderStandaloneThinkingOrb(items, busy) ? (
+          {turn.standalone ? (
             <div className="bubble-row assistant is-thinking-row">
               <AssistantThinkingOrb
                 label={busyLabel || (driverMode === "agent" ? "正在转交并盯紧进度…" : "正在思考…")}
@@ -2277,14 +2283,14 @@ function AssistantConversation({
                 aria-label="记任务"
                 title="把草稿记为任务"
                 onClick={() => {
-                  const cur = composer.readValue().trim();
-                  if (cur) {
-                    createTaskFromAssistant(cur.replace(/^\/task\s+/i, ""));
-                    setText("");
-                    clearComposerRef.current();
-                    toast("已添加到今日任务");
-                  } else {
-                    setText("/task ");
+                  if (quickTaskLockRef.current || sendLockRef.current) return;
+                  const rawCur = composer.readValue(); const cur = rawCur.trim();
+                  if (!cur) { setText("/task "); return; }
+                  const res = parseAssistantQuickTaskAction(cur, { allowBareText: true });
+                  if (res.kind !== "none" && res.kind !== "task") { toast(res.message, true); return; }
+                  if (res.kind === "task") {
+                    quickTaskLockRef.current = true;
+                    void runQuickTask("chip", rawCur, res, { submittedEditSeq: composerEditSeqRef.current, sendServer: settingsStore.get().server, sendResetSeq: assistantStore.get().resetSeq, preferTodayLabel: true, clearComposer: () => { setText(""); clearComposerRef.current(); } }).finally(() => { quickTaskLockRef.current = false; });
                   }
                 }}
               >
@@ -2348,7 +2354,7 @@ function AssistantConversation({
                     </svg>
                   </button>
                 </>
-              ) : !direct && !canSendNow && stageState.canSend && (voice || isMockServer(server)) && !inCall ? (
+              ) : !compactPhone && !direct && !canSendNow && stageState.canSend && showCallBtn ? (
                 <PocketIconButton active className="composer-send is-dot-action" tooltip="语音通话" onClick={() => void startCall()}>
                   <Phone size={15} />
                 </PocketIconButton>
@@ -2357,9 +2363,9 @@ function AssistantConversation({
                   size="sm"
                   className="composer-send is-dot-action"
                   data-testid="assistant-send-btn"
-                  disabled={!canSendNow || sending || !stageState.canSend}
-                  aria-label="发送"
-                  title={!stageState.canSend ? (stageState.statusLine || "当前暂不可发送") : "发送"}
+                  disabled={!canDispatchSend || sending}
+                  aria-label={zeroLlmTaskReady && !stageState.canSend ? "记任务" : "发送"}
+                  title={zeroLlmTaskReady && !stageState.canSend ? "直接记录任务（无需对话模型）" : !stageState.canSend ? (stageState.statusLine || "当前暂不可发送") : "发送"}
                   onClick={() => void send(composer.readValue())}
                 >
                   <ArrowUp size={15} />
@@ -2486,17 +2492,8 @@ const AssistantLiveElapsedClock = memo(function AssistantLiveElapsedClock({
   active: boolean;
   startedAt?: number;
 }) {
-  const resolveAnchor = (raw?: number): number => {
-    const now = Date.now();
-    return typeof raw === "number" && Number.isFinite(raw) && raw > 0 && raw <= now ? raw : now;
-  };
-  const startedAtRef = useRef<number>(resolveAnchor(startedAt));
-  const wasActiveRef = useRef<boolean>(active);
-  if (active && !wasActiveRef.current) {
-    startedAtRef.current = resolveAnchor(startedAt);
-  }
-  wasActiveRef.current = active;
-
+  const [fallback] = useState(Date.now);
+  const anchor = startedAt && Number.isFinite(startedAt) && startedAt > 0 ? startedAt : fallback;
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   useEffect(() => {
@@ -2506,7 +2503,7 @@ const AssistantLiveElapsedClock = memo(function AssistantLiveElapsedClock({
   }, [active]);
 
   if (!active) return null;
-  const elapsedLabel = formatLiveElapsedDuration(nowMs - startedAtRef.current);
+  const elapsedLabel = formatLiveElapsedDuration(nowMs - anchor);
   return (
     <span className="asst-live-turn-elapsed num" data-testid="assistant-live-elapsed">
       {elapsedLabel}
@@ -2553,11 +2550,13 @@ export const AssistantLiveTurnFooter = memo(function AssistantLiveTurnFooter({
 export function AssistantTurnProgressPreview({
   item,
   isTurnActive,
+  turnStartedAt,
   busyLabel,
   onOpenFile,
 }: {
   item: AssistantItem;
   isTurnActive?: boolean;
+  turnStartedAt?: number;
   busyLabel?: string | null;
   onOpenFile?: (target: string) => void;
 }) {
@@ -2566,31 +2565,29 @@ export function AssistantTurnProgressPreview({
   const hasSteps = Boolean((item.traceSteps?.length ?? 0) > 0 || (item.steps?.length ?? 0) > 0);
 
   // Anchor turn start timestamp across draft updates (Relay advances `item.ts` per draft)
-  const startedAtRef = useRef<number | undefined>(undefined);
-  const anchoredItemIdRef = useRef<string>(item.id);
-  if (anchoredItemIdRef.current !== item.id) {
-    anchoredItemIdRef.current = item.id;
-    startedAtRef.current = undefined;
-  }
-  if (startedAtRef.current === undefined) {
+  const startedAtRef = useRef<{ id: string; ts: number } | null>(null);
+  if (turnStartedAt && Number.isFinite(turnStartedAt) && turnStartedAt > 0) {
+    startedAtRef.current = { id: item.id, ts: turnStartedAt };
+  } else if (startedAtRef.current?.id !== item.id) {
     const totalTraceDurationMs = (item.traceSteps ?? []).reduce(
       (acc, s) => acc + (typeof s.durationMs === "number" && Number.isFinite(s.durationMs) && s.durationMs > 0 ? s.durationMs : 0),
       0,
     );
     const now = Date.now();
     const itemTs = typeof item.ts === "number" && Number.isFinite(item.ts) && item.ts > 0 ? item.ts : now;
-    startedAtRef.current = totalTraceDurationMs > 0 ? Math.min(itemTs, now - totalTraceDurationMs) : itemTs;
+    const ts = totalTraceDurationMs > 0 ? Math.min(itemTs, now - totalTraceDurationMs) : itemTs;
+    startedAtRef.current = { id: item.id, ts };
   }
-
+  const startedAt = startedAtRef.current.ts;
   const row = useMemo(
     () =>
       buildAssistantActivityGroupRow(item, {
         isTurnActive: effectiveActive,
         busyLabel,
-        startedAt: startedAtRef.current,
+        startedAt,
         formatStep: formatCompactExecStep,
       }),
-    [busyLabel, effectiveActive, item],
+    [busyLabel, effectiveActive, item, startedAt],
   );
 
   const renderThinkingBody = useCallback(
@@ -2607,6 +2604,7 @@ export function AssistantTurnProgressPreview({
           mode="deepseek"
           row={row}
           groupActive={effectiveActive}
+          turnStartedAt={startedAt}
           isVisible={true}
           onOpenFile={onOpenFile}
           renderThinkingBody={renderThinkingBody}
@@ -2632,21 +2630,20 @@ function openAssistantNoticeFile(rawTarget: string, linkedAgentKey?: string): vo
   });
 }
 
-const AssistantMessages = memo(function AssistantMessages({
-  items, busy = false, busyLabel = null, onOpenAgent, onOpenConfig, onPrefillPrompt,
+export const AssistantMessages = memo(function AssistantMessages({
+  items, turn, recoveries, busyLabel = null, onOpenAgent, onOpenConfig, onPrefillPrompt,
 }: {
-  items: readonly AssistantItem[]; busy?: boolean; busyLabel?: string | null; onOpenAgent: (key: string) => void; onOpenConfig?: () => void; onPrefillPrompt?: (prompt: string) => void;
+  items: readonly AssistantItem[]; recoveries?: DirectTurn["recoveries"]; turn: ReturnType<typeof resolveAssistantTurn>; busyLabel?: string | null; onOpenAgent: (key: string) => void; onOpenConfig?: () => void; onPrefillPrompt?: (prompt: string) => void;
 }) {
   const toast = useToast();
-  const saveTask = useCallback((title: string, notes?: string) => { createTaskFromAssistant(title, { notes }); toast(`已添加任务：${title}`); }, [toast]);
+  const saveTask = useCallback((title: string, notes?: string) => { void createTaskFromAssistantDurable(title, { notes }).then((r) => toast(r.message, r.isWarning)); }, [toast]);
   const reportError = useCallback((error: unknown) => toast(assistantActionError(error, "操作失败，请稍后再试"), true), [toast]);
-  const latestPendingId = useMemo(() => findLatestPendingAssistantItemId(items, busy), [items, busy]);
-  return items.map((item) => {
-    const isTurnActive = resolveIsAssistantTurnActive(item, { busy, isLatestPendingAssistantItem: Boolean(latestPendingId && item.id === latestPendingId) });
-    return (
-      <AssistantBubble key={item.id} item={item} isTurnActive={isTurnActive} busyLabel={isTurnActive ? busyLabel : null} onOpenAgent={onOpenAgent} onOpenConfig={onOpenConfig} onSaveTask={saveTask} onError={reportError} onPrefillPrompt={onPrefillPrompt} />
-    );
-  });
+  return <AssistantConversationRows items={items} recoveries={recoveries} clock={fmtClock} render={(item, promptTs) => {
+    const isTurnActive = item === turn.owner;
+    return <AssistantBubble item={item} isTurnActive={isTurnActive} turnStartedAt={isTurnActive ? turn.startedAt : promptTs}
+      busyLabel={isTurnActive ? busyLabel : null} onOpenAgent={onOpenAgent} onOpenConfig={onOpenConfig}
+      onSaveTask={saveTask} onError={reportError} onPrefillPrompt={onPrefillPrompt} />;
+  }} />;
 });
 
 const AssistantProseBody = memo(function AssistantProseBody({
@@ -2684,9 +2681,9 @@ const AssistantProseBody = memo(function AssistantProseBody({
 });
 
 const AssistantBubble = memo(function AssistantBubble({
-  item, isTurnActive = false, busyLabel = null, onOpenAgent, onOpenConfig, onSaveTask, onError, onPrefillPrompt,
+  item, isTurnActive = false, turnStartedAt, busyLabel = null, onOpenAgent, onOpenConfig, onSaveTask, onError, onPrefillPrompt,
 }: {
-  item: AssistantItem; isTurnActive?: boolean; busyLabel?: string | null; onOpenAgent: (key: string) => void; onOpenConfig?: () => void; onSaveTask?: (title: string, notes?: string) => void; onError: (error: unknown) => void; onPrefillPrompt?: (prompt: string) => void;
+  item: AssistantItem; isTurnActive?: boolean; turnStartedAt?: number; busyLabel?: string | null; onOpenAgent: (key: string) => void; onOpenConfig?: () => void; onSaveTask?: (title: string, notes?: string) => void; onError: (error: unknown) => void; onPrefillPrompt?: (prompt: string) => void;
 }) {
   const [working, setWorking] = useState<"confirm" | "cancel" | null>(null);
   const [actionDetailsOpen, setActionDetailsOpen] = useState(false);
@@ -2862,9 +2859,9 @@ const AssistantBubble = memo(function AssistantBubble({
   }
 
   if (item.notice) {
-    const n = item.triageTier !== undefined && item.notice.triageTier === undefined
+    const n = timelineNotice(item.triageTier !== undefined && item.notice.triageTier === undefined
       ? { ...item.notice, triageTier: item.triageTier }
-      : item.notice;
+      : item.notice);
     if (isInlineProseNotice(n)) {
       return (
         <AssistantInlineProseNotice notice={n} onOpenAgent={onOpenAgent} onOpenTask={() => openTasksTab()} onOpenFile={handleOpenFile} onAckIncident={(incidentKey) => ackAssistantIncident(incidentKey, "app")} onPrefillReply={onPrefillPrompt} />
@@ -2899,12 +2896,14 @@ const AssistantBubble = memo(function AssistantBubble({
     );
   }
 
-  const activeTurn = !isUser && (isTurnActive || resolveIsAssistantTurnActive(item));
+  const activeTurn = !isUser && isTurnActive;
   const hasProgress = Boolean(
     !isUser &&
       (item.thinking?.trim() || (item.traceSteps?.length ?? 0) > 0 || (item.steps?.length ?? 0) > 0),
   );
   const hasText = Boolean((isUser ? displayUserText : item.text)?.trim());
+  const receiptOnly = isStopReceipt(item);
+  const streamingText = activeTurn && Boolean(item.streaming) && hasText;
   const pluginSetupCard = !isUser ? readPluginSetupCard(item) : undefined;
   const hasVisibleBody = isUser ? hasText || directImageItems.length === 0 : hasText || Boolean(item.error) || (!hasProgress && !item.connectorSetupCard && !pluginSetupCard);
   return (
@@ -2912,18 +2911,19 @@ const AssistantBubble = memo(function AssistantBubble({
       {!isUser ? (
         <AssistantTurnProgressPreview
           item={item}
-          isTurnActive={activeTurn}
+          isTurnActive={activeTurn && !streamingText}
+          turnStartedAt={turnStartedAt}
           busyLabel={activeTurn ? busyLabel : null}
           onOpenFile={handleOpenFile}
         />
       ) : null}
-      {hasVisibleBody ? (
+      {receiptOnly ? <span className="asst-stop-receipt" role="status">{STOP_RECEIPT_TEXT}</span> : hasVisibleBody ? (
         <div
           className={`bubble ${isUser ? "user" : "assistant"}${item.error ? " error" : ""}${!isUser && hasProgress ? " has-trace-above" : ""}`}
         >
           {isUser ? (
             <div style={{ whiteSpace: "pre-wrap" }}>{displayUserText}</div>
-          ) : activeTurn && Boolean(item.streaming) ? (
+          ) : streamingText ? (
             <AssistantProseBody
               text={item.text || ""}
               streaming={true}
@@ -2962,11 +2962,11 @@ const AssistantBubble = memo(function AssistantBubble({
         />
       ) : null}
       {activeTurn ? (
-        hasProgress ? null : (
+        hasProgress || streamingText ? null : (
           <AssistantLiveTurnFooter
             active={activeTurn}
             busyLabel={busyLabel}
-            startedAt={item.ts}
+            startedAt={turnStartedAt ?? item.ts}
           />
         )
       ) : (
@@ -2984,7 +2984,7 @@ const AssistantBubble = memo(function AssistantBubble({
               <AssistantOriginChip origin={item.origin} role="assistant" />
             </>
           ) : null}
-          {!isUser && item.text?.trim() ? (
+          {!isUser && !receiptOnly && hasText ? (
             <button
               type="button"
               className={`asst-save-task-link${copiedReply ? " is-copied" : ""}`}
@@ -2996,7 +2996,7 @@ const AssistantBubble = memo(function AssistantBubble({
               <span>{copiedReply ? "已复制" : "复制"}</span>
             </button>
           ) : null}
-          {!isUser && item.text && onSaveTask ? (
+          {!isUser && !receiptOnly && hasText && onSaveTask ? (
             <button
               type="button"
               className="asst-save-task-link"

@@ -332,6 +332,31 @@ export class StructuredMemoryStore {
     return deleted;
   }
 
+  /** Returns true when `content` matches a dismissed/forgotten global memory signature. */
+  isDismissed(content: string): boolean {
+    return this.dismissals.has(content, "global");
+  }
+
+  /** Updates an existing structured entry's content in place (used to keep owner_rules synced on mesh fact edits). */
+  replaceEntryContent(id: string, nextContent: string): boolean {
+    const cleanId = typeof id === "string" ? id.trim() : "";
+    const content = typeof nextContent === "string" ? nextContent.trim().slice(0, MAX_CONTENT_CHARS) : "";
+    if (!cleanId || !content) return false;
+    const changed = this.runImmediate(() => {
+      const row = this.db
+        .prepare("SELECT * FROM assistant_structured_memory WHERE id = ? LIMIT 1")
+        .get(cleanId) as unknown as StructuredMemoryDbRow | undefined;
+      if (!row) return false;
+      const entry = this.openEntry(row);
+      if (!entry) return false;
+      if (entry.content === content) return false;
+      this.saveEntryUnlocked({ ...entry, content, updatedAt: this.now() });
+      return true;
+    });
+    if (changed) this.bumpRevision();
+    return changed;
+  }
+
   getLastConsolidationDateKey(): string | null {
     const row = this.db.prepare("SELECT date_key FROM assistant_memory_consolidation_runs ORDER BY date_key DESC LIMIT 1").get() as { date_key: string } | undefined;
     return row?.date_key ?? null;

@@ -1,0 +1,76 @@
+.bot-team-roster .bot-team-create-form {
+  gap: 13px;
+  padding: 10px;
+  background: var(--surface);
+  color: var(--ink);
+}
+.bot-team-create-form .bt-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 5px;
+  color: var(--ink);
+  font-size: calc(13px * var(--ts, 1));
+  font-weight: 600;
+  line-height: 1.45;
+}
+.bot-team-create-form .bt-field > span {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+.bot-team-create-form small {
+  min-width: 0;
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 400;
+  line-height: 1.5;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.bot-team-create-form .bt-error { color: var(--warn-text); }
+.bot-team-create-form .bt-field :is(.pk-input, .pk-select-trigger) {
+  width: 100%;
+  min-width: 0;
+  min-height: 34px;
+  font-size: calc(13px * var(--ts, 1));
+  font-weight: 450;
+}
+.bot-team-create-form .bot-preset-pills {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 6em), 1fr));
+  gap: 5px;
+}
+.bot-team-create-form .bot-preset-pill.pk-btn {
+  min-width: 0;
+  padding-inline: 4px;
+  font-size: calc(12px * var(--ts, 1));
+  background: var(--surface-2);
+  border: 1px solid transparent;
+  color: var(--muted);
+  border-radius: var(--r-xs);
+}
+.bot-team-create-form .bot-preset-pill.pk-btn.is-selected {
+  color: var(--ink);
+  background: var(--surface);
+  border-color: var(--ink);
+}
+.bot-team-create-form .pk-btn.bt-avatar-toggle {
+  height: auto;
+  padding: 5px 8px;
+  gap: 8px;
+  background: var(--surface-2);
+  color: var(--ink);
+  font-size: calc(13px * var(--ts, 1));
+}
+.bot-team-create-form .bt-avatar-toggle svg { margin-left: auto; }
+.bot-team-create-form .bt-avatar-toggle[aria-expanded=true] svg { transform: rotate(180deg); }
+/* Let the card scroll as a whole. No second scrollport slicing a row above the actions. */
+.bot-team-create-form .bot-avatar-picker-grid {
+  max-height: none;
+  overflow: visible;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.bot-team-create-form .bot-team-create-actions {
+  border-top: 1px solid var(--divider);
+  padding-top: 10px;
+  flex-wrap: wrap;
+}

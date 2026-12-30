@@ -70,6 +70,7 @@ import {
   type CuOcrBoxEntry,
 } from "./openCuCursor.ts";
 import { detectActivePortalSession } from "./portal/osCapture.ts";
+import { extractOpenCuAliasesFromMetaAndContent, extractOpenCuAppIdentity } from "./portal/openCuWindowResolver.ts";
 
 export const MIN_CU_CALL_TIMEOUT_MS = 135_000;
 export const DEFAULT_CU_IDLE_GC_MS = 10 * 60 * 1000;
@@ -132,84 +133,6 @@ function normalizeAppAliasKey(raw: string | undefined): string {
   return raw.trim().toLowerCase().replace(/\.app$/i, "");
 }
 
-function extractAliasesFromMetaAndContent(
-  tool: string,
-  meta: Record<string, unknown> | undefined,
-  content: Array<{ type: string; text?: string }>,
-): Array<string[]> {
-  const groups: Array<string[]> = [];
-  const metaAliases: string[] = [];
-  const collectObj = (obj: unknown, out: string[]) => {
-    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
-    const rec = obj as Record<string, unknown>;
-    for (const key of ["name", "app", "appName", "bundleId", "bundle_id", "bundleIdentifier"] as const) {
-      const val = rec[key];
-      if (typeof val === "string" && val.trim()) out.push(val.trim());
-    }
-  };
-  if (meta) {
-    collectObj(meta["opencu/app"], metaAliases);
-    collectObj(meta["opencu/window"], metaAliases);
-  }
-  if (metaAliases.length > 0) groups.push(metaAliases);
-
-  for (const item of content) {
-    if (item.type !== "text" || typeof item.text !== "string") continue;
-    const text = item.text.trim();
-    if (!text) continue;
-    // Try JSON payloads (e.g. list_apps array or structured get_app_state object)
-    if (text.startsWith("[") || text.startsWith("{")) {
-      try {
-        const parsed = JSON.parse(text) as unknown;
-        const list = Array.isArray(parsed)
-          ? parsed
-          : parsed && typeof parsed === "object" && Array.isArray((parsed as Record<string, unknown>).apps)
-            ? ((parsed as Record<string, unknown>).apps as unknown[])
-            : [parsed];
-        for (const entry of list) {
-          const entryAliases: string[] = [];
-          collectObj(entry, entryAliases);
-          if (entryAliases.length >= 2) groups.push(entryAliases);
-        }
-      } catch {
-        // non-JSON text; fall through to line parser
-      }
-    }
-    // Line patterns such as:
-    // "App: 海马云电脑 (com.haima.cloudpc)" / "- 海马云电脑 (com.haima.cloudpc)" / "海马云电脑 [com.haima.cloudpc]"
-    const lines = text.split(/\r?\n/);
-    let headerAppName: string | undefined;
-    let headerBundleId: string | undefined;
-    for (const rawLine of lines) {
-      const line = rawLine.trim();
-      if (!line) continue;
-      const parenMatch = /^(?:[-*•]\s*|\d+[.)]\s*|(?:App|Application):\s*)?(.+?)\s*[([]([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9_-]+){1,})[\])]\s*$/i.exec(line);
-      if (parenMatch && parenMatch[1] && parenMatch[2]) {
-        const namePart = parenMatch[1].replace(/^["']|["']$/g, "").trim();
-        const bidPart = parenMatch[2].trim();
-        if (namePart && bidPart) {
-          groups.push([namePart, bidPart]);
-          continue;
-        }
-      }
-      const appHeader = /^(?:App|Application):\s*(.+)$/i.exec(line);
-      if (appHeader?.[1]) {
-        headerAppName = appHeader[1].replace(/^["']|["']$/g, "").trim();
-      }
-      const bidHeader = /^(?:Bundle(?:\s*ID)?|bundle_id|bundleId):\s*([a-zA-Z0-9-]+(?:\.[a-zA-Z0-9_-]+){1,})/i.exec(line);
-      if (bidHeader?.[1]) {
-        headerBundleId = bidHeader[1].trim();
-      }
-    }
-    if (headerAppName && headerBundleId) {
-      groups.push([headerAppName, headerBundleId]);
-    } else if (tool === "get_app_state" && headerAppName) {
-      groups.push([headerAppName]);
-    }
-  }
-  return groups;
-}
-
 export type ComputerUseLogFn = (
   level: LogLevel,
   kind: string,
@@ -226,6 +149,8 @@ export interface ComputerUsePortalSnapshot {
   ownership: ComputerUseOwnership;
   agentKey?: string;
   targetApp?: string;
+  targetAppBundleId?: string;
+  targetAppPid?: number;
   windowId?: string;
   displayId?: string;
   androidSerial?: string;
@@ -348,6 +273,8 @@ interface CuSession {
   ownership: ComputerUseOwnership;
   agentKey?: string;
   targetApp?: string;
+  targetAppBundleId?: string;
+  targetAppPid?: number;
   /** Last successful explicit app binding. Companion events are telemetry only. */
   lastApp?: string;
   /** Known normalized aliases (localized appName / bundleId) of the currently bound app. */
@@ -398,9 +325,11 @@ interface CuSession {
 }
 
 function forgetAppBinding(s: CuSession): void {
-  s.lastApp = undefined;
-  s.boundAppAliases.clear();
-  s.browserStateDigest = undefined;
+  s.lastApp = undefined; s.targetAppBundleId = undefined; s.targetAppPid = undefined;
+  s.boundAppAliases.clear(); s.browserStateDigest = undefined;
+  if (s.mode !== "agent-desktop" || !s.windowId?.startsWith("display:")) s.windowId = undefined;
+  s.windowBounds = undefined; s.lastWindowBounds = undefined; s.lastObservedImageDims = undefined;
+  s.lastFrame = undefined; s.cursor = undefined;
 }
 
 // ---------------------------------------------------------------------------
@@ -1289,6 +1218,8 @@ export class ComputerUseEngine {
       ownership: s.ownership,
       ...(s.agentKey ? { agentKey: s.agentKey } : {}),
       ...(s.targetApp ? { targetApp: s.targetApp } : {}),
+      ...(s.targetAppBundleId ? { targetAppBundleId: s.targetAppBundleId } : {}),
+      ...(s.targetAppPid !== undefined ? { targetAppPid: s.targetAppPid } : {}),
       ...(s.windowId ? { windowId: s.windowId } : {}),
       ...(s.displayId ? { displayId: s.displayId } : {}),
       ...(s.androidSerial ? { androidSerial: s.androidSerial } : {}),
@@ -1310,6 +1241,8 @@ export class ComputerUseEngine {
       ownership: s.ownership,
       ...(s.agentKey ? { agentKey: s.agentKey } : {}),
       ...(s.targetApp ? { targetApp: s.targetApp } : {}),
+      ...(s.targetAppBundleId ? { targetAppBundleId: s.targetAppBundleId } : {}),
+      ...(s.targetAppPid !== undefined ? { targetAppPid: s.targetAppPid } : {}),
       ...(s.windowId ? { windowId: s.windowId } : {}),
       ...(s.displayId ? { displayId: s.displayId } : {}),
       ...(s.androidSerial ? { androidSerial: s.androidSerial } : {}),
@@ -1556,9 +1489,11 @@ export class ComputerUseEngine {
     const s = this.sessionsById.get(sessionId);
     if (!s || !ev || typeof ev.event !== "string") return;
 
-    if (ev.app?.name || ev.app?.bundleId) {
+    if (ev.app?.name || ev.app?.bundleId || ev.app?.pid) {
       this.recordKnownAppAliases(s, [ev.app?.name, ev.app?.bundleId]);
       if (ev.app?.name) s.targetApp = ev.app.name;
+      if (ev.app?.bundleId) s.targetAppBundleId = ev.app.bundleId;
+      if (typeof ev.app?.pid === "number" && Number.isSafeInteger(ev.app.pid) && ev.app.pid > 0) s.targetAppPid = ev.app.pid;
     }
     if (ev.display && ev.display.width > 0 && ev.display.height > 0) {
       if (ev.display.id !== undefined) s.displayId = String(ev.display.id);
@@ -2444,7 +2379,12 @@ export class ComputerUseEngine {
       // Failed switches (including lock conflicts) must not leave an implicit target behind,
       // but alternating aliases of the SAME app (e.g. "com.haima.cloudpc" <-> "海马云电脑")
       // must keep the active binding intact.
-      if (appArg && s.lastApp && !this.isSameBoundApp(s, appArg)) forgetAppBinding(s);
+      const isSwitchingApp = Boolean(
+        appArg &&
+          ((s.lastApp && !this.isSameBoundApp(s, appArg)) ||
+            (!s.lastApp && s.targetApp && normalizeAppAliasKey(s.targetApp) !== normalizeAppAliasKey(appArg) && !this.isSameBoundApp(s, appArg))),
+      );
+      if (isSwitchingApp) forgetAppBinding(s);
       // 4. Atomic single-owner lock check-and-acquire with ZERO `await` between check and `Map.set()`
       //    so concurrent sessions cannot race past `activeAppOwners` or `activeDesktopOwners` (TOCTOU fix).
       let acquiredAppLock = false;
@@ -2605,7 +2545,7 @@ export class ComputerUseEngine {
         }
 
         // Learn same-app aliases (localized display name <-> bundleId) from metadata, list_apps, and headers.
-        const extractedAliasGroups = extractAliasesFromMetaAndContent(tool, meta, content);
+        const extractedAliasGroups = extractOpenCuAliasesFromMetaAndContent(tool, meta, content);
         for (const group of extractedAliasGroups) {
           if (tool === "list_apps") {
             this.recordKnownAppAliases(s, group);
@@ -2615,12 +2555,19 @@ export class ComputerUseEngine {
             this.recordKnownAppAliases(s, group);
           }
         }
-        // Prefer human-readable display name over reverse-DNS bundleId if metadata provides one.
+        // Extract verified app identity (displayName, bundleId/id, pid) & clear stale window/frame on identity switch.
         if (meta?.["opencu/app"] && typeof meta["opencu/app"] === "object") {
-          const appMeta = meta["opencu/app"] as Record<string, unknown>;
-          if (typeof appMeta.name === "string" && appMeta.name.trim()) {
-            s.targetApp = appMeta.name.trim();
+          const appId = extractOpenCuAppIdentity(meta, s.targetApp);
+          const pidSwitched = appId.pid !== undefined && s.targetAppPid !== undefined && appId.pid !== s.targetAppPid;
+          const bidSwitched = Boolean(appId.bundleId && s.targetAppBundleId && appId.bundleId.toLowerCase() !== s.targetAppBundleId.toLowerCase());
+          const hasExplicitMetaWin = Boolean(meta["opencu/window"] && typeof meta["opencu/window"] === "object" && (meta["opencu/window"] as Record<string, unknown>).id !== undefined);
+          if (pidSwitched || bidSwitched) {
+            if (!hasExplicitMetaWin && (s.mode !== "agent-desktop" || !s.windowId?.startsWith("display:"))) s.windowId = undefined;
+            s.windowBounds = undefined; s.lastWindowBounds = undefined; s.lastObservedImageDims = undefined; s.lastFrame = undefined; s.cursor = undefined;
           }
+          if (appId.displayName) s.targetApp = appId.displayName;
+          if (appId.bundleId) s.targetAppBundleId = appId.bundleId;
+          if (appId.pid !== undefined) s.targetAppPid = appId.pid;
         }
 
         // Track agent_desktop lifecycle transitions
@@ -2882,6 +2829,13 @@ export class ComputerUseEngine {
           }
         }
 
+        if (!s.cursor && s.ownership === "agentWorking" && !isError) {
+          const postOut = synthesizeOpenCuPreActionCursor({
+            session: s, tool, args, sanitizeLabel: sanitizeCuActionLabel, normalizeCursor: normalizeCuCursor,
+            synthesizeAndroidElement: (elementIndex, op, a) => synthesizeAndroidElementCursor({ elementIndex, elements: s.androidElements, screen: s.androidScreen, tool: op, args: a }),
+          });
+          if (postOut.cursor) s.cursor = postOut.cursor;
+        }
         const hasActiveSurfaceAfter = Boolean(
           s.displayId || s.windowId || s.targetApp || s.androidSerial || s.lastFrame,
         );
@@ -3178,10 +3132,16 @@ export class ComputerUseEngine {
    */
   syncResolvedWindow(
     sessionId: string,
-    win: { id?: string; bounds?: ElementBox | null },
+    win: { id?: string; bounds?: ElementBox | null; pid?: number; bundleId?: string },
+    expected?: { targetApp?: string; bundleId?: string; pid?: number },
   ): void {
     const s = this.sessionsById.get(sessionId);
     if (!s || s.platform === "android") return;
+    if (expected?.pid !== undefined && s.targetAppPid !== undefined && s.targetAppPid !== expected.pid) return;
+    if (expected?.bundleId && s.targetAppBundleId && s.targetAppBundleId.toLowerCase() !== expected.bundleId.toLowerCase()) return;
+    if (expected?.targetApp && s.targetApp && normalizeAppAliasKey(s.targetApp) !== normalizeAppAliasKey(expected.targetApp) && !this.isSameBoundApp(s, expected.targetApp)) return;
+    if (win.pid !== undefined && s.targetAppPid !== undefined && win.pid !== s.targetAppPid) return;
+    if (win.bundleId && s.targetAppBundleId && win.bundleId.toLowerCase() !== s.targetAppBundleId.toLowerCase()) return;
     if (win.id && win.id !== "screen:0" && !s.windowId && !(s.platform === "macos" && s.mode === "agent-desktop")) {
       s.windowId = win.id;
     }

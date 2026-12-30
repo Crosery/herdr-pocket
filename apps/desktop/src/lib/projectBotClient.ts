@@ -29,6 +29,13 @@ import {
   type ProjectItemStatus,
 } from "@herdr-pocket/protocol";
 import { isOfficialBotAvatarId, normalizeBotAvatarId } from "./botAvatars";
+import { isConfirmedHttpNotFound } from "./botRoomGuards";
+import {
+  clearAllProjectBotTombstones,
+  clearProjectBotDeleted,
+  isProjectBotDeleted,
+  markProjectBotDeleted,
+} from "./deletionTombstones";
 import { isMockServer } from "./mock";
 import { getActiveToken, restRequest } from "./relay";
 import { createStore, settingsStore } from "./store";
@@ -318,6 +325,7 @@ export function resetProjectBotSession(): void {
   ++projectSession;
   projectRevisions.clear();
   inFlightItemHydrations.clear();
+  clearAllProjectBotTombstones();
   projectBotStore.set({
     overview: null,
     itemsByProject: {},
@@ -343,7 +351,19 @@ export async function loadProjectBotOverview(): Promise<ProjectBotOverviewSnapsh
   try {
     const raw = await projectBotApi<unknown>(PROJECT_BOT_OVERVIEW_PATH, { method: "GET" });
     if (!current()) return null;
-    const overview = normalizeOverviewSnapshot(raw);
+    const rawOverview = normalizeOverviewSnapshot(raw);
+    const filteredProjects = rawOverview ? rawOverview.projects.filter((entry) => !isProjectBotDeleted(entry.bot.projectId)) : [];
+    const overview: ProjectBotOverviewSnapshot | null = rawOverview
+      ? {
+          ...rawOverview,
+          projects: filteredProjects,
+          totalProjects: filteredProjects.length,
+          activeProjectId:
+            rawOverview.activeProjectId && !isProjectBotDeleted(rawOverview.activeProjectId)
+              ? rawOverview.activeProjectId
+              : null,
+        }
+      : null;
     const removed = retiredProjectIds(projectBotStore.get().overview, overview);
     for (const id of removed) projectRevisions.set(id, (projectRevisions.get(id) ?? 0) + 1);
     projectBotStore.set((prev) => {
@@ -432,6 +452,7 @@ export async function createProjectBot(input: {
       ...(normalizeBotTemplateId(input.templateId) ? { templateId: normalizeBotTemplateId(input.templateId) } : {}),
       ...(isOfficialBotAvatarId(input.avatarId) ? { avatarId: input.avatarId.trim() } : {}),
     };
+    clearProjectBotDeleted(bot.projectId);
     projectBotStore.set((prev) => {
       const prevProjects = prev.overview?.projects ?? [];
       const nextEntry: ProjectBotOverviewEntry = {
@@ -463,6 +484,7 @@ export async function createProjectBot(input: {
   const res = await projectBotApi<{ bot?: unknown }>(PROJECT_BOT_API_PREFIX, { method: "POST", body: payload });
   const bot = normalizeProjectBotRecord(res?.bot);
   if (!bot) throw new Error("创建协作助理返回数据异常");
+  clearProjectBotDeleted(bot.projectId);
   await loadProjectBotOverview();
   return bot;
 }
@@ -529,9 +551,15 @@ export async function deleteProjectBot(projectId: string): Promise<void> {
   const scope = projectScope(projectId);
   const server = settingsStore.get().server;
   if (!server || !isMockServer(server)) {
-    await projectBotApi<{ ok: boolean }>(`${PROJECT_BOT_API_PREFIX}/${encodeURIComponent(projectId)}`, { method: "DELETE" });
+    try {
+      await projectBotApi<{ ok: boolean }>(`${PROJECT_BOT_API_PREFIX}/${encodeURIComponent(projectId)}`, { method: "DELETE" });
+    } catch (err) {
+      if (scope !== projectScope(projectId) || server !== settingsStore.get().server) return;
+      if (!isConfirmedHttpNotFound(err)) throw err;
+    }
   }
   if (scope !== projectScope(projectId) || server !== settingsStore.get().server) return;
+  markProjectBotDeleted(projectId);
   detachProjectBot(projectId);
   await loadProjectBotOverview();
 }

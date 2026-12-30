@@ -4,6 +4,19 @@ import type {
   HostMetrics,
   HostTemperatureSensor,
 } from "@herdr-pocket/protocol";
+import {
+  hasAnyHostTelemetry,
+  hasHostCpuTelemetry,
+  hasHostMemoryTelemetry,
+  sanitizeHostMetrics,
+} from "../../../../packages/protocol/src/hostMetricsSanitizer.ts";
+
+export {
+  hasAnyHostTelemetry,
+  hasHostCpuTelemetry,
+  hasHostMemoryTelemetry,
+  sanitizeHostMetrics,
+};
 
 /** On-demand visible-only telemetry polling cadence for live host hardware cards/sheets. */
 export const HOST_METRICS_POLL_INTERVAL_MS = 2_500;
@@ -17,7 +30,7 @@ export const DIRECT_REMOTE_DESKTOP_WINDOW_ID = "screen:0";
 /** Honest notice displayed when a paired host runs an older `hostd` without `host.metrics`. */
 export const LEGACY_HOST_METRICS_NOTICE = "主机版本较旧，升级 hostd 后可查看实时硬件状态";
 
-export type HostMetricSeverity = "normal" | "warn" | "hot";
+export type HostMetricSeverity = "unknown" | "normal" | "warn" | "hot";
 
 /** Centralized health thresholds for whole-host hardware severity evaluation. */
 export const HOST_METRIC_THRESHOLDS = {
@@ -115,13 +128,15 @@ export function formatUptimeCompact(sec: number): string {
   return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
 }
 
-export function computeMemoryUsagePct(mem: HostMetrics["memory"]): number {
-  if (!Number.isFinite(mem.totalBytes) || mem.totalBytes <= 0) return 0;
-  return clampPct((mem.usedBytes / mem.totalBytes) * 100);
+export function computeMemoryUsagePct(mem: HostMetrics["memory"] | null | undefined): number {
+  if (!mem || typeof mem.totalBytes !== "number" || !Number.isFinite(mem.totalBytes) || mem.totalBytes <= 0) return 0;
+  const used = typeof mem.usedBytes === "number" && Number.isFinite(mem.usedBytes) ? mem.usedBytes : 0;
+  return clampPct((used / mem.totalBytes) * 100);
 }
 
-export function computeSwapUsagePct(mem: HostMetrics["memory"]): number | null {
+export function computeSwapUsagePct(mem: HostMetrics["memory"] | null | undefined): number | null {
   if (
+    !mem ||
     typeof mem.swapTotalBytes !== "number" ||
     !Number.isFinite(mem.swapTotalBytes) ||
     mem.swapTotalBytes <= 0
@@ -133,26 +148,30 @@ export function computeSwapUsagePct(mem: HostMetrics["memory"]): number | null {
 }
 
 /** Picks the primary disk for the one-line summary (`/` or `C:`, falling back to the busiest disk). */
-export function pickPrimaryDisk(disks: readonly HostDiskMetrics[]): HostDiskMetrics | null {
-  if (!disks.length) return null;
-  const root = disks.find((d) => d.mount === "/" || /^C:[\\/]?$/i.test(d.mount));
+export function pickPrimaryDisk(disks: readonly HostDiskMetrics[] | null | undefined): HostDiskMetrics | null {
+  if (!Array.isArray(disks) || !disks.length) return null;
+  const valid = disks.filter((d): d is HostDiskMetrics => Boolean(d && typeof d.mount === "string"));
+  if (!valid.length) return null;
+  const root = valid.find((d) => d.mount === "/" || /^C:[\\/]?$/i.test(d.mount));
   if (root) return root;
-  return [...disks].sort((a, b) => b.usagePct - a.usagePct)[0] ?? null;
+  return [...valid].sort((a, b) => clampPct(b.usagePct) - clampPct(a.usagePct))[0] ?? null;
 }
 
 /** Picks the highest valid temperature sensor across system sensors (and optionally GPUs). */
 export function findPeakTemperature(
-  temperatures: readonly HostTemperatureSensor[],
-  gpus?: HostMetrics["gpus"],
+  temperatures: readonly HostTemperatureSensor[] | null | undefined,
+  gpus?: HostMetrics["gpus"] | null,
 ): { label: string; celsius: number } | null {
   let peak: { label: string; celsius: number } | null = null;
-  for (const s of temperatures) {
-    if (!Number.isFinite(s.celsius)) continue;
-    if (!peak || s.celsius > peak.celsius) peak = { label: s.label, celsius: s.celsius };
+  if (Array.isArray(temperatures)) {
+    for (const s of temperatures) {
+      if (!s || typeof s.celsius !== "number" || !Number.isFinite(s.celsius)) continue;
+      if (!peak || s.celsius > peak.celsius) peak = { label: s.label, celsius: s.celsius };
+    }
   }
-  if (!peak && gpus) {
+  if (!peak && Array.isArray(gpus)) {
     for (const g of gpus) {
-      if (typeof g.temperatureC !== "number" || !Number.isFinite(g.temperatureC)) continue;
+      if (!g || typeof g.temperatureC !== "number" || !Number.isFinite(g.temperatureC)) continue;
       if (!peak || g.temperatureC > peak.celsius) peak = { label: g.name, celsius: g.temperatureC };
     }
   }
@@ -160,26 +179,28 @@ export function findPeakTemperature(
 }
 
 /** Formats a concise single-line summary, e.g. `CPU 24% · 内存 18.0/36 GB · 磁盘 62% · 52°C`. */
-export function formatMetricsSummaryLine(m: HostMetrics): string {
+export function formatMetricsSummaryLine(m: HostMetrics | null | undefined): string {
+  const safe = sanitizeHostMetrics(m);
+  if (!safe) return "";
   const parts: string[] = [];
-  if (typeof m.cpu.usagePct === "number" && Number.isFinite(m.cpu.usagePct)) {
-    parts.push(`CPU ${Math.round(clampPct(m.cpu.usagePct))}%`);
-  } else if (m.cpu.loadAvg && Number.isFinite(m.cpu.loadAvg[0])) {
-    parts.push(`负载 ${m.cpu.loadAvg[0].toFixed(2)}`);
-  } else if (m.cpu.cores > 0) {
-    parts.push(`${m.cpu.cores} 核`);
+  if (typeof safe.cpu.usagePct === "number" && Number.isFinite(safe.cpu.usagePct)) {
+    parts.push(`CPU ${Math.round(clampPct(safe.cpu.usagePct))}%`);
+  } else if (safe.cpu.loadAvg && Number.isFinite(safe.cpu.loadAvg[0])) {
+    parts.push(`负载 ${safe.cpu.loadAvg[0].toFixed(2)}`);
+  } else if (safe.cpu.cores > 0) {
+    parts.push(`${safe.cpu.cores} 核`);
   }
 
-  if (Number.isFinite(m.memory.totalBytes) && m.memory.totalBytes > 0) {
-    parts.push(`内存 ${formatBytesPairCompact(m.memory.usedBytes, m.memory.totalBytes)}`);
+  if (Number.isFinite(safe.memory.totalBytes) && safe.memory.totalBytes > 0) {
+    parts.push(`内存 ${formatBytesPairCompact(safe.memory.usedBytes, safe.memory.totalBytes)}`);
   }
 
-  const primaryDisk = pickPrimaryDisk(m.disks);
+  const primaryDisk = pickPrimaryDisk(safe.disks);
   if (primaryDisk) {
     parts.push(`磁盘 ${Math.round(clampPct(primaryDisk.usagePct))}%`);
   }
 
-  const peakTemp = findPeakTemperature(m.temperatures, m.gpus);
+  const peakTemp = findPeakTemperature(safe.temperatures, safe.gpus);
   if (peakTemp) {
     parts.push(`${Math.round(peakTemp.celsius)}°C`);
   }
@@ -211,38 +232,54 @@ export function evaluateTempSeverity(
   return "normal";
 }
 
-/** Evaluates overall host hardware health (`"normal" | "warn" | "hot"`). */
-export function evaluateMetricSeverity(m: HostMetrics): HostMetricSeverity {
+/** True when `metrics` contains at least one load, capacity, disk, GPU, or thermal health reading. */
+export function hasHostHealthTelemetry(m: HostMetrics | null | undefined): boolean {
+  const safe = sanitizeHostMetrics(m);
+  if (!safe) return false;
+  return (
+    (typeof safe.cpu.usagePct === "number" && Number.isFinite(safe.cpu.usagePct)) ||
+    hasHostMemoryTelemetry(safe) ||
+    safe.disks.length > 0 ||
+    safe.temperatures.length > 0 ||
+    safe.gpus.some((g) => typeof g.usagePct === "number" || typeof g.temperatureC === "number") ||
+    Boolean((safe.thermalState ?? "").trim())
+  );
+}
+
+/** Evaluates overall host hardware health (`"unknown" | "normal" | "warn" | "hot"`). */
+export function evaluateMetricSeverity(m: HostMetrics | null | undefined): HostMetricSeverity {
+  const safe = sanitizeHostMetrics(m);
+  if (!safe || !hasHostHealthTelemetry(safe)) return "unknown";
   let level: HostMetricSeverity = "normal";
 
-  if (typeof m.cpu.usagePct === "number" && Number.isFinite(m.cpu.usagePct)) {
+  if (typeof safe.cpu.usagePct === "number" && Number.isFinite(safe.cpu.usagePct)) {
     level = elevateSeverity(
       level,
-      evaluatePctSeverity(m.cpu.usagePct, HOST_METRIC_THRESHOLDS.cpuWarnPct, HOST_METRIC_THRESHOLDS.cpuHotPct),
+      evaluatePctSeverity(safe.cpu.usagePct, HOST_METRIC_THRESHOLDS.cpuWarnPct, HOST_METRIC_THRESHOLDS.cpuHotPct),
     );
   }
 
-  const memPct = computeMemoryUsagePct(m.memory);
+  const memPct = computeMemoryUsagePct(safe.memory);
   level = elevateSeverity(
     level,
     evaluatePctSeverity(memPct, HOST_METRIC_THRESHOLDS.memoryWarnPct, HOST_METRIC_THRESHOLDS.memoryHotPct),
   );
 
-  for (const disk of m.disks) {
+  for (const disk of safe.disks) {
     level = elevateSeverity(
       level,
       evaluatePctSeverity(disk.usagePct, HOST_METRIC_THRESHOLDS.diskWarnPct, HOST_METRIC_THRESHOLDS.diskHotPct),
     );
   }
 
-  for (const sensor of m.temperatures) {
+  for (const sensor of safe.temperatures) {
     level = elevateSeverity(
       level,
       evaluateTempSeverity(sensor.celsius, HOST_METRIC_THRESHOLDS.tempWarnC, HOST_METRIC_THRESHOLDS.tempHotC),
     );
   }
 
-  for (const gpu of m.gpus) {
+  for (const gpu of safe.gpus) {
     if (typeof gpu.usagePct === "number") {
       level = elevateSeverity(
         level,
@@ -257,7 +294,7 @@ export function evaluateMetricSeverity(m: HostMetrics): HostMetricSeverity {
     }
   }
 
-  const thermal = (m.thermalState ?? "").trim().toLowerCase();
+  const thermal = (safe.thermalState ?? "").trim().toLowerCase();
   if (thermal === "critical") {
     level = elevateSeverity(level, "hot");
   } else if (thermal === "serious" || thermal === "fair") {
@@ -270,6 +307,7 @@ export function evaluateMetricSeverity(m: HostMetrics): HostMetricSeverity {
 export function severityLabel(severity: HostMetricSeverity): string {
   if (severity === "hot") return "高负载告警";
   if (severity === "warn") return "负载偏高";
+  if (severity === "unknown") return "暂无硬件指标";
   return "运行正常";
 }
 

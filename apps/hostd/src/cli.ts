@@ -85,16 +85,12 @@ import {
 } from "./portal/osCapture.ts";
 import { AI_BROWSER_SKILL_GUIDE } from "./aiBrowserEngine.ts";
 import {
-  getBrowserStatus,
-  getResidentAiBrowserEngine,
-  isAiBrowserEnabled,
-  runBrowserAct,
-  runBrowserDoctor,
-  runBrowserNet,
-  runBrowserScript,
-  setBrowserPluginLogger,
-  shutdownBrowserPluginCdp,
-  usedStandaloneBrowserEngine,
+  buildBrowserStandaloneRecoveryHint, decorateBrowserStandaloneJson, enrichBrowserStandaloneError,
+  formatBrowserNoSpaceError, formatBrowserStandaloneEphemeralWarning,
+} from "./bridgeDiscoveryFile.ts";
+import {
+  getBrowserStatus, getResidentAiBrowserEngine, isAiBrowserEnabled, runBrowserAct, runBrowserDoctor,
+  runBrowserNet, runBrowserScript, setBrowserPluginLogger, shutdownBrowserPluginCdp, usedStandaloneBrowserEngine,
 } from "./browserPlugin.ts";
 import {
   COMPUTER_USE_VERBS,
@@ -4783,7 +4779,7 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
     if (values.space) return values.space;
     const st = await getBrowserStatus();
     const sp = st.spaces.find((x) => (x as { active?: boolean }).active) ?? st.spaces.at(-1);
-    if (!sp) fail(`还没有浏览器空间：先运行 ${bctx.prefix} open <url>，或用 --space <id> 指定。`);
+    if (!sp) fail(formatBrowserNoSpaceError(bctx.prefix, Boolean(st.resident)));
     return sp.id;
   };
   const runScriptCli = async (script: string, opts?: { printResult?: boolean; noSpace?: boolean }) => {
@@ -4913,6 +4909,7 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
           st.section("AI 浏览器状态", "emerald", `${status.spaces.length} 个空间 · ${status.backend}`),
           st.kvRow("状态", ready ? `${st.dot("ok")} 已启用 · 就绪` : `${st.dot("warn")} 已启用 · 待检测内核`),
           st.kvRow("运行", `${status.backend} · ${status.resident ? "常驻 hostd" : "独立进程"}${status.chromePath ? ` · ${st.dim(status.chromePath)}` : ""}`),
+          ...(!status.resident ? [st.kvRow("恢复提示", st.amber(buildBrowserStandaloneRecoveryHint(bctx.prefix)))] : []),
         ];
         if (status.spaces.length === 0) {
           lines.push(st.kvRow("空间", st.dim("暂无活跃浏览器空间")));
@@ -4944,6 +4941,7 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
       }
       const lines = [
         `hrp plugin browser status · enabled · backend=${status.backend} resident=${status.resident ? "yes" : "no"} spaces=${status.spaces.length}${status.chromePath ? ` chrome=${status.chromePath}` : ""}`,
+        ...(!status.resident ? [`hint: ${buildBrowserStandaloneRecoveryHint(bctx.prefix)}`] : []),
       ];
       const rows: Array<Array<unknown>> = [];
       for (const sp of status.spaces) {
@@ -5472,84 +5470,73 @@ async function browserCli(argv: string[], bctx: BrowserCliContext): Promise<void
       if (positionals[1]) params.url = positionals[1];
     }
 
-    const res = await runBrowserAct(params);
+    let res: Awaited<ReturnType<typeof runBrowserAct>>;
+    try {
+      res = await runBrowserAct(params);
+    } catch (err) {
+      if (!usedStandaloneBrowserEngine()) throw err;
+      const enriched = enrichBrowserStandaloneError(err, { op, spaceId: values.space, prefix: bctx.prefix, usedStandalone: true });
+      if (wantJson) {
+        emitJson(
+          { ok: false, resident: false, ephemeral: true, recoveryHint: buildBrowserStandaloneRecoveryHint(bctx.prefix) },
+          { ok: false, error: { code: "space_not_found_standalone", message: enriched }, next: ["herdr-pocket hostd", `${bctx.prefix} status`, `${bctx.prefix} run -e '...'`] },
+        );
+        process.exitCode = EXIT_FAIL;
+        return;
+      }
+      throw new Error(enriched);
+    }
+    const standalone = usedStandaloneBrowserEngine();
     if (wantJson) {
-      emitJson(res, { ok: res.ok });
+      const payload = decorateBrowserStandaloneJson(res as unknown as Record<string, unknown>, {
+        op, isNewSpace: Boolean(values["new-space"]), prefix: bctx.prefix, usedStandalone: standalone,
+      });
+      emitJson(payload, { ok: res.ok, ...(standalone ? { next: ["herdr-pocket hostd", `${bctx.prefix} status`, `${bctx.prefix} run -e '...'`] } : {}) });
       return;
     }
-    if (res.snapshot) {
-      console.log(res.snapshot);
-      return;
+    if (standalone && (op === "open" || Boolean(values["new-space"]))) {
+      process.stderr.write(`[warning] ${formatBrowserStandaloneEphemeralWarning({ op, spaceId: res.spaceId, isNewSpace: Boolean(values["new-space"]), prefix: bctx.prefix })}\n`);
     }
+    if (res.snapshot) { console.log(res.snapshot); return; }
     if (res.value !== undefined && (op === "eval" || op === "cdp" || op === "describe")) {
       console.log(typeof res.value === "string" ? res.value : JSON.stringify(res.value, null, 2));
       return;
     }
-    if (res.timeline && op === "timeline") {
-      console.log(JSON.stringify(res.timeline, null, 2));
-      return;
-    }
-    if (res.response) {
-      console.log(JSON.stringify(res.response, null, 2));
-      return;
-    }
+    if (res.timeline && op === "timeline") { console.log(JSON.stringify(res.timeline, null, 2)); return; }
+    if (res.response) { console.log(JSON.stringify(res.response, null, 2)); return; }
     if (res.tabs && op === "tabs") {
       if (ctx.mode === "human") {
         const st = createStyle(ctx);
         const lines = [st.section("浏览器页签", "cyan", `${res.tabs.length} 个 · space=${res.spaceId}`)];
-        if (!res.tabs.length) {
-          lines.push(`  ${st.dot("off")} ${st.dim("暂无页签")}`);
-        } else {
-          for (const t of res.tabs) {
-            lines.push(
-              `  ${t.active ? st.dot("ok") : st.dot("off")} ${st.cyan(t.label.padEnd(5))} ${st.bold(t.title || "(untitled)")}  ${st.dim(t.url)}`,
-            );
-          }
-        }
+        if (!res.tabs.length) lines.push(`  ${st.dot("off")} ${st.dim("暂无页签")}`);
+        else for (const t of res.tabs) lines.push(`  ${t.active ? st.dot("ok") : st.dot("off")} ${st.cyan(t.label.padEnd(5))} ${st.bold(t.title || "(untitled)")}  ${st.dim(t.url)}`);
         process.stdout.write(`${lines.join("\n")}\n`);
         return;
       }
       const lines = [
         `hrp plugin browser tabs · ok · space=${res.spaceId} · ${res.tabs.length} tab(s)`,
-        res.tabs.length
-          ? formatMarkdownTable(
-              ["active", "page", "title", "url"],
-              res.tabs.map((t) => [t.active ? "yes" : "no", t.label, t.title || "(untitled)", t.url]),
-            )
-          : "tabs: none",
+        res.tabs.length ? formatMarkdownTable(["active", "page", "title", "url"], res.tabs.map((t) => [t.active ? "yes" : "no", t.label, t.title || "(untitled)", t.url])) : "tabs: none",
         `next: ${bctx.prefix} snapshot | ${bctx.prefix} tabs open <url> | ${bctx.prefix} finish`,
       ];
       process.stdout.write(`${lines.join("\n")}\n`);
       return;
     }
     if (res.visualTags && op === "visual_tags") {
-      console.log(
-        [
-          `ok visual_tags=${res.visualTags.length} space=${res.spaceId} page=${res.page}${res.screenshotPath ? ` saved=${res.screenshotPath}` : ""}`,
-          ...res.visualTags.map(
-            (t) => `  #${String(t.id).padStart(2, "0")} center=(${t.cx},${t.cy}) box=[${t.x},${t.y},${t.width},${t.height}]`,
-          ),
-        ].join("\n"),
-      );
+      console.log([
+        `ok visual_tags=${res.visualTags.length} space=${res.spaceId} page=${res.page}${res.screenshotPath ? ` saved=${res.screenshotPath}` : ""}`,
+        ...res.visualTags.map((t) => `  #${String(t.id).padStart(2, "0")} center=(${t.cx},${t.cy}) box=[${t.x},${t.y},${t.width},${t.height}]`),
+      ].join("\n"));
       return;
     }
-    if (res.visualDiff && op === "visual_diff") {
-      console.log(JSON.stringify(res.visualDiff, null, 2));
-      return;
-    }
-    if (res.screenshotPath) {
-      console.log(`saved screenshot: ${res.screenshotPath}`);
-      return;
-    }
+    if (res.visualDiff && op === "visual_diff") { console.log(JSON.stringify(res.visualDiff, null, 2)); return; }
+    if (res.screenshotPath) { console.log(`saved screenshot: ${res.screenshotPath}`); return; }
     if (op === "screenshot" && res.screenshotBase64) {
       const tmpShot = join(tmpdir(), `herdr-pocket-screenshot-${Date.now()}-${process.pid}.png`);
       writeFileSync(tmpShot, Buffer.from(res.screenshotBase64, "base64"));
       console.log(`saved screenshot: ${tmpShot}`);
       return;
     }
-    console.log(
-      `${res.ok ? "ok" : "paused"} space=${res.spaceId} page=${res.page} ownership=${res.ownership}${res.url ? ` url=${res.url}` : ""}${res.note ? ` · ${res.note}` : ""}`,
-    );
+    console.log(`${res.ok ? "ok" : "paused"} space=${res.spaceId} page=${res.page} ownership=${res.ownership}${res.url ? ` url=${res.url}` : ""}${res.note ? ` · ${res.note}` : ""}`);
   } finally {
     if (usedStandaloneBrowserEngine()) {
       await shutdownBrowserPluginCdp();

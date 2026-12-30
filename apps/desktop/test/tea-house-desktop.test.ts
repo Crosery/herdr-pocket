@@ -18,8 +18,9 @@ registerHooks({
   },
 });
 
-test("Tea House Desktop default-OFF zero footprint, 4-tab switcher toggle, and ExperimentalPane switch", async () => {
+test("Tea House Desktop default-OFF zero footprint, fixed three-column header with phone-only partners, and ExperimentalPane switch", async () => {
   const { AssistantHeader } = await import("../src/components/PureAssistantStage.tsx");
+  const { PhoneNavigationBar } = await import("../src/components/PhoneNavigationBar.tsx");
   const { ExperimentalPane } = await import("../src/views/settings/ExperimentalPane.tsx");
   const { ToastProvider } = await import("../src/components/PocketUI.tsx");
   const { assistantStore, updateAssistantSettings } = await import("../src/lib/assistant.ts");
@@ -62,8 +63,19 @@ test("Tea House Desktop default-OFF zero footprint, 4-tab switcher toggle, and E
       }),
     ),
   );
-  assert.ok(offHtml.includes('class="v3-asst-switcher"'));
-  assert.equal(offHtml.includes("assistant-teahouse-btn"), false);
+  const assertHeader = (html: string) => {
+    assert.ok(html.includes('class="v3-asst-switcher"'));
+    const tabs = html.split("<nav")[1]!.split("</nav>")[0]!;
+    assert.deepEqual(tabs.split("<button").slice(1).map(button => button.split('aria-label="')[1]?.split('"')[0]),
+      ["对话", "记忆", "能力"]);
+    assert.equal(html.includes("assistant-teahouse-btn"), false);
+    assert.equal(html.includes("tea-tab-dot"), false);
+  };
+  assertHeader(offHtml);
+  const phoneNav = (partners: boolean, unread: number) => renderToStaticMarkup(createElement(
+    PhoneNavigationBar, { route: partners ? "partners" : "messages", partners, unread },
+  ));
+  assert.equal(phoneNav(false, 0).includes("assistant-phone-tab-partners"), false);
   assert.equal(offHtml.includes("茶会"), false);
 
   // Engine stays completely inert when OFF
@@ -75,7 +87,7 @@ test("Tea House Desktop default-OFF zero footprint, 4-tab switcher toggle, and E
   assert.ok(expHtml.includes("exp-tea-house-switch"));
   assert.ok(expHtml.includes("伙伴（实验性）"));
 
-  // 2. Toggle ON in demo mode -> 4-tab header with unread dot + real E2EE engine flows
+  // 2. Enabling partners adds a phone destination, never a second desktop entry.
   const savedOn = await updateAssistantSettings({ teaHouseEnabled: true });
   assert.equal(savedOn.teaHouseEnabled, true);
   assert.equal(assistantStore.get().settings.teaHouseEnabled, true);
@@ -95,17 +107,15 @@ test("Tea House Desktop default-OFF zero footprint, 4-tab switcher toggle, and E
         openTasks: noop,
         onCall: noop,
         onClear: noop,
-        teaHouseEnabled: true,
-        teaStageOpen: true,
-        teaUnread: 3,
-        onSelectTeaHouse: noop,
       }),
     ),
   );
-  assert.ok(onHtml.includes('class="v3-asst-switcher has-4-tabs"'));
-  assert.ok(onHtml.includes("assistant-teahouse-btn"));
-  assert.ok(onHtml.includes("伙伴"));
-  assert.ok(onHtml.includes("tea-tab-dot"));
+  assertHeader(onHtml);
+  const phone = phoneNav(savedOn.teaHouseEnabled === true, 3);
+  assert.equal(phone.split("assistant-phone-tab-partners").length, 2);
+  assert.ok(phone.includes('aria-current="page"'));
+  assert.ok(phone.includes(">伙伴</span>"));
+  assert.ok(phone.includes('class="ap-nav-count">3</span>'));
 
   // Initialize E2EE Demo Tea House engine
   const eng = await ensureTeaHouseStarted();

@@ -1,6 +1,10 @@
 @import "./phone-os.css";
 @import "./assistant-phone-shell.css";
 
+/* A local page replaces the route visually, without unmounting drafts or moving the shell. */
+.ap-screen .ap-route-content:not([hidden]) { display: contents; }
+.ap-screen .ap-route-content[hidden] { display: none; }
+
 /* Left-docked clearance reservation on main stage lower area (zero overlap with center chat/composer) */
 .v3-asst-body[data-phone-dock="open"] .asst-stage-lower {
   padding-left: var(--asst-pad-left, 0px);
@@ -174,7 +178,7 @@
   display: flex;
   flex-direction: column;
   min-height: 0;
-  animation: ap-thread-push 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
+
 }
 
 @keyframes ap-thread-push {
@@ -414,6 +418,9 @@
 
 .ap-lightbox-body {
   display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
   align-items: center;
   justify-content: center;
   padding: 8px 0;
@@ -421,7 +428,7 @@
 
 .ap-lightbox-img {
   max-width: 100%;
-  max-height: 70vh;
+  max-height: 100%;
   border-radius: 12px;
   object-fit: contain;
 }
@@ -452,44 +459,6 @@
   15% { transform: translate3d(0, -5px, 0); opacity: 1; }
   31% { transform: translate3d(0, 0, 0); opacity: 0.95; }
   52% { transform: translate3d(0, 0, 0); opacity: 0.42; }
-}
-
-/* Explicit promote-to-main preview confirmation */
-.ap-promote-confirm {
-  flex: none;
-  margin: 0 8px 6px;
-  padding: 9px 10px;
-  border-radius: 14px;
-  border: 1px solid color-mix(in srgb, var(--ap-online) 30%, transparent);
-  background: var(--ap-surface-soft);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.ap-promote-title {
-  font-size: 11px;
-  font-weight: 650;
-  color: var(--ap-online);
-}
-
-.ap-promote-snippet {
-  font-size: 11.5px;
-  color: var(--ap-ink);
-  line-height: 1.4;
-  max-height: 54px;
-  overflow: hidden;
-}
-
-.ap-promote-actions {
-  display: flex;
-  gap: 6px;
-}
-
-.ap-btn-accent {
-  background: var(--ap-online) !important;
-  color: #ffffff !important;
-  border-color: transparent !important;
 }
 
 /* Clean Bottom Messenger Input Bar */
@@ -530,20 +499,19 @@
   box-shadow: none;
 }
 
-/* ==========================================================================
-   Narrow-Screen Left-Anchored PocketModal
-   ========================================================================== */
-.ap-modal-overlay {
-  justify-content: flex-start !important;
-  align-items: stretch !important;
-  padding: 52px 12px 12px 12px !important;
+/* The outer lock on body precedes the dialog layer's inline pointer policy.
+   Admit the active sheet on its first paint; later stack locks still win. */
+.pk-dialog.ap-modal-sheet[data-state="open"]:not([data-modal-suspended]) {
+  pointer-events: auto;
 }
 
+/* The blocking dialog is a sibling of the overlay. Center its layout box,
+   leaving transforms to the handset's travel from and back to the trigger. */
 .pk-dialog.ap-modal-sheet {
   position: fixed !important;
   top: calc(52px + var(--safe-top, 0px)) !important;
-  left: 12px !important;
-  right: auto !important;
+  inset-inline: 0;
+  margin-inline: auto;
   bottom: auto !important;
   transform: none;
   display: flex !important;
@@ -557,7 +525,7 @@
   max-height: calc(100vh - 64px - var(--safe-top, 0px)) !important;
   /* Only the inner glass clips scrolling content; the strap projects past the rim. */
   overflow: visible !important;
-  animation: ap-dock-enter 280ms cubic-bezier(0.22, 1.04, 0.36, 1) both;
+  animation: none;
 }
 
 /* ==========================================================================

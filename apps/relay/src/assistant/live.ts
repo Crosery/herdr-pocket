@@ -129,6 +129,7 @@ export class LiveCall {
   /** configuring -> armed (setup accepted) -> speaking (the next answer) -> cleared once said. */
   private noticeState: "idle" | "configuring" | "armed" | "speaking" = "idle";
   private noticeRun = "";
+  private armedNoticeCount = 0;
   /** When the answer being said started; 0 when nothing is being said. */
   private speakingSince = 0;
   /** The service is still making that answer. */
@@ -368,7 +369,10 @@ export class LiveCall {
       if (next === this.lastInstructions) return;
       this.lastInstructions = next;
       this.lastPush = Date.now();
-      if (this.pending.length && this.noticeState === "idle") this.noticeState = "configuring";
+      if (this.pending.length && this.noticeState === "idle") {
+        this.noticeState = "configuring";
+        this.armedNoticeCount = this.pending.length;
+      }
       this.up({ action: "session.update", session: { instructions: next } });
     }, wait);
   }
@@ -400,6 +404,10 @@ export class LiveCall {
       case "session.updated":
         if (d.error) {
           this.log(`live: session.updated error ${String(d.error).slice(0, 120)}`);
+          if (this.noticeState === "configuring") {
+            this.noticeState = "idle";
+            this.armedNoticeCount = 0;
+          }
           // A failed refresh mid-call keeps the previous setup; only a failed first setup ends the call.
           if (!this.ready) this.fail("语音会话配置失败");
           return;
@@ -442,8 +450,11 @@ export class LiveCall {
           this.lastSay = 0;
         }
         if (this.noticeState === "speaking" && d.run_id === this.noticeRun) {
-          // Said once: take the sentences out of the instructions so they are not repeated.
-          this.pending = [];
+          // Said once: remove ONLY the notices that were armed into instructions (preserve concurrent arrivals).
+          const count = this.armedNoticeCount > 0 ? this.armedNoticeCount : this.pending.length;
+          this.pending.splice(0, count);
+          this.armedNoticeCount = 0;
+          this.noticeRun = "";
           this.noticeState = "idle";
           this.refresh();
         }
@@ -474,6 +485,11 @@ export class LiveCall {
         this.telemetry.onResponseInterrupted(str(d.run_id) ? d.run_id : undefined, str(d.reason) ? d.reason : undefined);
         this.answering = false;
         if (d.run_id === this.playingRun) this.playingRun = "";
+        if (this.noticeState === "speaking" && (!d.run_id || d.run_id === this.noticeRun)) {
+          this.noticeState = "idle";
+          this.noticeRun = "";
+          this.armedNoticeCount = 0;
+        }
         this.spoke();
         if (str(d.run_id)) {
           this.cut.add(d.run_id);
@@ -547,7 +563,12 @@ export class LiveCall {
   }
 
   private queue(line: string): void {
-    this.pending = [...this.pending, line].slice(-3);
+    const next = [...this.pending, line];
+    const dropped = Math.max(0, next.length - 3);
+    this.pending = dropped > 0 ? next.slice(-3) : next;
+    if (dropped > 0 && this.armedNoticeCount > 0) {
+      this.armedNoticeCount = Math.max(0, this.armedNoticeCount - dropped);
+    }
     this.refresh();
   }
 

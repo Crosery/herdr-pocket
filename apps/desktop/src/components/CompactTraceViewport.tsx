@@ -163,23 +163,10 @@ function truncateTraceIo(raw: string): string {
  * Zero-background-CPU live elapsed seconds tracker for active execution traces.
  * Automatically stops ticking when done, hidden, or window-blurred.
  */
-function useTraceElapsedSeconds(row: ActivityGroupRow, groupActive: boolean, isVisible: boolean): number {
-  const startMs = row.ts > 0 ? row.ts : row.endTs > 0 ? row.endTs : 0;
-  const computeNowSec = useCallback(() => {
-    if (!groupActive) {
-      if (row.endTs > 0 && row.ts > 0 && row.endTs > row.ts) {
-        return Math.round((row.endTs - row.ts) / 1000);
-      }
-      return 0;
-    }
-    if (startMs <= 0) return 1;
-    return Math.max(1, Math.floor((Date.now() - startMs) / 1000));
-  }, [groupActive, row.endTs, row.ts, startMs]);
-
-  const [elapsedSec, setElapsedSec] = useState<number>(() => computeNowSec());
-
+function useTraceClock(row: ActivityGroupRow, groupActive: boolean, isVisible: boolean, turnStartedAt?: number | null) {
+  // Keep wall time, never the previous turn's duration, in component state.
+  const [nowMs, setNowMs] = useState(Date.now);
   useEffect(() => {
-    setElapsedSec(computeNowSec());
     if (!groupActive || typeof window === "undefined" || typeof document === "undefined") {
       return;
     }
@@ -193,12 +180,8 @@ function useTraceElapsedSeconds(row: ActivityGroupRow, groupActive: boolean, isV
         windowFocused: typeof document.hasFocus === "function" ? document.hasFocus() : true,
       });
       if (canTick) {
-        setElapsedSec(computeNowSec());
-        if (!timer) {
-          timer = setInterval(() => {
-            setElapsedSec(computeNowSec());
-          }, COMPACT_TRACE_ELAPSED_TICK_MS);
-        }
+        setNowMs(Date.now());
+        if (!timer) timer = setInterval(() => setNowMs(Date.now()), COMPACT_TRACE_ELAPSED_TICK_MS);
       } else if (timer) {
         clearInterval(timer);
         timer = null;
@@ -215,9 +198,20 @@ function useTraceElapsedSeconds(row: ActivityGroupRow, groupActive: boolean, isV
       window.removeEventListener("focus", syncTimer);
       window.removeEventListener("blur", syncTimer);
     };
-  }, [computeNowSec, groupActive, isVisible]);
+  }, [groupActive, isVisible, turnStartedAt]);
 
-  return elapsedSec;
+  // A final packet can still carry the draft timestamp. Freeze the last live tick
+  // for this row and prompt only; never advance historical rows with wall time.
+  const ts = turnStartedAt ?? (row.ts > 0 ? row.ts : row.endTs);
+  const live = useRef<{ id: string; ts: number; end: number } | null>(null);
+  useEffect(() => {
+    if (groupActive) live.current = { id: row.id, ts, end: nowMs };
+  }, [groupActive, nowMs, row.id, ts]);
+  const last = live.current;
+  const endTs = !groupActive && last?.id === row.id && last.ts === ts ? Math.max(row.endTs, last.end) : row.endTs;
+  const timed = useMemo(() => row.ts === ts && row.endTs === endTs ? row : { ...row, ts, endTs }, [row, ts, endTs]);
+  const seconds = groupActive ? Math.max(1, Math.floor((nowMs - ts) / 1000)) : Math.round((endTs - ts) / 1000);
+  return [timed, ts > 0 ? Math.max(0, seconds) : Number(groupActive)] as const;
 }
 
 /**
@@ -367,6 +361,7 @@ export interface CompactTraceViewportProps {
   groupActive: boolean;
   /** True while the enclosing turn is still actively working on this unsettled group. */
   turnWorking?: boolean;
+  turnStartedAt?: number | null;
   isVisible?: boolean;
   onOpenFile?: (target: string) => void;
   renderThinkingBody?: (text: string, streaming: boolean) => ReactNode;
@@ -385,10 +380,11 @@ export interface CompactTraceViewportProps {
  *   and elapsed duration that expands into crisp stepped cards.
  */
 export const CompactTraceViewport = memo(function CompactTraceViewport({
-  mode, row, groupActive, turnWorking = false, isVisible = true,
+  mode, row: sourceRow, groupActive, turnStartedAt, turnWorking = false, isVisible = true,
   onOpenFile, renderThinkingBody, renderExtras, headerBtnClassName = "", viewportClassName = "",
 }: CompactTraceViewportProps) {
-  const entries = useMemo<TurnEntry[]>(() => {
+  const [row, elapsedSec] = useTraceClock(sourceRow, groupActive, isVisible, turnStartedAt);
+  const source = useMemo<TurnEntry[]>(() => {
     if (row.entries && row.entries.length > 0) return row.entries;
     const fallback: TurnEntry[] = [];
     row.thoughts.forEach((text, i) => {
@@ -403,6 +399,13 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
     return fallback;
   }, [row.endTs, row.entries, row.id, row.notes, row.thoughts, row.tools, row.ts]);
 
+  // Settled historical rows may still carry orphaned wire flags. Clear them for
+  // the collapsed summary, inline step and expanded I/O detail together.
+  const entries = useMemo(() => groupActive ? source : source.map((entry) => {
+    if (entry.kind === "thinking" && entry.streaming) return { ...entry, streaming: false };
+    if (entry.kind === "tool" && entry.step.running) return { ...entry, step: { ...entry.step, running: false } };
+    return entry;
+  }), [source, groupActive]);
   const classified = useMemo(() => entries.map(classifyTraceEntry), [entries]);
   const entryById = useMemo(() => new Map(entries.map((e) => [e.id, e])), [entries]);
 
@@ -434,8 +437,6 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
       defaultOpen: Boolean(row.defaultOpen), hasFollowingAssistant: Boolean(row.hasFollowingAssistant),
     }));
   }, [groupActive, row.defaultOpen, row.hasFollowingAssistant, turnWorking]);
-
-  const elapsedSec = useTraceElapsedSeconds(row, groupActive, isVisible);
 
   // Smart auto-follow scroll + soft top/bottom fade masks for the fixed-height compact viewport.
   // Combines inline maxHeight (frame-0 clamp), dynamic CSS-ready settle, and ResizeObserver so
@@ -622,11 +623,7 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
   if (mode === "t3") {
     const activeAction = row.activeStep ? classifyTraceEntry({ kind: "tool", id: row.activeStep.id, step: row.activeStep, ts: row.activeStep.ts }) : null;
     const stepCount = Math.max(classified.length, row.tools.length + row.thoughts.length);
-    const settledSec =
-      !groupActive && row.endTs > 0 && row.ts > 0 && row.endTs > row.ts
-        ? Math.round((row.endTs - row.ts) / 1000)
-        : elapsedSec;
-    const durLabel = settledSec >= 1 ? formatCompactDuration(settledSec) : "";
+    const durLabel = elapsedSec >= 1 ? formatCompactDuration(elapsedSec) : "";
     const settledActions = row.tools.map((t) => classifyMinimalTraceAction(t.name, t.category));
     const lastToolEntry = [...classified].reverse().find((c) => c.kind === "tool");
     const lastT3Icon: TraceActionIconKind = activeAction?.iconKind ?? lastToolEntry?.iconKind ?? (row.thoughts.length > 0 ? "thinking" : "tool");
@@ -759,10 +756,6 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
   const isPureThinking = !hasAnyTool && classified.length > 0 && classified.every((c) => c.kind === "thinking");
   const hasOnlyNotes = !hasAnyTool && classified.length > 0 && classified.every((c) => c.kind === "note");
   const isSinglePureThinking = isPureThinking && classified.length === 1;
-  const settledSeconds =
-    !groupActive && row.endTs > 0 && row.ts > 0 && row.endTs > row.ts
-      ? Math.round((row.endTs - row.ts) / 1000)
-      : 0;
   const lastCalledTool = [...classified].reverse().find((c) => c.kind === "tool");
   const latestActivityIcon: TraceActionIconKind = row.activeStep
     ? classifyTraceEntry({ kind: "tool", id: row.activeStep.id, step: row.activeStep, ts: row.activeStep.ts }).iconKind
@@ -783,8 +776,8 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
     const isAsstSubSec = row.id.startsWith("asst-trace-") && row.endTs > 0 && row.ts > 0 && row.endTs === row.ts;
     const singleDurationLabel = groupActive
       ? formatCompactDuration(Math.max(1, elapsedSec))
-      : settledSeconds >= 1
-        ? `用时 ${formatCompactDuration(settledSeconds)}`
+      : elapsedSec >= 1
+        ? `用时 ${formatCompactDuration(elapsedSec)}`
         : hasMeasuredSpan || isAsstSubSec
           ? "用时 <1 秒"
           : "";

@@ -182,9 +182,28 @@ describe("v0.3.47-beta.1 Experimental H5 / HarmonyOS Mobile Web Parity", () => {
 
     const h1 = makeDevice("h1", true, "Mac Studio");
     const hOffline = makeDevice("h2", false, "Offline Mac");
-    const blockedAgent = makeAgent({ key: "h1/1", deviceId: "h1", status: "blocked", title: "阻塞会话" });
-    const offlineBlocked = makeAgent({ key: "h2/1", deviceId: "h2", status: "blocked", title: "离线阻塞" });
-    const shellBlocked = makeAgent({ key: "h1/sh", deviceId: "h1", status: "blocked", isShell: true, title: "zsh" });
+    const blockedAgent = makeAgent({
+      key: "h1/1",
+      deviceId: "h1",
+      status: "blocked",
+      title: "阻塞会话",
+      interaction: { kind: "permission", source: "terminal", prompt: "需要确认" },
+    });
+    const offlineBlocked = makeAgent({
+      key: "h2/1",
+      deviceId: "h2",
+      status: "blocked",
+      title: "离线阻塞",
+      interaction: { kind: "permission", source: "terminal", prompt: "离线确认" },
+    });
+    const shellBlocked = makeAgent({
+      key: "h1/sh",
+      deviceId: "h1",
+      status: "blocked",
+      isShell: true,
+      title: "zsh",
+      interaction: { kind: "permission", source: "terminal", prompt: "Shell 确认" },
+    });
     const pendingItem: AssistantItem = {
       id: "asst-pending",
       role: "assistant",
@@ -299,10 +318,24 @@ describe("v0.3.47-beta.1 Experimental H5 / HarmonyOS Mobile Web Parity", () => {
   test("3. ExperimentalSessionsHubWeb, MobileAgentsTab & ExperimentalAssistantHubWeb render triage, bot strip hide-when-0, Multi-Bot Room contract, and zero raw /v1/assistant/", () => {
     const h1 = makeDevice("h1", true, "MacBook");
     const h2 = makeDevice("h2", false, "Linux Box");
-    const aBlocked = makeAgent({ key: "h1/blk", deviceId: "h1", status: "blocked", title: "等待确认任务", updatedAt: 3_000 });
+    const aBlocked = makeAgent({
+      key: "h1/blk",
+      deviceId: "h1",
+      status: "blocked",
+      title: "等待确认任务",
+      interaction: { kind: "permission", source: "terminal", prompt: "请确认任务" },
+      updatedAt: 3_000,
+    });
     const aWorking = makeAgent({ key: "h1/wrk", deviceId: "h1", status: "working", title: "后台编译任务", updatedAt: 2_500 });
     const aIdle = makeAgent({ key: "h1/idl", deviceId: "h1", status: "idle", title: "空闲终端", updatedAt: 2_000 });
-    const aOffline = makeAgent({ key: "h2/off", deviceId: "h2", status: "blocked", title: "离线任务", updatedAt: 4_000 });
+    const aOffline = makeAgent({
+      key: "h2/off",
+      deviceId: "h2",
+      status: "blocked",
+      title: "离线任务",
+      interaction: { kind: "permission", source: "terminal", prompt: "离线确认" },
+      updatedAt: 4_000,
+    });
 
     const partitioned = partitionWebSessions([aIdle, aOffline, aWorking, aBlocked], { h1, h2 });
     assert.deepEqual(partitioned.needsYou.map((a) => a.key), ["h1/blk"]);

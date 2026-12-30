@@ -31,14 +31,25 @@ export interface MobileFeishuBotCardProps {
   apiOptions?: MobileFeishuBindingClientOptions;
   pollIntervalMs?: number;
   QrComponent?: MobileFeishuQrComponent;
-  onOpenExternalUrl?: (url: string) => void | Promise<void>;
-  onCopyText?: (text: string) => void | Promise<void>;
+  onOpenExternalUrl?: (url: string) => void | boolean | Promise<void | boolean>;
+  onCopyText?: (text: string) => void | boolean | Promise<void | boolean>;
+  onProvisionStart?: () => void;
   onAssistantNameSynced?: (nextName: string) => void;
   onBindingChange?: (binding: FeishuBotIdentityView | null) => void;
 }
 
-const openUrlDefault = async (url: string) => { await (RN as unknown as { Linking?: { openURL?: (u: string) => Promise<unknown> } }).Linking?.openURL?.(url); };
-const copyTextDefault = async (text: string) => { await import("expo-clipboard").then((m) => m.setStringAsync(text)).catch(() => {}); };
+const openUrlDefault = async (url: string): Promise<void> => {
+  const openFn = (RN as unknown as { Linking?: { openURL?: (u: string) => Promise<unknown> } }).Linking?.openURL;
+  if (typeof openFn !== "function") throw new Error("当前环境不支持打开外部链接");
+  const res = await openFn(url);
+  if (res === false) throw new Error("无法打开飞书开放平台后台，请手动访问");
+};
+const copyTextDefault = async (text: string): Promise<boolean> => {
+  const mod = await import("expo-clipboard");
+  if (typeof mod?.setStringAsync !== "function") return false;
+  await mod.setStringAsync(text);
+  return true;
+};
 
 function PocketThemedSwitch({ value, onChange, disabled, label, testID, palette: p }: {
   value: boolean; onChange: (next: boolean) => void; disabled?: boolean; label: string; testID?: string; palette: Palette;
@@ -56,7 +67,7 @@ function PocketThemedSwitch({ value, onChange, disabled, label, testID, palette:
 export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
   targetKind, botId, assistantName, assistantDesc, palette: paletteOverride, initialBinding,
   apiOptions, pollIntervalMs = MOBILE_QR_POLL_INTERVAL_MS, QrComponent,
-  onOpenExternalUrl, onCopyText, onAssistantNameSynced, onBindingChange,
+  onOpenExternalUrl, onCopyText, onProvisionStart, onAssistantNameSynced, onBindingChange,
 }: MobileFeishuBotCardProps) {
   const { PocketButton, PocketDialog, PocketActionSheet } = Pocket;
   const p = paletteOverride ?? makePalette(false);
@@ -91,7 +102,10 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
       setBinding(hit); setAvatarFailed(false);
       if (notify) onBindingChangeRef.current?.(hit);
     } catch (err) {
-      if (mountedRef.current) setErrorText(err instanceof Error && err.message.trim() ? err.message.trim() : "暂时无法读取飞书机器人状态");
+      if (mountedRef.current) {
+        setNoticeText(null);
+        setErrorText(err instanceof Error && err.message.trim() ? err.message.trim() : "暂时无法读取飞书机器人状态");
+      }
     } finally { if (mountedRef.current) setLoading(false); }
   }, [apiOptions, botId, targetKind]);
 
@@ -144,41 +158,110 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
   const startProvision = useCallback(async () => {
     const cleanName = assistantName.trim() || (targetKind === "main" ? "小羊" : "协作助理");
     const cleanDesc = assistantDesc?.trim() || undefined;
+    // For the main assistant against a live relay, let the relay coordinator resolve the authoritative
+    // customized main assistant name (`settings.customName`) instead of overwriting it with stale defaults.
+    const includeExplicitName = targetKind === "project" || isMobileDemoMode(apiOptions);
     setBusy("provision"); setErrorText(null); setNoticeText(null);
     try {
       if (attemptIdRef.current) void cancelMobileFeishuBotProvision(attemptIdRef.current, apiOptions);
       const res = await beginMobileFeishuBotProvision({
-        targetKind, ...(targetKind === "project" && botId ? { botId } : {}), region, name: cleanName,
+        targetKind, ...(targetKind === "project" && botId ? { botId } : {}), region,
+        ...(includeExplicitName && cleanName ? { name: cleanName } : {}),
         ...(cleanDesc ? { desc: cleanDesc } : {}), scenario: targetKind === "project" ? "multi_bot_war_room" : "owner_dm",
       }, apiOptions);
       if (!mountedRef.current) return;
       attemptIdRef.current = res.attempt.id; setAttempt(res.attempt);
     } catch (err) {
-      if (mountedRef.current) setErrorText(err instanceof Error && err.message.trim() ? err.message.trim() : "暂时无法发起飞书 Bot 申请");
+      if (mountedRef.current) {
+        setNoticeText(null);
+        setErrorText(err instanceof Error && err.message.trim() ? err.message.trim() : "暂时无法发起飞书 Bot 申请");
+      }
     } finally { if (mountedRef.current) setBusy(null); }
   }, [apiOptions, assistantDesc, assistantName, botId, region, targetKind]);
 
   const handleSync = useCallback(async (direction: "probe" | "pull_to_assistant") => {
     if (!binding) return;
-    setBusy("sync"); setErrorText(null);
+    setBusy("sync"); setErrorText(null); setNoticeText(null);
     try {
       const res = await syncMobileFeishuBotIdentity(binding.bindingId, direction, apiOptions);
       if (!mountedRef.current) return;
       setBinding(res.binding); setAvatarFailed(false); onBindingChangeRef.current?.(res.binding);
-      if (res.updatedAssistant?.name) onAssistantNameSyncedRef.current?.(res.updatedAssistant.name);
-      setNoticeText(direction === "pull_to_assistant" ? "已将飞书机器人名称同步到当前助理" : "已刷新飞书机器人资料");
+      const remoteName = res.binding.feishuName?.trim() || "";
+      const hasUnknown = res.binding.syncStates.includes("unknown");
+      if (direction === "pull_to_assistant") {
+        const syncedName = res.updatedAssistant?.name?.trim() || "";
+        if (!remoteName || !syncedName) {
+          setNoticeText(null);
+          setErrorText("飞书侧未返回机器人名称，已保留当前本地名称");
+          return;
+        }
+        onAssistantNameSyncedRef.current?.(syncedName);
+        setNoticeText("已将飞书机器人名称同步到当前助理");
+        return;
+      }
+      if (!remoteName) {
+        setNoticeText(null);
+        setErrorText("飞书侧未返回机器人名称，已保留本地名称并待重新核对");
+        return;
+      }
+      if (hasUnknown) {
+        setNoticeText(null);
+        setErrorText("部分飞书机器人资料暂未核对完成，请稍后重试");
+        return;
+      }
+      setNoticeText(
+        res.binding.syncStates.includes("name_drift")
+          ? "已刷新飞书机器人资料（检测到名称差异，已保留本地名称）"
+          : "已刷新飞书机器人资料",
+      );
     } catch (err) {
-      if (mountedRef.current) setErrorText(err instanceof Error && err.message.trim() ? err.message.trim() : "同步飞书资料失败");
+      if (mountedRef.current) {
+        setNoticeText(null);
+        setErrorText(err instanceof Error && err.message.trim() ? err.message.trim() : "同步飞书资料失败");
+      }
     } finally { if (mountedRef.current) setBusy(null); }
   }, [apiOptions, binding]);
 
   const handleOpenConsole = useCallback(async () => {
     if (!binding) return;
-    const nameToCopy = assistantName.trim() || binding.assistantName;
-    if (nameToCopy) await (onCopyText ?? copyTextDefault)(nameToCopy);
-    await (onOpenExternalUrl ?? openUrlDefault)(resolveFeishuConsoleUrl(binding));
-    setNoticeText("已复制助理名称，正在打开飞书后台");
-  }, [assistantName, binding, onCopyText, onOpenExternalUrl]);
+    setErrorText(null);
+    setNoticeText(null);
+    const nameToCopy =
+      targetKind === "main"
+        ? (binding.assistantName?.trim() || assistantName.trim())
+        : (assistantName.trim() || binding.assistantName?.trim() || "");
+    let copied = false;
+    if (nameToCopy) {
+      try {
+        copied = (await (onCopyText ?? copyTextDefault)(nameToCopy)) !== false;
+      } catch {
+        copied = false;
+      }
+    }
+    let openError: string | null = null;
+    try {
+      const openedResult = await (onOpenExternalUrl ?? openUrlDefault)(resolveFeishuConsoleUrl(binding));
+      if (openedResult === false) {
+        openError = "无法打开飞书开放平台后台，请手动访问";
+      }
+    } catch (err) {
+      openError =
+        err instanceof Error && err.message.trim()
+          ? `无法打开飞书开放平台后台：${err.message.trim()}`
+          : "无法打开飞书开放平台后台，请手动访问";
+    }
+    if (!mountedRef.current) return;
+    if (openError) {
+      setNoticeText(null);
+      setErrorText(copied ? `${openError}（助理名称已复制到剪贴板）` : openError);
+      return;
+    }
+    if (nameToCopy && !copied) {
+      setNoticeText("正在打开飞书后台（复制助理名称失败，请手动输入）");
+      return;
+    }
+    setNoticeText(copied ? "已复制助理名称，正在打开飞书后台" : "正在打开飞书后台");
+  }, [assistantName, binding, onCopyText, onOpenExternalUrl, targetKind]);
 
   const handlePatch = useCallback(async (patch: Parameters<typeof updateMobileFeishuBotBinding>[1]) => {
     if (!binding) return;
@@ -188,7 +271,10 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
       if (!mountedRef.current) return;
       setBinding(res.binding); onBindingChangeRef.current?.(res.binding);
     } catch (err) {
-      if (mountedRef.current) setErrorText(err instanceof Error && err.message.trim() ? err.message.trim() : "保存飞书机器人设置失败");
+      if (mountedRef.current) {
+        setNoticeText(null);
+        setErrorText(err instanceof Error && err.message.trim() ? err.message.trim() : "保存飞书机器人设置失败");
+      }
     } finally { if (mountedRef.current) setBusy(null); }
   }, [apiOptions, binding]);
 
@@ -200,7 +286,10 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
       if (!mountedRef.current) return;
       setRevokeOpen(false); setBinding(null); onBindingChangeRef.current?.(null); setNoticeText("已解除飞书机器人绑定");
     } catch (err) {
-      if (mountedRef.current) setErrorText(err instanceof Error && err.message.trim() ? err.message.trim() : "解除绑定失败，请重试");
+      if (mountedRef.current) {
+        setNoticeText(null);
+        setErrorText(err instanceof Error && err.message.trim() ? err.message.trim() : "解除绑定失败，请重试");
+      }
     } finally { if (mountedRef.current) setBusy(null); }
   }, [apiOptions, binding]);
 
@@ -249,7 +338,7 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
           <Text numberOfLines={2} style={{ fontFamily: fonts.body, fontSize: 12, color: p.muted }}>
             {binding
               ? (binding.appIdHint ? `应用标识 ${binding.appIdHint}` : "独立收发该助理的飞书私聊与群聊消息")
-              : `为「${assistantName.trim() || "当前助理"}」绑定独立飞书机器人，支持私聊与项目群协同`}
+              : `为「${assistantName.trim() || (targetKind === "main" ? "主助理" : "当前助理")}」绑定独立飞书机器人，支持私聊与项目群协同`}
           </Text>
         </View>
       </View>
@@ -263,7 +352,7 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
               <MaterialCommunityIcons name="chevron-down" size={18} color={p.muted} />
             </Pressable>
             <PocketButton size="sm" icon="qrcode-scan" loading={busy === "provision"} disabled={busy !== null}
-              a11y="为该助理申请飞书 Bot" onPress={() => void startProvision()}>为该助理申请飞书 Bot</PocketButton>
+              a11y="为该助理申请飞书 Bot" onPress={() => { onProvisionStart?.(); void startProvision(); }}>为该助理申请飞书 Bot</PocketButton>
           </View>
           {attempt ? (
             <View testID="mobile-feishu-qr-stage" style={[styles.subBox, { backgroundColor: p.surface, borderColor: p.divider }]}>
@@ -275,7 +364,16 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
                 </View>
               ) : null}
               <View style={styles.actionRow}>
-                {safeQrUrl ? <PocketButton size="sm" grow icon="open-in-new" onPress={() => void (onOpenExternalUrl ?? openUrlDefault)(safeQrUrl)}>前往飞书确认</PocketButton> : null}
+                {safeQrUrl ? (
+                  <PocketButton size="sm" grow icon="open-in-new" onPress={() => {
+                    void Promise.resolve((onOpenExternalUrl ?? openUrlDefault)(safeQrUrl)).catch((err) => {
+                      if (mountedRef.current) {
+                        setNoticeText(null);
+                        setErrorText(err instanceof Error && err.message.trim() ? err.message.trim() : "无法打开飞书授权页面，请手动扫码");
+                      }
+                    });
+                  }}>前往飞书确认</PocketButton>
+                ) : null}
                 {demo ? <PocketButton size="sm" variant="soft" onPress={() => void pollOnce(attempt.id)}>模拟扫码完成</PocketButton> : null}
                 <PocketButton size="sm" variant="ghost" onPress={() => { const id = attemptIdRef.current; attemptIdRef.current = null; setAttempt(null); if (id) void cancelMobileFeishuBotProvision(id, apiOptions); }}>取消</PocketButton>
               </View>
@@ -293,7 +391,11 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
             </View>
             <View style={styles.actionRow}>
               <PocketButton size="sm" variant="soft" icon="refresh" loading={busy === "sync"} disabled={busy !== null}
-                a11y="同步飞书资料" onPress={() => void handleSync(drift?.hasNameDrift ? "pull_to_assistant" : "probe")}>同步飞书资料</PocketButton>
+                a11y="刷新飞书资料" onPress={() => void handleSync("probe")}>刷新飞书资料</PocketButton>
+              {drift?.hasNameDrift && binding.feishuName?.trim() ? (
+                <PocketButton size="sm" variant="ghost" icon="swap-horizontal" loading={busy === "sync"} disabled={busy !== null}
+                  a11y="同步飞书资料" onPress={() => void handleSync("pull_to_assistant")}>用飞书名覆盖本地</PocketButton>
+              ) : null}
               <PocketButton size="sm" variant="ghost" icon="open-in-new" disabled={busy !== null}
                 a11y="飞书后台修改头像" onPress={() => void handleOpenConsole()}>飞书后台修改头像</PocketButton>
             </View>

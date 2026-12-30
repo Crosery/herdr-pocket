@@ -101,6 +101,20 @@ export function formatMobileTransportFpsBadge(
   return transportPillText;
 }
 
+/**
+ * Primitive snapshot signature for mobile portal transport polling so unchanged 1Hz polls
+ * skip React re-renders completely instead of churning the entire modal on Hermes.
+ */
+export function buildMobileTransportSignature(transport: {
+  kind: string;
+  isDirect: boolean;
+  label: string;
+  rttMs?: number | null;
+}): string {
+  const rtt = typeof transport.rttMs === "number" && Number.isFinite(transport.rttMs) ? Math.round(transport.rttMs) : "";
+  return `${transport.kind}:${transport.isDirect ? 1 : 0}:${transport.label}:${rtt}`;
+}
+
 export interface MobilePointerTargetInput {
   controlMode: "trackpad" | "touch" | "view";
   cursor: { nx: number; ny: number };

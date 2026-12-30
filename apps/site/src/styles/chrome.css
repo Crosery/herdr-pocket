@@ -96,13 +96,13 @@
 }
 
 .nav-links a:hover {
-  color: var(--tone);
-  background: var(--surface-subtle);
+  color: var(--brand);
+  background: var(--brand-soft);
 }
 
 .nav-links a.is-current {
-  color: var(--ink);
-  background: var(--surface-subtle);
+  color: var(--brand);
+  background: var(--brand-soft);
 }
 
 .nav-actions {
@@ -215,7 +215,7 @@
     padding: 6px clamp(16px, 4vw, 30px) 14px;
     border-radius: 0;
     background: var(--sheet);
-    box-shadow: 0 12px 24px -16px #21162740;
+    box-shadow: 0 12px 24px -16px rgba(22, 27, 34, 0.22);
     border-bottom: 1px solid var(--edge);
     transform: none;
     gap: 0;
@@ -228,7 +228,7 @@
     font-size: 16px;
     gap: 16px;
     min-height: 50px;
-    border-top: 1px solid #35192214;
+    border-top: 1px solid var(--line);
     border-radius: 0;
     width: 100%;
     background: transparent;
@@ -270,9 +270,9 @@
 /* ==================== Minimal editorial footer ==================== */
 .footer {
   margin-top: 28px;
-  border-top: 1px solid var(--line);
+  border-top: 1px solid var(--paper-line);
   padding: 32px 0 42px;
-  background: var(--surface-subtle);
+  background: var(--paper-warm);
   overflow-wrap: anywhere;
 }
 

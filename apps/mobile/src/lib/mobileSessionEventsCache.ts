@@ -149,26 +149,46 @@ let globalEpoch = 0;
 let epochSeq = 0;
 let keyEpochFloor = 0;
 let agentEpochFloor = 0;
+let activeServerScope = "";
 let customFetcher: MobileSessionEventsFetcher | null = null;
 
 function normPart(v: string | null | undefined): string {
   return typeof v === "string" ? v.trim() : "";
 }
 
+function normServerScope(serverUrl?: string | null): string {
+  const raw = normPart(serverUrl).toLowerCase().replace(/\/+$/, "");
+  return raw;
+}
+
+/** Isolates cached session history by normalized server URL so account/server switches never collide. */
+export function setMobileSessionEventsCacheScope(serverUrl: string | null | undefined): void {
+  activeServerScope = normServerScope(serverUrl);
+}
+
+export function getMobileSessionEventsCacheScope(): string {
+  return activeServerScope;
+}
+
+function resolveScope(serverUrl?: string | null): string {
+  return serverUrl !== undefined ? normServerScope(serverUrl) : activeServerScope;
+}
+
 function makeCacheKey(
   agentKey: string,
   sub?: string | null,
   sessionKey?: string | null,
+  serverUrl?: string | null,
 ): string | null {
   const ak = normPart(agentKey);
   if (!ak) return null;
-  return `${ak}\u0000${normPart(sub)}\u0000${normPart(sessionKey)}`;
+  return `${resolveScope(serverUrl)}\u0000${ak}\u0000${normPart(sub)}\u0000${normPart(sessionKey)}`;
 }
 
-function makeAgentPrefix(agentKey: string, sub?: string | null): string | null {
+function makeAgentPrefix(agentKey: string, sub?: string | null, serverUrl?: string | null): string | null {
   const ak = normPart(agentKey);
   if (!ak) return null;
-  return `${ak}\u0000${normPart(sub)}\u0000`;
+  return `${resolveScope(serverUrl)}\u0000${ak}\u0000${normPart(sub)}\u0000`;
 }
 
 function getKeyEpoch(key: string): number {
@@ -276,12 +296,14 @@ export function getCachedMobileSessionEvents(
   agentKey: string,
   sub?: string | null,
   sessionKey?: string | null,
+  serverUrl?: string | null,
 ): CachedMobileSessionEntry | null {
   const ak = normPart(agentKey);
   if (!ak) return null;
+  const scope = resolveScope(serverUrl);
   const subNorm = normPart(sub);
   const skNorm = normPart(sessionKey);
-  const exactKey = `${ak}\u0000${subNorm}\u0000${skNorm}`;
+  const exactKey = `${scope}\u0000${ak}\u0000${subNorm}\u0000${skNorm}`;
   const exact = cache.get(exactKey);
   if (exact) {
     cache.delete(exactKey);
@@ -289,7 +311,7 @@ export function getCachedMobileSessionEvents(
     return exact;
   }
   if (!skNorm && !subNorm) {
-    const prefix = `${ak}\u0000\u0000`;
+    const prefix = `${scope}\u0000${ak}\u0000\u0000`;
     let bestKey: string | null = null;
     let bestEntry: CachedMobileSessionEntry | null = null;
     for (const [k, entry] of cache) {
@@ -314,9 +336,9 @@ export function setCachedMobileSessionEvents(
   sessionKey: string | null | undefined,
   events: readonly ConvEvent[],
   olderCursor?: string | null,
-  opts?: { more?: boolean; nowMs?: number },
+  opts?: { more?: boolean; nowMs?: number; serverUrl?: string | null },
 ): void {
-  const key = makeCacheKey(agentKey, sub, sessionKey);
+  const key = makeCacheKey(agentKey, sub, sessionKey, opts?.serverUrl);
   if (!key) return;
   const prev = cache.get(key);
   const clamped = sliceTailAtPosBoundary(events, MOBILE_SESSION_CACHE_MAX_EVENTS);
@@ -358,12 +380,14 @@ export function invalidateMobileSessionCache(
   agentKey: string,
   sub?: string | null,
   sessionKey?: string | null,
+  serverUrl?: string | null,
 ): void {
   const ak = normPart(agentKey);
   if (!ak) return;
+  const scope = resolveScope(serverUrl);
   const skNorm = normPart(sessionKey);
   if (skNorm) {
-    const key = makeCacheKey(ak, sub, skNorm);
+    const key = makeCacheKey(ak, sub, skNorm, scope);
     if (key) {
       cache.delete(key);
       recentPrefetchAt.delete(key);
@@ -371,8 +395,8 @@ export function invalidateMobileSessionCache(
     }
     return;
   }
-  bumpAgentEpoch(ak);
-  const prefix = sub !== undefined ? makeAgentPrefix(ak, sub) : `${ak}\u0000`;
+  bumpAgentEpoch(`${scope}\u0000${ak}`);
+  const prefix = sub !== undefined ? makeAgentPrefix(ak, sub, scope) : `${scope}\u0000${ak}\u0000`;
   if (!prefix) return;
   for (const k of [...cache.keys()]) {
     if (k.startsWith(prefix)) {
@@ -453,14 +477,16 @@ export function prefetchMobileSessionEvents(
   const subNorm = normPart(opts?.sub);
   const skNorm = normPart(sessionKey);
   if (!ak || !did) return Promise.resolve(false);
-  const key = `${ak}\u0000${subNorm}\u0000${skNorm}`;
+  const scope = resolveScope();
+  const key = `${scope}\u0000${ak}\u0000${subNorm}\u0000${skNorm}`;
+  const agentEpochKey = `${scope}\u0000${ak}`;
   const nowFn = opts?.nowMs ?? Date.now;
   const now = nowFn();
 
   const existingInflight = inflightPrefetches.get(key);
   if (existingInflight) return existingInflight;
 
-  const cached = getCachedMobileSessionEvents(ak, subNorm || null, skNorm || null);
+  const cached = getCachedMobileSessionEvents(ak, subNorm || null, skNorm || null, scope);
   if (cached && now - cached.updatedAt < MOBILE_SESSION_PREFETCH_TTL_MS) {
     return Promise.resolve(false);
   }
@@ -473,7 +499,7 @@ export function prefetchMobileSessionEvents(
   }
 
   const startGlobalEpoch = globalEpoch;
-  const startAgentEpoch = getAgentEpoch(ak);
+  const startAgentEpoch = getAgentEpoch(agentEpochKey);
   const startKeyEpoch = getKeyEpoch(key);
   recentPrefetchAt.set(key, now);
   activePrefetchCount += 1;
@@ -487,7 +513,7 @@ export function prefetchMobileSessionEvents(
     .then((res) => {
       if (
         globalEpoch !== startGlobalEpoch ||
-        getAgentEpoch(ak) !== startAgentEpoch ||
+        getAgentEpoch(agentEpochKey) !== startAgentEpoch ||
         getKeyEpoch(key) !== startKeyEpoch
       ) {
         return false;
@@ -503,9 +529,10 @@ export function prefetchMobileSessionEvents(
       setCachedMobileSessionEvents(ak, subNorm || null, resSk, resEvents, nextCursor, {
         more: Boolean(res.more),
         nowMs: completedAt,
+        serverUrl: scope,
       });
       if (resSk && !skNorm) {
-        recentPrefetchAt.set(`${ak}\u0000${subNorm}\u0000${resSk}`, completedAt);
+        recentPrefetchAt.set(`${scope}\u0000${ak}\u0000${subNorm}\u0000${resSk}`, completedAt);
       }
       return true;
     })

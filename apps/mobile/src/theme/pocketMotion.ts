@@ -19,8 +19,16 @@ export const POCKET_MOTION_MS = {
   swap: 160,
   fadeIn: 210,
   morph: 250,
+  avatarCrossfade: 300,
+  disclosureRotate: 220,
   calmDotCycle: 1950,
   calmDotStagger: 150,
+} as const;
+
+export const POCKET_PRESS_SCALE = {
+  card: 0.95,
+  primary: 0.9,
+  microIcon: 0.85,
 } as const;
 
 export const POCKET_SPRING = {
@@ -62,6 +70,138 @@ export function resolveTactilePressScale(
   if (!pressed || reducedMotion) return 1;
   if (!Number.isFinite(pressedScale)) return 0.96;
   return Math.min(1, Math.max(0.85, pressedScale));
+}
+
+/** Resolves crisp 0° <-> 90° disclosure chevron rotation angle. */
+export function resolveDisclosureRotationDeg(expanded: boolean): number {
+  return expanded ? 90 : 0;
+}
+
+export interface SpringSpec {
+  readonly stiffness: number;
+  readonly damping: number;
+  readonly mass: number;
+}
+
+export interface InterruptibleSpringState {
+  readonly value: number;
+  readonly velocity: number;
+  readonly target: number;
+  readonly settled: boolean;
+}
+
+export interface MotionRect {
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+}
+
+export const POCKET_SHARED_AXIS_OFFSET_PT = 28;
+const SPRING_SETTLE_POS_EPS = 0.001;
+const SPRING_SETTLE_VEL_EPS = 0.01;
+const SPRING_MAX_DT_SEC = 1 / 30;
+
+/**
+ * Advances a critically/under-damped spring by `dtSec` while preserving position & velocity
+ * across mid-flight target reversals (Apple Fluid Interfaces / interruptible drawer contract).
+ */
+export function stepInterruptibleSpring(
+  state: InterruptibleSpringState,
+  spec: SpringSpec,
+  dtSec: number,
+  reducedMotion = false,
+): InterruptibleSpringState {
+  if (reducedMotion) {
+    return { value: state.target, velocity: 0, target: state.target, settled: true };
+  }
+  const dt = Math.min(SPRING_MAX_DT_SEC, Math.max(0, Number.isFinite(dtSec) ? dtSec : 0));
+  if (dt === 0) return state;
+  const displacement = state.value - state.target;
+  const force = -spec.stiffness * displacement - spec.damping * state.velocity;
+  const accel = force / Math.max(0.1, spec.mass);
+  const nextVelocity = state.velocity + accel * dt;
+  const nextValue = state.value + nextVelocity * dt;
+  const settled =
+    Math.abs(nextValue - state.target) <= SPRING_SETTLE_POS_EPS &&
+    Math.abs(nextVelocity) <= SPRING_SETTLE_VEL_EPS;
+  return settled
+    ? { value: state.target, velocity: 0, target: state.target, settled: true }
+    : { value: nextValue, velocity: nextVelocity, target: state.target, settled: false };
+}
+
+/** Retargets an active spring mid-flight without resetting position or velocity (zero jump). */
+export function retargetInterruptibleSpring(
+  state: InterruptibleSpringState,
+  nextTarget: number,
+  reducedMotion = false,
+): InterruptibleSpringState {
+  if (reducedMotion) {
+    return { value: nextTarget, velocity: 0, target: nextTarget, settled: true };
+  }
+  return {
+    value: state.value,
+    velocity: state.velocity,
+    target: nextTarget,
+    settled: false,
+  };
+}
+
+/**
+ * Anchors a sheet/popover entrance & exit transform to the triggering button rect
+ * (`progress` in [0, 1], with 0pt displacement under `reducedMotion`).
+ */
+export function resolveTriggerOriginTransform(opts: {
+  readonly progress: number;
+  readonly originRect?: MotionRect | null;
+  readonly targetRect: MotionRect;
+  readonly reducedMotion: boolean;
+}): { readonly translateX: number; readonly translateY: number; readonly scale: number; readonly opacity: number } {
+  const p = Math.max(0, Math.min(1, Number.isFinite(opts.progress) ? opts.progress : 0));
+  if (opts.reducedMotion) {
+    return { translateX: 0, translateY: 0, scale: 1, opacity: p >= 0.5 ? 1 : 0 };
+  }
+  const inv = 1 - p;
+  if (!opts.originRect) {
+    return { translateX: 0, translateY: Number((inv * 24).toFixed(3)), scale: Number((0.96 + 0.04 * p).toFixed(4)), opacity: Number(p.toFixed(4)) };
+  }
+  const originCx = opts.originRect.x + opts.originRect.width / 2;
+  const originCy = opts.originRect.y + opts.originRect.height / 2;
+  const targetCx = opts.targetRect.x + opts.targetRect.width / 2;
+  const targetCy = opts.targetRect.y + opts.targetRect.height / 2;
+  // Cap raw travel distance so distant corners glide naturally from trigger direction without harsh fling.
+  const dx = Math.max(-72, Math.min(72, originCx - targetCx));
+  const dy = Math.max(-96, Math.min(96, originCy - targetCy));
+  return {
+    translateX: Number((dx * inv).toFixed(3)),
+    translateY: Number((dy * inv).toFixed(3)),
+    scale: Number((0.92 + 0.08 * p).toFixed(4)),
+    opacity: Number(Math.min(1, p * 1.15).toFixed(4)),
+  };
+}
+
+/**
+ * Material 3 Shared-Axis directional transform: forward (`+1`) vs back (`-1`) travel along
+ * opposite vectors so navigation hierarchy is spatially unmistakable; `0pt` under `reducedMotion`.
+ */
+export function resolveSharedAxisTransform(opts: {
+  readonly progress: number;
+  readonly direction: 1 | -1;
+  readonly phase: "enter" | "exit";
+  readonly axis?: "x" | "y";
+  readonly reducedMotion: boolean;
+}): { readonly translateX: number; readonly translateY: number; readonly opacity: number } {
+  const p = Math.max(0, Math.min(1, Number.isFinite(opts.progress) ? opts.progress : 0));
+  const opacity = opts.phase === "enter" ? Number(p.toFixed(4)) : Number((1 - p).toFixed(4));
+  if (opts.reducedMotion) return { translateX: 0, translateY: 0, opacity };
+  const rawShift =
+    opts.phase === "enter"
+      ? opts.direction * POCKET_SHARED_AXIS_OFFSET_PT * (1 - p)
+      : -opts.direction * POCKET_SHARED_AXIS_OFFSET_PT * p;
+  const shift = Number(rawShift.toFixed(3));
+  return opts.axis === "y"
+    ? { translateX: 0, translateY: shift, opacity }
+    : { translateX: shift, translateY: 0, opacity };
 }
 
 type ReducedMotionA11y = {

@@ -1,3 +1,4 @@
+import { hasPromptEvidence, promptStatus } from "../lib/agentPromptEvidence";
 import { useMemo } from "react";
 import { incidentForReview, sessionExtras } from "@herdr-pocket/protocol";
 import { ackAssistantIncident, assistantStore } from "../lib/assistant";
@@ -19,7 +20,7 @@ export function useWebSessionInbox() {
     const scope = saved && (devices[saved]?.kind === "host" || agentsMap[saved]) ? saved : null;
     const all = allAgents(agentsMap).filter(a => !a.isShell && !a.dormant && !a.exitedToShell);
     const online = all.filter(a => devices[a.deviceId]?.online && (!scope || a.deviceId === scope));
-    const blocked = online.filter(a => a.status === "blocked");
+    const blocked = online.filter(a => promptStatus(a) === "blocked");
     const candidates: NeedsYouItem[] = projects ? buildLocalNeedsYouFallback().items : [];
     for (const item of timeline) {
       const action = item.action;
@@ -33,7 +34,7 @@ export function useWebSessionInbox() {
     }
     if (overview) candidates.push(...overview.items);
     const extras = sessionExtras(candidates, all, blocked, timeline, scope)
-      .filter(row => row.source !== "agent_blocked" || online.some(a => a.key === row.agentKey));
+      .filter(row => row.source !== "agent_blocked" || online.some(a => a.key === row.agentKey && (a.errored || hasPromptEvidence(a))));
     return { extras, count: extras.length + blocked.length };
   }, [agentsMap, devices, saved, timeline, overview, projects]);
 }

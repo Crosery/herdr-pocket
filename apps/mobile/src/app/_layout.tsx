@@ -3,7 +3,7 @@ import { BrowserLinkBoundary } from "../components/BrowserLinkBoundary";
 import { memo, useEffect, useMemo, type ComponentProps } from "react";
 import { Platform, View } from "react-native";
 import * as Linking from "expo-linking";
-import { router, Stack, usePathname, useSegments, type ErrorBoundaryProps } from "expo-router";
+import { Stack, usePathname, useSegments, type ErrorBoundaryProps } from "expo-router";
 import { parseTeaInviteLink } from "@herdr-pocket/protocol";
 import { StatusBar } from "expo-status-bar";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -32,6 +32,7 @@ import { recordLastObservedIncomingUrl, useTeaHouse } from "../lib/teaHouse";
 import { TEA_SCAN_TARGET_ROUTE, normalizeMobileTeaInviteUrl } from "../lib/teaHouseHelpers";
 import { syncNativeVoice } from "../lib/voice";
 import { ensureMobileQueueWatcher } from "../lib/chatQueue";
+import { useMobileRouterBridge, useMobileRouterReady } from "../lib/routerReadiness";
 
 SplashScreen.preventAutoHideAsync().catch(() => undefined);
 
@@ -83,6 +84,7 @@ function useRelayLink() {
 /** Global deep-link listener for Tea House invite links from ANY tab or cold start. */
 function useGlobalTeaInviteDeepLinks() {
   const pendingOpenTeaHouseTab = useTeaHouse((s) => s.pendingOpenTeaHouseTab);
+  const { ready: routerReady, safeReplace } = useMobileRouterReady();
 
   useEffect(() => {
     let cancelled = false;
@@ -92,9 +94,10 @@ function useGlobalTeaInviteDeepLinks() {
       const normalized = normalizeMobileTeaInviteUrl(rawUrl);
       if (!parseTeaInviteLink(normalized)) return;
       const outcome = useTeaHouse.getState().receiveIncomingInviteUrl(normalized);
-      if (outcome === "queued") {
-        useTeaHouse.getState().consumePendingOpenTeaHouseTab();
-        router.replace(TEA_SCAN_TARGET_ROUTE);
+      if (outcome === "queued" && routerReady) {
+        if (safeReplace(TEA_SCAN_TARGET_ROUTE)) {
+          useTeaHouse.getState().consumePendingOpenTeaHouseTab();
+        }
       }
     };
     void Linking.getInitialURL()
@@ -109,18 +112,19 @@ function useGlobalTeaInviteDeepLinks() {
       cancelled = true;
       sub.remove();
     };
-  }, []);
+  }, [routerReady, safeReplace]);
 
   useEffect(() => {
-    if (!pendingOpenTeaHouseTab) return;
-    if (useTeaHouse.getState().consumePendingOpenTeaHouseTab()) {
-      router.replace(TEA_SCAN_TARGET_ROUTE);
+    if (!pendingOpenTeaHouseTab || !routerReady) return;
+    if (safeReplace(TEA_SCAN_TARGET_ROUTE)) {
+      useTeaHouse.getState().consumePendingOpenTeaHouseTab();
     }
-  }, [pendingOpenTeaHouseTab]);
+  }, [pendingOpenTeaHouseTab, routerReady, safeReplace]);
 }
 
 /** Isolated side-effect controller so route/alert/relay store changes never re-render the root Stack. */
 const RootServices = memo(function RootServices() {
+  useMobileRouterBridge();
   useRelayLink();
   useRoutePageTelemetry();
   useGlobalTeaInviteDeepLinks();

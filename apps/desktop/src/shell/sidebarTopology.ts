@@ -1,3 +1,4 @@
+import { promptStatus } from "../lib/agentPromptEvidence";
 import type { Agent, Device, SpaceInfo } from "@herdr-pocket/protocol";
 import { agentSpace, agentTitle, type SidebarAgentGrouping, type SidebarStyleScheme } from "../lib/store";
 import { GROUP_RANK, LIST_GROUPS, lastChange, listGroup, type ListGroup } from "./agentInfo";
@@ -11,8 +12,7 @@ import {
   type ShellTab,
 } from "./shellStore";
 
-export type TopologyAgentLike = AgentSpaceRef &
-  Partial<Pick<Agent, "key" | "name" | "title" | "localId" | "harness" | "status" | "isShell">>;
+export type TopologyAgentLike = AgentSpaceRef & Partial<Agent>;
 
 export interface PaneTopologyEntry {
   paneId: string;
@@ -288,7 +288,7 @@ export function computeWorkspaceTopology(
       const paneIndex = idx + 1;
       const { title, agent } = paneEntryTitle(leaf.content, lookupAgent, spaceName);
       const agentKey = leaf.content.kind === "agent" ? leaf.content.agentKey : null;
-      const status = agent?.status ?? null;
+      const status = agent?.status ? promptStatus(agent) : null;
       const isFocused = leaf.id === focusedLeaf.id;
       if (isFocused && focusedPaneId === null) focusedPaneId = leaf.id;
       if (status === "blocked") hasBlocked = true;

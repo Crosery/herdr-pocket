@@ -9,8 +9,12 @@ import { timeZone, zonedParts } from "./timezone.ts";
 export const MAX_SAY = 90;
 export const MAX_KEEP = 600;
 export const MAX_WAKE_SAY = 60;
+export const MAX_EXTERNAL_IM_WAKE_CHARS = 180;
 export const MAX_WAKE_DETAILS = 300;
 export const MAX_WAKE_MEMORY_ENTRIES = 2;
+
+const WAKE_DECISION_CLAUSE_RE =
+  /(?:[?？]|是否|要不要|能不能|必须本人|需本人|请(?:先)?(?:确认|决定|拍板|批准|审批|回复)|等你(?:确认|决定|拍板|批准)|批准|放行|回滚|删掉|删除)/;
 
 export interface ParsedWakeMemory {
   fact: string;
@@ -198,16 +202,28 @@ export function speakable(s: string): string {
   return oneLine(noEmoji(stripMd(s).replace(/^\s*[-•·]\s+/gm, "")));
 }
 
-/** Cuts at the last sentence end within `max` characters; the rest is returned, not dropped. */
+/**
+ * Cuts at the last complete sentence end within `max` characters; the rest is returned, not dropped.
+ * Prefers full sentence endings (`。！？!?`) over clause separators (`；;，,`), and replaces a
+ * trailing clause separator with `。` so callers never receive a dangling semicolon half-sentence.
+ */
 export function cutAtSentence(s: string, max: number): [string, string] {
   const chars = Array.from(s);
   if (chars.length <= max) return [s, ""];
   const head = chars.slice(0, max);
   let at = -1;
   for (let i = head.length - 1; i > 0; i--) {
-    if (SENTENCE_END.includes(head[i]!) || head[i] === "；" || head[i] === ";") {
+    if (SENTENCE_END.includes(head[i]!)) {
       at = i;
       break;
+    }
+  }
+  if (at < 0) {
+    for (let i = head.length - 1; i > 0; i--) {
+      if (head[i] === "；" || head[i] === ";") {
+        at = i;
+        break;
+      }
     }
   }
   if (at < 0) {
@@ -219,7 +235,41 @@ export function cutAtSentence(s: string, max: number): [string, string] {
     }
   }
   if (at < 0) return [`${head.join("")}…`, chars.slice(max).join("").trim()];
-  return [chars.slice(0, at + 1).join("").trim(), chars.slice(at + 1).join("").trim()];
+  const rawHead = chars.slice(0, at + 1).join("").trim();
+  const cleanHead = /[;；,，]$/.test(rawHead) ? `${rawHead.slice(0, -1)}。` : rawHead;
+  return [cleanHead, chars.slice(at + 1).join("").trim()];
+}
+
+/**
+ * Separates wake rendering into:
+ * - `spokenText`: TTS-safe short line (`<= MAX_WAKE_SAY`), elevating the concrete decision
+ *   clause when `verdict === "decide"` so voice & short cards never lose the question.
+ * - `externalImText`: complete, concise, non-private external IM summary built strictly from
+ *   the top summary sentence (NEVER mixing in private `---` details) with zero dangling `;`/`；`.
+ * - `overflowForDetails`: remainder of the top summary sentence moved into local `details`.
+ */
+export function renderWakeChannelTexts(
+  verdict: WakeVerdict,
+  topSentence: string,
+): { spokenText: string; externalImText: string; overflowForDetails: string } {
+  const clean = filterTalk(speakable(topSentence));
+  if (!clean) return { spokenText: "", externalImText: "", overflowForDetails: "" };
+
+  const [extHead] = cutAtSentence(clean, MAX_EXTERNAL_IM_WAKE_CHARS);
+  const externalImText = /[;；,，]$/.test(extHead) ? `${extHead.slice(0, -1)}。` : extHead;
+
+  const [head, over] = cutAtSentence(clean, MAX_WAKE_SAY);
+  if (
+    verdict === "decide" &&
+    over &&
+    !WAKE_DECISION_CLAUSE_RE.test(head) &&
+    WAKE_DECISION_CLAUSE_RE.test(over)
+  ) {
+    const [decisionSpoken, decisionTail] = cutAtSentence(over, MAX_WAKE_SAY);
+    const overflowForDetails = [head, decisionTail].filter((x) => x.trim()).join("\n");
+    return { spokenText: decisionSpoken, externalImText, overflowForDetails };
+  }
+  return { spokenText: head, externalImText, overflowForDetails: over };
 }
 
 function capBlock(s: string, max: number): string {
@@ -298,6 +348,10 @@ export interface ParsedWakeResult {
 }
 
 export interface ParsedWakeWithMemories extends ParsedWakeResult {
+  /** Short TTS-ready line (<= MAX_WAKE_SAY, zero dangling semicolons). */
+  spokenText: string;
+  /** Complete, concise external IM line rendered strictly from top summary (never includes `---` details). */
+  externalImText: string;
   memories: ParsedWakeMemory[];
   taskDoneIds?: string[];
 }
@@ -347,15 +401,20 @@ export function parseWakeWithMemories(raw: string): ParsedWakeWithMemories {
       sentenceLines = [m[2]?.trim() ?? "", ...lines.slice(1)].filter(Boolean);
     }
   }
-  if (known === "skip") return { verdict: "skip", say: "", details: "", memories: [], taskDoneIds: [] };
-  const [say, over] = cutAtSentence(filterTalk(speakable(sentenceLines.join(" "))), MAX_WAKE_SAY);
-  const detailLines = [over, ...below.split("\n")]
+  if (known === "skip") {
+    return { verdict: "skip", say: "", spokenText: "", externalImText: "", details: "", memories: [], taskDoneIds: [] };
+  }
+  const resolvedVerdict: WakeVerdict = known ?? "stopped";
+  const rendered = renderWakeChannelTexts(resolvedVerdict, sentenceLines.join(" "));
+  const detailLines = [rendered.overflowForDetails, ...below.split("\n")]
     .map((l) => l.trim())
     .filter((l) => l && l !== "---")
     .slice(0, 5);
   return {
-    verdict: known ?? "stopped",
-    say,
+    verdict: resolvedVerdict,
+    say: rendered.spokenText,
+    spokenText: rendered.spokenText,
+    externalImText: rendered.externalImText,
     details: clip(detailLines.join("\n"), MAX_WAKE_DETAILS),
     memories,
     taskDoneIds,

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   assistantPhoneStore as phone, hydrateSocialPhoneSnapshot, openAssistantPhoneThread, resetAssistantPhoneSession,
   setAssistantPhoneOpen, updateAssistantPhoneDraft,
@@ -104,7 +106,7 @@ import "/src/styles/radio-pages.css";
 applyAssistantPhonePreviewSeed({open:true,assistants:[{id:"main",name:"助理",roleLabel:"主助理",connectedChannels:[]}]});
 const root=createRoot(document.getElementById("test"));
 flushSync(()=>root.render(h(ToastProvider,null,h(AssistantPhoneSurface,{
-  layout:computeAssistantPhoneLayout(innerWidth,0,true),onOpenConnectionsDrawer:()=>{},
+  layout:computeAssistantPhoneLayout(innerWidth,0,true),
 }))));
 window.skins=BUILTIN_PHONE_SKINS.map(s=>s.id);
 window.run=(id,theme)=>{
@@ -241,5 +243,110 @@ test("compact inbox exposes real entries before scrolling; palette exit keeps fi
     await page.waitFor('!find("phone-clear-account")');
     await click("phone-filter-all",update);
     assert.deepEqual(await page.evalJson("order()"),[update,social]);
+  });
+});
+
+
+const switchEntry = inboxEntry + String.raw`
+import {assistantPhoneStore} from "/src/lib/assistantPhoneState.ts";
+import {openPhone} from "/src/lib/phoneNavigation.ts";
+const picture = "data:image/svg+xml," + encodeURIComponent(
+  '<svg width="180" height="130" xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="seagreen"/></svg>');
+const options = [
+  { id:"main", name:"小羊", roleLabel:"主助理" },
+  { id:"guide", name:"负责跨团队展览接待与预约的协作伙伴", roleLabel:"协作助理" },
+  { id:"design", name:"美术", roleLabel:"协作助理" },
+].map(a => ({...a,connectedChannels:[]}));
+window.prepare = async theme => {
+  await settle();
+  document.documentElement.dataset.theme = theme;
+  flushSync(()=>{
+    applyAssistantPhonePreviewSeed({open:true,assistants:options,accounts:[account],threads:[{
+      ...message, messages:[{ id:"incoming",senderKind:"external",senderName:"伙伴",timeLabel:"下午",
+        text:"展厅入口", attachments:[{id:"map",kind:"image",name:"平面图",dataUrl:picture}] }],
+    }]});
+    openPhone("sources","main");
+    root.render(h(ToastProvider,null,h(AssistantPhoneSurface,{layout:computeAssistantPhoneLayout(innerWidth,0,true)})));
+  });
+  await settle();
+};
+window.geometry = id => {
+  const el=find(id),r=el.getBoundingClientRect(),screen=document.querySelector(".ap-screen").getBoundingClientRect();
+  const x=r.x+r.width/2,y=r.y+r.height/2;
+  return { x,y,w:r.width,h:r.height,
+    hit:r.width>0 && r.height>0 && r.left>=Math.max(screen.left,0) && r.top>=Math.max(screen.top,0) &&
+      r.bottom<=Math.min(screen.bottom,innerHeight) && r.right<=Math.min(screen.right,innerWidth) &&
+      el.contains(document.elementFromPoint(x,y)) };
+};
+window.switchState = () => {
+  const panel=find("phone-switch-page");
+  const screen=document.querySelector(".ap-screen");
+  return {
+    searchVisible:find("assistant-phone-account-search")?.getClientRects().length > 0,
+    inside:screen.contains(panel) && !document.querySelector('[role="listbox"]'),
+    overflow:panel.scrollWidth>panel.clientWidth || panel.firstChild.scrollWidth>panel.firstChild.clientWidth,
+    selected:panel.querySelector('[aria-pressed="true"]')?.dataset.testid,
+    missed:Array.from(screen.querySelectorAll("button")).filter(el => el.getClientRects().length &&
+      !geometry(el.dataset.testid).hit).map(el=>el.dataset.testid),
+  };
+};
+window.activePhone = () => assistantPhoneStore.get().activeAssistantId;
+`;
+
+test("identity choices, attachment and back actions stay in the phone without crushing account search", async t => {
+  await runRendererProbe(t, { entry:switchEntry, entries:["src/components/AssistantPhoneSurface.tsx"] }, async page => {
+    const click = async (id: string) => {
+      const r = await page.evalJson(`settle().then(()=>geometry(${JSON.stringify(id)}))`);
+      assert.ok(r.hit, id + ": " + JSON.stringify(r));
+      for (const type of ["mouseMoved","mousePressed","mouseReleased"])
+        await page.send("Input.dispatchMouseEvent",{type,x:r.x,y:r.y,button:"left",clickCount:1});
+      await page.evalJson("settle()");
+    };
+    const capture = async (name: string) => {
+      const dir = process.env.PHONE_SCREENSHOT_DIR;
+      if (!dir) return;
+      const clip = await page.evalJson(`(() => {
+        const {x,y,width,height} = find("assistant-phone-shell").getBoundingClientRect();
+        return {x,y,width,height,scale:1};
+      })()`);
+      const shot = await page.send("Page.captureScreenshot", {format:"png",clip});
+      writeFileSync(join(dir,name+".png"),Buffer.from(shot.data,"base64"));
+    };
+    const trigger = "phone-switch-trigger", search = "assistant-phone-account-search";
+    const draft = "项目组";
+    for (const [width,height] of [[1440,900],[820,420],[390,700]]) for (const theme of ["light","dark"]) {
+      const label = `${width}-${theme}`;
+      await page.setViewport(width,height);
+      await page.evalJson(`prepare("${theme}")`);
+      await click(search);
+      await page.send("Input.insertText",{text:draft});
+      await page.waitFor(`find("${search}").value==="${draft}"`);
+      const before = await page.evalJson(`geometry("${search}")`);
+      assert.ok(await page.evalJson(`find("phone-source-account-port").getBoundingClientRect().bottom <=
+        find("phone-source-hub").getBoundingClientRect().bottom`),label+" first account clipped");
+      await capture(label+"-sources");
+      await click(trigger);
+      const expected = {searchVisible:false,inside:true,overflow:false,selected:"phone-switch-to-main",missed:[]};
+      assert.deepEqual(await page.evalJson("switchState()"),expected,label);
+      await capture(label+"-switch");
+      await click("phone-switch-back");
+      assert.equal(await page.evalJson(`find("${search}").value`),draft);
+      assert.deepEqual(await page.evalJson(`geometry("${search}")`),before);
+      await click(trigger);
+      await click("phone-switch-to-guide");
+      assert.equal(await page.evalJson("activePhone()"),"guide");
+      assert.equal(await page.evalJson('!!find("phone-switch-page") || !!find("assistant-phone-subscriptions")'),false);
+      await click(trigger);
+      assert.deepEqual(await page.evalJson("switchState()"),{...expected,selected:"phone-switch-to-guide"},label);
+      await click("phone-switch-to-main");
+      assert.equal(await page.evalJson("activePhone()"),"main");
+      await click("assistant-phone-row-thread");
+      await click("assistant-phone-img-map");
+      assert.equal(await page.evalJson('find("assistant-phone-shell").contains(find("phone-image-preview"))'),true);
+      await capture(label+"-picture");
+      await click("phone-image-back");
+      assert.equal(await page.evalJson('geometry("assistant-phone-reply-input").hit'),true);
+      await click("assistant-phone-back-btn");
+    }
   });
 });

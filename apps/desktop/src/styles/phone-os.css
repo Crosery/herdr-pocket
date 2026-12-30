@@ -9,7 +9,6 @@
   min-width:0; min-height:0; flex:1 1 0; display:flex; flex-direction:column;
   overflow:hidden; color:var(--ap-ink); font-size:13px; line-height:1.45;
 }
-.ap-page { animation:ap-route-in 210ms cubic-bezier(.19,.9,.3,1) both }
 .ap-page-head {
   display:flex; align-items:center; flex:none; gap:4px; box-sizing:border-box;
   min-height:40px; border-bottom:1px solid var(--ap-line); padding:3px 10px;
@@ -83,7 +82,6 @@
 }
 @container assistant-stage (max-width: 920px) { .ap-arrival { display:none; } }
 @keyframes ap-arrive { 0%,100% { opacity:0; transform:translateX(-6px); } 12%,80% { opacity:1; transform:none; } }
-@keyframes ap-route-in { from { opacity:0; transform:translateX(9px); } }
 .ap-page .ap-msg:last-child { animation:ap-message-in 160ms ease-out both; }
 @keyframes ap-message-in { from { opacity:0; transform:translateY(6px); } }
 @media (prefers-reduced-motion:reduce) {

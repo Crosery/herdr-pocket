@@ -17,20 +17,36 @@ export interface MobileProductBrandAvatarResolution {
   sourceKind: "live-diy" | "official";
   avatarId: string;
   assetPath: string;
+  customImageUri?: string;
 }
+
+const SAFE_BRAND_CUSTOM_URI_RE =
+  /^(?:data:image\/(?:png|jpe?g|webp|gif);base64,[A-Za-z0-9+/=\s]+|https?:\/\/\S+|file:\/\/\S+)$/i;
 
 /**
  * Pure helper resolving which product/brand avatar Mobile displays for the active assistant/DIY config.
- * Kept React-Native-free via `mobileCompanion` helpers for deterministic unit tests.
+ * Supports `rig.presetId === "custom-upload"` with validated `customImageDataUrl` / `customSourceDataUrl`.
  */
 export function resolveMobileProductBrandAvatarMeta(state: {
   companionId?: string | null;
   lastBuiltInCompanionId?: string | null;
   liveAvatarDiyEnabled?: boolean;
-  liveAvatarRig?: LiveAvatarRigConfigV1 | null;
+  liveAvatarRig?: (LiveAvatarRigConfigV1 & { customImageDataUrl?: string | null; customSourceDataUrl?: string | null }) | null;
+  customImageDataUrl?: string | null;
 }): MobileProductBrandAvatarResolution {
   const activeId = (state.companionId ?? DEFAULT_MOBILE_COMPANION_ID).trim();
   if (state.liveAvatarDiyEnabled && isLiveAvatarId(activeId) && state.liveAvatarRig) {
+    if (state.liveAvatarRig.presetId === "custom-upload") {
+      const candidate = (state.customImageDataUrl ?? state.liveAvatarRig.customImageDataUrl ?? state.liveAvatarRig.customSourceDataUrl ?? "").trim();
+      if (candidate && SAFE_BRAND_CUSTOM_URI_RE.test(candidate)) {
+        return {
+          sourceKind: "live-diy",
+          avatarId: activeId,
+          assetPath: "custom-upload",
+          customImageUri: candidate,
+        };
+      }
+    }
     const preset =
       state.liveAvatarRig.presetId === "custom-upload" ? "cloud-lamb" : state.liveAvatarRig.presetId;
     return {
@@ -88,6 +104,7 @@ export const ProductBrandAvatar = memo(function ProductBrandAvatar({
 
   const source: ImageSourcePropType = useMemo(() => {
     if (meta.sourceKind === "live-diy") {
+      if (meta.customImageUri) return { uri: meta.customImageUri };
       return MOBILE_LIVE_AVATAR_ASSETS[meta.assetPath] ?? MOBILE_BRAND_DEFAULT_AVATAR;
     }
     if (meta.avatarId === DEFAULT_MOBILE_COMPANION_ID) {

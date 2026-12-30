@@ -11,7 +11,8 @@ import { memo, useCallback, useEffect, useMemo, useState, type ComponentProps } 
 import { Pressable, StyleSheet, TextInput, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import { router, type Href } from "expo-router";
+import type { Href } from "expo-router";
+import { mobileRouter as router } from "../lib/routerReadiness";
 import { getOfficialAssistantPluginMeta } from "@herdr-pocket/protocol";
 import { loadAssistant, saveMobilePluginConfig } from "../lib/assistant";
 import {

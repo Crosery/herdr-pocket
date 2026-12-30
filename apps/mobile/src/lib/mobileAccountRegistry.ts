@@ -10,23 +10,171 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import type {
   AccountsListResult,
   AccountSwitchResult,
+  HostQuotaProviderGroup,
+  HostQuotasResult,
   ManagedAccountProvider,
   RegisteredAccountView,
 } from "@herdr-pocket/protocol";
 import { call } from "./relay";
 import { useLive } from "./store";
+import {
+  filterMobileAccountsForGroup,
+  formatMobileAccountDisabledReason,
+  formatMobileAccountQuotaMeta,
+  formatMobileDisambiguatedHostName,
+  formatMobilePctClean,
+  formatUncoveredMobileGroupSubtitle,
+  groupRegisteredAccountsForMobile,
+  resolveMobileBarResetLabel,
+  resolveMobileBlockingLongerWindowCap,
+  resolveMobileGroupCaptureTargets,
+  resolveMobileGroupHostIds,
+  resolveMobileGroupHostLabels,
+  resolveMobileManagedProvider,
+  type MobileCaptureTarget,
+} from "./mobileAccountRegistryModel";
 
 export {
+  filterMobileAccountsForGroup,
+  formatMobileAccountDisabledReason,
   formatMobileAccountQuotaMeta,
+  formatMobileDisambiguatedHostName,
+  formatMobilePctClean,
+  formatUncoveredMobileGroupSubtitle,
   groupRegisteredAccountsForMobile,
+  resolveMobileBarResetLabel,
+  resolveMobileBlockingLongerWindowCap,
+  resolveMobileGroupCaptureTargets,
+  resolveMobileGroupHostIds,
+  resolveMobileGroupHostLabels,
   resolveMobileManagedProvider,
-} from "./mobileAccountRegistryModel";
+  type MobileCaptureTarget,
+};
 
 export const MOBILE_ACCOUNTS_RPC_TIMEOUT_MS = 12_000;
 
 export interface MobileAccountHostTarget {
   id: string;
   name: string;
+}
+
+export interface MobileQuotaRefreshResult {
+  ok: boolean;
+  failedHosts: string[];
+  error?: string;
+}
+
+export type MobileAfterSwitchHandler = (
+  hostId: string,
+  provider: ManagedAccountProvider,
+) => Promise<MobileQuotaRefreshResult | void>;
+
+export interface MobileStandbyAccountGroup {
+  key: string;
+  hostId: string;
+  hostName: string;
+  provider: ManagedAccountProvider;
+  title: string;
+  accounts: RegisteredAccountView[];
+}
+
+const MANAGED_PROVIDER_TITLES: Record<ManagedAccountProvider, string> = {
+  claude: "Claude",
+  codex: "Codex",
+  google: "Google",
+};
+
+/**
+ * Strips cached quota bars & subscription account entries for one managed provider on a host
+ * so switching accounts NEVER leaks the previous account's stale percentage under the new account.
+ */
+export function stripHostProviderQuotaSnapshot(
+  snap: HostQuotasResult | undefined,
+  provider: ManagedAccountProvider,
+): HostQuotasResult | undefined {
+  if (!snap) return snap;
+  return {
+    ...snap,
+    quotas: (snap.quotas ?? []).filter((q) => resolveMobileManagedProvider(q.provider, q.source) !== provider),
+    accounts: (snap.accounts ?? []).filter((a) => resolveMobileManagedProvider(a.provider, a.source) !== provider),
+    ...(Array.isArray(snap.sources)
+      ? { sources: snap.sources.filter((s) => resolveMobileManagedProvider(s, s) !== provider) }
+      : {}),
+  };
+}
+
+/**
+ * Collects registered `(hostId, provider)` account groups that have NO live `ProviderQuotaCard`
+ * (e.g. active account expired with 0 bars, or quota refresh timed out) so standby accounts
+ * remain 1-tap switchable at all times.
+ */
+export function collectUncoveredMobileAccountGroups(
+  groups: readonly HostQuotaProviderGroup[],
+  accounts: readonly RegisteredAccountView[],
+  onlineHosts: readonly MobileAccountHostTarget[],
+): MobileStandbyAccountGroup[] {
+  if (accounts.length === 0) return [];
+  const covered = new Set<string>();
+  for (const g of groups) {
+    const managed = resolveMobileManagedProvider(g.providerKey, g.source);
+    if (!managed) continue;
+    const hostIds = resolveMobileGroupHostIds(g, onlineHosts);
+    if (hostIds.length > 0) {
+      for (const id of hostIds) covered.add(`${id}:${managed}`);
+    } else if (!g.hostName && !(g.hostNames && g.hostNames.length > 0)) {
+      covered.add(`*:${managed}`);
+    }
+  }
+
+  const hostNameById = new Map(onlineHosts.map((h) => [h.id, h.name] as const));
+  const fallbackHostId = onlineHosts[0]?.id ?? "";
+  const buckets = new Map<string, { hostId: string; hostName: string; provider: ManagedAccountProvider; accounts: RegisteredAccountView[] }>();
+
+  for (const acct of accounts) {
+    const hostId = acct.hostId || fallbackHostId;
+    if (covered.has(`${hostId}:${acct.provider}`) || covered.has(`*:${acct.provider}`)) continue;
+    const key = `${hostId}:${acct.provider}`;
+    const existing = buckets.get(key);
+    if (existing) {
+      existing.accounts.push(acct);
+    } else {
+      const rawHostName = acct.hostName || hostNameById.get(hostId) || hostId;
+      buckets.set(key, {
+        hostId,
+        hostName: formatMobileDisambiguatedHostName(hostId, rawHostName, onlineHosts),
+        provider: acct.provider,
+        accounts: [acct],
+      });
+    }
+  }
+
+  const out: MobileStandbyAccountGroup[] = [];
+  for (const [key, b] of buckets) {
+    const sorted = groupRegisteredAccountsForMobile(b.accounts).get(b.provider) ?? b.accounts;
+    out.push({
+      key,
+      hostId: b.hostId,
+      hostName: b.hostName,
+      provider: b.provider,
+      title: MANAGED_PROVIDER_TITLES[b.provider] ?? b.provider,
+      accounts: sorted,
+    });
+  }
+  return out;
+}
+
+/** Formats honest post-switch feedback reflecting whether the follow-up quota refresh actually succeeded. */
+export function formatMobileSwitchRefreshFeedback(
+  outcome: MobileQuotaRefreshResult | void,
+): { tone: "ok" | "error"; text: string } {
+  if (!outcome || outcome.ok) {
+    return { tone: "ok", text: "已原子切换账号并刷新额度" };
+  }
+  const err = outcome.error ?? "";
+  if (/timeout|timed out|超时|abort/i.test(err)) {
+    return { tone: "error", text: "已切换账号，但额度刷新超时，请稍后重试" };
+  }
+  return { tone: "error", text: "已切换账号，但额度刷新失败，请稍后重试" };
 }
 
 export interface MobileAccountRegistryState {
@@ -48,13 +196,14 @@ export interface MobileAccountRegistryState {
 export function useMobileAccountRegistry(
   onlineHosts: readonly MobileAccountHostTarget[],
   active: boolean,
-  onAfterSwitch?: () => Promise<void>,
+  onAfterSwitch?: MobileAfterSwitchHandler,
 ): MobileAccountRegistryState {
   const link = useLive((s) => s.link);
   const [accountsByHost, setAccountsByHost] = useState<Record<string, RegisteredAccountView[]>>({});
   const [loading, setLoading] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
+  const [fence] = useState(() => ({ listGen: 0, hostGen: {} as Record<string, number> }));
 
   const hostsSig = useMemo(
     () => onlineHosts.map((h) => `${h.id}:${h.name}`).join("|"),
@@ -64,9 +213,13 @@ export function useMobileAccountRegistry(
   const refresh = useCallback(
     async (forceRefresh = false) => {
       if (onlineHosts.length === 0) {
+        fence.listGen += 1;
         setAccountsByHost({});
         return;
       }
+      const reqListGen = ++fence.listGen;
+      const hostGenBefore: Record<string, number> = {};
+      for (const host of onlineHosts) hostGenBefore[host.id] = fence.hostGen[host.id] ?? 0;
       setLoading(true);
       try {
         const settled = await Promise.allSettled(
@@ -88,15 +241,21 @@ export function useMobileAccountRegistry(
         const next: Record<string, RegisteredAccountView[]> = {};
         for (const item of settled) {
           if (item.status === "fulfilled") {
-            next[item.value.hostId] = item.value.list;
+            const hid = item.value.hostId;
+            if (fence.listGen !== reqListGen || (fence.hostGen[hid] ?? 0) !== (hostGenBefore[hid] ?? 0)) {
+              continue;
+            }
+            next[hid] = item.value.list;
           }
         }
-        setAccountsByHost((prev) => ({ ...prev, ...next }));
+        if (Object.keys(next).length > 0) {
+          setAccountsByHost((prev) => ({ ...prev, ...next }));
+        }
       } finally {
-        setLoading(false);
+        if (fence.listGen === reqListGen) setLoading(false);
       }
     },
-    [onlineHosts],
+    [fence, onlineHosts],
   );
 
   useEffect(() => {
@@ -117,6 +276,8 @@ export function useMobileAccountRegistry(
           MOBILE_ACCOUNTS_RPC_TIMEOUT_MS,
         );
         const hostName = onlineHosts.find((h) => h.id === hostId)?.name ?? hostId;
+        fence.hostGen[hostId] = (fence.hostGen[hostId] ?? 0) + 1;
+        fence.listGen += 1;
         const incoming = (res.accounts ?? []).map((a) => ({
           ...a,
           hostId: a.hostId || hostId,
@@ -164,6 +325,9 @@ export function useMobileAccountRegistry(
           MOBILE_ACCOUNTS_RPC_TIMEOUT_MS,
         );
         const hostName = onlineHosts.find((h) => h.id === hostId)?.name ?? hostId;
+        const switchGen = (fence.hostGen[hostId] ?? 0) + 1;
+        fence.hostGen[hostId] = switchGen;
+        fence.listGen += 1;
         if (Array.isArray(res.accounts)) {
           const incoming = res.accounts.map((a) => ({
             ...a,
@@ -179,8 +343,21 @@ export function useMobileAccountRegistry(
           });
         }
         if (res.ok) {
-          setFeedback({ tone: "ok", text: "已原子切换账号并刷新额度" });
-          if (onAfterSwitch) await onAfterSwitch();
+          let refreshOutcome: MobileQuotaRefreshResult | void = { ok: true, failedHosts: [] };
+          if (onAfterSwitch) {
+            try {
+              refreshOutcome = await onAfterSwitch(hostId, provider);
+            } catch (err) {
+              refreshOutcome = {
+                ok: false,
+                failedHosts: [hostId],
+                error: err instanceof Error ? err.message : String(err),
+              };
+            }
+          }
+          if ((fence.hostGen[hostId] ?? 0) === switchGen) {
+            setFeedback(formatMobileSwitchRefreshFeedback(refreshOutcome));
+          }
         } else {
           setFeedback({
             tone: "error",
@@ -198,7 +375,7 @@ export function useMobileAccountRegistry(
         setBusyKey(null);
       }
     },
-    [onAfterSwitch, onlineHosts],
+    [fence, onAfterSwitch, onlineHosts],
   );
 
   const removeAccount = useCallback(
@@ -219,6 +396,8 @@ export function useMobileAccountRegistry(
           MOBILE_ACCOUNTS_RPC_TIMEOUT_MS,
         );
         const hostName = onlineHosts.find((h) => h.id === hostId)?.name ?? hostId;
+        fence.hostGen[hostId] = (fence.hostGen[hostId] ?? 0) + 1;
+        fence.listGen += 1;
         const incoming = (res.accounts ?? []).map((a) => ({
           ...a,
           hostId: a.hostId || hostId,
@@ -245,7 +424,7 @@ export function useMobileAccountRegistry(
         setBusyKey(null);
       }
     },
-    [onlineHosts],
+    [fence, onlineHosts],
   );
 
   const accounts = useMemo(() => {

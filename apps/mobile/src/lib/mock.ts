@@ -4,6 +4,28 @@
  */
 import { createDemoRestoreSettings } from "./restoreSettings.ts";
 import { handleMockTerminalPutRpc } from "./mockPut.ts";
+import { planDemoAssistantTurn } from "./mockAssistantBrain.ts";
+import {
+  applyDemoTerminalKeys,
+  createInitialDemoChoiceMenus,
+  renderDemoTerminalScreen,
+  type DemoChoiceMenu,
+} from "./mockTerminalLifecycle.ts";
+import {
+  buildMockHostMetrics,
+  buildMockQuotaSets,
+  buildMockQuotasForAgent,
+  getMobileMockRegisteredAccounts,
+} from "./mockHostMetricsAndQuotas.ts";
+import {
+  DEMO_PORTAL_DEFAULT_ID,
+  DEMO_PORTAL_DEFAULT_TITLE,
+  DEMO_PORTAL_DEFAULT_URL,
+  DEMO_PORTAL_HEIGHT,
+  DEMO_PORTAL_HONEST_LABEL,
+  DEMO_PORTAL_WIDTH,
+  DemoPortalEngine,
+} from "./mockDemoPortalFrame.ts";
 import {
   createDemoToolUpdates,
   livePeer,
@@ -63,13 +85,13 @@ import {
   type SubSession,
   type TerminalRowsEvent,
   type TerminalStreamParams,
+  type WorkspaceTask,
 } from "@herdr-pocket/protocol";
 import { useLive, useSettings } from "./store";
-import { isWide } from "./ansi";
 import type { Link } from "./relay";
 
 export function isMockServer(server: string | null | undefined): boolean {
-  return !!server && server.startsWith("mock://");
+  return Boolean(server && server.startsWith("mock://"));
 }
 
 /**
@@ -90,410 +112,10 @@ const DAY = 86_400_000;
 const QUOTA_WINDOW_5H_MINUTES = 5 * 60;
 const QUOTA_WINDOW_7D_MINUTES = 7 * 24 * 60;
 const QUOTA_WINDOW_30D_MINUTES = 30 * 24 * 60;
-const API_KEY_MODEL_RE = /(?:deepseek|glm|qwen|kimi|moonshot|minimax|mimo|grok|ollama)/i;
-
-const mobileMockAccountsByHost = new Map<string, RegisteredAccountView[]>();
-
-function getMobileMockRegisteredAccounts(
-  hostId: string,
-  hostName: string,
-  t: number,
-): RegisteredAccountView[] {
-  let list = mobileMockAccountsByHost.get(hostId);
-  if (!list) {
-    list = [
-      {
-        id: `${hostId}-claude-1`,
-        provider: "claude",
-        accountKey: "mcl0000000000001",
-        label: "主力号",
-        maskedEmail: "cl***@example.com",
-        plan: "Max",
-        isActive: true,
-        switchable: true,
-        status: "ok",
-        primaryRemainPct: 65,
-        primaryResetAt: t + 2 * HOUR + 18 * MIN,
-        resetAt: t + 2 * HOUR + 18 * MIN,
-        lastSeenAt: t - 5 * MIN,
-        hostId,
-        hostName,
-      },
-      {
-        id: `${hostId}-claude-2`,
-        provider: "claude",
-        accountKey: "mcl0000000000002",
-        label: "备用号",
-        maskedEmail: "te***@example.com",
-        plan: "Pro",
-        isActive: false,
-        switchable: true,
-        status: "ok",
-        primaryRemainPct: 92,
-        primaryResetAt: t + 4 * HOUR + 10 * MIN,
-        resetAt: t + 4 * HOUR + 10 * MIN,
-        lastSeenAt: t - 2 * HOUR,
-        hostId,
-        hostName,
-      },
-      {
-        id: `${hostId}-codex-1`,
-        provider: "codex",
-        accountKey: "mco0000000000001",
-        label: "日常开发",
-        maskedEmail: "co***@example.com",
-        plan: "Plus",
-        isActive: true,
-        switchable: true,
-        status: "ok",
-        primaryRemainPct: 16,
-        primaryResetAt: t + 1 * HOUR + 42 * MIN,
-        resetAt: t + 1 * HOUR + 42 * MIN,
-        lastSeenAt: t - 4 * MIN,
-        hostId,
-        hostName,
-      },
-      {
-        id: `${hostId}-codex-2`,
-        provider: "codex",
-        accountKey: "mco0000000000002",
-        label: "备用额度号",
-        maskedEmail: "bu***@example.com",
-        plan: "Plus",
-        isActive: false,
-        switchable: true,
-        status: "ok",
-        primaryRemainPct: 88,
-        primaryResetAt: t + 3 * HOUR + 55 * MIN,
-        resetAt: t + 3 * HOUR + 55 * MIN,
-        lastSeenAt: t - 1 * DAY,
-        hostId,
-        hostName,
-      },
-      {
-        id: `${hostId}-google-1`,
-        provider: "google",
-        accountKey: "mgo0000000000001",
-        label: "Gemini 主号",
-        maskedEmail: "ag***@example.com",
-        plan: "Pro",
-        isActive: true,
-        switchable: true,
-        status: "ok",
-        primaryRemainPct: 95,
-        primaryResetAt: t + 4 * HOUR + 42 * MIN,
-        resetAt: t + 4 * HOUR + 42 * MIN,
-        lastSeenAt: t - 3 * MIN,
-        hostId,
-        hostName,
-      },
-      {
-        id: `${hostId}-google-2`,
-        provider: "google",
-        accountKey: "mgo0000000000002",
-        label: "Gemini 备号",
-        maskedEmail: "wo***@example.com",
-        plan: "Ultra",
-        isActive: false,
-        switchable: true,
-        status: "cooldown",
-        primaryRemainPct: 0,
-        primaryResetAt: t + 1 * HOUR + 25 * MIN,
-        resetAt: t + 1 * HOUR + 25 * MIN,
-        lastSeenAt: t - 5 * HOUR,
-        hostId,
-        hostName,
-      },
-    ];
-    mobileMockAccountsByHost.set(hostId, list);
-  }
-  return list;
-}
-
-function buildMockQuotaSets(nowMs: number): {
-  googleBars: AgentQuotaBar[];
-  anthropicBars: AgentQuotaBar[];
-  openaiBars: AgentQuotaBar[];
-  antigravityBars: AgentQuotaBar[];
-} {
-  const googleBars: AgentQuotaBar[] = [
-    {
-      provider: "google",
-      account: "us***@example.com",
-      label: "5 小时滑动窗口",
-      usedPct: 5.0,
-      resetAt: nowMs + 4 * HOUR + 49 * MIN,
-      windowMinutes: QUOTA_WINDOW_5H_MINUTES,
-      source: "omp",
-    },
-    {
-      provider: "google",
-      account: "us***@example.com",
-      label: "7 天周额度",
-      usedPct: 3.0,
-      resetAt: nowMs + 6 * DAY + 23 * HOUR,
-      windowMinutes: QUOTA_WINDOW_7D_MINUTES,
-      source: "omp",
-    },
-  ];
-  const anthropicBars: AgentQuotaBar[] = [
-    {
-      provider: "anthropic",
-      account: "us***@example.com",
-      label: "5 小时滑动窗口",
-      usedPct: 34.5,
-      resetAt: nowMs + 2 * HOUR + 18 * MIN,
-      windowMinutes: QUOTA_WINDOW_5H_MINUTES,
-      source: "claude",
-    },
-    {
-      provider: "anthropic",
-      account: "us***@example.com",
-      label: "7 天周额度",
-      usedPct: 18.0,
-      resetAt: nowMs + 4 * DAY,
-      windowMinutes: QUOTA_WINDOW_7D_MINUTES,
-      source: "claude",
-    },
-  ];
-  const openaiBars: AgentQuotaBar[] = [
-    {
-      provider: "openai",
-      account: "us***@example.com",
-      label: "5 小时滑动窗口",
-      usedPct: 12.0,
-      resetAt: nowMs + 3 * HOUR + 25 * MIN,
-      windowMinutes: QUOTA_WINDOW_5H_MINUTES,
-      source: "codex",
-    },
-    {
-      provider: "openai",
-      account: "us***@example.com",
-      label: "7 天周额度",
-      usedPct: 24.5,
-      resetAt: nowMs + 5 * DAY + 11 * HOUR,
-      windowMinutes: QUOTA_WINDOW_7D_MINUTES,
-      source: "codex",
-    },
-  ];
-  const antigravityBars: AgentQuotaBar[] = [
-    {
-      provider: "google-antigravity",
-      account: "us***@example.com",
-      label: "Gemini Models",
-      usedPct: 5.0,
-      resetAt: nowMs + 4 * HOUR + 42 * MIN,
-      note: "Antigravity OAuth",
-      windowMinutes: QUOTA_WINDOW_5H_MINUTES,
-      source: "agy",
-      originProvider: "antigravity",
-      focusTier: "primary",
-    },
-    {
-      provider: "antigravity-claude",
-      account: "us***@example.com",
-      label: "Claude and GPT Models",
-      usedPct: 28.0,
-      resetAt: nowMs + 3 * HOUR + 15 * MIN,
-      note: "Antigravity OAuth",
-      windowMinutes: QUOTA_WINDOW_5H_MINUTES,
-      source: "agy",
-      originProvider: "antigravity",
-      focusTier: "secondary",
-    },
-  ];
-  return { googleBars, anthropicBars, openaiBars, antigravityBars };
-}
-
-function buildMockQuotasForAgent(agent: Agent | undefined, nowMs: number): AgentQuotaBar[] {
-  if (!agent || agent.isShell) return [];
-  const model = agent.model?.trim() ?? "";
-  if (model && API_KEY_MODEL_RE.test(model)) return [];
-  const canonical = canonicalUnifloHarnessId(agent.harness) ?? agent.harness.trim().toLowerCase();
-  const { googleBars, anthropicBars, openaiBars, antigravityBars } = buildMockQuotaSets(nowMs);
-
-  if (canonical === "antigravity") return sortQuotasForAgent(antigravityBars, agent.harness, model || undefined);
-  if (canonical === "codex") return sortQuotasForAgent(openaiBars, agent.harness, model || undefined);
-  if (canonical === "claude") return sortQuotasForAgent(anthropicBars, agent.harness, model || undefined);
-  if (canonical === "gemini") return sortQuotasForAgent(googleBars, agent.harness, model || undefined);
-  if (canonical === "omp" || canonical === "pi") {
-    return sortQuotasForAgent([...googleBars, ...anthropicBars, ...openaiBars], agent.harness, model || undefined);
-  }
-  return [];
-}
 
 const HOST_A = "dev_macbook";
 const HOST_B = "dev_cloud_vps";
 const HOST_C = "dev_studio";
-
-const MOCK_GIB = 1024 ** 3;
-const MOCK_MIB = 1024 ** 2;
-let mockMetricsTick = 0;
-
-function mockMetricWave(step: number, amplitude: number): number {
-  return Math.round(Math.sin(step * 0.85) * amplitude * 10) / 10;
-}
-
-function buildMockHostMetrics(hostId: string): HostMetrics {
-  const tick = ++mockMetricsTick;
-  const sampledAt = now();
-  if (hostId === HOST_B) {
-    const cpuUsage = Math.max(10, Math.min(96, Math.round((49 + mockMetricWave(tick, 8)) * 10) / 10));
-    const memTotal = 64 * MOCK_GIB;
-    const memUsed = Math.round((39.2 + mockMetricWave(tick + 1, 1.3)) * MOCK_GIB);
-    const gpuTemp = Math.round((64.0 + mockMetricWave(tick, 2.4)) * 10) / 10;
-    return {
-      sampledAt,
-      uptimeSec: 18 * 86_400 + 4 * 3_600 + tick * 2,
-      cpu: {
-        cores: 16,
-        model: "AMD EPYC 7763",
-        usagePct: cpuUsage,
-        loadAvg: [
-          Math.round((3.2 + mockMetricWave(tick, 0.35)) * 100) / 100,
-          Math.round((2.95 + mockMetricWave(tick, 0.2)) * 100) / 100,
-          2.7,
-        ],
-      },
-      memory: {
-        totalBytes: memTotal,
-        usedBytes: memUsed,
-        availableBytes: Math.max(0, memTotal - memUsed),
-        swapTotalBytes: 8 * MOCK_GIB,
-        swapUsedBytes: Math.round(420 * MOCK_MIB),
-      },
-      disks: [
-        {
-          mount: "/",
-          totalBytes: 500 * MOCK_GIB,
-          usedBytes: 310 * MOCK_GIB,
-          availableBytes: 190 * MOCK_GIB,
-          usagePct: 62,
-        },
-        {
-          mount: "/data",
-          totalBytes: 2000 * MOCK_GIB,
-          usedBytes: 1580 * MOCK_GIB,
-          availableBytes: 420 * MOCK_GIB,
-          usagePct: 79,
-        },
-      ],
-      temperatures: [
-        { label: "CPU Package", celsius: Math.round((62.0 + mockMetricWave(tick, 2.1)) * 10) / 10 },
-        { label: "NVMe SSD", celsius: Math.round((45.0 + mockMetricWave(tick + 1, 1.1)) * 10) / 10 },
-      ],
-      gpus: [
-        {
-          name: "NVIDIA GeForce RTX 4090",
-          usagePct: Math.max(6, Math.min(98, Math.round(54 + mockMetricWave(tick + 2, 10)))),
-          memoryUsedBytes: Math.round((10.2 + mockMetricWave(tick, 0.5)) * MOCK_GIB),
-          memoryTotalBytes: 24 * MOCK_GIB,
-          temperatureC: gpuTemp,
-        },
-      ],
-      thermalState: "nominal",
-    };
-  }
-
-  if (hostId === HOST_C) {
-    const cpuUsage = Math.max(8, Math.min(95, Math.round((35 + mockMetricWave(tick, 6.5)) * 10) / 10));
-    const memTotal = 48 * MOCK_GIB;
-    const memUsed = Math.round((24.6 + mockMetricWave(tick + 2, 1.0)) * MOCK_GIB);
-    return {
-      sampledAt,
-      uptimeSec: 6 * 86_400 + 9 * 3_600 + tick * 2,
-      cpu: {
-        cores: 14,
-        model: "Intel Core i9-14900K",
-        usagePct: cpuUsage,
-        loadAvg: [2.1, 1.9, 1.7],
-      },
-      memory: {
-        totalBytes: memTotal,
-        usedBytes: memUsed,
-        availableBytes: Math.max(0, memTotal - memUsed),
-        swapTotalBytes: 4 * MOCK_GIB,
-        swapUsedBytes: Math.round(180 * MOCK_MIB),
-      },
-      disks: [
-        {
-          mount: "/",
-          totalBytes: 1000 * MOCK_GIB,
-          usedBytes: 540 * MOCK_GIB,
-          availableBytes: 460 * MOCK_GIB,
-          usagePct: 54,
-        },
-      ],
-      temperatures: [{ label: "CPU Package", celsius: Math.round((56.4 + mockMetricWave(tick, 2.0)) * 10) / 10 }],
-      gpus: [
-        {
-          name: "NVIDIA RTX 4080 Super",
-          usagePct: Math.max(4, Math.min(95, Math.round(31 + mockMetricWave(tick + 1, 8)))),
-          memoryUsedBytes: Math.round(5.4 * MOCK_GIB),
-          memoryTotalBytes: 16 * MOCK_GIB,
-          temperatureC: Math.round((54.0 + mockMetricWave(tick, 1.8)) * 10) / 10,
-        },
-      ],
-      thermalState: "nominal",
-    };
-  }
-
-  const cpuUsage = Math.max(6, Math.min(94, Math.round((24 + mockMetricWave(tick, 5.2)) * 10) / 10));
-  const memTotal = 36 * MOCK_GIB;
-  const memUsed = Math.round((18.0 + mockMetricWave(tick + 1, 0.7)) * MOCK_GIB);
-  return {
-    sampledAt,
-    uptimeSec: 3 * 86_400 + 11 * 3_600 + tick * 2,
-    cpu: {
-      cores: 12,
-      model: "Apple M3 Pro",
-      usagePct: cpuUsage,
-      loadAvg: [
-        Math.round((1.8 + mockMetricWave(tick, 0.28)) * 100) / 100,
-        Math.round((1.55 + mockMetricWave(tick, 0.18)) * 100) / 100,
-        1.38,
-      ],
-    },
-    memory: {
-      totalBytes: memTotal,
-      usedBytes: memUsed,
-      availableBytes: Math.max(0, memTotal - memUsed),
-      swapTotalBytes: 2 * MOCK_GIB,
-      swapUsedBytes: Math.round(256 * MOCK_MIB),
-    },
-    disks: [
-      {
-        mount: "/",
-        totalBytes: 1000 * MOCK_GIB,
-        usedBytes: 620 * MOCK_GIB,
-        availableBytes: 380 * MOCK_GIB,
-        usagePct: 62,
-      },
-      {
-        mount: "/Volumes/Projects",
-        totalBytes: 2000 * MOCK_GIB,
-        usedBytes: 980 * MOCK_GIB,
-        availableBytes: 1020 * MOCK_GIB,
-        usagePct: 49,
-      },
-    ],
-    temperatures: [
-      { label: "CPU Die", celsius: Math.round((52.0 + mockMetricWave(tick, 1.7)) * 10) / 10 },
-      { label: "GPU Die", celsius: Math.round((47.8 + mockMetricWave(tick + 2, 1.4)) * 10) / 10 },
-    ],
-    gpus: [
-      {
-        name: "Apple M3 Pro GPU",
-        usagePct: Math.max(4, Math.min(92, Math.round(21 + mockMetricWave(tick + 3, 6)))),
-        memoryUsedBytes: Math.round(3.8 * MOCK_GIB),
-        memoryTotalBytes: 27 * MOCK_GIB,
-        temperatureC: Math.round((47.8 + mockMetricWave(tick + 2, 1.4)) * 10) / 10,
-      },
-    ],
-    batteryPct: 84,
-    thermalState: "nominal",
-  };
-}
 
 function makeDevices(): Device[] {
   const t = now();
@@ -741,78 +363,20 @@ function page(all: ConvEvent[], limit: number, before?: string) {
   return { events: withPos.slice(start, end), more: start > 0, nextBefore: start > 0 ? String(start) : null };
 }
 
-const TERMINAL = `╭──────────────────────────────────────────╮
-│ ✻ Claude Code                            │
-│   cwd: ~/code/chord-book                 │
-╰──────────────────────────────────────────╯
-
-> 把和弦图组件改成可以左右滑动切换的
-
-● Bash(pnpm test ChordDiagram)
-  ⎿  PASS src/components/ChordDiagram.test.tsx
-     ✓ renders chord name (12 ms)
-     ✓ swipes to next chord (28 ms)
-
-● 和弦图现在可以左右滑动切换了。
-
-  迁移脚本里有 3 个不再被引用的文件：
-    migrations/2025-03-legacy-tabs.sql
-    migrations/2025-04-tmp-fix.sql
-    migrations/2025-05-rollback.sql
-
-  要不要删掉？
-
- ╭────────────────────────────────────────╮
- │ ❯ 1. 是，删除这 3 个文件               │
- │   2. 否，先保留                         │
- ╰────────────────────────────────────────╯
-`;
-
-const E = "\x1b[";
-/** Pad `inner` (may contain SGR) to `cells` columns, counting wide chars as 2. */
-function boxRow(edge: string, inner: string, cells: number): string {
-  const plain = inner.replace(/\x1b\[[0-9;]*m/g, "");
-  let w = 0;
-  for (const ch of plain) w += isWide(ch.codePointAt(0)!) ? 2 : 1;
-  return `${edge}│${E}0m${inner}${" ".repeat(Math.max(0, cells - w))}${edge}│${E}0m`;
-}
-/** Same screen with SGR colours, like hostd's `ansi` field. */
-const TERMINAL_ANSI = [
-  `${E}38;5;209m╭──────────────────────────────────────────╮${E}0m`,
-  boxRow(`${E}38;5;209m`, ` ${E}38;5;209m✻${E}0m ${E}1mClaude Code${E}0m`, 42),
-  boxRow(`${E}38;5;209m`, `   ${E}2mcwd: ~/code/chord-book${E}0m`, 42),
-  `${E}38;5;209m╰──────────────────────────────────────────╯${E}0m`,
-  "",
-  `${E}2m>${E}0m 把和弦图组件改成可以左右滑动切换的`,
-  "",
-  `${E}32m●${E}0m ${E}1mBash${E}0m(pnpm test ChordDiagram)`,
-  `  ${E}2m⎿${E}0m  ${E}42;30m PASS ${E}0m ChordDiagram.test.tsx`,
-  `     ${E}32m✓${E}0m renders chord name ${E}2m(12 ms)${E}0m`,
-  `     ${E}32m✓${E}0m swipes to next chord ${E}2m(28 ms)${E}0m`,
-  "",
-  `${E}37m●${E}0m 和弦图现在可以${E}1m左右滑动${E}0m切换了。`,
-  "",
-  "  迁移脚本里有 3 个不再被引用的文件：",
-  `    ${E}36mmigrations/2025-03-legacy-tabs.sql${E}0m`,
-  `    ${E}36mmigrations/2025-04-tmp-fix.sql${E}0m`,
-  `    ${E}36mmigrations/2025-05-rollback.sql${E}0m`,
-  "",
-  "  要不要删掉？",
-  "",
-  ` ${E}38;2;255;143;179m╭────────────────────────────────────────╮${E}0m`,
-  " " + boxRow(`${E}38;2;255;143;179m`, ` ${E}7m> 1. 是，删除这 3 个文件${E}27m`, 40),
-  " " + boxRow(`${E}38;2;255;143;179m`, `   2. 否，先保留`, 40),
-  ` ${E}38;2;255;143;179m╰────────────────────────────────────────╯${E}0m`,
-  "",
-  "",
-].join("\n");
-
 let devices: Device[] = [];
 let agents: Agent[] = [];
+let choiceMenus = new Map<string, DemoChoiceMenu>();
+const turnGen = new Map<string, number>();
 /** Messages typed in the demo, echoed back into the conversation like a real session would. */
 let sent: Record<string, ConvEvent[]> = {};
 /** What direct typing put on each demo terminal's input line. */
 let typed: Record<string, string> = {};
+
+function bumpTurnGen(key: string): number {
+  const next = (turnGen.get(key) ?? 0) + 1;
+  turnGen.set(key, next);
+  return next;
+}
 
 function typeInto(agent: string, data: string) {
   let line = Array.from(typed[agent] ?? "");
@@ -844,7 +408,21 @@ let timers: ReturnType<typeof setTimeout>[] = [];
 let queueSeq = 0;
 
 function later(ms: number, run: () => void) {
-  timers.push(setTimeout(run, ms));
+  const sessionTimers = timers;
+  const handle = setTimeout(() => {
+    const idx = sessionTimers.indexOf(handle);
+    if (idx >= 0) sessionTimers.splice(idx, 1);
+    if (timers !== sessionTimers || !isMockServer(useSettings.getState().server)) return;
+    run();
+  }, ms);
+  sessionTimers.push(handle);
+}
+
+function laterForAgent(key: string, gen: number, ms: number, run: () => void) {
+  later(ms, () => {
+    if (turnGen.get(key) !== gen) return;
+    run();
+  });
 }
 
 function listen(sinks: Map<string, Set<(event: unknown) => void>>, key: string, onEvent: (event: unknown) => void) {
@@ -895,14 +473,15 @@ const LONG_REPLY = [
   "都看完了。要删的话回我一声，我再跑一遍全部测试。",
 ].join("\n");
 
-function streamReply(key: string, full: string, done: () => void) {
+function streamReply(key: string, gen: number, full: string, done: () => void) {
   const at = say(key, { kind: "assistant_message", text: "", partial: true });
   if (at === undefined) return done();
   let n = 0;
   const step = () => {
+    if (turnGen.get(key) !== gen) return;
     n = Math.min(full.length, n + 24);
     grow(key, at, full.slice(0, n), n < full.length);
-    if (n < full.length) later(200, step);
+    if (n < full.length) laterForAgent(key, gen, 200, step);
     else done();
   };
   step();
@@ -913,37 +492,83 @@ function setAgent(key: string, patch: Partial<Agent>) {
   publish();
 }
 
-function demoReply(text: string): string {
-  const words = Array.from(text.split("\n")[0]!.trim());
+function demoReply(text: string, menu?: DemoChoiceMenu): string {
+  const trimmed = text.trim();
+  if (menu && menu.resolution === "open") {
+    const negated = /(?:不要|别|否|先保留|不删|取消|暂不|拒绝|算了|不行|不用|不必)/.test(trimmed);
+    const chosen = negated
+      ? menu.options.find((o) => o.decision === "reject")
+      : menu.options.find((o) => o.decision === "approve");
+    if (chosen) {
+      menu.resolution = negated ? "rejected" : "approved";
+      return chosen.replyText;
+    }
+  }
+  const words = Array.from((trimmed.split("\n")[0] ?? "").trim());
   const clip = words.length > 24 ? `${words.slice(0, 24).join("")}…` : words.join("");
-  return clip ? `收到：**${clip}**\n\n这是演示里的回复，真的 agent 会在这里接着干活，做完再回你。` : "收到图片了。这是演示里的回复。";
+  return clip ? `收到：**${clip}**\n\n这是演示模式内的本地模拟回复，已按你的说明记录并收口。` : "收到消息了。这是演示模式内的本地模拟回复。";
+}
+
+function interruptAgent(key: string, replyText = "已停止当前操作。") {
+  bumpTurnGen(key);
+  inTurn.delete(key);
+  delete held[key];
+  const menu = choiceMenus.get(key);
+  if (menu && menu.resolution === "open") {
+    menu.resolution = "cancelled";
+  }
+  const cur = agents.find((x) => x.key === key);
+  if (cur && (cur.status === "working" || cur.status === "blocked")) {
+    say(key, { kind: "assistant_message", text: replyText });
+    say(key, { kind: "turn_end", reason: "interrupted" });
+  }
+  setAgent(key, {
+    status: "idle",
+    statusSince: now(),
+    errored: undefined,
+    statusNote: undefined,
+    queued: undefined,
+    queuedText: undefined,
+    queuedItems: undefined,
+    queuedSince: undefined,
+  });
 }
 
 /** One demo turn: the message shows up, the agent starts working, thinks, answers and stops. */
 function demoTurn(key: string, text: string) {
+  const gen = bumpTurnGen(key);
   inTurn.add(key);
-  later(800, () => say(key, { kind: "user_message", text }));
-  later(1600, () => setAgent(key, { status: "working", statusSince: now(), errored: undefined, statusNote: undefined }));
-  later(3200, () => say(key, { kind: "reasoning", text: "先看看现在的代码是怎么写的，再动手。" }));
-  later(6000, () => {
+  const menu = choiceMenus.get(key);
+  laterForAgent(key, gen, 200, () => say(key, { kind: "user_message", text }));
+  laterForAgent(key, gen, 350, () => setAgent(key, { status: "working", statusSince: now(), errored: undefined, statusNote: undefined }));
+  laterForAgent(key, gen, 650, () => say(key, { kind: "reasoning", text: "先核对当前上下文，再给出明确结果。" }));
+  laterForAgent(key, gen, 1000, () => {
     const done = () => {
-      say(key, { kind: "turn_end", reason: "waiting_for_user" });
-      endTurn(key);
+      say(key, { kind: "turn_end", reason: "completed" });
+      endTurn(key, gen);
     };
-    if (perfDemo()) streamReply(key, LONG_REPLY, done);
+    if (perfDemo()) streamReply(key, gen, LONG_REPLY, done);
     else {
-      say(key, { kind: "assistant_message", text: demoReply(text) });
+      say(key, { kind: "assistant_message", text: demoReply(text, menu) });
       done();
     }
   });
 }
 
 /** The turn ends; text that waited in the input box starts the next one. */
-function endTurn(key: string) {
+function endTurn(key: string, expectedGen?: number) {
+  if (expectedGen !== undefined && turnGen.get(key) !== expectedGen) return;
   inTurn.delete(key);
   const next = held[key]?.shift();
   const left = held[key]?.length ?? 0;
-  setAgent(key, { status: "done", statusSince: now(), queued: left || undefined, queuedText: left ? held[key]![0] : undefined, queuedSince: left ? now() : undefined });
+  setAgent(key, {
+    status: next !== undefined ? "working" : "done",
+    statusSince: now(),
+    queued: left || undefined,
+    queuedText: left ? held[key]![0] : undefined,
+    queuedItems: left ? [...held[key]!] : undefined,
+    queuedSince: left ? now() : undefined,
+  });
   if (next !== undefined) demoTurn(key, next);
 }
 
@@ -970,15 +595,16 @@ function demoSend(key: string, text: string) {
   };
   const queueId = `mq${++queueSeq}`;
   later(120, () => queueSinks.get(key)?.forEach((sink) => sink({ kind: "queue", queueId, status: "sending", position: 0, at: now() })));
-  later(450, () => queueSinks.get(key)?.forEach((sink) => sink({ kind: "queue", queueId, status: "sent", position: 0, at: now() })));
+  later(260, () => queueSinks.get(key)?.forEach((sink) => sink({ kind: "queue", queueId, status: "sent", position: 0, at: now() })));
   // Like Claude Code: text typed during a turn waits in the input box until the turn ends.
   if (a.status === "working" || inTurn.has(key)) {
     (held[key] ??= []).push(text);
     setAgent(key, { queued: (a.queued ?? 0) + 1, queuedText: a.queuedText ?? text, queuedSince: a.queuedSince ?? now() });
     // The demo's own long-running agents wrap up their turn soon, so the wait can be seen ending.
     if (!inTurn.has(key)) {
+      const gen = bumpTurnGen(key);
       inTurn.add(key);
-      later(8000, () => endTurn(key));
+      laterForAgent(key, gen, 1200, () => endTurn(key, gen));
     }
     return { ok: true, queueId, position: 0, agentStatus: a.status, waiting: true, ...watermark };
   }
@@ -986,11 +612,9 @@ function demoSend(key: string, text: string) {
   return { ok: true, queueId, position: 0, agentStatus: a.status, waiting: false, ...watermark };
 }
 
-/** The demo screen, with the typed line under it like a program's input box. */
+/** The demo screen, reflecting live choice cursor / resolved state and any typed input line. */
 function screen(agent: string | undefined) {
-  const t = agent ? typed[agent] : "";
-  if (!t) return { text: TERMINAL, ansi: TERMINAL_ANSI };
-  return { text: `${TERMINAL}> ${t}\n`, ansi: `${TERMINAL_ANSI}${E}38;2;255;143;179m>${E}0m ${t}${E}7m ${E}0m` };
+  return renderDemoTerminalScreen(agent ? choiceMenus.get(agent) : undefined, agent ? (typed[agent] ?? "") : "");
 }
 
 const LAUNCHERS = [
@@ -1126,6 +750,7 @@ const DEMO_FILES: DemoFileRecord[] = [
 ];
 
 function publish() {
+  if (!isMockServer(useSettings.getState().server)) return;
   const byHost: Record<string, Agent[]> = {};
   for (const a of agents) (byHost[a.deviceId] ??= []).push(a);
   useLive.setState({ devices: Object.fromEntries(devices.map((d) => [d.id, d])), agents: byHost, hasSnapshot: true });
@@ -1134,8 +759,36 @@ function publish() {
 const demoRestoreSettings = createDemoRestoreSettings();
 
 export function mockLink(): Link {
+  for (const t of timers) clearTimeout(t);
+  if (mockAssistantReplyTimer) {
+    clearTimeout(mockAssistantReplyTimer);
+    mockAssistantReplyTimer = null;
+  }
+  const sessionTimers: ReturnType<typeof setTimeout>[] = [];
+  timers = sessionTimers;
+  let closed = false;
+  const cleanups = new Set<() => void>();
+  const startedServer = useSettings.getState().server;
+  const boundToMockServer = isMockServer(startedServer);
+  const isActiveSession = () => {
+    if (closed || timers !== sessionTimers) return false;
+    const currentServer = useSettings.getState().server;
+    return boundToMockServer ? isMockServer(currentServer) : !currentServer || isMockServer(currentServer);
+  };
+  const trackTimeout = (ms: number, fn: () => void) => {
+    const h = setTimeout(() => {
+      const idx = sessionTimers.indexOf(h);
+      if (idx >= 0) sessionTimers.splice(idx, 1);
+      if (!isActiveSession()) return;
+      fn();
+    }, ms);
+    sessionTimers.push(h);
+    return h;
+  };
   devices = makeDevices();
   agents = makeAgents();
+  choiceMenus = createInitialDemoChoiceMenus(agents);
+  turnGen.clear();
   sent = {};
   typed = {};
   held = {};
@@ -1144,10 +797,10 @@ export function mockLink(): Link {
   const self: Device = { id: "dev_this_phone", name: "我的手机", kind: "viewer", platform: "android", online: true, createdAt: now(), lastSeenAt: now() };
   devices.push(self);
   useLive.setState({ link: "connecting", hasSnapshot: false });
-  const boot = setTimeout(() => {
-    useLive.setState({ self, link: "online", rttMs: 38 });
+  const boot = trackTimeout(350, () => {
+    useLive.setState({ self, link: "online", rttMs: null });
     publish();
-  }, 350);
+  });
   // Gentle liveliness: the working agent's turn ticks. The perf demo sends every agent anew, as a relay snapshot does.
   const perf = perfDemo();
   const demoAutoInstallByHost = new Map<string, boolean>();
@@ -1171,18 +824,17 @@ export function mockLink(): Link {
     ...(firstMacAgent
       ? [
           {
-            id: "ptl-m-oauth",
+            id: DEMO_PORTAL_DEFAULT_ID,
             hostId: HOST_A,
             agentKey: firstMacAgent.key,
             terminalId: firstMacAgent.localId,
             kind: "browser" as PortalKind,
-            title: "GitHub OAuth 登录授权 · 127.0.0.1:8787",
-            subtitle: "http://127.0.0.1:8787/oauth/callback?provider=github",
-            url: "http://127.0.0.1:8787/oauth/callback?provider=github",
+            title: DEMO_PORTAL_DEFAULT_TITLE,
+            subtitle: `${DEMO_PORTAL_HONEST_LABEL} · ${DEMO_PORTAL_DEFAULT_URL}`,
+            url: DEMO_PORTAL_DEFAULT_URL,
             canInteract: true,
-            transportHint: "p2p" as const,
-            width: 960,
-            height: 600,
+            width: DEMO_PORTAL_WIDTH,
+            height: DEMO_PORTAL_HEIGHT,
             createdAt: now() - 2 * MIN,
             updatedAt: now() - 10_000,
           },
@@ -1190,9 +842,8 @@ export function mockLink(): Link {
       : []),
   ];
   const portalWatchers = new Set<{ hostId: string; agentKey?: string; portalId?: string; onEvent: (e: any) => void }>();
+  const demoPortalEngine = new DemoPortalEngine();
   let portalSeq = 1;
-  let frameSeq = 1;
-  const MOCK_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
   const emitPortal = (action: "opened" | "updated" | "closed", item: PortalItem) => {
     const ev: PortalStreamEvent = { kind: "portal_event", action, item, at: now() };
     for (const w of portalWatchers) {
@@ -1200,6 +851,23 @@ export function mockLink(): Link {
       if (w.agentKey && item.agentKey !== w.agentKey) continue;
       if (w.portalId && w.portalId !== item.id) continue;
       w.onEvent(ev);
+    }
+  };
+  const emitPortalFrame = (item: PortalItem, frame: PortalFramePayload) => {
+    const frameEv: PortalStreamEvent = { kind: "portal_frame", ...frame };
+    const hbEv: PortalStreamEvent = {
+      kind: "portal_heartbeat",
+      portalId: item.id,
+      lastSentSeq: frame.seq,
+      idle: false,
+      fps: 12,
+      at: frame.at,
+    };
+    for (const w of portalWatchers) {
+      if (w.hostId !== item.hostId) continue;
+      if (w.portalId && w.portalId !== item.id) continue;
+      w.onEvent(frameEv);
+      w.onEvent(hbEv);
     }
   };
   const capsForHost = (hostId: string): HostPortalCapabilities =>
@@ -1227,12 +895,21 @@ export function mockLink(): Link {
           directPort: null,
         };
   const tick = setInterval(() => {
+    if (!isActiveSession()) return;
     agents = agents.map((a) => (a.status === "working" ? { ...a, updatedAt: now() } : perf ? { ...a } : a));
     publish();
   }, perf ? 3000 : 8000);
   return {
     async call(_to: string, method: RpcMethod, params: unknown) {
-      await new Promise((r) => setTimeout(r, 180));
+      await new Promise<void>((resolve) => {
+        const h = setTimeout(() => {
+          const idx = sessionTimers.indexOf(h);
+          if (idx >= 0) sessionTimers.splice(idx, 1);
+          resolve();
+        }, 180);
+        sessionTimers.push(h);
+      });
+      if (!isActiveSession()) throw new Error("demo link closed");
       const p = (params ?? {}) as { agent?: string; sub?: string; text?: string; keys?: string[]; before?: string; limit?: number; lite?: boolean; space?: string; spaceName?: string; spaceId?: string; folder?: string; launcher?: string; task?: string; modelId?: string; thinkingLevel?: string; roleSlot?: OmpModelRole; target?: ModelSwitchTarget; question?: string };
       if (String(method) === "restore.settings.get" || String(method) === "restore.settings.set") {
         return demoRestoreSettings(_to, method, params);
@@ -1251,13 +928,58 @@ export function mockLink(): Link {
         }
         case "terminal.send":
           return demoSend(p.agent ?? "", p.text ?? "");
-        case "terminal.keys":
-          agents = agents.map((a) => (a.key === p.agent && a.status === "blocked" ? { ...a, status: "working", statusSince: now(), errored: undefined, statusNote: undefined } : a));
-          publish();
+        case "terminal.keys": {
+          const targetAgent = agents.find((x) => x.key === p.agent);
+          const effect = applyDemoTerminalKeys(choiceMenus, targetAgent, Array.isArray(p.keys) ? p.keys : []);
+          if (!targetAgent) return { ok: true };
+          if (effect.kind === "cursor_moved") {
+            publish();
+            return { ok: true };
+          }
+          if (effect.kind === "interrupt") {
+            interruptAgent(targetAgent.key, effect.replyText);
+            return { ok: true };
+          }
+          if (effect.kind === "cancel") {
+            bumpTurnGen(targetAgent.key);
+            inTurn.delete(targetAgent.key);
+            delete held[targetAgent.key];
+            say(targetAgent.key, { kind: "assistant_message", text: effect.replyText });
+            say(targetAgent.key, { kind: "turn_end", reason: "cancelled" });
+            setAgent(targetAgent.key, {
+              status: "idle",
+              statusSince: now(),
+              errored: undefined,
+              statusNote: undefined,
+              queued: undefined,
+              queuedText: undefined,
+              queuedItems: undefined,
+              queuedSince: undefined,
+            });
+            return { ok: true };
+          }
+          if (effect.kind === "resolve_choice") {
+            const gen = bumpTurnGen(targetAgent.key);
+            inTurn.add(targetAgent.key);
+            say(targetAgent.key, { kind: "user_message", text: effect.userLabel });
+            setAgent(targetAgent.key, {
+              status: "working",
+              statusSince: now(),
+              errored: undefined,
+              statusNote: undefined,
+            });
+            laterForAgent(targetAgent.key, gen, 350, () => {
+              say(targetAgent.key, { kind: "assistant_message", text: effect.replyText });
+              say(targetAgent.key, { kind: "turn_end", reason: "completed" });
+              setAgent(targetAgent.key, { title: effect.resolvedTitle });
+              endTurn(targetAgent.key, gen);
+            });
+            return { ok: true };
+          }
           return { ok: true };
+        }
         case "terminal.interrupt":
-          inTurn.delete(p.agent ?? "");
-          if (p.agent) setAgent(p.agent, { status: "idle", statusSince: now() });
+          if (p.agent) interruptAgent(p.agent);
           return { ok: true };
         case "terminal.put":
         case "terminal.putBegin":
@@ -1296,10 +1018,10 @@ export function mockLink(): Link {
           const localId = `t${Math.floor(Math.random() * 900 + 100)}`;
           const a = ag(HOST_A, localId, launcher.id === "shell" ? "sh" : launcher.id, p.task ? "working" : "idle", p.task?.split("\n")[0] || `新的 ${launcher.label}`, `${spaceName} / ${(sp?.tabs ?? 0) + 1}`, folder, 0, { isShell: launcher.id === "shell", turn: 0 });
           // Like the real host: the agent shows up in agents.list a moment later.
-          setTimeout(() => {
+          trackTimeout(1500, () => {
             agents = [...agents, a];
             publish();
-          }, 1500);
+          });
           // Like a current host: a task goes in at start, or is typed in once the program is up (never into a shell).
           const task = p.task ? (launcher.id === "shell" ? ("failed" as const) : launcher.takesTask ? ("started" as const) : ("typed" as const)) : undefined;
           return { agent: a.key, space: sp?.id ?? "w-new", terminal: localId, task, taskNote: task === "failed" ? "终端不接任务" : undefined };
@@ -1323,7 +1045,7 @@ export function mockLink(): Link {
           };
         }
         case "host.metrics": {
-          return buildMockHostMetrics(_to);
+          return buildMockHostMetrics(_to, { hostB: HOST_B, hostC: HOST_C }, now());
         }
         case "host.quotas": {
           const t = now();
@@ -2056,14 +1778,17 @@ export function mockLink(): Link {
             .filter((it) => it.hostId === _to && (!rp.agent || it.agentKey === rp.agent))
             .sort((a, b) => b.updatedAt - a.updatedAt);
           const windows: RemoteWindowInfo[] | undefined = rp.includeWindows
-            ? [{ id: "screen:0", appName: "Remote Display", title: "主屏幕", bounds: { x: 0, y: 0, width: 1440, height: 900 }, isScreen: true }]
+            ? [
+                { id: "screen:0", appName: "本地演示桌面", title: "示例桌面（本地模拟）", bounds: { x: 0, y: 0, width: DEMO_PORTAL_WIDTH, height: DEMO_PORTAL_HEIGHT }, isScreen: true },
+                { id: "win:demo-board", appName: "本地演示窗口", title: "示例交互测试板（本地模拟）", bounds: { x: 0, y: 0, width: DEMO_PORTAL_WIDTH, height: DEMO_PORTAL_HEIGHT }, isScreen: false },
+              ]
             : undefined;
           return { items, ...(windows ? { windows } : {}), capabilities: capsForHost(_to) };
         }
         case "portal.open": {
           const rp = (params ?? {}) as { agent?: string; kind?: PortalKind; target?: string; url?: string; windowId?: string; title?: string };
           const kind: PortalKind = rp.kind ?? "browser";
-          const url = rp.url ?? (kind === "browser" ? rp.target || "http://127.0.0.1:8787/oauth" : undefined);
+          const url = rp.url ?? (kind === "browser" ? rp.target || DEMO_PORTAL_DEFAULT_URL : undefined);
           const item: PortalItem = {
             id: `ptl-m-${++portalSeq}`,
             hostId: _to,
@@ -2072,21 +1797,20 @@ export function mockLink(): Link {
             title:
               rp.title?.trim() ||
               (kind === "browser"
-                ? url || "远程浏览器"
+                ? DEMO_PORTAL_DEFAULT_TITLE
                 : kind === "window"
                   ? rp.windowId === "screen:0" || !rp.windowId
-                    ? "主屏幕"
-                    : "远程窗口"
-                  : rp.target || "远程文件"),
-            subtitle: url || rp.target,
+                    ? "示例桌面（本地模拟）"
+                    : "示例窗口（本地模拟）"
+                  : rp.target || "示例文件"),
+            subtitle: url ? `${DEMO_PORTAL_HONEST_LABEL} · ${url}` : rp.target || DEMO_PORTAL_HONEST_LABEL,
             ...(rp.target ? { targetPath: rp.target } : {}),
             ...(kind === "reveal" ? { parentDir: "docs", highlightName: (rp.target || "README.md").split("/").pop() } : {}),
             ...(url ? { url } : {}),
             ...(rp.windowId ? { windowId: rp.windowId } : {}),
             canInteract: kind === "browser" || kind === "window",
-            transportHint: "p2p",
-            width: 960,
-            height: 600,
+            width: DEMO_PORTAL_WIDTH,
+            height: DEMO_PORTAL_HEIGHT,
             createdAt: now(),
             updatedAt: now(),
           };
@@ -2103,6 +1827,7 @@ export function mockLink(): Link {
           const idx = demoPortals.findIndex((it) => it.id === portalId);
           if (idx >= 0) {
             const [rem] = demoPortals.splice(idx, 1);
+            demoPortalEngine.remove(portalId);
             if (rem) emitPortal("closed", rem);
           }
           return { ok: true };
@@ -2111,30 +1836,18 @@ export function mockLink(): Link {
           const portalId = String((params as { portalId?: string })?.portalId ?? "");
           const item = demoPortals.find((it) => it.id === portalId) ?? null;
           if (!item || (item.kind !== "browser" && item.kind !== "window")) return { frame: null, item };
-          const frame: PortalFramePayload = {
-            portalId: item.id,
-            seq: frameSeq++,
-            mime: "image/png",
-            data: MOCK_PNG_B64,
-            width: 960,
-            height: 600,
-            ...(item.url ? { url: item.url } : {}),
-            title: item.title,
-            canGoBack: item.kind === "browser",
-            canGoForward: false,
-            at: now(),
-          };
+          const frame = demoPortalEngine.getCurrentFrame(item);
           return { frame, item };
         }
         case "portal.input": {
           const rp = (params ?? {}) as { portalId?: string; input?: PortalInputAction };
           const item = demoPortals.find((it) => it.id === rp.portalId);
           if (!item) throw new Error("回传窗口不存在");
-          if (rp.input?.type === "navigate" && rp.input.action === "goto" && rp.input.url) {
-            item.url = rp.input.url;
-            item.subtitle = rp.input.url;
-            item.updatedAt = now();
-            emitPortal("updated", item);
+          if (rp.input) {
+            const { frame, itemChanged, frameChanged } = demoPortalEngine.applyInput(item, rp.input);
+            if (itemChanged || frameChanged) item.updatedAt = now();
+            if (itemChanged) emitPortal("updated", item);
+            if (frameChanged && (item.kind === "browser" || item.kind === "window")) emitPortalFrame(item, frame);
           }
           return { ok: true, ...(item.url ? { url: item.url } : {}), title: item.title };
         }
@@ -2144,7 +1857,7 @@ export function mockLink(): Link {
           const entries: FileEntry[] = [
             { name: "src", path: "src", kind: "dir", mtime: now() - 10 * MIN },
             { name: "README.md", path: "README.md", kind: "file", size: 512, mtime: now() - 10 * MIN },
-            { name: "oauth-flow.svg", path: "docs/oauth-flow.svg", kind: "file", size: 320, mtime: now() - 10 * MIN },
+            { name: "demo-guide.md", path: "docs/demo-guide.md", kind: "file", size: 320, mtime: now() - 10 * MIN },
           ];
           return { dirPath: "~/code/chord-book", parentDir: "~/code", highlightName: "README.md", entries, truncated: false };
         }
@@ -2271,30 +1984,29 @@ export function mockLink(): Link {
         const rp = (params ?? {}) as { portalId?: string; agent?: string };
         const w = { hostId: _to, agentKey: rp.agent, portalId: rp.portalId, onEvent };
         portalWatchers.add(w);
+        let hbTimer: ReturnType<typeof setInterval> | null = null;
         if (rp.portalId) {
           const item = demoPortals.find((it) => it.id === rp.portalId);
           if (item && (item.kind === "browser" || item.kind === "window")) {
-            const lastSentSeq = frameSeq++;
-            onEvent({
-              kind: "portal_frame",
-              portalId: item.id,
-              seq: lastSentSeq,
-              mime: "image/png",
-              data: MOCK_PNG_B64,
-              width: 960,
-              height: 600,
-              ...(item.url ? { url: item.url } : {}),
-              title: item.title,
-              canGoBack: item.kind === "browser",
-              canGoForward: false,
-              at: now(),
-            } satisfies PortalStreamEvent);
-            onEvent({ kind: "portal_heartbeat", portalId: item.id, lastSentSeq, idle: true, fps: 0, at: Date.now() } satisfies PortalStreamEvent);
+            const frame = demoPortalEngine.getCurrentFrame(item);
+            onEvent({ kind: "portal_frame", ...frame } satisfies PortalStreamEvent);
+            onEvent({ kind: "portal_heartbeat", portalId: item.id, lastSentSeq: frame.seq, idle: true, fps: 0, at: Date.now() } satisfies PortalStreamEvent);
+            hbTimer = setInterval(() => {
+              if (!isActiveSession()) return;
+              const live = demoPortals.find((it) => it.id === rp.portalId);
+              if (!live) return;
+              const latest = demoPortalEngine.getCurrentFrame(live);
+              onEvent({ kind: "portal_heartbeat", portalId: live.id, lastSentSeq: latest.seq, idle: true, fps: 0, at: Date.now() } satisfies PortalStreamEvent);
+            }, 2500);
           }
         }
-        return () => {
+        const disposePortal = () => {
+          if (hbTimer) clearInterval(hbTimer);
           portalWatchers.delete(w);
+          cleanups.delete(disposePortal);
         };
+        cleanups.add(disposePortal);
+        return disposePortal;
       }
       const p = (params ?? {}) as Partial<TerminalStreamParams> & { sub?: string };
       if (stream === "terminal") {
@@ -2305,6 +2017,7 @@ export function mockLink(): Link {
         let last: string[] | null = null;
         let seq = 0;
         const paint = () => {
+          if (!isActiveSession()) return;
           const s = screen(p.agent);
           if (!p.rows) return onEvent({ kind: "terminal", screen: { ...s, cols: 46, rows: 28 }, at: now() });
           const lines = s.ansi.split("\n");
@@ -2315,26 +2028,49 @@ export function mockLink(): Link {
         };
         const first = setTimeout(paint, 120);
         const timer = setInterval(paint, 500);
-        return () => {
+        const disposeStream = () => {
           clearTimeout(first);
           clearInterval(timer);
+          cleanups.delete(disposeStream);
           stop();
         };
+        cleanups.add(disposeStream);
+        return disposeStream;
       }
       const session = p.sub ? undefined : agents.find((x) => x.key === p.agent)?.sessionKey;
       return session ? listen(sessionSinks, session, onEvent) : () => undefined;
     },
     ping() {
-      useLive.setState({ rttMs: 30 + Math.round(Math.random() * 20) });
+      if (!isActiveSession()) return;
+      useLive.setState({ rttMs: null });
     },
     close() {
+      closed = true;
       clearTimeout(boot);
       clearInterval(tick);
+      for (const stopSub of [...cleanups]) stopSub();
+      cleanups.clear();
+      for (const t of sessionTimers) clearTimeout(t);
+      sessionTimers.length = 0;
       for (const t of timers) clearTimeout(t);
       timers = [];
+      if (mockAssistantReplyTimer) {
+        clearTimeout(mockAssistantReplyTimer);
+        mockAssistantReplyTimer = null;
+      }
     },
   };
 }
+
+const DEMO_SIMULATED_DEVICE_PRESETS: ReadonlyArray<{
+  name: string;
+  kind: DeviceKind;
+  platform: string;
+}> = [
+  { name: "演示设备 · 备用 Mac mini", kind: "host", platform: "darwin" },
+  { name: "演示设备 · 工作台笔记本", kind: "host", platform: "linux" },
+  { name: "演示设备 · 备用手机", kind: "viewer", platform: "android" },
+];
 
 export const mockApi = {
   async pair(_code: string, name: string, platform: string): Promise<PairResponse> {
@@ -2346,20 +2082,41 @@ export const mockApi = {
   },
   async joinRequest(id: string): Promise<JoinRequest> {
     await new Promise((r) => setTimeout(r, 250));
-    return { id, name: "家里的 Mac mini", kind: "host", platform: "darwin", expiresAt: now() + 5 * MIN };
+    return { id, name: "演示设备 · 家里的 Mac mini", kind: "host", platform: "darwin", expiresAt: now() + 5 * MIN };
   },
   async answerJoin(id: string, allow: boolean): Promise<Device | null> {
     await new Promise((r) => setTimeout(r, 300));
     if (!allow) return null;
-    const d: Device = { id: `dev_${id.slice(0, 6)}`, name: "家里的 Mac mini", kind: "host", platform: "darwin", online: true, createdAt: now(), lastSeenAt: now(), sources: ["hc"], version: "0.1.0" };
+    const d: Device = { id: `dev_${id.slice(0, 6)}`, name: "演示设备 · 家里的 Mac mini", kind: "host", platform: "darwin", online: true, createdAt: now(), lastSeenAt: now(), sources: ["hc"], version: "0.1.0" };
     devices = [...devices.filter((x) => x.id !== d.id), d];
     publish();
     return d;
   },
   async createPairCode(_kind?: DeviceKind): Promise<PairCode> {
     await new Promise((r) => setTimeout(r, 250));
-    const code = `MEOW-${1000 + Math.floor(Math.random() * 9000)}`;
+    const code = "DEMO-PREVIEW";
     return { code, expiresAt: now() + 10 * MIN, link: pairLink(MOCK_PUBLIC_URL, code) };
+  },
+  async simulateDemoDeviceJoin(): Promise<Device> {
+    if (devices.length === 0) devices = makeDevices();
+    const existingSimCount = devices.filter((d) => d.id.startsWith("dev_demo_sim_")).length;
+    const preset = DEMO_SIMULATED_DEVICE_PRESETS[existingSimCount % DEMO_SIMULATED_DEVICE_PRESETS.length]!;
+    const seq = existingSimCount + 1;
+    const suffix = existingSimCount >= DEMO_SIMULATED_DEVICE_PRESETS.length ? ` #${seq}` : "";
+    const t = now();
+    const simulated: Device = {
+      id: `dev_demo_sim_${seq}`,
+      name: `${preset.name}${suffix}`,
+      kind: preset.kind,
+      platform: preset.platform,
+      online: true,
+      createdAt: t,
+      lastSeenAt: t,
+      ...(preset.kind === "host" ? { sources: ["hc"], version: "0.1.0" } : {}),
+    };
+    devices = [...devices.filter((x) => x.id !== simulated.id), simulated];
+    publish();
+    return simulated;
   },
   async revoke(id: string): Promise<void> {
     devices = devices.filter((d) => d.id !== id);
@@ -2422,6 +2179,7 @@ function aid(prefix: string) {
 }
 
 function aput(item: AssistantItem) {
+  if (!isMockServer(useSettings.getState().server)) return;
   const i = assistantItems.findIndex((x) => x.id === item.id);
   if (i >= 0) assistantItems[i] = item;
   else assistantItems.push(item);
@@ -2456,10 +2214,30 @@ function demoState(): AssistantState {
 }
 
 let mockAssistantReplyTimer: ReturnType<typeof setTimeout> | null = null;
+type DemoCalendarWriter = (task: WorkspaceTask) => void | Promise<void>;
+let demoCalendarWriter: DemoCalendarWriter | null = null;
+let demoScheduledTasks: WorkspaceTask[] = [];
+
+function persistDemoCalendarTask(task: WorkspaceTask): void {
+  demoScheduledTasks = [...demoScheduledTasks.filter((t) => t.id !== task.id), task];
+  if (demoCalendarWriter) {
+    void Promise.resolve(demoCalendarWriter(task)).catch(() => undefined);
+    return;
+  }
+  void import("./assistantWorkspace")
+    .then((mod) => mod.updateWorkspaceItem(task.id, { kind: "task", value: task }))
+    .catch(() => undefined);
+}
 
 export const mockAssistant = {
   bind(sink: AssistantSink) {
     assistantSink = sink;
+  },
+  bindCalendarWriter(writer: DemoCalendarWriter | null) {
+    demoCalendarWriter = writer;
+  },
+  scheduledTasks(): readonly WorkspaceTask[] {
+    return demoScheduledTasks.slice();
   },
   state: demoState,
   say(
@@ -2467,6 +2245,8 @@ export const mockAssistant = {
     sourceHint?: AssistantSourceDeviceHint,
     images?: readonly AssistantImageUploadInput[],
   ) {
+    if (!isMockServer(useSettings.getState().server)) return;
+    const saySession = timers;
     if (mockAssistantReplyTimer) {
       clearTimeout(mockAssistantReplyTimer);
       mockAssistantReplyTimer = null;
@@ -2501,37 +2281,42 @@ export const mockAssistant = {
       ...(sourceDevice ? { sourceDevice } : {}),
     });
     assistantSink?.busy(true, "在想");
-    // Once per demo: a little later the assistant speaks up on its own.
-    if (!assistantItems.some((x) => x.role === "notice")) setTimeout(() => mockAssistant.notice("done"), 5000);
-    mockAssistantReplyTimer = setTimeout(() => {
-      mockAssistantReplyTimer = null;
-      const blocked = agents.filter((a) => a.status === "blocked" && !a.isShell);
-      const working = agents.filter((a) => a.status === "working" && !a.isShell);
-      const done = agents.filter((a) => a.status === "done" && !a.isShell);
-      if (attachments?.length) {
+    const replyTimer = setTimeout(() => {
+      const idx = saySession.indexOf(replyTimer);
+      if (idx >= 0) saySession.splice(idx, 1);
+      if (mockAssistantReplyTimer === replyTimer) mockAssistantReplyTimer = null;
+      if (timers !== saySession || !isMockServer(useSettings.getState().server)) return;
+      const plan = planDemoAssistantTurn({
+        text,
+        attachments,
+        agents,
+        devices,
+        confirm: assistantConfirm,
+        nowMs: now(),
+        makeId: aid,
+      });
+      if (plan.kind === "calendar_task") {
+        persistDemoCalendarTask(plan.task);
         aput({
           id: aid("a"),
           ts: now(),
           role: "assistant",
-          text: `收到你发来的 ${attachments.length} 张图片（${attachments.map((a) => a.name).join("、")}），我已经看清画面内容了，需要我帮你做什么？`,
-          steps: [`查看 ${attachments.length} 张图片`],
+          text: plan.replyText,
+          steps: plan.steps,
           via: "text",
         });
-        assistantSink?.busy(false);
-        return;
-      }
-      if (/提醒|叫我/.test(text)) {
-        const r: Reminder = { id: aid("r"), text: text.replace(/^(帮我|请)?/, "").slice(0, 40), createdAt: now(), dueAt: now() + 10 * MIN };
-        assistantReminders = [...remindersNow(), r];
-        aput({ id: aid("a"), ts: now(), role: "assistant", text: "好，10 分钟后提醒你。", steps: ["设了一个提醒"], via: "text" });
+      } else if (plan.kind === "reminder") {
+        assistantReminders = [...remindersNow(), plan.reminder];
+        aput({
+          id: aid("a"),
+          ts: now(),
+          role: "assistant",
+          text: plan.replyText,
+          steps: plan.steps,
+          via: "text",
+        });
         assistantSink?.reset(demoState());
-      } else if (/发|回|继续|删|同意|批准/.test(text) && blocked[0]) {
-        const a = blocked[0];
-        // As the relay does it: the card names the agent and its computer, carries the message made from
-        // the person's words and those words; it runs at once unless "ask first" is on. Nothing real is sent.
-        const sent = "可以，删掉旧的迁移脚本吧。";
-        const ask = assistantConfirm === "always";
-        const name = a.where?.split(" / ")[0] || a.title;
+      } else if (plan.kind === "agent_send") {
         aput({
           id: aid("act"),
           ts: now(),
@@ -2540,29 +2325,24 @@ export const mockAssistant = {
           action: {
             id: aid("x"),
             kind: "send",
-            agent: a.key,
-            agentTitle: a.title,
-            agentName: name,
-            device: a.deviceId,
-            deviceName: devices.find((d) => d.id === a.deviceId)?.name,
-            text: sent,
-            said: text.trim() === sent ? undefined : text.trim(),
-            summary: `给「${a.title}」发送：${sent}`,
-            state: ask ? "pending" : "done",
-            result: ask ? undefined : "发了（演示，没有真的发）",
+            agent: plan.target.key,
+            agentTitle: plan.target.title,
+            agentName: plan.targetName,
+            device: plan.target.deviceId,
+            ...(plan.deviceName ? { deviceName: plan.deviceName } : {}),
+            text: plan.messageText,
+            summary: `给「${plan.target.title}」发送：${plan.messageText}`,
+            state: plan.askFirst ? "pending" : "done",
+            result: plan.askFirst ? undefined : "演示模拟发送（不会触碰真实电脑）",
             createdAt: now(),
           },
         });
-        aput({ id: aid("a"), ts: now() + 1, role: "assistant", text: ask ? "点确认就发。" : "发了，回了我告诉你。", steps: [`读了「${name}」的对话`, ...(ask ? [] : [`给「${name}」发了消息`])], via: "text" });
-      } else if (/等|需要|卡/.test(text)) {
         aput({
           id: aid("a"),
-          ts: now(),
+          ts: now() + 1,
           role: "assistant",
-          text: blocked.length
-            ? `有 ${blocked.length} 个在等你：\n${blocked.map((a) => `- 「${a.title}」（${devices.find((d) => d.id === a.deviceId)?.name ?? "电脑"}）`).join("\n")}\n\n第一个在问要不要删旧的迁移脚本，要我替你回它吗？`
-            : "现在没有谁在等你。",
-          steps: [`看了 ${agents.length} 个 agent`],
+          text: plan.replyText,
+          steps: plan.steps,
           via: "text",
         });
       } else {
@@ -2570,16 +2350,19 @@ export const mockAssistant = {
           id: aid("a"),
           ts: now(),
           role: "assistant",
-          text: `现在 ${working.length} 个在干活，${blocked.length} 个等你，${done.length} 个刚跑完。${blocked[0] ? `最急的是「${blocked[0].title}」。` : ""}想看哪个？`,
-          steps: [`看了 ${agents.length} 个 agent`],
+          text: plan.replyText,
+          steps: plan.steps,
           via: "text",
         });
       }
       assistantSink?.busy(false);
-    }, 900);
+    }, 650);
+    mockAssistantReplyTimer = replyTimer;
+    saySession.push(replyTimer);
   },
   /** Something the assistant brings up by itself, as it does after looking at an agent that stopped. */
   notice(which: "done" | "blocked" = "done") {
+    if (!isMockServer(useSettings.getState().server)) return;
     const a = agents.find((x) => x.status === which && !x.isShell);
     if (!a) return;
     const done = which === "done";

@@ -119,7 +119,7 @@ function Draft({ scene, act, paired, inputBox }: Controls & Pick<StageProps, "pa
           <PocketButton variant="ghost" onClick={sample} disabled={!!scene.busy}
             title="填入一份可以修改的清单" data-testid="first-example"><ListChecks/>列清单</PocketButton>
           {!scene.ready && scene.panel?.kind!=="route" && <PocketButton variant="ghost" disabled={!!scene.busy} onClick={()=>void act({type:"pair"})}
-            data-testid="first-connect">{paired ? <Plug/> : <Monitor/>}{paired ? "接入模型" : "连电脑"}</PocketButton>}
+            data-testid="first-connect">{paired ? <Plug/> : <Monitor/>}{paired ? "接入模型" : "登录或连电脑"}</PocketButton>}
           <PocketIconButton aria-label={scene.busy==="send" ? "正在发送" : "发送"} disabled={!canSend}
             className="fc-send" data-testid="first-send" onClick={()=>void act({type:"submit"})}>
             <ArrowUp size={22} strokeWidth={2.3}/>
@@ -238,7 +238,7 @@ export function FirstStage({conversation, paired, connection, onLeave, nextLabel
             {panel === "route" && <section className="fc-route">
               <p>{paired ? "这件事需要用到模型。接好以后，再从这句继续。" : "这件事需要连上电脑。草稿先放在这里，不会自动发送。"}</p>
               <PocketButton variant="ghost" data-testid="first-route" onClick={()=>void act({type:"pair"})}>
-                {paired ? "接入模型" : "连接电脑"}<ChevronRight size={17}/></PocketButton>
+                {paired ? "接入模型" : "登录或连接电脑"}<ChevronRight size={17}/></PocketButton>
             </section>}
             {reading && <div ref={body} tabIndex={-1} className="fc-panel">
               {panel==="pair" ? connection : <Notebook scene={scene} act={act}/>}

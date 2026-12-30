@@ -21,7 +21,8 @@ import {
   type AgentWorkSpan,
 } from "./soundEventGate";
 export { classifyAttentionAlertSuppression, isSubagentLikeAgent };
-import { needsPromptEvidence, unconfirmedPrompt, visibleAgentKeys } from "./agentAlertContext";
+import { visibleAgentKeys } from "./agentAlertContext";
+import { hasPromptEvidence } from "./agentPromptEvidence";
 import { rpcCall } from "./relay";
 import { agentSpace, allAgents, createStore, findAgent, liveStore, settingsStore, spacedTitle } from "./store";
 import {
@@ -118,6 +119,13 @@ export function classifyAttentionCategory(
   }
   if (agent.status === "done") return "completed";
   return null;
+}
+
+/** The label classifier also handles historical notes; live delivery needs an actual request. */
+function activeAttentionCategory(agent: Pick<Agent, "status"> & Partial<Agent>): AttentionCategory | null {
+  if (agent.errored) return "error";
+  if (hasPromptEvidence(agent)) return classifyAttentionCategory(agent);
+  return agent.status === "done" ? "completed" : null;
 }
 
 export function sortAttentionItems(items: AttentionItem[]): AttentionItem[] {
@@ -249,7 +257,7 @@ export function isAgentAttentionDismissed(
   tracker: AttentionTracker,
   agent: Pick<Agent, "key" | "status" | "statusKind" | "statusSince" | "statusNote" | "errored" | "interaction">,
 ): boolean {
-  const category = classifyAttentionCategory(agent);
+  const category = activeAttentionCategory(agent);
   if (!isIncidentCategory(category)) return false;
   const sig = attentionIncidentSignature(agent, category);
   return tracker.dismissedSigByKey?.get(agent.key) === sig;
@@ -265,7 +273,7 @@ export function dismissAttentionInTracker(
   if (target && agents) {
     const agent = agents.find((a) => a.key === target.agentKey);
     if (agent) {
-      const category = classifyAttentionCategory(agent);
+      const category = activeAttentionCategory(agent);
       if (isIncidentCategory(category)) {
         const dismissed = ensureDismissedMap(tracker);
         dismissed.delete(agent.key);
@@ -286,7 +294,7 @@ export function clearAllAttentionInTracker(
   const byKey = new Map<string, Agent>();
   for (const a of agents) {
     byKey.set(a.key, a);
-    const category = classifyAttentionCategory(a);
+    const category = activeAttentionCategory(a);
     if (isIncidentCategory(category)) {
       dismissed.delete(a.key);
       dismissed.set(a.key, attentionIncidentSignature(a, category));
@@ -295,7 +303,7 @@ export function clearAllAttentionInTracker(
   for (const item of items) {
     const agent = byKey.get(item.agentKey);
     if (!agent) continue;
-    const category = classifyAttentionCategory(agent);
+    const category = activeAttentionCategory(agent);
     if (isIncidentCategory(category)) {
       dismissed.delete(agent.key);
       dismissed.set(agent.key, attentionIncidentSignature(agent, category));
@@ -440,8 +448,7 @@ export function reconcileAttentionSnapshot(
     }
     const agent = byKey.get(item.agentKey);
     if (!agent) continue;
-    const hasInteraction = Boolean(agent.interaction?.kind);
-    if ((item.category === "approval" || item.category === "question") && agent.status !== "blocked" && !hasInteraction) continue;
+    if ((item.category === "approval" || item.category === "question") && !hasPromptEvidence(agent)) continue;
     if (item.category === "error" && !agent.errored) continue;
     if (item.category === "completed") {
       if (agent.status !== "done" || (windowFocused && focusedKeys.has(agent.key))) continue;
@@ -463,7 +470,9 @@ export function reconcileAttentionSnapshot(
     const prevInteraction = tracker.prevInteractionKind?.get(a.key);
     tracker.prevStatus.set(a.key, a.status);
     tracker.prevErrored.set(a.key, Boolean(a.errored));
-    tracker.prevInteractionKind?.set(a.key, a.interaction?.kind);
+    const category = activeAttentionCategory(a);
+    const interactive = category === "approval" || category === "question";
+    tracker.prevInteractionKind?.set(a.key, interactive ? a.interaction?.kind : undefined);
 
     const isHostFirstSeed = firstSeed || !seededDevices.has(a.deviceId);
     if (isHostFirstSeed && a.deviceId) {
@@ -474,7 +483,6 @@ export function reconcileAttentionSnapshot(
     const priorSpan = updateAgentWorkSpan(workSpans, tracker.workStartedAt, a.key, a, now);
     const workStart = priorSpan?.hostStartMs ?? priorSpan?.localStartMs;
 
-    const category = classifyAttentionCategory(a);
     let supersededDismissal = false;
     if (isIncidentCategory(category)) {
       const sig = attentionIncidentSignature(a, category);
@@ -516,17 +524,12 @@ export function reconcileAttentionSnapshot(
       continue;
     }
 
-    const needsInteractive = a.status === "blocked" || Boolean(a.interaction?.kind);
-    // The first confirmed prompt after a speculative block is still a new event.
-    const prevNeedsInteractive = Boolean(prevInteraction) ||
-      (prevSt === "blocked" && !prevErr && (!a.interaction || !needsPromptEvidence(a)));
-    const enteredBlocked = needsInteractive && !prevNeedsInteractive;
     const enteredError = Boolean(a.errored) && !prevErr;
     const finishedWork = a.status === "done" && prevSt === "working";
 
     const frozenIdentity = noticeIdentity(a);
 
-    if (category === "approval" || category === "question") {
+    if (interactive) {
       const item: AttentionItem = {
         id: `${a.key}:${category}`,
         agentKey: a.key,
@@ -538,15 +541,12 @@ export function reconcileAttentionSnapshot(
         deviceId: a.deviceId,
       };
       itemMap.set(a.key, item);
-      if (enteredBlocked || supersededDismissal) {
+      if (!prevInteraction || supersededDismissal) {
         if (!viewingNow) {
-          const unconfirmed = unconfirmedPrompt(a);
-          // Only a written question from a legacy host may peek. A label stays in the list.
-          if (!unconfirmed) chimes.push({ kind: "blocked", elapsedMs: 0 });
-          else if (!a.statusKind || !/[?？]$/u.test(a.statusNote?.trim() ?? "")) continue;
+          chimes.push({ kind: "blocked", elapsedMs: 0 });
           systemAlerts.push({ item, category, elapsedMs: 0, targetIdentity: frozenIdentity });
           newPeek = item;
-        } else if (!unconfirmedPrompt(a)) {
+        } else {
           focusedTransitions.push({ agentKey: a.key, category, targetIdentity: frozenIdentity });
         }
       }
@@ -850,7 +850,7 @@ export function acknowledgeAgentAttention(agentKey: string): boolean {
   if (!agentKey || agentKey.startsWith("demo/")) return false;
   const agent = findAgent(agentKey);
   if (!agent) return false;
-  const category = classifyAttentionCategory(agent);
+  const category = activeAttentionCategory(agent);
   if (!isIncidentCategory(category)) return false;
 
   const sig = attentionIncidentSignature(agent, category);

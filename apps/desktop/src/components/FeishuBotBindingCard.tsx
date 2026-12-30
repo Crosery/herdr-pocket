@@ -152,12 +152,16 @@ export const FeishuBotBindingCard = memo(function FeishuBotBindingCard({
   const startProvision = useCallback(async () => {
     const cleanName = assistantName.trim() || (targetKind === "main" ? "小羊" : "协作助理");
     const cleanDesc = assistantDesc?.trim() || undefined;
+    // For the main assistant against a live relay, let the relay coordinator resolve the authoritative
+    // customized main assistant name (`settings.customName`) instead of overwriting it with stale config defaults.
+    const includeExplicitName = targetKind === "project" || isDemoMode(apiOptions);
     setBusy("provision");
     setErrorText(null);
     try {
       if (attemptIdRef.current) void cancelFeishuBotProvision(attemptIdRef.current, apiOptions);
       const res = await beginFeishuBotProvision({
-        targetKind, ...(targetKind === "project" && botId ? { botId } : {}), region, name: cleanName,
+        targetKind, ...(targetKind === "project" && botId ? { botId } : {}), region,
+        ...(includeExplicitName && cleanName ? { name: cleanName } : {}),
         ...(cleanDesc ? { desc: cleanDesc } : {}), scenario: targetKind === "project" ? "multi_bot_war_room" : "owner_dm",
       }, apiOptions);
       if (!mountedRef.current) return;
@@ -188,8 +192,31 @@ export const FeishuBotBindingCard = memo(function FeishuBotBindingCard({
       setBinding(res.binding);
       setAvatarFailed(false);
       onBindingChangeRef.current?.(res.binding);
-      if (res.updatedAssistant?.name) onAssistantNameSyncedRef.current?.(res.updatedAssistant.name);
-      toast(direction === "pull_to_assistant" ? "已将飞书机器人名称同步到当前助理" : "已刷新飞书机器人资料与权限状态");
+      const remoteName = res.binding.feishuName?.trim() || "";
+      const hasUnknown = res.binding.syncStates.includes("unknown");
+      if (direction === "pull_to_assistant") {
+        const syncedName = res.updatedAssistant?.name?.trim() || "";
+        if (!remoteName || !syncedName) {
+          setErrorText("飞书侧未返回机器人名称，已保留当前本地名称");
+          return;
+        }
+        onAssistantNameSyncedRef.current?.(syncedName);
+        toast("已将飞书机器人名称同步到当前助理");
+        return;
+      }
+      if (!remoteName) {
+        setErrorText("飞书侧未返回机器人名称，已保留本地名称并待重新核对");
+        return;
+      }
+      if (hasUnknown) {
+        setErrorText("部分飞书机器人资料暂未核对完成，请稍后重试");
+        return;
+      }
+      toast(
+        res.binding.syncStates.includes("name_drift")
+          ? "已刷新飞书机器人资料（检测到名称差异，已保留本地名称）"
+          : "已刷新飞书机器人资料与权限状态",
+      );
     } catch (err) {
       if (mountedRef.current) setErrorText(err instanceof Error && err.message.trim() ? err.message.trim() : "同步飞书资料失败");
     } finally {
@@ -199,11 +226,42 @@ export const FeishuBotBindingCard = memo(function FeishuBotBindingCard({
 
   const handleOpenConsole = useCallback(async () => {
     if (!binding) return;
-    const nameToCopy = assistantName.trim() || binding.assistantName;
-    if (nameToCopy) await copyToClipboard(nameToCopy).catch(() => false);
-    await openExternalUrl(resolveFeishuConsoleUrl(binding)).catch(() => {});
-    toast("已复制助理名称，正在打开飞书后台");
-  }, [assistantName, binding, toast]);
+    setErrorText(null);
+    const nameToCopy =
+      targetKind === "main"
+        ? (binding.assistantName?.trim() || assistantName.trim())
+        : (assistantName.trim() || binding.assistantName?.trim() || "");
+    let copied = false;
+    if (nameToCopy) {
+      try {
+        copied = (await copyToClipboard(nameToCopy)) !== false;
+      } catch {
+        copied = false;
+      }
+    }
+    let openError: string | null = null;
+    try {
+      const openedResult = await openExternalUrl(resolveFeishuConsoleUrl(binding)) as unknown;
+      if (openedResult === false) {
+        openError = "无法打开飞书开放平台后台，请手动访问";
+      }
+    } catch (err) {
+      openError =
+        err instanceof Error && err.message.trim()
+          ? `无法打开飞书开放平台后台：${err.message.trim()}`
+          : "无法打开飞书开放平台后台，请手动访问";
+    }
+    if (!mountedRef.current) return;
+    if (openError) {
+      setErrorText(copied ? `${openError}（助理名称已复制到剪贴板）` : openError);
+      return;
+    }
+    if (nameToCopy && !copied) {
+      toast("正在打开飞书后台（复制助理名称失败，请手动输入）");
+      return;
+    }
+    toast(copied ? "已复制助理名称，正在打开飞书后台" : "正在打开飞书后台");
+  }, [assistantName, binding, targetKind, toast]);
 
   const handlePatch = useCallback(async (patch: Parameters<typeof updateFeishuBotBinding>[1]) => {
     if (!binding) return;
@@ -338,10 +396,18 @@ export const FeishuBotBindingCard = memo(function FeishuBotBindingCard({
             </div>
             <div className="fbb-drift-actions">
               <PocketButton size="sm" variant="soft" disabled={busy !== null} data-testid="feishu-bot-sync-btn"
-                onClick={() => void handleSync(drift?.hasNameDrift ? "pull_to_assistant" : "probe")}>
+                onClick={() => void handleSync("probe")}>
                 {busy === "sync" ? <Loader2 size={12} className="fbb-spin" /> : <RefreshCw size={12} />}<span>同步飞书资料</span>
               </PocketButton>
-              <PocketButton size="sm" variant="ghost" disabled={busy !== null} data-testid="feishu-bot-console-btn" onClick={() => void handleOpenConsole()}>
+              {drift?.hasNameDrift && binding.feishuName?.trim() ? (
+                <PocketButton size="sm" variant="ghost" disabled={busy !== null} data-testid="feishu-bot-pull-name-btn"
+                  onClick={() => void handleSync("pull_to_assistant")}>
+                  <span>用飞书名覆盖本地</span>
+                </PocketButton>
+              ) : null}
+              <PocketButton size="sm" variant="ghost" disabled={busy !== null} data-testid="feishu-bot-console-btn"
+                title="复制本地助理名称并打开飞书开放平台修改名称或头像"
+                onClick={() => void handleOpenConsole()}>
                 <ExternalLink size={12} /><span>飞书后台修改头像</span>
               </PocketButton>
             </div>

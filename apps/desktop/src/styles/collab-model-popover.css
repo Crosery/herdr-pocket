@@ -8,6 +8,7 @@
   background: transparent;
   outline: none;
   max-width: calc(100vw - 24px);
+  transform-origin: var(--radix-popover-content-transform-origin, bottom left);
 }
 
 .cb-ump-popover-shell .asst-driver-popover.is-unified {
@@ -16,17 +17,23 @@
   bottom: auto;
   z-index: auto;
   width: min(476px, calc(100vw - 24px), var(--radix-popover-content-available-width, 100vw));
+  min-width: min(440px, calc(100vw - 24px), var(--radix-popover-content-available-width, 100vw));
   max-width: min(476px, calc(100vw - 24px));
   max-height: min(80dvh, var(--radix-popover-content-available-height, 80dvh));
   display: flex;
   flex-direction: column;
   overflow: hidden;
   gap: 0;
+  transform-origin: bottom left;
 }
 
 .cb-ump-popover-shell .v3-ump-shell {
   min-height: 0;
   flex: 1 1 auto;
+}
+
+.cb-ump-popover-shell .v3-ump-foot.has-effort-slider {
+  align-items: center;
 }
 
 .cb-ump-top-slot {
@@ -192,6 +199,7 @@
   border: 0;
   background: transparent;
   outline: none;
+  transform-origin: var(--radix-popover-content-transform-origin, bottom left);
 }
 
 .cb-effort-popover-shell .asst-effort-popover.model-pop.is-effort-slider {
@@ -199,6 +207,8 @@
   left: auto;
   bottom: auto;
   width: min(272px, calc(100vw - 24px));
+  min-width: min(268px, calc(100vw - 24px));
   max-width: calc(100vw - 24px);
+  transform-origin: bottom left;
   z-index: auto;
 }

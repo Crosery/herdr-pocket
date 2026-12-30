@@ -1,8 +1,14 @@
-import { Contact, MessageCircle, Newspaper, RadioTower, Rss, Users, X } from "lucide-react";
-import { channelLabelOf, type AssistantPhoneThread } from "../lib/assistantPhoneState";
+import { Contact, MessageCircle, Newspaper, Rss, Users, X } from "lucide-react";
+import {
+  channelLabelOf,
+  liveStageStatusText,
+  type AssistantPhoneLiveActivity,
+  type AssistantPhoneThread,
+} from "../lib/assistantPhoneState";
 import type { InboxRow } from "../lib/phoneInbox";
-import { openPhone, type InboxFilter } from "../lib/phoneNavigation";
+import type { InboxFilter } from "../lib/phoneNavigation";
 import { formatTeaClock, resolveTeaAvatarSrc } from "../lib/teaHouse";
+import { PhoneInboxEmpty, type EmptySources } from "./PhoneInboxEmpty";
 import { PocketButton } from "./PocketUI";
 import { SocialBrandIcon } from "./SocialBrandIcons";
 
@@ -44,7 +50,7 @@ function threadLabel(thread: AssistantPhoneThread, live: string, name: string) {
   return "待回复";
 }
 
-interface InboxProps {
+interface InboxProps extends EmptySources {
   rows: InboxRow[];
   filter: InboxFilter;
   name: string;
@@ -53,6 +59,7 @@ interface InboxProps {
   onBrief: (key: string) => void;
   liveThread?: string;
   liveStatus: string;
+  traces?: readonly AssistantPhoneLiveActivity[];
 }
 
 function describe(row: InboxRow, props: InboxProps) {
@@ -87,54 +94,101 @@ function describe(row: InboxRow, props: InboxProps) {
   };
 }
 
+function PhoneTraceStrip({
+  traces,
+  onOpenThread,
+}: {
+  traces: readonly AssistantPhoneLiveActivity[];
+  onOpenThread: (threadId: string) => void;
+}) {
+  if (!traces.length) return null;
+  const visible = traces.slice(0, 3);
+  return (
+    <div
+      className="ap-trace-strip"
+      data-testid="assistant-phone-trace-strip"
+      role="region"
+      aria-label="最近处理轨迹"
+      style={{ display: "flex", flexWrap: "wrap", gap: 6, padding: "6px 10px 4px" }}
+    >
+      {visible.map((trace) => {
+        const label = liveStageStatusText(trace);
+        if (!label) return null;
+        const tone = trace.stage === "failed" || trace.stage === "unverified" ? "warn" : "normal";
+        return trace.threadId ? (
+          <PocketButton
+            key={trace.opId}
+            size="sm"
+            variant="ghost"
+            data-testid={`assistant-phone-trace-${trace.opId}`}
+            data-stage={trace.stage}
+            data-tone={tone}
+            onClick={() => onOpenThread(trace.threadId!)}
+          >
+            <span className="truncate">{label}</span>
+          </PocketButton>
+        ) : (
+          <span
+            key={trace.opId}
+            className="ap-status-chip truncate"
+            data-testid={`assistant-phone-trace-${trace.opId}`}
+            data-stage={trace.stage}
+            data-tone={tone}
+          >
+            {label}
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
 export function RadioPhoneInbox(props: InboxProps) {
+  const traces = props.traces ?? [];
   if (!props.rows.length) {
-    const partners = props.filter === "partners";
-    const updates = props.filter === "updates";
     return (
-      <div className="ap-empty" data-testid="assistant-phone-empty">
-        <RadioTower size={28} strokeWidth={1.8} aria-hidden />
-        <strong>{partners ? "暂无伙伴消息" : updates ? "暂无订阅动态" : "暂无消息"}</strong>
-        <PocketButton variant="soft" size="sm" data-testid="assistant-phone-manage-conn-btn"
-          onClick={() => openPhone(partners ? "partners" : updates ? "subscriptions" : "sources")}>
-          {partners ? "查看伙伴" : updates ? "查看订阅源" : "查看消息来源"}
-        </PocketButton>
-      </div>
+      <>
+        <PhoneTraceStrip traces={traces} onOpenThread={props.onRead} />
+        <PhoneInboxEmpty accounts={props.accounts} assistantId={props.assistantId} filter={props.filter} />
+      </>
     );
   }
   return (
-    <ul className="ap-thread-list" aria-label="消息与动态">
-      {props.rows.map((row) => {
-        const entry = describe(row, props);
-        return (
-          <li key={row.key}>
-            <PocketButton variant="ghost" className={"ap-row" + (entry.live ? " is-live-target" : "")}
-              data-testid={entry.id} onClick={entry.onClick}>
-              <span className="ap-row-avatar-wrap">
-                {entry.avatar ? (
-                  <img src={entry.avatar} alt="" className="ap-row-avatar-img" loading="lazy" />
-                ) : <span className="ap-row-avatar" aria-hidden>{entry.icon}</span>}
-                <span className="ap-row-source-badge" aria-hidden>{entry.badge}</span>
-              </span>
-              <span className="ap-row-main">
-                <span className="ap-row-top">
-                  <strong className="ap-row-title truncate">{entry.title}</strong>
-                  {entry.time && <time className="ap-row-time mono">{entry.time}</time>}
+    <>
+      <PhoneTraceStrip traces={traces} onOpenThread={props.onRead} />
+      <ul className="ap-thread-list" aria-label="消息与动态">
+        {props.rows.map((row) => {
+          const entry = describe(row, props);
+          return (
+            <li key={row.key}>
+              <PocketButton variant="ghost" className={"ap-row" + (entry.live ? " is-live-target" : "")}
+                data-testid={entry.id} onClick={entry.onClick}>
+                <span className="ap-row-avatar-wrap">
+                  {entry.avatar ? (
+                    <img src={entry.avatar} alt="" className="ap-row-avatar-img" loading="lazy" />
+                  ) : <span className="ap-row-avatar" aria-hidden>{entry.icon}</span>}
+                  <span className="ap-row-source-badge" aria-hidden>{entry.badge}</span>
                 </span>
-                <span className="ap-row-snippet truncate">{entry.snippet}</span>
-                <span className="ap-row-foot">
-                  <span className="ap-status-chip truncate" data-status={entry.status}>{entry.label}</span>
-                  {entry.unread > 0 && (
-                    <span className="ap-unread-pill mono" aria-label={entry.unread + " 条未读"}>
-                      {entry.unread > 99 ? "99+" : entry.unread}
-                    </span>
-                  )}
+                <span className="ap-row-main">
+                  <span className="ap-row-top">
+                    <strong className="ap-row-title truncate">{entry.title}</strong>
+                    {entry.time && <time className="ap-row-time mono">{entry.time}</time>}
+                  </span>
+                  <span className="ap-row-snippet truncate">{entry.snippet}</span>
+                  <span className="ap-row-foot">
+                    <span className="ap-status-chip truncate" data-status={entry.status}>{entry.label}</span>
+                    {entry.unread > 0 && (
+                      <span className="ap-unread-pill mono" aria-label={entry.unread + " 条未读"}>
+                        {entry.unread > 99 ? "99+" : entry.unread}
+                      </span>
+                    )}
+                  </span>
                 </span>
-              </span>
-            </PocketButton>
-          </li>
-        );
-      })}
-    </ul>
+              </PocketButton>
+            </li>
+          );
+        })}
+      </ul>
+    </>
   );
 }

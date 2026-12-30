@@ -4,7 +4,7 @@
  * 「连接 → 飞书」 view (`AssistantSocialAccountsSpace`) — zero duplicate concept.
  */
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
-import { assistantConfigStore, loadAssistantConfig } from "../lib/assistant";
+import { assistantConfigStore, assistantStore, loadAssistantConfig } from "../lib/assistant";
 import { loadProjectBotOverview, projectBotStore } from "../lib/projectBotClient";
 import { FeishuBotBindingCard } from "./FeishuBotBindingCard";
 import { PocketSelect } from "./PocketUI";
@@ -13,6 +13,7 @@ const MAIN_TARGET_VALUE = "main";
 
 export const FeishuSocialAccountsEnhance = memo(function FeishuSocialAccountsEnhance() {
   const cfg = assistantConfigStore.use((s) => s.config);
+  const customName = assistantStore.use((s) => s.settings.customName);
   const overview = projectBotStore.use((s) => s.overview);
   const [selectedTarget, setSelectedTarget] = useState<string>(MAIN_TARGET_VALUE);
 
@@ -21,7 +22,7 @@ export const FeishuSocialAccountsEnhance = memo(function FeishuSocialAccountsEnh
   }, [overview]);
 
   const bots = useMemo(() => overview?.projects.map((p) => p.bot) ?? [], [overview]);
-  const mainName = cfg?.name?.trim() || "小羊";
+  const mainName = (typeof customName === "string" && customName.trim()) || cfg?.name?.trim() || "小羊";
 
   const targetOptions = useMemo(
     () => [

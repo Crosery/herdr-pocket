@@ -25,16 +25,25 @@
         "skills": [
           {
             "entities": [
-              "entity.system.home",
+              "entity.system.home"
+            ],
+            "actions": [
+              "action.system.home"
+            ]
+          },
+          {
+            "entities": [
               "entity.system.browsable"
             ],
             "actions": [
-              "action.system.home",
               "ohos.want.action.viewData"
             ],
             "uris": [
               {
                 "scheme": "herdrpocket"
+              },
+              {
+                "scheme": "atmamis"
               }
             ]
           }

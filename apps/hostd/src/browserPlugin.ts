@@ -1,8 +1,7 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type {
   BrowserSpaceSummary,
   LogLevel,
@@ -12,6 +11,20 @@ import type {
 } from "@herdr-pocket/protocol";
 import { readClientConfig } from "@herdr-pocket/update";
 import { AiBrowserEngine, scrubCookieValuesFromText } from "./aiBrowserEngine.ts";
+import {
+  BRIDGE_HEALTH_ENDPOINT,
+  claimOrYieldBridgeDiscoveryFile,
+  closeBridgeHttpServer,
+  createBridgeDiscoveryState,
+  ensureBridgeDiscoveryFileSelfHeal,
+  isBridgeDiscoveryFileIntactForOwner,
+  isProcessAlive,
+  readBridgeDiscoveryFile,
+  releaseBridgeDiscoveryFileIfOwned,
+  startBridgeDiscoverySelfHealWatchdog,
+  type BridgeDiscoveryRecord,
+  type OwnedBridgeDiscoveryState,
+} from "./bridgeDiscoveryFile.ts";
 import { CONFIG_DIR } from "./config.ts";
 import { clipChars, redactLine, type LogBuffer } from "./logbuf.ts";
 import { CdpBrowserPool, findChromiumBinary } from "./portal/cdpBrowser.ts";
@@ -41,12 +54,7 @@ export interface BrowserPluginOptions {
   hasChromium?: () => Promise<boolean>;
 }
 
-interface BridgeFileInfo {
-  port: number;
-  token: string;
-  pid?: number;
-  kind?: "hostd" | "desktop";
-}
+type BridgeFileInfo = BridgeDiscoveryRecord;
 
 const DISABLED_MSG =
   "AI 浏览器插件默认关闭（零依赖模式）。如需启用，请在 设置 › 插件中心 开启「AI 浏览器协作」，或运行 herdr-pocket config set plugins.aiBrowser true";
@@ -56,10 +64,25 @@ export const HOSTD_BROWSER_BRIDGE_FILE = join(CONFIG_DIR, "hostd-browser.json");
 let sharedEngine: AiBrowserEngine | null = null;
 let usedLocalFallback = false;
 let residentServer: Server | null = null;
-let residentBridgePath: string | null = null;
-let residentBridgePid: number | null = null;
+let residentDiscovery: OwnedBridgeDiscoveryState | null = null;
+let residentSelfHealTimer: NodeJS.Timeout | null = null;
 let residentBridgeLogger: BrowserBridgeLogFn | null = null;
 let residentBridgeEngineWithAttachedLogger: AiBrowserEngine | null = null;
+
+export function isResidentBrowserBridgeRunning(): boolean {
+  return Boolean(residentServer?.listening && isBridgeDiscoveryFileIntactForOwner(residentDiscovery));
+}
+
+export function hasLiveBrowserBridge(opts?: Pick<BrowserPluginOptions, "bridgePath">): boolean {
+  const bridge = readBridgeDiscoveryFile(opts?.bridgePath ?? HOSTD_BROWSER_BRIDGE_FILE);
+  if (!bridge) return false;
+  return typeof bridge.pid === "number" && bridge.pid > 0 ? isProcessAlive(bridge.pid) : true;
+}
+
+export async function ensureResidentBrowserBridgeDiscovery(): Promise<boolean> {
+  const res = await ensureBridgeDiscoveryFileSelfHeal(residentDiscovery, Boolean(residentServer?.listening));
+  return res.healed;
+}
 
 export function setBrowserPluginLogger(fn: BrowserBridgeLogFn | null): void {
   residentBridgeLogger = fn;
@@ -110,21 +133,7 @@ export function isAiBrowserEnabled(opts?: BrowserPluginOptions): boolean {
 }
 
 function readBridgeFile(bridgePath: string): BridgeFileInfo | null {
-  if (!existsSync(bridgePath)) return null;
-  try {
-    const raw = JSON.parse(readFileSync(bridgePath, "utf8")) as Partial<BridgeFileInfo>;
-    const port = Number(raw.port);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
-    if (typeof raw.token !== "string" || !raw.token.trim()) return null;
-    return {
-      port,
-      token: raw.token.trim(),
-      pid: typeof raw.pid === "number" ? raw.pid : undefined,
-      kind: raw.kind === "hostd" || raw.kind === "desktop" ? raw.kind : undefined,
-    };
-  } catch {
-    return null;
-  }
+  return readBridgeDiscoveryFile(bridgePath);
 }
 
 async function fetchBridge<T>(bridge: BridgeFileInfo, path: string, body?: unknown, timeoutMs = 15_000): Promise<T> {
@@ -252,19 +261,19 @@ export async function startResidentBrowserBridge(
     configPath?: string;
     enabledOverride?: boolean;
     bridgePath?: string;
+    selfHealIntervalMs?: number;
     onLog?: BrowserBridgeLogFn;
     logBuffer?: LogBuffer;
   },
-): Promise<{ port: number; path: string }> {
-  if (residentServer) {
-    const addr = residentServer.address() as AddressInfo | null;
-    if (addr?.port && residentBridgePath) {
-      return { port: addr.port, path: residentBridgePath };
-    }
+): Promise<{ port: number; path: string; ownsDiscoveryFile: boolean }> {
+  const bridgePath = opts?.bridgePath ?? HOSTD_BROWSER_BRIDGE_FILE;
+  if (residentServer?.listening && residentDiscovery && residentDiscovery.path === bridgePath) {
+    await ensureBridgeDiscoveryFileSelfHeal(residentDiscovery, true);
+    return { port: residentDiscovery.port, path: residentDiscovery.path, ownsDiscoveryFile: residentDiscovery.ownsDiscoveryFile };
   }
 
   const token = randomBytes(24).toString("hex");
-  const bridgePath = opts?.bridgePath ?? HOSTD_BROWSER_BRIDGE_FILE;
+  let activeDiscovery: OwnedBridgeDiscoveryState | null = null;
 
   const emitBridgeLog: BrowserBridgeLogFn = (level, kind, msg, data) => {
     const safeMsg = clipChars(redactLine(msg.replace(/\s+/g, " ").trim()), 400);
@@ -308,6 +317,10 @@ export async function startResidentBrowserBridge(
       }
 
       const url = (req.url ?? "/").split("?")[0];
+      if (req.method === "GET" && url === BRIDGE_HEALTH_ENDPOINT) {
+        sendJson(res, 200, { ok: true, pid: process.pid, instanceId: activeDiscovery?.instanceId });
+        return;
+      }
       const enabled = isAiBrowserEnabled({
         configPath: opts?.configPath,
         enabledOverride: opts?.enabledOverride,
@@ -512,52 +525,35 @@ export async function startResidentBrowserBridge(
   });
 
   const port = (srv.address() as AddressInfo).port;
-  mkdirSync(dirname(bridgePath), { recursive: true });
-  writeFileSync(
-    bridgePath,
-    JSON.stringify({ port, token, pid: process.pid, kind: "hostd" }, null, 2),
-    { encoding: "utf8", mode: 0o600 },
-  );
-  if (process.platform !== "win32") {
-    try {
-      chmodSync(bridgePath, 0o600);
-    } catch {
-      // ignore chmod errors on restricted filesystems
-    }
-  }
+  const discovery = createBridgeDiscoveryState({ path: bridgePath, port, token, kind: "hostd" });
+  activeDiscovery = discovery;
+  await claimOrYieldBridgeDiscoveryFile(discovery);
 
   residentServer = srv;
-  residentBridgePath = bridgePath;
-  residentBridgePid = process.pid;
-  return { port, path: bridgePath };
+  residentDiscovery = discovery;
+  if (residentSelfHealTimer) clearInterval(residentSelfHealTimer);
+  residentSelfHealTimer = startBridgeDiscoverySelfHealWatchdog(
+    () => void ensureResidentBrowserBridgeDiscovery(),
+    { intervalMs: opts?.selfHealIntervalMs },
+  );
+  return { port, path: bridgePath, ownsDiscoveryFile: discovery.ownsDiscoveryFile };
 }
 
 export async function stopResidentBrowserBridge(): Promise<void> {
   const srv = residentServer;
-  const path = residentBridgePath;
-  const pid = residentBridgePid;
+  const discovery = residentDiscovery;
+  const timer = residentSelfHealTimer;
   const attachedEngine = residentBridgeEngineWithAttachedLogger;
   residentServer = null;
-  residentBridgePath = null;
-  residentBridgePid = null;
+  residentDiscovery = null;
+  residentSelfHealTimer = null;
   residentBridgeEngineWithAttachedLogger = null;
+  if (timer) clearInterval(timer);
   if (attachedEngine && typeof attachedEngine.setLogger === "function") {
     attachedEngine.setLogger(null);
   }
-
-  if (srv) {
-    await new Promise<void>((resolve) => srv.close(() => resolve()));
-  }
-  if (path && existsSync(path)) {
-    try {
-      const cur = readBridgeFile(path);
-      if (!cur || !cur.pid || cur.pid === pid) {
-        unlinkSync(path);
-      }
-    } catch {
-      // ignore
-    }
-  }
+  await closeBridgeHttpServer(srv);
+  releaseBridgeDiscoveryFileIfOwned(discovery);
 }
 
 function getEngineForLocal(opts?: BrowserPluginOptions): AiBrowserEngine {

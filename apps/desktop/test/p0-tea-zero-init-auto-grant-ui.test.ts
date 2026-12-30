@@ -338,7 +338,7 @@ async function openPartnerStage(browser: HeadlessCdpSession): Promise<void> {
       if (later instanceof HTMLElement) later.click();
       const asstBtn = document.querySelector('[data-testid="mode-switch-assistant"]');
       if (asstBtn instanceof HTMLElement && asstBtn.getClientRects().length > 0) { asstBtn.click(); return true; }
-      return Boolean(document.querySelector('[data-testid="assistant-teahouse-btn"]'));
+      return Boolean(document.querySelector('[data-testid="assistant-phone-ear"]'));
     })()`,
     "switch to Assistant stage",
   );
@@ -346,15 +346,21 @@ async function openPartnerStage(browser: HeadlessCdpSession): Promise<void> {
     `(() => {
       const later = [...document.querySelectorAll("button")].find((b) => (b.textContent || "").trim() === "稍后再说");
       if (later instanceof HTMLElement) later.click();
-      const tab = document.querySelector('[data-testid="assistant-teahouse-btn"]');
+      const tab = document.querySelector('[data-testid="assistant-phone-ear"]');
       if (!tab?.getClientRects().length) return false;
       const rect = tab.getBoundingClientRect();
       return tab.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
     })()`,
-    "partner entry available after first-run modals close",
+    "phone ear available after first-run modals close",
   );
-  await clickPhoneControl(browser, "assistant-teahouse-btn");
-  await browser.waitUntil<boolean>(`Boolean(document.querySelector('[data-testid="assistant-phone-shell"]'))`, "phone shell visible");
+  assert.deepEqual(await browser.eval(`[...document.querySelectorAll('.v3-asst-switcher button')].map(b => b.getAttribute("aria-label"))`),
+    ["对话", "记忆", "能力"], "the enabled partner surface must not add a fourth desktop tab");
+  await clickPhoneControl(browser, "assistant-phone-ear");
+  await browser.waitUntil(`document.querySelector('[data-testid="assistant-phone-shell"] [data-testid="assistant-phone-tab-messages"][aria-current="page"]') !== null`,
+    "the phone opens in messages before a partner selection");
+  await clickPhoneControl(browser, "assistant-phone-tab-partners");
+  await browser.waitUntil(`document.querySelector('[data-testid="assistant-phone-shell"] [data-testid="assistant-phone-tab-partners"][aria-current="page"]') !== null`,
+    "partners selected on the phone");
 }
 
 async function assertUnoccludedInViewport(browser: HeadlessCdpSession, selector: string, label: string): Promise<void> {

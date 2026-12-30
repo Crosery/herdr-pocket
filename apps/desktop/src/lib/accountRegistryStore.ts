@@ -18,7 +18,8 @@ import {
   type ManagedAccountProvider,
   type RegisteredAccountView,
 } from "@herdr-pocket/protocol";
-import { fetchMultiHostQuotas, type HostQuotaTarget } from "./hostQuotasStore";
+import { fetchHostQuotas, type HostQuotaTarget } from "./hostQuotasStore";
+import { summarizeAccountReprobeOutcome, summarizePostSwitchProbeOutcome } from "./quotaPresentationHelpers";
 import { rpcCall } from "./relay";
 
 /** Bounded FIFO host cache capacity (mirrors `hostQuotasStore` memory ceiling). */
@@ -52,10 +53,18 @@ const EMPTY_ENTRY: HostAccountRegistryEntry = Object.freeze({
 
 const hostEntries = new Map<string, HostAccountRegistryEntry>();
 const inFlightReads = new Map<string, Promise<HostAccountRegistryEntry>>();
+const hostEpochById = new Map<string, number>();
 const listeners = new Set<() => void>();
 let revision = 0;
 let currentBusyKey: string | null = null;
 let currentFeedback: { tone: "ok" | "error"; text: string; at: number } | null = null;
+
+function bumpHostEpoch(hostId: string): number {
+  const next = (hostEpochById.get(hostId) ?? 0) + 1;
+  hostEpochById.set(hostId, next);
+  inFlightReads.delete(hostId);
+  return next;
+}
 
 function notify(): void {
   revision += 1;
@@ -96,6 +105,7 @@ export function clearAccountRegistryFeedback(): void {
 export function resetAccountRegistryStoreForTest(): void {
   hostEntries.clear();
   inFlightReads.clear();
+  hostEpochById.clear();
   currentBusyKey = null;
   currentFeedback = null;
   notify();
@@ -104,39 +114,56 @@ export function resetAccountRegistryStoreForTest(): void {
 /** Single-flight foreground reader for one host's non-secret registered accounts. */
 export async function fetchHostAccounts(
   host: HostQuotaTarget,
-  opts?: { forceRefresh?: boolean; sweepStandby?: boolean },
+  opts?: {
+    provider?: ManagedAccountProvider;
+    forceRefresh?: boolean;
+    sweepStandby?: boolean;
+    rpcCallImpl?: typeof rpcCall;
+  },
 ): Promise<HostAccountRegistryEntry> {
   const hostId = host.id.trim();
   if (!hostId) return EMPTY_ENTRY;
 
   const existing = inFlightReads.get(hostId);
-  if (existing && !opts?.forceRefresh) {
+  if (existing && !opts?.forceRefresh && !opts?.provider) {
     return existing;
   }
+  const myEpoch = opts?.forceRefresh ? bumpHostEpoch(hostId) : (hostEpochById.get(hostId) ?? 0);
 
   const prev = hostEntries.get(hostId) ?? EMPTY_ENTRY;
   setHostEntry(hostId, { ...prev, loading: true, error: undefined });
 
+  const callRpc = opts?.rpcCallImpl ?? rpcCall;
   let job!: Promise<HostAccountRegistryEntry>;
   job = (async (): Promise<HostAccountRegistryEntry> => {
     try {
-      const res: AccountsListResult = await rpcCall(
+      const res: AccountsListResult = await callRpc(
         hostId,
         "accounts.list",
         {
+          ...(opts?.provider ? { provider: opts.provider } : {}),
           ...(opts?.forceRefresh ? { forceRefresh: true } : {}),
           ...(opts?.sweepStandby === false ? { sweepStandby: false } : {}),
         },
         ACCOUNTS_RPC_TIMEOUT_MS,
       );
+      if ((hostEpochById.get(hostId) ?? 0) !== myEpoch) {
+        return hostEntries.get(hostId) ?? EMPTY_ENTRY;
+      }
+      const incoming = attachHostIdentity(Array.isArray(res?.accounts) ? res.accounts : [], host);
+      const latest = hostEntries.get(hostId) ?? EMPTY_ENTRY;
+      const merged = opts?.provider ? mergeProviderAccounts(latest.accounts, incoming, opts.provider) : incoming;
       const next: HostAccountRegistryEntry = {
-        accounts: attachHostIdentity(Array.isArray(res?.accounts) ? res.accounts : [], host),
+        accounts: merged,
         updatedAt: typeof res?.updatedAt === "number" && res.updatedAt > 0 ? res.updatedAt : Date.now(),
         loading: false,
       };
       setHostEntry(hostId, next);
       return next;
     } catch (err) {
+      if ((hostEpochById.get(hostId) ?? 0) !== myEpoch) {
+        return hostEntries.get(hostId) ?? EMPTY_ENTRY;
+      }
       const latest = hostEntries.get(hostId) ?? EMPTY_ENTRY;
       const failed: HostAccountRegistryEntry = {
         ...latest,
@@ -152,7 +179,7 @@ export async function fetchHostAccounts(
     }
   })();
 
-  inFlightReads.set(hostId, job);
+  if (!opts?.provider) inFlightReads.set(hostId, job);
   return job;
 }
 
@@ -197,6 +224,7 @@ export async function captureHostAccounts(
   notify();
   try {
     const res = await rpcCall(hostId, "accounts.capture", params, ACCOUNTS_RPC_TIMEOUT_MS);
+    bumpHostEpoch(hostId);
     const prev = hostEntries.get(hostId) ?? EMPTY_ENTRY;
     const mergedAccounts = mergeProviderAccounts(
       prev.accounts,
@@ -227,41 +255,80 @@ export async function captureHostAccounts(
   }
 }
 
-/** Executes 4-step atomic fast switch on `host` and immediately refreshes that host's live quotas. */
+/**
+ * Executes 4-step atomic fast switch on `host`, awaits an immediate live quota probe on that
+ * exact host, refreshes registered account states, and reports the real probe result or error.
+ */
 export async function switchHostAccount(
   host: HostQuotaTarget,
   provider: ManagedAccountProvider,
   accountId: string,
+  opts?: {
+    rpcCallImpl?: typeof rpcCall;
+    fetchHostQuotasImpl?: typeof fetchHostQuotas;
+  },
 ): Promise<AccountSwitchResult | null> {
   const hostId = host.id.trim();
   if (!hostId || !accountId) return null;
+  const callRpc = opts?.rpcCallImpl ?? rpcCall;
+  const probeQuotas = opts?.fetchHostQuotasImpl ?? fetchHostQuotas;
   const key = `switch:${hostId}:${provider}:${accountId}`;
   currentBusyKey = key;
   currentFeedback = null;
   notify();
   try {
-    const res = await rpcCall(
+    const res = await callRpc(
       hostId,
       "accounts.switch",
       { provider, accountId },
       ACCOUNTS_RPC_TIMEOUT_MS,
     );
+    bumpHostEpoch(hostId);
     const prev = hostEntries.get(hostId) ?? EMPTY_ENTRY;
+    let updatedAccounts = prev.accounts;
     if (Array.isArray(res.accounts)) {
-      const mergedAccounts = mergeProviderAccounts(
+      updatedAccounts = mergeProviderAccounts(
         prev.accounts,
         attachHostIdentity(res.accounts, host),
         provider,
       );
       setHostEntry(hostId, {
-        accounts: mergedAccounts,
+        accounts: updatedAccounts,
         updatedAt: Date.now(),
         loading: false,
       });
     }
     if (res.ok) {
-      currentFeedback = { tone: "ok", text: "账号已原子切换，正在刷新实时额度", at: Date.now() };
-      void fetchMultiHostQuotas([host], { forceRefresh: true });
+      const switchedRec = updatedAccounts.find((a) => a.provider === provider && a.id === (res.activeAccountId ?? accountId));
+      const accountLabel = switchedRec?.label || switchedRec?.maskedEmail || accountId;
+      currentFeedback = {
+        tone: "ok",
+        text: `已切换至 ${accountLabel}${host.name ? `（${host.name}）` : ""}，正在实时探测额度…`,
+        at: Date.now(),
+      };
+      notify();
+
+      const quotasResult = await probeQuotas(hostId, {
+        forceRefresh: true,
+        supersedeInFlight: true,
+        provider,
+        hostName: host.name,
+        ...(opts?.rpcCallImpl ? { rpcCallImpl: opts.rpcCallImpl } : {}),
+      }).catch(() => null);
+
+      const freshEntry = opts?.rpcCallImpl
+        ? hostEntries.get(hostId) ?? EMPTY_ENTRY
+        : await fetchHostAccounts(host, { forceRefresh: true, sweepStandby: false }).catch(() => hostEntries.get(hostId) ?? EMPTY_ENTRY);
+
+      const outcome = summarizePostSwitchProbeOutcome({
+        hostName: host.name || hostId,
+        accountLabel,
+        provider,
+        quotasResult,
+        freshAccounts: freshEntry.accounts,
+        activeAccountId: res.activeAccountId ?? accountId,
+      });
+      currentFeedback = { tone: outcome.tone, text: outcome.text, at: Date.now() };
     } else {
       currentFeedback = {
         tone: "error",
@@ -277,6 +344,78 @@ export async function switchHostAccount(
       at: Date.now(),
     };
     return null;
+  } finally {
+    if (currentBusyKey === key) currentBusyKey = null;
+    notify();
+  }
+}
+
+/**
+ * Forces an immediate live quota & account re-probe on `host` for one target account
+ * (standby accounts sweep via `accounts.list` without pretending to switch or reading active
+ * account's bars; active accounts refresh `host.quotas` + `accounts.list` with fresh wording).
+ */
+export async function probeHostAccountQuotas(
+  host: HostQuotaTarget,
+  provider: ManagedAccountProvider,
+  accountLabel?: string,
+  opts?: {
+    accountId?: string;
+    isActive?: boolean;
+    rpcCallImpl?: typeof rpcCall;
+    fetchHostQuotasImpl?: typeof fetchHostQuotas;
+  },
+): Promise<void> {
+  const hostId = host.id.trim();
+  if (!hostId) return;
+  const probeQuotas = opts?.fetchHostQuotasImpl ?? fetchHostQuotas;
+  const key = `probe:${hostId}:${provider}`;
+  const prevAccounts = (hostEntries.get(hostId) ?? EMPTY_ENTRY).accounts;
+  const prevTarget = opts?.accountId
+    ? prevAccounts.find((a) => a.provider === provider && a.id === opts.accountId)
+    : undefined;
+  const targetIsActive = opts?.isActive ?? prevTarget?.isActive ?? true;
+  currentBusyKey = key;
+  currentFeedback = {
+    tone: "ok",
+    text: `正在重新探测 ${accountLabel || provider}（${host.name || hostId}）的实时额度…`,
+    at: Date.now(),
+  };
+  notify();
+  try {
+    const quotasResult = targetIsActive
+      ? await probeQuotas(hostId, {
+          forceRefresh: true,
+          supersedeInFlight: true,
+          provider,
+          hostName: host.name,
+          ...(opts?.rpcCallImpl ? { rpcCallImpl: opts.rpcCallImpl } : {}),
+        }).catch(() => null)
+      : null;
+    const freshEntry = opts?.rpcCallImpl
+      ? hostEntries.get(hostId) ?? EMPTY_ENTRY
+      : await fetchHostAccounts(host, {
+          provider,
+          forceRefresh: true,
+          ...(targetIsActive ? { sweepStandby: false } : {}),
+        }).catch(() => hostEntries.get(hostId) ?? EMPTY_ENTRY);
+    const outcome = summarizeAccountReprobeOutcome({
+      hostName: host.name || hostId,
+      accountLabel: accountLabel || provider,
+      provider,
+      targetAccountId: opts?.accountId,
+      targetIsActive,
+      prevLastProbedAt: prevTarget?.lastProbedAt,
+      quotasResult,
+      freshAccounts: freshEntry.accounts,
+    });
+    currentFeedback = { tone: outcome.tone, text: outcome.text, at: Date.now() };
+  } catch (err) {
+    currentFeedback = {
+      tone: "error",
+      text: `探测失败：${err instanceof Error ? err.message : String(err)}`,
+      at: Date.now(),
+    };
   } finally {
     if (currentBusyKey === key) currentBusyKey = null;
     notify();
@@ -303,6 +442,7 @@ export async function removeHostAccount(
       { provider, accountId, allowActive },
       ACCOUNTS_RPC_TIMEOUT_MS,
     );
+    bumpHostEpoch(hostId);
     const prev = hostEntries.get(hostId) ?? EMPTY_ENTRY;
     const mergedAccounts = mergeProviderAccounts(
       prev.accounts,

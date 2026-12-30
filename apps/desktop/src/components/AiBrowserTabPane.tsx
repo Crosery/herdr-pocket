@@ -46,7 +46,8 @@ import type {
   PortalInputAction,
   PortalItem,
 } from "@herdr-pocket/protocol";
-import { copyToClipboard, detectPlatform, pickSpaceCefTab } from "../lib/bridge";
+import { copyToClipboard, detectPlatform, openExternalUrl, pickSpaceCefTab } from "../lib/bridge";
+import { executeCefNavigate, runBrowserScreenshotAction, runDeleteBrowserSpaceAction, runOpenExternalBrowserLinkAction, scheduleGuardedCefResize, type CefNavigateOutcome } from "../lib/cefTabActions";
 import {
   addPageAnnotation,
   buildAnnotationMarkerBridgePayload,
@@ -346,11 +347,11 @@ async function copyDataUrlPngToClipboard(dataUrl: string): Promise<boolean> {
   }
 }
 
-function triggerPngDownload(dataUrl: string): void {
+function triggerPngDownload(dataUrl: string, prefix = "browser-markup"): void {
   if (typeof document === "undefined") return;
   const link = document.createElement("a");
   link.href = dataUrl;
-  link.download = `browser-markup-${Date.now()}.png`;
+  link.download = `${prefix}-${Date.now()}.png`;
   document.body.appendChild(link);
   link.click();
   document.body.removeChild(link);
@@ -1384,13 +1385,11 @@ export function AiBrowserTabPane({
         zoom,
       });
     }
-    const t = setTimeout(() => {
-      void native
-        .cefTabResize(cefTab.tabId, w, h, dpr)
-        .then((next) => setCefTab(next))
-        .catch(() => {});
-    }, 90);
-    return () => clearTimeout(t);
+    return scheduleGuardedCefResize({
+      reqTabId: cefTab.tabId, width: w, height: h, dpr,
+      getCurrentTabId: () => cefTabIdRef.current,
+      resize: native.cefTabResize, onResized: setCefTab,
+    });
   }, [
     activeViewportPreset,
     cefSurfaceVisible,
@@ -1498,45 +1497,34 @@ export function AiBrowserTabPane({
   const showDownloadChip = Boolean(latestDownload && latestDownload.id !== seenDownloadId);
 
   const openOrNavigateCef = useCallback(
-    async (targetUrl: string) => {
+    async (targetUrl: string): Promise<CefNavigateOutcome> => {
       setBusyOp("navigate");
       try {
-        if (cefTab) {
-          const next = await native.cefTabNavigate(cefTab.tabId, { url: targetUrl });
-          setCefTab(next);
-          return;
-        }
         const r = stageWrapRef.current?.getBoundingClientRect();
         const w = Math.max(320, Math.round(r?.width || stageBox.width || 1100));
         const h = Math.max(240, Math.round(r?.height || stageBox.height || 700));
         const dpr = typeof window !== "undefined" ? Math.max(1, window.devicePixelRatio || 2) : 2;
-        const created = await native.cefTabCreate({
-          tabId: spaceId,
-          spaceId,
-          url: targetUrl,
-          width: w,
-          height: h,
-          dpr,
-          frameRate: Math.max(60, displayHz),
-          ephemeral: Boolean(space?.profileId?.startsWith("ephemeral")),
+        return await executeCefNavigate({
+          targetUrl, currentTab: cefTab,
+          navigateExisting: (tabId, url) => native.cefTabNavigate(tabId, { url }),
+          createTab: (url) => native.cefTabCreate({
+            tabId: spaceId, spaceId, url, width: w, height: h, dpr,
+            frameRate: Math.max(60, displayHz),
+            ephemeral: Boolean(space?.profileId?.startsWith("ephemeral")),
+          }),
+          attachSurface: r && r.width >= 20 && r.height >= 20 && cefStatus?.nativeSurfaceSupported
+            ? async (created) => created.shmPath
+              ? native.cefSurfaceAttach(created.tabId, created.shmPath, { x: r.left, y: r.top, width: r.width, height: r.height })
+              : false
+            : undefined,
+          onTabReady: setCefTab, onSurfaceAttached: setCefSurfaceAttached,
+          onErrorToast: (msg) => toast(msg, true),
         });
-        setCefTab(created);
-        if (created.shmPath && r && r.width >= 20 && r.height >= 20 && cefStatus?.nativeSurfaceSupported) {
-          const ok = await native.cefSurfaceAttach(created.tabId, created.shmPath, {
-            x: r.left,
-            y: r.top,
-            width: r.width,
-            height: r.height,
-          });
-          setCefSurfaceAttached(ok);
-        }
-      } catch (err) {
-        toast((err as Error)?.message || "CEF 打开页面失败", true);
       } finally {
         setBusyOp(null);
       }
     },
-    [cefStatus?.nativeSurfaceSupported, cefTab, displayHz, space?.profileId, space?.profileLabel, spaceId, stageBox.height, stageBox.width, toast],
+    [cefStatus?.nativeSurfaceSupported, cefTab, displayHz, space?.profileId, spaceId, stageBox.height, stageBox.width, toast],
   );
 
   const handleCefNav = useCallback(
@@ -2238,13 +2226,12 @@ export function AiBrowserTabPane({
       }
 
       if (shouldUseCef) {
-        try {
-          await openOrNavigateCef(target);
+        const outcome = await openOrNavigateCef(target);
+        if (outcome.ok) {
           setNavSeq((n) => n + 1);
-        } catch (err) {
-          const msg = (err as Error)?.message || "";
+        } else {
           setLoadFailure({
-            info: classifyBrowserLoadFailure({ errorDescription: msg, url: target }),
+            info: classifyBrowserLoadFailure({ errorDescription: outcome.error, url: target }),
             url: target,
             attempt,
           });
@@ -4476,10 +4463,12 @@ export function AiBrowserTabPane({
                 disabled={busyOp !== null || !hasLiveSession}
                 onClick={async () => {
                   setMorePos(null);
-                  const res = await runAct("screenshot", { op: "screenshot", page: activePage?.label });
-                  if (res?.ok && res.screenshotPath) {
-                    toast(`截图已保存：${res.screenshotPath}`);
-                  }
+                  const standaloneCefTabId = cefTab && !space?.pages.length && !portalItem ? cefTab.tabId : null;
+                  await runBrowserScreenshotAction({
+                    standaloneCefTabId, captureCefPng: native.cefTabFramePng, normalizePng: normalizeImageDataUrl,
+                    downloadPng: (dataUrl) => triggerPngDownload(dataUrl, "browser-screenshot"),
+                    runHostdScreenshot: () => runAct("screenshot", { op: "screenshot", page: activePage?.label }), toast,
+                  });
                 }}
               >
                 <span className="aib-menu-icon is-page">
@@ -4764,11 +4753,12 @@ export function AiBrowserTabPane({
                 disabled={busyOp !== null || !hasLiveSession}
                 onClick={() => {
                   setMorePos(null);
-                  void runAct(
-                    "popout",
-                    { op: "popout", url: currentUrl || undefined },
-                    "已在系统浏览器打开该链接",
-                  );
+                  void runOpenExternalBrowserLinkAction({
+                    standaloneCef: Boolean(cefTab && !space?.pages.length && !portalItem), currentUrl,
+                    openExternal: openExternalUrl,
+                    runHostdPopout: () => runAct("popout", { op: "popout", url: currentUrl || undefined }, "已在系统浏览器打开该链接"),
+                    toast,
+                  });
                 }}
               >
                 <span className="aib-menu-icon is-window">
@@ -4932,14 +4922,13 @@ export function AiBrowserTabPane({
             variant="danger"
             disabled={busyOp === "finish"}
             onClick={async () => {
-              if (cefTab) {
-                await native.cefTabClose(cefTab.tabId).catch(() => {});
-                setCefTab(null);
-                setCefSurfaceAttached(false);
-              }
-              const res = await runAct("finish", { op: "finish", keep: [] }, "已删除浏览器空间");
-              setFinishConfirmOpen(false);
-              if (res?.ok || cefTab) onClosedSpace?.();
+              await runDeleteBrowserSpaceAction({
+                cefTabId: cefTab?.tabId ?? null, hasHostdBacking: Boolean(space || portalItem),
+                detachCefSurface: native.cefSurfaceDetach, closeCefTab: native.cefTabClose,
+                clearLocalCefState: () => { setCefTab(null); setCefSurfaceAttached(false); },
+                runHostdFinish: () => runAct("finish", { op: "finish", keep: [] }, "已删除浏览器空间"),
+                toast, onModalClose: () => setFinishConfirmOpen(false), onClosedSpace,
+              });
             }}
           >
             <Trash2 size={13} />

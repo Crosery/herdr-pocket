@@ -1,5 +1,5 @@
 import { isSubagentLikeAgent as sharedIsSubagentLikeAgent, isWorkCompletionTurn, type Agent, type NoticeCompletionMember } from "@herdr-pocket/protocol";
-import { silenceForFocus, unconfirmedPrompt, visibleAgentKeys, type VisibleAgentKeys } from "./agentAlertContext";
+import { silenceForFocus, unconfirmedPrompt, unconfirmedRelayPrompt, visibleAgentKeys, type VisibleAgentKeys } from "./agentAlertContext";
 import { findAgent, settingsStore, type AppSettings } from "./store";
 
 export type AlertSoundCategory = "blocked" | "done" | "error";
@@ -598,7 +598,8 @@ export function adjudicateRelayNotice(
     }
   }
 
-  if (notice.kind === "blocked" && soundCategory === "blocked" && notice.agent && unconfirmedPrompt(findAgent(notice.agent))) {
+  if (notice.kind === "blocked" && soundCategory === "blocked" &&
+      unconfirmedRelayPrompt(notice.agent ? findAgent(notice.agent) : undefined, notice.verdict, targetIdentity)) {
     // An old host can enrich the very next frame without changing turn or exposing a target id.
     return deny("unconfirmed_prompt");
   }

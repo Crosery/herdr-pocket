@@ -2,24 +2,49 @@ import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 
 import { Keyboard, Pressable, RefreshControl, StyleSheet, View } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { useIsFocused, useLocalSearchParams, useNavigation, router } from "expo-router";
+import { useIsFocused, useLocalSearchParams, useNavigation } from "expo-router";
 import { FlashList, type ListRenderItem } from "@shopify/flash-list";
 import * as Clipboard from "expo-clipboard";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useQueryClient } from "@tanstack/react-query";
 import type { Agent, AgentStatus, Device } from "@herdr-pocket/protocol";
 import { AgentRow, ConnectionBanner, openAgent, SpaceBadge } from "../../components/agents";
+import { AgentsHubHeaderBar } from "../../components/AgentsHubHeaderBar";
+import { MobileQuickSessionStrip } from "../../components/MobileQuickSessionStrip";
+import { MobileAgentsFilterStrip, MobileSpaceDirectoryBar } from "../../components/MobileAgentsFilterStrip";
+import { MobileProjectPickerSheet } from "../../components/MobileProjectPickerSheet";
 import { EmptyState, HarnessAvatar, IconTile, PageBackground, PocketToast } from "../../components/ui";
+import * as PocketModule from "../../components/pocket";
 import { PocketActionSheet, PocketDialog, PocketSearch, type SheetAction } from "../../components/pocket";
 import { CuteIcon } from "../../components/icons";
 import { Sidebar, useSidebar } from "../../components/Sidebar";
 import { ExperimentalSessionsHub } from "../../components/experimental/ExperimentalSessionsHub";
 import { useInboxSnapshot } from "../../components/experimental/useSessionInbox";
 import { releaseAgentOpenGuard } from "../../lib/mobileNavGuard";
+import { mobileRouter } from "../../lib/routerReadiness";
+import { useSafeWindowDimensions } from "../../lib/safeWindowDimensions";
 import { CreateAgentSheet, type CreateTarget } from "../../components/CreateAgentSheet";
 import { MobileSmartSearchResults, useMobileSmartSearch } from "../../components/MobileSmartSearchResults";
-import { buildAlmaSpacePills } from "../../lib/almaMobile";
+import {
+  buildClassicAgentSpaceGroups,
+  buildClassicAgentStatusSections,
+  buildMobileProjectDirectory,
+  computeNextAgentFoldState,
+  isAgentCompleted,
+  MOBILE_SPACE_AUTO_FOLD_MIN_SPACES,
+  type ClassicSpaceGroup,
+  type ClassicStatusSection,
+} from "../../lib/mobileProjectLocator";
+import type { AlmaSpacePill } from "../../lib/almaMobile";
 import { allAgents, useLive, useSettings } from "../../lib/store";
+import {
+  buildMobileQuickSessions,
+  isAgentStatusGroupFolded,
+  matchesMobileAgentQuickFilter,
+  type MobileAgentQuickFilter,
+  type QuickSessionItem,
+} from "../../lib/mobileQuickSessions";
+import { useSyncedUiState } from "../../lib/uiStateSync";
 import { agentSpace, agentTitle, canUseMobileChatUi } from "../../lib/format";
 import { horizontalPad } from "../../lib/layoutMetrics";
 import { call, pingNow } from "../../lib/relay";
@@ -27,31 +52,10 @@ import { buildMobileSpaceDeletePayload, resolveAuthoritativeSpaceId, type SpaceI
 import { usePalette } from "../../theme/theme";
 import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, statusColors } from "../../theme/tokens";
 
-/** Every agent is in exactly one group; all are listed, and a group folds when its header is tapped. */
-type GroupKey = "blocked" | "working" | "done" | "idle" | "offline";
-const GROUPS: { key: GroupKey; title: string }[] = [
-  { key: "blocked", title: "需要你" }, { key: "working", title: "进行中" },
-  { key: "done", title: "已完成" }, { key: "idle", title: "空闲" }, { key: "offline", title: "离线" },
-];
-/** Inside a space: who needs the person first, then who is busy, then the rest. */
-const RANK: Record<AgentStatus, number> = { blocked: 0, working: 1, done: 2, idle: 3, unknown: 3 };
-const NO_SPACE = "__none__";
+const EMPTY_AGENT_KEYS: readonly string[] = [];
 
-const recent = (a: Agent) => a.statusSince ?? a.updatedAt;
-const byRecent = (x: Agent, y: Agent) => recent(y) - recent(x);
-
-type StatusSection = { key: GroupKey; title: string; count: number; folded: boolean; data: Agent[] };
-type SpaceGroup = {
-  fold: string;
-  host: string;
-  /** Null: agents outside any space (a computer without the desktop herdr). */
-  space: string | null;
-  counts: Record<AgentStatus, number>;
-  offline: boolean;
-  folded: boolean;
-  data: Agent[];
-  total: number;
-};
+type StatusSection = ClassicStatusSection;
+type SpaceGroup = ClassicSpaceGroup;
 type AgentListRow =
   | { kind: "header"; key: string; section: StatusSection }
   | {
@@ -91,8 +95,8 @@ function StatusDots({ counts }: { counts: Record<AgentStatus, number> }) {
     <View style={{ flexDirection: "row", gap: 4 }}>
       {shown.map((s) => {
         const c = statusColors(s, p);
-        const dot = s === "blocked" ? p.almaDotBlocked : s === "working" ? p.almaDotWorking : p.muted;
-        const textColor = s === "done" ? p.muted : s === "working" ? p.almaWorkingText : c.fg;
+        const dot = s === "blocked" ? p.almaDotBlocked : s === "working" ? p.almaDotWorking : p.accentText;
+        const textColor = s === "done" ? p.accentText : s === "working" ? p.almaWorkingText : c.fg;
         return (
           <View
             key={s}
@@ -139,6 +143,9 @@ function ClassicAgentsHub() {
   const { agentsByHost, devices } = useInboxSnapshot(showShells);
   const hostFilterSaved = useSettings((s) => s.hostFilter);
   const foldedGroups = useSettings((s) => s.foldedGroups);
+  const recentAgentKeys = useSettings((s) => s.recentAgentKeys) ?? EMPTY_AGENT_KEYS;
+  const pinnedAgentKeys = useSettings((s) => s.pinnedAgentKeys) ?? EMPTY_AGENT_KEYS;
+  const remoteFocusAgentKey = useSyncedUiState((s) => s.pendingRemoteFocus?.selectedAgentKey ?? null);
   const grouping = useSettings((s) => s.agentGrouping) ?? "status";
   const setSettings = useSettings((s) => s.set);
   const sidebar = useSidebar();
@@ -157,8 +164,10 @@ function ClassicAgentsHub() {
     });
   }, [navigation, sidebar.open, p.surface, p.divider]);
 
-  const [filter, setFilter] = useState<AgentStatus | null>(null);
+  const [filter, setFilter] = useState<MobileAgentQuickFilter>(null);
+  const [manuallyExpandedGroups, setManuallyExpandedGroups] = useState<ReadonlySet<string>>(() => new Set());
   const [spaceFilter, setSpaceFilter] = useState<string | null>(null);
+  const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [searching, setSearching] = useState(false);
   const [query, setQuery] = useState("");
   const [refreshing, setRefreshing] = useState(false);
@@ -174,7 +183,7 @@ function ClassicAgentsHub() {
   useEffect(() => {
     if (host) {
       setSettings({ hostFilter: host });
-      router.setParams({ host: undefined });
+      mobileRouter.setParams({ host: undefined });
     }
   }, [host, setSettings]);
 
@@ -204,30 +213,50 @@ function ClassicAgentsHub() {
     return m;
   }, [all, isOnline]);
   const onHost = useMemo(() => all.filter((a) => !hostFilter || a.deviceId === hostFilter), [all, hostFilter]);
-  const spacePills = useMemo(() => buildAlmaSpacePills(onHost, isOnline), [onHost, isOnline]);
+  const projectDirectory = useMemo(() => buildMobileProjectDirectory(onHost, devices, isOnline), [devices, isOnline, onHost]);
+  const spacePills = useMemo<AlmaSpacePill[]>(
+    () =>
+      projectDirectory.map((proj) => ({
+        name: proj.name,
+        count: proj.count,
+        blocked: proj.blocked,
+        working: proj.working,
+        done: proj.completed,
+        deviceId: proj.deviceIds[0] ?? "",
+        tone: proj.tone,
+      })),
+    [projectDirectory],
+  );
   const spaces = useMemo(
     () => spacePills.map((sp): [string, number] => [sp.name, sp.count]),
     [spacePills],
   );
   const activeSpace = spaceFilter && spaces.some(([s]) => s === spaceFilter) ? spaceFilter : null;
+  const activeProjectCount = useMemo(
+    () => (activeSpace ? projectDirectory.find((proj) => proj.name === activeSpace)?.count : undefined),
+    [activeSpace, projectDirectory],
+  );
   const inScope = useMemo(() => onHost.filter((a) => !activeSpace || agentSpace(a) === activeSpace), [onHost, activeSpace]);
 
   const counts = useMemo(() => {
     const c: Record<AgentStatus, number> = { blocked: 0, working: 0, done: 0, idle: 0, unknown: 0 };
-    for (const a of inScope) if (isOnline(a)) c[effectiveAgentStatus(a)]++;
+    for (const a of inScope) {
+      if (!isOnline(a)) continue;
+      const st = effectiveAgentStatus(a);
+      if (st === "blocked" || st === "working") c[st]++;
+      else if (isAgentCompleted(a, true)) c.done++;
+      else c[st]++;
+    }
     return c;
   }, [inScope, isOnline]);
+  const activeCount = counts.blocked + counts.working;
 
   const q = query.trim().toLowerCase();
   const searchScopeAgents = useMemo(
     () =>
       !filter
         ? inScope
-        : inScope.filter((a) => {
-            if (!isOnline(a)) return false;
-            const st = effectiveAgentStatus(a);
-            return filter === "idle" ? st === "idle" || st === "unknown" : st === filter;
-          }),
+        : inScope.filter((a) => matchesMobileAgentQuickFilter(a, isOnline(a), filter)),
     [filter, inScope, isOnline],
   );
   const smartSearch = useMobileSmartSearch({
@@ -237,7 +266,7 @@ function ClassicAgentsHub() {
     hosts,
     hostFilter,
     activeSpace,
-    statusFilter: filter,
+    statusFilter: filter === "active" ? null : filter,
     isOnline,
   });
   const match = useCallback(
@@ -249,95 +278,59 @@ function ClassicAgentsHub() {
   const shown = useCallback(
     (a: Agent) => {
       if (!match(a)) return false;
-      if (!filter) return true;
-      if (!isOnline(a)) return false;
-      const st = effectiveAgentStatus(a);
-      return filter === "idle" ? st === "idle" || st === "unknown" : st === filter;
+      return matchesMobileAgentQuickFilter(a, isOnline(a), filter);
     },
     [filter, isOnline, match],
   );
 
-  const sections = useMemo((): StatusSection[] => {
-    if (grouping !== "status") return [];
-    const by: Record<GroupKey, Agent[]> = { blocked: [], working: [], done: [], idle: [], offline: [] };
-    for (const a of inScope) {
-      if (!shown(a)) continue;
-      const st = effectiveAgentStatus(a);
-      const g: GroupKey = !isOnline(a) ? "offline" : st === "blocked" || st === "working" || st === "done" ? st : "idle";
-      by[g].push(a);
-    }
-    return GROUPS.filter((g) => by[g.key].length).map((g) => {
-      const folded = canFold && foldedGroups.includes(g.key);
-      return { key: g.key, title: g.title, count: by[g.key].length, folded, data: folded ? [] : by[g.key].sort(byRecent) };
-    });
-  }, [canFold, foldedGroups, grouping, inScope, isOnline, shown]);
+  const shownAgents = useMemo(() => inScope.filter(shown), [inScope, shown]);
 
-  /** Computer → space groups, each sorted by who needs attention first. */
-  const spaceGroups = useMemo((): {
-    host: Device;
-    fold: string;
-    folded: boolean;
-    groups: SpaceGroup[];
-    count: number;
-    counts: Record<AgentStatus, number>;
-  }[] => {
+  const sections = useMemo<StatusSection[]>(() => {
+    if (grouping !== "status") return [];
+    return buildClassicAgentStatusSections({
+      agents: shownAgents,
+      totalInScope: inScope.length,
+      activeCount,
+      canFold,
+      isOnline,
+      isFolded: (groupKey) =>
+        isAgentStatusGroupFolded({
+          groupKey,
+          canFold,
+          totalInScope: inScope.length,
+          activeCount,
+          explicitlyFoldedGroups: foldedGroups,
+          manuallyExpandedGroups,
+        }),
+    });
+  }, [activeCount, canFold, foldedGroups, grouping, inScope.length, isOnline, manuallyExpandedGroups, shownAgents]);
+
+  /** Computer → space groups, each sorted by urgency with auto-fold for 6+ projects / 15+ sessions. */
+  const spaceGroups = useMemo(() => {
     if (grouping !== "space") return [];
-    const byHost = new Map<string, Map<string, Agent[]>>();
-    for (const a of inScope) {
-      if (!shown(a)) continue;
-      const sp = agentSpace(a) ?? NO_SPACE;
-      const m = byHost.get(a.deviceId) ?? new Map<string, Agent[]>();
-      byHost.set(a.deviceId, m);
-      m.set(sp, [...(m.get(sp) ?? []), a]);
+    return buildClassicAgentSpaceGroups({
+      agents: shownAgents,
+      hosts,
+      canFold,
+      explicitlyFoldedGroups: foldedGroups,
+      manuallyExpandedSpaceFolds: manuallyExpandedGroups,
+    });
+  }, [canFold, foldedGroups, grouping, hosts, manuallyExpandedGroups, shownAgents]);
+
+  const allSpaceFoldKeys = useMemo(() => spaceGroups.flatMap((h) => h.groups.map((g) => g.fold)), [spaceGroups]);
+  const allSpacesFolded = useMemo(
+    () => allSpaceFoldKeys.length > 0 && spaceGroups.every((h) => h.groups.every((g) => g.folded)),
+    [allSpaceFoldKeys.length, spaceGroups],
+  );
+  const foldedKeySet = useMemo(() => {
+    const s = new Set<string>();
+    for (const sec of sections) if (sec.folded) s.add(sec.key);
+    for (const h of spaceGroups) {
+      if (h.folded) s.add(h.fold);
+      for (const g of h.groups) if (g.folded) s.add(g.fold);
     }
-    const out: {
-      host: Device;
-      fold: string;
-      folded: boolean;
-      groups: SpaceGroup[];
-      count: number;
-      counts: Record<AgentStatus, number>;
-    }[] = [];
-    for (const h of hosts) {
-      const m = byHost.get(h.id);
-      if (!m) continue;
-      const groups: SpaceGroup[] = [];
-      let count = 0;
-      const hostStatusCounts: Record<AgentStatus, number> = { blocked: 0, working: 0, done: 0, idle: 0, unknown: 0 };
-      for (const [sp, list] of m) {
-        const c: Record<AgentStatus, number> = { blocked: 0, working: 0, done: 0, idle: 0, unknown: 0 };
-        for (const a of list) {
-          if (h.online) {
-            const st = effectiveAgentStatus(a);
-            c[st]++;
-            hostStatusCounts[st]++;
-          }
-        }
-        list.sort((x, y) => (h.online ? RANK[effectiveAgentStatus(x)] - RANK[effectiveAgentStatus(y)] : 0) || byRecent(x, y));
-        const fold = `space:${h.id}:${sp}`;
-        const folded = canFold && foldedGroups.includes(fold);
-        count += list.length;
-        groups.push({ fold, host: h.id, space: sp === NO_SPACE ? null : sp, counts: c, offline: !h.online, folded, data: folded ? [] : list, total: list.length });
-      }
-      // Spaces with someone waiting first, then the busiest, then the most recently active; "no space" last.
-      groups.sort((x, y) => {
-        if ((x.space === null) !== (y.space === null)) return x.space === null ? 1 : -1;
-        const r = (g: SpaceGroup) => (g.counts.blocked ? 0 : g.counts.working ? 1 : 2);
-        const latest = (g: SpaceGroup) => Math.max(0, ...(m.get(g.space ?? NO_SPACE) ?? []).map(recent));
-        return r(x) - r(y) || latest(y) - latest(x);
-      });
-      const hostFold = `host:${h.id}`;
-      out.push({
-        host: h,
-        fold: hostFold,
-        folded: canFold && foldedGroups.includes(hostFold),
-        groups,
-        count,
-        counts: hostStatusCounts,
-      });
-    }
-    return out;
-  }, [canFold, foldedGroups, grouping, hosts, inScope, shown]);
+    return s;
+  }, [sections, spaceGroups]);
 
   const multiHost = hosts.length > 1 && !hostFilter;
 
@@ -373,9 +366,48 @@ function ClassicAgentsHub() {
   }, [grouping, multiHost, sections, spaceGroups]);
 
   const toggleFold = useCallback(
-    (key: string) => setSettings({ foldedGroups: foldedGroups.includes(key) ? foldedGroups.filter((k) => k !== key) : [...foldedGroups, key] }),
-    [foldedGroups, setSettings],
+    (key: string) => {
+      const next = computeNextAgentFoldState({
+        key,
+        currentlyFolded: foldedKeySet.has(key),
+        explicitlyFoldedGroups: foldedGroups,
+        manuallyExpandedGroups,
+      });
+      setSettings({ foldedGroups: next.foldedGroups });
+      setManuallyExpandedGroups(next.manuallyExpandedGroups);
+    },
+    [foldedGroups, foldedKeySet, manuallyExpandedGroups, setSettings],
   );
+  const toggleCollapseAllSpaces = useCallback(() => {
+    if (allSpacesFolded) {
+      setSettings({ foldedGroups: foldedGroups.filter((k) => !k.startsWith("space:")) });
+      setManuallyExpandedGroups((prev) => new Set([...prev].filter((k) => !k.startsWith("space:"))));
+    } else {
+      const next = new Set(foldedGroups);
+      for (const k of allSpaceFoldKeys) next.add(k);
+      setSettings({ foldedGroups: [...next] });
+      setManuallyExpandedGroups((prev) => new Set([...prev].filter((k) => !k.startsWith("space:"))));
+    }
+  }, [allSpaceFoldKeys, allSpacesFolded, foldedGroups, setSettings]);
+
+  const quickSessions = useMemo(
+    () =>
+      buildMobileQuickSessions({
+        agentsByHost,
+        devices,
+        recentAgentKeys,
+        pinnedAgentKeys,
+        remoteFocusAgentKey,
+        showShells,
+      }),
+    [agentsByHost, devices, pinnedAgentKeys, recentAgentKeys, remoteFocusAgentKey, showShells],
+  );
+  const handleOpenQuickSession = useCallback((item: QuickSessionItem) => {
+    openAgent(item.key, item.agent.isShell ? "terminal" : "chat");
+  }, []);
+  const handleLongPressQuickSession = useCallback((item: QuickSessionItem) => {
+    setMenu(item.agent);
+  }, []);
 
   const onRefresh = useCallback(() => {
     setRefreshing(true);
@@ -558,7 +590,6 @@ function ClassicAgentsHub() {
   const rowType = useCallback((r: AgentListRow) => r.kind, []);
 
   const scopeTitle = hostFilter ? devices[hostFilter]?.name ?? hostFilter : "Agents";
-  const allSelected = !activeSpace && !filter;
 
   const empty =
     link !== "online" ? (
@@ -575,12 +606,22 @@ function ClassicAgentsHub() {
 
   const menuSpace = menu ? agentSpace(menu) : null;
   const menuOnline = menu ? isOnline(menu) : false;
+  const menuPinned = menu ? pinnedAgentKeys.includes(menu.key) : false;
   const menuActions: SheetAction[] = menu
     ? [
         ...(canUseMobileChatUi(menu)
           ? [{ key: "chat", label: "打开对话", icon: "chat-processing-outline" as const, onPress: () => openAgent(menu.key, "chat") }]
           : []),
         { key: "term", label: "看终端", icon: "console", onPress: () => openAgent(menu.key, "terminal") },
+        {
+          key: "pin",
+          label: menuPinned ? "取消置顶" : "置顶会话",
+          icon: menuPinned ? "pin-off" : "pin",
+          onPress: () => {
+            useSettings.getState().togglePinnedAgentKey?.(menu.key);
+            setToast(menuPinned ? "已取消置顶" : "已置顶到快捷栏");
+          },
+        },
         {
           key: "new",
           label: menuSpace ? `在「${menuSpace}」再开一个` : "在这台电脑上再开一个",
@@ -602,8 +643,10 @@ function ClassicAgentsHub() {
       ]
     : [];
 
-  const padLeft = horizontalPad(space.lg, insets.left);
-  const padRight = horizontalPad(space.lg, insets.right);
+  const { width: viewportWidth } = useSafeWindowDimensions();
+  const compactHeader = viewportWidth <= 360;
+  const padLeft = horizontalPad(compactHeader ? 12 : space.lg, insets.left);
+  const padRight = horizontalPad(compactHeader ? 12 : space.lg, insets.right);
 
   return (
     <PageBackground>
@@ -611,91 +654,28 @@ function ClassicAgentsHub() {
         <ConnectionBanner />
       </View>
 
-      {/* Clean monochrome header: drawer trigger, non-duplicated title, top-right search + view + shells + create */}
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 8,
-          paddingLeft: padLeft,
-          paddingRight: padRight,
-          paddingTop: space.xs,
-          paddingBottom: space.xs,
+      <AgentsHubHeaderBar
+        scopeTitle={scopeTitle}
+        count={onHost.length}
+        compact={compactHeader}
+        padLeft={padLeft}
+        padRight={padRight}
+        searching={searching}
+        hasQuery={Boolean(query)}
+        grouping={grouping}
+        showShells={showShells}
+        activeSpace={activeSpace}
+        onOpenSidebar={sidebar.show}
+        onToggleSearch={() => {
+          setSearching((v) => {
+            if (v) setQuery("");
+            return !v;
+          });
         }}
-      >
-        <IconTile icon="menu" tone="plain" size={36} iconSize={18} onPress={sidebar.show} a11y="打开侧栏：电脑和空间" />
-        <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.bodyBold, fontSize: 17, color: p.ink, letterSpacing: -0.2 }}>
-            {scopeTitle}
-          </Text>
-          <Text style={{ fontFamily: fonts.mono, fontSize: 12, color: p.faint }}>{onHost.length}</Text>
-        </View>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
-          <IconTile
-            icon="search"
-            tone="plain"
-            size={36}
-            iconSize={17}
-            active={searching || Boolean(query)}
-            onPress={() => {
-              setSearching((v) => {
-                if (v) setQuery("");
-                return !v;
-              });
-            }}
-            a11y={searching ? "收起搜索" : "搜索 Agent 或空间"}
-          />
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={grouping === "status" ? "切换为按空间分组" : "切换为按状态分组"}
-            onPress={() => setSettings({ agentGrouping: grouping === "status" ? "space" : "status" })}
-            hitSlop={4}
-            style={({ pressed }) => ({
-              width: 36,
-              height: 36,
-              borderRadius: 18,
-              alignItems: "center",
-              justifyContent: "center",
-              backgroundColor: pressed ? p.surface3 : p.surface,
-              borderWidth: 1,
-              borderColor: p.divider,
-            })}
-          >
-            <MaterialCommunityIcons
-              name={grouping === "status" ? "folder-outline" : "format-list-bulleted"}
-              size={17}
-              color={p.ink}
-            />
-          </Pressable>
-          <IconTile
-            icon="terminal"
-            tone="plain"
-            size={36}
-            iconSize={17}
-            active={showShells}
-            onPress={() => setShowShells((v) => !v)}
-            a11y={showShells ? "隐藏普通终端" : "显示普通终端"}
-          />
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel={activeSpace ? `在空间 ${activeSpace} 新建 agent` : "新建 agent 或空间"}
-            onPress={() => setCreate({ host: hostFilter, spaceName: activeSpace })}
-            hitSlop={4}
-            style={({ pressed }) => ({
-              width: 36,
-              height: 36,
-              flexShrink: 0,
-              borderRadius: 18,
-              alignItems: "center",
-              justifyContent: "center",
-              backgroundColor: pressed ? p.primaryPressed : p.primary,
-              transform: [{ scale: pressed ? 0.94 : 1 }],
-            })}
-          >
-            <CuteIcon name="plus" size={17} color={p.onPrimary} strokeWidth={2.6} />
-          </Pressable>
-        </View>
-      </View>
+        onToggleGrouping={() => setSettings({ agentGrouping: grouping === "status" ? "space" : "status" })}
+        onToggleShells={() => setShowShells((v) => !v)}
+        onCreate={() => setCreate({ host: hostFilter, spaceName: activeSpace })}
+      />
 
       {/* Top-anchored expandable search bar (never occluded by keyboard) */}
       {searching ? (
@@ -737,84 +717,48 @@ function ClassicAgentsHub() {
         </View>
       ) : null}
 
-      {/* Compact active filter context strip (only shown when attention-needed or sidebar space filter is active) */}
-      {(activeSpace || counts.blocked > 0 || filter) ? (
-        <View
-          style={{
-            flexDirection: "row",
-            flexWrap: "wrap",
-            alignItems: "center",
-            gap: 6,
-            paddingLeft: padLeft,
-            paddingRight: padRight,
-            paddingBottom: space.xs,
-          }}
-        >
-          {activeSpace ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel={`清除空间筛选 ${activeSpace}`}
-              onPress={() => setSpaceFilter(null)}
-              style={({ pressed }) => ({
-                height: 28,
-                paddingHorizontal: 10,
-                borderRadius: radius.pill,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 5,
-                backgroundColor: pressed ? p.surface3 : p.primary,
-              })}
-            >
-              <Text numberOfLines={1} style={{ maxWidth: 160, fontFamily: fonts.bodySemi, fontSize: 12, color: p.onPrimary }}>
-                空间 · {activeSpace}
-              </Text>
-              <MaterialCommunityIcons name="close" size={13} color={p.onPrimary} />
-            </Pressable>
+      {/* 1-tap quick-resume capsules + horizontal filter/space/host strip */}
+      {!searching && !q ? (
+        <>
+          <MobileQuickSessionStrip
+            items={quickSessions}
+            palette={p}
+            padLeft={padLeft}
+            padRight={padRight}
+            onOpen={handleOpenQuickSession}
+            onLongPress={handleLongPressQuickSession}
+          />
+          <MobileAgentsFilterStrip
+            palette={p}
+            padLeft={padLeft}
+            padRight={padRight}
+            totalCount={onHost.length}
+            activeCount={activeCount}
+            blockedCount={counts.blocked}
+            doneCount={counts.done}
+            projectCount={projectDirectory.length}
+            activeProjectCount={activeProjectCount}
+            filter={filter}
+            activeSpace={activeSpace}
+            spacePills={spacePills}
+            hosts={hosts}
+            hostFilter={hostFilter}
+            onSelectFilter={setFilter}
+            onSelectSpace={setSpaceFilter}
+            onSelectHost={(id) => setSettings({ hostFilter: id })}
+            onOpenProjectPicker={() => setProjectPickerOpen(true)}
+          />
+          {grouping === "space" && canFold && allSpaceFoldKeys.length >= MOBILE_SPACE_AUTO_FOLD_MIN_SPACES ? (
+            <MobileSpaceDirectoryBar
+              palette={p}
+              padLeft={padLeft}
+              padRight={padRight}
+              spaceCount={allSpaceFoldKeys.length}
+              allFolded={allSpacesFolded}
+              onToggleCollapseAll={toggleCollapseAllSpaces}
+            />
           ) : null}
-          {counts.blocked > 0 ? (
-            <Pressable
-              accessibilityRole="button"
-              accessibilityState={{ selected: filter === "blocked" }}
-              accessibilityLabel={`需要你 ${counts.blocked} 个`}
-              onPress={() => setFilter((cur) => (cur === "blocked" ? null : "blocked"))}
-              style={({ pressed }) => ({
-                height: 28,
-                paddingHorizontal: 10,
-                borderRadius: radius.pill,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 5,
-                backgroundColor: filter === "blocked" ? p.primary : pressed ? p.surface3 : p.surface2,
-                borderWidth: filter === "blocked" ? 0 : StyleSheet.hairlineWidth,
-                borderColor: p.divider,
-              })}
-            >
-              <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: p.almaDotBlocked }} />
-              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: filter === "blocked" ? p.onPrimary : p.ink }}>
-                需要你 {counts.blocked}
-              </Text>
-            </Pressable>
-          ) : null}
-          {!allSelected && filter && filter !== "blocked" ? (
-            <Pressable
-              accessibilityRole="button"
-              onPress={() => setFilter(null)}
-              style={({ pressed }) => ({
-                height: 28,
-                paddingHorizontal: 10,
-                borderRadius: radius.pill,
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 4,
-                backgroundColor: pressed ? p.surface3 : p.surface2,
-                borderWidth: StyleSheet.hairlineWidth,
-                borderColor: p.divider,
-              })}
-            >
-              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.muted }}>显示全部</Text>
-            </Pressable>
-          ) : null}
-        </View>
+        </>
       ) : null}
 
       {q ? (
@@ -938,6 +882,18 @@ function ClassicAgentsHub() {
         />
       ) : null}
       {create ? <CreateAgentSheet visible onDismiss={() => setCreate(null)} target={create} hosts={hosts} /> : null}
+      <MobileProjectPickerSheet
+        visible={projectPickerOpen}
+        onDismiss={() => setProjectPickerOpen(false)}
+        palette={p}
+        projects={projectDirectory}
+        totalSessions={onHost.length}
+        activeProject={activeSpace}
+        multiHost={multiHost}
+        onSelectProject={setSpaceFilter}
+        SheetComponent={PocketModule.PocketSheet}
+        SearchComponent={PocketSearch}
+      />
       <PocketToast visible={!!toast} message={toast} onDismiss={() => setToast(null)} bottom={space.lg} />
     </PageBackground>
   );

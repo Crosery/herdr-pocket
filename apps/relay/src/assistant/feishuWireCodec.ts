@@ -5,6 +5,9 @@
  */
 
 import { randomBytes } from "node:crypto";
+import { parseFeishuInboundContent, type ParsedFeishuInboundContent } from "./feishuRecallAndContent.ts";
+
+export { parseFeishuInboundContent, type ParsedFeishuInboundContent };
 
 export const FEISHU_WS_METHOD_CONTROL = 0;
 export const FEISHU_WS_METHOD_DATA = 1;
@@ -17,6 +20,43 @@ const MAX_VARINT_SHIFT = 63n;
 export interface FeishuFrameHeader {
   key: string;
   value: string;
+}
+
+export interface FeishuBotInfo {
+  openId: string;
+  appName: string;
+  activateStatus: number;
+  avatarUrl?: string;
+}
+
+export interface FeishuChatSummary {
+  chatId: string;
+  name: string;
+  memberCount?: number;
+  chatMode?: string;
+}
+
+export interface FeishuChatInfo extends FeishuChatSummary {
+  description?: string;
+  ownerId?: string;
+}
+
+export interface FeishuReplyMessageResult {
+  messageId: string;
+  threadId?: string;
+}
+
+export interface FeishuWsEndpointResult {
+  ok: boolean;
+  url?: string;
+  serviceId?: number;
+  pingMs?: number;
+  reconnectCount?: number;
+  reconnectIntervalMs?: number;
+  reconnectNonceMs?: number;
+  retryable?: boolean;
+  authRejected?: boolean;
+  error?: string;
 }
 
 export interface FeishuWsFrame {
@@ -229,71 +269,8 @@ export function parseFeishuMessageText(
   botOpenId?: string,
   mentions?: Array<{ key?: string; id?: { open_id?: string } }>,
 ): { text: string | null; mentionedBot: boolean } {
-  const mentionedBot = Boolean(
-    botOpenId &&
-      Array.isArray(mentions) &&
-      mentions.some((m) => m?.id?.open_id === botOpenId),
-  );
-  let parsed: Record<string, unknown> | null = null;
-  try {
-    const val = JSON.parse(rawContent);
-    if (val && typeof val === "object" && !Array.isArray(val)) {
-      parsed = val as Record<string, unknown>;
-    }
-  } catch {
-    return { text: null, mentionedBot };
-  }
-  if (!parsed) return { text: null, mentionedBot };
-
-  let extracted: string | null = null;
-  if (msgType === "text" && typeof parsed.text === "string") {
-    extracted = parsed.text;
-  } else if (msgType === "post") {
-    const root =
-      typeof parsed.content === "object" && Array.isArray(parsed.content)
-        ? parsed
-        : (parsed.zh_cn as Record<string, unknown> | undefined) ??
-          (parsed.en_us as Record<string, unknown> | undefined) ??
-          null;
-    if (root) {
-      const lines: string[] = [];
-      if (typeof root.title === "string" && root.title.trim()) lines.push(root.title.trim());
-      if (Array.isArray(root.content)) {
-        for (const para of root.content) {
-          if (!Array.isArray(para)) continue;
-          const parts: string[] = [];
-          for (const seg of para) {
-            if (!seg || typeof seg !== "object") continue;
-            const s = seg as Record<string, unknown>;
-            if (typeof s.text === "string") parts.push(s.text);
-            else if (typeof s.href === "string") parts.push(s.href);
-          }
-          const line = parts.join("").trim();
-          if (line) lines.push(line);
-        }
-      }
-      extracted = lines.join("\n").trim() || null;
-    }
-  }
-
-  if (extracted === null) return { text: null, mentionedBot };
-
-  let cleaned = extracted;
-  if (Array.isArray(mentions)) {
-    for (const m of mentions) {
-      if (typeof m?.key === "string" && m.key) {
-        cleaned = cleaned.split(m.key).join(" ");
-      }
-    }
-  }
-  cleaned = cleaned
-    .replace(/@_user_\d+/g, " ")
-    .replace(/\r\n?/g, "\n")
-    .split("\n")
-    .map((line) => line.replace(/[ \t]+/g, " ").trim())
-    .filter(Boolean)
-    .join("\n");
-  return { text: cleaned, mentionedBot };
+  const parsed = parseFeishuInboundContent(msgType, rawContent, botOpenId, mentions);
+  return { text: parsed.text, mentionedBot: parsed.mentionedBot };
 }
 
 export function splitFeishuReplyChunks(text: string, maxChars = FEISHU_MAX_REPLY_CHARS): string[] {
@@ -307,6 +284,12 @@ export function splitFeishuReplyChunks(text: string, maxChars = FEISHU_MAX_REPLY
     if (end < clean.length) {
       const nl = clean.lastIndexOf("\n", end);
       if (nl > cursor + Math.floor(maxChars * 0.5)) end = nl;
+      // Never split a UTF-16 surrogate pair (e.g. astral CJK `𠮷`) across chunk boundaries.
+      const prevCode = clean.charCodeAt(end - 1);
+      const nextCode = clean.charCodeAt(end);
+      if (prevCode >= 0xd800 && prevCode <= 0xdbff && nextCode >= 0xdc00 && nextCode <= 0xdfff) {
+        end = end - 1 > cursor ? end - 1 : Math.min(clean.length, end + 1);
+      }
     }
     const piece = clean.slice(cursor, end).trim();
     if (piece) chunks.push(piece);

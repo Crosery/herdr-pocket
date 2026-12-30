@@ -25,6 +25,7 @@ import {
   browserHubCacheStore,
   countBrowserAgentSpacesFromKey,
   getDeletedHubSpaceKeys,
+  markHubSpaceDeleted,
   selectBrowserHandoffKey,
 } from "../components/BrowserSpacesHub";
 import {
@@ -70,8 +71,8 @@ import {
   jumpToNextAttentionItem,
   type AttentionCategory,
 } from "../lib/attentionCenter";
-import { areConvEventListsEquivalent, createBufferedEventMerger, foldConvEvents, mergeConvEvents } from "../lib/chatFold";
-import { getCachedSessionEvents, setCachedSessionEvents } from "../lib/sessionEventsCache";
+import { foldConvEvents } from "../lib/chatFold";
+import { useSubagentSessionStream } from "../lib/useSubagentSessionStream";
 import { getComposerDraft, setComposerDraftText } from "../lib/composerDrafts";
 import { useClientConfig } from "../lib/config";
 import { endPaneDrag, endPanelDrag, endTabDrag, endWorkspaceDrag, hasPaneDrag, hasPanelDrag, hasTabDrag, hasWorkspaceDrag, readPaneDrag, readPanelDrag, readTabDrag, readWorkspaceDrag, startPaneDrag, startTabDrag } from "../lib/fileDrag";
@@ -103,7 +104,7 @@ import {
   subscribeOptimisticAgents,
 } from "../lib/optimisticAgents";
 import { portalStore, selectPortalItem } from "../lib/portalClient";
-import { pingRelay, refreshHostSpaces, rpcCall, subscribeStream } from "../lib/relay";
+import { pingRelay, refreshHostSpaces, rpcCall } from "../lib/relay";
 import { agentSpace, agentTitle, allAgents, createStore, findAgent, getAgentByKeyIndex, liveStore, lookupAgentByKey, settingsStore, spacedTitle, updateSettings } from "../lib/store";
 import { isLinuxWebKitUserAgent } from "../lib/terminalWebglPool";
 import { dismissVoiceMessage, hangupVoiceCall, startVoiceCall, voiceCallStore } from "../lib/voiceCall";
@@ -118,11 +119,11 @@ import {
 } from "../lib/autoChatSwitchController";
 import {
   canUseChatUi,
-  homeFolder,
-  listGroup,
+  homeFolder, listGroup,
   shouldAutoSwitchShellToChat,
   type ListGroup,
 } from "./agentInfo";
+import { hasPromptEvidence } from "../lib/agentPromptEvidence";
 import { formatHerdrTabLabel } from "./herdrDoc";
 import { StatusIndicatorGlyph } from "../components/StatusIndicator";
 import { StatusMark } from "./ShellSidebar";
@@ -141,6 +142,7 @@ import {
 } from "./tabCloseGuard";
 export * from "./tabCloseGuard";
 export { TAB_FLIP_MAX_ANIMATED_TABS, detectTailAppendedTabId, isSingleInPlaceTabIdSwap, shouldSkipTabStripFlip };
+import { flushWorkspaceStateNow } from "../lib/workspacePersist";
 import {
   clearLocalEphemeralAgentViewMode,
   localEphemeralAgentModesStore,
@@ -160,6 +162,7 @@ import {
   detachPaneToTab,
   dismissAssistantReturnHint,
   equalizeTabSplits,
+  flushShellPersistenceNow,
   focusedLeafOfTab,
   isBackgroundRetainableNonAgentTab,
   pickSplitPartnerAgentKey,
@@ -177,6 +180,7 @@ import {
   openSettingsFrame,
   openTasksTab,
   openWebTab,
+  rebindFileTabToAgent,
   renameShellTab,
   setActiveTab,
   setPalette,
@@ -249,7 +253,7 @@ function useAgentForPane(key: string | null | undefined, active: boolean): Agent
         next &&
         prev.key === next.key &&
         prev.deviceId === next.deviceId &&
-        prev.status === next.status &&
+        prev.status === next.status && hasPromptEvidence(prev) === hasPromptEvidence(next) &&
         prev.sessionKey === next.sessionKey &&
         prev.sessionClearedAt === next.sessionClearedAt &&
         prev.isShell === next.isShell &&
@@ -1036,6 +1040,33 @@ function MenuItem({ label, keys, icon: Icon, onClick, disabled }: { label: strin
   );
 }
 
+export /** True when a file tab was explicitly detached from a closed space (`spaceKey === null`) to preserve unsaved edits. */
+function isDetachedDirtyFileTab(t: ShellTab, dirtyMap: Readonly<Record<string, unknown>>): boolean {
+  return !t.docHostId && tabLeaves(t).some((l) => l.content.kind === "file" && l.content.spaceKey === null && Boolean(dirtyMap[l.id]));
+}
+
+function visibleTabsWithDetachedDirty(
+  tabs: ShellTab[], selectedSpace: string | null, lookup: (k: string) => Agent | undefined,
+  spacesMap: Record<string, readonly SpaceInfo[]>, dirtyMap: Readonly<Record<string, unknown>>,
+): ShellTab[] {
+  const base = visibleTabsForSpace(tabs, selectedSpace, lookup, spacesMap);
+  if (!selectedSpace) return base;
+  const seen = new Set(base.map((t) => t.id));
+  const extra = tabs.filter((t) => !seen.has(t.id) && isDetachedDirtyFileTab(t, dirtyMap));
+  return extra.length > 0 ? [...base, ...extra] : base;
+}
+
+function activeTabWithDetachedDirty(
+  tabs: ShellTab[], rawActive: string | null, selectedSpace: string | null, activeBySpace: Record<string, string | null>,
+  lookup: (k: string) => Agent | undefined, spacesMap: Record<string, readonly SpaceInfo[]>, dirtyMap: Readonly<Record<string, unknown>>,
+): string | null {
+  if (rawActive) {
+    const rawTab = tabs.find((t) => t.id === rawActive);
+    if (rawTab && isDetachedDirtyFileTab(rawTab, dirtyMap)) return rawActive;
+  }
+  return activeTabIdForSpace({ tabs, active: rawActive, selectedSpace, activeBySpace }, lookup, spacesMap) ?? tabs.find((t) => isDetachedDirtyFileTab(t, dirtyMap))?.id ?? null;
+}
+
 export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, padForLights }: { onNewTerminal: () => void; onNewAgent: () => void; padForLights: boolean }) {
   const toast = useToast();
   const tabs = shellStore.use((s) => s.tabs);
@@ -1053,15 +1084,12 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
     ids.sort();
     return ids.join(",");
   });
+  const dirtyFilePanes = dirtyFilePanesStore.use((s) => s);
   const visibleAndActiveSig = liveStore.use((s) => {
     const byKey = getAgentByKeyIndex(s.agents);
     const lookup = (k: string) => byKey.get(k);
-    const vis = visibleTabsForSpace(tabs, selectedSpace, lookup, s.spaces);
-    const act = activeTabIdForSpace(
-      { tabs, active: rawActive, selectedSpace, activeBySpace },
-      lookup,
-      s.spaces,
-    );
+    const vis = visibleTabsWithDetachedDirty(tabs, selectedSpace, lookup, s.spaces, dirtyFilePanes);
+    const act = activeTabWithDetachedDirty(tabs, rawActive, selectedSpace, activeBySpace, lookup, s.spaces, dirtyFilePanes);
     let sig = act ?? "";
     for (let i = 0; i < vis.length; i += 1) {
       sig += "\u0001" + vis[i]!.id;
@@ -1237,14 +1265,10 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
     const byKey = getAgentByKeyIndex(live.agents);
     const lookup = (k: string) => byKey.get(k);
     return {
-      visibleTabs: visibleTabsForSpace(tabs, selectedSpace, lookup, live.spaces),
-      active: activeTabIdForSpace(
-        { tabs, active: rawActive, selectedSpace, activeBySpace },
-        lookup,
-        live.spaces,
-      ),
+      visibleTabs: visibleTabsWithDetachedDirty(tabs, selectedSpace, lookup, live.spaces, dirtyFilePanes),
+      active: activeTabWithDetachedDirty(tabs, rawActive, selectedSpace, activeBySpace, lookup, live.spaces, dirtyFilePanes),
     };
-  }, [activeBySpace, rawActive, selectedSpace, tabs, visibleAndActiveSig]);
+  }, [activeBySpace, dirtyFilePanes, rawActive, selectedSpace, tabs, visibleAndActiveSig]);
 
   const tabEnterCleanupRef = useRef<(() => void) | null>(null);
   const lastTailAppendedIdRef = useRef<string | null>(null);
@@ -2837,14 +2861,14 @@ const PaneHead = memo(function PaneHead({
                   ? "切换到对话视图"
                   : agent.subscreen
                     ? "切换到终端视图（终端正打开子面板，发消息将自动返回）"
-                    : agent.status === "blocked"
+                    : hasPromptEvidence(agent)
                       ? "切换到终端视图（终端正等待输入）"
                       : "切换到终端视图"
               }（${shortcutText("togglePaneMode")}）`}
               onClick={() => onModeChange(oppositeMode)}
             >
               {oppositeMode === "chat" ? <MessageSquare size={13} /> : <Terminal size={13} />}
-              {oppositeMode === "term" && (Boolean(agent.subscreen) || agent.status === "blocked") ? (
+              {oppositeMode === "term" && (Boolean(agent.subscreen) || hasPromptEvidence(agent)) ? (
                 <span className="term-attn-dot" aria-hidden />
               ) : null}
               {isFocused ? <SpatialHint text={shortcutText("togglePaneMode")} corner="center" /> : null}
@@ -3304,6 +3328,17 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
         ? content.agentKey
         : undefined;
   const agent = useAgentForPane(agentKey, visible && tabActive);
+  // Retain the last resolved agent metadata for an open file pane so closing its owning space
+  // never wipes unsaved in-progress file editor drafts before the user saves or discards them.
+  const lastFileAgentRef = useRef<Agent | undefined>(undefined);
+  if (content.kind === "file") {
+    if (agent) lastFileAgentRef.current = agent;
+    else if (lastFileAgentRef.current && lastFileAgentRef.current.key !== agentKey) lastFileAgentRef.current = undefined;
+  }
+  const fileViewerAgent = content.kind === "file" ? (agent ?? lastFileAgentRef.current) : agent;
+  const handleRebindFileAgent = useCallback((nextAgent: Agent) => {
+    if (content.kind === "file") rebindFileTabToAgent(tabId, leaf.id, nextAgent);
+  }, [content.kind, leaf.id, tabId]);
   const hostDeviceId = agentKey ? (agentKey.split("/")[0] ?? "") : "";
   const hostOffline = liveStore.use((s) => (hostDeviceId ? s.devices[hostDeviceId]?.online === false : false));
   const waitingInitialSync = liveStore.use((s) => !s.hasSnapshot && (s.link === "connecting" || s.link === "idle"));
@@ -3321,16 +3356,11 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
   const filePath = content.kind === "file" ? content.path : "";
   const isFilePane = content.kind === "file";
   useEffect(() => {
-    if (!isFilePane || !fileHead?.dirty) {
-      setDirtyFilePaneState(leaf.id, null);
-      return;
-    }
-    setDirtyFilePaneState(leaf.id, {
-      title: fileTitle || filePath,
-      path: filePath,
-      saveEdit: fileHead.saveEdit,
-    });
-  }, [fileHead?.dirty, fileHead?.saveEdit, filePath, fileTitle, isFilePane, leaf.id]);
+    if (!isFilePane) { setDirtyFilePaneState(leaf.id, null); return; }
+    if (!fileHead) return;
+    if (!fileHead.dirty) { setDirtyFilePaneState(leaf.id, null); return; }
+    setDirtyFilePaneState(leaf.id, { title: fileTitle || filePath, path: filePath, saveEdit: fileHead.saveEdit });
+  }, [fileHead, filePath, fileTitle, isFilePane, leaf.id]);
   useEffect(() => () => {
     setDirtyFilePaneState(leaf.id, null);
   }, [leaf.id]);
@@ -3722,7 +3752,7 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
         <div className="v3-pane-body">
           {content.kind === "file" ? (
             <PocketErrorBoundary resetKey={paneKey} title="文件预览加载出错">
-              <FileViewer key={paneKey} tab={content} agent={agent} embedded active={visible && tabActive} onHeadState={setFileHead} />
+              <FileViewer key={paneKey} tab={content} agent={fileViewerAgent} embedded active={visible && tabActive} onHeadState={setFileHead} onRebindAgent={handleRebindFileAgent} />
             </PocketErrorBoundary>
           ) : content.kind === "tasks" ? (
             <PocketErrorBoundary resetKey={paneKey} title="任务视图加载出错">
@@ -3775,7 +3805,16 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
                   }
                   toast("当前空间暂无可并排的 Agent，可直接拖动其他标签到此窗格分屏");
                 }}
-                onClosedSpace={() => closeTabPane(tabId, leaf.id)}
+                onClosedSpace={() => {
+                  markHubSpaceDeleted(content.hostId, content.spaceId);
+                  if (!content.hostId || content.hostId === "__local__") {
+                    deleteBrowserSpace(content.spaceId, { hostId: content.hostId || "__local__" });
+                  }
+                  closeBrowserSpaceTabs({ kind: "ai", hostId: content.hostId, spaceId: content.spaceId });
+                  closeTabPane(tabId, leaf.id);
+                  flushShellPersistenceNow();
+                  void flushWorkspaceStateNow();
+                }}
               />
             </PocketErrorBoundary>
           ) : content.kind === "web" ? (
@@ -4425,13 +4464,10 @@ export const ShellMain = memo(function ShellMain({
   const rawActive = shellStore.use((s) => s.active);
   const selectedSpace = shellStore.use((s) => s.selectedSpace);
   const activeBySpace = shellStore.use((s) => s.activeBySpace);
+  const dirtyFilePanes = dirtyFilePanesStore.use((s) => s);
   const activeId = liveStore.use((s) => {
     const byKey = getAgentByKeyIndex(s.agents);
-    return activeTabIdForSpace(
-      { tabs, active: rawActive, selectedSpace, activeBySpace },
-      (k) => byKey.get(k),
-      s.spaces,
-    );
+    return activeTabWithDetachedDirty(tabs, rawActive, selectedSpace, activeBySpace, (k) => byKey.get(k), s.spaces, dirtyFilePanes);
   });
   const active = tabs.find((t) => t.id === activeId) ?? null;
   const [draggingPaneId, setDraggingPaneId] = useState<string | null>(null);
@@ -4474,7 +4510,6 @@ export const ShellMain = memo(function ShellMain({
     () => new Set(tabs.filter((t) => !agentTabIds.has(t.id)).map((t) => t.id)),
     [agentTabIds, tabs],
   );
-  const dirtyFilePanes = dirtyFilePanesStore.use((s) => s);
   const retainableNonAgentTabIds = useMemo(
     () =>
       new Set(
@@ -4507,13 +4542,17 @@ export const ShellMain = memo(function ShellMain({
 
   const keptNonAgentIds = useMemo(() => {
     const pruned = keptNonAgentIdsRef.current.filter((id) => retainableNonAgentTabIds.has(id));
-    const next =
+    const base =
       activeId && nonAgentTabIds.has(activeId)
         ? [activeId, ...pruned.filter((id) => id !== activeId)].slice(0, MAX_KEPT_NON_AGENT_TABS)
         : pruned.slice(0, MAX_KEPT_NON_AGENT_TABS);
+    const next = [...base];
+    for (const t of tabs) {
+      if (!agentTabIds.has(t.id) && !next.includes(t.id) && tabLeaves(t).some((l) => Boolean(dirtyFilePanes[l.id]))) next.push(t.id);
+    }
     keptNonAgentIdsRef.current = next.filter((id) => retainableNonAgentTabIds.has(id));
     return next;
-  }, [activeId, nonAgentTabIds, retainableNonAgentTabIds]);
+  }, [activeId, agentTabIds, dirtyFilePanes, nonAgentTabIds, retainableNonAgentTabIds, tabs]);
 
   useEffect(() => {
     if (!bootHydrated || tabs.length <= 1 || isLinuxWebKitUserAgent() || memoryPressureLevel !== "none") return;
@@ -4691,6 +4730,7 @@ function normalizeWorkspaceCwd(cwd: string | undefined): string {
 export interface ResolveFilesTargetInput {
   allAgents: readonly Agent[];
   devices: Record<string, { online?: boolean } | undefined>;
+  spacesMap?: Record<string, readonly SpaceInfo[] | undefined>;
   selectedSpace: string | null;
   tabAgentKey: string | null;
   /** Optional sibling agent keys from other leaves in the active split tab. */
@@ -4704,16 +4744,20 @@ export interface FilesTargetResult {
   spaceName: string;
   spaceKey: string | null;
   fromSelectedSpace: boolean;
+  /** Bound workspace folder of the selected space (even when 0 agents are running inside it). */
+  spaceFolder?: string;
 }
 
 /**
  * Pure resolver for the right-hand Files panel backing Agent.
  * Never selects an unconfirmed optimistic (or offline / cwd-less) agent while a confirmed
- * live sibling exists in the same `deviceId:cwd` or same Space.
+ * live sibling exists in the same `deviceId:cwd` or same Space, and never falls back to a
+ * different Space's workspace when a valid empty Space is selected.
  */
 export function resolveFilesTarget({
   allAgents: all,
   devices,
+  spacesMap,
   selectedSpace,
   tabAgentKey,
   tabSiblingAgentKeys = [],
@@ -4756,11 +4800,15 @@ export function resolveFilesTarget({
   let spaceExists = false;
   let selDevId = "";
   let selSpName = "";
+  let selSpaceInfo: SpaceInfo | undefined;
   if (selectedSpace) {
     const [devId, spName] = selectedSpace.split("\u0000");
     selDevId = devId ?? "";
     selSpName = spName ?? "";
-    spaceExists = all.some((a) => a.deviceId === selDevId && (agentSpace(a) ?? "") === selSpName);
+    selSpaceInfo = selDevId ? (spacesMap?.[selDevId] ?? []).find((sp) => sp.name === selSpName) : undefined;
+    spaceExists =
+      Boolean(selSpaceInfo) ||
+      all.some((a) => a.deviceId === selDevId && (agentSpace(a) ?? "") === selSpName);
   }
 
   if (selectedSpace && spaceExists) {
@@ -4803,11 +4851,13 @@ export function resolveFilesTarget({
         pickBest(matches);
     }
 
+    const boundFolder = selSpaceInfo?.folder?.trim() || undefined;
     return {
       agent: picked,
       spaceName: selSpName || "未分空间",
       spaceKey: selectedSpace,
       fromSelectedSpace: true,
+      ...(boundFolder ? { spaceFolder: boundFolder } : {}),
     };
   }
 
@@ -4938,6 +4988,15 @@ export function resolveGitTarget({
         spaceKey: selectedSpace,
       };
     }
+    if (spInfo || filesTarget.fromSelectedSpace) {
+      return {
+        deviceId: devId || undefined,
+        agent: undefined,
+        cwd: undefined,
+        spaceName: spInfo?.name || spName || filesTarget.spaceName,
+        spaceKey: selectedSpace,
+      };
+    }
   }
   if (filesTarget.agent?.cwd) {
     return {
@@ -5007,13 +5066,14 @@ function useFilesTarget(enabled = true): FilesTargetResult {
     const res = resolveFilesTarget({
       allAgents: allAgents(s.agents),
       devices: s.devices,
+      spacesMap: s.spaces,
       selectedSpace,
       tabAgentKey,
       tabSiblingAgentKeys,
       lastAgentKey: lastKeyRef.current,
       isOptimistic: isOptimisticAgentKey,
     });
-    return `${res.agent?.key ?? ""}\u0000${res.agent?.deviceId ?? ""}\u0000${res.agent?.cwd ?? ""}\u0000${res.spaceName}\u0000${res.spaceKey ?? ""}\u0000${res.fromSelectedSpace ? 1 : 0}`;
+    return `${res.agent?.key ?? ""}\u0000${res.agent?.deviceId ?? ""}\u0000${res.agent?.cwd ?? ""}\u0000${res.spaceName}\u0000${res.spaceKey ?? ""}\u0000${res.fromSelectedSpace ? 1 : 0}\u0000${res.spaceFolder ?? ""}`;
   });
 
   const resolved = useMemo<FilesTargetResult>(() => {
@@ -5026,6 +5086,7 @@ function useFilesTarget(enabled = true): FilesTargetResult {
     return resolveFilesTarget({
       allAgents: allAgents(live.agents),
       devices: live.devices,
+      spacesMap: live.spaces,
       selectedSpace,
       tabAgentKey,
       tabSiblingAgentKeys,
@@ -5097,12 +5158,14 @@ function joinAgentAbsPath(cwd: string | undefined, relPath: string): string | un
   return `${cleanCwd}/${cleanRel}`;
 }
 
-function FilesPanel({ agent, spaceName, spaceKey, fromSelectedSpace }: ReturnType<typeof useFilesTarget>) {
+function FilesPanel({ agent, spaceName, spaceKey, fromSelectedSpace, spaceFolder }: ReturnType<typeof useFilesTarget>) {
   if (!agent) {
     return (
       <div className="v3-empty-line">
         {fromSelectedSpace
-          ? `「${spaceName}」还没有带工作目录的 Agent。在该空间打开一个 Agent 后，这里会显示它的文件。`
+          ? spaceFolder
+            ? `「${spaceName}」（${spaceFolder}）当前没有运行中的终端或 Agent。在该空间新建终端或 Agent 后，这里会显示本空间文件。`
+            : `「${spaceName}」还没有带工作目录的 Agent。在该空间打开一个 Agent 后，这里会显示本空间文件。`
           : "还没有带工作目录的 Agent。开一个 Agent 后，这里会列出它的文件。"}
       </div>
     );
@@ -5270,9 +5333,7 @@ function SubagentAsidePanel() {
   const parentAgent = useAgent(aside?.agentKey);
   const chatDisplayMode = settingsStore.use((s) => s.chatDisplayMode);
   const [trail, setTrail] = useState<SubSession[]>(aside?.trail ?? []);
-  const [events, setEvents] = useState<ConvEvent[]>([]);
   const [rootSubs, setRootSubs] = useState<SubSession[]>([]);
-  const [childSubs, setChildSubs] = useState<SubSession[]>([]);
   const [optimisticNotices, setOptimisticNotices] = useState<SubagentOptimisticNotice[]>([]);
 
   useEffect(() => {
@@ -5297,83 +5358,11 @@ function SubagentAsidePanel() {
     };
   }, [asideAgentKey, parentDeviceId]);
 
-  useEffect(() => {
-    if (!parentDeviceId || !asideAgentKey || !currentSubKey) {
-      setEvents([]);
-      setChildSubs([]);
-      return;
-    }
-    let alive = true;
-    let live = false;
-    const subCacheAgentKey = `${asideAgentKey}::sub`;
-    const cached = getCachedSessionEvents(subCacheAgentKey, currentSubKey);
-    setEvents(cached?.events ?? []);
-    setChildSubs([]);
-    const commitSubEvents = (next: ConvEvent[]) => {
-      setEvents((prev) => {
-        if (areConvEventListsEquivalent(prev, next)) return prev;
-        if (next.length > 0) setCachedSessionEvents(subCacheAgentKey, currentSubKey, next);
-        return next;
-      });
-    };
-    const merger = createBufferedEventMerger((batch) => {
-      if (!alive) return;
-      setEvents((prev) => {
-        const merged = mergeConvEvents(prev, batch);
-        if (merged === prev || areConvEventListsEquivalent(prev, merged)) return prev;
-        if (merged.length > 0) setCachedSessionEvents(subCacheAgentKey, currentSubKey, merged);
-        return merged;
-      });
-    });
-
-    void rpcCall(parentDeviceId, "session.events", { agent: asideAgentKey, sub: currentSubKey, limit: 200 })
-      .then((res) => {
-        if (!alive) return;
-        if (res.events.length > 0) setCachedSessionEvents(subCacheAgentKey, currentSubKey, res.events);
-        merger.onInitialPage(res.events);
-      })
-      .catch(() => {
-        if (alive) merger.onInitialReady();
-      });
-
-    void rpcCall(parentDeviceId, "session.children", { agent: asideAgentKey, sub: currentSubKey })
-      .then((res) => {
-        if (alive) setChildSubs(res.sessions);
-      })
-      .catch(() => {});
-
-    const unsub = subscribeStream(
-      parentDeviceId,
-      "session",
-      { agent: asideAgentKey, sub: currentSubKey },
-      (ev) => {
-        if (!alive || !ev) return;
-        if ((ev.kind === "session" || ev.kind === "session_event") && ev.event) {
-          merger.onStreamEvent(ev.event as ConvEvent);
-        }
-      },
-      (st) => {
-        if (alive) live = st?.kind === "live";
-      },
-    );
-
-    const timer = window.setInterval(() => {
-      if (!alive || live) return;
-      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
-      void rpcCall(parentDeviceId, "session.events", { agent: asideAgentKey, sub: currentSubKey, limit: 120 })
-        .then((res) => {
-          if (alive) commitSubEvents(mergeConvEvents(getCachedSessionEvents(subCacheAgentKey, currentSubKey)?.events ?? [], res.events));
-        })
-        .catch(() => {});
-    }, 3_000);
-
-    return () => {
-      alive = false;
-      merger.dispose();
-      window.clearInterval(timer);
-      unsub();
-    };
-  }, [asideAgentKey, currentSubKey, parentDeviceId]);
+  const { events, childSubs } = useSubagentSessionStream({
+    deviceId: parentDeviceId,
+    agentKey: asideAgentKey,
+    subKey: currentSubKey,
+  });
 
   const foldedRows = useMemo(() => foldConvEvents(events, chatDisplayMode), [chatDisplayMode, events]);
   const visibleOptimistic = useMemo(
@@ -6104,7 +6093,7 @@ export const PeekOverlay = memo(function PeekOverlay() {
               <ModeSwitchIcons
                 mode={mode}
                 onModeChange={setPeekMode}
-                termAttention={Boolean(agent.subscreen) || agent.status === "blocked"}
+                termAttention={Boolean(agent.subscreen) || hasPromptEvidence(agent)}
               />
             ) : null}
             {agent ? (

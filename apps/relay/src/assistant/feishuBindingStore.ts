@@ -70,6 +70,8 @@ export interface FeishuBindingRecord {
   feishuName?: string;
   feishuAvatarUrl?: string;
   feishuAvatarFingerprint?: string;
+  baselineAssistantAvatarId?: string;
+  baselineFeishuAvatarFingerprint?: string;
   groupMsgCapability: FeishuGroupCapability;
   requestedScopes: string[];
   verifiedScopes: string[];
@@ -263,8 +265,23 @@ export class FeishuBindingStore {
           action_kind TEXT NOT NULL, content_digest TEXT NOT NULL, draft_text TEXT NOT NULL, reason TEXT NOT NULL,
           expires_at INTEGER NOT NULL, consumed INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS feishu_revoked_connectors (
+          connector_id TEXT PRIMARY KEY,
+          region TEXT NOT NULL DEFAULT 'feishu',
+          app_id TEXT NOT NULL DEFAULT '',
+          revoked_at INTEGER NOT NULL
+        );
         ${FEISHU_HANDOFF_LEDGER_DDL}
       `);
+      const bindingCols = new Set(
+        (this.db.prepare("PRAGMA table_info(feishu_bot_bindings)").all() as Array<{ name?: string }>).map((c) => String(c.name ?? "")),
+      );
+      if (!bindingCols.has("baseline_assistant_avatar_id")) {
+        this.db.exec("ALTER TABLE feishu_bot_bindings ADD COLUMN baseline_assistant_avatar_id TEXT");
+      }
+      if (!bindingCols.has("baseline_feishu_avatar_fingerprint")) {
+        this.db.exec("ALTER TABLE feishu_bot_bindings ADD COLUMN baseline_feishu_avatar_fingerprint TEXT");
+      }
     });
   }
 
@@ -290,6 +307,8 @@ export class FeishuBindingStore {
     feishuName?: string;
     feishuAvatarUrl?: string;
     feishuAvatarFingerprint?: string;
+    baselineAssistantAvatarId?: string;
+    baselineFeishuAvatarFingerprint?: string;
     groupMsgCapability?: FeishuGroupCapability;
     requestedScopes?: string[];
     verifiedScopes?: string[];
@@ -329,17 +348,20 @@ export class FeishuBindingStore {
           `INSERT INTO feishu_bot_bindings (
             binding_id, auth_domain, tenant_key, target_kind, bot_id, bot_generation, bot_generation_uid,
             connector_id, region, app_id, bot_open_id, feishu_name, feishu_avatar_url, feishu_avatar_fingerprint,
+            baseline_assistant_avatar_id, baseline_feishu_avatar_fingerprint,
             group_msg_capability, requested_scopes_json, verified_scopes_json, default_scenario,
             pure_llm_reply_enabled, bot_to_bot_thread_enabled, max_bot_chain_depth, binding_version,
             status, last_probed_at, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`,
         ).run(
           bindingId, input.authDomain, input.tenantKey ?? "", input.targetKind, targetBotId, botGeneration, input.botGenerationUid ?? "",
           input.connectorId, input.region, appId, input.botOpenId ?? null, input.feishuName ?? null, input.feishuAvatarUrl ?? null,
-          input.feishuAvatarFingerprint ?? null, input.groupMsgCapability ?? "unknown", JSON.stringify(input.requestedScopes ?? []),
+          input.feishuAvatarFingerprint ?? null, input.baselineAssistantAvatarId ?? null, input.baselineFeishuAvatarFingerprint ?? null,
+          input.groupMsgCapability ?? "unknown", JSON.stringify(input.requestedScopes ?? []),
           JSON.stringify(input.verifiedScopes ?? []), scenario, input.pureLlmReplyEnabled ? 1 : 0, input.botToBotThreadEnabled ? 1 : 0,
           maxDepth, status, input.lastProbedAt ?? null, now, now,
         );
+        this.db.prepare("DELETE FROM feishu_revoked_connectors WHERE connector_id = ?").run(input.connectorId);
       } catch (err) {
         if (isSqliteUniqueError(err)) throw new FeishuBindingStoreError(409, "conflict", "飞书应用或助理绑定冲突，请先解除冲突绑定后重试。");
         throw err;
@@ -374,6 +396,15 @@ export class FeishuBindingStore {
     return row ? this.toBinding(row) : null;
   }
 
+  /** Returns true if `connectorId` already has any binding history (active/pending/revoked) or an explicit revocation tombstone. */
+  hasConnectorHistoryOrRevocation(connectorId: string): boolean {
+    if (this.getBindingByConnector(connectorId, true)) return true;
+    const tombstone = this.db
+      .prepare("SELECT 1 FROM feishu_revoked_connectors WHERE connector_id = ? LIMIT 1")
+      .get(connectorId);
+    return Boolean(tombstone);
+  }
+
   getActiveBindingByApp(region: FeishuChannelRegion, appId: string): FeishuBindingRecord | null {
     const row = this.db.prepare("SELECT * FROM feishu_bot_bindings WHERE region = ? AND app_id = ? AND status IN ('pending', 'active') LIMIT 1").get(region, appId) as Record<string, unknown> | undefined;
     return row ? this.toBinding(row) : null;
@@ -391,6 +422,7 @@ export class FeishuBindingStore {
 
   updateBinding(bindingId: string, patch: {
     botOpenId?: string; feishuName?: string; feishuAvatarUrl?: string; feishuAvatarFingerprint?: string;
+    baselineAssistantAvatarId?: string; baselineFeishuAvatarFingerprint?: string;
     groupMsgCapability?: FeishuGroupCapability; verifiedScopes?: string[]; defaultScenario?: FeishuScenarioMode;
     pureLlmReplyEnabled?: boolean; botToBotThreadEnabled?: boolean; maxBotChainDepth?: number;
     status?: FeishuBindingStatus; lastProbedAt?: number; bumpVersion?: boolean;
@@ -407,6 +439,7 @@ export class FeishuBindingStore {
       this.db.prepare(
         `UPDATE feishu_bot_bindings SET
           bot_open_id = ?, feishu_name = ?, feishu_avatar_url = ?, feishu_avatar_fingerprint = ?,
+          baseline_assistant_avatar_id = ?, baseline_feishu_avatar_fingerprint = ?,
           group_msg_capability = ?, verified_scopes_json = ?, default_scenario = ?,
           pure_llm_reply_enabled = ?, bot_to_bot_thread_enabled = ?, max_bot_chain_depth = ?,
           binding_version = ?, status = ?, last_probed_at = ?, updated_at = ? WHERE binding_id = ?`,
@@ -415,6 +448,8 @@ export class FeishuBindingStore {
         patch.feishuName !== undefined ? patch.feishuName || null : cur.feishuName ?? null,
         patch.feishuAvatarUrl !== undefined ? patch.feishuAvatarUrl || null : cur.feishuAvatarUrl ?? null,
         patch.feishuAvatarFingerprint !== undefined ? patch.feishuAvatarFingerprint || null : cur.feishuAvatarFingerprint ?? null,
+        patch.baselineAssistantAvatarId !== undefined ? patch.baselineAssistantAvatarId || null : cur.baselineAssistantAvatarId ?? null,
+        patch.baselineFeishuAvatarFingerprint !== undefined ? patch.baselineFeishuAvatarFingerprint || null : cur.baselineFeishuAvatarFingerprint ?? null,
         patch.groupMsgCapability ?? cur.groupMsgCapability, JSON.stringify(patch.verifiedScopes ?? cur.verifiedScopes),
         nextScenario, (patch.pureLlmReplyEnabled ?? cur.pureLlmReplyEnabled) ? 1 : 0,
         (patch.botToBotThreadEnabled ?? cur.botToBotThreadEnabled) ? 1 : 0, nextDepth,
@@ -428,7 +463,12 @@ export class FeishuBindingStore {
     return this.atomic(() => {
       const cur = this.getBinding(bindingId);
       if (!cur) return null;
-      this.db.prepare("UPDATE feishu_bot_bindings SET status = 'revoked', binding_version = binding_version + 1, updated_at = ? WHERE binding_id = ?").run(this.now(), bindingId);
+      const now = this.now();
+      this.db.prepare("UPDATE feishu_bot_bindings SET status = 'revoked', binding_version = binding_version + 1, updated_at = ? WHERE binding_id = ?").run(now, bindingId);
+      this.db.prepare(
+        `INSERT INTO feishu_revoked_connectors (connector_id, region, app_id, revoked_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(connector_id) DO UPDATE SET region = excluded.region, app_id = excluded.app_id, revoked_at = excluded.revoked_at`,
+      ).run(cur.connectorId, cur.region, cur.appId, now);
       return this.getBinding(bindingId);
     });
   }
@@ -509,6 +549,8 @@ export class FeishuBindingStore {
 
   // Delegated 3-layer idempotency & causal handoff helpers
   recordInboxReceipt(input: Parameters<FeishuHandoffLedger["recordInboxReceipt"]>[0]) { return this.ledger.recordInboxReceipt(input); }
+  markInboxReceiptProcessed(receiptKey: string) { return this.ledger.markInboxReceiptProcessed(receiptKey); }
+  releaseInboxReceiptInFlight(receiptKey: string) { return this.ledger.releaseInboxReceiptInFlight(receiptKey); }
   tryClaimArbitration(input: Parameters<FeishuHandoffLedger["tryClaimArbitration"]>[0]) { return this.ledger.tryClaimArbitration(input); }
   commitArbitrationDecision(arbKey: string, leaseToken: string, decision: FeishuArbiterDecision, status: "decided" | "unknown" | "failed" = "decided") { return this.ledger.commitArbitrationDecision(arbKey, leaseToken, decision, status); }
   getArbitrationClaim(arbKey: string) { return this.ledger.getArbitrationClaim(arbKey); }
@@ -594,6 +636,8 @@ export class FeishuBindingStore {
       ...(typeof r.feishu_name === "string" && r.feishu_name ? { feishuName: r.feishu_name } : {}),
       ...(typeof r.feishu_avatar_url === "string" && r.feishu_avatar_url ? { feishuAvatarUrl: r.feishu_avatar_url } : {}),
       ...(typeof r.feishu_avatar_fingerprint === "string" && r.feishu_avatar_fingerprint ? { feishuAvatarFingerprint: r.feishu_avatar_fingerprint } : {}),
+      ...(typeof r.baseline_assistant_avatar_id === "string" && r.baseline_assistant_avatar_id ? { baselineAssistantAvatarId: r.baseline_assistant_avatar_id } : {}),
+      ...(typeof r.baseline_feishu_avatar_fingerprint === "string" && r.baseline_feishu_avatar_fingerprint ? { baselineFeishuAvatarFingerprint: r.baseline_feishu_avatar_fingerprint } : {}),
       groupMsgCapability: (r.group_msg_capability as FeishuGroupCapability) || "unknown",
       requestedScopes: parseJsonSafe<string[]>(r.requested_scopes_json, []),
       verifiedScopes: parseJsonSafe<string[]>(r.verified_scopes_json, []),

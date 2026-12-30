@@ -1266,6 +1266,7 @@
   position: fixed;
   z-index: 1200;
   box-sizing: border-box;
+  transform-origin: bottom left;
 }
 
 .asst-popover-portal .asst-driver-popover,
@@ -1276,7 +1277,9 @@
   bottom: auto;
   z-index: auto;
   width: var(--asst-popover-width, 100%);
+  min-width: min(var(--asst-popover-width, 100%), 100%);
   max-width: 100%;
+  transform-origin: bottom left;
   box-sizing: border-box;
 }
 
@@ -1294,22 +1297,44 @@
 
 .asst-effort-default-btn {
   appearance: none;
+  align-self: center;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  min-height: 28px;
+  padding: 0 10px;
+  border-radius: 8px;
   border: 1px solid var(--divider);
-  background: var(--surface-2);
+  background: var(--surface);
   color: var(--ink);
-  border-radius: 999px;
-  padding: 2px 8px;
   font: inherit;
-  font-size: calc(11px * var(--ts, 1));
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  box-sizing: border-box;
   cursor: pointer;
-  transition: border-color 0.12s ease, background-color 0.12s ease;
+  transition: border-color 0.14s ease, background-color 0.14s ease, color 0.14s ease;
 }
 
-.asst-effort-default-btn:hover,
+.asst-effort-default-btn:hover {
+  border-color: color-mix(in srgb, var(--ink) 24%, var(--divider));
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
 .asst-effort-default-btn.is-active {
-  border-color: var(--line-pink);
-  background: var(--accent-soft);
-  color: var(--accent-text);
+  border-color: color-mix(in srgb, var(--ink) 28%, var(--divider));
+  background: color-mix(in srgb, var(--ink) 8%, var(--surface));
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.asst-effort-default-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--ring-focus);
 }
 
 .asst-team-shortcut {

@@ -45,11 +45,19 @@ export interface TaskCompletionReceipt {
   matchReason?: string;
   completedAt: number;
 }
+export type ScheduledRunStatus = "ok" | "partial" | "failed" | "timed_out" | "unverified";
+
 export interface TaskExecutionTrace {
   sessionSnapshot?: TaskSessionSnapshot;
   messages: TaskTraceMessage[];
   executionResult?: string;
   completionReceipt?: TaskCompletionReceipt;
+  lastRunStatus?: ScheduledRunStatus;
+  failedStage?: string;
+  lastAttemptAt?: number;
+  recoverable?: boolean;
+  partialSummary?: string;
+  retryCount?: number;
 }
 /** Validated wall-clock time or range on a calendar day (`HH:MM` or `HH:MM-HH:MM`). */
 export const TASK_SCHEDULED_TIME_RE = /^(?:[01]\d|2[0-3]):[0-5]\d(?:-(?:[01]\d|2[0-3]):[0-5]\d)?$/;
@@ -593,6 +601,20 @@ export class WorkspaceReplica {
     if (batch.length) checkpoint();
     if (failure) throw failure;
   }
+}
+
+/** Structured interruption reason when an `AssistantItem` stopped before completing. */
+export type AssistantStopReason = "user_stopped" | "user_steered" | "thread_cleared" | "server_shutdown";
+
+/** Something the person asked to be reminded of: at a time, or when an agent stops. */
+export interface Reminder {
+  id: string;
+  text: string;
+  createdAt: number;
+  dueAt?: number;
+  agent?: string;
+  /** With `agent`: fire when it needs you (`blocked`) or stops working (`finished`). */
+  until?: "blocked" | "finished";
 }
 
 export * from "./projectBot.ts";

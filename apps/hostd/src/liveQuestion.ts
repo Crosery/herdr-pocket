@@ -97,9 +97,12 @@ export class LiveQuestions extends Map<string, LiveQuestion> {
       !(folded && (!agent.statusNote || isQuestionCountPrompt(agent.statusNote))));
     if (screen && (!folded || !live?.async || protectedKind)) {
       const kind = protectedKind ? agent.statusKind! : screen.kind;
+      const replaceNote = Boolean(
+        screen.prompt && (!agent.statusNote || (!protectedKind && agent.statusKind && screen.kind !== agent.statusKind)),
+      );
       return {
         ...agent, status: "blocked", statusKind: kind,
-        ...(screen.prompt && !agent.statusNote ? { statusNote: screen.prompt } : {}),
+        ...(replaceNote ? { statusNote: screen.prompt } : {}),
         interaction: kind === screen.kind ? screen : { ...screen, kind },
       };
     }

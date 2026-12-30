@@ -558,6 +558,7 @@ export function PocketModal({
   hideHeader = false,
   dataTour,
   onOpenAutoFocus,
+  containedIn,
   children,
 }: {
   open: boolean;
@@ -572,9 +573,13 @@ export function PocketModal({
   overlayClassName?: string;
   hideHeader?: boolean;
   dataTour?: string;
+  /** Optional contained sheet. A detached target must not fall back to the document. */
+  containedIn?: HTMLElement | null;
   onOpenAutoFocus?: (event: Event) => void;
   children: ReactNode;
 }) {
+  const embedded = containedIn !== undefined;
+  const nested = Boolean(containedIn?.closest('[role="dialog"]'));
   const reactId = useId();
   const modalId = `pk-modal:${reactId}`;
   const parentOverlayDepth = useContext(ModalOverlayDepthContext);
@@ -590,16 +595,27 @@ export function PocketModal({
 
   useIsomorphicLayoutEffect(() => {
     if (!open) return;
-    registerOpenModal(modalId);
+    // A sheet already lives inside its parent surface. Suspending the parent
+    // would also hide the sheet and disable its only return path.
+    if (!embedded) registerOpenModal(modalId);
     overlayStore.set((p) => ({ open: p.open + 1 }));
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("pocket:close-popovers", { detail: "modal" }));
     }
     return () => {
-      unregisterOpenModal(modalId);
+      if (!embedded) unregisterOpenModal(modalId);
       overlayStore.set((p) => ({ open: Math.max(0, p.open - 1) }));
     };
-  }, [open, modalId]);
+  }, [open, modalId, embedded]);
+  useIsomorphicLayoutEffect(() => {
+    if (!open || !containedIn) return;
+    const previous = document.activeElement;
+    containedIn.setAttribute("data-sheet-active", "");
+    return () => {
+      containedIn.removeAttribute("data-sheet-active");
+      if (previous instanceof HTMLElement && containedIn.contains(previous)) previous.focus({ preventScroll: true });
+    };
+  }, [open, containedIn]);
   useEffect(() => {
     if (!open) return;
     const surface = `modal:${title?.trim() || "dialog"}`;
@@ -624,9 +640,9 @@ export function PocketModal({
     onOpenChange(nextOpen);
   };
   return (
-    <Dialog.Root open={open} onOpenChange={handleOpenChange}>
-      <Dialog.Portal>
-        {suspended ? (
+    <Dialog.Root open={open && containedIn !== null} modal={!embedded} onOpenChange={handleOpenChange}>
+      <Dialog.Portal container={containedIn}>
+        {embedded ? null : suspended ? (
           <Dialog.Overlay
             className={`pk-overlay${overlayClassName ? ` ${overlayClassName}` : ""} pk-modal-suspended`}
             data-modal-suspended="true"
@@ -635,8 +651,9 @@ export function PocketModal({
           <Dialog.Overlay className={`pk-overlay${overlayClassName ? ` ${overlayClassName}` : ""}`} />
         )}
         <Dialog.Content
+          {...(embedded ? { "data-contained": "", role: nested ? "region" : "dialog" } : {})}
           className={`pk-dialog${className ? ` ${className}` : ""}${suspended ? " pk-modal-suspended" : ""}`}
-          style={{ maxWidth: width }}
+          style={{ maxWidth: embedded ? "100%" : width }}
           data-tour={dataTour}
           data-modal-suspended={suspended ? "true" : undefined}
           onOpenAutoFocus={onOpenAutoFocus}
@@ -673,7 +690,7 @@ export function PocketModal({
             </div>
           )}
           <ModalOverlayDepthContext.Provider value={ownOverlayDepth}>
-            {children}
+            {embedded ? <div className="pk-contained-body">{children}</div> : children}
           </ModalOverlayDepthContext.Provider>
         </Dialog.Content>
       </Dialog.Portal>

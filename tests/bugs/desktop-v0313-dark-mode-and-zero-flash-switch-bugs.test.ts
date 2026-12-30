@@ -125,9 +125,15 @@ describe("v0.3.13 B-PERF-01: Millisecond zero-reload / zero-flash ChatUI, Termin
     assert.match(sidebarSrc, /sidebarSessionPrefetcher\.prefetch\(/);
 
     const shellWorkSrc = readRepo("apps/desktop/src/shell/ShellWork.tsx");
+    const subStreamSrc = readRepo("apps/desktop/src/lib/useSubagentSessionStream.ts");
     assert.match(shellWorkSrc, /onModeChange=\{handleAgentModeChange\}/);
     assert.match(shellWorkSrc, /BOOT_HYDRATE_IDLE_MS/);
-    assert.match(shellWorkSrc, /const subCacheAgentKey = `\$\{asideAgentKey\}::sub`/);
+    assert.ok(
+      /const subCacheAgentKey = `\$\{asideAgentKey\}::sub`/.test(shellWorkSrc) ||
+        (/useSubagentSessionStream\(/.test(shellWorkSrc) &&
+          /const subCacheAgentKey = `\$\{agentKey\}::sub`/.test(subStreamSrc)),
+      "ShellWork (or extracted useSubagentSessionStream) must preserve isolated ::sub cache key",
+    );
 
     const popSrc = readRepo("apps/desktop/src/components/InstanceRuntimePopover.tsx");
     assert.match(popSrc, /cachedRuntimeByAgent/);

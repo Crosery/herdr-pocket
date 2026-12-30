@@ -48,8 +48,15 @@ export function memoryKind(node: Context): AssistantMemoryKind {
   return "preference";
 }
 
+const EXPLICIT_PROJECT_ONLY_EXCERPT_RE =
+  /(?:(?:只|仅)(?:在|对|限|适用于|用于)[^\n，,。；;]{1,20}(?:项目|仓库|工作区|空间)|(?:这个|本|当前)项目(?:里|中|内)?(?:有效|生效|专用|记住|使用)|(?:only\s+(?:in|for)\s+this\s+project|project[- ]only))/i;
+
 export function memoryScope(node: Context): string {
   if (node.scope !== undefined) return normalizeMemoryScope(node.scope);
+  const explicitProject = node.sources?.find(
+    (s) => Boolean(s.spaceName?.trim()) && Boolean(s.excerpt?.trim()) && EXPLICIT_PROJECT_ONLY_EXCERPT_RE.test(s.excerpt!),
+  )?.spaceName;
+  if (explicitProject) return projectMemoryScope(explicitProject);
   if (["profile", "preference", "rule"].includes(memoryKind(node))) return "global";
   const project = node.sources?.find(s => s.spaceName?.trim())?.spaceName;
   if (project) return projectMemoryScope(project);

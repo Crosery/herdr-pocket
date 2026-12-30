@@ -12,14 +12,14 @@ import {
   Laptop,
   MoreHorizontal,
   Pencil,
-  ScanLine,
+  PanelsTopLeft,
 } from "lucide-react";
 import { OFFICIAL_ASSISTANT_PLUGIN_CATALOG } from "@herdr-pocket/protocol";
 import { rpcCall } from "../lib/relay";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import { liveStore } from "../lib/store";
 import { openSettingsFrame } from "../shell/shellStore";
-import { RadioPartnersKey } from "./RadioCommand";
+import { PROFILE_ICON, RadioPartnersKey } from "./RadioCommand";
 import { AssistantAvatarChooser } from "./AssistantAvatarChooser";
 import { PocketButton, PocketIconButton } from "./PocketUI";
 
@@ -74,7 +74,9 @@ export function createDeviceChecks(probe = readDeviceStatus) {
 
 export const CompanionDeviceSummary = memo(function CompanionDeviceSummary({
   checks,
+  active = true,
 }: {
+  active?: boolean;
   checks: ReturnType<typeof createDeviceChecks>;
 }) {
   const devices = liveStore.use((s) => s.devices);
@@ -105,7 +107,7 @@ export const CompanionDeviceSummary = memo(function CompanionDeviceSummary({
 
   // Device snapshots also change on heartbeat. Only probe when online membership changes.
   const members = JSON.stringify(
-    online ? hosts.filter((h) => h.online).map((h) => h.id).sort() : [],
+    active && online ? hosts.filter((h) => h.online).map((h) => h.id).sort() : [],
   );
   useEffect(() => {
     let disposed = false;
@@ -136,12 +138,12 @@ export const CompanionDeviceSummary = memo(function CompanionDeviceSummary({
     <details className="v3-dot-device-section v3-dot-device-details" data-testid="dot-device-section">
       <summary className="v3-dot-device-summary" data-testid="dot-device-summary">
         <span className="v3-dot-device-summary-left">
-          <Laptop size={14} aria-hidden="true" />
+          <Laptop {...PROFILE_ICON} />
           <span>设备</span>
         </span>
         <span className="v3-dot-device-summary-right">
           <span className="v3-dot-row-count num">{summaryText}</span>
-          <ChevronDown size={13} className="v3-dot-device-chevron" aria-hidden="true" />
+          <ChevronDown {...PROFILE_ICON} className="v3-dot-device-chevron" />
         </span>
       </summary>
       <div className="v3-dot-devices">
@@ -158,7 +160,7 @@ export const CompanionDeviceSummary = memo(function CompanionDeviceSummary({
           const ready = online && host.online;
           return (
             <div key={host.id} className="v3-dot-device" data-device-id={host.id}>
-              <Laptop size={14} aria-hidden="true" />
+              <Laptop {...PROFILE_ICON} />
               <div className="v3-dot-device-info">
                 <div>
                   <strong title={host.name}>{host.name}</strong>
@@ -180,7 +182,7 @@ export const CompanionDeviceSummary = memo(function CompanionDeviceSummary({
                 aria-expanded={expandedHost === host.id}
                 onClick={() => setExpandedHost((prev) => (prev === host.id ? null : host.id))}
               >
-                <MoreHorizontal size={14} />
+                <MoreHorizontal {...PROFILE_ICON} />
               </PocketIconButton>
               {expandedHost === host.id ? (
                 <div className="v3-dot-device-actions">
@@ -220,7 +222,6 @@ export interface CompanionUtilityRowsProps {
   notifySlot: ReactNode;
   checks: ReturnType<typeof createDeviceChecks>;
   onOpenBrowserHub: () => void;
-  onOpenTeaHouse: () => void;
   onOpenPlugins: () => void;
 }
 
@@ -234,9 +235,9 @@ export const CompanionUtilityRows = memo(function CompanionUtilityRows({
   notifySlot,
   checks,
   onOpenBrowserHub,
-  onOpenTeaHouse,
   onOpenPlugins,
 }: CompanionUtilityRowsProps) {
+  const [expanded, setExpanded] = useState(false);
   const [editingProfile, setEditingProfile] = useState(false);
   const editorHostRef = useRef<HTMLDivElement>(null);
 
@@ -249,63 +250,68 @@ export const CompanionUtilityRows = memo(function CompanionUtilityRows({
   }, [editingProfile]);
 
   return (
-    <div className="rc-console" data-testid="dot-utility-section">
-      <div className="rc-bank" data-testid="dot-utility-bar" role="group" aria-label="主助理">
-        {quickBarSlot}
-      </div>
-      <div className="rc-abilities" role="group" aria-label="助理能力">
-        <PocketButton variant="ghost" className="rc-key rc-browser" data-testid="dot-browser-row"
-          onClick={onOpenBrowserHub}>
-          <Globe size={16} aria-hidden="true" />
-          <span className="truncate">{assistantName}的浏览器</span>
-          <ScanLine size={16} aria-hidden="true" />
-        </PocketButton>
-        {teaHouseEnabled && <RadioPartnersKey onOpen={onOpenTeaHouse} />}
-        <PocketButton variant="ghost" className="rc-key rc-plugins" data-testid="dot-plugins-row"
-          onClick={onOpenPlugins}>
-          <Blocks size={15} aria-hidden="true" />
-          <span>助理插件</span>
-          <span className="rc-scale" aria-hidden="true">
-            {OFFICIAL_ASSISTANT_PLUGIN_CATALOG.map((entry, index) => (
-              <i key={entry.id} data-lit={index < enabledPluginCount} />
-            ))}
-          </span>
-          <span className="mono">{enabledPluginCount}/{OFFICIAL_ASSISTANT_PLUGIN_CATALOG.length}</span>
-        </PocketButton>
-      </div>
-      <div className="rc-prefs">
-        <PocketButton variant="ghost" className="rc-key rc-edit" data-testid="dot-edit-profile-btn"
-          aria-expanded={editingProfile} onClick={() => setEditingProfile((prev) => !prev)}>
-          <Pencil size={14} aria-hidden="true" />
-          <span>编辑资料</span>
-        </PocketButton>
+    <details className="rc-tools" onToggle={e => {
+      const open = e.currentTarget.open;
+      setExpanded(open);
+      if (!open) setEditingProfile(false);
+    }}>
+      <summary className="rc-tools-toggle" data-testid="dot-utility-toggle">
+        <PanelsTopLeft {...PROFILE_ICON} />
+        <span>资料与工具</span>
+        <ChevronDown {...PROFILE_ICON} />
+      </summary>
+      <div className="rc-console" data-testid="dot-utility-section">
+        <div className="rc-bank" data-testid="dot-utility-bar" role="group" aria-label="主助理">
+          {quickBarSlot}
+        </div>
+        <div className="rc-abilities" role="group" aria-label="助理能力">
+          <PocketButton variant="ghost" className="rc-key rc-browser" data-testid="dot-browser-row"
+            onClick={onOpenBrowserHub}>
+            <Globe {...PROFILE_ICON} />
+            <span className="truncate">助理浏览器</span>
+          </PocketButton>
+          {teaHouseEnabled && <RadioPartnersKey />}
+          <PocketButton variant="ghost" className="rc-key rc-plugins" data-testid="dot-plugins-row"
+            onClick={onOpenPlugins}>
+            <Blocks {...PROFILE_ICON} />
+            <span>助理插件</span>
+            <span className="mono">{enabledPluginCount}/{OFFICIAL_ASSISTANT_PLUGIN_CATALOG.length}</span>
+          </PocketButton>
+        </div>
+        <div className="rc-prefs">
+          <PocketButton variant="ghost" className="rc-key rc-edit" data-testid="dot-edit-profile-btn"
+            aria-expanded={editingProfile} onClick={() => setEditingProfile((prev) => !prev)}>
+            <Pencil {...PROFILE_ICON} />
+            <span>编辑资料</span>
+          </PocketButton>
 
-        {editingProfile ? (
-          <div
-            ref={editorHostRef}
-            className="v3-dot-card-head v3-dot-profile-editor"
-            data-testid="dot-profile-editor"
-          >
-            <AssistantAvatarChooser variant="header" assistantName={assistantName} busy={busy} />
-            <div className="v3-dot-card-title">
-              <strong title={assistantName}>{assistantName}</strong>
-              <span>{statusText}</span>
-            </div>
-            <PocketButton
-              size="sm"
-              variant="ghost"
-              data-testid="dot-edit-profile-done-btn"
-              onClick={() => setEditingProfile(false)}
+          {editingProfile ? (
+            <div
+              ref={editorHostRef}
+              className="v3-dot-card-head v3-dot-profile-editor"
+              data-testid="dot-profile-editor"
             >
-              完成
-            </PocketButton>
-          </div>
-        ) : null}
+              <AssistantAvatarChooser variant="header" assistantName={assistantName} busy={busy} />
+              <div className="v3-dot-card-title">
+                <strong title={assistantName}>{assistantName}</strong>
+                <span>{statusText}</span>
+              </div>
+              <PocketButton
+                size="sm"
+                variant="ghost"
+                data-testid="dot-edit-profile-done-btn"
+                onClick={() => setEditingProfile(false)}
+              >
+                完成
+              </PocketButton>
+            </div>
+          ) : null}
 
-        {notifySlot}
+          {notifySlot}
+        </div>
+
+        <CompanionDeviceSummary checks={checks} active={expanded} />
       </div>
-
-      <CompanionDeviceSummary checks={checks} />
-    </div>
+    </details>
   );
 });

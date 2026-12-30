@@ -60,7 +60,6 @@ import {
 } from "../../components/PocketUI";
 import { PluginCoverArt } from "../../components/PluginCoverArt";
 import { AgentIconThemeStorePanel, ExtensionSourcesSection, FileIconThemeStorePanel, ThemeStorePanel } from "../../components/ThemeStorePanel";
-import { PhoneSkinGallery } from "../../components/PhoneSkinGallery";
 import { autoResumeStore, setAutoWakeSleepingOnOpen, setDefaultAutoResumeEnabled } from "../../lib/autoResume";
 import { quotaAlertPrefsStore, setQuotaAlertsEnabled } from "../../lib/hostQuotasStore";
 import { assetUrl, openExternalUrl } from "../../lib/bridge";
@@ -439,6 +438,11 @@ export function PluginsPane({
   const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
   const busyIdsRef = useRef<Set<string>>(new Set());
   const [cefStatus, setCefStatus] = useState<CefRuntimeInstallStatus | null>(() => readCachedCefStatus());
+  const applyCefStatus = useCallback((st: CefRuntimeInstallStatus | null) => {
+    if (!st) return;
+    writeCachedCefStatus(st);
+    setCefStatus((prev) => (isSameSerializedStatus(prev, st) ? prev : st));
+  }, []);
   const [cefBusy, setCefBusy] = useState(false);
   const [selectedCuHostId, setSelectedCuHostId] = useState<string>("");
   const initialCuHostId = useMemo(() => {
@@ -689,10 +693,7 @@ export function PluginsPane({
     let alive = true;
     const refresh = () => {
       void native.cefEngineStatus().then((st) => {
-        if (alive && st) {
-          writeCachedCefStatus(st);
-          setCefStatus((prev) => (isSameSerializedStatus(prev, st) ? prev : st));
-        }
+        if (alive) applyCefStatus(st);
       });
     };
     refresh();
@@ -717,7 +718,7 @@ export function PluginsPane({
       alive = false;
       off();
     };
-  }, []);
+  }, [applyCefStatus]);
 
   const plugins = resolveAssistantPlugins(assistantSettings.plugins);
   const webhooks = assistantSettings.webhooks ?? [];
@@ -998,9 +999,7 @@ export function PluginsPane({
         if (native.cefSupported()) {
           const currentCefStatus =
             cefStatus ?? (await native.cefEngineStatus().catch(() => null));
-          if (currentCefStatus) {
-            setCefStatus(currentCefStatus);
-          }
+          if (!cefStatus) applyCefStatus(currentCefStatus);
           if (
             currentCefStatus &&
             (!currentCefStatus.installed || currentCefStatus.needsUpdate) &&
@@ -1084,11 +1083,9 @@ export function PluginsPane({
         await syncAiBrowserState(false);
         if (native.cefSupported()) {
           if (cefStatus?.source === "installed") {
-            const st = await native.cefEngineUninstall(false).catch(() => null);
-            if (st) setCefStatus(st);
+            applyCefStatus(await native.cefEngineUninstall(false).catch(() => null));
           } else if (cefStatus?.running) {
-            const st = await native.cefEngineStop().catch(() => null);
-            if (st) setCefStatus(st);
+            applyCefStatus(await native.cefEngineStop().catch(() => null));
           }
         }
       }
@@ -1352,15 +1349,14 @@ export function PluginsPane({
     setCefBusy(true);
     try {
       const st = await native.cefEngineInstall();
-      setCefStatus(st);
+      applyCefStatus(st);
       if (!clientConfigStore.get().config.plugins.aiBrowser) {
         await syncAiBrowserState(true).catch(() => undefined);
       }
       toast(st.running ? "CEF 158 内核已就绪" : "CEF 158 内核已安装");
     } catch (e) {
       toast((e as Error).message || "下载 CEF 内核失败", true);
-      const st = await native.cefEngineStatus().catch(() => null);
-      if (st) setCefStatus(st);
+      applyCefStatus(await native.cefEngineStatus().catch(() => null));
     } finally {
       setCefBusy(false);
     }
@@ -1370,7 +1366,7 @@ export function PluginsPane({
     setCefBusy(true);
     try {
       const st = await native.cefEngineStart();
-      setCefStatus(st);
+      applyCefStatus(st);
       if (!clientConfigStore.get().config.plugins.aiBrowser) {
         await syncAiBrowserState(true).catch(() => undefined);
       }
@@ -2317,16 +2313,10 @@ export function PluginsPane({
             ) : null}
 
             {showThemes && (tab === "themes" || showAudienceAll) ? (
-              <>
-                <section className="ext-mkt-sec" data-testid="mkt-section-themes">
-                  {showSectionTitles ? renderSectionHead("外观主题", tab === "all" ? { label: "查看全部", onClick: () => setTab("themes") } : undefined) : null}
-                  <ThemeStorePanel hideActiveRow hideToolbar hideSources externalQuery={query} externalFilter={tab === "installed" ? "installed" : "all"} maxItems={tab === "all" ? 4 : undefined} />
-                </section>
-                <section className="ext-mkt-sec" data-testid="mkt-section-phone-skins">
-                  {renderSectionHead("手机皮肤", tab === "all" ? { label: "查看全部", onClick: () => setTab("themes") } : undefined)}
-                  <PhoneSkinGallery externalQuery={query} externalFilter={tab === "installed" ? "installed" : "all"} maxItems={tab === "all" ? 3 : undefined} />
-                </section>
-              </>
+              <section className="ext-mkt-sec" data-testid="mkt-section-themes">
+                {showSectionTitles ? renderSectionHead("外观主题", tab === "all" ? { label: "查看全部", onClick: () => setTab("themes") } : undefined) : null}
+                <ThemeStorePanel hideActiveRow hideToolbar hideSources externalQuery={query} externalFilter={tab === "installed" ? "installed" : "all"} maxItems={tab === "all" ? 4 : undefined} />
+              </section>
             ) : null}
 
             {showIconThemes && (tab === "icon-themes" || showAudienceAll) ? (

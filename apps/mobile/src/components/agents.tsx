@@ -3,12 +3,12 @@ import { memo } from "react";
 import { Keyboard, Pressable, StyleSheet, View } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { router } from "expo-router";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import type { Agent, AgentStatus } from "@herdr-pocket/protocol";
 import { usePalette } from "../theme/theme";
 import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, spaceColors, statusColors } from "../theme/tokens";
 import { agentSpace, agentTitle, relTime, stableHash } from "../lib/format";
+import { buildSessionDisambiguatorParts, isAgentCompleted, isAgentUnreadDone } from "../lib/mobileProjectLocator";
 import { harnessLook } from "../lib/harness";
 import { horizontalPad } from "../lib/layoutMetrics";
 import { Card, HarnessAvatar, StatusPill } from "./ui";
@@ -20,9 +20,10 @@ import { signOut } from "../lib/session";
 import { sameAgentRowFields } from "../lib/mobileRenderStability";
 import { prefetchMobileSessionEvents } from "../lib/mobileSessionEventsCache";
 import { openAgentGuarded, type AgentNavTab } from "../lib/mobileNavGuard";
+import { mobileRouter } from "../lib/routerReadiness";
 
 export function openAgent(key: string, tab?: AgentNavTab) {
-  openAgentGuarded(router, { key, tab }, { keyboard: Keyboard });
+  openAgentGuarded(mobileRouter, { key, tab }, { keyboard: Keyboard });
 }
 
 /** "space · title" (title alone when there is no space or they are the same). */
@@ -109,15 +110,18 @@ export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, pla
   const p = usePalette();
   const textScale = useSettings((s) => s.textScale);
   const scale = Number.isFinite(textScale) && textScale > 0 ? Math.min(1.6, Math.max(0.85, textScale)) : 1;
-  const sp = agentSpace(agent);
-  const sub = [
-    !plainTitle ? sp : null,
+  const disambiguated = buildSessionDisambiguatorParts(agent, {
+    includeSpace: !plainTitle,
     deviceName,
-    sessionPreview(agent.preview) || harnessLook(agent.harness, agent.isShell).label,
-  ]
-    .filter(Boolean)
-    .join(" · ");
+    preview: sessionPreview(agent.preview),
+  });
+  const sub =
+    disambiguated.length > 0
+      ? disambiguated.join(" · ")
+      : harnessLook(agent.harness, agent.isShell).label;
   const effStatus = effectiveAgentStatus(agent);
+  const completed = isAgentCompleted(agent, !offline);
+  const unreadDone = isAgentUnreadDone(agent, !offline);
   const statusKey = resolveMobileAgentStatusKey(agent, !offline);
   const title = agentTitle(agent);
   const rawStatusText = agentStatusLabel(agent);
@@ -126,7 +130,9 @@ export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, pla
       ? "等你处理"
       : effStatus === "working" && !agent.errored && rawStatusText === "工作中"
         ? "运行中"
-        : rawStatusText;
+        : completed && !agent.errored
+          ? "已完成"
+          : rawStatusText;
   const workingCobalt = p.dark ? "#60A5FA" : "#2563EB";
   const hasBadges = Boolean(agent.listeningPorts?.length || agent.subagents || (!offline && agent.queued));
   return (
@@ -141,7 +147,7 @@ export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, pla
       }
       onPress={() => openAgent(agent.key)}
       onLongPress={onLongPress ? () => onLongPress(agent) : undefined}
-      accessibilityLabel={`${title}，${harnessLook(agent.harness, agent.isShell).label}，${offline ? "电脑离线" : agentStatusLabel(agent)}${onLongPress ? "，长按有更多操作" : ""}`}
+      accessibilityLabel={`${title}，${harnessLook(agent.harness, agent.isShell).label}，${offline ? "电脑离线" : statusText}${onLongPress ? "，长按有更多操作" : ""}`}
       style={({ pressed }) => ({
         flexDirection: "row",
         alignItems: "flex-start",
@@ -166,7 +172,35 @@ export const AgentRow = memo(function AgentRow({ agent, offline, deviceName, pla
           </Text>
           <View style={{ flexShrink: 0 }}>
             {!offline ? (
-              <StatusPill status={effStatus} label={statusText} errored={agent.errored} compact alma />
+              completed && !unreadDone && !agent.errored ? (
+                <View
+                  testID="agent-row-completed-pill"
+                  accessibilityLabel="已完成"
+                  style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
+                >
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 4,
+                      paddingHorizontal: 7,
+                      paddingVertical: 2,
+                      borderRadius: radius.pill,
+                      backgroundColor: p.mintContainer,
+                      borderWidth: StyleSheet.hairlineWidth,
+                      borderColor: p.divider,
+                    }}
+                  >
+                    <MaterialCommunityIcons name="check-circle-outline" size={12.5} color={p.mint} />
+                    <Text numberOfLines={1} style={{ color: p.mint, fontFamily: fonts.bodySemi, fontSize: 11.5 }}>
+                      已完成
+                    </Text>
+                  </View>
+                  <MaterialCommunityIcons name="chevron-right" size={16} color={p.faint} />
+                </View>
+              ) : (
+                <StatusPill status={effStatus} label={statusText} errored={agent.errored} compact alma />
+              )
             ) : (
               <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
                 <StatusIndicatorGlyph state="offline" size={14} />
@@ -306,7 +340,7 @@ export function ConnectionBanner() {
       disabled={!repair}
       accessibilityRole={repair ? "button" : undefined}
       onPress={() => {
-        signOut().then(() => router.replace("/connect"));
+        signOut().then(() => mobileRouter.replace("/connect"));
       }}
       accessibilityLiveRegion="polite"
       style={{

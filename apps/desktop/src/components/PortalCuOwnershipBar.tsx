@@ -1,5 +1,5 @@
-import type { ReactNode } from "react";
-import { AlertTriangle, ExternalLink, Eye, Hand, MousePointer, OctagonX, Play } from "lucide-react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { AlertTriangle, ExternalLink, Eye, Hand, Info, MousePointer, OctagonX, Play } from "lucide-react";
 import type { PortalComputerUseState, PortalItem } from "@herdr-pocket/protocol";
 import { COMPUTER_USE_UPSTREAM_REPO, formatComputerUseModeLabel } from "../lib/aiBrowserPip";
 import { openExternalUrl } from "../lib/bridge";
@@ -15,6 +15,8 @@ export interface PortalCuOwnershipBarProps {
   controlMode: "view" | "pointer" | "trackpad";
   stoppedNote?: ReactNode;
   attributionLabel?: string;
+  /** Hides mode/targetApp pills when the surrounding tab chrome already displays them. */
+  hideRedundantIdentity?: boolean;
   onToggleLocalPassthrough: () => void;
   onAction: (action: PortalCuAction) => void;
 }
@@ -69,9 +71,23 @@ export function PortalCuOwnershipBar({
   controlMode,
   stoppedNote,
   attributionLabel = "Daily-AC/opencu · MIT",
+  hideRedundantIdentity = false,
   onToggleLocalPassthrough,
   onAction,
 }: PortalCuOwnershipBarProps) {
+  const [infoOpen, setInfoOpen] = useState(false);
+  const infoWrapRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!infoOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (infoWrapRef.current && !infoWrapRef.current.contains(e.target as Node)) setInfoOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setInfoOpen(false); };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => { document.removeEventListener("mousedown", onDown); document.removeEventListener("keydown", onKey); };
+  }, [infoOpen]);
+
   const status = formatPortalCuOwnershipStatus(cu.ownership);
   const modeLabel = formatComputerUseModeLabel(cu.platform, cu.mode, cu.displayId);
   const canTakeover = canPerformPortalCuAction(cu.ownership, "takeover");
@@ -83,8 +99,8 @@ export function PortalCuOwnershipBar({
     <div className="portal-cu-bar" data-testid={`${testIdPrefix}-cu-bar`}>
       <div className="portal-cu-group">
         <span className={`portal-cu-pill${status.toneClass}`}>{status.label}</span>
-        <span className="portal-cu-pill">{modeLabel}</span>
-        {cu.targetApp ? <span className="portal-cu-pill mono">{cu.targetApp}</span> : null}
+        {!hideRedundantIdentity ? <span className="portal-cu-pill">{modeLabel}</span> : null}
+        {!hideRedundantIdentity && cu.targetApp ? <span className="portal-cu-pill mono">{cu.targetApp}</span> : null}
         {reasonText ? (
           <span className="portal-cu-pill truncate" title={reasonText} data-testid={`${testIdPrefix}-cu-reason`}>
             {reasonText}
@@ -143,15 +159,43 @@ export function PortalCuOwnershipBar({
             <span>停止</span>
           </PocketButton>
         ) : null}
-        <button
-          type="button"
-          className="portal-cu-attribution"
-          title="Powered by Daily-AC/opencu (MIT)"
-          onClick={() => void openExternalUrl(cu.upstreamRepoUrl || COMPUTER_USE_UPSTREAM_REPO)}
-        >
-          <span>{attributionLabel}</span>
-          <ExternalLink size={10} />
-        </button>
+        <div ref={infoWrapRef} style={{ position: "relative", display: "inline-flex" }}>
+          <button
+            type="button"
+            className={`pk-icon-btn sm${infoOpen ? " is-active" : ""}`}
+            title={`引擎来源：${attributionLabel}`}
+            aria-label="关于开源驱动来源"
+            aria-expanded={infoOpen}
+            data-testid={`${testIdPrefix}-cu-info-btn`}
+            onClick={() => setInfoOpen((v) => !v)}
+          >
+            <Info size={13} />
+          </button>
+          {infoOpen ? (
+            <div
+              role="dialog"
+              aria-label="开源驱动信息"
+              data-testid={`${testIdPrefix}-cu-info-popover`}
+              style={{
+                position: "absolute", right: 0, top: "calc(100% + 6px)", zIndex: 40, minWidth: 220,
+                padding: "10px 12px", borderRadius: 10, background: "var(--panel)", border: "1px solid var(--line)",
+                boxShadow: "0 10px 28px rgba(0,0,0,0.28)", display: "flex", flexDirection: "column", gap: 6,
+              }}
+            >
+              <span style={{ fontSize: 11, color: "var(--ink-soft)" }}>桌面自动化开源驱动</span>
+              <button
+                type="button"
+                className="portal-cu-attribution"
+                style={{ justifyContent: "space-between", width: "100%" }}
+                title={`Powered by ${attributionLabel}`}
+                onClick={() => { setInfoOpen(false); void openExternalUrl(cu.upstreamRepoUrl || COMPUTER_USE_UPSTREAM_REPO); }}
+              >
+                <span>{attributionLabel}</span>
+                <ExternalLink size={11} />
+              </button>
+            </div>
+          ) : null}
+        </div>
       </div>
     </div>
   );

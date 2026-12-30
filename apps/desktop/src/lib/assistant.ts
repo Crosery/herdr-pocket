@@ -507,6 +507,8 @@ interface PendingOptimisticSend {
   baselineUserIds: ReadonlySet<string>;
   /** Set true once a canonical server item (WS or GET) confirms delivery of this send. */
   reconciled: boolean;
+  /** Set true by `stopAssistantTurn()` so busy stays cleared while still deduplicating the arriving canonical user bubble. */
+  stopped?: boolean;
 }
 
 interface OptimisticBusyTurn {
@@ -556,7 +558,7 @@ function isOptimisticUserItem(item: AssistantItem): boolean {
 
 function hasActiveUnreconciledSend(server: string | null, epoch: number): boolean {
   for (const entry of pendingOptimisticSends.values()) {
-    if (!entry.reconciled && entry.server === server && entry.epoch === epoch) {
+    if (!entry.reconciled && !entry.stopped && entry.server === server && entry.epoch === epoch) {
       return true;
     }
   }
@@ -953,44 +955,13 @@ async function fetchAssistantStateAbortable(
   controller: AbortController,
   timeoutMs = ASSISTANT_API_TIMEOUT_MS,
 ): Promise<AssistantState> {
-  const headers: Record<string, string> = { "content-type": "application/json" };
-  if (token) headers.authorization = `Bearer ${token}`;
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, timeoutMs);
-  if (
-    typeof timer === "object" &&
-    timer !== null &&
-    "unref" in timer &&
-    typeof (timer as { unref?: () => void }).unref === "function"
-  ) {
-    (timer as { unref: () => void }).unref();
-  }
-  let res: Response;
-  try {
-    res = await fetch(`${server}/v1/assistant`, {
-      method: "GET",
-      credentials: "same-origin",
-      signal: controller.signal,
-      headers,
-    });
-  } catch (err) {
-    if (controller.signal.aborted && !timedOut) {
-      throw err;
-    }
-    throw new Error(
-      `连不上 ${server.replace(/^https?:\/\//i, "")}：检查地址是否写对、服务器是否在运行；公司网络可能需要代理`,
-    );
-  } finally {
-    clearTimeout(timer);
-  }
-  const body = (await res.json().catch(() => ({}))) as { error?: { message?: string } } & AssistantState;
-  if (!res.ok) {
-    throw new Error(body.error?.message ?? `HTTP ${res.status}`);
-  }
-  return body;
+  // Route through `restRequest()` so WebView ATS/proxy/TLS failures transparently fall back to Rust native HTTP.
+  return restRequest<AssistantState>(server, "/v1/assistant", {
+    method: "GET",
+    token,
+    timeoutMs,
+    signal: controller.signal,
+  });
 }
 
 export async function loadAssistant(opts: LoadAssistantOptions = {}): Promise<void> {
@@ -1066,9 +1037,8 @@ export async function loadAssistant(opts: LoadAssistantOptions = {}): Promise<vo
       ) {
         return;
       }
+      // Failed loads must never arm the 1.5s cooldown; otherwise WS welcome immediately skips recovery.
       assistantStore.set({ loaded: true, error: (e as Error).message });
-      lastAssistantLoadAt = Date.now();
-      lastAssistantLoadServer = server;
     } finally {
       if (inFlightAssistantLoad?.seq === seq) {
         inFlightAssistantLoad = null;
@@ -1230,7 +1200,11 @@ export async function sendToAssistant(text: string, opts?: SendToAssistantOption
 export async function stopAssistantTurn(): Promise<{ ok: boolean; stopped: boolean }> {
   const server = settingsStore.get().server;
   stopEpoch += 1;
-  pendingOptimisticSends.clear();
+  // Keep `pendingOptimisticSends` entries marked `stopped` (never cleared) so the arriving canonical
+  // WS user bubble still reconciles in place against `__opt_u_*` without duplicating, while busy stays false.
+  for (const entry of pendingOptimisticSends.values()) {
+    entry.stopped = true;
+  }
   optimisticBusyTurn = null;
   serverBusy = false;
   serverBusyLabel = null;
@@ -2277,7 +2251,19 @@ const DEMO_QR_META: Record<
 
 const demoSocialAttempts = new Map<string, SocialProvisionAttemptView>();
 
-export async function startSocialProvision(platform: SocialQrPlatform): Promise<SocialProvisionAttemptView> {
+export interface SocialProvisionStartOptions {
+  targetKind?: "main" | "project";
+  botId?: string;
+  region?: "feishu" | "lark";
+  name?: string;
+  desc?: string;
+  scenario?: string;
+}
+
+export async function startSocialProvision(
+  platform: SocialQrPlatform,
+  opts?: SocialProvisionStartOptions,
+): Promise<SocialProvisionAttemptView> {
   const server = settingsStore.get().server;
   if (server && isMockServer(server)) {
     const meta = DEMO_QR_META[platform];
@@ -2297,8 +2283,18 @@ export async function startSocialProvision(platform: SocialQrPlatform): Promise<
     demoSocialAttempts.set(id, view);
     return view;
   }
+  const cleanName = typeof opts?.name === "string" ? opts.name.trim() : "";
+  const cleanDesc = typeof opts?.desc === "string" ? opts.desc.trim() : "";
   return await assistantApi<SocialProvisionAttemptView>("/v1/assistant/social/provision/start", {
-    body: { platform },
+    body: {
+      platform,
+      ...(opts?.targetKind ? { targetKind: opts.targetKind } : {}),
+      ...(opts?.botId ? { botId: opts.botId } : {}),
+      ...(opts?.region ? { region: opts.region } : {}),
+      ...(cleanName ? { name: cleanName } : {}),
+      ...(cleanDesc ? { desc: cleanDesc } : {}),
+      ...(opts?.scenario ? { scenario: opts.scenario } : {}),
+    },
     timeoutMs: SOCIAL_PROVISION_START_TIMEOUT_MS,
   });
 }

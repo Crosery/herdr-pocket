@@ -8,7 +8,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Animated, BackHandler, Easing, PanResponder, Pressable, ScrollView, useWindowDimensions, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import { router } from "expo-router";
+import { mobileRouter as router } from "../lib/routerReadiness";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import type { Agent, Device } from "@herdr-pocket/protocol";
 import { SpaceBadge } from "./agents";

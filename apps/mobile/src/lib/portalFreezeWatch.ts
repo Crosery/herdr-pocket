@@ -21,12 +21,21 @@ import {
   type PortalViewerLogEntry,
 } from "@herdr-pocket/protocol";
 
+/** Maximum automatic surface rebuilds before a live frame sequence resumes. */
+export const PORTAL_FREEZE_MAX_AUTO_REBUILDS = 3;
+
+export const MOBILE_AWAITING_FIRST_FRAME_COPY = {
+  title: "首帧尚未到达",
+  detail: "暂未收到有效画面帧，正在尝试拉取首帧并恢复画面",
+} as const;
+
 export interface MobileFreezeBannerState {
   cause: PortalFreezeCause;
   title: string;
   detail: string;
   stalledMs: number;
   surfaceEpoch: number;
+  awaitingFirstFrame?: boolean;
 }
 
 export interface MobileFreezeWatchCallbacks {
@@ -78,6 +87,8 @@ export class MobilePortalFreezeWatch {
   private lastInputAtMs = 0;
   private surfaceEpoch = 0;
   private lastRebuildAtMs = 0;
+  private consecutiveAutoRebuilds = 0;
+  private framesAtLastRebuild = 0;
   private startedAtMs: number;
   private activeBanner: MobileFreezeBannerState | null = null;
 
@@ -114,6 +125,7 @@ export class MobilePortalFreezeWatch {
     this.lastRenderedAtMs = t;
     this.lastPacketAtMs = Math.max(this.lastPacketAtMs, t);
     this.encoderAdvancedAtMs = 0;
+    if (this.renderedFrames > this.framesAtLastRebuild + 1) this.consecutiveAutoRebuilds = 0;
     if (this.activeBanner !== null) {
       this.activeBanner = null;
       this.callbacks.onBannerChange?.(null);
@@ -144,6 +156,23 @@ export class MobilePortalFreezeWatch {
 
   recordUserInput(nowMs = Date.now()): void {
     this.lastInputAtMs = Math.max(this.lastInputAtMs, Math.floor(nowMs));
+  }
+
+  recordManualReconnect(nowMs = Date.now()): number {
+    const t = Math.floor(nowMs);
+    this.surfaceEpoch += 1;
+    this.lastRebuildAtMs = t;
+    this.consecutiveAutoRebuilds = 0;
+    this.lastRenderedAtMs = t;
+    this.lastPacketAtMs = 0;
+    this.lastInputAtMs = 0;
+    this.encoderAdvancedAtMs = 0;
+    this.startedAtMs = t;
+    if (this.activeBanner !== null) {
+      this.activeBanner = null;
+      this.callbacks.onBannerChange?.(null);
+    }
+    return this.surfaceEpoch;
   }
 
   private emitLog(
@@ -212,41 +241,56 @@ export class MobilePortalFreezeWatch {
       };
     }
 
+    const awaitingFirstFrame = this.renderedFrames === 0 && !packetsAfterRender;
     let rebuilt = false;
+    const rebuildCooldownMs =
+      PORTAL_FREEZE_AUTO_RECOVER_MS * (1 << Math.min(2, this.consecutiveAutoRebuilds));
     if (
-      sinceRender >= PORTAL_FREEZE_AUTO_RECOVER_MS &&
-      (this.lastRebuildAtMs === 0 || t - this.lastRebuildAtMs >= PORTAL_FREEZE_AUTO_RECOVER_MS)
+      this.consecutiveAutoRebuilds < PORTAL_FREEZE_MAX_AUTO_REBUILDS &&
+      sinceRender >= rebuildCooldownMs &&
+      (this.lastRebuildAtMs === 0 || t - this.lastRebuildAtMs >= rebuildCooldownMs)
     ) {
       this.surfaceEpoch += 1;
+      this.consecutiveAutoRebuilds += 1;
+      this.framesAtLastRebuild = this.renderedFrames;
       this.lastRebuildAtMs = t;
       this.lastRenderedAtMs = t;
+      this.lastPacketAtMs = 0;
+      this.lastInputAtMs = 0;
       this.encoderAdvancedAtMs = 0;
       rebuilt = true;
       this.emitLog(
         "surface_rebuild",
         "warn",
-        `mobile auto-rebuild surfaceEpoch=${this.surfaceEpoch} cause=${cause} stalledMs=${sinceRender}`,
+        `mobile auto-rebuild surfaceEpoch=${this.surfaceEpoch} attempt=${this.consecutiveAutoRebuilds} cause=${cause}${awaitingFirstFrame ? " awaitingFirstFrame=1" : ""} stalledMs=${sinceRender}`,
         t,
         cause,
       );
       this.callbacks.onRebuildSurface?.(this.surfaceEpoch, cause);
     }
 
-    const copy = PORTAL_FREEZE_BANNER_COPY[cause];
+    const copy =
+      awaitingFirstFrame && cause === "quiet"
+        ? MOBILE_AWAITING_FIRST_FRAME_COPY
+        : PORTAL_FREEZE_BANNER_COPY[cause];
     const nextBanner: MobileFreezeBannerState = {
       cause,
       title: copy.title,
       detail: copy.detail,
       stalledMs: sinceRender,
       surfaceEpoch: this.surfaceEpoch,
+      ...(awaitingFirstFrame ? { awaitingFirstFrame: true } : {}),
     };
     const changed =
       !this.activeBanner ||
       this.activeBanner.cause !== nextBanner.cause ||
-      this.activeBanner.surfaceEpoch !== nextBanner.surfaceEpoch;
+      this.activeBanner.surfaceEpoch !== nextBanner.surfaceEpoch ||
+      Boolean(this.activeBanner.awaitingFirstFrame) !== Boolean(nextBanner.awaitingFirstFrame);
     this.activeBanner = nextBanner;
     if (changed) {
-      this.emitLog("freeze", "warn", `mobile freeze cause=${cause} stalledMs=${sinceRender}`, t, cause);
+      if (!rebuilt) {
+        this.emitLog("freeze", "warn", `mobile freeze cause=${cause}${awaitingFirstFrame ? " awaitingFirstFrame=1" : ""} stalledMs=${sinceRender}`, t, cause);
+      }
       this.callbacks.onBannerChange?.(nextBanner);
     }
 

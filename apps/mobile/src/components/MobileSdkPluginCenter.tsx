@@ -1,27 +1,37 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Pressable, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import {
   ASSISTANT_PLUGIN_CATEGORY_GROUPS,
   OFFICIAL_ASSISTANT_PLUGIN_CATALOG,
-  matchesMarketplaceCatalog, builtinCapabilityLabel,
+  builtinCapabilityLabel,
   getOfficialAssistantPluginMeta,
+  matchesMarketplaceCatalog,
   resolveAssistantPluginReadiness,
   type AssistantPluginConfigPatch,
   type AssistantPluginConfigView,
   type AssistantPluginHealth,
   type AssistantPluginId,
   type OfficialAssistantPluginCatalogEntry,
+  type PluginReadinessVisualTone,
 } from "@herdr-pocket/protocol";
-import { MOBILE_COVER_DEFAULT_HEIGHT, MOBILE_COVER_DETAIL_HEIGHT, MobilePluginCoverArt, type MobileCoverBadgeTone } from "./MobilePluginCoverArt";
-import { MobileSdkPluginSettingsForm } from "./MobileSdkPluginSettingsForm";
 import {
+  PluginConfigOperationFence,
   buildPluginTestDraftPayload,
+  computePluginConfigFingerprint,
   resolvePluginAutoReuseState,
+  type AssistantModelContextLike,
   type MobilePluginConfigWithReuse,
   type MobilePluginHealthWithReuse,
+  type PluginSaveTicket,
 } from "../lib/mobilePluginZeroBurdenHelper";
+import {
+  MobilePluginCompactCard,
+  resolveCompactIconColors,
+  resolveCompactToneColors,
+} from "./MobilePluginCompactCard";
+import { MobileSdkPluginSettingsForm } from "./MobileSdkPluginSettingsForm";
 
 const MOBILE_SDK_ICON_MAP: Record<string, string> = {
   image: "image-outline",
@@ -55,6 +65,9 @@ export interface MobileSdkPluginPalette {
   accentText: string;
   accentContainer?: string;
   warn?: string;
+  warnContainer?: string;
+  error?: string;
+  errorContainer?: string;
 }
 
 export interface MobileSdkPluginCenterUi {
@@ -80,10 +93,8 @@ export interface MobileSdkPluginCenterProps {
   queryWords?: readonly string[];
   audienceFilter?: "all" | "assistant" | "shared";
   enabledOnly?: boolean;
-  /** Visual layout: "catalog" preserves 4-category grouped rows (default); "gallery" renders flat dotted-cover visual cards. */
   layout?: "catalog" | "gallery";
   testID?: string;
-  /** Optional external detail-page navigation callback (used by Mobile plugins.tsx for full-screen detail subpage). */
   onOpenPlugin?: (id: AssistantPluginId) => void;
   hasBrowserPack?: boolean;
   onTogglePlugin: (id: AssistantPluginId, next: boolean) => Promise<void> | void;
@@ -96,8 +107,9 @@ export interface MobileSdkPluginCenterProps {
     draft?: { values?: Record<string, string | number | boolean>; secrets?: Record<string, string> },
   ) => Promise<AssistantPluginHealth>;
   assistantModelSig?: string;
+  assistantContext?: AssistantModelContextLike | null;
   onRefreshPluginConfigs?: () => Promise<Record<string, AssistantPluginConfigView> | void> | void;
-  onToast?: (msg: string) => void;
+  onToast?: (msg: string, isError?: boolean) => void;
   ui?: MobileSdkPluginCenterUi;
 }
 
@@ -122,68 +134,64 @@ function makeInitialDraft(
   return { values, secrets: {} };
 }
 
-function statusInkColor(tone: string, p: MobileSdkPluginPalette): string {
-  const isDark = p.dark ?? /^#[0123]/i.test(p.surface.trim());
-  if (tone === "mint") return p.accentText;
-  if (tone === "sky") return isDark ? "#38BDF8" : "#0369A1";
-  if (tone === "warn") return isDark ? "#FACC15" : "#A16207";
-  if (tone === "blush") return isDark ? "#FB7185" : "#B91C1C";
-  return p.faint ?? p.muted;
+function categoryChipLabel(entry: OfficialAssistantPluginCatalogEntry): string {
+  if (entry.audience === "shared") return "通用能力";
+  if (entry.group === "creative-media") return "创意媒体";
+  if (entry.id === "webhooks") return "消息通知";
+  return "效率工具";
 }
 
-function galleryCategoryChip(entry: OfficialAssistantPluginCatalogEntry): { label: string; icon: string } {
-  if (entry.audience === "shared") return { label: "通用能力", icon: "layers-outline" };
-  if (entry.group === "creative-media") return { label: "创意媒体", icon: "palette-outline" };
-  if (entry.id === "webhooks") return { label: "消息通知", icon: "bell-outline" };
-  return { label: "效率工具", icon: "lightning-bolt-outline" };
+export function groupLabelForPlugin(groupId: string): string {
+  return ASSISTANT_PLUGIN_CATEGORY_GROUPS.find((g) => g.id === groupId)?.labelZh ?? "官方插件";
 }
 
-type PluginReadiness = ReturnType<typeof resolveAssistantPluginReadiness>;
-
-function galleryMetaLine(
+function resolveCardStatusAndAction(
   entry: OfficialAssistantPluginCatalogEntry,
-  _enabled: boolean,
-  _readiness: PluginReadiness,
-  _plugins: Partial<Record<AssistantPluginId, boolean>>,
-): string {
+  enabled: boolean,
+  savedCfg: MobilePluginConfigWithReuse | undefined,
+  plugins: Partial<Record<AssistantPluginId, boolean>>,
+  assistantContext?: AssistantModelContextLike | null,
+): {
+  statusLabel: string;
+  statusTone: PluginReadinessVisualTone;
+  actionLabel: string;
+  subtitle: string;
+  isReuseStatus: boolean;
+} {
+  const readiness = resolveAssistantPluginReadiness(entry, enabled, savedCfg, plugins);
+  const modelState = resolvePluginAutoReuseState(
+    { ...(savedCfg ?? {}), assistantContext },
+    entry.configFields,
+  );
+  const builtin = builtinCapabilityLabel(entry, readiness);
+
   const firstDepId = entry.requires?.[0];
   const depMeta = firstDepId ? getOfficialAssistantPluginMeta(firstDepId) : undefined;
-  if (depMeta) return `官方 · 联动 ${depMeta.nameZh}`;
-  return "官方";
-}
+  const subtitle = depMeta ? `官方 · 联动 ${depMeta.nameZh} · ${entry.summaryZh}` : entry.summaryZh;
 
-function galleryActionLabel(
-  enabled: boolean,
-  readiness: PluginReadiness,
-): string {
-  if (!enabled) return "查看与启用";
-  if (readiness.state === "needs_config") return "参数设置";
-  return "管理";
-}
-
-function resolveSdkCoverBadge(
-  enabled: boolean,
-  readiness: PluginReadiness,
-): { label?: string; active: boolean; tone: MobileCoverBadgeTone } {
-  if (!enabled) return { label: undefined, active: false, tone: "muted" };
-  if (readiness.state === "needs_config") return { label: "待设置", active: false, tone: "warn" };
-  return { label: "已启用", active: true, tone: "active" };
-}
-
-function iconTintColors(audience: string, p: MobileSdkPluginPalette): { bg: string; fg: string } {
-  const isDark = p.dark ?? /^#[0123]/i.test(p.surface.trim());
-  if (audience === "shared") {
-    return isDark
-      ? { bg: "rgba(99,102,241,0.20)", fg: "#A5B4FC" }
-      : { bg: "rgba(79,70,229,0.11)", fg: "#4338CA" };
+  if (modelState.readinessState !== null) {
+    const actionLabel =
+      modelState.readinessState === "unconfigured" || modelState.readinessState === "incomplete_config"
+        ? "去设置"
+        : enabled
+          ? "管理"
+          : "查看";
+    return {
+      statusLabel: modelState.readinessLabel,
+      statusTone: modelState.readinessTone,
+      actionLabel,
+      subtitle,
+      isReuseStatus: modelState.autoReusing || modelState.readinessState === "inheritable",
+    };
   }
-  return isDark
-    ? { bg: "rgba(244,63,94,0.18)", fg: "#FDA4AF" }
-    : { bg: "rgba(225,29,72,0.10)", fg: "#BE185D" };
-}
 
-function groupLabelFor(groupId: string): string {
-  return ASSISTANT_PLUGIN_CATEGORY_GROUPS.find((g) => g.id === groupId)?.labelZh ?? "官方插件";
+  return {
+    statusLabel: builtin ? (readiness.state === "ready" ? "已就绪" : readiness.label) : readiness.label,
+    statusTone: readiness.tone,
+    actionLabel: !enabled ? "查看" : readiness.state === "needs_config" ? "去设置" : "管理",
+    subtitle,
+    isReuseStatus: false,
+  };
 }
 
 export interface MobileSdkPluginDetailPageProps {
@@ -192,6 +200,8 @@ export interface MobileSdkPluginDetailPageProps {
   plugins: Partial<Record<AssistantPluginId, boolean>>;
   pluginConfigs?: Record<string, AssistantPluginConfigView>;
   savingId?: string | null;
+  /** True when hosted inside a Stack screen that already provides a top back button & header title. */
+  hideTopBar?: boolean;
   onBack: () => void;
   onNavigatePlugin?: (id: AssistantPluginId) => void;
   onTogglePlugin: (id: AssistantPluginId, next: boolean) => Promise<void> | void;
@@ -204,24 +214,27 @@ export interface MobileSdkPluginDetailPageProps {
     draft?: { values?: Record<string, string | number | boolean>; secrets?: Record<string, string> },
   ) => Promise<AssistantPluginHealth>;
   assistantModelSig?: string;
+  assistantContext?: AssistantModelContextLike | null;
   onRefreshPluginConfigs?: () => Promise<Record<string, AssistantPluginConfigView> | void> | void;
-  onToast?: (msg: string) => void;
+  onToast?: (msg: string, isError?: boolean) => void;
   ui?: MobileSdkPluginCenterUi;
 }
 
-/** Dedicated full-screen plugin detail & parameter settings page for Mobile (0 accordion clutter). */
+/** Dedicated deduplicated plugin detail & parameter settings page for Mobile. */
 export function MobileSdkPluginDetailPage({
   palette: p,
   entry,
   plugins,
   pluginConfigs,
   savingId,
+  hideTopBar = false,
   onBack,
   onNavigatePlugin,
   onTogglePlugin,
   onSavePluginConfig,
   onTestPluginConfig,
   assistantModelSig,
+  assistantContext,
   onRefreshPluginConfigs,
   onToast,
   ui,
@@ -230,9 +243,28 @@ export function MobileSdkPluginDetailPage({
   const [savingCfgId, setSavingCfgId] = useState<string | null>(null);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [healthById, setHealthById] = useState<Record<string, AssistantPluginHealth>>({});
+  const [dirtySinceVerification, setDirtySinceVerification] = useState(false);
   const [refreshedConfigs, setRefreshedConfigs] = useState<Record<string, AssistantPluginConfigView>>({});
+  const opFenceRef = useRef(new PluginConfigOperationFence());
+  const draftsRef = useRef(drafts);
+  draftsRef.current = drafts;
+  const modelSigRef = useRef<string>(assistantModelSig ?? "");
+  modelSigRef.current = assistantModelSig ?? "";
+  const prevModelSigRef = useRef<string | undefined>(assistantModelSig);
 
   useEffect(() => {
+    if (prevModelSigRef.current !== assistantModelSig) {
+      prevModelSigRef.current = assistantModelSig;
+      opFenceRef.current.invalidateProbe(entry.id);
+      setTestingId(opFenceRef.current.activeProbingPluginId());
+      setDirtySinceVerification(true);
+      setHealthById((prev) => {
+        if (!(entry.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[entry.id];
+        return next;
+      });
+    }
     if (!onRefreshPluginConfigs) return;
     let alive = true;
     void Promise.resolve(onRefreshPluginConfigs())
@@ -240,50 +272,126 @@ export function MobileSdkPluginDetailPage({
         if (alive && next && typeof next === "object") setRefreshedConfigs(next);
       })
       .catch(() => undefined);
-    return () => { alive = false; };
+    return () => {
+      alive = false;
+    };
   }, [assistantModelSig, entry.id, onRefreshPluginConfigs]);
 
   const enabled = plugins[entry.id] === true;
   const savedCfg = (refreshedConfigs[entry.id] ?? pluginConfigs?.[entry.id]) as MobilePluginConfigWithReuse | undefined;
+  const savedCfgRef = useRef(savedCfg);
+  savedCfgRef.current = savedCfg;
+  const liveHealth = healthById[entry.id] as MobilePluginHealthWithReuse | undefined;
   const mergedCfg: MobilePluginConfigWithReuse | undefined = savedCfg
-    ? { ...savedCfg, ...(healthById[entry.id] ? { health: healthById[entry.id] as MobilePluginHealthWithReuse } : {}) }
-    : healthById[entry.id]
-      ? { values: {}, secrets: {}, health: healthById[entry.id] as MobilePluginHealthWithReuse }
+    ? { ...savedCfg, ...(liveHealth ? { health: liveHealth } : {}) }
+    : liveHealth
+      ? { values: {}, secrets: {}, health: liveHealth }
       : undefined;
+
+  const draft = drafts[entry.id] ?? makeInitialDraft(entry, savedCfg);
+  const fingerprintForCurrent = () => {
+    const curCfg = savedCfgRef.current;
+    const curDraft = draftsRef.current[entry.id] ?? makeInitialDraft(entry, curCfg);
+    return computePluginConfigFingerprint({
+      assistantModelSig: modelSigRef.current,
+      inheritedFromAssistant: Boolean(curCfg?.inheritedFromAssistant || curCfg?.health?.inheritedFromAssistant),
+      values: curCfg?.values,
+      secrets: curCfg?.secrets,
+      draftValues: curDraft.values,
+      draftSecrets: curDraft.secrets,
+    });
+  };
+  const fingerprintRef = useRef(fingerprintForCurrent);
+  fingerprintRef.current = fingerprintForCurrent;
+
   const readiness = resolveAssistantPluginReadiness(entry, enabled, mergedCfg, plugins);
-  const autoReuse = resolvePluginAutoReuseState(mergedCfg, entry.configFields);
-  const showDetailReuseBadge = autoReuse.autoReusing && mergedCfg?.health?.state !== "error";
-  const detailCoverBadge = resolveSdkCoverBadge(enabled, readiness);
-  const iconColors = iconTintColors(entry.audience, p);
+  const modelState = resolvePluginAutoReuseState(
+    {
+      ...(mergedCfg ?? {}),
+      draftValues: draft.values,
+      draftSecrets: draft.secrets,
+      dirtySinceVerification,
+      assistantContext,
+    },
+    entry.configFields,
+  );
+  const displayStatusLabel = modelState.readinessState !== null ? modelState.readinessLabel : readiness.label;
+  const displayStatusTone = modelState.readinessState !== null ? modelState.readinessTone : readiness.tone;
+  const statusPillColors = resolveCompactToneColors(displayStatusTone, p);
+  const iconColors = resolveCompactIconColors(entry.audience === "shared" ? "shared" : "assistant", p);
   const iconName = (MOBILE_SDK_ICON_MAP[entry.icon] ?? "puzzle-outline") as never;
   const hasFields = Boolean(entry.configFields && entry.configFields.length > 0);
-  const draft = drafts[entry.id] ?? makeInitialDraft(entry, savedCfg);
   const audienceShort = entry.audience === "shared" ? "通用 · 助理与智能体" : "小羊专属";
 
-  const setFieldVal = (key: string, val: string | number | boolean) => {
-    setDrafts((prev) => {
-      const cur = prev[entry.id] ?? makeInitialDraft(entry, savedCfg);
-      return { ...prev, [entry.id]: { ...cur, values: { ...cur.values, [key]: val } } };
+  const invalidateProbeState = (bumpDraft = false) => {
+    if (bumpDraft) opFenceRef.current.markDraftEdited(entry.id);
+    else opFenceRef.current.invalidateProbe(entry.id);
+    setTestingId(opFenceRef.current.activeProbingPluginId());
+    setDirtySinceVerification(true);
+    setHealthById((prev) => {
+      if (!(entry.id in prev)) return prev;
+      const next = { ...prev };
+      delete next[entry.id];
+      return next;
     });
   };
 
+  const setFieldVal = (key: string, val: string | number | boolean) => {
+    invalidateProbeState(true);
+    const cur = draftsRef.current[entry.id] ?? makeInitialDraft(entry, savedCfgRef.current);
+    const next = { ...draftsRef.current, [entry.id]: { ...cur, values: { ...cur.values, [key]: val } } };
+    draftsRef.current = next;
+    setDrafts(next);
+  };
+
   const setSecretVal = (key: string, val: string) => {
-    setDrafts((prev) => {
-      const cur = prev[entry.id] ?? makeInitialDraft(entry, savedCfg);
-      return { ...prev, [entry.id]: { ...cur, secrets: { ...cur.secrets, [key]: val } } };
-    });
+    invalidateProbeState(true);
+    const cur = draftsRef.current[entry.id] ?? makeInitialDraft(entry, savedCfgRef.current);
+    const next = { ...draftsRef.current, [entry.id]: { ...cur, secrets: { ...cur.secrets, [key]: val } } };
+    draftsRef.current = next;
+    setDrafts(next);
+  };
+
+  const applySavedResult = (
+    ticket: PluginSaveTicket,
+    res: { config: AssistantPluginConfigView; health: AssistantPluginHealth },
+    okMsg: string,
+    staleDraftMsg: string,
+  ) => {
+    const outcome = opFenceRef.current.classifySaveCommit(ticket, modelSigRef.current);
+    if (outcome === "superseded") return;
+    setRefreshedConfigs((prev) => ({ ...prev, [entry.id]: res.config }));
+    if (outcome === "stale_draft") {
+      onToast?.(staleDraftMsg, false);
+      return;
+    }
+    const nextDraft = makeInitialDraft(entry, res.config);
+    draftsRef.current = { ...draftsRef.current, [entry.id]: nextDraft };
+    setDrafts(draftsRef.current);
+    if (outcome === "stale_model") {
+      onToast?.(`${okMsg}（主模型已切换，请重新测试连接）`, false);
+      return;
+    }
+    setHealthById((prev) => ({ ...prev, [entry.id]: res.health }));
+    setDirtySinceVerification(false);
+    onToast?.(okMsg, false);
   };
 
   const handleSave = async () => {
     if (!onSavePluginConfig) return;
+    const acquired = opFenceRef.current.beginSave(entry.id, modelSigRef.current);
+    if (!acquired) return;
+    setTestingId(opFenceRef.current.activeProbingPluginId());
+    setSavingCfgId(opFenceRef.current.activeSavingPluginId());
+    const activeDraft = draftsRef.current[entry.id] ?? makeInitialDraft(entry, savedCfgRef.current);
     const values: Record<string, string | number | boolean | null> = {};
     const secrets: Record<string, string | null> = {};
     for (const f of entry.configFields ?? []) {
       if (f.type === "secret") {
-        const raw = (draft.secrets[f.key] ?? "").trim();
+        const raw = (activeDraft.secrets[f.key] ?? "").trim();
         if (raw) secrets[f.key] = raw;
       } else {
-        const raw = draft.values[f.key];
+        const raw = activeDraft.values[f.key];
         if (f.type === "number") {
           const num = Number(raw);
           values[f.key] = Number.isFinite(num) ? num : null;
@@ -294,183 +402,182 @@ export function MobileSdkPluginDetailPage({
         }
       }
     }
-    setSavingCfgId(entry.id);
     try {
       const res = await onSavePluginConfig(entry.id, {
         values,
         ...(Object.keys(secrets).length > 0 ? { secrets } : {}),
       });
-      setHealthById((prev) => ({ ...prev, [entry.id]: res.health }));
-      setDrafts((prev) => ({ ...prev, [entry.id]: makeInitialDraft(entry, res.config) }));
-      onToast?.(`已保存「${entry.nameZh}」参数`);
+      applySavedResult(
+        acquired.ticket,
+        res,
+        `已保存「${entry.nameZh}」参数`,
+        `已保存「${entry.nameZh}」上一份参数，当前编辑内容尚未保存`,
+      );
     } catch (e) {
-      onToast?.((e as Error).message || "保存参数失败");
+      onToast?.((e as Error).message || "保存参数失败", true);
     } finally {
-      setSavingCfgId(null);
+      opFenceRef.current.finishSave(acquired.ticket);
+      setSavingCfgId(opFenceRef.current.activeSavingPluginId());
     }
   };
 
   const handleClearSecret = async (fieldKey: string) => {
     if (!onSavePluginConfig) return;
-    setSavingCfgId(entry.id);
+    const acquired = opFenceRef.current.beginSave(entry.id, modelSigRef.current);
+    if (!acquired) return;
+    setTestingId(opFenceRef.current.activeProbingPluginId());
+    setSavingCfgId(opFenceRef.current.activeSavingPluginId());
     try {
-      const res = await onSavePluginConfig(entry.id, {
-        secrets: { [fieldKey]: null },
-      });
-      setHealthById((prev) => ({ ...prev, [entry.id]: res.health }));
-      setDrafts((prev) => ({ ...prev, [entry.id]: makeInitialDraft(entry, res.config) }));
-      onToast?.(`已清除「${entry.nameZh}」密钥`);
+      const res = await onSavePluginConfig(entry.id, { secrets: { [fieldKey]: null } });
+      applySavedResult(
+        acquired.ticket,
+        res,
+        `已清除「${entry.nameZh}」密钥`,
+        `已清除「${entry.nameZh}」旧密钥，当前编辑内容尚未保存`,
+      );
     } catch (e) {
-      onToast?.((e as Error).message || "清除密钥失败");
+      onToast?.((e as Error).message || "清除密钥失败", true);
     } finally {
-      setSavingCfgId(null);
+      opFenceRef.current.finishSave(acquired.ticket);
+      setSavingCfgId(opFenceRef.current.activeSavingPluginId());
     }
   };
 
   const handleTest = async () => {
     if (!onTestPluginConfig) return;
-    const draftPayload = buildPluginTestDraftPayload(entry.configFields, savedCfg, drafts[entry.id]);
-    setTestingId(entry.id);
+    const ticket = opFenceRef.current.beginProbe(entry.id, fingerprintRef.current());
+    if (!ticket) return;
+    const draftPayload = buildPluginTestDraftPayload(entry.configFields, savedCfgRef.current, draftsRef.current[entry.id]);
+    setTestingId(opFenceRef.current.activeProbingPluginId());
     try {
       const res = draftPayload
         ? await onTestPluginConfig(entry.id, draftPayload)
         : await onTestPluginConfig(entry.id);
+      if (!opFenceRef.current.canCommitProbe(ticket, fingerprintRef.current())) return;
       setHealthById((prev) => ({ ...prev, [entry.id]: res }));
-      onToast?.(`${entry.nameZh}：${res.message}`);
+      setDirtySinceVerification(false);
+      const isFailure = !res.ok || res.state !== "ready";
+      onToast?.(`${entry.nameZh}：${res.message}`, isFailure);
     } catch (e) {
+      if (!opFenceRef.current.canCommitProbe(ticket, fingerprintRef.current())) return;
       const msg = (e as Error).message || "测试连接失败";
       setHealthById((prev) => ({ ...prev, [entry.id]: { ok: false, state: "error", message: msg } }));
-      onToast?.(msg);
+      onToast?.(msg, true);
     } finally {
-      setTestingId(null);
+      if (opFenceRef.current.finishProbe(ticket)) setTestingId(opFenceRef.current.activeProbingPluginId());
     }
   };
 
   return (
-    <View testID="mobile-sdk-plugin-detail-page" accessibilityLabel={`插件详情 ${entry.id}`} style={{ gap: 16 }}>
-      {/* Reversible top navigation bar */}
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 10,
-          paddingBottom: 10,
-          borderBottomWidth: 1,
-          borderBottomColor: p.divider,
-        }}
-      >
-        <Pressable
-          testID="mobile-sdk-plugin-detail-back"
-          accessibilityRole="button"
-          accessibilityLabel="返回插件列表"
-          onPress={onBack}
+    <View testID="mobile-sdk-plugin-detail-page" accessibilityLabel={`插件详情 ${entry.id}`} style={{ gap: 14 }}>
+      {/* Single back bar shown ONLY when not already embedded under Stack.Screen header */}
+      {!hideTopBar ? (
+        <View
           style={{
             flexDirection: "row",
             alignItems: "center",
-            gap: 5,
-            paddingVertical: 4,
-            paddingRight: 8,
+            justifyContent: "space-between",
+            gap: 10,
+            paddingBottom: 8,
+            borderBottomWidth: 1,
+            borderBottomColor: p.divider,
           }}
         >
-          <MaterialCommunityIcons name="arrow-left" size={18} color={p.ink} />
-          <Text style={{ fontSize: 14, fontWeight: "600", color: p.ink }}>返回</Text>
-        </Pressable>
-        <Text numberOfLines={1} style={{ fontSize: 13.5, fontWeight: "700", color: p.ink, flex: 1, textAlign: "center" }}>
-          {entry.nameZh}
-        </Text>
-        <Text style={{ fontSize: 11.5, color: p.faint ?? p.muted }}>{groupLabelFor(entry.group)}</Text>
-      </View>
+          <Pressable
+            testID="mobile-sdk-plugin-detail-back"
+            accessibilityRole="button"
+            accessibilityLabel="返回插件列表"
+            onPress={onBack}
+            style={{ flexDirection: "row", alignItems: "center", gap: 5, paddingVertical: 4, paddingRight: 8 }}
+          >
+            <MaterialCommunityIcons name="arrow-left" size={18} color={p.ink} />
+            <Text style={{ fontSize: 14, fontWeight: "600", color: p.ink }}>返回</Text>
+          </Pressable>
+          <Text style={{ fontSize: 12, color: p.faint ?? p.muted }}>{groupLabelForPlugin(entry.group)}</Text>
+        </View>
+      ) : null}
 
-      {/* Identity & Master Toggle with Hero Visual Cover Banner */}
+      {/* Compact single-title identity & master toggle card */}
       <View
         style={{
           borderRadius: 14,
           backgroundColor: p.surface,
           borderWidth: 1,
           borderColor: p.divider,
-          overflow: "hidden",
+          padding: 15,
+          gap: 10,
         }}
       >
-        <MobilePluginCoverArt
-          pluginId={entry.id}
-          kind="sdk"
-          palette={p}
-          height={MOBILE_COVER_DETAIL_HEIGHT}
-          badgeLabel={detailCoverBadge.label}
-          badgeActive={detailCoverBadge.active}
-          badgeTone={detailCoverBadge.tone}
-          testID={`mobile-sdk-detail-cover-${entry.id}`}
-        />
-        <View style={{ padding: 16, gap: 12 }}>
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 12, flex: 1, minWidth: 0 }}>
-              <View
-                style={{
-                  width: 46,
-                  height: 46,
-                  borderRadius: 12,
-                  backgroundColor: iconColors.bg,
-                  alignItems: "center",
-                  justifyContent: "center",
-                }}
-              >
-                <MaterialCommunityIcons name={iconName} size={23} color={iconColors.fg} />
+        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 12, flex: 1, minWidth: 0 }}>
+            <View
+              style={{
+                width: 44,
+                height: 44,
+                borderRadius: 12,
+                backgroundColor: iconColors.bg,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              <MaterialCommunityIcons name={iconName} size={22} color={iconColors.fg} />
+            </View>
+            <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+                <Text
+                  testID={`mobile-sdk-detail-title-${entry.id}`}
+                  numberOfLines={1}
+                  style={{ fontSize: 16.5, fontWeight: "700", color: p.ink, flexShrink: 1 }}
+                >
+                  {entry.nameZh}
+                </Text>
+                <MaterialCommunityIcons name="check-decagram-outline" size={15} color={p.faint ?? p.muted} />
               </View>
-              <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-                  <Text numberOfLines={1} style={{ fontSize: 16.5, fontWeight: "700", color: p.ink, flexShrink: 1 }}>
-                    {entry.nameZh}
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                <Text style={{ fontSize: 12, color: p.muted }}>{`${audienceShort} · v${entry.version}`}</Text>
+                <View
+                  testID={`mobile-sdk-detail-status-${entry.id}`}
+                  style={{
+                    paddingHorizontal: 7,
+                    paddingVertical: 1.5,
+                    borderRadius: 999,
+                    backgroundColor: statusPillColors.bg,
+                  }}
+                >
+                  <Text style={{ fontSize: 11, fontWeight: "600", color: statusPillColors.fg }}>
+                    {displayStatusLabel}
                   </Text>
-                  <MaterialCommunityIcons name="check-decagram-outline" size={15} color={p.faint ?? p.muted} />
                 </View>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 5, flexWrap: "wrap" }}>
-                  <Text style={{ fontSize: 12, color: p.muted }}>{audienceShort}</Text>
-                  <Text style={{ fontSize: 12, color: p.faint ?? p.muted }}>·</Text>
-                  <Text style={{ fontSize: 12, color: p.muted }}>{`v${entry.version}`}</Text>
-                  <Text style={{ fontSize: 12, color: p.faint ?? p.muted }}>·</Text>
-                  <Text style={{ fontSize: 12, fontWeight: "600", color: statusInkColor(readiness.tone, p) }}>
-                    {readiness.label}
-                  </Text>
-                </View>
-                {showDetailReuseBadge ? (
-                  <View
-                    testID={`mobile-sdk-detail-auto-reuse-${entry.id}`}
-                    style={{ alignSelf: "flex-start", paddingHorizontal: 8, paddingVertical: 2, borderRadius: 999, backgroundColor: p.accentContainer ?? p.surface2 }}
-                  >
-                    <Text style={{ fontSize: 11, fontWeight: "600", color: p.accentText }}>{autoReuse.badgeLabel}</Text>
-                  </View>
-                ) : null}
               </View>
             </View>
-            {ui?.renderToggle ? (
-              ui.renderToggle({
-                value: enabled,
-                disabled: savingId === entry.id,
-                label: entry.nameZh,
-                onChange: (v) => void onTogglePlugin(entry.id, v),
-              })
-            ) : (
-              <Pressable
-                accessibilityRole="switch"
-                accessibilityLabel={entry.nameZh}
-                accessibilityState={{ checked: enabled }}
-                onPress={() => void onTogglePlugin(entry.id, !enabled)}
-                style={{
-                  paddingHorizontal: 12,
-                  paddingVertical: 6,
-                  borderRadius: 999,
-                  backgroundColor: enabled ? p.primary : p.surface2,
-                }}
-              >
-                <Text style={{ fontSize: 12, fontWeight: "700", color: enabled ? p.onPrimary : p.muted }}>
-                  {enabled ? "已开启" : "已关闭"}
-                </Text>
-              </Pressable>
-            )}
           </View>
-          <Text style={{ fontSize: 13.5, lineHeight: 20, color: p.muted }}>{entry.summaryZh}</Text>
+          {ui?.renderToggle ? (
+            ui.renderToggle({
+              value: enabled,
+              disabled: savingId === entry.id,
+              label: entry.nameZh,
+              onChange: (v) => void onTogglePlugin(entry.id, v),
+            })
+          ) : (
+            <Pressable
+              accessibilityRole="switch"
+              accessibilityLabel={entry.nameZh}
+              accessibilityState={{ checked: enabled }}
+              onPress={() => void onTogglePlugin(entry.id, !enabled)}
+              style={{
+                paddingHorizontal: 12,
+                paddingVertical: 6,
+                borderRadius: 999,
+                backgroundColor: enabled ? p.primary : p.surface2,
+              }}
+            >
+              <Text style={{ fontSize: 12, fontWeight: "700", color: enabled ? p.onPrimary : p.muted }}>
+                {enabled ? "已开启" : "已关闭"}
+              </Text>
+            </Pressable>
+          )}
         </View>
+        <Text style={{ fontSize: 13, lineHeight: 19, color: p.muted }}>{entry.summaryZh}</Text>
       </View>
 
       {/* Dependency callout with 1-tap jump */}
@@ -488,16 +595,14 @@ export function MobileSdkPluginDetailPage({
                   borderWidth: 1,
                   borderColor: p.divider,
                   padding: 13,
-                  gap: 8,
+                  gap: 6,
                 }}
               >
                 <Text style={{ fontSize: 13, fontWeight: "600", color: p.ink }}>
                   {`联动「${depMeta?.nameZh ?? depId}」`}
                 </Text>
                 <Text style={{ fontSize: 12.5, lineHeight: 18, color: p.muted }}>
-                  {depOn
-                    ? "已开启联动"
-                    : "未开启，当前使用本地兜底"}
+                  {depOn ? "已开启联动" : "未开启，当前使用本地兜底"}
                 </Text>
                 {onNavigatePlugin && depMeta ? (
                   <Pressable
@@ -523,12 +628,14 @@ export function MobileSdkPluginDetailPage({
           palette={p}
           entry={entry}
           savedCfg={savedCfg}
-          health={healthById[entry.id] as MobilePluginHealthWithReuse | undefined}
+          health={liveHealth}
           draft={draft}
           saving={savingCfgId === entry.id}
           testing={testingId === entry.id}
           hasSaveHandler={Boolean(onSavePluginConfig)}
           hasTestHandler={Boolean(onTestPluginConfig)}
+          dirtySinceVerification={dirtySinceVerification}
+          assistantContext={assistantContext}
           onSetField={setFieldVal}
           onSetSecret={setSecretVal}
           onClearSecret={(key) => void handleClearSecret(key)}
@@ -549,7 +656,7 @@ export function MobileSdkPluginDetailPage({
           backgroundColor: p.surface,
           borderWidth: 1,
           borderColor: p.divider,
-          padding: 16,
+          padding: 15,
           gap: 10,
         }}
       >
@@ -558,7 +665,7 @@ export function MobileSdkPluginDetailPage({
           [
             ["版本", `v${entry.version}`, p.ink],
             ["使用对象", entry.audience === "shared" ? "智能体与小羊通用" : "小羊专属", p.ink],
-            ["所属分类", groupLabelFor(entry.group), p.ink],
+            ["所属分类", groupLabelForPlugin(entry.group), p.ink],
             [
               "联动依赖",
               (entry.requires ?? []).length > 0
@@ -567,7 +674,7 @@ export function MobileSdkPluginDetailPage({
               p.ink,
             ],
             ["来源", "官方内置", p.ink],
-            ["当前状态", readiness.label, statusInkColor(readiness.tone, p)],
+            ["当前状态", displayStatusLabel, statusPillColors.fg],
           ] as const
         ).map(([k, v, valueColor], idx) => (
           <View
@@ -597,7 +704,7 @@ export function MobileSdkPluginDetailPage({
           backgroundColor: p.surface,
           borderWidth: 1,
           borderColor: p.divider,
-          padding: 16,
+          padding: 15,
           gap: 10,
         }}
       >
@@ -638,11 +745,13 @@ export function MobileSdkPluginCenter({
   enabledOnly = false,
   layout = "catalog",
   testID = "mobile-sdk-plugin-center",
-  onOpenPlugin, hasBrowserPack = false,
+  onOpenPlugin,
+  hasBrowserPack = false,
   onTogglePlugin,
   onSavePluginConfig,
   onTestPluginConfig,
   assistantModelSig,
+  assistantContext,
   onRefreshPluginConfigs,
   onToast,
   ui,
@@ -661,7 +770,6 @@ export function MobileSdkPluginCenter({
     });
   }, [audienceFilter, enabledOnly, plugins, queryWords, hasBrowserPack]);
 
-  // If mounted standalone (without parent onOpenPlugin) and user tapped a row, render dedicated full detail page cleanly.
   if (!onOpenPlugin && localSelectedId) {
     const selectedEntry = getOfficialAssistantPluginMeta(localSelectedId);
     if (selectedEntry) {
@@ -679,6 +787,7 @@ export function MobileSdkPluginCenter({
             onSavePluginConfig={onSavePluginConfig}
             onTestPluginConfig={onTestPluginConfig}
             assistantModelSig={assistantModelSig}
+            assistantContext={assistantContext}
             onRefreshPluginConfigs={onRefreshPluginConfigs}
             onToast={onToast}
             ui={ui}
@@ -691,127 +800,37 @@ export function MobileSdkPluginCenter({
   if (filtered.length === 0) return null;
 
   const openDetail = (entry: OfficialAssistantPluginCatalogEntry) => {
-    if (onOpenPlugin) {
-      onOpenPlugin(entry.id);
-    } else {
-      setLocalSelectedId(entry.id);
-    }
+    if (onOpenPlugin) onOpenPlugin(entry.id);
+    else setLocalSelectedId(entry.id);
   };
 
-  if (layout === "gallery") {
+  if (layout === "gallery" || queryWords.length > 0) {
     return (
-      <View testID={testID} style={{ gap: 12 }}>
+      <View testID={testID} style={{ gap: 8 }}>
         {filtered.map((entry) => {
           const enabled = plugins[entry.id] === true;
           const savedCfg = pluginConfigs?.[entry.id] as MobilePluginConfigWithReuse | undefined;
-          const readiness = resolveAssistantPluginReadiness(entry, enabled, savedCfg, plugins);
-          const autoReuse = resolvePluginAutoReuseState(savedCfg, entry.configFields);
-          const showGalleryReuse = autoReuse.autoReusing && savedCfg?.health?.state !== "error";
-          const coverBadge = resolveSdkCoverBadge(enabled, readiness);
-          const metaLine = builtinCapabilityLabel(entry, readiness) || galleryMetaLine(entry, enabled, readiness, plugins);
-          const actionLabel = galleryActionLabel(enabled, readiness);
-          const cat = galleryCategoryChip(entry);
+          const resolved = resolveCardStatusAndAction(entry, enabled, savedCfg, plugins, assistantContext);
+          const iconName = MOBILE_SDK_ICON_MAP[entry.icon] ?? "puzzle-outline";
 
           return (
-            <View
+            <MobilePluginCompactCard
               key={entry.id}
+              palette={p}
               testID={`mobile-sdk-card-${entry.id}`}
-              style={{
-                borderRadius: 12,
-                borderWidth: 1,
-                borderColor: p.divider,
-                backgroundColor: p.surface,
-                overflow: "hidden",
-              }}
-            >
-              <Pressable
-                testID={`mobile-sdk-params-btn-${entry.id}`}
-                accessibilityRole="button"
-                accessibilityLabel={`${entry.nameZh} ${metaLine} ${actionLabel}`}
-                onPress={() => openDetail(entry)}
-                style={({ pressed }) => ({ opacity: pressed ? 0.92 : 1 })}
-              >
-                <MobilePluginCoverArt
-                  pluginId={entry.id}
-                  kind="sdk"
-                  palette={p}
-                  height={MOBILE_COVER_DEFAULT_HEIGHT}
-                  badgeLabel={coverBadge.label}
-                  badgeActive={coverBadge.active}
-                  badgeTone={coverBadge.tone}
-                />
-                <View style={{ paddingHorizontal: 14, paddingVertical: 12, gap: 4 }}>
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
-                    <Text numberOfLines={1} style={{ fontSize: 14, fontWeight: "700", color: p.ink, flexShrink: 1 }}>
-                      {entry.nameZh}
-                    </Text>
-                    <MaterialCommunityIcons name="check-decagram-outline" size={14} color={p.faint ?? p.muted} />
-                  </View>
-                  <Text numberOfLines={1} style={{ fontSize: 11.5, lineHeight: 16, color: p.faint ?? p.muted }}>
-                    {metaLine}
-                  </Text>
-                  {showGalleryReuse ? (
-                    <View
-                      testID={`mobile-sdk-auto-reuse-badge-${entry.id}`}
-                      style={{ alignSelf: "flex-start", paddingHorizontal: 7, paddingVertical: 2, borderRadius: 999, backgroundColor: p.accentContainer ?? p.surface2, marginTop: 2 }}
-                    >
-                      <Text numberOfLines={1} style={{ fontSize: 10.5, fontWeight: "600", color: p.accentText }}>
-                        {autoReuse.badgeLabel}
-                      </Text>
-                    </View>
-                  ) : null}
-                  <Text numberOfLines={2} style={{ fontSize: 12.5, lineHeight: 18, minHeight: 36, color: p.muted, marginTop: 2 }}>
-                    {entry.summaryZh}
-                  </Text>
-                  <View
-                    style={{
-                      marginTop: 6,
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: queryWords.length > 0 ? "space-between" : "flex-end",
-                      gap: 8,
-                    }}
-                  >
-                    {queryWords.length > 0 ? (
-                      <View
-                        style={{
-                          flexDirection: "row",
-                          alignItems: "center",
-                          gap: 4,
-                          height: 22,
-                          paddingHorizontal: 7,
-                          borderRadius: 4,
-                          borderWidth: 1,
-                          borderColor: p.divider,
-                          backgroundColor: p.surface2,
-                        }}
-                      >
-                        <MaterialCommunityIcons name={cat.icon as never} size={11} color={p.muted} />
-                        <Text numberOfLines={1} style={{ fontSize: 10.5, color: p.muted }}>
-                          {cat.label}
-                        </Text>
-                      </View>
-                    ) : null}
-                    <View
-                      style={{
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 3,
-                        height: 28,
-                        paddingHorizontal: 10,
-                        borderRadius: 6,
-                        borderWidth: 1,
-                        borderColor: p.divider,
-                        backgroundColor: p.surface,
-                      }}
-                    >
-                      <Text style={{ fontSize: 12, fontWeight: "600", color: p.ink }}>{actionLabel}</Text>
-                      <MaterialCommunityIcons name="chevron-right" size={14} color={p.faint ?? p.muted} />
-                    </View>
-                  </View>
-                </View>
-              </Pressable>
-            </View>
+              pressTestID={`mobile-sdk-params-btn-${entry.id}`}
+              iconName={iconName}
+              iconAudience={entry.audience === "shared" ? "shared" : "assistant"}
+              title={entry.nameZh}
+              official
+              statusLabel={resolved.statusLabel}
+              statusTone={resolved.statusTone}
+              statusTestID={resolved.isReuseStatus ? `mobile-sdk-auto-reuse-badge-${entry.id}` : `mobile-sdk-status-badge-${entry.id}`}
+              subtitle={resolved.subtitle}
+              categoryLabel={queryWords.length > 0 ? categoryChipLabel(entry) : undefined}
+              actionLabel={resolved.actionLabel}
+              onPress={() => openDetail(entry)}
+            />
           );
         })}
       </View>
@@ -825,124 +844,73 @@ export function MobileSdkPluginCenter({
         if (items.length === 0) return null;
         return (
           <View key={group.id} testID={`mobile-sdk-group-${group.id}`} style={{ gap: 7 }}>
-            <View style={{ flexDirection: "row", alignItems: "baseline", justifyContent: "space-between", gap: 8 }}>
-              <Text style={{ fontSize: 13, fontWeight: "700", color: p.ink }}>
-                {`${group.labelZh}（${items.length}）`}
-              </Text>
-            </View>
-            <View
-              style={{
-                borderRadius: 12,
-                backgroundColor: p.surface,
-                borderWidth: 1,
-                borderColor: p.divider,
-                overflow: "hidden",
-              }}
-            >
-              {items.map((entry, idx) => {
+            <Text style={{ fontSize: 13, fontWeight: "700", color: p.ink }}>
+              {`${group.labelZh}（${items.length}）`}
+            </Text>
+            <View style={{ gap: 8 }}>
+              {items.map((entry) => {
                 const enabled = plugins[entry.id] === true;
                 const savedCfg = pluginConfigs?.[entry.id] as MobilePluginConfigWithReuse | undefined;
-                const readiness = resolveAssistantPluginReadiness(entry, enabled, savedCfg, plugins);
-                const autoReuse = resolvePluginAutoReuseState(savedCfg, entry.configFields);
-                const showCatalogReuse = autoReuse.autoReusing && savedCfg?.health?.state !== "error";
-                const iconColors = iconTintColors(entry.audience, p);
-                const iconName = (MOBILE_SDK_ICON_MAP[entry.icon] ?? "puzzle-outline") as never;
+                const resolved = resolveCardStatusAndAction(entry, enabled, savedCfg, plugins, assistantContext);
+                const iconName = MOBILE_SDK_ICON_MAP[entry.icon] ?? "puzzle-outline";
                 const depA11y = (entry.requires ?? [])
                   .map((depId) => `联动 ${getOfficialAssistantPluginMeta(depId)?.nameZh ?? depId}`)
                   .join(" ");
 
                 return (
-                  <View
+                  <MobilePluginCompactCard
                     key={entry.id}
+                    palette={p}
                     testID={`mobile-sdk-card-${entry.id}`}
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 10,
-                      paddingHorizontal: 13,
-                      paddingVertical: 11,
-                      borderTopWidth: idx > 0 ? 1 : 0,
-                      borderTopColor: p.divider,
-                    }}
-                  >
-                    <Pressable
-                      testID={`mobile-sdk-params-btn-${entry.id}`}
-                      accessibilityRole="button"
-                      accessibilityLabel={`${entry.nameZh} 参数设置 ${readiness.label} ${depA11y} ${entry.tools.join(" ")}`.trim()}
-                      onPress={() => openDetail(entry)}
-                      style={{ flexDirection: "row", alignItems: "center", gap: 11, flex: 1, minWidth: 0 }}
-                    >
-                      <View
-                        style={{
-                          width: 38,
-                          height: 38,
-                          borderRadius: 10,
-                          backgroundColor: iconColors.bg,
-                          alignItems: "center",
-                          justifyContent: "center",
-                        }}
-                      >
-                        <MaterialCommunityIcons name={iconName} size={19} color={iconColors.fg} />
-                      </View>
-                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                        <View style={{ flexDirection: "row", alignItems: "baseline", gap: 7, flexWrap: "wrap" }}>
-                          <Text numberOfLines={1} style={{ fontSize: 14.5, fontWeight: "600", color: p.ink }}>
-                            {entry.nameZh}
-                          </Text>
-                          <Text style={{ fontSize: 11.5, fontWeight: "600", color: statusInkColor(readiness.tone, p) }}>
-                            {readiness.label}
-                          </Text>
-                          {showCatalogReuse ? (
-                            <Text
-                              testID={`mobile-sdk-auto-reuse-badge-${entry.id}`}
-                              style={{ fontSize: 10.5, fontWeight: "600", color: p.accentText }}
-                            >
-                              {autoReuse.badgeLabel}
+                    pressTestID={`mobile-sdk-params-btn-${entry.id}`}
+                    iconName={iconName}
+                    iconAudience={entry.audience === "shared" ? "shared" : "assistant"}
+                    title={entry.nameZh}
+                    official
+                    statusLabel={resolved.statusLabel}
+                    statusTone={resolved.statusTone}
+                    statusTestID={resolved.isReuseStatus ? `mobile-sdk-auto-reuse-badge-${entry.id}` : `mobile-sdk-status-badge-${entry.id}`}
+                    subtitle={resolved.subtitle}
+                    accessibilityLabel={`${entry.nameZh} 参数设置 ${resolved.statusLabel} ${depA11y} ${entry.tools.join(" ")}`.trim()}
+                    onPress={() => openDetail(entry)}
+                    rightSlot={
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                        {ui?.renderToggle ? (
+                          ui.renderToggle({
+                            value: enabled,
+                            disabled: savingId === entry.id,
+                            label: entry.nameZh,
+                            onChange: (v) => void onTogglePlugin(entry.id, v),
+                          })
+                        ) : (
+                          <Pressable
+                            accessibilityRole="switch"
+                            accessibilityLabel={entry.nameZh}
+                            accessibilityState={{ checked: enabled }}
+                            onPress={() => void onTogglePlugin(entry.id, !enabled)}
+                            style={{
+                              paddingHorizontal: 10,
+                              paddingVertical: 5,
+                              borderRadius: 999,
+                              backgroundColor: enabled ? p.primary : p.surface2,
+                            }}
+                          >
+                            <Text style={{ fontSize: 11.5, fontWeight: "700", color: enabled ? p.onPrimary : p.muted }}>
+                              {enabled ? "已开启" : "已关闭"}
                             </Text>
-                          ) : null}
-                        </View>
-                        <Text numberOfLines={1} style={{ fontSize: 12.5, lineHeight: 17, color: p.muted }}>
-                          {entry.summaryZh}
-                        </Text>
-                      </View>
-                    </Pressable>
-
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                      {ui?.renderToggle ? (
-                        ui.renderToggle({
-                          value: enabled,
-                          disabled: savingId === entry.id,
-                          label: entry.nameZh,
-                          onChange: (v) => void onTogglePlugin(entry.id, v),
-                        })
-                      ) : (
+                          </Pressable>
+                        )}
                         <Pressable
-                          accessibilityRole="switch"
-                          accessibilityLabel={entry.nameZh}
-                          accessibilityState={{ checked: enabled }}
-                          onPress={() => void onTogglePlugin(entry.id, !enabled)}
-                          style={{
-                            paddingHorizontal: 10,
-                            paddingVertical: 5,
-                            borderRadius: 999,
-                            backgroundColor: enabled ? p.primary : p.surface2,
-                          }}
+                          accessibilityRole="button"
+                          accessibilityLabel={`打开 ${entry.nameZh} 详情`}
+                          onPress={() => openDetail(entry)}
+                          hitSlop={6}
                         >
-                          <Text style={{ fontSize: 11.5, fontWeight: "700", color: enabled ? p.onPrimary : p.muted }}>
-                            {enabled ? "已开启" : "已关闭"}
-                          </Text>
+                          <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint ?? p.muted} />
                         </Pressable>
-                      )}
-                      <Pressable
-                        accessibilityRole="button"
-                        accessibilityLabel={`打开 ${entry.nameZh} 详情`}
-                        onPress={() => openDetail(entry)}
-                        hitSlop={6}
-                      >
-                        <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint ?? p.muted} />
-                      </Pressable>
-                    </View>
-                  </View>
+                      </View>
+                    }
+                  />
                 );
               })}
             </View>

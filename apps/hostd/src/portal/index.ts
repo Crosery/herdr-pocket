@@ -43,6 +43,8 @@ import {
   type EgoPageWarmCacheEntry,
 } from "./egoPageWarmup.ts";
 import { OsCaptureDriver, computeCapabilities, linuxDisplayKey, withLinuxUserDisplay, type OsCaptureDeps } from "./osCapture.ts";
+import { formatOpenCuUnresolvedWindowError, isSameOpenCuIdentity, selectOpenCuBackgroundWindow, type OpenCuAppIdentity } from "./openCuWindowResolver.ts";
+import { PortalSingleFlightCoordinator, hasPendingFirstFrameWatcher, makePortalCaptureGeneration, rescueInFlightFirstFrameToWatchers, shouldRestartWindowWatcherOnConfig } from "./portalSingleFlight.ts";
 import { computePortalFrameFingerprint, normalizePortalWatcherTransport, resolvePortalTransportBudget, shouldSkipIdenticalPortalFrame, type PortalWatcherTransport } from "./lowBwProfile.ts";
 import { PORTAL_BACKPRESSURE_RETRY_MS, PORTAL_CAPTURE_BACKPRESSURE_BYTES, PORTAL_RELAY_PRE_ACK_MAX_INFLIGHT, hasRenderablePortalPayload, isPortalVideoMime, resolveWatcherWireSeq, resolveWindowCreditEscapeMs, resolveWindowMaxInflight, shouldPausePortalForBackpressure } from "./watcherFlowControl.ts";
 import { PortalFileTicketStore, bundleHtmlForRelay, listDirectoryForPortal, mimeForFilename, readChunkForRpc } from "./p2pFiles.ts";
@@ -159,9 +161,8 @@ interface PortalWatcher {
   showCursor: boolean;
   binaryFrames?: boolean;
   adaptiveWindow?: boolean;
-  /** Negotiated hardware video codecs advertised by viewer (e.g. `["h264", "hevc"]`). */
   videoCodecs?: Array<"h264" | "hevc">;
-  /** Edge-triggered flag requesting an immediate IDR keyframe on next video frame. */
+  everAcceptedVideo?: boolean;
   pendingKeyframe?: boolean;
   lastNativeSeq?: string;
   lastHash?: string;
@@ -289,9 +290,12 @@ export class PortalManager {
   private computerUseEngine: ComputerUseEngine | null = null;
   private cuLastFrames = new Map<string, PortalFramePayload>();
   private resolvedCuWindowByPortal = new Map<string, RemoteWindowInfo>();
+  private cuIdentityByPortal = new Map<string, OpenCuAppIdentity>();
+  private cuWindowMissCountByPortal = new Map<string, number>();
   private controlEpochByPortal = new Map<string, number>();
   private geometryEpochByPortal = new Map<string, number>();
   private portalConfigEpochByPortal = new Map<string, number>();
+  private captureSingleFlight = new PortalSingleFlightCoordinator();
 
   private nextAiActionStamp(candidate?: number): number {
     const base = Math.max(
@@ -319,7 +323,7 @@ export class PortalManager {
     const next = (map.get(portalId) ?? 1) + 1;
     map.set(portalId, next);
     // Any takeover / resume / stop / window-change immediately fences queued pointer moves.
-    this.inputMoveQueued?.delete(portalId);
+    this.inputMoveQueued?.delete(portalId); this.captureSingleFlight?.invalidate(portalId);
     const item = this.items.get(portalId);
     if (item) item.controlEpoch = next;
     return next;
@@ -333,7 +337,7 @@ export class PortalManager {
     const map = (this.geometryEpochByPortal ??= new Map());
     const next = (map.get(portalId) ?? 1) + 1;
     map.set(portalId, next);
-    this.cuLastFrames?.delete(portalId);
+    this.cuLastFrames?.delete(portalId); this.captureSingleFlight?.invalidate(portalId);
     const item = this.items.get(portalId);
     if (item) {
       item.geometryEpoch = next;
@@ -770,6 +774,11 @@ export class PortalManager {
           upstreamRepoUrl: snap.upstreamRepoUrl,
         };
 
+        const nextIdentity: OpenCuAppIdentity = {
+          ...(snap.targetApp ? { targetApp: snap.targetApp, displayName: snap.targetApp } : {}),
+          ...(snap.targetAppBundleId ? { bundleId: snap.targetAppBundleId } : {}),
+          ...(snap.targetAppPid !== undefined ? { pid: snap.targetAppPid } : {}),
+        };
         const existing = this.items.get(portalId);
         if (!existing) {
           // Do not pop open a blank PiP when an initial desktop session probe (`initialize` / `agent_desktop status`)
@@ -785,6 +794,7 @@ export class PortalManager {
             snap.ownership === "agentWorking" &&
             (!snap.statusText || snap.statusText === "检查虚拟桌面" || snap.statusText === "虚拟桌面未启动");
           if (isBlankStatusProbe) return;
+          this.cuIdentityByPortal.set(portalId, nextIdentity);
           const controlEpoch = this.getControlEpoch(portalId);
           const geometryEpoch = this.getGeometryEpoch(portalId);
           const item: PortalItem = {
@@ -810,34 +820,29 @@ export class PortalManager {
 
         const prevOwnership = existing.computerUse?.ownership;
         const prevWindowId = existing.windowId;
-        const prevTargetApp = existing.computerUse?.targetApp?.trim().toLowerCase() ?? "";
-        const nextTargetApp = snap.targetApp?.trim().toLowerCase() ?? "";
         const cachedWin = this.resolvedCuWindowByPortal.get(portalId);
-        const nextPidMatch = /^pid:(\d+)$/i.exec(nextTargetApp);
-        const nextParsedPid = nextPidMatch ? Number(nextPidMatch[1]) : null;
-        const matchesCachedWin = Boolean(
-          cachedWin &&
-            nextTargetApp &&
-            ((nextParsedPid !== null && Number.isSafeInteger(nextParsedPid) && cachedWin.pid === nextParsedPid) ||
-              cachedWin.appName?.trim().toLowerCase() === nextTargetApp ||
-              cachedWin.bundleId?.trim().toLowerCase() === nextTargetApp ||
-              cachedWin.title?.trim().toLowerCase() === nextTargetApp),
-        );
+        const prevIdentity = this.cuIdentityByPortal.get(portalId) ?? (existing.computerUse?.targetApp ? { targetApp: existing.computerUse.targetApp } : undefined);
         const sameTargetApp =
           existing.computerUse?.mode === snap.mode &&
           existing.computerUse?.platform === snap.platform &&
-          (prevTargetApp === nextTargetApp || matchesCachedWin);
-        // When OpenCU omits `_meta["opencu/window"]` (`snap.windowId === undefined`) while `targetApp`
-        // (or its resolved window alias) is unchanged, preserve the resolved `existing.windowId` instead
-        // of resetting it to `undefined` and thrashing `geometryEpoch++`.
+          isSameOpenCuIdentity(prevIdentity, nextIdentity, cachedWin);
+        const sanitizedNextWindowId =
+          !sameTargetApp && nextWindowId && nextWindowId === prevWindowId && !nextWindowId.startsWith("display:")
+            ? undefined
+            : nextWindowId;
         const effectiveWindowId =
-          nextWindowId ??
+          sanitizedNextWindowId ??
           (sameTargetApp && existing.windowId && !existing.windowId.startsWith("display:")
             ? existing.windowId
             : undefined);
-        if (!sameTargetApp && cachedWin) {
+        if (!sameTargetApp) {
           this.resolvedCuWindowByPortal.delete(portalId);
+          this.cuLastFrames.delete(portalId);
+          this.cuWindowMissCountByPortal.delete(portalId);
+          if (existing.streamError) delete existing.streamError;
+          if (!effectiveWindowId) delete cuState.windowId;
         }
+        this.cuIdentityByPortal.set(portalId, nextIdentity);
         if (effectiveWindowId && !cuState.windowId) {
           cuState.windowId = effectiveWindowId;
         }
@@ -850,8 +855,13 @@ export class PortalManager {
         if (prevOwnership !== cuState.ownership || prevWindowId !== effectiveWindowId) {
           this.bumpControlEpoch(portalId);
         }
-        if (prevWindowId && prevWindowId !== effectiveWindowId) {
+        if (!sameTargetApp || (prevWindowId && prevWindowId !== effectiveWindowId)) {
           this.bumpGeometryEpoch(portalId);
+          for (const [sid, w] of this.streamWatchers) {
+            if (w.portalId !== portalId) continue;
+            w.lastNativeSeq = undefined; w.lastHash = undefined; w.pendingKeyframe = true;
+            this.startWindowWatcherLoop(sid, w);
+          }
         }
         this.emitEvent("updated", existing);
       },
@@ -907,6 +917,8 @@ export class PortalManager {
         const portalId = `ptl-cu-${sessionId}`;
         this.clearPostActionPokes(portalId);
         this.resolvedCuWindowByPortal.delete(portalId);
+        this.cuIdentityByPortal.delete(portalId);
+        this.cuWindowMissCountByPortal.delete(portalId);
         this.cuLastFrames.delete(portalId);
         if (this.items.has(portalId)) {
           this.closePortal(portalId);
@@ -1808,14 +1820,17 @@ export class PortalManager {
           this.syncItemStreamError(item, undefined);
           return { frame: cachedCu, item };
         }
-        if (!item.windowId && item.computerUse.mode !== "agent-desktop" && item.computerUse.targetApp) {
-          const matchedWin = await this.resolveOpenCuBackgroundWindow(item.computerUse.targetApp);
+        const cuId = this.cuIdentityByPortal?.get(portalId) ?? (item.computerUse.targetApp ? { targetApp: item.computerUse.targetApp } : undefined);
+        if (!item.windowId && item.computerUse.mode !== "agent-desktop" && cuId && (cuId.pid !== undefined || cuId.bundleId || cuId.displayName || cuId.targetApp)) {
+          const matchedWin = await this.resolveOpenCuBackgroundWindow(cuId);
           if (isStale?.() || this.items.get(portalId) !== item) return { frame: null, item };
           if (matchedWin && !item.windowId) {
-            this.resolvedCuWindowByPortal.set(portalId, matchedWin);
+            (this.resolvedCuWindowByPortal ??= new Map()).set(portalId, matchedWin);
+            this.cuWindowMissCountByPortal?.delete(portalId);
             item.windowId = matchedWin.id;
             item.computerUse = { ...item.computerUse, windowId: matchedWin.id };
-            this.computerUseEngine?.syncResolvedWindow?.(item.computerUse.sessionId, matchedWin);
+            this.computerUseEngine?.syncResolvedWindow?.(item.computerUse.sessionId, matchedWin, cuId);
+            this.syncItemStreamError(item, undefined);
             item.updatedAt = Date.now();
             this.emitEvent("updated", item);
           }
@@ -1825,21 +1840,33 @@ export class PortalManager {
             this.syncItemStreamError(item, undefined);
             return { frame: cachedCu, item };
           }
+          if (cuId && (cuId.pid !== undefined || cuId.bundleId || cuId.displayName || cuId.targetApp)) {
+            const misses = ((this.cuWindowMissCountByPortal ??= new Map()).get(portalId) ?? 0) + 1;
+            this.cuWindowMissCountByPortal.set(portalId, misses);
+            if (misses >= 2) this.syncItemStreamError(item, formatOpenCuUnresolvedWindowError(cuId));
+          }
           return { frame: null, item };
         }
       }
       const targetWindowId = item.windowId || "screen:0";
       const startGeomEpoch = this.getGeometryEpoch(portalId);
-      const isWindowCaptureStale = () =>
-        Boolean(isStale?.()) ||
-        this.items.get(portalId) !== item ||
-        (item.windowId || "screen:0") !== targetWindowId ||
-        this.getGeometryEpoch(portalId) !== startGeomEpoch;
-      const cap = await this.capture.captureWindow(targetWindowId, opts);
-      if (isWindowCaptureStale()) {
-        return { frame: null, item };
-      }
+      const startControlEpoch = this.getControlEpoch(portalId);
+      const startConfigEpoch = this.getPortalConfigEpoch(portalId);
+      const generation = makePortalCaptureGeneration(targetWindowId, startGeomEpoch, startControlEpoch);
+      const isTargetGenerationValid = () => this.items.get(portalId) === item && (item.windowId || "screen:0") === targetWindowId && this.getGeometryEpoch(portalId) === startGeomEpoch && this.getControlEpoch(portalId) === startControlEpoch;
+      const isWindowCaptureStale = () => Boolean(isStale?.()) || !isTargetGenerationValid();
+      const sf = await (this.captureSingleFlight ??= new PortalSingleFlightCoordinator()).run({
+        portalId, generation, requestedVideoCodec: opts?.preferredVideoCodec,
+        execute: async () => {
+          let c = await this.capture.captureWindow(targetWindowId, opts);
+          if (!c && opts?.preferredVideoCodec && !opts?.skipWarmCache && isTargetGenerationValid()) c = await this.capture.captureWindow(targetWindowId, { ...opts, preferredVideoCodec: undefined, forceKeyframe: undefined });
+          return c;
+        },
+      });
+      if (sf.invalidated || sf.generation !== generation || !isTargetGenerationValid()) return { frame: null, item };
+      const cap = sf.cap;
       if (!cap) {
+        if (isWindowCaptureStale()) return { frame: null, item };
         if (item.computerUse) {
           const cached = this.cuLastFrames.get(portalId);
           if (cached && cached.geometryEpoch === startGeomEpoch) {
@@ -1848,16 +1875,13 @@ export class PortalManager {
           }
         }
         const permNote = await this.capture.checkPermissionNote().catch(() => null);
-        if (isWindowCaptureStale()) {
-          return { frame: null, item };
-        }
+        if (isWindowCaptureStale()) return { frame: null, item };
         this.syncItemStreamError(item, permNote ?? WINDOW_CAPTURE_UNAVAILABLE_FALLBACK);
         return { frame: null, item };
       }
+      if (isWindowCaptureStale() && (cap.unchanged || startConfigEpoch !== this.getPortalConfigEpoch(portalId) || !hasPendingFirstFrameWatcher({ portalId, watchers: this.streamWatchers.values(), frameMime: cap.mime, isKeyframe: Boolean(cap.keyframe) }))) return { frame: null, item };
       this.syncItemStreamError(item, undefined);
-      if (cap.unchanged) {
-        return { frame: null, item, unchanged: true, nativeSeq: cap.nativeSeq };
-      }
+      if (cap.unchanged) return { frame: null, item, unchanged: true, nativeSeq: cap.nativeSeq };
       const isVideoFrame = cap.mime === "video/h264" || cap.mime === "video/hevc";
       const dataStr = opts?.skipBase64 || isVideoFrame ? "" : cap.data || (cap.rawBytes ? cap.rawBytes.toString("base64") : "");
       if (item.computerUse && cap.bounds) {
@@ -1888,56 +1912,19 @@ export class PortalManager {
         at: Date.now(),
       };
       item.updatedAt = frame.at;
+      if (isWindowCaptureStale() || (isVideoFrame && !opts?.preferredVideoCodec && !opts?.skipBase64)) {
+        rescueInFlightFirstFrameToWatchers({ portalId, watchers: this.streamWatchers.values(), frameMime: frame.mime, isKeyframe: Boolean(frame.keyframe), deliver: (w) => this.sendFrameToWatcher(w, frame, false, Boolean(frame.keyframe)) });
+        return { frame: null, item };
+      }
       return { frame, item, nativeSeq: cap.nativeSeq };
     }
     return { frame: null, item };
   }
 
-  private async resolveOpenCuBackgroundWindow(targetApp: string): Promise<RemoteWindowInfo | undefined> {
-    const rawClean = targetApp.trim().toLowerCase();
-    const clean = rawClean.replace(/\.app$/i, "");
-    if (!clean) return undefined;
-    const pidMatch = /^pid:(\d+)$/i.exec(rawClean);
-    const parsedPid = pidMatch ? Number(pidMatch[1]) : null;
-    const hasExactPidTarget = parsedPid !== null && Number.isSafeInteger(parsedPid) && parsedPid > 0;
-    const baseAliases = APP_ALIASES[clean] ?? APP_ALIASES[rawClean] ?? [clean];
-    const aliases = [...new Set([clean, rawClean, ...baseAliases].filter(Boolean))];
+  private async resolveOpenCuBackgroundWindow(targetOrId: string | OpenCuAppIdentity): Promise<RemoteWindowInfo | undefined> {
+    const identity: OpenCuAppIdentity = typeof targetOrId === "string" ? { targetApp: targetOrId } : targetOrId;
     const wins = await this.capture.listWindows().catch(() => []);
-    let best: { win: RemoteWindowInfo; rank: number; area: number } | null = null;
-    for (const w of wins) {
-      if (w.isScreen || !w.id) continue;
-      let rank = 0;
-      if (hasExactPidTarget) {
-        if (typeof w.pid === "number" && w.pid === parsedPid) {
-          rank = 5;
-        }
-      } else {
-        const bundleLower = (w.bundleId ?? "").trim().toLowerCase();
-        const appLower = (w.appName ?? "").trim().toLowerCase().replace(/\.app$/i, "");
-        const titleLower = (w.title ?? "").trim().toLowerCase();
-        if (!bundleLower && !appLower && !titleLower) continue;
-
-        if (bundleLower && aliases.some((a) => bundleLower === a)) {
-          rank = 4;
-        } else if (appLower && aliases.some((a) => appLower === a)) {
-          rank = 3;
-        } else if (titleLower && aliases.some((a) => titleLower === a)) {
-          rank = 2;
-        } else if (
-          (bundleLower && aliases.some((a) => a.length >= 3 && (bundleLower.includes(a) || a.includes(bundleLower)))) ||
-          (appLower && aliases.some((a) => appLower.includes(a) || a.includes(appLower))) ||
-          (titleLower && aliases.some((a) => a.length >= 2 && titleLower.includes(a)))
-        ) {
-          rank = 1;
-        }
-      }
-      if (rank === 0) continue;
-      const area = Math.max(1, (w.bounds?.width ?? 1) * (w.bounds?.height ?? 1));
-      if (!best || rank > best.rank || (rank === best.rank && area > best.area)) {
-        best = { win: w, rank, area };
-      }
-    }
-    return best?.win;
+    return selectOpenCuBackgroundWindow(wins, identity, APP_ALIASES);
   }
 
   private async resolveOpenCuBackgroundWindowId(targetApp: string): Promise<string | undefined> {
@@ -1997,7 +1984,7 @@ export class PortalManager {
     }
     const outSeq = resolveWatcherWireSeq({ prevSentSeq: w.lastSentSeq, sourceSeq: frame.seq, mime: frame.mime });
     const wireFrame = outSeq === frame.seq ? frame : { ...frame, seq: outSeq };
-    w.lastSentAt = now;
+    w.lastSentAt = now; w.watchdog?.recordSample(now);
     w.lastSourceSeq = Math.max(prevSourceSeq, frame.seq);
     w.lastSentSeq = outSeq;
     w.encoderFrames = (w.encoderFrames ?? 0) + 1;
@@ -2340,23 +2327,36 @@ export class PortalManager {
         return { title: item.title };
       }
       const configEpoch = this.bumpPortalConfigEpoch(portalId);
+      const matchedWatchers: PortalWatcher[] = [];
       for (const [streamId, w] of this.streamWatchers) {
-        if (w.portalId !== portalId || w.viewerId !== viewerId) continue;
+        if (w.portalId !== portalId || (viewerId && w.viewerId && w.viewerId !== viewerId)) continue;
+        matchedWatchers.push(w);
         if (typeof input.fps === "number" && Number.isFinite(input.fps)) w.fps = Math.min(480, Math.max(1, Math.round(input.fps)));
         if (typeof input.maxWidth === "number" && Number.isFinite(input.maxWidth)) { w.maxWidth = Math.min(2560, Math.max(480, Math.round(input.maxWidth))); w.effectiveMaxWidth = w.maxWidth; }
         if (typeof input.quality === "number" && Number.isFinite(input.quality)) { w.quality = Math.min(92, Math.max(40, Math.round(input.quality))); w.effectiveQuality = w.quality; }
         if (typeof input.showCursor === "boolean") w.showCursor = input.showCursor;
         if (isPortalQualityMode(ext.qualityMode)) { w.qualityMode = ext.qualityMode; w.refine?.setQualityMode(ext.qualityMode); if (ext.qualityMode === "sharp_hold") w.effectiveMaxWidth = w.maxWidth; }
         if (typeof ext.viewerHidden === "boolean") w.watchdog?.setViewerHidden(ext.viewerHidden);
-        if (Array.isArray(input.videoCodecs)) { w.videoCodecs = input.videoCodecs.filter((c): c is "h264" | "hevc" => c === "h264" || c === "hevc"); w.pendingKeyframe = true; }
-        if (input.keyframe === true) w.pendingKeyframe = true;
+        if (Array.isArray(input.videoCodecs)) {
+          w.videoCodecs = input.videoCodecs.filter((c): c is "h264" | "hevc" => c === "h264" || c === "hevc");
+          if (w.videoCodecs.length === 0 && w.lastSentSeq > 0) w.everAcceptedVideo = false;
+          w.pendingKeyframe = true; w.watchdog?.setViewerHidden(false);
+        }
+        if (input.keyframe === true) { w.pendingKeyframe = true; w.watchdog?.setViewerHidden(false); }
         w.slowStreak = 0; w.fastStreak = 0; resetMotionSample(w); w.lastHash = undefined; w.lastNativeSeq = undefined; w.microThrottle?.reset();
-        if (item.kind === "window") this.startWindowWatcherLoop(streamId, w);
+        const dimOrQualityChanged = typeof input.maxWidth === "number" || typeof input.quality === "number";
+        if (dimOrQualityChanged) this.captureSingleFlight?.invalidate(portalId);
+        const curGen = makePortalCaptureGeneration(item.windowId || "screen:0", this.getGeometryEpoch(portalId), this.getControlEpoch(portalId));
+        if (item.kind === "window" && shouldRestartWindowWatcherOnConfig({ hasSentAnyFrame: w.lastSentSeq > 0, hasInFlightCapture: this.captureSingleFlight?.hasInFlight(portalId, curGen) ?? false, dimensionsOrQualityChanged: dimOrQualityChanged })) this.startWindowWatcherLoop(streamId, w);
         else if (item.kind === "browser") { w.pumpGen = (w.pumpGen ?? 0) + 1; this.syncBestBrowserScreencastConfig(portalId); }
       }
       if (item.kind === "browser") {
         const prevLiveSeq = this.resolveBrowserSession(portalId)?.getLatestFrame()?.seq ?? 0;
-        void this.captureFrame(portalId, undefined, () => this.getPortalConfigEpoch(portalId) !== configEpoch || ![...this.streamWatchers.values()].some((w) => w.portalId === portalId) || (this.resolveBrowserSession(portalId)?.getLatestFrame()?.seq ?? 0) > prevLiveSeq).catch(() => {});
+        const isStale = () => this.getPortalConfigEpoch(portalId) !== configEpoch || ![...this.streamWatchers.values()].some((w) => w.portalId === portalId) || (!input.keyframe && (this.resolveBrowserSession(portalId)?.getLatestFrame()?.seq ?? 0) > prevLiveSeq);
+        void this.captureFrame(portalId, undefined, isStale).then(({ frame }) => {
+          if (!frame || isStale()) return;
+          for (const w of matchedWatchers) this.sendFrameToWatcher(w, frame, false, Boolean(input.keyframe));
+        }).catch(() => {});
       }
       return { title: item.title };
     }
@@ -2538,7 +2538,7 @@ export class PortalManager {
       showCursor,
       ...(params.binaryFrames ? { binaryFrames: true } : {}),
       ...(params.adaptiveWindow ? { adaptiveWindow: true } : {}),
-      ...(videoCodecs?.length ? { videoCodecs, pendingKeyframe: true } : {}),
+      ...(videoCodecs?.length ? { videoCodecs, everAcceptedVideo: true, pendingKeyframe: true } : {}),
       ...(params.getBufferedBytes ? { getBufferedBytes: params.getBufferedBytes } : {}),
       lastSentSeq: 0,
       lastAckedSeq: 0,
@@ -2602,7 +2602,7 @@ export class PortalManager {
         if (this.streamWatchers.get(streamId) !== entry) return;
         const curItem = this.items.get(pid);
         if (!curItem || curItem.streamError) return;
-        tickPortalWatcherPulse(pid, entry, curItem);
+        tickPortalWatcherPulse(pid, entry, curItem, Date.now(), this.captureSingleFlight?.inFlightElapsedMs(pid) ?? 0);
       }, PORTAL_HEARTBEAT_MS);
       entry.heartbeatTimer.unref?.();
     }

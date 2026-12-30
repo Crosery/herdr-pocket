@@ -21,6 +21,14 @@ import {
 } from "@herdr-pocket/protocol";
 import type { ConnectorSecretRecord, DingtalkConnectorSecret } from "./configstore.ts";
 import {
+  emitBridgeTurnError,
+  emitBridgeTurnSilent,
+  enqueueBridgeOutbound,
+  resolveBridgeReplyDisposition,
+  trackBridgeChatTurn,
+  type BridgeRawReply,
+} from "./bridgeReplySemantics.ts";
+import {
   generatePairingCode,
   normalizePairingCandidate,
   splitFeishuReplyChunks,
@@ -101,7 +109,7 @@ export interface DingtalkBridgeDeps {
     connectorId: string,
     patch: { botName?: string; ownerPaired?: boolean },
   ) => void;
-  askAssistant: (req: DingtalkBridgeInboundRequest) => Promise<string>;
+  askAssistant: (req: DingtalkBridgeInboundRequest) => Promise<BridgeRawReply>;
   onStateChanged?: () => void;
   onEvent?: (level: "info" | "warn" | "error", msg: string, data?: Record<string, unknown>) => void;
   apiBaseOverride?: string;
@@ -149,6 +157,7 @@ export class DingtalkBridgeManager {
   private readonly runtimes = new Map<string, ManagedDingtalkRuntime>();
   private readonly seenMessageIds = new Map<string, number>();
   private readonly chatQueues = new Map<string, Promise<void>>();
+  private readonly outboundQueues = new Map<string, Promise<void>>();
   private readonly noticeCooldowns = new Map<string, number>();
   private activeInbound = 0;
   private queuedInbound = 0;
@@ -208,6 +217,7 @@ export class DingtalkBridgeManager {
     for (const rt of this.runtimes.values()) this.stopRuntime(rt);
     this.runtimes.clear();
     this.chatQueues.clear();
+    this.outboundQueues.clear();
   }
 
   private clearTimers(rt: ManagedDingtalkRuntime): void {
@@ -964,91 +974,66 @@ export class DingtalkBridgeManager {
     },
   ): void {
     const queueKey = `${rt.connectorId}:${turn.conversationId}`;
-    const prev = this.chatQueues.get(queueKey) ?? Promise.resolve();
-    const next = prev
-      .catch(() => {})
-      .then(async () => {
-        if (this.closed) return;
-        const acquired = await this.acquireSlot();
-        if (!acquired) {
-          if (turn.sessionWebhook) {
-            await this.postSessionWebhook(
-              rt,
-              turn.sessionWebhook,
-              "现在同时处理的消息太多了，稍等几秒再发给我试试。",
-            ).catch(() => {});
-          }
-          return;
+    trackBridgeChatTurn(this.chatQueues, queueKey, async () => {
+      if (this.closed) return;
+      const acquired = await this.acquireSlot();
+      if (!acquired) {
+        if (turn.sessionWebhook) {
+          await enqueueBridgeOutbound(this.outboundQueues, queueKey, () =>
+            this.postSessionWebhook(rt, turn.sessionWebhook!, "现在同时处理的消息太多了，稍等几秒再发给我试试。"),
+          ).catch(() => {});
         }
-        if (this.closed) {
-          this.releaseSlot();
-          return;
-        }
-        try {
-          const cleanSender =
-            !(turn.isOwner && !turn.isGroup) &&
-            turn.senderName &&
-            !isOpaqueProtocolSender(turn.senderName)
-              ? turn.senderName
-              : undefined;
-          const replyText = await this.deps.askAssistant({
+        return;
+      }
+      if (this.closed) {
+        this.releaseSlot();
+        return;
+      }
+      try {
+        const cleanSender =
+          !(turn.isOwner && !turn.isGroup) &&
+          turn.senderName &&
+          !isOpaqueProtocolSender(turn.senderName)
+            ? turn.senderName
+            : undefined;
+        const rawReply = await this.deps.askAssistant({
+          connectorId: rt.connectorId,
+          channelLabel: rt.label || "钉钉",
+          senderId: turn.senderId,
+          ...(cleanSender ? { senderName: cleanSender } : {}),
+          isOwner: turn.isOwner,
+          conversationId: turn.conversationId,
+          isGroup: turn.isGroup,
+          messageId: turn.messageId,
+          text: turn.text,
+          origin: {
+            channel: "dingtalk",
+            chatType: turn.isGroup ? "group" : "dm",
+            ...(cleanSender ? { sender: cleanSender } : {}),
+            senderId: turn.senderId,
+            threadId: turn.conversationId,
+            externalMessageId: turn.messageId,
             connectorId: rt.connectorId,
             channelLabel: rt.label || "钉钉",
-            senderId: turn.senderId,
-            ...(cleanSender ? { senderName: cleanSender } : {}),
-            isOwner: turn.isOwner,
-            conversationId: turn.conversationId,
-            isGroup: turn.isGroup,
-            messageId: turn.messageId,
-            text: turn.text,
-            origin: {
-              channel: "dingtalk",
-              chatType: turn.isGroup ? "group" : "dm",
-              ...(cleanSender ? { sender: cleanSender } : {}),
-              senderId: turn.senderId,
-              threadId: turn.conversationId,
-              externalMessageId: turn.messageId,
-              connectorId: rt.connectorId,
-              channelLabel: rt.label || "钉钉",
-              direction: "inbound",
-            },
-          });
-          const reply = replyText || "收到，但这次没生成可显示的回复。";
-          if (turn.sessionWebhook) {
-            await this.postSessionWebhook(rt, turn.sessionWebhook, reply);
-          } else {
-            await this.sendOutbound({
-              text: reply,
-              threadId: turn.conversationId,
-              chatType: turn.isGroup ? "group" : "dm",
-              connectorId: rt.connectorId,
-            });
-          }
-          this.deps.onEvent?.("info", "dingtalk turn replied", {
-            connectorId: rt.connectorId,
-            conversationId: turn.conversationId.slice(-8),
-          });
-        } catch (err) {
-          this.deps.onEvent?.("error", "dingtalk turn failed", {
-            connectorId: rt.connectorId,
-            error: (err as Error).message,
-          });
-          if (turn.sessionWebhook) {
-            await this.postSessionWebhook(
-              rt,
-              turn.sessionWebhook,
-              "消息收到了，但助理暂时没能回复，请稍后再试。",
-            ).catch(() => {});
-          }
-        } finally {
-          this.releaseSlot();
+            direction: "inbound",
+          },
+        });
+        const disposition = resolveBridgeReplyDisposition(rawReply);
+        if (disposition.kind !== "reply") {
+          emitBridgeTurnSilent(this.deps.onEvent, "dingtalk", disposition, { connectorId: rt.connectorId, conversationId: turn.conversationId.slice(-8) });
+          return;
         }
-      })
-      .finally(() => {
-        if (this.chatQueues.get(queueKey) === next) {
-          this.chatQueues.delete(queueKey);
-        }
-      });
-    this.chatQueues.set(queueKey, next);
+        await enqueueBridgeOutbound(this.outboundQueues, queueKey, async () => {
+          if (this.closed) return;
+          if (turn.sessionWebhook) await this.postSessionWebhook(rt, turn.sessionWebhook, disposition.text);
+          else await this.sendOutbound({ text: disposition.text, threadId: turn.conversationId, chatType: turn.isGroup ? "group" : "dm", connectorId: rt.connectorId });
+          this.deps.onEvent?.("info", "dingtalk turn replied", { connectorId: rt.connectorId, conversationId: turn.conversationId.slice(-8) });
+        });
+      } catch (err) {
+        emitBridgeTurnError(this.deps.onEvent, "dingtalk", err, { connectorId: rt.connectorId, conversationId: turn.conversationId.slice(-8) });
+      } finally {
+        this.releaseSlot();
+      }
+    });
   }
 }

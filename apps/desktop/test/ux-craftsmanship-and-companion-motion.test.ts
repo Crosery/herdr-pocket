@@ -127,9 +127,25 @@ test("UX-CRAFT-03: Calendar New/Edit Task modal uses generous width and optional
   assert.equal(badCreated.triggerAssistant, undefined);
 
   // Explicit switch state prevents Backspace inside custom field from unmounting editor
+  const detailScheduleSrc = readFileSync(
+    resolve(DESKTOP_ROOT, "src/components/taskboard/TaskDetailScheduleCard.tsx"),
+    "utf8",
+  );
+  const detailTxSrc = readFileSync(
+    resolve(DESKTOP_ROOT, "src/lib/taskDetailTransaction.ts"),
+    "utf8",
+  );
   assert.match(taskBoardSrc, /const \[newRangeEnabled, setNewRangeEnabled\]/);
-  assert.match(taskBoardSrc, /const \[detailRangeEnabled, setDetailRangeEnabled\]/);
-  assert.match(taskBoardSrc, /commitEmpty\?: boolean/);
+  assert.ok(
+    /const \[detailRangeEnabled, setDetailRangeEnabled\]/.test(taskBoardSrc) ||
+      /const detailRangeEnabled\s*=/.test(detailScheduleSrc),
+    "TaskBoardView or extracted TaskDetailScheduleCard must retain explicit detailRangeEnabled switch state",
+  );
+  assert.ok(
+    /commitEmpty\?: boolean/.test(taskBoardSrc) ||
+      (/rangeEnabled:\s*boolean/.test(detailTxSrc) && /dirtyProps/.test(detailTxSrc)),
+    "TaskBoardView or taskDetailTransaction must preserve explicit schedule switch state across empty edits",
+  );
 });
 
 test("UX-CRAFT-04: Message-reactive companion expressions, full-color MP4 pack, and safe swappable custom clips", () => {

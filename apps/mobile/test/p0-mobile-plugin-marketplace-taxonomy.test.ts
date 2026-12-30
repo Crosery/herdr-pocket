@@ -74,7 +74,12 @@ const STUBS: Record<string, string> = {
   `,
   "expo-router": `
     import React from "react";
-    export const Stack = { Screen: () => null };
+    export const Stack = {
+      Screen: (props) => {
+        const left = typeof props?.options?.headerLeft === "function" ? props.options.headerLeft() : null;
+        return left ? React.createElement("div", { "data-rn": "StackHeader" }, left) : null;
+      },
+    };
     export const router = { push: (to) => { globalThis.__hpBeta5PushedRoutes.push(String(to)); } };
     export const useLocalSearchParams = () => globalThis.__hpBeta5SearchParams || {};
     export const useFocusEffect = () => {};

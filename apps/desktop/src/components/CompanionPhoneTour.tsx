@@ -13,7 +13,8 @@ import { overlayStore } from "./PocketUI";
 import { queryVisibleTarget, TutorialCoach, type ResolvedStepView } from "./TutorialCoach";
 
 const ear = '[data-tour="companion-ear"]';
-const teammate = '[data-testid="assistant-party-member"]';
+const switchTrigger = '[data-testid="phone-switch-trigger"]';
+const switchBack = '[data-testid="phone-switch-back"]';
 const island = '[data-testid="assistant-phone-island"]';
 const partnerTab = '[data-testid="assistant-phone-tab-partners"]';
 const contact = '[data-testid="phone-contact-row"]';
@@ -46,7 +47,7 @@ interface PhoneTourProps {
 
 export function CompanionPhoneTour({ mode, mobileLayout = false, mobileTab = "assistant", onComplete, onSkip }: PhoneTourProps) {
   const [step, setStep] = useState<CompanionTourStep>("open");
-  const [rail, setRail] = useState({ available: false, teammate: false });
+  const [rail, setRail] = useState({ available: false, teammate: false, choosing: false });
   const [fitting, setFitting] = useState<"ready" | "preview" | "cancelled">("ready");
   const phone = assistantPhoneStore.use(s => s);
   const nav = phoneNavigationStore.use(s => s);
@@ -85,13 +86,19 @@ export function CompanionPhoneTour({ mode, mobileLayout = false, mobileTab = "as
     if (server !== initialServer.current || mobileLayout !== entry.current.mobileLayout) onSkip();
   }, [server, mobileLayout, onSkip]);
 
-  // The member rail is unmounted while the phone is open; retain the last real availability.
+  // There is exactly one entry outside the phone. Only offer the identity
+  // walkthrough after a real chooser becomes available inside the phone.
   useLayoutEffect(() => {
-    if (phone.open) return;
     const scan = () => {
-      const available = !!queryVisibleTarget([ear]);
-      const member = !!queryVisibleTarget([teammate]);
-      setRail(prev => prev.available === available && prev.teammate === member ? prev : { available, teammate: member });
+      const entryVisible = !!queryVisibleTarget([ear]);
+      const hasChooser = !!queryVisibleTarget([switchTrigger]);
+      const choosing = !!queryVisibleTarget([switchBack]);
+      setRail(prev => {
+        const available = phone.open ? prev.available : entryVisible;
+        const teammate = phone.open ? hasChooser : prev.teammate;
+        return prev.available === available && prev.teammate === teammate && prev.choosing === choosing
+          ? prev : { available, teammate, choosing };
+      });
     };
     scan();
     const observer = new MutationObserver(scan);
@@ -114,25 +121,26 @@ export function CompanionPhoneTour({ mode, mobileLayout = false, mobileTab = "as
     if (!next) return;
     setFitting("ready");
     cancelPhoneSkinTryOn();
-    if (next === "open" || next === "switch") presentRail();
+    if (next === "open") presentRail();
     else openPhone("messages");
     setStep(next);
   };
   const describe = (): ResolvedStepView => {
     const base = { id: "phone-" + current, badge: "助理的手机", icon: Smartphone, triggered: false, pad: 3 };
-    if (!rail.available) return { ...base, title: "当前布局未显示小队挂耳", selectors: [],
+    if (!rail.available) return { ...base, title: "当前布局未显示手机入口", selectors: [],
       body: "可以在电脑的助理页重温这段操作。", actionHint: "先回到原来的页面" };
-    if (current !== "open" && current !== "switch" && !phone.open) return {
+    if (current !== "open" && !phone.open) return {
       ...base, title: "手机已收起", selectors: [ear],
       body: "可以重新点挂耳继续，也可以直接退出。", actionHint: "退出后回到原来的页面",
     };
-    if (current === "open" || current === "switch") {
-      const change = current === "switch";
-      return { ...base, icon: change ? Users : Smartphone, title: change ? "换一位助理" : "打开助理的手机",
-        body: change ? "点另一位助理的头像，只切换这部手机。主对话和草稿不会随之切换。" : "点侧边的头像，看看助理的消息和状态。不会替你发送消息。",
-        triggered: phone.open, selectors: phone.open ? [island, shell] : [change ? teammate : ear],
-        actionHint: phone.open ? "手机已打开，点下一步继续" : change ? "点亮起的队友头像" : "点一下亮起的挂耳" };
-    }
+    if (current === "open") return { ...base, title: "打开助理的手机",
+      body: "点侧边的手机入口，看看助理的消息和状态。不会替你发送消息。",
+      triggered: phone.open, selectors: phone.open ? [island, shell] : [ear],
+      actionHint: phone.open ? "手机已打开，点下一步继续" : "点一下亮起的手机入口" };
+    if (current === "switch") return { ...base, icon: Users, title: "切换手机里的助理",
+      body: "点顶部的名字可以查看其他助理和未读消息。换一部手机不会切换主对话或清空草稿。",
+      triggered: rail.choosing, selectors: [rail.choosing ? switchBack : switchTrigger],
+      actionHint: rail.choosing ? "点返回，或继续下一步" : "点顶部的助理名字" };
     if (current === "receipt") return { ...base, icon: Activity, title: live ? "看看助理正在做什么" : "查看一条回执",
       body: live ? "顶部显示这位助理当前的处理状态。" : "这条会话已有发送回执，无需打开对话。",
       selectors: live ? [island] : receipt ? ['[data-testid="assistant-phone-row-' + CSS.escape(receipt.id) + '"]'] : [],

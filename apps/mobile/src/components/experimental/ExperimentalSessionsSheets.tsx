@@ -78,9 +78,12 @@ export function ExperimentalSessionsScopeSheet({
   hostCounts,
   hostFilter,
   grouping,
+  projectCount = 0,
+  activeProject = null,
   onSelectHost,
   onManageHost,
   onSelectGrouping,
+  onOpenProjectPicker,
 }: {
   visible: boolean;
   onDismiss: () => void;
@@ -90,9 +93,12 @@ export function ExperimentalSessionsScopeSheet({
   hostCounts: Readonly<Record<string, number>>;
   hostFilter: string | null;
   grouping: string;
+  projectCount?: number;
+  activeProject?: string | null;
   onSelectHost: (hostId: string | null) => void;
   onManageHost: (host: Device) => void;
   onSelectGrouping: (grouping: "status" | "space") => void;
+  onOpenProjectPicker?: () => void;
 }) {
   const p = usePalette();
   return (
@@ -200,6 +206,42 @@ export function ExperimentalSessionsScopeSheet({
             })}
           </View>
         </View>
+
+        {onOpenProjectPicker && projectCount > 0 ? (
+          <View style={{ gap: 6 }}>
+            <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.muted, paddingHorizontal: 2 }}>按项目定位</Text>
+            <View style={[styles.sheetCard, { backgroundColor: p.surface2, borderColor: p.divider }]}>
+              <Pressable
+                testID="experimental-scope-project-picker"
+                accessibilityRole="button"
+                accessibilityLabel={activeProject ? `当前项目 ${activeProject}，点按切换项目` : `按项目定位，共 ${projectCount} 个项目`}
+                onPress={() => {
+                  onDismiss();
+                  onOpenProjectPicker();
+                }}
+                style={({ pressed }) => [styles.scopeRowMain, { backgroundColor: pressed ? p.surface3 : "transparent" }]}
+              >
+                <MaterialCommunityIcons name="folder-outline" size={18} color={activeProject ? p.accentText : p.muted} />
+                <View style={{ flex: 1, minWidth: 0 }}>
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      fontFamily: activeProject ? fonts.bodyBold : fonts.bodySemi,
+                      fontSize: 14.5,
+                      color: activeProject ? p.accentText : p.ink,
+                    }}
+                  >
+                    {activeProject ?? `全部项目 (${projectCount})`}
+                  </Text>
+                  <Text style={{ fontSize: 12, color: p.muted }}>
+                    {activeProject ? "点击切换或清除项目筛选" : "快速搜索并只看指定项目会话"}
+                  </Text>
+                </View>
+                <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint} />
+              </Pressable>
+            </View>
+          </View>
+        ) : null}
 
         <View style={{ gap: 6 }}>
           <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.muted, paddingHorizontal: 2 }}>列表分组</Text>
@@ -425,7 +467,7 @@ export function ExperimentalHostManageSheet({
           <RowDivider />
           <Row
             icon="qrcode-scan"
-            title="重新配对 / 添加设备"
+            title="重新配对 / 扫一扫"
             sub="扫码加入或管理已配对设备"
             onPress={() => {
               onDismiss();

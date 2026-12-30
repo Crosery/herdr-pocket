@@ -186,7 +186,13 @@ test("reconcileAttentionSnapshot emits systemAlerts for approval, error, and sho
     tracker,
     seed.items,
     [
-      makeAgent({ key: "d1/a1", status: "blocked", statusKind: "permission", statusNote: "Allow bash?" }),
+      makeAgent({
+        key: "d1/a1",
+        status: "blocked",
+        statusKind: "permission",
+        statusNote: "Allow bash?",
+        interaction: { kind: "permission", source: "terminal", prompt: "Allow bash?" },
+      }),
       makeAgent({ key: "d1/a2", status: "idle", errored: true, statusNote: "API 502" }),
       makeAgent({ key: "d1/a3", status: "done", updatedAt: 22_000 }),
     ],

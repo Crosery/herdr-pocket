@@ -300,11 +300,8 @@ export function auditGeometry({ width, height, bar, center, items, docking, tabs
 
 // Sample only the requested surface (or its actual dialog shell), never a spinner, hover, or child button.
 // Start before mouse-down so a transient nested modal cannot be missed by the eventual DOM check.
-export function observeInteraction(selector, modal = ".pk-modal,.pk-dialog", phoneOrigin) {
-  // On narrow stages management starts inside the phone. Exclude that specific pre-existing
-  // sheet, never newly mounted dialogs; the final drawer must still have zero modals.
-  const departing = phoneOrigin && document.querySelector(phoneOrigin)?.closest(".ap-modal-sheet");
-  let modalAdded = [...document.querySelectorAll(modal)].filter(el => el !== departing).length;
+export function observeInteraction(selector, modal = ".pk-modal,.pk-dialog") {
+  let modalAdded = document.querySelectorAll(modal).length;
   const observe = records => {
     for (const record of records) {
       for (const node of record.addedNodes) if (node.nodeType === Node.ELEMENT_NODE) {
@@ -490,7 +487,7 @@ export function auditAssistantNavigation({ bar, center, tabs, avatar, safeTrack,
   const midpoint = r => (r.left + r.right) / 2;
   const width = r => r.right - r.left;
   if (docking) {
-    if (tabs.length < 3 || tabs.length > 4) throw new Error(`Expected 3 or 4 assistant icon tabs, got ${tabs.length}`);
+    if (tabs.length !== 3) throw new Error(`Expected three assistant icon tabs, got ${tabs.length}`);
     for (const [index, tab] of tabs.entries()) {
       if (!tab.hit) throw new Error("obstructed assistant tab");
       if (tab.clipped || tab.left < center.left - 0.5 || tab.right > center.right + 0.5 || tab.top < center.top - 0.5 || tab.bottom > center.bottom + 0.5 ||
@@ -606,7 +603,7 @@ async function exercise(send, url, { server, probes }, dir, report) {
     for (const type of ["keyDown", "keyUp"]) await send("Input.dispatchKeyEvent", { type, key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });
     await settle();
   };
-  const click = async (label, selector, expected, { motion, panel, overlay, title, workbench, phoneHandoff } = {}) => {
+  const click = async (label, selector, expected, { motion, panel, overlay, title, workbench } = {}) => {
     const point = await until(`${label} button ${selector}`, () => evaluate(`(${measure})(${JSON.stringify(selector)})`));
     if (!point.hit || point.clipped || point.left < 0 || point.top < 0 || point.right > width || point.bottom > height)
       throw new Error(`Cannot click ${label}: ${JSON.stringify(point)}`);
@@ -614,7 +611,7 @@ async function exercise(send, url, { server, probes }, dir, report) {
     if (title && !point.text.includes(title)) report.violations.push(`${label}: expected label ${title}, got ${point.text}`);
     const { x, y } = point;
     const entry = { label, selector, x, y };
-    if (motion || panel) await evaluate(`(${observeInteraction})(${JSON.stringify(motion ?? null)}, undefined, ${JSON.stringify(phoneHandoff ? selector : null)})`);
+    if (motion || panel) await evaluate(`(${observeInteraction})(${JSON.stringify(motion ?? null)})`);
     await send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
     for (const type of ["mousePressed", "mouseReleased"]) {
       await send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
@@ -622,7 +619,7 @@ async function exercise(send, url, { server, probes }, dir, report) {
     report.clicks.push(entry);
     await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0 });
     const modal = ".pk-modal,.pk-dialog";
-    await until(`${label} state change`, () => evaluate(panel && !phoneHandoff ? `(${expected}) || ${visible(modal)}` : expected));
+    await until(`${label} state change`, () => evaluate(panel ? `(${expected}) || ${visible(modal)}` : expected));
     await settle();
     entry.changed = await evaluate(expected);
     if (motion || panel) Object.assign(entry, await evaluate("window.finishQaProbe()"));
@@ -733,6 +730,7 @@ async function exercise(send, url, { server, probes }, dir, report) {
   const { identifier } = await send("Page.addScriptToEvaluateOnNewDocument", { source: `(${bootstrap})('${server}', '${theme}')` });
   try {
     await send("Page.navigate", { url });
+    await until("demo document committed", () => evaluate(`location.href === ${JSON.stringify(url)}`));
     const entry = byId("mode-switch-assistant");
     await until("desktop demo", () => shown(entry));
     await settle();
@@ -873,7 +871,7 @@ async function exercise(send, url, { server, probes }, dir, report) {
       const banned = ['\u8fde\u63a5\u5668', '\u5b9a\u65f6\u4e0e\u8fde\u63a5', '\u5de5\u5177\u7bb1', '\u914d\u7f6e'].filter(w => text.includes(w));
       return { labels, hasUglySleeping, removedClutter, banned };
     })()`);
-    if (navCheck.labels.slice(0, 3).join("/") !== "对话/记忆/能力") throw new Error(`Unexpected switcher icon tabs: ${navCheck.labels.join("/")}`);
+    if (navCheck.labels.join("/") !== "对话/记忆/能力") throw new Error(`Unexpected switcher icon tabs: ${navCheck.labels.join("/")}`);
     if (navCheck.hasUglySleeping) throw new Error("Removed sidebar-sleeping-sessions reappeared");
     if (navCheck.removedClutter.length) throw new Error(`Removed topbar clutter reappeared: ${navCheck.removedClutter.join(", ")}`);
     if (navCheck.banned.length) throw new Error(`Retired UI wording visible: ${navCheck.banned.join(", ")}`);
@@ -887,6 +885,16 @@ async function exercise(send, url, { server, probes }, dir, report) {
     if (await shown(profile)) await click("hide profile", toggle, `!${visible(profile)}`);
     await click("show profile", toggle, visible(profile), { motion: profile });
     await shot("profile");
+    const toolsToggle = `${profile} ${byId("dot-utility-toggle")}`;
+    const toolsKey = `${profile} ${byId("dot-edit-profile-btn")}`;
+    const openProfileTools = async label => {
+      if (!await shown(toolsKey)) await click(label, toolsToggle, visible(toolsKey));
+    };
+    if (await shown(toolsKey)) throw new Error("Profile tools must not crowd the team on first open");
+    await openProfileTools("open profile tools");
+    await shot("profile-tools");
+    await click("collapse profile tools", toolsToggle, `!${visible(toolsKey)}`);
+    await openProfileTools("reopen profile tools");
     const edit = `${profile} ${byId("dot-edit-profile-btn")}`;
     const editor = `${profile} ${byId("dot-profile-editor")}`;
     const picker = byId("assistant-avatar-picker-modal");
@@ -948,6 +956,7 @@ async function exercise(send, url, { server, probes }, dir, report) {
       await shot(label);
     };
     if (!await shown(profile)) await click("open profile for memories", toggle, visible(profile), { motion: profile });
+    await openProfileTools("show tools for memories");
     await checkMemories("profile-memories", `${profile} ${byId("dot-quick-memories")}`, true);
     await click("hide profile after memories", toggle, `!${visible(profile)} && ${visible(ear)}`);
 
@@ -966,11 +975,12 @@ async function exercise(send, url, { server, probes }, dir, report) {
     await click("collapse messages", byId("assistant-phone-collapse-btn"), `(${phoneClosed}) && ${visible(ear)}`);
 
     await click("open profile for subscriptions", toggle, visible(profile), { motion: profile });
+    await openProfileTools("show tools for subscriptions");
     await openPhonePage("phone-subscriptions", `${profile} ${byId("dot-subscriptions-btn")}`, phoneSubscriptions, activeTab(sourcesTab));
-    await click("header-subscriptions", `${phoneSubscriptions} ${byId("assistant-phone-manage-subscriptions")}`,
-      `(${phoneClosed}) && ${visible(subscriptions)}`, { panel: subscriptions, motion: drawer, phoneHandoff: true });
-    await shot("header-subscriptions");
-    await closePanel("header subscriptions");
+    // The phone remains self-contained. The creation forms are checked in the phone below.
+    if (await evaluate(`document.querySelector('${sourceHub} .phone-source-heading button, ${sourceHub} a') !== null`))
+      throw new Error("Phone sources must not launch desktop management or a link");
+    await click("return from phone subscriptions", byId("phone-command-back"), `(${phoneClosed}) && ${visible(ear)}`);
     if (await shown(profile)) await click("hide profile again", toggle, `!${visible(profile)}`);
     if (!await shown(ear)) throw new Error("Missing collapsed assistant phone rail");
     await checkMemories("memories", memoriesBtn, false);
@@ -986,25 +996,26 @@ async function exercise(send, url, { server, probes }, dir, report) {
       await click(`enable ${id}`, preset(id), enabled(id));
     }
     await shot("abilities");
-    const panels = [
-      ["subscriptions", "消息订阅", "assistant-space-tab-subscriptions", subscriptions, "assistant-add-source-btn", "assistant-add-source-inline"],
-      ["social", "连接", "assistant-space-tab-connectors", byId("assistant-connector-space"), "social-account-add-btn", "social-account-inline-form"],
-      ["tools", "办事工具", "assistant-tools-open-btn", byId("assistant-tools-panel")],
-    ];
-    for (const [label, title, id, panel, add, form] of panels) {
-      if (!await shown(abilities)) await openPanel(`abilities for ${label}`, abilitiesBtn, abilities);
-      const button = `${abilities} ${byId(id)}`;
-      if (!await shown(button)) { report.violations.push(`missing ${title} (${id})`); continue; }
-      if (await openPanel(label, button, panel, title, `${drawer} .v3-dot-drawer-stage`)) {
-        await shot(label);
-        if (add && form) {
-          const addButton = `${panel} ${byId(add)}`;
-          if (!await shown(addButton)) report.violations.push(`missing inline action ${add}`);
-          else if (await click(`add-${label}`, addButton, visible(byId(form)), { panel: byId(form) })) await shot(`add-${label}`);
-        }
+    for (const [label, shortcut, add, panel, form] of [
+      ["subscriptions", "assistant-space-tab-subscriptions", "phone-add-subscription", subscriptions, "assistant-add-source-inline"],
+      ["social", "assistant-space-tab-connectors", "phone-add-connection", byId("assistant-connector-space"), "social-account-inline-form"],
+    ]) {
+      await openPhonePage(label, `${abilities} ${byId(shortcut)}`, sourceHub, activeTab(sourcesTab));
+      await openPhonePage(`setup-${label}`, byId(add), panel);
+      if (label === "social") {
+        await openPhonePage("manual-connection", byId("social-account-add-btn"), byId(form));
       }
-      await closePanel(label);
+      if (!await shown(`${byId("phone-source-setup")} ${panel} ${byId(form)}`))
+        throw new Error(`${label} form escaped its phone`);
+      if (await evaluate(`!!document.querySelector('.phone-source-editor a[href],.v3-dot-drawer [data-testid="${form}"],.pk-dialog:not(.ap-modal-sheet)')`))
+        throw new Error(`${label} spawned a link, external form or dialog`);
+      await shot(`add-${label}`);
+      await openPhonePage(`back-${label}`, byId("phone-source-setup-back"), sourceHub, `!${visible(panel)}`);
+      await click(`return from ${label}`, byId("phone-command-back"), `(${phoneClosed}) && ${visible(abilities)}`);
     }
+    if (await openPanel("tools", byId("assistant-tools-open-btn"), byId("assistant-tools-panel"), "办事工具",
+      `${drawer} .v3-dot-drawer-stage`)) await shot("tools");
+    await closePanel("tools");
     await closePanel("abilities");
     await openPanel("settings", byId("assistant-inline-config-btn"), byId("assistant-inline-config-space"));
     await shot("settings", "config");
@@ -1078,6 +1089,7 @@ async function exercise(send, url, { server, probes }, dir, report) {
   } finally {
     await send("Page.removeScriptToEvaluateOnNewDocument", { identifier });
     await send("Page.navigate", { url: "about:blank" });
+    await until("blank document", () => evaluate('location.href === "about:blank"')).catch(() => {});
   }
 }
 

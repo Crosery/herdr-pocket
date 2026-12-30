@@ -1,6 +1,6 @@
 <p align="center">
   <a href="https://crosery.github.io/herdr-pocket/">
-    <img src="docs/readme/logo.png" alt="Herdr Pocket logo" width="96" height="96" />
+    <img src="docs/readme/logo.png" alt="Atmamis logo" width="96" height="96" />
   </a>
 </p>
 
@@ -33,7 +33,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/readme/preview-dark.webp" />
     <source media="(prefers-color-scheme: light)" srcset="docs/readme/preview-light.webp" />
-    <img alt="Herdr Pocket workspace across desktop split workbench and mobile client" src="docs/readme/preview-light.webp" width="100%" />
+    <img alt="Atmamis workspace across desktop split workbench and mobile client" src="docs/readme/preview-light.webp" width="100%" />
   </picture>
 </p>
 

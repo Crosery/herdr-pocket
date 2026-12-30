@@ -17,6 +17,7 @@ import {
   type AssistantReachoutChannel,
 } from "@herdr-pocket/protocol";
 import type { ToolDef } from "./llm.ts";
+import { isStructuralGroupThreadId } from "./outboundFormatters.ts";
 
 export const NOTIFY_OWNER_TOOL_NAME = "notify_owner";
 export const SEARCH_TOOLS_TOOL_NAME = "search_tools";
@@ -360,4 +361,40 @@ export function searchLazyChannelTools(query: string): ToolDef[] {
   }
   scored.sort((a, b) => b.score - a.score);
   return scored.map((s) => s.def);
+}
+
+/**
+ * Detects an unconfirmed cross-channel structural group write attempt so it routes into
+ * `SingleOutboundGateway`'s fail-closed `needs_confirm` audit gate (zero external send possible).
+ */
+export function isAuditableUnconfirmedCrossChannelGroupCall(
+  toolName: string,
+  input: Record<string, unknown>,
+  originChannel: AssistantOriginChannel | undefined,
+): boolean {
+  if (!originChannel || input.confirmed === true) return false;
+  const targetChannel =
+    toolName === CHANNEL_REPLY_TOOL_MAP.feishu_dm || toolName === CHANNEL_REPLY_TOOL_MAP.feishu_group
+      ? "feishu"
+      : toolName === CHANNEL_REPLY_TOOL_MAP.wechat
+        ? "wechat"
+        : toolName === CHANNEL_REPLY_TOOL_MAP.qq
+          ? "qq"
+          : toolName === CHANNEL_REPLY_TOOL_MAP.wecom
+            ? "wecom"
+            : toolName === CHANNEL_REPLY_TOOL_MAP.dingtalk
+              ? "dingtalk"
+              : null;
+  if (!targetChannel || targetChannel === originChannel) return false;
+  const rawTarget =
+    (typeof input.chatId === "string" && input.chatId.trim()) ||
+    (typeof input.openId === "string" && input.openId.trim()) ||
+    (typeof input.threadId === "string" && input.threadId.trim()) ||
+    "";
+  return (
+    toolName === CHANNEL_REPLY_TOOL_MAP.feishu_group ||
+    input.chatType === "group" ||
+    input.isGroup === true ||
+    isStructuralGroupThreadId(rawTarget)
+  );
 }

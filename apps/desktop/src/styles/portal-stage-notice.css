@@ -1,63 +1,89 @@
-/* Adaptive Portal freeze / reconnect overlay:
-   - Compact mode (narrow PiP e.g. 224px portrait Calculator, 352px landscape): sleek bottom pill
-     keeping >= 85% of the live frame unobstructed with zero vertical text squishing.
-   - Standard mode (PortalViewerModal / PortalTabPane / AiBrowserTabPane): crisp frosted top bar.
+/* Non-occluding docked Portal freeze / recovery status strip:
+   - Splits `.portal-stage.is-flex-shell` into a dedicated `.portal-stage-viewport` (canvas + cursor)
+     plus a docked single-row notice bar so the notice NEVER covers canvas content (0px overlap).
+   - Compact mode (narrow PiP): sleek single-row bar docked cleanly below the canvas viewport.
+   - Standard mode (PortalViewerModal / PortalTabPane / AiBrowserTabPane): crisp bar docked above the viewport.
    Uses Pocket semantic design tokens exclusively across Light & Dark themes. */
 
+.portal-stage.is-flex-shell {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+}
+
+.portal-stage-viewport {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
 .portal-freeze-notice {
-  position: absolute;
-  z-index: 12;
+  position: relative;
+  flex: 0 0 auto;
+  width: 100%;
+  z-index: 4;
   box-sizing: border-box;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   color: var(--ink);
-  background: var(--glass-strong);
-  border: 1px solid color-mix(in srgb, var(--blush-text) 28%, var(--divider));
-  box-shadow: var(--shadow-sm);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  background: var(--surface-2);
+  border: 0;
   pointer-events: auto;
   user-select: none;
 }
 
-.portal-freeze-notice.is-cause-quiet,
-.portal-freeze-notice.is-cause-video_lost {
-  border-color: color-mix(in srgb, var(--warn-text) 32%, var(--divider));
+.portal-freeze-notice.is-docked-top {
+  border-bottom: 1px solid color-mix(in srgb, var(--blush-text) 28%, var(--divider));
+}
+
+.portal-freeze-notice.is-docked-bottom {
+  border-top: 1px solid color-mix(in srgb, var(--blush-text) 28%, var(--divider));
+}
+
+.portal-freeze-notice.is-cause-quiet.is-docked-top,
+.portal-freeze-notice.is-cause-video_lost.is-docked-top {
+  border-bottom-color: color-mix(in srgb, var(--warn-text) 32%, var(--divider));
+}
+
+.portal-freeze-notice.is-cause-quiet.is-docked-bottom,
+.portal-freeze-notice.is-cause-video_lost.is-docked-bottom {
+  border-top-color: color-mix(in srgb, var(--warn-text) 32%, var(--divider));
 }
 
 :root[data-theme="dark"] .portal-freeze-notice {
-  background: color-mix(in srgb, var(--surface) 92%, transparent);
-  border-color: color-mix(in srgb, var(--blush-text) 34%, var(--divider));
+  background: color-mix(in srgb, var(--surface) 94%, var(--surface-2));
 }
 
-:root[data-theme="dark"] .portal-freeze-notice.is-cause-quiet,
-:root[data-theme="dark"] .portal-freeze-notice.is-cause-video_lost {
-  border-color: color-mix(in srgb, var(--warn-text) 38%, var(--divider));
+:root[data-theme="dark"] .portal-freeze-notice.is-cause-quiet.is-docked-top,
+:root[data-theme="dark"] .portal-freeze-notice.is-cause-video_lost.is-docked-top {
+  border-bottom-color: color-mix(in srgb, var(--warn-text) 38%, var(--divider));
+}
+
+:root[data-theme="dark"] .portal-freeze-notice.is-cause-quiet.is-docked-bottom,
+:root[data-theme="dark"] .portal-freeze-notice.is-cause-video_lost.is-docked-bottom {
+  border-top-color: color-mix(in srgb, var(--warn-text) 38%, var(--divider));
 }
 
 .portal-freeze-notice.is-standard {
-  top: 10px;
-  left: 12px;
-  right: 12px;
-  width: fit-content;
-  max-width: calc(100% - 24px);
-  margin: 0 auto;
-  padding: 6px 8px 6px 12px;
-  border-radius: var(--r-sm);
+  padding: 5px 12px;
+  min-height: 34px;
   font-size: calc(12px * var(--ts, 1));
   line-height: 1.35;
 }
 
 .portal-freeze-notice.is-compact {
-  bottom: 8px;
-  left: 8px;
-  right: 8px;
-  padding: 4px 5px 4px 8px;
-  border-radius: 10px;
+  padding: 3px 6px 3px 8px;
   gap: 6px;
-  min-height: 30px;
+  min-height: 28px;
   font-size: calc(11px * var(--ts, 1));
   line-height: 1.2;
 }

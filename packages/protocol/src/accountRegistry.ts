@@ -123,6 +123,10 @@ export interface RegisteredAccountView {
   isActive: boolean;
   /** True when a valid local credential snapshot is vaulted on host for atomic switch. */
   switchable: boolean;
+  /** Explicit boolean showing whether the local vaulted credential slot file exists on disk. */
+  slotAvailable?: boolean;
+  /** True when an exhausted/cooldown quota window has passed its reset timestamp. */
+  resetElapsed?: boolean;
   status: RegisteredAccountStatus;
   statusNote?: string;
   /** Tightest remaining percentage (0..100) across primary quota windows, when known. */
@@ -131,6 +135,8 @@ export interface RegisteredAccountView {
   primaryResetAt?: number;
   /** Earliest reset timestamp shortcut matching UI countdown consumers. */
   resetAt?: number;
+  /** Explicit HTTP 429 retry-after deadline (epoch ms), strictly separated from quota window resetAt. */
+  retryAfterUntilMs?: number;
   /** Non-secret primary quota windows cached for this account. */
   quotaBars?: AgentQuotaBar[];
   /** Primary quota window projection for consumers expecting `primaryQuotaWindows`. */
@@ -430,10 +436,15 @@ export function sanitizeRegisteredAccountView(view: RegisteredAccountView): Regi
     ...(plan ? { plan } : {}),
     isActive: Boolean(view.isActive),
     switchable: Boolean(view.switchable),
+    ...(view.slotAvailable !== undefined ? { slotAvailable: Boolean(view.slotAvailable) } : {}),
+    ...(view.resetElapsed ? { resetElapsed: true } : {}),
     status: view.status,
     ...(statusNote ? { statusNote } : {}),
     ...(primaryRemainPct !== undefined ? { primaryRemainPct } : {}),
     ...(primaryResetAt !== undefined ? { primaryResetAt, resetAt: primaryResetAt } : {}),
+    ...(typeof view.retryAfterUntilMs === "number" && Number.isFinite(view.retryAfterUntilMs) && view.retryAfterUntilMs > 0
+      ? { retryAfterUntilMs: view.retryAfterUntilMs }
+      : {}),
     ...(sanitizedBars ? { quotaBars: sanitizedBars, primaryQuotaWindows: sanitizedBars } : {}),
     lastSeenAt: Number.isFinite(view.lastSeenAt) && view.lastSeenAt > 0 ? view.lastSeenAt : 0,
     ...(typeof view.lastProbedAt === "number" &&

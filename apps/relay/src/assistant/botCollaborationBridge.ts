@@ -1,16 +1,18 @@
 import { randomUUID } from "node:crypto";
-import { type AssistantItem, type AssistantSubagentJob, type ProjectBotRecord, type ProjectItemRecord, type ProjectItemReply } from "@herdr-pocket/protocol";
+import { type AssistantItem, type AssistantSubagentJob, type BotTurnFailureCode, type ProjectBotRecord, type ProjectItemRecord, type ProjectItemReply } from "@herdr-pocket/protocol";
 import type { AssistantHost } from "./assistant.ts";
 import type { ProjectBotStore } from "./projectBotStore.ts";
-import { collabBotModel, MODEL_ERRORS, safeModelError, type CollabBotModels, type DirectInputs } from "./collabBotModelResolver.ts";
+import { classifyBotFailureFromReason, collabBotModel, MODEL_ERRORS, safeModelError, type CollabBotModels, type DirectInputs } from "./collabBotModelResolver.ts";
 import { createLlmSubagentRunner } from "./fiveLayerTools.ts";
 import { raceWithAbortSignal } from "./raceWithAbortSignal.ts";
 import { conflict, forbidden, invalid } from "./botCollaborationProfile.ts";
+import { isRunStoppedByRoom, runQuestionSequence } from "./botCollaborationRooms.ts";
 import type { BotExecution } from "./botCollaborationStore.ts";
 import { AssistantSubagentEngine, MAX_SUBAGENT_TASK_CHARS, type SubagentRunnerFn } from "./subagentEngine.ts";
 import { bindProjectReader } from "./projectProgress.ts";
 import { availableForDelivery, submitHandoff, submittedHandoff, uncertainHandoff, verifyHandoff, type HandoffReview } from "./projectHandoff.ts";
 import { bindDirectContext, type RoomTurn } from "./roomContext.ts";
+import { guardDirectBotUnbackedMemoryClaim } from "./memoryLifecycleGuard.ts";
 import type { RoomLiveFeed } from "./botRoomLive.ts";
 
 export interface CollaborationServices {
@@ -33,14 +35,22 @@ export function botTask(bot: ProjectBotRecord, request: Record<string, unknown>)
   return task;
 }
 
-export function resultOf(job: AssistantSubagentJob): { answer?: string; error?: string } {
+export function resultOf(job: AssistantSubagentJob): { answer?: string; error?: string; failureCode?: BotTurnFailureCode } {
   // Summary-only runners are supported, but diagnostics must never replace an explicit empty output.
   const answer = (job.output ?? job.summary)?.trim();
   if (job.status === "completed" && answer) return { answer };
-  if (job.phase === "timeout") return { error: MODEL_ERRORS.timeout };
+  if (job.phase === "timeout") return { error: MODEL_ERRORS.timeout, failureCode: "timeout" };
+  if (job.blockerReason === "empty_model_output" || job.blockerReason === "incomplete_direct_answer") {
+    return { error: MODEL_ERRORS.empty_reply, failureCode: "empty_reply" };
+  }
+  if (job.blockerReason === "no_model_configured") {
+    return { error: MODEL_ERRORS.missing, failureCode: "unknown_model" };
+  }
   const error = safeModelError(job.error) ?? safeModelError(job.blockerReason);
-  if (error) return { error };
-  return { error: job.status === "blocked" ? "后台任务遇阻，请检查可用模型或任务要求" : "后台任务未能返回结果" };
+  if (error) return { error, failureCode: classifyBotFailureFromReason(error).code };
+  if (job.status === "completed") return { error: MODEL_ERRORS.empty_reply, failureCode: "empty_reply" };
+  const fallbackError = job.status === "blocked" ? "后台任务遇阻，请检查可用模型或任务要求" : MODEL_ERRORS.empty_reply;
+  return { error: fallbackError, failureCode: classifyBotFailureFromReason(fallbackError).code };
 }
 
 /** Isolated engine: shared runner and vault, but no cross-project mailbox broadcasts or general-purpose collection. */
@@ -74,7 +84,7 @@ export class BotExecutionBridge {
             bot = this.projects.getBot(run.toBotId);
             if (!bot) conflict("协作助理不存在");
             const room = run.roomId ? db.room(run.roomId) : undefined;
-            if (room && room.stoppedThroughSequence >= run.sequence) conflict("房间已暂停");
+            if (room && isRunStoppedByRoom(run, room)) conflict("房间已暂停");
             const turn = room && roomTurn(runId);
             if (room && (!turn || !room.memberBotIds.includes(run.toBotId))) forbidden("房间授权已失效");
             if (room?.kind === "group") {
@@ -87,7 +97,8 @@ export class BotExecutionBridge {
             }
             if (room?.kind === "direct") {
               if (room.directBotId !== run.toBotId) forbidden("直聊授权已失效");
-              direct = { profile: db.archives.read(run.toBotId), images: db.images.forModel(room.roomId, runId) };
+              const imageRunId = db.findUserMessageBySequence(room.roomId, runQuestionSequence(run))?.runId ?? runId;
+              direct = { profile: db.archives.read(run.toBotId), images: db.images.forModel(room.roomId, imageRunId) };
               bindDirectContext(job, bot, run.text, db.directHistory(run));
               if (bot.allowedTools?.includes("read_project_progress") !== false) bindProjectReader(job, bot, this.projects, services.host,
                 () => !signal.aborted && !this.closed && roomTurn(runId) === turn && db.activeRunId(room.roomId) === runId);
@@ -114,8 +125,16 @@ export class BotExecutionBridge {
           : services.runner!;
         const result = await raceWithAbortSignal(runner(job, signal, progress), signal);
         if (live && !signal.aborted && !this.closed && db.open && result.status !== "blocked") {
-          live.answer = (result.output ?? result.summary)?.trim();
+          const rawAnswer = (result.output ?? result.summary)?.trim();
           const run = direct && db.handoff(runId);
+          live.answer =
+            direct && run && rawAnswer
+              ? guardDirectBotUnbackedMemoryClaim({
+                  question: run.text,
+                  answer: rawAnswer,
+                  hasMemoryWriteTool: false,
+                })
+              : rawAnswer;
           if (run?.roomId && feed.read(db.room(run.roomId), id => db.handoff(id))
             .some(entry => entry.runId === runId && entry.phase === "reading_project")) db.recordProjectRead(runId);
         }

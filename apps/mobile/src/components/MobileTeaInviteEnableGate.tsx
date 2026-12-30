@@ -1,5 +1,5 @@
 import { memo, useCallback, useState } from "react";
-import { router } from "expo-router";
+import { mobileRouter as router } from "../lib/routerReadiness";
 import { PocketDialog } from "./pocket";
 import { showAppToast } from "../lib/store";
 import { useTeaHouse } from "../lib/teaHouse";

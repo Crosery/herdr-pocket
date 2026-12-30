@@ -4,6 +4,7 @@ import { trackBrowserThumbQuality } from "./browserDiagTelemetry";
 import { validatePreviewDataUrlInBrowser } from "./browserPreviewGuard";
 import { isLegacyUaDowngradeUrl, recoverLegacyUaDowngradeUrl } from "./browserUx";
 import { clientConfigStore } from "./config";
+import { clearBrowserSpaceDeleted, isBrowserSpaceIdDeleted, markBrowserSpaceDeleted } from "./deletionTombstones";
 import { native } from "./native";
 import { createStore } from "./store";
 
@@ -141,6 +142,7 @@ function loadInitial(): BrowserSpacesState {
       if (!rawSpace || typeof rawSpace !== "object") continue;
       if (typeof rawSpace.id !== "string" || !rawSpace.id.trim()) continue;
       if (rawSpace.kind !== "user") continue; // Transient AI task spaces start fresh per session.
+      if (isBrowserSpaceIdDeleted(rawSpace.id)) continue;
       if (!Array.isArray(rawSpace.tabs) || rawSpace.tabs.length === 0) continue;
       const cleanTabs: BrowserSpaceTab[] = [];
       for (const rawTab of rawSpace.tabs) {
@@ -258,20 +260,6 @@ export function removeBrowserBookmark(url: string): void {
 
 let tabCounter = 1;
 let spaceCounter = 1;
-/** Recently deleted AI-browser space IDs suppressed from stale native AI snapshots until absent (FIFO-bounded). */
-const deletedSpaceIds = new Set<string>();
-
-function recordDeletedAiSpaceId(spaceId: string): void {
-  if (deletedSpaceIds.has(spaceId)) {
-    deletedSpaceIds.delete(spaceId);
-  }
-  deletedSpaceIds.add(spaceId);
-  while (deletedSpaceIds.size > MAX_DELETED_SPACE_IDS) {
-    const oldest = deletedSpaceIds.values().next().value;
-    if (oldest === undefined) break;
-    deletedSpaceIds.delete(oldest);
-  }
-}
 
 function nextTabId(spaceId: string): string {
   const clean = spaceId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 10) || "u";
@@ -330,6 +318,7 @@ export function createUserBrowserSpace(name?: string, initialUrl = "about:blank"
     activeTabId: tabId,
     tabs: [defaultTab(tabId, initialUrl, initialUrl === "about:blank" ? "新标签页" : initialUrl)],
   };
+  clearBrowserSpaceDeleted(id);
   commit({ ...cur, spaces: [...cur.spaces, space], activeSpaceId: id });
   return space;
 }
@@ -367,7 +356,7 @@ export function ensureUserBrowserSpaceForWebTab(
   if (requestedId) {
     const existing = cur.spaces.find((sp) => sp.id === requestedId);
     if (existing) {
-      deletedSpaceIds.delete(existing.id);
+      clearBrowserSpaceDeleted(existing.id);
       const hasTab = existing.tabs.some((t) => t.id === tabId);
       const nextTabs: BrowserSpaceTab[] = hasTab
         ? existing.tabs
@@ -393,7 +382,7 @@ export function ensureUserBrowserSpaceForWebTab(
   }
 
   const id = requestedId || `bs-${++spaceCounter}-${Date.now().toString(36).slice(-4)}`;
-  deletedSpaceIds.delete(id);
+  clearBrowserSpaceDeleted(id);
   const spName = inferUserSpaceName(title, normalizedUrl, cur.spaces.filter((s) => s.kind === "user").length);
   const space: BrowserSpace = {
     id,
@@ -407,19 +396,23 @@ export function ensureUserBrowserSpaceForWebTab(
   return space;
 }
 
-export function deleteBrowserSpace(spaceId: string): void {
+export function deleteBrowserSpace(spaceId: string, opts?: { hostId?: string }): void {
+  const cleanId = spaceId?.trim();
+  if (!cleanId) return;
+  markBrowserSpaceDeleted(opts?.hostId ?? "__local__", cleanId);
   const cur = browserSpacesStore.get();
-  const victim = cur.spaces.find((s) => s.id === spaceId);
+  const victim = cur.spaces.find((s) => s.id === cleanId);
   if (!victim) return;
-  if (victim.kind === "ai") {
-    recordDeletedAiSpaceId(spaceId);
-  }
   for (const t of victim.tabs) void native.browserClose(t.id);
-  const spaces = cur.spaces.filter((s) => s.id !== spaceId);
-  const activeSpaceId = cur.activeSpaceId === spaceId ? (spaces[0]?.id ?? "") : cur.activeSpaceId;
-  commit({ ...cur, spaces, activeSpaceId });
+  const spaces = cur.spaces.filter((s) => s.id !== cleanId);
+  const activeSpaceId = cur.activeSpaceId === cleanId ? (spaces[0]?.id ?? "") : cur.activeSpaceId;
+  const nextState = { ...cur, spaces, activeSpaceId };
+  browserSpacesStore.set(nextState);
+  pendingBrowserSpacesPersist = nextState;
+  flushBrowserSpacesPersistNow();
+  syncToNative();
   if (victim.kind === "ai" && native.available()) {
-    void native.browserAiControl(spaceId, "close_space").catch(() => {});
+    void native.browserAiControl(cleanId, "close_space").catch(() => {});
   }
 }
 
@@ -696,13 +689,9 @@ export function installBrowserAiBridgeListeners(onOpenBrowserPanel: () => void):
     if (!clientConfigStore.get().config.plugins.aiBrowser && !snap.enabled) return;
     const cur = browserSpacesStore.get();
     const userById = new Map(cur.spaces.map((s) => [s.id, s]));
-    const snapshotIds = new Set(snap.spaces.map((r) => r.id));
-    for (const deadId of [...deletedSpaceIds]) {
-      if (!snapshotIds.has(deadId)) deletedSpaceIds.delete(deadId);
-    }
-    const nextSpaces: BrowserSpace[] = [...cur.spaces.filter((s) => s.kind === "user")];
+    const nextSpaces: BrowserSpace[] = [...cur.spaces.filter((s) => s.kind === "user" && !isBrowserSpaceIdDeleted(s.id))];
     for (const remote of snap.spaces) {
-      if (remote.kind !== "ai" || deletedSpaceIds.has(remote.id)) continue;
+      if (remote.kind !== "ai" || isBrowserSpaceIdDeleted(remote.id)) continue;
       const existing = userById.get(remote.id);
       const tabs: BrowserSpaceTab[] = remote.pages.map((p) => ({
         id: p.panelId,
@@ -734,7 +723,7 @@ export function installBrowserAiBridgeListeners(onOpenBrowserPanel: () => void):
 
   const offCmd = native.onBrowserAiCommand((cmd) => {
     if (cmd.kind === "open_space" && cmd.spaceId && cmd.panelId) {
-      deletedSpaceIds.delete(cmd.spaceId);
+      clearBrowserSpaceDeleted(cmd.spaceId);
       const cur = browserSpacesStore.get();
       const url = cmd.url || "about:blank";
       const tab: BrowserSpaceTab = {

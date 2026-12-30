@@ -16,6 +16,7 @@ const mkAgent = (id: string, where: string, status: Agent["status"]): Agent => (
   title: id,
   where,
   status,
+  ...(status === "blocked" ? { interaction: { kind: "permission" as const, source: "terminal" as const, prompt: "Allow action?" } } : {}),
   updatedAt: 100,
 });
 

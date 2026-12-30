@@ -275,7 +275,13 @@ test("20 concurrent agent completions + error storm emits <= 1 gentle sound insi
         return { ...a, status: "idle", errored: true, statusNote: `Upstream error #${i}` };
       }
       if (i < 10) {
-        return { ...a, status: "blocked", statusKind: "permission", statusNote: `Allow cmd #${i}?` };
+        return {
+          ...a,
+          status: "blocked",
+          statusKind: "permission",
+          statusNote: `Allow cmd #${i}?`,
+          interaction: { kind: "permission", source: "terminal", prompt: `Allow cmd #${i}?` },
+        };
       }
       return { ...a, status: "done", updatedAt: now + 100 };
     });
@@ -361,7 +367,13 @@ test("window focused with notifySuppressWhenFocused=true produces 0 sounds and 0
     const transitioned = seeded.map((a, i) =>
       i % 2 === 0
         ? { ...a, status: "idle" as const, errored: true, statusNote: "Error while focused" }
-        : { ...a, status: "blocked" as const, statusKind: "permission" as const, statusNote: "Approve?" },
+        : {
+            ...a,
+            status: "blocked" as const,
+            statusKind: "permission" as const,
+            statusNote: "Approve?",
+            interaction: { kind: "permission" as const, source: "terminal" as const, prompt: "Approve?" },
+          },
     );
     liveStore.set({ hasSnapshot: true, agents: { "host-a": transitioned } });
 

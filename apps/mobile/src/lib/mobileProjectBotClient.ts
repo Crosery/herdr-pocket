@@ -29,6 +29,13 @@ import {
   type ProjectItemStatus,
 } from "@herdr-pocket/protocol";
 import { loadToken } from "./auth";
+import {
+  captureMobileProjectIdentity,
+  isMobileProjectBotDeleted,
+  markMobileProjectBotDeleted,
+  recordMobileProjectOverviewSnapshot,
+  resetMobileProjectBotIdentityState,
+} from "./mobileDeletionTombstones";
 import { createCoalescedAsyncGate, MOBILE_FOCUS_RELOAD_COALESCE_TTL_MS } from "./mobileTapPerf";
 import { isMockServer } from "./mock";
 import { useSettings } from "./store";
@@ -36,6 +43,7 @@ import { useSettings } from "./store";
 const MOBILE_PROJECT_BOT_TIMEOUT_MS = 12_000;
 const inFlightMobileItemHydrations = new Map<string, Promise<ProjectItemRecord | null>>();
 const overviewLoadGate = createCoalescedAsyncGate<ProjectBotOverviewSnapshot | null>(MOBILE_FOCUS_RELOAD_COALESCE_TTL_MS);
+let overviewReadSeq = 0;
 
 export { parseProjectProxyMarker };
 
@@ -186,8 +194,27 @@ export const useMobileProjectBots = create<MobileProjectBotStoreState>()((set) =
   error: null,
   setOverview: (raw) =>
     set((prev) => {
-      const overview = normalizeMobileOverviewSnapshot(raw);
+      const normalized = normalizeMobileOverviewSnapshot(raw);
+      const filteredProjects = normalized
+        ? normalized.projects.filter((entry) => !isMobileProjectBotDeleted(entry.bot.projectId))
+        : [];
+      const overview: ProjectBotOverviewSnapshot | null = normalized
+        ? {
+            ...normalized,
+            projects: filteredProjects,
+            totalProjects: filteredProjects.length,
+            activeProjectId:
+              normalized.activeProjectId && !isMobileProjectBotDeleted(normalized.activeProjectId)
+                ? normalized.activeProjectId
+                : null,
+          }
+        : null;
+      const removedIds = recordMobileProjectOverviewSnapshot(
+        prev.overview ? prev.overview.projects.map((p) => p.bot) : null,
+        overview ? overview.projects.map((p) => p.bot) : null,
+      );
       const nextMap = { ...prev.itemsByProject };
+      for (const removedId of removedIds) delete nextMap[removedId];
       for (const entry of overview?.projects ?? []) {
         if (entry.latestNeedsYouItem) {
           const cur = Array.isArray(nextMap[entry.bot.projectId]) ? nextMap[entry.bot.projectId]! : [];
@@ -236,12 +263,25 @@ async function mobileProjectBotRequest<T>(
       body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
       signal: controller.signal,
     });
-    const parsed = (await res.json().catch(() => null)) as ({ error?: { message?: string } } & T) | null;
-    if (!res.ok) throw new Error(parsed?.error?.message || `请求失败 (${res.status})`);
+    const parsed = (await res.json().catch(() => null)) as ({ error?: { message?: string; code?: string } } & T) | null;
+    if (!res.ok) {
+      throw Object.assign(new Error(parsed?.error?.message || `请求失败 (${res.status})`), {
+        httpStatus: res.status,
+        code: parsed?.error?.code,
+      });
+    }
     return parsed as T;
   } finally {
     clearTimeout(timer);
   }
+}
+
+export function resetMobileProjectBotSession(): void {
+  overviewReadSeq += 1;
+  inFlightMobileItemHydrations.clear();
+  overviewLoadGate.invalidate();
+  resetMobileProjectBotIdentityState();
+  useMobileProjectBots.setState({ overview: null, itemsByProject: {}, loading: false, error: null });
 }
 
 export async function loadMobileProjectBotOverview(
@@ -252,23 +292,72 @@ export async function loadMobileProjectBotOverview(
   return overviewLoadGate.run(
     server,
     async () => {
+      const readSeq = ++overviewReadSeq;
       useMobileProjectBots.getState().setLoading(true);
       try {
         const raw = await mobileProjectBotRequest<unknown>(PROJECT_BOT_OVERVIEW_PATH, { method: "GET" }, opts);
+        if (readSeq !== overviewReadSeq) return useMobileProjectBots.getState().overview;
         const snapshot = normalizeMobileOverviewSnapshot(raw);
         useMobileProjectBots.getState().setOverview(snapshot);
         useMobileProjectBots.getState().setError(null);
-        return snapshot;
+        return useMobileProjectBots.getState().overview;
       } catch (err) {
-        useMobileProjectBots.getState().setError((err as Error).message || "加载项目总览失败");
+        if (readSeq === overviewReadSeq) {
+          useMobileProjectBots.getState().setError((err as Error).message || "加载项目总览失败");
+        }
         return null;
       } finally {
-        useMobileProjectBots.getState().setLoading(false);
+        if (readSeq === overviewReadSeq) useMobileProjectBots.getState().setLoading(false);
       }
     },
     () => useMobileProjectBots.getState().overview,
     { force: opts?.force, bypass: Boolean(opts?.fetchImpl) },
   );
+}
+
+export async function deleteMobileProjectBot(
+  projectId: string,
+  opts?: MobileProjectBotClientOptions,
+): Promise<void> {
+  const cleanId = projectId.trim();
+  if (!cleanId) return;
+  const sameIdentity = captureMobileProjectIdentity(cleanId);
+  const server = opts?.server ?? useSettings.getState().server;
+  if (server && !isMockServer(server)) {
+    try {
+      await mobileProjectBotRequest<{ ok?: boolean }>(
+        `${PROJECT_BOT_API_PREFIX}/${encodeURIComponent(cleanId)}`,
+        { method: "DELETE" },
+        opts,
+      );
+    } catch (err) {
+      if (!sameIdentity()) return;
+      const rec = err as { httpStatus?: number; status?: number; code?: string } | null;
+      const notFound = rec?.httpStatus === 404 || rec?.status === 404 || rec?.code === "not_found";
+      if (!notFound) throw err;
+    }
+  }
+  if (!sameIdentity()) return;
+  overviewReadSeq += 1;
+  markMobileProjectBotDeleted(cleanId);
+  overviewLoadGate.invalidate();
+  useMobileProjectBots.setState((prev) => {
+    const nextItems = { ...prev.itemsByProject };
+    delete nextItems[cleanId];
+    const nextProjects = prev.overview ? prev.overview.projects.filter((p) => p.bot.projectId !== cleanId) : [];
+    const nextOverview = prev.overview
+      ? {
+          ...prev.overview,
+          activeProjectId: prev.overview.activeProjectId === cleanId ? null : prev.overview.activeProjectId,
+          projects: nextProjects,
+          totalProjects: nextProjects.length,
+        }
+      : prev.overview;
+    return { overview: nextOverview, itemsByProject: nextItems, loading: false };
+  });
+  if (server && !isMockServer(server)) {
+    await loadMobileProjectBotOverview({ ...opts, force: true });
+  }
 }
 
 /** On-demand single-flight hydration for `pbproxy:<projectId>:<itemId>` mobile bubbles. */

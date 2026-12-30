@@ -149,13 +149,19 @@ export async function syncMobileFeishuBotIdentity(bindingId: string, direction: 
   const cur = demoBindings.find((b) => b.bindingId === bindingId && b.status !== "revoked");
   if (!cur) throw new Error("未找到该飞书机器人绑定");
   const now = Date.now();
-  if (direction === "pull_to_assistant" && cur.feishuName) {
-    const rest = cur.syncStates.filter((s) => s !== "name_drift");
-    const updated: FeishuBotIdentityView = { ...cur, assistantName: cur.feishuName, syncStates: rest.length ? rest : ["in_sync"], lastProbedAt: now, bindingVersion: cur.bindingVersion + 1 };
+  const remoteName = cur.feishuName?.trim() || "";
+  if (direction === "pull_to_assistant") {
+    if (!remoteName) {
+      const unknown: FeishuBotIdentityView = { ...cur, syncStates: ["unknown"], lastProbedAt: now };
+      demoBindings = demoBindings.map((b) => (b.bindingId === bindingId ? unknown : b));
+      return { ok: true, binding: { ...unknown, syncStates: [...unknown.syncStates] } };
+    }
+    const rest = cur.syncStates.filter((s) => s !== "name_drift" && s !== "unknown");
+    const updated: FeishuBotIdentityView = { ...cur, assistantName: remoteName, syncStates: rest.length ? rest : ["in_sync"], lastProbedAt: now, bindingVersion: cur.bindingVersion + 1 };
     demoBindings = demoBindings.map((b) => (b.bindingId === bindingId ? updated : b));
-    return { ok: true, binding: { ...updated, syncStates: [...updated.syncStates] }, updatedAssistant: { name: cur.feishuName } };
+    return { ok: true, binding: { ...updated, syncStates: [...updated.syncStates] }, updatedAssistant: { name: remoteName } };
   }
-  const probed: FeishuBotIdentityView = { ...cur, syncStates: cur.feishuName && cur.feishuName !== cur.assistantName ? ["name_drift"] : ["in_sync"], lastProbedAt: now };
+  const probed: FeishuBotIdentityView = { ...cur, syncStates: !remoteName ? ["unknown"] : (remoteName !== cur.assistantName ? ["name_drift"] : ["in_sync"]), lastProbedAt: now };
   demoBindings = demoBindings.map((b) => (b.bindingId === bindingId ? probed : b));
   return { ok: true, binding: { ...probed, syncStates: [...probed.syncStates] } };
 }

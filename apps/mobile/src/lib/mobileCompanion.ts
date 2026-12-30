@@ -390,7 +390,7 @@ export function classifyMobileToolIconName(title: string, stepKind?: string): Mo
   if (/截取画面|截屏|screenshot|visual_diff|校验画面/i.test(signal)) return "camera-outline";
   if (/点击|拖拽|操控桌面|批量操作|行动链|click|drag|computer_act/i.test(signal)) return "cursor-default-click-outline";
   if (kind === "search" || /联网搜索|搜索|检索|grep|find/i.test(signal)) return "magnify";
-  if (kind === "command" || /命令|终端|脚本|bash|shell|exec/i.test(signal)) return "console";
+  if (kind === "command" || /查看后台任务|manage_task|命令|终端|脚本|bash|shell|exec/i.test(signal)) return "console";
   if (kind === "edit" || /编辑|修改|写入|创建文件|edit|write|patch/i.test(signal)) return "file-edit-outline";
   if (kind === "read" || /读取文件|查看文件|查阅|read_file/i.test(signal)) return "file-document-outline";
   if (kind === "browser" || /浏览器|网页|页面|标签页|http|web/i.test(signal)) return "web";

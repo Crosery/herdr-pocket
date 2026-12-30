@@ -7,7 +7,7 @@ import { memo, useMemo, useState, type ReactNode } from "react";
 import * as ReactNative from "react-native";
 import { Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { Text } from "react-native-paper";
-import { router } from "expo-router";
+import { mobileRouter as router } from "../../lib/routerReadiness";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import type { Agent, Device } from "@herdr-pocket/protocol";
 import { PocketDialog, PocketSheet } from "../pocket";

@@ -1,7 +1,7 @@
 /** Docked navigation. Only an explicit local press can change a route. */
 import { memo, useCallback, useMemo, useRef, useState } from "react";
 import type { BottomTabBarProps } from "expo-router/js-tabs";
-import { router } from "expo-router";
+import { mobileRouter as router } from "../../lib/routerReadiness";
 import { StyleSheet, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import type { Agent, AssistantItem, Device, ProjectBotOverviewSnapshot } from "@herdr-pocket/protocol";

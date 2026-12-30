@@ -3474,8 +3474,14 @@ export class AcpAssistantRunner {
     const sessionId = forceNew ? undefined : (request.sessionId ?? observed?.sessionId);
     const isolateNativeTools = shouldIsolateNativeToolsForHarness(harness, request.disableNativeTools);
     let session = slot.session;
+    const reuseInitializedForNew = Boolean(
+      session && forceNew && !session.closed && !session.sessionId &&
+      !session.needsSystemChange(request.system) && !session.needsNativeToolsChange(isolateNativeTools) &&
+      !session.needsCliModelChange(request.model, request.effort) && !session.needsEffortResetRestart(request.effort) &&
+      session.harness === harness,
+    );
     if (
-      session &&
+      session && !reuseInitializedForNew &&
       (forceNew ||
         session.closed ||
         session.needsSystemChange(request.system) ||
@@ -3490,32 +3496,19 @@ export class AcpAssistantRunner {
       session = undefined;
     }
     if (signal.aborted) throw new Failure("cancelled");
-    if (!session) {
-      const launched = await launch(
-        config,
-        cwd,
-        this.deps,
-        this.limits,
-        signal,
-        false,
-        request.system,
-        undefined,
-        { model: request.model, effort: request.effort },
-        isolateNativeTools,
-      );
-      session = new AcpSession(
-        config,
-        cwd,
-        launched.wire,
-        launched.injectedSystem,
-        launched.cliModel,
-        launched.cliEffort,
-        launched.cleanup,
-        launched.isBuiltinBridge,
-        launched.nativeToolsDisabled === true,
-      );
-      slot.session = session;
-      await session.initialize(signal);
+    if (!session || reuseInitializedForNew) {
+      if (!session) {
+        const launched = await launch(
+          config, cwd, this.deps, this.limits, signal, false, request.system, undefined,
+          { model: request.model, effort: request.effort }, isolateNativeTools,
+        );
+        session = new AcpSession(
+          config, cwd, launched.wire, launched.injectedSystem, launched.cliModel, launched.cliEffort,
+          launched.cleanup, launched.isBuiltinBridge, launched.nativeToolsDisabled === true,
+        );
+        slot.session = session;
+        await session.initialize(signal);
+      }
       try {
         await session.open(signal, sessionId, request.system);
       } catch (error) {
@@ -3658,8 +3651,10 @@ export class AcpAssistantRunner {
             } catch (error) {
               const reason = recoveryReason(error);
               if (!reason || !hadAutoLoadedSession || !lease.current() || request.sessionId || signal.aborted || turn.unsafeToRetry) throw error;
-              await slot.session?.close();
-              delete slot.session;
+              if (!slot.session || slot.session.closed || slot.session.sessionId) {
+                await slot.session?.close();
+                delete slot.session;
+              }
               if (signal.aborted) throw error;
               lease.replace();
               hadAutoLoadedSession = false;

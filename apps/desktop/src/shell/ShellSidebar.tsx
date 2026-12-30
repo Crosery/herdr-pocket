@@ -18,7 +18,10 @@ import { assetUrl, isH5Web } from "../lib/bridge";
 import { useClientConfig } from "../lib/config";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import { isMockServer } from "../lib/mock";
+import { markSpaceDeleted } from "../lib/deletionTombstones";
 import { pingRelay, refreshHostSpaces, rpcCall } from "../lib/relay";
+import { recordLocalFocusPosition, syncedUiStateStore } from "../lib/uiStateSync";
+import { flushWorkspaceStateNow } from "../lib/workspacePersist";
 import { agentSpace, allAgents, clampSidebarWidth, DEFAULT_SIDEBAR_WIDTH, liveStore, settingsStore, spacedTitle, updateSettings, type SidebarAgentGrouping, type SidebarStyleScheme } from "../lib/store";
 import { setInteractiveResizeActive } from "./splitMotion";
 import { isInScrollingSidebarBody, useSidebarScrollGuard } from "./sidebarScrollGuard";
@@ -27,7 +30,7 @@ import { useVisibleTick } from "../lib/layout";
 import { endPanelDrag, endSpaceDrag, endTabDrag, getActiveSpaceDrag, hasSpaceDrag, hasTabDrag, readSpaceDrag, readTabDrag, startPanelDrag, startSpaceDrag, subscribeSpaceDrag } from "../lib/fileDrag";
 import { assistantStore } from "../lib/assistant";
 import { assistantAvatarStore, isLiveAvatarActive, resolveCustomAvatarDataUrl, resolveSidebarAssistantAvatarSrc } from "../lib/assistantAvatarStore";
-import { hasWorkingSubagents, isOnlySubagentsWorking, lastChange, listGroup, shortAgo, type ListGroup } from "./agentInfo";
+import { GROUP_RANK, hasWorkingSubagents, isOnlySubagentsWorking, lastChange, listGroup, shortAgo, type ListGroup } from "./agentInfo";
 import { pullHostDocNow } from "./herdrDocSync";
 import { formatSidebarAgentRow } from "./sidebarAgentRow";
 import {
@@ -43,22 +46,12 @@ import {
 } from "./sidebarTopology";
 import { SPACE_ICON_PRESETS, SpaceTileIcon, setCustomSpaceIcon, spaceIconStore } from "./spaceIcon";
 import {
-  areSpacesSameDevice,
-  combineSpacesIntoGroup,
-  inferSpaceGroupVisual,
-  moveSpaceIntoGroup,
-  removeSpaceFromGroup,
-  renameSpaceGroup,
-  spaceGroupsStore,
-  spaceKeyDeviceId,
-  spaceKeyDisplayName,
-  toggleSpaceGroupExpanded,
-  ungroupSpaces,
-  type SpaceGroup,
-  type SpaceGroupVisualStyle,
+  areSpacesSameDevice, combineSpacesIntoGroup, inferSpaceGroupVisual, moveSpaceIntoGroup, removeSpaceFromGroup,
+  renameSpaceGroup, spaceGroupsStore, spaceKeyDeviceId, spaceKeyDisplayName, toggleSpaceGroupExpanded, ungroupSpaces,
+  type SpaceGroup, type SpaceGroupVisualStyle,
 } from "../lib/spaceGroupsStore";
 import {
-  activeTabIdForSpace, closeTab, closeTabsForSpace, focusedLeafOfTab, focusTabPane, moveTabToSpace,
+  activeTabIdForSpace, closeTab, closeTabsForSpace, flushShellPersistenceNow, focusedLeafOfTab, focusTabPane, hasDirtyFileLeaf, moveTabToSpace,
   openAgentTab, openSettingsFrame, openTasksTab, renameSpaceInShellStore, setActiveTab, setPalette,
   setSelectedSpace, setWorkbenchMode, shellStore, splitActivePaneWithContent, tabLeaves, tabSpaceKey,
 } from "./shellStore";
@@ -467,7 +460,7 @@ const SidebarAgentRow = memo(function SidebarAgentRow({
   const workingSubCount = agent.subagentsWorking ?? 0;
   const totalSubCount = Math.max(agent.subagents ?? 0, workingSubCount);
   const subagentTip = subagentOnly
-    ? `主 Agent 当前${agent.status === "done" ? "已完成" : agent.status === "idle" ? "空闲" : "非运行中"}，${workingSubCount}${totalSubCount > workingSubCount ? `/${totalSubCount}` : ""} 个子 Agent 运行中`
+    ? `主 Agent 当前${agent.status === "done" ? "已完成" : agent.status === "unknown" ? "非运行中" : "空闲"}，${workingSubCount}${totalSubCount > workingSubCount ? `/${totalSubCount}` : ""} 个子 Agent 运行中`
     : `${workingSubCount}${totalSubCount > workingSubCount ? `/${totalSubCount}` : ""} 个子 Agent 运行中`;
   const hasVisibleGlyph = Boolean(
     showGlyph &&
@@ -906,15 +899,19 @@ export const ShellSidebar = memo(function ShellSidebar({
   const rawActive = shellStore.use((s) => s.active);
   const spaceSel = shellStore.use((s) => s.selectedSpace);
   const activeBySpace = shellStore.use((s) => s.activeBySpace);
-  const allByKey = useMemo(() => new Map(Object.values(agentsMap).flat().map((a) => [a.key, a] as const)), [agentsMap]);
+  const allByKey = useMemo(() => {
+    const m = new Map<string, Agent>();
+    for (const list of Object.values(agentsMap)) if (Array.isArray(list)) for (const a of list) if (a?.key) m.set(a.key, a);
+    return m;
+  }, [agentsMap]);
   // Proactively idle-warm `sessionEventsCache` for the top visible non-shell sidebar agents so even
   // the very first click on an unopened agent paints ChatUI synchronously on Frame 0 (<1ms).
   useEffect(() => {
     const candidates = [...allByKey.values()]
       .filter((a) => !a.isShell && Boolean(a.sessionKey) && devices[a.deviceId]?.online !== false)
       .sort((a, b) => {
-        const ra = a.status === "blocked" ? 0 : a.status === "working" ? 1 : 2;
-        const rb = b.status === "blocked" ? 0 : b.status === "working" ? 1 : 2;
+        const ra = GROUP_RANK[listGroup(a, devices)];
+        const rb = GROUP_RANK[listGroup(b, devices)];
         if (ra !== rb) return ra - rb;
         return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
       })
@@ -1164,43 +1161,38 @@ export const ShellSidebar = memo(function ShellSidebar({
     const target = deleteSpaceTarget;
     if (!target || deletingSpace) return;
     setDeletingSpace(true);
+    const preSpacesMap = liveStore.get().spaces;
+    const preAgentsByKey = new Map(allByKey);
     try {
       try {
-        await rpcCall(target.deviceId, "space.delete", {
-          ...(target.spaceId ? { spaceId: target.spaceId } : {}),
-          ...(target.name ? { spaceName: target.name } : {}),
-        });
+        await rpcCall(target.deviceId, "space.delete", { ...(target.spaceId ? { spaceId: target.spaceId } : {}), ...(target.name ? { spaceName: target.name } : {}) });
       } catch (e) {
         const err = e as { code?: string; message?: string };
-        const fallback =
-          Boolean(target.spaceId) &&
-          (err?.code === "unsupported" || err?.code === "bad_request" || /unknown|unsupported|不支持/i.test(err?.message ?? ""));
+        const fallback = Boolean(target.spaceId) && (err?.code === "unsupported" || err?.code === "bad_request" || /unknown|unsupported|不支持/i.test(err?.message ?? ""));
         if (!fallback) throw e;
         await rpcCall(target.deviceId, "herdr.command", { command: "space.close", args: { id: target.spaceId! } });
       }
-      const spacesMap = liveStore.get().spaces;
-      const lookupAgent = (k: string) => allByKey.get(k);
-      (closeTabsForSpace as (sk: string, lu: typeof lookupAgent, sp?: typeof spacesMap) => void)(target.id, lookupAgent, spacesMap);
-      for (const t of shellStore.get().tabs) { if (tabSpaceKey(t, lookupAgent, spacesMap) === target.id) closeTab(t.id); }
-      const curSpaces = liveStore.get().spaces[target.deviceId] ?? [];
-      if (curSpaces.length > 0) {
-        liveStore.set((prev) => ({
-          ...prev,
-          spaces: {
-            ...prev.spaces,
-            [target.deviceId]: curSpaces.filter((sp) => (target.spaceId ? sp.id !== target.spaceId : sp.name !== target.name)),
-          },
-        }));
-      }
-      refreshHostSpaces(target.deviceId);
-      void pullHostDocNow(target.deviceId);
-      void rpcCall(target.deviceId, "agents.list", { includeShells: true })
-        .then((res) => {
-          liveStore.set((prev) => ({ ...prev, agents: { ...prev.agents, [target.deviceId]: res.agents } }));
-        })
-        .catch(() => {});
+      markSpaceDeleted({ deviceId: target.deviceId, spaceId: target.spaceId, spaceName: target.name, spaceKey: target.id });
+      const group = spaceGroupsStore.get().groups.find((g) => g.spaceKeys.includes(target.id));
+      if (group) removeSpaceFromGroup(group.id, target.id);
+      const lookupAgent = (k: string) => preAgentsByKey.get(k);
+      const { preservedDirtyCount } = closeTabsForSpace(target.id, lookupAgent, preSpacesMap);
+      for (const t of shellStore.get().tabs) if (tabSpaceKey(t, lookupAgent, preSpacesMap) === target.id && !hasDirtyFileLeaf(t)) closeTab(t.id);
+      if (syncedUiStateStore.get().state.lastFocus?.selectedSpaceKey === target.id) recordLocalFocusPosition({ selectedSpaceKey: shellStore.get().selectedSpace });
+      flushShellPersistenceNow(); void flushWorkspaceStateNow();
+      liveStore.set((prev) => {
+        const curSpaces = prev.spaces[target.deviceId] ?? [];
+        const curAgents = prev.agents[target.deviceId];
+        return { ...prev, spaces: curSpaces.length > 0 ? { ...prev.spaces, [target.deviceId]: curSpaces.filter((sp) => (target.spaceId ? sp.id !== target.spaceId : sp.name !== target.name)) } : prev.spaces, agents: Array.isArray(curAgents) && target.name ? { ...prev.agents, [target.deviceId]: curAgents.filter((a) => a && (agentSpace(a) ?? "") !== target.name) } : prev.agents, rev: prev.rev + 1 };
+      });
+      refreshHostSpaces(target.deviceId); void pullHostDocNow(target.deviceId);
+      const revBeforeList = liveStore.get().rev;
+      void rpcCall(target.deviceId, "agents.list", { includeShells: true }).then((res) => {
+        const valid = Array.isArray(res?.agents) ? res.agents.filter((a): a is Agent => Boolean(a && typeof a === "object" && typeof a.key === "string" && a.key)) : null;
+        if (valid) liveStore.set((prev) => (prev.rev > revBeforeList ? prev : { ...prev, agents: { ...prev.agents, [target.deviceId]: valid }, rev: prev.rev + 1 }));
+      }).catch(() => {});
       setDeleteSpaceTarget(null);
-      toast(`已关闭空间「${target.name || "空间"}」`);
+      toast(preservedDirtyCount > 0 ? `已关闭空间「${target.name || "空间"}」，已保留 ${preservedDirtyCount} 个未保存文件` : `已关闭空间「${target.name || "空间"}」`);
     } catch (e) {
       toast((e as Error).message || "关闭空间失败", true);
     } finally {
@@ -2144,8 +2136,7 @@ export const ShellSidebar = memo(function ShellSidebar({
               window.getSelection()?.removeAllRanges();
               setSpacesResizing(true);
               document.documentElement.dataset.splitResizing = "column";
-              e.currentTarget.setPointerCapture(e.pointerId);
-
+              try { e.currentTarget.setPointerCapture(e.pointerId); } catch { /* synthetic/detached pointer */ }
               const apply = () => {
                 rafId = 0;
                 spacesEl.style.setProperty("--v3-spaces-ratio", String(curRatio));
@@ -2155,14 +2146,15 @@ export const ShellSidebar = memo(function ShellSidebar({
                 curRatio = clampSpacesRatio((startH + (mv.clientY - startY)) / totalH) ?? 0.42;
                 if (!rafId) rafId = requestAnimationFrame(apply);
               };
-              const finish = () => {
+              const finish = (ev?: PointerEvent) => {
                 window.removeEventListener("pointermove", onMove);
                 window.removeEventListener("pointerup", finish);
                 window.removeEventListener("pointercancel", finish);
-                if (rafId) {
-                  cancelAnimationFrame(rafId);
-                  apply();
+                if (ev && ev.type === "pointerup" && Number.isFinite(ev.clientY)) {
+                  curRatio = clampSpacesRatio((startH + (ev.clientY - startY)) / totalH) ?? curRatio;
                 }
+                if (rafId) cancelAnimationFrame(rafId);
+                apply();
                 delete document.documentElement.dataset.splitResizing;
                 setSpacesResizing(false);
                 setSpacesRatio(curRatio);
@@ -2414,7 +2406,11 @@ export const ShellSidebar = memo(function ShellSidebar({
         title={`关闭空间「${deleteSpaceTarget?.name || "空间"}」？`}
         subtitle={
           deleteSpaceTarget
-            ? `${deleteSpaceTarget.count > 0 ? `将关闭该空间并结束其中的 ${deleteSpaceTarget.count} 个运行中终端/Agent。` : "将从列表移除该空空间。"}磁盘上的文件夹与代码文件不会被删除${deleteSpaceTarget.folder ? `（${deleteSpaceTarget.folder}）` : ""}。`
+            ? `${deleteSpaceTarget.count > 0 ? `将关闭该空间并结束其中的 ${deleteSpaceTarget.count} 个运行中终端/Agent。` : "将从列表移除该空空间。"}${
+                tabs.some((t) => tabSpaceKey(t, (k) => allByKey.get(k), spacesMap) === deleteSpaceTarget.id && hasDirtyFileLeaf(t))
+                  ? "未保存的文件编辑将被保留（不会自动保存或丢弃）。"
+                  : ""
+              }磁盘上的文件夹与代码文件不会被删除${deleteSpaceTarget.folder ? `（${deleteSpaceTarget.folder}）` : ""}。`
             : undefined
         }
         width={420}

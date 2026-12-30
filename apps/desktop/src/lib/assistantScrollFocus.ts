@@ -1,4 +1,5 @@
 import type { AssistantItem } from "@herdr-pocket/protocol";
+import { resolveIsAssistantTurnActive } from "./assistantExecProgress";
 
 /** Distance (px) from the bottom edge within which the thread remains pinned to live updates. */
 export const ASSISTANT_SCROLL_PIN_THRESHOLD_PX = 72;
@@ -278,7 +279,7 @@ export function shouldRenderStandaloneThinkingOrb(
 ): boolean {
   if (!busy) return false;
   const last = items.at(-1);
-  if (!last || last.role !== "assistant" || Boolean(last.error)) {
+  if (!last || !resolveIsAssistantTurnActive(last, { busy, isLatestPendingAssistantItem: true })) {
     return true;
   }
   const ownsActiveTurn =

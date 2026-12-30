@@ -141,6 +141,27 @@ export interface MobilePhoneSkin {
 
 export const DEFAULT_MOBILE_PHONE_SKIN_ID = "mist-porcelain";
 
+/** Approved factory-default Light/Dark palettes (applied ONLY when user has not explicitly picked `AT-01..05`). */
+export const MOBILE_PHONE_DEFAULT_LIGHT_PALETTE: MobilePhoneSkinPalette = {
+  shell: "#F5F7FA", bezel: "#A9B4C2", screen: "#FFFFFF", surfaceSoft: "#F8FAFC", line: "#E2E7EE",
+  frameBorder: "#D8DEE7", hardShadow: "#C7D0DB", sheen: "rgba(255,255,255,0.96)", watermark: "rgba(20,24,31,0.04)",
+  ink: "#14181F", muted: "#526073", online: "#0F766E", onlineSoft: "#E1F4F1",
+  unread: "#A94316", unreadSoft: "#FFF1DF", approval: "#92550B", approvalSoft: "#FFF3DD",
+  badgeRed: "#B43A21", islandBg: "#FFFFFF", bubbleExt: "#F8FAFC", bubbleAsst: "#E1F4F1",
+  bubbleAsstInk: "#14181F", bubbleOwner: "#1E293B", bubbleOwnerInk: "#F8FAFC", accentRing: "#0F766E",
+  wallpaperId: "clean-matte", charmId: "none", frameFinish: "titanium-porcelain",
+};
+
+export const MOBILE_PHONE_DEFAULT_DARK_PALETTE: MobilePhoneSkinPalette = {
+  shell: "#161A20", bezel: "#424D5B", screen: "#10141A", surfaceSoft: "#191F28", line: "#2B333F",
+  frameBorder: "#262F3A", hardShadow: "#090D12", sheen: "rgba(240,247,255,0.16)", watermark: "rgba(241,245,249,0.04)",
+  ink: "#F1F5F9", muted: "#AEBAC9", online: "#2DD4BF", onlineSoft: "#143436",
+  unread: "#FFC19D", unreadSoft: "#422B21", approval: "#FFCE84", approvalSoft: "#352A1E",
+  badgeRed: "#FF9C7E", islandBg: "#10141A", bubbleExt: "#191F28", bubbleAsst: "#143436",
+  bubbleAsstInk: "#F1F5F9", bubbleOwner: "#D8F6F2", bubbleOwnerInk: "#142426", accentRing: "#2DD4BF",
+  wallpaperId: "clean-matte", charmId: "none", frameFinish: "titanium-porcelain",
+};
+
 export const MOBILE_PHONE_SKINS: readonly MobilePhoneSkin[] = [
   {
     id: "mist-porcelain", code: "AT-01", name: "云瓷晴空", tagline: "雾钛白瓷机身配荧青信号条，利落通透", frameFinishLabel: "钛瓷亮银",
@@ -257,6 +278,8 @@ export interface MobilePhoneCustomLook {
 }
 
 export interface MobilePhoneSkinState {
+  /** False on clean first launch so factory-default tokens apply without resetting explicit `AT-01..05` choices. */
+  globalSkinChosen: boolean;
   globalSkinId: string;
   perAssistantSkinId: Record<string, string>;
   perAssistantCustom: Record<string, MobilePhoneCustomLook>;
@@ -299,7 +322,7 @@ export function getMobilePhoneCharmById(id: string | null | undefined): MobilePh
 }
 
 type ResolvableSkinState = Pick<MobilePhoneSkinState, "globalSkinId" | "perAssistantSkinId"> &
-  Partial<Pick<MobilePhoneSkinState, "perAssistantCustom" | "tryOnTargetAssistantId" | "tryOnSkinId" | "tryOnWallpaperId" | "tryOnFinishId" | "tryOnCharmId" | "tryOnHoldOriginal">>;
+  Partial<Pick<MobilePhoneSkinState, "globalSkinChosen" | "perAssistantCustom" | "tryOnTargetAssistantId" | "tryOnSkinId" | "tryOnWallpaperId" | "tryOnFinishId" | "tryOnCharmId" | "tryOnHoldOriginal">>;
 
 export function resolveMobilePhoneSkin(assistantId: string, state: ResolvableSkinState): MobilePhoneSkin {
   if (state.tryOnTargetAssistantId === assistantId && state.tryOnHoldOriginal !== true && typeof state.tryOnSkinId === "string" && state.tryOnSkinId.length > 0) {
@@ -320,6 +343,8 @@ export interface MobilePhoneResolvedAppearance {
   isTryingOn: boolean;
   isHoldingOriginal: boolean;
   hasOverride: boolean;
+  /** True only when user has NOT explicitly chosen any skin (`AT-01..05`) and is not actively previewing try-on. */
+  isFactoryDefault: boolean;
 }
 
 export function resolveMobilePhoneAppearance(assistantId: string, state: ResolvableSkinState): MobilePhoneResolvedAppearance {
@@ -331,6 +356,8 @@ export function resolveMobilePhoneAppearance(assistantId: string, state: Resolva
   const finishId = isTryingOn && !isHoldingOriginal && state.tryOnFinishId ? state.tryOnFinishId : (saved?.finishId ?? skin.light.frameFinish);
   const charmId = isTryingOn && !isHoldingOriginal && state.tryOnCharmId ? state.tryOnCharmId : (saved?.charmId ?? skin.light.charmId);
   const hasOverride = Boolean(state.perAssistantSkinId[assistantId] || saved?.skinId || saved?.wallpaperId || saved?.finishId || saved?.charmId);
+  const globalExplicit = state.globalSkinChosen === true || state.globalSkinId !== DEFAULT_MOBILE_PHONE_SKIN_ID;
+  const isFactoryDefault = !hasOverride && !globalExplicit && !(isTryingOn && !isHoldingOriginal);
   return {
     skin,
     wallpaper: getMobilePhoneWallpaperById(wallpaperId),
@@ -339,14 +366,18 @@ export function resolveMobilePhoneAppearance(assistantId: string, state: Resolva
     isTryingOn,
     isHoldingOriginal,
     hasOverride,
+    isFactoryDefault,
   };
 }
 
-/** Applies the chosen hardware frame finish onto the active Light/Dark palette. */
+/** Applies factory-default tokens on uncustomized first launch, or chosen hardware finish + explicit skin palette. */
 export function resolveMobilePhoneEffectivePalette(
-  appearance: Pick<MobilePhoneResolvedAppearance, "skin" | "finish">,
+  appearance: Pick<MobilePhoneResolvedAppearance, "skin" | "finish"> & Partial<Pick<MobilePhoneResolvedAppearance, "isFactoryDefault">>,
   isDark: boolean,
 ): MobilePhoneSkinPalette {
+  if (appearance.isFactoryDefault) {
+    return isDark ? MOBILE_PHONE_DEFAULT_DARK_PALETTE : MOBILE_PHONE_DEFAULT_LIGHT_PALETTE;
+  }
   const base = isDark ? appearance.skin.dark : appearance.skin.light;
   return {
     ...base,
@@ -375,12 +406,13 @@ function dropAssistantOverride(s: MobilePhoneSkinState, assistantId: string) {
 }
 
 export const useMobilePhoneSkins = create<MobilePhoneSkinState>((set) => ({
+  globalSkinChosen: false,
   globalSkinId: DEFAULT_MOBILE_PHONE_SKIN_ID,
   perAssistantSkinId: {},
   perAssistantCustom: {},
   ...EMPTY_TRY_ON,
 
-  setGlobalSkin: (skinId) => set({ globalSkinId: getMobilePhoneSkinById(skinId).id }),
+  setGlobalSkin: (skinId) => set({ globalSkinChosen: true, globalSkinId: getMobilePhoneSkinById(skinId).id }),
   setAssistantSkin: (assistantId, skinId) =>
     set((s) => {
       const normalized = getMobilePhoneSkinById(skinId).id;
@@ -447,7 +479,7 @@ export const useMobilePhoneSkins = create<MobilePhoneSkinState>((set) => ({
         } else {
           delete nextCustom[target];
         }
-        return { globalSkinId: resolvedSkin.id, perAssistantSkinId: nextOverrides, perAssistantCustom: nextCustom, ...EMPTY_TRY_ON };
+        return { globalSkinChosen: true, globalSkinId: resolvedSkin.id, perAssistantSkinId: nextOverrides, perAssistantCustom: nextCustom, ...EMPTY_TRY_ON };
       }
       return {
         perAssistantSkinId: { ...s.perAssistantSkinId, [target]: resolvedSkin.id },
@@ -514,6 +546,11 @@ export interface MobilePhoneMessage {
   ts: number;
   attachments?: readonly AssistantItemAttachment[];
   verified?: boolean;
+  externalMessageId?: string;
+  replyToMessageId?: string;
+  deliveryState?: "pending" | "sent" | "failed" | "unverified";
+  deliveryError?: string;
+  statusTag?: string;
 }
 
 interface MobilePhoneThreadBase {
@@ -541,8 +578,16 @@ export interface MobilePhoneExternalThread extends MobilePhoneThreadBase {
   source: "external";
   channel: "feishu" | "wechat" | "qq" | "dingtalk" | "wecom";
   channelLabel: string;
+  assistantId?: string;
+  bindingId?: string;
   connectorId?: string;
+  roomId?: string;
+  externalThreadId?: string;
+  identityOrigin?: "remote_verified" | "legacy_local";
   chatType?: "group" | "dm" | "thread";
+  takenOver?: boolean;
+  takenOverBy?: string;
+  status?: string;
 }
 
 export type MobilePhoneThread = MobilePhonePartnerThread | MobilePhoneExternalThread;
@@ -559,7 +604,12 @@ export function formatAttachmentSnippet(attachments: readonly AssistantItemAttac
   return attachments.length > 1 ? `[${kindLabel} ×${attachments.length}]` : `[${kindLabel}]`;
 }
 
-export function deriveMobileExternalThreads(items: readonly AssistantItem[], assistantName: string): MobilePhoneExternalThread[] {
+export function deriveMobileExternalThreads(
+  items: readonly AssistantItem[],
+  assistantName: string,
+  assistantId = "main",
+): MobilePhoneExternalThread[] {
+  const cleanAssistant = assistantId.trim() || "main";
   const map = new Map<string, MobilePhoneExternalThread>();
   for (const it of items) {
     const origin = it.origin;
@@ -568,7 +618,12 @@ export function deriveMobileExternalThreads(items: readonly AssistantItem[], ass
     const attachments = Array.isArray(it.attachments) ? it.attachments : [];
     if (!text && attachments.length === 0) continue;
 
-    const key = `ext:${origin.channel}:${origin.threadId || origin.senderId || origin.connectorId || "default"}`;
+    const cleanConnector = origin.connectorId?.trim() || "";
+    const cleanRoom = (origin.threadId || origin.senderId || "").trim();
+    const key =
+      cleanConnector && cleanRoom
+        ? `ext:${origin.channel}:${cleanConnector}:${cleanRoom}`
+        : `ext:${origin.channel}:${cleanRoom || cleanConnector || "default"}`;
     const ts = typeof it.ts === "number" && Number.isFinite(it.ts) ? it.ts : Date.now();
     const timeLabel = formatClockHhMm(ts);
     const snippet = text || formatAttachmentSnippet(attachments);
@@ -580,7 +635,10 @@ export function deriveMobileExternalThreads(items: readonly AssistantItem[], ass
         source: "external",
         channel: origin.channel,
         channelLabel: chLabel,
-        ...(origin.connectorId ? { connectorId: origin.connectorId } : {}),
+        assistantId: cleanAssistant,
+        ...(cleanConnector ? { connectorId: cleanConnector } : {}),
+        ...(cleanRoom ? { roomId: cleanRoom } : {}),
+        identityOrigin: "legacy_local",
         ...(origin.chatType === "group" || origin.chatType === "dm" || origin.chatType === "thread" ? { chatType: origin.chatType } : {}),
         title: origin.sender?.trim() || `${chLabel}会话`,
         snippet: snippet.slice(0, 64),
@@ -598,7 +656,7 @@ export function deriveMobileExternalThreads(items: readonly AssistantItem[], ass
     th.updatedAt = Math.max(th.updatedAt, ts);
     if (!isAsst && !it.acknowledged) th.unreadCount += 1;
   }
-  return [...map.values()].sort((a, b) => b.updatedAt - a.updatedAt);
+  return [...map.values()].sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));
 }
 
 export function deriveMobilePartnerThreads(

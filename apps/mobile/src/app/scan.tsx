@@ -2,7 +2,7 @@ import { useRef, useState } from "react";
 import { Linking, StyleSheet, View } from "react-native";
 import { Text } from "react-native-paper";
 import { CameraView, useCameraPermissions } from "expo-camera";
-import { router } from "expo-router";
+import { mobileRouter as router } from "../lib/routerReadiness";
 import * as Haptics from "expo-haptics";
 import { parseJoinLink, parsePairLink } from "@herdr-pocket/protocol";
 import { EmptyState, PageBackground } from "../components/ui";
@@ -10,7 +10,9 @@ import { PocketButton } from "../components/pocket";
 import { usePalette } from "../theme/theme";
 import { radius, space } from "../theme/tokens";
 import { useAssistant } from "../lib/assistant";
+import { isMockServer } from "../lib/mock";
 import { markScannedInvite } from "../lib/session";
+import { useSettings } from "../lib/store";
 import { useTeaHouse } from "../lib/teaHouse";
 import {
   TEA_SCAN_TARGET_ROUTE,
@@ -19,8 +21,11 @@ import {
 
 export default function ScanScreen() {
   const p = usePalette();
+  const isDemo = isMockServer(useSettings((s) => s.server));
   const [permission, requestPermission] = useCameraPermissions();
-  const [hint, setHint] = useState("对准邀请二维码，或新设备显示的加入二维码");
+  const [hint, setHint] = useState(
+    isDemo ? "演示模式：扫真实服务器的配对码可直接切换到真实连接" : "对准邀请二维码，或新设备显示的加入二维码",
+  );
   const handled = useRef(false);
 
   if (!permission) return <PageBackground />;

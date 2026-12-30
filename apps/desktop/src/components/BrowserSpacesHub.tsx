@@ -24,6 +24,12 @@ import {
 } from "../lib/browserSpaces";
 import { trackBrowserThumbQuality } from "../lib/browserDiagTelemetry";
 import { evictBrowserHubSpace as evictBrowserHubSpaceFromStore } from "../lib/browserHubEvict";
+import {
+  clearBrowserSpaceDeleted,
+  getDeletedBrowserSpaceKeys,
+  isBrowserSpaceDeleted,
+  markBrowserSpaceDeleted,
+} from "../lib/deletionTombstones";
 import { analyzePreviewPixels, isValidPreviewDimensions } from "../lib/browserPreviewGuard";
 import { readPortalAiBrowserPages } from "../lib/browserTabBadges";
 import { aiBrowserViewport, normalizeBrowserAddress } from "../lib/browserUx";
@@ -52,6 +58,7 @@ import {
   closeBrowserSpaceTabs,
   closeTab,
   closeTabPane,
+  flushShellPersistenceNow,
   openAiBrowserTab,
   openAssistantInlineBrowser,
   openNativeBrowserSpaceTab,
@@ -299,54 +306,27 @@ export function evictBrowserHubSpace(
   }).existed;
 }
 
-/** Short-lived deletion tombstones (`hostId:spaceId -> expiresAt`) so in-flight 15s polls cannot resurrect deleted cards. */
-const deletedHubSpaceTombstones = new Map<string, number>();
-const DELETED_TOMBSTONE_TTL_MS = 60_000;
-
-function markHubSpaceDeleted(hostId: string, spaceId: string): void {
-  const key = `${hostId}:${spaceId}`;
-  deletedHubSpaceTombstones.set(key, Date.now() + DELETED_TOMBSTONE_TTL_MS);
+/** Persisted deletion tombstones (`hostId:spaceId`) so reloads and 15s polls cannot resurrect deleted cards. */
+export function markHubSpaceDeleted(hostId: string, spaceId: string): void {
+  markBrowserSpaceDeleted(hostId, spaceId);
   removeAiBrowserSpacePortals(hostId, spaceId);
   browserHubCacheStore.set((prev) => {
     const existing = prev.spacesByHost[hostId];
     return {
       ...prev,
       deletedVersion: (prev.deletedVersion ?? 0) + 1,
-      ...(existing
-        ? {
-            spacesByHost: {
-              ...prev.spacesByHost,
-              [hostId]: existing.filter((sp) => sp.id !== spaceId),
-            },
-          }
-        : {}),
+      ...(existing ? { spacesByHost: { ...prev.spacesByHost, [hostId]: existing.filter((sp) => sp.id !== spaceId) } } : {}),
     };
   });
 }
 
-/** Returns all active `${hostId}:${spaceId}` deletion tombstones (pruning expired entries). */
+/** Returns all active `${hostId}:${spaceId}` deletion tombstones (backed by persisted `localStorage`). */
 export function getDeletedHubSpaceKeys(): Set<string> {
-  const now = Date.now();
-  const out = new Set<string>();
-  for (const [k, exp] of deletedHubSpaceTombstones.entries()) {
-    if (now > exp) {
-      deletedHubSpaceTombstones.delete(k);
-    } else {
-      out.add(k);
-    }
-  }
-  return out;
+  return getDeletedBrowserSpaceKeys(Date.now(), Object.keys(browserHubCacheStore.get().spacesByHost));
 }
 
 function isHubSpaceDeleted(hostId: string, spaceId: string): boolean {
-  const key = `${hostId}:${spaceId}`;
-  const exp = deletedHubSpaceTombstones.get(key);
-  if (!exp) return false;
-  if (Date.now() > exp) {
-    deletedHubSpaceTombstones.delete(key);
-    return false;
-  }
-  return true;
+  return isBrowserSpaceDeleted(hostId, spaceId);
 }
 
 function normalizeUrlInput(raw: string, fallback: string): string {
@@ -1009,6 +989,7 @@ export function BrowserSpacesHub({
     const nativeSpaceById = new Map(localNativeState.spaces.map((sp) => [sp.id, sp] as const));
     if (includeNative) {
       for (const sp of localNativeState.spaces) {
+        if (isHubSpaceDeleted(localHostKey, sp.id)) continue;
         if (sp.kind === "ai" && seenLocalHostdIds.has(sp.id)) continue;
         pushNativeSpace(sp);
       }
@@ -1022,6 +1003,7 @@ export function BrowserSpacesHub({
           const spaceId = c.spaceId?.trim();
           if (!spaceId) continue;
           const hostId = c.hostId?.trim() || localHostKey;
+          if (isHubSpaceDeleted(hostId, spaceId)) continue;
           const remoteKey = `${hostId}:${spaceId}`;
           if (seenRemoteKeys.has(remoteKey)) continue;
           seenRemoteKeys.add(remoteKey);
@@ -1402,8 +1384,10 @@ export function BrowserSpacesHub({
         void native.browserClose(legacyKey).catch(() => undefined);
       } else {
         deleteBrowserSpace(entry.space.id);
+        markHubSpaceDeleted(entry.hostId, entry.space.id);
         closeBrowserSpaceTabs({ kind: "native", browserSpaceId: entry.space.id });
       }
+      flushShellPersistenceNow();
       setCloseConfirmTarget(null);
       toast(`已删除浏览器空间「${entry.space.name}」`);
       return;
@@ -1412,30 +1396,19 @@ export function BrowserSpacesHub({
     const inHostdCache = (cache.spacesByHost[entry.hostId] ?? []).some((sp) => sp.id === entry.space.id);
     setClosingKey(key);
     try {
-      if (inHostdCache) {
-        await rpcCall(
-          entry.hostId,
-          "browser.act",
-          {
-            op: "finish",
-            actor: "user",
-            spaceId: entry.space.id,
-            keep: [],
-          },
-          12_000,
-        );
-      } else if (entry.hostId && entry.hostId !== "__local__") {
-        await rpcCall(
-          entry.hostId,
-          "browser.act",
-          {
-            op: "finish",
-            actor: "user",
-            spaceId: entry.space.id,
-            keep: [],
-          },
-          12_000,
-        ).catch(() => undefined);
+      if (inHostdCache || (entry.hostId && entry.hostId !== "__local__")) {
+        try {
+          await rpcCall(
+            entry.hostId,
+            "browser.act",
+            { op: "finish", actor: "user", spaceId: entry.space.id, keep: [] },
+            12_000,
+          );
+        } catch (err) {
+          const rec = err as { code?: string; httpStatus?: number; status?: number } | null;
+          const alreadyGone = !inHostdCache && (rec?.code === "not_found" || rec?.httpStatus === 404 || rec?.status === 404);
+          if (!alreadyGone) throw err;
+        }
       }
       if (entry.isLocalHost && cefSupported) {
         const primaryIds = new Set(
@@ -1459,7 +1432,9 @@ export function BrowserSpacesHub({
         }
       }
       markHubSpaceDeleted(entry.hostId, entry.space.id);
+      if (entry.isLocalHost) deleteBrowserSpace(entry.space.id, { hostId: entry.hostId });
       closeBrowserSpaceTabs({ kind: "ai", hostId: entry.hostId, spaceId: entry.space.id });
+      flushShellPersistenceNow();
       setCloseConfirmTarget(null);
       toast(`已删除浏览器空间「${entry.space.name}」`);
       void doRefresh(true);
@@ -1496,6 +1471,7 @@ export function BrowserSpacesHub({
     if (createEngineMode === "native" && canCreateNative) {
       try {
         const created = createUserBrowserSpace(label, url);
+        clearBrowserSpaceDeleted(created.id);
         setCreateOpen(false);
         if (shellStore.get().workbenchMode === "assistant") {
           openAssistantInlineBrowser({

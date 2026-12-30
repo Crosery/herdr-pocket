@@ -41,7 +41,12 @@ const SPACES_MAP: Record<string, SpaceInfo[]> = {
 
 test("computeWorkspaceTopology indexes multi-page Space, 3-way split panes, single tabs, and background agents", () => {
   const agents: Agent[] = [
-    makeAgent("a1", { name: "API Gateway", status: "blocked", statusSince: 1_700_000_050_000 }),
+    makeAgent("a1", {
+      name: "API Gateway",
+      status: "blocked",
+      interaction: { kind: "permission", source: "terminal", prompt: "Allow API Gateway change?" },
+      statusSince: 1_700_000_050_000,
+    }),
     makeAgent("a2", { name: "WebSocket Hub", status: "working", statusSince: 1_700_000_040_000 }),
     makeAgent("a3", { name: "SQLite Worker", status: "done", statusSince: 1_700_000_030_000 }),
     makeAgent("a4", { name: "UI Polish", status: "working", statusSince: 1_700_000_020_000 }),

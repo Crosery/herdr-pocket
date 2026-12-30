@@ -9,6 +9,7 @@
 
 import type { Agent, ConvEvent, HerdrDoc, HerdrDocNode, HerdrDocSpace, HerdrDocTab } from "@herdr-pocket/protocol";
 import { redactLine } from "./logbuf.ts";
+import { encodeThreadWindowCursor, unwrapThreadWindowCursor } from "./sessionSyncHelpers.ts";
 
 // ---------------------------------------------------------------------------
 // Named constants (zero bare magic numbers)
@@ -1320,25 +1321,27 @@ export interface ParsedThreadCursor {
   raw: string;
   eventId?: string;
   charOffset?: number;
+  upstreamBefore?: string;
 }
 
 export function parseThreadCursor(cursor: string | undefined): ParsedThreadCursor | null {
   const trimmed = cursor?.trim();
   if (!trimmed) return null;
-  if (trimmed.startsWith(THREAD_MSG_CURSOR_PREFIX)) {
-    const rest = trimmed.slice(THREAD_MSG_CURSOR_PREFIX.length);
+  const { upstreamBefore, inner } = unwrapThreadWindowCursor(trimmed);
+  if (inner.startsWith(THREAD_MSG_CURSOR_PREFIX)) {
+    const rest = inner.slice(THREAD_MSG_CURSOR_PREFIX.length);
     const lastColon = rest.lastIndexOf(":");
     if (lastColon > 0) {
       const eventId = rest.slice(0, lastColon);
       const offset = Number.parseInt(rest.slice(lastColon + ONE_PANE), 10);
       if (eventId && Number.isInteger(offset) && offset >= 0) {
-        return { kind: "message", raw: trimmed, eventId, charOffset: offset };
+        return { kind: "message", raw: trimmed, eventId, charOffset: offset, ...(upstreamBefore ? { upstreamBefore } : {}) };
       }
     }
   }
-  if (trimmed.startsWith(THREAD_EVENT_CURSOR_PREFIX)) {
-    const eventId = trimmed.slice(THREAD_EVENT_CURSOR_PREFIX.length);
-    if (eventId) return { kind: "event", raw: trimmed, eventId };
+  if (inner.startsWith(THREAD_EVENT_CURSOR_PREFIX)) {
+    const eventId = inner.slice(THREAD_EVENT_CURSOR_PREFIX.length);
+    if (eventId) return { kind: "event", raw: trimmed, eventId, ...(upstreamBefore ? { upstreamBefore } : {}) };
   }
   return { kind: "raw", raw: trimmed };
 }
@@ -1480,48 +1483,35 @@ export function formatBudgetedThreadEvents(opts: {
   rawEvents: readonly ConvEvent[];
   hasMoreUpstream?: boolean;
   upstreamNextBefore?: string | null;
+  upstreamBefore?: string;
   maxBytes?: number;
   before?: string;
-  /** True when `rawEvents` were already cryptographically projected via `PeerTimeline.projectMany`. */
   trustedProjected?: boolean;
 }): ThreadReadResult {
-  const effectiveMaxBytes =
-    opts.maxBytes !== undefined && Number.isFinite(opts.maxBytes)
-      ? Math.min(THREAD_READ_RESULT_MAX_BYTES, Math.max(THREAD_READ_MIN_BYTES, Math.floor(opts.maxBytes)))
-      : THREAD_READ_RESULT_MAX_BYTES;
-
-  const assistantSender = opts.sessionRef.title?.trim()
-    ? `${opts.sessionRef.title.trim()} (${opts.sessionRef.agentKey})`
-    : opts.sessionRef.agentKey;
-
+  const effectiveMaxBytes = opts.maxBytes !== undefined && Number.isFinite(opts.maxBytes) ? Math.min(THREAD_READ_RESULT_MAX_BYTES, Math.max(THREAD_READ_MIN_BYTES, Math.floor(opts.maxBytes))) : THREAD_READ_RESULT_MAX_BYTES;
+  const assistantSender = opts.sessionRef.title?.trim() ? `${opts.sessionRef.title.trim()} (${opts.sessionRef.agentKey})` : opts.sessionRef.agentKey;
   const projected: ThreadReadEvent[] = [];
-  for (const ev of opts.rawEvents) {
-    const items = projectPublicThreadEvents(ev, assistantSender, Boolean(opts.trustedProjected));
-    if (items.length > 0) projected.push(...items);
-  }
-
-  // Apply explicit cursor slicing when paging backward (supports both `ev:<id>` and `msg:<id>:<offset>`).
+  for (const ev of opts.rawEvents) { const items = projectPublicThreadEvents(ev, assistantSender, Boolean(opts.trustedProjected)); if (items.length > 0) projected.push(...items); }
   const parsedCursor = parseThreadCursor(opts.before);
+  const windowAnchor = opts.upstreamBefore ?? parsedCursor?.upstreamBefore;
+  const evCursor = (id: string) => encodeThreadWindowCursor(windowAnchor, `${THREAD_EVENT_CURSOR_PREFIX}${id}`);
+  const msgSliceCursor = (id: string, off: number) => encodeThreadWindowCursor(windowAnchor, `${THREAD_MSG_CURSOR_PREFIX}${id}:${off}`);
   let candidates = projected;
+  let anchorMissing = false;
   if (parsedCursor?.kind === "event" && parsedCursor.eventId) {
     const idx = candidates.findIndex((e) => e.eventId === parsedCursor.eventId);
-    if (idx >= 0) {
-      candidates = candidates.slice(0, idx);
-    }
+    if (idx >= 0) candidates = candidates.slice(0, idx);
+    else { candidates = []; anchorMissing = true; }
   } else if (parsedCursor?.kind === "message" && parsedCursor.eventId && parsedCursor.charOffset !== undefined) {
     const idx = candidates.findIndex((e) => e.eventId === parsedCursor.eventId);
     if (idx >= 0) {
       const targetEv = candidates[idx]!;
-      if (parsedCursor.charOffset <= 0) {
-        candidates = candidates.slice(0, idx);
-      } else {
+      if (parsedCursor.charOffset <= 0) candidates = candidates.slice(0, idx);
+      else {
         const slicedText = targetEv.text.slice(0, alignCodepointBackward(targetEv.text, parsedCursor.charOffset));
-        candidates = [
-          ...candidates.slice(0, idx),
-          ...(slicedText ? [{ ...targetEv, text: slicedText, truncated: true }] : []),
-        ];
+        candidates = [...candidates.slice(0, idx), ...(slicedText ? [{ ...targetEv, text: slicedText, truncated: true }] : [])];
       }
-    }
+    } else { candidates = []; anchorMissing = true; }
   }
 
   const buildEnvelope = (
@@ -1548,9 +1538,9 @@ export function formatBudgetedThreadEvents(opts: {
     const hasOlderInCandidates = i > 0;
     const trialTruncated = hasOlderInCandidates || Boolean(opts.hasMoreUpstream);
     const trialCursor = hasOlderInCandidates
-      ? `${THREAD_EVENT_CURSOR_PREFIX}${item.eventId}`
+      ? evCursor(item.eventId)
       : opts.hasMoreUpstream
-        ? (opts.upstreamNextBefore ?? `${THREAD_EVENT_CURSOR_PREFIX}${item.eventId}`)
+        ? (opts.upstreamNextBefore ?? evCursor(item.eventId))
         : null;
     const trialBytes = measureSerializedBytes(buildEnvelope(trialEvents, trialTruncated, trialCursor));
     if (trialBytes <= effectiveMaxBytes) {
@@ -1561,7 +1551,7 @@ export function formatBudgetedThreadEvents(opts: {
     // Current event does not fit whole.
     if (selectedReversed.length === 0) {
       // Single newest message is oversized -> truncate strictly on valid UTF-8 codepoint boundary!
-      const cursorEstimate = `${THREAD_MSG_CURSOR_PREFIX}${item.eventId}:${item.text.length}`;
+      const cursorEstimate = msgSliceCursor(item.eventId, item.text.length);
       const emptyItem: ThreadReadEvent = { ...item, text: "", truncated: true };
       const overheadBytes = measureSerializedBytes(buildEnvelope([emptyItem], true, cursorEstimate));
       const availableTextBytes = Math.max(0, effectiveMaxBytes - overheadBytes);
@@ -1572,11 +1562,11 @@ export function formatBudgetedThreadEvents(opts: {
       let candidateEv: ThreadReadEvent = { ...item, text: clipped.text, truncated: true };
       let msgCursor =
         clipped.sliceStart > 0
-          ? `${THREAD_MSG_CURSOR_PREFIX}${item.eventId}:${clipped.sliceStart}`
+          ? msgSliceCursor(item.eventId, clipped.sliceStart)
           : i > 0
-            ? `${THREAD_EVENT_CURSOR_PREFIX}${item.eventId}`
+            ? evCursor(item.eventId)
             : opts.hasMoreUpstream
-              ? (opts.upstreamNextBefore ?? `${THREAD_EVENT_CURSOR_PREFIX}${item.eventId}`)
+              ? (opts.upstreamNextBefore ?? evCursor(item.eventId))
               : null;
 
       while (
@@ -1589,11 +1579,11 @@ export function formatBudgetedThreadEvents(opts: {
         candidateEv = { ...item, text: clipped.text, truncated: true };
         msgCursor =
           clipped.sliceStart > 0
-            ? `${THREAD_MSG_CURSOR_PREFIX}${item.eventId}:${clipped.sliceStart}`
+            ? msgSliceCursor(item.eventId, clipped.sliceStart)
             : i > 0
-              ? `${THREAD_EVENT_CURSOR_PREFIX}${item.eventId}`
+              ? evCursor(item.eventId)
               : opts.hasMoreUpstream
-                ? (opts.upstreamNextBefore ?? `${THREAD_EVENT_CURSOR_PREFIX}${item.eventId}`)
+                ? (opts.upstreamNextBefore ?? evCursor(item.eventId))
                 : null;
       }
 
@@ -1603,22 +1593,20 @@ export function formatBudgetedThreadEvents(opts: {
         nextBefore = msgCursor;
       } else {
         droppedOlder = true;
-        nextBefore = i > 0 ? `${THREAD_EVENT_CURSOR_PREFIX}${item.eventId}` : (opts.upstreamNextBefore ?? null);
+        nextBefore = i > 0 ? evCursor(item.eventId) : (opts.upstreamNextBefore ?? null);
       }
     } else {
       droppedOlder = true;
       const earliestIncluded = selectedReversed[selectedReversed.length - ONE_PANE]!;
-      nextBefore = `${THREAD_EVENT_CURSOR_PREFIX}${earliestIncluded.eventId}`;
+      nextBefore = evCursor(earliestIncluded.eventId);
     }
     break;
   }
 
   const finalEvents = selectedReversed.reverse();
-  const truncated = droppedOlder || Boolean(opts.hasMoreUpstream);
-  if (!droppedOlder && opts.hasMoreUpstream && nextBefore === null) {
-    nextBefore =
-      opts.upstreamNextBefore ??
-      (finalEvents.length > 0 ? `${THREAD_EVENT_CURSOR_PREFIX}${finalEvents[0]!.eventId}` : null);
+  const truncated = !anchorMissing && (droppedOlder || Boolean(opts.hasMoreUpstream));
+  if (!anchorMissing && !droppedOlder && opts.hasMoreUpstream && nextBefore === null) {
+    nextBefore = opts.upstreamNextBefore ?? (finalEvents.length > 0 ? evCursor(finalEvents[0]!.eventId) : null);
   }
 
   // Finalize exact `bytesUsed` so serialized JSON size equals `bytesUsed` and NEVER exceeds `effectiveMaxBytes`.

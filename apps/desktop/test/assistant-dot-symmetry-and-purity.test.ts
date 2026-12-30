@@ -61,7 +61,7 @@ test("one quiet header separates the left icon switcher from the five right tool
   const { ToastProvider } = await import("../src/components/PocketUI.tsx");
   const noop = () => {};
   for (const [drawer, active] of [[null, "对话"], ["memories", "记忆"], ["automation", "能力"],
-    ["connectors", "能力"], ["config", null], ["abilities", "能力"], ["onboarding", null]] as const) {
+    ["plugins", "能力"], ["tools", "能力"], ["config", null], ["abilities", "能力"], ["onboarding", null]] as const) {
     const html = renderToStaticMarkup(createElement(ToastProvider, null, createElement(AssistantHeader, {
       working: 17, blocked: 2, drawer, showCard: false, toggleCard: noop, selectSpace: noop,
       openSources: noop, openTasks: noop, onCall: noop, onClear: noop,

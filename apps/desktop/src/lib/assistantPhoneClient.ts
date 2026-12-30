@@ -18,12 +18,16 @@ import type {
 import { assetUrl } from "./bridge";
 import { defaultBotAvatarIdForRole, getBotAvatarOption } from "./botAvatars";
 import { isMockServer } from "./mock";
-import { getActiveToken, restRequest } from "./relay";
+import { getActiveToken, normalizeServer, RelayError, restRequest } from "./relay";
 import { settingsStore } from "./store";
+import { phoneSyncEpoch, phoneSyncFailure, phoneSyncStore } from "./phoneSyncState";
 import { threadAccount } from "./phoneInbox";
+import { currentPhoneOwner, hasPhoneReplyTarget, isPhoneTopic } from "./phoneReplyAccess";
 import { phoneNavigationStore } from "./phoneNavigation";
 import { resolveStageRailReservedPx, type StageRailMode } from "./assistantStageRail";
 import {
+  currentPhoneThread,
+  samePhoneThread,
   computeAssistantPhoneLayout,
   applySocialPhoneLiveEvent,
   assistantPhoneStore,
@@ -39,6 +43,63 @@ import {
 } from "./assistantPhoneState";
 
 const PHONE_API_PREFIX = "/v1/assistant/social-phone";
+/** Silent backoff duration (ms) after an older relay returns HTTP 404/unsupported for social-phone endpoints. */
+export const SOCIAL_PHONE_UNSUPPORTED_BACKOFF_MS = 10 * 60_000;
+const MAX_UNSUPPORTED_SERVERS = 32;
+
+const unsupportedByServer = new Map<string, number>();
+
+function serverCapabilityKey(server: string): string {
+  return normalizeServer(server) || server.trim().toLowerCase();
+}
+
+export function isSocialPhoneNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  if (err instanceof RelayError) {
+    return err.httpStatus === 404 || err.code === "not_found" || err.code === "unsupported";
+  }
+  const rec = err as { httpStatus?: unknown; status?: unknown; code?: unknown };
+  return (
+    rec.httpStatus === 404 ||
+    rec.status === 404 ||
+    rec.code === "not_found" ||
+    rec.code === "unsupported"
+  );
+}
+
+/** True when `server` recently returned 404/unsupported for `/v1/assistant/social-phone/*` and should silently back off. */
+export function isSocialPhoneUnsupportedForServer(server: string, now = Date.now()): boolean {
+  const key = serverCapabilityKey(server);
+  if (!key) return false;
+  const until = unsupportedByServer.get(key);
+  if (until === undefined) return false;
+  if (now >= until) {
+    unsupportedByServer.delete(key);
+    return false;
+  }
+  return true;
+}
+
+export function markSocialPhoneUnsupported(server: string, now = Date.now(), backoffMs = SOCIAL_PHONE_UNSUPPORTED_BACKOFF_MS): void {
+  const key = serverCapabilityKey(server);
+  if (!key) return;
+  unsupportedByServer.delete(key);
+  while (unsupportedByServer.size >= MAX_UNSUPPORTED_SERVERS) {
+    const oldest = unsupportedByServer.keys().next().value;
+    if (oldest === undefined) break;
+    unsupportedByServer.delete(oldest);
+  }
+  unsupportedByServer.set(key, now + Math.max(1_000, backoffMs));
+}
+
+export function clearSocialPhoneUnsupported(server?: string): void {
+  if (server) {
+    const key = serverCapabilityKey(server);
+    if (key) unsupportedByServer.delete(key);
+  } else {
+    unsupportedByServer.clear();
+  }
+}
 
 function formatHhMm(ts: number): string {
   const d = new Date(Number.isFinite(ts) && ts > 0 ? ts : Date.now());
@@ -72,6 +133,20 @@ function mapAccount(a: SocialPhoneAccount): AssistantPhoneAccount {
   };
 }
 
+/** Only an inbound external message from this precise topic is a valid reply
+ * parent. A local message id, group id or topic id is not a message id. */
+function topicReplyAnchor(t: SocialPhoneThread): string | undefined {
+  if (!isPhoneTopic(t) || !t.roomId?.trim()) return;
+  for (let i = t.messages.length - 1; i >= 0; --i) {
+    const m = t.messages[i]!;
+    if (m.senderKind !== "external" || !m.externalMessageId?.trim()) continue;
+    if (m.deliveryState === "failed" || m.deliveryState === "unverified") continue;
+    if (m.threadId !== t.id || m.roomId !== t.roomId || m.assistantId !== t.assistantId ||
+        m.bindingId !== t.bindingId || m.channel !== t.channel) return;
+    return m.externalMessageId.trim();
+  }
+}
+
 function mapThread(t: SocialPhoneThread): AssistantPhoneThread {
   const expiresMin = t.pendingApproval
     ? Math.max(1, Math.round((t.pendingApproval.expiresAt - Date.now()) / 60_000))
@@ -81,6 +156,9 @@ function mapThread(t: SocialPhoneThread): AssistantPhoneThread {
     assistantId: t.assistantId,
     bindingId: t.bindingId,
     connectorId: t.connectorId,
+    roomId: t.roomId,
+    externalThreadId: t.externalThreadId,
+    topicReplyToMessageId: topicReplyAnchor(t),
     lastMessageAt: t.lastMessageAt || t.updatedAt,
     channel: t.channel,
     channelLabel: t.channelLabel,
@@ -121,7 +199,7 @@ function mapThread(t: SocialPhoneThread): AssistantPhoneThread {
             identityLine: t.pendingApproval.identityLine,
             draftText: t.pendingApproval.draftText,
             reason: t.pendingApproval.reason,
-            resolved: t.pendingApproval.resolved === "expired" ? "rejected" : t.pendingApproval.resolved,
+            resolved: t.pendingApproval.resolved === "expired" || t.pendingApproval.resolved === "unverified" ? "rejected" : t.pendingApproval.resolved,
           },
         }
       : {}),
@@ -149,6 +227,23 @@ function mapAssistantIdentity(a: SocialPhoneAssistantIdentity): AssistantPhoneId
   };
 }
 
+function mapActivityEvent(ev: SocialPhoneActivityEvent): AssistantPhoneLiveActivity {
+  return {
+    opId: ev.opId,
+    seq: ev.seq,
+    turnId: ev.turnId ?? ev.opId,
+    isReplay: ev.isReplay,
+    settled: ev.settled,
+    assistantId: ev.assistantId,
+    threadId: ev.threadId,
+    threadTitle: ev.targetLabel,
+    channel: ev.channel,
+    stage: mapPhaseToStage(ev.phase),
+    statusText: ev.settled ? "查看完毕" : "",
+    updatedAt: ev.ts || Date.now(),
+  };
+}
+
 function mapPhaseToStage(phase: SocialPhoneActivityEvent["phase"]): AssistantPhoneLiveStage {
   if (phase === "pending_approval") return "awaiting_approval";
   return phase;
@@ -157,7 +252,7 @@ function mapPhaseToStage(phase: SocialPhoneActivityEvent["phase"]): AssistantPho
 function activeRelayCreds() {
   const { server, deviceId } = settingsStore.get();
   if (!server || isMockServer(server)) return null;
-  const token = getActiveToken();
+  const token = getActiveToken(server);
   if (!token) return null;
   return { server, token, deviceId };
 }
@@ -169,25 +264,62 @@ function currentSession(creds: PhoneSession) {
     !assistantPhoneStore.get().previewActive &&
     creds.server === server &&
     creds.deviceId === deviceId &&
-    creds.token === getActiveToken()
+    creds.token === getActiveToken(server)
   );
 }
 
-let inFlightStateRefresh: { session: PhoneSession; request: Promise<boolean> } | null = null;
+// The read epoch also changes on socket loss. An already submitted reply or
+// approval still owns its REST receipt if the viewer and credentials match.
+type SnapshotSession = PhoneSession & { epoch: number };
+function currentSnapshot(session: SnapshotSession): boolean {
+  return session.epoch === phoneSyncEpoch() && currentSession(session);
+}
 
-export async function loadSocialPhoneState(): Promise<boolean> {
-  if (assistantPhoneStore.get().previewActive) return false;
-  const creds = activeRelayCreds();
-  if (!creds) return false;
-  if (inFlightStateRefresh && currentSession(inFlightStateRefresh.session)) return inFlightStateRefresh.request;
+let inFlightStateRefresh: { session: SnapshotSession; request: Promise<boolean> } | null = null;
+
+// Match the relay REST deadline while retaining the timeout classification:
+// an untagged abort is otherwise indistinguishable from a network disconnect.
+const PHONE_SYNC_TIMEOUT_MS = 12_000;
+
+export async function loadSocialPhoneState(options?: { manual?: boolean }): Promise<boolean> {
+  const { server } = settingsStore.get();
+  if (assistantPhoneStore.get().previewActive || isMockServer(server)) return false;
+  const auth = activeRelayCreds();
+  if (!auth) {
+    const reason = server ? "请先登录或重新配对。" : "尚未连接服务器。";
+    phoneSyncStore.set({ phase: "error", reason });
+    return false;
+  }
+  const creds: SnapshotSession = { ...auth, epoch: phoneSyncEpoch() };
+  if (inFlightStateRefresh && currentSnapshot(inFlightStateRefresh.session)) return inFlightStateRefresh.request;
+  if (!options?.manual && isSocialPhoneUnsupportedForServer(creds.server)) {
+    phoneSyncStore.set({ phase: "error", reason: phoneSyncFailure({ code: "unsupported" }) });
+    return false;
+  }
+  // Stale-while-revalidate for automatic background refreshes when already `ready`:
+  // flipping `phase` back to `"loading"` would turn the open thread composer read-only and
+  // unmount the user's focused `<input>`, aborting active typing or IME composition.
+  const backgroundRefresh = !options?.manual && phoneSyncStore.get().phase === "ready";
   const request = (async () => {
+    const deadline = AbortSignal.timeout?.(PHONE_SYNC_TIMEOUT_MS);
     try {
       const res = await restRequest<SocialPhoneStateResponse>(creds.server, `${PHONE_API_PREFIX}/state`, {
         token: creds.token,
+        signal: deadline,
+        timeoutMs: PHONE_SYNC_TIMEOUT_MS,
+        cache: "no-store",
+        redirect: "error",
       });
-      if (!res?.ok || !currentSession(creds)) return false;
+      if (!currentSnapshot(creds)) return false;
+      if (res?.ok !== true) {
+        phoneSyncStore.set({ phase: "error", reason: phoneSyncFailure(res) });
+        return false;
+      }
       const threads = (res.threads ?? []).map(mapThread);
       const accounts = (res.accounts ?? []).map(mapAccount);
+      const recentActivity = (res.recentActivity ?? [])
+        .filter((ev): ev is SocialPhoneActivityEvent => Boolean(ev && typeof ev.opId === "string"))
+        .map(mapActivityEvent);
       for (const thread of threads) {
         const account = threadAccount(thread, accounts);
         if (!account) continue;
@@ -198,14 +330,25 @@ export async function loadSocialPhoneState(): Promise<boolean> {
         assistants: (res.assistants ?? []).map(mapAssistantIdentity),
         accounts,
         threads,
+        recentActivity,
         onlineChannelCount: res.onlineChannelCount ?? 0,
       });
+      if (!currentSnapshot(creds)) return false;
+      clearSocialPhoneUnsupported(creds.server);
+      phoneSyncStore.set({ phase: "ready", reason: "" });
       return true;
-    } catch {
+    } catch (err) {
+      if (!currentSnapshot(creds)) return false;
+      if (isSocialPhoneNotFoundError(err)) markSocialPhoneUnsupported(creds.server);
+      const reason = phoneSyncFailure(deadline?.aborted ? { code: "timeout" } : err);
+      phoneSyncStore.set({ phase: "error", reason });
       return false;
     }
   })();
   inFlightStateRefresh = { session: creds, request };
+  if (!backgroundRefresh) {
+    phoneSyncStore.set({ phase: "loading", reason: "" });
+  }
   try {
     return await request;
   } finally {
@@ -213,12 +356,31 @@ export async function loadSocialPhoneState(): Promise<boolean> {
   }
 }
 
+/** The wire path identifies a room by its id only. A cached or ambiguous
+ * match must not grant permission to write or acknowledge a different room. */
+function currentRemoteRoom(threadId: string, action: "reply" | "handoff" | "read") {
+  const phone = assistantPhoneStore.get();
+  if (phoneSyncStore.get().phase !== "ready") return;
+  const thread = currentPhoneThread(phone, threadId);
+  if (!thread || !currentPhoneOwner(phone, thread)) return;
+  if (action === "read" || hasPhoneReplyTarget(phone, thread, action)) return thread;
+}
+
+function acceptRoomReceipt(expected: AssistantPhoneThread, received?: SocialPhoneThread): boolean {
+  if (!received) return true;
+  const thread = mapThread(received);
+  if (!samePhoneThread(expected, thread)) return false;
+  upsertSocialPhoneThread(thread);
+  return true;
+}
+
 export async function sendSocialPhoneReplyRemote(
   threadId: string,
   text: string,
 ): Promise<{ ok: boolean; deliveryState?: "sent" | "failed" | "unverified"; error?: string }> {
+  const expected = currentRemoteRoom(threadId, "reply");
   const creds = activeRelayCreds();
-  if (!creds) return { ok: false, error: "not_connected" };
+  if (!expected || !creds) return { ok: false, error: "not_connected" };
   try {
     const res = await restRequest<{
       ok: boolean;
@@ -228,10 +390,10 @@ export async function sendSocialPhoneReplyRemote(
     }>(creds.server, `${PHONE_API_PREFIX}/threads/${encodeURIComponent(threadId)}/reply`, {
       token: creds.token,
       method: "POST",
-      body: JSON.stringify({ text }),
+      body: JSON.stringify({ text, replyToMessageId: expected.topicReplyToMessageId }),
     });
     if (!currentSession(creds)) return { ok: false, error: "session_changed" };
-    if (res.thread) upsertSocialPhoneThread(mapThread(res.thread));
+    if (!acceptRoomReceipt(expected, res.thread)) return { ok: false, deliveryState: "unverified" };
     return { ok: Boolean(res.ok), deliveryState: res.deliveryState, error: res.error };
   } catch (err) {
     return { ok: false, deliveryState: "failed", error: (err as Error).message };
@@ -239,8 +401,9 @@ export async function sendSocialPhoneReplyRemote(
 }
 
 export async function toggleSocialPhoneTakeoverRemote(threadId: string, takenOver?: boolean): Promise<boolean> {
+  const expected = currentRemoteRoom(threadId, "handoff");
   const creds = activeRelayCreds();
-  if (!creds) return false;
+  if (!expected || !creds) return false;
   try {
     const res = await restRequest<{ ok: boolean; thread?: SocialPhoneThread }>(
       creds.server,
@@ -248,7 +411,7 @@ export async function toggleSocialPhoneTakeoverRemote(threadId: string, takenOve
       { token: creds.token, method: "POST", body: JSON.stringify(takenOver === undefined ? {} : { takenOver }) },
     );
     if (!currentSession(creds)) return false;
-    if (res.thread) upsertSocialPhoneThread(mapThread(res.thread));
+    if (!acceptRoomReceipt(expected, res.thread)) return false;
     return Boolean(res.ok);
   } catch {
     return false;
@@ -256,18 +419,23 @@ export async function toggleSocialPhoneTakeoverRemote(threadId: string, takenOve
 }
 
 export async function markSocialPhoneThreadReadRemote(threadId: string): Promise<void> {
+  const expected = currentRemoteRoom(threadId, "read");
   const creds = activeRelayCreds();
-  if (!creds) return;
+  if (!expected || !creds || isSocialPhoneUnsupportedForServer(creds.server)) return;
   try {
     const res = await restRequest<{ ok: boolean; thread?: SocialPhoneThread }>(
       creds.server,
       `${PHONE_API_PREFIX}/threads/${encodeURIComponent(threadId)}/read`,
       { token: creds.token, method: "POST", body: JSON.stringify({}) },
     );
-    if (!currentSession(creds)) return;
-    if (res.thread) upsertSocialPhoneThread(mapThread(res.thread));
-  } catch {
-    // Non-fatal read sync.
+    clearSocialPhoneUnsupported(creds.server);
+    if (!currentSession(creds) || !res.ok) return;
+    // A read acknowledges the snapshot we opened. It cannot undo a later
+    // handoff (which does not change the last message timestamp).
+    if (currentPhoneThread(assistantPhoneStore.get(), threadId) === expected)
+      acceptRoomReceipt(expected, res.thread);
+  } catch (err) {
+    if (isSocialPhoneNotFoundError(err)) markSocialPhoneUnsupported(creds.server);
   }
 }
 
@@ -333,6 +501,19 @@ export function trackPhoneComposition() {
   };
 }
 
+/** True while the user is focused on or IME-composing inside any editable field in the Companion Phone. */
+export function isPhoneInputActivelyComposing(): boolean {
+  if (ime) return true;
+  if (typeof document === "undefined") return false;
+  const activeEl = document.activeElement as HTMLElement | null;
+  if (!activeEl) return false;
+  const editable =
+    activeEl.tagName === "TEXTAREA" ||
+    activeEl.tagName === "INPUT" ||
+    activeEl.isContentEditable;
+  return Boolean(editable && activeEl.closest('[data-testid="assistant-phone-shell"], .ap-shell'));
+}
+
 function readDomWakeGuards(event: SocialPhoneActivityEvent): AssistantPhoneWakeGuards {
   const st = assistantPhoneStore.get();
   const bodyEl = typeof document !== "undefined" ? document.querySelector<HTMLElement>(".v3-asst-body") : null;
@@ -341,14 +522,15 @@ function readDomWakeGuards(event: SocialPhoneActivityEvent): AssistantPhoneWakeG
       ? bodyEl.clientWidth
       : 0;
   const activeEl = typeof document !== "undefined" ? document.activeElement : null;
-  const isComposingMain = Boolean(
+  const isEditable = Boolean(
     activeEl &&
       (activeEl.tagName === "TEXTAREA" ||
         activeEl.tagName === "INPUT" ||
-        (activeEl as HTMLElement).isContentEditable) &&
-      activeEl.closest(".asst-composer-wrap"),
+        (activeEl as HTMLElement).isContentEditable),
   );
-  const currentThread = st.activeThreadId ? st.threads.find((t) => t.id === st.activeThreadId) : null;
+  const isComposingMain = Boolean(isEditable && activeEl?.closest(".asst-composer-wrap"));
+  const isComposingPhone = Boolean(isEditable && activeEl?.closest('[data-testid="assistant-phone-shell"], .ap-shell'));
+  const currentThread = currentPhoneThread(st, st.activeThreadId);
   const rail = resolveStageRailReservedPx(bodyWidth, (bodyEl?.dataset.rail ?? "none") as StageRailMode);
   const layout = computeAssistantPhoneLayout(bodyWidth, rail, true);
   const nav = phoneNavigationStore.get();
@@ -359,6 +541,7 @@ function readDomWakeGuards(event: SocialPhoneActivityEvent): AssistantPhoneWakeG
       typeof document !== "undefined" &&
       Boolean(document.querySelector('[role="dialog"], .pk-modal-overlay, .pk-modal')),
     isComposingMain,
+    isComposingPhone,
     isImeActive: ime,
     isOwnerEditingApproval: Boolean(st.editingApprovalId),
     isOwnerInTakeover: Boolean(currentThread?.takenOver),
@@ -379,20 +562,9 @@ export function dispatchSocialPhoneWsFrame(frame: ServerFrame): boolean {
   if (assistantPhoneStore.get().previewActive) return true;
   const ev = frame.event;
   if (!ev || typeof ev.opId !== "string") return true;
-  const activity: AssistantPhoneLiveActivity = {
-    opId: ev.opId,
-    seq: ev.seq,
-    turnId: ev.turnId ?? ev.opId,
-    isReplay: ev.isReplay,
-    settled: ev.settled,
-    assistantId: ev.assistantId,
-    threadId: ev.threadId,
-    threadTitle: ev.targetLabel,
-    channel: ev.channel,
-    stage: mapPhaseToStage(ev.phase),
-    statusText: ev.settled ? "查看完毕" : "",
-    updatedAt: ev.ts || Date.now(),
-  };
+  const activity = mapActivityEvent(ev);
+  const activeServer = settingsStore.get().server;
+  if (activeServer) clearSocialPhoneUnsupported(activeServer);
   if (!applySocialPhoneLiveEvent(activity, readDomWakeGuards(ev))) return true;
   if (
     ev.settled ||

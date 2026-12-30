@@ -1,7 +1,8 @@
 import { memo, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { AppState, Pressable, ScrollView, useWindowDimensions, View } from "react-native";
 import { Text } from "react-native-paper";
-import { router, useIsFocused, type Href } from "expo-router";
+import { useIsFocused, type Href } from "expo-router";
+import { mobileRouter as router } from "../../lib/routerReadiness";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { ACTION_CHAIN_PLUGIN_ID, PROTOCOL_VERSION, filterEligibleQuotaAlerts, isPrereleaseVersion, normalizeStatusIndicatorSkin, resolveActionChainPluginState, type Device } from "@herdr-pocket/protocol";
@@ -36,7 +37,6 @@ import { computeV3TabBarMetrics, horizontalPad } from "../../lib/layoutMetrics";
 import { PocketNative } from "../../../modules/pocket-native";
 import { usePalette } from "../../theme/theme";
 import { fonts, makePalette, radius, space } from "../../theme/tokens";
-
 export { classifyMobileServerMode };
 
 const LINK_TEXT = { idle: "未连接", connecting: "连接中…", online: "已连接", offline: "断开了，重连中", unauthorized: "授权失效" } as const;
@@ -332,7 +332,7 @@ function ClassicSettingsScreen() {
           <Row
             icon="compass-outline"
             title="重温新手引导"
-            sub="直接在真实页面走一遍添加电脑、扫码配对、新建空间与小羊助理"
+            sub="直接在真实页面走一遍邀请设备、扫码配对、新建空间与小羊助理"
             onPress={() => useLive.setState({ tutorialReplayOpen: true })}
           />
         </Card>
@@ -361,11 +361,11 @@ function ClassicSettingsScreen() {
       <PocketDialog
         visible={confirm}
         onDismiss={() => setConfirm(false)}
-        title="要重新配对吗？"
-        body="这台手机的授权会作废，并从设备列表里移除。服务器地址会保留，之后扫码或输入一个新的配对码就能连回来。"
+        title={demo ? "要退出演示模式吗？" : "要重新配对吗？"}
+        body={demo ? "退出演示后可扫码或输入邀请链接连接真实服务器。" : "这台手机的授权会作废，并从设备列表里移除。服务器地址会保留，之后扫码或输入一个新的配对码就能连回来。"}
         actions={[
           { label: "取消", onPress: () => setConfirm(false), tone: "ghost" },
-          { label: "重新配对", onPress: () => void leave(), tone: "danger" },
+          { label: demo ? "退出演示" : "重新配对", onPress: () => void leave(), tone: "danger" },
         ]}
       />
       {/* A save made on a config screen just closed, or another phone's change. */}

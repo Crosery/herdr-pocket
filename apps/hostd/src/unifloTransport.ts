@@ -59,8 +59,13 @@ export function isUnifloSessionEventsPath(path: string): boolean {
   return UNIFLO_SESSION_EVENTS_PATH_RE.test(path);
 }
 
-/** Forces background-only Uniflo endpoints (`/v1/usage`, `/sessions/<k>/usage`, periodic `is:root`/`is:sub` sweeps) onto the background lane. */
-export function resolveUnifloRequestPriority(path: string, requested?: Priority): Priority {
+/** Forces background-only Uniflo endpoints (`/v1/usage`, `/sessions/<k>/usage`, periodic `is:root`/`is:sub` sweeps) onto the background lane unless explicitly overridden for urgent session binding. */
+export function resolveUnifloRequestPriority(
+  path: string,
+  requested?: Priority,
+  opts?: { bypassBackgroundLane?: boolean },
+): Priority {
+  if (opts?.bypassBackgroundLane && requested === "interactive") return "interactive";
   if (requested === "background" || UNIFLO_BACKGROUND_PATH_RE.test(path)) return "background";
   return "interactive";
 }
@@ -113,6 +118,8 @@ interface RequestOptions {
   priority?: Priority;
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** Allows urgent foreground session-binding root refreshes to bypass the `/v1/usage` background queue. */
+  bypassBackgroundLane?: boolean;
 }
 interface Deadline {
   signal: AbortSignal;
@@ -353,7 +360,9 @@ async function parseResponse(
 export function getUnifloJson(
   base: string, path: string, semaphore: BoundedUnifloSemaphore, opts: RequestOptions,
 ): Promise<unknown> {
-  const effectivePriority = resolveUnifloRequestPriority(path, opts.priority);
+  const effectivePriority = resolveUnifloRequestPriority(path, opts.priority, {
+    bypassBackgroundLane: opts.bypassBackgroundLane,
+  });
   const effectiveSem = resolveEffectiveSemaphore(semaphore, opts.priority, effectivePriority);
   const semPriority = effectivePriority === "interactive" && isUnifloSessionEventsPath(path) ? "high" : "normal";
   const effectiveOpts: RequestOptions = {

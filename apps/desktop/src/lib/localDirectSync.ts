@@ -252,3 +252,11 @@ export function shouldFallbackToRelayOfferOnLocalDialFail(i: LocalDirectRelayFal
   if (!i.preferLoopback) return i.relayUp;
   return i.relayUp && i.relayHostOnline !== false;
 }
+
+/**
+ * True only when the Relay socket is open AND Relay has not reported this specific host offline
+ * (so a healthy P2P/local link is never bypassed onto a dead Relay->host hop).
+ */
+export function isHostReachableViaRelay(relayWsOpen: boolean, relayHostOnline: boolean | undefined): boolean {
+  return relayWsOpen && relayHostOnline !== false;
+}

@@ -19,6 +19,14 @@ import type {
 } from "@herdr-pocket/protocol";
 import type { ConnectorSecretRecord, QqConnectorSecret } from "./configstore.ts";
 import {
+  emitBridgeTurnError,
+  emitBridgeTurnSilent,
+  enqueueBridgeOutbound,
+  resolveBridgeReplyDisposition,
+  trackBridgeChatTurn,
+  type BridgeRawReply,
+} from "./bridgeReplySemantics.ts";
+import {
   generatePairingCode,
   normalizePairingCandidate,
   splitFeishuReplyChunks,
@@ -288,7 +296,7 @@ export interface QqBridgeDeps {
     connectorId: string,
     patch: { botName?: string; ownerPaired?: boolean },
   ) => void;
-  askAssistant: (req: QqBridgeInboundRequest) => Promise<string>;
+  askAssistant: (req: QqBridgeInboundRequest) => Promise<BridgeRawReply>;
   onStateChanged?: () => void;
   onEvent?: (level: "info" | "warn" | "error", msg: string, data?: Record<string, unknown>) => void;
   tokenUrlOverride?: string;
@@ -332,6 +340,7 @@ export class QqBridgeManager {
   private readonly runtimes = new Map<string, ManagedQqRuntime>();
   private readonly seenMessageIds = new Map<string, number>();
   private readonly chatQueues = new Map<string, Promise<void>>();
+  private readonly outboundQueues = new Map<string, Promise<void>>();
   private readonly noticeCooldowns = new Map<string, number>();
   private activeInbound = 0;
   private queuedInbound = 0;
@@ -382,6 +391,7 @@ export class QqBridgeManager {
     for (const rt of this.runtimes.values()) this.stopRuntime(rt);
     this.runtimes.clear();
     this.chatQueues.clear();
+    this.outboundQueues.clear();
   }
 
   private clearTimers(rt: ManagedQqRuntime): void {
@@ -1035,87 +1045,58 @@ export class QqBridgeManager {
     },
   ): void {
     const queueKey = `${rt.connectorId}:${turn.chatId}`;
-    const prev = this.chatQueues.get(queueKey) ?? Promise.resolve();
-    const next = prev
-      .catch(() => {})
-      .then(async () => {
-        if (this.closed) return;
-        const acquired = await this.acquireSlot();
-        if (!acquired) {
-          await this.sendChunks(
-            rt,
-            turn.scope,
-            turn.chatId,
-            "现在同时处理的消息太多了，稍等几秒再发给我试试。",
-            turn.messageId,
-            1,
-          ).catch(() => {});
-          return;
-        }
-        if (this.closed) {
-          this.releaseSlot();
-          return;
-        }
-        try {
-          const replyText = await this.deps.askAssistant({
+    trackBridgeChatTurn(this.chatQueues, queueKey, async () => {
+      if (this.closed) return;
+      const acquired = await this.acquireSlot();
+      if (!acquired) {
+        await enqueueBridgeOutbound(this.outboundQueues, queueKey, () =>
+          this.sendChunks(rt, turn.scope, turn.chatId, "现在同时处理的消息太多了，稍等几秒再发给我试试。", turn.messageId, 1),
+        ).catch(() => {});
+        return;
+      }
+      if (this.closed) {
+        this.releaseSlot();
+        return;
+      }
+      try {
+        const rawReply = await this.deps.askAssistant({
+          connectorId: rt.connectorId,
+          channelLabel: rt.label || "QQ",
+          senderOpenId: turn.senderOpenId,
+          isOwner: turn.isOwner,
+          chatId: turn.chatId,
+          isGroup: turn.isGroup,
+          messageId: turn.messageId,
+          text: turn.text,
+          origin: {
+            channel: "qq",
+            chatType: turn.isGroup ? "group" : "dm",
+            senderId: turn.senderOpenId,
+            threadId: turn.chatId,
+            externalMessageId: turn.messageId,
             connectorId: rt.connectorId,
             channelLabel: rt.label || "QQ",
-            senderOpenId: turn.senderOpenId,
-            isOwner: turn.isOwner,
-            chatId: turn.chatId,
-            isGroup: turn.isGroup,
-            messageId: turn.messageId,
-            text: turn.text,
-            origin: {
-              channel: "qq",
-              chatType: turn.isGroup ? "group" : "dm",
-              senderId: turn.senderOpenId,
-              threadId: turn.chatId,
-              externalMessageId: turn.messageId,
-              connectorId: rt.connectorId,
-              channelLabel: rt.label || "QQ",
-              direction: "inbound",
-            },
-          });
+            direction: "inbound",
+          },
+        });
+        const disposition = resolveBridgeReplyDisposition(rawReply);
+        if (disposition.kind !== "reply") {
+          emitBridgeTurnSilent(this.deps.onEvent, "qq", disposition, { connectorId: rt.connectorId, chatId: turn.chatId.slice(-8) });
+          return;
+        }
+        await enqueueBridgeOutbound(this.outboundQueues, queueKey, async () => {
+          if (this.closed) return;
           const passive = rt.passiveReplies.get(turn.chatId);
           const startSeq = passive && passive.msgId === turn.messageId ? passive.nextSeq : 1;
-          const sendRes = await this.sendChunks(
-            rt,
-            turn.scope,
-            turn.chatId,
-            replyText || "收到，但这次没生成可显示的回复。",
-            turn.messageId,
-            startSeq,
-          );
-          if (passive && passive.msgId === turn.messageId) {
-            passive.nextSeq = startSeq + Math.max(1, sendRes.sentChunks);
-          }
-          this.deps.onEvent?.("info", "qq turn replied", {
-            connectorId: rt.connectorId,
-            chatId: turn.chatId.slice(-8),
-          });
-        } catch (err) {
-          this.deps.onEvent?.("error", "qq turn failed", {
-            connectorId: rt.connectorId,
-            error: (err as Error).message,
-          });
-          await this.sendChunks(
-            rt,
-            turn.scope,
-            turn.chatId,
-            "消息收到了，但助理暂时没能回复，请稍后再试。",
-            turn.messageId,
-            1,
-          ).catch(() => {});
-        } finally {
-          this.releaseSlot();
-        }
-      })
-      .finally(() => {
-        if (this.chatQueues.get(queueKey) === next) {
-          this.chatQueues.delete(queueKey);
-        }
-      });
-    this.chatQueues.set(queueKey, next);
+          const sendRes = await this.sendChunks(rt, turn.scope, turn.chatId, disposition.text, turn.messageId, startSeq);
+          if (passive && passive.msgId === turn.messageId) passive.nextSeq = startSeq + Math.max(1, sendRes.sentChunks);
+          this.deps.onEvent?.("info", "qq turn replied", { connectorId: rt.connectorId, chatId: turn.chatId.slice(-8) });
+        });
+      } catch (err) {
+        emitBridgeTurnError(this.deps.onEvent, "qq", err, { connectorId: rt.connectorId, chatId: turn.chatId.slice(-8) });
+      } finally {
+        this.releaseSlot();
+      }
+    });
   }
 }

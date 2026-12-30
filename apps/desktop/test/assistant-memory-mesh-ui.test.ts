@@ -238,7 +238,8 @@ test("MEMORY-MESH-0330-05: SSR renders calm minimalist AssistantMemoryPane (list
     createElement(ToastProvider, null, createElement(AssistantMemoryPane)),
   );
   assert.match(paneHtml, /data-testid="assistant-memory-pane"/);
-  assert.match(paneHtml, /12 条记忆 · 16 关联/);
+  assert.match(paneHtml, /12 条记忆/);
+  assert.match(paneHtml, /16 关联/);
   assert.match(paneHtml, /data-testid="memory-view-list"/);
   assert.match(paneHtml, /data-testid="memory-view-graph"/);
   assert.match(paneHtml, /data-testid="assistant-memory-list"/);

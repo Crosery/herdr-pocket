@@ -9,6 +9,7 @@ import type { Agent } from "@herdr-pocket/protocol";
 type ExtendedAgent = Agent & {
   exitedToShell?: boolean;
   dormant?: boolean;
+  lastTurnDone?: boolean;
 };
 
 function sameOptionalStringList(
@@ -77,6 +78,7 @@ export function sameAgentRowFields(a: Agent, b: Agent): boolean {
     a.isShell !== b.isShell ||
     ax.exitedToShell !== bx.exitedToShell ||
     ax.dormant !== bx.dormant ||
+    Boolean(ax.lastTurnDone) !== Boolean(bx.lastTurnDone) ||
     a.status !== b.status ||
     a.statusKind !== b.statusKind ||
     a.statusNote !== b.statusNote ||

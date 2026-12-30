@@ -45,6 +45,7 @@ export interface OAuthStateRecord {
   readonly codeVerifier: string;
   readonly nonce: string;
   readonly redirectUri: string;
+  readonly clientRedirectUri?: string;
   readonly linkAccountId?: string;
   readonly expiresAt: number;
 }
@@ -97,6 +98,7 @@ interface StateRow {
   code_verifier: string;
   nonce: string;
   redirect_uri: string;
+  client_redirect_uri: string | null;
   link_account_id: string | null;
   expires_at: number;
 }
@@ -142,6 +144,7 @@ export class OAuthStore {
         code_verifier TEXT NOT NULL,
         nonce TEXT NOT NULL,
         redirect_uri TEXT NOT NULL,
+        client_redirect_uri TEXT,
         link_account_id TEXT,
         expires_at INTEGER NOT NULL,
         consumed_at INTEGER
@@ -158,15 +161,22 @@ export class OAuthStore {
       );
       CREATE INDEX IF NOT EXISTS oauth_sessions_account ON oauth_sessions (account_id);
     `);
+    const stateCols = new Set(
+      (this.db.prepare("PRAGMA table_info(oauth_states)").all() as Array<{ name: string }>).map((c) => c.name),
+    );
+    if (!stateCols.has("client_redirect_uri")) {
+      this.db.exec("ALTER TABLE oauth_states ADD COLUMN client_redirect_uri TEXT");
+    }
   }
 
-  /** Stores a one-time OAuth authorization state (hashed) bound to PKCE verifier, nonce, and redirect URI. */
+  /** Stores a one-time OAuth authorization state (hashed) bound to PKCE verifier, nonce, and redirect URIs. */
   saveState(params: {
     readonly rawState: string;
     readonly provider: OAuthProvider;
     readonly codeVerifier: string;
     readonly nonce: string;
     readonly redirectUri: string;
+    readonly clientRedirectUri?: string;
     readonly linkAccountId?: string;
     readonly expiresAt: number;
   }): void {
@@ -174,8 +184,8 @@ export class OAuthStore {
     this.db
       .prepare(
         `INSERT INTO oauth_states
-          (state_hash, provider, code_verifier, nonce, redirect_uri, link_account_id, expires_at, consumed_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, NULL)`,
+          (state_hash, provider, code_verifier, nonce, redirect_uri, client_redirect_uri, link_account_id, expires_at, consumed_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
       )
       .run(
         hash,
@@ -183,6 +193,7 @@ export class OAuthStore {
         params.codeVerifier,
         params.nonce,
         params.redirectUri,
+        params.clientRedirectUri ?? null,
         params.linkAccountId ?? null,
         params.expiresAt,
       );
@@ -207,7 +218,7 @@ export class OAuthStore {
       }
       const row = this.db
         .prepare(
-          "SELECT provider, code_verifier, nonce, redirect_uri, link_account_id, expires_at FROM oauth_states WHERE state_hash = ?",
+          "SELECT provider, code_verifier, nonce, redirect_uri, client_redirect_uri, link_account_id, expires_at FROM oauth_states WHERE state_hash = ?",
         )
         .get(hash) as StateRow | undefined;
       this.db.exec("COMMIT");
@@ -217,6 +228,7 @@ export class OAuthStore {
         codeVerifier: row.code_verifier,
         nonce: row.nonce,
         redirectUri: row.redirect_uri,
+        ...(row.client_redirect_uri ? { clientRedirectUri: row.client_redirect_uri } : {}),
         ...(row.link_account_id ? { linkAccountId: row.link_account_id } : {}),
         expiresAt: row.expires_at,
       };

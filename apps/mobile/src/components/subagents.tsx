@@ -2,7 +2,7 @@ import { prioritizeWorkers } from "@herdr-pocket/protocol";
 import { useCallback, useEffect, useState } from "react";
 import { FlatList, Modal, Pressable, ScrollView, View } from "react-native";
 import { Text } from "react-native-paper";
-import { router } from "expo-router";
+import { mobileRouter as router } from "../lib/routerReadiness";
 import * as Clipboard from "expo-clipboard";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useQuery } from "@tanstack/react-query";

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { ChevronRight, Sparkles, Wrench } from "lucide-react";
+import { AlertCircle, CheckCircle2, ChevronRight, Sparkles, Wrench } from "lucide-react";
 import {
   getOfficialAssistantPluginMeta,
   type AssistantPluginId,
@@ -12,6 +12,7 @@ import {
   resolvePluginHardBlockRepairCta,
   resolvePluginOptionalEnhancement,
   resolvePluginVerificationStatus,
+  type AssistantModelContextLike,
   type AssistantPluginConfigWithReuse,
   type AssistantPluginHealthWithReuse,
   type PluginRepairActionCta,
@@ -33,6 +34,8 @@ export interface SdkPluginSettingsFormProps {
   busy: boolean;
   testing: boolean;
   serverConnected: boolean;
+  dirtySinceVerification?: boolean;
+  assistantContext?: AssistantModelContextLike | null;
   onUpdateField: (key: string, value: string | number | boolean) => void;
   onUpdateSecret: (key: string, value: string) => void;
   onClearSecret: (fieldKey: string) => void;
@@ -43,6 +46,15 @@ export interface SdkPluginSettingsFormProps {
   onRepairAction?: (cta: PluginRepairActionCta) => void;
 }
 
+function disclosureStatusBadge(
+  autoReuse: ReturnType<typeof resolvePluginAutoReuseState>,
+): { label: string; tone: "mint" | "sky" | "warn" | "neutral" } {
+  if (autoReuse.hasCustomOverride) return { label: "已自定义", tone: "sky" };
+  if (autoReuse.autoReusing) return { label: "已复用主模型", tone: "mint" };
+  if (autoReuse.readinessState === "inheritable") return { label: "可复用主模型", tone: "sky" };
+  return { label: "待填写", tone: "warn" };
+}
+
 export function SdkPluginSettingsForm({
   entry,
   savedCfg,
@@ -51,6 +63,8 @@ export function SdkPluginSettingsForm({
   busy,
   testing,
   serverConnected,
+  dirtySinceVerification = false,
+  assistantContext,
   onUpdateField,
   onUpdateSecret,
   onClearSecret,
@@ -72,10 +86,12 @@ export function SdkPluginSettingsForm({
           draftValues: draft.values,
           draftSecrets: draft.secrets,
           health: activeHealth,
+          dirtySinceVerification,
+          assistantContext,
         },
         fields,
       ),
-    [activeHealth, draft.secrets, draft.values, fields, savedCfg],
+    [activeHealth, assistantContext, dirtySinceVerification, draft.secrets, draft.values, fields, savedCfg],
   );
 
   const verificationStatus = useMemo(
@@ -85,8 +101,9 @@ export function SdkPluginSettingsForm({
         inheritedFromAssistant: savedCfg?.inheritedFromAssistant,
         autoReusing: autoReuse.autoReusing,
         hasExplicitConfig: autoReuse.hasCustomOverride,
+        dirtySinceVerification,
       }),
-    [activeHealth, autoReuse.autoReusing, autoReuse.hasCustomOverride, savedCfg?.inheritedFromAssistant],
+    [activeHealth, autoReuse.autoReusing, autoReuse.hasCustomOverride, dirtySinceVerification, savedCfg?.inheritedFromAssistant],
   );
 
   const optionalEnhancement = useMemo(
@@ -251,37 +268,58 @@ export function SdkPluginSettingsForm({
     );
   };
 
+  const showSingleStateBanner = autoReuse.readinessState !== null;
+  const disclosureBadge = disclosureStatusBadge(autoReuse);
+  const bannerStyle =
+    autoReuse.readinessTone === "mint"
+      ? { background: "var(--mint-soft)", color: "var(--mint-text)", border: "1px solid color-mix(in srgb, var(--mint-text) 20%, transparent)" }
+      : autoReuse.readinessTone === "sky"
+        ? { background: "var(--surface-2)", color: "var(--ink)", border: "1px solid var(--divider)" }
+        : { background: "var(--surface-2)", color: "var(--ink)", border: "1px solid var(--divider)" };
+
+  const showDistinctTestResult = Boolean(
+    testResult && testResult.message.trim() !== autoReuse.nextStep.trim(),
+  );
+  const showDistinctRepairBar = Boolean(
+    hardRepairCta && !(hardRepairCta.action === "configure_plugin" && advancedOpen),
+  );
+
   return (
     <div className="sdk-detail-section">
       <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
         <h2 className="sdk-detail-sec-title">参数设置</h2>
-        {verificationStatus ? (
+        {!showSingleStateBanner && verificationStatus ? (
           <span data-testid={`sdk-plugin-verification-badge-${entry.id}`}>
             <PocketBadge tone={verificationStatus.tone}>{verificationStatus.label}</PocketBadge>
           </span>
         ) : null}
       </div>
 
-      {autoReuse.autoReusing && activeHealth?.state !== "error" ? (
+      {showSingleStateBanner ? (
         <div
-          data-testid={`sdk-plugin-auto-reuse-banner-${entry.id}`}
+          data-testid={autoReuse.autoReusing ? `sdk-plugin-auto-reuse-banner-${entry.id}` : `sdk-plugin-readiness-banner-${entry.id}`}
+          data-readiness-state={autoReuse.readinessState}
           style={{
             display: "flex",
             flexDirection: "column",
             gap: 4,
             padding: "10px 12px",
             borderRadius: 10,
-            background: "var(--mint-soft)",
-            color: "var(--mint-text)",
-            border: "1px solid color-mix(in srgb, var(--mint-text) 20%, transparent)",
+            ...bannerStyle,
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", fontSize: "calc(12.5px * var(--ts, 1))", fontWeight: 700 }}>
-            <Sparkles size={13} aria-hidden="true" />
-            <span>{autoReuse.badgeLabel}</span>
+            {autoReuse.readinessState === "verified" ? (
+              <CheckCircle2 size={13} aria-hidden="true" />
+            ) : autoReuse.readinessState === "unconfigured" || autoReuse.readinessState === "incomplete_config" ? (
+              <AlertCircle size={13} aria-hidden="true" />
+            ) : (
+              <Sparkles size={13} aria-hidden="true" />
+            )}
+            <span>{autoReuse.autoReusing ? autoReuse.badgeLabel : autoReuse.readinessLabel}</span>
           </div>
           <span style={{ fontSize: "calc(11.5px * var(--ts, 1))", color: "var(--muted)" }}>
-            默认复用小羊主模型，点击「测试连接」可做真实联网验证；如需独立接口或密钥，可展开下方可选项。
+            {autoReuse.nextStep}
           </span>
         </div>
       ) : null}
@@ -306,9 +344,7 @@ export function SdkPluginSettingsForm({
           >
             <ChevronRight size={14} className="sdk-detail-cap-chev" aria-hidden="true" />
             <span className="sdk-detail-sec-title">{PLUGIN_CUSTOM_SECTION_TITLE}</span>
-            <PocketBadge tone={autoReuse.hasCustomOverride ? "sky" : "mint"}>
-              {autoReuse.hasCustomOverride ? "已自定义" : "默认复用中"}
-            </PocketBadge>
+            <PocketBadge tone={disclosureBadge.tone}>{disclosureBadge.label}</PocketBadge>
           </summary>
           <div className="sdk-setting-rows" style={{ marginTop: 10 }}>
             {advancedFields.map(renderField)}
@@ -316,7 +352,7 @@ export function SdkPluginSettingsForm({
         </details>
       ) : null}
 
-      {testResult ? (
+      {showDistinctTestResult && testResult ? (
         <div
           className={`sdk-plugin-test-banner ${
             testResult.ok ? "is-ok" : testResult.state === "needs_config" ? "is-warn" : "is-err"
@@ -366,7 +402,7 @@ export function SdkPluginSettingsForm({
         </div>
       ) : null}
 
-      {hardRepairCta ? (
+      {showDistinctRepairBar && hardRepairCta ? (
         <div
           data-testid={`sdk-plugin-repair-bar-${entry.id}`}
           style={{

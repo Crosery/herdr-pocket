@@ -1,11 +1,10 @@
 import { usePhoneReading } from "../lib/usePhoneReading";
 import { useImeKeyGuard } from "../lib/composerKeys";
-import { memo, type RefObject } from "react";
-import { ArrowLeft, ArrowUpRight, MessageCircle, Send, Users } from "lucide-react";
+import { memo, useMemo, type MouseEvent, type RefObject } from "react";
+import { ArrowLeft, MessageCircle, Send, Users } from "lucide-react";
 import {
-  clearPromoteToMainChat,
+  channelLabelOf,
   openAssistantPhoneThread,
-  requestPromoteToMainChat,
   setAssistantPhoneLightboxImage,
   updateAssistantPhoneDraft,
   type AssistantPhoneAccount,
@@ -17,6 +16,13 @@ import { AssistantPhoneAttachmentGrid, AssistantPhoneThreadRouteBar } from "./As
 import { PocketButton, PocketIconButton, PocketInput } from "./PocketUI";
 import { continuesDispatch, RadioDispatch } from "./RadioDispatch";
 
+// Pointer actions next to a live draft should not blur its input. Keyboard
+// navigation stays native, including Tab and Space on the handoff button.
+function keepDraftFocus(event: MouseEvent<HTMLButtonElement>) {
+  const input = event.currentTarget.closest(".ap-composer")?.querySelector("input");
+  if (event.button === 0 && input === document.activeElement) event.preventDefault();
+}
+
 export interface AssistantPhoneThreadPaneProps {
   thread: AssistantPhoneThread;
   currentAssistant: AssistantPhoneIdentityOption;
@@ -26,8 +32,9 @@ export interface AssistantPhoneThreadPaneProps {
   phone: AssistantPhoneState;
   isDrafting: boolean;
   threadScrollRef: RefObject<HTMLDivElement | null>;
-  onSendTakeover: () => void;
-  onConfirmPromote: () => void;
+  onSendTakeover?: () => void;
+  onHandoff?: () => void;
+  busy?: boolean;
 }
 
 export const AssistantPhoneThreadPane = memo(function AssistantPhoneThreadPane({
@@ -40,12 +47,24 @@ export const AssistantPhoneThreadPane = memo(function AssistantPhoneThreadPane({
   isDrafting,
   threadScrollRef,
   onSendTakeover,
-  onConfirmPromote,
+  onHandoff,
+  busy,
 }: AssistantPhoneThreadPaneProps) {
   const ime = useImeKeyGuard();
   const {pending,latest} = usePhoneReading(threadScrollRef,activeThreadIsoKey,thread.messages.length);
   const draftValue = activeThreadIsoKey ? (phone.draftsByKey[activeThreadIsoKey] ?? "") : "";
+  const unconfirmed = useMemo(() => {
+    for (let i = thread.messages.length - 1; i >= 0; i--) {
+      const message = thread.messages[i]!;
+      if (message.senderKind !== "external")
+        return message.deliveryState === "unverified" ? message.text?.trim() : undefined;
+    }
+  }, [thread.messages]);
+  const repeated = Boolean(unconfirmed && draftValue.trim() === unconfirmed);
+  const blocked = busy || repeated || !draftValue.trim();
   const companionAvatar = assistantActiveAvatarSrc || currentAssistant.avatarSrc;
+  const platform = thread.channelLabel?.trim() || channelLabelOf(thread.channel);
+  const account = activeThreadAccount?.displayName?.trim() || thread.accountDisplayName?.trim();
 
   return (
     <div className="ap-thread-pane rd-panel rd-conversation" data-testid="assistant-phone-thread-view">
@@ -69,35 +88,19 @@ export const AssistantPhoneThreadPane = memo(function AssistantPhoneThreadPane({
           )}
         </div>
         <div className="ap-thread-head-info">
-          <span className="ap-thread-name truncate">{thread.title}</span>
-          <span className="ap-thread-sub truncate">{thread.channelLabel} · {thread.chatType === "group" ? "群聊" : "私聊"}</span>
+          <bdi className="ap-thread-name">{thread.title}</bdi>
+          <span className="ap-thread-sub">
+            {thread.chatType === "group" ? "群聊" : thread.chatType === "thread" ? "话题" : "私聊"}
+          </span>
         </div>
-        <PocketIconButton
-          size="sm"
-          aria-label="引用摘要到主对话"
-          title="把最近一句带到主对话"
-          data-testid="assistant-phone-promote-btn"
-          onClick={() => {
-            const lastMsg = thread.messages[thread.messages.length - 1];
-            const snippet = lastMsg
-              ? `[${thread.channelLabel} · ${thread.title}] ${lastMsg.senderName}：${lastMsg.text || "[图片]"}`
-              : `[${thread.channelLabel} · ${thread.title}]`;
-            requestPromoteToMainChat(thread.id, snippet);
-          }}
-        >
-          <ArrowUpRight size={14} />
-        </PocketIconButton>
       </div>
 
       <AssistantPhoneThreadRouteBar
         channel={thread.channel}
-        accountName={
-          thread.accountDisplayName ||
-          activeThreadAccount?.displayName ||
-          `${currentAssistant.name}（${thread.channelLabel}）`
-        }
-        accountAvatarUrl={thread.accountAvatarUrl || activeThreadAccount?.avatarUrl}
-        recipientName={thread.title}
+        platform={platform}
+        accountName={account === thread.title ? "与会话同名" : account === platform ? "未命名" : account}
+        accountAvatarUrl={activeThreadAccount?.avatarUrl || thread.accountAvatarUrl}
+        replyAs={onSendTakeover ? currentAssistant.name : undefined}
       />
 
       <div className="ap-messages" ref={threadScrollRef}>
@@ -108,7 +111,7 @@ export const AssistantPhoneThreadPane = memo(function AssistantPhoneThreadPane({
             avatar={m.senderKind === "external" ? m.senderAvatarUrl : companionAvatar}
             name={m.senderName}
             time={m.timeLabel}
-            tag={m.statusTag}
+            tag={m.deliveryState === "unverified" ? undefined : m.statusTag}
             receipt={m.deliveryState}
             continuation={continuesDispatch(thread.messages[index - 1], m, thread.chatType === "dm")}
           >
@@ -119,6 +122,11 @@ export const AssistantPhoneThreadPane = memo(function AssistantPhoneThreadPane({
                 attachments={m.attachments}
                 onPreviewImage={(src, alt) => setAssistantPhoneLightboxImage({ src, alt })}
               />
+            )}
+            {m.deliveryState === "unverified" && (
+              <small className="ap-receipt-check" data-testid="assistant-phone-unverified">
+                发送结果待确认，请先核对原渠道，避免重复发送。
+              </small>
             )}
           </RadioDispatch>
         ))}
@@ -139,54 +147,52 @@ export const AssistantPhoneThreadPane = memo(function AssistantPhoneThreadPane({
         ) : null}
       </div>
 
-      {phone.promotePreview?.threadId === thread.id ? (
-        <div className="ap-promote-confirm" data-testid="assistant-phone-promote-confirm">
-          <div className="ap-promote-title">仅带入这条摘录到主对话</div>
-          <div className="ap-promote-snippet">{phone.promotePreview.snippet}</div>
-          <div className="ap-promote-actions">
-            <PocketButton
-              variant="primary"
-              size="sm"
-              data-testid="assistant-phone-promote-confirm-btn"
-              onClick={onConfirmPromote}
-            >
-              <span>带入主对话</span>
-            </PocketButton>
-            <PocketButton variant="ghost" size="sm" onClick={clearPromoteToMainChat}>
-              <span>取消</span>
-            </PocketButton>
-          </div>
-        </div>
-      ) : null}
-
       {pending > 0 && <PocketButton size="sm" onClick={latest}>下方 {pending} 条新消息</PocketButton>}
       <footer className="ap-composer">
-        <div className="ap-composer-row">
-          <PocketInput
-            aria-label={`替${currentAssistant.name}发一句消息`}
-            placeholder={`帮${currentAssistant.name}补一句…`}
-            value={draftValue} {...ime.compositionProps} onBlur={ime.onBlur}
-            onChange={(e) => activeThreadIsoKey && updateAssistantPhoneDraft(activeThreadIsoKey, e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey && !e.repeat && !ime.isBlocked(e)) {
-                e.preventDefault();
-                onSendTakeover();
-              }
-            }}
-            data-testid="assistant-phone-reply-input"
-          />
-          <PocketIconButton
-            size="sm"
-            aria-label="发送消息"
-            title="发送消息"
-            className="ap-send-btn"
-            data-testid="assistant-phone-reply-send"
-            disabled={!draftValue.trim()}
-            onClick={onSendTakeover}
-          >
-            <Send size={14} />
-          </PocketIconButton>
-        </div>
+        {thread.takenOver && (
+          <div className="ap-owner-control" data-testid="assistant-phone-takeover">
+            <small>你已接管，自动回复已暂停</small>
+            <PocketButton size="sm" variant="soft" disabled={!onHandoff || busy}
+              onMouseDown={keepDraftFocus} onClick={onHandoff}
+              data-testid="assistant-phone-handoff">
+              交回助理
+            </PocketButton>
+          </div>
+        )}
+        {repeated && onSendTakeover && <small role="status">上一条结果待确认，请勿重复发送。</small>}
+        {onSendTakeover ? (
+          <div className="ap-composer-row">
+            <PocketInput
+              aria-label={`替${currentAssistant.name}发一句消息`}
+              placeholder={`帮${currentAssistant.name}补一句…`}
+              value={draftValue} {...ime.compositionProps} onBlur={ime.onBlur}
+              onChange={(e) => activeThreadIsoKey && updateAssistantPhoneDraft(activeThreadIsoKey, e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey && !e.repeat && !ime.isBlocked(e)) {
+                  e.preventDefault();
+                  if (!blocked) onSendTakeover();
+                }
+              }}
+              data-testid="assistant-phone-reply-input"
+            />
+            <PocketIconButton
+              size="sm"
+              aria-label="发送消息"
+              title="发送消息"
+              className="ap-send-btn"
+              data-testid="assistant-phone-reply-send"
+              disabled={blocked}
+              onMouseDown={keepDraftFocus}
+              onClick={onSendTakeover}
+            >
+              <Send size={14} />
+            </PocketIconButton>
+          </div>
+        ) : (
+          <small role="status" data-testid="assistant-phone-reply-readonly">
+            {phone.serverBacked ? "当前会话只读，暂时无法发送消息" : "历史消息只读，无法回复"}
+          </small>
+        )}
       </footer>
     </div>
   );

@@ -76,7 +76,7 @@ describe("v0.3.34 UX upgrades: same-space done sync, sidebar/tab surface contras
     assert.match(agentsView, /acknowledgeAgentAndSpaceSiblings\(/);
 
     const mobileAgentPage = readFileSync(resolve(MOBILE_SRC, "app/agent/[key].tsx"), "utf8");
-    assert.match(mobileAgentPage, /agentSpace\(a\) === spaceName/);
+    assert.match(mobileAgentPage, /call\(agent\.deviceId,\s*"agent\.seen"/);
   });
 
   it("separates sidebar, tab strip, inactive hover, and restrained active surfaces cleanly in both light and dark themes", () => {

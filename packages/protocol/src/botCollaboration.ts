@@ -6,6 +6,9 @@ export * from "./botRoomLive.ts";
 export const ASSISTANT_NEEDS_YOU_PATH = "/v1/assistant/needs-you";
 export const BOT_ROOMS_API_PREFIX = "/v1/assistant/bot-rooms";
 export const BOT_DIRECT_ROOM_PATH = BOT_ROOMS_API_PREFIX + "/direct";
+export function botRoomRetryPath(roomId: string): string {
+  return `${BOT_ROOMS_API_PREFIX}/${encodeURIComponent(roomId)}/retry`;
+}
 export const BOT_HANDOFFS_API_PREFIX = "/v1/assistant/bot-handoffs";
 export const BOT_ANSWER_PREFIX = "pbanswer:";
 /** The first delegation is depth 1. Persist the ancestry before dispatching. */
@@ -178,6 +181,24 @@ export interface NeedsYouOverview {
   items: NeedsYouItem[];
 }
 
+export const BOT_TURN_FAILURE_CODES = [
+  "empty_reply",
+  "stopped",
+  "rate_limited_429",
+  "timeout",
+  "auth",
+  "denied",
+  "unknown_model",
+  "offline",
+  "local_error",
+  "cloud_error",
+  "unverified",
+] as const;
+export type BotTurnFailureCode = (typeof BOT_TURN_FAILURE_CODES)[number];
+export function isBotTurnFailureCode(value: unknown): value is BotTurnFailureCode {
+  return typeof value === "string" && (BOT_TURN_FAILURE_CODES as readonly string[]).includes(value);
+}
+
 export type BotHandoffStatus = "queued" | "running" | "answered" | "failed" | "stopped" | "unverified";
 export interface BotHandoffRequest {
   kind: "handoff" | "question";
@@ -198,6 +219,7 @@ export interface BotHandoffRecord extends BotHandoffRequest {
   sequence: number;
   answer?: string;
   error?: string;
+  failureCode?: BotTurnFailureCode;
   incidentKey?: string;
   createdAt: number;
   updatedAt: number;
@@ -240,6 +262,7 @@ export interface BotRoomMessage {
   requestId?: string;
   replyToMessageId?: string;
   runStatus?: BotRoomRunStatus;
+  failureCode?: BotTurnFailureCode;
   failureReason?: string;
   /** Direct-only metadata; never embed image data or a remote URL in a room event. */
   attachments?: AssistantItemAttachment[];
@@ -258,6 +281,8 @@ export interface BotRoomDetail extends BotRoomSummary {
 export interface OpenDirectBotRoomRequest { botId: string }
 export interface OpenDirectBotRoomResponse { room: BotRoomDetail }
 export interface SendDirectBotRoomMessageRequest { text: string; requestId: string; images?: AssistantImageUploadInput[] }
+export interface BotRoomRetryRequest { requestId: string; messageId: string; runId: string }
+export interface BotRoomRetryResponse { room: BotRoomRecord; runId: string }
 export interface CollabBotTopicList { header: CollabBotHeader; rooms: BotRoomRecord[] }
 export interface CreateCollabTopicRequest { name: string }
 export interface DeleteCollabBotRequest { confirmName: string; revision: string }

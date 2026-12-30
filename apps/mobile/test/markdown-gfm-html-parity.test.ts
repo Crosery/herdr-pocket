@@ -106,11 +106,11 @@ test("Mobile markdownHtml cleans real repository README.md without leaking raw H
   const readme = await readTextRelative("../../../README.md");
   const normalized = normalizeMarkdownHtml(readme, { dark: true });
 
-  assert.ok(normalized.includes("# Herdr Pocket"));
-  assert.ok(normalized.includes("![Herdr Pocket logo](docs/readme/logo.png)"));
+  assert.ok(normalized.includes("# Atmamis"));
+  assert.ok(normalized.includes("![Atmamis logo](docs/readme/logo.png)"));
   assert.ok(
     normalized.includes(
-      "![Herdr Pocket workspace across desktop split workbench and mobile client](docs/readme/preview-dark.webp)",
+      "![Atmamis workspace across desktop split workbench and mobile client](docs/readme/preview-dark.webp)",
     ),
   );
   assert.ok(normalized.includes("![Latest Release](https://img.shields.io/github/v/release/Crosery/herdr-pocket"));

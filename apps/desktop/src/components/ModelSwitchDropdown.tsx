@@ -31,6 +31,7 @@ import {
 import { areEquivalentModelIds, formatModelSwitchReason } from "../lib/modelSwitchStatus";
 import { readCoalescer } from "../lib/relay";
 import { isImeComposingKeyEvent, useImeKeyGuard } from "../lib/composerKeys";
+import { computeModelSwitchCoords, type ModelSwitchCoords } from "../lib/popoverLayout";
 import { overlayStore } from "./PocketUI";
 
 export { EffortSliderControl } from "./EffortSliderControl";
@@ -52,13 +53,6 @@ const OMP_ROLE_DESCRIPTIONS: Record<OmpModelRole, string> = {
 type DropdownEntry =
   | { kind: "model"; model: AgentModelOption }
   | { kind: "custom"; id: string };
-
-interface PopCoords {
-  left: number;
-  bottom: number;
-  width: number;
-  maxHeight: number;
-}
 
 export interface ModelSwitchDropdownProps {
   open: boolean;
@@ -105,12 +99,8 @@ export function ModelSwitchDropdown({
   const [editingRole, setEditingRole] = useState<OmpModelRole | null>(null);
   const [roleNotice, setRoleNotice] = useState<string | null>(null);
   const [fetchRev, setFetchRev] = useState(0);
-  const [coords, setCoords] = useState<PopCoords>({
-    left: 24,
-    bottom: 84,
-    width: mode === "thinking" ? 268 : isOmp ? 364 : 340,
-    maxHeight: 320,
-  });
+  const [coords, setCoords] = useState<ModelSwitchCoords | null>(null);
+  const targetWidth = viewMode === "thinking" ? 268 : isOmp ? 364 : 340;
 
   const binding = modelCatalogBinding(agent);
   const seededFallback = useMemo(
@@ -198,25 +188,20 @@ export function ModelSwitchDropdown({
   };
 
   useLayoutEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setCoords(null);
+      return;
+    }
     const measure = () => {
-      const targetWidth = viewMode === "thinking" ? 268 : isOmp ? 364 : 340;
-      const anchor = anchorRef.current ?? fallbackAnchorRef?.current ?? null;
-      if (!anchor) {
-        setCoords({
-          left: 24,
-          bottom: 84,
-          width: Math.min(targetWidth, Math.max(200, window.innerWidth - 24)),
-          maxHeight: 320,
-        });
-        return;
-      }
-      const rect = anchor.getBoundingClientRect();
-      const width = Math.min(targetWidth, Math.max(200, window.innerWidth - 24));
-      const left = Math.max(12, Math.min(rect.left, window.innerWidth - width - 12));
-      const bottom = window.innerHeight - rect.top + 6;
-      const maxHeight = Math.max(120, Math.min(380, rect.top - 18));
-      setCoords({ left, bottom, width, maxHeight });
+      setCoords((prev) =>
+        computeModelSwitchCoords(
+          anchorRef.current?.getBoundingClientRect(),
+          fallbackAnchorRef?.current?.getBoundingClientRect(),
+          targetWidth,
+          undefined,
+          prev,
+        ),
+      );
     };
     measure();
     window.addEventListener("resize", measure);
@@ -225,7 +210,7 @@ export function ModelSwitchDropdown({
       window.removeEventListener("resize", measure);
       window.removeEventListener("scroll", measure, true);
     };
-  }, [open, viewMode, isOmp, anchorRef, fallbackAnchorRef]);
+  }, [open, targetWidth, anchorRef, fallbackAnchorRef]);
 
   useEffect(() => {
     if (!open) return;
@@ -371,6 +356,14 @@ export function ModelSwitchDropdown({
 
   if (!open) return null;
 
+  const effectiveCoords =
+    coords ??
+    computeModelSwitchCoords(
+      typeof window !== "undefined" ? anchorRef.current?.getBoundingClientRect() : null,
+      typeof window !== "undefined" ? fallbackAnchorRef?.current?.getBoundingClientRect() : null,
+      targetWidth,
+    );
+
   const commitModel = (id: string) => {
     const clean = id.trim();
     if (!clean) return;
@@ -436,10 +429,12 @@ export function ModelSwitchDropdown({
         aria-label="切换思考等级"
         style={{
           position: "fixed",
-          left: coords.left,
-          bottom: coords.bottom,
-          width: coords.width,
-          maxHeight: coords.maxHeight,
+          left: effectiveCoords.left,
+          bottom: effectiveCoords.bottom,
+          width: effectiveCoords.width,
+          minWidth: effectiveCoords.width,
+          maxHeight: effectiveCoords.maxHeight,
+          transformOrigin: "bottom left",
           zIndex: 2200,
         }}
       >
@@ -486,10 +481,12 @@ export function ModelSwitchDropdown({
       aria-label={isOmp && ompTab === "roles" ? "OMP 角色模型设置" : "切换模型"}
       style={{
         position: "fixed",
-        left: coords.left,
-        bottom: coords.bottom,
-        width: coords.width,
-        maxHeight: coords.maxHeight,
+        left: effectiveCoords.left,
+        bottom: effectiveCoords.bottom,
+        width: effectiveCoords.width,
+        minWidth: effectiveCoords.width,
+        maxHeight: effectiveCoords.maxHeight,
+        transformOrigin: "bottom left",
         zIndex: 2200,
       }}
     >

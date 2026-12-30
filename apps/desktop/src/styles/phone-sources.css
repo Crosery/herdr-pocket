@@ -1,5 +1,6 @@
 /* One scroll plane for accounts and feeds; top and bottom navigation stay outside it. */
-.ap-screen .phone-sources .ap-page-scroll {
+.ap-screen .phone-sources { container: source-hub / size; }
+.ap-screen .phone-sources > .ap-page-scroll {
   gap: 16px;
   padding: 8px 12px 14px 10px;
 }
@@ -15,13 +16,6 @@
   min-width: 0;
   flex: 1;
   font-size: var(--rd-body);
-}
-.ap-screen .phone-sources .phone-source-heading .pk-btn {
-  flex: none;
-  padding: 4px 8px;
-  gap: 4px;
-  font-size: var(--rd-small);
-  min-height: 29px;
 }
 .phone-sources.rd-matrix .ap-roster-search {
   padding: 8px 0;
@@ -40,6 +34,12 @@
 .ap-screen .phone-sources.rd-matrix .pk-btn.rd-all-channels {
   gap: 8px;
   justify-content: flex-start;
+}
+/* Match the compact inbox height: the first account's state stays above navigation. */
+@container source-hub (max-height: 280px) {
+  .phone-sources .phone-source-heading { min-height: 26px; padding-bottom: 3px; }
+  .phone-sources.rd-matrix .ap-roster-search { padding-block: 5px; }
+  .ap-screen .phone-sources.rd-matrix .pk-btn.ap-roster-row { padding-block: 5px; }
 }
 .phone-sources .ap-roster-row .ap-roster-meta strong {
   font-size: var(--rd-body);
@@ -119,14 +119,90 @@
   line-height: 1.7;
   white-space: pre-wrap;
 }
-.ap-screen .phone-brief .pk-btn.phone-brief-open {
+
+
+/* Setup replaces only the in-phone scrollport. Keep the source list mounted for a lossless return. */
+.phone-sources > .ap-page-scroll[hidden] { display: none; }
+.ap-screen .phone-sources .phone-source-add.pk-btn {
   width: 100%;
-  min-width: 0;
-  margin-top: 14px;
-  gap: 6px;
+  height: auto;
+  min-height: 32px;
+  margin-top: 10px;
+  gap: 5px;
+  padding: 5px;
+  border: 1px dashed var(--radio-muted);
   font-size: var(--rd-body);
+  font-weight: 600;
 }
-.phone-brief .phone-brief-open span {
+.phone-sources .phone-source-editor {
+  color: var(--radio-ink);
+  background: var(--radio-base);
+}
+.phone-source-editor .v3-asst-inline-page {
+  --ink: var(--radio-ink);
+  --muted: var(--radio-muted);
+  --faint: var(--radio-muted);
+  --surface: var(--radio-sheet);
+  --surface-2: var(--radio-base);
+  --divider: var(--rd-rule);
+  --border: var(--rd-rule);
   min-width: 0;
+  padding: 10px;
+  font-size: var(--rd-body);
+  gap: 10px;
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+}
+.phone-source-editor .v3-asst-inline-page :is(.stack,.row,.v3-asst-preset-row,.v3-asst-conn-form) {
+  min-width: 0;
+  max-width: 100%;
+}
+.phone-source-editor .v3-asst-inline-page :is(.row,.v3-asst-preset-row,.v3-social-guide-box) {
+  flex-wrap: wrap;
+}
+.phone-source-editor .v3-asst-preset-row > .row:first-child { flex-basis: 100% !important; }
+.phone-source-editor .v3-asst-inline-page :is(.v3-asst-preset-row,.v3-asst-conn-form,.v3-social-guide-box,.v3-social-qr-center) {
+  padding: 8px;
+  border-radius: var(--r-xs);
+}
+.phone-source-editor .v3-asst-inline-page :is(label,input,.pk-btn,.v3-social-detail-hero > div) {
+  min-width: 0;
+  max-width: 100%;
+}
+.phone-source-editor .v3-asst-inline-page .pk-btn { white-space: normal; height: auto; min-height: 30px; }
+.phone-source-editor .v3-social-qr-frame {
+  max-width: 100%;
+  aspect-ratio: 1;
+  height: auto;
+}
+.phone-source-editor .v3-social-qr-frame img { width: 100%; height: auto; }
+.ap-screen .phone-source-editor .v3-social-platform-row {
+  padding: 8px;
+  gap: 7px;
+  border-radius: var(--r-xs);
+  font-size: var(--rd-body);
+  background: var(--radio-sheet);
+  color: var(--radio-ink);
+}
+.phone-source-editor .v3-social-platform-name { font-size: var(--rd-body); }
+.phone-source-editor :is(.v3-social-platform-sub,.v3-social-platform-right) { font-size: var(--rd-small); }
+.phone-source-editor .v3-social-mode-tab {
+  min-width: 0;
+  gap: 4px;
+  padding-inline: 3px;
   font-size: var(--rd-small);
+}
+.phone-source-editor .v3-social-mode-tab[aria-selected="true"] {
+  background: var(--radio-ink);
+  color: var(--radio-sheet);
+}
+.ap-screen .rd-panel .phone-source-editor .pk-btn[aria-pressed="false"]:not(:hover) {
+  background: var(--radio-sheet);
+  color: var(--radio-ink);
+  border: 1px solid var(--rd-rule);
+  box-shadow: none;
+  font-weight: 600;
+}
+@container source-hub (max-width: 280px) {
+  .phone-source-editor .v3-social-mode-tab > svg { display: none; }
 }

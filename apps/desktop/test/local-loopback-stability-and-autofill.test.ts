@@ -209,11 +209,14 @@ test("AUTOFILL-VOID-01: loadOlderEvents flushes each autoFill page incrementally
   const agentsViewSrc = readFileSync(resolve(DESKTOP_ROOT, "src/views/AgentsView.tsx"), "utf8");
   const loadOlderStart = agentsViewSrc.indexOf("const loadOlderEvents = useCallback(");
   assert.ok(loadOlderStart > 0, "loadOlderEvents must exist in AgentsView.tsx");
-  const loadOlderBody = agentsViewSrc.slice(loadOlderStart, loadOlderStart + 3500);
-  const forLoopIdx = loadOlderBody.indexOf("for (let page = 0; page < maxBurstPages");
+  const loadOlderBody = agentsViewSrc.slice(loadOlderStart, loadOlderStart + 4800);
+  const loopIdx =
+    loadOlderBody.indexOf("for (let page = 0; page < maxBurstPages") >= 0
+      ? loadOlderBody.indexOf("for (let page = 0; page < maxBurstPages")
+      : loadOlderBody.indexOf("while (curCursor && loadedPages < maxBurstPages");
   const setEventsIdx = loadOlderBody.indexOf("setEventsState((prev) =>");
   const breakIdx = loadOlderBody.indexOf("if (!isAutoFill || !curCursor || foldConvEvents(accumulated");
-  assert.ok(forLoopIdx > 0 && setEventsIdx > forLoopIdx && setEventsIdx < breakIdx,
+  assert.ok(loopIdx > 0 && setEventsIdx > loopIdx && setEventsIdx < breakIdx,
     "loadOlderEvents must flush setEventsState incrementally inside the burst loop before looping to the next page");
 
   const directSrc = readFileSync(resolve(DESKTOP_ROOT, "src/lib/direct.ts"), "utf8");

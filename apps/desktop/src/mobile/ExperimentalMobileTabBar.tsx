@@ -3,6 +3,7 @@
  * Mirrors Native `ExperimentalTabBar.tsx`: 3 tabs, unified `需要你` badge on `会话`,
  * warm-pink Pocket token styling, zero emojis, zero native OS controls.
  */
+import { promptStatus } from "../lib/agentPromptEvidence";
 import { MessageSquareText, Settings, Sparkles } from "lucide-react";
 import type { Agent, AssistantItem, Device, ProjectBotOverviewSnapshot } from "@herdr-pocket/protocol";
 import { allAgents } from "../lib/store";
@@ -28,7 +29,7 @@ export function computeWebNeedsYouBadge(input: {
 }): number {
   let blocked = 0;
   for (const a of allAgents(input.agentsMap)) {
-    if (!a.isShell && input.devices[a.deviceId]?.online && a.status === "blocked") {
+    if (!a.isShell && input.devices[a.deviceId]?.online && promptStatus(a) === "blocked") {
       blocked += 1;
     }
   }

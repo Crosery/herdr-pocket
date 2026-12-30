@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import { ConfigError, type Sealer } from "./configstore.ts";
 import {
+  detectNegationPolarity,
   extractDistinctiveIdentifiers,
   extractSemanticTokens,
   RECONCILE_NOOP_CONTAINMENT_MIN,
@@ -14,6 +15,7 @@ interface Signature {
   digest: string;
   terms: string[];
   identifiers: string[];
+  negated?: boolean;
 }
 interface Dismissal extends Signature {
   scopeHash: string;
@@ -30,11 +32,13 @@ function signature(fact: string): Signature {
     digest: fingerprint(text.replace(/[\p{P}\p{Z}\s]/gu, "")),
     terms: [...extractSemanticTokens(text)].map(fingerprint),
     identifiers: [...extractDistinctiveIdentifiers(text)].map(fingerprint),
+    negated: detectNegationPolarity(text),
   };
 }
 
 function matches(a: Signature, b: Signature): boolean {
   if (a.digest === b.digest) return true;
+  if (a.negated !== undefined && b.negated !== undefined && a.negated !== b.negated) return false;
   if (a.identifiers.length && b.identifiers.length && !a.identifiers.some((id) => b.identifiers.includes(id)))
     return false;
   const terms = new Set(b.terms);
@@ -122,8 +126,14 @@ export class MemoryDismissals {
     const ids = this.matching(fact, scope);
     if (!ids.length) return;
     if (!explicit) throw new ConfigError(409, "conflict", "已遗忘的记忆不能自动恢复");
+    const rows = this.rows();
+    const incomingDigest = signature(fact).digest;
+    const exactIds = ids.filter((id) => rows.get(id)?.digest === incomingDigest);
+    // When explicitly re-adding a fact that has exact-digest tombstone(s), remove ONLY those
+    // exact tombstones so distinct-value sibling tombstones (e.g. old color vs new color) stay dismissed.
+    const toRemove = exactIds.length > 0 ? exactIds : ids;
     const remove = this.db.prepare("DELETE FROM assistant_memory_dismissals WHERE id = ?");
-    for (const id of ids) remove.run(id);
+    for (const id of toRemove) remove.run(id);
   }
 
   clear(): void {

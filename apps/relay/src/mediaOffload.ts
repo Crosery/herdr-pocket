@@ -403,6 +403,7 @@ export function createS3PresignedUrl(
     readonly objectKey: string;
     readonly ttlSec: number;
     readonly nowMs?: number;
+    readonly signedHeaders?: Readonly<Record<string, string>>;
   },
 ): { readonly url: string; readonly expiresAt: number } {
   const now = new Date(params.nowMs ?? Date.now());
@@ -412,22 +413,32 @@ export function createS3PresignedUrl(
   const endpointUrl = new URL(origin);
   const canonicalUri = `/${encodeURIComponent(cfg.bucket)}/${encodeObjectKeyPath(params.objectKey)}`;
   const credentialScope = `${dateStamp}/${cfg.s3Region}/s3/aws4_request`;
+  const headerMap = new Map<string, string>([["host", endpointUrl.host]]);
+  if (params.signedHeaders) {
+    for (const [k, v] of Object.entries(params.signedHeaders)) {
+      const normK = k.trim().toLowerCase();
+      const normV = v.trim();
+      if (normK && normV) headerMap.set(normK, normV);
+    }
+  }
+  const sortedHeaderKeys = [...headerMap.keys()].sort((a, b) => a.localeCompare(b));
+  const signedHeadersStr = sortedHeaderKeys.join(";");
+  const canonicalHeaders = `${sortedHeaderKeys.map((k) => `${k}:${headerMap.get(k)!}`).join("\n")}\n`;
   const queryEntries: Array<[string, string]> = [
     ["X-Amz-Algorithm", "AWS4-HMAC-SHA256"],
     ["X-Amz-Credential", `${cfg.accessKey}/${credentialScope}`],
     ["X-Amz-Date", amzDate],
     ["X-Amz-Expires", String(params.ttlSec)],
-    ["X-Amz-SignedHeaders", "host"],
+    ["X-Amz-SignedHeaders", signedHeadersStr],
   ];
   queryEntries.sort(([a], [b]) => a.localeCompare(b));
   const canonicalQuery = queryEntries.map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join("&");
-  const canonicalHeaders = `host:${endpointUrl.host}\n`;
   const canonicalRequest = [
     params.method,
     canonicalUri,
     canonicalQuery,
     canonicalHeaders,
-    "host",
+    signedHeadersStr,
     "UNSIGNED-PAYLOAD",
   ].join("\n");
   const stringToSign = [
@@ -653,13 +664,17 @@ export class MediaOffloadService {
       objectKey,
       ttlSec: this.config.uploadTokenTtlSec,
       nowMs,
+      signedHeaders: {
+        "content-length": String(req.sizeBytes),
+        "content-type": mimeType,
+      },
     });
     return {
       provider: "s3",
       objectKey,
       uploadUrl: presigned.url,
       method: "PUT",
-      requiredHeaders,
+      requiredHeaders: { ...requiredHeaders, "Content-Length": String(req.sizeBytes) },
       maxBytes: req.sizeBytes,
       expiresAt: presigned.expiresAt,
       visibility,

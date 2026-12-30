@@ -1,11 +1,45 @@
 /**
  * Pure zero-burden plugin helpers shared by Desktop & H5 Plugin Center UI.
- * Resolves default assistant-model reuse, honest verification tiers (separating
- * static / local-ready / live-verified evidence), optional enhancement separation
- * (never auto-enabling paid dependencies), optional engineering field folding,
- * clean test/model-fetch payloads, primary-model refresh signatures, and hard-block repair CTAs.
+ * Delegates model-inheritance & 5-state readiness strictly to the shared protocol SSOT
+ * (`resolvePluginReadinessModel`) so Desktop never fabricates model reuse when unconfigured,
+ * invalidates stale verification on edits via `PluginProbeEpochFence`, and keeps optional
+ * enhancements cleanly separated from hard blockers.
  */
-import type { AssistantPluginConfigView, AssistantPluginHealth, DecisionBackendConfig } from "@herdr-pocket/protocol";
+import {
+  PluginConfigOperationFence,
+  PluginProbeEpochFence,
+  computePluginConfigFingerprint,
+  detectCompatibleAssistantModel,
+  isPluginEngineeringField,
+  resolvePluginReadinessModel,
+  type AssistantModelContextLike,
+  type AssistantPluginConfigView,
+  type AssistantPluginHealth,
+  type CompatibleAssistantModelMatch,
+  type DecisionBackendConfig,
+  type PluginModelReadinessState,
+  type PluginProbeTicket,
+  type PluginReadinessModelSnapshot,
+  type PluginReadinessVisualTone,
+  type PluginSaveOutcome,
+  type PluginSaveTicket,
+} from "@herdr-pocket/protocol";
+
+export {
+  PluginConfigOperationFence,
+  PluginProbeEpochFence,
+  computePluginConfigFingerprint,
+  detectCompatibleAssistantModel,
+  resolvePluginReadinessModel,
+  type AssistantModelContextLike,
+  type CompatibleAssistantModelMatch,
+  type PluginModelReadinessState,
+  type PluginProbeTicket,
+  type PluginReadinessModelSnapshot,
+  type PluginReadinessVisualTone,
+  type PluginSaveOutcome,
+  type PluginSaveTicket,
+};
 
 export type PluginRepairAction = "configure_plugin" | "enable_dependency" | "enable_opencu" | "install_opencu";
 
@@ -43,11 +77,19 @@ export interface PluginAutoReuseStateInput {
   health?: Partial<AssistantPluginHealthWithReuse> | null;
   inheritedFromAssistant?: boolean; effectiveProviderLabel?: string | null;
   hasApiKey?: boolean; baseUrl?: string | null; apiKeyEnv?: string | null;
+  dirtySinceVerification?: boolean;
+  assistantContext?: AssistantModelContextLike | null;
 }
 export interface PluginAutoReuseResolution {
   autoReusing: boolean; badgeLabel: string; hasCustomOverride: boolean;
   advancedFieldKeys: string[]; expanded: boolean; effectiveProviderLabel: string | null;
   verificationLevel?: PluginVerificationLevel;
+  readinessState: PluginModelReadinessState | null;
+  readinessLabel: string;
+  nextStep: string;
+  readinessTone: PluginReadinessVisualTone;
+  missingFieldLabels: string[];
+  compatibleAssistantModel: CompatibleAssistantModelMatch | null;
 }
 export interface PluginRepairActionCta { action: PluginRepairAction; label: string; dependencyId?: string; }
 
@@ -75,15 +117,10 @@ export const PLUGIN_STATIC_UNVERIFIED_LABEL = "参数已填 · 未联网验证";
 export const PLUGIN_CUSTOM_SECTION_TITLE = "自定义模型与密钥（可选）";
 export const PLUGIN_DEFAULT_MODEL_HINT = "默认复用小羊当前模型";
 
-const ENGINEERING_FIELD_KEY_RE =
-  /^(?:provider|base_?url|api_?base|endpoint|api_?key(?:_?env)?|auth_?(?:token|header|key)|secret(?:_?key)?|model(?:_?id)?)$/i;
-const ENGINEERING_URL_KEY_RE = /^(?:base_?url|api_?base|endpoint)$/i;
-const ENGINEERING_AUTH_KEY_RE = /(?:api_?key|secret|auth_?token|auth_?header)/i;
-
 const trimmedString = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 
 export function isAdvancedEngineeringField(field: PluginAutoReuseFieldLike): boolean {
-  return field.type === "secret" || Boolean(field.dynamicModels) || ENGINEERING_FIELD_KEY_RE.test(field.key) || ENGINEERING_AUTH_KEY_RE.test(field.key);
+  return isPluginEngineeringField(field);
 }
 
 export function formatPluginAutoReuseBadge(
@@ -97,76 +134,47 @@ export function formatPluginAutoReuseBadge(
   return provider ? `已自动复用小羊模型（${provider}）· 待联网测试` : PLUGIN_AUTO_REUSE_BADGE_BASE;
 }
 
-function hasAnySecretSet(
-  secrets?: Record<string, { set?: boolean; hint?: string | null } | string | undefined | null>,
-  draftSecrets?: Record<string, string | undefined | null>,
-): boolean {
-  for (const raw of Object.values(secrets ?? {})) {
-    if ((typeof raw === "string" && raw.trim().length > 0) || (raw && typeof raw === "object" && raw.set === true)) return true;
-  }
-  for (const raw of Object.values(draftSecrets ?? {})) {
-    if (typeof raw === "string" && raw.trim().length > 0) return true;
-  }
-  return false;
-}
-
-function hasCustomUrlOrAuthValue(
-  values?: Record<string, string | number | boolean | undefined | null>,
-  draftValues?: Record<string, string | number | boolean | undefined | null>,
-  advancedKeys?: ReadonlySet<string>,
-): boolean {
-  for (const map of [values, draftValues]) {
-    if (!map) continue;
-    for (const [k, raw] of Object.entries(map)) {
-      if (ENGINEERING_URL_KEY_RE.test(k) || ENGINEERING_AUTH_KEY_RE.test(k) || (advancedKeys?.has(k) && /url|endpoint|key|token|secret/i.test(k))) {
-        if (trimmedString(raw).length > 0) return true;
-      }
-    }
-  }
-  return false;
-}
-
 export function resolvePluginAutoReuseState(
   pluginState?: (PluginAutoReuseStateInput & Partial<Omit<AssistantPluginConfigWithReuse, "health">>) | null,
   settingsFields?: readonly PluginAutoReuseFieldLike[],
 ): PluginAutoReuseResolution {
-  const advancedFieldKeys = (settingsFields ?? []).filter(isAdvancedEngineeringField).map((f) => f.key);
-  const advancedSet = new Set(advancedFieldKeys);
-  const inheritedFlag = Boolean(pluginState?.inheritedFromAssistant || pluginState?.health?.inheritedFromAssistant);
-  const effectiveProviderLabel = trimmedString(pluginState?.effectiveProviderLabel) || trimmedString(pluginState?.health?.effectiveProviderLabel) || null;
-  const verificationLevel = pluginState?.health?.verificationLevel;
-  const hasCustomOverride =
-    pluginState?.hasApiKey === true ||
-    trimmedString(pluginState?.baseUrl).length > 0 ||
-    trimmedString(pluginState?.apiKeyEnv).length > 0 ||
-    hasAnySecretSet(pluginState?.secrets, pluginState?.draftSecrets) ||
-    hasCustomUrlOrAuthValue(pluginState?.values, pluginState?.draftValues, advancedSet);
-  const supportsModelReuse = inheritedFlag || advancedFieldKeys.length > 0;
-  const autoReusing = supportsModelReuse && !hasCustomOverride;
-  const badgeLabel = autoReusing ? formatPluginAutoReuseBadge(effectiveProviderLabel, verificationLevel) : "";
-  const expanded = hasCustomOverride || (!autoReusing && advancedFieldKeys.length > 0);
+  const model = resolvePluginReadinessModel(pluginState, settingsFields);
+  const autoReusing = model.isInheriting;
+  const badgeLabel = autoReusing
+    ? formatPluginAutoReuseBadge(model.effectiveProviderLabel, model.verificationLevel)
+    : model.state === "inheritable"
+      ? model.label
+      : "";
   return {
     autoReusing,
     badgeLabel,
-    hasCustomOverride,
-    advancedFieldKeys,
-    expanded,
-    effectiveProviderLabel,
-    ...(verificationLevel ? { verificationLevel } : {}),
+    hasCustomOverride: model.hasCustomOverride,
+    advancedFieldKeys: model.advancedFieldKeys,
+    expanded: model.shouldExpandCustom,
+    effectiveProviderLabel: model.effectiveProviderLabel,
+    ...(model.verificationLevel ? { verificationLevel: model.verificationLevel } : {}),
+    readinessState: model.state,
+    readinessLabel: model.label,
+    nextStep: model.nextStep,
+    readinessTone: model.tone,
+    missingFieldLabels: model.missingFieldLabels,
+    compatibleAssistantModel: model.compatibleAssistantModel,
   };
 }
 
 /**
  * Resolves the honest verification label from server health evidence + local state.
- * Never claims live network connectivity unless `verificationLevel === "live_verified"`.
+ * Never claims live network connectivity unless `verificationLevel === "live_verified"`
+ * and never claims assistant inheritance when no real inheritance is active.
  */
 export function resolvePluginVerificationStatus(input: {
   health?: Partial<AssistantPluginHealthWithReuse> | null;
   inheritedFromAssistant?: boolean;
   autoReusing?: boolean;
   hasExplicitConfig?: boolean;
+  dirtySinceVerification?: boolean;
 }): PluginVerificationStatus | null {
-  const level = input.health?.verificationLevel;
+  const level = input.dirtySinceVerification ? "unverified" : input.health?.verificationLevel;
   const isHardError = input.health?.ok === false || input.health?.state === "error" || input.health?.state === "needs_config";
   if (level === "live_verified" && !isHardError) {
     return { level: "live_verified", label: PLUGIN_VERIFIED_LIVE_LABEL, tone: "mint", isLiveVerified: true };
@@ -319,6 +327,7 @@ export interface ActionChainAutoReuseInput {
   actionChainInheritedFromAssistant?: boolean;
   actionChainEffectiveProviderLabel?: string | null;
   verificationLevel?: PluginVerificationLevel;
+  assistantContext?: AssistantModelContextLike | null;
 }
 
 export function resolveActionChainAutoReuseState(input: ActionChainAutoReuseInput): PluginAutoReuseResolution {
@@ -329,6 +338,7 @@ export function resolveActionChainAutoReuseState(input: ActionChainAutoReuseInpu
       hasApiKey: Boolean(input.hasApiKey || trimmedString(input.draftApiKey)),
       inheritedFromAssistant: input.actionChainInheritedFromAssistant,
       effectiveProviderLabel: input.actionChainEffectiveProviderLabel ?? undefined,
+      assistantContext: input.assistantContext,
       ...(input.verificationLevel ? { health: { verificationLevel: input.verificationLevel } } : {}),
     },
     ACTION_CHAIN_ENGINEERING_FIELDS,
@@ -375,4 +385,79 @@ export function findPendingPluginRepairCta(
     if (cta) return cta;
   }
   return null;
+}
+
+export function stripStalePluginLiveVerification<T extends { health?: Partial<AssistantPluginHealthWithReuse> }>(
+  cfg: T,
+): T {
+  const h = cfg.health;
+  if (!h || h.verificationLevel !== "live_verified") return cfg;
+  return { ...cfg, health: { ...h, verificationLevel: "unverified" } };
+}
+
+export interface ExperimentalPluginsRowSummary {
+  badgeLabel: string;
+  badgeTone: "mint" | "sky" | "warn" | "neutral";
+  subtitle: string;
+}
+
+/**
+ * Summarizes real assistant-model & plugin readiness for Settings quick rows (`ExperimentalSettingsWeb`).
+ * Never claims model reuse or out-of-the-box readiness when no compatible assistant model exists.
+ */
+export function summarizeExperimentalPluginsReadiness(input: {
+  enabledPluginCount: number;
+  pluginConfigs?: Record<string, AssistantPluginConfigWithReuse | undefined>;
+  pendingRepairCta?: PluginRepairActionCta | null;
+  assistantContext?: AssistantModelContextLike | null;
+}): ExperimentalPluginsRowSummary {
+  const { enabledPluginCount, pluginConfigs, pendingRepairCta, assistantContext } = input;
+  if (pendingRepairCta) {
+    return {
+      badgeLabel: "待处理",
+      badgeTone: "warn",
+      subtitle: `${pendingRepairCta.label} · 已开启 ${enabledPluginCount} 项`,
+    };
+  }
+  const cfgList = Object.values(pluginConfigs ?? {}).filter(Boolean) as AssistantPluginConfigWithReuse[];
+  const liveVerified = cfgList.find(
+    (c) => c.health?.ok === true && c.health?.state === "ready" && c.health?.verificationLevel === "live_verified",
+  );
+  if (liveVerified) {
+    return {
+      badgeLabel: "已验证",
+      badgeTone: "mint",
+      subtitle: `已开启 ${enabledPluginCount} 项 · 已通过连通测试`,
+    };
+  }
+  const inherited = cfgList.find(
+    (c) =>
+      (c.inheritedFromAssistant || c.health?.inheritedFromAssistant) &&
+      c.health?.state !== "needs_config" &&
+      c.health?.state !== "error",
+  );
+  if (inherited) {
+    const label = trimmedString(inherited.effectiveProviderLabel) || trimmedString(inherited.health?.effectiveProviderLabel);
+    return {
+      badgeLabel: label ? `已复用（${label}）· 待测试` : "已复用主模型 · 待测试",
+      badgeTone: "sky",
+      subtitle: `已继承主模型 · 已开启 ${enabledPluginCount} 项`,
+    };
+  }
+  const compatible = detectCompatibleAssistantModel(assistantContext);
+  if (compatible) {
+    return {
+      badgeLabel: `可复用 · ${compatible.providerLabel}`,
+      badgeTone: "sky",
+      subtitle: `检测到可用主模型（${compatible.displayLabel}）· 已开启 ${enabledPluginCount} 项`,
+    };
+  }
+  return {
+    badgeLabel: "待设置",
+    badgeTone: "warn",
+    subtitle:
+      enabledPluginCount > 0
+        ? `已开启 ${enabledPluginCount} 项 · 暂未检测到可用主模型`
+        : "暂未检测到可用主模型，前往设置主模型或填写插件参数",
+  };
 }

@@ -10,9 +10,20 @@ import {
   type WorkspaceTaskRecurrence,
   type UpstreamFeedKind, type TaskTraceMessage, type TaskExecutionTrace as WireTrace,
 } from "@herdr-pocket/protocol";
+import { buildTaskBoardDemoSeed } from "./taskBoardDemoSeed";
 import { isMockServer } from "./mock";
+import { parseQuickTaskInput, type QuickTaskParseResult } from "./quickTaskCommand";
 import { rpcCall, restRequest, getActiveToken } from "./relay";
 import { liveStore, settingsStore } from "./store";
+import {
+  executeDurableTaskCreate,
+  extractWritebackErrorMeta,
+  type TaskBoardWritebackAdapter,
+  type TaskWritebackResult,
+  type WritebackErrorMeta,
+} from "./taskWritebackOutcome";
+
+export type { TaskWritebackOutcomeKind, TaskWritebackResult } from "./taskWritebackOutcome";
 
 export type { TaskExecutor, TaskPriority, TaskStatus, TaskSource, WorkspaceTaskRecurrence, UpstreamFeedKind, TaskSessionSnapshot, TaskTraceMessage } from "@herdr-pocket/protocol";
 export interface TaskExecutionTrace extends WireTrace { cloudSyncedAt?: number }
@@ -138,118 +149,7 @@ function makeId(prefix: string): string {
 }
 
 function buildDemoSeed(): TaskBoardState {
-  const today = formatDateKey();
-  const tomorrow = addDaysToDateKey(today, 1);
-  const day2 = addDaysToDateKey(today, 2);
-  const now = Date.now();
-  return {
-    tasks: [
-      {
-        id: "demo-task-1",
-        title: "核对多端额度窗口与 API 花费隔离",
-        goal: "OAuth 订阅与 API Key 费用严格分离，同账号瞬态波动不丢失额度窗口",
-        notes: "通过 HRP 通知后端与桌面端验证 OAuth 与 API Key 双视图",
-        dateKey: today,
-        status: "doing",
-        priority: "p0",
-        assigneeAgentKey: "dev-mac/hc:t6",
-        assigneeLabel: "动态思考等级与模型变体",
-        source: "hrp",
-        dispatchedAt: now - 15 * 60_000,
-        trace: {
-          sessionSnapshot: {
-            agentKey: "dev-mac/hc:t6",
-            title: "动态思考等级与模型变体",
-            harness: "codex",
-            deviceId: "dev-mac",
-            deviceName: "MacBook",
-            capturedAt: now - 15 * 60_000,
-          },
-          messages: [
-            { id: "tm-1", role: "hrp", text: "已通过 HRP 派发并启动同账号额度保持与切号 0-stale 回归验证。", ts: now - 15 * 60_000 },
-          ],
-          executionResult: "已完成 21/21 切号实测，正在补充同账号瞬态保护回归用例。",
-          cloudSyncedAt: now - 5 * 60_000,
-        },
-        createdAt: now - 45 * 60_000,
-        updatedAt: now - 15 * 60_000,
-      },
-      {
-        id: "demo-task-2",
-        title: "整理右上角工具栏收纳动画与日历看板验收",
-        notes: "小羊助理自动从今日对话提取并排入今日日程",
-        dateKey: today,
-        scheduledTime: "10:30",
-        triggerAssistant: true,
-        status: "todo",
-        priority: "p1",
-        source: "assistant",
-        createdAt: now - 20 * 60_000,
-        updatedAt: now - 20 * 60_000,
-      },
-      {
-        id: "demo-task-3",
-        title: "上游 Issue #47 回归跟进与用户反馈回复",
-        notes: "订阅自 GitHub Issues 上游源",
-        dateKey: tomorrow,
-        status: "review",
-        priority: "p1",
-        source: "upstream",
-        sourceRef: "GitHub #47",
-        createdAt: now - 60 * 60_000,
-        updatedAt: now - 10 * 60_000,
-      },
-      {
-        id: "demo-task-4",
-        title: "补齐 HarmonyOS 与移动端主题一致性巡检",
-        dateKey: day2,
-        status: "todo",
-        priority: "p2",
-        source: "manual",
-        createdAt: now - 90 * 60_000,
-        updatedAt: now - 90 * 60_000,
-      },
-      {
-        id: "demo-task-5",
-        title: "评估新增 Claude / Codex 插件扩展能力",
-        dateKey: "backlog",
-        status: "todo",
-        priority: "p2",
-        source: "assistant",
-        createdAt: now - 120 * 60_000,
-        updatedAt: now - 120 * 60_000,
-      },
-    ],
-    feeds: [
-      {
-        id: "feed-demo-issues",
-        name: "Herdr Pocket Issues",
-        kind: "github-issues",
-        target: "Crosery/herdr-pocket",
-        enabled: true,
-        lastSyncedAt: now - 8 * 60_000,
-        items: [
-          {
-            id: "gh-issue-47",
-            feedId: "feed-demo-issues",
-            title: "#47 非 OAuth 模式下额度过期提示与 API 花费展示",
-            summary: "建议区分 OAuth 订阅窗口与 API Key 花费统计",
-            url: "https://github.com/Crosery/herdr-pocket/issues/47",
-            publishedAt: now - 3600_000,
-            importedTaskId: "demo-task-3",
-          },
-          {
-            id: "gh-issue-51",
-            feedId: "feed-demo-issues",
-            title: "#51 支持日历维度任务看板与上游 RSS 订阅导入",
-            summary: "希望能拖拽调整日期并用 HRP 直接派发给运行中 Agent",
-            url: "https://github.com/Crosery/herdr-pocket/issues/51",
-            publishedAt: now - 1800_000,
-          },
-        ],
-      },
-    ],
-  };
+  return buildTaskBoardDemoSeed(formatDateKey, addDaysToDateKey);
 }
 
 export type BoardSync = {
@@ -265,6 +165,8 @@ let replica = new WorkspaceReplica();
 let demo: ReturnType<typeof createDemoWorkspace> | undefined;
 let state: TaskBoardState = { tasks: [], feeds: [] };
 let syncError: string | undefined;
+let lastLocalPersist: { saved: boolean; error?: string } = { saved: true };
+let lastSyncFailure: WritebackErrorMeta | null = null;
 let scheduled = false;
 let syncing: Promise<void> | undefined;
 let requested = false;
@@ -306,15 +208,21 @@ function project(feeds = state.feeds): TaskBoardState {
   return { tasks, feeds: [...linked.values()], sources, sync: { pending: replica.pending, conflicts, storageFailed: false, error: syncError } };
 }
 
-function publish(feeds = state.feeds) {
+function publish(feeds = state.feeds): boolean {
   const next = project(feeds);
+  let saved = true;
+  let error: string | undefined;
   try {
     localStorage.setItem(`${STORAGE_KEY}:${owner}`, JSON.stringify({ board: replica.exportState(), feeds: next.feeds }));
-  } catch {
+  } catch (err) {
+    saved = false;
+    error = (err as Error)?.name === "QuotaExceededError" ? "本机存储空间已满" : ((err as Error)?.message || "本机存储写入失败");
     next.sync!.storageFailed = true;
   }
+  lastLocalPersist = { saved, ...(error ? { error } : {}) };
   state = next;
   for (const fn of [...listeners]) fn();
+  return saved;
 }
 
 function openBoard() {
@@ -322,6 +230,8 @@ function openBoard() {
   syncing = undefined;
   requested = false;
   syncError = undefined;
+  lastLocalPersist = { saved: true };
+  lastSyncFailure = null;
   demo = isMockServer(settingsStore.get().server) ? createDemoWorkspace() : undefined;
   state = { tasks: [], feeds: [] };
   replica = new WorkspaceReplica();
@@ -390,10 +300,11 @@ export function syncTaskBoard(version?: number): Promise<void> {
           read: after => request<WorkspacePage>(`${WORKSPACE_PATH}?after=${after}`),
           write: change => request<WorkspaceReceipt>(WORKSPACE_PATH, change),
         }, () => { if (session === replica) publish(); });
-        if (session === replica && syncError) { syncError = undefined; publish(); }
+        if (session === replica) { lastSyncFailure = null; if (syncError) { syncError = undefined; publish(); } }
       } catch (err) {
         if (session === replica) {
-          syncError = (err as Error)?.message || "云端同步失败";
+          lastSyncFailure = extractWritebackErrorMeta(err);
+          syncError = lastSyncFailure.message || "云端同步失败";
           publish();
         }
         break;
@@ -425,7 +336,7 @@ export function saveBoardSources(sources: AssistantSourceItem[]) {
   scheduleSync();
 }
 
-function persistAndEmit(next: TaskBoardState): void {
+function persistAndEmit(next: TaskBoardState, deferSync = false): void {
   if (next.tasks !== state.tasks) {
     const prior = new Map(state.tasks.map(t => [t.id, t]));
     for (const t of next.tasks) {
@@ -434,7 +345,7 @@ function persistAndEmit(next: TaskBoardState): void {
     }
     for (const id of prior.keys()) replica.edit(id, { kind: "task", value: null });
     if (demo) replica.commitDemo(demo);
-    scheduleSync();
+    if (!deferSync) scheduleSync();
   }
   publish(next.feeds);
 }
@@ -646,26 +557,13 @@ export function resolveRetypedWakePreference(
   return true;
 }
 
-export function createTaskCard(input: {
-  title: string;
-  goal?: string;
-  notes?: string;
-  dateKey?: string;
-  scheduledTime?: string;
-  triggerAt?: number;
-  triggerAssistant?: boolean;
-  executor?: TaskExecutor;
-  recurrence?: WorkspaceTaskRecurrence;
-  status?: TaskStatus;
-  priority?: TaskPriority;
-  assigneeAgentKey?: string;
-  assigneeLabel?: string;
-  spaceKey?: string;
-  source?: TaskSource;
-  sourceRef?: string;
-  sourceUrl?: string;
-  trace?: TaskExecutionTrace;
-}): TaskCard {
+export type CreateTaskCardInput = {
+  id?: string; title: string; goal?: string; notes?: string; dateKey?: string; scheduledTime?: string;
+  triggerAt?: number; triggerAssistant?: boolean; executor?: TaskExecutor; recurrence?: WorkspaceTaskRecurrence;
+  status?: TaskStatus; priority?: TaskPriority; assigneeAgentKey?: string; assigneeLabel?: string;
+  spaceKey?: string; source?: TaskSource; sourceRef?: string; sourceUrl?: string; trace?: TaskExecutionTrace;
+};
+export function createTaskCard(input: CreateTaskCardInput, opts?: { deferSync?: boolean }): TaskCard {
   const now = Date.now();
   const rawDateKey = input.dateKey?.trim();
   const dateKey =
@@ -698,7 +596,7 @@ export function createTaskCard(input: {
       ? input.triggerAssistant
       : Boolean(scheduledTime || triggerAt));
   const card: TaskCard = {
-    id: makeId("task"),
+    id: input.id?.trim() || makeId("task"),
     title: input.title.trim(),
     ...(input.goal?.trim() ? { goal: input.goal.trim() } : {}),
     ...(input.notes?.trim() ? { notes: input.notes.trim() } : {}),
@@ -724,8 +622,52 @@ export function createTaskCard(input: {
     createdAt: now,
     updatedAt: now,
   };
-  persistAndEmit({ ...state, tasks: [card, ...state.tasks] });
+  persistAndEmit({ ...state, tasks: [card, ...state.tasks.filter(t => t.id !== card.id)] }, opts?.deferSync);
   return state.tasks.find(t => t.id === card.id)!;
+}
+
+const writebackAdapter: TaskBoardWritebackAdapter = {
+  isDemo: () => Boolean(demo),
+  getConnection: () => {
+    const server = settingsStore.get().server; const token = getActiveToken(server); const deviceId = settingsStore.get().deviceId;
+    return server && token && deviceId ? { server, token, deviceId } : null;
+  },
+  getSessionToken: () => replica,
+  getReplicaCursor: (session) => (session === replica ? replica.cursor : 0),
+  inspectTaskEntry: (taskId, session) => {
+    if (session !== replica) return { exists: false, dirty: false, version: 0, task: null };
+    const e = replica.entries[`task:${taskId}`];
+    return { exists: Boolean(e), dirty: Boolean(e?.dirty), version: e?.version ?? 0, savedAt: e?.savedAt, task: state.tasks.find(t => t.id === taskId) ?? null };
+  },
+  getLastLocalPersist: () => lastLocalPersist,
+  getLastSyncFailure: () => lastSyncFailure,
+  syncNow: () => syncTaskBoard(),
+  readWorkspacePage: (server, token, after) => restRequest<WorkspacePage>(server, `${WORKSPACE_PATH}?after=${after}`, { token }),
+  reconcileVerifiedRow: (row, session) => {
+    if (session !== replica || row.kind !== "task" || !row.value) return null;
+    // Never advance `replica.cursor` here: only this single verified row is applied,
+    // so keeping the cursor intact ensures concurrent remote rows on the same page
+    // are still fetched and applied cleanly on the next `syncTaskBoard()`.
+    replica.entries[`task:${row.id}`] = { ...row };
+    if (replica.pending === 0) { syncError = undefined; lastSyncFailure = null; }
+    publish();
+    return state.tasks.find(t => t.id === row.id) ?? null;
+  },
+  rollbackUnpersistedTask: (taskId, session) => {
+    if (session !== replica) return false;
+    const key = `task:${taskId}`; const existing = replica.entries[key];
+    if (!existing || existing.version > 0 || !existing.dirty) return false;
+    delete replica.entries[key]; publish(); return true;
+  },
+};
+
+export function getTaskSyncMeta(taskId: string): { version: number; dirty: boolean; value: WorkspaceTask | null } | null {
+  const e = replica.entries[`task:${taskId}`];
+  return e && e.kind === "task" ? { version: e.version, dirty: Boolean(e.dirty), value: e.value } : null;
+}
+
+export function createTaskCardDurable(input: CreateTaskCardInput, opts?: { preferTodayLabel?: boolean }): Promise<TaskWritebackResult> {
+  return executeDurableTaskCreate(writebackAdapter, () => createTaskCard(input, { deferSync: true }), { preferTodayLabel: opts?.preferTodayLabel, todayKey: formatDateKey() });
 }
 
 export function updateTaskCard(id: string, patch: Partial<Omit<TaskCard, "id" | "createdAt">>): TaskCard | null {
@@ -956,46 +898,37 @@ export function recordTaskExecutionResult(
   });
 }
 
-/** Quick helper used by Xiaoyang Assistant (or `/task` commands) to add a task directly to the Calendar Board. */
 export function createTaskFromAssistant(
   title: string,
-  opts?: { notes?: string; dateKey?: string; priority?: TaskPriority; assigneeAgentKey?: string; assigneeLabel?: string },
+  opts?: { id?: string; notes?: string; dateKey?: string; scheduledTime?: string; priority?: TaskPriority; assigneeAgentKey?: string; assigneeLabel?: string },
 ): TaskCard {
-  return createTaskCard({
-    title,
-    notes: opts?.notes,
-    dateKey: opts?.dateKey || formatDateKey(),
-    priority: opts?.priority ?? "p1",
-    assigneeAgentKey: opts?.assigneeAgentKey,
-    assigneeLabel: opts?.assigneeLabel,
-    source: "assistant",
-    sourceRef: "小羊助理",
+  return createTaskCard({ id: opts?.id, title, notes: opts?.notes, dateKey: opts?.dateKey || formatDateKey(), ...(opts?.scheduledTime ? { scheduledTime: opts.scheduledTime } : {}), priority: opts?.priority ?? "p1", assigneeAgentKey: opts?.assigneeAgentKey, assigneeLabel: opts?.assigneeLabel, source: "assistant", sourceRef: "小羊助理" });
+}
+export function createTaskFromAssistantDurable(
+  title: string,
+  opts?: { id?: string; notes?: string; dateKey?: string; scheduledTime?: string; priority?: TaskPriority; assigneeAgentKey?: string; assigneeLabel?: string; preferTodayLabel?: boolean },
+): Promise<TaskWritebackResult> {
+  return createTaskCardDurable({ id: opts?.id, title, notes: opts?.notes, dateKey: opts?.dateKey || formatDateKey(), ...(opts?.scheduledTime ? { scheduledTime: opts.scheduledTime } : {}), priority: opts?.priority ?? "p1", assigneeAgentKey: opts?.assigneeAgentKey, assigneeLabel: opts?.assigneeLabel, source: "assistant", sourceRef: "小羊助理" }, { preferTodayLabel: opts?.preferTodayLabel });
+}
+
+/** Parses `/task`, Chinese quick-task capture, or chip drafts with empty-title detection. */
+export function parseAssistantQuickTaskAction(
+  input: string,
+  opts?: { allowBareText?: boolean },
+): QuickTaskParseResult {
+  return parseQuickTaskInput(input, {
+    todayKey: formatDateKey(),
+    addDays: addDaysToDateKey,
+    allowBareText: opts?.allowBareText,
   });
 }
 
 /** Parses natural `/task` or Chinese task-capture commands issued inside Xiaoyang chat. */
 export function parseAssistantQuickTaskCommand(input: string): { title: string; dateKey: string; priority: TaskPriority } | null {
-  const trimmed = input.trim();
-  if (!trimmed) return null;
-  let rest = "";
-  const slashMatch = /^\/(?:task|todo)\s+(.+)$/i.exec(trimmed);
-  if (slashMatch) {
-    rest = slashMatch[1]!.trim();
-  } else {
-    const zhMatch = /^(?:(?:帮我)?(?:加|记|建|放)(?:一个|一条|进)?(?:今日|今天|明天)?(?:任务|待办)[：:\s]+)(.+)$/.exec(trimmed);
-    if (zhMatch) {
-      rest = zhMatch[1]!.trim();
-    }
-  }
-  if (!rest) return null;
-  const today = formatDateKey();
-  const isTomorrow = /明天/.test(trimmed);
-  const priority: TaskPriority = /\bP0\b|紧急|立刻/i.test(rest) ? "p0" : /\bP2\b|低优/i.test(rest) ? "p2" : "p1";
-  return {
-    title: rest.replace(/\s*\bP[012]\b\s*/gi, " ").trim(),
-    dateKey: isTomorrow ? addDaysToDateKey(today, 1) : today,
-    priority,
-  };
+  const parsed = parseAssistantQuickTaskAction(input);
+  return parsed.kind === "task"
+    ? { title: parsed.title, dateKey: parsed.dateKey, priority: parsed.priority }
+    : null;
 }
 
 export function addUpstreamFeed(input: { name: string; kind: UpstreamFeedKind; target: string }): UpstreamFeed {

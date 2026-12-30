@@ -18,6 +18,7 @@ import { openInteractiveTutorialReplay } from "../../components/TutorialSandboxS
 import { H5InstallAppCard } from "../../components/H5InstallAppCard";
 import { ActiveAgentIconThemeRow, ActiveFileIconThemeRow, ActiveThemeRow } from "../../components/ThemeStorePanel";
 import { StatusIndicatorSkinPicker } from "../../components/StatusIndicator";
+import { OfficialServerLoginCard } from "../../components/OfficialServerLoginCard";
 import { LocalHostDeps } from "../../components/LocalHostDeps";
 import { CookieImportButton } from "../../components/CookieImport";
 import { NotificationSoundGallery } from "../../components/NotificationSoundGallery";
@@ -404,9 +405,8 @@ export function ConnectionPane({ onConnectRelay, onPairPhone }: { onConnectRelay
       {phones.length ? (
         <SetRow title="已连接的手机和桌面端" about={phones.map((p) => `${p.name}（${p.online ? "在线" : `上次 ${relTime(p.lastSeenAt)}`}）`).join("、")} />
       ) : null}
-
+      <OfficialServerLoginCard server={server} />
       <H5IdentityLockSection />
-
       {hostd ? (
         <>
           <SetHeading>本机服务</SetHeading>

@@ -102,6 +102,7 @@ export function RewindModal({
     const replayText = selectedTurn
       ? buildRewindReplayPrompt(turns, selectedTurn.eventId, includePriorContext && priorTurnCount > 0)
       : undefined;
+    const localReplayText = selectedTurn ? (replayText ?? selectedTurn.text) : undefined;
     try {
       const res = await rpcCall(
         agent.deviceId,
@@ -109,14 +110,16 @@ export function RewindModal({
         {
           agent: agent.key,
           mode: "context_reset_replay",
-          ...(selectedTurn ? { messageText: replayText ?? selectedTurn.text, targetEventId: selectedTurn.eventId } : {}),
+          ...(agent.sessionKey ? { expectedSessionKey: agent.sessionKey } : {}),
+          ...(typeof agent.programPid === "number" && agent.programPid > 0 ? { expectedProgramPid: agent.programPid } : {}),
+          ...(selectedTurn ? { messageText: localReplayText, targetEventId: selectedTurn.eventId } : {}),
         },
         15_000,
       );
       onOpenChange(false);
       onRewindComplete({
         mode: "context_reset_replay",
-        restoredText: res.restoredText ?? replayText ?? selectedTurn?.text,
+        restoredText: localReplayText ?? res.restoredText,
         command: res.command ?? capInfo.resetCommand,
         boundaryTs: res.boundaryTs ?? Date.now(),
       });
@@ -142,6 +145,8 @@ export function RewindModal({
         {
           agent: agent.key,
           mode,
+          ...(agent.sessionKey ? { expectedSessionKey: agent.sessionKey } : {}),
+          ...(typeof agent.programPid === "number" && agent.programPid > 0 ? { expectedProgramPid: agent.programPid } : {}),
           ...(mode === "native_tui" && agyVersion ? { agyVersion } : {}),
           ...(mode === "native_undo" && capInfo.supportsUndoSteps ? { undoSteps: stepsBack } : {}),
         },

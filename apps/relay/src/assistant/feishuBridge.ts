@@ -19,6 +19,7 @@ import type {
   AssistantConnectorLiveState,
   AssistantConnectorTestResult,
   AssistantOrigin,
+  SocialPhoneMessageAttachment,
 } from "@herdr-pocket/protocol";
 import type { ConnectorSecretRecord, FeishuConnectorSecret } from "./configstore.ts";
 import {
@@ -29,6 +30,7 @@ import {
   type FeishuUserSendResult,
 } from "./feishuUserIdentity.ts";
 import type { FeishuUserAccessTokenResolved } from "./feishuUserOAuth.ts";
+import { decodeFeishuRecalledEvent } from "./feishuRecallLedger.ts";
 import {
   FEISHU_WS_METHOD_CONTROL,
   FEISHU_WS_METHOD_DATA,
@@ -41,7 +43,12 @@ import {
   normalizePairingCandidate,
   parseFeishuMessageText,
   splitFeishuReplyChunks,
+  type FeishuBotInfo,
+  type FeishuChatInfo,
+  type FeishuChatSummary,
   type FeishuFrameHeader,
+  type FeishuReplyMessageResult,
+  type FeishuWsEndpointResult,
   type FeishuWsFrame,
 } from "./feishuWireCodec.ts";
 
@@ -54,7 +61,12 @@ export {
   normalizePairingCandidate,
   parseFeishuMessageText,
   splitFeishuReplyChunks,
+  type FeishuBotInfo,
+  type FeishuChatInfo,
+  type FeishuChatSummary,
   type FeishuFrameHeader,
+  type FeishuReplyMessageResult,
+  type FeishuWsEndpointResult,
   type FeishuWsFrame,
 };
 
@@ -84,7 +96,7 @@ export const FEISHU_REQUIRED_TENANT_SCOPES = [
   "im:chat.members:bot_access",
 ] as const;
 
-export const FEISHU_REQUIRED_EVENTS = ["im.message.receive_v1"] as const;
+export const FEISHU_REQUIRED_EVENTS = ["im.message.receive_v1", "im.message.recalled_v1"] as const;
 
 const FEISHU_WS_USER_AGENT = "herdr-pocket-feishu-ws/1.0";
 const FEISHU_WS_CODE_RETRYABLE = 1000040343;
@@ -105,49 +117,12 @@ const FEISHU_MAX_SEEN_MESSAGES = 4096;
 const FEISHU_MAX_CONCURRENT_INBOUND = 8;
 const FEISHU_MAX_QUEUED_INBOUND = 64;
 const FEISHU_NOTICE_COOLDOWN_MS = 60 * 60_000;
-const FEISHU_THINKING_EMOJI = "OnIt";
+export const FEISHU_THINKING_EMOJI = "OnIt";
 const FEISHU_DEFAULT_LIST_CHATS_PAGE_SIZE = 50;
 
 // ---------------------------------------------------------------------------
 // Feishu OpenAPI REST Client (Single-Flight Cached Tenant Access Token)
 // ---------------------------------------------------------------------------
-
-export interface FeishuBotInfo {
-  openId: string;
-  appName: string;
-  activateStatus: number;
-  avatarUrl?: string;
-}
-
-export interface FeishuChatSummary {
-  chatId: string;
-  name: string;
-  memberCount?: number;
-  chatMode?: string;
-}
-
-export interface FeishuChatInfo extends FeishuChatSummary {
-  description?: string;
-  ownerId?: string;
-}
-
-export interface FeishuReplyMessageResult {
-  messageId: string;
-  threadId?: string;
-}
-
-export interface FeishuWsEndpointResult {
-  ok: boolean;
-  url?: string;
-  serviceId?: number;
-  pingMs?: number;
-  reconnectCount?: number;
-  reconnectIntervalMs?: number;
-  reconnectNonceMs?: number;
-  retryable?: boolean;
-  authRejected?: boolean;
-  error?: string;
-}
 
 export interface FeishuApiClientOptions {
   appId: string;
@@ -335,7 +310,7 @@ export class FeishuApiClient {
         uuid: opts?.uuid || randomUUID(),
       },
     );
-    return typeof res.data?.message_id === "string" ? res.data.message_id : "";
+    return typeof res.data?.message_id === "string" ? res.data.message_id.trim() : "";
   }
 
   async replyTextMessage(
@@ -353,7 +328,7 @@ export class FeishuApiClient {
         uuid: opts?.uuid || randomUUID(),
       },
     );
-    const outMessageId = typeof res.data?.message_id === "string" ? res.data.message_id : "";
+    const outMessageId = typeof res.data?.message_id === "string" ? res.data.message_id.trim() : "";
     const outThreadId = typeof res.data?.thread_id === "string" && res.data.thread_id.trim() ? res.data.thread_id.trim() : undefined;
     return { messageId: outMessageId, ...(outThreadId ? { threadId: outThreadId } : {}) };
   }
@@ -775,20 +750,14 @@ export class FeishuWsClient {
 // ---------------------------------------------------------------------------
 
 export interface FeishuBridgeInboundRequest {
-  connectorId: string;
-  region: FeishuRegion;
-  channelLabel: string;
-  senderOpenId: string;
+  connectorId: string; region: FeishuRegion; channelLabel: string; senderOpenId: string;
   /** Strictly true ONLY when senderOpenId matches the connector's paired ownerOpenId. */
   isOwner?: boolean;
   /** Strictly true when the inbound message explicitly @-mentioned this bot (never forced true). */
   mentionedBot?: boolean;
-  chatId: string;
-  threadId?: string;
-  messageId?: string;
-  isGroup: boolean;
-  text: string;
-  origin?: AssistantOrigin;
+  chatId: string; threadId?: string; messageId?: string; isGroup: boolean;
+  text: string; displayText?: string; attachments?: SocialPhoneMessageAttachment[]; origin?: AssistantOrigin;
+  deliverReply?: (replyText: string) => Promise<{ ok: boolean; externalMessageId?: string; error?: string; unverified?: boolean; suppressed?: boolean }>;
 }
 
 export interface FeishuBridgeInterceptContext {
@@ -845,6 +814,7 @@ export class FeishuBridgeManager {
   private readonly now: () => number;
   private readonly runtimes = new Map<string, ManagedFeishuRuntime>();
   private readonly seenMessageIds = new Map<string, number>();
+  private readonly recalledMessageKeys = new Set<string>();
   private readonly chatQueues = new Map<string, Promise<void>>();
   private readonly noticeCooldowns = new Map<string, number>();
   private activeInbound = 0;
@@ -1124,10 +1094,9 @@ export class FeishuBridgeManager {
       return { ok: false, sentChunks: 0, totalChunks: 0, requiresConfirmation: true, error: "human_confirmation_required" };
     }
     const chunks = splitFeishuReplyChunks(clean);
-    let firstId = "";
-    let firstThreadId: string | undefined;
-    let sentChunks = 0;
+    let firstId = "", firstThreadId: string | undefined, sentChunks = 0;
     const replyInThread = opts.replyInThread ?? opts.chatType === "thread";
+    if (replyInThread && !opts.replyToMessageId?.trim()) return { ok: false, sentChunks: 0, totalChunks: chunks.length, error: "feishu_thread_reply_anchor_required" };
     try {
       for (let i = 0; i < chunks.length; i += 1) {
         const chunk = chunks[i]!;
@@ -1138,9 +1107,9 @@ export class FeishuBridgeManager {
             ...(replyInThread ? { replyInThread: true } : {}),
             ...(opts.uuid ? { uuid: i === 0 ? opts.uuid : `${opts.uuid}_c${i}` } : {}),
           }) as FeishuReplyMessageResult | string | undefined;
-          id = typeof raw === "string" ? raw : raw?.messageId ?? "";
+          id = (typeof raw === "string" ? raw : raw?.messageId ?? "").trim();
           if (i === 0 && raw && typeof raw === "object" && raw.threadId) firstThreadId = raw.threadId;
-        } else if (opts.threadId && (opts.chatType === "group" || opts.chatType === "thread" || opts.threadId.startsWith("oc_"))) {
+        } else if (opts.threadId && (opts.chatType === "group" || opts.threadId.startsWith("oc_"))) {
           id = await rt.api.sendTextMessage("chat_id", opts.threadId, chunk, opts.uuid ? { uuid: i === 0 ? opts.uuid : `${opts.uuid}_c${i}` } : undefined);
         } else if (opts.threadId && opts.threadId.startsWith("ou_")) {
           id = await rt.api.sendTextMessage("open_id", opts.threadId, chunk, opts.uuid ? { uuid: i === 0 ? opts.uuid : `${opts.uuid}_c${i}` } : undefined);
@@ -1149,6 +1118,7 @@ export class FeishuBridgeManager {
         } else {
           return { ok: false, sentChunks, totalChunks: chunks.length, ...(firstId ? { externalMessageId: firstId } : {}), error: "feishu_owner_not_paired" };
         }
+        if (!id) return { ok: false, sentChunks, totalChunks: chunks.length, ...(firstId ? { externalMessageId: firstId } : {}), error: "feishu_missing_receipt_message_id" };
         if (i === 0) firstId = id;
         sentChunks += 1;
       }
@@ -1243,7 +1213,7 @@ export class FeishuBridgeManager {
     if (!rt.welcomedOwner && rt.secret.ownerOpenId) {
       rt.welcomedOwner = true;
       try {
-        await rt.api.sendTextMessage("open_id", rt.secret.ownerOpenId, "已连上！我是你的 Herdr Pocket 私人助理，以后直接在飞书给我发消息就能聊。");
+        await rt.api.sendTextMessage("open_id", rt.secret.ownerOpenId, "已连上！我是你的 Atmamis 私人助理，以后直接在飞书给我发消息就能聊。");
         rt.lastOutboundAt = this.now();
         this.deps.onStateChanged?.();
       } catch (err) {
@@ -1261,26 +1231,34 @@ export class FeishuBridgeManager {
     const rt = typeof rtOrId === "string" ? this.runtimes.get(rtOrId) : rtOrId;
     if (!rt) return;
 
-    // Bound scenario connectors intercept BEFORE legacy main-assistant routing & BEFORE any network work
-    // so the WS frame ACKs immediately after durable receipt persistence.
+    // Prevent pairing-message redeliveries (already handled pre-pairing) from entering the scenario path.
+    const preMsgId = eventType === "im.message.receive_v1" && payload.message && typeof payload.message === "object"
+      ? String((payload.message as { message_id?: unknown }).message_id ?? "").trim() : "";
+    if (preMsgId && this.seenMessageIds.has(`${rt.connectorId}:${preMsgId}`)) return;
+
     if (this.deps.interceptInboundEvent) {
       const intercepted = await this.deps.interceptInboundEvent({
-        connectorId: rt.connectorId,
-        region: rt.secret.region,
-        appId: rt.secret.appId,
-        botOpenId: rt.botOpenId,
-        botName: rt.botName,
-        ownerOpenId: rt.secret.ownerOpenId,
-        allowedOpenIds: rt.secret.allowedOpenIds,
-        eventType,
-        payload,
-        api: rt.api,
+        connectorId: rt.connectorId, region: rt.secret.region, appId: rt.secret.appId,
+        botOpenId: rt.botOpenId, botName: rt.botName, ownerOpenId: rt.secret.ownerOpenId,
+        allowedOpenIds: rt.secret.allowedOpenIds, eventType, payload, api: rt.api,
         markInbound: () => { rt.lastInboundAt = this.now(); },
         markOutbound: () => { rt.lastOutboundAt = this.now(); this.deps.onStateChanged?.(); },
       });
       if (intercepted) return;
     }
 
+    if (eventType === "im.message.recalled_v1") {
+      const rec = decodeFeishuRecalledEvent(payload);
+      if (rec) {
+        this.recalledMessageKeys.add(`${rt.connectorId}:${rec.chatId}:${rec.messageId}`);
+        while (this.recalledMessageKeys.size > FEISHU_MAX_SEEN_MESSAGES) {
+          const oldest = this.recalledMessageKeys.values().next().value;
+          if (oldest) this.recalledMessageKeys.delete(oldest);
+          else break;
+        }
+      }
+      return;
+    }
     if (eventType !== "im.message.receive_v1") return;
 
     const sender = (payload.sender && typeof payload.sender === "object"
@@ -1307,6 +1285,7 @@ export class FeishuBridgeManager {
     const msgType = typeof msg.message_type === "string" ? msg.message_type : "text";
     const rawContent = typeof msg.content === "string" ? msg.content : "";
     if (!senderOpenId || !messageId || !chatId) return;
+    if (this.recalledMessageKeys.has(`${rt.connectorId}:${chatId}:${messageId}`)) return;
 
     // Deduplicate message_id (Feishu retries if ACK arrives late or socket drops).
     const dedupKey = `${rt.connectorId}:${messageId}`;
@@ -1334,13 +1313,13 @@ export class FeishuBridgeManager {
         this.deps.onStateChanged?.();
         void rt.api.replyTextMessage(
           messageId,
-          "配对成功！我是你的 Herdr Pocket 私人助理，以后直接在飞书给我发消息就能聊。",
+          "配对成功！我是你的 Atmamis 私人助理，以后直接在飞书给我发消息就能聊。",
         ).then(() => { rt.lastOutboundAt = this.now(); }).catch(() => {});
         this.deps.onEvent?.("info", "feishu owner paired", { connectorId: rt.connectorId });
         return;
       }
       if (!isGroup) {
-        void this.sendRateLimitedNotice(rt, messageId, `pair:${rt.connectorId}:${senderOpenId}`, "还没有完成主人配对，请在 Herdr Pocket「连接 → 飞书」里复制配对码发给我即可绑定。");
+        void this.sendRateLimitedNotice(rt, messageId, `pair:${rt.connectorId}:${senderOpenId}`, "还没有完成主人配对，请在 Atmamis「连接 → 飞书」里复制配对码发给我即可绑定。");
       }
       return;
     }
@@ -1445,9 +1424,12 @@ export class FeishuBridgeManager {
               direction: "inbound",
             },
           });
-          const chunks = splitFeishuReplyChunks(replyText || "收到，但这次没生成可显示的回复。");
+          const cleanReply = replyText?.trim() ?? "";
+          if (!cleanReply || this.recalledMessageKeys.has(`${rt.connectorId}:${turn.chatId}:${turn.messageId}`)) return;
+          const chunks = splitFeishuReplyChunks(cleanReply);
           const pinThread = Boolean(turn.threadId);
           for (let i = 0; i < chunks.length; i += 1) {
+            if (this.recalledMessageKeys.has(`${rt.connectorId}:${turn.chatId}:${turn.messageId}`)) return;
             // Keep all group/thread chunks pinned to the reply target; never leak chunks 2..N into main group.
             if (turn.isGroup || pinThread || i === 0) {
               await rt.api.replyTextMessage(turn.messageId, chunks[i]!, pinThread ? { replyInThread: true } : undefined);

@@ -8,7 +8,7 @@
 }
 .ap-screen .rd-panel {
   min-width:0; font-size:var(--rd-body); line-height:1.45;
-  background:var(--radio-base); animation: rd-seat var(--radio-seat) cubic-bezier(.2,.9,.3,1) both;
+  background:var(--radio-base);
 }
 .rd-panel .ap-page-scroll { gap:10px; padding:10px 12px 16px 10px; scrollbar-color:var(--radio-muted) transparent }
 .rd-panel :where(.ap-note, small, .ap-line small, .ap-address) {
@@ -325,7 +325,6 @@
 .rd-wire h4 { margin:5px 0 2px; font-size:var(--rd-body); line-height:1.45 }
 .rd-wire a { color:var(--radio-ink); font-weight:700; display:inline-flex; align-items:center; gap:5px; text-decoration:underline }
 
-@keyframes rd-seat { from { transform:translateX(10px) } }
 @keyframes rd-type { from { transform:translateY(4px) } }
 :is(html[data-app-focused="false"], :root[data-idle], :root[data-calm], :root[data-blurred], :root[data-user-idle])
 :is(.rd-panel, .rd-panel *, .rd-dial, .rd-dial *, .rd-room) {

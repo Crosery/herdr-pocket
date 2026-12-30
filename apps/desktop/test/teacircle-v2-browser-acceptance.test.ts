@@ -688,6 +688,9 @@ describe("Wave 2 Module #1: Tea Circle v2 Real Headless Chrome Light+Dark & Wide
           }
         };
 
+        if (!await session.eval<boolean>(`Boolean(document.querySelector('#assistant-profile details.rc-tools')?.open)`)) {
+          await click("dot-utility-toggle");
+        }
         await click("dot-teahouse-row");
         await visible("phone-contact-row");
         await audit("assistant-phone-partners", 6);

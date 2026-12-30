@@ -514,13 +514,33 @@ export class FeishuReplyArbiter {
       this.metrics.modelIgnored += 1;
     }
 
-    const committed = this.deps.store.commitArbitrationDecision(claim.arbKey, claim.leaseToken, decision, "decided");
+    // Strict explicit-mention ownership: when human explicitly @-mentioned one or more candidates,
+    // an unmentioned sibling bot MUST NEVER steal the primary speaker turn.
+    const mentionedCandidates = candidateList.filter((c) => c.mentionedDirectly);
+    let finalDecision = decision;
+    if (
+      mentionedCandidates.length > 0 &&
+      (decision.action === "reply" || decision.action === "react_only") &&
+      decision.speakerBindingId &&
+      !mentionedCandidates.some((c) => c.binding.bindingId === decision.speakerBindingId)
+    ) {
+      const preferred = mentionedCandidates[0]!.binding.bindingId;
+      finalDecision = {
+        ...decision,
+        speakerBindingId: preferred,
+        ...(decision.consultantBindingIds
+          ? { consultantBindingIds: decision.consultantBindingIds.filter((id) => id !== preferred) }
+          : {}),
+      };
+    }
+
+    const committed = this.deps.store.commitArbitrationDecision(claim.arbKey, claim.leaseToken, finalDecision, "decided");
     if (!committed || this.closed) return;
 
-    if (decision.action !== "ignore") {
+    if (finalDecision.action !== "ignore") {
       await batch.onResolved({
         decisionId: claim.decisionId,
-        decision,
+        decision: finalDecision,
         candidatesByBindingId: batch.candidates,
       });
     }

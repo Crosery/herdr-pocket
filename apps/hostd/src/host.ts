@@ -39,7 +39,8 @@ import {
   getHrpSkillStatusReport,
   installHrpSkillForDetectedHarnesses,
 } from "./hrpSkill.ts";
-import { SessionBindings } from "./sessionBinding.ts";
+import { isUnboundLiveAgent, SessionBindings } from "./sessionBinding.ts";
+import { StaleBlockedResumeTracker, UnboundAgentBindEscalator, buildEmptyHostUsageResult, canResumeStaleBlocked, computeStreamCatchupDelivery, fetchThreadPageWithAnchorSeek, parseSessionStreamCatchupParams, shouldRunFollowupDarwinFdProbe } from "./sessionSyncHelpers.ts";
 import { HerdrDocCoalescer, loadPersistedLaunches, savePersistedLaunches } from "./sessionBindingPersistence.ts";
 import { assertStillBound, discoverTabPeers } from "./peerDiscovery.ts";
 import { HostMetricsSampler } from "./hostMetrics.ts";
@@ -155,6 +156,7 @@ import {
   detectBarePeerSlashCommand,
   getHarnessPeerSteerCapability,
   peerRef,
+  matchesPeerInstance,
   sameRef,
   type PeerSteerMode,
   type SelfHint,
@@ -207,28 +209,24 @@ import {
   getUsageQuotaRevision,
   invalidateQuotaSourceCache,
   refreshHostOAuthQuotas,
+  refreshProviderQuotaNow,
   registerHostQuotaSyncHook,
   warmOmpQuotasInBackground,
 } from "./usage.ts";
+import { shouldSkipSessionOfInAgentUsage } from "./usagePerformanceHelpers.ts";
 import { AccountRegistryManager } from "./accountRegistry.ts";
 import { scanAgentListeningPorts, stopAgentListeningPort } from "./ports.ts";
 import { runPaletteSearch, searchWorkspaceFiles, type PaletteSearchLiveTranscript, type PaletteSearchRoot } from "./paletteSearch.ts";
 import { mergeHerdrWorkspacesIntoSpaces, syncCoreAgentsToHerdr, syncSpacesBidirectional } from "./spaceBridge.ts";
 import {
-  BrowserPluginError,
-  getBrowserStatus,
-  getResidentAiBrowserEngine,
-  runBrowserAct,
-  runBrowserNet,
-  runBrowserScript,
-  shutdownBrowserPluginCdp,
-  startResidentBrowserBridge,
+  BrowserPluginError, ensureResidentBrowserBridgeDiscovery, getBrowserStatus, getResidentAiBrowserEngine,
+  runBrowserAct, runBrowserNet, runBrowserScript, shutdownBrowserPluginCdp, startResidentBrowserBridge,
 } from "./browserPlugin.ts";
 import {
-  ComputerUsePluginError, getComputerUseDevices, getComputerUseStatus, getResidentComputerUseEngine,
-  isComputerUseEnabled, isResidentComputerUseBridgeRunning, runComputerUseAct, runComputerUseDoctorPlugin,
-  runComputerUseInstall, runComputerUseResume, runComputerUseSetup, runComputerUseStop,
-  runComputerUseTakeover, shutdownComputerUsePlugin, startResidentComputerUseBridge,
+  ComputerUsePluginError, ensureResidentComputerUseBridgeDiscovery, getComputerUseDevices, getComputerUseStatus,
+  getResidentComputerUseEngine, isComputerUseEnabled, isResidentComputerUseBridgeRunning, runComputerUseAct,
+  runComputerUseDoctorPlugin, runComputerUseInstall, runComputerUseResume, runComputerUseSetup,
+  runComputerUseStop, runComputerUseTakeover, shutdownComputerUsePlugin, startResidentComputerUseBridge,
 } from "./computerUsePlugin.ts";
 import { discoverOpenCuRuntime, installOpenCuRuntime } from "./computerUseRuntime.ts";
 import { setWindowMoveConsent } from "./openCuStatus.ts";
@@ -325,7 +323,7 @@ const MAX_RESIZE_TRACKED_AGENTS = MAX_CONCURRENT_PTYS * 2;
 /** Maximum length accepted for an optional `surfaceId` scoping multi-pane `terminal.resize` calls. */
 const MAX_RESIZE_SURFACE_ID_CHARS = 128;
 /** Maximum distinct live events buffered while an HTTP session-rotation page fetch is in flight. */
-const MAX_PENDING_ROTATE_LIVE_EVENTS = 200;
+const MAX_PENDING_ROTATE_LIVE_EVENTS = 2_000;
 
 /**
  * Derives the per-caller watermark key for `terminal.resize` and terminal `stream_subscribe`.
@@ -525,7 +523,7 @@ const READ_RPC_WARN_THRESHOLD_MS = 1_000;
 /** `webrtc.offer` legitimately gathers ICE candidates up to `WEBRTC_GATHER_BUDGET_MS` (1500ms). */
 const WEBRTC_OFFER_WARN_THRESHOLD_MS = WEBRTC_GATHER_BUDGET_MS + 1_000;
 const PEER_QUEUE_LIMIT = 16; // bounded steering work per targeted terminal
-const MODEL_READ_TTL_MS = 5000; // one normal screen scan
+const MODEL_READ_TTL_MS = 10_000; // invalidated on switches/observed changes
 const MAX_CODEX_SCREEN_PROBES = 4;
 /** Scrollback lines fetched when probing Codex footer + dialogue anchors (covers inline blank viewport padding). */
 const CODEX_SCREEN_HISTORY_LINES = 120;
@@ -541,9 +539,9 @@ const CODEX_DISAMBIG_UNIFLO_TAIL_LIMIT = 24;
 const HERDR_WINDOW_CLOSED_BACKOFF_MS = 15_000;
 const HERDR_WORKSPACES_REFRESH_TTL_MS = 5_000;
 const APP_SPACES_READ_TTL_MS = 4_000;
-const AGENT_USAGE_READ_TTL_MS = 2_000;
-const AGENT_COMMANDS_READ_TTL_MS = 15_000;
-const SESSION_CHILDREN_READ_TTL_MS = 1_500;
+const AGENT_USAGE_READ_TTL_MS = 6_000;
+const AGENT_COMMANDS_READ_TTL_MS = 60_000;
+const SESSION_CHILDREN_READ_TTL_MS = 5_000;
 
 export class Host {
   hc = new HcAdapter();
@@ -650,18 +648,9 @@ export class Host {
         hostName: () => this.opts.config.name || hostname() || undefined,
       });
       if (!process.env.NODE_TEST_CONTEXT) {
-        registerHostQuotaSyncHook((source, bars) => {
-          const provider: ManagedAccountProvider | null =
-            source === "claude"
-              ? "claude"
-              : source === "codex"
-                ? "codex"
-                : source === "agy"
-                  ? "google"
-                  : null;
-          if (provider) {
-            this.accountRegistryInstance?.syncActiveQuotaBars(provider, bars);
-          }
+        registerHostQuotaSyncHook((source, bars, meta) => {
+          const provider: ManagedAccountProvider | null = source === "claude" ? "claude" : source === "codex" ? "codex" : source === "agy" ? "google" : null;
+          if (provider) this.accountRegistryInstance?.syncActiveQuotaBars(provider, bars, meta);
         });
       }
     }
@@ -748,6 +737,7 @@ export class Host {
   private settingsFileStat: ReturnType<Host["statSettingsFile"]> | null = null;
   /** Keys whose raw `hc` non-error `"blocked"` state was verified against live screen as idle/finished. */
   private falseReviewBlockedByAgent = new Map<string, string>();
+  private staleBlockedResumedByAgent = new StaleBlockedResumeTracker();
   /** Verification gate preventing unverified Antigravity `Approve plan` blocks from flashing before screen scan. */
   private agyReviewBlockGate = new AgyReviewBlockGate();
   /** Keys whose raw `hc` `antigravity` "working" state was verified against live screen as idle/finished (background tasks only). */
@@ -771,7 +761,8 @@ export class Host {
     project: (e, owner) => this.peerTimeline.projectMany(e, owner ? peerRef(owner) : undefined, (k, id) => this.resolvePeerSender(k, id)),
     missing: target => this.dropMissingSession(target),
   });
-  private runtimeRefreshInFlight = new Map<string, Promise<ReturnType<Host["runtimeView"]>>>();
+  private runtimeViewReads = new HotRead<ReturnType<Host["runtimeView"]>>(0);
+  private unboundBindEscalator = new UnboundAgentBindEscalator(() => { void this.probeUnboundAgentsNow(); });
   /**
    * Monotonic foreground-activity generation per agent incremented on same-session live events
    * (`turn_start` / `user_message` / `reasoning` / `tool_call` / `tool_result` / `turn_end`) and
@@ -1062,7 +1053,10 @@ export class Host {
     });
   }
   private async refreshRuntimeBackground() {
-    if (this.stopped || this.backgroundRuntimeBusy || !this.agents.length) return;
+    if (this.stopped || this.backgroundRuntimeBusy) return;
+    void ensureResidentBrowserBridgeDiscovery().catch(() => {});
+    void ensureResidentComputerUseBridgeDiscovery().catch(() => {});
+    if (!this.agents.length) return;
     this.backgroundRuntimeBusy = true;
     try {
       const todoTargets = this.agents.filter(
@@ -1309,9 +1303,10 @@ export class Host {
     });
     this.uniflo.onMissingBackgroundSession = key => {
       if (this.stopped) return;
-      for (const agent of this.agents) if (agent.sessionKey === key)
-        this.dropMissingSession({ agent, key, owner: sessionOwner(agent) });
+      for (const agent of this.agents) if (agent.sessionKey === key) this.dropMissingSession({ agent, key, owner: sessionOwner(agent) });
     };
+    this.uniflo.onSessionDiscovered = () => { if (!this.stopped) this.unboundBindEscalator.triggerNow(); };
+    this.uniflo.onChildrenChanged = () => { this.childrenReads.clear(); };
     this.uniflo.onStreamDisconnected = () => {
       if (this.stopped || !this.shouldAutoStartUniflo()) return;
       void this.unifloSupervisor.ensureRunning("crash").then((ok) => {
@@ -1343,7 +1338,7 @@ export class Host {
       },
       sendContinuePrompt: (addr, text, harness, { target, ...guard }) =>
         this.hc.send(addr, text, true, { harness, ...guard }, target),
-      closeTerminal: (addr) => this.hc.kill(addr).catch(() => undefined),
+      closeTerminal: (addr) => this.hc.kill(addr),
       // A visible-only editor probe needs the rendered attributes to distinguish hints from drafts.
       snapshotTerminalTail: async (addr, lines = 6) => lines === 0
         ? (await this.hc.snapshotWithMeta(addr, lines))?.ansi ?? ""
@@ -1768,6 +1763,7 @@ export class Host {
 
   stop(): void {
     this.stopped = true;
+    this.unboundBindEscalator.dispose();
     this.replacedRecovery.clearStableTimer();
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
     for (const t of this.resetRefreshTimers) clearTimeout(t);
@@ -1811,6 +1807,7 @@ export class Host {
     stopSharedOpenCuAutoUpdater();
     void shutdownComputerUsePlugin();
     this.chunkedPut.dispose();
+    this.accountRegistryInstance?.stop();
     this.assistantServices.close();
     void this.directP2p.stop(); this.direct.stop(); this.webrtc.stop();
     for (const stop of this.streamStops.values()) stop();
@@ -1858,6 +1855,7 @@ export class Host {
     const hints = new Map<string, string>();
     const created = new Map<string, number>();
     const statusMsgs = new Map<string, string>();
+    const hcPreviewByKey = new Map<string, string>();
     const argvByAgent = new Map<string, string[]>();
     const noNativeStatus = new Set<string>();
     const live = new Set<number>();
@@ -1881,6 +1879,7 @@ export class Host {
         }
       }
       const a = HcAdapter.toAgent(t, id, this.names);
+      if (a.preview) hcPreviewByKey.set(a.key, a.preview);
       // A retained shell owner is not the program that wrote the conversation.
       const pid = a.isShell || a.exitedToShell ? undefined : t.foreground?.pid;
       const resetPid = this.sessionClearedByAgent.get(a.key)?.pid;
@@ -1940,29 +1939,31 @@ export class Host {
       .map((a) => {
         const cleared = this.sessionClearedByAgent.get(a.key);
         const withClear = cleared ? { ...a, sessionClearedAt: cleared.at } : a;
+        const hcPreview = !withClear.preview && !withClear.isShell && !isExitedToShell(withClear) ? hcPreviewByKey.get(withClear.key) : undefined;
+        const withFallbackPreview = hcPreview ? { ...withClear, preview: hcPreview } : withClear;
         // Startup argv `--model` is lowest-precedence fallback: only fill when Uniflo did not report a model.
-        if (withClear.model || withClear.isShell || isExitedToShell(withClear)) return withClear;
-        const argv = argvByAgent.get(withClear.key);
-        if (!argv) return withClear;
-        const allowShortM = /^(?:codex|gemini|claude|claude-code|minimax|mcode|mimocode|mimo)$/i.test(withClear.harness ?? "");
+        if (withFallbackPreview.model || withFallbackPreview.isShell || isExitedToShell(withFallbackPreview)) return withFallbackPreview;
+        const argv = argvByAgent.get(withFallbackPreview.key);
+        if (!argv) return withFallbackPreview;
+        const allowShortM = /^(?:codex|gemini|claude|claude-code|minimax|mcode|mimocode|mimo)$/i.test(withFallbackPreview.harness ?? "");
         for (let i = 1; i < argv.length; i += 1) {
           const arg = argv[i]!;
           if (arg === "--model" || (allowShortM && arg === "-m")) {
             const next = argv[i + 1]?.trim();
             if (next && !next.startsWith("-")) {
-              return { ...withClear, model: next };
+              return { ...withFallbackPreview, model: next };
             }
           } else if (arg.startsWith("--model=")) {
             const val = arg.slice("--model=".length).trim();
             if (val) {
-              return { ...withClear, model: val };
+              return { ...withFallbackPreview, model: val };
             }
           }
         }
-        return withClear;
+        return withFallbackPreview;
       });
     if (
-      this.subscreenByAgent.size || this.falseReviewBlockedByAgent.size || this.agyReviewBlockGate.size ||
+      this.subscreenByAgent.size || this.falseReviewBlockedByAgent.size || this.staleBlockedResumedByAgent.size || this.agyReviewBlockGate.size ||
       this.falseWorkingByAgent.size ||
       this.liveForegroundGenByAgent.size ||
       this.foregroundTurnActiveByAgent.size ||
@@ -1985,6 +1986,7 @@ export class Host {
         if (!liveKeys.has(k)) this.falseReviewBlockedByAgent.delete(k);
       }
       this.agyReviewBlockGate.prune(liveKeys);
+      this.staleBlockedResumedByAgent.prune(liveKeys);
       for (const k of [...this.falseWorkingByAgent.keys()]) {
         if (!liveKeys.has(k)) this.falseWorkingByAgent.delete(k);
       }
@@ -2028,7 +2030,9 @@ export class Host {
       if (next.source === "herdr") {
         if (next.status === "done") {
           if (this.herdrSeenDoneKeys.has(next.key)) {
-            next = { ...next, status: "idle" };
+            next = { ...next, status: "idle", lastTurnDone: true };
+          } else {
+            next = { ...next, lastTurnDone: true };
           }
         } else {
           this.herdrSeenDoneKeys.delete(next.key);
@@ -2062,6 +2066,7 @@ export class Host {
           return {
             ...next,
             status: "idle" as const,
+            lastTurnDone: undefined,
             statusKind: undefined,
             statusNote: undefined,
             errored: undefined,
@@ -2069,7 +2074,7 @@ export class Host {
             restoredQuiet: true,
           };
         }
-        return { ...next, restoredQuiet: true };
+        return { ...next, lastTurnDone: undefined, restoredQuiet: true };
       }
       const rawStatus = rawTerm ? HcAdapter.status(rawTerm) : next.status;
       const prevRaw = this.lastRawStatusByAgent.get(next.key);
@@ -2086,7 +2091,7 @@ export class Host {
       const inlineQuotaErr = this.inlineQuotaErrorByAgent.get(next.key);
       if (inlineQuotaErr) {
         if (inlineQuotaErr.rawSig === rawSig) {
-          this.falseReviewBlockedByAgent.delete(next.key);
+          this.falseReviewBlockedByAgent.delete(next.key); this.staleBlockedResumedByAgent.delete(next.key);
           this.agyReviewBlockGate.clear(next.key);
           this.falseWorkingByAgent.delete(next.key);
           this.activeInteractionByAgent.delete(next.key);
@@ -2095,6 +2100,7 @@ export class Host {
           next = {
             ...next,
             status: "blocked",
+            lastTurnDone: undefined,
             errored: true,
             statusKind: undefined,
             statusNote: inlineQuotaErr.error.statusNote,
@@ -2114,23 +2120,29 @@ export class Host {
       if (active && active.rawSig !== rawSig) this.activeInteractionByAgent.delete(next.key);
       const projected = this.liveQuestionToolByAgent.project(next, now, active?.rawSig === rawSig ? active.interaction : undefined);
       if (projected) {
-        this.falseReviewBlockedByAgent.delete(next.key); this.agyReviewBlockGate.clear(next.key); this.falseWorkingByAgent.delete(next.key);
+        this.falseReviewBlockedByAgent.delete(next.key); this.staleBlockedResumedByAgent.delete(next.key); this.agyReviewBlockGate.clear(next.key); this.falseWorkingByAgent.delete(next.key);
         return projected;
       }
 
-      // Priority 3: Screen-verified false-block / false-working demotion bound to CAS raw signature.
+      // Priority 3: Screen-verified false-block / post-reply resumed-block / false-working demotion bound to CAS raw signature.
       if (isFalseBlockedCandidate(next)) {
         const demotedSig = this.falseReviewBlockedByAgent.get(next.key);
         const holdUnverifiedReviewBlock =
           isAntigravityReviewBlockCandidate(next) && this.agyReviewBlockGate.shouldHoldUnverified(next.key, rawSig);
         if (!isAntigravityReviewBlockCandidate(next)) this.agyReviewBlockGate.clear(next.key);
+        const resumedPhase = canResumeStaleBlocked({ status: next.status, statusKind: next.statusKind, errored: next.errored, isShell: next.isShell, isFalseBlockedCand: true })
+          ? this.staleBlockedResumedByAgent.resolve(next.key, rawSig, next.sessionKey)
+          : (this.staleBlockedResumedByAgent.delete(next.key), null);
         if (demotedSig === rawSig || holdUnverifiedReviewBlock) {
+          this.staleBlockedResumedByAgent.delete(next.key);
           next = { ...next, status: demotedFinishedStatus(rawTerm), statusKind: undefined, statusNote: undefined };
+        } else if (resumedPhase) {
+          next = { ...next, status: resumedPhase === "working" ? "working" : demotedFinishedStatus(rawTerm), statusKind: undefined, statusNote: undefined };
         } else if (demotedSig !== undefined) {
           this.falseReviewBlockedByAgent.delete(next.key);
         }
       } else {
-        this.falseReviewBlockedByAgent.delete(next.key); this.agyReviewBlockGate.clear(next.key);
+        this.falseReviewBlockedByAgent.delete(next.key); this.staleBlockedResumedByAgent.delete(next.key); this.agyReviewBlockGate.clear(next.key);
       }
       if (next.status === "working" && isFalseWorkingCandidateHarness(next.harness)) {
         if (this.hasActiveForegroundTurn(next.key, next.sessionKey)) {
@@ -2307,39 +2319,51 @@ export class Host {
         if (agent.source === "hc") this.quietRestoredByAddr.delete(agent.localId);
         this.peerTimeline.projectMany(ev, peerRef(agent), (k, id) => this.resolvePeerSender(k, id));
       }
-      if (this.todoFor(agent)?.observe(ev)) this.publish();
+      if (this.todoFor(agent)?.observe(ev)) { this.runtimeViewReads.drop(binding(agent)); this.publish(); }
       const role = foregroundEventRole(ev);
-      const quotaRecovered = this.inlineQuotaRecovery.observe(agent, this.hc.terminals.get(agent.localId), ev, role);
+      const rawTermForBlock = agent.source === "hc" ? this.hc.terminals.get(agent.localId) : undefined;
+      const quotaRecovered = this.inlineQuotaRecovery.observe(agent, rawTermForBlock, ev, role);
+      const rawBlockedCand = Boolean(rawTermForBlock && canResumeStaleBlocked({
+        status: HcAdapter.status(rawTermForBlock), statusKind: HcAdapter.statusKind(rawTermForBlock),
+        errored: HcAdapter.errored(rawTermForBlock), isShell: agent.isShell,
+        isFalseBlockedCand: isFalseBlockedCandidate({ harness: HcAdapter.harness(rawTermForBlock), status: HcAdapter.status(rawTermForBlock), statusKind: HcAdapter.statusKind(rawTermForBlock), errored: HcAdapter.errored(rawTermForBlock), isShell: agent.isShell }),
+      }));
+      const hadLiveQ = this.liveQuestionToolByAgent.has(agent.key);
+      const liveQRawSig = this.liveQuestionToolByAgent.get(agent.key)?.async && (ev.kind === "user_message" || ev.kind === "tool_result") ? this.rawHcSig(agent.localId, agent) : undefined;
+      const liveQChanged = this.liveQuestionToolByAgent.observe(agent, sessionKey, ev, liveQRawSig);
+      if (liveQChanged) {
+        if (ev.kind === "tool_call") this.staleBlockedResumedByAgent.delete(agent.key);
+        else if (hadLiveQ && !this.liveQuestionToolByAgent.has(agent.key) && rawBlockedCand) this.staleBlockedResumedByAgent.markResumed(agent.key, this.rawHcSig(agent.localId, agent), sessionKey);
+        if (ev.kind !== "tool_call" && isFoldedQuestion(this.activeInteractionByAgent.get(agent.key)?.interaction)) this.activeInteractionByAgent.delete(agent.key);
+      }
       if (role === "error") {
-        const clearedFg = this.foregroundTurnActiveByAgent.delete(agent.key);
+        const clearedFg = this.foregroundTurnActiveByAgent.delete(agent.key) || this.staleBlockedResumedByAgent.delete(agent.key);
         this.bumpForegroundGen(agent.key);
-        if (clearedFg) {
-          this.scheduleInteractionRescan(150);
-        }
+        if (clearedFg) { this.publish(); this.scheduleInteractionRescan(150); }
       } else if (role === "work") {
         this.bumpForegroundGen(agent.key);
         let entry = this.foregroundTurnActiveByAgent.get(agent.key);
-        if (!entry || entry.sessionKey !== sessionKey) {
-          entry = { sessionKey, openToolCallIds: new Set() };
-          this.foregroundTurnActiveByAgent.set(agent.key, entry);
-        }
-        if (ev.kind === "tool_call" && ev.call_id) {
-          entry.openToolCallIds.add(ev.call_id);
-        } else if (ev.kind === "tool_result" && ev.call_id) {
-          entry.openToolCallIds.delete(ev.call_id);
-        }
+        if (!entry || entry.sessionKey !== sessionKey) { entry = { sessionKey, openToolCallIds: new Set() }; this.foregroundTurnActiveByAgent.set(agent.key, entry); }
+        if (ev.kind === "tool_call" && ev.call_id) entry.openToolCallIds.add(ev.call_id);
+        else if (ev.kind === "tool_result" && ev.call_id) entry.openToolCallIds.delete(ev.call_id);
         const clearedFalseWorking = this.falseWorkingByAgent.delete(agent.key);
         const clearedFalseBlock = this.falseReviewBlockedByAgent.delete(agent.key) || this.agyReviewBlockGate.clear(agent.key);
         const clearedInlineQuota = !this.inlineQuotaRecovery.pending(agent.key) && this.inlineQuotaErrorByAgent.delete(agent.key);
-        if (clearedFalseWorking || clearedFalseBlock || clearedInlineQuota) {
-          this.publish();
-          this.scheduleInteractionRescan(300);
+        let resumedStaleBlock = false;
+        if (rawBlockedCand && rawTermForBlock && !this.liveQuestionToolByAgent.has(agent.key)) {
+          const curRawSig = this.rawHcSig(agent.localId, agent);
+          const isRealUserReply = ev.kind === "user_message" && !ev.synthetic && (typeof rawTermForBlock.status_ms !== "number" || ev.ts >= rawTermForBlock.status_ms);
+          if (isRealUserReply || this.staleBlockedResumedByAgent.resolve(agent.key, curRawSig, sessionKey) === "finished") resumedStaleBlock = this.staleBlockedResumedByAgent.markResumed(agent.key, curRawSig, sessionKey);
+          if (isRealUserReply && isFoldedQuestion(this.activeInteractionByAgent.get(agent.key)?.interaction)) { this.activeInteractionByAgent.delete(agent.key); resumedStaleBlock = true; }
         }
+        if (clearedFalseWorking || clearedFalseBlock || clearedInlineQuota || resumedStaleBlock) { this.publish(); this.scheduleInteractionRescan(300); }
       } else if (ev.kind === "turn_end") {
         this.foregroundTurnActiveByAgent.delete(agent.key);
         this.bumpForegroundGen(agent.key);
+        if (rawBlockedCand && !this.liveQuestionToolByAgent.has(agent.key) && this.staleBlockedResumedByAgent.markFinished(agent.key, this.rawHcSig(agent.localId, agent), sessionKey)) { this.publish(); this.scheduleInteractionRescan(150); }
         if (quotaRecovered && this.inlineQuotaErrorByAgent.has(agent.key)) this.scheduleInteractionRescan();
       }
+      if (liveQChanged) { this.publish(); void this.refreshScreenQueues(); }
       if (ev.kind === "system" && ev.subtype === "model_switch" && !ev.partial && !ev.truncated) {
         this.modelReads.drop(this.modelReadKey(agent));
         // A slash command echoed as a system event is intent, not an acknowledgement.
@@ -2369,15 +2393,6 @@ export class Host {
       }
     }
     if (ev.kind === "tool_call") this.portal.inspectToolCallForPortal(agent, ev.name, ev.input);
-    const rawSig = this.liveQuestionToolByAgent.get(agent.key)?.async &&
-      (ev.kind === "user_message" || ev.kind === "tool_result") ? this.rawHcSig(agent.localId, agent) : undefined;
-    if (this.liveQuestionToolByAgent.observe(agent, sessionKey, ev, rawSig)) {
-      if (ev.kind !== "tool_call" && isFoldedQuestion(this.activeInteractionByAgent.get(agent.key)?.interaction)) {
-        this.activeInteractionByAgent.delete(agent.key);
-      }
-      this.publish();
-      void this.refreshScreenQueues();
-    }
     if (ev.kind === "turn_end" && agent.sessionKey === sessionKey &&
         agent.status === "working" && agent.harness.toLowerCase() === "antigravity") this.scheduleInteractionRescan(300);
   }
@@ -2515,8 +2530,10 @@ export class Host {
           this.publish();
         }
         const pending = this.darwinFdRefreshPending as { agents: readonly Agent[]; force: boolean } | null;
-        if (!pending || this.stopped || !pending.force) break;
-        curTargets = this.collectDarwinFdTargets(pending.agents);
+        if (!pending || this.stopped) break;
+        const nextTargets = this.collectDarwinFdTargets(pending.agents);
+        if (!shouldRunFollowupDarwinFdProbe(curTargets, nextTargets, pending.force)) break;
+        curTargets = nextTargets;
         curForce = pending.force;
       }
       return anyChanged;
@@ -2532,14 +2549,34 @@ export class Host {
     return flight;
   }
 
+  private async probeUnboundAgentsNow(): Promise<void> {
+    if (this.stopped || !this.sources.includes("uniflo")) return;
+    const unbound = this.agents.filter(isUnboundLiveAgent);
+    if (!unbound.length) return;
+    const localProbes: Array<Promise<unknown>> = [this.refreshDarwinFdHints(unbound, true).catch(() => false), this.uniflo.refreshForBinding().catch(() => undefined)];
+    this.uniflo.clearNamedWait();
+    for (const a of unbound) {
+      const pid = (a.source === "hc" ? this.hc.terminals.get(a.localId)?.foreground?.pid : undefined) ?? a.programPid;
+      if (pid) { this.sessionHints.invalidatePid(pid); localProbes.push(this.sessionHints.refreshLocalHint(harnessId(a.harness), pid, { agentKey: a.key }).catch(() => false)); }
+    }
+    await Promise.all(localProbes);
+    if (!this.stopped) this.publishNow();
+  }
+
   private publishNow(): void {
     if (this.stopped) return;
     const prevAgents = this.agents;
     this.agents = this.collect();
     if (this.sources.includes("uniflo")) {
+      const unboundCandidates: Array<{ agentKey: string; pid?: number; clearedAt?: number }> = [];
       for (const a of this.agents) {
         if (harnessId(a.harness) === "codex") void this.refreshCodexScreenHint(a);
+        if (isUnboundLiveAgent(a)) {
+          const pid = (a.source === "hc" ? this.hc.terminals.get(a.localId)?.foreground?.pid : undefined) ?? a.programPid;
+          unboundCandidates.push({ agentKey: a.key, pid, clearedAt: a.sessionClearedAt });
+        }
       }
+      this.unboundBindEscalator.sync(unboundCandidates);
       void this.refreshDarwinFdHints(this.agents);
     }
     const published = this.modelHandoffs.project(this.agents, this.hc.terminals);
@@ -3113,7 +3150,8 @@ export class Host {
   }) {
     const rawPointer = req.pointer ?? (isThreadPointer(req.target) ? req.target : undefined);
     const parsedCursor = parseThreadCursor(req.before);
-    const upstreamBefore = parsedCursor?.kind === "raw" ? parsedCursor.raw : undefined;
+    const upstreamBefore = parsedCursor?.kind === "raw" ? parsedCursor.raw : parsedCursor?.upstreamBefore;
+    const anchorEventId = parsedCursor?.kind === "event" || parsedCursor?.kind === "message" ? parsedCursor.eventId : undefined;
 
     let targetDeviceId: string;
     let targetAgentKey: string;
@@ -3193,84 +3231,45 @@ export class Host {
 
       const sessionKey = pinnedSessionKey ?? liveAgent.sessionKey!;
       const owner = sessionOwner(liveAgent);
-      const page = await this.readSessionPage(sessionKey, THREAD_READ_DEFAULT_FETCH_LIMIT, upstreamBefore);
+      const recipient = peerRef(liveAgent);
+      const { page, effectiveBefore } = await fetchThreadPageWithAnchorSeek({
+        initialBefore: upstreamBefore, anchorEventId,
+        fetchPage: async (before) => {
+          const raw = await this.readSessionPage(sessionKey, THREAD_READ_DEFAULT_FETCH_LIMIT, before);
+          return { ...raw, events: raw.events.flatMap((e) => this.peerTimeline.projectMany(e, recipient, (k, id) => this.resolvePeerSender(k, id))) };
+        },
+        hasAnchor: (pg, id) => pg.events.some((e) => e.id === id),
+      });
       const current = this.agents.find(a => a.key === targetAgentKey);
       if (!current || sessionOwner(current) !== owner) {
-        throw new SpatialControlError(SPATIAL_ERROR_CODES.THREAD_SESSION_ROTATED,
-          "THREAD_SESSION_ROTATED: thread changed during read.", { changed: false, next: ["hrp where --json"] });
+        throw new SpatialControlError(SPATIAL_ERROR_CODES.THREAD_SESSION_ROTATED, "THREAD_SESSION_ROTATED: thread changed during read.", { changed: false, next: ["hrp where --json"] });
       }
-      const recipient = peerRef(liveAgent);
-      const projectedEvents = page.events.flatMap((e) =>
-        this.peerTimeline.projectMany(e, recipient, (k, id) => this.resolvePeerSender(k, id)),
-      );
-      const threadPointer = encodeThreadPointer({
-        deviceId: this.deviceId,
-        agentKey: liveAgent.key,
-        sessionKey,
-      });
+      const threadPointer = encodeThreadPointer({ deviceId: this.deviceId, agentKey: liveAgent.key, sessionKey });
       return formatBudgetedThreadEvents({
-        sessionRef: {
-          deviceId: this.deviceId,
-          agentKey: liveAgent.key,
-          sessionKey,
-          harness: liveAgent.harness,
-          ...(liveAgent.name ?? liveAgent.title ? { title: liveAgent.name ?? liveAgent.title } : {}),
-          threadPointer,
-        },
-        rawEvents: projectedEvents,
-        hasMoreUpstream: page.more,
-        upstreamNextBefore: page.nextBefore,
-        maxBytes: req.maxBytes,
-        before: req.before,
-        trustedProjected: true,
+        sessionRef: { deviceId: this.deviceId, agentKey: liveAgent.key, sessionKey, harness: liveAgent.harness, ...(liveAgent.name ?? liveAgent.title ? { title: liveAgent.name ?? liveAgent.title } : {}), threadPointer },
+        rawEvents: page.events, hasMoreUpstream: page.more, upstreamNextBefore: page.nextBefore, upstreamBefore: effectiveBefore, maxBytes: req.maxBytes, before: req.before, trustedProjected: true,
       });
     }
 
-    // Remote host read-only thread inspection via existing read-only `session.events` RPC.
-    const remoteRes = (await this.call(targetDeviceId, "session.events", {
-      agent: targetAgentKey,
-      limit: THREAD_READ_DEFAULT_FETCH_LIMIT,
-      ...(upstreamBefore ? { before: upstreamBefore } : {}),
-    })) as { sessionKey: string | null; events: ConvEvent[]; more: boolean; nextBefore: string | null };
+    const { page: remoteRes, effectiveBefore: remoteEffectiveBefore } = await fetchThreadPageWithAnchorSeek({
+      initialBefore: upstreamBefore, anchorEventId,
+      fetchPage: (before) => this.call(targetDeviceId, "session.events", { agent: targetAgentKey, limit: THREAD_READ_DEFAULT_FETCH_LIMIT, ...(before ? { before } : {}) }) as Promise<{ sessionKey: string | null; events: ConvEvent[]; more: boolean; nextBefore: string | null }>,
+      hasAnchor: (pg, id) => Array.isArray(pg?.events) && pg.events.some((e) => e.id === id),
+    });
 
     if (pinnedSessionKey) {
       if (!remoteRes?.sessionKey || remoteRes.sessionKey !== pinnedSessionKey) {
-        throw new SpatialControlError(
-          SPATIAL_ERROR_CODES.THREAD_SESSION_ROTATED,
-          "THREAD_SESSION_ROTATED: pinned remote session changed or is unavailable; refusing to follow a rotated session.",
-          { changed: false, next: ["hrp agents list --json"] },
-        );
+        throw new SpatialControlError(SPATIAL_ERROR_CODES.THREAD_SESSION_ROTATED, "THREAD_SESSION_ROTATED: pinned remote session changed or is unavailable; refusing to follow a rotated session.", { changed: false, next: ["hrp agents list --json"] });
       }
     } else if (!remoteRes?.sessionKey) {
-      throw new SpatialControlError(
-        SPATIAL_ERROR_CODES.THREAD_UNAVAILABLE,
-        "THREAD_UNAVAILABLE: remote agent has no active conversation thread.",
-        { changed: false, next: [`hrp agents read ${targetAgentKey}`] },
-      );
+      throw new SpatialControlError(SPATIAL_ERROR_CODES.THREAD_UNAVAILABLE, "THREAD_UNAVAILABLE: remote agent has no active conversation thread.", { changed: false, next: [`hrp agents read ${targetAgentKey}`] });
     }
-
     const remoteAgent = this.remoteAgents.get(targetDeviceId)?.find((a) => a.key === targetAgentKey);
     const sessionKey = pinnedSessionKey ?? remoteRes.sessionKey!;
-    const threadPointer = encodeThreadPointer({
-      deviceId: targetDeviceId,
-      agentKey: targetAgentKey,
-      sessionKey,
-    });
+    const threadPointer = encodeThreadPointer({ deviceId: targetDeviceId, agentKey: targetAgentKey, sessionKey });
     return formatBudgetedThreadEvents({
-      sessionRef: {
-        deviceId: targetDeviceId,
-        agentKey: targetAgentKey,
-        sessionKey,
-        harness: remoteAgent?.harness ?? "agent",
-        ...(remoteAgent?.name ?? remoteAgent?.title ? { title: remoteAgent.name ?? remoteAgent.title } : {}),
-        threadPointer,
-      },
-      rawEvents: Array.isArray(remoteRes.events) ? remoteRes.events : [],
-      hasMoreUpstream: Boolean(remoteRes.more),
-      upstreamNextBefore: remoteRes.nextBefore ?? null,
-      maxBytes: req.maxBytes,
-      before: req.before,
-      trustedProjected: true,
+      sessionRef: { deviceId: targetDeviceId, agentKey: targetAgentKey, sessionKey, harness: remoteAgent?.harness ?? "agent", ...(remoteAgent?.name ?? remoteAgent?.title ? { title: remoteAgent.name ?? remoteAgent.title } : {}), threadPointer },
+      rawEvents: Array.isArray(remoteRes.events) ? remoteRes.events : [], hasMoreUpstream: Boolean(remoteRes.more), upstreamNextBefore: remoteRes.nextBefore ?? null, upstreamBefore: remoteEffectiveBefore, maxBytes: req.maxBytes, before: req.before, trustedProjected: true,
     });
   }
 
@@ -3518,6 +3517,14 @@ export class Host {
       }
     }
 
+    const cleanupUncommittedTerminals = async (dropReceipt: boolean): Promise<string[]> => {
+      if (dropReceipt && receiptKey) this.spatialReceipts.delete(receiptKey);
+      if (!createdTerminals.length) return [];
+      const ids = createdTerminals.map((c) => c.terminalId);
+      await Promise.allSettled(ids.map((id) => { this.sessionBindings.attach(id, undefined); return this.hc.kill(id); }));
+      return ids;
+    };
+
     // Phase 2: Atomic CAS commit onto the caller's bound Tab ONLY (never desktop active tab).
     let curDoc: HerdrDoc = docEntry.doc;
     let curVersion = beforeRevision;
@@ -3525,47 +3532,29 @@ export class Host {
     for (let attempt = 0; attempt < Host.SPATIAL_CAS_MAX_ATTEMPTS; attempt += 1) {
       const curBound = findBoundTabInHerdrDoc(curDoc, self.localId);
       if (!curBound || curBound.space.id !== boundSpaceId || curBound.tab.id !== boundTabId) {
+        const cleaned = await cleanupUncommittedTerminals(true);
         throw new SpatialControlError(
           SPATIAL_ERROR_CODES.STALE_LAYOUT,
           "STALE_LAYOUT: caller's bound tab moved or closed during layout commit; refusing to replay onto another tab.",
-          {
-            changed: createdTerminals.length > 0,
-            next: ["hrp where --json"],
-            details: {
-              tabId: boundTabId,
-              createdTerminals: createdTerminals.map((c) => c.terminalId),
-            },
-          },
+          { changed: false, next: ["hrp where --json"], details: { tabId: boundTabId, createdTerminals: [], cleanedTerminals: cleaned } },
         );
       }
 
       const curUnits = extractRebalanceableTabUnits(curBound.tab.root);
       if (action === "split" && req.panes !== undefined && curUnits.length + createdTerminals.length > req.panes) {
+        const cleaned = await cleanupUncommittedTerminals(true);
         throw new SpatialControlError(
           SPATIAL_ERROR_CODES.STALE_LAYOUT,
           `STALE_LAYOUT: tab already grew to ${curUnits.length} panes concurrently; refusing to shrink or overwrite.`,
-          {
-            changed: createdTerminals.length > 0,
-            next: ["hrp where --json"],
-            details: {
-              tabId: boundTabId,
-              createdTerminals: createdTerminals.map((c) => c.terminalId),
-            },
-          },
+          { changed: false, next: ["hrp where --json"], details: { tabId: boundTabId, createdTerminals: [], cleanedTerminals: cleaned } },
         );
       }
       if (explicitGrid && explicitGrid.cols * explicitGrid.rows !== curUnits.length + createdTerminals.length) {
+        const cleaned = await cleanupUncommittedTerminals(true);
         throw new SpatialControlError(
           SPATIAL_ERROR_CODES.STALE_LAYOUT,
           `STALE_LAYOUT: pane count changed concurrently to ${curUnits.length}; --grid ${explicitGrid.cols}x${explicitGrid.rows} no longer matches.`,
-          {
-            changed: createdTerminals.length > 0,
-            next: ["hrp where --json"],
-            details: {
-              tabId: boundTabId,
-              createdTerminals: createdTerminals.map((c) => c.terminalId),
-            },
-          },
+          { changed: false, next: ["hrp where --json"], details: { tabId: boundTabId, createdTerminals: [], cleanedTerminals: cleaned } },
         );
       }
 
@@ -3676,17 +3665,18 @@ export class Host {
       break;
     }
 
+    // When no idempotent `--request-id` exists to reclaim spawned terminals, kill them immediately so no live AI agent PTY leaks.
+    const cleaned = receiptKey ? [] : await cleanupUncommittedTerminals(false);
     throw new SpatialControlError(
       SPATIAL_ERROR_CODES.STALE_LAYOUT,
       `STALE_LAYOUT: layout revision conflicted after ${Host.SPATIAL_CAS_MAX_ATTEMPTS} attempts; inspect current layout before retrying.`,
       {
-        changed: createdTerminals.length > 0,
+        changed: !receiptKey ? false : createdTerminals.length > 0,
         next: ["hrp where --json"],
         details: {
-          tabId: boundTabId,
-          beforeRevision,
-          latestRevision: curVersion,
-          createdTerminals: createdTerminals.map((c) => c.terminalId),
+          tabId: boundTabId, beforeRevision, latestRevision: curVersion,
+          createdTerminals: receiptKey ? createdTerminals.map((c) => c.terminalId) : [],
+          ...(cleaned.length ? { cleanedTerminals: cleaned } : {}),
           gridPlan,
         },
       },
@@ -4081,15 +4071,21 @@ export class Host {
           p.sub ? undefined : peerRef(this.selfByKey.get(a.key) ?? a),
           (k, id) => this.resolvePeerSender(k, id),
         );
+      const seenFinal = new Set<string>();
       const forward = (e: ConvEvent, fromLive: boolean) => {
-        const sig = sessionEventSignature(e);
+        if (!fromLive && e.partial && seenFinal.has(e.id)) return;
+        const isCmdOut = e.kind === "system" && (e.subtype === "command_output" || e.subtype === "command_error");
+        const hasCmdLabel = isCmdOut && typeof e.summary === "string" && e.summary.startsWith("/");
+        if (!fromLive && isCmdOut && !hasCmdLabel && seen.get(e.id)?.startsWith("cmd:")) return;
+        const rawSig = sessionEventSignature(e);
+        const sig = hasCmdLabel ? `cmd:${rawSig}` : rawSig;
         if (fromLive) liveAt.set(e.id, ++clock);
         if (seen.get(e.id) === sig) return;
         seen.set(e.id, sig);
+        if (!e.partial) seenFinal.add(e.id);
         if (seen.size > 2000) {
           const old = seen.keys().next().value!;
-          seen.delete(old);
-          liveAt.delete(old);
+          seen.delete(old); seenFinal.delete(old); liveAt.delete(old);
         }
         const at = Date.now();
         for (const pe of projectMany(e)) {
@@ -4105,6 +4101,8 @@ export class Host {
       let initialLoaded = false;
       let lastLivePushAt = 0;
       let pendingReplaceReason: "rotate" | null = null;
+      let pendingCatchup = parseSessionStreamCatchupParams(p);
+      let pendingLiveOverflow = false;
       const pendingRotateLive: ConvEvent[] = [];
       const isStreamAgentWorking = () => {
         const cur = this.agents.find((x) => x.key === a.key) ?? this.selfByKey.get(a.key);
@@ -4124,14 +4122,55 @@ export class Host {
         busy = true;
         const at = clock;
         try {
-          // The viewer loads the initial 200-event page itself; steady-state stream polling only
-          // needs a 40-event tail, while a full session rotation fetches a full 200-event page.
-          const r = await this.readSessionPage(curKey, pendingReplaceReason ? 200 : 40, undefined, opts);
+          const catchup = pendingReplaceReason ? null : pendingCatchup;
+          const fetchOpts = catchup || pendingReplaceReason ? { ...opts, bypassCache: true } : opts;
+          const r = await this.readSessionPage(curKey, pendingReplaceReason ? 200 : catchup ? 80 : 40, undefined, fetchOpts);
           if (stale()) return;
-          if (failing) {
-            failing = false;
-            this.sendStream(f.id, { kind: "alive", at: Date.now() });
+          if (catchup) {
+            const overflowed = pendingLiveOverflow;
+            const decision = overflowed ? ({ mode: "replace" } as const) : computeStreamCatchupDelivery(r.events, catchup, r.more);
+            if (decision.mode === "replace") {
+              pendingCatchup = null; pendingReplaceReason = "rotate";
+              if (overflowed) { pendingLiveOverflow = false; pendingRotateLive.length = 0; }
+              const snap = overflowed || (r.more && r.events.length < 200) ? await this.readSessionPage(curKey, 200, undefined, { bypassCache: true }) : r;
+              if (stale()) return;
+              if (failing) { failing = false; this.sendStream(f.id, { kind: "alive", at: Date.now() }); }
+              pendingReplaceReason = null;
+              const liveBuf = pendingRotateLive.splice(0, pendingRotateLive.length);
+              const merged = snap.events.slice();
+              const byId = new Map(merged.map((ev, i) => [ev.id, i] as const));
+              for (const ev of liveBuf) {
+                if (ev.session !== curKey) continue;
+                const ei = byId.get(ev.id);
+                if (ei === undefined) { byId.set(ev.id, merged.length); merged.push(ev); }
+                else if (shouldReplaceRotateEvent(merged[ei]!, ev)) merged[ei] = ev;
+              }
+              seen.clear(); seenFinal.clear(); liveAt.clear();
+              for (const e of merged) { seen.set(e.id, sessionEventSignature(e)); if (!e.partial) seenFinal.add(e.id); }
+              lastPageSnap = buildSessionPageSnapshot(merged, snap.more);
+              initialLoaded = true;
+              this.sendStream(f.id, { kind: "session_replace", sessionKey: curKey, events: merged.flatMap(projectMany), more: snap.more, nextBefore: snap.nextBefore, reason: "rotate", boundaryTs: Date.now(), at: Date.now() });
+              return;
+            }
+            if (failing) { failing = false; this.sendStream(f.id, { kind: "alive", at: Date.now() }); }
+            pendingCatchup = null;
+            if (decision.mode === "delta") {
+              const deltaIds = new Set(decision.events.map((e) => e.id));
+              const pageById = new Map(r.events.map((e) => [e.id, e] as const));
+              for (const e of r.events) { if (!deltaIds.has(e.id)) { seen.set(e.id, sessionEventSignature(e)); if (!e.partial) seenFinal.add(e.id); } }
+              for (const e of decision.events) { if ((liveAt.get(e.id) ?? 0) <= at) forward(e, false); }
+              for (const e of pendingRotateLive.splice(0, pendingRotateLive.length)) {
+                if (e.session !== curKey) continue;
+                const existing = pageById.get(e.id);
+                if (existing && !shouldReplaceRotateEvent(existing, e)) continue;
+                forward(e, true);
+              }
+              if (clock === at && (r.events.length > 0 || !r.more)) lastPageSnap = buildSessionPageSnapshot(r.events, r.more);
+              initialLoaded = true;
+              return;
+            }
           }
+          if (failing) { failing = false; this.sendStream(f.id, { kind: "alive", at: Date.now() }); }
 
           if (pendingReplaceReason) {
             const reason = pendingReplaceReason;
@@ -4154,9 +4193,8 @@ export class Host {
                 }
               }
             }
-            seen.clear();
-            liveAt.clear();
-            for (const e of mergedEvents) seen.set(e.id, sessionEventSignature(e));
+            seen.clear(); seenFinal.clear(); liveAt.clear(); pendingLiveOverflow = false;
+            for (const e of mergedEvents) { seen.set(e.id, sessionEventSignature(e)); if (!e.partial) seenFinal.add(e.id); }
             lastPageSnap = buildSessionPageSnapshot(mergedEvents, r.more);
             initialLoaded = true;
             this.sendStream(f.id, {
@@ -4193,9 +4231,8 @@ export class Host {
                 if (stale()) return;
                 if (clock !== at) { again = true; return; }
               }
-              seen.clear();
-              liveAt.clear();
-              for (const e of replacePage.events) seen.set(e.id, sessionEventSignature(e));
+              seen.clear(); seenFinal.clear(); liveAt.clear();
+              for (const e of replacePage.events) { seen.set(e.id, sessionEventSignature(e)); if (!e.partial) seenFinal.add(e.id); }
               lastPageSnap = buildSessionPageSnapshot(replacePage.events, replacePage.more);
               this.sendStream(f.id, {
                 kind: "session_replace",
@@ -4243,6 +4280,9 @@ export class Host {
           }
           if (!failing) this.sendStream(f.id, { kind: "stale", message: (e as Error).message, at: Date.now() });
           failing = true;
+          if (pendingCatchup && pendingRotateLive.length > 0) {
+            for (const ev of pendingRotateLive.splice(0, pendingRotateLive.length)) { if (ev.session === curKey) forward(ev, true); }
+          }
         } finally {
           busy = false;
           if (again && !stopped) {
@@ -4262,15 +4302,15 @@ export class Host {
           if (e && !this.uniflo.belongsToSession(key, e.session)) return;
           if (e) {
             lastLivePushAt = Date.now();
-            if (pendingReplaceReason) {
+            if (pendingReplaceReason || (pendingCatchup && !failing)) {
               const existingIdx = pendingRotateLive.findIndex((item) => item.id === e.id && item.session === e.session);
               if (existingIdx >= 0) {
-                if (shouldReplaceRotateEvent(pendingRotateLive[existingIdx]!, e)) {
-                  pendingRotateLive[existingIdx] = e;
-                }
-              } else if (pendingRotateLive.length < MAX_PENDING_ROTATE_LIVE_EVENTS) {
+                if (shouldReplaceRotateEvent(pendingRotateLive[existingIdx]!, e)) pendingRotateLive[existingIdx] = e;
+              } else {
+                if (pendingRotateLive.length >= MAX_PENDING_ROTATE_LIVE_EVENTS) { pendingRotateLive.shift(); pendingLiveOverflow = true; again = true; }
                 pendingRotateLive.push(e);
               }
+              if (pendingCatchup && !failing) return;
             }
             forward(e, true);
           } else {
@@ -4284,12 +4324,12 @@ export class Host {
         activeSessionKey = null;
         offLive?.();
         offLive = null;
-        seen.clear();
-        liveAt.clear();
+        seen.clear(); seenFinal.clear(); liveAt.clear(); pendingLiveOverflow = false;
         pendingRotateLive.length = 0;
         lastPageSnap = null;
         initialLoaded = false;
         pendingReplaceReason = null;
+        pendingCatchup = null;
       };
       meta.rebindSession = (nextKey: string) => {
         if (stopped || !nextKey || meta.childSession) return;
@@ -4297,11 +4337,11 @@ export class Host {
         activeSessionKey = nextKey;
         meta.sessionKey = nextKey;
         meta.agentSessionKey = nextKey;
-        seen.clear();
-        liveAt.clear();
+        seen.clear(); seenFinal.clear(); liveAt.clear(); pendingLiveOverflow = false;
         pendingRotateLive.length = 0;
         lastPageSnap = null;
         initialLoaded = false;
+        pendingCatchup = null;
         pendingReplaceReason = "rotate";
         attachLive(nextKey);
         void tick();
@@ -4461,7 +4501,7 @@ export class Host {
     if (prevSessionKey) this.uniflo.resetSessionEvents(prevSessionKey);
     this.uniflo.clearNamedNegativeCache();
     this.uniflo.triggerRefreshSoon(true);
-    this.falseWorkingByAgent.delete(a.key);
+    this.falseWorkingByAgent.delete(a.key); this.staleBlockedResumedByAgent.delete(a.key);
     this.foregroundTurnActiveByAgent.delete(a.key);
     this.bumpForegroundGen(a.key);
     this.liveQuestionToolByAgent.delete(a.key);
@@ -4877,7 +4917,7 @@ export class Host {
         a.status === "blocked" ||
         (a.queued ?? 0) > 0 ||
         this.subscreenByAgent.has(a.key) ||
-        this.falseReviewBlockedByAgent.has(a.key) ||
+        this.falseReviewBlockedByAgent.has(a.key) || this.staleBlockedResumedByAgent.has(a.key) ||
         this.needsReviewBlockScan(a, this.rawHcSig(a.localId, a)) ||
         this.falseWorkingByAgent.has(a.key) ||
         this.activeInteractionByAgent.has(a.key) ||
@@ -4967,7 +5007,7 @@ export class Host {
               this.scheduleInteractionRescan(300);
             } else {
               if (this.foregroundTurnActiveByAgent.delete(a.key)) changed = true;
-              if (this.falseReviewBlockedByAgent.delete(a.key)) changed = true;
+              if (this.falseReviewBlockedByAgent.delete(a.key) || this.staleBlockedResumedByAgent.delete(a.key)) changed = true;
               this.agyReviewBlockGate.clear(a.key);
               if (this.falseWorkingByAgent.delete(a.key)) changed = true;
               this.falseWorkingNotedByAgent.delete(a.key);
@@ -5023,7 +5063,7 @@ export class Host {
               harness: rawHarness, status: rawStatus, statusKind: rawStatusKind, statusNote: rawStatusNote,
             });
             if (isReviewBlockCand && this.agyReviewBlockGate.confirmRealBlock(a.key, beforeRawSig)) changed = true;
-            if (this.falseReviewBlockedByAgent.delete(a.key)) changed = true;
+            if (this.falseReviewBlockedByAgent.delete(a.key) || this.staleBlockedResumedByAgent.delete(a.key)) changed = true;
             if (this.falseWorkingByAgent.delete(a.key)) changed = true;
             if (this.subscreenByAgent.delete(a.key)) changed = true;
             const prevInter = this.activeInteractionByAgent.get(a.key);
@@ -5063,6 +5103,7 @@ export class Host {
                   this.scheduleInteractionRescan(300);
                 } else {
                   if (isReviewBlockCand) this.agyReviewBlockGate.markDemoted(a.key, beforeRawSig);
+                  this.staleBlockedResumedByAgent.delete(a.key);
                   if (this.falseReviewBlockedByAgent.get(a.key) !== beforeRawSig) {
                     this.falseReviewBlockedByAgent.set(a.key, beforeRawSig);
                     changed = true;
@@ -5198,11 +5239,11 @@ export class Host {
     return promise;
   }
 
-  /** A delivery may race the first child snapshot. Only the original reference can follow the pending wake. */
+  /** A delivery may race the first child snapshot or initial session bind. */
   private matchesWakeRecipient(ref: PeerAgentRef, live: Agent): boolean {
-    if (sameRef(ref, peerRef(live))) return true;
+    if (matchesPeerInstance(ref, peerRef(live))) return true;
     const pending = this.waking.get(live.key);
-    return !!pending && sameRef(ref, peerRef(pending.initial)) && (!live.sessionKey || live.sessionKey === ref.sessionKey);
+    return !!pending && matchesPeerInstance(ref, peerRef(pending.initial)) && (!live.sessionKey || live.sessionKey === ref.sessionKey);
   }
 
   /** Preserve the verified child across queue waits, attachment, paste and Enter. */
@@ -5220,7 +5261,7 @@ export class Host {
           this.stopped || !term || !matchesPty(term, terminal, agent.harness) || term.state === "finished" ||
           term.foreground?.pid !== agent.programPid ||
           current.dormant || current.isShell || current.exitedToShell ||
-          !sameRef(peerRef(agent), peerRef(current))) throw new RpcFailure("conflict", "目标会话已变化或暂时无法接收消息");
+          !matchesPeerInstance(peerRef(agent), peerRef(current))) throw new RpcFailure("conflict", "目标会话已变化或暂时无法接收消息");
       assertHcTargetAcceptsInput(current, term, {
         makeError: () => new RpcFailure("conflict", "目标会话已变化或暂时无法接收消息"),
       });
@@ -7173,14 +7214,18 @@ export class Host {
     },
     "agent.usage": async (p) => {
       const a = this.resolve(p.agent);
-      const key = (await this.sessionOf(p.agent, undefined).catch(() => null)) ?? a.sessionKey;
-      const cacheKey = `${binding(a)}:${key ?? ""}:${p.lite === true ? "lite" : "full"}:${getUsageQuotaRevision()}`;
+      const isLite = p.lite === true;
+      const key = shouldSkipSessionOfInAgentUsage(a, isLite) ? a.sessionKey : ((await this.sessionOf(p.agent, undefined).catch(() => null)) ?? a.sessionKey);
+      const cacheKey = `${binding(a)}:${key ?? ""}:${isLite ? "lite" : "full"}:${getUsageQuotaRevision()}`;
       return this.usageReads.get(cacheKey, () =>
-        this.withBgRpc(() => getAgentUsageReport(a, { uniflo: this.uniflo, unifloReady: this.sources.includes("uniflo"), sessionKey: key ?? undefined, lite: p.lite === true })),
+        this.withBgRpc(() => getAgentUsageReport(a, { uniflo: this.uniflo, unifloReady: this.sources.includes("uniflo"), sessionKey: key ?? undefined, lite: isLite })),
       );
     },
     "host.quotas": async (p) => {
-      const res = p?.forceRefresh === true ? await refreshHostOAuthQuotas() : getHostOAuthQuotas();
+      const providerOpt = isManagedAccountProvider((p as { provider?: unknown } | undefined)?.provider)
+        ? (p as { provider: ManagedAccountProvider }).provider
+        : undefined;
+      const res = p?.forceRefresh === true ? await refreshHostOAuthQuotas(providerOpt ? { provider: providerOpt } : undefined) : getHostOAuthQuotas();
       const hostId = this.deviceId || undefined;
       const hostName = this.opts.config.name || hostname() || undefined;
       if (!hostId && !hostName) return res;
@@ -7245,7 +7290,13 @@ export class Host {
         throw new RpcFailure("bad_request", "accountId is required");
       }
       const registry = this.getAccountRegistry();
-      return registry.switchAccount(p.provider, accountId);
+      const switched = await registry.switchAccount(p.provider, accountId);
+      if (switched.ok) {
+        await refreshProviderQuotaNow(p.provider).catch(() => undefined);
+        const freshAccounts = await registry.listAccounts({ provider: p.provider, sweepStandby: false }).catch(() => switched.accounts);
+        return { ...switched, accounts: freshAccounts };
+      }
+      return switched;
     },
     "accounts.remove": async (p) => {
       this.writable();
@@ -7274,32 +7325,7 @@ export class Host {
       if (!p?.forceRefresh && cached && now - cached.at < HOST_USAGE_SWR_TTL_MS) {
         return cached.result;
       }
-      const emptyRow = (): UsageRow => ({
-        key: "total",
-        label: "total",
-        sessions: 0,
-        steps: 0,
-        prompts: 0,
-        input: 0,
-        output: 0,
-        cacheRead: 0,
-        cacheWrite: 0,
-        costUsd: 0,
-      });
-      if (!this.sources.includes("uniflo")) {
-        return {
-          window,
-          fetchedAt: now,
-          available: false,
-          hostId,
-          hostName,
-          total: emptyRow(),
-          byHarness: [],
-          byProject: [],
-          byModel: [],
-          byDay: [],
-        };
-      }
+      if (!this.sources.includes("uniflo")) return buildEmptyHostUsageResult(window, now, hostId, hostName);
       let inflight = this.hostUsageInflight.get(window);
       if (!inflight) {
         inflight = (async (): Promise<HostUsageResult> => {
@@ -7312,38 +7338,17 @@ export class Host {
             ]);
             const byProject = projectRes.rows.map((row) => {
               const raw = row.label || row.key;
-              const trimmed = raw.replace(/[\\/]+$/, "");
-              const leaf = trimmed ? basename(trimmed) : raw;
-              return { ...row, label: leaf || raw };
+              const leaf = raw.replace(/[\\/]+$/, "");
+              return { ...row, label: (leaf ? basename(leaf) : raw) || raw };
             });
             const result: HostUsageResult = {
-              window,
-              since: harnessRes.since ?? dayRes.since,
-              fetchedAt: Date.now(),
-              available: true,
-              hostId,
-              hostName,
-              total: harnessRes.total,
-              byHarness: harnessRes.rows,
-              byProject,
-              byModel: modelRes.rows,
-              byDay: dayRes.rows,
+              window, since: harnessRes.since ?? dayRes.since, fetchedAt: Date.now(), available: true, hostId, hostName,
+              total: harnessRes.total, byHarness: harnessRes.rows, byProject, byModel: modelRes.rows, byDay: dayRes.rows,
             };
             this.hostUsageCache.set(window, { at: result.fetchedAt, result });
             return result;
           } catch {
-            return {
-              window,
-              fetchedAt: Date.now(),
-              available: false,
-              hostId,
-              hostName,
-              total: emptyRow(),
-              byHarness: [],
-              byProject: [],
-              byModel: [],
-              byDay: [],
-            };
+            return buildEmptyHostUsageResult(window, Date.now(), hostId, hostName);
           } finally {
             this.hostUsageInflight.delete(window);
           }
@@ -7383,13 +7388,13 @@ export class Host {
       let wake: WakeBinding | undefined;
       const validate = () => {
         const live = this.resolve(a.key);
-        const bound = wake ? sameRef(peerRef(wake.agent), peerRef(live)) : this.matchesWakeRecipient(p.to, live);
+        const bound = wake ? matchesPeerInstance(peerRef(wake.agent), peerRef(live)) : this.matchesWakeRecipient(p.to, live);
         if (!bound || (!live.programPid && !live.sessionKey) || live.isShell || live.exitedToShell || !isKnownAgentHarness(live.harness)) throw new RpcFailure("not_found", "agent instance changed");
         return live;
       };
-      validate();
+      const liveTarget = validate();
       if (p.reply) {
-        this.peerInbox.receiveReply(p.id, p.to, p.from, device, p.text);
+        this.peerInbox.receiveReply(p.id, peerRef(liveTarget), p.from, device, p.text);
         // Push the reply directly into the original sender's live session so callers
         // actually receive `hrp agents reply` without blind receipt polling.
         if ((this.sendQueues.get(a.key)?.length ?? 0) < PEER_QUEUE_LIMIT) {
@@ -7457,7 +7462,7 @@ export class Host {
       }
 
       const sender = device === this.deviceId ? this.agents.find(x => x.key === p.from.agent) : this.remoteAgents.get(device)?.find(x => x.key === p.from.agent);
-      if (!sender || sender.dormant || !isKnownAgentHarness(sender.harness) || sender.isShell || sender.exitedToShell || !sameRef(p.from, peerRef(sender))) throw new RpcFailure("forbidden", "unknown sending instance");
+      if (!sender || sender.dormant || !isKnownAgentHarness(sender.harness) || sender.isShell || sender.exitedToShell || !matchesPeerInstance(p.from, peerRef(sender))) throw new RpcFailure("forbidden", "unknown sending instance");
       this.checkPeerTell(p.text, sender.key, a.key);
       if ((this.sendQueues.get(a.key)?.length ?? 0) >= PEER_QUEUE_LIMIT) throw new RpcFailure("conflict", "peer queue full");
       this.sessionRestorer.preferExplicitInput(a);
@@ -7528,9 +7533,7 @@ export class Host {
     },
     "agent.runtime": async (p) => {
       const a = this.resolve(p.agent), identity = binding(a);
-      const existing = this.runtimeRefreshInFlight.get(identity);
-      if (existing) return existing;
-      const flight = (async () => {
+      return this.runtimeViewReads.get(identity, async () => {
         const beforeSig = JSON.stringify(this.runtimeView(a));
         this.runtimeDemand.add(identity);
         await Promise.all([this.refreshProcessViews(), this.readTodos(a, { interactive: true })]);
@@ -7539,13 +7542,7 @@ export class Host {
         const view = this.runtimeView(after);
         if (JSON.stringify(view) !== beforeSig) this.publish();
         return view;
-      })().finally(() => {
-        if (this.runtimeRefreshInFlight.get(identity) === flight) {
-          this.runtimeRefreshInFlight.delete(identity);
-        }
       });
-      this.runtimeRefreshInFlight.set(identity, flight);
-      return flight;
     },
     "agent.process.detail": async (p) => {
       const pid = typeof p.pid === "number" && Number.isSafeInteger(p.pid) ? p.pid : 0;
@@ -8885,6 +8882,10 @@ export class Host {
     "restore.resume": async (p) => {
       this.writable();
       this.needApp();
+      const expectedTargetSessionKey =
+        typeof (p as { expectedTargetSessionKey?: unknown } | undefined)?.expectedTargetSessionKey === "string"
+          ? (p as { expectedTargetSessionKey: string }).expectedTargetSessionKey.slice(0, 200)
+          : undefined;
       const res = await this.sessionRestorer.resumeSession({
         id: typeof p?.id === "string" ? p.id.slice(0, 200) : undefined,
         address: typeof p?.address === "string" ? p.address.slice(0, 80) : undefined,
@@ -8892,6 +8893,7 @@ export class Host {
         space: typeof p?.space === "string" ? p.space.slice(0, 100) : undefined,
         targetAddress: typeof p?.targetAddress === "string" ? p.targetAddress.slice(0, 80) : undefined,
         replaceTarget: p?.replaceTarget === true,
+        ...(expectedTargetSessionKey ? { expectedTargetSessionKey } : {}),
         all: p?.all === true,
       });
       if (res.resumed.length > 0) {
@@ -9013,68 +9015,50 @@ export class Host {
     },
     "session.rewind": async (p) => {
       this.writable();
+      const pExt = p as { expectedSessionKey?: unknown; expectedProgramPid?: unknown } | undefined;
+      const expectedSessionKey = typeof pExt?.expectedSessionKey === "string" && pExt.expectedSessionKey.trim() ? pExt.expectedSessionKey.trim() : undefined;
+      const expectedProgramPid = typeof pExt?.expectedProgramPid === "number" && Number.isFinite(pExt.expectedProgramPid) ? pExt.expectedProgramPid : undefined;
+      const assertRewindTarget = (cur: Agent, initial?: Agent) => {
+        if (cur.isShell || cur.exitedToShell) throw new RpcFailure("unsupported", "普通终端不支持对话回退");
+        if (cur.status === "working") throw new RpcFailure("conflict", "Agent 正在运行当前轮，请等待完成或先中断后再回退");
+        if (cur.status === "blocked") throw new RpcFailure("conflict", "Agent 正在等待确认，请先处理当前提示后再回退");
+        if (expectedSessionKey && cur.sessionKey !== expectedSessionKey) throw new RpcFailure("conflict", "当前会话已切换，请重新选择回退点");
+        if (expectedProgramPid !== undefined && cur.programPid !== expectedProgramPid) throw new RpcFailure("conflict", "当前实例已切换，请重新选择回退点");
+        if (initial && (cur.localId !== initial.localId || cur.sessionKey !== initial.sessionKey || cur.programPid !== initial.programPid)) {
+          throw new RpcFailure("conflict", "当前任务已变化，请重新确认回退");
+        }
+      };
       const a = this.resolve(p.agent);
-      if (a.isShell) {
-        throw new RpcFailure("unsupported", "普通终端不支持对话回退");
-      }
-      if (a.status === "working") {
-        throw new RpcFailure("conflict", "Agent 正在运行当前轮，请等待完成或先中断后再回退");
-      }
-      if (a.status === "blocked") {
-        throw new RpcFailure("conflict", "Agent 正在等待确认，请先处理当前提示后再回退");
-      }
+      assertRewindTarget(a);
       const mode = p?.mode;
-      if (
-        mode !== "native_tui" &&
-        mode !== "native_tree" &&
-        mode !== "native_undo" &&
-        mode !== "native_restore" &&
-        mode !== "context_reset_replay"
-      ) {
-        throw new RpcFailure(
-          "bad_request",
-          "mode must be native_tui, native_tree, native_undo, native_restore, or context_reset_replay",
-        );
+      if (mode !== "native_tui" && mode !== "native_tree" && mode !== "native_undo" && mode !== "native_restore" && mode !== "context_reset_replay") {
+        throw new RpcFailure("bad_request", "mode must be native_tui, native_tree, native_undo, native_restore, or context_reset_replay");
       }
       const version = mode === "native_tui" && p.agyVersion ? await this.agyVersion(a) : undefined;
       const capInfo = getRewindCapabilityInfo(a.harness, version === p.agyVersion ? version : undefined);
-      const restoredText = typeof p?.messageText === "string" ? p.messageText.slice(0, 20_000) : undefined;
-      const makeTransport = () =>
-        a.source === "hc"
-          ? this.hc
-          : {
-              send: (localId: string, text: string, enter = true) => this.herdr.send(localId, text, enter),
-              keys: (localId: string, keys: string[]) => this.herdr.keys(localId, keys),
-            };
+      const rawMsg = typeof p?.messageText === "string" ? p.messageText : undefined;
+      const restoredText = rawMsg === undefined ? undefined : rawMsg.length <= 262_144 ? rawMsg
+        : rawMsg.slice(0, rawMsg.charCodeAt(262_143) >= 0xd800 && rawMsg.charCodeAt(262_143) <= 0xdbff ? 262_143 : 262_144);
+      const makeTransport = (cur: Agent) =>
+        cur.source === "hc" ? this.hc : {
+          send: (localId: string, text: string, enter = true) => this.herdr.send(localId, text, enter),
+          keys: (localId: string, keys: string[]) => this.herdr.keys(localId, keys),
+        };
 
       if (mode === "native_tui") {
-        if (!capInfo.supportsNativeTui) {
-          throw new RpcFailure(
-            "unsupported",
-            `${a.harness} 不支持原生终端 /rewind，请使用重置上下文并带回消息重发`,
-          );
-        }
+        if (!capInfo.supportsNativeTui) throw new RpcFailure("unsupported", `${a.harness} 不支持原生终端 /rewind，请使用重置上下文并带回消息重发`);
         return await this.enqueueSerializedTask(a, "/rewind", async () => {
           const active = this.resolve(p.agent);
-          if (version && (!sameRef(peerRef(active), peerRef(a)) || active.status === "working" || active.status === "blocked" ||
-              this.hc.terminals.get(active.localId)?.foreground?.pid !== a.programPid)) throw new RpcFailure("conflict", "当前任务已变化");
-          const { commandCapture, commandEffect } = await executeSlashCommand(makeTransport(), a.localId, a, "/rewind", {
-            keepInteractivePickersOpen: true,
-            captureScreen: a.source === "hc",
-            prevSessionKey: a.sessionKey,
-            clearPrompt: a.source === "hc",
+          assertRewindTarget(active, a);
+          if (version && this.hc.terminals.get(active.localId)?.foreground?.pid !== a.programPid) throw new RpcFailure("conflict", "当前任务已变化");
+          const { commandCapture, commandEffect } = await executeSlashCommand(makeTransport(active), active.localId, active, "/rewind", {
+            keepInteractivePickersOpen: true, captureScreen: active.source === "hc", prevSessionKey: active.sessionKey, clearPrompt: active.source === "hc",
           });
-          this.falseWorkingByAgent.delete(a.key);
+          this.falseWorkingByAgent.delete(active.key);
           const panelOpen = commandCapture?.panelState === "interactive_open" || commandEffect?.kind === "interactive_open";
-          if (panelOpen) {
-            this.subscreenByAgent.set(a.key, "viewer");
-            this.publish();
-          }
+          if (panelOpen) { this.subscreenByAgent.set(active.key, "viewer"); this.publish(); }
           return {
-            ok: true as const,
-            mode: "native_tui" as const,
-            capability: capInfo.capability,
-            command: "/rewind",
+            ok: true as const, mode: "native_tui" as const, capability: capInfo.capability, command: "/rewind",
             ...(restoredText !== undefined ? { restoredText } : {}),
             panelState: panelOpen ? ("interactive_open" as const) : ("none" as const),
           };
@@ -9082,28 +9066,19 @@ export class Host {
       }
 
       if (mode === "native_tree") {
-        if (!capInfo.treeCommand) {
-          throw new RpcFailure("unsupported", `${a.harness} 不支持原生分支树 /tree`);
-        }
+        if (!capInfo.treeCommand) throw new RpcFailure("unsupported", `${a.harness} 不支持原生分支树 /tree`);
         const treeCmd = capInfo.treeCommand;
         return await this.enqueueSerializedTask(a, treeCmd, async () => {
-          const { commandCapture, commandEffect } = await executeSlashCommand(makeTransport(), a.localId, a, treeCmd, {
-            keepInteractivePickersOpen: true,
-            captureScreen: a.source === "hc",
-            prevSessionKey: a.sessionKey,
-            clearPrompt: a.source === "hc",
+          const active = this.resolve(p.agent);
+          assertRewindTarget(active, a);
+          const { commandCapture, commandEffect } = await executeSlashCommand(makeTransport(active), active.localId, active, treeCmd, {
+            keepInteractivePickersOpen: true, captureScreen: active.source === "hc", prevSessionKey: active.sessionKey, clearPrompt: active.source === "hc",
           });
-          this.falseWorkingByAgent.delete(a.key);
+          this.falseWorkingByAgent.delete(active.key);
           const panelOpen = commandCapture?.panelState === "interactive_open" || commandEffect?.kind === "interactive_open";
-          if (panelOpen) {
-            this.subscreenByAgent.set(a.key, "viewer");
-            this.publish();
-          }
+          if (panelOpen) { this.subscreenByAgent.set(active.key, "viewer"); this.publish(); }
           return {
-            ok: true as const,
-            mode: "native_tree" as const,
-            capability: capInfo.capability,
-            command: treeCmd,
+            ok: true as const, mode: "native_tree" as const, capability: capInfo.capability, command: treeCmd,
             ...(restoredText !== undefined ? { restoredText } : {}),
             panelState: panelOpen ? ("interactive_open" as const) : ("none" as const),
           };
@@ -9111,9 +9086,7 @@ export class Host {
       }
 
       if (mode === "native_undo") {
-        if (!capInfo.undoCommand) {
-          throw new RpcFailure("unsupported", `${a.harness} 不支持原生撤销 /undo`);
-        }
+        if (!capInfo.undoCommand) throw new RpcFailure("unsupported", `${a.harness} 不支持原生撤销 /undo`);
         let steps = 1;
         if (p?.undoSteps !== undefined) {
           if (typeof p.undoSteps !== "number" || !Number.isInteger(p.undoSteps) || p.undoSteps < 1 || p.undoSteps > 50) {
@@ -9123,23 +9096,16 @@ export class Host {
         }
         const undoCmd = capInfo.supportsUndoSteps && steps > 1 ? `${capInfo.undoCommand} ${steps}` : capInfo.undoCommand;
         return await this.enqueueSerializedTask(a, undoCmd, async () => {
-          const { commandCapture, commandEffect } = await executeSlashCommand(makeTransport(), a.localId, a, undoCmd, {
-            keepInteractivePickersOpen: true,
-            captureScreen: a.source === "hc",
-            prevSessionKey: a.sessionKey,
-            clearPrompt: a.source === "hc",
+          const active = this.resolve(p.agent);
+          assertRewindTarget(active, a);
+          const { commandCapture, commandEffect } = await executeSlashCommand(makeTransport(active), active.localId, active, undoCmd, {
+            keepInteractivePickersOpen: true, captureScreen: active.source === "hc", prevSessionKey: active.sessionKey, clearPrompt: active.source === "hc",
           });
-          this.falseWorkingByAgent.delete(a.key);
+          this.falseWorkingByAgent.delete(active.key);
           const panelOpen = commandCapture?.panelState === "interactive_open" || commandEffect?.kind === "interactive_open";
-          if (panelOpen) {
-            this.subscreenByAgent.set(a.key, "viewer");
-            this.publish();
-          }
+          if (panelOpen) { this.subscreenByAgent.set(active.key, "viewer"); this.publish(); }
           return {
-            ok: true as const,
-            mode: "native_undo" as const,
-            capability: capInfo.capability,
-            command: undoCmd,
+            ok: true as const, mode: "native_undo" as const, capability: capInfo.capability, command: undoCmd,
             ...(restoredText !== undefined ? { restoredText } : {}),
             boundaryTs: commandEffect?.boundaryTs || Date.now(),
             panelState: panelOpen ? ("interactive_open" as const) : ("none" as const),
@@ -9148,28 +9114,19 @@ export class Host {
       }
 
       if (mode === "native_restore") {
-        if (!capInfo.restoreCommand) {
-          throw new RpcFailure("unsupported", `${a.harness} 不支持原生文件检查点恢复`);
-        }
+        if (!capInfo.restoreCommand) throw new RpcFailure("unsupported", `${a.harness} 不支持原生文件检查点恢复`);
         const restoreCmd = capInfo.restoreCommand;
         return await this.enqueueSerializedTask(a, restoreCmd, async () => {
-          const { commandCapture, commandEffect } = await executeSlashCommand(makeTransport(), a.localId, a, restoreCmd, {
-            keepInteractivePickersOpen: true,
-            captureScreen: a.source === "hc",
-            prevSessionKey: a.sessionKey,
-            clearPrompt: a.source === "hc",
+          const active = this.resolve(p.agent);
+          assertRewindTarget(active, a);
+          const { commandCapture, commandEffect } = await executeSlashCommand(makeTransport(active), active.localId, active, restoreCmd, {
+            keepInteractivePickersOpen: true, captureScreen: active.source === "hc", prevSessionKey: active.sessionKey, clearPrompt: active.source === "hc",
           });
-          this.falseWorkingByAgent.delete(a.key);
+          this.falseWorkingByAgent.delete(active.key);
           const panelOpen = commandCapture?.panelState === "interactive_open" || commandEffect?.kind === "interactive_open";
-          if (panelOpen) {
-            this.subscreenByAgent.set(a.key, "viewer");
-            this.publish();
-          }
+          if (panelOpen) { this.subscreenByAgent.set(active.key, "viewer"); this.publish(); }
           return {
-            ok: true as const,
-            mode: "native_restore" as const,
-            capability: capInfo.capability,
-            command: restoreCmd,
+            ok: true as const, mode: "native_restore" as const, capability: capInfo.capability, command: restoreCmd,
             ...(restoredText !== undefined ? { restoredText } : {}),
             panelState: panelOpen ? ("interactive_open" as const) : ("none" as const),
           };
@@ -9181,22 +9138,18 @@ export class Host {
       if (!isKnownAgentHarness(a.harness) || a.exitedToShell) throw new RpcFailure("unsupported", "当前会话不支持重置");
       const resetCmd = capInfo.resetCommand;
       return await this.enqueueSerializedTask(a, resetCmd, async () => {
-        const { commandEffect } = await executeSlashCommand(makeTransport(), a.localId, a, resetCmd, {
-          keepInteractivePickersOpen: false,
-          captureScreen: a.source === "hc",
-          prevSessionKey: a.sessionKey,
-          clearPrompt: a.source === "hc",
+        const active = this.resolve(p.agent);
+        assertRewindTarget(active, a);
+        if (!isKnownAgentHarness(active.harness)) throw new RpcFailure("unsupported", "当前会话不支持重置");
+        const { commandEffect } = await executeSlashCommand(makeTransport(active), active.localId, active, resetCmd, {
+          keepInteractivePickersOpen: false, captureScreen: active.source === "hc", prevSessionKey: active.sessionKey, clearPrompt: active.source === "hc",
         });
         const boundaryTs = commandEffect?.boundaryTs || Date.now();
-        this.handleSessionReset(a, resetCmd, boundaryTs);
+        this.handleSessionReset(active, resetCmd, boundaryTs);
         return {
-          ok: true as const,
-          mode: "context_reset_replay" as const,
-          capability: capInfo.capability,
-          command: resetCmd,
+          ok: true as const, mode: "context_reset_replay" as const, capability: capInfo.capability, command: resetCmd,
           ...(restoredText !== undefined ? { restoredText } : {}),
-          boundaryTs,
-          panelState: "none" as const,
+          boundaryTs, panelState: "none" as const,
         };
       });
     },

@@ -1,6 +1,6 @@
 import { Easing } from "react-native-reanimated";
 import type { AgentStatus } from "@herdr-pocket/protocol";
-import { ensureReadable } from "../lib/ansi";
+import { contrast, ensureReadable } from "../lib/ansi";
 import type { MobileThemePackV1 } from "../lib/extensions";
 
 /** Spacing scale (dp). */
@@ -199,7 +199,9 @@ export function makePalette(dark: boolean, pack?: MobileThemePackV1 | null): Pal
   const surface3 = pickHex("surface-3", effectiveDark ? "#272932" : "#F1F3F5");
   const ink = pickHex("ink", effectiveDark ? "#F4F5F8" : "#111214");
   const muted = pickHex("muted", effectiveDark ? "#A1A6B2" : "#686D78");
-  const faint = pickHex("faint", "#71717A");
+  const surface2Hex6 = toHex6(surface2, effectiveDark ? "#1E2027" : "#F8F9FA");
+  const rawFaint = pickHex("faint", effectiveDark ? "#9CA3AF" : "#71717A");
+  const faint = effectiveDark && contrast(rawFaint, surface2Hex6) < 4.5 ? ensureReadable("#9CA3AF", surface2Hex6) : rawFaint;
   const divider = pickHex("divider", effectiveDark ? "#2A2D37" : "#E5E7EB");
   const lineSoft = pickCss("line-soft", effectiveDark ? "rgba(244, 244, 245, 0.09)" : "rgba(15, 23, 42, 0.08)");
   const primary = pickHex("primary", effectiveDark ? "#E4E4E7" : "#18181B");
@@ -260,8 +262,10 @@ export function makePalette(dark: boolean, pack?: MobileThemePackV1 | null): Pal
   const synNumber = pickHex("syn-number", effectiveDark ? "#F8C078" : "#A65200");
   const synProp = pickHex("syn-prop", effectiveDark ? "#7CE0E8" : "#0E6B74");
   const synPunct = pickHex("syn-punct", effectiveDark ? "#A1A1AA" : "#52525B");
+  const rawSynComment = pickHex("syn-comment", effectiveDark ? "#94A3B8" : "#71717A");
+  const synComment = effectiveDark && contrast(rawSynComment, surface2Hex6) < 4.5 ? ensureReadable("#94A3B8", surface2Hex6) : rawSynComment;
   const syntax: SyntaxPalette = {
-    comment: pickHex("syn-comment", "#71717A"),
+    comment: synComment,
     keyword: pickHex("syn-keyword", effectiveDark ? "#93C5FD" : "#1D4ED8"),
     string: pickHex("syn-string", effectiveDark ? "#7EE2B8" : "#157347"),
     number: synNumber,

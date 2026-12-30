@@ -237,10 +237,10 @@ describe("v0.3.47-beta.1 Phase 2B: Mobile Plugin Zero-Burden & Experimental Sett
   test("1. resolvePluginAutoReuseState, repair CTAs, and zero-leak draft payload builders handle all contracts", () => {
     const imageGen = getOfficialAssistantPluginMeta("image-gen")!;
     const emptyRes = resolvePluginAutoReuseState(undefined, imageGen.configFields);
-    assert.equal(emptyRes.autoReusing, true);
+    assert.equal(emptyRes.autoReusing, false);
+    assert.equal(emptyRes.readinessState, "unconfigured");
     assert.equal(emptyRes.hasCustomOverride, false);
-    assert.equal(emptyRes.expanded, false);
-    assert.equal(emptyRes.badgeLabel, MOBILE_PLUGIN_AUTO_REUSE_BADGE_BASE);
+    assert.equal(emptyRes.expanded, true);
     assert.deepEqual(emptyRes.advancedFieldKeys, ["provider", "baseUrl", "apiKey", "model"]);
 
     const inheritedTop = resolvePluginAutoReuseState(
@@ -248,7 +248,7 @@ describe("v0.3.47-beta.1 Phase 2B: Mobile Plugin Zero-Burden & Experimental Sett
       imageGen.configFields,
     );
     assert.equal(inheritedTop.autoReusing, true);
-    assert.equal(inheritedTop.badgeLabel, "已自动复用小羊模型（OpenAI）· 开箱即用");
+    assert.equal(inheritedTop.badgeLabel, "已复用（OpenAI）· 待测试");
 
     const inheritedHealth = resolvePluginAutoReuseState(
       {
@@ -259,7 +259,7 @@ describe("v0.3.47-beta.1 Phase 2B: Mobile Plugin Zero-Burden & Experimental Sett
       imageGen.configFields,
     );
     assert.equal(inheritedHealth.autoReusing, true);
-    assert.equal(inheritedHealth.badgeLabel, "已自动复用小羊模型（Claude）· 开箱即用");
+    assert.equal(inheritedHealth.badgeLabel, "已复用（Claude）· 待测试");
 
     const overridden = resolvePluginAutoReuseState(
       { values: { baseUrl: "https://api.example.com/v1" }, secrets: { apiKey: { set: true, hint: "3344" } } },
@@ -377,7 +377,7 @@ describe("v0.3.47-beta.1 Phase 2B: Mobile Plugin Zero-Burden & Experimental Sett
       assert.equal(refreshCount, 1, "mounting DetailPage must trigger onRefreshPluginConfigs");
 
       const defaultText = collectText(defaultTree);
-      assert.ok(defaultText.includes("已自动复用小羊模型（Gemini）· 开箱即用"));
+      assert.ok(defaultText.includes("已复用（Gemini）· 待测试"));
       assert.ok(defaultText.includes(MOBILE_PLUGIN_CUSTOM_SECTION_TITLE));
       assert.ok(defaultText.includes(MOBILE_PLUGIN_DEFAULT_MODEL_HINT));
       assert.ok(defaultText.includes("一键启用「AI 生图」"));
@@ -443,9 +443,11 @@ describe("v0.3.47-beta.1 Phase 2B: Mobile Plugin Zero-Burden & Experimental Sett
       assert.equal((customToggle?.props.accessibilityState as { expanded?: boolean })?.expanded, true);
       const customBody = findNodes(customTree, (n) => n.props.testID === "mobile-sdk-advanced-body-image-gen")[0];
       assert.equal(flattenStyle(customBody?.props.style).display, "flex");
-      assert.equal(findNodes(customTree, (n) => n.props.testID === "mobile-sdk-auto-reuse-banner-image-gen").length, 0);
+      const customText = collectText(customTree);
+      assert.equal(customText.includes("已自动复用"), false);
+      assert.ok(customText.includes("参数已填"));
 
-      // (c) Center list renders auto-reuse badge & tapping opens detail page
+      // (c) Center list renders auto-reuse badge when plugin genuinely inherits assistant model & tapping opens detail page
       host.reset();
       host.setDark(dark);
       let centerRefresh = 0;
@@ -453,6 +455,13 @@ describe("v0.3.47-beta.1 Phase 2B: Mobile Plugin Zero-Burden & Experimental Sett
         palette,
         layout: "gallery",
         plugins: { "image-gen": true },
+        pluginConfigs: {
+          "image-gen": {
+            values: {},
+            secrets: {},
+            inheritedFromAssistant: true,
+          },
+        },
         assistantModelSig: "sig-center-1",
         onRefreshPluginConfigs: async () => { centerRefresh += 1; },
         onTogglePlugin: () => {},
@@ -463,7 +472,7 @@ describe("v0.3.47-beta.1 Phase 2B: Mobile Plugin Zero-Burden & Experimental Sett
       assert.equal(centerRefresh, 1);
       assert.equal(findNodes(centerTree, (n) => n.props.testID === "mobile-sdk-auto-reuse-badge-image-gen").length, 1);
       const centerText = collectText(centerTree);
-      assert.ok(centerText.includes(MOBILE_PLUGIN_AUTO_REUSE_BADGE_BASE));
+      assert.ok(centerText.includes("复用主模型") || centerText.includes(MOBILE_PLUGIN_AUTO_REUSE_BADGE_BASE));
       assert.equal(EMOJI_RE.test(centerText), false);
       assert.equal(FORBIDDEN_RE.test(centerText), false);
       assert.equal(centerText.includes("/v1/assistant/"), false);

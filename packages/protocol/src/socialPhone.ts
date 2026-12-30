@@ -35,7 +35,7 @@ export type SocialPhoneActivityPhase =
   | "failed"
   | "unverified";
 
-export type SocialPhoneApprovalResolution = "approved" | "edited_and_sent" | "rejected" | "expired";
+export type SocialPhoneApprovalResolution = "approved" | "edited_and_sent" | "rejected" | "expired" | "unverified";
 
 export interface SocialPhoneMessageAttachment {
   id: string;

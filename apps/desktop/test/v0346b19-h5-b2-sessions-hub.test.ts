@@ -131,8 +131,26 @@ describe("B2 H5 ExperimentalSessionsHubWeb: scope trigger, collapsible collab pa
     try {
       const h1 = makeDevice("h1", "MacBook Studio", true);
       const h2 = makeDevice("h2", "Linux Server", true);
-      const a1 = makeAgent({ key: "h1/blk", deviceId: "h1", harness: "codex", status: "blocked", title: "发版阻塞", where: "/workspace/api", updatedAt: 5_000 });
-      const a2 = makeAgent({ key: "h2/blk", deviceId: "h2", harness: "claude", status: "blocked", title: "数据库迁移确认", where: "/workspace/db", updatedAt: 4_500 });
+      const a1 = makeAgent({
+        key: "h1/blk",
+        deviceId: "h1",
+        harness: "codex",
+        status: "blocked",
+        title: "发版阻塞",
+        where: "/workspace/api",
+        interaction: { kind: "permission", source: "terminal", prompt: "确认发版？" },
+        updatedAt: 5_000,
+      });
+      const a2 = makeAgent({
+        key: "h2/blk",
+        deviceId: "h2",
+        harness: "claude",
+        status: "blocked",
+        title: "数据库迁移确认",
+        where: "/workspace/db",
+        interaction: { kind: "question", source: "terminal", prompt: "确认迁移？" },
+        updatedAt: 4_500,
+      });
       const a3 = makeAgent({ key: "h1/idl", deviceId: "h1", harness: "gemini", status: "idle", title: "文档校对", updatedAt: 2_000 });
       const a4 = makeAgent({ key: "h2/idl", deviceId: "h2", harness: "omp", status: "idle", title: "压测脚本", updatedAt: 1_500 });
 
@@ -231,6 +249,7 @@ describe("B2 H5 ExperimentalSessionsHubWeb: scope trigger, collapsible collab pa
         title: "生产变更等待签字",
         where: "/workspace/infra-prod",
         preview: "请确认切换流量",
+        interaction: { kind: "permission", source: "terminal", prompt: "请确认切换流量" },
         updatedAt: 4_800,
       });
 

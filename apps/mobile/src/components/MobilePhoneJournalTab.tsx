@@ -1,9 +1,9 @@
 /**
- * Mobile Phone OS Tab 3 — 「来源」 (Unified 「小羊的消息来源」 Hub):
- * - Section 1: Social IM Accounts (飞书 / 微信 / QQ / 钉钉 / 企微) with honest live status,
- *   per-account unread badges, tap-to-filter messages, and one-tap manage link.
+ * Mobile Phone OS Tab 3 — 「来源」 (Unified 「小羊的消息来源」 Hub, 100% Internal-Only):
+ * - Section 1: External IM Apps (飞书 / 微信 / QQ / 钉钉 / 企微) with honest live status,
+ *   per-account unread badges, and in-phone tap-to-filter messages.
  * - Section 2: Message Subscription Sources & Briefings (RSS/feeds, today's briefings, reminders,
- *   and scoped updates) with real timestamps, search, expandable details, and one-tap manage link.
+ *   and scoped updates) with real timestamps, search, and expandable details — zero external jumps.
  *
  * Preserves exported `MobilePhoneJournalTab` + `MobilePhoneJournalTabProps` compatibility and
  * enforces strict assistant scope boundaries (non-main bots never leak main assistant's sources).
@@ -12,10 +12,14 @@ import { memo, useEffect, useMemo, useState } from "react";
 import { Pressable, ScrollView, StyleSheet, TextInput, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
+import type { SocialQrPlatform } from "@herdr-pocket/protocol";
 import { useAssistant } from "../lib/assistant";
 import { loadConfig, loadMemories, useAssistantConfig } from "../lib/assistantConfig";
 import {
-  MOBILE_PHONE_SIGNALS,
+  isMobilePhoneDefaultPalette,
+  resolveMobilePhoneUiAccents,
+} from "../lib/mobilePhoneDefaultTheme";
+import {
   type MobilePhoneExternalThread,
   type MobilePhoneSkinPalette,
 } from "../lib/mobilePhoneSkins";
@@ -24,37 +28,49 @@ import {
   deriveMobilePhoneSocialAccounts,
   deriveMobilePhoneSubscriptionSources,
   type MobilePhoneDynamicUpdate,
-  type MobilePhoneSocialChannel,
+  type MobilePhoneSocialFilter as MobilePhoneSocialChannel,
 } from "../lib/mobilePhoneSources";
 import { resolveTactilePressScale, triggerCommitHaptic } from "../theme/pocketMotion";
 import { fonts } from "../theme/tokens";
+import { MobilePhoneSourceConnectView, type MobilePhoneConnectMode } from "./MobilePhoneSourceConnectView";
+import { MobilePhoneSourcesOnboarding } from "./MobilePhoneSourcesOnboarding";
 
 type SourcesSectionFilter = "all" | "accounts" | "feeds";
 
 export interface MobilePhoneJournalTabProps {
   skin: MobilePhoneSkinPalette;
+  isDefaultTheme?: boolean;
+  isDark?: boolean;
   assistantId: string;
   assistantName: string;
   botSoulSummary?: string;
   botMemorySummary?: string;
   reducedMotion: boolean;
   externalThreads?: readonly MobilePhoneExternalThread[];
-  onPromoteSnippet?: (snippet: string) => void;
+  server?: string | null;
+  tokenOverride?: string | null;
+  fetchImpl?: typeof fetch;
+  onRefreshSocialPhone?: () => void;
   onFilterByChannel?: (channel: MobilePhoneSocialChannel) => void;
-  onOpenManageSources?: (target: "social" | "sources") => void;
+  onRegisterBackHandler?: (handler: (() => boolean) | null) => void;
 }
 
 export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
   skin,
+  isDefaultTheme,
+  isDark,
   assistantId,
   assistantName,
   botSoulSummary,
   botMemorySummary,
   reducedMotion,
   externalThreads = [],
-  onPromoteSnippet,
+  server,
+  tokenOverride,
+  fetchImpl,
+  onRefreshSocialPhone,
   onFilterByChannel,
-  onOpenManageSources,
+  onRegisterBackHandler,
 }: MobilePhoneJournalTabProps) {
   const items = useAssistant((s) => s.items);
   const reminders = useAssistant((s) => s.reminders);
@@ -67,8 +83,12 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
   const [query, setQuery] = useState("");
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [connectRoute, setConnectRoute] = useState<{ mode: MobilePhoneConnectMode; platform?: SocialQrPlatform | null } | null>(null);
 
   const isMain = assistantId === "main";
+  const resolvedDefault = isDefaultTheme ?? isMobilePhoneDefaultPalette(skin);
+  const resolvedDark = isDark ?? skin.screen.toUpperCase() === "#10141A";
+  const uiAccents = resolveMobilePhoneUiAccents(skin, resolvedDefault, resolvedDark);
   const det = (pressed: boolean, scale = 0.97) => ({
     transform: [{ scale: resolveTactilePressScale(pressed, reducedMotion, scale) }],
   });
@@ -139,8 +159,53 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
     }
   };
 
+  const hasAnyItems = (isMain ? socialAccounts.length + subscriptionSources.length : 0) + scopeView.updates.length > 0;
+  const showFilterAndSearch = hasAnyItems || q.length > 0;
   const showAccounts = isMain && (sectionFilter === "all" || sectionFilter === "accounts");
   const showFeeds = sectionFilter === "all" || sectionFilter === "feeds";
+
+  const openConnect = (mode: MobilePhoneConnectMode, platform: SocialQrPlatform | null = null) => {
+    triggerCommitHaptic(reducedMotion);
+    setConnectRoute({ mode, platform });
+  };
+
+  useEffect(() => {
+    if (!onRegisterBackHandler) return;
+    if (!connectRoute) {
+      onRegisterBackHandler(null);
+      return;
+    }
+    onRegisterBackHandler(() => {
+      setConnectRoute(null);
+      return true;
+    });
+    return () => onRegisterBackHandler(null);
+  }, [connectRoute, onRegisterBackHandler]);
+
+  if (connectRoute) {
+    return (
+      <View testID="phone-sources-tab" style={{ flex: 1 }}>
+        <MobilePhoneSourceConnectView
+          mode={connectRoute.mode}
+          initialPlatform={connectRoute.platform ?? null}
+          skin={skin}
+          isDefaultTheme={resolvedDefault}
+          isDark={resolvedDark}
+          assistantId={assistantId}
+          assistantName={assistantName}
+          reducedMotion={reducedMotion}
+          server={server}
+          tokenOverride={tokenOverride}
+          fetchImpl={fetchImpl}
+          onBack={() => setConnectRoute(null)}
+          onConnected={() => {
+            void handleRefresh();
+            onRefreshSocialPhone?.();
+          }}
+        />
+      </View>
+    );
+  }
 
   const renderUpdateCard = (entry: MobilePhoneDynamicUpdate) => {
     const expanded = expandedId === entry.id;
@@ -165,8 +230,11 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
           {
             backgroundColor: expanded ? skin.screen : skin.surfaceSoft,
             borderColor: expanded ? skin.frameBorder : skin.line,
-            borderBottomColor: skin.hardShadow,
-            borderRightColor: skin.hardShadow,
+            borderWidth: uiAccents.borderThin,
+            borderBottomWidth: uiAccents.shadowBottomWidth,
+            borderRightWidth: uiAccents.shadowRightWidth,
+            borderBottomColor: resolvedDefault ? skin.line : skin.hardShadow,
+            borderRightColor: resolvedDefault ? skin.line : skin.hardShadow,
           },
           det(pressed, 0.985),
         ]}
@@ -176,10 +244,10 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
             styles.accentRail,
             {
               backgroundColor: entry.pinned
-                ? MOBILE_PHONE_SIGNALS.orange
+                ? skin.unread
                 : entry.sourceKind === "briefing" || entry.sourceKind === "reminder"
-                  ? MOBILE_PHONE_SIGNALS.cyan
-                  : MOBILE_PHONE_SIGNALS.lime,
+                  ? skin.online
+                  : resolvedDefault ? skin.line : uiAccents.activeTabBg,
             },
           ]}
         />
@@ -209,7 +277,7 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
           ) : null}
 
           {expanded && entry.sourceQuote ? (
-            <View style={[styles.quoteBox, { backgroundColor: skin.surfaceSoft, borderColor: skin.line, borderLeftColor: MOBILE_PHONE_SIGNALS.orange }]}>
+            <View style={[styles.quoteBox, { backgroundColor: skin.surfaceSoft, borderColor: skin.line, borderLeftColor: skin.unread }]}>
               <Text style={{ fontFamily: fonts.bodyBold, fontSize: 10, color: skin.unread }}>原话摘录</Text>
               <Text style={{ fontSize: 11.5, lineHeight: 17, color: skin.ink }}>「{entry.sourceQuote}」</Text>
             </View>
@@ -223,25 +291,6 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
                 </View>
               ))}
             </View>
-          ) : null}
-
-          {expanded && onPromoteSnippet ? (
-            <Pressable
-              onPress={() => {
-                triggerCommitHaptic(reducedMotion);
-                onPromoteSnippet(`[${entry.sourceLabel} · ${entry.title}] ${entry.body.slice(0, 140)}`);
-              }}
-              style={({ pressed }) => [
-                styles.promoteBtn,
-                { backgroundColor: MOBILE_PHONE_SIGNALS.lime, borderColor: MOBILE_PHONE_SIGNALS.petrolInk },
-                det(pressed),
-              ]}
-            >
-              <MaterialCommunityIcons name="arrow-top-right" size={13} color={MOBILE_PHONE_SIGNALS.limeInk} />
-              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11.5, color: MOBILE_PHONE_SIGNALS.limeInk }}>
-                带到主对话
-              </Text>
-            </Pressable>
           ) : null}
         </View>
       </Pressable>
@@ -274,7 +323,7 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
           ) : null}
         </View>
 
-        {isMain ? (
+        {showFilterAndSearch && isMain ? (
           <View style={styles.filterRow}>
             {(
               [
@@ -295,10 +344,11 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
                   style={({ pressed }) => [
                     styles.filterPill,
                     {
-                      backgroundColor: active ? MOBILE_PHONE_SIGNALS.lime : skin.screen,
-                      borderColor: active ? MOBILE_PHONE_SIGNALS.petrolInk : skin.line,
-                      borderBottomWidth: active ? 2.5 : 1.5,
-                      borderRightWidth: active ? 2.5 : 1.5,
+                      backgroundColor: active ? uiAccents.activeFilterBg : skin.screen,
+                      borderColor: active ? uiAccents.activeFilterBorder : skin.line,
+                      borderWidth: uiAccents.borderThin,
+                      borderBottomWidth: active ? uiAccents.shadowBottomWidth : uiAccents.borderThin,
+                      borderRightWidth: active ? uiAccents.shadowRightWidth : uiAccents.borderThin,
                     },
                     det(pressed),
                   ]}
@@ -307,7 +357,7 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
                     style={{
                       fontFamily: active ? fonts.bodyBold : fonts.bodySemi,
                       fontSize: 11,
-                      color: active ? MOBILE_PHONE_SIGNALS.limeInk : skin.muted,
+                      color: active ? uiAccents.activeFilterInk : skin.muted,
                     }}
                   >
                     {tab.label}
@@ -318,25 +368,40 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
           </View>
         ) : null}
 
-        <View style={[styles.searchRow, { backgroundColor: skin.screen, borderColor: skin.frameBorder }]}>
-          <MaterialCommunityIcons name="magnify" size={15} color={skin.muted} />
-          <TextInput
-            testID="phone-sources-search-input"
-            value={query}
-            onChangeText={setQuery}
-            placeholder={isMain ? "搜索外部应用、订阅源或动态关键词…" : "搜索协作摘要…"}
-            placeholderTextColor={skin.muted}
-            style={{ flex: 1, fontSize: 12, color: skin.ink, paddingVertical: 5.5 }}
-          />
-          {query ? (
-            <Pressable onPress={() => setQuery("")} hitSlop={8} accessibilityLabel="清空搜索">
-              <MaterialCommunityIcons name="close-circle" size={14} color={skin.muted} />
-            </Pressable>
-          ) : null}
-        </View>
+        {showFilterAndSearch ? (
+          <View style={[styles.searchRow, { backgroundColor: skin.screen, borderColor: resolvedDefault ? skin.line : skin.frameBorder, borderWidth: uiAccents.borderThin }]}>
+            <MaterialCommunityIcons name="magnify" size={15} color={skin.muted} />
+            <TextInput
+              testID="phone-sources-search-input"
+              value={query}
+              onChangeText={setQuery}
+              placeholder={isMain ? "搜索外部应用、订阅源或动态关键词…" : "搜索协作摘要…"}
+              placeholderTextColor={skin.muted}
+              style={{ flex: 1, fontSize: 12, color: skin.ink, paddingVertical: 5.5 }}
+            />
+            {query ? (
+              <Pressable onPress={() => setQuery("")} hitSlop={8} accessibilityLabel="清空搜索">
+                <MaterialCommunityIcons name="close-circle" size={14} color={skin.muted} />
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
       </View>
 
       <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 10, gap: 12 }}>
+        {/* Zero-item clean onboarding layout — zero `(0)` noise, direct in-phone actions */}
+        {!showFilterAndSearch ? (
+          <MobilePhoneSourcesOnboarding
+            isMain={isMain}
+            assistantName={assistantName}
+            skin={skin}
+            uiAccents={uiAccents}
+            reducedMotion={reducedMotion}
+            memoriesError={memoriesError}
+            onOpenConnect={(mode, platform) => openConnect(mode, platform ?? null)}
+          />
+        ) : (
+          <>
         {/* Section 1: Social IM Accounts */}
         {showAccounts ? (
           <View testID="phone-sources-accounts-section" style={{ gap: 7 }}>
@@ -347,21 +412,19 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
                   外部应用连接 ({filteredAccounts.length})
                 </Text>
               </View>
-              {onOpenManageSources ? (
-                <Pressable
-                  testID="phone-sources-manage-social-btn"
-                  accessibilityRole="button"
-                  accessibilityLabel="管理外部应用连接"
-                  onPress={() => {
-                    triggerCommitHaptic(reducedMotion);
-                    onOpenManageSources("social");
-                  }}
-                  style={({ pressed }) => [styles.manageLink, { borderColor: skin.line, backgroundColor: skin.screen }, det(pressed)]}
-                >
-                  <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11, color: skin.online }}>管理连接</Text>
-                  <MaterialCommunityIcons name="chevron-right" size={13} color={skin.online} />
-                </Pressable>
-              ) : null}
+              <Pressable
+                testID="phone-sources-add-app-btn"
+                accessibilityRole="button"
+                onPress={() => openConnect("apps", null)}
+                style={({ pressed }) => [
+                  styles.sectionAddBtn,
+                  { backgroundColor: skin.onlineSoft, borderColor: resolvedDefault ? skin.line : skin.online, borderWidth: uiAccents.borderThin },
+                  det(pressed),
+                ]}
+              >
+                <MaterialCommunityIcons name="plus" size={12} color={skin.online} />
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11, color: skin.online }}>添加连接</Text>
+              </Pressable>
             </View>
 
             {filteredAccounts.length === 0 ? (
@@ -371,24 +434,20 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
                   {q ? "没有匹配的外部应用" : "尚未接入外部应用"}
                 </Text>
                 <Text style={{ fontSize: 11.5, color: skin.muted, textAlign: "center", lineHeight: 17 }}>
-                  接入飞书、微信、QQ、钉钉或企业微信后，私聊与群聊动态会自动汇总到{assistantName}的手机。
+                  已接入的飞书、微信、QQ、钉钉与企业微信消息会自动汇总到{assistantName}的手机内。
                 </Text>
-                {onOpenManageSources && !q ? (
+                {!q ? (
                   <Pressable
-                    onPress={() => {
-                      triggerCommitHaptic(reducedMotion);
-                      onOpenManageSources("social");
-                    }}
+                    testID="phone-sources-empty-add-app-btn"
+                    accessibilityRole="button"
+                    onPress={() => openConnect("apps", null)}
                     style={({ pressed }) => [
-                      styles.primaryCta,
-                      { backgroundColor: MOBILE_PHONE_SIGNALS.lime, borderColor: MOBILE_PHONE_SIGNALS.petrolInk },
+                      styles.inlineCtaBtn,
+                      { backgroundColor: uiAccents.actionBg, borderColor: uiAccents.actionBorder },
                       det(pressed),
                     ]}
                   >
-                    <MaterialCommunityIcons name="plus" size={14} color={MOBILE_PHONE_SIGNALS.limeInk} />
-                    <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11.5, color: MOBILE_PHONE_SIGNALS.limeInk }}>
-                      去接入外部应用
-                    </Text>
+                    <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11.5, color: uiAccents.actionInk }}>接入外部应用</Text>
                   </Pressable>
                 ) : null}
               </View>
@@ -397,19 +456,19 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
                 {filteredAccounts.map((acct) => {
                   const statusBg =
                     acct.liveTone === "online"
-                      ? MOBILE_PHONE_SIGNALS.cyan
+                      ? uiAccents.activeTabBg
                       : acct.liveTone === "pending"
-                        ? MOBILE_PHONE_SIGNALS.lime
+                        ? uiAccents.pendingBg
                         : acct.liveTone === "error"
-                          ? MOBILE_PHONE_SIGNALS.orange
+                          ? uiAccents.errorBg
                           : skin.surfaceSoft;
                   const statusInk =
                     acct.liveTone === "online"
-                      ? MOBILE_PHONE_SIGNALS.cyanInk
+                      ? uiAccents.activeTabInk
                       : acct.liveTone === "pending"
-                        ? MOBILE_PHONE_SIGNALS.limeInk
+                        ? uiAccents.pendingInk
                         : acct.liveTone === "error"
-                          ? MOBILE_PHONE_SIGNALS.orangeInk
+                          ? uiAccents.errorInk
                           : skin.muted;
                   return (
                     <Pressable
@@ -419,20 +478,23 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
                       accessibilityLabel={`筛选 ${acct.displayName} 的消息`}
                       onPress={() => {
                         triggerCommitHaptic(reducedMotion);
-                        onFilterByChannel?.(acct.channel);
+                        onFilterByChannel?.(acct.filterKey ?? acct.channel);
                       }}
                       style={({ pressed }) => [
                         styles.accountRow,
                         {
                           backgroundColor: pressed ? skin.surfaceSoft : skin.screen,
-                          borderColor: skin.frameBorder,
-                          borderBottomColor: skin.hardShadow,
-                          borderRightColor: skin.hardShadow,
+                          borderColor: skin.line,
+                          borderWidth: uiAccents.borderThin,
+                          borderBottomWidth: uiAccents.shadowBottomWidth,
+                          borderRightWidth: uiAccents.shadowRightWidth,
+                          borderBottomColor: resolvedDefault ? skin.line : skin.hardShadow,
+                          borderRightColor: resolvedDefault ? skin.line : skin.hardShadow,
                         },
                         det(pressed, 0.985),
                       ]}
                     >
-                      <View style={[styles.accountIconBox, { backgroundColor: acct.badgeColor, borderColor: skin.frameBorder }]}>
+                      <View style={[styles.accountIconBox, { backgroundColor: acct.badgeColor, borderColor: resolvedDefault ? "transparent" : skin.frameBorder }]}>
                         <MaterialCommunityIcons name={acct.icon} size={17} color="#FFFFFF" />
                       </View>
                       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
@@ -440,7 +502,7 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
                           <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: skin.ink, flexShrink: 1 }}>
                             {acct.displayName}
                           </Text>
-                          <View style={[styles.stateChip, { backgroundColor: statusBg, borderColor: MOBILE_PHONE_SIGNALS.petrolInk }]}>
+                          <View style={[styles.stateChip, { backgroundColor: statusBg, borderColor: resolvedDefault ? "transparent" : uiAccents.actionBorder }]}>
                             <Text style={{ fontFamily: fonts.bodyBold, fontSize: 9.5, color: statusInk }}>{acct.liveLabel}</Text>
                           </View>
                         </View>
@@ -451,8 +513,8 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
                         </Text>
                       </View>
                       {acct.unreadCount > 0 ? (
-                        <View style={[styles.unreadBadge, { backgroundColor: MOBILE_PHONE_SIGNALS.orange, borderColor: MOBILE_PHONE_SIGNALS.petrolInk }]}>
-                          <Text style={{ fontFamily: fonts.monoBold, fontSize: 10, color: MOBILE_PHONE_SIGNALS.orangeInk }}>
+                        <View style={[styles.unreadBadge, { backgroundColor: uiAccents.unreadBg, borderColor: uiAccents.unreadBorder }]}>
+                          <Text style={{ fontFamily: fonts.monoBold, fontSize: 10, color: uiAccents.unreadInk }}>
                             {acct.unreadCount > 99 ? "99+" : acct.unreadCount}
                           </Text>
                         </View>
@@ -477,21 +539,35 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
                   {isMain ? "消息订阅与动态源" : `${assistantName}专属摘要`}
                 </Text>
               </View>
-              {isMain && onOpenManageSources ? (
+              {isMain ? (
                 <Pressable
-                  testID="phone-sources-manage-feeds-btn"
+                  testID="phone-sources-add-rss-btn"
                   accessibilityRole="button"
-                  accessibilityLabel="管理订阅与信息源"
-                  onPress={() => {
-                    triggerCommitHaptic(reducedMotion);
-                    onOpenManageSources("sources");
-                  }}
-                  style={({ pressed }) => [styles.manageLink, { borderColor: skin.line, backgroundColor: skin.screen }, det(pressed)]}
+                  onPress={() => openConnect("rss", null)}
+                  style={({ pressed }) => [
+                    styles.sectionAddBtn,
+                    { backgroundColor: skin.onlineSoft, borderColor: resolvedDefault ? skin.line : skin.online, borderWidth: uiAccents.borderThin },
+                    det(pressed),
+                  ]}
                 >
-                  <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11, color: skin.online }}>管理订阅</Text>
-                  <MaterialCommunityIcons name="chevron-right" size={13} color={skin.online} />
+                  <MaterialCommunityIcons name="plus" size={12} color={skin.online} />
+                  <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11, color: skin.online }}>添加订阅</Text>
                 </Pressable>
-              ) : null}
+              ) : (
+                <Pressable
+                  testID="phone-sources-add-app-btn"
+                  accessibilityRole="button"
+                  onPress={() => openConnect("apps", "feishu")}
+                  style={({ pressed }) => [
+                    styles.sectionAddBtn,
+                    { backgroundColor: skin.onlineSoft, borderColor: resolvedDefault ? skin.line : skin.online, borderWidth: uiAccents.borderThin },
+                    det(pressed),
+                  ]}
+                >
+                  <MaterialCommunityIcons name="plus" size={12} color={skin.online} />
+                  <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11, color: skin.online }}>飞书接入</Text>
+                </Pressable>
+              )}
             </View>
 
             {isMain && filteredSubSources.length > 0 ? (
@@ -523,11 +599,11 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
                         {
                           backgroundColor:
                             src.liveTone === "online"
-                              ? MOBILE_PHONE_SIGNALS.cyan
+                              ? uiAccents.activeTabBg
                               : src.liveTone === "error"
-                                ? MOBILE_PHONE_SIGNALS.orange
+                                ? uiAccents.errorBg
                                 : skin.surfaceSoft,
-                          borderColor: MOBILE_PHONE_SIGNALS.petrolInk,
+                          borderColor: resolvedDefault ? "transparent" : uiAccents.actionBorder,
                         },
                       ]}
                     >
@@ -537,9 +613,9 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
                           fontSize: 9.5,
                           color:
                             src.liveTone === "online"
-                              ? MOBILE_PHONE_SIGNALS.cyanInk
+                              ? uiAccents.activeTabInk
                               : src.liveTone === "error"
-                                ? MOBILE_PHONE_SIGNALS.orangeInk
+                                ? uiAccents.errorInk
                                 : skin.muted,
                         }}
                       >
@@ -568,12 +644,28 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
                     ? "今日简报、日程提醒与已开启的 RSS / 订阅信息源会自动沉淀在这里。"
                     : "为保护隐私，协作伙伴不会读取主助理的个人订阅与消息来源。"}
                 </Text>
+                {!q && isMain ? (
+                  <Pressable
+                    testID="phone-sources-empty-add-rss-btn"
+                    accessibilityRole="button"
+                    onPress={() => openConnect("rss", null)}
+                    style={({ pressed }) => [
+                      styles.inlineCtaBtn,
+                      { backgroundColor: skin.screen, borderColor: skin.line, borderWidth: uiAccents.borderThin },
+                      det(pressed),
+                    ]}
+                  >
+                    <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11.5, color: skin.ink }}>添加订阅源</Text>
+                  </Pressable>
+                ) : null}
               </View>
             ) : (
               <View style={{ gap: 7 }}>{filteredUpdates.map(renderUpdateCard)}</View>
             )}
           </View>
         ) : null}
+          </>
+        )}
       </ScrollView>
     </View>
   );
@@ -589,7 +681,8 @@ const styles = StyleSheet.create({
   filterPill: { paddingHorizontal: 9, paddingVertical: 4.5, borderRadius: 8, borderWidth: 1.5 },
   searchRow: { flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 9, borderRadius: 9, borderWidth: 1.5 },
   sectionHeaderRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
-  manageLink: { flexDirection: "row", alignItems: "center", gap: 2, paddingHorizontal: 8, paddingVertical: 3.5, borderRadius: 7, borderWidth: 1 },
+  sectionAddBtn: { flexDirection: "row", alignItems: "center", gap: 3, paddingHorizontal: 8, paddingVertical: 3.5, borderRadius: 8 },
+  inlineCtaBtn: { marginTop: 4, paddingHorizontal: 12, paddingVertical: 6.5, borderRadius: 8, borderWidth: 1 },
   accountRow: { flexDirection: "row", alignItems: "center", gap: 9, padding: 9, borderRadius: 11, borderWidth: 1.5, borderBottomWidth: 3, borderRightWidth: 2.5 },
   accountIconBox: { width: 34, height: 34, borderRadius: 9, borderWidth: 1.5, alignItems: "center", justifyContent: "center" },
   subRow: { flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 10, paddingVertical: 8, borderRadius: 10, borderWidth: 1 },
@@ -601,7 +694,5 @@ const styles = StyleSheet.create({
   quoteBox: { padding: 7, borderRadius: 7, borderWidth: 1, borderLeftWidth: 3, gap: 2 },
   tagRow: { flexDirection: "row", flexWrap: "wrap", gap: 5 },
   tag: { paddingHorizontal: 6, paddingVertical: 1.5, borderRadius: 5, borderWidth: 1 },
-  promoteBtn: { alignSelf: "flex-start", flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 9, paddingVertical: 4.5, borderRadius: 7, borderWidth: 1.5, borderBottomWidth: 2.5, borderRightWidth: 2.5 },
-  primaryCta: { flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 11, paddingVertical: 6.5, borderRadius: 8, borderWidth: 1.5, borderBottomWidth: 2.5, borderRightWidth: 2.5 },
   emptyCard: { paddingVertical: 18, paddingHorizontal: 14, borderRadius: 12, borderWidth: 1.5, alignItems: "center", gap: 6 },
 });

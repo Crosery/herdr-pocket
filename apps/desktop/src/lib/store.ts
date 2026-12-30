@@ -1,3 +1,4 @@
+import { createAnsweredPromptFence, promptIdentity } from "./agentPromptEvidence";
 import { useSyncExternalStore } from "react";
 import type {
   Agent,
@@ -324,7 +325,7 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
   });
 }
 
-export function createStore<T>(initial: T) {
+export function createStore<T>(initial: T, project?: (prev: T, next: T) => T) {
   let state = initial;
   const listeners = new Set<() => void>();
   const get = () => state;
@@ -358,7 +359,7 @@ export function createStore<T>(initial: T) {
       next = patch as T;
       if (Object.is(next, state)) return;
     }
-    state = next;
+    state = project ? project(state, next) : next;
     for (const l of listeners) l();
   };
   const subscribe = (fn: () => void) => {
@@ -584,6 +585,7 @@ export function applyThemeAttribute(choice: ThemeChoice): void {
 
 registerThemeReapply(() => applyThemeAttribute(settingsStore.get().theme));
 
+const answeredPrompts = createAnsweredPromptFence();
 export const liveStore = createStore<LiveState>({
   link: "idle",
   hasSnapshot: false,
@@ -601,7 +603,18 @@ export const liveStore = createStore<LiveState>({
   lifecycleServerSynced: false,
   lifecycleLegacyFallback: false,
   rev: 0,
+}, (prev, next) => {
+  if (prev.agents === next.agents) return next;
+  const agents = answeredPrompts.project(next.agents);
+  return agents === next.agents ? next : { ...next, agents };
 });
+
+export function settleAgentPrompt(expected: Agent) {
+  const current = findAgent(expected.key);
+  if (!current?.interaction || promptIdentity(current) !== promptIdentity(expected)) return;
+  answeredPrompts.settle(current);
+  liveStore.set({ agents: answeredPrompts.project(liveStore.get().agents) });
+}
 
 const agentIndexCache = new WeakMap<Record<string, Agent[]>, ReadonlyMap<string, Agent>>();
 const sortedAgentsCache = new WeakMap<Record<string, Agent[]>, readonly Agent[]>();

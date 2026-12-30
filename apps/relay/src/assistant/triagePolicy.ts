@@ -43,6 +43,22 @@ export interface TriageInput {
   requiresHumanApproval?: boolean;
   explicitUrgent?: boolean;
   boundChannels?: readonly AssistantReachoutChannel[];
+  /** True when the event/thread was already disposed or resolved. */
+  alreadyHandled?: boolean;
+  /** True when the owner already replied in the originating thread after this event. */
+  ownerRepliedAfterSource?: boolean;
+  /** Observed owner read/reply timestamp (ms) compared against `sourceAt`. */
+  ownerReadAt?: number;
+  /** Source message/event timestamp (ms). */
+  sourceAt?: number;
+  /** True when group chat message is strictly peer-to-peer colleague chatter. */
+  isPeerToPeerChatter?: boolean;
+  /** True when triggered as a post-reply self-audit or apology follow-up. */
+  isSelfAuditFollowup?: boolean;
+  /** True when `verdict: "failed"` comes from an LLM/ACP/429/timeout/empty fault rather than a verified business outage. */
+  isModelOrRuntimeFault?: boolean;
+  /** True when the question can be answered directly in the originating channel without cross-channel reachout. */
+  originResolvable?: boolean;
 }
 
 export interface OrthogonalTriageAxes {
@@ -98,7 +114,10 @@ const NEGATED_RECOVERY_RE =
   /(?:还没|尚未|未能|无法|不能|并未|没有|仍未|依然未|一直没).{0,6}(?:恢复|解决|修复|搞定|正常)/i;
 
 const RECOVERED_OR_ROUTINE_RE =
-  /(?:已自动重试(?:成功|通过)|已(?:经)?(?:自动)?恢复(?:正常)?|自动恢复(?:正常)?|刚(?:刚)?恢复(?:正常)?|恢复正常(?:了)?|已(?:经)?(?:修复|解决|处理完|处理好|处理完毕|搞定|解除(?:告警|报警)?)|修好了|修完了|解决了|修复了|搞定了|虚惊一场|无业务影响|误报已消除|告警已恢复|报警已解除|偶发抖动已恢复|限流已退避|单测自动重跑通过|重试(?:第\s*\d+\s*次)?(?:成功|通过)|自动重启恢复|额度(?:耗尽|冷却|用完)|等恢复|暂歇等待重置|轮询无变化|状态未变|例行巡检(?:正常|无异常)|巡检正常|心跳正常|heartbeat[_ ]?ok|构建全绿|全绿|测试全过|自动补偿.{0,8}(?:成功|完成)|\b(?:recovered|resolved|self[- ]?healed|back\s+to\s+normal)\b)/i;
+  /(?:已自动重试(?:成功|通过)|任务已(?:经)?完成|已(?:经)?(?:自动)?恢复(?:正常)?|自动恢复(?:正常)?|刚(?:刚)?恢复(?:正常)?|恢复正常(?:了)?|已(?:经)?(?:修复|解决|处理完|处理好|处理完毕|搞定|解除(?:告警|报警)?)|现已解除|故障已排除|(?:告警|报警|故障|异常)(?:已经|已|现已)?解除|修好了|修完了|解决了|修复了|搞定了|虚惊一场|无业务影响|误报已消除|告警已恢复|报警已解除|偶发抖动已恢复|限流已退避|单测自动重跑通过|重试(?:第\s*\d+\s*次)?(?:成功|通过)|自动重启恢复|额度(?:耗尽|冷却|用完)|等恢复|暂歇等待重置|轮询无变化|状态未变|例行巡检(?:正常|无异常)|巡检正常|心跳正常|heartbeat[_ ]?ok|构建全绿|全绿|测试全过|自动补偿.{0,8}(?:成功|完成)|(?:主研|内部|系统)?已裁定|默认错峰|等错峰|进度已保存|已有本地副本|\b(?:recovered|resolved|self[- ]?healed|back\s+to\s+normal)\b)/i;
+
+const ROUTINE_CALENDAR_TIMEOUT_RE =
+  /(?:日历任务(?:出错|未得出结果|「[^」\n]{1,60}」[^\n]{0,30}出错)|定时投递失败)[^\n]*(?:timeout|timed?\s*out|超时|未返回有效回复)/i;
 
 const META_DISCUSSION_OR_RETROSPECTIVE_RE =
   /(?:写(?:个|一份|篇)?文档|文档(?:讨论|说明|规范|更新|里|中|在哪)|知识库|\bwiki\b|\breadme\b|\bSOP\b|\bPRD\b|\bRFC\b|设计方案|技术方案|应急预案|补偿方案|故障预案|架构评审|代码(?:讨论|评审|注释|review)|code\s*review|需求评审|方案讨论|例会讨论|流程优化|方案优化|设计讨论|规范讨论|复盘(?:总结|会|报告|一下)?|事后(?:总结|复盘|分析|报告)|postmortem|周报|月报|日报汇总|(?:之前|以前|上次|上周|上个月|去年)(?:遇到过|发生过|踩过|的复盘|的总结|的故障记录)|历史(?:故障|案例|记录)|(?:讨论|聊一下|请教|探讨).{0,20}(?:怎么(?:补偿|处理|设计|优化)|如何(?:补偿|处理|设计|优化)))/i;
@@ -350,6 +369,56 @@ export function classifyTriageEvent(input: TriageInput): TriageAssessment {
     axes.guards.metaDiscussionOrRetrospective ||
     axes.guards.promoOrAd;
 
+  // Already handled, owner read/replied after source, peer-to-peer chatter, or self-audit followup -> Tier 0 quiet.
+  const ownerReadAfterSource =
+    typeof input.ownerReadAt === "number" &&
+    typeof input.sourceAt === "number" &&
+    input.ownerReadAt >= input.sourceAt;
+  if (
+    !input.explicitUrgent &&
+    (input.alreadyHandled ||
+      input.ownerRepliedAfterSource ||
+      ownerReadAfterSource ||
+      input.isPeerToPeerChatter ||
+      input.isSelfAuditFollowup)
+  ) {
+    const reason = input.ownerRepliedAfterSource
+      ? "owner_already_replied"
+      : ownerReadAfterSource
+        ? "owner_already_read"
+        : input.alreadyHandled
+          ? "already_handled"
+          : input.isSelfAuditFollowup
+            ? "self_audit_followup"
+            : "peer_to_peer_chatter";
+    return {
+      tier: 0,
+      reason,
+      urgencySignals: [],
+      matchedAxes: axes,
+      anchorStatus: "done",
+      shouldInterruptOwner: false,
+      shouldPreInvestigate: false,
+      suppressQuietly: true,
+      recommendedChannels: [],
+    };
+  }
+
+  // Model / ACP / 429 / empty-output runtime fault or routine scheduled timeout MUST fail closed (never Tier 2 external blast).
+  if ((input.isModelOrRuntimeFault || ROUTINE_CALENDAR_TIMEOUT_RE.test(clean)) && !input.explicitUrgent) {
+    return {
+      tier: 0,
+      reason: "model_or_runtime_fault_fail_closed",
+      urgencySignals: [],
+      matchedAxes: axes,
+      anchorStatus: "info",
+      shouldInterruptOwner: false,
+      shouldPreInvestigate: false,
+      suppressQuietly: true,
+      recommendedChannels: [],
+    };
+  }
+
   // Unchanged poll always stays quiet (Tier 0) -> 0% false alarms.
   if (input.isUnchangedPoll) {
     return {
@@ -407,11 +476,23 @@ export function classifyTriageEvent(input: TriageInput): TriageAssessment {
 
   const routine = input.verdict === "progress" || input.verdict === "running" || input.verdict === "ok";
   const signals = routine && !input.explicitUrgent ? [] : extractUrgencySignals(clean, origin);
+  if (input.originResolvable && !input.explicitUrgent && !input.requiresHumanApproval && signals.length === 0) {
+    return {
+      tier: 1,
+      reason: "origin_first_resolution",
+      urgencySignals: [],
+      matchedAxes: axes,
+      anchorStatus: "done",
+      shouldInterruptOwner: false,
+      shouldPreInvestigate: false,
+      suppressQuietly: false,
+      recommendedChannels: [],
+    };
+  }
   const isUrgent =
     Boolean(input.explicitUrgent) ||
     Boolean(input.requiresHumanApproval && (signals.length > 0 || input.verdict === "failed" || input.verdict === "decide")) ||
-    signals.length > 0 ||
-    (input.verdict === "failed" && !hasHardSuppressionGuard);
+    signals.length > 0;
 
   if (isUrgent) {
     if (signals.length === 0 && input.verdict === "failed") {
@@ -466,10 +547,10 @@ export function classifyTriageEvent(input: TriageInput): TriageAssessment {
     };
   }
 
-  if (input.verdict === "decide") {
+  if (input.verdict === "decide" || input.verdict === "failed") {
     return {
       tier: 1,
-      reason: "normal_decision_waiting",
+      reason: input.verdict === "failed" ? "non_urgent_local_failure" : "normal_decision_waiting",
       urgencySignals: [],
       matchedAxes: axes,
       anchorStatus: "waiting",

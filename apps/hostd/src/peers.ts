@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { samePeer, canonicalUnifloHarnessId, parseAgentKey, type Agent, type AgentStatus, type PeerAgentRef } from "@herdr-pocket/protocol";
+import { matchesPeerInstance, samePeer, canonicalUnifloHarnessId, parseAgentKey, type Agent, type AgentStatus, type PeerAgentRef } from "@herdr-pocket/protocol";
 
 /**
  * Brief settle delay after pasting + pressing Enter into a busy TUI before sending
@@ -188,6 +188,7 @@ export const peerRef = (a: Agent): PeerAgentRef => ({
   sessionClearedAt: a.sessionClearedAt,
 });
 export const sameRef = samePeer;
+export { matchesPeerInstance };
 
 /** Only these complete tokens are ambiguous in a peer envelope. Paths, arguments,
  * quoted examples and other harness commands remain ordinary peer text. */
@@ -226,7 +227,10 @@ export class PeerInbox {
   }
   lookup(id: string, owner: PeerAgentRef) {
     const row = this.received.get(id);
-    if (!row || !sameRef(row.to, owner)) throw new Error("unknown peer message for this instance");
+    if (!row || !matchesPeerInstance(row.to, owner)) throw new Error("unknown peer message for this instance");
+    if (row.to.sessionKey === undefined && owner.sessionKey) {
+      row.to = { ...row.to, sessionKey: owner.sessionKey };
+    }
     return row.from;
   }
   receiveReply(id: string, to: PeerAgentRef, from: PeerAgentRef, device: string, text: string) {
@@ -235,16 +239,25 @@ export class PeerInbox {
       !row ||
       row.text !== undefined ||
       parseAgentKey(from.agent)?.deviceId !== device ||
-      !sameRef(row.to, from) ||
-      !sameRef(row.from, to)
+      !matchesPeerInstance(row.to, from) ||
+      (!matchesPeerInstance(row.from, to) && !(to.sessionKey === undefined && matchesPeerInstance(to, row.from)))
     )
       throw new Error("unexpected peer reply");
+    if (row.to.sessionKey === undefined && from.sessionKey) {
+      row.to = { ...row.to, sessionKey: from.sessionKey };
+    }
+    if (row.from.sessionKey === undefined && to.sessionKey) {
+      row.from = { ...row.from, sessionKey: to.sessionKey };
+    }
     checkPeerText(text);
     row.text = text;
   }
   status(id: string, owner: PeerAgentRef) {
     const row = this.sent.get(id);
-    if (!row || !sameRef(row.from, owner)) throw new Error("unknown peer request for this instance");
+    if (!row || !matchesPeerInstance(row.from, owner)) throw new Error("unknown peer request for this instance");
+    if (row.from.sessionKey === undefined && owner.sessionKey) {
+      row.from = { ...row.from, sessionKey: owner.sessionKey };
+    }
     return row.text;
   }
 }

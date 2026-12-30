@@ -109,6 +109,13 @@ export function buildCoalescedQuotaAlertSummary(
 
 export interface QuotaAlertDockProps {
   variant?: "desktop" | "mobile";
+  /**
+   * Layout placement for desktop:
+   * - `"overlay"` (default): fixed stage banner used on Assistant stage & standalone tests.
+   * - `"work-flow"`: normal document-flow strip slotted between `.v3-tabs` and `.v3-body` so
+   *   work-mode file editor toolbars, split headers, right file drawer, and floating PiP are never occluded.
+   */
+  placement?: "overlay" | "work-flow";
   onOpenQuotas?: () => void;
 }
 
@@ -175,6 +182,7 @@ export function isSplitWorkPaneActive(s: {
 
 export const QuotaAlertDock = memo(function QuotaAlertDock({
   variant = "desktop",
+  placement = "overlay",
   onOpenQuotas,
 }: QuotaAlertDockProps) {
   const alerts = quotaAlertCenterStore.use((s) => s.alerts);
@@ -188,7 +196,9 @@ export const QuotaAlertDock = memo(function QuotaAlertDock({
   const [windowFocused, setWindowFocused] = useState(readWindowFocused);
 
   const summary = useMemo(() => buildCoalescedQuotaAlertSummary(alerts), [alerts]);
+  const placementActive = placement !== "work-flow" || (variant === "desktop" && workbenchMode !== "assistant");
   const visible =
+    placementActive &&
     Boolean(summary) &&
     !(
       variant === "desktop" &&
@@ -278,19 +288,25 @@ export const QuotaAlertDock = memo(function QuotaAlertDock({
   if (!visible || !summary) return null;
 
   const isCriticalTone = summary.severity === "exhausted" || summary.severity === "critical";
+  const isWorkFlow = variant === "desktop" && placement === "work-flow";
   const dockModeClass =
     variant === "mobile"
       ? "is-mobile"
       : workbenchMode === "assistant"
         ? "is-assistant"
         : isSplitWorkPane
-          ? "is-work is-split"
-          : "is-work";
+          ? isWorkFlow
+            ? "is-work is-split is-flow"
+            : "is-work is-split"
+          : isWorkFlow
+            ? "is-work is-flow"
+            : "is-work";
 
   return (
     <div
       className={`pk-quota-alert-dock ${dockModeClass}`}
       data-testid="quota-alert-dock"
+      data-placement={placement}
       role="status"
       aria-live="polite"
     >

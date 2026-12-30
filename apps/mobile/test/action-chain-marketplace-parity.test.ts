@@ -29,7 +29,9 @@ describe("Mobile Action-Chain Marketplace Parity", () => {
 
     assert.match(pluginsSrc, /MOBILE_BUILTIN_ACTION_CHAIN_PACK/);
     assert.match(pluginsSrc, /updateActionChainSettings/);
-    assert.match(pluginsSrc, /模型参数与自检/);
+    assert.match(pluginsSrc, /mobile-action-chain-settings-btn/);
+    assert.match(pluginsSrc, /决策模型与协议设置/);
+    assert.match(pluginsSrc, /桌面安全与自检/);
     assert.match(pluginsSrc, /保存模型参数/);
     assert.equal(/配置/.test(pluginsSrc), false, "Mobile plugins screen must avoid retired client wording");
     assert.match(pluginsSrc, /runActionChainBuiltInSelfCheck/);

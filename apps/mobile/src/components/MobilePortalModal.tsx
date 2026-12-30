@@ -17,9 +17,9 @@ import {
 } from "@herdr-pocket/protocol";
 import { encodeBytesToBase64Native } from "../lib/direct";
 import {
-  MOBILE_STAGE_DECODE_WATCHDOG_MS, detectMobilePortalTransportSwitch, formatEgoPhaseText,
-  formatMobileTransportFpsBadge, resolveMobileInitialCaptureConfig, resolveMobilePointerActionTarget,
-  startMobilePortalFastHydration,
+  MOBILE_STAGE_DECODE_WATCHDOG_MS, buildMobileTransportSignature, detectMobilePortalTransportSwitch,
+  formatEgoPhaseText, formatMobileTransportFpsBadge, resolveMobileInitialCaptureConfig,
+  resolveMobilePointerActionTarget, startMobilePortalFastHydration,
 } from "../lib/mobilePortalFastStart";
 import { resolvePortalRotateTransform } from "../lib/portalRotateTransform";
 import { MobilePortalFreezeWatch, MobilePortalInputWatch, type MobileFreezeBannerState } from "../lib/portalFreezeWatch";
@@ -29,6 +29,7 @@ import {
 } from "../lib/routeMemory";
 import { MobilePortalControlsBar } from "./MobilePortalControlsBar";
 import { MobilePortalFloatingQuickBar } from "./MobilePortalFloatingQuickBar";
+import { PortalModalKeyboardFrame } from "./PortalModalKeyboardFrame";
 import { MobileAiCursorOverlay as MobileAiCursorOverlayView, type MobileAiCursorOverlayProps } from "./MobileAiCursorOverlay";
 import { computeMobileContainedBox, mapMobileContainedTap, resolveMobileFrameContentDims, stepMobileTrackpadCursor } from "../lib/portalCursorMath";
 import { HTML_SNIPPET_BYTES, mobileHtmlSummary } from "../lib/portalHtml";
@@ -62,6 +63,7 @@ import {
   type StreamSubscription,
 } from "../lib/relay";
 import { friendlyError } from "../lib/session";
+import { isDemoPortalServer } from "../lib/mockDemoPortalFrame";
 import { useLive, useSettings, type MobilePortalControlMode } from "../lib/store";
 import {
   MOBILE_TRACKPAD_HINT_COPY,
@@ -1149,11 +1151,6 @@ export function isPortalVisibleForMobileAgent(
   return Boolean(item.computerUse && !item.agentKey);
 }
 
-const SafeKeyboardAvoidingView: ComponentType<ViewProps & { behavior?: "padding" | "height" | "position" }> =
-  (ReactNative as unknown as { KeyboardAvoidingView?: ComponentType<ViewProps & { behavior?: "padding" | "height" | "position" }> }).KeyboardAvoidingView ?? View;
-const IS_IOS_PLATFORM =
-  (ReactNative as unknown as { Platform?: { OS?: string } }).Platform?.OS === "ios";
-
 const egoPhaseText = formatEgoPhaseText;
 
 function computeContainedBox(boxW: number, boxH: number, imgW?: number, imgH?: number): {
@@ -1424,7 +1421,7 @@ function MobilePortalModalContent({
   const [frameDims, setFrameDims] = useState<{ width?: number; height?: number }>({});
   const [heartbeat, setHeartbeat] = useState<PortalHeartbeatPayload | null>(null);
   const [metrics, setMetrics] = useState<{ fps: number; kbps: number }>({ fps: 0, kbps: 0 });
-  const [, setTransportTick] = useState(0);
+  const [, setTransportSig] = useState("");
   const [boxSize, setBoxSize] = useState(() => {
     const win = Dimensions.get("window");
     return { width: Math.max(320, win.width || 360), height: Math.max(360, (win.height || 720) - 180) };
@@ -1528,10 +1525,8 @@ function MobilePortalModalContent({
       previewLoadAbortRef.current = null;
       lastRawCursorByKeyRef.current.clear();
       autoOpenedForRef.current = null;
-      if (longPressTimerRef.current) {
-        clearTimeout(longPressTimerRef.current);
-        longPressTimerRef.current = null;
-      }
+      if (longPressTimerRef.current) { clearTimeout(longPressTimerRef.current); longPressTimerRef.current = null; }
+      if (moveFlushTimerRef.current) { clearTimeout(moveFlushTimerRef.current); moveFlushTimerRef.current = null; }
       gestureClassifierRef.current.reset();
     };
   }, []);
@@ -1559,7 +1554,12 @@ function MobilePortalModalContent({
   useEffect(() => {
     if (!visible || !deviceId) return;
     ensureDirectLinkNow(deviceId);
-    const timer = setInterval(() => setTransportTick((n) => n + 1), STREAM_STATS_POLL_INTERVAL_MS);
+    const syncTransport = () => {
+      const sig = buildMobileTransportSignature(getDirectTransportInfo(deviceId));
+      setTransportSig((prev) => (prev === sig ? prev : sig));
+    };
+    syncTransport();
+    const timer = setInterval(syncTransport, STREAM_STATS_POLL_INTERVAL_MS);
     return () => clearInterval(timer);
   }, [deviceId, visible]);
 
@@ -1895,7 +1895,7 @@ function MobilePortalModalContent({
       portalId: active.id,
       callbacks: {
         onBannerChange: setFreezeBanner,
-        onRebuildSurface: (nextEpoch) => { resetProgress(); setSurfaceEpoch(nextEpoch); stageRef.current?.reset(); capture(false); },
+        onRebuildSurface: (nextEpoch) => { resetProgress(); setSurfaceEpoch(nextEpoch); stageRef.current?.reset(); void call(deviceId, "portal.input", { portalId: active.id, input: { type: "config", keyframe: true } }).catch(() => {}); capture(false); },
         onViewerLog: emitViewerLog,
       },
     });
@@ -2328,39 +2328,39 @@ function MobilePortalModalContent({
   const sendInputRef = useRef(sendInput);
   sendInputRef.current = sendInput;
   const lastMoveSentAtRef = useRef(0);
+  const lastTrackpadMoveAtRef = useRef(0);
   const moveInFlightRef = useRef(false);
+  const moveFlushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingMoveRef = useRef<{ action: "move" | "drag"; nx: number; ny: number } | null>(null);
   const deviceIdRef = useRef(deviceId);
   deviceIdRef.current = deviceId;
+
+  const cancelPendingMoveFlush = useCallback(() => {
+    pendingMoveRef.current = null;
+    if (moveFlushTimerRef.current) { clearTimeout(moveFlushTimerRef.current); moveFlushTimerRef.current = null; }
+  }, []);
 
   const flushTrackpadMove = useCallback(() => {
     if (moveInFlightRef.current) return;
     const pend = pendingMoveRef.current;
     if (!pend) return;
     const now = Date.now();
-    const minInterval = getDirectTransportInfo(deviceIdRef.current).isDirect
-      ? POINTER_MOVE_INTERVAL_DIRECT_MS
-      : POINTER_MOVE_INTERVAL_RELAY_MS;
+    const minInterval = getDirectTransportInfo(deviceIdRef.current).isDirect ? POINTER_MOVE_INTERVAL_DIRECT_MS : POINTER_MOVE_INTERVAL_RELAY_MS;
     const wait = minInterval - (now - lastMoveSentAtRef.current);
     if (wait > 0) {
-      setTimeout(flushTrackpadMove, wait);
+      if (!moveFlushTimerRef.current) {
+        moveFlushTimerRef.current = setTimeout(() => { moveFlushTimerRef.current = null; flushTrackpadMoveRef.current(); }, wait);
+      }
       return;
     }
+    if (moveFlushTimerRef.current) { clearTimeout(moveFlushTimerRef.current); moveFlushTimerRef.current = null; }
     lastMoveSentAtRef.current = now;
     pendingMoveRef.current = null;
     moveInFlightRef.current = true;
-    void sendInputRef
-      .current({
-        type: "pointer",
-        action: pend.action,
-        nx: pend.nx,
-        ny: pend.ny,
-        button: "left",
-      })
-      .finally(() => {
-        moveInFlightRef.current = false;
-        if (pendingMoveRef.current) flushTrackpadMove();
-      });
+    void sendInputRef.current({ type: "pointer", action: pend.action, nx: pend.nx, ny: pend.ny, button: "left" }).finally(() => {
+      moveInFlightRef.current = false;
+      if (pendingMoveRef.current) flushTrackpadMoveRef.current();
+    });
   }, []);
   const flushTrackpadMoveRef = useRef(flushTrackpadMove);
   flushTrackpadMoveRef.current = flushTrackpadMove;
@@ -2426,10 +2426,12 @@ function MobilePortalModalContent({
     };
 
     const stepTrackpadRelative = (dx: number, dy: number): { nx: number; ny: number } => {
-      const geom = stageGeomRef.current;
-      const fs = frameSizeRef.current;
+      const now = Date.now();
+      const dtMs = lastTrackpadMoveAtRef.current > 0 ? now - lastTrackpadMoveAtRef.current : undefined;
+      lastTrackpadMoveAtRef.current = now;
+      const geom = stageGeomRef.current, fs = frameSizeRef.current;
       const box = computeContainedBox(geom.width, geom.height, fs.width, fs.height);
-      return stepMobileCursor(cursorRef.current, dx, dy, box.drawW, box.drawH, viewportRef.current.zoom);
+      return stepMobileCursor(cursorRef.current, dx, dy, box.drawW, box.drawH, viewportRef.current.zoom, dtMs);
     };
 
     const emitWheel = (deltaX: number, deltaY: number, x: number, y: number) => {
@@ -2456,7 +2458,8 @@ function MobilePortalModalContent({
       onShouldBlockNativeResponder: () => true,
       onPanResponderGrant: (evt) => {
         setStageTouching(true);
-        pendingMoveRef.current = null;
+        cancelPendingMoveFlush();
+        lastTrackpadMoveAtRef.current = 0;
         pendingWheelDeltaXRef.current = 0;
         pendingWheelDeltaYRef.current = 0;
         clearLongPressTimer();
@@ -2468,11 +2471,8 @@ function MobilePortalModalContent({
         if (decision.kind === "drag_end") {
           setLongPressDragging(false);
           if (controlModeRef.current !== "view") {
-            const pt =
-              controlModeRef.current === "trackpad"
-                ? cursorRef.current
-                : resolveTargetNxNy(decision.x, decision.y);
-            pendingMoveRef.current = null;
+            const pt = controlModeRef.current === "trackpad" ? cursorRef.current : resolveTargetNxNy(decision.x, decision.y);
+            cancelPendingMoveFlush();
             void sendInputRef.current({ type: "pointer", action: "up", nx: pt.nx, ny: pt.ny, button: "left" });
           }
         }
@@ -2586,38 +2586,28 @@ function MobilePortalModalContent({
       },
       onPanResponderRelease: () => {
         setStageTouching(false);
+        lastTrackpadMoveAtRef.current = 0;
         clearLongPressTimer();
         if ((pendingWheelDeltaXRef.current !== 0 || pendingWheelDeltaYRef.current !== 0) && controlModeRef.current !== "view") {
-          const dx = pendingWheelDeltaXRef.current;
-          const dy = pendingWheelDeltaYRef.current;
-          pendingWheelDeltaXRef.current = 0;
-          pendingWheelDeltaYRef.current = 0;
-          const mid = lastWheelMidRef.current;
-          lastWheelMidRef.current = null;
+          const dx = pendingWheelDeltaXRef.current, dy = pendingWheelDeltaYRef.current;
+          pendingWheelDeltaXRef.current = 0; pendingWheelDeltaYRef.current = 0;
+          const mid = lastWheelMidRef.current; lastWheelMidRef.current = null;
           const pt = mid ? resolveTargetNxNy(mid.x, mid.y) : cursorRef.current;
-          void sendInputRef.current({
-            type: "wheel",
-            nx: pt.nx,
-            ny: pt.ny,
-            deltaX: dx,
-            deltaY: dy,
-          });
+          void sendInputRef.current({ type: "wheel", nx: pt.nx, ny: pt.ny, deltaX: dx, deltaY: dy });
         }
         const decision = gestureClassifierRef.current.end(Date.now());
         if (decision.kind === "drag_end") {
           setLongPressDragging(false);
           if (controlModeRef.current !== "view") {
-            const pt =
-              controlModeRef.current === "trackpad"
-                ? cursorRef.current
-                : resolveTargetNxNy(decision.x, decision.y);
-            pendingMoveRef.current = null;
+            const pt = controlModeRef.current === "trackpad" ? cursorRef.current : resolveTargetNxNy(decision.x, decision.y);
+            cancelPendingMoveFlush();
             void sendInputRef.current({ type: "pointer", action: "up", nx: pt.nx, ny: pt.ny, button: "left" });
           }
           return;
         }
         if (decision.kind === "right_click") {
           if (controlModeRef.current !== "view") {
+            cancelPendingMoveFlush();
             const pt = resolveMobilePointerActionTarget({ controlMode: controlModeRef.current, cursor: cursorRef.current, touchTarget: resolveTargetNxNy(decision.x, decision.y) });
             if (!pt.inside) return;
             cursorRef.current = { nx: pt.nx, ny: pt.ny };
@@ -2630,7 +2620,7 @@ function MobilePortalModalContent({
         }
         if (decision.kind === "left_click") {
           if (controlModeRef.current !== "view") {
-            pendingMoveRef.current = null;
+            cancelPendingMoveFlush();
             const pt = resolveMobilePointerActionTarget({ controlMode: controlModeRef.current, cursor: cursorRef.current, touchTarget: resolveTargetNxNy(decision.x, decision.y) });
             if (!pt.inside) return;
             const nowMs = Date.now();
@@ -2647,17 +2637,15 @@ function MobilePortalModalContent({
         }
         if (controlModeRef.current === "trackpad") {
           const pt = cursorRef.current;
-          pendingMoveRef.current = {
-            action: dragLockRef.current ? "drag" : "move",
-            nx: pt.nx,
-            ny: pt.ny,
-          };
+          pendingMoveRef.current = { action: dragLockRef.current ? "drag" : "move", nx: pt.nx, ny: pt.ny };
           flushTrackpadMoveRef.current();
         }
       },
       onPanResponderTerminate: () => {
         setStageTouching(false);
+        lastTrackpadMoveAtRef.current = 0;
         clearLongPressTimer();
+        cancelPendingMoveFlush();
         const decision = gestureClassifierRef.current.end(Date.now());
         setLongPressDragging(false);
         if (decision.kind === "drag_end" && controlModeRef.current !== "view") {
@@ -2666,7 +2654,7 @@ function MobilePortalModalContent({
         }
       },
     });
-  }, [clearLongPressTimer]);
+  }, [cancelPendingMoveFlush, clearLongPressTimer]);
 
   const zoom = viewport.zoom;
   const panOffsetX = viewport.panX;
@@ -2679,9 +2667,12 @@ function MobilePortalModalContent({
   const isAndroidCu = active?.computerUse?.platform === "android";
   const isRemoteMac = !isAndroidCu && (caps?.sessionType === "macos" || host?.platform === "darwin");
   const primaryCopyMod = isRemoteMac ? ["meta"] : ["ctrl"];
+  const isDemoPortal = isDemoPortalServer(useSettings((s) => s.server));
   const transport = getDirectTransportInfo(deviceId);
-  const effectiveRtt = transport.rttMs ?? (typeof relayRttMs === "number" ? relayRttMs : null);
-  const transportPillText = formatMobileTransportFpsBadge(formatMobileTransportPill(transport, effectiveRtt), metrics.fps, hasFrame);
+  const effectiveRtt = isDemoPortal ? null : (transport.rttMs ?? (typeof relayRttMs === "number" ? relayRttMs : null));
+  const transportPillText = isDemoPortal
+    ? "本地演示"
+    : formatMobileTransportFpsBadge(formatMobileTransportPill(transport, effectiveRtt), metrics.fps, hasFrame);
   const transportSwitchKey = `${transport.kind}:${transport.isDirect ? "1" : "0"}`;
   useEffect(() => {
     if (!visible || !active || !deviceId) { lastTransportKeyRef.current = null; return; }
@@ -3024,10 +3015,7 @@ function MobilePortalModalContent({
       }}
     >
       {showFullscreen ? (
-        <SafeKeyboardAvoidingView
-          behavior={IS_IOS_PLATFORM ? "padding" : undefined}
-          style={{ flex: 1, backgroundColor: p.termBg }}
-        >
+        <PortalModalKeyboardFrame insideModal style={{ flex: 1, backgroundColor: p.termBg }}>
           {renderRemoteStageSurface(true)}
 
           <View
@@ -3116,10 +3104,10 @@ function MobilePortalModalContent({
               exitFullscreenLabel="退出全屏"
             />
           </View>
-        </SafeKeyboardAvoidingView>
+        </PortalModalKeyboardFrame>
       ) : (
         <PageBackground>
-          <SafeKeyboardAvoidingView behavior={IS_IOS_PLATFORM ? "padding" : undefined} style={{ flex: 1 }}>
+          <PortalModalKeyboardFrame insideModal style={{ flex: 1 }}>
           {/* Clean Apple-grade Top Bar: Crisp Title + Truthful Transport Pill + Close */}
           <View
             style={{
@@ -3141,14 +3129,22 @@ function MobilePortalModalContent({
                 <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.error, marginTop: 1 }}>
                   {portalControlState.statusBadgeLabel}
                 </Text>
+              ) : isDemoPortal ? (
+                <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.muted, marginTop: 1 }}>
+                  本地演示模拟（非真实远程流）
+                </Text>
               ) : null}
             </View>
 
             <Pressable
               accessibilityRole="button"
               accessibilityLabel={`当前链路 ${transportPillText}`}
-              disabled={transport.isDirect || !deviceId}
+              disabled={(!isDemoPortal && transport.isDirect) || !deviceId}
               onPress={() => {
+                if (isDemoPortal) {
+                  setStatusNotice("当前为本地演示模拟（非真实远程流）");
+                  return;
+                }
                 if (!transport.isDirect && deviceId) {
                   ensureDirectLinkNow(deviceId);
                   setStatusNotice("正在尝试建立直连…");
@@ -4186,7 +4182,7 @@ function MobilePortalModalContent({
               ) : null}
             </View>
           </PortalDrawerSheet>
-          </SafeKeyboardAvoidingView>
+          </PortalModalKeyboardFrame>
         </PageBackground>
       )}
     </Modal>

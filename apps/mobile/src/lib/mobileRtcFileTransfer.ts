@@ -30,6 +30,8 @@ export const MOBILE_WEBRTC_GET_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 export const MOBILE_WEBRTC_DC_HIGH_WATER = 512 * 1024;
 /** SCTP bufferedAmount low-water mark where `hp-put` resumes chunk writes. */
 export const MOBILE_WEBRTC_DC_LOW_WATER = 256 * 1024;
+/** Max consecutive silence (ms) with zero `bufferedAmount` decrease before declaring `hp-put` stalled. */
+export const MOBILE_WEBRTC_DC_PROGRESS_STALL_MS = 10_000;
 /** Poll safety interval (ms) while waiting for `hp-put` SCTP buffer drain. */
 const MOBILE_WEBRTC_DRAIN_POLL_MS = 25;
 /** Per-ping jitter grace deadline (ms) so a single 350-580ms jitter spike is measured instead of counted as packet loss. */
@@ -95,6 +97,7 @@ export interface MobileRtcPutFileOptions {
   signal?: AbortSignal;
   openTimeoutMs?: number;
   idleTimeoutMs?: number;
+  drainStallMs?: number;
   onProgress?: (sent: number, total: number) => void;
   traffic?: TransportTraffic;
 }
@@ -104,37 +107,49 @@ function waitChannelBufferedBelow(
   lowWater: number,
   maxWaitMs: number,
   signal?: AbortSignal,
+  opts?: { progressStallMs?: number; onDrainProgress?: (buffered: number) => void },
 ): Promise<boolean> {
   if (dc.readyState !== "open" || signal?.aborted) return Promise.resolve(false);
   if (dc.bufferedAmount <= lowWater) return Promise.resolve(true);
 
   return new Promise<boolean>((resolve) => {
     let settled = false;
+    const startedAt = Date.now();
+    let lastProgressAt = startedAt;
+    let minSeenBuffered = dc.bufferedAmount;
+    const hardWaitMs = Math.max(100, maxWaitMs);
+    const stallMs = Math.max(MOBILE_WEBRTC_DRAIN_POLL_MS, Math.min(hardWaitMs, opts?.progressStallMs ?? MOBILE_WEBRTC_DC_PROGRESS_STALL_MS));
     const prevOnLow = dc.onbufferedamountlow ?? null;
     const finish = (ok: boolean) => {
       if (settled) return;
       settled = true;
-      clearTimeout(deadline);
       clearInterval(poll);
       signal?.removeEventListener("abort", onAbort);
-      if (dc.onbufferedamountlow === onLow) {
-        dc.onbufferedamountlow = prevOnLow;
-      }
+      if (dc.onbufferedamountlow === onLow) dc.onbufferedamountlow = prevOnLow;
       resolve(ok);
     };
     const check = () => {
       if (dc.readyState !== "open" || signal?.aborted) return finish(false);
-      if (dc.bufferedAmount <= lowWater) return finish(true);
+      const cur = dc.bufferedAmount;
+      if (cur <= lowWater) {
+        opts?.onDrainProgress?.(cur);
+        return finish(true);
+      }
+      const now = Date.now();
+      if (cur < minSeenBuffered) {
+        minSeenBuffered = cur;
+        lastProgressAt = now;
+        opts?.onDrainProgress?.(cur);
+      }
+      if (now - lastProgressAt >= stallMs || now - startedAt >= hardWaitMs) {
+        finish(false);
+      }
     };
-    const onLow = () => {
-      prevOnLow?.();
-      check();
-    };
+    const onLow = () => { prevOnLow?.(); check(); };
     const onAbort = () => finish(false);
     dc.onbufferedamountlow = onLow;
     signal?.addEventListener("abort", onAbort, { once: true });
     const poll = setInterval(check, MOBILE_WEBRTC_DRAIN_POLL_MS);
-    const deadline = setTimeout(() => finish(false), Math.max(100, maxWaitMs));
   });
 }
 
@@ -169,6 +184,7 @@ export async function executeMobileRtcGetFile(
 
   return new Promise<MobileRtcGetFileResult | null>((resolve) => {
     let settled = false;
+    let cmdSent = false;
     let gotMeta = false;
     let mime = "application/octet-stream";
     let fileSize = 0;
@@ -205,7 +221,8 @@ export async function executeMobileRtcGetFile(
     bumpTimer(openTimeoutMs);
 
     const sendGetRequest = () => {
-      if (settled) return;
+      if (cmdSent || settled || dc.readyState !== "open") return;
+      cmdSent = true;
       bumpTimer(openTimeoutMs);
       try {
         const command = JSON.stringify({
@@ -342,6 +359,7 @@ export async function executeMobileRtcPutFile(
 
   return new Promise<boolean>((resolve) => {
     let settled = false;
+    let initSent = false;
     let uploadStarted = false;
     let stallTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -372,6 +390,12 @@ export async function executeMobileRtcPutFile(
     opts.signal?.addEventListener("abort", onAbort, { once: true });
     bumpTimer(openTimeoutMs);
 
+    const waitDrain = (threshold: number) =>
+      waitChannelBufferedBelow(dc, threshold, Math.max(idleTimeoutMs, MOBILE_WEBRTC_DC_PROGRESS_STALL_MS * 2), opts.signal, {
+        progressStallMs: opts.drainStallMs ?? Math.min(idleTimeoutMs, MOBILE_WEBRTC_DC_PROGRESS_STALL_MS),
+        onDrainProgress: () => bumpTimer(idleTimeoutMs),
+      });
+
     const streamChunks = async () => {
       if (uploadStarted || settled) return;
       uploadStarted = true;
@@ -382,15 +406,19 @@ export async function executeMobileRtcPutFile(
           const length = Math.min(WEBRTC_BIN_CHUNK_BYTES, totalBytes - off);
           const b64 = await source.readChunkBase64(off, length);
           if (settled || dc.readyState !== "open" || opts.signal?.aborted) return finish(false);
-          if (dc.bufferedAmount > MOBILE_WEBRTC_DC_HIGH_WATER) {
-            const drained = await waitChannelBufferedBelow(dc, MOBILE_WEBRTC_DC_LOW_WATER, idleTimeoutMs, opts.signal);
-            if (!drained || settled || dc.readyState !== "open") return finish(false);
+          while (!settled && dc.readyState === "open" && dc.bufferedAmount > MOBILE_WEBRTC_DC_HIGH_WATER) {
+            if (!(await waitDrain(MOBILE_WEBRTC_DC_LOW_WATER))) return finish(false);
           }
+          if (settled || dc.readyState !== "open" || opts.signal?.aborted) return finish(false);
           dc.sendBinary(b64, length);
           opts.traffic?.addBytes("webrtc-p2p", "tx", length);
           bumpTimer(idleTimeoutMs);
           sent += length;
           opts.onProgress?.(sent, totalBytes);
+        }
+        // Drain queued SCTP chunks before sending `eof` so slow WAN/cellular uploads never time out at 100%.
+        while (!settled && dc.readyState === "open" && dc.bufferedAmount > MOBILE_WEBRTC_DC_LOW_WATER) {
+          if (!(await waitDrain(MOBILE_WEBRTC_DC_LOW_WATER))) return finish(false);
         }
         if (settled || dc.readyState !== "open" || opts.signal?.aborted) return finish(false);
         const eofCmd = JSON.stringify({ type: "eof" });
@@ -403,7 +431,8 @@ export async function executeMobileRtcPutFile(
     };
 
     const sendPutHeader = () => {
-      if (settled) return;
+      if (initSent || settled || dc.readyState !== "open") return;
+      initSent = true;
       bumpTimer(openTimeoutMs);
       try {
         const command = JSON.stringify({ type: "put", token });

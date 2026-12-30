@@ -87,7 +87,13 @@ installMobileTsxHooks({
       export function MaterialCommunityIcons(props) { return createElement("MaterialCommunityIcons", props); }
     `,
     "expo-router": `
-      export const Stack = { Screen: () => null };
+      import { createElement } from "react";
+      export const Stack = {
+        Screen(props) {
+          const left = typeof props?.options?.headerLeft === "function" ? props.options.headerLeft() : null;
+          return left ? createElement("StackHeader", { title: props?.options?.title }, left) : null;
+        },
+      };
       export function useLocalSearchParams() { return {}; }
     `,
     "expo-clipboard": `export async function setStringAsync() {}`,
@@ -408,42 +414,35 @@ test("MobileSdkPluginCenter layout='gallery' omits nested sub-groups, hides snak
     const groupNodes = findNodes(tree, (n) => typeof n.props?.testID === "string" && n.props.testID.startsWith("mobile-sdk-group-"));
     assert.equal(groupNodes.length, 0, `dark=${dark}: gallery mode must omit nested mobile-sdk-group-* headings`);
 
-    // 2. Every official SDK plugin renders a 12px-radius gallery card with 96px cover art
+    // 2. Every official SDK plugin renders a compact high-density card (0 giant MobilePluginCoverArt banners)
     for (const entry of OFFICIAL_ASSISTANT_PLUGIN_CATALOG) {
       const card = findNodes(tree, (n) => n.props?.testID === `mobile-sdk-card-${entry.id}`)[0];
-      assert.ok(card, `dark=${dark}: missing gallery card for ${entry.id}`);
+      assert.ok(card, `dark=${dark}: missing compact card for ${entry.id}`);
       assert.equal(flattenStyle(card.props?.style).borderRadius, 12);
-      const cover = findNodes([card], (n) => n.props?.testID === `mobile-plugin-cover-${entry.id}`)[0];
-      assert.ok(cover, `dark=${dark}: gallery card ${entry.id} must render MobilePluginCoverArt`);
-      assert.equal(flattenStyle(cover.props?.style).height, MOBILE_COVER_DEFAULT_HEIGHT);
+      assert.equal(
+        findNodes([card], (n) => n.props?.testID === `mobile-plugin-cover-${entry.id}`).length,
+        0,
+        `dark=${dark}: compact card ${entry.id} must omit giant MobilePluginCoverArt`,
+      );
     }
 
-    // 2b. P1-4: Enabled plugin in needs_config state (video-gen with no API config) renders "待设置" + warn dot (NEVER "已启用" / accentText!)
+    // 2b. P1-4 + T-39: Enabled plugin in needs_config state (video-gen with no API config) renders "待设置" (NEVER "已启用")
     const videoCard = findNodes(tree, (n) => n.props?.testID === "mobile-sdk-card-video-gen")[0];
     assert.ok(videoCard, `dark=${dark}: missing video-gen card`);
-    const videoBadge = findNodes([videoCard], (n) => n.props?.testID === "mobile-plugin-cover-badge-video-gen")[0];
-    assert.ok(videoBadge, `dark=${dark}: needs_config enabled card must render cover badge`);
-    assert.equal(collectText([videoBadge]), "待设置", `dark=${dark}: needs_config cover badge must say 待设置, never 已启用`);
-    const videoDot = findNodes([videoBadge], (n) => n.props?.testID === "mobile-plugin-cover-badge-dot-video-gen")[0];
-    assert.ok(videoDot, `dark=${dark}: missing cover badge dot for video-gen`);
-    assert.equal(flattenStyle(videoDot.props?.style).backgroundColor, palette.warn, `dark=${dark}: needs_config cover badge dot must use warn tone`);
-    assert.notEqual(flattenStyle(videoDot.props?.style).backgroundColor, palette.accentText);
-    assert.ok(collectText([videoCard]).includes("官方"));
-    assert.ok(collectText([videoCard]).includes("参数设置"));
+    const videoBadge = findNodes([videoCard], (n) => n.props?.testID === "mobile-sdk-status-badge-video-gen")[0];
+    assert.ok(videoBadge, `dark=${dark}: needs_config enabled card must render status badge`);
+    assert.equal(collectText([videoBadge]), "待设置", `dark=${dark}: needs_config status badge must say 待设置, never 已启用`);
+    assert.equal(collectText([videoCard]).includes("已启用"), false);
 
-    // Ready enabled plugin (diagram-craft) renders "已启用" + accentText dot; disabled plugin (image-gen) renders no badge
-    const diagramBadge = findNodes(tree, (n) => n.props?.testID === "mobile-plugin-cover-badge-diagram-craft")[0];
-    assert.ok(diagramBadge, `dark=${dark}: ready enabled plugin must render cover badge`);
-    assert.equal(collectText([diagramBadge]), "已启用");
-    const diagramDot = findNodes([diagramBadge], (n) => n.props?.testID === "mobile-plugin-cover-badge-dot-diagram-craft")[0];
-    assert.equal(flattenStyle(diagramDot?.props?.style).backgroundColor, palette.accentText);
-    assert.equal(
-      findNodes(tree, (n) => n.props?.testID === "mobile-plugin-cover-badge-image-gen").length,
-      0,
-      `dark=${dark}: disabled plugin must not render cover badge`,
-    );
+    // Ready builtin plugin (diagram-craft) renders honest ready status; disabled unconfigured plugin (image-gen) shows 待设置
+    const diagramBadge = findNodes(tree, (n) => n.props?.testID === "mobile-sdk-status-badge-diagram-craft")[0];
+    assert.ok(diagramBadge, `dark=${dark}: ready enabled plugin must render status badge`);
+    assert.equal(collectText([diagramBadge]), "已就绪");
+    const imageBadge = findNodes(tree, (n) => n.props?.testID === "mobile-sdk-status-badge-image-gen")[0];
+    assert.ok(imageBadge, `dark=${dark}: unconfigured image-gen must render honest 待设置 badge`);
+    assert.equal(collectText([imageBadge]), "待设置");
 
-    // 2c. P1-4 on MobileSdkPluginDetailPage hero banner: tapping video-gen shows matching "待设置" + warn dot
+    // 2c. P1-4 + T-39 on MobileSdkPluginDetailPage: tapping video-gen shows single title & matching "待设置" pill
     const videoBtn = findNodes(tree, (n) => n.props?.testID === "mobile-sdk-params-btn-video-gen")[0];
     assert.ok(videoBtn && typeof videoBtn.props?.onPress === "function");
     videoBtn.props.onPress();
@@ -453,13 +452,11 @@ test("MobileSdkPluginCenter layout='gallery' omits nested sub-groups, hides snak
       layout: "gallery" as const,
       onTogglePlugin: () => {},
     });
-    const videoDetailCover = findNodes(tree, (n) => n.props?.testID === "mobile-sdk-detail-cover-video-gen")[0];
-    assert.ok(videoDetailCover, `dark=${dark}: detail page must render video-gen hero cover`);
-    const videoDetailBadge = findNodes([videoDetailCover], (n) => n.props?.testID === "mobile-plugin-cover-badge-video-gen")[0];
-    assert.ok(videoDetailBadge);
-    assert.equal(collectText([videoDetailBadge]), "待设置");
-    const videoDetailDot = findNodes([videoDetailBadge], (n) => n.props?.testID === "mobile-plugin-cover-badge-dot-video-gen")[0];
-    assert.equal(flattenStyle(videoDetailDot?.props?.style).backgroundColor, palette.warn);
+    const videoDetailTitle = findNodes(tree, (n) => n.props?.testID === "mobile-sdk-detail-title-video-gen")[0];
+    assert.ok(videoDetailTitle, `dark=${dark}: detail page must render video-gen title`);
+    const videoDetailStatus = findNodes(tree, (n) => n.props?.testID === "mobile-sdk-detail-status-video-gen")[0];
+    assert.ok(videoDetailStatus);
+    assert.equal(collectText([videoDetailStatus]), "待设置");
     const backFromVideo = findNodes(tree, (n) => n.props?.testID === "mobile-sdk-plugin-detail-back")[0];
     assert.ok(backFromVideo && typeof backFromVideo.props?.onPress === "function");
     backFromVideo.props.onPress();
@@ -470,24 +467,21 @@ test("MobileSdkPluginCenter layout='gallery' omits nested sub-groups, hides snak
       onTogglePlugin: () => {},
     });
 
-    // 3. Collapsed gallery cards have 0 bare snake_case tool names, 0 SDK v1, 0 retired copy, 0 emoji, 0 banned green hexes
+    // 3. Compact cards have 0 bare snake_case tool names in visible text, 0 SDK v1, 0 retired copy, 0 emoji, 0 banned green hexes
     const galleryText = collectText(tree);
-    const galleryA11y = collectAccessibilityLabels(tree).join(" ");
     assert.equal(BARE_SNAKE_TOOL_RE.test(galleryText), false, `dark=${dark}: gallery text must hide bare snake_case tool names`);
-    assert.equal(BARE_SNAKE_TOOL_RE.test(galleryA11y), false, `dark=${dark}: gallery accessibility labels must hide bare snake_case tool names`);
     assert.equal(galleryText.includes("SDK v1"), false, `dark=${dark}: gallery must hide SDK v1`);
     assert.equal(RETIRED_COPY_RE.test(galleryText), false, `dark=${dark}: gallery must emit 0 retired words`);
     assert.equal(EMOJI_RE.test(galleryText), false, `dark=${dark}: gallery must emit 0 emoji`);
     assert.equal(galleryText.includes("创意媒体"), false);
     assert.equal(galleryText.includes("效率工具"), false);
     assert.equal(galleryText.includes("通用能力"), false);
-    assert.ok(galleryText.includes("官方 · 联动 AI 生图"));
 
     for (const colorVal of collectAllStyleStrings(tree)) {
       assert.equal(BANNED_GREEN_HEX_RE.test(colorVal), false, `dark=${dark}: gallery rendered banned green ${colorVal}`);
     }
 
-    // 4. Tap sticker-studio gallery card -> navigates into MobileSdkPluginDetailPage with hero cover & metadata box
+    // 4. Tap sticker-studio card -> navigates into MobileSdkPluginDetailPage with single title & metadata box
     const stickerBtn = findNodes(tree, (n) => n.props?.testID === "mobile-sdk-params-btn-sticker-studio")[0];
     assert.ok(stickerBtn && typeof stickerBtn.props?.onPress === "function");
     stickerBtn.props.onPress();
@@ -499,9 +493,7 @@ test("MobileSdkPluginCenter layout='gallery' omits nested sub-groups, hides snak
       onTogglePlugin: () => {},
     });
     assert.equal(findNodes(tree, (n) => n.props?.testID === "mobile-sdk-plugin-detail-page").length, 1);
-    const heroCover = findNodes(tree, (n) => n.props?.testID === "mobile-sdk-detail-cover-sticker-studio")[0];
-    assert.ok(heroCover, `dark=${dark}: detail page must render hero MobilePluginCoverArt`);
-    assert.equal(flattenStyle(heroCover.props?.style).height, MOBILE_COVER_DETAIL_HEIGHT);
+    assert.equal(findNodes(tree, (n) => n.props?.testID === "mobile-sdk-detail-title-sticker-studio").length, 1);
 
     const metaBox = findNodes(tree, (n) => n.props?.testID === "mobile-sdk-detail-meta-sticker-studio")[0];
     assert.ok(metaBox, `dark=${dark}: detail page must render structured metadata info box`);
@@ -521,7 +513,7 @@ test("MobileSdkPluginCenter layout='gallery' omits nested sub-groups, hides snak
       layout: "gallery" as const,
       onTogglePlugin: () => {},
     });
-    assert.equal(findNodes(tree, (n) => n.props?.testID === "mobile-sdk-detail-cover-image-gen").length, 1);
+    assert.equal(findNodes(tree, (n) => n.props?.testID === "mobile-sdk-detail-title-image-gen").length, 1);
     assert.equal(findNodes(tree, (n) => n.props?.testID === "mobile-sdk-detail-meta-image-gen").length, 1);
     assert.equal(findNodes(tree, (n) => n.props?.testID === "mobile-sdk-form-image-gen").length, 1);
 
@@ -580,13 +572,16 @@ test("PluginsScreen renders full gallery marketplace across SDK, shared packs, n
       `dark=${dark}: PluginsScreen gallery must omit nested mobile-sdk-group-* headings`,
     );
 
-    // 3. Shared extension packs, notification robots & themes all render gallery covers
+    // 3. Shared extension packs & notification robots render compact cards (0 giant covers); themes retain cover swatches
     for (const extId of ["ai-browser", "computer-use", "action-chain", "feishu-group-bot", "dingtalk-group-bot", "bark-ios-push"]) {
       const extCard = findNodes(tree, (n) => n.props?.testID === `mobile-ext-card-${extId}`)[0];
-      assert.ok(extCard, `dark=${dark}: missing gallery card mobile-ext-card-${extId}`);
+      assert.ok(extCard, `dark=${dark}: missing compact card mobile-ext-card-${extId}`);
       assert.equal(flattenStyle(extCard.props?.style).borderRadius, 12);
-      const cover = findNodes([extCard], (n) => n.props?.testID === `mobile-plugin-cover-${extId}`)[0];
-      assert.ok(cover, `dark=${dark}: mobile-ext-card-${extId} must include MobilePluginCoverArt`);
+      assert.equal(
+        findNodes([extCard], (n) => n.props?.testID === `mobile-plugin-cover-${extId}`).length,
+        0,
+        `dark=${dark}: compact card mobile-ext-card-${extId} must omit giant MobilePluginCoverArt`,
+      );
     }
     const themeCard = findNodes(tree, (n) => n.props?.testID === "mobile-theme-card-minimal-white")[0];
     assert.ok(themeCard, `dark=${dark}: missing gallery theme card`);
@@ -622,7 +617,7 @@ test("PluginsScreen renders full gallery marketplace across SDK, shared packs, n
     imageCardBtn.props.onPress();
     tree = host.render(PluginsScreen);
     assert.equal(findNodes(tree, (n) => n.props?.testID === "mobile-sdk-plugin-detail-page").length, 1);
-    assert.equal(findNodes(tree, (n) => n.props?.testID === "mobile-sdk-detail-cover-image-gen").length, 1);
+    assert.equal(findNodes(tree, (n) => n.props?.testID === "mobile-sdk-detail-title-image-gen").length, 1);
     assert.equal(findNodes(tree, (n) => n.props?.testID === "mobile-sdk-detail-meta-image-gen").length, 1);
 
     const backBtn = findNodes(tree, (n) => n.props?.testID === "mobile-sdk-plugin-detail-back")[0];

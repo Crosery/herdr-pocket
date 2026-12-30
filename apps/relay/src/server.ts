@@ -106,7 +106,7 @@ import {
 import { VERSION } from "@herdr-pocket/update";
 import { Store, type PairCodeRow } from "./store.ts";
 import { authenticateRequest, sameViewer, canMutateTeaFederationConfig, readHttpBody as readBody, readHttpJson as readJson, safeEqual, toLegacyAuth } from "./httpAuth.ts";
-import { OfficialServerController, type OfficialServerOptions } from "./officialServerController.ts";
+import { OfficialServerController, type OfficialServerOptions } from "./officialServerController.ts"; import { OPAQUE_TENANT_DENIAL_MESSAGE, TenantAccessGuard } from "./tenantAccessGuard.ts"; import type { TenantId } from "./tenantIsolation.ts";
 import type { RelayBinaryPortalQueue } from "./binaryPortalQueue.ts";
 import { disposeStreamPortalQueues, ensureStreamBinaryPortalQueue, ensureStreamJsonPortalQueue, isJsonPortalFrameKeyframe, type RelayJsonPortalQueue } from "./portalJsonQueue.ts";
 import { cancelRelayHostGrace, disposeRelayHostGrace, handleRelayHostConnect, handleRelayHostDisconnect, recordRelayStreamParams } from "./hostResumeGrace.ts";
@@ -288,7 +288,7 @@ interface Conn {
   /** Stream frames not sent because this socket was too far behind (since the last one sent). */
   dropped?: number;
   /** Portal frames shed under low-water backpressure (reset with hysteresis once socket drains). */
-  portalDropped?: number;
+  portalDropped?: number; greetingQueue?: Array<{ data: string | Buffer; frameType: string; parsedEventKind?: string | null; bypassCompress?: boolean }>;
 }
 
 /** Number of consecutive missed heartbeats before the relay terminates a silent socket (tolerates 1 cellular hiccup). */
@@ -662,7 +662,7 @@ export class Relay {
   readonly memoryMesh: ReturnType<Store["memoryMesh"]>;
   readonly turnMailbox: ReturnType<Store["turnMailbox"]>;
   readonly tea: TeaStore;
-  readonly official: OfficialServerController;
+  readonly official: OfficialServerController; private tenantGuard!: TenantAccessGuard;
   private readonly teaFedRateLimiter: TeaFederationRateLimiter;
   private readonly teaFedPullLastAt = new Map<string, number>();
   private readonly teaFedPullInFlight = new Map<string, Promise<void>>();
@@ -767,7 +767,7 @@ export class Relay {
       dbPath: opts.dbPath,
     });
     this.tea = this.store.tea(sealer);
-    this.official = new OfficialServerController({ db: this.store.database(), getPublicUrl: (req) => req ? this.publicUrl(req) : (this.opts.publicUrl ?? "http://127.0.0.1"), authenticateLegacy: (req, url) => this.authenticate(req, url), callHost: (to, method, params, timeoutMs) => this.callHost(to, method, params, timeoutMs), ...opts.official });
+    this.official = new OfficialServerController({ db: this.store.database(), store: this.store, getPublicUrl: (req) => req ? this.publicUrl(req) : (this.opts.publicUrl ?? "http://127.0.0.1"), authenticateLegacy: (req, url) => this.authenticate(req, url), callHost: (to, method, params, timeoutMs) => this.callHost(to, method, params, timeoutMs), onDeviceEnrolled: (device) => { const d = this.decorate(device); this.broadcast({ type: "device", seq: ++this.seq, device: d }); return d; }, ...opts.official }); this.tenantGuard = new TenantAccessGuard({ tenants: this.official.tenants, oauth: this.official.oauth });
     this.teaFedRateLimiter = new TeaFederationRateLimiter(opts.federationRateLimitMax ? { maxRequests: opts.federationRateLimitMax } : undefined);
     this.unregisterTeaTools = registerTeaToolsRuntime(this.createTeaToolsRuntime());
     this.config = new ConfigStore(this.store, sealer, {
@@ -781,7 +781,7 @@ export class Relay {
     const getPluginConfig = (id: string) => this.config.getEffectivePluginConfig(id);
     this.assistantPluginRuntime = new AssistantPluginRuntime({
       mediaStore: this.assistantMediaStore, getPluginConfig, onToolOutcome: ev => this.pluginCapabilityLearner.recordPluginToolOutcome(ev),
-      fetchImpl: opts.pluginTestTransport?.fetchImpl, allowTestLoopbackOrigins: opts.pluginTestTransport?.origins,
+      fetchImpl: opts.pluginTestTransport?.fetchImpl, allowTestLoopbackOrigins: opts.pluginTestTransport?.origins, readUploadedAttachment: (id) => this.assistantAttachments.readForDownload(id),
     });
     this.pluginModelCatalog = new PluginModelCatalogService({
       store: this.store, getPluginConfig,
@@ -864,7 +864,7 @@ export class Relay {
     this.sideAssistant = this.buildSideAssistant(); this.wireSideAssistant();
     this.portalStreams = new PortalStreamManager({
       callHost: (to, method, params, timeoutMs, signal) => this.callHost(to, method, params, timeoutMs, signal),
-      isHostDevice: (deviceId) => this.store.getDevice(deviceId)?.kind === "host",
+      isHostDevice: (deviceId, caller) => this.store.getDevice(deviceId)?.kind === "host" && (!caller || this.tenantGuard.canAccessDevice(caller, deviceId)),
       isHostOnline: (deviceId) => this.hostConns.has(deviceId),
       isViewerValid: (viewerId) => viewerId === "admin" || Boolean(this.store.getDevice(viewerId)),
       onEvent: (ev) => this.events.record(ev), ...opts.portalStream,
@@ -895,7 +895,7 @@ export class Relay {
       onEvent: (level, msg, data) => { this.events.record({ kind: "assistant.feishu", level, msg, ...(data ? { data } : {}) }); },
     });
     this.feishuScenario = createRelayFeishuScenario({
-      store: this.store, config: this.config, assistant: this.assistant, feishuBridge: this.feishuBridge, socialProvisioner: this.socialProvisioner,
+      store: this.store, config: this.config, assistant: this.assistant, feishuBridge: this.feishuBridge, socialProvisioner: this.socialProvisioner, getSocialPhone: () => this.socialPhone,
       resolveArbiterLlm: () => opts.feishuArbiterLlm ?? opts.sideLlm ?? this.buildSubLlm() ?? this.buildLlm() ?? null,
       ...(opts.feishuExecutorLlm ? { resolveExecutorLlm: () => opts.feishuExecutorLlm! } : {}),
       ...(opts.feishuProbeModelCapability ? { probeModelCapability: opts.feishuProbeModelCapability } : {}),
@@ -1881,7 +1881,7 @@ export class Relay {
         });
       }
       const { device, token } = created;
-      this.paired.set(device.id, { id: this.invitationId(row), expiresAt: row.expiresAt });
+      this.paired.set(device.id, { id: this.invitationId(row), expiresAt: row.expiresAt }); this.official.bindPairedDeviceForOAuthCode(row.createdBy, device, token);
       const maker = row.createdBy === "admin" ? "admin" : row.createdBy ? (this.store.getDevice(row.createdBy)?.name ?? row.createdBy) : "setup code";
       this.log(`paired ${kind} "${device.name}" (${device.id})`);
       this.events.record({
@@ -2103,7 +2103,7 @@ export class Relay {
         sendError(res, 401, "unauthorized", "需要设备令牌");
         return;
       }
-      sendJson(res, 200, { devices: this.devices() });
+      sendJson(res, 200, { devices: this.devices(auth) });
       return;
     }
 
@@ -2114,7 +2114,7 @@ export class Relay {
         return;
       }
       const id = m[1]!;
-      if (!this.removeDevice(id, `revoked by ${auth === "admin" ? "admin" : auth.id}`)) {
+      if (!this.tenantGuard.canAccessDevice(auth, id) || !this.removeDevice(id, `revoked by ${auth === "admin" ? "admin" : auth.id}`)) {
         sendError(res, 404, "not_found", "没有这个设备");
         return;
       }
@@ -5733,9 +5733,9 @@ export class Relay {
 
   /** Deletes a device, drops its live connection(s) and tells everyone. */
   private removeDevice(id: string, why: string): boolean {
-    this.paired.delete(id);
+    const removedTenant = this.official.tenants.getDeviceTenant(id); this.paired.delete(id);
     if (!this.store.deleteDevice(id)) return false;
-    this.portalStreams.revokeDevice(id); cancelRelayHostGrace(this, id, (oldConn: Conn) => this.endStreams(oldConn));
+    this.official.tenants.deleteDeviceBinding(id); this.portalStreams.revokeDevice(id); cancelRelayHostGrace(this, id, (oldConn: Conn) => this.endStreams(oldConn));
     this.log(`removed ${id}: ${why}`);
     const hc = this.hostConns.get(id);
     if (hc) {
@@ -5758,7 +5758,7 @@ export class Relay {
     this.agents.delete(id);
     this.lastAcpHarnessesByDevice.delete(id);
     this.acpHarnessEmptyProbeAt.delete(id);
-    this.broadcast({ type: "device_removed", seq: ++this.seq, id });
+    this.broadcast({ type: "device_removed", seq: ++this.seq, id }, undefined, "all", removedTenant);
     return true;
   }
 
@@ -5982,17 +5982,15 @@ export class Relay {
   }
 
   private onConnection(ws: WebSocket, device: Device): void {
-    const conn: Conn = { ws, device: { ...device }, missedPongs: 0 };
     const deferGreeting = Boolean((ws as unknown as { _socket?: unknown })._socket);
-    const deferredInitFrames: ServerFrame[] = [];
-    let greetingQueued = deferGreeting;
+    const conn: Conn = { ws, device: { ...device }, missedPongs: 0, ...(deferGreeting ? { greetingQueue: [] } : {}) };
     let announceOnline = true;
     const hostGraceHooks = () => ({
       hostConns: this.hostConns, streams: this.streams, isClosing: () => this.closing,
       failPendingForHost: (id: string, c: Conn) => this.failPendingForHost(id, c),
       failPendingForCaller: (c: Conn) => this.failPendingForCaller(c),
       endStreams: (c: Conn, filter?: (s: { stream: string }) => boolean) => this.endStreams(c, filter),
-      sendFrame: (c: Conn, f: Record<string, unknown>) => { if (c === conn && greetingQueued) deferredInitFrames.push(f as ServerFrame); else this.send(c, f as ServerFrame); },
+      sendFrame: (c: Conn, f: Record<string, unknown>) => this.send(c, f as ServerFrame),
       syncHeartbeat: () => this.syncHeartbeat(), touchDevice: (id: string) => this.store.touch(id),
       recordEvent: (msg: string, id: string) => this.events.record({ kind: "device", msg, device: id }),
       finalizeOfflineBroadcast: (id: string, name: string) => {
@@ -6044,7 +6042,7 @@ export class Relay {
     ws.on("error", () => {});
 
     const sendGreeting = () => {
-      greetingQueued = false;
+      const queued = conn.greetingQueue; conn.greetingQueue = undefined;
       if (this.closing || conn.ws.readyState !== WebSocket.OPEN || !this.isActiveConn(conn)) return;
       const latestRel = this.releases.latestVersion();
       const relayStunUrls = this.relayStunUrls();
@@ -6055,8 +6053,8 @@ export class Relay {
         tutorialStatus: this.getTutorialStatus(), lifecycle: this.config.lifecycle(),
         uiState: this.getUiState(), device: this.decorate(conn.device), seq: this.seq,
       });
-      this.send(conn, { type: "snapshot", seq: this.seq, devices: this.devices(), agents: this.allAgents() });
-      for (const f of deferredInitFrames.splice(0)) this.send(conn, f);
+      this.send(conn, { type: "snapshot", seq: this.seq, devices: this.devices(conn.device), agents: this.allAgents(conn.device) });
+      if (queued) for (const q of queued) this.sendData(conn, q.data, q.frameType, q.parsedEventKind, q.bypassCompress);
     };
     // Yield past one full libuv poll turn on live TCP sockets so `101 Switching Protocols` flushes
     // independently of uncompressed `welcome`/`snapshot`/replayed subs and clients never miss them.
@@ -6235,6 +6233,7 @@ export class Relay {
       fail({ code: "bad_request", message: "stream_subscribe 需要 id、to、stream" });
       return;
     }
+    if (!this.tenantGuard.canAccessDevice(caller.device, frame.to)) { fail({ code: "forbidden", message: OPAQUE_TENANT_DENIAL_MESSAGE }); return; }
     if (this.viewerConns.has(frame.to)) {
       fail({ code: "forbidden", message: "只能订阅电脑端的流" });
       return;
@@ -6341,6 +6340,7 @@ export class Relay {
       fail({ code: "bad_request", message: "cannot call yourself through the relay" });
       return;
     }
+    if (!this.tenantGuard.canAccessDevice(caller.device, frame.to)) { fail({ code: "forbidden", message: OPAQUE_TENANT_DENIAL_MESSAGE }); return; }
     if (this.viewerConns.has(frame.to)) {
       fail({ code: "forbidden", message: "只能调用电脑端（host）" });
       return;
@@ -6500,14 +6500,12 @@ export class Relay {
     };
   }
 
-  private devices(): Device[] {
-    return this.store.listDevices().map((d) => this.decorate(d));
+  private devices(viewer?: Device | "admin"): Device[] {
+    const list = this.store.listDevices().map((d) => this.decorate(d)); return viewer ? this.tenantGuard.filterDevices(viewer, list) : list;
   }
-
-  private allAgents(): Agent[] {
-    const lists: Agent[][] = [];
-    let total = 0;
-    for (const list of this.agents.values()) {
+  private allAgents(viewer?: Device | "admin"): Agent[] {
+    const lists: Agent[][] = []; let total = 0;
+    for (const list of (viewer ? this.tenantGuard.filterAgentLists(viewer, this.agents) : this.agents.values())) {
       if (!list.length) continue;
       lists.push(list);
       total += list.length;
@@ -6548,12 +6546,12 @@ export class Relay {
     if (conn.ws.readyState === WebSocket.OPEN) this.sendData(conn, JSON.stringify(frame), frame.type, undefined, bypassCompress);
   }
 
-  private broadcast(frame: ServerFrame, exceptId?: string, audience: "all" | "viewers" = "all"): void {
+  private broadcast(frame: ServerFrame, exceptId?: string, audience: "all" | "viewers" = "all", knownTenant?: TenantId | null): void {
     // Encode only for a real recipient. For large audiences, share the bytes so
     // neither the relay nor ws repeatedly measures the same string.
     let data: string | Buffer | undefined;
     for (const c of this.allConns(audience)) {
-      if (c.device.id === exceptId) continue;
+      if (c.device.id === exceptId || !this.tenantGuard.canReceiveBroadcast(c.device, frame, knownTenant)) continue;
       if (data === undefined) {
         const text = JSON.stringify(frame);
         const devices = audience === "viewers" ? this.viewerConns.size : this.onlineDeviceCount();
@@ -6603,6 +6601,7 @@ export class Relay {
   /** Sends one encoded frame unless the socket is too far behind (`sendVerdict`). */
   private sendData(conn: Conn, data: string | Buffer, frameType: string, parsedEventKind?: string | null, bypassCompress?: boolean): void {
     if (conn.ws.readyState !== WebSocket.OPEN) return;
+    if (conn.greetingQueue) { if (conn.greetingQueue.length < 256) conn.greetingQueue.push({ data, frameType, parsedEventKind, bypassCompress }); return; }
     const limit = this.opts.connBufferBytes ?? DEFAULT_CONN_BUFFER_BYTES;
     const buffered = conn.ws.bufferedAmount;
     // Fast path: any UTF-16 code unit encodes to at most 3 UTF-8 bytes; only scan exact UTF-8 byte length near/above limit.

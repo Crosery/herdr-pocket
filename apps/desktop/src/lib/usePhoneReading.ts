@@ -16,7 +16,12 @@ export function usePhoneReading(ref: RefObject<HTMLElement | null>, key: string 
     if (!element || !key) return;
     const saved = assistantPhoneStore.get().scrollByKey[key];
     element.scrollTop = saved == null || saved < 0 ? element.scrollHeight : saved;
+    // The in-phone identity sheet temporarily hides the pane before unmount.
+    // A hidden element reports zero dimensions, not the reader’s position.
+    let position = element.scrollTop;
     const read = () => {
+      if (!element.clientHeight) return;
+      position = element.scrollTop;
       tail.current =
         element.scrollHeight - element.scrollTop - element.clientHeight <=
         parseFloat(getComputedStyle(element).fontSize) * 1.5;
@@ -28,7 +33,7 @@ export function usePhoneReading(ref: RefObject<HTMLElement | null>, key: string 
     element.addEventListener("scroll", read, { passive: true });
     return () => {
       element.removeEventListener("scroll", read);
-      saveAssistantPhoneScroll(key, tail.current ? -1 : element.scrollTop);
+      saveAssistantPhoneScroll(key, tail.current ? -1 : element.clientHeight ? element.scrollTop : position);
     };
   }, [key, ref]);
   useLayoutEffect(() => {

@@ -1,8 +1,7 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { AppState, Platform, Pressable, ScrollView, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import { router } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as Haptics from "expo-haptics";
 import * as Clipboard from "expo-clipboard";
@@ -10,10 +9,14 @@ import { parsePairInput } from "@herdr-pocket/protocol";
 import { Card, PageBackground, PairSuccess } from "../components/ui";
 import { PocketButton, PocketInput } from "../components/pocket";
 import { PocketKeyboardAvoidingView } from "../components/PocketKeyboardAvoidingView";
+import { MobileOfficialServerCard } from "../components/MobileOfficialServerCard";
 import { Mascot, Sparkle } from "../components/Mascot";
 import { usePalette } from "../theme/theme";
 import { fonts, space } from "../theme/tokens";
 import { completePairing, defaultDeviceName, friendlyError } from "../lib/session";
+import { resolvePairSuccessPresentation } from "../lib/mobilePairingMode";
+import { mobileRouter } from "../lib/routerReadiness";
+import { useSafeWindowDimensions } from "../lib/safeWindowDimensions";
 import { useSettings } from "../lib/store";
 
 const bare = (url: string) => url.replace(/^https?:\/\//i, "");
@@ -31,6 +34,8 @@ export default function ConnectScreen() {
 function ConnectionForm({reopen}:{reopen?:()=>void}) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
+  const { width, height } = useSafeWindowDimensions();
+  const compact = width <= 360 || height <= 720;
   const lastServer = useSettings((s) => s.lastServer);
   // One box takes a pair link, "server code", or just the code.
   const [input, setInput] = useState("");
@@ -40,7 +45,13 @@ function ConnectionForm({reopen}:{reopen?:()=>void}) {
   const [editName, setEditName] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [paired, setPaired] = useState(false);
+  const [pairedServer, setPairedServer] = useState<string | null>(null);
+  const paired = pairedServer !== null;
+  const pairSuccess = paired ? resolvePairSuccessPresentation(pairedServer) : null;
+  const redirectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => () => {
+    if (redirectTimerRef.current) clearTimeout(redirectTimerRef.current);
+  }, []);
   // An invite link copied from a chat or the invite page: offered as a one-tap connect.
   const [clip, setClip] = useState<{ server: string; code: string } | null>(null);
   const [clipDismissed, setClipDismissed] = useState<string | null>(null);
@@ -68,8 +79,11 @@ function ConnectionForm({reopen}:{reopen?:()=>void}) {
     try {
       await completePairing(srv, code, name);
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
-      setPaired(true);
-      setTimeout(() => router.replace("/"), 1200);
+      setPairedServer(srv);
+      if (redirectTimerRef.current) clearTimeout(redirectTimerRef.current);
+      redirectTimerRef.current = setTimeout(() => {
+        mobileRouter.replace("/");
+      }, 1200);
     } catch (e) {
       setError(friendlyError(e));
       Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => undefined);
@@ -96,17 +110,22 @@ function ConnectionForm({reopen}:{reopen?:()=>void}) {
         <ScrollView
           keyboardShouldPersistTaps="handled"
           // On iOS the demo link at the end stays clear of the home indicator; Android keeps its spacing.
-          contentContainerStyle={{ paddingTop: insets.top + space.xxl, paddingHorizontal: space.xl, paddingBottom: space.xxl + (Platform.OS === "ios" ? insets.bottom : 0), gap: space.xl }}
+          contentContainerStyle={{
+            paddingTop: insets.top + (compact ? space.md : space.xl),
+            paddingHorizontal: compact ? space.md : space.xl,
+            paddingBottom: space.xxl + (Platform.OS === "ios" ? insets.bottom : 0),
+            gap: compact ? space.md : space.lg,
+          }}
         >
           {reopen && <PocketButton variant="text" icon="arrow-left" disabled={busy || paired} onPress={reopen}>返回对话</PocketButton>}
-          <View style={{ alignItems: "center", gap: space.md }}>
-            <Mascot size={104} mood="default" />
+          <View style={{ alignItems: "center", gap: compact ? 6 : space.sm }}>
+            <Mascot size={compact ? 68 : 92} mood="default" />
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-              <Text style={{ fontFamily: fonts.cute, fontSize: 32, lineHeight: 42, color: p.ink }}>Atmamis</Text>
-              <Sparkle size={16} />
+              <Text style={{ fontFamily: fonts.cute, fontSize: compact ? 26 : 30, lineHeight: compact ? 32 : 38, color: p.ink }}>Atmamis</Text>
+              <Sparkle size={15} />
             </View>
-            <Text style={{ color: p.muted, textAlign: "center", lineHeight: 21 }}>
-              把每台电脑上的 agent 装进口袋{"\n"}随时看看它们在忙什么，需要你时马上回一句
+            <Text style={{ color: p.muted, textAlign: "center", fontSize: compact ? 12.5 : 13.5, lineHeight: 19 }}>
+              把每台电脑上的 Agent 装进口袋，随时查看与回复
             </Text>
           </View>
 
@@ -130,12 +149,30 @@ function ConnectionForm({reopen}:{reopen?:()=>void}) {
             </Card>
           ) : null}
 
-          <Card style={{ padding: space.xl, gap: space.md }}>
-            <Text style={{ fontFamily: fonts.bodyBold, color: p.ink, fontSize: 15 }}>连接这台手机</Text>
-            <Text style={{ color: p.muted, fontSize: 13.5, lineHeight: 20 }}>
-              扫一下已连上的手机里“设备 → 邀请设备”的二维码，或电脑上 <Text style={{ fontFamily: fonts.mono, color: p.ink, fontSize: 13 }}>hrp pair</Text> 显示的二维码，一步连上。新服务器就扫它启动时显示的二维码。收到邀请链接的话，直接点开它。
+          <Card style={{ padding: compact ? space.md : space.lg, gap: compact ? 10 : space.md }}>
+            <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <Text style={{ fontFamily: fonts.bodyBold, color: p.ink, fontSize: 15 }}>连接这台手机</Text>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="试用演示"
+                disabled={busy}
+                hitSlop={8}
+                onPress={() => pair("mock://demo", "DEMO")}
+                style={({ pressed }) => ({
+                  paddingHorizontal: 10,
+                  paddingVertical: 4,
+                  borderRadius: 999,
+                  backgroundColor: pressed ? p.surface3 : p.accentContainer,
+                  opacity: busy ? 0.5 : 1,
+                })}
+              >
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: p.accentText }}>试用演示</Text>
+              </Pressable>
+            </View>
+            <Text style={{ color: p.muted, fontSize: 13, lineHeight: 18.5 }}>
+              扫另一台设备或电脑 <Text style={{ fontFamily: fonts.mono, color: p.ink, fontSize: 12.5 }}>hrp pair</Text> 二维码，或粘贴邀请链接即可连上。
             </Text>
-            <PocketButton size="lg" icon="qrcode-scan" onPress={() => router.push("/scan")}>
+            <PocketButton size={compact ? "md" : "lg"} icon="qrcode-scan" onPress={() => mobileRouter.push("/scan")}>
               扫码配对
             </PocketButton>
 
@@ -233,12 +270,31 @@ function ConnectionForm({reopen}:{reopen?:()=>void}) {
             </PocketButton>
           </Card>
 
+          <MobileOfficialServerCard
+            serverUrl={useServer}
+            deviceName={name}
+            onSignedIn={(oauthSession, enrolled) => {
+              if (!server.trim() && oauthSession.serverUrl) {
+                setServer(oauthSession.serverUrl);
+                setEditServer(false);
+              }
+              if (enrolled) {
+                Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined);
+                setPairedServer(oauthSession.serverUrl || useServer);
+                if (redirectTimerRef.current) clearTimeout(redirectTimerRef.current);
+                redirectTimerRef.current = setTimeout(() => {
+                  mobileRouter.replace("/");
+                }, 1200);
+              }
+            }}
+          />
+
           <PocketButton variant="text" size="sm" onPress={() => pair("mock://demo", "DEMO")} disabled={busy} style={{ alignSelf: "center" }}>
             还没有服务器？先逛逛演示数据
           </PocketButton>
         </ScrollView>
       </PocketKeyboardAvoidingView>
-      {paired ? <PairSuccess sub="小羊开始帮你盯着啦" /> : null}
+      {pairSuccess ? <PairSuccess badge={pairSuccess.badge} title={pairSuccess.title} sub={pairSuccess.sub} /> : null}
     </PageBackground>
   );
 }

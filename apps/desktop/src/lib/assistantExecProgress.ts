@@ -7,6 +7,44 @@ export const DEFAULT_LIVE_FOOTER_LABEL = "正在思考并执行…";
 
 const TERSE_PLANNING_LABELS = new Set(["在想", "正在想", "正在思考", "正在思考…"]);
 
+// Only the generated running-title template is a tool identifier. Never search
+// within messages, arguments, thinking, or arbitrary labels for these names.
+const liveActions = new Map([
+  ["image_generate", "生成图片"],
+  ["image_edit", "编辑图片"],
+  ["image_prompt_refine", "完善图片描述"],
+  ["video_generate", "生成视频"],
+  ["video_job_status", "查看视频进度"],
+  ["video_storyboard", "整理视频分镜"],
+  ["web_search", "联网查找资料"],
+  ["fetch_webpage", "读取网页正文"],
+  ["read_file", "读取文件"],
+  ["list_files", "查看目录"],
+  ["recall_memories", "查找相关记忆"],
+  ["run_command", "运行命令"],
+]);
+
+function runningToolAction(title: string): string | null {
+  const match = /^执行 ([a-z][a-z0-9]*(?:_[a-z0-9]+)+)$/.exec(title);
+  return match ? liveActions.get(match[1]!) ?? "处理这项操作" : null;
+}
+
+export function describeAssistantBusyStatus(label: string): string {
+  if (!label.startsWith("正在执行 ") || !label.endsWith("…")) return label;
+  const batch = /^正在执行 ([1-9][0-9]*) 项操作…$/.exec(label);
+  if (batch) return `正在处理 ${batch[1]} 项操作…`;
+  const action = runningToolAction(label.slice("正在".length, -1));
+  return action ? `正在${action}…` : label;
+}
+
+function liveStepTitle(step: AssistantTraceStep, format: (title: string) => string): string {
+  if (step.kind === "tool" && step.status === "running") {
+    const action = runningToolAction(step.title);
+    if (action) return action;
+  }
+  return format(step.title);
+}
+
 /**
  * Returns true when `traceSteps` already carries chronological inline thinking segments
  * (`kind === "thinking"`). Callers suppress the legacy squashed top `item.thinking` block
@@ -69,7 +107,7 @@ export function normalizeLivePlanningLabel(busyLabel?: string | null): string {
   if (!clean || TERSE_PLANNING_LABELS.has(clean)) {
     return DEFAULT_LIVE_PLANNING_LABEL;
   }
-  return clean;
+  return describeAssistantBusyStatus(clean);
 }
 
 /**
@@ -80,7 +118,7 @@ export function normalizeLiveFooterLabel(busyLabel?: string | null): string {
   if (!clean || clean === "在想" || clean === "正在想") {
     return DEFAULT_LIVE_FOOTER_LABEL;
   }
-  return clean;
+  return describeAssistantBusyStatus(clean);
 }
 
 /**
@@ -252,7 +290,7 @@ export function buildAssistantActivityGroupRow(
         continue;
       }
 
-      const label = formatStep(st.title);
+      const label = liveStepTitle(st, formatStep);
       const meta = inferAssistantStepToolMeta(label, st.kind);
       const isRunning = st.status === "running";
       const isError = st.status === "error";
@@ -450,7 +488,7 @@ export function resolveAssistantExecChainState(params: {
       isPlanningGap: false,
       open,
       title: `正在执行第 ${totalCount} 步`,
-      preview: params.formatStep(runningStep.title),
+      preview: liveStepTitle(runningStep, params.formatStep),
       showTailPlanningStep: false,
       tailPlanningLabel: "",
     };

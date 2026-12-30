@@ -67,6 +67,7 @@ describe("HarmonyOS / Mobile H5 smart prioritized search (Space -> Title -> Mess
         title: "排查扫码支付超时",
         space: "酒馆",
         status: "blocked",
+        interaction: { kind: "permission", source: "terminal", prompt: "确认超时重试？" },
         updatedAt: 1_700_000_200_000,
       }),
       makeAgent({

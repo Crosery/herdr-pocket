@@ -38,6 +38,11 @@ function body(raw: string, roster: boolean): unknown {
 // to one line per reader, even for long-running sessions with large tool results.
 const MAX_HISTORY_BYTES = 64 * 1024 * 1024;
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
+/** Bounded yield cadence & wall-clock budget so large Antigravity transcripts never block the Node event loop. */
+const HISTORY_YIELD_LINES = 64;
+const HISTORY_READ_BUDGET_MS = 120;
+/** Negative/partial cache TTL (ms) when a child lacks `role`/`parentCall` and local transcript stat has not changed. */
+const PARTIAL_CACHE_TTL_MS = 15_000;
 const MAX_PENDING_CALLS = 256;
 const REWRITTEN_STEPS = 64; // Uniflo Antigravity Links.assigned ring size
 const NON_RESULTS = new Set(['USER_INPUT', 'SYSTEM_MESSAGE', 'ERROR_MESSAGE', 'CHECKPOINT', 'CONVERSATION_HISTORY', 'DIRECTORY_RULES', 'EPHEMERAL_MESSAGE']);
@@ -100,7 +105,11 @@ function historyReader(wanted: Set<string>) {
   return { read, metadata };
 }
 
-async function readHistory(parent: string, source: string, wanted: Set<string>): Promise<Metadata | undefined> {
+async function readHistory(
+  parent: string,
+  source: string,
+  wanted: Set<string>,
+): Promise<{ metadata: Metadata; statSig: string } | undefined> {
   const id = parent.slice('antigravity:'.length);
   if (!/^[a-zA-Z0-9_-]+$/.test(id) || !isAbsolute(source)) return;
   const root = join(homedir(), '.gemini');
@@ -111,6 +120,7 @@ async function readHistory(parent: string, source: string, wanted: Set<string>):
   if (canonical !== join(await realpath(root), rel)) return;
   const before = await lstat(canonical);
   if (!before.isFile() || before.size > MAX_HISTORY_BYTES || !before.size) return;
+  const statSig = `${before.ino}:${before.mtimeMs}:${before.size}`;
   const file = await open(canonical, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
     const stat = await file.stat();
@@ -118,6 +128,8 @@ async function readHistory(parent: string, source: string, wanted: Set<string>):
     const reader = historyReader(wanted);
     const pieces: Buffer[] = [];
     let size = 0;
+    let linesSinceYield = 0;
+    const deadline = performance.now() + HISTORY_READ_BUDGET_MS;
     for await (const block of file.createReadStream({ autoClose: false, end: stat.size - 1 })) {
       const bytes = block as Buffer;
       for (let start = 0; start < bytes.length;) {
@@ -125,25 +137,43 @@ async function readHistory(parent: string, source: string, wanted: Set<string>):
         const part = bytes.subarray(start, end < 0 ? bytes.length : end);
         size += part.length;
         // Never continue pairing across an unreadable gap in the call queue.
-        if (size > MAX_LINE_BYTES) return;
+        if (size > MAX_LINE_BYTES) return { metadata: reader.metadata, statSig };
         if (end < 0) { pieces.push(part); break; }
         if (size) {
           const line = pieces.length ? Buffer.concat([...pieces, part], size) : part;
-          if (!reader.read(parse(line.toString('utf8')))) return;
+          if (!reader.read(parse(line.toString('utf8')))) return { metadata: reader.metadata, statSig };
+          linesSinceYield += 1;
+          if (linesSinceYield >= HISTORY_YIELD_LINES) {
+            linesSinceYield = 0;
+            if (performance.now() >= deadline) return { metadata: reader.metadata, statSig };
+            await new Promise<void>((resolve) => setImmediate(resolve));
+          }
         }
         pieces.length = size = 0;
         start = end + 1;
       }
-      if (reader.metadata.size === wanted.size) break;
+      if (reader.metadata.size === wanted.size || performance.now() >= deadline) break;
     }
-    if (size && reader.metadata.size < wanted.size && !reader.read(parse(Buffer.concat(pieces, size).toString('utf8')))) return;
-    return reader.metadata;
+    if (size && reader.metadata.size < wanted.size && performance.now() < deadline && !reader.read(parse(Buffer.concat(pieces, size).toString('utf8')))) {
+      return { metadata: reader.metadata, statSig };
+    }
+    return { metadata: reader.metadata, statSig };
   } finally { await file.close(); }
 }
 
+async function statSourceSig(source: string | undefined): Promise<string | undefined> {
+  if (!source || !isAbsolute(source)) return undefined;
+  try {
+    const st = await lstat(source);
+    return st.isFile() ? `${st.ino}:${st.mtimeMs}:${st.size}` : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export class AntigravityWorkerIdentity {
-  private cache = new Map<string, { children: string; metadata: Metadata }>();
-  private pending = new Map<string, { signature: string; result: Promise<Metadata> }>();
+  private cache = new Map<string, { children: string; complete: boolean; statSig?: string; at: number; metadata: Metadata }>();
+  private pending = new Map<string, { signature: string; result: Promise<{ metadata: Metadata; statSig?: string }> }>();
   private waiting: Array<(acquired: boolean) => void> = [];
   private readers = 0;
   private generation = 0;
@@ -155,17 +185,17 @@ export class AntigravityWorkerIdentity {
     for (const wake of this.waiting.splice(0)) wake(false);
   }
 
-  private async readWhenReady(generation: number, read: () => Promise<Metadata>): Promise<Metadata> {
+  private async readWhenReady<T>(generation: number, read: () => Promise<T>, empty: T): Promise<T> {
     if (this.readers >= CONCURRENT_PARENTS) {
       const acquired = await new Promise<boolean>(resolve => this.waiting.push(resolve));
-      if (!acquired) return new Map();
+      if (!acquired) return empty;
     } else {
       this.readers++;
     }
     try {
-      if (generation !== this.generation) return new Map();
+      if (generation !== this.generation) return empty;
       const result = await read();
-      return generation === this.generation ? result : new Map();
+      return generation === this.generation ? result : empty;
     } finally {
       const next = this.waiting.shift();
       if (next) next(true); // Hand the slot directly to the next distinct parent.
@@ -182,12 +212,27 @@ export class AntigravityWorkerIdentity {
     let metadata: Metadata | undefined;
     while (generation === this.generation) {
       const cached = this.cache.get(parent);
-      if (cached?.children === signature) { metadata = cached.metadata; break; }
+      if (cached?.children === signature) {
+        if (cached.complete) {
+          metadata = cached.metadata;
+          break;
+        }
+        const now = Date.now();
+        if (cached.statSig && now - cached.at < PARTIAL_CACHE_TTL_MS) {
+          // For partial/negative local transcript caches, reuse only while the local transcript stat signature is unchanged.
+          const currentSource = await getSource?.().catch(() => undefined);
+          const currentSig = currentSource ? await statSourceSig(currentSource) : undefined;
+          if (currentSig && currentSig === cached.statSig) {
+            metadata = cached.metadata;
+            break;
+          }
+        }
+      }
       const current = this.pending.get(parent);
       if (current) {
         const result = await current.result.catch(() => undefined);
         if (current.signature !== signature) continue;
-        metadata = result;
+        metadata = result?.metadata;
         break;
       }
       // Keep at most one cache's worth of running + queued parent reads. At
@@ -196,17 +241,19 @@ export class AntigravityWorkerIdentity {
         await this.pending.values().next().value!.result.catch(() => undefined);
         continue;
       }
-      const result = this.readWhenReady(generation, () => this.collect(parent, local, get, getSource));
+      const result = this.readWhenReady(generation, () => this.collect(parent, local, get, getSource), { metadata: new Map() });
       this.pending.set(parent, { signature, result });
       try {
-        const snapshot = await result.catch(() => undefined);
+        const collected = await result.catch(() => undefined);
+        const snapshot = collected?.metadata;
         metadata = snapshot;
-        if (snapshot && generation === this.generation && local.every(child => {
-          const match = snapshot.get(child.key);
-          return match?.role && match.parentCall && (!child.parentCall || child.parentCall === match.parentCall);
-        })) {
+        if (snapshot && generation === this.generation) {
+          const complete = local.every(child => {
+            const match = snapshot.get(child.key);
+            return Boolean(match?.role && match.parentCall && (!child.parentCall || child.parentCall === match.parentCall));
+          });
           this.cache.delete(parent);
-          this.cache.set(parent, { children: signature, metadata: snapshot });
+          this.cache.set(parent, { children: signature, complete, statSig: collected?.statSig, at: Date.now(), metadata: snapshot });
           if (this.cache.size > PARENT_CACHE) this.cache.delete(this.cache.keys().next().value!);
         }
       } finally {
@@ -223,13 +270,15 @@ export class AntigravityWorkerIdentity {
     });
   }
 
-  private async collect(parent: string, children: SubSession[], get: (path: string) => Promise<Page>, getSource?: () => Promise<string | undefined>): Promise<Metadata> {
+  private async collect(parent: string, children: SubSession[], get: (path: string) => Promise<Page>, getSource?: () => Promise<string | undefined>): Promise<{ metadata: Metadata; statSig?: string }> {
     const wanted = new Set(children.map(r => r.key));
     const calls = new Map<string, Identity>();
     const links = new Map<string, string>();
     const source = await getSource?.().catch(() => undefined);
-    const roster = (source && await readHistory(parent, source, wanted).catch(() => undefined)) || new Map<string, Identity>();
-    if (children.every(c => roster.get(c.key)?.role)) return roster;
+    const history = source ? await readHistory(parent, source, wanted).catch(() => undefined) : undefined;
+    const roster = history?.metadata || new Map<string, Identity>();
+    const statSig = history?.statSig ?? (source ? await statSourceSig(source) : undefined);
+    if (children.every(c => roster.get(c.key)?.role)) return { metadata: roster, statSig };
     const invalid = new Set<string>();
     const link = (key: string, call: string) => {
       if (links.has(key) && links.get(key) !== call) invalid.add(key);
@@ -271,6 +320,6 @@ export class AntigravityWorkerIdentity {
       const task = calls.get(call);
       if (task && !invalid.has(key)) roster.set(key, { ...task, role: task.role ?? roster.get(key)?.role });
     }
-    return roster;
+    return { metadata: roster, statSig };
   }
 }

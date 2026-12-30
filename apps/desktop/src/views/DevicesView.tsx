@@ -33,6 +33,8 @@ export function DevicesView({
   const directMeta = liveStore.use((s) => s.directMeta);
   const hostProbeRttMs = liveStore.use((s) => s.hostProbeRttMs);
   const relayRttMs = liveStore.use((s) => s.rttMs);
+  const link = liveStore.use((s) => s.link);
+  const relayOnline = link === "online";
   const myId = settingsStore.use((s) => s.deviceId);
   const localHostId = useLocalHostDeviceId();
   const [inviteOpen, setInviteOpen] = useState(false);
@@ -46,8 +48,8 @@ export function DevicesView({
   const [confirmRemove, setConfirmRemove] = useState<Device | null>(null);
 
   const { desktop, mobile, desktopOnlineCount, mobileOnlineCount } = useMemo(
-    () => partitionDevices(devicesMap, { myId, localHostId }),
-    [devicesMap, myId, localHostId],
+    () => partitionDevices(devicesMap, { myId, localHostId, relayOnline, directMap }),
+    [devicesMap, directMap, localHostId, myId, relayOnline],
   );
   const hostDevices = useMemo(
     () => desktop.map((item) => item.device).filter((d) => d.kind === "host"),
@@ -55,6 +57,8 @@ export function DevicesView({
   );
   const { byHost: metricsByHost, refreshHost: refreshHostMetrics } = useHostMetricsPoller(hostDevices, {
     enabled: !remotePortal,
+    relayOnline,
+    directMap,
   });
   const totalCount = desktop.length + mobile.length;
 
@@ -71,7 +75,7 @@ export function DevicesView({
 
   const handleOpenRemoteDesktop = useCallback(
     async (host: Device) => {
-      if (!host.online || launchingRemoteHostId === host.id) return;
+      if (launchingRemoteHostId === host.id) return;
       setLaunchingRemoteHostId(host.id);
       try {
         const res = await openPortalSurface(host.id, buildDirectRemoteDesktopOpenParams(host));
@@ -88,8 +92,13 @@ export function DevicesView({
   const probeAll = async () => {
     setProbing(true);
     try {
-      const onlineHosts = Object.values(devicesMap).filter((d) => d.kind === "host" && d.online);
-      await Promise.all([measureRelayRtt(4_000), ...onlineHosts.map((h) => measureHostRtt(h.id, 4_000))]);
+      const onlineHosts = Object.values(devicesMap).filter(
+        (d) => d.kind === "host" && (Boolean(directMap[d.id]) || (relayOnline && d.online)),
+      );
+      await Promise.all([
+        ...(relayOnline ? [measureRelayRtt(4_000)] : []),
+        ...onlineHosts.map((h) => measureHostRtt(h.id, 4_000)),
+      ]);
     } finally {
       setProbing(false);
     }
@@ -99,17 +108,24 @@ export function DevicesView({
     const d = item.device;
     const isHost = d.kind === "host";
     const count = isHost ? agentsMap[d.id]?.filter((a) => !a.isShell).length ?? 0 : 0;
-    const online = d.online || Boolean(item.mergedViewer?.online);
+    const hasDirect = isHost && Boolean(directMap[d.id]);
+    const hostReachable = isHost && (hasDirect || (relayOnline && d.online));
+    const relayDisconnectedCard = !relayOnline && !hasDirect;
+    const online = isHost ? hostReachable : relayOnline && (d.online || Boolean(item.mergedViewer?.online));
     const isDesktopViewer = !isHost && /控制端|desktop|桌面/i.test(item.roleLabel) && !/手机/.test(item.roleLabel);
     const Icon = isHost ? Laptop : isDesktopViewer ? Monitor : Smartphone;
     const roleTone = item.isLocalHost ? "mint" : item.isExecutionHost ? "lav" : "neutral";
     const transport = isHost ? describeHostTransport(directMap[d.id], directMeta[d.id]) : null;
     const shownRtt = isHost
-      ? (directMap[d.id] ? (directMeta[d.id]?.rttMs ?? hostProbeRttMs[d.id] ?? null) : (hostProbeRttMs[d.id] ?? relayRttMs ?? null))
+      ? hasDirect
+        ? (directMeta[d.id]?.rttMs ?? hostProbeRttMs[d.id] ?? null)
+        : relayOnline
+          ? (hostProbeRttMs[d.id] ?? relayRttMs ?? null)
+          : null
       : null;
     const latInfo = classifyLatency(shownRtt);
-    const metricsEntry = isHost && d.online ? metricsByHost[d.id] : undefined;
-    const metricsExpanded = Boolean(isHost && d.online && expandedMetricsHostIds[d.id]);
+    const metricsEntry = hostReachable || (relayDisconnectedCard && expandedMetricsHostIds[d.id]) ? metricsByHost[d.id] : undefined;
+    const metricsExpanded = Boolean((hostReachable || relayDisconnectedCard) && expandedMetricsHostIds[d.id]);
     const openingRemote = launchingRemoteHostId === d.id;
     return (
       <PocketCard key={d.id}>
@@ -129,6 +145,8 @@ export function DevicesView({
                       {transport.shortLabel}{typeof shownRtt === "number" ? ` · ${shownRtt}ms` : ""}
                     </span>
                   </PocketBadge>
+                ) : relayDisconnectedCard ? (
+                  <PocketBadge tone="warn">连接已断开 · 状态未知</PocketBadge>
                 ) : (
                   <PocketBadge tone={online ? "mint" : "neutral"} pulse={online}>
                     {online ? "在线" : "离线"}
@@ -145,12 +163,12 @@ export function DevicesView({
                   .filter(Boolean)
                   .join(" · ")}
               </div>
-              {isHost && d.online ? <HostMetricsSummaryStrip entry={metricsEntry} /> : null}
+              {hostReachable ? <HostMetricsSummaryStrip entry={metricsEntry} /> : null}
             </div>
           </div>
 
           <div className="device-actions">
-            {isHost && d.online ? (
+            {hostReachable ? (
               <>
                 <PocketButton
                   size="sm"
@@ -187,6 +205,7 @@ export function DevicesView({
           {metricsExpanded ? (
             <HostMetricsDetailPanel
               entry={metricsEntry}
+              disconnected={relayDisconnectedCard}
               onRefresh={() => refreshHostMetrics(d.id)}
             />
           ) : null}
@@ -196,16 +215,18 @@ export function DevicesView({
   };
 
   const h5 = isH5Web();
+  const headerSub = relayOnline
+    ? `桌面运行载体 ${desktopOnlineCount}/${desktop.length} · 移动控制端 ${mobileOnlineCount}/${mobile.length}${typeof relayRttMs === "number" ? ` · 中继 ${relayRttMs} ms` : ""}`
+    : desktopOnlineCount > 0
+      ? `桌面运行载体 ${desktopOnlineCount}/${desktop.length} 直连在线 · 中继已断开`
+      : `与服务器连接已断开，状态未知（共 ${totalCount} 台已配对设备）`;
   return (
     <div className="main-scroll">
       <div style={{ maxWidth: 960, margin: "0 auto" }} className="stack">
         <div className="between wrap" style={{ gap: 10, flexWrap: "wrap" }}>
           <div style={{ flex: "1 1 220px", minWidth: 0 }}>
             <h2 className="cute-font" style={{ margin: 0, fontSize: fs(26) }}>设备管理</h2>
-            <div className="faint">
-              桌面运行载体 {desktopOnlineCount}/{desktop.length} · 移动控制端 {mobileOnlineCount}/{mobile.length}
-              {typeof relayRttMs === "number" ? ` · 中继 ${relayRttMs} ms` : ""}
-            </div>
+            <div className="faint">{headerSub}</div>
           </div>
           <div className="row wrap" style={{ gap: 8 }}>
             <PocketButton variant="ghost" disabled={probing} onClick={() => void probeAll()}>

@@ -30,6 +30,7 @@ import {
 import type { DesktopAssistantPluginMap } from "../lib/assistant";
 import {
   resolvePluginAutoReuseState,
+  type AssistantModelContextLike,
   type AssistantPluginConfigWithReuse,
 } from "../lib/pluginZeroBurdenHelper";
 import { PocketSwitch } from "./PocketUI";
@@ -89,6 +90,8 @@ export interface SdkPluginGalleryCardProps {
   entry: OfficialAssistantPluginCatalogEntry;
   plugins: DesktopAssistantPluginMap;
   savedCfg?: AssistantPluginConfigWithReuse;
+  assistantContext?: AssistantModelContextLike | null;
+  dirtySinceVerification?: boolean;
   showCategoryChip: boolean;
   onSelect: (entry: OfficialAssistantPluginCatalogEntry) => void;
   rowRef?: (node: HTMLElement | null) => void;
@@ -98,15 +101,17 @@ export function SdkPluginGalleryCard({
   entry,
   plugins,
   savedCfg,
+  assistantContext,
+  dirtySinceVerification = false,
   showCategoryChip,
   onSelect,
   rowRef,
 }: SdkPluginGalleryCardProps) {
   const enabled = plugins[entry.id] === true;
   const readiness = resolveAssistantPluginReadiness(entry, enabled, savedCfg, plugins);
-  const autoReuse = resolvePluginAutoReuseState(savedCfg, entry.configFields);
-  const showCardReuse = autoReuse.autoReusing && savedCfg?.health?.state !== "error";
-  const builtinLabel = builtinCapabilityLabel(entry, readiness);
+  const autoReuse = resolvePluginAutoReuseState({ ...(savedCfg ?? {}), assistantContext, dirtySinceVerification }, entry.configFields);
+  const showCardReuse = (autoReuse.autoReusing || autoReuse.readinessState === "inheritable") && savedCfg?.health?.state !== "error";
+  const statusLine = builtinCapabilityLabel(entry, readiness) || (showCardReuse ? autoReuse.badgeLabel : autoReuse.readinessLabel);
   const { label: catLabel, Icon: CatIcon } = galleryCategoryChipFor(entry);
   const actionLabel = galleryActionLabelFor(enabled, readiness.state);
   const coverBadge = enabled ? (readiness.state === "needs_config" ? "待设置" : "已启用") : null;
@@ -146,9 +151,9 @@ export function SdkPluginGalleryCard({
           <BadgeCheck size={13.5} className="mkt-card-verified" aria-hidden="true" />
         </div>
         <div className="mkt-card-meta">{metaLine}</div>
-        {builtinLabel || showCardReuse ? (
-          <div className="mkt-capability-status" data-testid={builtinLabel ? undefined : `sdk-plugin-auto-reuse-badge-${entry.id}`}>
-            {builtinLabel || autoReuse.badgeLabel}
+        {statusLine ? (
+          <div className="mkt-capability-status" data-testid={showCardReuse ? `sdk-plugin-auto-reuse-badge-${entry.id}` : undefined}>
+            {statusLine}
           </div>
         ) : null}
         <p className="mkt-card-desc" title={entry.summaryZh}>
@@ -181,6 +186,8 @@ export interface SdkPluginMasterDetailRowProps {
   entry: OfficialAssistantPluginCatalogEntry;
   plugins: DesktopAssistantPluginMap;
   savedCfg?: AssistantPluginConfigWithReuse;
+  assistantContext?: AssistantModelContextLike | null;
+  dirtySinceVerification?: boolean;
   isActive: boolean;
   onSelect: (entry: OfficialAssistantPluginCatalogEntry) => void;
   rowRef?: (node: HTMLElement | null) => void;
@@ -190,6 +197,8 @@ export function SdkPluginMasterDetailRow({
   entry,
   plugins,
   savedCfg,
+  assistantContext,
+  dirtySinceVerification = false,
   isActive,
   onSelect,
   rowRef,
@@ -197,8 +206,8 @@ export function SdkPluginMasterDetailRow({
   const Icon = SDK_ICON_MAP[entry.icon] ?? Blocks;
   const enabled = plugins[entry.id] === true;
   const readiness = resolveAssistantPluginReadiness(entry, enabled, savedCfg, plugins);
-  const autoReuse = resolvePluginAutoReuseState(savedCfg, entry.configFields);
-  const showRowReuse = autoReuse.autoReusing && savedCfg?.health?.state !== "error";
+  const autoReuse = resolvePluginAutoReuseState({ ...(savedCfg ?? {}), assistantContext, dirtySinceVerification }, entry.configFields);
+  const showRowReuse = (autoReuse.autoReusing || autoReuse.readinessState === "inheritable") && savedCfg?.health?.state !== "error";
   const depText = (entry.requires ?? [])
     .map((depId) => `联动 ${getOfficialAssistantPluginMeta(depId)?.nameZh ?? depId}`)
     .filter((depLabel) => !entry.summaryZh.includes(depLabel))
@@ -245,6 +254,8 @@ export interface SdkPluginCatalogRowProps {
   entry: OfficialAssistantPluginCatalogEntry;
   plugins: DesktopAssistantPluginMap;
   savedCfg?: AssistantPluginConfigWithReuse;
+  assistantContext?: AssistantModelContextLike | null;
+  dirtySinceVerification?: boolean;
   isSelected: boolean;
   serverConnected: boolean;
   savingKey: string | null;
@@ -257,6 +268,8 @@ export function SdkPluginCatalogRow({
   entry,
   plugins,
   savedCfg,
+  assistantContext,
+  dirtySinceVerification = false,
   isSelected,
   serverConnected,
   savingKey,
@@ -267,8 +280,8 @@ export function SdkPluginCatalogRow({
   const Icon = SDK_ICON_MAP[entry.icon] ?? Blocks;
   const enabled = plugins[entry.id] === true;
   const readiness = resolveAssistantPluginReadiness(entry, enabled, savedCfg, plugins);
-  const autoReuse = resolvePluginAutoReuseState(savedCfg, entry.configFields);
-  const showCatalogReuse = autoReuse.autoReusing && savedCfg?.health?.state !== "error";
+  const autoReuse = resolvePluginAutoReuseState({ ...(savedCfg ?? {}), assistantContext, dirtySinceVerification }, entry.configFields);
+  const showCatalogReuse = (autoReuse.autoReusing || autoReuse.readinessState === "inheritable") && savedCfg?.health?.state !== "error";
   const depNames = (entry.requires ?? [])
     .map((depId) => `联动 ${getOfficialAssistantPluginMeta(depId)?.nameZh ?? depId}`)
     .filter((depLabel) => !entry.summaryZh.includes(depLabel));

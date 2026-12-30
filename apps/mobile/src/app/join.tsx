@@ -2,7 +2,8 @@
 import { useEffect, useState } from "react";
 import { View } from "react-native";
 import { Text } from "react-native-paper";
-import { router, useLocalSearchParams } from "expo-router";
+import { useLocalSearchParams } from "expo-router";
+import { mobileRouter as router } from "../lib/routerReadiness";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import * as Haptics from "expo-haptics";
 import type { Device, JoinRequest } from "@herdr-pocket/protocol";
@@ -10,15 +11,14 @@ import { Card, PageBackground } from "../components/ui";
 import { PocketButton, PocketSpinner } from "../components/pocket";
 import { Mascot } from "../components/Mascot";
 import { usePalette } from "../theme/theme";
-import { fonts, space } from "../theme/tokens";
+import { fonts, radius, space } from "../theme/tokens";
 import { answerJoinRequest, getJoinRequest, normalizeServer } from "../lib/relay";
 import { loadToken } from "../lib/auth";
-import { isMockServer } from "../lib/mock";
-import { friendlyError } from "../lib/session";
+import { friendlyError, signOut } from "../lib/session";
+import { resolveJoinRequestGuard } from "../lib/mobilePairingMode";
 import { useSettings } from "../lib/store";
 
 const PLATFORM: Record<string, string> = { darwin: "macOS", linux: "Linux", win32: "Windows", android: "Android", ios: "iOS" };
-const bare = (url: string) => url.replace(/^https?:\/\//i, "");
 
 export default function JoinScreen() {
   const p = usePalette();
@@ -31,12 +31,12 @@ export default function JoinScreen() {
 
   const theirs = params.server ? normalizeServer(String(params.server)) : null;
   const id = params.id ? String(params.id) : null;
-  // In demo mode any join QR is accepted so the flow can be tried.
-  const sameServer = !!mine && !!theirs && (isMockServer(mine) || theirs === mine);
+  const guard = resolveJoinRequestGuard(mine, theirs, id);
+  const allowed = guard.kind === "allow";
+  const isDemo = guard.kind === "allow" && guard.isDemo;
 
   useEffect(() => {
-    if (!mine || !theirs || !id) return;
-    if (!sameServer) return;
+    if (!mine || !theirs || !id || !allowed) return;
     let cancelled = false;
     (async () => {
       try {
@@ -49,10 +49,10 @@ export default function JoinScreen() {
     return () => {
       cancelled = true;
     };
-  }, [mine, theirs, id, sameServer]);
+  }, [mine, theirs, id, allowed]);
 
   async function answer(allow: boolean) {
-    if (!mine || !id) return;
+    if (!mine || !id || !allowed) return;
     setBusy(allow ? "allow" : "deny");
     setError(null);
     try {
@@ -72,10 +72,24 @@ export default function JoinScreen() {
   const center = { flex: 1, alignItems: "center" as const, justifyContent: "center" as const, padding: space.xxl, gap: space.md };
 
   let problem: { title: string; body: string; action?: { label: string; go: () => void } } | null = null;
-  if (!theirs || !id) problem = { title: "这个二维码不完整", body: "让对方重新显示一次二维码。" };
-  else if (!mine) problem = { title: "这台手机还没连上", body: "先把这台手机连到服务器，才能让别的设备加入。", action: { label: "去连接", go: () => router.replace("/connect") } };
-  else if (!sameServer) problem = { title: "不是同一个服务器", body: `这个二维码属于 ${bare(theirs)}，这台手机连的是 ${bare(mine)}。` };
-  else if (error && !req) problem = { title: "没找到这个加入请求", body: error };
+  if (guard.kind === "invalid" || guard.kind === "mismatch") {
+    problem = { title: guard.title, body: guard.body };
+  } else if (guard.kind === "unpaired") {
+    problem = { title: guard.title, body: guard.body, action: { label: guard.actionLabel, go: () => router.replace("/connect") } };
+  } else if (guard.kind === "demo_blocks_real_join") {
+    problem = {
+      title: guard.title,
+      body: guard.body,
+      action: {
+        label: guard.actionLabel,
+        go: () => {
+          void signOut().then(() => router.replace("/connect"));
+        },
+      },
+    };
+  } else if (error && !req) {
+    problem = { title: "没找到这个加入请求", body: error };
+  }
 
   if (problem) {
     return (
@@ -96,10 +110,30 @@ export default function JoinScreen() {
     return (
       <PageBackground>
         <View style={center}>
+          {isDemo ? (
+            <View
+              style={{
+                backgroundColor: p.accentContainer,
+                borderWidth: 1,
+                borderColor: p.accentBorder,
+                borderRadius: radius.pill,
+                paddingHorizontal: space.md,
+                paddingVertical: space.xs,
+              }}
+            >
+              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: p.accentText }}>演示模式 · 本地模拟</Text>
+            </View>
+          ) : null}
           <Mascot mood="yay" size={150} />
-          <Text style={{ fontFamily: fonts.cute, fontSize: 26, lineHeight: 34, color: p.ink, textAlign: "center" }}>“{joined.name}”加入啦</Text>
+          <Text style={{ fontFamily: fonts.cute, fontSize: 26, lineHeight: 34, color: p.ink, textAlign: "center" }}>
+            {isDemo ? `已模拟接入「${joined.name}」` : `“${joined.name}”加入啦`}
+          </Text>
           <Text style={{ color: p.muted, textAlign: "center", lineHeight: 21 }}>
-            {joined.kind === "host" ? "它上线后，上面的 agent 会出现在列表里。" : "那台设备已经可以看到你的 agent 了。"}
+            {isDemo
+              ? "这是演示模式内的本地模拟设备，不会连接真实电脑或手机。"
+              : joined.kind === "host"
+                ? "它上线后，上面的 agent 会出现在列表里。"
+                : "那台设备已经可以看到你的 agent 了。"}
           </Text>
           <PocketButton size="lg" block onPress={done} style={{ marginTop: space.md }}>
             完成
@@ -125,8 +159,24 @@ export default function JoinScreen() {
     <PageBackground>
       <View style={{ flex: 1, justifyContent: "center", padding: space.xl, gap: space.lg }}>
         <View style={{ alignItems: "center", gap: space.sm }}>
+          {isDemo ? (
+            <View
+              style={{
+                backgroundColor: p.accentContainer,
+                borderWidth: 1,
+                borderColor: p.accentBorder,
+                borderRadius: radius.pill,
+                paddingHorizontal: space.md,
+                paddingVertical: space.xs,
+              }}
+            >
+              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: p.accentText }}>演示模式 · 本地模拟</Text>
+            </View>
+          ) : null}
           <Mascot mood="hello" size={96} />
-          <Text style={{ fontFamily: fonts.cute, fontSize: 24, lineHeight: 32, color: p.ink }}>让它加入吗？</Text>
+          <Text style={{ fontFamily: fonts.cute, fontSize: 24, lineHeight: 32, color: p.ink }}>
+            {isDemo ? "模拟接入这台演示设备？" : "让它加入吗？"}
+          </Text>
         </View>
         <Card style={{ flexDirection: "row", alignItems: "center", gap: space.md, padding: space.lg }}>
           <View style={{ width: 48, height: 48, borderRadius: 24, backgroundColor: host ? p.lavenderContainer : p.accentContainer, alignItems: "center", justifyContent: "center" }}>
@@ -140,13 +190,16 @@ export default function JoinScreen() {
           </View>
         </Card>
         <Text style={{ color: p.muted, lineHeight: 21, textAlign: "center" }}>
-          {host ? "允许后，这台电脑上的 agent 会出现在你的列表里，也能被你的其他设备查看和操作。" : "允许后，那台设备能查看和操作你所有电脑上的 agent。"}
-          {"\n"}只允许你自己正在操作的设备。
+          {isDemo
+            ? "仅用于演示模式内预览设备接入流程，不会连接任何真实设备。"
+            : host
+              ? "允许后，这台电脑上的 agent 会出现在你的列表里，也能被你的其他设备查看和操作。\n只允许你自己正在操作的设备。"
+              : "允许后，那台设备能查看和操作你所有电脑上的 agent。\n只允许你自己正在操作的设备。"}
         </Text>
         {error ? <Text style={{ color: p.error, textAlign: "center" }}>{error}</Text> : null}
         <View style={{ gap: space.sm }}>
           <PocketButton size="lg" loading={busy === "allow"} disabled={!!busy} onPress={() => answer(true)}>
-            允许加入
+            {isDemo ? "模拟接入" : "允许加入"}
           </PocketButton>
           <PocketButton variant="ghost" loading={busy === "deny"} disabled={!!busy} onPress={() => answer(false)}>
             拒绝

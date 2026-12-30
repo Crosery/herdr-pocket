@@ -160,75 +160,77 @@ export function extractTerminalChoicePrompt(choiceLines: string[]): string | und
  */
 export function findOpenQuestionToolCallWithId(events: ConvEvent[]): OpenQuestionToolCall | null {
   if (!events.length) return null;
-  const asyncCallIds = new Set<string>();
-  for (const ev of events) {
-    if (ev.kind === "tool_call" && ev.call_id && isAsyncQuestionToolName(ev.name)) {
-      asyncCallIds.add(ev.call_id);
-    }
-  }
 
-  const answeredCallIds = new Set<string>();
-  for (const ev of events) {
-    if (ev.kind === "tool_result" && ev.call_id) {
-      const isAsyncResult = asyncCallIds.has(ev.call_id) || isAsyncQuestionToolName(ev.name);
-      if (isAsyncResult && !ev.is_error && isAsyncQuestionAcceptedOutput(ev.output)) {
-        continue;
-      }
-      answeredCallIds.add(ev.call_id);
+  // Track open question calls chronologically (oldest -> newest) so reusing a `call_id`
+  // in a later turn is NEVER falsely closed by an earlier turn's `tool_result`, and
+  // settling an earlier interleaved async question leaves newer open async calls intact.
+  const openStack: OpenQuestionToolCall[] = [];
+  const dropSyncCalls = () => {
+    for (let i = openStack.length - 1; i >= 0; i -= 1) {
+      if (!openStack[i]!.isAsync) openStack.splice(i, 1);
     }
-  }
+  };
 
-  let open: OpenQuestionToolCall | null = null;
   for (const ev of events) {
     if (ev.kind === "tool_call" && isSupportedQuestionToolName(ev.name)) {
-      if (ev.call_id && answeredCallIds.has(ev.call_id)) {
-        open = null;
-        continue;
-      }
+      dropSyncCalls();
       const parsed = parseAskQuestionInput(ev.input);
       if (parsed.questions.length > 0) {
         const isAsync = isAsyncQuestionToolName(ev.name);
-        open = {
+        openStack.push({
           callId: ev.call_id || ev.id,
           questions: parsed.questions,
           ...(isAsync ? { isAsync: true } : {}),
-        };
+        });
       }
     } else if (ev.kind === "tool_result") {
-      if (open) {
-        const matchesCallId = Boolean(ev.call_id && ev.call_id === open.callId);
-        const matchesToolName = Boolean(ev.name && isSupportedQuestionToolName(ev.name));
-        const matchesAsyncReceipt =
-          Boolean(open.isAsync) &&
-          !ev.is_error &&
-          (matchesCallId || (Boolean(ev.name) && isAsyncQuestionToolName(ev.name))) &&
-          isAsyncQuestionAcceptedOutput(ev.output);
-        if (matchesAsyncReceipt) {
+      if (openStack.length === 0 || ev.partial) continue;
+      let matchIdx = -1;
+      if (ev.call_id) {
+        matchIdx = openStack.findIndex((c) => c.callId === ev.call_id);
+      }
+      if (matchIdx >= 0) {
+        const target = openStack[matchIdx]!;
+        if (target.isAsync && !ev.is_error && isAsyncQuestionAcceptedOutput(ev.output)) {
           continue;
         }
-        if (
-          matchesCallId ||
-          matchesToolName ||
-          isAskQuestionResultOutput(ev.output, open.questions)
-        ) {
-          open = null;
+        openStack.splice(matchIdx, 1);
+        continue;
+      }
+      // Fallback for drifted or call_id-less results: match newest compatible open call.
+      for (let i = openStack.length - 1; i >= 0; i -= 1) {
+        const cand = openStack[i]!;
+        const matchesToolName = Boolean(ev.name && isSupportedQuestionToolName(ev.name));
+        if (cand.isAsync) {
+          if (!ev.call_id && ev.name && isAsyncQuestionToolName(ev.name)) {
+            if (!ev.is_error && isAsyncQuestionAcceptedOutput(ev.output)) break;
+            openStack.splice(i, 1);
+            break;
+          }
+          continue;
+        }
+        if (matchesToolName || isAskQuestionResultOutput(ev.output, cand.questions)) {
+          openStack.splice(i, 1);
+          break;
         }
       }
     } else if (ev.kind === "user_message") {
-      open = null;
+      if (!ev.synthetic) openStack.length = 0;
+    } else if (ev.kind === "turn_start") {
+      openStack.length = 0;
+    } else if (ev.kind === "turn_end") {
+      dropSyncCalls();
     } else if (
       ev.kind === "assistant_message" ||
       ev.kind === "reasoning" ||
       (ev.kind === "tool_call" && !isSupportedQuestionToolName(ev.name))
     ) {
-      if (!open?.isAsync) {
-        // The model already resumed thinking, replying, or calling another tool after a sync ask.
-        open = null;
-      }
+      // The model already resumed thinking, replying, or calling another tool after a sync ask.
+      dropSyncCalls();
     }
   }
 
-  return open;
+  return openStack.at(-1) ?? null;
 }
 
 export function findOpenQuestionToolCall(events: ConvEvent[]): ParsedQuestionItem[] {

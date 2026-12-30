@@ -26,12 +26,26 @@ import {
 /** Maximum automatic surface rebuilds before a live frame sequence resumes. */
 export const PORTAL_FREEZE_MAX_AUTO_REBUILDS = 3;
 
+/** Truthful banner copy when zero frames have ever painted (never claim static previous frame). */
+export const PORTAL_AWAITING_FIRST_FRAME_COPY = {
+  title: "首帧尚未到达",
+  detail: "暂未收到有效画面帧，正在尝试拉取首帧或切换图片流",
+} as const;
+
+/** Truthful, user-friendly banner copy when transport is alive but no new frame has arrived yet. */
+export const PORTAL_CAPTURE_STALLED_COPY = {
+  title: "画面没更新，正在恢复…",
+  detail: "连接在线，等待新画面返回，先保留当前画面",
+} as const;
+
 export interface FreezeBannerState {
   cause: PortalFreezeCause;
   title: string;
   detail: string;
   stalledMs: number;
   surfaceEpoch: number;
+  awaitingFirstFrame?: boolean;
+  captureStalled?: boolean;
 }
 
 export interface PortalFreezeWatchCallbacks {
@@ -95,6 +109,7 @@ export class PortalFreezeWatch {
   private framesAtLastRebuild = 0;
   private activeBanner: FreezeBannerState | null = null;
   private startedAtMs: number;
+  private captureStalledSinceMs = 0;
 
   constructor(opts: {
     portalId: string;
@@ -129,6 +144,7 @@ export class PortalFreezeWatch {
     this.lastRenderedAtMs = t;
     this.lastPacketAtMs = Math.max(this.lastPacketAtMs, t);
     this.encoderFramesAdvancedAtMs = 0;
+    this.captureStalledSinceMs = 0;
     // A PiP recovery requests one still via portal.frame. Clear the visible
     // warning on that paint, but only a subsequent paint proves continued flow.
     if (this.renderedFrames > this.framesAtLastRebuild + 1) this.consecutiveAutoRebuilds = 0;
@@ -144,15 +160,37 @@ export class PortalFreezeWatch {
     this.encoderFramesAdvancedAtMs = 0;
   }
 
-  /** Called when a host `portal_heartbeat` confirms the stream is alive & idle. */
-  recordHeartbeat(nowMs = Date.now()): void {
-    this.lastPulseAtMs = Math.max(this.lastPulseAtMs, Math.floor(nowMs));
+  /**
+   * Called when a host `portal_heartbeat` arrives.
+   * Only confirmed static idle (`idle !== false && !captureStalled`) suppresses freeze detection;
+   * a heartbeat signaling an in-flight blocked capture marks `captureStalled` instead of faking healthy idle.
+   */
+  recordHeartbeat(
+    nowMs = Date.now(),
+    hb?: { idle?: boolean; captureStalled?: boolean; captureStalledMs?: number },
+  ): void {
+    const t = Math.floor(nowMs);
+    if (hb && (hb.captureStalled === true || hb.idle === false)) {
+      if (this.captureStalledSinceMs === 0) this.captureStalledSinceMs = t;
+      return;
+    }
+    this.captureStalledSinceMs = 0;
+    this.lastPulseAtMs = Math.max(this.lastPulseAtMs, t);
   }
 
-  /** Called when a 1Hz host `portal_pulse` telemetry message arrives. */
+  /**
+   * Called when a 1Hz host `portal_pulse` telemetry message arrives.
+   * Transport-alive pulses with `captureStalled: true` or `captureHealthy: false` NEVER suppress
+   * stall detection — only confirmed healthy/unchanged pulses (or legacy pulses lacking health flags) do.
+   */
   recordPulse(pulse: PortalPulseMessage, nowMs = Date.now()): void {
     const t = Math.floor(nowMs);
-    this.lastPulseAtMs = t;
+    if (pulse.captureStalled === true || pulse.captureHealthy === false) {
+      if (this.captureStalledSinceMs === 0) this.captureStalledSinceMs = t;
+    } else {
+      this.captureStalledSinceMs = 0;
+      this.lastPulseAtMs = t;
+    }
     if (pulse.encoderFrames > this.lastPulseEncoderFrames) {
       this.lastPulseEncoderFrames = pulse.encoderFrames;
       if (pulse.encoderFrames > this.renderedFrames && this.encoderFramesAdvancedAtMs === 0) {
@@ -178,11 +216,22 @@ export class PortalFreezeWatch {
     this.encoderFramesAdvancedAtMs = 0;
     this.lastInputAtMs = 0;
     this.consecutiveAutoRebuilds = 0;
+    this.captureStalledSinceMs = 0;
     this.startedAtMs = t;
     if (this.activeBanner !== null) {
       this.activeBanner = null;
       this.callbacks.onBannerChange?.(null);
     }
+  }
+
+  /** Resets timers cleanly when the stage returns from a hidden/backgrounded tab. */
+  noteVisibilityResume(nowMs = Date.now()): void {
+    const t = Math.floor(nowMs);
+    this.lastRenderedAtMs = t;
+    this.lastPulseAtMs = Math.max(this.lastPulseAtMs, t);
+    this.encoderFramesAdvancedAtMs = 0;
+    this.captureStalledSinceMs = 0;
+    if (this.renderedFrames === 0) this.startedAtMs = t;
   }
 
   /** Resets watchdog state cleanly after an explicit user-triggered reconnect click. */
@@ -195,6 +244,7 @@ export class PortalFreezeWatch {
     this.lastPacketAtMs = 0;
     this.lastInputAtMs = 0;
     this.encoderFramesAdvancedAtMs = 0;
+    this.captureStalledSinceMs = 0;
     this.startedAtMs = t;
     if (this.activeBanner !== null) {
       this.activeBanner = null;
@@ -237,6 +287,7 @@ export class PortalFreezeWatch {
       this.encoderFramesAdvancedAtMs > 0 &&
       this.lastPacketAtMs < this.encoderFramesAdvancedAtMs;
 
+    const captureStalled = this.captureStalledSinceMs > 0 && sinceRender >= PORTAL_FREEZE_QUIET_MS;
     let cause: PortalFreezeCause | null = null;
     if (packetsAfterRender && sinceRender >= PORTAL_FREEZE_NOT_DRAWN_MS) {
       cause = "not_drawn";
@@ -246,10 +297,11 @@ export class PortalFreezeWatch {
     ) {
       cause = "video_lost";
     } else if (
-      sinceRender >= PORTAL_FREEZE_QUIET_MS &&
-      (this.lastPulseAtMs === 0 ||
-        t - this.lastPulseAtMs >= PORTAL_FREEZE_QUIET_MS ||
-        this.lastInputAtMs > this.lastRenderedAtMs)
+      captureStalled ||
+      (sinceRender >= PORTAL_FREEZE_QUIET_MS &&
+        (this.lastPulseAtMs === 0 ||
+          t - this.lastPulseAtMs >= PORTAL_FREEZE_QUIET_MS ||
+          this.lastInputAtMs > this.lastRenderedAtMs))
     ) {
       cause = "quiet";
     } else if (this.renderedFrames === 0 && t - this.startedAtMs >= PORTAL_FREEZE_QUIET_MS) {
@@ -270,10 +322,15 @@ export class PortalFreezeWatch {
       };
     }
 
+    const awaitingFirstFrame = this.renderedFrames === 0 && !packetsAfterRender;
     let rebuilt = false;
     const rebuildCooldownMs =
       PORTAL_FREEZE_AUTO_RECOVER_MS * (1 << Math.min(2, this.consecutiveAutoRebuilds));
+    // While host explicitly reports a single-flight capture blocked in flight after first paint,
+    // keep the slow bridge calm (show truthful stall banner & block blind clicks without storming rebuilds).
+    const allowAutoRebuild = !(captureStalled && this.renderedFrames > 0);
     if (
+      allowAutoRebuild &&
       this.consecutiveAutoRebuilds < PORTAL_FREEZE_MAX_AUTO_REBUILDS &&
       sinceRender >= rebuildCooldownMs &&
       (this.lastAutoRebuildAtMs === 0 || t - this.lastAutoRebuildAtMs >= rebuildCooldownMs)
@@ -290,32 +347,45 @@ export class PortalFreezeWatch {
       this.emitLog(
         "surface_rebuild",
         "warn",
-        `auto-rebuild surfaceEpoch=${this.surfaceEpoch} attempt=${this.consecutiveAutoRebuilds} cause=${cause} stalledMs=${sinceRender}`,
+        `auto-rebuild surfaceEpoch=${this.surfaceEpoch} attempt=${this.consecutiveAutoRebuilds} cause=${cause}${awaitingFirstFrame ? " awaitingFirstFrame=1" : ""} stalledMs=${sinceRender}`,
         t,
         cause,
       );
-      // Recreating a canvas cannot repair a missing video stream. Renegotiate
-      // image delivery on that subscription, even if no decoder was ever fed.
+      // Recreating a canvas cannot repair a missing video stream or zero-first-frame blackout.
+      // Renegotiate image delivery on that subscription, even if no decoder was ever fed.
       this.callbacks.onRebuildSurface?.(this.surfaceEpoch, cause, {
-        type: "config", keyframe: true, ...(cause === "video_lost" ? { videoCodecs: [] } : {}),
+        type: "config",
+        keyframe: true,
+        ...(cause === "video_lost" || awaitingFirstFrame ? { videoCodecs: [] } : {}),
       });
     }
 
-    const copy = PORTAL_FREEZE_BANNER_COPY[cause];
+    const copy =
+      awaitingFirstFrame && cause === "quiet"
+        ? PORTAL_AWAITING_FIRST_FRAME_COPY
+        : captureStalled && cause === "quiet"
+          ? PORTAL_CAPTURE_STALLED_COPY
+          : PORTAL_FREEZE_BANNER_COPY[cause];
     const nextBanner: FreezeBannerState = {
       cause,
       title: copy.title,
       detail: copy.detail,
       stalledMs: sinceRender,
       surfaceEpoch: this.surfaceEpoch,
+      ...(awaitingFirstFrame ? { awaitingFirstFrame: true } : {}),
+      ...(captureStalled ? { captureStalled: true } : {}),
     };
     const changed =
       !this.activeBanner ||
       this.activeBanner.cause !== nextBanner.cause ||
-      this.activeBanner.surfaceEpoch !== nextBanner.surfaceEpoch;
+      this.activeBanner.surfaceEpoch !== nextBanner.surfaceEpoch ||
+      Boolean(this.activeBanner.awaitingFirstFrame) !== Boolean(nextBanner.awaitingFirstFrame) ||
+      Boolean(this.activeBanner.captureStalled) !== Boolean(nextBanner.captureStalled);
     this.activeBanner = nextBanner;
     if (changed) {
-      this.emitLog("freeze", "warn", `freeze detected cause=${cause} stalledMs=${sinceRender}`, t, cause);
+      if (!rebuilt) {
+        this.emitLog("freeze", "warn", `freeze detected cause=${cause}${awaitingFirstFrame ? " awaitingFirstFrame=1" : ""}${captureStalled ? " captureStalled=1" : ""} stalledMs=${sinceRender}`, t, cause);
+      }
       this.callbacks.onBannerChange?.(nextBanner);
     }
 

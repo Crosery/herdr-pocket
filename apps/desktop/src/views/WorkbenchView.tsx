@@ -33,6 +33,11 @@ import {
   PocketPptxViewer,
 } from "../components/FilePreviewRenderers";
 import { BrowserFindBar } from "../components/BrowserFindBar";
+import {
+  DISCONNECTED_REBIND_TARGET_CHANGED_MSG, DISCONNECTED_SAVE_NO_CANDIDATE_MSG,
+  DISCONNECTED_SAVE_REBIND_AVAILABLE_MSG, isDisconnectedAgentFileError, validateExplicitRebindTarget,
+} from "./detachedFileDraftRecovery";
+import { DetachedFileRebindModal, DetachedFileRecoveryBanner, useDetachedFileRecovery } from "./DetachedFileRecovery";
 import { BrowserParityMoreMenu, BrowserParityToolbar } from "../components/BrowserParityToolbar";
 import { BrowserTabIndexStrip } from "../components/BrowserTabIndexStrip";
 import {
@@ -101,6 +106,7 @@ import {
   shouldShowTextTruncationNotice,
   shouldUseRichCodeLines,
 } from "../lib/fileFullLoad";
+import { shouldSkipFileViewerReset, type LoadedFileInfo } from "../lib/fileViewerGuard";
 import {
   decodeBase64Fast,
   estimatePdfPages,
@@ -184,6 +190,9 @@ import {
   useBrowserSpaces,
   type BrowserSpace,
 } from "../lib/browserSpaces";
+import { dirtyFilePanesStore, setDirtyFilePaneState, type DirtyFilePaneEntry } from "../shell/dirtyFilePanes";
+import { fileAbsPath, normalizeFilePath } from "../shell/fileTabDedupe";
+export { dirtyFilePanesStore, setDirtyFilePaneState, type DirtyFilePaneEntry };
 import { openFileTab, openSettingsFrame, openWebTab, shellStore, updateResolvedFilePanePath } from "../shell/shellStore";
 import { useWindowHidden } from "../lib/layout";
 import { endWorkspaceDrag, startWorkspaceDrag } from "../lib/fileDrag";
@@ -264,10 +273,11 @@ function toFileUrl(filePath: string): string {
   return `file://${norm.startsWith("/") ? "" : "/"}${encodeURI(norm)}`;
 }
 
-function fileError(e: unknown): string {
+function fileError(e: unknown, opts?: { agentDisconnected?: boolean }): string {
   const err = e as RelayError;
   if (err?.code === "unsupported") return "这台电脑的 atma 后台版本太旧，暂不支持该文件操作：在那台电脑上运行 atma update。";
   if (err?.code === "forbidden") return err.message || "这个文件可能含有密钥（如 .env、私钥），为了安全禁止操作。";
+  if (isDisconnectedAgentFileError(err, opts)) return DISCONNECTED_SAVE_NO_CANDIDATE_MSG;
   if (err?.code === "not_found") return "找不到了：可能已被删除或改名，刷新文件树再试。";
   if (err?.code === "conflict") return err.message || "文件已被外部修改，请先重新加载或选择覆盖保存。";
   if (err?.code === "bad_request") return err.message || "这个路径不能这样操作。";
@@ -609,43 +619,6 @@ export interface FileEditEligibility {
   writeTransport?: FileWriteTransport | null;
 }
 
-export interface DirtyFilePaneEntry {
-  paneId: string;
-  title: string;
-  path: string;
-  saveEdit?: () => Promise<boolean> | void;
-}
-
-/** Reactive registry of open file panes containing unsaved edits (powers tab dots & close guards). */
-export const dirtyFilePanesStore = createStore<Record<string, DirtyFilePaneEntry>>({});
-
-export function setDirtyFilePaneState(
-  paneId: string,
-  entry: Omit<DirtyFilePaneEntry, "paneId"> | null,
-): void {
-  dirtyFilePanesStore.set((prev) => {
-    const existing = prev[paneId];
-    if (!entry) {
-      if (!existing) return prev;
-      const next = { ...prev };
-      delete next[paneId];
-      return next;
-    }
-    if (
-      existing &&
-      existing.title === entry.title &&
-      existing.path === entry.path &&
-      existing.saveEdit === entry.saveEdit
-    ) {
-      return prev;
-    }
-    return {
-      ...prev,
-      [paneId]: { paneId, ...entry },
-    };
-  });
-}
-
 export function shouldAutoEnterDirectEdit(opts: {
   canEdit: boolean;
   defaultPreview: boolean;
@@ -882,20 +855,20 @@ export function applyEditorTabIndent(
 
 function openTab(tab: WbTab, opts?: { fromAgentKey?: string }): void {
   wb.set((s) => {
-    const same = s.tabs.find((t) => (t.kind === "file" && tab.kind === "file" ? t.agent === tab.agent && t.path === tab.path : false));
+    const incomingAbs = tab.kind === "file" ? fileAbsPath(tab.path, tab.absPath) : undefined;
+    const same = s.tabs.find((t) => {
+      if (t.kind !== "file" || tab.kind !== "file") return false;
+      const existingAbs = fileAbsPath(t.path, t.absPath);
+      if (existingAbs && incomingAbs && existingAbs !== incomingAbs) return false;
+      if (t.agent === tab.agent && normalizeFilePath(t.path) === normalizeFilePath(tab.path)) return true;
+      return Boolean(incomingAbs && existingAbs === incomingAbs && (t.agent === tab.agent || t.agent.split("/")[0] === tab.agent.split("/")[0]));
+    });
     const targetId = same ? same.id : tab.id;
     const nextTabs = same
       ? s.tabs.map((t) => {
           if (t.id !== same.id || t.kind !== "file" || tab.kind !== "file") return t;
-          const next = {
-            ...t,
-            ...(tab.absPath ? { absPath: tab.absPath } : {}),
-            ...(tab.line !== undefined ? { line: tab.line } : {}),
-            ...(tab.endLine !== undefined ? { endLine: tab.endLine } : {}),
-          };
-          if (tab.line !== undefined && tab.endLine === undefined) {
-            delete next.endLine;
-          }
+          const next = { ...t, ...(tab.absPath ? { absPath: tab.absPath } : {}), ...(tab.line !== undefined ? { line: tab.line } : {}), ...(tab.endLine !== undefined ? { endLine: tab.endLine } : {}) };
+          if (tab.line !== undefined && tab.endLine === undefined) delete next.endLine;
           return next;
         })
       : [...s.tabs, tab];
@@ -2735,27 +2708,11 @@ interface ViewerMdHighlightRect {
   active: boolean;
 }
 
-export function FileViewer({
-  tab,
-  agent,
-  embedded = false,
-  active = true,
-  onHeadState,
-}: {
-  tab: {
-    path: string;
-    title: string;
-    absPath?: string;
-    line?: number;
-    endLine?: number;
-    agentKey?: string;
-    agent?: string;
-    deviceId?: string;
-  };
-  agent: Agent | undefined;
-  embedded?: boolean;
-  active?: boolean;
+export function FileViewer({ tab, agent, embedded = false, active = true, onHeadState, onRebindAgent }: {
+  tab: { path: string; title: string; absPath?: string; line?: number; endLine?: number; agentKey?: string; agent?: string; deviceId?: string };
+  agent: Agent | undefined; embedded?: boolean; active?: boolean;
   onHeadState?: (s: FileViewerHeadState) => void;
+  onRebindAgent?: (nextAgent: Agent) => void;
 }) {
   const toast = useToast();
   const windowHidden = useWindowHidden();
@@ -2773,6 +2730,7 @@ export function FileViewer({
   const [saveRev, setSaveRev] = useState(0);
   const [conflictOpen, setConflictOpen] = useState(false);
   const pendingConflictEncodingRef = useRef<FileEncoding | null>(null);
+  const pendingConflictRebindAgentRef = useRef<Agent | null>(null);
   const [discardOpen, setDiscardOpen] = useState(false);
   const [reloadingConflict, setReloadingConflict] = useState(false);
   const [mdSplitPreview, setMdSplitPreview] = useState(false);
@@ -2787,6 +2745,8 @@ export function FileViewer({
   const editAutoFocusRef = useRef<boolean | "gentle">("gentle");
   const editingStateRef = useRef(false);
   editingStateRef.current = editing;
+  const dirtyStateRef = useRef(false);
+  dirtyStateRef.current = editing && draft !== text;
   const [editorAllSelected, setEditorAllSelected] = useState(false);
   useEffect(() => {
     setEditorAllSelected(false);
@@ -2827,6 +2787,7 @@ export function FileViewer({
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [retryRev, setRetryRev] = useState(0);
+  const retryRevRef = useRef(0); retryRevRef.current = retryRev;
   const [streamError, setStreamError] = useState(false);
   const [fetchedBytes, setFetchedBytes] = useState<Uint8Array | null>(null);
   const fetchedBytesRef = useRef<Uint8Array | null>(null);
@@ -2865,7 +2826,7 @@ export function FileViewer({
   const agentCwd = agent?.cwd;
   const dataRef = useRef(data);
   dataRef.current = data;
-  const loadedInfoRef = useRef<{ agentKey: string; reqPath: string; resolvedPath?: string; streamUrl: string | null } | null>(null);
+  const loadedInfoRef = useRef<LoadedFileInfo | null>(null);
   const isMd = /\.(md|markdown|mdx)$/i.test(tab.path);
   const isSvg = /\.svg$/i.test(tab.path);
   const isHtml = /\.html?$/i.test(tab.path);
@@ -3739,8 +3700,8 @@ export function FileViewer({
   }, [isPdfExt, rawBinaryBytes]);
 
   const read = useCallback(
-    async (signal?: AbortSignal, overrideEncoding?: FileEncoding) => {
-      const curAgent = agentRef.current;
+    async (signal?: AbortSignal, overrideEncoding?: FileEncoding, overrideAgent?: Agent) => {
+      const curAgent = overrideAgent ?? agentRef.current;
       const isRelWorkspace = !/^(?:\/|~\/|~|[A-Za-z]:[\\/]|file:\/\/)/i.test(tab.path);
       const localPathTarget = curAgent?.cwd && isRelWorkspace ? tab.path : tab.absPath || tab.path;
       const nativeReady = native.available();
@@ -4093,10 +4054,11 @@ export function FileViewer({
       if (signal?.aborted) return null;
 
       loadedInfoRef.current = {
-        agentKey: curAgent?.key ?? "",
+        agentKey: curAgent?.key ?? ownerKey ?? "",
         reqPath: tab.path,
         resolvedPath: res.path,
         streamUrl: localStreamUrl ?? null,
+        retryRev: retryRevRef.current,
       };
       if (curAgent && res.path && res.path !== tab.path && isRelWorkspace) {
         updateResolvedFilePanePath(curAgent.key, tab.path, res.path, curAgent.cwd);
@@ -4134,15 +4096,19 @@ export function FileViewer({
   );
 
   useEffect(() => {
-    const prev = loadedInfoRef.current;
-    const sameLoadedFile =
-      retryRev === 0 &&
-      Boolean(prev) &&
-      prev!.agentKey === (agentKey ?? "") &&
-      prev!.streamUrl === (localStreamUrl ?? null) &&
-      (prev!.reqPath === tab.path || (Boolean(prev!.resolvedPath) && prev!.resolvedPath === tab.path)) &&
-      Boolean(dataRef.current);
+    const sameLoadedFile = shouldSkipFileViewerReset({
+      prev: loadedInfoRef.current, agentKey: agentKey || ownerKey || "", tabPath: tab.path,
+      streamUrl: localStreamUrl ?? null, retryRev, hasData: Boolean(dataRef.current), isEditing: editingStateRef.current,
+    });
     if (sameLoadedFile) return;
+    if (
+      editingStateRef.current &&
+      dirtyStateRef.current &&
+      loadedInfoRef.current &&
+      (loadedInfoRef.current.reqPath === tab.path || loadedInfoRef.current.resolvedPath === tab.path)
+    ) {
+      return;
+    }
 
     loadedInfoRef.current = null;
     setData(null);
@@ -4251,6 +4217,11 @@ export function FileViewer({
     ],
   );
   const dirty = editing && draft !== text;
+  const { agentDisconnected, sameRootCandidates, rebindOpen, setRebindOpen, handleExportLocalCopy, hostLabel } = useDetachedFileRecovery({
+    agentKey, agentDeviceId, agentCwd, canLocalDirectWrite, draft, fileEncoding, title: tab.title, path: tab.path,
+    createUrl: (b) => downloadBlobPoolRef.current.create(b), revokeUrl: (u) => downloadBlobPoolRef.current.revoke(u),
+    revokeDelayMs: DOWNLOAD_BLOB_REVOKE_DELAY_MS, timers: downloadBlobTimersRef.current, toast,
+  });
 
   const canRequestEdit = Boolean(
     deferSource &&
@@ -4442,13 +4413,24 @@ export function FileViewer({
   );
 
   const saveEdit = useCallback(
-    async (force = false, targetEncoding?: FileEncoding): Promise<boolean> => {
+    async (force = false, targetEncoding?: FileEncoding, explicitRebindAgent?: Agent): Promise<boolean> => {
       if (savingRef.current) return false;
       const curAgent = agentRef.current;
       const writePath = editability.writePath;
       const transport = editability.writeTransport ?? (curAgent ? "rpc" : null);
       if (!writePath || !transport || (transport === "rpc" && !curAgent)) {
         toast(editability.reason || "当前文件不支持在线保存", true);
+        return false;
+      }
+      let targetAgent = curAgent;
+      if (transport === "rpc" && explicitRebindAgent) {
+        const live = liveStore.get();
+        const verified = validateExplicitRebindTarget(explicitRebindAgent.key, { sourceDeviceId: curAgent?.deviceId, sourceAgentKey: curAgent?.key, sourceCwd: curAgent?.cwd, agentsByHost: live.agents, devices: live.devices, isOptimistic: isOptimisticAgentKey });
+        if (!verified) { pendingConflictRebindAgentRef.current = null; pendingConflictEncodingRef.current = null; setConflictOpen(false); setRebindOpen(false); toast(DISCONNECTED_REBIND_TARGET_CHANGED_MSG, true); return false; }
+        targetAgent = verified;
+      } else if (transport === "rpc" && agentDisconnected) {
+        if (sameRootCandidates.length > 0) { setRebindOpen(true); toast(DISCONNECTED_SAVE_REBIND_AVAILABLE_MSG, true); }
+        else toast(DISCONNECTED_SAVE_NO_CANDIDATE_MSG, true);
         return false;
       }
       const saveEncoding: FileEncoding = targetEncoding ?? fileEncoding;
@@ -4514,8 +4496,8 @@ export function FileViewer({
         } else {
           // Reconcile Rust floor(mtimeMs) vs Node Math.round(mtimeMs) for files opened via local fast-path.
           if (!force && expectedMtime !== undefined && mtimeSourceRef.current === "local") {
-            const probe = await rpcCall(curAgent!.deviceId, "files.read", {
-              agent: curAgent!.key,
+            const probe = await rpcCall(targetAgent!.deviceId, "files.read", {
+              agent: targetAgent!.key,
               path: writePath,
               maxBytes: 4,
               offset: 0,
@@ -4534,14 +4516,14 @@ export function FileViewer({
               }
             }
           }
-          saved = await rpcCall(curAgent!.deviceId, "files.write", {
-            agent: curAgent!.key,
+          saved = await rpcCall(targetAgent!.deviceId, "files.write", {
+            agent: targetAgent!.key,
             path: writePath,
             content: draft,
             encoding: saveEncoding,
             ...(force ? { force: true } : expectedMtime !== undefined ? { expectedMtime } : {}),
           });
-          sharedFileTreeSwrCache.invalidateWorkspacePath(curAgent!.deviceId, curAgent!.cwd, parentDirOfPath(writePath));
+          sharedFileTreeSwrCache.invalidateWorkspacePath(targetAgent!.deviceId, targetAgent!.cwd, parentDirOfPath(writePath));
           mtimeSourceRef.current = "rpc";
         }
         const savedEncoding: FileEncoding = normalizeFileEncoding(saved.encoding) ?? saveEncoding;
@@ -4583,25 +4565,22 @@ export function FileViewer({
               },
         );
         setSaveRev((v) => v + 1);
-        pendingConflictEncodingRef.current = null;
+        pendingConflictEncodingRef.current = null; pendingConflictRebindAgentRef.current = null;
         setConflictOpen(false);
-        toast(encodingChanged ? `已按 ${getFileEncodingMeta(savedEncoding).label} 保存` : "已保存");
+        if (explicitRebindAgent && targetAgent) { loadedInfoRef.current = { ...(loadedInfoRef.current ?? { reqPath: tab.path, resolvedPath: saved.resolvedPath || tab.path, streamUrl: localStreamUrl ?? null, retryRev }), agentKey: targetAgent.key }; onRebindAgent?.(targetAgent); setRebindOpen(false); }
+        toast(explicitRebindAgent ? "已重新绑定到同目录连接并保存" : encodingChanged ? `已按 ${getFileEncodingMeta(savedEncoding).label} 保存` : "已保存");
         return true;
       } catch (e) {
         const err = e as RelayError;
-        if (err?.code === "conflict") {
-          pendingConflictEncodingRef.current = targetEncoding ?? (force ? pendingConflictEncodingRef.current : null);
-          setConflictOpen(true);
-        } else {
-          toast(fileError(e), true);
-        }
+        if (err?.code === "conflict") { pendingConflictEncodingRef.current = targetEncoding ?? (force ? pendingConflictEncodingRef.current : null); pendingConflictRebindAgentRef.current = explicitRebindAgent ?? (force ? pendingConflictRebindAgentRef.current : null); setRebindOpen(false); setConflictOpen(true); }
+        else toast(fileError(e, { agentDisconnected: !explicitRebindAgent && agentDisconnected }), true);
         return false;
       } finally {
         savingRef.current = false;
         setSaving(false);
       }
     },
-    [draft, editability.reason, editability.writePath, editability.writeTransport, fileEncoding, toast],
+    [agentDisconnected, draft, editability.reason, editability.writePath, editability.writeTransport, fileEncoding, localStreamUrl, onRebindAgent, retryRev, sameRootCandidates.length, tab.path, toast],
   );
 
   const performReopenWithEncoding = useCallback(
@@ -4646,21 +4625,25 @@ export function FileViewer({
 
   const reloadLatestFromConflict = useCallback(async () => {
     if (reloadingConflict) return;
+    const rebindTarget = pendingConflictRebindAgentRef.current;
+    let verifiedTarget: Agent | undefined;
+    if (rebindTarget) {
+      const cur = agentRef.current; const live = liveStore.get();
+      const verified = validateExplicitRebindTarget(rebindTarget.key, { sourceDeviceId: cur?.deviceId, sourceAgentKey: cur?.key, sourceCwd: cur?.cwd, agentsByHost: live.agents, devices: live.devices, isOptimistic: isOptimisticAgentKey });
+      if (!verified) { pendingConflictRebindAgentRef.current = null; pendingConflictEncodingRef.current = null; setConflictOpen(false); setRebindOpen(false); toast(DISCONNECTED_REBIND_TARGET_CHANGED_MSG, true); return; }
+      verifiedTarget = verified;
+    }
     setReloadingConflict(true);
     try {
-      const fresh = await read();
+      const fresh = await read(undefined, undefined, verifiedTarget);
       if (fresh) {
-        setDraft(lastFullTextRef.current);
-        pendingConflictEncodingRef.current = null;
-        setConflictOpen(false);
-        toast("已重新加载最新内容");
+        setDraft(lastFullTextRef.current); pendingConflictEncodingRef.current = null; pendingConflictRebindAgentRef.current = null; setConflictOpen(false);
+        if (verifiedTarget) { loadedInfoRef.current = { ...(loadedInfoRef.current ?? { reqPath: tab.path, resolvedPath: fresh.resolvedPath || tab.path, streamUrl: localStreamUrl ?? null, retryRev }), agentKey: verifiedTarget.key }; onRebindAgent?.(verifiedTarget); setRebindOpen(false); }
+        toast(verifiedTarget ? "已重新绑定到同目录连接并加载最新内容" : "已重新加载最新内容");
       }
-    } catch (e) {
-      toast(fileError(e), true);
-    } finally {
-      setReloadingConflict(false);
-    }
-  }, [read, reloadingConflict, toast]);
+    } catch (e) { toast(fileError(e, { agentDisconnected: !verifiedTarget && agentDisconnected }), true); }
+    finally { setReloadingConflict(false); }
+  }, [agentDisconnected, localStreamUrl, onRebindAgent, read, reloadingConflict, retryRev, tab.path, toast]);
 
   const saveEditNoForce = useCallback(() => saveEdit(false), [saveEdit]);
 
@@ -5654,6 +5637,7 @@ export function FileViewer({
                 {platform === "macos" ? "⌘S 保存 · ⌘F 查找 · ⌘D 多光标 · Ctrl+G 跳行 · F1 命令" : "Ctrl+S 保存 · Ctrl+F 查找 · Ctrl+D 多光标 · Ctrl+G 跳行 · F1 命令"}
               </span>
             </div>
+            {agentDisconnected ? <DetachedFileRecoveryBanner sourceCwd={agentCwd} candidatesCount={sameRootCandidates.length} saving={saving} onExportLocalCopy={handleExportLocalCopy} onOpenRebindModal={() => setRebindOpen(true)} /> : null}
             <div
               className={isMd && mdSplitPreview ? "viewer-editor-split" : "viewer-editor-single"}
               data-testid={isMd && mdSplitPreview ? "md-split-preview-layout" : undefined}
@@ -6195,6 +6179,7 @@ export function FileViewer({
         onOpenChange={(nextOpen) => {
           if (!nextOpen && !saving && !reloadingConflict) {
             pendingConflictEncodingRef.current = null;
+            pendingConflictRebindAgentRef.current = null;
             setConflictOpen(false);
           }
         }}
@@ -6217,6 +6202,7 @@ export function FileViewer({
             disabled={saving || reloadingConflict}
             onClick={() => {
               pendingConflictEncodingRef.current = null;
+              pendingConflictRebindAgentRef.current = null;
               setConflictOpen(false);
             }}
           >
@@ -6230,13 +6216,14 @@ export function FileViewer({
             variant="danger"
             disabled={saving || reloadingConflict}
             data-testid="conflict-force-save-btn"
-            onClick={() => void saveEdit(true, pendingConflictEncodingRef.current ?? undefined)}
+            onClick={() => void saveEdit(true, pendingConflictEncodingRef.current ?? undefined, pendingConflictRebindAgentRef.current ?? undefined)}
           >
             <Save size={13} />
             <span>{saving ? "覆盖保存中…" : "强制覆盖保存"}</span>
           </PocketButton>
         </div>
       </PocketModal>
+      <DetachedFileRebindModal open={rebindOpen} onOpenChange={setRebindOpen} hostLabel={hostLabel} sourceCwd={agentCwd} writePath={editability.writePath || tab.path} fileTitle={tab.title || tab.path} candidates={sameRootCandidates} saving={saving} onExportLocalCopy={handleExportLocalCopy} onConfirmRebindSave={(target) => { void saveEdit(false, undefined, target); }} />
       <PocketModal
         open={discardOpen}
         onOpenChange={(nextOpen) => {

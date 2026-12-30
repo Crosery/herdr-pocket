@@ -1,8 +1,7 @@
 /**
  * Shared interactive miniature & 1:1 studio smartphone showcase (`PhoneSkinScene`).
  *
- * Single source of truth rendered by BOTH `PhoneSkinGallery` (Marketplace) and
- * `PhoneDressUpStudio` (in-phone Dress-Up tab & 1:1 modal studio).
+ * Local artwork and sample interactions for the phone's material preview.
  *
  * Privacy & Safety Guarantees:
  * - Zero connection to live inbox stores or real user messages.

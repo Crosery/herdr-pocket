@@ -350,7 +350,13 @@ describe("herdrDoc, spaceSync, agentInfo, paletteAgents & shortcuts", () => {
       { id: "sp-app", name: "App", color: "ansi4" },
     ];
     const agents = [
-      makeAgent({ key: "h1/hc:1", where: "App", status: "blocked", updatedAt: 500 }),
+      makeAgent({
+        key: "h1/hc:1",
+        where: "App",
+        status: "blocked",
+        interaction: { kind: "permission", source: "terminal", prompt: "Allow action?" },
+        updatedAt: 500,
+      }),
       makeAgent({ key: "h1/hc:2", where: "Orphan", status: "working", updatedAt: 600 }),
     ];
     const built = buildHostSpaces("h1", spaces, agents, devices);
@@ -668,7 +674,13 @@ describe("composerKeys, composerDrafts, slashCommands & attentionCenter", () => 
     assert.equal(r1.systemAlerts.length, 0);
 
     // Transition working -> blocked (unfocused) raises attention item + system alert.
-    const blockedAgent = { ...workingAgent, status: "blocked" as const, statusKind: "permission" as const, updatedAt: 5_000 };
+    const blockedAgent = {
+      ...workingAgent,
+      status: "blocked" as const,
+      statusKind: "permission" as const,
+      interaction: { kind: "permission" as const, source: "terminal" as const, prompt: "Allow action?" },
+      updatedAt: 5_000,
+    };
     const r2 = reconcileAttentionSnapshot(tracker, r1.items, [blockedAgent], new Set(), false, 5_000);
     assert.equal(r2.items.length, 1);
     assert.equal(r2.items[0]!.category, "approval");

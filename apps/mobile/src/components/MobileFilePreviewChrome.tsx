@@ -18,6 +18,7 @@ import {
   type MobileFileBadgeMeta,
   type MobileFileCategory,
 } from "../lib/mobileFileBadgeMeta";
+import { resolveMobileFileViewerChromePlan } from "../lib/mobileFileEditorState";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space, type Palette } from "../theme/tokens";
 import type { PocketIcon } from "./pocket";
@@ -287,6 +288,16 @@ export const MobileFileViewerHeader = memo(function MobileFileViewerHeader({
 }) {
   const p = usePalette();
   const badge = resolveMobileFileBadgeMeta({ name: displayName || path, kind: "file", mime }, p);
+  const chromePlan = resolveMobileFileViewerChromePlan({
+    editing,
+    dirty,
+    saving,
+    canEdit,
+    hasReadOnlyReason: Boolean(readOnlyReason),
+    isImage: false,
+    isMedia: false,
+    isBinary: false,
+  });
 
   return (
     <View
@@ -294,10 +305,12 @@ export const MobileFileViewerHeader = memo(function MobileFileViewerHeader({
       style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingLeft: padLeft, paddingRight: padRight, paddingVertical: 8, borderBottomWidth: 1, borderBottomColor: p.divider, backgroundColor: p.surface }}
     >
       <Pressable
+        testID="mobile-file-viewer-close-btn"
         accessibilityRole="button"
         accessibilityLabel="关闭文件查看器"
+        disabled={chromePlan.closeDisabled}
         onPress={onClose}
-        style={({ pressed }) => ({ width: TOUCH_MIN_DP, height: TOUCH_MIN_DP, borderRadius: radius.pill, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.surface3 : p.surface2, borderWidth: 1, borderColor: p.divider, flexShrink: 0 })}
+        style={({ pressed }) => ({ width: TOUCH_MIN_DP, height: TOUCH_MIN_DP, borderRadius: radius.pill, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.surface3 : p.surface2, borderWidth: 1, borderColor: p.divider, opacity: chromePlan.closeDisabled ? 0.45 : 1, flexShrink: 0 })}
       >
         <MaterialCommunityIcons name="close" size={20} color={p.ink} />
       </Pressable>
@@ -323,13 +336,14 @@ export const MobileFileViewerHeader = memo(function MobileFileViewerHeader({
             </View>
           ) : null}
         </View>
-        <Text numberOfLines={1} ellipsizeMode="middle" style={{ color: p.muted, fontFamily: fonts.mono, fontSize: 11 }}>
+        <Text testID="mobile-file-viewer-meta" numberOfLines={1} ellipsizeMode="middle" style={{ color: p.muted, fontFamily: fonts.mono, fontSize: 11 }}>
           {metaSummary || path}
         </Text>
       </View>
 
-      {editing ? (
+      {chromePlan.headerPrimaryAction === "save" ? (
         <Pressable
+          testID="mobile-file-viewer-header-save-btn"
           accessibilityRole="button"
           accessibilityLabel={saving ? "保存中" : "保存修改"}
           disabled={saving || !dirty}
@@ -341,8 +355,9 @@ export const MobileFileViewerHeader = memo(function MobileFileViewerHeader({
             {saving ? "保存中…" : "保存"}
           </Text>
         </Pressable>
-      ) : canEdit ? (
+      ) : chromePlan.headerPrimaryAction === "edit" ? (
         <Pressable
+          testID="mobile-file-viewer-header-edit-btn"
           accessibilityRole="button"
           accessibilityLabel="编辑文件"
           onPress={onStartEdit}
@@ -351,8 +366,9 @@ export const MobileFileViewerHeader = memo(function MobileFileViewerHeader({
           <MaterialCommunityIcons name="pencil-outline" size={14} color={p.onPrimary} />
           <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 12.5 }}>编辑</Text>
         </Pressable>
-      ) : readOnlyReason ? (
+      ) : chromePlan.headerPrimaryAction === "readonly" && readOnlyReason ? (
         <Pressable
+          testID="mobile-file-viewer-header-readonly-btn"
           accessibilityRole="button"
           accessibilityLabel={`只读：${readOnlyReason}`}
           onPress={onReadOnlyPress}
@@ -365,6 +381,7 @@ export const MobileFileViewerHeader = memo(function MobileFileViewerHeader({
 
       {showSearchBtn ? (
         <Pressable
+          testID="mobile-file-viewer-header-search-btn"
           accessibilityRole="button"
           accessibilityLabel={searchOpen ? "关闭文内搜索" : "文内搜索"}
           onPress={onToggleSearch}
@@ -373,6 +390,59 @@ export const MobileFileViewerHeader = memo(function MobileFileViewerHeader({
           <MaterialCommunityIcons name="magnify" size={19} color={searchOpen ? p.accentText : p.ink} />
         </Pressable>
       ) : null}
+    </View>
+  );
+});
+
+export const MobileFileViewerEditBar = memo(function MobileFileViewerEditBar({
+  dirty,
+  saving,
+  padLeft,
+  padRight,
+  onExitEdit,
+}: {
+  dirty: boolean;
+  saving: boolean;
+  padLeft: number;
+  padRight: number;
+  onExitEdit: () => void;
+}) {
+  const p = usePalette();
+  const plan = resolveMobileFileViewerChromePlan({
+    editing: true,
+    dirty,
+    saving,
+    canEdit: true,
+    hasReadOnlyReason: false,
+    isImage: false,
+    isMedia: false,
+    isBinary: false,
+  }).editBar;
+
+  return (
+    <View
+      testID="mobile-file-viewer-edit-bar"
+      style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8, paddingLeft: padLeft, paddingRight: padRight, paddingVertical: 6, borderBottomWidth: 1, borderBottomColor: p.divider, backgroundColor: p.surface2 }}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
+        <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: saving ? p.accentText : dirty ? p.warn : p.mint, flexShrink: 0 }} />
+        <Text numberOfLines={1} style={{ color: dirty ? p.warn : p.muted, fontFamily: fonts.bodySemi, fontSize: 12 }}>
+          {plan.statusText}
+        </Text>
+      </View>
+      <Pressable
+        testID="mobile-file-viewer-exit-edit-btn"
+        accessibilityRole="button"
+        accessibilityLabel={plan.exitAccessibilityLabel}
+        disabled={plan.exitDisabled}
+        onPress={onExitEdit}
+        style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 4, minHeight: 34, paddingHorizontal: 11, borderRadius: radius.pill, backgroundColor: pressed && !plan.exitDisabled ? p.surface3 : p.surface, borderWidth: 1, borderColor: dirty ? p.warn : p.divider, opacity: plan.exitDisabled ? 0.45 : 1, flexShrink: 0 })}
+      >
+        <MaterialCommunityIcons name="arrow-left" size={14} color={dirty ? p.warn : p.ink} />
+        <Text style={{ color: dirty ? p.warn : p.ink, fontFamily: fonts.bodySemi, fontSize: 12 }}>
+          {plan.exitLabel}
+        </Text>
+      </Pressable>
     </View>
   );
 });

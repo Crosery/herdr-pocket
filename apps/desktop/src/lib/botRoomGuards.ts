@@ -3,7 +3,7 @@
  * shared by `botCollaborationClient.ts` (zero store side-effects).
  */
 import {
-  ASSISTANT_ATTACHMENT_LIMITS, botModelToChat, type AssistantImageUploadInput, type AssistantItemAttachment, type BotChatModel,
+  ASSISTANT_ATTACHMENT_LIMITS, botModelToChat, isBotTurnFailureCode, type AssistantImageUploadInput, type AssistantItemAttachment, type BotChatModel,
   ASSISTANT_NEEDS_YOU_PATH, BOT_HANDOFFS_API_PREFIX, BOT_PRESET_TEMPLATES as PROTOCOL_BOT_PRESET_TEMPLATES,
   BOT_ROLE_KINDS, BOT_ROOMS_API_PREFIX, PROJECT_BOT_DEFAULT_COLORS,
   type Agent, type BotHandoffRecord, type BotRoleKind, type BotRoomMessage as ProtocolBotRoomMessage,
@@ -176,6 +176,7 @@ export function localBotPreviews(roomId: string, images: AssistantImageUploadInp
 }
 
 export function normalizeRoomExtras(raw: Record<string, unknown>, role: BotRoomMessage["role"]) {
+  if (role === "system" && isBotTurnFailureCode(raw.failureCode)) return { failureCode: raw.failureCode };
   if (role === "bot" && raw.step === "read_project_progress") return { step: raw.step as "read_project_progress" };
   if (role !== "user" || !Array.isArray(raw.attachments)) return {};
   const attachments: AssistantItemAttachment[] = [];

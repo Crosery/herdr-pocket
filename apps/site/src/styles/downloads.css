@@ -15,10 +15,11 @@
 }
 
 .dl-ver-pill {
-  padding: 5px 11px;
+  padding: 5px 12px;
   border-radius: 999px;
-  background: #2e24310b;
-  color: var(--ink);
+  background: var(--brand-soft);
+  border: 1px solid var(--brand-border);
+  color: var(--brand);
   font-family: var(--font-mono);
   font-size: 12px;
   font-weight: 700;
@@ -43,10 +44,10 @@
 
 .shelf {
   --picker-width: clamp(188px, 17vw, 242px);
-  background: #fffefc;
+  background: #ffffff;
   border-radius: 24px;
-  box-shadow: 0 12px 42px -14px #5224441a;
-  border: 1px solid #321f341e;
+  box-shadow: 0 14px 42px -16px rgba(22, 27, 34, 0.12);
+  border: 1px solid var(--paper-line);
   display: grid;
   grid-template-columns: var(--picker-width) minmax(0, 1fr);
   position: relative;
@@ -60,7 +61,7 @@
   align-items: stretch;
   gap: 4px;
   padding: 28px 16px;
-  border-right: 1px solid #321f341a;
+  border-right: 1px solid var(--paper-line);
 }
 
 .shelf-tabs button {
@@ -84,8 +85,8 @@
 }
 
 .shelf-tabs button[aria-selected="true"] {
-  color: var(--tone);
-  background: #f9e7ee;
+  color: var(--brand);
+  background: var(--brand-soft);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -156,10 +157,11 @@
 
 .dl-rec-tag {
   display: none;
-  padding: 2px 8px;
+  padding: 2px 9px;
   border-radius: 999px;
-  background: var(--rose-paper);
-  color: var(--tone);
+  background: var(--brand-soft);
+  border: 1px solid var(--brand-border);
+  color: var(--brand);
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 700;
@@ -225,8 +227,8 @@
 }
 
 .shelf .dl-link.is-main {
-  background: var(--ink);
-  color: var(--bg);
+  background: var(--brand);
+  color: #ffffff;
 }
 
 .shelf .dl-link.is-main code {
@@ -235,14 +237,14 @@
 }
 
 .shelf .dl-link.is-main:hover {
-  background: #483040;
-  box-shadow: 0 3px 15px -8px #23141f66;
+  background: var(--brand-hover);
+  box-shadow: 0 4px 16px -8px rgba(15, 118, 110, 0.52);
   transform: translateY(-1px);
 }
 
 .shelf .dl-link:not(.is-main) {
-  background: var(--surface-solid);
-  border: 1px solid var(--edge);
+  background: var(--bg);
+  border: 1px solid var(--paper-line);
   color: var(--ink);
 }
 
@@ -251,15 +253,15 @@
 }
 
 .shelf .dl-link:not(.is-main):hover {
-  background: #f7f3f0;
-  border-color: #a0929d;
-  box-shadow: 0 3px 15px -8px #23141f66;
+  background: var(--paper-warm);
+  border-color: #cbd5e1;
+  box-shadow: 0 3px 15px -8px rgba(22, 27, 34, 0.16);
   transform: translateY(-1px);
 }
 
 .dl-check {
   margin-top: 24px;
-  border-top: 1px solid #321f3420;
+  border-top: 1px solid var(--paper-line);
   padding-top: 9px;
 }
 
@@ -282,7 +284,7 @@
 }
 
 .dl-check a:hover {
-  color: var(--rose);
+  color: var(--brand);
 }
 
 .dl-check .ico-ArrowUpRight {
@@ -315,7 +317,7 @@
     gap: 8px;
     padding: 16px 22px;
     border-right: 0;
-    border-bottom: 1px solid #321f341a;
+    border-bottom: 1px solid var(--paper-line);
   }
 
   .shelf-tabs button {

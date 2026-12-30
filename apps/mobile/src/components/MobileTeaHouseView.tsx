@@ -16,7 +16,7 @@ import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
-import { router } from "expo-router";
+import { mobileRouter as router } from "../lib/routerReadiness";
 import {
   TEA_FALLBACK_DISPLAY_NAME,
   TEA_MAX_BIO_LEN,

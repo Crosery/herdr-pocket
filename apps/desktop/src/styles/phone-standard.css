@@ -1,0 +1,313 @@
+/* Factory finish only. A preview or an explicit selection owns its entire palette. */
+.ap-shell[data-standard] {
+  --ap-shell: #f5f7fa;
+  --ap-bezel: #a9b4c2;
+  --ap-screen: #fff;
+  --ap-surface-soft: #f8fafc;
+  --ap-line: #e2e7ee;
+  --ap-highlight: rgb(255 255 255 / 98%);
+  --ap-ink: #14181f;
+  --ap-muted: #526073;
+  --ap-accent: #0f766e;
+  --ap-accent-soft: #e1f4f1;
+  --ap-metal: #c7d0db;
+  --ap-seam: #d8dee7;
+  --ap-action: #1e293b;
+  --ap-on-action: #f8fafc;
+  --ap-shadow-near: rgb(23 35 51 / 12%);
+  --ap-shadow-far: rgb(23 35 51 / 18%);
+  --ap-unread: #a94316;
+  --ap-unread-soft: #fff1df;
+  --ap-approval: #92550b;
+  --ap-approval-soft: #fff3dd;
+  --ap-badge-red: #b43a21;
+}
+:root[data-theme="dark"] .ap-shell[data-standard] {
+  --ap-shell: #161a20;
+  --ap-bezel: #788492;
+  --ap-screen: #10141a;
+  --ap-surface-soft: #191f28;
+  --ap-line: #2b333f;
+  --ap-highlight: rgb(240 247 255 / 21%);
+  --ap-ink: #f1f5f9;
+  --ap-muted: #aebac9;
+  --ap-accent: #2dd4bf;
+  --ap-accent-soft: #143436;
+  --ap-metal: #424d5b;
+  --ap-seam: #262f3a;
+  --ap-action: #d8f6f2;
+  --ap-on-action: #142426;
+  --ap-shadow-near: rgb(1 5 9 / 30%);
+  --ap-shadow-far: rgb(1 5 9 / 52%);
+  --ap-unread: #ffc19d;
+  --ap-unread-soft: #422b21;
+  --ap-approval: #ffce84;
+  --ap-approval-soft: #352a1e;
+  --ap-badge-red: #ff9c7e;
+}
+.ap-shell[data-standard],
+:root .ap-shell[data-standard] .ap-screen {
+  --radio-base: var(--ap-screen);
+  --radio-sheet: var(--ap-surface-soft);
+  --radio-ink: var(--ap-ink);
+  --radio-muted: var(--ap-muted);
+  --radio-carbon: #1e293b;
+  --radio-signal: #e0f2f2;
+  --radio-online: #a5e6dd;
+  --radio-alert: #ffbc85;
+  --radio-edge: 1px solid var(--ap-line);
+  --radio-shadow: 0 2px 6px -2px var(--ap-shadow-near);
+  --ap-online: var(--ap-accent);
+  --ap-online-soft: var(--ap-accent-soft);
+  --ap-bubble-ext: var(--ap-surface-soft);
+  --ap-bubble-owner: var(--ap-action);
+  --ap-bubble-owner-ink: var(--ap-on-action);
+  --ap-bubble-asst: var(--ap-accent-soft);
+  --ap-bubble-asst-ink: var(--ap-ink);
+  --ap-accent-ring: var(--ap-accent);
+  --ap-island-bg: var(--ap-screen);
+}
+.ap-shell[data-standard][data-finish] {
+  --ap-keyline: var(--ap-bezel);
+  --ap-case-radius: 26px;
+  --ap-print: none;
+  border: 1px solid var(--ap-bezel);
+  padding: 5px;
+  background: linear-gradient(135deg,var(--ap-highlight),transparent 14%,transparent 84%,var(--ap-highlight)), var(--ap-shell);
+  box-shadow: inset 0 0 0 1px var(--ap-highlight), inset 0 -1px 2px var(--ap-metal),
+    0 3px 8px -3px var(--ap-shadow-near), 0 18px 38px -13px var(--ap-shadow-far);
+}
+.ap-shell[data-standard] .ap-screen {
+  border: 1px solid var(--ap-seam);
+  border-radius: 20px;
+}
+.ap-shell[data-standard] .ap-screen::before { content: none; }
+.ap-shell[data-standard] :is(.ap-receiver, .ap-navigation) {
+  --ap-key-ink: var(--ap-ink);
+  --ap-key-muted: var(--ap-muted);
+  --ap-key-hover: var(--ap-surface-soft);
+}
+.ap-shell[data-standard] .ap-receiver { padding: 10px 10px 8px 9px; gap: 4px; }
+.ap-shell[data-standard] .ap-head-avatar {
+  width: 28px;
+  height: 28px;
+  background: var(--ap-accent-soft);
+  color: var(--ap-accent);
+}
+.ap-shell[data-standard] .ap-head .ap-asst-select > svg { color: var(--ap-muted); }
+.ap-shell[data-standard] .ap-head .ap-head-title { font-weight: 690; }
+.ap-shell[data-standard] .ap-head .pk-icon-btn { border-radius: 9px; }
+.ap-shell[data-standard] .ap-conn-line[data-online="true"] { color: var(--ap-accent); }
+.ap-shell[data-standard] .ap-inbox-filter {
+  margin: 0 10px 6px;
+  background: var(--ap-surface-soft);
+  border: 1px solid var(--ap-line);
+  border-radius: 12px;
+  padding: 3px;
+}
+.ap-shell[data-standard] .ap-inbox-filter .pk-btn {
+  border-radius: 8px;
+  font-weight: 540;
+  height: 26px;
+  padding: 0 3px;
+  gap: 4px;
+}
+.ap-shell[data-standard] .ap-inbox-filter .pk-btn[aria-pressed="true"]:enabled {
+  font-weight: 720;
+  background: var(--ap-screen);
+  color: var(--ap-ink);
+  box-shadow: 0 1px 4px var(--ap-shadow-near), inset 0 0 0 1px var(--ap-line);
+}
+.ap-shell[data-standard] .ap-navigation {
+  border-top: 1px solid var(--ap-line);
+  padding: 5px 9px 1px;
+  gap: 6px;
+}
+.ap-shell[data-standard] .ap-navigation .pk-btn { gap: 5px; border-radius: 11px; }
+.ap-shell[data-standard] .ap-navigation .pk-btn[aria-current]:enabled {
+  background: var(--ap-accent-soft);
+  color: var(--ap-accent);
+  font-weight: 700;
+}
+.ap-shell[data-standard] .ap-navigation .pk-btn svg { width: 18px; height: 18px; }
+.ap-shell[data-standard] .ap-home-pill { background: var(--ap-metal); width: 24%; height: 3px; }
+.ap-shell[data-standard] .ap-screen button:focus-visible { outline: 2px solid var(--ap-accent); outline-offset: -2px; }
+.ap-shell[data-standard] .ap-row-avatar-wrap > :first-child { border: 0; border-radius: 15px; }
+.ap-shell[data-standard] .ap-row-avatar { background: var(--ap-accent-soft); color: var(--ap-accent); }
+.ap-shell[data-standard] .ap-row-source-badge { border: 2px solid var(--ap-screen); border-radius: 50%; }
+.ap-shell[data-standard] .ap-thread-list .pk-btn.ap-row { border-radius: 13px; padding-block: 11px; }
+.ap-shell[data-standard] .ap-row-title { font-size: calc(14px * var(--ts,1)); font-weight: 680; }
+.ap-shell[data-standard] .ap-row-main { gap: 4px; }
+.ap-shell[data-standard] :is(.ap-unread-pill, .ap-nav-count, .ap-identity-unread) {
+  color: var(--ap-unread);
+  background: var(--ap-unread-soft);
+  border: 0;
+  border-radius: 12px;
+}
+.ap-shell[data-standard] .ap-identities .pk-btn.ap-identity { border: 1px solid var(--ap-line); border-radius: 14px; }
+.ap-shell[data-standard] .ap-identities .ap-identity[aria-pressed="true"] {
+  background: var(--ap-accent-soft);
+  color: var(--ap-ink);
+  border-color: color-mix(in srgb,var(--ap-accent) 45%,transparent);
+}
+.ap-shell[data-standard] .ap-identities .ap-identity[aria-pressed="true"] > svg { color: var(--ap-accent); }
+.ap-shell[data-standard] .rd-conversation .ap-route-bar {
+  color: var(--ap-muted);
+  background: var(--ap-surface-soft);
+  border-block: 1px solid var(--ap-line);
+}
+.ap-shell[data-standard] .rd-conversation .ap-route-acct { color: var(--ap-accent); }
+.ap-shell[data-standard] .ap-screen .rd-dispatch.ap-msg .ap-bubble {
+  border: 1px solid var(--ap-line);
+  box-shadow: none;
+  border-radius: 4px 15px 15px 15px;
+  clip-path: none;
+  padding-inline: 11px;
+  color: var(--ap-ink);
+  background: var(--ap-bubble-ext);
+}
+.ap-shell[data-standard] .rd-dispatch .ap-bubble::before { content: none; }
+.ap-shell[data-standard] .ap-screen .rd-dispatch.is-assistant .ap-bubble {
+  background: var(--ap-bubble-asst);
+  color: var(--ap-bubble-asst-ink);
+  border-radius: 15px 4px 15px 15px;
+  border-color: transparent;
+}
+.ap-shell[data-standard] .ap-screen .rd-dispatch.is-owner_takeover .ap-bubble {
+  background: var(--ap-bubble-owner);
+  color: var(--ap-bubble-owner-ink);
+  border-radius: 15px 4px 15px 15px;
+}
+.ap-shell[data-standard] .ap-screen .rd-panel :is(.pk-btn,.pk-icon-btn) { border-radius: 9px; }
+.ap-shell[data-standard] .ap-screen .rd-panel .pk-input { border-radius: 12px; }
+.ap-shell[data-standard] .rd-panel .ap-thread-head { background: var(--ap-screen); }
+.ap-shell[data-standard] .ap-msg-meta .ap-msg-mini-avatar { border-radius: 50%; }
+.ap-shell[data-standard] .ap-empty { gap: 9px; }
+.ap-shell[data-standard] .ap-empty strong { font-weight: 700; }
+.ap-mail-stack, .ap-inbox-emblem, .ap-channel-badges {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 8px;
+}
+.ap-mail-stack { width: 90px; height: 74px; position: relative; }
+.ap-mail-stack span, .ap-inbox-emblem, .ap-channel-badges span {
+  display: grid;
+  place-items: center;
+  background: var(--ap-screen);
+  color: var(--ap-online);
+  border: 1px solid var(--ap-line);
+  border-radius: 16px;
+  height: 48px;
+  width: 48px;
+  box-shadow: inset 0 1px 0 var(--ap-highlight), 0 6px 16px -6px var(--ap-shadow-far);
+}
+.ap-mail-stack span { position: absolute; }
+.ap-mail-stack span:first-child { transform: translate(-16px,-7px) rotate(-14deg); color: var(--ap-muted); }
+.ap-mail-stack span:last-child {
+  width: 54px;
+  height: 54px;
+  border-radius: 18px;
+  background: var(--ap-online-soft);
+  transform: translate(12px,6px) rotate(9deg);
+}
+.ap-channel-badges { gap: 5px; flex-wrap: wrap; }
+.ap-shell[data-standard] .ap-empty .pk-btn {
+  margin-top: 10px;
+  border: none;
+  height: 36px;
+  border-radius: 12px;
+  font-weight: 640;
+  padding: 0 16px;
+  gap: 6px;
+  background: var(--ap-action);
+  color: var(--ap-on-action);
+  box-shadow: 0 3px 8px -3px var(--ap-shadow-far);
+}
+.ap-shell[data-standard] .ap-empty .pk-btn:enabled:hover {
+  color: var(--ap-on-action);
+  background: color-mix(in srgb,var(--ap-action) 88%,var(--ap-muted));
+}
+@container receiver (max-height: 310px) {
+  .ap-shell .ap-screen .ap-empty > :is(.ap-mail-stack,.ap-inbox-emblem,.ap-channel-badges) { display: none; }
+  .ap-shell[data-standard] .ap-empty { gap: 5px; }
+  .ap-shell[data-standard] .ap-empty .pk-btn { margin-top: 0; }
+}
+.ap-shell[data-standard] .ap-glass-reflection {
+  background: linear-gradient(to bottom,var(--ap-surface-soft),transparent 44%,var(--ap-surface-soft));
+  opacity: .66;
+}
+.ap-shell[data-standard] .rd-conversation .ap-thread-avatar-mini {
+  color: var(--ap-accent);
+  background: var(--ap-accent-soft);
+  border-radius: 12px;
+}
+.ap-shell[data-standard] .rd-conversation .ap-messages { background: transparent; }
+.ap-shell[data-standard] .rd-stamp {
+  color: var(--ap-muted);
+  font-weight: 550;
+  border: 0;
+  border-radius: 7px;
+  transform: none;
+}
+.ap-shell[data-standard] .rd-stamp[data-state="unverified"] {
+  color: var(--ap-approval);
+  background: var(--ap-approval-soft);
+}
+.ap-shell[data-standard] .rd-stamp[data-state="failed"] {
+  color: var(--ap-unread);
+  background: var(--ap-unread-soft);
+}
+.ap-shell[data-standard] .rd-conversation .ap-composer-row .pk-input {
+  background: var(--ap-surface-soft);
+  border-radius: 12px !important;
+  border-color: var(--ap-line);
+  box-shadow: none;
+}
+.ap-shell[data-standard] .rd-conversation .ap-composer-row .pk-input:focus-within { border-color: var(--ap-accent); }
+.ap-shell[data-standard] .rd-conversation .ap-composer-row .pk-icon-btn {
+  border-radius: 12px !important;
+  color: var(--ap-on-action) !important;
+  background: var(--ap-action) !important;
+  box-shadow: none;
+}
+@media (max-height: 480px) {
+  .ap-shell[data-standard] .ap-receiver { padding-block: 4px; }
+  .ap-shell[data-standard] .ap-navigation { padding-top: 3px; }
+  .ap-shell[data-standard] .ap-navigation .pk-btn { height: 30px; }
+}
+
+/* The header identifies the recipient; the source strip identifies the sending account. */
+.ap-screen .rd-conversation .ap-thread-head-info {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+}
+.ap-screen .rd-conversation .ap-thread-name { overflow-wrap: anywhere; }
+.ap-screen .rd-conversation .ap-thread-sub { flex: none; }
+.ap-screen .rd-conversation .ap-route-bar {
+  flex-wrap: wrap;
+  gap: 3px 10px;
+  justify-content: space-between;
+}
+.ap-screen .rd-conversation .ap-route-acct,
+.ap-screen .rd-conversation .ap-route-target {
+  flex: 0 1 auto;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.ap-screen .rd-conversation .ap-route-acct > span { min-width: 0; }
+.ap-screen .rd-conversation .ap-route-acct > :first-child { flex: none; }
+
+.ap-screen .rd-conversation .ap-owner-control {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-block-end: 6px;
+}
+.ap-screen .rd-conversation .ap-owner-control .pk-btn { flex: none; }
+.ap-screen .rd-conversation :is(.ap-owner-control small, .ap-receipt-check) {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}

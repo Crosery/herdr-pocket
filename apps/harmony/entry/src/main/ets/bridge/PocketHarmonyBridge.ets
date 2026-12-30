@@ -9,11 +9,14 @@ export class PocketHarmonyBridge {
   private static instance: PocketHarmonyBridge | null = null;
   private context: common.UIAbilityContext | null = null;
   private pref: preferences.Preferences | null = null;
-  private versionName: string = '0.3.46-beta.28';
+  private versionName: string = '0.3.46-beta.29';
   private topDip: number = 0;
   private bottomDip: number = 0;
+  private keyboardHeightDip: number = 0;
+  private keyboardOpen: boolean = false;
   private pendingUrl: string = '';
   private safeAreaListener: ((top: number, bottom: number) => void) | null = null;
+  private keyboardListener: ((heightDip: number, open: boolean) => void) | null = null;
   private urlListener: ((url: string) => void) | null = null;
 
   static getInstance(): PocketHarmonyBridge {
@@ -58,6 +61,27 @@ export class PocketHarmonyBridge {
     }
   }
 
+  setKeyboard(heightDip: number, open: boolean): void {
+    const cleanHeight: number = Math.max(0, Math.round(heightDip));
+    const isOpen: boolean = Boolean(open && cleanHeight > 0);
+    this.keyboardHeightDip = isOpen ? cleanHeight : 0;
+    this.keyboardOpen = isOpen;
+    if (this.keyboardListener) {
+      this.keyboardListener(this.keyboardHeightDip, this.keyboardOpen);
+    }
+  }
+
+  setKeyboardListener(listener: ((heightDip: number, open: boolean) => void) | null): void {
+    this.keyboardListener = listener;
+    if (listener) {
+      listener(this.keyboardHeightDip, this.keyboardOpen);
+    }
+  }
+
+  getKeyboardHeight(): number {
+    return this.keyboardOpen ? this.keyboardHeightDip : 0;
+  }
+
   setPendingOpenUrl(url: string): void {
     const clean: string = url.trim();
     if (!clean) {
@@ -73,16 +97,21 @@ export class PocketHarmonyBridge {
   setOpenUrlListener(listener: ((url: string) => void) | null): void {
     this.urlListener = listener;
     if (listener && this.pendingUrl) {
-      const url: string = this.pendingUrl;
-      this.pendingUrl = '';
-      listener(url);
+      const url: string = this.takePendingOpenUrl();
+      if (url) {
+        listener(url);
+      }
     }
   }
 
-  consumePendingOpenUrl(): string {
+  takePendingOpenUrl(): string {
     const url: string = this.pendingUrl;
     this.pendingUrl = '';
     return url;
+  }
+
+  consumePendingOpenUrl(): string {
+    return this.takePendingOpenUrl();
   }
 
   platform(): string {
@@ -119,6 +148,15 @@ export class PocketHarmonyBridge {
     }
   }
 
+  resolveDownloadPath(suggestedName: string): string {
+    const raw: string = (suggestedName || '').trim();
+    const leaf: string = raw.split(/[\\/]/).pop() ?? '';
+    const sanitized: string = leaf.replace(/[^A-Za-z0-9._\-\u4e00-\u9fff]/g, '_').replace(/^\.+/, '');
+    const fileName: string = sanitized.length > 0 ? sanitized.slice(0, 120) : `pocket-export-${Date.now()}`;
+    const baseDir: string = this.context?.filesDir || '/data/storage/el2/base/haps/entry/files';
+    return `${baseDir}/${fileName}`;
+  }
+
   getPref(key: string): string {
     if (!this.pref || !key) {
       return '';
@@ -137,7 +175,7 @@ export class PocketHarmonyBridge {
     }
     try {
       this.pref.putSync(key, val);
-      this.pref.flush();
+      this.pref.flush().catch((_err: BusinessError) => {});
     } catch (_err) {
       // ignore storage write failure
     }
@@ -149,14 +187,39 @@ export class PocketHarmonyBridge {
     }
     try {
       this.pref.deleteSync(key);
-      this.pref.flush();
+      this.pref.flush().catch((_err: BusinessError) => {});
     } catch (_err) {
       // ignore storage delete failure
     }
   }
 
-  notify(title: string, body: string): void {
+  async requestNotificationPermission(): Promise<boolean> {
     try {
+      const alreadyEnabled: boolean = await notificationManager.isNotificationEnabled();
+      if (alreadyEnabled) {
+        return true;
+      }
+      if (!this.context) {
+        return false;
+      }
+      await notificationManager.requestEnableNotification(this.context);
+      return await notificationManager.isNotificationEnabled();
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  async notify(title: string, body: string): Promise<string> {
+    try {
+      const granted: boolean = await this.requestNotificationPermission();
+      if (!granted) {
+        return JSON.stringify({
+          ok: false,
+          status: 'denied',
+          permission: 'denied',
+          detail: '系统未授予通知权限，请在系统设置中开启通知',
+        });
+      }
       const normalContent: notificationManager.NotificationBasicContent = {
         title: title,
         text: body,
@@ -169,9 +232,11 @@ export class PocketHarmonyBridge {
         id: Math.floor(Date.now() % 100000000),
         content: content,
       };
-      notificationManager.publish(request).catch((_err: BusinessError) => {});
-    } catch (_err) {
-      // ignore notification failure
+      await notificationManager.publish(request);
+      return JSON.stringify({ ok: true, status: 'sent', permission: 'granted' });
+    } catch (err) {
+      const msg: string = (err as BusinessError)?.message || '通知发送失败';
+      return JSON.stringify({ ok: false, status: 'error', permission: 'unknown', detail: msg });
     }
   }
 
