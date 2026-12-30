@@ -40,7 +40,7 @@ import {
 } from "@herdr-pocket/update";
 import { findPrograms, isHerdrWindowClosedError, NoDesktopApp } from "./create.ts";
 import { armWatchdog, blocksAutomaticUpgrade, confirmWatchdog, HostBusyError, preflightHost, readHostdHandoff } from "./hostdWatchdog.ts";
-import { binaryVersion, stageTool, secureUrl, type StageId } from "./stageTool.ts";
+import { binaryVersion, shouldSkipUnifloAutoUpdate, stageTool, secureUrl, type StageId } from "./stageTool.ts";
 import { inspectAppBundles, replaceAppBundles, stageDesktop } from "./stageDesktop.ts";
 import type { downloadWithResilience } from "./computerUseRuntime.ts";
 import { tryJoinUpdate } from "./toolUpdateAdmission.ts";
@@ -430,6 +430,7 @@ export class ToolUpdateManager {
   private handoff?: { mode?: GuardedUpdateMode; read: ReadHandoff };
   private startupHandoff?: string;
   private draining?: Promise<void>;
+  private unifloExternalSkipNoted = new Set<string>();
   private activeJob: {
     allowBusy: boolean;
     mode?: GuardedUpdateMode;
@@ -558,10 +559,13 @@ export class ToolUpdateManager {
 
   /** Scheduler work can wait for an unrelated manual update without changing its semantics. */
   async scheduleAutomatic(targets: HostToolId[]): Promise<void> {
-    while (this.activeJob?.snapshot.running && this.activeJob.mode !== "automatic") {
-      await this.activeJob.donePromise;
+    while (this.activeJob?.snapshot.running && this.activeJob.mode !== "automatic") await this.activeJob.donePromise;
+    const eligible: HostToolId[] = [];
+    for (const id of targets) {
+      if (!this.deps.automaticEnabled?.(id)) continue;
+      if (id === "uniflo" && !this.deps.stage && shouldSkipUnifloAutoUpdate({ bin: await this.resolveBin("uniflo"), deps: this.deps, noted: this.unifloExternalSkipNoted, includeMismatch: true })) continue;
+      eligible.push(id);
     }
-    const eligible = targets.filter((id) => this.deps.automaticEnabled?.(id));
     if (eligible.length) await this.startOrJoinUpdate({ targets: eligible, mode: "automatic" });
   }
 
@@ -712,7 +716,7 @@ export class ToolUpdateManager {
           else if (res.ok) delete this.staged[target];
         }
         snap.completed.push(res);
-        this.deps.log?.(`tool update ${target}: ${res.status} (${res.message})`);
+        if (!(target === "uniflo" && res.status === "up_to_date" && res.message.includes("外部包管理器"))) this.deps.log?.(`tool update ${target}: ${res.status} (${res.message})`);
       }
       snap.tools = this.deps.getTools();
     } finally {
@@ -735,8 +739,11 @@ export class ToolUpdateManager {
       if (this.deps.stage) return this.deps.stage(id);
       let bin = id === "hc" ? this.deps.hcBin?.() ?? defaultHcBin() : await this.resolveBin(id);
       if (bin === "hc") bin = (await (this.deps.findPrograms ?? findPrograms)(["hc"])).get("hc") ?? bin;
-      return stageTool({ id, bin, deps: this.deps, canCommit, run: this.deps.runCmd ?? defaultRunCmd,
-        fetchText: this.deps.fetchText ?? defaultFetchText });
+      if (id === "uniflo" && mode === "automatic") {
+        const skipped = shouldSkipUnifloAutoUpdate({ bin, deps: this.deps, noted: this.unifloExternalSkipNoted, includeMismatch: false });
+        if (skipped) return skipped;
+      }
+      return stageTool({ id, bin, deps: this.deps, canCommit, run: this.deps.runCmd ?? defaultRunCmd, fetchText: this.deps.fetchText ?? defaultFetchText });
     }
     // A restart discards the in-memory idle queue. Drain the tools first.
     if (id === "hostd" && [...this.deferred.keys()].some((target) => target !== id)) return this.busyResult(id);
@@ -880,11 +887,7 @@ export class ToolUpdateManager {
       }
       const changed = Boolean(fromVersion && toVersion && compareVersions(bareVer(toVersion), bareVer(fromVersion)) > 0);
       return {
-        id: "herdr",
-        ok: true,
-        status: changed ? "updated" : "up_to_date",
-        fromVersion,
-        toVersion,
+        id: "herdr", ok: true, status: changed ? "updated" : "up_to_date", fromVersion, toVersion,
         message: changed ? `Herdr 终端已更新到 ${toVersion}` : `Herdr 终端已是最新 ${toVersion ?? ""}`.trim(),
       };
     }
@@ -904,11 +907,7 @@ export class ToolUpdateManager {
       }
       const changed = Boolean(fromVersion && toVersion && compareVersions(bareVer(toVersion), bareVer(fromVersion)) > 0);
       return {
-        id: "uniflo",
-        ok: true,
-        status: changed ? "updated" : "up_to_date",
-        fromVersion,
-        toVersion,
+        id: "uniflo", ok: true, status: changed ? "updated" : "up_to_date", fromVersion, toVersion,
         message: changed ? `uniflo 已更新到 ${toVersion}` : `uniflo 已是最新 ${toVersion ?? ""}`.trim(),
       };
     }

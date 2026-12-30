@@ -77,6 +77,15 @@ const ERROR_CODE_RULES: ReadonlyArray<readonly [RegExp, string]> = [
 ];
 
 const RAW_CODE_SECRET_RE = /(?:token|secret|pass|key|hp_|sk[_-]|gh[pousr]_|github_pat_|xox|aiza)/i;
+/** Strict multi-segment snake_case / kebab-case stage or reason code (excludes paths, domains, filenames, prose). */
+const STRUCTURED_REASON_CODE_RE = /^[a-z][a-z0-9]*(?:[_-][a-z0-9]+)+$/;
+
+function acceptStructuredReasonCode(raw: string): string | null {
+  const norm = raw.trim().toLowerCase();
+  if (!norm || norm.length > FILE_TELEMETRY_ERROR_CODE_MAX_LEN) return null;
+  if (!STRUCTURED_REASON_CODE_RE.test(norm) || RAW_CODE_SECRET_RE.test(norm)) return null;
+  return norm.replace(/-/g, "_");
+}
 
 export function sanitizeTransferErrorCode(err: unknown): string {
   const obj = err && typeof err === "object" ? (err as { code?: unknown; name?: unknown; status?: unknown; message?: unknown }) : null;
@@ -84,10 +93,16 @@ export function sanitizeTransferErrorCode(err: unknown): string {
   const rawCode = typeof obj?.code === "string" ? obj.code.trim().toLowerCase() : "";
   if (rawCode && /^[a-z0-9_.-]{1,48}$/.test(rawCode) && !RAW_CODE_SECRET_RE.test(rawCode)) return rawCode.replace(/[.-]/g, "_").slice(0, FILE_TELEMETRY_ERROR_CODE_MAX_LEN);
   if (typeof obj?.status === "number" && Number.isInteger(obj.status) && obj.status >= 100 && obj.status < 600) return `http_${obj.status}`;
+  if (typeof err === "string") {
+    const structured = acceptStructuredReasonCode(err);
+    if (structured) return structured;
+  }
   const msg = typeof err === "string" ? err : typeof obj?.message === "string" ? obj.message : "";
   const httpMatch = /\bhttp\s*(\d{3})\b/i.exec(msg);
   if (httpMatch) return `http_${httpMatch[1]}`;
   for (const [re, code] of ERROR_CODE_RULES) if (re.test(msg)) return code;
+  const structuredMsg = acceptStructuredReasonCode(msg);
+  if (structuredMsg) return structuredMsg;
   return "unknown";
 }
 

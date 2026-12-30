@@ -130,6 +130,10 @@ export async function consumeLiveStream(
         const message = packet instanceof Promise ? await packet : packet;
         if (signal.aborted) return;
         if (message !== undefined) accept(message);
+        if (performance.now() >= due) {
+          await yieldToIO();
+          due = performance.now() + REPLAY_SLICE_MS;
+        }
       }
       if (performance.now() >= due) {
         await yieldToIO();

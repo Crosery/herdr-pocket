@@ -25,6 +25,13 @@ import {
 import { boundedMap, FS_READ_WIDTH } from "./boundedMap.ts";
 import { annotateEntriesGitStatus } from "./git.ts";
 import { evaluateConditionalFileReadHandle } from "./fileReadConditional.ts";
+import {
+  createSearchBudget,
+  isExplicitMissingConcretePath,
+  rankRecentSiblingWorktreesForBfs,
+  searchRootMultiSuffix,
+  type SearchBudget,
+} from "./fileReadBudget.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -405,6 +412,10 @@ export interface FilesOptions {
   privateDirs?: string[];
   /** Additional trusted base folders (e.g. ~/.local/state/herdr-core) readable by absolute/`~` path. */
   extraRoots?: string[];
+  /** Optional cancellation signal (e.g. `files.read` hard deadline) to abort fallback searches promptly. */
+  signal?: AbortSignal;
+  /** Optional override for fallback recursive suffix search deadline (ms). */
+  searchDeadlineMs?: number;
 }
 
 export function inside(root: string, p: string): boolean {
@@ -570,12 +581,8 @@ export async function resolveInside(root: string | undefined, rel: unknown, o: F
 
 const IGNORED_WORKSPACE_DIRS = new Set(FILES_IGNORED);
 const SECONDARY_OUTPUT_DIRS = new Set([".works", "dist", "build", "out"]);
-const WORKSPACE_SUFFIX_MAX_DEPTH = 8;
-const WORKSPACE_SUFFIX_MAX_ENTRIES = 12_000;
-const SECONDARY_OUTPUT_PASS_MAX_ENTRIES = 4_000;
 const ARTIFACT_SEARCH_MAX_DEPTH = 6;
 const ARTIFACT_RECENT_SUBDIR_CAP = 64;
-const ARTIFACT_SEARCH_MAX_ENTRIES = 12_000;
 const GIT_WORKTREE_ANCESTOR_MAX_DEPTH = 16;
 const GIT_SIBLING_WORKTREE_CAP = 64;
 
@@ -660,78 +667,6 @@ export async function discoverSiblingGitWorktrees(realRoot: string): Promise<str
   }
 
   return out;
-}
-
-async function findWorkspaceFileBySuffix(
-  realRoot: string,
-  rawRel: string,
-  o: FilesOptions = {},
-  allowOutputDirs = false,
-): Promise<{ realRoot: string; real: string; rel: string } | null> {
-  if (!rawRel || rawRel.length > 4096 || rawRel.includes("\0")) return null;
-  const parts = rawRel.replace(/\\/g, "/").split("/").filter((p) => p && p !== ".");
-  if (!parts.length || parts.includes("..") || parts.some(isPrivateName)) return null;
-  const cleanSuffix = parts.join("/");
-  const lowerSuffix = cleanSuffix.toLowerCase();
-  const allowHiddenDirs = parts[0]!.startsWith(".") || allowOutputDirs;
-  const realPrivates = await Promise.all((o.privateDirs ?? []).map((dir) => realpath(dir).catch(() => dir)));
-
-  let exactBest: { depth: number; rel: string; real: string } | null = null;
-  let ciBest: { depth: number; rel: string; real: string } | null = null;
-  const queue: Array<{ dir: string; relPrefix: string; depth: number }> = [{ dir: realRoot, relPrefix: "", depth: 0 }];
-  const maxDepth = WORKSPACE_SUFFIX_MAX_DEPTH;
-  const maxEntries = allowOutputDirs ? SECONDARY_OUTPUT_PASS_MAX_ENTRIES : WORKSPACE_SUFFIX_MAX_ENTRIES;
-  let visited = 0;
-
-  while (queue.length > 0 && visited < maxEntries) {
-    const cur = queue.shift()!;
-    let dirents;
-    try {
-      dirents = await readdir(cur.dir, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    for (const d of dirents) {
-      visited += 1;
-      if (visited > maxEntries) break;
-      if (isPrivateName(d.name)) continue;
-      const rel = cur.relPrefix ? `${cur.relPrefix}/${d.name}` : d.name;
-      const full = join(cur.dir, d.name);
-      if (d.isDirectory()) {
-        if (cur.depth + 1 >= maxDepth) continue;
-        if (IGNORED_WORKSPACE_DIRS.has(d.name) && !(allowOutputDirs && SECONDARY_OUTPUT_DIRS.has(d.name))) continue;
-        if (!allowHiddenDirs && d.name.startsWith(".")) continue;
-        if (allowOutputDirs && d.name.startsWith(".") && !SECONDARY_OUTPUT_DIRS.has(d.name) && !parts[0]!.startsWith(".")) {
-          continue;
-        }
-        queue.push({ dir: full, relPrefix: rel, depth: cur.depth + 1 });
-        continue;
-      }
-      if (!d.isFile()) continue;
-      const relLower = rel.toLowerCase();
-      const isExact = rel === cleanSuffix || rel.endsWith(`/${cleanSuffix}`);
-      const isCi = isExact || relLower === lowerSuffix || relLower.endsWith(`/${lowerSuffix}`);
-      if (!isExact && !isCi) continue;
-      const real = await realpath(full).catch(() => null);
-      if (!real || !inside(realRoot, real)) continue;
-      const realParts = relative(realRoot, real).split(sep).filter(Boolean);
-      if (realParts.some(isPrivateName) || isPrivateAgentCredentialsPath(real)) continue;
-      if (realPrivates.some((dir) => inside(dir, real))) continue;
-      const depth = rel.split("/").length - 1;
-      if (isExact) {
-        if (!exactBest || depth < exactBest.depth || (depth === exactBest.depth && byName(rel, exactBest.rel) < 0)) {
-          exactBest = { depth, rel, real };
-        }
-      } else {
-        if (!ciBest || depth < ciBest.depth || (depth === ciBest.depth && byName(rel, ciBest.rel) < 0)) {
-          ciBest = { depth, rel, real };
-        }
-      }
-    }
-  }
-
-  const pick = exactBest ?? ciBest;
-  return pick ? { realRoot, real: pick.real, rel: pick.rel } : null;
 }
 
 const SMART_RESOLVE_CACHE_TTL_MS = 30_000;
@@ -882,12 +817,14 @@ async function searchArtifactRootsBySuffix(
   allowedRealRoots: string[],
   suffixes: string[],
   realPrivates: string[],
+  budget: SearchBudget,
 ): Promise<{ realRoot: string; real: string; rel: string } | null> {
   const cleanSuffixes = [...new Set(suffixes.map((s) => s.replace(/\\/g, "/").replace(/^\/+/, "")).filter(Boolean))];
-  if (!cleanSuffixes.length) return null;
+  if (!cleanSuffixes.length || budget.isExhausted()) return null;
 
   // Tier 2A: O(1) direct join probe across known artifact roots (instant <1ms for `<uuid>/<file>`).
   for (const base of artifactRoots) {
+    if (budget.isExhausted()) return null;
     const realBase = await realpath(base).catch(() => null);
     if (!realBase) continue;
     const allowedParent = allowedRealRoots.find((r) => inside(r, realBase));
@@ -910,20 +847,19 @@ async function searchArtifactRootsBySuffix(
   const lowerSuffixes = cleanSuffixes.map((s) => s.toLowerCase());
   let best: { priority: number; mtimeMs: number; realRoot: string; real: string; rel: string } | null = null;
   for (const base of artifactRoots) {
+    if (budget.isExhausted()) break;
     const realBase = await realpath(base).catch(() => null);
     if (!realBase) continue;
     const allowedParent = allowedRealRoots.find((r) => inside(r, realBase));
     if (!allowedParent) continue;
     const queue: Array<{ dir: string; depth: number }> = [{ dir: realBase, depth: 0 }];
-    let visited = 0;
-    while (queue.length > 0 && visited < ARTIFACT_SEARCH_MAX_ENTRIES) {
+    while (queue.length > 0 && !budget.isExhausted()) {
       const cur = queue.shift()!;
       const dirents = await readdir(cur.dir, { withFileTypes: true }).catch(() => null);
       if (!dirents) continue;
       const topSubdirs: string[] = [];
       for (const d of dirents) {
-        visited += 1;
-        if (visited > ARTIFACT_SEARCH_MAX_ENTRIES) break;
+        if (!budget.step()) break;
         if (isPrivateName(d.name) || d.name === ".system_generated" || IGNORED_WORKSPACE_DIRS.has(d.name)) continue;
         const full = join(cur.dir, d.name);
         if (d.isDirectory()) {
@@ -964,7 +900,7 @@ async function searchArtifactRootsBySuffix(
           };
         }
       }
-      if (cur.depth === 0 && topSubdirs.length > 0) {
+      if (cur.depth === 0 && topSubdirs.length > 0 && !budget.isExhausted()) {
         const ranked = await boundedMap(topSubdirs, FS_READ_WIDTH, async (subDir) => {
           const st = await stat(subDir).catch(() => null);
           return { dir: subDir, mtimeMs: st?.mtimeMs ?? 0 };
@@ -974,6 +910,7 @@ async function searchArtifactRootsBySuffix(
           queue.push({ dir: item.dir, depth: 1 });
         }
       }
+      await budget.maybeYield();
     }
   }
   return best ? { realRoot: best.realRoot, real: best.real, rel: best.rel } : null;
@@ -1112,11 +1049,12 @@ export async function smartResolveFile(
 
     const runSearch = (async () => {
       smartResolveScanCount += 1;
-
+      const budget = createSearchBudget({ deadlineMs: o.searchDeadlineMs, signal: o.signal });
       const worktreeRoots = [...(realRoot ? [realRoot] : []), ...siblingWorktrees];
 
       // Fast path 0: O(1) direct join probe across workspace root and sibling git worktrees.
       for (const base of worktreeRoots) {
+        if (budget.isExhausted()) break;
         for (const sfx of uniqueCandidates) {
           const parts = sfx.split("/").filter((p) => p && p !== ".");
           if (!parts.length || parts.includes("..") || parts.some(isPrivateName)) continue;
@@ -1131,29 +1069,45 @@ export async function smartResolveFile(
         }
       }
 
+      // Fast-stat shortcut: explicit concrete absolute path whose parent directory already exists
+      // inside an allowed root and missed direct O(1) joins fails fast in milliseconds instead of crawling worktrees.
+      if (await isExplicitMissingConcretePath(decodedClean, allowedRoots, inside)) {
+        putSmartResolveMiss(cacheKey);
+        throw err;
+      }
+
       // Fast path 1: direct/depth-6 match in known agent artifact & brain directories (when covered by extraRoots).
-      if (resolvedExtras.length > 0) {
+      if (resolvedExtras.length > 0 && !budget.isExhausted()) {
         const artifactHit = await searchArtifactRootsBySuffix(
           [...defaultAgentArtifactRoots(), ...resolvedExtras.filter((r) => r !== homedir())],
           allowedRoots,
           uniqueCandidates,
           realPrivates,
+          budget,
         );
         if (artifactHit) return putCache(artifactHit);
       }
 
-      // Fast path 2: primary workspace & sibling-worktree suffix search (skipping heavy ignored dirs).
-      for (const base of worktreeRoots) {
-        for (const sfx of uniqueCandidates) {
-          const hit = await findWorkspaceFileBySuffix(base, sfx, o, false);
-          if (hit) return putCache(hit);
-        }
-      }
-
-      // Fast path 3: bounded secondary pass allowing `.works`, `dist`, `build`, `out` inside workspace & sibling worktrees.
-      for (const base of worktreeRoots) {
-        for (const sfx of uniqueCandidates) {
-          const hit = await findWorkspaceFileBySuffix(base, sfx, o, true);
+      // Fast path 2 & 3: single-pass multi-suffix BFS across workspace + at most N recent sibling worktrees under hard budget.
+      const bfsRoots = [
+        ...(realRoot ? [realRoot] : []),
+        ...(await rankRecentSiblingWorktreesForBfs(siblingWorktrees)),
+      ];
+      const commonBfs = {
+        suffixes: uniqueCandidates,
+        realPrivates,
+        ignoredDirs: IGNORED_WORKSPACE_DIRS,
+        secondaryOutputDirs: SECONDARY_OUTPUT_DIRS,
+        isPrivateName,
+        isPrivateCredentials: isPrivateAgentCredentialsPath,
+        inside,
+        compareNames: byName,
+        budget,
+      };
+      for (const allowOutputDirs of [false, true] as const) {
+        for (const base of bfsRoots) {
+          if (budget.isExhausted()) break;
+          const hit = await searchRootMultiSuffix({ ...commonBfs, realRoot: base, allowOutputDirs });
           if (hit) return putCache(hit);
         }
       }

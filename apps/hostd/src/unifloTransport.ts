@@ -46,17 +46,24 @@ export function isLoopbackHttpBase(base: string): boolean {
 }
 
 const UNIFLO_SESSION_EVENTS_PATH_RE = /^\/v1\/sessions\/[^/?]+\/events(?:$|\?)/;
+const UNIFLO_SESSION_CHILDREN_PATH_RE = /^\/v1\/sessions\?(?:.*&)?q=parent(?::|%3A)/i;
 const UNIFLO_BACKGROUND_PATH_RE =
   /^\/v1\/(?:usage(?:$|\?)|sessions\/[^/?]+\/usage(?:$|\?)|sessions\?(?:.*&)?q=is:(?:root|sub)(?:&|$))/;
 
 /** Loopback interactive `session.events` timeout budget (prevents false 5s aborts during 54-agent bursts). */
 export const UNIFLO_LOOPBACK_INTERACTIVE_EVENTS_TIMEOUT_MS = 15_000;
+/** Loopback interactive `session.children` timeout budget (prevents 5s aborts when querying parent subagents under load). */
+export const UNIFLO_LOOPBACK_INTERACTIVE_CHILDREN_TIMEOUT_MS = 10_000;
 /** Dedicated concurrency cap for background Uniflo polls so they never crowd interactive `session.events`. */
 export const UNIFLO_BACKGROUND_GATE_LIMIT = 3;
 const DEFAULT_UNIFLO_GET_TIMEOUT_MS = 5_000;
 
 export function isUnifloSessionEventsPath(path: string): boolean {
   return UNIFLO_SESSION_EVENTS_PATH_RE.test(path);
+}
+
+export function isUnifloSessionChildrenPath(path: string): boolean {
+  return UNIFLO_SESSION_CHILDREN_PATH_RE.test(path);
 }
 
 /** Forces background-only Uniflo endpoints (`/v1/usage`, `/sessions/<k>/usage`, periodic `is:root`/`is:sub` sweeps) onto the background lane unless explicitly overridden for urgent session binding. */
@@ -70,7 +77,7 @@ export function resolveUnifloRequestPriority(
   return "interactive";
 }
 
-/** Gives local loopback interactive `session.events` a 15s floor when using the default 5s budget, while honoring explicit custom timeouts. */
+/** Gives local loopback interactive `session.events` (15s) and `session.children` (10s) a resilient timeout floor when using the default 5s budget, while honoring explicit custom timeouts. */
 export function resolveEffectiveUnifloTimeoutMs(
   base: string,
   path: string,
@@ -79,11 +86,11 @@ export function resolveEffectiveUnifloTimeoutMs(
 ): number | undefined {
   if (
     priority === "interactive" &&
-    isUnifloSessionEventsPath(path) &&
     isLoopbackHttpBase(base) &&
     (requestedTimeoutMs === undefined || requestedTimeoutMs === DEFAULT_UNIFLO_GET_TIMEOUT_MS)
   ) {
-    return UNIFLO_LOOPBACK_INTERACTIVE_EVENTS_TIMEOUT_MS;
+    if (isUnifloSessionEventsPath(path)) return UNIFLO_LOOPBACK_INTERACTIVE_EVENTS_TIMEOUT_MS;
+    if (isUnifloSessionChildrenPath(path)) return UNIFLO_LOOPBACK_INTERACTIVE_CHILDREN_TIMEOUT_MS;
   }
   return requestedTimeoutMs;
 }
@@ -120,6 +127,8 @@ interface RequestOptions {
   signal?: AbortSignal;
   /** Allows urgent foreground session-binding root refreshes to bypass the `/v1/usage` background queue. */
   bypassBackgroundLane?: boolean;
+  /** Optional adaptive byte ceiling for off-thread JSON decoding under host event-loop pressure. */
+  offloadBytes?: number;
 }
 interface Deadline {
   signal: AbortSignal;
@@ -336,10 +345,12 @@ async function parseResponse(
   deadline: Deadline,
   stream = false,
   priority: UnifloDecodePriority = "interactive",
+  offloadBytes = UNIFLO_JSON_WORKER_BYTES,
 ): Promise<unknown> {
   deadline.check();
   const size = typeof body === "string" ? Buffer.byteLength(body) : body.reduce((n, b) => n + b.length, 0);
-  if (size < UNIFLO_JSON_WORKER_BYTES) return measureHostStage("pageDecode", () => JSON.parse(asText(body)), size);
+  const threshold = Math.max(1024, Math.min(UNIFLO_JSON_WORKER_BYTES, offloadBytes));
+  if (size < threshold) return measureHostStage("pageDecode", () => JSON.parse(asText(body)), size);
   // Copy into an owned buffer once. Never transfer pooled network slabs or duplicate a giant UTF-16 string.
   const bytes = measureHostStage("workerCopy", () => {
     const data = new Uint8Array(size);
@@ -364,7 +375,10 @@ export function getUnifloJson(
     bypassBackgroundLane: opts.bypassBackgroundLane,
   });
   const effectiveSem = resolveEffectiveSemaphore(semaphore, opts.priority, effectivePriority);
-  const semPriority = effectivePriority === "interactive" && isUnifloSessionEventsPath(path) ? "high" : "normal";
+  const semPriority =
+    effectivePriority === "interactive" && (isUnifloSessionEventsPath(path) || isUnifloSessionChildrenPath(path))
+      ? "high"
+      : "normal";
   const effectiveOpts: RequestOptions = {
     ...opts,
     priority: effectivePriority,
@@ -375,7 +389,7 @@ export function getUnifloJson(
     try {
       const res = await requestBody(base + path, effectiveOpts, deadline);
       if (!res.ok) throw Object.assign(new Error(`uniflo ${path}: ${res.status}`), { status: res.status });
-      return await parseResponse(res.body, deadline, false, effectivePriority);
+      return await parseResponse(res.body, deadline, false, effectivePriority, effectiveOpts.offloadBytes);
     } finally {
       release();
     }

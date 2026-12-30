@@ -93,6 +93,7 @@ export interface HostEventLoopSample {
 
 export interface HostEventLoopMonitorOptions {
   emit: (level: LogLevel, kind: string, msg: string, data: Record<string, unknown>) => void;
+  onSample?: (sample: HostEventLoopSample) => void;
   readActiveOps?: () => number;
   intervalMs?: number;
   warnLagMs?: number;
@@ -156,6 +157,7 @@ export function startHostEventLoopMonitor(opts: HostEventLoopMonitorOptions): Ho
       loadAverage,
       activeOps,
     };
+    opts.onSample?.(sample);
 
     if (lagMs >= warnLagMs) {
       const level: LogLevel = lagMs >= errorLagMs ? "error" : "warn";

@@ -22,6 +22,7 @@ import { commonBins, findPrograms } from "./create.ts";
 import { harnessId } from "./uniflo.ts";
 import { measureHostStage } from "./hostStages.ts";
 import { MAX_AUTH_FILE_BYTES, readSmallJsonFile, readNonEmptySmallFile } from "./usageLocalAuth.ts";
+import { QuotaProjectionMemo } from "./hotReadCache.ts";
 import {
   EXPLICIT_QUOTA_REFRESH_WAIT_MS, FORCE_REFRESH_COALESCE_MS, HTTP_STATUS_TOO_MANY_REQUESTS, QuotaSourceCircuitBreaker,
   awaitBoundedQuotaProbes, parseQuotaRetryAfterMs, primaryQuotaSourceForProvider,
@@ -323,6 +324,7 @@ let codexAuth: {
 } | undefined;
 let piAuthStamp: string | undefined;
 const quotaCircuitBreaker = new QuotaSourceCircuitBreaker();
+const quotaProjectionMemo = new QuotaProjectionMemo();
 let hostQuotaSyncHook: ((source: QuotaSourceId, bars: readonly AgentQuotaBar[], meta?: Pick<HostQuotaSyncNotification, "status" | "statusNote" | "retryAfterMs">) => void) | null = null;
 let quotaSyncHookDepth = 0;
 
@@ -332,7 +334,7 @@ export function registerHostQuotaSyncHook(
 
 function setSourceQuotaCache(source: QuotaSourceId, entry: SourceQuotaCacheEntry, syncMeta?: Pick<HostQuotaSyncNotification, "status" | "statusNote" | "retryAfterMs">): void {
   sourceQuotaCache.set(source, entry);
-  hostQuotasSnapshot = null;
+  hostQuotasSnapshot = null; quotaProjectionMemo.clear();
   if (source === "codex" || source === "pi") usageQuotaRevision++;
   if (hostQuotaSyncHook && quotaSyncHookDepth === 0 && (source === "claude" || source === "codex" || source === "agy")) {
     quotaSyncHookDepth += 1;
@@ -1171,7 +1173,7 @@ function retireQuotaSource(source: "codex" | "pi"): void {
   sourceInFlight.delete(source);
   sourceQuotaCache.delete(source);
   quotaCircuitBreaker.reset(source);
-  hostQuotasSnapshot = null;
+  hostQuotasSnapshot = null; quotaProjectionMemo.clear();
   usageQuotaRevision++;
   old?.controller.abort();
 }
@@ -4268,18 +4270,18 @@ function scheduleAllQuotaRefreshes(opts?: { codexSessionId?: string; forceRefres
 }
 
 function getCachedMergedQuotas(harness?: string, model?: string): AgentQuotaBar[] {
-  const timed: TimedQuotaBar[] = [];
-  for (const source of ALL_QUOTA_SOURCES) {
-    const entry = sourceQuotaCache.get(source);
-    if (!entry || entry.bars.length === 0) continue;
-    for (const bar of entry.bars) {
-      timed.push({ bar, at: entry.at });
+  const stamp = `${usageQuotaRevision}:${computeHostQuotasSnapshot().updatedAt}:${sourceQuotaCache.size}`;
+  return quotaProjectionMemo.getOrCompute(stamp, harness, model, () => {
+    const timed: TimedQuotaBar[] = [];
+    for (const source of ALL_QUOTA_SOURCES) {
+      const entry = sourceQuotaCache.get(source);
+      if (!entry || entry.bars.length === 0) continue;
+      for (const bar of entry.bars) timed.push({ bar, at: entry.at });
     }
-  }
-  if (timed.length === 0) return [];
-  const deduped = deduplicateTimedQuotaBars(timed);
-  const ordered = harness || model ? prioritizeQuotasForAgent(deduped, harness, model) : deduped;
-  return ordered.slice(0, MAX_QUOTA_BARS);
+    if (timed.length === 0) return [];
+    const deduped = deduplicateTimedQuotaBars(timed);
+    return (harness || model ? prioritizeQuotasForAgent(deduped, harness, model) : deduped).slice(0, MAX_QUOTA_BARS);
+  });
 }
 
 /**
@@ -4519,6 +4521,11 @@ export interface UsageLike {
   usage(since: string | undefined, groupBy: string): Promise<{ since?: number; rows: UsageRow[]; total: UsageRow }>;
 }
 
+/** Returns a monotonic cache-timestamp stamp for cached 24h/7d usage windows so callers invalidate on refresh. */
+export function getUsageWindowCacheStamp(): string {
+  return `${windowCache.get("24h")?.at ?? 0}:${windowCache.get("7d")?.at ?? 0}`;
+}
+
 function getWarmWindowUsage(since: "24h" | "7d"): { rows: UsageRow[]; total: UsageRow } | null {
   const hit = windowCache.get(since);
   if (hit && Date.now() - hit.at < WINDOW_CACHE_MS) return hit.data;
@@ -4599,7 +4606,7 @@ export function invalidateQuotaSourceCache(
   if (provider === "claude" || provider === "google") {
     piAuthStamp = undefined;
   }
-  hostQuotasSnapshot = null;
+  hostQuotasSnapshot = null; quotaProjectionMemo.clear();
   usageQuotaRevision += 1;
 
   if (opts?.scheduleRefresh !== false) {
@@ -4631,7 +4638,7 @@ export function clearUsageCachesForTest(): void {
   sourceInFlight.clear();
   quotaCircuitBreaker.reset();
   binPathCache.clear();
-  hostQuotasSnapshot = null;
+  hostQuotasSnapshot = null; quotaProjectionMemo.clear();
 }
 
 export async function getAgentUsageReport(
@@ -4641,6 +4648,7 @@ export async function getAgentUsageReport(
     unifloReady?: boolean;
     sessionKey?: string;
     lite?: boolean;
+    quotaRevision?: number;
     readOmpQuotas?: () => Promise<AgentQuotaBar[]>;
   } = {},
 ): Promise<AgentUsageReport> {
@@ -4667,7 +4675,7 @@ export async function getAgentUsageReport(
     : Promise.resolve(null);
 
   const hasCustomQuotaReader = typeof opts.readOmpQuotas === "function";
-  const revision = getUsageQuotaRevision();
+  const revision = opts.quotaRevision ?? getUsageQuotaRevision();
   let quotaPromise: Promise<AgentQuotaBar[]>;
   if (isLite) {
     // Lite mode NEVER invokes opts.readOmpQuotas; when using default SWR collector, schedule non-blocking
@@ -4770,7 +4778,7 @@ export async function getAgentUsageReport(
   }
 
   const resolvedModel = detail?.model ?? cachedSummary?.model ?? agent.model;
-  validateUsageIdentity(false);
+  if (opts.quotaRevision === undefined) validateUsageIdentity(false);
   const hostSnapshot = computeHostQuotasSnapshot();
   // Re-prioritize using resolvedModel when using the default SWR cache (keep custom non-lite readOmpQuotas exact).
   const quotas =

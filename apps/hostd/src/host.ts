@@ -114,8 +114,8 @@ import { UnifloAdapter, harnessId, isTodoToolName } from "./uniflo.ts";
 import { HOST_FRAME_LIMIT_BYTES as MAX_WS_PAYLOAD_BYTES } from "./unifloStream.ts";
 import { parseLoopbackUnifloBind, UnifloDaemonSupervisor } from "./unifloSupervisor.ts";
 export { diagnoseSessionUnboundReason, type SessionUnboundReason } from "./sessionReadPolicy.ts";
-import { diagnoseSessionUnboundReason, SessionBindBatch, SupersededSessionRead, sessionEventSignature, sessionOwner, type HostStreamMeta } from "./sessionReadPolicy.ts";
-import { RpcFailure, SessionReadFailure, SessionRpcReader, requireSessionOwner, scopedSessionPage, type SessionTarget } from "./sessionRpc.ts";
+import { SessionBindBatch, SupersededSessionRead, sessionEventSignature, sessionOwner, type HostStreamMeta } from "./sessionReadPolicy.ts";
+import { RpcFailure, SessionReadFailure, SessionRpcReader, readSessionChildrenWithFallback, requireSessionOwner, scopedSessionPage, type SessionTarget } from "./sessionRpc.ts";
 import { isTerminalNotFoundUnifloError, type EventsPageResult } from "./unifloEventsResilience.ts";
 import { SessionHints, isFdSupportedHarness, type DarwinFdProbeTarget } from "./sessionhint.ts";
 import { ProcessStarts } from "./procstart.ts";
@@ -185,7 +185,12 @@ import {
   type SpatialTabLayout,
 } from "./spatialLayout.ts";
 import { HotRead } from "./hotRead.ts";
-import { BoundedUnifloSemaphore } from "./unifloTransport.ts";
+import { CachedModelCatalog, RevisionHotCache } from "./hotReadCache.ts";
+import { BoundedUnifloSemaphore, UNIFLO_JSON_WORKER_BYTES } from "./unifloTransport.ts";
+import { AdaptiveDebouncer, AgentSnapshotDiffer, FOREGROUND_INTERACTIVE_RPCS, HostLoadController, runBoundedWithYield } from "./hostBackpressure.ts";
+import { FILES_READ_HARD_DEADLINE_MS, FileReadDeadlineError, withFileReadDeadline } from "./fileReadBudget.ts";
+import { FalseWorkingHysteresis, isSameInlineQuotaError } from "./inlineQuotaGuard.ts";
+import { SessionBindDiagDeduper, evaluateSessionUnboundDiag } from "./sessionBindDisambig.ts";
 import { binding, ObservedModels, projectModelReadback } from "./observedModels.ts";
 import { buildHostScopedQueueId, checkAgentDeliveryTarget, modelSwitchReceipt, type AgentDeliveryTargetFence, type ModelSwitchOutcome } from "@herdr-pocket/protocol";
 import { defaultListProcessParents } from "./ports.ts";
@@ -207,6 +212,7 @@ import {
   getAgentUsageReport,
   getHostOAuthQuotas,
   getUsageQuotaRevision,
+  getUsageWindowCacheStamp,
   invalidateQuotaSourceCache,
   refreshHostOAuthQuotas,
   refreshProviderQuotaNow,
@@ -416,9 +422,11 @@ const GONE_TARGET_RE = /\bagent target \S+ not found\b|回传窗口不存在或�
 
 export function classifyRpcHandlerError(e: unknown): RpcError {
   if (e instanceof RpcFailure) return { code: e.code, message: e.message };
+  if (e instanceof FileReadDeadlineError) return { code: "timeout", message: e.message };
   if (e instanceof SupersededSessionRead) return { code: "conflict", message: e.message };
   if (e instanceof AssistantWorkspaceError) return { code: e.code, message: e.message };
   const message = e instanceof Error ? e.message : String(e);
+  if (e instanceof Error && e.name === "TimeoutError") return { code: "timeout", message };
   if (GONE_TARGET_RE.test(message)) return { code: "not_found", message };
   return { code: "internal", message };
 }
@@ -539,9 +547,10 @@ const CODEX_DISAMBIG_UNIFLO_TAIL_LIMIT = 24;
 const HERDR_WINDOW_CLOSED_BACKOFF_MS = 15_000;
 const HERDR_WORKSPACES_REFRESH_TTL_MS = 5_000;
 const APP_SPACES_READ_TTL_MS = 4_000;
-const AGENT_USAGE_READ_TTL_MS = 6_000;
 const AGENT_COMMANDS_READ_TTL_MS = 60_000;
 const SESSION_CHILDREN_READ_TTL_MS = 5_000;
+/** Stale-if-error window (ms) for `session.children` fallback on transient Uniflo timeout. */
+const SESSION_CHILDREN_STALE_FALLBACK_MS = 60_000;
 
 export class Host {
   hc = new HcAdapter();
@@ -742,14 +751,14 @@ export class Host {
   private agyReviewBlockGate = new AgyReviewBlockGate();
   /** Keys whose raw `hc` `antigravity` "working" state was verified against live screen as idle/finished (background tasks only). */
   private falseWorkingByAgent = new Map<string, string>();
-  /** Idle-epoch telemetry latch so `hc.false_working` logs once per genuine work epoch instead of repeating on TUI footer drift. */
-  private falseWorkingNotedByAgent = new Map<string, string>();
+  /** Idle-epoch telemetry latch with frame-count hysteresis so `hc.false_working` never spams on TUI repaint flicker. */
+  private falseWorkingNotedByAgent = new FalseWorkingHysteresis();
   private darwinFdRefreshInFlight: Promise<boolean> | null = null;
   private darwinFdRefreshPending: { agents: readonly Agent[]; force: boolean } | null = null;
   private sessionReads = new SessionRpcReader({
     target: (agent, sub) => this.sessionTarget(agent, sub),
     current: a => this.resolve(a.key),
-    revision: key => this.uniflo.sessionRevision(key),
+    revision: key => this.uniflo.sessionRevision(key), isLive: () => this.uniflo.live, projectionRevision: () => this.peerProjectionRev,
     read: (key, limit, before) => this.readSessionPage(key, limit, before),
     observe: (agent, events) => {
       this.runtimeDemand.add(binding(agent));
@@ -800,11 +809,13 @@ export class Host {
   private reconnectAttempt = 0;
   /** How often the relay link is pinged; 2 consecutive unanswered pings drop the link cleanly. */
   heartbeatMs = 30_000;
-  private lastPublished = "";
+  private loadCtrl = new HostLoadController();
+  private snapshotDiffer = new AgentSnapshotDiffer();
   private log: (msg: string) => void;
   private logOut: (msg: string) => void;
   private opts: HostOptions;
-  private publish = debounce(() => this.publishNow(), 100);
+  private publishDebouncer = new AdaptiveDebouncer(() => this.publishNow(), () => this.loadCtrl.publishDebounceMs());
+  private publish = () => this.publishDebouncer.schedule();
   /** Space and tab names from the desktop app; the last good copy is kept while its window is closed. */
   private names: AppNames | undefined;
   private namesSig = "";
@@ -813,7 +824,7 @@ export class Host {
   private spaceFolders = new Map<string, string>();
   /** Set once the user explicitly deletes `~` so empty/bare-shell default `~` stays suppressed. */
   private dismissedDefaultHomeSpace = false;
-  private peerTimeline = new PeerTimeline();
+  private peerTimeline = new PeerTimeline(); private peerProjectionRev = 0;
   private peerInbox = new PeerInbox();
   private modelHandoffs = new ModelHandoffs();
   private sessionBindings = new SessionBindings(MAX_CONCURRENT_PTYS, { onChange: (entries) => { if (!process.env.NODE_TEST_CONTEXT) { try { savePersistedLaunches(join(stateDir(), "hrp-launches.json"), entries); } catch {} } } });
@@ -826,9 +837,9 @@ export class Host {
   private observedModels = new ObservedModels();
   private postSwitchModelRechecks = new PostSwitchModelRechecker({ isStopped: () => this.stopped, resolve: (k) => this.resolve(k), readModelText: (a) => this.readModelText(a), observedModels: this.observedModels, onObserved: (a) => { this.modelReads.drop(this.modelReadKey(a)); this.publishNow(); } });
   // Match one normal screen scan. Selection changes explicitly invalidate rather than waiting for TTL.
-  private modelReads = new HotRead<AgentModelsResult>(MODEL_READ_TTL_MS);
+  private modelReads = new HotRead<AgentModelsResult>(MODEL_READ_TTL_MS); private hotModelCatalog = new CachedModelCatalog(modelCatalogCache);
   private appSpacesReads = new HotRead<Awaited<ReturnType<HerdrApp["spaces"]>>>(APP_SPACES_READ_TTL_MS);
-  private usageReads = new HotRead<Awaited<ReturnType<typeof getAgentUsageReport>>>(AGENT_USAGE_READ_TTL_MS);
+  private usageReads = new RevisionHotCache<Awaited<ReturnType<typeof getAgentUsageReport>>>();
   private agyVersions = new HotRead<string | undefined>(10 * 60_000);
   private agyVersion(a: Agent) {
     if (normalizeSwitchHarness(a.harness) !== "antigravity" || a.source !== "hc" || !a.programPid) return undefined;
@@ -841,7 +852,7 @@ export class Host {
     });
   }
   private commandsReads = new HotRead<Awaited<ReturnType<typeof scanAgentSlashCommands>>>(AGENT_COMMANDS_READ_TTL_MS);
-  private childrenReads = new HotRead<Awaited<ReturnType<UnifloAdapter["children"]>>>(SESSION_CHILDREN_READ_TTL_MS);
+  private childrenReads = new RevisionHotCache<{ sessions: Awaited<ReturnType<UnifloAdapter["children"]>> }>();
   private appSpacesKey(): string {
     if (this.hc.terminals.size === 0) return "empty";
     return [...this.hc.terminals.entries()]
@@ -1105,7 +1116,7 @@ export class Host {
   /** Single-flight coalescing for concurrent on-demand `sessionOf()` refreshes. */
   private sessionBindInflight = new SessionBindBatch();
   /** Per-agent last emission timestamp for unresolved session-binding diagnostics (throttled). */
-  private sessionBindDiagAt = new Map<string, number>();
+  private sessionBindDiag = new SessionBindDiagDeduper(SESSION_BIND_DIAG_COOLDOWN_MS);
   private codexScreenHints = new Map<string, CodexScreenHint>();
   private codexScreenProbes = 0;
   /**
@@ -1306,7 +1317,8 @@ export class Host {
       for (const agent of this.agents) if (agent.sessionKey === key) this.dropMissingSession({ agent, key, owner: sessionOwner(agent) });
     };
     this.uniflo.onSessionDiscovered = () => { if (!this.stopped) this.unboundBindEscalator.triggerNow(); };
-    this.uniflo.onChildrenChanged = () => { this.childrenReads.clear(); };
+    this.uniflo.onChildrenChanged = (parentKey) => { this.childrenReads.invalidateTag(parentKey); };
+    this.uniflo.jsonWorkerOffloadBytes = () => this.loadCtrl.jsonWorkerOffloadBytes(UNIFLO_JSON_WORKER_BYTES);
     this.uniflo.onStreamDisconnected = () => {
       if (this.stopped || !this.shouldAutoStartUniflo()) return;
       void this.unifloSupervisor.ensureRunning("crash").then((ok) => {
@@ -1554,7 +1566,7 @@ export class Host {
   }
 
   async start(): Promise<void> {
-    await this.peerTimeline.load(join(stateDir(), "peer-timeline.json"));
+    await this.peerTimeline.load(join(stateDir(), "peer-timeline.json")); this.peerProjectionRev += 1;
     if (!process.env.NODE_TEST_CONTEXT) {
       const savedLaunches = loadPersistedLaunches(join(stateDir(), "hrp-launches.json"));
       if (savedLaunches.length > 0) this.sessionBindings.hydrateLaunches(savedLaunches);
@@ -1605,10 +1617,15 @@ export class Host {
         activeStreams: this.streamStops.size,
         directPeers: this.direct.connected().length,
       }),
+      60_000,
+      { onEventLoopSample: (sample) => { this.loadCtrl.observeLag(sample.lagMs); } },
     );
-    this.screenQueueTimer = setInterval(() => void this.refreshScreenQueues(), this.screenQueueMs);
+    this.screenQueueTimer = setInterval(() => {
+      if (!this.loadCtrl.shouldDeferBackground("screenQueue")) void this.refreshScreenQueues();
+    }, this.screenQueueMs);
     this.screenQueueTimer.unref?.();
     this.portsTimer = setInterval(() => {
+      if (this.loadCtrl.shouldDeferBackground("portsAndRuntime")) return;
       void this.refreshListeningPorts();
       void this.refreshRuntimeBackground().catch(() => { });
     }, RUNTIME_REFRESH_MS);
@@ -1708,7 +1725,7 @@ export class Host {
       this.hc.start();
       this.sessionRestorer.scheduleRecovery();
       void this.refreshNames();
-      this.namesTimer = setInterval(() => void this.refreshNames(), 10_000);
+      this.namesTimer = setInterval(() => { if (!this.loadCtrl.shouldDeferBackground("names")) void this.refreshNames(); }, 10_000);
       this.namesTimer.unref?.();
       added.push(`herdr GUI core (hc) ${this.hc.version ?? ""}`.trim());
     }
@@ -1763,6 +1780,7 @@ export class Host {
 
   stop(): void {
     this.stopped = true;
+    this.publishDebouncer.cancel();
     this.unboundBindEscalator.dispose();
     this.replacedRecovery.clearStableTimer();
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
@@ -1914,7 +1932,7 @@ export class Host {
     }
     const hcAgentKeys = new Set(agents.map((a) => a.key));
     for (const key of this.codexScreenHints.keys()) if (!hcAgentKeys.has(key)) this.codexScreenHints.delete(key);
-    for (const key of this.sessionBindDiagAt.keys()) if (!hcAgentKeys.has(key)) this.sessionBindDiagAt.delete(key);
+    this.sessionBindDiag.prune(hcAgentKeys);
     this.procStarts.observe(live);
     const herdrLabels = {
       workspace: (wsId?: string) => this.herdr.resolveWorkspaceName(wsId),
@@ -1990,9 +2008,7 @@ export class Host {
       for (const k of [...this.falseWorkingByAgent.keys()]) {
         if (!liveKeys.has(k)) this.falseWorkingByAgent.delete(k);
       }
-      for (const k of [...this.falseWorkingNotedByAgent.keys()]) {
-        if (!liveKeys.has(k)) this.falseWorkingNotedByAgent.delete(k);
-      }
+      this.falseWorkingNotedByAgent.prune(liveKeys);
       for (const k of [...this.liveForegroundGenByAgent.keys()]) {
         if (!liveKeys.has(k)) this.liveForegroundGenByAgent.delete(k);
       }
@@ -2584,9 +2600,8 @@ export class Host {
     if (this.sources.includes("hc")) {
       this.sessionRestorer.observe(this.hc.terminals, published);
     }
-    const data = measureHostStage("snapshotJSON", () => JSON.stringify(published.map((a) => ({ ...a, updatedAt: 0 }))));
-    if (data === this.lastPublished) return;
-    this.lastPublished = data;
+    const changed = measureHostStage("snapshotJSON", () => this.snapshotDiffer.hasChanged(published));
+    if (!changed) return;
     this.send({ type: "agents", agents: published });
     const now = Date.now();
     const needsImmediateScan = this.agents.some((a) => {
@@ -2659,7 +2674,7 @@ export class Host {
       if (rawSock && typeof rawSock.setKeepAlive === "function") rawSock.setKeepAlive(true, 15_000);
       this.log(`connected to ${server}`);
       this.hello();
-      this.lastPublished = "";
+      this.snapshotDiffer.reset();
       this.publishNow();
       // What happened while the link was down goes up first.
       this.flushLogs();
@@ -2906,6 +2921,7 @@ export class Host {
       ((f.params as { input?: { type?: string } } | undefined)?.input?.type !== "ack")
     );
     if (upload) this.activeUploadRpcs++;
+    const endForegroundRpc = FOREGROUND_INTERACTIVE_RPCS.has(f.method) ? (this.loadCtrl?.beginForegroundRpc() ?? null) : null;
     if (controlWork) {
       this.activeControlRpcs++;
       this.activeControlRpcMethods.set(f.method, (this.activeControlRpcMethods.get(f.method) ?? 0) + 1);
@@ -2955,6 +2971,7 @@ export class Host {
         });
       }
     } finally {
+      endForegroundRpc?.();
       if (upload) this.activeUploadRpcs--;
       if (controlWork) {
         this.activeControlRpcs--;
@@ -4984,8 +5001,7 @@ export class Host {
       if (changed) this.publish();
       return;
     }
-    await Promise.all(
-      inspectable.map(async (a) => {
+    await runBoundedWithYield(inspectable, this.loadCtrl.screenScanConcurrency(), async (a) => {
         try {
           if (!this.hc.terminals.has(a.localId)) return;
           const beforeRawSig = this.rawHcSig(a.localId, a);
@@ -5023,17 +5039,12 @@ export class Host {
               if (this.falseReviewBlockedByAgent.delete(a.key) || this.staleBlockedResumedByAgent.delete(a.key)) changed = true;
               this.agyReviewBlockGate.clear(a.key);
               if (this.falseWorkingByAgent.delete(a.key)) changed = true;
-              this.falseWorkingNotedByAgent.delete(a.key);
+              this.falseWorkingNotedByAgent.clear(a.key);
               if (this.activeInteractionByAgent.delete(a.key)) changed = true;
               if (this.liveQuestionToolByAgent.delete(a.key)) changed = true;
               if (this.subscreenByAgent.delete(a.key)) changed = true;
               const prevQuota = this.inlineQuotaErrorByAgent.get(a.key);
-              if (
-                !prevQuota ||
-                prevQuota.rawSig !== beforeRawSig ||
-                prevQuota.error.statusNote !== inlineQuotaErr.statusNote ||
-                prevQuota.error.kind !== inlineQuotaErr.kind
-              ) {
+              if (!isSameInlineQuotaError(prevQuota?.error, inlineQuotaErr)) {
                 this.inlineQuotaErrorByAgent.set(a.key, { rawSig: beforeRawSig, error: inlineQuotaErr });
                 changed = true;
                 this.note(
@@ -5042,6 +5053,8 @@ export class Host {
                   `detected inline ${inlineQuotaErr.kind} error on ${a.localId} (${rawHarness}): ${inlineQuotaErr.statusNote}`,
                   { agent: a.key, harness: rawHarness, kind: inlineQuotaErr.kind },
                 );
+              } else if (prevQuota && prevQuota.rawSig !== beforeRawSig) {
+                this.inlineQuotaErrorByAgent.set(a.key, { rawSig: beforeRawSig, error: inlineQuotaErr });
               }
             }
             if (rawStatus === "idle" || rawStatus === "done") {
@@ -5137,7 +5150,7 @@ export class Host {
             if (rawStatus === "working" && isFalseWorkingCandidateHarness(rawHarness)) {
               const currentSessionKey = this.selfByKey.get(a.key)?.sessionKey ?? a.sessionKey;
               if (this.hasActiveForegroundTurn(a.key, currentSessionKey)) {
-                this.falseWorkingNotedByAgent.delete(a.key);
+                this.falseWorkingNotedByAgent.clear(a.key);
                 if (this.falseWorkingByAgent.delete(a.key)) changed = true;
               } else {
                 const isFalseWork = isFalseWorkingState({
@@ -5154,8 +5167,7 @@ export class Host {
                       this.falseWorkingByAgent.set(a.key, beforeRawSig);
                       changed = true;
                     }
-                    if (this.falseWorkingNotedByAgent.get(a.key) !== demotedTarget) {
-                      this.falseWorkingNotedByAgent.set(a.key, demotedTarget);
+                    if (this.falseWorkingNotedByAgent.recordFalseWorking(a.key, demotedTarget)) {
                       this.note(
                         "info",
                         "hc.false_working",
@@ -5166,15 +5178,16 @@ export class Host {
                   }
                 } else {
                   if (!scanStaleByForeground) {
-                    this.falseWorkingNotedByAgent.delete(a.key);
+                    this.falseWorkingNotedByAgent.recordNotFalseWorking(a.key);
                   }
                   if (this.falseWorkingByAgent.delete(a.key)) {
                     changed = true;
                   }
                 }
               }
-            } else if (this.falseWorkingByAgent.delete(a.key)) {
-              changed = true;
+            } else {
+              this.falseWorkingNotedByAgent.clear(a.key);
+              if (this.falseWorkingByAgent.delete(a.key)) changed = true;
             }
           }
           if (
@@ -5204,8 +5217,7 @@ export class Host {
         } catch {
           if (this.needsReviewBlockScan(a, this.rawHcSig(a.localId, a))) this.scheduleInteractionRescan(500);
         }
-      }),
-    );
+      }, { shouldStop: () => this.stopped });
     if (changed) this.publish();
   }
 
@@ -5409,51 +5421,20 @@ export class Host {
     }
     if (!a.sessionKey) {
       if (!a.isShell && !isExitedToShell(a) && !this.stopped) {
-        const now = Date.now();
-        const prevDiag = this.sessionBindDiagAt.get(a.key) ?? 0;
-        if (now - prevDiag >= SESSION_BIND_DIAG_COOLDOWN_MS) {
-          this.sessionBindDiagAt.set(a.key, now);
-          const h = harnessId(a.harness);
-          const rawPid =
-            (a.source === "hc" ? this.hc.terminals.get(a.localId)?.foreground?.pid : undefined) ?? a.programPid;
-          const fdSupported = isFdSupportedHarness(h);
-          const hasFdHit = Boolean(fdSupported && rawPid && this.sessionHints.fdSession(h, rawPid));
-          const claimed = new Set(this.agents.map(x => x.sessionKey).filter(Boolean));
-          const sameHarnessCwdLivePeers =
-            h && a.cwd
-              ? this.agents.filter(
-                  (x) => !x.sessionKey && !x.isShell && !isExitedToShell(x) && harnessId(x.harness) === h && x.cwd === a.cwd,
-                ).length
-              : 0;
-          const unifloCandidatesForHarnessCwd =
-            h && a.cwd
-              ? this.uniflo.sessions.filter((s) => !s.parent && !claimed.has(s.key) && harnessId(s.harness) === h && s.cwd === a.cwd).length
-              : 0;
-          const clearedRecently = this.sessionClearedByAgent.has(a.key);
-          const reason = diagnoseSessionUnboundReason({
-            unifloAvailable: this.sources.includes("uniflo"),
-            clearedRecently,
-            hasPid: Boolean(rawPid),
-            fdSupported,
-            hasFdHit,
-            sameHarnessCwdLivePeers,
-            unifloCandidatesForHarnessCwd,
-          });
-          this.note("warn", "session.bind", "session bind unresolved", {
-            agent: a.localId,
-            harness: h ?? "unknown",
-            status: a.status,
-            hasPid: Boolean(rawPid),
-            fdSupported,
-            hasFdHit,
-            sameCwdPeers: sameHarnessCwdLivePeers,
-            candidates: unifloCandidatesForHarnessCwd,
-            reason,
-          });
-        }
+        const h = harnessId(a.harness);
+        const rawPid = (a.source === "hc" ? this.hc.terminals.get(a.localId)?.foreground?.pid : undefined) ?? a.programPid;
+        const fdSupported = isFdSupportedHarness(h);
+        const diag = evaluateSessionUnboundDiag({
+          agent: a, agents: this.agents, sessions: this.uniflo.sessions, rawPid, fdSupported,
+          hasFdHit: Boolean(fdSupported && rawPid && this.sessionHints.fdSession(h, rawPid)),
+          unifloAvailable: this.sources.includes("uniflo"), clearedRecently: this.sessionClearedByAgent.has(a.key),
+          isExited: isExitedToShell, deduper: this.sessionBindDiag,
+        });
+        if (diag) this.note(diag.level, "session.bind", "session bind unresolved", diag.fields);
       }
       return null;
     }
+    this.sessionBindDiag.clear(a.key);
     if (a.sessionKey === this.sessionClearedByAgent.get(a.key)?.prevSessionKey) return null;
     if (sub === undefined || sub === null || sub === "") { bound?.(a); return a.sessionKey; }
     if (typeof sub !== "string") throw new RpcFailure("bad_request", "sub must be a session key");
@@ -5737,6 +5718,7 @@ export class Host {
       return await fn();
     } catch (e) {
       if (e instanceof FilesError) throw new RpcFailure(e.code, e.message);
+      if (e instanceof FileReadDeadlineError) throw new RpcFailure("timeout", e.message);
       const code = (e as NodeJS.ErrnoException).code;
       if (code === "ENOENT") throw new RpcFailure("not_found", "没有这个文件或目录");
       if (code === "EACCES" || code === "EPERM") throw new RpcFailure("forbidden", "没有权限读它");
@@ -6551,10 +6533,17 @@ export class Host {
     "session.children": async (p) => {
       const target = await this.sessionTarget(p.agent, p.sub);
       if (!target) return { sessions: [] };
-      const cacheKey = JSON.stringify([target.owner, p.sub, target.key]);
-      const sessions = await this.childrenReads.get(cacheKey, () => this.uniflo.children(target.key));
-      requireSessionOwner(target, this.resolve(p.agent));
-      return { sessions: sessions.filter(s => this.uniflo.allowsListedChild(target.key, s)) };
+      return readSessionChildrenWithFallback({
+        cacheKey: JSON.stringify([target.owner, p.sub ?? "", target.key]),
+        revision: `${target.owner}:${this.uniflo.sessionRevision(target.key)}`,
+        ttlMs: this.uniflo.live ? 30_000 : SESSION_CHILDREN_READ_TTL_MS,
+        staleFallbackMs: SESSION_CHILDREN_STALE_FALLBACK_MS,
+        sessionKey: target.key,
+        cache: this.childrenReads,
+        load: () => this.uniflo.children(target.key),
+        allow: (s) => this.uniflo.allowsListedChild(target.key, s),
+        verifyOwner: () => requireSessionOwner(target, this.resolve(p.agent)),
+      });
     },
     "spaces.list": async () => {
       void this.launchers; // Discover in parallel without blocking space reads.
@@ -7129,13 +7118,18 @@ export class Host {
         if (!hasAgent) {
           const cwdRaw = typeof p.cwd === "string" ? p.cwd.trim() : "", pathRaw = typeof p.path === "string" ? p.path.trim() : "";
           if (!pathRaw) throw new RpcFailure("bad_request", "需要提供 path");
-          const safeRoot = cwdRaw ? (await this.files(() => resolveInside(homedir(), cwdRaw, { privateDirs, extraRoots }))).real : homedir();
-          const r = await this.files(() => readFileSlice(safeRoot, p, { privateDirs, extraRoots })), ms = Date.now() - t0;
+          const r = await this.files(() => withFileReadDeadline(FILES_READ_HARD_DEADLINE_MS, async (signal) => {
+            const safeRoot = cwdRaw ? (await resolveInside(homedir(), cwdRaw, { privateDirs, extraRoots, signal })).real : homedir();
+            return readFileSlice(safeRoot, p, { privateDirs, extraRoots, signal });
+          }));
+          const ms = Date.now() - t0;
           this.note("debug", "files", `files.read host "${r.path}" ${r.bytes}/${r.size} bytes${r.binary ? " binary" : ""} ${ms}ms`);
           emitHostFileReadDiagnostic((l, k, m, d) => this.note(l, k, m, d), { pathOrExt: r.path, ms, bytes: r.bytes, ok: true });
           return r;
         }
-        const a = this.resolve(p.agent), r = await this.files(() => readFileSlice(a.cwd, p, { privateDirs, extraRoots })), ms = Date.now() - t0;
+        const a = this.resolve(p.agent);
+        const r = await this.files(() => withFileReadDeadline(FILES_READ_HARD_DEADLINE_MS, (signal) => readFileSlice(a.cwd, p, { privateDirs, extraRoots, signal })));
+        const ms = Date.now() - t0;
         this.note("debug", "files", `files.read ${a.localId} "${r.path}" ${r.bytes}/${r.size} bytes${r.binary ? " binary" : ""} ${ms}ms`, { agent: a.key });
         emitHostFileReadDiagnostic((l, k, m, d) => this.note(l, k, m, d), { pathOrExt: r.path, ms, bytes: r.bytes, ok: true });
         return r;
@@ -7234,12 +7228,12 @@ export class Host {
       return { harness: a.harness, commands, ...(agyVersion ? { agyVersion } : {}) };
     },
     "agent.usage": async (p) => {
-      const a = this.resolve(p.agent);
-      const isLite = p.lite === true;
+      const a = this.resolve(p.agent), isLite = p.lite === true, unifloReady = this.sources.includes("uniflo");
       const key = shouldSkipSessionOfInAgentUsage(a, isLite) ? a.sessionKey : ((await this.sessionOf(p.agent, undefined).catch(() => null)) ?? a.sessionKey);
-      const cacheKey = `${binding(a)}:${key ?? ""}:${isLite ? "lite" : "full"}:${getUsageQuotaRevision()}`;
-      return this.usageReads.get(cacheKey, () =>
-        this.withBgRpc(() => getAgentUsageReport(a, { uniflo: this.uniflo, unifloReady: this.sources.includes("uniflo"), sessionKey: key ?? undefined, lite: isLite })),
+      const quotaRev = getUsageQuotaRevision(), sessionRev = key ? this.uniflo.sessionRevision(key) : 0;
+      const revision = `${quotaRev}:${unifloReady ? 1 : 0}:${sessionRev}:${a.model ?? ""}:${a.turn ?? 0}:${a.contextTokens ?? ""}:${a.costUsd ?? ""}:${isLite ? getUsageWindowCacheStamp() : ""}`;
+      return this.usageReads.getOrLoad(`${binding(a)}:${key ?? ""}:${isLite ? "lite" : "full"}`, { revision, ttlMs: isLite ? 30_000 : 15_000, tags: key ? [key, a.key] : [a.key] }, () =>
+        this.withBgRpc(() => getAgentUsageReport(a, { uniflo: this.uniflo, unifloReady, sessionKey: key ?? undefined, lite: isLite, quotaRevision: quotaRev })),
       );
     },
     "host.quotas": async (p) => {
@@ -7456,7 +7450,7 @@ export class Host {
                   replyPayload,
                   replyWatermark,
                 );
-                replyRecorded = true;
+                replyRecorded = true; this.peerProjectionRev += 1;
               } catch {
                 /* duplicate reply timeline entry */
               }
@@ -7471,7 +7465,7 @@ export class Host {
                   await this.herdr.send(target.localId, replyPayload, true);
                 }
               } catch (sendErr) {
-                if (replyRecorded) this.peerTimeline.forget(replyTimelineId);
+                if (replyRecorded) { this.peerTimeline.forget(replyTimelineId); this.peerProjectionRev += 1; }
                 throw sendErr;
               }
             });
@@ -7524,7 +7518,7 @@ export class Host {
           this.peerTimeline.record({
             id: p.id, sender: peerRef(sender), alias: sender.name || sender.title,
             ...(p.requiresReply ? { requiresReply: true } : {}),
-          }, peerRef(target), envelope, watermark);
+          }, peerRef(target), envelope, watermark); this.peerProjectionRev += 1;
           try {
             if (wake) await this.sendAwoken(wake, envelope, true, checkTarget);
             else if (target.source === "hc") {
@@ -7545,7 +7539,7 @@ export class Host {
               throw new Error("not an interactive harness");
             }
           } catch (error) {
-            this.peerTimeline.forget(p.id);
+            this.peerTimeline.forget(p.id); this.peerProjectionRev += 1;
             throw error;
           }
         });
@@ -7609,7 +7603,7 @@ export class Host {
             const version = this.observedModels.version(a), selection = this.observedModels.selection(a);
             let observed: { currentModel?: string; currentThinking?: string } = {};
             const result = await getAgentModels(a, {
-              discovery: modelCatalogCache,
+              discovery: this.hotModelCatalog,
               uniflo: this.uniflo, unifloReady: this.sources.includes("uniflo"),
               currentModelOverride: selection?.currentModel, currentThinkingOverride: selection?.currentThinking,
               readTerminalTail: () => this.readModelText(a), onObserved: (value) => { observed = value; },
@@ -7649,7 +7643,7 @@ export class Host {
         throw new RpcFailure("not_found", `这台电脑上没有安装程序「${rawLauncher}」`);
       }
       return await getHarnessModels(matched.id, {
-        discovery: modelCatalogCache,
+        discovery: this.hotModelCatalog,
         refresh: p.refresh === true,
         uniflo: this.uniflo,
         unifloReady: this.sources.includes("uniflo"),

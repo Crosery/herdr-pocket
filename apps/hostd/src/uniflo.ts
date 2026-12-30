@@ -42,6 +42,7 @@ import {
   isSessionClaimedByOtherAgent, isSessionInAgentBirthWindow, mergeLiveRootsIntoFetchedRoots,
 } from "./sessionSyncHelpers.ts";
 import { measureHostStage } from "./hostStages.ts";
+import { disambiguateSameCwdSessions } from "./sessionBindDisambig.ts";
 import { type EventsPageResult, terminalMissingStatus, isTransientUnifloEventsError, sliceCachedEventsPage, UNIFLO_EVENTS_CACHE_MAX_ENTRIES, UNIFLO_EVENTS_CACHE_TTL_LIVE_MS, UNIFLO_EVENTS_CACHE_TTL_POLL_MS, UNIFLO_EVENTS_STALE_BG_REFRESH_DELAY_MS, UNIFLO_EVENTS_STALE_IF_ERROR_MAX_AGE_MS, UNIFLO_STALE_BG_COOLDOWN_BUFFER_MS, UnifloEventsResilience } from "./unifloEventsResilience.ts";
 import { cleanTitle, run } from "./util.ts";
 export { UNIFLO_EVENTS_STALE_IF_ERROR_MAX_AGE_MS } from "./unifloEventsResilience.ts";
@@ -1787,8 +1788,9 @@ export class UnifloAdapter {
     this.token = token;
   }
 
-  /** Optional hook invoked when `/v1/stream` drops or refuses connection so hostd can self-heal a crashed daemon. */
+  /** Optional hooks for `/v1/stream` disconnect recovery and adaptive off-thread JSON parse threshold. */
   onStreamDisconnected?: () => void;
+  jsonWorkerOffloadBytes?: () => number;
 
   get baseUrl(): string {
     return this.base;
@@ -2753,19 +2755,12 @@ export class UnifloAdapter {
     return { ok: res.ok, status: res.status, body };
   }
 
-  private async get(
-    path: string,
-    priority: "interactive" | "background" = "interactive",
-    signal?: AbortSignal,
-    bypassBackgroundLane = false,
-  ): Promise<any> {
+  private async get(path: string, priority: "interactive" | "background" = "interactive", signal?: AbortSignal, bypassBackgroundLane = false): Promise<any> {
     const sem = priority === "background" ? this.backgroundSem : this.interactiveSem;
     return getUnifloJson(this.base, path, sem, {
-      headers: this.token ? { Authorization: `Bearer ${this.token}` } : {},
-      timeoutMs: this.requestTimeoutMs,
-      priority,
-      signal,
+      headers: this.token ? { Authorization: `Bearer ${this.token}` } : {}, timeoutMs: this.requestTimeoutMs, priority, signal,
       ...(bypassBackgroundLane ? { bypassBackgroundLane: true } : {}),
+      ...(this.jsonWorkerOffloadBytes ? { offloadBytes: this.jsonWorkerOffloadBytes() } : {}),
     });
   }
 
@@ -3337,6 +3332,7 @@ export class UnifloAdapter {
       }
     }
 
+    disambiguateSameCwdSessions({ agents, sessions: this.sessions, matched, used, pids, effectiveBorn, isEligible: (a, s) => s.updated_at > weekAgo && !explicitHintMiss.has(a.key) && fits(a, s) && !isSessionClaimedByOtherAgent(s, a.key, pids.get(a.key), ownership) });
     const groups = new Map<string, Agent[]>();
     for (const a of agents) {
       if (isShellOrExited(a) || matched.has(a.key) || explicitHintMiss.has(a.key) || !a.cwd) continue;
@@ -3728,7 +3724,7 @@ export class UnifloAdapter {
   /** Detailed token, cache, reasoning, context, daily rollup, subagent rollup, and per-model breakdown for one Uniflo session key. */
   async sessionUsage(sessionKey: string, opts?: { skipModels?: boolean; includeSubagents?: boolean }): Promise<NonNullable<AgentUsageReport["session"]> & Pick<AgentUsageReport, "model" | "models">> {
     const mode = opts?.skipModels && opts?.includeSubagents === false ? "lite" : "full";
-    const metaUpdatedAt = this.named.get(sessionKey)?.updated_at ?? this.sessions.find((s) => s.key === sessionKey)?.updated_at;
+    const rawUpd = this.named.get(sessionKey)?.updated_at ?? this.sessions.find((s) => s.key === sessionKey)?.updated_at; const rev = this.sessionRevision(sessionKey); const metaUpdatedAt = rawUpd !== undefined ? (rawUpd % 1e11) * 4096 + (rev & 4095) : (this.live ? rev : undefined);
     return this.sessionUsageCache.getOrFetch(sessionKey, mode, metaUpdatedAt, () => this.fetchSessionUsageUncached(sessionKey, opts));
   }
   private async fetchSessionUsageUncached(sessionKey: string, opts?: { skipModels?: boolean; includeSubagents?: boolean }): Promise<NonNullable<AgentUsageReport["session"]> & Pick<AgentUsageReport, "model" | "models">> {
@@ -4012,7 +4008,7 @@ export class UnifloAdapter {
     if (this.missing.has(parentKey)) return [];
     const convert = (rows: UnifloSession[]) => this.workerIdentities.enrich(parentKey,
       rows.filter(s => this.allowsListedChild(parentKey, s)).slice(0, CHILDREN_RESULT_LIMIT).map(s => this.toSubSession(s, parentKey)),
-      path => this.get(path, "background"), async () => {
+      path => this.get(path, "interactive"), async () => {
         if (!["127.0.0.1", "localhost", "[::1]"].includes(new URL(this.base).hostname)) return;
         const source = await this.sessionSourcePath(parentKey);
         return source ? resolveTranscriptPath(source) : undefined;
@@ -4028,7 +4024,7 @@ export class UnifloAdapter {
     const shouldCache = (sessions: SubSession[]) => !parentKey.startsWith("antigravity:") || sessions.every((s) => Boolean(s.role));
     return this.childrenCache.getOrLoad(parentKey, ChildrenRosterCache.rosterSignature(null), CHILDREN_ROSTER_CACHE_TTL_FALLBACK_MS, async () => {
       const q = new URLSearchParams({ q: `parent:${parentKey}`, limit: String(CHILDREN_RESULT_LIMIT) });
-      return convert((await this.get(`/v1/sessions?${q}`, "background")) as UnifloSession[]);
+      return convert((await this.get(`/v1/sessions?${q}`, "interactive")) as UnifloSession[]);
     }, shouldCache);
   }
 

@@ -1,7 +1,7 @@
 import { arch, cpus, freemem, loadavg, release, totalmem } from "node:os";
 import { monitorEventLoopDelay, performance } from "node:perf_hooks";
 import type { LogLevel } from "@herdr-pocket/protocol";
-import { startHostEventLoopMonitor } from "./eventLoopMonitor.ts";
+import { startHostEventLoopMonitor, type HostEventLoopSample } from "./eventLoopMonitor.ts";
 
 export interface HostSystemProfile {
   os: string;
@@ -82,6 +82,8 @@ function roundMs(ms: number): number {
 export interface HostTelemetryOptions {
   /** Monotonic millisecond clock used for idle overrun math (defaults to `performance.now()`). */
   monotonicNowMs?: () => number;
+  /** Optional hook receiving each event-loop sample for adaptive backpressure control. */
+  onEventLoopSample?: (sample: HostEventLoopSample) => void;
 }
 
 export interface HostTelemetryController {
@@ -107,6 +109,7 @@ export function startHostTelemetry(
   const monotonicNowMs = opts.monotonicNowMs ?? (() => performance.now());
   const eventLoopMonitor = startHostEventLoopMonitor({
     emit,
+    onSample: opts.onEventLoopSample,
     readActiveOps: () => {
       const s = readStats();
       return s.activeStreams + s.directPeers;

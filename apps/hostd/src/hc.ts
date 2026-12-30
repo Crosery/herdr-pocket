@@ -1,4 +1,5 @@
 import { clipInteractionPrompt, extractMenuPrompt } from "./questionMenu.ts";
+import { isInlineQuotaDiscussionOrSpecLine } from "./inlineQuotaGuard.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import {
@@ -304,8 +305,6 @@ const INLINE_QUOTA_CONTINUATION_LINE_RE =
 const INLINE_QUOTA_CODE_OR_DIFF_LINE_RE =
   /^(?:[+-](?:\s|$)|@@\s|\d+\s*[|│:]\s|\s*at\s+\S+\s*\()|^\s*(?:(?:export\s+)?(?:const|let|var)\s+\w+\s*=|(?:export\s+)?(?:async\s+)?function\s+\w+\s*\(|import\s+[\w{*]|\s*return\s+(?:['"`{\[(]|null\b|false\b|true\b)|throw\s+new\s+\w+|(?:assert|expect|describe|test|it)\s*[.(]|case\s+['"`]|console\.\w+\s*\()|\b(?:apps|packages|tests|src)\/[\w./-]+\.(?:ts|tsx|js|mjs|cjs|rs|py)\b/;
 const INLINE_QUOTA_MARKDOWN_BULLET_RE = /^(?:[-*•]\s+|\d+[.)]\s+|#{1,6}\s+)/;
-const INLINE_QUOTA_DISCUSSION_PROSE_RE =
-  /(?:检测|修复|测试|回归|单测|用例|断言|示例|文档|排查|根因|拦截|误判|复现|时服务端|时服务器|时接口|时客户端|会返回\s*429|返回\s*429|状态码\s*429|表示|意味着|意思是|指的是|通常|一般会|建议(?:增加|使用|加入|加上|采用|实现|做)|指数退避|退避重试|限流策略|重试策略|降级策略|如何处理|怎么处理|避免触发|防止触发|例如|比如|举例|说明|当.{0,12}(?:超限|耗尽|限流|频繁)时|如果.{0,12}(?:超限|耗尽|限流|频繁)|\b(?:detect|detector|test|assert|fixture|mock|regex|regexp|repro|regression|handling|guard|parse|means|indicates|represents|signifies|refers\s+to|occurs\s+when|happens\s+when|is\s+used\s+(?:for|to)|is\s+returned\s+(?:when|if|by)|is\s+a\s+standard|responses?\s+(?:should|can|will|may|must)|errors?\s+(?:should|can|will|may|must)|should\s+(?:trigger|retry|handle|use|return|implement|backoff|fall\s*back)|recommend(?:ed|s)?|exponential\s+backoff|backoff\s+retry|retry\s+strategy|how\s+to\s+handle|for\s+example|e\.g\.|such\s+as|when\s+(?:a|the)\s+(?:client|server|user|api)|client\s+sent\s+too\s+many|(?:server|api)\s+returns?|status\s+code\s+429|in\s+general|typically|usually|best\s+practice|for\s+rate\s+limiting)\b)/i;
 const INLINE_QUOTA_RESET_PATTERNS: readonly RegExp[] = [
   /\bresets?\s+(?:at\s+|in\s+|after\s+)?([A-Za-z0-9:,/+\-()\s]{2,48}?)(?:[.。\n]|$)/i,
   /\byour\s+quota\s+will\s+reset\s+(?:at\s+|in\s+|after\s+)?([A-Za-z0-9:,/+\-()\s]{2,48}?)(?:[.。\n]|$)/i,
@@ -652,7 +651,7 @@ export function detectScreenInlineQuotaError(
           ) {
             continue;
           }
-          if (!hasExplicitErrorMarker && INLINE_QUOTA_DISCUSSION_PROSE_RE.test(line)) continue;
+          if (isInlineQuotaDiscussionOrSpecLine(line, match.index, match[0].length, hasExplicitErrorMarker)) continue;
 
           // If we matched a secondary continuation line (such as `Add AI credits:` below
           // `▲ You've reached your Google AI Ultra quota limit. Resets ...`), promote the
@@ -678,13 +677,12 @@ export function detectScreenInlineQuotaError(
                 continue;
               }
               const upIsJsonError = isStructuredJsonErrorLine(upEntry.text);
-              const quotaPat = INLINE_QUOTA_ERROR_PATTERNS[0]!;
-              const upMatch = quotaPat.re.exec(upEntry.text);
+              const upHasMarker = INLINE_ERROR_LEADING_MARKER_RE.test(upEntry.text) || upIsJsonError;
+              const upMatch = INLINE_QUOTA_ERROR_PATTERNS[0]!.re.exec(upEntry.text);
               if (
                 upMatch &&
-                !isMatchEnclosedInQuotesOrCode(upEntry.text, upMatch.index, upMatch[0].length, {
-                  allowDoubleQuotes: upIsJsonError,
-                })
+                !isMatchEnclosedInQuotesOrCode(upEntry.text, upMatch.index, upMatch[0].length, { allowDoubleQuotes: upIsJsonError }) &&
+                !isInlineQuotaDiscussionOrSpecLine(upEntry.text, upMatch.index, upMatch[0].length, upHasMarker)
               ) {
                 bestIdx = up;
                 bestKind = "quota";

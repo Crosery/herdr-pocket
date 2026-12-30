@@ -1,4 +1,5 @@
 import { INPUT_TRANSITION_BUDGET_MS, settleBrowserInput } from "./portal/settleBrowserInput.ts";
+import { IDLE_BACKGROUND_PAGE_REAP_MS, MAX_PAGES_PER_BROWSER_SPACE, MAX_TOTAL_BROWSER_PAGES, disposeOrphanWorkProfilePoolsFromMap, pickDisposableSpaceVictim, runBrowserSpaceGovernance } from "./browserSpaceGovernance.ts";
 import { HUMAN_VIEWPORT_FLUSH_GRACE_MS, HUMAN_VIEWPORT_FLUSH_TIMEOUT_MS, needsViewportFlush, withBoundedViewportFlush } from "./portal/humanInputLane.ts";
 import {
   computeSnapshotDiff,
@@ -287,6 +288,8 @@ interface ManagedPage {
   url: string;
   origin?: string;
   openedBy: "agent" | "user" | "popup";
+  createdAt?: number;
+  lastUsedAt?: number;
   snapshotId?: string;
   lastSnapshotLines?: string[];
   lastSnapshotOptions?: string;
@@ -1560,30 +1563,29 @@ export class AiBrowserEngine {
   private activeSpaceOps = new Map<string, number>();
   private allocQueueTail: Promise<void> = Promise.resolve();
   private readonly maxActiveSpaces: number;
+  private readonly maxPagesPerSpace: number;
+  private readonly maxTotalPages: number;
+  private readonly idleBackgroundPageReapMs: number;
   private readonly ephemeralIdleReapMs: number;
   private readonly finishedAgentIdleReapMs: number;
   private readonly now: () => number;
   private reaperTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(opts?: {
-    pool?: CdpBrowserPool;
-    profileRoot?: string;
+    pool?: CdpBrowserPool; profileRoot?: string;
     createIsolatedProfilePool?: (safeProfileId: string, profileDir: string) => CdpBrowserPool;
-    hooks?: AiBrowserEngineHooks;
-    onLog?: AiBrowserLogFn;
-    logBuffer?: LogBuffer;
-    maxActiveSpaces?: number;
-    ephemeralIdleReapMs?: number;
-    finishedAgentIdleReapMs?: number;
-    reaperIntervalMs?: number;
-    now?: () => number;
+    hooks?: AiBrowserEngineHooks; onLog?: AiBrowserLogFn; logBuffer?: LogBuffer;
+    maxActiveSpaces?: number; maxPagesPerSpace?: number; maxTotalPages?: number;
+    idleBackgroundPageReapMs?: number; ephemeralIdleReapMs?: number; finishedAgentIdleReapMs?: number;
+    reaperIntervalMs?: number; now?: () => number;
   }) {
-    this.hooks = opts?.hooks ?? {};
-    this.logFn = opts?.onLog ?? null;
-    this.logBuffer = opts?.logBuffer ?? null;
+    this.hooks = opts?.hooks ?? {}; this.logFn = opts?.onLog ?? null; this.logBuffer = opts?.logBuffer ?? null;
     this.profileRoot = opts?.profileRoot ?? join(stateDir(), "ai-browser");
     this.createIsolatedProfilePool = opts?.createIsolatedProfilePool;
     this.maxActiveSpaces = Math.max(1, Math.floor(opts?.maxActiveSpaces ?? MAX_ACTIVE_BROWSER_SPACES));
+    this.maxPagesPerSpace = Math.max(1, Math.floor(opts?.maxPagesPerSpace ?? MAX_PAGES_PER_BROWSER_SPACE));
+    this.maxTotalPages = Math.max(this.maxPagesPerSpace, Math.floor(opts?.maxTotalPages ?? MAX_TOTAL_BROWSER_PAGES));
+    this.idleBackgroundPageReapMs = Math.max(0, opts?.idleBackgroundPageReapMs ?? IDLE_BACKGROUND_PAGE_REAP_MS);
     this.ephemeralIdleReapMs = Math.max(0, opts?.ephemeralIdleReapMs ?? EPHEMERAL_IDLE_REAP_MS);
     this.finishedAgentIdleReapMs = Math.max(0, opts?.finishedAgentIdleReapMs ?? FINISHED_AGENT_IDLE_REAP_MS);
     this.now = opts?.now ?? (() => Date.now());
@@ -2197,7 +2199,22 @@ export class AiBrowserEngine {
     return true;
   }
 
-  /** Reaps idle disposable AI spaces past their configured idle threshold. Never touches user/handoff/active spaces. */
+  /** Deterministic browser-space page & orphan-pool governance (`N-01`). */
+  governPages(opts?: { keepSpaceId?: string; keepPageLabel?: string; nowMs?: number }): number {
+    return runBrowserSpaceGovernance<ManagedPage, ManagedSpace>({
+      spaces: this.spaces, workProfilePools: this.workProfilePools,
+      policy: { maxPagesPerSpace: this.maxPagesPerSpace, maxTotalPages: this.maxTotalPages, idleBackgroundPageReapMs: this.idleBackgroundPageReapMs },
+      cb: {
+        isPageClosedOrMissing: (sp, pg) => { const s = sp.pool.get(pg.portalKey); return !s || Boolean(s.closed); },
+        isPageWatched: (sp, pg) => { const s = sp.pool.get(pg.portalKey); return Boolean(s && typeof s.hasActiveWatchers === "function" && s.hasActiveWatchers()); },
+        hasPageLock: (sid, lbl) => this.pageWriteLocks.has(`${sid}:${lbl}`),
+      },
+      closePages: (sp, pages) => this.closeSpacePages(sp, pages), emitSpaceChanged: (sp) => this.emitSpaceChanged(sp),
+      nowMs: opts?.nowMs ?? this.now(), keepSpaceId: opts?.keepSpaceId, keepPageLabel: opts?.keepPageLabel,
+    }).closedPages;
+  }
+
+  /** Reaps idle disposable AI spaces and enforces page/context governance across all spaces. */
   reapIdleSpaces(nowMs = this.now()): string[] {
     const reaped: string[] = [];
     for (const sp of [...this.spaces.values()]) {
@@ -2210,6 +2227,7 @@ export class AiBrowserEngine {
         reaped.push(sp.id);
       }
     }
+    this.governPages({ nowMs });
     return reaped;
   }
 
@@ -2217,17 +2235,8 @@ export class AiBrowserEngine {
   private evictDisposableSpacesForQuota(targetMax: number, excludeSpaceId?: string): string[] {
     const evicted: string[] = [];
     while (this.spaces.size > targetMax) {
-      const candidates = [...this.spaces.values()].filter(
-        (sp) => sp.id !== excludeSpaceId && !this.isSpaceProtectedFromReap(sp),
-      );
-      if (candidates.length === 0) break;
-      candidates.sort((a, b) => {
-        const aEph = a.browserContextId ? 0 : 1;
-        const bEph = b.browserContextId ? 0 : 1;
-        if (aEph !== bEph) return aEph - bEph;
-        return a.updatedAt - b.updatedAt;
-      });
-      const victim = candidates[0]!;
+      const victim = pickDisposableSpaceVictim(this.spaces.values(), (sp) => this.isSpaceProtectedFromReap(sp), excludeSpaceId);
+      if (!victim) break;
       this.closeSpacePages(victim, victim.pages);
       this.teardownSpace(victim, "quota_lru_evict");
       evicted.push(victim.id);
@@ -2710,6 +2719,7 @@ export class AiBrowserEngine {
     this.recentPopupsBySpace.delete(sp.id);
     this.rejectPopupWaiters(sp.id, `浏览器空间 ${sp.id} 已关闭`);
     if (this.activeSpaceId === sp.id) this.activeSpaceId = this.spaces.keys().next().value ?? null;
+    disposeOrphanWorkProfilePoolsFromMap(this.workProfilePools, this.spaces.values());
     this.emitSpaceLifecycleLog("destroyed", sp, reason ? { reason } : undefined);
     this.hooks.onSpaceClosed?.(sp.id);
   }
@@ -2819,25 +2829,16 @@ export class AiBrowserEngine {
       }
       await this.applySpaceViewportToSession(ownerSpace, sess, openerSess);
       const pgUrl = sess.url || info.url || "about:blank";
+      const pgNow = this.now();
       const pg: ManagedPage = {
-        label,
-        pageId: `${ownerSpace.id}:${label}:${info.targetId}`,
-        portalKey,
-        targetId: info.targetId,
-        title: sess.title || info.title || info.url || "新标签页",
-        url: pgUrl,
-        origin: extractOrigin(pgUrl),
-        openedBy: "popup",
-        snapshotSeq: 0,
-        referenceFloorSeq: 0,
-        documentGeneration: 1,
+        label, pageId: `${ownerSpace.id}:${label}:${info.targetId}`, portalKey, targetId: info.targetId,
+        title: sess.title || info.title || info.url || "新标签页", url: pgUrl, origin: extractOrigin(pgUrl),
+        openedBy: "popup", createdAt: pgNow, lastUsedAt: pgNow, snapshotSeq: 0, referenceFloorSeq: 0, documentGeneration: 1,
       };
-      pg.unsubNet = sess.onNetworkChange(() => {
-        ownerSpace!.updatedAt = Date.now();
-        this.emitSpaceChanged(ownerSpace!);
-      });
+      pg.unsubNet = sess.onNetworkChange(() => { ownerSpace!.updatedAt = this.now(); pg.lastUsedAt = ownerSpace!.updatedAt; this.emitSpaceChanged(ownerSpace!); });
       ownerSpace.pages.push(pg);
       ownerSpace.activePage = label;
+      this.governPages({ keepSpaceId: ownerSpace.id, keepPageLabel: label, nowMs: pgNow });
       this.clearSpaceCursors(ownerSpace);
       ownerSpace.revision += 1;
       ownerSpace.updatedAt = Date.now();
@@ -3191,26 +3192,16 @@ export class AiBrowserEngine {
     if (numMatch) sp.nextPageNum = Math.max(sp.nextPageNum, Number(numMatch[1]) + 1);
     else sp.nextPageNum = Math.max(sp.nextPageNum, sp.pages.length + 2);
 
-    const pgUrl = openedUrl;
+    const pgNow = this.now();
     const pg: ManagedPage = {
-      label,
-      pageId: `${sp.id}:${label}:${openedTargetId}`,
-      portalKey,
-      targetId: openedTargetId,
-      title: openedTitle,
-      url: pgUrl,
-      origin: extractOrigin(pgUrl),
-      openedBy,
-      snapshotSeq: 0,
-      referenceFloorSeq: 0,
-      documentGeneration: 1,
+      label, pageId: `${sp.id}:${label}:${openedTargetId}`, portalKey, targetId: openedTargetId,
+      title: openedTitle, url: openedUrl, origin: extractOrigin(openedUrl), openedBy,
+      createdAt: pgNow, lastUsedAt: pgNow, snapshotSeq: 0, referenceFloorSeq: 0, documentGeneration: 1,
     };
-    pg.unsubNet = sess.onNetworkChange(() => {
-      sp.updatedAt = Date.now();
-      this.emitSpaceChanged(sp);
-    });
+    pg.unsubNet = sess.onNetworkChange(() => { sp.updatedAt = this.now(); pg.lastUsedAt = sp.updatedAt; this.emitSpaceChanged(sp); });
     sp.pages.push(pg);
     sp.activePage = pg.label;
+    this.governPages({ keepSpaceId: sp.id, keepPageLabel: pg.label, nowMs: pgNow });
     return { page: pg, sess, created: true };
   }
 
@@ -4707,6 +4698,7 @@ export class AiBrowserEngine {
             const hit = sp.pages.find((p) => p.label === want || p.targetId === want);
             if (!hit) throw makeEngineError("not_found", `未找到页签：${want ?? ""}`);
             sp.activePage = hit.label;
+            hit.lastUsedAt = this.now();
             const sess = sp.pool.get(hit.portalKey);
             if (!isUserActor && sp.ownership === "agentWorking") {
               sp.statusText = params.label || `切换页签 ${hit.label}`;
@@ -8161,15 +8153,17 @@ export class AiBrowserEngine {
     }
   }
 
-  /** Destroys a managed browser space and closes all its pages (invoked when a human closes the floating PiP). */
+  destroySpacesForAgent(agentKey: string, reason = "agent_unbound"): string[] {
+    const clean = agentKey.trim(), closed: string[] = [];
+    if (!clean) return closed;
+    for (const sp of [...this.spaces.values()]) if ((sp.ownerAgentId === clean || sp.agentKey === clean) && !this.isSpaceProtectedFromReap(sp)) { this.closeSpacePages(sp, sp.pages); this.teardownSpace(sp, reason); closed.push(sp.id); }
+    return closed;
+  }
+
   destroySpace(spaceId: string, reason = "user_closed"): boolean {
-    const clean = spaceId.trim();
-    if (!clean) return false;
-    const sp = this.spaces.get(clean);
+    const sp = spaceId.trim() ? this.spaces.get(spaceId.trim()) : undefined;
     if (!sp) return false;
-    this.closeSpacePages(sp, sp.pages);
-    this.teardownSpace(sp, reason);
-    return true;
+    this.closeSpacePages(sp, sp.pages); this.teardownSpace(sp, reason); return true;
   }
 
   shutdown(): void {

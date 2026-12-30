@@ -105,6 +105,88 @@ function unifloRecord(env: NodeJS.ProcessEnv, home: string, platform: NodeJS.Pla
       : env.XDG_CONFIG_HOME || join(base, ".config");
   return join(env.UNIFLO_CONFIG_DIR || join(dir, "uniflo"), "install.json");
 }
+
+export type UnifloInstallCheck =
+  | { ok: true; file: string; source: string; target: string; metadata: Record<string, unknown> }
+  | { ok: false; reason: "unsupported" | "missing_record" | "mismatch"; message: string };
+
+/** Single-source-of-truth standalone binary install check matching `stageTool` invariants. */
+export function checkUnifloStandaloneInstall(opts: {
+  bin: string;
+  env?: NodeJS.ProcessEnv;
+  home?: string;
+  platform?: NodeJS.Platform;
+  arch?: string;
+}): UnifloInstallCheck {
+  const env = opts.env ?? process.env;
+  const home = opts.home ?? homedir();
+  const platform = opts.platform ?? process.platform;
+  const arch = opts.arch ?? process.arch;
+  const cpu = arch === "arm64" ? "aarch64" : arch === "x64" ? "x86_64" : undefined;
+  if (!cpu || !["linux", "darwin", "win32"].includes(platform)) {
+    return { ok: false, reason: "unsupported", message: `该 ${platform}-${arch} 安装不支持安全暂存 uniflo，请在电脑上手动更新` };
+  }
+  const target =
+    cpu +
+    (platform === "darwin" ? "-apple-darwin" : platform === "linux" ? "-unknown-linux-musl" : "-pc-windows-msvc");
+  const file = unifloRecord(env, home, platform);
+  if (!existsSync(file) || !lstatSync(file).isFile()) {
+    return { ok: false, reason: "missing_record", message: "uniflo 未登记独立安装包，请使用原包管理器更新" };
+  }
+  if (!isAbsolute(opts.bin) || !existsSync(opts.bin)) {
+    return { ok: false, reason: "mismatch", message: "未确认 uniflo 安装位置" };
+  }
+  let source = "";
+  let metadata: Record<string, unknown> | null = null;
+  try {
+    source = readFileSync(file, "utf8");
+    metadata = JSON.parse(source) as Record<string, unknown>;
+  } catch {
+    return { ok: false, reason: "mismatch", message: "uniflo 安装记录无法解析，请使用原包管理器更新" };
+  }
+  let dest: string;
+  try {
+    dest = realpathSync(opts.bin);
+  } catch {
+    return { ok: false, reason: "mismatch", message: "未确认 uniflo 安装位置" };
+  }
+  if (
+    metadata?.method !== "binary" ||
+    (metadata.target && metadata.target !== target) ||
+    typeof metadata.path !== "string" ||
+    !isAbsolute(metadata.path) ||
+    !existsSync(metadata.path) ||
+    realpathSync(metadata.path) !== dest ||
+    basename(dest) !== (platform === "win32" ? "uniflo.exe" : "uniflo")
+  ) {
+    return { ok: false, reason: "mismatch", message: "uniflo 安装记录不匹配，请使用原包管理器更新" };
+  }
+  return { ok: true, file, source, target, metadata };
+}
+export function shouldSkipUnifloAutoUpdate(opts: {
+  bin: string;
+  deps: Pick<ToolUpdateDeps, "env" | "home" | "platform" | "arch" | "getTools" | "log">;
+  noted: Set<string>;
+  includeMismatch: boolean;
+}): ToolUpdateItemResult | null {
+  const check = checkUnifloStandaloneInstall({
+    bin: opts.bin,
+    env: opts.deps.env,
+    home: opts.deps.home,
+    platform: opts.deps.platform,
+    arch: opts.deps.arch,
+  });
+  if (check.ok) return null;
+  if (check.reason !== "missing_record" && !(opts.includeMismatch && check.reason === "mismatch")) return null;
+  const curVer = opts.deps.getTools().uniflo;
+  const message = `uniflo 由外部包管理器管理（${check.message}），已跳过自动更新`;
+  if (!opts.noted.has(opts.bin)) {
+    opts.noted.add(opts.bin);
+    opts.deps.log?.(`tool update uniflo: skipped automatic update (${check.message})`);
+  }
+  return { id: "uniflo", ok: true, status: "up_to_date", fromVersion: curVer, toVersion: curVer, message };
+}
+
 function updateRecord(file: string, source: string, version: string, target: string) {
   const temp = `${file}.${randomUUID()}`;
   try {
@@ -169,23 +251,9 @@ export async function stageTool({ deps, id, bin, run, fetchText, canCommit }: Op
     url = secureUrl(item.url);
     member = bundle ? join(HERDR_BUNDLE, BUNDLE_EXECUTABLE) : "herdr-core";
   } else {
-    const target =
-      cpu +
-      (platform === "darwin" ? "-apple-darwin" : platform === "linux" ? "-unknown-linux-musl" : "-pc-windows-msvc");
-    const file = unifloRecord(env, home, platform);
-    if (!existsSync(file) || !lstatSync(file).isFile())
-      throw new Error("uniflo 未登记独立安装包，请使用原包管理器更新");
-    const source = readFileSync(file, "utf8"),
-      metadata = JSON.parse(source);
-    if (
-      metadata?.method !== "binary" ||
-      (metadata.target && metadata.target !== target) ||
-      typeof metadata.path !== "string" ||
-      !isAbsolute(metadata.path) ||
-      realpathSync(metadata.path) !== dest ||
-      basename(dest) !== (platform === "win32" ? "uniflo.exe" : "uniflo")
-    )
-      throw new Error("uniflo 安装记录不匹配，请使用原包管理器更新");
+    const check = checkUnifloStandaloneInstall({ bin, env, home, platform, arch });
+    if (!check.ok) throw new Error(check.message);
+    const { file, source, target, metadata } = check;
     const live = installedVersion(deps.getTools().uniflo);
     if (isValidReleaseVersion(live)) fromVersion = live;
     const advertised = deps.getTools().latest?.uniflo;
