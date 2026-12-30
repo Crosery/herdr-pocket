@@ -1,6 +1,6 @@
 import { createStore, settingsStore } from "./store";
 import { assistantStore, buildDesktopAssistantSourceDeviceHint, loadAssistant } from "./assistant";
-import { getActiveToken, wsUrlFor } from "./relay";
+import { getActiveToken, resolveAsyncWsConnectPlan } from "./relay";
 import { detectPlatform, requestMicrophonePermission } from "./bridge";
 import { isMockServer } from "./mock";
 import { logger } from "./log";
@@ -688,15 +688,13 @@ class WebVoiceSession {
     if (sourceHint.viewerPlatform) liveQuery.set("viewerPlatform", sourceHint.viewerPlatform);
     if (sourceHint.localHostId) liveQuery.set("localHostId", sourceHint.localHostId);
     const livePath = liveQuery.size > 0 ? `/v1/assistant/live?${liveQuery.toString()}` : "/v1/assistant/live";
-    const ws = new WebSocket(wsUrlFor(server, livePath, token));
+    const wsPlan = await resolveAsyncWsConnectPlan(server, livePath, token, "live");
+    if (this.ended || wsPlan.unauthorized) return wsPlan.unauthorized ? "登录态已失效，请重新连接服务器" : null;
+    const ws = wsPlan.protocols ? new WebSocket(wsPlan.url, wsPlan.protocols) : new WebSocket(wsPlan.url);
     ws.binaryType = "arraybuffer";
     this.ws = ws;
     if (this.connectTimer) clearTimeout(this.connectTimer);
-    this.connectTimer = setTimeout(() => {
-      if (!this.ended && !this.reachedReady) {
-        this.cleanup("语音服务连接超时，请检查中转服务实时语音设置", true);
-      }
-    }, 8_000);
+    this.connectTimer = setTimeout(() => { if (!this.ended && !this.reachedReady) this.cleanup("语音服务连接超时，请检查中转服务实时语音设置", true); }, 8_000);
 
     ws.onopen = () => {
       if (this.ended) {

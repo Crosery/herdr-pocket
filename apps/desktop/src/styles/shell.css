@@ -2429,6 +2429,7 @@ html[data-app-focused="false"] .v3-tab.is-tail-entering,
   min-height: 0;
   display: flex;
   z-index: 1;
+  background: var(--v3-canvas, var(--page));
 }
 
 .v3-tab-layer.is-hidden {
@@ -2440,6 +2441,7 @@ html[data-app-focused="false"] .v3-tab.is-tail-entering,
   pointer-events: none;
   z-index: 0;
   content-visibility: hidden;
+  contain-intrinsic-size: auto 100%;
   contain: layout style paint;
   -webkit-user-select: none !important;
   user-select: none !important;
@@ -3132,11 +3134,14 @@ html[data-app-focused="false"] .v3-tab.is-tail-entering,
 
 .v3-pane-body {
   flex: 1;
+  min-width: 0;
   min-height: 0;
+  max-width: 100%;
   display: flex;
   flex-direction: column;
   position: relative;
   overflow: hidden;
+  overflow-x: hidden;
   contain: layout paint style;
   container-type: size;
   container-name: pane-body;
@@ -3144,7 +3149,9 @@ html[data-app-focused="false"] .v3-tab.is-tail-entering,
 
 .v3-pane-body > * {
   flex: 1;
+  min-width: 0;
   min-height: 0;
+  max-width: 100%;
 }
 
 /* Keep Chat pane flex column & composer strictly inside `.v3-pane-body` bounds based on ACTUAL

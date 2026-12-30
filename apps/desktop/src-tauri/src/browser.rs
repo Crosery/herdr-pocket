@@ -18,8 +18,8 @@
 //! Native views draw above the React UI: the UI hides panels while a dialog or
 //! menu covers them (`browser_set_visible`).
 
-mod surface;
-use surface::{apply_panel_bounds_atomic, set_panel_visible};
+mod pool;
+mod surface; use surface::{apply_panel_bounds_atomic, set_panel_visible};
 
 use crate::logging;
 use serde::{Deserialize, Serialize};
@@ -1642,9 +1642,8 @@ fn open(app: &AppHandle, id: &str, url: &str, rect: Rect) -> Result<(), String> 
     // A second open for the same id: the UI came back to the page. Show it where it is now, no reload.
     // Never shrink or flash an existing panel when the caller reports collapsed (< 64x64) layout bounds.
     if let Some(w) = app.get_webview(&label) {
-        if !should_apply_bounds(rect.width, rect.height) {
-            return Ok(());
-        }
+        pool::touch(id, Some(true));
+        if !should_apply_bounds(rect.width, rect.height) { return Ok(()); }
         invalidate_panel_bounds(id);
         apply_panel_bounds_atomic(app, id, &w, rect)?;
         return set_panel_visible(&w, id, true);
@@ -1656,9 +1655,7 @@ fn open(app: &AppHandle, id: &str, url: &str, rect: Rect) -> Result<(), String> 
         url.to_string()
     };
     let target = parse_target(app, &input)?;
-    if panels(app).len() >= MAX_PANELS {
-        return Err(format!("内置浏览器最多同时打开 {MAX_PANELS} 个页面"));
-    }
+    pool::prepare_open(app, id)?;
     let window = app
         .get_window("main")
         .ok_or_else(|| "找不到主窗口".to_string())?;
@@ -1675,21 +1672,16 @@ fn open(app: &AppHandle, id: &str, url: &str, rect: Rect) -> Result<(), String> 
     let (pos, size) = normalize_open_rect(rect, window_fallback);
     let clear_first = pending_marker(app).is_some_and(|p| p.exists());
     let reset_cache = !clear_first && http_cache_needs_reset(app);
-    let first_url = if clear_first || reset_cache {
-        Url::parse("about:blank").expect("valid url")
-    } else {
-        target.clone()
-    };
+    let first_url = if clear_first || reset_cache { Url::parse("about:blank").expect("valid url") } else { target.clone() };
     let guest_token = ensure_panel_token(id);
-    let w = window
-        .add_child(builder(app, id, &label, first_url), pos, size)
-        .map_err(|e| {
-            remove_panel_state(id);
-            logging::warn("browser", "panel failed", json!({ "error": e.to_string() }));
-            format!("无法打开内置浏览器：{e}")
-        })?;
+    let w = window.add_child(builder(app, id, &label, first_url), pos, size).map_err(|e| {
+        remove_panel_state(id);
+        logging::warn("browser", "panel failed", json!({ "error": e.to_string() }));
+        format!("无法打开内置浏览器：{e}")
+    })?;
     configure_macos_media_and_fullscreen(&w);
     attach_guest_handler(app, &w, id, &guest_token);
+    pool::record_open(id);
     crate::resources::refresh_macos_webview_pids(app);
     if clear_first {
         clear_all_browsing_data_then_load(app, &w, target.clone());
@@ -1706,6 +1698,10 @@ fn open(app: &AppHandle, id: &str, url: &str, rect: Rect) -> Result<(), String> 
 
 /// The main window went to the background: nothing to do (WebKit and WebView2 throttle hidden pages).
 pub fn on_main_hidden(_app: &AppHandle) {}
+/// Actively reclaims hidden background browser panels when memory pressure is detected.
+pub fn reap_background_panels_on_pressure(app: &AppHandle, level: &str, source: &'static str) -> usize {
+    pool::reap_on_memory_pressure(app, level, source)
+}
 
 /// `browser.clearOnExit`: browsing data goes now (open panels) or when the next panel opens.
 pub fn on_exit(app: &AppHandle) {
@@ -1895,7 +1891,7 @@ pub async fn browser_display_refresh_rate(app: AppHandle) -> u32 {
 
 #[tauri::command]
 pub async fn browser_navigate(app: AppHandle, id: String, op: NavOp) -> Result<(), String> {
-    let w = panel(&app, &id)?;
+    let w = panel(&app, &id)?; pool::touch(&id, None);
     if let Some(input) = op.url.as_deref() {
         let target = parse_target(&app, input)?;
         logging::info(
@@ -1923,19 +1919,20 @@ pub async fn browser_navigate(app: AppHandle, id: String, op: NavOp) -> Result<(
 
 #[tauri::command]
 pub async fn browser_set_visible(app: AppHandle, id: String, visible: bool) -> Result<(), String> {
-    let w = panel(&app, &id)?;
-    if !visible {
-        invalidate_panel_bounds(&id);
-    }
+    let w = match panel(&app, &id) {
+        Ok(w) => w,
+        Err(_) if !visible => { pool::remove(&id); return Ok(()); }
+        Err(e) => return Err(e),
+    };
+    pool::touch(&id, Some(visible));
+    if !visible { invalidate_panel_bounds(&id); }
     set_panel_visible(&w, &id, visible)
 }
 
 #[tauri::command]
 pub async fn browser_close(app: AppHandle, id: String) -> Result<(), String> {
-    remove_panel_state(&id);
-    let Ok(w) = panel(&app, &id) else {
-        return Ok(());
-    };
+    remove_panel_state(&id); pool::remove(&id);
+    let Ok(w) = panel(&app, &id) else { return Ok(()); };
     detach_guest_handler(&w);
     w.close().map_err(|e| e.to_string())?;
     crate::resources::refresh_macos_webview_pids(&app);

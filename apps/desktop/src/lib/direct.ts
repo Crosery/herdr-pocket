@@ -48,10 +48,11 @@ import {
 import {
   DIRECT_OPEN_TOTAL_BUDGET_MS, NATIVE_UDP_STAGGER_AFTER_TCP_MS, canRunNativeUdpPunch,
   computeNetworkFingerprint, computeWebRtcStaggerMs, desktopRouteMemory, detectNetworkTopologyHints,
-  isWanUdpDirectLinkKind, openNativeTcpOrMappedTunnel, openNativeUdpP2pTunnel, planFirstBatchDirectRace,
-  planNativeFirstBatchTunnels, prepareOfferTcpEndpoints, raceDirectCandidatesWithLanPriority, routeKeyForEndpoint,
-  type UdpPunchSignaler,
+  evaluateDirectRpcTimeoutEviction, isWanUdpDirectLinkKind, openNativeTcpOrMappedTunnel, openNativeUdpP2pTunnel,
+  planFirstBatchDirectRace, planNativeFirstBatchTunnels, prepareOfferTcpEndpoints,
+  raceDirectCandidatesWithLanPriority, routeKeyForEndpoint, type UdpPunchSignaler,
 } from "./directNativeP2p";
+import { formatOptionalMs } from "./globalErrorDedup";
 export type { UdpPunchSignaler };
 
 export { formatDirectWsHost, canPortalUseWebRtc, canStreamUseDirectTransport, type DirectStreamPolicyInput, type PortalWebRtcPolicyInput };
@@ -1456,7 +1457,7 @@ export class DirectLink {
     this.degradedNotified = true;
     logger.warn(
       "link.webrtc",
-      `[quality-gate] ${this.to} degraded (${reason}; udpLoss=${(this.udpLossRate * 100).toFixed(1)}%, iceRtt=${this.iceRttMs ?? "n/a"}ms, appRtt=${this.rollingAppRttMs ?? this.rttMs ?? "n/a"}ms, slowRpcs=${this.slowRpcCount})`,
+      `[quality-gate] ${this.to} degraded (${reason}; udpLoss=${(this.udpLossRate * 100).toFixed(1)}%, iceRtt=${formatOptionalMs(this.iceRttMs)}, appRtt=${formatOptionalMs(this.rollingAppRttMs ?? this.rttMs)}, slowRpcs=${this.slowRpcCount})`,
     );
     this.handlers.onDegraded?.(this, reason);
   }
@@ -1721,7 +1722,7 @@ export class DirectLink {
         this.streamProbePassed = false;
         logger.info(
           "link.webrtc",
-          `[burst-probe] ${this.to} deferred while page hidden (samples=${samples.length}/${count}, udpLoss=${(this.udpLossRate * 100).toFixed(1)}%, p95=${p95Ms ?? "n/a"}ms); keeping link open`,
+          `[burst-probe] ${this.to} deferred while page hidden (samples=${samples.length}/${count}, udpLoss=${(this.udpLossRate * 100).toFixed(1)}%, p95=${formatOptionalMs(p95Ms)}); keeping link open`,
         );
         return { ok: false, lossRate: this.udpLossRate, p95Ms, transportFailed: false };
       }
@@ -1756,12 +1757,12 @@ export class DirectLink {
       this.portalWebRtcEligibleNotified = !transportFailed && !degraded && this.canHostStream("portal", relayRttMs);
       if (transportFailed || degraded) {
         this.notifyDegradedOnce(
-          `burst-probe-failed(loss=${(lossRate * 100).toFixed(1)}%,p95=${p95Ms ?? "n/a"}ms,failed=${failed})`,
+          `burst-probe-failed(loss=${(lossRate * 100).toFixed(1)}%,p95=${formatOptionalMs(p95Ms)},failed=${failed})`,
         );
       } else if (!ok) {
         logger.info(
           "link.webrtc",
-          `[burst-probe] ${this.to} healthy but slower than LAN relay budget (p95=${p95Ms}ms > budget=${Math.round(rttBudget)}ms, relayRtt=${relayRttMs ?? "n/a"}ms, loss=${(lossRate * 100).toFixed(1)}%); keeping non-portal streams on relay until settled`,
+          `[burst-probe] ${this.to} healthy but slower than LAN relay budget (p95=${p95Ms}ms > budget=${Math.round(rttBudget)}ms, relayRtt=${formatOptionalMs(relayRttMs)}, loss=${(lossRate * 100).toFixed(1)}%); keeping non-portal streams on relay until settled`,
         );
       }
       return { ok, lossRate, p95Ms, transportFailed };
@@ -1856,7 +1857,7 @@ export class DirectLink {
       if (logReason) {
         logger.info(
           "link.webrtc",
-          `[${logReason}] ${this.to} pair: ${pair.localSummary} -> ${pair.remoteSummary} (iceRtt=${rttLabel}, appRtt=${this.rttMs ?? "n/a"}ms, loss=${(this.udpLossRate * 100).toFixed(1)}%, dualDc=${this.fastDcConfirmed ? "fast" : "rpc"}/${this.bulkDcConfirmed ? "bulk" : "rpc"}, tx=${sent}B, rx=${recv}B${reqSent !== undefined ? `, stunReq=${reqSent}/${resRecv ?? 0}` : ""})`,
+          `[${logReason}] ${this.to} pair: ${pair.localSummary} -> ${pair.remoteSummary} (iceRtt=${rttLabel}, appRtt=${formatOptionalMs(this.rttMs)}, loss=${(this.udpLossRate * 100).toFixed(1)}%, dualDc=${this.fastDcConfirmed ? "fast" : "rpc"}/${this.bulkDcConfirmed ? "bulk" : "rpc"}, tx=${sent}B, rx=${recv}B${reqSent !== undefined ? `, stunReq=${reqSent}/${resRecv ?? 0}` : ""})`,
         );
       }
     } catch {
@@ -3056,7 +3057,7 @@ export class DirectLink {
         ) {
           logger.info(
             "link.direct",
-            `long backend RPC ${method} timed out on healthy ${this.displayAddr} (iceRtt=${this.iceRttMs ?? "n/a"}ms, appRtt=${this.rttMs ?? "n/a"}ms, loss=${(this.udpLossRate * 100).toFixed(1)}%, buf=${buffered}B); bypassing reads until liveness pong confirms`,
+            `long backend RPC ${method} timed out on healthy ${this.displayAddr} (iceRtt=${formatOptionalMs(this.iceRttMs)}, appRtt=${formatOptionalMs(this.rttMs)}, loss=${(this.udpLossRate * 100).toFixed(1)}%, buf=${buffered}B); bypassing reads until liveness pong confirms`,
           );
           if (!timerThrottled) this.readTimeoutPendingProbe = true;
           reject(new DirectError("timeout", "直连请求超时", true, timerThrottled || undefined));
@@ -3081,7 +3082,7 @@ export class DirectLink {
         ) {
           logger.info(
             "link.direct",
-            `long backend RPC ${method} timed out on healthy ${this.displayAddr} (${this.linkKind}, appRtt=${this.rttMs ?? "n/a"}ms, buf=${buffered}B); keeping direct link open and probing liveness`,
+            `long backend RPC ${method} timed out on healthy ${this.displayAddr} (${this.linkKind}, appRtt=${formatOptionalMs(this.rttMs)}, buf=${buffered}B); keeping direct link open and probing liveness`,
           );
           reject(new DirectError("timeout", "直连请求超时", true, timerThrottled || undefined));
           // On local loopback, use a non-urgent ping so repeated slow reads never keep resetting an in-flight pongTimer.
@@ -3112,27 +3113,21 @@ export class DirectLink {
         this.slowRpcCount += 1;
         this.lastSlowRpcAt = firedAt;
         if (isWanUdp && !timerThrottled) this.readTimeoutPendingProbe = true;
-        const isInteractiveFast = WEBRTC_INTERACTIVE_INPUT_METHODS.has(method);
-        const bidirectionalStaleMs = isWanUdp ? WEBRTC_BIDIRECTIONAL_STALE_MS : WS_BIDIRECTIONAL_STALE_MS;
-        const staleBidirectional = !timerThrottled && firedAt - this.lastBidirectionalRxAt > bidirectionalStaleMs;
-        const noBidirectionalSinceStart = this.lastBidirectionalRxAt < startedAt;
-        // On WebRTC / native-udp-p2p, a timed-out interactive fast-lane RPC with zero bidirectional
-        // replies since dispatch immediately evicts the stalled P2P link instead of stranding keystrokes.
-        const interactiveUdpStall = isWanUdp && isInteractiveFast && (noBidirectionalSinceStart || buffered === 0);
-        const shouldEvict =
-          this.consecutiveTimeouts >= TIMEOUT_EVICT_LIMIT ||
-          interactiveUdpStall ||
-          (isWanUdp && buffered > WEBRTC_CONGESTED_BYTES) ||
-          staleBidirectional;
+        const staleBidirectional = !timerThrottled && firedAt - this.lastBidirectionalRxAt > (isWanUdp ? WEBRTC_BIDIRECTIONAL_STALE_MS : WS_BIDIRECTIONAL_STALE_MS);
+        const { deferNativeUdpToPong, shouldEvict } = evaluateDirectRpcTimeoutEviction({
+          linkKind: this.linkKind, wsOpen: this.open, isWanUdp, isInteractiveFast: WEBRTC_INTERACTIVE_INPUT_METHODS.has(method),
+          bufferedBytes: buffered, missedPongs: this.missedPongs, consecutiveTimeouts: this.consecutiveTimeouts,
+          timeoutEvictLimit: TIMEOUT_EVICT_LIMIT, webrtcCongestedBytes: WEBRTC_CONGESTED_BYTES,
+          staleBidirectional, startedAt, firedAt, lastPongAt: this.lastPongAt,
+          lastBidirectionalRxAt: this.lastBidirectionalRxAt, lastRealBidirectionalRxAt: this.lastRealBidirectionalRxAt,
+        });
         reject(new DirectError("timeout", "直连请求超时", true, timerThrottled || undefined));
         if (shouldEvict) {
-          logger.warn(
-            "link.direct",
-            `evicting stalled direct link on ${this.displayAddr} (${method} timed out, timeouts=${this.consecutiveTimeouts}, buf=${buffered}B)`,
-          );
+          logger.warn("link.direct", `evicting stalled direct link on ${this.displayAddr} (${method} timed out, timeouts=${this.consecutiveTimeouts}, buf=${buffered}B)`);
           this.evictForStall("evict");
-        } else if (!this.pongTimer && !this.pongGraceTimer) {
-          this.sendPing(isWanUdp);
+        } else {
+          if (deferNativeUdpToPong) logger.info("link.direct", `deferring native-udp-p2p eviction on slow backend RPC ${method} (${this.displayAddr}, buf=${buffered}B, missedPongs=${this.missedPongs}); probing liveness`);
+          if (!this.pongTimer && !this.pongGraceTimer) this.sendPing(isWanUdp);
         }
       };
       entry.timer = setTimeout(onTimeout, timeoutMs);

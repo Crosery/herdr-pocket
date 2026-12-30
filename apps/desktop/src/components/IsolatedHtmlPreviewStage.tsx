@@ -298,9 +298,26 @@ export function IsolatedHtmlPreviewStage({
     latestUrlRef.current = url;
     if (phaseRef.current === "open" && openedUrlRef.current !== url) {
       openedUrlRef.current = url;
-      void nativeAdapter.browserNavigate(effectiveSurfaceId, { url });
+      void nativeAdapter.browserNavigate(effectiveSurfaceId, { url }).catch(() => {
+        if (phaseRef.current !== "closed") {
+          phaseRef.current = "idle";
+          syncBoundsRef.current?.();
+        }
+      });
     }
   }, [effectiveSurfaceId, nativeAdapter, url]);
+
+  // Reset phase cleanly if the native panel pool hibernated this isolated preview in the background.
+  useEffect(() => {
+    if (nativeAdapter !== DEFAULT_NATIVE_ADAPTER) return;
+    return native.onBrowserEvent((ev) => {
+      if (ev.id !== effectiveSurfaceId || ev.kind !== "hibernated") return;
+      if (phaseRef.current === "closed") return;
+      phaseRef.current = "idle";
+      lastSentBoundsRef.current = null;
+      if (shouldShowRef.current) syncBoundsRef.current?.();
+    });
+  }, [effectiveSurfaceId, nativeAdapter]);
 
   // Immediately hide child WebView when tab deactivates, window hides, or any modal/menu/drawer opens,
   // reset bounds cache cleanly across hide->show, and mount on demand the moment `shouldShow` transitions to `true`.
@@ -364,8 +381,21 @@ export function IsolatedHtmlPreviewStage({
       </div>
       <div ref={stageRef} className="viewer-isolated-html-stage">
         {mountError ? (
-          <div className="viewer-isolated-html-note" role="alert">
-            独立进程预览启动失败（{mountError}），可切换「查看源码」或使用系统默认浏览器打开。
+          <div className="viewer-isolated-html-note" role="alert" data-testid="html-isolated-error-alert">
+            <span>独立进程预览启动失败（{mountError}），可重试、切换「查看源码」或使用系统默认浏览器打开。</span>
+            <button
+              type="button"
+              className="file-head-btn"
+              data-testid="html-isolated-retry-btn"
+              onClick={() => {
+                setMountError(null);
+                phaseRef.current = "idle";
+                lastSentBoundsRef.current = null;
+                syncBoundsRef.current?.();
+              }}
+            >
+              <span>重试预览</span>
+            </button>
           </div>
         ) : !shouldShow ? (
           <div className="viewer-isolated-html-note">预览已暂停，关闭弹层或返回当前标签后自动恢复</div>

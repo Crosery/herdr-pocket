@@ -1,4 +1,5 @@
 import { isBenignMonacoCanceledRejection } from "./monacoCancelGuard";
+import { hasGlobalErrorEventBeenHandled, isActionErrorReporterActive } from "./globalErrorDedup";
 import {
   LATEST_MANIFEST_URL, LATEST_SUMS_URL, RELEASES_LIST_API_URL, RELEASE_REPO,
   SOURCE_PROBE_SLACK_MS, SOURCE_PROBE_TIMEOUT_MS,
@@ -1592,13 +1593,9 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
 
 export interface BrowserRect { x: number; y: number; width: number; height: number }
 
-export async function browserPanelIds(): Promise<Set<string>> {
-  return new Set(isTauri() ? (await call<{ id: string }[]>("browser_list")).map((p) => p.id) : []);
-}
-export async function browserPanelZoom(id: string): Promise<number> {
-  const panels = isTauri() ? await call<{id: string; zoom: number}[]>("browser_list") : [];
-  return panels.find((p) => p.id === id)?.zoom ?? 1;
-}
+export async function browserListPanels(): Promise<Array<{ id: string; zoom: number; url?: string }>> { return isTauri() ? call<{ id: string; zoom: number; url?: string }[]>("browser_list") : []; }
+export async function browserPanelIds(): Promise<Set<string>> { return new Set((await browserListPanels()).map((p) => p.id)); }
+export async function browserPanelZoom(id: string): Promise<number> { return (await browserListPanels()).find((p) => p.id === id)?.zoom ?? 1; }
 
 export interface BrowserNavOp {
   url?: string;
@@ -1611,6 +1608,7 @@ export interface BrowserNavOp {
 export type BrowserEvent =
   | { id: string; kind: "zoom"; zoom: number }
   | { id: string; kind: "zoom-step"; step: "in" | "out" | "reset" }
+  | { id: string; kind: "hibernated"; reason?: string }
   | BrowserNavigationEvent;
 
 interface BrowserNavigationEvent {
@@ -2530,6 +2528,7 @@ export function installErrorLogging(): void {
     (e) => {
       const target = e.target as HTMLElement | null;
       if (e instanceof ErrorEvent || !target || target === (window as unknown as EventTarget)) {
+        if (isActionErrorReporterActive() || hasGlobalErrorEventBeenHandled(e)) return;
         send("app.js", e.message || "script error", {
           source: e.filename ? e.filename.replace(/^.*\/(?=[^/]+$)/, "") : undefined,
           line: e.lineno,
@@ -2552,6 +2551,7 @@ export function installErrorLogging(): void {
   );
   window.addEventListener("unhandledrejection", (e) => {
     if (isBenignMonacoCanceledRejection(e.reason)) { e.preventDefault(); return; }
+    if (isActionErrorReporterActive() || hasGlobalErrorEventBeenHandled(e)) return;
     const r = e.reason as { message?: string; name?: string; stack?: string } | string | undefined;
     send("app.js", typeof r === "string" ? r : r?.message || "unhandled rejection", {
       name: typeof r === "object" ? r?.name : undefined,

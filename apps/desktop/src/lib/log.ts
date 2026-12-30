@@ -646,20 +646,22 @@ export const logStore = {
 const REDACTIONS: Array<[RegExp, string]> = [
   [/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 ***"],
   [/\bhp_[A-Za-z0-9_-]{8,}/g, "hp_***"],
+  [/\bhst_[A-Za-z0-9_-]{8,}/g, "hst_***"],
+  [/\b(herdr-(?:auth|ticket)\.)[A-Za-z0-9._~+/=-]+/g, "$1***"],
   [/\bsk-ant-[A-Za-z0-9_-]{8,}/g, "sk-ant-***"],
   [/\bsk-[A-Za-z0-9_-]{8,}/g, "sk-***"],
   [/\bAIza[0-9A-Za-z_-]{16,}/g, "AIza***"],
   [/\b(?:ghp|gho|github_pat|xox[baprs])_[A-Za-z0-9_-]{8,}/g, "***"],
   [/\b((?:set-)?cookie\s*:\s*)[^\r\n]+/gim, "$1***"],
-  [/([?&#](?:token|key|api_key|apikey|secret|password|code|sig|signature|auth)=)[^&\s"']+/gi, "$1***"],
-  [/("?\b(?:token|deviceToken|accessToken|refreshToken|apiKey|api_key|secret|password|passwd|authorization|adminToken|cookie|cookies|pairCode|encrypted_value)"?\s*[:=]\s*"?)[^"\s,}&]{4,}/gi, "$1***"],
+  [/([?&#](?:token|ticket|key|api_key|apikey|secret|password|code|sig|signature|auth)=)[^&\s"']+/gi, "$1***"],
+  [/("?\b(?:token|ticket|deviceToken|accessToken|refreshToken|apiKey|api_key|secret|password|passwd|authorization|adminToken|cookie|cookies|pairCode|encrypted_value)"?\s*[:=]\s*"?)[^"\s,}&]{4,}/gi, "$1***"],
   [/(\/[pj]\/)[A-Za-z0-9_-]{4,}/g, "$1***"],
   [/\b[A-Z]{4}-\d{4}\b/g, "****-****"],
 ];
-const SECRET_KEY_RE = /^(?:.*(?:token|secret|password|passwd|cookie|authorization|apikey|api_key|paircode|auth|pin).*|code)$/i;
+const SECRET_KEY_RE = /^(?:.*(?:token|ticket|secret|password|passwd|cookie|authorization|apikey|api_key|paircode|auth|pin).*|code)$/i;
 
 export function redact(text: string): string {
-  let out = text.replace(/\/Users\/[^/\s"'`]+/g, "~").replace(/\/home\/[^/\s"'`]+/g, "~").replace(/[A-Za-z]:\\Users\\[^\\\s"'`]+/g, "~");
+  let out = text.replace(/(?:%252f|%2f)(?:users|home)(?:%252f|%2f)[^%/?&#\s"'`]+/gi, "~").replace(/[A-Za-z]%3a(?:%255c|%5c)users(?:%255c|%5c)[^%/?&#\s"'`]+/gi, "~").replace(/\/Users\/[^/\s"'`]+/g, "~").replace(/\/home\/[^/\s"'`]+/g, "~").replace(/[A-Za-z]:\\Users\\[^\\\s"'`]+/g, "~");
   for (const [re, rep] of REDACTIONS) out = out.replace(re, rep);
   return out;
 }

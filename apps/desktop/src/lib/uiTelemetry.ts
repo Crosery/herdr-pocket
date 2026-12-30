@@ -268,60 +268,100 @@ export class FocusFlipTracker {
   }
 }
 
+/** Debounce settle window (ms) absorbing macOS WKWebView child-surface / popover focus handoffs before recording a real window blur. */
+export const WINDOW_BLUR_DEBOUNCE_MS = 120;
+
 /**
  * Tracks window focus/blur & rapid focus-steal oscillation without logging sensitive UI titles.
+ * Debounces brief `< WINDOW_BLUR_DEBOUNCE_MS` child-surface/IME focus handoffs to eliminate
+ * false `ui.window.rapid_focus_flip` storms while still detecting genuine focus-steal loops.
  */
-export function installWindowFocusTelemetry(): () => void {
+export function installWindowFocusTelemetry(opts?: { blurDebounceMs?: number }): () => void {
   if (typeof window === "undefined" || typeof document === "undefined") {
     return () => {};
   }
+  const blurDebounceMs = Math.max(0, opts?.blurDebounceMs ?? WINDOW_BLUR_DEBOUNCE_MS);
   const tracker = new FocusFlipTracker();
   let blurCount = 0;
   let lastState = document.hasFocus();
+  let pendingBlurTimer: ReturnType<typeof setTimeout> | null = null;
+  let inTransition = false;
+
+  const cancelPendingBlur = () => {
+    if (pendingBlurTimer !== null) {
+      clearTimeout(pendingBlurTimer);
+      pendingBlurTimer = null;
+    }
+  };
 
   const onFocusChange = (focused: boolean, via: "focus" | "blur" | "visibility") => {
+    if (inTransition) return;
     if (focused === lastState && via !== "visibility") return;
-    lastState = focused;
-    if (!focused) {
-      blurCount += 1;
-      if (tracker.recordBlurOrFlip()) {
-        log("warn", "ui", "ui.window.rapid_focus_flip", {
-          flipsIn5s: tracker.recentCount(),
-          blurCount,
-          visibility: document.visibilityState,
-        });
+    inTransition = true;
+    try {
+      lastState = focused;
+      if (!focused) {
+        blurCount += 1;
+        if (tracker.recordBlurOrFlip()) {
+          log("warn", "ui", "ui.window.rapid_focus_flip", {
+            flipsIn5s: tracker.recentCount(),
+            blurCount,
+            visibility: document.visibilityState,
+          });
+        }
       }
+      emitThrottled(
+        `winfocus:${focused}`,
+        "debug",
+        "ui",
+        "ui.window.focus",
+        {
+          focused,
+          via,
+          visibility: document.visibilityState,
+          blurCount,
+        },
+        1_000,
+      );
+    } finally {
+      inTransition = false;
     }
-    emitThrottled(
-      `winfocus:${focused}`,
-      "debug",
-      "ui",
-      "ui.window.focus",
-      {
-        focused,
-        via,
-        visibility: document.visibilityState,
-        blurCount,
-      },
-      1_000,
-    );
   };
 
-  const onFocus = () => onFocusChange(true, "focus");
+  const onFocus = () => {
+    cancelPendingBlur();
+    onFocusChange(true, "focus");
+  };
   const onBlur = (e?: Event) => {
     if (e && e.target && e.target !== window) return;
-    queueMicrotask(() => {
+    cancelPendingBlur();
+    if (blurDebounceMs === 0) {
+      queueMicrotask(() => {
+        if (document.visibilityState === "visible" && document.hasFocus()) return;
+        onFocusChange(false, "blur");
+      });
+      return;
+    }
+    pendingBlurTimer = setTimeout(() => {
+      pendingBlurTimer = null;
       if (document.visibilityState === "visible" && document.hasFocus()) return;
       onFocusChange(false, "blur");
-    });
+    }, blurDebounceMs);
+    if (typeof (pendingBlurTimer as { unref?: () => void }).unref === "function") {
+      (pendingBlurTimer as { unref: () => void }).unref();
+    }
   };
-  const onVisibility = () => onFocusChange(!document.hidden && document.hasFocus(), "visibility");
+  const onVisibility = () => {
+    cancelPendingBlur();
+    onFocusChange(!document.hidden && document.hasFocus(), "visibility");
+  };
 
   window.addEventListener("focus", onFocus);
   window.addEventListener("blur", onBlur);
   document.addEventListener("visibilitychange", onVisibility);
 
   return () => {
+    cancelPendingBlur();
     window.removeEventListener("focus", onFocus);
     window.removeEventListener("blur", onBlur);
     document.removeEventListener("visibilitychange", onVisibility);

@@ -4,6 +4,7 @@ export type { CachedPreviewQuality } from "./browserPreviewQualityCache";
 import { browserSpaceSnapshot } from "./browserSpaceSnapshot";
 import type { BrowserSpaceOwnership } from "@herdr-pocket/protocol";
 import { trackBrowserThumbQuality } from "./browserDiagTelemetry";
+import { findDuplicateSpaceTab, reapSpacePanelsOnClose } from "./browserPanelHibernation";
 import { validatePreviewDataUrlInBrowser } from "./browserPreviewGuard";
 import { isLegacyUaDowngradeUrl } from "./browserUx";
 import { clientConfigStore } from "./config";
@@ -342,7 +343,7 @@ export function deleteBrowserSpace(spaceId: string, opts?: { hostId?: string }):
   const cur = browserSpacesStore.get();
   const victim = cur.spaces.find((s) => s.id === cleanId);
   if (!victim) return;
-  for (const t of victim.tabs) void native.browserClose(t.id);
+  reapSpacePanelsOnClose(victim.tabs.map((t) => t.id));
   const spaces = cur.spaces.filter((s) => s.id !== cleanId);
   const activeSpaceId = cur.activeSpaceId === cleanId ? (spaces[0]?.id ?? "") : cur.activeSpaceId;
   const nextState = { ...cur, spaces, activeSpaceId };
@@ -447,7 +448,7 @@ export async function captureNativeSpacePreview(panelId: string, wanted?: () => 
   return null;
 }
 
-export function openBrowserTab(spaceId?: string, url = "about:blank", title = "新标签页"): string {
+export function openBrowserTab(spaceId?: string, url = "about:blank", title = "新标签页", opts?: { allowDuplicate?: boolean }): string {
   let cur = browserSpacesStore.get();
   let sid =
     spaceId && cur.spaces.some((s) => s.id === spaceId)
@@ -463,6 +464,12 @@ export function openBrowserTab(spaceId?: string, url = "about:blank", title = "�
     return created.activeTabId;
   }
   cur = browserSpacesStore.get();
+  const targetSpace = cur.spaces.find((sp) => sp.id === sid);
+  const existingDup = targetSpace && !opts?.allowDuplicate ? findDuplicateSpaceTab(targetSpace.tabs, url) : null;
+  if (existingDup) {
+    selectBrowserTab(sid, existingDup.id);
+    return existingDup.id;
+  }
   const tabId = nextTabId(sid);
   const spaces = cur.spaces.map((sp) => {
     if (sp.id !== sid) return sp;
@@ -489,7 +496,7 @@ export function selectBrowserTab(spaceId: string, tabId: string): void {
 
 export function closeBrowserTab(spaceId: string, tabId: string): void {
   const cur = browserSpacesStore.get();
-  void native.browserClose(tabId);
+  reapSpacePanelsOnClose([tabId]);
   let nextActiveSpace = cur.activeSpaceId;
   const spaces = cur.spaces
     .map((sp) => {

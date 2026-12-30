@@ -227,6 +227,7 @@ import { pingRelay, readCoalescer, rpcCall, subscribeStream } from "../lib/relay
 import {
   AGENT_SEEN_ACK_DELAY_MS,
   acknowledgeAgentAndSpaceSiblings,
+  canMarkAgentSeenWhenActive,
   optimisticallyMarkAgentSeenInLiveStore,
   revertOptimisticAgentSeenInLiveStore,
 } from "../lib/agentSeenOptimistic";
@@ -1967,10 +1968,19 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const lastSeenMarkRef = useRef<string | null>(null);
   const inFlightSeenMarkRef = useRef<string | null>(null);
   const wasVisibleForSeenRef = useRef(false);
-  // Every visibly rendered pane (including sibling split panes in the active tab) is actively viewed.
-  const isActivelyViewed = visible;
+  const workbenchMode = shellStore.use((s) => s.workbenchMode);
+  // Every visibly rendered pane (including sibling split panes in the active tab) is actively viewed,
+  // except when the whole workbench is hidden behind assistant mode.
+  const isActivelyViewed = visible && workbenchMode !== "assistant";
   // Viewing a finished ("done") session at ANY scroll offset acknowledges it — do not require `atBottom`.
-  const canMarkSeen = isActivelyViewed && overlayOpenCount === 0 && !settingsOpen && !paletteOpen && winFocused;
+  const canMarkSeen = canMarkAgentSeenWhenActive({
+    visible: isActivelyViewed,
+    workbenchMode,
+    overlayOpenCount,
+    settingsOpen,
+    paletteOpen,
+    winFocused,
+  });
   useEffect(() => {
     const justBecameViewed = canMarkSeen && !wasVisibleForSeenRef.current;
     wasVisibleForSeenRef.current = canMarkSeen;

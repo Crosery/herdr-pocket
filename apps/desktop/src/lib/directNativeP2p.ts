@@ -122,6 +122,41 @@ export const NATIVE_UDP_TRANSIENT_STALL_BACKOFF_STEPS_MS = [15_000, 45_000, 120_
 
 /** Minimum sustained healthy duration (ms) on `native-udp-p2p` before resetting stall escalation back to step 1 (`15s`). */
 export const NATIVE_UDP_STABLE_RESET_MS = 30_000;
+/** Max age (ms) of a recent heartbeat pong proving the UDP transport itself is alive while peer hostd RPCs are slow. */
+export const NATIVE_UDP_PING_FRESH_MAX_AGE_MS = 10_000;
+/** Window (ms) within which repeated stall evictions indicate sustained hostd-load churn rather than a one-off spike. */
+export const NATIVE_UDP_CHURN_WINDOW_MS = 3 * 60_000;
+/** Minimum sustained healthy duration (ms) required to reset backoff escalation after recent stall-eviction churn. */
+export const NATIVE_UDP_CHURN_RESET_DURATION_MS = 5 * 60_000;
+
+export interface NativeUdpSlowRpcDeferInput {
+  linkKind: string;
+  wsOpen: boolean;
+  bufferedBytes: number;
+  missedPongs: number;
+  staleBidirectional: boolean;
+  startedAt: number;
+  firedAt: number;
+  lastPongAt: number;
+  lastRealBidirectionalRxAt: number;
+}
+
+/**
+ * Distinguishes peer `hostd` high-load RPC slowness from a dead `native-udp-p2p` transport tunnel.
+ * When `bufferedBytes === 0` (zero send congestion), `missedPongs === 0` (heartbeat intact),
+ * bidirectional traffic is not stale, and either a fresh pong (`<= NATIVE_UDP_PING_FRESH_MAX_AGE_MS`)
+ * or real bidirectional reply arrived since RPC dispatch, defer teardown to the dedicated
+ * ping/pong watchdog instead of immediately evicting and oscillating connect-evict-connect.
+ */
+export function shouldDeferNativeUdpRpcEvictionToPong(input: NativeUdpSlowRpcDeferInput): boolean {
+  if (input.linkKind !== "native-udp-p2p") return false;
+  if (!input.wsOpen || input.staleBidirectional) return false;
+  if (input.bufferedBytes !== 0 || input.missedPongs > 0) return false;
+  const freshPong = input.lastPongAt > 0 && input.firedAt - input.lastPongAt <= NATIVE_UDP_PING_FRESH_MAX_AGE_MS;
+  const freshReplySinceStart =
+    input.lastRealBidirectionalRxAt > 0 && input.lastRealBidirectionalRxAt >= input.startedAt;
+  return freshPong || freshReplySinceStart;
+}
 
 /** Computes legacy cooldown duration (ms) for suppressing a stalled `native-udp-p2p` tunnel. */
 export function computeNativeUdpStallBackoffMs(evictions: number): number {
@@ -133,21 +168,30 @@ export interface NativeUdpTransientStallBackoffInput {
   evictions: number;
   connectedDurationMs?: number;
   hasProvenHealthyTraffic?: boolean;
+  /** Elapsed ms since the previous stall eviction on this host; prevents 30s connect-evict oscillation under sustained hostd load. */
+  recentStallEvictGapMs?: number;
 }
 
 /**
  * Computes rapid progressive cooldown (`15s -> 45s -> 120s`, cap `120s`) for transient
  * `native-udp-p2p` stall evictions so a brief host CPU spike never traps Remote Desktop on Relay
  * for 5–10 minutes. Resets escalation back to `15s` when the tunnel already sustained healthy
- * traffic (`>= NATIVE_UDP_STABLE_RESET_MS`).
+ * traffic (`>= NATIVE_UDP_STABLE_RESET_MS`, or `>= NATIVE_UDP_CHURN_RESET_DURATION_MS` when
+ * recent churn occurred within `NATIVE_UDP_CHURN_WINDOW_MS`).
  */
 export function computeNativeUdpTransientStallBackoffMs(
   input: NativeUdpTransientStallBackoffInput,
 ): { backoffMs: number; effectiveEvictions: number } {
+  const inRecentChurn =
+    typeof input.recentStallEvictGapMs === "number" &&
+    Number.isFinite(input.recentStallEvictGapMs) &&
+    input.recentStallEvictGapMs >= 0 &&
+    input.recentStallEvictGapMs < NATIVE_UDP_CHURN_WINDOW_MS;
+  const requiredStableMs = inRecentChurn ? NATIVE_UDP_CHURN_RESET_DURATION_MS : NATIVE_UDP_STABLE_RESET_MS;
   const stableReset =
     Boolean(input.hasProvenHealthyTraffic) &&
     typeof input.connectedDurationMs === "number" &&
-    input.connectedDurationMs >= NATIVE_UDP_STABLE_RESET_MS;
+    input.connectedDurationMs >= requiredStableMs;
   const effectiveEvictions = stableReset ? 1 : Math.max(1, Math.floor(input.evictions));
   const idx = Math.min(NATIVE_UDP_TRANSIENT_STALL_BACKOFF_STEPS_MS.length - 1, effectiveEvictions - 1);
   return { backoffMs: NATIVE_UDP_TRANSIENT_STALL_BACKOFF_STEPS_MS[idx]!, effectiveEvictions };
@@ -508,4 +552,56 @@ export async function openNativeUdpP2pTunnel(
     }),
     signal,
   );
+}
+
+export interface DirectRpcTimeoutEvictionInput {
+  linkKind: Parameters<typeof shouldDeferNativeUdpRpcEvictionToPong>[0]["linkKind"];
+  wsOpen: boolean;
+  isWanUdp: boolean;
+  isInteractiveFast: boolean;
+  bufferedBytes: number;
+  missedPongs: number;
+  consecutiveTimeouts: number;
+  timeoutEvictLimit: number;
+  webrtcCongestedBytes: number;
+  staleBidirectional: boolean;
+  startedAt: number;
+  firedAt: number;
+  lastPongAt: number;
+  lastBidirectionalRxAt: number;
+  lastRealBidirectionalRxAt: number;
+}
+
+export function evaluateDirectRpcTimeoutEviction(
+  input: DirectRpcTimeoutEvictionInput,
+): { deferNativeUdpToPong: boolean; shouldEvict: boolean } {
+  const noBidirectionalSinceStart = input.lastBidirectionalRxAt < input.startedAt;
+  const hasFreshNativeUdpPong =
+    input.linkKind === "native-udp-p2p" &&
+    input.missedPongs === 0 &&
+    input.bufferedBytes === 0 &&
+    input.lastPongAt > 0 &&
+    input.firedAt - input.lastPongAt <= NATIVE_UDP_PING_FRESH_MAX_AGE_MS;
+  const interactiveUdpStall =
+    input.isWanUdp && input.isInteractiveFast && noBidirectionalSinceStart && !hasFreshNativeUdpPong;
+  const deferNativeUdpToPong =
+    !interactiveUdpStall &&
+    shouldDeferNativeUdpRpcEvictionToPong({
+      linkKind: input.linkKind,
+      wsOpen: input.wsOpen,
+      bufferedBytes: input.bufferedBytes,
+      missedPongs: input.missedPongs,
+      staleBidirectional: input.staleBidirectional,
+      startedAt: input.startedAt,
+      firedAt: input.firedAt,
+      lastPongAt: input.lastPongAt,
+      lastRealBidirectionalRxAt: input.lastRealBidirectionalRxAt,
+    });
+  const shouldEvict =
+    !deferNativeUdpToPong &&
+    (input.consecutiveTimeouts >= input.timeoutEvictLimit ||
+      interactiveUdpStall ||
+      (input.isWanUdp && input.bufferedBytes > input.webrtcCongestedBytes) ||
+      input.staleBidirectional);
+  return { deferNativeUdpToPong, shouldEvict };
 }

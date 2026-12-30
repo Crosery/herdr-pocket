@@ -24,17 +24,25 @@ fn rules() -> &'static Rules {
         let list = vec![
             (r(r"(?i)\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}"), "$1 ***"),
             (r(r"\bhp_[A-Za-z0-9_-]{8,}"), "hp_***"),
+            (r(r"\bhst_[A-Za-z0-9_-]{8,}"), "hst_***"),
+            (r(r"\b(herdr-(?:auth|ticket)\.)[A-Za-z0-9._~+/=-]+"), "$1***"),
             (r(r"\bsk-[A-Za-z0-9_-]{8,}"), "sk-***"),
             // Cookie headers keep only their name.
             (r(r"(?im)\b((?:set-)?cookie\s*:\s*)[^\r\n]+"), "$1***"),
             (
-                r(r#"(?i)([?&#](?:token|key|api_key|apikey|secret|password|code|sig|signature|auth)=)[^&\s"']+"#),
+                r(r#"(?i)([?&#](?:token|ticket|key|api_key|apikey|secret|password|code|sig|signature|auth)=)[^&\s"']+"#),
                 "$1***",
             ),
             (
-                r(r#"(?i)("?\b(?:token|deviceToken|accessToken|refreshToken|apiKey|api_key|secret|password|passwd|authorization|adminToken|cookie|cookies|pairCode|encrypted_value)"?\s*[:=]\s*"?)[^"\s,}&]{4,}"#),
+                r(r#"(?i)("?\b(?:token|ticket|deviceToken|accessToken|refreshToken|apiKey|api_key|secret|password|passwd|authorization|adminToken|cookie|cookies|pairCode|encrypted_value)"?\s*[:=]\s*"?)[^"\s,}&]{4,}"#),
                 "$1***",
             ),
+            // Plain and URL-encoded local user home directory paths.
+            (r(r#"(?i)(?:%252f|%2f)(?:users|home)(?:%252f|%2f)[^%/?&#\s"'`]+"#), "~"),
+            (r(r#"(?i)[A-Za-z]%3a(?:%255c|%5c)users(?:%255c|%5c)[^%/?&#\s"'`]+"#), "~"),
+            (r(r#"/Users/[^/\s"'`]+"#), "~"),
+            (r(r#"/home/[^/\s"'`]+"#), "~"),
+            (r(r#"[A-Za-z]:\\Users\\[^\\\s"'`]+"#), "~"),
             // Invite and join links carry the one-time secret in the path.
             (r(r"(/[pj]/)[A-Za-z0-9_-]{4,}"), "$1***"),
             // Pair codes such as MEOW-4821.
@@ -242,5 +250,21 @@ mod tests {
     fn line_collapses_whitespace() {
         assert_eq!(line("  a\n\tb   c ", 100), "a b c");
         assert_eq!(line("abcdef", 3), "abc…");
+    }
+
+    #[test]
+    fn redacts_plain_and_url_encoded_home_paths_and_stream_tickets() {
+        let s = "open /Users/alice/work/a.png and /home/bob/doc.md and C:\\Users\\carol\\file.txt";
+        let r = text(s);
+        assert!(!r.contains("alice") && !r.contains("bob") && !r.contains("carol"));
+        assert!(r.contains("~/work/a.png") && r.contains("~/doc.md") && r.contains("~\\file.txt"));
+
+        let enc = "GET /v1/file?path=%2FUsers%2Falice%2Fproj%2Fa.png&alt=%2fhome%2fbob%2fx&win=C%3A%5CUsers%5Ccarol%5Ca&dbl=%252FUsers%252Fdave%252Fz";
+        let re = text(enc);
+        assert!(!re.contains("alice") && !re.contains("bob") && !re.contains("carol") && !re.contains("dave"), "got {re}");
+
+        let ws = "ws ?ticket=hst_secretTicket123456 proto herdr-ticket.hst_abc123456789 herdr-auth.hp_liveSecret987654";
+        let rw = text(ws);
+        assert!(!rw.contains("secretTicket123456") && !rw.contains("abc123456789") && !rw.contains("liveSecret987654"), "got {rw}");
     }
 }

@@ -20,7 +20,7 @@ import type {
   CookieAutoSyncBackendStatus,
   CookieSourceFingerprint,
 } from "./bridge";
-import { trackBrowserCookieSyncDiff } from "./browserDiagTelemetry";
+import { trackBrowserCookieSyncDiff } from "./browserDiagTelemetry"; import { shouldCoalesceNativeAutoCookieSync } from "./cookieSyncCoalescer";
 import { clientConfigStore } from "./config";
 import { native } from "./native";
 
@@ -469,11 +469,8 @@ export function createAutoCookieSyncController(
     // 3. Per-target single-flight deduplication: overlapping callers coalesce onto the running flight.
     const existing = inFlight.get(targetKey);
     if (existing) return existing;
-
     // 4. Local / preview / loopback URLs never need Chrome cookie import (saves 120-260ms).
-    if (!interactive && !isManual && shouldSkipAutoCookieSyncForUrl(req.targetUrl)) {
-      return finishImmediate({ status: "unchanged", target: req.target, targetKey, reason: "本地或预览地址无需同步浏览器 Cookie" });
-    }
+    if (!interactive && !isManual && shouldSkipAutoCookieSyncForUrl(req.targetUrl)) return finishImmediate({ status: "unchanged", target: req.target, targetKey, reason: "本地或预览地址无需同步浏览器 Cookie" });
 
     // 4b. Session Keychain permission denial anti-spam latch.
     const bypassDenialLatch = isManual || interactive;
@@ -489,11 +486,13 @@ export function createAutoCookieSyncController(
       if (lockState && currentNow < lockState.untilMs) return finishImmediate({ status: "throttled", target: req.target, targetKey });
     }
 
-    // 6. Focus throttle window & active-input guard (startup, first-panel, space-open, manual, and force bypass).
+    // 6. Focus throttle window & native first-panel/space-open diff coalescing (manual and force bypass).
     if (req.trigger === "focus" && !force) {
       if (opts.isUserActive?.()) return finishImmediate({ status: "throttled", target: req.target, targetKey });
       const lastCheck = lastCheckAtByTarget.get(targetKey);
       if (lastCheck !== undefined && currentNow - lastCheck < throttleMs) return finishImmediate({ status: "throttled", target: req.target, targetKey });
+    } else if (shouldCoalesceNativeAutoCookieSync({ target: req.target, trigger: req.trigger, force, interactive, hasExistingSyncRecord: Boolean(records[targetKey]), lastCheckAtMs: lastCheckAtByTarget.get(targetKey), nowMs: currentNow })) {
+      return finishImmediate({ status: "throttled", target: req.target, targetKey });
     }
 
     const preferredSource = (cfg.autoImportSource || "auto").trim() || "auto";

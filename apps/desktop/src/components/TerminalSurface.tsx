@@ -16,7 +16,7 @@ import { computeExactTerminalGrid, getCachedActiveTerminalPaneBox, recordActiveT
 import { COMPOSITION_FINALIZE_DELAY_MS, attachTerminalImeBridge, chunkTerminalInputPayload, isImeKeyEvent, patchXtermCompositionHelper, shouldResetTerminalImeOnKeyDown, type XtermCompositionHelperLike } from "../lib/terminalIme";
 import { computeVerticalCenterMarginPx, createTerminalWheelController, focusTerminalWithoutScroll, hasXtermRendererDims, isTerminalBareModifierKey, isTerminalMouseReport, isTerminalNonInputReport, isTerminalRendererReady, measureTerminalCellCss, needsTerminalBottomSnap, paintTerminalViewportImmediate, reconcileTerminalBottomSticky, resolveLiveResizeContentWidth, safeFitTerminal, safeProposeDimensions, safeResizeTerminal, snapTerminalViewportImmediate, wakeTerminalRendererImmediate } from "../lib/terminalScroll";
 import { shouldReportTerminalLayoutJump, trackTerminalImeEvent, trackTerminalLayoutJump, trackTerminalReveal } from "../lib/uiTelemetry";
-import { canPromoteTerminal, createTerminalBacking, createTerminalReplay, paintTerminalHandoff } from "../lib/terminalFrameHandoff";
+import { canPromoteTerminal, createTerminalBacking, createTerminalReplay, paintTerminalHandoff } from "../lib/terminalFrameHandoff"; import { dispatchVoiceTranscriptToTerminal } from "../lib/terminalVoiceGuard";
 import { formatFallbackScreenWrite, isRawTerminalSeqOutOfOrder } from "../lib/terminalSeq";
 import {
   classifyTerminalLink,
@@ -3855,20 +3855,15 @@ export function TerminalSurface({
       syncOutputTracker.reset();
       if (alive) {
         const needsInitialReveal = !initialReadyDone;
-        const resetForRaw = pendingResetBeforeRawFlush;
+        const decodedText = textDecoder.decode(merged);
+        const resetForRaw = pendingResetBeforeRawFlush && decodedText.length > 0;
         const doReclaimAfterRaw = reclaimAfterInitialRaw;
+        if (resetForRaw && initialReadyDone && activeRef.current && webglRef.current) backing.paint(webglRef.current, 0, term.rows - 1, true);
         const closeBarrier = resetForRaw ? replay.begin(initialReadyDone && activeRef.current) : null;
         const anchor = resetForRaw && initialReadyDone && !wasAtBottomRef.current ? savedOffsetFromBottomRef.current : 0;
-        if (resetForRaw) {
-          pendingResetBeforeRawFlush = false;
-          textDecoder = createRotatingUtf8StreamDecoder();
-          splitter.reset();
-          placeholderRewriter.reset();
-        }
-        if (doReclaimAfterRaw) {
-          reclaimAfterInitialRaw = false;
-        }
-        writeSegmented(textDecoder.decode(merged));
+        if (resetForRaw) { pendingResetBeforeRawFlush = false; textDecoder = createRotatingUtf8StreamDecoder(); splitter.reset(); placeholderRewriter.reset(); }
+        if (doReclaimAfterRaw) reclaimAfterInitialRaw = false;
+        writeSegmented(decodedText);
         if ((needsInitialReveal && !initialRevealQueued) || resetForRaw || doReclaimAfterRaw) {
           if (needsInitialReveal) initialRevealQueued = true;
           term.write("", () => {
@@ -5177,10 +5172,9 @@ export function TerminalSurface({
         if (hasOtherFocused) return;
       }
       if (hostEl.offsetParent === null && !detail?.noFocus) return;
-      void sendInput(text);
-      if (!detail?.noFocus) {
-        requestAnimationFrame(() => termRef.current?.focus());
-      }
+      const term = termRef.current;
+      void dispatchVoiceTranscriptToTerminal({ text, bracketedPaste: Boolean(term?.modes?.bracketedPasteMode), sendChunk: (chunk) => sendInput(chunk), clampTargets: [hostEl, term?.element, term?.textarea, hostEl.closest?.(".v3-pane-body") as HTMLElement | null] });
+      if (!detail?.noFocus) requestAnimationFrame(() => termRef.current?.focus());
     };
     const onFocusTerminal = () => {
       if (!activeRef.current) return;

@@ -1,4 +1,5 @@
 import { flushLogsNow, logger, redact } from "./log";
+import { markGlobalErrorEventHandled, setActionErrorReporterActive } from "./globalErrorDedup";
 import { isBenignMonacoCanceledRejection } from "./monacoCancelGuard";
 import { getCurrentPageContext } from "./pageTelemetry";
 import { recordClickPaintSample, recordKeyPaintSample } from "./perfTelemetry";
@@ -428,6 +429,7 @@ export function installGlobalActionTelemetry(): () => void {
   };
 
   const onError = (ev: ErrorEvent) => {
+    markGlobalErrorEventHandled(ev);
     const stack = ev.error instanceof Error ? ev.error.stack : undefined;
     logger.error("app.error", ev.message || "window error", {
       file: ev.filename || undefined,
@@ -438,6 +440,7 @@ export function installGlobalActionTelemetry(): () => void {
   };
 
   const onRejection = (ev: PromiseRejectionEvent) => {
+    markGlobalErrorEventHandled(ev);
     const reason = ev.reason;
     if (isBenignMonacoCanceledRejection(reason)) {
       ev.preventDefault();
@@ -524,11 +527,13 @@ export function installGlobalActionTelemetry(): () => void {
   window.addEventListener("pagehide", onPageHide);
   window.addEventListener("beforeunload", onBeforeUnload);
   window.addEventListener("pageshow", onPageShow);
+  setActionErrorReporterActive(true);
   window.addEventListener("error", onError);
   window.addEventListener("unhandledrejection", onRejection);
 
   return () => {
     document.removeEventListener("pointerdown", onPointerDown, { capture: true });
+    setActionErrorReporterActive(false);
     document.removeEventListener("click", onClick, { capture: true });
     document.removeEventListener("change", onChange, { capture: true });
     document.removeEventListener("submit", onSubmit, { capture: true });
