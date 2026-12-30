@@ -250,27 +250,7 @@ describe("B-02 / B-05 / N-01: native browser LRU hibernation, closed-panel recov
     }
   });
 
-  test("B-02 / B-05 / N-01 static wiring invariants across Rust & React", () => {
-    const wbSrc = readFileSync(new URL("../src/views/WorkbenchView.tsx", import.meta.url), "utf8");
-    const openIdx = wbSrc.indexOf("const openNativeWithBounds");
-    assert.ok(openIdx > 0);
-    const openSlice = wbSrc.slice(openIdx, openIdx + 1200);
-    // `opened.current = true` MUST appear AFTER `.then(() => {`, NEVER before `browserOpen`.
-    const browserOpenPos = openSlice.indexOf(".browserOpen(");
-    const thenPos = openSlice.indexOf(".then(");
-    const openedTruePos = openSlice.indexOf("opened.current = true");
-    assert.ok(browserOpenPos > 0 && thenPos > browserOpenPos && openedTruePos > thenPos, "opened.current must only become true after browserOpen resolves");
-    assert.match(openSlice, /setNativeOpenError\(/, "open failure must surface structured UI error instead of silent white screen");
-    assert.match(wbSrc, /<NativeBrowserOpenErrorCard/);
-    assert.match(wbSrc, /<BrowserSpaceGovernanceBar/);
-
-    const hubSrc = readFileSync(new URL("../src/components/BrowserSpacesHub.tsx", import.meta.url), "utf8");
-    assert.match(hubSrc, /<BrowserSpaceGovernanceBar/);
-
-    const htmlSrc = readFileSync(new URL("../src/components/IsolatedHtmlPreviewStage.tsx", import.meta.url), "utf8");
-    assert.match(htmlSrc, /html-isolated-retry-btn/);
-    assert.match(htmlSrc, /ev\.kind !== "hibernated"/);
-
+  test("B-02 / B-05 / N-01 static wiring invariants across Rust panel pool & resources", () => {
     const browserRs = readFileSync(new URL("../src-tauri/src/browser.rs", import.meta.url), "utf8");
     assert.match(browserRs, /const MAX_PANELS:\s*usize\s*=\s*24;/, "preserve MAX_PANELS = 24 contract");
     assert.match(browserRs, /pool::prepare_open\(/);

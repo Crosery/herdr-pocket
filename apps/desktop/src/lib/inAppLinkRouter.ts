@@ -338,7 +338,7 @@ async function launchSourceOnce(origin: RemoteLinkSource, url: string, runtime: 
   const offLive = liveStore.subscribe(invalidate);
   try {
     if (await openSourceBrowser(source, url, runtime) && current()) {
-      source.notify?.("已在来源电脑打开，网页暂不支持声音回传。");
+      source.notify?.("已在来源电脑打开。");
     }
   } finally {
     offSettings();

@@ -49,8 +49,9 @@ import {
 } from "../lib/portalClient";
 import type { ContainedFrameRect } from "../lib/portalStageCoords";
 import { formatPortalCompactStatusPill, isNonUserPortalControlInput } from "../lib/portalStageResilience";
-import { ensureDirectLinkNow, getDirectLink, rpcCall } from "../lib/relay";
-import { liveStore } from "../lib/store";
+import { ensureDirectLinkNow, getDirectLink, rpcCall, subscribeStream } from "../lib/relay";
+import { findAgent, liveStore, settingsStore } from "../lib/store";
+import { createPortalAudioButton, stopNavigatingPortalAudio } from "../lib/portalAudio";
 import { openFileTab } from "../shell/shellStore";
 import { AiBrowserCursorOverlay, isAiCursorOverlayVisible } from "./AiBrowserCursorOverlay";
 import { AiBrowserCursorTrailLayer, CURSOR_TRAIL_EPHEMERAL_HOLD_MS } from "./AiBrowserCursorTrailLayer";
@@ -236,6 +237,7 @@ function RevealExplorer({
   );
 }
 
+const PortalAudioButton = createPortalAudioButton({ liveStore, settingsStore, findAgent, portalStore, selectPortalItem, subscribeStream, PocketIconButton });
 export function PortalViewerModal({
   open,
   fromPip = false,
@@ -595,9 +597,9 @@ export function PortalViewerModal({
       setBusyAction(false);
     }
   };
-
   const handleSendInput = (input: PortalInputAction): Promise<unknown> | void => {
     if (!item || !canSendPortalInputForItem(item, input)) return;
+    if (input.type === "navigate") stopNavigatingPortalAudio(item);
     return sendPortalInput(item.hostId, item.id, input).catch((e: Error) => {
       if (isNonUserPortalControlInput(input)) return;
       if (input.type !== "pointer" || (input.action !== "move" && input.action !== "drag")) {
@@ -1036,6 +1038,7 @@ export function PortalViewerModal({
                     className="portal-url-input mono"
                     placeholder="https://..."
                   />
+                  {open && isRemoteHost && <PortalAudioButton item={item} hostId={hostId} portalId={activePortalId} agent={agent} toast={toast} />}
                   {item.url ? (
                     <>
                       <PocketIconButton

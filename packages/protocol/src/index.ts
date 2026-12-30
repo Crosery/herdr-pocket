@@ -1,6 +1,7 @@
 import type { SpaceInfo } from "./workspaceImport.ts"; import { computeFencedLineMask, isOsAbsoluteRootPath, stripNonCodeInlineImageTags } from "./agentDeliveryFence.ts";
 import type { AssistantStopReason, Reminder } from "./assistantWorkspace.ts";
 export * from "./workspaceImport.ts";
+export * from "./portalAudio.ts";
 export * from "./firstConversation.ts";
 export { PAIR_CODE_WORDS } from "./pairingMaterial.ts";
 export * from "./projectStatus.ts";
@@ -3152,6 +3153,7 @@ export interface PortalAiBrowserPage {
 }
 
 export interface PortalItem {
+  audio?: typeof import("./portalAudio.ts").PORTAL_AUDIO_ENCODING;
   id: string;
   hostId: string;
   agentKey?: string;
@@ -3314,6 +3316,7 @@ export interface PortalHeartbeatPayload {
 }
 
 export type PortalStreamEvent =
+  | import("./portalAudio.ts").PortalAudioEvent
   | { kind: "portal_event"; action: "opened" | "updated" | "closed"; item: PortalItem; at: number }
   | ({ kind: "portal_frame" } & PortalFramePayload)
   | ({ kind: "portal_heartbeat" } & PortalHeartbeatPayload);

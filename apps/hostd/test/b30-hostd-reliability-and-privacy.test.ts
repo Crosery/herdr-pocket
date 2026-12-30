@@ -469,15 +469,15 @@ describe("M-01: logbuf redactLine & LogBuffer redact plaintext and URL-encoded h
     const raw = [
       "read /Users/alice/work/app.ts",
       "home /home/bob/repo/index.js",
-      "win C:\\Users\\carol\\proj\\a.txt and D:/Users/dave/b.txt",
+      "win C:\\Users\\demo\\proj\\a.txt and D:/Users/dev/b.txt",
       "enc1 ?path=%2FUsers%2Falice%2Fsecret.png&token=hp_1234567890ab",
       "raw hp_9876543210zz",
       "enc2 %2fhome%2fbob%2ffile.md",
-      "enc3 %252FUsers%252Fcharlie%252Fdoc.pdf",
-      "enc4 C%3A%5CUsers%5Ccarol%5Cdoc.txt",
+      "enc3 %252FUsers%252Fexample%252Fdoc.pdf",
+      "enc4 C%3A%5CUsers%5Cdemo%5Cdoc.txt",
     ].join(" | ");
     const clean = redactLine(raw);
-    for (const leaked of ["alice", "bob", "carol", "dave", "charlie", "hp_1234567890ab", "hp_9876543210zz"]) {
+    for (const leaked of ["alice", "bob", "demo", "dev", "example", "hp_1234567890ab", "hp_9876543210zz"]) {
       assert.ok(!clean.includes(leaked), `redacted line leaked "${leaked}": ${clean}`);
     }
     assert.ok(clean.includes("~/work/app.ts"));
@@ -487,11 +487,11 @@ describe("M-01: logbuf redactLine & LogBuffer redact plaintext and URL-encoded h
 
     const buf = new LogBuffer(10);
     buf.push("info", "files", "opened /Users/alice/a.png", {
-      nested: { path: "%2FUsers%2Fbob%2Fb.png", list: ["/home/carol/c.txt", "C:\\Users\\dave\\d.txt"] },
+      nested: { path: "%2FUsers%2Fbob%2Fb.png", list: ["/home/demo/c.txt", "C:\\Users\\dev\\d.txt"] },
     });
     const entries = buf.take(10);
     const serialized = JSON.stringify(entries);
-    for (const leaked of ["alice", "bob", "carol", "dave"]) {
+    for (const leaked of ["alice", "bob", "demo", "dev"]) {
       assert.ok(!serialized.includes(leaked), `LogBuffer nested data leaked "${leaked}": ${serialized}`);
     }
   });

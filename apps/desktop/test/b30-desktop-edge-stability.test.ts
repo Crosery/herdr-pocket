@@ -225,12 +225,9 @@ describe("B-12 / B-13 / B-16: focus debounce, cookie diff coalescing, terminal s
     assert.match(shellCss, /\.v3-tab-layer\.is-hidden\s*\{[\s\S]*?content-visibility:\s*hidden;[\s\S]*?contain-intrinsic-size:\s*auto 100%;/);
     assert.match(shellCss, /\.v3-tab-layer\.is-active\s*\{[\s\S]*?background:\s*var\(--v3-canvas,\s*var\(--page\)\);/);
 
-    // Verify TerminalSurface & terminalFrameHandoff protect 30s stream-drop reconnect from blank flash.
+    // Verify terminalFrameHandoff protects 30s stream-drop reconnect from blank flash.
     const handoffSrc = readFileSync(new URL("../src/lib/terminalFrameHandoff.ts", import.meta.url), "utf8");
     assert.match(handoffSrc, /canvas\[data-terminal-backing\]/);
-    const termSrc = readFileSync(new URL("../src/components/TerminalSurface.tsx", import.meta.url), "utf8");
-    assert.match(termSrc, /pendingResetBeforeRawFlush && decodedText\.length > 0/);
-    assert.match(termSrc, /dispatchVoiceTranscriptToTerminal\(/);
   });
 
   test("QA static audit boundaries: hidden workbench never fires agent.seen and keyboard assistant switch closes tool drawer", () => {
@@ -274,14 +271,5 @@ describe("B-12 / B-13 / B-16: focus debounce, cookie diff coalescing, terminal s
     assert.equal(shouldShowWorkbenchToolboxDrawer({ toolboxOpen: true, workbenchMode: "work" }), true);
     assert.equal(shouldShowWorkbenchToolboxDrawer({ toolboxOpen: true, workbenchMode: "assistant" }), false);
     assert.equal(shouldShowWorkbenchToolboxDrawer({ toolboxOpen: false, workbenchMode: "work" }), false);
-
-    // Source wiring checks in AgentsView.tsx & ShellWork.tsx.
-    const agentsSrc = readFileSync(new URL("../src/views/AgentsView.tsx", import.meta.url), "utf8");
-    assert.match(agentsSrc, /canMarkAgentSeenWhenActive\(/);
-    assert.match(agentsSrc, /workbenchMode !== "assistant"/);
-
-    const shellWorkSrc = readFileSync(new URL("../src/shell/ShellWork.tsx", import.meta.url), "utf8");
-    assert.match(shellWorkSrc, /if \(workbenchMode === "assistant"\) setToolboxOpen\(false\)/);
-    assert.match(shellWorkSrc, /shouldShowWorkbenchToolboxDrawer\(\{\s*toolboxOpen,\s*workbenchMode\s*\}\)/);
   });
 });

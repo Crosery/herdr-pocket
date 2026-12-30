@@ -216,12 +216,12 @@ describe("M-01: EventLog path/credential redaction & metadata-only assistant.tur
     const log = new EventLog(store, { journal: () => {} });
     try {
       const sample = [
-        "unix=/Users/alice_dev/work/project/app.ts",
-        "linux=/home/bob42/.config/secret.json",
-        "win=C:\\Users\\Charlie\\Documents\\notes.txt",
-        "winSlash=D:/Users/Dana/repo/main.ts",
-        "urlEnc=https://pocket.example.com/file?p=%2FUsers%2Falice_dev%2Ffoo&h=%2fhome%2fbob42%2fbar&w=C%3A%5CUsers%5CCharlie%5Cx",
-        "dblEnc=%252FUsers%252Falice_dev%252Fdeep",
+        "unix=/Users/alice/work/project/app.ts",
+        "linux=/home/bob/.config/secret.json",
+        "win=C:\\Users\\demo\\Documents\\notes.txt",
+        "winSlash=D:/Users/dev/repo/main.ts",
+        "urlEnc=https://pocket.example.com/file?p=%2FUsers%2Falice%2Ffoo&h=%2fhome%2fbob%2fbar&w=C%3A%5CUsers%5Cdemo%5Cx",
+        "dblEnc=%252FUsers%252Falice%252Fdeep",
         "qs=wss://pocket.example.com/v1/ws?ticket=hst_secretTicket1234567890&token=hp_secretToken1234567890",
         "proto=herdr-auth.hp_secretToken1234567890 herdr-ticket.hst_secretTicket1234567890",
       ].join(" | ");
@@ -230,7 +230,7 @@ describe("M-01: EventLog path/credential redaction & metadata-only assistant.tur
       const twice = redact(once);
       assert.equal(twice, once, "redact() must be strictly idempotent");
 
-      for (const secret of ["alice_dev", "bob42", "Charlie", "Dana", "hst_secretTicket1234567890", "hp_secretToken1234567890"]) {
+      for (const secret of ["alice", "bob", "demo", "dev", "hst_secretTicket1234567890", "hp_secretToken1234567890"]) {
         assert.equal(once.includes(secret), false, `redacted string must not leak "${secret}": ${once}`);
       }
       assert.ok(once.includes("/Users/<redacted>/work/project/app.ts"));
@@ -241,16 +241,16 @@ describe("M-01: EventLog path/credential redaction & metadata-only assistant.tur
       // Nested data objects & arrays are recursively redacted
       log.record({
         kind: "assistant.tool",
-        msg: "read_file /Users/alice_dev/private/diary.md",
+        msg: "read_file /Users/alice/private/diary.md",
         data: {
-          nested: { path: "C:\\Users\\Charlie\\secret.txt", encoded: "%2Fhome%2Fbob42%2Fkey" },
-          list: ["/Users/alice_dev/a.ts"],
+          nested: { path: "C:\\Users\\demo\\secret.txt", encoded: "%2Fhome%2Fbob%2Fkey" },
+          list: ["/Users/alice/a.ts"],
           ticket: "hst_nestedTicket9876543210",
         },
       });
       const stored = log.query({ kind: "assistant.tool", limit: 5 })[0]!;
       const dumped = JSON.stringify(stored);
-      for (const leak of ["alice_dev", "Charlie", "bob42", "hst_nestedTicket9876543210"]) {
+      for (const leak of ["alice", "demo", "bob", "hst_nestedTicket9876543210"]) {
         assert.equal(dumped.includes(leak), false, `stored event must never leak "${leak}": ${dumped}`);
       }
     } finally {

@@ -3838,6 +3838,7 @@ export class Host {
     let partialStop: (() => void) | null = null;
     try {
       if (f.stream === "portal") {
+        if (p.audioOnly === true) this.writable();
         const agentObj = typeof agentName === "string" && agentName ? this.resolve(agentName) : undefined;
         const prev = this.streamMeta.get(f.id);
         if (prev && prev.from !== f.from) throw new RpcFailure("bad_request", "重复的流 id");
@@ -3855,6 +3856,7 @@ export class Host {
           {
             ...(typeof p.portalId === "string" && p.portalId ? { portalId: p.portalId } : {}),
             ...(agentObj ? { agent: agentObj.key } : {}),
+            ...(p.audioOnly === true ? { audio: { nonce: p.audioNonce, authorized: () => this.devices.get(f.from)?.kind === "viewer" && !this.opts.readOnly } } : {}),
             ...(typeof p.fps === "number" ? { fps: p.fps } : {}),
             ...(typeof p.maxWidth === "number" ? { maxWidth: p.maxWidth } : {}),
             ...(typeof p.quality === "number" ? { quality: p.quality } : {}),
@@ -8349,11 +8351,12 @@ export class Host {
         capabilities,
       };
     },
-    "portal.open": async (p) => {
+    "portal.open": async (p, from) => {
       this.writable();
       const a = p.agent ? this.resolve(p.agent) : undefined;
       return this.files(() =>
         this.portal.openPortal({
+          viewerId: this.devices.get(from)?.kind === "viewer" ? from : undefined,
           agentKey: a?.key,
           kind: p.kind,
           target: p.target,

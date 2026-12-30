@@ -1570,12 +1570,25 @@ function approxBase64ByteLen(b64: string): number {
 
 type ScreencastMetadata = { deviceWidth?: number; deviceHeight?: number; timestamp?: number };
 
+interface ViewerAudioLease {
+  session: CdpSession;
+  portalId: string;
+  current: () => boolean;
+  revoke: () => void;
+}
+
 export class CdpSession {
   portalId: string;
   readonly targetId: string;
   readonly browserContextId?: string;
   private readonly isSoftwareRenderer: boolean;
   private managedExternally = false;
+  private viewerAudioWs: WebSocket | null = null;
+
+  hasViewerAudioConnection(): boolean {
+    return this.ws?.readyState === WebSocket.OPEN && this.viewerAudioWs === this.ws && !this.managedExternally;
+  }
+
   private externalResizeHandler: ((width: number, height: number, dpr: number) => Promise<void>) | null = null;
   private windowBoundsHandler: ((width: number, height: number) => Promise<void>) | null = null;
   private ws: WebSocket | null = null;
@@ -2572,6 +2585,7 @@ export class CdpSession {
 
   /** Rebinds a pre-warmed standby session to its claimed `portalId` in O(1) without reconnecting WS. */
   rebindPortalId(nextPortalId: string): void {
+    this.viewerAudioWs = null;
     this.portalId = nextPortalId;
     if (this.latestFrame) {
       this.latestFrame = { ...this.latestFrame, portalId: nextPortalId };
@@ -2583,6 +2597,7 @@ export class CdpSession {
     opts?: {
       skipInitialNavigate?: boolean;
       muteAudio?: boolean;
+      viewerAudio?: ViewerAudioLease;
       skipDeviceMetricsOverride?: boolean;
       fastOpen?: boolean;
       initialViewport?: { width?: number; height?: number; dpr?: number } | null;
@@ -2606,6 +2621,8 @@ export class CdpSession {
       const vp = normalizeInitialViewport(requestedVp);
       if (vp) this.applyViewport(vp.width, vp.height, vp.dpr);
     }
+    this.viewerAudioWs = null;
+    const audio = opts?.viewerAudio;
     this.managedExternally = Boolean(opts?.skipDeviceMetricsOverride);
     this.externalResizeHandler = opts?.externalResize ?? null;
     this.windowBoundsHandler = opts?.windowBoundsResize ?? null;
@@ -2730,6 +2747,15 @@ export class CdpSession {
         const reqId = String(msg.params?.requestId ?? "");
         const req = msg.params?.request ?? {};
         const reqUrl = String(req.url ?? "");
+        // Compare live redirect hops only; never retain another copy of the media URL.
+        if (audio && msg.params?.type === "Media" && msg.params.redirectResponse) {
+          try {
+            const from = new URL(msg.params.redirectResponse.url).origin;
+            if (from === "null" || from !== new URL(reqUrl).origin) audio.revoke();
+          } catch {
+            audio.revoke();
+          }
+        }
         if (!reqId || !reqUrl || reqUrl.startsWith("data:")) return;
         const seq = ++this.networkSeq;
         const resourceType = typeof msg.params?.type === "string" ? msg.params.type : undefined;
@@ -2826,6 +2852,7 @@ export class CdpSession {
     });
 
     ws.on("close", () => {
+      audio?.revoke();
       this.close();
     });
 
@@ -2848,19 +2875,24 @@ export class CdpSession {
       this.hasExplicitViewport = true;
     }
 
+    const enableNetwork = () => this.cdp("Network.enable", {
+      maxTotalBufferSize: 32 * 1024 * 1024,
+      maxResourceBufferSize: 16 * 1024 * 1024,
+    }).catch(() => audio?.revoke());
+    if (audio) {
+      await enableNetwork();
+      if (audio.current() && !this.managedExternally && opts?.muteAudio === false) this.viewerAudioWs = ws;
+    }
     await Promise.all([
       this.cdp("Page.enable", {}),
       this.cdp("Runtime.enable", {}),
       this.cdp("DOM.enable", {}).catch(() => {}),
-      this.cdp("Network.enable", {
-        maxTotalBufferSize: 32 * 1024 * 1024,
-        maxResourceBufferSize: 16 * 1024 * 1024,
-      }).catch(() => {}),
+      ...(!audio ? [enableNetwork()] : []),
       this.cdp("Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {}),
       this.cdp("Page.addScriptToEvaluateOnNewDocument", {
         source: STEALTH_NEW_DOCUMENT_SCRIPT,
       }).catch(() => {}),
-      ...(opts?.muteAudio !== false
+      ...(opts?.muteAudio !== false || (audio && !this.hasViewerAudioConnection())
         ? [
             this.cdp("Page.addScriptToEvaluateOnNewDocument", {
               source: MUTE_MEDIA_SCRIPT,
@@ -4333,6 +4365,7 @@ export class CdpSession {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    this.viewerAudioWs = null;
     this.latestFrame = null;
     this.networkEntries = [];
     this.networkById.clear();
@@ -4444,6 +4477,7 @@ export class CdpBrowserPool {
   private standbyTargetIds = new Set<string>();
   private creatingPages = 0;
   private explicitTargets = new Set<string>();
+  private viewerAudioTargets = new Map<string, ViewerAudioLease>();
   private deferredTargets = new Map<string, PopupTargetInfo>();
   private standbyWarming: Promise<void> | null = null;
   private standbyRefillTimer: NodeJS.Timeout | null = null;
@@ -4738,6 +4772,7 @@ export class CdpBrowserPool {
     this.disposeStandbySessions(false);
     this.clearAllCookieDigestScopes();
     this.explicitTargets.clear();
+    this.viewerAudioTargets.clear();
     this.deferredTargets.clear();
     this.cachedBrowserUa = null;
     for (const p of this.browserPending.values()) {
@@ -5052,10 +5087,13 @@ export class CdpBrowserPool {
           else for (const cb of this.popupListeners) cb(popup);
         }
       }
+    } else if (msg.method === "Target.attachedToTarget" || msg.method === "Target.targetCrashed") {
+      this.viewerAudioTargets.delete(msg.params?.targetInfo?.targetId ?? msg.params?.targetId);
     } else if (msg.method === "Target.targetDestroyed") {
       const tid = typeof msg.params?.targetId === "string" ? msg.params.targetId : "";
       if (tid) {
         this.explicitTargets.delete(tid);
+        this.viewerAudioTargets.delete(tid);
         this.deferredTargets.delete(tid);
         if (this.standbyTargetIds.delete(tid)) {
           this.standbySessions = this.standbySessions.filter((s) => {
@@ -5150,6 +5188,12 @@ export class CdpBrowserPool {
       } catch {
         // Fall back to `/json/list` lookup only if direct WS was rejected.
       }
+    }
+    // A fallback endpoint is not the verified direct page connection.
+    if (connectOpts.viewerAudio) {
+      connectOpts.viewerAudio.revoke();
+      connectOpts.viewerAudio = undefined;
+      connectOpts.muteAudio = true;
     }
     const pageWsUrl = await this.resolvePageWsUrl(targetId);
     await session.connect(pageWsUrl, connectOpts);
@@ -5347,6 +5391,7 @@ export class CdpBrowserPool {
   ): Promise<CdpSession> {
     const existing = this.get(portalId);
     if (existing) return existing;
+    this.viewerAudioTargets.delete(targetId);
     const byTarget = this.getByTargetId(targetId);
     if (byTarget) return byTarget;
 
@@ -5365,6 +5410,7 @@ export class CdpBrowserPool {
     if (effectiveVp && !managedExternally) {
       await this.syncTargetWindowBounds(targetId, effectiveVp.width, effectiveVp.height).catch(() => {});
     }
+    this.viewerAudioTargets.delete(targetId);
     await this.connectSessionFast(session, targetId, {
       skipInitialNavigate: true,
       skipDeviceMetricsOverride: opts?.skipDeviceMetricsOverride,
@@ -5457,6 +5503,62 @@ export class CdpBrowserPool {
     return null;
   }
 
+  /** Bind to the muted process and browser socket that created this target, never its successor. */
+  private mutedBrowserLease(): (() => boolean) | undefined {
+    const proc = this.browserProc;
+    const socket = this.browserWs;
+    const host = this.browserHost;
+    if (!proc?.pid || !socket || !host || !URL.canParse(socket.url)) return;
+    const endpoint = new URL(socket.url);
+    if (endpoint.protocol !== "ws:" || endpoint.host !== host || !endpoint.pathname.startsWith("/devtools/browser/")
+      || !["localhost", "127.0.0.1", "[::1]"].includes(endpoint.hostname)) return;
+    const current = () => this.browserProc === proc && this.browserWs === socket && this.browserHost === host
+      && !proc.killed && proc.exitCode === null && proc.signalCode === null && proc.spawnargs?.includes("--mute-audio") === true
+      && socket.readyState === WebSocket.OPEN && !this.attachedExternalCef && !this.cefControl;
+    return current() ? current : undefined;
+  }
+
+  private async reserveViewerAudio(session: CdpSession, sameBrowser: () => boolean): Promise<ViewerAudioLease | undefined> {
+    const { portalId, targetId, browserContextId } = session;
+    if (!portalId || this.viewerAudioTargets.has(targetId) || this.sessionsByTargetId.has(targetId)) return;
+    const revoke = () => {
+      if (this.viewerAudioTargets.get(targetId)?.session === session) this.viewerAudioTargets.delete(targetId);
+    };
+    const current = () => this.viewerAudioTargets.get(targetId)?.session === session && sameBrowser()
+      && !session.closed && session.portalId === portalId && session.targetId === targetId
+      && this.explicitTargets.has(targetId) && !this.standbyTargetIds.has(targetId) && !this.cefTabByPortal.has(portalId)
+      && (!this.sessions.has(portalId) || this.sessions.get(portalId) === session)
+      && (!this.sessionsByTargetId.has(targetId) || this.sessionsByTargetId.get(targetId) === session);
+    const lease = { portalId, session, current, revoke };
+    this.viewerAudioTargets.set(targetId, lease);
+    // Check before our own page socket attaches. Discovery alone is not a debugger attachment.
+    const info = current()
+      ? await this.browserCdpRaw("Target.getTargetInfo", { targetId }).then((r) => r?.targetInfo).catch(() => null)
+      : null;
+    if (current() && info?.targetId === targetId && info.type === "page" && info.url === "about:blank"
+      && info.attached === false && !info.openerId && !info.openerFrameId && !info.parentFrameId && !info.subtype
+      && (!browserContextId || browserContextId === info.browserContextId)) return lease;
+    revoke();
+    return;
+  }
+
+  isExclusiveAudioTarget(portalId: string, session: CdpSession): boolean {
+    const lease = this.viewerAudioTargets.get(session.targetId);
+    if (!lease || lease.session !== session || lease.portalId !== portalId) return false;
+    if (lease.current() && session.hasViewerAudioConnection() && this.get(portalId) === session
+      && this.getByTargetId(session.targetId) === session) {
+      for (const [key, other] of this.sessions) {
+        if (key !== portalId && other.targetId === session.targetId) {
+          lease.revoke();
+          return false;
+        }
+      }
+      return true;
+    }
+    lease.revoke();
+    return false;
+  }
+
   async open(
     portalId: string,
     url: string,
@@ -5464,12 +5566,14 @@ export class CdpBrowserPool {
       browserContextId?: string;
       spaceId?: string;
       fastOpen?: boolean;
+      viewerAudioCandidate?: boolean;
       viewport?: { width?: number; height?: number; dpr?: number } | null;
     },
-  ): Promise<{ url: string; title: string; targetId: string }> {
+  ): Promise<{ url: string; title: string; targetId: string; audioCandidate?: true }> {
     const initialVp = normalizeInitialViewport(opts?.viewport);
     const existing = this.get(portalId);
     if (existing) {
+      this.viewerAudioTargets.delete(existing.targetId);
       if (initialVp) {
         await existing.setViewport(initialVp.width, initialVp.height, initialVp.dpr).catch(() => {});
       }
@@ -5497,6 +5601,8 @@ export class CdpBrowserPool {
     }
 
     await this.ensureSharedBrowser();
+
+    const mutedBrowser = opts?.viewerAudioCandidate === true ? this.mutedBrowserLease() : undefined;
 
     // When attached to standalone CEF 158, share the exact same OSR tab between desktop UI and hostd AI agents.
     if (this.attachedExternalCef && this.cefControl) {
@@ -5542,7 +5648,7 @@ export class CdpBrowserPool {
     }
 
     // Fast path: claim a pre-warmed connected `about:blank` page for the persistent default context (<10ms).
-    if (!opts?.browserContextId && !this.attachedExternalCef) {
+    if (!mutedBrowser && !opts?.browserContextId && !this.attachedExternalCef) {
       const standby = this.claimStandbySession(portalId);
       if (standby) {
         this.sessions.set(portalId, standby);
@@ -5580,17 +5686,22 @@ export class CdpBrowserPool {
       if (initialVp) {
         await this.syncTargetWindowBounds(targetId, initialVp.width, initialVp.height).catch(() => {});
       }
+      const audio = mutedBrowser ? await this.reserveViewerAudio(session, mutedBrowser) : undefined;
       await this.connectSessionFast(session, targetId, {
+        ...(audio?.current() ? { muteAudio: false, viewerAudio: audio } : {}),
         fastOpen: opts?.fastOpen,
         windowBoundsResize: (w, h) => this.syncTargetWindowBounds(targetId, w, h),
       });
+      if (audio && !audio.current()) audio.revoke();
       this.sessions.set(portalId, session);
       this.sessionsByTargetId.set(targetId, session);
       if (!opts?.browserContextId) {
         this.scheduleStandbyRefill();
       }
-      return { url: session.url, title: session.title, targetId };
+      const audioCandidate = audio && this.isExclusiveAudioTarget(portalId, session);
+      return { url: session.url, title: session.title, targetId, ...(audioCandidate ? { audioCandidate: true as const } : {}) };
     } catch (err) {
+      if (this.viewerAudioTargets.get(targetId)?.session === session) this.viewerAudioTargets.delete(targetId);
       session.close();
       void this.browserCdpRaw("Target.closeTarget", { targetId }).catch(() => {});
       throw err;
@@ -5613,6 +5724,7 @@ export class CdpBrowserPool {
   }
 
   close(portalId: string): void {
+    for (const lease of this.viewerAudioTargets.values()) if (lease.portalId === portalId) lease.revoke();
     const s = this.sessions.get(portalId);
     const cefMeta = this.cefTabByPortal.get(portalId);
     this.cefTabByPortal.delete(portalId);

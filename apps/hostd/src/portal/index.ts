@@ -18,6 +18,7 @@ import type { AiBrowserEngine } from "../aiBrowserEngine.ts";
 import type { ComputerUseEngine } from "../computerUseEngine.ts";
 import { buildZshTtyctlEnv } from "../ptyTermios.ts";
 import { CdpBrowserPool, type CdpSession } from "./cdpBrowser.ts";
+import { PortalAudioRouter, type PortalOpenOptions, type PortalSubscribeOptions } from "./portalAudio.ts";
 import {
   defaultQueryEgoTaskSpaces,
   ownershipToEgoPhase,
@@ -234,6 +235,7 @@ export class PortalManager {
   private deps: PortalManagerDeps;
   readonly tickets = new PortalFileTicketStore();
   readonly browser: CdpBrowserPool;
+  private readonly pageAudio = new PortalAudioRouter();
   readonly capture: OsCaptureDriver;
   private hookServer: PortalHookServer | null = null;
   private items = new Map<string, PortalItem>();
@@ -1017,6 +1019,7 @@ export class PortalManager {
     this.inputMoveQueued.clear();
     this.hookServer?.stop();
     this.hookServer = null;
+    this.pageAudio?.clear();
     this.browser.closeAll();
     this.capture.dispose();
   }
@@ -1338,16 +1341,7 @@ export class PortalManager {
     }
   }
 
-  async openPortal(opts: {
-    agentKey?: string;
-    kind: PortalKind;
-    target?: string;
-    url?: string;
-    windowId?: string;
-    reveal?: boolean;
-    title?: string;
-    egoSpace?: PortalEgoSpaceState;
-  }): Promise<{ item: PortalItem; ticket?: PortalFileTicket }> {
+  async openPortal(opts: PortalOpenOptions): Promise<{ item: PortalItem; ticket?: PortalFileTicket }> {
     const now = Date.now();
     const agent = opts.agentKey ? this.deps.getAgents().find((a) => a.key === opts.agentKey) : undefined;
     const direct = this.deps.getDirectInfo();
@@ -1412,7 +1406,7 @@ export class PortalManager {
     if (kind === "browser") {
       if (!url) throw new Error("需要提供网页 URL");
       try {
-        const res = await this.browser.open(portalId, url);
+        const res = await this.pageAudio.open(this.browser, portalId, url, opts, this.deps.hostId());
         url = res.url || url;
         title = res.title || title;
         const sess = this.browser.get(portalId);
@@ -1472,6 +1466,7 @@ export class PortalManager {
     const canInteract = kind === "browser" || (kind === "window" && Boolean(resolvedWindowId));
     const item: PortalItem = {
       id: portalId,
+      ...this.pageAudio.capability(portalId),
       hostId: this.deps.hostId(),
       ...(opts.agentKey ? { agentKey: opts.agentKey } : {}),
       ...(agent?.localId ? { terminalId: agent.localId } : {}),
@@ -1519,6 +1514,7 @@ export class PortalManager {
   }
 
   closePortal(portalId: string, opts?: { destroyBackingSession?: boolean }): void {
+    this.pageAudio?.close(portalId);
     this.stopEgoPage(portalId);
     this.autoWindowMeta.delete(portalId);
     this.inputMoveInFlight.delete(portalId);
@@ -2512,13 +2508,15 @@ export class PortalManager {
 
   subscribe(
     streamId: string,
-    params: {
-      portalId?: string; agent?: string; fps?: number; maxWidth?: number; quality?: number; showCursor?: boolean;
-      binaryFrames?: boolean; adaptiveWindow?: boolean; videoCodecs?: Array<"h264" | "hevc">; transport?: PortalWatcherTransport; getBufferedBytes?: () => number;
-    },
+    params: PortalSubscribeOptions,
     send: (ev: PortalStreamEvent) => void,
     viewerId?: string,
   ): () => void {
+    if (params.audio) {
+      return this.pageAudio.subscribe(params, viewerId, send, this.browser,
+        () => this.deps.hostId(), () => this.items.get(params.portalId ?? ""));
+    }
+    if (params.portalId) this.pageAudio?.attachViewer(params.portalId, viewerId);
     const fps = Math.min(480, Math.max(1, Number(params.fps ?? (params.portalId ? 30 : 0)) || (params.portalId ? 30 : 0)));
     const maxWidth = Math.min(3840, Math.max(480, Number(params.maxWidth ?? 1600) || 1600));
     const quality = Math.min(92, Math.max(40, Number(params.quality ?? 72) || 72));
