@@ -24,9 +24,12 @@ import {
   MOBILE_PINNED_AGENTS_MAX,
   MOBILE_RECENT_AGENTS_MAX,
   normalizeAgentKeyList,
+  normalizeMobileAgentQuickFilter,
   pushRecentAgentKey,
   togglePinnedAgentKey,
+  type MobileAgentQuickFilter,
 } from "./mobileQuickSessions.ts";
+import { normalizeActiveSpaceScope, type ActiveSpaceScope } from "./mobileProjectLocator.ts";
 import { normalizeMobileCompanionId } from "./mobileCompanion";
 import type { TermKeyLayout } from "./termkeys";
 import { clampTermFontSize, normalizeTermViewMode, type TermViewMode } from "./terminalZoom";
@@ -200,6 +203,10 @@ interface SettingsState {
   recentAgentKeys: string[];
   /** User-pinned agent keys on the current server (pin order, persisted). */
   pinnedAgentKeys: string[];
+  /** Active project/space scope filter on the current server (cleared on server switch / sign-out). */
+  activeSpaceScope: ActiveSpaceScope | null;
+  /** Active Agents quick filter (e.g. `"done"` / `"active"` / `"blocked"`) on the current server. */
+  agentQuickFilter: MobileAgentQuickFilter;
   hydrated: boolean;
   set: (patch: Partial<Omit<SettingsState, "set" | "hydrated" | "signOut" | "recordRecentAgentKey" | "togglePinnedAgentKey">>) => void;
   recordRecentAgentKey: (key: string) => void;
@@ -261,6 +268,8 @@ export const useSettings = create<SettingsState>()(
       agentIconTheme: DEFAULT_AGENT_ICON_THEME_ID,
       recentAgentKeys: [],
       pinnedAgentKeys: [],
+      activeSpaceScope: null,
+      agentQuickFilter: null,
       hydrated: false,
       set: (patch) =>
         set((prev) => ({
@@ -275,6 +284,10 @@ export const useSettings = create<SettingsState>()(
                   "pinnedAgentKeys" in patch
                     ? normalizeAgentKeyList(patch.pinnedAgentKeys, MOBILE_PINNED_AGENTS_MAX)
                     : [],
+                activeSpaceScope:
+                  "activeSpaceScope" in patch ? normalizeActiveSpaceScope(patch.activeSpaceScope) : null,
+                agentQuickFilter:
+                  "agentQuickFilter" in patch ? normalizeMobileAgentQuickFilter(patch.agentQuickFilter) : null,
               }
             : {
                 ...("recentAgentKeys" in patch
@@ -282,6 +295,12 @@ export const useSettings = create<SettingsState>()(
                   : {}),
                 ...("pinnedAgentKeys" in patch
                   ? { pinnedAgentKeys: normalizeAgentKeyList(patch.pinnedAgentKeys, MOBILE_PINNED_AGENTS_MAX) }
+                  : {}),
+                ...("activeSpaceScope" in patch
+                  ? { activeSpaceScope: normalizeActiveSpaceScope(patch.activeSpaceScope) }
+                  : {}),
+                ...("agentQuickFilter" in patch
+                  ? { agentQuickFilter: normalizeMobileAgentQuickFilter(patch.agentQuickFilter) }
                   : {}),
               }),
           ...("companionId" in patch && typeof patch.companionId === "string" && patch.companionId
@@ -355,6 +374,8 @@ export const useSettings = create<SettingsState>()(
           walkthroughStep: 0,
           recentAgentKeys: [],
           pinnedAgentKeys: [],
+          activeSpaceScope: null,
+          agentQuickFilter: null,
           lastServer: s.server && !s.server.startsWith("mock://") ? s.server : s.lastServer,
         })),
     }),
@@ -398,6 +419,8 @@ export const useSettings = create<SettingsState>()(
               : 0,
           recentAgentKeys: normalizeAgentKeyList(rehydrated?.recentAgentKeys, MOBILE_RECENT_AGENTS_MAX),
           pinnedAgentKeys: normalizeAgentKeyList(rehydrated?.pinnedAgentKeys, MOBILE_PINNED_AGENTS_MAX),
+          activeSpaceScope: normalizeActiveSpaceScope(rehydrated?.activeSpaceScope),
+          agentQuickFilter: normalizeMobileAgentQuickFilter(rehydrated?.agentQuickFilter),
         });
       },
     },
@@ -758,33 +781,4 @@ export const usePending = create<PendingState>()(
   ),
 );
 
-export type AppToastTone = "hangup" | "info" | "error";
-
-interface AppToastState {
-  id: number;
-  message: string | null;
-  tone: AppToastTone;
-  duration?: number;
-  show: (message: string, opts?: { tone?: AppToastTone; duration?: number }) => void;
-  dismiss: () => void;
-}
-
-/** App-wide transient feedback banner for actions that dismiss sheets or switch routes. */
-export const useAppToast = create<AppToastState>()((set) => ({
-  id: 0,
-  message: null,
-  tone: "info",
-  duration: undefined,
-  show: (message, opts) =>
-    set((s) => ({
-      id: s.id + 1,
-      message,
-      tone: opts?.tone ?? "info",
-      duration: opts?.duration,
-    })),
-  dismiss: () => set({ message: null, duration: undefined }),
-}));
-
-export function showAppToast(message: string, opts?: { tone?: AppToastTone; duration?: number }): void {
-  useAppToast.getState().show(message, opts);
-}
+export { showAppToast, useAppToast, type AppToastTone } from "./appToastStore.ts";

@@ -38,9 +38,13 @@ const env = {
   palette: null as unknown,
   agentsByHost: {} as Record<string, ExtendedAgent[]>,
   devices: {} as Record<string, Device>,
+  extraNeedsYou: [] as Array<{ id: string; source: string; title: string; summary?: string; subtitle?: string; agentKey?: string; urgency?: string; actionLabel?: string }>,
+  hasSnapshot: true,
   grouping: "status" as "status" | "space",
   foldedGroups: [] as string[],
   hostFilter: null as string | null,
+  activeSpaceScope: null as { space: string; deviceId?: string | null } | null,
+  agentQuickFilter: null as string | null,
   routeParams: {} as Record<string, string>,
   relayCalls: [] as Array<{ to: string; method: string; params: Record<string, unknown> }>,
   openedAgents: [] as Array<{ key: string; tab?: string }>,
@@ -228,7 +232,11 @@ installMobileTsxHooks({
     inbox: `
       const E = () => globalThis[${JSON.stringify(ENV_KEY)}];
       export function useInboxSnapshot() { return { agentsByHost: E().agentsByHost, devices: E().devices }; }
-      export function useSessionInbox() { return { extras: [], count: Object.values(E().agentsByHost).flat().filter((a) => E().devices[a.deviceId]?.online && a.status === "blocked").length }; }
+      export function useSessionInbox() {
+        const blocked = Object.values(E().agentsByHost).flat().filter((a) => E().devices[a.deviceId]?.online && a.status === "blocked").length;
+        const extras = E().extraNeedsYou ?? [];
+        return { extras, count: blocked + extras.length };
+      }
       export async function reviewSchedule() {}
     `,
     ui: `
@@ -283,7 +291,7 @@ installMobileTsxHooks({
         return out;
       }
       function liveObj() {
-        return { link: "online", hasSnapshot: true, agents: E().agentsByHost, devices: E().devices };
+        return { link: "online", hasSnapshot: E().hasSnapshot, agents: E().agentsByHost, devices: E().devices };
       }
       export function useLive(sel) { const st = liveObj(); return typeof sel === "function" ? sel(st) : st; }
       useLive.getState = liveObj;
@@ -298,12 +306,16 @@ installMobileTsxHooks({
           hostFilter: E().hostFilter,
           foldedGroups: E().foldedGroups,
           agentGrouping: E().grouping,
+          activeSpaceScope: E().activeSpaceScope,
+          agentQuickFilter: E().agentQuickFilter,
           recentAgentKeys: [],
           pinnedAgentKeys: [],
           set(patch) {
             if ("foldedGroups" in patch) E().foldedGroups = patch.foldedGroups;
             if ("hostFilter" in patch) E().hostFilter = patch.hostFilter;
             if ("agentGrouping" in patch) E().grouping = patch.agentGrouping;
+            if ("activeSpaceScope" in patch) E().activeSpaceScope = patch.activeSpaceScope;
+            if ("agentQuickFilter" in patch) E().agentQuickFilter = patch.agentQuickFilter;
           },
           recordRecentAgentKey() {},
           togglePinnedAgentKey() {},
@@ -316,6 +328,7 @@ installMobileTsxHooks({
 });
 
 const locatorMod = (await import("../src/lib/mobileProjectLocator.ts")) as typeof import("../src/lib/mobileProjectLocator.ts");
+const realStoreMod = (await import("../src/lib/store.ts")) as typeof import("../src/lib/store.ts");
 const tokensMod = (await import("../src/theme/tokens.ts")) as typeof import("../src/theme/tokens.ts");
 const pickerMod = (await import("../src/components/MobileProjectPickerSheet.tsx")) as typeof import("../src/components/MobileProjectPickerSheet.tsx");
 const agentsCompMod = (await import("../src/components/agents.tsx")) as typeof import("../src/components/agents.tsx");
@@ -504,7 +517,7 @@ describe("T-081B: First-Class Completed Status & 2-Tap Project Locator (76 sessi
 
     // Real compiled MobileProjectPickerSheet selects VOD开发 and dismisses
     env.palette = tokensMod.makePalette(false);
-    let picked: string | null | undefined;
+    let picked: { space: string; deviceId?: string | null } | null | undefined;
     let dismissed = 0;
     reactHost.reset();
     const sheetTree = reactHost.render(pickerMod.MobileProjectPickerSheet, {
@@ -515,12 +528,12 @@ describe("T-081B: First-Class Completed Status & 2-Tap Project Locator (76 sessi
       totalSessions: 76,
       activeProject: null,
       multiHost: true,
-      onSelectProject: (name: string | null) => { picked = name; },
+      onSelectProject: (scope: { space: string; deviceId?: string | null } | null) => { picked = scope; },
     });
     assert.equal(EMOJI_RE.test(collectText(sheetTree)), false);
     const vodBtn = findNodes(sheetTree, (n) => n.props.testID === "mobile-project-picker-item-VOD开发")[0]!;
     (vodBtn.props.onPress as () => void)();
-    assert.equal(picked, "VOD开发");
+    assert.deepEqual(picked, { space: "VOD开发", deviceId: null });
     assert.equal(dismissed, 1);
 
     // Classic 2-tap flow: tap [项目 (23) ▾] -> pick VOD开发 -> shows [VOD开发 (12) ✕] -> tap ✕ clears
@@ -528,6 +541,9 @@ describe("T-081B: First-Class Completed Status & 2-Tap Project Locator (76 sessi
     env.agentsByHost = fixture.agentsByHost;
     env.grouping = "status";
     env.foldedGroups = [];
+    env.activeSpaceScope = null;
+    env.agentQuickFilter = null;
+    env.hasSnapshot = true;
     reactHost.reset();
     let cTree = reactHost.render(classicAgentsMod.default, {});
     const pickerTrigger = findNodes(cTree, (n) => n.props.testID === "mobile-agents-project-picker-btn")[0]!;
@@ -567,6 +583,9 @@ describe("T-081B: First-Class Completed Status & 2-Tap Project Locator (76 sessi
     env.grouping = "space";
     env.foldedGroups = [];
     env.hostFilter = null;
+    env.activeSpaceScope = null;
+    env.agentQuickFilter = null;
+    env.hasSnapshot = true;
 
     reactHost.reset();
     let tree = reactHost.render(classicAgentsMod.default, {});
@@ -669,5 +688,296 @@ describe("T-081B: First-Class Completed Status & 2-Tap Project Locator (76 sessi
       method: "agent.seen",
       params: { agent: done1.key, turn: 5 },
     });
+  });
+
+  test("6. Cross-device same-name project disambiguation splits per (deviceId, space), prevents cross-machine bleed, and exposes deviceName on rows", () => {
+    const devices: Record<string, Device> = {
+      "h-work": makeDevice("h-work", "公司Mac", true),
+      "h-home": makeDevice("h-home", "家里Mac", true),
+    };
+    const workVod1 = makeAgent("w-vod-1", {
+      deviceId: "h-work",
+      status: "working",
+      title: "公司转码服务",
+      where: "VOD开发 / 转码",
+      cwd: "/workspace/vod-work",
+      preview: "公司机排查进度",
+      updatedAt: 90_000,
+    });
+    const workVodDone = makeAgent("w-vod-2", {
+      deviceId: "h-work",
+      status: "idle",
+      lastTurnDone: true,
+      title: "公司发版回归",
+      where: "VOD开发 / 发布",
+      cwd: "/workspace/vod-work",
+      preview: "公司机回归已通过",
+      updatedAt: 85_000,
+    });
+    const homeVod1 = makeAgent("hm-vod-1", {
+      deviceId: "h-home",
+      status: "done",
+      title: "家里切片脚本",
+      where: "VOD开发 / 切片",
+      cwd: "/workspace/vod-home",
+      preview: "家里机切片已完成",
+      updatedAt: 95_000,
+    });
+    const homeVod2 = makeAgent("hm-vod-2", {
+      deviceId: "h-home",
+      status: "idle",
+      title: "家里本地验证",
+      where: "VOD开发 / 调试",
+      cwd: "/workspace/vod-home",
+      preview: "家里机待命中",
+      updatedAt: 80_000,
+    });
+    const uniqueProj = makeAgent("u-song-1", {
+      deviceId: "h-work",
+      status: "idle",
+      title: "曲库构建",
+      where: "曲库工坊 / 1",
+      cwd: "/workspace/song-studio",
+      preview: "单一设备项目",
+      updatedAt: 70_000,
+    });
+
+    const all = [workVod1, workVodDone, homeVod1, homeVod2, uniqueProj];
+    const isOnline = (a: Agent) => Boolean(devices[a.deviceId]?.online);
+    const dir = locatorMod.buildMobileProjectDirectory(all, devices, isOnline);
+
+    // VOD开发 splits into 2 independent device-scoped entries; unique 曲库工坊 remains single concise key
+    assert.equal(dir.length, 3);
+    const workEntry = dir.find((d) => d.key === `h-work${locatorMod.PROJECT_SCOPE_KEY_SEP}VOD开发`);
+    const homeEntry = dir.find((d) => d.key === `h-home${locatorMod.PROJECT_SCOPE_KEY_SEP}VOD开发`);
+    const songEntry = dir.find((d) => d.key === "曲库工坊");
+    assert.ok(workEntry && workEntry.duplicateAcrossDevices && workEntry.deviceId === "h-work" && workEntry.deviceName === "公司Mac" && workEntry.count === 2);
+    assert.ok(homeEntry && homeEntry.duplicateAcrossDevices && homeEntry.deviceId === "h-home" && homeEntry.deviceName === "家里Mac" && homeEntry.count === 2);
+    assert.ok(songEntry && !songEntry.duplicateAcrossDevices && songEntry.deviceId === undefined && songEntry.count === 1);
+
+    // Searching by host name isolates that host's duplicate project entry cleanly
+    assert.deepEqual(locatorMod.filterMobileProjectDirectory(dir, "家里Mac").map((d) => d.key), [homeEntry.key]);
+
+    // Classic UI: unlocked rows show both host names; selecting `公司Mac · VOD开发` shows ONLY 公司Mac sessions (0 家里Mac bleed)
+    env.palette = tokensMod.makePalette(false);
+    env.devices = devices;
+    env.agentsByHost = { "h-work": [workVod1, workVodDone, uniqueProj], "h-home": [homeVod1, homeVod2] };
+    env.grouping = "status";
+    env.foldedGroups = [];
+    env.hostFilter = null;
+    env.activeSpaceScope = null;
+    env.agentQuickFilter = null;
+    env.hasSnapshot = true;
+
+    reactHost.reset();
+    let cTree = reactHost.render(classicAgentsMod.default, {});
+    const unlockedClassicText = collectText(cTree);
+    assert.ok(unlockedClassicText.includes("公司Mac") && unlockedClassicText.includes("家里Mac"), "unlocked multi-host rows must expose deviceName");
+
+    (findNodes(cTree, (n) => n.props.testID === "mobile-agents-project-picker-btn")[0]!.props.onPress as () => void)();
+    cTree = reactHost.render(classicAgentsMod.default, {});
+    const pickWorkVod = findNodes(cTree, (n) => n.props.testID === "mobile-project-picker-item-h-work-VOD开发")[0];
+    const pickHomeVod = findNodes(cTree, (n) => n.props.testID === "mobile-project-picker-item-h-home-VOD开发")[0];
+    assert.ok(pickWorkVod && pickHomeVod, "picker must render distinct device-tagged rows for same-name cross-device projects");
+    assert.ok(collectText([pickWorkVod]).includes("公司Mac"));
+    assert.ok(collectText([pickHomeVod]).includes("家里Mac"));
+
+    (pickWorkVod.props.onPress as () => void)();
+    cTree = reactHost.render(classicAgentsMod.default, {});
+    const workOnlyText = collectText(cTree);
+    assert.ok(workOnlyText.includes("VOD开发 · 公司Mac"), "active project chip must show host disambiguation");
+    assert.ok(workOnlyText.includes("公司转码服务") && workOnlyText.includes("公司发版回归"));
+    assert.equal(workOnlyText.includes("家里切片脚本"), false, "must NEVER mix 家里Mac VOD开发 sessions into 公司Mac VOD开发");
+    assert.equal(workOnlyText.includes("家里本地验证"), false);
+    assert.equal(workOnlyText.includes("曲库构建"), false);
+
+    // V3 Hub: picking `公司Mac · VOD开发` strictly filters to 公司Mac and exposes deviceName on rows
+    env.activeSpaceScope = null;
+    reactHost.reset();
+    let vTree = reactHost.render(v3HubMod.ExperimentalSessionsHub, {});
+    (findNodes(vTree, (n) => n.props.testID === "experimental-scope-trigger")[0]!.props.onPress as () => void)();
+    vTree = reactHost.render(v3HubMod.ExperimentalSessionsHub, {});
+    (findNodes(vTree, (n) => n.props.testID === "experimental-scope-project-picker")[0]!.props.onPress as () => void)();
+    vTree = reactHost.render(v3HubMod.ExperimentalSessionsHub, {});
+    (findNodes(vTree, (n) => n.props.testID === "mobile-project-picker-item-h-work-VOD开发")[0]!.props.onPress as () => void)();
+    vTree = reactHost.render(v3HubMod.ExperimentalSessionsHub, {});
+    const vWorkText = collectText(vTree);
+    assert.ok(vWorkText.includes("VOD开发 · 公司Mac (2)"));
+    assert.ok(vWorkText.includes("公司转码服务") && vWorkText.includes("公司发版回归"));
+    assert.equal(vWorkText.includes("家里切片脚本"), false, "V3 hub must never mix other host's same-name project");
+    assert.equal(vWorkText.includes("家里本地验证"), false);
+  });
+
+  test("7. Persisted activeSpaceScope & done filter survive remount, fall back gracefully when vanished, and reset on server switch / signOut", () => {
+    const devices = {
+      "h-work": makeDevice("h-work", "公司Mac", true),
+      "h-home": makeDevice("h-home", "家里Mac", true),
+    };
+    const workWorking = makeAgent("p-w1", { deviceId: "h-work", status: "working", title: "公司运行中", where: "VOD开发 / 1", updatedAt: 90_000 });
+    const workDone = makeAgent("p-w2", { deviceId: "h-work", status: "idle", lastTurnDone: true, title: "公司已完成项", where: "VOD开发 / 2", updatedAt: 88_000 });
+    const homeDone = makeAgent("p-h1", { deviceId: "h-home", status: "done", title: "家里已完成项", where: "VOD开发 / 1", updatedAt: 92_000 });
+
+    env.palette = tokensMod.makePalette(false);
+    env.devices = devices;
+    env.agentsByHost = { "h-work": [workWorking, workDone], "h-home": [homeDone] };
+    env.grouping = "status";
+    env.foldedGroups = [];
+    env.hostFilter = null;
+    env.activeSpaceScope = null;
+    env.agentQuickFilter = null;
+    env.hasSnapshot = true;
+
+    // Step 1: Select `公司Mac · VOD开发` + `[已完成]` in Classic -> persists into settings
+    reactHost.reset();
+    let tree = reactHost.render(classicAgentsMod.default, {});
+    (findNodes(tree, (n) => n.props.testID === "mobile-agents-space-pill-h-work-VOD开发")[0]!.props.onPress as () => void)();
+    tree = reactHost.render(classicAgentsMod.default, {});
+    (findNodes(tree, (n) => n.props.testID === "mobile-agents-filter-done")[0]!.props.onPress as () => void)();
+    assert.deepEqual(env.activeSpaceScope, { space: "VOD开发", deviceId: "h-work" });
+    assert.equal(env.agentQuickFilter, "done");
+
+    // Step 2: Simulate full refresh / remount -> Classic restores BOTH project scope & done filter immediately!
+    reactHost.reset();
+    tree = reactHost.render(classicAgentsMod.default, {});
+    const restoredText = collectText(tree);
+    assert.ok(restoredText.includes("VOD开发 · 公司Mac"));
+    assert.ok(restoredText.includes("公司已完成项"));
+    assert.equal(restoredText.includes("公司运行中"), false, "restored done filter must hide working session");
+    assert.equal(restoredText.includes("家里已完成项"), false, "restored device-locked project must hide 家里Mac");
+
+    // V3 remount also restores the persisted project scope
+    reactHost.reset();
+    const vRestored = collectText(reactHost.render(v3HubMod.ExperimentalSessionsHub, {}));
+    assert.ok(vRestored.includes("VOD开发 · 公司Mac (2)"));
+    assert.ok(vRestored.includes("公司已完成项"));
+    assert.equal(vRestored.includes("家里已完成项"), false);
+
+    // Step 3: Before live snapshot arrives (hasSnapshot=false, hosts empty), persisted project is NOT wiped prematurely
+    env.activeSpaceScope = { space: "已下线项目", deviceId: null };
+    env.agentQuickFilter = null;
+    env.hasSnapshot = false;
+    env.devices = {};
+    env.agentsByHost = {};
+    reactHost.reset();
+    reactHost.render(classicAgentsMod.default, {});
+    reactHost.flushEffects();
+    assert.deepEqual(env.activeSpaceScope, { space: "已下线项目", deviceId: null }, "must not wipe persisted scope before snapshot loads");
+
+    // Once live host snapshot loads and `已下线项目` is absent -> gracefully falls back to 全部 (never stranded empty)
+    env.hasSnapshot = true;
+    env.devices = devices;
+    env.agentsByHost = { "h-work": [workWorking, workDone], "h-home": [homeDone] };
+    reactHost.reset();
+    const fallbackTree = reactHost.render(classicAgentsMod.default, {});
+    reactHost.flushEffects();
+    const fallbackText = collectText(fallbackTree);
+    assert.ok(fallbackText.includes("公司运行中") && fallbackText.includes("家里已完成项"), "must fall back to 全部 immediately when saved project vanished");
+    assert.equal(env.activeSpaceScope, null, "stale vanished scope must be cleared from settings");
+
+    // Step 4: Real `useSettings` store isolates `activeSpaceScope` & `agentQuickFilter` per server and clears on switch / signOut
+    const settings = realStoreMod.useSettings;
+    settings.getState().set({
+      server: "https://server-a.example.com",
+      activeSpaceScope: { space: "VOD开发", deviceId: "h-work" },
+      agentQuickFilter: "done",
+    });
+    assert.deepEqual(settings.getState().activeSpaceScope, { space: "VOD开发", deviceId: "h-work" });
+    assert.equal(settings.getState().agentQuickFilter, "done");
+
+    // Switching server automatically wipes both fields (zero cross-server leakage)
+    settings.getState().set({ server: "https://server-b.example.com" });
+    assert.equal(settings.getState().activeSpaceScope, null);
+    assert.equal(settings.getState().agentQuickFilter, null);
+
+    // Invalid values normalize safely; signOut clears both fields
+    settings.getState().set({
+      activeSpaceScope: { space: "曲库工坊", deviceId: "" },
+      agentQuickFilter: "bogus" as unknown as "done",
+    });
+    assert.deepEqual(settings.getState().activeSpaceScope, { space: "曲库工坊", deviceId: null });
+    assert.equal(settings.getState().agentQuickFilter, null);
+
+    settings.getState().set({ agentQuickFilter: "done" });
+    settings.getState().signOut();
+    assert.equal(settings.getState().activeSpaceScope, null);
+    assert.equal(settings.getState().agentQuickFilter, null);
+  });
+
+  test("8. V3 narrowed project view never renders an empty 「需要你」 header or leaks unrelated project blocked/extra items, while keeping global aggregation when unfiltered", () => {
+    const devices: Record<string, Device> = {
+      "h-work": makeDevice("h-work", "公司Mac", true),
+      "h-home": makeDevice("h-home", "家里Mac", true),
+    };
+    const workBlockedOther = makeAgent("other-blk-1", {
+      deviceId: "h-work",
+      status: "blocked",
+      title: "曲库待确认发布",
+      where: "曲库工坊 / 1",
+      preview: "等待确认发版",
+      updatedAt: 99_000,
+    });
+    const homeVodDone = makeAgent("home-vod-done", {
+      deviceId: "h-home",
+      status: "done",
+      title: "家里切片已完成",
+      where: "VOD开发 / 切片",
+      preview: "切片验证通过",
+      updatedAt: 95_000,
+    });
+    const workVodWorking = makeAgent("work-vod-working", {
+      deviceId: "h-work",
+      status: "working",
+      title: "公司转码中",
+      where: "VOD开发 / 转码",
+      preview: "转码进行中",
+      updatedAt: 92_000,
+    });
+
+    env.palette = tokensMod.makePalette(false);
+    env.devices = devices;
+    env.agentsByHost = { "h-work": [workBlockedOther, workVodWorking], "h-home": [homeVodDone] };
+    env.extraNeedsYou = [
+      { id: "extra-global-1", source: "schedule", title: "全局日程提醒", summary: "不属 VOD开发", urgency: "now" },
+      { id: "extra-other-proj", source: "agent_blocked", title: "曲库附加提醒", agentKey: workBlockedOther.key, urgency: "now" },
+    ];
+    env.grouping = "status";
+    env.foldedGroups = [];
+    env.hostFilter = null;
+    env.activeSpaceScope = null;
+    env.hasSnapshot = true;
+
+    // 8a. Unfiltered (and single-host filtered without project scope): global cross-host `需要你 · 3` stays intact
+    reactHost.reset();
+    const globalText = collectText(reactHost.render(v3HubMod.ExperimentalSessionsHub, {}));
+    assert.ok(globalText.includes("需要你 · 3"), "unfiltered V3 view must preserve global 需要你 aggregation");
+    assert.ok(globalText.includes("曲库待确认发布") && globalText.includes("全局日程提醒"));
+
+    env.hostFilter = "h-home";
+    reactHost.reset();
+    const hostOnlyText = collectText(reactHost.render(v3HubMod.ExperimentalSessionsHub, {}));
+    assert.ok(hostOnlyText.includes("需要你 · 3"), "single-host filter without project scope preserves cross-host 需要你");
+
+    // 8b. Narrowed to `VOD开发 · 家里Mac` (0 blocked items in this project): ZERO `需要你` header, ZERO leaked items!
+    env.hostFilter = null;
+    env.activeSpaceScope = { space: "VOD开发", deviceId: "h-home" };
+    reactHost.reset();
+    const narrowedText = collectText(reactHost.render(v3HubMod.ExperimentalSessionsHub, {}));
+    assert.ok(narrowedText.includes("VOD开发 · 家里Mac (1)"));
+    assert.ok(narrowedText.includes("家里切片已完成"));
+    assert.equal(narrowedText.includes("需要你"), false, "project with 0 blocked sessions must NOT render an empty 需要你 header");
+    assert.equal(narrowedText.includes("曲库待确认发布"), false, "must NOT leak other project's blocked session into VOD开发 · 家里Mac");
+    assert.equal(narrowedText.includes("全局日程提醒"), false, "must NOT leak unrelated global extra into narrowed project view");
+    assert.equal(narrowedText.includes("公司转码中"), false);
+
+    // 8c. Narrowed to `曲库工坊` (which DOES have 1 blocked session + 1 linked extra): shows exact `需要你 · 2`
+    env.activeSpaceScope = { space: "曲库工坊", deviceId: null };
+    reactHost.reset();
+    const blockedProjText = collectText(reactHost.render(v3HubMod.ExperimentalSessionsHub, {}));
+    assert.ok(blockedProjText.includes("需要你 · 2"));
+    assert.ok(blockedProjText.includes("曲库待确认发布") && blockedProjText.includes("曲库附加提醒"));
+    assert.equal(blockedProjText.includes("全局日程提醒"), false);
+
+    env.extraNeedsYou = [];
+    env.activeSpaceScope = null;
   });
 });

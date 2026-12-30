@@ -3,7 +3,12 @@ import { Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import type { Device } from "@herdr-pocket/protocol";
-import type { AlmaSpacePill } from "../lib/almaMobile";
+import {
+  matchesProjectSummaryItem,
+  projectItemToScope,
+  type ActiveSpaceScope,
+  type ProjectSummaryItem,
+} from "../lib/mobileProjectLocator";
 import type { MobileAgentQuickFilter } from "../lib/mobileQuickSessions";
 import { fonts, radius, space, type Palette } from "../theme/tokens";
 
@@ -18,12 +23,13 @@ export interface MobileAgentsFilterStripProps {
   projectCount: number;
   activeProjectCount?: number;
   filter: MobileAgentQuickFilter;
-  activeSpace: string | null;
-  spacePills: readonly AlmaSpacePill[];
+  activeSpace: ActiveSpaceScope | null;
+  activeSpaceLabel?: string | null;
+  spacePills: readonly ProjectSummaryItem[];
   hosts: readonly Device[];
   hostFilter: string | null;
   onSelectFilter: (next: MobileAgentQuickFilter) => void;
-  onSelectSpace: (spaceName: string | null) => void;
+  onSelectSpace: (scope: ActiveSpaceScope | null) => void;
   onSelectHost: (hostId: string | null) => void;
   onOpenProjectPicker: () => void;
 }
@@ -46,6 +52,7 @@ export const MobileAgentsFilterStrip = memo(function MobileAgentsFilterStrip({
   activeProjectCount,
   filter,
   activeSpace,
+  activeSpaceLabel,
   spacePills,
   hosts,
   hostFilter,
@@ -56,6 +63,7 @@ export const MobileAgentsFilterStrip = memo(function MobileAgentsFilterStrip({
 }: MobileAgentsFilterStripProps) {
   if (totalCount === 0 && !filter && !activeSpace && !hostFilter) return null;
 
+  const activeChipLabel = activeSpaceLabel ?? activeSpace?.space ?? null;
   const isAllSelected = !filter && !activeSpace;
   const showActivePill = activeCount > 0 || filter === "active";
   const showBlockedPill = blockedCount > 0 || filter === "blocked";
@@ -102,7 +110,7 @@ export const MobileAgentsFilterStrip = memo(function MobileAgentsFilterStrip({
               <Pressable
                 testID="mobile-agents-project-picker-btn"
                 accessibilityRole="button"
-                accessibilityLabel={`当前项目 ${activeSpace}，点按切换项目`}
+                accessibilityLabel={`当前项目 ${activeChipLabel}，点按切换项目`}
                 onPress={onOpenProjectPicker}
                 style={({ pressed }) => ({
                   height: 28,
@@ -114,8 +122,8 @@ export const MobileAgentsFilterStrip = memo(function MobileAgentsFilterStrip({
                   opacity: pressed ? 0.78 : 1,
                 })}
               >
-                <Text numberOfLines={1} style={{ maxWidth: 112, fontFamily: fonts.bodySemi, fontSize: 12, color: p.onPrimary }}>
-                  {activeSpace}
+                <Text numberOfLines={1} style={{ maxWidth: 164, fontFamily: fonts.bodySemi, fontSize: 12, color: p.onPrimary }}>
+                  {activeChipLabel}
                 </Text>
                 {typeof activeProjectCount === "number" ? (
                   <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.onPrimary }}>
@@ -126,7 +134,7 @@ export const MobileAgentsFilterStrip = memo(function MobileAgentsFilterStrip({
               <Pressable
                 testID="mobile-agents-project-clear-btn"
                 accessibilityRole="button"
-                accessibilityLabel={`清除项目筛选 ${activeSpace}`}
+                accessibilityLabel={`清除项目筛选 ${activeChipLabel}`}
                 onPress={() => onSelectSpace(null)}
                 hitSlop={4}
                 style={({ pressed }) => ({
@@ -296,7 +304,12 @@ export const MobileAgentsFilterStrip = memo(function MobileAgentsFilterStrip({
         ) : null}
 
         {spacePills.map((sp) => {
-          const selected = activeSpace === sp.name;
+          const selected = matchesProjectSummaryItem(sp, activeSpace);
+          const pillLabel = sp.duplicateAcrossDevices && sp.deviceName ? `${sp.name} · ${sp.deviceName}` : sp.name;
+          const pillTestId =
+            sp.duplicateAcrossDevices && sp.deviceId
+              ? `mobile-agents-space-pill-${sp.deviceId}-${sp.name}`
+              : `mobile-agents-space-pill-${sp.name}`;
           const dotColor =
             sp.tone === "blocked"
               ? p.almaDotBlocked
@@ -307,12 +320,12 @@ export const MobileAgentsFilterStrip = memo(function MobileAgentsFilterStrip({
                   : null;
           return (
             <Pressable
-              key={sp.name}
-              testID={`mobile-agents-space-pill-${sp.name}`}
+              key={sp.key}
+              testID={pillTestId}
               accessibilityRole="button"
               accessibilityState={{ selected }}
-              accessibilityLabel={`空间 ${sp.name}，${sp.count} 个会话`}
-              onPress={() => onSelectSpace(selected ? null : sp.name)}
+              accessibilityLabel={`空间 ${pillLabel}，${sp.count} 个会话`}
+              onPress={() => onSelectSpace(selected ? null : projectItemToScope(sp))}
               style={({ pressed }) => pillStyle(selected, pressed)}
             >
               {dotColor ? (
@@ -328,13 +341,13 @@ export const MobileAgentsFilterStrip = memo(function MobileAgentsFilterStrip({
               <Text
                 numberOfLines={1}
                 style={{
-                  maxWidth: 116,
+                  maxWidth: sp.duplicateAcrossDevices ? 160 : 116,
                   fontFamily: fonts.bodySemi,
                   fontSize: 12,
                   color: selected ? p.onPrimary : p.ink,
                 }}
               >
-                {sp.name}
+                {pillLabel}
               </Text>
               <Text
                 style={{

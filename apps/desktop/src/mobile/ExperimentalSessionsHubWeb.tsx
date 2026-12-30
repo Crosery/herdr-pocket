@@ -46,7 +46,12 @@ import {
   type WebSessionRowMeta,
   type WebSessionSemanticStatus,
 } from "./experimentalSessionsTriage";
-import { buildProjectDirectory } from "./mobileSessionFilters";
+import {
+  buildProjectDirectory,
+  formatMobileProjectLabel,
+  matchesMobileProjectSelection,
+} from "./mobileSessionFilters";
+import { usePersistedMobileLocator } from "./usePersistedMobileLocator";
 
 export {
   QUEUE_PILL_HIDE_HYSTERESIS_PX,
@@ -110,7 +115,6 @@ export function ExperimentalSessionsHubWeb({
 
   const [groupBySpace, setGroupBySpace] = useState(false);
   const [scopeOpen, setScopeOpen] = useState(false);
-  const [spaceFilter, setSpaceFilter] = useState<string | null>(null);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [searching, setSearching] = useState(false);
   const [query, setQuery] = useState("");
@@ -144,15 +148,26 @@ export function ExperimentalSessionsHubWeb({
   }, [all]);
   const hostScoped = useMemo(() => all.filter((a) => !hostFilter || a.deviceId === hostFilter), [all, hostFilter]);
   const projectDirectory = useMemo(() => buildProjectDirectory(hostScoped, devices), [hostScoped, devices]);
-  const activeSpace = spaceFilter && projectDirectory.some((p) => p.space === spaceFilter) ? spaceFilter : null;
+  const { projectSelection, activeProject, selectProject } = usePersistedMobileLocator({
+    projects: projectDirectory,
+    hasLoadedSnapshot: hostScoped.length > 0,
+  });
+  const activeSpace = activeProject?.space ?? null;
+  const activeProjectLabel = formatMobileProjectLabel(activeProject);
   const scoped = useMemo(
-    () => (activeSpace ? hostScoped.filter((a) => agentSpace(a) === activeSpace) : hostScoped),
-    [hostScoped, activeSpace],
+    () =>
+      hostScoped.filter((a) =>
+        matchesMobileProjectSelection(
+          a,
+          activeProject ? { space: activeProject.space, deviceId: activeProject.deviceId } : null,
+        ),
+      ),
+    [hostScoped, activeProject],
   );
-  const scopeTitle = activeSpace
-    ? activeHost
-      ? `${activeHost.name} · ${activeSpace}`
-      : activeSpace
+  const scopeTitle = activeProjectLabel
+    ? activeHost && !activeProject?.duplicateAcrossDevices
+      ? `${activeHost.name} · ${activeProjectLabel}`
+      : activeProjectLabel
     : activeHost
       ? activeHost.name
       : "全部会话";
@@ -160,6 +175,23 @@ export function ExperimentalSessionsHubWeb({
   const triage = useMemo(() => partitionWebSessions(scoped, devices), [scoped, devices]);
 
   const { extras: extraNeedsYou, count: totalNeedsYou } = useWebSessionInbox();
+  const visibleExtraNeedsYou = useMemo(() => {
+    if (!activeProject) return extraNeedsYou;
+    const scopedKeys = new Set(scoped.map((a) => a.key));
+    return extraNeedsYou.filter((item) => {
+      if (item.agentKey) return scopedKeys.has(item.agentKey);
+      if (item.spaceName) {
+        return item.spaceName === activeProject.space && (!item.deviceId || item.deviceId === activeProject.deviceId);
+      }
+      return false;
+    });
+  }, [activeProject, extraNeedsYou, scoped]);
+  const visibleNeedsYouRows = triage.needsYou.length + visibleExtraNeedsYou.length;
+  const visibleNeedsYouCount = activeProject
+    ? visibleNeedsYouRows
+    : visibleNeedsYouRows > 0
+      ? totalNeedsYou
+      : 0;
   const botEntries = projectOverview?.projects ?? [];
   const multiHost = !hostFilter && hosts.length > 1;
 
@@ -214,7 +246,7 @@ export function ExperimentalSessionsHubWeb({
   }, [closeScopePanel]);
 
   const q = query.trim();
-  const queuePillRendered = !q && showQueuePill && totalNeedsYou > 0;
+  const queuePillRendered = !q && showQueuePill && visibleNeedsYouCount > 0;
 
   // Synchronously compensate `.mp-scroll` scrollTop before paint when the in-flow queue pill
   // mounts/unmounts so visible anchor rows stay pinned at the exact same viewport Y (0px jump).
@@ -492,7 +524,7 @@ export function ExperimentalSessionsHubWeb({
               >
                 <Folder size={14} className="faint" aria-hidden="true" />
                 <span className="grow truncate" style={{ fontWeight: 700 }}>
-                  {activeSpace ? `当前项目：${activeSpace}` : `打开项目目录（${projectDirectory.length} 个项目）`}
+                  {activeProjectLabel ? `当前项目：${activeProjectLabel}` : `打开项目目录（${projectDirectory.length} 个项目）`}
                 </span>
                 <ChevronRight size={14} className="faint" aria-hidden="true" />
               </button>
@@ -564,11 +596,11 @@ export function ExperimentalSessionsHubWeb({
         </div>
       ) : null}
 
-      {activeSpace && !searching ? (
+      {activeProject && activeProjectLabel && !searching ? (
         <div className="mp-exp-active-project-bar" data-testid="mp-exp-active-project-bar">
           <span className="row truncate" style={{ gap: 6, minWidth: 0 }}>
             <Folder size={13} aria-hidden="true" />
-            <span className="truncate">{activeSpace}</span>
+            <span className="truncate">{activeProjectLabel}</span>
             <span className="num" style={{ opacity: 0.85 }}>({scoped.length})</span>
           </span>
           <span className="mp-exp-active-project-actions">
@@ -584,7 +616,7 @@ export function ExperimentalSessionsHubWeb({
               type="button"
               className="mp-exp-active-project-btn"
               data-testid="mp-exp-clear-project-btn"
-              onClick={() => setSpaceFilter(null)}
+              onClick={() => selectProject(null)}
             >
               全部项目
             </button>
@@ -602,7 +634,7 @@ export function ExperimentalSessionsHubWeb({
               onClick={() => scrollRef.current?.scrollTo({ top: 0, behavior: "smooth" })}
             >
               <ArrowUp size={13} />
-              <span>待处理 {totalNeedsYou}</span>
+              <span>待处理 {visibleNeedsYouCount}</span>
             </button>
           </div>
         ) : null}
@@ -633,7 +665,7 @@ export function ExperimentalSessionsHubWeb({
               onSelectSpace={(_sp, deviceId) => { lastScrollYRef.current = 0; updateSettings({ hostFilter: deviceId }); exitSearch(false); }}
               onSelectAgent={(key, tab) => onSelectAgent(key, tab)}
             />
-          ) : scoped.length === 0 && extraNeedsYou.length === 0 ? (
+          ) : scoped.length === 0 && visibleExtraNeedsYou.length === 0 ? (
           <EmptyState
             mood="hello"
             title={hosts.length === 0 ? "还没有电脑加入" : "还没有运行中的会话"}
@@ -642,14 +674,14 @@ export function ExperimentalSessionsHubWeb({
           />
         ) : (
           <div className="stack" style={{ gap: 12 }}>
-            {totalNeedsYou > 0 ? (
+            {visibleNeedsYouCount > 0 ? (
               <div className="stack" style={{ gap: 6 }}>
                 <div className="mp-v3-sec-head" style={{ color: "var(--accent-text)" }}>
-                  <span>需要你 · {totalNeedsYou}</span>
+                  <span>需要你 · {visibleNeedsYouCount}</span>
                 </div>
                 <div ref={queueRef} className="mp-v3-list" style={{ borderColor: "var(--line-pink)" }}>
                   {triage.needsYou.map((agent) => renderRow(agent, true))}
-                  {extraNeedsYou.map((item) => {
+                  {visibleExtraNeedsYou.map((item) => {
                     const sourceLabel = item.source === "schedule" ? "会话提醒" : NEEDS_YOU_SOURCE_LABELS[item.source];
                     const actionLabel = item.actionLabel || NEEDS_YOU_DEFAULT_ACTIONS[item.source];
                     const itemHostName = multiHost && item.deviceId ? devices[item.deviceId]?.name ?? item.deviceId : null;
@@ -739,15 +771,16 @@ export function ExperimentalSessionsHubWeb({
         onOpenChange={setProjectPickerOpen}
         projects={projectDirectory}
         totalSessions={hostScoped.length}
-        activeSpace={activeSpace}
-        onSelectSpace={(sp) => setSpaceFilter(sp)}
+        activeSelection={activeProject ? { space: activeProject.space, deviceId: activeProject.deviceId } : projectSelection}
+        multiHost={multiHost}
+        onSelectProject={selectProject}
       />
 
       <CreateAgentModal
         open={createOpen}
         onOpenChange={setCreateOpen}
         hosts={hosts}
-        defaultHost={hostFilter}
+        defaultHost={activeProject?.deviceId ?? hostFilter}
         defaultSpace={activeSpace}
         onCreated={(info) => onSelectAgent(info.agentKey, defaultAgentMode)}
       />

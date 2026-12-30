@@ -695,7 +695,25 @@ describe("T-34c Real Chrome Writeback Durability E2E", () => {
       await page.close();
     });
 
+    const waitForAcrossNavigation = async (predicateJs: string, timeoutMs = 20_000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        try {
+          if (await page.evalJson(`Boolean(${predicateJs})`)) return;
+        } catch {
+          // Ignore transient "Execution context was destroyed" while navigation commits.
+        }
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      throw new Error(`Timed out waiting after navigation for: ${predicateJs}`);
+    };
+    const reloadAndWait = async (readyExpr: string) => {
+      await page.evalJson(`window.__wbPreReload = true`);
+      await page.send("Page.reload", { ignoreCache: true });
+      await waitForAcrossNavigation(`!window.__wbPreReload && (${readyExpr})`);
+    };
     const fillAndSend = async (val: string) => {
+      await page.waitFor("!!document.querySelector('textarea')");
       await page.evalJson(`(function(v){
         const el = document.querySelector('textarea');
         el.focus();
@@ -739,9 +757,9 @@ describe("T-34c Real Chrome Writeback Durability E2E", () => {
     assert.equal(relay.listTasks().length, 0);
 
     // Reload page after network & storage recover -> draft survives in sessionStorage -> retry lands 1 task!
+    await page.waitFor(`(sessionStorage.getItem("herdr-pocket-main-assistant-draft-v1") || "").includes(${JSON.stringify(tag)})`);
     relay.setPostMode("ok");
-    await page.send("Page.reload", { ignoreCache: true });
-    await page.waitFor("window.__wbReady === true && !!document.querySelector('textarea')");
+    await reloadAndWait("window.__wbReady === true && !!document.querySelector('textarea')");
     const draftAfterReload = await page.evalJson(`document.querySelector('textarea')?.value || ""`);
     assert.ok(draftAfterReload.includes(tag), `retained draft must survive reload via sessionStorage, got ${draftAfterReload}`);
     await page.evalJson(`document.querySelector('[data-testid="assistant-send-btn"]').click()`);
@@ -754,8 +772,7 @@ describe("T-34c Real Chrome Writeback Durability E2E", () => {
     await page.waitFor(`document.body.innerText.includes("已暂存本地，待联网同步")`);
     assert.equal(relay.listTasks().filter((x) => x.title === "仅云端故障任务").length, 0);
     relay.setPostMode("ok");
-    await page.send("Page.reload", { ignoreCache: true });
-    await page.waitFor("window.__wbReady === true");
+    await reloadAndWait("window.__wbReady === true && !!document.querySelector('textarea')");
     const deadline = Date.now() + 8_000;
     while (relay.listTasks().filter((x) => x.title === "仅云端故障任务").length === 0 && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 40));

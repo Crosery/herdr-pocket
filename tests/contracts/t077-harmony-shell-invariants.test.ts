@@ -1,42 +1,21 @@
 /**
- * Contract & runtime tests for HarmonyOS NEXT shell P0/P1 invariants:
+ * Contract & ArkTS shell tests for HarmonyOS NEXT P0/P1 invariants (hermetic, zero desktop node_modules):
  * - P0 #3: `module.json5` splits Home launcher skill & browsable dual-scheme OAuth deep-link skill (`herdrpocket` + `atmamis`).
  * - P0 #4: WebView renderer recovery detaches URL listener and re-queues OAuth callbacks without silent drop.
- * - P1 #5: 3-button virtual nav bar safe-area (`Math.max(navArea, sysArea)`) + `TYPE_KEYBOARD` avoid-area + `pwa.ts` Harmony keyboard tracking.
+ * - P1 #5: 3-button virtual nav bar safe-area (`Math.max(navArea, sysArea)`) + `TYPE_KEYBOARD` avoid-area + Harmony keyboard CSS.
  * - P1 #6: `.mp4` / `.webmanifest` MIME + HTTP `Range` (`206 Partial Content`) + `WebDownloadDelegate` + honest notification permission & `pref.flush().catch(...)`.
+ *
+ * Runtime tests importing `apps/desktop/src/lib/{pwa,bridge}.ts` live in
+ * `apps/desktop/test/t077-harmony-web-shell-invariants.test.ts`.
  */
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
-import { registerHooks } from "node:module";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test, { describe } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
-const PROTOCOL_ENTRY_URL = new URL("../../packages/protocol/src/index.ts", import.meta.url).href;
 const readRepo = (rel: string): string => readFileSync(join(REPO_ROOT, rel), "utf8");
-
-registerHooks({
-  resolve(specifier, context, nextResolve) {
-    if (specifier === "@herdr-pocket/protocol") {
-      return { url: PROTOCOL_ENTRY_URL, shortCircuit: true };
-    }
-    if (
-      (specifier.startsWith("./") || specifier.startsWith("../")) &&
-      !/\.[a-z0-9]+$/i.test(specifier) &&
-      context.parentURL?.startsWith("file://")
-    ) {
-      const base = new URL(specifier, context.parentURL);
-      for (const ext of [".ts", ".tsx", "/index.ts"]) {
-        const candidate = new URL(base.href + ext);
-        if (existsSync(fileURLToPath(candidate))) {
-          return { url: candidate.href, shortCircuit: true };
-        }
-      }
-    }
-    return nextResolve(specifier, context);
-  },
-});
 
 describe("HarmonyOS NEXT Shell — P0 Launcher & Dual-Scheme OAuth Deep-Link Manifest", () => {
   test("module.json5 declares two independent skills: Home icon (no uris) and Browsable (herdrpocket + atmamis)", () => {
@@ -162,162 +141,5 @@ describe("HarmonyOS NEXT Shell — P1 Nav-Bar Safe Area, Soft Keyboard Avoidance
     const flushMatches = bridgeEts.match(/this\.pref\.flush\(\)\.catch\(/g) ?? [];
     assert.equal(flushMatches.length, 2, "both setPref and deletePref must catch pref.flush() rejections");
     assert.match(indexEts, /PROXY_ASYNC_METHODS[\s\S]*?'notify'/);
-  });
-
-  test("pwa.ts enables Harmony visualViewport + native __POCKET_SET_KEYBOARD__ tracking and skips SW registration", async () => {
-    const attrs = new Map<string, string>();
-    const styleProps = new Map<string, string>();
-    const appendedHead: Array<{ id?: string; textContent?: string }> = [];
-    const vvListeners = new Map<string, Set<() => void>>();
-    let swRegistered = false;
-
-    const fakeStyle = {
-      setProperty(k: string, v: string) { styleProps.set(k, v); },
-      removeProperty(k: string) { styleProps.delete(k); },
-    };
-    const fakeRoot = {
-      style: fakeStyle,
-      setAttribute(k: string, v: string) { attrs.set(k, v); },
-      getAttribute(k: string) { return attrs.get(k) ?? null; },
-      removeAttribute(k: string) { attrs.delete(k); },
-    };
-    const fakeHead = {
-      appendChild(el: { id?: string; textContent?: string }) { appendedHead.push(el); },
-    };
-    const fakeDoc = {
-      documentElement: fakeRoot,
-      head: fakeHead,
-      body: { appendChild() {} },
-      activeElement: { tagName: "TEXTAREA", readOnly: false, disabled: false, classList: { contains: () => false } },
-      visibilityState: "visible",
-      getElementById(id: string) { return appendedHead.find((e) => e.id === id) ?? null; },
-      createElement(tag: string) { return { tagName: tag.toUpperCase(), id: "", textContent: "", style: { cssText: "" }, remove() {} }; },
-      addEventListener() {},
-      removeEventListener() {},
-    };
-    const fakeVisualViewport = {
-      height: 840,
-      offsetTop: 0,
-      addEventListener(ev: string, fn: () => void) {
-        if (!vvListeners.has(ev)) vvListeners.set(ev, new Set());
-        vvListeners.get(ev)!.add(fn);
-      },
-      removeEventListener(ev: string, fn: () => void) {
-        vvListeners.get(ev)?.delete(fn);
-      },
-    };
-    const fakeWindow: Record<string, unknown> = {
-      PocketHarmony: {
-        platform: () => "openharmony",
-        getKeyboardHeight: () => 0,
-      },
-      innerWidth: 390,
-      innerHeight: 840,
-      scrollY: 0,
-      isSecureContext: true,
-      visualViewport: fakeVisualViewport,
-      scrollTo() {},
-      addEventListener() {},
-      removeEventListener() {},
-      setTimeout,
-      clearTimeout,
-    };
-    const fakeNav = {
-      userAgent: "Mozilla/5.0 (OpenHarmony; ArkWeb)",
-      serviceWorker: {
-        register() {
-          swRegistered = true;
-          return Promise.resolve({});
-        },
-      },
-    };
-
-    const g = globalThis as Record<string, unknown>;
-    const prevWindow = g.window;
-    const prevDoc = g.document;
-    const prevNav = Object.getOwnPropertyDescriptor(g, "navigator");
-    g.window = fakeWindow;
-    g.document = fakeDoc;
-    Object.defineProperty(g, "navigator", { value: fakeNav, configurable: true, writable: true });
-
-    try {
-      const { initH5Pwa } = await import("../../apps/desktop/src/lib/pwa.ts");
-      const cleanup = initH5Pwa();
-      assert.equal(appendedHead.some((el) => el.id === "pocket-harmony-keyboard-css"), true, "Harmony keyboard CSS must be injected");
-      assert.equal(typeof fakeWindow.__POCKET_SET_KEYBOARD__, "function", "Harmony native keyboard bridge callback must be registered");
-      assert.equal(swRegistered, false, "Harmony rawfile shell must NOT register H5 Service Worker");
-
-      // 1. Native TYPE_KEYBOARD open -> sets data-kb-open and CSS vars
-      (fakeWindow.__POCKET_SET_KEYBOARD__ as (h: number, open: boolean) => void)(300, true);
-      assert.equal(attrs.get("data-kb-open"), "true");
-      assert.equal(styleProps.get("--harmony-kb-height"), "300px");
-      assert.equal(styleProps.get("--h5-vv-height"), "540px");
-
-      // 2. Native TYPE_KEYBOARD close -> clears data-kb-open
-      (fakeWindow.__POCKET_SET_KEYBOARD__ as (h: number, open: boolean) => void)(0, false);
-      assert.equal(attrs.get("data-kb-open"), undefined);
-
-      // 3. visualViewport shrink also triggers data-kb-open on Harmony
-      fakeVisualViewport.height = 520;
-      for (const fn of vvListeners.get("resize") ?? []) fn();
-      assert.equal(attrs.get("data-kb-open"), "true");
-      assert.equal(styleProps.get("--h5-vv-height"), "520px");
-
-      cleanup();
-      assert.equal(fakeWindow.__POCKET_SET_KEYBOARD__, undefined);
-    } finally {
-      g.window = prevWindow;
-      g.document = prevDoc;
-      if (prevNav) Object.defineProperty(g, "navigator", prevNav);
-    }
-  });
-
-  test("bridge.ts pushSystemNotification reports honest Harmony permission denied / granted / error states", async () => {
-    const g = globalThis as Record<string, unknown>;
-    const prevWindow = g.window;
-
-    try {
-      const { pushSystemNotification, resetNotificationDedupForTest } = await import("../../apps/desktop/src/lib/bridge.ts");
-
-      // 1. Permission denied -> MUST NOT fabricate ok:true / granted
-      resetNotificationDedupForTest();
-      g.window = {
-        PocketHarmony: {
-          notify: async () => JSON.stringify({ ok: false, status: "denied", permission: "denied", detail: "系统未授予通知权限" }),
-        },
-      };
-      const denied = await pushSystemNotification("提醒", "需要你确认", { skipDedup: true });
-      assert.equal(denied.ok, false);
-      assert.equal(denied.status, "denied");
-      assert.equal(denied.permission, "denied");
-      assert.equal(denied.backend, "harmony");
-      assert.equal(denied.soundPlayed, false);
-
-      // 2. Permission granted -> reports sent + granted
-      g.window = {
-        PocketHarmony: {
-          notify: async () => JSON.stringify({ ok: true, status: "sent", permission: "granted" }),
-        },
-      };
-      const granted = await pushSystemNotification("提醒", "任务完成", { skipDedup: true, osSound: "default" });
-      assert.equal(granted.ok, true);
-      assert.equal(granted.status, "sent");
-      assert.equal(granted.permission, "granted");
-      assert.equal(granted.backend, "harmony");
-      assert.equal(granted.soundPlayed, true);
-
-      // 3. Native throw -> reports error, never falls through to fake granted
-      g.window = {
-        PocketHarmony: {
-          notify: async () => { throw new Error("IPC failed"); },
-        },
-      };
-      const errored = await pushSystemNotification("提醒", "异常测试", { skipDedup: true });
-      assert.equal(errored.ok, false);
-      assert.equal(errored.status, "error");
-      assert.equal(errored.backend, "harmony");
-    } finally {
-      g.window = prevWindow;
-    }
   });
 });

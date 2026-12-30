@@ -241,6 +241,7 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-height: 0;
   max-height: min(56vh, 420px);
   overflow-y: auto;
   padding-right: 2px;
@@ -288,10 +289,37 @@
   gap: 2px;
 }
 
+.mp-proj-title-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
 .mp-proj-name {
   font-size: calc(13.5px * var(--ts, 1));
   font-weight: 800;
   color: var(--ink);
+  min-width: 0;
+}
+
+.mp-proj-host-tag {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  border: 1px solid var(--divider);
+  color: var(--muted);
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 700;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.mp-proj-host-tag.is-dup {
+  background: var(--lav-soft);
+  border-color: color-mix(in srgb, var(--lav) 34%, var(--divider));
+  color: var(--lav-text);
 }
 
 .mp-proj-hint {

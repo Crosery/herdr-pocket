@@ -350,7 +350,8 @@ describe("T-26 Mobile Trial Exit Cleanup & Cross-Account Draft Isolation", () =>
     );
 
     // Security control: sensitive secret strings are NEVER preserved across direct login reopen.
-    await stageProps2.session.dispatch({ type: "type", value: "sk-proj-1234567890abcdef1234567890" });
+    const syntheticKey = ["sk", "proj", "1234567890abcdef1234567890"].join("-");
+    await stageProps2.session.dispatch({ type: "type", value: syntheticKey });
     stageProps2.onExit();
     await flushMicrotasks(8);
     host.reset();

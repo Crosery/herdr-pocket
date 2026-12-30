@@ -10,6 +10,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import type { Agent, AgentStatus, Device } from "@herdr-pocket/protocol";
 import { AgentRow, ConnectionBanner, openAgent, SpaceBadge } from "../../components/agents";
 import { AgentsHubHeaderBar } from "../../components/AgentsHubHeaderBar";
+import { countsLine, StatusDots } from "../../components/AgentsHubStatusDots";
 import { MobileQuickSessionStrip } from "../../components/MobileQuickSessionStrip";
 import { MobileAgentsFilterStrip, MobileSpaceDirectoryBar } from "../../components/MobileAgentsFilterStrip";
 import { MobileProjectPickerSheet } from "../../components/MobileProjectPickerSheet";
@@ -29,15 +30,21 @@ import {
   buildClassicAgentSpaceGroups,
   buildClassicAgentStatusSections,
   buildMobileProjectDirectory,
+  collectDuplicateSpaceNames,
   computeNextAgentFoldState,
+  formatActiveSpaceScopeLabel,
   isAgentCompleted,
+  matchesActiveSpaceScope,
+  matchesProjectSummaryItem,
   MOBILE_SPACE_AUTO_FOLD_MIN_SPACES,
+  shouldShowRowDeviceName,
+  type ActiveSpaceScope,
   type ClassicSpaceGroup,
   type ClassicStatusSection,
 } from "../../lib/mobileProjectLocator";
-import type { AlmaSpacePill } from "../../lib/almaMobile";
+import { usePersistedMobileQuickFilter, usePersistedMobileSpaceScope } from "../../lib/usePersistedMobileScope";
 import { allAgents, useLive, useSettings } from "../../lib/store";
-import { usePhoneProjectFilter } from "../../lib/mobilePhoneSessionActivity";
+import { recordPhoneProjectVisit } from "../../lib/mobilePhoneSessionActivity";
 import {
   buildMobileQuickSessions,
   isAgentStatusGroupFolded,
@@ -46,7 +53,7 @@ import {
   type QuickSessionItem,
 } from "../../lib/mobileQuickSessions";
 import { useSyncedUiState } from "../../lib/uiStateSync";
-import { agentSpace, agentTitle, canUseMobileChatUi } from "../../lib/format";
+import { agentTitle, canUseMobileChatUi } from "../../lib/format";
 import { horizontalPad } from "../../lib/layoutMetrics";
 import { call, pingNow } from "../../lib/relay";
 import {
@@ -54,7 +61,6 @@ import {
   createMobileCloseScope,
   describeMobileSpaceCloseBody,
   getMobileSpaceClosingVersion,
-  getObservedMobileSpaceFilter,
   isMobileAgentHiddenBySpaceClose,
   mobileSpacesCacheSig,
   observeMobileSpaceFilter,
@@ -66,7 +72,7 @@ import {
   type SpaceInfoLike,
 } from "../../lib/mobileSpaceDelete";
 import { usePalette } from "../../theme/theme";
-import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, statusColors } from "../../theme/tokens";
+import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space } from "../../theme/tokens";
 const EMPTY_AGENT_KEYS: readonly string[] = [];
 
 type StatusSection = ClassicStatusSection;
@@ -101,47 +107,6 @@ function useMinute(active: boolean): number {
   return useSyncExternalStore(active ? onMinute : noopSubscribe, minuteNow);
 }
 
-/** Tiny status counts for a space/host header: only non-zero counts, monochrome + amber/indigo accents (zero green). */
-function StatusDots({ counts }: { counts: Record<AgentStatus, number> }) {
-  const p = usePalette();
-  const shown = (["blocked", "working", "done"] as const).filter((s) => counts[s] > 0);
-  if (!shown.length) return null;
-  return (
-    <View style={{ flexDirection: "row", gap: 4 }}>
-      {shown.map((s) => {
-        const c = statusColors(s, p);
-        const dot = s === "blocked" ? p.almaDotBlocked : s === "working" ? p.almaDotWorking : p.accentText;
-        const textColor = s === "done" ? p.accentText : s === "working" ? p.almaWorkingText : c.fg;
-        return (
-          <View
-            key={s}
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 3,
-              backgroundColor: p.surface2,
-              borderWidth: StyleSheet.hairlineWidth,
-              borderColor: p.divider,
-              borderRadius: radius.pill,
-              paddingHorizontal: 6,
-              paddingVertical: 1,
-            }}
-          >
-            <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: dot }} />
-            <Text style={{ color: textColor, fontFamily: fonts.monoBold, fontSize: 11 }}>{counts[s]}</Text>
-          </View>
-        );
-      })}
-    </View>
-  );
-}
-
-function countsLine(c: Record<AgentStatus, number>): string {
-  return [c.blocked ? `${c.blocked} 个需要你` : null, c.working ? `${c.working} 个工作中` : null, c.done ? `${c.done} 个已完成` : null]
-    .filter(Boolean)
-    .join("，");
-}
-
 export default function AgentsHub() {
   const mobileUiV3 = useSettings((s) => s.mobileUiV3);
   if (mobileUiV3) return <ExperimentalSessionsHub />;
@@ -153,10 +118,13 @@ function ClassicAgentsHub() {
   const insets = useSafeAreaInsets();
   const { host } = useLocalSearchParams<{ host?: string }>();
   const link = useLive((s) => s.link);
+  const hasSnapshot = useLive((s) => s.hasSnapshot);
   const showShellsDefault = useSettings((s) => s.showShells);
   const [showShells, setShowShells] = useState(showShellsDefault);
   const { agentsByHost, devices } = useInboxSnapshot(showShells);
   const hostFilterSaved = useSettings((s) => s.hostFilter);
+  const savedSpaceScope = useSettings((s) => s.activeSpaceScope);
+  const savedQuickFilter = useSettings((s) => s.agentQuickFilter);
   const foldedGroups = useSettings((s) => s.foldedGroups);
   const recentAgentKeys = useSettings((s) => s.recentAgentKeys) ?? EMPTY_AGENT_KEYS;
   const pinnedAgentKeys = useSettings((s) => s.pinnedAgentKeys) ?? EMPTY_AGENT_KEYS;
@@ -179,9 +147,10 @@ function ClassicAgentsHub() {
     });
   }, [navigation, sidebar.open, p.surface, p.divider]);
 
-  const [filter, setFilter] = useState<MobileAgentQuickFilter>(null);
+  const persistQuickFilter = useCallback((agentQuickFilter: MobileAgentQuickFilter) => setSettings({ agentQuickFilter }), [setSettings]);
+  const persistSpaceScope = useCallback((activeSpaceScope: ActiveSpaceScope | null) => setSettings({ activeSpaceScope }), [setSettings]);
+  const [filter, setFilter] = usePersistedMobileQuickFilter({ savedFilter: savedQuickFilter, persist: persistQuickFilter });
   const [manuallyExpandedGroups, setManuallyExpandedGroups] = useState<ReadonlySet<string>>(() => new Set());
-  const [spaceFilter, setSpaceFilter] = usePhoneProjectFilter();
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [searching, setSearching] = useState(false);
   const [query, setQuery] = useState("");
@@ -211,12 +180,15 @@ function ClassicAgentsHub() {
   const hostFilter = hostFilterSaved && hosts.some((h) => h.id === hostFilterSaved) ? hostFilterSaved : null;
   const isOnline = useCallback((a: Agent) => devices[a.deviceId]?.online ?? false, [devices]);
 
+  const closeScope = useMemo(() => createMobileCloseScope("classic", qc), [qc]);
   const closingSpaceVersion = (() => {
-    const scope = useMemo(() => createMobileCloseScope("classic", qc), [qc]);
-    observeMobileSpaceFilter(scope, spaceFilter, hostFilter);
     const ver = useSyncExternalStore(subscribeMobileSpaceClosing, getMobileSpaceClosingVersion, getMobileSpaceClosingVersion);
-    return `${scope}:${ver}:${mobileSpacesCacheSig(hosts, (id) => qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", id])?.spaces)}`;
+    return `${closeScope}:${ver}:${mobileSpacesCacheSig(hosts, (id) => qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", id])?.spaces)}`;
   })();
+  const resolveAgentSpace = useCallback(
+    (a: Agent) => resolveMobileAgentSpace(a, qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", a.deviceId])?.spaces),
+    [qc, closingSpaceVersion],
+  );
   const all = useMemo(() => {
     return allAgents(agentsByHost).filter((a) => {
       if (!showShells && a.isShell) return false;
@@ -241,35 +213,40 @@ function ClassicAgentsHub() {
     return m;
   }, [all, isOnline]);
   const onHost = useMemo(() => all.filter((a) => !hostFilter || a.deviceId === hostFilter), [all, hostFilter]);
+  const duplicateSpaceNames = useMemo(() => collectDuplicateSpaceNames(all, resolveAgentSpace), [all, resolveAgentSpace]);
   const projectDirectory = useMemo(
-    () => buildMobileProjectDirectory(onHost, devices, isOnline, (a) => resolveMobileAgentSpace(a, qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", a.deviceId])?.spaces)),
-    [closingSpaceVersion, devices, isOnline, onHost, qc],
+    () => buildMobileProjectDirectory(onHost, devices, isOnline, resolveAgentSpace),
+    [devices, isOnline, onHost, resolveAgentSpace],
   );
-  const spacePills = useMemo<AlmaSpacePill[]>(
-    () =>
-      projectDirectory.map((proj) => ({
-        name: proj.name,
-        count: proj.count,
-        blocked: proj.blocked,
-        working: proj.working,
-        done: proj.completed,
-        deviceId: proj.deviceIds[0] ?? "",
-        tone: proj.tone,
-      })),
-    [projectDirectory],
+  const spaces = useMemo<Array<[string, number]>>(() => {
+    const totals = new Map<string, number>();
+    for (const proj of projectDirectory) totals.set(proj.name, (totals.get(proj.name) ?? 0) + proj.count);
+    return [...totals.entries()];
+  }, [projectDirectory]);
+  const { activeScope, setScope: setPersistedSpaceScope } = usePersistedMobileSpaceScope({
+    savedScope: savedSpaceScope,
+    directory: projectDirectory,
+    hostFilter,
+    snapshotReady: hasSnapshot !== false && hosts.length > 0,
+    persist: persistSpaceScope,
+  });
+  const activeSpace = activeScope?.space ?? null;
+  observeMobileSpaceFilter(closeScope, activeSpace, hostFilter);
+  const setSpaceFilter = useCallback((next: ActiveSpaceScope | null) => {
+    if (next?.space && next.space !== activeSpace) recordPhoneProjectVisit(next.space);
+    setPersistedSpaceScope(next);
+  }, [activeSpace, setPersistedSpaceScope]);
+  const activeSpaceLabel = useMemo(
+    () => formatActiveSpaceScopeLabel(activeScope, devices, duplicateSpaceNames),
+    [activeScope, devices, duplicateSpaceNames],
   );
-  const spaces = useMemo(
-    () => spacePills.map((sp): [string, number] => [sp.name, sp.count]),
-    [spacePills],
-  );
-  const activeSpace = spaceFilter && spaces.some(([s]) => s === spaceFilter) ? spaceFilter : null;
   const activeProjectCount = useMemo(
-    () => (activeSpace ? projectDirectory.find((proj) => proj.name === activeSpace)?.count : undefined),
-    [activeSpace, projectDirectory],
+    () => (activeScope ? projectDirectory.find((proj) => matchesProjectSummaryItem(proj, activeScope))?.count : undefined),
+    [activeScope, projectDirectory],
   );
   const inScope = useMemo(
-    () => onHost.filter((a) => !activeSpace || resolveMobileAgentSpace(a, qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", a.deviceId])?.spaces) === activeSpace),
-    [activeSpace, closingSpaceVersion, onHost, qc],
+    () => onHost.filter((a) => matchesActiveSpaceScope(a, activeScope, resolveAgentSpace)),
+    [activeScope, onHost, resolveAgentSpace],
   );
 
   const counts = useMemo(() => {
@@ -304,7 +281,7 @@ function ClassicAgentsHub() {
     isOnline,
   });
   const match = useCallback(
-    (a: Agent) => !q || [agentTitle(a), agentSpace(a), a.harness, a.where, a.cwd, a.preview].some((s) => s?.toLowerCase().includes(q)),
+    (a: Agent) => !q || [agentTitle(a), resolveAgentSpace(a), a.harness, a.where, a.cwd, a.preview].some((s) => s?.toLowerCase().includes(q)),
     [q],
   );
   // A search or a picked status always shows what it found; folding is for browsing.
@@ -615,7 +592,18 @@ function ClassicAgentsHub() {
         <AgentRow
           agent={item.agent}
           offline={!isOnline(item.agent)}
-          deviceName={multiHost && !item.inSpace ? devices[item.agent.deviceId]?.name : undefined}
+          deviceName={
+            shouldShowRowDeviceName({
+              agent: item.agent,
+              hostCount: hosts.length,
+              hostFilter,
+              activeScope,
+              duplicateSpaceNames,
+              inSpace: item.inSpace,
+            })
+              ? devices[item.agent.deviceId]?.name
+              : undefined
+          }
           minute={minute}
           plainTitle={item.inSpace}
           lastInSection={item.lastInSection}
@@ -623,7 +611,7 @@ function ClassicAgentsHub() {
         />
       );
     },
-    [agentsByHost, canFold, closingSpaceVersion, devices, isOnline, minute, multiHost, openMenu, p, qc, toggleFold],
+    [activeScope, agentsByHost, canFold, closingSpaceVersion, devices, duplicateSpaceNames, hostFilter, hosts.length, isOnline, minute, openMenu, p, qc, toggleFold],
   );
   const rowKey = useCallback((r: AgentListRow) => r.key, []);
   const rowType = useCallback((r: AgentListRow) => r.kind, []);
@@ -713,7 +701,7 @@ function ClassicAgentsHub() {
         }}
         onToggleGrouping={() => setSettings({ agentGrouping: grouping === "status" ? "space" : "status" })}
         onToggleShells={() => setShowShells((v) => !v)}
-        onCreate={() => setCreate({ host: hostFilter, spaceName: activeSpace })}
+        onCreate={() => setCreate({ host: activeScope?.deviceId ?? hostFilter, spaceName: activeSpace })}
       />
 
       {/* Top-anchored expandable search bar (never occluded by keyboard) */}
@@ -778,8 +766,9 @@ function ClassicAgentsHub() {
             projectCount={projectDirectory.length}
             activeProjectCount={activeProjectCount}
             filter={filter}
-            activeSpace={activeSpace}
-            spacePills={spacePills}
+            activeSpace={activeScope}
+            activeSpaceLabel={activeSpaceLabel}
+            spacePills={projectDirectory}
             hosts={hosts}
             hostFilter={hostFilter}
             onSelectFilter={setFilter}
@@ -815,7 +804,7 @@ function ClassicAgentsHub() {
           onSelectSpace={(spaceName, deviceId) => {
             Keyboard.dismiss();
             if (hostFilter && hostFilter !== deviceId) setSettings({ hostFilter: deviceId });
-            setSpaceFilter(spaceName);
+            setSpaceFilter({ space: spaceName, deviceId: duplicateSpaceNames.has(spaceName) ? deviceId : null });
             setQuery("");
             setSearching(false);
           }}
@@ -854,7 +843,7 @@ function ClassicAgentsHub() {
           spaceHosts: buildMobileSidebarSpaceHosts(spaces, hosts, onHost, (a) => resolveMobileAgentSpace(a, qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", a.deviceId])?.spaces)),
           scopeCount: onHost.length,
           spaceFilter: activeSpace,
-          onSpace: setSpaceFilter,
+          onSpace: (name) => setSpaceFilter(name ? { space: name, deviceId: hostFilter } : null),
           onNewSpace: () => { sidebar.hide(); setCreate({ host: hostFilter, spaceName: null }); },
           onNewInSpace: (name, explicitHostId) => { sidebar.hide(); setCreate({ host: explicitHostId ?? hostFilter, spaceName: name }); },
           onDeleteSpace: (name, explicitHostId) => {
@@ -923,7 +912,7 @@ function ClassicAgentsHub() {
         palette={p}
         projects={projectDirectory}
         totalSessions={onHost.length}
-        activeProject={activeSpace}
+        activeProject={activeScope}
         multiHost={multiHost}
         onSelectProject={setSpaceFilter}
         SheetComponent={PocketModule.PocketSheet}

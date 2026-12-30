@@ -47,13 +47,16 @@ import {
   buildSessionRowSubtitle,
   classifyDisplaySessionGroup,
   classifySessionGroup,
+  formatMobileProjectLabel,
   isQuietSessionGroup,
   isSpaceDirectoryRowFolded,
+  matchesMobileProjectSelection,
   matchesSessionStatusMode,
   shouldAutoCollapseQuietSessions,
   shouldAutoCollapseSpaceDirectory,
   summarizeSessionCounts,
 } from "./mobileSessionFilters";
+import { usePersistedMobileLocator } from "./usePersistedMobileLocator";
 
 type GroupKey = "blocked" | "working" | "done" | "idle" | "offline";
 type ViewMode = "active" | "space";
@@ -88,9 +91,6 @@ export function MobileAgentsTabV3({
   const hostFilterSaved = settingsStore.use((s) => s.hostFilter);
   const dark = settingsStore.use((s) => s.theme) === "dark";
 
-  const [activeOnly, setActiveOnly] = useState(false);
-  const [statusFilter, setStatusFilter] = useState<AgentStatus | null>(null);
-  const [spaceFilter, setSpaceFilter] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<ViewMode>("active");
   const [manualQuietExpanded, setManualQuietExpanded] = useState(false);
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
@@ -135,17 +135,32 @@ export function MobileAgentsTabV3({
 
   const onHost = useMemo(() => all.filter((a) => !hostFilter || a.deviceId === hostFilter), [all, hostFilter]);
   const spaceFilterChips = useMemo(() => buildProjectDirectory(onHost, devices), [onHost, devices]);
-  const spaces = useMemo(
-    () =>
-      spaceFilterChips.map(
-        (s) => [s.space, { count: s.count, blocked: s.blocked, deviceId: s.deviceId }] as const,
-      ),
-    [spaceFilterChips],
-  );
 
-  const activeSpace = spaceFilter && spaceFilterChips.some((s) => s.space === spaceFilter) ? spaceFilter : null;
-  const activeSpaceCount = activeSpace ? spaceFilterChips.find((s) => s.space === activeSpace)?.count : undefined;
-  const inScope = useMemo(() => onHost.filter((a) => !activeSpace || agentSpace(a) === activeSpace), [onHost, activeSpace]);
+  const {
+    projectSelection,
+    activeProject,
+    activeOnly,
+    setActiveOnly,
+    statusFilter,
+    setStatusFilter,
+    selectProject,
+    toggleProjectEntry,
+    resetAllFilters,
+  } = usePersistedMobileLocator({
+    projects: spaceFilterChips,
+    hasLoadedSnapshot: onHost.length > 0,
+  });
+  const activeSpace = activeProject?.space ?? null;
+  const inScope = useMemo(
+    () =>
+      onHost.filter((a) =>
+        matchesMobileProjectSelection(
+          a,
+          activeProject ? { space: activeProject.space, deviceId: activeProject.deviceId } : null,
+        ),
+      ),
+    [onHost, activeProject],
+  );
   const counts = useMemo(() => summarizeSessionCounts(inScope, devices), [inScope, devices]);
   const hostCountsSummary = useMemo(() => summarizeSessionCounts(onHost, devices), [onHost, devices]);
 
@@ -444,11 +459,7 @@ export function MobileAgentsTabV3({
               hostFilter={hostFilter}
               multiHost={!hostFilter && hosts.length > 1}
               onSelectSpace={(sp, deviceId) => {
-                const sameNameHosts = new Set(all.filter((a) => agentSpace(a) === sp).map((a) => a.deviceId));
-                if ((hostFilter && hostFilter !== deviceId) || sameNameHosts.size > 1) {
-                  updateSettings({ hostFilter: deviceId });
-                }
-                setSpaceFilter(sp);
+                selectProject({ space: sp, deviceId });
                 setQuery("");
                 setSearching(false);
               }}
@@ -465,16 +476,11 @@ export function MobileAgentsTabV3({
             activeOnly={activeOnly}
             doneOnly={!activeOnly && statusFilter === "done"}
             hasStatusFilter={Boolean(statusFilter)}
-            activeSpace={activeSpace}
-            activeSpaceCount={activeSpaceCount}
+            activeProject={activeProject}
             spaces={spaceFilterChips}
             onOpenProjectPicker={() => setProjectPickerOpen(true)}
-            onClearSpace={() => setSpaceFilter(null)}
-            onResetAll={() => {
-              setActiveOnly(false);
-              setStatusFilter(null);
-              setSpaceFilter(null);
-            }}
+            onClearSpace={() => selectProject(null)}
+            onResetAll={resetAllFilters}
             onToggleActiveOnly={() => {
               setStatusFilter(null);
               setActiveOnly((v) => !v);
@@ -483,7 +489,7 @@ export function MobileAgentsTabV3({
               setActiveOnly(false);
               setStatusFilter((prev) => (prev === "done" ? null : "done"));
             }}
-            onToggleSpace={(sp) => setSpaceFilter((prev) => (prev === sp ? null : sp))}
+            onToggleProject={toggleProjectEntry}
           />
 
           <div className="mp-v3-filter-bar">
@@ -600,30 +606,30 @@ export function MobileAgentsTabV3({
                 </button>
               ) : null}
 
-              {!activeSpace && spaces.length > 0 ? (
+              {!activeSpace && spaceFilterChips.length > 0 ? (
                 <>
                   <div className="mp-v3-sec-head">
                     <span>工作空间</span>
-                    <span className="num">{spaces.length}</span>
+                    <span className="num">{spaceFilterChips.length}</span>
                   </div>
                   <div className="mp-v3-list">
-                    {spaces.map(([sp, info]) => (
-                      <div key={sp} className="mp-v3-space-row">
+                    {spaceFilterChips.map((sp) => (
+                      <div key={sp.id} className="mp-v3-space-row">
                         <button
                           type="button"
                           className="row grow"
                           style={{ border: 0, background: "transparent", padding: 0, gap: 10, cursor: "pointer", minWidth: 0, textAlign: "left", color: "var(--mp-ink)" }}
-                          onClick={() => setSpaceFilter(sp)}
+                          onClick={() => selectProject({ space: sp.space, deviceId: sp.deviceId })}
                         >
-                          <SpaceTileIcon spaceKey={`${info.deviceId}\u0000${sp}`} name={sp} blocked={info.blocked > 0} size="md" />
-                          <span className="truncate grow" style={{ fontWeight: 700, fontSize: 14 }}>{sp}</span>
-                          {info.blocked > 0 ? (
-                            <span style={{ fontSize: 12, fontWeight: 700, color: "var(--mp-accent-text)" }}>{info.blocked} 待批准</span>
+                          <SpaceTileIcon spaceKey={`${sp.deviceId}\u0000${sp.space}`} name={sp.space} blocked={sp.blocked > 0} size="md" />
+                          <span className="truncate grow" style={{ fontWeight: 700, fontSize: 14 }}>{formatMobileProjectLabel(sp)}</span>
+                          {sp.blocked > 0 ? (
+                            <span style={{ fontSize: 12, fontWeight: 700, color: "var(--mp-accent-text)" }}>{sp.blocked} 待批准</span>
                           ) : (
-                            <span className="faint num" style={{ fontSize: 12 }}>{info.count} 个任务</span>
+                            <span className="faint num" style={{ fontSize: 12 }}>{sp.count} 个任务</span>
                           )}
                         </button>
-                        <PocketIconButton size="sm" tooltip={`在 ${sp} 新建`} onClick={() => openCreate(info.deviceId, sp)}>
+                        <PocketIconButton size="sm" tooltip={`在 ${sp.space} 新建`} onClick={() => openCreate(sp.deviceId, sp.space)}>
                           <Plus size={14} />
                         </PocketIconButton>
                       </div>
@@ -738,15 +744,16 @@ export function MobileAgentsTabV3({
         onOpenChange={setProjectPickerOpen}
         projects={spaceFilterChips}
         totalSessions={onHost.length}
-        activeSpace={activeSpace}
-        onSelectSpace={(sp) => setSpaceFilter(sp)}
+        activeSelection={activeProject ? { space: activeProject.space, deviceId: activeProject.deviceId } : projectSelection}
+        multiHost={!hostFilter && hosts.length > 1}
+        onSelectProject={selectProject}
       />
 
       <CreateAgentModal
         open={createOpen}
         onOpenChange={setCreateOpen}
         hosts={hosts}
-        defaultHost={createTarget.host ?? hostFilter}
+        defaultHost={createTarget.host ?? activeProject?.deviceId ?? hostFilter}
         defaultSpace={createTarget.space ?? activeSpace}
         onCreated={(info) => onSelectAgent(info.agentKey, "chat")}
       />

@@ -1,21 +1,23 @@
 /**
  * Pocket-styled searchable project directory modal for H5 / HarmonyOS mobile sessions views.
  * Allows two-tap location of any project ("哪个项目的哪个会话") without scrolling through dozens
- * of mixed sessions. Built on PocketModal and PocketInput primitives.
+ * of mixed sessions, with cross-device same-name project disambiguation.
+ * Built on PocketModal and PocketInput primitives.
  */
 import { useEffect, useMemo, useState } from "react";
 import { Check, Folder, Search, X } from "lucide-react";
 import { PocketInput, PocketModal } from "../components/PocketUI";
 import { SpaceTileIcon } from "../shell/spaceIcon";
-import type { ProjectDirectoryEntry } from "./mobileSessionFilters";
+import type { MobileProjectSelection, ProjectDirectoryEntry } from "./mobileSessionFilters";
 
 export interface MobileProjectPickerModalProps {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly projects: readonly ProjectDirectoryEntry[];
   readonly totalSessions: number;
-  readonly activeSpace: string | null;
-  readonly onSelectSpace: (space: string | null) => void;
+  readonly activeSelection: MobileProjectSelection | null;
+  readonly multiHost?: boolean;
+  readonly onSelectProject: (selection: MobileProjectSelection | null) => void;
 }
 
 export function MobileProjectPickerModal({
@@ -23,8 +25,9 @@ export function MobileProjectPickerModal({
   onOpenChange,
   projects,
   totalSessions,
-  activeSpace,
-  onSelectSpace,
+  activeSelection,
+  multiHost = false,
+  onSelectProject,
 }: MobileProjectPickerModalProps) {
   const [query, setQuery] = useState("");
 
@@ -38,15 +41,23 @@ export function MobileProjectPickerModal({
     return projects.filter(
       (p) =>
         p.space.toLowerCase().includes(q) ||
+        p.deviceName.toLowerCase().includes(q) ||
         (p.repoHint?.toLowerCase().includes(q) ?? false) ||
         p.deviceNames.some((n) => n.toLowerCase().includes(q)),
     );
   }, [projects, query]);
 
-  const pick = (space: string | null) => {
-    onSelectSpace(space);
+  const pick = (selection: MobileProjectSelection | null) => {
+    onSelectProject(selection);
     onOpenChange(false);
   };
+
+  const isSelected = (entry: ProjectDirectoryEntry) =>
+    Boolean(
+      activeSelection &&
+        activeSelection.space === entry.space &&
+        (!activeSelection.deviceId || activeSelection.deviceId === entry.deviceId),
+    );
 
   return (
     <PocketModal
@@ -87,9 +98,9 @@ export function MobileProjectPickerModal({
             <button
               type="button"
               role="option"
-              aria-selected={!activeSpace}
+              aria-selected={!activeSelection}
               data-testid="mobile-project-picker-all"
-              className={`mp-proj-row${!activeSpace ? " is-active" : ""}`}
+              className={`mp-proj-row${!activeSelection ? " is-active" : ""}`}
               onClick={() => pick(null)}
             >
               <span className="mp-proj-all-ic" aria-hidden>
@@ -101,7 +112,7 @@ export function MobileProjectPickerModal({
               </span>
               <span className="mp-proj-counts">
                 <span className="mp-proj-badge is-total num">共 {totalSessions}</span>
-                {!activeSpace ? <Check size={15} className="mp-proj-check" aria-hidden /> : null}
+                {!activeSelection ? <Check size={15} className="mp-proj-check" aria-hidden /> : null}
               </span>
             </button>
           ) : null}
@@ -115,20 +126,26 @@ export function MobileProjectPickerModal({
             </div>
           ) : (
             filtered.map((entry) => {
-              const selected = activeSpace === entry.space;
+              const selected = isSelected(entry);
+              const showHostTag = entry.duplicateAcrossDevices || multiHost;
+              const testId = entry.duplicateAcrossDevices
+                ? `mobile-project-picker-item-${entry.deviceId}-${entry.space}`
+                : `mobile-project-picker-item-${entry.space}`;
               const hintParts = [
                 entry.repoHint,
-                entry.deviceNames.length > 0 ? entry.deviceNames.join(" / ") : null,
+                !showHostTag && entry.deviceNames.length > 0 ? entry.deviceNames.join(" / ") : null,
               ].filter(Boolean);
               return (
                 <button
-                  key={entry.space}
+                  key={entry.id}
                   type="button"
                   role="option"
                   aria-selected={selected}
-                  data-testid={`mobile-project-picker-item-${entry.space}`}
+                  data-testid={testId}
+                  data-project-id={entry.id}
+                  data-device-id={entry.deviceId}
                   className={`mp-proj-row${selected ? " is-active" : ""}`}
-                  onClick={() => pick(entry.space)}
+                  onClick={() => pick({ space: entry.space, deviceId: entry.deviceId })}
                 >
                   <SpaceTileIcon
                     spaceKey={`${entry.deviceId}\u0000${entry.space}`}
@@ -137,7 +154,17 @@ export function MobileProjectPickerModal({
                     size="md"
                   />
                   <span className="mp-proj-info">
-                    <span className="mp-proj-name truncate">{entry.space}</span>
+                    <span className="mp-proj-title-line">
+                      <span className="mp-proj-name truncate">{entry.space}</span>
+                      {showHostTag && entry.deviceName ? (
+                        <span
+                          className={`mp-proj-host-tag${entry.duplicateAcrossDevices ? " is-dup" : ""}`}
+                          data-testid={`mobile-project-picker-host-${entry.deviceId}-${entry.space}`}
+                        >
+                          {entry.deviceName}
+                        </span>
+                      ) : null}
+                    </span>
                     {hintParts.length > 0 ? (
                       <span className="mp-proj-hint mono truncate">{hintParts.join(" · ")}</span>
                     ) : null}

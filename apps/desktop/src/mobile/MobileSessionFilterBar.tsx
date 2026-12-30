@@ -1,10 +1,10 @@
 /**
  * Top one-tap horizontal filter bar for H5 mobile sessions tabs:
  * [项目 (N) ▾] / [项目名 (M) ✕], [全部 N], [仅活跃 M], [已完成 K],
- * followed by popular space/project capsules with live status dots & counts.
+ * followed by popular space/project capsules with cross-device disambiguation & live status dots.
  */
 import { ChevronDown, Folder, X } from "lucide-react";
-import type { SpaceFilterChipSummary } from "./mobileSessionFilters";
+import { formatMobileProjectLabel, type ProjectDirectoryEntry } from "./mobileSessionFilters";
 
 export interface MobileSessionFilterBarProps {
   readonly totalCount: number;
@@ -14,15 +14,14 @@ export interface MobileSessionFilterBarProps {
   readonly activeOnly: boolean;
   readonly doneOnly: boolean;
   readonly hasStatusFilter: boolean;
-  readonly activeSpace: string | null;
-  readonly activeSpaceCount?: number;
-  readonly spaces: readonly SpaceFilterChipSummary[];
+  readonly activeProject: ProjectDirectoryEntry | null;
+  readonly spaces: readonly ProjectDirectoryEntry[];
   readonly onOpenProjectPicker?: () => void;
   readonly onClearSpace?: () => void;
   readonly onResetAll: () => void;
   readonly onToggleActiveOnly: () => void;
   readonly onToggleDoneOnly: () => void;
-  readonly onToggleSpace: (space: string) => void;
+  readonly onToggleProject: (entry: ProjectDirectoryEntry) => void;
 }
 
 export function MobileSessionFilterBar({
@@ -33,20 +32,20 @@ export function MobileSessionFilterBar({
   activeOnly,
   doneOnly,
   hasStatusFilter,
-  activeSpace,
-  activeSpaceCount,
+  activeProject,
   spaces,
   onOpenProjectPicker,
   onClearSpace,
   onResetAll,
   onToggleActiveOnly,
   onToggleDoneOnly,
-  onToggleSpace,
+  onToggleProject,
 }: MobileSessionFilterBarProps) {
   if (totalCount === 0) return null;
 
-  const isAllSelected = !activeOnly && !doneOnly && !hasStatusFilter && !activeSpace;
+  const isAllSelected = !activeOnly && !doneOnly && !hasStatusFilter && !activeProject;
   const showDoneChip = doneCount > 0 || doneOnly;
+  const activeProjectLabel = formatMobileProjectLabel(activeProject);
 
   return (
     <div
@@ -57,30 +56,28 @@ export function MobileSessionFilterBar({
     >
       <div className="mp-qf-row">
         {spaces.length > 0 && onOpenProjectPicker ? (
-          activeSpace ? (
+          activeProject && activeProjectLabel ? (
             <div className="mp-qf-proj-pill is-active" data-testid="mobile-qf-project-active">
               <button
                 type="button"
                 className="mp-qf-proj-main"
                 data-testid="mobile-qf-project-trigger"
-                aria-label={`当前项目 ${activeSpace}，点击切换项目`}
+                aria-label={`当前项目 ${activeProjectLabel}，点击切换项目`}
                 onClick={onOpenProjectPicker}
               >
                 <Folder size={12} aria-hidden />
-                <span className="mp-qf-label">{activeSpace}</span>
-                {activeSpaceCount !== undefined ? (
-                  <span className="mp-qf-count num">({activeSpaceCount})</span>
-                ) : null}
+                <span className="mp-qf-label">{activeProjectLabel}</span>
+                <span className="mp-qf-count num">({activeProject.count})</span>
               </button>
               <button
                 type="button"
                 className="mp-qf-proj-clear"
                 data-testid="mobile-qf-project-clear"
-                aria-label={`清除项目筛选 ${activeSpace}`}
+                aria-label={`清除项目筛选 ${activeProjectLabel}`}
                 onClick={(e) => {
                   e.stopPropagation();
                   if (onClearSpace) onClearSpace();
-                  else onToggleSpace(activeSpace);
+                  else onToggleProject(activeProject);
                 }}
               >
                 <X size={12} aria-hidden />
@@ -144,20 +141,25 @@ export function MobileSessionFilterBar({
         ) : null}
 
         {spaces.map((sp) => {
-          const selected = activeSpace === sp.space;
+          const selected = activeProject?.id === sp.id;
           const dotKind =
             sp.blocked > 0 ? "blocked" : sp.working > 0 ? "working" : sp.done > 0 ? "done" : "idle";
+          const label = formatMobileProjectLabel(sp) ?? sp.space;
+          const testId = sp.duplicateAcrossDevices
+            ? `mobile-qf-space-${sp.deviceId}-${sp.space}`
+            : `mobile-qf-space-${sp.space}`;
           return (
             <button
-              key={sp.space}
+              key={sp.id}
               type="button"
               className={`mp-qf-chip is-space${selected ? " is-active" : ""}`}
-              data-testid={`mobile-qf-space-${sp.space}`}
+              data-testid={testId}
+              data-device-id={sp.deviceId}
               aria-pressed={selected}
-              onClick={() => onToggleSpace(sp.space)}
+              onClick={() => onToggleProject(sp)}
             >
               <span className={`mp-qf-dot is-${dotKind}`} aria-hidden />
-              <span className="mp-qf-label">{sp.space}</span>
+              <span className="mp-qf-label">{label}</span>
               <span className="mp-qf-count num">{sp.count}</span>
             </button>
           );

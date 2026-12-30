@@ -8,15 +8,16 @@
  */
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import { registerHooks } from "node:module";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { PROTOCOL_VERSION, type Agent, type SpaceInfo } from "@herdr-pocket/protocol";
+import { PROTOCOL_VERSION, type Agent, type Device, type SpaceInfo } from "@herdr-pocket/protocol";
 import ts from "typescript";
 import { createServer as createViteServer, type ViteDevServer } from "vite";
 
@@ -45,9 +46,6 @@ registerHooks({
     if (specifier === "@herdr-pocket/update") {
       return { url: pathToFileURL(path.resolve(REPO_ROOT, "packages/update/src/index.ts")).href, shortCircuit: true };
     }
-    if (specifier === "ws") {
-      return { url: pathToFileURL(path.resolve(REPO_ROOT, "apps/relay/node_modules/ws/wrapper.mjs")).href, shortCircuit: true };
-    }
     return nextResolve(specifier, context);
   },
   load(url, context, nextLoad) {
@@ -73,7 +71,6 @@ registerHooks({
   },
 });
 
-const { Relay } = await import("../../relay/src/server.ts");
 const { mockApi } = await import("../src/lib/mock.ts");
 const { resolveFilesTarget, resolveGitTarget } = await import("../src/shell/ShellWork.tsx");
 const {
@@ -371,41 +368,91 @@ async function startDesktopVite(): Promise<{ server: ViteDevServer; origin: stri
 
 type PushOrder = "before" | "after" | "list";
 
+const WS_RFC6455_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+function encodeWsTextFrame(text: string): Buffer {
+  const payload = Buffer.from(text, "utf8");
+  const len = payload.length;
+  if (len < 126) return Buffer.concat([Buffer.from([0x81, len]), payload]);
+  if (len < 65536) {
+    const hdr = Buffer.alloc(4);
+    hdr[0] = 0x81;
+    hdr[1] = 126;
+    hdr.writeUInt16BE(len, 2);
+    return Buffer.concat([hdr, payload]);
+  }
+  const hdr = Buffer.alloc(10);
+  hdr[0] = 0x81;
+  hdr[1] = 127;
+  hdr.writeBigUInt64BE(BigInt(len), 2);
+  return Buffer.concat([hdr, payload]);
+}
+
+function attachWsDecoder(socket: net.Socket, onMessage: (text: string) => void): void {
+  let buf = Buffer.alloc(0);
+  socket.on("data", (chunk: Buffer) => {
+    buf = Buffer.concat([buf, chunk]);
+    while (buf.length >= 2) {
+      const b0 = buf[0]!;
+      const b1 = buf[1]!;
+      const opcode = b0 & 0x0f;
+      const masked = (b1 & 0x80) !== 0;
+      let len = b1 & 0x7f;
+      let offset = 2;
+      if (len === 126) {
+        if (buf.length < 4) return;
+        len = buf.readUInt16BE(2);
+        offset = 4;
+      } else if (len === 127) {
+        if (buf.length < 10) return;
+        len = Number(buf.readBigUInt64BE(2));
+        offset = 10;
+      }
+      const need = offset + (masked ? 4 : 0) + len;
+      if (buf.length < need) return;
+      let payload = buf.subarray(offset + (masked ? 4 : 0), need);
+      if (masked) {
+        const mask = buf.subarray(offset, offset + 4);
+        const unmasked = Buffer.alloc(len);
+        for (let i = 0; i < len; i += 1) unmasked[i] = payload[i]! ^ mask[i % 4]!;
+        payload = unmasked;
+      }
+      buf = buf.subarray(need);
+      if (opcode === 0x08) { socket.end(); return; }
+      if (opcode === 0x09) { socket.write(Buffer.concat([Buffer.from([0x8a, payload.length]), payload])); continue; }
+      if (opcode === 0x01) onMessage(payload.toString("utf8"));
+    }
+  });
+}
+
 async function startRelayWithTimedHost(pushOrder: PushOrder, unknownList = false) {
-  const relay = new Relay({
-    dbPath: ":memory:",
-    adminToken: randomUUID(),
-    log: () => {},
-    stunPort: null,
-    stunHost: "127.0.0.1",
-    autoSyncUiBundles: false,
-    releasePollIntervalMs: 0,
-    pluginModelSyncIntervalMs: 0,
-  });
-  const port = await relay.listen(0, "127.0.0.1");
-  const relayUrl = `http://127.0.0.1:${port}`;
-  relay.setPublicUrl(relayUrl);
-
-  const hostCode = relay.store.createPairCode({ kind: "host", createdBy: "admin" }).code;
-  const hostPairRes = await fetch(`${relayUrl}/v1/pair`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ code: hostCode, kind: "host", name: "测试主机" }),
-  });
-  assert.equal(hostPairRes.status, 200);
-  const hostPair = (await hostPairRes.json()) as { device: { id: string }; token: string };
-  const hostId = hostPair.device.id;
-
-  const viewerCode = relay.store.createPairCode({ kind: "viewer", createdBy: "admin" }).code;
-  const viewerPairRes = await fetch(`${relayUrl}/v1/pair`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ code: viewerCode, kind: "viewer", name: "测试桌面", platform: "web" }),
-  });
-  assert.equal(viewerPairRes.status, 200);
-  const viewerPair = (await viewerPairRes.json()) as { device: { id: string }; token: string };
-
   const at = Date.now();
+  const hostId = "host-fixture-1";
+  const viewerId = "viewer-fixture-1";
+  const viewerToken = "tok-viewer-fixture-1";
+
+  const viewerDevice: Device = {
+    id: viewerId,
+    name: "测试桌面",
+    kind: "viewer",
+    platform: "web",
+    online: true,
+    createdAt: at,
+    lastSeenAt: at,
+  };
+  const devices: Device[] = [
+    {
+      id: hostId,
+      name: "测试主机",
+      kind: "host",
+      platform: "darwin",
+      online: true,
+      createdAt: at,
+      lastSeenAt: at,
+    },
+    viewerDevice,
+  ];
+
   const rpcs: Array<[string, string | null, string]> = [];
   const writes: Array<[string, string, string]> = [];
   const writeAttempts: Array<{ localId: string; cwd: string; expectedMtime?: number; force: boolean }> = [];
@@ -413,6 +460,7 @@ async function startRelayWithTimedHost(pushOrder: PushOrder, unknownList = false
   let version = 1;
   let spaces: Array<{ id: string; name: string; folder: string; tabs: unknown[] }> = [];
   let agents: Agent[] = [];
+  const extraAgentsByHost = new Map<string, Agent[]>();
 
   for (const [i, spec] of [
     { title: "backend", hasAgent: true },
@@ -454,130 +502,201 @@ async function startRelayWithTimedHost(pushOrder: PushOrder, unknownList = false
     );
   }
 
-  const ws = new WebSocket(`${relayUrl.replace(/^http/, "ws")}/v1/ws?token=${encodeURIComponent(hostPair.token)}`);
-  const sendFrame = (f: unknown) => { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(f)); };
-  const publishAgents = () => sendFrame({ type: "agents", agents });
   const spaceList = () => spaces.map(({ id, name, folder, tabs }, idx) => ({ id, name, folder, terminals: tabs.length, tabs: tabs.length, ...(idx === 0 ? { active: true } : {}) }));
+  const sockets = new Set<net.Socket>();
+  const viewerSockets = new Set<net.Socket>();
+  const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
 
-  let readyResolve!: () => void;
-  const ready = new Promise<void>((r) => { readyResolve = r; });
+  const sendToSocket = (sock: net.Socket, frame: unknown) => {
+    if (!sock.destroyed) sock.write(encodeWsTextFrame(JSON.stringify(frame)));
+  };
+  const broadcast = (frame: unknown) => {
+    for (const sock of viewerSockets) sendToSocket(sock, frame);
+  };
+  const publishAgents = () => broadcast({ type: "agents", deviceId: hostId, agents });
+  const allSnapshotAgents = () => [...agents, ...[...extraAgentsByHost.values()].flat()];
 
-  ws.addEventListener("message", (ev) => {
-    const f = JSON.parse(String(ev.data)) as { type: string; id?: string; method?: string; params?: Record<string, unknown>; stream?: string; ts?: number };
-    if (f.type === "welcome") {
-      sendFrame({ type: "hello", version: PROTOCOL_VERSION, platform: "darwin", sources: ["hc"] });
-      publishAgents();
-      readyResolve();
-      return;
-    }
-    if (f.type === "ping") { sendFrame({ type: "pong", ts: f.ts }); return; }
-    if (f.type === "stream_subscribe") {
-      sendFrame(f.stream === "terminal" ? { type: "stream_open", id: f.id, result: { kind: "terminal" } } : { type: "stream_end", id: f.id });
-      return;
-    }
-    if (f.type !== "rpc" || !f.id || !f.method) return;
-    const p = f.params ?? {};
-    const ag = agents.find((x) => x.key === p.agent || x.localId === p.agent || `hc:${x.localId}` === p.agent);
-    const pPath = typeof p.path === "string" ? p.path : "";
-    const fullDir = pPath.startsWith("/workspace/") ? pPath.slice(0, pPath.lastIndexOf("/")) : null;
-    const cwd = fullDir || (typeof p.cwd === "string" ? p.cwd : "") || ag?.cwd || "";
-    const relName = pPath.startsWith("/workspace/") ? pPath.split("/").at(-1) ?? "" : pPath;
-    if (f.method.startsWith("files.")) rpcs.push([f.method, cwd || null, relName]);
-
-    try {
-      let result: unknown = { ok: true };
-      switch (f.method) {
-        case "agents.list": result = unknownList ? { ok: true } : { agents }; break;
-        case "spaces.list": result = { spaces: spaceList(), canCreate: true, launchers: [{ id: "shell", label: "终端", takesTask: false }], folders: spaces.map((s) => s.folder) }; break;
-        case "herdr.doc.get":
-        case "herdr.doc.set": result = { value: { spaces }, version }; break;
-        case "host.info": result = { platform: "darwin", isDesktop: true, sources: ["hc"], version: "0.3.46-beta.28", status: "online" }; break;
-        case "host.quotas": result = { updatedAt: at, bars: [], accounts: [] }; break;
-        case "host.accounts.list":
-        case "accounts.list": result = { accounts: [] }; break;
-        case "agent.runtime": result = {}; break;
-        case "terminal.read": result = { text: `Sample workspace — ${cwd || "offline"}`, lines: 1 }; break;
-        case "portal.list": result = { items: [] }; break;
-        case "host.metrics": result = { updatedAt: at }; break;
-        case "files.list": {
-          const dir = files.get(cwd);
-          if (!dir) throw new Error("no fixture directory");
-          result = { root: cwd, path: "", entries: [...dir].map(([name, file]) => ({ name, path: name, kind: "file", size: Buffer.byteLength(file.content), mtime: file.mtime })), truncated: false };
-          break;
-        }
-        case "files.read": {
-          if (!ag) {
-            const e = new Error("找不到这个 agent，可能已经关掉了") as Error & { code?: string };
-            e.code = "not_found";
-            throw e;
-          }
-          const item = files.get(ag.cwd ?? cwd)?.get(relName);
-          if (!item) {
-            const e = new Error("no fixture file") as Error & { code?: string };
-            e.code = "not_found";
-            throw e;
-          }
-          const size = Buffer.byteLength(item.content);
-          result = { path: relName, size, mtime: item.mtime, binary: false, kind: "text", truncated: false, offset: 0, bytes: size, text: item.content, encoding: "utf8", bom: false, language: relName.endsWith("json") ? "json" : "markdown" };
-          break;
-        }
-        case "files.write": {
-          if (!ag) {
-            const e = new Error("找不到这个 agent，可能已经关掉了") as Error & { code?: string };
-            e.code = "not_found";
-            throw e;
-          }
-          const item = files.get(ag.cwd ?? cwd)?.get(relName);
-          if (!item) {
-            const e = new Error("no fixture file") as Error & { code?: string };
-            e.code = "not_found";
-            throw e;
-          }
-          const expectedMtime = typeof p.expectedMtime === "number" ? p.expectedMtime : undefined;
-          const isForce = Boolean(p.force);
-          writeAttempts.push({ localId: ag.localId, cwd: ag.cwd ?? cwd, expectedMtime, force: isForce });
-          if (expectedMtime !== undefined && !isForce && Math.round(item.mtime) !== Math.round(expectedMtime)) {
-            const e = new Error("文件已被外部修改，请先重新加载或选择覆盖保存") as Error & { code?: string };
-            e.code = "conflict";
-            throw e;
-          }
-          const content = String(p.content ?? "");
-          item.content = content;
-          item.mtime += 1;
-          writes.push([ag.cwd ?? cwd, relName, content]);
-          result = { path: relName, size: Buffer.byteLength(content), mtime: item.mtime, encoding: "utf8", bom: false };
-          break;
-        }
-        case "space.delete": {
-          const hit = spaces.find((s) => (p.spaceId ? s.id === p.spaceId : s.name === p.spaceName));
-          if (!hit) throw new Error("missing space");
-          const prev = agents.length;
-          spaces = spaces.filter((s) => s !== hit);
-          agents = agents.filter((a) => (a.where?.split(" / ")[0] ?? "") !== hit.name);
-          version += 1;
-          if (pushOrder === "before") publishAgents();
-          if (pushOrder === "after") setTimeout(publishAgents, 420);
-          result = { ok: true, closedTerminals: prev - agents.length };
-          break;
-        }
-        case "git.status": result = { root: cwd, branch: "main", staged: [], unstaged: [], entries: [], files: [], ahead: 0, behind: 0 }; break;
-        case "session.fetch": result = { events: [], more: false }; break;
-        case "session.children": result = { sessions: [] }; break;
-      }
-      sendFrame({ type: "rpc_result", id: f.id, result });
-    } catch (err) {
-      const e = err as Error & { code?: string };
-      sendFrame({ type: "rpc_result", id: f.id, error: { code: e.code || "unsupported", message: e.message } });
-    }
+  const server = http.createServer((req, res) => {
+    const cors = {
+      "access-control-allow-origin": "*",
+      "access-control-allow-methods": "GET,POST,PUT,DELETE,OPTIONS",
+      "access-control-allow-headers": "authorization,content-type",
+      "content-type": "application/json",
+    };
+    if (req.method === "OPTIONS") { res.writeHead(204, cors).end(); return; }
+    const url = req.url ?? "/";
+    if (url.startsWith("/v1/devices")) { res.writeHead(200, cors).end(JSON.stringify({ devices })); return; }
+    if (url.startsWith("/v1/tutorial")) { res.writeHead(200, cors).end(JSON.stringify({ status: 2 })); return; }
+    if (url.startsWith("/v1/lifecycle")) { res.writeHead(200, cors).end(JSON.stringify({ lifecycle: { onboardingCompleted: true, tutorialStatus: 2 } })); return; }
+    if (url.startsWith("/v1/assistant/thread")) { res.writeHead(200, cors).end(JSON.stringify({ thread: [], active: null })); return; }
+    if (url.startsWith("/v1/assistant/settings")) { res.writeHead(200, cors).end(JSON.stringify({ settings: {} })); return; }
+    if (url.startsWith("/v1/tasks")) { res.writeHead(200, cors).end(JSON.stringify({ tasks: [], version: 1 })); return; }
+    res.writeHead(200, cors).end(JSON.stringify({ ok: true }));
   });
 
-  await ready;
-  const extraSockets: WebSocket[] = [];
+  server.on("upgrade", (req, socket) => {
+    const sock = socket as net.Socket;
+    sockets.add(sock);
+    sock.on("close", () => {
+      sockets.delete(sock);
+      viewerSockets.delete(sock);
+    });
+    const key = req.headers["sec-websocket-key"];
+    if (!key) { sock.destroy(); return; }
+    const accept = createHash("sha1").update(`${key}${WS_RFC6455_GUID}`).digest("base64");
+    sock.write(
+      [
+        "HTTP/1.1 101 Switching Protocols",
+        "Upgrade: websocket",
+        "Connection: Upgrade",
+        `Sec-WebSocket-Accept: ${accept}`,
+        "",
+        "",
+      ].join("\r\n"),
+    );
+
+    const reqUrl = req.url ?? "";
+    const isMainWs = reqUrl.includes("/v1/ws");
+    if (isMainWs) viewerSockets.add(sock);
+
+    attachWsDecoder(sock, (text) => {
+      let f: { type: string; id?: string; to?: string; method?: string; params?: Record<string, unknown>; stream?: string; ts?: number; t?: number };
+      try { f = JSON.parse(text); } catch { return; }
+
+      if (f.type === "ping") { sendToSocket(sock, { type: "pong", ts: f.ts, t: f.t }); return; }
+      if (!isMainWs) return;
+      if (f.type === "hello") {
+        sendToSocket(sock, {
+          type: "welcome",
+          version: PROTOCOL_VERSION,
+          serverVersion: "0.3.46-beta.28",
+          device: viewerDevice,
+          tutorialStatus: 2,
+          lifecycle: { onboardingCompleted: true, tutorialStatus: 2 },
+          seq: 1,
+        });
+        sendToSocket(sock, {
+          type: "snapshot",
+          seq: 2,
+          devices,
+          agents: allSnapshotAgents(),
+        });
+        return;
+      }
+      if (f.type === "stream_subscribe") {
+        sendToSocket(sock, f.stream === "terminal" ? { type: "stream_open", id: f.id, result: { kind: "terminal" } } : { type: "stream_end", id: f.id });
+        return;
+      }
+      if (f.type !== "rpc" || !f.id || !f.method) return;
+
+      const p = f.params ?? {};
+      const ag = agents.find((x) => x.key === p.agent || x.localId === p.agent || `hc:${x.localId}` === p.agent);
+      const pPath = typeof p.path === "string" ? p.path : "";
+      const fullDir = pPath.startsWith("/workspace/") ? pPath.slice(0, pPath.lastIndexOf("/")) : null;
+      const cwd = fullDir || (typeof p.cwd === "string" ? p.cwd : "") || ag?.cwd || "";
+      const relName = pPath.startsWith("/workspace/") ? pPath.split("/").at(-1) ?? "" : pPath;
+      if (f.method.startsWith("files.")) rpcs.push([f.method, cwd || null, relName]);
+
+      try {
+        let result: unknown = { ok: true };
+        switch (f.method) {
+          case "agents.list": result = unknownList ? { ok: true } : { agents }; break;
+          case "spaces.list": result = { spaces: spaceList(), canCreate: true, launchers: [{ id: "shell", label: "终端", takesTask: false }], folders: spaces.map((s) => s.folder) }; break;
+          case "herdr.doc.get":
+          case "herdr.doc.set": result = { value: { spaces }, version }; break;
+          case "host.info": result = { platform: "darwin", isDesktop: true, sources: ["hc"], version: "0.3.46-beta.28", status: "online" }; break;
+          case "host.quotas": result = { updatedAt: at, bars: [], accounts: [] }; break;
+          case "host.accounts.list":
+          case "accounts.list": result = { accounts: [] }; break;
+          case "agent.runtime": result = {}; break;
+          case "terminal.read": result = { text: `Sample workspace — ${cwd || "offline"}`, lines: 1 }; break;
+          case "portal.list": result = { items: [] }; break;
+          case "host.metrics": result = { updatedAt: at }; break;
+          case "files.list": {
+            const dir = files.get(cwd);
+            if (!dir) throw new Error("no fixture directory");
+            result = { root: cwd, path: "", entries: [...dir].map(([name, file]) => ({ name, path: name, kind: "file", size: Buffer.byteLength(file.content), mtime: file.mtime })), truncated: false };
+            break;
+          }
+          case "files.read": {
+            if (!ag) {
+              const e = new Error("找不到这个 agent，可能已经关掉了") as Error & { code?: string };
+              e.code = "not_found";
+              throw e;
+            }
+            const item = files.get(ag.cwd ?? cwd)?.get(relName);
+            if (!item) {
+              const e = new Error("no fixture file") as Error & { code?: string };
+              e.code = "not_found";
+              throw e;
+            }
+            const size = Buffer.byteLength(item.content);
+            result = { path: relName, size, mtime: item.mtime, binary: false, kind: "text", truncated: false, offset: 0, bytes: size, text: item.content, encoding: "utf8", bom: false, language: relName.endsWith("json") ? "json" : "markdown" };
+            break;
+          }
+          case "files.write": {
+            if (!ag) {
+              const e = new Error("找不到这个 agent，可能已经关掉了") as Error & { code?: string };
+              e.code = "not_found";
+              throw e;
+            }
+            const item = files.get(ag.cwd ?? cwd)?.get(relName);
+            if (!item) {
+              const e = new Error("no fixture file") as Error & { code?: string };
+              e.code = "not_found";
+              throw e;
+            }
+            const expectedMtime = typeof p.expectedMtime === "number" ? p.expectedMtime : undefined;
+            const isForce = Boolean(p.force);
+            writeAttempts.push({ localId: ag.localId, cwd: ag.cwd ?? cwd, expectedMtime, force: isForce });
+            if (expectedMtime !== undefined && !isForce && Math.round(item.mtime) !== Math.round(expectedMtime)) {
+              const e = new Error("文件已被外部修改，请先重新加载或选择覆盖保存") as Error & { code?: string };
+              e.code = "conflict";
+              throw e;
+            }
+            const content = String(p.content ?? "");
+            item.content = content;
+            item.mtime += 1;
+            writes.push([ag.cwd ?? cwd, relName, content]);
+            result = { path: relName, size: Buffer.byteLength(content), mtime: item.mtime, encoding: "utf8", bom: false };
+            break;
+          }
+          case "space.delete": {
+            const hit = spaces.find((s) => (p.spaceId ? s.id === p.spaceId : s.name === p.spaceName));
+            if (!hit) throw new Error("missing space");
+            const prev = agents.length;
+            spaces = spaces.filter((s) => s !== hit);
+            agents = agents.filter((a) => (a.where?.split(" / ")[0] ?? "") !== hit.name);
+            version += 1;
+            if (pushOrder === "before") publishAgents();
+            if (pushOrder === "after") {
+              const timer = setTimeout(() => { pendingTimers.delete(timer); publishAgents(); }, 420);
+              pendingTimers.add(timer);
+            }
+            result = { ok: true, closedTerminals: prev - agents.length };
+            break;
+          }
+          case "git.status": result = { root: cwd, branch: "main", staged: [], unstaged: [], entries: [], files: [], ahead: 0, behind: 0 }; break;
+          case "session.fetch": result = { events: [], more: false }; break;
+          case "session.children": result = { sessions: [] }; break;
+        }
+        sendToSocket(sock, { type: "rpc_result", id: f.id, result });
+      } catch (err) {
+        const e = err as Error & { code?: string };
+        sendToSocket(sock, { type: "rpc_result", id: f.id, error: { code: e.code || "unsupported", message: e.message } });
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address() as net.AddressInfo;
+  const relayUrl = `http://127.0.0.1:${addr.port}`;
+
   return {
     relayUrl,
     hostId,
-    viewerId: viewerPair.device.id,
-    viewerToken: viewerPair.token,
+    viewerId,
+    viewerToken,
     rpcs,
     writes,
     writeAttempts,
@@ -618,50 +737,42 @@ async function startRelayWithTimedHost(pushOrder: PushOrder, unknownList = false
       return next;
     },
     async spawnOtherHostWithCwd(cwd: string) {
-      const otherCode = relay.store.createPairCode({ kind: "host", createdBy: "admin" }).code;
-      const otherRes = await fetch(`${relayUrl}/v1/pair`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ code: otherCode, kind: "host", name: "异机主机" }),
-      });
-      assert.equal(otherRes.status, 200);
-      const otherPair = (await otherRes.json()) as { device: { id: string }; token: string };
-      const otherWs = new WebSocket(`${relayUrl.replace(/^http/, "ws")}/v1/ws?token=${encodeURIComponent(otherPair.token)}`);
-      extraSockets.push(otherWs);
-      await new Promise<void>((resolve) => {
-        otherWs.addEventListener("message", (ev) => {
-          const frame = JSON.parse(String(ev.data)) as { type: string; ts?: number };
-          if (frame.type === "welcome") {
-            otherWs.send(JSON.stringify({ type: "hello", version: PROTOCOL_VERSION, platform: "darwin", sources: ["hc"] }));
-            otherWs.send(JSON.stringify({
-              type: "agents",
-              agents: [{
-                deviceId: otherPair.device.id,
-                key: `${otherPair.device.id}/hc:other1`,
-                localId: "other1",
-                source: "hc",
-                harness: "codex",
-                title: "异机同名目录连接",
-                where: "backend / 异机",
-                cwd,
-                updatedAt: Date.now(),
-                statusSince: Date.now() - 1_000,
-                status: "idle",
-                isShell: false,
-              }],
-            }));
-            resolve();
-          } else if (frame.type === "ping") {
-            otherWs.send(JSON.stringify({ type: "pong", ts: frame.ts }));
-          }
-        });
-      });
-      return otherPair.device.id;
+      const otherHostId = `host-other-${extraAgentsByHost.size + 1}`;
+      const otherDevice: Device = {
+        id: otherHostId,
+        name: "异机主机",
+        kind: "host",
+        platform: "darwin",
+        online: true,
+        createdAt: Date.now(),
+        lastSeenAt: Date.now(),
+      };
+      const otherAgent: Agent = {
+        deviceId: otherHostId,
+        key: `${otherHostId}/hc:other1`,
+        localId: "other1",
+        source: "hc",
+        harness: "codex",
+        title: "异机同名目录连接",
+        where: "backend / 异机",
+        cwd,
+        updatedAt: Date.now(),
+        statusSince: Date.now() - 1_000,
+        status: "idle",
+        isShell: false,
+      };
+      devices.push(otherDevice);
+      extraAgentsByHost.set(otherHostId, [otherAgent]);
+      broadcast({ type: "device", device: otherDevice });
+      broadcast({ type: "agents", deviceId: otherHostId, agents: [otherAgent] });
+      return otherHostId;
     },
     close: async () => {
-      for (const s of extraSockets) { try { s.close(); } catch { /* ignore */ } }
-      try { ws.close(); } catch { /* ignore */ }
-      await relay.close();
+      for (const t of pendingTimers) clearTimeout(t);
+      pendingTimers.clear();
+      for (const s of sockets) s.destroy();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
     },
   };
 }

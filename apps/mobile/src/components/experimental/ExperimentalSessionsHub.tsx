@@ -36,7 +36,7 @@ import {
 import { sessionPreview } from "../../lib/sessionAttention";
 import { reviewSchedule, useInboxSnapshot, useSessionInbox } from "./useSessionInbox";
 import { useSessionListPosition } from "./useSessionListPosition";
-import { agentSpace, agentTitle, canUseMobileChatUi } from "../../lib/format";
+import { agentTitle, canUseMobileChatUi } from "../../lib/format";
 import { horizontalPad } from "../../lib/layoutMetrics";
 import { resolveMobileAgentStatusKey } from "../../lib/mobileUiHelpers";
 import { CHAT_SCROLL_EVENT_THROTTLE_MS } from "../../lib/mobileScrollStability";
@@ -50,17 +50,16 @@ import {
   type NeedsYouItem,
 } from "../../lib/mobileBotCollaborationClient";
 import { loadMobileProjectBotOverview } from "../../lib/mobileProjectBotClient";
-import { buildMobileSpaceDeletePayload, createMobileCloseScope, describeMobileSpaceCloseBody, getMobileSpaceClosingVersion, getObservedMobileSpaceFilter, isMobileAgentHiddenBySpaceClose, mobileSpacesCacheSig, observeMobileSpaceFilter, resolveAuthoritativeSpaceId, resolveMobileAgentSpace, runNonBlockingMobileSpaceDelete, shouldClearMobileSpaceFilterOnConfirm, subscribeMobileSpaceClosing, type MobileSpaceDeletePayload, type SpaceInfoLike } from "../../lib/mobileSpaceDelete";
-import { buildMobileProjectDirectory, partitionSessionsTriageCore } from "../../lib/mobileProjectLocator";
+import { buildMobileSpaceDeletePayload, createMobileCloseScope, describeMobileSpaceCloseBody, getMobileSpaceClosingVersion, isMobileAgentHiddenBySpaceClose, mobileSpacesCacheSig, observeMobileSpaceFilter, resolveAuthoritativeSpaceId, resolveMobileAgentSpace, runNonBlockingMobileSpaceDelete, shouldClearMobileSpaceFilterOnConfirm, subscribeMobileSpaceClosing, type MobileSpaceDeletePayload, type SpaceInfoLike } from "../../lib/mobileSpaceDelete";
+import { buildOrderedHostList, groupAgentsByHostSpace, partitionSessionsTriageCore, resolveScopedNeedsYouRows, shouldShowRowDeviceName, type ActiveSpaceScope } from "../../lib/mobileProjectLocator";
+import { useMobileProjectScopeView } from "../../lib/usePersistedMobileScope";
 import { call, pingNow } from "../../lib/relay";
 import { allAgents, useLive, useSettings } from "../../lib/store";
-import { usePhoneProjectFilter } from "../../lib/mobilePhoneSessionActivity";
+import { recordPhoneProjectVisit } from "../../lib/mobilePhoneSessionActivity";
 import { useKeyboardState } from "../../lib/useKeyboardState";
 import { POCKET_MOTION_MS, resolveMotionDuration, useReducedMotionFlag } from "../../theme/pocketMotion";
 import { usePalette } from "../../theme/theme";
 import { fonts, radius, space } from "../../theme/tokens";
-const NO_SPACE = "__none__";
-const recentTs = (a: Agent) => a.statusSince ?? a.updatedAt;
 const noopSub = () => () => {};
 const minuteTick = () => Math.floor(Date.now() / 60_000);
 const subMinute = (cb: () => void) => { const t = setInterval(cb, 15_000); return () => clearInterval(t); };
@@ -95,11 +94,13 @@ export function ExperimentalSessionsHub() {
   const { host } = useLocalSearchParams<{ host?: string }>();
   const showShells = useSettings((s) => s.showShells);
   const hostFilterSaved = useSettings((s) => s.hostFilter);
+  const savedSpaceScope = useSettings((s) => s.activeSpaceScope);
   const grouping = useSettings((s) => s.agentGrouping) ?? "status";
   const foldedGroups = useSettings((s) => s.foldedGroups);
   const defaultAgentMode = useSettings((s) => s.defaultAgentMode);
   const setSettings = useSettings((s) => s.set);
   const link = useLive((s) => s.link);
+  const hasSnapshot = useLive((s) => s.hasSnapshot);
   const liveSnapshot = useInboxSnapshot(showShells);
   const qc = useQueryClient();
   const minuteBucket = useSyncExternalStore(focused ? subMinute : noopSub, minuteTick);
@@ -114,7 +115,6 @@ export function ExperimentalSessionsHub() {
   const [searching, setSearching] = useState(false);
   const [query, setQuery] = useState("");
   const [scopeSheetOpen, setScopeSheetOpen] = useState(false);
-  const [projectFilter, setProjectFilter] = usePhoneProjectFilter();
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [create, setCreate] = useState<CreateTarget | null>(null);
@@ -138,13 +138,7 @@ export function ExperimentalSessionsHub() {
     void loadMobileProjectBotOverview();
   }, [focused, link]);
 
-  const hosts = useMemo(() => {
-    const list = Object.values(devices).filter((d) => d.kind === "host");
-    for (const id of Object.keys(agentsByHost)) {
-      if (!devices[id]) list.push({ id, name: id, kind: "host", online: false, createdAt: 0, lastSeenAt: 0 });
-    }
-    return list.sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
-  }, [devices, agentsByHost]);
+  const hosts = useMemo(() => buildOrderedHostList(devices, agentsByHost), [devices, agentsByHost]);
 
   const onlineHostsCount = useMemo(() => hosts.filter((h) => h.online).length, [hosts]);
   // Filter strictly by exact host ID; never auto-switch away from a selected offline host.
@@ -180,42 +174,53 @@ export function ExperimentalSessionsHub() {
     ]).start();
   }, [AnimatedApi, hostFilter, reducedMotion, titleFade, titleShift]);
   const isOnline = useCallback((a: Agent) => devices[a.deviceId]?.online ?? false, [devices]);
-  const closingSpaceVer = (() => { const scope = useMemo(() => createMobileCloseScope("experimental", qc), [qc]); observeMobileSpaceFilter(scope, projectFilter, hostFilter); const ver = useSyncExternalStore(subscribeMobileSpaceClosing, getMobileSpaceClosingVersion, getMobileSpaceClosingVersion); return `${scope}:${ver}:${mobileSpacesCacheSig(hosts, (id) => qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", id])?.spaces)}`; })();
+  const closeScope = useMemo(() => createMobileCloseScope("experimental", qc), [qc]);
+  const closingSpaceVer = (() => { const ver = useSyncExternalStore(subscribeMobileSpaceClosing, getMobileSpaceClosingVersion, getMobileSpaceClosingVersion); return `${closeScope}:${ver}:${mobileSpacesCacheSig(hosts, (id) => qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", id])?.spaces)}`; })();
+  const resolveAgentSpace = useCallback((a: Agent) => resolveMobileAgentSpace(a, qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", a.deviceId])?.spaces), [qc, closingSpaceVer]);
   const all = useMemo(() => allAgents(agentsByHost).filter((a) => { if (!showShells && a.isShell) return false; const cached = qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", a.deviceId]); const spName = resolveMobileAgentSpace(a, cached?.spaces); return !spName || !isMobileAgentHiddenBySpaceClose(a, spName, resolveAuthoritativeSpaceId(cached?.spaces, spName), closingSpaceVer); }), [agentsByHost, closingSpaceVer, qc, showShells]);
   const hostScoped = useMemo(() => all.filter((a) => !hostFilter || a.deviceId === hostFilter), [all, hostFilter]);
-  const projectDirectory = useMemo(() => buildMobileProjectDirectory(hostScoped, devices, isOnline, (a) => resolveMobileAgentSpace(a, qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", a.deviceId])?.spaces)), [closingSpaceVer, devices, hostScoped, isOnline, qc]);
-  const activeProject = useMemo(
-    () => (projectFilter && projectDirectory.some((proj) => proj.name === projectFilter) ? projectFilter : null),
-    [projectDirectory, projectFilter],
-  );
-  const scoped = useMemo(() => (!activeProject ? hostScoped : hostScoped.filter((a) => resolveMobileAgentSpace(a, qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", a.deviceId])?.spaces) === activeProject)), [activeProject, closingSpaceVer, hostScoped, qc]);
+  const persistSpaceScope = useCallback((activeSpaceScope: ActiveSpaceScope | null) => setSettings({ activeSpaceScope }), [setSettings]);
+  const { duplicateSpaceNames, projectDirectory, activeScope: activeProjectScope, setScope: setPersistedProjectScope, activeLabel: activeProject, scoped } = useMobileProjectScopeView({
+    all, hostScoped, devices, hostFilter, snapshotReady: hasSnapshot !== false && hosts.length > 0, savedScope: savedSpaceScope, isOnline, persist: persistSpaceScope, getSpaceName: resolveAgentSpace,
+  });
+  const setProjectScope = useCallback((next: ActiveSpaceScope | null) => {
+    if (next?.space && next.space !== activeProjectScope?.space) recordPhoneProjectVisit(next.space);
+    setPersistedProjectScope(next);
+  }, [activeProjectScope?.space, setPersistedProjectScope]);
+  observeMobileSpaceFilter(closeScope, activeProjectScope?.space ?? null, hostFilter);
   const allTriage = useMemo(() => partitionSessionsTriage(all, isOnline), [all, isOnline]);
   const scopedTriage = useMemo(() => partitionSessionsTriage(scoped, isOnline), [scoped, isOnline]);
-  // Never silently narrow urgent `需要你` items when filtering by a single host.
-  const triage = useMemo(
-    () => ({ needsYou: allTriage.needsYou, working: scopedTriage.working, done: scopedTriage.done, rest: scopedTriage.rest }),
-    [allTriage.needsYou, scopedTriage.done, scopedTriage.rest, scopedTriage.working],
+  const allByKey = useMemo(() => new Map(all.map((a) => [a.key, a])), [all]);
+  const { extras: rawExtraNeedsYou } = useSessionInbox(liveSnapshot);
+  // Keep global cross-host `需要你` when browsing all projects; strictly scope to active project when narrowed.
+  const scopedNeeds = useMemo(
+    () =>
+      resolveScopedNeedsYouRows({
+        activeScope: activeProjectScope,
+        allNeedsYou: allTriage.needsYou,
+        scopedNeedsYou: scopedTriage.needsYou,
+        extraNeedsYou: rawExtraNeedsYou,
+        allAgentsByKey: allByKey,
+        getSpaceName: resolveAgentSpace,
+      }),
+    [activeProjectScope, allByKey, allTriage.needsYou, rawExtraNeedsYou, resolveAgentSpace, scopedTriage.needsYou],
   );
+  const triage = useMemo(
+    () => ({ needsYou: scopedNeeds.needsYou, working: scopedTriage.working, done: scopedTriage.done, rest: scopedTriage.rest }),
+    [scopedNeeds.needsYou, scopedTriage.done, scopedTriage.rest, scopedTriage.working],
+  );
+  const extraNeedsYou = scopedNeeds.extras;
+  const totalNeedsYou = scopedNeeds.count;
   const hostCounts = useMemo(() => {
     const map: Record<string, number> = {};
     for (const a of all) map[a.deviceId] = (map[a.deviceId] ?? 0) + 1;
     return map;
   }, [all]);
 
-  const { extras: extraNeedsYou, count: totalNeedsYou } = useSessionInbox(liveSnapshot);
-
-  const groupedRest = useMemo(() => {
-    if (grouping !== "space") return null;
-    const map = new Map<string, { foldKey: string; hostId: string; spaceName: string | null; items: Agent[] }>();
-    for (const a of triage.rest) {
-      const sp = resolveMobileAgentSpace(a, qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", a.deviceId])?.spaces) ?? NO_SPACE;
-      const key = `space:${a.deviceId}:${sp}`;
-      const existing = map.get(key);
-      if (existing) existing.items.push(a);
-      else map.set(key, { foldKey: key, hostId: a.deviceId, spaceName: sp === NO_SPACE ? null : sp, items: [a] });
-    }
-    return [...map.values()].sort((x, y) => Number(x.spaceName === null) - Number(y.spaceName === null) || recentTs(y.items[0]!) - recentTs(x.items[0]!));
-  }, [closingSpaceVer, grouping, qc, triage.rest]);
+  const groupedRest = useMemo(
+    () => (grouping === "space" ? groupAgentsByHostSpace(triage.rest, resolveAgentSpace) : null),
+    [grouping, resolveAgentSpace, triage.rest],
+  );
 
   const q = query.trim();
   const smartSearch = useMobileSmartSearch({ query, agents: scoped, devices, hosts, hostFilter, activeSpace: null, statusFilter: null, isOnline });
@@ -301,8 +306,11 @@ export function ExperimentalSessionsHub() {
     [insets.bottom, keyboardHeight, keyboardOpen, keyboardScreenY, winHeight],
   );
   const hostNameFor = useCallback(
-    (a: Agent) => (hosts.length > 1 && (!hostFilter || a.deviceId !== hostFilter) ? (devices[a.deviceId]?.name ?? null) : null),
-    [devices, hostFilter, hosts.length],
+    (a: Agent) =>
+      shouldShowRowDeviceName({ agent: a, hostCount: hosts.length, hostFilter, activeScope: activeProjectScope, duplicateSpaceNames })
+        ? (devices[a.deviceId]?.name ?? null)
+        : null,
+    [activeProjectScope, devices, duplicateSpaceNames, hostFilter, hosts.length],
   );
   const showSpaceName = grouping !== "space";
 
@@ -312,10 +320,10 @@ export function ExperimentalSessionsHub() {
       out.push({ id: "empty", kind: "empty", noHosts: hosts.length === 0, selectedHostName: selectedHost?.name ?? null, selectedHostOffline: Boolean(selectedHost && !selectedHost.online) });
       return out;
     }
-    const byKey = extraNeedsYou.length > 0 ? new Map(all.map((a) => [a.key, a])) : null;
-    if (totalNeedsYou > 0) {
-      out.push({ id: "sec:needs", kind: "section", title: `需要你 · ${totalNeedsYou}`, accent: true, isNeedsYou: true });
-      const totalCardRows = triage.needsYou.length + extraNeedsYou.length;
+    const byKey = extraNeedsYou.length > 0 ? allByKey : null;
+    const totalCardRows = triage.needsYou.length + extraNeedsYou.length;
+    if (totalCardRows > 0) {
+      out.push({ id: "sec:needs", kind: "section", title: `需要你 · ${totalCardRows}`, accent: true, isNeedsYou: true });
       for (let i = 0; i < triage.needsYou.length; i += 1) {
         const a = triage.needsYou[i]!;
         out.push({ id: `needs:${a.key}`, kind: "session", agent: a, online: isOnline(a), hostName: hostNameFor(a), showSpaceName, showDivider: i > 0, firstInCard: i === 0, lastInCard: i === totalCardRows - 1, accentCard: true });
@@ -363,7 +371,7 @@ export function ExperimentalSessionsHub() {
       }
     }
     return out;
-  }, [all, devices, extraNeedsYou, foldedGroups, groupedRest, grouping, hostNameFor, hosts.length, isOnline, scoped.length, selectedHost, showSpaceName, totalNeedsYou, triage.done, triage.needsYou, triage.rest, triage.working]);
+  }, [allByKey, devices, extraNeedsYou, foldedGroups, groupedRest, grouping, hostNameFor, hosts.length, isOnline, scoped.length, selectedHost, showSpaceName, totalNeedsYou, triage.done, triage.needsYou, triage.rest, triage.working]);
 
   const renderHubItem = useCallback(({ item }: { item: HubListItem }) => {
     if (item.kind === "empty") {
@@ -592,7 +600,7 @@ export function ExperimentalSessionsHub() {
                 accessibilityRole="button"
                 accessibilityLabel="新建会话或空间"
                 hitSlop={4}
-                onPress={() => setCreate({ host: hostFilter, spaceName: null })}
+                onPress={() => setCreate({ host: activeProjectScope?.deviceId ?? hostFilter, spaceName: activeProjectScope?.space ?? null })}
                 style={({ pressed }) => [styles.createBtn, { backgroundColor: pressed ? p.primaryPressed : p.primary }]}
               >
                 <MaterialCommunityIcons name="plus" size={20} color={p.onPrimary} />
@@ -612,7 +620,7 @@ export function ExperimentalSessionsHub() {
       </View>
 
       {activeProject && !searching ? (
-        <MobileActiveProjectChip palette={p} projectName={activeProject} sessionCount={scoped.length} padLeft={padLeft} padRight={padRight} onPressSwitch={() => setProjectPickerOpen(true)} onClear={() => setProjectFilter(null)} />
+        <MobileActiveProjectChip palette={p} projectName={activeProject} sessionCount={scoped.length} padLeft={padLeft} padRight={padRight} onPressSwitch={() => setProjectPickerOpen(true)} onClear={() => setProjectScope(null)} />
       ) : null}
 
       {q ? (
@@ -717,35 +725,23 @@ export function ExperimentalSessionsHub() {
       />
 
       <MobileProjectPickerSheet
-        visible={projectPickerOpen}
-        onDismiss={() => setProjectPickerOpen(false)}
-        palette={p}
-        projects={projectDirectory}
-        totalSessions={hostScoped.length}
-        activeProject={activeProject}
-        multiHost={hosts.length > 1 && !hostFilter}
-        onSelectProject={setProjectFilter}
-        SheetComponent={PocketSheet}
-        SearchComponent={PocketSearch}
+        visible={projectPickerOpen} onDismiss={() => setProjectPickerOpen(false)} palette={p}
+        projects={projectDirectory} totalSessions={hostScoped.length} activeProject={activeProjectScope}
+        multiHost={hosts.length > 1 && !hostFilter} onSelectProject={setProjectScope}
+        SheetComponent={PocketSheet} SearchComponent={PocketSearch}
       />
 
       <ExperimentalSessionPreviewSheet
-        agent={previewAgent}
-        online={previewAgent ? isOnline(previewAgent) : false}
+        agent={previewAgent} online={previewAgent ? isOnline(previewAgent) : false}
         hostName={previewAgent ? devices[previewAgent.deviceId]?.name : undefined}
-        onDismiss={() => setPreviewAgent(null)}
-        onOpenChat={openSession}
-        onOpenTerminal={openSessionTerminal}
-        onCopyPath={copySessionPath}
+        onDismiss={() => setPreviewAgent(null)} onOpenChat={openSession}
+        onOpenTerminal={openSessionTerminal} onCopyPath={copySessionPath}
       />
 
       <ExperimentalHostManageSheet
-        host={hostSheet}
-        onDismiss={() => setHostSheet(null)}
-        onOpenMetrics={(h) => setMetricsHost(h)}
-        onOpenRemote={(h) => setRemoteHost(h)}
-        onOpenTools={(h) => setToolsHost(h)}
-        onOpenScan={() => router.push("/scan")}
+        host={hostSheet} onDismiss={() => setHostSheet(null)}
+        onOpenMetrics={(h) => setMetricsHost(h)} onOpenRemote={(h) => setRemoteHost(h)}
+        onOpenTools={(h) => setToolsHost(h)} onOpenScan={() => router.push("/scan")}
       />
 
       {metricsHost ? <HostMetricsSheet visible host={metricsHost} onDismiss={() => setMetricsHost(null)} onOpenRemoteDesktop={(h) => { setMetricsHost(null); setRemoteHost(h); }} /> : null}
@@ -774,7 +770,7 @@ export function ExperimentalSessionsHub() {
                 getCurrentSpaces: () => qc.getQueryData<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", tgt.host])?.spaces,
                 callRpc: (h, method, params) => call(h, method as never, params as never),
                 dismissDialog: () => setDeleteSpaceTarget(null),
-                onConfirmed: ({ hasSuccessor }) => { if (shouldClearMobileSpaceFilterOnConfirm(closingSpaceVer, tgt.host, tgt.name, hasSuccessor)) setProjectFilter(null); },
+                onConfirmed: ({ hasSuccessor }) => { if (shouldClearMobileSpaceFilterOnConfirm(closingSpaceVer, tgt.host, tgt.name, hasSuccessor)) setProjectScope(null); },
                 onSpacesVerified: (spaces) => { qc.setQueryData?.(["spaces.list", tgt.host], (prev: { spaces?: readonly SpaceInfoLike[] } | undefined) => ({ ...(prev && typeof prev === "object" ? prev : {}), spaces })); },
                 onRefresh: () => { qc.invalidateQueries({ queryKey: ["spaces.list", tgt.host] }); pingNow(); },
                 onToast: setToast,

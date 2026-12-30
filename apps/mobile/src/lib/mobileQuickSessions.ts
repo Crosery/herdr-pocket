@@ -28,6 +28,21 @@ export type QuickSessionShortBadge = "电脑" | "置顶" | "最近";
 export type MobileAgentQuickFilter = AgentStatus | "active" | null;
 export type MobileAgentGroupKey = "blocked" | "working" | "done" | "idle" | "offline";
 
+/** Sanitizes a persisted or patched quick filter value (only known status/active keys allowed). */
+export function normalizeMobileAgentQuickFilter(raw: unknown): MobileAgentQuickFilter {
+  if (
+    raw === "active" ||
+    raw === "blocked" ||
+    raw === "working" ||
+    raw === "done" ||
+    raw === "idle" ||
+    raw === "unknown"
+  ) {
+    return raw;
+  }
+  return null;
+}
+
 export interface QuickSessionItem {
   key: string;
   agent: Agent;

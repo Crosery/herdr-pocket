@@ -770,6 +770,7 @@
 .psg-studio.is-compact {
   display: flex;
   flex-direction: column;
+  min-height: 0;
   height: 100%;
   overflow: auto;
   overscroll-behavior: contain;

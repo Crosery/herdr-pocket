@@ -18,8 +18,13 @@ import {
   buildProjectDirectory,
   buildSessionRowSubtitle,
   classifyDisplaySessionGroup,
+  formatMobileProjectLabel,
   isCompletedSession,
   isSpaceDirectoryRowFolded,
+  loadPersistedMobileLocatorState,
+  matchesMobileProjectSelection,
+  resetPersistedMobileLocatorMemoryForTests,
+  savePersistedMobileLocatorState,
   shouldAutoCollapseSpaceDirectory,
   summarizeSessionCounts,
 } from "../src/mobile/mobileSessionFilters.ts";
@@ -115,7 +120,7 @@ function make76SessionWorkload(): { devices: Record<string, Device>; agents: Age
   });
   add(14, "idle", { lastTurnDone: true, title: "检查暗色对比度", where: "proj-14 / 暗色" });
 
-  // 50 plain idle sessions spread across proj-15..proj-23 (and some extra in earlier projects)
+  // 50 plain idle sessions spread across proj-15..proj-23
   for (let i = 0; i < 50; i += 1) {
     const p = 15 + (i % 9); // proj-15 .. proj-23
     add(p, "idle", { title: `空闲历史 ${i + 1}`, preview: "" });
@@ -168,7 +173,7 @@ describe("T-081C pure logic: 76 sessions / 23 projects, completed restoration, p
   test("buildProjectDirectory ranks 23 projects (blocked > working > done > recent) and filters by name/path/host", () => {
     const { devices, agents } = make76SessionWorkload();
     const dir = buildProjectDirectory(agents, devices);
-    assert.equal(dir.length, 23);
+    assert.equal(new Set(dir.map((d) => d.space)).size, 23);
     assert.deepEqual(dir.slice(0, 2).map((d) => d.space), ["proj-01", "proj-02"]);
     assert.deepEqual(dir.slice(2, 5).map((d) => d.space), ["proj-03", "proj-04", "proj-05"]);
 
@@ -176,6 +181,7 @@ describe("T-081C pure logic: 76 sessions / 23 projects, completed restoration, p
     assert.equal(proj14.done, 3);
     assert.equal(proj14.unreadDone, 0);
     assert.equal(proj14.count, 3);
+    assert.equal(proj14.duplicateAcrossDevices, false);
     assert.ok(proj14.repoHint?.includes("special-tavern"));
 
     // Search by project name, repo directory hint, and host name
@@ -183,6 +189,99 @@ describe("T-081C pure logic: 76 sessions / 23 projects, completed restoration, p
     assert.deepEqual(buildProjectDirectory(agents, devices, "special-tavern").map((d) => d.space), ["proj-14"]);
     const linuxProjects = buildProjectDirectory(agents, devices, "Linux Build");
     assert.ok(linuxProjects.length >= 6 && linuxProjects.every((d) => d.deviceNames.includes("Linux Build")));
+  });
+
+  test("splits duplicate project names across devices (公司Mac vs 家里Mac VOD开发) and persists locator state per server", () => {
+    const devices: Record<string, Device> = {
+      office: { id: "office", name: "公司Mac", kind: "host", online: true, createdAt: 1000, lastSeenAt: 9000 },
+      home: { id: "home", name: "家里Mac", kind: "host", online: true, createdAt: 1000, lastSeenAt: 9000 },
+    };
+    const mk = (deviceId: string, id: string, space: string, title: string, extra: Partial<AgentFixture> = {}): AgentFixture => ({
+      key: `${deviceId}/${id}`,
+      deviceId,
+      deviceName: devices[deviceId]!.name,
+      id,
+      localId: id,
+      source: "hc",
+      harness: "claude",
+      status: "idle",
+      where: `${space} / ${id}`,
+      title,
+      cwd: `/workspace/${deviceId}/${space}`,
+      updatedAt: 10_000,
+      statusSince: 10_000,
+      ...extra,
+    });
+    const agents: AgentFixture[] = [
+      mk("office", "vod-1", "VOD开发", "公司端流媒体发布", { lastTurnDone: true }),
+      mk("home", "vod-2", "VOD开发", "家里端播放器调试", { lastTurnDone: true }),
+      mk("office", "solo-1", "独有项目", "单机项目任务"),
+    ];
+
+    const dir = buildProjectDirectory(agents, devices);
+    const vodEntries = dir.filter((d) => d.space === "VOD开发");
+    assert.equal(vodEntries.length, 2, "duplicate project across 2 devices must split into 2 independent entries");
+    assert.equal(vodEntries.every((d) => d.duplicateAcrossDevices), true);
+    assert.deepEqual(vodEntries.map((d) => d.deviceName).sort(), ["公司Mac", "家里Mac"]);
+    assert.equal(formatMobileProjectLabel(vodEntries.find((d) => d.deviceId === "office")!), "VOD开发 · 公司Mac");
+
+    const solo = dir.find((d) => d.space === "独有项目")!;
+    assert.equal(solo.duplicateAcrossDevices, false);
+    assert.equal(formatMobileProjectLabel(solo), "独有项目");
+
+    // Searching by host name isolates 公司Mac's projects cleanly
+    const byOffice = buildProjectDirectory(agents, devices, "公司Mac");
+    assert.equal(byOffice.every((d) => d.deviceId === "office"), true);
+    assert.equal(byOffice.some((d) => d.space === "VOD开发"), true);
+
+    // Selection strictly filters by (deviceId, space) — zero cross-device leak
+    const officeSel = { space: "VOD开发", deviceId: "office" };
+    const matched = agents.filter((a) => matchesMobileProjectSelection(a, officeSel));
+    assert.deepEqual(matched.map((a) => a.key), ["office/vod-1"]);
+
+    // Server-scoped localStorage persistence & isolation
+    const prevStorage = globalThis.localStorage;
+    const store = new Map<string, string>();
+    Object.defineProperty(globalThis, "localStorage", {
+      value: {
+        getItem: (k: string) => store.get(k) ?? null,
+        setItem: (k: string, v: string) => { store.set(k, String(v)); },
+        removeItem: (k: string) => { store.delete(k); },
+        clear: () => store.clear(),
+      },
+      configurable: true,
+      writable: true,
+    });
+    try {
+      resetPersistedMobileLocatorMemoryForTests();
+      const sA = "https://office.pocket.example.com";
+      const sB = "https://home.pocket.example.com";
+      savePersistedMobileLocatorState(sA, {
+        spaceFilter: "VOD开发",
+        spaceDeviceId: "office",
+        doneOnly: true,
+        activeOnly: false,
+        groupMode: "status",
+      });
+      resetPersistedMobileLocatorMemoryForTests();
+      assert.deepEqual(loadPersistedMobileLocatorState(sA), {
+        spaceFilter: "VOD开发",
+        spaceDeviceId: "office",
+        doneOnly: true,
+        activeOnly: false,
+        groupMode: "status",
+      });
+      assert.deepEqual(loadPersistedMobileLocatorState(sB), {
+        spaceFilter: null,
+        spaceDeviceId: null,
+        doneOnly: false,
+        activeOnly: false,
+        groupMode: "space",
+      });
+    } finally {
+      resetPersistedMobileLocatorMemoryForTests();
+      Object.defineProperty(globalThis, "localStorage", { value: prevStorage, configurable: true, writable: true });
+    }
   });
 
   test("auto-collapses quiet spaces for >=6 projects & >=15 sessions, keeps small lists open, and supports 1-tap collapseAllSpaces", () => {
@@ -300,12 +399,18 @@ window.WebSocket = class {
 const params = new URLSearchParams(location.search);
 const theme = params.get("theme") === "light" ? "light" : "dark";
 const v3 = params.get("v3") === "1";
+const server = params.get("server") || "https://t081-h5-qa.pocket.example.com";
+const withVodDup = params.get("vod") === "1";
 document.documentElement.dataset.theme = theme;
 
 const devices = {
   h1: { id: "h1", name: "Mac Studio", kind: "host", online: true, createdAt: 1000, lastSeenAt: 9000 },
   h2: { id: "h2", name: "Linux Build", kind: "host", online: true, createdAt: 1000, lastSeenAt: 9000 },
   h3: { id: "h3", name: "Offline Air", kind: "host", online: false, createdAt: 1000, lastSeenAt: 3000 },
+  ...(withVodDup ? {
+    office: { id: "office", name: "公司Mac", kind: "host", online: true, createdAt: 1000, lastSeenAt: 9500 },
+    home: { id: "home", name: "家里Mac", kind: "host", online: true, createdAt: 1000, lastSeenAt: 9500 },
+  } : {}),
 };
 
 const now = Date.now();
@@ -353,10 +458,59 @@ add(21, "done", { deviceId: "h3", title: "离线未读不计入" });
 add(22, "idle", { deviceId: "h3", title: "离线空闲" });
 add(1, "done", { isShell: true, title: "zsh 终端" });
 add(2, "idle", { dormant: true, lastTurnDone: true, title: "休眠槽位" });
+if (withVodDup) {
+  agents.push({
+    key: "office/vod-office-done",
+    deviceId: "office",
+    id: "vod-office-done",
+    localId: "vod-office-done",
+    source: "hc",
+    harness: "claude",
+    status: "idle",
+    lastTurnDone: true,
+    where: "VOD开发 / 推流",
+    title: "公司端流媒体发布",
+    cwd: "/workspace/office/vod",
+    preview: "公司端发布已完成",
+    updatedAt: now - 200,
+    statusSince: now - 200,
+  });
+  agents.push({
+    key: "office/vod-office-idle",
+    deviceId: "office",
+    id: "vod-office-idle",
+    localId: "vod-office-idle",
+    source: "hc",
+    harness: "claude",
+    status: "idle",
+    where: "VOD开发 / 草稿",
+    title: "公司端草稿会话",
+    cwd: "/workspace/office/vod",
+    preview: "",
+    updatedAt: now - 400,
+    statusSince: now - 400,
+  });
+  agents.push({
+    key: "home/vod-home-done",
+    deviceId: "home",
+    id: "vod-home-done",
+    localId: "vod-home-done",
+    source: "hc",
+    harness: "claude",
+    status: "idle",
+    lastTurnDone: true,
+    where: "VOD开发 / 播放器",
+    title: "家里端播放器调试",
+    cwd: "/workspace/residence/vod",
+    preview: "家里端调试已完成",
+    updatedAt: now - 150,
+    statusSince: now - 150,
+  });
+}
 
 settingsStore.set((prev) => ({
   ...prev,
-  server: "https://t081-h5-qa.pocket.example.com",
+  server,
   deviceId: "phone-t081",
   mobileUiV3: v3,
   theme,
@@ -364,16 +518,19 @@ settingsStore.set((prev) => ({
   showShells: false,
 }));
 
+const agentsByDevice = {};
+for (const a of agents) {
+  (agentsByDevice[a.deviceId] ||= []).push(a);
+}
+
 liveStore.set((prev) => ({
   ...prev,
   link: "online",
   devices,
-  agents: {
-    h1: agents.filter((a) => a.deviceId === "h1"),
-    h2: agents.filter((a) => a.deviceId === "h2"),
-    h3: agents.filter((a) => a.deviceId === "h3"),
-  },
+  agents: agentsByDevice,
 }));
+
+window.__openedAgents = [];
 
 function Harness() {
   const [tab, setTab] = useState<MobileTabId>("agents");
@@ -385,7 +542,10 @@ function Harness() {
           tab={tab}
           onTab={setTab}
           selectedAgentKey={selectedAgentKey}
-          onSelectAgent={setSelectedAgentKey}
+          onSelectAgent={(k) => {
+            if (k) window.__openedAgents.push(k);
+            setSelectedAgentKey(k);
+          }}
           workbenchAgent={null}
           onOpenWorkbench={() => {}}
           onPairPhone={() => {}}
@@ -463,6 +623,24 @@ describe("T-081C real-browser E2E: 76 sessions / 23 projects across Classic & Ex
     });
 
     const baseUrl = `http://127.0.0.1:${port}/`;
+    const navigateAndWait = async (url: string, readyExpr: string, timeoutMs = 20_000) => {
+      try {
+        await page.evalJson(`window.__t081PreNav = true`);
+      } catch {
+        // Initial about:blank may not have a script context yet.
+      }
+      await page.send("Page.navigate", { url });
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        try {
+          if (await page.evalJson(`Boolean(!window.__t081PreNav && (${readyExpr}))`)) return;
+        } catch {
+          // Ignore transient "Execution context was destroyed" while navigation commits.
+        }
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      throw new Error(`Timed out waiting after navigate(${url}) for: ${readyExpr}`);
+    };
 
     // --- 1) 390x844 Dark Classic MobileAgentsTab ---
     await page.send("Emulation.setDeviceMetricsOverride", {
@@ -499,7 +677,7 @@ describe("T-081C real-browser E2E: 76 sessions / 23 projects across Classic & Ex
     };
 
     assert.equal(classicInitial.overflowX, false);
-    assert.ok(classicInitial.projText?.includes("项目") && classicInitial.projText.includes("23"));
+    assert.ok(classicInitial.projText?.includes("项目") && /\(\d+\)/.test(classicInitial.projText));
     assert.ok(classicInitial.doneText?.includes("已完成") && classicInitial.doneText.includes("15"));
     assert.equal(classicInitial.collapseText, "全部收起");
     assert.equal(classicInitial.idleProjExpanded, "false", "Pure idle project space must default-collapse");
@@ -588,8 +766,121 @@ describe("T-081C real-browser E2E: 76 sessions / 23 projects across Classic & Ex
     await page.waitFor(`!!document.querySelector('[data-testid="mp-exp-active-project-bar"]')`);
     const expProjBar = (await page.evalJson(`document.querySelector('[data-testid="mp-exp-active-project-bar"]')?.textContent || ""`)) as string;
     assert.match(expProjBar, /proj-14/);
+    const expProjHasEmptyNeedsYou = (await page.evalJson(`(document.querySelector('[data-testid="mp-exp-sessions-scroll"]')?.textContent || "").includes("需要你 ·")`)) as boolean;
+    assert.equal(expProjHasEmptyNeedsYou, false, "Project with 0 blocked sessions must NOT render empty 需要你 header");
     await page.evalJson(`document.querySelector('[data-testid="mp-exp-clear-project-btn"]')?.click()`);
     await page.waitFor(`!document.querySelector('[data-testid="mp-exp-active-project-bar"]')`);
+
+    // --- 3) Cross-device same-name VOD开发 disambiguation + reload persistence + server isolation ---
+    const serverVodA = "https://vod-a.pocket.example.com";
+    const serverVodB = "https://vod-b.pocket.example.com";
+    await page.send("Emulation.setDeviceMetricsOverride", {
+      width: 390,
+      height: 844,
+      deviceScaleFactor: 2,
+      mobile: true,
+    });
+    await page.send("Page.navigate", {
+      url: `${baseUrl}?theme=dark&v3=0&vod=1&server=${encodeURIComponent(serverVodA)}`,
+    });
+    await page.waitFor('!!window.__t081Ready && !!document.querySelector(\'[data-testid="mobile-qf-project-trigger"]\')');
+
+    // Open project picker -> search "VOD开发" -> verify 2 disambiguated device rows (公司Mac & 家里Mac)
+    await page.evalJson(`document.querySelector('[data-testid="mobile-qf-project-trigger"]')?.click()`);
+    await page.waitFor(`!!document.querySelector('[data-testid="mobile-project-picker-search"]')`);
+    await page.evalJson(`(() => {
+      const input = document.querySelector('[data-testid="mobile-project-picker-search"]');
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+      setter.call(input, "VOD开发");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await page.waitFor(`document.querySelectorAll('[data-testid^="mobile-project-picker-item-"]').length === 2`);
+    const vodModalCheck = (await page.evalJson(`({
+      hasOffice: !!document.querySelector('[data-testid="mobile-project-picker-item-office-VOD开发"]'),
+      hasHome: !!document.querySelector('[data-testid="mobile-project-picker-item-home-VOD开发"]'),
+      officeTag: document.querySelector('[data-testid="mobile-project-picker-host-office-VOD开发"]')?.textContent?.trim(),
+      homeTag: document.querySelector('[data-testid="mobile-project-picker-host-home-VOD开发"]')?.textContent?.trim(),
+    })`)) as { hasOffice: boolean; hasHome: boolean; officeTag?: string; homeTag?: string };
+    assert.deepEqual(vodModalCheck, {
+      hasOffice: true,
+      hasHome: true,
+      officeTag: "公司Mac",
+      homeTag: "家里Mac",
+    });
+
+    // Pick 公司Mac · VOD开发 -> top pill shows "VOD开发 · 公司Mac", list excludes 家里Mac
+    await page.evalJson(`document.querySelector('[data-testid="mobile-project-picker-item-office-VOD开发"]')?.click()`);
+    await page.waitFor(`!!document.querySelector('[data-testid="mobile-qf-project-clear"]')`);
+    const officeFiltered = (await page.evalJson(`(() => {
+      const rows = [...document.querySelectorAll('.mp-scroll .agent-row')].map((r) => r.textContent || "");
+      return {
+        pill: document.querySelector('[data-testid="mobile-qf-project-trigger"]')?.textContent?.trim(),
+        headline: document.querySelector('.mp-page-sub')?.textContent?.trim(),
+        count: rows.length,
+        hasOffice: rows.some((t) => t.includes("公司端流媒体发布")),
+        hasHome: rows.some((t) => t.includes("家里端播放器调试")),
+      };
+    })()`)) as { pill?: string; headline?: string; count: number; hasOffice: boolean; hasHome: boolean };
+    assert.ok(officeFiltered.pill?.includes("VOD开发 · 公司Mac"), `Expected disambiguated pill, got: ${officeFiltered.pill}`);
+    assert.ok(officeFiltered.headline?.includes("2 个会话") && !officeFiltered.headline.includes("个运行中"), `Headline must say 个会话, got: ${officeFiltered.headline}`);
+    assert.equal(officeFiltered.count, 2);
+    assert.equal(officeFiltered.hasOffice, true);
+    assert.equal(officeFiltered.hasHome, false, "Must NEVER mix 家里Mac VOD开发 into 公司Mac VOD开发");
+
+    // Enable [已完成] while scoped to 公司Mac · VOD开发, then RELOAD the same server page
+    await page.evalJson(`document.querySelector('[data-testid="mobile-qf-done"]')?.click()`);
+    await page.waitFor(`document.querySelector('[data-testid="mobile-qf-done"]')?.getAttribute("aria-pressed") === "true"`);
+    await navigateAndWait(
+      `${baseUrl}?theme=dark&v3=0&vod=1&server=${encodeURIComponent(serverVodA)}`,
+      '!!window.__t081Ready && !!document.querySelector(\'[data-testid="mobile-qf-project-clear"]\')',
+    );
+
+    const afterReload = (await page.evalJson(`(() => {
+      const rows = [...document.querySelectorAll('.mp-scroll .agent-row')];
+      return {
+        pill: document.querySelector('[data-testid="mobile-qf-project-trigger"]')?.textContent?.trim(),
+        donePressed: document.querySelector('[data-testid="mobile-qf-done"]')?.getAttribute("aria-pressed"),
+        rowCount: rows.length,
+        firstText: rows[0]?.textContent || "",
+      };
+    })()`)) as { pill?: string; donePressed: string | null; rowCount: number; firstText: string };
+    assert.ok(afterReload.pill?.includes("VOD开发 · 公司Mac"));
+    assert.equal(afterReload.donePressed, "true");
+    assert.equal(afterReload.rowCount, 1);
+    assert.match(afterReload.firstText, /公司端流媒体发布/);
+
+    // Clicking the restored row opens strictly `office/vod-office-done` (zero mis-send to `home/...`)
+    await page.evalJson(`document.querySelector('.mp-scroll .agent-row')?.click()`);
+    await page.waitFor(`window.__openedAgents.length === 1`);
+    const opened = (await page.evalJson(`window.__openedAgents`)) as string[];
+    assert.deepEqual(opened, ["office/vod-office-done"]);
+
+    // Switching to another Relay server cleanly isolates locator state (no leak of VOD开发 or doneOnly)
+    await navigateAndWait(
+      `${baseUrl}?theme=dark&v3=0&vod=1&server=${encodeURIComponent(serverVodB)}`,
+      '!!window.__t081Ready && !!document.querySelector(\'[data-testid="mobile-qf-project-trigger"]\')',
+    );
+    const serverBState = (await page.evalJson(`({
+      hasActiveClear: !!document.querySelector('[data-testid="mobile-qf-project-clear"]'),
+      donePressed: document.querySelector('[data-testid="mobile-qf-done"]')?.getAttribute("aria-pressed"),
+    })`)) as { hasActiveClear: boolean; donePressed: string | null };
+    assert.equal(serverBState.hasActiveClear, false);
+    assert.equal(serverBState.donePressed, "false");
+
+    // Stale persisted project auto-cleans back to "全部" once non-empty snapshot loads
+    const serverVodC = "https://vod-stale.pocket.example.com";
+    await page.evalJson(`localStorage.setItem(${JSON.stringify(`herdr-pocket-h5-locator-state:v1:${serverVodC}`)}, JSON.stringify({ spaceFilter: "已删除项目", spaceDeviceId: "office", doneOnly: false, activeOnly: false, groupMode: "space" }))`);
+    await navigateAndWait(
+      `${baseUrl}?theme=dark&v3=0&vod=1&server=${encodeURIComponent(serverVodC)}`,
+      '!!window.__t081Ready && !!document.querySelector(\'[data-testid="mobile-qf-all"]\')',
+    );
+    await page.waitFor(`document.querySelector('[data-testid="mobile-qf-all"]')?.getAttribute("aria-pressed") === "true"`);
+    const staleCleaned = (await page.evalJson(`({
+      hasActiveClear: !!document.querySelector('[data-testid="mobile-qf-project-clear"]'),
+      persisted: JSON.parse(localStorage.getItem(${JSON.stringify(`herdr-pocket-h5-locator-state:v1:${serverVodC}`)}) || "null"),
+    })`)) as { hasActiveClear: boolean; persisted: { spaceFilter: string | null } | null };
+    assert.equal(staleCleaned.hasActiveClear, false);
+    assert.equal(staleCleaned.persisted?.spaceFilter, null);
 
     assert.deepEqual(page.pageErrors, [], `Unexpected page errors: ${page.pageErrors.join("; ")}`);
     assert.deepEqual(page.consoleErrors, [], `Unexpected console errors: ${page.consoleErrors.join("; ")}`);

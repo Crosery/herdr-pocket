@@ -3,7 +3,14 @@ import { Pressable, ScrollView, StyleSheet, View, type StyleProp, type ViewStyle
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { stableHash } from "../lib/format";
-import { filterMobileProjectDirectory, type ProjectSummaryItem } from "../lib/mobileProjectLocator";
+import {
+  filterMobileProjectDirectory,
+  matchesProjectSummaryItem,
+  normalizeActiveSpaceScope,
+  projectItemToScope,
+  type ActiveSpaceScope,
+  type ProjectSummaryItem,
+} from "../lib/mobileProjectLocator";
 import { fonts, radius, space, spaceColors, type Palette } from "../theme/tokens";
 
 export interface ProjectPickerSheetWrapperProps {
@@ -27,9 +34,9 @@ export interface MobileProjectPickerSheetProps {
   palette: Palette;
   projects: readonly ProjectSummaryItem[];
   totalSessions: number;
-  activeProject: string | null;
+  activeProject: ActiveSpaceScope | string | null;
   multiHost?: boolean;
-  onSelectProject: (projectName: string | null) => void;
+  onSelectProject: (scope: ActiveSpaceScope | null) => void;
   SheetComponent?: ComponentType<ProjectPickerSheetWrapperProps>;
   SearchComponent?: ComponentType<ProjectPickerSearchProps>;
 }
@@ -57,6 +64,7 @@ export const MobileProjectPickerSheet = memo(function MobileProjectPickerSheet({
     if (!visible && query) setQuery("");
   }, [query, visible]);
 
+  const activeScope = useMemo(() => normalizeActiveSpaceScope(activeProject), [activeProject]);
   const filtered = useMemo(
     () => filterMobileProjectDirectory(projects, query),
     [projects, query],
@@ -78,7 +86,7 @@ export const MobileProjectPickerSheet = memo(function MobileProjectPickerSheet({
       <Pressable
         testID="mobile-project-picker-all"
         accessibilityRole="button"
-        accessibilityState={{ selected: !activeProject }}
+        accessibilityState={{ selected: !activeScope }}
         accessibilityLabel={`全部项目，共 ${totalSessions} 个会话`}
         onPress={() => {
           onSelectProject(null);
@@ -87,27 +95,27 @@ export const MobileProjectPickerSheet = memo(function MobileProjectPickerSheet({
         style={({ pressed }) => [
           styles.allRow,
           {
-            backgroundColor: !activeProject ? p.accentContainer : pressed ? p.surface3 : p.surface2,
-            borderColor: !activeProject ? p.accentBorder : p.divider,
+            backgroundColor: !activeScope ? p.accentContainer : pressed ? p.surface3 : p.surface2,
+            borderColor: !activeScope ? p.accentBorder : p.divider,
           },
         ]}
       >
         <MaterialCommunityIcons
           name="layers-outline"
           size={17}
-          color={!activeProject ? p.accentText : p.muted}
+          color={!activeScope ? p.accentText : p.muted}
         />
         <Text
           style={{
             flex: 1,
-            fontFamily: !activeProject ? fonts.bodyBold : fonts.bodySemi,
+            fontFamily: !activeScope ? fonts.bodyBold : fonts.bodySemi,
             fontSize: 14,
-            color: !activeProject ? p.accentText : p.ink,
+            color: !activeScope ? p.accentText : p.ink,
           }}
         >
           全部项目 ({totalSessions})
         </Text>
-        {!activeProject ? <MaterialCommunityIcons name="check" size={17} color={p.accentText} /> : null}
+        {!activeScope ? <MaterialCommunityIcons name="check" size={17} color={p.accentText} /> : null}
       </Pressable>
 
       <ScrollView
@@ -124,21 +132,31 @@ export const MobileProjectPickerSheet = memo(function MobileProjectPickerSheet({
         ) : (
           <View style={[styles.listCard, { backgroundColor: p.surface2, borderColor: p.divider }]}>
             {filtered.map((proj, idx) => {
-              const selected = activeProject === proj.name;
+              const selected = matchesProjectSummaryItem(proj, activeScope);
               const badgeColor = spaceColors(proj.name, p, stableHash);
+              const rowTestId =
+                proj.duplicateAcrossDevices && proj.deviceId
+                  ? `mobile-project-picker-item-${proj.deviceId}-${proj.name}`
+                  : `mobile-project-picker-item-${proj.name}`;
               const subParts = [
                 proj.repoNames.length > 0 ? proj.repoNames.slice(0, 2).join(" / ") : null,
-                multiHost && proj.hostNames.length > 0 ? proj.hostNames.slice(0, 2).join("、") : null,
+                !proj.duplicateAcrossDevices && multiHost && proj.hostNames.length > 0
+                  ? proj.hostNames.slice(0, 2).join("、")
+                  : null,
               ].filter(Boolean);
               return (
                 <Pressable
-                  key={proj.name}
-                  testID={`mobile-project-picker-item-${proj.name}`}
+                  key={proj.key}
+                  testID={rowTestId}
                   accessibilityRole="button"
                   accessibilityState={{ selected }}
-                  accessibilityLabel={`项目 ${proj.name}，共 ${proj.count} 个会话`}
+                  accessibilityLabel={
+                    proj.duplicateAcrossDevices && proj.deviceName
+                      ? `项目 ${proj.name}，电脑 ${proj.deviceName}，共 ${proj.count} 个会话`
+                      : `项目 ${proj.name}，共 ${proj.count} 个会话`
+                  }
                   onPress={() => {
-                    onSelectProject(proj.name);
+                    onSelectProject(projectItemToScope(proj));
                     onDismiss();
                   }}
                   style={({ pressed }) => [
@@ -165,16 +183,49 @@ export const MobileProjectPickerSheet = memo(function MobileProjectPickerSheet({
                     </Text>
                   </View>
                   <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                    <Text
-                      numberOfLines={1}
-                      style={{
-                        fontFamily: selected ? fonts.bodyBold : fonts.bodySemi,
-                        fontSize: 14,
-                        color: selected ? p.accentText : p.ink,
-                      }}
-                    >
-                      {proj.name}
-                    </Text>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          flexShrink: 1,
+                          minWidth: 0,
+                          fontFamily: selected ? fonts.bodyBold : fonts.bodySemi,
+                          fontSize: 14,
+                          color: selected ? p.accentText : p.ink,
+                        }}
+                      >
+                        {proj.name}
+                      </Text>
+                      {proj.duplicateAcrossDevices && proj.deviceName ? (
+                        <View
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 3,
+                            paddingHorizontal: 6,
+                            paddingVertical: 1.5,
+                            borderRadius: radius.pill,
+                            backgroundColor: selected ? p.surface : p.surface3,
+                            borderWidth: StyleSheet.hairlineWidth,
+                            borderColor: selected ? p.accentBorder : p.divider,
+                            flexShrink: 0,
+                          }}
+                        >
+                          <MaterialCommunityIcons name="laptop" size={11} color={selected ? p.accentText : p.muted} />
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              maxWidth: 96,
+                              fontFamily: fonts.bodySemi,
+                              fontSize: 11,
+                              color: selected ? p.accentText : p.ink,
+                            }}
+                          >
+                            {proj.deviceName}
+                          </Text>
+                        </View>
+                      ) : null}
+                    </View>
                     {subParts.length > 0 ? (
                       <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.muted }}>
                         {subParts.join(" · ")}
@@ -328,7 +379,7 @@ export const MobileActiveProjectChip = memo(function MobileActiveProjectChip({
           })}
         >
           <MaterialCommunityIcons name="folder-outline" size={13} color={p.accentText} />
-          <Text numberOfLines={1} style={{ maxWidth: 160, fontFamily: fonts.bodySemi, fontSize: 12, color: p.accentText }}>
+          <Text numberOfLines={1} style={{ maxWidth: 210, fontFamily: fonts.bodySemi, fontSize: 12, color: p.accentText }}>
             {projectName} ({sessionCount})
           </Text>
         </Pressable>

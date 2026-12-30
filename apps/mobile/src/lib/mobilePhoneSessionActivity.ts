@@ -49,13 +49,16 @@ export function recordPhoneSessionView(key: string) {
   if (ctx) visits.session(ctx, key, Date.now());
 }
 
+export function recordPhoneProjectVisit(name: string | null) {
+  if (!name) return;
+  const ctx = observePair();
+  if (ctx) visits.project(ctx, name, Date.now());
+}
+
 export function usePhoneProjectFilter() {
   const [space, setSpace] = useState<string | null>(null);
   const select = useCallback((name: string | null) => {
-    if (name && name !== space) {
-      const ctx = observePair();
-      if (ctx) visits.project(ctx, name, Date.now());
-    }
+    if (name && name !== space) recordPhoneProjectVisit(name);
     setSpace(name);
   }, [space]);
   return [space, select] as const;

@@ -1,10 +1,11 @@
 /**
- * Pure session filtering, completed-state ("已完成"), project directory, row subtitle,
- * and smart collapse helpers for H5 / HarmonyOS mobile sessions views.
+ * Pure session filtering, completed-state ("已完成"), cross-device project directory
+ * disambiguation, per-server persisted locator state, row subtitle, and smart collapse
+ * helpers for H5 / HarmonyOS mobile sessions views.
  */
 import { sessionPreview, type Agent, type AgentStatus, type Device } from "@herdr-pocket/protocol";
 import { promptStatus } from "../lib/agentPromptEvidence";
-import { agentSpace, agentTitle } from "../lib/store";
+import { agentSpace, agentTitle, settingsStore } from "../lib/store";
 
 /** Total-session threshold at which idle/offline rows default-collapse when active sessions exist. */
 export const AUTO_COLLAPSE_IDLE_THRESHOLD = 12;
@@ -12,10 +13,27 @@ export const AUTO_COLLAPSE_IDLE_THRESHOLD = 12;
 export const AUTO_COLLAPSE_SPACE_COUNT_THRESHOLD = 6;
 /** Total-session threshold for enabling default quiet-space collapsing in space directory mode. */
 export const AUTO_COLLAPSE_SPACE_TOTAL_THRESHOLD = 15;
+/** LocalStorage prefix for per-server persisted mobile locator state. */
+export const MOBILE_LOCATOR_STATE_STORAGE_PREFIX = "herdr-pocket-h5-locator-state:v1:";
 
 export type SessionGroupKind = "blocked" | "working" | "done" | "idle" | "offline";
 
+export interface MobileProjectSelection {
+  readonly space: string;
+  readonly deviceId: string | null;
+}
+
+export interface PersistedMobileLocatorState {
+  readonly spaceFilter: string | null;
+  readonly spaceDeviceId: string | null;
+  readonly doneOnly: boolean;
+  readonly activeOnly: boolean;
+  readonly groupMode: "space" | "status";
+}
+
 export interface SpaceFilterChipSummary {
+  /** Stable unique locator id (`${deviceId}\u0000${space}`). */
+  readonly id: string;
   readonly space: string;
   readonly count: number;
   readonly blocked: number;
@@ -23,7 +41,10 @@ export interface SpaceFilterChipSummary {
   readonly done: number;
   readonly unreadDone: number;
   readonly deviceId: string;
+  readonly deviceName: string;
   readonly deviceNames: readonly string[];
+  /** True when the same space name appears on >= 2 distinct hosts in the current scope. */
+  readonly duplicateAcrossDevices: boolean;
   readonly repoHint?: string;
   readonly lastActiveAt: number;
 }
@@ -50,6 +71,110 @@ export interface SessionCountSummary {
   readonly blocked: number;
   readonly working: number;
   readonly done: number;
+}
+
+const DEFAULT_LOCATOR_STATE: PersistedMobileLocatorState = Object.freeze({
+  spaceFilter: null,
+  spaceDeviceId: null,
+  doneOnly: false,
+  activeOnly: false,
+  groupMode: "space",
+});
+const locatorMemory = new Map<string, PersistedMobileLocatorState>();
+
+export function normalizeMobileLocatorScope(serverOverride?: string | null): string {
+  const raw =
+    serverOverride !== undefined ? serverOverride ?? "" : settingsStore.get()?.server ?? "";
+  return raw.trim().replace(/\/+$/, "") || "default";
+}
+
+function locatorStorageKey(scope: string): string {
+  return `${MOBILE_LOCATOR_STATE_STORAGE_PREFIX}${scope}`;
+}
+
+function sanitizeLocatorState(value: unknown): PersistedMobileLocatorState {
+  if (!value || typeof value !== "object") return DEFAULT_LOCATOR_STATE;
+  const rec = value as Record<string, unknown>;
+  const spaceFilter = typeof rec.spaceFilter === "string" && rec.spaceFilter.trim() ? rec.spaceFilter.trim() : null;
+  const spaceDeviceId =
+    spaceFilter && typeof rec.spaceDeviceId === "string" && rec.spaceDeviceId.trim()
+      ? rec.spaceDeviceId.trim()
+      : null;
+  const doneOnly = rec.doneOnly === true;
+  const activeOnly = !doneOnly && rec.activeOnly === true;
+  const groupMode = rec.groupMode === "status" ? "status" : "space";
+  return { spaceFilter, spaceDeviceId, doneOnly, activeOnly, groupMode };
+}
+
+export function loadPersistedMobileLocatorState(
+  serverOverride?: string | null,
+): PersistedMobileLocatorState {
+  const scope = normalizeMobileLocatorScope(serverOverride);
+  try {
+    if (typeof localStorage !== "undefined") {
+      const raw = localStorage.getItem(locatorStorageKey(scope));
+      if (raw) {
+        const parsed = sanitizeLocatorState(JSON.parse(raw));
+        locatorMemory.set(scope, parsed);
+        return parsed;
+      }
+    }
+  } catch {
+    // Fall back to in-memory copy on restricted storage or malformed JSON.
+  }
+  return locatorMemory.get(scope) ?? DEFAULT_LOCATOR_STATE;
+}
+
+export function savePersistedMobileLocatorState(
+  serverOverride: string | null | undefined,
+  state: PersistedMobileLocatorState,
+): void {
+  const scope = normalizeMobileLocatorScope(serverOverride);
+  const clean = sanitizeLocatorState(state);
+  locatorMemory.set(scope, clean);
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(locatorStorageKey(scope), JSON.stringify(clean));
+    }
+  } catch {
+    // Gracefully swallow QuotaExceededError / private-mode storage errors.
+  }
+}
+
+export function resetPersistedMobileLocatorMemoryForTests(): void {
+  locatorMemory.clear();
+}
+
+export function resolveActiveProjectSelection(
+  selection: MobileProjectSelection | null,
+  projects: readonly ProjectDirectoryEntry[],
+): ProjectDirectoryEntry | null {
+  if (!selection) return null;
+  if (selection.deviceId) {
+    return (
+      projects.find((p) => p.space === selection.space && p.deviceId === selection.deviceId) ??
+      null
+    );
+  }
+  const matches = projects.filter((p) => p.space === selection.space);
+  return matches.length === 1 ? matches[0]! : null;
+}
+
+export function matchesMobileProjectSelection(
+  agent: Agent,
+  selection: MobileProjectSelection | null,
+): boolean {
+  if (!selection) return true;
+  if (agentSpace(agent) !== selection.space) return false;
+  if (selection.deviceId && agent.deviceId !== selection.deviceId) return false;
+  return true;
+}
+
+export function formatMobileProjectLabel(entry: ProjectDirectoryEntry | null): string | null {
+  if (!entry) return null;
+  return entry.duplicateAcrossDevices && entry.deviceName
+    ? `${entry.space} · ${entry.deviceName}`
+    : entry.space;
 }
 
 /** Extracts the tab/pane segment after `" / "` in `agent.where` (e.g. `"proj / 酒馆"` -> `"酒馆"`). */
@@ -200,22 +325,40 @@ function agentActivityTs(a: Agent): number {
 
 /**
  * Builds the sorted project directory (`blocked > working > done > recent`).
- * Optional `query` filters by project name, directory hint, or host name.
+ * When the same space name exists on >= 2 distinct devices, splits it into
+ * independent `(deviceId, space)` entries with `duplicateAcrossDevices: true`
+ * so users never mix or mis-send across devices sharing a project name.
  */
 export function buildProjectDirectory(
   agents: readonly Agent[],
   devices: Record<string, Device>,
   query?: string,
 ): ProjectDirectoryEntry[] {
-  const bySpace = new Map<
+  const devicesPerSpace = new Map<string, Set<string>>();
+  for (const agent of agents) {
+    const space = agentSpace(agent);
+    if (!space) continue;
+    let set = devicesPerSpace.get(space);
+    if (!set) {
+      set = new Set<string>();
+      devicesPerSpace.set(space, set);
+    }
+    set.add(agent.deviceId);
+  }
+
+  const buckets = new Map<
     string,
     {
+      id: string;
+      space: string;
+      deviceId: string;
+      deviceName: string;
+      duplicateAcrossDevices: boolean;
       count: number;
       blocked: number;
       working: number;
       done: number;
       unreadDone: number;
-      deviceId: string;
       deviceNames: Set<string>;
       repoHint?: string;
       repoHintTs: number;
@@ -227,15 +370,22 @@ export function buildProjectDirectory(
   for (const agent of agents) {
     const space = agentSpace(agent);
     if (!space) continue;
+    const duplicateAcrossDevices = (devicesPerSpace.get(space)?.size ?? 0) > 1;
+    const id = `${agent.deviceId}\u0000${space}`;
+    const bucketKey = duplicateAcrossDevices ? id : space;
     const ts = agentActivityTs(agent);
     const devName = devices[agent.deviceId]?.name ?? agent.deviceId;
-    const entry = bySpace.get(space) ?? {
+    const entry = buckets.get(bucketKey) ?? {
+      id,
+      space,
+      deviceId: agent.deviceId,
+      deviceName: devName,
+      duplicateAcrossDevices,
       count: 0,
       blocked: 0,
       working: 0,
       done: 0,
       unreadDone: 0,
-      deviceId: agent.deviceId,
       deviceNames: new Set<string>(),
       repoHint: undefined,
       repoHintTs: -1,
@@ -246,7 +396,11 @@ export function buildProjectDirectory(
     if (devName) entry.deviceNames.add(devName);
     if (ts >= entry.lastActiveAt) {
       entry.lastActiveAt = ts;
-      entry.deviceId = agent.deviceId;
+      if (!duplicateAcrossDevices) {
+        entry.deviceId = agent.deviceId;
+        entry.deviceName = devName;
+        entry.id = id;
+      }
     }
     const rawGroup = classifySessionGroup(agent, devices);
     const displayGroup = classifyDisplaySessionGroup(agent, devices);
@@ -264,49 +418,49 @@ export function buildProjectDirectory(
         entry.repoHint = shortCwd;
       }
     }
-    bySpace.set(space, entry);
+    buckets.set(bucketKey, entry);
   }
 
   const q = (query ?? "").trim().toLowerCase();
-  const list: Array<{ item: ProjectDirectoryEntry; cwds: Set<string> }> = [];
-  for (const [space, info] of bySpace.entries()) {
+  const out: ProjectDirectoryEntry[] = [];
+  for (const info of buckets.values()) {
     const deviceNames = [...info.deviceNames].sort((a, b) => a.localeCompare(b));
     if (q) {
       const matched =
-        space.toLowerCase().includes(q) ||
+        info.space.toLowerCase().includes(q) ||
+        info.deviceName.toLowerCase().includes(q) ||
         (info.repoHint?.toLowerCase().includes(q) ?? false) ||
         deviceNames.some((n) => n.toLowerCase().includes(q)) ||
         [...info.cwds].some((c) => c.includes(q));
       if (!matched) continue;
     }
-    list.push({
-      cwds: info.cwds,
-      item: {
-        space,
-        count: info.count,
-        blocked: info.blocked,
-        working: info.working,
-        done: info.done,
-        unreadDone: info.unreadDone,
-        deviceId: info.deviceId,
-        deviceNames,
-        repoHint: info.repoHint,
-        lastActiveAt: info.lastActiveAt,
-      },
+    out.push({
+      id: info.id,
+      space: info.space,
+      count: info.count,
+      blocked: info.blocked,
+      working: info.working,
+      done: info.done,
+      unreadDone: info.unreadDone,
+      deviceId: info.deviceId,
+      deviceName: info.deviceName,
+      deviceNames,
+      duplicateAcrossDevices: info.duplicateAcrossDevices,
+      repoHint: info.repoHint,
+      lastActiveAt: info.lastActiveAt,
     });
   }
 
-  return list
-    .map((x) => x.item)
-    .sort(
-      (a, b) =>
-        b.blocked - a.blocked ||
-        b.working - a.working ||
-        b.done - a.done ||
-        b.lastActiveAt - a.lastActiveAt ||
-        b.count - a.count ||
-        a.space.localeCompare(b.space),
-    );
+  return out.sort(
+    (a, b) =>
+      b.blocked - a.blocked ||
+      b.working - a.working ||
+      b.done - a.done ||
+      b.lastActiveAt - a.lastActiveAt ||
+      b.count - a.count ||
+      a.space.localeCompare(b.space) ||
+      a.deviceName.localeCompare(b.deviceName),
+  );
 }
 
 export function buildSpaceFilterChips(

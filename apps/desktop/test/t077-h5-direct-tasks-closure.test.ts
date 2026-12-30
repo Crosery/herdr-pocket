@@ -483,7 +483,34 @@ describe("T-33 H5 Direct Tasks Closure", () => {
     });
 
     const origin = `http://127.0.0.1:${port}`;
+    const waitForAcrossNavigation = async (predicateJs: string, timeoutMs = 20_000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        try {
+          if (await page.evalJson(`Boolean(${predicateJs})`)) return;
+        } catch {
+          // Ignore transient "Execution context was destroyed" while navigation commits.
+        }
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      throw new Error(`Timed out waiting after navigation for: ${predicateJs}`);
+    };
+    const reloadAndWait = async (readyExpr: string) => {
+      await page.evalJson(`window.__t33PreReload = true`);
+      await page.send("Page.reload", { ignoreCache: true });
+      await waitForAcrossNavigation(`!window.__t33PreReload && (${readyExpr})`);
+    };
+    const navigateAndWait = async (url: string, readyExpr: string) => {
+      try {
+        await page.evalJson(`window.__t33PreNav = true`);
+      } catch {
+        // Initial about:blank may not have a script context yet.
+      }
+      await page.send("Page.navigate", { url });
+      await waitForAcrossNavigation(`!window.__t33PreNav && (${readyExpr})`);
+    };
     const typeComposer = async (text: string) => {
+      await page.waitFor("!!document.querySelector('textarea')");
       await page.evalJson(`(function(v){
         const el = document.querySelector('textarea');
         if (!el) throw new Error('missing composer textarea');
@@ -510,7 +537,7 @@ describe("T-33 H5 Direct Tasks Closure", () => {
     });
     await page.setViewport(390, 844);
     await page.send("Page.navigate", { url: `${origin}/?mode=h5&theme=dark` });
-    await page.waitFor("window.__t33Ready === true && !!document.querySelector('[data-testid=\"mobile-open-tasks-btn\"]')");
+    await page.waitFor("window.__t33Ready === true && !!document.querySelector('[data-testid=\"mobile-open-tasks-btn\"]') && !!document.querySelector('textarea')");
 
     // 1. Capture a quick task via "记任务" (0 LLM calls).
     await typeComposer("整理门店复盘 P0");
@@ -532,8 +559,7 @@ describe("T-33 H5 Direct Tasks Closure", () => {
         if (k.startsWith("herdr-pocket-task-board-v1")) localStorage.removeItem(k);
       }
     })()`);
-    await page.send("Page.reload", { ignoreCache: true });
-    await page.waitFor("window.__t33Ready === true && !!document.querySelector('[data-testid=\"mobile-open-tasks-btn\"]')");
+    await reloadAndWait("window.__t33Ready === true && !!document.querySelector('[data-testid=\"mobile-open-tasks-btn\"]') && !!document.querySelector('textarea')");
 
     // 3. Preserve an unsent draft in the composer & audit header at 390x844 Dark.
     const unsentDraft = "还没发出去的复盘补充草稿";
@@ -662,8 +688,10 @@ describe("T-33 H5 Direct Tasks Closure", () => {
 
     // --- Scenario B: 320x680 Light ---
     await page.setViewport(320, 680);
-    await page.send("Page.navigate", { url: `${origin}/?mode=h5&theme=light` });
-    await page.waitFor("window.__t33Ready === true && !!document.querySelector('[data-testid=\"mobile-open-tasks-btn\"]')");
+    await navigateAndWait(
+      `${origin}/?mode=h5&theme=light`,
+      "window.__t33Ready === true && !!document.querySelector('[data-testid=\"mobile-open-tasks-btn\"]')",
+    );
     const header320 = await page.evalJson(`${AUDIT_VISIBLE_CONTROLS_EXPR}(".assistant-pane-header")`);
     assert.equal(header320.found, true);
     assert.deepEqual(header320.clipped, [], `320x680 header clipped: ${JSON.stringify(header320)}`);
@@ -684,8 +712,10 @@ describe("T-33 H5 Direct Tasks Closure", () => {
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     });
     await page.setViewport(1440, 900);
-    await page.send("Page.navigate", { url: `${origin}/?mode=desktop&theme=light` });
-    await page.waitFor(`window.__t33Ready === true && (document.body.textContent || "").includes("整理门店复盘")`);
+    await navigateAndWait(
+      `${origin}/?mode=desktop&theme=light`,
+      `window.__t33Ready === true && (document.body.textContent || "").includes("整理门店复盘")`,
+    );
     assert.equal(
       await page.evalJson(`!!document.querySelector('[data-testid="mobile-open-tasks-btn"]')`),
       false,
@@ -700,8 +730,10 @@ describe("T-33 H5 Direct Tasks Closure", () => {
 
     // --- Scenario D: Zero-Model Ready=false H5 (`390x844` Dark) — Send ↑ & Enter work for `/task` & `记…任务：` while ordinary chat stays disabled ---
     await page.setViewport(390, 844);
-    await page.send("Page.navigate", { url: `${origin}/?mode=h5&theme=dark&ready=0` });
-    await page.waitFor("window.__t33Ready === true && !!document.querySelector('textarea')");
+    await navigateAndWait(
+      `${origin}/?mode=h5&theme=dark&ready=0`,
+      "window.__t33Ready === true && !!document.querySelector('textarea')",
+    );
 
     const setComposerVal = async (val: string) => {
       await page.evalJson(`(function(){

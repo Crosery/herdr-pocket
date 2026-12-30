@@ -7,7 +7,8 @@
  * so edit-mode Back always auto-saves cleanly before dismissing.
  */
 import { memo, useCallback, useMemo, useRef } from "react";
-import { Modal, StyleSheet, View } from "react-native";
+import * as ReactNative from "react-native";
+import { StyleSheet, View } from "react-native";
 import * as safeArea from "react-native-safe-area-context";
 import {
   resolveMobilePhoneAppearance,
@@ -61,31 +62,36 @@ export const MobileStandaloneMemoModal = memo(function MobileStandaloneMemoModal
   }, [onDismiss]);
 
   if (!visible) return null;
+  const ModalComp = (ReactNative as { Modal?: typeof ReactNative.Modal }).Modal;
+  const content = (
+    <View
+      testID="mobile-standalone-memo-modal"
+      style={[styles.root, { backgroundColor: p.page, paddingTop: insets.top, paddingBottom: insets.bottom }]}
+    >
+      <View style={styles.body}>
+        <MobilePhoneMemoTab
+          assistantId={assistantId}
+          assistantName={assistantName}
+          skin={skin}
+          fetchImpl={fetchImpl}
+          onBackToPhone={onDismiss}
+          onOpenAdvancedMemories={onOpenAdvancedMemories}
+          onStatusHint={onStatusHint}
+          onRegisterBackHandler={(fn) => { childBackRef.current = fn; }}
+        />
+      </View>
+    </View>
+  );
+  if (!ModalComp) return content;
   return (
-    <Modal
+    <ModalComp
       visible={visible}
       animationType="slide"
       presentationStyle="pageSheet"
       onRequestClose={handleRequestClose}
     >
-      <View
-        testID="mobile-standalone-memo-modal"
-        style={[styles.root, { backgroundColor: p.page, paddingTop: insets.top, paddingBottom: insets.bottom }]}
-      >
-        <View style={styles.body}>
-          <MobilePhoneMemoTab
-            assistantId={assistantId}
-            assistantName={assistantName}
-            skin={skin}
-            fetchImpl={fetchImpl}
-            onBackToPhone={onDismiss}
-            onOpenAdvancedMemories={onOpenAdvancedMemories}
-            onStatusHint={onStatusHint}
-            onRegisterBackHandler={(fn) => { childBackRef.current = fn; }}
-          />
-        </View>
-      </View>
-    </Modal>
+      {content}
+    </ModalComp>
   );
 });
 
