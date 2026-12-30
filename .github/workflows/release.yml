@@ -26,10 +26,10 @@ on:
         required: false
         default: auto
       upload_testflight:
-        description: Explicit opt-in to sign iOS IPA and upload to TestFlight (default false to prevent high-frequency upload throttling)
+        description: Sign iOS IPA and upload to TestFlight (default true on releases; set false to skip)
         required: false
         type: boolean
-        default: false
+        default: true
   workflow_call:
     inputs:
       tag:
@@ -42,10 +42,10 @@ on:
         type: string
         default: auto
       upload_testflight:
-        description: Explicit opt-in to sign iOS IPA and upload to TestFlight (default false to prevent high-frequency upload throttling)
+        description: Sign iOS IPA and upload to TestFlight (default true; set false to skip)
         required: false
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
@@ -119,8 +119,43 @@ jobs:
           path: prev-manifest.json
           if-no-files-found: ignore
 
-  bundle:
+  gate:
+    name: Core CI release gate
     needs: meta
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+          fetch-depth: 0
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm --filter @herdr-pocket/protocol test
+      - run: pnpm --filter @herdr-pocket/relay test
+      - run: pnpm --filter @herdr-pocket/hostd test
+      - run: pnpm --filter @herdr-pocket/update test
+      - run: node --test tests/contracts/*.test.ts
+      - run: node --test tests/guardrails/*.test.ts
+      - run: node --test tests/bugs/issue98-linux-webkit-working-cpu-and-malloc-bugs.test.ts
+      - run: node scripts/verify/hygiene.mjs
+      - name: Desktop typecheck
+        working-directory: apps/desktop
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+      - name: Mobile typecheck
+        working-directory: apps/mobile
+        run: |
+          pnpm install --frozen-lockfile --ignore-workspace
+          pnpm typecheck
+
+  bundle:
+    needs: [meta, gate]
     if: needs.meta.outputs.build_bundle == 'true'
     runs-on: ubuntu-latest
     env:
@@ -136,10 +171,6 @@ jobs:
           cache: pnpm
       - run: node scripts/set-version.mjs "$VERSION"
       - run: pnpm install --frozen-lockfile
-      - run: pnpm typecheck
-      - run: pnpm --filter @herdr-pocket/relay test
-      - run: pnpm --filter @herdr-pocket/hostd test
-      - run: pnpm --filter @herdr-pocket/update test
       - run: scripts/pack-release.sh dist
       - uses: actions/upload-artifact@v7
         with:
@@ -148,7 +179,7 @@ jobs:
           if-no-files-found: error
 
   image:
-    needs: meta
+    needs: [meta, gate]
     if: needs.meta.outputs.build_image == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -192,7 +223,7 @@ jobs:
           cache-to: type=gha,mode=max
 
   android:
-    needs: meta
+    needs: [meta, gate]
     if: needs.meta.outputs.build_android == 'true'
     runs-on: ubuntu-latest
     env:
@@ -302,9 +333,11 @@ jobs:
           done
           rm -rf "$dex_dir" "$dex_classes"
           {
-            echo "### APK signer"
+            echo "### APK signer & ABI breakdown"
             echo '```'
             grep -E "(Verified using v[123]|certificate (DN|SHA-256 digest):)" <<<"$certs" | sed -E 's/^.*certificate /certificate /' | sort -u || true
+            ls -lh "$apk"
+            unzip -l "$apk" 'lib/*' 2>/dev/null | awk '/lib\// { split($4, p, "/"); sz[p[2]] += $1; cnt[p[2]] += 1 } END { for (a in sz) printf "ABI %-12s %3d libs  %.2f MiB\n", a, cnt[a], sz[a] / 1048576 }' | sort || true
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           rm -f "$RUNNER_TEMP/release.jks"
@@ -315,7 +348,7 @@ jobs:
           if-no-files-found: error
 
   ios:
-    needs: meta
+    needs: [meta, gate]
     if: needs.meta.outputs.build_ios == 'true'
     runs-on: macos-26
     timeout-minutes: 75
@@ -367,8 +400,13 @@ jobs:
           codesign --force --sign - --timestamp=none "$app_dst"
           codesign -dv "$app_dst" 2>&1 | grep -E "^(Identifier|Signature)"
           (cd "$RUNNER_TEMP/ipa" && ditto -c -k --sequesterRsrc --keepParent Payload "$GITHUB_WORKSPACE/dist/herdr-pocket-$VERSION-ios-arm64.ipa")
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ios
+          path: dist/herdr-pocket-${{ needs.meta.outputs.version }}-ios-arm64.ipa
+          if-no-files-found: error
       - name: Sign and upload to TestFlight
-        if: inputs.upload_testflight == true || inputs.upload_testflight == 'true'
+        if: github.event_name == 'push' || inputs.upload_testflight == true || inputs.upload_testflight == 'true'
         env:
           IOS_DISTRIBUTION_P12_BASE64: ${{ secrets.IOS_DISTRIBUTION_P12_BASE64 }}
           IOS_DISTRIBUTION_P12_PASSWORD: ${{ secrets.IOS_DISTRIBUTION_P12_PASSWORD }}
@@ -378,20 +416,16 @@ jobs:
           IOS_ASC_ISSUER_ID: ${{ secrets.IOS_ASC_ISSUER_ID }}
           IOS_ASC_KEY_SUBJECT: ${{ secrets.IOS_ASC_KEY_SUBJECT }}
           IOS_APP_APPLE_ID: ${{ secrets.IOS_APP_APPLE_ID }}
+          IOS_BUILD_NUMBER_SUFFIX: "${{ github.run_number }}.${{ github.run_attempt }}"
         run: |
           if [ -z "$IOS_DISTRIBUTION_P12_BASE64" ] || [ -z "$IOS_DISTRIBUTION_P12_PASSWORD" ] || [ -z "$IOS_PROVISIONING_PROFILE_BASE64" ] || [ -z "$IOS_ASC_API_KEY" ] || [ -z "$IOS_ASC_KEY_ID" ] || [ -z "$IOS_ASC_ISSUER_ID" ]; then
             echo "::notice::IOS_* TestFlight secrets not fully configured; skipping TestFlight upload (unsigned sideload IPA still published)."
             exit 0
           fi
           bash scripts/ios-sign-and-upload.sh --app "$IOS_ARCHIVE_APP_PATH" --upload
-      - uses: actions/upload-artifact@v7
-        with:
-          name: ios
-          path: dist/herdr-pocket-${{ needs.meta.outputs.version }}-ios-arm64.ipa
-          if-no-files-found: error
 
   harmony:
-    needs: meta
+    needs: [meta, gate]
     if: needs.meta.outputs.build_harmony == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -444,7 +478,7 @@ jobs:
           if-no-files-found: error
 
   desktop:
-    needs: meta
+    needs: [meta, gate]
     if: needs.meta.outputs.build_desktop == 'true'
     timeout-minutes: 45
     strategy:
@@ -717,10 +751,11 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [meta, bundle, image, android, ios, harmony, desktop]
+    needs: [meta, gate, bundle, image, android, ios, harmony, desktop]
     if: >-
       always() &&
       needs.meta.result == 'success' &&
+      needs.gate.result == 'success' &&
       (needs.bundle.result == 'success' || needs.bundle.result == 'skipped') &&
       (needs.image.result == 'success' || needs.image.result == 'skipped') &&
       (needs.android.result == 'success' || needs.android.result == 'skipped') &&

@@ -122,6 +122,7 @@ jobs:
           IOS_ASC_KEY_SUBJECT: ${{ secrets.IOS_ASC_KEY_SUBJECT }}
           IOS_APP_APPLE_ID: ${{ secrets.IOS_APP_APPLE_ID }}
           IOS_TESTFLIGHT_WAIT: ${{ inputs.wait && 'true' || 'false' }}
+          IOS_BUILD_NUMBER_SUFFIX: "${{ github.run_number }}.${{ github.run_attempt }}"
           DRY_RUN: ${{ inputs.dry_run && 'true' || 'false' }}
         run: |
           args=()

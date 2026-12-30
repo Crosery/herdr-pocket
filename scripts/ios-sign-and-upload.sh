@@ -27,6 +27,7 @@ Optional environment variables:
   IOS_ASC_KEY_SUBJECT               Set to "user" for Individual API Keys (ApiKey_<ID>.p8)
   IOS_APP_APPLE_ID                  Numeric Apple ID of the App (uses modern altool --upload-package)
   IOS_TESTFLIGHT_WAIT               "true" to wait for Apple build processing (requires IOS_APP_APPLE_ID)
+  IOS_BUILD_NUMBER_SUFFIX           Optional monotonic numeric suffix (e.g. "<run_number>.<run_attempt>") appended to single-integer CFBundleVersion to prevent Apple 409 duplicate rejections on re-runs
 EOF
 }
 
@@ -67,6 +68,12 @@ normalize_app_bundle_versions() {
   raw_build=$(plutil -extract CFBundleVersion raw -o - "$info_plist")
   norm_short=$(normalize_ios_short_version "$raw_short")
   norm_build=$(validate_ios_bundle_version "$raw_build")
+
+  if [ -n "${IOS_BUILD_NUMBER_SUFFIX:-}" ] && [[ "$norm_build" =~ ^[0-9]+$ ]]; then
+    norm_build=$(validate_ios_bundle_version "${norm_build}.${IOS_BUILD_NUMBER_SUFFIX}")
+    plutil -replace CFBundleVersion -string "$norm_build" "$info_plist"
+    echo "Appended monotonic TestFlight build suffix: $raw_build -> $norm_build"
+  fi
 
   if [ "$norm_short" != "$raw_short" ]; then
     plutil -replace CFBundleShortVersionString -string "$norm_short" "$info_plist"
@@ -433,7 +440,7 @@ if [ "$DO_UPLOAD" = "true" ] || [ "$DO_VALIDATE_ONLY" = "true" ]; then
         break
       fi
       # Never retry hard rejections (rate limit, duplicate build, invalid auth, bundle validation).
-      if grep -qE "ITMS-90382|ITMS-90189|ITMS-90062|ITMS-90060|ITMS-90059|AuthenticationFailure|401|403|Redundant Binary Upload" "$LOG_FILE"; then
+      if grep -qE "ITMS-90382|ITMS-90189|ITMS-90062|ITMS-90060|ITMS-90059|ENTITY_ERROR\.ATTRIBUTE\.INVALID\.DUPLICATE|-19232|AuthenticationFailure|401|403|Redundant Binary Upload" "$LOG_FILE"; then
         echo "::error::App Store Connect rejected upload (non-retryable); check log above" >&2
         exit 1
       fi
