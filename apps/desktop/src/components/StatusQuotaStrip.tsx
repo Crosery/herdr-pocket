@@ -32,6 +32,7 @@ import {
   type StatusChipWindowSummary,
 } from "@herdr-pocket/protocol";
 import { ModelBrandIcon } from "./ModelBrandIcon";
+import { QuotaQuickSwitchSection } from "./QuotaQuickSwitchSection";
 import { SpendOverviewPanel, formatSpendUsd } from "./SpendOverviewPanel";
 import {
   PocketButton,
@@ -1303,6 +1304,7 @@ function QuotaOverviewPopover({
                           );
                         })}
                       </div>
+                      <QuotaQuickSwitchSection group={group} hosts={hosts} selectedHostId={effectiveSelectedHostId} countdownNowMs={countdownNowMs} />
                     </section>
                   );
                 })}

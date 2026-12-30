@@ -3631,6 +3631,38 @@ html[data-app-focused="false"] .effort-cosmic-star,
   word-break: break-word;
 }
 
+.t3-error-card-backup-hint {
+  color: var(--muted);
+  font-size: calc(11.5px * var(--ts, 1));
+  line-height: 1.4;
+}
+
+.t3-error-card.is-auto-switching {
+  padding: 7px 10px;
+  border-color: var(--divider);
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+.t3-error-card-calm-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: calc(12px * var(--ts, 1));
+}
+
+.t3-error-card-calm-row > span {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.t3-blocked-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
 .t3-blocked-acts {
   display: inline-flex;
   align-items: center;

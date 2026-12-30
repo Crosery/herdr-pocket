@@ -71,6 +71,9 @@ import { beginInstantProgrammaticScroll, clearProgrammaticScrollLatch, computeAs
 import { firstReplyFrame } from "../../../../packages/protocol/src/traceStage.ts";
 import { resolveAssistantTurn } from "../lib/liveTurnPresentation";
 import { buildAssistantActivityGroupRow, describeAssistantBusyStatus, formatLiveElapsedDuration, hasInterleavedThinkingTraceSteps, normalizeLiveFooterLabel, resolveIsAssistantTurnActive } from "../lib/assistantExecProgress";
+import { resolveAssistantTraceRenderMode } from "../lib/assistantTraceSummary";
+import { useCompactTraceStyle } from "../lib/compactTraceMode";
+import { formatComposerClearanceCssValue } from "../lib/composerClearance";
 import { CompactTraceViewport, TraceShimmerText } from "../components/CompactTraceViewport";
 import { InlineImageStrip, type InlineDirectImageItem } from "../components/ChatTimeline";
 import { DropRail } from "../components/DropRail";
@@ -1398,14 +1401,8 @@ function AssistantConversation({
       if (!scroller) return;
       const compEl = composerWrapRef.current;
       if (compEl) {
-        const compH = compEl.getBoundingClientRect().height;
-        if (Number.isFinite(compH) && compH > 0) {
-          const clearancePx = Math.max(36, Math.min(96, Math.round(compH * 0.42 + 16)));
-          const nextVal = `${clearancePx}px`;
-          if (scroller.style.getPropertyValue("--asst-composer-clearance") !== nextVal) {
-            scroller.style.setProperty("--asst-composer-clearance", nextVal);
-          }
-        }
+        const nextVal = formatComposerClearanceCssValue(compEl.getBoundingClientRect().height);
+        if (scroller.style.getPropertyValue("--asst-composer-clearance") !== nextVal) scroller.style.setProperty("--asst-composer-clearance", nextVal);
       }
       if (!hasThread) return;
       if (pinnedToBottomRef.current) {
@@ -1430,6 +1427,7 @@ function AssistantConversation({
     if (col) ro.observe(col);
     if (el) ro.observe(el);
     if (composerWrap) ro.observe(composerWrap);
+    syncLayout();
     return () => {
       if (roRaf !== null && typeof cancelAnimationFrame === "function") {
         cancelAnimationFrame(roRaf);
@@ -2543,14 +2541,15 @@ export function AssistantTurnProgressPreview({
   isTurnActive,
   turnStartedAt,
   busyLabel,
-  onOpenFile, traceScopeKey, traceSurface,
+  onOpenFile, traceScopeKey, traceSurface, quietDefault = false,
 }: {
   item: AssistantItem;
   isTurnActive?: boolean;
   turnStartedAt?: number;
   busyLabel?: string | null;
-  onOpenFile?: (target: string) => void; traceScopeKey?: string; traceSurface?: "assistant" | "collab_bot";
+  onOpenFile?: (target: string) => void; traceScopeKey?: string; traceSurface?: "assistant" | "collab_bot"; quietDefault?: boolean;
 }) {
+  const traceMode = resolveAssistantTraceRenderMode(useCompactTraceStyle(), { quietDefault });
   const effectiveActive = isTurnActive ?? resolveIsAssistantTurnActive(item);
   const hasThinking = Boolean(item.thinking?.trim() || hasInterleavedThinkingTraceSteps(item.traceSteps));
   const hasSteps = Boolean((item.traceSteps?.length ?? 0) > 0 || (item.steps?.length ?? 0) > 0);
@@ -2592,7 +2591,7 @@ export function AssistantTurnProgressPreview({
     <div className="asst-turn-progress-stack" data-testid={hasThinking ? "assistant-thinking-trace" : undefined}>
       <div className={`asst-exec-chain is-chatui${effectiveActive ? " is-running is-live" : ""}`} data-testid="assistant-exec-chain" data-turn-active={effectiveActive ? "1" : "0"}>
         <PocketTraceMotion active={effectiveActive}><CompactTraceViewport
-          mode="deepseek"
+          mode={traceMode} quietSummary={Boolean(quietDefault && traceMode === "t3")}
           row={row}
           groupActive={effectiveActive}
           turnStartedAt={startedAt}
@@ -2904,7 +2903,7 @@ const AssistantBubble = memo(function AssistantBubble({
           item={item}
           isTurnActive={activeTurn && !hasText}
           turnStartedAt={turnStartedAt}
-          busyLabel={activeTurn ? busyLabel : null} traceScopeKey={traceScopeKey} traceSurface={traceSurface}
+          busyLabel={activeTurn ? busyLabel : null} traceScopeKey={traceScopeKey} traceSurface={traceSurface} quietDefault
           onOpenFile={handleOpenFile}
         />
       ) : null}

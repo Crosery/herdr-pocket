@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Activity, Check, ChevronDown, ChevronUp, Copy, Cpu, Laptop, Monitor, Plus, Smartphone, Trash2 } from "lucide-react";
+import { Activity, Check, ChevronDown, ChevronRight, ChevronUp, Copy, Cpu, Laptop, Monitor, Plus, Smartphone, Trash2 } from "lucide-react";
 import type { Device, DeviceKind } from "@herdr-pocket/protocol";
 import { EmptyState, PocketBadge, PocketButton, PocketCard, PocketIconButton, PocketModal, fs, useToast } from "../components/PocketUI";
 import { HostMetricsDetailPanel, HostMetricsSummaryStrip, useHostMetricsPoller } from "../components/HostMetricsPanel";
+import { HostRouteDiagnosisPanel } from "../components/HostRouteDiagnosisPanel";
 import { PortalViewerModal } from "../components/PortalViewerModal";
 import { assetUrl, copyToClipboard, isH5Web } from "../lib/bridge";
+import { buildHostConnectionDiagnosis } from "../lib/connectionDiagnosticsModel";
 import { resolveInkSceneArt } from "../lib/assistantAvatarStore";
 import { partitionDevices, type ClassifiedDevice } from "../lib/deviceRole";
 import { useLocalHostDeviceId } from "../lib/fonts";
@@ -40,6 +42,7 @@ export function DevicesView({
   const [inviteOpen, setInviteOpen] = useState(false);
   const [probing, setProbing] = useState(false);
   const [expandedMetricsHostIds, setExpandedMetricsHostIds] = useState<Record<string, boolean>>({});
+  const [expandedDiagHostIds, setExpandedDiagHostIds] = useState<Record<string, boolean>>({});
   const [launchingRemoteHostId, setLaunchingRemoteHostId] = useState<string | null>(null);
   const [remotePortal, setRemotePortal] = useState<{ hostId: string; portalId: string | null } | null>(null);
   useEffect(() => {
@@ -126,6 +129,17 @@ export function DevicesView({
     const latInfo = classifyLatency(shownRtt);
     const metricsEntry = hostReachable || (relayDisconnectedCard && expandedMetricsHostIds[d.id]) ? metricsByHost[d.id] : undefined;
     const metricsExpanded = Boolean((hostReachable || relayDisconnectedCard) && expandedMetricsHostIds[d.id]);
+    const diagExpanded = Boolean(isHost && expandedDiagHostIds[d.id]);
+    const hostDiag = isHost
+      ? buildHostConnectionDiagnosis({
+          device: d,
+          relayLink: link,
+          relayRttMs,
+          directAddr: directMap[d.id],
+          directMeta: directMeta[d.id],
+          hostProbeRttMs: hostProbeRttMs[d.id],
+        })
+      : null;
     const openingRemote = launchingRemoteHostId === d.id;
     return (
       <PocketCard key={d.id}>
@@ -154,14 +168,33 @@ export function DevicesView({
                 )}
               </div>
               <div className="faint device-meta">
-                {[
-                  d.platform,
-                  d.version ? `v${d.version}` : null,
-                  isHost ? `${count} 个 Agent` : item.isCurrentDevice ? item.roleLabel : null,
-                  `最后活动 ${relTime(d.lastSeenAt)}`,
-                ]
-                  .filter(Boolean)
-                  .join(" · ")}
+                <span>
+                  {[
+                    d.platform,
+                    d.version ? `v${d.version}` : null,
+                    isHost ? `${count} 个 Agent` : item.isCurrentDevice ? item.roleLabel : null,
+                    `最后活动 ${relTime(d.lastSeenAt)}`,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </span>
+                {hostDiag ? (
+                  <button
+                    type="button"
+                    className="hrd-inline-toggle"
+                    data-testid="device-route-diagnosis-toggle"
+                    data-host-id={d.id}
+                    aria-expanded={diagExpanded}
+                    onClick={() => setExpandedDiagHostIds((prev) => ({ ...prev, [d.id]: !prev[d.id] }))}
+                  >
+                    <span>
+                      {hostDiag.activeRouteLabel}
+                      {typeof hostDiag.activeRttMs === "number" ? ` · ${hostDiag.activeRttMs}ms` : ""}
+                      {" · 链路与诊断"}
+                    </span>
+                    {diagExpanded ? <ChevronDown size={12} aria-hidden="true" /> : <ChevronRight size={12} aria-hidden="true" />}
+                  </button>
+                ) : null}
               </div>
               {hostReachable ? <HostMetricsSummaryStrip entry={metricsEntry} /> : null}
             </div>
@@ -209,6 +242,7 @@ export function DevicesView({
               onRefresh={() => refreshHostMetrics(d.id)}
             />
           ) : null}
+          {diagExpanded && hostDiag ? <HostRouteDiagnosisPanel diagnosis={hostDiag} /> : null}
         </div>
       </PocketCard>
     );

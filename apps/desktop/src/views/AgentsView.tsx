@@ -3,6 +3,7 @@ import { canInterruptFocused } from "../lib/interactionScope";
 import { isSplitMotionActive } from "../shell/splitMotion";
 import { openSettingsFrame } from "../shell/shellStore";
 import { ChatAgentErrorCard } from "../components/ChatAgentErrorCard";
+import { useAgentQuotaRecoveryCardProps } from "../components/QuotaQuickSwitchSection";
 import { acknowledgeAgentAttention } from "../lib/attentionCenter";
 import { subscribeSecondTick } from "../lib/energyClock";
 import { resolveChatCtrlCDomContext, shouldForwardChatCtrlC } from "../lib/chatCtrlC";
@@ -736,6 +737,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   visible?: boolean;
 }) {
   const toast = useToast();
+  const quotaErrorRecoveryProps = useAgentQuotaRecoveryCardProps(agent);
   const localHostId = useLocalHostDeviceId();
   const hostOnline = liveStore.use((s) => s.devices[agent.deviceId]?.online ?? true);
   // Primitive key keeps `hostSources` referentially stable across device heartbeat snapshots
@@ -6500,6 +6502,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
               onRetry={() => submitComposerRef.current("继续")}
               onOpenTerminal={() => selectMode("term")}
               onOpenQuotas={() => openSettingsFrame("quotas")}
+              {...quotaErrorRecoveryProps}
             />
           ) : canShowPendingResponse(inputStatus, Boolean(hasSending || reconciled.awaitingReply)) ? (
             <div className="t3-working-row" role="status" aria-live="polite">

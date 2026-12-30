@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Activity, Coins, Cpu, Monitor } from "lucide-react";
 import { sanitizePlausibleModelId, type Agent, type Device } from "@herdr-pocket/protocol";
@@ -8,6 +8,7 @@ import { HOST_USAGE_POLL_MS, fetchMultiHostUsage, useMultiHostUsage } from "../l
 import { hasPromptEvidence } from "../lib/agentPromptEvidence";
 import { liveStore } from "../lib/store";
 import { openSettingsFrame } from "../shell/shellStore";
+import { ConnectionQuickPopover } from "./ConnectionQuickPopover";
 import { VendorIcon } from "./MascotAndVendor";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 import { formatSpendUsd } from "./SpendOverviewPanel";
@@ -51,6 +52,8 @@ export const StatusRightTelemetry = memo(function StatusRightTelemetry({
     left: number;
     bottom: number;
   } | null>(null);
+  const [connPopoverOpen, setConnPopoverOpen] = useState(false);
+  const fleetBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const openHover = useCallback((kind: "agent" | "spend" | "fleet", el: HTMLElement | null) => {
     if (!el || typeof window === "undefined") {
@@ -256,15 +259,20 @@ export const StatusRightTelemetry = memo(function StatusRightTelemetry({
       {fleet.totalHosts > 0 ? (
         <div
           className="v3-rt-anchor"
-          onMouseEnter={(e) => openHover("fleet", e.currentTarget)}
-          onFocus={(e) => openHover("fleet", e.currentTarget)}
+          onMouseEnter={(e) => { if (!connPopoverOpen) openHover("fleet", e.currentTarget); }}
+          onFocus={(e) => { if (!connPopoverOpen) openHover("fleet", e.currentTarget); }}
           onBlur={() => setHovered((c) => (c?.kind === "fleet" ? null : c))}
         >
           <button
+            ref={fleetBtnRef}
             type="button"
-            className={`v3-status-item v3-status-btn v3-rt-pill is-fleet mono num${fleet.working.length > 0 ? " is-working" : ""}`}
+            className={`v3-status-item v3-status-btn v3-rt-pill is-fleet mono num${fleet.working.length > 0 ? " is-working" : ""}${connPopoverOpen ? " is-active" : ""}`}
             data-testid="status-fleet-pill"
-            onClick={() => openSettingsFrame("machines")}
+            aria-expanded={connPopoverOpen}
+            onClick={() => {
+              setHovered(null);
+              setConnPopoverOpen((v) => !v);
+            }}
           >
             <span className={`v3-rt-dot${fleet.working.length > 0 ? " is-live" : ""}`} aria-hidden="true" />
             <span>
@@ -274,7 +282,7 @@ export const StatusRightTelemetry = memo(function StatusRightTelemetry({
             </span>
           </button>
 
-          {hovered?.kind === "fleet"
+          {!connPopoverOpen && hovered?.kind === "fleet"
             ? renderHoverPortal(
                 <>
                   <div className="v3-rt-card-head">
@@ -320,6 +328,11 @@ export const StatusRightTelemetry = memo(function StatusRightTelemetry({
                 </>,
               )
             : null}
+          <ConnectionQuickPopover
+            open={connPopoverOpen}
+            anchorEl={fleetBtnRef.current}
+            onClose={() => setConnPopoverOpen(false)}
+          />
         </div>
       ) : null}
     </div>

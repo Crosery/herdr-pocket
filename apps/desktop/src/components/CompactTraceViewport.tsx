@@ -24,6 +24,7 @@ import {
 } from "../lib/activityGroupOpenState";
 import { usePersistentTraceOpen, type TraceCollapseSurface } from "../lib/traceCollapseState";
 import { resolveCompactStreamPresentation } from "../lib/assistantExecProgress";
+import { buildQuietAssistantLiveSummary, buildQuietAssistantSettledSummary } from "../lib/assistantTraceSummary";
 import { InlineEntryDetail, TraceActionIcon, TraceShimmerText } from "./compactTraceParts";
 
 export { TraceShimmerText };
@@ -140,6 +141,8 @@ export interface CompactTraceViewportProps {
   open?: boolean;
   /** Optional callback fired on manual user click/keyboard toggle in controlled mode. */
   onOpenChange?: (nextOpen: boolean, meta: { trigger: "user_click" | "user_key"; blockKind: "activity_group" | "single_thinking" }) => void;
+  /** Quiet single-line assistant summary mode (collapsed by default while live, 1-line settled summary + <=2 file pills). */
+  quietSummary?: boolean;
 }
 
 /**
@@ -152,7 +155,7 @@ export interface CompactTraceViewportProps {
 export const CompactTraceViewport = memo(function CompactTraceViewport({
   mode, row: sourceRow, groupActive, turnStartedAt, turnWorking = false, isVisible = true,
   onOpenFile, renderThinkingBody, renderExtras, headerBtnClassName = "", viewportClassName = "",
-  traceScopeKey, traceSurface, open: controlledOpen, onOpenChange,
+  traceScopeKey, traceSurface, open: controlledOpen, onOpenChange, quietSummary = false,
 }: CompactTraceViewportProps) {
   const [row, elapsedSec] = useTraceClock(sourceRow, groupActive, isVisible, turnStartedAt);
   const source = useMemo<TurnEntry[]>(() => {
@@ -188,12 +191,13 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
     for (const en of row.entries ?? []) if (en.kind === "thinking" && !ids.includes(en.id)) ids.push(en.id);
     return ids.length > 0 ? { blockKind: "thinking" as const, blockIds: ids } : undefined;
   }, [row.entries, row.id]);
+  const effectiveDefaultOpen = mode === "t3" && quietSummary ? false : Boolean(row.defaultOpen);
   const openCtrl = usePersistentTraceOpen({
     scopeKey: effectiveScope, blockKind: "activity_group", blockId: row.id, fallbackLookup: promotedThinkingLookup,
     surface: effectiveSurface, mode, controlledOpen, active: !isSinglePureThinkingEarly,
     onControlledOpenChange: onOpenChange ? (next, trigger) => onOpenChange(next, { trigger, blockKind: "activity_group" }) : undefined,
-    defaultInitialOpen: resolveCompactTraceInitialOpen({ mode, groupActive, turnWorking, defaultOpen: Boolean(row.defaultOpen), hasFollowingAssistant: Boolean(row.hasFollowingAssistant) }),
-    resolveAutoNext: (prevOpen, userToggled) => resolveNextCompactTraceOpen({ mode, prevOpen, userToggled, groupActive, turnWorking, defaultOpen: Boolean(row.defaultOpen), hasFollowingAssistant: Boolean(row.hasFollowingAssistant) }),
+    defaultInitialOpen: resolveCompactTraceInitialOpen({ mode, groupActive, turnWorking, defaultOpen: effectiveDefaultOpen, hasFollowingAssistant: Boolean(row.hasFollowingAssistant) }),
+    resolveAutoNext: (prevOpen, userToggled) => resolveNextCompactTraceOpen({ mode, prevOpen, userToggled, groupActive, turnWorking, defaultOpen: effectiveDefaultOpen, hasFollowingAssistant: Boolean(row.hasFollowingAssistant) }),
   });
   const open = openCtrl.open;
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() => new Set());
@@ -387,21 +391,36 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
 
   if (mode === "t3") {
     const activeAction = row.activeStep ? classifyTraceEntry({ kind: "tool", id: row.activeStep.id, step: row.activeStep, ts: row.activeStep.ts }) : null;
-    const stepCount = Math.max(classified.length, row.tools.length + row.thoughts.length);
-    const durLabel = elapsedSec >= 1 ? formatCompactDuration(elapsedSec) : "";
-    const settledActions = row.tools.map((t) => classifyMinimalTraceAction(t.name, t.category));
+    const quietLive = quietSummary && groupActive ? buildQuietAssistantLiveSummary(row, classified, elapsedSec) : null;
+    const quietSettled = quietSummary && !groupActive ? buildQuietAssistantSettledSummary(row, elapsedSec) : null;
+    const stepCount = quietSettled ? quietSettled.stepCount : Math.max(classified.length, row.tools.length + row.thoughts.length);
+    const durLabel = quietLive
+      ? quietLive.durationLabel
+      : quietSettled
+        ? quietSettled.durationLabel
+        : elapsedSec >= 1
+          ? formatCompactDuration(elapsedSec)
+          : "";
+    const settledActions = quietSummary ? [] : row.tools.map((t) => classifyMinimalTraceAction(t.name, t.category));
     const lastToolEntry = [...classified].reverse().find((c) => c.kind === "tool");
     const lastT3Icon: TraceActionIconKind = activeAction?.iconKind ?? lastToolEntry?.iconKind ?? (row.thoughts.length > 0 ? "thinking" : "tool");
-    const barTitle = groupActive
-      ? activeAction ? (activeAction.summary ? `${activeAction.verb} · ${activeAction.summary}` : activeAction.verb) : dsHeader.leadText
-      : row.tools.length > 0 ? buildMinimalSettledSummary(settledActions, { thoughtCount: row.thoughts.length, failedCount: row.failedCount }) : (row.headline || dsHeader.leadText);
+    const barTitle = quietLive
+      ? quietLive.label
+      : quietSettled
+        ? quietSettled.lead
+        : groupActive
+          ? activeAction ? (activeAction.summary ? `${activeAction.verb} · ${activeAction.summary}` : activeAction.verb) : dsHeader.leadText
+          : row.tools.length > 0 ? buildMinimalSettledSummary(settledActions, { thoughtCount: row.thoughts.length, failedCount: row.failedCount }) : (row.headline || dsHeader.leadText);
+    const visibleFilePills = quietSettled ? quietSettled.filePills : quietLive ? [] : t3FilePills;
+    const showStepCount = !quietLive && (!quietSettled || row.tools.length > 0 || stepCount > 1);
 
     return (
       <div
         data-chat-pos={row.pos}
         data-testid="compact-trace-root"
         data-trace-style="t3"
-        className={`ctv-root mode-t3${groupActive ? " is-live" : ""}${row.failedCount > 0 ? " is-error" : ""}`}
+        data-quiet-summary={quietSummary ? "1" : undefined}
+        className={`ctv-root mode-t3${quietSummary ? " is-quiet-summary" : ""}${groupActive ? " is-live" : ""}${row.failedCount > 0 ? " is-error" : ""}`}
       >
         <div className="ctv-t3-bar-wrap">
           <button
@@ -422,11 +441,11 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
             <span className="ctv-t3-title" title={barTitle}>
               {barTitle}
             </span>
-            <span className="ctv-t3-count mono num">{stepCount} 步</span>
+            {showStepCount ? <span className="ctv-t3-count mono num">{stepCount} 步</span> : null}
             {!open && row.failedCount > 0 ? <span className="ctv-ds-err-pill" data-testid="compact-trace-collapsed-error">{row.failedCount} 处异常</span> : null}
-            {t3FilePills.length > 0 ? (
+            {visibleFilePills.length > 0 ? (
               <span className="ctv-t3-pills">
-                {t3FilePills.map((pill) => (
+                {visibleFilePills.map((pill) => (
                   <span key={pill.fullPath} className="ctv-t3-file-pill mono" title={pill.fullPath}>
                     <span className="truncate">{pill.fileName}</span>
                     {pill.added > 0 ? <span className="ctv-t3-diff-add">+{pill.added}</span> : null}

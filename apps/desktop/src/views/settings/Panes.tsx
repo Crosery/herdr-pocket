@@ -56,6 +56,7 @@ import { formatTransportTrafficSummary, type TransportTrafficSnapshot } from "..
 import { liveStore, relTime, settingsStore, updateSettings, type H5LayoutMode } from "../../lib/store";
 import { useWindowHidden } from "../../lib/layout";
 import { openSettingsFrame } from "../../shell/shellStore";
+import { resolveBrowserCookieDisclosure, resolveNotificationsDisclosure } from "./settingsGroups";
 import { ConfigSelect, ConfigSwitch, PaneTitle, SetHeading, SetRow } from "./rows";
 import {
   ChatDisplayModeRow,
@@ -497,6 +498,7 @@ export function NotificationsPane({ onOpenQuotas }: { onOpenQuotas?: () => void 
 
   const platformName = PLATFORM_LABEL[catalog?.platform ?? detectPlatform()] ?? "当前设备";
   const badge = permStatus ? permissionBadgeMeta(permStatus.permission) : null;
+  const disclosure = resolveNotificationsDisclosure({ notificationsOn, alertSound, permission: permStatus?.permission });
 
   const handleOpenSystemSettings = useCallback(async () => {
     try {
@@ -545,18 +547,12 @@ export function NotificationsPane({ onOpenQuotas }: { onOpenQuotas?: () => void 
           void refreshNotifyChannel();
         }}
       />
-      <SetRow
-        title="窗口聚焦时静默系统通知"
-        about="开启后，窗口在前台时隐藏系统横幅。正在查看的会话不响，其他会话仍按设置响铃。"
-      >
-        <PocketSwitch
-          checked={notifySuppressWhenFocused}
-          disabled={!notificationsOn}
-          onCheckedChange={(v) => updateSettings({ notifySuppressWhenFocused: v })}
-          label="窗口聚焦时静默系统通知"
-        />
-      </SetRow>
-      {permStatus ? (
+      {disclosure.showFocusSuppress ? (
+        <SetRow title="窗口聚焦时静默系统通知" about="开启后，窗口在前台时隐藏系统横幅。正在查看的会话不响，其他会话仍按设置响铃。">
+          <PocketSwitch checked={notifySuppressWhenFocused} onCheckedChange={(v) => updateSettings({ notifySuppressWhenFocused: v })} label="窗口聚焦时静默系统通知" />
+        </SetRow>
+      ) : null}
+      {permStatus && disclosure.showPermissionRow ? (
         <SetRow
           title="系统通知权限"
           about={
@@ -609,15 +605,14 @@ export function NotificationsPane({ onOpenQuotas }: { onOpenQuotas?: () => void 
       >
         <PocketSwitch checked={alertSound} onCheckedChange={(v) => updateSettings({ alertSound: v })} label="启用提示音" />
       </SetRow>
-      <NotificationSoundGallery catalog={catalog} disabled={!alertSound} platformName={platformName} />
-      <SetRow title="仅长耗时任务完成时响铃" about={`任务用时满 ${LONG_TASK_ALERT_THRESHOLD_MS / 1000} 秒才播放完成提示音。审批、提问和报错不受时长限制。`}>
-        <PocketSwitch
-          checked={alertChimeOnlyLongTasks}
-          disabled={!alertSound}
-          onCheckedChange={(v) => updateSettings({ alertChimeOnlyLongTasks: v })}
-          label="仅长耗时任务完成时响铃"
-        />
-      </SetRow>
+      {disclosure.showSoundGallery ? (
+        <>
+          <NotificationSoundGallery catalog={catalog} disabled={!alertSound} platformName={platformName} />
+          <SetRow title="仅长耗时任务完成时响铃" about={`任务用时满 ${LONG_TASK_ALERT_THRESHOLD_MS / 1000} 秒才播放完成提示音。审批、提问和报错不受时长限制。`}>
+            <PocketSwitch checked={alertChimeOnlyLongTasks} onCheckedChange={(v) => updateSettings({ alertChimeOnlyLongTasks: v })} label="仅长耗时任务完成时响铃" />
+          </SetRow>
+        </>
+      ) : null}
 
       <SetHeading>预览与测试</SetHeading>
       {isTauri() ? (
@@ -720,6 +715,7 @@ export function BrowserPane() {
     autoSourceOptions.push({ value: autoCookieCfg.autoImportSource, label: autoCookieCfg.autoImportSource });
   }
 
+  const cookieDisclosure = resolveBrowserCookieDisclosure({ cookieImport: cfg.browser.cookieImport, autoImportCookies: autoCookieCfg.autoImportCookies });
   return (
     <div className="pane">
       <PaneTitle title="浏览器与文件" />
@@ -757,32 +753,15 @@ export function BrowserPane() {
           { value: "off", label: "从不读取" },
         ]}
       />
-      {cfg.browser.cookieImport !== "off" ? (
+      {cookieDisclosure.showCookieControls ? (
         <>
-          <ConfigSwitch
-            k="browser.autoImportCookies"
-            about="启动与切回应用时自动同步本机 Chrome 等浏览器登录态（仅本机写入，不上传）"
-          />
-          <SetRow
-            title="自动同步来源"
-            about="默认自动选择最近活跃的本机浏览器档案，也可固定指定浏览器档案"
-          >
-            <PocketSelect
-              ariaLabel="自动同步来源"
-              value={autoCookieCfg.autoImportSource}
-              disabled={!autoCookieCfg.autoImportCookies}
-              options={autoSourceOptions}
-              onValueChange={(v) => {
-                void setConfig("browser.autoImportSource", v).then(
-                  () => toast("自动同步来源已更新"),
-                  (e: Error) => toast(e.message, true),
-                );
-              }}
-            />
-          </SetRow>
-          <SetRow title="现在导入">
-            <CookieImportButton />
-          </SetRow>
+          <ConfigSwitch k="browser.autoImportCookies" about="启动与切回应用时自动同步本机 Chrome 等浏览器登录态（仅本机写入，不上传）" />
+          {cookieDisclosure.showAutoImportSource ? (
+            <SetRow title="自动同步来源" about="默认自动选择最近活跃的本机浏览器档案，也可固定指定浏览器档案">
+              <PocketSelect ariaLabel="自动同步来源" value={autoCookieCfg.autoImportSource} options={autoSourceOptions} onValueChange={(v) => { void setConfig("browser.autoImportSource", v).then(() => toast("自动同步来源已更新"), (e: Error) => toast(e.message, true)); }} />
+            </SetRow>
+          ) : null}
+          <SetRow title="现在导入"><CookieImportButton /></SetRow>
         </>
       ) : null}
       <SetHeading>命令行与 AI 联动（可选）</SetHeading>

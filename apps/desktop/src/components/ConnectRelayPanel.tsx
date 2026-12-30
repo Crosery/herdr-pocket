@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, ty
 import { AlertCircle, ArrowRight, Camera, ChevronDown, ChevronRight, ExternalLink, Fingerprint, ImageUp, Laptop, Link2, ShieldCheck } from "lucide-react";
 import { parsePairInput, type IdentityHintResponse, type PairResponse } from "@herdr-pocket/protocol";
 import { PocketBadge, PocketButton, PocketInput, useToast } from "./PocketUI";
+import { parseServerAddressSmartInput } from "../lib/connectionDiagnosticsModel";
 import { decodeQrImageFile, extractScannedPair, H5QrScannerModal, type ScannedPairPayload } from "./H5QrScannerModal";
 import { defaultDeviceName, getHostdStatus, isH5Web, openExternalUrl, type HostdLocalStatus } from "../lib/bridge";
 import {
@@ -320,7 +321,24 @@ export function ConnectRelayPanel({
             <div className="field-grid">
               <label className="field">
                 <span className="field-label">服务器地址</span>
-                <PocketInput placeholder="https://pocket.example.com" value={server} onChange={(e) => setServer(e.target.value)} />
+                <PocketInput
+                  placeholder="https://pocket.example.com"
+                  data-testid="connect-server-input"
+                  value={server}
+                  onChange={(e) => {
+                    const nextVal = e.target.value;
+                    const smart = parseServerAddressSmartInput(nextVal);
+                    if (smart) {
+                      setPaste(nextVal);
+                      setServer(smart.server);
+                      setCode(smart.code);
+                      setError(null);
+                      toast("已自动识别服务器地址和配对码");
+                    } else {
+                      setServer(nextVal);
+                    }
+                  }}
+                />
               </label>
               <label className="field">
                 <span className="field-label">配对码</span>
