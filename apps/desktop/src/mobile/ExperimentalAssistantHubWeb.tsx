@@ -41,6 +41,9 @@ import { loadProjectBotOverview, openProjectBotDrawer, projectBotStore, type Ext
 import { agentSpace, agentTitle, allAgents, liveStore, relTime, settingsStore } from "../lib/store";
 import { listGroup } from "../shell/agentInfo";
 import { AssistantView } from "../views/AssistantView";
+import { MobileQuotaQuickSwitchSheetWeb, MobileQuotaStatusDotWeb } from "./MobileQuotaQuickSwitchWeb";
+import { PocketMobileComposerShellWeb } from "./PocketMobileComposerShellWeb";
+import { QUICK_EDIT_BUTTON_LABEL, buildQuickEditPrompt, prefillWebAssistantComposer } from "./quickEditPrompt";
 
 export type WebBotRoomReplyMode = "lead" | "all" | "mentions";
 export type WebBotRoomRecord = BotRoomRecord;
@@ -171,7 +174,18 @@ export function ExperimentalAssistantHubWeb({
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
   const [workspaceTab, setWorkspaceTab] = useState<"sessions" | "browser" | "desktop" | "files">("sessions");
   const [createRoomMode, setCreateRoomMode] = useState(false);
+  const [quotasOpen, setQuotasOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const headerSwipeRef = useRef<{ x: number; y: number } | null>(null);
   const stopping = useRef(new Set<string>());
+
+  const prefillInMainChat = (prompt: string) => {
+    setNeedsOpen(false);
+    setActiveRoomId(null);
+    if (!prefillWebAssistantComposer(rootRef.current, prompt) && typeof window !== "undefined") {
+      window.requestAnimationFrame(() => { prefillWebAssistantComposer(rootRef.current, prompt); });
+    }
+  };
 
   const assistantName = customName?.trim() || "小羊";
   const online = link === "online" || Boolean(server && isMockServer(server));
@@ -307,8 +321,23 @@ export function ExperimentalAssistantHubWeb({
   };
 
   return (
-    <div className="mp-exp-asst-root" data-testid="experimental-assistant-hub-web">
-      <div className="mp-exp-asst-header">
+    <div ref={rootRef} className="mp-exp-asst-root" data-testid="experimental-assistant-hub-web">
+      <div
+        className="mp-exp-asst-header"
+        onTouchStart={(e) => {
+          const t = e.touches[0];
+          if (t) headerSwipeRef.current = { x: t.clientX, y: t.clientY };
+        }}
+        onTouchEnd={(e) => {
+          const start = headerSwipeRef.current;
+          headerSwipeRef.current = null;
+          const t = e.changedTouches[0];
+          if (!start || !t) return;
+          const dx = t.clientX - start.x;
+          const dy = t.clientY - start.y;
+          if (dx <= -28 && Math.abs(dx) > Math.abs(dy) * 1.35) setTeamOpen(true);
+        }}
+      >
         <div className="mp-exp-asst-row hp-hero-row">
           <div className="hp-left-actions">
             <PocketIconButton tooltip="团队与对话" active={Boolean(activeRoom)} onClick={() => setTeamOpen(true)}>
@@ -326,6 +355,7 @@ export function ExperimentalAssistantHubWeb({
                 activeRoom.memberBotIds.length + " 位助理 · " + REPLY_MODES.find(m => m.value === activeRoom.replyMode)?.label}</small>
             </PocketButton>
           ) : <PhoneAssistantHeroWeb name={assistantName} status={statusLine} workspace={workspace} onOpenChange={setHeroOpen} />}
+          <MobileQuotaStatusDotWeb testId="experimental-web-assistant-quota-dot" onOpen={() => setQuotasOpen(true)} />
           <PocketIconButton
             tooltip="备忘录" aria-label="备忘录"
             data-testid="experimental-web-memo-btn" onClick={() => setMemoOpen(true)}
@@ -413,19 +443,21 @@ export function ExperimentalAssistantHubWeb({
               </PocketButton>)}
           </div>}
           {delivery?.status === "failed" ? <small role="alert" className="cb-error">未确认送达，重试会核对原请求。</small> : null}
-          <BotChatComposer key={draftKey}
-            disabled={removing}
-            draft={roomDraft}
-            placeholder={`在「${roomTitle}」发消息…`}
-            busy={Boolean(activeRoom.busy)}
-            stopped={activeRoomStopped}
-            sending={sendingRoomId === activeRoom.roomId}
-            testPrefix="exp-web-room"
-            density="mobile"
-            onChange={handleRoomDraftChange}
-            onSend={() => void handleSendRoom()}
-            onStop={() => void handleStopRoom(activeRoom.roomId)}
-          />
+          <PocketMobileComposerShellWeb progressLabel={activeRoom.busy && !activeRoomStopped && activeLiveReplies.length === 0 ? "协作助理正在处理…" : null}>
+            <BotChatComposer key={draftKey}
+              disabled={removing}
+              draft={roomDraft}
+              placeholder={`在「${roomTitle}」发消息…`}
+              busy={Boolean(activeRoom.busy)}
+              stopped={activeRoomStopped}
+              sending={sendingRoomId === activeRoom.roomId}
+              testPrefix="exp-web-room"
+              density="mobile"
+              onChange={handleRoomDraftChange}
+              onSend={() => void handleSendRoom()}
+              onStop={() => void handleStopRoom(activeRoom.roomId)}
+            />
+          </PocketMobileComposerShellWeb>
         </div>
       ) : (
         <div className="mp-exp-asst-body">
@@ -489,9 +521,50 @@ export function ExperimentalAssistantHubWeb({
                     <strong className="truncate">{item.title}</strong>
                   </div>
                   {item.summary ? <span className="faint" style={{ fontSize: 12 }}>{item.summary}</span> : null}
-                  <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
+                  <div className="row" style={{ justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
+                    <PocketButton
+                      size="sm"
+                      variant="ghost"
+                      data-testid={`exp-web-needs-quick-edit-${item.id}`}
+                      onClick={() => prefillInMainChat(buildQuickEditPrompt({ kind: "approval", title: item.title, summary: item.summary }))}
+                    >
+                      {QUICK_EDIT_BUTTON_LABEL}
+                    </PocketButton>
                     <PocketButton size="sm" variant="ghost" onClick={() => void decideAssistantAction(aid, "cancel")}>取消</PocketButton>
                     <PocketButton size="sm" variant="primary" onClick={() => void decideAssistantAction(aid, "confirm")}>允许</PocketButton>
+                  </div>
+                </div>
+              );
+            }
+            if (item.source === "schedule") {
+              return (
+                <div key={item.id} className="mp-exp-modal-item" style={{ flexDirection: "column", alignItems: "stretch", gap: 6 }}>
+                  <div className="row" style={{ gap: 6 }}>
+                    <PocketBadge tone={item.urgency === "now" ? "warn" : "neutral"}>{sourceLabel}</PocketBadge>
+                    <strong className="truncate">{item.title}</strong>
+                  </div>
+                  <span className="faint truncate" style={{ fontSize: 12 }}>
+                    {[item.spaceName, item.summary, relTime(item.createdAt)].filter(Boolean).join(" · ")}
+                  </span>
+                  <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
+                    <PocketButton
+                      size="sm"
+                      variant="ghost"
+                      data-testid={`exp-web-needs-quick-edit-${item.id}`}
+                      onClick={() => prefillInMainChat(buildQuickEditPrompt({ kind: "schedule", title: item.title, summary: item.summary }))}
+                    >
+                      {QUICK_EDIT_BUTTON_LABEL}
+                    </PocketButton>
+                    <PocketButton
+                      size="sm"
+                      variant="soft"
+                      onClick={() => {
+                        setNeedsOpen(false);
+                        if (item.agentKey) onOpenAgent(item.agentKey, "chat");
+                      }}
+                    >
+                      {actionLabel}
+                    </PocketButton>
                   </div>
                 </div>
               );
@@ -589,6 +662,7 @@ export function ExperimentalAssistantHubWeb({
           />
         </div>
       </PocketModal>
+      <MobileQuotaQuickSwitchSheetWeb open={quotasOpen} onOpenChange={setQuotasOpen} />
     </div>
   );
 }

@@ -32,6 +32,7 @@ import { canUseChatUi } from "../shell/agentInfo";
 import { SpaceTileIcon } from "../shell/spaceIcon";
 import { CreateAgentModal } from "../views/AgentsView";
 import { MobileProjectPickerModal } from "./MobileProjectPickerModal";
+import { MobileQuotaQuickSwitchSheetWeb, MobileQuotaStatusDotWeb } from "./MobileQuotaQuickSwitchWeb";
 import { MOBILE_SEARCH_PLACEHOLDER, MobileSmartSearchPanel } from "./MobileSmartSearchPanel";
 import {
   QUEUE_PILL_HIDE_HYSTERESIS_PX,
@@ -120,6 +121,7 @@ export function ExperimentalSessionsHubWeb({
   const [query, setQuery] = useState("");
   const [showQueuePill, setShowQueuePill] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
+  const [quotasOpen, setQuotasOpen] = useState(false);
 
   useEffect(() => {
     void loadProjectBotOverview();
@@ -421,6 +423,7 @@ export function ExperimentalSessionsHubWeb({
           >
             <Plus size={16} />
           </button>
+          <MobileQuotaStatusDotWeb testId="experimental-web-sessions-quota-dot" onOpen={() => setQuotasOpen(true)} />
           {onOpenSettings ? (
             <PocketIconButton tooltip="设置" data-testid="phone-sessions-settings" onClick={onOpenSettings}>
               <Settings size={19} />
@@ -784,6 +787,7 @@ export function ExperimentalSessionsHubWeb({
         defaultSpace={activeSpace}
         onCreated={(info) => onSelectAgent(info.agentKey, defaultAgentMode)}
       />
+      <MobileQuotaQuickSwitchSheetWeb open={quotasOpen} onOpenChange={setQuotasOpen} />
     </div>
   );
 }

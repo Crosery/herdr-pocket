@@ -254,7 +254,7 @@ describe("P0 Track 6 Mobile: Real <AssistantScreen /> header symmetry, zero '开
       { id: "rem-1", text: "检查发版门禁", createdAt: now - 60_000, dueAt: now + 3_600_000 },
     ];
 
-    useSettings.setState({ server: "https://pocket.example.com", deviceId: "mobile-t6-1", textScale: 1 });
+    useSettings.setState({ server: "https://pocket.example.com", deviceId: "mobile-t6-1", textScale: 1, mobileUiV3: false });
     useAssistant.setState({
       items: seededItems,
       reminders: seededReminders,

@@ -1,13 +1,15 @@
 import { useEffect, useMemo, useState } from "react";
 import { Laptop, Monitor, MoreHorizontal, Plus, Smartphone } from "lucide-react";
 import type { Device } from "@herdr-pocket/protocol";
-import { PocketBadge, PocketButton, PocketIconButton, PocketModal, fs } from "../components/PocketUI";
+import { PocketBadge, PocketButton, PocketIconButton, PocketModal, fs, useToast } from "../components/PocketUI";
 import { copyToClipboard } from "../lib/bridge";
 import { partitionDevices, type ClassifiedDevice } from "../lib/deviceRole";
 import { useLocalHostDeviceId } from "../lib/fonts";
+import { ensureDirectLinkNow } from "../lib/relay";
 import { liveStore, relTime, settingsStore } from "../lib/store";
 import { AddDeviceModal, RemoveDeviceDialog } from "../views/DevicesView";
 import { ToolVersionsSection } from "../views/settings/ToolVersions";
+import { MobileHostConnectionDrawer } from "./MobileHostConnectionDrawer";
 
 export function MobileDevicesTab({
   onShowHostAgents,
@@ -21,7 +23,9 @@ export function MobileDevicesTab({
   const direct = liveStore.use((s) => s.direct);
   const myId = settingsStore.use((s) => s.deviceId);
   const localHostId = useLocalHostDeviceId();
+  const toast = useToast();
   const [moreDevice, setMoreDevice] = useState<Device | null>(null);
+  const [diagDevice, setDiagDevice] = useState<Device | null>(null);
   const [confirmRemove, setConfirmRemove] = useState<Device | null>(null);
   const [toolsOpen, setToolsOpen] = useState(false);
   const [inviteOpen, setInviteOpen] = useState(false);
@@ -62,7 +66,7 @@ export function MobileDevicesTab({
       d.platform,
       isHost ? `${count} 个 Agent` : "移动 / 网页端",
       online ? "在线" : `离线 · ${relTime(d.lastSeenAt)}`,
-      hasDirect ? "直连" : null,
+      isHost && online ? (hasDirect ? "直连" : "中继") : null,
     ]
       .filter(Boolean)
       .join(" · ");
@@ -175,6 +179,27 @@ export function MobileDevicesTab({
                   查看这台电脑上的 Agents
                 </PocketButton>
                 <PocketButton
+                  variant="soft"
+                  onClick={() => {
+                    const target = moreDevice;
+                    setMoreDevice(null);
+                    ensureDirectLinkNow(target.id, true);
+                    toast(`已向 ${target.name} 发起直连探测`);
+                  }}
+                >
+                  尝试直连
+                </PocketButton>
+                <PocketButton
+                  variant="ghost"
+                  onClick={() => {
+                    const target = moreDevice;
+                    setMoreDevice(null);
+                    setDiagDevice(target);
+                  }}
+                >
+                  连接诊断
+                </PocketButton>
+                <PocketButton
                   variant="ghost"
                   onClick={() => {
                     setMoreDevice(null);
@@ -219,6 +244,13 @@ export function MobileDevicesTab({
         </div>
       </PocketModal>
 
+      <MobileHostConnectionDrawer
+        open={Boolean(diagDevice)}
+        host={diagDevice}
+        onOpenChange={(open) => {
+          if (!open) setDiagDevice(null);
+        }}
+      />
       <RemoveDeviceDialog device={confirmRemove} onClose={() => setConfirmRemove(null)} />
       <AddDeviceModal open={inviteOpen} onOpenChange={setInviteOpen} />
     </div>

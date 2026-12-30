@@ -170,9 +170,11 @@ installMobileTsxHooks({
   },
 });
 
+const { useSettings } = await import("../src/lib/store.ts");
 const { default: AssistantScreen } = await import("../src/app/(tabs)/index.tsx");
 
 test("Mobile AssistantScreen renders 1-tap 助理插件 shortcut button in balanced header and routes to /assistant-config/plugins?tab=plugins", () => {
+  useSettings.setState({ mobileUiV3: false });
   const pushed = (globalThis as Record<string, unknown>)[PUSH_KEY] as string[];
   pushed.length = 0;
 

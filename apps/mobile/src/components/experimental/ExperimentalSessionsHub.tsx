@@ -21,6 +21,7 @@ import { ConnectionBanner, SpaceBadge } from "../agents";
 import { CreateAgentSheet, type CreateTarget } from "../CreateAgentSheet";
 import { HostMetricsSheet } from "../HostMetricsSheet";
 import { HostToolsSheet } from "../HostToolsSheet";
+import { MobileHeaderQuotaButton } from "../MobileHeaderQuotaButton";
 import { MobilePortalModal } from "../MobilePortalModal";
 import { MobileActiveProjectChip, MobileProjectPickerSheet } from "../MobileProjectPickerSheet";
 import { MobileQuietSessionEmpty, MobileStatusCornerBadge, PocketStatusMark } from "../MobileSessionRow";
@@ -527,59 +528,24 @@ export function ExperimentalSessionsHub() {
                     transform: [{ translateY: titleShift }],
                   }}
                 >
-                  <Text
-                    numberOfLines={1}
-                    style={{
-                      flexShrink: 1,
-                      minWidth: 0,
-                      fontFamily: fonts.bodySemi,
-                      fontSize: 20.5,
-                      lineHeight: 26,
-                      color: p.ink,
-                    }}
-                  >
+                  <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontFamily: fonts.bodySemi, fontSize: 20.5, lineHeight: 26, color: p.ink }}>
                     {selectedHost ? selectedHost.name : "全部会话"}
                   </Text>
-                  <MaterialCommunityIcons
-                    name={scopeSheetOpen ? "chevron-up" : "chevron-down"}
-                    size={19}
-                    color={p.faint}
-                    style={{ flexShrink: 0 }}
-                  />
+                  <MaterialCommunityIcons name={scopeSheetOpen ? "chevron-up" : "chevron-down"} size={19} color={p.faint} style={{ flexShrink: 0 }} />
                 </AnimatedApi.View>
               ) : (
                 <>
-                  <Text
-                    numberOfLines={1}
-                    style={{
-                      flexShrink: 1,
-                      minWidth: 0,
-                      fontFamily: fonts.bodySemi,
-                      fontSize: 20.5,
-                      lineHeight: 26,
-                      color: p.ink,
-                    }}
-                  >
+                  <Text numberOfLines={1} style={{ flexShrink: 1, minWidth: 0, fontFamily: fonts.bodySemi, fontSize: 20.5, lineHeight: 26, color: p.ink }}>
                     {selectedHost ? selectedHost.name : "全部会话"}
                   </Text>
-                  <MaterialCommunityIcons
-                    name={scopeSheetOpen ? "chevron-up" : "chevron-down"}
-                    size={19}
-                    color={p.faint}
-                    style={{ flexShrink: 0 }}
-                  />
+                  <MaterialCommunityIcons name={scopeSheetOpen ? "chevron-up" : "chevron-down"} size={19} color={p.faint} style={{ flexShrink: 0 }} />
                 </>
               )}
             </Pressable>
 
             <View style={{ flexDirection: "row", alignItems: "center", gap: 2, flexShrink: 0 }}>
-              <Pressable
-                testID="experimental-search-btn"
-                accessibilityRole="button"
-                accessibilityLabel="搜索会话"
-                onPress={() => setSearching(true)}
-                style={({ pressed }) => [styles.bareIconBtn, { backgroundColor: pressed ? p.surface2 : "transparent" }]}
-              >
+              <MobileHeaderQuotaButton palette={p} compact testID="experimental-sessions-quota-dot" />
+              <Pressable testID="experimental-search-btn" accessibilityRole="button" accessibilityLabel="搜索会话" onPress={() => setSearching(true)} style={({ pressed }) => [styles.bareIconBtn, { backgroundColor: pressed ? p.surface2 : "transparent" }]}>
                 <MaterialCommunityIcons name="magnify" size={22} color={p.ink} />
               </Pressable>
 

@@ -4,7 +4,7 @@
  * 2. Experimental Sessions Hub Web triage (`需要你` pinned top, `QueuePill`, host strip, bot strip hidden when 0).
  * 3. Experimental Assistant Hub Web 1-line prioritized status, Multi-Bot Room contract (`{ roomId, name, memberBotIds, leadBotId, replyMode }`), zero raw `/v1/assistant/` in rendered UI.
  * 4. Experimental Settings Web exact 4 inset-grouped sections + top `默认会话视图` Hero, progressive disclosure, 1-tap rollback to Classic.
- * 5. `desktop/src/lib/store.ts` persists `defaultAgentMode` and preserves default `mobileUiV3: false`.
+ * 5. `desktop/src/lib/store.ts` persists `defaultAgentMode` and defaults `mobileUiV3: true` with reversible Classic rollback.
  * 6. `mobile-v3.css` uses Pocket tokens exclusively (zero hardcoded `#3fb68b` / `#0169cc`, zero `:has()`), and all real rendered H5 components obey Pocket UI & brand hygiene.
  */
 import assert from "node:assert/strict";
@@ -153,8 +153,8 @@ function makeAgent(overrides: Partial<Agent> & { key: string; deviceId: string }
 }
 
 describe("v0.3.47-beta.1 Experimental H5 / HarmonyOS Mobile Web Parity", () => {
-  test("1. settingsStore persists defaultAgentMode ('chat' | 'term') and preserves opt-in mobileUiV3 default false", () => {
-    assert.equal(storeMod.settingsStore.get().mobileUiV3, false, "mobileUiV3 must remain opt-in default false");
+  test("1. settingsStore persists defaultAgentMode ('chat' | 'term') and defaults mobileUiV3 true with reversible Classic toggle", () => {
+    assert.equal(storeMod.settingsStore.get().mobileUiV3, true, "mobileUiV3 must default true for minimal focused layout");
     assert.equal(storeMod.settingsStore.get().defaultAgentMode, "chat");
 
     storeMod.updateSettings({ defaultAgentMode: "term", mobileUiV3: true });

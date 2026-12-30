@@ -26,13 +26,10 @@ import { LogsPane } from "../views/settings/LogsPane";
 import { UpdatesPane } from "../views/settings/Panes";
 import { PluginsPane } from "../views/settings/PluginsPane";
 import { QuotasPane } from "../views/settings/QuotasPane";
+import { resolveMobileUiLayoutCopy } from "./mobileUiDefaultPolicy";
+import { SETTINGS_CORE_SECTIONS, resolveSettingsDisclosure } from "./settingsDisclosure";
 
-export const EXPERIMENTAL_WEB_SETTINGS_SECTIONS = [
-  { id: "computers", title: "电脑与连接", rows: ["paired_hosts"] },
-  { id: "appearance_alerts", title: "外观与提醒", rows: ["appearance_theme", "notifications", "voice_dictation"] },
-  { id: "chat_assistant", title: "对话与助理", rows: ["assistant_team", "display_typography", "experimental_ui"] },
-  { id: "about_diagnostics", title: "关于与诊断", rows: ["diagnostics", "about_updates"] },
-] as const;
+export const EXPERIMENTAL_WEB_SETTINGS_SECTIONS = SETTINGS_CORE_SECTIONS;
 
 type SubSheet = "hosts" | "appearance" | "alerts" | "voice" | "assistant" | "assistant-detail" | "display" | "labs" | "diagnostics" | "about" | null;
 
@@ -94,6 +91,19 @@ export function ExperimentalSettingsWeb({
     .sort((a, b) => Number(b.online) - Number(a.online) || a.name.localeCompare(b.name));
   const onlineHostsCount = hosts.filter((h) => h.online).length;
   const directCount = Object.keys(direct).length;
+  const disclosure = resolveSettingsDisclosure({
+    alertsSupported: true,
+    alertsEnabled: notifications,
+    voiceSupported: true,
+    voiceMasterEnabled: denoise,
+    updatesSupported: !isH5Web(),
+    isDemoMode: false,
+    isH5Web: isH5Web(),
+    onlineHostCount: onlineHostsCount,
+    totalHostCount: hosts.length,
+    directLinkCount: directCount,
+  });
+  const layoutCopy = resolveMobileUiLayoutCopy(mobileUiV3);
   const serverMode = classifyServerMode(server);
   const activeThemeLabel = getThemePack(themeState.activeId, themeState)?.nameZh ?? "极简纯白";
   const scaleLabel = SCALES.find((sc) => Math.abs(textScale - sc.value) < 0.04)?.label ?? "标准";
@@ -203,7 +213,7 @@ export function ExperimentalSettingsWeb({
             <span className="grow truncate" style={{ fontWeight: 700, fontSize: fs(14) }}>已配对电脑</span>
           </span>
           <span className="row" style={{ gap: 4, flexShrink: 0 }}>
-            <span className="faint" style={{ fontSize: 12.5 }}>{onlineHostsCount} 台在线</span>
+            <span className="faint" style={{ fontSize: 12.5 }}>{disclosure.hostsValueLabel}</span>
             <ChevronRight size={15} className="faint" />
           </span>
         </button>
@@ -228,7 +238,7 @@ export function ExperimentalSettingsWeb({
             <span className="grow truncate" style={{ fontWeight: 700, fontSize: fs(14) }}>通知与提醒</span>
           </span>
           <span className="row" style={{ gap: 4, flexShrink: 0 }}>
-            <span className="faint" style={{ fontSize: 12.5 }}>{notifications ? "已开启" : "已关闭"}</span>
+            <span className="faint" style={{ fontSize: 12.5 }}>{disclosure.alertsValueLabel}</span>
             <ChevronRight size={15} className="faint" />
           </span>
         </button>
@@ -238,7 +248,7 @@ export function ExperimentalSettingsWeb({
             <span className="grow truncate" style={{ fontWeight: 700, fontSize: fs(14) }}>语音与听写</span>
           </span>
           <span className="row" style={{ gap: 4, flexShrink: 0 }}>
-            <span className="faint" style={{ fontSize: 12.5 }}>{denoise ? "降噪已开启" : "已关闭"}</span>
+            <span className="faint" style={{ fontSize: 12.5 }}>{disclosure.voiceValueLabel}</span>
             <ChevronRight size={15} className="faint" />
           </span>
         </button>
@@ -271,8 +281,8 @@ export function ExperimentalSettingsWeb({
           <button type="button" className="row grow" style={{ gap: 10, minWidth: 0, border: 0, background: "transparent", padding: 0, textAlign: "left", cursor: "pointer", color: "inherit" }} onClick={() => openSub("labs")}>
             <Sparkles size={17} style={{ color: "var(--accent-text)", flexShrink: 0 }} />
             <span className="grow" style={{ minWidth: 0 }}>
-              <span style={{ display: "block", fontWeight: 700, fontSize: fs(14) }}>实验性界面</span>
-              <span className="faint" style={{ display: "block", fontSize: 12 }}>关闭即刻切回经典界面</span>
+              <span style={{ display: "block", fontWeight: 700, fontSize: fs(14) }}>{layoutCopy.title}</span>
+              <span className="faint" style={{ display: "block", fontSize: 12 }}>{layoutCopy.switchSubtitle}</span>
             </span>
           </button>
           <PocketSwitch checked={mobileUiV3} onCheckedChange={(v) => updateSettings({ mobileUiV3: v })} label="实验性界面" />
@@ -447,7 +457,7 @@ export function ExperimentalSettingsWeb({
             <div><div style={{ fontWeight: 700, fontSize: 14 }}>开启通知提醒</div><div className="faint" style={{ fontSize: 12 }}>关闭后隐藏所有提示音与子提醒项</div></div>
             <PocketSwitch checked={notifications} onCheckedChange={(v) => updateSettings({ notifications: v })} label="开启通知提醒" />
           </div>
-          {notifications ? (
+          {disclosure.showAlertSoundControl ? (
             <div className="between" style={{ paddingTop: 10, borderTop: "1px solid var(--divider)" }}>
               <div><div style={{ fontWeight: 700, fontSize: 14 }}>提示音反馈</div><div className="faint" style={{ fontSize: 12 }}>会话等待确认或长任务完成时轻音提示</div></div>
               <PocketSwitch checked={alertSound} onCheckedChange={(v) => updateSettings({ alertSound: v })} label="提示音反馈" />
@@ -463,7 +473,7 @@ export function ExperimentalSettingsWeb({
             <div><div style={{ fontWeight: 700, fontSize: 14 }}>通话降噪与语音增强</div><div className="faint" style={{ fontSize: 12 }}>关闭后隐藏声纹与试听参数</div></div>
             <PocketSwitch checked={denoise} onCheckedChange={(v) => updateSettings({ denoise: v })} label="通话降噪" />
           </div>
-          {denoise ? <VoiceInputSetup audioOnly /> : null}
+          {disclosure.showVoiceSubControls ? <VoiceInputSetup audioOnly /> : null}
         </div>
       </PocketModal>
 

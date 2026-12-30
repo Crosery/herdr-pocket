@@ -6,15 +6,14 @@
  *   shielding `renderChatBody()` / `<AssistantChatBody>` from volatile agent heartbeats and assistant streaming churn.
  */
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from "react";
-import { Platform, Pressable, ScrollView, StyleSheet, useWindowDimensions, View } from "react-native";
+import { Platform, Pressable, StyleSheet, useWindowDimensions, View } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useIsFocused, type Href } from "expo-router";
 import { mobileRouter as router } from "../../lib/routerReadiness";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import type { Agent, Device } from "@herdr-pocket/protocol";
-import { decideAction, useAssistant } from "../../lib/assistant";
-import { agentSpace, agentTitle, relTime } from "../../lib/format";
+import type { Agent } from "@herdr-pocket/protocol";
+import { useAssistant } from "../../lib/assistant";
 import { horizontalPad } from "../../lib/layoutMetrics";
 import { callUnderlayProps, solveMobileBottomBoundary } from "../../lib/mobileBottomBoundary";
 import {
@@ -24,14 +23,21 @@ import {
   selectExperimentalAssistantActionSig,
   selectExperimentalAssistantLiveSummarySig,
 } from "../../lib/experimentalRenderSelectors";
-import { reviewSchedule } from "./useSessionInbox";
-import { pendingSchedule, sessionPreview } from "../../lib/sessionAttention";
 import { openAgentGuarded, releaseAgentOpenGuard } from "../../lib/mobileNavGuard";
 import { HERO_LAYOUT_HEIGHT_DP } from "../../lib/mobileScrollStability";
 import type { PhoneHeroProps } from "./PhoneAssistantHero";
 import { ExperimentalActiveRoomView } from "./ExperimentalActiveRoomView";
 import { MobilePhoneTeamRoomCreator, mobileRoomRosterKey } from "./mobilePhoneTeamRoomCreator";
+import {
+  ExpSheet,
+  ExperimentalNeedsYouSheet,
+  ExperimentalWorkspaceSheet,
+  warmPocketSheetModule,
+  type WorkspaceTab,
+} from "./ExperimentalAssistantSheets";
 import type { MobileFeishuBotCardProps } from "../MobileFeishuBotCard";
+import { MobileHeaderQuotaButton } from "../MobileHeaderQuotaButton";
+import type { MobileTopicSwitchSheetProps } from "../MobileTopicSwitchSheet";
 import { cancelPendingMobileMemoGraphReturn, consumeExplicitMobileMemoGraphReturn, registerMobileMemoGraphReturn, resolveMobileProjectSeatFingerprint, setPendingMobileMemoResume } from "../../lib/mobilePhoneMemoStore";
 import { isMobileProjectBotDeleted } from "../../lib/mobileDeletionTombstones";
 import type { MobileAssistantPhoneSheetProps } from "../MobileAssistantPhoneSheet";
@@ -52,59 +58,18 @@ import {
 } from "./MobileHudChrome";
 import * as pocketMotion from "../../theme/pocketMotion";
 import {
-  NEEDS_YOU_DEFAULT_ACTIONS,
-  NEEDS_YOU_SOURCE_LABELS,
-  buildLocalNeedsYouFallback,
   loadMobileBotRooms,
   loadMobileNeedsYou,
   useMobileBotCollaboration,
   type BotRoomReplyMode,
-  type NeedsYouItem,
 } from "../../lib/mobileBotCollaborationClient";
 import { loadMobileProjectBotOverview, useMobileProjectBots } from "../../lib/mobileProjectBotClient";
-import { allAgents, useLive, useSettings } from "../../lib/store";
+import { useLive, useSettings } from "../../lib/store";
 import { useKeyboardState } from "../../lib/useKeyboardState";
-import { effectiveAgentStatus, fonts, radius, space, type Palette } from "../../theme/tokens";
+import { fonts, radius, space, type Palette } from "../../theme/tokens";
 
-type PocketSheetProps = { visible: boolean; onDismiss: () => void; title?: string; sub?: string; children: ReactNode };
-let cachedPocketSheet: ComponentType<PocketSheetProps> | null = null;
-let pocketSheetLoadPromise: Promise<ComponentType<PocketSheetProps> | null> | null = null;
-
-function warmPocketSheetModule(): Promise<ComponentType<PocketSheetProps> | null> {
-  if (cachedPocketSheet) return Promise.resolve(cachedPocketSheet);
-  if (!pocketSheetLoadPromise) {
-    pocketSheetLoadPromise = import("../pocket")
-      .then((m) => {
-        if (m?.PocketSheet) cachedPocketSheet = m.PocketSheet as ComponentType<PocketSheetProps>;
-        return cachedPocketSheet;
-      })
-      .catch(() => null);
-  }
-  return pocketSheetLoadPromise;
-}
-
-function ExpSheet({ palette: fallbackPalette, ...props }: PocketSheetProps & { palette?: Palette }) {
-  const [SheetImpl, setSheetImpl] = useState<ComponentType<PocketSheetProps> | null>(() => cachedPocketSheet);
-  useEffect(() => {
-    if (!props.visible || SheetImpl) return;
-    let alive = true;
-    void warmPocketSheetModule().then((impl) => {
-      if (alive && impl) setSheetImpl(() => impl);
-    });
-    return () => { alive = false; };
-  }, [props.visible, SheetImpl]);
-  if (!props.visible) return null;
-  if (SheetImpl) return <SheetImpl {...props} />;
-  return (
-    <View style={[styles.fallbackSheet, { backgroundColor: fallbackPalette?.scrim ?? "rgba(0, 0, 0, 0.45)" }]}>
-      <Pressable onPress={props.onDismiss} style={{ flex: 1 }} />
-      <View style={[styles.fallbackSheetCard, { backgroundColor: fallbackPalette?.surface ?? "#16171C", borderTopWidth: StyleSheet.hairlineWidth, borderColor: fallbackPalette?.divider ?? "#2A2D37" }]}>
-        {props.title ? <Text style={{ fontFamily: fonts.bodyBold, fontSize: 16, marginBottom: space.sm, color: fallbackPalette?.ink ?? "#F4F5F8" }}>{props.title}</Text> : null}
-        <ScrollView keyboardShouldPersistTaps="handled">{props.children}</ScrollView>
-      </View>
-    </View>
-  );
-}
+const HEADER_TOPIC_SWIPE_LEFT_MIN_DX = -28;
+const HEADER_TOPIC_SWIPE_RATIO = 1.35;
 
 export interface AssistantLiveStatusInput {
   pendingActionSummary?: string | null;
@@ -130,13 +95,6 @@ const REPLY_MODES: ReadonlyArray<{ value: BotRoomReplyMode; label: string }> = [
   { value: "mentions", label: "点名回复" },
   { value: "all", label: "全员回复" },
 ];
-const WS_TABS = [
-  { id: "sessions", label: "活跃会话" },
-  { id: "browser", label: "浏览器" },
-  { id: "desktop", label: "桌面" },
-  { id: "files", label: "文件" },
-] as const;
-type WorkspaceTab = (typeof WS_TABS)[number]["id"];
 
 const ExperimentalTeamSheet = memo(function ExperimentalTeamSheet({
   palette: p,
@@ -318,124 +276,6 @@ const ExperimentalTeamSheet = memo(function ExperimentalTeamSheet({
   );
 });
 
-const ExperimentalNeedsYouSheet = memo(function ExperimentalNeedsYouSheet({
-  palette: p, onDismiss, onError,
-}: { palette: Palette; onDismiss: () => void; onError: (msg: string) => void }) {
-  const agentsByHost = useLive((s) => s.agents);
-  const devices = useLive((s) => s.devices);
-  const items = useAssistant((s) => s.items);
-  const projectOverview = useMobileProjectBots((s) => s.overview);
-  const remoteNeedsYou = useMobileBotCollaboration((s) => s.needsYou);
-
-  const needsYouItems = useMemo<NeedsYouItem[]>(() => {
-    const local = buildLocalNeedsYouFallback({ agentsByHost, devices, assistantItems: items, projectOverview });
-    return remoteNeedsYou && !remoteNeedsYou.fromFallback
-      ? remoteNeedsYou.items.filter((row) => row.source !== "schedule" || pendingSchedule(row, items))
-      : local.items;
-  }, [agentsByHost, devices, items, projectOverview, remoteNeedsYou]);
-
-  return (
-    <ExpSheet palette={p} visible onDismiss={onDismiss} title={`需要你 (${needsYouItems.length})`} sub="等待输入、待审批、助理请示、协作交接与定时提醒">
-      <View style={{ gap: space.sm }}>
-        {needsYouItems.length === 0 ? (
-          <Text style={{ textAlign: "center", color: p.muted, fontSize: 13.5, paddingVertical: space.lg }}>当前没有阻塞项，助理运行平稳。</Text>
-        ) : needsYouItems.map((item) => {
-          const sourceLabel = NEEDS_YOU_SOURCE_LABELS[item.source];
-          const actionLabel = item.actionLabel || NEEDS_YOU_DEFAULT_ACTIONS[item.source];
-          return (
-            <View key={item.id} style={[styles.createBox, { backgroundColor: p.surface2, borderColor: p.divider }]}>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                <View style={{ paddingHorizontal: 7, paddingVertical: 2, borderRadius: radius.pill, backgroundColor: item.urgency === "now" ? p.accentContainer : p.surface }}>
-                  <Text style={{ fontSize: 10.5, fontFamily: fonts.bodyBold, color: item.urgency === "now" ? p.accentText : p.muted }}>{sourceLabel}</Text>
-                </View>
-                <Text numberOfLines={1} style={{ flex: 1, minWidth: 0, fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>{sessionPreview(item.title)}</Text>
-              </View>
-              <Text numberOfLines={2} style={{ fontSize: 12, color: p.muted }}>{sessionPreview(item.summary || item.subtitle)}</Text>
-              <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-                <Text style={{ fontFamily: fonts.mono, fontSize: 11, color: p.faint }}>{relTime(item.createdAt || item.ts)}</Text>
-                {item.source === "approval" && item.actionId ? (
-                  <View style={{ flexDirection: "row", gap: 6 }}>
-                    <Pressable onPress={() => void decideAction(item.actionId!, "cancel").catch((e) => onError((e as Error).message))} style={[styles.miniBtn, { backgroundColor: p.surface, borderWidth: 1, borderColor: p.divider }]}><Text style={{ fontSize: 12, color: p.muted }}>取消</Text></Pressable>
-                    <Pressable onPress={() => void decideAction(item.actionId!, "confirm").catch((e) => onError((e as Error).message))} style={[styles.miniBtn, { backgroundColor: p.primary }]}><Text style={{ fontSize: 12, fontFamily: fonts.bodyBold, color: p.onPrimary }}>允许</Text></Pressable>
-                  </View>
-                ) : item.source === "schedule" ? (
-                  <Pressable accessibilityRole="button" onPress={() => void reviewSchedule(item, onError)} style={[styles.miniBtn, { backgroundColor: p.accentContainer }]}><Text style={{ fontSize: 12, fontFamily: fonts.bodyBold, color: p.accentText }}>已查看</Text></Pressable>
-                ) : item.agentKey ? (
-                  <Pressable onPress={() => { onDismiss(); openAgentGuarded(router, { key: item.agentKey!, tab: "chat" }); }} style={[styles.miniBtn, { backgroundColor: p.primary }]}><Text style={{ fontSize: 12, fontFamily: fonts.bodyBold, color: p.onPrimary }}>{actionLabel}</Text></Pressable>
-                ) : (
-                  <Pressable onPress={() => { onDismiss(); if (item.source === "bot_decision" || item.source === "handoff") router.navigate("/(tabs)/agents"); }} style={[styles.miniBtn, { backgroundColor: p.accentContainer }]}><Text style={{ fontSize: 12, fontFamily: fonts.bodyBold, color: p.accentText }}>{actionLabel}</Text></Pressable>
-                )}
-              </View>
-            </View>
-          );
-        })}
-      </View>
-    </ExpSheet>
-  );
-});
-
-const ExperimentalWorkspaceSheet = memo(function ExperimentalWorkspaceSheet({
-  palette: p, workspaceTab, onSelectTab, onOpenAgent, onDismiss,
-}: { palette: Palette; workspaceTab: WorkspaceTab; onSelectTab: (tab: WorkspaceTab) => void; onOpenAgent: (agent: Agent, tab?: "chat" | "files") => void; onDismiss: () => void }) {
-  const agentsByHost = useLive((s) => s.agents);
-  const devices = useLive((s) => s.devices);
-  const allLiveAgents = useMemo(() => allAgents(agentsByHost).filter((a) => !a.isShell), [agentsByHost]);
-  const onlineHosts = useMemo<Device[]>(() => Object.values(devices).filter((d) => d.kind === "host" && d.online), [devices]);
-  const workingAgents = useMemo(() => allLiveAgents.filter((a) => devices[a.deviceId]?.online && effectiveAgentStatus(a) === "working"), [allLiveAgents, devices]);
-  const blockedAgents = useMemo(() => allLiveAgents.filter((a) => devices[a.deviceId]?.online && effectiveAgentStatus(a) === "blocked"), [allLiveAgents, devices]);
-
-  return (
-    <ExpSheet palette={p} visible onDismiss={onDismiss} title="实时工作空间" sub={`${onlineHosts.length} 台电脑在线 · ${workingAgents.length} 个会话运行中`}>
-      <View style={{ gap: space.md }}>
-        <View style={{ flexDirection: "row", gap: 6 }}>
-          {WS_TABS.map((t) => (
-            <Pressable
-              key={t.id} accessibilityRole="tab" accessibilityState={{ selected: workspaceTab === t.id }} onPress={() => onSelectTab(t.id)}
-              style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 36, paddingHorizontal: 4, borderRadius: radius.pill, alignItems: "center", justifyContent: "center", backgroundColor: workspaceTab === t.id ? p.primary : pressed ? p.surface3 : p.surface2 })}
-            >
-              <Text numberOfLines={1} style={{ fontSize: 12, fontFamily: fonts.bodyBold, color: workspaceTab === t.id ? p.onPrimary : p.muted }}>{t.label}</Text>
-            </Pressable>
-          ))}
-        </View>
-        {workspaceTab === "sessions" ? (
-          [...blockedAgents, ...workingAgents].length > 0 ? [...blockedAgents, ...workingAgents].map((a) => (
-            <Pressable key={a.key} onPress={() => onOpenAgent(a, "chat")} style={[styles.sheetCard, { backgroundColor: p.surface2, borderColor: p.divider }]}>
-              <View style={{ flex: 1, minWidth: 0 }}>
-                <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>{agentTitle(a)}</Text>
-                <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.muted }}>{[devices[a.deviceId]?.name, agentSpace(a)].filter(Boolean).join(" · ")}</Text>
-              </View>
-              <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint} />
-            </Pressable>
-          )) : <Text style={{ color: p.muted, fontSize: 13, textAlign: "center", paddingVertical: space.md }}>当前没有正在执行的会话</Text>
-        ) : workspaceTab === "files" ? allLiveAgents.slice(0, 6).map((a) => (
-          <Pressable key={a.key} onPress={() => onOpenAgent(a, "files")} style={[styles.sheetCard, { backgroundColor: p.surface2, borderColor: p.divider }]}>
-            <View style={{ flex: 1, minWidth: 0 }}>
-              <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>{agentTitle(a)}</Text>
-              <Text numberOfLines={1} style={{ fontSize: 11.5, color: p.muted }}>{a.cwd || "工作区文件"}</Text>
-            </View>
-            <MaterialCommunityIcons name="folder-outline" size={17} color={p.accentText} />
-          </Pressable>
-        )) : (
-          <View style={{ gap: 8 }}>
-            {onlineHosts.map((h) => (
-              <Pressable key={h.id} onPress={() => { onDismiss(); router.navigate({ pathname: "/(tabs)/agents", params: { host: h.id } }); }} style={[styles.sheetCard, { backgroundColor: p.surface2, borderColor: p.divider }]}>
-                <View style={{ flex: 1, minWidth: 0 }}>
-                  <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>{h.name}</Text>
-                  <Text style={{ fontSize: 11.5, color: p.muted }}>{workspaceTab === "browser" ? "查看该主机内置浏览器与会话" : "打开该主机远程桌面"}</Text>
-                </View>
-                <MaterialCommunityIcons name={workspaceTab === "browser" ? "web" : "monitor"} size={18} color={p.accentText} />
-              </Pressable>
-            ))}
-            <Pressable onPress={() => { onDismiss(); router.push("/assistant-config/models" as Href); }} style={{ paddingVertical: 8, alignItems: "center" }}>
-              <Text style={{ fontSize: 12.5, fontFamily: fonts.bodySemi, color: p.accentText }}>管理助理模型与服务商</Text>
-            </Pressable>
-          </View>
-        )}
-      </View>
-    </ExpSheet>
-  );
-});
-
 // Keep the composer interactive on first paint. Load the motion and editor stack
 // independently, retaining the ordinary portrait picker if a chunk cannot load.
 let loadedHero: ComponentType<PhoneHeroProps> | null = null;
@@ -459,7 +299,7 @@ function HeaderPortrait({ fallback, ...props }: PhoneHeroProps & { fallback: () 
 
 export const ExperimentalAssistantHub = memo(function ExperimentalAssistantHub({
   palette: p, assistantName, online, busy, busyLabel, coveredByCall = false,
-  renderCompanion, heroScroll, renderChatBody, renderComposer, renderKeyboardAvoiding, renderMarkdown, onOpenPicker, onError, onSendFollowUp,
+  renderCompanion, heroScroll, renderChatBody, renderComposer, renderKeyboardAvoiding, renderMarkdown, onOpenPicker, onPrefillReply, onError, onSendFollowUp,
 }: {
   palette: Palette;
   assistantName: string;
@@ -476,6 +316,7 @@ export const ExperimentalAssistantHub = memo(function ExperimentalAssistantHub({
   /** Optional rich Markdown renderer for frameless multi-bot room replies. */
   renderMarkdown?: (text: string) => ReactNode;
   onOpenPicker: () => void;
+  onPrefillReply?: (prompt: string) => void;
   onError: (msg: string) => void;
   onSendFollowUp: (text: string) => Promise<boolean>;
 }) {
@@ -494,8 +335,19 @@ export const ExperimentalAssistantHub = memo(function ExperimentalAssistantHub({
   const activeRoom = useMobileBotCollaboration((s) => (s.activeRoomId ? s.rooms.find((r) => r.roomId === s.activeRoomId) ?? null : null));
 
   const [teamSheetOpen, setTeamSheetOpen] = useState(false);
+  const [topicSheetOpen, setTopicSheetOpen] = useState(false);
+  const [TopicSheetComp, setTopicSheetComp] = useState<ComponentType<MobileTopicSwitchSheetProps> | null>(null);
   const [needsSheetOpen, setNeedsSheetOpen] = useState(false);
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
+  const headerTouchRef = useRef<{ x: number; y: number } | null>(null);
+  const rooms = useMobileBotCollaboration((s) => s.rooms);
+  const projectList = useMobileProjectBots((s) => s.overview?.projects ?? []);
+  useEffect(() => {
+    if (!topicSheetOpen || TopicSheetComp) return;
+    let alive = true;
+    void import("../MobileTopicSwitchSheet").then((m) => { if (alive) setTopicSheetComp(() => m.MobileTopicSwitchSheet); }).catch(() => {});
+    return () => { alive = false; };
+  }, [TopicSheetComp, topicSheetOpen]);
   const [phoneLaunch, setPhoneLaunch] = useState<{ open: boolean; tab: MobilePhoneLaunchTab; assistantId: string; memoId?: string; expectedGenerationUid?: string }>({ open: false, tab: "messages", assistantId: "main" });
   const [standaloneMemoOpen, setStandaloneMemoOpen] = useState(false);
   type ExtendedPhoneSheetProps = MobileAssistantPhoneSheetProps & { initialTab?: MobilePhoneLaunchTab; initialAssistantId?: string; initialMemoId?: string };
@@ -609,7 +461,24 @@ export const ExperimentalAssistantHub = memo(function ExperimentalAssistantHub({
   return (
     <View testID="experimental-assistant-hub" {...underlay} style={[{ flex: 1, backgroundColor: p.page }, visibility]}>
       <View style={{ paddingTop: insets.top + space.xs, paddingHorizontal: Math.max(padLeft, padRight), paddingBottom: space.xs }}>
-        <View style={styles.headerRow}>
+        <View
+          style={styles.headerRow}
+          onTouchStart={(e) => {
+            const touch = e.nativeEvent;
+            headerTouchRef.current = { x: touch.pageX, y: touch.pageY };
+          }}
+          onTouchEnd={(e) => {
+            const start = headerTouchRef.current;
+            headerTouchRef.current = null;
+            if (!start) return;
+            const dx = e.nativeEvent.pageX - start.x;
+            const dy = e.nativeEvent.pageY - start.y;
+            if (dx <= HEADER_TOPIC_SWIPE_LEFT_MIN_DX && Math.abs(dx) > Math.abs(dy) * HEADER_TOPIC_SWIPE_RATIO) {
+              pocketMotion.triggerCommitHaptic?.(reducedMotion);
+              setTopicSheetOpen(true);
+            }
+          }}
+        >
           <View style={styles.headerSide}>
             <TacticalInstrumentKey
               palette={radio} testID="experimental-team-btn" category="collab" icon={activeRoom ? "account-group" : "account-group-outline"}
@@ -625,8 +494,9 @@ export const ExperimentalAssistantHub = memo(function ExperimentalAssistantHub({
           <View style={styles.centerCluster}>
             {activeRoom ? (
               <Pressable
-                accessibilityRole="button" accessibilityLabel={`${activeRoom.name}，切换房间`}
-                onPress={() => setTeamSheetOpen(true)}
+                testID="experimental-topic-switch-trigger"
+                accessibilityRole="button" accessibilityLabel={`${activeRoom.name}，切换话题或助理`}
+                onPress={() => setTopicSheetOpen(true)}
                 style={({ pressed }) => [styles.roomTitle, pressed && { opacity: .68 }]}
               >
                 <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: p.ink }}>{activeRoom.name}</Text>
@@ -638,11 +508,12 @@ export const ExperimentalAssistantHub = memo(function ExperimentalAssistantHub({
               <HeaderPortrait
                 name={assistantName} status={statusLine} workspace={workspace} fallback={onOpenPicker}
                 scroll={heroScroll} renderCompanion={renderCompanion} compact={keyboardOpen}
-                active={focused && !coveredByCall && !teamSheetOpen && !needsSheetOpen && !workspaceOpen && !phoneLaunch.open}
+                active={focused && !coveredByCall && !teamSheetOpen && !topicSheetOpen && !needsSheetOpen && !workspaceOpen && !phoneLaunch.open}
               />
             )}
           </View>
           <View style={[styles.headerSide, { justifyContent: "flex-end" }]}>
+            <MobileHeaderQuotaButton palette={p} compact testID="experimental-assistant-quota-dot" />
             <TacticalInstrumentKey
               palette={radio} testID="experimental-needs-bell-btn" category="alert" icon={needsYouCount > 0 ? "bell-ring-outline" : "bell-outline"}
               accessibilityLabel={`需要你，${needsYouCount} 项待处理，${statusLine}`}
@@ -764,22 +635,38 @@ export const ExperimentalAssistantHub = memo(function ExperimentalAssistantHub({
         }}
       />
       {teamSheetOpen ? <ExperimentalTeamSheet key={roomPair} palette={p} assistantName={assistantName} activeRoomId={activeRoom?.roomId ?? null} renderCompanion={renderCompanion} onDismiss={dismissTeamSheet} onError={onError} /> : null}
-      {needsSheetOpen ? <ExperimentalNeedsYouSheet palette={p} onDismiss={dismissNeedsSheet} onError={onError} /> : null}
+      {topicSheetOpen && TopicSheetComp ? (
+        <TopicSheetComp
+          visible
+          palette={p}
+          assistantName={assistantName}
+          statusLine={statusLine}
+          activeRoomId={activeRoom?.roomId ?? null}
+          projects={projectList}
+          rooms={rooms}
+          onSelectMain={() => useMobileBotCollaboration.getState().setActiveRoomId(null)}
+          onSelectDirectBot={(botId, existingRoomId) => {
+            if (existingRoomId) useMobileBotCollaboration.getState().setActiveRoomId(existingRoomId);
+            else openPhoneSheet({ tab: "messages", assistantId: botId });
+          }}
+          onSelectRoom={(roomId) => useMobileBotCollaboration.getState().setActiveRoomId(roomId)}
+          onOpenCreateRoom={() => setTeamSheetOpen(true)}
+          onDismiss={() => setTopicSheetOpen(false)}
+        />
+      ) : null}
+      {needsSheetOpen ? <ExperimentalNeedsYouSheet palette={p} onDismiss={dismissNeedsSheet} onError={onError} onPrefillReply={onPrefillReply} /> : null}
       {workspaceOpen ? <ExperimentalWorkspaceSheet palette={p} workspaceTab={workspaceTab} onSelectTab={setWorkspaceTab} onOpenAgent={openAgentRoute} onDismiss={dismissWorkspaceSheet} /> : null}
     </View>
   );
 });
 
 const styles = StyleSheet.create({
-  fallbackSheet: { position: "absolute", left: 0, right: 0, bottom: 0, top: 0, justifyContent: "flex-end", zIndex: 40 },
-  fallbackSheetCard: { maxHeight: "76%", borderTopLeftRadius: radius.xl, borderTopRightRadius: radius.xl, padding: space.lg },
   headerRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", height: HERO_LAYOUT_HEIGHT_DP },
   heroFrame: { width: HERO_LAYOUT_HEIGHT_DP, height: HERO_LAYOUT_HEIGHT_DP, alignItems: "center", justifyContent: "center" },
-  headerSide: { width: 88, flexDirection: "row", alignItems: "center", gap: 6 },
+  headerSide: { width: 108, flexDirection: "row", alignItems: "center", gap: 4 },
   centerCluster: { flex: 1, minWidth: 0, alignItems: "center", justifyContent: "center" },
   roomTitle: { minHeight: 44, maxWidth: "100%", alignItems: "center", justifyContent: "center", paddingHorizontal: 4 },
   queueItem: { flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 10, paddingVertical: 5, borderRadius: radius.pill, borderWidth: StyleSheet.hairlineWidth },
-  sheetCard: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", padding: 12, borderRadius: radius.md, borderWidth: StyleSheet.hairlineWidth },
   teamSectionLabel: { fontSize: 11.5, fontFamily: fonts.bodySemi, paddingHorizontal: 4, letterSpacing: 0.2 },
   teamGroupCard: { borderRadius: 16, borderWidth: StyleSheet.hairlineWidth, overflow: "hidden" },
   teamRow: { flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 14, paddingVertical: 11, minHeight: 62 },
@@ -790,6 +677,4 @@ const styles = StyleSheet.create({
   teamCheckBadge: { width: 22, height: 22, borderRadius: 11, alignItems: "center", justifyContent: "center", flexShrink: 0 },
   teamActionRow: { flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 14, paddingVertical: 12, borderRadius: 16, borderWidth: StyleSheet.hairlineWidth },
   teamAddBadge: { width: 36, height: 36, borderRadius: 18, alignItems: "center", justifyContent: "center", flexShrink: 0 },
-  createBox: { padding: 14, borderRadius: 16, borderWidth: StyleSheet.hairlineWidth, gap: 10 },
-  miniBtn: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: radius.pill },
 });

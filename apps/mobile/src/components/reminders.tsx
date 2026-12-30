@@ -30,6 +30,7 @@ import {
 } from "../lib/sheetSwipe";
 import { useLive, useSettings } from "../lib/store";
 import { agentTitle, dueTime } from "../lib/format";
+import { QUICK_EDIT_BUTTON_LABEL, buildQuickEditPrompt } from "../lib/quickEditPrompt";
 import { usePalette } from "../theme/theme";
 import { agentStatusLabel, fonts, motion, radius, space } from "../theme/tokens";
 import { CuteIcon, type CuteIconName } from "./icons";
@@ -41,12 +42,12 @@ const CLAMP = 5;
 /** Wide screens keep a readable line length. */
 const MAX_WIDTH = 560;
 
-export function RemindersSheet({ visible, reminders, name, onDismiss }: { visible: boolean; reminders: Reminder[]; name: string; onDismiss: () => void }) {
+export function RemindersSheet({ visible, reminders, name, onDismiss, onEditInChat }: { visible: boolean; reminders: Reminder[]; name: string; onDismiss: () => void; onEditInChat?: (prompt: string) => void }) {
   // Mounted only while open, so each opening starts its own slide-in.
-  return visible ? <Sheet reminders={reminders} name={name} onDismiss={onDismiss} /> : null;
+  return visible ? <Sheet reminders={reminders} name={name} onDismiss={onDismiss} onEditInChat={onEditInChat} /> : null;
 }
 
-function Sheet({ reminders, name, onDismiss }: { reminders: Reminder[]; name: string; onDismiss: () => void }) {
+function Sheet({ reminders, name, onDismiss, onEditInChat }: { reminders: Reminder[]; name: string; onDismiss: () => void; onEditInChat?: (prompt: string) => void }) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const { height: screen } = useWindowDimensions();
@@ -252,7 +253,17 @@ function Sheet({ reminders, name, onDismiss }: { reminders: Reminder[]; name: st
               contentContainerStyle={{ paddingHorizontal: space.lg, paddingTop: space.sm, paddingBottom: insets.bottom + space.xl, gap: space.md }}
             >
               {list.length ? (
-                list.map((r) => <ReminderCard key={r.id} r={r} now={now} scale={scale} agent={r.agent ? byKey.get(r.agent) : undefined} deviceName={(id) => devices[id]?.name} />)
+                list.map((r) => (
+                  <ReminderCard
+                    key={r.id}
+                    r={r}
+                    now={now}
+                    scale={scale}
+                    agent={r.agent ? byKey.get(r.agent) : undefined}
+                    deviceName={(id) => devices[id]?.name}
+                    onEditInChat={onEditInChat ? (prompt) => { onEditInChat(prompt); close(); } : undefined}
+                  />
+                ))
               ) : (
                 <Empty name={name} scale={scale} />
               )}
@@ -264,7 +275,7 @@ function Sheet({ reminders, name, onDismiss }: { reminders: Reminder[]; name: st
   );
 }
 
-function ReminderCard({ r, now, scale, agent, deviceName }: { r: Reminder; now: number; scale: number; agent?: Agent; deviceName: (id: string) => string | undefined }) {
+function ReminderCard({ r, now, scale, agent, deviceName, onEditInChat }: { r: Reminder; now: number; scale: number; agent?: Agent; deviceName: (id: string) => string | undefined; onEditInChat?: (prompt: string) => void }) {
   const p = usePalette();
   const [cancelling, setCancelling] = useState(false);
   const [failed, setFailed] = useState<string | null>(null);
@@ -316,6 +327,26 @@ function ReminderCard({ r, now, scale, agent, deviceName }: { r: Reminder; now: 
         </View>
 
         {r.agent ? <AgentStrip agent={agent} deviceName={agent ? deviceName(agent.deviceId) : undefined} scale={scale} /> : null}
+
+        {onEditInChat ? (
+          <Pressable
+            testID={`mobile-reminder-edit-in-chat-${r.id}`}
+            accessibilityRole="button"
+            onPress={() =>
+              onEditInChat(
+                buildQuickEditPrompt({
+                  kind: "reminder",
+                  title: r.text,
+                  dueText: when?.abs ?? watch ?? null,
+                  agentName: agent ? agentTitle(agent) : null,
+                }),
+              )
+            }
+            style={({ pressed }) => ({ alignSelf: "flex-start", paddingHorizontal: 10, paddingVertical: 5, borderRadius: radius.pill, backgroundColor: pressed ? p.surface3 : p.accentContainer })}
+          >
+            <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.accentText }}>{QUICK_EDIT_BUTTON_LABEL}</Text>
+          </Pressable>
+        ) : null}
 
         {failed ? <Text style={{ color: p.error, fontSize: 12.5 * scale, lineHeight: 18 * scale }}>没取消掉：{failed}</Text> : null}
       </View>

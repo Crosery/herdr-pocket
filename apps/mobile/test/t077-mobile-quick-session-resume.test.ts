@@ -572,9 +572,9 @@ describe("Mobile Quick-Resume Sessions, 1-Tap Filter Strip & Auto-Fold", () => {
     assert.equal(unpinBtn.props.icon, "pin-off");
   });
 
-  test("5. Real useSettings store persists recent/pinned keys, clears them on server switch & signOut, and keeps mobileUiV3=false", () => {
+  test("5. Real useSettings store persists recent/pinned keys, clears them on server switch & signOut, and defaults mobileUiV3=true with reversible Classic toggle", () => {
     const s = realStoreMod.useSettings;
-    assert.equal(s.getState().mobileUiV3, false, "mobileUiV3 default must remain false");
+    assert.equal(s.getState().mobileUiV3, true, "mobileUiV3 default must be true (minimal focused layout)");
     s.getState().set({ server: "https://a.pocket.example.com" });
     s.getState().recordRecentAgentKey("h1/hc:a1");
     s.getState().recordRecentAgentKey("h1/hc:a2");
@@ -589,6 +589,10 @@ describe("Mobile Quick-Resume Sessions, 1-Tap Filter Strip & Auto-Fold", () => {
     assert.deepEqual(s.getState().recentAgentKeys, []);
     assert.deepEqual(s.getState().pinnedAgentKeys, []);
 
+    // Reversible rollback to Classic layout persists across signOut, and toggles back cleanly
+    s.getState().set({ mobileUiV3: false });
+    assert.equal(s.getState().mobileUiV3, false);
+
     // signOut clears keys cleanly as well
     s.getState().recordRecentAgentKey("h2/hc:b1");
     s.getState().togglePinnedAgentKey("h2/hc:b1");
@@ -596,5 +600,7 @@ describe("Mobile Quick-Resume Sessions, 1-Tap Filter Strip & Auto-Fold", () => {
     assert.deepEqual(s.getState().recentAgentKeys, []);
     assert.deepEqual(s.getState().pinnedAgentKeys, []);
     assert.equal(s.getState().mobileUiV3, false);
+    s.getState().set({ mobileUiV3: true });
+    assert.equal(s.getState().mobileUiV3, true);
   });
 });
