@@ -1,7 +1,10 @@
-import { ArrowLeftRight, Clock, Monitor, RefreshCw, Trash2 } from "lucide-react";
+import { useState } from "react";
+import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
+import { ArrowLeftRight, Check, Clock, LogIn, Monitor, MoreHorizontal, PauseCircle, Pencil, PlayCircle, RefreshCw, Trash2, X } from "lucide-react";
 import type { ManagedAccountProvider, RegisteredAccountView } from "@herdr-pocket/protocol";
-import { PocketBadge, PocketButton, PocketIconButton } from "./PocketUI";
+import { PocketBadge, PocketButton, PocketIconButton, PocketInput } from "./PocketUI";
 import type { HostQuotaTarget } from "../lib/hostQuotasStore";
+import { classifyAccountRowVisualState } from "../lib/accountRecoveryClient";
 import {
   resolveRegisteredAccountDisplayState,
   resolveStrictAccountHost,
@@ -21,8 +24,12 @@ export interface QuotasAccountSwitcherTrayProps {
   countdownNowMs: number;
   accountBusyKey: string | null;
   pendingRemove: PendingRemoveAccountItem | null;
+  pausedAccountIds?: readonly string[];
   onSwitchAccount: (acct: RegisteredAccountView) => void;
   onRecoverAccount: (acct: RegisteredAccountView) => void;
+  onReloginAccount?: (acct: RegisteredAccountView) => void;
+  onRenameAccount?: (acct: RegisteredAccountView, nextLabel: string) => void;
+  onTogglePauseAutoSwitch?: (acct: RegisteredAccountView, paused: boolean) => void;
   onRequestRemove: (item: PendingRemoveAccountItem) => void;
   onConfirmRemove: () => void;
   onCancelRemove: () => void;
@@ -36,8 +43,9 @@ export interface QuotasAccountSwitcherTrayProps {
 }
 
 /**
- * Reusable zero-CLI per-provider local account switcher tray with explicit per-device
- * ownership chips, 401/429 circuit-breaker recovery actions, and inline remove confirmation.
+ * Zero-CLI per-provider local account switcher tray with 4-state alignment,
+ * expired inline re-login, per-row `⋯` menu (rename / pause auto-switch / remove),
+ * and inline remove confirmation.
  */
 export function QuotasAccountSwitcherTray({
   managedProvider,
@@ -48,15 +56,31 @@ export function QuotasAccountSwitcherTray({
   countdownNowMs,
   accountBusyKey,
   pendingRemove,
+  pausedAccountIds = [],
   onSwitchAccount,
   onRecoverAccount,
+  onReloginAccount,
+  onRenameAccount,
+  onTogglePauseAutoSwitch,
   onRequestRemove,
   onConfirmRemove,
   onCancelRemove,
   renderRemoveConfirm,
   renderSwitchButton,
 }: QuotasAccountSwitcherTrayProps) {
+  const [renamingKey, setRenamingKey] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const pausedSet = new Set(pausedAccountIds);
+
   if (providerAccounts.length === 0) return null;
+
+  const commitRename = (acct: RegisteredAccountView) => {
+    const clean = renameDraft.trim();
+    setRenamingKey(null);
+    if (clean && clean !== acct.label) {
+      onRenameAccount?.(acct, clean);
+    }
+  };
 
   return (
     <div
@@ -65,18 +89,17 @@ export function QuotasAccountSwitcherTray({
       data-managed-provider={managedProvider}
     >
       <div className="sf-quota-switcher-head">
-        <span className="sf-quota-switcher-title">
-          本机账号切换（{providerAccounts.length}）
-        </span>
+        <span className="sf-quota-switcher-title">本机账号切换（{providerAccounts.length}）</span>
         <span className="sf-quota-switcher-hint">凭据仅存本机 · 按设备隔离</span>
       </div>
       <div className="sf-quota-switcher-list">
         {providerAccounts.map((acct) => {
+          const rowKey = `${acct.hostId ?? ""}:${acct.id}`;
           const display = resolveRegisteredAccountDisplayState(acct, countdownNowMs);
-          const isSwitchingThis =
-            accountBusyKey === `switch:${acct.hostId ?? ""}:${acct.provider}:${acct.id}`;
-          const isProbingThis =
-            accountBusyKey === `probe:${acct.hostId ?? ""}:${acct.provider}`;
+          const visualState = classifyAccountRowVisualState(acct, countdownNowMs);
+          const isPausedAuto = pausedSet.has(acct.id);
+          const isSwitchingThis = accountBusyKey === `switch:${acct.hostId ?? ""}:${acct.provider}:${acct.id}`;
+          const isProbingThis = accountBusyKey === `probe:${acct.hostId ?? ""}:${acct.provider}`;
           const targetHost = resolveStrictAccountHost(acct, hostById, usageHosts);
           const isPendingRemoveRow = Boolean(
             pendingRemove &&
@@ -84,53 +107,32 @@ export function QuotasAccountSwitcherTray({
               pendingRemove.account.provider === acct.provider &&
               (!targetHost || pendingRemove.host.id === targetHost.id),
           );
+          const isRenamingThis = renamingKey === rowKey;
           const displayHostName = acct.hostName || targetHost?.name || "";
 
           return (
             <div
-              key={`${acct.hostId ?? ""}:${acct.id}`}
-              className={`sf-quota-switcher-row${acct.isActive ? " is-active" : ""}${isPendingRemoveRow ? " is-confirming-remove" : ""}`}
+              key={rowKey}
+              className={`sf-quota-switcher-row is-state-${visualState}${acct.isActive ? " is-active" : ""}${isPendingRemoveRow ? " is-confirming-remove" : ""}`}
               data-testid="quotas-switch-account-row"
               data-active={acct.isActive ? "true" : "false"}
+              data-row-state={visualState}
               data-host-id={acct.hostId ?? ""}
             >
               {isPendingRemoveRow ? (
                 renderRemoveConfirm ? (
                   renderRemoveConfirm(acct)
                 ) : (
-                  <div
-                    className="sf-quota-inline-remove"
-                    data-testid="quotas-inline-remove-confirm"
-                    role="status"
-                  >
+                  <div className="sf-quota-inline-remove" data-testid="quotas-inline-remove-confirm" role="status">
                     <div className="sf-quota-inline-remove-copy">
-                      <span className="sf-quota-inline-remove-title truncate">
-                        确认移除本机登记「{acct.label}」？
-                      </span>
+                      <span className="sf-quota-inline-remove-title truncate">确认移除本机登记「{acct.label}」？</span>
                       <span className="sf-quota-inline-remove-sub truncate">
-                        {acct.isActive
-                          ? "仅删除快速切换快照，不注销当前 CLI 登录"
-                          : "后续可随时重新登录后再次登记"}
+                        {acct.isActive ? "仅删除快速切换快照，不注销当前 CLI 登录" : "后续可随时重新登录后再次登记"}
                       </span>
                     </div>
                     <div className="sf-quota-inline-remove-actions">
-                      <PocketButton
-                        size="sm"
-                        variant="danger"
-                        data-testid="quotas-confirm-remove-btn"
-                        disabled={accountBusyKey !== null}
-                        onClick={onConfirmRemove}
-                      >
-                        确认移除
-                      </PocketButton>
-                      <PocketButton
-                        size="sm"
-                        variant="ghost"
-                        data-testid="quotas-cancel-remove-btn"
-                        onClick={onCancelRemove}
-                      >
-                        取消
-                      </PocketButton>
+                      <PocketButton size="sm" variant="danger" data-testid="quotas-confirm-remove-btn" disabled={accountBusyKey !== null} onClick={onConfirmRemove}>确认移除</PocketButton>
+                      <PocketButton size="sm" variant="ghost" data-testid="quotas-cancel-remove-btn" onClick={onCancelRemove}>取消</PocketButton>
                     </div>
                   </div>
                 )
@@ -138,65 +140,75 @@ export function QuotasAccountSwitcherTray({
                 <>
                   <div className="sf-quota-switcher-info">
                     <div className="sf-quota-switcher-main">
-                      {acct.isActive ? (
+                      {visualState === "active" ? (
                         <PocketBadge tone="mint">当前</PocketBadge>
+                      ) : visualState === "expired" ? (
+                        <PocketBadge tone="blush">已过期</PocketBadge>
+                      ) : visualState === "cooldown" ? (
+                        <PocketBadge tone="neutral">冷却中</PocketBadge>
                       ) : (
                         <PocketBadge tone="neutral">待命</PocketBadge>
                       )}
                       {showHostBadge && displayHostName ? (
-                        <span
-                          className="sf-quota-host-chip"
-                          data-testid="quotas-account-host-chip"
-                          title={`归属设备：${displayHostName}`}
-                        >
+                        <span className="sf-quota-host-chip" data-testid="quotas-account-host-chip" title={`归属设备：${displayHostName}`}>
                           <Monitor size={11} aria-hidden="true" />
                           <span className="truncate">{displayHostName}</span>
                         </span>
                       ) : null}
-                      <span className="sf-quota-switcher-label truncate" title={acct.label}>
-                        {acct.label}
-                      </span>
+                      {isRenamingThis ? (
+                        <div className="sf-quota-rename-inline" data-testid="quotas-rename-inline">
+                          <PocketInput
+                            value={renameDraft}
+                            aria-label="修改账号别名"
+                            autoFocus
+                            onChange={(e) => setRenameDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") { e.preventDefault(); commitRename(acct); }
+                              else if (e.key === "Escape") { e.preventDefault(); setRenamingKey(null); }
+                            }}
+                          />
+                          <PocketIconButton size="sm" aria-label="保存别名" onClick={() => commitRename(acct)}><Check size={12} /></PocketIconButton>
+                          <PocketIconButton size="sm" aria-label="取消重命名" onClick={() => setRenamingKey(null)}><X size={12} /></PocketIconButton>
+                        </div>
+                      ) : (
+                        <span className="sf-quota-switcher-label truncate" title={acct.label}>{acct.label}</span>
+                      )}
                       {acct.maskedEmail && acct.maskedEmail !== acct.label ? (
-                        <span className="sf-quota-meta-pill mono truncate" title={acct.maskedEmail}>
-                          {acct.maskedEmail}
-                        </span>
+                        <span className="sf-quota-meta-pill mono truncate" title={acct.maskedEmail}>{acct.maskedEmail}</span>
                       ) : null}
-                      {acct.plan ? (
-                        <span className="sf-quota-plan-pill">{acct.plan}</span>
+                      {acct.plan ? <span className="sf-quota-plan-pill">{acct.plan}</span> : null}
+                      {isPausedAuto && !acct.isActive ? (
+                        <span className="pk-badge neutral" data-testid="quotas-paused-auto-badge">已暂停自动切换</span>
                       ) : null}
                     </div>
                     <div className="sf-quota-switcher-sub">
-                      <PocketBadge tone={display.badgeTone} className="mono num">
-                        {display.badgeLabel}
-                      </PocketBadge>
+                      <PocketBadge tone={display.badgeTone} className="mono num">{display.badgeLabel}</PocketBadge>
                       {display.resetCountdownLabel ? (
                         <span className="sf-quota-switcher-countdown mono">
                           <Clock size={11} aria-hidden="true" />
                           <span>{display.resetCountdownLabel}</span>
                         </span>
                       ) : null}
-                      {acct.statusNote ? (
-                        <span className="sf-quota-switcher-note truncate" title={acct.statusNote}>
-                          {acct.statusNote}
-                        </span>
-                      ) : null}
+                      {acct.statusNote ? <span className="sf-quota-switcher-note truncate" title={acct.statusNote}>{acct.statusNote}</span> : null}
                     </div>
                   </div>
 
                   <div className="sf-quota-switcher-actions">
-                    {display.needsRecovery && targetHost ? (
-                      <PocketButton
-                        size="sm"
-                        variant="ghost"
-                        data-testid="quotas-recover-account-btn"
-                        disabled={accountBusyKey !== null}
-                        onClick={() => onRecoverAccount(acct)}
-                      >
+                    {visualState === "expired" && onReloginAccount && targetHost ? (
+                      <PocketButton size="sm" variant="primary" data-testid="quotas-relogin-account-btn" onClick={() => onReloginAccount(acct)}>
+                        <LogIn size={12} />
+                        <span>重新登录</span>
+                      </PocketButton>
+                    ) : null}
+                    {display.needsRecovery && visualState !== "expired" && targetHost ? (
+                      <PocketButton size="sm" variant="ghost" data-testid="quotas-recover-account-btn" disabled={accountBusyKey !== null} onClick={() => onRecoverAccount(acct)}>
                         <RefreshCw size={12} className={isProbingThis ? "spin" : ""} />
                         <span>{isProbingThis ? "检测中…" : display.recoveryLabel}</span>
                       </PocketButton>
                     ) : null}
-                    {!acct.isActive ? (
+                    {visualState === "active" ? (
+                      <span className="sf-quota-action-placeholder" aria-hidden="true" />
+                    ) : visualState !== "expired" ? (
                       renderSwitchButton ? (
                         renderSwitchButton({
                           acct,
@@ -205,31 +217,46 @@ export function QuotasAccountSwitcherTray({
                           onClick: () => onSwitchAccount(acct),
                         })
                       ) : (
-                        <PocketButton
-                          size="sm"
-                          variant="soft"
-                          data-testid="quotas-switch-account-btn"
-                          disabled={!acct.switchable || !targetHost || accountBusyKey !== null}
-                          onClick={() => onSwitchAccount(acct)}
-                        >
-                          {isSwitchingThis ? (
-                            <RefreshCw size={12} className="spin" />
-                          ) : (
-                            <ArrowLeftRight size={12} />
-                          )}
+                        <PocketButton size="sm" variant="soft" data-testid="quotas-switch-account-btn" disabled={!acct.switchable || !targetHost || accountBusyKey !== null} onClick={() => onSwitchAccount(acct)}>
+                          {isSwitchingThis ? <RefreshCw size={12} /> : <ArrowLeftRight size={12} />}
                           <span>{isSwitchingThis ? "切换中…" : "切换"}</span>
                         </PocketButton>
                       )
                     ) : null}
-                    {targetHost ? (
-                      <PocketIconButton
-                        size="sm"
-                        tooltip="移除本地登记"
-                        aria-label={`移除 ${acct.label}`}
-                        data-testid="quotas-remove-account-btn"
-                        disabled={accountBusyKey !== null}
-                        onClick={() => onRequestRemove({ host: targetHost, account: acct })}
-                      >
+                    {targetHost && (onRenameAccount || onTogglePauseAutoSwitch) ? (
+                      <DropdownMenu.Root>
+                        <DropdownMenu.Trigger asChild>
+                          <button
+                            type="button"
+                            className="pk-icon-btn sm"
+                            title="更多操作"
+                            aria-label={`更多操作 ${acct.label}`}
+                            data-testid="quotas-account-more-btn"
+                          >
+                            <MoreHorizontal size={13} />
+                          </button>
+                        </DropdownMenu.Trigger>
+                        <DropdownMenu.Portal>
+                          <DropdownMenu.Content className="pk-dropdown-content qqs-more-menu" align="end" sideOffset={4}>
+                            {onRenameAccount ? (
+                              <DropdownMenu.Item className="qqs-more-item" data-testid="quotas-menu-rename" onSelect={() => { setRenameDraft(acct.label); setRenamingKey(rowKey); }}>
+                                <Pencil size={12} /><span>重命名</span>
+                              </DropdownMenu.Item>
+                            ) : null}
+                            {onTogglePauseAutoSwitch && !acct.isActive ? (
+                              <DropdownMenu.Item className="qqs-more-item" data-testid="quotas-menu-toggle-pause" onSelect={() => onTogglePauseAutoSwitch(acct, !isPausedAuto)}>
+                                {isPausedAuto ? <PlayCircle size={12} /> : <PauseCircle size={12} />}
+                                <span>{isPausedAuto ? "恢复自动切入" : "暂停自动切入"}</span>
+                              </DropdownMenu.Item>
+                            ) : null}
+                            <DropdownMenu.Item className="qqs-more-item is-danger" data-testid="quotas-remove-account-btn" disabled={accountBusyKey !== null} onSelect={() => onRequestRemove({ host: targetHost, account: acct })}>
+                              <Trash2 size={12} /><span>移除本地登记</span>
+                            </DropdownMenu.Item>
+                          </DropdownMenu.Content>
+                        </DropdownMenu.Portal>
+                      </DropdownMenu.Root>
+                    ) : targetHost ? (
+                      <PocketIconButton size="sm" tooltip="移除本地登记" aria-label={`移除 ${acct.label}`} data-testid="quotas-remove-account-btn" disabled={accountBusyKey !== null} onClick={() => onRequestRemove({ host: targetHost, account: acct })}>
                         <Trash2 size={13} />
                       </PocketIconButton>
                     ) : null}

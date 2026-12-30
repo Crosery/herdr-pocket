@@ -80,7 +80,10 @@ import {
   fetchMultiHostUsage,
   useMultiHostUsage,
 } from "../../lib/hostUsageStore";
+import { QuotasAutoRecoveryControls } from "../../components/QuotaQuickSwitchSection";
 import { SpendOverviewPanel } from "../../components/SpendOverviewPanel";
+import { getPausedAccountIds, renameHostAccount, toggleAccountAutoSwitchPaused, useHostAutoSwitchPolicy } from "../../lib/accountRecoveryClient";
+import { resolveQuotaAlertsDisclosure } from "./settingsGroups";
 import type { HostUsageWindow } from "@herdr-pocket/protocol";
 import { liveStore, relTime, settingsStore } from "../../lib/store";
 import { fmtPctClean, normalizeQuotaWindowLabel } from "../../lib/turnTelemetry";
@@ -237,6 +240,7 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
   const [expandedSecondaryGroups, setExpandedSecondaryGroups] = useState<Record<string, boolean>>({});
   const [foldedAccountsOpen, setFoldedAccountsOpen] = useState(false);
   const [pendingRemove, setPendingRemove] = useState<PendingRemoveAccountItem | null>(null);
+  const [requestedLogin, setRequestedLogin] = useState<{ host: HostQuotaTarget; provider: ManagedAccountProvider; label?: string; autoStart?: boolean } | null>(null);
   const [countdownNowMs, setCountdownNowMs] = useState<number>(() => Date.now());
   const followupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -258,6 +262,7 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
     busyKey: accountBusyKey,
     lastFeedback: accountFeedback,
   } = useMultiHostAccounts(usageHosts);
+  const autoSwitchPolicy = useHostAutoSwitchPolicy(usageHosts[0]?.id).policy;
 
   const hostById = useMemo(() => {
     const map = new Map<string, HostQuotaTarget>();
@@ -410,6 +415,9 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
     setPendingRemove(null);
     void removeHostAccount(host, account.provider, account.id, account.isActive);
   }, [pendingRemove]);
+  const handleReloginAccount = useCallback((acct: RegisteredAccountView) => { const h = resolveStrictAccountHost(acct, hostById, usageHosts); if (h) setRequestedLogin({ host: h, provider: acct.provider, label: acct.label, autoStart: true }); }, [hostById, usageHosts]);
+  const handleRenameAccount = useCallback((acct: RegisteredAccountView, nextLabel: string) => { const h = resolveStrictAccountHost(acct, hostById, usageHosts); if (h) void renameHostAccount(h, acct.provider, acct.id, nextLabel); }, [hostById, usageHosts]);
+  const handleTogglePauseAutoSwitch = useCallback((acct: RegisteredAccountView, paused: boolean) => { const h = resolveStrictAccountHost(acct, hostById, usageHosts); if (h) void toggleAccountAutoSwitchPaused(h.id, acct.provider, acct.id, paused); }, [hostById, usageHosts]);
 
   const toggleSecondaryGroup = useCallback((groupId: string) => {
     setExpandedSecondaryGroups((prev) => ({ ...prev, [groupId]: !prev[groupId] }));
@@ -835,6 +843,10 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
                     pendingRemove={pendingRemove}
                     onSwitchAccount={handleSwitchAccount}
                     onRecoverAccount={handleRecoverAccount}
+                    pausedAccountIds={getPausedAccountIds(autoSwitchPolicy, managedProvider)}
+                    onReloginAccount={handleReloginAccount}
+                    onRenameAccount={handleRenameAccount}
+                    onTogglePauseAutoSwitch={handleTogglePauseAutoSwitch}
                     onRequestRemove={setPendingRemove}
                     onConfirmRemove={handleConfirmRemoveAccount}
                     onCancelRemove={() => setPendingRemove(null)}
@@ -916,6 +928,10 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
                   pendingRemove={pendingRemove}
                   onSwitchAccount={handleSwitchAccount}
                   onRecoverAccount={handleRecoverAccount}
+                  pausedAccountIds={getPausedAccountIds(autoSwitchPolicy, og.provider)}
+                  onReloginAccount={handleReloginAccount}
+                  onRenameAccount={handleRenameAccount}
+                  onTogglePauseAutoSwitch={handleTogglePauseAutoSwitch}
                   onRequestRemove={setPendingRemove}
                   onConfirmRemove={handleConfirmRemoveAccount}
                   onCancelRemove={() => setPendingRemove(null)}
@@ -1132,8 +1148,9 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
         onWindowChange={setUsageWindow}
       />
 
-      {/* Compact Low-Quota Alert Settings at the bottom */}
-      <SetHeading>预警</SetHeading>
+      {/* Compact Auto-Switch Recovery & Low-Quota Alert Settings */}
+      <SetHeading>自动容灾与预警</SetHeading>
+      <QuotasAutoRecoveryControls hosts={usageHosts} requestedLogin={requestedLogin} onClearRequestedLogin={() => setRequestedLogin(null)} />
       <SetRow
         title="低额度提醒"
         about="剩余低于阈值时提示"
@@ -1144,18 +1161,20 @@ export function QuotasPane({ onOpenMachines }: QuotasPaneProps = {}) {
           label="启用低额度提醒"
         />
       </SetRow>
-      <SetRow
-        title="阈值"
-        about="剩余比例"
-      >
-        <PocketSelect
-          size="sm"
-          ariaLabel="低额度预警阈值"
-          value={String(warnRemainingPct)}
-          options={THRESHOLD_SELECT_OPTIONS}
-          onValueChange={(v) => setQuotaAlertWarnPct(Number(v) as QuotaAlertWarnPct)}
-        />
-      </SetRow>
+      {resolveQuotaAlertsDisclosure({ alertsEnabled }).showThresholdRow ? (
+        <SetRow
+          title="阈值"
+          about="剩余比例"
+        >
+          <PocketSelect
+            size="sm"
+            ariaLabel="低额度预警阈值"
+            value={String(warnRemainingPct)}
+            options={THRESHOLD_SELECT_OPTIONS}
+            onValueChange={(v) => setQuotaAlertWarnPct(Number(v) as QuotaAlertWarnPct)}
+          />
+        </SetRow>
+      ) : null}
     </div>
   );
 }

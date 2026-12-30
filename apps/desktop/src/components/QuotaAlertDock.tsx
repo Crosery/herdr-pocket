@@ -1,11 +1,25 @@
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
-import { AlertTriangle, ShieldAlert, X } from "lucide-react";
-import type { QuotaAlertItem } from "@herdr-pocket/protocol";
-import { modalStackStore, topBannerVisibilityStore } from "./PocketUI";
+import { AlertTriangle, ArrowLeftRight, ShieldAlert, X } from "lucide-react";
+import type { ManagedAccountProvider, QuotaAlertItem, RegisteredAccountView } from "@herdr-pocket/protocol";
+import { modalStackStore, topBannerVisibilityStore, useToast } from "./PocketUI";
 import {
   acknowledgeVisibleQuotaAlerts,
   quotaAlertCenterStore,
+  type HostQuotaTarget,
 } from "../lib/hostQuotasStore";
+import {
+  fetchMultiHostAccounts,
+  resolveManagedProviderForGroup,
+  useMultiHostAccounts,
+} from "../lib/accountRegistryStore";
+import {
+  findQuotaStuckAgentsForProvider,
+  formatShortAccountAlias,
+  formatSwitchAndRecoverFeedback,
+  pickBestBackupAccount,
+  switchAndRecoverAccount,
+} from "../lib/accountRecoveryClient";
+import { allAgents, liveStore } from "../lib/store";
 import { fmtPctClean } from "../lib/turnTelemetry";
 import { teaHouseStore } from "../lib/teaHouse";
 import { openSettingsFrame, shellStore, tabLeaves, type ShellTab } from "../shell/shellStore";
@@ -185,17 +199,68 @@ export const QuotaAlertDock = memo(function QuotaAlertDock({
   placement = "overlay",
   onOpenQuotas,
 }: QuotaAlertDockProps) {
+  const toast = useToast();
   const alerts = quotaAlertCenterStore.use((s) => s.alerts);
   const workbenchMode = shellStore.use((s) => s.workbenchMode);
   const isSplitWorkPane = shellStore.use(isSplitWorkPaneActive);
   const settingsOpen = shellStore.use((s) => s.settings);
   const hasOpenModal = modalStackStore.use((s) => s.stack.length > 0);
   const teaSurfaceActive = teaHouseStore.use((s) => s.teaSurfaceActive);
+  const devices = liveStore.use((s) => s.devices);
+  const agentsMap = liveStore.use((s) => s.agents);
   const [paused, setPaused] = useState(false);
+  const [switching, setSwitching] = useState(false);
   const [documentVisible, setDocumentVisible] = useState(readDocumentVisible);
   const [windowFocused, setWindowFocused] = useState(readWindowFocused);
 
   const summary = useMemo(() => buildCoalescedQuotaAlertSummary(alerts), [alerts]);
+  const onlineHosts = useMemo<HostQuotaTarget[]>(
+    () =>
+      Object.values(devices)
+        .filter((d) => d.kind === "host" && d.online)
+        .map((d) => ({ id: d.id, name: d.name || d.id })),
+    [devices],
+  );
+  const { accounts: registeredAccounts, anyLoaded: accountsLoaded } = useMultiHostAccounts(onlineHosts);
+
+  const exhaustedRecoveryPlan = useMemo<{
+    provider: ManagedAccountProvider;
+    host: HostQuotaTarget;
+    backup: RegisteredAccountView;
+    stuckCount: number;
+    label: string;
+  } | null>(() => {
+    if (summary?.severity !== "exhausted") return null;
+    const flatAgents = allAgents(agentsMap);
+    for (const alert of alerts) {
+      if (alert.severity !== "exhausted") continue;
+      const provider = resolveManagedProviderForGroup(alert.providerKey, alert.source);
+      if (!provider) continue;
+      const candidateHost =
+        (alert.hostId ? onlineHosts.find((h) => h.id === alert.hostId) : undefined) ??
+        (alert.hostId ? { id: alert.hostId, name: alert.hostName || alert.hostId } : onlineHosts[0]);
+      if (!candidateHost) continue;
+      const { best } = pickBestBackupAccount(registeredAccounts, { provider, hostId: candidateHost.id });
+      if (!best) continue;
+      const stuckCount = findQuotaStuckAgentsForProvider(flatAgents, provider, candidateHost.id).length;
+      const alias = formatShortAccountAlias(best);
+      const pctText = typeof best.primaryRemainPct === "number" ? ` ${Math.round(best.primaryRemainPct)}%` : "";
+      const recoverPart = stuckCount > 0 ? ` 并续跑 ${stuckCount} 个` : "";
+      return {
+        provider,
+        host: candidateHost,
+        backup: best,
+        stuckCount,
+        label: `一键换号续跑（切至 ${alias}${pctText}${recoverPart}）`,
+      };
+    }
+    return null;
+  }, [agentsMap, alerts, onlineHosts, registeredAccounts, summary?.severity]);
+
+  useEffect(() => {
+    if (summary?.severity !== "exhausted" || onlineHosts.length === 0 || accountsLoaded) return;
+    void fetchMultiHostAccounts(onlineHosts, { sweepStandby: false });
+  }, [accountsLoaded, onlineHosts, summary?.severity]);
   const placementActive = placement !== "work-flow" || (variant === "desktop" && workbenchMode !== "assistant");
   const visible =
     placementActive &&
@@ -285,6 +350,31 @@ export const QuotaAlertDock = memo(function QuotaAlertDock({
     }
   }, [onOpenQuotas]);
 
+  const handleQuickSwitchAndRecover = useCallback(async () => {
+    if (!exhaustedRecoveryPlan || switching) return;
+    setSwitching(true);
+    try {
+      const res = await switchAndRecoverAccount(exhaustedRecoveryPlan.host, {
+        provider: exhaustedRecoveryPlan.provider,
+        accountId: exhaustedRecoveryPlan.backup.id,
+        recoverStuck: true,
+        scope: "quota_stuck_only",
+        autoContinue: true,
+        trigger: "manual",
+      });
+      const fb = formatSwitchAndRecoverFeedback(res);
+      toast(fb.text, fb.tone === "error");
+      if (res.ok) {
+        setPaused(false);
+        acknowledgeVisibleQuotaAlerts({ flush: true });
+      }
+    } catch (err) {
+      toast(err instanceof Error ? err.message : "一键换号续跑失败", true);
+    } finally {
+      setSwitching(false);
+    }
+  }, [exhaustedRecoveryPlan, switching, toast]);
+
   if (!visible || !summary) return null;
 
   const isCriticalTone = summary.severity === "exhausted" || summary.severity === "critical";
@@ -326,6 +416,19 @@ export const QuotaAlertDock = memo(function QuotaAlertDock({
         <span className="pk-quota-alert-text truncate" title={summary.line}>
           {summary.line}
         </span>
+        {exhaustedRecoveryPlan ? (
+          <button
+            type="button"
+            className="pk-quota-alert-primary"
+            data-testid="quota-alert-quick-switch-btn"
+            disabled={switching}
+            title={exhaustedRecoveryPlan.label}
+            onClick={() => void handleQuickSwitchAndRecover()}
+          >
+            <ArrowLeftRight size={11.5} aria-hidden="true" />
+            <span className="truncate">{switching ? "换号续跑中…" : exhaustedRecoveryPlan.label}</span>
+          </button>
+        ) : null}
         <button
           type="button"
           className="pk-quota-alert-view"

@@ -713,7 +713,10 @@ function extractPatchFilePath(input: unknown): string {
   return m?.[1]?.trim() ?? "";
 }
 
-export function extractT3FileDiffPills(tools: readonly ToolStep[]): T3FileDiffPill[] {
+export function extractT3FileDiffPills(
+  tools: readonly ToolStep[],
+  maxPills = COMPACT_TRACE_MAX_T3_FILE_PILLS,
+): T3FileDiffPill[] {
   const byPath = new Map<string, T3FileDiffPill>();
   for (const step of tools) {
     if (step.category !== "edit" && step.category !== "read") continue;
@@ -738,7 +741,7 @@ export function extractT3FileDiffPills(tools: readonly ToolStep[]): T3FileDiffPi
   const all = [...byPath.values()];
   // Prefer edited files with diff stats first, then read files
   all.sort((a, b) => Number(b.edited) - Number(a.edited) || (b.added + b.removed) - (a.added + a.removed));
-  return all.slice(0, COMPACT_TRACE_MAX_T3_FILE_PILLS);
+  return all.slice(0, Math.max(0, maxPills));
 }
 
 /**
