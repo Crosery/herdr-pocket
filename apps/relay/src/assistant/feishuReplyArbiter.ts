@@ -29,6 +29,8 @@ import {
   type FeishuGroupContextStore,
   type FeishuStructuredMention,
 } from "./feishuGroupContext.ts";
+import { runPhoneStage2, type FeishuTeamScope } from "./phoneFeishuConsult.ts";
+import { hasExplicitlyMentionedActiveSibling } from "./feishuScenarioDirect.ts";
 import type { Llm, LlmResult } from "./llm.ts";
 
 /** Default bounded coalescing window (ms) waiting for sibling same-domain WS deliveries; counted inside deadline. */
@@ -45,8 +47,9 @@ const ARBITER_SYSTEM_PROMPT = [
   "1. 闲聊、同事间普通对话、无需助理介入的消息 -> action='ignore'。",
   "2. 情绪负面、投诉、故障追责或敏感场景 -> 严禁轻浮表情反应，仅在确实能提供客观协助或需要主人介入时选择 reply 或 escalate_owner，否则 ignore。",
   "3. 裸 @ 某助理（无明确正文）-> 结合同域可见短期历史判断用户意图；无法判断则 ignore 或轻确认，禁止胡乱发挥。",
-  "4. 专业问题 -> 选择最匹配公开专长的一位 speakerCandidateId；若需内部会诊可附 consultantCandidateIds（绝不让多人同时公开发言）。",
-  "5. 涉及对外承诺、权限变更、写操作或不确定授权 -> action='escalate_owner'。",
+  "4. 人类明确 @ 某候选助理（mentionedDirectly=true）提出清晰问题或请求时，只要未触及安全禁区，应优先选择该助理 reply，避免无故 ignore。",
+  "5. 专业问题 -> 选择最匹配公开专长的一位 speakerCandidateId；若需内部会诊可附 consultantCandidateIds（绝不让多人同时公开发言）。",
+  "6. 涉及对外承诺、权限变更、写操作或不确定授权 -> action='escalate_owner'。",
   "仅输出一个 JSON 对象，不要包含 Markdown 代码块或额外说明：",
   '{"action":"ignore|reply|react_only|escalate_owner","speakerCandidateId":"cand_x","consultantCandidateIds":["cand_y"],"reaction":"THUMBSUP","escalateRef":"owner","reason":"简短原因","confidence":0.9}',
 ].join("\n");
@@ -93,21 +96,11 @@ export interface ArbiterModelPreflightResult {
  * Never reuses the owner's interactive session, never silently switches to cloud, and never falls back to regex.
  */
 export function probeArbiterModelCapability(desc: ArbiterModelCapabilityDescriptor): ArbiterModelPreflightResult {
-  if (!desc.supportsIsolatedSession) {
-    return { available: false, reason: "local_model_no_isolated_session" };
-  }
-  if (!desc.supportsToolFreeMode) {
-    return { available: false, reason: "local_model_not_tool_free" };
-  }
-  if (!desc.supportsHistoryFreeMode) {
-    return { available: false, reason: "local_model_not_history_free" };
-  }
-  if (!desc.supportsCancellation) {
-    return { available: false, reason: "local_model_not_cancellable" };
-  }
-  if (!desc.supportsStructuredOutput) {
-    return { available: false, reason: "local_model_no_structured_output" };
-  }
+  if (!desc.supportsIsolatedSession) return { available: false, reason: "local_model_no_isolated_session" };
+  if (!desc.supportsToolFreeMode) return { available: false, reason: "local_model_not_tool_free" };
+  if (!desc.supportsHistoryFreeMode) return { available: false, reason: "local_model_not_history_free" };
+  if (!desc.supportsCancellation) return { available: false, reason: "local_model_not_cancellable" };
+  if (!desc.supportsStructuredOutput) return { available: false, reason: "local_model_no_structured_output" };
   return { available: true };
 }
 
@@ -144,28 +137,19 @@ export interface FeishuArbiterSubmitInput {
     decisionId: string;
     decision: FeishuArbiterDecision;
     candidatesByBindingId: Map<string, ArbiterCandidatePublicCard>;
-  }) => Promise<void> | void;
+  }) => Promise<void | { keepPending?: boolean }> | void | { keepPending?: boolean };
+  onFailed?: (info: { reason: string; candidatesByBindingId: Map<string, ArbiterCandidatePublicCard> }) => Promise<void> | void;
 }
 
 interface PendingCoalesceBatch {
-  arbKey: string;
-  authDomain: string;
-  roomId: string;
-  threadId?: string;
-  rootId?: string;
-  parentId?: string;
-  messageId: string;
-  senderKind: FeishuSenderKind;
-  senderId: string;
-  senderLabel: string;
-  text: string;
-  mentions: FeishuStructuredMention[];
-  startedAt: number;
-  expectedEligibleCount: number;
+  arbKey: string; authDomain: string; roomId: string; threadId?: string; rootId?: string; parentId?: string;
+  messageId: string; senderKind: FeishuSenderKind; senderId: string; senderLabel: string; text: string;
+  mentions: FeishuStructuredMention[]; startedAt: number; expectedEligibleCount: number;
   candidates: Map<string, ArbiterCandidatePublicCard>;
   onResolved: FeishuArbiterSubmitInput["onResolved"];
-  timer: ReturnType<typeof setTimeout> | null;
-  sealed: boolean;
+  onFailed?: FeishuArbiterSubmitInput["onFailed"];
+  timer: ReturnType<typeof setTimeout> | null; sealed: boolean;
+  completion: Promise<void>; resolveCompletion: () => void;
 }
 
 export interface FeishuReplyArbiterDeps {
@@ -208,6 +192,7 @@ export class FeishuReplyArbiter {
   private readonly coalesceWindowMs: number;
   private readonly pendingBatches = new Map<string, PendingCoalesceBatch>();
   private readonly inflightJobs = new Set<Promise<void>>();
+  private readonly inflightByArbKey = new Map<string, Promise<void>>();
   private closed = false;
 
   readonly metrics: FeishuArbiterMetrics = {
@@ -236,6 +221,7 @@ export class FeishuReplyArbiter {
     for (const batch of this.pendingBatches.values()) {
       if (batch.timer) clearTimeout(batch.timer);
       batch.sealed = true;
+      batch.resolveCompletion();
     }
     this.pendingBatches.clear();
   }
@@ -254,26 +240,41 @@ export class FeishuReplyArbiter {
    * Submits one binding's verified receipt into the shared-domain arbitration batch `D/verifiedRoom/messageId`.
    * Coalesces concurrent sibling deliveries so N bots receiving the same message trigger strictly 1 arbiter call.
    */
-  submitGroupMessage(input: FeishuArbiterSubmitInput): void {
-    if (this.closed) return;
+  submitGroupMessage(input: FeishuArbiterSubmitInput): Promise<void> {
+    if (this.closed) return Promise.resolve();
+    const mentionedOpenIds = new Set(input.mentions.map((m) => m.openId).filter((id): id is string => Boolean(id)));
+    if (!input.candidate.mentionedDirectly && hasExplicitlyMentionedActiveSibling(this.deps.store, input.authDomain, mentionedOpenIds, new Set([input.candidate.binding.bindingId]))) {
+      return Promise.resolve();
+    }
     const arbKey = `${input.authDomain}/${input.roomId}/${input.messageId}`;
 
-    // Late arrival after durable arbitration claim already exists: record evidence only, never double-arbitrate.
-    if (this.deps.store.getArbitrationClaim(arbKey)) {
-      return;
+    const liveJob = this.inflightByArbKey.get(arbKey);
+    if (liveJob) return liveJob;
+
+    // Terminal arbitration claim already exists: never double-arbitrate unless a directly mentioned target
+    // arrives after an unmentioned sibling's stale `ignore` claim that excluded this binding.
+    const existingClaim = this.deps.store.getArbitrationClaim(arbKey);
+    const canSupersedeIgnore = Boolean(
+      input.candidate.mentionedDirectly && existingClaim?.status === "completed" &&
+      existingClaim.decision?.action === "ignore" && !existingClaim.candidateBindingIds.includes(input.candidate.binding.bindingId),
+    );
+    if (existingClaim && !canSupersedeIgnore && (existingClaim.status === "completed" || existingClaim.status === "failed" || existingClaim.status === "unknown")) {
+      return Promise.resolve();
     }
 
     let batch = this.pendingBatches.get(arbKey);
     if (batch) {
-      if (batch.sealed) return;
+      if (batch.sealed) return batch.completion;
       batch.candidates.set(input.candidate.binding.bindingId, input.candidate);
       batch.expectedEligibleCount = Math.max(batch.expectedEligibleCount, input.expectedEligibleCount);
       if (batch.candidates.size >= batch.expectedEligibleCount) {
         this.sealAndRun(batch);
       }
-      return;
+      return batch.completion;
     }
 
+    let resolveCompletion!: () => void;
+    const completion = new Promise<void>((resolve) => { resolveCompletion = resolve; });
     batch = {
       arbKey,
       authDomain: input.authDomain,
@@ -291,14 +292,17 @@ export class FeishuReplyArbiter {
       expectedEligibleCount: Math.max(1, input.expectedEligibleCount),
       candidates: new Map([[input.candidate.binding.bindingId, input.candidate]]),
       onResolved: input.onResolved,
+      ...(input.onFailed ? { onFailed: input.onFailed } : {}),
       timer: null,
       sealed: false,
+      completion,
+      resolveCompletion,
     };
     this.pendingBatches.set(arbKey, batch);
 
     if (batch.candidates.size >= batch.expectedEligibleCount || this.coalesceWindowMs <= 0) {
       this.sealAndRun(batch);
-      return;
+      return batch.completion;
     }
 
     const waitMs = Math.min(this.coalesceWindowMs, Math.max(1, this.deadlineMs - 50));
@@ -307,10 +311,14 @@ export class FeishuReplyArbiter {
       this.sealAndRun(batch!);
     }, waitMs);
     batch.timer.unref?.();
+    return batch.completion;
   }
 
   private sealAndRun(batch: PendingCoalesceBatch): void {
-    if (batch.sealed || this.closed) return;
+    if (batch.sealed || this.closed) {
+      batch.resolveCompletion();
+      return;
+    }
     batch.sealed = true;
     if (batch.timer) {
       clearTimeout(batch.timer);
@@ -324,7 +332,10 @@ export class FeishuReplyArbiter {
       })
       .finally(() => {
         this.inflightJobs.delete(job);
+        if (this.inflightByArbKey.get(batch.arbKey) === job) this.inflightByArbKey.delete(batch.arbKey);
+        batch.resolveCompletion();
       });
+    this.inflightByArbKey.set(batch.arbKey, job);
     this.inflightJobs.add(job);
   }
 
@@ -335,214 +346,196 @@ export class FeishuReplyArbiter {
       return;
     }
 
+    const mentionedCandidates = candidateList.filter((c) => c.mentionedDirectly);
+    const mentionOpenIds = new Set(batch.mentions.map((m) => m.openId).filter((id): id is string => Boolean(id)));
+    if (mentionedCandidates.length === 0 && hasExplicitlyMentionedActiveSibling(this.deps.store, batch.authDomain, mentionOpenIds, new Set(candidateList.map((c) => c.binding.bindingId)))) {
+      return;
+    }
+
     const claim = this.deps.store.tryClaimArbitration({
       authDomain: batch.authDomain,
       roomId: batch.roomId,
       messageId: batch.messageId,
       candidateBindingIds: candidateList.map((c) => c.binding.bindingId),
+      ...(mentionedCandidates[0] ? { supersedeUnmentionedIgnoreBindingId: mentionedCandidates[0].binding.bindingId } : {}),
     });
     if (!claim.claimed) {
       return;
     }
 
-    if (this.deps.probeModelCapability) {
-      const preflight = probeArbiterModelCapability(this.deps.probeModelCapability());
-      if (!preflight.available) {
-        const failDecision: FeishuArbiterDecision = {
-          action: "ignore",
-          reason: preflight.reason ?? "model_preflight_unavailable",
-          errorCode: preflight.reason ?? "model_preflight_unavailable",
-          confidence: 0,
-        };
-        this.metrics.modelError += 1;
-        this.deps.store.commitArbitrationDecision(claim.arbKey, claim.leaseToken, failDecision, "failed");
+    try {
+      // Restart recovery after crash during stage-2 `prepare`: reuse committed judge decision without re-running judge.
+      if (claim.resumedDecision) {
+        if (this.closed) return;
+        const resumed = claim.resumedDecision;
+        if (resumed.action === "ignore") {
+          this.deps.store.completeArbitrationClaim(claim.arbKey);
+          return;
+        }
+        if (resumed.speakerBindingId && !batch.candidates.has(resumed.speakerBindingId)) {
+          const liveSpeaker = this.deps.store.getBinding(resumed.speakerBindingId);
+          if (!liveSpeaker || liveSpeaker.status !== "active") this.deps.store.completeArbitrationClaim(claim.arbKey);
+          return;
+        }
+        const resolved = await batch.onResolved({ decisionId: claim.decisionId, decision: resumed, candidatesByBindingId: batch.candidates });
+        if (!this.closed && !resolved?.keepPending) this.deps.store.completeArbitrationClaim(claim.arbKey);
         return;
       }
-    }
 
-    const llm = this.deps.resolveArbiterLlm();
-    if (!llm) {
-      const failDecision: FeishuArbiterDecision = {
-        action: "ignore",
-        reason: "arbiter_llm_missing",
-        errorCode: "arbiter_llm_missing",
-        confidence: 0,
+      const failArb = async (reason: string, kind: "error" | "timeout") => {
+        if (this.closed) return;
+        const d: FeishuArbiterDecision = { action: "ignore", reason, errorCode: reason, ...(kind === "timeout" ? { timedOut: true } : {}), confidence: 0 };
+        if (kind === "timeout") this.metrics.timedOut += 1; else this.metrics.modelError += 1;
+        this.deps.store.commitArbitrationDecision(claim.arbKey, claim.leaseToken, d, "failed");
+        await batch.onFailed?.({ reason, candidatesByBindingId: batch.candidates });
       };
-      this.metrics.modelError += 1;
-      this.deps.store.commitArbitrationDecision(claim.arbKey, claim.leaseToken, failDecision, "failed");
-      return;
-    }
 
-    const elapsedBeforeCall = Math.max(0, this.now() - batch.startedAt);
-    const remainingBudgetMs = this.deadlineMs - elapsedBeforeCall;
-    if (remainingBudgetMs <= 10) {
-      const timeoutDecision: FeishuArbiterDecision = {
-        action: "ignore",
-        timedOut: true,
-        errorCode: "arbiter_deadline_exhausted_before_start",
-        reason: "arbiter_deadline_exhausted_before_start",
-        confidence: 0,
-      };
-      this.metrics.timedOut += 1;
-      this.deps.store.commitArbitrationDecision(claim.arbKey, claim.leaseToken, timeoutDecision, "failed");
-      return;
-    }
+      if (this.deps.probeModelCapability) {
+        const preflight = probeArbiterModelCapability(this.deps.probeModelCapability());
+        if (!preflight.available) { await failArb(preflight.reason ?? "model_preflight_unavailable", "error"); return; }
+      }
 
-    // Build opaque candidate IDs so the LLM can NEVER invent or inject arbitrary connector IDs.
-    const tokenToBindingId = new Map<string, string>();
-    const roster = candidateList.map((c, idx) => {
-      const candidateId = `cand_${idx + 1}`;
-      tokenToBindingId.set(candidateId, c.binding.bindingId);
-      return {
-        candidateId,
-        displayName: c.displayName,
-        role: c.role,
-        specialty: c.specialty,
-        skills: c.skills.slice(0, 8),
-        scenario: c.policy.scenario,
-        mentionedDirectly: c.mentionedDirectly,
-      };
-    });
+      const llm = this.deps.resolveArbiterLlm();
+      if (!llm) { await failArb("arbiter_llm_missing", "error"); return; }
 
-    const eligibleBindingIds = candidateList.map((c) => c.binding.bindingId);
-    const sharedHistory = this.deps.contextStore.getSharedVisibleHistory({
-      authDomain: batch.authDomain,
-      roomId: batch.roomId,
-      threadId: batch.threadId,
-      eligibleBindingIds,
-      now: this.now(),
-    });
+      const elapsedBeforeCall = Math.max(0, this.now() - batch.startedAt);
+      const remainingBudgetMs = this.deadlineMs - elapsedBeforeCall;
+      if (remainingBudgetMs <= 10) { await failArb("arbiter_deadline_exhausted_before_start", "timeout"); return; }
 
-    const scenarioSet = [...new Set(candidateList.map((c) => c.policy.scenario))] as FeishuScenarioMode[];
-    const userEnvelope = buildUntrustedGroupDataEnvelope({
-      roomId: batch.roomId,
-      ...(batch.threadId ? { threadId: batch.threadId } : {}),
-      scenarios: scenarioSet,
-      candidates: roster,
-      recentVisibleHistory: sharedHistory,
-      currentMessage: {
-        messageId: batch.messageId,
-        senderKind: batch.senderKind,
-        senderLabel: batch.senderLabel,
-        text: batch.text,
-        mentions: batch.mentions.map((m) => ({
-          ...(m.openId ? { openId: m.openId } : {}),
-          ...(m.name ? { name: m.name } : {}),
-        })),
-      },
-    });
-
-    const ctrl = new AbortController();
-    let timedOut = false;
-    const callStartedAt = this.now();
-    const timer = setTimeout(() => {
-      timedOut = true;
-      ctrl.abort();
-    }, remainingBudgetMs);
-    timer.unref?.();
-
-    this.metrics.arbiterCalls += 1;
-    let rawResult: LlmResult | null = null;
-    try {
-      rawResult = await Promise.race([
-        llm({
-          system: ARBITER_SYSTEM_PROMPT,
-          messages: [{ role: "user", content: userEnvelope }],
-          tools: [],
-          toolChoice: "none",
-          forceNewSession: true,
-          maxTokens: FEISHU_ARBITER_MAX_TOKENS,
-          signal: ctrl.signal,
-        }),
-        new Promise<never>((_, reject) => {
-          ctrl.signal.addEventListener("abort", () => reject(new Error("arbiter_timeout")), { once: true });
-        }),
-      ]);
-    } catch {
-      rawResult = null;
-    } finally {
-      clearTimeout(timer);
-    }
-
-    const latencyMs = Math.max(0, this.now() - callStartedAt);
-    this.metrics.arbiterLatenciesMs.push(latencyMs);
-
-    if (rawResult?.usage) {
-      this.metrics.inputTokens += rawResult.usage.inputTokens;
-      this.metrics.outputTokens += rawResult.usage.outputTokens;
-    }
-
-    if (timedOut || this.now() - batch.startedAt > this.deadlineMs) {
-      const timeoutDecision: FeishuArbiterDecision = {
-        action: "ignore",
-        timedOut: true,
-        errorCode: "arbiter_timeout",
-        reason: "arbiter_timeout",
-        confidence: 0,
-      };
-      this.metrics.timedOut += 1;
-      this.deps.store.commitArbitrationDecision(claim.arbKey, claim.leaseToken, timeoutDecision, "failed");
-      return;
-    }
-
-    if (!rawResult) {
-      const errDecision: FeishuArbiterDecision = {
-        action: "ignore",
-        errorCode: "arbiter_llm_error",
-        reason: "arbiter_llm_error",
-        confidence: 0,
-      };
-      this.metrics.modelError += 1;
-      this.deps.store.commitArbitrationDecision(claim.arbKey, claim.leaseToken, errDecision, "failed");
-      return;
-    }
-
-    const decision = this.validateArbiterOutput(extractTextFromLlmResult(rawResult), tokenToBindingId);
-    if (!decision) {
-      const invalidDecision: FeishuArbiterDecision = {
-        action: "ignore",
-        errorCode: "arbiter_invalid_structured_output",
-        reason: "arbiter_invalid_structured_output",
-        confidence: 0,
-      };
-      this.metrics.modelError += 1;
-      this.deps.store.commitArbitrationDecision(claim.arbKey, claim.leaseToken, invalidDecision, "failed");
-      return;
-    }
-
-    if (decision.action === "ignore") {
-      this.metrics.modelIgnored += 1;
-    }
-
-    // Strict explicit-mention ownership: when human explicitly @-mentioned one or more candidates,
-    // an unmentioned sibling bot MUST NEVER steal the primary speaker turn.
-    const mentionedCandidates = candidateList.filter((c) => c.mentionedDirectly);
-    let finalDecision = decision;
-    if (
-      mentionedCandidates.length > 0 &&
-      (decision.action === "reply" || decision.action === "react_only") &&
-      decision.speakerBindingId &&
-      !mentionedCandidates.some((c) => c.binding.bindingId === decision.speakerBindingId)
-    ) {
-      const preferred = mentionedCandidates[0]!.binding.bindingId;
-      finalDecision = {
-        ...decision,
-        speakerBindingId: preferred,
-        ...(decision.consultantBindingIds
-          ? { consultantBindingIds: decision.consultantBindingIds.filter((id) => id !== preferred) }
-          : {}),
-      };
-    }
-
-    const committed = this.deps.store.commitArbitrationDecision(claim.arbKey, claim.leaseToken, finalDecision, "decided");
-    if (!committed || this.closed) return;
-
-    if (finalDecision.action !== "ignore") {
-      await batch.onResolved({
-        decisionId: claim.decisionId,
-        decision: finalDecision,
-        candidatesByBindingId: batch.candidates,
+      // Build opaque candidate IDs so the LLM can NEVER invent or inject arbitrary connector IDs.
+      const tokenToBindingId = new Map<string, string>();
+      const roster = candidateList.map((c, idx) => {
+        const candidateId = `cand_${idx + 1}`;
+        tokenToBindingId.set(candidateId, c.binding.bindingId);
+        return {
+          candidateId,
+          displayName: c.displayName,
+          role: c.role,
+          specialty: c.specialty,
+          skills: c.skills.slice(0, 8),
+          scenario: c.policy.scenario,
+          mentionedDirectly: c.mentionedDirectly,
+        };
       });
+
+      const eligibleBindingIds = candidateList.map((c) => c.binding.bindingId);
+      const sharedHistory = this.deps.contextStore.getSharedVisibleHistory({
+        authDomain: batch.authDomain,
+        roomId: batch.roomId,
+        threadId: batch.threadId,
+        eligibleBindingIds,
+        now: this.now(),
+      });
+
+      const scenarioSet = [...new Set(candidateList.map((c) => c.policy.scenario))] as FeishuScenarioMode[];
+      const userEnvelope = buildUntrustedGroupDataEnvelope({
+        roomId: batch.roomId,
+        ...(batch.threadId ? { threadId: batch.threadId } : {}),
+        scenarios: scenarioSet,
+        candidates: roster,
+        recentVisibleHistory: sharedHistory,
+        currentMessage: {
+          messageId: batch.messageId,
+          senderKind: batch.senderKind,
+          senderLabel: batch.senderLabel,
+          text: batch.text,
+          mentions: batch.mentions.map((m) => ({
+            ...(m.openId ? { openId: m.openId } : {}),
+            ...(m.name ? { name: m.name } : {}),
+          })),
+        },
+      });
+
+      const ctrl = new AbortController();
+      let timedOut = false;
+      const callStartedAt = this.now();
+      const timer = setTimeout(() => {
+        timedOut = true;
+        ctrl.abort();
+      }, remainingBudgetMs);
+      timer.unref?.();
+
+      this.metrics.arbiterCalls += 1;
+      let rawResult: LlmResult | null = null;
+      try {
+        rawResult = await Promise.race([
+          llm({
+            system: ARBITER_SYSTEM_PROMPT,
+            messages: [{ role: "user", content: userEnvelope }],
+            tools: [],
+            toolChoice: "none",
+            forceNewSession: true,
+            maxTokens: FEISHU_ARBITER_MAX_TOKENS,
+            signal: ctrl.signal,
+          }),
+          new Promise<never>((_, reject) => {
+            ctrl.signal.addEventListener("abort", () => reject(new Error("arbiter_timeout")), { once: true });
+          }),
+        ]);
+      } catch {
+        rawResult = null;
+      } finally {
+        clearTimeout(timer);
+      }
+
+      if (this.closed) return;
+
+      const latencyMs = Math.max(0, this.now() - callStartedAt);
+      this.metrics.arbiterLatenciesMs.push(latencyMs);
+
+      if (rawResult?.usage) {
+        this.metrics.inputTokens += rawResult.usage.inputTokens;
+        this.metrics.outputTokens += rawResult.usage.outputTokens;
+      }
+
+      if (timedOut || this.now() - batch.startedAt > this.deadlineMs) { await failArb("arbiter_timeout", "timeout"); return; }
+      if (!rawResult) { await failArb("arbiter_llm_error", "error"); return; }
+
+      const decision = this.validateArbiterOutput(extractTextFromLlmResult(rawResult), tokenToBindingId);
+      if (!decision) { await failArb("arbiter_invalid_structured_output", "error"); return; }
+
+      if (decision.action === "ignore") {
+        this.metrics.modelIgnored += 1;
+      }
+
+      // Strict explicit-mention ownership: an unmentioned sibling batch MUST NEVER commit a terminal
+      // claim when another active sibling in the domain was explicitly @-mentioned.
+      if (mentionedCandidates.length === 0 && hasExplicitlyMentionedActiveSibling(this.deps.store, batch.authDomain, mentionOpenIds, new Set(candidateList.map((c) => c.binding.bindingId)))) {
+        this.deps.store.releasePendingArbitrationClaim(claim.arbKey, claim.leaseToken);
+        return;
+      }
+      let finalDecision = decision;
+      if (
+        mentionedCandidates.length > 0 &&
+        (decision.action === "reply" || decision.action === "react_only") &&
+        decision.speakerBindingId &&
+        !mentionedCandidates.some((c) => c.binding.bindingId === decision.speakerBindingId)
+      ) {
+        const preferred = mentionedCandidates[0]!.binding.bindingId;
+        finalDecision = {
+          ...decision,
+          speakerBindingId: preferred,
+          ...(decision.consultantBindingIds
+            ? { consultantBindingIds: decision.consultantBindingIds.filter((id) => id !== preferred) }
+            : {}),
+        };
+      }
+
+      const committed = this.deps.store.commitArbitrationDecision(
+        claim.arbKey, claim.leaseToken, finalDecision, finalDecision.action === "ignore" ? "completed" : "decided",
+      );
+      if (!committed || this.closed) return;
+
+      if (finalDecision.action !== "ignore") {
+        const resolved = await batch.onResolved({
+          decisionId: claim.decisionId,
+          decision: finalDecision,
+          candidatesByBindingId: batch.candidates,
+        });
+        if (!this.closed && !resolved?.keepPending) this.deps.store.completeArbitrationClaim(claim.arbKey);
+      }
+    } finally {
+      this.deps.store.releaseArbitrationClaimInFlight(claim.arbKey);
     }
   }
 
@@ -622,11 +615,12 @@ export class FeishuReplyArbiter {
     senderKind: FeishuSenderKind;
     senderLabel: string;
     text: string;
+    phoneTeam?: FeishuTeamScope;
     handoffTaskSummary?: string;
     deadlineMs?: number;
-  }): Promise<FeishuStage2ExecutionResult> {
+  }): Promise<FeishuStage2ExecutionResult & { error?: string }> {
     const llm = this.deps.resolveExecutorLlm?.(input.speaker.binding) ?? this.deps.resolveArbiterLlm();
-    if (!llm) return { outcome: "silent" };
+    if (!llm) return { outcome: "silent", error: "stage2_llm_missing" };
 
     const eligibleIds = [input.speaker.binding.bindingId];
     const visibleHistory = this.deps.contextStore.getSharedVisibleHistory({
@@ -639,7 +633,7 @@ export class FeishuReplyArbiter {
 
     // Optional private internal consultation (consultants NEVER post publicly into work groups).
     const consultantNotes: Array<{ advisor: string; note: string }> = [];
-    if (input.speaker.policy.allowInternalConsult && input.consultants.length > 0) {
+    if (!input.phoneTeam && input.speaker.policy.allowInternalConsult && input.consultants.length > 0) {
       for (const consultant of input.consultants.slice(0, 2)) {
         const consultLlm = this.deps.resolveExecutorLlm?.(consultant.binding) ?? llm;
         const note = await this.runPrivateConsult(consultLlm, consultant, input.text, visibleHistory);
@@ -685,9 +679,10 @@ export class FeishuReplyArbiter {
 
     this.metrics.stage2Calls += 1;
     let rawResult: LlmResult | null = null;
+    let stage2Err: string | undefined;
     try {
       rawResult = await Promise.race([
-        llm({
+        runPhoneStage2(llm, {
           system: STAGE2_SYSTEM_PROMPT,
           messages: [{ role: "user", content: userEnvelope }],
           tools: [],
@@ -695,13 +690,14 @@ export class FeishuReplyArbiter {
           forceNewSession: true,
           maxTokens: FEISHU_STAGE2_MAX_TOKENS,
           signal: ctrl.signal,
-        }),
+        }, input.phoneTeam),
         new Promise<never>((_, reject) => {
           ctrl.signal.addEventListener("abort", () => reject(new Error("stage2_timeout")), { once: true });
         }),
       ]);
-    } catch {
+    } catch (err) {
       rawResult = null;
+      stage2Err = err instanceof Error && err.message ? err.message : "stage2_llm_error";
     } finally {
       clearTimeout(timer);
     }
@@ -710,7 +706,7 @@ export class FeishuReplyArbiter {
       this.metrics.inputTokens += rawResult.usage.inputTokens;
       this.metrics.outputTokens += rawResult.usage.outputTokens;
     }
-    if (!rawResult) return { outcome: "silent" };
+    if (!rawResult) return { outcome: "silent", error: stage2Err || "stage2_llm_error" };
 
     const obj = parseStrictJsonObject(extractTextFromLlmResult(rawResult));
     if (!obj) return { outcome: "silent" };

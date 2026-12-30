@@ -134,7 +134,8 @@ import { handleInboundWebhookHttp, handleWebhookAdminHttp } from "./assistant/ev
 import { issueSetupCode, type SetupInfo } from "./setup.ts";
 import { joinLanding, notFoundLanding, pairLanding, type LandingPage } from "./landing.ts";
 import { Assistant, type AssistantOptions } from "./assistant/assistant.ts";
-import { handleAssistantMessagesHttp, handleAssistantQueueHttp } from "./assistant/queueHttp.ts";
+import { handleAssistantMessagesHttp, handleAssistantQueueHttp, handleAssistantStopHttp } from "./assistant/queueHttp.ts";
+import { handleAssistantMemoHttp } from "./assistant/memoHttp.ts";
 import { normalizeBusyMessageMode } from "./assistant/turnMailbox.ts";
 import {
   ASSISTANT_ATTACHMENT_ID_RE,
@@ -142,6 +143,7 @@ import {
   AssistantAttachmentStore,
 } from "./assistant/attachments.ts";
 import { PRIVATE_MEDIA_HEADERS } from "./assistant/privateMediaHeaders.ts";
+import { sendConditionalJson, sendConditionalPrivateAttachment } from "./httpCacheHelpers.ts";
 import { AssistantMediaStore, AssistantPluginRuntime } from "./assistant/pluginRuntime.ts";
 import { PluginCapabilityLearner } from "./assistant/pluginCapabilityLearner.ts";
 import { PluginModelCatalogService } from "./assistant/pluginModelCatalog.ts";
@@ -165,7 +167,10 @@ import type { FeishuScenarioCoordinator } from "./assistant/feishuScenario.ts";
 import type { ArbiterModelCapabilityDescriptor } from "./assistant/feishuReplyArbiter.ts";
 import { QqBridgeManager } from "./assistant/qqBridge.ts";
 import { SocialProvisioner } from "./assistant/socialProvision.ts";
+import { awaitBridgeReceipt } from "./assistant/bridgeReplySemantics.ts";
+import { pairedOwnerId } from "./assistant/phoneIdentity.ts";
 import { SocialPhoneService } from "./assistant/socialPhoneService.ts";
+import { wechatBindingIndex } from "./assistant/wechatBinding.ts";
 import { handleSocialPhoneRoutes } from "./assistant/socialPhoneRoutes.ts";
 import { WechatBridgeManager } from "./assistant/wechatBridge.ts";
 import { WecomBridgeManager } from "./assistant/wecomBridge.ts";
@@ -481,7 +486,9 @@ export class Relay {
       onConnected: async (payload, actor, attemptId) => {
         const existing = this.eff.view.connectors ?? [];
         const payloadEpNorm = payload.endpoint ? payload.endpoint.replace(/\/+$/, "") : "";
-        const matchIdx = existing.findIndex(
+        const matchIdx = payload.kind === "wechat"
+          ? wechatBindingIndex(existing, payload.credentials?.kind === "wechat" ? payload.credentials : {}, undefined, this.config, this.socialPhone.store)
+          : existing.findIndex(
           (c) =>
             (c.kind === payload.kind || (payload.kind === "wecom" && c.endpoint?.startsWith("wecom://")) || (payload.kind === "dingtalk" && c.endpoint?.startsWith("dingtalk://"))) &&
             ((payloadEpNorm && (c.endpoint ?? "").replace(/\/+$/, "") === payloadEpNorm) || (payload.accountHint && c.accountHint === payload.accountHint)),
@@ -499,23 +506,23 @@ export class Relay {
           id: savedId, kind: payload.kind, role: "im" as const, label: payload.label, enabled: true,
           ...(payload.botName ? { botName: payload.botName } : {}), ...(payload.endpoint ? { endpoint: payload.endpoint } : {}),
           ...(payload.accountHint ? { accountHint: payload.accountHint } : {}), ...(payload.region ? { region: payload.region } : {}),
-          ...(ownerPaired !== undefined ? { ownerPaired } : {}), note: payload.note, lastTestedAt: Date.now(), lastTestOk: true, lastTestMessage: statusMsg,
+          ...(ownerPaired !== undefined ? { ownerPaired } : {}), note: payload.note, lastTestedAt: Date.now(), ...(payload.kind === "feishu" ? {} : { lastTestOk: true }), lastTestMessage: statusMsg,
         };
         const nextConnectors = matchIdx >= 0 ? existing.map((c, idx) => (idx === matchIdx ? saved : c)) : [...existing, saved];
         this.connectorSetupFlow.beginExternalConnect(savedId);
+        let createdFeishuBindingId: string | undefined;
         try {
           if (payload.kind === "feishu" && this.feishuScenario) {
-            this.feishuScenario.completeProvisionedBinding(savedId, payload.target ? payload : { ...payload, target: { targetKind: "main", scenario: "owner_dm" } });
+            const prevBindingId = this.feishuScenario.store.getBindingByConnector(savedId)?.bindingId;
+            const bound = this.feishuScenario.completeProvisionedBinding(savedId, payload.target ? payload : { ...payload, target: { targetKind: "main", scenario: "owner_dm" } });
+            if (bound && bound.bindingId !== prevBindingId) createdFeishuBindingId = bound.bindingId;
           }
           const said = this.applyConnectorWithSecretRollback(savedId, payload.credentials, nextConnectors, actor);
           this.reconfigure("config", actor, `social provision: ${said}`, {
             welcomeFeishuConnectorIds: payload.kind === "feishu" && payload.credentials && !payload.target ? new Set([savedId]) : undefined,
           });
         } catch (err) {
-          if (payload.kind === "feishu" && this.feishuScenario) {
-            const b = this.feishuScenario.store.getBindingByConnector(savedId);
-            if (b) this.feishuScenario.store.revokeBinding(b.bindingId);
-          }
+          if (createdFeishuBindingId && this.feishuScenario) this.feishuScenario.store.revokeBinding(createdFeishuBindingId);
           throw err;
         } finally {
           this.connectorSetupFlow.endExternalConnect(savedId);
@@ -660,6 +667,7 @@ export class Relay {
   readonly config: ConfigStore;
   private readonly workspace: ReturnType<Store["workspace"]>;
   readonly memoryMesh: ReturnType<Store["memoryMesh"]>;
+  readonly memoStore: ReturnType<Store["memoStore"]>;
   readonly turnMailbox: ReturnType<Store["turnMailbox"]>;
   readonly tea: TeaStore;
   readonly official: OfficialServerController; private tenantGuard!: TenantAccessGuard;
@@ -755,6 +763,7 @@ export class Relay {
     const sealer = new Sealer(memory ? null : `${opts.dbPath}.key`);
     this.workspace = this.store.workspace(sealer);
     this.memoryMesh = this.store.memoryMesh(sealer);
+    this.memoStore = this.store.memoStore();
     this.turnMailbox = this.store.turnMailbox(sealer);
     this.connectorTester = new ConnectorTester(opts.connectorProbe ? { probe: opts.connectorProbe } : {});
     this.assistantAttachments = new AssistantAttachmentStore({
@@ -797,7 +806,7 @@ export class Relay {
     if (this.eff.view.edited) for (const w of this.eff.view.warnings) this.log(`config: ${w}`);
     this.ownerActivity = new OwnerActivityTracker({ getOnlineViewers: () => this.devices().filter((d) => d.kind === "viewer" && d.online) });
     this.assistant = new Assistant({
-      store: this.store, sealer, workspace: this.workspace, memoryMesh: this.memoryMesh, turnMailbox: this.turnMailbox,
+      store: this.store, sealer, workspace: this.workspace, memoryMesh: this.memoryMesh, memoStore: this.memoStore, turnMailbox: this.turnMailbox,
       attachments: this.assistantAttachments, ownerActivity: this.ownerActivity,
       getTeaSourceSummary: () => this.getTeaSourceSummary(), pluginRuntime: this.assistantPluginRuntime,
       pluginConfigViews: () => this.config.getPluginConfigViews(), webSearch: () => this.config.webSearch().effective,
@@ -810,7 +819,7 @@ export class Relay {
       llm: this.buildLlm(), subLlm: this.buildSubLlm(), executionMode: this.eff.executionMode,
       autoFailover: this.eff.autoFailover, acp: this.eff.acp, subAssistant: this.eff.subAssistant,
       connectors: this.eff.connectors, getSocialChannelSnapshots: () => this.getSocialChannelSnapshots(),
-      onSocialActivity: (ev) => { this.socialPhone?.emitActivity(ev); },
+      getSocialPhone: () => this.socialPhone, onSocialActivity: (ev) => { this.socialPhone?.emitActivity(ev); },
       model: opts.llm ? "test" : (this.eff.targets[0]?.model ?? this.eff.fallbackTargets?.[0]?.model),
       collabTargets: { target: (id, model) => this.config.targetFor(id, model), providerLabels: () => this.config.effective().view.providers },
       configuredEffort: this.primaryConfiguredEffort(), name: this.eff.name, voice: !!this.eff.live?.apiKey, confirm: opts.assistantConfirm, ...opts.assistantTiming,
@@ -882,11 +891,11 @@ export class Relay {
       onMetadataUpdated: (connectorId, patch) => {
         const cur = this.eff.view.connectors ?? [];
         if (!cur.some((c) => c.id === connectorId)) return;
-        const nextConnectors = cur.map((c) => c.id === connectorId ? { ...c, ...(patch.botName ? { botName: patch.botName } : {}), ...(patch.ownerPaired !== undefined ? { ownerPaired: patch.ownerPaired } : {}), ...(patch.region ? { region: patch.region } : {}) } : c);
+        const nextConnectors = cur.map((c) => c.id === connectorId ? { ...c, ...(patch.botName ? { botName: patch.botName } : {}), ...(patch.ownerPaired !== undefined ? { ownerPaired: patch.ownerPaired } : {}), ...(patch.region ? { region: patch.region } : {}), ...(patch.lastTestOk !== undefined ? { lastTestOk: patch.lastTestOk } : {}), ...(patch.lastTestMessage !== undefined ? { lastTestMessage: patch.lastTestMessage } : {}), ...(patch.lastTestedAt !== undefined ? { lastTestedAt: patch.lastTestedAt } : {}) } : c);
         try { this.config.apply({ rev: this.eff.view.rev, connectors: nextConnectors }, "feishu-bridge"); this.eff = this.config.effective(); } catch {}
       },
       askAssistant: (req) => this.socialPhone.handleBridgeInbound({
-        channel: "feishu", connectorId: req.connectorId, roomId: req.chatId, externalThreadId: req.threadId,
+        channel: "feishu", connectorId: req.connectorId, roomId: req.chatId, externalThreadId: req.threadId, deliverReply: req.deliverReply,
         chatType: req.threadId ? "thread" : req.isGroup ? "group" : "dm", senderId: req.senderOpenId, senderName: req.origin?.sender,
         senderRole: req.isOwner === true ? "owner" : "external", text: req.text, externalMessageId: req.messageId, isMentioned: req.mentionedBot ?? !req.isGroup,
         origin: req.origin ?? { channel: "feishu", chatType: req.isGroup ? "group" : "dm", senderId: req.senderOpenId, threadId: req.threadId ?? req.chatId, ...(req.messageId ? { externalMessageId: req.messageId } : {}), connectorId: req.connectorId, channelLabel: req.channelLabel, direction: "inbound" },
@@ -943,8 +952,8 @@ export class Relay {
       getSecret: (id: string) => this.config.getConnectorSecret(id),
       saveSecret: (id: string, secret: ConnectorSecretRecord, actor: string) => this.config.setConnectorSecret(id, secret, actor),
       onMetadataUpdated: (id: string, patch: { botName?: string; ownerPaired?: boolean; region?: FeishuRegion }) => patchConnectorMetadata(`${ch}-bridge`, id, patch),
-      askAssistant: (req: { text: string; origin: Parameters<SocialPhoneService["handleBridgeInbound"]>[0]["origin"]; isOwner?: boolean }) => this.socialPhone.handleBridgeInbound({
-        channel: ch, connectorId: req.origin.connectorId, roomId: req.origin.threadId || req.origin.senderId || ch,
+      askAssistant: (req: { text: string; origin: Parameters<SocialPhoneService["handleBridgeInbound"]>[0]["origin"]; isOwner?: boolean; deliverReply?: import("./assistant/bridgeReplySemantics.ts").BridgeDelivery }) => this.socialPhone.handleBridgeInbound({
+        channel: ch, deliverReply: req.deliverReply, connectorId: req.origin.connectorId, roomId: req.origin.threadId || req.origin.senderId || ch,
         chatType: req.origin.chatType === "group" || req.origin.chatType === "thread" ? req.origin.chatType : "dm",
         senderId: req.origin.senderId, senderName: req.origin.sender, senderRole: req.isOwner ? "owner" : "external",
         text: req.text, externalMessageId: req.origin.externalMessageId, origin: req.origin, isMentioned: true,
@@ -959,8 +968,9 @@ export class Relay {
     this.dingtalkBridge = new DingtalkBridgeManager(makeBridgeBase("dingtalk"));
     this.wecomBridge = new WecomBridgeManager(makeBridgeBase("wecom"));
     this.socialPhone = new SocialPhoneService({
-      db: this.store.database(), getAssistant: () => this.assistant, getMainAssistantName: () => this.eff.name,
+      db: this.store.database(), requireDelivery: true, getAssistant: () => this.assistant, getMainAssistantName: () => this.eff.name,
       getEnrichedConnectors: () => this.getSocialChannelSnapshots(), getFeishuScenario: () => this.feishuScenario,
+      pairedOwnerId:(channel,id) => pairedOwnerId(channel,this.config.getConnectorSecret(id)),
       getBridges: () => ({ feishu: this.feishuBridge, wechat: this.wechatBridge, qq: this.qqBridge, dingtalk: this.dingtalkBridge, wecom: this.wecomBridge }),
       toViewers: (frame) => this.toViewers(frame),
     });
@@ -995,28 +1005,23 @@ export class Relay {
   private createSocialOutboundAdapter(
     channel: "feishu" | "wechat" | "qq" | "dingtalk" | "wecom",
     bridge: {
-      sendOutbound: (opts: {
-        text: string;
-        threadId?: string;
-        replyToMessageId?: string;
-        chatType?: "dm" | "group" | "thread" | "system";
-      }) => Promise<{ ok: boolean; error?: string; externalMessageId?: string }>;
+      sendOutbound: import("./assistant/socialPhoneService.ts").SocialPhoneBridgeAdapter["sendOutbound"];
       sendProactiveToOwners: (text: string) => Promise<number>;
       lastProactiveError?: string;
     },
   ): OutboundChannelAdapter {
     return async (payload) => {
-      // Proactive notices (`payload.notice`, e.g. `notify_owner` / `dispatchProactiveNotice`)
-      // MUST ALWAYS route to the owner via `sendProactiveToOwners()` so foreign/group `threadId`s
-      // never poison target channels. Explicit `sendChannelReply` calls (no `payload.notice`)
-      // with a target `threadId` or `replyToMessageId` (including App -> `reply_feishu_group` /
-      // `reply_qq`) dispatch directly to that target via `sendOutbound()`.
+      if (payload.phoneTarget && !payload.notice) {
+        const receipt = await awaitBridgeReceipt(channel, 12_000, () => bridge.sendOutbound({
+          ...payload.phoneTarget, text:payload.plainText, threadId:payload.threadId,
+          replyToMessageId:payload.replyToMessageId, chatType:payload.chatType,
+        }));
+        return receipt.unverified ? {ok:false,error:"delivery_unverified"} : receipt;
+      }
+      // Proactive notices target owners. Only explicit replies may select a destination.
       if (!payload.notice && (payload.threadId || payload.replyToMessageId)) {
         return bridge.sendOutbound({
-          text: payload.plainText,
-          threadId: payload.threadId,
-          replyToMessageId: payload.replyToMessageId,
-          chatType: payload.chatType,
+          text: payload.plainText, threadId: payload.threadId, replyToMessageId: payload.replyToMessageId, chatType: payload.chatType,
         });
       }
       const sent = await bridge.sendProactiveToOwners(payload.plainText);
@@ -1105,7 +1110,7 @@ export class Relay {
       autoMemory: () => this.eff.subAssistant.enabled && this.eff.subAssistant.autoMemory,
       ...(!this.opts.llm
         ? {
-            resolveLlm: () => ({ llm: this.assistant.getSubAssistantRuntime().llm }),
+            resolveLlm: partition => ({ llm: this.assistant.getSubAssistantRuntime(partition).llm }),
           }
         : {}),
       memoryMesh: this.memoryMesh,
@@ -2137,7 +2142,8 @@ export class Relay {
           sendError(res, 400, "bad_request", "需要 entries 数组（太大也会被拒，每批最多 200 条）");
           return;
         }
-        sendJson(res, 200, { stored: this.events.ingest(auth, body.entries) });
+        try { sendJson(res, 200, { stored: this.events.ingest(auth, body.entries) }); }
+        catch { sendError(res, 503, "internal", "日志写入失败，请稍后重试"); }
         return;
       }
       if (req.method === "GET") {
@@ -2819,7 +2825,7 @@ export class Relay {
     const authorized = () => sameViewer(auth, authenticate());
     const recheckViewer = () => { if (!authorized()) throw new ConfigError(401, "unauthorized", "设备权限已失效"); };
     const setup = { config: this.config, store: this.store, assistant: this.assistant, runtime: this.assistantPluginRuntime, catalogService: this.pluginModelCatalog };
-    if (req.method === "GET" && path === "/v1/assistant") { sendJson(res, 200, this.assistant.state()); return; }
+    if (req.method === "GET" && path === "/v1/assistant") { sendConditionalJson(req, res, 200, this.assistant.state()); return; }
     if (req.method === "POST" && path === "/v1/assistant/messages") {
       await handleAssistantMessagesHttp({
         req, res, auth, assistant: this.assistant, attachments: this.assistantAttachments, readJson, sendJson,
@@ -2862,12 +2868,7 @@ export class Relay {
         sendError(res, 404, "not_found", "附件不存在或已失效");
         return;
       }
-      res.writeHead(200, {
-        "Content-Type": found.record.mime,
-        "Content-Length": found.bytes.length,
-        ...PRIVATE_MEDIA_HEADERS,
-      });
-      res.end(req.method === "HEAD" ? undefined : found.bytes);
+      sendConditionalPrivateAttachment(req, res, { mime: found.record.mime, bytes: found.bytes, cacheId: attachmentId });
       return;
     }
     if (path === ASSISTANT_MEDIA_PREFIX || path.startsWith(`${ASSISTANT_MEDIA_PREFIX}/`)) {
@@ -2949,10 +2950,10 @@ export class Relay {
       readJson, sendJson, sendError,
     })) return;
     if (req.method === "POST" && path === "/v1/assistant/stop") {
-      const result = this.assistant.stopActiveTurn();
-      sendJson(res, 200, { ok: true, ...result });
+      await handleAssistantStopHttp({ req, res, assistant: this.assistant, readJson, sendJson, recheckViewer });
       return;
     }
+    if (path === "/v1/assistant/memos" || path.startsWith("/v1/assistant/memos/")) { await handleAssistantMemoHttp({ req, res, path, by: auth === "admin" ? "admin" : auth.name, memoStore: this.memoStore, recheckViewer, readJson, sendJson, sendError, broadcastRevision: (revision, by) => this.toViewers({ type: "assistant_memories", revision, by }) }); return; }
     if (path === "/v1/assistant/memories" || path.startsWith("/v1/assistant/memories/")) {
       await this.handleAssistantMemories(req, res, path, auth);
       return;
@@ -3531,13 +3532,8 @@ export class Relay {
           const ownerIlinkId = typeof body.ownerIlinkId === "string" && body.ownerIlinkId.trim() ? body.ownerIlinkId.trim() : undefined;
           const { baseUrl } = await this.wechatBridge.verifyManualCredentials(botToken, rawBaseUrl);
           const normalizedBase = baseUrl.replace(/\/+$/, "");
-          const matchIdx = existing.findIndex(
-            (c) =>
-              (reqId && c.id === reqId) ||
-              (c.kind === "wechat" &&
-                !c.endpoint?.startsWith("wecom://") &&
-                (c.endpoint ?? "").replace(/\/+$/, "") === normalizedBase),
-          );
+          const existing = this.eff.view.connectors ?? [];
+          const matchIdx = wechatBindingIndex(existing, { ownerIlinkId }, reqId, this.config, this.socialPhone.store);
           const base = matchIdx >= 0 ? existing[matchIdx]! : null;
           const savedId = base?.id ?? `conn_${randomBytes(6).toString("hex")}`;
           const prevSecret = this.config.getConnectorSecret(savedId);
@@ -3563,6 +3559,7 @@ export class Relay {
               kind: "wechat",
               botToken,
               baseUrl: normalizedBase,
+              ...(prevSecret?.kind === "wechat" && prevSecret.botId ? { botId: prevSecret.botId } : {}),
               ...(resolvedOwner ? { ownerIlinkId: resolvedOwner } : {}),
             },
             nextConnectors,
@@ -3704,8 +3701,7 @@ export class Relay {
           ownerPaired: Boolean(preservedOwner),
           note: "飞书长连接机器人 · 双向收发",
           lastTestedAt: Date.now(),
-          lastTestOk: true,
-          lastTestMessage: preservedOwner ? "凭证验证通过，长连接已启动" : "凭证验证通过，待在飞书发送配对码绑定",
+          lastTestMessage: preservedOwner ? "凭证验证通过，正在建立长连接" : "凭证验证通过，待在飞书发送配对码绑定",
         };
         const nextConnectors =
           matchIdx >= 0 ? existing.map((c, idx) => (idx === matchIdx ? saved : c)) : [...existing, saved];

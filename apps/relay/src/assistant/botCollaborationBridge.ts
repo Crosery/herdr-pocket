@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { type AssistantItem, type AssistantSubagentJob, type BotTurnFailureCode, type ProjectBotRecord, type ProjectItemRecord, type ProjectItemReply } from "@herdr-pocket/protocol";
+import { formatAssistantReferenceMemosPrompt, type AssistantItem, type AssistantSubagentJob, type BotTurnFailureCode, type ProjectBotRecord, type ProjectItemRecord, type ProjectItemReply } from "@herdr-pocket/protocol";
 import type { AssistantHost } from "./assistant.ts";
+import type { AssistantMemoStore } from "./memoStore.ts";
 import type { ProjectBotStore } from "./projectBotStore.ts";
 import { classifyBotFailureFromReason, collabBotModel, MODEL_ERRORS, safeModelError, type CollabBotModels, type DirectInputs } from "./collabBotModelResolver.ts";
 import { createLlmSubagentRunner } from "./fiveLayerTools.ts";
@@ -13,11 +14,13 @@ import { bindProjectReader } from "./projectProgress.ts";
 import { availableForDelivery, submitHandoff, submittedHandoff, uncertainHandoff, verifyHandoff, type HandoffReview } from "./projectHandoff.ts";
 import { bindDirectContext, type RoomTurn } from "./roomContext.ts";
 import { guardDirectBotUnbackedMemoryClaim } from "./memoryLifecycleGuard.ts";
+import { PhoneTeamDispatch, TEAM_JOB } from "./phoneTeamDispatch.ts";
 import type { RoomLiveFeed } from "./botRoomLive.ts";
 
 export interface CollaborationServices {
   host?: Pick<AssistantHost, "agents" | "devices" | "call">;
   items?: () => readonly AssistantItem[];
+  memoStore?: Pick<AssistantMemoStore, "listReferenceableForAssistant">;
   publishAnswer?: (item: AssistantItem) => void;
   onRoomChange?: (roomId: string) => void;
   runner?: SubagentRunnerFn;
@@ -56,6 +59,7 @@ export function resultOf(job: AssistantSubagentJob): { answer?: string; error?: 
 /** Isolated engine: shared runner and vault, but no cross-project mailbox broadcasts or general-purpose collection. */
 export class BotExecutionBridge {
   readonly engine: AssistantSubagentEngine;
+  readonly phoneTeam: PhoneTeamDispatch;
   private readonly projects: ProjectBotStore;
   private readonly services: CollaborationServices;
   private readonly now: () => number;
@@ -67,9 +71,11 @@ export class BotExecutionBridge {
     this.projects = projects;
     this.services = services;
     this.now = now;
+    this.phoneTeam = new PhoneTeamDispatch(projects, services, () => this.engine, now);
     this.engine = new AssistantSubagentEngine({
       now,
       runner: (services.models || services.runner) && (async (job, signal, progress) => {
+        if (job.kind === TEAM_JOB) return this.phoneTeam.run(job, signal, progress);
         // A queued job may have waited past revocation or stop; re-check before invoking the model.
         const db = this.projects.collaboration;
         const runId = String(job.meta?.runId);
@@ -98,7 +104,12 @@ export class BotExecutionBridge {
             if (room?.kind === "direct") {
               if (room.directBotId !== run.toBotId) forbidden("直聊授权已失效");
               const imageRunId = db.findUserMessageBySequence(room.roomId, runQuestionSequence(run))?.runId ?? runId;
-              direct = { profile: db.archives.read(run.toBotId), images: db.images.forModel(room.roomId, imageRunId) };
+              const baseProfile = db.archives.read(run.toBotId);
+              const liveGen = this.projects.collaboration.generation(run.toBotId) ?? null;
+              const refMemos = services.memoStore?.listReferenceableForAssistant({ assistantId: run.toBotId, assistantGenerationUid: liveGen, projectId: run.toBotId, projectGenerationUid: liveGen, nowMs: this.now(), isExternalGroup: false, speakerRole: "owner", query: run.text }) ?? [];
+              const memoPrompt = formatAssistantReferenceMemosPrompt(refMemos, { query: run.text });
+              const directProfile = memoPrompt ? { ...baseProfile, memory: [baseProfile.memory, memoPrompt].filter(Boolean).join("\n\n") } : baseProfile;
+              direct = { profile: directProfile, images: db.images.forModel(room.roomId, imageRunId) };
               bindDirectContext(job, bot, run.text, db.directHistory(run));
               if (bot.allowedTools?.includes("read_project_progress") !== false) bindProjectReader(job, bot, this.projects, services.host,
                 () => !signal.aborted && !this.closed && roomTurn(runId) === turn && db.activeRunId(room.roomId) === runId);
@@ -142,7 +153,8 @@ export class BotExecutionBridge {
       }),
       onDeliver: ({ job }) => {
         if (this.closed) return;
-        if (job.kind === "bot_peer") onPeer(job);
+        if (job.kind === TEAM_JOB) this.phoneTeam.deliver(job);
+        else if (job.kind === "bot_peer") onPeer(job);
         else this.settle(String(job.meta?.itemId), String(job.meta?.runId), resultOf(job));
       },
     });
@@ -296,6 +308,7 @@ export class BotExecutionBridge {
   close(): void {
     if (this.closed) return;
     this.services.onClose?.();
+    this.phoneTeam.close();
     this.engine.close();
     this.receipts.clear();
     if (this.projects.collaboration.open) this.recover();

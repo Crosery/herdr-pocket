@@ -83,14 +83,24 @@ function sanitizeMemoryPayloadText(text: string): string {
   return out;
 }
 
+function sliceUnicodeSafe(s: string, maxChars: number): string {
+  if (s.length <= maxChars) return s;
+  let end = maxChars;
+  if (end > 0) {
+    const code = s.charCodeAt(end - 1);
+    if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+  }
+  return s.slice(0, end);
+}
+
 export function cleanText(raw: unknown, maxChars: number): string {
   if (typeof raw !== "string") return "";
-  return sanitizeMemoryPayloadText(noEmoji(raw)).replace(/\r\n?/g, "\n").trim().slice(0, maxChars);
+  return sliceUnicodeSafe(sanitizeMemoryPayloadText(noEmoji(raw)).replace(/\r\n?/g, "\n").trim(), maxChars);
 }
 
 export function cleanSingleLine(raw: unknown, maxChars: number): string {
   if (typeof raw !== "string") return "";
-  return sanitizeMemoryPayloadText(noEmoji(raw)).replace(/[\r\n\t]+/g, " ").trim().slice(0, maxChars);
+  return sliceUnicodeSafe(sanitizeMemoryPayloadText(noEmoji(raw)).replace(/[\r\n\t]+/g, " ").trim(), maxChars);
 }
 
 export function normalizeTopicKey(raw: unknown): string | undefined {

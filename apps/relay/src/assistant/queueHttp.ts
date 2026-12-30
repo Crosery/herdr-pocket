@@ -6,10 +6,15 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import {
   ASSISTANT_ATTACHMENT_LIMITS,
   ASSISTANT_QUEUE_LIMITS,
+  parseAssistantStopTarget,
+  parseClientMessageId,
+  validateAssistantUserText,
   type AssistantBusyMessageMode,
   type AssistantItem,
   type AssistantItemAttachment,
   type AssistantSourceDevice,
+  type AssistantStopResponse,
+  type AssistantStopTarget,
   type Device,
 } from "@herdr-pocket/protocol";
 import { AssistantAttachmentError, type AssistantAttachmentStore } from "./attachments.ts";
@@ -185,12 +190,14 @@ export const QUEUE_HTTP_MAX_BODY_BYTES = ASSISTANT_QUEUE_LIMITS.maxBodyBytes;
 export interface QueueHttpAssistantFacade {
   listQueue(query?: { channel?: string; includeDone?: boolean; limit?: number }): AssistantQueueActionResponse;
   handleQueueAction(body: Record<string, unknown>, ctx?: AssistantQueueHttpContext): AssistantQueueActionResponse;
+  findUserItemByClientMessageId?(clientMessageId: string): AssistantItem | undefined;
+  stopActiveTurn?(reason?: "user_stopped" | "user_steered" | "thread_cleared" | "server_shutdown", target?: AssistantStopTarget): AssistantStopResponse;
   say(
     text: string,
     from?: { id: string; name: string },
     sourceDevice?: AssistantSourceDevice,
     attachments?: AssistantItemAttachment[],
-    opts?: { busyMode?: AssistantBusyMessageMode; saveHash?: string; channel?: string },
+    opts?: { busyMode?: AssistantBusyMessageMode; saveHash?: string; channel?: string; clientMessageId?: string },
   ): AssistantItem;
 }
 
@@ -307,7 +314,7 @@ export async function handleAssistantQueueHttp(deps: QueueHttpDeps): Promise<voi
   }
 }
 
-/** Handles `POST /v1/assistant/messages` including optional `busyMode`/`saveHash`/`channel`. */
+/** Handles `POST /v1/assistant/messages` including strict length guard, `clientMessageId` idempotency, and optional queue opts. */
 export async function handleAssistantMessagesHttp(deps: AssistantMessagesHttpDeps): Promise<void> {
   const { req, res, auth, assistant, attachments, readJson, sendJson, resolveSourceDevice } = deps;
   const body = await readJson(req, ASSISTANT_ATTACHMENT_LIMITS.maxRequestBodyBytes);
@@ -315,7 +322,18 @@ export async function handleAssistantMessagesHttp(deps: AssistantMessagesHttpDep
     sendHttpError(sendJson, res, 400, "bad_request", "请求体格式无效或超过附件大小上限");
     return;
   }
-  const rawText = typeof body.text === "string" ? body.text.slice(0, ASSISTANT_QUEUE_LIMITS.maxTextChars).trim() : "";
+  const textCheck = validateAssistantUserText(body.text, { maxChars: ASSISTANT_QUEUE_LIMITS.maxTextChars });
+  if (!textCheck.ok) {
+    sendHttpError(sendJson, res, 400, textCheck.code, textCheck.message);
+    return;
+  }
+  const rawText = textCheck.text;
+  const cidCheck = parseClientMessageId(body.clientMessageId);
+  if (!cidCheck.ok) {
+    sendHttpError(sendJson, res, 400, "bad_request", cidCheck.message);
+    return;
+  }
+  const clientMessageId = cidCheck.value;
   if (inlinePluginCredential(rawText)) {
     sendHttpError(sendJson, res, 400, "bad_request", "不要把密钥发到聊天里，请使用插件详情的独立密钥框。");
     return;
@@ -336,9 +354,27 @@ export async function handleAssistantMessagesHttp(deps: AssistantMessagesHttpDep
     sendHttpError(sendJson, res, 400, "bad_request", "消息是空的");
     return;
   }
-  let savedAttachments: AssistantItemAttachment[];
+  let queueOpts: { busyMode?: AssistantBusyMessageMode; saveHash?: string; channel?: string; clientMessageId?: string } | undefined;
   try {
     deps.recheckViewer();
+    queueOpts = parseMessageQueueOptions(body);
+  } catch (err) {
+    if (err instanceof MailboxError || err instanceof ConfigError) {
+      sendHttpError(sendJson, res, err.status, err.code, err.message);
+      return;
+    }
+    throw err;
+  }
+  // Idempotent retry check BEFORE saving attachments so a retried send never duplicates disk/SQLite images or re-runs LLM.
+  if (clientMessageId) {
+    const existing = assistant.findUserItemByClientMessageId?.(clientMessageId);
+    if (existing) {
+      sendJson(res, 200, { item: existing, deduplicated: true });
+      return;
+    }
+  }
+  let savedAttachments: AssistantItemAttachment[];
+  try {
     savedAttachments = attachments.saveImageBatch(rawImages);
   } catch (err) {
     if (err instanceof AssistantAttachmentError || err instanceof ConfigError) {
@@ -349,13 +385,41 @@ export async function handleAssistantMessagesHttp(deps: AssistantMessagesHttpDep
   }
   const asker = auth === "admin" ? { id: "admin", name: "admin" } : { id: auth.id, name: auth.name };
   const sourceDevice = resolveSourceDevice(body.sourceDevice);
+  const sayOpts = clientMessageId ? { ...queueOpts, clientMessageId } : queueOpts;
   try {
-    const queueOpts = parseMessageQueueOptions(body);
-    const item = assistant.say(rawText, asker, sourceDevice, savedAttachments.length > 0 ? savedAttachments : undefined, queueOpts);
+    const item = assistant.say(rawText, asker, sourceDevice, savedAttachments.length > 0 ? savedAttachments : undefined, sayOpts);
     deps.onDirectItem?.(body, item);
     sendJson(res, 200, { item });
   } catch (err) {
     if (err instanceof MailboxError) {
+      sendHttpError(sendJson, res, err.status, err.code, err.message);
+      return;
+    }
+    throw err;
+  }
+}
+
+export interface AssistantStopHttpDeps {
+  req: IncomingMessage;
+  res: ServerResponse;
+  assistant: Pick<QueueHttpAssistantFacade, "stopActiveTurn">;
+  readJson: (req: IncomingMessage, maxBytes?: number) => Promise<Record<string, unknown> | null>;
+  sendJson: (res: ServerResponse, status: number, body: unknown) => void;
+  recheckViewer: () => void;
+}
+
+/** Handles `POST /v1/assistant/stop` with optional `{ targetClientMessageId, targetItemId }` scoping. */
+export async function handleAssistantStopHttp(deps: AssistantStopHttpDeps): Promise<void> {
+  const { req, res, assistant, readJson, sendJson, recheckViewer } = deps;
+  try {
+    recheckViewer();
+    const body = await readJson(req, 8 * 1024).catch(() => null);
+    recheckViewer();
+    const target = parseAssistantStopTarget(body);
+    const result = assistant.stopActiveTurn?.("user_stopped", target) ?? { stopped: false, hadActiveTurn: false };
+    sendJson(res, 200, { ok: true, ...result });
+  } catch (err) {
+    if (err instanceof ConfigError || err instanceof MailboxError) {
       sendHttpError(sendJson, res, err.status, err.code, err.message);
       return;
     }

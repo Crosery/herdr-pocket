@@ -190,17 +190,19 @@ export function cleanPartitionSegment(value: string | undefined, fallback: strin
 
 /** Composes canonical `roomOrThreadId` without losing nested `externalThreadId` isolation. */
 export function composeRoomOrThreadId(roomId?: string, externalThreadId?: string, fallbackId?: string): string {
-  const base = (roomId ?? "").trim();
-  const sub = (externalThreadId ?? "").trim();
+  const encode = (s = "") => s.trim().replaceAll("%", "%25").replaceAll("#", "%23");
+  const base = encode(roomId);
+  const sub = encode(externalThreadId);
   return base && sub ? `${base}#${sub}` : base || sub || cleanPartitionSegment(fallbackId, "_");
 }
 
 export function splitRoomOrThreadId(roomOrThreadId: string): { roomId: string; externalThreadId?: string } {
+  const decode = (s: string) => s.replaceAll("%23", "#").replaceAll("%25", "%");
   const idx = roomOrThreadId.indexOf("#");
   if (idx > 0 && idx < roomOrThreadId.length - 1) {
-    return { roomId: roomOrThreadId.slice(0, idx), externalThreadId: roomOrThreadId.slice(idx + 1) };
+    return { roomId: decode(roomOrThreadId.slice(0, idx)), externalThreadId: decode(roomOrThreadId.slice(idx + 1)) };
   }
-  return { roomId: roomOrThreadId };
+  return { roomId: decode(roomOrThreadId) };
 }
 
 /** Normalizes any inbound channel/origin descriptor into a canonical `ChannelContextPartitionKey`. */

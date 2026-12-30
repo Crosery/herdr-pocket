@@ -167,6 +167,10 @@ export class ProjectBotStore {
         CREATE INDEX IF NOT EXISTS idx_project_items_project_status ON project_items (project_id, status, updated_at DESC);
         CREATE INDEX IF NOT EXISTS idx_project_items_source_session ON project_items (source_session_key);
         CREATE TABLE IF NOT EXISTS project_bot_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS project_bot_retired_generations (
+          project_id TEXT NOT NULL, generation TEXT NOT NULL, retired_at INTEGER NOT NULL,
+          PRIMARY KEY (project_id, generation)
+        );
       `);
     });
   }
@@ -297,6 +301,10 @@ export class ProjectBotStore {
   deleteBot(projectId: string): boolean {
     return this.withBusyRetry(() => this.collaboration.atomic(() => {
       if (!this.getBot(projectId)) return false;
+      const retiringGen = this.collaboration.generation(projectId);
+      if (retiringGen) {
+        this.db.prepare("INSERT OR REPLACE INTO project_bot_retired_generations (project_id, generation, retired_at) VALUES (?, ?, ?)").run(projectId, retiringGen, this.now());
+      }
       this.collaboration.removeBot(projectId);
       const wasActive = this.getActiveProjectId() === projectId;
       this.db.prepare("DELETE FROM project_items WHERE project_id = ?").run(projectId);
@@ -307,6 +315,13 @@ export class ProjectBotStore {
       }
       return Number(res.changes ?? 0) > 0;
     }));
+  }
+
+  hasRetiredGeneration(projectId: string, excludeGeneration?: string | null): boolean {
+    const row = excludeGeneration
+      ? this.db.prepare("SELECT 1 FROM project_bot_retired_generations WHERE project_id = ? AND generation != ? LIMIT 1").get(projectId, excludeGeneration)
+      : this.db.prepare("SELECT 1 FROM project_bot_retired_generations WHERE project_id = ? LIMIT 1").get(projectId);
+    return Boolean(row);
   }
 
   listItems(projectId: string, status?: ProjectItemStatus): ProjectItemRecord[] {

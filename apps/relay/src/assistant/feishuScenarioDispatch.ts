@@ -6,10 +6,16 @@
  */
 import type { FeishuArbiterDecision, FeishuBotHandoffRecord } from "@herdr-pocket/protocol";
 import type { FeishuBindingRecord, FeishuBindingStore, FeishuRoomPolicyRecord } from "./feishuBindingStore.ts";
-import { splitFeishuReplyChunks, type FeishuApiClient, type FeishuBridgeManager, type FeishuReplyMessageResult } from "./feishuBridge.ts";
+import { FEISHU_THINKING_EMOJI, type FeishuApiClient, type FeishuBridgeManager, type FeishuReplyMessageResult } from "./feishuBridge.ts";
 import type { FeishuGroupContextStore } from "./feishuGroupContext.ts";
+import { FEISHU_EXTERNAL_BOT_MAX_STEPS, resolveEffectiveFeishuRoomPolicy } from "./feishuGroupPolicyHelpers.ts";
 import type { FeishuLoopGuard } from "./feishuLoopGuard.ts";
+import { FeishuProgressCardController } from "./feishuProgressCard.ts";
 import type { ArbiterCandidatePublicCard, FeishuReplyArbiter } from "./feishuReplyArbiter.ts";
+
+import { buildPhoneTeamTools } from "./phoneTeamTools.ts";
+import { phonePartitionToken } from "./phoneReply.ts";
+import type { BotCollaborationRuntime } from "./botCollaborationRuntime.ts";
 
 const MAX_STAGE2_THREAD_CHUNKS = 3;
 
@@ -25,12 +31,24 @@ export interface FeishuScenarioDispatcherDeps {
   contextStore: FeishuGroupContextStore;
   loopGuard: FeishuLoopGuard;
   arbiter: FeishuReplyArbiter;
+  phoneTeam?: BotCollaborationRuntime;
   feishuBridge: FeishuBridgeManager;
   telemetry: FeishuHandoffTelemetry;
   buildCandidateCard: (binding: FeishuBindingRecord, policy: FeishuRoomPolicyRecord, mentionedDirectly: boolean) => ArbiterCandidatePublicCard;
   trackAsync: (task: Promise<void>) => void;
+  isClosed?: () => boolean;
   isSocialThreadTakenOver?: (scope: { assistantId: string; bindingId: string; roomId: string; externalThreadId?: string }) => boolean;
   isSocialMessageRecalled?: (scope: { bindingId: string; connectorId?: string; roomId: string; messageId: string }) => boolean;
+  recordSocialFailure?: (input: {
+    assistantId: string; bindingId: string; roomId: string; externalThreadId?: string;
+    replyToMessageId: string; phase: "failed" | "unverified"; error?: string;
+  }) => void;
+  recordSocialActivity?: (input: {
+    assistantId: string; bindingId: string; roomId: string; externalThreadId?: string;
+    replyToMessageId: string; phase: "drafting" | "sending" | "reading" | "pending_approval"; detail?: string; settled?: boolean;
+  }) => void;
+  onRoomConcurrencyReleased?: (roomId: string) => void;
+  progressDelayMs?: number;
   recordSocialOutbound?: (input: {
     assistantId: string; bindingId: string; connectorId: string; roomId: string; externalThreadId?: string;
     chatType: "group" | "thread" | "dm"; senderName: string; text: string; externalMessageId: string; replyToMessageId: string;
@@ -74,8 +92,9 @@ export class FeishuScenarioDispatcher {
     senderId: string;
     senderLabel: string;
     text: string;
-  }): Promise<void> {
-    const { decisionId, decision, candidatesByBindingId, authDomain, roomId, threadId, rootId, messageId, senderId, senderLabel, text } = input;
+    onSideEffect?: (reason: string) => void;
+  }): Promise<void | { keepPending?: boolean }> {
+    const { decisionId, decision, candidatesByBindingId, authDomain, roomId, threadId, rootId, messageId, senderId, senderLabel, text, onSideEffect } = input;
     if (decision.action === "ignore") return;
 
     if (decision.action === "escalate_owner") {
@@ -116,27 +135,91 @@ export class FeishuScenarioDispatcher {
         expectedBindingVersion: speaker.binding.bindingVersion,
         roomId,
         rootMessageId: rootId ?? messageId,
+        targetMessageId: messageId,
+        ...(threadId ? { threadId } : {}),
       });
       if (!recheck.allowed) return;
-      await api.addReaction(messageId, decision.reaction);
+      const rxBudget = this.deps.loopGuard.reserveOutboundBudget(speaker.binding, speaker.policy, roomId);
+      if (!rxBudget.reserved) {
+        this.deps.arbiter.metrics.budgetExhausted += 1;
+        return;
+      }
+      const rxId = typeof api.addReaction === "function" ? await api.addReaction(messageId, decision.reaction).catch(() => "") : "";
+      if (!rxId) {
+        this.deps.loopGuard.releaseOutboundBudget(rxBudget.token);
+        this.deps.recordSocialFailure?.({
+          assistantId: speakerAssistantId,
+          bindingId: speaker.binding.bindingId,
+          roomId,
+          ...(threadId ? { externalThreadId: threadId } : {}),
+          replyToMessageId: messageId,
+          phase: "failed",
+          error: "feishu_reaction_denied",
+        });
+        return;
+      }
       this.deps.store.recordRateEvent(speaker.binding.bindingId, roomId, "react");
+      this.deps.loopGuard.releaseOutboundBudget(rxBudget.token);
       this.deps.feishuBridge.markRuntimeOutbound(speaker.binding.connectorId);
       return;
     }
 
-    if (!this.deps.loopGuard.acquireRoomConcurrency(roomId)) {
+    if (this.deps.isClosed?.()) return { keepPending: true };
+    const slot = await this.deps.loopGuard.acquireOrWaitRoomConcurrency(roomId, {
+      isCancelled: () => Boolean(this.deps.isClosed?.()),
+    });
+    if (!slot.acquired) {
+      if (this.deps.isClosed?.()) return { keepPending: true };
       this.deps.arbiter.metrics.budgetExhausted += 1;
-      return;
+      return speaker.mentionedDirectly ? { keepPending: true } : undefined;
     }
+    let thinkingReactionId = "";
+    let activeBudgetToken: string | undefined;
+    const warRoomEnabled =
+      speaker.policy.scenario === "multi_bot_war_room" &&
+      speaker.policy.allowBotToBotInThread &&
+      speaker.binding.botToBotThreadEnabled;
+    const pinInThread = Boolean(threadId) || warRoomEnabled;
+    const isLiveAllowed = () =>
+      !this.deps.isClosed?.() &&
+      this.deps.loopGuard.preSendRecheck({
+        bindingId: speaker.binding.bindingId,
+        expectedBindingVersion: speaker.binding.bindingVersion,
+        roomId,
+        rootMessageId: rootId ?? messageId,
+        targetMessageId: messageId,
+        ...(threadId ? { threadId } : {}),
+        ...(activeBudgetToken ? { excludeBudgetToken: activeBudgetToken } : {}),
+      }).allowed &&
+      !this.isSourceRecalled(speaker.binding, roomId, messageId, rootId) &&
+      !this.deps.isSocialThreadTakenOver?.({ assistantId: speakerAssistantId, bindingId: speaker.binding.bindingId, roomId, externalThreadId: threadId });
+    const progress = new FeishuProgressCardController({
+      api,
+      bindingId: speaker.binding.bindingId,
+      messageId,
+      ...(threadId ? { expectedThreadId: threadId } : {}),
+      pinThread: pinInThread,
+      assistantName: speaker.displayName,
+      isAllowed: isLiveAllowed,
+      ...(this.deps.progressDelayMs !== undefined ? { progressDelayMs: this.deps.progressDelayMs } : {}),
+    });
     try {
+      if (this.deps.isClosed?.()) return { keepPending: true };
+      if (!isLiveAllowed()) return;
+      this.deps.recordSocialActivity?.({
+        assistantId: speakerAssistantId,
+        bindingId: speaker.binding.bindingId,
+        roomId,
+        ...(threadId ? { externalThreadId: threadId } : {}),
+        replyToMessageId: messageId,
+        phase: "drafting",
+      });
+      thinkingReactionId = typeof api.addReaction === "function" ? await api.addReaction(messageId, FEISHU_THINKING_EMOJI).catch(() => "") : "";
+      progress.armSlowProgress();
+
       const consultants = (decision.consultantBindingIds ?? [])
         .map((id) => candidatesByBindingId.get(id))
         .filter((c): c is ArbiterCandidatePublicCard => Boolean(c));
-
-      const warRoomEnabled =
-        speaker.policy.scenario === "multi_bot_war_room" &&
-        speaker.policy.allowBotToBotInThread &&
-        speaker.binding.botToBotThreadEnabled;
 
       const peersForHandoff = warRoomEnabled
         ? this.deps.store
@@ -151,8 +234,40 @@ export class FeishuScenarioDispatcher {
             .map((p) => this.deps.buildCandidateCard(p.binding, p.policy, false))
         : [];
 
+      const runtime = this.deps.phoneTeam;
+      const binding = speaker.binding;
+      const authorized = () => {
+        const policy = resolveEffectiveFeishuRoomPolicy(this.deps.store, binding, roomId, Date.now()).policy;
+        return Boolean(policy?.enabled && !policy.muted && policy.allowInternalConsult
+          && this.deps.loopGuard.preSendRecheck({
+            bindingId: binding.bindingId, expectedBindingVersion: binding.bindingVersion, roomId,
+            rootMessageId: rootId ?? messageId, targetMessageId: messageId, ...(threadId ? { threadId } : {}),
+          }).allowed && !this.isSourceRecalled(binding, roomId, messageId, rootId)
+          && !this.deps.isSocialThreadTakenOver?.({ assistantId: "main", bindingId: binding.bindingId, roomId, externalThreadId: threadId }));
+      };
+      const partitionId = phonePartitionToken(authDomain, binding.bindingId, String(binding.bindingVersion),
+        binding.connectorId, roomId, threadId || rootId || messageId);
+      const phoneTeam = runtime && binding.targetKind === "main" && speaker.policy.allowInternalConsult && authorized()
+        ? {
+            authorized,
+            tools: (signal: AbortSignal) => {
+              const built = buildPhoneTeamTools(runtime, {
+                assistantId:"main", source:"phone", partitionId, turnId:phonePartitionToken(partitionId, messageId),
+                signal, authorized, originalText:text,
+                forbiddenIds: [authDomain, binding.bindingId, binding.appId, binding.connectorId, senderId,
+                  roomId, threadId ?? "", rootId ?? "", messageId],
+              });
+              return {
+                tools: built.tools,
+                execute: (name: string, args: Record<string, unknown>) => {
+                  if (name === "phone_team_send") onSideEffect?.("tool_side_effect");
+                  return built.execute(name, args);
+                },
+              };
+            },
+          } : undefined;
       const stage2 = await this.deps.arbiter.executeIsolatedStage2({
-        speaker,
+        speaker, phoneTeam,
         consultants,
         peersForHandoff,
         roomId,
@@ -163,10 +278,56 @@ export class FeishuScenarioDispatcher {
         text,
       });
 
-      if (stage2.outcome === "silent") return;
-      if (this.isSourceRecalled(speaker.binding, roomId, messageId, rootId)) return;
+      if (this.deps.isClosed?.()) {
+        progress.cancel();
+        return;
+      }
+
+      const settleActivity = (phase: "reading" | "pending_approval" = "reading") => {
+        this.deps.recordSocialActivity?.({
+          assistantId: speakerAssistantId,
+          bindingId: speaker.binding.bindingId,
+          roomId,
+          ...(threadId ? { externalThreadId: threadId } : {}),
+          replyToMessageId: messageId,
+          phase,
+          settled: true,
+        });
+      };
+
+      const stage2Error = (stage2 as { error?: string }).error;
+      if (stage2.outcome === "silent" && stage2Error) {
+        await progress.finalizeFailure();
+        this.deps.recordSocialFailure?.({
+          assistantId: speakerAssistantId,
+          bindingId: speaker.binding.bindingId,
+          roomId,
+          ...(threadId ? { externalThreadId: threadId } : {}),
+          replyToMessageId: messageId,
+          phase: "failed",
+          error: stage2Error,
+        });
+        return;
+      }
+      if (phoneTeam && !authorized()) {
+        progress.cancel();
+        settleActivity();
+        return;
+      }
+      if (!isLiveAllowed()) {
+        progress.cancel();
+        settleActivity();
+        return;
+      }
+      if (stage2.outcome === "silent") {
+        await progress.finalizeSilent("silent");
+        settleActivity();
+        return;
+      }
 
       if (stage2.outcome === "needs_approval") {
+        await progress.finalizeSilent("pending_approval");
+        const progressCardMessageId = progress.postedCardMessageId || undefined;
         const approval = this.deps.store.createPendingApproval({
           bindingId: speaker.binding.bindingId,
           roomId,
@@ -174,6 +335,7 @@ export class FeishuScenarioDispatcher {
           actionKind: "group_reply_commitment",
           draftText: stage2.text ?? "",
           reason: stage2.approvalReason ?? "needs_owner_confirmation",
+          ...(progressCardMessageId ? { progressCardMessageId } : {}),
         });
         await this.deps.notifyOwnerEscalation?.({
           bindingId: speaker.binding.bindingId,
@@ -183,13 +345,26 @@ export class FeishuScenarioDispatcher {
           draftText: stage2.text,
           approvalId: approval.approvalId,
         });
+        settleActivity("pending_approval");
         return;
       }
 
       const replyText = stage2.text?.trim() ?? "";
-      if (!replyText) return;
+      if (!replyText) {
+        await progress.finalizeSilent("empty");
+        settleActivity();
+        return;
+      }
 
-      const pinInThread = Boolean(threadId) || warRoomEnabled;
+      this.deps.recordSocialActivity?.({
+        assistantId: speakerAssistantId,
+        bindingId: speaker.binding.bindingId,
+        roomId,
+        ...(threadId ? { externalThreadId: threadId } : {}),
+        replyToMessageId: messageId,
+        phase: "sending",
+        detail: replyText.slice(0, 60),
+      });
       const sendRes = await this.publishGuardedReply({
         decisionId,
         slotName: "public",
@@ -201,6 +376,9 @@ export class FeishuScenarioDispatcher {
         rootMessageId: rootId ?? messageId,
         replyInThread: pinInThread,
         text: replyText,
+        progress,
+        onBudgetToken: (token) => { activeBudgetToken = token; },
+        onSideEffect,
       });
       if (!sendRes) return;
 
@@ -234,7 +412,10 @@ export class FeishuScenarioDispatcher {
         });
       }
     } finally {
+      progress.cancel();
+      if (thinkingReactionId && typeof api.deleteReaction === "function") void api.deleteReaction(messageId, thinkingReactionId).catch(() => {});
       this.deps.loopGuard.releaseRoomConcurrency(roomId);
+      this.deps.onRoomConcurrencyReleased?.(roomId);
     }
   }
 
@@ -265,7 +446,52 @@ export class FeishuScenarioDispatcher {
       if (ho) this.deps.store.linkHandoffPlatformMessage(ho.handoffId, messageId, threadId);
     }
 
-    // Unassigned external bots & ordinary bot summaries NEVER spawn new causal chains.
+    // Permitted multi-bot war-room: external bot explicitly `@mention`ing us gets a strictly
+    // bounded, rate-limited, loop-safe turn (`<= FEISHU_EXTERNAL_BOT_MAX_STEPS = 2`); unmentioned
+    // external bot posts are ALWAYS ignored and existing human causal chains are never reset.
+    if (!ho && !senderBinding) {
+      if (!mentionedBot) return;
+      const existingChain =
+        (threadId ? this.deps.store.getCausalChainByThread(recipientBinding.authDomain, roomId, threadId) : null) ??
+        (rootId ? this.deps.store.getCausalChainByRoot(recipientBinding.authDomain, roomId, rootId) : null);
+      if (existingChain) {
+        const cap = this.deps.loopGuard.checkCausalChainCapacity(existingChain, recipientBinding, recipientPolicy);
+        if (!cap.allowed || existingChain.stepsUsed >= FEISHU_EXTERNAL_BOT_MAX_STEPS) {
+          this.deps.telemetry.chainDepthBlocked += 1;
+          return;
+        }
+      }
+      if (!this.deps.loopGuard.checkRateAndBudget(recipientBinding, recipientPolicy, roomId).allowed) return;
+      const chain = existingChain ?? this.deps.store.ensureCausalChain({
+        authDomain: recipientBinding.authDomain,
+        roomId,
+        rootMessageId: rootId ?? messageId,
+        ...(threadId ? { threadId } : {}),
+        authorizedHumanId: "external_bot_bounded",
+        maxSteps: Math.min(FEISHU_EXTERNAL_BOT_MAX_STEPS, recipientBinding.maxBotChainDepth, recipientPolicy.maxBotChainDepth),
+      });
+      if (chain.stepsUsed >= Math.min(FEISHU_EXTERNAL_BOT_MAX_STEPS, chain.maxSteps)) {
+        this.deps.telemetry.chainDepthBlocked += 1;
+        return;
+      }
+      ho = this.deps.store.registerHandoff({
+        chainId: chain.chainId,
+        rootMessageId: chain.rootMessageId,
+        roomId,
+        ...(threadId || chain.threadId ? { threadId: threadId ?? chain.threadId } : {}),
+        fromBindingId: "external_bot",
+        recipientBindingId: recipientBinding.bindingId,
+        step: chain.stepsUsed + 1,
+        inputVersion: 1,
+        platformMessageId: messageId,
+        source: "native_bot_event",
+        taskSummary: text.slice(0, 320),
+      });
+      await this.executeClaimedHandoff(ho, "native_bot_event");
+      return;
+    }
+
+    // Unassigned internal bot summaries without explicit mention NEVER spawn new causal chains.
     if (!ho) {
       if (!senderBinding || !mentionedBot) return;
       const chain =
@@ -341,7 +567,7 @@ export class FeishuScenarioDispatcher {
   ): Promise<void> {
     const recipient = this.deps.store.getBinding(ho.recipientBindingId);
     if (!recipient || recipient.status !== "active") return;
-    const policy = this.deps.store.getRoomPolicy(recipient.bindingId, ho.roomId);
+    const policy = resolveEffectiveFeishuRoomPolicy(this.deps.store, recipient, ho.roomId, Date.now()).policy;
     if (!policy || !policy.enabled || !policy.allowBotToBotInThread || policy.scenario !== "multi_bot_war_room") return;
 
     const claim = this.deps.loopGuard.claimHandoffSingleUse({
@@ -446,23 +672,44 @@ export class FeishuScenarioDispatcher {
     replyInThread: boolean;
     text: string;
     requireBotToBot?: boolean;
+    progress?: FeishuProgressCardController;
+    onBudgetToken?: (token: string | undefined) => void;
+    onSideEffect?: (reason: string) => void;
   }): Promise<FeishuReplyMessageResult | null> {
-    const preSend = this.deps.loopGuard.preSendRecheck({
+    const speakerAssistantId = input.speaker.targetKind === "project" && input.speaker.botId ? input.speaker.botId : "main";
+    const scope = { assistantId: speakerAssistantId, bindingId: input.speaker.bindingId, roomId: input.roomId, externalThreadId: input.threadId };
+    let budgetToken: string | undefined;
+    const current = () => !this.deps.isClosed?.() && this.deps.loopGuard.preSendRecheck({
       bindingId: input.speaker.bindingId,
       expectedBindingVersion: input.speaker.bindingVersion,
       roomId: input.roomId,
       rootMessageId: input.rootMessageId,
+      targetMessageId: input.targetMessageId,
+      ...(input.threadId ? { threadId: input.threadId } : {}),
       requireBotToBot: input.requireBotToBot,
-    });
-    if (!preSend.allowed) return null;
-    if (this.isSourceRecalled(input.speaker, input.roomId, input.targetMessageId, input.rootMessageId)) return null;
-    const speakerAssistantId = input.speaker.targetKind === "project" && input.speaker.botId ? input.speaker.botId : "main";
-    if (this.deps.isSocialThreadTakenOver?.({ assistantId: speakerAssistantId, bindingId: input.speaker.bindingId, roomId: input.roomId, ...(input.threadId ? { externalThreadId: input.threadId } : {}) })) {
-      return null;
-    }
+      ...(budgetToken ? { excludeBudgetToken: budgetToken } : {}),
+    }).allowed && !this.isSourceRecalled(input.speaker, input.roomId, input.targetMessageId, input.rootMessageId)
+      && !this.deps.isSocialThreadTakenOver?.(scope);
+    if (!current()) return null;
 
     const qps = this.deps.loopGuard.checkAndReserveSharedRoomQps(input.roomId);
     if (!qps.allowed) await new Promise((r) => setTimeout(r, qps.retryAfterMs));
+    if (!current()) return null;
+
+    const livePol = resolveEffectiveFeishuRoomPolicy(this.deps.store, input.speaker, input.roomId, Date.now()).policy;
+    const budget = this.deps.loopGuard.reserveOutboundBudget(input.speaker, livePol, input.roomId);
+    if (!budget.reserved) {
+      this.deps.arbiter.metrics.budgetExhausted += 1;
+      this.deps.recordSocialActivity?.({ ...scope, replyToMessageId: input.targetMessageId, phase: "reading", settled: true });
+      return null;
+    }
+    budgetToken = budget.token;
+    input.onBudgetToken?.(budgetToken);
+    const releaseBudget = () => {
+      this.deps.loopGuard.releaseOutboundBudget(budgetToken);
+      budgetToken = undefined;
+      input.onBudgetToken?.(undefined);
+    };
 
     const slotRes = this.deps.store.reservePublishSlot({
       decisionId: input.decisionId,
@@ -473,64 +720,78 @@ export class FeishuScenarioDispatcher {
       replyInThread: input.replyInThread,
       text: input.text,
     });
-    if (!slotRes.reserved && !slotRes.reusedUuid) return null;
+    if (!slotRes.reserved && !slotRes.reusedUuid) { releaseBudget(); return null; }
 
-    const chunks = splitFeishuReplyChunks(input.text).slice(0, MAX_STAGE2_THREAD_CHUNKS);
-    let firstResult: FeishuReplyMessageResult | null = null;
-    try {
-      for (let i = 0; i < chunks.length; i += 1) {
-        const res = await input.api.replyTextMessage(input.targetMessageId, chunks[i]!, {
-          ...(input.replyInThread ? { replyInThread: true } : {}),
-          uuid: i === 0 ? slotRes.slot.requestUuid : `${slotRes.slot.requestUuid}_c${i}`,
-        });
-        const chunkMid = typeof res?.messageId === "string" ? res.messageId.trim() : "";
-        if (!chunkMid) {
-          this.deps.store.finalizePublishSlot(slotRes.slot.slotKey, "failed");
-          return null;
-        }
-        if (i === 0) firstResult = { ...res, messageId: chunkMid };
-      }
-      if (!firstResult?.messageId) {
+    const fail = (phase: "failed" | "unverified", error?: string) => {
+      this.deps.store.finalizePublishSlot(slotRes.slot.slotKey, phase === "unverified" ? "unknown" : "failed");
+      if (phase === "unverified") input.onSideEffect?.("delivery_unknown");
+      else releaseBudget();
+      this.deps.recordSocialFailure?.({ ...scope, replyToMessageId: input.targetMessageId, phase, ...(error ? { error } : {}) });
+      return null;
+    };
+    const controller = input.progress ?? new FeishuProgressCardController({
+      api: input.api,
+      bindingId: input.speaker.bindingId,
+      messageId: input.targetMessageId,
+      ...(input.threadId ? { expectedThreadId: input.threadId } : {}),
+      pinThread: input.replyInThread,
+      assistantName: input.speaker.feishuName || "助理",
+      isAllowed: current,
+      progressDelayMs: -1,
+    });
+    const receipt = await controller.finalizeAnswer({
+      text: input.text,
+      active: current,
+      maxChunks: MAX_STAGE2_THREAD_CHUNKS,
+      uuidForChunk: (i) => (i === 0 ? slotRes.slot.requestUuid : `${slotRes.slot.requestUuid}_c${i}`),
+    });
+    if (!receipt.ok || !receipt.externalMessageId) {
+      if (receipt.suppressed) {
+        releaseBudget();
         this.deps.store.finalizePublishSlot(slotRes.slot.slotKey, "failed");
+        this.deps.recordSocialActivity?.({ ...scope, replyToMessageId: input.targetMessageId, phase: "reading", settled: true });
         return null;
       }
-      this.deps.store.finalizePublishSlot(slotRes.slot.slotKey, "sent", firstResult.messageId, firstResult.threadId);
-      this.deps.store.recordRateEvent(input.speaker.bindingId, input.roomId, input.requireBotToBot ? "handoff" : "reply");
-      this.deps.feishuBridge.markRuntimeOutbound(input.speaker.connectorId);
-
-      const policy = this.deps.store.getRoomPolicy(input.speaker.bindingId, input.roomId);
-      const card = policy ? this.deps.buildCandidateCard(input.speaker, policy, false) : null;
-      const senderLabel = card?.displayName ?? input.speaker.feishuName ?? input.speaker.bindingId;
-      this.deps.contextStore.recordMessage({
-        authDomain: input.speaker.authDomain,
-        roomId: input.roomId,
-        ...(firstResult.threadId ? { threadId: firstResult.threadId } : {}),
-        rootId: input.rootMessageId,
-        parentId: input.targetMessageId,
-        messageId: firstResult.messageId,
-        senderKind: "bot",
-        senderId: input.speaker.botOpenId || input.speaker.appId,
-        senderLabel,
-        senderAppId: input.speaker.appId,
-        text: input.text,
-        visibleToBindingId: input.speaker.bindingId,
-      });
-      this.deps.recordSocialOutbound?.({
-        assistantId: speakerAssistantId,
-        bindingId: input.speaker.bindingId,
-        connectorId: input.speaker.connectorId,
-        roomId: input.roomId,
-        ...(input.threadId ? { externalThreadId: input.threadId } : {}),
-        chatType: input.threadId ? "thread" : "group",
-        senderName: senderLabel,
-        text: input.text,
-        externalMessageId: firstResult.messageId,
-        replyToMessageId: input.targetMessageId,
-      });
-      return firstResult;
-    } catch {
-      this.deps.store.finalizePublishSlot(slotRes.slot.slotKey, "failed");
-      return null;
+      return fail(receipt.unverified ? "unverified" : "failed", receipt.error);
     }
+    const firstResult: FeishuReplyMessageResult = {
+      messageId: receipt.externalMessageId,
+      ...(receipt.externalThreadId ? { threadId: receipt.externalThreadId } : {}),
+    };
+    this.deps.store.finalizePublishSlot(slotRes.slot.slotKey, "sent", firstResult.messageId, firstResult.threadId);
+    this.deps.store.recordRateEvent(input.speaker.bindingId, input.roomId, input.requireBotToBot ? "handoff" : "reply");
+    releaseBudget();
+    this.deps.feishuBridge.markRuntimeOutbound(input.speaker.connectorId);
+
+    const policy = resolveEffectiveFeishuRoomPolicy(this.deps.store, input.speaker, input.roomId, Date.now()).policy;
+    const card = policy ? this.deps.buildCandidateCard(input.speaker, policy, false) : null;
+    const senderLabel = card?.displayName ?? input.speaker.feishuName ?? input.speaker.bindingId;
+    this.deps.contextStore.recordMessage({
+      authDomain: input.speaker.authDomain,
+      roomId: input.roomId,
+      threadId: input.threadId || firstResult.threadId,
+      rootId: input.rootMessageId,
+      parentId: input.targetMessageId,
+      messageId: firstResult.messageId,
+      senderKind: "bot",
+      senderId: input.speaker.botOpenId || input.speaker.appId,
+      senderLabel,
+      senderAppId: input.speaker.appId,
+      text: input.text,
+      visibleToBindingId: input.speaker.bindingId,
+    });
+    this.deps.recordSocialOutbound?.({
+      assistantId: speakerAssistantId,
+      bindingId: input.speaker.bindingId,
+      connectorId: input.speaker.connectorId,
+      roomId: input.roomId,
+      ...(input.threadId ? { externalThreadId: input.threadId } : {}),
+      chatType: input.threadId ? "thread" : "group",
+      senderName: senderLabel,
+      text: input.text,
+      externalMessageId: firstResult.messageId,
+      replyToMessageId: input.targetMessageId,
+    });
+    return firstResult;
   }
 }

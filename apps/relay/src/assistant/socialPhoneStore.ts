@@ -39,7 +39,6 @@ import {
   digestDraftText,
   mapSocialPhoneApprovalRow,
   mapSocialPhoneMessageRow,
-  mapSocialPhoneThreadRow,
   resolveSocialPhoneDatabase,
   sanitizeSocialPhoneAttachments,
   summarizeSocialPhoneSnippet,
@@ -48,8 +47,10 @@ import {
 
 export { SocialPhoneStoreError } from "./socialPhoneStoreSchema.ts";
 
-const DEFAULT_MAX_MESSAGES_PER_THREAD = 120;
-const DEFAULT_MAX_THREADS = 200;
+import {
+  acknowledgePhoneMessages, ensurePhoneUnreadLedger, hydratePhoneRoom, phoneRooms,
+  PHONE_MESSAGE_PAGE, remainingPhoneRooms, type PhoneThreadFilter,
+} from "./socialPhonePages.ts";
 
 export interface RecordSocialPhoneMessageInput {
   threadId?: string;
@@ -128,10 +129,15 @@ export class SocialPhoneStore {
     this.owned = resolved.owned;
     this.now = opts.now ?? Date.now;
     withSqliteBusyRetry(() => { this.db.exec(SOCIAL_PHONE_SCHEMA_DDL); });
+    this.atomic(() => ensurePhoneUnreadLedger(this.db, SOCIAL_PHONE_RECALLED_STATUS_TAG));
   }
 
   close(): void {
     if (this.owned) this.db.close();
+  }
+
+  hasConnectorHistory(id: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM social_phone_threads WHERE connector_id = ? OR binding_id = ? LIMIT 1").get(id, id);
   }
 
   atomic<T>(fn: () => T): T {
@@ -251,6 +257,7 @@ export class SocialPhoneStore {
           const canReclaim =
             !alreadyRecalled &&
             String(dup.status_tag ?? "") !== SOCIAL_PHONE_RECALLED_STATUS_TAG &&
+            String(dup.status_tag ?? "") !== "发送失败" &&
             input.inboundPending === true &&
             String(dup.sender_kind ?? "") === "external" &&
             (dup.delivery_state === "failed" || dup.delivery_state === "pending");
@@ -301,6 +308,9 @@ export class SocialPhoneStore {
       }
 
       const nextUnread = input.senderKind === "external" ? thread.unreadCount + 1 : thread.unreadCount;
+      if (input.senderKind === "external") {
+        this.db.prepare("INSERT INTO social_phone_unread (thread_id, message_id) VALUES (?, ?)").run(thread.id, id);
+      }
       const senderSummary = input.senderKind === "owner_takeover" ? "你代发" : senderName;
       const lastMessageAt = Math.max(thread.lastMessageAt, now);
 
@@ -325,10 +335,13 @@ export class SocialPhoneStore {
   }
 
   /** Clears unread badge ONLY — strictly preserves `status` (`unreplied` remains `unreplied` until replied). */
-  markThreadRead(threadId: string): SocialPhoneThread {
+  markThreadRead(threadId: string, visibleMessageIds?: readonly string[]): SocialPhoneThread {
     return this.atomic(() => {
-      if (!this.getThread(threadId)) throw new SocialPhoneStoreError(404, "not_found", "未找到该外部会话");
-      this.db.prepare("UPDATE social_phone_threads SET unread_count = 0, updated_at = ? WHERE thread_id = ?").run(this.now(), threadId);
+      const page = this.getThread(threadId);
+      if (!page) throw new SocialPhoneStoreError(404, "not_found", "未找到该外部会话");
+      // Local callers may acknowledge their current page. HTTP always passes
+      // an explicit array, including [] for clients without a read watermark.
+      acknowledgePhoneMessages(this.db, threadId, visibleMessageIds ?? page.messages.map(m => m.id), this.now());
       return this.getThread(threadId)!;
     });
   }
@@ -343,7 +356,7 @@ export class SocialPhoneStore {
       let nextStatus: SocialPhoneThreadStatus;
       if (next) nextStatus = "taken_over";
       else if (this.hasActivePendingApproval(threadId, now)) nextStatus = "pending_approval";
-      else nextStatus = this.hasUnansweredLatestExternalMessage(threadId) ? "unreplied" : "replied";
+      else nextStatus = this.hasUnansweredLatestExternalMessage(threadId) || this.isLatestMessageUnconfirmed(threadId) ? "unreplied" : "replied";
       this.db
         .prepare("UPDATE social_phone_threads SET taken_over = ?, taken_over_at = ?, taken_over_by = ?, status = ?, updated_at = ? WHERE thread_id = ?")
         .run(next ? 1 : 0, next ? now : null, next ? by : null, nextStatus, now, threadId);
@@ -373,6 +386,8 @@ export class SocialPhoneStore {
       });
       const exact = this.db.prepare("SELECT taken_over FROM social_phone_threads WHERE thread_id = ?").get(exactKey) as { taken_over?: number } | undefined;
       if (exact) return Number(exact.taken_over) !== 0;
+      // A precise account/topic lookup must never inherit another account's or sibling topic's takeover.
+      if (scope.bindingId || scope.externalThreadId) return false;
       const roomMatch = this.db
         .prepare("SELECT taken_over FROM social_phone_threads WHERE assistant_id = ? AND channel = ? AND room_id = ? AND taken_over = 1 LIMIT 1")
         .get(scope.assistantId ?? "main", scope.channel, scope.roomId) as { taken_over?: number } | undefined;
@@ -452,16 +467,19 @@ export class SocialPhoneStore {
         continue;
       }
       const meta = resolveBindingMeta?.(bindingId);
+      if (resolveBindingMeta && !meta) continue;
+      const source = targetMsgId ? this.db.prepare(`SELECT DISTINCT thread_id FROM social_phone_messages
+        WHERE channel='feishu' AND sender_kind='external' AND binding_id=? AND room_id=? AND external_message_id=? LIMIT 2`)
+        .all(bindingId,roomId,targetMsgId) : [];
+      if (source.length > 1) continue;
+      const thread = source.length ? this.getThread(String(source[0]!.thread_id)) : null;
+      if (thread && thread.assistantId !== (meta?.assistantId || "main")) continue;
       this.createApproval({
-        approvalId,
-        source: "feishu_pending",
-        assistantId: meta?.assistantId || "main",
-        bindingId,
-        connectorId: meta?.connectorId,
-        channel: "feishu",
-        roomId,
-        chatType: roomId.startsWith("oc_") ? "group" : "dm",
-        title: meta?.roomName || `飞书群 ${roomId.slice(0, 12)}`,
+        approvalId, source:"feishu_pending", assistantId:meta?.assistantId || "main",
+        bindingId, connectorId:meta?.connectorId, channel:"feishu",roomId,
+        threadId:thread?.id,externalThreadId:thread?.externalThreadId,
+        chatType:thread?.chatType ?? (roomId.startsWith("oc_") ? "group" : "dm"),
+        title:thread?.title || meta?.roomName || `飞书群 ${roomId.slice(0, 12)}`,
         targetMessageId: targetMsgId,
         actionKind: String(r.action_kind ?? "group_reply_commitment"),
         identityLine: meta?.botName ? `${meta.botName} · 飞书` : "飞书助理",
@@ -482,6 +500,7 @@ export class SocialPhoneStore {
     expectedVersion?: number;
     actor?: string;
     finalText?: string;
+    beforeSend?: (approval:SocialPhoneApproval) => void;
   }): ClaimApprovalResult {
     const now = this.now();
     return this.atomic(() => {
@@ -526,6 +545,7 @@ export class SocialPhoneStore {
 
       const textToSend = (input.action === "edit_and_send" ? input.finalText : String(row.draft_text ?? ""))?.trim() ?? "";
       if (!textToSend) throw new SocialPhoneStoreError(400, "bad_request", "发送内容不能为空");
+      input.beforeSend?.(mapSocialPhoneApprovalRow(row));
       const res = this.db
         .prepare("UPDATE social_phone_approvals SET state = 'sending', version = version + 1, final_text = ?, resolved_by = ?, updated_at = ? WHERE approval_id = ? AND state = 'pending'")
         .run(textToSend, actor, now, input.approvalId);
@@ -650,6 +670,14 @@ export class SocialPhoneStore {
     return !answered;
   }
 
+  /** Returns true if the latest recorded message in `threadId` is an unconfirmed (`unverified` / `failed`) outbound send. */
+  private isLatestMessageUnconfirmed(threadId: string): boolean {
+    const row = this.db
+      .prepare("SELECT delivery_state FROM social_phone_messages WHERE thread_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1")
+      .get(threadId) as { delivery_state?: string | null } | undefined;
+    return row?.delivery_state === "unverified" || row?.delivery_state === "failed";
+  }
+
   /** Verifies that `externalMessageId` belongs to `threadId` (prevents cross-topic/parent-group reply spoofing). */
   hasExternalMessageInThread(threadId: string, externalMessageId: string): boolean {
     const clean = externalMessageId.trim();
@@ -658,10 +686,10 @@ export class SocialPhoneStore {
       .prepare(
         `SELECT 1 FROM social_phone_messages
          WHERE thread_id = ? AND external_message_id = ?
-           AND (delivery_state IS NULL OR delivery_state != 'failed')
+           AND sender_kind = 'external' AND COALESCE(status_tag,'') <> ?
          LIMIT 1`,
       )
-      .get(threadId, clean);
+      .get(threadId, clean, SOCIAL_PHONE_RECALLED_STATUS_TAG);
     return Boolean(row);
   }
 
@@ -671,11 +699,10 @@ export class SocialPhoneStore {
       .prepare(
         `SELECT external_message_id FROM social_phone_messages
          WHERE thread_id = ? AND external_message_id IS NOT NULL AND external_message_id != ''
-           AND (delivery_state IS NULL OR delivery_state != 'failed')
-         ORDER BY CASE WHEN sender_kind = 'external' THEN 0 ELSE 1 END ASC, created_at DESC, rowid DESC
-         LIMIT 1`,
+           AND sender_kind = 'external' AND COALESCE(status_tag,'') <> ?
+         ORDER BY created_at DESC, rowid DESC LIMIT 1`,
       )
-      .get(threadId) as { external_message_id: string } | undefined;
+      .get(threadId, SOCIAL_PHONE_RECALLED_STATUS_TAG) as { external_message_id: string } | undefined;
     const id = row?.external_message_id?.trim();
     return id || undefined;
   }
@@ -699,55 +726,38 @@ export class SocialPhoneStore {
     return isRecallTombstoneInTx(this.db, scope);
   }
 
-  /** Updates processing status of a recorded inbound message (`done` clears pending to NULL, `failed` allows safe retry). */
-  setInboundProcessingState(messageId: string, state: "done" | "failed", error?: string): void {
+  /** Updates processing status of a recorded inbound message; persists explicit delivery/model failures for reload localization. */
+  setInboundProcessingState(messageId: string, state: "done" | "failed" | "delivery_failed" | "unverified", error?: string, statusTag?: string): void {
+    const dbState = state === "done" ? null : state === "delivery_failed" ? "failed" : state;
+    const tag = state === "done" ? null : statusTag?.trim().slice(0, 64) || (state === "delivery_failed" ? "发送失败" : state === "unverified" ? "发送结果待确认" : "生成失败");
     withSqliteBusyRetry(() => {
-      this.db
-        .prepare("UPDATE social_phone_messages SET delivery_state = ?, delivery_error = ? WHERE id = ? AND sender_kind = 'external'")
-        .run(state === "done" ? null : "failed", error?.trim().slice(0, 240) || null, messageId);
+      this.db.prepare("UPDATE social_phone_messages SET delivery_state = ?, delivery_error = ?, status_tag = COALESCE(?, status_tag) WHERE id = ? AND sender_kind = 'external'")
+        .run(dbState, error?.trim().slice(0, 240) || null, tag, messageId);
     });
   }
 
-  getThread(threadId: string, maxMessages = DEFAULT_MAX_MESSAGES_PER_THREAD): SocialPhoneThread | null {
-    const row = this.db.prepare("SELECT * FROM social_phone_threads WHERE thread_id = ?").get(threadId) as Record<string, unknown> | undefined;
-    if (!row) return null;
-    const msgs = this.db
-      .prepare(
-        `SELECT * FROM (
-           SELECT *, rowid AS _rid FROM social_phone_messages
-           WHERE thread_id = ?
-           ORDER BY created_at DESC, rowid DESC
-           LIMIT ?
-         ) ORDER BY created_at ASC, _rid ASC`,
-      )
-      .all(threadId, maxMessages) as Array<Record<string, unknown>>;
-    const pending = this.db.prepare("SELECT * FROM social_phone_approvals WHERE thread_id = ? AND state IN ('pending', 'sending') ORDER BY created_at DESC LIMIT 1").get(threadId) as Record<string, unknown> | undefined;
-    return mapSocialPhoneThreadRow(row, msgs.map(mapSocialPhoneMessageRow), pending ? mapSocialPhoneApprovalRow(pending) : undefined);
+  /** Persists delivery/model failure on an existing inbound message by `(threadId, externalMessageId)` so reopen locates it. */
+  recordInboundFailureByExternalId(input: { threadId: string; externalMessageId: string; state: "failed" | "unverified"; error?: string; statusTag?: string }): boolean {
+    const extId = input.externalMessageId.trim();
+    if (!input.threadId.trim() || !extId) return false;
+    const tag = input.statusTag?.trim().slice(0, 64) || (input.state === "unverified" ? "发送结果待确认" : "发送失败");
+    return withSqliteBusyRetry(() => Number(
+      this.db.prepare("UPDATE social_phone_messages SET delivery_state = ?, delivery_error = ?, status_tag = ? WHERE thread_id = ? AND external_message_id = ? AND sender_kind = 'external' AND COALESCE(status_tag, '') <> ?")
+        .run(input.state, input.error?.trim().slice(0, 240) || input.state, tag, input.threadId, extId, SOCIAL_PHONE_RECALLED_STATUS_TAG).changes ?? 0,
+    ) > 0);
   }
 
-  listThreads(filter?: { assistantId?: string; channel?: SocialPhoneChannel; limit?: number }): SocialPhoneThread[] {
-    const clauses: string[] = [];
-    const args: Array<string | number> = [];
-    if (filter?.assistantId) { clauses.push("assistant_id = ?"); args.push(filter.assistantId); }
-    if (filter?.channel) { clauses.push("channel = ?"); args.push(filter.channel); }
-    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-    const limit = Math.max(1, Math.min(filter?.limit ?? DEFAULT_MAX_THREADS, DEFAULT_MAX_THREADS));
-    const rows = this.db.prepare(`SELECT * FROM social_phone_threads ${where} ORDER BY last_message_at DESC LIMIT ?`).all(...args, limit) as Array<Record<string, unknown>>;
-    return rows.map((row) => {
-      const tid = String(row.thread_id);
-      const msgs = this.db
-        .prepare(
-          `SELECT * FROM (
-             SELECT *, rowid AS _rid FROM social_phone_messages
-             WHERE thread_id = ?
-             ORDER BY created_at DESC, rowid DESC
-             LIMIT ?
-           ) ORDER BY created_at ASC, _rid ASC`,
-        )
-        .all(tid, DEFAULT_MAX_MESSAGES_PER_THREAD) as Array<Record<string, unknown>>;
-      const pending = this.db.prepare("SELECT * FROM social_phone_approvals WHERE thread_id = ? AND state IN ('pending', 'sending') ORDER BY created_at DESC LIMIT 1").get(tid) as Record<string, unknown> | undefined;
-      return mapSocialPhoneThreadRow(row, msgs.map(mapSocialPhoneMessageRow), pending ? mapSocialPhoneApprovalRow(pending) : undefined);
-    });
+  getThread(threadId: string, maxMessages = PHONE_MESSAGE_PAGE, beforeMessageId?: string): SocialPhoneThread | null {
+    const row = this.db.prepare("SELECT * FROM social_phone_threads WHERE thread_id = ?").get(threadId);
+    return row ? hydratePhoneRoom(this.db, row, maxMessages, beforeMessageId) : null;
+  }
+
+  listThreads(filter?: PhoneThreadFilter): SocialPhoneThread[] {
+    return phoneRooms(this.db, filter);
+  }
+
+  nextThreadPages(first: readonly SocialPhoneThread[], filter?: PhoneThreadFilter) {
+    return remainingPhoneRooms(this.db, first, filter);
   }
 
   private hasActivePendingApproval(threadId: string, now: number): boolean {

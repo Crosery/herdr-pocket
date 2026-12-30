@@ -14,6 +14,7 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
   ASSISTANT_QUEUE_LIMITS,
+  validateAssistantUserText,
   type AssistantBusyMessageMode,
   type AssistantItem,
   type AssistantItemAttachment,
@@ -67,6 +68,7 @@ export interface MailboxEntry {
   position: number;
   text: string;
   saveHash?: string;
+  clientMessageId?: string;
   editId?: string;
   editLockedAt?: number;
   asker?: MailboxAsker;
@@ -83,6 +85,7 @@ export interface MailboxEnqueueInput {
   channel?: string;
   text: string;
   saveHash?: string;
+  clientMessageId?: string;
   asker?: MailboxAsker;
   sourceDevice?: AssistantSourceDevice;
   attachments?: AssistantItemAttachment[];
@@ -117,6 +120,7 @@ export interface TurnMailboxOptions {
 interface SealedMailboxPayload {
   text: string;
   saveHash?: string;
+  clientMessageId?: string;
   asker?: MailboxAsker;
   sourceDevice?: AssistantSourceDevice;
   attachments?: AssistantItemAttachment[];
@@ -188,12 +192,14 @@ export function buildUserChatItem(
   from?: MailboxAsker,
   sourceDevice?: AssistantSourceDevice,
   attachments?: AssistantItemAttachment[],
+  clientMessageId?: string,
 ): AssistantItem {
   return {
     id,
     ts,
     role: "user",
     text,
+    ...(clientMessageId ? { clientMessageId } : {}),
     via: "text",
     ...(attachments?.length ? { attachments: attachments.map((a) => ({ ...a })) } : {}),
     origin: { channel: "app", chatType: "dm", ...(from?.name ? { sender: from.name } : {}), direction: "inbound" },
@@ -203,7 +209,7 @@ export function buildUserChatItem(
 
 /** Builds a non-persisted preview `AssistantItem` sharing the mailbox entry's `id` to prevent duplicate bubbles. */
 export function createQueuedUserItem(entry: MailboxEntry): AssistantItem {
-  return buildUserChatItem(entry.id, entry.createdAt, entry.text, entry.asker, entry.sourceDevice, entry.attachments);
+  return buildUserChatItem(entry.id, entry.createdAt, entry.text, entry.asker, entry.sourceDevice, entry.attachments, entry.clientMessageId);
 }
 
 export class TurnMailbox {
@@ -280,6 +286,7 @@ export class TurnMailbox {
       return {
         text: typeof parsed.text === "string" ? parsed.text : "",
         ...(typeof parsed.saveHash === "string" ? { saveHash: parsed.saveHash } : {}),
+        ...(typeof parsed.clientMessageId === "string" ? { clientMessageId: parsed.clientMessageId } : {}),
         ...(parsed.asker ? { asker: parsed.asker } : {}),
         ...(parsed.sourceDevice ? { sourceDevice: parsed.sourceDevice } : {}),
         ...(Array.isArray(parsed.attachments) ? { attachments: parsed.attachments } : {}),
@@ -299,6 +306,7 @@ export class TurnMailbox {
       position: Number(row.position),
       text: payload.text,
       ...(payload.saveHash ? { saveHash: payload.saveHash } : {}),
+      ...(payload.clientMessageId ? { clientMessageId: payload.clientMessageId } : {}),
       ...(row.edit_id ? { editId: row.edit_id } : {}),
       ...(typeof row.edit_locked_at === "number" ? { editLockedAt: row.edit_locked_at } : {}),
       ...(payload.asker ? { asker: payload.asker } : {}),
@@ -411,10 +419,13 @@ export class TurnMailbox {
     if (input.text !== undefined && typeof input.text !== "string") {
       throw new MailboxError(400, "bad_request", "排队消息内容必须是文字");
     }
-    const cleanText = typeof input.text === "string" ? input.text.trim().slice(0, MAILBOX_MAX_TEXT_CHARS) : "";
+    const textCheck = validateAssistantUserText(input.text ?? "", { maxChars: MAILBOX_MAX_TEXT_CHARS });
+    if (!textCheck.ok) throw new MailboxError(400, textCheck.code, textCheck.message);
+    const cleanText = textCheck.text;
     const cleanAttachments = input.attachments?.length ? input.attachments.map((a) => ({ ...a })) : undefined;
     if (!cleanText && !cleanAttachments?.length) throw new MailboxError(400, "bad_request", "排队消息内容不能为空");
     const saveHash = normalizeSaveHash(input.saveHash);
+    const clientMessageId = typeof input.clientMessageId === "string" && input.clientMessageId.trim() ? input.clientMessageId.trim() : undefined;
     const meta = sanitizeMeta(input.meta);
     const now = this.now();
 
@@ -443,6 +454,7 @@ export class TurnMailbox {
       const payload: SealedMailboxPayload = {
         text: cleanText,
         ...(saveHash ? { saveHash } : {}),
+        ...(clientMessageId ? { clientMessageId } : {}),
         ...(input.asker ? { asker: { id: input.asker.id, name: input.asker.name } } : {}),
         ...(input.sourceDevice ? { sourceDevice: input.sourceDevice } : {}),
         ...(cleanAttachments ? { attachments: cleanAttachments } : {}),
@@ -535,7 +547,12 @@ export class TurnMailbox {
     const requestedEditId = normalizeEditId(input.editId);
     const hasText = input.text !== undefined;
     if (hasText && typeof input.text !== "string") throw new MailboxError(400, "bad_request", "编辑后的消息内容必须是文字");
-    const cleanText = hasText ? input.text!.trim().slice(0, MAILBOX_MAX_TEXT_CHARS) : undefined;
+    let cleanText: string | undefined;
+    if (hasText) {
+      const check = validateAssistantUserText(input.text, { maxChars: MAILBOX_MAX_TEXT_CHARS });
+      if (!check.ok) throw new MailboxError(400, check.code, check.message);
+      cleanText = check.text;
+    }
     const hasAttachments = input.attachments !== undefined;
     const metaPatch = input.meta !== undefined ? sanitizeMeta(input.meta) : undefined;
     const hasContentPatch = hasText || hasAttachments || metaPatch !== undefined;
@@ -717,5 +734,33 @@ export class TurnMailbox {
       return { entry, alreadyHandled: true };
     }
     return this.promoteForSteerNow({ id: entry.id });
+  }
+
+  /** Looks up an existing mailbox entry by channel + saveHash/clientMessageId without mutating state. */
+  findBySaveHash(channelInput: string | undefined, saveHash: string | undefined): MailboxEntry | undefined {
+    const clean = normalizeSaveHash(saveHash);
+    if (!clean) return undefined;
+    const channel = normalizeMailboxChannel(channelInput);
+    const hashHmac = this.sealer.hmacSha256(`${channel}\0${clean}`);
+    const row = this.db
+      .prepare("SELECT * FROM assistant_mailbox WHERE channel = ? AND save_hash_hmac = ? AND status != 'cancelled' ORDER BY created_at DESC LIMIT 1")
+      .get(channel, hashHmac) as MailboxDbRow | undefined;
+    return row ? this.toEntry(row) : undefined;
+  }
+
+  /** Cancels a queued mailbox item matching `clientMessageId` (if still queued) without touching other turns. */
+  cancelQueuedByClientMessageId(clientMessageId: string): boolean {
+    const cid = clientMessageId.trim();
+    if (!cid) return false;
+    const hashHmac = this.sealer.hmacSha256(`main\0${cid}`);
+    const now = this.now();
+    return this.runImmediate(() => {
+      const row = this.db
+        .prepare("SELECT id FROM assistant_mailbox WHERE channel = 'main' AND save_hash_hmac = ? AND status = 'queued' ORDER BY created_at DESC LIMIT 1")
+        .get(hashHmac) as { id: string } | undefined;
+      if (!row) return false;
+      this.db.prepare("UPDATE assistant_mailbox SET status = 'cancelled', edit_id = NULL, edit_locked_at = NULL, updated_at = ? WHERE id = ?").run(now, row.id);
+      return true;
+    });
   }
 }

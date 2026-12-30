@@ -13,11 +13,11 @@ import {
 } from "./feishuBindingStore.ts";
 import {
   FEISHU_THINKING_EMOJI,
-  splitFeishuReplyChunks,
   type FeishuBridgeInboundRequest,
   type FeishuBridgeInterceptContext,
   type FeishuBridgeManager,
 } from "./feishuBridge.ts";
+import { FeishuProgressCardController } from "./feishuProgressCard.ts";
 import type { ArbiterCandidatePublicCard, ArbiterModelCapabilityDescriptor } from "./feishuReplyArbiter.ts";
 import type { DecodedFeishuSender } from "./feishuGroupContext.ts";
 import type { Llm } from "./llm.ts";
@@ -54,6 +54,7 @@ export interface FeishuScenarioCoordinatorDeps {
   getProjectBot: (botId: string) => FeishuProjectBotSummary | null;
   getProjectBotGenerationUid: (botId: string) => string | null;
   updateProjectBotName: (botId: string, name: string) => void;
+  phoneTeam?: import("./botCollaborationRuntime.ts").BotCollaborationRuntime;
   resolveArbiterLlm: () => Llm | null;
   resolveExecutorLlm?: (binding: FeishuBindingRecord) => Llm | null;
   probeModelCapability?: () => ArbiterModelCapabilityDescriptor;
@@ -68,6 +69,8 @@ export interface FeishuScenarioCoordinatorDeps {
     chatType: "group" | "thread" | "dm"; senderId?: string; senderName: string; text: string;
     attachments?: SocialPhoneMessageAttachment[]; externalMessageId?: string;
   }) => void;
+  recordSocialFailure?: import("./feishuScenarioDispatch.ts").FeishuScenarioDispatcherDeps["recordSocialFailure"];
+  recordSocialActivity?: import("./feishuScenarioDispatch.ts").FeishuScenarioDispatcherDeps["recordSocialActivity"];
   recordSocialOutbound?: (input: {
     assistantId: string; bindingId: string; connectorId: string; roomId: string; externalThreadId?: string;
     chatType: "group" | "thread" | "dm"; senderName: string; text: string; externalMessageId: string; replyToMessageId: string;
@@ -83,6 +86,7 @@ export interface FeishuScenarioCoordinatorDeps {
   fetchImpl?: typeof fetch;
   arbiterDeadlineMs?: number;
   arbiterCoalesceMs?: number;
+  progressDelayMs?: number;
   now?: () => number;
   onEvent?: (level: "info" | "warn" | "error", msg: string, data?: Record<string, unknown>) => void;
 }
@@ -92,7 +96,7 @@ export function buildFeishuDirectReplyUuid(bindingId: string, messageId: string,
   return createHash("sha256").update(`feishu-direct:${bindingId}:${messageId}:${chunkIdx}`).digest("hex").slice(0, 32);
 }
 
-/** Sends a direct Feishu DM or `@mention` reply with valid `"OnIt"` reaction, live pre-send guard, and deterministic UUIDs. */
+/** Sends a direct Feishu DM or `@mention` reply with `"OnIt"` reaction, slow-task single-card progress, live pre-send guard, and verified receipts. */
 export async function sendFeishuDirectReply(input: {
   ask: (req: FeishuBridgeInboundRequest) => Promise<string>;
   binding: FeishuBindingRecord;
@@ -107,56 +111,89 @@ export async function sendFeishuDirectReply(input: {
   text: string;
   displayText?: string;
   attachments?: SocialPhoneMessageAttachment[];
-  preSendCheck?: () => boolean;
+  assistantName?: string;
+  progressDelayMs?: number;
+  preSendCheck?: (excludeBudgetToken?: string) => boolean;
+  reserveSendBudget?: () => { reserved: boolean; token?: string };
+  releaseSendBudget?: (token?: string) => void;
+  onBeforeSend?: () => void;
+  onAfterSent?: () => void;
+  onDeliveryUnverified?: () => void;
   onEvent?: (level: "info" | "warn" | "error", msg: string, data?: Record<string, unknown>) => void;
 }): Promise<void> {
-  const { ask, binding, ctx, senderOpenId, isOwner, chatId, threadId, messageId, isGroup, mentionedBot, text, displayText, attachments, preSendCheck, onEvent } = input;
+  const {
+    ask, binding, ctx, senderOpenId, isOwner, chatId, threadId, messageId, isGroup,
+    mentionedBot, text, displayText, attachments, assistantName, progressDelayMs, preSendCheck,
+    reserveSendBudget, releaseSendBudget, onBeforeSend, onAfterSent, onDeliveryUnverified, onEvent,
+  } = input;
+  if (preSendCheck && !preSendCheck()) return;
   const channelLabel = binding.region === "lark" ? "Lark" : "飞书";
   let reactionId = "";
   let deliveredViaCallback = false;
+  let activeBudgetToken: string | undefined;
+  const progress = new FeishuProgressCardController({
+    api: ctx.api,
+    bindingId: binding.bindingId,
+    messageId,
+    ...(threadId ? { expectedThreadId: threadId } : {}),
+    pinThread: Boolean(threadId),
+    assistantName: assistantName || binding.feishuName || "助理",
+    isAllowed: () => !preSendCheck || preSendCheck(activeBudgetToken),
+    ...(progressDelayMs !== undefined ? { progressDelayMs } : {}),
+  });
 
-  const deliverChunks = async (replyText: string): Promise<{ ok: boolean; externalMessageId?: string; error?: string; unverified?: boolean; suppressed?: boolean }> => {
+  const deliverChunks = async (
+    replyText: string,
+    active?: () => boolean,
+  ): Promise<{ ok: boolean; externalMessageId?: string; error?: string; unverified?: boolean; suppressed?: boolean }> => {
     deliveredViaCallback = true;
-    if (preSendCheck && !preSendCheck()) {
-      return { ok: false, suppressed: true };
+    const trimmed = replyText.trim();
+    if (trimmed && preSendCheck && !preSendCheck()) return { ok: false, suppressed: true };
+    if (trimmed && active?.() === false) return { ok: false, suppressed: true };
+    if (trimmed && reserveSendBudget) {
+      const b = reserveSendBudget();
+      if (!b.reserved) return { ok: false, suppressed: true };
+      activeBudgetToken = b.token;
     }
-    const chunks = splitFeishuReplyChunks(replyText.trim());
-    if (chunks.length === 0) return { ok: false, suppressed: true };
-    const pinThread = Boolean(threadId);
-    let firstMessageId = "";
-    try {
-      for (let i = 0; i < chunks.length; i += 1) {
-        if (preSendCheck && !preSendCheck()) {
-          return { ok: false, suppressed: true };
-        }
-        const uuid = buildFeishuDirectReplyUuid(binding.bindingId, messageId, i);
-        const res = await ctx.api.replyTextMessage(messageId, chunks[i]!, { ...(pinThread ? { replyInThread: true } : {}), uuid });
-        const chunkMsgId = typeof res?.messageId === "string" ? res.messageId.trim() : "";
-        if (!chunkMsgId) {
-          return {
-            ok: false,
-            unverified: true,
-            error: i === 0 ? "feishu_missing_receipt_message_id" : `feishu_chunk_${i + 1}_missing_receipt_message_id`,
-          };
-        }
-        if (i === 0) firstMessageId = chunkMsgId;
-      }
+    const release = () => {
+      if (activeBudgetToken) { releaseSendBudget?.(activeBudgetToken); activeBudgetToken = undefined; }
+    };
+    if (trimmed) onBeforeSend?.();
+    const res = await progress.finalizeAnswer({
+      text: replyText,
+      active,
+      uuidForChunk: (i) => buildFeishuDirectReplyUuid(binding.bindingId, messageId, i),
+    });
+    if (res.unverified) onDeliveryUnverified?.();
+    if (res.ok && res.externalMessageId) {
       ctx.markOutbound();
+      onAfterSent?.();
+      release();
       onEvent?.("info", isGroup ? "feishu group mention replied" : "feishu dm replied", {
-        bindingId: binding.bindingId, connectorId: binding.connectorId, chatId, chunks: chunks.length,
+        bindingId: binding.bindingId, connectorId: binding.connectorId, chatId, chunks: res.totalChunks,
+        ...(res.usedProgressCard ? { usedProgressCard: true } : {}),
       });
-      return { ok: true, externalMessageId: firstMessageId };
-    } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
-      onEvent?.("error", isGroup ? "feishu group mention delivery failed" : "feishu dm delivery failed", {
-        bindingId: binding.bindingId, connectorId: binding.connectorId, chatId, error: errMsg,
-      });
-      return { ok: false, error: errMsg };
+      return { ok: true, externalMessageId: res.externalMessageId };
     }
+    if (!res.unverified) release();
+    if (!res.suppressed) {
+      onEvent?.("error", isGroup ? "feishu group mention delivery failed" : "feishu dm delivery failed", {
+        bindingId: binding.bindingId, connectorId: binding.connectorId, chatId,
+        error: res.error || "feishu_delivery_failed", ...(res.unverified ? { unverified: true } : {}),
+      });
+    }
+    return {
+      ok: false,
+      ...(res.externalMessageId ? { externalMessageId: res.externalMessageId } : {}),
+      ...(res.suppressed ? { suppressed: true } : {}),
+      ...(res.unverified ? { unverified: true } : {}),
+      ...(res.error ? { error: res.error } : {}),
+    };
   };
 
   try {
-    reactionId = await ctx.api.addReaction(messageId, FEISHU_THINKING_EMOJI).catch(() => "");
+    reactionId = typeof ctx.api.addReaction === "function" ? await ctx.api.addReaction(messageId, FEISHU_THINKING_EMOJI).catch(() => "") : "";
+    progress.armSlowProgress();
     const reply = await ask({
       connectorId: binding.connectorId, region: binding.region, channelLabel, senderOpenId, isOwner, mentionedBot, chatId,
       ...(threadId ? { threadId } : {}), messageId, isGroup, text,
@@ -166,17 +203,18 @@ export async function sendFeishuDirectReply(input: {
     });
     if (!deliveredViaCallback && reply?.trim()) {
       await deliverChunks(reply);
+    } else if (!deliveredViaCallback) {
+      await progress.finalizeSilent("empty");
     }
   } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    await progress.finalizeFailure();
     onEvent?.("error", isGroup ? "feishu group mention failed" : "feishu dm failed", {
-      bindingId: binding.bindingId, connectorId: binding.connectorId, chatId,
-      error: err instanceof Error ? err.message : String(err),
+      bindingId: binding.bindingId, connectorId: binding.connectorId, chatId, error: errMsg,
     });
-    if (!deliveredViaCallback && (!preSendCheck || preSendCheck())) {
-      await ctx.api.replyTextMessage(messageId, "消息收到了，但助理暂时没能回复，请稍后再试。").catch(() => {});
-    }
   } finally {
-    if (reactionId) void ctx.api.deleteReaction(messageId, reactionId).catch(() => {});
+    progress.cancel();
+    if (reactionId && typeof ctx.api.deleteReaction === "function") void ctx.api.deleteReaction(messageId, reactionId).catch(() => {});
   }
 }
 
@@ -260,22 +298,32 @@ export function buildProjectDirectPolicy(
   };
 }
 
-/** Live Layer-5 pre-send recheck for direct Feishu DM / `@mention` replies (kill-switch, binding version, mute, takeover, recall). */
+/** Live Layer-5 pre-send recheck for direct Feishu DM / `@mention` replies (kill-switch, binding version, mute, takeover, owner-handled, hourly cap, recall). */
 export function isDirectFeishuSendAllowed(deps: {
   store: FeishuBindingStore;
   binding: FeishuBindingRecord;
   roomId: string;
   threadId?: string;
+  messageId?: string;
+  isGroup?: boolean;
+  now?: number;
+  extraRoomHourlyUsed?: number;
   isMessageRecalled?: () => boolean;
   isSocialThreadTakenOver?: (scope: { assistantId: string; bindingId: string; roomId: string; externalThreadId?: string }) => boolean;
 }): boolean {
-  const { store, binding, roomId, threadId, isMessageRecalled, isSocialThreadTakenOver } = deps;
+  const { store, binding, roomId, threadId, messageId, isGroup, now, extraRoomHourlyUsed = 0, isMessageRecalled, isSocialThreadTakenOver } = deps;
   if (isMessageRecalled?.()) return false;
   if (store.isKillSwitched(binding.bindingId, roomId).disabled) return false;
   const live = store.getBinding(binding.bindingId);
   if (!live || live.status !== "active" || live.bindingVersion !== binding.bindingVersion) return false;
   const livePol = store.getRoomPolicy(binding.bindingId, roomId);
   if (livePol && (!livePol.enabled || livePol.muted)) return false;
+  if (isGroup && livePol && store.countRoomRateEventsSince(roomId, (now ?? Date.now()) - 60 * 60_000) + extraRoomHourlyUsed >= livePol.hourlyMax) {
+    return false;
+  }
+  if ((messageId || threadId) && store.hasOwnerHandledTarget({ bindingId: binding.bindingId, roomId, ...(messageId ? { messageId } : {}), ...(threadId ? { threadId } : {}) })) {
+    return false;
+  }
   const assistantId = binding.targetKind === "project" && binding.botId ? binding.botId : "main";
   if (isSocialThreadTakenOver?.({ assistantId, bindingId: binding.bindingId, roomId, externalThreadId: threadId })) return false;
   return true;
@@ -289,6 +337,7 @@ export async function runIsolatedProjectDirectStage2(deps: {
   roomId: string;
   messageId: string;
   isMessageRecalled?: () => boolean;
+  isSendAllowed?: () => boolean;
   notifyOwnerEscalation?: (info: {
     bindingId: string;
     roomId: string;
@@ -299,7 +348,7 @@ export async function runIsolatedProjectDirectStage2(deps: {
   }) => Promise<void> | void;
 }): Promise<string> {
   const stage2 = await deps.executeStage2();
-  if (deps.isMessageRecalled?.()) return "";
+  if (deps.isMessageRecalled?.() || deps.isSendAllowed?.() === false) return "";
   if (stage2.outcome === "needs_approval") {
     await recordDirectNeedsApproval({
       store: deps.store,
@@ -353,7 +402,28 @@ export async function recordDirectNeedsApproval(deps: {
   });
 }
 
-/** Returns true when another active bot in the same domain was explicitly `@mention`ed without an eligible room policy. */
+/** Returns true when `mentionedOpenIds` explicitly addresses another active binding in `authDomain`. */
+export function hasExplicitlyMentionedActiveSibling(
+  store: FeishuBindingStore,
+  authDomain: string,
+  mentionedOpenIds: ReadonlySet<string>,
+  excludeBindingIds?: ReadonlySet<string>,
+): boolean {
+  if (mentionedOpenIds.size === 0) return false;
+  return store.listBindings({ authDomain }).some(
+    (b) =>
+      b.status === "active" &&
+      Boolean(b.botOpenId) &&
+      mentionedOpenIds.has(b.botOpenId!) &&
+      !excludeBindingIds?.has(b.bindingId),
+  );
+}
+
+/**
+ * Returns true when this binding was NOT explicitly `@mention`ed, yet another active sibling
+ * binding in the same `authDomain` WAS explicitly `@mention`ed. Non-target siblings MUST
+ * stand down so they never steal the turn, poison the shared `arbKey`, or bypass takeover.
+ */
 export function shouldDeferToMentionedDirectSibling(deps: {
   store: FeishuBindingStore;
   authDomain: string;
@@ -362,12 +432,7 @@ export function shouldDeferToMentionedDirectSibling(deps: {
   selfMentioned: boolean;
 }): boolean {
   if (deps.selfMentioned || deps.mentionedOpenIds.size === 0) return false;
-  const mentionedActive = deps.store
-    .listBindings({ authDomain: deps.authDomain })
-    .filter((b) => b.status === "active" && b.botOpenId && deps.mentionedOpenIds.has(b.botOpenId));
-  if (mentionedActive.length === 0) return false;
-  const activePolicies = new Set(deps.store.listActiveRoomBindings(deps.authDomain, deps.roomId).map((p) => p.binding.bindingId));
-  return !mentionedActive.some((b) => activePolicies.has(b.bindingId));
+  return hasExplicitlyMentionedActiveSibling(deps.store, deps.authDomain, deps.mentionedOpenIds);
 }
 
 export function resolveFeishuSenderBinding(
@@ -410,6 +475,7 @@ export async function dispatchProjectDirectFeishuReply(input: {
   store: FeishuBindingStore;
   executeStage2: (policy: FeishuRoomPolicyRecord) => Promise<{ outcome: string; text?: string; approvalReason?: string }>;
   isMessageRecalled: () => boolean;
+  isSendAllowed?: () => boolean;
   sendDirect: (ask: (req: FeishuBridgeInboundRequest) => Promise<string>) => Promise<void>;
   binding: FeishuBindingRecord;
   botId: string;
@@ -425,6 +491,7 @@ export async function dispatchProjectDirectFeishuReply(input: {
   const runIsolated = () => runIsolatedProjectDirectStage2({
     store: input.store, bindingId: input.binding.bindingId, roomId: input.chatId, messageId: input.messageId,
     isMessageRecalled: input.isMessageRecalled,
+    isSendAllowed: input.isSendAllowed,
     notifyOwnerEscalation: input.deps.notifyOwnerEscalation,
     executeStage2: () => input.executeStage2(synthPolicy),
   });

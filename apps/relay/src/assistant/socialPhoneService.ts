@@ -1,3 +1,5 @@
+import { PhoneTurnTracker, isReservedPhoneBinding, phoneConsultGrant, validateBridgeIdentity } from "./phoneIdentity.ts";
+import type { PhoneThreadFilter } from "./socialPhonePages.ts";
 /**
  * Real Backend Coordinator for the isolated Assistant External IM Phone ("助理的手机").
  *
@@ -27,6 +29,7 @@ import {
   type SocialPhoneStateResponse,
   type SocialPhoneThread,
 } from "@herdr-pocket/protocol";
+import { awaitBridgeReceipt, type BridgeDelivery } from "./bridgeReplySemantics.ts";
 import type { Store } from "../store.ts";
 import type { Assistant } from "./assistant.ts";
 import type { FeishuScenarioCoordinator } from "./feishuScenario.ts";
@@ -39,8 +42,9 @@ import {
 import {
   assertActiveSocialOutboundBinding,
   inferConnectorChannel,
-  isFeishuTopicThread,
+  checkedApprovalTarget,
   resolveFeishuTopicReplyTarget,
+  settleFeishuApprovalCard,
   type SocialPhoneApprovalOutcome,
   type SocialPhoneBridgeAdapter,
   type SocialPhoneDeliveryOutcome,
@@ -57,15 +61,19 @@ export interface SocialPhoneServiceDeps {
   getAssistant: () => Assistant;
   getMainAssistantName: () => string;
   getEnrichedConnectors: () => AssistantConnectorConfig[];
+  pairedOwnerId?: (channel: SocialPhoneChannel, connectorId: string) => string | undefined;
   getFeishuScenario?: () => FeishuScenarioCoordinator | undefined;
   getBridges: () => Partial<Record<SocialPhoneChannel, SocialPhoneBridgeAdapter | undefined>>;
   toViewers: (frame: ServerFrame) => void;
   deliveryTimeoutMs?: number;
+  /** Relay bridges own a single-use delivery handle. A draft without that handle is not sent. */
+  requireDelivery?: boolean;
   now?: () => number;
 }
 
 export class SocialPhoneService {
   readonly store: SocialPhoneStore;
+  readonly turns = new PhoneTurnTracker();
   private readonly contextBoundary: ChannelContextBoundarySeam;
   private readonly deps: SocialPhoneServiceDeps;
   private readonly now: () => number;
@@ -142,14 +150,18 @@ export class SocialPhoneService {
     externalMessageId?: string;
     origin: AssistantOrigin;
     isMentioned?: boolean;
+    bypassSideJudge?: boolean;
     /** Optional isolated reply runner (e.g. project bot executor) preserving thread storage & takeover guards. */
     askOverride?: () => Promise<string>;
     /** Optional real transport delivery callback invoked AFTER takeover recheck & BEFORE recording `"sent"`. */
-    deliverReply?: (replyText: string) => Promise<{ ok: boolean; externalMessageId?: string; error?: string; unverified?: boolean; suppressed?: boolean }>;
+    deliverReply?: BridgeDelivery;
   }): Promise<string> {
     const assistant = this.deps.getAssistant();
     const bindingId = this.resolveFeishuBindingId(input.channel, input.connectorId, input.bindingId) ?? input.connectorId ?? "default";
     const assistantId = input.assistantId ?? this.resolveAssistantIdForBinding(input.channel, bindingId);
+    const scenario = this.deps.getFeishuScenario?.();
+    if (!validateBridgeIdentity(input, assistantId, bindingId, scenario)) return "";
+    const consult = phoneConsultGrant(input, assistantId, bindingId, scenario);
     const chatType = input.chatType ?? (input.origin.chatType === "group" || input.origin.chatType === "thread" ? input.origin.chatType : "dm");
     const targetLabel = input.title?.trim() || input.senderName?.trim() || `${socialPhoneChannelLabel(input.channel)}${chatType === "dm" ? "私聊" : "群聊"}`;
     const opId = `spop_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
@@ -169,7 +181,7 @@ export class SocialPhoneService {
     let inFlightKey: string | undefined;
     if (hasContent) {
       const extKey = input.externalMessageId?.trim()
-        ? `${assistantId}:${bindingId}:${input.channel}:${input.roomId}:${input.externalThreadId ?? ""}:${input.externalMessageId.trim()}`
+        ? JSON.stringify([assistantId,bindingId,input.channel,input.roomId,input.externalThreadId,input.externalMessageId.trim()])
         : undefined;
       if (extKey && this.inFlightExternalKeys.has(extKey)) return "";
       const recorded = this.store.recordMessage({
@@ -189,6 +201,7 @@ export class SocialPhoneService {
       return "";
     }
 
+    const lease = this.turns.begin({threadId,channel:input.channel,bindingId,roomId:input.roomId,externalMessageId:input.externalMessageId});
     const turnId = input.externalMessageId ? JSON.stringify([threadId, input.externalMessageId]) : opId;
     const settle = () => this.emitActivity({ opId, turnId, assistantId, channel: input.channel, threadId, phase: "reading", targetLabel, settled: true });
     const markInboundDone = () => { if (recordedInboundId) this.store.setInboundProcessingState(recordedInboundId, "done"); };
@@ -201,10 +214,10 @@ export class SocialPhoneService {
         opId, turnId, assistantId, channel: input.channel, threadId, phase: "reading", targetLabel,
         detail: input.text?.trim().slice(0, 60) || (input.attachments?.length ? "[图片消息]" : undefined),
       });
-      const isTakenOver = () =>
+      const isTakenOver = () => lease.signal.aborted ||
         this.store.isThreadTakenOver({ threadId, assistantId, bindingId, channel: input.channel, roomId: input.roomId, externalThreadId: input.externalThreadId });
       // Persistent per-thread owner takeover pauses assistant auto-reply cleanly.
-      if (isTakenOver()) { markInboundDone(); settle(); return ""; }
+      if (isTakenOver() || (assistantId !== "main" && !input.askOverride)) { markInboundDone(); settle(); return ""; }
 
       this.emitActivity({ opId, turnId, assistantId, channel: input.channel, threadId, phase: "drafting", targetLabel });
       const priorPartitionContext = !input.askOverride
@@ -217,10 +230,13 @@ export class SocialPhoneService {
         : undefined;
       const ingestPayload: Parameters<Assistant["ingestChannelMessage"]>[0] = {
         text: input.text ?? "", origin: input.origin, senderRole: input.senderRole, isMentioned: input.isMentioned,
+        ...(input.bypassSideJudge ? { bypassSideJudge: true } : {}),
       };
       if (priorPartitionContext) {
-        Object.defineProperty(ingestPayload, "priorPartitionContext", {
-          value: priorPartitionContext, enumerable: false, configurable: true,
+        Object.defineProperties(ingestPayload, {
+          priorPartitionContext: {value: priorPartitionContext},
+          phoneActive: {value: () => !isTakenOver() && !isSourceRecalled()},
+          phoneConsultAllowed: {value: consult}, phoneSignal:{value:lease.signal},
         });
       }
       const rawReply = input.askOverride
@@ -241,21 +257,22 @@ export class SocialPhoneService {
       if (!reply) { markInboundDone(); settle(); return ""; }
 
       this.emitActivity({ opId, turnId, assistantId, channel: input.channel, threadId, phase: "sending", targetLabel, detail: reply.slice(0, 60) });
-      let externalReplyId: string | undefined;
-      if (input.deliverReply) {
-        const delivery = await input.deliverReply(reply);
-        if (delivery.suppressed) { markInboundDone(); settle(); return ""; }
-        if (!delivery.ok) {
-          markInboundDone();
-          this.emitActivity({
-            opId, turnId, assistantId, channel: input.channel, threadId,
-            phase: delivery.unverified ? "unverified" : "failed", targetLabel, detail: delivery.error?.slice(0, 60),
-          });
-          return "";
-        }
-        externalReplyId = delivery.externalMessageId;
+      // Fence a crash after the provider accepts but before we can persist its receipt.
+      if (recordedInboundId) this.store.setInboundProcessingState(recordedInboundId, "unverified");
+      const delivery = input.deliverReply
+        ? await awaitBridgeReceipt(input.channel, this.defaultDeliveryTimeoutMs, active =>
+            input.deliverReply!(reply, () => active() && !isTakenOver() && !isSourceRecalled()))
+        : {ok: !this.deps.requireDelivery, error: "missing_bridge_delivery"};
+      if (delivery.suppressed) { markInboundDone(); settle(); return ""; }
+      if (!delivery.ok) {
+        if (recordedInboundId) this.store.setInboundProcessingState(recordedInboundId, delivery.unverified ? "unverified" : "delivery_failed", delivery.error);
+        this.emitActivity({
+          opId, turnId, assistantId, channel: input.channel, threadId,
+          phase: delivery.unverified ? "unverified" : "failed", targetLabel, detail: delivery.error?.slice(0, 60),
+        });
+        return "";
       }
-
+      const externalReplyId = delivery.externalMessageId;
       markInboundDone();
       this.store.recordMessage({
         threadId, assistantId, bindingId, connectorId: input.connectorId, channel: input.channel,
@@ -267,6 +284,7 @@ export class SocialPhoneService {
       this.emitActivity({ opId, turnId, assistantId, channel: input.channel, threadId, phase: "sent", targetLabel, detail: reply.slice(0, 60) });
       return reply;
     } finally {
+      lease.release();
       if (inFlightKey) this.inFlightExternalKeys.delete(inFlightKey);
     }
   }
@@ -282,6 +300,7 @@ export class SocialPhoneService {
     recalledAt?: number;
   }): { affectedThreadIds: string[]; invalidatedApprovalIds: string[] } {
     const bindingId = this.resolveFeishuBindingId(input.channel, input.connectorId, input.bindingId) ?? input.connectorId ?? "default";
+    this.turns.recall({...input,bindingId});
     return this.store.recordRecalledMessage({ ...input, bindingId });
   }
 
@@ -299,19 +318,20 @@ export class SocialPhoneService {
     });
   }
 
-  getState(filter?: { assistantId?: string; channel?: SocialPhoneChannel; limit?: number }): SocialPhoneStateResponse {
+  getState(filter?: PhoneThreadFilter): SocialPhoneStateResponse {
     this.syncFeishuApprovals();
     const assistant = this.deps.getAssistant();
     const connectors = this.deps.getEnrichedConnectors();
     const connectorById = new Map(connectors.map((c) => [c.id, c] as const));
-    const bindings = this.deps.getFeishuScenario?.()?.store.listBindings() ?? [];
+    const bindings = this.deps.getFeishuScenario?.()?.store.listBindings({includeRevoked:true}) ?? [];
+    const reserved = new Set(bindings.filter(isReservedPhoneBinding).map(b => b.bindingId));
 
     const accounts: SocialPhoneAccount[] = [];
     const seenFeishuConnectors = new Set<string>();
 
     for (const b of bindings) {
-      if (b.status === "revoked") continue;
       seenFeishuConnectors.add(b.connectorId);
+      if (b.status === "revoked" || reserved.has(b.bindingId)) continue;
       const conn = connectorById.get(b.connectorId);
       const assistantId = b.targetKind === "project" && b.botId ? b.botId : "main";
       accounts.push({
@@ -366,6 +386,7 @@ export class SocialPhoneService {
     ];
 
     for (const bot of assistant.projectBots.store.listBots()) {
+      if (bot.projectId.toLowerCase() === "main") continue;
       const botAccounts = accounts.filter((a) => a.assistantId === bot.projectId);
       const genUid = assistant.projectBots.store.collaboration.generation(bot.projectId) ?? undefined;
       const feishuAvatar = botAccounts.find((a) => a.avatarUrl)?.avatarUrl;
@@ -384,8 +405,12 @@ export class SocialPhoneService {
       });
     }
 
-    const threads = this.store.listThreads(filter);
-    const approvals = this.store.listApprovals({ assistantId: filter?.assistantId, channel: filter?.channel });
+    const scope = reserved.size ? { ...filter, excludedFeishuBindings: [...reserved] } : filter;
+    const rooms = this.store.listThreads(scope);
+    const nextThreadPages = this.store.nextThreadPages(rooms, scope).filter(p => assistants.some(a => a.id === p.assistantId));
+    const threads = rooms.filter(t => t.channel !== "feishu" || !reserved.has(t.bindingId));
+    const approvals = this.store.listApprovals({ assistantId: filter?.assistantId, channel: filter?.channel })
+      .filter(a => a.channel !== "feishu" || !reserved.has(a.bindingId));
     const onlineChannels = new Set(
       accounts.filter((a) => a.enabled && a.liveState === "connected").map((a) => a.channel),
     );
@@ -396,11 +421,39 @@ export class SocialPhoneService {
       assistants,
       accounts,
       threads,
+      ...(nextThreadPages.length ? { nextThreadPages } : {}),
       approvals,
-      recentActivity: this.recentActivity.map(ev=>({...ev,isReplay:true})),
+      recentActivity: this.recentActivity.filter(ev => (!filter?.assistantId || ev.assistantId === filter.assistantId)
+        && (!filter?.channel || ev.channel === filter.channel)).map(ev=>({...ev,isReplay:true})),
       onlineChannelCount: onlineChannels.size,
       generatedAt: this.now(),
     };
+  }
+
+  pairedOwnerId(account:SocialPhoneAccount) {
+    return this.deps.pairedOwnerId?.(account.channel,account.connectorId);
+  }
+
+  appAccountActive(account:SocialPhoneAccount, thread?:SocialPhoneThread) {
+    const conn = this.deps.getEnrichedConnectors().find(c => c.id === account.connectorId);
+    if (account.assistantId !== "main" || !conn?.enabled || conn.liveState !== "connected"
+      || conn.ownerPaired === false || inferConnectorChannel(conn) !== account.channel) return false;
+    if (thread && (thread.assistantId !== "main" || thread.bindingId !== account.id || thread.connectorId !== conn.id)) return false;
+    if (account.channel !== "feishu") return true;
+    const store = this.deps.getFeishuScenario?.()?.store;
+    const binding = store?.getBinding(account.id);
+    if (!store || !binding || binding.status !== "active" || binding.targetKind !== "main" || binding.connectorId !== conn.id) return false;
+    if (!thread) return true;
+    const policy = store.getRoomPolicy(account.id, thread.roomId);
+    return !store.isKillSwitched(account.id,thread.roomId).disabled && (!policy || policy.enabled && !policy.muted);
+  }
+
+  private scopedThread(threadId: string) {
+    const thread = this.store.getThread(threadId);
+    if (thread?.channel === "feishu" && isReservedPhoneBinding(this.deps.getFeishuScenario?.()?.store.getBinding(thread.bindingId))) {
+      throw new SocialPhoneStoreError(409, "conflict", "历史项目身份与主助理冲突，已隔离该会话");
+    }
+    return thread;
   }
 
   /** Sends a REAL owner reply through the bound channel adapter, setting takeover=true and reporting honest receipts. */
@@ -413,21 +466,11 @@ export class SocialPhoneService {
   }): Promise<SocialPhoneDeliveryOutcome> {
     const clean = input.text.trim();
     if (!clean) throw new SocialPhoneStoreError(400, "bad_request", "回复内容不能为空");
-    const thread = this.store.getThread(input.threadId);
+    const thread = this.scopedThread(input.threadId);
     if (!thread) throw new SocialPhoneStoreError(404, "not_found", "未找到该外部会话");
 
     const opId = `spop_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
     const actor = input.actor?.trim() || "你";
-    this.emitActivity({
-      opId,
-      assistantId: thread.assistantId,
-      channel: thread.channel,
-      threadId: thread.id,
-      phase: "sending",
-      targetLabel: thread.title,
-      detail: clean.slice(0, 60),
-    });
-
     const connectorId = assertActiveSocialOutboundBinding({
       thread,
       connectorId: this.resolveConnectorIdForThread(thread),
@@ -435,11 +478,17 @@ export class SocialPhoneService {
       connectors: this.deps.getEnrichedConnectors(),
     });
     const replyTarget = resolveFeishuTopicReplyTarget(this.store, thread, input.replyToMessageId);
+    this.turns.takeover(thread.id);
+    this.emitActivity({
+      opId, assistantId: thread.assistantId, channel: thread.channel, threadId: thread.id,
+      phase: "sending", targetLabel: thread.title, detail: clean.slice(0, 60),
+    });
     const delivery = await this.dispatchRealSend(
       thread.channel,
       {
         text: clean,
         threadId: thread.roomId,
+        ...(replyTarget.expectedExternalThreadId ? { expectedExternalThreadId: replyTarget.expectedExternalThreadId } : {}),
         ...(replyTarget.replyToMessageId ? { replyToMessageId: replyTarget.replyToMessageId } : {}),
         ...(replyTarget.replyInThread ? { replyInThread: true } : {}),
         chatType: thread.chatType,
@@ -492,11 +541,9 @@ export class SocialPhoneService {
 
     this.emitActivity({
       opId,
-      assistantId: thread.assistantId,
-      channel: thread.channel,
-      threadId: thread.id,
-      phase: delivery.deliveryState,
-      targetLabel: thread.title,
+      turnId: JSON.stringify([thread.id, recorded.message.externalMessageId || recorded.message.id]),
+      assistantId: thread.assistantId, channel: thread.channel, threadId: thread.id,
+      phase: delivery.deliveryState, targetLabel: thread.title,
       detail: delivery.deliveryState === "unverified" ? "发送超时，结果待确认" : clean.slice(0, 60),
     });
 
@@ -511,11 +558,31 @@ export class SocialPhoneService {
   }
 
   setTakeover(threadId: string, takenOver?: boolean, actor = "owner"): SocialPhoneThread {
-    return this.store.setTakeover(threadId, takenOver, actor);
+    this.scopedThread(threadId);
+    const next = this.store.setTakeover(threadId, takenOver, actor);
+    if (next.takenOver) this.turns.takeover(threadId);
+    return next;
   }
 
-  markThreadRead(threadId: string): SocialPhoneThread {
-    return this.store.markThreadRead(threadId);
+  markThreadRead(threadId: string, visibleMessageIds: readonly string[] = []): SocialPhoneThread {
+    this.scopedThread(threadId);
+    return this.store.markThreadRead(threadId, visibleMessageIds);
+  }
+
+  earlierMessages(threadId: string, before: string, assistantId: string, generationUid?: string): SocialPhoneThread {
+    const thread = this.scopedThread(threadId);
+    if (!before || !thread || thread.assistantId !== assistantId) {
+      throw new SocialPhoneStoreError(404, "not_found", "未找到该外部会话");
+    }
+    const state = this.getState({ assistantId, limit: 1, summary: true });
+    const owner = state.assistants.filter(a => a.id === assistantId);
+    const account = state.accounts.filter(a => a.assistantId === assistantId && a.channel === thread.channel &&
+      (a.bindingId || a.id) === thread.bindingId && (!thread.connectorId || a.connectorId === thread.connectorId));
+    if (owner.length !== 1 || account.length !== 1 || (assistantId !== "main" &&
+      (!generationUid || owner[0]?.generationUid !== generationUid || account[0]?.ownerPaired === false))) {
+      throw new SocialPhoneStoreError(409, "conflict", "手机归属已变更，请刷新后重新打开");
+    }
+    return this.store.getThread(threadId, undefined, before)!;
   }
 
   /** Idempotently resolves a pending approval with atomic CAS single-send guarantee via REAL channel delivery. */
@@ -529,12 +596,23 @@ export class SocialPhoneService {
   }): Promise<SocialPhoneApprovalOutcome> {
     this.syncFeishuApprovals();
     const actor = input.actor?.trim() || "owner";
+    const pending = this.store.getApproval(input.approvalId);
+    if (pending) this.scopedThread(pending.threadId);
+    let target: ReturnType<typeof checkedApprovalTarget> | undefined;
     const claim = this.store.claimApprovalForResolution({
       approvalId: input.approvalId,
       action: input.action,
       expectedVersion: input.expectedVersion,
       actor,
       finalText: input.text,
+      beforeSend:approval => {
+        const thread = this.scopedThread(approval.threadId);
+        if (!thread) throw new SocialPhoneStoreError(404,"not_found","未找到审批对应的会话");
+        target = checkedApprovalTarget({
+          approval, thread, store:this.store, scenario:this.deps.getFeishuScenario?.(),
+          connectorId:this.resolveConnectorIdForThread(thread, approval.bindingId), connectors:this.deps.getEnrichedConnectors(),
+        });
+      },
     });
 
     const thread = this.store.getThread(claim.approval.threadId);
@@ -553,6 +631,7 @@ export class SocialPhoneService {
     }
 
     if (input.action === "reject") {
+      await settleFeishuApprovalCard({ approval: claim.approval, outcome: "rejected", scenario: this.deps.getFeishuScenario?.(), connectorId: this.resolveConnectorIdForThread(thread, claim.approval.bindingId), assistantName: this.resolveAssistantName(claim.approval.assistantId) });
       return { ok: true, approval: claim.approval, thread };
     }
 
@@ -568,41 +647,10 @@ export class SocialPhoneService {
       detail: textToSend.slice(0, 60),
     });
 
-    const connectorId = assertActiveSocialOutboundBinding({
-      thread,
-      bindingIdOverride: claim.approval.bindingId,
-      connectorId: this.resolveConnectorIdForThread(thread, claim.approval.bindingId),
-      scenario: this.deps.getFeishuScenario?.(),
-      connectors: this.deps.getEnrichedConnectors(),
-    });
-    const isFeishuTopic = isFeishuTopicThread(thread);
-    const approvalReplyTo =
-      claim.approval.targetMessageId?.trim() ||
-      (isFeishuTopic ? this.store.resolveLatestExternalMessageAnchor(thread.id) : undefined);
-    if (isFeishuTopic && !approvalReplyTo) {
-      throw new SocialPhoneStoreError(409, "conflict", "当前飞书话题缺少可验证的消息锚点，已拒绝发送以防误发到父群");
-    }
-    const scenario = this.deps.getFeishuScenario?.();
-    const targetRecalled = Boolean(
-      approvalReplyTo &&
-        (this.store.isMessageRecalled({ channel: claim.approval.channel, bindingId: claim.approval.bindingId, connectorId, roomId: claim.approval.roomId, externalMessageId: approvalReplyTo }) ||
-          scenario?.isMessageRecalled(claim.approval.bindingId, claim.approval.roomId, approvalReplyTo)),
-    );
-    if (targetRecalled) {
-      this.store.recordRecalledMessage({ channel: claim.approval.channel, bindingId: claim.approval.bindingId, connectorId, roomId: claim.approval.roomId, externalMessageId: approvalReplyTo! });
-      throw new SocialPhoneStoreError(410, "conflict", "原消息已撤回，该待确认回复已失效，已拒绝发送");
-    }
+    if (!target) throw new SocialPhoneStoreError(409,"conflict","没有可核实的回复目标");
+    this.turns.takeover(thread.id);
     const delivery = await this.dispatchRealSend(
-      claim.approval.channel,
-      {
-        text: textToSend,
-        threadId: claim.approval.roomId,
-        ...(approvalReplyTo ? { replyToMessageId: approvalReplyTo } : {}),
-        ...(isFeishuTopic ? { replyInThread: true } : {}),
-        chatType: thread.chatType,
-        ...(connectorId ? { connectorId } : {}),
-        humanConfirmed: true,
-      },
+      claim.approval.channel, { text:textToSend, ...target },
       input.timeoutMs ?? this.defaultDeliveryTimeoutMs,
     );
 
@@ -614,6 +662,9 @@ export class SocialPhoneService {
       error: delivery.error,
       actor,
     });
+    if (delivery.deliveryState !== "failed") {
+      await settleFeishuApprovalCard({ approval: finalized.approval, outcome: delivery.deliveryState, scenario: this.deps.getFeishuScenario?.(), connectorId: this.resolveConnectorIdForThread(finalized.thread, finalized.approval.bindingId), assistantName: this.resolveAssistantName(finalized.approval.assistantId) });
+    }
 
     this.emitActivity({
       opId,
@@ -647,7 +698,7 @@ export class SocialPhoneService {
     if (input.confirmed !== true) {
       throw new SocialPhoneStoreError(400, "bad_request", "带到主对话前必须由主人明确确认（confirmed=true）");
     }
-    const thread = this.store.getThread(input.threadId);
+    const thread = this.scopedThread(input.threadId);
     if (!thread) throw new SocialPhoneStoreError(404, "not_found", "未找到该外部会话");
 
     let excerpt = (input.excerpt ?? "").trim();
@@ -692,47 +743,18 @@ export class SocialPhoneService {
       return { deliveryState: "failed", error: `${channel}_adapter_unavailable` };
     }
     const safeTimeout = Math.max(50, Math.min(timeoutMs, 60_000));
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    try {
-      const outcome = await Promise.race([
-        adapter.sendOutbound(opts).then((res) => ({ kind: "settled" as const, res })),
-        new Promise<{ kind: "timeout" }>((resolve) => {
-          timer = setTimeout(() => resolve({ kind: "timeout" }), safeTimeout);
-          timer.unref?.();
-        }),
-      ]);
-      if (outcome.kind === "timeout") {
-        return { deliveryState: "unverified", error: "delivery_timeout_unverified" };
-      }
-      if (outcome.res.ok) {
-        const cleanExtId = outcome.res.externalMessageId?.trim() || "";
-        if (channel === "feishu" && !cleanExtId) {
-          return { deliveryState: "unverified", error: "feishu_missing_receipt_message_id" };
-        }
-        return {
-          deliveryState: "sent",
-          ...(cleanExtId ? { externalMessageId: cleanExtId } : {}),
-        };
-      }
-      if (outcome.res.error === "feishu_missing_receipt_message_id") {
-        return { deliveryState: "unverified", error: outcome.res.error };
-      }
-      return { deliveryState: "failed", error: outcome.res.error || `${channel}_send_rejected` };
-    } catch (err) {
-      return {
-        deliveryState: "failed",
-        error: err instanceof Error ? err.message : String(err || `${channel}_send_error`),
-      };
-    } finally {
-      if (timer !== null) clearTimeout(timer);
-    }
+    const receipt = await awaitBridgeReceipt(channel, safeTimeout, () => adapter.sendOutbound(opts));
+    return {
+      deliveryState: receipt.ok ? "sent" : receipt.unverified ? "unverified" : "failed",
+      externalMessageId: receipt.externalMessageId, error: receipt.error,
+    };
   }
 
   private syncFeishuApprovals(): void {
     const scenario = this.deps.getFeishuScenario?.();
     this.store.syncFeishuPendingApprovals((bindingId) => {
       const b = scenario?.store.getBinding(bindingId);
-      if (!b) return null;
+      if (!b || isReservedPhoneBinding(b)) return null;
       return {
         assistantId: b.targetKind === "project" && b.botId ? b.botId : "main",
         connectorId: b.connectorId,

@@ -1,5 +1,6 @@
 import { WorkspaceStore } from "./assistant/workspace.ts";
 import { MemoryMeshStore, type MemoryMeshStoreOptions } from "./assistant/memoryStore.ts";
+import { AssistantMemoStore } from "./assistant/memoStore.ts";
 import { TurnMailbox, type TurnMailboxOptions } from "./assistant/turnMailbox.ts";
 import { EventHooksStore, type EventHooksStoreOptions } from "./assistant/eventHooks.ts";
 import { StructuredMemoryStore, type StructuredMemoryStoreOptions } from "./assistant/structuredMemory.ts";
@@ -15,6 +16,7 @@ import {
 import { Sealer } from "./assistant/configstore.ts";
 import { PluginSetupStore } from "./assistant/pluginSetupStore.ts";
 import { TeaStore } from "./teaStore.ts";
+import { ensureEventDedupTableSql, hasEventDedupSql, pruneEventDedupSql, putEventsAtomicSql } from "./eventStoreSql.ts";
 import { DatabaseSync } from "node:sqlite";
 import { createHash, randomBytes, randomInt, randomUUID } from "node:crypto";
 import {
@@ -50,6 +52,8 @@ export interface EventRow {
   msg: string;
   /** JSON object, already clipped. */
   data?: string;
+  /** Optional idempotency key (`_run:_seq`) persisted atomically with the event row. */
+  dedupKey?: string;
 }
 
 export interface EventQuery {
@@ -173,6 +177,7 @@ export class Store {
       CREATE INDEX IF NOT EXISTS events_device ON events (device, ts);
       CREATE INDEX IF NOT EXISTS events_trouble ON events (id, ts, level) WHERE level IN ('warn', 'error');
     `);
+    ensureEventDedupTableSql(this.db);
     this.ensureDeviceIdentityColumns();
     const marker = "assistant.first-conversation.new-install";
     if (eligible) this.putSetting(marker, true);
@@ -214,6 +219,10 @@ export class Store {
 
   memoryMesh(sealer?: Sealer, opts?: MemoryMeshStoreOptions): MemoryMeshStore {
     return new MemoryMeshStore(this.db, sealer ?? this.defaultSealer(), opts);
+  }
+
+  memoStore(opts?: { now?: () => number }): AssistantMemoStore {
+    return new AssistantMemoStore(this.db, opts);
   }
 
   turnMailbox(sealer?: Sealer, opts?: TurnMailboxOptions): TurnMailbox {
@@ -269,33 +278,12 @@ export class Store {
 
   // Event log (see eventlog.ts): rows are already redacted and clipped.
 
+  hasEventDedup(device: string, dedupKey: string): boolean {
+    return hasEventDedupSql(this.db, device, dedupKey);
+  }
+
   putEvents(rows: EventRow[]): void {
-    if (rows.length === 0) return;
-    if (!this.insertEventStmt) {
-      this.insertEventStmt = this.db.prepare(
-        "INSERT INTO events (ts, source, device, kind, level, msg, data) VALUES (?, ?, ?, ?, ?, ?, ?)",
-      );
-    }
-    const stmt = this.insertEventStmt;
-    if (rows.length === 1) {
-      const r = rows[0]!;
-      stmt.run(r.ts, r.source, r.device ?? null, r.kind, r.level, r.msg, r.data ?? null);
-      return;
-    }
-    this.db.exec("BEGIN IMMEDIATE");
-    try {
-      for (const r of rows) {
-        stmt.run(r.ts, r.source, r.device ?? null, r.kind, r.level, r.msg, r.data ?? null);
-      }
-      this.db.exec("COMMIT");
-    } catch (err) {
-      try {
-        this.db.exec("ROLLBACK");
-      } catch {
-        // ignore rollback failure
-      }
-      throw err;
-    }
+    putEventsAtomicSql(this.db, rows);
   }
 
   /** Oldest first. `kind` matches itself and its dotted children (`assistant` matches `assistant.tool`). */
@@ -339,6 +327,7 @@ export class Store {
   /** Drops lines older than `before`, then all but the newest `keep`. */
   pruneEvents(before: number, keep: number): void {
     this.db.prepare("DELETE FROM events WHERE ts < ?").run(before);
+    pruneEventDedupSql(this.db, before);
     const row = this.db.prepare("SELECT id FROM events ORDER BY id DESC LIMIT 1 OFFSET ?").get(keep) as { id: number } | undefined;
     if (row) this.db.prepare("DELETE FROM events WHERE id <= ?").run(row.id);
   }
@@ -372,7 +361,17 @@ export class Store {
   }
 
   /** Newest `limit` items, oldest first. */
-  listAssistantItems<T>(limit: number): T[] {
+  listAssistantItems<T>(limit: number, visible?: (item: T) => boolean): T[] {
+    // Filter *before* the limit, without deleting or rewriting legacy archived records.
+    if (visible) {
+      const found: T[] = [];
+      for (const row of this.db.prepare("SELECT json FROM assistant_items ORDER BY ts DESC, id DESC").iterate()) {
+        const item = JSON.parse(String(row.json)) as T;
+        if (visible(item)) found.push(item);
+        if (found.length >= limit) break;
+      }
+      return found.reverse();
+    }
     const rows = this.db.prepare("SELECT json FROM assistant_items ORDER BY ts DESC, id DESC LIMIT ?").all(limit) as Array<{ json: string }>;
     return rows.reverse().map((r) => JSON.parse(r.json) as T);
   }

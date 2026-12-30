@@ -46,6 +46,20 @@ export interface FeishuReplyMessageResult {
   threadId?: string;
 }
 
+/** Structured Feishu OpenAPI error separating explicit HTTP/API rejection from transport failure. */
+export class FeishuApiError extends Error {
+  readonly httpStatus: number;
+  readonly feishuCode?: number;
+  readonly isRejection: boolean;
+  constructor(message: string, httpStatus: number, feishuCode?: number) {
+    super(message);
+    this.name = "FeishuApiError";
+    this.httpStatus = httpStatus;
+    this.feishuCode = feishuCode;
+    this.isRejection = (httpStatus >= 400 && httpStatus < 500) || (feishuCode !== undefined && feishuCode !== 0);
+  }
+}
+
 export interface FeishuWsEndpointResult {
   ok: boolean;
   url?: string;
@@ -267,7 +281,7 @@ export function parseFeishuMessageText(
   msgType: string,
   rawContent: string,
   botOpenId?: string,
-  mentions?: Array<{ key?: string; id?: { open_id?: string } }>,
+  mentions?: Array<{ key?: string; name?: string; open_id?: string; id?: { open_id?: string } }>,
 ): { text: string | null; mentionedBot: boolean } {
   const parsed = parseFeishuInboundContent(msgType, rawContent, botOpenId, mentions);
   return { text: parsed.text, mentionedBot: parsed.mentionedBot };

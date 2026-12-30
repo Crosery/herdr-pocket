@@ -22,9 +22,9 @@ import {
 import type { ConnectorSecretRecord, DingtalkConnectorSecret } from "./configstore.ts";
 import {
   emitBridgeTurnError,
-  emitBridgeTurnSilent,
+  dingReceipt, serveBridgeTurn,
   enqueueBridgeOutbound,
-  resolveBridgeReplyDisposition,
+  type BridgeDelivery,
   trackBridgeChatTurn,
   type BridgeRawReply,
 } from "./bridgeReplySemantics.ts";
@@ -90,6 +90,7 @@ export interface DingtalkRobotPayload {
 }
 
 export interface DingtalkBridgeInboundRequest {
+  deliverReply?: BridgeDelivery;
   connectorId: string;
   channelLabel: string;
   senderId: string;
@@ -458,14 +459,8 @@ export class DingtalkBridgeManager {
           redirect: "error",
           signal: AbortSignal.timeout(DINGTALK_API_TIMEOUT_MS),
         });
-        if (!res.ok) {
-          return {
-            ok: false,
-            sentChunks,
-            totalChunks: chunks.length,
-            error: `钉钉回复失败 (HTTP ${res.status})`,
-          };
-        }
+        const error = await dingReceipt(res);
+        if (error) return {ok:false,sentChunks,totalChunks:chunks.length,error};
         sentChunks += 1;
       } catch (err) {
         return {
@@ -519,7 +514,10 @@ export class DingtalkBridgeManager {
       return { ok: false, sentChunks: 0, totalChunks: 0, error: "dingtalk_group_webhook_unavailable" };
     }
 
-    // Fallback to proactive 1:1 robot API if ownerStaffId is paired.
+    if (opts.threadId && targetConvId !== rt.ownerConversationId && targetConvId !== rt.secret.ownerStaffId) {
+      return {ok:false,sentChunks:0,totalChunks:0,error:"dingtalk_peer_webhook_unavailable"};
+    }
+    // Fallback to proactive 1:1 robot API only for the verified owner.
     if (rt.secret.ownerStaffId) {
       const tokenRes = await this.fetchAccessToken(rt.secret.clientId, rt.secret.clientSecret);
       if (!tokenRes.ok || !tokenRes.accessToken) {
@@ -544,14 +542,8 @@ export class DingtalkBridgeManager {
           redirect: "error",
           signal: AbortSignal.timeout(DINGTALK_API_TIMEOUT_MS),
         });
-        if (!res.ok) {
-          return {
-            ok: false,
-            sentChunks,
-            totalChunks: chunks.length,
-            error: `钉钉主动推送失败 (HTTP ${res.status})`,
-          };
-        }
+        const error = await dingReceipt(res,true);
+        if (error) return {ok:false,sentChunks,totalChunks:chunks.length,error};
         sentChunks += 1;
       }
       rt.lastOutboundAt = this.now();
@@ -974,6 +966,7 @@ export class DingtalkBridgeManager {
     },
   ): void {
     const queueKey = `${rt.connectorId}:${turn.conversationId}`;
+    const generation = rt.generation;
     trackBridgeChatTurn(this.chatQueues, queueKey, async () => {
       if (this.closed) return;
       const acquired = await this.acquireSlot();
@@ -996,7 +989,8 @@ export class DingtalkBridgeManager {
           !isOpaqueProtocolSender(turn.senderName)
             ? turn.senderName
             : undefined;
-        const rawReply = await this.deps.askAssistant({
+        await serveBridgeTurn("dingtalk", this.deps.onEvent, { connectorId: rt.connectorId, conversationId: turn.conversationId.slice(-8) }, deliverReply => this.deps.askAssistant({
+          deliverReply,
           connectorId: rt.connectorId,
           channelLabel: rt.label || "钉钉",
           senderId: turn.senderId,
@@ -1017,18 +1011,11 @@ export class DingtalkBridgeManager {
             channelLabel: rt.label || "钉钉",
             direction: "inbound",
           },
-        });
-        const disposition = resolveBridgeReplyDisposition(rawReply);
-        if (disposition.kind !== "reply") {
-          emitBridgeTurnSilent(this.deps.onEvent, "dingtalk", disposition, { connectorId: rt.connectorId, conversationId: turn.conversationId.slice(-8) });
-          return;
-        }
-        await enqueueBridgeOutbound(this.outboundQueues, queueKey, async () => {
-          if (this.closed) return;
-          if (turn.sessionWebhook) await this.postSessionWebhook(rt, turn.sessionWebhook, disposition.text);
-          else await this.sendOutbound({ text: disposition.text, threadId: turn.conversationId, chatType: turn.isGroup ? "group" : "dm", connectorId: rt.connectorId });
-          this.deps.onEvent?.("info", "dingtalk turn replied", { connectorId: rt.connectorId, conversationId: turn.conversationId.slice(-8) });
-        });
+        }), (text, active) => enqueueBridgeOutbound(this.outboundQueues, queueKey, async () => {
+          if (this.closed || generation !== rt.generation || active?.() === false) return {ok:false, suppressed:true};
+          if (turn.sessionWebhook) return this.postSessionWebhook(rt, turn.sessionWebhook, text);
+          return this.sendOutbound({ text, threadId: turn.conversationId, chatType: turn.isGroup ? "group" : "dm", connectorId: rt.connectorId });
+        }));
       } catch (err) {
         emitBridgeTurnError(this.deps.onEvent, "dingtalk", err, { connectorId: rt.connectorId, conversationId: turn.conversationId.slice(-8) });
       } finally {

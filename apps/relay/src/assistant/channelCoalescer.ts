@@ -21,6 +21,8 @@ export interface CoalesceInboundItem {
   coalesceWindowMs?: number;
   /** Flush immediately when an urgent single message should not wait for trailing fragments. */
   flushImmediately?: boolean;
+  /** Authoritative phone partition, including assistant, binding, room and topic. */
+  partitionId?: string;
   /** Logical handler identity allowing closures from the same ingress pipeline to coalesce safely. */
   handlerKey?: string;
   /** Sender role aggregated across a coalesced burst (`owner` dominates `system` and `external`). */
@@ -110,7 +112,7 @@ export class ChannelIngressCoalescer<T = string> {
     if (!cleanText) return Promise.resolve(null);
 
     const extId = item.origin.externalMessageId?.trim();
-    const dedupKey = extId ? `${item.origin.channel}:${item.origin.connectorId ?? ""}:${extId}` : undefined;
+    const dedupKey = extId ? JSON.stringify([item.partitionId ?? buildConversationKey(item.origin), extId]) : undefined;
     if (dedupKey) {
       if (this.seenExternalIds.has(dedupKey) || this.inFlightExternalIds.has(dedupKey)) {
         return Promise.resolve(null);
@@ -119,7 +121,7 @@ export class ChannelIngressCoalescer<T = string> {
     }
 
     const normalizedItem: CoalesceInboundItem = { ...item, text: cleanText };
-    const convKey = buildConversationKey(normalizedItem.origin);
+    const convKey = item.partitionId ?? buildConversationKey(normalizedItem.origin);
     const senderScopeKey = buildSenderScopeKey(normalizedItem);
     const windowMs =
       normalizedItem.flushImmediately

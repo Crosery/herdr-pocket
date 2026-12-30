@@ -3,6 +3,9 @@ import {
   BOT_ALLOWED_TOOLS, BOT_EXECUTION_KEYS, botModelToChat, isBotAvatarId, type BotCollaborationFields, type BotExecutionFields,
 } from "@herdr-pocket/protocol";
 
+/** Common request, page and completed-answer envelope for collaboration transports. */
+export const MAX_PROJECT_BOT_BODY_BYTES = 256 * 1024;
+
 export class ProjectBotStoreError extends Error {
   readonly status: number;
   readonly code: "bad_request" | "forbidden" | "not_found" | "conflict";

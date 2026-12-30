@@ -7,6 +7,7 @@
  */
 import type { IncomingMessage, ServerResponse } from "node:http";
 import {
+  buildSocialPhoneThreadKey,
   isFeishuScenarioMode,
   isFeishuTargetKind,
   type FeishuChannelRegion,
@@ -177,14 +178,26 @@ export async function handleFeishuScenarioRoutes(deps: FeishuScenarioRouteDeps):
       return true;
     }
 
-    // 6. PUT /v1/assistant/feishu/rooms/:roomId/policy
+    // 6. PUT / DELETE /v1/assistant/feishu/rooms/:roomId/policy
     const policyMatch = FEISHU_ROOM_POLICY_RE.exec(path);
     if (policyMatch) {
+      const roomId = decodeURIComponent(policyMatch[1]!);
+      if (req.method === "DELETE") {
+        const query = new URL(req.url ?? path, "http://relay").searchParams;
+        const body = (await readJson(req, MAX_FEISHU_SCENARIO_BODY_BYTES).catch(() => null)) ?? {};
+        const bindingId = optString(query.get("bindingId") ?? body.bindingId, 64);
+        if (!bindingId) {
+          sendError(res, 400, "bad_request", "必须提供 bindingId");
+          return true;
+        }
+        const result = coordinator.deleteRoomPolicy(roomId, bindingId);
+        sendJson(res, 200, { ok: true, ...result });
+        return true;
+      }
       if (req.method !== "PUT") {
         sendError(res, 405, "bad_request", "method not allowed");
         return true;
       }
-      const roomId = decodeURIComponent(policyMatch[1]!);
       const body = (await readJson(req, MAX_FEISHU_SCENARIO_BODY_BYTES)) ?? {};
       const bindingId = optString(body.bindingId, 64);
       if (!bindingId) {
@@ -271,6 +284,7 @@ export interface RelayFeishuScenarioFactoryOpts {
   fetchImpl?: typeof fetch;
   arbiterDeadlineMs?: number;
   arbiterCoalesceMs?: number;
+  progressDelayMs?: number;
   now?: () => number;
   onSocialEscalation?: (info: { bindingId: string; roomId: string; messageId: string; reason: string; draftText?: string; approvalId?: string }) => void;
   onEvent?: (level: "info" | "warn" | "error", msg: string, data?: Record<string, unknown>) => void;
@@ -305,6 +319,7 @@ export function createRelayFeishuScenario(opts: RelayFeishuScenarioFactoryOpts):
     },
     updateMainAssistantName: (name, actor) => { opts.assistant.updateSettings({ customName: name }, actor); },
     getProjectBot: (botId) => {
+      if (botId.toLowerCase() === "main") return null;
       const bot = opts.assistant.projectBots.store.getBot(botId);
       if (!bot) return null;
       return {
@@ -313,8 +328,9 @@ export function createRelayFeishuScenario(opts: RelayFeishuScenarioFactoryOpts):
         skills: bot.skills, enabled: bot.enabled, dailyTurnLimit: bot.dailyTurnLimit,
       };
     },
-    getProjectBotGenerationUid: (botId) => opts.assistant.projectBots.store.collaboration.generation(botId) ?? null,
+    getProjectBotGenerationUid: (botId) => botId.toLowerCase() === "main" ? null : opts.assistant.projectBots.store.collaboration.generation(botId) ?? null,
     updateProjectBotName: (botId, name) => { opts.assistant.projectBots.store.updateBot(botId, { name }); },
+    phoneTeam: opts.assistant.projectBots?.collaboration,
     resolveArbiterLlm: opts.resolveArbiterLlm,
     resolveExecutorLlm: (binding) =>
       opts.resolveExecutorLlm?.() ??
@@ -358,11 +374,11 @@ export function createRelayFeishuScenario(opts: RelayFeishuScenarioFactoryOpts):
           senderRole: req.isOwner === true ? "owner" : "external", text: req.text,
           ...(req.displayText !== undefined ? { displayText: req.displayText } : {}),
           ...(req.attachments?.length ? { attachments: req.attachments } : {}),
-          externalMessageId: req.messageId, isMentioned: true, origin, deliverReply: req.deliverReply,
+          externalMessageId: req.messageId, isMentioned: true, bypassSideJudge: true, origin, deliverReply: req.deliverReply,
         });
       }
       const res = await opts.assistant.ingestChannelMessage({
-        text: req.text, origin, senderRole: req.isOwner === true ? "owner" : "external", isMentioned: true,
+        text: req.text, origin, senderRole: req.isOwner === true ? "owner" : "external", isMentioned: true, bypassSideJudge: true,
       });
       return res.reply;
     },
@@ -403,21 +419,59 @@ export function createRelayFeishuScenario(opts: RelayFeishuScenarioFactoryOpts):
       });
     },
     recordSocialInbound: (rec) => {
-      opts.getSocialPhone?.()?.store.recordMessage({
+      const phone = opts.getSocialPhone?.();
+      const stored = phone?.store.recordMessage({
         assistantId: rec.assistantId, bindingId: rec.bindingId, connectorId: rec.connectorId, channel: "feishu",
         roomId: rec.roomId, externalThreadId: rec.externalThreadId, chatType: rec.chatType,
+        title: bindingStore.getRoomPolicy(rec.bindingId, rec.roomId)?.roomName,
         senderKind: "external", senderId: rec.senderId, senderName: rec.senderName, text: rec.text,
         ...(rec.attachments?.length ? { attachments: rec.attachments } : {}),
         externalMessageId: rec.externalMessageId,
       });
+      if (stored && !stored.deduplicated) phone?.emitActivity({
+        assistantId:rec.assistantId, channel:"feishu", threadId:stored.thread.id, phase:"reading", settled:true,
+        turnId:JSON.stringify([stored.thread.id, rec.externalMessageId]), targetLabel:stored.thread.title,
+      });
+    },
+    recordSocialActivity: (rec) => {
+      const phone = opts.getSocialPhone?.();
+      const threadId = buildSocialPhoneThreadKey({ ...rec, channel: "feishu" });
+      const title = bindingStore.getRoomPolicy(rec.bindingId, rec.roomId)?.roomName || "飞书群聊";
+      phone?.emitActivity({
+        assistantId: rec.assistantId, channel: "feishu", threadId, phase: rec.phase,
+        turnId: JSON.stringify([threadId, rec.replyToMessageId]), targetLabel: title,
+        ...(rec.settled ? { settled: true } : {}),
+        ...(rec.detail ? { detail: rec.detail } : {}),
+      });
+    },
+    recordSocialFailure: (rec) => {
+      const phone = opts.getSocialPhone?.();
+      const threadId = buildSocialPhoneThreadKey({ ...rec, channel: "feishu" });
+      const title = bindingStore.getRoomPolicy(rec.bindingId, rec.roomId)?.roomName || "飞书群聊";
+      phone?.store.recordInboundFailureByExternalId({
+        threadId,
+        externalMessageId: rec.replyToMessageId,
+        state: rec.phase,
+        error: rec.error || rec.phase,
+      });
+      phone?.emitActivity({
+        assistantId: rec.assistantId, channel: "feishu", threadId, phase: rec.phase,
+        turnId: JSON.stringify([threadId, rec.replyToMessageId]), targetLabel: title,
+        ...(rec.error ? { detail: rec.error.slice(0, 60) } : {}),
+      });
     },
     recordSocialOutbound: (rec) => {
-      opts.getSocialPhone?.()?.store.recordMessage({
+      const phone = opts.getSocialPhone?.();
+      const stored = phone?.store.recordMessage({
         assistantId: rec.assistantId, bindingId: rec.bindingId, connectorId: rec.connectorId, channel: "feishu",
         roomId: rec.roomId, externalThreadId: rec.externalThreadId, chatType: rec.chatType,
         senderKind: "assistant", senderName: rec.senderName, text: rec.text,
         externalMessageId: rec.externalMessageId, replyToMessageId: rec.replyToMessageId,
         deliveryState: "sent", statusTag: "自动回复",
+      });
+      if (stored && !stored.deduplicated) phone?.emitActivity({
+        assistantId:rec.assistantId, channel:"feishu", threadId:stored.thread.id, phase:"sent",
+        turnId:JSON.stringify([stored.thread.id, rec.replyToMessageId]), targetLabel:stored.thread.title,
       });
     },
     notifyOwnerEscalation: async (info) => {
@@ -430,6 +484,7 @@ export function createRelayFeishuScenario(opts: RelayFeishuScenarioFactoryOpts):
     ...(opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : {}),
     ...(opts.arbiterDeadlineMs !== undefined ? { arbiterDeadlineMs: opts.arbiterDeadlineMs } : {}),
     ...(opts.arbiterCoalesceMs !== undefined ? { arbiterCoalesceMs: opts.arbiterCoalesceMs } : {}),
+    ...(opts.progressDelayMs !== undefined ? { progressDelayMs: opts.progressDelayMs } : {}),
     ...(opts.now ? { now: opts.now } : {}),
     ...(opts.onEvent ? { onEvent: opts.onEvent } : {}),
   });

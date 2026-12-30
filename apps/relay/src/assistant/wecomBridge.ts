@@ -23,9 +23,9 @@ import {
 import type { ConnectorSecretRecord, WecomConnectorSecret } from "./configstore.ts";
 import {
   emitBridgeTurnError,
-  emitBridgeTurnSilent,
+  serveBridgeTurn,
   enqueueBridgeOutbound,
-  resolveBridgeReplyDisposition,
+  type BridgeDelivery,
   trackBridgeChatTurn,
   type BridgeRawReply,
 } from "./bridgeReplySemantics.ts";
@@ -106,6 +106,7 @@ export interface WecomSocketFrame {
 }
 
 export interface WecomBridgeInboundRequest {
+  deliverReply?: BridgeDelivery;
   connectorId: string;
   channelLabel: string;
   senderUserId: string;
@@ -989,6 +990,7 @@ export class WecomBridgeManager {
     },
   ): void {
     const queueKey = `${rt.connectorId}:${turn.chatId}`;
+    const generation = rt.generation;
     trackBridgeChatTurn(this.chatQueues, queueKey, async () => {
       if (this.closed) return;
       const acquired = await this.acquireSlot();
@@ -1011,7 +1013,8 @@ export class WecomBridgeManager {
           !isOpaqueProtocolSender(turn.senderName)
             ? turn.senderName
             : undefined;
-        const rawReply = await this.deps.askAssistant({
+        await serveBridgeTurn("wecom", this.deps.onEvent, { connectorId: rt.connectorId, chatId: turn.chatId.slice(-8) }, deliverReply => this.deps.askAssistant({
+          deliverReply,
           connectorId: rt.connectorId,
           channelLabel: rt.label || "企业微信",
           senderUserId: turn.senderUserId,
@@ -1032,18 +1035,10 @@ export class WecomBridgeManager {
             channelLabel: rt.label || "企业微信",
             direction: "inbound",
           },
-        });
-        const disposition = resolveBridgeReplyDisposition(rawReply);
-        if (disposition.kind !== "reply") {
-          emitBridgeTurnSilent(this.deps.onEvent, "wecom", disposition, { connectorId: rt.connectorId, chatId: turn.chatId.slice(-8) });
-          return;
-        }
-        await enqueueBridgeOutbound(this.outboundQueues, queueKey, async () => {
-          if (this.closed) return;
-          if (turn.reqId) this.sendRespondStream(rt, turn.reqId, disposition.text, turn.chatId);
-          else this.sendProactiveFrame(rt, turn.chatId, disposition.text);
-          this.deps.onEvent?.("info", "wecom turn replied", { connectorId: rt.connectorId, chatId: turn.chatId.slice(-8) });
-        });
+        }), (text, active) => enqueueBridgeOutbound(this.outboundQueues, queueKey, async () => {
+          if (this.closed || generation !== rt.generation || active?.() === false) return {ok:false, suppressed:true};
+          return turn.reqId ? this.sendRespondStream(rt, turn.reqId, text, turn.chatId) : this.sendProactiveFrame(rt, turn.chatId, text);
+        }));
       } catch (err) {
         emitBridgeTurnError(this.deps.onEvent, "wecom", err, { connectorId: rt.connectorId, chatId: turn.chatId.slice(-8) });
       } finally {

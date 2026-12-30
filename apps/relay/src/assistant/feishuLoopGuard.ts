@@ -21,10 +21,13 @@ import type {
   FeishuRoomPolicyRecord,
 } from "./feishuBindingStore.ts";
 import type { DecodedFeishuSender, FeishuGroupContextStore } from "./feishuGroupContext.ts";
+import { resolveEffectiveFeishuRoomPolicy } from "./feishuGroupPolicyHelpers.ts";
 
 const ONE_HOUR_MS = 60 * 60_000;
 const ONE_SECOND_MS = 1_000;
 const ONE_DAY_MS = 24 * 60 * 60_000;
+/** Bounded FIFO waiter ceiling per room for arbitrated turns awaiting a room concurrency slot. */
+export const FEISHU_ROOM_MAX_CONCURRENCY_WAITERS = 16;
 
 export interface GuardVerdict {
   allowed: boolean;
@@ -67,7 +70,10 @@ export class FeishuLoopGuard {
   private readonly deps: FeishuLoopGuardDeps;
   private readonly now: () => number;
   private readonly activeRoomTurns = new Map<string, number>();
+  private readonly concurrencyWaiters = new Map<string, Array<(acquired: boolean) => void>>();
   private readonly roomSendTimestamps = new Map<string, number[]>();
+  private readonly outboundBudgetReservations = new Map<string, { bindingId: string; roomId: string; ts: number }>();
+  private budgetReservationSeq = 0;
 
   constructor(deps: FeishuLoopGuardDeps) {
     this.deps = deps;
@@ -173,7 +179,9 @@ export class FeishuLoopGuard {
         return { allowed: false, layer: 4, reason: "binding_room_cooldown" };
       }
     }
-    const hourlyUsed = this.deps.store.countRoomRateEventsSince(roomId, now - ONE_HOUR_MS);
+    const hourlyUsed =
+      this.deps.store.countRoomRateEventsSince(roomId, now - ONE_HOUR_MS) +
+      this.countReservedRoomBudgetSince(roomId, now - ONE_HOUR_MS);
     if (hourlyUsed >= policy.hourlyMax) {
       return { allowed: false, layer: 4, reason: "room_hourly_limit_reached" };
     }
@@ -183,12 +191,79 @@ export class FeishuLoopGuard {
     }
     const dailyLimit = this.deps.getBindingDailyTurnLimit?.(binding) ?? 0;
     if (dailyLimit > 0) {
-      const dailyUsed = this.deps.store.countBindingRateEventsSince(binding.bindingId, now - ONE_DAY_MS);
+      const dailyUsed =
+        this.deps.store.countBindingRateEventsSince(binding.bindingId, now - ONE_DAY_MS) +
+        this.countReservedBindingBudgetSince(binding.bindingId, now - ONE_DAY_MS);
       if (dailyUsed >= dailyLimit) {
         return { allowed: false, layer: 4, reason: "binding_daily_turn_limit_reached" };
       }
     }
     return { allowed: true, layer: 4 };
+  }
+
+  private pruneExpiredBudgetReservations(now: number): void {
+    const cutoff = now - ONE_DAY_MS;
+    for (const [token, r] of this.outboundBudgetReservations) {
+      if (r.ts < cutoff) this.outboundBudgetReservations.delete(token);
+    }
+  }
+
+  countReservedRoomBudgetSince(roomId: string, sinceTs: number, excludeToken?: string): number {
+    let count = 0;
+    for (const [token, r] of this.outboundBudgetReservations) {
+      if (token !== excludeToken && r.roomId === roomId && r.ts >= sinceTs) count += 1;
+    }
+    return count;
+  }
+
+  countReservedBindingBudgetSince(bindingId: string, sinceTs: number, excludeToken?: string): number {
+    let count = 0;
+    for (const [token, r] of this.outboundBudgetReservations) {
+      if (token !== excludeToken && r.bindingId === bindingId && r.ts >= sinceTs) count += 1;
+    }
+    return count;
+  }
+
+  /**
+   * Atomically reserves one outbound room/binding budget slot before sending HTTP POST.
+   * Callers MUST release ONLY after durable `recordRateEvent` succeeds or on explicit
+   * send failure/suppression — NEVER on `unverified`/`unknown` delivery outcomes.
+   */
+  reserveOutboundBudget(
+    binding: FeishuBindingRecord,
+    policy: FeishuRoomPolicyRecord | null,
+    roomId: string,
+    now = this.now(),
+  ): { reserved: boolean; token?: string; reason?: string } {
+    this.pruneExpiredBudgetReservations(now);
+    if (policy) {
+      const hourlyUsed =
+        this.deps.store.countRoomRateEventsSince(roomId, now - ONE_HOUR_MS) +
+        this.countReservedRoomBudgetSince(roomId, now - ONE_HOUR_MS);
+      if (hourlyUsed >= policy.hourlyMax) {
+        return { reserved: false, reason: "room_hourly_limit_reached" };
+      }
+    }
+    const dailyLimit = this.deps.getBindingDailyTurnLimit?.(binding) ?? 0;
+    if (dailyLimit > 0) {
+      const dailyUsed =
+        this.deps.store.countBindingRateEventsSince(binding.bindingId, now - ONE_DAY_MS) +
+        this.countReservedBindingBudgetSince(binding.bindingId, now - ONE_DAY_MS);
+      if (dailyUsed >= dailyLimit) {
+        return { reserved: false, reason: "binding_daily_turn_limit_reached" };
+      }
+    }
+    const token = `obr_${++this.budgetReservationSeq}`;
+    this.outboundBudgetReservations.set(token, { bindingId: binding.bindingId, roomId, ts: now });
+    return { reserved: true, token };
+  }
+
+  releaseOutboundBudget(token?: string): void {
+    if (token) this.outboundBudgetReservations.delete(token);
+  }
+
+  hasRoomConcurrencyCapacity(roomId: string): boolean {
+    return (this.activeRoomTurns.get(roomId) ?? 0) < FEISHU_ROOM_MAX_CONCURRENT_TURNS;
   }
 
   acquireRoomConcurrency(roomId: string): boolean {
@@ -198,10 +273,41 @@ export class FeishuLoopGuard {
     return true;
   }
 
+  /** Acquires a room concurrency slot immediately or waits FIFO in a bounded queue until released or cancelled. */
+  async acquireOrWaitRoomConcurrency(
+    roomId: string,
+    opts?: { isCancelled?: () => boolean; maxWaiters?: number },
+  ): Promise<{ acquired: boolean; queueFull?: boolean }> {
+    if (opts?.isCancelled?.()) return { acquired: false };
+    if (this.acquireRoomConcurrency(roomId)) return { acquired: true };
+    const cap = Math.max(1, opts?.maxWaiters ?? FEISHU_ROOM_MAX_CONCURRENCY_WAITERS);
+    const list = this.concurrencyWaiters.get(roomId) ?? [];
+    if (list.length >= cap) return { acquired: false, queueFull: true };
+    return new Promise<{ acquired: boolean }>((resolve) => {
+      list.push((acquired) => resolve({ acquired }));
+      this.concurrencyWaiters.set(roomId, list);
+    });
+  }
+
   releaseRoomConcurrency(roomId: string): void {
+    const waiters = this.concurrencyWaiters.get(roomId);
+    if (waiters && waiters.length > 0) {
+      const next = waiters.shift()!;
+      if (waiters.length === 0) this.concurrencyWaiters.delete(roomId);
+      // Hand off the active slot atomically so concurrent arrivals cannot steal it from FIFO waiters.
+      next(true);
+      return;
+    }
     const cur = this.activeRoomTurns.get(roomId) ?? 0;
     if (cur <= 1) this.activeRoomTurns.delete(roomId);
     else this.activeRoomTurns.set(roomId, cur - 1);
+  }
+
+  cancelAllConcurrencyWaiters(): void {
+    for (const waiters of this.concurrencyWaiters.values()) {
+      for (const wake of waiters) wake(false);
+    }
+    this.concurrencyWaiters.clear();
   }
 
   /** Enforces shared 5 QPS group send ceiling; returns backoff delay (ms) if throttled. */
@@ -228,8 +334,11 @@ export class FeishuLoopGuard {
     expectedBindingVersion: number;
     roomId: string;
     rootMessageId?: string;
+    targetMessageId?: string;
+    threadId?: string;
     partnerBindingId?: string;
     requireBotToBot?: boolean;
+    excludeBudgetToken?: string;
     now?: number;
   }): GuardVerdict {
     const now = input.now ?? this.now();
@@ -256,7 +365,7 @@ export class FeishuLoopGuard {
       }
     }
 
-    const policy = this.deps.store.getRoomPolicy(input.bindingId, input.roomId);
+    const policy = resolveEffectiveFeishuRoomPolicy(this.deps.store, liveBinding, input.roomId, now).policy;
     if (!policy || !policy.enabled) {
       return { allowed: false, layer: 5, reason: "room_policy_disabled" };
     }
@@ -266,9 +375,35 @@ export class FeishuLoopGuard {
     if (isWithinQuietHours(now, policy.quietStartHour, policy.quietEndHour, policy.timeZone)) {
       return { allowed: false, layer: 5, reason: "room_quiet_hours_dnd" };
     }
+    const hourlyUsed =
+      this.deps.store.countRoomRateEventsSince(input.roomId, now - ONE_HOUR_MS) +
+      this.countReservedRoomBudgetSince(input.roomId, now - ONE_HOUR_MS, input.excludeBudgetToken);
+    if (hourlyUsed >= policy.hourlyMax) {
+      return { allowed: false, layer: 5, reason: "room_hourly_limit_reached" };
+    }
+    const dailyLimit = this.deps.getBindingDailyTurnLimit?.(liveBinding) ?? 0;
+    if (dailyLimit > 0) {
+      const dailyUsed =
+        this.deps.store.countBindingRateEventsSince(liveBinding.bindingId, now - ONE_DAY_MS) +
+        this.countReservedBindingBudgetSince(liveBinding.bindingId, now - ONE_DAY_MS, input.excludeBudgetToken);
+      if (dailyUsed >= dailyLimit) {
+        return { allowed: false, layer: 5, reason: "binding_daily_turn_limit_reached" };
+      }
+    }
 
     if (input.rootMessageId && this.deps.contextStore.isMessageRecalled(liveBinding.authDomain, input.roomId, input.rootMessageId)) {
       return { allowed: false, layer: 5, reason: "root_message_recalled" };
+    }
+    if (
+      (input.targetMessageId || input.threadId) &&
+      this.deps.store.hasOwnerHandledTarget({
+        bindingId: liveBinding.bindingId,
+        roomId: input.roomId,
+        ...(input.targetMessageId ? { messageId: input.targetMessageId } : {}),
+        ...(input.threadId ? { threadId: input.threadId } : {}),
+      })
+    ) {
+      return { allowed: false, layer: 5, reason: "owner_already_handled" };
     }
 
     if (input.requireBotToBot) {
@@ -279,7 +414,7 @@ export class FeishuLoopGuard {
 
     if (input.partnerBindingId) {
       const partner = this.deps.store.getBinding(input.partnerBindingId);
-      const partnerPolicy = this.deps.store.getRoomPolicy(input.partnerBindingId, input.roomId);
+      const partnerPolicy = partner ? resolveEffectiveFeishuRoomPolicy(this.deps.store, partner, input.roomId, now).policy : null;
       if (!partner || partner.status !== "active" || partner.authDomain !== liveBinding.authDomain) {
         return { allowed: false, layer: 5, reason: "partner_binding_inactive" };
       }

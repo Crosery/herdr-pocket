@@ -232,7 +232,7 @@ export interface SideAssistantOptions extends Partial<typeof DEFAULTS> {
   llm?: Llm;
   subModel?: Llm;
   /** Optional dynamic runtime resolver invoked per batch so live engine switches (e.g. into ACP mode) apply immediately. */
-  resolveLlm?: () => { llm?: Llm; subModel?: Llm };
+  resolveLlm?: (phonePartition?:string) => { llm?: Llm; subModel?: Llm };
   memoryMesh: MemoryMeshStore;
   workspace?: WorkspaceStore;
   now?: () => number;
@@ -1072,7 +1072,8 @@ export class SideAssistant {
     }
 
     const opts = this.options;
-    const resolved = opts.resolveLlm?.();
+    const partition = input.priorPartitionContext && "partitionId" in input.priorPartitionContext ? input.priorPartitionContext.partitionId : undefined;
+    const resolved = opts.resolveLlm?.(partition);
     const activeSub = resolved ? resolved.subModel : opts.subModel;
     const activeMain = resolved ? resolved.llm : opts.llm;
     const judgeModel = activeSub ?? activeMain;
@@ -1090,7 +1091,7 @@ export class SideAssistant {
       ),
     );
     // Never expose owner state to untrusted external prompts; inject ONLY strictly isolated same-partition prior turns.
-    const isExternalOrTea = input.senderRole !== "owner" || input.origin.channel === "tea";
+    const isExternalOrTea = input.senderRole !== "owner" || input.origin.channel === "tea" || Boolean(input.priorPartitionContext && "authoritative" in input.priorPartitionContext && input.priorPartitionContext.authoritative);
     const ownerMemories = isExternalOrTea || opts.autoMemory?.() === false
       ? undefined
       : opts.memoryMesh
@@ -1116,7 +1117,7 @@ export class SideAssistant {
     try {
       const result = await this.boundedWithTimeout(timeoutMs, (signal) =>
         judgeModel({
-          system: SOURCE_JUDGE_SYSTEM,
+          system: SOURCE_JUDGE_SYSTEM, ...(partition ? {forceNewSession:true} : {}),
           messages: [{ role: "user", content: safePayload }],
           tools: [],
           toolChoice: "none",

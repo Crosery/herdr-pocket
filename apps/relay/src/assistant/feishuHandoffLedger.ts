@@ -13,6 +13,11 @@ import {
   type FeishuSenderKind,
 } from "@herdr-pocket/protocol";
 
+export interface FeishuPendingInboxCursor {
+  receivedAt: number;
+  receiptKey: string;
+}
+
 export interface FeishuArbitrationClaimRecord {
   arbKey: string;
   decisionId: string;
@@ -20,7 +25,7 @@ export interface FeishuArbitrationClaimRecord {
   roomId: string;
   messageId: string;
   leaseToken: string;
-  status: "pending" | "decided" | "unknown" | "failed";
+  status: "pending" | "decided" | "completed" | "unknown" | "failed";
   candidateBindingIds: string[];
   decision?: FeishuArbiterDecision;
   createdAt: number;
@@ -79,6 +84,8 @@ export const FEISHU_HANDOFF_LEDGER_DDL = `
     sender_id TEXT,
     mentioned_bot INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'pending',
+    pending_payload_json TEXT,
+    no_blind_replay_reason TEXT,
     received_at INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS idx_feishu_inbox_msg ON feishu_inbox_receipts (auth_domain, room_id, message_id);
@@ -161,6 +168,7 @@ export class FeishuHandoffLedger {
   private readonly withRetry: <T>(fn: () => T) => T;
   private readonly now: () => number;
   private readonly inFlightReceipts = new Set<string>();
+  private readonly inFlightArbClaims = new Set<string>();
 
   constructor(deps: {
     db: DatabaseSync;
@@ -180,6 +188,12 @@ export class FeishuHandoffLedger {
     if (cols.length > 0 && !cols.some((c) => c.name === "status")) {
       this.db.exec("ALTER TABLE feishu_inbox_receipts ADD COLUMN status TEXT NOT NULL DEFAULT 'processed'");
     }
+    if (cols.length > 0 && !cols.some((c) => c.name === "pending_payload_json")) {
+      this.db.exec("ALTER TABLE feishu_inbox_receipts ADD COLUMN pending_payload_json TEXT");
+    }
+    if (cols.length > 0 && !cols.some((c) => c.name === "no_blind_replay_reason")) {
+      this.db.exec("ALTER TABLE feishu_inbox_receipts ADD COLUMN no_blind_replay_reason TEXT");
+    }
   }
 
   recordInboxReceipt(input: {
@@ -192,36 +206,49 @@ export class FeishuHandoffLedger {
     senderKind: FeishuSenderKind;
     senderId?: string;
     mentionedBot: boolean;
+    pendingPayloadJson?: string;
   }): { inserted: boolean; receiptKey: string } {
     const receiptKey = `${input.authDomain}/${input.bindingId}@v${input.bindingVersion}/${input.messageId}`;
+    const boundedPayload =
+      typeof input.pendingPayloadJson === "string" && input.pendingPayloadJson.length <= 32 * 1024
+        ? input.pendingPayloadJson
+        : null;
     if (this.inFlightReceipts.has(receiptKey)) {
       return { inserted: false, receiptKey };
     }
     return this.atomic(() => {
+      // Cross-version dedup: bumping bindingVersion (e.g. changing defaultScenario) MUST NOT cause
+      // duplicate WS redelivery of an already processed/in-flight messageId on the same binding.
       const existing = this.db
-        .prepare("SELECT status FROM feishu_inbox_receipts WHERE receipt_key = ?")
-        .get(receiptKey) as { status?: string } | undefined;
-      if (existing) {
-        if (existing.status === "pending") {
+        .prepare(
+          `SELECT receipt_key, status FROM feishu_inbox_receipts
+           WHERE receipt_key = ? OR (auth_domain = ? AND binding_id = ? AND room_id = ? AND message_id = ?)
+           ORDER BY CASE WHEN status = 'processed' THEN 0 ELSE 1 END, received_at DESC LIMIT 1`,
+        )
+        .get(receiptKey, input.authDomain, input.bindingId, input.roomId, input.messageId) as
+        | { receipt_key?: string; status?: string }
+        | undefined;
+      if (existing?.receipt_key) {
+        if (existing.status === "pending" && !this.inFlightReceipts.has(existing.receipt_key)) {
           this.db
-            .prepare("UPDATE feishu_inbox_receipts SET received_at = ? WHERE receipt_key = ?")
-            .run(this.now(), receiptKey);
-          this.inFlightReceipts.add(receiptKey);
-          return { inserted: true, receiptKey };
+            .prepare("UPDATE feishu_inbox_receipts SET received_at = ?, pending_payload_json = COALESCE(?, pending_payload_json) WHERE receipt_key = ?")
+            .run(this.now(), boundedPayload, existing.receipt_key);
+          this.inFlightReceipts.add(existing.receipt_key);
+          return { inserted: true, receiptKey: existing.receipt_key };
         }
-        return { inserted: false, receiptKey };
+        return { inserted: false, receiptKey: existing.receipt_key };
       }
       this.db
         .prepare(
           `INSERT INTO feishu_inbox_receipts (
             receipt_key, auth_domain, binding_id, binding_version, room_id, message_id,
-            thread_id, sender_kind, sender_id, mentioned_bot, status, received_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+            thread_id, sender_kind, sender_id, mentioned_bot, status, pending_payload_json, received_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
         )
         .run(
           receiptKey, input.authDomain, input.bindingId, input.bindingVersion, input.roomId,
           input.messageId, input.threadId ?? null, input.senderKind, input.senderId ?? null,
-          input.mentionedBot ? 1 : 0, this.now(),
+          input.mentionedBot ? 1 : 0, boundedPayload, this.now(),
         );
       this.inFlightReceipts.add(receiptKey);
       return { inserted: true, receiptKey };
@@ -231,7 +258,63 @@ export class FeishuHandoffLedger {
   markInboxReceiptProcessed(receiptKey: string): void {
     this.inFlightReceipts.delete(receiptKey);
     this.withRetry(() => {
-      this.db.prepare("UPDATE feishu_inbox_receipts SET status = 'processed' WHERE receipt_key = ?").run(receiptKey);
+      this.db.prepare("UPDATE feishu_inbox_receipts SET status = 'processed', pending_payload_json = NULL WHERE receipt_key = ?").run(receiptKey);
+    });
+  }
+
+  listPendingInboxReceipts(
+    limit = 64,
+    opts?: { after?: FeishuPendingInboxCursor; bindingId?: string },
+  ): Array<{ receiptKey: string; bindingId: string; roomId: string; messageId: string; pendingPayloadJson: string; receivedAt: number }> {
+    const safeLimit = Math.max(1, Math.min(256, Math.trunc(limit)));
+    const clauses = ["status = 'pending'", "pending_payload_json IS NOT NULL"];
+    const params: Array<string | number> = [];
+    if (opts?.bindingId) {
+      clauses.push("binding_id = ?");
+      params.push(opts.bindingId);
+    }
+    if (opts?.after) {
+      clauses.push("(received_at > ? OR (received_at = ? AND receipt_key > ?))");
+      params.push(opts.after.receivedAt, opts.after.receivedAt, opts.after.receiptKey);
+    }
+    params.push(safeLimit);
+    const rows = this.db
+      .prepare(
+        `SELECT receipt_key, binding_id, room_id, message_id, pending_payload_json, received_at
+         FROM feishu_inbox_receipts
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY received_at ASC, receipt_key ASC LIMIT ?`,
+      )
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows
+      .filter((r) => typeof r.receipt_key === "string" && typeof r.pending_payload_json === "string")
+      .map((r) => ({
+        receiptKey: String(r.receipt_key),
+        bindingId: String(r.binding_id),
+        roomId: String(r.room_id),
+        messageId: String(r.message_id),
+        pendingPayloadJson: String(r.pending_payload_json),
+        receivedAt: Number(r.received_at ?? 0),
+      }));
+  }
+
+  isInboxReceiptInFlight(receiptKey: string): boolean {
+    return this.inFlightReceipts.has(receiptKey);
+  }
+
+  claimPendingInboxReceipt(receiptKey: string): boolean {
+    if (this.inFlightReceipts.has(receiptKey)) return false;
+    return this.atomic(() => {
+      const row = this.db.prepare("SELECT status FROM feishu_inbox_receipts WHERE receipt_key = ?").get(receiptKey) as { status?: string } | undefined;
+      if (!row || row.status !== "pending") return false;
+      this.inFlightReceipts.add(receiptKey);
+      return true;
+    });
+  }
+
+  updateInboxReceiptMentioned(receiptKey: string, mentionedBot: boolean): void {
+    this.withRetry(() => {
+      this.db.prepare("UPDATE feishu_inbox_receipts SET mentioned_bot = ? WHERE receipt_key = ?").run(mentionedBot ? 1 : 0, receiptKey);
     });
   }
 
@@ -239,16 +322,79 @@ export class FeishuHandoffLedger {
     this.inFlightReceipts.delete(receiptKey);
   }
 
+  /** Persists a durable no-blind-replay barrier on a receipt (e.g. tool side-effect or uncertain/started send). */
+  markInboxReceiptNoBlindReplay(receiptKey: string, reason: string): void {
+    const cleanReason = reason.trim().slice(0, 64);
+    if (!receiptKey || !cleanReason) return;
+    this.withRetry(() => {
+      this.db
+        .prepare("UPDATE feishu_inbox_receipts SET no_blind_replay_reason = COALESCE(no_blind_replay_reason, ?) WHERE receipt_key = ?")
+        .run(cleanReason, receiptKey);
+    });
+  }
+
+  /**
+   * Returns a non-null barrier reason if this inbox message already produced a tool side-effect,
+   * an approval ticket, or a sent/reserved/unknown outbound delivery — forbidding blind replay after restart.
+   */
+  findInboxReplayBarrier(input: { receiptKey: string; bindingId: string; roomId: string; messageId: string }): string | null {
+    const barrierRow = this.db
+      .prepare(
+        `SELECT no_blind_replay_reason FROM feishu_inbox_receipts
+         WHERE (receipt_key = ? OR (binding_id = ? AND room_id = ? AND message_id = ?))
+           AND no_blind_replay_reason IS NOT NULL AND no_blind_replay_reason <> ''
+         LIMIT 1`,
+      )
+      .get(input.receiptKey, input.bindingId, input.roomId, input.messageId) as { no_blind_replay_reason?: string } | undefined;
+    if (barrierRow?.no_blind_replay_reason) return barrierRow.no_blind_replay_reason;
+
+    const slotRow = this.db
+      .prepare(
+        `SELECT status FROM feishu_public_publish_slots
+         WHERE binding_id = ? AND room_id = ? AND target_message_id = ? AND status IN ('sent', 'reserved', 'unknown')
+         LIMIT 1`,
+      )
+      .get(input.bindingId, input.roomId, input.messageId) as { status?: string } | undefined;
+    if (slotRow?.status) return `publish_slot_${slotRow.status}`;
+
+    const hasTable = (name: string) =>
+      Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name));
+    if (hasTable("feishu_pending_approvals")) {
+      const appr = this.db
+        .prepare("SELECT 1 FROM feishu_pending_approvals WHERE binding_id = ? AND room_id = ? AND target_message_id = ? LIMIT 1")
+        .get(input.bindingId, input.roomId, input.messageId);
+      if (appr) return "approval_already_created";
+    }
+    if (hasTable("social_phone_messages")) {
+      const out = this.db
+        .prepare(
+          `SELECT COALESCE(delivery_state, 'sent') AS st FROM social_phone_messages
+           WHERE channel = 'feishu' AND binding_id = ? AND room_id = ? AND reply_to_message_id = ?
+             AND sender_kind IN ('assistant', 'owner_takeover')
+             AND COALESCE(delivery_state, 'sent') IN ('sent', 'unverified')
+           LIMIT 1`,
+        )
+        .get(input.bindingId, input.roomId, input.messageId) as { st?: string } | undefined;
+      if (out?.st) return `social_outbound_${out.st}`;
+    }
+    return null;
+  }
+
   tryClaimArbitration(input: {
     authDomain: string;
     roomId: string;
     messageId: string;
     candidateBindingIds: string[];
-  }): { claimed: boolean; arbKey: string; decisionId: string; leaseToken: string } {
+    supersedeUnmentionedIgnoreBindingId?: string;
+  }): { claimed: boolean; arbKey: string; decisionId: string; leaseToken: string; resumedDecision?: FeishuArbiterDecision } {
     const arbKey = `${input.authDomain}/${input.roomId}/${input.messageId}`;
     const decisionId = `fdec_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
     const leaseToken = randomUUID();
     const now = this.now();
+    if (this.inFlightArbClaims.has(arbKey)) {
+      const existing = this.getArbitrationClaim(arbKey);
+      return { claimed: false, arbKey, decisionId: existing?.decisionId ?? "", leaseToken: "" };
+    }
     return this.atomic(() => {
       const res = this.db
         .prepare(
@@ -258,17 +404,43 @@ export class FeishuHandoffLedger {
           ) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
         )
         .run(arbKey, decisionId, input.authDomain, input.roomId, input.messageId, leaseToken, JSON.stringify(input.candidateBindingIds), now, now);
-      if (Number(res.changes ?? 0) > 0) return { claimed: true, arbKey, decisionId, leaseToken };
+      if (Number(res.changes ?? 0) > 0) {
+        this.inFlightArbClaims.add(arbKey);
+        return { claimed: true, arbKey, decisionId, leaseToken };
+      }
       const existing = this.getArbitrationClaim(arbKey)!;
+      // Process-restart recovery: previous owner died before committing judge or completing dispatch.
+      if (existing.status === "pending") {
+        this.db
+          .prepare("UPDATE feishu_arbitration_claims SET lease_token = ?, candidate_snapshot_json = ?, updated_at = ? WHERE arb_key = ? AND status = 'pending'")
+          .run(leaseToken, JSON.stringify(input.candidateBindingIds), now, arbKey);
+        this.inFlightArbClaims.add(arbKey);
+        return { claimed: true, arbKey, decisionId: existing.decisionId, leaseToken };
+      }
+      if (existing.status === "decided" && existing.decision) {
+        this.inFlightArbClaims.add(arbKey);
+        return { claimed: true, arbKey, decisionId: existing.decisionId, leaseToken: existing.leaseToken, resumedDecision: existing.decision };
+      }
+      if (input.supersedeUnmentionedIgnoreBindingId && existing.status === "completed" && existing.decision?.action === "ignore" && !existing.candidateBindingIds.includes(input.supersedeUnmentionedIgnoreBindingId)) {
+        this.db.prepare("UPDATE feishu_arbitration_claims SET lease_token = ?, status = 'pending', decision_json = NULL, candidate_snapshot_json = ?, updated_at = ? WHERE arb_key = ?")
+          .run(leaseToken, JSON.stringify(input.candidateBindingIds), now, arbKey);
+        this.inFlightArbClaims.add(arbKey);
+        return { claimed: true, arbKey, decisionId: existing.decisionId, leaseToken };
+      }
       return { claimed: false, arbKey, decisionId: existing.decisionId, leaseToken: "" };
     });
+  }
+
+  releasePendingArbitrationClaim(arbKey: string, leaseToken: string): void {
+    this.inFlightArbClaims.delete(arbKey);
+    this.withRetry(() => { this.db.prepare("DELETE FROM feishu_arbitration_claims WHERE arb_key = ? AND lease_token = ? AND status = 'pending'").run(arbKey, leaseToken); });
   }
 
   commitArbitrationDecision(
     arbKey: string,
     leaseToken: string,
     decision: FeishuArbiterDecision,
-    status: "decided" | "unknown" | "failed" = "decided",
+    status: "decided" | "completed" | "unknown" | "failed" = "decided",
   ): boolean {
     return this.withRetry(() => {
       const res = this.db
@@ -276,6 +448,19 @@ export class FeishuHandoffLedger {
         .run(status, JSON.stringify(decision), this.now(), arbKey, leaseToken);
       return Number(res.changes ?? 0) > 0;
     });
+  }
+
+  completeArbitrationClaim(arbKey: string): void {
+    this.inFlightArbClaims.delete(arbKey);
+    this.withRetry(() => {
+      this.db
+        .prepare("UPDATE feishu_arbitration_claims SET status = 'completed', updated_at = ? WHERE arb_key = ? AND status IN ('pending', 'decided')")
+        .run(this.now(), arbKey);
+    });
+  }
+
+  releaseArbitrationClaimInFlight(arbKey: string): void {
+    this.inFlightArbClaims.delete(arbKey);
   }
 
   getArbitrationClaim(arbKey: string): FeishuArbitrationClaimRecord | null {
@@ -314,7 +499,7 @@ export class FeishuHandoffLedger {
         const withinDedupWindow = now - existing.createdAt <= FEISHU_REPLY_DEDUP_WINDOW_MS;
         const canReuse =
           withinDedupWindow && existing.bindingId === input.bindingId &&
-          existing.contentDigest === contentDigest && existing.status !== "sent";
+          existing.contentDigest === contentDigest && existing.status !== "sent" && existing.status !== "unknown";
         return { reserved: false, slot: existing, reusedUuid: canReuse };
       }
       const requestUuid = randomUUID();
@@ -341,6 +526,42 @@ export class FeishuHandoffLedger {
         )
         .run(status, platformMessageId ?? null, platformThreadId ?? null, this.now(), slotKey);
     });
+  }
+
+  /** Transitions any interrupted in-flight `'reserved'` publish slots for a message to `'unknown'` after restart. */
+  finalizeDanglingReservedSlots(bindingId: string, roomId: string, targetMessageId: string): number {
+    return this.withRetry(() =>
+      Number(
+        this.db
+          .prepare(
+            `UPDATE feishu_public_publish_slots SET status = 'unknown', updated_at = ?
+             WHERE binding_id = ? AND room_id = ? AND target_message_id = ? AND status = 'reserved'`,
+          )
+          .run(this.now(), bindingId, roomId, targetMessageId).changes ?? 0,
+      ),
+    );
+  }
+
+  /** Lists orphaned `'reserved'` publish slots left behind by a crash mid-send so restart can reconcile them to `'unknown'`. */
+  listDanglingReservedSlots(limit = 64): Array<{ slotKey: string; bindingId: string; roomId: string; targetMessageId: string; threadId?: string }> {
+    const rows = this.db
+      .prepare(
+        `SELECT s.slot_key, s.binding_id, s.room_id, s.target_message_id,
+                (SELECT r.thread_id FROM feishu_inbox_receipts r
+                 WHERE r.binding_id = s.binding_id AND r.room_id = s.room_id AND r.message_id = s.target_message_id
+                 ORDER BY r.received_at DESC LIMIT 1) AS thread_id
+         FROM feishu_public_publish_slots s
+         WHERE s.status = 'reserved'
+         ORDER BY s.created_at ASC LIMIT ?`,
+      )
+      .all(Math.max(1, Math.min(256, Math.trunc(limit)))) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      slotKey: String(r.slot_key),
+      bindingId: String(r.binding_id),
+      roomId: String(r.room_id),
+      targetMessageId: String(r.target_message_id),
+      ...(typeof r.thread_id === "string" && r.thread_id.trim() ? { threadId: r.thread_id.trim() } : {}),
+    }));
   }
 
   getPublishSlot(slotKey: string): FeishuPublishSlotRecord | null {

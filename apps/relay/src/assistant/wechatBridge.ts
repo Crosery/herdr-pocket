@@ -21,9 +21,9 @@ import type {
 import type { ConnectorSecretRecord, WechatConnectorSecret } from "./configstore.ts";
 import {
   emitBridgeTurnError,
-  emitBridgeTurnSilent,
+  serveBridgeTurn,
   enqueueBridgeOutbound,
-  resolveBridgeReplyDisposition,
+  type BridgeDelivery,
   trackBridgeChatTurn,
   type BridgeRawReply,
 } from "./bridgeReplySemantics.ts";
@@ -124,6 +124,7 @@ export function extractWechatMessageText(msg: WechatInboundMessage): string {
 }
 
 export interface WechatBridgeInboundRequest {
+  deliverReply?: BridgeDelivery;
   connectorId: string;
   channelLabel: string;
   senderIlinkId: string;
@@ -513,6 +514,9 @@ export class WechatBridgeManager {
         } | null;
         const errcode = body?.errcode;
         const ret = body?.ret;
+        if (res.ok && errcode === undefined && ret === undefined) {
+          return {ok:false,sentChunks,totalChunks:chunks.length,error:"delivery_unverified"};
+        }
         if (errcode === WECHAT_SESSION_EXPIRED_CODE || ret === WECHAT_SESSION_EXPIRED_CODE) {
           rt.pollState = "expired";
           rt.pollError = "微信登录态已过期（-14），请重新扫码接入";
@@ -871,6 +875,7 @@ export class WechatBridgeManager {
     },
   ): void {
     const queueKey = `${rt.connectorId}:${turn.fromUserId}`;
+    const generation = rt.generation;
     trackBridgeChatTurn(this.chatQueues, queueKey, async () => {
       if (this.closed) return;
       const acquired = await this.acquireSlot();
@@ -885,7 +890,8 @@ export class WechatBridgeManager {
         return;
       }
       try {
-        const rawReply = await this.deps.askAssistant({
+        await serveBridgeTurn("wechat", this.deps.onEvent, { connectorId: rt.connectorId, peer: turn.fromUserId.slice(-8) }, deliverReply => this.deps.askAssistant({
+          deliverReply,
           connectorId: rt.connectorId,
           channelLabel: rt.label || "微信",
           senderIlinkId: turn.fromUserId,
@@ -903,17 +909,10 @@ export class WechatBridgeManager {
             channelLabel: rt.label || "微信",
             direction: "inbound",
           },
-        });
-        const disposition = resolveBridgeReplyDisposition(rawReply);
-        if (disposition.kind !== "reply") {
-          emitBridgeTurnSilent(this.deps.onEvent, "wechat", disposition, { connectorId: rt.connectorId, peer: turn.fromUserId.slice(-8) });
-          return;
-        }
-        await enqueueBridgeOutbound(this.outboundQueues, queueKey, async () => {
-          if (this.closed) return;
-          await this.sendTextChunks(rt, turn.fromUserId, disposition.text, turn.contextToken);
-          this.deps.onEvent?.("info", "wechat turn replied", { connectorId: rt.connectorId, peer: turn.fromUserId.slice(-8) });
-        });
+        }), (text, active) => enqueueBridgeOutbound(this.outboundQueues, queueKey, async () => {
+          if (this.closed || generation !== rt.generation || active?.() === false) return {ok:false, suppressed:true};
+          return this.sendTextChunks(rt, turn.fromUserId, text, turn.contextToken);
+        }));
       } catch (err) {
         emitBridgeTurnError(this.deps.onEvent, "wechat", err, { connectorId: rt.connectorId, peer: turn.fromUserId.slice(-8) });
       } finally {

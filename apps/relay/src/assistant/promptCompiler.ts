@@ -427,22 +427,33 @@ export function buildSplitUserMemoryPrompt(opts: {
 } {
   const { memoryMesh, nowMs, currentQuery, recordRecall, occasion } = opts;
   const scopes = opts.scopes ?? ["global"];
+  const formatDayKey = (ts: number): string => {
+    const d = new Date(ts);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  };
+  const todayDayKey = formatDayKey(nowMs);
+  const RELATIVE_TIME_FACT_RE = /(?:仅|只)?(?:今天|今日|今晚|明早|明天|明日|后天|本周|这周|临时|本次|这次)/;
+  const SINGLE_DAY_ONLY_RE = /(?:仅|只)(?:限)?(?:今天|今日|今晚)/;
+  const isExpiredSingleDayFact = (n: AssistantMemoryNode): boolean =>
+    SINGLE_DAY_ONLY_RE.test(n.fact) && formatDayKey(n.updatedAt) < todayDayKey;
   const listed = memoryMesh.list({ nowMs, scopes, activeOnly: true });
-  const globalNodes = listed.nodes.filter(n => memoryScope(n) === "global");
+  const activeNodes = listed.nodes.filter((n) => !isExpiredSingleDayFact(n));
+  const globalNodes = activeNodes.filter(n => memoryScope(n) === "global");
   const formatNodeLine = (n: AssistantMemoryNode, suffix?: string, includeInternalId = true): string => {
     const cat = n.category ? `[${n.category}] ` : "";
     const pin = n.pinned ? "[置顶] " : "";
     const srcTag = formatMemorySourceTag(n.sources);
     const taskTag = n.linkedTaskIds?.length ? `[关联任务 ${n.linkedTaskIds[0]}]` : "";
+    const dateTag = RELATIVE_TIME_FACT_RE.test(n.fact) ? `[记于 ${formatDayKey(n.updatedAt)}]` : "";
     const validity =
       n.validity === "disputed" ? "（旧推断有冲突，待核实）" : n.validity === "needs_review" ? "（待复核）" : "";
     const activeEvo = n.evolution?.filter((e) => !memoryMesh.isForgotten(e.previousFact, memoryScope(n)));
     const lastEvo = activeEvo?.[activeEvo.length - 1];
     const evo = lastEvo
-      ? `（曾觉得「${clip(oneLine(lastEvo.previousFact), 60)}」→ 现在觉得「${clip(oneLine(n.fact), 80)}」）`
+      ? `（曾觉得「${clip(oneLine(lastEvo.previousFact), 60)}」→ 现在觉得「${oneLine(n.fact)}」）`
       : "";
     const factText = evo ? `${cat}${pin}${evo}` : `${cat}${pin}${n.fact}`;
-    const meta = [srcTag, taskTag, includeInternalId ? suffix : ""].filter(Boolean).join(" ");
+    const meta = [dateTag, srcTag, taskTag, includeInternalId ? suffix : ""].filter(Boolean).join(" ");
     const idTail = includeInternalId ? `（${n.id}）` : "";
     const line = `- ${factText}${validity}${meta ? ` ${meta}` : ""}${idTail}`;
     return includeInternalId ? line : escapeTagPayload(oneLine(line));
@@ -472,7 +483,7 @@ export function buildSplitUserMemoryPrompt(opts: {
 
   const rev = listed.stats.revision;
   const hasGlobalScope = scopes.includes("global");
-  const scopeKey = `${hasGlobalScope ? "global" : [...new Set(scopes)].sort().join("\0")}|sb:${structuredReserveBytes}`;
+  const scopeKey = `${hasGlobalScope ? "global" : [...new Set(scopes)].sort().join("\0")}|sb:${structuredReserveBytes}|d:${todayDayKey}`;
   let frozenCore = opts.cachedCore?.revision === rev && opts.cachedCore?.scopeKey === scopeKey ? opts.cachedCore : undefined;
   if (!frozenCore) {
     const selected = new Set<string>();
@@ -587,8 +598,8 @@ export function buildSplitUserMemoryPrompt(opts: {
           recordRecall: false,
         }).hits
       : [];
-  const recalled = rerankHitsWithRRF(filterRelevantMemoryPromptHits(query, rawRecalled));
-  const projectNodes = listed.nodes.filter(n => memoryScope(n) !== "global" && n.validity !== "disputed" && n.validity !== "needs_review");
+  const recalled = rerankHitsWithRRF(filterRelevantMemoryPromptHits(query, rawRecalled)).filter((h) => !isExpiredSingleDayFact(h.node));
+  const projectNodes = activeNodes.filter(n => memoryScope(n) !== "global" && n.validity !== "disputed" && n.validity !== "needs_review");
   const ranked = new Map(recalled.map((h, index) => [h.node.id, index]));
   projectNodes.sort((a, b) => Number(b.pinned) - Number(a.pinned) ||
     (ranked.get(a.id) ?? Infinity) - (ranked.get(b.id) ?? Infinity) || b.updatedAt - a.updatedAt || a.id.localeCompare(b.id));

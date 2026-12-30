@@ -2,8 +2,9 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 import {
   PROJECT_BOT_LIMITS, type BotHandoffRecord, type BotRoomDetail, type BotRoomKind,
-  type BotRoomMessage, type BotRoomMessagePage, type BotRoomRecord, type ProjectItemRecord,
+  type BotRoomMessage, type BotRoomMessagePage, type BotRoomRecord, type BotRoomTurnTarget, type BotRoomTurnResult, type ProjectItemRecord,
 } from "@herdr-pocket/protocol";
+import { PhoneTeamStore } from "./phoneTeamStore.ts";
 import { CollabBotImages } from "./collabBotImages.ts";
 import { CollabBotArchives } from "./collabBotArchives.ts";
 import { classifyBotFailureFromReason, safeModelError } from "./collabBotModelResolver.ts";
@@ -34,6 +35,7 @@ function decode<T>(row: unknown): T {
 }
 
 export class BotCollaborationStore {
+  readonly phoneTeam: PhoneTeamStore;
   readonly archives: CollabBotArchives;
   readonly images: CollabBotImages;
   private readonly db: DatabaseSync;
@@ -41,6 +43,7 @@ export class BotCollaborationStore {
 
   constructor(db: DatabaseSync, now: () => number) {
     this.db = db;
+    this.phoneTeam = new PhoneTeamStore(db, this, now);
     this.archives = new CollabBotArchives(db);
     this.images = new CollabBotImages(db);
     this.now = now;
@@ -65,6 +68,9 @@ export class BotCollaborationStore {
           room_id TEXT NOT NULL, sequence INTEGER NOT NULL, request_id TEXT, data TEXT NOT NULL,
           PRIMARY KEY(room_id,sequence), UNIQUE(room_id,request_id)
         );
+        CREATE TABLE IF NOT EXISTS bot_room_stopped_requests (
+          room_id TEXT NOT NULL, request_id TEXT NOT NULL, PRIMARY KEY(room_id,request_id)
+        );
         CREATE TABLE IF NOT EXISTS bot_handoffs (
           run_id TEXT PRIMARY KEY, request_id TEXT UNIQUE, room_id TEXT, sequence INTEGER NOT NULL,
           sender TEXT NOT NULL, target TEXT NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL
@@ -83,6 +89,7 @@ export class BotCollaborationStore {
       `);
       installRoomSchema(db);
       this.archives.install();
+      this.phoneTeam.install();
       this.images.install();
     });
   }
@@ -229,6 +236,39 @@ export class BotCollaborationStore {
     return message;
   }
 
+  prevented(roomId: string, requestId: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM bot_room_stopped_requests WHERE room_id=? AND request_id=?").get(roomId, requestId);
+  }
+
+  stopTurn(roomId: string, target: BotRoomTurnTarget): { result: BotRoomTurnResult; room: BotRoomRecord } {
+    return this.atomic(() => {
+      const room = this.room(roomId);
+      if (room.createdAt !== target.createdAt) conflict("房间已变更，请重新确认");
+      if ("sequence" in target) {
+        if (target.sequence !== room.sequence) conflict("当前轮次已变更，请重新确认");
+        return room.busy ? { result: "stopped", room: this.stopRoom(roomId) } : { result: "settled", room };
+      }
+      const question = this.findMessage(roomId, target.requestId);
+      if (!question) {
+        // A stop can beat its POST to this transaction. Only this exact request
+        // is fenced, including a retransmission after an ambiguous receipt.
+        this.db.prepare("INSERT OR IGNORE INTO bot_room_stopped_requests(room_id,request_id) VALUES(?,?)")
+          .run(roomId, target.requestId);
+        return { result: "prevented", room };
+      }
+      const active = this.db.prepare("SELECT data FROM bot_handoffs WHERE room_id=? AND status IN ('queued','running')")
+        .all(roomId).map(decode<BotHandoffRecord>);
+      const matching = active.filter(run => run.sequence === question.sequence);
+      if (!matching.length) return { result: "settled", room };
+      if (room.sequence === question.sequence && matching.length === active.length) {
+        return { result: "stopped", room: this.stopRoom(roomId) };
+      }
+      // Another request is already running: do not advance the room-wide fence.
+      for (const run of matching) this.updateHandoff({ ...run, status: "stopped", failureCode: "stopped" });
+      return { result: "stopped", room: this.room(roomId) };
+    });
+  }
+
   stopRoom(roomId: string): BotRoomRecord {
     return this.atomic(() => {
       this.room(roomId);
@@ -240,11 +280,17 @@ export class BotCollaborationStore {
     });
   }
 
+  isRoomDeleted(roomId: string): boolean {
+    // A hidden or archived room is not a deleted room.
+    return !this.db.prepare("SELECT 1 FROM bot_rooms WHERE room_id=?").get(roomId);
+  }
+
   deleteRoom(roomId: string): void {
     this.atomic(() => {
       this.room(roomId);
       this.db.prepare("DELETE FROM bot_handoffs WHERE room_id=?").run(roomId);
       this.db.prepare("DELETE FROM bot_room_messages WHERE room_id=?").run(roomId);
+      this.db.prepare("DELETE FROM bot_room_stopped_requests WHERE room_id=?").run(roomId);
       this.db.prepare("DELETE FROM bot_room_members WHERE room_id=?").run(roomId);
       this.db.prepare("DELETE FROM bot_rooms WHERE room_id=?").run(roomId);
     });
@@ -258,6 +304,7 @@ export class BotCollaborationStore {
   }
 
   removeBot(id: string): void {
+    this.phoneTeam.remove(id);
     for (const row of this.db.prepare(`SELECT r.room_id FROM bot_room_members m JOIN bot_rooms r ON r.room_id=m.room_id
         WHERE m.bot_id=? AND ${VISIBLE_ROOM}`).all(id)) {
       const room = this.stopRoom(String(row.room_id));
@@ -290,6 +337,7 @@ export class BotCollaborationStore {
 
   /** Commit the fence with the profile write; engine cancellation follows COMMIT. */
   fenceBot(id: string): void {
+    this.phoneTeam.fence(id);
     for (const run of this.activeHandoffs()) {
       if (run.toBotId === id || run.fromBotId === id) this.updateHandoff({ ...run, status: "stopped", failureCode: "stopped" });
     }

@@ -193,3 +193,101 @@ export function enqueueBridgeOutbound<T>(
   return run;
 }
 
+
+export type BridgeReceipt = {
+  ok: boolean;
+  externalMessageId?: string;
+  suppressed?: boolean;
+  unverified?: boolean;
+  error?: string;
+  sentChunks?: number;
+  totalChunks?: number;
+};
+export type BridgeDelivery = (text: string, active?: () => boolean) => Promise<BridgeReceipt>;
+
+/**
+ * Only the bridge knows the passive token, sequence or live socket. Lend that single-use
+ * capability to the phone service, so the persisted result follows the transport. Legacy
+ * callers that return only a string still use exactly the same transport, once.
+ */
+export async function serveBridgeTurn(
+  channel: "wechat" | "qq" | "wecom" | "dingtalk" | "feishu",
+  onEvent: BridgeEventSink | undefined,
+  meta: Record<string, unknown>,
+  ask: (deliver: BridgeDelivery) => Promise<BridgeRawReply>,
+  send: BridgeDelivery,
+): Promise<void> {
+  let attempt: Promise<BridgeReceipt> | undefined;
+  let settled = false;
+  const deliver: BridgeDelivery = (text, active) => attempt ??= send(text, active).then(result => {
+    const partial = (result.sentChunks ?? 0) > 0 && !result.ok;
+    // A local WebSocket write is not a remote acceptance. Never label it as delivered.
+    if (partial || (channel === "wecom" && result.ok)) return { ...result, ok:false, unverified:true };
+    return result;
+  }).catch(() => ({ok:false, unverified:true, error:"delivery_unverified"})).finally(() => { settled = true; });
+  const disposition = resolveBridgeReplyDisposition(await ask(deliver));
+  const viaPhone = Boolean(attempt);
+  if (!attempt && disposition.kind === "reply") await deliver(disposition.text);
+  if (!attempt) {
+    if (channel !== "feishu" && disposition.kind !== "reply") emitBridgeTurnSilent(onEvent, channel, disposition, meta);
+    return;
+  }
+  // The phone consumer already waited for the bounded provider receipt. A late write is
+  // neither a new attempt nor positive evidence of delivery for this turn.
+  if (viaPhone && !settled) {
+    onEvent?.("warn", channel + " turn unverified", meta);
+    return;
+  }
+  const result = await attempt;
+  if (result.suppressed) return;
+  if (result.ok || (!viaPhone && channel === "wecom" && result.unverified)) {
+    onEvent?.("info", channel + " turn replied", meta);
+  } else {
+    onEvent?.("warn", channel + (result.unverified ? " turn unverified" : " turn failed"), meta);
+  }
+}
+
+/** A timed-out or interrupted send may already have reached the provider. Do not retry it. */
+export async function awaitBridgeReceipt(
+  channel: string,
+  timeoutMs: number,
+  dispatch: (active: () => boolean) => Promise<BridgeReceipt>,
+): Promise<BridgeReceipt> {
+  let active = true;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const receipt = await Promise.race([
+      dispatch(() => active),
+      new Promise<BridgeReceipt>(resolve => {
+        timer = setTimeout(() => resolve({ok:false, unverified:true, error:"delivery_timeout_unverified"}), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+    if (receipt.suppressed) return {ok:false, suppressed:true};
+    const id = receipt.externalMessageId?.trim();
+    if (receipt.unverified || receipt.error === "delivery_unverified" || (receipt.ok && channel === "wecom")
+      || (!receipt.ok && (receipt.sentChunks ?? 0) > 0)
+      || (receipt.ok && receipt.totalChunks !== undefined && receipt.sentChunks !== receipt.totalChunks)) {
+      return {ok:false, unverified:true, error:receipt.error || "delivery_unverified"};
+    }
+    if (channel === "feishu" && ((receipt.ok && !id) || receipt.error === "feishu_missing_receipt_message_id")) {
+      return {ok:false, unverified:true, error:"feishu_missing_receipt_message_id"};
+    }
+    return receipt.ok ? {ok:true, ...(id ? {externalMessageId:id} : {})}
+      : {ok:false, error:receipt.error || channel + "_send_rejected"};
+  } catch {
+    return {ok:false, unverified:true, error:"delivery_unverified"};
+  } finally {
+    active = false;
+    clearTimeout(timer);
+  }
+}
+
+/** A 200 response can still carry DingTalk's application error, or no acknowledgement at all. */
+export async function dingReceipt(res: Response, proactive = false): Promise<string | undefined> {
+  if (!res.ok) return "dingtalk_http_" + res.status;
+  const body = await res.json().catch(() => null) as {errcode?:number;code?:string;processQueryKey?:string;invalidStaffIdList?:unknown[]} | null;
+  if (!body) return "delivery_unverified";
+  if ((body.errcode !== undefined && body.errcode !== 0) || body.code || body.invalidStaffIdList?.length) return "dingtalk_rejected";
+  if (proactive ? !body.processQueryKey?.trim() : body.errcode !== 0) return "delivery_unverified";
+}

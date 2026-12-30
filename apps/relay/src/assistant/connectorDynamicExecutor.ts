@@ -266,7 +266,7 @@ export async function executeDynamicConnectorTool(opts: {
   const statusPayload = {
     ok: true, tool: name, action, connectorId: conn.id, connectorKind: conn.kind,
     label: conn.label, endpoint: conn.endpoint ?? null, accountHint: conn.accountHint ?? null,
-    vaultSealed: config.hasConnectorVaultSecret(conn.id), lastTestOk: conn.lastTestOk ?? true,
+    vaultSealed: config.hasConnectorVaultSecret(conn.id), lastTestOk: conn.lastTestOk === true,
   };
 
   if (action === "status" || action === "describe") {

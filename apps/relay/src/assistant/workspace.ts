@@ -12,6 +12,7 @@ import {
   type WorkspaceWrite,
 } from "@herdr-pocket/protocol";
 import { ConfigError, type Sealer } from "./configstore.ts";
+import { CalendarIdentityStore } from "./calendarIdentityStore.ts";
 
 const record = (v: unknown): v is Record<string, unknown> => v != null && typeof v === "object" && !Array.isArray(v);
 const only = (obj: Record<string, unknown>, keys: string) => Object.keys(obj).every(k => keys.split(" ").includes(k));
@@ -122,9 +123,11 @@ type StoredRow = { version: number; saved_at: number; payload: string };
 export class WorkspaceStore {
   private readonly db: DatabaseSync;
   private readonly sealer: Sealer;
+  readonly calendarIdentity: CalendarIdentityStore;
   constructor(db: DatabaseSync, sealer: Sealer) {
     this.db = db;
     this.sealer = sealer;
+    this.calendarIdentity = new CalendarIdentityStore(db, sealer);
     db.exec(`CREATE TABLE IF NOT EXISTS assistant_workspace (
       version INTEGER PRIMARY KEY AUTOINCREMENT, doc TEXT NOT NULL UNIQUE,
       saved_at INTEGER NOT NULL, payload TEXT NOT NULL, size INTEGER NOT NULL
@@ -171,7 +174,9 @@ export class WorkspaceStore {
       const savedAt = Date.now();
       const result = this.db.prepare("INSERT OR REPLACE INTO assistant_workspace (doc, saved_at, payload, size) VALUES (?, ?, ?, ?)")
         .run(key, savedAt, JSON.stringify(this.sealer.seal(json)), size);
+      const publishIdentity = this.calendarIdentity.stage([doc]);
       this.db.exec("COMMIT");
+      publishIdentity();
       return { receipt: { saved: true, row: { ...doc, version: Number(result.lastInsertRowid), savedAt } }, changed: true };
     } catch (error) {
       this.db.exec("ROLLBACK");
@@ -232,7 +237,9 @@ export class WorkspaceStore {
       const savedAt = Date.now();
       const result = this.db.prepare("INSERT OR REPLACE INTO assistant_workspace (doc, saved_at, payload, size) VALUES (?, ?, ?, ?)")
         .run(key, savedAt, JSON.stringify(this.sealer.seal(json)), size);
+      const publishIdentity = this.calendarIdentity.stage([doc]);
       this.db.exec("COMMIT");
+      publishIdentity();
       return { ...doc, version: Number(result.lastInsertRowid), savedAt };
     } catch (error) {
       this.db.exec("ROLLBACK");
@@ -270,7 +277,9 @@ export class WorkspaceStore {
         const result = insertStmt.run(key, savedAt, JSON.stringify(this.sealer.seal(json)), size);
         rows.push({ ...doc, version: Number(result.lastInsertRowid), savedAt });
       }
+      const publishIdentity = this.calendarIdentity.stage(rows);
       this.db.exec("COMMIT");
+      publishIdentity();
       return rows;
     } catch (error) {
       this.db.exec("ROLLBACK");
@@ -297,7 +306,9 @@ export class WorkspaceStore {
       const savedAt = Date.now();
       const result = this.db.prepare("INSERT OR REPLACE INTO assistant_workspace (doc, saved_at, payload, size) VALUES (?, ?, ?, ?)")
         .run(key, savedAt, JSON.stringify(this.sealer.seal(json)), size);
+      const publishIdentity = this.calendarIdentity.stage([doc]);
       this.db.exec("COMMIT");
+      publishIdentity();
       return { ...doc, version: Number(result.lastInsertRowid), savedAt };
     } catch (error) {
       this.db.exec("ROLLBACK");

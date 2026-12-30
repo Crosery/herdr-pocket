@@ -100,6 +100,7 @@ export interface FeishuPendingApprovalRecord {
   contentDigest: string;
   draftText: string;
   reason: string;
+  progressCardMessageId?: string;
   expiresAt: number;
   consumed: boolean;
   createdAt: number;
@@ -263,7 +264,7 @@ export class FeishuBindingStore {
         CREATE TABLE IF NOT EXISTS feishu_pending_approvals (
           approval_id TEXT PRIMARY KEY, binding_id TEXT NOT NULL, room_id TEXT NOT NULL, target_message_id TEXT NOT NULL,
           action_kind TEXT NOT NULL, content_digest TEXT NOT NULL, draft_text TEXT NOT NULL, reason TEXT NOT NULL,
-          expires_at INTEGER NOT NULL, consumed INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
+          progress_card_message_id TEXT, expires_at INTEGER NOT NULL, consumed INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL
         );
         CREATE TABLE IF NOT EXISTS feishu_revoked_connectors (
           connector_id TEXT PRIMARY KEY,
@@ -281,6 +282,12 @@ export class FeishuBindingStore {
       }
       if (!bindingCols.has("baseline_feishu_avatar_fingerprint")) {
         this.db.exec("ALTER TABLE feishu_bot_bindings ADD COLUMN baseline_feishu_avatar_fingerprint TEXT");
+      }
+      const approvalCols = new Set(
+        (this.db.prepare("PRAGMA table_info(feishu_pending_approvals)").all() as Array<{ name?: string }>).map((c) => String(c.name ?? "")),
+      );
+      if (!approvalCols.has("progress_card_message_id")) {
+        this.db.exec("ALTER TABLE feishu_pending_approvals ADD COLUMN progress_card_message_id TEXT");
       }
     });
   }
@@ -320,6 +327,7 @@ export class FeishuBindingStore {
     lastProbedAt?: number;
   }): FeishuBindingRecord {
     const targetBotId = input.targetKind === "project" ? (input.botId ?? "").trim() : "";
+    if (targetBotId.toLowerCase() === "main") throw new FeishuBindingStoreError(400, "bad_request", "主助理名称不能用作项目助理标识");
     if (input.targetKind === "project" && !targetBotId) throw new FeishuBindingStoreError(400, "bad_request", "项目助理绑定必须指定 botId");
     const appId = input.appId.trim();
     if (!appId) throw new FeishuBindingStoreError(400, "bad_request", "飞书应用 App ID 不能为空");
@@ -497,6 +505,11 @@ export class FeishuBindingStore {
     const hourlyMax = Math.max(1, Math.trunc(input.hourlyMax ?? prev?.hourlyMax ?? FEISHU_DEFAULT_ROOM_HOURLY_MAX));
     const quietStart = input.quietStartHour !== undefined ? Math.max(0, Math.min(23, Math.trunc(input.quietStartHour))) : prev?.quietStartHour;
     const quietEnd = input.quietEndHour !== undefined ? Math.max(0, Math.min(23, Math.trunc(input.quietEndHour))) : prev?.quietEndHour;
+    // Saving an `owner_dm` room policy must NEVER silently enable group-peer replies in that room.
+    const isPrivateOnlyRoom = input.scenario === "owner_dm";
+    const effectiveEnabled = isPrivateOnlyRoom ? false : (input.enabled ?? prev?.enabled ?? true);
+    const effectivePureLlm = isPrivateOnlyRoom ? false : input.pureLlmEnabled;
+    const effectiveBotToBot = isPrivateOnlyRoom ? false : input.allowBotToBotInThread;
     return this.atomic(() => {
       this.db.prepare(
         `INSERT INTO feishu_room_policies (
@@ -512,11 +525,20 @@ export class FeishuBindingStore {
           muted = excluded.muted, enabled = excluded.enabled, updated_at = excluded.updated_at`,
       ).run(
         input.bindingId, roomId, input.roomName?.trim() || prev?.roomName || null, input.scenario,
-        input.pureLlmEnabled ? 1 : 0, input.allowBotToBotInThread ? 1 : 0, (input.allowInternalConsult ?? prev?.allowInternalConsult ?? true) ? 1 : 0,
+        effectivePureLlm ? 1 : 0, effectiveBotToBot ? 1 : 0, (input.allowInternalConsult ?? prev?.allowInternalConsult ?? true) ? 1 : 0,
         maxDepth, cooldownMs, hourlyMax, quietStart ?? null, quietEnd ?? null, input.timeZone ?? prev?.timeZone ?? null,
-        (input.muted ?? prev?.muted ?? false) ? 1 : 0, (input.enabled ?? prev?.enabled ?? true) ? 1 : 0, this.now(),
+        (input.muted ?? prev?.muted ?? false) ? 1 : 0, effectiveEnabled ? 1 : 0, this.now(),
       );
       return this.getRoomPolicy(input.bindingId, roomId)!;
+    });
+  }
+
+  deleteRoomPolicy(bindingId: string, roomId: string): boolean {
+    const cleanRoomId = roomId.trim();
+    if (!bindingId.trim() || !cleanRoomId) return false;
+    return this.withBusyRetry(() => {
+      const res = this.db.prepare("DELETE FROM feishu_room_policies WHERE binding_id = ? AND room_id = ?").run(bindingId.trim(), cleanRoomId);
+      return Number(res.changes ?? 0) > 0;
     });
   }
 
@@ -550,12 +572,23 @@ export class FeishuBindingStore {
   // Delegated 3-layer idempotency & causal handoff helpers
   recordInboxReceipt(input: Parameters<FeishuHandoffLedger["recordInboxReceipt"]>[0]) { return this.ledger.recordInboxReceipt(input); }
   markInboxReceiptProcessed(receiptKey: string) { return this.ledger.markInboxReceiptProcessed(receiptKey); }
+  updateInboxReceiptMentioned(receiptKey: string, mentionedBot: boolean) { return this.ledger.updateInboxReceiptMentioned(receiptKey, mentionedBot); }
   releaseInboxReceiptInFlight(receiptKey: string) { return this.ledger.releaseInboxReceiptInFlight(receiptKey); }
+  markInboxReceiptNoBlindReplay(receiptKey: string, reason: string) { return this.ledger.markInboxReceiptNoBlindReplay(receiptKey, reason); }
+  findInboxReplayBarrier(input: Parameters<FeishuHandoffLedger["findInboxReplayBarrier"]>[0]) { return this.ledger.findInboxReplayBarrier(input); }
+  listPendingInboxReceipts(limit?: number, opts?: Parameters<FeishuHandoffLedger["listPendingInboxReceipts"]>[1]) { return this.ledger.listPendingInboxReceipts(limit, opts); }
+  isInboxReceiptInFlight(receiptKey: string) { return this.ledger.isInboxReceiptInFlight(receiptKey); }
+  claimPendingInboxReceipt(receiptKey: string) { return this.ledger.claimPendingInboxReceipt(receiptKey); }
   tryClaimArbitration(input: Parameters<FeishuHandoffLedger["tryClaimArbitration"]>[0]) { return this.ledger.tryClaimArbitration(input); }
-  commitArbitrationDecision(arbKey: string, leaseToken: string, decision: FeishuArbiterDecision, status: "decided" | "unknown" | "failed" = "decided") { return this.ledger.commitArbitrationDecision(arbKey, leaseToken, decision, status); }
+  commitArbitrationDecision(arbKey: string, leaseToken: string, decision: FeishuArbiterDecision, status: "decided" | "completed" | "unknown" | "failed" = "decided") { return this.ledger.commitArbitrationDecision(arbKey, leaseToken, decision, status); }
+  completeArbitrationClaim(arbKey: string) { return this.ledger.completeArbitrationClaim(arbKey); }
+  releasePendingArbitrationClaim(arbKey: string, leaseToken: string) { return this.ledger.releasePendingArbitrationClaim(arbKey, leaseToken); }
+  releaseArbitrationClaimInFlight(arbKey: string) { return this.ledger.releaseArbitrationClaimInFlight(arbKey); }
   getArbitrationClaim(arbKey: string) { return this.ledger.getArbitrationClaim(arbKey); }
   reservePublishSlot(input: Parameters<FeishuHandoffLedger["reservePublishSlot"]>[0]) { return this.ledger.reservePublishSlot(input); }
   finalizePublishSlot(slotKey: string, status: "sent" | "failed" | "unknown", platformMessageId?: string, platformThreadId?: string) { return this.ledger.finalizePublishSlot(slotKey, status, platformMessageId, platformThreadId); }
+  finalizeDanglingReservedSlots(bindingId: string, roomId: string, targetMessageId: string) { return this.ledger.finalizeDanglingReservedSlots(bindingId, roomId, targetMessageId); }
+  listDanglingReservedSlots(limit?: number) { return this.ledger.listDanglingReservedSlots(limit); }
   getPublishSlot(slotKey: string) { return this.ledger.getPublishSlot(slotKey); }
   ensureCausalChain(input: Parameters<FeishuHandoffLedger["ensureCausalChain"]>[0]) { return this.ledger.ensureCausalChain(input); }
   getCausalChain(chainId: string) { return this.ledger.getCausalChain(chainId); }
@@ -586,6 +619,46 @@ export class FeishuBindingStore {
     return Number((this.db.prepare("SELECT COUNT(*) AS n FROM feishu_rate_events WHERE binding_id = ? AND ts >= ?").get(bindingId, sinceTs) as { n: number }).n ?? 0);
   }
 
+  /**
+   * Returns true when the human owner has already manually replied (`owner_takeover` with
+   * `sent` or `unverified` receipt) to this exact `(bindingId, roomId, messageId)` anchor,
+   * or inside the same Feishu topic (`external_thread_id = threadId`) strictly after this
+   * inbound external message was recorded — never blocking new questions after hand-back.
+   */
+  hasOwnerHandledTarget(input: { bindingId: string; roomId: string; messageId?: string; threadId?: string }): boolean {
+    const { bindingId, roomId, messageId, threadId } = input;
+    if (!messageId && !threadId) return false;
+    const hasMsgs = Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'social_phone_messages'").get());
+    if (!hasMsgs) return false;
+    if (messageId) {
+      const exact = this.db.prepare(
+        `SELECT 1 FROM social_phone_messages
+         WHERE channel = 'feishu' AND binding_id = ? AND room_id = ? AND reply_to_message_id = ?
+           AND sender_kind = 'owner_takeover' AND COALESCE(delivery_state, 'sent') IN ('sent', 'unverified')
+         LIMIT 1`,
+      ).get(bindingId, roomId, messageId);
+      if (exact) return true;
+    }
+    if (threadId && messageId) {
+      const hasThreads = Boolean(this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'social_phone_threads'").get());
+      if (hasThreads) {
+        const afterInTopic = this.db.prepare(
+          `SELECT 1 FROM social_phone_messages m
+           JOIN social_phone_threads t ON t.thread_id = m.thread_id
+           JOIN social_phone_messages ext ON ext.thread_id = m.thread_id
+             AND ext.sender_kind = 'external' AND ext.external_message_id = ?
+           WHERE m.channel = 'feishu' AND m.binding_id = ? AND m.room_id = ?
+             AND t.external_thread_id = ? AND m.sender_kind = 'owner_takeover'
+             AND COALESCE(m.delivery_state, 'sent') IN ('sent', 'unverified')
+             AND m.rowid > ext.rowid
+           LIMIT 1`,
+        ).get(messageId, bindingId, roomId, threadId);
+        if (afterInTopic) return true;
+      }
+    }
+    return false;
+  }
+
   setKillSwitch(scope: string, disabled: boolean, reason = ""): void {
     this.withBusyRetry(() => {
       this.db.prepare("INSERT INTO feishu_kill_switch (scope, disabled, reason, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(scope) DO UPDATE SET disabled = excluded.disabled, reason = excluded.reason, updated_at = excluded.updated_at").run(scope, disabled ? 1 : 0, reason, this.now());
@@ -599,30 +672,46 @@ export class FeishuBindingStore {
   }
 
   createPendingApproval(input: {
-    bindingId: string; roomId: string; targetMessageId: string; actionKind: string; draftText: string; reason: string; ttlMs?: number;
+    bindingId: string; roomId: string; targetMessageId: string; actionKind: string; draftText: string; reason: string;
+    progressCardMessageId?: string; ttlMs?: number;
   }): FeishuPendingApprovalRecord {
     const now = this.now();
     const approvalId = `fapr_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
     const contentDigest = digestTextContent(input.draftText);
     const expiresAt = now + (input.ttlMs ?? 30 * 60_000);
+    const cardId = input.progressCardMessageId?.trim() || undefined;
     this.withBusyRetry(() => {
       this.db.prepare(
-        "INSERT INTO feishu_pending_approvals (approval_id, binding_id, room_id, target_message_id, action_kind, content_digest, draft_text, reason, expires_at, consumed, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
-      ).run(approvalId, input.bindingId, input.roomId, input.targetMessageId, input.actionKind, contentDigest, input.draftText, input.reason, expiresAt, now);
+        "INSERT INTO feishu_pending_approvals (approval_id, binding_id, room_id, target_message_id, action_kind, content_digest, draft_text, reason, progress_card_message_id, expires_at, consumed, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
+      ).run(approvalId, input.bindingId, input.roomId, input.targetMessageId, input.actionKind, contentDigest, input.draftText, input.reason, cardId ?? null, expiresAt, now);
     });
-    return { approvalId, bindingId: input.bindingId, roomId: input.roomId, targetMessageId: input.targetMessageId, actionKind: input.actionKind, contentDigest, draftText: input.draftText, reason: input.reason, expiresAt, consumed: false, createdAt: now };
+    return {
+      approvalId, bindingId: input.bindingId, roomId: input.roomId, targetMessageId: input.targetMessageId,
+      actionKind: input.actionKind, contentDigest, draftText: input.draftText, reason: input.reason,
+      ...(cardId ? { progressCardMessageId: cardId } : {}), expiresAt, consumed: false, createdAt: now,
+    };
+  }
+
+  getPendingApproval(approvalId: string): FeishuPendingApprovalRecord | null {
+    const r = this.db.prepare("SELECT * FROM feishu_pending_approvals WHERE approval_id = ?").get(approvalId) as Record<string, unknown> | undefined;
+    return r ? this.toPendingApproval(r) : null;
   }
 
   listPendingApprovals(bindingId?: string): FeishuPendingApprovalRecord[] {
     const rows = bindingId
       ? (this.db.prepare("SELECT * FROM feishu_pending_approvals WHERE binding_id = ? ORDER BY created_at DESC").all(bindingId) as Array<Record<string, unknown>>)
       : (this.db.prepare("SELECT * FROM feishu_pending_approvals ORDER BY created_at DESC").all() as Array<Record<string, unknown>>);
-    return rows.map((r) => ({
+    return rows.map((r) => this.toPendingApproval(r));
+  }
+
+  private toPendingApproval(r: Record<string, unknown>): FeishuPendingApprovalRecord {
+    const cardId = typeof r.progress_card_message_id === "string" && r.progress_card_message_id.trim() ? r.progress_card_message_id.trim() : undefined;
+    return {
       approvalId: String(r.approval_id), bindingId: String(r.binding_id), roomId: String(r.room_id),
       targetMessageId: String(r.target_message_id), actionKind: String(r.action_kind), contentDigest: String(r.content_digest),
-      draftText: String(r.draft_text), reason: String(r.reason), expiresAt: Number(r.expires_at),
-      consumed: Number(r.consumed) !== 0, createdAt: Number(r.created_at),
-    }));
+      draftText: String(r.draft_text), reason: String(r.reason), ...(cardId ? { progressCardMessageId: cardId } : {}),
+      expiresAt: Number(r.expires_at), consumed: Number(r.consumed) !== 0, createdAt: Number(r.created_at),
+    };
   }
 
   private toBinding(r: Record<string, unknown>): FeishuBindingRecord {

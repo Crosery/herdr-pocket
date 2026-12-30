@@ -22,6 +22,7 @@ import {
   type SocialPhoneThread,
 } from "@herdr-pocket/protocol";
 import { redact } from "../eventlog.ts";
+import { SOCIAL_PHONE_RECALLED_STATUS_TAG } from "./feishuRecallLedger.ts";
 import {
   CHANNEL_PARTITION_ID_PREFIX,
   CHANNEL_SENDER_LABEL_MAX_CHARS,
@@ -224,6 +225,8 @@ export function buildBoundedExternalChannelContext(input: {
 
   for (let i = 0; i < rawMessages.length; i += 1) {
     const msg = rawMessages[i]!;
+    if (msg.statusTag === SOCIAL_PHONE_RECALLED_STATUS_TAG
+      || (msg.senderKind !== "external" && msg.deliveryState && msg.deliveryState !== "sent")) continue;
     if (!doesSocialPhoneMessageMatchPartition(msg, key)) {
       droppedCrossPartitionCount += 1;
       continue;

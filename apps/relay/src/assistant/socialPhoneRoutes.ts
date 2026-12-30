@@ -20,6 +20,7 @@ const THREAD_REPLY_RE = /^\/v1\/assistant\/social-phone\/threads\/([^/]+)\/reply
 const THREAD_TAKEOVER_RE = /^\/v1\/assistant\/social-phone\/threads\/([^/]+)\/takeover$/;
 const THREAD_PROMOTE_RE = /^\/v1\/assistant\/social-phone\/threads\/([^/]+)\/promote$/;
 const THREAD_READ_RE = /^\/v1\/assistant\/social-phone\/threads\/([^/]+)\/read$/;
+const THREAD_HISTORY_RE = /^\/v1\/assistant\/social-phone\/threads\/([^/]+)\/history$/;
 const APPROVAL_ACTION_RE = /^\/v1\/assistant\/social-phone\/approvals\/([^/]+)$/;
 const MAX_SOCIAL_PHONE_BODY_BYTES = 64 * 1024;
 
@@ -61,7 +62,23 @@ export async function handleSocialPhoneRoutes(deps: SocialPhoneRouteDeps): Promi
       const channel = rawChannel && isSocialPhoneChannel(rawChannel) ? rawChannel : undefined;
       const rawLimit = Number(parsed.searchParams.get("limit") ?? "");
       const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : undefined;
-      sendJson(res, 200, service.getState({ assistantId, channel, limit }));
+      const id = parsed.searchParams.get("beforeId");
+      const before = id === null ? undefined : { id, at: Number(parsed.searchParams.get("beforeAt") ?? NaN) };
+      const summary = parsed.searchParams.get("summary") === "1";
+      sendJson(res, 200, service.getState({ assistantId, channel, limit, before, summary }));
+      return true;
+    }
+
+    const history = THREAD_HISTORY_RE.exec(path);
+    if (history) {
+      if (req.method !== "GET") {
+        sendError(res, 405, "bad_request", "method not allowed");
+        return true;
+      }
+      const params = new URL(req.url ?? path, "http://localhost").searchParams;
+      const thread = service.earlierMessages(decodeSegment(history[1]!), params.get("before") ?? "",
+        params.get("assistantId") ?? "", params.get("generationUid") ?? undefined);
+      sendJson(res, 200, { ok: true, thread });
       return true;
     }
 
@@ -140,7 +157,13 @@ export async function handleSocialPhoneRoutes(deps: SocialPhoneRouteDeps): Promi
         return true;
       }
       const threadId = decodeSegment(readMatch[1]!);
-      const thread = service.markThreadRead(threadId);
+      const body = (await readJson(req, MAX_SOCIAL_PHONE_BODY_BYTES)) ?? {};
+      const visible = body.visibleMessageIds ?? [];
+      if (!Array.isArray(visible) || !visible.every(id => typeof id === "string")) {
+        sendError(res, 400, "bad_request", "已读消息范围无效");
+        return true;
+      }
+      const thread = service.markThreadRead(threadId, visible);
       sendJson(res, 200, { ok: true, thread });
       return true;
     }

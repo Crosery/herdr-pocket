@@ -19,6 +19,12 @@ import {
 import type { ToolDef } from "./llm.ts";
 import { isStructuralGroupThreadId } from "./outboundFormatters.ts";
 
+const phoneDestination = {
+  connectorId:{type:"string", description:"list_phone_threads 中的账号代号，不得猜测"},
+  phoneThreadId:{type:"string", description:"list_phone_threads 中唯一的手机会话代号，群话题必须精确匹配"},
+  confirmed:{type:"boolean",description:"仅主人本次明确确认该账号、会话和发送操作后传 true"},
+};
+
 export const NOTIFY_OWNER_TOOL_NAME = "notify_owner";
 export const SEARCH_TOOLS_TOOL_NAME = "search_tools";
 export const ACK_INCIDENT_TOOL_NAME = "ack_incident";
@@ -163,16 +169,16 @@ const LAZY_CHANNEL_TOOL_CATALOG: ReadonlyArray<{
   {
     def: {
       name: CHANNEL_REPLY_TOOL_MAP.wechat,
-      description: "经由唯一出站总闸向微信会话回复消息（支持附带插件生成的图片/表情包/视频/音频 mediaAssetId），并自动双向镜像到 Herdr Pocket 时间线。",
+      description: "经由唯一出站总闸向微信会话回复消息（支持附带插件生成的图片/表情包/视频/音频 mediaAssetId），送达记录仅在手机中。先通过 list_phone_threads 选择已授权的具体账号和会话。",
       input_schema: {
         type: "object",
         properties: {
+          ...phoneDestination,
           threadId: { type: "string", description: "目标微信会话 ID 或联系人标识（群聊如 xxx@chatroom）" },
           chatType: { type: "string", enum: ["dm", "group"], description: "会话类型：dm（私聊）或 group（群聊）" },
           isGroup: { type: "boolean", description: "是否为微信群聊" },
           text: { type: "string", description: "简洁自然的回复正文（无 emoji、无模板腔；附带 mediaAssetId 时可省略）" },
           mediaAssetId: { type: "string", description: "可选，媒体插件生成的资产 ID（形如 med_...），随回复一起发出" },
-          confirmed: { type: "boolean", description: "跨渠道向群聊发送时，收到主人确认后传 true" },
         },
         required: [],
       },
@@ -183,10 +189,11 @@ const LAZY_CHANNEL_TOOL_CATALOG: ReadonlyArray<{
   {
     def: {
       name: CHANNEL_REPLY_TOOL_MAP.feishu_dm,
-      description: "经由唯一出站总闸向飞书私聊回复消息（支持附带插件生成的图片/表情包/视频/音频 mediaAssetId），并自动双向镜像到 Herdr Pocket 时间线。",
+      description: "经由唯一出站总闸向飞书私聊回复消息（支持附带插件生成的图片/表情包/视频/音频 mediaAssetId），送达记录仅在手机中。先通过 list_phone_threads 选择已授权的具体账号和会话。",
       input_schema: {
         type: "object",
         properties: {
+          ...phoneDestination,
           openId: { type: "string", description: "目标飞书用户 open_id（留空默认主人或原会话）" },
           text: { type: "string", description: "简洁自然的回复正文（附带 mediaAssetId 时可省略）" },
           mediaAssetId: { type: "string", description: "可选，媒体插件生成的资产 ID（形如 med_...），随回复一起发出" },
@@ -204,11 +211,11 @@ const LAZY_CHANNEL_TOOL_CATALOG: ReadonlyArray<{
       input_schema: {
         type: "object",
         properties: {
+          ...phoneDestination,
           chatId: { type: "string", description: "目标飞书群聊 chat_id" },
           replyTo: { type: "string", description: "可选，锚定回复的原消息 message_id" },
           text: { type: "string", description: "简洁自然的回复正文（附带 mediaAssetId 时可省略）" },
           mediaAssetId: { type: "string", description: "可选，媒体插件生成的资产 ID（形如 med_...），随回复一起发出" },
-          confirmed: { type: "boolean", description: "跨渠道向群聊发消息时，收到主人确认后传 true" },
         },
         required: ["chatId"],
       },
@@ -219,16 +226,16 @@ const LAZY_CHANNEL_TOOL_CATALOG: ReadonlyArray<{
   {
     def: {
       name: CHANNEL_REPLY_TOOL_MAP.qq,
-      description: "经由唯一出站总闸向 QQ 会话回复消息（支持附带插件生成的图片/表情包/视频/音频 mediaAssetId），并自动双向镜像到 Herdr Pocket 时间线。",
+      description: "经由唯一出站总闸向 QQ 会话回复消息（支持附带插件生成的图片/表情包/视频/音频 mediaAssetId），送达记录仅在手机中。先通过 list_phone_threads 选择已授权的具体账号和会话。",
       input_schema: {
         type: "object",
         properties: {
+          ...phoneDestination,
           chatId: { type: "string", description: "目标 QQ 会话 ID（群聊可填群号或 group:xxx）" },
           chatType: { type: "string", enum: ["dm", "group"], description: "会话类型：dm（私聊）或 group（群聊）" },
           isGroup: { type: "boolean", description: "是否为 QQ 群聊" },
           text: { type: "string", description: "简洁自然的回复正文（附带 mediaAssetId 时可省略）" },
           mediaAssetId: { type: "string", description: "可选，媒体插件生成的资产 ID（形如 med_...），随回复一起发出" },
-          confirmed: { type: "boolean", description: "跨渠道向群聊发送时，收到主人确认后传 true" },
         },
         required: [],
       },
@@ -239,16 +246,16 @@ const LAZY_CHANNEL_TOOL_CATALOG: ReadonlyArray<{
   {
     def: {
       name: CHANNEL_REPLY_TOOL_MAP.wecom,
-      description: "经由唯一出站总闸向企业微信会话回复消息（支持附带插件生成的 mediaAssetId），并自动双向镜像到 Herdr Pocket 时间线。",
+      description: "经由唯一出站总闸向企业微信会话回复消息（支持附带插件生成的 mediaAssetId），送达记录仅在手机中。先通过 list_phone_threads 选择已授权的具体账号和会话。",
       input_schema: {
         type: "object",
         properties: {
+          ...phoneDestination,
           chatId: { type: "string", description: "目标企业微信会话 ID 或用户标识" },
           chatType: { type: "string", enum: ["dm", "group"], description: "会话类型：dm（私聊）或 group（群聊）" },
           isGroup: { type: "boolean", description: "是否为企业微信群聊" },
           text: { type: "string", description: "简洁自然的回复正文（附带 mediaAssetId 时可省略）" },
           mediaAssetId: { type: "string", description: "可选，媒体插件生成的资产 ID（形如 med_...），随回复一起发出" },
-          confirmed: { type: "boolean", description: "跨渠道向群聊发送时，收到主人确认后传 true" },
         },
         required: [],
       },
@@ -259,16 +266,16 @@ const LAZY_CHANNEL_TOOL_CATALOG: ReadonlyArray<{
   {
     def: {
       name: CHANNEL_REPLY_TOOL_MAP.dingtalk,
-      description: "经由唯一出站总闸向钉钉会话回复消息（支持附带插件生成的 mediaAssetId），并自动双向镜像到 Herdr Pocket 时间线。",
+      description: "经由唯一出站总闸向钉钉会话回复消息（支持附带插件生成的 mediaAssetId），送达记录仅在手机中。先通过 list_phone_threads 选择已授权的具体账号和会话。",
       input_schema: {
         type: "object",
         properties: {
+          ...phoneDestination,
           chatId: { type: "string", description: "目标钉钉会话 ID" },
           chatType: { type: "string", enum: ["dm", "group"], description: "会话类型：dm（私聊）或 group（群聊）" },
           isGroup: { type: "boolean", description: "是否为钉钉群聊" },
           text: { type: "string", description: "简洁自然的回复正文（附带 mediaAssetId 时可省略）" },
           mediaAssetId: { type: "string", description: "可选，媒体插件生成的资产 ID（形如 med_...），随回复一起发出" },
-          confirmed: { type: "boolean", description: "跨渠道向群聊发送时，收到主人确认后传 true" },
         },
         required: [],
       },

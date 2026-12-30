@@ -1,9 +1,9 @@
 import {
-  ASSISTANT_ATTACHMENT_LIMITS, ASSISTANT_NEEDS_YOU_PATH, BOT_DIRECT_ROOM_PATH, BOT_HANDOFFS_API_PREFIX, BOT_ROOMS_API_PREFIX,
-  botRoomRetryPath, collabBotHeader, type BotHandoffRequest,
+  PHONE_TEAM_PATH, type PhoneTeamCommand, ASSISTANT_ATTACHMENT_LIMITS, ASSISTANT_NEEDS_YOU_PATH, BOT_DIRECT_ROOM_PATH, BOT_HANDOFFS_API_PREFIX, BOT_ROOMS_API_PREFIX,
+  BOT_ROOM_MEMBER_ERROR, botRoomRetryPath, collabBotHeader, type BotHandoffRequest,
 } from "@herdr-pocket/protocol";
 import { deleteCollabBot, readCollabSettings, saveCollabSettings } from "./collabBotSettings.ts";
-import { botId, conflict, forbidden, invalid, required } from "./botCollaborationProfile.ts";
+import { botId, botIds, conflict, forbidden, invalid, required } from "./botCollaborationProfile.ts";
 import { MAX_PROJECT_BOT_BODY_BYTES } from "./botCollaborationRuntime.ts";
 import { directRequestId } from "./roomContext.ts";
 import type { ProjectBotRouteDeps } from "./projectBotRoutes.ts";
@@ -44,6 +44,29 @@ export async function handleBotCollaborationRoutes(deps: ProjectBotRouteDeps): P
   };
   const ok = (data: unknown, status = 200): boolean => { sendJson(res, status, data); return true; };
   const badMethod = (): boolean => { sendError(res, 405, "bad_request", "method not allowed"); return true; };
+  if (query.has("verifyDeleted")) {
+    if (!rooms || method !== "GET" || query.size !== 1) invalid("请单独核对房间删除状态");
+    const roomId = required(query.get("verifyDeleted"));
+    return ok({ ok: true, roomId, deleted: runtime.store.isRoomDeleted(roomId) });
+  }
+  if (path === PHONE_TEAM_PATH) {
+    const allowed = method === "GET" ? ["assistantId", "generationUid", "roomId", "before", "badges"] : ["assistantId", "generationUid"];
+    for (const key of query.keys()) {
+      if (!allowed.includes(key) || query.getAll(key).length !== 1) invalid("请指定唯一的内部手机与会话");
+    }
+    const self = { id: botId(query.get("assistantId")), generationUid: query.get("generationUid") ?? undefined };
+    const team = runtime.store.phoneTeam;
+    if (method === "POST") return ok(team.command(self, await body() as unknown as PhoneTeamCommand));
+    if (method !== "GET") return badMethod();
+    const roomId = query.get("roomId");
+    const before = query.get("before");
+    if (query.has("badges")) {
+      if (query.get("badges") !== "1" || roomId !== null || before !== null) invalid("请单独查询未读计数");
+      return ok(team.badges(self));
+    }
+    if (before !== null && (!roomId || !/^\d+$/.test(before))) invalid("消息序号无效");
+    return ok(roomId === null ? team.overview(self) : team.page(self, roomId, before === null ? undefined : Number(before)));
+  }
   if (path === ASSISTANT_NEEDS_YOU_PATH) return method === "GET" ? ok(runtime.buildNeedsYouOverview()) : badMethod();
   const roomFilter = query.get("roomId") ?? undefined;
   const kind = query.get("kind");
@@ -96,11 +119,25 @@ export async function handleBotCollaborationRoutes(deps: ProjectBotRouteDeps): P
     return badMethod();
   }
   const [id, action, ...extra] = child ? path.slice(BOT_ROOMS_API_PREFIX.length + 1).split("/") : [];
+  if (id && action === "turn" && extra.length === 1 && extra[0] === "stop") {
+    if (method !== "POST") return badMethod();
+    const payload = await body();
+    const { createdAt, requestId, sequence } = payload;
+    if (query.size || Object.keys(payload).length !== 2 || typeof createdAt !== "number" || !Number.isSafeInteger(createdAt)) {
+      invalid("请指定当前房间和轮次");
+    }
+    if (!deps.authorized?.()) forbidden("设备权限已失效");
+    if (requestId !== undefined) return ok(runtime.stopTurn(id, { createdAt, requestId: directRequestId(requestId) }));
+    if (typeof sequence !== "number" || !Number.isSafeInteger(sequence) || sequence < 1) invalid("当前轮次无效");
+    return ok(runtime.stopTurn(id, { createdAt, sequence }));
+  }
   if (id && action === "images" && extra.length === 1 && method === "GET") {
     if ((roomFilter && id !== roomFilter) || runtime.store.room(id).kind !== "direct") forbidden("无法读取该直聊图片");
     return ok(runtime.store.images.read(id, required(extra[0])));
   }
-  if (extra.length || (child && !id) || (action !== undefined && action !== "messages" && action !== "stop" && action !== "retry")) {
+  const targeted = action === "member-messages" && method === "POST";
+  const complete = action === "complete-messages" && method === "POST";
+  if (extra.length || (child && !id) || (action !== undefined && action !== "messages" && !targeted && !complete && action !== "stop" && action !== "retry")) {
     sendError(res, 404, "not_found", "地址不存在");
     return true;
   }
@@ -129,7 +166,7 @@ export async function handleBotCollaborationRoutes(deps: ProjectBotRouteDeps): P
     if (payload.roomId !== undefined && payload.roomId !== roomId) forbidden("房间标识不符");
     collectionGuard(roomId);
     runtime.deleteRoom(roomId);
-    return ok({ ok: true, deleted: true });
+    return ok({ ok: true, roomId, deleted: true });
   }
   if (method !== "POST") return badMethod();
   const direct = id && action === "messages" && runtime.store.room(id).kind === "direct";
@@ -170,7 +207,16 @@ export async function handleBotCollaborationRoutes(deps: ProjectBotRouteDeps): P
   if (direct && Object.keys(payload).some(key => key !== "text" && key !== "requestId" && key !== "images")) {
     invalid("直聊只接受消息内容、图片与请求标识");
   }
-  const post = () => runtime.postRoomMessage(id, payload.text as string, payload.requestId as string | undefined, deps.authorized);
+  if (complete && runtime.store.room(id).kind !== "group") invalid("完整讨论只接受群消息");
+  const named = targeted || (complete && payload.memberIds !== undefined);
+  const memberIds = named ? botIds(payload.memberIds) : undefined;
+  if (named) {
+    if (!memberIds?.length || memberIds.length !== (payload.memberIds as unknown[]).length ||
+        Object.keys(payload).some(k => !["text", "requestId", "memberIds"].includes(k))) invalid(BOT_ROOM_MEMBER_ERROR);
+  } else if (payload.memberIds !== undefined || (!direct && typeof payload.text === "string" && /[@＠]\{/u.test(payload.text))) {
+    invalid(BOT_ROOM_MEMBER_ERROR);
+  }
+  const post = () => runtime.postRoomMessage(id, payload.text as string, payload.requestId as string | undefined, deps.authorized, memberIds, complete);
   if (!direct && payload.images !== undefined) invalid("仅支持向指定助理发送图片");
   const requestId = direct ? directRequestId(payload.requestId) : undefined;
   const prior = requestId ? runtime.store.findMessage(id, requestId) : undefined;

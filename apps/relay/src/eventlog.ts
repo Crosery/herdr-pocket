@@ -36,6 +36,7 @@ const BATCH_MAX = 500;
 const CLIENT_BUDGET = 50_000;
 const CLIENT_WINDOW_MS = 10 * 60_000;
 const PRUNE_EVERY = 500;
+const MAX_DEDUP_KEYS_PER_DEVICE = 10_000;
 
 /** Removes anything shaped like a credential. */
 export function redact(s: string): string {
@@ -87,6 +88,7 @@ export class EventLog {
   private opts: EventLogOptions;
   private sincePrune = 0;
   private budgets = new Map<string, { n: number; since: number; noted: boolean }>();
+  private seenClientSeqs = new Map<string, Set<string>>();
 
   constructor(store: Store, opts: EventLogOptions = {}) {
     this.store = store;
@@ -107,7 +109,7 @@ export class EventLog {
     this.write([{ ts: this.now(), source: "relay", device: ev.device, kind: clipKind(ev.kind), level, msg, data }]);
   }
 
-  /** Lines a phone or computer uploaded; returns how many were kept. */
+  /** Lines a phone or computer uploaded; returns how many were durably stored or already deduplicated. */
   ingest(device: Device, entries: unknown): number {
     if (!Array.isArray(entries)) return 0;
     const t = this.now();
@@ -117,29 +119,73 @@ export class EventLog {
       this.budgets.set(device.id, b);
     }
     const rows: EventRow[] = [];
+    const newDedupKeys: string[] = [];
+    const journalLines: string[] = [];
+    const batchSeen = new Set<string>();
+    let duplicateCount = 0;
+    let projectedBudget = b.n;
+    let budgetExceededNow = false;
+    let seen = this.seenClientSeqs.get(device.id);
+    if (!seen) {
+      seen = new Set<string>();
+      this.seenClientSeqs.set(device.id, seen);
+    }
+    const hasPersistentDedup =
+      typeof (this.store as { hasEventDedup?: (d: string, k: string) => boolean }).hasEventDedup === "function"
+        ? (k: string) => (this.store as { hasEventDedup: (d: string, k: string) => boolean }).hasEventDedup(device.id, k)
+        : null;
     for (const raw of entries.slice(0, BATCH_MAX)) {
       if (!raw || typeof raw !== "object") continue;
       const e = raw as Record<string, unknown>;
       if (typeof e.msg !== "string" || !e.msg.trim()) continue;
-      if (b.n >= CLIENT_BUDGET) {
-        if (!b.noted) {
-          b.noted = true;
-          this.record({ kind: "log", level: "warn", msg: `${device.name} uploaded more than ${CLIENT_BUDGET} lines in 10 minutes; dropping the rest for now`, device: device.id });
-        }
+      const rawData = e.data && typeof e.data === "object" && !Array.isArray(e.data) ? (e.data as Record<string, unknown>) : undefined;
+      const runTag = typeof rawData?._run === "string" && rawData._run.length <= 48 ? rawData._run : "";
+      const seqNum = typeof rawData?._seq === "number" && Number.isSafeInteger(rawData._seq) && rawData._seq > 0 ? rawData._seq : 0;
+      const dedupKey = runTag && seqNum > 0 ? `${runTag}:${seqNum}` : "";
+      if (dedupKey && (seen.has(dedupKey) || batchSeen.has(dedupKey) || hasPersistentDedup?.(dedupKey))) {
+        // Idempotent retry after lost ACK (in-process or across restarts): acknowledge without duplicating.
+        duplicateCount += 1;
+        continue;
+      }
+      if (projectedBudget >= CLIENT_BUDGET) {
+        budgetExceededNow = true;
         break;
       }
-      b.n++;
+      projectedBudget += 1;
+      if (dedupKey) {
+        batchSeen.add(dedupKey);
+        newDedupKeys.push(dedupKey);
+      }
       const ts = typeof e.ts === "number" && Math.abs(e.ts - t) < 7 * 86_400_000 ? e.ts : t;
       const level = LEVELS.includes(e.level as LogLevel) ? (e.level as LogLevel) : "info";
       const kind = typeof e.kind === "string" && e.kind.trim() ? clipKind(e.kind) : "client";
       const msg = clipText(redact(e.msg.replace(/\s+/g, " ").trim()), MSG_MAX);
-      const data = e.data && typeof e.data === "object" && !Array.isArray(e.data) ? packData(e.data as Record<string, unknown>) : undefined;
-      rows.push({ ts, source: device.kind, device: device.id, kind, level, msg, data });
-      // Trouble on a phone or computer belongs in the journal too.
-      if (level === "warn" || level === "error") this.opts.journal?.(this.line({ kind: `${device.kind}.${kind}`, level, msg, data, device: device.id }));
+      const data = rawData ? packData(rawData) : undefined;
+      rows.push({ ts, source: device.kind, device: device.id, kind, level, msg, data, ...(dedupKey ? { dedupKey } : {}) });
+      if (level === "warn" || level === "error") {
+        journalLines.push(this.line({ kind: `${device.kind}.${kind}`, level, msg, data, device: device.id }));
+      }
     }
-    this.write(rows);
-    return rows.length;
+    // Commit rows to SQLite BEFORE updating dedup/budget state; propagate write errors honestly.
+    if (rows.length > 0) {
+      this.store.putEvents(rows);
+      this.sincePrune += rows.length;
+      if (this.sincePrune >= PRUNE_EVERY) this.prune();
+    }
+    b.n = projectedBudget;
+    for (const dedupKey of newDedupKeys) {
+      seen.add(dedupKey);
+      if (seen.size > MAX_DEDUP_KEYS_PER_DEVICE) {
+        const first = seen.values().next().value;
+        if (first !== undefined) seen.delete(first);
+      }
+    }
+    for (const line of journalLines) this.opts.journal?.(line);
+    if (budgetExceededNow && !b.noted) {
+      b.noted = true;
+      this.record({ kind: "log", level: "warn", msg: `${device.name} uploaded more than ${CLIENT_BUDGET} lines in 10 minutes; dropping the rest for now`, device: device.id });
+    }
+    return rows.length + duplicateCount;
   }
 
   query(q: EventQuery): LogEntry[] {

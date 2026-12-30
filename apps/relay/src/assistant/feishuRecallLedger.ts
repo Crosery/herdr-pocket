@@ -253,7 +253,8 @@ export function applyMessageRecallInTx(
   const newlyRedactedByThread = new Map<string, number>();
   for (const row of matchedRows) {
     affectedThreadSet.add(row.thread_id);
-    if (row.status_tag !== SOCIAL_PHONE_RECALLED_STATUS_TAG) {
+    if (row.status_tag !== SOCIAL_PHONE_RECALLED_STATUS_TAG &&
+      db.prepare("DELETE FROM social_phone_unread WHERE thread_id = ? AND message_id = ?").run(row.thread_id, row.id).changes) {
       newlyRedactedByThread.set(row.thread_id, (newlyRedactedByThread.get(row.thread_id) ?? 0) + 1);
     }
     db.prepare(

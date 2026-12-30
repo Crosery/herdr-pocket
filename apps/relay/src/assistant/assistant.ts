@@ -14,36 +14,40 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   ACP_CANCEL_RPC_TIMEOUT_MS,
   ACP_ZERO_STATE_CACHE_TTL_MS,
+  ASSISTANT_CLIENT_HISTORY_LIMIT,
   ASSISTANT_INITIAL_SYNC_LIMIT,
-  ASSISTANT_MEDIA_ASSET_ID_RE,
   ASSISTANT_MEMORY_LIMITS,
   CHANNEL_COALESCE_WINDOW_MS,
   CONNECTOR_SETUP_TOOL_NAME,
   HERDR_COMMANDS,
   INLINE_PROSE_DETAIL_MAX_ITEMS,
+  RELAY_ASSISTANT_SEND_CAPABILITIES,
   STATUS_INDICATOR_SKINS,
   TASK_SCHEDULED_TIME_RE,
   buildAutoFailoverCandidates,
   channelDisplayLabel,
   deriveMeaningfulDetailLabel,
   formatUserModelDisplayName,
-  isOpaqueProtocolSender,
+  isOpaqueProtocolSender, isPhoneConversationChannel, isPhoneConversationItem,
   isQuotaOrRateLimitErrorText,
   isValidCalendarDateKey,
   formatAssistantSourceDeviceContext,
   normalizeLiveAvatarRigConfig,
   normalizeOriginChannel,
   normalizeReachoutChannel,
+  formatAssistantReferenceMemosPrompt,
   normalizeStatusIndicatorSkin,
   normalizeSyncedAgentIconThemeId,
   normalizeSyncedAssistantCustomName,
   normalizeSyncedAvatarId,
   normalizeTeaHouseEnabled,
+  parseClientMessageId,
   resolveTaskExecutor,
   sanitizeAssistantBusyLabel,
   sanitizeAssistantOrigin,
   sanitizeDecisionBackendConfig,
   stripRedundantChannelPrefix,
+  validateAssistantUserText,
   verdictToAnchorStatus,
   type AcpHarnessInfoView,
   type AssistantCollapsibleDetail,
@@ -52,6 +56,8 @@ import {
   type AssistantOrigin,
   type AssistantOriginChannel,
   type AssistantReachoutChannel,
+  type AssistantStopResponse,
+  type AssistantStopTarget,
   type AssistantTriageTier,
   type ActionChainDiscoverResult,
   type ActionChainProbeResult, type ActionChainProbeRequest,
@@ -107,6 +113,12 @@ import {
   type WorkspaceTask,
   type WorkspaceTaskRecurrence,
 } from "@herdr-pocket/protocol";
+import { phoneActivityNotice, phoneIncidentKey } from "./phoneIncident.ts";
+import { PhoneAppTurn, isImReply, privatePhoneTool } from "./phoneAppTools.ts";
+import { executeChannelReply } from "./phoneChannelReply.ts";
+import { CHATUI_REPLY, cleanPhoneReply, draftPhoneReply, finalReplyInput, phonePartitionToken, phoneTurnIdentity } from "./phoneReply.ts";
+import { buildPhoneTeamTools } from "./phoneTeamTools.ts";
+import type { SocialPhoneService } from "./socialPhoneService.ts";
 import type { EventQuery, Store } from "../store.ts";
 import type { EventInput } from "../eventlog.ts";
 import { claimsDelivery, guardClaims, newFacts, type RunFacts } from "./guard.ts";
@@ -137,6 +149,8 @@ import {
   type AgentCompletionContext,
   type MatchedTaskCompletion,
 } from "./taskCompletion.ts";
+import { createSpaceRenameIndex, resolveSpaceAliasNames, scopeOpenCalendarTasksForAgent } from "./calendarCandidateScope.ts";
+import { readCalendarEvidence, sameCalendarSession } from "./calendarSessionEvidence.ts";
 import {
   disabledBuiltinToolMessage,
   executePluginTool,
@@ -182,9 +196,11 @@ import { timeZone, utcOffset, zoneName, zonedDateKey, zonedDateTimeToEpochMs } f
 import type { WebSearchConfig } from "./websearch.ts";
 import type { WorkspaceStore } from "./workspace.ts";
 import type { MemoryMeshStore } from "./memoryStore.ts";
+import type { AssistantMemoStore } from "./memoStore.ts";
 import { MemoryDistiller, isOwnerMemoryItem } from "./memoryDistiller.ts";
 import { emptyReflection, reflectOwnerEvidence, type ReflectionContext, type ReflectionResult } from "./memoryReflection.ts";
-import { DEFAULT_BUSY_MESSAGE_MODE, MAILBOX_MAX_TEXT_CHARS, SETTING_BUSY_MESSAGE_MODE, buildUserChatItem, createQueuedUserItem, normalizeBusyMessageMode, type MailboxChannel, type MailboxEntry, type TurnMailbox } from "./turnMailbox.ts";
+import { DEFAULT_BUSY_MESSAGE_MODE, MAILBOX_MAX_TEXT_CHARS, MailboxError, SETTING_BUSY_MESSAGE_MODE, buildUserChatItem, createQueuedUserItem, normalizeBusyMessageMode, type MailboxChannel, type MailboxEntry, type TurnMailbox } from "./turnMailbox.ts";
+import { AssistantSendLedger, resolveTargetedStop, type ActiveTurnIdentity } from "./sendIdempotency.ts";
 import { buildAssistantQueueListResponse, dispatchAssistantQueueAction, type AssistantQueueActionResponse, type AssistantQueueHttpContext } from "./queueHttp.ts";
 import { TurnSlots } from "./turnSlots.ts";
 import {
@@ -210,10 +226,9 @@ import {
   OwnerActivityTracker,
   inferPocketSurfaceFromDevice,
 } from "./ownerActivity.ts";
-import {
+import { collectAssistantOwnerOutreachConstraints } from "./ownerOutreachConstraints.ts"; import {
   SingleOutboundGateway,
   formatInlineAnchorLabel,
-  isStructuralGroupThreadId,
   redactOutboundSecrets,
   type OutboundAuditEntry,
   type OutboundChannelAdapter,
@@ -295,6 +310,7 @@ import {
   type TurnMemoryContext,
 } from "./promptCompiler.ts";
 import { explicitMemoryRequest, forgetAcrossStores, turnMemoryScopes, withActiveProject, canUseTurnMemory } from "./memoryPromptPolicy.ts";
+import { formatForgetUserFactOutput, formatRememberUserFactOutput, projectMemosForAiPrompt, recallAuthorizedMemosForTurn, recordAndFormatRecallToolOutput, reprojectRecallToolMessages, retireSupersededMemoForRemember, revokeMemoReferenceForForget, type RecallToolProjection } from "./memoRecall.ts";
 import {
   argSummary, buildCalendarTaskFromInput, buildQuietGoalProgressEvent, buildScheduledTaskPromptLines,
   CALENDAR_BRIEFING_FULL_BODY_MAX_CHARS, CALENDAR_NOTICE_BODY_MAX_CHARS, findPendingBlockedToolCall,
@@ -364,25 +380,6 @@ import {
 const SETTING_OUTBOUND_GATEWAY_LEDGER = "assistant_outbound_gateway_ledger_v1";
 const SETTING_PROMISE_LEDGER = "assistant_promise_ledger_v1";
 
-function inferReplyChatType(
-  toolName: string,
-  input: Record<string, unknown>,
-  threadId: string | undefined,
-  origin: AssistantOrigin | undefined,
-  targetChannel: "wechat" | "feishu" | "qq" | "wecom" | "dingtalk",
-): "dm" | "group" {
-  // Security-first priority: structural group indicators ALWAYS take precedence over
-  // caller-supplied chatType="dm" or isGroup=false (callers may never downgrade a group ID).
-  if (toolName === CHANNEL_REPLY_TOOL_MAP.feishu_group) return "group";
-  if (isStructuralGroupThreadId(threadId)) return "group";
-  if (input.chatType === "group" || input.isGroup === true) return "group";
-  if (origin && origin.channel === targetChannel && origin.chatType === "group") {
-    return "group";
-  }
-  if (input.chatType === "dm" || input.isGroup === false) return "dm";
-  return "dm";
-}
-
 export {
   buildScheduledTaskPromptLines, CALENDAR_BRIEFING_FULL_BODY_MAX_CHARS, findPendingBlockedToolCall,
   formatCalendarBriefingNoticeBody, formatUserFacingAssistantError, handlesFor, hasRecentAssistantBrowserHandoff,
@@ -424,8 +421,9 @@ export interface AssistantOptions {
   host: AssistantHost;
   /** Shared sealed calendar & sources workspace store. */
   workspace?: WorkspaceStore;
-  /** Cloud SQLite associative memory mesh store (defaults to store.memoryMesh()). */
+  /** Cloud SQLite associative memory mesh & verbatim phone memo stores. */
   memoryMesh?: MemoryMeshStore;
+  memoStore?: AssistantMemoStore;
   turnMailbox?: TurnMailbox;
   turnSlots?: TurnSlots;
   busyMessageMode?: AssistantBusyMessageMode;
@@ -451,6 +449,8 @@ export interface AssistantOptions {
   acp?: AssistantAcpConfig;
   subAssistant?: AssistantSubAssistantConfig;
   connectors?: AssistantConnectorConfig[];
+  /** A phone-backed relay never mirrors external conversations into the app workspace. */
+  getSocialPhone?: () => SocialPhoneService;
   /** Live enriched snapshot of all external IM connectors (aggregated from active bridge runtimes). */
   getSocialChannelSnapshots?: () => AssistantConnectorConfig[];
   /** Optional observer invoked when assistant executes external IM channel tools (pushes live social_phone_event frames). */
@@ -532,6 +532,7 @@ export interface Asker {
 
 /** One run of the model: what it is for and what it really did. */
 interface Turn {
+  appPhone?: PhoneAppTurn;
   pluginChat?: PluginChatTurn;
   image?: ImageChatTurn;
   outreach?: WakeOutreach;
@@ -549,6 +550,8 @@ interface Turn {
   sourceContext?: AssistantMemorySource;
   /** Memory IDs created/updated during this run (prevents duplicate fallback capture). */
   capturedMemoryIds: string[];
+  seenMemoVersions?: Map<string, number>;
+  recallToolProjections?: Map<string, RecallToolProjection>;
   /** Correlated Relay telemetry trace ID for end-to-end Relay → Hostd → Desktop tracing. */
   traceId?: string;
   /** Correlated long-horizon goal ID when executing in persistent or background goal mode. */
@@ -761,6 +764,7 @@ export class Assistant {
   private host: AssistantHost;
   private workspace?: WorkspaceStore;
   private memoryMesh: MemoryMeshStore;
+  private memoStore: AssistantMemoStore;
   private readonly memoryDistiller: MemoryDistiller;
   private attachments?: AssistantAttachmentStore;
   private pluginRuntime?: AssistantPluginRuntime;
@@ -771,6 +775,7 @@ export class Assistant {
   private activeCalendarTriggers = new Set<string>();
   private calendarScan?: { token: string; zone: string; nextDueAt: number };
   private openReconcilableCache?: { token: string; hasOpen: boolean };
+  private readonly spaceRenameIndex: ReturnType<typeof createSpaceRenameIndex>;
   private autoStrikeLedger = new Map<string, AutoStrikeLedgerEntry[]>();
   private lastReconciledSessionSig = new Map<string, string>();
   private inFlightReconcileAgentKeys = new Map<string, "l1" | "l2">();
@@ -807,13 +812,11 @@ export class Assistant {
   private wakeQuotaCooldownUntil = 0;
   private wakesRunning = 0;
   private wakeQueue: Array<() => void> = [];
+  private readonly phoneTurns = new Set<AbortController>();
   private activeWakeAborts = new Set<AbortController>();
-  private activeForegroundTurn: {
-    controller: AbortController;
-    kind: "chat" | "channel";
-    draftId: string;
-    stopReason?: ForegroundStopReason;
-  } | null = null;
+  private readonly sendLedger = new AssistantSendLedger();
+  private queuedTurnIdentity: ActiveTurnIdentity | null = null;
+  private activeForegroundTurn: { controller: AbortController; kind: "chat" | "channel"; draftId: string; userItemId?: string; userClientMessageId?: string; stopReason?: ForegroundStopReason } | null = null;
   private queuedTurnCancelled = false;
   readonly turnMailbox: TurnMailbox;
   readonly turnSlots: TurnSlots;
@@ -890,14 +893,17 @@ export class Assistant {
     this.store = opts.store;
     this.host = opts.host;
     this.workspace = opts.workspace;
+    this.spaceRenameIndex = this.workspace?.calendarIdentity?.index ?? createSpaceRenameIndex();
+    this.workspace?.calendarIdentity?.observe(this.host.agents(), this.now());
     this.memoryMesh = opts.memoryMesh ?? this.store.memoryMesh(undefined, { now: () => this.now() });
+    this.memoStore = opts.memoStore ?? this.store.memoStore({ now: () => this.now() });
     this.turnMailbox = opts.turnMailbox ?? this.store.turnMailbox(undefined, { now: () => this.now() });
     this.fiveLayer = createFiveLayerRuntime({
       store: this.store, sealer: opts.sealer, mailbox: this.turnMailbox, now: () => this.now(),
       getSubagentLlm: () => this.subLlm ?? this.llm,
       onMailboxWake: () => { if (!this.closed && !this.busy && !this.activeForegroundTurn) this.drainMailbox("main"); },
     });
-    const owner = { host: this.host, items: () => this.items };
+    const owner = { host: this.host, items: () => this.items, memoStore: this.memoStore };
     this.projectBots = new ProjectBotRuntime({
       store: this.store, now: () => this.now(), getAdvisorLlm: () => this.subLlm ?? this.llm,
       collaboration: { ...owner, publishAnswer: item => this.put(item),
@@ -909,6 +915,7 @@ export class Assistant {
           } }) },
     });
     this.fiveLayer.collabBots?.bind({ ...owner, runtime: this.projectBots });
+    this.memoStore.bindGenerationResolver((aid) => (aid.toLowerCase() === "main" ? null : (this.projectBots.store.collaboration.generation(aid) ?? null)), (aid, ex) => this.projectBots.store.hasRetiredGeneration(aid, ex));
     this.turnSlots = opts.turnSlots ?? new TurnSlots({ maxSlots: 1 + MAX_CONCURRENT_BACKGROUND_GOALS, reservedForegroundSlots: 1, now: () => this.now() });
     this.attachments = opts.attachments;
     this.pluginRuntime = opts.pluginRuntime;
@@ -920,13 +927,14 @@ export class Assistant {
     this.subAssistantConfig = opts.subAssistant;
     this.connectors = opts.connectors ?? [];
     this.name = opts.name ?? "小羊";
-    this.items = this.store.listAssistantItems<AssistantItem>(MAX_ITEMS);
+    this.items = this.store.listAssistantItems<AssistantItem>(MAX_ITEMS, opts.getSocialPhone ? item => !isPhoneConversationItem(item) : undefined);
+    this.sendLedger.hydrate(this.items);
     this.healInterruptedStreamingItems();
     this.reminders = this.store.listReminders<Reminder>();
     this.wakeBudget = new WakeBudgetGate({ now: () => this.now(), backgroundPerHour: opts.wakesPerHour, backgroundPerDay: opts.wakesPerDay });
     this.followThrough = new DelegatedFollowThroughStore(this.store, { now: () => this.now() });
     this.handoffCheckpoint = sanitizePersistedHandoffCheckpoint(
-      this.store.getSetting(HANDOFF_CHECKPOINT_SETTING_KEY),
+      this.store.getSetting(this.handoffKey()),
     );
     this.handoffEpoch = this.handoffCheckpoint?.epoch ?? (this.handoffCheckpoint ? 1 : 0);
     this.channelCoalescer = new ChannelIngressCoalescer<string>({
@@ -954,7 +962,7 @@ export class Assistant {
         this.store.putSetting(SETTING_OUTBOUND_GATEWAY_LEDGER, snapshot);
       },
       getBoundChannels: () => this.boundReachoutChannels(),
-      getOwnerActivity: () => this.getOwnerActivitySnapshot(),
+      getOwnerActivity: () => this.getOwnerActivitySnapshot(), getOwnerOutreachConstraints: () => collectAssistantOwnerOutreachConstraints({ structuredMemory: this.fiveLayer.structuredMemory, memoryMesh: this.memoryMesh, memoStore: this.memoStore, nowMs: this.now() }),
       activePocketDelayMs: opts.escalationWaveDelaysMs?.activePocketMs,
       awayWaveDelayMs: opts.escalationWaveDelaysMs?.awayWaveMs,
       adapters: {
@@ -989,7 +997,9 @@ export class Assistant {
         },
         ...(opts.outboundAdapters ?? {}),
       },
-      onEmitTimelineNotice: (notice) => {
+      onEmitTimelineNotice: (event) => {
+        const notice = opts.getSocialPhone ? phoneActivityNotice(event) : event;
+        if (!notice) return;
         this.store.putNotice(notice.id, notice.ts, notice);
         this.put({
           id: `item-${notice.id}`,
@@ -1019,25 +1029,28 @@ export class Assistant {
         this.put(mirrored);
       },
       onUpdateNoticeAck: (incidentKey, ack) => {
+        const projected = phoneIncidentKey(incidentKey);
         const windowStart = Math.max(0, this.items.length - ASSISTANT_INITIAL_SYNC_LIMIT);
+        const liveCacheStart = Math.max(0, this.items.length - ASSISTANT_CLIENT_HISTORY_LIMIT);
         const ackPatch = { acknowledged: true, acknowledgedAt: ack.acknowledgedAt, acknowledgedBy: ack.acknowledgedBy };
+        const matchedIndices: number[] = [];
+        let hasInWindowMatch = false;
         for (let idx = 0; idx < this.items.length; idx += 1) {
           const it = this.items[idx]!;
           if (it.acknowledged && (!it.notice || it.notice.acknowledged)) continue;
-          const matchesNotice = Boolean(
-            it.notice &&
-              (it.notice.incidentKey === incidentKey || it.notice.dedupKey === incidentKey || it.incidentKey === incidentKey),
-          );
-          const matchesOrdinaryItem = !it.notice && it.incidentKey === incidentKey;
-          if (!matchesNotice && !matchesOrdinaryItem) continue;
-          const broadcast = idx >= windowStart;
-          if (matchesNotice && it.notice) {
+          const matchesNotice = Boolean(it.notice && (it.notice.incidentKey === incidentKey || it.notice.dedupKey === incidentKey || it.incidentKey === incidentKey || it.notice.incidentKey === projected));
+          if (!matchesNotice && (it.notice || it.incidentKey !== incidentKey)) continue;
+          matchedIndices.push(idx);
+          if (idx >= windowStart) hasInWindowMatch = true;
+        }
+        for (const idx of matchedIndices) {
+          const it = this.items[idx]!;
+          const broadcast = idx >= windowStart || (!hasInWindowMatch && idx >= liveCacheStart);
+          if (it.notice) {
             const updatedNotice: Notice = { ...it.notice, ...ackPatch };
             this.store.putNotice(updatedNotice.id, updatedNotice.ts, updatedNotice);
             this.put({ ...it, notice: updatedNotice, ...ackPatch }, broadcast);
-          } else {
-            this.put({ ...it, ...ackPatch }, broadcast);
-          }
+          } else this.put({ ...it, ...ackPatch }, broadcast);
         }
       },
       onLog: (level, msg, data) => {
@@ -1141,6 +1154,12 @@ export class Assistant {
   setSideSourceJudge(judge: ((input: SideInboundSourceInput) => Promise<SideInboundSourceDecision | null>) | undefined): void { this.sideSourceJudge = judge; }
   setConnectorSetupFlow(flow: ConnectorSetupFlow | undefined): void { this.connectorSetupFlow = flow; }
   findItemById(id: string): AssistantItem | undefined { return this.items.find((x) => x.id === id); }
+  findUserItemByClientMessageId(clientMessageId: string): AssistantItem | undefined {
+    const delivered = this.sendLedger.findDeliveredItem(clientMessageId, this.items);
+    if (delivered) return delivered;
+    const queued = this.turnMailbox.findBySaveHash("main", clientMessageId);
+    return queued ? createQueuedUserItem(queued) : undefined;
+  }
   upsertConnectorSetupCardItem(item: AssistantItem): AssistantItem { return this.put(item); }
   broadcastConnectorReady(event: ConnectorReadyEvent, item?: AssistantItem): void {
     this.host.toViewers({ type: "connector_ready", event });
@@ -1218,13 +1237,14 @@ export class Assistant {
       onResolved?: (device: Device, cfg: AssistantAcpConfig) => void;
     },
   ): Llm | undefined {
+    const phone = sessionKey.startsWith("assistant:phone:");
     const explicitConfig = opts?.acpConfigOverride;
     const activeConfig = explicitConfig ?? (this.executionMode === "acp" ? this.acpConfig : undefined);
     if (!activeConfig?.harness) return undefined;
     const resolveConfig = (): AssistantAcpConfig | undefined => {
       const base = explicitConfig ?? (this.executionMode === "acp" ? this.acpConfig : undefined);
       if (!base?.harness) return undefined;
-      let next = base;
+      let next = phone ? {...base, permissionMode:"ask" as const, fallbacks:[],fallbackToModel:false} : base;
       if (opts?.permissionModeOverride && next.permissionMode !== opts.permissionModeOverride) {
         next = { ...next, permissionMode: opts.permissionModeOverride };
       }
@@ -1249,24 +1269,25 @@ export class Assistant {
         return destination;
       },
       currentOwner: (device, cfg) => route.valid(device, cfg, resolveConfig()),
-      callAcpPrompt: (deviceId, params, rpcTimeoutMs) => this.ask(deviceId, "acp.prompt", params, rpcTimeoutMs),
+      callAcpPrompt: (deviceId, params, rpcTimeoutMs) => this.ask(deviceId, "acp.prompt", phone
+        ? {...params,disableNativeTools:true,forceNewSession:true} : params, rpcTimeoutMs),
       callAcpCancel: (deviceId, params, rpcTimeoutMs) =>
         this.ask(deviceId, "acp.cancel", params, rpcTimeoutMs ?? ACP_CANCEL_RPC_TIMEOUT_MS),
       registerStream: opts?.lightweight ? undefined : this.registerAcpStream,
-      hasStatefulSession: opts?.lightweight
+      hasStatefulSession: phone || opts?.lightweight
         ? undefined
         : (deviceId, sk, harness) => this.statefulAcpSessions.has(`${deviceId}:${sk}:${harness}`),
-      markStatefulSession: opts?.lightweight
+      markStatefulSession: phone || opts?.lightweight
         ? undefined
         : (deviceId, sk, harness) => {
             this.statefulAcpSessions.add(`${deviceId}:${sk}:${harness}`);
           },
-      clearStatefulSession: opts?.lightweight
+      clearStatefulSession: phone || opts?.lightweight
         ? undefined
         : (deviceId, sk, harness) => {
             this.statefulAcpSessions.delete(`${deviceId}:${sk}:${harness}`);
           },
-      consumeClearCooldown: opts?.lightweight
+      consumeClearCooldown: phone || opts?.lightweight
         ? undefined
         : () => {
             if (!this.acpCooldownResetPending) return false;
@@ -1274,7 +1295,7 @@ export class Assistant {
             return true;
           },
       ...(opts?.senderDeviceContext ? { senderDeviceContext: opts.senderDeviceContext } : {}),
-      isAutoFailoverEnabled: () => this.autoFailover,
+      isAutoFailoverEnabled: () => !phone && this.autoFailover,
       resolveAutoFallbacks: async (deviceId, primaryHarness) => {
         const cached = route.directory(deviceId) ?? this.host.acpHarnesses?.(deviceId);
         const harnesses =
@@ -1299,7 +1320,8 @@ export class Assistant {
     });
   }
 
-  getSubAssistantRuntime(): { llm?: Llm; config?: AssistantSubAssistantConfig } {
+  getSubAssistantRuntime(phonePartition?: string): { llm?: Llm; config?: AssistantSubAssistantConfig } {
+    const session = phonePartition ? "assistant:phone:judge:" + phonePartitionToken(phonePartition) : ACP_SUB_ASSISTANT_SESSION_KEY;
     // Priority:
     // 1. User-selected dedicated sub-assistant model (`this.subLlm`)
     // 2. Active ACP engine (`assistant:sub`, concurrent & isolated from `assistant:main`, following the exact same active harness+model+effort)
@@ -1309,9 +1331,9 @@ export class Assistant {
       return { llm: this.subLlm, config: this.subAssistantConfig };
     }
     if (this.executionMode === "acp" && this.acpConfig?.harness) {
-      const acpSub = this.createAcpLlmForSession(ACP_SUB_ASSISTANT_SESSION_KEY, {
+      const acpSub = this.createAcpLlmForSession(session, {
         lightweight: true,
-        permissionModeOverride: this.acpConfig.permissionMode === "ask" ? "ask" : "auto",
+        permissionModeOverride: phonePartition || this.acpConfig.permissionMode === "ask" ? "ask" : "auto",
         fallbackLlm: this.llm,
       });
       if (acpSub) {
@@ -1319,10 +1341,10 @@ export class Assistant {
       }
     }
     if (!this.llm && this.zeroStateAcpCache?.config?.harness) {
-      const zeroSub = this.createAcpLlmForSession(ACP_SUB_ASSISTANT_SESSION_KEY, {
+      const zeroSub = this.createAcpLlmForSession(session, {
         acpConfigOverride: this.zeroStateAcpCache.config,
         lightweight: true,
-        permissionModeOverride: "auto",
+        permissionModeOverride: phonePartition ? "ask" : "auto",
       });
       if (zeroSub) {
         return { llm: zeroSub, config: this.subAssistantConfig };
@@ -1726,6 +1748,7 @@ export class Assistant {
     }
     this.activeGoals.clear();
     this.channelCoalescer.close();
+    for (const ctrl of this.phoneTurns) ctrl.abort();
     this.scheduledRetry.close();
     this.outboundGateway.close();
     this.projectBots.collaboration.close();
@@ -1753,8 +1776,10 @@ export class Assistant {
     incidentKey: string,
     meta: { channel?: AssistantOriginChannel; actor?: string } = {},
   ): { acknowledged: boolean; stoppedTimers: number; incidentKey: string } {
-    this.proactiveSeam.recordOwnerResolution({ surface: (meta.channel ?? "app") as never, resolutionKind: "acked", actor: meta.actor, incidentKey });
-    return this.outboundGateway.acknowledge(incidentKey, { channel: meta.channel ?? "app", actor: meta.actor });
+    const key = incidentKey.startsWith("phone-incident:")
+      ? this.outboundGateway.activeIncidentKeys().find(id => phoneIncidentKey(id) === incidentKey) ?? incidentKey : incidentKey;
+    this.proactiveSeam.recordOwnerResolution({ surface: (meta.channel ?? "app") as never, resolutionKind: "acked", actor: meta.actor, incidentKey:key });
+    return {...this.outboundGateway.acknowledge(key, { channel: meta.channel ?? "app", actor: meta.actor }),incidentKey};
   }
 
   /** Returns the audited outbound gateway dispatch log (for telemetry and verification). */
@@ -1818,6 +1843,7 @@ export class Assistant {
       reminders: [...this.reminders].sort((a, b) => (a.dueAt ?? Infinity) - (b.dueAt ?? Infinity)),
       settings: this.settings(),
       memorySummary: this.memoryMesh.summary(this.now()),
+      sendCapabilities: RELAY_ASSISTANT_SEND_CAPABILITIES,
     };
   }
 
@@ -2037,13 +2063,18 @@ export class Assistant {
     return built.block;
   }
 
-  private buildUserMemoryPrompt(currentQuery: string, recordRecall: boolean, occasion?: string, scopes?: readonly string[]): { block: string; stableCoreBlock: string; dynamicRecalledBlock: string; memoryContext: TurnMemoryContext } {
+  private buildUserMemoryPrompt(currentQuery: string, recordRecall: boolean, occasion?: string, scopes?: readonly string[], seenMemoVersions?: Map<string, number>): { block: string; stableCoreBlock: string; dynamicRecalledBlock: string; memoryContext: TurnMemoryContext } {
     const built = buildSplitUserMemoryPrompt({
       memoryMesh: this.memoryMesh, nowMs: this.now(), currentQuery, recordRecall, occasion, cachedCore: this.coreMemoryPromptCache, scopes, structuredMemory: this.fiveLayer.structuredMemory,
       onTelemetry: (data) => { this.event({ kind: "assistant.memory", level: "info", msg: "memory prompt injection", data }); },
     });
     this.coreMemoryPromptCache = built.nextCache;
-    return built;
+    const isOwnerTurn = !scopes || scopes.some((s) => s === "global" || s.startsWith("project:"));
+    const projectScope = scopes?.find((s) => s.startsWith("project:"))?.slice("project:".length) ?? null;
+    const refMemos = isOwnerTurn ? this.memoStore.listReferenceableForAssistant({ assistantId: "main", projectId: projectScope, nowMs: this.now(), isExternalGroup: false, speakerRole: "owner", query: currentQuery }) : [];
+    if (seenMemoVersions) for (const m of refMemos) if (!seenMemoVersions.has(m.id)) seenMemoVersions.set(m.id, m.version);
+    const memoBlock = refMemos.length ? formatAssistantReferenceMemosPrompt(projectMemosForAiPrompt(this.memoStore, refMemos), { query: currentQuery }) : "";
+    return memoBlock ? { ...built, dynamicRecalledBlock: [built.dynamicRecalledBlock, memoBlock].filter(Boolean).join("\n\n"), block: [built.block, memoBlock].filter(Boolean).join("\n\n") } : built;
   }
 
   settings(): AssistantSettings {
@@ -2328,6 +2359,7 @@ export class Assistant {
     this.pendingMailboxEntryId = null; this.pendingInternalWakePrompt = null; this.pendingResumeEntry = null; this.askers = [];
     this.turnMailbox.clearChannel("main");
     this.stopActiveTurn("thread_cleared");
+    this.sendLedger.clear(); this.queuedTurnIdentity = null;
     this.items = [];
     this.statefulAcpSessions.clear();
     this.clearHandoffCheckpoint();
@@ -2354,17 +2386,20 @@ export class Assistant {
     }
   }
 
+  // Legacy checkpoints may summarize messages whose original rows have already rolled out.
+  private handoffKey() { return this.opts.getSocialPhone ? HANDOFF_CHECKPOINT_SETTING_KEY + "_app" : HANDOFF_CHECKPOINT_SETTING_KEY; }
+
   private saveHandoffCheckpoint(checkpoint: PersistedHandoffCheckpoint): void {
     this.handoffCheckpoint = checkpoint;
     if (typeof checkpoint.epoch === "number" && checkpoint.epoch > this.handoffEpoch) {
       this.handoffEpoch = checkpoint.epoch;
     }
-    this.store.putSetting(HANDOFF_CHECKPOINT_SETTING_KEY, checkpoint);
+    this.store.putSetting(this.handoffKey(), checkpoint);
   }
 
   private clearHandoffCheckpoint(): void {
     this.handoffCheckpoint = null;
-    this.store.putSetting(HANDOFF_CHECKPOINT_SETTING_KEY, null);
+    this.store.putSetting(this.handoffKey(), null);
   }
 
   cancelReminder(id: string, opts?: { preserveCommitment?: boolean }): boolean {
@@ -2381,6 +2416,7 @@ export class Assistant {
 
   /** Adds or replaces an item and tells every phone. */
   private put(item: AssistantItem, broadcast = true, persistNow = true): AssistantItem {
+    if (this.opts.getSocialPhone && isPhoneConversationItem(item)) return item;
     const i = this.items.findIndex((x) => x.id === item.id);
     if (i >= 0) {
       const moved = this.items[i]!.ts !== item.ts;
@@ -2442,7 +2478,7 @@ export class Assistant {
       onSteerNowEntry: (entry: MailboxEntry) => {
         this.preemptBackgroundWakes(); if (this.activeForegroundTurn) this.stopActiveTurn("user_steered");
         if (this.pendingMailboxEntryId && this.pendingMailboxEntryId !== entry.id) { if (this.items.some((x) => x.id === this.pendingMailboxEntryId)) this.turnMailbox.settleInFlight(this.pendingMailboxEntryId); else this.turnMailbox.requeue(this.pendingMailboxEntryId); }
-        return this.dispatchUserChat(entry.text, entry.asker, entry.sourceDevice, entry.attachments, entry.id);
+        return this.dispatchUserChat(entry.text, entry.asker, entry.sourceDevice, entry.attachments, entry.id, entry.clientMessageId);
       },
     };
   }
@@ -2455,17 +2491,21 @@ export class Assistant {
     return this.put({ id: newId("sp"), ts: this.now(), role: "user", text: body, ...(input.actor ? { by: input.actor } : {}), via: "text" });
   }
 
-  private dispatchUserChat(text: string, from?: Asker, sourceDevice?: AssistantSourceDevice, attachments?: AssistantItemAttachment[], mailboxEntryId?: string): AssistantItem {
+  private dispatchUserChat(text: string, from?: Asker, sourceDevice?: AssistantSourceDevice, attachments?: AssistantItemAttachment[], mailboxEntryId?: string, clientMessageId?: string): AssistantItem {
+    const check = validateAssistantUserText(text, { maxChars: MAILBOX_MAX_TEXT_CHARS, trim: false });
+    if (!check.ok) throw new MailboxError(400, check.code, check.message);
     this.queuedTurnCancelled = false; if (mailboxEntryId) this.pendingMailboxEntryId = mailboxEntryId;
     this.ownerActivity.record({ surface: inferPocketSurfaceFromDevice(sourceDevice ? { platform: sourceDevice.viewerPlatform, name: sourceDevice.viewerDeviceName } : undefined), kind: "chat_send", label: "助理对话", deviceId: sourceDevice?.viewerDeviceId ?? from?.id, deviceName: sourceDevice?.viewerDeviceName ?? from?.name });
     this.outboundGateway.acknowledgeFromOwnerActivity({ channel: "app", actor: from?.name, text: text || (attachments ? `[附带 ${attachments.length} 张图片]` : "") });
-    const item = this.put(buildUserChatItem(mailboxEntryId ?? newId("u"), this.now(), text, from, sourceDevice, attachments));
+    const item = this.put(buildUserChatItem(mailboxEntryId ?? newId("u"), this.now(), text, from, sourceDevice, attachments, clientMessageId));
+    this.sendLedger.recordDelivered(clientMessageId, item.id);
     const routed = !attachments?.length && !parseProjectRequest(text) ? this.projectBots.tryRouteMainAssistantMessage(text) : null;
     if (routed) {
       this.put({ id: newId("pb"), ts: this.now() + 1, role: "assistant", text: routed.receiptText, incidentKey: routed.proxyMarker, via: "text" });
       if (mailboxEntryId) { this.turnMailbox.settleInFlight(mailboxEntryId); this.pendingMailboxEntryId = null; }
       return item;
     }
+    this.queuedTurnIdentity = { userItemId: item.id, ...(clientMessageId ? { userClientMessageId: clientMessageId } : {}) };
     if (from) this.askers.push(from.name); this.schedule(); return item;
   }
   private drainFollowThroughMailbox(): void {
@@ -2496,7 +2536,7 @@ export class Assistant {
       this.queuedTurnCancelled = false; this.pendingMailboxEntryId = entry.id; this.pendingResumeEntry = entry; this.schedule(); return true;
     }
     if (entry.meta?.internalSystemWake === true) { this.queuedTurnCancelled = false; this.pendingMailboxEntryId = entry.id; this.pendingInternalWakePrompt = entry.text; this.schedule(); return true; }
-    this.dispatchUserChat(entry.text, entry.asker, entry.sourceDevice, entry.attachments, entry.id); return true;
+    this.dispatchUserChat(entry.text, entry.asker, entry.sourceDevice, entry.attachments, entry.id, entry.clientMessageId); return true;
   }
 
   // -------------------------------------------------------------------------
@@ -2517,35 +2557,21 @@ export class Assistant {
    * (`actionChain.cancel`), and aborts waiting on `cu.act`/`browser.act` WITHOUT calling `cu.stop`
    * so OpenCU's `stoppedPermanent` latch is never poisoned.
    */
-  stopActiveTurn(reason: ForegroundStopReason = "user_stopped"): {
-    stopped: boolean;
-    hadActiveTurn: boolean;
-  } {
+  stopActiveTurn(reason: ForegroundStopReason = "user_stopped", target?: AssistantStopTarget): AssistantStopResponse {
     const active = this.activeForegroundTurn;
     const isHardStop = reason === "user_stopped" || reason === "thread_cleared" || reason === "server_shutdown";
-    if (isHardStop && this.queued) this.queuedTurnCancelled = true;
+    const resolved = resolveTargetedStop({ target, active, queued: this.queued, queuedIdentity: this.queuedTurnIdentity, items: this.items, ledger: this.sendLedger, nowMs: this.now(), cancelQueuedByClientId: (cid) => this.turnMailbox.cancelQueuedByClientMessageId(cid) });
+    if (resolved.action === "return") return resolved.response;
+    if (resolved.action === "cancel_queued") { this.queuedTurnCancelled = true; this.queuedTurnIdentity = null; if (isHardStop && this.busy && !active) this.setBusy(false); return { stopped: true, hadActiveTurn: false, matched: true }; }
+    if (isHardStop && this.queued) { this.queuedTurnCancelled = true; this.queuedTurnIdentity = null; }
     if (isHardStop) { this.pendingInternalWakePrompt = null; this.pendingResumeEntry = null; this.askers = []; }
     if (isHardStop && this.pendingMailboxEntryId) { const id = this.pendingMailboxEntryId; this.pendingMailboxEntryId = null; this.turnMailbox.settleInFlight(id, reason); }
-    if (!active) {
-      if (isHardStop && this.busy) {
-        this.setBusy(false);
-      }
-      return { stopped: false, hadActiveTurn: false };
-    }
+    if (!active) { if (isHardStop && this.busy) this.setBusy(false); return { stopped: false, hadActiveTurn: false }; }
     active.stopReason = reason;
-    if (!active.controller.signal.aborted) {
-      active.controller.abort(reason);
-    }
-    if (isHardStop) {
-      this.setBusy(false);
-    }
-    this.event({
-      kind: "assistant.turn",
-      level: "info",
-      msg: `foreground turn ${active.kind}(${active.draftId}) interrupted (${reason})`,
-      data: { reason, kind: active.kind, draftId: active.draftId },
-    });
-    return { stopped: true, hadActiveTurn: true };
+    if (!active.controller.signal.aborted) active.controller.abort(reason);
+    if (isHardStop) this.setBusy(false);
+    this.event({ kind: "assistant.turn", level: "info", msg: `foreground turn ${active.kind}(${active.draftId}) interrupted (${reason})`, data: { reason, kind: active.kind, draftId: active.draftId } });
+    return { stopped: true, hadActiveTurn: true, ...(target ? { matched: true } : {}) };
   }
 
   /**
@@ -2660,12 +2686,26 @@ export class Assistant {
   }
 
   /** A typed (or image-attached) message: steers by default, or queues non-destructively in `"queue"` mode. */
-  say(text: string, from?: Asker, sourceDevice?: AssistantSourceDevice, attachments?: AssistantItemAttachment[], opts?: { busyMode?: AssistantBusyMessageMode; saveHash?: string; channel?: string }): AssistantItem {
-    const cleanText = text.slice(0, MAILBOX_MAX_TEXT_CHARS);
+  say(text: string, from?: Asker, sourceDevice?: AssistantSourceDevice, attachments?: AssistantItemAttachment[], opts?: { busyMode?: AssistantBusyMessageMode; saveHash?: string; channel?: string; clientMessageId?: string }): AssistantItem {
+    const textCheck = validateAssistantUserText(text, { maxChars: MAILBOX_MAX_TEXT_CHARS, trim: false });
+    if (!textCheck.ok) throw new MailboxError(400, textCheck.code, textCheck.message);
+    const cidCheck = parseClientMessageId(opts?.clientMessageId);
+    if (!cidCheck.ok) throw new MailboxError(400, "bad_request", cidCheck.message);
+    const cleanText = textCheck.text, clientMessageId = cidCheck.value;
     const cleanAttachments = attachments?.length ? attachments.map((a) => ({ ...a })) : undefined;
+    if (clientMessageId) {
+      const existing = this.findUserItemByClientMessageId(clientMessageId);
+      if (existing) return existing;
+      if (this.sendLedger.consumeCancelled(clientMessageId, this.now())) {
+        const stoppedItem = this.put({ ...buildUserChatItem(newId("u"), this.now(), cleanText, from, sourceDevice, cleanAttachments, clientMessageId), stopped: true });
+        this.sendLedger.recordDelivered(clientMessageId, stoppedItem.id);
+        if (!this.activeForegroundTurn && !this.queued && this.busy) this.setBusy(false);
+        return stoppedItem;
+      }
+    }
     const ch = opts?.channel;
     if ((opts?.busyMode ?? this.busyMessageMode()) === "queue" && (this.activeForegroundTurn !== null || this.busy || this.queued || this.turnMailbox.isPaused(ch) || Boolean(opts?.saveHash) || (ch !== undefined && ch !== "main"))) {
-      const enq = this.turnMailbox.enqueue({ channel: ch, text: cleanText, saveHash: opts?.saveHash, asker: from, sourceDevice, attachments: cleanAttachments });
+      const enq = this.turnMailbox.enqueue({ channel: ch, text: cleanText, saveHash: opts?.saveHash ?? clientMessageId, clientMessageId, asker: from, sourceDevice, attachments: cleanAttachments });
       const pausedMain = enq.entry.channel === "main" && this.turnMailbox.isPaused("main");
       if (!enq.deduplicated && enq.entry.channel === "main" && !pausedMain && !this.busy && !this.activeForegroundTurn) this.drainMailbox("main");
       else if ((pausedMain || enq.entry.channel !== "main") && !this.busy && !this.activeForegroundTurn) this.host.toViewers({ type: "assistant_busy", busy: false });
@@ -2673,7 +2713,7 @@ export class Assistant {
     }
     this.preemptBackgroundWakes();
     if (this.activeForegroundTurn) this.stopActiveTurn("user_steered");
-    return this.dispatchUserChat(cleanText, from, sourceDevice, cleanAttachments);
+    return this.dispatchUserChat(cleanText, from, sourceDevice, cleanAttachments, undefined, clientMessageId);
   }
 
   /**
@@ -2690,6 +2730,9 @@ export class Assistant {
     flushImmediately?: boolean;
     bypassSideJudge?: boolean;
     priorPartitionContext?: BoundedChannelContext;
+    phoneActive?: () => boolean;
+    phoneConsultAllowed?: () => boolean;
+    phoneSignal?:AbortSignal;
   }): Promise<{
     handled: boolean;
     suppressed: boolean;
@@ -2703,6 +2746,10 @@ export class Assistant {
       channel: normalizeOriginChannel(req.origin.channel),
       chatType: req.origin.chatType ?? "dm",
     };
+    if (this.opts.getSocialPhone && cleanOrigin.channel === "app" && isPhoneConversationChannel(req.origin.channel)) {
+      return {handled:false,suppressed:true,coalescedParts:1,reply:"",ackedIncidents:[],
+        triage:classifyTriageEvent({text:req.text, origin:cleanOrigin})};
+    }
     const urgencySignals = extractUrgencySignals(req.text, cleanOrigin);
     const enrichedOrigin: AssistantOrigin = {
       ...cleanOrigin,
@@ -2769,7 +2816,7 @@ export class Assistant {
         origin: enrichedOrigin,
         coalesceWindowMs: req.coalesceWindowMs,
         flushImmediately: req.flushImmediately ?? initialTriage.tier === 2,
-        handlerKey: "ingest_channel_message",
+        handlerKey: "ingest_channel_message", partitionId: req.priorPartitionContext?.partitionId,
         senderRole: req.senderRole,
         isMentioned: req.isMentioned,
       },
@@ -2789,7 +2836,7 @@ export class Assistant {
         // Layer 1 (SideAssistant autonomous multi-source judge) for non-owner / group / Tea House / external sources.
         // Owner direct DMs (Layer 0) skip this step completely with <5ms overhead and go straight to Main Assistant.
         if (!mergedLayer0OwnerDm && !req.bypassSideJudge && this.sideSourceJudge) {
-          const isExternalOrTea = mergedSenderRole !== "owner" || merged.origin.channel === "tea";
+          const isExternalOrTea = mergedSenderRole !== "owner" || merged.origin.channel === "tea" || Boolean(this.opts.getSocialPhone);
           const atlas = isExternalOrTea ? null : this.buildCurrentSourceAtlas();
           const judgeDecision = await this.sideSourceJudge({
             text: merged.text, origin: merged.origin, senderRole: mergedSenderRole, isMentioned: mergedIsMentioned,
@@ -2815,6 +2862,7 @@ export class Assistant {
                 senderRole: mergedSenderRole, isMentioned: mergedIsMentioned,
               });
               if (fastGate.allowed) {
+                if (this.opts.getSocialPhone || req.priorPartitionContext) return cleanPhoneReply(judgeDecision.replyText, merged.origin);
                 return merged.origin.channel === "tea"
                   ? redactTeaConsultSecrets(redactOutboundSecrets(judgeDecision.replyText))
                   : redactOutboundSecrets(judgeDecision.replyText);
@@ -2823,7 +2871,7 @@ export class Assistant {
           } else if (mergedTriage.tier === 0 && mergedTriage.suppressQuietly && mergedSenderRole !== "owner") {
             return "";
           }
-        } else if (mergedTriage.tier === 0 && mergedTriage.suppressQuietly && mergedSenderRole !== "owner") {
+        } else if (mergedTriage.tier === 0 && mergedTriage.suppressQuietly && mergedSenderRole !== "owner" && !(req.bypassSideJudge && mergedIsMentioned)) {
           return "";
         }
 
@@ -2841,9 +2889,10 @@ export class Assistant {
           channel: merged.origin.channelLabel || channelDisplayLabel(merged.origin.channel),
           ...(merged.origin.sender && !(mergedSenderRole === "owner" && merged.origin.chatType === "dm") ? { senderLabel: merged.origin.sender } : {}),
           text: merged.text, connectorId: merged.origin.connectorId, origin: merged.origin,
-          triage: effectiveTriage, senderRole: mergedSenderRole,
+          triage: effectiveTriage, senderRole: mergedSenderRole, phoneActive: req.phoneActive, phoneConsultAllowed:req.phoneConsultAllowed, phoneSignal:req.phoneSignal,
           partitionBoundary: this.channelBoundary.toThreadScope(boundedCtx, { currentInbound: { text: merged.text, origin: merged.origin, createdAt: this.now() } }),
         });
+        if (boundedCtx.authoritative) return reply; // Only the phone store can attest a delivery.
         this.channelBoundary.recordTurn({ partitionKey: boundedCtx.partitionKey, role: "contact", text: merged.text, senderName: merged.origin.sender, senderId: merged.origin.senderId, externalMessageId: merged.origin.externalMessageId, createdAt: this.now() });
         if (reply.trim()) this.channelBoundary.recordTurn({ partitionKey: boundedCtx.partitionKey, role: "assistant", text: reply, createdAt: this.now() });
         return reply;
@@ -2932,16 +2981,17 @@ export class Assistant {
     triage?: TriageAssessment;
     senderRole?: "owner" | "external" | "system";
     partitionBoundary?: ChannelPartitionThreadScope;
+    phoneActive?: () => boolean;
+    phoneConsultAllowed?: () => boolean;
+    phoneSignal?:AbortSignal;
   }): Promise<string> {
     if (this.closed) return "";
     const clean = req.text.trim().slice(0, 4000);
     if (!clean) return "";
     if (parseProjectRequest(clean)) return "涉及协作助理，请从已配对的应用直接操作。";
-    this.preemptBackgroundWakes();
-    // Cross-channel / cross-contact inbound turns MUST queue FIFO on `this.chain` rather than
-    // globally aborting an in-flight turn from another channel or conversation (`user_steered`).
     const label = req.channel.trim() || "连接";
     const resolvedChannel = normalizeOriginChannel(req.origin?.channel ?? label);
+    if (this.opts.getSocialPhone && resolvedChannel === "app" && isPhoneConversationChannel(req.origin?.channel ?? label)) return "";
     const resolvedChatType = req.origin?.chatType ?? "dm";
     const isOwnerDm = req.senderRole === "owner" && resolvedChatType === "dm";
     const candidateSender = isOwnerDm ? undefined : (req.origin?.sender ?? req.senderLabel);
@@ -2970,6 +3020,36 @@ export class Assistant {
       channelLabel: label,
       direction: "inbound",
     };
+    if (isPhoneConversationChannel(resolvedChannel) && (this.opts.getSocialPhone || req.partitionBoundary?.boundedContext?.authoritative)) {
+      const boundary = req.partitionBoundary ?? this.channelBoundary.toThreadScope(this.channelBoundary.prepareInboundContext({
+        channel: resolvedChannel, connectorId: turnOrigin.connectorId, roomId: turnOrigin.threadId, senderId: turnOrigin.senderId,
+        senderRole: req.senderRole, chatType: turnOrigin.chatType, excludeExternalMessageId: turnOrigin.externalMessageId,
+      }), {currentInbound:{text:cleanBody, origin:turnOrigin}});
+      const ctrl = new AbortController();
+      const signal = req.phoneSignal ? AbortSignal.any([ctrl.signal,req.phoneSignal]) : ctrl.signal;
+      this.phoneTurns.add(ctrl);
+      try {
+        if (req.phoneActive && !req.phoneActive()) return "";
+        const { partitionId, turnId } = phoneTurnIdentity(boundary, turnOrigin);
+        const authorized = () => !this.closed && !signal.aborted && req.phoneActive?.() !== false && !!req.phoneConsultAllowed?.();
+        const team = authorized() && this.projectBots.collaboration.store.phoneTeam.contactsForMain().some(c => c.enabled)
+          ? buildPhoneTeamTools(this.projectBots.collaboration, {
+            assistantId:"main", source:"phone", partitionId, turnId, signal,
+            authorized, originalText:cleanBody, forbiddenIds:[turnOrigin.connectorId,turnOrigin.senderId,turnOrigin.threadId,turnOrigin.externalMessageId].filter((s): s is string => !!s),
+          }) : undefined;
+        const llm = this.executionMode === "acp" && this.acpConfig?.harness
+          ? this.createAcpLlmForSession("assistant:phone:" + partitionId, { permissionModeOverride:"ask", fallbackLlm:this.llm })
+          : this.llm;
+        if (!llm) throw new Error("phone_model_unavailable");
+        return await draftPhoneReply({
+          assistantName:this.name, llm, origin:turnOrigin, boundary, partitionId, signal, team, maxTokens:TEXT_MAX_OUTPUT_TOKENS,
+        });
+      } catch (err) {
+        if (signal.aborted || this.closed) return "";
+        throw err;
+      } finally { this.phoneTurns.delete(ctrl); }
+    }
+    this.preemptBackgroundWakes();
     const turnTriage =
       req.triage ??
       classifyTriageEvent({
@@ -3298,8 +3378,9 @@ export class Assistant {
       }
     }
     const controller = new AbortController();
-    const turnHandle: NonNullable<typeof this.activeForegroundTurn> = { controller, kind: "chat", draftId };
-    this.activeForegroundTurn = turnHandle;
+    const latestUserForTurn = [...this.items].reverse().find((i) => i.role === "user");
+    const turnHandle: NonNullable<typeof this.activeForegroundTurn> = { controller, kind: "chat", draftId, ...(latestUserForTurn ? { userItemId: latestUserForTurn.id, ...(latestUserForTurn.clientMessageId ? { userClientMessageId: latestUserForTurn.clientMessageId } : {}) } : {}) };
+    this.queuedTurnIdentity = null; this.activeForegroundTurn = turnHandle;
     const slotLease = await this.turnSlots.acquire({ channel: "main", priority: "foreground", label: "chat", signal: controller.signal }).catch(() => null);
     if (this.closed || controller.signal.aborted || this.clearSeq !== turnClearSeq) {
       slotLease?.release();
@@ -3350,6 +3431,7 @@ export class Assistant {
           : this.messagesFromThread();
       const run = await this.run(runMessages, {
         occasion: "text",
+        appUserId: !isSyntheticWake && !image && !pluginChat?.intent ? latestUser?.id : undefined,
         pluginChat, image,
         ownerDelivery: !isSyntheticWake && latestUser?.origin?.channel === "app" &&
           latestUser.origin.direction === "inbound" && latestUser.origin.chatType === "dm" ? ownerDeliveryIntent(asked) : undefined,
@@ -3803,6 +3885,7 @@ export class Assistant {
     messages: Msg[],
     opts: {
       occasion: Occasion;
+      appUserId?: string;
       pluginChat?: PluginChatTurn;
       image?: ImageChatTurn;
       outreach?: WakeOutreach;
@@ -4035,7 +4118,7 @@ export class Assistant {
       occasion: opts.occasion,
       facts: newFacts(),
       sourceContext: withActiveProject(opts.sourceContext, !opts.origin && !isBackgroundTask ? this.projectBots.store.getActiveProjectId() : null),
-      capturedMemoryIds: [],
+      capturedMemoryIds: [], seenMemoVersions: new Map(), recallToolProjections: new Map(),
       userQuery: currentUserQuery,
       priorHandoffItems,
       isBackgroundTask,
@@ -4067,9 +4150,6 @@ export class Assistant {
     const splitTriage = splitTriageDirectiveStableAndVolatile(rawTriageDirective);
     const isExternalPartition = Boolean(opts.partitionBoundary && !resolveChannelIsolationPolicy(opts.partitionBoundary.partitionKey).allowPersonalMemories);
     const recordRecall = (opts.occasion === "text" || opts.occasion === "call") && !isExternalPartition;
-    const { stableCoreBlock, dynamicRecalledBlock, memoryContext } = isExternalPartition
-      ? { stableCoreBlock: EMPTY_USER_MEMORY_STABLE_BLOCK, dynamicRecalledBlock: "", memoryContext: { injectedNodes: [], injectedIds: [], matchedTerms: [], totalNodes: 0, coreCount: 0, recalledCount: 0 } as TurnMemoryContext }
-      : this.buildUserMemoryPrompt(currentUserQuery, recordRecall, opts.occasion, turnMemoryScopes(turn.sourceContext));
     const actionChainEnabled = this.store.getSetting(SETTING_ACTION_CHAIN_ENABLED) === true;
     const preferDesktopChain = actionChainEnabled && !turn.isBackgroundTask && !turn.origin && opts.occasion === "text" &&
       hasFastDecisionRoute(resolveActionChainAccess(this.opts.actionChainSecrets,
@@ -4083,25 +4163,38 @@ export class Assistant {
     const skillPlaybookDyn = opts.occasion === "text" && !isExternalPartition ? this.fiveLayer.skills.buildDynamicContextForQuery(currentUserQuery) : "";
     const learnedModelsDyn = opts.occasion === "text" && !isExternalPartition ? (this.opts.learnedPluginModelsContext?.(plugins) ?? "") : "";
     const combinedGoalAndSkillDyn = [goalPromptBlock.trim(), skillPlaybookDyn, learnedModelsDyn].filter(Boolean).join("\n\n") || undefined;
-    const compiledSystem: CompiledSystemPrompt = compileSystemPrompt(
-      {
-        assistantName: this.name, occasion: opts.occasion, confirmMode: !this.direct(turn),
-        stableCoreMemory: stableCoreBlock,
-        staticPluginHints: pluginPromptHints(plugins, { actionChainEnabled, pluginRuntime: this.pluginRuntime }),
-        staticTriageFramework: splitTriage.stable,
-      },
-      {
-        occasion: opts.occasion, userQuery: currentUserQuery, hasActiveContext,
-        backendBoard: isExternalPartition ? "" : this.backendBoard(),
-        todoSnapshot: isExternalPartition ? "" : buildTodoOnlyBoard(nowBoardTs, this.workspace, this.items),
-        presenceSnapshot: presenceLines.length ? presenceLines.join("\n") : undefined,
-        senderDeviceContext: isExternalPartition ? undefined : (senderDeviceContext || undefined),
-        recalledMemory: dynamicRecalledBlock || undefined,
-        triageVolatile: splitTriage.volatile || undefined,
-        goalDynamicContext: combinedGoalAndSkillDyn,
-      },
-    );
-    const system = renderCompiledSystemPrompt(compiledSystem);
+    const buildRoundPrompt = (recordRoundRecall: boolean) => {
+      const mem = isExternalPartition
+        ? { stableCoreBlock: EMPTY_USER_MEMORY_STABLE_BLOCK, dynamicRecalledBlock: "", memoryContext: { injectedNodes: [], injectedIds: [], matchedTerms: [], totalNodes: 0, coreCount: 0, recalledCount: 0 } as TurnMemoryContext }
+        : this.buildUserMemoryPrompt(currentUserQuery, recordRoundRecall, opts.occasion, turnMemoryScopes(turn.sourceContext), turn.seenMemoVersions);
+      const compiled: CompiledSystemPrompt = compileSystemPrompt(
+        {
+          assistantName: this.name, occasion: opts.occasion, confirmMode: !this.direct(turn),
+          stableCoreMemory: mem.stableCoreBlock,
+          staticPluginHints: pluginPromptHints(plugins, { actionChainEnabled, pluginRuntime: this.pluginRuntime }),
+          staticTriageFramework: splitTriage.stable,
+        },
+        {
+          occasion: opts.occasion, userQuery: currentUserQuery, hasActiveContext,
+          backendBoard: isExternalPartition ? "" : this.backendBoard(),
+          todoSnapshot: isExternalPartition ? "" : buildTodoOnlyBoard(nowBoardTs, this.workspace, this.items),
+          presenceSnapshot: presenceLines.length ? presenceLines.join("\n") : undefined,
+          senderDeviceContext: isExternalPartition ? undefined : (senderDeviceContext || undefined),
+          recalledMemory: mem.dynamicRecalledBlock || undefined,
+          triageVolatile: splitTriage.volatile || undefined,
+          goalDynamicContext: combinedGoalAndSkillDyn,
+        },
+      );
+      return { compiledSystem: compiled, system: renderCompiledSystemPrompt(compiled), memoryContext: mem.memoryContext };
+    };
+    let { compiledSystem, system, memoryContext } = buildRoundPrompt(recordRecall);
+    const appUser = opts.appUserId && this.opts.getSocialPhone ? this.items.findLast(i => i.id === opts.appUserId && i.role === "user") : undefined;
+    const appPhone = turn.appPhone = appUser && this.opts.getSocialPhone ? new PhoneAppTurn({
+      phone:this.opts.getSocialPhone(), runtime:this.projectBots.collaboration, query:appUser.text, turnId:appUser.id,
+      conversationId:this.items.find(i => i.role === "user")?.id, signal:opts.signal,
+      authorized:() => !this.closed && this.items.findLast(i => i.role === "user") === appUser,
+    }) : undefined;
+    const appReply = appPhone && CHATUI_REPLY;
     const resolveCurrentTools = (): ToolDef[] => {
       if (turn.image) return turn.image.tools;
       const lazyChannelTools = resolveLazyChannelToolDefs({
@@ -4121,6 +4214,10 @@ export class Assistant {
         stickyTools: this.recentTurnTools.length > 0 ? new Set(this.recentTurnTools) : undefined, hasActiveContext,
       });
       const ordered = prioritizeDesktopChain(sortToolsDeterministically(toolsForPluginChat(tiered, turn.pluginChat)), preferDesktopChain);
+      if (appPhone) {
+        const visible = [...ordered, ...appPhone.tools.filter(t => !ordered.some(o => o.name === t.name))];
+        return visible.filter(t => appPhone.allowedAfterRead(t.name));
+      }
       return isExternalPartition ? [...filterToolsForChannelPartition(ordered, opts.partitionBoundary!.partitionKey), ...ordered.filter((t) => (turn.unlockedChannelTools?.has(t.name) && t.name === CHANNEL_REPLY_TOOL_MAP.feishu_group) || (Boolean(opts.triage?.shouldPreInvestigate) && (t.name === "read_logs" || t.name === "alerts" || t.name === "list_agents")))] : ordered;
     };
     const tools = resolveCurrentTools();
@@ -4243,6 +4340,7 @@ export class Assistant {
               ? ACP_WOKEN_SESSION_KEY
               : ACP_ASSISTANT_SESSION_KEY);
     messages = [...messages];
+    let privateAcp: Llm | undefined;
     let forceNewSessionNextCall = false;
     let emergencyHandoffUsed = false;
     let proactiveHandoffSeq = 0;
@@ -4354,7 +4452,7 @@ export class Assistant {
       turnRoundReportedMessageCount = 0;
       let effectiveEpoch = proactiveHandoffSeq;
       let anchorItemId: string | undefined;
-      if (isMainTextThread) {
+      if (isMainTextThread && !appPhone?.privateRound) {
         const nextEpoch = this.handoffEpoch + 1;
         this.handoffEpoch = nextEpoch;
         effectiveEpoch = nextEpoch;
@@ -4424,6 +4522,10 @@ export class Assistant {
 
     let lastOfferedToolNames: Set<string> | null = null;
     const answer = async (override?: { toolChoice?: "auto" | "none" }): Promise<Awaited<ReturnType<Llm>>> => {
+      if (currentRound > 0 && !isExternalPartition) {
+        ({ compiledSystem, system, memoryContext } = buildRoundPrompt(false));
+        if (turn.recallToolProjections?.size) messages = reprojectRecallToolMessages(messages, turn.recallToolProjections, this.memoStore, this.now());
+      }
       let live = "";
       currentLiveText = "";
       outcomeVerifier.resetRoundStream();
@@ -4507,7 +4609,7 @@ export class Assistant {
           for (const b of m.content) if (b.type === "image") imageCount += 1;
         }
       }
-      const dispatchForceNewSession = forceNewSessionNextCall;
+      const dispatchForceNewSession = forceNewSessionNextCall || Boolean(appPhone?.privateRound);
       forceNewSessionNextCall = false;
       const effortNowMs = this.now();
       const hasPendingAction = this.items.some((it) => it.action?.state === "pending" && effortNowMs - it.action.createdAt <= ACTION_TTL_MS && (!it.action.expiresAt || it.action.expiresAt > effortNowMs));
@@ -4542,8 +4644,12 @@ export class Assistant {
       const roundTools = resolveCurrentTools();
       lastOfferedToolNames = new Set(roundTools.map((t) => t.name));
       try {
+        const dispatch = appPhone?.privateRound && useAcpEngine
+          ? privateAcp ??= this.createAcpLlmForSession("assistant:phone:lookup:"+phonePartitionToken(appPhone.context.turnId),
+            {acpConfigOverride:explicitAcpEngine ? undefined : effectiveAcpConfig,permissionModeOverride:"ask"}) : activeLlm;
+        if (!dispatch) throw new Error("当前设备无法开始隔离咨询");
         const out = await raceWithAbortSignal(
-          activeLlm({
+          dispatch({
             system,
             compiledSystem,
             messages: compacted,
@@ -4558,7 +4664,7 @@ export class Assistant {
             signal: opts.signal,
             ...(dispatchForceNewSession ? { forceNewSession: true } : {}),
             onReasoning: (delta) => {
-              if (opts.signal?.aborted) return;
+              if (opts.signal?.aborted || appPhone?.holdDraft) return;
               if (!live && !notedReasoning && reportBusy) {
                 notedReasoning = true;
                 this.setBusy(
@@ -4610,7 +4716,7 @@ export class Assistant {
               }
             },
             onText: (d) => {
-              if (opts.signal?.aborted || !d) return;
+              if (opts.signal?.aborted || appPhone?.holdDraft || !d) return;
               if (!live && !/\S/.test(d)) return;
               if (turnMetrics.firstTextAtMs === null) {
                 turnMetrics.firstTextAtMs = Date.now();
@@ -4762,6 +4868,12 @@ export class Assistant {
       const res = { ...modelAnswer, content: modelAnswer.content.map(sanitizePluginCall) };
       text = textOf(res.content);
       const calls = res.content.filter((b): b is Extract<ContentBlock, { type: "tool_use" }> => b.type === "tool_use");
+      if (appPhone && calls.length > 1 && calls.some(c => isImReply(c.name))) return finish("请每次指定一个目标，未发送。");
+      if (appReply && calls.some(c => c.name === appReply.name)) {
+        const draft = calls.length === 1 ? finalReplyInput(calls[0]!.input) : null;
+        if (!draft) throw new Error("主对话只接受一次独立的最终回复");
+        text = draft; calls.length = 0; // Same checks, cancellation and single draft id as ordinary app text.
+      }
       if (turn.image ? !turn.image.accept(calls) : calls.some(call => isImageOperation(call.name))) {
         upsertTraceStep({ id: newId("img"), kind: "tool", title: "图片操作未匹配", status: "error" });
         return finish("没有生成图片：请求与原图或操作不一致，未提交图片服务。");
@@ -4778,6 +4890,7 @@ export class Assistant {
         }
       }
       if (!calls.length) {
+        if (appPhone && !appPhone.mayShare(text)) return finish("已核对，原文保留在手机会话中。");
         const emptyMarkup = !text.trim();
         if (round < rounds - 1 && !nudged && (opts.occasion === "text" || opts.occasion === "woken") &&
           (emptyMarkup || (used.length === 0 && tools.length > 0 && promisesLookWithoutTools(text)))) {
@@ -4871,6 +4984,7 @@ export class Assistant {
         let images: Array<{ mimeType: string; data: string }> | undefined;
         let isError = false;
         const input = (call.input ?? {}) as Record<string, unknown>;
+        const phonePrivate = Boolean(appPhone && privatePhoneTool(call.name));
         const capabilityBlocked = opts.runTracker ? isScheduledToolCapabilityBlocked(call.name, opts.allow, this.pluginMap()) : false;
         opts.runTracker?.beforeToolCall(call.name, input, { capabilityBlocked });
         const toolMod = call.name.startsWith("browser_") ? "browser" : "tool";
@@ -4904,10 +5018,12 @@ export class Assistant {
             if (turn.calendarLedger && (call.name === "create_calendar_task" || call.name === "batch_create_calendar_tasks" || call.name === "update_calendar_task")) turn.calendarLedger.blockedWriteAttempted = true;
             throw new Error("本轮未提供该工具，已拒绝执行");
           }
-          const r = await this.tool(call.name, input, turn);
+          if (appPhone && !appPhone.allowedAfterRead(call.name)) throw new Error("手机原件不能授权此操作");
+          const r = appPhone && phonePrivate && !isImReply(call.name)
+            ? await appPhone.execute(call.name,input) : await this.tool(call.name, input, turn, call.id);
           out = r.out;
           step = r.step;
-          images = r.images;
+          images = "images" in r ? r.images : undefined;
           toolSpan.end("ok", undefined, { step, hasImages: Boolean(images?.length) });
         } catch (e) {
           if (opts.signal?.aborted) {
@@ -4921,7 +5037,7 @@ export class Assistant {
         const elapsedMs = Math.max(1, Date.now() - t0);
         const inputBrief = turn.image ? "" : argSummary(input);
         const outBrief = clip(oneLine(out), 220);
-        const traceDetail = isError
+        const traceDetail = phonePrivate ? undefined : isError
           ? outBrief
           : [inputBrief && inputBrief !== "{}" ? `参数: ${clip(inputBrief, 180)}` : "", outBrief ? `结果: ${outBrief}` : ""]
               .filter(Boolean)
@@ -4938,7 +5054,7 @@ export class Assistant {
           this.setBusy(true, "正在分析结果，规划下一步…");
         }
         emitLiveDraft(true);
-        return { call, input, out, step, images, isError, capabilityBlocked, ms: elapsedMs };
+        return { call, input, out, step, images, isError, capabilityBlocked, phonePrivate, ms: elapsedMs };
       };
       const isParallelReadOnlyCall = (c: Extract<ContentBlock, { type: "tool_use" }>) => {
         if (READ_ONLY_TOOLS.has(c.name)) return true;
@@ -4977,6 +5093,11 @@ export class Assistant {
       for (const item of outcomes) {
         used.push(item.call.name);
         if (item.step) steps.push(item.step);
+        if (item.phonePrivate) {
+          if (isImReply(item.call.name)) return finish(item.isError ? "未发送。"+item.out.replace(/^出错：/,"") : item.out);
+          results.push({type:"tool_result",tool_use_id:item.call.id,content:clip(item.out,6000),is_error:item.isError || undefined});
+          continue; // No raw private tool args/results in traces, timeline, memory or promise ledgers.
+        }
         this.event({
           kind: "assistant.tool",
           level: item.isError ? "warn" : "info",
@@ -5415,11 +5536,7 @@ export class Assistant {
     return describeRelayToolRunningTitle(name, input);
   }
 
-  private async tool(
-    name: string,
-    input: Record<string, unknown>,
-    turn: Turn,
-  ): Promise<{ out: string; step?: string; images?: Array<{ mimeType: string; data: string }> }> {
+  private async tool(name: string, input: Record<string, unknown>, turn: Turn, toolUseId?: string): Promise<{ out: string; step?: string; images?: Array<{ mimeType: string; data: string }> }> {
     if (isPluginChatTool(name)) return chatPluginTool(name, input,
       turn.occasion === "text" && !turn.isBackgroundTask && !turn.origin ? turn.pluginChat : undefined);
     if (
@@ -6127,11 +6244,9 @@ export class Assistant {
           explicitRemember: !turn.origin && !turn.isBackgroundTask && explicitMemoryRequest(turn.userQuery),
         });
         turn.capturedMemoryIds.push(node.id);
-        const linkNote = autoLinked > 0 ? `（已建立 ${autoLinked} 条网状关联）` : "";
-        return {
-          out: replaced ? `已更新记忆（${entry.id}）：${entry.fact}${linkNote}` : `记下来了（${entry.id}）：${entry.fact}${linkNote}`,
-          step: "记下了你的偏好",
-        };
+        const memoRes = retireSupersededMemoForRemember({ memoStore: this.memoStore, fact: entry.fact, userQuery: turn.userQuery, evolutionReason, relatedTo, scopes: turnMemoryScopes(turn.sourceContext), assistantId: "main", isExternalGroup: turn.origin?.chatType === "group" && turn.origin?.channel !== "app", nowMs: now, seenMemoVersions: turn.seenMemoVersions });
+        if (memoRes.disabled.length > 0) this.host.toViewers({ type: "assistant_memories", revision: this.memoStore.getRevision(), by: "assistant" });
+        return { out: formatRememberUserFactOutput({ id: entry.id, fact: entry.fact, replaced, autoLinked, memoRes }), step: "记下了你的偏好" };
       }
       case "update_memory": {
         const memId = typeof input.id === "string" ? input.id.trim() : "";
@@ -6176,31 +6291,26 @@ export class Assistant {
       case "recall_memories": {
         const query = typeof input.query === "string" ? input.query.trim() : "";
         if (!query) throw new Error("需要回忆的关键词或话题（query）");
-        const limit =
-          typeof input.limit === "number" && Number.isFinite(input.limit) && input.limit > 0
-            ? Math.floor(input.limit)
-            : RECALL_TOOL_DEFAULT_LIMIT;
+        const limit = typeof input.limit === "number" && Number.isFinite(input.limit) && input.limit > 0 ? Math.floor(input.limit) : RECALL_TOOL_DEFAULT_LIMIT;
         const filterSourceKind = typeof input.source_kind === "string" ? (input.source_kind.trim() as AssistantMemorySourceKind) : undefined;
         const filterTaskId = typeof input.task_id === "string" ? input.task_id.trim() || undefined : undefined;
+        const turnScopes = turnMemoryScopes(turn.sourceContext);
         const res = this.memoryMesh.search(query, {
-          scopes: turnMemoryScopes(turn.sourceContext), limit: filterSourceKind || filterTaskId ? Math.min(limit * 3, 40) : limit,
-          nowMs: this.now(),
-          includeDormant: input.include_dormant === true,
-          includeDisputed: input.include_disputed !== false,
-          recordRecall: true,
+          scopes: turnScopes, limit: filterSourceKind || filterTaskId ? Math.min(limit * 3, 40) : limit,
+          nowMs: this.now(), includeDormant: input.include_dormant === true, includeDisputed: input.include_disputed !== false, recordRecall: true,
         });
-        const filteredHits = res.hits
-          .filter((h) => {
-            if (filterSourceKind && !h.node.sources?.some((s) => s.kind === filterSourceKind)) return false;
-            if (filterTaskId && !h.node.linkedTaskIds?.includes(filterTaskId) && !h.node.sources?.some((s) => s.taskId === filterTaskId)) return false;
-            return true;
-          })
-          .slice(0, limit);
-        turn.outreach?.observe(filteredHits[0]?.node.fact);
-        if (!filteredHits.length) {
+        const filteredHits = res.hits.filter((h) => {
+          if (filterSourceKind && !h.node.sources?.some((s) => s.kind === filterSourceKind)) return false;
+          if (filterTaskId && !h.node.linkedTaskIds?.includes(filterTaskId) && !h.node.sources?.some((s) => s.taskId === filterTaskId)) return false;
+          return true;
+        }).slice(0, limit);
+        const isExternalGroup = turn.origin?.chatType === "group" && turn.origin?.channel !== "app";
+        const memoRecalled = !filterSourceKind && !filterTaskId ? recallAuthorizedMemosForTurn({ memoStore: this.memoStore, query, scopes: turnScopes, assistantId: "main", isExternalGroup, nowMs: this.now(), limit, seenMemoVersions: turn.seenMemoVersions }) : { lines: [], entries: [] };
+        turn.outreach?.observe(filteredHits[0]?.node.fact ?? memoRecalled.firstFact);
+        if (!filteredHits.length && !memoRecalled.lines.length) {
           return { out: `围绕「${clip(query, 40)}」暂时没联想到相关记忆。`, step: "联想回忆了相关记忆" };
         }
-        const lines = filteredHits.map((h) => {
+        const meshLines = filteredHits.map((h) => {
           const n = h.node;
           const hop = h.hop === 0 ? "直连" : h.hop === 1 ? "1跳联想" : "2跳联想";
           const lastEvo = n.evolution?.[n.evolution.length - 1];
@@ -6210,10 +6320,8 @@ export class Assistant {
           const flag = n.validity === "disputed" ? " [冲突待核]" : n.pinned ? " [置顶]" : "";
           return `- ${n.id} | [${hop}] ${n.category ?? "通用"}${flag}${srcTag ? ` ${srcTag}` : ""}${taskTag} | ${n.fact}${evo}`;
         });
-        return {
-          out: `联想到 ${filteredHits.length} 条记忆（引擎 ${res.stats.engine}，${res.stats.lastQueryMs.toFixed(2)}ms）：\n${lines.join("\n")}`,
-          step: "联想回忆了相关记忆",
-        };
+        const headerStatsSuffix = `引擎 ${res.stats.engine}，${res.stats.lastQueryMs.toFixed(2)}ms`;
+        return recordAndFormatRecallToolOutput({ toolUseId, ledger: turn.recallToolProjections, query, assistantId: "main", scopes: turnScopes, isExternalGroup, headerStatsSuffix, meshLines, memoRecalled });
       }
       case "link_memories": {
         const sourceId = typeof input.source_id === "string" ? input.source_id.trim() : "";
@@ -6259,11 +6367,11 @@ export class Assistant {
       }
       case "forget_about_user": {
         const key = typeof input.id_or_keyword === "string" ? input.id_or_keyword : "";
-        const removed = this.forgetUserFact(key, turnMemoryScopes(turn.sourceContext));
-        return {
-          out: removed > 0 ? `已忘掉 ${removed} 条相关记忆` : "没找到对应的记忆条目",
-          step: removed > 0 ? "清理了一条记忆" : undefined,
-        };
+        const scopes = turnMemoryScopes(turn.sourceContext);
+        const removed = this.forgetUserFact(key, scopes);
+        const memoRes = revokeMemoReferenceForForget({ memoStore: this.memoStore, key, scopes, assistantId: "main", isExternalGroup: turn.origin?.chatType === "group" && turn.origin?.channel !== "app", nowMs: this.now(), seenMemoVersions: turn.seenMemoVersions });
+        if (memoRes.disabled.length > 0) this.host.toViewers({ type: "assistant_memories", revision: this.memoStore.getRevision(), by: "assistant" });
+        return formatForgetUserFactOutput(removed, memoRes);
       }
       case "list_calendar_tasks": {
         if (!this.workspace) throw new Error("日历任务空间未启用");
@@ -6691,7 +6799,7 @@ export class Assistant {
           typeof input.channel === "string" && input.channel.trim()
             ? normalizeOriginChannel(input.channel)
             : turn.origin?.channel ?? "app";
-        const res = this.outboundGateway.acknowledge(incidentKey, {
+        const res = this.acknowledgeIncident(incidentKey, {
           channel: ch,
           actor: turn.origin?.sender,
         });
@@ -6705,115 +6813,8 @@ export class Assistant {
       case CHANNEL_REPLY_TOOL_MAP.feishu_group:
       case CHANNEL_REPLY_TOOL_MAP.qq:
       case CHANNEL_REPLY_TOOL_MAP.wecom:
-      case CHANNEL_REPLY_TOOL_MAP.dingtalk: {
-        const text = typeof input.text === "string" ? input.text.trim() : "";
-        const rawMediaAssetId =
-          (typeof input.mediaAssetId === "string" && input.mediaAssetId.trim()) ||
-          (typeof input.assetId === "string" && input.assetId.trim()) ||
-          "";
-        if (!text && !rawMediaAssetId) {
-          throw new Error(`${name} 需要提供 text 或 mediaAssetId`);
-        }
-        let mediaPayload:
-          | Array<{
-              assetId: string;
-              url: string;
-              kind: import("@herdr-pocket/protocol").AssistantMediaKind;
-              mimeType: string;
-              bytes: Uint8Array;
-              size: number;
-              label: string;
-              caption?: string;
-              tags?: string[];
-              width?: number;
-              height?: number;
-              durationSec?: number;
-              pluginId?: string;
-            }>
-          | undefined;
-        if (rawMediaAssetId) {
-          if (!ASSISTANT_MEDIA_ASSET_ID_RE.test(rawMediaAssetId)) {
-            throw new Error(`无效的媒体资产 ID：${rawMediaAssetId}`);
-          }
-          const found = this.pluginRuntime?.mediaStore.readForDownload(rawMediaAssetId);
-          if (!found) {
-            throw new Error(`未找到媒体资产 ${rawMediaAssetId}（可能已过期或尚未生成）`);
-          }
-          mediaPayload = [
-            {
-              assetId: found.record.assetId,
-              url: found.record.url,
-              kind: found.record.kind,
-              mimeType: found.record.mimeType,
-              bytes: found.bytes,
-              size: found.record.bytes,
-              label: found.record.label,
-              ...(found.record.caption ? { caption: found.record.caption } : {}),
-              ...(found.record.tags.length > 0 ? { tags: [...found.record.tags] } : {}),
-              ...(found.record.width ? { width: found.record.width } : {}),
-              ...(found.record.height ? { height: found.record.height } : {}),
-              ...(found.record.durationSec ? { durationSec: found.record.durationSec } : {}),
-              ...(found.record.pluginId ? { pluginId: found.record.pluginId } : {}),
-            },
-          ];
-        }
-        const targetChannel: "wechat" | "feishu" | "qq" | "wecom" | "dingtalk" =
-          name === CHANNEL_REPLY_TOOL_MAP.wechat
-            ? "wechat"
-            : name === CHANNEL_REPLY_TOOL_MAP.qq
-              ? "qq"
-              : name === CHANNEL_REPLY_TOOL_MAP.wecom
-                ? "wecom"
-                : name === CHANNEL_REPLY_TOOL_MAP.dingtalk
-                  ? "dingtalk"
-                  : "feishu";
-        const sameOriginChannel = turn.origin?.channel === targetChannel;
-        const threadId =
-          (typeof input.chatId === "string" && input.chatId.trim()) ||
-          (typeof input.openId === "string" && input.openId.trim()) ||
-          (typeof input.threadId === "string" && input.threadId.trim()) ||
-          (sameOriginChannel ? turn.origin?.threadId : undefined) ||
-          undefined;
-        const chatType = inferReplyChatType(name, input, threadId, turn.origin, targetChannel);
-        const replyToMessageId =
-          typeof input.replyTo === "string" && input.replyTo.trim()
-            ? input.replyTo.trim()
-            : sameOriginChannel
-              ? turn.origin?.externalMessageId
-              : undefined;
-        const socialTargetLabel = `${channelDisplayLabel(targetChannel)}${chatType === "group" ? "群聊" : "私聊"}`;
-        const activity = {opId: newId("social"), turnId: turn.replyTurnId, channel: targetChannel, threadId: threadId ?? targetChannel, targetLabel: socialTargetLabel};
-        this.opts.onSocialActivity?.({ ...activity, phase: "sending" });
-        const res = await this.outboundGateway.sendChannelReply({
-          turnId: turn.replyTurnId, userExplicitDualChannel: turn.ownerDelivery === "dual",
-          ownerDirectedSplitMedia: turn.ownerDelivery === "split_media",
-          targetChannel, chatType, threadId, replyToMessageId, text,
-          ...(mediaPayload ? { media: mediaPayload } : {}), originChannel: turn.origin?.channel, confirmed: turn.senderRole !== "external" && input.confirmed === true,
-        }).catch(error => {
-          this.opts.onSocialActivity?.({ ...activity, phase: "unverified" });
-          throw error;
-        });
-        if (res.status === "suppressed_dedup") {
-          this.opts.onSocialActivity?.({ ...activity, phase: "unverified", detail: res.reason });
-          return { out: res.reason!, step: "避免重复发送" };
-        }
-        if (res.status === "needs_confirm") {
-          this.opts.onSocialActivity?.({ ...activity, phase: "pending_approval", targetLabel: socialTargetLabel, detail: res.reason });
-          return { out: `未发送：${res.reason}。请先用一句自然话向主人确认，收到同意后再带 confirmed=true 调用。`, step: "等待跨群发送确认" };
-        }
-        if (res.status !== "sent") {
-          this.opts.onSocialActivity?.({ ...activity, phase: "failed", targetLabel: socialTargetLabel, detail: res.reason });
-          return { out: `${channelDisplayLabel(targetChannel)}回复未发出：${res.reason ?? "对应渠道适配器未就绪"}。`, step: `${channelDisplayLabel(targetChannel)}发送失败` };
-        }
-        this.opts.onSocialActivity?.({ ...activity, phase: "sent" });
-        const mediaNote = mediaPayload?.[0]
-          ? `（附带媒体资产 ${mediaPayload[0].assetId} · ${mediaPayload[0].kind}）`
-          : "";
-        return {
-          out: `已通过唯一出站总闸发送至${channelDisplayLabel(targetChannel)}${chatType === "group" ? "群聊" : "私聊"}${mediaNote}并同步镜像至时间线。`,
-          step: `已回复${channelDisplayLabel(targetChannel)}`,
-        };
-      }
+      case CHANNEL_REPLY_TOOL_MAP.dingtalk:
+        return executeChannelReply(name, input, turn, this.outboundGateway, this.opts.onSocialActivity, this.pluginRuntime);
       default: {
         const fiveLayerRes = await executeFiveLayerTool(name, input, {
           runtime: this.fiveLayer, askFirst: !this.direct(turn), preVerifiedDecision: safetyCheck.decision,
@@ -7076,11 +7077,12 @@ export class Assistant {
   // -------------------------------------------------------------------------
 
   /** A websocket handover is not evidence of continuous work. */
-  detachHost(deviceId: string): void { this.runs.disconnect(deviceId); }
+  detachHost(deviceId: string): void { this.runs.disconnect(deviceId); this.workspace?.calendarIdentity?.disconnect(deviceId); }
 
   /** Called with every full agent list a computer publishes. */
   onAgents(deviceId: string, agents: Agent[]): void {
     const t = this.now();
+    this.workspace?.calendarIdentity?.observe(agents, t, deviceId);
     for (const { agent: a, prior, becameErrored, lease } of this.runs.observe(deviceId, agents, t)) {
       if (a.status === "working" || prior === "blocked") this.reasons.delete(a.key);
       if (a.status === "working") {
@@ -7775,7 +7777,7 @@ export class Assistant {
           this.memoryDistiller.completed(this.buildAgentMemorySource(a, { noticeId: emitted.id }), [told.say, told.details].join("\n"));
         } catch { /* Completion and task reconciliation do not depend on background memory. */ }
       }
-      await this.strikeCompletedTasksFromAgentTurn(a, handle, told, finished);
+      if (finished?.calendarVerified) await this.strikeCompletedTasksFromAgentTurn(a, handle, told, finished);
     } else if (looked === null && !isErroredAgent && finished?.saidText && this.hasOpenReconcilableCalendarTasks()) {
       await this.reconcileOpenCalendarTasksWithSessions({ agentKeys: [a.key], allowLlmJudge: false });
     }
@@ -8065,8 +8067,10 @@ export class Assistant {
     spokenText?: string;
     saidText?: string;
     terminal?: string;
+    calendarVerified?: boolean;
   } | null> {
-    const events = await this.recentEvents(a, 120);
+    const page = this.workspace ? await readCalendarEvidence(this.host, a, 120) : undefined;
+    const events = this.workspace ? page?.events ?? [] : await this.recentEvents(a, 120);
     const lastEventId = events.length > 0 ? events[events.length - 1]!.id : "";
 
     // Deterministic run-slice boundary: start after the last event already processed by a prior wake,
@@ -8178,11 +8182,12 @@ export class Assistant {
     const first = a.preview && oneLine(a.preview).slice(0, 40) !== oneLine(askedText ?? "").slice(0, 40) ? clip(oneLine(a.preview), 200) : undefined;
     const space = spaceOf(a);
     const saidText = said?.kind === "assistant_message" ? headTail(said.text.trim(), 900, 500) : undefined;
-    const relatedTasks = this.workspace
+    const relatedTasks = this.workspace && page?.scoped
       ? findCandidateOpenTasksForAgent(
           this.workspace.listTasks().map((r) => r.task),
           {
             agentKey: a.key,
+            ...this.completionIdentityScope(a),
             spaceName: space,
             agentTitle: titleOf(a),
             agentCwd: a.cwd,
@@ -8225,7 +8230,7 @@ export class Assistant {
       askedExcerpt: askedText ? clip(oneLine(askedText), WAKE_SOURCE_EXCERPT_MAX_CHARS) : undefined,
       askedText,
       spokenText: spoken,
-      saidText, terminal,
+      saidText, terminal, calendarVerified: page?.scoped,
     };
   }
 
@@ -8512,7 +8517,11 @@ export class Assistant {
     if (!this.workspace) return null;
     const fresh = this.workspace.getTask(hit.task.id);
     if (!fresh || fresh.task.status === "done" || isRecurringWorkspaceTask(fresh.task)) return null;
-    if (fresh.version !== snapshotVersion) return null;
+    if (fresh.version !== snapshotVersion || !sameCalendarSession(a, this.agentByKey(a.key))) return null;
+    const live = this.completionIdentityScope(a);
+    if (!scopeOpenCalendarTasksForAgent([fresh.task], {
+      agentKey:a.key, ...live, spaceName:spaceOf(a), agentCwd:a.cwd,
+    }, live).eligibleTaskIds.has(fresh.task.id)) return null;
     const evidenceHash = this.computeNormalizedEvidenceHash(rawEvidence);
     if (
       this.isBlockedByUserReopenFence(
@@ -8670,7 +8679,7 @@ export class Assistant {
     const completionCtx: AgentCompletionContext = {
       verdict: "ok",
       agentKey: a.key,
-      deviceId: a.deviceId,
+      ...this.completionIdentityScope(a),
       deviceName: this.deviceName(a.deviceId),
       spaceName: spaceOf(a),
       agentTitle: titleOf(a),
@@ -8758,7 +8767,7 @@ export class Assistant {
         const statusOrder = (s: AgentStatus) => (s === "done" ? 0 : 1);
         return statusOrder(x.status) - statusOrder(y.status) || (y.updatedAt ?? 0) - (x.updatedAt ?? 0);
       })
-      .slice(0, MAX_RECONCILE_AGENTS_PER_PASS);
+      .slice(0, MAX_RECONCILE_AGENTS_PER_PASS).map(a => ({...a}));
 
     const struckTaskIds = new Set<string>();
     const scannedFingerprints = new Map<string, string>();
@@ -8777,7 +8786,9 @@ export class Assistant {
       try {
         result.scannedAgents += 1;
 
-        const events = await this.recentEvents(a, RECONCILE_EVENTS_LIMIT);
+        const page = await readCalendarEvidence(this.host, a, RECONCILE_EVENTS_LIMIT);
+        if (!page || !sameCalendarSession(a, this.agentByKey(a.key))) continue;
+        const events = page.events;
         if (this.closed) break;
 
         const lastEventId = events.length > 0 ? events[events.length - 1]!.id : "";
@@ -8874,6 +8885,9 @@ export class Assistant {
         const primaryEvidenceHash = this.computeNormalizedEvidenceHash(primaryEvidence);
         const eligibleRows: Array<{ task: WorkspaceTask; version: number; savedAt: number }> = [];
         for (const row of currentOpenRows) {
+          // Older hosts without a page-level session key may label events with a local id.
+          // Only an explicit global task code is usable then, never a name, binding or LLM guess.
+          if (!page.scoped && (row.task.assigneeAgentKey || row.task.spaceKey || row.task.trace?.sessionSnapshot)) continue;
           if (
             this.isBlockedByUserReopenFence(
               row.task,
@@ -8899,7 +8913,7 @@ export class Assistant {
         const completionCtx: AgentCompletionContext = {
           verdict: "ok",
           agentKey: a.key,
-          deviceId: a.deviceId,
+          ...this.completionIdentityScope(a),
           deviceName: this.deviceName(a.deviceId),
           spaceName: spaceOf(a),
           agentTitle: titleOf(a),
@@ -8911,7 +8925,8 @@ export class Assistant {
         };
 
         let hits = matchOpenTasksForAgentCompletion(candidateTasks, completionCtx);
-        if (hits.length === 0 && allowLlmJudge) {
+        if (!page.scoped) hits = hits.filter(hit => hit.reason === "task_code");
+        if (page.scoped && hits.length === 0 && allowLlmJudge) {
           const judgeLlm = this.getSubAssistantRuntime().llm ?? this.llm;
           if (judgeLlm) {
             hits = await judgeTaskCompletionsWithLlm(judgeLlm, candidateTasks, completionCtx);
@@ -8970,17 +8985,25 @@ export class Assistant {
     return result;
   }
 
+  private completionIdentityScope(a: Agent) {
+    const liveAgents = this.host.agents();
+    this.workspace?.calendarIdentity?.observe(liveAgents, this.now());
+    return {
+      deviceId: a.deviceId, spaceId: a.spaceId, tabId: a.tabId, sessionKey: a.sessionKey,
+      exitedToShell: a.exitedToShell, isShell: a.isShell,
+      spaceAliases: resolveSpaceAliasNames(a, this.spaceRenameIndex),
+      liveAgents, identityIndex: this.spaceRenameIndex,
+    };
+  }
+
   private openCalendarTasksForAgent(a: Agent): WorkspaceTask[] {
     if (!this.workspace) return [];
-    const space = spaceOf(a)?.toLowerCase();
-    return this.workspace
-      .listTasks()
-      .map((r) => r.task)
-      .filter(
-        (t) =>
-          t.status !== "done" &&
-          (t.assigneeAgentKey === a.key || (Boolean(space) && (t.spaceKey ?? "").toLowerCase() === space)),
-      );
+    const scope = this.completionIdentityScope(a);
+    return scopeOpenCalendarTasksForAgent(
+      this.workspace.listTasks().map((r) => r.task),
+      { agentKey: a.key, ...scope, where: a.where, spaceName: spaceOf(a), agentCwd: a.cwd },
+      { liveAgents: scope.liveAgents, identityIndex: scope.identityIndex, allowUnscopedTasks: false },
+    ).eligibleTasks;
   }
 
   /**

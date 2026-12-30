@@ -34,6 +34,13 @@ export interface FeishuExtractedLink {
   href: string;
 }
 
+export interface FeishuRawMention {
+  key?: string;
+  name?: string;
+  open_id?: string;
+  id?: { open_id?: string; user_id?: string; union_id?: string };
+}
+
 export interface ParsedFeishuInboundContent {
   /** Cleaned readable text for `text` and text-bearing `post` messages, or `null` for pure non-text payloads. */
   text: string | null;
@@ -45,40 +52,142 @@ export interface ParsedFeishuInboundContent {
   attachments: SocialPhoneMessageAttachment[];
   /** Normalized Feishu message type. */
   messageType: string;
-  /** True only when `mentions` explicitly includes `botOpenId`. */
+  /** True only when `mentions` (or rich-text `post` `at` tags) explicitly include `botOpenId`. */
   mentionedBot: boolean;
+  /** Structured open_id / user_id mention targets extracted from `mentions` and `post` `at` tags (never guessed by name). */
+  mentionedOpenIds: string[];
   /** True when the message contains unreadable media/files not directly inspected by the model. */
   hasUnreadAttachment: boolean;
+  /** True when the message contains non-mention readable content (false for pure `@` mentions with no body). */
+  hasProseContent: boolean;
   /** Extracted link labels + URLs preserved verbatim (never auto-visited). */
   links: FeishuExtractedLink[];
 }
+
+const RAW_FEISHU_ID_RE = /^(?:ou|on|cli|oc)_[a-z0-9_-]+$/i;
+const RAW_MENTION_KEY_RE = /^@_user_\d+$/i;
 
 function cleanStr(value: unknown, maxLen = 1024): string {
   return typeof value === "string" ? value.trim().slice(0, maxLen) : "";
 }
 
-function stripMentionsAndNormalize(
-  raw: string,
-  mentions?: Array<{ key?: string; id?: { open_id?: string } }>,
-): string {
-  let cleaned = raw;
-  if (Array.isArray(mentions)) {
-    // Replace longer keys first (`@_user_10` before `@_user_1`) so prefix collisions never leave stray digits.
-    const sortedKeys = [
-      ...new Set(mentions.map((m) => (typeof m?.key === "string" ? m.key : "")).filter(Boolean)),
-    ].sort((a, b) => b.length - a.length);
-    for (const key of sortedKeys) {
-      cleaned = cleaned.split(key).join(" ");
-    }
-  }
-  return cleaned
-    .replace(/@_user_\d+/g, " ")
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function normalizeTextLines(raw: string): string {
+  return raw
     .replace(/\r\n?/g, "\n")
     .split("\n")
     .map((line) => line.replace(/[ \t]+/g, " ").trim())
     .filter(Boolean)
     .join("\n")
     .slice(0, MAX_EXTRACTED_TEXT_CHARS);
+}
+
+function sanitizeMentionDisplayName(rawName: unknown): string {
+  if (typeof rawName !== "string") return "";
+  const stripped = rawName
+    .replace(/<[^>]*>/g, " ")
+    .replace(/[\r\n\t\u0000-\u001f\u007f]+/g, " ")
+    .replace(/^@+/, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 64);
+  if (!stripped || RAW_FEISHU_ID_RE.test(stripped) || RAW_MENTION_KEY_RE.test(stripped)) return "";
+  return stripped;
+}
+
+interface MentionResolutionTable {
+  keyReplacements: Map<string, string>;
+  byKeyOrId: Map<string, { openId: string; isSelf: boolean; label: string }>;
+  allKeys: string[];
+}
+
+function buildMentionResolutionTable(
+  botOpenId: string | undefined,
+  mentions?: readonly FeishuRawMention[],
+  extraAtNames?: readonly { idOrKey: string; userName?: string }[],
+): MentionResolutionTable {
+  const selfId = cleanStr(botOpenId, 128);
+  const keyReplacements = new Map<string, string>();
+  const byKeyOrId = new Map<string, { openId: string; isSelf: boolean; label: string }>();
+  const allKeys = new Set<string>();
+  const entries: Array<{ key: string; openId: string; isSelf: boolean; baseName: string }> = [];
+
+  if (Array.isArray(mentions)) {
+    for (const m of mentions) {
+      const key = cleanStr(m?.key, 64);
+      const oid = cleanStr(m?.id?.open_id ?? m?.open_id, 128);
+      if (key) allKeys.add(key);
+      const isAll = key.toLowerCase() === "@_all" || oid.toLowerCase() === "all";
+      const isSelf = Boolean(!isAll && selfId && oid && oid === selfId);
+      const baseName = isAll ? (sanitizeMentionDisplayName(m?.name) || "所有人") : sanitizeMentionDisplayName(m?.name);
+      entries.push({ key, openId: oid, isSelf, baseName });
+    }
+  }
+  if (Array.isArray(extraAtNames)) {
+    for (const seg of extraAtNames) {
+      const idOrKey = cleanStr(seg.idOrKey, 128);
+      if (!idOrKey) continue;
+      if (entries.some((e) => (e.key && e.key === idOrKey) || (e.openId && e.openId === idOrKey))) continue;
+      const isAll = idOrKey.toLowerCase() === "all" || idOrKey.toLowerCase() === "@_all";
+      const oid = idOrKey.startsWith("@_") ? "" : idOrKey;
+      const isSelf = Boolean(!isAll && selfId && oid && oid === selfId);
+      const baseName = isAll ? (sanitizeMentionDisplayName(seg.userName) || "所有人") : sanitizeMentionDisplayName(seg.userName);
+      entries.push({ key: idOrKey.startsWith("@_") ? idOrKey : "", openId: oid, isSelf, baseName });
+    }
+  }
+
+  // Disambiguate distinct non-self open_ids that share an identical display name without ever leaking open_id.
+  const nameToDistinctIds = new Map<string, string[]>();
+  for (const e of entries) {
+    if (e.isSelf || !e.baseName) continue;
+    const identity = e.openId || e.key || e.baseName;
+    const list = nameToDistinctIds.get(e.baseName) ?? [];
+    if (!list.includes(identity)) list.push(identity);
+    nameToDistinctIds.set(e.baseName, list);
+  }
+
+  for (const e of entries) {
+    let label = "";
+    if (!e.isSelf && e.baseName) {
+      const identity = e.openId || e.key || e.baseName;
+      const siblings = nameToDistinctIds.get(e.baseName) ?? [];
+      const idx = siblings.length > 1 ? siblings.indexOf(identity) + 1 : 0;
+      label = idx > 0 ? `@${e.baseName}(${idx})` : `@${e.baseName}`;
+    }
+    const resolved = { openId: e.openId, isSelf: e.isSelf, label };
+    if (e.key) {
+      keyReplacements.set(e.key, e.isSelf ? " " : (label || " "));
+      byKeyOrId.set(e.key, resolved);
+    }
+    if (e.openId) byKeyOrId.set(e.openId, resolved);
+  }
+
+  return {
+    keyReplacements,
+    byKeyOrId,
+    allKeys: [...allKeys].sort((a, b) => b.length - a.length),
+  };
+}
+
+function replaceMentionsInText(raw: string, table: MentionResolutionTable): string {
+  let cleaned = raw;
+  if (table.allKeys.length > 0) {
+    const pattern = new RegExp(table.allKeys.map(escapeRegExp).join("|"), "g");
+    cleaned = cleaned.replace(pattern, (matched) => table.keyReplacements.get(matched) ?? " ");
+  }
+  return normalizeTextLines(cleaned.replace(/@_user_\d+/g, " "));
+}
+
+function stripAllMentionsForProseCheck(raw: string, table: MentionResolutionTable): string {
+  let cleaned = raw;
+  if (table.allKeys.length > 0) {
+    const pattern = new RegExp(table.allKeys.map(escapeRegExp).join("|"), "g");
+    cleaned = cleaned.replace(pattern, " ");
+  }
+  return normalizeTextLines(cleaned.replace(/@_user_\d+/g, " ").replace(/@_all\b/gi, " "));
 }
 
 function formatLinkSegment(labelRaw: string, hrefRaw: string, links: FeishuExtractedLink[]): string {
@@ -226,14 +335,21 @@ export function parseFeishuInboundContent(
   rawMsgType: string,
   rawContent: string,
   botOpenId?: string,
-  mentions?: Array<{ key?: string; id?: { open_id?: string } }>,
+  mentions?: readonly FeishuRawMention[],
 ): ParsedFeishuInboundContent {
   const messageType = cleanStr(rawMsgType, 32).toLowerCase() || "text";
-  const mentionedBot = Boolean(
-    botOpenId &&
-      Array.isArray(mentions) &&
-      mentions.some((m) => m?.id?.open_id === botOpenId),
-  );
+  const mentionedOpenIdSet = new Set<string>();
+  if (Array.isArray(mentions)) {
+    for (const m of mentions) {
+      const oid = cleanStr(m?.id?.open_id ?? m?.open_id, 128);
+      if (oid && oid.toLowerCase() !== "all") mentionedOpenIdSet.add(oid);
+    }
+  }
+  const resolveMentioned = () => {
+    const mentionedOpenIds = [...mentionedOpenIdSet];
+    const mentionedBot = Boolean(botOpenId && mentionedOpenIdSet.has(botOpenId));
+    return { mentionedBot, mentionedOpenIds };
+  };
   const links: FeishuExtractedLink[] = [];
   const attachments: SocialPhoneMessageAttachment[] = [];
 
@@ -250,8 +366,9 @@ export function parseFeishuInboundContent(
       modelText: "",
       attachments,
       messageType,
-      mentionedBot,
+      ...resolveMentioned(),
       hasUnreadAttachment: false,
+      hasProseContent: false,
       links,
     };
   }
@@ -262,22 +379,26 @@ export function parseFeishuInboundContent(
       modelText: "",
       attachments,
       messageType,
-      mentionedBot,
+      ...resolveMentioned(),
       hasUnreadAttachment: false,
+      hasProseContent: false,
       links,
     };
   }
 
   if (messageType === "text" && typeof parsed.text === "string") {
-    const cleaned = stripMentionsAndNormalize(parsed.text, mentions);
+    const table = buildMentionResolutionTable(botOpenId, mentions);
+    const cleaned = replaceMentionsInText(parsed.text, table);
+    const hasProseContent = Boolean(stripAllMentionsForProseCheck(parsed.text, table));
     return {
       text: cleaned,
       displayText: cleaned,
       modelText: cleaned,
       attachments,
       messageType,
-      mentionedBot,
+      ...resolveMentioned(),
       hasUnreadAttachment: false,
+      hasProseContent,
       links,
     };
   }
@@ -291,30 +412,68 @@ export function parseFeishuInboundContent(
         modelText: "[收到一条飞书富文本消息（未解析到可读正文，请回原消息查看）]",
         attachments,
         messageType,
-        mentionedBot,
+        ...resolveMentioned(),
         hasUnreadAttachment: true,
+        hasProseContent: false,
         links,
       };
     }
+    const extraAtNames: Array<{ idOrKey: string; userName?: string }> = [];
+    if (Array.isArray(root.content)) {
+      for (const para of root.content) {
+        if (!Array.isArray(para)) continue;
+        for (const seg of para) {
+          if (!seg || typeof seg !== "object") continue;
+          const s = seg as Record<string, unknown>;
+          if (cleanStr(s.tag, 32).toLowerCase() === "at") {
+            const idOrKey = cleanStr(s.user_id ?? s.open_id, 128);
+            const userName = cleanStr(s.user_name, 64) || undefined;
+            if (idOrKey) extraAtNames.push({ idOrKey, ...(userName ? { userName } : {}) });
+          }
+        }
+      }
+    }
+    const table = buildMentionResolutionTable(botOpenId, mentions, extraAtNames);
     const lines: string[] = [];
+    const proseLines: string[] = [];
     if (typeof root.title === "string" && root.title.trim()) {
       lines.push(root.title.trim());
+      proseLines.push(root.title.trim());
     }
     if (Array.isArray(root.content)) {
       for (const para of root.content) {
         if (!Array.isArray(para)) continue;
         const parts: string[] = [];
+        const proseParts: string[] = [];
         for (const seg of para) {
           if (!seg || typeof seg !== "object") continue;
           const s = seg as Record<string, unknown>;
           const tag = cleanStr(s.tag, 32).toLowerCase();
-          if (tag === "a" || typeof s.href === "string") {
+          if (tag === "at") {
+            const rawId = cleanStr(s.user_id ?? s.open_id, 128);
+            const entry = rawId ? table.byKeyOrId.get(rawId) : undefined;
+            const resolvedOid = entry?.openId || (rawId && !rawId.startsWith("@_") ? rawId : "");
+            if (resolvedOid && resolvedOid.toLowerCase() !== "all") mentionedOpenIdSet.add(resolvedOid);
+            if (entry && !entry.isSelf && entry.label) {
+              parts.push(entry.label);
+            } else if (!entry) {
+              const isAll = rawId.toLowerCase() === "all" || rawId.toLowerCase() === "@_all";
+              const isSelf = Boolean(!isAll && botOpenId && resolvedOid && resolvedOid === botOpenId);
+              if (!isSelf) {
+                const fallbackName = isAll ? (sanitizeMentionDisplayName(s.user_name) || "所有人") : sanitizeMentionDisplayName(s.user_name);
+                if (fallbackName) parts.push(`@${fallbackName}`);
+              }
+            }
+          } else if (tag === "a" || typeof s.href === "string") {
             const formatted = formatLinkSegment(
               typeof s.text === "string" ? s.text : "",
               typeof s.href === "string" ? s.href : "",
               links,
             );
-            if (formatted) parts.push(formatted);
+            if (formatted) {
+              parts.push(formatted);
+              proseParts.push(formatted);
+            }
           } else if (tag === "img" || (typeof s.image_key === "string" && s.image_key.trim())) {
             const imgKey = cleanStr(s.image_key, 256);
             if (imgKey) {
@@ -338,14 +497,19 @@ export function parseFeishuInboundContent(
             }
           } else if (typeof s.text === "string") {
             parts.push(s.text);
+            proseParts.push(s.text);
           }
         }
         const line = parts.join("").trim();
         if (line) lines.push(line);
+        const proseLine = proseParts.join("").trim();
+        if (proseLine) proseLines.push(proseLine);
       }
     }
-    const cleaned = stripMentionsAndNormalize(lines.join("\n"), mentions);
+    const cleaned = replaceMentionsInText(lines.join("\n"), table);
+    const hasProseContent = Boolean(stripAllMentionsForProseCheck(proseLines.join("\n"), table));
     const hasUnreadAttachment = attachments.length > 0;
+    const mentionInfo = resolveMentioned();
     if (cleaned) {
       const attHint = hasUnreadAttachment
         ? `\n[附带 ${attachments.length} 个未直接读取的媒体附件；未读取前请勿声称已查看附件内容，如需核对请引导回原消息]`
@@ -356,8 +520,9 @@ export function parseFeishuInboundContent(
         modelText: `${cleaned}${attHint}`,
         attachments,
         messageType,
-        mentionedBot,
+        ...mentionInfo,
         hasUnreadAttachment,
+        hasProseContent,
         links,
       };
     }
@@ -375,8 +540,9 @@ export function parseFeishuInboundContent(
         modelText,
         attachments,
         messageType,
-        mentionedBot,
+        ...mentionInfo,
         hasUnreadAttachment: true,
+        hasProseContent: false,
         links,
       };
     }
@@ -386,8 +552,9 @@ export function parseFeishuInboundContent(
       modelText: "",
       attachments,
       messageType,
-      mentionedBot,
+      ...mentionInfo,
       hasUnreadAttachment: false,
+      hasProseContent: false,
       links,
     };
   }
@@ -403,8 +570,9 @@ export function parseFeishuInboundContent(
       modelText: "[收到一条飞书图片消息（暂未直接读取图片内容，原消息已保留；未读取前严禁声称已查看图片，可提醒对方补充说明或回原消息核对）]",
       attachments,
       messageType,
-      mentionedBot,
+      ...resolveMentioned(),
       hasUnreadAttachment: true,
+      hasProseContent: false,
       links,
     };
   }
@@ -430,18 +598,20 @@ export function parseFeishuInboundContent(
       modelText,
       attachments,
       messageType,
-      mentionedBot,
+      ...resolveMentioned(),
       hasUnreadAttachment: true,
+      hasProseContent: false,
       links,
     };
   }
 
   if (messageType === "interactive") {
+    const table = buildMentionResolutionTable(botOpenId, mentions);
     const cardLines: string[] = [];
     walkCardNode(parsed, cardLines, links, attachments, 0);
     const dedupLines: string[] = [];
     for (const line of cardLines) {
-      const norm = stripMentionsAndNormalize(line, mentions);
+      const norm = replaceMentionsInText(line, table);
       if (norm && dedupLines[dedupLines.length - 1] !== norm) dedupLines.push(norm);
     }
     const summary = dedupLines.join("\n").trim().slice(0, MAX_EXTRACTED_TEXT_CHARS);
@@ -455,8 +625,9 @@ export function parseFeishuInboundContent(
       modelText,
       attachments,
       messageType,
-      mentionedBot,
+      ...resolveMentioned(),
       hasUnreadAttachment: !summary || attachments.length > 0,
+      hasProseContent: Boolean(summary),
       links,
     };
   }
@@ -481,8 +652,9 @@ export function parseFeishuInboundContent(
       modelText: `[收到一条飞书${tag}消息${fileName ? `：${fileName}` : ""}（暂未直接读取内容，请回原消息查看）]`,
       attachments,
       messageType,
-      mentionedBot,
+      ...resolveMentioned(),
       hasUnreadAttachment: true,
+      hasProseContent: false,
       links,
     };
   }
@@ -501,8 +673,9 @@ export function parseFeishuInboundContent(
       modelText: `[收到一条飞书${label.slice(1, -1)}（暂未展开完整内容，请回原消息查看）]`,
       attachments,
       messageType,
-      mentionedBot,
+      ...resolveMentioned(),
       hasUnreadAttachment: true,
+      hasProseContent: false,
       links,
     };
   }
@@ -513,8 +686,9 @@ export function parseFeishuInboundContent(
     modelText: "",
     attachments,
     messageType,
-    mentionedBot,
+    ...resolveMentioned(),
     hasUnreadAttachment: false,
+    hasProseContent: false,
     links,
   };
 }

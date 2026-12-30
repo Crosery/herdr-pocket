@@ -33,6 +33,7 @@ import {
   type AssistantTriageTier,
   type Notice,
 } from "@herdr-pocket/protocol";
+import { evaluateOwnerOutreachConstraints, type OwnerOutreachConstraint } from "./ownerOutreachConstraints.ts";
 import { isBoilerplate, planEscalationWaves, sendFirstAvailable, type EscalationWave, type EscalationOptions } from "./smartOutreachPolicy.ts";
 import { ReplyEscalation } from "./replyEscalation.ts";
 import { verifyEvidenceReceipt, type EvidenceReceipt } from "./proactiveEvidenceGate.ts";
@@ -84,6 +85,7 @@ export interface OutboundMediaAttachment {
 }
 
 export interface OutboundAdapterPayload {
+  phoneTarget?: {connectorId:string;replyInThread:boolean;humanConfirmed:boolean};
   channel: AssistantReachoutChannel;
   urgency: "normal" | "urgent";
   tier: AssistantTriageTier;
@@ -166,6 +168,7 @@ export interface NotifyOwnerRequest {
 }
 
 export interface ChannelReplyRequest {
+  phoneTarget?: OutboundAdapterPayload["phoneTarget"];
   ownerDirectedSplitMedia?: boolean;
   turnId?: string;
   userExplicitDualChannel?: boolean;
@@ -190,7 +193,7 @@ export type OutboundDispatchStatus =
   | "suppressed_origin_first"
   | "suppressed_copy_gate"
   | "suppressed_model_fault"
-  | "suppressed_quiet_hours"
+  | "suppressed_quiet_hours" | "suppressed_owner_rule"
   | "suppressed_rate_limit"
   | "needs_confirm"
   | "failed";
@@ -242,7 +245,7 @@ export interface PersistedIncidentRecord {
   acknowledgedAt?: number;
   acknowledgedBy?: string;
   noticeId?: string;
-  allowEmergencyMultiChannelChase?: boolean;
+  allowEmergencyMultiChannelChase?: boolean; systemVerifiedEmergency?: boolean;
   pendingWaves?: SerializedPendingWave[];
   pendingDeliveryPayload?: { notice: Notice; plainText: string; actionHint?: string };
 }
@@ -274,7 +277,7 @@ interface ActiveIncidentRecord {
   noticeId?: string;
   superseded?: boolean;
   stopped?: boolean;
-  allowEmergencyMultiChannelChase?: boolean;
+  allowEmergencyMultiChannelChase?: boolean; systemVerifiedEmergency?: boolean;
   escalationTimer?: ReturnType<typeof setTimeout>;
   armedWave?: SerializedPendingWave & { dueAt: number };
   pendingWaves?: SerializedPendingWave[];
@@ -282,7 +285,7 @@ interface ActiveIncidentRecord {
 }
 
 export interface SingleOutboundGatewayDeps {
-  getOwnerActivity?: () => EscalationOptions["ownerActivity"];
+  getOwnerActivity?: () => EscalationOptions["ownerActivity"]; getOwnerOutreachConstraints?: () => OwnerOutreachConstraint[];
   activePocketDelayMs?: number;
   awayWaveDelayMs?: number;
   adapters?: OutboundChannelAdapterMap;
@@ -643,8 +646,11 @@ export class SingleOutboundGateway {
     const plan = this.plan({ urgency, sourceChannel, explicitChannels,
       userExplicitDualChannel: req.userExplicitDualChannel ?? (explicitChannels.length > 1),
       escalateBackup: !custom.length && req.escalateBackup !== false });
-    const targetChannels = plan.wave1Channels;
-    const waves = custom.length ? custom : plan.followupWaves;
+    const ownerConstraints = this.deps.getOwnerOutreachConstraints?.() ?? [];
+    const wave1Eval = evaluateOwnerOutreachConstraints(ownerConstraints, { title: cleanTitle, summary: cleanExternalImText ?? cleanSummary, dedupKey, channels: plan.wave1Channels, nowMs: startedAt, systemVerifiedEmergency: req.systemVerifiedEmergency });
+    const targetChannels = wave1Eval.allowedChannels;
+    const waves = (custom.length ? custom : plan.followupWaves).map((w) => ({ ...w, channels: evaluateOwnerOutreachConstraints(ownerConstraints, { title: cleanTitle, summary: cleanExternalImText ?? cleanSummary, dedupKey, channels: w.channels, nowMs: startedAt, systemVerifiedEmergency: req.systemVerifiedEmergency }).allowedChannels })).filter((w) => w.channels.length > 0);
+    if (wave1Eval.blockedChannels.length > 0 && targetChannels.length === 0 && waves.length === 0) return this.recordSuppressed({ kind: "notify_owner", status: "suppressed_owner_rule", urgency, tier, dedupKey, incidentKey: explicitIncidentKey ?? dedupKey, sourceChannel, requestedChannels: plan.wave1Channels, startedAt, reason: wave1Eval.reason ?? "主人外推约束拦截外部触达" });
 
     // 0a. Read-Before-Notify sealed evidence gate (hard fail-closed when enforced or receipt provided).
     const checkEvidence = Boolean(
@@ -914,7 +920,7 @@ export class SingleOutboundGateway {
 
     // 5. Two-phase fan-out: dispatch external social channels first so `phone_push` and `desktop_notify`
     // receive the real populated `deliveredChannels` (never empty `[]`).
-    const incidentRec = this.reserve(baseNotice, stateFingerprint, urgency, latestRec);
+    const incidentRec = this.reserve(baseNotice, stateFingerprint, urgency, latestRec); incidentRec.systemVerifiedEmergency = req.systemVerifiedEmergency === true;
     const { delivered, failed, finalNotice } = await this.dispatchFanOut(baseNotice, {
       incidentRec, waves,
       targetChannels,
@@ -996,7 +1002,7 @@ export class SingleOutboundGateway {
       /** Optional external-IM-specific prose separated from short TTS `notice.body` and private `notice.details`. */
       externalImText?: string;
       /** Opt-in ONLY for system-verified true P0 emergency chasing across backup IMs after Wave 1 succeeds. */
-      allowEmergencyMultiChannelChase?: boolean;
+      allowEmergencyMultiChannelChase?: boolean; systemVerifiedEmergency?: boolean;
     },
   ):
     | { suppressed: true; result: OutboundDispatchResult; sanitizedNotice: Notice }
@@ -1013,7 +1019,7 @@ export class SingleOutboundGateway {
         targetChannels: AssistantReachoutChannel[];
         externalTargets: AssistantReachoutChannel[];
         waves: EscalationWave[];
-        allowEmergencyMultiChannelChase?: boolean;
+        allowEmergencyMultiChannelChase?: boolean; systemVerifiedEmergency?: boolean;
         reservation?: ActiveIncidentRecord;
         duplicate?: boolean;
         committed?: boolean;
@@ -1151,8 +1157,9 @@ export class SingleOutboundGateway {
     const effectiveUrgency: "normal" | "urgent" = copyGate.allowed ? urgency : "normal";
     const effectiveTier: AssistantTriageTier = copyGate.allowed ? tier : (localGate!.notice.triageTier ?? 1);
     const finalSanitizedNotice: Notice = copyGate.allowed ? sanitizedNotice : localGate!.notice;
-    const externalTargets = copyGate.allowed ? targetChannels.filter((ch) => !LOCAL_NOTIFY_CHANNEL_SET.has(ch)) : [];
-    const safeWaves = copyGate.allowed ? waves : [];
+    const proactiveConstraints = this.deps.getOwnerOutreachConstraints?.() ?? [];
+    const externalTargets = copyGate.allowed ? evaluateOwnerOutreachConstraints(proactiveConstraints, { title: sanitizedNotice.title, summary: externalBody, dedupKey, channels: targetChannels.filter((ch) => !LOCAL_NOTIFY_CHANNEL_SET.has(ch)), nowMs }).allowedChannels : [];
+    const safeWaves = copyGate.allowed ? waves.map((w) => ({ ...w, channels: evaluateOwnerOutreachConstraints(proactiveConstraints, { title: sanitizedNotice.title, summary: externalBody, dedupKey, channels: w.channels, nowMs }).allowedChannels })).filter((w) => w.channels.length > 0) : [];
     const rawLocalTargets = targetChannels.filter((ch) => LOCAL_NOTIFY_CHANNEL_SET.has(ch));
     const localTargets = copyGate.allowed
       ? rawLocalTargets
@@ -1323,7 +1330,7 @@ export class SingleOutboundGateway {
       stateFingerprint?: string;
       escalateBackup?: boolean;
       bypassAckGate?: boolean;
-      allowEmergencyMultiChannelChase?: boolean;
+      allowEmergencyMultiChannelChase?: boolean; systemVerifiedEmergency?: boolean;
       onBeforeLocalDeliver?: (finalNotice: Notice) => void;
     },
   ): Promise<OutboundDispatchResult> {
@@ -1527,8 +1534,8 @@ export class SingleOutboundGateway {
           text: effectiveText,
           plainText: effectiveText,
           sourceChannel: req.originChannel,
-          threadId: req.threadId,
-          replyToMessageId: req.replyToMessageId,
+          threadId: req.threadId, replyToMessageId: req.replyToMessageId,
+          ...(req.phoneTarget ? {phoneTarget:req.phoneTarget} : {}),
           chatType: effectiveChatType,
           ...(mediaList ? { media: mediaList } : {}),
         });
@@ -1565,9 +1572,7 @@ export class SingleOutboundGateway {
         ? {
             id: `mirror_${randomUUID().slice(0, 10)}`,
             ts: this.now(),
-            role: "assistant",
-            text: effectiveText,
-            via: "text",
+            role: "assistant", text: effectiveText, via: "text",
             triageTier: 1,
             ...(mirroredAttachments?.length ? { attachments: mirroredAttachments } : {}),
             origin: {
@@ -1581,9 +1586,7 @@ export class SingleOutboundGateway {
           }
         : undefined;
 
-    if (mirroredItem) {
-      this.deps.onMirrorTimelineItem?.(mirroredItem);
-    }
+    if (mirroredItem && !req.phoneTarget) this.deps.onMirrorTimelineItem?.(mirroredItem);
 
     const status: OutboundDispatchStatus = delivered.length > 0 ? "sent" : "failed";
     const audit = this.recordAudit({
@@ -1672,11 +1675,7 @@ export class SingleOutboundGateway {
   ): Promise<void> {
     rec.escalationTimer = undefined;
     rec.armedWave = undefined;
-    if (this.closed || rec.superseded || this.incidents.get(rec.incidentKey) !== rec) {
-      rec.pendingWaves = [];
-      rec.pendingDeliveryPayload = undefined;
-      return;
-    }
+    if (this.closed || rec.superseded || this.incidents.get(rec.incidentKey) !== rec) { rec.pendingWaves = []; rec.pendingDeliveryPayload = undefined; return; }
     const startedAt = this.now();
     if (rec.acknowledged) {
       rec.pendingWaves = [];
@@ -1699,7 +1698,9 @@ export class SingleOutboundGateway {
 
     const delivered: AssistantReachoutChannel[] = [];
     const failed: Array<{ channel: AssistantReachoutChannel; error: string }> = [];
-    for (const ch of waveChannels) {
+    const liveWaveEval = evaluateOwnerOutreachConstraints(this.deps.getOwnerOutreachConstraints?.() ?? [], { title: notice.title, summary: plainText || notice.body, dedupKey: rec.dedupKey, channels: waveChannels, nowMs: startedAt, systemVerifiedEmergency: rec.systemVerifiedEmergency });
+    if (liveWaveEval.blockedChannels.length > 0 && liveWaveEval.allowedChannels.length === 0) { rec.pendingWaves = []; rec.pendingDeliveryPayload = undefined; this.recordAudit({ kind: "escalation_wave", status: "suppressed_owner_rule", urgency: rec.urgency, tier: rec.urgency === "urgent" ? 2 : 1, dedupKey: rec.dedupKey, incidentKey: rec.incidentKey, sourceChannel: rec.sourceChannel, requestedChannels: [...waveChannels], deliveredChannels: [], failedChannels: [], latencyMs: 0, reason: liveWaveEval.reason ?? "主人外推约束拦截后备追发" }); return; }
+    for (const ch of liveWaveEval.allowedChannels) {
       if (this.stopped(rec)) {
         rec.pendingWaves = [];
         break;

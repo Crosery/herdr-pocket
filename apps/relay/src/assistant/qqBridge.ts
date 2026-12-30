@@ -20,9 +20,9 @@ import type {
 import type { ConnectorSecretRecord, QqConnectorSecret } from "./configstore.ts";
 import {
   emitBridgeTurnError,
-  emitBridgeTurnSilent,
+  serveBridgeTurn,
   enqueueBridgeOutbound,
-  resolveBridgeReplyDisposition,
+  type BridgeDelivery,
   trackBridgeChatTurn,
   type BridgeRawReply,
 } from "./bridgeReplySemantics.ts";
@@ -278,6 +278,7 @@ export class QqApiClient {
 }
 
 export interface QqBridgeInboundRequest {
+  deliverReply?: BridgeDelivery;
   connectorId: string;
   channelLabel: string;
   senderOpenId: string;
@@ -599,7 +600,8 @@ export class QqBridgeManager {
           error: res.error || "qq_send_failed",
         };
       }
-      if (i === 0 && res.id) firstId = res.id;
+      if (!res.id?.trim()) return {ok:false,sentChunks,totalChunks:chunks.length,error:"delivery_unverified"};
+      if (i === 0) firstId = res.id;
       sentChunks += 1;
     }
     rt.lastOutboundAt = this.now();
@@ -1045,6 +1047,7 @@ export class QqBridgeManager {
     },
   ): void {
     const queueKey = `${rt.connectorId}:${turn.chatId}`;
+    const generation = rt.generation;
     trackBridgeChatTurn(this.chatQueues, queueKey, async () => {
       if (this.closed) return;
       const acquired = await this.acquireSlot();
@@ -1059,7 +1062,8 @@ export class QqBridgeManager {
         return;
       }
       try {
-        const rawReply = await this.deps.askAssistant({
+        await serveBridgeTurn("qq", this.deps.onEvent, { connectorId: rt.connectorId, chatId: turn.chatId.slice(-8) }, deliverReply => this.deps.askAssistant({
+          deliverReply,
           connectorId: rt.connectorId,
           channelLabel: rt.label || "QQ",
           senderOpenId: turn.senderOpenId,
@@ -1078,20 +1082,14 @@ export class QqBridgeManager {
             channelLabel: rt.label || "QQ",
             direction: "inbound",
           },
-        });
-        const disposition = resolveBridgeReplyDisposition(rawReply);
-        if (disposition.kind !== "reply") {
-          emitBridgeTurnSilent(this.deps.onEvent, "qq", disposition, { connectorId: rt.connectorId, chatId: turn.chatId.slice(-8) });
-          return;
-        }
-        await enqueueBridgeOutbound(this.outboundQueues, queueKey, async () => {
-          if (this.closed) return;
+        }), (text, active) => enqueueBridgeOutbound(this.outboundQueues, queueKey, async () => {
+          if (this.closed || generation !== rt.generation || active?.() === false) return {ok:false, suppressed:true};
           const passive = rt.passiveReplies.get(turn.chatId);
           const startSeq = passive && passive.msgId === turn.messageId ? passive.nextSeq : 1;
-          const sendRes = await this.sendChunks(rt, turn.scope, turn.chatId, disposition.text, turn.messageId, startSeq);
-          if (passive && passive.msgId === turn.messageId) passive.nextSeq = startSeq + Math.max(1, sendRes.sentChunks);
-          this.deps.onEvent?.("info", "qq turn replied", { connectorId: rt.connectorId, chatId: turn.chatId.slice(-8) });
-        });
+          const result = await this.sendChunks(rt, turn.scope, turn.chatId, text, turn.messageId, startSeq);
+          if (passive && passive.msgId === turn.messageId) passive.nextSeq = startSeq + Math.max(1, result.sentChunks);
+          return result;
+        }));
       } catch (err) {
         emitBridgeTurnError(this.deps.onEvent, "qq", err, { connectorId: rt.connectorId, chatId: turn.chatId.slice(-8) });
       } finally {

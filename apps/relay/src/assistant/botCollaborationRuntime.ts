@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import {
   BOT_ANSWER_PREFIX, BOT_HANDOFF_MAX_DEPTH, BOT_MENTION_CONTEXT_AFTER, BOT_MENTION_CONTEXT_BEFORE, PROJECT_BOT_LIMITS,
-  extractBotMentions, sliceMentionContext,
+  BOT_ROOM_MEMBER_ERROR, BOT_ROOM_MAX_TEXT, BOT_ROOM_MENTION_REQUIRED, BOT_ROOM_REQUEST_CANCELLED, botRoomMentionPlan, sameBotRoomMembers, sliceMentionContext, type BotRoomTurnTarget,
   type BotHandoffRecord, type BotHandoffRequest, type BotRoomBusyResponse, type BotRoomDetail, type BotRoomRecord,
   type BotRoomRetryRequest, type BotRoomRetryResponse, type BotTurnFailureCode,
   type NeedsYouItem, type NeedsYouOverview, type ProjectBotRecord,
@@ -9,14 +9,14 @@ import {
 import { ASSISTANT_ACTION_TTL_MS } from "./actionGuard.ts";
 import type { ProjectBotStore } from "./projectBotStore.ts";
 import type { BotCollaborationStore } from "./botCollaborationStore.ts";
-import { ProjectBotStoreError, botId, botIds, conflict, forbidden, invalid, missing, required } from "./botCollaborationProfile.ts";
+import { MAX_PROJECT_BOT_BODY_BYTES, ProjectBotStoreError, botId, botIds, conflict, forbidden, invalid, missing, required } from "./botCollaborationProfile.ts";
 import { botTask, BotExecutionBridge, resultOf, type CollaborationServices } from "./botCollaborationBridge.ts";
 import { directQuestion, directRequestId, type RoomTurn } from "./roomContext.ts";
 import { isRunStoppedByRoom, nextRetryGeneration, runQuestionSequence, USER_ORIGIN, type DirectRunRecord } from "./botCollaborationRooms.ts";
 import { RoomLiveFeed } from "./botRoomLive.ts";
 
-// Groups use excerpts; a direct room validates the complete question before reserving a turn.
-export const MAX_PROJECT_BOT_BODY_BYTES = 256 * 1024;
+// The excerpt budget applies only to handoff summaries, never to the job sent to a model.
+export { MAX_PROJECT_BOT_BODY_BYTES };
 const MAX_REQUEST_TEXT = BOT_MENTION_CONTEXT_BEFORE + BOT_MENTION_CONTEXT_AFTER;
 type RoomInput = Pick<BotRoomRecord, "name" | "memberBotIds"> & Partial<Pick<BotRoomRecord, "leadBotId" | "replyMode">>;
 
@@ -221,16 +221,21 @@ export class BotCollaborationRuntime {
     return this.live.read(room, id => this.store.handoff(id));
   }
 
-  postRoomMessage(roomId: string, rawText: string, rawRequestId?: string, authorized: () => boolean = () => true) {
+  postRoomMessage(roomId: string, rawText: string, rawRequestId?: string, authorized: () => boolean = () => true,
+    expectedMembers?: readonly string[], complete = false) {
     const result = this.store.atomic(() => {
       const room = this.store.room(roomId);
       const direct = room.kind === "direct";
       if (!authorized()) forbidden("房间授权已失效");
-      const text = direct ? directQuestion(rawText) : required(rawText, MAX_PROJECT_BOT_BODY_BYTES);
+      if (expectedMembers && (direct || !expectedMembers.length)) invalid(BOT_ROOM_MEMBER_ERROR);
+      const text = direct ? directQuestion(rawText) : required(rawText, BOT_ROOM_MAX_TEXT);
+      if (/[\uD800-\uDFFF]/u.test(text)) invalid("消息包含不完整字符，请检查后再发送");
       const requestId = direct ? directRequestId(rawRequestId) : rawRequestId === undefined ? undefined : required(rawRequestId);
+      if (requestId && this.store.prevented(roomId, requestId)) conflict(BOT_ROOM_REQUEST_CANCELLED);
       const existing = requestId && this.store.findMessage(roomId, requestId);
       if (existing) {
         if (existing.text !== text) conflict("请求标识已被其他消息使用");
+        if (expectedMembers && !sameBotRoomMembers(expectedMembers, existing.mentions)) conflict(BOT_ROOM_MEMBER_ERROR);
         return { message: existing, handoffs: this.store.listHandoffs(roomId, existing.sequence), duplicate: true };
       }
       if (direct) {
@@ -247,25 +252,35 @@ export class BotCollaborationRuntime {
         return { message, handoffs: [run], duplicate: false };
       }
       const members = room.memberBotIds.map(id => this.bot(id));
-      const mentions = new Map<string, number>();
-      for (const { projectId, index } of extractBotMentions(text, members)) {
-        if (!mentions.has(projectId)) mentions.set(projectId, index);
+      const plan = botRoomMentionPlan(text, members);
+      const mentions = new Map(plan.mentions.map(m => [m.projectId, m.index]));
+      if (plan.invalid || (expectedMembers && !sameBotRoomMembers(expectedMembers, [...mentions.keys()]))) {
+        conflict(BOT_ROOM_MEMBER_ERROR);
       }
-      const targets = room.replyMode === "all" ? room.memberBotIds
-        : mentions.size ? [...mentions.keys()] : room.replyMode === "lead" ? [room.leadBotId] : [];
+      const targets = mentions.size ? [...mentions.keys()] : room.replyMode === "all" ? room.memberBotIds
+        : room.replyMode === "lead" ? [room.leadBotId] : [];
+      if (complete && !targets.length) invalid(BOT_ROOM_MENTION_REQUIRED);
       const message = this.store.appendMessage({
         roomId, role: "user", text, ...(mentions.size ? { mentions: [...mentions.keys()] } : {}),
       }, requestId);
-      const handoffs = targets.map(toBotId => {
-        const index = mentions.get(toBotId);
-        const excerpt = index === undefined ? text.slice(0, MAX_REQUEST_TEXT) : sliceMentionContext(text, index);
-        return this.enqueue({ roomId, fromBotId: USER_ORIGIN, toBotId, kind: "question", text: excerpt }, message.sequence, 1);
-      });
+      // enqueue validates each complete JSON task against the engine limit inside this
+      // transaction. If even one member's context overflows, roll back the whole turn.
+      const handoffs = targets.map(toBotId => this.enqueue(
+        { roomId, fromBotId: USER_ORIGIN, toBotId, kind: "question", text }, message.sequence, 1));
       return { message, handoffs, duplicate: false };
     });
     const handoffs = result.duplicate ? result.handoffs : result.handoffs.map(run => this.launch(run, authorized));
     if (!result.duplicate) this.live.changed(roomId);
-    return { message: result.message, handoffs, room: this.store.room(roomId), deduplicated: result.duplicate };
+    const room = this.store.room(roomId);
+    // Retain the old bounded previews for callers of the legacy endpoint only. The
+    // authoritative message, persisted handoffs and launched tasks always contain all text.
+    const previews = !complete && room.kind === "group" ? handoffs.map(run => {
+      const index = result.message.mentions?.includes(run.toBotId) ?
+        botRoomMentionPlan(run.text, room.memberBotIds.map(id => this.bot(id))).mentions.find(m => m.projectId === run.toBotId)?.index : undefined;
+      const text = index === undefined ? run.text.slice(0, MAX_REQUEST_TEXT).replace(/[\uD800-\uDBFF]$/u, "") : sliceMentionContext(run.text, index);
+      return text === run.text ? run : { ...run, text };
+    }) : handoffs;
+    return { message: result.message, handoffs: previews, room, deduplicated: result.duplicate };
   }
 
   /**
@@ -413,6 +428,7 @@ export class BotCollaborationRuntime {
   }
 
   private cancelFenced(): void {
+    this.bridge.phoneTeam.cancelRevoked();
     for (const [runId, jobId] of this.jobs) {
       const run = this.store.handoff(runId);
       if (run && (run.status === "queued" || run.status === "running")) continue;
@@ -431,6 +447,15 @@ export class BotCollaborationRuntime {
   }
 
   cancelRevoked(): void { this.cancelFenced(); }
+
+  stopTurn(roomId: string, target: BotRoomTurnTarget) {
+    const receipt = this.store.stopTurn(roomId, target);
+    if (receipt.result === "stopped") {
+      this.cancelFenced();
+      this.live.changed(roomId, !receipt.room.busy);
+    }
+    return { ok: true, ...target, ...receipt };
+  }
 
   stopRoom(roomId: string): BotRoomRecord {
     const room = this.store.stopRoom(roomId);

@@ -16,6 +16,7 @@ import {
   type WorkspaceTask,
 } from "@herdr-pocket/protocol";
 import { redact } from "../eventlog.ts";
+import { confirmedSnapshotSpace, scopeOpenCalendarTasksForAgent, type CalendarScopeLiveAgent, type SpaceRenameIndex } from "./calendarCandidateScope.ts";
 import type { Llm, LlmResult } from "./llm.ts";
 import type { WakeVerdict } from "./speech.ts";
 
@@ -133,7 +134,7 @@ const FORGED_CONTROL_HEADER_RE = /(?:^|\n)\s*---\s*(?:task[-_ ]?done|memory|完�
 const CONTROL_CHAR_RE = /[\u0000-\u0008\u000b-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/u;
 
 const INCOMPLETE_WAKE_SUMMARY_RE =
-  /还不能算完成|尚未完成|未完成|还没做完|待继续|未通过|核查失败|仍未解决|回滚|受阻/;
+  /还不能算完成|尚未完成|未完成|还没做完|待继续|未通过|核查失败|仍未解决|回滚|受阻|停下了|已停止|已暂停|被打断|中止|终止|先停在这|等你确认|等待确认/;
 
 const CALENDAR_INCOMPLETE_VERDICT_RE =
   /还不能算完成|尚未完成|不能标记完成|未完成|未过闸|缺(?:少)?证据|待补齐|核查失败|无法连接|未得出结果|自动检查时出错|请先修复|仍未解决|尚未收口|阻塞未解|重试失败/;
@@ -287,6 +288,8 @@ export interface AgentCompletionContext {
   deviceId?: string;
   deviceName?: string;
   spaceName?: string;
+  spaceId?: string; tabId?: string; sessionKey?: string; exitedToShell?: boolean; isShell?: boolean;
+  spaceAliases?: readonly string[]; liveAgents?: readonly CalendarScopeLiveAgent[]; identityIndex?: SpaceRenameIndex;
   agentTitle?: string;
   agentCwd?: string;
   askedText?: string;
@@ -654,11 +657,12 @@ function projectScopeMatchesHaystack(scope: string, haystackLower: string): bool
 
 function passesProjectFence(
   task: WorkspaceTask,
-  ctx: { spaceName?: string; agentTitle?: string; agentCwd?: string; askedText?: string; spokenText?: string },
+  ctx: { agentKey?: string; deviceId?: string; sessionKey?: string; spaceName?: string; spaceAliases?: readonly string[]; agentTitle?: string; agentCwd?: string; askedText?: string; spokenText?: string },
   haystackLower: string,
 ): boolean {
   const cwdLower = (ctx.agentCwd ?? "").normalize("NFKC").toLowerCase();
-  const ctxHeader = [ctx.spaceName, ctx.agentTitle, ctx.agentCwd, ctx.askedText, ctx.spokenText]
+  const verifiedNames = [ctx.spaceName, confirmedSnapshotSpace(task,ctx), ...(ctx.spaceAliases ?? [])];
+  const ctxHeader = [...verifiedNames, ctx.agentTitle, ctx.agentCwd, ctx.askedText, ctx.spokenText]
     .filter(Boolean)
     .join(" ")
     .normalize("NFKC")
@@ -666,14 +670,9 @@ function passesProjectFence(
 
   if (task.spaceKey?.trim()) {
     const taskSpace = task.spaceKey.trim().toLowerCase();
-    const agentSpace = (ctx.spaceName ?? "").trim().toLowerCase();
-    const spaceHit =
-      (agentSpace && agentSpace === taskSpace) ||
-      cwdLower.includes(taskSpace) ||
-      haystackLower.includes(taskSpace);
-    if ((agentSpace || cwdLower) && !spaceHit) {
-      return false;
-    }
+    const spaceNames = verifiedNames.map((s) => (s ?? "").trim().toLowerCase()).filter(Boolean);
+    const spaceHit = spaceNames.includes(taskSpace) || cwdLower.includes(taskSpace) || haystackLower.includes(taskSpace);
+    if ((spaceNames.length > 0 || cwdLower) && !spaceHit) return false;
   }
 
   const tags = extractBracketTags(`${task.title} ${task.goal ?? ""}`);
@@ -730,7 +729,7 @@ function hasExclusiveVendorConflict(taskProfile: SemanticProfile, evidenceProfil
 export function scoreSemanticTaskMatch(
   evidence: string,
   task: WorkspaceTask,
-  opts?: { spaceName?: string; agentTitle?: string; agentCwd?: string; askedText?: string; spokenText?: string },
+  opts?: { spaceName?: string; spaceAliases?: readonly string[]; agentTitle?: string; agentCwd?: string; askedText?: string; spokenText?: string },
 ): SemanticMatchScore {
   const haystackLower = [opts?.spaceName, opts?.agentTitle, opts?.agentCwd, evidence]
     .filter(Boolean)
@@ -1049,22 +1048,15 @@ export function matchOpenTasksForAgentCompletion(
 ): MatchedTaskCompletion[] {
   if (ctx.verdict !== "ok") return [];
   if (ctx.wakeSummary && INCOMPLETE_WAKE_SUMMARY_RE.test(ctx.wakeSummary)) return [];
+  if (!ctx.wakeSummary && ctx.saidText && INCOMPLETE_WAKE_SUMMARY_RE.test(ctx.saidText)) return [];
+  const turnEvidence = [ctx.askedText, ctx.spokenText, ctx.saidText, ctx.previewText, ctx.wakeSummary, ctx.wakeDetails].some((s) => Boolean(s?.trim()));
+  if (!turnEvidence) return [];
 
-  const openPool = tasks.filter((t) => t.status !== "done" && !isRecurringWorkspaceTask(t));
+  const openPool = scopeOpenCalendarTasksForAgent(tasks, ctx, { liveAgents: ctx.liveAgents, identityIndex: ctx.identityIndex }).eligibleTasks;
   if (openPool.length === 0) return [];
 
-  const fullHaystackRaw = [
-    ctx.spaceName,
-    ctx.agentTitle,
-    ctx.askedText,
-    ctx.spokenText,
-    ctx.saidText,
-    ctx.previewText,
-    ctx.wakeSummary,
-    ctx.wakeDetails,
-  ]
-    .filter(Boolean)
-    .join("\n");
+  const fullHaystackRaw = [ctx.spaceName, ctx.agentTitle, ctx.askedText, ctx.spokenText, ctx.saidText, ctx.previewText, ctx.wakeSummary, ctx.wakeDetails]
+    .filter(Boolean).join("\n");
   if (fullHaystackRaw && !hasSafeCompletionText(fullHaystackRaw)) return [];
 
   const byId = new Map<string, WorkspaceTask>(openPool.map((t) => [t.id, t]));
@@ -1259,9 +1251,8 @@ export async function judgeTaskCompletionsWithLlm(
     .normalize("NFKC")
     .toLowerCase();
 
-  const openPool = tasks.filter(
-    (t) => t.status !== "done" && !isRecurringWorkspaceTask(t) && passesProjectFence(t, ctx, fullHaystack),
-  );
+  const openPool = scopeOpenCalendarTasksForAgent(tasks, ctx, { liveAgents: ctx.liveAgents, identityIndex: ctx.identityIndex })
+    .eligibleTasks.filter((t) => passesProjectFence(t, ctx, fullHaystack));
   if (openPool.length === 0) return [];
 
   const titleCounts = new Map<string, number>();
@@ -1398,40 +1389,27 @@ export async function judgeTaskCompletionsWithLlm(
 export function findCandidateOpenTasksForAgent(
   tasks: readonly WorkspaceTask[],
   input: {
-    agentKey: string;
-    spaceName?: string;
-    agentTitle?: string;
-    agentCwd?: string;
-    askedText?: string;
-    spokenText?: string;
-    saidText?: string;
-    previewText?: string;
+    agentKey: string; deviceId?: string; spaceId?: string; tabId?: string; sessionKey?: string;
+    exitedToShell?: boolean; isShell?: boolean; spaceAliases?: readonly string[];
+    liveAgents?: readonly CalendarScopeLiveAgent[]; identityIndex?: SpaceRenameIndex;
+    spaceName?: string; agentTitle?: string; agentCwd?: string; askedText?: string; spokenText?: string; saidText?: string; previewText?: string;
   },
   limit = 6,
 ): WorkspaceTask[] {
-  const openPool = tasks.filter((t) => t.status !== "done" && !isRecurringWorkspaceTask(t));
+  const openPool = scopeOpenCalendarTasksForAgent(tasks, input, { liveAgents: input.liveAgents, identityIndex: input.identityIndex }).eligibleTasks;
   if (openPool.length === 0) return [];
 
-  const hayRaw = [
-    input.spaceName,
-    input.agentTitle,
-    input.agentCwd,
-    input.askedText,
-    input.spokenText,
-    input.saidText,
-    input.previewText,
-  ]
-    .filter(Boolean)
-    .join("\n");
+  const hayRaw = [input.spaceName, input.agentTitle, input.agentCwd, input.askedText, input.spokenText, input.saidText, input.previewText]
+    .filter(Boolean).join("\n");
   const hay = hayRaw.normalize("NFKC").toLowerCase();
   const mentionedCodes = new Set(extractTaskCodes(hayRaw));
-  const spaceLower = (input.spaceName ?? "").trim().toLowerCase();
+  const spaceNames = new Set([input.spaceName, ...(input.spaceAliases ?? [])].map((s) => (s ?? "").trim().toLowerCase()).filter(Boolean));
 
   const ranked: Array<{ task: WorkspaceTask; score: number }> = [];
   for (const t of openPool) {
     let score = 0;
     if (t.assigneeAgentKey === input.agentKey) score += CANDIDATE_WEIGHT_ASSIGNED;
-    if (spaceLower && (t.spaceKey ?? "").trim().toLowerCase() === spaceLower) score += CANDIDATE_WEIGHT_SPACE;
+    if (spaceNames.size > 0 && spaceNames.has((t.spaceKey ?? "").trim().toLowerCase())) score += CANDIDATE_WEIGHT_SPACE;
     const tCodes = extractTaskCodes(t.title);
     if (tCodes.some((c) => mentionedCodes.has(c))) score += CANDIDATE_WEIGHT_CODE;
     for (const tag of extractBracketTags(`${t.title} ${t.goal ?? ""}`)) {
