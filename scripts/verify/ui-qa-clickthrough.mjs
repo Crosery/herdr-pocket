@@ -863,7 +863,7 @@ async function exercise(send, url, { server, probes }, dir, report) {
     report.clickFlash = flashSummary;
     verify("stage-click-flash", () => auditAssistantStageClickFlash(flashSummary));
     await shot("chat", "assistant");
-    // Verify the left switcher accessible labels (对话 / 记忆 / 能力) and zero retired copy or ugly sidebar sleeping block
+    // Verify the left switcher accessible labels (对话 / 备忘录 / 能力) and zero retired copy or ugly sidebar sleeping block
     const navCheck = await evaluate(`(() => {
       const labels = Array.from(document.querySelectorAll('.v3-asst-switcher button'), b => (b.getAttribute('aria-label') || b.textContent || '').trim());
       const hasUglySleeping = Boolean(document.querySelector('[data-testid="sidebar-sleeping-sessions"]'));
@@ -872,7 +872,7 @@ async function exercise(send, url, { server, probes }, dir, report) {
       const banned = ['\u8fde\u63a5\u5668', '\u5b9a\u65f6\u4e0e\u8fde\u63a5', '\u5de5\u5177\u7bb1', '\u914d\u7f6e'].filter(w => text.includes(w));
       return { labels, hasUglySleeping, removedClutter, banned };
     })()`);
-    if (navCheck.labels.join("/") !== "对话/记忆/能力") throw new Error(`Unexpected switcher icon tabs: ${navCheck.labels.join("/")}`);
+    if (navCheck.labels.join("/") !== "对话/备忘录/能力") throw new Error(`Unexpected switcher icon tabs: ${navCheck.labels.join("/")}`);
     if (navCheck.hasUglySleeping) throw new Error("Removed sidebar-sleeping-sessions reappeared");
     if (navCheck.removedClutter.length) throw new Error(`Removed topbar clutter reappeared: ${navCheck.removedClutter.join(", ")}`);
     if (navCheck.banned.length) throw new Error(`Retired UI wording visible: ${navCheck.banned.join(", ")}`);
