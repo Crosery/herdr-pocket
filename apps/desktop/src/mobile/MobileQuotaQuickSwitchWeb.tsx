@@ -4,7 +4,10 @@
  * with Native Mobile and Desktop.
  */
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
-import { Gauge, RefreshCw, Zap } from "lucide-react";
+import * as LucideIcons from "lucide-react";
+const QuotaIcon = LucideIcons.Gauge ?? LucideIcons.Clock;
+const RefreshIcon = LucideIcons.RefreshCw ?? LucideIcons.Clock;
+const BoltIcon = LucideIcons.Zap ?? LucideIcons.ArrowUp;
 import {
   classifyAgentErrorCategory,
   type Agent,
@@ -115,7 +118,7 @@ export const MobileQuotaStatusDotWeb = memo(function MobileQuotaStatusDotWeb({
   return (
     <PocketIconButton tooltip={tooltip} aria-label={tooltip} data-testid={testId} onClick={onOpen}>
       <span style={{ position: "relative", display: "inline-flex", alignItems: "center", justifyContent: "center" }}>
-        <Gauge size={18} />
+        <QuotaIcon size={18} />
         <span
           aria-hidden="true"
           style={{
@@ -242,7 +245,7 @@ export const MobileQuotaQuickSwitchSheetWeb = memo(function MobileQuotaQuickSwit
         {quickPlan ? (
           <div style={{ padding: 12, borderRadius: 12, background: "var(--accent-soft)", border: "1px solid var(--line-pink)", display: "flex", flexDirection: "column", gap: 8 }}>
             <div className="row" style={{ gap: 6 }}>
-              <Zap size={15} style={{ color: "var(--accent-text)", flexShrink: 0 }} />
+              <BoltIcon size={15} style={{ color: "var(--accent-text)", flexShrink: 0 }} />
               <strong style={{ fontSize: 13.5, color: "var(--accent-text)" }}>
                 推荐切至 {quickPlan.target.label}{typeof quickPlan.target.primaryRemainPct === "number" ? `（剩 ${Math.round(quickPlan.target.primaryRemainPct)}%）` : ""}
               </strong>
@@ -300,7 +303,7 @@ export const MobileQuotaQuickSwitchSheetWeb = memo(function MobileQuotaQuickSwit
 
         <div className="row" style={{ justifyContent: "space-between", gap: 8 }}>
           <PocketButton size="sm" variant="ghost" disabled={loading || busyKey !== null} onClick={() => void loadAccounts(true)}>
-            <RefreshCw size={13} />刷新
+            <RefreshIcon size={13} />刷新
           </PocketButton>
           {onOpenFullQuotas ? (
             <PocketButton size="sm" variant="soft" onClick={() => { onOpenChange(false); onOpenFullQuotas(); }}>

@@ -314,7 +314,9 @@ describe("Real Vite + Headless Chrome E2E: Markdown, Notice, DocViewer & Termina
       import { createRoot } from "react-dom/client";
       import { flushSync } from "react-dom";
       import { shellStore, setWorkbenchMode, closeAssistantInlineBrowser } from "/src/shell/shellStore.ts";
+      import { localHostIdStore } from "/src/lib/fonts.ts";
       import { browserSpacesStore } from "/src/lib/browserSpaces.ts";
+      localHostIdStore.set("remote-studio");
       import { RichMarkdown } from "/src/lib/markdown.tsx";
       import { AssistantInlineProseNotice } from "/src/components/AssistantInlineProseNotice.tsx";
       import { PocketDocViewer } from "/src/components/FilePreviewRenderers.tsx";

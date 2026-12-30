@@ -508,7 +508,9 @@ async function startRelayWithTimedHost(pushOrder: PushOrder, unknownList = false
   const pendingTimers = new Set<ReturnType<typeof setTimeout>>();
 
   const sendToSocket = (sock: net.Socket, frame: unknown) => {
-    if (!sock.destroyed) sock.write(encodeWsTextFrame(JSON.stringify(frame)));
+    if (!sock.destroyed && sock.writable) {
+      try { sock.write(encodeWsTextFrame(JSON.stringify(frame))); } catch { /* ignore */ }
+    }
   };
   const broadcast = (frame: unknown) => {
     for (const sock of viewerSockets) sendToSocket(sock, frame);
@@ -536,6 +538,7 @@ async function startRelayWithTimedHost(pushOrder: PushOrder, unknownList = false
 
   server.on("upgrade", (req, socket) => {
     const sock = socket as net.Socket;
+    sock.on("error", () => {});
     sockets.add(sock);
     sock.on("close", () => {
       sockets.delete(sock);
@@ -544,10 +547,15 @@ async function startRelayWithTimedHost(pushOrder: PushOrder, unknownList = false
     const key = req.headers["sec-websocket-key"];
     if (!key) { sock.destroy(); return; }
     const accept = createHash("sha1").update(`${key}${WS_RFC6455_GUID}`).digest("base64");
+    const reqProto = String(req.headers["sec-websocket-protocol"] ?? "");
+    const protoLines = reqProto.split(",").map((s) => s.trim()).includes("herdr-pocket-v1")
+      ? ["Sec-WebSocket-Protocol: herdr-pocket-v1"]
+      : [];
     sock.write(
       [
         "HTTP/1.1 101 Switching Protocols",
         "Upgrade: websocket",
+        ...protoLines,
         "Connection: Upgrade",
         `Sec-WebSocket-Accept: ${accept}`,
         "",
@@ -1008,7 +1016,7 @@ describe("T-02 space close crash, empty-space isolation, and unsaved draft reten
       await cdp.clickPoint(backendPt.x, backendPt.y, "right");
       await cdp.waitFor("[...document.querySelectorAll('button')].some(b => (b.textContent || '').trim() === '关闭空间…')");
       await cdp.evalJson("[...document.querySelectorAll('button')].find(b => (b.textContent || '').trim() === '关闭空间…').click()");
-      await cdp.waitFor("document.body.textContent.includes('未保存的文件编辑将被保留')");
+      await cdp.waitFor("document.body.textContent.includes('未保存的文件编辑会原样保留')");
       await cdp.evalJson("[...document.querySelectorAll('button')].find(b => (b.textContent || '').trim() === '关闭空间').click()");
       await cdp.sleep(700);
 
@@ -1152,7 +1160,7 @@ describe("T-02 space close crash, empty-space isolation, and unsaved draft reten
           await cdp.clickPoint(backendPt.x, backendPt.y, "right");
           await cdp.waitFor("[...document.querySelectorAll('button')].some(b => (b.textContent || '').trim() === '关闭空间…')");
           await cdp.evalJson("[...document.querySelectorAll('button')].find(b => (b.textContent || '').trim() === '关闭空间…').click()");
-          await cdp.waitFor("document.body.textContent.includes('未保存的文件编辑将被保留')");
+          await cdp.waitFor("document.body.textContent.includes('未保存的文件编辑会原样保留')");
           // Cancel first -> draft remains
           await cdp.evalJson("[...document.querySelectorAll('button')].find(b => (b.textContent || '').trim() === '取消').click()");
           await cdp.sleep(200);

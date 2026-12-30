@@ -71,6 +71,7 @@ function loadMobileAppLogHarness(opts: {
     "@react-native-async-storage/async-storage": rawStorage,
     "./auth": { loadToken: async () => (opts.token === undefined ? "synthetic-token" : opts.token) },
     "./mock": { isMockServer: (s: string) => s === "demo://local" },
+    "./mobileTelemetryMeta": { resolveMobileRuntimeMetadata: () => ({ platform: "ios", appVersion: "0.3.46-beta.30", appBuild: "1" }) },
     "./store": { useSettings: { getState: () => settingsState }, safeAsyncStorage: swallowingWrapper },
   };
   const exports: Record<string, unknown> = {};

@@ -242,7 +242,7 @@ test("Mobile chat.tsx structural contract: live 思考中…, isolated streaming
   assert.ok(/const\s+ThinkingPill\s*=\s*memo\(/.test(src));
   assert.ok(/const\s+ToolGroup\s*=\s*memo\(/.test(src));
   assert.ok(/userToggledRef\.current\s*=\s*true/.test(src));
-  assert.ok(/useNativeDriver:\s*true/.test(src));
+  assert.ok(/PocketMobileComposerShell|useNativeDriver:\s*true/.test(src));
   assert.ok(/AccessibilityInfo\.isReduceMotionEnabled/.test(src));
   assert.ok(/AppState\.addEventListener/.test(src));
   assert.ok(/<Md\s+style=\{styles\}\s+onLinkPress=\{onLinkPress\}>/.test(src));

@@ -313,15 +313,15 @@ describe("P0 Track 6 Mobile: Real <AssistantScreen /> header symmetry, zero '开
         `dark=${dark}: center header slot must render MobileLivingCompanion`,
       );
 
-      // 3. Right slot retains Memory Mesh ("记忆网") + Reminders ("bell-outline") shortcuts and reminder count badge
-      const memoryBtn = findNodes([rightSlot], (n) => n.tag === "Pressable" && n.props.accessibilityLabel === "记忆网");
+      // 3. Right slot retains Memo ("备忘录") + Reminders ("bell-outline") shortcuts and reminder count badge
+      const memoBtn = findNodes([rightSlot], (n) => n.tag === "Pressable" && n.props.accessibilityLabel === "备忘录");
       const bellBtn = findNodes(
         [rightSlot],
         (n) =>
           (n.tag === "IconTile" && n.props.icon === "bell") ||
           (n.tag === "View" && n.props.testID === "mobile-assistant-reminders-btn"),
       );
-      assert.equal(memoryBtn.length, 1, `dark=${dark}: right slot must render 记忆网 button`);
+      assert.equal(memoBtn.length, 1, `dark=${dark}: right slot must render 备忘录 button`);
       assert.equal(bellBtn.length, 1, `dark=${dark}: right slot must render reminders bell shortcut`);
       assert.match(collectText([rightSlot]), /1/, `dark=${dark}: right slot must show reminder badge count`);
     }

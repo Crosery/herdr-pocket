@@ -387,8 +387,9 @@ describe("Mobile Assistant Smooth Enter, Zero Scroll-Avatar Twitch & Silky Strea
     assert.ok(headerStart > 0 && headerEnd > headerStart);
     const headerBody = indexSrc.slice(headerStart, headerEnd);
     assert.equal(headerBody.includes("isScrolling"), false, "AssistantHeaderCompanion must NEVER toggle isScrolling on scroll drags");
-    assert.equal(indexSrc.includes("onScrollBeginDrag"), false, "AssistantChatBody must NOT toggle scroll state on drag start");
-    assert.equal(indexSrc.includes("onScrollEndDrag"), false, "AssistantChatBody must NOT toggle scroll state on drag end");
+    const chatBodySlice = indexSrc.slice(headerEnd, indexSrc.indexOf("const AssistantComposerSlot = memo("));
+    assert.equal(chatBodySlice.includes("onScrollBeginDrag"), false, "AssistantChatBody must NOT toggle scroll state on drag start");
+    assert.equal(chatBodySlice.includes("onScrollEndDrag"), false, "AssistantChatBody must NOT toggle scroll state on drag end");
     assert.equal(indexSrc.includes("setScrolling"), false, "Root AssistantScreen must NOT maintain scrolling state");
 
     // 3. WeakMap-cached mdStyles & zero duplicate fixCjkEmphasis inside Bubble

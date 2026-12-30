@@ -23,8 +23,10 @@ const mock=`
  export const assistantAvatarStore=createStore({avatarId:"user"});
  export const resolveCompanionMoodAsset=()=>"portrait.webp";
  export const resolveCompanionMoodMotionVideo=()=>undefined;
- export const XiaoyangOrb=()=>null,recordControlChange=()=>{},logger={},getCurrentPageContext=()=>({}),
-  popL3Surface=()=>{},pushL3Surface=()=>{},overlayStore=createStore({});
+ export const XiaoyangOrb=()=>null,recordControlChange=()=>{},logger={},logAction=()=>{},getCurrentPageContext=()=>({}),
+  popL3Surface=()=>{},pushL3Surface=()=>{},overlayStore=createStore({open:0}),
+  modalStackStore=createStore({stack:[]}),registerOpenModal=()=>{},unregisterOpenModal=()=>{},
+  dismissTransientToasts=()=>{},subscribeTransientToastDismiss=()=>()=>{};
 `;
 const ports=new Set(["../lib/log","../lib/pageTelemetry","../lib/actionTelemetry","../lib/store","../lib/overlayStore",
   "./MascotAndVendor","../../lib/bridge","../../lib/assistantAvatarStore","../../lib/assistant","../../lib/store"]);

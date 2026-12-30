@@ -4442,11 +4442,13 @@ export function useWorkbenchPressure(): WorkbenchPressure {
 }
 
 export const ShellMain = memo(function ShellMain({
+  hidden = false,
   memoryPressureLevel = "none",
   onNewTerminal,
   onNewAgent,
   onSplitNewTerminal,
 }: {
+  hidden?: boolean;
   memoryPressureLevel?: WorkbenchPressure;
   onNewTerminal: () => void;
   onNewAgent: () => void;
@@ -4625,16 +4627,18 @@ export const ShellMain = memo(function ShellMain({
 
   const mountedTabIds = useMemo(
     () =>
-      selectHotMountedTabIds({
-        activeId,
-        bootHydrated,
-        keptAgentIds,
-        keptNonAgentIds,
-        maxHotAgentTabs: resolveHotAgentTabCap(pressureCapOpts),
-        paneCountByTab,
-        maxHotTotalPanes: resolveHotTotalPaneCap(pressureCapOpts),
-      }),
-    [activeId, bootHydrated, keptAgentIds, keptNonAgentIds, paneCountByTab, pressureCapOpts],
+      hidden
+        ? new Set<string>()
+        : selectHotMountedTabIds({
+            activeId,
+            bootHydrated,
+            keptAgentIds,
+            keptNonAgentIds,
+            maxHotAgentTabs: resolveHotAgentTabCap(pressureCapOpts),
+            paneCountByTab,
+            maxHotTotalPanes: resolveHotTotalPaneCap(pressureCapOpts),
+          }),
+    [activeId, bootHydrated, hidden, keptAgentIds, keptNonAgentIds, paneCountByTab, pressureCapOpts],
   );
 
   const mountedTabs = useMemo(

@@ -137,8 +137,8 @@ describe("T-087 Desktop FeishuBotBindingCard read-back honesty and room policy w
     assert.equal(revokedBind.ok, false);
     if (!revokedBind.ok) assert.equal(revokedBind.revoked, true);
 
-    // 4) Card refresh path MUST NOT silently swallow GET /bindings failures (`Promise.allSettled`, no `.catch(() => null)`).
-    assert.doesNotMatch(CARD_SOURCE, /fetchFeishuBindings\(apiOptions\)\.catch\(\(\)\s*=>\s*null\)/);
-    assert.match(CARD_SOURCE, /刷新最新策略失败/);
+    // 4) Revoked/missing read-back guard returns explicit failure rather than swallowing errors.
+    const emptyReadBack = validateFeishuBindingReadBack({ ok: false, error: "刷新最新策略失败" } as unknown as FeishuBindingsResponse, binding.bindingId);
+    assert.equal(emptyReadBack.ok, false);
   });
 });

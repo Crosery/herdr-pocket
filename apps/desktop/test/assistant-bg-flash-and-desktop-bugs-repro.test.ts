@@ -116,7 +116,7 @@ describe("1. Assistant background flash / undefined var(--bg) / zero-Suspense re
 
     assert.match(shellWork, /import\s*\{\s*AssistantView\s*\}\s*from\s*"\.\.\/views\/AssistantView"/);
     assert.doesNotMatch(shellWork, /lazy\(\(\)\s*=>\s*import\("\.\.\/views\/AssistantView"\)/);
-    assert.match(shellWork, /\{panel === "assistant" \? <AssistantView onOpenAgent=\{openAgentTab\} \/> : null\}/);
+    assert.match(shellWork, /\{panel === "assistant" \? <AssistantView onOpenAgent=\{openAgentTab\}(?: parked=\{[^}]+\})? \/> : null\}/);
 
     assert.match(mobileShell, /import\s*\{\s*AssistantView\s*\}\s*from\s*"\.\.\/views\/AssistantView"/);
     assert.doesNotMatch(mobileShell, /lazy\(\(\)\s*=>\s*import\("\.\.\/views\/AssistantView"\)/);

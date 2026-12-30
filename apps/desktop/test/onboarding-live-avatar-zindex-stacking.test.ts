@@ -36,7 +36,10 @@ describe("LiveAvatarDiyModal stacks strictly above AssistantOnboardingModal when
     );
 
     // Global single-modal coordinator ensures lower modals suspend cleanly (zero card-on-card).
-    const pocketUiSrc = readFileSync(path.join(DESKTOP_SRC, "components/PocketUI.tsx"), "utf8");
+    const pocketUiSrc =
+      readFileSync(path.join(DESKTOP_SRC, "components/PocketUI.tsx"), "utf8") +
+      "\n" +
+      readFileSync(path.join(DESKTOP_SRC, "lib/overlayStore.ts"), "utf8");
     assert.match(pocketUiSrc, /export const modalStackStore/);
     assert.match(pocketUiSrc, /data-modal-suspended=\{suspended \? "true" : undefined\}/);
   });

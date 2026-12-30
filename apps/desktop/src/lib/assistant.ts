@@ -498,7 +498,7 @@ function byTime(items: AssistantItem[]): AssistantItem[] {
   return items.slice().sort((a, b) => a.ts - b.ts);
 }
 
-const OPTIMISTIC_ITEM_PREFIX = "opt-u-";
+const OPTIMISTIC_ITEM_PREFIX = OPTIMISTIC_ASSISTANT_ITEM_PREFIX;
 const DEFAULT_OPTIMISTIC_BUSY_LABEL = "正在思考";
 /** Extended HTTP upload timeout when sending multimodal image attachments over slow uplinks. */
 const ASSISTANT_UPLOAD_TIMEOUT_MS = 45_000;

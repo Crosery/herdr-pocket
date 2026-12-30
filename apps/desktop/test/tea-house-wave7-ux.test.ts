@@ -63,7 +63,7 @@ test("Wave 7 Track 2: clean assistant topbar (zero clutter), native partner laun
       }),
     ),
   );
-  const [navigation, tools] = headerHtml.split('<div class="v3-asst-topbar-right">');
+  const [navigation, tools] = headerHtml.split('<div class="v3-asst-topbar-right"');
   assert.ok(navigation?.includes('<div class="v3-asst-topbar-left"><nav class="v3-asst-switcher"'));
   assert.ok(navigation?.endsWith("</nav></div>"));
   assert.equal(navigation?.match(/<button\b/g)?.length, 3);

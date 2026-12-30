@@ -734,7 +734,8 @@ function normalizePersistedShellState(rawInput: unknown): PersistedShellState | 
   const treeOps = { root: tabRootNode, apply: applyRootToTab };
   const parsedTabs = uniqueShellTabs(raw.tabs.filter(isValidPersistedTab).map(normalizePersistedTab));
   const { tabs: liveTabs } = pruneTombstonedShellTabs(parsedTabs, treeOps);
-  const { tabs: dedupedTabs, remap: dedupeRemap } = dedupeFileTabs(liveTabs, treeOps);
+  let localHostId: string | null = null; try { localHostId = localHostIdStore.get(); } catch { /* circular module init */ }
+  const { tabs: dedupedTabs, remap: dedupeRemap } = dedupeFileTabs(liveTabs, treeOps, { localHostId });
   const rawActive = typeof raw.active === "string" ? (dedupeRemap.get(raw.active) ?? raw.active) : null;
   const { tabs } = pruneTabsToCap(dedupedTabs, rawActive, MAX_OPEN_TABS);
   const validTabIds = new Set(tabs.map((t) => t.id));
@@ -2673,7 +2674,7 @@ export function splitTabPane(
     const fileAbs = normalizedContent.kind === "file" ? fileAbsPath(normalizedContent.path, normalizedContent.absPath, lookupCwd(normalizedContent.agentKey)) : undefined;
     if (normalizedContent.kind === "file") {
       const existingInTab = leaves.find((l) =>
-        l.content.kind === "file" && sameFile(l.content, normalizedContent.agentKey, normalizedContent.path, fileAbs, { existingCwd: lookupCwd(l.content.agentKey), spaceKey: fileScope }),
+        l.content.kind === "file" && sameFile(l.content, normalizedContent.agentKey, normalizedContent.path, fileAbs, { existingCwd: lookupCwd(l.content.agentKey), localHostId: localHostIdStore.get(), spaceKey: fileScope }),
       );
       if (existingInTab) {
         resultPaneId = existingInTab.id;
@@ -2687,7 +2688,7 @@ export function splitTabPane(
     }
     const existingOtherFile =
       normalizedContent.kind === "file" && !opts?.newPaneId
-        ? findSameFileLeafInOtherTabs(s.tabs, tabId, normalizedContent.agentKey, normalizedContent.path, fileAbs, treeOps, { lookupCwd, spaceKey: fileScope })
+        ? findSameFileLeafInOtherTabs(s.tabs, tabId, normalizedContent.agentKey, normalizedContent.path, fileAbs, treeOps, { lookupCwd, localHostId: localHostIdStore.get(), spaceKey: fileScope })
         : null;
     const effectivePaneId = existingOtherFile && !leaves.some((l) => l.id === existingOtherFile.id) ? existingOtherFile.id : newPaneId;
     const targetId = paneId && leaves.some((l) => l.id === paneId) ? paneId : focusedLeafOfTab(tab).id;
@@ -2717,7 +2718,7 @@ export function splitTabPane(
         continue;
       }
       if (normalizedContent.kind === "file") {
-        const pruned = pruneFileFromTab(t, normalizedContent.agentKey, normalizedContent.path, fileAbs, treeOps, { lookupCwd, spaceKey: fileScope });
+        const pruned = pruneFileFromTab(t, normalizedContent.agentKey, normalizedContent.path, fileAbs, treeOps, { lookupCwd, localHostId: localHostIdStore.get(), spaceKey: fileScope });
         if (pruned) nextTabs.push(pruned);
         else { focusHistoryByTab.delete(t.id); removedIds.add(t.id); }
         continue;
@@ -3755,7 +3756,7 @@ export function reconcileHostHerdrDoc(
       insertAt < 0
         ? [...reconciledHostTabs, ...otherTabs]
         : [...otherTabs.slice(0, insertAt), ...reconciledHostTabs, ...otherTabs.slice(insertAt)];
-    const dedupedNext = dedupeFileTabs(rawNextTabs, { root: tabRootNode, apply: applyRootToTab }, { lookupCwd: (k) => lookupAgent(k)?.cwd });
+    const dedupedNext = dedupeFileTabs(rawNextTabs, { root: tabRootNode, apply: applyRootToTab }, { lookupCwd: (k) => lookupAgent(k)?.cwd, localHostId: localHostIdStore.get() });
     const nextTabs = dedupedNext.tabs;
     for (const [oldId, keptId] of dedupedNext.remap) idRemap.set(oldId, keptId);
 
@@ -3821,8 +3822,6 @@ export function reconcileHostHerdrDoc(
   });
 }
 
-function makeFallbackAgentKey(hostId: string, docTabId: string): string {
-  return `${hostId}/hc:${docTabId}`;
-}
-
+function makeFallbackAgentKey(hostId: string, docTabId: string): string { return `${hostId}/hc:${docTabId}`; }
+queueMicrotask(() => { const run = () => { const localHostId = localHostIdStore.get(); if (!localHostId) return; const s = shellStore.get(); const { tabs, remap } = dedupeFileTabs(s.tabs, { root: tabRootNode, apply: applyRootToTab }, { localHostId }); if (tabs !== s.tabs) set(remapShellIds(s, tabs, remap)); }; run(); localHostIdStore.subscribe(run); });
 export { stableSplitLeafKeys } from "./fileTabDedupe";

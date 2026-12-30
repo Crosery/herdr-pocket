@@ -471,7 +471,7 @@ test("Assistant composer draft survives Chat -> Today -> Chat and Chat -> Routin
   // Structural verification: draft is isolated in `useAssistantDraft` so segment switches keep unsent drafts without re-rendering message rows
   const indexSrc = readMobileText("src/app/(tabs)/index.tsx");
   assert.match(indexSrc, /useAssistantDraft/);
-  assert.match(indexSrc, /useAssistantDraft\.getState\(\)\.applySendResult\(raw,\s*true\)/);
+  assert.match(indexSrc, /useAssistantDraft\.getState\(\)\.beginSend\(raw,\s*stagedPics\)/);
   assert.match(indexSrc, /await clearAssistant\(\);\s*useAssistantDraft\.getState\(\)\.clearDraft\(\);/);
 
   const composerBody = indexSrc.slice(indexSrc.indexOf("function Composer("));

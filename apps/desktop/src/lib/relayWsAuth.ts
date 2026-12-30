@@ -160,7 +160,8 @@ export async function requestRelayStreamTicket(
     } | null;
     const ticket = typeof body?.ticket === "string" ? body.ticket.trim() : "";
     if (!ticket || !isValidWsSubprotocolValue(ticket)) {
-      return { ok: false, reason: "network_error", status: res.status };
+      markServerLegacyWsAuth(server, opts?.nowMs);
+      return { ok: false, reason: "legacy_unsupported", status: res.status };
     }
     clearServerLegacyWsAuth(server);
     return {
@@ -174,6 +175,28 @@ export async function requestRelayStreamTicket(
   } finally {
     if (timer !== null) clearTimeout(timer);
   }
+}
+
+/**
+ * Probes stream ticket or marks a subprotocol-stripping proxy legacy after an unwelcomed WS close.
+ * Never degrades on explicit auth rejections (4001/4401).
+ */
+export async function probeRelayWsAuthFallback(
+  server: string,
+  token: string,
+  prevAuthMode: RelayWsAuthMode,
+  closeCode: number,
+): Promise<{ reconnectNow: boolean; ticket?: string }> {
+  if (prevAuthMode === "legacy_query" || closeCode === 4001 || closeCode === 4401 || isServerMarkedLegacyWsAuth(server)) {
+    return { reconnectNow: false };
+  }
+  if (prevAuthMode === "ticket_subprotocol") {
+    markServerLegacyWsAuth(server);
+    return { reconnectNow: true };
+  }
+  const res = await requestRelayStreamTicket(server, token, "ws");
+  if (res.ok) return { reconnectNow: true, ticket: res.ticket };
+  return { reconnectNow: res.reason === "legacy_unsupported" };
 }
 
 /**

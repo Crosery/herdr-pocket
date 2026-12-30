@@ -124,7 +124,7 @@ const PrimaryPhonePartners = memo(function PrimaryPhonePartners({
   const [peerId, setSelectedPeer] = useState<string | null>(null);
   const selectedPeer = !pendingInvitePreview && peerId && peers.find(p => p.peerIdentityId === peerId && p.peerIdentityId !== identity?.identityId);
   const [rosterQuery, setRosterQuery] = useState("");
-  const live = useRef(false);
+  const live = useRef(true);
   const working = useRef(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [QrComp, setQrComp] = useState<QrCodeComp | null>(null);

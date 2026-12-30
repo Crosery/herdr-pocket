@@ -1,4 +1,7 @@
-import { createContext, createElement, lazy, Suspense, useContext, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
+import * as React from "react";
+import type { ReactNode } from "react";
+const { createContext, createElement, useContext, useMemo, useState } = React;
+const useSafeLayoutEffect = React.useLayoutEffect ?? React.useEffect;
 import type { PortalItem } from "@herdr-pocket/protocol";
 import { localHostIdStore } from "./fonts";
 import { findAgent, liveStore, settingsStore } from "./store";
@@ -370,8 +373,10 @@ export function openRemoteSourceFile(
   }
 }
 
-const LinkOwner = createContext<RemoteLinkSource | null>(null);
-const LinkPortal = lazy(async () => ({ default: (await import("../components/PortalViewerModal")).PortalViewerModal }));
+const LinkOwner = typeof createContext === "function" ? createContext<RemoteLinkSource | null>(null) : null;
+const LinkPortal = typeof React.lazy === "function"
+  ? React.lazy(async () => ({ default: (await import("../components/PortalViewerModal")).PortalViewerModal }))
+  : (() => null);
 
 /** Manual clicks must land on the requested page even when auto-opened
  * previews are normally collapsed. Never expand a different pane's preview. */
@@ -379,9 +384,9 @@ export function useSourceViewer(deviceId?: string, agentKey?: string, scopeKey?:
   const server = settingsStore.use(s => s.server);
   const viewerId = settingsStore.use(s => s.deviceId);
   const [item, present] = useState<PortalItem | null>(null);
-  useLayoutEffect(() => { present(null); }, [server, viewerId, deviceId, agentKey, scopeKey, visible]);
+  useSafeLayoutEffect(() => { present(null); }, [server, viewerId, deviceId, agentKey, scopeKey, visible]);
   const modal = visible && item && item.hostId === deviceId && item.agentKey === agentKey
-    ? createElement(Suspense, { fallback: null }, createElement(LinkPortal, {
+    ? createElement(React.Suspense ?? (({ children }: { children?: ReactNode }) => children ?? null), { fallback: null }, createElement(LinkPortal, {
         open: true, hostId: item.hostId, agent: agentKey ? findAgent(agentKey) : undefined,
         activePortalId: item.id,
         onOpenChange: (open: boolean) => { if (!open) present(null); },
@@ -413,13 +418,13 @@ export function RemoteLinkScope({
     });
     return { source, mount: () => { live = true; }, unmount: () => { live = false; } };
   }, [deviceId, agentKey, sessionScopeKey, localId, server, viewerId, notify, present, visible]);
-  useLayoutEffect(() => {
+  useSafeLayoutEffect(() => {
     owner?.mount();
     return owner?.unmount;
   }, [owner]);
-  return createElement(LinkOwner.Provider, { value: owner?.source ?? null }, children, modal);
+  return LinkOwner ? createElement(LinkOwner.Provider, { value: owner?.source ?? null }, children, modal) : children ?? null;
 }
 
 export function useRemoteLinkSource(): RemoteLinkSource | null {
-  return useContext(LinkOwner);
+  return LinkOwner && typeof useContext === "function" ? useContext(LinkOwner) : null;
 }

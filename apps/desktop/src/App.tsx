@@ -363,13 +363,10 @@ function PocketAppShell() {
     localDismissed: assistantOnboardingDismissSeq < 0 ? true : undefined,
   });
   const firstAssistantEntryEligible = shouldAutoOpenAssistantPageFirstEntry({
-    bootReady: boot === "ready",
-    scopeKey: overlayScopeKey,
-    inAssistantView,
-    guideOpen: Boolean(guide),
-    phoneOpen,
-    partnerIntent,
-    seenByScope: assistantPageOnboardingSeen,
+    bootReady: boot === "ready", scopeKey: overlayScopeKey, inAssistantView, guideOpen: Boolean(guide),
+    phoneOpen, partnerIntent, seenByScope: assistantPageOnboardingSeen, server, lifecycleServerSynced,
+    lifecycle, configLoaded: assistantCfgLoaded, legacyOnboardingCompleted: assistantCfg?.onboardingCompleted,
+    hasExistingMessages: assistantStore.get().items.length > 0, localDismissed: assistantOnboardingDismissSeq < 0 || undefined,
   });
   const autoAssistantEligible = Boolean((showAutoAssistantOnboarding || firstAssistantEntryEligible) && !(firstChat && (!assistantCfgLoaded || assistantCfg?.firstConversation)));
   const autoTutorialEligible = Boolean(

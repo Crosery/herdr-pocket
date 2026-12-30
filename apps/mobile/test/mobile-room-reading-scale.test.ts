@@ -51,6 +51,9 @@ installMobileTsxHooks({
       export const ScrollView = mk("ScrollView");
       export const Pressable = mk("Pressable");
       export const TextInput = mk("TextInput");
+      export const AppState = { currentState: "active", addEventListener: () => ({ remove: () => {} }) };
+      export const Dimensions = { get: () => ({ width: 390, height: 844 }), addEventListener: () => ({ remove: () => {} }) };
+      export const Keyboard = { addListener: () => ({ remove: () => {} }), dismiss: () => {} };
       export const ActivityIndicator = mk("ActivityIndicator");
       export const Platform = { OS: "ios" };
       export const StyleSheet = { hairlineWidth: 0.5, create: (s) => s };

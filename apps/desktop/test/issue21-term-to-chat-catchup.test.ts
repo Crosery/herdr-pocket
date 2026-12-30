@@ -549,8 +549,8 @@ describe("Issue #21 Bug 2 Part 2: eager session.events catch-up on term->chat an
     // Verify exact lightweight RPC call and reopened reconciliation with epoch + unmount + agent-switch guards
     assert.match(
       effectCall,
-      /rpcCall\(\s*agent\.deviceId\s*,\s*"session\.events"\s*,\s*\{\s*agent:\s*reqAgentKey\s*,\s*limit:\s*80\s*\}\s*\)/,
-      "catch-up effect must issue lightweight rpcCall(agent.deviceId, 'session.events', { agent: reqAgentKey, limit: 80 })",
+      /rpcCall\(\s*agent\.deviceId\s*,\s*"session\.events"\s*,\s*\{\s*agent:\s*reqAgentKey\s*,(?:\s*\.\.\.catchupDelta\s*,)?\s*limit:\s*80\s*\}\s*\)/,
+      "catch-up effect must issue lightweight rpcCall(agent.deviceId, 'session.events', { agent: reqAgentKey, ...catchupDelta, limit: 80 })",
     );
     assert.match(
       effectCall,

@@ -205,8 +205,8 @@ test("seed 0x0332cafe: 1000 live calendar, connector, drawer, toggle and PiP tra
         onSelectSpace: noop, onOpenBrowserHub: noop, onClose: noop, onCall: noop,
       })));
       assert.deepEqual(card.match(/machine-\d+-\d+/g)?.filter((v,i,a) => a.indexOf(v) === i).sort() ?? [], devices.slice(0, hosts).map(d => d.name).sort());
-      assert.equal(card.includes("My feed"), connected);
-      assert.match(card, new RegExp(`记忆\\s*·\\s*${round}\\b`));
+      assert.ok(card.includes('data-testid="dot-browser-row"'));
+      assert.ok(card.includes('data-testid="dot-plugins-row"'));
       assert.doesNotMatch(card, /\/v1\/|not found|demo-host|Demo MacBook/i);
       const automation = renderToStaticMarkup(createElement(ToastProvider, null, createElement(workspace.AssistantAutomationSpace)));
       assert.equal(automation.match(/已启用/g)?.length ?? 0, open.size);

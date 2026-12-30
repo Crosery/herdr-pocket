@@ -15,7 +15,8 @@ installMobileTsxHooks({
   stubs: {
     react: createVirtualReactHostSource("roomDraftHost"), "react/jsx-runtime": createVirtualJsxRuntimeSource(),
     zustand: createVirtualZustandSource(),
-    "react-native": "export const Platform={OS:'android'},StyleSheet={create:o=>o},ActivityIndicator='busy',ScrollView='scroll',View='view',TextInput='input',Pressable='button';",
+    "react-native": "export const Platform={OS:'android',select:m=>m.android??m.default},StyleSheet={hairlineWidth:1,create:o=>o},AccessibilityInfo={isReduceMotionEnabled:async()=>false,addEventListener:()=>({remove(){}})},AppState={currentState:'active',addEventListener:()=>({remove(){}})},Dimensions={get:()=>({width:390,height:844}),addEventListener:()=>({remove(){}})},Keyboard={addListener:()=>({remove(){}}),dismiss:()=>{}},ActivityIndicator='busy',ScrollView='scroll',View='view',TextInput='input',Pressable='button';",
+    "react-native-reanimated": "export default {}; export const Easing={bezier:()=>t=>t};",
     "react-native-paper": "export const Text='text';",
     "@expo/vector-icons": "export const MaterialCommunityIcons='icon';",
     "../../lib/routerReadiness": "export const mobileRouter={};",

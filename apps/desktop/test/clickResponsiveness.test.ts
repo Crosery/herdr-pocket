@@ -312,5 +312,6 @@ test("trackTerminalReveal emits term.reveal.slow warning only when duration exce
   assert.equal(added[0]!.scope, "term");
   assert.equal(added[0]!.level, "warn");
   assert.equal(added[0]!.msg, "term.reveal.slow");
-  assert.deepEqual(added[0]!.data, { ms: 346, mode: "local" });
+  const { _run: _dropRun, _seq: _dropSeq, ...data } = (added[0]!.data ?? {}) as Record<string, unknown>;
+  assert.deepEqual(data, { ms: 346, mode: "local" });
 });

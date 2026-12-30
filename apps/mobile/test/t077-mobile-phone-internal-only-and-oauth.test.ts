@@ -427,7 +427,7 @@ describe("Track M2 Deliverable 1 — Mobile Companion Phone 100% Internal-Only (
       const quickAddBtn = findNodes(partnersTree, (n) => n.props.testID === "phone-partner-quick-add-btn")[0]!;
       (quickAddBtn.props.onPress as () => void)();
       const quickOpenTree = host.render(RenderSheet, props);
-      const inviteRow = findNodes(quickOpenTree, (n) => n.tag === "Pressable" && collectText([n]).includes("签发双面登机邀请票"))[0]!;
+      const inviteRow = findNodes(quickOpenTree, (n) => n.tag === "Pressable" && (n.props.testID === "phone-partner-show-invite" || collectText([n]).includes("出示我的邀请二维码")))[0]!;
       (inviteRow.props.onPress as () => void)();
       const inviteTree = host.render(RenderSheet, props);
       assert.equal(findNodes(inviteTree, (n) => n.props.testID === "phone-partner-invite-ticket").length, 1);

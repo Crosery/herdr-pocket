@@ -6,7 +6,7 @@
  *   shielding `renderChatBody()` / `<AssistantChatBody>` from volatile agent heartbeats and assistant streaming churn.
  */
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from "react";
-import { Platform, Pressable, StyleSheet, useWindowDimensions, View } from "react-native";
+import { Platform, Pressable, ScrollView, StyleSheet, useWindowDimensions, View } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useIsFocused, type Href } from "expo-router";
@@ -29,10 +29,9 @@ import type { PhoneHeroProps } from "./PhoneAssistantHero";
 import { ExperimentalActiveRoomView } from "./ExperimentalActiveRoomView";
 import { MobilePhoneTeamRoomCreator, mobileRoomRosterKey } from "./mobilePhoneTeamRoomCreator";
 import {
-  ExpSheet,
   ExperimentalNeedsYouSheet,
   ExperimentalWorkspaceSheet,
-  warmPocketSheetModule,
+  type ExpPocketSheetProps,
   type WorkspaceTab,
 } from "./ExperimentalAssistantSheets";
 import type { MobileFeishuBotCardProps } from "../MobileFeishuBotCard";
@@ -70,6 +69,45 @@ import { fonts, radius, space, type Palette } from "../../theme/tokens";
 
 const HEADER_TOPIC_SWIPE_LEFT_MIN_DX = -28;
 const HEADER_TOPIC_SWIPE_RATIO = 1.35;
+
+let cachedPocketSheet: ComponentType<ExpPocketSheetProps> | null = null;
+let pocketSheetLoadPromise: Promise<ComponentType<ExpPocketSheetProps> | null> | null = null;
+
+function warmPocketSheetModule(): Promise<ComponentType<ExpPocketSheetProps> | null> {
+  if (cachedPocketSheet) return Promise.resolve(cachedPocketSheet);
+  if (!pocketSheetLoadPromise) {
+    pocketSheetLoadPromise = import("../pocket")
+      .then((m) => {
+        if (m?.PocketSheet) cachedPocketSheet = m.PocketSheet as ComponentType<ExpPocketSheetProps>;
+        return cachedPocketSheet;
+      })
+      .catch(() => null);
+  }
+  return pocketSheetLoadPromise;
+}
+
+function ExpSheet({ palette: fallbackPalette, ...props }: ExpPocketSheetProps & { palette?: Palette }) {
+  const [SheetImpl, setSheetImpl] = useState<ComponentType<ExpPocketSheetProps> | null>(() => cachedPocketSheet);
+  useEffect(() => {
+    if (!props.visible || SheetImpl) return;
+    let alive = true;
+    void warmPocketSheetModule().then((impl) => {
+      if (alive && impl) setSheetImpl(() => impl);
+    });
+    return () => { alive = false; };
+  }, [props.visible, SheetImpl]);
+  if (!props.visible) return null;
+  if (SheetImpl) return <SheetImpl {...props} />;
+  return (
+    <View style={{ position: "absolute", left: 0, right: 0, bottom: 0, top: 0, justifyContent: "flex-end", zIndex: 40, backgroundColor: fallbackPalette?.scrim ?? "rgba(0, 0, 0, 0.45)" }}>
+      <Pressable onPress={props.onDismiss} style={{ flex: 1 }} />
+      <View style={{ maxHeight: "76%", borderTopLeftRadius: radius.xl, borderTopRightRadius: radius.xl, padding: space.lg, backgroundColor: fallbackPalette?.surface ?? "#16171C", borderTopWidth: StyleSheet.hairlineWidth, borderColor: fallbackPalette?.divider ?? "#2A2D37" }}>
+        {props.title ? <Text style={{ fontFamily: fonts.bodyBold, fontSize: 16, marginBottom: space.sm, color: fallbackPalette?.ink ?? "#F4F5F8" }}>{props.title}</Text> : null}
+        <ScrollView keyboardShouldPersistTaps="handled">{props.children}</ScrollView>
+      </View>
+    </View>
+  );
+}
 
 export interface AssistantLiveStatusInput {
   pendingActionSummary?: string | null;

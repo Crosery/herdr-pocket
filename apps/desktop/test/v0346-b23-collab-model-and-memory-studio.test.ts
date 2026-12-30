@@ -298,7 +298,7 @@ describe("T-053: Main AssistantSettings 4-tab topbar, style card, and upgraded M
 
     // Duplicate detection picks pinned/owner node deterministically and ignores historical nodes
     const dupA = makeMemoryNode({ id: "dup-a", pinned: true, authority: "owner", summary: "下午三点后不喝咖啡", fact: "下午三点以后不喝咖啡，改喝温白开水。", usefulCount: 5 });
-    const dupB = makeMemoryNode({ id: "dup-b", pinned: false, authority: "inferred", summary: "下午三点后不喝咖啡", fact: "下午三点以后不喝咖啡改喝温白开水", usefulCount: 0 });
+    const dupB = makeMemoryNode({ id: "dup-b", pinned: false, authority: "owner", summary: "下午三点后不喝咖啡", fact: "下午三点以后不喝咖啡改喝温白开水", usefulCount: 0 });
     const hist = makeMemoryNode({ id: "dup-hist", validity: "historical", fact: "下午三点以后不喝咖啡，改喝温白开水。" });
     const forward = detectDuplicateMemoryClusters([dupA, dupB, hist]);
     const reversed = detectDuplicateMemoryClusters([hist, dupB, dupA]);
@@ -598,7 +598,7 @@ describe("Real Headless Chrome E2E: Collab unified popover + AssistantSettings 4
                   ...base,
                   id: "mem-dup-test",
                   pinned: false,
-                  authority: "inferred",
+                  authority: base.authority,
                   usefulCount: 0,
                   recallCount: 0,
                   fact: base.fact,

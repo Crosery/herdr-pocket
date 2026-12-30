@@ -974,13 +974,18 @@ async function dialWebRtcOnce(
 
         const offer = await pc.createOffer();
         if (settled) return;
-        await pc.setLocalDescription(offer);
-        if (settled) return;
-
-        if (pc.iceGatheringState !== "complete") {
-          gatherTimer = setTimeout(() => resolveGather?.(), WEBRTC_GATHER_BUDGET_MS);
-          await gatherDone;
-        }
+        gatherTimer = setTimeout(() => resolveGather?.(), WEBRTC_GATHER_BUDGET_MS);
+        let setLocalDone = false;
+        const setLocalPromise = pc.setLocalDescription(offer);
+        const setLocalSettled = setLocalPromise.then(() => {
+          setLocalDone = true;
+          if (pc.iceGatheringState === "complete") resolveGather?.();
+        });
+        await Promise.race([
+          setLocalSettled.then(() => (pc.iceGatheringState === "complete" ? undefined : gatherDone)),
+          gatherDone,
+        ]);
+        if (!setLocalDone) void setLocalPromise.catch(() => {});
         if (srflxTimer) clearTimeout(srflxTimer);
         if (gatherTimer) clearTimeout(gatherTimer);
         if (settled) return;
@@ -2091,7 +2096,7 @@ export class DirectLink {
     try {
       const win = await raceDirectCandidatesWithLanPriority(racers, {
         preferLanOverVpn: routePref === "auto",
-        isAlive: (res) => (res.kind === "ws" ? res.ws.readyState === (WebSocket.OPEN ?? 1) : res.dc.readyState === "open"),
+        isAlive: (res) => (res.kind === "ws" ? res.ws.readyState === (WebSocket.OPEN ?? 1) : res.dc.readyState !== "closing" && res.dc.readyState !== "closed"),
         watchDrop: (res, onDrop) => {
           if (res.kind === "ws") {
             const ws = res.ws;

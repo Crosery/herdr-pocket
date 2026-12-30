@@ -262,11 +262,12 @@ async function reserveLoopbackPort(): Promise<number> {
 }
 
 function sendWsText(socket: net.Socket, obj: unknown): void {
+  if (socket.destroyed || !socket.writable) return;
   const data = Buffer.from(JSON.stringify(obj), "utf8");
   const header = data.length < 126
     ? Buffer.from([0x81, data.length])
     : Buffer.from([0x81, 126, (data.length >> 8) & 255, data.length & 255]);
-  socket.write(Buffer.concat([header, data]));
+  try { socket.write(Buffer.concat([header, data])); } catch { /* ignore */ }
 }
 
 describe("v0.3.46-beta.19 Proxy Note & Flat Advisor Polish", () => {
@@ -698,7 +699,12 @@ describe("v0.3.46-beta.19 Proxy Note & Flat Advisor Polish", () => {
       const key = req.headers["sec-websocket-key"];
       if (!key) { socket.destroy(); return; }
       const accept = crypto.createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
-      socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+      socket.on("error", () => {});
+      const reqProto = String(req.headers["sec-websocket-protocol"] ?? "");
+      const protoHdr = reqProto.split(",").map((s) => s.trim()).includes("herdr-pocket-v1")
+        ? "Sec-WebSocket-Protocol: herdr-pocket-v1\r\n"
+        : "";
+      socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n${protoHdr}\r\n`);
       wsSockets.add(socket);
       socket.on("close", () => wsSockets.delete(socket));
       sendWsText(socket, { type: "welcome", version: PROTOCOL_VERSION, serverVersion: "0.3.46-beta.19", tutorialStatus: 2, uiState: {}, device: viewerDev, seq: 1 });

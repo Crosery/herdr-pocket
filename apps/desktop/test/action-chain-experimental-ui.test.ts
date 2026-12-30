@@ -45,12 +45,14 @@ describe("Action-Chain Marketplace Relocation UI (Desktop & HarmonyOS)", () => {
   });
 
   test("SettingsFrame routes 行动链 / 快决策 search keywords to 扩展市场 instead of 实验性功能", () => {
-    const src = readFileSync(SETTINGS_FRAME_PATH, "utf8");
-    const pluginsLine = src.split("\n").find((l) => l.includes('id: "plugins"')) ?? "";
-    const expLine = src.split("\n").find((l) => l.includes('id: "experimental"')) ?? "";
-    assert.match(pluginsLine, /行动链/, "扩展市场 nav entry must index 行动链");
-    assert.match(pluginsLine, /快决策/, "扩展市场 nav entry must index 快决策");
-    assert.equal(/行动链|action-chain|快决策/.test(expLine), false, "实验性功能 nav entry must not list 行动链");
+    const src = readFileSync(resolve(HERE, "../src/views/settings/settingsGroups.ts"), "utf8");
+    const pluginsIdx = src.indexOf('id: "plugins"');
+    const expIdx = src.indexOf('id: "experimental"');
+    const pluginsBlock = pluginsIdx >= 0 ? src.slice(pluginsIdx, pluginsIdx + 360) : "";
+    const expBlock = expIdx >= 0 ? src.slice(expIdx, expIdx + 360) : "";
+    assert.match(pluginsBlock, /行动链/, "扩展市场 nav entry must index 行动链");
+    assert.match(pluginsBlock, /快决策/, "扩展市场 nav entry must index 快决策");
+    assert.equal(/行动链|action-chain|快决策/.test(expBlock), false, "实验性功能 nav entry must not list 行动链");
   });
 
   test("PluginsPane lists 行动链快决策 as NOT installed by default and syncs ON via assistant_settings frame", async () => {

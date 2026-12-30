@@ -438,7 +438,7 @@ describe("Phase 2B Mobile Multi-Bot Protocol Contract Alignment", () => {
     await new Promise((r) => setTimeout(r, 10));
 
     assert.equal(relayCalls.length, 1);
-    assert.deepEqual(relayCalls[0], { to: "h1", method: "space.delete", params: { spaceName: "notes" } });
+    assert.deepEqual(relayCalls[0], { to: "h1", method: "space.delete", params: { spaceName: "notes", expectedTerminals: ["h1/ag-notes"] } });
     assert.equal("spaceId" in relayCalls[0]!.params, false, "must NEVER synthesize spaceId from display name when missing from spaces.list");
 
     // Case B: cached spaces.list has authoritative SpaceInfo { id: "a1", name: "notes" }
@@ -458,7 +458,7 @@ describe("Phase 2B Mobile Multi-Bot Protocol Contract Alignment", () => {
     await new Promise((r) => setTimeout(r, 10));
 
     assert.equal(relayCalls.length, 1);
-    assert.deepEqual(relayCalls[0], { to: "h1", method: "space.delete", params: { spaceId: "a1", spaceName: "notes" } });
+    assert.deepEqual(relayCalls[0], { to: "h1", method: "space.delete", params: { spaceId: "a1", spaceName: "notes", expectedTerminals: ["h1/ag-notes"] } });
   });
 
   test("4. Mobile room 503 resilience (DELETE/POST/stop), monotonic out-of-order guards, and ExperimentalAssistantHub versioned draft restoration", async () => {

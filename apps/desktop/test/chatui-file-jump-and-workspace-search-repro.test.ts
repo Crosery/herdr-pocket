@@ -420,7 +420,7 @@ test("WorkbenchView guards offline remote host tabs, keeps HTML preview default 
 test("AssistantView wires onOpenFile into RichMarkdown and defines all browser step labels", () => {
   const src = fs.readFileSync(path.join(DESKTOP_ROOT, "src/views/AssistantView.tsx"), "utf8");
   assert.match(src, /<RichMarkdown text=\{n\.details\} onOpenFile=\{handleOpenFile\} \/>/);
-  assert.match(src, /<RichMarkdown text=\{item\.text \|\| "…"\} onOpenFile=\{handleOpenFile\} \/>/);
+  assert.match(src, /<RichMarkdown text=\{item\.text \|\| "(?:…|本次回复未完成)"\} onOpenFile=\{handleOpenFile\} \/>/);
   for (const [key, label] of [
     ["resume", "交还控制权"],
     ["batch", "批量操作浏览器"],

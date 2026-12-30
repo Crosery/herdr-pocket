@@ -819,7 +819,9 @@ describe("D4 Real Headless Chrome Acceptance: Model/Effort Picker, SubLinkCard, 
         assert.equal(subSnap.asideHitOk, true);
 
         // 5. Confirm/Delete Modal & Toast HUD: balanced sizing, 1px rim, WCAG AA+ danger contrast, zero overlap
-        await cdp.eval(`window.__setConfirm(true); window.__fireToast();`);
+        await cdp.eval(`window.__setConfirm(true);`);
+        await cdp.waitUntil(`Boolean(document.querySelector('[data-testid="d4-danger-confirm-btn"]'))`, `confirm (${theme})`);
+        await cdp.eval(`window.__fireToast();`);
         await cdp.waitUntil(`Boolean(document.querySelector('[data-testid="d4-danger-confirm-btn"]') && document.querySelector('.pk-toast-hud .toast-item'))`, `confirm+toast (${theme})`);
         const modalSnap = await cdp.eval<{
           dlgBorderW: string;

@@ -184,10 +184,10 @@ test("project phones bind their own Feishu bot and do not mount owner-wide setti
 test("the phone, not the team rail, owns desktop notification preferences", () => {
   seed();
   const rail = render(AssistantDotCompanionCard);
-  for (const id of ["dot-quick-memories", "dot-browser-row", "dot-plugins-row", "dot-edit-profile-btn", "dot-device-summary"]) {
+  for (const id of ["dot-browser-row", "dot-plugins-row", "dot-edit-profile-btn", "dot-device-summary"]) {
     get(rail, id);
   }
-  for (const id of ["dot-utility-toggle", "dot-subscriptions-btn", "dot-connectors-btn", "dot-teahouse-row", "dot-desktop-notify-toggle"]) {
+  for (const id of ["dot-quick-memories", "dot-utility-toggle", "dot-subscriptions-btn", "dot-connectors-btn", "dot-teahouse-row", "dot-desktop-notify-toggle"]) {
     assert.equal(all(rail, id).length, 0);
   }
   const draw = () => render(AssistantPhoneAccountRoster, { assistantId: "main", accounts: [], activeAccountId: null, searchQuery: "" });

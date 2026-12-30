@@ -179,7 +179,7 @@ function safeControlLabel(el: Element): string {
   const tag = el.tagName.toLowerCase();
   const explicitId = el.getAttribute("data-telemetry-id") || el.getAttribute("data-testid") || el.id || "";
   if (
-    tag === "input" ||
+    (tag === "input" && !SAFE_CHANGE_INPUT_TYPES.has((el.getAttribute("type") || "text").toLowerCase())) ||
     tag === "textarea" ||
     (el as HTMLElement).isContentEditable ||
     el.closest?.(USER_CONTENT_CONTAINER_SELECTOR)

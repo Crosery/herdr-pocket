@@ -479,7 +479,7 @@ test("replayed mounts share one direct-room open, and explicit reopen and image 
     assert.equal(path, BOT_ROOMS_API_PREFIX + "/" + roomId + "/messages");
     const payload = JSON.parse(String(init.body));
     assert.deepEqual(payload, { requestId, text: "核对", images: [image] });
-    return Response.json({ room, message: { role: "user", text: payload.text, messageId: requestId,
+    return Response.json({ room, message: { roomId, role: "user", text: payload.text, messageId: requestId, requestId,
       attachments: [{ id: "page", name: image.name, mime: image.mime, kind: "image", size: atob(image.data).length }] } });
   });
   settingsStore.set({ ...settings, server: "https://pocket.example.com" });

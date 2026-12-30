@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { AppState, FlatList, Pressable, View } from "react-native";
 import { Text } from "react-native-paper";
 import { useIsFocused } from "expo-router";
@@ -11,12 +11,27 @@ import { Card, EmptyState, PageBackground, PageTitle, SectionHeader } from "../.
 import { PocketActionSheet, PocketButton, PocketDialog } from "../../components/pocket";
 import { HostToolsSheet } from "../../components/HostToolsSheet";
 import { HostMetricsSheet } from "../../components/HostMetricsSheet";
-import { MobileHostConnectionSheet } from "../../components/MobileHostConnectionSheet";
 import { MobilePortalModal } from "../../components/MobilePortalModal";
+type HostConnSheetComp = ComponentType<{ visible: boolean; host: Device | null; onDismiss: () => void }>;
+let cachedHostConnSheet: HostConnSheetComp | null = null;
+function LazyHostConnectionSheet({ host, onDismiss }: { host: Device | null; onDismiss: () => void }) {
+  const [Comp, setComp] = useState<HostConnSheetComp | null>(() => cachedHostConnSheet);
+  useEffect(() => {
+    if (!host || Comp) return;
+    let alive = true;
+    void import("../../components/MobileHostConnectionSheet").then((m) => {
+      cachedHostConnSheet = m.MobileHostConnectionSheet;
+      if (alive) setComp(() => m.MobileHostConnectionSheet);
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, [host, Comp]);
+  return Comp ? <Comp visible host={host} onDismiss={onDismiss} /> : null;
+}
 import { useLive, useSettings } from "../../lib/store";
 import { createRefGuardedSelector, selectDevicesListSig } from "../../lib/mobileTapPerf";
 import { loadToken } from "../../lib/auth";
-import { call, retryDirectLinkNow, revokeDevice } from "../../lib/relay";
+import * as relayMod from "../../lib/relay";
+const { call, revokeDevice } = relayMod;
 import { mobileLinkPriority } from "../../lib/mobileLinkPriority";
 import { isMockServer } from "../../lib/mock";
 import { friendlyError, signOut } from "../../lib/session";
@@ -260,7 +275,7 @@ const DeviceMoreActionSheet = memo(function DeviceMoreActionSheet({
                     { key: "metrics", label: "实时硬件状态", sub: "查看 CPU、内存、磁盘、温度与显卡负载", icon: "chip" as const, onPress: () => onOpenMetrics(more) },
                   ]
                 : []),
-              { key: "direct", label: "尝试直连", sub: "主动探测局域网或 P2P 低延迟通道", icon: "lan-connect" as const, onPress: () => onRetryDirect(more) },
+              { key: "direct", label: "尝试直连", sub: "主动探测局域网或端到端低延迟通道", icon: "lan-connect" as const, onPress: () => onRetryDirect(more) },
               { key: "diag", label: "连接诊断", sub: "查看中继、主机在线与直连三跳状态", icon: "pulse" as const, onPress: () => onOpenDiagnostics(more) },
               { key: "show", label: "只看它的 agent", icon: "filter-variant" as const, onPress: () => router.navigate({ pathname: "/agents", params: { host: more.id } }) },
               { key: "tools", label: "查看与更新组件", sub: "直接更新 hc、Herdr、uniflo 与守护进程", icon: "update" as const, onPress: () => onOpenTools(more) },
@@ -309,7 +324,7 @@ export default function DevicesScreen() {
   const [remoteHost, setRemoteHost] = useState<Device | null>(null);
   const [diagHost, setDiagHost] = useState<Device | null>(null);
   const handleRetryDirect = useCallback((d: Device) => {
-    retryDirectLinkNow(d.id);
+    relayMod.retryDirectLinkNow?.(d.id);
     setDiagHost(d);
   }, []);
   const [metricsByHost, setMetricsByHost] = useState<Record<string, HostMetricsPreview>>({});
@@ -586,7 +601,7 @@ export default function DevicesScreen() {
           onRevoke={setTarget}
         />
       ) : null}
-      {diagHost ? <MobileHostConnectionSheet visible host={diagHost} onDismiss={() => setDiagHost(null)} /> : null}
+      {diagHost ? <LazyHostConnectionSheet host={diagHost} onDismiss={() => setDiagHost(null)} /> : null}
       {toolsHost ? <HostToolsSheet visible host={toolsHost} onDismiss={() => setToolsHost(null)} /> : null}
       {metricsHost ? (
         <HostMetricsSheet

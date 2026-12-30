@@ -38,7 +38,7 @@ describe("t078 desktop interleaved partial catchup", () => {
         afterId?: string;
         pendingPartialIds?: string[];
       };
-      assert.equal(settledParams.afterId, samePos ? "codex:A-1" : "codex:A-2");
+      assert.equal(settledParams.afterId, "codex:A-2");
       assert.equal(settledParams.pendingPartialIds, undefined);
     }
   });

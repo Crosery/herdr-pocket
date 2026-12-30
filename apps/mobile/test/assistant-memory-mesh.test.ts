@@ -590,7 +590,7 @@ describe("0330-4: Mobile Memory Explorer screen, Settings & Assistant header wir
 
     const indexSrc = stripComments(readMobileText("src/app/(tabs)/index.tsx"));
     const defaultHeaderSrc = stripComments(readMobileText("src/components/MobileDefaultHomeHeader.tsx"));
-    assert.match(indexSrc + "\n" + defaultHeaderSrc, /accessibilityLabel="记忆网"/);
+    assert.match(indexSrc + "\n" + defaultHeaderSrc, /accessibilityLabel="备忘录"/);
     assert.match(indexSrc, /\/assistant-config\/memories/);
     // Pure centered avatar contract must remain intact
     const headerStart = indexSrc.indexOf("const AssistantHeaderCompanion = memo(");

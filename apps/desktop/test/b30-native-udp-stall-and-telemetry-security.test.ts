@@ -109,20 +109,20 @@ describe("B-09 / M-01 / M-02 / M-03: UDP stall distinction, path/ticket redactio
   });
 
   test("M-01: log.ts redact() strips plain and URL-encoded /Users, /home, Windows home paths, and M-02 tickets/subprotocols", () => {
-    const plain = redact("failed reading /Users/alice/work/a.png and /home/bob/notes.md and C:\\Users\\carol\\doc.txt");
+    const plain = redact("failed reading /Users/alice/work/a.png and /home/bob/notes.md and C:\\Users\\demo\\doc.txt");
     assert.equal(plain.includes("alice"), false);
     assert.equal(plain.includes("bob"), false);
-    assert.equal(plain.includes("carol"), false);
+    assert.equal(plain.includes("demo"), false);
     assert.ok(plain.includes("~/work/a.png"));
     assert.ok(plain.includes("~/notes.md"));
 
     const encoded = redact(
-      "failed to load <img> src=https://pocket.example.com/v1/file?path=%2FUsers%2Falice%2Fproj%2Fa.png&linux=%2fhome%2fbob%2fx&win=C%3A%5CUsers%5Ccarol%5Cz&dbl=%252FUsers%252Fdave%252Fq",
+      "failed to load <img> src=https://pocket.example.com/v1/file?path=%2FUsers%2Falice%2Fproj%2Fa.png&linux=%2fhome%2fbob%2fx&win=C%3A%5CUsers%5Cdemo%5Cz&dbl=%252FUsers%252Fdev%252Fq",
     );
     assert.equal(encoded.includes("alice"), false, encoded);
     assert.equal(encoded.includes("bob"), false, encoded);
-    assert.equal(encoded.includes("carol"), false, encoded);
-    assert.equal(encoded.includes("dave"), false, encoded);
+    assert.equal(encoded.includes("demo"), false, encoded);
+    assert.equal(encoded.includes("dev"), false, encoded);
 
     const authLeak = redact(
       "ws ?ticket=hst_secretTicket123456 proto herdr-ticket.hst_abc123456789 herdr-auth.hp_liveToken987654",

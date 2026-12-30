@@ -134,9 +134,14 @@ class MinimalCdpBrowser {
       });
     });
 
-    const listRes = await fetch(wsUrl.replace(/^ws:/, "http:").replace(/\/devtools\/browser\/.*$/, "/json/list"));
-    const targets = (await listRes.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
-    const pageWs = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl)?.webSocketDebuggerUrl;
+    const listUrl = wsUrl.replace(/^ws:/, "http:").replace(/\/devtools\/browser\/.*$/, "/json/list");
+    let pageWs: string | undefined;
+    for (let i = 0; i < 40 && !pageWs; i++) {
+      const listRes = await fetch(listUrl);
+      const targets = (await listRes.json()) as Array<{ type: string; webSocketDebuggerUrl?: string }>;
+      pageWs = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl)?.webSocketDebuggerUrl;
+      if (!pageWs) await new Promise((r) => setTimeout(r, 50));
+    }
     if (!pageWs) {
       proc.kill("SIGKILL");
       throw new Error("No DevTools page target found");

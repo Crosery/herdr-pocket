@@ -552,7 +552,7 @@ describe("v0.3.47-beta.1 Phase 3: 24 Cute Bot Avatars, Right Floating Dock, 1v1 
       });
       const emptyRosterHtml = renderToStaticMarkup(React.createElement(ToastProvider, null, React.createElement(BotTeamRosterSection)));
       assert.ok(emptyRosterHtml.includes('data-testid="bot-team-empty-add-btn"'));
-      assert.ok(emptyRosterHtml.includes("让另一位助理分担一件事。"));
+      assert.ok(emptyRosterHtml.includes("添加一位助理，分担不同的工作。"));
       assert.ok(emptyRosterHtml.includes("添加协作助理"));
       assert.equal(emptyRosterHtml.includes("+ 添加协作助理"), false, "empty state button must not repeat literal '+' next to Plus icon");
       assert.equal(emptyRosterHtml.includes('data-testid="bot-team-add-toggle-btn"'), false, "empty state header must not render duplicate '+' button");
@@ -636,13 +636,11 @@ describe("v0.3.47-beta.1 Phase 3: 24 Cute Bot Avatars, Right Floating Dock, 1v1 
         ),
       );
       const orderMarkers = [
-        'data-testid="bot-team-roster"',
-        'data-testid="dot-utility-bar"',
-        'data-testid="dot-browser-row"',
-        'data-testid="dot-teahouse-row"',
-        'data-testid="dot-plugins-row"',
         'data-testid="dot-edit-profile-btn"',
-        'data-testid="dot-desktop-notify-toggle"',
+        'data-testid="dot-browser-row"',
+        'data-testid="dot-plugins-row"',
+        'data-testid="dot-device-summary"',
+        'data-testid="bot-team-roster"',
         "v3-dot-device-section",
       ];
       assert.equal(cardHtml.includes("v3-dot-quick-grid"), false, "right dock must replace 2x2 gray quick grid with lightweight utility bar");

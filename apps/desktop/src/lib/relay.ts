@@ -36,13 +36,13 @@ import { DirectFastReprobeRegistry } from "./routeMemory";
 import {
   MAX_SEEN_NOTICE_IDS, OPTIONAL_PROBE_RPC_METHODS, buildCursorDeltaParams, buildSyncWsConnectPlan,
   computeFastSessionBindRetryDelayMs, executeSessionStreamCatchup,
-  isCacheableUnsupportedProbeMethod, isServerMarkedLegacyWsAuth, loadPersistedSeenNotices,
-  requestRelayStreamTicket, resolveAsyncWsConnectPlan, savePersistedSeenNotices,
+  isCacheableUnsupportedProbeMethod, loadPersistedSeenNotices,
+  resolveAsyncWsConnectPlan, savePersistedSeenNotices,
   shouldPreserveLocalDirectOnRemoteAuthFailure, shouldScheduleDesktopFastBindRetry, wsUrlFor,
   type RelayWsConnectPlan,
 } from "./sessionSyncRouting";
 import { formatOptionalMs } from "./globalErrorDedup";
-import { openPlannedWebSocket, parseUnseenRelayNotice } from "./relayWsAuth";
+import { openPlannedWebSocket, parseUnseenRelayNotice, probeRelayWsAuthFallback } from "./relayWsAuth";
 export {
   OPTIONAL_PROBE_RPC_METHODS, buildSyncWsConnectPlan, isCacheableUnsupportedProbeMethod,
   resolveAsyncWsConnectPlan, shouldPreserveLocalDirectOnRemoteAuthFailure, wsUrlFor,
@@ -877,9 +877,16 @@ class SocketClient {
     };
     ws.onclose = (ev) => {
       if (this.ws !== ws) return;
-      if (!this.welcomed && this.wsAuthMode !== "legacy_query" && ev.code !== 4001 && ev.code !== 4401 && !isServerMarkedLegacyWsAuth(this.server)) {
+      if (!this.welcomed) {
         const probeServer = this.server;
-        void requestRelayStreamTicket(probeServer, this.token, "ws").then((res) => { if (!this.closed && this.server === probeServer && res.ok) this.prefetchedWsTicket = res.ticket; });
+        void probeRelayWsAuthFallback(probeServer, this.token, this.wsAuthMode, ev.code).then((fb) => {
+          if (this.closed || this.server !== probeServer) return;
+          if (fb.ticket) this.prefetchedWsTicket = fb.ticket;
+          if (fb.reconnectNow && !this.ws && !this.localOnly && !this.remoteAuthPaused) {
+            if (this.retryTimer) { clearTimeout(this.retryTimer); this.retryTimer = null; }
+            this.open();
+          }
+        });
       }
       this.dropSocket(`socket closed (code ${ev.code}${ev.reason ? `, ${ev.reason}` : ""})`, ev.code);
     };
@@ -2402,9 +2409,6 @@ class SocketClient {
       }
     }
     this.rehome(link.to);
-    if (!isLocal && !isProxyHairpinEvictReason(link.lastEvictReason) && t?.next !== Infinity) {
-      this.fastReprobe.schedule(link.to, () => { void this.tryDirect(link.to, false); }, () => !this.closed && !this.direct.get(link.to)?.open && this.isRelayUp() && this.relayOnlineByHost.get(link.to) !== false);
-    }
   }
 
   private relayCall(to: string, method: RpcMethod, params: unknown, timeoutMs = 15_000): Promise<unknown> {
@@ -2777,7 +2781,7 @@ export function getActiveToken(server?: string | null): string | null {
 }
 
 export function startRelayLink(server: string, token: string): void {
-  if (isTrialIsolatedRuntime() && !isTrialAllowedServer(server)) {
+  if (typeof isTrialIsolatedRuntime === "function" && isTrialIsolatedRuntime() && !isTrialAllowedServer(server)) {
     stopRelayLink();
     return;
   }
@@ -2788,7 +2792,7 @@ export function startRelayLink(server: string, token: string): void {
   }
   currentToken = token;
   currentServer = server;
-  setFullFileReadViewerScope(buildFullFileReadViewerScope(server, token, settingsStore.get().deviceId));
+  if (typeof setFullFileReadViewerScope === "function") setFullFileReadViewerScope(buildFullFileReadViewerScope(server, token, settingsStore.get().deviceId));
   if (isMockServer(server)) {
     registerWebLogUploader(null);
     mockApi.connect();
@@ -2829,7 +2833,7 @@ export function startLocalDirectOnly(): void {
 }
 
 export function stopRelayLink(): void {
-  clearAssistantAttachmentBlobCache(); clearFullFileReadCache(); clearAssistantStateEtagCache(); registerWebLogUploader(null); resetLocalHostCoUpgradeDedup(); activeClient?.close(); activeClient = null; currentToken = null; currentServer = null; setLink("idle");
+  clearAssistantAttachmentBlobCache(); if (typeof clearFullFileReadCache === "function") clearFullFileReadCache(); if (typeof clearAssistantStateEtagCache === "function") clearAssistantStateEtagCache(); registerWebLogUploader(null); resetLocalHostCoUpgradeDedup(); activeClient?.close(); activeClient = null; currentToken = null; currentServer = null; setLink("idle");
   liveStore.set({
     hasSnapshot: false,
     devices: {},
@@ -3116,7 +3120,7 @@ export async function claimWebJoinTicket(serverInput: string, id: string, secret
 export async function completePairing(serverInput: string, code: string, customName?: string, via: PairVia = "typed"): Promise<PairResponse> {
   const server = normalizeServer(serverInput);
   if (!server) throw new RelayError("bad_request", "请填写服务器地址");
-  if (isTrialIsolatedRuntime() && !isTrialAllowedServer(server)) {
+  if (typeof isTrialIsolatedRuntime === "function" && isTrialIsolatedRuntime() && !isTrialAllowedServer(server)) {
     throw new RelayError("forbidden", "本地隔离试用包仅允许连接本机 127.0.0.1 隔离中继或演示模式，不能配对线上环境");
   }
   if (!isMockServer(server) && !code.trim()) throw new RelayError("bad_request", "请填写配对码");
@@ -3143,7 +3147,7 @@ export function cancelPendingLocalHostPairing(): void {
  * asks its relay for a one-time viewer code, which then pairs this app like a typed code.
  */
 export async function pairWithLocalHost(customName?: string, isCancelled?: () => boolean): Promise<PairResponse> {
-  if (isTrialIsolatedRuntime()) {
+  if (typeof isTrialIsolatedRuntime === "function" && isTrialIsolatedRuntime()) {
     throw new RelayError("forbidden", "本地隔离试用包已禁用本机真实账号自动配对");
   }
   const startGen = (pairWithLocalHost as { _gen?: number })._gen ?? 0;
@@ -3187,7 +3191,7 @@ export async function signOut(): Promise<void> {
   const server = cur.server, deviceId = cur.deviceId, token = currentToken;
   const wasMock = isMockServer(server), clearDemoLast = isMockServer(cur.lastServer);
   stopRelayLink();
-  runDeliverySignOutCleanups();
+  if (typeof runDeliverySignOutCleanups === "function") runDeliverySignOutCleanups();
   clearSoundEventGateScope(normalizeSoundGateScope(server, deviceId));
   resetUiStateSyncSession();
   if (server && !wasMock && token && deviceId) void revokeDevice(server, token, deviceId).catch(() => {});

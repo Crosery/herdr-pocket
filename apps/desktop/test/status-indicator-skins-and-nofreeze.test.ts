@@ -144,7 +144,10 @@ test("STATUS-SKIN-0330B3-04: anti-freeze CSS keeps running indicators alive unde
   const workSrc = readFileSync(resolve(DESKTOP_ROOT, "src/shell/ShellWork.tsx"), "utf8");
   const framePanesSrc = readFileSync(resolve(DESKTOP_ROOT, "src/views/settings/FramePanes.tsx"), "utf8");
   const panesSrc = readFileSync(resolve(DESKTOP_ROOT, "src/views/settings/Panes.tsx"), "utf8");
-  const settingsFrameSrc = readFileSync(resolve(DESKTOP_ROOT, "src/views/settings/SettingsFrame.tsx"), "utf8");
+  const settingsFrameSrc =
+    readFileSync(resolve(DESKTOP_ROOT, "src/views/settings/SettingsFrame.tsx"), "utf8") +
+    "\n" +
+    readFileSync(resolve(DESKTOP_ROOT, "src/views/settings/settingsGroups.ts"), "utf8");
 
   // 1) Anti-freeze rule explicitly exempts visible windows (NOT pausing on data-user-idle / data-blurred / data-window-idle)
   assert.match(

@@ -2510,6 +2510,7 @@ export const DesktopShell = memo(function DesktopShell({
           <QuotaAlertDock variant="desktop" placement="work-flow" />
           <div className="v3-body">
             <ShellMain
+              hidden={workbenchMode === "assistant"}
               memoryPressureLevel={memoryPressureLevel}
               onNewTerminal={handleShellNewTerminal}
               onNewAgent={handleShellNewAgent}

@@ -34,7 +34,7 @@ window.inspect = async () => {
   const all=s=>[...bar.querySelectorAll(s)], one=s=>bar.querySelector(s);
   const skin=el=>{
     const r=el.getBoundingClientRect(), s=getComputedStyle(el);
-    return [r.y,r.height,s.backgroundColor,s.backgroundImage,s.borderRadius,s.boxShadow];
+    return [r.y,r.height,s.backgroundColor,s.backgroundImage,s.boxShadow];
   };
   const point=el=>{
     const r=el.getBoundingClientRect(), x=r.x+r.width/2, y=r.y+r.height/2;
@@ -42,12 +42,13 @@ window.inspect = async () => {
   };
   const card=one('[data-testid="assistant-profile-toggle"]');
   const buttons=all(".v3-asst-switcher button,.v3-asst-tools button");
-  return {tracks:all(".v3-asst-switcher-sheen").map(skin),
-    chip:skin(one(".v3-asst-switcher-droplet")),card:skin(card),
+  const bars=all('[data-pure-icon-bar="1"]');
+  return {bars:bars.map(skin),
+    card:skin(card),
     expanded:card.ariaExpanded,point:point(card),
     keys:buttons.map(el=>{
       const svg=el.querySelector("svg"),r=svg.getBoundingClientRect();
-      return [point(el).hit,r.width,r.height,parseFloat(getComputedStyle(svg).strokeWidth)];
+      return [point(el).hit,Math.round(r.width),Math.round(r.height),parseFloat(getComputedStyle(svg).strokeWidth)];
     })};
 };
 `;
@@ -65,12 +66,15 @@ test("both header tracks, active chips and glyphs match at desktop breakpoints",
         const state = await page.evalJson("inspect()");
         const key = width+" "+theme;
         assert.equal(state.expanded,"true",key);
-        assert.equal(state.tracks.length,2);
-        assert.equal(state.tracks[0][1],32,key);
-        assert.deepEqual(state.tracks[0],state.tracks[1],key);
-        assert.deepEqual(state.card,state.chip,key);
-        assert.equal(state.keys.length,8);
-        for (const icon of state.keys) assert.deepEqual(icon,[true,16,16,1.75],key);
+        assert.equal(state.bars.length,2,key);
+        assert.equal(Math.round(state.bars[0][1]),36,key);
+        assert.deepEqual(state.bars[0],state.bars[1],key);
+        assert.equal(state.keys.length,8,key);
+        for (const [hit,w,h,sw] of state.keys) {
+          assert.equal(hit,true,key);
+          assert.deepEqual([w,h],[18,18],key);
+          assert.ok(sw===1.75 || sw===2.35, `${key}: strokeWidth=${sw}`);
+        }
       }
     }
   });

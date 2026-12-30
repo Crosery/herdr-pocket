@@ -60,7 +60,7 @@ test("one quiet header separates the left icon switcher from the five right tool
   const { AssistantHeader } = await import("../src/components/PureAssistantStage.tsx");
   const { ToastProvider } = await import("../src/components/PocketUI.tsx");
   const noop = () => {};
-  for (const [drawer, active] of [[null, "对话"], ["memories", "记忆"], ["automation", "能力"],
+  for (const [drawer, active] of [[null, "对话"], ["memories", "备忘录"], ["automation", "能力"],
     ["plugins", "能力"], ["tools", "能力"], ["config", null], ["abilities", "能力"], ["onboarding", null]] as const) {
     const html = renderToStaticMarkup(createElement(ToastProvider, null, createElement(AssistantHeader, {
       working: 17, blocked: 2, drawer, showCard: false, toggleCard: noop, selectSpace: noop,
@@ -74,7 +74,7 @@ test("one quiet header separates the left icon switcher from the five right tool
     assert.doesNotMatch(html, /v3-asst-topbar-sep|radio-hud-readout/);
     const navButtons = [...html.slice(switcher, navEnd).matchAll(/<button\b([^>]*)>/g)];
     const labels = navButtons.map((m) => m[1]!.match(/aria-label="([^"]+)"/)?.[1] ?? "");
-    assert.deepEqual(labels, ["对话", "记忆", "能力"]);
+    assert.deepEqual(labels, ["对话", "备忘录", "能力"]);
     const pressedLabels = navButtons.filter((m) => m[1]!.includes('aria-pressed="true"')).map((m) => m[1]!.match(/aria-label="([^"]+)"/)?.[1] ?? "");
     assert.deepEqual(pressedLabels, active ? [active] : []);
     assert.equal(html.slice(right).match(/<button\b/g)?.length, 5);

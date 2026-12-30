@@ -420,7 +420,7 @@ export function reapSpacePanelsOnClose(
   for (const id of panelIds) {
     if (!id) continue;
     browserPanelHibernation.remove(id);
-    if (native.browserSupported()) {
+    if (native.available() || native.browserSupported()) {
       void closePanel(id).catch(() => {});
     }
   }

@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
+import * as ReactNative from "react-native";
 import { ActivityIndicator, Platform, Pressable, ScrollView, StyleSheet, TextInput, View } from "react-native";
 import { Text as PaperText } from "react-native-paper";
 import { resolvePlatformTextSelectable } from "../../lib/mobileRenderStability";
@@ -42,8 +43,18 @@ import { mobileRoomDraftRequestId } from "../../lib/mobilePhoneTeamRequest";
 import { MobileDateDivider, MobileFailedReplyCard, MobileSwitchModelRetrySheet } from "../MobileChatRecoveryElements";
 import { PocketBreathingWaitDots, PocketMobileComposerShell } from "../PocketMobileComposerShell";
 import { useKeyboardState } from "../../lib/useKeyboardState";
-import { useReducedMotionFlag } from "../../theme/pocketMotion";
 import { fonts, radius, space, type Palette } from "../../theme/tokens";
+
+function useRoomReducedMotionFlag(): boolean {
+  const [reduced, setReduced] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    ReactNative.AccessibilityInfo?.isReduceMotionEnabled?.().then((v) => { if (alive) setReduced(Boolean(v)); }).catch(() => {});
+    const sub = ReactNative.AccessibilityInfo?.addEventListener?.("reduceMotionChanged", (v) => setReduced(Boolean(v)));
+    return () => { alive = false; sub?.remove?.(); };
+  }, []);
+  return reduced;
+}
 
 function roomClock(ts?: number): string {
   if (!ts || !Number.isFinite(ts) || ts <= 0) return "";
@@ -94,7 +105,7 @@ export const ExperimentalActiveRoomView = memo(function ExperimentalActiveRoomVi
 }) {
   const activeRoomMessages = useMobileBotCollaboration((s) => s.messagesByRoom[activeRoom.roomId] ?? EMPTY_ROOM_MESSAGES);
   const { keyboardOpen: roomKbOpen, keyboardHeight: roomKbHeight } = useKeyboardState();
-  const reducedMotion = useReducedMotionFlag();
+  const reducedMotion = useRoomReducedMotionFlag();
   const activeLiveReplies = useMobileBotRoomLive((s) => s.byRoom[activeRoom.roomId] ?? EMPTY_MOBILE_BOT_ROOM_LIVE_REPLIES);
   const projectOverview = useMobileProjectBots((s) => s.overview);
   const assistantConfig = assistantConfigMod.useAssistantConfig((s) => s.config);

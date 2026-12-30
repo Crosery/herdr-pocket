@@ -67,7 +67,7 @@ test("Tea House Desktop default-OFF zero footprint, fixed three-column header wi
     assert.ok(html.includes('class="v3-asst-switcher"'));
     const tabs = html.split("<nav")[1]!.split("</nav>")[0]!;
     assert.deepEqual(tabs.split("<button").slice(1).map(button => button.split('aria-label="')[1]?.split('"')[0]),
-      ["对话", "记忆", "能力"]);
+      ["对话", "备忘录", "能力"]);
     assert.equal(html.includes("assistant-teahouse-btn"), false);
     assert.equal(html.includes("tea-tab-dot"), false);
   };

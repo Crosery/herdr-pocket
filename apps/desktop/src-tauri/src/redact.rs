@@ -254,14 +254,14 @@ mod tests {
 
     #[test]
     fn redacts_plain_and_url_encoded_home_paths_and_stream_tickets() {
-        let s = "open /Users/alice/work/a.png and /home/bob/doc.md and C:\\Users\\carol\\file.txt";
+        let s = "open /Users/alice/work/a.png and /home/bob/doc.md and C:\\Users\\demo\\file.txt";
         let r = text(s);
-        assert!(!r.contains("alice") && !r.contains("bob") && !r.contains("carol"));
+        assert!(!r.contains("alice") && !r.contains("bob") && !r.contains("demo"));
         assert!(r.contains("~/work/a.png") && r.contains("~/doc.md") && r.contains("~\\file.txt"));
 
-        let enc = "GET /v1/file?path=%2FUsers%2Falice%2Fproj%2Fa.png&alt=%2fhome%2fbob%2fx&win=C%3A%5CUsers%5Ccarol%5Ca&dbl=%252FUsers%252Fdave%252Fz";
+        let enc = "GET /v1/file?path=%2FUsers%2Falice%2Fproj%2Fa.png&alt=%2fhome%2fbob%2fx&win=C%3A%5CUsers%5Cdemo%5Ca&dbl=%252FUsers%252Fdev%252Fz";
         let re = text(enc);
-        assert!(!re.contains("alice") && !re.contains("bob") && !re.contains("carol") && !re.contains("dave"), "got {re}");
+        assert!(!re.contains("alice") && !re.contains("bob") && !re.contains("demo") && !re.contains("dev"), "got {re}");
 
         let ws = "ws ?ticket=hst_secretTicket123456 proto herdr-ticket.hst_abc123456789 herdr-auth.hp_liveSecret987654";
         let rw = text(ws);

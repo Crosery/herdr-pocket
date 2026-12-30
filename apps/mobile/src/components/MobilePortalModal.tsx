@@ -16,7 +16,9 @@ import {
   type PortalStreamEvent, type RemoteWindowInfo,
 } from "@herdr-pocket/protocol";
 import { encodeBytesToBase64Native } from "../lib/direct";
-import { recordMobilePortalDecodeTelemetry } from "../lib/mobileRuntimeTelemetry";
+function recordMobilePortalDecodeTelemetry(msg: string, data?: Record<string, unknown>): void {
+  void import("../lib/mobileRuntimeTelemetry").then((m) => m.recordMobilePortalDecodeTelemetry(msg, data)).catch(() => {});
+}
 import { MobilePortalInputLaneController } from "../lib/mobilePortalInputLane";
 import { MobilePortalAdaptiveQualityController, MobilePortalFrameUriPool, isPortalVideoFramePayload } from "../lib/mobilePortalVideoPipeline";
 import { MobilePortalVideoStage, type MobilePortalVideoStageHandle } from "./MobilePortalVideoStage";

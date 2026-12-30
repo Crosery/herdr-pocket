@@ -2670,7 +2670,7 @@ const AssistantProseBody = memo(function AssistantProseBody({
   );
 });
 
-const AssistantBubble = memo(function AssistantBubble({
+export const AssistantBubble = memo(function AssistantBubble({
   item, isTurnActive = false, turnStartedAt, busyLabel = null, traceScopeKey, traceSurface, onOpenAgent, onOpenConfig, onSaveTask, onError, onPrefillPrompt,
 }: {
   item: AssistantItem; isTurnActive?: boolean; turnStartedAt?: number; busyLabel?: string | null; traceScopeKey?: string; traceSurface?: "assistant" | "collab_bot"; onOpenAgent: (key: string) => void; onOpenConfig?: () => void; onSaveTask?: (title: string, notes?: string) => void; onError: (error: unknown) => void; onPrefillPrompt?: (prompt: string) => void;

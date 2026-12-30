@@ -118,7 +118,7 @@ test("terminal.send to a working agent says it waits, the agent carries it, and 
     await (h as unknown as { handleRpc(f: unknown): Promise<void> }).handleRpc({ type: "rpc", id: "r1", from: "relay", method: "terminal.send", params: { agent: "d/hc:t1", text: "测试完了再提交" } });
     await new Promise((r) => setTimeout(r, 400));
     const result = frames.find((f) => f.type === "rpc_result" && f.id === "r1");
-    assert.deepEqual({ ...result.result, queueId: undefined }, { ok: true, queueId: undefined, position: 0, agentStatus: "working", waiting: true });
+    assert.deepEqual({ ...result.result, queueId: undefined }, { ok: true, deviceId: "d", queueId: undefined, position: 0, agentStatus: "working", waiting: true });
     assert.deepEqual(typed, ["测试完了再提交"]);
     const published = frames.filter((f) => f.type === "agents").pop();
     assert.equal(published.agents[0].queued, 1);

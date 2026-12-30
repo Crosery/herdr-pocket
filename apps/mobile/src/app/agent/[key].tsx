@@ -392,8 +392,8 @@ function MainDetail({ agent, initialTab, search }: { agent: Agent; initialTab?: 
           {chatVisited ? (
             <View style={{ flex: 1, display: tab === "chat" ? "flex" : "none" }}>
               <ChatView
-                search={search}
                 key={agent.key}
+                search={search}
                 agent={agent}
                 active={tab === "chat"}
                 bottomInset={0}

@@ -550,7 +550,7 @@ describe("v0.3.47-beta.1 Experimental Minimalist Mobile UI & Clever Settings", (
       assert.ok(confirm1);
       (confirm1.props.onPress as () => void)();
       await new Promise((r) => setTimeout(r, 10));
-      assert.deepEqual(relayLog[0], { to: "h1", method: "space.delete", params: { spaceName: "notes" } });
+      assert.deepEqual(relayLog[0], { to: "h1", method: "space.delete", params: { spaceName: "notes", expectedTerminals: ["a-idle"] } });
       assert.equal("spaceId" in relayLog[0]!.params, false);
 
       // Now with authoritative spaceId -> { spaceId: "sp-42", spaceName: "notes" }
@@ -563,7 +563,7 @@ describe("v0.3.47-beta.1 Experimental Minimalist Mobile UI & Clever Settings", (
       const confirm2 = findNodes(dlg2, (n) => n.tag === "Pressable" && n.props.accessibilityLabel === "关闭空间")[0];
       (confirm2!.props.onPress as () => void)();
       await new Promise((r) => setTimeout(r, 10));
-      assert.deepEqual(relayLog[0], { to: "h1", method: "space.delete", params: { spaceId: "sp-42", spaceName: "notes" } });
+      assert.deepEqual(relayLog[0], { to: "h1", method: "space.delete", params: { spaceId: "sp-42", spaceName: "notes", expectedTerminals: ["a-idle"] } });
     }
 
     // Idle parent with active subagents in 运行中 shows "后台运行中" rather than "空闲"
@@ -598,7 +598,7 @@ describe("v0.3.47-beta.1 Experimental Minimalist Mobile UI & Clever Settings", (
     assert.ok(classicConfirmA);
     (classicConfirmA.props.onPress as () => void)();
     await new Promise((r) => setTimeout(r, 10));
-    assert.deepEqual(relayLog[0], { to: "h1", method: "space.delete", params: { spaceName: "notes" } });
+    assert.deepEqual(relayLog[0], { to: "h1", method: "space.delete", params: { spaceName: "notes", expectedTerminals: [] } });
     assert.equal("spaceId" in relayLog[0]!.params, false);
 
     relayLog.length = 0;
@@ -610,7 +610,7 @@ describe("v0.3.47-beta.1 Experimental Minimalist Mobile UI & Clever Settings", (
     const classicConfirmB = findNodes(classicDlgB, (n) => n.tag === "Pressable" && n.props.accessibilityLabel === "关闭空间")[0];
     (classicConfirmB!.props.onPress as () => void)();
     await new Promise((r) => setTimeout(r, 10));
-    assert.deepEqual(relayLog[0], { to: "h1", method: "space.delete", params: { spaceId: "sp-99", spaceName: "notes" } });
+    assert.deepEqual(relayLog[0], { to: "h1", method: "space.delete", params: { spaceId: "sp-99", spaceName: "notes", expectedTerminals: [] } });
   });
 
   test("4. ExperimentalAssistantHub & ExperimentalSessionChrome render real interactive controls, status line, mode toggle & 新回复 quick-jump", () => {

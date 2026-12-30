@@ -428,15 +428,15 @@ describe("Native-Harmonized Mobile Outer Hub Chrome, Party Rail, Hero, Inline No
       assert.ok(hubText.includes("1 台在线"), `dark=${dark}: hub telemetry must render clean native Chinese host count`);
       assertCleanCopy(`ExperimentalAssistantHub dark=${dark}`, hubText);
 
-      const dressupBtn = findNodes(tree, (n) => n.props.testID === "mobile-hud-quick-dressup")[0]!;
-      (dressupBtn.props.onPress as () => void)();
+      const phoneEntryBtn = findNodes(tree, (n) => n.props.testID === "mobile-single-phone-entry-btn")[0]!;
+      (phoneEntryBtn.props.onPress as () => void)();
       host.render(RenderHub, hubProps);
       host.flushEffects();
       await new Promise((r) => setTimeout(r, 10));
       host.render(RenderHub, hubProps);
       assert.ok(
-        phoneLaunchLog.some((e) => e.visible === true && e.initialTab === "dressup" && e.initialAssistantId === "main"),
-        `dark=${dark}: expected MobileAssistantPhoneSheet launch with initialTab=dressup`,
+        phoneLaunchLog.some((e) => e.visible === true && e.initialTab === "messages" && e.initialAssistantId === "main"),
+        `dark=${dark}: expected MobileAssistantPhoneSheet launch with initialTab=messages`,
       );
     }
   });

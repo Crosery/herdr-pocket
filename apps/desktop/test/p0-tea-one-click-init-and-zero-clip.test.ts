@@ -423,7 +423,7 @@ async function openPhonePartners(browser: HeadlessCdpSession): Promise<void> {
     "phone ear available after first-run modals close",
   );
   assert.deepEqual(await browser.eval(`[...document.querySelectorAll('.v3-asst-switcher button')].map(b => b.getAttribute("aria-label"))`),
-    ["对话", "记忆", "能力"], "the enabled partner surface must not add a fourth desktop tab");
+    ["对话", "备忘录", "能力"], "the enabled partner surface must not add a fourth desktop tab");
   await clickPhoneControl(browser, "assistant-phone-ear");
   await browser.waitUntil(`document.querySelector('[data-testid="assistant-phone-shell"] [data-testid="assistant-phone-tab-messages"][aria-current="page"]') !== null`,
     "the phone opens in messages before a partner selection");

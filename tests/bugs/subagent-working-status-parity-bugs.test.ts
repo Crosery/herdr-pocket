@@ -493,7 +493,7 @@ test("B-SUB-03a: Desktop ShellSidebar.tsx distinguishes subagent-only StatusMark
 
 test("B-SUB-03b: Desktop AgentsView.tsx promotes working subagents in counts/sections/groupOf and displays subagentsWorking + '子 Agent 运行中' on rows/pills", () => {
   const src = readRepoFile("apps/desktop/src/views/AgentsView.tsx");
-  const agentRowSrc = sliceBetween(src, "export function AgentRow(", "function AgentQuickMenu(", "AgentsView.AgentRow");
+  const agentRowSrc = sliceBetween(src, "export function AgentRow(", "const ELAPSED_DURATION_TICK_MS", "AgentsView.AgentRow");
   const countsSrc = extractBalancedCall(src, /const counts\s*=\s*useMemo(?:<[^>]*>)?\s*\(/, "AgentsView.counts");
   const sectionsSrc = extractBalancedCall(src, /const sections\s*=\s*useMemo(?:<[^>]*>)?\s*\(/, "AgentsView.sections");
   const groupOfSrc = extractBalancedCall(src, /const groupOf\s*=\s*useCallback(?:<[^>]*>)?\s*\(/, "AgentsView.groupOf");
@@ -526,7 +526,7 @@ test("B-SUB-03b: Desktop AgentsView.tsx promotes working subagents in counts/sec
 test("B-SUB-03c: H5 MobileAgentsTab.tsx promotes working subagents in counts & groupOf and renders subagent-working badge on rows", () => {
   const src = readRepoFile("apps/desktop/src/mobile/MobileAgentsTab.tsx");
   const agentsViewSrc = readRepoFile("apps/desktop/src/views/AgentsView.tsx");
-  const sharedAgentRowSrc = sliceBetween(agentsViewSrc, "export function AgentRow(", "function AgentQuickMenu(", "AgentsView.AgentRow");
+  const sharedAgentRowSrc = sliceBetween(agentsViewSrc, "export function AgentRow(", "const ELAPSED_DURATION_TICK_MS", "AgentsView.AgentRow");
 
   const countsSrc = extractBalancedCall(src, /const counts\s*=\s*useMemo(?:<[^>]*>)?\s*\(/, "MobileAgentsTab.counts");
   const groupOfSrc = extractBalancedCall(src, /const groupOf\s*=\s*useCallback(?:<[^>]*>)?\s*\(/, "MobileAgentsTab.groupOf");

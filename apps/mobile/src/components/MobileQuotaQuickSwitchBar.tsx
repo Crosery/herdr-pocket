@@ -292,6 +292,9 @@ export const MobileDetailQuotaErrorActions = memo(function MobileDetailQuotaErro
   errCategory,
   busy,
   compact,
+  retryLabel = "重试",
+  terminalLabel = "切终端",
+  quotasLabel = "看额度",
   onRetry,
   onOpenTerminal,
   onOpenQuotas,
@@ -301,6 +304,9 @@ export const MobileDetailQuotaErrorActions = memo(function MobileDetailQuotaErro
   errCategory: "quota" | "rate_limit" | "other" | string;
   busy: boolean;
   compact: boolean;
+  retryLabel?: string;
+  terminalLabel?: string;
+  quotasLabel?: string;
   onRetry: () => void;
   onOpenTerminal?: () => void;
   onOpenQuotas?: () => void;
@@ -366,17 +372,17 @@ export const MobileDetailQuotaErrorActions = memo(function MobileDetailQuotaErro
           style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 40, paddingHorizontal: 6, borderRadius: radius.pill, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.accentText : p.primary, opacity: busy || switching ? 0.55 : 1 })}
         >
           <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.onPrimary }}>
-            {showSpinnerText ? "换号续跑中…" : isQuotaError ? "换号并续跑" : "重试"}
+            {showSpinnerText ? "换号续跑中…" : isQuotaError ? "换号并续跑" : retryLabel}
           </Text>
         </Pressable>
         {!compact && onOpenTerminal ? (
           <Pressable onPress={onOpenTerminal} accessibilityRole="button" style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 40, paddingHorizontal: 6, borderRadius: radius.pill, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.surface3 : p.surface })}>
-            <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>切终端</Text>
+            <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>{terminalLabel}</Text>
           </Pressable>
         ) : null}
         {onOpenQuotas ? (
           <Pressable onPress={onOpenQuotas} accessibilityRole="button" style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 40, paddingHorizontal: 6, borderRadius: radius.pill, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.surface3 : p.surface })}>
-            <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>看额度</Text>
+            <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>{quotasLabel}</Text>
           </Pressable>
         ) : null}
       </View>

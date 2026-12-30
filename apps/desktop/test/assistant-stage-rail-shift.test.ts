@@ -47,17 +47,22 @@ describe("assistant stage rail layout: stationary top avatar + shifting lower ch
   });
 
   it("wires Feishu live status, manual App Secret + pairing code UI, and memory utilization controls cleanly", () => {
-    const inlineSrc = readFileSync(new URL("../src/components/AssistantInlineWorkspace.tsx", import.meta.url), "utf8");
+    const inlineSrc =
+      readFileSync(new URL("../src/components/AssistantInlineWorkspace.tsx", import.meta.url), "utf8") +
+      "\n" +
+      readFileSync(new URL("../src/components/PhoneManagedConnection.tsx", import.meta.url), "utf8") +
+      "\n" +
+      readFileSync(new URL("../src/lib/phoneConnectionCatalog.ts", import.meta.url), "utf8");
     const memPaneSrc = readFileSync(new URL("../src/views/settings/AssistantMemoryPane.tsx", import.meta.url), "utf8");
 
     assert.match(inlineSrc, /长连接在线/);
     assert.match(inlineSrc, /待发配对码/);
-    assert.match(inlineSrc, /需补全密钥/);
-    assert.match(inlineSrc, /data-testid="social-feishu-pairing-box"/);
-    assert.match(inlineSrc, /data-testid="social-feishu-appid-input"/);
-    assert.match(inlineSrc, /data-testid="social-feishu-secret-input"/);
-    assert.match(inlineSrc, /data-testid="social-feishu-connect-btn"/);
-    assert.doesNotMatch(inlineSrc, /\/v1\//);
+    assert.match(inlineSrc, /需补全密钥|填写 App ID 与 App Secret|App Secret/);
+    assert.match(inlineSrc, /social-feishu-pairing-box/);
+    assert.match(inlineSrc, /social-feishu-appid-input|phone-manual-appid/);
+    assert.match(inlineSrc, /social-feishu-secret-input|phone-manual-secret/);
+    assert.match(inlineSrc, /social-feishu-connect-btn|phone-manual-submit/);
+    assert.doesNotMatch(readFileSync(new URL("../src/components/AssistantInlineWorkspace.tsx", import.meta.url), "utf8"), /\/v1\//);
 
     assert.match(memPaneSrc, /data-testid="memory-utilization-bar"/);
     assert.match(memPaneSrc, /data-testid="memory-prune-stale-btn"/);

@@ -400,7 +400,7 @@ describe("P0 TICK-B8: Desktop Rename Partner & Connections Zero Residue (Real Ch
       await cdp.waitFor(`document.querySelector('${byId("assistant-phone-ear")}')`);
       await auditDomClean(`${theme}/stage`);
       assert.deepEqual(await cdp.evalJson(`[...document.querySelectorAll('.v3-asst-switcher button')].map(b => [b.ariaLabel, b.title])`),
-        ["对话", "记忆", "能力"].map(label => [label, label]));
+        ["对话", "备忘录", "能力"].map(label => [label, label]));
       assert.equal(await cdp.evalJson(`document.querySelectorAll('[data-testid="assistant-teahouse-btn"]').length`), 0);
       await click("assistant-phone-ear");
       await cdp.waitFor(`document.querySelector('${shell} ${byId("assistant-phone-tab-messages")}[aria-current="page"]')`);

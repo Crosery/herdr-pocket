@@ -6,6 +6,7 @@
  * earlier STILL gets a clean single-layer, skippable, replayable onboarding on their first entry
  * into the Assistant page — and NEVER auto-opens the companion phone.
  */
+import { ASSISTANT_ONBOARDING_FLOW_VERSION, shouldEnterAssistantOnboarding, type UserLifecycleState } from "@herdr-pocket/protocol";
 import { createStore } from "./store";
 
 export const ASSISTANT_PAGE_ONBOARDING_SEEN_KEY = "herdr-pocket-assistant-page-onboarding-seen-v1";
@@ -99,9 +100,25 @@ export function shouldAutoOpenAssistantPageFirstEntry(params: {
   phoneOpen: boolean;
   partnerIntent: boolean;
   seenByScope?: Readonly<Record<string, AssistantPageOnboardingOutcome>>;
+  server?: string | null;
+  lifecycleServerSynced?: boolean;
+  lifecycle?: UserLifecycleState | null;
+  configLoaded?: boolean;
+  legacyOnboardingCompleted?: boolean;
+  hasExistingMessages?: boolean;
+  localDismissed?: boolean;
 }): boolean {
   if (!params.bootReady || !params.scopeKey || !params.inAssistantView) return false;
   if (params.guideOpen || params.phoneOpen || params.partnerIntent) return false;
+  if (params.localDismissed || params.hasExistingMessages) return false;
+  if (params.server && params.server.startsWith("demo://")) return false;
+  if (params.lifecycle !== undefined && params.lifecycle !== null) {
+    if (!shouldEnterAssistantOnboarding(params.lifecycle.onboarding, ASSISTANT_ONBOARDING_FLOW_VERSION)) return false;
+  } else if (params.configLoaded && params.legacyOnboardingCompleted === true) {
+    return false;
+  } else if (params.lifecycleServerSynced === false && !params.configLoaded) {
+    return false;
+  }
   const map = params.seenByScope ?? assistantPageOnboardingStore.get().seenByScope;
   return !map[params.scopeKey];
 }

@@ -4543,7 +4543,8 @@ export function FileViewer({ tab, agent, embedded = false, active = true, onHead
         pendingConflictEncodingRef.current = null; pendingConflictRebindAgentRef.current = null;
         setConflictOpen(false);
         if (explicitRebindAgent && targetAgent) { loadedInfoRef.current = { ...(loadedInfoRef.current ?? { reqPath: tab.path, resolvedPath: saved.resolvedPath || tab.path, streamUrl: localStreamUrl ?? null, retryRev }), agentKey: targetAgent.key }; onRebindAgent?.(targetAgent); setRebindOpen(false); }
-        toast(explicitRebindAgent ? "已重新绑定到同目录连接并保存" : encodingChanged ? `已按 ${getFileEncodingMeta(savedEncoding).label} 保存` : "已保存");
+        const savedMsg = explicitRebindAgent ? "已重新绑定到同目录连接并保存" : encodingChanged ? `已按 ${getFileEncodingMeta(savedEncoding).label} 保存` : "已保存";
+        if (explicitRebindAgent && typeof window !== "undefined") window.setTimeout(() => toast(savedMsg), 0); else toast(savedMsg);
         return true;
       } catch (e) {
         const err = e as RelayError;
@@ -6630,15 +6631,12 @@ export function WebPane({
       return { x: Math.round(r.left), y: Math.round(r.top), width: stageW, height: stageH };
     };
     const openNativeWithBounds = (bounds: { x: number; y: number; width: number; height: number }): Promise<boolean> => {
-      if (!activeRef.current || bounds.width < 64 || bounds.height < 64) return Promise.resolve(false);
-      if (openingRef.current) return Promise.resolve(false);
-      openingRef.current = true;
-      setNativeOpenError(null);
+      if (!activeRef.current || bounds.width < 64 || bounds.height < 64 || openingRef.current) return Promise.resolve(false);
+      openingRef.current = true; setNativeOpenError(null);
       const openUrl = recoverLegacyUaDowngradeUrl(currentUrlRef.current || tab.url) ?? (currentUrlRef.current || tab.url);
       const prevCtx = browserPanelHibernation.getRestoreContext(tab.id);
-      if (prevCtx && (prevCtx.scrollX > 0 || prevCtx.scrollY > 0)) {
-        pendingScrollRestoreRef.current = { scrollX: prevCtx.scrollX, scrollY: prevCtx.scrollY };
-      }
+      if (prevCtx && (prevCtx.scrollX > 0 || prevCtx.scrollY > 0)) pendingScrollRestoreRef.current = { scrollX: prevCtx.scrollX, scrollY: prevCtx.scrollY };
+      if (!activeRef.current || bounds.width < 64 || bounds.height < 64) return Promise.resolve(false);
       return native.browserOpen(tab.id, openUrl, bounds).then(() => {
         openingRef.current = false;
         if (!isStillReferenced(tab.id)) { void native.browserClose(tab.id).catch(() => {}); return false; }

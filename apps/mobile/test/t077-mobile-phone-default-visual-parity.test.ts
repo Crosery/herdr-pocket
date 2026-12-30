@@ -187,22 +187,22 @@ describe("1. Approved Light & Dark Default Visual Tokens & Explicit AT-01..05 Pr
     assert.equal(light.surfaceSoft, "#F8FAFC");
     assert.equal(light.ink, "#14181F");
     assert.equal(light.muted, "#526073");
-    assert.equal(light.online, "#0F766E");
-    assert.equal(light.onlineSoft, "#E1F4F1");
-    assert.equal(light.bubbleOwner, "#1E293B");
+    assert.equal(light.online, "#6552A0");
+    assert.equal(light.onlineSoft, "#F0EDFA");
+    assert.equal(light.bubbleOwner, "#231F31");
 
     assert.equal(dark.shell, "#161A20");
     assert.equal(dark.screen, "#10141A");
     assert.equal(dark.surfaceSoft, "#191F28");
     assert.equal(dark.ink, "#F1F5F9");
     assert.equal(dark.muted, "#AEBAC9");
-    assert.equal(dark.online, "#2DD4BF");
-    assert.equal(dark.onlineSoft, "#143436");
+    assert.equal(dark.online, "#C8B8F6");
+    assert.equal(dark.onlineSoft, "#302A43");
 
     // Zero #D7FA4B neon lime anywhere in factory default tokens or UI accents
     const lightAccents = resolveMobilePhoneUiAccents(light, true, false);
     const darkAccents = resolveMobilePhoneUiAccents(dark, true, true);
-    assert.equal(lightAccents.actionBg, "#1E293B");
+    assert.equal(lightAccents.actionBg, "#231F31");
     assert.equal(JSON.stringify([light, dark, lightAccents, darkAccents]).includes("#D7FA4B"), false);
 
     // WCAG AA >= 4.5:1 across primary text, muted text, accents, and action buttons

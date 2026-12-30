@@ -5502,8 +5502,6 @@ export function TerminalSurface({
   );
 
   return (
-    <>
-    {modal}
     <div
       ref={wrapRef}
       className={`tp-term-wrap${dragOver ? " drop-over" : ""}`}
@@ -5868,7 +5866,7 @@ export function TerminalSurface({
           </button>
         </div>
       ) : null}
+      {modal}
     </div>
-    </>
   );
 }

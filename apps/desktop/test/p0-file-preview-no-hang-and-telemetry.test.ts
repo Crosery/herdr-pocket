@@ -782,6 +782,7 @@ export async function fetchPortalFileP2p(_hostId, _ticket, opts) {
 
     const mockRelay = `
 export class RelayError extends Error { code; constructor(code, msg) { super(msg); this.code = code; } }
+export async function restRequest() { return {}; }
 export const readCoalescer = { run: (_t, _m, _p, fn) => fn() };
 export function getActiveToken() { return "hp_placeholder_token_fv"; }
 export function getDirectEndpoint() { return { addr: "webrtc:dev-remote", port: 0 }; }

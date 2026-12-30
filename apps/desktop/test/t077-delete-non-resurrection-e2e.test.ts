@@ -104,6 +104,7 @@ const {
   resetBotCollaborationSession,
 } = await import("../src/lib/botCollaborationClient.ts");
 const { dirtyFilePanesStore, setDirtyFilePaneState } = await import("../src/shell/dirtyFilePanes.ts");
+const { localHostIdStore } = await import("../src/lib/fonts.ts");
 const { collectTabCloseGuards } = await import("../src/shell/tabCloseGuard.ts");
 const {
   botSideSurfaceStore,
@@ -210,6 +211,7 @@ function makeDevice(id: string, name = "Demo Mac"): Device {
 }
 
 function resetAllStores(): void {
+  localHostIdStore.set(HOST_ALPHA);
   clearDeletionTombstonesForTest();
   clearSyncedUiStateForTest();
   resetWorkspacePersistForTest();
@@ -246,6 +248,7 @@ function resetAllStores(): void {
 afterEach(() => {
   resetAllStores();
 });
+resetAllStores();
 
 // ---------------------------------------------------------------------------
 // 1. Path #1: Duplicate Split File Preview Tabs (`AGENTS.md` × 2)
@@ -378,7 +381,7 @@ describe("Path #1: Duplicate split file preview tabs prevention & immediate clos
       },
     ];
 
-    const res = dedupeFileTabs(corruptTabs, treeOps, { lookupCwd: () => "/workspace/demo" });
+    const res = dedupeFileTabs(corruptTabs, treeOps, { lookupCwd: () => "/workspace/demo", localHostId: HOST_ALPHA });
     const remainingFiles = res.tabs.flatMap((t) => tabLeaves(t)).filter((l) => l.content.kind === "file");
     assert.equal(remainingFiles.length, 1, "all 3 duplicate AGENTS.md occurrences must collapse to 1");
     assert.equal(res.removedIds.has(`f:${HOST_ALPHA}/hc:a1:AGENTS.md~1`), true);
@@ -389,7 +392,7 @@ describe("Path #1: Duplicate split file preview tabs prevention & immediate clos
         `${HOST_ALPHA}/hc:a1`,
         "AGENTS.md",
         "/workspace/demo/AGENTS.md",
-        { existingCwd: "/workspace/demo", spaceKey: SPACE_TEST_KEY },
+        { existingCwd: "/workspace/demo", localHostId: HOST_ALPHA, spaceKey: SPACE_TEST_KEY },
       ),
       true,
     );
@@ -906,7 +909,7 @@ describe("Path #4: Collab project bot & room deletion idempotent 404, tombstones
         const url = String(input);
         const method = (init?.method ?? "GET").toUpperCase();
         if (method === "DELETE" && url.includes(groupRoomId)) {
-          return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+          return new Response(JSON.stringify({ ok: true, deleted: true, roomId: groupRoomId }), { status: 200, headers: { "content-type": "application/json" } });
         }
         if (method === "GET" && url.includes("/bot-rooms")) {
           // Stale server snapshot still returning deleted groupRoomId
@@ -1318,9 +1321,11 @@ import { browserSpacesStore, createUserBrowserSpace, deleteBrowserSpace } from "
 import { browserHubCacheStore, getDeletedHubSpaceKeys, markHubSpaceDeleted } from "/src/components/BrowserSpacesHub.tsx";
 import { countBrowserTopbarSummary } from "/src/lib/browserTabBadges.ts";
 import { liveStore } from "/src/lib/store.ts";
+import { localHostIdStore } from "/src/lib/fonts.ts";
 import { applyRemoteUiState, syncedUiStateStore } from "/src/lib/uiStateSync.ts";
 
 const HOST = "host-alpha";
+localHostIdStore.set(HOST);
 const SP_TEST = { id: "sp-test-01", name: "测试", folder: "/workspace/demo" };
 const SP_KEEP = { id: "sp-keep-02", name: "保留空间", folder: "/workspace/keep" };
 const SP_TEST_KEY = HOST + "\\u0000" + SP_TEST.name;

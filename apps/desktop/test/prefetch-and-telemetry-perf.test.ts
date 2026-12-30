@@ -87,9 +87,10 @@ test("periodic FPS and RPC records survive the real logger with every field inta
       const raw = info.mock.calls.find((call) => call.arguments[0] === scope)?.arguments[2];
       assert.ok(raw, scope);
       assert.ok(Object.keys(raw).length <= 24, `${scope}: ${Object.keys(raw).length} fields`);
-      const data = logStore.get().entries.findLast((entry) => entry.scope === scope)?.data;
+      const rawData = logStore.get().entries.findLast((entry) => entry.scope === scope)?.data;
+      const { _run: _dropRun, _seq: _dropSeq, ...data } = (rawData ?? {}) as Record<string, unknown>;
       assert.deepEqual(data, raw);
-      return data!;
+      return data;
     };
     const fps = stored("perf.fps");
     const rpc = stored("perf.rpc");

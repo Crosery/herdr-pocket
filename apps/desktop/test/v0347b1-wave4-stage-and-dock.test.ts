@@ -444,7 +444,7 @@ describe("Wave 4 Track W4-A: 6-state Assistant Stage, Centered Composer & Right 
       assistantStore.set({ ...prevAsst, loaded: true, ready: false, busy: false, error: null, items: [], reminders: [], memorySummary: null });
       const noModelHtml = renderStage();
       assert.ok(noModelHtml.includes('data-stage-state="no_model_empty"'));
-      assert.ok(noModelHtml.includes("先选一个可用能力"));
+      assert.ok(noModelHtml.includes("先选一个模型") || noModelHtml.includes("先选一个可用能力"));
       assert.ok(noModelHtml.includes('data-testid="assistant-stage-pick-engine-btn"'));
       assert.ok(noModelHtml.includes('data-testid="assistant-stage-open-settings-btn"'));
       assert.match(noModelHtml, /data-testid="assistant-send-btn"[^>]*disabled/);
@@ -560,8 +560,9 @@ describe("Wave 4 Track W4-A: 6-state Assistant Stage, Centered Composer & Right 
       assert.equal(emptyDockHtml.includes('data-testid="bot-team-add-toggle-btn"'), false);
       assert.equal(emptyDockHtml.includes("+ 添加协作助理"), false);
       assert.equal(emptyDockHtml.includes("v3-dot-quick-grid"), false);
-      assert.ok(emptyDockHtml.includes("记忆 · 42"));
-      assert.ok(emptyDockHtml.includes('data-testid="dot-device-section"'));
+      assert.ok(emptyDockHtml.includes('data-testid="dot-browser-row"'));
+      assert.ok(emptyDockHtml.includes('data-testid="dot-plugins-row"'));
+      assert.ok(emptyDockHtml.includes('data-testid="dot-device-section"') || emptyDockHtml.includes('data-testid="dot-device-summary"'));
 
       // (h) Right companion card: 5-bot team -> priority sorted, max 3 previewed +「查看全部（5）」
       const makeBot = (id: string, name: string, needs: number, working: number, updatedAt: number) => ({

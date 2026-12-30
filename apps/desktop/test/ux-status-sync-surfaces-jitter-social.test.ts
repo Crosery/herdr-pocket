@@ -72,7 +72,7 @@ describe("v0.3.34 UX upgrades: same-space done sync, sidebar/tab surface contras
     }
 
     const agentsView = readFileSync(resolve(DESKTOP_SRC, "views/AgentsView.tsx"), "utf8");
-    assert.match(agentsView, /const isActivelyViewed = visible;/);
+    assert.match(agentsView, /const isActivelyViewed = (?:visible|canMarkAgentSeenWhenActive\()/);
     assert.match(agentsView, /acknowledgeAgentAndSpaceSiblings\(/);
 
     const mobileAgentPage = readFileSync(resolve(MOBILE_SRC, "app/agent/[key].tsx"), "utf8");
