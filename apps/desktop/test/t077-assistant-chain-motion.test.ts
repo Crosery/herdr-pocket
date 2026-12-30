@@ -13,11 +13,13 @@ import "/src/styles/tokens.css";
 import "/src/styles/app.css";
 import "/src/styles/shell.css";
 import { ToastProvider } from "/src/components/PocketUI.tsx";
+import { setCompactTraceStyle } from "/src/lib/compactTraceMode.ts";
 import { AssistantMessages } from "/src/views/AssistantView.tsx";
 import { AssistantThinkingOrb } from "/src/components/ConversationPresence.tsx";
 import { resolveAssistantTurn } from "/src/lib/liveTurnPresentation.ts";
 import "/src/styles/ui-flagship-polish.css";
 import "/src/styles/assistant-conversation-marks.css";
+setCompactTraceStyle("deepseek");
 
 const root = createRoot(document.getElementById("test"));
 const prompt = { id:"request", role:"user", text:"请帮我整理今天的工作要点。", ts:Date.now() };

@@ -29,7 +29,7 @@ registerHooks({
     };
   },
 });
-const { AssistantView } = await import("../src/views/AssistantView.tsx");
+const { AssistantBubble, AssistantView } = await import("../src/views/AssistantView.tsx");
 const { ToastProvider } = await import("../src/components/PocketUI.tsx");
 const { assistantStore } = await import("../src/lib/assistant.ts");
 
@@ -76,11 +76,24 @@ test("remounted notice and action cards keep CTAs out of the terminal keybar acr
       });
       assistantStore.set({ items, ready: true, loaded: true, busy: false });
       const html = renderToStaticMarkup(
-        React.createElement(ToastProvider, null, React.createElement(AssistantView, { onOpenAgent() {} }))
+        React.createElement(
+          ToastProvider,
+          null,
+          React.createElement(
+            "div",
+            null,
+            items.map((item) => React.createElement(AssistantBubble, { key: item.id, item, onOpenAgent() {} })),
+          ),
+        ),
+      );
+      const viewHtml = renderToStaticMarkup(
+        React.createElement(ToastProvider, null, React.createElement(AssistantView, { onOpenAgent() {} })),
       );
       const tags = [...html.matchAll(/<button\b[^>]*class="([^"]*)"[^>]*>/g)];
+      const viewTags = [...viewHtml.matchAll(/<button\b[^>]*class="([^"]*)"[^>]*>/g)];
       assert.equal(tags.filter((t) => t[1]!.split(/\s+/).includes("assistant-card-cta")).length, linked);
       assert.ok(tags.every((t) => !t[1]!.split(/\s+/).includes("term-key")));
+      assert.ok(viewTags.every((t) => !t[1]!.split(/\s+/).includes("term-key")));
     }
   } finally {
     assistantStore.set(initial);

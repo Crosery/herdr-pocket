@@ -17,7 +17,7 @@ import {
 } from "@herdr-pocket/protocol";
 import { encodeBytesToBase64Native } from "../lib/direct";
 function recordMobilePortalDecodeTelemetry(msg: string, data?: Record<string, unknown>): void {
-  void import("../lib/mobileRuntimeTelemetry").then((m) => m.recordMobilePortalDecodeTelemetry(msg, data)).catch(() => {});
+  void import("../lib/mobileRuntimeTelemetry").then((m) => m.recordMobilePortalDecodeTelemetry(msg, data ?? {})).catch(() => {});
 }
 import { MobilePortalInputLaneController } from "../lib/mobilePortalInputLane";
 import { MobilePortalAdaptiveQualityController, MobilePortalFrameUriPool, isPortalVideoFramePayload } from "../lib/mobilePortalVideoPipeline";

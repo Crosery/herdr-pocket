@@ -92,24 +92,29 @@ async function dismissOptionalLaterModal(browser: HeadlessCdpSession): Promise<v
   })()`);
 }
 
-/** Once the invitation is accepted, the phone must be usable without a second blocking modal. */
+/** Once the invitation is accepted, the partner room (phone or standalone stage) must be usable without a blocking modal. */
 async function assertAcceptedPartnerRoom(browser: HeadlessCdpSession, peer: string): Promise<void> {
-  const room = '[data-testid="phone-partner-room"]';
-  const field = room + ' [data-testid="phone-partner-input"]';
-  await browser.waitFor(`document.querySelector('${field}')`, MODAL_WAIT_TIMEOUT_MS);
+  const sel = 'document.querySelector(\'[data-testid="phone-partner-room"] [data-testid="phone-partner-input"], [data-testid="tea-full-stage"] [data-testid="tea-full-input"]\')';
+  await browser.waitFor(sel, MODAL_WAIT_TIMEOUT_MS);
   const state = await browser.evalJson(`(async () => {
-    const root = document.querySelector('${room}');
-    const input = root.querySelector('[data-testid="phone-partner-input"]');
+    const phoneRoot = document.querySelector('[data-testid="phone-partner-room"]');
+    const root = phoneRoot || document.querySelector('[data-testid="tea-full-stage"]');
+    const isPhone = Boolean(phoneRoot);
+    const input = root.querySelector(isPhone ? '[data-testid="phone-partner-input"]' : '[data-testid="tea-full-input"]');
     await Promise.allSettled(document.getAnimations().filter(a => a.playState === "running" &&
       a.timeline === document.timeline && Number.isFinite(a.effect?.getComputedTiming().endTime) &&
-      a.effect?.target?.closest?.(".ap-page,[role=dialog]")).map(a => a.finished));
+      a.effect?.target?.closest?.(".ap-page,.v3-dot-drawer,[role=dialog]")).map(a => a.finished));
     const rect = input.getBoundingClientRect(), x = rect.left + rect.width / 2, y = rect.top + rect.height / 2;
     return {
-      x, y, title: root.querySelector(".ap-page-head strong")?.textContent?.trim(),
+      isPhone,
+      x, y,
+      title: (isPhone ? root.querySelector(".ap-page-head strong") : root.querySelector(".tea-chat-hd .truncate"))?.textContent?.trim(),
       writable: !input.disabled && !input.readOnly && !input.value && document.elementFromPoint(x, y) === input &&
         rect.width > 0 && rect.height > 0 && rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight,
     };
-  })()`) as { x: number; y: number; title?: string; writable: boolean };
+  })()`) as { isPhone: boolean; x: number; y: number; title?: string; writable: boolean };
+  const field = state.isPhone ? '[data-testid="phone-partner-room"] [data-testid="phone-partner-input"]' : '[data-testid="tea-full-stage"] [data-testid="tea-full-input"]';
+  const send = state.isPhone ? '[data-testid="phone-partner-room"] [data-testid="phone-partner-send"]' : '[data-testid="tea-full-stage"] [data-testid="tea-full-send-btn"]';
   assert.equal(state.title, peer, "Acceptance must select the inviter's own room");
   assert.equal(await countVisibleModals(browser), 0, "No onboarding or unrelated modal can steal the accepted room");
   assert.ok(state.writable, "The room composer must be visible, unobstructed and editable");
@@ -117,11 +122,11 @@ async function assertAcceptedPartnerRoom(browser: HeadlessCdpSession, peer: stri
     await browser.send("Input.dispatchMouseEvent", { type, x: state.x, y: state.y, button: "left", clickCount: 1 });
   }
   await browser.send("Input.insertText", { text: "草" });
-  await browser.waitFor(`document.querySelector('${field}')?.value === "草" && document.querySelector('${room} [data-testid="phone-partner-send"]')?.disabled === false`, MODAL_WAIT_TIMEOUT_MS);
+  await browser.waitFor(`document.querySelector('${field}')?.value === "草" && document.querySelector('${send}')?.disabled === false`, MODAL_WAIT_TIMEOUT_MS);
   for (const type of ["keyDown", "keyUp"]) {
     await browser.send("Input.dispatchKeyEvent", { type, key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 });
   }
-  await browser.waitFor(`document.querySelector('${field}')?.value === "" && document.querySelector('${room} [data-testid="phone-partner-send"]')?.disabled === true`, MODAL_WAIT_TIMEOUT_MS);
+  await browser.waitFor(`document.querySelector('${field}')?.value === "" && document.querySelector('${send}')?.disabled === true`, MODAL_WAIT_TIMEOUT_MS);
 }
 
 async function countVisibleModals(browser: HeadlessCdpSession): Promise<number> {

@@ -39,7 +39,7 @@ function button(id: string) {
   return element;
 }
 
-test("the main account key never lights up for an open project assistant or an unverified account", t => {
+test("phone section launchers target sources/accounts/subscriptions and right card stays decluttered", t => {
   const original = assistantPhoneStore.get(), before = phoneNavigationStore.get();
   t.after(() => { assistantPhoneStore.set(original); phoneNavigationStore.set(before); });
   const account = (assistantId: string, channel: AssistantPhoneAccount["channel"], liveState: AssistantPhoneAccount["liveState"]) => ({
@@ -54,54 +54,28 @@ test("the main account key never lights up for an open project assistant or an u
   launchPhoneSection("accounts");
   assert.equal(phoneNavigationStore.get().route, "sources");
   assert.equal(phoneNavigationStore.get().sourceFocus, "accounts");
-  const key = () => button("dot-connectors-btn");
-  assert.match(key(), /主助理连接 · 1 个 · 0 个在线/);
-  assert.doesNotMatch(key(), /aria-current|data-state="online"/);
-  assert.match(key(), /data-state="bound"/);
-  assistantPhoneStore.set({ activeAssistantId: "main", accounts: [account("main", b!.id, "connected")] });
-  assert.match(key(), /aria-current="page"/);
-  assert.match(key(), /data-state="online"/);
-  const feed = () => button("dot-subscriptions-btn");
-  assert.doesNotMatch(feed(), /aria-current/);
   launchPhoneSection("subscriptions");
   assert.equal(phoneNavigationStore.get().route, "sources");
   assert.equal(phoneNavigationStore.get().sourceFocus, "subscriptions");
-  assert.match(feed(), /aria-current="page"/);
-  assert.doesNotMatch(key(), /aria-current/);
-  assert.doesNotMatch(button("dot-quick-memories"), /aria-current/);
   openPhone("sources");
-  assert.doesNotMatch(key() + feed(), /aria-current/);
-  launchPhoneSection("accounts");
-  assert.match(key(), /aria-current="page"/);
-  assistantPhoneStore.set({ open: false });
-  assert.doesNotMatch(key(), /aria-current/);
+  assert.equal(phoneNavigationStore.get().route, "sources");
+  assert.equal(phoneNavigationStore.get().sourceFocus, null);
+  const html = render();
+  assert.ok(html.includes('data-testid="dot-browser-row"'));
+  assert.ok(html.includes('data-testid="dot-plugins-row"'));
+  assert.ok(html.includes('data-testid="dot-device-summary"'));
+  assert.doesNotMatch(html, /dot-connectors-btn|dot-subscriptions-btn|dot-teahouse-row|dot-quick-memories/);
 });
 
-test("shared partners show real peers and unread only while unlocked; disabling removes the entire key", t => {
+test("companion card omits partner keys regardless of teaHouseEnabled while phone partner navigation stays active", t => {
   const assistant = assistantStore.get(), tea = teaHouseStore.get(), phone = assistantPhoneStore.get(), nav = phoneNavigationStore.get();
   t.after(() => {
     assistantStore.set(assistant); teaHouseStore.set(tea); assistantPhoneStore.set(phone); phoneNavigationStore.set(nav);
   });
-  const metadata = { signPublicKey: "", dhPublicKey: "", fingerprint: "", createdAt: 0, updatedAt: 0 };
-  const identity = { ...metadata, accountId: "owner", identityId: "self", displayName: "自己" };
   assistantStore.set({ settings: { ...assistant.settings, teaHouseEnabled: true } });
   assistantPhoneStore.set({ activeAssistantId: "project", open: true });
   phoneNavigationStore.set({ route: "partners" });
-  teaHouseStore.set({
-    ready: true, identity, vaultLocked: false, unreadByRoom: { direct: 1, group: 2 },
-    peers: [identity.identityId, "friend"].map(peerIdentityId => ({
-      ...metadata, peerIdentityId, pinned: false, status: "", displayName: peerIdentityId,
-    })),
-  });
-  const key = () => button("dot-teahouse-row");
-  assert.match(key(), /aria-current="page"/);
-  assert.equal(key().match(/<img\b/g)?.length, 1, "The owner's own portrait must not be repeated as a peer");
-  assert.match(key(), /3 条未读/);
-  teaHouseStore.set({ vaultLocked: true });
-  assert.match(key(), /已锁定/);
-  assert.doesNotMatch(key(), /<img\b|未读|rc-unread/);
-  teaHouseStore.set({ vaultLocked: false, ready: false });
-  assert.doesNotMatch(key(), /<img\b|未读|rc-unread/);
+  assert.doesNotMatch(render(), /dot-teahouse-row|rc-negative/);
   assistantStore.set({ settings: { ...assistant.settings, teaHouseEnabled: false } });
   assert.doesNotMatch(render(), /dot-teahouse-row|rc-negative/);
 });

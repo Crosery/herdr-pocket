@@ -688,10 +688,8 @@ describe("Wave 2 Module #1: Tea Circle v2 Real Headless Chrome Light+Dark & Wide
           }
         };
 
-        if (!await session.eval<boolean>(`Boolean(document.querySelector('#assistant-profile details.rc-tools')?.open)`)) {
-          await click("dot-utility-toggle");
-        }
-        await click("dot-teahouse-row");
+        await click("assistant-phone-ear");
+        await click("assistant-phone-tab-partners");
         await visible("phone-contact-row");
         await audit("assistant-phone-partners", 6);
         await gone("tea-side-panel");
@@ -757,6 +755,7 @@ describe("Wave 2 Module #1: Tea Circle v2 Real Headless Chrome Light+Dark & Wide
           })()`,
           `[${theme}] Invite modal pure-white animated avatar loaded`,
         );
+        await browser.eval(`(() => { const d = document.querySelector('[data-testid="tea-invite-modal"] details.phone-invite-incoming'); if (d) d.open = true; })()`);
         const inviteModalAudit = await browser.eval<SurfaceAuditResult>(buildSurfaceAuditScript('[data-testid="tea-invite-modal"]'));
         assert.deepEqual(inviteModalAudit.clipped, [], `[${theme}] invite modal clipped`);
         assert.deepEqual(inviteModalAudit.occluded, [], `[${theme}] invite modal occluded`);

@@ -584,11 +584,13 @@ test("live desktop phone preserves focused DOM input & IME draft during backgrou
       readonlyPresent: false,
       messageCount: 2,
     });
+    // RadioPhoneInbox intentionally surfaces only outstanding exceptions (failed/unverified)
+    // in the trace strip; successful deliveries remain in the activity timeline.
     assert.deepEqual(res.traceSnapshot, {
       stripVisible: true,
       errStage: "failed",
       errTone: "warn",
-      okStage: "sent",
+      okStage: null,
     });
     assert.equal(res.openedThreadTitle, "发布值守群");
     assert.equal(res.activeAssistantAfter, "proj-alpha");

@@ -184,7 +184,7 @@ export async function requestRelayStreamTicket(
 export async function probeRelayWsAuthFallback(
   server: string,
   token: string,
-  prevAuthMode: RelayWsAuthMode,
+  prevAuthMode: RelayWsConnectPlan["authMode"],
   closeCode: number,
 ): Promise<{ reconnectNow: boolean; ticket?: string }> {
   if (prevAuthMode === "legacy_query" || closeCode === 4001 || closeCode === 4401 || isServerMarkedLegacyWsAuth(server)) {

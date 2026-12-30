@@ -111,7 +111,7 @@ describe("P0 TICK-B8: Desktop Rename Partner & Connections Zero Residue (Real Ch
         return origFetch(input, init);
       };
 
-      settingsStore.set({ server: DEMO_URL, deviceId: "desktop-b8-rename-qa" });
+      settingsStore.set({ server: DEMO_URL, deviceId: "desktop-b8-rename-qa", mobileUiV3: false });
       await updateAssistantSettings({
         confirm: "never",
         teaHouseEnabled: true,
@@ -431,7 +431,8 @@ describe("P0 TICK-B8: Desktop Rename Partner & Connections Zero Residue (Real Ch
       await auditDomClean(`${theme}/tools`);
 
       await click("assistant-drawer-back-btn");
-      await click("assistant-space-tab-connectors");
+      await click("assistant-phone-ear");
+      await click("assistant-phone-tab-sources");
       const hub = `${shell} ${byId("phone-source-hub")}`;
       await cdp.waitFor(`document.querySelector('${hub}') && document.querySelector('${shell} ${byId("assistant-phone-tab-sources")}[aria-current="page"]')`);
       const sources = await auditDomClean(`${theme}/phone-sources`);
@@ -444,27 +445,27 @@ describe("P0 TICK-B8: Desktop Rename Partner & Connections Zero Residue (Real Ch
       assert.ok(socialSnap.text.includes("连接"), `${theme}/social: phone must show 连接`);
       await click("phone-source-setup-back");
       await cdp.waitFor(`document.querySelector('${hub}') && !document.querySelector('${byId("assistant-connector-space")}')`);
-      await click("phone-command-back");
+      await click("assistant-phone-collapse-btn");
       await cdp.waitFor(`!document.querySelector('${shell}') && document.querySelector('${byId("assistant-abilities-space")}')`);
 
-      // Repeat the handoff through both profile shortcuts. A long form may
-      // scroll inside the screen, but no control may spill outside the phone.
+      // Verify profile card stays clean and both source forms fit inside the phone screen.
       await click("assistant-profile-toggle");
       const profile = byId("assistant-dot-companion-card");
       await cdp.waitFor(`document.querySelector('${profile}[data-motion="open"]')`);
-      if (!await cdp.evalJson(`Boolean(document.querySelector('${profile} details.rc-tools')?.open)`)) {
-        await click("dot-utility-toggle");
-      }
-      await locate("dot-desktop-notify-toggle");
+      await locate("dot-browser-row");
       await capture("profile");
-      for (const [shortcut, add, form] of [
-        ["dot-subscriptions-btn", "phone-add-subscription", "assistant-add-source-inline"],
-        ["dot-connectors-btn", "phone-add-connection", "social-account-inline-form"],
+      for (const [add, form] of [
+        ["phone-add-subscription", "assistant-add-source-inline"],
+        ["phone-add-connection", "social-account-inline-form"],
       ]) {
-        await click(shortcut);
-        await cdp.waitFor(`document.querySelector('${hub}:not([hidden])') && document.querySelector('${profile} ${byId(shortcut)}[aria-current="page"]')`);
+        await click("assistant-phone-ear");
+        await click("assistant-phone-tab-sources");
+        await cdp.waitFor(`document.querySelector('${hub}:not([hidden])')`);
         await click(add);
-        if (form === "social-account-inline-form") await click("social-account-add-btn");
+        if (form === "social-account-inline-form") {
+          await click("social-account-add-btn");
+          await click("social-platform-qq");
+        }
         const formSelector = byId(form);
         await cdp.waitFor(`document.querySelector('${shell} .ap-screen ${formSelector}')?.getClientRects().length`);
         await capture(form);
@@ -493,21 +494,18 @@ describe("P0 TICK-B8: Desktop Rename Partner & Connections Zero Residue (Real Ch
         assert.ok(audit.fields > 0, form);
         assert.deepEqual(audit.misses, [], form);
         await click("phone-source-setup-back");
+        if (form === "social-account-inline-form") {
+          await click("phone-source-setup-back");
+        }
         await cdp.waitFor(`document.querySelector('${hub}:not([hidden])') && !document.querySelector('${formSelector}')`);
-        await click("phone-command-back");
-        await cdp.waitFor(`!document.querySelector('${shell}') && document.querySelector('${profile}[data-motion="open"]')`);
+        await click("assistant-phone-collapse-btn");
+        await cdp.waitFor(`!document.querySelector('${shell}')`);
       }
-      await locate("dot-desktop-notify-toggle");
 
       // Surface 2: Companion Side Card
       await cdp.evalJson(`window.__SET_SURFACE__('card')`);
       await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"assistant-dot-companion-card\"]'))");
-      if (!await cdp.evalJson(`Boolean(document.querySelector('[data-testid="assistant-dot-companion-card"] details.rc-tools')?.open)`)) {
-        await click("dot-utility-toggle");
-      }
-      const cardSnap = await auditDomClean(`${theme}/side-card`);
-      assert.ok(cardSnap.text.includes("伙伴"), `${theme}/side-card: must show 伙伴`);
-      assert.ok(cardSnap.text.includes("连接"), `${theme}/side-card: must show 连接`);
+      await auditDomClean(`${theme}/side-card`);
 
       // Surface 4: Full-Stage Tea House (locked empty shell + ready + enable prompt + confirm friend modal)
       await cdp.evalJson(`window.__SET_SURFACE__('tea-full'); window.__SET_TEA_MODAL_STATE__('locked');`);

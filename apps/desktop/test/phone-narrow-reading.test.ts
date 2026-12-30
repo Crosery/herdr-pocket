@@ -34,10 +34,10 @@ const noop = () => {};
 const props = { onBack:noop, onPairPhone:noop, onDevices:noop, onConnectRelay:noop };
 const $ = s => document.querySelector(s);
 const draft="请保留编辑中的这份草稿 ABC・123".repeat(10);
-function show(children,scale=1.3){
+function show(children,scale=1.3,mobileUiV3=false){
   document.documentElement.style.setProperty("--ts",String(scale));
   flushSync(()=>{
-    settingsStore.set({ server:"demo://local", textScale:scale });
+    settingsStore.set({ server:"demo://local", textScale:scale, mobileUiV3 });
     root.render(h(Tooltip.Provider,null,h(ToastProvider,null,
       h("div",{className:"mp-shell",style:{width:"100%",height:"100%"}},children))));
   });
@@ -83,7 +83,7 @@ window.busyControls=async()=>{
   return controls;
 };
 window.reading=async v3=>{
-  show(h(v3?PhoneSettingsWeb:MobileSettingsTab,props),1.2);
+  show(h(v3?PhoneSettingsWeb:MobileSettingsTab,props),1.2,Boolean(v3));
   await settle();
   const theme=[...document.querySelectorAll(".ts-active-select .pk-select-value")].map(node=>({
     width:node.clientWidth,overflow:node.scrollWidth>node.clientWidth+1,

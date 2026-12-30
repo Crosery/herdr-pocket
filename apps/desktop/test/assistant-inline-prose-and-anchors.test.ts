@@ -891,15 +891,86 @@ describe("Wave 2 Module #2: Inline Natural Prose + Semantic Status Dots + Clicka
     const vitePort = await allocateEphemeralPort();
     const viteCacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "hp-vite-inline-prose-cache-"));
     const { createServer } = await import("vite");
+    const harnessTsx = `
+      import React, { useEffect, useState } from "react";
+      import { createRoot } from "react-dom/client";
+      import * as Tooltip from "@radix-ui/react-tooltip";
+      import "/src/styles/tokens.css";
+      import "/src/styles/shell.css";
+      import "/src/styles/app.css";
+      import "/src/styles/assistant-call.css";
+      import { ToastProvider } from "/src/components/PocketUI.tsx";
+      import { AssistantBubble } from "/src/views/AssistantView.tsx";
+      import { assistantStore, loadAssistant } from "/src/lib/assistant.ts";
+      import { settingsStore } from "/src/lib/store.ts";
+
+      function InlineProseHarness() {
+        const items = assistantStore.use((s) => s.items);
+        const [openedAgent, setOpenedAgent] = useState<string | null>(null);
+        useEffect(() => {
+          const params = new URLSearchParams(location.search);
+          const theme = params.get("qa-theme") || "light";
+          document.documentElement.dataset.theme = theme;
+          settingsStore.set({ server: ${JSON.stringify(relayBaseUrl)}, token: "qa-inline-prose-token", deviceId: "qa-viewer", theme: theme as "light" | "dark" });
+          void loadAssistant();
+        }, []);
+        return (
+          <Tooltip.Provider>
+            <ToastProvider>
+              <div className="v3" style={{ minHeight: "100vh", background: "var(--bg)" }}>
+                {openedAgent ? (
+                  <div style={{ padding: 24 }}>酒馆出酒网关</div>
+                ) : (
+                  <div className="assistant-pane-root is-full-stage" style={{ height: "100vh", display: "flex", flexDirection: "column" }}>
+                    <div className="chat-scroll asst-chat-scroll" style={{ flex: 1, overflowY: "auto", padding: 16 }}>
+                      <div className="asst-chat-column">
+                        {items.map((item) => (
+                          <AssistantBubble key={item.id} item={item} onOpenAgent={(k) => setOpenedAgent(k)} />
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </ToastProvider>
+          </Tooltip.Provider>
+        );
+      }
+      createRoot(document.getElementById("root")!).render(<InlineProseHarness />);
+    `;
     const vite = await createServer({
       root: DESKTOP_ROOT,
       configFile: path.join(DESKTOP_ROOT, "vite.config.ts"),
       cacheDir: viteCacheDir,
       logLevel: "silent",
       server: { host: "127.0.0.1", port: vitePort, strictPort: true },
+      plugins: [
+        {
+          name: "inline-prose-harness",
+          resolveId(id) {
+            return id === "/__inline_prose_harness__.tsx" ? id : null;
+          },
+          load(id) {
+            return id === "/__inline_prose_harness__.tsx" ? harnessTsx : null;
+          },
+          configureServer(srv) {
+            srv.middlewares.use(async (req, res, next) => {
+              if (req.url?.startsWith("/__inline_prose_harness__.html")) {
+                const rawHtml = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8" /></head><body style="margin:0"><div id="root"></div><script type="module" src="/__inline_prose_harness__.tsx"></script></body></html>';
+                const html = await srv.transformIndexHtml(req.url, rawHtml);
+                res.statusCode = 200;
+                res.setHeader("content-type", "text/html; charset=utf-8");
+                res.end(html);
+                return;
+              }
+              next();
+            });
+          },
+        },
+      ],
     });
     await vite.listen();
-    const appUrl = vite.resolvedUrls?.local?.[0];
+    const appUrl = `${vite.resolvedUrls?.local?.[0]}__inline_prose_harness__.html`;
     assert.ok(appUrl, "Vite server must expose a local URL");
 
     const browser = await MinimalCdpBrowser.launch(chromeBin);

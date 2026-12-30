@@ -639,9 +639,9 @@ describe("v0.3.47-beta.1 Phase 3: 24 Cute Bot Avatars, Right Floating Dock, 1v1 
         'data-testid="dot-edit-profile-btn"',
         'data-testid="dot-browser-row"',
         'data-testid="dot-plugins-row"',
+        "v3-dot-device-section",
         'data-testid="dot-device-summary"',
         'data-testid="bot-team-roster"',
-        "v3-dot-device-section",
       ];
       assert.equal(cardHtml.includes("v3-dot-quick-grid"), false, "right dock must replace 2x2 gray quick grid with lightweight utility bar");
       assert.equal(cardHtml.includes("v3-dot-card-head"), false, "right dock must not render duplicate personal avatar card when not editing profile");

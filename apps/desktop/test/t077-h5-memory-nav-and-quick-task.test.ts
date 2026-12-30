@@ -759,6 +759,15 @@ describe("Real Headless Chrome E2E: H5 Memory/Model Settings Nav & Quick Tasks (
         assert.equal(await cdp.eval<boolean>(`window.__T32_API__.setComposerValue(${JSON.stringify(draft)})`), true);
         assert.equal(await cdp.eval<boolean>(`window.__T32_API__.clickSelector('[data-testid="assistant-memory-shortcut"]')`), true);
         await cdp.waitUntil<boolean>(
+          `Boolean(document.querySelector('[data-testid="phone-memo-list-more"]') || document.querySelector('[data-testid="memory-search-input"]'))`,
+          `standalone memo or memory pane opened via topbar (${vp.width} ${vp.theme})`,
+        );
+        if (await cdp.eval<boolean>(`Boolean(document.querySelector('[data-testid="phone-memo-list-more"]'))`)) {
+          assert.equal(await cdp.eval<boolean>(`window.__T32_API__.clickSelector('[data-testid="phone-memo-list-more"]')`), true);
+          await cdp.waitUntil<boolean>(`Boolean(document.querySelector('[data-testid="phone-memo-open-mesh-list"]'))`, `memo mesh link (${vp.width} ${vp.theme})`);
+          assert.equal(await cdp.eval<boolean>(`window.__T32_API__.clickSelector('[data-testid="phone-memo-open-mesh-list"]')`), true);
+        }
+        await cdp.waitUntil<boolean>(
           `Boolean(document.querySelector('[data-testid="memory-search-input"]'))`,
           `memory pane opened via topbar (${vp.width} ${vp.theme})`,
         );
@@ -789,11 +798,22 @@ describe("Real Headless Chrome E2E: H5 Memory/Model Settings Nav & Quick Tasks (
         assert.deepEqual(memAudit.clips, [], `${vp.width}px memory settings header clipped: ${JSON.stringify(memAudit.clips)}`);
         assert.deepEqual(memAudit.occlusions, [], `${vp.width}px memory settings header occluded: ${JSON.stringify(memAudit.occlusions)}`);
 
-        // Return 1-click back to Assistant & verify draft survived
+        // Return 1-click back to Assistant & verify draft survived (dismissing resumed memo modal if reopened)
         assert.equal(await cdp.eval<boolean>(`window.__T32_API__.clickSelector('[data-testid="mobile-settings-subpane-back"]')`), true);
         await cdp.waitUntil<boolean>(
           `Boolean(document.querySelector('[data-testid="assistant-driver-switcher"]'))`,
           `returned to assistant (${vp.width} ${vp.theme})`,
+        );
+        await cdp.eval(`(() => {
+          const memoModal = document.querySelector('[data-testid="mobile-web-standalone-memo-modal"]');
+          if (memoModal) {
+            const closeBtn = memoModal.closest('[role="dialog"]')?.querySelector('button[aria-label="关闭"], .pk-modal-close');
+            if (closeBtn instanceof HTMLElement) closeBtn.click();
+          }
+        })()`);
+        await cdp.waitUntil<boolean>(
+          `!document.querySelector('[data-testid="mobile-web-standalone-memo-modal"]')`,
+          `memo modal closed (${vp.width} ${vp.theme})`,
         );
         assert.equal(await cdp.eval<string>(`window.__T32_API__.getComposerValue()`), draft);
 

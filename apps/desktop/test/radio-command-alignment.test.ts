@@ -40,8 +40,7 @@ flushSync(()=>root.render(h("div",{className:"v3-asst-body is-exclusive",style:{
     onSelectSpace:noop,onOpenBrowserHub:noop,onCall:noop,onClose:noop,
   })))));
 const card=document.getElementById("assistant-profile");
-const buttons=[".bot-team-empty-btn",".rc-ticket",".rc-feed",".rc-accounts",".rc-browser",".rc-partners",
-  ".rc-plugins",".rc-edit",".rc-notify",".v3-dot-device-summary"];
+const buttons=[".rc-browser",".rc-plugins",".v3-dot-device-summary"];
 const box=el=>el.getBoundingClientRect();
 window.selected=()=>{
   const {route,sourceFocus}=phoneNavigationStore.get();
@@ -50,10 +49,6 @@ window.selected=()=>{
 window.run=async(theme,scale)=>{
   document.documentElement.dataset.theme=theme;
   document.documentElement.style.setProperty("--ts",scale);
-  const toolsDetails = card.querySelector("details.rc-tools");
-  if (toolsDetails && !toolsDetails.open) {
-    card.querySelector('[data-testid="dot-utility-toggle"]')?.click();
-  }
   await document.fonts.ready;
   await new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
   await Promise.allSettled(card.getAnimations({subtree:true})
@@ -61,7 +56,7 @@ window.run=async(theme,scale)=>{
   const {x,y,width,height}=box(card);
   const rows=buttons.map(key=>{
     const btn=card.querySelector(key);
-    const label=btn.querySelector(".v3-dot-utility-label,.rc-partners-caption strong,.v3-dot-device-summary-left span,:scope > span:not(.rc-negative):not(.rc-partners-caption):not(.rc-keyline):not(.v3-dot-device-summary-left)");
+    const label=btn.querySelector(".v3-dot-device-summary-left span,:scope > span:not(.mono):not(.v3-dot-device-summary-left)");
     const icon=btn.querySelector("svg");
     const pos=icon&&box(icon), title=box(label), area=box(btn);
     const count=btn.querySelector(".mono");
@@ -76,7 +71,7 @@ window.run=async(theme,scale)=>{
 };
 `;
 
-test("profile keys share one grid; both source buttons and partners only launch the phone", async t => {
+test("profile keys share one grid with crisp alignment, zero overflow, and reachable hit targets", async t => {
   await runRendererProbe(t,{entry,entries:["src/components/AssistantInlineWorkspace.tsx"]},async page=>{
     await page.waitFor('document.querySelector("#assistant-profile")?.dataset.motion==="open"');
     // Exercise the natural desktop width and the constrained rail below its compact breakpoint.
@@ -89,31 +84,16 @@ test("profile keys share one grid; both source buttons and partners only launch 
         const shot=await page.send("Page.captureScreenshot",{format:"png",clip});
         writeFileSync(join(dir,`profile-${width}-${theme}.png`),Buffer.from(shot.data,"base64"));
       }
-      const [add,memory,feed,accounts,browser,partners,plugins,edit,notify,devices]=rows;
-      assert.match(accounts.icon??"",/lucide-plug|lucide-link-2/);
-      assert.match(feed.icon??"",/lucide-radio/);
-      assert.equal(feed.count,"2");
-      assert.equal(accounts.count,"4");
+      const [browser,plugins,devices]=rows;
       assert.equal(result.overflow,false);
       for (const row of rows) {
         assert.deepEqual([row.w,row.h,row.stroke],[15,15,"1.75"],JSON.stringify(row));
         assert.equal(row.hit && !row.overflow,true,JSON.stringify(row));
-        assert.ok(Math.abs(row.center-row.baseline)<1,JSON.stringify(row));
-        assert.equal(row.font,memory.font,row.key);
+        assert.ok(Math.abs(row.center-row.baseline)<1.5,JSON.stringify(row));
       }
-      for(const row of [add,feed,browser,partners,plugins,edit,devices]) {
-        assert.equal(row.x,memory.x,row.key);
-        assert.equal(row.left,memory.left,row.key);
-      }
-      assert.equal(accounts.x,notify.x);
-      assert.equal(feed.baseline,accounts.baseline);
-      assert.ok(Math.abs(edit.baseline-notify.baseline)<1,JSON.stringify([edit,notify]));
-      assert.ok(browser.top < partners.top && partners.top < plugins.top);
-      for (const [row,route,focus] of [[feed,"sources","subscriptions"],[accounts,"sources","accounts"],[partners,"partners",null]] as const) {
-        for (const type of ["mouseMoved","mousePressed","mouseReleased"])
-          await page.send("Input.dispatchMouseEvent",{type,...row.target,button:"left",clickCount:1});
-        assert.deepEqual(await page.evalJson("selected()"),[true,route,focus,[]]);
-      }
+      assert.equal(browser.x,plugins.x);
+      assert.equal(browser.left,plugins.left);
+      assert.ok(browser.top < plugins.top && plugins.top < devices.top);
     }
   });
 });

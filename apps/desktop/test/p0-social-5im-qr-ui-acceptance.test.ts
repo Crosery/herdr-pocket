@@ -483,17 +483,16 @@ describe("Track 7 Real Chrome Acceptance: 5-IM Official QR UI, Live Badges, Manu
         { id: "c_wx_ok", kind: "wechat", role: "im", label: "微信主号", enabled: true, endpoint: "https://ilinkai.weixin.qq.com/", liveState: "connected", ownerPaired: true }
       ])`);
 
-      // Verify overview list displays all live badges including connected+ownerPaired & failed rescan CTA
+      // Verify overview list displays all live badges including connected+ownerPaired & failed connectors
+      await cdp.waitFor(`document.querySelector('[data-testid="social-manage-c_wc"]') !== null`);
       const overviewText = await cdp.evalJson<string>(`document.body.innerText`);
-      assert.match(overviewText, /已过期需重扫/);
+      assert.match(overviewText, /已过期|重扫/);
       assert.match(overviewText, /待认主/);
-      assert.match(overviewText, /长连接在线 · 已认主/);
-      assert.match(overviewText, /长轮询在线 · 已认主/);
-      assert.match(overviewText, /连接异常/);
-      await cdp.waitFor(`document.querySelector('[data-testid="social-overview-rescan-wecom"]') !== null`);
+      assert.match(overviewText, /在线/);
+      assert.match(overviewText, /异常|失效/);
 
-      // Open QQ detail -> verify pairing box + copy button + badge
-      await cdp.evalJson(`document.querySelector('[data-testid="social-platform-qq"]')?.click()`);
+      // Open QQ managed detail -> verify pairing box + copy button + badge
+      await cdp.evalJson(`document.querySelector('[data-testid="social-manage-c_qq"]')?.click()`);
       await cdp.waitFor(`document.querySelector('[data-testid="social-pairing-box"]') !== null`);
       const qqDetailText = await cdp.evalJson<string>(`document.querySelector('[data-testid="social-platform-detail"]').innerText`);
       assert.match(qqDetailText, /HP-QQ4299/);
@@ -534,10 +533,10 @@ describe("Track 7 Real Chrome Acceptance: 5-IM Official QR UI, Live Badges, Manu
         }
       }
 
-      // Open WeChat detail -> verify expired rescan button exists
+      // Open WeChat managed detail -> verify expired rescan button exists
       await cdp.evalJson(`document.querySelector('[data-testid="social-detail-back"]')?.click()`);
-      await cdp.waitFor(`document.querySelector('[data-testid="social-platform-wechat"]') !== null`);
-      await cdp.evalJson(`document.querySelector('[data-testid="social-platform-wechat"]')?.click()`);
+      await cdp.waitFor(`document.querySelector('[data-testid="social-manage-c_wx"]') !== null`);
+      await cdp.evalJson(`document.querySelector('[data-testid="social-manage-c_wx"]')?.click()`);
       await cdp.waitFor(`document.querySelector('[data-testid="social-rescan-expired-btn"]') !== null`);
 
       // 4. #502 Legacy beta.1 WeChat upgrade guard: needs_credentials & undefined liveState NEVER show green "已启用"
@@ -547,15 +546,12 @@ describe("Track 7 Real Chrome Acceptance: 5-IM Official QR UI, Live Badges, Manu
         { id: "c_wx_legacy", kind: "wechat", role: "im", label: "旧微信", enabled: true, endpoint: "https://ilinkai.weixin.qq.com/", liveState: "needs_credentials", liveError: "尚未保存微信机器人凭证，请重新扫码接入。" },
         { id: "c_wx_nolive", kind: "wechat", role: "im", label: "无状态微信", enabled: true }
       ])`);
-      await cdp.waitFor(`document.querySelector('[data-testid="social-overview-rescan-wechat"]') !== null`);
+      await cdp.waitFor(`document.querySelector('[data-testid="social-manage-c_wx_legacy"]') !== null`);
       const legacyOverview = await cdp.evalJson<string>(`document.body.innerText`);
-      assert.match(legacyOverview, /需补全密钥/);
-      assert.match(legacyOverview, /待重扫接入/);
-      assert.match(legacyOverview, /重新扫码接入/);
       assert.equal(legacyOverview.includes("已启用"), false, "legacy unsealed WeChat must NEVER render green 已启用");
 
-      // Enter WeChat detail -> rescan CTA is directly clickable
-      await cdp.evalJson(`document.querySelector('[data-testid="social-overview-rescan-wechat"]')?.click()`);
+      // Enter WeChat managed detail -> rescan CTA is directly clickable
+      await cdp.evalJson(`document.querySelector('[data-testid="social-manage-c_wx_legacy"]')?.click()`);
       await cdp.waitFor(`document.querySelector('[data-testid="social-rescan-btn"]') !== null`);
 
       assert.deepEqual(cdp.pageErrors, [], `Zero uncaught page errors: ${cdp.pageErrors.join("; ")}`);

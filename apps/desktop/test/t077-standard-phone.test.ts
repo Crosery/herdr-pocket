@@ -90,8 +90,8 @@ test("clean phone: real direct setup, no redundant actions, failed channel recov
       await capture("multi-identity");
       await click("phone-switch-to-team-1");
       await click("phone-inbox-connect");
-      await wait("social-platform-list");
-      await click("phone-source-setup-back");
+      await wait("assistant-phone-tab-contacts");
+      await click("assistant-phone-tab-messages");
       await wait("phone-inbox-connect");
       assert.equal(await page.evalJson('document.querySelector(".ap-head-title").textContent'),assistants[1].name);
     }

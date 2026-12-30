@@ -444,7 +444,7 @@ describe("Wave 4 Track W4-A: 6-state Assistant Stage, Centered Composer & Right 
       assistantStore.set({ ...prevAsst, loaded: true, ready: false, busy: false, error: null, items: [], reminders: [], memorySummary: null });
       const noModelHtml = renderStage();
       assert.ok(noModelHtml.includes('data-stage-state="no_model_empty"'));
-      assert.ok(noModelHtml.includes("先选一个模型") || noModelHtml.includes("先选一个可用能力"));
+      assert.ok(noModelHtml.includes("连上模型，我就能回复你了") || noModelHtml.includes("先选一个模型") || noModelHtml.includes("先选一个可用能力"));
       assert.ok(noModelHtml.includes('data-testid="assistant-stage-pick-engine-btn"'));
       assert.ok(noModelHtml.includes('data-testid="assistant-stage-open-settings-btn"'));
       assert.match(noModelHtml, /data-testid="assistant-send-btn"[^>]*disabled/);

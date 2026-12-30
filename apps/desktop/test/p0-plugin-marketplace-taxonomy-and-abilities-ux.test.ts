@@ -893,18 +893,16 @@ describe("P0 Beta.5: Extension Marketplace Taxonomy, Assistant Abilities/Plugins
       })()`);
       await cdp.waitFor("Boolean(document.querySelector('[data-testid=\"dot-plugins-row\"]'))");
 
-      const rowOrder = await cdp.evalJson<{ browserTop: number; teaTop: number; pluginsTop: number; pluginsText: string }>(`(() => {
+      const rowOrder = await cdp.evalJson<{ browserTop: number; pluginsTop: number; pluginsText: string }>(`(() => {
         const b = document.querySelector('[data-testid="dot-browser-row"]')?.getBoundingClientRect().top ?? -1;
-        const t = document.querySelector('[data-testid="dot-teahouse-row"]')?.getBoundingClientRect().top ?? -1;
         const p = document.querySelector('[data-testid="dot-plugins-row"]');
         return {
           browserTop: Math.round(b),
-          teaTop: Math.round(t),
           pluginsTop: Math.round(p?.getBoundingClientRect().top ?? -1),
           pluginsText: (p?.textContent || '').trim(),
         };
       })()`);
-      assert.ok(rowOrder.browserTop < rowOrder.teaTop && rowOrder.teaTop < rowOrder.pluginsTop, `Expected browser < teahouse < plugins order, got ${JSON.stringify(rowOrder)}`);
+      assert.ok(rowOrder.browserTop > 0 && rowOrder.browserTop < rowOrder.pluginsTop, `Expected browser < plugins order, got ${JSON.stringify(rowOrder)}`);
       assert.match(rowOrder.pluginsText, /助理插件/);
       assert.match(rowOrder.pluginsText, /5\/15/);
 

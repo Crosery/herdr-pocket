@@ -100,7 +100,7 @@ const {
   shellStore,
   showPanel,
 } = await import("../../apps/desktop/src/shell/shellStore.ts");
-const { AssistantView } = await import("../../apps/desktop/src/views/AssistantView.tsx");
+const { AssistantBubble, AssistantView } = await import("../../apps/desktop/src/views/AssistantView.tsx");
 
 import type { AssistantItem, NoticeVerdict } from "@herdr-pocket/protocol";
 
@@ -788,6 +788,30 @@ function resetStores(items: AssistantItem[] = []): void {
 
 function renderAssistantHtml(items: AssistantItem[]): string {
   assistantStore.set({ items, loaded: true, ready: true, voice: true, busy: false });
+  const hasNotices = items.some((it) => Boolean(it.notice));
+  if (hasNotices) {
+    return renderToStaticMarkup(
+      React.createElement(
+        ToastProvider,
+        null,
+        React.createElement(
+          "div",
+          { className: "assistant-pane-root" },
+          React.createElement(
+            "div",
+            { className: "chat-scroll" },
+            items.map((item) =>
+              React.createElement(AssistantBubble, {
+                key: item.id,
+                item,
+                onOpenAgent: () => {},
+              }),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
   return renderToStaticMarkup(
     React.createElement(
       ToastProvider,

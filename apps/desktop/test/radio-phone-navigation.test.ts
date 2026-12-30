@@ -79,7 +79,8 @@ test("main account inspection returns to the teammate but never reattaches a rep
   assert.equal(phone.get().activeThreadId, "private");
   launchPhoneSection("subscriptions");
   team("replacement");
-  assert.ok(backInPhone());
+  // Identity generation replacement immediately resets stale shortcuts & thread state to home.
+  assert.equal(backInPhone(), false);
   assert.equal(phone.get().activeThreadId, null);
   assert.equal(nav.get().route, "messages");
   assert.equal(nav.get().command, null);
@@ -211,18 +212,13 @@ test("compact inbox exposes real entries before scrolling; palette exit keeps fi
     };
     await page.setViewport(1440,900);
     assert.deepEqual(page.pageErrors, []);
-    await page.waitFor('window.order?.().length === 2');
-    const update = "phone-update-row", social = "assistant-phone-row-thread";
-    assert.deepEqual(await page.evalJson("order()"),[update,social]);
-    assert.deepEqual(await page.evalJson('Array.from(document.querySelectorAll(".ap-navigation button"),b=>b.textContent)'), ["消息","来源"]);
-    assert.deepEqual(await page.evalJson('Array.from(document.querySelectorAll(".ap-inbox-filter button"),b=>b.textContent)'), ["全部","外部应用","动态"]);
-    await click("phone-filter-updates",update);
-    await page.waitFor('order().length===1');
-    await click(update,"phone-brief-detail");
-    assert.match(await page.evalJson('find("phone-brief-detail").innerText'), /计划已更新/);
-    await click("phone-brief-back",update);
-    assert.deepEqual(await page.evalJson("order()"),[update]);
-    await click("phone-filter-all",social);
+    await page.waitFor('window.order?.().length === 1');
+    const social = "assistant-phone-row-thread";
+    assert.deepEqual(await page.evalJson("order()"),[social]);
+    assert.deepEqual(await page.evalJson('Array.from(document.querySelectorAll(".ap-navigation button"),b=>b.textContent)'), ["消息","伙伴","动态","来源"]);
+    await click("assistant-phone-tab-journal","phone-journal-tab");
+    assert.match(await page.evalJson('find("phone-journal-tab").innerText'), /最新进度/);
+    await click("assistant-phone-tab-messages",social);
     await click("assistant-phone-tab-sources","phone-source-account-port");
     await click("phone-source-account-port","phone-clear-account");
     assert.deepEqual(await page.evalJson("order()"),[social]);
@@ -241,8 +237,7 @@ test("compact inbox exposes real entries before scrolling; palette exit keeps fi
     await click("assistant-phone-back-btn","phone-clear-account");
     await click("phone-clear-account",social);
     await page.waitFor('!find("phone-clear-account")');
-    await click("phone-filter-all",update);
-    assert.deepEqual(await page.evalJson("order()"),[update,social]);
+    assert.deepEqual(await page.evalJson("order()"),[social]);
   });
 });
 

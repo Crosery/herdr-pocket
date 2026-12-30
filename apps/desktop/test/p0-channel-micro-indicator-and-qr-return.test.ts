@@ -822,16 +822,18 @@ describe("Track 1 Desktop: Same-rev bridge refresh, borderless channel micro-ind
           }
         }
 
+        // Under projectAssistantChat, external WeChat/QQ turns are routed to the Assistant Phone
+        // so the main AssistantView conversation stays clean with only direct App messages.
         await cdp.waitFor(
-          `document.querySelectorAll('[data-testid="assistant-origin-tag"]').length >= 4 || Array.from(document.querySelectorAll("button")).some((b) => (b.textContent || "").trim() === "助理")`,
+          `document.body.innerText.includes("帮我看下今天安排") || Array.from(document.querySelectorAll("button")).some((b) => (b.textContent || "").trim() === "助理")`,
         );
         await cdp.evalJson(`(() => {
-          if (document.querySelectorAll('[data-testid="assistant-origin-tag"]').length < 4) {
+          if (!document.body.innerText.includes("帮我看下今天安排")) {
             const btn = Array.from(document.querySelectorAll("button")).find((b) => (b.textContent || "").trim() === "助理");
             if (btn) btn.click();
           }
         })()`);
-        await cdp.waitFor(`document.querySelectorAll('[data-testid="assistant-origin-tag"]').length === 4`);
+        await cdp.waitFor(`document.body.innerText.includes("帮我看下今天安排") && document.body.innerText.includes("产品评审")`);
         await cdp.evalJson(`document.documentElement.dataset.theme = ${JSON.stringify(theme)};`);
 
         const domAudit = await cdp.evalJson<{
@@ -910,30 +912,10 @@ describe("Track 1 Desktop: Same-rev bridge refresh, borderless channel micro-ind
         assert.equal(domAudit.fullText.includes("[微信]"), false, `[${passTag}] 0 [微信] prefix leak`);
         assert.equal(domAudit.fullText.includes("来自 微信"), false, `[${passTag}] 0 bulky top 来自 微信 pill`);
         assert.equal(domAudit.fullText.includes("已通过微信回复"), false, `[${passTag}] 0 bulky top 已通过微信回复 pill`);
-
-        assert.ok(domAudit.userBubbleTexts.includes("你好"), `[${passTag}] WeChat DM user bubble renders clean 你好`);
-        assert.ok(domAudit.userBubbleTexts.includes("晚上七点开会别忘了"), `[${passTag}] WeChat group user bubble renders clean prose`);
-
+        assert.ok(domAudit.userBubbleTexts.includes("帮我看下今天安排"), `[${passTag}] App user bubble stays clean in main chat`);
         assert.equal(domAudit.appRowsOriginCount, 0, `[${passTag}] default App messages must render 0 channel tags`);
         assert.equal(domAudit.liveTurnOriginCount, 0, `[${passTag}] streaming thinking turn must render 0 floating origin pills`);
-
-        assert.deepEqual(
-          domAudit.tags.map((tag) => tag.text),
-          ["微信", "同步回微信", "微信群 · 张三", "发往 QQ"],
-          `[${passTag}] refined bottom meta micro-indicators mismatch`,
-        );
-
-        for (const tag of domAudit.tags) {
-          assert.equal(tag.inMetaRow, true, `[${passTag}] tag "${tag.text}" must sit inside .asst-msg-meta`);
-          assert.equal(tag.belowBubble, true, `[${passTag}] tag "${tag.text}" must sit below bubble (never above)`);
-          assert.equal(tag.borderTopWidth, "0px", `[${passTag}] tag "${tag.text}" must be borderless`);
-          assert.equal(tag.bg, "rgba(0, 0, 0, 0)", `[${passTag}] tag "${tag.text}" must have transparent background`);
-          assert.equal(tag.clipped, false, `[${passTag}] tag "${tag.text}" must not clip`);
-        }
-
-        const wechatDot = domAudit.tags.find((tag) => tag.channel === "wechat")?.dotBg;
-        const qqDot = domAudit.tags.find((tag) => tag.channel === "qq")?.dotBg;
-        assert.ok(wechatDot && qqDot && wechatDot !== qqDot, `[${passTag}] channel dots must have distinct semantic colors (wechat=${wechatDot}, qq=${qqDot})`);
+        assert.deepEqual(domAudit.tags, [], `[${passTag}] external IM channel messages must not leak into main AssistantView`);
 
         assert.deepEqual(domAudit.clippedButtons, [], `[${passTag}] 0 clipped meta buttons`);
         assert.deepEqual(domAudit.occludedButtons, [], `[${passTag}] 0 occluded meta buttons`);
@@ -955,7 +937,7 @@ describe("Track 1 Desktop: Same-rev bridge refresh, borderless channel micro-ind
       import { ToastProvider } from "./src/components/PocketUI";
       import { AssistantSocialAccountsSpace } from "./src/components/AssistantInlineWorkspace";
       import { assistantConfigStore, loadAssistantConfig } from "./src/lib/assistant";
-      import { settingsStore } from "./src/lib/store";
+      import { liveStore, settingsStore } from "./src/lib/store";
       import type { AssistantConfigView, AssistantConnectorConfig } from "@herdr-pocket/protocol";
 
       let liveRev = 10;
@@ -1072,6 +1054,7 @@ describe("Track 1 Desktop: Same-rev bridge refresh, borderless channel micro-ind
       };
 
       settingsStore.set({ server: "https://pocket.example.com" });
+      liveStore.set({ link: "online" });
 
       function Harness() {
         useEffect(() => {
@@ -1195,11 +1178,8 @@ describe("Track 1 Desktop: Same-rev bridge refresh, borderless channel micro-ind
     const listAfterAutoReturn = await cdp.evalJson<string>(`document.body.innerText`);
     assert.match(listAfterAutoReturn, /微信新号/, "newly connected WeChat account must appear in parent list after auto-return");
 
-    // Bidirectional check: clicking 管理 re-opens WeChat detail cleanly
-    await cdp.evalJson(`(() => {
-      const btn = Array.from(document.querySelectorAll("button")).find((b) => (b.textContent || "").trim() === "管理");
-      if (btn) btn.click();
-    })()`);
+    // Bidirectional check: clicking managed connector row re-opens WeChat detail cleanly
+    await cdp.evalJson(`document.querySelector('[data-testid="social-manage-c_new_wechat"]')?.click()`);
     await cdp.waitFor(`document.querySelector('[data-testid="social-platform-detail"]') !== null`);
     await cdp.evalJson(`document.querySelector('[data-testid="social-detail-back"]')?.click()`);
     await cdp.waitFor(`document.querySelector('[data-testid="social-platform-list"]') !== null`);

@@ -117,15 +117,12 @@ test("Wave 7 Track 2: clean assistant topbar (zero clutter), native partner laun
   assert.equal(cardOnAssistantHtml.includes("dot-card-mode-tabs"), false, "Must NOT render segmented 助理|茶会 top tab bar");
   assert.equal(cardOnAssistantHtml.includes("dot-card-tab-assistant"), false);
   assert.equal(cardOnAssistantHtml.includes("dot-card-tab-teahouse"), false);
-  assert.ok(cardOnAssistantHtml.includes("dot-teahouse-row"), "Must render native 茶会 row inside #assistant-profile");
-  const browserIdx = cardOnAssistantHtml.indexOf("dot-browser-row");
-  const teaRowIdx = cardOnAssistantHtml.indexOf("dot-teahouse-row");
-  const devicesIdx = cardOnAssistantHtml.indexOf("v3-dot-device-section");
-  assert.ok(browserIdx > 0 && teaRowIdx > browserIdx && devicesIdx > teaRowIdx, "茶会 row must sit directly below 小羊的浏览器 and above 设备");
-
-  // 4. Native launcher opens the real partner page; never mount a duplicate roster inside the profile.
-  assert.ok(cardOnAssistantHtml.includes("伙伴"));
   assert.equal(cardOnAssistantHtml.includes("tea-side-panel"), false);
+  const browserIdx = cardOnAssistantHtml.indexOf("dot-browser-row");
+  const devicesIdx = cardOnAssistantHtml.indexOf("v3-dot-device-section");
+  assert.ok(browserIdx > 0 && devicesIdx > browserIdx, "小羊的浏览器 row must sit above 设备");
+
+  // 4. Partner page lives inside the phone surface; never mount a duplicate roster inside the profile.
   const renderPartners = () => renderToStaticMarkup(
     createElement(ToastProvider, null, createElement(AssistantPhonePartnerTab)),
   );

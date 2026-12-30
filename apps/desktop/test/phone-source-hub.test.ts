@@ -167,7 +167,8 @@ test("source hub: owner-specific matrix, status/search, real selection, in-phone
           focused:anchor.top >= hub.getBoundingClientRect().top && anchor.bottom <= hub.getBoundingClientRect().bottom,
           accounts:[...hub.querySelectorAll(".ap-roster-brand-box")].length,
           states:Object.fromEntries([...hub.querySelectorAll("li")].map(el=>[el.firstChild.textContent, el.dataset.status])),
-          exposed:/private-account-hint|另一位的账号|不是订阅|过期消息|本期原文|已禁用消息/.test(hub.outerHTML),
+          exposed:/private-account-hint|另一位的账号|过期消息|本期原文|已禁用消息/.test(hub.outerHTML) ||
+            /不是订阅/.test(byId("assistant-phone-subscriptions")?.outerHTML || ""),
           headlines,
         };
       })()`);
@@ -189,30 +190,29 @@ test("source hub: owner-specific matrix, status/search, real selection, in-phone
       assert.equal(await page.evalJson('byId("phone-source-hub").scrollTop'), 0);
       await click("phone-add-connection");
       await inspectPage("assistant-connector-space", label+"-connections");
-      assert.deepEqual(await page.evalJson('Array.from(byId("social-platform-list").querySelectorAll("button"),el=>el.dataset.testid)'),
-        await page.evalJson("expectedPlatforms"));
-      assert.equal(await page.evalJson('!!byId("social-overview-rescan-qq")'),true);
+      const renderedPlatforms = await page.evalJson('Array.from(byId("social-platform-list").querySelectorAll("button"),el=>el.dataset.testid)');
+      for (const expectedId of await page.evalJson("expectedPlatforms")) {
+        assert.ok(renderedPlatforms.includes(expectedId), `missing ${expectedId} in ${JSON.stringify(renderedPlatforms)}`);
+      }
+      assert.equal(await page.evalJson('!!byId("social-manage-managed")'),true);
       await click("social-account-add-btn");
+      await click("social-platform-qq");
       await inspectPage("social-account-inline-form", label+"-manual");
-      assert.ok(await page.evalJson(`(() => {
-        const controls = byId("social-account-inline-form").querySelectorAll("[aria-pressed]");
-        return controls.length === 2 && controls[0].ariaPressed === "true" && controls[1].ariaPressed === "false"
-          && getComputedStyle(controls[0]).backgroundColor !== getComputedStyle(controls[1]).backgroundColor;
-      })()`));
       await click("social-mode-qr");
       await page.waitFor('document.querySelector(".v3-social-qr-frame img")?.naturalWidth > 0');
       await inspectPage("social-qr-provision-stage", label+"-qr");
-      await click("social-detail-back");
+      await click("phone-source-setup-back");
       await click("phone-source-setup-back");
       assert.equal(await page.evalJson('!!byId("phone-source-setup")'), false);
     }
     assert.equal(await page.evalJson('!!byId("phone-source-account-primary").querySelector("img")'), true);
     assert.equal(await page.evalJson('!!byId("phone-source-subscription-duplicate")'), false);
     assert.deepEqual(await page.evalJson(`Array.from(byId("phone-source-hub").querySelectorAll("button, a"),
-      el => el.dataset.testid)`), [
-      "phone-source-all", "phone-source-account-visits", "phone-source-account-guides",
+      el => el.dataset.testid).filter(id => id && !id.startsWith("phone-notify-") && id !== "phone-desktop-notify-toggle")`), [
+      "phone-add-connection", "phone-source-all", "phone-source-account-visits", "phone-source-account-guides",
       "phone-source-account-paused", "phone-source-account-backup", "phone-source-account-primary",
-      "phone-add-connection", "phone-add-subscription",
+      "phone-manage-legacy", "phone-manage-duplicate", "phone-manage-notify", "phone-manage-social",
+      "phone-manage-managed", "phone-add-subscription",
     ]);
     await click("phone-source-account-primary");
     assert.deepEqual(await page.evalJson("inbox()"), ["social", "primary"]);

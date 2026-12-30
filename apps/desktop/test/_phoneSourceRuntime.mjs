@@ -93,10 +93,17 @@ export async function checkStage(t, verify) {
         await page.send("Input.dispatchMouseEvent",{type,x:point.x,y:point.y,button:"left",clickCount:1});
     };
     const open=async type=>{
-      await click("assistant-space-tab-"+(type==="connection"?"connectors":"subscriptions"));
+      if (!await page.evalJson('!!document.querySelector(".ap-screen")')) {
+        await click("assistant-phone-ear");
+      }
+      await click("assistant-phone-tab-sources");
+      await wait("phone-source-hub");
       await click("phone-add-"+type);
       const form=type==="connection"?"social-account-inline-form":"assistant-add-source-inline";
-      if(type==="connection")await click("social-account-add-btn");
+      if(type==="connection"){
+        await click("social-account-add-btn");
+        await click("social-platform-qq");
+      }
       await wait(form);
       assert.equal(await page.evalJson(`!!${el(form)}.closest(".ap-screen") &&
         !document.querySelector(".pk-dialog,.pk-modal,.ap-screen a[href],.v3-dot-drawer [data-space=social]")`),true);

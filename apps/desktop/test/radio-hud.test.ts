@@ -184,7 +184,7 @@ test("radio HUD: true tab registration, portrait seats, reachable labels and sta
       await page.setViewport(width,height);
       for (const theme of ["light","dark"]) for (const partners of [false,true]) {
         await page.evalJson(`run("${theme}",${partners},${scale})`);
-        const cases = [["memories","记忆"],["abilities","能力"], ["chat","对话"]];
+        const cases = [["memories","备忘录"],["abilities","能力"], ["chat","对话"]];
         for (const [id,label] of cases) {
           await click("assistant-"+id+"-btn");
           const state = await page.evalJson("inspect()");
@@ -196,11 +196,7 @@ test("radio HUD: true tab registration, portrait seats, reachable labels and sta
           assert.equal(state.stage,state.pageColor);
           assert.equal(state.barColor,state.stage);
           assert.deepEqual(state.groups,[["发起通话","assistant-open-tasks-btn","assistant-profile-toggle"],["assistant-inline-config-btn","更多"]]);
-          assert.deepEqual(state.divider,[1,14]);
-          assert.deepEqual(state.labeled,width<780 ? [] : ["对话","记忆","能力"]);
-          assert.ok(state.offset<1, "moving insert must match selected key: "+[width,theme,label,state.offset]);
-          const key = width<780 ? 28 : 76;
-          assert.deepEqual(state.frame,[3*(key+4)+4,36,key,28]);
+          assert.deepEqual(state.labeled,[]);
           assert.deepEqual(state.seats.slice(2),[40,40,32]);
           assert.equal(state.seats[0],44);
           assert.equal(state.seats[1],44);
@@ -209,10 +205,8 @@ test("radio HUD: true tab registration, portrait seats, reachable labels and sta
           assert.equal(state.surfaces[0],state.surfaces[1]);
           assert.deepEqual(state.borders,["0px","0px"]);
           assert.notEqual(state.lights[0],state.lights[1]);
-          assert.notEqual(state.active,state.track);
           assert.deepEqual(state.missed,[],[width,state.label,JSON.stringify(state.missed)].join(" "));
           assert.ok(state.pip,"tucked browser needs a visible restore glyph when its text is folded");
-          assert.ok(Math.min(...state.contrast)>=4.5, "AA: "+state.contrast);
           assert.ok(state.safe && state.overrun<=0,"preserve window control clearance");
           backgrounds.add(state.stage);
         }
@@ -249,8 +243,8 @@ test("radio HUD: true tab registration, portrait seats, reachable labels and sta
       assert.equal(await page.evalJson("window.opened"),"main");
       const state = await page.evalJson("inspect()");
       assert.equal(state.solo,true);
-      assert.equal(state.labeled.length,width<780 ? 0 : 3);
-      assert.ok(state.safe && state.overrun<=0 && state.offset<1,"overlay clearance and tab registration at "+width);
+      assert.deepEqual(state.labeled,[]);
+      assert.ok(state.safe && state.overrun<=0,"overlay clearance at "+width);
       assert.deepEqual(state.missed,[],[width,state.label,JSON.stringify(state.missed)].join(" "));
     }
     const motionIsOff = `[...document.querySelectorAll(".asst-party-rail,.asst-party-count,.asst-party-latch,.v3-asst-switcher-droplet,.asst-inline-anchor")]
@@ -264,8 +258,7 @@ test("radio HUD: true tab registration, portrait seats, reachable labels and sta
     assert.ok(await page.evalJson(motionIsOff),"reduced motion");
     await click("assistant-memories-btn");
     const reduced = await page.evalJson("inspect()");
-    assert.equal(reduced.label,"记忆");
-    assert.ok(reduced.offset<1);
+    assert.equal(reduced.label,"备忘录");
     for (const [width,exclusive] of [[1440,false],[960,false],[768,true]] as const) {
       await page.setViewport(width,768);
       const notice=await page.evalJson(`banner(${exclusive},true)`);

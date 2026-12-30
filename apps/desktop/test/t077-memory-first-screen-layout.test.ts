@@ -779,6 +779,12 @@ describe("Real Headless Chrome: Memory First-Screen Visual Declutter & Full Func
           await cdp.waitUntil<boolean>(`Boolean(document.querySelector('[data-testid="assistant-memory-shortcut"]'))`, `${vp.tag} assistant ready`);
           assert.equal(await cdp.eval<boolean>(`window.__MEM_API__.setInput("textarea", "留住这段草稿")`), true);
           assert.equal(await cdp.eval<boolean>(`window.__MEM_API__.click('[data-testid="assistant-memory-shortcut"]')`), true);
+          await cdp.waitUntil<boolean>(`Boolean(document.querySelector('[data-testid="phone-memo-list-more"]') || document.querySelector('[data-testid="memory-search-input"]'))`, `${vp.tag} memo modal ready`);
+          if (await cdp.eval<boolean>(`Boolean(document.querySelector('[data-testid="phone-memo-list-more"]'))`)) {
+            assert.equal(await cdp.eval<boolean>(`window.__MEM_API__.click('[data-testid="phone-memo-list-more"]')`), true);
+            await cdp.waitUntil<boolean>(`Boolean(document.querySelector('[data-testid="phone-memo-open-mesh-list"]'))`, `${vp.tag} memo mesh entry`);
+            assert.equal(await cdp.eval<boolean>(`window.__MEM_API__.click('[data-testid="phone-memo-open-mesh-list"]')`), true);
+          }
         }
         await cdp.waitUntil<boolean>(`Boolean(document.querySelector('[data-testid="memory-search-input"]'))`, `${vp.tag} memory pane ready`);
         await cdp.eval(`window.__MEM_API__.scrollTopZero(); new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))`);

@@ -50,7 +50,7 @@ window.run=(theme,scenario,phase,age)=>{
     root.render(h(Tooltip.Provider,null,h(ToastProvider,null,
       h("div",{className:"v3",style:{height:"100%"}},view))));
   });
-  const timers=Array.from(document.querySelectorAll('[data-testid="compact-trace-deepseek-footer"]'));
+  const timers=Array.from(document.querySelectorAll('[data-testid="compact-trace-deepseek-footer"], .ctv-t3-elapsed'));
   return {elapsed:timers.map(el=>el.innerText),
     orb:!!document.querySelector(".is-thinking-row")?.getClientRects().length,
     owners:document.querySelectorAll(".ctv-root.is-live,.asst-live-turn-footer,.is-thinking-row,.asst-prose-body.is-streaming").length};

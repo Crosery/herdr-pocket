@@ -83,8 +83,8 @@ test("the source matrix renders every account, including the fifth, with one act
       assistantId: "main", accounts: sample, activeAccountId, searchQuery,
       onSearchChange: () => {}, onSelectAccount: () => {},
     }));
-    const buttons = [...markup.matchAll(/<button\b[^>]*>/g)].map(([tag]) => ({
-      id: tag.match(/data-testid="phone-source-([^"]+)"/)?.[1],
+    const buttons = [...markup.matchAll(/<button\b[^>]*data-testid="phone-source-([^"]+)"[^>]*>/g)].map(([tag, id]) => ({
+      id,
       selected: tag.includes('aria-pressed="true"'),
       disabled: tag.includes(" disabled"),
     }));
@@ -101,7 +101,7 @@ test("the source matrix renders every account, including the fifth, with one act
     assert.deepEqual(render(account.id), { ids, selected: [key] });
     assert.deepEqual(render(account.id, account.displayName), { ids: ["all", key], selected: [key] });
   }
-  assert.deepEqual(render("removed"), render(null));
+  assert.deepEqual(render("removed"), { ids, selected: [] });
   assert.deepEqual(sample, original);
 });
 

@@ -58,8 +58,9 @@ describe("v0.3.33 companion 1:1 avatar picker, silky drawer decoupling, settings
       for (const type of ["subscription","connection"]) {
         await open(type);
         await click("phone-source-setup-back");
+        if (type === "connection") await click("phone-source-setup-back");
         await wait("phone-source-hub");
-        await click("phone-command-back");
+        await click("assistant-phone-collapse-btn");
         await page.waitFor('!document.querySelector(".ap-screen")');
         await wait("assistant-abilities-space");
       }
@@ -69,8 +70,7 @@ describe("v0.3.33 companion 1:1 avatar picker, silky drawer decoupling, settings
       await click("assistant-chat-btn");
       await page.waitFor('!document.querySelector(".v3-dot-drawer")');
       if (!await page.evalJson('!!document.querySelector("#assistant-profile")')) await click("assistant-profile-toggle");
-      if (!await page.evalJson('Boolean(document.querySelector("#assistant-profile details.rc-tools")?.open)')) await click("dot-utility-toggle");
-      for (const id of ["dot-subscriptions-btn","dot-connectors-btn","dot-desktop-notify-toggle"]) await wait(id);
+      for (const id of ["dot-edit-profile-btn","dot-browser-row","dot-plugins-row","dot-device-summary"]) await wait(id);
       assert.equal(await page.evalJson('!!document.querySelector(".pk-modal,.pk-dialog")'),false);
     });
     const appCss = readFileSync(resolve(DESKTOP_SRC, "styles/app.css"), "utf8");
