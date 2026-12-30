@@ -4,7 +4,7 @@ import { ACP_CANCEL_RPC_TIMEOUT_MS, ACP_MAX_IMAGE_BASE64_CHARS, ACP_MAX_PROMPT_I
 import type { ContentBlock, Llm, LlmRequest, LlmResult, Msg, ToolDef } from "./llm.ts";
 import { buildAcpRecoveryContext, formatAcpRoundPrompt } from "./acpRoundPrompt.ts";
 export { formatAcpRoundPrompt } from "./acpRoundPrompt.ts";
-import { AcpStreamDeadlineError, filterRealAcpToolSteps, runAcpPromptWithHeartbeat, selectNextAcpFallbackCandidate } from "./acpStreamDeadline.ts";
+import { AcpStreamDeadlineError, filterRealAcpToolSteps, formatAcpFailureMessage, formatAcpFallbackBusyLabel, formatAcpFallbackNoticeReason, resolveAcpFirstTokenTimeoutMs, runAcpPromptWithHeartbeat, selectNextAcpFallbackCandidate } from "./acpStreamDeadline.ts";
 import { isPotentialQuietPrefix } from "./quietRuns.ts";
 import { clip, oneLine } from "./speech.ts";
 
@@ -666,64 +666,6 @@ export function extractAcpPromptImages(
   return perMessage.flat();
 }
 
-function formatAcpFailureMessage(res: RpcResult<"acp.prompt">, harness: string): string {
-  const reason = res.reason ?? res.error;
-  if (reason === "permission_required") {
-    const toolLabel = res.permission?.title?.trim() || res.permission?.kind?.trim() || "敏感操作";
-    return `本地智能体 ${harness} 需要确认权限（${toolLabel}），已暂停本轮执行（permission_required）`;
-  }
-  if (reason === "auth_required") {
-    return `本地智能体 ${harness} 尚未登录，请先在终端完成登录后重试（auth_required）`;
-  }
-  if (reason === "resume_failed") {
-    return "本地会话未能恢复，尚未发送这条消息。请检查本地智能体状态后重试（resume_failed）";
-  }
-  if (reason === "harness_unavailable") {
-    return `当前电脑未检测到可用的 ${harness} 程序（harness_unavailable）`;
-  }
-  if (reason === "first_token_timeout") {
-    return `本地智能体 ${harness} 未能及时响应，执行状态尚未确认（first_token_timeout）`;
-  }
-  if (reason === "cancelled") {
-    return "cancelled";
-  }
-  return res.error || "本地智能体执行未返回内容";
-}
-
-function formatAcpFallbackBusyLabel(reason?: string): string {
-  const clean = (reason ?? "").toLowerCase();
-  if (/first_token_timeout|timed?[-_ ]?out|\btimeout\b|超时/.test(clean)) {
-    return "本地智能体响应较慢，正在切换备用模型…";
-  }
-  if (/rate[ _-]?limit|quota|\b429\b/.test(clean)) {
-    return "本地智能体额度受限，正在切换备用模型…";
-  }
-  if (clean === "host_offline") {
-    return "本地电脑离线，正在切换备用模型…";
-  }
-  return "本地智能体暂不可用，正在切换备用模型…";
-}
-
-function formatAcpFallbackNoticeReason(harness: string, reason?: string): string {
-  const clean = (reason ?? "").toLowerCase();
-  if (/first_token_timeout|timed?[-_ ]?out|\btimeout\b|超时/.test(clean)) {
-    return `本地智能体 ${harness} 响应超时`;
-  }
-  if (/rate[ _-]?limit|quota|\b429\b/.test(clean)) {
-    return `本地智能体 ${harness} 限流或额度不足`;
-  }
-  if (clean === "model_unavailable") {
-    return `本地智能体 ${harness} 所选模型不可用`;
-  }
-  if (clean === "tool_loop") {
-    return `本地智能体 ${harness} 触发循环保护`;
-  }
-  if (clean === "empty_reply") {
-    return `本地智能体 ${harness} 返回了空回复`;
-  }
-  return `本地智能体 ${harness} 不可用`;
-}
-
 export interface AcpBackedLlmDeps {
   sessionKey: string;
   timeoutMs: number;
@@ -891,10 +833,12 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
     };
     const clearCooldown = currentRound === 0 && deps.consumeClearCooldown?.() === true;
     const triedHarnesses = new Set<string>();
+    const retriedEmptyHarnesses = new Set<string>();
     let attemptHarness = cfg.harness;
     let attemptModel = cfg.model ?? "";
     let attemptFallbacks = [...effectiveFallbacks];
     let attemptForceNew = forceNewSession;
+    let attemptClearCooldown = clearCooldown;
     let res!: RpcResult<"acp.prompt">;
     let effectiveHarness = cfg.harness;
     let acpSteps: string[] = [];
@@ -949,20 +893,29 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
       if (attemptIdx > 0) recheckRoute(hostDev);
       triedHarnesses.add(attemptHarness.toLowerCase());
       const attemptStreamId = attemptIdx === 0 ? streamId : `${streamId}_r${attemptIdx}`;
+      const attemptIdleMs = deps.idleTimeoutMs ?? deps.timeoutMs;
+      const attemptColdStart = !statefulSession || attemptForceNew || attemptIdx > 0;
+      const attemptFirstTokenMs = resolveAcpFirstTokenTimeoutMs({
+        idleTimeoutMs: attemptIdleMs,
+        hardCeilingMs: deps.hardCeilingMs,
+        coldStart: attemptColdStart,
+        lightweight: req.adaptiveLightweightEffort === true,
+      });
       try {
         res = await runAcpPromptWithHeartbeat({
           hostDeviceId: hostDev.id,
           sessionKey: deps.sessionKey,
           streamId: attemptStreamId,
-          idleTimeoutMs: deps.idleTimeoutMs ?? deps.timeoutMs,
+          idleTimeoutMs: attemptIdleMs,
+          firstTokenTimeoutMs: attemptFirstTokenMs,
           hardCeilingMs: deps.hardCeilingMs,
           signal: req.signal,
           callAcpPrompt: deps.callAcpPrompt,
           callAcpCancel: deps.callAcpCancel,
           registerStream: deps.registerStream,
           onStreamEvent: handleStreamEvent,
-          onDeadlineExpired: (reason, beats) => {
-            deps.onEvent?.("warn", `ACP stream ${reason} after ${beats} heartbeat(s)`);
+          onDeadlineExpired: (reason, beats, diag) => {
+            deps.onEvent?.("warn", `ACP stream ${reason} after ${beats} heartbeat(s) [${attemptHarness}/${attemptModel || "default"} phase=${diag.phase} elapsed=${diag.elapsedMs}ms coldStart=${attemptColdStart}]`);
           },
           params: {
             sessionKey: deps.sessionKey,
@@ -978,7 +931,7 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
             fallbackToRelayModel: allowModelFallback,
             permissionMode: cfg.permissionMode ?? "auto",
             ...(disableNativeTools ? { disableNativeTools: true } : {}),
-            ...(clearCooldown && attemptIdx === 0 ? { clearCooldown: true } : {}),
+            ...(attemptClearCooldown ? { clearCooldown: true } : {}),
             ...(attemptForceNew ? { forceNewSession: true } : {}),
             timeoutMs: deps.timeoutMs,
           },
@@ -986,11 +939,12 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
       } catch (rpcErr) {
         if (req.signal?.aborted) throw rpcErr instanceof Error ? rpcErr : new Error("cancelled");
         deps.clearStatefulSession?.(hostDev.id, deps.sessionKey, attemptHarness);
-        if (rpcErr instanceof AcpStreamDeadlineError && rpcErr.beats === 0) {
+        const zeroOutputMidStreamTimeout = rpcErr instanceof AcpStreamDeadlineError && rpcErr.beats > 0 && !rawStreamedText.trim() && seenToolSteps.size === 0;
+        if (rpcErr instanceof AcpStreamDeadlineError && (rpcErr.beats === 0 || zeroOutputMidStreamTimeout)) {
           triedHarnesses.add(attemptHarness.toLowerCase());
           const deferStale = statefulSession && deps.shouldDeferFallbackOnStaleTimeout?.() === true;
           const picked = !deferStale && autoFailoverOn ? selectNextAcpFallbackCandidate(effectiveFallbacks, triedHarnesses) : null;
-          if (picked) { attemptHarness = picked.next.harness!.trim(); attemptModel = picked.next.model ?? ""; attemptFallbacks = picked.remaining; attemptForceNew = true; rawStreamedText = ""; emittedSafeLen = 0; streamedReasoning = ""; deps.onBusy?.(formatAcpFallbackBusyLabel("first_token_timeout")); continue; }
+          if (picked) { attemptHarness = picked.next.harness!.trim(); attemptModel = picked.next.model ?? ""; attemptFallbacks = picked.remaining; attemptForceNew = true; attemptClearCooldown = false; rawStreamedText = ""; emittedSafeLen = 0; streamedReasoning = ""; deps.onBusy?.(formatAcpFallbackBusyLabel("first_token_timeout")); continue; }
           res = { ok: false, text: "", reason: "first_token_timeout", error: "first_token_timeout", fallbackToModelMode: allowModelFallback }; break;
         }
         deps.onEvent?.("warn", "ACP prompt delivery unconfirmed"); throw new AcpRouteFailure("unconfirmed");
@@ -1006,24 +960,33 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
       }
       usedModelLabel = `acp:${effectiveHarness}/${res.usedModel ?? attemptModel ?? "default"}`;
 
-      if (res.text.trim()) break;
+      const strippedNonEmpty = res.text.trim()
+        ? (req.toolChoice === "none" ? stripModelToolCallMarkup(res.text).trim().length > 0 : (() => { const p = parseAcpStructuredToolCalls(res.text, allowedNames, `acp_r${currentRound}`); return p.calls.length > 0 || p.cleanText.trim().length > 0; })())
+        : false;
+      if (strippedNonEmpty) break;
       const realToolsRan = filterRealAcpToolSteps([
         ...[...seenToolSteps.values()].map((s) => s.step.title).filter(Boolean),
         ...acpSteps,
       ]);
       if (realToolsRan.length > 0 || currentRound > 0) break;
 
-      // Empty round-0 reply with zero executed tools is an empty-reply model failure:
-      // immediately retry the next healthy fallback candidate instead of emitting a robotic placeholder.
+      // Empty round-0 reply with zero executed tools: switch to healthy ACP fallback if available,
+      // else perform one deterministic fresh-session retry before seamless cloud fallback.
       deps.clearStatefulSession?.(hostDev.id, deps.sessionKey, effectiveHarness);
       deps.onEvent?.("warn", `ACP ${effectiveHarness} returned empty reply with zero tools on round 0`);
       const pickedEmpty = autoFailoverOn ? selectNextAcpFallbackCandidate(effectiveFallbacks, triedHarnesses) : null;
       if (pickedEmpty) {
-        attemptHarness = pickedEmpty.next.harness!.trim();
-        attemptModel = pickedEmpty.next.model ?? "";
-        attemptFallbacks = pickedEmpty.remaining;
-        attemptForceNew = true; rawStreamedText = ""; emittedSafeLen = 0; streamedReasoning = "";
+        attemptHarness = pickedEmpty.next.harness!.trim(); attemptModel = pickedEmpty.next.model ?? ""; attemptFallbacks = pickedEmpty.remaining;
+        attemptForceNew = true; attemptClearCooldown = false; rawStreamedText = ""; emittedSafeLen = 0; streamedReasoning = "";
         deps.onBusy?.(formatAcpFallbackBusyLabel("empty_reply"));
+        continue;
+      }
+      const retryKey = effectiveHarness.toLowerCase();
+      if (!retriedEmptyHarnesses.has(retryKey)) {
+        retriedEmptyHarnesses.add(retryKey);
+        attemptHarness = effectiveHarness; attemptModel = res.usedModel ?? attemptModel; attemptFallbacks = [];
+        attemptForceNew = true; attemptClearCooldown = true; rawStreamedText = ""; emittedSafeLen = 0; streamedReasoning = "";
+        deps.onBusy?.("本地智能体首次未返回内容，正在重试…");
         continue;
       }
       if (allowModelFallback && deps.fallbackLlm) {

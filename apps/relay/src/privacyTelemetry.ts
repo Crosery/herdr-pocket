@@ -204,18 +204,70 @@ export function validateTelemetryEvent(raw: unknown, nowMs = Date.now()): Teleme
   };
 }
 
+import type { PrivacyTelemetryStore } from "./telemetryPersistence.ts";
+
 export interface TelemetryAggregateStats {
   readonly acceptedTotal: number;
   readonly rejectedTotal: number;
   readonly byEvent: Record<string, { readonly count: number; readonly avgDurationMs: number; readonly errorCount: number }>;
+  readonly byPlatform: Record<string, number>;
+  readonly byVersion: Record<string, number>;
 }
 
-/** Bounded in-memory collector accepting only schema-verified content-free telemetry batches. */
+export interface PrivacyTelemetryCollectorOptions {
+  readonly store?: PrivacyTelemetryStore;
+}
+
+/** Bounded collector (with optional SQLite persistence) accepting only schema-verified content-free telemetry batches. */
 export class PrivacyTelemetryCollector {
+  private readonly store?: PrivacyTelemetryStore;
   private readonly ring: SanitizedTelemetryEvent[] = [];
   private acceptedTotal = 0;
   private rejectedTotal = 0;
   private readonly sums = new Map<string, { count: number; durationSum: number; errorCount: number }>();
+  private readonly platformCounts = new Map<string, number>();
+  private readonly versionCounts = new Map<string, number>();
+
+  constructor(opts?: PrivacyTelemetryCollectorOptions) {
+    this.store = opts?.store;
+    if (this.store) {
+      const snap = this.store.loadHydrationSnapshot(TELEMETRY_RING_CAPACITY);
+      this.acceptedTotal = snap.acceptedTotal;
+      for (const [k, v] of snap.byEvent.entries()) this.sums.set(k, { ...v });
+      for (const [k, v] of snap.byPlatform.entries()) this.platformCounts.set(k, v);
+      for (const [k, v] of snap.byVersion.entries()) this.versionCounts.set(k, v);
+      for (const ev of snap.recent) this.ring.push(ev);
+    }
+  }
+
+  private recordValidated(validated: readonly SanitizedTelemetryEvent[]): void {
+    if (validated.length === 0) return;
+    for (const ev of validated) {
+      this.acceptedTotal += 1;
+      this.ring.push(ev);
+      if (this.ring.length > TELEMETRY_RING_CAPACITY) this.ring.shift();
+      const cur = this.sums.get(ev.event) ?? { count: 0, durationSum: 0, errorCount: 0 };
+      cur.count += 1;
+      cur.durationSum += ev.durationMs;
+      if (ev.errorCode) cur.errorCount += 1;
+      this.sums.set(ev.event, cur);
+      this.platformCounts.set(ev.platform, (this.platformCounts.get(ev.platform) ?? 0) + 1);
+      this.versionCounts.set(ev.appVersion, (this.versionCounts.get(ev.appVersion) ?? 0) + 1);
+    }
+    try {
+      this.store?.insertBatch(validated);
+    } catch {
+      // Closing DB never breaks telemetry ingestion.
+    }
+  }
+
+  /** Accepts a single pre-validated or allowlist-checked internal Relay telemetry event without inflating `rejectedTotal`. */
+  recordInternal(rawEvent: unknown, nowMs = Date.now()): boolean {
+    const check = validateTelemetryEvent(rawEvent, nowMs);
+    if (!check.ok) return false;
+    this.recordValidated([check.event]);
+    return true;
+  }
 
   ingestBatch(
     rawEvents: unknown,
@@ -239,18 +291,13 @@ export class PrivacyTelemetryCollector {
       validated.push(check.event);
     }
 
-    for (const ev of validated) {
-      this.acceptedTotal += 1;
-      this.ring.push(ev);
-      if (this.ring.length > TELEMETRY_RING_CAPACITY) this.ring.shift();
-      const cur = this.sums.get(ev.event) ?? { count: 0, durationSum: 0, errorCount: 0 };
-      cur.count += 1;
-      cur.durationSum += ev.durationMs;
-      if (ev.errorCode) cur.errorCount += 1;
-      this.sums.set(ev.event, cur);
-    }
-
+    this.recordValidated(validated);
     return { ok: true, accepted: validated.length };
+  }
+
+  recentEvents(limit = 50): SanitizedTelemetryEvent[] {
+    const cap = Math.max(1, Math.min(TELEMETRY_RING_CAPACITY, Math.floor(limit)));
+    return this.ring.slice(-cap);
   }
 
   stats(): TelemetryAggregateStats {
@@ -262,6 +309,10 @@ export class PrivacyTelemetryCollector {
         errorCount: v.errorCount,
       };
     }
-    return { acceptedTotal: this.acceptedTotal, rejectedTotal: this.rejectedTotal, byEvent };
+    const byPlatform: Record<string, number> = {};
+    for (const [k, v] of this.platformCounts.entries()) byPlatform[k] = v;
+    const byVersion: Record<string, number> = {};
+    for (const [k, v] of this.versionCounts.entries()) byVersion[k] = v;
+    return { acceptedTotal: this.acceptedTotal, rejectedTotal: this.rejectedTotal, byEvent, byPlatform, byVersion };
   }
 }

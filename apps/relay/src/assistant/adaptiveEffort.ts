@@ -29,6 +29,19 @@ export const HIGH_REASONING_EFFORT_TIERS: ReadonlySet<string> = new Set([
 /** Default safe lightweight effort supported across OpenAI/Responses/Anthropic/custom gateways. */
 export const ADAPTIVE_LIGHTWEIGHT_TARGET_EFFORT = "low" as const;
 
+/** Balanced medium effort for simple short factual Q&A in ACP mode when user configured xhigh/max/ultra. */
+export const ADAPTIVE_ACP_SIMPLE_QA_EFFORT = "medium" as const;
+
+/** Ultra-high tiers eligible to step down to `medium` for simple short factual Q&A in ACP mode. */
+export const ULTRA_HIGH_REASONING_EFFORT_TIERS: ReadonlySet<string> = new Set([
+  "xhigh",
+  "max",
+  "ultra",
+]);
+
+/** Max trimmed character count for a single-line simple factual Q&A in ACP mode. */
+export const ACP_SIMPLE_QA_MAX_CHARS = 64;
+
 /** Lower effort tier used only when a target model/protocol explicitly declares `"minimal"` support. */
 export const ADAPTIVE_LIGHTWEIGHT_MINIMAL_EFFORT = "minimal" as const;
 
@@ -43,6 +56,9 @@ export const LIGHTWEIGHT_QUERY_MAX_ASCII_WORDS = 12;
 
 export type AdaptiveEffortReason =
   | "converged_lightweight_turn"
+  | "converged_acp_lightweight_unset"
+  | "converged_acp_simple_qa"
+  | "converged_acp_woken_lightweight"
   | "configured_effort_unset"
   | "configured_tier_not_high"
   | "non_text_occasion"
@@ -123,6 +139,20 @@ const POSITIVE_CASUAL_CHITCHAT_RE =
 
 const POSITIVE_STATIC_TRIVIA_RE =
   /^(?:(?:(?:中国|日本|美国|英国|法国|德国|韩国|俄罗斯|印度|澳大利亚|加拿大|意大利|西班牙|巴西)的首都是(?:哪里|哪儿|哪|什么)|地球(?:有几个大洲|有几个大洋|是什么形状)|太阳系有几颗行星|一年有(?:多少天|几个月|几个季度|几个星期)|一天有(?:多少小时|多少分钟)|水(?:的化学式|在多少度结冰|在多少度沸腾)是(?:什么|多少)|光速是多少|圆周率(?:前几位)?是多少)[？?。！!\s]*|(?:what\s+is\s+the\s+capital\s+of\s+[a-z\s]{2,24}|how\s+many\s+(?:continents|oceans|planets|days\s+in\s+a\s+year|months\s+in\s+a\s+year|hours\s+in\s+a\s+day)|what\s+is\s+the\s+chemical\s+formula\s+(?:for|of)\s+water)[?!.\s]*)$/i;
+
+/**
+ * Brief conversational confirmations (non-pending, non-handoff turns only) eligible for `low`
+ * effort in ACP mode so quick acknowledgements ("好的" / "收到" / "可以" / "ok") respond quickly.
+ */
+const ACP_BRIEF_CONFIRMATION_RE =
+  /^(?:(?:好|好的|好啊|好呀|好哦|行|行啊|行吧|可以|可以的|收到|收到啦|嗯|嗯啊|嗯嗯好|是的|对|对的|没错|没问题|明白了谢谢|了解谢谢|知道了谢谢|辛苦啦)(?:[。！!？?~～\s]*)|(?:ok|okay|k|yes|yep|yup|sure|alright|roger|ack|acknowledged|noted|sounds\s+good|gotcha)[.,!?~\s]*)$/i;
+
+/**
+ * Simple short encyclopedic / lexical Q&A eligible to step down from `xhigh`/`max`/`ultra` to
+ * `medium` in ACP mode (strictly gated behind ALL code/workspace/action/math negative guards).
+ */
+const ACP_SIMPLE_QA_RE =
+  /^(?:(?:什么是[\u4e00-\u9fa5A-Za-z0-9\s]{1,24}|[\u4e00-\u9fa5A-Za-z0-9\s]{1,24}(?:是什么|是什么意思|啥意思|怎么读|怎么念|用英文怎么说|用英语怎么说|用日语怎么说|英文怎么说|英语怎么说|的简称是什么|的全称是什么)|[\u4e00-\u9fa5]{1,12}是哪(?:个省|个国家|一年|朝|代))[？?。！!\s]*|(?:(?:what\s+is|what\s+are|who\s+is|who\s+was|where\s+is|when\s+was|what\s+does)\s+[A-Za-z0-9\s'-]{2,42})(?:\s+mean)?[?!.\s]*)$/i;
 
 function matchesPositiveLightweightWhitelist(trimmed: string): boolean {
   return (
@@ -236,4 +266,132 @@ export function classifyCloudTurnEffort(input: AdaptiveCloudEffortInput): Adapti
     effectiveEffort: ADAPTIVE_LIGHTWEIGHT_TARGET_EFFORT,
     reason: "converged_lightweight_turn",
   };
+}
+
+/**
+ * Deterministic fail-closed adaptive reasoning effort router for ACP mode (B-10).
+ *
+ * Extends lightweight convergence cleanly to ACP harnesses:
+ * 1. Background `woken` turns always converge high/unset effort down to `"low"`.
+ * 2. Greetings, identity smalltalk, polite acks, casual chitchat, static trivia, and pure
+ *    non-pending brief confirmations (`"好的"` / `"收到"` / `"可以"` / `"ok"`) converge to `"low"`
+ *    both for high tiers (`high`/`xhigh`/`max`/`ultra`) AND unset/`"auto"` ACP configs (avoiding
+ *    heavy harness profile defaults).
+ * 3. Short simple encyclopedic/lexical Q&A (`什么是...` / `...是什么意思` / `what is ...`) with
+ *    zero code/workspace/device/action/math signals steps down `xhigh`/`max`/`ultra` to `"medium"`.
+ * 4. All coding, workspace, device, tool, analysis, math, continuation, approval, multi-line,
+ *    attachment, handoff, pending-action, and follow-up rounds fail closed and keep configured effort.
+ */
+export function classifyAcpTurnEffort(input: AdaptiveCloudEffortInput): AdaptiveCloudEffortDecision {
+  const configured = normalizeEffortToken(input.configuredEffort);
+  const keep = (reason: AdaptiveEffortReason): AdaptiveCloudEffortDecision => ({
+    isLightweight: false,
+    converged: false,
+    ...(configured ? { configuredEffort: configured, effectiveEffort: configured } : {}),
+    reason,
+  });
+
+  if (input.occasion === "woken" && input.round === 0 && !input.goalMode) {
+    if (configured === undefined || HIGH_REASONING_EFFORT_TIERS.has(configured)) {
+      return {
+        isLightweight: true,
+        converged: true,
+        reasoningEffortOverride: ADAPTIVE_LIGHTWEIGHT_TARGET_EFFORT,
+        ...(configured ? { configuredEffort: configured } : {}),
+        effectiveEffort: ADAPTIVE_LIGHTWEIGHT_TARGET_EFFORT,
+        reason: "converged_acp_woken_lightweight",
+      };
+    }
+    return {
+      isLightweight: true,
+      converged: false,
+      configuredEffort: configured,
+      effectiveEffort: configured,
+      reason: "configured_tier_not_high",
+    };
+  }
+
+  // First try exact Cloud lightweight classification (keeps 100% parity on greetings/chitchat/trivia).
+  // Preserves explicit "auto"/unset on foreground turns (matching 10D-3b contract), while converging high/xhigh/max/ultra.
+  const cloud = classifyCloudTurnEffort(input);
+  if (cloud.isLightweight) return cloud;
+
+  // Structural & safety guards for ACP-only brief confirmation (`low`) & simple Q&A (`medium`).
+  if (input.occasion !== "text") return keep("non_text_occasion");
+  if (input.round > 0) return keep("follow_up_tool_round");
+  if (input.goalMode || input.isBackgroundTask) return keep("goal_or_background_mode");
+  if (input.hasAttachments || hasAttachmentBlocksInTurn(input.messages)) return keep("has_attachments");
+  if (input.hasRecentHandoff || input.hasPendingAction) return keep("recent_handoff_or_pending_action");
+
+  const trimmed = input.userQuery
+    .replace(/[\u200B-\u200D\uFEFF]/g, "")
+    .replace(/^\[语音\]\s*/u, "")
+    .trim();
+  if (!trimmed) return keep("empty_query");
+
+  const lines = trimmed.split(/\r?\n/);
+  const charCount = Array.from(trimmed).length;
+  if (lines.length > LIGHTWEIGHT_QUERY_MAX_LINES || charCount > ACP_SIMPLE_QA_MAX_CHARS) {
+    return keep("multiline_or_too_long");
+  }
+  const asciiWords = trimmed.match(/[A-Za-z0-9_'-]+/g);
+  if (asciiWords && asciiWords.length > LIGHTWEIGHT_QUERY_MAX_ASCII_WORDS) {
+    return keep("multiline_or_too_long");
+  }
+
+  if (SLASH_OR_DIRECTIVE_RE.test(trimmed)) return keep("slash_or_directive");
+  if (CONTINUATION_OR_APPROVAL_INTENT_RE.test(trimmed)) return keep("continuation_or_approval_intent");
+  if (CODE_OR_DEV_INTENT_RE.test(trimmed)) return keep("code_or_dev_intent");
+  if (WORKSPACE_OR_DEVICE_INTENT_RE.test(trimmed)) return keep("workspace_or_device_intent");
+  if (ACTION_OR_TOOL_INTENT_RE.test(trimmed)) return keep("action_or_tool_intent");
+  if (ANALYSIS_OR_MATH_INTENT_RE.test(trimmed)) return keep("analysis_or_math_intent");
+  if (/[=^*/<>]|\d+\s*[+-]\s*\d+/.test(trimmed)) return keep("analysis_or_math_intent");
+
+  if (charCount <= LIGHTWEIGHT_QUERY_MAX_CHARS && ACP_BRIEF_CONFIRMATION_RE.test(trimmed)) {
+    if (configured === undefined) {
+      return {
+        isLightweight: true,
+        converged: false,
+        reason: "configured_effort_unset",
+      };
+    }
+    if (HIGH_REASONING_EFFORT_TIERS.has(configured)) {
+      return {
+        isLightweight: true,
+        converged: true,
+        reasoningEffortOverride: ADAPTIVE_LIGHTWEIGHT_TARGET_EFFORT,
+        configuredEffort: configured,
+        effectiveEffort: ADAPTIVE_LIGHTWEIGHT_TARGET_EFFORT,
+        reason: "converged_lightweight_turn",
+      };
+    }
+    return {
+      isLightweight: true,
+      converged: false,
+      configuredEffort: configured,
+      effectiveEffort: configured,
+      reason: "configured_tier_not_high",
+    };
+  }
+
+  if (ACP_SIMPLE_QA_RE.test(trimmed)) {
+    if (configured && ULTRA_HIGH_REASONING_EFFORT_TIERS.has(configured)) {
+      return {
+        isLightweight: true,
+        converged: true,
+        reasoningEffortOverride: ADAPTIVE_ACP_SIMPLE_QA_EFFORT,
+        configuredEffort: configured,
+        effectiveEffort: ADAPTIVE_ACP_SIMPLE_QA_EFFORT,
+        reason: "converged_acp_simple_qa",
+      };
+    }
+    return {
+      isLightweight: true,
+      converged: false,
+      ...(configured ? { configuredEffort: configured, effectiveEffort: configured } : {}),
+      reason: configured === undefined ? "configured_effort_unset" : "configured_tier_not_high",
+    };
+  }
+
+  return keep("unmatched_fail_closed");
 }

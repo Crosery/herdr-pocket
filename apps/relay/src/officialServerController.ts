@@ -42,6 +42,7 @@ import {
 import { OAuthStore } from "./oauthStore.ts";
 import type { Store } from "./store.ts";
 import { PrivacyTelemetryCollector } from "./privacyTelemetry.ts";
+import { PrivacyTelemetryStore } from "./telemetryPersistence.ts";
 import {
   OPAQUE_TENANT_DENIAL_MESSAGE,
   PLANE_BOUNDARY_MANIFEST,
@@ -160,7 +161,9 @@ export class OfficialServerController {
       ...deps.e2eeVault,
     });
     this.mediaOffload = new MediaOffloadService(ossCfg);
-    this.telemetry = new PrivacyTelemetryCollector();
+    this.telemetry = new PrivacyTelemetryCollector({
+      store: new PrivacyTelemetryStore(deps.db, { now: this.now }),
+    });
     this.oauthStore = new OAuthStore(deps.db);
     this.oauth = new OAuthAccountsService({
       store: this.oauthStore,

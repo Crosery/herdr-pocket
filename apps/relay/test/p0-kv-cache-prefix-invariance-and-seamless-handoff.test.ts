@@ -543,7 +543,8 @@ describe("Track 6: KV-Cache Prefix Invariance, 4-Protocol Usage & Compatibility 
 
     // 6. Telemetry logs include real inputTokens / cachedTokens / cacheHitPct on assistant.turn and llm.round!
     const turnLogs = eventLog.query({ kind: "assistant.turn", limit: 30 });
-    const turn21Log = turnLogs.find((r) => r.msg.includes("任务消息-21"));
+    const textTurnLogs = turnLogs.filter((r) => r.data?.occasion === "text" && r.data?.metric === undefined);
+    const turn21Log = textTurnLogs[20];
     assert.ok(turn21Log, "expected assistant.turn log for turn 21");
     assert.equal(turn21Log.data?.inputTokens, 46_000);
     assert.equal(turn21Log.data?.cachedTokens, Math.round(46_000 * 0.92));

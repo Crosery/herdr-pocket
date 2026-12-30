@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { redactSensitiveText } from "../eventRetention.ts";
 
 export type AssistantTelemetryModule =
   | "turn"
@@ -114,7 +115,7 @@ const SECRET_VALUE_PATTERNS: ReadonlyArray<{ re: RegExp; rep: string }> = [
 ];
 
 export function redactTelemetryText(raw: string, maxChars = DEFAULT_MAX_ATTR_STRING_CHARS): string {
-  let out = raw;
+  let out = redactSensitiveText(raw);
   for (const { re, rep } of SECRET_VALUE_PATTERNS) {
     out = out.replace(re, rep);
   }
@@ -284,7 +285,12 @@ export class AssistantTelemetryTree {
   private orphanReparented = 0;
   private sinkErrors = 0;
 
-  constructor(opts: { now?: () => number; sink?: AssistantTelemetrySink; limits?: AssistantTelemetryLimits } = {}) {
+  constructor(opts: {
+    now?: () => number;
+    sink?: AssistantTelemetrySink;
+    limits?: AssistantTelemetryLimits;
+    initialCompleted?: readonly AssistantTraceSummary[];
+  } = {}) {
     this.now = opts.now ?? (() => Date.now());
     this.sink = opts.sink;
     const lim = opts.limits ?? {};
@@ -296,6 +302,14 @@ export class AssistantTelemetryTree {
     this.maxAttrKeys = Math.max(1, lim.maxAttrKeys ?? DEFAULT_MAX_ATTR_KEYS);
     this.maxAttrStringChars = Math.max(32, lim.maxAttrStringChars ?? DEFAULT_MAX_ATTR_STRING_CHARS);
     this.maxAttrNestingDepth = Math.max(1, lim.maxAttrNestingDepth ?? DEFAULT_MAX_ATTR_NESTING_DEPTH);
+    if (opts.initialCompleted?.length) {
+      // Seed oldest-first up to maxCompletedTraces so recentTraces/getTraceTree survive restarts.
+      const ordered = [...opts.initialCompleted].sort((a, b) => a.startedAt - b.startedAt).slice(-this.maxCompletedTraces);
+      for (const summary of ordered) {
+        this.completed.push(summary);
+        this.completedById.set(summary.traceId, summary);
+      }
+    }
   }
 
   private safeNow(): number {
