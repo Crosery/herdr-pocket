@@ -1,6 +1,6 @@
 import { activeTabIdForSpace, shellStore, tabLeaves } from "../shell/shellStore";
 import { recordLastClickLabel, startDesktopFreezeWatchdogClient } from "./freezeWatchdogClient";
-import { logger } from "./log";
+import { formatOptionalMs } from "./globalErrorDedup"; import { logger } from "./log";
 import { getAgentByKeyIndex, liveStore } from "./store";
 export { makeLagTracker, setActivePreviewContext, setActiveUploadContext, adjustInFlightRpcCount } from "./freezeWatchdogClient";
 
@@ -686,7 +686,7 @@ function flushCmdTTrace(entry: ActiveCmdTTrace, ok: boolean, error?: string): Cm
     ok: r.ok,
     ...(r.error ? { error: r.error } : {}),
   };
-  const msg = `cmd_t ${r.remote ? "remote" : "local"} total=${r.totalMs}ms (js=${r.jsCommitMs ?? "n/a"}ms, opt=${r.optimisticPaintMs ?? "n/a"}ms, rpc=${r.rpcMs ?? "n/a"}ms, host=${r.hostSpawnMs ?? "n/a"}ms, attach=${r.attachMs ?? "n/a"}ms, paint=${r.firstPaintMs ?? "n/a"}ms, link=${r.linkKind})`;
+  const msg = `cmd_t ${r.remote ? "remote" : "local"} total=${r.totalMs}ms (js=${formatOptionalMs(r.jsCommitMs)}, opt=${formatOptionalMs(r.optimisticPaintMs)}, rpc=${formatOptionalMs(r.rpcMs)}, host=${formatOptionalMs(r.hostSpawnMs)}, attach=${formatOptionalMs(r.attachMs)}, paint=${formatOptionalMs(r.firstPaintMs)}, link=${r.linkKind})`;
   if (!r.ok || r.totalMs >= 800) {
     logger.warn("perf.cmd_t", msg, payload);
   } else {

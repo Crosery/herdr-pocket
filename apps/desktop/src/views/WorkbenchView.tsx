@@ -3,36 +3,19 @@ import { createPortal } from "react-dom";
 import {
   AlertTriangle, ArrowLeft, Blocks, Check, ChevronDown, ChevronRight, Columns2, Copy, Download,
   ExternalLink, File, FileSearch, FileText, Folder, FolderOpen, Globe, Hand, Lock, PanelLeftClose,
-  PanelLeftOpen, Palette, Pencil, Pin, Plus, RotateCw, Rows2, Save,
-  Search,
-  Sparkles,
-  Trash2,
-  X,
+  PanelLeftOpen, Palette, Pencil, Pin, Plus, RotateCw, Rows2, Save, Search, Sparkles, Trash2, X,
 } from "lucide-react";
-import {
-  FILES_LIMITS,
-  estimateEncodedByteLength,
-  getFileEncodingMeta,
-  hasFileEncodingBom,
-  normalizeFileEncoding,
-  type Agent,
-  type FileEncoding,
-  type FileEntry,
-  type PortalFileTicket,
-  type RpcResult,
-} from "@herdr-pocket/protocol";
+import { FILES_LIMITS, estimateEncodedByteLength, getFileEncodingMeta, hasFileEncodingBom, normalizeFileEncoding, type Agent, type FileEncoding, type FileEntry, type PortalFileTicket, type RpcResult } from "@herdr-pocket/protocol";
 import "../styles/file-editor.css";
 import { EmptyState, PocketButton, PocketInput, PocketModal, PocketSelect, overlayStore, useToast } from "../components/PocketUI";
 import { PocketAudioPlayer, PocketVideoPlayer } from "../components/PocketMediaPlayer";
 import { probeLocalMediaHttpStatus, shouldFallbackFromLocalMediaError } from "../lib/mediaPlayerController";
-import {
-  PocketDataGrid,
-  PocketDocViewer,
-  PocketImageViewer,
-  PocketPdfViewer,
-  PocketPptxViewer,
-} from "../components/FilePreviewRenderers";
+import { PocketDataGrid, PocketDocViewer, PocketImageViewer, PocketPdfViewer, PocketPptxViewer } from "../components/FilePreviewRenderers";
 import { BrowserFindBar } from "../components/BrowserFindBar";
+import { BrowserSpaceGovernanceBar } from "../components/BrowserSpaceGovernanceBar";
+import { NativeBrowserOpenErrorCard } from "../components/NativeBrowserOpenErrorCard";
+import { browserPanelHibernation, buildScrollRestoreScript, enforceNativePanelSoftLimit, installBrowserPanelMemoryPressureReaper, refreshBrowserPanelGovernanceSnapshot } from "../lib/browserPanelHibernation";
+import { createBurstFocusCoalescer } from "../lib/cookieSyncCoalescer";
 import {
   DISCONNECTED_REBIND_TARGET_CHANGED_MSG, DISCONNECTED_SAVE_NO_CANDIDATE_MSG,
   DISCONNECTED_SAVE_REBIND_AVAILABLE_MSG, isDisconnectedAgentFileError, validateExplicitRebindTarget,
@@ -40,23 +23,11 @@ import {
 import { DetachedFileRebindModal, DetachedFileRecoveryBanner, useDetachedFileRecovery } from "./DetachedFileRecovery";
 import { BrowserParityMoreMenu, BrowserParityToolbar } from "../components/BrowserParityToolbar";
 import { BrowserTabIndexStrip } from "../components/BrowserTabIndexStrip";
-import {
-  BrowserParityAnnotationDock,
-  BrowserParityStageOverlays,
-} from "../components/BrowserParityStageOverlays";
+import { BrowserParityAnnotationDock, BrowserParityStageOverlays } from "../components/BrowserParityStageOverlays";
 import { createNativeWebviewAdapter } from "../lib/browserEngineAdapter";
-import {
-  formatScenarioReproReport,
-  trackBrowserStageGeometry,
-  trackBrowserToolAction,
-} from "../lib/browserDiagTelemetry";
+import { formatScenarioReproReport, trackBrowserStageGeometry, trackBrowserToolAction } from "../lib/browserDiagTelemetry";
 import { useBrowserParityController } from "../lib/useBrowserParityController";
-import {
-  isLegacyUaDowngradeUrl,
-  recoverLegacyUaDowngradeUrl,
-  resolveDowngradeRecoveryAction,
-  type BrowserSearchEngine,
-} from "../lib/browserUx";
+import { isLegacyUaDowngradeUrl, recoverLegacyUaDowngradeUrl, resolveDowngradeRecoveryAction, type BrowserSearchEngine } from "../lib/browserUx";
 import { RichMarkdown } from "../lib/markdown";
 import { detectCodeLanguage, tokenizeCodeLines } from "../lib/syntaxHighlight";
 import { VirtualizedCodeViewer } from "../components/VirtualizedCodeViewer";
@@ -6390,6 +6361,10 @@ export function WebPane({
     return sub?.title || "";
   });
   const [loading, setLoading] = useState(false);
+  const [nativeOpenError, setNativeOpenError] = useState<string | null>(null);
+  const openingRef = useRef(false);
+  const reopenNowRef = useRef<(() => Promise<boolean>) | null>(null);
+  const pendingScrollRestoreRef = useRef<{ scrollX: number; scrollY: number } | null>(null);
   const [stageRect, setStageRect] = useState<{ x: number; y: number; width: number; height: number } | null>(null);
   const [deleteSpaceConfirmOpen, setDeleteSpaceConfirmOpen] = useState(false);
   const supported = native.browserSupported();
@@ -6444,12 +6419,31 @@ export function WebPane({
         downgradeAttemptRef.current = 0;
       }
       update({ url, title: url });
-      if (supported && opened.current) void native.browserNavigate(tab.id, { url });
+      if (supported) {
+        if (opened.current) {
+          void native.browserNavigate(tab.id, { url }).catch(() => {
+            opened.current = false;
+            void reopenNowRef.current?.();
+          });
+        } else {
+          void reopenNowRef.current?.();
+        }
+      }
     },
     [engine, supported, tab.id, update],
   );
 
-  const adapter = useMemo(() => createNativeWebviewAdapter(tab.id), [tab.id]);
+  const adapter = useMemo(
+    () =>
+      createNativeWebviewAdapter(tab.id, {
+        ensureOpen: () => reopenNowRef.current?.() ?? Promise.resolve(false),
+        onNavError: (err) => {
+          const msg = err instanceof Error ? err.message : String(err ?? "页面操作失败");
+          logger.warn("browser", "native adapter nav error", { id: tab.id, error: msg });
+        },
+      }),
+    [tab.id],
+  );
 
   const parity = useBrowserParityController({
     pageId: tab.id,
@@ -6542,12 +6536,26 @@ export function WebPane({
           update({ title: e.title });
         }
         if (e.kind === "loading") setLoading(true);
+        if (e.kind === "hibernated") {
+          opened.current = false;
+          openingRef.current = false;
+          setLoading(false);
+          browserPanelHibernation.markHibernated(tab.id, "native_evicted");
+          refreshBrowserPanelGovernanceSnapshot();
+          if (activeRef.current) void reopenNowRef.current?.();
+          return;
+        }
         if (e.kind === "loaded") {
           setLoading(false);
           const loadedUrl = (e.url || currentUrlRef.current || "").trim();
           if (/^https?:\/\//i.test(loadedUrl) && !isLegacyUaDowngradeUrl(loadedUrl)) {
             prevGoodUrlRef.current = loadedUrl;
             downgradeAttemptRef.current = 0;
+          }
+          const restore = pendingScrollRestoreRef.current;
+          if (restore && (restore.scrollX > 0 || restore.scrollY > 0)) {
+            pendingScrollRestoreRef.current = null;
+            void native.browserEval(tab.id, buildScrollRestoreScript(restore.scrollX, restore.scrollY)).catch(() => {});
           }
           parityRef.current.clearLoadFailure();
           parityRef.current.resyncGuestOverlays();
@@ -6581,12 +6589,14 @@ export function WebPane({
     [canCapture, navigateWeb, supported, tab.id, tab.url, update],
   );
 
+  useEffect(() => installBrowserPanelMemoryPressureReaper(), []);
+  useEffect(() => {
+    browserPanelHibernation.markActive(tab.id, active);
+    refreshBrowserPanelGovernanceSnapshot();
+  }, [active, tab.id]);
   useEffect(() => {
     return () => {
-      if (loadedSnapTimerRef.current) {
-        clearTimeout(loadedSnapTimerRef.current);
-        loadedSnapTimerRef.current = null;
-      }
+      if (loadedSnapTimerRef.current) { clearTimeout(loadedSnapTimerRef.current); loadedSnapTimerRef.current = null; }
     };
   }, []);
 
@@ -6616,36 +6626,47 @@ export function WebPane({
       }
       return { x: Math.round(r.left), y: Math.round(r.top), width: stageW, height: stageH };
     };
-    const openNativeWithBounds = (bounds: { x: number; y: number; width: number; height: number }) => {
-      if (!activeRef.current || bounds.width < 64 || bounds.height < 64) return;
-      opened.current = true;
-      const openUrl = recoverLegacyUaDowngradeUrl(tab.url) ?? tab.url;
-      void native
+    const openNativeWithBounds = (bounds: { x: number; y: number; width: number; height: number }): Promise<boolean> => {
+      if (!activeRef.current || bounds.width < 64 || bounds.height < 64) return Promise.resolve(false);
+      if (openingRef.current) return Promise.resolve(false);
+      openingRef.current = true;
+      setNativeOpenError(null);
+      const openUrl = recoverLegacyUaDowngradeUrl(currentUrlRef.current || tab.url) ?? (currentUrlRef.current || tab.url);
+      const prevCtx = browserPanelHibernation.getRestoreContext(tab.id);
+      if (prevCtx && (prevCtx.scrollX > 0 || prevCtx.scrollY > 0)) {
+        pendingScrollRestoreRef.current = { scrollX: prevCtx.scrollX, scrollY: prevCtx.scrollY };
+      }
+      return native
         .browserOpen(tab.id, openUrl, bounds)
         .then(() => {
+          openingRef.current = false;
+          opened.current = true;
+          setNativeOpenError(null);
+          browserPanelHibernation.registerOrTouch({ id: tab.id, spaceId: browserSpace?.id, url: openUrl, active: activeRef.current, live: true });
+          refreshBrowserPanelGovernanceSnapshot();
+          void enforceNativePanelSoftLimit(tab.id);
           if (native.cookieImportSupported()) {
-            void autoCookieSync.syncTarget({
-              target: "native",
-              isLocalHost: true,
-              trigger: "first-panel",
-              reloadPanels: false,
-              targetUrl: openUrl,
-            });
+            void autoCookieSync.syncTarget({ target: "native", isLocalHost: true, trigger: "first-panel", reloadPanels: false, targetUrl: openUrl });
           }
+          return true;
         })
-        .catch((e: Error) => logger.warn("browser", e.message));
+        .catch((e: unknown) => {
+          openingRef.current = false;
+          opened.current = false;
+          const msg = e instanceof Error ? e.message : String(e ?? "无法打开内置浏览器页面");
+          logger.warn("browser", "native panel open failed", { id: tab.id, error: msg });
+          setNativeOpenError(msg || "无法打开内置浏览器页面");
+          parityRef.current.reportLoadError({ errorDescription: msg || "无法打开内置浏览器页面", url: openUrl });
+          return false;
+        });
+    };
+    reopenNowRef.current = () => {
+      const b = computeBounds();
+      return b.width >= 64 && b.height >= 64 ? openNativeWithBounds(b) : Promise.resolve(false);
     };
     const initialBounds = computeBounds();
-    if (
-      active &&
-      supported &&
-      !localPath &&
-      !isBlankStart &&
-      !opened.current &&
-      initialBounds.width >= 64 &&
-      initialBounds.height >= 64
-    ) {
-      openNativeWithBounds(initialBounds);
+    if (active && supported && !localPath && !isBlankStart && !opened.current && initialBounds.width >= 64 && initialBounds.height >= 64) {
+      void openNativeWithBounds(initialBounds);
     }
     let frame = 0;
     const sync = () => {
@@ -6655,9 +6676,9 @@ export function WebPane({
         const bounds = computeBounds();
         if (bounds.width < 64 || bounds.height < 64) return;
         if (supported && !localPath && !isBlankStart) {
-          if (!opened.current) {
-            openNativeWithBounds(bounds);
-          } else if (bounds.width >= 64 && bounds.height >= 64) {
+          if (!opened.current && !openingRef.current && !nativeOpenError) {
+            void openNativeWithBounds(bounds);
+          } else if (opened.current && bounds.width >= 64 && bounds.height >= 64) {
             void native.browserSetBounds(tab.id, bounds);
           }
           const geomKey = `${bounds.width}x${bounds.height}:${parityRef.current.zoom}`;
@@ -6691,18 +6712,13 @@ export function WebPane({
 
   useEffect(() => {
     if (!supported) return;
-    const shouldShow =
-      active &&
-      !hidden &&
-      overlays === 0 &&
-      !localPath &&
-      !isBlankStart &&
-      !parity.overlayBlocksNativeSurface;
+    const shouldShow = active && !hidden && overlays === 0 && !localPath && !isBlankStart && !nativeOpenError && !parity.overlayBlocksNativeSurface;
     const gen = ++visGenRef.current;
     const wasVisible = wasVisibleRef.current;
     wasVisibleRef.current = shouldShow;
     if (shouldShow) {
-      void native.browserSetVisible(tab.id, true);
+      if (opened.current) void native.browserSetVisible(tab.id, true).catch(() => { opened.current = false; void reopenNowRef.current?.(); });
+      else void reopenNowRef.current?.();
       return;
     }
     if (wasVisible && opened.current && !localPath && !isBlankStart) {
@@ -6741,22 +6757,14 @@ export function WebPane({
 
   useEffect(() => {
     if (!supported || !active || hidden || localPath || isBlankStart || !native.cookieImportSupported()) return;
-    const onFocusRefresh = () => {
+    const coalescer = createBurstFocusCoalescer(() => {
       if (typeof document !== "undefined" && document.hidden) return;
-      void autoCookieSync.syncTarget({
-        target: "native",
-        isLocalHost: true,
-        trigger: "focus",
-        reloadPanels: false,
-        targetUrl: currentUrlRef.current,
-      });
-    };
+      void autoCookieSync.syncTarget({ target: "native", isLocalHost: true, trigger: "focus", reloadPanels: false, targetUrl: currentUrlRef.current });
+    });
+    const onFocusRefresh = () => coalescer.trigger();
     window.addEventListener("focus", onFocusRefresh);
     document.addEventListener("visibilitychange", onFocusRefresh);
-    return () => {
-      window.removeEventListener("focus", onFocusRefresh);
-      document.removeEventListener("visibilitychange", onFocusRefresh);
-    };
+    return () => { coalescer.cancel(); window.removeEventListener("focus", onFocusRefresh); document.removeEventListener("visibilitychange", onFocusRefresh); };
   }, [active, hidden, isBlankStart, localPath, supported]);
 
   const toolsDisabled = !supported || Boolean(localPath) || isBlankStart;
@@ -6974,16 +6982,9 @@ export function WebPane({
             })}
           </div>
           {onAddSubTab ? (
-            <button
-              type="button"
-              className="side-icon-btn aib-subtab-add"
-              aria-label="在此空间新建子页"
-              title="新建子标签页"
-              onClick={onAddSubTab}
-            >
-              <Plus size={13} />
-            </button>
+            <button type="button" className="side-icon-btn aib-subtab-add" aria-label="在此空间新建子页" title="新建子标签页" onClick={onAddSubTab}><Plus size={13} /></button>
           ) : null}
+          <BrowserSpaceGovernanceBar spaceId={browserSpace.id} compact onCleaned={(msg) => toast(msg)} />
         </div>
       ) : null}
       {showAiBar && browserSpace ? (
@@ -7134,6 +7135,13 @@ export function WebPane({
                 <span>在系统浏览器打开</span>
               </PocketButton>
             }
+          />
+        ) : nativeOpenError ? (
+          <NativeBrowserOpenErrorCard
+            error={nativeOpenError}
+            url={tab.url}
+            onRetry={() => { setNativeOpenError(null); void reopenNowRef.current?.(); }}
+            onOpenExternal={openCurrentExternal}
           />
         ) : null}
 

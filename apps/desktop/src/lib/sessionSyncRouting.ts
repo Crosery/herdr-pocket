@@ -569,6 +569,30 @@ export async function executeSessionStreamCatchup(opts: {
   }
 }
 
+export {
+  LEGACY_WS_AUTH_CACHE_TTL_MS,
+  RELAY_STREAM_TICKET_PATH,
+  RELAY_STREAM_TICKET_TIMEOUT_MS,
+  RELAY_WS_AUTH_SUBPROTOCOL_PREFIX,
+  RELAY_WS_SUBPROTOCOL,
+  RELAY_WS_TICKET_SUBPROTOCOL_PREFIX,
+  buildSyncWsConnectPlan,
+  buildWsAuthSubprotocols,
+  cleanWsUrlFor,
+  clearServerLegacyWsAuth,
+  isServerMarkedLegacyWsAuth,
+  isValidWsSubprotocolValue,
+  legacyQueryWsUrlFor,
+  markServerLegacyWsAuth,
+  requestRelayStreamTicket,
+  resetRelayWsAuthStateForTest,
+  resolveAsyncWsConnectPlan,
+  type RelayStreamTicketResult,
+  type RelayStreamTicketScope,
+  type RelayWsConnectPlan,
+} from "./relayWsAuth";
+
+/** Legacy query-authenticated URL builder preserved strictly for `<= beta.29` Relay fallback & existing contracts. */
 export function wsUrlFor(server: string, path: string, token: string): string {
   const base = server.trim().replace(/\/+$/, "");
   const proto = /^http:\/\//i.test(base) ? "ws://" : "wss://";

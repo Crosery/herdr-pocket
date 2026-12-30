@@ -201,7 +201,12 @@ function freezeScreen(term: Terminal, addon: unknown): HTMLElement | null {
     background: term.options.theme?.background ?? getComputedStyle(screen).backgroundColor,
     pointerEvents: "none", userSelect: "none",
   });
-  const src = (addon as RendererSurface | null)?._renderer?._canvas;
+  // Prefer the preserved 2D backing canvas (whose pixels survive compositor clears when WebGL
+  // preserveDrawingBuffer is false), falling back to live WebGL canvas or cloned DOM rows.
+  const backingCanvas = screen.querySelector<HTMLCanvasElement>("canvas[data-terminal-backing]");
+  const src =
+    (backingCanvas && backingCanvas.width > 0 && backingCanvas.height > 0 ? backingCanvas : null) ??
+    (addon as RendererSurface | null)?._renderer?._canvas;
   if (src?.width && src.height) {
     const snapshot = doc.createElement("canvas");
     snapshot.width = src.width;

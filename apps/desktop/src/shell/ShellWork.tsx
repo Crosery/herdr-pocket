@@ -45,6 +45,7 @@ import {
   type SubagentOptimisticNotice,
 } from "../components/SubagentNav";
 import { prettyHotkey } from "../components/VoiceInput";
+import { shouldShowWorkbenchToolboxDrawer } from "../lib/agentSeenOptimistic";
 import { AgentDetailPanel, type SubagentHeadInfo } from "../views/AgentsView";
 import { useAgentInlineQuota, useAgentUsageSnapshot } from "../lib/agentUsageStore";
 import { FileTree, FileViewer, WebPane, dirtyFilePanesStore, matchesDeletedFilePath, setDirtyFilePaneState, type DirtyFilePaneEntry, type FileViewerHeadState } from "../views/WorkbenchView";
@@ -1444,8 +1445,10 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
   const toolboxMenuRef = useRef<HTMLDivElement>(null);
   const [toolboxCoords, setToolboxCoords] = useState<{ right: number; top: number } | null>(null);
   const returnToAssistantFromAgent = shellStore.use((s) => s.returnToAssistantFromAgent);
+  const workbenchMode = shellStore.use((s) => s.workbenchMode);
   const taskBoardCount = taskBoardStore.use((s) => s.tasks.filter((t) => t.status !== "done").length);
   const hasTasksTabActive = visibleTabs.some((t) => t.id === active && t.kind === "tasks");
+  useEffect(() => { if (workbenchMode === "assistant") setToolboxOpen(false); }, [workbenchMode]);
 
   useEffect(() => {
     if (!toolboxOpen) return;
@@ -1877,7 +1880,7 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
         })()}
       </div>
 
-      {toolboxOpen && toolboxCoords && typeof document !== "undefined"
+      {shouldShowWorkbenchToolboxDrawer({ toolboxOpen, workbenchMode }) && toolboxCoords && typeof document !== "undefined"
         ? createPortal(
             <div
               ref={toolboxMenuRef}
@@ -3320,6 +3323,7 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
 }) {
   const { leaf, visible, css } = item;
   const { content } = leaf;
+  const workbenchMode = shellStore.use((s) => s.workbenchMode);
   const toast = useToast();
   const agentKey =
     content.kind === "agent" || content.kind === "file" || content.kind === "portal"
@@ -3855,8 +3859,8 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
                   embedded
                   portalHost={portalHost}
                   splitPaneCount={splitPaneCount}
-                  visible={visible && tabActive}
-                  focused={isFocused && visible && tabActive}
+                  visible={visible && tabActive && workbenchMode !== "assistant"}
+                  focused={isFocused && visible && tabActive && workbenchMode !== "assistant"}
                   mode={canUseChatUi(agent) ? mode : "term"}
                   onModeChange={handleAgentModeChange}
                   onSubHeadChange={setSubHead}

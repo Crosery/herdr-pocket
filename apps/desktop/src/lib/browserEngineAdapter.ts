@@ -8,6 +8,10 @@ import {
   type BrowserAnnotation,
 } from "./browserAnnotations";
 import {
+  isBrowserPanelClosedError,
+  runNativeBrowserOpWithRecovery,
+} from "./browserPanelHibernation";
+import {
   clampZoomFactor,
   isLegacyUaDowngradeUrl,
   recoverLegacyUaDowngradeUrl,
@@ -390,9 +394,25 @@ export function createNativeWebviewAdapter(
   tabId: string,
   opts?: {
     onViewportPreset?: (preset: ViewportPreset | null) => void;
+    /** Called when a native panel reports closed/hibernated so the adapter transparently reopens it. */
+    ensureOpen?: () => Promise<boolean>;
+    /** Soft error hook replacing unhandled promise rejections on closed/failed native nav ops. */
+    onNavError?: (err: unknown, op: string) => void;
   },
 ): BrowserEngineAdapter {
   const supported = native.browserSupported();
+  const runNav = async (op: string, fn: () => Promise<void>, retryAfterReopen: boolean): Promise<void> => {
+    if (!native.browserSupported()) return;
+    await runNativeBrowserOpWithRecovery({
+      op,
+      run: fn,
+      ensureOpen: opts?.ensureOpen,
+      retryAfterReopen,
+      onError: (err, name) => {
+        opts?.onNavError?.(err, name);
+      },
+    });
+  };
   return {
     kind: "native-wkwebview",
     capabilities: {
@@ -407,28 +427,31 @@ export function createNativeWebviewAdapter(
     },
 
     async navigate(url: string): Promise<void> {
-      if (!native.browserSupported()) return;
-      await native.browserNavigate(tabId, { url });
+      await runNav("navigate", () => native.browserNavigate(tabId, { url }), true);
     },
 
     async back(): Promise<void> {
-      if (!native.browserSupported()) return;
-      await native.browserNavigate(tabId, { back: true });
+      await runNav("back", () => native.browserNavigate(tabId, { back: true }), false);
     },
 
     async forward(): Promise<void> {
-      if (!native.browserSupported()) return;
-      await native.browserNavigate(tabId, { forward: true });
+      await runNav("forward", () => native.browserNavigate(tabId, { forward: true }), false);
     },
 
     async reload(): Promise<void> {
-      if (!native.browserSupported()) return;
-      await native.browserNavigate(tabId, { reload: true });
+      // On panel-closed recovery, reopening already loads the current URL so do not double-reload.
+      await runNav("reload", () => native.browserNavigate(tabId, { reload: true }), false);
     },
 
     async stop(): Promise<void> {
       if (!native.browserSupported()) return;
-      await native.browserNavigate(tabId, { stop: true });
+      try {
+        await native.browserNavigate(tabId, { stop: true });
+      } catch (err) {
+        if (!isBrowserPanelClosedError(err)) {
+          opts?.onNavError?.(err, "stop");
+        }
+      }
     },
 
     async captureScreenshotPng(): Promise<string | null> {
@@ -515,13 +538,22 @@ export function createNativeWebviewAdapter(
     },
 
     async openDevTools(): Promise<void> {
-      if (!native.browserSupported()) return;
-      await native.browserOpenDevtools(tabId);
+      await runNav("devtools", () => native.browserOpenDevtools(tabId), true);
     },
 
     async setNativeOverlayVisible(visible: boolean): Promise<void> {
       if (!native.browserSupported()) return;
-      await native.browserSetVisible(tabId, visible);
+      try {
+        await native.browserSetVisible(tabId, visible);
+      } catch (err) {
+        if (visible && isBrowserPanelClosedError(err) && opts?.ensureOpen) {
+          await opts.ensureOpen().catch(() => {});
+          return;
+        }
+        if (!isBrowserPanelClosedError(err)) {
+          opts?.onNavError?.(err, "setVisible");
+        }
+      }
     },
 
     onGuestEvent(cb: (ev: BrowserGuestEvent) => void): () => void {

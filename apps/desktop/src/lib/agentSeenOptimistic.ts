@@ -4,6 +4,42 @@ import { agentSpace, liveStore } from "./store";
 /** Short settle delay before dispatching `agent.seen` when a finished ("done") session is actively viewed. */
 export const AGENT_SEEN_ACK_DELAY_MS = 120;
 
+export interface AgentSeenVisibilityGuardInput {
+  visible: boolean;
+  /** Current top-level workbench mode; when `"assistant"`, a hidden/mounted workbench MUST NOT dispatch `agent.seen`. */
+  workbenchMode?: "work" | "assistant";
+  overlayOpenCount: number;
+  settingsOpen: boolean;
+  paletteOpen: boolean;
+  winFocused: boolean;
+}
+
+/**
+ * Pure gate ensuring `agent.seen` (and incident attention acks) only fire when the workbench pane
+ * is genuinely visible to the user — never while hidden behind `"assistant"` mode or overlays.
+ */
+export function canMarkAgentSeenWhenActive(input: AgentSeenVisibilityGuardInput): boolean {
+  return Boolean(
+    input.visible &&
+      input.workbenchMode !== "assistant" &&
+      input.overlayOpenCount === 0 &&
+      !input.settingsOpen &&
+      !input.paletteOpen &&
+      input.winFocused,
+  );
+}
+
+/**
+ * Pure visibility predicate for the topbar workbench tool drawer portal:
+ * switching into `"assistant"` mode (whether by mouse or keyboard) MUST hide/close the drawer.
+ */
+export function shouldShowWorkbenchToolboxDrawer(opts: {
+  toolboxOpen: boolean;
+  workbenchMode?: "work" | "assistant";
+}): boolean {
+  return Boolean(opts.toolboxOpen && opts.workbenchMode !== "assistant");
+}
+
 export interface DoneAckCandidate {
   deviceId: string;
   key: string;

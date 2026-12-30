@@ -1229,9 +1229,8 @@ pub fn start_telemetry(app: AppHandle) {
             );
             if let Some(level) = classify_memory_pressure(wv_mb, footprint_mb) {
                 was_pressured = true;
-                if level == "hard" {
-                    crate::mainwin::clear_linux_webkit_cache(&app);
-                }
+                if level == "hard" { crate::mainwin::clear_linux_webkit_cache(&app); }
+                crate::browser::reap_background_panels_on_pressure(&app, level, "telemetry");
                 crate::energy::handle_memory_pressure(&app, level, "telemetry");
                 let _ = app.emit(
                     "pocket:memory-pressure",

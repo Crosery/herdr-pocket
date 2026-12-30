@@ -1235,9 +1235,9 @@ export function useBrowserParityController(
     setLoadFailure(null);
     const targetUrl = prev.url;
     if (targetUrl && targetUrl !== "about:blank") {
-      void onNavigateUrl(targetUrl);
+      void Promise.resolve(onNavigateUrl(targetUrl)).catch(() => {});
     } else {
-      void adapterRef.current.reload(true);
+      void adapterRef.current.reload(true).catch(() => {});
     }
   }, [onNavigateUrl]);
 
@@ -1250,9 +1250,9 @@ export function useBrowserParityController(
         prev && prev.url === targetUrl ? { ...prev, attempt: prev.attempt + 1 } : prev,
       );
       if (targetUrl && targetUrl !== "about:blank") {
-        void adapterRef.current.navigate(targetUrl);
+        void adapterRef.current.navigate(targetUrl).catch(() => {});
       } else {
-        void adapterRef.current.reload(true);
+        void adapterRef.current.reload(true).catch(() => {});
       }
     }, delayMs);
     return () => window.clearTimeout(timer);
@@ -1343,16 +1343,16 @@ export function useBrowserParityController(
           openFind();
           break;
         case "browser.reload":
-          void adapterRef.current.reload(false);
+          void adapterRef.current.reload(false).catch(() => {});
           break;
         case "browser.hardReload":
-          void adapterRef.current.reload(true);
+          void adapterRef.current.reload(true).catch(() => {});
           break;
         case "browser.back":
-          void adapterRef.current.back();
+          void adapterRef.current.back().catch(() => {});
           break;
         case "browser.forward":
-          void adapterRef.current.forward();
+          void adapterRef.current.forward().catch(() => {});
           break;
         case "browser.showHistory":
           toggleHistoryPopover();

@@ -67,6 +67,7 @@ import {
   tabLeaves,
 } from "../shell/shellStore";
 import { AiBrowserCursorOverlay } from "./AiBrowserCursorOverlay";
+import { BrowserSpaceGovernanceBar } from "./BrowserSpaceGovernanceBar";
 import { BrowserTabIndexStrip } from "./BrowserTabIndexStrip";
 import {
   BrowserHistoryPopover,
@@ -1758,6 +1759,7 @@ export function BrowserSpacesHub({
         </div>
 
         <div className="ego-hub-right">
+          <BrowserSpaceGovernanceBar compact onCleaned={(msg) => toast(msg)} />
           {showSearch ? (
             <div className="bhub-search-wrap">
               <span className="bhub-search-icon" aria-hidden="true">

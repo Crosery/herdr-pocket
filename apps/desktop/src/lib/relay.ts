@@ -30,12 +30,17 @@ import {
 } from "./direct";
 import { computeNativeUdpTransientStallBackoffMs, isWanUdpDirectLinkKind, resolveDirectHttpEndpoint, shouldResetNativeUdpBackoffOnRecovery, shouldSuppressNativeUdpForStall, shouldSuppressWebRtcForHairpin } from "./directNativeP2p";
 import {
-  MAX_SEEN_NOTICE_IDS, OPTIONAL_PROBE_RPC_METHODS, computeFastSessionBindRetryDelayMs, executeSessionStreamCatchup,
-  isCacheableUnsupportedProbeMethod, loadPersistedSeenNotices, savePersistedSeenNotices,
+  MAX_SEEN_NOTICE_IDS, OPTIONAL_PROBE_RPC_METHODS, buildSyncWsConnectPlan,
+  computeFastSessionBindRetryDelayMs, executeSessionStreamCatchup,
+  isCacheableUnsupportedProbeMethod, isServerMarkedLegacyWsAuth, loadPersistedSeenNotices,
+  requestRelayStreamTicket, resolveAsyncWsConnectPlan, savePersistedSeenNotices,
   shouldPreserveLocalDirectOnRemoteAuthFailure, shouldScheduleDesktopFastBindRetry, wsUrlFor,
+  type RelayWsConnectPlan,
 } from "./sessionSyncRouting";
+import { formatOptionalMs } from "./globalErrorDedup";
 export {
-  OPTIONAL_PROBE_RPC_METHODS, isCacheableUnsupportedProbeMethod, shouldPreserveLocalDirectOnRemoteAuthFailure, wsUrlFor,
+  OPTIONAL_PROBE_RPC_METHODS, buildSyncWsConnectPlan, isCacheableUnsupportedProbeMethod,
+  resolveAsyncWsConnectPlan, shouldPreserveLocalDirectOnRemoteAuthFailure, wsUrlFor,
 };
 import {
   DIRECT_STALL_BACKOFF_MAX_MS, PORTAL_DIRECT_REPROBE_COOLDOWN_MS, RELAY_FAILOVER_LONG_RPC_MIN_TIMEOUT_MS,
@@ -699,6 +704,9 @@ class SocketClient {
   private readonly localOnly: boolean;
   private remoteAuthPaused = false;
   private welcomed = false;
+  private wsAuthMode: RelayWsConnectPlan["authMode"] = "token_subprotocol";
+  private prefetchedWsTicket: string | null = null;
+  private notifyGen = 0;
   private pausedHiddenReplace = false;
   private seenNoticeIds: Set<string> = loadPersistedSeenNotices().ids;
   private lastSeenNoticeTs: number = loadPersistedSeenNotices().lastTs;
@@ -812,7 +820,11 @@ class SocketClient {
     logger.info("relay", `connecting to ${this.server} (attempt ${this.attempt})`);
     let ws: WebSocket;
     try {
-      ws = new WebSocket(wsUrlFor(this.server, "/v1/ws", this.token));
+      const ticket = this.prefetchedWsTicket;
+      this.prefetchedWsTicket = null;
+      const plan = buildSyncWsConnectPlan(this.server, "/v1/ws", this.token, { prefetchedTicket: ticket });
+      this.wsAuthMode = plan.authMode;
+      ws = plan.protocols ? new WebSocket(plan.url, plan.protocols) : new WebSocket(plan.url);
       ws.binaryType = "arraybuffer";
     } catch (err) {
       // Without this the retry chain would end here: no socket, so no close event, no next try.
@@ -845,6 +857,21 @@ class SocketClient {
     };
     ws.onclose = (ev) => {
       if (this.ws !== ws) return;
+      if (
+        !this.welcomed &&
+        this.wsAuthMode !== "legacy_query" &&
+        ev.code !== 4001 &&
+        ev.code !== 4401 &&
+        !isServerMarkedLegacyWsAuth(this.server)
+      ) {
+        const probeServer = this.server;
+        const probeToken = this.token;
+        void requestRelayStreamTicket(probeServer, probeToken, "ws").then((res) => {
+          if (!this.closed && this.server === probeServer && res.ok) {
+            this.prefetchedWsTicket = res.ticket;
+          }
+        });
+      }
       this.dropSocket(`socket closed (code ${ev.code}${ev.reason ? `, ${ev.reason}` : ""})`, ev.code);
     };
   }
@@ -1196,6 +1223,8 @@ class SocketClient {
 
   private openNotify(): void {
     this.clearNotifyRetry();
+    this.notifyGen += 1;
+    const gen = this.notifyGen;
     if (this.closed || liveStore.get().link === "unauthorized" || !settingsStore.get().notifications) return;
     if (this.notifyWs) {
       const stale = this.notifyWs;
@@ -1207,54 +1236,59 @@ class SocketClient {
         // already closing
       }
     }
-    let ws: WebSocket;
-    try {
-      const sinceTs = Math.max(Date.now(), this.lastSeenNoticeTs);
-      ws = new WebSocket(wsUrlFor(this.server, `/v1/notify?since=${sinceTs}`, this.token));
-    } catch (err) {
-      logger.warn("relay", `cannot open the notification socket: ${String(err)}`);
-      this.notifyRetryTimer = setTimeout(() => {
-        this.notifyRetryTimer = null;
-        if (!this.closed && !this.notifyWs && liveStore.get().link !== "unauthorized") this.openNotify();
-      }, 5000);
-      return;
-    }
-    this.notifyWs = ws;
-    ws.onmessage = (ev) => {
-      if (this.notifyWs !== ws || this.closed) return;
-      if (typeof ev.data !== "string") return;
+    const sinceTs = Math.max(Date.now(), this.lastSeenNoticeTs);
+    const notifyPath = `/v1/notify?since=${sinceTs}`;
+    void resolveAsyncWsConnectPlan(this.server, notifyPath, this.token, "notify").then((plan) => {
+      if (this.closed || this.notifyGen !== gen || liveStore.get().link === "unauthorized" || !settingsStore.get().notifications) return;
+      if (plan.unauthorized) return;
+      let ws: WebSocket;
       try {
-        const msg = JSON.parse(ev.data) as {
-          type?: string;
-          notice?: RelayNoticePayload;
-        } | null;
-        if (!msg || typeof msg !== "object") return;
-        if (msg.type === "notice" && msg.notice && !this.seenNoticeIds.has(msg.notice.id)) {
-          this.seenNoticeIds.add(msg.notice.id);
-          if (this.seenNoticeIds.size > MAX_SEEN_NOTICE_IDS) {
-            const first = this.seenNoticeIds.values().next().value;
-            if (first) this.seenNoticeIds.delete(first);
-          }
-          const noticeTs = typeof msg.notice.ts === "number" && Number.isFinite(msg.notice.ts) ? msg.notice.ts : Date.now();
-          this.lastSeenNoticeTs = Math.max(this.lastSeenNoticeTs, noticeTs, Date.now());
-          savePersistedSeenNotices(this.seenNoticeIds, this.lastSeenNoticeTs);
-          void dispatchRelayNoticeNotification(msg.notice);
-        }
-      } catch {
-        // ignore
-      }
-    };
-    ws.onclose = () => {
-      if (this.notifyWs !== ws) return;
-      this.notifyWs = null;
-      if (!this.closed && liveStore.get().link !== "unauthorized" && settingsStore.get().notifications) {
-        this.clearNotifyRetry();
+        ws = plan.protocols ? new WebSocket(plan.url, plan.protocols) : new WebSocket(plan.url);
+      } catch (err) {
+        logger.warn("relay", `cannot open the notification socket: ${String(err)}`);
         this.notifyRetryTimer = setTimeout(() => {
           this.notifyRetryTimer = null;
-          this.openNotify();
+          if (!this.closed && !this.notifyWs && liveStore.get().link !== "unauthorized") this.openNotify();
         }, 5000);
+        return;
       }
-    };
+      this.notifyWs = ws;
+      ws.onmessage = (ev) => {
+        if (this.notifyWs !== ws || this.closed) return;
+        if (typeof ev.data !== "string") return;
+        try {
+          const msg = JSON.parse(ev.data) as {
+            type?: string;
+            notice?: RelayNoticePayload;
+          } | null;
+          if (!msg || typeof msg !== "object") return;
+          if (msg.type === "notice" && msg.notice && !this.seenNoticeIds.has(msg.notice.id)) {
+            this.seenNoticeIds.add(msg.notice.id);
+            if (this.seenNoticeIds.size > MAX_SEEN_NOTICE_IDS) {
+              const first = this.seenNoticeIds.values().next().value;
+              if (first) this.seenNoticeIds.delete(first);
+            }
+            const noticeTs = typeof msg.notice.ts === "number" && Number.isFinite(msg.notice.ts) ? msg.notice.ts : Date.now();
+            this.lastSeenNoticeTs = Math.max(this.lastSeenNoticeTs, noticeTs, Date.now());
+            savePersistedSeenNotices(this.seenNoticeIds, this.lastSeenNoticeTs);
+            void dispatchRelayNoticeNotification(msg.notice);
+          }
+        } catch {
+          // ignore
+        }
+      };
+      ws.onclose = () => {
+        if (this.notifyWs !== ws) return;
+        this.notifyWs = null;
+        if (!this.closed && liveStore.get().link !== "unauthorized" && settingsStore.get().notifications) {
+          this.clearNotifyRetry();
+          this.notifyRetryTimer = setTimeout(() => {
+            this.notifyRetryTimer = null;
+            this.openNotify();
+          }, 5000);
+        }
+      };
+    });
   }
 
   private onFrame(f: ServerFrame): void {
@@ -1759,14 +1793,14 @@ class SocketClient {
       const reason = `proxy-hairpin:${probe.hairpinReason ?? "detected"}`;
       logger.warn(
         "link",
-        `webrtc proxy hairpin detected for ${to} (${reason}, p95=${probe.p95Ms ?? "n/a"}ms, relayRtt=${relayRtt ?? "n/a"}ms); evicting link with hairpin backoff`,
+        `webrtc proxy hairpin detected for ${to} (${reason}, p95=${formatOptionalMs(probe.p95Ms)}, relayRtt=${formatOptionalMs(relayRtt)}); evicting link with hairpin backoff`,
       );
       if (this.ws?.readyState === WebSocket.OPEN) this.rehome(to, false);
       link.evictForStall(reason);
     } else if (probe.transportFailed) {
       logger.warn(
         "link",
-        `webrtc burst probe transport failed for ${to} (loss=${(probe.lossRate * 100).toFixed(1)}%, p95=${probe.p95Ms ?? "n/a"}ms, relayRtt=${relayRtt ?? "n/a"}ms); evicting broken link with stall backoff`,
+        `webrtc burst probe transport failed for ${to} (loss=${(probe.lossRate * 100).toFixed(1)}%, p95=${formatOptionalMs(probe.p95Ms)}, relayRtt=${formatOptionalMs(relayRtt)}); evicting broken link with stall backoff`,
       );
       if (this.ws?.readyState === WebSocket.OPEN) {
         this.rehome(to, false);
@@ -1776,7 +1810,7 @@ class SocketClient {
       const portalEligible = link.canHostStream("portal", relayRtt);
       logger.info(
         "link",
-        `webrtc burst probe healthy but slower than relay for ${to} (loss=${(probe.lossRate * 100).toFixed(1)}%, p95=${probe.p95Ms ?? "n/a"}ms, relayRtt=${relayRtt ?? "n/a"}ms); ${portalEligible ? "routing portal media over P2P while keeping non-portal streams on relay" : "keeping streams on relay"}`,
+        `webrtc burst probe healthy but slower than relay for ${to} (loss=${(probe.lossRate * 100).toFixed(1)}%, p95=${formatOptionalMs(probe.p95Ms)}, relayRtt=${formatOptionalMs(relayRtt)}); ${portalEligible ? "routing portal media over P2P while keeping non-portal streams on relay" : "keeping streams on relay"}`,
       );
       if (this.ws?.readyState === WebSocket.OPEN || portalEligible) {
         this.rehome(to, true);
@@ -2339,7 +2373,10 @@ class SocketClient {
       if (!t) this.directTry.set(link.to, state);
       const evictedAt = Date.now();
       const { backoffMs: udpBackoffMs, effectiveEvictions } = computeNativeUdpTransientStallBackoffMs({
-        evictions: (state.nativeUdpStallEvictions ?? 0) + 1, connectedDurationMs: link.connectedDurationMs, hasProvenHealthyTraffic: Boolean(link.hasProvenHealthyTraffic),
+        evictions: (state.nativeUdpStallEvictions ?? 0) + 1,
+        connectedDurationMs: link.connectedDurationMs,
+        hasProvenHealthyTraffic: Boolean(link.hasProvenHealthyTraffic),
+        recentStallEvictGapMs: state.lastStallEvictAt > 0 ? evictedAt - state.lastStallEvictAt : undefined,
       });
       state.nativeUdpStallEvictions = effectiveEvictions; state.nativeUdpBlockedUntil = evictedAt + udpBackoffMs; state.lastStallEvictAt = evictedAt;
       logger.warn("link", `native-udp-p2p evicted for stall (${link.to}), suppressing UDP for ${Math.round(udpBackoffMs / 1000)}s and allowing WebRTC fallback`);
