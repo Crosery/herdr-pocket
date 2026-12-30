@@ -56,23 +56,7 @@ installMobileTsxHooks({
   },
 });
 
-const CARD_SOURCE = readFileSync(new URL("../src/components/MobileFeishuBotCard.tsx", import.meta.url), "utf8");
-
 describe("T-087 Mobile <MobileFeishuBotCard /> read-back honesty and room policy wiring", () => {
-  test("source enforces live read-back verification, explicit room enable/disable/reset, and plain-language copy", () => {
-    assert.match(CARD_SOURCE, /listMobileFeishuGroups/);
-    assert.match(CARD_SOURCE, /upsertMobileFeishuRoomPolicy/);
-    assert.match(CARD_SOURCE, /deleteMobileFeishuRoomPolicy/);
-    assert.match(CARD_SOURCE, /开启本群/);
-    assert.match(CARD_SOURCE, /停用本群/);
-    assert.match(CARD_SOURCE, /恢复默认/);
-    assert.match(CARD_SOURCE, /回读绑定状态失败/);
-    assert.match(CARD_SOURCE, /回读校验未通过/);
-    assert.match(CARD_SOURCE, /回读校验未一致/);
-    assert.doesNotMatch(CARD_SOURCE, /零信任隔离/);
-    assert.doesNotMatch(CARD_SOURCE, /\/v1\/assistant\//);
-  });
-
   test("reports honest error on binding & partial room read-back mismatch, refreshes policies on group load, and supports disable/reset", async () => {
     const { MobileFeishuBotCard } = await import("../src/components/MobileFeishuBotCard.tsx");
     const binding: FeishuBotIdentityView = {

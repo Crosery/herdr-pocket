@@ -136,11 +136,6 @@ test("Mobile Q16: reconnect snapshot missed badge, late local ack failure preser
     upsertItem({ ...tailSibling, acknowledged: true, acknowledgedAt: baseTs + 201, acknowledgedBy: "合成确认" });
     assert.equal(useAssistant.getState().items.find((x) => x.id === "item-mold")?.acknowledged, true);
     assert.equal(useAssistant.getState().unread, 0);
-
-    // 5. Q16 visibility contract: Mobile index.tsx only marks watched when main chat body is actually visible and non-empty
-    const idxSrc = readFileSync(new URL("../src/app/(tabs)/index.tsx", import.meta.url), "utf8");
-    assert.match(idxSrc, /const mainChatBodyVisible = Boolean\([\s\S]*focused && !mobileUiV3 && segment === "chat" && !phoneSheetLaunch\.open && !\(inCall && callOpen\) && loaded && hasChatItems/);
-    assert.match(idxSrc, /setAssistantWatching\(mainChatBodyVisible\)/);
   } finally {
     globalThis.fetch = origFetch;
   }

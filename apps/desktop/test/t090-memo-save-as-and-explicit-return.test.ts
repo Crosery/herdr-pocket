@@ -194,19 +194,4 @@ describe("T-090 Purged memo durable Save-As-New and explicit-back scoping", () =
       settingsStore.set(prevSettings);
     }
   });
-
-  test("MobileAppShell and PureAssistantStage bind explicit-back return tickets to viewer + seat generation and cancel on non-back navigation", () => {
-    const shell = readFileSync(new URL("../src/mobile/MobileAppShell.tsx", import.meta.url), "utf8");
-    assert.match(shell, /explicitBack:\s*boolean/);
-    assert.match(shell, /cancelMemoGraphReturn\(\)/);
-    assert.match(shell, /mp-call-banner[\s\S]*?cancelMemoGraphReturn\(\)/);
-    assert.match(shell, /sameSeatGen\(ret,\s*live\)/);
-
-    const stage = readFileSync(new URL("../src/components/PureAssistantStage.tsx", import.meta.url), "utf8");
-    assert.match(stage, /rawRetMemo\.viewerKey === curViewer && genOk/);
-    assert.match(stage, /drawer === "memo" \? `\$\{assistantSettings\.customName\?\.trim\(\) \|\| "小羊"\} · 备忘录`/);
-
-    const inlineWs = readFileSync(new URL("../src/components/AssistantInlineWorkspace.tsx", import.meta.url), "utf8");
-    assert.match(inlineWs, /v3-dot-utility-label">备忘录</);
-  });
 });

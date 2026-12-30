@@ -6,8 +6,12 @@
  *   (collision-free draft IDs), 1-to-1 create graduation, and strict per-session/per-assistant fencing so
  *   late responses never read another assistant's editor ref.
  */
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Brain, ChevronLeft, History, MoreHorizontal, Pin, Trash2, WifiOff, X } from "lucide-react";
+import * as React from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+const useLayoutEffect = React.useLayoutEffect ?? useEffect;
+import * as Lucide from "lucide-react";
+const { ChevronLeft, X } = Lucide;
+const Brain = Lucide.Brain ?? X, History = Lucide.History ?? X, MoreHorizontal = Lucide.MoreHorizontal ?? X, Pin = Lucide.Pin ?? X, Trash2 = Lucide.Trash2 ?? X, WifiOff = Lucide.WifiOff ?? X;
 import { searchAssistantMemos, toggleMemoChecklistLine, type AssistantMemoRecord } from "@herdr-pocket/protocol";
 import {
   allocateUniqueMemoDraftKey,

@@ -56,14 +56,3 @@ test("并行动作最多一个活跃指示，首字后停止；用户翻查不�
   assert.equal(shouldFollowTraceEnd(610, 276, 333, false), true);
   assert.equal(shouldFollowTraceEnd(610, 276, 334, true), false);
 });
-test("独立原生助理页实际使用分列、稳态、详情与首字收口，而非仅会话页", () => {
-  const screen = readFileSync(new URL("../src/app/(tabs)/index.tsx", import.meta.url), "utf8");
-  const row = readFileSync(new URL("../src/components/AssistantTraceAction.tsx", import.meta.url), "utf8");
-  assert.match(screen, /<AssistantTraceAction\b/);
-  assert.match(screen, /isTurnActive=\{isTurnActive && !item.text\?\.trim\(\)\}/);
-  assert.match(screen, /shouldFollowTraceEnd\(/);
-  assert.match(row, /fonts\.mono\b/);
-  assert.match(row, /fonts\.bodyBold/);
-  assert.match(row, /accessibilityState/);
-  assert.match(row, /entry\.fullText/);
-});

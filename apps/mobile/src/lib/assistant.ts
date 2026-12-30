@@ -350,7 +350,7 @@ export const useAssistantDraft = create<AssistantDraftStore>()((set, get) => {
   };
 });
 
-const OPTIMISTIC_ITEM_PREFIX = "opt-u-";
+const OPTIMISTIC_ITEM_PREFIX = OPTIMISTIC_ASSISTANT_ITEM_PREFIX;
 const DEFAULT_OPTIMISTIC_BUSY_LABEL = "正在思考";
 const CANONICAL_HISTORY_LIMIT = 200;
 const ASSISTANT_API_TIMEOUT_MS = 15_000;
@@ -999,12 +999,9 @@ useAssistantDraft.getState().syncScope(lastObservedServer, lastObservedDeviceId)
 useSettings.subscribe(() => {
   const { server: nextServer, deviceId: nextDeviceId } = useSettings.getState();
   if (nextServer !== lastObservedServer || nextDeviceId !== lastObservedDeviceId) {
-    const prevServer = lastObservedServer;
-    const prevDeviceId = lastObservedDeviceId;
     const serverChanged = nextServer !== lastObservedServer;
     lastObservedServer = nextServer; lastObservedDeviceId = nextDeviceId;
     syncMobileAssistantAttachmentScope(nextServer, nextDeviceId);
-    if (serverChanged && prevServer) useAssistantDraft.getState().discardScope(prevServer, prevDeviceId);
     useAssistantDraft.getState().syncScope(nextServer, nextDeviceId);
     if (serverChanged) { cancelPendingWarmSnapshotSave(); resetAssistantThreadFences("server-switch"); }
   }

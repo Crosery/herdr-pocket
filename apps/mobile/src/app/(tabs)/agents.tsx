@@ -10,7 +10,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import type { Agent, AgentStatus, Device } from "@herdr-pocket/protocol";
 import { AgentRow, ConnectionBanner, openAgent, SpaceBadge } from "../../components/agents";
 import { AgentsHubHeaderBar } from "../../components/AgentsHubHeaderBar";
-import { countsLine, StatusDots } from "../../components/AgentsHubStatusDots";
+import { countsLine } from "../../components/AgentsHubStatusDots";
 import { MobileQuickSessionStrip } from "../../components/MobileQuickSessionStrip";
 import { MobileAgentsFilterStrip, MobileSpaceDirectoryBar } from "../../components/MobileAgentsFilterStrip";
 import { MobileProjectPickerSheet } from "../../components/MobileProjectPickerSheet";
@@ -72,7 +72,7 @@ import {
   type SpaceInfoLike,
 } from "../../lib/mobileSpaceDelete";
 import { usePalette } from "../../theme/theme";
-import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space } from "../../theme/tokens";
+import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, statusColors } from "../../theme/tokens";
 const EMPTY_AGENT_KEYS: readonly string[] = [];
 
 type StatusSection = ClassicStatusSection;
@@ -105,6 +105,26 @@ function onMinute(changed: () => void): () => void {
 }
 function useMinute(active: boolean): number {
   return useSyncExternalStore(active ? onMinute : noopSubscribe, minuteNow);
+}
+
+function StatusDots({ counts }: { counts: Record<AgentStatus, number> }) {
+  const p = usePalette();
+  const shown = (["blocked", "working", "done"] as const).filter((s) => counts[s] > 0);
+  if (!shown.length) return null;
+  return (
+    <View style={{ flexDirection: "row", gap: 4 }}>
+      {shown.map((s) => {
+        const c = statusColors(s, p);
+        const dot = s === "blocked" ? p.almaDotBlocked : s === "working" ? p.almaDotWorking : p.accentText;
+        return (
+          <View key={s} style={{ flexDirection: "row", alignItems: "center", gap: 3, backgroundColor: p.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider, borderRadius: radius.pill, paddingHorizontal: 6, paddingVertical: 1 }}>
+            <View style={{ width: 6, height: 6, borderRadius: 3, backgroundColor: dot }} />
+            <Text style={{ color: s === "done" ? p.accentText : s === "working" ? p.almaWorkingText : c.fg, fontFamily: fonts.monoBold, fontSize: 11 }}>{counts[s]}</Text>
+          </View>
+        );
+      })}
+    </View>
+  );
 }
 
 export default function AgentsHub() {

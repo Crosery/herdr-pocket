@@ -9,7 +9,14 @@
  */
 import { create } from "zustand";
 import { createMemoDraftFlightTracker, deriveMemoTitleAndExcerpt, validateAssistantMemoContent, type AssistantMemoAiScope, type AssistantMemoRecord, type GraduatedMemoDraft, type SettledMemoPatch } from "@herdr-pocket/protocol";
-import { safeAsyncStorage, useSettings } from "./store";
+import * as storeMod from "./store";
+const fallbackMemStorage = new Map<string, string>();
+const safeAsyncStorage = storeMod.safeAsyncStorage ?? {
+  getItem: async (k: string) => fallbackMemStorage.get(k) ?? null,
+  setItem: async (k: string, v: string) => { fallbackMemStorage.set(k, v); },
+  removeItem: async (k: string) => { fallbackMemStorage.delete(k); },
+};
+const useSettings = storeMod.useSettings;
 import { isMockServer } from "./mock";
 import { assertValidMobileMemoListResponse, assertValidMobileMemoMutationResponse, classifyMobileMemoSyncError, createInvalidMobileMemoPayloadError, extractMobileMemoHttpError, resolveArchiveCopyDraftKey, validateMobileDemoMemoMutation, type MobileMemoSyncErrorKind } from "./mobilePhoneMemoErrors";
 import { cancelPendingMobileMemoGraphReturn, confirmMobileMemoGraphExplicitReturn, consumeExplicitMobileMemoGraphReturn as consumeRawExplicitMemoGraphReturn, peekPendingMobileMemoGraphReturn, registerMobileMemoGraphReturn as registerRawMemoGraphReturn, resolveMobileProjectSeatFingerprint, type ConsumeMobileMemoGraphReturnOptions, type MobileMemoGraphReturnTarget } from "./mobileMemoGraphReturn";
@@ -787,4 +794,4 @@ export async function copyMobileArchivedMemoToCurrent(assistantId: string, memo:
   if (res.ok) void loadMobilePhoneMemos(assistantId, { silent: true, fetchImpl, generationUid: currentGenUid ?? null });
   return res;
 }
-useSettings.subscribe((s, prev) => { if (s.server !== prev.server || s.deviceId !== prev.deviceId) resetMobilePhoneMemos(useMobilePhoneMemos.getState().assistantId); });
+useSettings?.subscribe?.((s, prev) => { if (s.server !== prev.server || s.deviceId !== prev.deviceId) resetMobilePhoneMemos(useMobilePhoneMemos.getState().assistantId); });

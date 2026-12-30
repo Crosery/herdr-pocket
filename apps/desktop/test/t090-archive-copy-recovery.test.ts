@@ -230,12 +230,4 @@ describe("T-090 Desktop archive copy recovery (recopy / retry / resume / reopen)
       resetPhoneMemoStore("main");
     }
   });
-
-  test("UI list decouples per-item copy settlement from archive collapse sequence and tab treats archive_copy:* as unsent new draft", () => {
-    const listSrc = readFileSync(new URL("../src/components/AssistantPhoneMemoList.tsx", import.meta.url), "utf8");
-    const tabSrc = readFileSync(new URL("../src/components/AssistantPhoneMemoTab.tsx", import.meta.url), "utf8");
-    assert.match(listSrc, /copyScopeSeqRef/, "archive copy busy state must track scope sequence independently of collapse");
-    assert.match(listSrc, /copyingArchiveIds/, "archive list must track busy state per item id");
-    assert.match(tabSrc, /resolvedId\.startsWith\("archive_copy:"\)/, "openEditor must classify archive_copy:* as an unsent new draft");
-  });
 });

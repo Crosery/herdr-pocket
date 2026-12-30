@@ -108,7 +108,7 @@ function setupRecoveryFixture(t: TestContext, clock?: { now: number }) {
 }
 
 test("adoptCrashCuts accepts open tail events stamped while async tail probe is in flight", async t => {
-  const clock = { now: Date.UTC(2026, 11, 16, 13, 40, 0) };
+  const clock = { now: Date.now() };
   const f = setupRecoveryFixture(t, clock);
 
   f.deps.readSessionTailEvents = async session => {
@@ -123,7 +123,7 @@ test("adoptCrashCuts accepts open tail events stamped while async tail probe is 
 });
 
 test("adoptCrashCuts still rejects future-dated events strictly beyond post-read clock", async t => {
-  const clock = { now: Date.UTC(2026, 11, 16, 13, 40, 0) };
+  const clock = { now: Date.now() };
   const f = setupRecoveryFixture(t, clock);
 
   f.deps.readSessionTailEvents = async session => {
@@ -137,7 +137,7 @@ test("adoptCrashCuts still rejects future-dated events strictly beyond post-read
 });
 
 test("adoptCrashCuts preserves exact 20-minute lower bound at pass start even when async read takes time", async t => {
-  const clock = { now: Date.UTC(2026, 11, 16, 13, 40, 0) };
+  const clock = { now: Date.now() };
   const passStart = clock.now;
   const f = setupRecoveryFixture(t, clock);
 
@@ -152,7 +152,7 @@ test("adoptCrashCuts preserves exact 20-minute lower bound at pass start even wh
 });
 
 test("adoptCrashCuts rejects events 1ms older than the 20-minute window at pass start", async t => {
-  const clock = { now: Date.UTC(2026, 11, 16, 13, 40, 0) };
+  const clock = { now: Date.now() };
   const passStart = clock.now;
   const f = setupRecoveryFixture(t, clock);
 

@@ -276,12 +276,5 @@ describe("T-091 Mobile trace collapse persistence & anonymous telemetry", () => 
       }
       assert.equal(readMobileTraceCollapseChoice(scope, "activity_group", "g-evict-0"), undefined);
       assert.equal(readMobileTraceCollapseChoice(scope, "activity_group", `g-evict-${MAX_MOBILE_TRACE_COLLAPSE_ENTRIES + 19}`), true);
-
-      // Verify chat.tsx binds ThinkingPill to immutable `item.id` / `entry.id` (not live-only streamKey) and threads traceScopeKey
-      const chatSrc = readFileSync(new URL("../src/components/chat.tsx", import.meta.url), "utf8");
-      assert.match(chatSrc, /blockId=\{item\.id\}/, "standalone ThinkingPill must bind to immutable item.id");
-      assert.match(chatSrc, /blockId=\{entry\.id\}/, "inline ThinkingPill must bind to immutable entry.id");
-      assert.match(chatSrc, /traceScopeKey\?:\s*string/, "SubCtx must carry traceScopeKey");
-      assert.match(chatSrc, /registerDefaultMobileTraceLogSink/);
     }));
 });

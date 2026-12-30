@@ -993,11 +993,6 @@ function awaitWithAbortSignal(promise: Promise<void>, signal?: AbortSignal): Pro
   });
 }
 
-async function fetchAssistantStateAbortable(server: string, token: string | undefined, controller: AbortController, timeoutMs = ASSISTANT_API_TIMEOUT_MS): Promise<AssistantState> {
-  return restRequest<AssistantState>(server, "/v1/assistant", { method: "GET", token, timeoutMs, signal: controller.signal });
-}
-void fetchAssistantStateAbortable;
-
 export async function loadAssistant(opts: LoadAssistantOptions = {}): Promise<void> {
   if (opts.signal?.aborted) return;
   const server = settingsStore.get().server;

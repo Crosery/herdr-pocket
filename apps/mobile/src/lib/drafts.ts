@@ -9,6 +9,7 @@ const MAX_PERSISTED_DRAFT_ATTACHMENTS_CHARS = 512_000;
 export const DRAFT_FLUSH_DEBOUNCE_MS = 350;
 const textMap = new Map<string, string>();
 const picturesMap = new Map<string, Attachment[]>();
+let lastPersistedAttJson = "{}";
 const touchedBeforeHydrate = new Set<string>();
 let dirtyBeforeHydrate = false;
 let hydrated = false;
@@ -34,10 +35,14 @@ function flushTextStorageNow(): Promise<void> {
     const slim = attEntries.map(([k, list]) => [k, list.map((a) => (a.data && a.data.length > 64_000 ? { ...a, data: "" } : a))]);
     attJson = JSON.stringify(Object.fromEntries(slim));
   }
-  return Promise.all([
+  const writes: Promise<unknown>[] = [
     AsyncStorage.setItem(DRAFT_KEY, JSON.stringify(obj)).catch(() => {}),
-    AsyncStorage.setItem(DRAFT_ATTACHMENTS_KEY, attJson).catch(() => {}),
-  ]).then(() => {});
+  ];
+  if (attJson !== lastPersistedAttJson) {
+    lastPersistedAttJson = attJson;
+    writes.push(AsyncStorage.setItem(DRAFT_ATTACHMENTS_KEY, attJson).catch(() => {}));
+  }
+  return Promise.all(writes).then(() => {});
 }
 
 function scheduleFlushTextStorage(): void {
@@ -148,6 +153,7 @@ export function clearAllMobileDrafts(): void {
   if (flushTimer !== null) { clearTimeout(flushTimer); flushTimer = null; }
   textMap.clear();
   picturesMap.clear();
+  lastPersistedAttJson = "{}";
   touchedBeforeHydrate.clear();
   dirtyBeforeHydrate = false;
   void AsyncStorage.removeItem(DRAFT_KEY).catch(() => {});

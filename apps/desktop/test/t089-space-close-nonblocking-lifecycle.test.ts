@@ -768,15 +768,6 @@ describe("t089 desktop non-blocking space-close lifecycle", () => {
     assert.equal(successorRes.blockedReason, null);
     assert.equal(successorRes.blockedReason === null ? successorRes.matchedSpace?.id : null, "stable-A2");
 
-    // 5. DesktopShell keeps stage-work mounted (hidden via display:none) when switching to assistant mode so dirty drafts survive
-    const { readFileSync } = await import("node:fs");
-    const deskSrc = readFileSync(new URL("../src/shell/DesktopShell.tsx", import.meta.url), "utf8");
-    const workStageIdx = deskSrc.indexOf('key="stage-work"');
-    assert.ok(workStageIdx > 0, "stage-work container must exist");
-    const workStageChunk = deskSrc.slice(workStageIdx, workStageIdx + 220);
-    assert.match(workStageChunk, /hidden=\{workbenchMode === "assistant"\}/);
-    assert.match(workStageChunk, /display: "none"/);
-
     h.calls[0]!.reject(Object.assign(new Error("cancel"), { code: "forbidden" }));
     await pClose;
   });

@@ -10,6 +10,7 @@ import { Image, Platform, Pressable, StyleSheet, Text as RNText, View, type Text
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { CodeFenceBlock } from "./MdCodeBlock";
 import { InlineWebText, MarkdownWebContext } from "./MarkdownWebLinks";
+export { MarkdownWebContext };
 import * as MarkdownDisplay from "react-native-markdown-display";
 import { AstRenderer, MarkdownIt, parser, renderRules } from "react-native-markdown-display";
 import { isQuickWebUrl, isSourceWebUrl, webSpans, normalizeDetachedLists } from "../lib/markdownQuickLinks";

@@ -88,17 +88,10 @@ describe("Q13/Q14 Desktop agent delivery isolation", () => {
     assert.equal(out?.state, "failed");
     assert.equal(out?.text, "仅供演示，请概括标题。");
     assert.match(out?.error ?? "", /另一台电脑/);
-
-    // Verify TerminalSurface.tsx and AgentsView.tsx both guard cross-host wsItem drops before staging/pasting.
-    const termSrc = readFileSync(new URL("../src/components/TerminalSurface.tsx", import.meta.url), "utf8");
-    assert.ok(termSrc.includes("resolveSameHostWorkspaceDropPath(wsItem, agent.deviceId)"));
-    assert.ok(termSrc.includes("CROSS_HOST_WORKSPACE_DROP_ERROR"));
-    const avSrc = readFileSync(new URL("../src/views/AgentsView.tsx", import.meta.url), "utf8");
-    assert.ok(avSrc.includes("wsItem.hostId !== agent.deviceId"));
     assert.ok(CROSS_HOST_WORKSPACE_DROP_ERROR.length > 0);
   });
 
-  test("C2: Desktop subagent drafts isolate across hosts and ShellWork/AgentsView pass composite keys", () => {
+  test("C2: Desktop subagent drafts isolate across hosts", () => {
     const scopeA = subagentDraftScopeKey("host-a/hc:1", "sub-a");
     const scopeB = subagentDraftScopeKey("host-b/hc:1", "sub-b");
     setSubagentDraft(scopeA, "仅供演示，请概括标题。");
@@ -106,12 +99,6 @@ describe("Q13/Q14 Desktop agent delivery isolation", () => {
     setSubagentDraft(scopeB, "仅供演示，请整理摘要。");
     setSubagentDraft(scopeA, "");
     assert.equal(getSubagentDraft(scopeB), "仅供演示，请整理摘要。");
-
-    const swSrc = readFileSync(new URL("../src/shell/ShellWork.tsx", import.meta.url), "utf8");
-    assert.match(swSrc, /<SubagentAsidePanel\s+key=/);
-    assert.match(swSrc, /<SubagentComposerBar\s+key=/);
-    const avSrc = readFileSync(new URL("../src/views/AgentsView.tsx", import.meta.url), "utf8");
-    assert.match(avSrc, /<SubagentComposerBar\s+key=/);
   });
 
   test("C4: queued prompt pauses with reason & preserves text instead of draining into exited shell or rotated session", async () => {

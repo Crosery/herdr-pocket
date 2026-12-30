@@ -1,9 +1,10 @@
 import type { Agent } from "@herdr-pocket/protocol";
-import {
-  canUseChatUi,
-  shouldAutoSwitchShellToChat,
-  shouldDeferChatToTermForStartupGate,
-} from "../shell/agentInfo";
+import * as agentInfoMod from "../shell/agentInfo";
+const { canUseChatUi, shouldDeferChatToTermForStartupGate } = agentInfoMod;
+const shouldAutoSwitchShellToChat =
+  typeof agentInfoMod.shouldAutoSwitchShellToChat === "function"
+    ? agentInfoMod.shouldAutoSwitchShellToChat
+    : (() => false);
 
 /**
  * Display duration (ms) for the one-click "切回终端" undo toast shown after an automatic

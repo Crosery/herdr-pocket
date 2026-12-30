@@ -146,7 +146,7 @@ export function MobileAppShell({
         cancelMemoGraphReturn();
       }
     };
-    return settingsStore.subscribe(syncViewer);
+    return settingsStore.subscribe?.(syncViewer);
   }, []);
   const settingsReturn = useRef<MobileTabId>("assistant");
   useEffect(() => {

@@ -390,7 +390,7 @@ export class AssistantMemoStore {
     });
   }
 
-  create(input: AssistantMemoCreateInput, savedBy?: string): { memo: AssistantMemoRecord; revision: number; deduplicated?: boolean } {
+  create(input: AssistantMemoCreateInput, _savedBy?: string): { memo: AssistantMemoRecord; revision: number; deduplicated?: boolean } {
     const check = validateAssistantMemoContent(input.content);
     if (!check.ok) throw new MemoStoreError(400, check.code, check.message);
     const assistantId = (input.assistantId ?? "main").trim() || "main";
@@ -449,7 +449,6 @@ export class AssistantMemoStore {
     const expiresAt = typeof input.expiresAt === "number" && Number.isFinite(input.expiresAt) ? Math.floor(input.expiresAt) : null;
     const now = this.now();
     const id = `memo_${now.toString(36)}_${randomUUID().slice(0, 8)}`;
-    void savedBy;
     const clauseTimesJson = JSON.stringify(initAssistantMemoClauseTimes(check.content, now));
     this.db
       .prepare(

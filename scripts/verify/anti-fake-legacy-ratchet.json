@@ -297,7 +297,6 @@
     "apps/desktop/src/components/UpdatePrompt.tsx": 1,
     "apps/desktop/src/lib/accountRegistryStore.ts": 1,
     "apps/desktop/src/lib/useBrowserParityController.ts": 1,
-    "apps/desktop/src/shell/ShellWork.tsx": 14,
     "apps/desktop/src/views/AssistantView.tsx": 2,
     "apps/desktop/src/views/TaskBoardView.tsx": 1,
     "apps/desktop/src/views/WorkbenchView.tsx": 3,

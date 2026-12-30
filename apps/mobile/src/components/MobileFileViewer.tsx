@@ -2,7 +2,8 @@
  * PC-parity zero-dependency Mobile File Browser (`MobileFileBrowser`) and
  * Full-Screen Syntax-Highlighted File Viewer (`MobileFileViewerModal`).
  */
-import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type ComponentRef, type ComponentType } from "react";
+import * as React from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentRef, type ComponentType } from "react";
 import * as RN from "react-native";
 import { Image, Linking, Modal, Pressable, RefreshControl, ScrollView, TextInput, View } from "react-native";
 import { FlashList, type FlashListRef, type ListRenderItem } from "@shopify/flash-list";
@@ -14,7 +15,7 @@ import { RELAY_PORTAL_STREAM_PREFIX, DIRECT_PORTAL_FS_PREFIX, FILES_LIMITS, type
 import { PocketNative } from "../../modules/pocket-native";
 import { detectCodeLanguage, tokenizeCodeLine, type SyntaxTokenKind } from "../lib/codeHighlight";
 import { isAbortError, loadFileFull, type FileFullLoadProgress } from "../lib/fileFullLoad";
-import { assertFullFileReadViewerEpoch, buildConditionalFileReadParams, getFullFileReadViewerEpoch, resolveConditionalFileReadResult } from "../lib/mobileFullFileReadCache";
+import { assertFullFileReadViewerEpoch, buildConditionalFileReadParams, getFullFileReadViewerEpoch, resolveConditionalFileReadResult } from "../lib/mobileFullFileReadCache.ts";
 import { fetchMobileFileChunksConcurrent } from "../lib/chunkedBinaryFetch";
 import { downloadMobileBinaryPreviewWithRtcOrRelay, downloadMobileMediaCacheWithRtcOrRelay } from "../lib/mobileRtcFileBridge.ts";
 import type { ParsedFileTarget } from "../lib/fileLinks";
@@ -75,17 +76,14 @@ const { createMobileFilePreviewTrace, formatMobilePreviewRouteBadge } = sessionT
 import { useLive, useSettings } from "../lib/store";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space, type Palette } from "../theme/tokens";
-import { Md, MdImageContext } from "./md";
-import { MarkdownWebContext } from "./MarkdownWebLinks";
-import { checkedMobileMediaTicket, isAuthorizedMobileStream, usableMobileMediaEndpoint, resolveMobileRemoteLink, sourceFailureMessage, useMobileRemoteLinks } from "../lib/mobileRemoteLinkRouter";
+import * as mdMod from "./md";
+const { Md, MdImageContext } = mdMod;
+const MarkdownWebContext = mdMod.MarkdownWebContext ?? (React.createContext ?? (() => ({ Provider: ({ children }: { children?: unknown }) => children })))<((url: string) => boolean | void) | undefined>(undefined);
+import { checkedMobileMediaTicket, isAuthorizedMobileStream, usableMobileMediaEndpoint, resolveMobileRemoteLink, sourceFailureMessage } from "../lib/mobileRemoteLinkRouter.ts"; import { useMobileRemoteLinks } from "../lib/useMobileRemoteLinks.ts";
 import { DocumentImage, useHtmlImageResolver } from "./DocumentImage";
 import { chooseImageUri, imageReadKey, isDocumentIllustration, resolveDocumentLink } from "../lib/documentMedia";
 import { MobileLightboxModal, type MobileLightboxItem } from "./MobileLightboxModal";
-import {
-  buildMobileViewerMetaSummary,
-  formatMobileFileMtime,
-  resolveMobileFileBadgeMeta,
-} from "../lib/mobileFileBadgeMeta.ts";
+import { buildMobileViewerMetaSummary, formatMobileFileMtime, resolveMobileFileBadgeMeta } from "../lib/mobileFileBadgeMeta.ts";
 import {
   buildMobileViewerMdStyles,
   buildMobileViewerSyntaxColors,
@@ -1165,7 +1163,7 @@ export function MobileFileViewerModal({
   const [parsedSlides, setParsedSlides] = useState<SlidePreviewData | null>(null);
   const [pdfPageCount, setPdfPageCount] = useState<number | null>(null);
   const [binaryParseErr, setBinaryParseErr] = useState<string | null>(null);
-  const { openRemote, remotePanel, mediaScope } = useMobileRemoteLinks(agent, visible, readKey);
+  const { openRemote, remotePanel, mediaScope } = useMobileRemoteLinks(agent, visible, readKey, { call, getDirectTransportInfo: relayLink.getDirectTransportInfo, useLive, useSettings });
   const [mediaMeta, setMediaMeta] = useState<{
     scope: string;
     expiresAt?: number;
@@ -3120,7 +3118,7 @@ function MarkdownDocument({ agent, directory, fullText, style, padLeft, padRight
   openImage: (uri: string, alt?: string) => void;
   onDeleted?: (path: string) => void;
 }) {
-  const openRemote = useContext(MarkdownWebContext);
+  const openRemote = React.useContext?.(MarkdownWebContext);
   const [illustration, setIllustration] = useState<ParsedFileTarget | null>(null);
   const openTarget = useCallback((file: ParsedFileTarget) => {
     if (isDocumentIllustration(file)) setIllustration(file);

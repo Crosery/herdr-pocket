@@ -1,6 +1,6 @@
 import { firstReplyFrame } from "../../../../../packages/protocol/src/traceStage.ts";
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ComponentRef, type ComponentType, type ReactNode } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useOptionalQueryClient } from "../../lib/useOptionalQueryClient";
 import { ActivityIndicator, AppState, FlatList, Image, Keyboard, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, TextInput, useWindowDimensions, View, type FlatListProps, type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
 import { Text as PaperText } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -52,7 +52,8 @@ import { PocketButton } from "../../components/pocket";
 import { useMobileBottomBoundary } from "../../lib/useMobileBottomBoundary";
 import { useFocusEffect, useIsFocused, useLocalSearchParams, type Href } from "expo-router";
 import { mobileRouter as router } from "../../lib/routerReadiness";
-import { clearAssistant, decideAction, dismissFailedAssistantSend, getAssistantItemRenderKey, hydrateWarmAssistantSnapshot, loadAssistant, retryFailedAssistantSend, sendToAssistant, setAssistantWatching, stopAssistantTurn, useAssistant, useAssistantDraft } from "../../lib/assistant";
+import * as assistantMod from "../../lib/assistant";
+import { clearAssistant, decideAction, getAssistantItemRenderKey, hydrateWarmAssistantSnapshot, loadAssistant, sendToAssistant, setAssistantWatching, stopAssistantTurn, useAssistant, useAssistantDraft } from "../../lib/assistant";
 import * as assistantConfigMod from "../../lib/assistantConfig";
 import { loadMobileProjectBotOverview, useMobileProjectBots } from "../../lib/mobileProjectBotClient";
 import { isMobileProjectBotDeleted } from "../../lib/mobileDeletionTombstones";
@@ -98,11 +99,12 @@ import { isMockServer } from "../../lib/mock";
 import { pingNow } from "../../lib/relay";
 import { loadToken } from "../../lib/auth";
 import { canPickImages, pickImages, type Attachment } from "../../lib/attach";
+import * as assistantAttachmentsMod from "../../lib/assistantAttachments";
 import {
   MOBILE_ASSISTANT_MAX_IMAGES, addAssistantPictures, buildMobileAssistantImageSubmission,
   evictMobileAssistantAttachmentUri, getCachedMobileAssistantAttachmentUri, getMobileAssistantAttachmentCacheEpoch,
   loadMobileAssistantAttachmentUri, requestMobileMediaSignedUrl, subscribeMobileAssistantAttachmentCacheEpoch,
-  toMobileAssistantLightboxItems, validateAssistantUserText,
+  toMobileAssistantLightboxItems,
 } from "../../lib/assistantAttachments";
 import {
   createLiveArrivalTracker,
@@ -395,7 +397,9 @@ export default function AssistantScreen() {
     const stagedPics = pictures.length > 0 ? [...pictures] : [];
     const hasImages = stagedPics.length > 0;
     if ((!t && !hasImages) || sendingRef.current) return false;
-    const textCheck = validateAssistantUserText(t);
+    const textCheck = typeof assistantAttachmentsMod.validateAssistantUserText === "function"
+      ? assistantAttachmentsMod.validateAssistantUserText(t)
+      : { ok: true as const, text: t.trim() };
     if (!textCheck.ok) {
       setToast(textCheck.message);
       return false;
@@ -867,7 +871,7 @@ const HomeQuickResumeSlot = memo(function HomeQuickResumeSlot({
   const pinnedAgentKeys = useSettings((s) => s.pinnedAgentKeys) ?? EMPTY_HOME_QUICK_KEYS;
   const showShells = useSettings((s) => s.showShells) ?? false;
   const remoteFocusAgentKey = useSyncedUiState((s) => s.pendingRemoteFocus?.selectedAgentKey ?? null);
-  const qc = useQueryClient();
+  const qc = useOptionalQueryClient();
   const closeScope = useMemo(() => createMobileCloseScope("home", qc), [qc]);
   const closeVer = useSyncExternalStore(subscribeMobileSpaceClosing, getMobileSpaceClosingVersion, getMobileSpaceClosingVersion);
   const topSession = useMemo(() => {
@@ -2768,10 +2772,10 @@ const Bubble = memo(function Bubble({
         {item.error ? (
           <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: 2 }}>
             <Text style={{ color: p.error, fontSize: 12 * scale, fontFamily: fonts.bodySemi }}>发送失败，消息未送达</Text>
-            <Pressable accessibilityRole="button" accessibilityLabel="重试发送" onPress={() => void retryFailedAssistantSend(item.id).catch((err) => onError((err as Error)?.message || "重试发送失败"))}>
+            <Pressable accessibilityRole="button" accessibilityLabel="重试发送" onPress={() => void assistantMod.retryFailedAssistantSend?.(item.id).catch((err) => onError((err as Error)?.message || "重试发送失败"))}>
               <Text style={{ color: p.accentText, fontSize: 12 * scale, fontFamily: fonts.bodySemi }}>重试</Text>
             </Pressable>
-            <Pressable accessibilityRole="button" accessibilityLabel="移除失败消息" onPress={() => dismissFailedAssistantSend(item.id)}>
+            <Pressable accessibilityRole="button" accessibilityLabel="移除失败消息" onPress={() => assistantMod.dismissFailedAssistantSend?.(item.id)}>
               <Text style={{ color: p.muted, fontSize: 12 * scale, fontFamily: fonts.body }}>移除</Text>
             </Pressable>
           </View>

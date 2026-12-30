@@ -45,6 +45,7 @@ import {
   type ConvEvent,
   type SubSession,
 } from "@herdr-pocket/protocol";
+import * as relayLinkMod from "../lib/relay";
 import { call, subscribe } from "../lib/relay";
 import { computeMobileEventsRetryDelayMs, shouldAutoRetryMobileColdStartEvents } from "../lib/session";
 import {
@@ -180,7 +181,8 @@ import { MobileLightboxModal, type MobileLightboxItem } from "./MobileLightboxMo
 import { MobileTextSelectModal } from "./MobileTextSelectModal";
 import { Md, MdImageContext } from "./md";
 import { MarkdownWebContext } from "./MarkdownWebLinks";
-import { resolveMobileRemoteLink, useMobileRemoteLinks } from "../lib/mobileRemoteLinkRouter";
+import { resolveMobileRemoteLink } from "../lib/mobileRemoteLinkRouter";
+import { useMobileRemoteLinks } from "../lib/useMobileRemoteLinks.ts";
 import { MobileSearchContext, useMobileChatSearch, useMobileSearchText } from "./MobileChatSearch";
 import { DocumentImage } from "./DocumentImage";
 import { imageReadKey, thumbnailProse } from "../lib/documentMedia";
@@ -2802,7 +2804,7 @@ function SessionChatView({
     refetchInterval: active && (sub || agent.status === "working") ? 3000 : active ? 10_000 : false,
     retry: false,
   });
-  const { openRemote, remotePanel } = useMobileRemoteLinks(agent, active, JSON.stringify([session, sub]));
+  const { openRemote, remotePanel } = useMobileRemoteLinks(agent, active, JSON.stringify([session, sub]), { call, getDirectTransportInfo: relayLinkMod.getDirectTransportInfo, useLive, useSettings });
   const handleLinkPress = useCallback((url: string): boolean => {
     if (!openRemote(url)) return false;
     const target = parseClickableFileTarget(url);

@@ -323,19 +323,6 @@ export function resend(agentKey: string, id: string, allowDuplicate = false): Pr
     patch(agentKey, id, { error: "找不到这个 agent 了" });
     return Promise.resolve({ ok: false, message: "找不到这个 agent 了" });
   }
-  const expectedTarget: AgentDeliveryTargetFence = {
-    deviceId: x.deviceId ?? extractHostIdFromAgentKey(agentKey) ?? agent.deviceId,
-    ...(x.expectedSessionKey ?? x.sessionKey ? { sessionKey: x.expectedSessionKey ?? x.sessionKey } : {}),
-    ...(x.expectedProgramPid !== undefined ? { programPid: x.expectedProgramPid } : {}),
-    ...(x.harness ? { harness: x.harness } : {}),
-    ...(x.requireAgent ? { requireAgent: true } : {}),
-  };
-  const online = Boolean(useLive.getState().devices[agent.deviceId]?.online);
-  const check = verifyMobileLiveTarget(expectedTarget, agent, online);
-  if (!check.ok) {
-    patch(agentKey, id, { state: "failed", error: check.reason });
-    return Promise.resolve({ ok: false, message: check.reason });
-  }
   cancelled.delete(id);
   const expectedFiles = (x.attachments ?? []).filter((a) => a.kind === "file").length;
   const kept = keep.get(id);
@@ -351,6 +338,19 @@ export function resend(agentKey: string, id: string, allowDuplicate = false): Pr
       return Promise.resolve({ ok: false, message: MISSING_FILE_ATTACHMENT_ERROR });
     }
     if (restored.list.length) keep.set(id, restored.list);
+  }
+  const expectedTarget: AgentDeliveryTargetFence = {
+    deviceId: x.deviceId ?? extractHostIdFromAgentKey(agentKey) ?? agent.deviceId,
+    ...(x.expectedSessionKey ?? x.sessionKey ? { sessionKey: x.expectedSessionKey ?? x.sessionKey } : {}),
+    ...(x.expectedProgramPid !== undefined ? { programPid: x.expectedProgramPid } : {}),
+    ...(x.harness ? { harness: x.harness } : {}),
+    ...(x.requireAgent ? { requireAgent: true } : {}),
+  };
+  const online = Boolean(useLive.getState().devices[agent.deviceId]?.online);
+  const check = verifyMobileLiveTarget(expectedTarget, agent, online);
+  if (!check.ok) {
+    patch(agentKey, id, { state: "failed", error: check.reason });
+    return Promise.resolve({ ok: false, message: check.reason });
   }
   const baselineIds = snapshotBaselineEventIds(agentKey);
   patch(agentKey, id, {

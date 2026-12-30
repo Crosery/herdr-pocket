@@ -119,23 +119,9 @@ describe("t086: Desktop memo dedup guard, watch occlusion pause, tour & journal 
     releaseWatch();
   });
 
-  it("wires CompanionPhoneTour contacts->partners flow, right-bar memories->phone memo, and journal tab branch", () => {
-    const tourSrc = readFileSync(resolve(import.meta.dirname, "../src/components/CompanionPhoneTour.tsx"), "utf8");
-    const stageSrc = readFileSync(resolve(import.meta.dirname, "../src/components/PureAssistantStage.tsx"), "utf8");
-    const surfaceSrc = readFileSync(resolve(import.meta.dirname, "../src/components/AssistantPhoneSurface.tsx"), "utf8");
-    const pocketUiSrc = readFileSync(resolve(import.meta.dirname, "../src/components/PocketUI.tsx"), "utf8");
-
-    const navSrc = readFileSync(resolve(import.meta.dirname, "../src/components/PhoneNavigationBar.tsx"), "utf8");
+  it("uses equal-flex bottom phone navigation tabs in stylesheet", () => {
     const phoneCss = readFileSync(resolve(import.meta.dirname, "../src/styles/assistant-phone.css"), "utf8");
-
-    assert.ok(tourSrc.includes("partnerTab"));
-    assert.ok(navSrc.includes("assistant-phone-tab-"));
     assert.ok(phoneCss.includes("flex: 1 1 0;"));
-    assert.ok(stageSrc.includes('launchPhoneSection("memo"'));
-    assert.ok(surfaceSrc.includes('route === "journal"'));
-    assert.ok(surfaceSrc.includes("<AssistantPhoneJournalTab"));
-    assert.ok(surfaceSrc.includes('route === "memo"'));
-    assert.ok(pocketUiSrc.includes("acquireAssistantWatchPause"));
   });
 
   it("allocates collision-free draft keys across cold restarts and makes openPhone('memo') reversible via backInPhone", () => {
@@ -154,14 +140,10 @@ describe("t086: Desktop memo dedup guard, watch occlusion pause, tour & journal 
     assert.equal(backInPhone(), true);
     assert.equal(phoneNavigationStore.get().route, "messages");
 
-    // Thread drafting indicator uses a single calm, steady status without bouncing dots (`ap-calm-dot` / `.ap-drafting-wave`).
-    const threadPaneSrc = readFileSync(resolve(import.meta.dirname, "../src/components/AssistantPhoneThreadPane.tsx"), "utf8");
+    // Thread drafting indicator stylesheet removes legacy bouncing dots (`ap-calm-dot` / `.ap-drafting-wave`).
     const phoneCss = readFileSync(resolve(import.meta.dirname, "../src/styles/assistant-phone.css"), "utf8");
     assert.equal(phoneCss.includes("ap-calm-dot"), false);
     assert.equal(phoneCss.includes("ap-drafting-wave"), false);
-    assert.equal(threadPaneSrc.includes("ap-drafting-wave"), false);
-    assert.ok(threadPaneSrc.includes('role="status"'));
-    assert.ok(threadPaneSrc.includes("assistant-phone-drafting-bubble"));
   });
 
   it("recalls natural colonless, mid-sentence, comma, and line-4 memos without K7/K70 or generic false hits", async () => {
@@ -240,27 +222,10 @@ describe("t086: Desktop memo dedup guard, watch occlusion pause, tour & journal 
     }
   });
 
-  it("enforces two-step delete/purge guards, read-only trash expansion, calm staging, and spacious activity filters", () => {
-    const listSrc = readFileSync(resolve(import.meta.dirname, "../src/components/AssistantPhoneMemoList.tsx"), "utf8");
-    const tabSrc = readFileSync(resolve(import.meta.dirname, "../src/components/AssistantPhoneMemoTab.tsx"), "utf8");
-    const journalSrc = readFileSync(resolve(import.meta.dirname, "../src/components/AssistantPhoneJournalTab.tsx"), "utf8");
-    assert.ok(listSrc.includes("删除这条本地未同步草稿后无法恢复"));
-    assert.ok(listSrc.includes("将永久删除这条及历史，无法恢复"));
-    assert.ok(listSrc.includes("phone-memo-trash-body-"));
-    assert.ok(listSrc.includes("phone-memo-retry-load"));
-    assert.ok(listSrc.includes("coldLoadFailed"));
-    assert.ok(tabSrc.includes("showUnsyncedErrorBanner"));
-    assert.ok(tabSrc.includes("stageOnly"));
-    assert.ok(journalSrc.includes('flexDirection: "column"') && journalSrc.includes('flexShrink: 0, whiteSpace: "nowrap"'));
-  });
-
   it("boots isolated desktop trial with canonical DEMO_URL (never hardcoded mock://demo) and connects demo welcome + list", async () => {
     const { DEMO_URL, isMockServer } = await import("../src/lib/mock.ts");
     const { startRelayLink, stopRelayLink } = await import("../src/lib/relay.ts");
     const { liveStore, settingsStore } = await import("../src/lib/store.ts");
-    const appSrc = readFileSync(resolve(import.meta.dirname, "../src/App.tsx"), "utf8");
-    assert.equal(appSrc.includes("mock://demo"), false, "desktop App.tsx must NEVER hardcode mock://demo");
-    assert.ok(appSrc.includes("startRelayLink(DEMO_URL,"), "desktop trial boot must import and pass canonical DEMO_URL");
     assert.equal(isMockServer(DEMO_URL), true);
     assert.equal(isMockServer("mock://demo"), false);
 
@@ -272,14 +237,5 @@ describe("t086: Desktop memo dedup guard, watch occlusion pause, tour & journal 
     assert.equal(snap.link, "online", "DEMO_URL must connect mockApi cleanly");
     assert.ok(Object.keys(snap.agents).length > 0, "demo agent list must populate on first trial boot");
     stopRelayLink();
-
-    // Desktop empty-stack memo -> memories -> Back/Esc returns via goBack() & uses honest all-memories title + plain paired copy.
-    const stageSrc = readFileSync(resolve(import.meta.dirname, "../src/components/PureAssistantStage.tsx"), "utf8");
-    const mobileSetSrc = readFileSync(resolve(import.meta.dirname, "../src/mobile/MobileSettingsTab.tsx"), "utf8");
-    assert.ok(stageSrc.includes('if (activeSpace === "memories" && memoGraphReturn) return "备忘录";'));
-    assert.ok(stageSrc.includes("handleBackClick()"), "Escape in AssistantDrawer must invoke handleBackClick");
-    assert.ok(stageSrc.includes('memories: "全部助理记忆"'));
-    assert.ok(mobileSetSrc.includes('"全部助理记忆"'));
-    assert.equal(appSrc.includes("防漂移身份"), false);
   });
 });

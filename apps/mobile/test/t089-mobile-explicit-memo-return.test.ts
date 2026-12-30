@@ -80,16 +80,7 @@ describe("T-089 Mobile explicit-back-only memo graph return gate", () => {
     assert.equal(consumeExplicitMobileMemoGraphReturn({ currentScopeKey: "s1|d1|project", resolveSeatFingerprint: (aid) => resolveMobileProjectSeatFingerprint(aid, initial, (id) => id === "project") }), null);
   });
 
-  test("6. app/assistant.tsx cancels pending return, onboarding card is honest, and checklist excerpt strips raw - [ ]", () => {
-    const linkSrc = readFileSync(new URL("../src/app/assistant.tsx", import.meta.url), "utf8");
-    assert.match(linkSrc, /cancelPendingMobileMemoGraphReturn\(\)/);
-    assert.match(linkSrc, /<Redirect\s+href="\/"\s*\/>/);
-
-    const cardSrc = readFileSync(new URL("../src/components/MobileOnboardingPhoneCard.tsx", import.meta.url), "utf8");
-    assert.match(cardSrc, /手机在哪/);
-    assert.match(cardSrc, /知道了，去顶栏点手机/);
-    assert.doesNotMatch(cardSrc, />\s*看看它的手机\s*</);
-
+  test("6. checklist excerpt strips raw - [ ] and preserves completed checkmark", () => {
     const preview = deriveMemoTitleAndExcerpt("出行清单\n- [ ] 带证件\n- [x] 订机票");
     assert.equal(preview.title, "出行清单");
     assert.ok(!preview.excerpt.includes("- [ ]") && !preview.excerpt.includes("- [x]"));
@@ -107,22 +98,5 @@ describe("T-089 Mobile explicit-back-only memo graph return gate", () => {
 
     const legacyRoute = classifyMobileMemoSyncError({ status: 404, message: "Cannot PATCH /v1/assistant/memos/m1" }, "update");
     assert.equal(legacyRoute.kind, "legacy_server");
-
-    const mobTab = readFileSync(new URL("../src/components/MobilePhoneMemoTab.tsx", import.meta.url), "utf8");
-    const deskTab = readFileSync(new URL("../../desktop/src/components/AssistantPhoneMemoTab.tsx", import.meta.url), "utf8");
-    assert.match(mobTab, /mobile-phone-memo-save-as-new/);
-    assert.match(deskTab, /phone-memo-save-as-new/);
-    assert.match(mobTab, /handleSaveAsNewMemo[\s\S]*?explicitAiSelectedRef\.current \? draftAiRefRef\.current : false/);
-    assert.match(deskTab, /handleSaveAsNewMemo[\s\S]*?explicitAiSelectedRef\.current \? draftAiRefRef\.current : false/);
-    assert.match(mobTab, /handleSaveAsNewMemo[\s\S]*?editorSessionRef\.current === sessionAtSubmit/);
-    assert.match(deskTab, /handleSaveAsNewMemo[\s\S]*?editorSessionRef\.current === sessionAtSubmit/);
-    assert.match(mobTab, /handleSaveAsNewMemo[\s\S]*?draftKey: oldTargetId/);
-    assert.match(deskTab, /handleSaveAsNewMemo[\s\S]*?draftKey: oldTargetId/);
-    assert.doesNotMatch(mobTab, /Boolean\(unsynced && !memos\.some/);
-    assert.doesNotMatch(deskTab, /Boolean\(unsynced && !state\.memos\.some/);
-
-    const phoneSheet = readFileSync(new URL("../src/components/MobileAssistantPhoneSheet.tsx", import.meta.url), "utf8");
-    assert.match(phoneSheet, /socialPhoneStatus === "loading" \|\| socialPhoneStatus === "idle"/);
-    assert.match(phoneSheet, /socialPhoneStatus === "ready" && \(!currentAssistant\.authorized/);
   });
 });

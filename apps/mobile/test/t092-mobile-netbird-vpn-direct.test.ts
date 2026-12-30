@@ -11,16 +11,28 @@
  */
 import assert from "node:assert/strict";
 import test, { describe } from "node:test";
-import {
+import type { DirectEndpoint, DirectOffer } from "@herdr-pocket/protocol";
+
+const protoUrl = new URL("../../../packages/protocol/src/index.ts", import.meta.url).href;
+const nodeModuleSpec = "node:module";
+const { registerHooks: registerProtocolHooks } = (await import(nodeModuleSpec)) as {
+  registerHooks: (h: { resolve: (s: string, ctx: unknown, next: (s: string, ctx: unknown) => unknown) => unknown }) => void;
+};
+registerProtocolHooks({
+  resolve(specifier: string, ctx: unknown, next: (s: string, ctx: unknown) => unknown) {
+    if (specifier === "@herdr-pocket/protocol") return { shortCircuit: true, url: protoUrl };
+    return next(specifier, ctx);
+  },
+});
+
+const {
   DIRECT_FROM_HOST,
   DIRECT_LAN_PREFERENCE_GRACE_MS,
   DirectCipher,
   SAFE_IDEMPOTENT_READ_RPCS,
   formatDirectRouteLabel,
-  type DirectEndpoint,
-  type DirectOffer,
-} from "@herdr-pocket/protocol";
-import {
+} = await import("@herdr-pocket/protocol");
+const {
   MobileFastReprobeRegistry,
   MobileRouteMemory,
   buildMobileDirectDialQueue,
@@ -28,8 +40,8 @@ import {
   detectMobileNetworkTopology,
   mobileRouteKey,
   mobileRouteMemory,
-} from "../src/lib/routeMemory.ts";
-import { DirectLink, createDirectAead } from "../src/lib/direct.ts";
+} = await import("../src/lib/routeMemory.ts");
+const { DirectLink, createDirectAead } = await import("../src/lib/direct.ts");
 
 const testAead = createDirectAead(null);
 const B64_ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -372,6 +384,15 @@ describe("t092 Mobile NetBird/VPN-P2P + LAN concurrent direct invariants", () =>
         }
         if (specifier.endsWith("./assistantWorkspace") || specifier.endsWith("./assistantWorkspace.ts")) {
           return { shortCircuit: true, url: "data:text/javascript,export const invalidateAssistantWorkspace=()=>{};" };
+        }
+        if (specifier.endsWith("./mobileAssistantEtag") || specifier.endsWith("./mobileAssistantEtag.ts")) {
+          return { shortCircuit: true, url: "data:text/javascript,export const clearMobileAssistantStateEtag=()=>{};export const getMobileAssistantStateEtag=()=>null;export const setMobileAssistantStateEtag=()=>{};" };
+        }
+        if (specifier.endsWith("./mobileFullFileReadCache") || specifier.endsWith("./mobileFullFileReadCache.ts")) {
+          return { shortCircuit: true, url: "data:text/javascript,export const buildFullFileReadViewerScope=()=>'';export const clearFullFileReadCache=()=>{};export const setFullFileReadViewerScope=()=>{};" };
+        }
+        if (specifier.startsWith("./") && !/\.[a-z]+$/i.test(specifier) && (ctx as { parentURL?: string })?.parentURL?.includes("/apps/mobile/src/lib/")) {
+          return next(`${specifier}.ts`, ctx);
         }
         return next(specifier, ctx);
       },

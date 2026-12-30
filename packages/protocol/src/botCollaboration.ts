@@ -394,14 +394,19 @@ export function botRoomMentionPlan(text: string, bots: readonly MentionTarget[],
   }
   const names = Array.from(handles.keys()).sort((a, b) => b.length - a.length);
   const result: Array<{projectId: string; index: number}> = [];
+  const seenFreeText = new Set<string>();
+  const seenPinned = new Set<string>();
   const word = /[\p{L}\p{N}_-]/u;
   for (const match of text.matchAll(/[@＠]/gu)) {
     const pos = match.index;
     const start = pos + match[0].length;
     if (room && text[start] === "{") {
       const id = text.slice(start + 1, start + 66).match(/^([^}]+)\}/)?.[1];
-      if (!id || !PROJECT_ID_RE.test(id) || !members.has(id)) invalid = true;
-      else result.push({ projectId: id, index: pos });
+      if (!id || !PROJECT_ID_RE.test(id) || !members.has(id) || seenPinned.has(id)) invalid = true;
+      else {
+        seenPinned.add(id);
+        result.push({ projectId: id, index: pos });
+      }
       continue;
     }
     if (pos > 0 && /[a-z0-9_.+@\\-]/i.test(text[pos - 1]!)) continue;
@@ -414,7 +419,14 @@ export function botRoomMentionPlan(text: string, bots: readonly MentionTarget[],
       continue;
     }
     const ids = handles.get(name)!;
-    if (ids.size === 1) for (const projectId of ids) result.push({ projectId, index: pos });
+    if (ids.size === 1) {
+      for (const projectId of ids) {
+        if (!seenFreeText.has(projectId) && !seenPinned.has(projectId)) {
+          seenFreeText.add(projectId);
+          result.push({ projectId, index: pos });
+        }
+      }
+    }
     if (ids.size !== 1) invalid = true;
   }
   if (new Set(result.map(m => m.projectId)).size !== result.length) invalid = true;

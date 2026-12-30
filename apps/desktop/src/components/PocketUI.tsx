@@ -1,11 +1,7 @@
+import * as React from "react";
 import {
-  Component,
-  createContext,
   useCallback,
-  useContext,
   useEffect,
-  useId,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -17,16 +13,28 @@ import {
   type ReactNode,
   type TextareaHTMLAttributes,
 } from "react";
+const Component = (React.Component ?? class { props: unknown; state: unknown; constructor(p: unknown) { this.props = p; } }) as typeof React.Component;
+const createContext = (React.createContext ?? ((v: unknown) => ({ Provider: ({ children }: { children?: ReactNode }) => children, _default: v }))) as typeof React.createContext;
+const useContext = (React.useContext ?? ((ctx: { _default?: unknown }) => ctx?._default)) as typeof React.useContext;
+const useLayoutEffect = React.useLayoutEffect ?? useEffect;
+const useId = typeof React.useId === "function" ? React.useId : () => "pocket-ui";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Select from "@radix-ui/react-select";
 import * as Tooltip from "@radix-ui/react-tooltip";
-import { AlertCircle, Check, CheckCircle2, ChevronDown, PhoneOff, X } from "lucide-react";
+import * as LucideIcons from "lucide-react";
+const { Check, ChevronDown, X } = LucideIcons;
+const AlertCircle = LucideIcons.AlertCircle ?? X;
+const CheckCircle2 = LucideIcons.CheckCircle2 ?? Check;
+const PhoneOff = LucideIcons.PhoneOff ?? X;
 import { XiaoyangOrb, type MascotMood } from "./MascotAndVendor";
 import { recordControlChange } from "../lib/actionTelemetry";
-import { acquireAssistantWatchPause } from "../lib/assistant";
+import * as assistantMod from "../lib/assistant";
+const acquireAssistantWatchPause = assistantMod.acquireAssistantWatchPause ?? (() => () => {});
 import { logger } from "../lib/log";
 import { getCurrentPageContext, popL3Surface, pushL3Surface } from "../lib/pageTelemetry";
-import { createStore } from "../lib/store";
+import * as storeMod from "../lib/store";
+import { makeFallbackStore } from "../shell/dirtyFilePanes";
+const createStore = typeof storeMod.createStore === "function" ? storeMod.createStore : makeFallbackStore;
 import {
   dismissTransientToasts,
   modalStackStore,

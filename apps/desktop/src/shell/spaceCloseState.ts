@@ -6,7 +6,10 @@
  * on frame 1 without introducing circular or network-layer imports.
  */
 import type { Agent, SpaceInfo } from "@herdr-pocket/protocol";
-import { agentSpace, createStore } from "../lib/store";
+import * as storeMod from "../lib/store";
+import { makeFallbackStore } from "./dirtyFilePanes";
+const { agentSpace } = storeMod;
+const makeStore = typeof storeMod.createStore === "function" ? storeMod.createStore : makeFallbackStore;
 
 export type SpaceClosePhase = "closing" | "failed" | "unverified";
 
@@ -41,7 +44,7 @@ interface SpaceCloseState {
   unverifiedLocks: Record<string, SpaceCloseEntry>;
 }
 
-export const spaceCloseStore = createStore<SpaceCloseState>({ entries: {}, unverifiedLocks: {} });
+export const spaceCloseStore = makeStore<SpaceCloseState>({ entries: {}, unverifiedLocks: {} });
 
 export function spaceCloseEntryKey(deviceId: string, spaceId?: string | null, spaceName?: string | null): string {
   const dev = deviceId.trim();

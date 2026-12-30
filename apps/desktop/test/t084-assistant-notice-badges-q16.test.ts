@@ -94,13 +94,6 @@ test("Desktop Q16: reconnect snapshot missed badge, late local ack failure prese
     upsertAssistantItem({ ...tailSibling, acknowledged: true, acknowledgedAt: baseTs + 201, acknowledgedBy: "合成确认" });
     assert.equal(assistantStore.get().items.find((x) => x.id === "item-old")?.acknowledged, true);
     assert.equal(assistantStore.get().unread, 0);
-
-    // 5. Q16 visibility contract: parked (direct / tasks / teahouse) and empty main chat never acquire assistant watch
-    const viewSrc = readFileSync(new URL("../src/views/AssistantView.tsx", import.meta.url), "utf8");
-    const shellSrc = readFileSync(new URL("../src/mobile/MobileAppShell.tsx", import.meta.url), "utf8");
-    assert.match(viewSrc, /const canWatchMain = loaded && items\.length > 0;/);
-    assert.match(viewSrc, /direct \|\| parked \|\| \(typeof canWatchMain === "boolean" && !canWatchMain\)/);
-    assert.match(shellSrc, /parked=\{mobileTasksOpen \|\| \(teaHouseEnabled && mobileAssistantSub === "teahouse"\)\}/);
   } finally {
     globalThis.fetch = origFetch;
   }

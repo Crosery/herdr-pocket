@@ -31,6 +31,14 @@ describe("R-06 Release workflow CI gate & TestFlight monotonic build suffix", ()
 
     const tfYml = fs.readFileSync(TESTFLIGHT_YML_PATH, "utf8");
     assert.match(tfYml, /IOS_BUILD_NUMBER_SUFFIX:\s*"\$\{\{\s*github\.run_number\s*\}\}\.\$\{\{\s*github\.run_attempt\s*\}\}"/);
+
+    // Android release APK must pass arm64-v8a + compressed native/JS packaging + minify/shrink flags (R-06 / #30).
+    assert.match(yml, /-PreactNativeArchitectures=arm64-v8a/);
+    assert.match(yml, /-Pexpo\.webp\.animated=true/);
+    assert.match(yml, /-Pexpo\.useLegacyPackaging=true/);
+    assert.match(yml, /-Pandroid\.enableBundleCompression=true/);
+    assert.match(yml, /-Pandroid\.enableMinifyInReleaseBuilds=true/);
+    assert.match(yml, /-Pandroid\.enableShrinkResourcesInReleaseBuilds=true/);
   });
 
   test("ios-sign-and-upload.sh fails fast on Apple 409 duplicate and appends monotonic build suffix cleanly", (t) => {

@@ -269,7 +269,7 @@ jobs:
           else
             echo "::warning::ANDROID_KEYSTORE_BASE64 is not set: this APK is signed with the public debug key. Fine for testing; set the signing secrets before giving it to users."
           fi
-          ./gradlew assembleRelease --no-daemon -I ../deps/local-maven.gradle -PreactNativeArchitectures=arm64-v8a -Pexpo.webp.animated=true "${signing[@]}"
+          ./gradlew assembleRelease --no-daemon -I ../deps/local-maven.gradle -PreactNativeArchitectures=arm64-v8a -Pexpo.webp.animated=true -Pexpo.useLegacyPackaging=true -Pandroid.enableBundleCompression=true -Pandroid.enableMinifyInReleaseBuilds=true -Pandroid.enableShrinkResourcesInReleaseBuilds=true "${signing[@]}"
           mkdir -p "$GITHUB_WORKSPACE/dist"
           apk="$GITHUB_WORKSPACE/dist/herdr-pocket-$VERSION-android-arm64.apk"
           cp app/build/outputs/apk/release/app-release.apk "$apk"

@@ -7,8 +7,12 @@
  * - Recently Deleted cards expand read-only full text so same-title notes differing only at the tail are distinguishable before acting.
  * - Permanent delete explicitly warns「永久删除这条及历史」with scope + memoId + expectedVersion fenced inline 2-step confirmation.
  */
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { AlertCircle, ArrowLeft, Brain, ChevronDown, ChevronUp, Copy, History, ListChecks, MoreHorizontal, NotebookPen, Pin, SquarePen, RefreshCw, RotateCcw, Search, Sparkles, Trash2, WifiOff, X } from "lucide-react";
+import * as React from "react";
+import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+const useLayoutEffect = React.useLayoutEffect ?? useEffect;
+import * as Lucide from "lucide-react";
+const { Check, ChevronDown, ChevronUp, Plus, Search, X } = Lucide;
+const AlertCircle = Lucide.AlertCircle ?? X, ArrowLeft = Lucide.ArrowLeft ?? X, Brain = Lucide.Brain ?? X, Copy = Lucide.Copy ?? Check, History = Lucide.History ?? X, ListChecks = Lucide.ListChecks ?? Check, MoreHorizontal = Lucide.MoreHorizontal ?? X, NotebookPen = Lucide.NotebookPen ?? Plus, Pin = Lucide.Pin ?? X, SquarePen = Lucide.SquarePen ?? Plus, RefreshCw = Lucide.RefreshCw ?? X, RotateCcw = Lucide.RotateCcw ?? X, Sparkles = Lucide.Sparkles ?? X, Trash2 = Lucide.Trash2 ?? X, WifiOff = Lucide.WifiOff ?? X;
 import { deriveMemoTitleAndExcerpt, type AssistantMemoRecord, type AssistantMemoSearchHit } from "@herdr-pocket/protocol";
 import type { LocalUnsyncedMemoDraft } from "../lib/phoneMemoStore";
 import { PocketButton, PocketCheckbox, PocketIconButton } from "./PocketUI";

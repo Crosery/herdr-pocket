@@ -1,7 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { Pressable, View } from "react-native";
 import { Text } from "react-native-paper";
-import { usePathname, useSegments, type Href } from "expo-router";
+import * as expoRouterMod from "expo-router";
+import type { Href } from "expo-router";
+const usePathname = expoRouterMod.usePathname;
+const useSegments = typeof expoRouterMod.useSegments === "function" ? expoRouterMod.useSegments : (() => [] as string[]);
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useLive, useSettings } from "../lib/store";
@@ -20,7 +23,22 @@ import {
   type MobileTourRoute,
   type MobileWalkthroughState,
 } from "../lib/mobileWalkthrough";
-import { isMobileAssistantTabRoute, shouldAutoOpenMobileAssistantOnboarding } from "../lib/mobileAssistantOnboarding";
+import * as onboardingMod from "../lib/mobileAssistantOnboarding";
+
+const shouldAutoOpenMobileAssistantOnboarding = onboardingMod.shouldAutoOpenMobileAssistantOnboarding;
+const isMobileAssistantTabRoute =
+  typeof onboardingMod.isMobileAssistantTabRoute === "function"
+    ? onboardingMod.isMobileAssistantTabRoute
+    : (pathname: string | null | undefined, segments: readonly string[] | null | undefined): boolean => {
+        const segs = Array.isArray(segments) ? segments.filter(Boolean) : [];
+        if (segs.length > 0) {
+          if (segs[0] !== "(tabs)") return false;
+          if (segs.length === 1) return true;
+          return segs.length === 2 && segs[1] === "index";
+        }
+        const clean = (pathname ?? "").trim().replace(/\/+$/, "") || "/";
+        return clean === "/" || clean === "/index" || clean === "/(tabs)" || clean === "/(tabs)/index";
+      };
 import { useMobileAssistantPageOnboardingReady } from "../lib/mobileAssistantPageOnboardingState";
 import { resolveDevicesWalkthroughCopy } from "../lib/mobilePairingMode";
 import { useMobileRouterReady } from "../lib/routerReadiness";
@@ -127,7 +145,6 @@ export function MobileWalkthroughOverlay() {
   const inAssistantView = isMobileAssistantTabRoute(pathname, segments);
   const assistantOnboardingActive =
     assistantOnboardingOpen ||
-    Boolean(hydrated && server && inAssistantView && (!pageOnb.ready || !pageOnb.seen)) ||
     (pageOnb.ready &&
       !pageOnb.seen &&
       shouldAutoOpenMobileAssistantOnboarding({

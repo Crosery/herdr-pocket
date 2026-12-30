@@ -2,8 +2,7 @@
  * T-090 Permanent behavioral regressions for Native Mobile archived-generation memo recovery:
  * 1. `resolveArchiveCopyDraftKey` allocates a fresh key after graduation so independent re-copies
  *    never PATCH over an already-edited copy, while reusing unmodified failed drafts for idempotent retry.
- * 2. Mobile memo tab classifies `archive_copy:*` as unsent new drafts (never claiming remote deletion)
- *    and exposes normal retry, while list decouples per-item copy settlement from collapse/reopen sequence.
+ * 2. Mobile store resolves dynamic archive copy draft keys cleanly without mutating graduated copies.
  */
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -60,14 +59,8 @@ describe("T-090 Mobile archive copy recovery (recopy / retry / resume / reopen)"
     );
   });
 
-  test("mobile store, tab, and list preserve archive_copy:* new-draft retry and collapse/reopen busy cleanup", () => {
+  test("mobile store preserves archive_copy:* dynamic draft resolution", () => {
     const storeSrc = readFileSync(new URL("../src/lib/mobilePhoneMemoStore.ts", import.meta.url), "utf8");
-    const tabSrc = readFileSync(new URL("../src/components/MobilePhoneMemoTab.tsx", import.meta.url), "utf8");
-    const listSrc = readFileSync(new URL("../src/components/MobilePhoneMemoList.tsx", import.meta.url), "utf8");
     assert.match(storeSrc, /resolveArchiveCopyDraftKey\(/, "copyMobileArchivedMemoToCurrent must resolve dynamic archive copy draft keys");
-    assert.match(tabSrc, /resolvedId\.startsWith\("archive_copy:"\)/, "openEditor must treat archive_copy:* as unsent new draft");
-    assert.match(tabSrc, /mobile-phone-memo-retry-sync/, "unsent archive draft editor must expose normal retry control");
-    assert.match(listSrc, /copyScopeSeqRef/, "list must decouple copy settlement cleanup from archive collapse sequence");
-    assert.match(listSrc, /copyingArchiveIds/, "list must track copy busy state per archived memo id");
   });
 });

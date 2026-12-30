@@ -162,7 +162,7 @@ export default function AgentDetail() {
     );
   }
   if (params.sub) return <SubDetail key={`${agent.key}:${String(params.sub)}`} agent={agent} sub={String(params.sub)} trail={trail} />;
-  return <MainDetail key={params.jump ?? agent.key} agent={agent} initialTab={params.tab} search={search} />;
+  return <MainDetail key={agent.key} agent={agent} initialTab={params.tab} search={search} />;
 }
 
 function MainDetail({ agent, initialTab, search }: { agent: Agent; initialTab?: Tab; search?: AgentSearchTarget }) {
@@ -206,6 +206,12 @@ function MainDetail({ agent, initialTab, search }: { agent: Agent; initialTab?: 
     const desired: Tab = !chatAllowed && syncedAgentMode === "chat" ? "terminal" : syncedAgentMode;
     setTabState((prev) => (prev === "chat" || prev === "terminal" ? desired : prev));
   }, [chatAllowed, syncedAgentMode]);
+  useEffect(() => {
+    if (!search || !chatAllowed) return;
+    searchMode.current = true;
+    setTabState("chat");
+    setChatVisited(true);
+  }, [search, chatAllowed]);
   useEffect(() => {
     if (!chatAllowed && tab === "chat") setTabState("terminal");
   }, [chatAllowed, tab]);

@@ -17,14 +17,18 @@ export async function readCalendarEvidence(
   host: Pick<AssistantHost, "call">,
   agent: Agent,
   limit: number,
+  opts?: { preserveUnscoped?: boolean },
 ): Promise<{events: ConvEvent[]; scoped: boolean} | null> {
   const session = agent.sessionKey;
-  if (!session) return { events: [], scoped: true };
+  if (!session && !opts?.preserveUnscoped) return { events: [], scoped: true };
   try {
     const page = await host.call(agent.deviceId, "session.events", { agent: agent.key, limit }, 8000);
-    const events = page.events ?? [];
+    const events = page?.events ?? [];
+    if (!session) return { events, scoped: true };
     const scoped = events.every(e => e.session === session);
-    if (page.sessionKey !== undefined && (page.sessionKey !== session || !scoped)) return null;
+    if (page?.sessionKey !== undefined && (page.sessionKey !== session || !scoped)) {
+      return opts?.preserveUnscoped ? { events, scoped: false } : null;
+    }
     return { events, scoped };
   } catch (error) {
     const code = (error as {code?:string} | null)?.code;

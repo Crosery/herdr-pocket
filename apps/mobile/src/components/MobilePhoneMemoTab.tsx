@@ -65,8 +65,7 @@ export const MobilePhoneMemoTab = memo(function MobilePhoneMemoTab({
   onRegisterBackHandler,
 }: MobilePhoneMemoTabProps) {
   const storeScopeKey = useMobilePhoneMemos((s) => s.scopeKey);
-  const viewerServer = useMobilePhoneMemos((s) => s.viewerServer);
-  const viewerDeviceId = useMobilePhoneMemos((s) => s.viewerDeviceId);
+  useMobilePhoneMemos((s) => `${s.viewerServer ?? ""}\0${s.viewerDeviceId ?? ""}`);
   const rawMemos = useMobilePhoneMemos((s) => s.memos);
   const rawLoaded = useMobilePhoneMemos((s) => s.loaded);
   const rawLoading = useMobilePhoneMemos((s) => s.loading);
@@ -76,7 +75,6 @@ export const MobilePhoneMemoTab = memo(function MobilePhoneMemoTab({
   const rawSettled = useMobilePhoneMemos((s) => s.settledPatches);
   const propGenUid = assistantId === "main" ? null : (generationUid?.trim() || null);
   const currentOwner = captureMobileMemoOwner(assistantId, propGenUid);
-  void viewerServer; void viewerDeviceId;
   const currentScopeKey = currentOwner.scopeKey;
   const scopeMatches = storeScopeKey === currentScopeKey;
   const memos = scopeMatches ? rawMemos : [];

@@ -8069,7 +8069,7 @@ export class Assistant {
     terminal?: string;
     calendarVerified?: boolean;
   } | null> {
-    const page = this.workspace ? await readCalendarEvidence(this.host, a, 120) : undefined;
+    const page = this.workspace ? await readCalendarEvidence(this.host, a, 120, { preserveUnscoped: true }) : undefined;
     const events = this.workspace ? page?.events ?? [] : await this.recentEvents(a, 120);
     const lastEventId = events.length > 0 ? events[events.length - 1]!.id : "";
 

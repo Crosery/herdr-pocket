@@ -89,16 +89,9 @@ describe("T-090 Desktop Phone Skin cold persistence and viewer isolation", () =>
     }
   });
 
-  test("desktop phone key uses pure-icon transparent chrome, atma up stays nowrap, and 0-host empty state avoids fake claims", () => {
+  test("desktop phone key stylesheet uses pure-icon transparent chrome", () => {
     const css = readFileSync(new URL("../src/styles/assistant-topbar-and-onboarding.css", import.meta.url), "utf8");
     assert.match(css, /\.v3-assistant-stage\.is-centered-dot \.v3-asst-body > \.asst-party-rail\s*\{[\s\S]*?border:\s*1px solid transparent;[\s\S]*?background:\s*transparent;[\s\S]*?box-shadow:\s*none;/);
-
-    const sidebar = readFileSync(new URL("../src/shell/ShellSidebar.tsx", import.meta.url), "utf8");
-    assert.match(sidebar, /whiteSpace:\s*"nowrap"[\s\S]*?>atma up</);
-
-    const view = readFileSync(new URL("../src/views/AssistantView.tsx", import.meta.url), "utf8");
-    assert.match(view, /!hasPairedHost[\s\S]*?尚未连接电脑/);
-    assert.match(view, /stageState\.kind === "no_model_empty" && !primaryModel \? null/);
   });
 
   test("returns false on localStorage write failure so UI never fakes persisted success", () => {

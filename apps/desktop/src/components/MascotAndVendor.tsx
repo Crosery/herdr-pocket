@@ -1,4 +1,6 @@
-import { useEffect, useId, useMemo, useRef, useState, type CSSProperties } from "react";
+import * as React from "react";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+const useSafeId = typeof React.useId === "function" ? React.useId : () => "mascot";
 import { assetUrl } from "../lib/bridge";
 import type {
   AgentGlyphPath,
@@ -384,7 +386,7 @@ export function VendorAvatar({
   size?: number;
   themeId?: string;
 }) {
-  const uid = useId().replace(/:/g, "");
+  const uid = useSafeId().replace(/:/g, "");
   const iconState = agentIconThemeStore.use((s) => s);
   const mode = useEffectiveAgentIconMode(dark === undefined ? undefined : dark ? "dark" : "light");
   const spec = useMemo(
@@ -474,7 +476,7 @@ export function VendorIcon({
   themeId?: string;
   modeOverride?: "light" | "dark";
 }) {
-  const uid = useId().replace(/:/g, "");
+  const uid = useSafeId().replace(/:/g, "");
   const iconState = agentIconThemeStore.use((s) => s);
   const mode = useEffectiveAgentIconMode(modeOverride);
   const spec = useMemo(

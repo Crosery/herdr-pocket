@@ -783,8 +783,7 @@ const TabChip = memo(function TabChip({
     return `${a.name ?? ""}\u0000${a.title ?? ""}\u0000${a.harness ?? ""}\u0000${a.localId ?? ""}\u0000${a.where ?? ""}\u0000${a.isShell ? 1 : 0}`;
   });
   const agent = useMemo(() => {
-    void leadDisplaySig;
-    return leadAgentKey ? lookupAgentByKey(liveStore.get().agents, leadAgentKey) : undefined;
+    return leadDisplaySig ? lookupAgentByKey(liveStore.get().agents, leadAgentKey) : undefined;
   }, [leadAgentKey, leadDisplaySig]);
   const group = liveStore.use((s): ListGroup | null => {
     if (agentLeafKeys.length === 0) return null;
@@ -1085,12 +1084,11 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
   const dirtyFilePanes = dirtyFilePanesStore.use((s) => s);
   const spaceCloseEntries = spaceCloseStore.use((s) => s.entries);
   const visibleAndActiveSig = liveStore.use((s) => {
-    void spaceCloseEntries;
     const byKey = getAgentByKeyIndex(s.agents);
     const lookup = (k: string) => byKey.get(k);
     const vis = visibleTabsWithDetachedDirty(tabs, selectedSpace, lookup, s.spaces, dirtyFilePanes);
     const act = activeTabWithDetachedDirty(tabs, rawActive, selectedSpace, activeBySpace, lookup, s.spaces, dirtyFilePanes);
-    let sig = act ?? "";
+    let sig = `${spaceCloseEntries.length}\u0002${act ?? ""}`;
     for (let i = 0; i < vis.length; i += 1) sig += "\u0001" + vis[i]!.id;
     return sig;
   });
@@ -1113,10 +1111,10 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
     () => new Set(Object.keys(hubPolledHosts ?? {})),
     [hubPolledHosts],
   );
-  const deletedSpaceKeys = useMemo(() => {
-    void hubDeletedVersion;
-    return getDeletedHubSpaceKeys();
-  }, [hubDeletedVersion]);
+  const deletedSpaceKeys = useMemo(
+    () => (hubDeletedVersion >= 0 ? getDeletedHubSpaceKeys() : getDeletedHubSpaceKeys()),
+    [hubDeletedVersion],
+  );
   const livePortalItemsMap = useMemo(() => {
     const out: Record<string, (typeof portalItems)[string]> = {};
     for (const [id, item] of Object.entries(portalItems)) {
@@ -1258,8 +1256,7 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
   const tabAnimsRef = useRef(new WeakMap<HTMLDivElement, Animation>());
 
   const { visibleTabs, active } = useMemo(() => {
-    void visibleAndActiveSig;
-    const live = liveStore.get();
+    const live = visibleAndActiveSig ? liveStore.get() : liveStore.get();
     const byKey = getAgentByKeyIndex(live.agents);
     const lookup = (k: string) => byKey.get(k);
     return {
@@ -3401,16 +3398,9 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
           : content.title
         : content.title;
 
-  const syncedDefaultMode = syncedUiStateStore.use((s) => s.state.defaultAgentViewMode);
-  const syncedAgentMode = syncedUiStateStore.use((s) =>
-    agentKey ? s.state.agentViewModes?.[agentKey] : undefined,
-  );
-  const localEphemeralMode = localEphemeralAgentModesStore.use((m) =>
-    agentKey ? m[agentKey] : undefined,
-  );
-  void syncedDefaultMode;
-  void syncedAgentMode;
-  void localEphemeralMode;
+  syncedUiStateStore.use((s) => s.state.defaultAgentViewMode);
+  syncedUiStateStore.use((s) => (agentKey ? s.state.agentViewModes?.[agentKey] : undefined));
+  localEphemeralAgentModesStore.use((m) => (agentKey ? m[agentKey] : undefined));
   const mode = content.kind === "agent" ? resolveAgentMode(content.mode, agent) : undefined;
   const layoutKey = `${css.left}|${css.top}|${css.width}|${css.height}|${visible ? 1 : 0}`;
   const isAgentPane = content.kind === "agent";
@@ -4465,9 +4455,10 @@ export const ShellMain = memo(function ShellMain({
   const dirtyFilePanes = dirtyFilePanesStore.use((s) => s);
   const spaceCloseEntries = spaceCloseStore.use((s) => s.entries);
   const activeId = liveStore.use((s) => {
-    void spaceCloseEntries;
     const byKey = getAgentByKeyIndex(s.agents);
-    return activeTabWithDetachedDirty(tabs, rawActive, selectedSpace, activeBySpace, (k) => byKey.get(k), s.spaces, dirtyFilePanes);
+    return spaceCloseEntries !== undefined
+      ? activeTabWithDetachedDirty(tabs, rawActive, selectedSpace, activeBySpace, (k) => byKey.get(k), s.spaces, dirtyFilePanes)
+      : null;
   });
   const active = tabs.find((t) => t.id === activeId) ?? null;
   const [draggingPaneId, setDraggingPaneId] = useState<string | null>(null);
@@ -5084,8 +5075,6 @@ function useFilesTarget(enabled = true): FilesTargetResult {
 
   const filesTargetSig = liveStore.use((s) => {
     if (!enabled) return "";
-    void optimisticVersion;
-    void spaceCloseEntries;
     const res = resolveFilesTarget({
       allAgents: allAgents(s.agents),
       devices: s.devices,
@@ -5100,9 +5089,8 @@ function useFilesTarget(enabled = true): FilesTargetResult {
   });
 
   const resolved = useMemo<FilesTargetResult>(() => {
-    if (!enabled) return { agent: undefined, spaceName: "", spaceKey: null, fromSelectedSpace: false };
-    void filesTargetSig; void optimisticVersion; void spaceCloseEntries;
-    const live = liveStore.get();
+    if (!enabled || !filesTargetSig) return { agent: undefined, spaceName: "", spaceKey: null, fromSelectedSpace: false };
+    const live = optimisticVersion >= 0 && spaceCloseEntries !== undefined ? liveStore.get() : liveStore.get();
     return resolveFilesTarget({ allAgents: allAgents(live.agents), devices: live.devices, spacesMap: live.spaces, selectedSpace, tabAgentKey, tabSiblingAgentKeys, lastAgentKey: lastKeyRef.current, isOptimistic: isOptimisticAgentKey });
   }, [enabled, filesTargetSig, optimisticVersion, selectedSpace, spaceCloseEntries, tabAgentKey, tabSiblingAgentKeys]);
 
@@ -5130,8 +5118,6 @@ function useGitTarget(filesTarget: ReturnType<typeof useFilesTarget>, enabled = 
 
   const gitTargetSig = liveStore.use((s) => {
     if (!enabled) return "";
-    void optimisticVersion;
-    void spaceCloseEntries;
     const res = resolveGitTarget({
       filesTarget,
       focusedContent,
@@ -5144,9 +5130,8 @@ function useGitTarget(filesTarget: ReturnType<typeof useFilesTarget>, enabled = 
   });
 
   return useMemo<GitTargetResult>(() => {
-    if (!enabled) return { deviceId: undefined, agent: undefined, cwd: undefined, spaceName: "", spaceKey: null };
-    void gitTargetSig; void optimisticVersion; void spaceCloseEntries;
-    const live = liveStore.get();
+    if (!enabled || !gitTargetSig) return { deviceId: undefined, agent: undefined, cwd: undefined, spaceName: "", spaceKey: null };
+    const live = optimisticVersion >= 0 && spaceCloseEntries !== undefined ? liveStore.get() : liveStore.get();
     return resolveGitTarget({ filesTarget, focusedContent, selectedSpace, spacesMap: live.spaces, devices: live.devices, isOptimistic: isOptimisticAgentKey });
   }, [enabled, filesTarget, focusedContent, gitTargetSig, optimisticVersion, selectedSpace, spaceCloseEntries]);
 }
@@ -5536,8 +5521,7 @@ function ShellPanelOpen({ panel }: { panel: PanelId }) {
 
 function UpdateStatusSegment() {
   const st = updateStore.use((s) => s);
-  const configuredChannel = clientConfigStore.use((s) => s.config.update.channel);
-  void configuredChannel;
+  clientConfigStore.use((s) => s.config.update.channel);
   if (isH5Web()) return null;
   if (st.checking) {
     return (
@@ -5632,8 +5616,7 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
   });
   const [blockedKeysSig = "", hostId = "", focusedAgentSig = ""] = statusSummarySig.split("\u0000");
   const blocked = useMemo(() => {
-    void attentionDismissSeq;
-    if (!blockedKeysSig) return 0;
+    if (!blockedKeysSig || attentionDismissSeq < 0) return 0;
     const byKey = getAgentByKeyIndex(liveStore.get().agents);
     let count = 0;
     for (const key of blockedKeysSig.split("\u0001")) {

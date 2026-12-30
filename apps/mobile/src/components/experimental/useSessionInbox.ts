@@ -1,5 +1,5 @@
 import { useMemo, useSyncExternalStore } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useOptionalQueryClient } from "../../lib/useOptionalQueryClient";
 import type { Agent, AssistantItem, Device } from "@herdr-pocket/protocol";
 import * as assistant from "../../lib/assistant";
 import { selectExperimentalSessionsHubSig, selectPendingAssistantActionListSig } from "../../lib/experimentalRenderSelectors";
@@ -42,7 +42,7 @@ export function useInboxSnapshot(showShells?: boolean) {
 
 /** The card and the tab count use exactly the same host, deduplication and binding rules. */
 export function useSessionInbox(snapshot: InboxSnapshot) {
-  const qc = useQueryClient();
+  const qc = useOptionalQueryClient();
   const closeScope = useMemo(() => createMobileCloseScope("inbox", qc), [qc]);
   const closeVer = useSyncExternalStore(subscribeMobileSpaceClosing, getMobileSpaceClosingVersion, getMobileSpaceClosingVersion);
   const timelineSelector = useMemo(() => createRefGuardedSelector(

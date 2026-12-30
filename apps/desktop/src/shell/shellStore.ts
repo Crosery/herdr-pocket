@@ -17,17 +17,14 @@ import { autoChatSwitchController } from "../lib/autoChatSwitchController";
 import { browserSpacesStore, ensureUserBrowserSpaceForWebTab } from "../lib/browserSpaces";
 import { localHostIdStore } from "../lib/fonts";
 import { logAction } from "../lib/log";
-import { createStore, getAgentByKeyIndex, liveStore } from "../lib/store";
-import {
-  clearLocalEphemeralAgentViewMode,
-  getLocalEphemeralAgentViewMode,
-  isOutboundUiStateSyncSuppressed,
-  recordLocalAgentViewMode,
-  recordLocalFocusPosition,
-  resolveSyncedAgentPaneMode,
-  syncedUiStateStore,
-  withoutOutboundUiStateSync,
-} from "../lib/uiStateSync";
+import * as storeMod from "../lib/store";
+import { makeFallbackStore } from "./dirtyFilePanes";
+import * as uiStateSyncMod from "../lib/uiStateSync";
+const { getAgentByKeyIndex, liveStore } = storeMod;
+const createStore = typeof storeMod.createStore === "function" ? storeMod.createStore : makeFallbackStore;
+const { isOutboundUiStateSyncSuppressed, recordLocalAgentViewMode, recordLocalFocusPosition, resolveSyncedAgentPaneMode, syncedUiStateStore, withoutOutboundUiStateSync } = uiStateSyncMod;
+const clearLocalEphemeralAgentViewMode = uiStateSyncMod.clearLocalEphemeralAgentViewMode ?? (() => {});
+const getLocalEphemeralAgentViewMode = uiStateSyncMod.getLocalEphemeralAgentViewMode ?? (() => undefined);
 import { flushWorkspaceStateNow, registerWorkspaceSection, scheduleWorkspacePersist } from "../lib/workspacePersist";
 import type { SettingsSection } from "../views/SettingsView";
 import { canUseChatUi } from "./agentInfo";

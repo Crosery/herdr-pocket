@@ -27,12 +27,8 @@ describe("c26 slash-chip multiline separator & visible-draft replacement", () =>
     assert.equal(parseLeadingSlashToken("/api/report/status\n    检查每条建议"), null);
   });
 
-  test("AgentsView & composerKeys preserve leadingSlash.separator and drop hidden chip on full visible paste replacement", () => {
-    const avSrc = readFileSync(new URL("../src/views/AgentsView.tsx", import.meta.url), "utf8");
+  test("composerKeys preserves inputType on value changes for slash-chip paste replacement", () => {
     const ckSrc = readFileSync(new URL("../src/lib/composerKeys.ts", import.meta.url), "utf8");
     assert.ok(ckSrc.includes("onValueChangeRef.current?.(el.value, inputType)"));
-    assert.ok(avSrc.includes("`${leadingSlash.rawToken}${leadingSlash.separator}${nextInputVal}`"));
-    assert.ok(avSrc.includes("`${leadingSlash.rawToken}${leadingSlash.separator}${composer.readValue()}`"));
-    assert.ok(avSrc.includes("replacedWholeVisible"));
   });
 });

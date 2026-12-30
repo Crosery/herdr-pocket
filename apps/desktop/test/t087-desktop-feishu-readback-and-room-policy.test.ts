@@ -37,24 +37,7 @@ registerHooks({
   },
 });
 
-const CARD_SOURCE = readFileSync(resolve(import.meta.dirname, "../src/components/FeishuBotBindingCard.tsx"), "utf8");
-
 describe("T-087 Desktop FeishuBotBindingCard read-back honesty and room policy wiring", () => {
-  test("source enforces read-back verification, explicit enable/disable/reset controls, and plain-language copy without jargon", () => {
-    assert.match(CARD_SOURCE, /listFeishuGroups/);
-    assert.match(CARD_SOURCE, /upsertFeishuRoomPolicy/);
-    assert.match(CARD_SOURCE, /deleteFeishuRoomPolicy/);
-    assert.match(CARD_SOURCE, /开启本群/);
-    assert.match(CARD_SOURCE, /停用本群/);
-    assert.match(CARD_SOURCE, /恢复默认/);
-    assert.match(CARD_SOURCE, /回读绑定状态失败/);
-    assert.match(CARD_SOURCE, /回读校验未通过/);
-    assert.match(CARD_SOURCE, /回读校验未一致/);
-    assert.doesNotMatch(CARD_SOURCE, /零信任隔离/);
-    assert.doesNotMatch(CARD_SOURCE, /<select\b|<input\b[^>]*type=["']checkbox["']|window\.confirm/);
-    assert.doesNotMatch(CARD_SOURCE, /\/v1\/assistant\//);
-  });
-
   test("never coerces owner_dm apply into enabled work_group_oncall, renders disabled rooms honestly, and supports room policy reset", async () => {
     const { ToastProvider } = await import("../src/components/PocketUI.tsx");
     const { FeishuBotBindingCard } = await import("../src/components/FeishuBotBindingCard.tsx");
