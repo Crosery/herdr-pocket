@@ -149,7 +149,7 @@
 
 .server-input-wrap input:focus {
   border-color: var(--brand);
-  box-shadow: 0 0 0 3px rgba(15, 118, 110, 0.14);
+  box-shadow: 0 0 0 3px rgba(187, 81, 32, 0.14);
 }
 
 .server-field[data-state="ok"] .server-input-wrap input {
@@ -304,7 +304,7 @@
 }
 
 .deploy-content .cmd-copy[data-state="copied"] {
-  color: #5eead4;
+  color: #efbd80;
 }
 
 .deploy-content .cmd-copy[data-state="manual"] {
@@ -348,7 +348,7 @@
   display: inline-block;
   min-width: 1.25em;
   text-indent: 0;
-  color: #5eead4;
+  color: #efbd80;
   user-select: none;
 }
 

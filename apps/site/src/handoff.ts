@@ -27,156 +27,98 @@ function buildScenarios(): {
   };
 
   const modes: Record<DemoMode, Record<StepKey, StepView>> = {
-    approval: {
-      initial: {
-        origin: "workstation",
-        context: "auth/callback.ts",
-        tag: t("等待确认", "Needs review"),
-        title: t("确认 OAuth state 空参数兼容策略？", "Approve OAuth empty-state policy?"),
-        body: t("旧回调允许空 state 参数，点击按钮直接体验跨端拍板。", "Legacy callbacks allowed empty state. Decide right here."),
-        consoleText: t(
-          "待拍板 · auth/callback.ts\n1) 严格校验 state 并拒绝旧令牌（推荐）\n2) 开启 7 天兼容过渡期并记录告警",
-          "Pending · auth/callback.ts\n1) Enforce strict state check & reject legacy tokens (Recommended)\n2) Enable 7-day compatibility window with audit logs",
-        ),
-        primary: [t("采用推荐：严格校验", "Approve strict check"), "primary"],
-        secondary: [t("开启 7 天兼容期", "7-day compat"), "secondary"],
-      },
-      primary: {
-        origin: "workstation",
-        context: "auth/callback.ts",
-        tag: t("已送达电脑", "Sent to host"),
-        title: t("已批准严格校验 · 回归测试通过", "Strict policy approved · tests green"),
-        body: t("你的决定已同步至 workstation，Agent 自动继续完成验证。", "Decision delivered to workstation. Verification passed automatically."),
-        consoleText: t(
-          "✓ 已写入策略：requireNonEmptyState = true\n✓ auth/callback.spec.ts  14 passed · 0 failed\n✓ state_replay_blocked · 等待合并",
-          "✓ Applied: requireNonEmptyState = true\n✓ auth/callback.spec.ts  14 passed · 0 failed\n✓ state_replay_blocked · ready to merge",
-        ),
-        primary: [t("撤回并重选", "Undo & re-decide"), "initial"],
-        secondary: [t("改用 7 天兼容期", "Switch to 7-day"), "secondary"],
-      },
-      secondary: {
-        origin: "workstation",
-        context: "auth/callback.ts",
-        tag: t("过渡期已启", "Compat enabled"),
-        title: t("已开启 7 天过渡期 · 告警日志就绪", "7-day compat window active"),
-        body: t("先放行旧版客户端并记录来源，到期前小羊会自动提醒收口。", "Legacy clients stay online with telemetry; Xiaoyang schedules follow-up."),
-        consoleText: t(
-          "✓ compatWindowDays = 7 · auditEmptyState = true\n✓ 已在小羊日程登记：7 天后复查旧客户端占比",
-          "✓ compatWindowDays = 7 · auditEmptyState = true\n✓ Reminder scheduled with Xiaoyang in 7 days",
-        ),
-        primary: [t("改用严格校验", "Switch to strict"), "primary"],
-        secondary: [t("重新体验", "Reset"), "initial"],
-      },
-    },
-
     assistant: {
       initial: {
-        origin: t("小羊助理", "Xiaoyang"),
-        context: t("2 台电脑在线", "2 hosts online"),
-        tag: t("跨机巡检", "Cross-host triage"),
-        title: t("两台电脑现在哪件事最急？", "What needs attention across machines?"),
-        body: t("小羊同时盯着多台电脑，不打断你，只在关键节点汇总。", "Xiaoyang watches every host and surfaces only blocking choices."),
-        consoleText: t(
-          "workstation · 1 项待确认（auth/callback.ts 策略选择）\nbuildbox    · 全部 42 项检查通过，等待发布放行",
-          "workstation · 1 awaiting approval (auth/callback.ts)\nbuildbox    · 42/42 release checks passed, ready to publish",
-        ),
-        primary: [t("先暂停发布，优先处理待确认", "Hold release & prioritize"), "primary"],
-        secondary: [t("汇总今日进展", "Today's digest"), "secondary"],
+        origin: t("小羊助理", "Xiaoyang"), context: t("2 台电脑", "2 computers"), tag: t("进行中", "In progress"),
+        title: t("两台电脑，现在做到哪了？", "How are my two projects going?"),
+        body: t("官网的下载按钮修好了。手机布局还差一轮窄屏检查。", "The download button is fixed. One small-screen check remains."),
+        consoleText: t("公司 Mac|官网更新|已完成\n家里 Mac|手机适配|检查中", "Office Mac|Website|Done\nHome Mac|Mobile layout|Testing"),
+        primary: [t("让小羊跟进", "Follow up"), "primary"], secondary: [t("看今日进展", "See progress"), "secondary"],
       },
       primary: {
-        origin: t("小羊助理", "Xiaoyang"),
-        context: "buildbox · release",
-        tag: t("已协调两台电脑", "Coordinated"),
-        title: t("已通知 buildbox 暂缓发布", "Release paused on buildbox"),
-        body: t("发布流程保持在本地草稿，待你确认 workstation 改动后一起放行。", "Release stays local until your workstation check-in is approved."),
-        consoleText: t(
-          "✓ buildbox/release：已置为待放行，不会自动推包\n✓ workstation/backend：已置顶到手机「需要你」列表",
-          "✓ buildbox/release: held locally, auto-publish paused\n✓ workstation/backend: pinned to top of Mobile inbox",
-        ),
-        primary: [t("查看今日汇总", "See daily digest"), "secondary"],
-        secondary: [t("重新巡检", "Reset triage"), "initial"],
+        origin: t("小羊助理", "Xiaoyang"), context: t("手机适配", "Mobile layout"), tag: t("已安排", "Scheduled"),
+        title: t("我来盯着，检查完告诉你。", "I’ll let you know when it’s done."),
+        body: t("已把窄屏检查交给家里的项目助理，官网这边不用等。", "The assistant on your home Mac is checking the layout. Work on the site can continue."),
+        consoleText: t("家里 Mac|手机适配|已接手\n小羊助理|检查结束后|提醒我", "Home Mac|Layout check|Assigned\nXiaoyang|When done|Notify me"),
+        primary: [t("看检查结果", "See results"), "secondary"], secondary: [t("重新体验", "Reset"), "initial"],
       },
       secondary: {
-        origin: t("小羊助理", "Xiaoyang"),
-        context: t("实时汇总", "Live digest"),
-        title: t("今日 2 台电脑已完成 6 项构建检查", "6 build checks green across 2 hosts"),
-        tag: t("全部健康", "All healthy"),
-        body: t("桌面端、移动端与加密直连延迟均在目标范围内。", "Desktop, mobile, and encrypted direct links are all green."),
-        consoleText: t(
-          "✓ 桌面端 macOS / Windows / Linux：6/6 通过\n✓ 移动端 Android / iOS / HarmonyOS：3/3 通过 · 直连延迟 11 ms",
-          "✓ Desktop macOS / Windows / Linux: 6/6 passed\n✓ Mobile Android / iOS / HarmonyOS: 3/3 passed · Direct link 11 ms",
-        ),
-        primary: [t("先暂停发布", "Hold release"), "primary"],
-        secondary: [t("返回巡检", "Back"), "initial"],
+        origin: t("小羊助理", "Xiaoyang"), context: t("今日进展", "Today"), tag: t("已完成", "Complete"),
+        title: t("两件事都做完了。", "Both projects are ready."),
+        body: t("下载入口已恢复，手机上的按钮在窄屏下也能完整显示。", "The download link works and the button fits on narrow screens."),
+        consoleText: t("公司 Mac|下载按钮|已修复\n家里 Mac|窄屏检查|已通过", "Office Mac|Download link|Fixed\nHome Mac|Narrow screen|Passed"),
+        primary: [t("再体验一次", "Try again"), "initial"], secondary: [t("回看跟进", "See follow-up"), "primary"],
       },
     },
-
+    approval: {
+      initial: {
+        origin: t("公司 Mac", "Office Mac"), context: "website", tag: t("待审阅", "Review"),
+        title: t("准备发布，先看看改了什么。", "One last look before release."),
+        body: t("差异和检查结果都在这里。你可以决定仅保留草稿，或生成预览。", "Review the changes, then make a preview or keep the draft."),
+        consoleText: t("首页文案|修改 1 处|待预览\n页面检查|桌面与手机|已通过", "Headline|One change|Ready\nChecks|Web & phone|Passed"),
+        primary: [t("生成预览", "Build preview"), "primary"], secondary: [t("保留草稿", "Keep draft"), "secondary"],
+      },
+      primary: {
+        origin: t("公司 Mac", "Office Mac"), context: "website", tag: t("已生成", "Built"),
+        title: t("预览准备好了，线上没变。", "Preview ready. The site is unchanged."),
+        body: t("任务已交回公司电脑，你可以在手机上继续审阅。", "Your office Mac finished the build. Review it from your phone."),
+        consoleText: t("预览版本|仅本次体验|已就绪\n公开版本|无变化|未发布", "Preview|This demo|Ready\nPublic site|No changes|Not live"),
+        primary: [t("回到审阅", "Review again"), "initial"], secondary: [t("改存草稿", "Keep draft"), "secondary"],
+      },
+      secondary: {
+        origin: t("公司 Mac", "Office Mac"), context: "website", tag: t("草稿", "Draft"),
+        title: t("改动留在草稿里。", "Your changes are still in draft."),
+        body: t("没有触发发布。需要时再从这里接着审。", "Nothing was published. Continue the review at any time."),
+        consoleText: t("首页文案|本地保留|草稿\n公开版本|无变化|未发布", "Headline|Local only|Draft\nPublic site|No changes|Not live"),
+        primary: [t("生成预览", "Build preview"), "primary"], secondary: [t("回到审阅", "Review again"), "initial"],
+      },
+    },
     terminal: {
       initial: {
-        origin: "buildbox",
-        context: "release · xterm",
-        tag: t("实时终端", "Live terminal"),
-        title: t("不用切 SSH，直接把指令送进终端", "Steer live terminals without SSH"),
-        body: t("查看构建输出、追加命令或随时中断，手机与桌面保持同一现场。", "Inspect live output, send commands, or pause cleanly from any device."),
-        consoleText: "$ pnpm verify:fast\n✓ typecheck & unit suites (0 errors)\n> awaiting next command…",
-        primary: [t("发送：生成发布预览", "Run: build preview"), "primary"],
-        secondary: [t("发送中断并暂挂", "Pause session"), "secondary"],
+        origin: t("公司 Mac", "Office Mac"), context: "website", tag: t("终端演示", "Terminal demo"),
+        title: t("电脑上的终端，手机接着用。", "Your terminal, right on your phone."),
+        body: t("上次的输出还在。试试发送一条指令，看它如何接着运行。", "Pick up from the last line. Try a command to see what happens."),
+        consoleText: "$ pnpm test\n42 passed  ·  0 failed\n$ _",
+        primary: [t("运行构建", "Run build"), "primary"], secondary: [t("查看改动", "View changes"), "secondary"],
       },
       primary: {
-        origin: "buildbox",
-        context: "release · xterm",
-        tag: t("执行完成", "Completed"),
-        title: t("构建预览已就绪 · HTTP 200", "Preview bundle ready · HTTP 200"),
-        body: t("改动已通过校验并生成预览，可继续追加指令或切到空间浏览器验看。", "Checks passed and preview is live; inspect output or hand off to browser."),
-        consoleText:
-          "$ atma preview --verify\n✓ dist/index.html built (0 warnings)\n✓ preview live · HTTP 200 · direct link 11 ms",
-        primary: [t("暂挂该会话", "Pause session"), "secondary"],
-        secondary: [t("重置终端", "Reset terminal"), "initial"],
+        origin: t("公司 Mac", "Office Mac"), context: "website", tag: t("构建完成", "Built"),
+        title: t("构建结束，结果就在手边。", "Build complete. Here’s the output."),
+        body: t("从手机发出的命令，留在同一个终端里。", "Your command ran in the same terminal session."),
+        consoleText: "$ pnpm build\nGenerated dist/index.html\nBuild completed in 1.2s",
+        primary: [t("查看改动", "View changes"), "secondary"], secondary: [t("重新体验", "Reset"), "initial"],
       },
       secondary: {
-        origin: "buildbox",
-        context: "release · xterm",
-        tag: t("已安全暂挂", "Paused"),
-        title: t("已发送中断，当前上下文完整保留", "Session paused cleanly"),
-        body: t("随时可以接着跑，不会丢历史输出和工作区改动。", "Resume any time with full transcript and working tree preserved."),
-        consoleText: "^C\n✓ session paused safely · working tree clean\n> ready to resume on your command",
-        primary: [t("恢复：生成发布预览", "Resume: build preview"), "primary"],
-        secondary: [t("重置终端", "Reset terminal"), "initial"],
+        origin: t("公司 Mac", "Office Mac"), context: "website", tag: t("改动摘要", "Changes"),
+        title: t("只改了首页和按钮样式。", "Just the homepage and buttons."),
+        body: t("对照改动再运行构建，或回到刚才的输出。", "Check the files, then build or go back to the test results."),
+        consoleText: "$ git diff --stat\nindex.html     | 2 +-\nhero.css       | 6 ++++--",
+        primary: [t("运行构建", "Run build"), "primary"], secondary: [t("返回终端", "Back"), "initial"],
       },
     },
-
     headline: {
       initial: {
-        origin: t("工作电脑", "Work laptop"),
-        context: t("网站首页", "Website"),
-        tag: t("现场改稿", "Live edit"),
-        title: t("这个首页，换个标题试试？", "Try a different headline?"),
-        body: t("直接改动本页顶部两行大字，原稿随时一键换回。", "Preview directly on this page and revert in one click."),
-        consoleText: t("当前标题：带上进度，不用带电脑。", "Current headline: Leave your desk. Keep your flow."),
-        primary: [t("预览新标题", "Preview edit"), "primary"],
-        secondary: [t("保留原稿", "Keep original"), "secondary"],
+        origin: t("本页预览", "Preview"), context: t("标题", "Headline"), tag: t("原稿", "Original"),
+        title: t("换个说法，让这页自己演示。", "Try a different headline."),
+        body: t("点一下，看看页面顶部的标题怎么变。仅在你的浏览器里预览。", "Change the headline above, only in this browser."),
+        consoleText: t("带上进度，不用带电脑。", "Leave your desk. Keep your flow."),
+        primary: [t("试试新标题", "Try an edit"), "primary"], secondary: [t("对比两版", "Compare"), "secondary"],
         headline: "original",
       },
       primary: {
-        origin: t("工作电脑", "Work laptop"),
-        context: t("网站首页", "Website"),
-        tag: t("草稿预览中", "Draft live"),
-        title: t("顶部大字已实时切换，读起来怎么样？", "Headline updated live — how does it read?"),
-        body: t("只改了本页主标题，不会发布，随时可恢复原稿。", "Only the hero headline changed locally. Undo anytime."),
-        consoleText: t("预览标题：你先出门，任务接着跑。", "Preview headline: Step away. Let it run."),
-        primary: [t("换回原稿", "Revert to original"), "initial"],
-        secondary: [t("保留此草稿", "Keep draft"), "secondary"],
+        origin: t("本页预览", "Preview"), context: t("标题", "Headline"), tag: t("新稿", "New"),
+        title: t("已经换上新标题了。", "The headline has changed."),
+        body: t("上方标题和右侧预览已经同步。随时可以一键恢复。", "The page and preview match. Change it back whenever you like."),
+        consoleText: t("你先出门，任务接着跑。", "Step away. Let it run."),
+        primary: [t("恢复原稿", "Restore"), "initial"], secondary: [t("对比两版", "Compare"), "secondary"],
         headline: "proposal",
       },
       secondary: {
-        origin: t("工作电脑", "Work laptop"),
-        context: t("网站首页", "Website"),
-        tag: t("已确认回执", "Saved"),
-        title: t("原稿状态已确认", "Selection recorded"),
-        body: t("未发布到线上，你随时可以重新预览对比。", "Nothing published. Preview again whenever you like."),
-        consoleText: t("状态：本地草稿已保存 · 原稿随时可切回", "Status: local draft saved · reversible anytime"),
-        primary: [t("预览新标题", "Preview edit"), "primary"],
-        secondary: [t("重新体验", "Start over"), "initial"],
+        origin: t("本页预览", "Preview"), context: t("标题", "Headline"), tag: t("对比", "Compare"),
+        title: t("两版并排看，随时切换。", "Two versions. Pick one to preview."),
+        body: t("选择后会直接在顶部显示，切换场景就恢复原稿。", "Preview either version. Switching demos restores the original."),
+        consoleText: t("原稿：带上进度，不用带电脑。\n新稿：你先出门，任务接着跑。", "Original: Leave your desk. Keep your flow.\nNew: Step away. Let it run."),
+        primary: [t("看新稿", "New copy"), "primary"], secondary: [t("看原稿", "Original"), "initial"],
         headline: "original",
       },
     },
@@ -208,7 +150,7 @@ export function initHandoff(): void {
   if (!question || !reason || !nextBtn || !backBtn || !actions) return;
 
   const motionQuery = matchMedia("(prefers-reduced-motion: reduce)");
-  let mode: DemoMode = "approval";
+  let mode: DemoMode = "assistant";
   let step: StepKey = "initial";
   let data = buildScenarios();
   let lastHeadline: HeadlineVersion = "original";
@@ -247,6 +189,7 @@ export function initHandoff(): void {
 
     card.dataset.mode = mode;
     card.dataset.scene = step;
+    card.querySelector("#demo-panel")?.setAttribute("aria-labelledby", `demo-tab-${mode}`);
 
     for (const btn of modeBtns) {
       const selected = btn.dataset.demoMode === mode;
@@ -263,7 +206,21 @@ export function initHandoff(): void {
     if (tagEl) tagEl.textContent = view.tag;
     question.textContent = view.title;
     reason.textContent = view.body;
-    if (consoleEl) consoleEl.textContent = view.consoleText;
+    if (consoleEl) {
+      if (mode === "terminal" || mode === "headline") {
+        consoleEl.textContent = view.consoleText;
+      } else {
+        consoleEl.replaceChildren(...view.consoleText.split("\n").map(row => {
+          const line = document.createElement("div");
+          for (const text of row.split("|")) {
+            const cell = document.createElement("span");
+            cell.textContent = text;
+            line.append(cell);
+          }
+          return line;
+        }));
+      }
+    }
     nextBtn.textContent = view.primary[0];
     backBtn.textContent = view.secondary[0];
 

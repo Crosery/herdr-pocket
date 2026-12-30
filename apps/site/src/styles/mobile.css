@@ -1,10 +1,10 @@
 /* ==================== 01 / Mobile Preview ==================== */
 .pocket-preview {
-  --photo-ink: #161b22;
-  --photo-copy: #4b5563;
-  --photo-key: #0f766e;
+  --photo-ink: #181816;
+  --photo-copy: #464540;
+  --photo-key: #bb5120;
   --photo-line: #d8d1c7;
-  --photo-well: #e5e0d8;
+  --photo-well: #e6e2da;
   --photo-paper: #ffffff;
   background: var(--paper-warm);
   color: var(--photo-ink);
@@ -18,10 +18,10 @@
 .pocket-preview[data-picture$="dark"] {
   --photo-ink: #f8fafc;
   --photo-copy: #cbd5e1;
-  --photo-key: #5eead4;
+  --photo-key: #efbd80;
   --photo-line: rgba(248, 250, 252, 0.16);
   --photo-well: rgba(248, 250, 252, 0.1);
-  --photo-paper: #23303a;
+  --photo-paper: #262421;
   background: #14191f;
   border-block-color: rgba(248, 250, 252, 0.08);
 }
@@ -77,7 +77,7 @@
   margin-inline: auto;
   display: grid;
   align-items: center;
-  background: #161b22;
+  background: #181816;
   border-radius: 36px;
   padding: 7px;
   box-shadow:

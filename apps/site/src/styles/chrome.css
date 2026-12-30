@@ -101,8 +101,9 @@
 }
 
 .nav-links a.is-current {
-  color: var(--brand);
-  background: var(--brand-soft);
+  color: var(--ink);
+  font-weight: 680;
+  background: linear-gradient(var(--brand), var(--brand)) center calc(100% - 2px) / 18px 2px no-repeat;
 }
 
 .nav-actions {

@@ -9,9 +9,13 @@ const handoff = read("src/handoff.ts");
 const css = readdirSync(new URL("src/styles", site)).filter(name => name.endsWith(".css"))
   .map(name => read("src/styles/" + name)).join("\n");
 
-test("Atmamis default marketing theme: ink action + accessible lavender, not the old mint UI", () => {
+test("Atmamis default marketing theme: warm paper + charcoal ink + terracotta accents (zero legacy mint green or lavender purple)", () => {
   assert.doesNotMatch(css, /#(?:0f766e|115e59|5eead4|f0fdfa|ecfdf5)\b|rgba?\(15,\s*118,\s*110/i);
-  assert.match(css, /--brand:\s*#6552a0/i);
+  assert.doesNotMatch(css, /#(?:6552a0|4c387e|f0edfa|f3effd|8664b1|503a82|eee8fa|e4daf9)\b|rgba?\(101,\s*82,\s*160/i);
+  assert.match(css, /--bg:\s*#faf8f5/i);
+  assert.match(css, /--ink:\s*#181816/i);
+  assert.match(css, /--terracotta:\s*#c65a28/i);
+  assert.match(css, /--brand:\s*#bb5120/i);
   assert.match(css, /\.hero \.btn-primary\s*\{[^}]*background:\s*var\(--ink\)/);
   assert.match(html, /id="hero-dl-btn" href="#downloads"/);
   assert.match(html, /id="watch-film-btn"[^>]*data-play-video/);
