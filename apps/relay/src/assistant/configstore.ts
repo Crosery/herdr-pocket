@@ -98,6 +98,8 @@ export interface EffectiveConfig {
   subTargets?: LlmTarget[];
   executionMode: AssistantExecutionMode;
   autoFailover: boolean;
+  /** Compact concise replies by default (concise conclusions + compact action cards). */
+  compactReplies: boolean;
   acp: AssistantAcpConfig;
   subAssistant: AssistantSubAssistantConfig;
   connectors: AssistantConnectorConfig[];
@@ -105,7 +107,7 @@ export interface EffectiveConfig {
   name: string;
   firstByteMs?: number;
   live?: LiveConfig;
-  view: AssistantConfigView;
+  view: AssistantConfigView & { compactReplies: boolean };
 }
 
 export class ConfigError extends Error {
@@ -156,6 +158,7 @@ interface Saved {
   voice?: SavedVoice;
   executionMode?: AssistantExecutionMode;
   autoFailover?: boolean;
+  compactReplies?: boolean;
   acp?: AssistantAcpConfig;
   subAssistant?: AssistantSubAssistantConfig;
   connectors?: AssistantConnectorConfig[];
@@ -656,6 +659,7 @@ export class ConfigStore {
     const executionMode: AssistantExecutionMode = s.executionMode === "acp" ? "acp" : "model";
     const acp = sanitizeAcpConfig(s.acp, DEFAULT_ACP_CONFIG);
     const autoFailover = typeof s.autoFailover === "boolean" ? s.autoFailover : acp.fallbackToModel !== false;
+    const compactReplies = s.compactReplies !== false;
     const subAssistant = sanitizeSubAssistantConfig(s.subAssistant, DEFAULT_SUB_ASSISTANT_CONFIG);
     const connectors = sanitizeConnectors(s.connectors);
     const lifecycleState = this.lifecycle();
@@ -683,39 +687,17 @@ export class ConfigStore {
       targets,
       ...(fallbackTargets.length ? { fallbackTargets } : {}),
       ...(subTargets.length ? { subTargets } : {}),
-      executionMode,
-      autoFailover,
-      acp,
-      subAssistant,
-      connectors,
-      onboardingCompleted,
-      name,
+      executionMode, autoFailover, compactReplies, acp, subAssistant, connectors, onboardingCompleted, name,
       ...(this.base.firstByteMs ? { firstByteMs: this.base.firstByteMs } : {}),
       ...(voice.live ? { live: voice.live } : {}),
       view: {
         rev: s.rev, name: name || "助理",
         ...(this.store.firstConversation ? { firstConversation: name || onboardingCompleted ? "established" : "unnamed" } as const : {}),
-        providers: [...providers.values()].map((p) => p.view),
-        models,
-        voice: voice.view,
-        executionMode,
-        autoFailover,
-        acp,
-        subAssistant,
-        connectors,
-        onboardingCompleted,
-        edited: !!(
-          s.name ||
-          s.models ||
-          (s.voice && Object.keys(s.voice).length) ||
-          Object.keys(s.providers).length ||
-          s.executionMode ||
-          s.autoFailover !== undefined ||
-          s.acp ||
-          s.subAssistant ||
-          (s.connectors && s.connectors.length) ||
-          s.onboardingCompleted
-        ),
+        providers: [...providers.values()].map((p) => p.view), models, voice: voice.view,
+        executionMode, autoFailover, compactReplies, acp, subAssistant, connectors, onboardingCompleted,
+        edited: !!(s.name || s.models || (s.voice && Object.keys(s.voice).length) || Object.keys(s.providers).length ||
+          s.executionMode || s.autoFailover !== undefined || s.compactReplies !== undefined || s.acp || s.subAssistant ||
+          (s.connectors && s.connectors.length) || s.onboardingCompleted),
         ...(s.updatedAt ? { updatedAt: s.updatedAt, updatedBy: s.updatedBy } : {}),
         warnings,
       },
@@ -814,7 +796,7 @@ export class ConfigStore {
   // ---------------------------------------------------------------------------
 
   /** Applies one change from a phone, all or nothing. Returns a line for the log (never a key). */
-  apply(change: AssistantConfigChange, by: string): string {
+  apply(change: AssistantConfigChange & { compactReplies?: boolean }, by: string): string {
     const s = this.saved();
     if (typeof change?.rev !== "number" || change.rev !== s.rev) throw new ConfigError(409, "conflict", "另一台手机刚改过设置，先刷新再改。");
     const now = Date.now();
@@ -878,11 +860,14 @@ export class ConfigStore {
       said.push(`mode ${change.executionMode}`);
     }
     if (change.autoFailover !== undefined) {
-      if (typeof change.autoFailover !== "boolean") {
-        throw new ConfigError(400, "bad_request", "autoFailover 需要是布尔值。");
-      }
+      if (typeof change.autoFailover !== "boolean") throw new ConfigError(400, "bad_request", "autoFailover 需要是布尔值。");
       next.autoFailover = change.autoFailover;
       said.push(`autoFailover ${change.autoFailover ? "on" : "off"}`);
+    }
+    if (change.compactReplies !== undefined) {
+      if (typeof change.compactReplies !== "boolean") throw new ConfigError(400, "bad_request", "compactReplies 需要是布尔值。");
+      next.compactReplies = change.compactReplies;
+      said.push(`compactReplies ${change.compactReplies ? "on" : "off"}`);
     }
     if (change.acp !== undefined) {
       if (change.acp === null) {

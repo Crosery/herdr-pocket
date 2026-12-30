@@ -20,6 +20,7 @@ import {
   type OwnerActivitySnapshot,
 } from "@herdr-pocket/protocol";
 import { awayDelay, isSocialChannel } from "./smartOutreachPolicy.ts";
+import { evaluateChannelEscalationPolicy } from "./channelEscalationPolicy.ts";
 import type { OutboundDispatchResult, SingleOutboundGateway } from "./outboundGateway.ts";
 import {
   CrossSurfaceIncidentLedger,
@@ -484,12 +485,19 @@ export class ProactiveDeliveryArbiter {
       };
     }
 
-    // Pick STRICTLY ONE best external channel (no multi-channel blast!).
-    const plan = this.planSingleChannelDelivery({
+    // Pick STRICTLY ONE best external channel for Wave 1 (never simultaneous QQ+WeChat),
+    // and enable on-demand paired backup escalation if owner remains unread past window.
+    const escalation = evaluateChannelEscalationPolicy({
       urgency: "urgent",
+      priority: "critical",
+      requiresOwnerDecision: p0.verifiedBy === "approval_gate",
+      systemVerifiedEmergency: true,
       sourceChannel: p0.sourceChannel,
+      boundChannels: this.gateway.availableChannels(),
+      configuredPriority: this.getConfiguredPriority?.(),
+      ownerActivity,
     });
-    const singleTarget = plan.externalWave1Channel ?? plan.primaryChannel;
+    const singleTarget = escalation.externalWave1Channel ?? escalation.primaryChannel;
     if (!singleTarget) {
       const metric = recordMetric(false, p0.incidentKey);
       return {
@@ -503,7 +511,17 @@ export class ProactiveDeliveryArbiter {
       urgency: "urgent",
       channels: [singleTarget],
       userExplicitDualChannel: false,
-      escalateBackup: false,
+      escalateBackup: escalation.escalateBackup,
+      ...(escalation.followupWaves.length > 0
+        ? {
+            followupWaves: escalation.followupWaves.map((step) => ({
+              delayMs: step.delayMs,
+              channels: [step.channel],
+            })),
+          }
+        : {}),
+      systemVerifiedEmergency: true,
+      allowEmergencyMultiChannelChase: escalation.allowTimedBackupEscalation,
       dedupKey: p0.dedupKey,
       incidentKey: p0.incidentKey,
       stateFingerprint: fp,
