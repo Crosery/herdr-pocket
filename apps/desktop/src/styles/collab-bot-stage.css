@@ -522,23 +522,19 @@
   min-width: 44px;
 }
 .assistant-pane-root[data-conversation] .asst-msg-meta .asst-save-task-link { justify-content: center; }
-/* One quiet highlight moves through the current action, never the rows,
-   body or timer. The entire label remains readable without animation. */
+/* One quiet highlight pulses on the current action, never the rows,
+   body or timer. Uses GPU-composited opacity only (Issue #98 WebKit guard). */
 .pk-trace-motion .ctv-shimmer-decor { display: none; }
 @media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
-  @supports (background-clip: text) {
-    html:not([data-platform="linux-webkit"]) .pk-trace-motion .ctv-root.is-live .ctv-ds-head-lead .ctv-shimmer-base {
-      background-image: linear-gradient(105deg, var(--muted) 34%, var(--ink) 50%, var(--muted) 66%);
-      background-size: 360% 100%;
-      background-clip: text;
-      color: transparent;
-      animation: cb-reading-light 3.2s linear infinite;
-    }
+  html:not([data-platform="linux-webkit"]) .pk-trace-motion .ctv-root.is-live .ctv-ds-head-lead .ctv-shimmer-base {
+    contain: layout paint style;
+    will-change: opacity;
+    animation: cb-reading-light 3.2s ease-in-out infinite;
   }
 }
 @keyframes cb-reading-light {
-  0% { background-position: 100% 0; }
-  68%, 100% { background-position: 0 0; }
+  0%, 100% { opacity: 0.72; }
+  50% { opacity: 1; }
 }
 
 :root:is([data-window-hidden="1"], [data-window-idle="1"], [data-window-inactive="true"],

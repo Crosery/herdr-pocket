@@ -9977,11 +9977,23 @@ html[data-app-focused="false"] .usage-vial-bubble,
 }
 
 .session-portal-pip-skeleton-bar {
+  position: relative;
+  overflow: hidden;
+  contain: layout paint style;
   height: 6px;
   width: 68%;
   border-radius: 999px;
-  background: linear-gradient(90deg, var(--surface-2) 0%, var(--divider) 50%, var(--surface-2) 100%);
-  background-size: 200% 100%;
+  background: var(--surface-2);
+}
+
+.session-portal-pip-skeleton-bar::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: linear-gradient(90deg, transparent 0%, var(--divider) 50%, transparent 100%);
+  transform: translateX(-100%);
+  will-change: transform, opacity;
   animation: session-portal-pip-shimmer 1.4s ease-in-out infinite;
 }
 
@@ -9990,8 +10002,22 @@ html[data-app-focused="false"] .usage-vial-bubble,
 }
 
 @keyframes session-portal-pip-shimmer {
-  0% { background-position: 100% 0; }
-  100% { background-position: -100% 0; }
+  0% { transform: translateX(-100%); opacity: 0.45; }
+  50% { opacity: 1; }
+  100% { transform: translateX(100%); opacity: 0.45; }
+}
+
+html[data-platform="linux-webkit"] .session-portal-pip-skeleton-bar::after,
+:root[data-window-inactive="true"] .session-portal-pip-skeleton-bar::after {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .session-portal-pip-skeleton-bar::after {
+    animation: none;
+    transform: none;
+    opacity: 0.55;
+  }
 }
 
 .session-portal-pip-card.is-perm {
