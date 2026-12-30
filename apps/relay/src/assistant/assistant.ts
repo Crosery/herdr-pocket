@@ -4868,7 +4868,7 @@ export class Assistant {
       const res = { ...modelAnswer, content: modelAnswer.content.map(sanitizePluginCall) };
       text = textOf(res.content);
       const calls = res.content.filter((b): b is Extract<ContentBlock, { type: "tool_use" }> => b.type === "tool_use");
-      if (appPhone && calls.length > 1 && calls.some(c => isImReply(c.name))) return finish("请每次指定一个目标，未发送。");
+      if (appPhone && calls.length > 1 && calls.some(c => appPhone.managesImTool(c.name))) return finish("请每次指定一个目标，未发送。");
       if (appReply && calls.some(c => c.name === appReply.name)) {
         const draft = calls.length === 1 ? finalReplyInput(calls[0]!.input) : null;
         if (!draft) throw new Error("主对话只接受一次独立的最终回复");
@@ -4984,7 +4984,7 @@ export class Assistant {
         let images: Array<{ mimeType: string; data: string }> | undefined;
         let isError = false;
         const input = (call.input ?? {}) as Record<string, unknown>;
-        const phonePrivate = Boolean(appPhone && privatePhoneTool(call.name));
+        const phonePrivate = Boolean(appPhone && appPhone.isPrivateTool(call.name));
         const capabilityBlocked = opts.runTracker ? isScheduledToolCapabilityBlocked(call.name, opts.allow, this.pluginMap()) : false;
         opts.runTracker?.beforeToolCall(call.name, input, { capabilityBlocked });
         const toolMod = call.name.startsWith("browser_") ? "browser" : "tool";

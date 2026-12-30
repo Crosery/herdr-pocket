@@ -71,13 +71,41 @@ const VALID_1X1_PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 const VALID_1X1_PNG_BYTES = Buffer.from(VALID_1X1_PNG_BASE64, "base64");
 
-/** Realistic MP4 ftyp + mdat header bytes (32 bytes so `Range: bytes=0-15` slices cleanly). */
-const VALID_MP4_BYTES = Buffer.from([
-  0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70,
-  0x6d, 0x70, 0x34, 0x32, 0x00, 0x00, 0x00, 0x00,
-  0x6d, 0x70, 0x34, 0x32, 0x69, 0x73, 0x6f, 0x6d,
-  0x00, 0x00, 0x00, 0x08, 0x6d, 0x64, 0x61, 0x74,
-]);
+function mp4Box(type: string, body: Buffer): Buffer {
+  const header = Buffer.alloc(8);
+  header.writeUInt32BE(8 + body.byteLength, 0);
+  header.write(type, 4, 4, "latin1");
+  return Buffer.concat([header, body]);
+}
+
+/**
+ * Valid minimal ISO BMFF MP4 container (`ftyp` + `moov` with `vide` track `stsd`/`stsz` + non-empty `mdat`)
+ * satisfying strict `videoMediaValidation` playable-track checks and HTTP `Range: bytes=0-15`.
+ */
+function buildMinimalPlayableMp4Bytes(): Buffer {
+  const ftypBody = Buffer.from([
+    0x6d, 0x70, 0x34, 0x32, // major_brand: mp42
+    0x00, 0x00, 0x00, 0x00, // minor_version: 0
+    0x6d, 0x70, 0x34, 0x32, // compatible: mp42
+    0x69, 0x73, 0x6f, 0x6d, // compatible: isom
+  ]);
+  const hdlrBody = Buffer.alloc(25);
+  hdlrBody.write("vide", 8, 4, "latin1");
+  const stsdBody = Buffer.alloc(8);
+  stsdBody.writeUInt32BE(1, 4); // entry_count = 1
+  const stszBody = Buffer.alloc(12);
+  stszBody.writeUInt32BE(4, 4); // sample_size = 4
+  stszBody.writeUInt32BE(1, 8); // sample_count = 1
+  const stbl = mp4Box("stbl", Buffer.concat([mp4Box("stsd", stsdBody), mp4Box("stsz", stszBody)]));
+  const minf = mp4Box("minf", stbl);
+  const mdia = mp4Box("mdia", Buffer.concat([mp4Box("hdlr", hdlrBody), minf]));
+  const trak = mp4Box("trak", mdia);
+  const moov = mp4Box("moov", trak);
+  const mdat = mp4Box("mdat", Buffer.from([0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x0a]));
+  return Buffer.concat([mp4Box("ftyp", ftypBody), moov, mdat]);
+}
+
+const VALID_MP4_BYTES = buildMinimalPlayableMp4Bytes();
 
 /** Valid ID3v2 + MPEG sync MP3 payload (24 bytes). */
 const VALID_MP3_BYTES = Buffer.from([
@@ -966,11 +994,12 @@ describe("Benchmark Suite #7: Plugin SDK v1, Real HTTP Media Composition & Red-T
       assert.equal(fsRecv.media[0]?.mimeType, "image/png");
       assert.deepEqual(Buffer.from(fsRecv.media[0]!.bytesBase64, "base64"), VALID_1X1_PNG_BYTES);
 
-      // Outbound audit log & mirrored timeline attachments reflect all 3 receipts
-      const auditSentChannels = benchRelay.relay.assistant
+      // Outbound audit log reflects all 3 receipts while socialPhone isolation keeps external IM replies out of main ChatUI
+      const auditSent = benchRelay.relay.assistant
         .getOutboundAuditLog()
-        .filter((e) => e.kind === "channel_reply" && e.status === "sent")
-        .flatMap((e) => e.deliveredChannels);
+        .filter((e) => e.kind === "channel_reply" && e.status === "sent");
+      const auditSentChannels = auditSent.flatMap((e) => e.deliveredChannels);
+      assert.equal(auditSent.length, 3);
       assert.equal(auditSentChannels.includes("wechat"), true);
       assert.equal(auditSentChannels.includes("qq"), true);
       assert.equal(auditSentChannels.includes("feishu"), true);
@@ -978,23 +1007,12 @@ describe("Benchmark Suite #7: Plugin SDK v1, Real HTTP Media Composition & Red-T
       const mirrored = benchRelay.relay.assistant
         .state()
         .items.filter((it) => it.origin?.direction === "outbound_reply");
-      assert.equal(mirrored.length, 3);
       assert.equal(
-        mirrored.find((it) => it.origin?.channel === "wechat")?.attachments?.[0]?.id,
-        firstFrameAssetId,
+        mirrored.length,
+        0,
+        "External IM replies must stay isolated from the main ChatUI timeline when socialPhone is enabled",
       );
-      assert.equal(
-        mirrored.find((it) => it.origin?.channel === "qq")?.attachments?.[0]?.id,
-        stickerAssetId,
-      );
-      assert.equal(
-        mirrored.find((it) => it.origin?.channel === "feishu")?.attachments?.[0]?.id,
-        stickerAssetId,
-      );
-      assert.equal(
-        mirrored.find((it) => it.origin?.channel === "feishu")?.origin?.externalMessageId,
-        fsRecv.externalMessageId,
-      );
+      assert.match(fsRecv.externalMessageId, /^feishu_receipt_/);
       assert.equal(observedToolResultsText.includes(firstFrameAssetId), true);
       assert.equal(observedToolResultsText.includes(stickerAssetId), true);
       const finalReply = benchRelay.relay.assistant

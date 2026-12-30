@@ -22,11 +22,26 @@
 | 句式节奏方差 | 连续 4 句以上句长变异系数 CV < 0.16 或日常汇报机械列表占比 > 65% | 命中扣 10–12 分 |
 | 人设一致性 | 禁用 emoji、禁止自称 AI/助理、禁止主人/老板/您 | 命中即阻断 |
 
-## 三、基准套件清单（持续追加）
+## 三、基准套件清单（共 13 套，全部由 `scripts/verify/run-benchmarks.mjs` 统一执行）
 
-- `tests/e2e/ai-browser-real-world.bench.test.ts`：真实无头 Chromium + `AiBrowserEngine` 端到端基准（桌面式多窗口整站 6 窗口全遍历、异步骨架社交信息流等待与无限滚动、多步筛选与表单提交）。
-- `tests/e2e/opencu-workflow.bench.test.ts`：`ComputerUseEngine` 多步桌面操控、工具别名规范化、TCC 权限中文诊断与 64 并发急停隔离。
-- `tests/e2e/assistant-deep-execution-and-human-likeness.bench.test.ts`：真实 `Assistant` 引擎 22 步整站深度探索不中断、动态轮次扩张（12 → 36）、3 次同参死循环熔断、16 场景自办 vs 派活路由、CharacterEval + EQ-Bench 拟人自然度正反黄金样本验收。
+### 3.1 端到端基准套件（8 套 `tests/e2e/*.bench.test.ts`）
+
+1. `tests/e2e/ai-browser-real-world.bench.test.ts`（`ai-browser-real-world`）：真实无头 Chromium + `AiBrowserEngine` 端到端基准（桌面式多窗口整站 6 窗口全遍历、异步骨架社交信息流等待与无限滚动、多步筛选与表单提交）。
+2. `tests/e2e/opencu-workflow.bench.test.ts`（`opencu-workflow`）：`ComputerUseEngine` 多步桌面操控、工具别名规范化、TCC 权限中文诊断与 64 并发急停隔离。
+3. `tests/e2e/assistant-deep-execution-and-human-likeness.bench.test.ts`（`assistant-deep-and-human`）：真实 `Assistant` 引擎 22 步整站深度探索不中断、动态轮次扩张（12 → 36）、3 次同参死循环熔断、16 场景自办 vs 派活路由、CharacterEval + EQ-Bench 拟人自然度正反黄金样本验收。
+4. `tests/e2e/task-completion-lifecycle.bench.test.ts`（`task-completion-lifecycle`）：任务完成自动划掉全链路、404 容错与零误判防线基准（36 场景）。
+5. `tests/e2e/social-multichannel-autonomy.bench.test.ts`（`social-multichannel-autonomy`）：多渠道社交自主运行、实时活动监控、阶梯换渠追联与从助理四态裁决基准（5 大真机场景）。
+6. `tests/e2e/plugin-sdk-and-media-composition.bench.test.ts`（`plugin-sdk-and-media-composition`）：插件 SDK v1 全量契约（15 插件）、生图/生视频（含完整 ISO BMFF `ftyp`+`moov`+`mdat` 可播放 MP4 与 Range 206）/表情包跨插件 HTTP 联动，以及 SSRF/XSS/密钥脱敏/递归熔断红队安全基准。
+7. `tests/e2e/feishu-scenario-multibot.bench.test.ts`（`feishu-scenario-multibot`）：飞书多助理独立建号/漂移同步、纯模型共享仲裁与话题内双通路防环接力基准（B1–B5 真实传输）。
+8. `tests/e2e/t077-human-factual-copy-and-commitments.bench.test.ts`（`human-factual-copy-and-commitments`）：未核实/未取消真实存储事实文案与禁止工程黑话/内部工具名外露基准（Anti-Slop 永久门禁）。
+
+### 3.2 专项实景闭环基准（5 套 `scripts/verify/bench-*.mjs`）
+
+9. `scripts/verify/bench-v0346b19-project-progress.mjs`（`project-progress-roundtrip`）：进度直聊、项目管理与单次接力（回环 HTTP/SQLite/WS/主机/临时 Git 仓库 + 受控终端）。
+10. `scripts/verify/bench-v0346b19-acp-recovery.mjs`（`acp-recovery-roundtrip`）：本地 ACP 会话自动恢复（多轮、进程重启、坏缓存与拒绝重派）。
+11. `scripts/verify/bench-v0346b19-room-live.mjs`（`room-live-roundtrip`）：直聊与群聊增量（双查看端、断线补读、单次尝试边界和停止）。
+12. `scripts/verify/bench-v0346b19-image-delivery.mjs`（`image-chat-delivery`）：生图、改图与上传复核（真实聊天入口、原文件、失败回执与重启回读）。
+13. `scripts/verify/bench-adaptive-problem-solving.mjs`（`adaptive-problem-solving`）：通用自适应策略切换与主动检索容错基准（6 场景）。
 
 ## 四、运行与持续迭代方式
 

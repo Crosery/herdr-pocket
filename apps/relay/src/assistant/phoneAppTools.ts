@@ -117,6 +117,26 @@ export class PhoneAppTurn {
   get privateRound() { return !!this.readThread || this.consulted; }
   get holdDraft() { return this.privateRound || !!this.scope.channel; }
 
+  /** True when the target social channel has active SocialPhoneService threads or a phone-paired owner (or untrusted phone text entered this turn). */
+  managesChannel(channel: SocialPhoneChannel): boolean {
+    if (this.privateRound) return true;
+    const { accounts, threads } = this.context.phone.getState({ assistantId: "main", channel });
+    return threads.length > 0 || accounts.some((a) => Boolean(this.context.phone.pairedOwnerId(a)));
+  }
+
+  managesImTool(name: string): boolean {
+    if (!isImReply(name)) return false;
+    const ch: SocialPhoneChannel = name === CHANNEL_REPLY_TOOL_MAP.wechat ? "wechat"
+      : name === CHANNEL_REPLY_TOOL_MAP.qq ? "qq" : name === CHANNEL_REPLY_TOOL_MAP.wecom ? "wecom"
+      : name === CHANNEL_REPLY_TOOL_MAP.dingtalk ? "dingtalk" : "feishu";
+    return this.managesChannel(ch);
+  }
+
+  /** True when a tool call must stay inside the private phone boundary for this turn. */
+  isPrivateTool(name: string): boolean {
+    return isImReply(name) ? this.managesImTool(name) : privatePhoneTool(name);
+  }
+
   /** Once untrusted phone text enters the turn it cannot invoke host tools, notifications or arbitrary writes. */
   allowedAfterRead(name: string) {
     return !this.privateRound || name === CHATUI_REPLY.name || (this.readThread ? name === READ : name.startsWith("phone_team_"))
