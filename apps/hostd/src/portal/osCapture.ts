@@ -19,6 +19,8 @@ import { X11Input, validX11Target } from "./x11Input.ts";
 import { buildMacCaptureCliArgs } from "./lowBwProfile.ts";
 import { WIN_CS_SRC, buildWin32InlinePs } from "./osCaptureWin.ts";
 import { PortalTargetBoundsTracker, mapNormalizedToHostBounds } from "./portalCoordMap.ts";
+import { WinLinuxHwEncoderRegistry, tryCaptureWinLinuxHwVideoFrame, type HwEncoderProbeResult } from "./hwEncoderProbe.ts";
+export { probeWinLinuxHardwareEncoders, selectPreferredHardwareEncoder, buildHwCaptureFfmpegArgs, type HwEncoderProbeResult } from "./hwEncoderProbe.ts";
 
 export interface CaptureExecResult {
   code: number | null;
@@ -2563,7 +2565,12 @@ export class OsCaptureDriver {
   private windowsInflight: Promise<RemoteWindowInfo[]> | null = null;
   private displayKey?: string;
   private x11?: { capture?: X11Capture; input: X11Input };
+  private hwEncoders = new WinLinuxHwEncoderRegistry();
   private disposed = false;
+  async probeHardwareEncoders(force = false): Promise<HwEncoderProbeResult> {
+    const info = await detectActivePortalSession(this.deps);
+    return this.hwEncoders.probe({ platform: info.platform, env: info.env, hasCmd: (c) => this.hasCmd(c, info.env), pathExists: this.deps.pathExists ?? existsSync, exec: (c, a, ms, e) => this.exec(c, a, ms, e) }, force);
+  }
 
   private closeX11(): void {
     this.x11?.capture?.dispose();
@@ -3652,6 +3659,8 @@ export class OsCaptureDriver {
     }
 
     if (info.sessionType === "win32") {
+      const hwFrame = opts.preferredVideoCodec ? await tryCaptureWinLinuxHwVideoFrame({ registry: this.hwEncoders, deps: { platform: info.platform, env: info.env, hasCmd: (c) => this.hasCmd(c, info.env), pathExists: this.deps.pathExists ?? existsSync, exec: (c, a, ms, e) => this.exec(c, a, ms, e) }, windowId, bounds, pid: target?.pid, maxWidth: opts.maxWidth, showCursor: opts.showCursor, preferredVideoCodec: opts.preferredVideoCodec, targetBitrateBps: opts.targetBitrateBps, t0, captureUs }) : null;
+      if (hwFrame) return hwFrame;
       const targetArg = windowId.startsWith("screen:") ? windowId : String(Number(windowId) || 0);
       const argsBase = ["capture", targetArg];
       const streamArgs = [...argsBase, "-", String(opts.maxWidth), String(opts.quality), opts.showCursor ? "1" : "0"];
@@ -3664,46 +3673,20 @@ export class OsCaptureDriver {
           const effectiveBounds = meta.bounds ?? bounds;
           if (effectiveBounds) this.liveBounds.record(windowId, effectiveBounds);
           const data = txt.slice(b64Idx + 5).trim();
-          return {
-            mime: "image/jpeg",
-            data,
-            rawBytes: Buffer.from(data, "base64"),
-            width: meta.width,
-            height: meta.height,
-            ...(meta.cursorX !== undefined ? { cursorX: meta.cursorX, cursorY: meta.cursorY, cursorVisible: meta.cursorVisible } : {}),
-            captureMs: Math.max(1, Date.now() - t0),
-            bounds: effectiveBounds,
-            pid: target?.pid,
-          };
+          return { mime: "image/jpeg", data, rawBytes: Buffer.from(data, "base64"), width: meta.width, height: meta.height, ...(meta.cursorX !== undefined ? { cursorX: meta.cursorX, cursorY: meta.cursorY, cursorVisible: meta.cursorVisible } : {}), captureMs: Math.max(1, Date.now() - t0), bounds: effectiveBounds, pid: target?.pid };
         }
       }
       const tmp = join(tmpdir(), `hp-cap-${process.pid}-${Date.now()}.jpg`);
       try {
-        const r = await this.runWinHelper(
-          [...argsBase, tmp, String(opts.maxWidth), String(opts.quality), opts.showCursor ? "1" : "0"],
-          7000,
-          "capture",
-        );
+        const r = await this.runWinHelper([...argsBase, tmp, String(opts.maxWidth), String(opts.quality), opts.showCursor ? "1" : "0"], 7000, "capture");
         if (r.code === 0 && existsSync(tmp)) {
           const meta = parseCaptureMeta(r.stdout.toString("utf8"), bounds?.width ?? 1280, bounds?.height ?? 800);
           const effectiveBounds = meta.bounds ?? bounds;
           if (effectiveBounds) this.liveBounds.record(windowId, effectiveBounds);
           const buf = readFileSync(tmp);
-          return {
-            mime: "image/jpeg",
-            data: buf.toString("base64"),
-            rawBytes: buf,
-            width: meta.width,
-            height: meta.height,
-            ...(meta.cursorX !== undefined ? { cursorX: meta.cursorX, cursorY: meta.cursorY, cursorVisible: meta.cursorVisible } : {}),
-            captureMs: Math.max(1, Date.now() - t0),
-            bounds: effectiveBounds,
-            pid: target?.pid,
-          };
+          return { mime: "image/jpeg", data: buf.toString("base64"), rawBytes: buf, width: meta.width, height: meta.height, ...(meta.cursorX !== undefined ? { cursorX: meta.cursorX, cursorY: meta.cursorY, cursorVisible: meta.cursorVisible } : {}), captureMs: Math.max(1, Date.now() - t0), bounds: effectiveBounds, pid: target?.pid };
         }
-      } finally {
-        rmSync(tmp, { force: true });
-      }
+      } finally { rmSync(tmp, { force: true }); }
       return null;
     }
 
@@ -3765,6 +3748,8 @@ export class OsCaptureDriver {
     // and keep the one-shot chain for systems without usable ffmpeg/x11grab.
     if (info.env.DISPLAY) {
       if (!validX11Target(windowId) || this.disposed || this.x11 !== x11) return null;
+      const hwFrame = opts.preferredVideoCodec ? await tryCaptureWinLinuxHwVideoFrame({ registry: this.hwEncoders, deps: { platform: info.platform, env: info.env, hasCmd: (c) => this.hasCmd(c, info.env), pathExists: this.deps.pathExists ?? existsSync, exec: (c, a, ms, e) => this.exec(c, a, ms, e) }, windowId, display: info.env.DISPLAY, bounds, pid: target?.pid, maxWidth: opts.maxWidth, showCursor: opts.showCursor, preferredVideoCodec: opts.preferredVideoCodec, targetBitrateBps: opts.targetBitrateBps, t0, captureUs }) : null;
+      if (hwFrame) return hwFrame;
       const isWin = windowId !== "screen:0";
       if (x11?.capture && this.hasCmd("ffmpeg", info.env)) {
         const frame = await x11.capture.read(info.env, windowId, opts, bounds);

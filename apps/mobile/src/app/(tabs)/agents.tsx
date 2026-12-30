@@ -27,50 +27,28 @@ import { useSafeWindowDimensions } from "../../lib/safeWindowDimensions";
 import { CreateAgentSheet, type CreateTarget } from "../../components/CreateAgentSheet";
 import { MobileSmartSearchResults, useMobileSmartSearch } from "../../components/MobileSmartSearchResults";
 import {
-  buildClassicAgentSpaceGroups,
-  buildClassicAgentStatusSections,
-  buildMobileProjectDirectory,
-  collectDuplicateSpaceNames,
-  computeNextAgentFoldState,
-  formatActiveSpaceScopeLabel,
-  isAgentCompleted,
-  matchesActiveSpaceScope,
-  matchesProjectSummaryItem,
-  MOBILE_SPACE_AUTO_FOLD_MIN_SPACES,
-  shouldShowRowDeviceName,
-  type ActiveSpaceScope,
-  type ClassicSpaceGroup,
-  type ClassicStatusSection,
+  buildClassicAgentSpaceGroups, buildClassicAgentStatusSections, buildMobileProjectDirectory,
+  collectDuplicateSpaceNames, computeNextAgentFoldState, formatActiveSpaceScopeLabel, isAgentCompleted,
+  matchesActiveSpaceScope, matchesProjectSummaryItem, MOBILE_SPACE_AUTO_FOLD_MIN_SPACES, shouldShowRowDeviceName,
+  type ActiveSpaceScope, type ClassicSpaceGroup, type ClassicStatusSection,
 } from "../../lib/mobileProjectLocator";
 import { usePersistedMobileQuickFilter, usePersistedMobileSpaceScope } from "../../lib/usePersistedMobileScope";
 import { allAgents, useLive, useSettings } from "../../lib/store";
 import { recordPhoneProjectVisit } from "../../lib/mobilePhoneSessionActivity";
-import {
-  buildMobileQuickSessions,
-  isAgentStatusGroupFolded,
-  matchesMobileAgentQuickFilter,
-  type MobileAgentQuickFilter,
-  type QuickSessionItem,
-} from "../../lib/mobileQuickSessions";
+import { buildMobileQuickSessions, isAgentStatusGroupFolded, matchesMobileAgentQuickFilter, type MobileAgentQuickFilter, type QuickSessionItem } from "../../lib/mobileQuickSessions";
 import { useSyncedUiState } from "../../lib/uiStateSync";
 import { agentTitle, canUseMobileChatUi } from "../../lib/format";
 import { horizontalPad } from "../../lib/layoutMetrics";
 import { call, pingNow } from "../../lib/relay";
 import {
-  buildMobileSidebarSpaceHosts,
-  createMobileCloseScope,
-  describeMobileSpaceCloseBody,
-  getMobileSpaceClosingVersion,
-  isMobileAgentHiddenBySpaceClose,
-  mobileSpacesCacheSig,
-  observeMobileSpaceFilter,
-  resolveAuthoritativeSpaceId,
-  resolveMobileAgentSpace,
-  runNonBlockingMobileSpaceDelete,
-  shouldClearMobileSpaceFilterOnConfirm,
-  subscribeMobileSpaceClosing,
+  buildMobileSidebarSpaceHosts, createMobileCloseScope, describeMobileSpaceCloseBody,
+  getMobileSpaceClosingVersion, isMobileAgentHiddenBySpaceClose, mobileSpacesCacheSig,
+  observeMobileSpaceFilter, resolveAuthoritativeSpaceId, resolveMobileAgentSpace,
+  runNonBlockingMobileSpaceDelete, shouldClearMobileSpaceFilterOnConfirm, subscribeMobileSpaceClosing,
   type SpaceInfoLike,
 } from "../../lib/mobileSpaceDelete";
+import { useClassicAgentsScrollRestore } from "../../components/useClassicAgentsScrollRestore";
+import { CHAT_SCROLL_EVENT_THROTTLE_MS } from "../../lib/mobileScrollStability";
 import { usePalette } from "../../theme/theme";
 import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, statusColors } from "../../theme/tokens";
 const EMPTY_AGENT_KEYS: readonly string[] = [];
@@ -283,6 +261,7 @@ function ClassicAgentsHub() {
   const activeCount = counts.blocked + counts.working;
 
   const q = query.trim().toLowerCase();
+  const inSearch = Boolean(q);
   const searchScopeAgents = useMemo(
     () =>
       !filter
@@ -335,6 +314,13 @@ function ClassicAgentsHub() {
         }),
     });
   }, [activeCount, canFold, foldedGroups, grouping, inScope.length, isOnline, manuallyExpandedGroups, shownAgents]);
+
+  const blockedSectionBottomEstimate = useMemo(() => {
+    if (grouping !== "status" || counts.blocked <= 0 || inSearch) return null;
+    const sec = sections.find((s) => s.key === "blocked");
+    return sec && !sec.folded && sec.data.length > 0 ? 48 + sec.data.length * 74 : null;
+  }, [counts.blocked, grouping, inSearch, sections]);
+  const classicScroll = useClassicAgentsScrollRestore<AgentListRow>({ inSearch, blockedCount: counts.blocked, blockedSectionBottomEstimate });
 
   /** Computer → space groups, each sorted by urgency with auto-fold for 6+ projects / 15+ sessions. */
   const spaceGroups = useMemo(() => {
@@ -836,18 +822,31 @@ function ClassicAgentsHub() {
           }}
         />
       ) : (
-        <FlashList
-          data={rows}
-          keyExtractor={rowKey}
-          getItemType={rowType}
-          renderItem={renderRow}
-          ListEmptyComponent={empty}
-          removeClippedSubviews={false}
-          drawDistance={500}
-          contentContainerStyle={{ paddingLeft: padLeft, paddingRight: padRight, paddingBottom: space.xl, paddingTop: 2 }}
-          refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={[p.primary]} />}
-          keyboardShouldPersistTaps="handled"
-        />
+        <View style={{ flex: 1, position: "relative" }}>
+          <FlashList
+            ref={classicScroll.listRef}
+            data={rows}
+            keyExtractor={rowKey}
+            getItemType={rowType}
+            renderItem={renderRow}
+            ListEmptyComponent={empty}
+            removeClippedSubviews={false}
+            drawDistance={500}
+            scrollEventThrottle={CHAT_SCROLL_EVENT_THROTTLE_MS}
+            onScrollBeginDrag={classicScroll.onScrollBeginDrag}
+            onScroll={classicScroll.onScroll}
+            onContentSizeChange={classicScroll.onContentSizeChange}
+            contentContainerStyle={{ paddingLeft: padLeft, paddingRight: padRight, paddingBottom: space.xl, paddingTop: 2 }}
+            refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} colors={[p.primary]} />}
+            keyboardShouldPersistTaps="handled"
+          />
+          {classicScroll.showNeedsYouPill && counts.blocked > 0 ? (
+            <Pressable testID="classic-needs-you-pill" accessibilityRole="button" accessibilityLabel={`还有 ${counts.blocked} 个需要你，点击回到顶部查看`} onPress={classicScroll.scrollToTop} style={({ pressed }) => ({ position: "absolute", top: 6, left: padLeft, right: padRight, zIndex: 10, flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 12, paddingVertical: 8, borderRadius: radius.md, backgroundColor: pressed ? p.accentPressed : p.accentContainer, borderWidth: StyleSheet.hairlineWidth, borderColor: p.accentBorder })}>
+              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.accentText }}>{`需要你 · ${counts.blocked}`}</Text>
+              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.accentText }}>回到顶部</Text>
+            </Pressable>
+          ) : null}
+        </View>
       )}
 
       <Sidebar

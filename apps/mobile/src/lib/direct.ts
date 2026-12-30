@@ -5,33 +5,18 @@
  */
 import { chacha20poly1305 } from "@noble/ciphers/chacha.js";
 import {
-  DIRECT_FROM_PHONE,
-  DIRECT_PATH,
-  DirectCipher,
-  classifyDirectRouteKind,
-  computeInteractiveRttThresholdMs,
-  decodeBinaryPortalStreamFrame,
-  detectWebRtcProxyHairpin,
-  evaluatePortalWebRtcEligibility,
-  formatDirectRouteLabel,
-  isProxyHairpinEvictReason,
-  portalFrameAckBudgetMs,
-  sanitizeDirectEndpoints, utf8Decode,
+  DIRECT_FROM_PHONE, DIRECT_PATH, DirectCipher, classifyDirectRouteKind, computeInteractiveRttThresholdMs,
+  decodeBinaryPortalStreamFrame, detectWebRtcProxyHairpin, evaluatePortalWebRtcEligibility, formatDirectRouteLabel,
+  isProxyHairpinEvictReason, portalFrameAckBudgetMs, sanitizeDirectEndpoints, utf8Decode,
   type DirectAead, type DirectEndpoint, type DirectOffer, type DirectTransportRouteKind,
   type RpcError, type RpcMethod, type StreamKind, type TransportTraffic,
   type WebRtcProxyHairpinReason, type WebRtcProxyHairpinVerdict,
 } from "@herdr-pocket/protocol";
 import type { MobileRtc, MobileRtcIceStats } from "./mobileRtc";
-import {
-  runMobileWebRtcBurstProbe,
-  type MobileRtcGetFileOptions,
-  type MobileRtcGetFileRequest,
-  type MobileRtcGetFileResult,
-  type MobileRtcPutFileOptions,
-  type MobileRtcPutFileSource,
-} from "./mobileRtcFileTransfer.ts";
+import { runMobileWebRtcBurstProbe, type MobileRtcGetFileOptions, type MobileRtcGetFileRequest, type MobileRtcGetFileResult, type MobileRtcPutFileOptions, type MobileRtcPutFileSource } from "./mobileRtcFileTransfer.ts";
 import { decodeMobileRelayBinaryPackets } from "./mobileRelayBinaryPortal.ts";
 import { shouldDeferMobileWsLongRpcEviction } from "./mobilePortalFastStart.ts";
+const fmtMsOrNa = (v: number | null | undefined): string => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? `${Math.round(v)}ms` : "n/a");
 import { buildMobileDirectDialQueue, computeMobileNetworkFingerprint, createMobileLanGraceLatch, detectMobileNetworkTopology, enforceMobileRoutePreferenceOnActiveLink, evictMobileDirectLinkForBypass, mobileRouteKey, mobileRouteMemory, registerActiveMobileDirectLink, unregisterActiveMobileDirectLink } from "./routeMemory.ts";
 export { enforceMobileRoutePreferenceOnActiveLink, evictMobileDirectLinkForBypass };
 
@@ -325,6 +310,8 @@ export interface DirectHandlers {
   onDegraded?: (link: DirectLink, reason: string) => void;
   /** Optional provider for the latest Relay RTT (ms) for runtime quality comparisons. */
   getRelayRttMs?: () => number | null | undefined;
+  /** Optional structured WebRTC telemetry sink (keeps direct.ts free of React Native imports). */
+  onWebRtcTelemetry?: (ev: { phase: "probe_ok" | "probe_fail" | "ice_stats"; to: string; rttMs?: number | null; iceRttMs?: number | null; p95Ms?: number | null; lossRate?: number | null; localCandidateType?: string | null; remoteCandidateType?: string | null; hairpinReason?: string | null; reason?: string | null }) => void;
 }
 
 export class DirectLink {
@@ -647,9 +634,11 @@ export class DirectLink {
     if (!outcome.ok && (outcome.transportFailed || !outcome.portalEligible)) {
       this.burstProbeFailed = true;
       if (outcome.lossRate > MOBILE_WEBRTC_LOSS_DEGRADE_THRESHOLD) { this.udpLossRate = outcome.lossRate; this.lastHighLossAt = Date.now(); }
-      this.notifyDegradedOnce(`burst-probe-failed(loss=${(outcome.lossRate * 100).toFixed(1)}%,p95=${outcome.p95Ms ?? "n/a"}ms,threshold=${thresholdMs}ms)`);
+      this.handlers.onWebRtcTelemetry?.({ phase: "probe_fail", to: this.to, p95Ms: outcome.p95Ms, lossRate: outcome.lossRate, reason: "burst_probe_failed" });
+      this.notifyDegradedOnce(`burst-probe-failed(loss=${(outcome.lossRate * 100).toFixed(1)}%,p95=${fmtMsOrNa(outcome.p95Ms)},threshold=${thresholdMs}ms)`);
       return { ...outcome, ok: false, transportFailed: true, portalEligible: false };
     }
+    this.handlers.onWebRtcTelemetry?.({ phase: "probe_ok", to: this.to, p95Ms: outcome.p95Ms, lossRate: outcome.lossRate, rttMs: this.rttMs, iceRttMs: this.iceRttMs });
     return outcome;
   }
 

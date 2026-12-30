@@ -15,6 +15,7 @@ import { clipCodePoints as clip, type ClientLogEntry, type LogLevel } from "@her
 import * as mobileStore from "./store";
 import { loadToken } from "./auth";
 import { isMockServer } from "./mock";
+import { resolveMobileRuntimeMetadata } from "./mobileTelemetryMeta";
 
 const { useSettings } = mobileStore;
 
@@ -258,12 +259,16 @@ function redact(s: string): string {
     .replace(/\/Users\/[^/\s"'`]+/g, "~")
     .replace(/\/home\/[^/\s"'`]+/g, "~")
     .replace(/[A-Za-z]:\\Users\\[^\\\s"'`]+/g, "~")
+    .replace(/%2FUsers%2F[^%\s"'`&/]+/gi, "~")
+    .replace(/%2Fhome%2F[^%\s"'`&/]+/gi, "~")
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 ***")
     .replace(/\bhp_[A-Za-z0-9_-]{8,}/g, "hp_***")
+    .replace(/\bhst_[A-Za-z0-9_-]{8,}/g, "hst_***")
+    .replace(/\bherdr-(?:auth|ticket)\.[A-Za-z0-9._~+/=-]{4,}/gi, "herdr-***")
     .replace(/\bsk-(?:ant-)?[A-Za-z0-9_-]{8,}/g, "sk-***")
     .replace(/\bAIza[0-9A-Za-z_-]{16,}/g, "AIza***")
     .replace(/\b(?:ghp|gho|github_pat|xox[baprs])_[A-Za-z0-9_-]{8,}/g, "***")
-    .replace(/([?&](?:token|key|api_key|apikey|secret|password|auth)=)[^&\s"']+/gi, "$1***");
+    .replace(/([?&](?:token|ticket|key|api_key|apikey|secret|password|auth)=)[^&\s"']+/gi, "$1***");
 }
 
 /**
@@ -780,12 +785,14 @@ export function startAppLog(): void {
   const previous = g.ErrorUtils?.getGlobalHandler();
   g.ErrorUtils?.setGlobalHandler((e, fatal) => {
     const err = e as { message?: string; stack?: string } | undefined;
+    const meta = resolveMobileRuntimeMetadata();
     applog(fatal ? "error" : "warn", "js", `${fatal ? "fatal: " : ""}${err?.message ?? String(e)}`, {
-      stack: err?.stack ? clip(err.stack, 600) : undefined,
+      stack: err?.stack ? clip(err.stack, 600) : undefined, platform: meta.platform, appVersion: meta.appVersion, fatal: Boolean(fatal),
     });
     void flushAppLogLocalJournal();
     void uploadAppLog();
     previous?.(e, fatal);
   });
-  applog("info", "app", "app started");
+  const bootMeta = resolveMobileRuntimeMetadata();
+  applog("info", "app", "app started", { platform: bootMeta.platform, appVersion: bootMeta.appVersion });
 }

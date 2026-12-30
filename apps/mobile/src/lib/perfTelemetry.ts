@@ -2,6 +2,7 @@ import * as ReactNative from "react-native";
 import { JS_LAG_FREEZE_THRESHOLD_MS, JS_LAG_SAMPLE_INTERVAL_MS } from "@herdr-pocket/protocol";
 import { applog, DEFERRED_LOG_UPLOAD_MS } from "./applog";
 import { registerMobileTapTracker } from "./mobileTapHook";
+import { resolveMobileRuntimeMetadata } from "./mobileTelemetryMeta";
 
 const getAppState = () => (ReactNative as { AppState?: typeof ReactNative.AppState }).AppState;
 const getDimensions = () => (ReactNative as { Dimensions?: typeof ReactNative.Dimensions }).Dimensions;
@@ -43,6 +44,7 @@ export function trackMobileTapResponsiveness(target: string): void {
     if (latencyMs < MOBILE_SLOW_TAP_THRESHOLD_MS) return;
     if (done - lastSlowTapReportAtMs < MOBILE_SLOW_TAP_COOLDOWN_MS) return;
     lastSlowTapReportAtMs = done;
+    const meta = resolveMobileRuntimeMetadata();
     applog(
       "warn",
       "perf.tap",
@@ -51,7 +53,9 @@ export function trackMobileTapResponsiveness(target: string): void {
         target: clean,
         latencyMs,
         route: activePerfRoute,
-        os: getPlatformOs(),
+        os: meta.os,
+        platform: meta.platform,
+        appVersion: meta.appVersion,
       },
       { deferUploadMs: DEFERRED_LOG_UPLOAD_MS },
     );
@@ -176,9 +180,16 @@ export function startMobilePerfTelemetry(): () => void {
   started = true;
 
   const win = getDimensions()?.get?.("window") ?? { width: 390, height: 844 };
-  applog("info", "sys.mobile_boot", "mobile device profile", {
-    os: getPlatformOs(),
+  const bootMeta = resolveMobileRuntimeMetadata({
+    platformOs: getPlatformOs(),
     osVersion: getPlatformVersion(),
+  });
+  applog("info", "sys.mobile_boot", "mobile device profile", {
+    os: bootMeta.os,
+    platform: bootMeta.platform,
+    osVersion: bootMeta.osVersion,
+    appVersion: bootMeta.appVersion,
+    ...(bootMeta.appBuild ? { appBuild: bootMeta.appBuild } : {}),
     viewport: `${Math.round(win.width)}x${Math.round(win.height)}`,
     dpr: getPixelRatio()?.get?.() ?? 1,
   });
@@ -218,11 +229,12 @@ export function startMobilePerfTelemetry(): () => void {
         const stats = summarize(deltas);
         if (stats) {
           const low = stats.fpsAvg < 40 || stats.frameP95Ms > 34 || stats.severeFreezeFrames >= 2;
+          const fpsMeta = resolveMobileRuntimeMetadata();
           applog(
             low ? "warn" : "info",
             "perf.fps",
             low ? `low mobile fps (${stats.fpsAvg} fps)` : `mobile fps ${stats.fpsAvg}`,
-            stats,
+            { ...stats, platform: fpsMeta.platform, appVersion: fpsMeta.appVersion },
           );
         }
         return;
@@ -241,6 +253,7 @@ export function startMobilePerfTelemetry(): () => void {
     isActive: () => appState === "active",
     onFreeze: (blockMs) => {
       sessionFreezeCount += 1;
+      const freezeMeta = resolveMobileRuntimeMetadata();
       applog(
         "error",
         "perf.freeze",
@@ -248,7 +261,9 @@ export function startMobilePerfTelemetry(): () => void {
         {
           source: "mobile_lag_tracker",
           blockMs,
-          os: getPlatformOs(),
+          os: freezeMeta.os,
+          platform: freezeMeta.platform,
+          appVersion: freezeMeta.appVersion,
           route: activePerfRoute,
           freezeCount: sessionFreezeCount,
           lastAction: lastTapAction,

@@ -3,6 +3,11 @@
 // - phones are arm64: shipping only arm64-v8a cuts the APK by roughly 75 MB
 //   (the 32-bit and x86 copies of every native library). The emulator image
 //   used for checks (sdk_gphone64_arm64) is arm64 too.
+// - expo.useLegacyPackaging=true + android.enableBundleCompression=true +
+//   android.enableShrinkResourcesInReleaseBuilds=true compress arm64 .so libs
+//   (including onnxruntime/webrtc, 74 MiB uncompressed -> ~27 MiB) and the
+//   Hermes JS bundle (9.85 MiB -> ~3.2 MiB), cutting sideload APK size by ~50+ MiB
+//   while remaining compatible with Android 15/16 16KB page-size devices.
 // - versionCode follows expo.version (1.2.3 -> 1002003, the release workflow's
 //   scheme) unless android.versionCode is set, so in-app updates always go up.
 const { withGradleProperties } = require("expo/config-plugins");
@@ -10,6 +15,10 @@ const { withGradleProperties } = require("expo/config-plugins");
 const SET = {
   "expo.webp.animated": "true",
   reactNativeArchitectures: "arm64-v8a",
+  "expo.useLegacyPackaging": "true",
+  "android.enableBundleCompression": "true",
+  "android.enableMinifyInReleaseBuilds": "true",
+  "android.enableShrinkResourcesInReleaseBuilds": "true",
 };
 
 function versionCodeOf(version) {

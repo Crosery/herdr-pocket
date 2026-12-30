@@ -190,6 +190,8 @@ import { canStartSheetSwipeDown, clampSheetDragOffset, shouldDismissSheetSwipe }
 import { PocketKeyboardAvoidingView } from "./PocketKeyboardAvoidingView";
 import { bumpKeyboardShowSeq, useKeyboardState } from "../lib/useKeyboardState";
 import { TermKeyboard } from "./TermKeyboard";
+import { MobileTerminalQuickBar } from "./MobileTerminalQuickBar";
+import { computeMobileTerminalViewport, computeTerminalCursorScrollX } from "../lib/mobileTerminalUx";
 import { EmptyState, IconTile, PocketToast, SendPill } from "./ui";
 import { PocketActionSheet, PocketButton, PocketCheck, PocketChip, PocketDialog, PocketProgress, PocketSearch, PocketSheet, PocketSpinner, RowAction, type PocketIcon, type SheetAction } from "./pocket";
 import { createPostSwitchModelRefresher } from "../lib/postSwitchModelRefresh";
@@ -537,9 +539,11 @@ export function TerminalView(props: { agent: Agent; active: boolean }) {
 function TerminalViewBase({ agent, active }: { agent: Agent; active: boolean }) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
-  const { width: winWidth } = useWindowDimensions();
+  const { width: winWidth, height: winHeight } = useWindowDimensions();
+  const { keyboardHeight } = useKeyboardState();
   const scroller = useRef<ComponentRef<typeof ScrollView>>(null);
   const hScroller = useRef<ComponentRef<typeof ScrollView>>(null);
+  const hScrollXRef = useRef(0);
   const hostOnline = useLive((s) => s.devices[agent.deviceId]?.online !== false);
   const usageReport = useSharedUsageReport(agent.key);
   const usageCardOpen = useSharedUsageOpen(agent.key);
@@ -688,14 +692,21 @@ function TerminalViewBase({ agent, active }: { agent: Agent; active: boolean }) 
   const shown: LiveState = !linkOnline ? "stale" : liveState;
   const { cellRatio, cjkRatio, probe } = useCellMetrics();
   const cols = Math.max(view?.cols ?? 0, view?.widest ?? 0, 20);
-  // Wide terminals (e.g. 191 cols) are unreadable when squeezed: default to readable size + horizontal scroll.
-  const mode = modePick ?? (cols <= 100 ? "fit" : "read");
-  const fitSize = width ? Math.max(5, Math.min(16, (width - TERM_PAD * 2) / (cols * cellRatio))) : READ_SIZE;
-  const fontSize = mode === "fit" ? fitSize : zoom;
+  const vpLayout = computeMobileTerminalViewport({
+    containerWidth: width,
+    windowWidth: winWidth,
+    windowHeight: winHeight,
+    keyboardHeight,
+    cols,
+    cellRatio,
+    padPx: TERM_PAD,
+    preferredMode: modePick,
+    userFontSize: zoom,
+  });
+  const { mode, fontSize, lineHeight } = vpLayout;
   const cellW = fontSize * cellRatio;
   // Wide chars render in the system CJK font; pad each to exactly two mono cells.
   const wideGap = 2 * cellW - fontSize * cjkRatio;
-  const lineHeight = Math.round(fontSize * 1.38);
   const rowStyle = useMemo<TextStyle>(
     () => ({ fontFamily: fonts.mono, fontSize, lineHeight, height: lineHeight, color: p.termFg }),
     [fontSize, lineHeight, p.termFg],
@@ -704,11 +715,17 @@ function TerminalViewBase({ agent, active }: { agent: Agent; active: boolean }) 
   const cursorCol = view?.cursor?.col ?? 0;
   useEffect(() => {
     if (active && follow) requestAnimationFrame(() => scroller.current?.scrollToEnd({ animated: false }));
-  }, [active, follow, fontSize]);
+  }, [active, follow, fontSize, keyboardHeight]);
   useEffect(() => {
     if (mode !== "read" || !follow || !width || !hScroller.current) return;
-    const cursorPx = cursorCol * cellW + TERM_PAD;
-    const targetX = Math.max(0, cursorPx - width * 0.75);
+    const targetX = computeTerminalCursorScrollX({
+      cursorCol,
+      cellWidth: cellW,
+      padPx: TERM_PAD,
+      viewportWidth: width,
+      currentScrollX: hScrollXRef.current,
+    });
+    hScrollXRef.current = targetX;
     requestAnimationFrame(() => hScroller.current?.scrollTo({ x: targetX, animated: false }));
   }, [mode, follow, width, cursorCol, cellW]);
 
@@ -724,7 +741,7 @@ function TerminalViewBase({ agent, active }: { agent: Agent; active: boolean }) 
     );
   }
   const empty = view.rows.length === 0;
-  const termBaseMargin = winWidth < 360 ? 10 : winWidth < 380 ? 12 : space.lg;
+  const termBaseMargin = vpLayout.horizontalMarginBase;
   const termMarginL = horizontalPad(termBaseMargin, insets.left);
   const termMarginR = horizontalPad(termBaseMargin, insets.right);
   return (
@@ -775,9 +792,9 @@ function TerminalViewBase({ agent, active }: { agent: Agent; active: boolean }) 
           flexDirection: "row",
           alignItems: "center",
           gap: 6,
-          paddingLeft: winWidth < 360 ? space.md : space.lg,
+          paddingLeft: vpLayout.compactChrome ? space.md : space.lg,
           paddingRight: space.xs,
-          minHeight: 44,
+          minHeight: vpLayout.headerMinHeight,
           backgroundColor: p.termChrome,
           borderBottomWidth: 1,
           borderBottomColor: p.termChromeBorder,
@@ -878,7 +895,7 @@ function TerminalViewBase({ agent, active }: { agent: Agent; active: boolean }) 
         }}
         contentContainerStyle={{ paddingVertical: TERM_PAD }}
       >
-        <ScrollView horizontal ref={hScroller} showsHorizontalScrollIndicator={mode !== "fit"} contentContainerStyle={{ paddingHorizontal: TERM_PAD }}>
+        <ScrollView horizontal ref={hScroller} onScroll={(e) => { hScrollXRef.current = e.nativeEvent.contentOffset.x; }} scrollEventThrottle={32} showsHorizontalScrollIndicator={mode !== "fit"} contentContainerStyle={{ paddingHorizontal: TERM_PAD }}>
           {empty ? <Text style={rowStyle}>（屏幕是空的）</Text> : <TermRows view={view} style={rowStyle} wideGap={wideGap} cellW={cellW} lineHeight={lineHeight} cursorColor={p.accentBorder} />}
         </ScrollView>
       </ScrollView>
@@ -4205,41 +4222,25 @@ export const Composer = memo(function Composer({
         />
       ) : null}
       {showKeys ? (
-      <View style={{ flexDirection: "row", alignItems: "center" }}>
-      <ScrollView horizontal style={{ flex: 1 }} showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: space.sm, paddingLeft: padLeft, paddingRight: space.xs, paddingVertical: space.xs }} keyboardShouldPersistTaps="always">
-        {mode === "terminal" ? (
-          <IconTile icon={(boxOnly ? extra : direct.on || padOpen) ? "keyboardDown" : "keyboard"} size={40} disabled={!online} active={boxOnly ? extra : direct.on || padOpen} onPress={toggleKeyboard} a11y={boxOnly ? (extra ? "收起输入框" : "打字输入到终端") : direct.on || padOpen ? "收起键盘" : "直接在终端里打字"} />
-        ) : null}
-        <IconTile icon="tune" size={40} tone="plain" onPress={() => setTuning(true)} a11y="调整按键" />
-        {shouldShowTerminalModelButton(mode, agent.isShell) ? <MobileTerminalModelButton active={modelOpen === "model"} online={online} model={effectiveCurrentModel} provider={agent.harness} keyStyle={keyStyle} onPress={() => (modelOpen === "model" ? setModelOpen(false) : openModelPicker("model"))} /> : null}
-        {keys.map((k) => (
-          <Pressable
-            key={k.key}
-            disabled={!online}
-            onPress={() => press(k.key)}
-            accessibilityRole="button"
-            accessibilityLabel={k.a11y}
-            style={({ pressed }) => [keyStyle, { backgroundColor: pressed ? p.accentContainer : p.surface, borderWidth: 1, borderColor: p.divider, opacity: online ? 1 : 0.5, transform: [{ scale: pressed ? 0.94 : 1 }] }]}
-          >
-            <Text style={{ fontFamily: k.mono ? fonts.mono : fonts.bodySemi, fontSize: 13.5, color: p.ink }}>{k.label}</Text>
-          </Pressable>
-        ))}
-
-      </ScrollView>
-        <View style={{ paddingRight: padRight, paddingLeft: space.xs }}>
-        <Pressable
-            disabled={!online}
-            delayLongPress={500}
-            onLongPress={() => press("ctrl+c", "heavy")}
-            onPress={() => setToast("长按 0.5 秒发送 Ctrl+C，会打断它正在做的事")}
-            accessibilityRole="button"
-            accessibilityLabel="Ctrl+C，长按发送中断"
-            style={({ pressed }) => [keyStyle, { borderWidth: 1.5, borderColor: coral, backgroundColor: pressed ? statusColors("blocked", p).bg : p.surface, opacity: online ? 1 : 0.5 }]}
-          >
-            <Text style={{ fontFamily: fonts.monoBold, fontSize: 13, color: coral }}>Ctrl+C</Text>
-          </Pressable>
-        </View>
-      </View>
+        <MobileTerminalQuickBar
+          mode={mode}
+          online={online}
+          boxOnly={boxOnly}
+          extra={extra}
+          directOn={direct.on}
+          padOpen={padOpen}
+          keys={keys}
+          keyStyle={keyStyle}
+          padLeft={padLeft}
+          padRight={padRight}
+          coral={coral}
+          modelButton={shouldShowTerminalModelButton(mode, agent.isShell) ? <MobileTerminalModelButton active={modelOpen === "model"} online={online} model={effectiveCurrentModel} provider={agent.harness} keyStyle={keyStyle} onPress={() => (modelOpen === "model" ? setModelOpen(false) : openModelPicker("model"))} /> : null}
+          onToggleKeyboard={toggleKeyboard}
+          onOpenTuning={() => setTuning(true)}
+          onPressKey={(k, h) => void press(k, h)}
+          onSendRawPaste={direct.push}
+          onToast={setToast}
+        />
       ) : null}
       {mode === "chat" && pendingSwitch ? (
         <View

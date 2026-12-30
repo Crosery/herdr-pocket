@@ -314,6 +314,10 @@ export class MobilePortalInputWatch {
   private confirmedSeq = 0;
   private oldestPendingAtMs = 0;
   private bypassActive = false;
+  private lastRawPulseSeq = 0;
+  private pulseSeqOffset = 0;
+  private lastBypassTriggeredAtMs = 0;
+  private recoveryCount = 0;
 
   constructor(opts: {
     portalId: string;
@@ -331,6 +335,10 @@ export class MobilePortalInputWatch {
     return this.bypassActive;
   }
 
+  get totalRecoveries(): number {
+    return this.recoveryCount;
+  }
+
   recordInputDispatched(nowMs = Date.now()): number {
     this.sentSeq += 1;
     if (this.oldestPendingAtMs === 0) this.oldestPendingAtMs = Math.floor(nowMs);
@@ -345,8 +353,40 @@ export class MobilePortalInputWatch {
     }
   }
 
-  recordPulseInputSeq(seq: number): void {
+  /** Authoritative confirmation when a `portal.input` RPC resolves cleanly from hostd. */
+  recordRpcConfirmed(seq: number): void {
     this.recordInputConfirmed(seq);
+  }
+
+  /** Clears a failed/aborted input sequence from blocking future blackhole detection if it was the only pending item. */
+  recordRpcFailed(seq: number): void {
+    if (seq > this.confirmedSeq && seq >= this.sentSeq) {
+      this.oldestPendingAtMs = 0;
+    }
+  }
+
+  /**
+   * Reconciles hostd's 1Hz `portal_pulse.inputSeq` safely across watcher rehomes:
+   * if a recreated hostd watcher resets its local counter back to 0 (`rawSeq < lastRawPulseSeq`),
+   * rebase the offset so mobile's monotonic `sentSeq` never false-triggers `input_blackhole`.
+   */
+  recordPulseInputSeq(rawSeq: number): void {
+    if (!Number.isFinite(rawSeq) || rawSeq < 0) return;
+    const clean = Math.floor(rawSeq);
+    if (clean < this.lastRawPulseSeq) {
+      this.pulseSeqOffset = Math.max(this.pulseSeqOffset, this.confirmedSeq);
+    }
+    this.lastRawPulseSeq = clean;
+    this.recordInputConfirmed(this.pulseSeqOffset + clean);
+  }
+
+  /** Resets pending blackhole timer & rebases pulse offset after transport switch or surface rebuild. */
+  resetForRehome(): void {
+    this.pulseSeqOffset = Math.max(this.pulseSeqOffset, this.sentSeq);
+    this.lastRawPulseSeq = 0;
+    this.confirmedSeq = Math.max(this.confirmedSeq, this.sentSeq);
+    this.oldestPendingAtMs = 0;
+    this.bypassActive = false;
   }
 
   evaluate(nowMs = Date.now()): { blackhole: boolean; bypassActive: boolean; pendingMs: number } {
@@ -356,9 +396,12 @@ export class MobilePortalInputWatch {
     }
     const pendingMs = Math.max(0, t - this.oldestPendingAtMs);
     if (pendingMs >= PORTAL_INPUT_BLACKHOLE_MS) {
-      const triggeredNow = !this.bypassActive;
+      const cooldownElapsed = this.lastBypassTriggeredAtMs > 0 && t - this.lastBypassTriggeredAtMs >= PORTAL_INPUT_BLACKHOLE_MS * 2;
+      const triggeredNow = !this.bypassActive || cooldownElapsed;
       this.bypassActive = true;
       if (triggeredNow) {
+        this.lastBypassTriggeredAtMs = t;
+        this.recoveryCount += 1;
         const reason = `mobile input blackhole (${pendingMs}ms, sentSeq=${this.sentSeq}, ackSeq=${this.confirmedSeq})`;
         if (this.limiter.allow(t)) {
           this.onViewerLog?.({

@@ -1,28 +1,13 @@
 import { AppState, type AppStateStatus, type NativeEventSubscription } from "react-native";
 import {
   DirectDialPool, TransportTraffic, type WebRtcAnswerResult, PROTOCOL_VERSION,
+  PORTAL_INTERACTIVE_INPUT_FAILOVER_MS, classifyPortalInputLane,
   computeHairpinBackoffMs, formatDirectRouteLabel, normalizeStunUrlList, isProxyHairpinEvictReason,
   portalFrameAckBudgetMs, resolveReadRpcWebRtcTimeoutMs, SAFE_IDEMPOTENT_READ_RPCS, sanitizeUserLifecycleState,
-  type Agent,
-  type AssistantOnboardingPatch,
-  type ClientFrame,
-  type Device,
-  type DeviceKind,
-  type DirectOffer,
-  type JoinRequest,
-  type PairCode,
-  type PairResponse,
-  type RpcError,
-  type RpcMethod,
-  type RpcParams,
-  type RpcResult,
-  type ServerFrame,
-  type StreamKind,
-  type SyncedUiStatePatchV1,
-  type SyncedUiStateV1,
-  type TutorialStatus,
-  type UserLifecycleState,
-  type ViewerActivityFrame,
+  type Agent, type AssistantOnboardingPatch, type ClientFrame, type Device, type DeviceKind,
+  type DirectOffer, type JoinRequest, type PairCode, type PairResponse, type RpcError,
+  type RpcMethod, type RpcParams, type RpcResult, type ServerFrame, type StreamKind,
+  type SyncedUiStatePatchV1, type SyncedUiStateV1, type TutorialStatus, type UserLifecycleState, type ViewerActivityFrame,
 } from "@herdr-pocket/protocol";
 import { mergeMobileTutorialStatus, useLive, useSettings } from "./store";
 import {
@@ -41,6 +26,10 @@ import { clearMobileSessionEventsCache, setMobileSessionEventsCacheScope } from 
 import { onLinkBack } from "./assistantConfig";
 import { notifyMobileBotRoomChanged, resetMobileBotRoomLiveSync } from "./mobileBotRoomLiveSync";
 import { applog } from "./applog";
+import { formatTelemetryMs, resolveMobileAppVersion, resolveMobilePlatform } from "./mobileTelemetryMeta";
+import { recordMobileRpcPerf, recordMobileWebRtcEvent } from "./mobileRuntimeTelemetry";
+import { openAuthenticatedRelayWebSocket, openNativeHeaderRelayWebSocket, supportsCustomWsHeaders } from "./mobileWsAuth";
+import { detectMobilePortalVideoCapabilities } from "./mobilePortalVideoPipeline";
 import {
   DirectError,
   DirectLink,
@@ -324,11 +313,12 @@ async function rest<T>(server: string, path: string, init: RequestInit & { token
 /** `previousToken`: this phone's current token on the same relay, so the relay replaces that registration. */
 export async function pairDevice(server: string, code: string, name: string, platform: string, previousToken?: string): Promise<PairResponse> {
   if (isMockServer(server)) return mockApi.pair(code, name, platform);
+  const normalizedPlatform = platform === "mobile" || platform === "web" || !platform ? resolveMobilePlatform({ platformOs: platform }) : platform;
   try {
     const r = await rest<PairResponse>(server, "/v1/pair", {
       method: "POST",
       token: previousToken,
-      body: JSON.stringify({ code: code.trim().toUpperCase(), name, kind: "viewer", platform }),
+      body: JSON.stringify({ code: code.trim().toUpperCase(), name, kind: "viewer", platform: normalizedPlatform }),
     });
     applog("info", "pair", `paired as "${r.device.name}"${previousToken ? " (replacing this phone's old registration)" : ""}`);
     return r;
@@ -490,14 +480,7 @@ export function mergePortalStreamConfigParams(existing: unknown, rpcParams: unkn
 }
 
 /** Reads or idempotent RPCs that may safely replay through the relay when a direct link dies under them. */
-const SAFE_AGAIN = new Set<RpcMethod>([
-  ...SAFE_IDEMPOTENT_READ_RPCS,
-  "files.list",
-  "files.read",
-]);
-
-/** React Native's WebSocket also takes request headers (the DOM typing doesn't know). */
-type RNWebSocket = new (url: string, protocols: string | string[] | null, options: { headers: Record<string, string> }) => WebSocket;
+const SAFE_AGAIN = new Set<RpcMethod>([...SAFE_IDEMPOTENT_READ_RPCS, "files.list", "files.read"]);
 
 // Keep ICE, native WebSockets and relay offers bounded during a fleet reconnect. Overflow keeps
 // using the relay until the next normal sweep. An active stream gets a dedicated jittered retry.
@@ -563,7 +546,14 @@ class SocketLink implements Link {
   constructor(server: string, token: string) {
     this.server = server;
     this.token = token;
-    this.portalCoalescer = new MobileRelayPortalFrameCoalescer({ onFrame: (frame) => this.onFrame(frame) });
+    this.portalCoalescer = new MobileRelayPortalFrameCoalescer({
+      onFrame: (frame) => this.onFrame(frame),
+      acceptVideoFrames: detectMobilePortalVideoCapabilities().codecs.length > 0,
+      onBackpressure: (info) => {
+        const s = this.streams.get(info.streamId);
+        if (s && s.stream === "portal") s.onEvent({ kind: "portal_backpressure", ...info });
+      },
+    });
     this.rttTracker = createMobileRttTracker({ windowSize: RTT_MEDIAN_WINDOW, maxProbeDurationMs: PONG_WAIT_MS });
     this.hb = createMobileHeartbeatPolicy({
       pongWaitMs: PONG_WAIT_MS, maxMissedPongs: 2,
@@ -647,36 +637,19 @@ class SocketLink implements Link {
     });
   }
 
-  private url() {
-    return `${this.server.replace(/^http/i, "ws")}/v1/ws`;
-  }
-
   private detachWs(ws: WebSocket | null) {
     if (!ws) return;
     ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
-    try {
-      ws.close();
-    } catch {
-      /* ignore already-closed socket */
-    }
+    try { ws.close(); } catch { /* ignore already-closed socket */ }
   }
 
   private clearForegroundReconnectTimer() {
-    if (this.foregroundReconnectTimer) {
-      clearTimeout(this.foregroundReconnectTimer);
-      this.foregroundReconnectTimer = null;
-    }
+    if (this.foregroundReconnectTimer) { clearTimeout(this.foregroundReconnectTimer); this.foregroundReconnectTimer = null; }
   }
 
   private clearPingScheduleTimers() {
-    if (this.baselinePingTimer) {
-      clearTimeout(this.baselinePingTimer);
-      this.baselinePingTimer = null;
-    }
-    if (this.stallFollowupPingTimer) {
-      clearTimeout(this.stallFollowupPingTimer);
-      this.stallFollowupPingTimer = null;
-    }
+    if (this.baselinePingTimer) { clearTimeout(this.baselinePingTimer); this.baselinePingTimer = null; }
+    if (this.stallFollowupPingTimer) { clearTimeout(this.stallFollowupPingTimer); this.stallFollowupPingTimer = null; }
   }
 
   private scheduleBaselinePing(delayMs: number) {
@@ -699,21 +672,35 @@ class SocketLink implements Link {
     this.portalCoalescer.reset();
     this.hasReceivedFrame = false;
     mobileLinkPriority.onSocketConnecting();
-    // Guard `new WebSocket(...)` against malformed URLs so reconnect chain stays alive (CLI-P1-12).
     let ws: WebSocket;
+    if (!supportsCustomWsHeaders()) {
+      void openAuthenticatedRelayWebSocket({ server: this.server, path: "/v1/ws", token: this.token, scope: "ws" })
+        .then((res) => {
+          if (this.closed) { if (res.kind === "opened") this.detachWs(res.result.ws); return; }
+          if (res.kind === "unauthorized") { this.revoked(); return; }
+          res.result.ws.binaryType = "arraybuffer";
+          this.attachOpenedWs(res.result.ws);
+        })
+        .catch((e) => {
+          applog("warn", "link", `WebSocket auth failed: ${(e as Error)?.message ?? String(e)}`);
+          useLive.setState({ link: "offline", rttMs: null });
+          if (!this.closed) this.retryTimer = setTimeout(() => this.open(), computeMobileBackoffMs(this.reconnectAttempt++));
+        });
+      return;
+    }
     try {
-      // The token rides in a header (React Native's third argument): a URL ends up in reverse-proxy access logs.
-      ws = new (WebSocket as unknown as RNWebSocket)(this.url(), null, { headers: { Authorization: `Bearer ${this.token}` } });
+      ws = openNativeHeaderRelayWebSocket({ server: this.server, path: "/v1/ws", token: this.token }).ws;
       ws.binaryType = "arraybuffer";
     } catch (e) {
       applog("warn", "link", `WebSocket construction failed: ${(e as Error)?.message ?? String(e)}`);
       useLive.setState({ link: "offline", rttMs: null });
-      if (!this.closed) {
-        const delayMs = computeMobileBackoffMs(this.reconnectAttempt++);
-        this.retryTimer = setTimeout(() => this.open(), delayMs);
-      }
+      if (!this.closed) this.retryTimer = setTimeout(() => this.open(), computeMobileBackoffMs(this.reconnectAttempt++));
       return;
     }
+    this.attachOpenedWs(ws);
+  }
+
+  private attachOpenedWs(ws: WebSocket) {
     this.ws = ws;
     ws.onopen = () => {
       if (this.closed || this.ws !== ws) return;
@@ -724,13 +711,12 @@ class SocketLink implements Link {
       this.rttTracker.reset();
       this.hb.reset();
       mobileLinkPriority.onSocketOpen();
-      // appVersion + appBuild let relay logs and device views distinguish native builds cleanly.
       const appBuild = (updateMod as { currentBuild?: () => string | undefined }).currentBuild?.();
       this.send({
         type: "hello",
         version: PROTOCOL_VERSION,
-        platform: "mobile",
-        appVersion: updateMod.currentVersion(),
+        platform: resolveMobilePlatform(),
+        appVersion: updateMod.currentVersion() !== "0.0.0" ? updateMod.currentVersion() : resolveMobileAppVersion(),
         ...(appBuild ? { appBuild } : {}),
       });
       // Under new ids: an older relay or computer may still hold the old ones and refuse them as duplicates.
@@ -1430,8 +1416,9 @@ class SocketLink implements Link {
           traffic: this.traffic,
           onStream: frame => this.onFrame(frame as ServerFrame),
           onClose: link => this.directGone(link),
-          onDegraded: (link, reason) => this.directDegraded(link, reason),
+          onDegraded: (link, reason) => { if (link.kind === "webrtc-p2p") recordMobileWebRtcEvent({ phase: "degraded", to: link.to, rttMs: link.getRttMs(), reason }); this.directDegraded(link, reason); },
           getRelayRttMs: () => useLive.getState().rttMs,
+          onWebRtcTelemetry: (ev) => recordMobileWebRtcEvent(ev),
         };
         let link: DirectLink;
 
@@ -1464,7 +1451,8 @@ class SocketLink implements Link {
             t.fails += 1;
             const backoffMs = probe.proxyHairpin ? computeHairpinBackoffMs(t.stallEvictions) : computeMobileDirectStallBackoffMs(t.stallEvictions);
             t.next = Date.now() + backoffMs;
-            applog("warn", "link", `webrtc burst probe failed before rehome (loss=${(probe.lossRate * 100).toFixed(1)}%, p95=${probe.p95Ms ?? "n/a"}ms${probe.proxyHairpin ? `, hairpin=${probe.hairpinReason}` : ""}); backing off ${Math.round(backoffMs / 1000)}s`, { to });
+            applog("warn", "link", `webrtc burst probe failed before rehome (loss=${(probe.lossRate * 100).toFixed(1)}%, p95=${formatTelemetryMs(probe.p95Ms)}${probe.proxyHairpin ? `, hairpin=${probe.hairpinReason}` : ""}); backing off ${Math.round(backoffMs / 1000)}s`, { to });
+            recordMobileWebRtcEvent({ phase: "probe_fail", to, p95Ms: probe.p95Ms, lossRate: probe.lossRate, hairpinReason: probe.hairpinReason, backoffMs });
             link.close();
             this.scheduleRetry(to, t);
             return;
@@ -1527,6 +1515,7 @@ class SocketLink implements Link {
         const backoffMs = link.wasEvictedForHairpin ? computeHairpinBackoffMs(t.stallEvictions) : computeMobileDirectStallBackoffMs(t.stallEvictions);
         t.next = Date.now() + backoffMs;
         applog("warn", "link", `webrtc link evicted for ${link.wasEvictedForHairpin ? "proxy-hairpin" : "stall"} (#${t.stallEvictions}), using relay for ${Math.round(backoffMs / 1000)}s`, { to: link.to });
+        recordMobileWebRtcEvent({ phase: "evicted", to: link.to, rttMs: link.getRttMs(), reason: link.lastEvictReason, backoffMs });
       } else {
         applog("info", "link", "direct link closed, using the relay");
         t.next = Date.now() + computeMobileBackoffMs(t.fails, DIRECT_RETRY);
@@ -1632,33 +1621,42 @@ class SocketLink implements Link {
     const hasDedupInputId =
       method === "terminal.input" &&
       Boolean(params && typeof params === "object" && typeof (params as { inputId?: unknown }).inputId === "string" && ((params as { inputId: string }).inputId).trim().length > 0);
+    const isInteractivePortalInput =
+      method === "portal.input" &&
+      Boolean(params && typeof params === "object" && classifyPortalInputLane((params as { input?: unknown }).input) === "interactive");
     const isSafeRead = SAFE_AGAIN.has(method);
-    const canReplayOnRelay = isSafeRead || hasDedupInputId;
+    const canReplayOnRelay = isSafeRead || hasDedupInputId || isInteractivePortalInput;
     let directTimeoutMs = timeoutMs;
     if (hostRelayOpen) {
-      if (hasDedupInputId) directTimeoutMs = Math.min(timeoutMs, MOBILE_DIRECT_INTERACTIVE_FAILOVER_MS);
+      if (isInteractivePortalInput) directTimeoutMs = Math.min(timeoutMs, PORTAL_INTERACTIVE_INPUT_FAILOVER_MS);
+      else if (hasDedupInputId) directTimeoutMs = Math.min(timeoutMs, MOBILE_DIRECT_INTERACTIVE_FAILOVER_MS);
       else if (link.kind === "webrtc-p2p" && isSafeRead) directTimeoutMs = Math.min(resolveReadRpcWebRtcTimeoutMs(method, timeoutMs, hostRelayOpen, false), MOBILE_DIRECT_READ_FAILOVER_MS);
       else directTimeoutMs = resolveMobileSessionControlTimeoutMs({ kind: link.kind, method, baseTimeoutMs: directTimeoutMs, relayReady: hostRelayOpen });
     }
     const attemptStartedAt = Date.now();
-    return link.call(method, params, directTimeoutMs).catch((e: unknown) => {
-      if (!(e instanceof DirectError)) throw e;
-      const hostRelayNow = isMobileHostReachableViaRelay(this.ws?.readyState === WebSocket.OPEN, this.relayOnlineByHost, to);
-      if (e.code === "timeout" && hostRelayNow && isMobileWanP2pKind(link.kind) && isMobileSessionControlMethod(method)) {
-        this.pref().markPreferRelay(to, link, `timeout:${method}`);
-        this.rehome(to);
-      }
-      if ((e.code === "offline" || e.code === "timeout") && hostRelayNow && (canReplayOnRelay || !e.uncertain)) {
-        const failoverBudgetMs = Math.max(Math.min(timeoutMs, MOBILE_RPC_MIN_RETRY_BUDGET_MS), timeoutMs - Math.max(0, Date.now() - attemptStartedAt));
-        return this.relayCall(to, method, params, failoverBudgetMs);
-      }
-      if (e.code !== "not_found") applog("warn", "rpc", `${method} failed over the direct link: ${e.code}${method.startsWith("portal.") ? "" : `: ${e.message}`}`, { to });
-      throw new RelayError(e.code, e.message, e.uncertain);
-    });
+    return link.call(method, params, directTimeoutMs).then(
+      (res) => { recordMobileRpcPerf({ method, transport: link.kind, durationMs: Date.now() - attemptStartedAt, ok: true, to }); return res; },
+      (e: unknown) => {
+        if (!(e instanceof DirectError)) throw e;
+        recordMobileRpcPerf({ method, transport: link.kind, durationMs: Date.now() - attemptStartedAt, ok: false, errorCode: e.code, to });
+        const hostRelayNow = isMobileHostReachableViaRelay(this.ws?.readyState === WebSocket.OPEN, this.relayOnlineByHost, to);
+        if (e.code === "timeout" && hostRelayNow && isMobileWanP2pKind(link.kind) && isMobileSessionControlMethod(method)) {
+          this.pref().markPreferRelay(to, link, `timeout:${method}`);
+          this.rehome(to);
+        }
+        if ((e.code === "offline" || e.code === "timeout") && hostRelayNow && (canReplayOnRelay || !e.uncertain)) {
+          const failoverBudgetMs = Math.max(Math.min(timeoutMs, MOBILE_RPC_MIN_RETRY_BUDGET_MS), timeoutMs - Math.max(0, Date.now() - attemptStartedAt));
+          return this.relayCall(to, method, params, failoverBudgetMs);
+        }
+        if (e.code !== "not_found") applog("warn", "rpc", `${method} failed over the direct link: ${e.code}${method.startsWith("portal.") ? "" : `: ${e.message}`}`, { to });
+        throw new RelayError(e.code, e.message, e.uncertain);
+      },
+    );
   }
 
   private relayCall(to: string, method: RpcMethod, params: unknown, timeoutMs: number, signal?: AbortSignal): Promise<unknown> {
     const id = `m${Date.now().toString(36)}${(this.seq++).toString(36)}`;
+    const startedAt = Date.now();
     const ackBudget = portalFrameAckBudgetMs(method, params, "relay");
     if (ackBudget !== null) timeoutMs = Math.min(timeoutMs, ackBudget);
     return new Promise((resolve, reject) => {
@@ -1667,6 +1665,7 @@ class SocketLink implements Link {
         detach();
         this.pending.delete(id);
         applog("warn", "rpc", `${method} timed out after ${timeoutMs}ms`, { to });
+        recordMobileRpcPerf({ method, transport: "relay", durationMs: Date.now() - startedAt, ok: false, errorCode: "timeout", to });
         reject(new RelayError("timeout", "电脑那边没有及时回应", true));
       }, timeoutMs);
       const cancel = () => {
@@ -1678,8 +1677,8 @@ class SocketLink implements Link {
       if (signal?.aborted) return cancel();
       signal?.addEventListener("abort", cancel, {once:true});
       this.pending.set(id, {
-        resolve: signal ? value => { detach(); resolve(value); } : resolve,
-        reject: signal ? error => { detach(); reject(error); } : reject,
+        resolve: (value) => { detach(); recordMobileRpcPerf({ method, transport: "relay", durationMs: Date.now() - startedAt, ok: true, to }); resolve(value); },
+        reject: (error) => { detach(); recordMobileRpcPerf({ method, transport: "relay", durationMs: Date.now() - startedAt, ok: false, errorCode: (error as { code?: string })?.code ?? "error", to }); reject(error); },
         timer, method, to,
       });
       if (!this.send({ type: "rpc", id, to, method, params })) cancel();

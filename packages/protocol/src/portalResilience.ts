@@ -43,6 +43,14 @@ export const PORTAL_FREEZE_VIDEO_LOST_MS = 3_500;
 export const PORTAL_FREEZE_AUTO_RECOVER_MS = 6_000;
 /** Silent input blackhole detection window (ms) before automatic channel bypass/fallback. */
 export const PORTAL_INPUT_BLACKHOLE_MS = 1_800;
+/** Interactive `portal.input` failover budget (ms) over direct/WebRTC — strictly below `PORTAL_INPUT_BLACKHOLE_MS`. */
+export const PORTAL_INTERACTIVE_INPUT_FAILOVER_MS = 1_500;
+/** Minimum cooldown (ms) between consecutive automatic input-blackhole recovery actions. */
+export const PORTAL_INPUT_RECOVERY_COOLDOWN_MS = 4_000;
+/** Slow-network inbound byte watermarks keeping pending portal media far below the 16 MiB wire ceiling. */
+export const PORTAL_BACKPRESSURE_LOW_WATER_BYTES = 384 * 1024;
+export const PORTAL_BACKPRESSURE_HIGH_WATER_BYTES = 1_536 * 1024;
+export const PORTAL_BACKPRESSURE_CRITICAL_BYTES = 4 * 1024 * 1024;
 /** Rate limit for client->host viewer diagnostic log reports (20 entries per 60s window). */
 export const PORTAL_VIEWER_LOG_MAX_PER_MIN = 20;
 export const PORTAL_VIEWER_LOG_WINDOW_MS = 60_000;
@@ -65,6 +73,72 @@ export type PortalQualityMode = "smooth" | "hd30" | "hd60" | "raw60" | "sharp_ho
 export type PortalFreezeCause = "quiet" | "not_drawn" | "video_lost";
 export type DirectRoutePreference = "auto" | "relay_only" | "tailnet_only" | "no_tailnet";
 export type PortalMobileZoomMode = "fit" | "fill" | "native";
+export type PortalInputLane = "interactive" | "control" | "ack";
+export type PortalDecodeMode = "webcodecs_hw" | "webview_hw" | "raster_binary";
+
+export interface PortalAdaptiveQualityTier {
+  readonly level: number;
+  readonly maxWidth: number;
+  readonly quality: number;
+  readonly fps: number;
+}
+
+/**
+ * Deterministic slow-network adaptive degradation ladder (level 0 = full preset, higher = lighter).
+ * Guarantees graceful step-down before any 16 MiB wire backlog builds while preserving legibility.
+ */
+export const PORTAL_ADAPTIVE_DEGRADE_LADDER: readonly PortalAdaptiveQualityTier[] = [
+  { level: 0, maxWidth: 1920, quality: 86, fps: 30 },
+  { level: 1, maxWidth: 1280, quality: 70, fps: 20 },
+  { level: 2, maxWidth: 960, quality: 60, fps: 12 },
+  { level: 3, maxWidth: 720, quality: 50, fps: 8 },
+] as const;
+
+/**
+ * Classifies a `portal.input` payload into its priority lane:
+ * - `"interactive"`: direct human input (pointer/key/wheel/text) — strictly decoupled from frames/ACKs.
+ * - `"ack"`: frame delivery receipt — lowest priority, coalesced latest-wins.
+ * - `"control"`: stream config, clipboard, navigate, or permission prompts.
+ */
+export function classifyPortalInputLane(input: unknown): PortalInputLane {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return "control";
+  const t = (input as { type?: unknown }).type;
+  if (t === "pointer" || t === "key" || t === "wheel" || t === "text") return "interactive";
+  if (t === "ack") return "ack";
+  return "control";
+}
+
+/**
+ * Resolves bounded `{ maxWidth, quality, fps }` for a slow-network degradation level,
+ * clamping to the user's chosen preset ceiling and honoring `sharp_hold` resolution lock.
+ */
+export function resolveAdaptivePortalTier(opts: {
+  level: number;
+  presetMaxWidth: number;
+  presetQuality: number;
+  presetFps: number;
+  sharpHold?: boolean;
+}): { level: number; maxWidth: number; quality: number; fps: number } {
+  const maxIdx = PORTAL_ADAPTIVE_DEGRADE_LADDER.length - 1;
+  const clamped = Math.max(0, Math.min(maxIdx, Math.floor(Number.isFinite(opts.level) ? opts.level : 0)));
+  const tier = PORTAL_ADAPTIVE_DEGRADE_LADDER[clamped]!;
+  const safeW = Math.max(480, Math.round(opts.presetMaxWidth || tier.maxWidth));
+  const safeQ = Math.max(40, Math.min(92, Math.round(opts.presetQuality || tier.quality)));
+  const safeFps = Math.max(1, Math.min(60, Math.round(opts.presetFps || tier.fps)));
+  if (clamped === 0) {
+    return { level: 0, maxWidth: safeW, quality: safeQ, fps: safeFps };
+  }
+  if (opts.sharpHold) {
+    // Sharpness-first mode locks resolution & crispness and sheds frame rate only.
+    return { level: clamped, maxWidth: safeW, quality: safeQ, fps: Math.min(safeFps, tier.fps) };
+  }
+  return {
+    level: clamped,
+    maxWidth: Math.min(safeW, tier.maxWidth),
+    quality: Math.min(safeQ, tier.quality),
+    fps: Math.min(safeFps, tier.fps),
+  };
+}
 
 /** Sharpness-first preset: locks resolution and prioritizes crisp text over frame rate. */
 export const PORTAL_SHARP_HOLD_PRESET = {
