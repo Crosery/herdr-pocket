@@ -222,6 +222,24 @@ export interface AccountsRemoveResult {
   accounts: RegisteredAccountView[];
 }
 
+export interface AccountsRenameParams {
+  provider: ManagedAccountProvider;
+  accountId: string;
+  label: string;
+}
+
+export interface AccountsRenameResult {
+  ok: boolean;
+  account?: RegisteredAccountView;
+  accounts: RegisteredAccountView[];
+  error?: string;
+}
+
+export interface AccountsRenameRpc {
+  params: AccountsRenameParams;
+  result: AccountsRenameResult;
+}
+
 const SECRET_PREFIX_RE =
   /^(?:Bearer\s+|Basic\s+|eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}|sk-[A-Za-z0-9_-]{8,}|sk-ant-[A-Za-z0-9_-]{6,}|gh[opurs]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|AIza[A-Za-z0-9_-]{12,}|ya29\.[A-Za-z0-9_.-]{8,}|1\/\/[A-Za-z0-9_-]{12,}|xox[baprs]-[A-Za-z0-9_-]{8,})/i;
 const INLINE_SECRET_RE =

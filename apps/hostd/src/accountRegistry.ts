@@ -49,6 +49,8 @@ import {
   sanitizeRegisteredAccountLabel,
   sanitizeRegisteredAccountView,
   shouldSkipStandbyQuotaProbe,
+  type AccountRecoveryCandidate,
+  type AccountsRenameResult,
   type AccountSwitchResult,
   type AgentQuotaBar,
   type ManagedAccountProvider,
@@ -56,8 +58,17 @@ import {
   type RegisteredAccountView,
 } from "@herdr-pocket/protocol";
 import {
+  applyAntigravitySnapshotToLive,
+  probeAntigravityStandbyQuota,
+  readLiveAntigravityCredential,
+  type AgyProbeExecImpl,
+  type AgySnapshotPayload,
+} from "./accountVaultAgy.ts";
+import {
   fetchClaudeOAuthQuotasForStandby,
   fetchCodexWhamQuotasForStandby,
+  parseAgyUsageJson,
+  resolveQuotaCliCandidates,
   type StandbyQuotaProbeHttpResult,
 } from "./usage.ts";
 
@@ -86,6 +97,7 @@ export type StandbyProbeFn = (ctx: {
   maskedEmail?: string;
   accessToken?: string;
   upstreamAccountId?: string;
+  snapshot?: CredentialSnapshotPayload;
   signal: AbortSignal;
 }) => Promise<StandbyQuotaProbeHttpResult>;
 
@@ -100,6 +112,8 @@ export interface AccountRegistryOptions {
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   keychain?: AccountKeychainBridge;
   probeStandby?: StandbyProbeFn;
+  agyCliBins?: () => string[];
+  agyProbeExec?: AgyProbeExecImpl;
   onProviderSwitched?: (provider: ManagedAccountProvider) => void;
   /** Optional hook invoked right before live credential commit (used for fault-injection rollback tests). */
   onBeforeSwapCommit?: (provider: ManagedAccountProvider, targetAccountId: string) => void;
@@ -511,6 +525,8 @@ export class AccountRegistryManager {
   private readonly sleepFn: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly keychain: AccountKeychainBridge;
   private readonly probeStandbyFn: StandbyProbeFn;
+  private readonly agyCliBins?: () => string[];
+  private readonly agyProbeExec?: AgyProbeExecImpl;
   private readonly onProviderSwitched?: (provider: ManagedAccountProvider) => void;
   private readonly onBeforeSwapCommit?: (provider: ManagedAccountProvider, targetAccountId: string) => void;
   private readonly hostIdProvider?: () => string | undefined;
@@ -539,6 +555,8 @@ export class AccountRegistryManager {
     this.sleepFn = opts.sleep ?? defaultAbortableSleep;
     this.keychain = opts.keychain ?? createDefaultMacosKeychainBridge();
     this.probeStandbyFn = opts.probeStandby ?? this.defaultStandbyProbe.bind(this);
+    this.agyCliBins = opts.agyCliBins;
+    this.agyProbeExec = opts.agyProbeExec;
     this.onProviderSwitched = opts.onProviderSwitched;
     this.onBeforeSwapCommit = opts.onBeforeSwapCommit;
     this.hostIdProvider = opts.hostId;
@@ -679,17 +697,6 @@ export class AccountRegistryManager {
       total += this.loadRegistry(p).accounts.length;
     }
     return total;
-  }
-
-  private resolveAntigravityTokenPath(): string {
-    const candidates = [
-      join(this.homeDir, ".gemini", "antigravity", "antigravity-oauth-token"),
-      join(this.homeDir, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
-    ];
-    for (const p of candidates) {
-      if (existsSync(p)) return p;
-    }
-    return candidates[1]!;
   }
 
   private currentOsUsername(): string {
@@ -858,79 +865,8 @@ export class AccountRegistryManager {
       };
     }
 
-    // provider === "google" (Antigravity OAuth token bundle)
-    const tokenPath = this.resolveAntigravityTokenPath();
-    const raw = readSmallFileUtf8(tokenPath);
-    if (!raw) return null;
-
-    let upstreamId: string | undefined;
-    let rawEmail: string | undefined;
-    let plan: string | undefined;
-    let accessToken: string | undefined;
-
-    try {
-      const parsed: unknown = JSON.parse(raw);
-      if (isRecord(parsed)) {
-        const tokenObj = isRecord(parsed.token) ? parsed.token : null;
-        const idToken =
-          parsed.id_token ?? parsed.idToken ?? tokenObj?.id_token ?? tokenObj?.idToken;
-        const jwt = extractJwtIdentity(idToken);
-        upstreamId = nonEmptyString(parsed.sub ?? parsed.user_id ?? tokenObj?.sub) ?? jwt.upstreamId;
-        rawEmail =
-          nonEmptyString(
-            parsed.id_token_email ?? parsed.idTokenEmail ?? parsed.email ?? tokenObj?.email,
-          ) ?? jwt.rawEmail;
-        plan =
-          nonEmptyString(
-            parsed.plan ?? parsed.tier ?? parsed.plan_name ?? parsed.subscription_tier,
-          ) ?? "Antigravity";
-        accessToken = nonEmptyString(
-          parsed.access_token ?? parsed.accessToken ?? tokenObj?.access_token ?? tokenObj?.accessToken,
-        );
-      }
-    } catch {
-      // Plain opaque token file is valid for Antigravity.
-      plan = "Antigravity";
-    }
-
-    const dir = dirname(tokenPath);
-    const siblings: Record<string, string> = {};
-    for (const siblingName of [
-      "antigravity-oauth-token-unified",
-      "antigravity-oauth-token-unified-session",
-    ]) {
-      const siblingRaw = readSmallFileUtf8(join(dir, siblingName));
-      if (siblingRaw !== null) {
-        siblings[siblingName] = siblingRaw;
-      }
-    }
-
-    const maskedEmail = sanitizeAccountLabel(rawEmail);
-    const credHash = sha256Hex(raw);
-    const accountKey = deriveDeterministicAccountKey("google", {
-      upstreamId,
-      rawEmail,
-      normalizedPayload: raw,
-    });
-
-    return {
-      provider: "google",
-      accountKey,
-      credHash,
-      ...(maskedEmail ? { maskedEmail } : {}),
-      ...(plan ? { plan } : {}),
-      ...(upstreamId ? { upstreamAccountId: upstreamId } : {}),
-      ...(accessToken ? { accessToken } : {}),
-      snapshot: {
-        schemaVersion: REGISTRY_SCHEMA_VERSION,
-        provider: "google",
-        storageKind: "bundle",
-        targetPath: tokenPath,
-        rawContent: raw,
-        ...(Object.keys(siblings).length > 0 ? { siblings } : {}),
-        capturedAt: nowMs,
-      },
-    };
+    // provider === "google" (Antigravity `-unified`-first bundle)
+    return readLiveAntigravityCredential(this.homeDir, nowMs);
   }
 
   private validateSnapshotPayload(
@@ -1003,25 +939,7 @@ export class AccountRegistryManager {
     }
 
     // provider === "google"
-    const targetPath = snap.targetPath || this.resolveAntigravityTokenPath();
-    atomicWritePrivateFile(targetPath, snap.rawContent);
-    const dir = dirname(targetPath);
-    const siblings = snap.siblings ?? {};
-    for (const siblingName of [
-      "antigravity-oauth-token-unified",
-      "antigravity-oauth-token-unified-session",
-    ]) {
-      const p = join(dir, siblingName);
-      if (typeof siblings[siblingName] === "string") {
-        atomicWritePrivateFile(p, siblings[siblingName]!);
-      } else if (existsSync(p)) {
-        try {
-          unlinkSync(p);
-        } catch {
-          // Best-effort cleanup of stale sibling.
-        }
-      }
-    }
+    applyAntigravitySnapshotToLive(this.homeDir, snap, atomicWritePrivateFile);
   }
 
   private upsertCapturedLocked(
@@ -1144,6 +1062,78 @@ export class AccountRegistryManager {
       .sort((a, b) => Number(b.isActive) - Number(a.isActive) || b.lastSeenAt - a.lastSeenAt);
   }
 
+  /** Returns sanitized candidates enriched with local host recovery metadata (`retryAfterUntilMs`, `slotAvailable`, `resetElapsed`). */
+  listRecoveryCandidates(provider: ManagedAccountProvider): AccountRecoveryCandidate[] {
+    const reg = this.loadRegistry(provider);
+    const nowMs = this.now();
+    return reg.accounts.map((rec) => {
+      const slotExists = existsSync(this.slotPath(rec.provider, rec.id));
+      const isActive = rec.id === reg.activeAccountId;
+      const resolved = this.evaluateWindowResetState(rec, nowMs, { slotExists, isActive });
+      return {
+        ...this.toView(rec, reg.activeAccountId),
+        slotAvailable: slotExists,
+        ...(resolved.resetElapsed ? { resetElapsed: true } : {}),
+        ...(resolved.retryAfterUntilMs !== undefined ? { retryAfterUntilMs: resolved.retryAfterUntilMs } : {}),
+      };
+    });
+  }
+
+  /** Auto-captures an externally rotated/replaced CLI login into the local vault without losing previously vaulted slots. */
+  async syncExternalCredentialChange(provider: ManagedAccountProvider): Promise<RegisteredAccountView | null> {
+    await this.recoverStrandedIfNeeded(provider);
+    return this.withProviderLock(provider, async () => {
+      const extracted = await this.readLiveCredential(provider);
+      if (!extracted) return null;
+      const reg = this.loadRegistry(provider);
+      const prevActive = reg.activeAccountId;
+      try {
+        const rec = this.upsertCapturedLocked(reg, extracted);
+        if (prevActive && prevActive !== rec.id) this.bumpStandbyGeneration(provider);
+        return this.toView(rec, reg.activeAccountId);
+      } catch {
+        return null;
+      }
+    });
+  }
+
+  /** Probes a single standby account slot on demand (e.g. `resetElapsed` or `unprobed` before auto-switching). */
+  async probeStandbyAccountNow(provider: ManagedAccountProvider, accountId: string): Promise<AccountRecoveryCandidate | null> {
+    const reg = this.loadRegistry(provider);
+    const candidate = reg.accounts.find((a) => a.id === accountId);
+    if (!candidate || candidate.id === reg.activeAccountId) return null;
+    const snap = this.readSlot(provider, candidate.id);
+    if (!snap) return null;
+    const tokenMeta = this.extractAccessTokenFromSnapshot(provider, snap);
+    const controller = new AbortController();
+    const res = await this.probeStandbyFn({
+      provider, accountId: candidate.id, maskedEmail: candidate.maskedEmail,
+      accessToken: tokenMeta.accessToken, upstreamAccountId: tokenMeta.upstreamAccountId,
+      snapshot: snap, signal: controller.signal,
+    });
+    await this.withProviderLock(provider, async () => {
+      const liveReg = this.loadRegistry(provider);
+      const rec = liveReg.accounts.find((a) => a.id === candidate.id);
+      if (!rec || rec.id === liveReg.activeAccountId) return;
+      const finishNow = this.now();
+      rec.lastProbedAt = finishNow;
+      if (res.expired || res.statusCode === HTTP_STATUS_UNAUTHORIZED || res.statusCode === HTTP_STATUS_FORBIDDEN) {
+        rec.status = "expired"; rec.rejectedCredHash = rec.credHash;
+        rec.statusNote = res.statusNote ?? "登录凭证已过期，切回并重新登录后自动恢复";
+      } else if (res.statusCode === HTTP_STATUS_TOO_MANY_REQUESTS) {
+        rec.retryAfterUntilMs = finishNow + Math.max(ACCOUNT_RETRY_AFTER_MIN_MS, res.retryAfterMs ?? ACCOUNT_RETRY_AFTER_MIN_INTERVAL_FALLBACK_MS);
+        rec.statusNote = "额度接口限流中，已暂停待命探测";
+      } else if (res.bars.length > 0) {
+        const metrics = computePrimaryQuotaMetrics(res.bars);
+        rec.quotaBars = metrics.primaryBars; rec.primaryRemainPct = metrics.primaryRemainPct;
+        if (metrics.primaryResetAt !== undefined) rec.primaryResetAt = metrics.primaryResetAt; else delete rec.primaryResetAt;
+        rec.status = metrics.status; delete rec.statusNote; delete rec.retryAfterUntilMs;
+      }
+      this.saveRegistry(liveReg);
+    });
+    return this.listRecoveryCandidates(provider).find((a) => a.id === accountId) ?? null;
+  }
+
   /** Captures currently active logged-in OAuth credential(s) into the local private vault (deduped by accountKey). */
   async captureCurrent(provider?: ManagedAccountProvider, customLabel?: string): Promise<{ captured: RegisteredAccountView[]; accounts: RegisteredAccountView[] }> {
     const targets: readonly ManagedAccountProvider[] = provider ? [provider] : MANAGED_ACCOUNT_PROVIDERS;
@@ -1238,30 +1228,8 @@ export class AccountRegistryManager {
     return this.withProviderLock(provider, async () => {
       const reg = this.loadRegistry(provider);
       const target = reg.accounts.find((a) => a.id === targetAccountId);
-      if (!target) {
-        return {
-          ok: false,
-          provider,
-          previousAccountId: reg.activeAccountId,
-          activeAccountId: reg.activeAccountId,
-          rolledBack: false,
-          error: "未找到指定的本地已登记账号",
-          errorCode: "not_found",
-          accounts: this.listProviderViews(provider),
-        };
-      }
-      if (target.status === "signed_out") {
-        return {
-          ok: false,
-          provider,
-          previousAccountId: reg.activeAccountId,
-          activeAccountId: reg.activeAccountId,
-          rolledBack: false,
-          error: "该账号已标记退出登录，请重新登录后再切换",
-          errorCode: "signed_out",
-          accounts: this.listProviderViews(provider),
-        };
-      }
+      if (!target) return { ok: false, provider, previousAccountId: reg.activeAccountId, activeAccountId: reg.activeAccountId, rolledBack: false, error: "未找到指定的本地已登记账号", errorCode: "not_found", accounts: this.listProviderViews(provider) };
+      if (target.status === "signed_out") return { ok: false, provider, previousAccountId: reg.activeAccountId, activeAccountId: reg.activeAccountId, rolledBack: false, error: "该账号已标记退出登录，请重新登录后再切换", errorCode: "signed_out", accounts: this.listProviderViews(provider) };
 
       // Step 1: Save current live credential before switching away so fresh refresh tokens are never lost.
       const previousLive = await this.readLiveCredential(provider);
@@ -1409,11 +1377,22 @@ export class AccountRegistryManager {
       }
       this.saveRegistry(reg);
       this.bumpStandbyGeneration(provider);
-      return {
-        ok: true,
-        removedId: accountId,
-        accounts: this.listProviderViews(provider),
-      };
+      return { ok: true, removedId: accountId, accounts: this.listProviderViews(provider) };
+    });
+  }
+
+  /** Renames a locally registered account slot with strict zero-secret label sanitization. */
+  async renameAccount(provider: ManagedAccountProvider, accountId: string, label: string): Promise<AccountsRenameResult> {
+    await this.recoverStrandedIfNeeded(provider);
+    return this.withProviderLock(provider, async () => {
+      const reg = this.loadRegistry(provider);
+      const rec = reg.accounts.find((a) => a.id === accountId);
+      if (!rec) return { ok: false, error: "未找到指定的本地已登记账号", accounts: this.listProviderViews(provider) };
+      const safe = sanitizeRegisteredAccountLabel(label);
+      if (!safe) return { ok: false, error: "别名不能为空且不可包含敏感凭据", accounts: this.listProviderViews(provider) };
+      rec.label = safe;
+      this.saveRegistry(reg);
+      return { ok: true, account: this.toView(rec, reg.activeAccountId), accounts: this.listProviderViews(provider) };
     });
   }
 
@@ -1467,7 +1446,6 @@ export class AccountRegistryManager {
             { retryAfterUntilMs: candidate.retryAfterUntilMs, credHash: candidate.credHash, rejectedCredHash: candidate.rejectedCredHash },
           );
           if (skipDecision.skip) continue;
-          if (provider === "google" && !this.hasCustomProbeFn()) continue;
 
           if (probedCount > 0) {
             if (typeof deadlineMs === "number" && this.now() + STANDBY_ACCOUNT_STAGGER_MS > deadlineMs) { truncatedByBudget = true; break; }
@@ -1490,6 +1468,7 @@ export class AccountRegistryManager {
             maskedEmail: candidate.maskedEmail,
             accessToken: tokenMeta.accessToken,
             upstreamAccountId: tokenMeta.upstreamAccountId,
+            snapshot: snap,
             signal: controller.signal,
           });
 
@@ -1567,10 +1546,6 @@ export class AccountRegistryManager {
     await run;
   }
 
-  private hasCustomProbeFn(): boolean {
-    return this.probeStandbyFn.name !== "bound defaultStandbyProbe";
-  }
-
   private extractAccessTokenFromSnapshot(
     provider: ManagedAccountProvider,
     snap: CredentialSnapshotPayload,
@@ -1581,13 +1556,8 @@ export class AccountRegistryManager {
       if (provider === "codex" && isRecord(parsed.tokens)) {
         const accessToken = nonEmptyString(parsed.tokens.access_token ?? parsed.tokens.accessToken);
         const idJwt = extractJwtIdentity(parsed.tokens.id_token ?? parsed.tokens.idToken);
-        const upstreamAccountId =
-          nonEmptyString(parsed.tokens.account_id ?? parsed.tokens.accountId ?? parsed.account_id) ??
-          idJwt.upstreamId;
-        return {
-          ...(accessToken ? { accessToken } : {}),
-          ...(upstreamAccountId ? { upstreamAccountId } : {}),
-        };
+        const upstreamAccountId = nonEmptyString(parsed.tokens.account_id ?? parsed.tokens.accountId ?? parsed.account_id) ?? idJwt.upstreamId;
+        return { ...(accessToken ? { accessToken } : {}), ...(upstreamAccountId ? { upstreamAccountId } : {}) };
       }
       if (provider === "claude") {
         const oauthObj = isRecord(parsed.claudeAiOauth) ? parsed.claudeAiOauth : parsed;
@@ -1595,9 +1565,7 @@ export class AccountRegistryManager {
         return { ...(accessToken ? { accessToken } : {}) };
       }
       return {};
-    } catch {
-      return {};
-    }
+    } catch { return {}; }
   }
 
   private async defaultStandbyProbe(ctx: {
@@ -1606,8 +1574,21 @@ export class AccountRegistryManager {
     maskedEmail?: string;
     accessToken?: string;
     upstreamAccountId?: string;
+    snapshot?: CredentialSnapshotPayload;
     signal: AbortSignal;
   }): Promise<StandbyQuotaProbeHttpResult> {
+    if (ctx.provider === "google" && ctx.snapshot) {
+      return probeAntigravityStandbyQuota({
+        snapshot: ctx.snapshot as AgySnapshotPayload,
+        maskedEmail: ctx.maskedEmail,
+        signal: ctx.signal,
+        resolveCliBins: () => (this.agyCliBins ? this.agyCliBins() : resolveQuotaCliCandidates("agy")),
+        parseUsageJson: parseAgyUsageJson,
+        atomicWrite: atomicWritePrivateFile,
+        env: this.env,
+        ...(this.agyProbeExec ? { execFileImpl: this.agyProbeExec } : {}),
+      });
+    }
     if (!ctx.accessToken) return { bars: [], expired: false };
     if (ctx.provider === "codex") {
       return fetchCodexWhamQuotasForStandby({
