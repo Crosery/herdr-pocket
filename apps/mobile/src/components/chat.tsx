@@ -1,25 +1,13 @@
 import { PeerMessageRow } from "./PeerMessageRow";
 import { MobileChatEmptyNotice } from "./MobileChatEmptyNotice";
 import { resolveMobileChatEmptyNotice, resolveMobileConnectionNote } from "../lib/mobileChatEmptyNotice";
-import { sameChatViewAgentFields } from "../lib/mobileRenderStability";
-import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
+import { sameChatViewAgentFields, resolvePlatformTextSelectable } from "../lib/mobileRenderStability";
+import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type ComponentProps, type ComponentRef } from "react";
 import * as ReactNative from "react-native";
-import {
-  AccessibilityInfo,
-  Animated,
-  AppState,
-  Image,
-  Linking,
-  Platform,
-  Pressable,
-  ScrollView,
-  View,
-  type NativeScrollEvent,
-  type NativeSyntheticEvent,
-  type ViewProps,
-} from "react-native";
+import { AccessibilityInfo, Animated, AppState, Image, Linking, Platform, Pressable, ScrollView, View, type NativeScrollEvent, type NativeSyntheticEvent, type ViewProps } from "react-native";
 import { FlashList, type FlashListRef, type ListRenderItem } from "@shopify/flash-list";
-import { Text } from "react-native-paper";
+import { Text as PaperText } from "react-native-paper";
+const Text = ({ selectable, ...rest }: ComponentProps<typeof PaperText>) => <PaperText {...rest} selectable={resolvePlatformTextSelectable(selectable, Platform.OS)} />;
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";

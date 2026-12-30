@@ -44,8 +44,11 @@ export { preventNumericDecimalWrap } from "./MdTableBlock";
 
 type StyleMap = Record<string, object>;
 export type MdLinkPressHandler = (url: string) => boolean | void;
+/** Opt-out context for standalone non-list Markdown views; defaults to `true` (strict Android list gating). */
+export const MdInListContext = createContext<boolean>(true);
 function Text({ selectable, ...rest }: TextProps) {
-  return <RNText {...rest} selectable={resolvePlatformTextSelectable(selectable, Platform.OS)} />;
+  const inList = useContext(MdInListContext);
+  return <RNText {...rest} selectable={resolvePlatformTextSelectable(selectable, Platform.OS, { inList })} />;
 }
 
 /** Bounded LRU capacity for preprocessed Markdown strings (keyed by dark flag + raw text). */

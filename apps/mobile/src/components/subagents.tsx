@@ -1,7 +1,11 @@
 import { prioritizeWorkers } from "@herdr-pocket/protocol";
-import { useCallback, useEffect, useState } from "react";
-import { FlatList, Modal, Pressable, ScrollView, View } from "react-native";
-import { Text } from "react-native-paper";
+import { useCallback, useEffect, useState, type ComponentProps } from "react";
+import { FlatList, Modal, Platform, Pressable, ScrollView, View } from "react-native";
+import { Text as PaperText } from "react-native-paper";
+import { resolvePlatformTextSelectable } from "../lib/mobileRenderStability";
+function Text({ selectable, ...rest }: ComponentProps<typeof PaperText>) {
+  return <PaperText {...rest} selectable={resolvePlatformTextSelectable(selectable, Platform.OS)} />;
+}
 import { mobileRouter as router } from "../lib/routerReadiness";
 import * as Clipboard from "expo-clipboard";
 import { MaterialCommunityIcons } from "@expo/vector-icons";

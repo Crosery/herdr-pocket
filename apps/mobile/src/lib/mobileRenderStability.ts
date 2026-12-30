@@ -230,16 +230,26 @@ export function shouldBuildSmartSearchIndex(query: string): boolean {
   return query.trim().length > 0;
 }
 
+export interface PlatformTextSelectableOptions {
+  /**
+   * True (default) for virtualized list / feed items where Android `TextView.setTextIsSelectable(true)`
+   * causes focus & touch-dispatch jank; pass `false` only for standalone non-list detail surfaces.
+   */
+  readonly inList?: boolean;
+}
+
 /**
- * Disables native Android `TextView.setTextIsSelectable(true)` inside virtualized chat lists
+ * Disables native Android `TextView.setTextIsSelectable(true)` inside virtualized chat/feed lists
  * where per-paragraph selection editors stall touch/focus dispatch; iOS keeps native selection
- * while Android users still have `MobileTextSelectModal`.
+ * while Android users still have `MobileTextSelectModal` (and standalone non-list views can opt in).
  */
 export function resolvePlatformTextSelectable(
   selectable: boolean | undefined,
   platformOs: string,
+  opts?: PlatformTextSelectableOptions,
 ): boolean | undefined {
-  if (platformOs === "android" && selectable) return false;
+  const inList = opts?.inList ?? true;
+  if (inList && platformOs === "android" && selectable) return false;
   return selectable;
 }
 

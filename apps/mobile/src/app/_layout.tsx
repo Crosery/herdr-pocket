@@ -2,6 +2,7 @@ import "../lib/cryptoPolyfill";
 import { BrowserLinkBoundary } from "../components/BrowserLinkBoundary";
 import { memo, useEffect, useMemo, type ComponentProps } from "react";
 import { Platform, View } from "react-native";
+import Constants from "expo-constants";
 import * as Linking from "expo-linking";
 import { Stack, usePathname, useSegments, type ErrorBoundaryProps } from "expo-router";
 import { parseTeaInviteLink } from "@herdr-pocket/protocol";
@@ -18,6 +19,8 @@ import { loadToken } from "../lib/auth";
 import { startLink, stopLink } from "../lib/relay";
 import { isMockServer } from "../lib/mock";
 import { applog, startAppLog } from "../lib/applog";
+import { installMobileUnhandledRejectionTelemetry, reportMobileErrorBoundary } from "../lib/mobileRuntimeTelemetry";
+import { registerMobileExpoConstants } from "../lib/mobileTelemetryMeta";
 import { createMobilePageTracker } from "../lib/pageTelemetry";
 import { installMobileOwnerActivityReporter, reportMobileOwnerActivity } from "../lib/ownerActivityReporter";
 import { setMobilePerfContext, startMobilePerfTelemetry } from "../lib/perfTelemetry";
@@ -35,6 +38,7 @@ import { ensureMobileQueueWatcher } from "../lib/chatQueue";
 import { useMobileRouterBridge, useMobileRouterReady } from "../lib/routerReadiness";
 
 SplashScreen.preventAutoHideAsync().catch(() => undefined);
+registerMobileExpoConstants(Constants);
 
 const queryClient = new QueryClient({
   defaultOptions: { queries: { retry: 1, staleTime: 2_000, refetchOnWindowFocus: false } },
@@ -202,8 +206,11 @@ function Navigator() {
 export function ErrorBoundary({ error, retry }: ErrorBoundaryProps) {
   useEffect(() => {
     const pageCtx = mobilePageTracker.getCurrent();
-    applog("error", "app.error", error?.message?.trim() || "route error boundary", {
-      ...pageCtx,
+    reportMobileErrorBoundary({
+      error,
+      route: pageCtx.pagePath,
+      source: "error_boundary",
+      fatal: true,
     });
   }, [error]);
   return (
@@ -243,7 +250,12 @@ export default function RootLayout() {
   // The phone's own log goes to the relay every minute and when the app is put away.
   useEffect(() => {
     startAppLog();
-    return startMobilePerfTelemetry();
+    const stopRejections = installMobileUnhandledRejectionTelemetry(() => mobilePageTracker.getCurrent().pagePath);
+    const stopPerf = startMobilePerfTelemetry();
+    return () => {
+      stopRejections();
+      stopPerf();
+    };
   }, []);
 
   useEffect(() => {

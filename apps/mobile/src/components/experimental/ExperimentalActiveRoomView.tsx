@@ -1,6 +1,10 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { ActivityIndicator, Platform, Pressable, ScrollView, StyleSheet, TextInput, View } from "react-native";
-import { Text } from "react-native-paper";
+import { Text as PaperText } from "react-native-paper";
+import { resolvePlatformTextSelectable } from "../../lib/mobileRenderStability";
+function Text({ selectable, ...rest }: ComponentProps<typeof PaperText>) {
+  return <PaperText {...rest} selectable={resolvePlatformTextSelectable(selectable, Platform.OS)} />;
+}
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import type { Href } from "expo-router";
 import { mobileRouter as router } from "../../lib/routerReadiness";

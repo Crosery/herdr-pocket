@@ -16,6 +16,10 @@ import {
   type PortalStreamEvent, type RemoteWindowInfo,
 } from "@herdr-pocket/protocol";
 import { encodeBytesToBase64Native } from "../lib/direct";
+import { recordMobilePortalDecodeTelemetry } from "../lib/mobileRuntimeTelemetry";
+import { MobilePortalInputLaneController } from "../lib/mobilePortalInputLane";
+import { MobilePortalAdaptiveQualityController, MobilePortalFrameUriPool, isPortalVideoFramePayload } from "../lib/mobilePortalVideoPipeline";
+import { MobilePortalVideoStage, type MobilePortalVideoStageHandle } from "./MobilePortalVideoStage";
 import {
   MOBILE_STAGE_DECODE_WATCHDOG_MS, buildMobileTransportSignature, detectMobilePortalTransportSwitch,
   formatEgoPhaseText, formatMobileTransportFpsBadge, resolveMobileInitialCaptureConfig,
@@ -173,22 +177,16 @@ export function formatMobileTransportPill(
   return base;
 }
 
+const sharedPortalFrameUriPool = new MobilePortalFrameUriPool({ useBlobUrls: false });
+
 /**
- * Resolves a `<Image source={{ uri }}>` URI using native Android/iOS Base64 encoding when
- * available (~8x faster on Hermes) and seamlessly falls back to `resolveMobilePortalFrameUri`.
+ * Resolves a `<Image source={{ uri }}>` URI via `MobilePortalFrameUriPool` (WeakMap-memoized
+ * zero-reencode cache + native Android/iOS Base64 fast path, ~8x faster on Hermes).
  */
 export function resolveFastMobilePortalFrameUri(
   frame: Pick<PortalFramePayload, "mime" | "data" | "rawBytes"> | null | undefined,
 ): string | null {
-  if (!frame) return null;
-  if (frame.rawBytes && frame.rawBytes.byteLength > 0) {
-    const nativeB64 = encodeBytesToBase64Native(frame.rawBytes);
-    if (nativeB64 !== null) {
-      const mime = frame.mime && frame.mime.trim() ? frame.mime.trim() : "image/jpeg";
-      return `data:${mime};base64,${nativeB64}`;
-    }
-  }
-  return resolveMobilePortalFrameUri(frame);
+  return sharedPortalFrameUriPool.resolve(frame);
 }
 
 // ---------------------------------------------------------------------------
@@ -548,11 +546,13 @@ export const PortalFrameStage = memo(
   ) {
     const [buf, setBuf] = useState<PortalDoubleBufferState>(() => createInitialPortalDoubleBufferState());
     const bufRef = useRef<PortalDoubleBufferState>(buf);
+    const uriPoolRef = useRef<MobilePortalFrameUriPool>(new MobilePortalFrameUriPool());
     const pendingRawRef = useRef<{ frame: PortalFramePayload; deviceId?: string } | null>(null);
     const deviceIdRef = useRef(deviceId);
     const bytesBySeqRef = useRef<Map<number, number>>(new Map());
     const onAckRef = useRef(onAckFrame);
     const onVisualReadyRef = useRef(onFrameVisualReady);
+    useEffect(() => () => uriPoolRef.current.dispose(), []);
     useLayoutEffect(() => {
       deviceIdRef.current = deviceId; onAckRef.current = onAckFrame; onVisualReadyRef.current = onFrameVisualReady;
     }, [deviceId, onAckFrame, onFrameVisualReady]);
@@ -569,7 +569,7 @@ export const PortalFrameStage = memo(
       let finalState = res.state, finalAck = res.ackSeq, finalSwapped = res.swapped;
       while (finalState.loadingSlot === null && pendingRawRef.current) {
         const next = pendingRawRef.current; pendingRawRef.current = null;
-        const uri = resolveFastMobilePortalFrameUri(next.frame);
+        const uri = uriPoolRef.current.resolve(next.frame);
         if (!uri) continue;
         const seq = typeof next.frame.seq === "number" ? next.frame.seq : 0;
         bytesBySeqRef.current.set(seq, measurePortalFrameBytes(next.frame));
@@ -583,6 +583,10 @@ export const PortalFrameStage = memo(
         finalAck = finalAck !== null && follow.ackSeq !== null ? Math.max(finalAck, follow.ackSeq) : (follow.ackSeq ?? finalAck);
       }
       prunePortalFrameBytesMap(bytesBySeqRef.current, finalState, finalAck);
+      const activeUris = new Set<string>();
+      for (const s of finalState.slots) if (s.frame?.uri) activeUris.add(s.frame.uri);
+      if (finalState.pending?.uri) activeUris.add(finalState.pending.uri);
+      uriPoolRef.current.pruneUnusedBlobUrls(activeUris);
       if (finalState !== bufRef.current) { bufRef.current = finalState; setBuf(finalState); }
       if (finalSwapped) {
         const visible = finalState.slots[finalState.frontIndex].frame;
@@ -597,13 +601,13 @@ export const PortalFrameStage = memo(
         const cur = bufRef.current;
         const sameTarget = cur.portalId === frame.portalId && (cur.deviceId === null || cur.deviceId === deviceIdRef.current);
         if (cur.loadingSlot !== null && sameTarget) {
-          // Defer Base64 encoding until the back buffer is idle so superseded frames cost zero CPU.
+          // Defer URI/Base64 encoding until the back buffer is idle so superseded frames cost zero CPU.
           if (seq <= cur.maxEnqueuedSeq || seq <= (pendingRawRef.current?.frame.seq ?? -1)) return;
           pendingRawRef.current = { frame, deviceId: deviceIdRef.current };
           return;
         }
         pendingRawRef.current = null;
-        const uri = resolveFastMobilePortalFrameUri(frame);
+        const uri = uriPoolRef.current.resolve(frame);
         if (!uri) return;
         bytesBySeqRef.current.set(seq, measurePortalFrameBytes(frame));
         const dims = resolveMobileFrameContentDims(frame);
@@ -613,7 +617,7 @@ export const PortalFrameStage = memo(
         }));
       },
       reset() {
-        pendingRawRef.current = null; bytesBySeqRef.current.clear();
+        pendingRawRef.current = null; bytesBySeqRef.current.clear(); uriPoolRef.current.dispose();
         const fresh = resetPortalDoubleBufferState(bufRef.current);
         bufRef.current = fresh; setBuf(fresh);
       },
@@ -1497,6 +1501,10 @@ function MobilePortalModalContent({
   const [directFileUrl, setDirectFileUrl] = useState<string | null>(null);
 
   const stageRef = useRef<PortalFrameStageHandle | null>(null);
+  const videoStageRef = useRef<MobilePortalVideoStageHandle | null>(null);
+  const inputLaneRef = useRef<MobilePortalInputLaneController | null>(null);
+  const adaptiveQualRef = useRef<MobilePortalAdaptiveQualityController>(new MobilePortalAdaptiveQualityController());
+  const [videoStageActive, setVideoStageActive] = useState(false);
   const lastFrameRef = useRef<PortalFramePayload | null>(null);
   const streamSubRef = useRef<StreamSubscription | null>(null);
   const ackSinkRef = useRef<((seq: number) => void) | null>(null);
@@ -1817,30 +1825,23 @@ function MobilePortalModalContent({
       setHasFrame(false);
       return;
     }
-    let alive = true, ackInFlight = false, ackStopped = false, pendingAckSeq = 0, lastAckedSeq = 0;
-
-    const flushAck = () => {
-      if (!alive || ackStopped || ackInFlight || pendingAckSeq <= lastAckedSeq) return;
-      const seq = pendingAckSeq;
-      ackInFlight = true;
-      lastAckedSeq = seq;
-      // Frame ACK is gated by PortalFrameStage onLoad so hostd paces capture to real decode speed.
-      void call(deviceId, "portal.input", { portalId: active.id, input: { type: "ack", seq } })
-        .catch((e: unknown) => {
-          const code = (e as { code?: string } | null)?.code;
-          if (code === "not_found" || code === "forbidden") ackStopped = true;
-        })
-        .finally(() => {
-          ackInFlight = false;
-          if (alive && !ackStopped && pendingAckSeq > lastAckedSeq) flushAck();
-        });
-    };
-
-    ackSinkRef.current = (seq: number) => {
-      if (!alive || seq <= pendingAckSeq) return;
-      pendingAckSeq = seq;
-      flushAck();
-    };
+    let alive = true;
+    adaptiveQualRef.current.reset();
+    setVideoStageActive(false);
+    const inputLane = new MobilePortalInputLaneController({
+      sendRpc: (inp, opts) => {
+        const payload = opts.inputSeq ? ({ ...inp, inputSeq: opts.inputSeq } as unknown as PortalInputAction) : inp;
+        return call(deviceId, "portal.input", { portalId: active.id, input: payload }, PORTAL_INPUT_RPC_TIMEOUT_MS, { priority: opts.priority });
+      },
+      sendAckRpc: (seq) => call(deviceId, "portal.input", { portalId: active.id, input: { type: "ack", seq } }).then(() => undefined),
+      inputWatch: () => inputWatchRef.current,
+      onRecoverBlackhole: () => {
+        evictMobileDirectLinkForBypass(deviceId);
+        void call(deviceId, "portal.input", { portalId: active.id, input: { type: "config", keyframe: true } }, PORTAL_INPUT_RPC_TIMEOUT_MS, { priority: "interactive" }).catch(() => {});
+      },
+    });
+    inputLaneRef.current = inputLane;
+    ackSinkRef.current = (seq: number) => { if (alive) inputLane.enqueueFrameAck(seq); };
 
     let progress = new PortalFrameProgress();
     const resetProgress = () => { progress = new PortalFrameProgress(); progressRef.current = progress; };
@@ -1851,40 +1852,26 @@ function MobilePortalModalContent({
       capturing = true;
       const latestCfg = sharpHoldActiveRef.current ? PORTAL_SHARP_HOLD_PRESET : presetRef.current;
       const capCfg = resolveMobileInitialCaptureConfig({ hasFrame: !fastFirstFrame || hasFrameRef.current, presetMaxWidth: latestCfg.maxWidth, presetQuality: latestCfg.quality });
-      void call(
-        deviceId,
-        "portal.frame",
-        { portalId: active.id, maxWidth: capCfg.maxWidth, quality: capCfg.quality, showCursor: !hideRemoteCursorRef.current },
-        PORTAL_FRAME_CAPTURE_TIMEOUT_MS,
-      )
+      void call(deviceId, "portal.frame", { portalId: active.id, maxWidth: capCfg.maxWidth, quality: capCfg.quality, showCursor: !hideRemoteCursorRef.current }, PORTAL_FRAME_CAPTURE_TIMEOUT_MS)
         .then((res) => {
           if (!alive) return;
-          if (res.item) {
-            setItemPatch((prev) =>
-              mergeMobilePortalItemPatch(prev, normalizeIncomingPortalItemCursor(res.item!, lastRawCursorByKeyRef.current)),
-            );
-          }
-            if (
-              res.frame &&
-              res.frame.portalId === active.id &&
-              (res.frame.rawBytes?.byteLength || res.frame.data) &&
-              (progressRef.current ?? progress).accept(res.frame.seq)
-            ) {
+          if (res.item) setItemPatch((prev) => mergeMobilePortalItemPatch(prev, normalizeIncomingPortalItemCursor(res.item!, lastRawCursorByKeyRef.current)));
+          if (res.frame && res.frame.portalId === active.id && (res.frame.rawBytes?.byteLength || res.frame.data) && (progressRef.current ?? progress).accept(res.frame.seq)) {
             lastFrameRef.current = res.frame;
             stageRef.current?.pushFrame(res.frame);
           }
         })
         .catch(() => {})
-        .finally(() => {
-          capturing = false;
-        });
+        .finally(() => { capturing = false; });
     };
 
     const buildStreamParams = () => {
       const latestCfg = sharpHoldActiveRef.current ? PORTAL_SHARP_HOLD_PRESET : presetRef.current;
+      const videoCodecs = videoStageRef.current?.getAdvertisedCodecs() ?? [];
       return {
         portalId: active.id, fps: latestCfg.fps, maxWidth: latestCfg.maxWidth, quality: latestCfg.quality,
         showCursor: !hideRemoteCursorRef.current, binaryFrames: true, relayBinary: true,
+        ...(videoCodecs.length ? { videoCodecs } : {}),
       };
     };
 
@@ -1895,18 +1882,26 @@ function MobilePortalModalContent({
       portalId: active.id,
       callbacks: {
         onBannerChange: setFreezeBanner,
-        onRebuildSurface: (nextEpoch) => { resetProgress(); setSurfaceEpoch(nextEpoch); stageRef.current?.reset(); void call(deviceId, "portal.input", { portalId: active.id, input: { type: "config", keyframe: true } }).catch(() => {}); capture(false); },
+        onRebuildSurface: (nextEpoch) => { resetProgress(); inputLane.resetForRehome(); setSurfaceEpoch(nextEpoch); stageRef.current?.reset(); videoStageRef.current?.reset(); void call(deviceId, "portal.input", { portalId: active.id, input: { type: "config", keyframe: true } }).catch(() => {}); capture(false); },
         onViewerLog: emitViewerLog,
       },
     });
     const iw = new MobilePortalInputWatch({
       portalId: active.id,
-      onBypassFallback: () => { evictMobileDirectLinkForBypass(deviceId); },
+      onBypassFallback: (reason) => { inputLane.handleBlackholeBypass(reason); },
       onViewerLog: emitViewerLog,
     });
     hasSeenPulseRef.current = false;
     freezeWatchRef.current = fw; inputWatchRef.current = iw;
-    const freezeTimer = setInterval(() => { if (alive) { fw.evaluate(); iw.evaluate(); } }, PORTAL_PULSE_INTERVAL_MS);
+    let backpressureBytes = 0, backpressureDrops = 0, deliveredWindowFrames = 0;
+    const freezeTimer = setInterval(() => {
+      if (!alive) return;
+      fw.evaluate(); iw.evaluate();
+      const baseCfg = sharpHoldActiveRef.current ? PORTAL_SHARP_HOLD_PRESET : presetRef.current;
+      const step = adaptiveQualRef.current.observeWindow({ pendingBytes: backpressureBytes, droppedFrames: backpressureDrops, deliveredFrames: deliveredWindowFrames, rttMs: getDirectTransportInfo(deviceId).rttMs ?? useLive.getState().rttMs, presetMaxWidth: baseCfg.maxWidth, presetQuality: baseCfg.quality, presetFps: baseCfg.fps, sharpHold: sharpHoldActiveRef.current });
+      backpressureBytes = 0; backpressureDrops = 0; deliveredWindowFrames = 0;
+      if (step.changed) void call(deviceId, "portal.input", { portalId: active.id, input: { type: "config", fps: step.config.fps, maxWidth: step.config.maxWidth, quality: step.config.quality } }).catch(() => {});
+    }, PORTAL_PULSE_INTERVAL_MS);
     const appStateSub = typeof AppState?.addEventListener === "function"
       ? AppState.addEventListener("change", (nextState) => {
           if (!alive) return;
@@ -1915,26 +1910,25 @@ function MobilePortalModalContent({
       : null;
 
     const stopHydration = startMobilePortalFastHydration({
-      hasFrame: () => hasFrameRef.current,
-      capture,
+      hasFrame: () => hasFrameRef.current, capture,
       subscribeStream: () => {
-        const sub = subscribe(
-          deviceId,
-          "portal",
-          buildStreamParams,
-          (raw) => {
+        const sub = subscribe(deviceId, "portal", buildStreamParams, (raw) => {
             const ev = raw as Partial<PortalStreamEvent> & { kind?: string };
             if (!alive || !ev) return;
             const pulse = sanitizePortalPulseMessage(raw);
             if (pulse && pulse.portalId === active.id) { hasSeenPulseRef.current = true; fw.recordPulse(pulse); iw.recordPulseInputSeq(pulse.inputSeq); return; }
-            if ((raw as { kind?: string } | null)?.kind === "host_resumed") { resetProgress(); void call(deviceId, "portal.input", { portalId: active.id, input: { type: "config", keyframe: true } }).catch(() => {}); capture(false); return; }
+            if ((raw as { kind?: string } | null)?.kind === "portal_backpressure") {
+              const bp = raw as { pendingBytes?: number; droppedCount?: number; requestKeyframe?: boolean };
+              backpressureBytes = Math.max(backpressureBytes, bp.pendingBytes ?? 0); backpressureDrops += bp.droppedCount ?? 0;
+              if (bp.requestKeyframe) void call(deviceId, "portal.input", { portalId: active.id, input: { type: "config", keyframe: true } }).catch(() => {});
+              return;
+            }
+            if ((raw as { kind?: string } | null)?.kind === "host_resumed") { resetProgress(); inputLane.resetForRehome(); void call(deviceId, "portal.input", { portalId: active.id, input: { type: "config", keyframe: true } }).catch(() => {}); capture(false); return; }
             if (ev.kind === "portal_event" && ev.item && ev.item.id === active.id) {
               if (ev.action === "opened" || ev.action === "closed") {
                 lastRawCursorByKeyRef.current.delete(`${ev.item.id}:cu`); lastRawCursorByKeyRef.current.delete(`${ev.item.id}:aib`);
               }
-              setItemPatch((prev) =>
-                mergeMobilePortalItemPatch(prev, normalizeIncomingPortalItemCursor(ev.item!, lastRawCursorByKeyRef.current)),
-              );
+              setItemPatch((prev) => mergeMobilePortalItemPatch(prev, normalizeIncomingPortalItemCursor(ev.item!, lastRawCursorByKeyRef.current)));
             } else if (ev.kind === "portal_heartbeat" && ev.portalId === active.id) {
               fw.recordHeartbeat();
               setHeartbeat(ev as PortalHeartbeatPayload);
@@ -1942,7 +1936,13 @@ function MobilePortalModalContent({
             } else if (ev.kind === "portal_frame" && ev.portalId === active.id && (Boolean(ev.rawBytes?.byteLength) || Boolean(ev.data))) {
               const f = ev as PortalFramePayload;
               if (!(progressRef.current ?? progress).accept(f.seq)) return;
+              deliveredWindowFrames += 1;
               fw.recordPacketReceived();
+              if (isPortalVideoFramePayload(f) && videoStageRef.current) {
+                void videoStageRef.current.pushVideoFrame(f).then((res) => { if (alive && res === "decoded_video") setVideoStageActive(true); });
+                return;
+              }
+              setVideoStageActive(false);
               lastFrameRef.current = f;
               stageRef.current?.pushFrame(f);
             }
@@ -1954,6 +1954,7 @@ function MobilePortalModalContent({
     });
     return () => {
       alive = false; clearInterval(freezeTimer); appStateSub?.remove?.();
+      inputLane.close(); if (inputLaneRef.current === inputLane) inputLaneRef.current = null;
       freezeWatchRef.current = null; inputWatchRef.current = null; setFreezeBanner(null);
       progressRef.current = null; ackSinkRef.current = null; streamSubRef.current = null; stopHydration();
     };
@@ -2052,11 +2053,11 @@ function MobilePortalModalContent({
       if (!active || !deviceId || !canSendMobilePortalInput(active, input)) return null;
       const isInteractive = input.type === "pointer" || input.type === "key" || input.type === "wheel" || input.type === "text";
       if (isInteractive) freezeWatchRef.current?.recordUserInput();
-      const seq = isInteractive ? (inputWatchRef.current?.recordInputDispatched() ?? 0) : 0;
       try {
-        const res = await call(deviceId, "portal.input", { portalId: active.id, input }, PORTAL_INPUT_RPC_TIMEOUT_MS);
-        if (seq > 0 && !hasSeenPulseRef.current) inputWatchRef.current?.recordInputConfirmed(seq);
-        if (res.url) setUrlInput(res.url);
+        const res = inputLaneRef.current
+          ? await inputLaneRef.current.dispatchInput(input)
+          : await call(deviceId, "portal.input", { portalId: active.id, input }, PORTAL_INPUT_RPC_TIMEOUT_MS, { priority: "interactive" });
+        if (res?.url) setUrlInput(res.url);
         return res;
       } catch (e) {
         if (input.type !== "pointer" || (input.action !== "move" && input.action !== "drag")) setErr(friendlyError(e));
@@ -2680,6 +2681,7 @@ function MobilePortalModalContent({
     lastTransportKeyRef.current = transportSwitchKey;
     if (!switched) return;
     progressRef.current = new PortalFrameProgress();
+    inputLaneRef.current?.resetForRehome();
     void sendInputRef.current({ type: "config", keyframe: true });
     void fetchFrameOnce();
   }, [active, deviceId, fetchFrameOnce, transportSwitchKey, visible]);
@@ -2809,6 +2811,7 @@ function MobilePortalModalContent({
           }}
         >
           <PortalFrameStage key={surfaceEpoch} ref={stageRef} deviceId={deviceId} zoom={zoom} panOffsetX={panOffsetX} panOffsetY={panOffsetY} onAckFrame={handleStageAckFrame} onFrameVisualReady={handleStageVisualReady} />
+          <MobilePortalVideoStage ref={videoStageRef} visible={videoStageActive} zoom={zoom} panOffsetX={panOffsetX} panOffsetY={panOffsetY} onFrameRendered={(dims, seq, bytes) => { handleStageVisualReady(dims); handleStageAckFrame(seq, bytes, active?.id, deviceId); }} onFallbackToRaster={(reason) => { setVideoStageActive(false); recordMobilePortalDecodeTelemetry(`fallback to raster_binary: ${reason}`, { decodeMode: "raster_binary", fallbackReason: reason }); void sendInputRef.current({ type: "config", videoCodecs: [], keyframe: true }); }} onRequestKeyframe={() => { void sendInputRef.current({ type: "config", keyframe: true }); }} onTelemetry={(snap) => { recordMobilePortalDecodeTelemetry(`portal decode ${snap.decodeMode} (${snap.codec}) ${snap.fps}fps`, { ...snap }); }} />
           {hasFrame && active ? (
             <MobileAiCursorOverlay
               palette={p}

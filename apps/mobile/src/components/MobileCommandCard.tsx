@@ -6,9 +6,13 @@
  * toggle, and inline navigation controls (`↑` / `↓` / `确认` / `切到终端` / `关闭 Esc`) when
  * an interactive TUI panel is open.
  */
-import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, View } from "react-native";
-import { Text } from "react-native-paper";
+import { memo, useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
+import { Platform, Pressable, View } from "react-native";
+import { Text as PaperText } from "react-native-paper";
+import { resolvePlatformTextSelectable } from "../lib/mobileRenderStability";
+function Text({ selectable, ...rest }: ComponentProps<typeof PaperText>) {
+  return <PaperText {...rest} selectable={resolvePlatformTextSelectable(selectable, Platform.OS)} />;
+}
 import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
