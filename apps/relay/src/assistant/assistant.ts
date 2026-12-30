@@ -210,6 +210,7 @@ import { AssistantTelemetryTree, type AssistantSpanHandle, type AssistantTelemet
 import { AssistantTelemetryTreeStore } from "./telemetryTreeStore.ts";
 import { WakeQueueManager, WakeStormCoalescer, deriveWakeCauseKey } from "./wakeCoalescer.ts";
 import { formatAgentCostsSummary, isAllHostsSelector, resolveHostDeviceWithContext, type HostDeviceResolveContext } from "./hostDeviceResolver.ts";
+import { LIST_ACCOUNTS_TOOL_NAME, SWITCH_ACCOUNT_AND_RECOVER_TOOL_NAME, executeListAccountsTool, executeSwitchAccountAndRecoverTool } from "./accountRecoveryTools.ts";
 import { computeNextScheduledOccurrence, evaluateAssistantSelfVsDelegate, normalizeHHMM } from "./scheduledDispatch.ts";
 import { DEFAULT_SCHEDULE_OFFSET_MINUTES } from "./scheduleNlp.ts";
 import { AcpDeviceRouter, AcpRouteFailure, discoverAcpDefault, sameAcpOwner } from "./acpDeviceRouter.ts";
@@ -5972,6 +5973,18 @@ export class Assistant {
         );
         return { out: this.formatQuotasReport(got, failed), step: "查了订阅额度" };
       }
+      case LIST_ACCOUNTS_TOOL_NAME:
+        return executeListAccountsTool(input, {
+          agents: this.host.agents(), nowMs: this.now(), deviceName: (id) => this.deviceName(id),
+          onHosts: (dev, fn) => this.onHosts(dev, fn, turn.sourceDevice?.localHostId, this.turnDeviceCtx(turn)),
+          callRpc: (id, method, params, timeoutMs) => this.ask(id, method as RpcMethod, params as never, timeoutMs),
+        });
+      case SWITCH_ACCOUNT_AND_RECOVER_TOOL_NAME:
+        return executeSwitchAccountAndRecoverTool(input, {
+          nowMs: this.now(), deviceName: (id) => this.deviceName(id),
+          resolveDevice: (dev) => this.resolveTurnDevice(dev, turn),
+          callRpc: (id, method, params, timeoutMs) => this.ask(id, method as RpcMethod, params as never, timeoutMs),
+        });
       case "alerts": {
         const out = await this.collectAlertsReport(input);
         return { out, step: "查了告警提醒" };

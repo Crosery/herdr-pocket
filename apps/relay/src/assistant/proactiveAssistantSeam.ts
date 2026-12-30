@@ -56,6 +56,11 @@ import {
   type SystemVerifiedP0Evidence,
 } from "./proactiveDeliveryArbiter.ts";
 import {
+  evaluateChannelEscalationPolicy,
+  type ChannelEscalationDecision,
+  type EscalationPriority,
+} from "./channelEscalationPolicy.ts";
+import {
   NON_FULFILLMENT_TOOLS,
   PERSISTENT_FOLLOWUP_TOOLS,
   ProactivePromiseLedger,
@@ -126,6 +131,9 @@ export interface ProactiveOutreachRequest {
   originCanDirectReply?: boolean;
   explicitUrgent?: boolean;
   requiresOwnerDecision?: boolean;
+  priority?: EscalationPriority;
+  routineCompletion?: boolean;
+  escalateBackup?: boolean;
   systemVerifiedEmergency?: boolean;
   /** Opt-in ONLY for system-verified true P0 emergency chasing across backup IMs after Wave 1 succeeds. */
   allowEmergencyMultiChannelChase?: boolean;
@@ -142,6 +150,7 @@ export interface ProactiveOutreachOutcome {
   readonly disposition: ProactiveDispositionState;
   readonly suppressedByCrossSurfaceLedger?: boolean;
   readonly channelPlan?: SingleChannelSelectionPlan;
+  readonly escalationDecision?: ChannelEscalationDecision;
   readonly dispatchResult?: OutboundDispatchResult;
 }
 
@@ -161,6 +170,8 @@ export class ProactiveAssistantSeam {
   readonly incidentLedger: CrossSurfaceIncidentLedger;
   readonly promiseLedger: ProactivePromiseLedger;
   readonly arbiter: ProactiveDeliveryArbiter;
+  private readonly getOwnerActivity?: () => OwnerActivitySnapshot | null | undefined;
+  private readonly getConfiguredPriority?: () => readonly AssistantReachoutChannel[];
   private readonly getOwnerNames?: () => readonly string[];
   private readonly now: () => number;
   private readonly turns = new Map<string, TurnSeamState>();
@@ -168,6 +179,8 @@ export class ProactiveAssistantSeam {
   constructor(opts: ProactiveSeamOptions) {
     this.gateway = opts.gateway;
     this.now = opts.now ?? Date.now;
+    this.getOwnerActivity = opts.getOwnerActivity;
+    this.getConfiguredPriority = opts.getConfiguredPriority;
     this.getOwnerNames = opts.getOwnerNames;
     this.incidentLedger = opts.incidentLedger ?? new CrossSurfaceIncidentLedger({ now: this.now });
     this.promiseLedger = opts.promiseLedger ?? new ProactivePromiseLedger({ now: this.now });
@@ -453,30 +466,59 @@ export class ProactiveAssistantSeam {
       systemVerifiedEmergency: request.systemVerifiedEmergency,
       allowEmergencyMultiChannelChase: request.allowEmergencyMultiChannelChase,
     });
+    const escalationDecision = evaluateChannelEscalationPolicy({
+      urgency: disposition.urgency,
+      priority: request.priority,
+      requiresOwnerDecision: request.requiresOwnerDecision,
+      routineCompletion: request.routineCompletion,
+      escalateBackupOverride: request.escalateBackup,
+      systemVerifiedEmergency: request.systemVerifiedEmergency,
+      allowEmergencyMultiChannelChase: request.allowEmergencyMultiChannelChase,
+      sourceChannel: request.origin?.channel,
+      explicitChannel: request.explicitChannel,
+      boundChannels: this.gateway.availableChannels(),
+      configuredPriority: this.getConfiguredPriority?.(),
+      ownerActivity: this.getOwnerActivity?.() ?? null,
+      activePocketDelayMs: request.activePocketDelayMs,
+      unreadWindowMs: request.awayWaveDelayMs,
+    });
+
+    if (escalationDecision.mode === "silent_today_feed") {
+      return {
+        disposition: {
+          state: "quiet_suppressed",
+          reason: "non_urgent_guard",
+          detail: "低价值常规完成事件默认静默沉淀到今日动态，不发送外部 IM 打扰",
+          externalAllowed: false,
+        },
+        channelPlan,
+        escalationDecision,
+      };
+    }
 
     const wave1Targets: AssistantReachoutChannel[] = [
-      ...channelPlan.localWave1Channels,
-      ...(channelPlan.externalWave1Channel ? [channelPlan.externalWave1Channel] : []),
+      ...escalationDecision.localWave1Channels,
+      ...(escalationDecision.externalWave1Channel ? [escalationDecision.externalWave1Channel] : []),
     ];
 
-    // Supply backup failover channels strictly for delivery failure (`sendFirstAvailable`);
-    // timed multi-IM chasing runs ONLY when `channelPlan.allowMultiChannelChase === true` or Wave 1 had 0 external IMs.
+    // Wave 1 is strictly single-channel; timed backup escalation (QQ <-> WeChat) arms only
+    // when high-priority / approval / verified P0 requires unread follow-up, and cancels on Ack-Stop.
     const notifyReq: NotifyOwnerRequest = {
       urgency: disposition.urgency,
       channels: wave1Targets,
       userExplicitDualChannel: false,
-      escalateBackup: false,
-      ...(channelPlan.orderedFallbackChain.length > 0
+      escalateBackup: escalationDecision.escalateBackup,
+      ...(escalationDecision.followupWaves.length > 0
         ? {
-            followupWaves: channelPlan.orderedFallbackChain.map((step) => ({
+            followupWaves: escalationDecision.followupWaves.map((step) => ({
               delayMs: step.delayMs,
               channels: [step.channel],
             })),
           }
-        : channelPlan.failoverBackupChannels.length > 0
+        : escalationDecision.failoverBackupChannels.length > 0
           ? {
-              followupWaves: channelPlan.failoverBackupChannels.map((ch) => ({
-                delayMs: request.awayWaveDelayMs ?? 120_000,
+              followupWaves: escalationDecision.failoverBackupChannels.map((ch) => ({
+                delayMs: escalationDecision.unreadWindowMs,
                 channels: [ch],
               })),
             }
@@ -497,7 +539,11 @@ export class ProactiveAssistantSeam {
       evidenceReceipt: disposition.receipt,
       requireEvidenceReceipt: true,
       systemVerifiedEmergency: request.systemVerifiedEmergency,
-      allowEmergencyMultiChannelChase: channelPlan.allowMultiChannelChase,
+      ...(escalationDecision.allowTimedBackupEscalation
+        ? escalationDecision.allowMultiChannelChase
+          ? { allowEmergencyMultiChannelChase: true }
+          : {}
+        : { allowEmergencyMultiChannelChase: false }),
     };
 
     const dispatchResult = await this.gateway.notifyOwner(notifyReq);
@@ -515,6 +561,7 @@ export class ProactiveAssistantSeam {
     return {
       disposition,
       channelPlan,
+      escalationDecision,
       dispatchResult,
     };
   }

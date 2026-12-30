@@ -19,6 +19,11 @@ import {
   NOTIFY_OWNER_TOOL_NAME,
   SEARCH_TOOLS_TOOL_NAME,
 } from "./channelTools.ts";
+import {
+  ACCOUNT_RECOVERY_TOOL_DEFS,
+  LIST_ACCOUNTS_TOOL_NAME,
+  SWITCH_ACCOUNT_AND_RECOVER_TOOL_NAME,
+} from "./accountRecoveryTools.ts";
 import { COLLAB_BOT_TOOLS } from "./collabBotToolCatalog.ts";
 import type { ToolDef } from "./llm.ts";
 import { PLUGIN_READ_ONLY_TOOLS } from "./plugins.ts";
@@ -60,7 +65,7 @@ export const READ_ONLY_TOOLS = new Set([
   DIAGNOSE_PLUGIN,
   "list_agents", "list_devices", "read_agent", "list_files", "read_file",
   "list_launchers", "list_agent_models", "list_spaces", "search_sessions",
-  "list_sessions", "read_session", "usage", "quotas", "alerts", "costs",
+  "list_sessions", "read_session", "usage", "quotas", LIST_ACCOUNTS_TOOL_NAME, "alerts", "costs",
   "read_logs", "list_reminders", "list_user_memory", "recall_memories",
   "list_calendar_tasks", "computer_devices", "goal_status", "connector_feishu_user_query",
   LIST_SOCIAL_CHANNELS_TOOL_NAME, ...PLUGIN_READ_ONLY_TOOLS, ...FIVE_LAYER_READ_ONLY_TOOLS,
@@ -106,7 +111,7 @@ export const TOOL_DOMAIN_PACKS: Readonly<Record<ToolDomainPackId, ReadonlySet<st
     "memory_rule_upsert", "memory_rule_list", "memory_profile_upsert",
     "memory_profile_list", "memory_daily_append", "memory_daily_consolidate",
   ]),
-  finance_quota: new Set(["usage", "costs", "quotas", "alerts"]),
+  finance_quota: new Set(["usage", "costs", "quotas", "alerts", LIST_ACCOUNTS_TOOL_NAME, SWITCH_ACCOUNT_AND_RECOVER_TOOL_NAME]),
   agent_ops: new Set([
     "create_agent", "create_space", "close_agent", "interrupt_agent", "press_keys",
     "list_launchers", "list_agent_models", "set_agent_model", "list_spaces", "herdr_do",
@@ -139,7 +144,7 @@ const INTENT_PACK_MATCHERS: ReadonlyArray<{ pack: ToolDomainPackId; re: RegExp }
   { pack: "opencu", re: /(?:操控桌面|点一下|点击窗口|打开应用|本地应用|微信窗口|安卓|手机屏幕|opencu|action.?chain|桌面操控)/i },
   { pack: "calendar", re: /(?:日历|日程|待办|排期|定时|每天|工作日|cron|周期任务|划掉|安排|todo|backlog|还有什么事|有什么事|盯一下|盯着)/i },
   { pack: "memory_extra", re: /(?:记忆|忘掉|忘记|删除记忆|修改记忆|关联记忆|记住我|偏好列表|结构化记忆|夜间整理)/i },
-  { pack: "finance_quota", re: /(?:花费|费用|多少钱|账单|预算|用量|token|额度|配额|剩余|重置时间|告警|巡检|quota|usage|cost|alert)/i },
+  { pack: "finance_quota", re: /(?:花费|费用|多少钱|账单|预算|用量|token|额度|配额|剩余|重置时间|告警|巡检|账号|换号|切号|切账号|切换账号|续跑|重拉|quota|usage|cost|alert|account|switch)/i },
   { pack: "agent_ops", re: /(?:新开|启动|创建|关闭|打断|按键|模型|思考等级|空间|标签|herdr|文件|目录|历史会话|日志|后台任务|\/goal)/i },
   { pack: "channel", re: /(?:飞书|微信|企微|企业微信|钉钉|qq|频道|渠道|私聊|群聊|发消息|通知我|触达)/i },
   { pack: "partner", re: /(?:伙伴|好友|同事|跨节点|协作圈|问问.+那边|peer)/i },
@@ -411,6 +416,7 @@ export function buildBuiltinTools(computerActTool: ToolDef): ToolDef[] {
       description: "查询各在线电脑订阅/账号实时剩余额度、窗口百分比、重置时间与低额度告警。",
       input_schema: OBJ({ device: S("可选电脑名"), force_refresh: B("true 强制刷新上游，默认 false") }),
     },
+    ...ACCOUNT_RECOVERY_TOOL_DEFS,
     {
       name: "alerts",
       description: "统一查询实时告警与提醒：异常 agent、低额度、待确认操作、离线电脑、近期 warn/error 日志及可选主机健康指标。",
@@ -692,6 +698,8 @@ export function describeRelayToolRunningTitle(name: string, input: Record<string
     create_calendar_task: "安排日程待办", batch_create_calendar_tasks: "批量安排日程",
     update_calendar_task: "更新日程状态", web_search: "联网检索资料", web_fetch: "读取网页正文",
     quotas: "查看账号额度", alerts: "排查异常状态", usage: "查看用量统计",
+    [LIST_ACCOUNTS_TOOL_NAME]: `查看账号额度池${dev}`,
+    [SWITCH_ACCOUNT_AND_RECOVER_TOOL_NAME]: `换号并恢复受阻会话${dev}`,
     [NOTIFY_OWNER_TOOL_NAME]: "触达主人提醒", [SEARCH_TOOLS_TOOL_NAME]: "按需检索渠道能力",
     [ACK_INCIDENT_TOOL_NAME]: "确认事件并止推", [LIST_SOCIAL_CHANNELS_TOOL_NAME]: "查看外部连接与活跃状态",
     [CHANNEL_REPLY_TOOL_MAP.wechat]: "回复微信消息", [CHANNEL_REPLY_TOOL_MAP.feishu_dm]: "回复飞书私聊",
