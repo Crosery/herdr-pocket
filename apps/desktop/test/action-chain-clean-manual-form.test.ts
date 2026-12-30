@@ -15,6 +15,19 @@ import {
 import { REQUIRED_TOKEN_KEYS, OPTIONAL_TOKEN_KEYS } from "../src/lib/themes.ts";
 
 registerHooks({
+  resolve(specifier, context, nextResolve) {
+    try {
+      return nextResolve(specifier, context);
+    } catch (err) {
+      if (specifier === "ws") {
+        return {
+          url: "data:text/javascript,export default class WebSocket{};export class WebSocketServer{};",
+          shortCircuit: true,
+        };
+      }
+      throw err;
+    }
+  },
   load(url, context, nextLoad) {
     if (url.endsWith(".css")) return { format: "module", source: "", shortCircuit: true };
     if (!url.endsWith(".tsx")) return nextLoad(url, context);

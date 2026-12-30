@@ -3451,7 +3451,8 @@ export class CdpSession {
       while (!this.closed && !signal?.aborted) {
         const now = Date.now();
         if (now >= deadline) break;
-        const targetWakeAt = Math.min(nextRepeatAt, deadline);
+        const canSendRepeat = deadline - nextRepeatAt >= KEY_HOLD_REPEAT_INTERVAL_MS;
+        const targetWakeAt = canSendRepeat ? Math.min(nextRepeatAt, deadline) : deadline;
         const sleepMs = Math.max(0, targetWakeAt - now);
         if (sleepMs > 0) {
           await new Promise<void>((resolve) => {
@@ -3467,12 +3468,17 @@ export class CdpSession {
             signal?.addEventListener("abort", onAbort, { once: true });
           });
         }
-        if (this.closed || signal?.aborted || Date.now() >= deadline) break;
+        const afterSleep = Date.now();
+        if (this.closed || signal?.aborted || afterSleep >= deadline) break;
+        if (deadline - afterSleep < KEY_HOLD_REPEAT_INTERVAL_MS) {
+          nextRepeatAt = deadline;
+          continue;
+        }
         for (const chord of repeatTargets) {
           if (this.closed || signal?.aborted || Date.now() >= deadline) break;
           await this.keyHalf("down", chord, activeModifiers, { autoRepeat: true, skipFocus: true });
         }
-        nextRepeatAt += KEY_HOLD_REPEAT_INTERVAL_MS;
+        nextRepeatAt = Math.max(nextRepeatAt + KEY_HOLD_REPEAT_INTERVAL_MS, Date.now() + KEY_HOLD_REPEAT_INTERVAL_MS);
       }
     } finally {
       for (let i = pressed.length - 1; i >= 0; i -= 1) {

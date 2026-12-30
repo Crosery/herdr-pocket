@@ -929,7 +929,7 @@ if (typeof document !== "undefined") {
   });
 }
 
-shellStore.subscribe(() => {
+if (typeof shellStore.subscribe === "function") shellStore.subscribe(() => {
   const cur = shellStore.get();
   const nextRefs = capturePersistedShellRefs(cur);
   if (

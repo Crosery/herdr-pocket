@@ -792,6 +792,7 @@ export function getDirectLink() {
 export function nudgeDirectForPortal() { return true; }
 export function isDirectConnected() { return true; }
 export function ensureDirectLinkNow() {}
+export function normalizeServer(input = "") { return String(input).trim().replace(/\\/+$/, ""); }
 export async function rpcCall(_dev, method) {
   if (method === "portal.fileTicket") {
     await new Promise((r) => setTimeout(r, 60));
