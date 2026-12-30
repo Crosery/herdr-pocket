@@ -19,11 +19,15 @@ import { shouldReportTerminalLayoutJump, trackTerminalImeEvent, trackTerminalLay
 import { canPromoteTerminal, createTerminalBacking, createTerminalReplay, paintTerminalHandoff } from "../lib/terminalFrameHandoff";
 import { formatFallbackScreenWrite, isRawTerminalSeqOutOfOrder } from "../lib/terminalSeq";
 import {
+  classifyTerminalLink,
   findLinkAtCell,
   findTerminalLinksForBufferLine,
   findWordSelectionAtCell,
   readLogicalLineText,
   resolveBareTerminalFileLink,
+  terminalLinkOrigin,
+  type TerminalLinkKind,
+  type TerminalOscLink,
 } from "../lib/terminalLinks";
 import { searchTerminalBuffer, type TerminalSearchMatch } from "../lib/terminalSearch";
 import {
@@ -95,7 +99,8 @@ const TERM_SEARCH_TOGGLE_ACTIVE: CSSProperties = {
   color: "var(--accent, var(--accent-text))",
 };
 export { extractPromptCommandFromXterm };
-import { endWorkspaceDrag, hasPaneDrag, hasPanelDrag, hasTabDrag, hasWorkspaceDrag, readWorkspaceDrag, resolveDropPath } from "../lib/fileDrag";
+import { CROSS_HOST_WORKSPACE_DROP_ERROR, resolveSameHostWorkspaceDropPath } from "../lib/agentDeliveryGuard";
+import { endWorkspaceDrag, hasPaneDrag, hasPanelDrag, hasTabDrag, hasWorkspaceDrag, readWorkspaceDrag } from "../lib/fileDrag";
 import { collectDroppedFilesSafe, filterTrustedOsDraggedItems, readOsDraggedPaths, shouldProbeNativeClipboardForPaste, snapshotDroppedDataTransfer } from "../lib/finderDrop";
 import { clipboardAttachmentsToFiles, extractClipboardDataFiles } from "../lib/chatPasteBridge";
 import {
@@ -197,7 +202,7 @@ import {
 } from "../lib/terminalModeReset";
 import { autoChatSwitchController } from "../lib/autoChatSwitchController";
 import { themeStore } from "../lib/themes";
-import { openChatOrDocUrl } from "../lib/inAppLinkRouter";
+import { openChatOrDocUrl, openRemoteSourceFile, useSourceViewer } from "../lib/inAppLinkRouter";
 import { openSettingsFrame } from "../shell/shellStore";
 import { IS_MAC, matchShortcut } from "../shell/shortcuts";
 import { useToast } from "./PocketUI";
@@ -714,9 +719,7 @@ export function TerminalSurface({
   const [ctxMenu, setCtxMenu] = useState<{
     x: number;
     y: number;
-    absRow?: number;
-    link?: string;
-    isHttpLink?: boolean;
+    link?: { text: string; kind: TerminalLinkKind; open: (external: boolean) => void };
     lineText?: string;
   } | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -752,7 +755,9 @@ export function TerminalSurface({
   const bracketedPasteRef = useRef(false);
   const agentRef = useRef(agent);
   agentRef.current = agent;
-  const hoveredOscLinkRef = useRef<string | null>(null);
+  const hoveredOscLinkRef = useRef<TerminalOscLink | null>(null);
+  const { present, modal } = useSourceViewer(agent.deviceId, agent.key, agent.sessionKey, active);
+  const linkOrigin = () => terminalLinkOrigin(agentRef.current, localHostIdStore.get());
   const lastLinkOpenRef = useRef<{ text: string; at: number }>({ text: "", at: 0 });
   const ctrlLinkConsumedAtRef = useRef(0);
   const activeRef = useRef(active);
@@ -826,28 +831,30 @@ export function TerminalSurface({
   }, []);
 
   const activateTerminalLink = useCallback((raw: string, forceExternal = false, hintAbsRow0?: number) => {
+    const term = termRef.current;
+    const isCurrent = () => termRef.current === term && agentRef.current.key === agent.key && agentRef.current.deviceId === agent.deviceId;
+    if (!term || !isCurrent()) return;
     const text = raw.trim();
-    if (!text) return;
+    const origin = linkOrigin();
+    const kind = classifyTerminalLink(text, origin);
+    if (kind === "blocked") return toast("无法确认链接或来源电脑，已停止打开。", true);
     const now = Date.now();
     if (lastLinkOpenRef.current.text === text && now - lastLinkOpenRef.current.at < 180) return;
     lastLinkOpenRef.current = { text, at: now };
-    if (/^(?:https?:\/\/|mailto:|tel:)/i.test(text)) {
-      openChatOrDocUrl(text, { forceExternal });
+    const source = { deviceId: agent.deviceId, agentKey: agent.key, notify: toast, present, isCurrent: origin === "remote" ? isCurrent : undefined };
+    if (kind !== "file") {
+      openChatOrDocUrl(text, { forceExternal, source });
       return;
     }
-    const term = termRef.current;
-    const resolvedText = term
-      ? resolveBareTerminalFileLink(
-          term.buffer.active,
-          text,
-          hintAbsRow0 ?? (term.buffer.active.baseY + term.buffer.active.cursorY),
-        )
-      : text;
-    const opened = openAgentFileTarget(agentRef.current, resolvedText);
-    if (!opened && /^file:\/\//i.test(resolvedText)) {
+    const buffer = term.buffer.active;
+    const row = hintAbsRow0 ?? buffer.baseY + buffer.cursorY;
+    const resolvedText = resolveBareTerminalFileLink(buffer, text, row, undefined, origin);
+    if (origin === "remote") {
+      openRemoteSourceFile(source, resolvedText);
+    } else if (origin === "local" && !openAgentFileTarget(agentRef.current, resolvedText) && /^file:\/\//i.test(resolvedText)) {
       void openExternalUrl(resolvedText);
     }
-  }, []);
+  }, [agent.deviceId, agent.key, toast, present]);
 
   const resolvePointerCell = useCallback(
     (
@@ -868,8 +875,8 @@ export function TerminalSurface({
       const col = Math.max(0, Math.min(term.cols - 1, Math.floor((clampedX / rect.width) * term.cols)));
       const viewRow = Math.max(0, Math.min(term.rows - 1, Math.floor((clampedY / rect.height) * term.rows)));
       const absRow = term.buffer.active.viewportY + viewRow;
-      const detected = findLinkAtCell(term.buffer.active, absRow, col)?.text ?? null;
-      return { col, absRow, link: detected ?? hoveredOscLinkRef.current };
+      const hit = findLinkAtCell(term.buffer.active, absRow, col, linkOrigin(), hoveredOscLinkRef.current);
+      return { col, absRow, link: hit?.text ?? null };
     },
     [],
   );
@@ -1998,8 +2005,8 @@ export function TerminalSurface({
           if (ev.button !== 0 || !hasFileJumpModifier(ev) || term.hasSelection()) return;
           activateTerminalLink(text, ev.altKey || ev.shiftKey);
         },
-        hover: (_ev, text) => {
-          hoveredOscLinkRef.current = text;
+        hover: (_ev, text, range) => {
+          hoveredOscLinkRef.current = { text, range };
         },
         leave: () => {
           hoveredOscLinkRef.current = null;
@@ -2700,7 +2707,7 @@ export function TerminalSurface({
 
     const dispLinkProvider = term.registerLinkProvider({
       provideLinks(bufferLineNumber, cb) {
-        const detected = findTerminalLinksForBufferLine(term.buffer.active, bufferLineNumber);
+        const detected = findTerminalLinksForBufferLine(term.buffer.active, bufferLineNumber, linkOrigin());
         if (!detected.length) {
           cb(undefined);
           return;
@@ -2757,7 +2764,7 @@ export function TerminalSurface({
         return;
       }
       const cell = resolvePointerCell(hostEl, term, e.clientX, e.clientY, false);
-      const hasLink = Boolean(cell?.link || hoveredOscLinkRef.current);
+      const hasLink = Boolean(cell?.link);
       if (hasLink !== lastMouseHoverLink) {
         lastMouseHoverLink = hasLink;
         term.element?.classList.toggle("xterm-cursor-pointer", hasLink);
@@ -2800,7 +2807,7 @@ export function TerminalSurface({
       }
       if (e.button === 0 && hasFileJumpModifier(e)) {
         const modCell = resolvePointerCell(hostEl, term, e.clientX, e.clientY, false);
-        const modLink = modCell?.link || hoveredOscLinkRef.current;
+        const modLink = modCell?.link;
         if (modLink) {
           e.stopPropagation();
           e.preventDefault();
@@ -2835,7 +2842,7 @@ export function TerminalSurface({
         e.preventDefault();
         focusTerminalWithoutScroll(term);
         if (e.detail === 2) {
-          const word = findWordSelectionAtCell(term.buffer.active, startCell.absRow, startCell.col, term.cols);
+          const word = findWordSelectionAtCell(term.buffer.active, startCell.absRow, startCell.col, term.cols, linkOrigin());
           if (word) {
             term.select(word.col, word.row, word.length);
             copyCurrentSelection();
@@ -4919,6 +4926,7 @@ export function TerminalSurface({
       dispDecStr.dispose();
       dispResetKeys.dispose();
       dispLinkProvider.dispose();
+      hoveredOscLinkRef.current = null;
       dispData.dispose();
       if (pendingDeferredResetTimer !== null) {
         window.clearTimeout(pendingDeferredResetTimer);
@@ -5445,10 +5453,9 @@ export function TerminalSurface({
     if (isSplitOnlyDrag(e)) return;
     const wsItem = readWorkspaceDrag(e);
     if (wsItem) {
-      e.preventDefault();
-      e.stopPropagation();
-      endWorkspaceDrag();
-      const targetPath = resolveDropPath(wsItem, agent.deviceId);
+      e.preventDefault(); e.stopPropagation(); endWorkspaceDrag();
+      const targetPath = resolveSameHostWorkspaceDropPath(wsItem, agent.deviceId);
+      if (!targetPath) { toast(CROSS_HOST_WORKSPACE_DROP_ERROR, true); return; }
       void sendInput(wrapBracketedPaste(`${shellQuotePath(targetPath)} `));
       requestAnimationFrame(() => termRef.current?.focus());
       return;
@@ -5501,6 +5508,8 @@ export function TerminalSurface({
   );
 
   return (
+    <>
+    {modal}
     <div
       ref={wrapRef}
       className={`tp-term-wrap${dragOver ? " drop-over" : ""}`}
@@ -5517,20 +5526,23 @@ export function TerminalSurface({
         const term = termRef.current;
         const hostEl = hostRef.current;
         const cell = term && hostEl ? resolvePointerCell(hostEl, term, e.clientX, e.clientY, false) : null;
-        const link = cell?.link || hoveredOscLinkRef.current || undefined;
+        const link = cell?.link;
         if (Date.now() - ctrlLinkConsumedAtRef.current < 400 || (e.ctrlKey && link)) {
           if (e.ctrlKey && link && Date.now() - ctrlLinkConsumedAtRef.current >= 400) {
             activateTerminalLink(link, e.altKey || e.shiftKey, cell?.absRow);
           }
           return;
         }
-        const isHttpLink = Boolean(link && /^https?:\/\//i.test(link));
+        const kind = classifyTerminalLink(link ?? "", linkOrigin());
+        const open = (external: boolean) => {
+          setCtxMenu(null);
+          if (link) activateTerminalLink(link, external, cell?.absRow);
+        };
         const lineText = term && cell ? readLogicalLineText(term.buffer.active, cell.absRow).trim() : "";
         setCtxMenu({
           x: e.clientX,
           y: e.clientY,
-          ...(cell ? { absRow: cell.absRow } : {}),
-          ...(link ? { link, isHttpLink } : {}),
+          ...(link && kind !== "blocked" ? { link: { text: link, kind, open } } : {}),
           ...(lineText ? { lineText } : {}),
         });
       }}
@@ -5696,28 +5708,15 @@ export function TerminalSurface({
         >
           {ctxMenu.link ? (
             <>
-              <button
-                type="button"
-                className="menu-item"
-                onClick={() => {
-                  const target = ctxMenu.link!;
-                  const row = ctxMenu.absRow;
-                  setCtxMenu(null);
-                  activateTerminalLink(target, false, row);
-                }}
-              >
-                {ctxMenu.isHttpLink ? "在内置浏览器打开" : "打开文件"}
+              <button type="button" className="menu-item" onClick={() => ctxMenu.link!.open(false)}>
+                {ctxMenu.link.kind === "remote-web" ? "在来源电脑打开" : ctxMenu.link.kind === "local-web" ? "在内置浏览器打开"
+                  : ctxMenu.link.kind === "external" ? "打开链接" : "打开文件"}
               </button>
-              {ctxMenu.isHttpLink ? (
+              {ctxMenu.link.kind === "local-web" ? (
                 <button
                   type="button"
                   className="menu-item"
-                  onClick={() => {
-                    const target = ctxMenu.link!;
-                    const row = ctxMenu.absRow;
-                    setCtxMenu(null);
-                    activateTerminalLink(target, true, row);
-                  }}
+                  onClick={() => ctxMenu.link!.open(true)}
                 >
                   在系统浏览器打开
                 </button>
@@ -5726,7 +5725,7 @@ export function TerminalSurface({
                 type="button"
                 className="menu-item"
                 onClick={() => {
-                  const target = ctxMenu.link!;
+                  const target = ctxMenu.link!.text;
                   setCtxMenu(null);
                   void copyToClipboard(target).then((ok) => toast(ok ? "已复制链接" : "复制失败", !ok));
                 }}
@@ -5876,5 +5875,6 @@ export function TerminalSurface({
         </div>
       ) : null}
     </div>
+    </>
   );
 }

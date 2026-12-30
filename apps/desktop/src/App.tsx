@@ -2,7 +2,7 @@ import { promptStatus } from "./lib/agentPromptEvidence";
 import { lazy, Suspense, memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentType } from "react";
 import { AlertCircle, AppWindow, Bot, Laptop, MessageSquare, Moon, QrCode, Server, Settings, Sun, X } from "lucide-react";
 import { parsePairLink, parseTeaInviteLink, type IdentityHintResponse, type PairResponse } from "@herdr-pocket/protocol";
-import { overlayStore, PocketBadge, PocketButton, PocketErrorBoundary, PocketInput, PocketModal, ToastProvider, useToast } from "./components/PocketUI";
+import { dismissTransientToasts, overlayStore, PocketBadge, PocketButton, PocketErrorBoundary, PocketInput, PocketModal, ToastProvider, useToast } from "./components/PocketUI";
 import { XiaoyangOrb } from "./components/MascotAndVendor";
 import type { NavItem } from "./components/Sidebar";
 import { DesktopShell } from "./shell/DesktopShell";
@@ -38,7 +38,7 @@ import {
   isFirstRunSessionDeferred, markFirstRunAutoOverlayHandled, queueFirstRunPasskeyPrompt, resetAllFirstRunOverlays,
   resetFirstRunOverlaysForScope, resolveActiveFirstRunOverlay, subscribeFirstRunOverlay,
 } from "./lib/firstRunOverlayCoordinator";
-import { isMockServer } from "./lib/mock";
+import { DEMO_URL, isMockServer } from "./lib/mock";
 import { native } from "./lib/native";
 import { startTrafficLightSync } from "./lib/trafficLightSync";
 import { installWindowDragBridge } from "./lib/windowDrag";
@@ -64,6 +64,8 @@ import { clientConfigStore, startClientConfig } from "./lib/config";
 import { autoCookieSync, collectLocalAiPortalCookieSyncCandidates, installAutoCookieUserActivityTracker } from "./lib/autoCookieSync";
 import { demoQuestion } from "./lib/onboarding";
 import { openAgentTab, setWorkbenchMode, shellStore, tabLeaves } from "./shell/shellStore";
+import { assistantPageOnboardingStore, markAssistantPageOnboardingSeen, resetAssistantPageOnboardingSeen, shouldAutoOpenAssistantPageFirstEntry } from "./lib/assistantPageOnboardingState";
+import { bindTransientToastNavigationSync } from "./lib/overlayStore";
 import { assistantPhoneStore } from "./lib/assistantPhoneState";
 import { phoneNavigationStore } from "./lib/phoneNavigation";
 import { TeaHouseFriendConfirmModal } from "./components/TeaHouseSurface";
@@ -306,9 +308,9 @@ function PocketAppShell() {
   }
 
   const handleMobileTab = useCallback((nextTab: TabId) => {
-    setTab(nextTab);
-    setWorkbenchMode(nextTab === "assistant" ? "assistant" : "work", { sync: false });
+    dismissTransientToasts(); setTab(nextTab); setWorkbenchMode(nextTab === "assistant" ? "assistant" : "work", { sync: false });
   }, []);
+  useEffect(() => bindTransientToastNavigationSync(phoneNavigationStore, assistantPhoneStore), []);
 
   // Keep desktop `workbenchMode` aligned with mobile `tab` while narrow so resizing back to
   // wide desktop (`720 -> 1280`) also preserves Assistant view with zero `false` frames.
@@ -324,7 +326,10 @@ function PocketAppShell() {
   useEffect(() => {
     const prevScope = prevOverlayScopeRef.current;
     prevOverlayScopeRef.current = overlayScopeKey;
-    if (boot === "ready" && prevScope && !overlayScopeKey) resetAllFirstRunOverlays();
+    if (boot === "ready" && prevScope && !overlayScopeKey) {
+      resetAllFirstRunOverlays();
+      resetAssistantPageOnboardingSeen();
+    }
   }, [boot, overlayScopeKey]);
 
   const inAssistantView = mobileLayout ? tab === "assistant" : workbenchMode === "assistant";
@@ -342,6 +347,7 @@ function PocketAppShell() {
 
   const phoneOpen = assistantPhoneStore.use(s=>s.open);
   const partnerIntent = teaHouseStore.use(s=>Boolean(s.confirmInvite || s.pendingOpenRoomId || s.inviteEnablePromptUrl));
+  const assistantPageOnboardingSeen = assistantPageOnboardingStore.use(s=>s.seenByScope);
   const showAutoAssistantOnboarding = !partnerIntent && !phoneOpen && shouldAutoOpenDesktopAssistantOnboarding({
     bootReady: boot === "ready",
     hasServer: Boolean(server),
@@ -356,9 +362,18 @@ function PocketAppShell() {
     // Keep reactive dependency on `assistantOnboardingDismissSeq` so local dismissal closes synchronously.
     localDismissed: assistantOnboardingDismissSeq < 0 ? true : undefined,
   });
-  const autoAssistantEligible = Boolean(showAutoAssistantOnboarding && !(firstChat && (!assistantCfgLoaded || assistantCfg?.firstConversation)));
+  const firstAssistantEntryEligible = shouldAutoOpenAssistantPageFirstEntry({
+    bootReady: boot === "ready",
+    scopeKey: overlayScopeKey,
+    inAssistantView,
+    guideOpen: Boolean(guide),
+    phoneOpen,
+    partnerIntent,
+    seenByScope: assistantPageOnboardingSeen,
+  });
+  const autoAssistantEligible = Boolean((showAutoAssistantOnboarding || firstAssistantEntryEligible) && !(firstChat && (!assistantCfgLoaded || assistantCfg?.firstConversation)));
   const autoTutorialEligible = Boolean(
-    boot === "ready" && server && !guide && !partnerIntent &&
+    boot === "ready" && server && !guide && !partnerIntent && !firstAssistantEntryEligible &&
     !(phoneOpen && phoneNavigationStore.get().page?.kind === "room") &&
     !(firstChat && showAutoAssistantOnboarding) && tutorialStatus === 0 && (tutorialServerSynced || autoSyncGraceElapsed),
   );
@@ -371,8 +386,10 @@ function PocketAppShell() {
     manualAssistantOnboardingOpen, tutorialReplayOpen,
     autoAssistantOnboardingEligible: autoAssistantEligible, autoTutorialEligible,
     autoPasskeyEligible: pendingPasskeyMatchesScope, autoSyncSettled,
-    sessionDeferred: isFirstRunSessionDeferred(overlayCoord, overlayScopeKey),
-    handledAutoKinds: getHandledFirstRunAutoOverlays(overlayCoord, overlayScopeKey),
+    sessionDeferred: firstAssistantEntryEligible ? false : isFirstRunSessionDeferred(overlayCoord, overlayScopeKey),
+    handledAutoKinds: firstAssistantEntryEligible
+      ? { ...getHandledFirstRunAutoOverlays(overlayCoord, overlayScopeKey), assistant_onboarding: undefined }
+      : getHandledFirstRunAutoOverlays(overlayCoord, overlayScopeKey),
   });
   const activeAssistantOnboardingMode: "auto" | "manual" | null =
     activeFirstRunOverlay === "assistant_onboarding_manual" ? "manual" : activeFirstRunOverlay === "assistant_onboarding" ? "auto" : null;
@@ -618,15 +635,16 @@ function PocketAppShell() {
   // logged-in herdr-pocket on this computer is tried once with a deadline.
   useEffect(() => {
     let alive = true;
+    const isTrialIsolated = typeof __POCKET_TRIAL_ISOLATED__ !== "undefined" && __POCKET_TRIAL_ISOLATED__;
     let cleanupAutoCookieListeners: (() => void) | null = null;
     ensureChatQueueWatcher();
     void hydrateWorkspaceState();
-    void refreshLocalHostIdFast();
+    if (!isTrialIsolated) void refreshLocalHostIdFast();
     void (async () => {
       await startClientConfig();
       if (!alive) return;
 
-      if (isTauri() && native.cookieImportSupported()) {
+      if (!isTrialIsolated && isTauri() && native.cookieImportSupported()) {
         const offUserActivity = installAutoCookieUserActivityTracker();
         const isAutoCookieEnabled = () => {
           const b = clientConfigStore.get().config.browser;
@@ -699,7 +717,7 @@ function PocketAppShell() {
           try {
             const res = await completePairing(inferred, pairParam, undefined, "qr");
             if (!alive) return;
-            toast("扫码登录成功，已绑定本机防漂移身份");
+            toast("服务已连接");
             maybePromptH5Passkey(inferred, res);
             setBoot("ready");
             return;
@@ -740,12 +758,20 @@ function PocketAppShell() {
         return;
       }
 
+      const isTrialAllowedServer = (url: string) =>
+        isMockServer(url) || /^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(?:\/|$)/i.test(url);
       const s = await loadSession();
       if (!alive) return;
-      if (s) {
+      if (s && (!isTrialIsolated || isTrialAllowedServer(s.server))) {
         const persistedLast = s.lastServer && !isMockServer(s.lastServer) ? s.lastServer : !isMockServer(s.server) ? s.server : undefined;
         updateSettings({ server: s.server, deviceId: s.deviceId, deviceName: s.deviceName, ...(persistedLast ? { lastServer: persistedLast } : {}) });
         startRelayLink(s.server, s.token);
+        setBoot("ready");
+        return;
+      }
+      if (isTrialIsolated) {
+        updateSettings({ server: DEMO_URL, deviceId: "trial-local", deviceName: "本地隔离试用" });
+        startRelayLink(DEMO_URL, "trial-demo-token");
         setBoot("ready");
         return;
       }
@@ -1205,8 +1231,11 @@ function PocketAppShell() {
         open={Boolean(activeAssistantOnboardingMode)}
         mode={activeAssistantOnboardingMode ?? "manual"}
         onClose={() => {
-          if (activeAssistantOnboardingMode === "auto" && overlayScopeKey) {
-            markFirstRunAutoOverlayHandled(overlayScopeKey, "assistant_onboarding", "dismissed");
+          if (overlayScopeKey) {
+            markAssistantPageOnboardingSeen(overlayScopeKey, "dismissed");
+            if (activeAssistantOnboardingMode === "auto") {
+              markFirstRunAutoOverlayHandled(overlayScopeKey, "assistant_onboarding", "dismissed");
+            }
           }
           closeAssistantOnboardingModal();
         }}
@@ -1245,7 +1274,6 @@ function PocketAppShell() {
             }
             markFirstRunAutoOverlayHandled(overlayScopeKey, "tutorial", "dismissed");
             if (!isMockServer(server)) void setTutorialStatus(1);
-            toast("已退出引导，随时可在「设置 → 重温新手引导」再次查看");
           }}
         />
       ) : null}

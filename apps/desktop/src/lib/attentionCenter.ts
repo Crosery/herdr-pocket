@@ -22,7 +22,7 @@ import {
 } from "./soundEventGate";
 export { classifyAttentionAlertSuppression, isSubagentLikeAgent };
 import { visibleAgentKeys } from "./agentAlertContext";
-import { hasPromptEvidence } from "./agentPromptEvidence";
+import { hasPromptEvidence, promptIdentity } from "./agentPromptEvidence";
 import { rpcCall } from "./relay";
 import { agentSpace, allAgents, createStore, findAgent, liveStore, settingsStore, spacedTitle } from "./store";
 import {
@@ -44,6 +44,8 @@ export interface AttentionItem {
   ts: number;
   spaceName?: string;
   deviceId?: string;
+  deviceLabel?: string;
+  signature?: string;
 }
 
 export interface AttentionState {
@@ -68,8 +70,6 @@ const APPROVAL_NOTE_RE = /\b(?:allow|permission|approve|auth|confirm|consent)\b|
 const LONG_TASK_MS = LONG_TASK_ALERT_THRESHOLD_MS;
 const PEEK_DURATION_MS = 5_600;
 const DEMO_HOLD_MS = 12_000;
-const INCIDENT_SIGNATURE_SEP = "\u001f";
-const INCIDENT_SIGNATURE_TEXT_LIMIT = 120;
 /** Hard upper bound on per-agent attention tracker Maps so 7x24h churn stays bounded. */
 export const MAX_TRACKED_AGENTS = 2_000;
 /** Persistent storage key storing dismissed/acknowledged incident signatures across app restarts and reloads. */
@@ -81,20 +81,55 @@ function isIncidentCategory(category: AttentionCategory | null): category is Inc
   return category === "approval" || category === "question" || category === "error";
 }
 
-export function attentionIncidentSignature(
-  agent: Pick<Agent, "status" | "statusKind" | "statusSince" | "statusNote" | "errored" | "interaction">,
-  category: AttentionCategory,
-): string {
-  return [
-    category,
-    agent.status,
-    agent.statusKind ?? "",
-    agent.statusSince != null ? String(agent.statusSince) : "",
-    agent.errored ? "1" : "0",
-    agent.interaction?.kind ?? "",
-    (agent.interaction?.prompt ?? "").slice(0, INCIDENT_SIGNATURE_TEXT_LIMIT),
-    (agent.statusNote ?? "").slice(0, INCIDENT_SIGNATURE_TEXT_LIMIT),
-  ].join(INCIDENT_SIGNATURE_SEP);
+/** A change detector only. Never put a private prompt, option or session key in storage.
+ * Use the full prompt identity even for older hosts without a PID or session key. */
+export function attentionIncidentSignature(agent: Agent, category: AttentionCategory): string {
+  const data = JSON.stringify([category, agent.status, !!agent.errored, agent.statusNote, promptIdentity(agent)]);
+  let hash = 0xcbf29ce484222325n;
+  for (let i = 0; i < data.length; i++) {
+    hash = BigInt.asUintN(64, (hash ^ BigInt(data.charCodeAt(i))) * 0x100000001b3n);
+  }
+  return "v2:" + hash.toString(36);
+}
+
+function sameIncident(item: AttentionItem, agent: Agent | undefined): agent is Agent {
+  if (!agent || agent.key !== item.agentKey || (item.deviceId && item.deviceId !== agent.deviceId)) return false;
+  if (agent.restoredQuiet) return false;
+  if (!item.signature) return classifyAttentionCategory(agent) === item.category;
+  return activeAttentionCategory(agent) === item.category &&
+    item.signature === attentionIncidentSignature(agent, item.category);
+}
+
+/** True when `item` still represents the live, undismissed incident on `agent` (for UI rendering & counts). */
+export function isAttentionItemLiveForAgent(item: AttentionItem, agent: Agent | undefined): boolean {
+  if (item.id.startsWith("demo-")) return true;
+  if (item.signature) return sameIncident(item, agent) && !isRuntimeAgentAttentionDismissed(agent);
+  if (!agent) return true;
+  return !agent.restoredQuiet && classifyAttentionCategory(agent) === item.category && !isRuntimeAgentAttentionDismissed(agent);
+}
+
+/** Ensures distinct hosts sharing identical (case/whitespace-insensitive) display names always carry their deviceId. */
+export function disambiguateDeviceLabels(rawLabels: ReadonlyMap<string, string>, deviceIds?: Iterable<string>): Map<string, string> {
+  const base = new Map<string, string>();
+  for (const [devId, name] of rawLabels) base.set(devId, name.trim() || devId);
+  if (deviceIds) {
+    for (const devId of deviceIds) {
+      if (devId && !base.has(devId)) base.set(devId, devId);
+    }
+  }
+  const byNorm = new Map<string, string[]>();
+  for (const [devId, label] of base) {
+    const norm = label.toLowerCase();
+    const list = byNorm.get(norm);
+    if (list) list.push(devId);
+    else byNorm.set(norm, [devId]);
+  }
+  const resolved = new Map<string, string>();
+  for (const [devId, label] of base) {
+    const group = byNorm.get(label.toLowerCase());
+    resolved.set(devId, group && group.length > 1 && label !== devId ? `${label} · ${devId}` : label);
+  }
+  return resolved;
 }
 
 export function classifyAttentionCategory(
@@ -255,7 +290,7 @@ function savePersistedDismissedSigs(
 
 export function isAgentAttentionDismissed(
   tracker: AttentionTracker,
-  agent: Pick<Agent, "key" | "status" | "statusKind" | "statusSince" | "statusNote" | "errored" | "interaction">,
+  agent: Agent,
 ): boolean {
   const category = activeAttentionCategory(agent);
   if (!isIncidentCategory(category)) return false;
@@ -269,20 +304,10 @@ export function dismissAttentionInTracker(
   id: string,
   agents?: readonly Agent[],
 ): AttentionItem[] {
-  const target = items.find((i) => i.id === id);
-  if (target && agents) {
-    const agent = agents.find((a) => a.key === target.agentKey);
-    if (agent) {
-      const category = activeAttentionCategory(agent);
-      if (isIncidentCategory(category)) {
-        const dismissed = ensureDismissedMap(tracker);
-        dismissed.delete(agent.key);
-        dismissed.set(agent.key, attentionIncidentSignature(agent, category));
-        capTrackedMap(dismissed);
-      }
-    }
-  }
-  return items.filter((i) => i.id !== id);
+  const target = items.find(i => i.id === id);
+  if (!target) return [...items];
+  if (agents) clearAllAttentionInTracker(tracker, [target], agents);
+  return items.filter(i => i.id !== id);
 }
 
 export function clearAllAttentionInTracker(
@@ -291,23 +316,12 @@ export function clearAllAttentionInTracker(
   agents: readonly Agent[],
 ): AttentionItem[] {
   const dismissed = ensureDismissedMap(tracker);
-  const byKey = new Map<string, Agent>();
-  for (const a of agents) {
-    byKey.set(a.key, a);
-    const category = activeAttentionCategory(a);
-    if (isIncidentCategory(category)) {
-      dismissed.delete(a.key);
-      dismissed.set(a.key, attentionIncidentSignature(a, category));
-    }
-  }
+  const byKey = new Map(agents.map(a => [a.key, a]));
   for (const item of items) {
     const agent = byKey.get(item.agentKey);
-    if (!agent) continue;
-    const category = activeAttentionCategory(agent);
-    if (isIncidentCategory(category)) {
-      dismissed.delete(agent.key);
-      dismissed.set(agent.key, attentionIncidentSignature(agent, category));
-    }
+    if (!sameIncident(item, agent) || !isIncidentCategory(item.category)) continue;
+    dismissed.delete(agent.key);
+    dismissed.set(agent.key, item.signature ?? attentionIncidentSignature(agent, item.category));
   }
   capTrackedMap(dismissed);
   return [];
@@ -393,6 +407,7 @@ function pruneDismissedKeys(
 }
 
 export interface ReconcileAttentionOptions {
+  deviceLabels?: ReadonlyMap<string, string>;
   /** Hosts whose live agent lists have actually loaded (prevents pruning unloaded/offline host dismissals). */
   loadedDeviceIds?: ReadonlySet<string>;
   /** Hosts currently reported offline (evicted from `seededDevices` so reconnects re-seed silently). */
@@ -440,6 +455,10 @@ export function reconcileAttentionSnapshot(
   pruneExitedKeys(tracker.workSpans, byKey);
   pruneDismissedKeys(tracker.dismissedSigByKey, byKey, opts?.loadedDeviceIds);
 
+  const effectiveDeviceLabels = disambiguateDeviceLabels(
+    opts?.deviceLabels ?? new Map(),
+    agents.map((a) => a.deviceId),
+  );
   const itemMap = new Map<string, AttentionItem>();
   for (const item of prevItems) {
     if (item.id.startsWith("demo-") && now < tracker.demoUntil) {
@@ -451,9 +470,10 @@ export function reconcileAttentionSnapshot(
     if ((item.category === "approval" || item.category === "question") && !hasPromptEvidence(agent)) continue;
     if (item.category === "error" && !agent.errored) continue;
     if (item.category === "completed") {
-      if (agent.status !== "done" || (windowFocused && focusedKeys.has(agent.key))) continue;
+      if (agent.status !== "done" || !sameIncident(item, agent) || (windowFocused && focusedKeys.has(agent.key))) continue;
     }
-    itemMap.set(item.agentKey, item);
+    const freshLabel = effectiveDeviceLabels.get(agent.deviceId) || agent.deviceId;
+    itemMap.set(item.agentKey, item.deviceLabel === freshLabel ? item : { ...item, deviceLabel: freshLabel });
   }
 
   const chimes: Array<{ kind: "blocked" | "done"; elapsedMs: number }> = [];
@@ -484,8 +504,8 @@ export function reconcileAttentionSnapshot(
     const workStart = priorSpan?.hostStartMs ?? priorSpan?.localStartMs;
 
     let supersededDismissal = false;
+    const sig = category ? attentionIncidentSignature(a, category) : undefined;
     if (isIncidentCategory(category)) {
-      const sig = attentionIncidentSignature(a, category);
       const dismissedSig = tracker.dismissedSigByKey?.get(a.key);
       if (dismissedSig !== undefined) {
         if (dismissedSig === sig) {
@@ -507,45 +527,28 @@ export function reconcileAttentionSnapshot(
     }
 
     const viewingNow = windowFocused && focusedKeys.has(a.key);
-
+    if (!category || !sig) continue;
+    const previous = itemMap.get(a.key);
+    const card = (ts: number, elapsedMs = 0): AttentionItem => ({
+      id: `${a.key}:${category}:${sig}`, agentKey: a.key, category, signature: sig,
+      title: spacedTitle(a), subtitle: defaultSubtitleFor(a, category, elapsedMs), ts,
+      spaceName: agentSpace(a), deviceId: a.deviceId, deviceLabel: effectiveDeviceLabels.get(a.deviceId) || a.deviceId,
+    });
     if (isHostFirstSeed) {
-      if (isIncidentCategory(category)) {
-        itemMap.set(a.key, {
-          id: `${a.key}:${category}`,
-          agentKey: a.key,
-          category,
-          title: spacedTitle(a),
-          subtitle: defaultSubtitleFor(a, category, 0),
-          ts: a.statusSince ?? a.updatedAt ?? now,
-          spaceName: agentSpace(a),
-          deviceId: a.deviceId,
-        });
-      }
+      if (isIncidentCategory(category)) itemMap.set(a.key, card(a.statusSince ?? a.updatedAt ?? now));
       continue;
     }
 
-    const enteredError = Boolean(a.errored) && !prevErr;
-    const finishedWork = a.status === "done" && prevSt === "working";
-
     const frozenIdentity = noticeIdentity(a);
-
-    if (interactive) {
-      const item: AttentionItem = {
-        id: `${a.key}:${category}`,
-        agentKey: a.key,
-        category,
-        title: spacedTitle(a),
-        subtitle: defaultSubtitleFor(a, category, 0),
-        ts: itemMap.get(a.key)?.ts ?? now,
-        spaceName: agentSpace(a),
-        deviceId: a.deviceId,
-      };
+    if (isIncidentCategory(category)) {
+      const item = card(previous?.signature === sig ? previous.ts : now);
       itemMap.set(a.key, item);
-      if (!prevInteraction || supersededDismissal) {
+      const entering = interactive ? !prevInteraction : !prevErr;
+      if (entering || supersededDismissal) {
         if (!viewingNow) {
           chimes.push({ kind: "blocked", elapsedMs: 0 });
           systemAlerts.push({ item, category, elapsedMs: 0, targetIdentity: frozenIdentity });
-          newPeek = item;
+          if (interactive || !newPeek) newPeek = item;
         } else {
           focusedTransitions.push({ agentKey: a.key, category, targetIdentity: frozenIdentity });
         }
@@ -553,30 +556,7 @@ export function reconcileAttentionSnapshot(
       continue;
     }
 
-    if (category === "error") {
-      const item: AttentionItem = {
-        id: `${a.key}:error`,
-        agentKey: a.key,
-        category: "error",
-        title: spacedTitle(a),
-        subtitle: defaultSubtitleFor(a, "error", 0),
-        ts: itemMap.get(a.key)?.ts ?? now,
-        spaceName: agentSpace(a),
-        deviceId: a.deviceId,
-      };
-      itemMap.set(a.key, item);
-      if (enteredError || supersededDismissal) {
-        if (!viewingNow) {
-          chimes.push({ kind: "blocked", elapsedMs: 0 });
-          systemAlerts.push({ item, category: "error", elapsedMs: 0, targetIdentity: frozenIdentity });
-          if (!newPeek) newPeek = item;
-        } else {
-          focusedTransitions.push({ agentKey: a.key, category: "error", targetIdentity: frozenIdentity });
-        }
-      }
-      continue;
-    }
-
+    const finishedWork = a.status === "done" && prevSt === "working";
     if (category === "completed" && finishedWork) {
       const spanTiming = resolveCompletedWorkElapsedMs(priorSpan, a, now);
       if (viewingNow) {
@@ -588,16 +568,7 @@ export function reconcileAttentionSnapshot(
         });
       } else {
         const { elapsedMs, durationKnown, isSubagent } = spanTiming;
-        const item: AttentionItem = {
-          id: `${a.key}:completed:${now}`,
-          agentKey: a.key,
-          category: "completed",
-          title: spacedTitle(a),
-          subtitle: defaultSubtitleFor(a, "completed", elapsedMs),
-          ts: now,
-          spaceName: agentSpace(a),
-          deviceId: a.deviceId,
-        };
+        const item = card(now, elapsedMs);
         itemMap.set(a.key, item);
         systemAlerts.push({ item, category: "completed", elapsedMs, durationKnown, ...(isSubagent ? { isSubagent } : {}), targetIdentity: frozenIdentity, workStartedAt: spanTiming.workStartedAt });
         if (durationKnown && elapsedMs >= LONG_TASK_MS && !isSubagent) {
@@ -643,7 +614,7 @@ for (const [k, v] of loadPersistedDismissedSigs()) {
 let peekTimer: number | null = null;
 
 export function isRuntimeAgentAttentionDismissed(
-  agent: Pick<Agent, "key" | "status" | "statusKind" | "statusSince" | "statusNote" | "errored" | "interaction">,
+  agent: Agent,
 ): boolean {
   return isAgentAttentionDismissed(runtimeTracker, agent);
 }
@@ -725,10 +696,14 @@ function syncAttentionFromRuntime(): void {
   const now = Date.now();
 
   const loadedDeviceIds = new Set<string>();
+  const rawDeviceLabels = new Map<string, string>();
   const offlineDeviceIds = new Set<string>();
   for (const [devId, dev] of Object.entries(live.devices)) {
-    if (dev.kind === "host" && dev.online === false) offlineDeviceIds.add(devId);
+    if (dev.kind !== "host") continue;
+    if (dev.online === false) offlineDeviceIds.add(devId);
+    rawDeviceLabels.set(devId, dev.name?.trim() || devId);
   }
+  const deviceLabels = disambiguateDeviceLabels(rawDeviceLabels, Object.keys(live.agents));
   for (const devId of Object.keys(live.agents)) {
     if (!offlineDeviceIds.has(devId)) loadedDeviceIds.add(devId);
   }
@@ -740,7 +715,7 @@ function syncAttentionFromRuntime(): void {
     focused ?? new Set(),
     prevState.windowFocused,
     now,
-    { loadedDeviceIds, offlineDeviceIds },
+    { loadedDeviceIds, offlineDeviceIds, deviceLabels },
   );
   if (runtimeTracker.dismissedSigByKey.size !== prevDismissedSize) {
     savePersistedDismissedSigs(runtimeTracker.dismissedSigByKey);
@@ -772,9 +747,10 @@ function syncAttentionFromRuntime(): void {
     const burstContainsError = batch.eligible.some((a) => a.category === "error");
     const primaryTag = ATTENTION_CATEGORY_META[primary.category].label;
     const isBurst = batch.eligible.length > 1;
+    const ownerPrefix = primary.item.deviceLabel ? `${primary.item.deviceLabel} · ` : "";
     const title = isBurst
-      ? `${primary.item.title} 等 ${batch.eligible.length} 项 · ${primaryTag}`
-      : `${primary.item.title} · ${primaryTag}`;
+      ? `${ownerPrefix}${primary.item.title} 等 ${batch.eligible.length} 项 · ${primaryTag}`
+      : `${ownerPrefix}${primary.item.title} · ${primaryTag}`;
     const body = isBurst
       ? `${primary.item.subtitle}（另有 ${batch.eligible.length - 1} 个任务同步提醒）`
       : primary.item.subtitle;
@@ -811,8 +787,7 @@ function syncAttentionFromRuntime(): void {
 
   let nextPeek = prevState.peek;
   if (nextPeek && !nextPeek.id.startsWith("demo-")) {
-    const stillExists = result.items.some((i) => i.id === nextPeek!.id);
-    if (!stillExists) nextPeek = null;
+    nextPeek = result.items.find(i => i.id === nextPeek!.id) ?? null;
   }
   if (notifOn && result.newPeek) {
     nextPeek = result.newPeek;
@@ -825,7 +800,8 @@ function syncAttentionFromRuntime(): void {
     prevState.items.some(
       (it, idx) =>
         it.id !== result.items[idx]?.id ||
-        it.subtitle !== result.items[idx]?.subtitle ||
+        it.subtitle !== result.items[idx]?.subtitle || it.title !== result.items[idx]?.title ||
+        it.deviceLabel !== result.items[idx]?.deviceLabel ||
         it.category !== result.items[idx]?.category,
     );
   const changedPeek = prevState.peek?.id !== nextPeek?.id || prevState.peek?.subtitle !== nextPeek?.subtitle;
@@ -846,7 +822,7 @@ function syncAttentionFromRuntime(): void {
  * persisting its exact signature in `localStorage` so it never resurrects on subsequent snapshots
  * or app restarts until a genuinely new incident arrives.
  */
-export function acknowledgeAgentAttention(agentKey: string): boolean {
+export function acknowledgeAgentAttention(agentKey: string, expected?: Agent): boolean {
   if (!agentKey || agentKey.startsWith("demo/")) return false;
   const agent = findAgent(agentKey);
   if (!agent) return false;
@@ -854,6 +830,9 @@ export function acknowledgeAgentAttention(agentKey: string): boolean {
   if (!isIncidentCategory(category)) return false;
 
   const sig = attentionIncidentSignature(agent, category);
+  if (expected && (expected.key !== agent.key || activeAttentionCategory(expected) !== category ||
+    attentionIncidentSignature(expected, category) !== sig)) return false;
+  const matches = (i: AttentionItem) => i.agentKey === agent.key && (!i.signature || i.signature === sig);
   const dismissed = ensureDismissedMap(runtimeTracker);
   const alreadyRecorded = dismissed.get(agent.key) === sig;
   dismissed.delete(agent.key);
@@ -861,15 +840,15 @@ export function acknowledgeAgentAttention(agentKey: string): boolean {
   capTrackedMap(dismissed);
 
   const prev = attentionStore.get();
-  const hasQueued = prev.items.some((i) => i.agentKey === agent.key);
-  const matchesPeek = prev.peek?.agentKey === agent.key;
+  const hasQueued = prev.items.some(matches);
+  const matchesPeek = prev.peek && matches(prev.peek);
   if (matchesPeek) clearPeekTimer();
 
   if (!alreadyRecorded || hasQueued || matchesPeek) {
     attentionStore.set((cur) => ({
       ...cur,
-      items: cur.items.filter((i) => i.agentKey !== agent.key),
-      peek: cur.peek?.agentKey === agent.key ? null : cur.peek,
+      items: cur.items.filter(i => !matches(i)),
+      peek: cur.peek && matches(cur.peek) ? null : cur.peek,
       dismissSeq: cur.dismissSeq + 1,
     }));
     savePersistedDismissedSigs(runtimeTracker.dismissedSigByKey);
@@ -878,108 +857,94 @@ export function acknowledgeAgentAttention(agentKey: string): boolean {
   return false;
 }
 
-export function dismissAttentionPeek(): void {
-  const curPeek = attentionStore.get().peek;
+export function dismissAttentionPeek(expected?: AttentionItem): void {
+  const peek = attentionStore.get().peek;
+  if (!peek || (expected && expected.id !== peek.id)) return;
+  if (!peek.id.startsWith("demo-")) return dismissAttentionItem(peek.id);
   clearPeekTimer();
-  if (curPeek && !curPeek.id.startsWith("demo-")) {
-    const agents = allAgents(liveStore.get().agents);
-    attentionStore.set((prev) => {
-      const nextItems = dismissAttentionInTracker(runtimeTracker, prev.items, curPeek.id, agents);
-      if (!prev.items.some((i) => i.id === curPeek.id)) {
-        dismissAttentionInTracker(runtimeTracker, [curPeek], curPeek.id, agents);
-      }
-      return {
-        ...prev,
-        items: nextItems,
-        peek: null,
-        dismissSeq: prev.dismissSeq + 1,
-      };
-    });
-    savePersistedDismissedSigs(runtimeTracker.dismissedSigByKey);
-    return;
-  }
   attentionStore.set({ peek: null });
 }
 
 export function dismissAttentionItem(id: string): void {
-  const agents = allAgents(liveStore.get().agents);
-  let clearPeek = false;
-  attentionStore.set((prev) => {
-    const target = prev.items.find((i) => i.id === id);
-    const nextItems = dismissAttentionInTracker(runtimeTracker, prev.items, id, agents);
-    if (!target && prev.peek?.id === id) {
-      dismissAttentionInTracker(runtimeTracker, [prev.peek], id, agents);
-    }
-    const targetAgentKey = target?.agentKey ?? (prev.peek?.id === id ? prev.peek.agentKey : undefined);
-    clearPeek = prev.peek?.id === id || (targetAgentKey !== undefined && prev.peek?.agentKey === targetAgentKey);
-    return {
-      ...prev,
-      items: nextItems,
-      peek: clearPeek ? null : prev.peek,
-      dismissSeq: prev.dismissSeq + 1,
-    };
-  });
-  if (clearPeek) clearPeekTimer();
+  const state = attentionStore.get();
+  const target = state.items.find(i => i.id === id) ?? (state.peek?.id === id ? state.peek : null);
+  if (target) clearAllAttentionItems([target]);
+}
+
+/** Only acknowledge the rendered rows. A new card may already occupy the same slot. */
+export function clearAllAttentionItems(rendered?: readonly AttentionItem[]): void {
+  const { items, peek } = attentionStore.get();
+  const ids = new Set((rendered ?? items).map(i => i.id));
+  const targets = items.filter(i => ids.has(i.id));
+  if (peek && ids.has(peek.id) && !targets.includes(peek)) targets.push(peek);
+  if (!targets.length) return;
+  if (!rendered || !items.some(i => i.id.startsWith("demo-") && !ids.has(i.id))) runtimeTracker.demoUntil = 0;
+  if (peek && ids.has(peek.id)) clearPeekTimer();
+  clearAllAttentionInTracker(runtimeTracker, targets, allAgents(liveStore.get().agents));
+  attentionStore.set(prev => ({
+    ...prev, items: prev.items.filter(i => !ids.has(i.id)),
+    peek: prev.peek && ids.has(prev.peek.id) ? null : prev.peek,
+    dismissSeq: prev.dismissSeq + 1,
+  }));
   savePersistedDismissedSigs(runtimeTracker.dismissedSigByKey);
 }
 
-export function clearAllAttentionItems(): void {
-  runtimeTracker.demoUntil = 0;
-  clearPeekTimer();
-  const agents = allAgents(liveStore.get().agents);
-  attentionStore.set((prev) => {
-    clearAllAttentionInTracker(runtimeTracker, prev.items, agents);
-    return {
-      ...prev,
-      items: [],
-      peek: null,
-      dismissSeq: prev.dismissSeq + 1,
-    };
-  });
-  savePersistedDismissedSigs(runtimeTracker.dismissedSigByKey);
-}
-
-/**
- * Switches space/tab/split-pane cleanly to `agentKey`,
- * clears its queued attention alerts, and acknowledges `agent.seen`.
- */
-export function jumpToAttentionAgent(agentKey: string): boolean {
+/** Re-read both the actual card and the live agent before navigation, and again
+ * after the synchronous shell listeners run, before sending a seen receipt. */
+export function jumpToAttentionAgent(agentKey: string, expected?: AttentionItem): boolean {
   if (!agentKey) return false;
-
+  const { items, peek } = attentionStore.get();
+  const target = expected ?? items.find(i => i.agentKey === agentKey) ?? (peek?.agentKey === agentKey ? peek : undefined);
+  if (expected && (expected.agentKey !== agentKey ||
+    (!items.some(i => i.id === expected.id) && peek?.id !== expected.id))) return false;
   if (!agentKey.startsWith("demo/")) {
+    const agent = findAgent(agentKey);
+    if (!agent || (target && !sameIncident(target, agent))) return false;
     openAgentTab(agentKey, undefined, { trigger: "attention" });
-    const s = shellStore.get();
-    for (const tab of s.tabs) {
-      const hitLeaf = tabLeaves(tab).find((l) => l.content.kind === "agent" && l.content.agentKey === agentKey);
-      if (hitLeaf && tab.split?.zoomedPaneId && tab.split.zoomedPaneId !== hitLeaf.id) {
-        toggleZoomTabPane(tab.id, hitLeaf.id);
+    for (const tab of shellStore.get().tabs) {
+      const leaf = tabLeaves(tab).find(l => l.content.kind === "agent" && l.content.agentKey === agentKey);
+      if (leaf && tab.split?.zoomedPaneId && tab.split.zoomedPaneId !== leaf.id) {
+        toggleZoomTabPane(tab.id, leaf.id);
         break;
       }
     }
-    const agent = findAgent(agentKey);
-    if (agent) {
-      acknowledgeAgentAttention(agent.key);
-      void rpcCall(agent.deviceId, "agent.seen", {
-        agent: agent.key,
-        ...(typeof agent.turn === "number" ? { turn: agent.turn } : {}),
-      }).catch(() => {});
-    }
+    if (target && !sameIncident(target, findAgent(agentKey))) return false;
+    acknowledgeAgentAttention(agent.key, agent);
+    if (target && !sameIncident(target, findAgent(agentKey))) return false;
+    void rpcCall(agent.deviceId, "agent.seen", {
+      agent: agent.key, ...(typeof agent.turn === "number" ? { turn: agent.turn } : {}),
+    }).catch(() => {});
   }
-
-  clearPeekTimer();
-  attentionStore.set((prev) => ({
-    ...prev,
-    items: prev.items.filter((i) => i.agentKey !== agentKey),
-    peek: prev.peek?.agentKey === agentKey ? null : prev.peek,
-  }));
+  if (target) {
+    if (attentionStore.get().peek?.id === target.id) clearPeekTimer();
+    attentionStore.set(prev => ({
+      ...prev, items: prev.items.filter(i => i.id !== target.id),
+      peek: prev.peek?.id === target.id ? null : prev.peek,
+    }));
+  }
   return true;
 }
 
-export function jumpToNextAttentionItem(): boolean {
+export function jumpToNextAttentionItem(rendered?: readonly AttentionItem[]): boolean {
   const { items, visibleFilter, peek } = attentionStore.get();
-  const next = nextVisibleAttention(items, visibleFilter, peek);
-  if (!next) return false;
-  return jumpToAttentionAgent(next.agentKey);
+  if (rendered) {
+    for (const candidate of rendered) {
+      if (jumpToAttentionAgent(candidate.agentKey, candidate)) return true;
+    }
+    return false;
+  }
+  const first = nextVisibleAttention(items, visibleFilter, peek);
+  if (first && jumpToAttentionAgent(first.agentKey, first)) return true;
+  const pool = !visibleFilter
+    ? [...items, ...(peek ? [peek] : [])]
+    : visibleFilter === "all"
+      ? items
+      : items.filter((item) => item.category === visibleFilter);
+  for (const candidate of pool) {
+    if (candidate === first) continue;
+    if (jumpToAttentionAgent(candidate.agentKey, candidate)) return true;
+  }
+  return false;
 }
 
 export function triggerDemoAttentionPreview(): void {

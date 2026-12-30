@@ -10,6 +10,7 @@ import "./styles/mermaid.css";
 import "./styles/plugin-media.css";
 import "./styles/connector-setup-card.css";
 import "./styles/assistant-phone.css";
+import "./styles/assistant-memo.css";
 import { App } from "./App";
 import "./styles/ui-flagship-polish.css";
 import "./styles/radio-tokens.css";

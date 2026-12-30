@@ -1,43 +1,7 @@
-import {
-  memo,
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-} from "react";
-import {
-  AlertCircle,
-  AppWindow,
-  ArrowDown,
-  ArrowUpDown,
-  BookOpen,
-  Bot,
-  Brain,
-  CalendarCheck,
-  Camera,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  FileEdit,
-  FileText,
-  Globe,
-  Info,
-  Keyboard,
-  MessageCircle,
-  MousePointerClick,
-  ScanEye,
-  Search,
-  SquareX,
-  Terminal,
-  Timer,
-  Wifi,
-  Wrench,
-} from "lucide-react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ArrowDown, Brain, ChevronDown, ChevronRight, Info } from "lucide-react";
 import { buildMinimalSettledSummary, classifyMinimalTraceAction } from "@herdr-pocket/protocol";
-import { extractInlineEditDiff, prettyMaybeJson, toolInputFilePath, type ToolStep, type TurnEntry } from "../lib/chatFold";
+import type { TurnEntry } from "../lib/chatFold";
 import {
   buildDeepSeekFooterPhase,
   buildDeepSeekHeaderSummary,
@@ -54,110 +18,18 @@ import {
   type ActivityGroupRow,
   type TraceActionIconKind,
 } from "../lib/compactTraceMode";
-import { resolveNextCompactTraceOpen, resolveNextSingleThinkingDetailOpen } from "../lib/activityGroupOpenState";
+import {
+  resolveCompactTraceInitialOpen, resolveNextCompactTraceOpen,
+  resolveNextSingleThinkingDetailOpen, resolveSingleThinkingDetailInitialOpen,
+} from "../lib/activityGroupOpenState";
+import { usePersistentTraceOpen, type TraceCollapseSurface } from "../lib/traceCollapseState";
 import { resolveCompactStreamPresentation } from "../lib/assistantExecProgress";
-import { looksLikeClickableFilePath } from "../lib/openFileTarget";
-import { normalizeReasoningText } from "../lib/smoothStream";
+import { InlineEntryDetail, TraceActionIcon, TraceShimmerText } from "./compactTraceParts";
+
+export { TraceShimmerText };
 
 const compactTraceCssReady: Promise<unknown> | null =
   typeof document !== "undefined" ? import("../styles/compact-trace.css").catch(() => {}) : null;
-
-const TRACE_IO_PREVIEW_LIMIT = 3600;
-/** Cap raw JSON payload string length before pretty-printing on click to prevent 80-100ms main-thread jank. */
-const TRACE_RAW_JSON_FORMAT_MAX_CHARS = TRACE_IO_PREVIEW_LIMIT * 2;
-
-/**
- * Single-layer trace label: renders concrete solid foreground glyphs ONCE (never
- * duplicated via `::before { content: attr(data-text) }`, never shifted by opposing
- * transforms, never `background-clip: text`, and never painting an underline bar
- * across streaming thinking pills). Preserves the zero-height aria-hidden shimmer
- * container for pause/reduced-motion guardrails without remounting per token.
- */
-export const TraceShimmerText = memo(function TraceShimmerText({
-  active,
-  className = "",
-  title,
-  children,
-}: {
-  active: boolean;
-  className?: string;
-  title?: string;
-  children: string;
-}) {
-  if (!active || !children) {
-    return (
-      <span className={className || undefined} title={title}>
-        {children}
-      </span>
-    );
-  }
-  return (
-    <span
-      className={`ctv-shimmer-root is-shimmer${className ? ` ${className}` : ""}`}
-      title={title}
-      data-shimmer="true"
-    >
-      <span className="ctv-shimmer-base">{children}</span>
-      <span className="ctv-shimmer-decor" aria-hidden="true">
-        <span className="ctv-shimmer-sweep" aria-hidden="true">
-          <span className="ctv-shimmer-hi" aria-hidden="true" />
-        </span>
-      </span>
-    </span>
-  );
-});
-
-function TraceActionIcon({ kind, size = 13 }: { kind: TraceActionIconKind; size?: number }) {
-  switch (kind) {
-    case "shell":
-      return <Terminal size={size} />;
-    case "thinking":
-      return <Brain size={size} />;
-    case "read":
-      return <FileText size={size} />;
-    case "edit":
-      return <FileEdit size={size} />;
-    case "search":
-      return <Search size={size} />;
-    case "cancel":
-      return <SquareX size={size} />;
-    case "web":
-      return <Globe size={size} />;
-    case "screenshot":
-      return <Camera size={size} />;
-    case "click":
-      return <MousePointerClick size={size} />;
-    case "wait":
-      return <Timer size={size} />;
-    case "input":
-      return <Keyboard size={size} />;
-    case "scroll":
-      return <ArrowUpDown size={size} />;
-    case "inspect":
-      return <ScanEye size={size} />;
-    case "tabs":
-      return <AppWindow size={size} />;
-    case "network":
-      return <Wifi size={size} />;
-    case "memory":
-      return <BookOpen size={size} />;
-    case "schedule":
-      return <CalendarCheck size={size} />;
-    case "social":
-      return <MessageCircle size={size} />;
-    case "subagent":
-      return <Bot size={size} />;
-    case "note":
-      return <Info size={size} />;
-    default:
-      return <Wrench size={size} />;
-  }
-}
-
-function truncateTraceIo(raw: string): string {
-  if (raw.length <= TRACE_IO_PREVIEW_LIMIT) return raw;
-  return `${raw.slice(0, TRACE_IO_PREVIEW_LIMIT)}\n…（已省略其余 ${raw.length - TRACE_IO_PREVIEW_LIMIT} 字符）`;
-}
 
 /**
  * Zero-background-CPU live elapsed seconds tracker for active execution traces.
@@ -245,116 +117,6 @@ export const CompactTraceStyleControl = memo(function CompactTraceStyleControl({
   );
 });
 
-function formatTraceIoFast(raw: unknown): string {
-  if (raw === undefined || raw === null || raw === "") return "";
-  if (typeof raw === "string" && raw.length > TRACE_RAW_JSON_FORMAT_MAX_CHARS) {
-    return truncateTraceIo(raw);
-  }
-  return truncateTraceIo(prettyMaybeJson(raw));
-}
-
-function InlineToolDetail({
-  step,
-  onOpenFile,
-}: {
-  step: ToolStep;
-  onOpenFile?: (target: string) => void;
-}) {
-  const filePath = useMemo(() => {
-    const p = toolInputFilePath(step.input);
-    if (!p) return null;
-    if (looksLikeClickableFilePath(p) || /^(?:\/|~\/|[A-Za-z]:[\\/])/.test(p)) return p;
-    return null;
-  }, [step.input]);
-  const diffLines = useMemo(() => extractInlineEditDiff(step), [step]);
-  const formattedInput = useMemo(() => formatTraceIoFast(step.input), [step.input]);
-  const formattedOutput = useMemo(() => (step.result ? formatTraceIoFast(step.result.output) : ""), [step.result]);
-  // Avoid repeating identical strings across IN and OUT when host/relay detail mirrors output
-  const showInput = Boolean(formattedInput && formattedInput !== formattedOutput);
-  const showOutput = Boolean(formattedOutput);
-
-  return (
-    <div className="ctv-ds-detail is-tool" data-testid="compact-trace-expanded-detail">
-      {filePath && onOpenFile ? (
-        <div className="ctv-ds-detail-head">
-          <button
-            type="button"
-            className="ctv-ds-open-file-btn"
-            onClick={() => onOpenFile(filePath)}
-          >
-            打开文件 · {filePath.split(/[\\/]/).pop() || filePath}
-          </button>
-        </div>
-      ) : null}
-      {diffLines.length > 0 ? (
-        <div className="chat-edit-diff mono">
-          {diffLines.slice(0, 60).map((dl, idx) => (
-            <div key={idx} className={`chat-edit-diff-line ${dl.kind}`}>
-              <span>{dl.kind === "del" ? "-" : "+"}</span>
-              <span>{dl.text}</span>
-            </div>
-          ))}
-        </div>
-      ) : null}
-      {showInput || showOutput || step.running ? (
-        <div className="ctv-ds-io-card">
-          {showInput ? (
-            <div className="ctv-ds-io-section">
-              <span className="ctv-ds-io-label">IN</span>
-              <pre className="ctv-ds-io-text">{formattedInput}</pre>
-            </div>
-          ) : null}
-          {showInput && (showOutput || step.running) ? <div className="ctv-ds-io-divider" /> : null}
-          {showOutput ? (
-            <div className="ctv-ds-io-section">
-              <span className="ctv-ds-io-label">OUT</span>
-              <pre className={`ctv-ds-io-text${step.isError ? " is-error" : ""}`}>
-                {formattedOutput}
-              </pre>
-            </div>
-          ) : step.running ? (
-            <div className="ctv-ds-io-section">
-              <span className="ctv-ds-io-label">OUT</span>
-              <span className="ctv-ds-io-text is-running">正在执行…</span>
-            </div>
-          ) : null}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function InlineEntryDetail({
-  entry,
-  onOpenFile,
-  renderThinkingBody,
-}: {
-  entry: TurnEntry;
-  onOpenFile?: (target: string) => void;
-  renderThinkingBody?: (text: string, streaming: boolean) => ReactNode;
-}) {
-  if (entry.kind === "thinking") {
-    const normalizedText = normalizeReasoningText(entry.text);
-    return (
-      <div className="ctv-ds-detail is-thinking" data-testid="compact-trace-expanded-detail">
-        {renderThinkingBody ? (
-          renderThinkingBody(entry.text, Boolean(entry.streaming))
-        ) : (
-          <div className="ctv-ds-thinking-body">{normalizedText}</div>
-        )}
-      </div>
-    );
-  }
-  if (entry.kind === "note") {
-    return (
-      <div className="ctv-ds-detail" data-testid="compact-trace-expanded-detail">
-        <div style={{ whiteSpace: "pre-wrap" }}>{entry.text || entry.summary}</div>
-      </div>
-    );
-  }
-  return <InlineToolDetail step={entry.step} onOpenFile={onOpenFile} />;
-}
-
 export interface CompactTraceViewportProps {
   mode: "deepseek" | "t3";
   row: ActivityGroupRow;
@@ -370,6 +132,14 @@ export interface CompactTraceViewportProps {
   headerBtnClassName?: string;
   /** Optional compatibility class appended to the scrollable trace viewport. */
   viewportClassName?: string;
+  /** Stable conversation/agent/thread scope key for persistent collapse memory across remounts/reloads. */
+  traceScopeKey?: string;
+  /** Surface identifier for anonymous trace-toggle telemetry (`agent_chat`, `assistant`, `collab_bot`). */
+  traceSurface?: TraceCollapseSurface;
+  /** Optional controlled open state (when omitted, uses per-block persistent memory + sessionStorage). */
+  open?: boolean;
+  /** Optional callback fired on manual user click/keyboard toggle in controlled mode. */
+  onOpenChange?: (nextOpen: boolean, meta: { trigger: "user_click" | "user_key"; blockKind: "activity_group" | "single_thinking" }) => void;
 }
 
 /**
@@ -382,6 +152,7 @@ export interface CompactTraceViewportProps {
 export const CompactTraceViewport = memo(function CompactTraceViewport({
   mode, row: sourceRow, groupActive, turnStartedAt, turnWorking = false, isVisible = true,
   onOpenFile, renderThinkingBody, renderExtras, headerBtnClassName = "", viewportClassName = "",
+  traceScopeKey, traceSurface, open: controlledOpen, onOpenChange,
 }: CompactTraceViewportProps) {
   const [row, elapsedSec] = useTraceClock(sourceRow, groupActive, isVisible, turnStartedAt);
   const source = useMemo<TurnEntry[]>(() => {
@@ -409,34 +180,32 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
   const classified = useMemo(() => entries.map(classifyTraceEntry), [entries]);
   const entryById = useMemo(() => new Map(entries.map((e) => [e.id, e])), [entries]);
 
-  // The fixed-height stream opens while active or awaiting a reply. Grouped steps honor defaultOpen.
-  const [open, setOpen] = useState<boolean>(() =>
-    mode === "deepseek"
-      ? Boolean(groupActive || turnWorking || row.defaultOpen || !row.hasFollowingAssistant)
-      : Boolean(row.defaultOpen),
-  );
-  const userToggledRef = useRef(false);
-
-  useEffect(() => {
-    setOpen((prev) => resolveNextCompactTraceOpen({
-      mode, prevOpen: prev, userToggled: userToggledRef.current, groupActive, turnWorking,
-      defaultOpen: Boolean(row.defaultOpen), hasFollowingAssistant: Boolean(row.hasFollowingAssistant),
-    }));
-  }, [groupActive, mode, row.defaultOpen, row.hasFollowingAssistant, turnWorking]);
-
+  const effectiveScope = traceScopeKey ?? (row.id.startsWith("asst-trace-") ? "assistant" : "");
+  const effectiveSurface: TraceCollapseSurface = traceSurface ?? (row.id.startsWith("asst-trace-") ? "assistant" : "agent_chat");
+  const isSinglePureThinkingEarly = mode === "deepseek" && row.tools.length === 0 && classified.length === 1 && classified[0]?.kind === "thinking";
+  const promotedThinkingLookup = useMemo(() => {
+    const ids = row.id.startsWith("group:") ? [row.id.slice(6)] : [];
+    for (const en of row.entries ?? []) if (en.kind === "thinking" && !ids.includes(en.id)) ids.push(en.id);
+    return ids.length > 0 ? { blockKind: "thinking" as const, blockIds: ids } : undefined;
+  }, [row.entries, row.id]);
+  const openCtrl = usePersistentTraceOpen({
+    scopeKey: effectiveScope, blockKind: "activity_group", blockId: row.id, fallbackLookup: promotedThinkingLookup,
+    surface: effectiveSurface, mode, controlledOpen, active: !isSinglePureThinkingEarly,
+    onControlledOpenChange: onOpenChange ? (next, trigger) => onOpenChange(next, { trigger, blockKind: "activity_group" }) : undefined,
+    defaultInitialOpen: resolveCompactTraceInitialOpen({ mode, groupActive, turnWorking, defaultOpen: Boolean(row.defaultOpen), hasFollowingAssistant: Boolean(row.hasFollowingAssistant) }),
+    resolveAutoNext: (prevOpen, userToggled) => resolveNextCompactTraceOpen({ mode, prevOpen, userToggled, groupActive, turnWorking, defaultOpen: Boolean(row.defaultOpen), hasFollowingAssistant: Boolean(row.hasFollowingAssistant) }),
+  });
+  const open = openCtrl.open;
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() => new Set());
-
-  const [singleDetailOpen, setSingleDetailOpen] = useState<boolean>(() =>
-    Boolean(!groupActive && !turnWorking && row.defaultOpen && !row.hasFollowingAssistant),
-  );
-  const singleUserToggledRef = useRef(false);
-
-  useEffect(() => {
-    setSingleDetailOpen((prev) => resolveNextSingleThinkingDetailOpen({
-      prevOpen: prev, userToggled: singleUserToggledRef.current, groupActive, turnWorking,
-      defaultOpen: Boolean(row.defaultOpen), hasFollowingAssistant: Boolean(row.hasFollowingAssistant),
-    }));
-  }, [groupActive, row.defaultOpen, row.hasFollowingAssistant, turnWorking]);
+  const singleCtrl = usePersistentTraceOpen({
+    scopeKey: effectiveScope, blockKind: "single_thinking", blockId: row.id, fallbackLookup: promotedThinkingLookup,
+    surface: effectiveSurface, mode, controlledOpen, active: isSinglePureThinkingEarly,
+    onControlledOpenChange: onOpenChange ? (next, trigger) => onOpenChange(next, { trigger, blockKind: "single_thinking" }) : undefined,
+    mirrorOnManualToggle: (next) => (!next ? [{ blockKind: "activity_group", blockId: row.id, open: false }] : []),
+    defaultInitialOpen: resolveSingleThinkingDetailInitialOpen({ groupActive, turnWorking, defaultOpen: Boolean(row.defaultOpen), hasFollowingAssistant: Boolean(row.hasFollowingAssistant) }),
+    resolveAutoNext: (prevOpen, userToggled) => resolveNextSingleThinkingDetailOpen({ prevOpen, userToggled, groupActive, turnWorking, defaultOpen: Boolean(row.defaultOpen), hasFollowingAssistant: Boolean(row.hasFollowingAssistant) }),
+  });
+  const singleDetailOpen = singleCtrl.open;
 
   // Smart auto-follow scroll + soft top/bottom fade masks for the fixed-height compact viewport.
   // Combines inline maxHeight (frame-0 clamp), dynamic CSS-ready settle, and ResizeObserver so
@@ -550,10 +319,6 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
   );
   const hasSuppressedPlanning = streamView.visibleEntries.length < classified.length;
 
-  const isSinglePureThinkingEarly =
-    row.tools.length === 0 &&
-    classified.length === 1 &&
-    classified[0]?.kind === "thinking";
   const traceViewportOpen = isSinglePureThinkingEarly ? singleDetailOpen : open;
 
   const lastEntryFingerprint = useMemo(() => {
@@ -644,10 +409,8 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
             className={`ctv-t3-bar${groupActive ? " is-live" : ""}${row.failedCount > 0 ? " is-error" : ""}`}
             data-testid="compact-trace-t3-bar"
             aria-expanded={open}
-            onClick={() => {
-              userToggledRef.current = true;
-              setOpen((v) => !v);
-            }}
+            onKeyDown={openCtrl.onKeyDown}
+            onClick={(e) => { openCtrl.toggle(e); }}
           >
             <span className="ctv-t3-ic" data-icon-kind={lastT3Icon} aria-hidden="true">
               {groupActive ? (
@@ -660,6 +423,7 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
               {barTitle}
             </span>
             <span className="ctv-t3-count mono num">{stepCount} 步</span>
+            {!open && row.failedCount > 0 ? <span className="ctv-ds-err-pill" data-testid="compact-trace-collapsed-error">{row.failedCount} 处异常</span> : null}
             {t3FilePills.length > 0 ? (
               <span className="ctv-t3-pills">
                 {t3FilePills.map((pill) => (
@@ -721,7 +485,6 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
                         <span className="ctv-ds-summary">{displaySummary}</span>
                       </>
                     ) : null}
-                    {item.running || isLiveThinking ? <span className="ctv-ds-row-live-dot" aria-hidden="true" /> : null}
                     <ChevronRight size={12} className={`ctv-t3-chev${isItemOpen ? " is-open" : ""}`} aria-hidden="true" />
                   </button>
                   {isItemOpen && rawEntry ? (
@@ -760,9 +523,23 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
   const latestActivityIcon: TraceActionIconKind = row.activeStep
     ? classifyTraceEntry({ kind: "tool", id: row.activeStep.id, step: row.activeStep, ts: row.activeStep.ts }).iconKind
     : groupActive ? "thinking" : (lastCalledTool?.iconKind ?? streamView.visibleEntries[streamView.visibleEntries.length - 1]?.iconKind ?? "thinking");
-  const minimalSettledLead = !groupActive && row.tools.length > 0 && !/^已执行\s+\d+\s+个步骤/.test(dsHeader.leadText)
+  // The footer counts the chronology (including notes); the title describes what
+  // happened. Never put two differently defined "step" counters in the same line.
+  const personalSummary = !groupActive && row.id.startsWith("asst-trace-") && row.tools.length > 0;
+  const minimalSettledLead = !groupActive && row.tools.length > 0
     ? buildMinimalSettledSummary(row.tools.map((t) => classifyMinimalTraceAction(t.name, t.category)), { thoughtCount: row.thoughts.length, failedCount: row.failedCount })
     : dsHeader.leadText;
+  const assistantActivity = personalSummary
+    ? row.failedCount ? "执行遇到问题"
+      : row.tools.length === 1 && lastCalledTool ? lastCalledTool.verb
+      : classified.some(c => c.iconKind === "shell") ? "命令与工具记录" : "工具调用记录"
+    : "";
+  const activityBreakdown = personalSummary ? [
+    "工具：" + row.headline,
+    row.thoughts.length ? `思考 ${row.thoughts.length} 段` : "",
+    row.notes?.length ? `说明 ${row.notes.length} 条` : "",
+    minimalSettledLead,
+  ].filter(Boolean).join(" · ") : undefined;
 
   // Single pure-thinking turn (live OR settled): render ONE breathable single-line disclosure row
   // (never 3 stacked Header + Viewport + Footer rows), expanding directly into the thought body on click.
@@ -797,11 +574,11 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
             data-testid="compact-trace-deepseek-header"
             aria-expanded={singleExpandable ? singleDetailOpen : undefined}
             disabled={!singleExpandable}
-            onClick={() => {
+            onKeyDown={singleCtrl.onKeyDown}
+            onClick={(e) => {
               if (!singleExpandable) return;
-              singleUserToggledRef.current = true;
-              userToggledRef.current = true;
-              setSingleDetailOpen((v) => !v);
+              const next = singleCtrl.toggle(e);
+              if (!next) openCtrl.setManualOpen(false);
             }}
           >
             <span className="ctv-ds-head-ic is-thinking" aria-hidden="true"><Brain size={14} /></span>
@@ -812,7 +589,7 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
                 {singleDurationLabel}
               </span>
             ) : null}
-            {groupActive ? <span className="ctv-ds-row-live-dot" aria-hidden="true" /> : null}
+            {groupActive && singleDurationLabel && singleExpandable ? <span className="ctv-ds-row-live-dot" aria-hidden="true" /> : null}
             {singleExpandable ? <ChevronRight size={13} className={`ctv-ds-head-chev is-trailing${singleDetailOpen ? " is-open" : ""}`} aria-hidden="true" /> : null}
           </button>
         </div>
@@ -851,17 +628,15 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
           className={`ctv-ds-head-btn is-unified-head${settledCollapsed ? " is-settled-trigger" : ""}${groupActive ? " is-live-head" : ""}${isPureThinking ? " is-thinking-head" : ""}${headerBtnClassName ? ` ${headerBtnClassName}` : ""}`}
           data-testid="compact-trace-deepseek-header"
           aria-expanded={open}
-          title={streamView.suppressedPlanningNote || undefined}
-          onClick={() => {
-            userToggledRef.current = true;
-            setOpen((v) => !v);
-          }}
+          title={streamView.suppressedPlanningNote || activityBreakdown}
+          onKeyDown={openCtrl.onKeyDown}
+          onClick={(e) => { openCtrl.toggle(e); }}
         >
           <span className={`ctv-ds-head-ic${dsFooter.phaseKind === "error" ? " is-error" : ""}`} data-icon-kind={latestActivityIcon} aria-hidden="true">
             {settledCollapsed && hasOnlyNotes ? <Info size={13} /> : <TraceActionIcon kind={latestActivityIcon} size={13} />}
           </span>
           <TraceShimmerText active={groupActive} className={`ctv-ds-head-lead${isPureThinking ? " is-thinking" : ""}`}>
-            {settledCollapsed ? minimalSettledLead : dsHeader.leadText}
+            {assistantActivity || (settledCollapsed ? minimalSettledLead : dsHeader.leadText)}
           </TraceShimmerText>
           {!settledCollapsed && streamView.headerSnippet ? (
             <>
@@ -884,6 +659,7 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
               dsFooter.text
             )}
           </span>
+          {groupActive && !open && row.failedCount > 0 ? <span className="ctv-ds-err-pill" data-testid="compact-trace-collapsed-error">{row.failedCount} 处异常</span> : null}
           {groupActive ? <span className="ctv-ds-row-live-dot" aria-hidden="true" /> : null}
           {open ? (
             <ChevronDown size={13} className="ctv-ds-head-chev is-trailing is-open" aria-hidden="true" />
@@ -964,7 +740,6 @@ export const CompactTraceViewport = memo(function CompactTraceViewport({
                         异常
                       </span>
                     ) : null}
-                    {rowRunning ? <span className="ctv-ds-row-live-dot" aria-hidden="true" /> : null}
                     <ChevronRight
                       size={12}
                       className={`ctv-ds-row-chev${isItemOpen ? " is-open" : ""}`}

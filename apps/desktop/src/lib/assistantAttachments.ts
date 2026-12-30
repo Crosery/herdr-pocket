@@ -1,8 +1,10 @@
 import {
   ASSISTANT_ATTACHMENT_LIMITS,
+  validateAssistantUserText,
   type AssistantImageUploadInput,
   type AssistantItemAttachment,
 } from "@herdr-pocket/protocol";
+export { validateAssistantUserText };
 import { dropKindOf, mediaTypeFor, sniffRasterImageMime, type StagedAttachment } from "./dropPreview";
 import type { WorkspaceDragItem } from "./fileDrag";
 export {

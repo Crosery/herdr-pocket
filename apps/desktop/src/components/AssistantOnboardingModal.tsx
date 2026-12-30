@@ -1,4 +1,6 @@
-import { CompanionTourOffer } from "./CompanionTourOffer";
+import { GuideIntro, GuideRail, PhoneCue } from "./AssistantOnboardingChrome";
+import { isMockServer } from "../lib/mock";
+import "../styles/assistant-topbar-and-onboarding.css";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
@@ -294,14 +296,13 @@ export function AssistantOnboardingModal({
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [finishing, setFinishing] = useState(false);
   const prevOpenRef = useRef(false);
-  const [offerPhone, setOfferPhone] = useState(false);
+  const demo = settingsStore.use((s) => isMockServer(s.server));
 
   // Reset draft cleanly whenever modal opens.
   useEffect(() => {
     const justOpened = open && !prevOpenRef.current;
     prevOpenRef.current = open;
     if (!justOpened) return;
-    setOfferPhone(false);
 
     if (!cfgLoaded) void loadAssistantConfig();
     setStep("engine");
@@ -592,7 +593,7 @@ export function AssistantOnboardingModal({
       if (!wasLegacy) await patchOnboardingLifecycle({ status: "skipped", lastStep: step });
       const isLegacyNow = wasLegacy || liveStore.get().lifecycleLegacyFallback;
       if (settingsStore.get().tutorialStatus === 0) await setTutorialStatus(1).catch(() => {});
-      toast(isLegacyNow ? LEGACY_RELAY_ONBOARDING_LOCAL_TOAST : "已跳过，随时可在助理菜单「使用引导」重新打开");
+      if (isLegacyNow) toast(LEGACY_RELAY_ONBOARDING_LOCAL_TOAST);
       closeAssistantOnboardingModal();
       onClose();
     } catch (e) {
@@ -625,7 +626,6 @@ export function AssistantOnboardingModal({
       if (onEnterAssistant) onEnterAssistant();
       else setWorkbenchMode("assistant");
       if (legacyToast) toast(LEGACY_RELAY_ONBOARDING_LOCAL_TOAST);
-      setOfferPhone(true);
       closeAssistantOnboardingModal();
       onClose();
     };
@@ -738,22 +738,11 @@ export function AssistantOnboardingModal({
     }
   };
 
-  if (!open && offerPhone) return <CompanionTourOffer dismiss={() => setOfferPhone(false)} />;
-  const currentIdx = Math.max(0, MINIMAL_ONBOARDING_STEPS.indexOf(step));
-  const step1Title =
-    activeChoice?.ready
-      ? "助理已就绪"
-      : scanningHarnesses && !scanDone
-        ? "正在准备助理"
-        : "选择助理引擎";
-  const step1Subtitle =
-    activeChoice?.ready
-      ? activeChoice.mode === "acp"
-        ? "已为你选好常用的智能体，直接点下一步即可开始。"
-        : "已为你选好可用的云端模型，直接点下一步即可开始。"
-      : scanningHarnesses && !scanDone
-        ? "正在检测本机可用智能体…"
-        : "暂未检测到就绪引擎，可添加云端模型或稍后再说。";
+  const ready = Boolean(activeChoice?.ready);
+  const addingModel = altsOpen && showQuickAddCloud;
+  const enginePage = step === "engine";
+  // On first entry keep appearance on the portrait, not beside the primary action.
+  const firstLook = enginePage && mode === "auto" && maxVisitedIdx === 0 && (demo || !ready);
 
   return (
     <PocketModal
@@ -763,11 +752,14 @@ export function AssistantOnboardingModal({
           void handleSkipOrClose();
         }
       }}
-      title="助理初始化引导"
-      subtitle="极简快速启用你的私人助理"
+      title="助理使用引导"
+      subtitle={demo ? "在本地体验助理" : "选择回复方式和助理形象"}
       width={MINIMAL_ONBOARDING_MODAL_WIDTH_PX}
       hideHeader
-      onOpenAutoFocus={(e) => e.preventDefault()}
+      onOpenAutoFocus={(event) => {
+        event.preventDefault();
+        if (event.target instanceof HTMLElement) event.target.focus({ preventScroll: true });
+      }}
       className="v3-asst-onb-modal"
       overlayClassName="v3-asst-onb-overlay"
     >
@@ -775,53 +767,30 @@ export function AssistantOnboardingModal({
         className="v3-asst-onb-shell"
         data-testid="assistant-onboarding-modal"
         data-step={step}
+        data-setup={demo ? "demo" : ready ? "ready" : "choose"}
       >
-        {/* Minimal top bar: 2 progress bars + quiet skip/close link */}
-        <div className="v3-asst-onb-topbar">
-          <div className="v3-asst-onb-progress" role="tablist" aria-label="引导步骤">
-            {MINIMAL_ONBOARDING_STEPS.map((stepId, idx) => {
-              const isCurrent = stepId === step;
-              const isOn = idx <= currentIdx;
-              const isVisited = idx <= maxVisitedIdx;
-              const label = stepId === "engine" ? "步骤 1：推荐引擎与自动容灾" : "步骤 2：选择形象";
-              return (
-                <button
-                  key={stepId}
-                  type="button"
-                  role="tab"
-                  aria-selected={isCurrent}
-                  aria-label={label}
-                  disabled={!isVisited}
-                  data-testid={`onb-progress-${stepId}`}
-                  className={`v3-asst-onb-pill${isOn ? " is-current" : ""}`}
-                  onClick={() => {
-                    if (isVisited) goToStep(stepId);
-                  }}
-                />
-              );
-            })}
-          </div>
-          <button
-            type="button"
-            className="v3-asst-onb-skip-link"
-            data-testid="onb-skip-btn"
-            disabled={skipping}
-            onClick={() => void handleSkipOrClose()}
-          >
-            {mode === "manual" ? "关闭" : skipping ? "处理中…" : "稍后再说"}
-          </button>
-        </div>
-
-        {/* Central minimal body */}
-        <div className="v3-asst-onb-body">
-          {step === "engine" ? (
+        <GuideRail
+          step={step}
+          lastVisited={maxVisitedIdx}
+          demo={demo}
+          manual={mode === "manual"}
+          introPortrait={firstLook ? assetUrl(selectedCharacter.previewAsset) : undefined}
+          skipping={skipping}
+          onStep={goToStep}
+          onSkip={() => void handleSkipOrClose()}
+        />
+        <div className="v3-asst-onb-body" key={step}>
+          {enginePage ? (
             <div className="v3-asst-onb-step is-minimal-engine" data-testid="onb-step-engine">
-              <div className="v3-asst-onb-heading">
-                <h2>{step1Title}</h2>
-                <p>{step1Subtitle}</p>
-              </div>
-
-              {/* Single clean unified engine card + inline expandable list (zero stacked cards) */}
+              <GuideIntro
+                demo={demo}
+                ready={ready}
+                scanning={scanningHarnesses && !scanDone}
+                online={onlineHosts.length > 0}
+                choosing={Boolean(activeChoice)}
+              />
+              {!demo && (
+                <>
               <div className="v3-onb-engine-frame" data-testid="onb-recommended-card">
                 {activeChoice ? (
                   <div className="v3-onb-rec-row">
@@ -841,35 +810,27 @@ export function AssistantOnboardingModal({
                         {activeChoice.modelLabel} · {activeChoice.statusText}
                       </div>
                     </div>
-                    <button
-                      type="button"
+                    <PocketButton
+                      variant={ready || altsOpen ? "ghost" : "primary"}
+                      size="sm"
                       className={`v3-onb-swap-btn${altsOpen ? " is-open" : ""}`}
                       data-testid="onb-swap-btn"
                       aria-expanded={altsOpen}
                       aria-controls="onb-engine-drawer"
                       onClick={() => setAltsOpen((prev) => !prev)}
                     >
-                      <span>更换</span>
+                      <span>{ready || altsOpen ? "更换" : "选择模型"}</span>
                       <ChevronDown
                         size={13}
                         className={`v3-onb-swap-caret${altsOpen ? " is-open" : ""}`}
                         aria-hidden="true"
                       />
-                    </button>
+                    </PocketButton>
                   </div>
                 ) : (
                   <div className="v3-onb-empty-row" data-testid="onb-zero-engine-card">
-                    <div className="v3-onb-rec-copy">
-                      <strong>
-                        {scanningHarnesses ? "正在检测本机可用智能体…" : "暂未检测到就绪引擎"}
-                      </strong>
-                      <span className="v3-onb-rec-meta">
-                        {onlineHosts.length > 0
-                          ? "可在电脑登录常用智能体后点重新检测，或直接添加云端模型。"
-                          : "当前没有在线电脑，可直接添加云端模型立即对话。"}
-                      </span>
-                    </div>
-                    <div className="v3-onb-empty-actions">
+                    {!addingModel && (
+                      <div className="v3-onb-empty-actions">
                       {onlineHosts.length > 0 ? (
                         <PocketButton
                           size="sm"
@@ -884,7 +845,7 @@ export function AssistantOnboardingModal({
                       ) : null}
                       <PocketButton
                         size="sm"
-                        variant="soft"
+                        variant="primary"
                         data-testid="onb-add-cloud-btn"
                         onClick={() => {
                           setAltsOpen(true);
@@ -894,7 +855,8 @@ export function AssistantOnboardingModal({
                         <Plus size={12.5} />
                         <span>添加云端模型</span>
                       </PocketButton>
-                    </div>
+                      </div>
+                    )}
                   </div>
                 )}
 
@@ -904,6 +866,7 @@ export function AssistantOnboardingModal({
                   className={`v3-onb-alt-drawer${altsOpen ? " is-open" : ""}`}
                   data-testid="onb-engine-drawer"
                   aria-hidden={!altsOpen}
+                  inert={!altsOpen}
                 >
                   <div className="v3-onb-alt-drawer-inner">
                     {onlineHosts.length > 1 ? (
@@ -1000,9 +963,12 @@ export function AssistantOnboardingModal({
                           <button
                             type="button"
                             className="v3-onb-text-action"
-                            onClick={() => setShowQuickAddCloud(false)}
+                            onClick={() => {
+                              setShowQuickAddCloud(false);
+                              if (!activeChoice) setAltsOpen(false);
+                            }}
                           >
-                            返回引擎列表
+                            返回
                           </button>
                         </div>
                         <div className="v3-asst-onb-form-grid">
@@ -1068,7 +1034,7 @@ export function AssistantOnboardingModal({
                           </PocketButton>
                           <PocketButton
                             size="sm"
-                            variant="soft"
+                            variant="primary"
                             disabled={provSaving || provTesting}
                             onClick={() => void handleSaveQuickProvider()}
                           >
@@ -1082,8 +1048,8 @@ export function AssistantOnboardingModal({
                 </div>
               </div>
 
-              {/* Default-ON, toggleable Auto failover row */}
-              <div className="v3-onb-auto-row" data-testid="onb-auto-failover-row">
+              {activeChoice && !addingModel && (
+                <div className="v3-onb-auto-row" data-testid="onb-auto-failover-row">
                 <div className="v3-onb-auto-copy">
                   <div className="v3-onb-auto-title-line">
                     <strong>自动容灾切换</strong>
@@ -1104,12 +1070,15 @@ export function AssistantOnboardingModal({
                   data-testid="onb-auto-failover-switch"
                 />
               </div>
+              )}
+                </>
+              )}
             </div>
           ) : (
             <div className="v3-asst-onb-step is-minimal-identity" data-testid="onb-step-identity">
               <div className="v3-asst-onb-heading">
                 <h2>选个形象</h2>
-                <p>全部为纯白底动态头像，选中后全端同步。</p>
+                <p>名字和头像以后也能改。</p>
               </div>
 
               <div className="v3-onb-identity-preview">
@@ -1207,7 +1176,7 @@ export function AssistantOnboardingModal({
                       <span>自定义动态形象工坊</span>
                     </span>
                     <span className="v3-asst-onb-diy-desc">
-                      默认关闭，开启后可自由搭配纯白底 2.5D 动态形象
+                      调整配色、配饰和眼神跟随
                     </span>
                   </div>
                   <PocketSwitch
@@ -1292,46 +1261,63 @@ export function AssistantOnboardingModal({
           )}
         </div>
 
-        {/* Clean sticky footer */}
-        <div className="v3-asst-onb-footer">
-          <div className="v3-asst-onb-footer-left">
-            {step === "engine" ? (
-              <span className="v3-onb-foot-hint">随时可在输入框底部修改</span>
-            ) : (
-              <PocketButton
-                variant="ghost"
-                disabled={finishing}
-                data-testid="onb-back-btn"
-                onClick={() => goToStep("engine")}
-              >
-                <ArrowLeft size={14} />
-                <span>上一步</span>
-              </PocketButton>
-            )}
+        {(!firstLook || demo) && (
+          <div className="v3-asst-onb-footer">
+            <div className="v3-asst-onb-footer-left">
+              {enginePage ? (
+                !addingModel && <PhoneCue />
+              ) : (
+                <PocketButton
+                  variant="ghost"
+                  disabled={finishing}
+                  data-testid="onb-back-btn"
+                  onClick={() => goToStep("engine")}
+                >
+                  <ArrowLeft size={14} />
+                  <span>上一步</span>
+                </PocketButton>
+              )}
+            </div>
+            <div className="v3-asst-onb-footer-right">
+              {step === "engine" ? (
+                <>
+                  {!firstLook && (
+                    <PocketButton
+                      variant={!demo && ready && !addingModel ? "primary" : "ghost"}
+                      data-testid="onb-next-btn"
+                      onClick={() => goToStep("identity")}
+                    >
+                      <span>{ready && !demo ? "下一步" : "选个形象"}</span>
+                      <ArrowRight size={14} />
+                    </PocketButton>
+                  )}
+                  {demo && (
+                    <PocketButton
+                      data-testid="onb-demo-chat"
+                      onClick={() => {
+                        onClose();
+                        if (onEnterAssistant) onEnterAssistant();
+                        else setWorkbenchMode("assistant");
+                      }}
+                    >
+                      去对话
+                    </PocketButton>
+                  )}
+                </>
+              ) : (
+                <PocketButton
+                  variant="primary"
+                  disabled={finishing}
+                  data-testid="onb-finish-btn"
+                  onClick={() => void handleFinish()}
+                >
+                  {finishing ? <Loader2 size={14} className="pk-spin" /> : <Check size={14} />}
+                  <span>{finishing ? "正在保存…" : ready || demo ? "开始对话" : "保存形象"}</span>
+                </PocketButton>
+              )}
+            </div>
           </div>
-          <div className="v3-asst-onb-footer-right">
-            {step === "engine" ? (
-              <PocketButton
-                variant="primary"
-                data-testid="onb-next-btn"
-                onClick={() => goToStep("identity")}
-              >
-                <span>下一步</span>
-                <ArrowRight size={14} />
-              </PocketButton>
-            ) : (
-              <PocketButton
-                variant="primary"
-                disabled={finishing}
-                data-testid="onb-finish-btn"
-                onClick={() => void handleFinish()}
-              >
-                {finishing ? <Loader2 size={14} className="pk-spin" /> : <Check size={14} />}
-                <span>{finishing ? "正在保存…" : "开始对话"}</span>
-              </PocketButton>
-            )}
-          </div>
-        </div>
+        )}
       </div>
       {open && liveDiyEnabled && liveDiyStudioOpen ? (
         <LiveAvatarDiyModal open={liveDiyStudioOpen} onOpenChange={handleLiveStudioOpenChange} />

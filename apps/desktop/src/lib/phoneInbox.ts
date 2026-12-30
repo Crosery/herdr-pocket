@@ -1,4 +1,4 @@
-import type { TeaDecryptedMessage, TeaRoomSummary } from "@herdr-pocket/protocol";
+import { samePhoneTeamIdentity, type PhoneTeamIdentity, type PhoneTeamSummary, type TeaDecryptedMessage, type TeaRoomSummary } from "@herdr-pocket/protocol";
 import type { AssistantPhoneAccount, AssistantPhoneThread } from "./assistantPhoneTypes";
 import type { InboxFilter } from "./phoneNavigation";
 import type { UpstreamFeedItem } from "./taskBoardStore";
@@ -11,6 +11,7 @@ export function briefKey({ source, item }: Brief) {
 export type InboxRow = { key: string; at?: number } & (
   | { kind: "social"; thread: AssistantPhoneThread }
   | { kind: "partners"; room: TeaRoomSummary; preview: string; avatarId?: string; unread: number }
+  | { kind: "team"; room: PhoneTeamSummary }
   | { kind: "updates"; brief: Brief }
 );
 
@@ -52,8 +53,15 @@ export function threadAccount(thread: AssistantPhoneThread, accounts: readonly A
 
 export function mergePhoneInbox(
   filter: InboxFilter, threads: readonly AssistantPhoneThread[], partners: PartnerInbox | null, briefs: readonly Brief[],
+  rooms: readonly PhoneTeamSummary[] = [], self?: PhoneTeamIdentity,
 ): InboxRow[] {
   const rows: InboxRow[] = [];
+  if (self && (filter === "all" || filter === "team")) {
+    for (const room of rooms) {
+      if (!room.members.some(m => samePhoneTeamIdentity(m, self))) continue;
+      rows.push({ kind: "team", key: "team:" + room.roomId, at: room.updatedAt, room });
+    }
+  }
   if (filter === "all" || filter === "social") {
     for (const thread of threads) {
       rows.push({ kind: "social", key: "thread:" + thread.id, at: thread.lastMessageAt, thread });

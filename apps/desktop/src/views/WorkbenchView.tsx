@@ -22,6 +22,7 @@ import {
   type RpcResult,
 } from "@herdr-pocket/protocol";
 import "../styles/file-editor.css";
+import "../styles/space-close.css";
 import { EmptyState, PocketButton, PocketInput, PocketModal, PocketSelect, overlayStore, useToast } from "../components/PocketUI";
 import { PocketAudioPlayer, PocketVideoPlayer } from "../components/PocketMediaPlayer";
 import { probeLocalMediaHttpStatus, shouldFallbackFromLocalMediaError } from "../lib/mediaPlayerController";
@@ -58,6 +59,7 @@ import {
   type BrowserSearchEngine,
 } from "../lib/browserUx";
 import { RichMarkdown } from "../lib/markdown";
+import { RemoteLinkScope } from "../lib/inAppLinkRouter";
 import { detectCodeLanguage, tokenizeCodeLines } from "../lib/syntaxHighlight";
 import { VirtualizedCodeViewer } from "../components/VirtualizedCodeViewer";
 import {
@@ -70,6 +72,7 @@ import { formatIsolatedHtmlSurfaceId, IsolatedHtmlPreviewStage } from "../compon
 import { PaneFindBar } from "../components/PaneFindBar";
 import { FileTypeIcon } from "../components/FileTypeIcon";
 import { copyToClipboard, detectPlatform, isTauri, openExternalUrl } from "../lib/bridge";
+import { assertFullFileReadViewerEpoch, buildConditionalFileReadParams, getCachedFullFileRead, getFullFileReadViewerEpoch, resolveConditionalFileReadResult } from "../lib/fullFileReadCache";
 import {
   buildSafeSearchMatcher,
   DEFAULT_PANE_FIND_OPTIONS,
@@ -193,6 +196,7 @@ import {
 import { dirtyFilePanesStore, setDirtyFilePaneState, type DirtyFilePaneEntry } from "../shell/dirtyFilePanes";
 import { fileAbsPath, normalizeFilePath } from "../shell/fileTabDedupe";
 export { dirtyFilePanesStore, setDirtyFilePaneState, type DirtyFilePaneEntry };
+import { isStillReferenced } from "../shell/browserSpaceLifecycle";
 import { openFileTab, openSettingsFrame, openWebTab, shellStore, updateResolvedFilePanePath } from "../shell/shellStore";
 import { useWindowHidden } from "../lib/layout";
 import { endWorkspaceDrag, startWorkspaceDrag } from "../lib/fileDrag";
@@ -3636,11 +3640,11 @@ export function FileViewer({ tab, agent, embedded = false, active = true, onHead
       setProgressiveImageSrc(cachedHi);
       return;
     }
-    if (cachedChat) {
-      setProgressiveImageSrc(cachedChat);
-    } else {
-      setProgressiveImageSrc(null);
+    if (cachedChat || getCachedFullFileRead(agentDeviceId, tab.path, undefined, { deviceId: agentDeviceId, agentKey, cwd: agentCwd })) {
+      if (cachedChat) setProgressiveImageSrc(cachedChat);
+      return;
     }
+    setProgressiveImageSrc(null);
     let alive = true;
     const req = loadCachedChatThumbnail({
       deviceId: agentDeviceId,
@@ -3769,16 +3773,16 @@ export function FileViewer({ tab, agent, embedded = false, active = true, onHead
         const encOpt = chunkEncoding ? { encoding: chunkEncoding } : {};
         if (!readDeviceId) throw new Error("这个文件所在的 Agent 已经不在了。");
         const primaryPath = curAgent ? tab.path : tab.absPath || tab.path;
+        const fileScope = { deviceId: readDeviceId, agentKey: curAgent?.key, cwd: curAgent?.cwd, spaceId: curAgent?.spaceId, viewerEpoch: getFullFileReadViewerEpoch() };
+        const condOpt = buildConditionalFileReadParams(readDeviceId, primaryPath, offset, chunkEncoding, fileScope);
         try {
-          return rememberChunkEncoding(
-            await rpcCall(readDeviceId, "files.read", {
-              ...(curAgent ? { agent: curAgent.key } : {}),
-              path: primaryPath,
-              offset,
-              maxBytes,
-              ...encOpt,
-            }),
-          );
+          const rawSlice = await rpcCall(readDeviceId, "files.read", { ...(curAgent ? { agent: curAgent.key } : {}), path: primaryPath, offset, maxBytes, ...encOpt, ...condOpt });
+          const resolved = resolveConditionalFileReadResult(readDeviceId, primaryPath, offset, chunkEncoding, rawSlice, fileScope);
+          if (resolved.retry) {
+            const fresh = await rpcCall(readDeviceId, "files.read", { ...(curAgent ? { agent: curAgent.key } : {}), path: primaryPath, offset, maxBytes, ...encOpt });
+            return rememberChunkEncoding(resolveConditionalFileReadResult(readDeviceId, primaryPath, offset, chunkEncoding, fresh, fileScope));
+          }
+          return rememberChunkEncoding(resolved);
         } catch (rpcErr) {
           if (offset === 0 && isDirectoryReadError(rpcErr)) {
             return listDirAsReadResult(primaryPath);
@@ -3790,15 +3794,15 @@ export function FileViewer({ tab, agent, embedded = false, active = true, onHead
             tab.absPath !== primaryPath
           ) {
             try {
-              return rememberChunkEncoding(
-                await rpcCall(readDeviceId, "files.read", {
-                  ...(curAgent ? { agent: curAgent.key } : {}),
-                  path: tab.absPath,
-                  offset,
-                  maxBytes,
-                  ...encOpt,
-                }),
-              );
+              const absSlice = await rpcCall(readDeviceId, "files.read", {
+                ...(curAgent ? { agent: curAgent.key } : {}),
+                path: tab.absPath,
+                offset,
+                maxBytes,
+                ...encOpt,
+              });
+              assertFullFileReadViewerEpoch(fileScope.viewerEpoch);
+              return rememberChunkEncoding(absSlice);
             } catch (absErr) {
               if (isDirectoryReadError(absErr)) {
                 return listDirAsReadResult(tab.absPath);
@@ -4646,10 +4650,27 @@ export function FileViewer({ tab, agent, embedded = false, active = true, onHead
   }, [agentDisconnected, localStreamUrl, onRebindAgent, read, reloadingConflict, retryRev, tab.path, toast]);
 
   const saveEditNoForce = useCallback(() => saveEdit(false), [saveEdit]);
+  const [editorDocStats, setEditorDocStats] = useState<{ lineCount: number; byteSize: number }>({ lineCount: 0, byteSize: 0 });
+  const draftSnapshotRef = useRef(draft);
+  draftSnapshotRef.current = draft;
+
+  // Seed editor line/byte stats strictly on entering edit mode or switching files (never per keystroke).
+  useEffect(() => {
+    if (!editing) return;
+    const text = draftSnapshotRef.current;
+    let lines = 1;
+    for (let i = 0; i < text.length; i += 1) {
+      if (text.charCodeAt(i) === 10) lines += 1;
+    }
+    setEditorDocStats({ lineCount: lines, byteSize: utf8ByteLength(text) });
+  }, [editing, agent?.key, tab.absPath, tab.path]);
+
+  const draftLineCount = editing ? editorDocStats.lineCount : 0;
+  const draftByteSize = editing ? editorDocStats.byteSize : 0;
 
   useEffect(() => {
     headStateCbRef.current?.({
-      size: fileSize,
+      size: editing ? draftByteSize : fileSize,
       binary: Boolean(data?.binary || (isDirectFetchBinary && fetchedBytes)),
       isMd: isMd && data?.text !== undefined,
       isDir: isDirView,
@@ -4672,6 +4693,7 @@ export function FileViewer({ tab, agent, embedded = false, active = true, onHead
   }, [
     activeHtmlUrl,
     canEdit,
+    draftByteSize,
     fileSize,
     canPreviewText,
     cancelEdit,
@@ -4861,23 +4883,6 @@ export function FileViewer({ tab, agent, embedded = false, active = true, onHead
   ) : null;
 
   const isolatedPreviewInstanceId = useId();
-  const [editorDocStats, setEditorDocStats] = useState<{ lineCount: number; byteSize: number }>({ lineCount: 0, byteSize: 0 });
-  const draftSnapshotRef = useRef(draft);
-  draftSnapshotRef.current = draft;
-
-  // Seed editor line/byte stats strictly on entering edit mode or switching files (never per keystroke).
-  useEffect(() => {
-    if (!editing) return;
-    const text = draftSnapshotRef.current;
-    let lines = 1;
-    for (let i = 0; i < text.length; i += 1) {
-      if (text.charCodeAt(i) === 10) lines += 1;
-    }
-    setEditorDocStats({ lineCount: lines, byteSize: utf8ByteLength(text) });
-  }, [editing, agent?.key, tab.absPath, tab.path]);
-
-  const draftLineCount = editing ? editorDocStats.lineCount : 0;
-  const draftByteSize = editing ? editorDocStats.byteSize : 0;
 
   const remoteDirectMedia = !isLocalOwner && isDirectStreamMedia ? p2pStreamUrl : null;
   const preferredLocalMedia = (isVideoExt || isAudioExt) ? (localHttpMediaUrl || localStreamUrl) : localStreamUrl;
@@ -5166,9 +5171,9 @@ export function FileViewer({ tab, agent, embedded = false, active = true, onHead
               <span>未保存</span>
             </span>
           ) : null}
-          {fileSize != null ? (
+          {!editing && fileSize != null ? (
             <span className="faint num">
-              {formatFileBytes(editing ? draftByteSize : fileSize)}
+              {formatFileBytes(fileSize)}
             </span>
           ) : null}
           {canPreviewText ? (
@@ -5587,17 +5592,12 @@ export function FileViewer({ tab, agent, embedded = false, active = true, onHead
               <span className="viewer-editor-meta mono">
                 {codeLang.toUpperCase()} · {draftLineCount} 行 · {formatFileBytes(draftByteSize)}
               </span>
-              {dirty ? (
-                <span className="file-head-dirty-pill">
-                  <span className="file-head-dirty-dot" aria-hidden="true" />
-                  <span>未保存</span>
-                </span>
-              ) : (
+              {!dirty ? (
                 <span className="viewer-editor-clean-pill">
                   <Check size={11} />
                   <span>已同步</span>
                 </span>
-              )}
+              ) : null}
               <button
                 type="button"
                 className="file-head-btn viewer-editor-copy-btn"
@@ -5671,6 +5671,7 @@ export function FileViewer({ tab, agent, embedded = false, active = true, onHead
               </div>
               {isMd && mdSplitPreview ? (
                 <div className="viewer-editor-split-preview viewer-md" data-testid="md-split-preview-pane">
+                  <RemoteLinkScope visible={active} sessionScopeKey={tab.path} notify={toast} deviceId={isLocalOwner ? undefined : tab.deviceId ?? effectiveRemoteDeviceId ?? ""} agentKey={isLocalOwner ? undefined : agentKey}>
                   <RichMarkdown
                     text={draft}
                     variant="document"
@@ -5678,7 +5679,7 @@ export function FileViewer({ tab, agent, embedded = false, active = true, onHead
                     resolveAssetUrl={resolveMarkdownAssetUrl}
                     loadRelativeAsset={loadMarkdownRelativeAsset}
                     onOpenFile={(target) => void openAgentFileTarget(agent, target)}
-                  />
+                  /></RemoteLinkScope>
                 </div>
               ) : null}
             </div>
@@ -5759,6 +5760,7 @@ export function FileViewer({ tab, agent, embedded = false, active = true, onHead
         ) : parsedSheet ? (
           <PocketDataGrid data={parsedSheet} actions={compactExternalAction} />
         ) : isRichDoc && (preview || !data?.text) && (parsedDoc || (isRtfExt && rtfDocData) || data?.previewHtml) ? (
+          <RemoteLinkScope visible={active} sessionScopeKey={tab.path} notify={toast} deviceId={isLocalOwner ? undefined : tab.deviceId ?? effectiveRemoteDeviceId ?? ""} agentKey={isLocalOwner ? undefined : agentKey}>
           <PocketDocViewer
             doc={isRtfExt ? (rtfDocData ?? parsedDoc) : parsedDoc}
             previewHtml={data?.previewHtml}
@@ -5767,7 +5769,7 @@ export function FileViewer({ tab, agent, embedded = false, active = true, onHead
               isDocxExt ? "Word (.docx)" : isDocExt ? "Word (.doc)" : isOdtExt ? "OpenDocument (.odt)" : "RTF 文档"
             }
             actions={compactExternalAction}
-          />
+          /></RemoteLinkScope>
         ) : isPresentation && parsedSlides ? (
           <PocketPptxViewer data={parsedSlides} actions={compactExternalAction} />
         ) : binaryParseErr && !data?.text ? (
@@ -5814,6 +5816,7 @@ export function FileViewer({ tab, agent, embedded = false, active = true, onHead
               }
             }}
           >
+            <RemoteLinkScope visible={active} sessionScopeKey={tab.path} notify={toast} deviceId={isLocalOwner ? undefined : tab.deviceId ?? effectiveRemoteDeviceId ?? ""} agentKey={isLocalOwner ? undefined : agentKey}>
             <RichMarkdown
               text={text}
               variant="document"
@@ -5821,7 +5824,7 @@ export function FileViewer({ tab, agent, embedded = false, active = true, onHead
               resolveAssetUrl={resolveMarkdownAssetUrl}
               loadRelativeAsset={loadMarkdownRelativeAsset}
               onOpenFile={(target) => void openAgentFileTarget(agent, target)}
-            />
+            /></RemoteLinkScope>
             {viewerFindOpen && mdHighlightRects.length > 0 ? (
               <div
                 aria-hidden="true"
@@ -6623,6 +6626,10 @@ export function WebPane({
       void native
         .browserOpen(tab.id, openUrl, bounds)
         .then(() => {
+          if (!isStillReferenced(tab.id)) {
+            void native.browserClose(tab.id).catch(() => {});
+            return;
+          }
           if (native.cookieImportSupported()) {
             void autoCookieSync.syncTarget({
               target: "native",
@@ -7293,11 +7300,12 @@ export function WebPane({
         <PocketModal
           open={deleteSpaceConfirmOpen}
           onOpenChange={setDeleteSpaceConfirmOpen}
+          overlayClassName="space-close-overlay"
           title="删除浏览器空间"
           width={420}
         >
           <div className="aib-confirm-body">
-            确认删除「{browserSpace?.name || "当前浏览器空间"}」？该空间下的全部标签页将被关闭。
+            确认删除「{browserSpace?.name || "当前浏览器空间"}」？该空间下的全部网页标签页将被关闭，不会影响本地项目文件。
           </div>
           <div className="aib-confirm-actions">
             <PocketButton variant="ghost" onClick={() => setDeleteSpaceConfirmOpen(false)}>

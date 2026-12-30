@@ -38,7 +38,7 @@ pub mod qos;
 mod redact;
 mod relaylog;
 mod resources;
-mod tea_keys; mod traffic_lights;
+mod tea_keys; mod traffic_lights; pub(crate) mod trial_isolation;
 pub mod updater;
 pub mod updater_prune;
 mod voice;
@@ -176,14 +176,11 @@ fn clear_auth(app: tauri::AppHandle) -> Result<(), String> {
 
 /// Same folder as the daemon's `configDir()` in apps/hostd/src/platform.ts.
 pub(crate) fn hostd_config_dir() -> Option<PathBuf> {
-    if let Some(custom) = std::env::var_os("HERDR_POCKET_HOME").filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(custom));
-    }
+    if trial_isolation::is_trial_isolated() { return None; }
+    if let Some(custom) = std::env::var_os("HERDR_POCKET_HOME").filter(|v| !v.is_empty()) { return Some(PathBuf::from(custom)); }
     #[cfg(windows)]
     {
-        let base = std::env::var_os("APPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
+        let base = std::env::var_os("APPDATA").filter(|v| !v.is_empty()).map(PathBuf::from)
             .or_else(|| home_dir().map(|h| h.join("AppData").join("Roaming")));
         return base.map(|dir| dir.join("herdr-pocket"));
     }

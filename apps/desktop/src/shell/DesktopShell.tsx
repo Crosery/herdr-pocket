@@ -1,4 +1,5 @@
 import { canInterruptFocused } from "../lib/interactionScope";
+import { isAgentHiddenBySpaceClose, resolveDesktopAgentSpace, resolveSpawnSpaceTarget, spaceCloseStore } from "./spaceCloseState";
 import { shouldDesktopShellYieldKeyToMonaco } from "../lib/monacoSetup";
 import { installPlainCopyGuard } from "../lib/plainCopyGuard";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
@@ -101,6 +102,8 @@ import {
   isAnyPaneFindOpen,
   pushFocusRestore,
   restoreSavedFocus,
+  buildAgentSearchTarget,
+  isAgentSearchOwner,
   setPendingChatJump,
 } from "../lib/paneFind";
 import {
@@ -112,7 +115,7 @@ import { listCachedSessionEvents, trimSessionEventsCacheForBackground } from "..
 import { releaseInactiveWebglOnHide } from "../lib/terminalWebglPool";
 import { getTerminalThemeSpec, resolveTerminalAppearance } from "../lib/terminalTheme";
 import { canUseChatUi, GROUP_RANK, lastChange, listGroup } from "./agentInfo";
-import { searchCachedConversations } from "./fuzzySearch";
+import { highlightPositionsForQuery, searchCachedConversations } from "./fuzzySearch";
 import {
   buildPaletteAgentEntries,
   PALETTE_TAB_GROUP,
@@ -170,6 +173,7 @@ import {
   type SplitDirection,
 } from "./shellStore";
 import { IS_MAC, matchShortcut } from "./shortcuts";
+import { installBrowserSpaceLifecycle } from "./browserSpaceLifecycle";
 import { installWindowFocusTelemetry } from "../lib/uiTelemetry";
 import { buildHostSpaces } from "./spaceSync";
 import { useModifierHoldHints } from "./useModifierHoldHints";
@@ -697,7 +701,8 @@ const DesktopPaletteHost = memo(function DesktopPaletteHost({
   const showShells = settingsStore.use((s) => s.showShells);
   const theme = settingsStore.use((s) => s.theme);
   const homePage = useClientConfig().browser.homePage;
-  const agents = useMemo(() => allAgents(agentsMap).filter((a) => showShells || !a.isShell), [agentsMap, showShells]);
+  void spaceCloseStore.use((s) => s.entries);
+  const agents = useMemo(() => allAgents(agentsMap).filter((a) => showShells || !a.isShell).filter((a) => !isAgentHiddenBySpaceClose(a, spacesMap[a.deviceId])), [agentsMap, showShells, spacesMap, spaceCloseStore.get().entries]);
   const isDark = theme === "dark" || (theme === "system" && document.documentElement.getAttribute("data-theme") === "dark");
 
   const items = useMemo<PaletteItem[]>(() => {
@@ -1246,6 +1251,7 @@ export const DesktopShell = memo(function DesktopShell({
 
   useModifierHoldHints();
   useEffect(() => startAttentionCenter(), []);
+  useEffect(() => installBrowserSpaceLifecycle(shellStore, tabLeaves), []);
   useEffect(() => installWindowFocusTelemetry(), []);
   useEffect(
     () =>
@@ -1509,32 +1515,21 @@ export const DesktopShell = memo(function DesktopShell({
         return;
       }
 
-      const spaceName = splitTarget
-        ? preferredSpace ??
-          (activeAgent?.deviceId === hostId ? agentSpace(activeAgent) ?? null : null) ??
-          (targetTab?.docHostId === hostId && targetTab.docSpaceName ? targetTab.docSpaceName : null) ??
-          (selHost === hostId ? selSpace : null)
-        : preferredSpace ??
-          (selHost === hostId ? selSpace : null) ??
-          (activeAgent?.deviceId === hostId ? agentSpace(activeAgent) ?? null : null) ??
-          (targetTab?.docHostId === hostId && targetTab.docSpaceName ? targetTab.docSpaceName : null);
-
       const hostSpacesList = liveStore.get().spaces[hostId] ?? [];
-      const matchedKnownSpace = splitTarget
-        ? (targetTab?.docHostId === hostId && targetTab.docSpaceId
-            ? hostSpacesList.find((sp) => sp.id === targetTab.docSpaceId)
-            : undefined) ??
-          (spaceName
-            ? hostSpacesList.find((sp) => sp.name === spaceName)
-            : hostSpacesList.find((sp) => sp.active) ?? hostSpacesList[0])
-        : spaceName
-          ? hostSpacesList.find((sp) => sp.name === spaceName)
-          : hostSpacesList.find((sp) => sp.active) ?? hostSpacesList[0];
+      const targetSpaceKey = targetContent && "spaceKey" in targetContent ? targetContent.spaceKey : null;
+      const spawnResolution = resolveSpawnSpaceTarget({
+        hostId, hostSpacesList, splitTarget: Boolean(splitTarget), preferredSpace, selHost, selSpace, activeAgent, targetTab, targetSpaceKey,
+      });
+      if (spawnResolution.blockedReason !== null) {
+        toast(spawnResolution.blockedReason, true);
+        return;
+      }
+      const { spaceName, matchedSpace: matchedKnownSpace } = spawnResolution;
 
       const folder =
-        (activeAgent?.deviceId === hostId && activeAgent.cwd ? activeAgent.cwd : undefined) ??
+        (activeAgent?.deviceId === hostId && !isAgentHiddenBySpaceClose(activeAgent, hostSpacesList) && activeAgent.cwd ? activeAgent.cwd : undefined) ??
         matchedKnownSpace?.folder ??
-        all.find((a) => a.deviceId === hostId && (!spaceName || (agentSpace(a) ?? "") === spaceName) && a.cwd)?.cwd;
+        all.find((a) => a.deviceId === hostId && !isAgentHiddenBySpaceClose(a, hostSpacesList) && (!spaceName || (resolveDesktopAgentSpace(a, hostSpacesList) ?? "") === spaceName) && a.cwd)?.cwd;
 
       const placePane = (
         key: string,
@@ -2339,23 +2334,14 @@ export const DesktopShell = memo(function DesktopShell({
         run: () => {
           if (!hit.agentKey) return;
           const target = byAgentKey.get(hit.agentKey);
-          const useChat = canUseChatUi(target);
-          const jumpQuery = query.trim().replace(/^chat:\s*/i, "").trim() || query.trim();
-          if (jumpQuery) {
-            setPendingChatJump(hit.agentKey, {
-              query: jumpQuery,
-              ...(hit.eventId ? { eventId: hit.eventId } : {}),
-            });
+          const jump = buildAgentSearchTarget(hit);
+          if (!jump || !target || !canUseChatUi(target) || !isAgentSearchOwner(jump, target)) {
+            toast("无法定位原消息，可能已切换会话或缺少消息标识");
+            return;
           }
-          openAgentTab(hit.agentKey, useChat ? "chat" : "term", { trigger: "shortcut" });
-          if (jumpQuery) {
-            dispatchPaneFind({
-              action: "open",
-              targetAgentKey: hit.agentKey,
-              seedQuery: jumpQuery,
-              ...(hit.eventId ? { targetEventId: hit.eventId } : {}),
-            });
-          }
+          setPendingChatJump(hit.agentKey, jump);
+          openAgentTab(hit.agentKey, "chat", { trigger: "shortcut" });
+          dispatchPaneFind({ action: "open", targetAgentKey: hit.agentKey, seedQuery: jump.query, targetEventId: jump.eventId });
         },
       }));
     },
@@ -2419,23 +2405,16 @@ export const DesktopShell = memo(function DesktopShell({
                 source: ch.source === "live_rg" ? "live" : "uniflo",
                 run: () => {
                   if (ch.agentKey && byAgentKey.has(ch.agentKey)) {
-                    const useChat = canUseChatUi(target);
-                    const jumpQuery = query.trim().replace(/^chat:\s*/i, "").trim() || query.trim();
-                    if (jumpQuery) {
-                      setPendingChatJump(ch.agentKey, {
-                        query: jumpQuery,
-                        ...(ch.eventId ? { eventId: ch.eventId } : {}),
-                      });
+                    const jump = buildAgentSearchTarget({ ...ch, deviceId: hostId,
+                      snippetPositions: highlightPositionsForQuery(ch.snippet, query, { proseMode: true, allowedFilters: ["chat"] }),
+                    });
+                    if (!jump || !target || !canUseChatUi(target) || !isAgentSearchOwner(jump, target)) {
+                      toast("无法定位原消息，可能已切换会话或缺少消息标识");
+                      return;
                     }
-                    openAgentTab(ch.agentKey, useChat ? "chat" : "term", { trigger: "shortcut" });
-                    if (jumpQuery) {
-                      dispatchPaneFind({
-                        action: "open",
-                        targetAgentKey: ch.agentKey,
-                        seedQuery: jumpQuery,
-                        ...(ch.eventId ? { targetEventId: ch.eventId } : {}),
-                      });
-                    }
+                    setPendingChatJump(ch.agentKey, jump);
+                    openAgentTab(ch.agentKey, "chat", { trigger: "shortcut" });
+                    dispatchPaneFind({ action: "open", targetAgentKey: ch.agentKey, seedQuery: jump.query, targetEventId: jump.eventId });
                   } else {
                     toast(`历史会话「${ch.title || ch.sessionKey}」当前未在运行中`);
                   }
@@ -2520,23 +2499,27 @@ export const DesktopShell = memo(function DesktopShell({
           <div key="stage-assistant" className="v3-stage-surface is-assistant-enter">
             <PureAssistantStage />
           </div>
-        ) : (
-          <div key="stage-work" className="v3-stage-surface is-work-enter">
-            <ShellTabs onNewTerminal={handleShellNewTerminal} onNewAgent={handleShellNewAgent} padForLights={collapsed} />
-            <QuotaAlertDock variant="desktop" placement="work-flow" />
-            <div className="v3-body">
-              <ShellMain
-                memoryPressureLevel={memoryPressureLevel}
-                onNewTerminal={handleShellNewTerminal}
-                onNewAgent={handleShellNewAgent}
-                onSplitNewTerminal={handleShellSplitNewTerminal}
-              />
-              <ShellPanel />
-              <PeekOverlay />
-            </div>
-            <ShellStatus onConnectRelay={onConnectRelay} />
+        ) : null}
+        <div
+          key="stage-work"
+          className="v3-stage-surface is-work-enter"
+          hidden={workbenchMode === "assistant"}
+          style={workbenchMode === "assistant" ? { display: "none" } : undefined}
+        >
+          <ShellTabs onNewTerminal={handleShellNewTerminal} onNewAgent={handleShellNewAgent} padForLights={collapsed} />
+          <QuotaAlertDock variant="desktop" placement="work-flow" />
+          <div className="v3-body">
+            <ShellMain
+              memoryPressureLevel={memoryPressureLevel}
+              onNewTerminal={handleShellNewTerminal}
+              onNewAgent={handleShellNewAgent}
+              onSplitNewTerminal={handleShellSplitNewTerminal}
+            />
+            <ShellPanel />
+            <PeekOverlay />
           </div>
-        )}
+          <ShellStatus onConnectRelay={onConnectRelay} />
+        </div>
       </div>
       <DesktopShellLiveSync />
       {palette ? (

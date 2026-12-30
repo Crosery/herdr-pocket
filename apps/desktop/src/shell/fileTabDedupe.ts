@@ -25,19 +25,18 @@ function sameFileHost(
   incomingKey: string,
   opts?: { localHostId?: string | null; existingSpaceKey?: string | null; incomingSpaceKey?: string | null },
 ): boolean {
-  const local = opts?.localHostId?.trim() || "";
-  const h1 = existingKey === "local" ? (local || "local") : existingKey.split("/")[0] || "";
-  const h2 = incomingKey === "local" ? (local || "local") : incomingKey.split("/")[0] || "";
-  if (h1 === h2) return true;
-  if (
-    (existingKey === "local" || incomingKey === "local") &&
-    opts?.existingSpaceKey &&
-    opts?.incomingSpaceKey &&
-    opts.existingSpaceKey === opts.incomingSpaceKey
-  ) {
-    return true;
-  }
-  return false;
+  if (existingKey === incomingKey) return true;
+  // Workspace selection is presentation state, never proof of file ownership.
+  const hostOf = (key: string) => key === "local" ? opts?.localHostId?.trim() : key.split("/", 1)[0];
+  const existingHost = hostOf(existingKey);
+  return Boolean(existingHost && existingHost === hostOf(incomingKey));
+}
+
+/** A persisted resolvedFrom alias must not bypass the host check on open. */
+export function sameOpenFile(
+  existing: FilePane, key: string, path: string, absolute: string | undefined, opts: SameFileMatchOptions,
+): boolean {
+  return sameFileHost(existing.agentKey, key, opts) && sameFile(existing, key, path, absolute, opts);
 }
 
 /** Lexical only: never use this to authorize a filesystem operation or resolve a symlink. */

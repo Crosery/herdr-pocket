@@ -1,5 +1,5 @@
 import { useId, useLayoutEffect, useRef, useState } from "react";
-import { ArrowLeft, AudioLines, Check, ChevronDown, Palette, PanelLeftClose, UserRound } from "lucide-react";
+import { ArrowLeft, AudioLines, Check, ChevronDown, NotebookPen, Palette, PanelLeftClose, UserRound } from "lucide-react";
 import type { AssistantPhoneIdentityOption } from "../lib/assistantPhoneState";
 import { resumePhoneInbox } from "../lib/phoneNavigation";
 import { PocketButton, PocketIconButton } from "./PocketUI";
@@ -17,6 +17,7 @@ export function RadioPhoneHeader({
   switching,
   onSwitch,
   onBack,
+  onMemo,
   onDress,
   onClose,
 }: {
@@ -32,6 +33,7 @@ export function RadioPhoneHeader({
   switching: boolean;
   onSwitch: (open: boolean) => void;
   onBack: () => void;
+  onMemo?: () => void;
   onDress?: () => void;
   onClose: () => void;
 }) {
@@ -110,11 +112,22 @@ export function RadioPhoneHeader({
             <span className="truncate">{live || (online ? "在线 " + online : accounts ? "待连接" : "未接入")}</span>
           </span>
         </div>}
+        {onMemo && !switching && (
+          <PocketIconButton
+            size="sm"
+            aria-label="备忘录"
+            title="备忘录"
+            data-testid="phone-open-memo-entry"
+            onClick={onMemo}
+          >
+            <NotebookPen size={16} />
+          </PocketIconButton>
+        )}
         {onDress && !switching && (
           <PocketIconButton
             size="sm"
-            aria-label="更换手机皮肤"
-            title={"手机皮肤：" + skinName}
+            aria-label="外观设置"
+            title={"外观：" + skinName}
             data-testid="assistant-phone-skin-btn"
             onClick={onDress}
           >
@@ -137,6 +150,8 @@ export function RadioPhoneHeader({
             {options.map(option => {
               const current = assistant.id === option.id;
               const unread = unreadById[option.id] ?? 0;
+              const sharedName = options.some(o => o.id !== option.id && o.name.trim() === option.name.trim());
+              const subtitle = sharedName ? (option.id === "main" ? "主助理" : option.id + " · " + option.roleLabel) : option.roleLabel;
               return (
                 <PocketButton
                   key={option.id}
@@ -154,7 +169,7 @@ export function RadioPhoneHeader({
                   </span>
                   <span className="ap-identity-label">
                     <strong className="truncate">{option.name}</strong>
-                    <span className="truncate">{option.roleLabel}</span>
+                    <span className="truncate" title={subtitle}>{subtitle}</span>
                   </span>
                   {unread > 0 && <span className="ap-identity-unread num" aria-label={unread + " 条未读"}>
                     {unread > 99 ? "99+" : unread}

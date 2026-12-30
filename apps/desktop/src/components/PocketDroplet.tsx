@@ -3,7 +3,7 @@ import {
   ATTENTION_CATEGORY_META,
   attentionStore,
   dismissAttentionPeek,
-  isRuntimeAgentAttentionDismissed,
+  isAttentionItemLiveForAgent,
   jumpToAttentionAgent,
   type AttentionCategory,
 } from "../lib/attentionCenter";
@@ -32,12 +32,12 @@ export function PocketDroplet() {
   if (!notifications || !peek) return null;
 
   const peekAgent = findAgent(peek.agentKey);
-  if (peekAgent && isRuntimeAgentAttentionDismissed(peekAgent)) return null;
+  if (!isAttentionItemLiveForAgent(peek, peekAgent)) return null;
 
   let totalCount = 0;
   for (const item of items) {
     const agent = findAgent(item.agentKey);
-    if (agent && isRuntimeAgentAttentionDismissed(agent)) continue;
+    if (!isAttentionItemLiveForAgent(item, agent)) continue;
     totalCount += 1;
   }
 
@@ -51,13 +51,15 @@ export function PocketDroplet() {
         <button
           type="button"
           className="v3-droplet-main"
-          onClick={() => jumpToAttentionAgent(peek.agentKey)}
+          onClick={() => jumpToAttentionAgent(peek.agentKey, peek)}
         >
           <span className={`v3-droplet-tag is-${peek.category}`}>
             <CategoryIcon category={peek.category} />
             <span>{meta.label}</span>
           </span>
-          <span className="v3-droplet-title truncate">{peek.title}</span>
+          <span className="v3-droplet-title truncate" title={peek.deviceId}>
+            {peek.deviceLabel ? peek.deviceLabel + " · " : ""}{peek.title}
+          </span>
           <span className="v3-droplet-sub truncate">{peek.subtitle}</span>
           {totalCount > 1 ? <span className="v3-droplet-count">+{totalCount - 1}</span> : null}
           <ArrowRight size={12} />
@@ -66,7 +68,7 @@ export function PocketDroplet() {
           type="button"
           className="v3-droplet-close"
           aria-label="关闭提醒胶囊"
-          onClick={() => dismissAttentionPeek()}
+          onClick={() => dismissAttentionPeek(peek)}
         >
           <X size={12} />
         </button>

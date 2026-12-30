@@ -12,11 +12,12 @@ export { PHONE_HERO_COMPACT_ENTER_PX, PHONE_HERO_COMPACT_EXIT_PX, nextPhoneHeroC
 /** Header belongs to the phone shell, never to the shared desktop conversation.
  * Capture non-bubbling scroll on its own timeline. Constant thresholds + pure GPU
  * scale keep the header layout height fixed (0 reflow frames above `.asst-chat-scroll`). */
-export function PhoneAssistantHeroWeb({ name, status, workspace }: {
-  name: string; status: string; workspace: string;
+export function PhoneAssistantHeroWeb({ name, status, workspace, onOpenChange }: {
+  name: string; status: string; workspace: string; onOpenChange?: (open: boolean) => void;
 }) {
   const trigger = useRef<HTMLButtonElement>(null);
-  const [open, setOpen] = useState(false);
+  const [open, setOpenState] = useState(false);
+  const setOpen = (next: boolean) => { setOpenState(next); onOpenChange?.(next); };
   useEffect(() => {
     const button = trigger.current;
     const header = button?.closest<HTMLElement>(".mp-exp-asst-header");

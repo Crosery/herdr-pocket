@@ -59,7 +59,7 @@ export interface NetworkTopologyHints {
 
 const HOTSPOT_IFACE_RE = /^(?:bridge100|ap\d+|pdp_ip\d+)$/i;
 const WIFI_IFACE_RE = /^(?:en\d+|wlan\d+|wlp\S+|wi-fi|wifi)$/i;
-const VPN_IFACE_RE = /^(?:utun\d+|tun\d+|tailscale\d*|wg\d+|zt\S+|ipsec\d*)$/i;
+const VPN_IFACE_RE = /^(?:utun\d+|tun\d+|wt\d*|netbird\S*|tailscale\d*|wg\d+|zt\S+|ipsec\d*)$/i;
 
 function isHotspotSubnetIpv4(addr: string): boolean {
   const oct = parseDirectIpv4Octets(addr);
@@ -316,45 +316,53 @@ export class DirectRouteMemory {
     if (filtered.length <= 1) return filtered;
 
     const routes = this.buckets.get(this.bucketKey(hostId, fingerprint));
-    const healthy: Array<{ ep: DirectEndpoint; score: number; idx: number }> = [];
-    const cooled: Array<{ ep: DirectEndpoint; cooldownUntil: number; idx: number }> = [];
-
-    filtered.forEach((ep, idx) => {
-      const rec = routes?.get(routeKeyForEndpoint(ep));
-      if (rec && rec.cooldownUntil > t) {
-        cooled.push({ ep, cooldownUntil: rec.cooldownUntil, idx });
-        return;
+    const rankGroup = (group: readonly DirectEndpoint[]): DirectEndpoint[] => {
+      if (group.length <= 1) return [...group];
+      const healthy: Array<{ ep: DirectEndpoint; score: number; idx: number }> = [];
+      const cooled: Array<{ ep: DirectEndpoint; cooldownUntil: number; idx: number }> = [];
+      group.forEach((ep, idx) => {
+        const rec = routes?.get(routeKeyForEndpoint(ep));
+        if (rec && rec.cooldownUntil > t) {
+          cooled.push({ ep, cooldownUntil: rec.cooldownUntil, idx });
+          return;
+        }
+        let score = idx * 100;
+        if (rec && rec.lastSuccessAt > 0 && rec.emaRttMs > 0) {
+          score = rec.emaRttMs - 1_000;
+        }
+        if (opts?.topology?.isVpnOverWifi && pref === "auto" && isTailnetOrVirtualMeshEndpoint(ep)) {
+          score += 120;
+        }
+        if (opts?.topology?.isPersonalHotspot && ep.kind === "lan") {
+          score -= 80;
+        }
+        healthy.push({ ep, score, idx });
+      });
+      healthy.sort((a, b) => a.score - b.score || a.idx - b.idx);
+      // Apply 1.3x RTT hysteresis between top learned candidates to avoid route flapping on close RTTs.
+      if (healthy.length >= 2) {
+        const topRec = routes?.get(routeKeyForEndpoint(healthy[0]!.ep));
+        const secondRec = routes?.get(routeKeyForEndpoint(healthy[1]!.ep));
+        if (
+          topRec && secondRec && topRec.emaRttMs > 0 && secondRec.emaRttMs > 0 &&
+          secondRec.lastSuccessAt > topRec.lastSuccessAt &&
+          !shouldSwitchRouteWithHysteresis(secondRec.emaRttMs, topRec.emaRttMs)
+        ) {
+          const tmp = healthy[0]!; healthy[0] = healthy[1]!; healthy[1] = tmp;
+        }
       }
-      let score = idx * 100;
-      if (rec && rec.lastSuccessAt > 0 && rec.emaRttMs > 0) {
-        score = rec.emaRttMs - 1_000;
-      }
-      if (opts?.topology?.isVpnOverWifi && pref === "auto" && isTailnetOrVirtualMeshEndpoint(ep)) {
-        score += 120;
-      }
-      if (opts?.topology?.isPersonalHotspot && ep.kind === "lan") {
-        score -= 80;
-      }
-      healthy.push({ ep, score, idx });
-    });
-
-    healthy.sort((a, b) => a.score - b.score || a.idx - b.idx);
-    // Apply 1.3x RTT hysteresis between top learned candidates to avoid route flapping on close RTTs.
-    if (healthy.length >= 2) {
-      const topRec = routes?.get(routeKeyForEndpoint(healthy[0]!.ep));
-      const secondRec = routes?.get(routeKeyForEndpoint(healthy[1]!.ep));
-      if (
-        topRec && secondRec && topRec.emaRttMs > 0 && secondRec.emaRttMs > 0 &&
-        secondRec.lastSuccessAt > topRec.lastSuccessAt &&
-        !shouldSwitchRouteWithHysteresis(secondRec.emaRttMs, topRec.emaRttMs)
-      ) {
-        const tmp = healthy[0]!; healthy[0] = healthy[1]!; healthy[1] = tmp;
-      }
+      cooled.sort((a, b) => a.cooldownUntil - b.cooldownUntil || a.idx - b.idx);
+      return healthy.length > 0
+        ? [...healthy.map((x) => x.ep), ...cooled.map((x) => x.ep)]
+        : cooled.map((x) => x.ep);
+    };
+    if (pref === "tailnet_only") {
+      // Explicit "优先虚拟组网" MUST keep VPN/mesh strictly ahead of stale learned LAN entries, while keeping LAN as fallback.
+      const vpnOnly = filtered.filter((ep) => isTailnetOrVirtualMeshEndpoint(ep));
+      const fallback = filtered.filter((ep) => !isTailnetOrVirtualMeshEndpoint(ep));
+      return [...rankGroup(vpnOnly), ...rankGroup(fallback)];
     }
-    cooled.sort((a, b) => a.cooldownUntil - b.cooldownUntil || a.idx - b.idx);
-    return healthy.length > 0
-      ? [...healthy.map((x) => x.ep), ...cooled.map((x) => x.ep)]
-      : cooled.map((x) => x.ep);
+    return rankGroup(filtered);
   }
 
   private trimBounds(): void {
@@ -411,6 +419,33 @@ export class DirectRouteMemory {
 }
 
 export const desktopRouteMemory = new DirectRouteMemory();
+
+/** Per-host bounded `10s -> 20s -> 30s` fast direct re-probe registry so relay fallbacks never strand a host. */
+export class DirectFastReprobeRegistry {
+  private readonly map = new Map<string, DirectFastReprobeScheduler>();
+
+  schedule(hostId: string, onProbe: (attempt: number) => void, shouldContinue: () => boolean): void {
+    if (!hostId || desktopRouteMemory.getRoutePreference() === "relay_only") return;
+    let sched = this.map.get(hostId);
+    if (!sched) {
+      sched = new DirectFastReprobeScheduler();
+      this.map.set(hostId, sched);
+    }
+    sched.schedule(onProbe, () => desktopRouteMemory.getRoutePreference() !== "relay_only" && shouldContinue());
+  }
+
+  stop(hostId: string): void {
+    const sched = this.map.get(hostId);
+    if (!sched) return;
+    sched.stop();
+    this.map.delete(hostId);
+  }
+
+  stopAll(): void {
+    for (const sched of this.map.values()) sched.stop();
+    this.map.clear();
+  }
+}
 
 export interface DesktopActiveDirectLinkHandle {
   readonly open: boolean;

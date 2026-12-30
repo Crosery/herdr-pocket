@@ -6,7 +6,14 @@
  * so both remain strictly below their file-size ratchet ceilings and unit tests can
  * exercise every invariant deterministically.
  */
-import type { RpcMethod } from "@herdr-pocket/protocol";
+import {
+  buildSessionDeltaAnchorFromMeta,
+  computeConvEventFingerprint,
+  type ConvEvent,
+  type RpcMethod,
+  type SessionDeltaMetaEntry,
+  type SessionEventsDeltaParams,
+} from "@herdr-pocket/protocol";
 
 /** Fast exponential retry delays (ms) for binding newly opened unbound agent sessions (`1s -> 2s -> 4s -> 8s`). */
 export const FAST_SESSION_BIND_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000] as const;
@@ -147,20 +154,48 @@ export class DirectRelayPreferenceTracker {
   }
 }
 
+export interface SessionCursorWindowEntry extends SessionDeltaMetaEntry {
+  pos: string | null;
+}
+
 export interface SessionStreamCursor {
   sessionKey: string | null;
   lastPos: string | null;
   lastEventId: string | null;
+  lastEventSig?: string;
   lastTs: number;
   lastDeliveredAt: number;
   pendingPartialIds?: string[];
+  recentWindow?: SessionCursorWindowEntry[];
+  partialOverflow?: boolean;
+  windowSeq?: number;
 }
 
 export interface SessionCatchupPage {
   sessionKey?: string | null;
-  events: Array<{ id: string; pos?: string; ts?: number; session?: string }>;
+  events: Array<{ id: string; pos?: string; ts?: number; session?: string; partial?: boolean }>;
   more?: boolean;
   nextBefore?: string | null;
+  delta?: boolean;
+  unchanged?: boolean;
+}
+
+/** Builds verified delta watermark params for `session.events` catch-up from the stream's live cursor. */
+export function buildCursorDeltaParams(
+  cursor: SessionStreamCursor | undefined,
+  windowLimit = SESSION_STREAM_CATCHUP_LIMIT,
+): SessionEventsDeltaParams {
+  if (!cursor?.sessionKey || !cursor.lastEventId) return {};
+  if (cursor.partialOverflow) return {};
+  if (cursor.recentWindow && cursor.recentWindow.length > 0) {
+    return buildSessionDeltaAnchorFromMeta(cursor.recentWindow, cursor.sessionKey, windowLimit);
+  }
+  return {
+    afterId: cursor.lastEventId,
+    afterSessionKey: cursor.sessionKey,
+    ...(cursor.lastEventSig ? { afterTailSig: cursor.lastEventSig } : {}),
+    ...(cursor.pendingPartialIds?.length ? { pendingPartialIds: cursor.pendingPartialIds } : {}),
+  };
 }
 
 export type ClientSessionCatchupPlan =
@@ -196,6 +231,7 @@ export function planClientSessionCatchup(
   cursor: SessionStreamCursor | undefined,
   page: SessionCatchupPage,
   expectedSessionKey?: string | null,
+  opts?: { startedWindowSeq?: number },
 ): ClientSessionCatchupPlan {
   const pageSessionKey = typeof page.sessionKey === "string" && page.sessionKey.trim() ? page.sessionKey.trim() : null;
   if (!pageSessionKey) return { mode: "noop" };
@@ -219,6 +255,79 @@ export function planClientSessionCatchup(
   if (!cursor || (!cursor.lastEventId && !cursor.lastPos)) {
     return events.length ? { mode: "delta", events } : { mode: "noop" };
   }
+  if (page.delta === true) {
+    if (page.unchanged === true && events.length === 0) return { mode: "noop" };
+    return events.length ? { mode: "delta", events } : { mode: "noop" };
+  }
+
+  // Authoritative full page received (either fail-closed delta fallback or legacy host).
+  // When tracked window metadata exists, verify exact prefix/tail/partial alignment before slicing delta;
+  // any mid-hole, mid-edit, tail-change, trim, empty authoritative clear, or >32 partial overflow upgrades to replace!
+  if (cursor.recentWindow !== undefined) {
+    const win = cursor.recentWindow;
+    if (!events.length) {
+      return win.length > 0 || more
+        ? { mode: "replace", sessionKey: pageSessionKey, events, more, nextBefore }
+        : { mode: "noop" };
+    }
+    // Guard against stale in-flight catch-up overwriting newer live stream events appended while RPC was pending.
+    if (
+      opts?.startedWindowSeq !== undefined &&
+      cursor.windowSeq !== undefined &&
+      cursor.windowSeq > opts.startedWindowSeq &&
+      events.length < win.length
+    ) {
+      const startOffset = win.findIndex((w) => w.id === events[0]?.id);
+      if (startOffset >= 0 && startOffset + events.length < win.length) {
+        let isStalePrefix = true;
+        for (let i = 0; i < events.length; i += 1) {
+          const w = win[startOffset + i]!;
+          const ev = events[i]!;
+          if (ev.id !== w.id || computeConvEventFingerprint(ev as unknown as ConvEvent) !== w.sig) {
+            isStalePrefix = false;
+            break;
+          }
+        }
+        if (isStalePrefix) return { mode: "noop" };
+      }
+    }
+    if (cursor.partialOverflow) {
+      return { mode: "replace", sessionKey: pageSessionKey, events, more, nextBefore };
+    }
+    const anchorIdx = cursor.lastEventId ? events.findIndex((e) => e.id === cursor.lastEventId) : -1;
+    const winTailIdx = win.length - 1;
+    if (anchorIdx < 0 || winTailIdx < 0 || win[winTailIdx]!.id !== cursor.lastEventId) {
+      return { mode: "replace", sessionKey: pageSessionKey, events, more, nextBefore };
+    }
+    const anchorEv = events[anchorIdx]!;
+    if (cursor.lastEventSig && computeConvEventFingerprint(anchorEv as unknown as ConvEvent) !== cursor.lastEventSig) {
+      return { mode: "replace", sessionKey: pageSessionKey, events, more, nextBefore };
+    }
+    const pagePrefixLen = anchorIdx;
+    const winPrefixLen = winTailIdx;
+    if (pagePrefixLen > winPrefixLen || (pagePrefixLen < winPrefixLen && !more)) {
+      return { mode: "replace", sessionKey: pageSessionKey, events, more, nextBefore };
+    }
+    const shift = winPrefixLen - pagePrefixLen;
+    const changedPartials: SessionCatchupPage["events"] = [];
+    for (let i = 0; i < pagePrefixLen; i += 1) {
+      const w = win[shift + i]!;
+      const ev = events[i]!;
+      if (ev.id !== w.id) {
+        return { mode: "replace", sessionKey: pageSessionKey, events, more, nextBefore };
+      }
+      const evSig = computeConvEventFingerprint(ev as unknown as ConvEvent);
+      if (w.partial) {
+        if (ev.partial !== true || evSig !== w.sig) changedPartials.push(ev);
+      } else if (evSig !== w.sig) {
+        return { mode: "replace", sessionKey: pageSessionKey, events, more, nextBefore };
+      }
+    }
+    const appended = events.slice(anchorIdx + 1);
+    const combined = changedPartials.length ? [...changedPartials, ...appended] : appended;
+    return combined.length ? { mode: "delta", events: combined } : { mode: "noop" };
+  }
+
   if (!events.length) {
     return more ? { mode: "replace", sessionKey: pageSessionKey, events, more, nextBefore } : { mode: "noop" };
   }
@@ -274,6 +383,7 @@ export class SessionStreamCursorTracker {
   private readonly cursors = new Map<string, SessionStreamCursor>();
   private readonly epochs = new Map<string, number>();
   private readonly openPartials = new Map<string, Map<string, string | null>>();
+  private readonly windowSeqs = new Map<string, number>();
   private readonly now: () => number;
 
   constructor(now: () => number = Date.now) {
@@ -290,6 +400,12 @@ export class SessionStreamCursorTracker {
 
   private bumpEpoch(subId: string): void {
     this.epochs.set(subId, (this.epochs.get(subId) ?? 0) + 1);
+  }
+
+  private nextWindowSeq(subId: string): number {
+    const next = (this.windowSeqs.get(subId) ?? 0) + 1;
+    this.windowSeqs.set(subId, next);
+    return next;
   }
 
   private setPartialState(subId: string, id: string | null, pos: string | null, isPartial: boolean): void {
@@ -367,7 +483,7 @@ export class SessionStreamCursorTracker {
       const nextKey = typeof rec.nextSessionKey === "string" && rec.nextSessionKey.trim() ? rec.nextSessionKey.trim() : null;
       this.bumpEpoch(subId);
       this.openPartials.delete(subId);
-      this.upsert(subId, { sessionKey: nextKey, lastPos: null, lastEventId: null, lastTs: 0, lastDeliveredAt: t });
+      this.upsert(subId, { sessionKey: nextKey, lastPos: null, lastEventId: null, lastTs: 0, lastDeliveredAt: t, recentWindow: [], partialOverflow: false, windowSeq: this.nextWindowSeq(subId) });
       return;
     }
     if (rec.kind === "session_replace") {
@@ -376,22 +492,39 @@ export class SessionStreamCursorTracker {
       // Always bump epoch on replace (including same-key clear/rewind) so pre-replace in-flight RPCs cannot re-inject cleared events.
       this.bumpEpoch(subId);
       this.openPartials.delete(subId);
-      if (Array.isArray(rec.events)) {
-        for (const ev of rec.events) {
-          if (ev?.partial === true && typeof ev.id === "string" && ev.id) {
-            this.setPartialState(subId, ev.id, typeof ev.pos === "string" && ev.pos.trim() ? ev.pos.trim() : null, true);
-          }
+      const allEvents = Array.isArray(rec.events) ? rec.events : [];
+      let totalOpenPartials = 0;
+      for (const ev of allEvents) {
+        if (ev?.partial === true && typeof ev.id === "string" && ev.id) {
+          totalOpenPartials += 1;
+          this.setPartialState(subId, ev.id, typeof ev.pos === "string" && ev.pos.trim() ? ev.pos.trim() : null, true);
         }
       }
-      const tail = Array.isArray(rec.events) && rec.events.length > 0 ? rec.events[rec.events.length - 1] : undefined;
+      const recentWindow: SessionCursorWindowEntry[] = [];
+      const winSlice = allEvents.slice(-SESSION_STREAM_CATCHUP_LIMIT);
+      for (const ev of winSlice) {
+        if (!ev || typeof ev.id !== "string" || !ev.id) continue;
+        recentWindow.push({
+          id: ev.id,
+          pos: typeof ev.pos === "string" && ev.pos.trim() ? ev.pos.trim() : null,
+          sig: computeConvEventFingerprint(ev as unknown as ConvEvent),
+          ...(ev.partial === true ? { partial: true } : {}),
+        });
+      }
+      const tail = allEvents.length > 0 ? allEvents[allEvents.length - 1] : undefined;
       const pendingPartialIds = this.pendingIdsOf(subId);
+      const tailSig = tail ? computeConvEventFingerprint(tail as unknown as ConvEvent) : undefined;
       this.upsert(subId, {
         sessionKey: nextKey,
         lastPos: typeof tail?.pos === "string" ? tail.pos : null,
         lastEventId: typeof tail?.id === "string" ? tail.id : null,
+        ...(tailSig ? { lastEventSig: tailSig } : {}),
         lastTs: typeof tail?.ts === "number" ? tail.ts : 0,
         lastDeliveredAt: t,
         ...(pendingPartialIds ? { pendingPartialIds } : {}),
+        recentWindow,
+        partialOverflow: totalOpenPartials > MAX_OPEN_PARTIALS_PER_STREAM,
+        windowSeq: this.nextWindowSeq(subId),
       });
       return;
     }
@@ -401,19 +534,48 @@ export class SessionStreamCursorTracker {
       const evSession = typeof ev.session === "string" && ev.session.trim() ? ev.session.trim() : prev?.sessionKey ?? null;
       const evId = typeof ev.id === "string" && ev.id ? ev.id : null;
       const evPos = typeof ev.pos === "string" && ev.pos.trim() ? ev.pos.trim() : null;
-      this.setPartialState(subId, evId, evPos, ev.partial === true);
+      const isPartial = ev.partial === true;
+      this.setPartialState(subId, evId, evPos, isPartial);
       const nextPos = evPos ?? prev?.lastPos ?? null;
       const prevNum = parsePosNum(prev?.lastPos);
       const nextNum = parsePosNum(nextPos);
       const posRegressed = prevNum !== null && nextNum !== null && nextNum < prevNum;
       const pendingPartialIds = this.pendingIdsOf(subId);
+      const evSig = computeConvEventFingerprint(ev as unknown as ConvEvent);
+      let recentWindow = prev?.recentWindow ? prev.recentWindow.slice() : [];
+      if (evId) {
+        const entry: SessionCursorWindowEntry = { id: evId, pos: evPos, sig: evSig, ...(isPartial ? { partial: true } : {}) };
+        const existingIdx = recentWindow.findIndex((item) => item.id === evId);
+        if (existingIdx >= 0) {
+          recentWindow[existingIdx] = entry;
+        } else {
+          recentWindow.push(entry);
+          if (posRegressed) {
+            recentWindow.sort((a, b) => {
+              const an = parsePosNum(a.pos);
+              const bn = parsePosNum(b.pos);
+              if (an !== null && bn !== null) return an - bn;
+              return 0;
+            });
+          }
+          if (recentWindow.length > SESSION_STREAM_CATCHUP_LIMIT) {
+            recentWindow = recentWindow.slice(-SESSION_STREAM_CATCHUP_LIMIT);
+          }
+        }
+      }
+      const winTail = recentWindow.length > 0 ? recentWindow[recentWindow.length - 1] : undefined;
+      const openCount = recentWindow.reduce((acc, item) => acc + (item.partial ? 1 : 0), 0);
       this.upsert(subId, {
         sessionKey: evSession,
-        lastPos: posRegressed ? prev!.lastPos : nextPos,
-        lastEventId: posRegressed ? prev!.lastEventId : (evId ?? prev?.lastEventId ?? null),
+        lastPos: posRegressed ? prev!.lastPos : (winTail?.pos ?? nextPos),
+        lastEventId: posRegressed ? prev!.lastEventId : (winTail?.id ?? evId ?? prev?.lastEventId ?? null),
+        lastEventSig: posRegressed ? prev?.lastEventSig : (winTail?.sig ?? evSig ?? prev?.lastEventSig),
         lastTs: Math.max(prev?.lastTs ?? 0, typeof ev.ts === "number" ? ev.ts : 0),
         lastDeliveredAt: t,
         ...(pendingPartialIds ? { pendingPartialIds } : {}),
+        recentWindow,
+        partialOverflow: Boolean(prev?.partialOverflow && isPartial) || openCount > MAX_OPEN_PARTIALS_PER_STREAM,
+        windowSeq: this.nextWindowSeq(subId),
       });
     }
   }
@@ -433,6 +595,11 @@ export class SessionStreamCursorTracker {
     if (partials) {
       this.openPartials.delete(oldSubId);
       this.openPartials.set(newSubId, partials);
+    }
+    const seq = this.windowSeqs.get(oldSubId);
+    if (seq !== undefined) {
+      this.windowSeqs.delete(oldSubId);
+      this.windowSeqs.set(newSubId, seq);
     }
   }
 
@@ -456,12 +623,14 @@ export class SessionStreamCursorTracker {
     this.cursors.delete(subId);
     this.epochs.delete(subId);
     this.openPartials.delete(subId);
+    this.windowSeqs.delete(subId);
   }
 
   clear(): void {
     this.cursors.clear();
     this.epochs.clear();
     this.openPartials.clear();
+    this.windowSeqs.clear();
   }
 
   private upsert(subId: string, cursor: SessionStreamCursor): void {
@@ -472,6 +641,7 @@ export class SessionStreamCursorTracker {
       this.cursors.delete(oldest);
       this.epochs.delete(oldest);
       this.openPartials.delete(oldest);
+      this.windowSeqs.delete(oldest);
     }
     this.cursors.set(subId, cursor);
   }
@@ -533,13 +703,16 @@ export async function executeSessionStreamCatchup(opts: {
   const startId = resolveId();
   const startEpoch = opts.cursors.getEpoch(startId);
   const startSessionKey = opts.cursors.get(startId)?.sessionKey ?? null;
+  const startWindowSeq = opts.cursors.get(startId)?.windowSeq;
   try {
     const page = await opts.fetchPage();
     if (!opts.isStillActive()) return;
     const liveId = resolveId();
     // Drop late catch-up responses if the stream rotated or cleared while this RPC was in flight.
     if (opts.cursors.getEpoch(liveId) !== startEpoch) return;
-    const plan = planClientSessionCatchup(opts.cursors.get(liveId), page, startSessionKey);
+    const plan = planClientSessionCatchup(opts.cursors.get(liveId), page, startSessionKey, {
+      startedWindowSeq: startWindowSeq,
+    });
     if (plan.mode === "replace") {
       const ev = {
         kind: "session_replace",

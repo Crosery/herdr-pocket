@@ -10,7 +10,7 @@
  * - Auto-growing 1-6 line textarea with full CJK IME composition safety (`useImeKeyGuard`) & in-place Send/Stop morph.
  */
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { AlertCircle, ArrowUp, Check, Copy, Square } from "lucide-react";
+import { AlertCircle, ArrowUp, Brain, Check, Copy, Square } from "lucide-react";
 import type { Agent, BotRoomLiveReply } from "@herdr-pocket/protocol";
 import { copyToClipboard } from "../lib/bridge";
 import { useImeKeyGuard } from "../lib/composerKeys";
@@ -206,7 +206,7 @@ export const BotChatBusyIndicator = memo(function BotChatBusyIndicator({
 }) {
   return (
     <div className="bot-chat-busy-row" data-testid="bot-chat-busy-indicator" role="status" aria-live="polite">
-      <span className="bot-chat-busy-dot" aria-hidden="true" />
+      <Brain size={14} aria-hidden="true" />
       <span className="bot-chat-busy-label">{label}</span>
       {onStop ? (
         <button type="button" className="bot-chat-busy-stop" onClick={onStop}>
@@ -300,6 +300,7 @@ export interface BotChatComposerProps {
   busy: boolean;
   stopped: boolean;
   sending: boolean;
+  disabled?: boolean;
   testPrefix: string;
   density?: "desktop" | "mobile";
   onChange: (next: string) => void;
@@ -317,6 +318,7 @@ export const BotChatComposer = memo(function BotChatComposer({
   busy,
   stopped,
   sending,
+  disabled,
   testPrefix,
   density = "desktop",
   onChange,
@@ -351,7 +353,7 @@ export const BotChatComposer = memo(function BotChatComposer({
     syncHeight();
   }, [draft, syncHeight]);
 
-  const canStop = busy && !stopped;
+  const canStop = busy && !stopped && !disabled;
   const hasDraft = draft.trim().length > 0;
   const showStopPrimary = canStop && !hasDraft;
 
@@ -362,6 +364,7 @@ export const BotChatComposer = memo(function BotChatComposer({
           ref={textareaRef}
           rows={1}
           value={draft}
+          disabled={disabled}
           placeholder={placeholder}
           aria-label={placeholder}
           className="bot-chat-composer-input"
@@ -374,7 +377,7 @@ export const BotChatComposer = memo(function BotChatComposer({
             if (ime.isBlocked(e)) return;
             if (e.key === "Enter" && !e.shiftKey) {
               e.preventDefault();
-              if (!sending && draft.trim()) onSend();
+              if (!disabled && !sending && draft.trim()) onSend();
             }
           }}
         />
@@ -408,7 +411,7 @@ export const BotChatComposer = memo(function BotChatComposer({
               className={`bot-chat-action-btn is-send${hasDraft && !sending ? " is-ready" : ""}`}
               aria-label="发送消息"
               title="发送（Enter，Shift+Enter 换行）"
-              disabled={sending || !hasDraft}
+              disabled={disabled || sending || !hasDraft}
               data-testid={`${testPrefix}-send-btn`}
               onClick={onSend}
             >

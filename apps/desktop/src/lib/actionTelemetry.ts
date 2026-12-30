@@ -1,4 +1,4 @@
-import { logger, redact } from "./log";
+import { flushLogsNow, logger, redact } from "./log";
 import { isBenignMonacoCanceledRejection } from "./monacoCancelGuard";
 import { getCurrentPageContext } from "./pageTelemetry";
 import { recordClickPaintSample, recordKeyPaintSample } from "./perfTelemetry";
@@ -6,7 +6,126 @@ import { recordClickPaintSample, recordKeyPaintSample } from "./perfTelemetry";
 const INTERACTIVE_SELECTOR =
   "button, a, [role='button'], [role='tab'], [role='menuitem'], [role='option'], [role='switch'], [role='checkbox'], summary, .agent-card, .mp-tab, .mp-card-btn";
 
+/** Containers whose visible text may hold user notes, shell commands, messages, or filenames. */
+const USER_CONTENT_CONTAINER_SELECTOR =
+  "[data-sensitive='true'], [data-user-content='true'], .phone-memo-row, .compact-trace-root, .t3-work-block, .chat-bubble, .bubble-row, .monaco-editor, .xterm";
+
 const SAFE_CHANGE_INPUT_TYPES = new Set(["checkbox", "radio", "range"]);
+let corrSeq = 0;
+
+export type UiTelemetryTrigger =
+  | "user_click"
+  | "user_touch"
+  | "user_pen"
+  | "user_key"
+  | "shortcut"
+  | "auto"
+  | "remount"
+  | "stream"
+  | "system";
+
+export type UiTelemetryOutcome = "ok" | "fail" | "cancel" | "triggered";
+
+export interface UiTransitionTelemetryEvent {
+  domain: string;
+  action: string;
+  trigger: UiTelemetryTrigger;
+  outcome?: UiTelemetryOutcome;
+  prevState?: string | boolean;
+  nextState?: string | boolean;
+  blockKind?: string;
+  mode?: string;
+  surface?: string;
+  controlId?: string;
+  reasonCode?: string;
+  corrId?: string;
+}
+
+/** Generates a short anonymous correlation ID tying a user gesture to downstream state/disk logs. */
+export function createTelemetryCorrId(prefix = "c"): string {
+  corrSeq += 1;
+  const rand = Math.floor(Math.random() * 0xffff)
+    .toString(36)
+    .padStart(3, "0");
+  return `${prefix.replace(/[^a-z0-9_-]/gi, "").slice(0, 6) || "c"}_${corrSeq.toString(36)}_${rand}`;
+}
+
+function sanitizeTelemetryToken(raw: string | undefined, maxLen: number): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const cleaned = raw
+    .replace(/[^a-zA-Z0-9_.:-]/g, "_")
+    .replace(/_+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, maxLen);
+  return cleaned || undefined;
+}
+
+/**
+ * Records a privacy-safe, unsampled UI/business state transition with anonymous correlation ID.
+ * Never accepts or logs raw commands, message bodies, image data, typed text, real paths, or secrets.
+ */
+export function recordUiTransition(ev: UiTransitionTelemetryEvent): string {
+  const corrId = sanitizeTelemetryToken(ev.corrId, 32) ?? createTelemetryCorrId("t");
+  const domain = sanitizeTelemetryToken(ev.domain, 24) ?? "ui";
+  const action = sanitizeTelemetryToken(ev.action, 40) ?? "transition";
+  logger.info(`ui.${domain}`, action, {
+    trigger: ev.trigger,
+    outcome: ev.outcome ?? "ok",
+    corrId,
+    ...(ev.prevState !== undefined ? { prevState: typeof ev.prevState === "boolean" ? ev.prevState : sanitizeTelemetryToken(ev.prevState, 24) } : {}),
+    ...(ev.nextState !== undefined ? { nextState: typeof ev.nextState === "boolean" ? ev.nextState : sanitizeTelemetryToken(ev.nextState, 24) } : {}),
+    ...(ev.blockKind ? { blockKind: sanitizeTelemetryToken(ev.blockKind, 24) } : {}),
+    ...(ev.mode ? { mode: sanitizeTelemetryToken(ev.mode, 24) } : {}),
+    ...(ev.surface ? { surface: sanitizeTelemetryToken(ev.surface, 24) } : {}),
+    ...(ev.controlId ? { controlId: sanitizeTelemetryToken(ev.controlId, 48) } : {}),
+    ...(ev.reasonCode ? { reasonCode: sanitizeTelemetryToken(ev.reasonCode, 32) } : {}),
+    ...pageContextFields(),
+  });
+  return corrId;
+}
+
+/** Records an anonymous collapsible execution/thinking block state transition (zero text/command/id copy). */
+export function recordTraceBlockStateChange(opts: {
+  blockKind: string;
+  mode: string;
+  surface: string;
+  prevOpen: boolean;
+  nextOpen: boolean;
+  trigger: UiTelemetryTrigger;
+  outcome?: UiTelemetryOutcome;
+  corrId?: string;
+}): string {
+  return recordUiTransition({
+    domain: "trace",
+    action: "state",
+    trigger: opts.trigger,
+    outcome: opts.outcome ?? "ok",
+    prevState: opts.prevOpen,
+    nextState: opts.nextOpen,
+    blockKind: opts.blockKind,
+    mode: opts.mode,
+    surface: opts.surface,
+    corrId: opts.corrId,
+  });
+}
+
+/** Records an app visibility/background/refresh/unload lifecycle transition and flushes on leave. */
+export function recordLifecycleEvent(
+  phase: "boot" | "visible" | "hidden" | "pagehide" | "beforeunload" | "pageshow_restore",
+  corrId?: string,
+): string {
+  const id = recordUiTransition({
+    domain: "lifecycle",
+    action: phase,
+    trigger: "system",
+    outcome: "ok",
+    corrId,
+  });
+  if (phase === "hidden" || phase === "pagehide" || phase === "beforeunload") {
+    flushLogsNow();
+  }
+  return id;
+}
 
 function sanitizeTelemetryLabel(raw: string, maxLen: number): string {
   const cleaned = redact(raw)
@@ -57,19 +176,22 @@ export function extractAccessibleControlText(el: Element): string {
 
 function safeControlLabel(el: Element): string {
   const tag = el.tagName.toLowerCase();
+  const explicitId = el.getAttribute("data-telemetry-id") || el.getAttribute("data-testid") || el.id || "";
   if (
     tag === "input" ||
     tag === "textarea" ||
     (el as HTMLElement).isContentEditable ||
-    el.closest?.("[data-sensitive='true']")
+    el.closest?.(USER_CONTENT_CONTAINER_SELECTOR)
   ) {
-    const attr = el.getAttribute("aria-label") || el.getAttribute("name") || el.getAttribute("data-testid") || tag;
-    return sanitizeTelemetryLabel(attr, 48) || tag;
+    // Inside user-content/command/memo/trace areas: NEVER copy visible text or commands.
+    const safeId = sanitizeTelemetryToken(explicitId || el.getAttribute("role") || tag, 48);
+    return safeId || tag;
   }
+  if (explicitId) return sanitizeTelemetryToken(explicitId, 48) || tag;
   const aria = el.getAttribute("aria-label") || el.getAttribute("title") || "";
-  if (aria.trim()) return sanitizeTelemetryLabel(aria, 48) || tag;
+  if (aria.trim()) return sanitizeTelemetryLabel(aria, 36) || tag;
   const raw = extractAccessibleControlText(el);
-  return sanitizeTelemetryLabel(raw, 48) || tag;
+  return sanitizeTelemetryLabel(raw, 32) || tag;
 }
 
 function safeFormLabel(form: Element): string {
@@ -115,6 +237,14 @@ export function installGlobalActionTelemetry(): () => void {
   }
 
   let compStartedAt = 0;
+  let lastPointerType: "mouse" | "touch" | "pen" = "mouse";
+  let lastPointerAt = 0;
+
+  const onPointerDown = (ev: PointerEvent) => {
+    const pt = ev.pointerType;
+    lastPointerType = pt === "touch" || pt === "pen" ? pt : "mouse";
+    lastPointerAt = Date.now();
+  };
 
   const onClick = (ev: MouseEvent) => {
     const rawTarget = ev.target;
@@ -124,12 +254,27 @@ export function installGlobalActionTelemetry(): () => void {
     const tag = hit.tagName.toLowerCase();
     const role = hit.getAttribute("role") || undefined;
     const label = safeControlLabel(hit);
-    const id = hit.id || hit.getAttribute("data-testid") || undefined;
+    const id = hit.getAttribute("data-telemetry-id") || hit.getAttribute("data-testid") || hit.id || undefined;
+    const ariaExpanded = hit.getAttribute("aria-expanded");
+    const isKeyboard = ev.detail === 0;
+    const inputSource: UiTelemetryTrigger = isKeyboard
+      ? "user_key"
+      : Date.now() - lastPointerAt < 1_500 && lastPointerType === "touch"
+        ? "user_touch"
+        : Date.now() - lastPointerAt < 1_500 && lastPointerType === "pen"
+          ? "user_pen"
+          : "user_click";
+    const corrId = createTelemetryCorrId("clk");
     const actionLabel = `${role ?? tag}: ${label}`;
     logger.info("ui.click", actionLabel, {
       tag,
+      inputSource,
+      trigger: inputSource,
+      outcome: "triggered",
+      corrId,
       ...(role ? { role } : {}),
-      ...(id ? { id } : {}),
+      ...(id ? { id: sanitizeTelemetryToken(id, 48) } : {}),
+      ...(ariaExpanded === "true" || ariaExpanded === "false" ? { prevExpanded: ariaExpanded === "true" } : {}),
       ...pageContextFields(),
     });
     if (
@@ -306,6 +451,7 @@ export function installGlobalActionTelemetry(): () => void {
     });
   };
 
+  document.addEventListener("pointerdown", onPointerDown, { capture: true, passive: true });
   document.addEventListener("click", onClick, { capture: true, passive: true });
   document.addEventListener("change", onChange, { capture: true, passive: true });
   document.addEventListener("submit", onSubmit, { capture: true, passive: true });
@@ -317,6 +463,37 @@ export function installGlobalActionTelemetry(): () => void {
       ev.key === "Alt"
     ) {
       return;
+    }
+    const rawTarget = ev.target;
+    const targetEl = typeof Element !== "undefined" && rawTarget instanceof Element ? rawTarget : null;
+    const targetTag = targetEl?.tagName.toLowerCase() ?? "";
+    const inEditable =
+      targetTag === "input" ||
+      targetTag === "textarea" ||
+      Boolean((targetEl as HTMLElement | null)?.isContentEditable) ||
+      Boolean(targetEl?.closest?.(".xterm, .monaco-editor"));
+    const isShortcut = ev.metaKey || ev.ctrlKey || ev.altKey;
+    const isNamedActionKey = ev.key === "Escape" || /^F(?:[1-9]|1[0-2])$/.test(ev.key);
+    const isInteractiveActivate =
+      !inEditable && (ev.key === "Enter" || ev.key === " ") && Boolean(targetEl?.closest?.(INTERACTIVE_SELECTOR));
+    if (isShortcut || isNamedActionKey || isInteractiveActivate) {
+      const keyClass = isShortcut
+        ? `${ev.metaKey || ev.ctrlKey ? "mod+" : ""}${ev.altKey ? "alt+" : ""}${ev.shiftKey ? "shift+" : ""}${ev.key.length === 1 ? (/^[a-z0-9]$/i.test(ev.key) ? ev.key.toLowerCase() : "sym") : ev.key.toLowerCase()}`
+        : ev.key === " "
+          ? "space"
+          : ev.key.toLowerCase();
+      const hit = targetEl?.closest?.(INTERACTIVE_SELECTOR) ?? null;
+      const controlId = hit
+        ? sanitizeTelemetryToken(hit.getAttribute("data-telemetry-id") || hit.getAttribute("data-testid") || hit.id || hit.getAttribute("role") || hit.tagName.toLowerCase(), 48)
+        : undefined;
+      logger.info("ui.key", isShortcut ? "shortcut" : "key.action", {
+        keyClass,
+        trigger: isShortcut ? "shortcut" : "user_key",
+        outcome: "triggered",
+        corrId: createTelemetryCorrId("key"),
+        ...(controlId ? { controlId } : {}),
+        ...pageContextFields(),
+      });
     }
     if (
       typeof document === "undefined" ||
@@ -331,14 +508,27 @@ export function installGlobalActionTelemetry(): () => void {
       recordKeyPaintSample(performance.now() - startMs, keyName);
     });
   };
+  const onVisibilityChange = () => {
+    recordLifecycleEvent(document.visibilityState === "hidden" ? "hidden" : "visible");
+  };
+  const onPageHide = () => recordLifecycleEvent("pagehide");
+  const onBeforeUnload = () => recordLifecycleEvent("beforeunload");
+  const onPageShow = (ev: PageTransitionEvent) => {
+    recordLifecycleEvent(ev.persisted ? "pageshow_restore" : "boot");
+  };
   document.addEventListener("keydown", onKeyDown, { capture: true, passive: true });
   document.addEventListener("compositionstart", onCompositionStart, { capture: true, passive: true });
   document.addEventListener("compositionend", onCompositionEnd, { capture: true, passive: true });
   document.addEventListener("drop", onDrop, { capture: true, passive: true });
+  document.addEventListener("visibilitychange", onVisibilityChange);
+  window.addEventListener("pagehide", onPageHide);
+  window.addEventListener("beforeunload", onBeforeUnload);
+  window.addEventListener("pageshow", onPageShow);
   window.addEventListener("error", onError);
   window.addEventListener("unhandledrejection", onRejection);
 
   return () => {
+    document.removeEventListener("pointerdown", onPointerDown, { capture: true });
     document.removeEventListener("click", onClick, { capture: true });
     document.removeEventListener("change", onChange, { capture: true });
     document.removeEventListener("submit", onSubmit, { capture: true });
@@ -346,6 +536,10 @@ export function installGlobalActionTelemetry(): () => void {
     document.removeEventListener("compositionstart", onCompositionStart, { capture: true });
     document.removeEventListener("compositionend", onCompositionEnd, { capture: true });
     document.removeEventListener("drop", onDrop, { capture: true });
+    document.removeEventListener("visibilitychange", onVisibilityChange);
+    window.removeEventListener("pagehide", onPageHide);
+    window.removeEventListener("beforeunload", onBeforeUnload);
+    window.removeEventListener("pageshow", onPageShow);
     window.removeEventListener("error", onError);
     window.removeEventListener("unhandledrejection", onRejection);
   };

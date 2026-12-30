@@ -1,0 +1,95 @@
+/* Non-blocking space-close dialog scrim & inline sidebar close-state indicators. */
+
+.pk-overlay.space-close-overlay {
+  background: rgba(24, 18, 28, 0.16);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+[data-theme="dark"] .pk-overlay.space-close-overlay {
+  background: rgba(8, 6, 14, 0.36);
+}
+
+.v3-space-close-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  line-height: 1.4;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+.v3-space-close-pill.is-error {
+  border-color: color-mix(in srgb, var(--blush-text) 34%, transparent);
+  background: color-mix(in srgb, var(--blush-text) 10%, transparent);
+  color: var(--blush-text);
+}
+
+.v3-space-close-pill.is-unverified {
+  border-color: color-mix(in srgb, var(--amber, #d97706) 36%, transparent);
+  background: color-mix(in srgb, var(--amber, #d97706) 11%, transparent);
+  color: var(--amber, #b45309);
+}
+
+[data-theme="dark"] .v3-space-close-pill.is-unverified {
+  color: #fbbf24;
+}
+
+.v3-space-close-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 2px 8px 4px 28px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.v3-space-close-bar.is-error {
+  border-color: color-mix(in srgb, var(--blush-text) 28%, transparent);
+}
+
+.v3-space-close-bar-msg {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+}
+
+.v3-space-close-bar-btn {
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  color: var(--ink);
+  border-radius: 6px;
+  padding: 1px 7px;
+  font-size: 11px;
+  line-height: 1.5;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.v3-space-close-bar-btn:hover {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.v3-space-close-bar-btn.is-ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--muted);
+}
+
+.v3-space-close-bar-btn.is-ghost:hover {
+  color: var(--ink);
+}

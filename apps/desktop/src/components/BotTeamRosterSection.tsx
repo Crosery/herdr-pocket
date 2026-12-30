@@ -1,5 +1,5 @@
 /**
- * Compact「协作小队」roster section embedded at the top of `.v3-dot-card`,
+ * Compact「协作小队」roster section embedded in `.v3-dot-card`,
  * plus reusable 24-avatar pure-white portrait primitives (`BotAvatarImg`,
  * `BotAvatarPickerGrid`) and evidence-only `BotSpawnInlineCard`.
  */
@@ -391,7 +391,19 @@ export const BotTeamRosterSection = memo(function BotTeamRosterSection({
               管理
             </PocketButton>
           ) : null}
-          {!creating && entries.length > 0 ? (
+          {!creating && entries.length === 0 ? (
+            <PocketButton
+              size="sm"
+              variant="ghost"
+              className="bot-team-head-link"
+              aria-label="添加协作助理"
+              data-testid="bot-team-empty-add-btn"
+              onClick={openInlineCreate}
+            >
+              <Plus {...PROFILE_ICON} />
+              添加
+            </PocketButton>
+          ) : !creating ? (
             <PocketIconButton
               size="sm"
               tooltip="添加协作助理"
@@ -510,19 +522,7 @@ export const BotTeamRosterSection = memo(function BotTeamRosterSection({
           </div>
         </div>
       ) : entries.length === 0 ? (
-        <div className="bot-team-empty-state" data-testid="bot-team-empty-state">
-          <p className="bot-team-empty-copy">让另一位助理分担一件事。</p>
-          <PocketButton
-            size="sm"
-            variant="soft"
-            className="bot-team-empty-btn"
-            data-testid="bot-team-empty-add-btn"
-            onClick={openInlineCreate}
-          >
-            <Plus {...PROFILE_ICON} />
-            <span>添加协作助理</span>
-          </PocketButton>
-        </div>
+        <p className="bot-team-empty-copy" data-testid="bot-team-empty-state">添加一位助理，分担不同的工作。</p>
       ) : (
         <div className="bot-team-list" role="group" aria-label="小队成员">
           {(preview.totalCount > COMPANION_TEAM_DEFAULT_PREVIEW_LIMIT || query) && (

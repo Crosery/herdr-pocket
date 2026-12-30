@@ -523,6 +523,8 @@ export interface BotSideSurfaceLike {
   backStack: Array<{ roomId: string | null; botId: string | null }>;
   draftByKey: Record<string, string>;
   draftVersionByKey: Record<string, number>;
+  draftAttachmentsByKey?: Record<string, unknown[]>;
+  deliveriesByKey?: Record<string, unknown[]>;
   scrollTopByKey: Record<string, number>;
 }
 
@@ -544,15 +546,19 @@ export function pruneDeletedRoomFromBotSideSurface<T extends BotSideSurfaceLike>
   const backChanged = nextBackStack.length !== prev.backStack.length;
   const draftRes = pruneMap(prev.draftByKey);
   const verRes = pruneMap(prev.draftVersionByKey);
+  const files = pruneMap(prev.draftAttachmentsByKey ?? {});
+  const sends = pruneMap(prev.deliveriesByKey ?? {});
   const scrollRes = pruneMap(prev.scrollTopByKey);
   const activeMatch = prev.roomId === cleanId;
-  if (!activeMatch && !backChanged && !draftRes.changed && !verRes.changed && !scrollRes.changed) return prev;
+  if (!activeMatch && !backChanged && !draftRes.changed && !verRes.changed && !scrollRes.changed && !files.changed && !sends.changed) return prev;
   return {
     ...prev,
     ...(activeMatch ? { roomId: null, ...(prev.tab === "room" ? { tab: "assistant" as const } : {}) } : {}),
     ...(backChanged ? { backStack: nextBackStack } : {}),
     ...(draftRes.changed ? { draftByKey: draftRes.next } : {}),
     ...(verRes.changed ? { draftVersionByKey: verRes.next } : {}),
+    ...(files.changed ? { draftAttachmentsByKey: files.next } : {}),
+    ...(sends.changed ? { deliveriesByKey: sends.next } : {}),
     ...(scrollRes.changed ? { scrollTopByKey: scrollRes.next } : {}),
   };
 }

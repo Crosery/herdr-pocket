@@ -124,11 +124,12 @@ export function inferQuickMemoryCategory(text: string): {
   return { bucket: "preference", category: "偏好", temporalKind: "stable_preference" };
 }
 
-function normalizeForSimilarity(node: AssistantMemoryNode): string {
+export function normalizeForSimilarity(node: AssistantMemoryNode): string {
   const raw = stripMemoryMarkdownNoise(node.fact || node.summary || "");
+  // Preserve signs (+/-/=/%), digits, emojis, and all semantic characters; strip only sentence punctuation & whitespace.
   return raw
     .toLowerCase()
-    .replace(/[\s\p{P}\p{S}]+/gu, "");
+    .replace(/[\s,，。！？；：、'"“”‘’()（）【】[\]]+/gu, "");
 }
 
 function toCharBigrams(norm: string): Set<string> {
@@ -207,12 +208,14 @@ export function detectDuplicateMemoryClusters(
     for (let j = i + 1; j < active.length; j += 1) {
       const na = active[i]!;
       const nb = active[j]!;
-      const sim = computeMemoryTextSimilarity(na, nb);
-      if (sim >= MEMORY_DEDUP_JACCARD_THRESHOLD) {
-        unite(na.id, nb.id);
-        const key = na.id < nb.id ? `${na.id}::${nb.id}` : `${nb.id}::${na.id}`;
-        maxSimByPair.set(key, sim);
-      }
+      // Partition by scope/authority and NEVER auto-merge non-identical content (e.g. +12 vs -12, Wed vs Thu).
+      if ((na.scope ?? "") !== (nb.scope ?? "") || (na.authority ?? "") !== (nb.authority ?? "")) continue;
+      const normA = normalizeForSimilarity(na);
+      const normB = normalizeForSimilarity(nb);
+      if (normA.length < MEMORY_DEDUP_MIN_CHARS || normA !== normB) continue;
+      unite(na.id, nb.id);
+      const key = na.id < nb.id ? `${na.id}::${nb.id}` : `${nb.id}::${na.id}`;
+      maxSimByPair.set(key, 1);
     }
   }
 

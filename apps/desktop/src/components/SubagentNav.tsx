@@ -26,6 +26,7 @@ import { rpcCall } from "../lib/relay";
 import { useClientConfig } from "../lib/config";
 import { logAction } from "../lib/log";
 import { relTime } from "../lib/store";
+import { getSubagentDraft, setSubagentDraft, subagentDraftScopeKey } from "../lib/agentDeliveryGuard";
 import { openAgentTab, shellStore } from "../shell/shellStore";
 import { SwarmHexIcon, SwarmHiveMapStrip } from "./harnesses/SwarmHiveVisuals";
 import { ModelBrandIcon } from "./ModelBrandIcon";
@@ -907,15 +908,20 @@ export function SubagentComposerBar({
 }) {
   const toast = useToast();
   const target = useMemo(() => resolveSubagentTarget(agent, current), [agent, current]);
-  const [draft, setDraft] = useState("");
+  const scopeKey = subagentDraftScopeKey(agent.key, current.key);
+  const scopeKeyRef = useRef(scopeKey);
+  const mountedRef = useRef(true);
+  const [draftState, setDraftState] = useState(() => ({ scope: scopeKey, value: getSubagentDraft(scopeKey) }));
   const [sending, setSending] = useState(false);
   const [openingStandalone, setOpeningStandalone] = useState(false);
-  const [feedback, setFeedback] = useState<{ text: string; isError?: boolean } | null>(null);
+  const [feedback, setFeedback] = useState<{ scope: string; text: string; isError?: boolean } | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-
-  useEffect(() => {
-    setFeedback(null);
-  }, [current.key]);
+  scopeKeyRef.current = scopeKey;
+  const draft = draftState.scope === scopeKey ? draftState.value : getSubagentDraft(scopeKey);
+  const activeFeedback = feedback && feedback.scope === scopeKey ? feedback : null;
+  const setDraft = useCallback((next: string) => { const k = scopeKeyRef.current; setSubagentDraft(k, next); setDraftState({ scope: k, value: next }); }, []);
+  useEffect(() => () => { mountedRef.current = false; }, []);
+  useEffect(() => { setDraftState({ scope: scopeKey, value: getSubagentDraft(scopeKey) }); setFeedback(null); setSending(false); }, [scopeKey]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -927,45 +933,20 @@ export function SubagentComposerBar({
   const handleSend = useCallback(async () => {
     const clean = draft.trim();
     if (!clean || sending) return;
+    const reqScope = scopeKeyRef.current, reqSubKey = current.key;
     setSending(true);
     setFeedback(null);
     try {
-      const res = await rpcCall(
-        agent.deviceId,
-        "subagent.send",
-        {
-          agent: agent.key,
-          sub: current.key,
-          text: clean,
-          ...(target.rosterName ? { rosterName: target.rosterName } : {}),
-          subLabel: target.subLabel,
-        },
-        15_000,
-      );
-      setDraft("");
-      const msg =
-        res.delivery === "direct"
-          ? `已直达 ${res.targetLabel}`
-          : res.queued
-            ? `已加入主协调者队列 → ${res.targetLabel}`
-            : `已转交主协调者 → ${res.targetLabel}`;
-      setFeedback({ text: msg });
-      onSentOptimistic?.({
-        id: `sub-opt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        subKey: current.key,
-        text: clean,
-        targetLabel: res.targetLabel,
-        delivery: res.delivery,
-        queued: res.queued,
-        ts: Date.now(),
-      });
-      requestAnimationFrame(() => textareaRef.current?.focus());
+      const res = await rpcCall(agent.deviceId, "subagent.send", { agent: agent.key, sub: reqSubKey, text: clean, ...(target.rosterName ? { rosterName: target.rosterName } : {}), subLabel: target.subLabel }, 15_000);
+      setSubagentDraft(reqScope, "");
+      const msg = res.delivery === "direct" ? `已直达 ${res.targetLabel}` : res.queued ? `已加入主协调者队列 → ${res.targetLabel}` : `已转交主协调者 → ${res.targetLabel}`;
+      onSentOptimistic?.({ id: `sub-opt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, subKey: reqSubKey, text: clean, targetLabel: res.targetLabel, delivery: res.delivery, queued: res.queued, ts: Date.now() });
+      if (mountedRef.current && scopeKeyRef.current === reqScope) { setDraftState({ scope: reqScope, value: "" }); setFeedback({ scope: reqScope, text: msg }); requestAnimationFrame(() => textareaRef.current?.focus()); }
     } catch (err) {
       const errMsg = (err as Error)?.message || "发送给子 Agent 失败";
-      setFeedback({ text: errMsg, isError: true });
-      toast(errMsg, true);
+      if (mountedRef.current && scopeKeyRef.current === reqScope) { setFeedback({ scope: reqScope, text: errMsg, isError: true }); toast(errMsg, true); }
     } finally {
-      setSending(false);
+      if (mountedRef.current && scopeKeyRef.current === reqScope) setSending(false);
     }
   }, [agent.deviceId, agent.key, current.key, draft, onSentOptimistic, sending, target.rosterName, target.subLabel, toast]);
 
@@ -1061,10 +1042,10 @@ export function SubagentComposerBar({
         </PocketButton>
       </div>
 
-      {feedback ? (
-        <div className={`sub-comp-feedback${feedback.isError ? " is-error" : ""}`} role="status" aria-live="polite">
+      {activeFeedback ? (
+        <div className={`sub-comp-feedback${activeFeedback.isError ? " is-error" : ""}`} role="status" aria-live="polite">
           <Check size={12} />
-          <span className="truncate">{feedback.text}</span>
+          <span className="truncate">{activeFeedback.text}</span>
         </div>
       ) : null}
     </div>

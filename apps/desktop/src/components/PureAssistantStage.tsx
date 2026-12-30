@@ -3,11 +3,14 @@ import { ArrowLeft, ArrowUpRight, Blocks, Brain, Calendar, CalendarClock, Chevro
 import { OFFICIAL_ASSISTANT_PLUGIN_CATALOG, resolveAssistantPluginReadiness, type AssistantPluginId, type PortalItem } from "@herdr-pocket/protocol";
 import { assistantSourcesStore, syncLegacyUpstreamFeedsToAssistantSources } from "../lib/assistantSourcesStore";
 import { assistantActionError, assistantConfigStore, assistantStore, loadAssistantSettings, loadAssistantWebSearch, openAssistantOnboardingModal, resolveAssistantPlugins, saveAssistantWebSearch, updateAssistantSettings, useTeaHouseEnabled, type AssistantWebSearchView } from "../lib/assistant";
-import { stopTeaHouse } from "../lib/teaHouse";
+import { stopTeaHouse, teaHouseStore } from "../lib/teaHouse";
+import { AssistantStandaloneMemoPanel, AssistantStandalonePartnersPanel, AssistantStandaloneSourcesPanel } from "./AssistantStandalonePanels";
+import "../styles/assistant-topbar-and-onboarding.css";
 import { botSideSurfaceStore, computeBotRailFit } from "../lib/botLifecycle";
 import { computeStageAnchorFit, fitPinnedPhone, measureStageAnchorBounds, resolveStageRailReservedPx, sameStageAnchorMeasurement, type StageAnchorMeasurement } from "../lib/assistantStageState";
 import { ASSISTANT_PHONE_GAP, ASSISTANT_PHONE_LEFT_OFFSET, assistantPhoneStore, computeAssistantPhoneLayout, setAssistantPhoneOpen } from "../lib/assistantPhoneState";
-import { launchPhoneSection, openPhone, phoneNavigationStore } from "../lib/phoneNavigation";
+import { setPendingPhoneMemoResume } from "../lib/phoneMemoStore";
+import { launchPhoneSection, phoneNavigationStore } from "../lib/phoneNavigation";
 import { AssistantPhoneSurface } from "./AssistantPhoneSurface";
 import { subscribeConnectorReady } from "../lib/connectorSetupClient";
 import { TeaHouseModals } from "./TeaHouseSurface";
@@ -112,12 +115,15 @@ interface AssistantToolSpec {
 }
 
 const DRAWER_TITLES = {
+  memo: "备忘录",
   abilities: "能力",
   plugins: "助理插件",
   tools: "办事工具",
   automation: "日程与提醒",
+  sources: "连接与订阅",
+  partners: "伙伴",
   config: "助理设置",
-  memories: "记忆",
+  memories: "全部助理记忆",
   onboarding: "使用引导",
 };
 type DrawerId = keyof typeof DRAWER_TITLES;
@@ -133,13 +139,14 @@ const ABILITIES_QUICK_PLUGIN_IDS: readonly AssistantPluginId[] = [
 ];
 
 function focusSection(space: AssistantSpaceId) {
-  if (space === "memories") return "memory";
+  if (space === "memo" || space === "memories") return "memory";
+  if (space === "partners") return "teahouse";
   return space === "chat" || space === "config" || space === "onboarding" ? "chat" : "capabilities";
 }
 
 const ASSISTANT_SECTIONS = [
   { id: "chat", label: "对话", testId: "assistant-chat-btn", icon: MessageSquare },
-  { id: "memories", label: "记忆", testId: "assistant-memories-btn", icon: Brain },
+  { id: "memo", label: "备忘录", testId: "assistant-memories-btn", icon: Brain },
   { id: "abilities", label: "能力", testId: "assistant-abilities-btn", icon: Blocks },
 ] as const;
 
@@ -167,8 +174,8 @@ export const AssistantHeader = memo(function AssistantHeader({
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
-  const active = drawer === "automation" || drawer === "tools" || drawer === "plugins"
-    ? "abilities" : drawer ?? "chat";
+  const active = drawer === "automation" || drawer === "tools" || drawer === "plugins" || drawer === "sources"
+    ? "abilities" : drawer === "memories" ? "memo" : drawer ?? "chat";
   const channel = ASSISTANT_SECTIONS.findIndex(s => s.id === active);
   const switcherIdx = Math.max(0, channel);
   const dropletVisible = channel >= 0;
@@ -196,19 +203,22 @@ export const AssistantHeader = memo(function AssistantHeader({
       <div className="v3-asst-topbar-left">
         <nav
           className="v3-asst-switcher"
+          data-pure-icon-bar="1"
           data-liquid-glass="1" aria-label="助理栏目"
           data-active-section={active} style={{ "--switcher-idx": String(switcherIdx) } as CSSProperties}
         >
           <span className="v3-asst-switcher-sheen" aria-hidden="true" />
           <span className="v3-asst-switcher-droplet" data-visible={dropletVisible ? "1" : "0"} aria-hidden="true" />
           {ASSISTANT_SECTIONS.map(({ id, label, testId, icon: Icon }) => (
-            <PocketButton variant="ghost" key={id} data-testid={testId} aria-label={label} title={label} aria-pressed={active === id} onClick={() => selectSpace(active === id ? "chat" : id)}>
-              <Icon {...glyph} aria-hidden="true" /><span className="v3-asst-tab-label">{label}</span>
-            </PocketButton>
+            <PocketTooltip key={id} label={label}>
+              <PocketButton variant="ghost" data-testid={testId} aria-label={label} title={label} aria-pressed={active === id} onClick={() => selectSpace(active === id ? "chat" : id)}>
+                <Icon {...glyph} aria-hidden="true" /><span className="v3-asst-tab-label">{label}</span>
+              </PocketButton>
+            </PocketTooltip>
           ))}
         </nav>
       </div>
-      <div className="v3-asst-topbar-right">
+      <div className="v3-asst-topbar-right" data-pure-icon-bar="1">
         <span className="v3-asst-switcher-sheen" aria-hidden="true" />
         {tuckedBrowserLabel && onRestoreTuckedBrowser ? (
           <PocketButton variant="ghost" size="sm"
@@ -386,7 +396,7 @@ const AssistantPluginsSpace = memo(function AssistantPluginsSpace({
   );
 });
 
-const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, backLabel, onBack, onOpenCard, selectSpace, subTab, onSubTab }: {
+const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, backLabel, onBack, onOpenCard, selectSpace, subTab, onSubTab, sourcesFocus, onOpenStandaloneMemories }: {
   drawer: DrawerId;
   motionPhase: "entering" | "open" | "closing";
   backLabel: string | null;
@@ -395,13 +405,15 @@ const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, bac
   subTab: AssistantTab;
   onSubTab: (tab: AssistantTab) => void;
   selectSpace: SelectSpace;
+  sourcesFocus: "accounts" | "subscriptions";
+  onOpenStandaloneMemories: (ctx?: { assistantId?: string; assistantName?: string; memoId?: string }) => void;
 }) {
   const dismiss = useCallback(() => selectSpace("chat"), [selectSpace]);
   const closeButton = useRef<HTMLButtonElement>(null);
   const [focusPluginId, setFocusPluginId] = useState<string | null>(null);
-  const inAbilities = drawer === "automation" || drawer === "tools" || drawer === "plugins";
-  const resolvedBackLabel = backLabel ?? (drawer === "memories" ? "对话" : inAbilities ? "能力" : "资料卡");
-  const handleBackClick = backLabel ? onBack : drawer === "memories" ? dismiss : inAbilities ? () => selectSpace("abilities") : onOpenCard;
+  const inAbilities = drawer === "automation" || drawer === "tools" || drawer === "plugins" || drawer === "sources";
+  const resolvedBackLabel = backLabel ?? (drawer === "memo" || drawer === "memories" || drawer === "partners" ? "对话" : inAbilities ? "能力" : "资料卡");
+  const handleBackClick = backLabel ? onBack : (drawer === "memo" || drawer === "memories" || drawer === "partners") ? dismiss : inAbilities ? () => selectSpace("abilities") : onOpenCard;
   const sourcesState = assistantSourcesStore.use((s) => s);
   const assistantSettings = assistantStore.use((s) => s.settings);
   const connectors = assistantConfigStore.use((s) => s.config?.connectors);
@@ -426,8 +438,10 @@ const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, bac
   );
   const builtinSubCount = 1 + (sourcesState.pocketInternalEnabled ? 1 : 0) + sourcesState.sources.filter((s) => s.enabled).length;
   const parentOverlayDepth = useContext(ModalOverlayDepthContext);
+  const [memoEditing, setMemoEditing] = useState(false);
   useEffect(() => {
     if (drawer !== "plugins") setFocusPluginId(null);
+    if (drawer !== "memo") setMemoEditing(false);
   }, [drawer]);
   useLayoutEffect(() => {
     const last = document.activeElement;
@@ -440,21 +454,22 @@ const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, bac
   }, []);
   useEffect(() => {
     const escape = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !event.defaultPrevented && overlayStore.get().open === 1) dismiss();
+      if (event.key === "Escape" && !event.defaultPrevented && overlayStore.get().open === 1) handleBackClick();
     };
     window.addEventListener("keydown", escape);
     return () => window.removeEventListener("keydown", escape);
-  }, [dismiss]);
+  }, [handleBackClick]);
+  const drawerTitle = drawer === "memo" ? `${assistantSettings.customName?.trim() || "小羊"} · 备忘录` : DRAWER_TITLES[drawer];
   return (
     <ModalOverlayDepthContext.Provider value={parentOverlayDepth + 1}>
       <aside
         className="v3-dot-drawer"
-      aria-label={DRAWER_TITLES[drawer]}
+      aria-label={drawerTitle}
       data-testid="assistant-drawer"
       data-space={drawer}
       data-motion={motionPhase}
     >
-      <div className="v3-dot-drawer-head">
+      <div className="v3-dot-drawer-head" hidden={drawer === "memo" && memoEditing}>
         <PocketButton
           size="sm"
           variant="ghost"
@@ -467,7 +482,7 @@ const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, bac
           <ArrowLeft size={14} />
           <span>{resolvedBackLabel}</span>
         </PocketButton>
-        <h2>{DRAWER_TITLES[drawer]}</h2>
+        <h2>{drawerTitle}</h2>
         {drawer === "config" && (
           <PocketButton
             size="sm"
@@ -601,9 +616,18 @@ const AssistantDrawer = memo(function AssistantDrawer({ drawer, motionPhase, bac
             <AssistantPresets onSchedule={() => selectSpace("automation")} />
           </div>
         )}
+        {drawer === "memo" && (
+          <AssistantStandaloneMemoPanel
+            onOpenAdvancedMemories={onOpenStandaloneMemories}
+            onEditingModeChange={setMemoEditing}
+            onCloseStandalone={dismiss}
+          />
+        )}
         {drawer === "plugins" && <AssistantPluginsSpace initialExpandedId={focusPluginId} />}
         {drawer === "tools" && <AssistantToolsPanel onCloseDrawer={dismiss} />}
         {drawer === "automation" && <AssistantAutomationSpace />}
+        {drawer === "sources" && <AssistantStandaloneSourcesPanel focus={sourcesFocus} />}
+        {drawer === "partners" && <AssistantStandalonePartnersPanel onClose={dismiss} />}
         {drawer === "memories" && <AssistantInlineMemoriesSpace />}
         {drawer === "config" && <AssistantInlineConfigSpace subTab={subTab} onSubTab={onSubTab} />}
         {drawer === "onboarding" && <AssistantInlineOnboarding onClose={dismiss} onApplied={dismiss} />}
@@ -1049,22 +1073,34 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     const label = ev.label || ev.connectorKind;
     toast(`已连接「${label}」，正在继续任务`);
   }), [toast]);
+  const [sourcesFocus, setSourcesFocus] = useState<"accounts" | "subscriptions">("accounts");
+  const teaPendingRoomId = teaHouseStore.use((s) => s.pendingOpenRoomId);
+  useEffect(() => {
+    if (!teaHouseEnabled || !teaPendingRoomId || assistantPhoneStore.get().open) return;
+    setActiveSpace("partners");
+  }, [teaHouseEnabled, teaPendingRoomId]);
   const selectSpace = useCallback((target: Parameters<SelectSpace>[0]) => {
-    if (target === "social" || target === "subscriptions") {
-      launchPhoneSection(target === "social" ? "accounts" : target, "main");
-      return;
-    }
-    const direct = target === "memories";
-    leavePhoneSection(direct ? "memory" : target === "chat" ? "chat" : "drawer");
-    if (inlineBrowser && target !== "chat") closeAssistantInlineBrowser();
-    const next = direct ? target : toggleAssistantSpace(activeSpace, target);
+    const resolvedTarget: AssistantSpaceId =
+      target === "social" || target === "subscriptions"
+        ? "sources"
+        : target === "memories"
+          ? "memo"
+          : target;
+    if (target === "social") setSourcesFocus("accounts");
+    else if (target === "subscriptions") setSourcesFocus("subscriptions");
+    leavePhoneSection(resolvedTarget === "chat" ? "chat" : resolvedTarget === "memo" ? "memory" : "drawer");
+    if (inlineBrowser && resolvedTarget !== "chat") closeAssistantInlineBrowser();
+    const next =
+      (target === "social" || target === "subscriptions") && activeSpace === "sources"
+        ? "sources"
+        : toggleAssistantSpace(activeSpace, resolvedTarget);
     if (next === "chat") {
       setNavStack([]);
       if (fit.profileExclusive) setProfileOpen(false);
     } else if (next !== activeSpace) {
       pushCurrentFrame();
     }
-    if (target === "config") setSubTab("reply");
+    if (resolvedTarget === "config") setSubTab("reply");
     setActiveSpace(next);
     if (!isOutboundUiStateSyncSuppressed()) {
       recordLocalFocusPosition({ workbenchMode: "assistant", assistantSection: focusSection(next) });
@@ -1088,39 +1124,78 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     if (!section) return;
     if (localLastInteractionAt > 0 && (state.lastFocus?.updatedAt ?? 0) <= localLastInteractionAt) return;
     if (section === "teahouse") {
-      if (teaHouseEnabled) openPhone("partners");
+      if (teaHouseEnabled) setActiveSpace("partners");
     } else {
       leavePhoneSection(section === "memory" ? "memory" : section === "capabilities" ? "drawer" : "chat");
-      setActiveSpace(section === "memory" ? "memories" : section === "capabilities" ? "abilities" : "chat");
+      setActiveSpace(section === "memory" ? "memo" : section === "capabilities" ? "abilities" : "chat");
     }
   }, [remoteHydrationSeq, teaHouseEnabled, leavePhoneSection]);
   const navStackRef = useRef(navStack);
   navStackRef.current = navStack;
   const profileOpenRef = useRef(profileOpen);
   profileOpenRef.current = profileOpen;
+  const [memoGraphReturn, setMemoGraphReturn] = useState<{ assistantId: string; memoId?: string; fromPhone: boolean; viewerKey: string; generationUid?: string; generation?: number } | null>(null);
+  const memoGraphReturnRef = useRef<{ assistantId: string; memoId?: string; fromPhone: boolean; viewerKey: string; generationUid?: string; generation?: number } | null>(null);
+  const lastMemoViewerRef = useRef(`${server ?? ""}|${deviceId ?? ""}`);
+  useEffect(() => {
+    const sync = () => {
+      const s = settingsStore.get();
+      const next = `${s.server ?? ""}|${s.deviceId ?? ""}`;
+      if (next !== lastMemoViewerRef.current) {
+        lastMemoViewerRef.current = next;
+        const prev = memoGraphReturnRef.current;
+        if (prev) { memoGraphReturnRef.current = null; setMemoGraphReturn(null); setPendingPhoneMemoResume(prev.assistantId, undefined); }
+      }
+    };
+    return settingsStore.subscribe(sync);
+  }, []);
 
   const goBack = useCallback(() => {
     const prev = navStackRef.current;
     const target = prev[prev.length - 1];
+    const rawRetMemo = activeSpace === "memories" ? memoGraphReturnRef.current : null;
+    if (rawRetMemo) { memoGraphReturnRef.current = null; setMemoGraphReturn(null); }
+    const curS = settingsStore.get();
+    const curViewer = `${curS.server ?? ""}|${curS.deviceId ?? ""}`;
+    const roster = assistantPhoneStore.get().assistants;
+    const seatMatch = rawRetMemo && rawRetMemo.assistantId !== "main" ? (Array.isArray(roster) ? roster.find((a) => a.id === rawRetMemo.assistantId) ?? null : null) : undefined;
+    const genOk = seatMatch === undefined ? true : Boolean(seatMatch && ((rawRetMemo?.generationUid !== undefined || seatMatch.generationUid !== undefined) ? rawRetMemo?.generationUid === seatMatch.generationUid : (rawRetMemo?.generation !== undefined || seatMatch.generation !== undefined) ? rawRetMemo?.generation === seatMatch.generation : true));
+    const retMemo = rawRetMemo && rawRetMemo.viewerKey === curViewer && genOk ? rawRetMemo : null;
+    if (rawRetMemo && !retMemo) setPendingPhoneMemoResume(rawRetMemo.assistantId, undefined);
     if (!target) {
+      if (retMemo) {
+        setPendingPhoneMemoResume(retMemo.assistantId, retMemo.memoId);
+        if (retMemo.fromPhone) {
+          setActiveSpace("chat");
+          launchPhoneSection("memo", retMemo.assistantId);
+        } else {
+          setActiveSpace("memo");
+        }
+        return;
+      }
       setActiveSpace("chat");
       return;
     }
     setNavStack(prev.slice(0, -1));
-    setActiveSpace(target.space);
+    setActiveSpace(retMemo && !retMemo.fromPhone ? "memo" : target.space);
     setProfileOpen(target.profileOpen);
     setSubTab(target.subTab);
+    if (retMemo) {
+      setPendingPhoneMemoResume(retMemo.assistantId, retMemo.memoId);
+      if (retMemo.fromPhone) launchPhoneSection("memo", retMemo.assistantId);
+    }
     if (!isOutboundUiStateSyncSuppressed()) {
       recordLocalFocusPosition({ workbenchMode: "assistant", assistantSection: focusSection(target.space) });
     }
-  }, []);
+  }, [activeSpace]);
   const backLabel = useMemo(() => {
+    if (activeSpace === "memories" && memoGraphReturn) return "备忘录";
     const top = navStack[navStack.length - 1];
     if (!top) return null;
     if (top.space !== "chat") return DRAWER_TITLES[top.space as DrawerId] ?? "上一页";
     if (top.profileOpen) return "资料卡";
     return null;
-  }, [navStack]);
+  }, [activeSpace, memoGraphReturn, navStack]);
   const toggleCard = useCallback(() => {
     leavePhoneSection("card");
     if (inlineBrowser) {
@@ -1145,8 +1220,23 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
       setAgentFloatingTucked(ASSISTANT_CU_AGENT_KEY, false);
     }
   }, [drawer, effectivePipVisible, inlineBrowser, leavePhoneSection]);
-  const openSources = useCallback(() => launchPhoneSection("subscriptions", "main"), []);
-  const openMemories = useCallback(() => selectSpace("memories"), [selectSpace]);
+  const openSources = useCallback(() => selectSpace("subscriptions"), [selectSpace]);
+  const openAdvancedMemories = useCallback((ctx?: { assistantId?: string; assistantName?: string; memoId?: string }, fromPhone = true) => {
+    const aid = ctx?.assistantId || (fromPhone ? assistantPhoneStore.get().activeAssistantId : "main") || "main";
+    const s = settingsStore.get();
+    const roster = assistantPhoneStore.get().assistants;
+    const seat = aid !== "main" && Array.isArray(roster) ? roster.find((a) => a.id === aid) : undefined;
+    const ret = { assistantId: aid, memoId: ctx?.memoId, fromPhone, viewerKey: `${s.server ?? ""}|${s.deviceId ?? ""}`, ...(seat?.generationUid !== undefined ? { generationUid: seat.generationUid } : {}), ...(seat?.generation !== undefined ? { generation: seat.generation } : {}) };
+    memoGraphReturnRef.current = ret; setMemoGraphReturn(ret);
+    if (fromPhone) leavePhoneSection("memory");
+    if (inlineBrowser) closeAssistantInlineBrowser();
+    pushCurrentFrame();
+    setActiveSpace("memories");
+  }, [inlineBrowser, leavePhoneSection, pushCurrentFrame]);
+  const openStandaloneAdvancedMemories = useCallback(
+    (ctx?: { assistantId?: string; assistantName?: string; memoId?: string }) => openAdvancedMemories(ctx, false),
+    [openAdvancedMemories],
+  );
   const openConfig = useCallback((tab: AssistantTab = "models") => {
     leavePhoneSection("drawer");
     pushCurrentFrame();
@@ -1262,15 +1352,17 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
       <div className={`v3-asst-body is-centered${exclusive ? " is-exclusive" : ""}`} data-rail={railMode} data-anchor-fit={anchorFit} data-phone-dock={phoneLayout.mode === "docked" ? "open" : "closed"} style={bodyStyle} ref={body}>
         <AiBrowserFloatingPiP scopeAgentKeys={[ASSISTANT_CU_AGENT_KEY]} strictScopeOnly />
         <AssistantPhoneSurface layout={phoneLayout}
+          onOpenAdvancedMemories={openAdvancedMemories}
           onDismiss={() => { setAssistantPhoneOpen(false); recordLocalFocusPosition({ workbenchMode: "assistant", assistantSection: focusSection(yieldedRightRef.current?.space ?? activeSpace) }); }} />
         <main className="v3-asst-center">
           <AssistantView
             fullStage
+            parked={exclusive}
             blockedCount={fleet.blocked.length}
             workingCount={fleet.working.length}
             onOpenAgent={jumpFromAssistantToAgent}
             onOpenSources={openSources}
-            onOpenMemories={openMemories}
+            onOpenMemories={() => selectSpace("memories")}
             onOpenConfig={openConfig}
             onOpenOnboarding={() => openAssistantOnboardingModal()}
             onToggleProfile={toggleCard}
@@ -1401,6 +1493,8 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
             selectSpace={selectSpace}
             subTab={subTab}
             onSubTab={setSubTab}
+            sourcesFocus={sourcesFocus}
+            onOpenStandaloneMemories={openStandaloneAdvancedMemories}
           />
         )}
 

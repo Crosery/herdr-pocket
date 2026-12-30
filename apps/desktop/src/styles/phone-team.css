@@ -1,0 +1,135 @@
+.ap-screen .phone-team {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
+}
+.phone-team .phone-team-list {
+  flex: 1 1 auto;
+  padding: 4px 10px 10px;
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+}
+.phone-team .phone-team-caption, .phone-team .phone-team-actions, .phone-team .phone-team-choice {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 7px;
+}
+.phone-team .phone-team-caption {
+  justify-content: space-between;
+  padding: 6px 10px;
+  color: var(--radio-muted);
+  font-size: var(--rd-small);
+}
+.phone-team .phone-team-caption strong { color: var(--radio-ink); }
+.phone-team .phone-team-actions {
+  justify-content: space-between;
+  padding: 7px 10px;
+  border-top: 1px solid var(--rd-rule);
+}
+.phone-team .phone-team-actions small { flex: 1 1 auto; min-width: 0; }
+.phone-team .phone-team-name { margin: 0 10px 5px; }
+.phone-team .phone-team-name .pk-input { width: 100%; }
+.ap-screen .phone-team .pk-btn.phone-team-row {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: flex-start;
+  padding: 8px 5px;
+  gap: 9px;
+  min-width: 0;
+  height: auto;
+  width: 100%;
+  text-align: left;
+  border: 0;
+  background: transparent;
+  font-weight: 500;
+  font-size: var(--rd-body);
+}
+.phone-team .phone-team-choice { padding-right: 7px; }
+/* Keep the native Pocket glyph at 16 px but give it a full finger target. */
+.phone-team .phone-team-choice .pk-checkbox {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  position: relative;
+  border: none;
+  background: transparent;
+}
+.phone-team .phone-team-choice .pk-checkbox::before {
+  content: "";
+  position: absolute;
+  inset: 8px;
+  border-radius: 5px;
+  background: var(--radio-sheet);
+  border: 1.5px solid var(--radio-muted);
+}
+.phone-team .phone-team-choice .pk-checkbox.checked::before {
+  background: var(--ap-action, var(--radio-ink));
+  border-color: var(--ap-action, var(--radio-ink));
+}
+.phone-team .phone-team-choice .pk-checkbox svg { position: relative; color: var(--ap-on-action, var(--radio-sheet)); }
+.phone-team .phone-team-choice, .phone-team .phone-team-line { border-bottom: 1px solid var(--rd-rule); }
+.phone-team .phone-team-choice:has(.pk-checkbox[aria-checked=true]) {
+  background: color-mix(in srgb, var(--ap-ink, var(--radio-ink)) 7%, transparent);
+}
+.phone-team .phone-team-avatar {
+  display: grid;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  place-items: center;
+  border-radius: 9px;
+  overflow: hidden;
+  color: var(--radio-ink);
+  background: var(--radio-sheet);
+}
+.phone-team .phone-team-avatar img { width: 100%; height: 100%; object-fit: cover; }
+.ap-shell[data-standard] .phone-team .phone-team-avatar { border-radius: 50%; }
+.phone-team .phone-team-meta { flex: 1 1 auto; display: grid; min-width: 0; gap: 2px; }
+.phone-team .phone-team-meta small { font-weight: 500; }
+.phone-team .phone-team-row:is(:hover,:focus-visible) small { color: inherit; }
+.phone-team .phone-team-row svg { flex: none; }
+.phone-team .phone-team-status {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  min-height: 0;
+  text-align: center;
+  color: var(--radio-muted);
+  font-size: var(--rd-body);
+  overflow-wrap: anywhere;
+}
+.phone-team .phone-team-status > strong { color: var(--radio-ink); }
+.phone-team .phone-team-error {
+  margin: 5px 9px;
+  color: var(--radio-ink);
+  font-size: var(--rd-small);
+  overflow-wrap: anywhere;
+}
+.phone-team .ap-composer small { display: block; margin-bottom: 4px; }
+.phone-team .ap-thread-sub { display: block; }
+.phone-team .ap-messages .pk-btn { align-self: center; flex: none; }
+.phone-team .ap-msg-meta { min-width: 0; }
+.phone-team .ap-msg-meta .ap-msg-sender { min-width: 0; }
+.phone-team .ap-bubble { user-select: text; }
+.phone-team .phone-team-quote {
+  display: block;
+  max-width: 100%;
+  border-left: 2px solid var(--radio-muted);
+  padding-inline: 5px;
+  box-sizing: border-box;
+}
+@container receiver (max-height: 310px) {
+  .phone-team .phone-team-caption, .phone-team .phone-team-actions { padding-block: 3px; }
+  .phone-team .phone-team-status { padding: 5px; gap: 3px; }
+}

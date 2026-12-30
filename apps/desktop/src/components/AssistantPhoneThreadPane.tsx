@@ -1,6 +1,8 @@
 import { usePhoneReading } from "../lib/usePhoneReading";
 import { useImeKeyGuard } from "../lib/composerKeys";
-import { memo, useMemo, type MouseEvent, type RefObject } from "react";
+import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent, type RefObject } from "react";
+import { PhoneHistoryPager } from "@herdr-pocket/protocol";
+import { loadEarlierPhoneMessages, markSocialPhoneThreadReadRemote } from "../lib/assistantPhoneClient";
 import { ArrowLeft, MessageCircle, Send, Users } from "lucide-react";
 import {
   channelLabelOf,
@@ -51,7 +53,23 @@ export const AssistantPhoneThreadPane = memo(function AssistantPhoneThreadPane({
   busy,
 }: AssistantPhoneThreadPaneProps) {
   const ime = useImeKeyGuard();
-  const {pending,latest} = usePhoneReading(threadScrollRef,activeThreadIsoKey,thread.messages.length);
+  const [pager] = useState(() => new PhoneHistoryPager<AssistantPhoneThread>());
+  const history = useSyncExternalStore(pager.subscribe, pager.snapshot, pager.snapshot);
+  const displayed = history.page ?? thread;
+  const readingKey = history.page ? JSON.stringify([activeThreadIsoKey, history.path.at(-1)]) : activeThreadIsoKey;
+  const { pending, latest } = usePhoneReading(threadScrollRef, readingKey, displayed.messages.length);
+  const move = (direction: "older" | "newer") => void pager.move(direction, thread, before => loadEarlierPhoneMessages(thread, before));
+  const seenPage = useRef<object | null>(null);
+  useEffect(() => {
+    // A gesture that never committed a pane is not a read. Likewise an
+    // automatic snapshot refresh is not another visit to the live page.
+    const visit = history.page ?? pager;
+    if (seenPage.current === visit || !phone.serverBacked || phone.previewActive) return;
+    seenPage.current = visit;
+    if (displayed.unreadCount && displayed.messages.some(m => m.senderKind === "external")) {
+      void markSocialPhoneThreadReadRemote(thread.id, displayed);
+    }
+  }, [pager, history.page, displayed, thread.id, phone.serverBacked, phone.previewActive]);
   const draftValue = activeThreadIsoKey ? (phone.draftsByKey[activeThreadIsoKey] ?? "") : "";
   const unconfirmed = useMemo(() => {
     for (let i = thread.messages.length - 1; i >= 0; i--) {
@@ -100,11 +118,16 @@ export const AssistantPhoneThreadPane = memo(function AssistantPhoneThreadPane({
         platform={platform}
         accountName={account === thread.title ? "与会话同名" : account === platform ? "未命名" : account}
         accountAvatarUrl={activeThreadAccount?.avatarUrl || thread.accountAvatarUrl}
-        replyAs={onSendTakeover ? currentAssistant.name : undefined}
+        replyAs={onSendTakeover && !history.page ? currentAssistant.name : undefined}
       />
 
       <div className="ap-messages" ref={threadScrollRef}>
-        {thread.messages.map((m, index) => (
+        {displayed.beforeMessageId && (
+          <PocketButton size="sm" disabled={history.loading || busy} onClick={() => move("older")}
+            data-testid="phone-older-messages">{history.loading ? "正在加载…" : "更早消息"}</PocketButton>
+        )}
+        {history.error && <small role="status">{history.error}</small>}
+        {displayed.messages.map((m, index) => (
           <RadioDispatch
             key={m.id}
             side={m.senderKind}
@@ -113,7 +136,7 @@ export const AssistantPhoneThreadPane = memo(function AssistantPhoneThreadPane({
             time={m.timeLabel}
             tag={m.deliveryState === "unverified" ? undefined : m.statusTag}
             receipt={m.deliveryState}
-            continuation={continuesDispatch(thread.messages[index - 1], m, thread.chatType === "dm")}
+            continuation={continuesDispatch(displayed.messages[index - 1], m, thread.chatType === "dm")}
           >
             {m.quote && <div className="ap-msg-quote truncate">引用：{m.quote}</div>}
             {m.text && <div className="ap-bubble">{m.text}</div>}
@@ -131,24 +154,35 @@ export const AssistantPhoneThreadPane = memo(function AssistantPhoneThreadPane({
           </RadioDispatch>
         ))}
 
-        {isDrafting ? (
-          <div className="ap-msg is-assistant rd-dispatch" data-testid="assistant-phone-drafting-bubble">
+        {isDrafting && !history.page ? (
+          <div
+            className="ap-msg is-assistant rd-dispatch"
+            data-testid="assistant-phone-drafting-bubble"
+            role="status"
+            aria-live="polite"
+            aria-label={`${currentAssistant.name}正在输入回复`}
+          >
             <div className="ap-msg-meta">
               {companionAvatar ? <img src={companionAvatar} alt="" className="ap-msg-mini-avatar" /> : null}
               <span className="ap-msg-sender">{currentAssistant.name}</span>
-              <span className="ap-msg-tag is-live">正在输入</span>
             </div>
-            <div className="ap-bubble ap-drafting-wave" aria-label={`${currentAssistant.name}正在输入回复`}>
-              <span />
-              <span />
-              <span />
+            <div className="ap-bubble ap-drafting-steady">
+              <span className="ap-drafting-label">正在输入回复…</span>
             </div>
           </div>
         ) : null}
       </div>
 
       {pending > 0 && <PocketButton size="sm" onClick={latest}>下方 {pending} 条新消息</PocketButton>}
-      <footer className="ap-composer">
+      {history.page ? (
+        <footer className="ap-composer">
+          <div className="ap-owner-control">
+            <small>历史消息 · 只读</small>
+            {history.path.length > 1 && <PocketButton size="sm" disabled={history.loading} onClick={() => move("newer")}>较新消息</PocketButton>}
+            <PocketButton size="sm" onClick={pager.live} data-testid="phone-live-messages">回到最新</PocketButton>
+          </div>
+        </footer>
+      ) : <footer className="ap-composer">
         {thread.takenOver && (
           <div className="ap-owner-control" data-testid="assistant-phone-takeover">
             <small>你已接管，自动回复已暂停</small>
@@ -193,7 +227,7 @@ export const AssistantPhoneThreadPane = memo(function AssistantPhoneThreadPane({
             {phone.serverBacked ? "当前会话只读，暂时无法发送消息" : "历史消息只读，无法回复"}
           </small>
         )}
-      </footer>
+      </footer>}
     </div>
   );
 });

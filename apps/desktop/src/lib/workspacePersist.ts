@@ -26,6 +26,17 @@ const adapters = new Map<WorkspaceSectionName, WorkspaceSectionAdapter>();
 
 let loadedSnapshot: WorkspaceStateSnapshot | null = null;
 let hasHydrated = false;
+let workspaceLifetime = {};
+const afterHydration = new Set<(lifetime: object) => void>();
+
+/** Run once after registered sections have settled, even without a snapshot.
+ * Observers must not initiate a second native read just to await completion. */
+export function onWorkspaceHydrated(listener: (lifetime: object) => void): () => void {
+  if (hasHydrated && !applyingHydration) listener(workspaceLifetime);
+  else afterHydration.add(listener);
+  return () => { afterHydration.delete(listener); };
+}
+
 let hydratingPromise: Promise<void> | null = null;
 let applyingHydration = false;
 let dirtyDuringHydrate = false;
@@ -165,6 +176,11 @@ export async function hydrateWorkspaceState(): Promise<void> {
       lastBodyJson = JSON.stringify(collectSections(), omitPreviewLocation);
     }
 
+    const ready = Array.from(afterHydration);
+    afterHydration.clear();
+    for (const listener of ready) {
+      try { listener(workspaceLifetime); } catch { /* A view observer must not prevent a workspace flush. */ }
+    }
     if (dirtyDuringHydrate) {
       dirtyDuringHydrate = false;
       await flushWorkspaceStateNow();
@@ -266,6 +282,8 @@ export function resetWorkspacePersistForTest(): void {
   }
   loadedSnapshot = null;
   hasHydrated = false;
+  workspaceLifetime = {};
+  afterHydration.clear();
   hydratingPromise = null;
   applyingHydration = false;
   dirtyDuringHydrate = false;

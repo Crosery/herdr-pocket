@@ -3,7 +3,7 @@ import { ArrowLeft, CircleAlert, Contact, Inbox, Mail, MessageCircleMore, Plus, 
 import type { AssistantPhoneAccount } from "../lib/assistantPhoneTypes";
 import { assistantSourcesStore } from "../lib/assistantSourcesStore";
 import { phoneSyncIssue, phoneSyncReasons, phoneSyncStore, retryPhoneSync, type PhoneSyncIssue } from "../lib/phoneSyncState";
-import { openPartnerPage, startPhoneSourceSetup, type InboxFilter } from "../lib/phoneNavigation";
+import { openPhone, openPartnerPage, startPhoneSourceSetup, type InboxFilter } from "../lib/phoneNavigation";
 import { PocketButton } from "./PocketUI";
 import { SocialBrandIcon } from "./SocialBrandIcons";
 
@@ -71,7 +71,8 @@ function SyncRecovery({ issue, account, loading }: {
           details && account ? "选择对应应用，重新连接账号。" : hint}</p>
         {account && details ? (
           <PocketButton variant="soft" size="sm" data-testid="phone-repair-account"
-            onClick={() => startPhoneSourceSetup("accounts")}>管理连接</PocketButton>
+            onClick={() => account.assistantId === "main" ? startPhoneSourceSetup("accounts")
+              : openPhone("sources", account.assistantId)}>管理连接</PocketButton>
         ) : flow?.guide && !details ? (
           <PocketButton variant="soft" size="sm" data-testid="phone-sync-guide"
             onClick={() => setDetails(true)}>{flow.action}</PocketButton>
@@ -94,12 +95,19 @@ export function PhoneInboxEmpty({ accounts, assistantId, filter }: EmptySources)
   const sync = phoneSyncStore.use(s => s);
   const subscriptions = assistantSourcesStore.use(s =>
     assistantId === "main" && s.sources.some(source => source.enabled));
+  if (filter === "team") return (
+    <div className="ap-empty" data-testid="assistant-phone-empty" data-state="team">
+      <Contact size={29} aria-hidden />
+      <strong>还没有助理会话</strong>
+      <PocketButton variant="soft" size="sm" onClick={() => openPhone("contacts")}>打开通讯录</PocketButton>
+    </div>
+  );
   const partner = filter === "partners";
   const updates = filter === "updates";
   const relevant = updates || partner ? [] : accounts;
   const online = relevant.filter(account => account.enabled && account.liveState === "connected");
   const failed = relevant.find(account => account.enabled && (account.liveState === "error" || account.liveState === "needs_pairing"));
-  const hasFeed = subscriptions && (updates || filter === "all");
+  const hasFeed = subscriptions && updates;
   const channels = new Map(online.map(account => [account.channel, account.channelLabel]));
   const linked = channels.size > 0 || hasFeed;
   const issue = !partner && !updates && sync.phase === "error" ? phoneSyncIssue(sync.reason) : undefined;
@@ -127,7 +135,7 @@ export function PhoneInboxEmpty({ accounts, assistantId, filter }: EmptySources)
 
   const owner = assistantId === "main";
   const title = partner ? "还没有伙伴消息" : pending ? "正在连接应用" : updates ? "订阅你关心的动态" : "在这里收取消息";
-  const action = partner ? "添加伙伴" : updates ? "添加订阅" : "接入消息渠道";
+  const action = partner ? "添加伙伴" : updates ? "添加订阅" : !owner && filter === "all" ? "联系主助理" : owner ? "接入消息渠道" : "查看来源";
   return (
     <div className="ap-empty" data-testid="assistant-phone-empty" data-state="unconnected">
       <div className="ap-mail-stack" aria-hidden>
@@ -136,10 +144,12 @@ export function PhoneInboxEmpty({ accounts, assistantId, filter }: EmptySources)
       </div>
       <strong>{title}</strong>
       {!pending && <>
-        {!partner && <p>{!owner ? "在主助理的手机中接入，完成后可返回这里。"
-          : updates ? "新的简报会按时间排列在这里。" : "私聊、群聊和订阅动态，集中查看。"}</p>}
+        {!partner && <p>{!owner ? "可直接联系主助理，不需要接入外部账号。"
+          : updates ? "新的简报会按时间排列在这里。" : "助理、伙伴和外部应用的私聊与群聊。"}</p>}
         <PocketButton variant="soft" size="sm" data-testid="phone-inbox-connect"
-          onClick={() => partner ? openPartnerPage({ kind: "add" }) : startPhoneSourceSetup(updates ? "subscriptions" : "accounts")}>
+          onClick={() => partner ? openPartnerPage({ kind: "add" })
+            : !owner ? openPhone(filter === "all" ? "contacts" : "sources")
+            : startPhoneSourceSetup(updates ? "subscriptions" : "accounts")}>
           <Plus size={15} strokeWidth={2} />{action}
         </PocketButton>
       </>}

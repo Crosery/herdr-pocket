@@ -21,6 +21,8 @@ import {
   X,
 } from "lucide-react";
 import type { AssistantExecutionMode, Reminder } from "@herdr-pocket/protocol";
+import { isMockServer } from "../lib/mock";
+import { settingsStore } from "../lib/store";
 import { assistantActionError } from "../lib/assistant";
 import { subscribeSecondTick } from "../lib/energyClock";
 import {
@@ -49,6 +51,7 @@ export interface AssistantStartHeaderProps {
   stageState: AssistantStageViewModel;
   assistantName: string;
   isFullDotStage: boolean;
+  compactPhone?: boolean;
   retryingLoad?: boolean;
   welcomeMascotSlot?: ReactNode;
   onRetryLoad: () => void;
@@ -61,6 +64,7 @@ export const AssistantStartHeader = memo(function AssistantStartHeader({
   stageState,
   assistantName,
   isFullDotStage,
+  compactPhone,
   retryingLoad = false,
   welcomeMascotSlot,
   onRetryLoad,
@@ -69,9 +73,10 @@ export const AssistantStartHeader = memo(function AssistantStartHeader({
   onOpenOnboarding,
 }: AssistantStartHeaderProps) {
   const { kind, statusLine } = stageState;
+  const demo = settingsStore.use((s) => isMockServer(s.server));
 
   let title = isFullDotStage ? "今天想一起做什么？" : `认识一下你的${assistantName}`;
-  let subtitle: string | null = "说说想做的事，或把文件拖到这里。";
+  let subtitle: string | null = compactPhone ? "说说想做的事，或点「＋」添加文件。" : "说说想做的事，或把文件拖到这里。";
   if (kind === "connecting_empty") {
     title = "可以先写下来";
     subtitle = statusLine || "正在连接中继，内容会先保留在输入框里。";
@@ -81,13 +86,18 @@ export const AssistantStartHeader = memo(function AssistantStartHeader({
       ? assistantActionError(new Error(statusLine), "读取对话历史失败，请稍后重试。")
       : "读取对话历史失败，请稍后重试。";
   } else if (kind === "no_model_empty") {
-    title = "先选一个可用能力";
-    subtitle = statusLine || "还没有可用的回复模型，可选择已发现的能力或进入设置。";
+    title = "开始对话";
+    subtitle = statusLine?.includes("在线会话")
+      ? "还没选择在线会话，也可以切换到模型。"
+      : "连上模型，我就能回复你了。";
+  } else if (demo) {
+    title = "试试「看看待办」";
+    subtitle = "这里只展示本地示例，不会操作你的电脑。";
   }
 
   return (
     <div
-      className={`asst-dot-welcome asst-start-head is-state-${kind}`}
+      className={`asst-dot-welcome asst-start-head asst-first-line is-state-${kind}`}
       data-testid="assistant-dot-welcome"
       data-stage-state={kind}
     >
@@ -124,12 +134,12 @@ export const AssistantStartHeader = memo(function AssistantStartHeader({
         <div className="asst-start-state-actions" data-testid="assistant-stage-no-model-actions">
           <PocketButton
             size="sm"
-            variant="soft"
+            variant="primary"
             data-testid="assistant-stage-pick-engine-btn"
             onClick={onPickEngine}
           >
-            <SlidersHorizontal size={13} />
-            <span>选择可用能力</span>
+            <SlidersHorizontal size={14} aria-hidden="true" />
+            <span>选择模型</span>
           </PocketButton>
           <PocketButton
             size="sm"
@@ -137,8 +147,7 @@ export const AssistantStartHeader = memo(function AssistantStartHeader({
             data-testid="assistant-stage-open-settings-btn"
             onClick={onOpenSettings}
           >
-            <Settings size={13} />
-            <span>进入设置</span>
+            <span>助理设置</span>
           </PocketButton>
           {onOpenOnboarding ? (
             <PocketButton
@@ -229,7 +238,7 @@ export const AssistantStartFooter = memo(function AssistantStartFooter({
               data-testid="welcome-open-onboarding-pill"
               onClick={onOpenOnboarding}
             >
-              <span>选择首选回复模型</span>
+              <span>使用引导</span>
               <ChevronRight size={12} aria-hidden="true" />
             </button>
           </div>

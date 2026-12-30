@@ -4,7 +4,7 @@ import type { Agent, Device } from "@herdr-pocket/protocol";
 import { VendorAvatar } from "../components/MascotAndVendor";
 import { EmptyState, useToast } from "../components/PocketUI";
 import { StatusIndicatorGlyph } from "../components/StatusIndicator";
-import { setPendingChatJump } from "../lib/paneFind";
+import { buildAgentSearchTarget, dispatchPaneFind, isAgentSearchOwner, setPendingChatJump } from "../lib/paneFind";
 import { getAgentByKeyIndex, relTime, settingsStore } from "../lib/store";
 import { canUseChatUi, lastChange, type ListGroup } from "../shell/agentInfo";
 import { splitHighlightSegments } from "../shell/fuzzySearch";
@@ -212,14 +212,14 @@ export function MobileSmartSearchPanel({
   const handleOpenMessage = (hit: MobileMessageSearchHit) => {
     const target = hit.agentKey ? liveByKey.get(hit.agentKey) : undefined;
     if (hit.agentKey && target) {
-      const jumpQuery = query.trim().replace(/^chat:\s*/i, "").trim() || query.trim();
-      if (jumpQuery) {
-        setPendingChatJump(hit.agentKey, {
-          query: jumpQuery,
-          ...(hit.eventId ? { eventId: hit.eventId } : {}),
-        });
+      const jump = buildAgentSearchTarget(hit);
+      if (!jump || !canUseChatUi(target) || !isAgentSearchOwner(jump, target)) {
+        toast("无法定位原消息，可能已切换会话或缺少消息标识");
+        return;
       }
-      onSelectAgent(hit.agentKey, canUseChatUi(target) ? "chat" : "term");
+      setPendingChatJump(hit.agentKey, jump);
+      onSelectAgent(hit.agentKey, "chat");
+      dispatchPaneFind({ action: "open", targetAgentKey: hit.agentKey, seedQuery: jump.query, targetEventId: jump.eventId });
       return;
     }
     toast(`历史会话「${hit.title || hit.sessionKey}」当前未在运行中`);

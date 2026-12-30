@@ -349,7 +349,7 @@ export async function checkForUpdate(
   minExpectedVersion?: string,
   channelOverride?: UpdateChannel,
 ): Promise<ReleaseUpdateInfo | null> {
-  if (isH5Web() && reason !== "manual") return null;
+  if ((isH5Web() && reason !== "manual") || (typeof __POCKET_TRIAL_ISOLATED__ !== "undefined" && __POCKET_TRIAL_ISOLATED__)) return null;
   ensureProgressListener();
   const effectiveCh: UpdateChannel =
     reason === "manual" && channelOverride ? normalizeUpdateChannel(channelOverride) : activeUpdateChannel();

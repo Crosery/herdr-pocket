@@ -522,18 +522,23 @@
   min-width: 44px;
 }
 .assistant-pane-root[data-conversation] .asst-msg-meta .asst-save-task-link { justify-content: center; }
-/* The trace header takes over from the waiting icon. Detail rows remain
-   readable without their own loops or invisible highlight sweeps. */
+/* One quiet highlight moves through the current action, never the rows,
+   body or timer. The entire label remains readable without animation. */
 .pk-trace-motion .ctv-shimmer-decor { display: none; }
-.pk-trace-motion .ctv-root .ctv-ds-row-live-dot,
-.pk-trace-motion .ctv-root .ctv-ds-footer.is-live .ctv-ds-footer-ic { animation: none; }
-.pk-trace-motion :where(.ctv-root.is-live) .ctv-ds-head-btn > .ctv-ds-row-live-dot {
-  animation: cb-breathe 2.4s ease-in-out infinite;
-  background: var(--accent-text);
+@media (prefers-reduced-motion: no-preference) and (forced-colors: none) {
+  @supports (background-clip: text) {
+    html:not([data-platform="linux-webkit"]) .pk-trace-motion .ctv-root.is-live .ctv-ds-head-lead .ctv-shimmer-base {
+      background-image: linear-gradient(105deg, var(--muted) 34%, var(--ink) 50%, var(--muted) 66%);
+      background-size: 360% 100%;
+      background-clip: text;
+      color: transparent;
+      animation: cb-reading-light 3.2s linear infinite;
+    }
+  }
 }
-@keyframes cb-breathe {
-  0%, 100% { transform: scale(.82); }
-  50% { transform: scale(1); }
+@keyframes cb-reading-light {
+  0% { background-position: 100% 0; }
+  68%, 100% { background-position: 0 0; }
 }
 
 :root:is([data-window-hidden="1"], [data-window-idle="1"], [data-window-inactive="true"],
@@ -541,12 +546,12 @@
 .chat-pane-layer.is-hidden,
 .v3-tab-layer.is-hidden,
 .assistant-pane-root[inert] {
-  & :is(.pk-thought *, .cb-spin, .cb-portrait, .pk-trace-motion .ctv-ds-row-live-dot) {
+  & :is(.pk-thought *, .cb-spin, .cb-portrait, .pk-trace-motion .ctv-shimmer-base) {
     animation-play-state: paused;
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  :is(.pk-thought *, .cb-spin, .cb-portrait, .pk-trace-motion .ctv-root .ctv-ds-row-live-dot) { animation: none; }
+  :is(.pk-thought *, .cb-spin, .cb-portrait, .pk-trace-motion .ctv-root .ctv-shimmer-base) { animation: none; }
   .asst-exec-chain, .pk-trace-motion * { transition-property: none; }
   .cb-modal.pk-dialog { animation: none; }
 }

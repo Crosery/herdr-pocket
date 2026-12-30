@@ -2527,16 +2527,14 @@ pub fn import(
 
 #[tauri::command]
 pub async fn cookie_sources() -> Vec<Source> {
-    tauri::async_runtime::spawn_blocking(sources)
-        .await
-        .unwrap_or_default()
+    if crate::trial_isolation::is_trial_isolated() { return Vec::new(); }
+    tauri::async_runtime::spawn_blocking(sources).await.unwrap_or_default()
 }
 
 #[tauri::command]
 pub async fn cookie_domains(browser: String, profile: String) -> Result<Vec<DomainCount>, String> {
-    tauri::async_runtime::spawn_blocking(move || domains(&browser, &profile))
-        .await
-        .map_err(|e| e.to_string())?
+    if crate::trial_isolation::is_trial_isolated() { return Err("本地隔离试用包已禁用本机浏览器登录态导入".into()); }
+    tauri::async_runtime::spawn_blocking(move || domains(&browser, &profile)).await.map_err(|e| e.to_string())?
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2809,13 +2807,10 @@ pub async fn cookie_inject_cdp(
     space_id: String,
     source_label: Option<String>,
 ) -> Result<ImportResult, String> {
-    if crate::config::native().browser_cookie_import == "off" {
-        return Err("设置里关闭了从其他浏览器导入 Cookie".into());
-    }
+    if crate::trial_isolation::is_trial_isolated() { return Err("本地隔离试用包已禁用本机浏览器登录态导入".into()); }
+    if crate::config::native().browser_cookie_import == "off" { return Err("设置里关闭了从其他浏览器导入 Cookie".into()); }
     let space_id = space_id.trim().to_string();
-    if space_id.is_empty() {
-        return Err("缺少目标浏览器空间 ID".into());
-    }
+    if space_id.is_empty() { return Err("缺少目标浏览器空间 ID".into()); }
     let include_session = include_session.unwrap_or(true);
     let browser_for_log = browser.clone();
     let (cookies, mut result) = tauri::async_runtime::spawn_blocking(move || {
@@ -2867,14 +2862,11 @@ pub async fn cookie_import_file(
     space_id: Option<String>,
     use_cef_direct: Option<bool>,
 ) -> Result<ImportResult, String> {
-    if crate::config::native().browser_cookie_import == "off" {
-        return Err("设置里关闭了从其他浏览器导入 Cookie".into());
-    }
+    if crate::trial_isolation::is_trial_isolated() { return Err("本地隔离试用包已禁用本机浏览器登录态导入".into()); }
+    if crate::config::native().browser_cookie_import == "off" { return Err("设置里关闭了从其他浏览器导入 Cookie".into()); }
     let chosen = match path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
         Some(p) => p,
-        None => crate::commands::pick_file(app.clone(), None)
-            .await?
-            .ok_or_else(|| "已取消选择文件".to_string())?,
+        None => crate::commands::pick_file(app.clone(), None).await?.ok_or_else(|| "已取消选择文件".to_string())?,
     };
     let include_session = include_session.unwrap_or(true);
     let import_target = if use_cef_direct == Some(true) {
@@ -2948,15 +2940,10 @@ pub async fn cookie_import(
     domains: Vec<String>,
     include_session: Option<bool>,
 ) -> Result<ImportResult, String> {
-    if crate::config::native().browser_cookie_import == "off" {
-        return Err("设置里关闭了从其他浏览器导入 Cookie".into());
-    }
+    if crate::trial_isolation::is_trial_isolated() { return Err("本地隔离试用包已禁用本机浏览器登录态导入".into()); }
+    if crate::config::native().browser_cookie_import == "off" { return Err("设置里关闭了从其他浏览器导入 Cookie".into()); }
     let include_session = include_session.unwrap_or(true);
-    tauri::async_runtime::spawn_blocking(move || {
-        import(&app, &browser, &profile, domains, include_session)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || import(&app, &browser, &profile, domains, include_session)).await.map_err(|e| e.to_string())?
 }
 
 /// Cheap 3-file metadata fingerprint (`Cookies`, `-wal`, `-journal`) for the auto-sync source.

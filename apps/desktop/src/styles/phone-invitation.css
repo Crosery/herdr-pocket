@@ -1,0 +1,120 @@
+/* One calm contact card. The phone provides its own frame, so no second dialog inset or card border. */
+.ap-screen > .phone-invitation.pk-dialog[data-contained] {
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+  border-radius: inherit;
+  background: var(--radio-base);
+}
+.ap-screen > .phone-invitation.pk-dialog[data-contained] .pk-dialog-head {
+  padding: 10px 12px;
+  background: transparent;
+  border-color: var(--ap-line);
+  align-items: center;
+}
+.ap-screen .phone-invitation .pk-contained-body {
+  padding: 8px 14px 12px;
+  display: flex;
+  flex-direction: column;
+}
+.phone-invitation .phone-invite-sheet {
+  --invite-surface: var(--radio-base, var(--surface));
+  --invite-fg: var(--radio-ink, var(--text));
+  --invite-muted: var(--radio-muted, var(--muted));
+  --invite-divider: var(--ap-line, var(--tea-line));
+  gap: 0;
+  color: var(--invite-fg);
+  width: 100%;
+  margin: auto;
+  flex: none;
+  font-size: calc(13px * var(--ts, 1));
+}
+.phone-invite-content { display: flex; flex-direction: column; align-items: center; }
+.phone-invite-person {
+  display: flex;
+  gap: 11px;
+  min-width: 0;
+  align-items: center;
+  max-width: 100%;
+  margin-block: 12px 22px;
+  text-align: start;
+}
+.phone-invitation .phone-invite-person .pk-btn.tea-av-btn {
+  width: 46px;
+  height: 46px;
+  border-radius: 50%;
+  background-color: white;
+  border: 1px solid var(--invite-divider);
+  padding: 1px;
+  box-shadow: none;
+  flex: none;
+}
+.phone-invite-person div { min-width: 0; }
+.phone-invite-person strong { font-size: calc(17px * var(--ts, 1)); display: block; font-weight: 680; }
+.phone-invite-person span { color: var(--invite-muted); font-size: calc(12px * var(--ts, 1)); overflow-wrap: anywhere; }
+.phone-invite-square {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: min(200px, 100%);
+  aspect-ratio: 1;
+  border-radius: 17px;
+  color: var(--invite-muted);
+  background: var(--radio-sheet, var(--surface-2));
+  text-align: center;
+}
+.phone-invite-square[data-state="ready"] {
+  background: white;
+  color: #35383c;
+  box-shadow: 0 0 0 1px var(--invite-divider), 0 6px 24px -16px var(--ap-shadow-far, var(--tea-line));
+}
+.phone-invite-square .ap-invite-code { width: 100%; height: auto; border-radius: inherit; }
+.phone-invite-time {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-block: 14px 18px;
+  color: var(--invite-muted);
+  font-size: calc(12px * var(--ts, 1));
+}
+.phone-invite-time:empty { margin-top: 0; }
+.phone-invite-time b { color: var(--invite-fg); font-variant-numeric: tabular-nums; }
+.phone-invite-actions {
+  width: 100%;
+  max-width: 280px;
+  display: flex;
+  justify-content: center;
+  gap: 5px;
+  margin-bottom: 15px;
+  flex-wrap: wrap;
+}
+.phone-invite-actions .pk-btn { min-height: 38px; font-weight: 600; }
+.phone-invite-actions .pk-btn:first-child { flex: auto; }
+.phone-invite-details, .phone-invite-incoming {
+  font-size: calc(12px * var(--ts, 1));
+  width: 100%;
+  color: var(--invite-muted);
+}
+.phone-invite-sheet summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border-top: 1px solid var(--invite-divider);
+  min-height: 36px;
+  cursor: pointer;
+  list-style: none;
+}
+.phone-invite-sheet summary::-webkit-details-marker { display: none; }
+.phone-invite-sheet summary::after { content: ""; width: 6px; height: 6px; margin-right: 4px; border: solid currentColor; border-width: 1.5px 1.5px 0 0; transform: rotate(45deg); }
+.phone-invite-sheet details[open] > summary::after { transform: rotate(135deg); }
+.phone-invite-sheet summary:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
+.phone-invite-link { overflow-wrap: anywhere; user-select: all; cursor: text; padding: 7px; background: var(--radio-sheet, var(--surface-2)); color: var(--invite-fg); border-radius: 8px; }
+.phone-invite-details p { margin-block: 8px 12px; line-height: 1.65; }
+.phone-invite-incoming .row { margin: 2px 0 9px; }
+.phone-invite-incoming .row .pk-input { flex: auto; min-width: 0; }
+@media (max-height: 780px) {
+  .phone-invite-person { margin-block: 2px 12px; }
+  .phone-invite-square { width: min(170px, 100%); }
+  .phone-invite-time { margin-block: 10px 12px; }
+  .phone-invite-actions { margin-bottom: 6px; }
+}

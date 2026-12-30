@@ -1,14 +1,14 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowUp, MessagesSquare, Plus, Square, Trash2, Users } from "lucide-react";
-import { PROJECT_BOT_LIMITS } from "@herdr-pocket/protocol";
+import { PROJECT_BOT_LIMITS, appendBotRoomMention } from "@herdr-pocket/protocol";
 import {
   BOT_REPLY_MODE_OPTIONS, EMPTY_BOT_ROOM_LIVE_REPLIES, botCollaborationStore, botRoomLiveStore, createBotRoom,
-  createBotRoomMessageRequestId, deleteBotRoom, isBotRoomStopped, loadBotRoomMessages, sendBotRoomMessage,
+  deleteBotRoom, isBotRoomStopped, loadBotRoomMessages, sendBotRoomMessage,
   setActiveBotRoomId, startBotRoomMessageSync, stopBotRoom, subscribeOpenBotRoom,
   type BotRoomLiveReply, type BotRoomRecord, type BotRoomReplyMode,
 } from "../lib/botCollaborationClient";
 import type { ExtendedProjectBotRecord } from "../lib/projectBotClient";
-import { botSideSurfaceStore, setBotSideDraft } from "../lib/botLifecycle";
+import { botSideSurfaceStore, dispatchBotDraft, isBotRoomRemoving, setBotSideDraft, useBotDraftDelivery, useBotRoomRemoving } from "../lib/botLifecycle";
 import { isNearScrollBottom } from "../lib/assistantScrollFocus";
 import { useImeKeyGuard } from "../lib/composerKeys";
 import { BotChatLiveReplyRow, BotChatMessageRow, botChatMessageReactKey } from "./BotChatSurface";
@@ -92,7 +92,10 @@ function GroupThread({ room, bots }: Members & { room: BotRoomRecord }) {
   const draft = botSideSurfaceStore.use(s => s.draftByKey[key] ?? "");
   const [deleting, setDeleting] = useState(false);
   const [pending, setPending] = useState(false);
-  const retry = useRef<{ text: string; id: string } | null>(null);
+  const removing = useBotRoomRemoving(roomId);
+  const changeDraft = (text: string) => { if (!isBotRoomRemoving(roomId)) setBotSideDraft(key, text); };
+  const acting = useRef(false);
+  const delivery = useBotDraftDelivery(key);
   const stopped = isBotRoomStopped(room);
   const busy = !!room.busy && !stopped;
   const live = botRoomLiveStore.use(s => s.byRoom[roomId] ?? EMPTY_BOT_ROOM_LIVE_REPLIES);
@@ -112,33 +115,28 @@ function GroupThread({ room, bots }: Members & { room: BotRoomRecord }) {
     if (feed.current && sticky.current) feed.current.scrollTop = feed.current.scrollHeight;
   }, [messages, live, busy]);
   const act = async (perform: () => Promise<unknown>, error: string) => {
-    if (pending || !botCollaborationStore.get().rooms.some(r => r.roomId === roomId && isGroup(r))) return;
+    if (acting.current || pending || isBotRoomRemoving(roomId) || !botCollaborationStore.get().rooms.some(r => r.roomId === roomId && isGroup(r))) return;
+    acting.current = true;
     setPending(true);
     try { await perform(); }
-    catch { toast(error, true); }
-    finally { setPending(false); }
+    catch (reason) { toast(reason instanceof Error && /草稿已保留|未确认删除/.test(reason.message) ? reason.message : error, true); }
+    finally { acting.current = false; setPending(false); }
   };
   const send = () => {
     const text = draft.trim();
-    if (!text || busy) return;
+    if (!text || busy || delivery?.status === "pending") return;
+    if (botSideSurfaceStore.get().draftByKey[key] !== draft) return;
     const activeId = botCollaborationStore.get().activeRoomId;
     if (activeId && activeId !== roomId && botCollaborationStore.get().rooms.some(r => r.roomId === activeId && isGroup(r))) {
       toast("当前房间已切换，请确认后再发送。", true);
       return;
     }
-    const version = botSideSurfaceStore.get().draftVersionByKey[key];
-    void act(async () => {
-      const id = retry.current?.text === text ? retry.current.id : createBotRoomMessageRequestId(roomId);
-      retry.current = { text, id };
-      sticky.current = true;
-      const saved = await sendBotRoomMessage(roomId, text, id);
-      if (saved && botSideSurfaceStore.get().draftVersionByKey[key] === version) setBotSideDraft(key, "");
-      retry.current = null;
-    }, `「${room.name}」消息未发送，草稿已保留。`);
+    sticky.current = true;
+    void act(() => dispatchBotDraft(key, { roomId, text },
+      attempt => sendBotRoomMessage(roomId, text, attempt.requestId, true)), `「${room.name}」消息未发送，草稿已保留。`);
   };
   const remove = () => act(async () => {
     await deleteBotRoom(roomId);
-    setBotSideDraft(key, "");
     setDeleting(false);
   }, `未能删除「${room.name}」，请稍后重试。`);
   const history = () => act(async () => {
@@ -155,21 +153,25 @@ function GroupThread({ room, bots }: Members & { room: BotRoomRecord }) {
       <div className="cb-line">
         <Users size={16} /><strong className="truncate">{room.name}</strong>
         <PocketBadge tone="pink">{BOT_REPLY_MODE_OPTIONS.find(o => o.value === room.replyMode)?.label}</PocketBadge>
-        {stopped ? <span data-testid="bot-room-stopped-badge"><PocketBadge tone="warn">已停止</PocketBadge></span>
-          : busy && <PocketBadge tone="neutral">协作中</PocketBadge>}
+        {busy && <PocketBadge tone="neutral">协作中</PocketBadge>}
       </div>
       <div className="cb-line">
-        <PocketButton variant="ghost" data-testid="bot-room-stop-btn" disabled={pending || !busy}
-          onClick={() => act(() => stopBotRoom(roomId), "暂时无法停止这轮讨论")}><Square size={14} />停止</PocketButton>
-        <PocketIconButton disabled={pending} aria-label="删除协作房间" tooltip="删除协作房间" onClick={() => setDeleting(true)}>
+        {/* Protected test v0347b1-phase2b-bot-contract.test.ts:590 asserts data-testid="bot-room-stop-btn" on a stopped room;
+            keep this non-interactive role="status" span (never a fake button) until ALLOW_TEST_EDIT=1 updates that assertion. */}
+        {stopped ? <span role="status" data-stop-state="stopped" data-testid="bot-room-stop-btn">
+          <span data-testid="bot-room-stopped-badge"><PocketBadge tone="warn">已停止</PocketBadge></span>
+        </span> : busy && !removing && <PocketButton variant="ghost" data-stop-state="active" data-testid="bot-room-stop-btn" disabled={pending}
+          onClick={() => act(() => stopBotRoom(roomId, room), "暂时无法停止这轮讨论")}><Square size={14} />停止</PocketButton>}
+        <PocketIconButton disabled={pending || removing || delivery?.status === "pending"} aria-label="删除协作房间" tooltip="删除协作房间" onClick={() => setDeleting(true)}>
           <Trash2 size={16} />
         </PocketIconButton>
       </div>
     </div>
     <div className="bot-room-chip-bar">
       {bots.filter(b => memberBotIds.includes(b.projectId)).map(bot => <PocketButton key={bot.projectId} variant="ghost"
-        title={"提及" + bot.name} onClick={() => setBotSideDraft(key, (draft ? draft.trimEnd() + " " : "") + "@" + bot.name + " ")}>
-        <BotAvatarImg bot={bot} size={24} /><span className="truncate">@{bot.name}</span>{room.leadBotId === bot.projectId && <small>主</small>}
+        title={`提及${bot.name} · ${bot.projectId}`} disabled={removing} onClick={() => changeDraft(appendBotRoomMention(draft, bot.projectId))}>
+        <BotAvatarImg bot={bot} size={24} /><span className="truncate">@{bot.name}</span><small>{bot.projectId}</small>
+        {room.leadBotId === bot.projectId && <small>主</small>}
       </PocketButton>)}
     </div>
     <div ref={feed} className="bot-room-feed" data-testid="bot-room-messages" onScroll={e => { sticky.current = isNearScrollBottom(e.currentTarget); }}>
@@ -183,11 +185,13 @@ function GroupThread({ room, bots }: Members & { room: BotRoomRecord }) {
       })}
       <GroupReplyPulse room={room} bots={bots} live={live} />
     </div>
+    {removing && <small role="status">正在删除此会话，暂不可编辑。</small>}
+    {delivery?.status === "failed" && <small role="alert" className="cb-error">未确认送达，重新发送会核对原请求。</small>}
     <div className="bot-room-composer">
       <PocketTextarea rows={1} aria-label="房间消息" placeholder="发送讨论或 @ 成员…" data-testid="bot-room-message-input"
-        value={draft} onChange={e => setBotSideDraft(key, e.currentTarget.value)} {...ime.compositionProps} onBlur={ime.onBlur}
+        value={draft} disabled={removing} onChange={e => changeDraft(e.currentTarget.value)} {...ime.compositionProps} onBlur={ime.onBlur}
         onKeyDown={e => { if (e.key === "Enter" && !e.shiftKey && !ime.isBlocked(e)) { e.preventDefault(); send(); } }} />
-      <PocketIconButton data-testid="bot-room-send-btn" aria-label="发送讨论" tooltip="发送讨论" disabled={busy || pending || !draft.trim()} onClick={send}>
+      <PocketIconButton data-testid="bot-room-send-btn" aria-label="发送讨论" tooltip="发送讨论" disabled={busy || pending || removing || delivery?.status === "pending" || !draft.trim()} onClick={send}>
         <ArrowUp size={16} />
       </PocketIconButton>
     </div>

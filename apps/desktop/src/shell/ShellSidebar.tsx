@@ -18,10 +18,14 @@ import { assetUrl, isH5Web } from "../lib/bridge";
 import { useClientConfig } from "../lib/config";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import { isMockServer } from "../lib/mock";
-import { markSpaceDeleted } from "../lib/deletionTombstones";
+import "../styles/space-close.css";
 import { pingRelay, refreshHostSpaces, rpcCall } from "../lib/relay";
-import { recordLocalFocusPosition, syncedUiStateStore } from "../lib/uiStateSync";
 import { flushWorkspaceStateNow } from "../lib/workspacePersist";
+import {
+  describeSpaceCloseDialog, dismissSpaceCloseEntry, evaluateSpaceCloseTarget, findPendingSpaceCloseLock, findSpaceCloseEntry,
+  isSpaceCloseConfirmDisabled, isSpaceCloseMenuBlocked, prepareSpaceCloseTarget, reconcileSpaceCloseEntries, retrySpaceClose, reverifySpaceClose, spaceCloseStore, startSpaceClose, type DesktopSpaceCloseTarget, type SpaceCloseEntry,
+} from "./spaceCloseLifecycle";
+import { isAgentHiddenBySpaceClose } from "./spaceCloseState";
 import { agentSpace, allAgents, clampSidebarWidth, DEFAULT_SIDEBAR_WIDTH, liveStore, settingsStore, spacedTitle, updateSettings, type SidebarAgentGrouping, type SidebarStyleScheme } from "../lib/store";
 import { setInteractiveResizeActive } from "./splitMotion";
 import { isInScrollingSidebarBody, useSidebarScrollGuard } from "./sidebarScrollGuard";
@@ -51,7 +55,7 @@ import {
   type SpaceGroup, type SpaceGroupVisualStyle,
 } from "../lib/spaceGroupsStore";
 import {
-  activeTabIdForSpace, closeTab, closeTabsForSpace, flushShellPersistenceNow, focusedLeafOfTab, focusTabPane, hasDirtyFileLeaf, moveTabToSpace,
+  activeTabIdForSpace, focusTabPane, focusedLeafOfTab, moveTabToSpace,
   openAgentTab, openSettingsFrame, openTasksTab, renameSpaceInShellStore, setActiveTab, setPalette,
   setSelectedSpace, setWorkbenchMode, shellStore, splitActivePaneWithContent, tabLeaves, tabSpaceKey,
 } from "./shellStore";
@@ -685,6 +689,7 @@ const SidebarSpaceRow = memo(function SidebarSpaceRow({
   spaceGroupsEnabled,
   inGroupId,
   isBeingDragged,
+  closeEntry,
   onSelectSpace,
   onToggleDrawer,
   onContextMenuSpace,
@@ -705,6 +710,7 @@ const SidebarSpaceRow = memo(function SidebarSpaceRow({
   spaceGroupsEnabled?: boolean;
   inGroupId?: string;
   isBeingDragged?: boolean;
+  closeEntry?: SpaceCloseEntry | null;
   onSelectSpace: (spaceId: string) => void;
   onToggleDrawer: (space: SidebarSpace) => void;
   onContextMenuSpace: (x: number, y: number, space: SidebarSpace) => void;
@@ -826,6 +832,14 @@ const SidebarSpaceRow = memo(function SidebarSpaceRow({
             <span className="v3-space-drop-pill">{inGroupId ? "放入文件夹" : "合并为文件夹"}</span>
           ) : null}
           <div className="v3-space-meta">
+            {closeEntry && closeEntry.phase !== "closing" ? (
+              <span
+                className={`v3-space-close-pill${closeEntry.phase === "failed" || closeEntry.verifiedPresent ? " is-error" : " is-unverified"}`}
+                title={closeEntry.message}
+              >
+                {closeEntry.phase === "unverified" ? (closeEntry.verifiedPresent ? "未关闭" : "待核实") : closeEntry.nonRetryable ? "已拒绝" : "关闭失败"}
+              </span>
+            ) : null}
             {hasPagesPill ? (
               <button
                 type="button"
@@ -961,8 +975,8 @@ export const ShellSidebar = memo(function ShellSidebar({
   const handleHoverSplit = useCallback((tabId: string | null) => {
     if (!agentsScrollGuard.isScrolling()) setHoveredSplitTabId((prev) => (prev === tabId ? prev : tabId));
   }, [agentsScrollGuard]);
-  const [deleteSpaceTarget, setDeleteSpaceTarget] = useState<SidebarSpace | null>(null);
-  const [deletingSpace, setDeletingSpace] = useState(false);
+  const [deleteSpaceTarget, setDeleteSpaceTarget] = useState<DesktopSpaceCloseTarget | null>(null);
+  const spaceCloseEntries = spaceCloseStore.use((s) => s.entries);
   const [renameSpaceTarget, setRenameSpaceTarget] = useState<SidebarSpace | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [renamingSpace, setRenamingSpace] = useState(false);
@@ -1013,6 +1027,7 @@ export const ShellSidebar = memo(function ShellSidebar({
     setSelectedSpace(next, (k) => allByKeyRef.current.get(k), spacesMapRef.current);
   }, []);
   const handleOpenAgent = useCallback((a: Agent, mods: { altKey: boolean; shiftKey: boolean }) => {
+    if (isAgentHiddenBySpaceClose(a, liveStore.get().spaces[a.deviceId])) return;
     setWorkbenchMode("work");
     const isDormant = Boolean((a as Agent & { dormant?: boolean }).dormant);
     const dormantChatMode = isDormant && !a.isShell ? "chat" : undefined;
@@ -1157,47 +1172,19 @@ export const ShellSidebar = memo(function ShellSidebar({
     }
   };
 
-  const confirmDeleteSpace = async () => {
+  useEffect(() => {
+    reconcileSpaceCloseEntries(spacesMap, agentsMap);
+  }, [spacesMap, agentsMap]);
+
+  const confirmDeleteSpace = () => {
     const target = deleteSpaceTarget;
-    if (!target || deletingSpace) return;
-    setDeletingSpace(true);
-    const preSpacesMap = liveStore.get().spaces;
-    const preAgentsByKey = new Map(allByKey);
-    try {
-      try {
-        await rpcCall(target.deviceId, "space.delete", { ...(target.spaceId ? { spaceId: target.spaceId } : {}), ...(target.name ? { spaceName: target.name } : {}) });
-      } catch (e) {
-        const err = e as { code?: string; message?: string };
-        const fallback = Boolean(target.spaceId) && (err?.code === "unsupported" || err?.code === "bad_request" || /unknown|unsupported|不支持/i.test(err?.message ?? ""));
-        if (!fallback) throw e;
-        await rpcCall(target.deviceId, "herdr.command", { command: "space.close", args: { id: target.spaceId! } });
-      }
-      markSpaceDeleted({ deviceId: target.deviceId, spaceId: target.spaceId, spaceName: target.name, spaceKey: target.id });
-      const group = spaceGroupsStore.get().groups.find((g) => g.spaceKeys.includes(target.id));
-      if (group) removeSpaceFromGroup(group.id, target.id);
-      const lookupAgent = (k: string) => preAgentsByKey.get(k);
-      const { preservedDirtyCount } = closeTabsForSpace(target.id, lookupAgent, preSpacesMap);
-      for (const t of shellStore.get().tabs) if (tabSpaceKey(t, lookupAgent, preSpacesMap) === target.id && !hasDirtyFileLeaf(t)) closeTab(t.id);
-      if (syncedUiStateStore.get().state.lastFocus?.selectedSpaceKey === target.id) recordLocalFocusPosition({ selectedSpaceKey: shellStore.get().selectedSpace });
-      flushShellPersistenceNow(); void flushWorkspaceStateNow();
-      liveStore.set((prev) => {
-        const curSpaces = prev.spaces[target.deviceId] ?? [];
-        const curAgents = prev.agents[target.deviceId];
-        return { ...prev, spaces: curSpaces.length > 0 ? { ...prev.spaces, [target.deviceId]: curSpaces.filter((sp) => (target.spaceId ? sp.id !== target.spaceId : sp.name !== target.name)) } : prev.spaces, agents: Array.isArray(curAgents) && target.name ? { ...prev.agents, [target.deviceId]: curAgents.filter((a) => a && (agentSpace(a) ?? "") !== target.name) } : prev.agents, rev: prev.rev + 1 };
-      });
-      refreshHostSpaces(target.deviceId); void pullHostDocNow(target.deviceId);
-      const revBeforeList = liveStore.get().rev;
-      void rpcCall(target.deviceId, "agents.list", { includeShells: true }).then((res) => {
-        const valid = Array.isArray(res?.agents) ? res.agents.filter((a): a is Agent => Boolean(a && typeof a === "object" && typeof a.key === "string" && a.key)) : null;
-        if (valid) liveStore.set((prev) => (prev.rev > revBeforeList ? prev : { ...prev, agents: { ...prev.agents, [target.deviceId]: valid }, rev: prev.rev + 1 }));
-      }).catch(() => {});
-      setDeleteSpaceTarget(null);
-      toast(preservedDirtyCount > 0 ? `已关闭空间「${target.name || "空间"}」，已保留 ${preservedDirtyCount} 个未保存文件` : `已关闭空间「${target.name || "空间"}」`);
-    } catch (e) {
-      toast((e as Error).message || "关闭空间失败", true);
-    } finally {
-      setDeletingSpace(false);
-    }
+    if (!target) return;
+    const verdict = evaluateSpaceCloseTarget(target, spacesMap, agentsMap, tabs);
+    if (verdict.status === "grew" && verdict.updatedTarget) { setDeleteSpaceTarget(verdict.updatedTarget); toast(`空间「${target.name || "空间"}」当前已有 ${verdict.totalCount} 个运行中的终端或会话，请再次确认后再关闭`, true); return; }
+    if (verdict.status !== "ready") { setDeleteSpaceTarget(null); if (verdict.reason) toast(verdict.reason, true); return; }
+    setDeleteSpaceTarget(null);
+    setAgentMenu(null);
+    void startSpaceClose({ target: verdict.updatedTarget ?? target, allByKey, toast });
   };
 
   const toggleFold = (id: string) => {
@@ -1228,7 +1215,7 @@ export const ShellSidebar = memo(function ShellSidebar({
     if (paneId) focusTabPane(tabId, paneId);
   }, []);
 
-  const agents = useMemo(() => allAgents(agentsMap).filter((a) => showShells || !a.isShell), [agentsMap, showShells]);
+  const agents = useMemo(() => allAgents(agentsMap).filter((a) => (showShells || !a.isShell) && !isAgentHiddenBySpaceClose(a, liveStore.get().spaces[a.deviceId])), [agentsMap, showShells, spaceCloseStore.get().entries, liveStore.get().spaces]);
 
   // 空间: one block per computer (local/online first), spaces in exact Herdr App order with colors & 0-agent spaces.
   const machines = useMemo(() => {
@@ -1257,7 +1244,7 @@ export const ShellSidebar = memo(function ShellSidebar({
         };
       })
       .sort((x, y) => Number(y.isLocal) - Number(x.isLocal) || Number(y.online) - Number(x.online) || x.name.localeCompare(y.name));
-  }, [agents, devices, localHostId, spacesMap]);
+  }, [agents, devices, localHostId, spaceCloseEntries, spacesMap]);
 
   const effectiveHostScope = spaceHostScope && machines.some((m) => m.id === spaceHostScope) ? spaceHostScope : null;
   const trimmedSpaceQuery = spaceQuery.trim().toLowerCase();
@@ -1700,16 +1687,12 @@ export const ShellSidebar = memo(function ShellSidebar({
                   ) : null}
                 </button>
               ) : null}
-              <button
-                className="v3-icon-btn small has-hint"
-                aria-label="新建空间"
-                title={`新建空间（${shortcutText("newSpace")}）`}
-                data-tour="sidebar-new-space"
-                onClick={() => onNewSpace(null)}
-              >
-                <Plus size={14} />
-                <SpatialHint shortcut="newSpace" corner="center" />
-              </button>
+              {machines.length > 0 ? (
+                <button className="v3-icon-btn small has-hint" aria-label="新建空间" title={`新建空间（${shortcutText("newSpace")}）`} data-tour="sidebar-new-space" onClick={() => onNewSpace(null)}>
+                  <Plus size={14} />
+                  <SpatialHint shortcut="newSpace" corner="center" />
+                </button>
+              ) : null}
             </div>
           )}
           {!collapsed && hasSpaceFilter ? (
@@ -1837,6 +1820,7 @@ export const ShellSidebar = memo(function ShellSidebar({
                           const isSpacePeerHovered = Boolean(
                             showTopology && hoveredSplitTabId && workspaceTopology.tabSpaceById.get(hoveredSplitTabId) === s.id,
                           );
+                          const closeEntry = findSpaceCloseEntry(spaceCloseEntries, s);
                           return (
                             <div key={s.id} className="v3-space-wrap">
                               <SidebarSpaceRow
@@ -1854,12 +1838,22 @@ export const ShellSidebar = memo(function ShellSidebar({
                                 spaceGroupsEnabled={spaceGroupsEnabled}
                                 inGroupId={inGroupId}
                                 isBeingDragged={activeSpaceDrag?.spaceKey === s.id}
+                                closeEntry={closeEntry}
                                 onSelectSpace={handleSelectSpace}
                                 onToggleDrawer={(sp) => toggleSpaceDrawer(sp, hasLocalPages)}
                                 onContextMenuSpace={handleSpaceContextMenu}
                                 onDropTabToSpace={handleDropTabToSpace}
                                 onCombineSpace={handleCombineSpaces}
                               />
+                              {!collapsed && closeEntry && closeEntry.phase !== "closing" ? (
+                                <div className={`v3-space-close-bar${closeEntry.phase === "failed" || closeEntry.verifiedPresent ? " is-error" : ""}`} role="status">
+                                  <span className="v3-space-close-bar-msg" title={closeEntry.message}>
+                                    {closeEntry.message || (closeEntry.phase === "unverified" ? (closeEntry.verifiedPresent ? "仍在运行，未关闭" : "未能确认是否已关闭") : "关闭空间失败")}
+                                  </span>
+                                  {!closeEntry.nonRetryable ? <button type="button" className="v3-space-close-bar-btn" onClick={() => void (closeEntry.phase === "unverified" && !closeEntry.verifiedPresent ? reverifySpaceClose : retrySpaceClose)({ entryKey: closeEntry.entryKey, currentSpace: s, allByKey, toast })}>{closeEntry.phase === "unverified" ? (closeEntry.verifiedPresent ? "重新关闭" : "重新核实") : "重试"}</button> : null}
+                                  <button type="button" className="v3-space-close-bar-btn is-ghost" onClick={() => dismissSpaceCloseEntry(closeEntry.entryKey)}>{closeEntry.nonRetryable ? "知道了" : "忽略"}</button>
+                                </div>
+                              ) : null}
                               {drawerExpanded && spTopo ? (
                                 <div className="v3-space-pages-drawer" role="region" aria-label={`${s.name} 的标签页与分屏`}>
                                   {spTopo.pages.map((page) => {
@@ -2098,7 +2092,7 @@ export const ShellSidebar = memo(function ShellSidebar({
               );
             })}
             {!machines.length && server && link === "online" && !collapsed ? (
-              <div className="v3-empty-line">还没有电脑加入。在那台电脑上运行 atma up，或在 设置 › 电脑与中继 里添加电脑。</div>
+              <div className="v3-empty-line">还没有电脑加入。在那台电脑上运行 <span style={{ whiteSpace: "nowrap" }}>atma up</span>，或在 设置 › 电脑与中继 里添加电脑。</div>
             ) : null}
             {machines.length > 0 && visibleMachines.length === 0 && !collapsed ? (
               <div className="v3-empty-line">
@@ -2256,7 +2250,7 @@ export const ShellSidebar = memo(function ShellSidebar({
             })}
             {!inScope.length && !collapsed ? (
               <div className="v3-empty-line">
-                {!server ? "连上中转服务器后，各台电脑上的 Agent 会出现在这里。" : link !== "online" ? "连上以后，Agent 会出现在这里。" : "还没有 Agent。点“空间”右边的 + 新建一个。"}
+                {!server ? "连上中转服务器后，各台电脑上的 Agent 会出现在这里。" : link !== "online" ? "连上以后，Agent 会出现在这里。" : !machines.length ? "接入电脑后，该电脑上的 Agent 会出现在这里。" : "还没有 Agent。点“空间”右边的 + 新建一个。"}
               </div>
             ) : null}
           </div>
@@ -2401,26 +2395,23 @@ export const ShellSidebar = memo(function ShellSidebar({
       <PocketModal
         open={deleteSpaceTarget !== null}
         onOpenChange={(v) => {
-          if (!v && !deletingSpace) setDeleteSpaceTarget(null);
+          if (!v) setDeleteSpaceTarget(null);
         }}
+        overlayClassName="space-close-overlay"
         title={`关闭空间「${deleteSpaceTarget?.name || "空间"}」？`}
         subtitle={
           deleteSpaceTarget
-            ? `${deleteSpaceTarget.count > 0 ? `将关闭该空间并结束其中的 ${deleteSpaceTarget.count} 个运行中终端/Agent。` : "将从列表移除该空空间。"}${
-                tabs.some((t) => tabSpaceKey(t, (k) => allByKey.get(k), spacesMap) === deleteSpaceTarget.id && hasDirtyFileLeaf(t))
-                  ? "未保存的文件编辑将被保留（不会自动保存或丢弃）。"
-                  : ""
-              }磁盘上的文件夹与代码文件不会被删除${deleteSpaceTarget.folder ? `（${deleteSpaceTarget.folder}）` : ""}。`
+            ? describeSpaceCloseDialog(deleteSpaceTarget, tabs, (k) => allByKey.get(k), spacesMap, agentsMap)
             : undefined
         }
         width={420}
       >
         <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
-          <PocketButton variant="ghost" disabled={deletingSpace} onClick={() => setDeleteSpaceTarget(null)}>
+          <PocketButton variant="ghost" onClick={() => setDeleteSpaceTarget(null)}>
             取消
           </PocketButton>
-          <PocketButton variant="danger" disabled={deletingSpace} onClick={() => void confirmDeleteSpace()}>
-            {deletingSpace ? "正在关闭…" : "关闭空间"}
+          <PocketButton variant="danger" disabled={Boolean(deleteSpaceTarget && isSpaceCloseConfirmDisabled(deleteSpaceTarget, spacesMap, agentsMap, tabs))} onClick={() => confirmDeleteSpace()}>
+            关闭空间
           </PocketButton>
         </div>
       </PocketModal>
@@ -2444,6 +2435,7 @@ export const ShellSidebar = memo(function ShellSidebar({
                 onClick={() => {
                   const target = agentMenu.agent;
                   setAgentMenu(null);
+                  if (isAgentHiddenBySpaceClose(target, liveStore.get().spaces[target.deviceId])) return;
                   openAgentTab(target.key);
                 }}
               >
@@ -2457,6 +2449,7 @@ export const ShellSidebar = memo(function ShellSidebar({
                 onClick={() => {
                   const target = agentMenu.agent;
                   setAgentMenu(null);
+                  if (isAgentHiddenBySpaceClose(target, liveStore.get().spaces[target.deviceId])) return;
                   splitActivePaneWithContent("right", {
                     kind: "agent",
                     agentKey: target.key,
@@ -2474,6 +2467,7 @@ export const ShellSidebar = memo(function ShellSidebar({
                 onClick={() => {
                   const target = agentMenu.agent;
                   setAgentMenu(null);
+                  if (isAgentHiddenBySpaceClose(target, liveStore.get().spaces[target.deviceId])) return;
                   splitActivePaneWithContent("down", {
                     kind: "agent",
                     agentKey: target.key,
@@ -2723,10 +2717,12 @@ export const ShellSidebar = memo(function ShellSidebar({
                 type="button"
                 className="menu-item v3-menu-item"
                 role="menuitem"
+                disabled={isSpaceCloseMenuBlocked(spaceCloseEntries, spaceMenu.space)}
                 style={{ color: "var(--blush-text)" }}
                 onClick={() => {
-                  const target = spaceMenu.space;
+                  const target = prepareSpaceCloseTarget(spaceMenu.space, spacesMap, agentsMap, tabs);
                   setSpaceMenu(null);
+                  if (findPendingSpaceCloseLock(target)) { void startSpaceClose({ target, allByKey, toast }); return; }
                   setDeleteSpaceTarget(target);
                 }}
               >

@@ -346,6 +346,21 @@ html[data-app-focused="false"] .pk-toast-hud .toast-item,
   }
 }
 
+/* Dodge open modals, sheets, and phone bottom action bars (zero visual overlap over footer CTAs). */
+:root .toast-viewport.pk-toast-hud.has-open-overlay,
+:root .v3-root ~ .toast-viewport.pk-toast-hud.pk-toast-hud.has-open-overlay,
+:root .v3-root ~ .toast-viewport.pk-toast-hud.pk-toast-hud.has-top-banner.has-open-overlay,
+:root .v3-root ~ .toast-viewport.pk-toast-hud.pk-toast-hud.is-assistant-banner.has-open-overlay {
+  top: calc(var(--safe-top, env(safe-area-inset-top, 0px)) + 10px);
+  bottom: auto;
+  left: 50%;
+  right: auto;
+  transform: translateX(-50%);
+  align-items: center;
+  max-width: min(460px, calc(100vw - 24px));
+  z-index: 420;
+}
+
 /* ---------------------------------------------------------------------------
  * T-036-2: Flagship PocketModal, Danger CTA & Destructive Confirmation Dialog
  * --------------------------------------------------------------------------- */

@@ -3,6 +3,7 @@
  * Uses Pocket primitives exclusively: PocketCheckbox, PocketSelect, PocketButton, PocketInput, PocketBadge.
  */
 import { memo, useEffect, useMemo, useState } from "react";
+import { appendBotRoomMention } from "@herdr-pocket/protocol";
 import { MessagesSquare, Plus, Send, Square, Trash2, Users } from "lucide-react";
 import {
   BOT_REPLY_MODE_OPTIONS,
@@ -21,6 +22,7 @@ import {
   type BotRoomReplyMode,
 } from "../lib/botCollaborationClient";
 import { BotChatLiveReplyRow } from "./BotChatSurface";
+import { botSideSurfaceStore, dispatchBotDraft, setBotSideDraft, useBotDraftDelivery } from "../lib/botLifecycle";
 import type { ExtendedProjectBotRecord } from "../lib/projectBotClient";
 import { PocketBadge, PocketButton, PocketCheckbox, PocketInput, PocketSelect, fs, useToast, type SelectOption } from "./PocketUI";
 
@@ -40,7 +42,6 @@ export const BotRoomPanel = memo(function BotRoomPanel({
   const [leadBotId, setLeadBotId] = useState<string>("");
   const [replyMode, setReplyMode] = useState<BotRoomReplyMode>("lead");
   const [roomBusy, setRoomBusy] = useState(false);
-  const [roomDraft, setRoomDraft] = useState("");
   const [confirmDeleteRoomId, setConfirmDeleteRoomId] = useState<string | null>(null);
 
   useEffect(() => {
@@ -56,6 +57,9 @@ export const BotRoomPanel = memo(function BotRoomPanel({
     [rooms, activeRoomId],
   );
   const roomStopped = useMemo(() => isBotRoomStopped(activeRoom), [activeRoom]);
+  const draftKey = "room:" + (activeRoom?.roomId ?? "");
+  const roomDraft = botSideSurfaceStore.use(s => s.draftByKey[draftKey] ?? "");
+  const delivery = useBotDraftDelivery(draftKey);
   const liveReplies = botRoomLiveStore.use((s) =>
     activeRoom?.roomId ? s.byRoom[activeRoom.roomId] ?? EMPTY_BOT_ROOM_LIVE_REPLIES : EMPTY_BOT_ROOM_LIVE_REPLIES,
   );
@@ -103,12 +107,16 @@ export const BotRoomPanel = memo(function BotRoomPanel({
   };
 
   const handleSendRoomMessage = async () => {
-    if (!activeRoom || !roomDraft.trim()) return;
+    if (!activeRoom || roomBusy || !roomDraft.trim()) return;
+    const state = botCollaborationStore.get();
+    const current = state.rooms.find(r => r.roomId === state.activeRoomId) ?? state.rooms[0];
+    if (current?.roomId !== activeRoom.roomId || botSideSurfaceStore.get().draftByKey[draftKey] !== roomDraft) return;
+    if (delivery?.status === "pending") return;
     const text = roomDraft.trim();
     setRoomBusy(true);
     try {
-      await sendBotRoomMessage(activeRoom.roomId, text);
-      setRoomDraft("");
+      await dispatchBotDraft(draftKey, { roomId: activeRoom.roomId, text },
+        d => sendBotRoomMessage(activeRoom.roomId, text, d.requestId, true));
     } catch (err) {
       toast((err as Error).message || "发送房间消息失败", true);
     } finally {
@@ -117,10 +125,10 @@ export const BotRoomPanel = memo(function BotRoomPanel({
   };
 
   const handleStopRoom = async () => {
-    if (!activeRoom) return;
+    if (!activeRoom?.busy || roomStopped || roomBusy) return;
     setRoomBusy(true);
     try {
-      await stopBotRoom(activeRoom.roomId);
+      await stopBotRoom(activeRoom.roomId, activeRoom);
       toast("已停止当前房间协作回复");
     } catch (err) {
       toast((err as Error).message || "停止失败", true);
@@ -229,9 +237,9 @@ export const BotRoomPanel = memo(function BotRoomPanel({
               ) : null}
             </div>
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-              <PocketButton size="sm" variant="soft" data-testid="bot-room-stop-btn" disabled={roomBusy || roomStopped} onClick={() => void handleStopRoom()}>
-                <Square size={11} /><span>{roomStopped ? "已停止" : "停止"}</span>
-              </PocketButton>
+              {activeRoom.busy && !roomStopped && <PocketButton size="sm" variant="soft" data-testid="bot-room-stop-btn" disabled={roomBusy} onClick={() => void handleStopRoom()}>
+                <Square size={11} /><span>停止</span>
+              </PocketButton>}
               <PocketButton size="sm" variant="ghost" aria-label="删除协作房间" onClick={() => setConfirmDeleteRoomId((cur) => (cur === activeRoom.roomId ? null : activeRoom.roomId))}>
                 <Trash2 size={12.5} />
               </PocketButton>
@@ -251,9 +259,9 @@ export const BotRoomPanel = memo(function BotRoomPanel({
               const member = bots.find((b) => b.projectId === id);
               const label = member?.name || id;
               return (
-                <button key={id} type="button" className="bot-preset-pill" title={`点击插入 @${label} 交接`} onClick={() => setRoomDraft((prev) => `${prev}${prev && !prev.endsWith(" ") ? " " : ""}@${label} `)}>
+                <button key={id} type="button" className="bot-preset-pill" disabled={!member} title={`点击插入 @${label} · ${id} 交接`} onClick={() => setBotSideDraft(draftKey, appendBotRoomMention(roomDraft, id))}>
                   <span aria-hidden="true" style={{ width: 6, height: 6, borderRadius: 99, background: member?.color || "var(--primary)" }} />
-                  <span>@{label}</span>
+                  <span>@{label} · {id}</span>
                   {activeRoom.leadBotId === id ? <span style={{ fontSize: fs(10), color: "var(--accent-text)" }}>主</span> : null}
                 </button>
               );
@@ -300,8 +308,8 @@ export const BotRoomPanel = memo(function BotRoomPanel({
             ))}
           </div>
           <div className="bot-room-composer">
-            <PocketInput value={roomDraft} placeholder="发送讨论内容，支持 @助理名 点名交接…" data-testid="bot-room-message-input" onChange={(e) => setRoomDraft(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void handleSendRoomMessage(); } }} />
-            <PocketButton size="sm" variant="primary" disabled={roomBusy || !roomDraft.trim()} data-testid="bot-room-send-btn" onClick={() => void handleSendRoomMessage()}>
+            <PocketInput value={roomDraft} placeholder="发送讨论内容，支持 @助理名 点名交接…" data-testid="bot-room-message-input" onChange={(e) => setBotSideDraft(draftKey, e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void handleSendRoomMessage(); } }} />
+            <PocketButton size="sm" variant="primary" disabled={roomBusy || delivery?.status === "pending" || !roomDraft.trim()} data-testid="bot-room-send-btn" onClick={() => void handleSendRoomMessage()}>
               <Send size={12.5} /><span>发送</span>
             </PocketButton>
           </div>

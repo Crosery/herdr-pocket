@@ -639,7 +639,7 @@ export const native = {
   onBrowserAiCommand: (cb: (cmd: bridge.BrowserAiCommand) => void): (() => void) => bridge.onBrowserAiCommand(cb),
 
   // Cookie import (lib/bridge.ts) ------------------------------------------------
-  cookieImportSupported: (): boolean => inTauri(),
+  cookieImportSupported: (): boolean => inTauri() && !(typeof __POCKET_TRIAL_ISOLATED__ !== "undefined" && __POCKET_TRIAL_ISOLATED__),
   listCookieSources: (): Promise<CookieSource[]> => bridge.listCookieSources(),
   listCookieDomains: (sourceId: string): Promise<Array<{ domain: string; count: number }>> =>
     inTauri() ? bridge.listCookieDomains(sourceId) : Promise.resolve([]),
@@ -1091,7 +1091,7 @@ export const native = {
 
   // Logs -------------------------------------------------------------------
   writeLog: (level: string, kind: string, msg: string, data?: Record<string, unknown>): Promise<void> =>
-    inTauri() ? invoke<void>("log_write", { level, kind, msg, data: data ?? null }).catch(() => {}) : noop(),
+    inTauri() ? invoke<void>("log_write", { level, kind, msg, data: data ?? null }) : noop(),
   logInfo: async (): Promise<LogFolderInfo | null> => (inTauri() ? invoke<LogFolderInfo | null>("log_info").catch(() => null) : null),
   openLogFolder: (): Promise<void> => (inTauri() ? invoke("log_open_folder") : noop()),
   /** Path of the written diagnostics file. */

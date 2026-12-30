@@ -3,12 +3,13 @@ import { ArrowLeft, BookUser, ChevronDown, ContactRound, MessageSquare, Plus } f
 import { collabBotHeader, PROJECT_BOT_LIMITS, type AssistantImageUploadInput, type AssistantItem } from "@herdr-pocket/protocol";
 import { assistantStore } from "../lib/assistant";
 import type { AssistantStageViewModel } from "../lib/assistantStageState";
+import type { AssistantAttachment } from "../lib/assistantAttachments";
 import {
   advanceCollabNavigation, botSideSurfaceStore, getCollabNavigationTarget, goBackBotSideSurface,
-  rememberBotLastDirectRoom, restoreBotSideDraftIfUnchanged, setBotSideDraft,
+  bindBotDraftEditor, dispatchBotDraft, rememberBotLastDirectRoom, setBotDraftAttachments, setBotSideDraft, useBotDraftDelivery, type BotDraftDelivery,
 } from "../lib/botLifecycle";
 import {
-  botCollaborationStore, botRoomLiveStore, createBotRoomMessageRequestId, EMPTY_BOT_ROOM_LIVE_REPLIES,
+  botCollaborationStore, botRoomLiveStore, EMPTY_BOT_ROOM_LIVE_REPLIES,
   loadBotRoomMessages, setActiveBotRoomId, startBotRoomMessageSync, subscribeOpenBotRoom, type BotRoomLiveReply, type BotRoomRecord,
 } from "../lib/botCollaborationClient";
 import { isMockServer } from "../lib/mock";
@@ -16,7 +17,7 @@ import { projectBotStore, listProjectItems } from "../lib/projectBotClient";
 import { liveStore, settingsStore } from "../lib/store";
 import { AssistantProjectProxyCard } from "./AssistantProjectProxyCard";
 import {
-  buildUniqueTopicMenuLabels, collabClient, collabDraftKey, DEFAULT_COLLAB_TOPIC_LABEL, retireBotTopics,
+  buildUniqueTopicMenuLabels, collabClient, collabDraftKey, DEFAULT_COLLAB_TOPIC_LABEL, recordFailedDirectDraft, retireBotTopics,
   type BotTopic, type CollabBotChanges, type CollabBotSettings, type CollabClient, type CollabBotHeader, type RoomExtras,
 } from "./collabBotClient";
 import { CollabBotConfigPanel } from "./CollabBotConfigPanel";
@@ -27,6 +28,7 @@ import { PocketButton, PocketIconButton, PocketInput, PocketModal, useToast } fr
 import { modelName } from "./CollabBotModelControls";
 import { directReceipts, type DirectRecovery } from "../lib/directRoomRecovery";
 import { useDirectRecovery } from "./DirectRoomRecovery";
+import { followConversationPhone } from "../lib/phoneNavigation";
 
 export type { DirectRecovery };
 
@@ -37,8 +39,11 @@ type Send = (text: string, images: AssistantImageUploadInput[]) => Promise<void>
 export interface DirectTurn {
   recoveries: ReadonlyMap<string, DirectRecovery>;
   setRetryPrefill: (next: ((text: string) => boolean) | null) => void;
-  roomId: string; settings: CollabBotHeader; items: AssistantItem[]; busy: boolean; label: string | null; blockedCount: number;
+  roomId: string; settings: CollabBotHeader; items: AssistantItem[]; busy: boolean; hasPreview: boolean; label: string | null; blockedCount: number;
   stage: AssistantStageViewModel; initialDraft: string; changeDraft: (text: string) => void;
+  initialAttachments?: AssistantAttachment[];
+  changeAttachments?: (items: AssistantAttachment[]) => void;
+  bindEditor?: (clear: () => void) => () => void;
   header: (state: ConversationPresence) => ReactNode; startHero?: (state: ConversationPresence) => ReactNode; before: ReactNode; after: ReactNode;
   save: (patch: CollabBotChanges) => Promise<void>; send: Send; stop: () => Promise<void>;
 }
@@ -47,7 +52,7 @@ export interface DirectTurn {
  * a main-thread action, a proxy receipt, or a remotely supplied attachment URL. */
 export function directTimeline(room: BotRoomRecord, extras: RoomExtras, live: readonly BotRoomLiveReply[]) {
   const receipts = directReceipts(room);
-  const items = room.messages.filter(m => m.roomId === room.roomId &&
+  const items = room.messages.filter(m => !m.localDraftFailure && m.roomId === room.roomId &&
     (m.role === "user" || !m.botId || m.botId === room.directBotId)).map((m): AssistantItem => ({
     id: m.messageId, ts: m.createdAt, role: m.role === "user" ? "user" : "assistant", via: "text",
     text: m.text, ...(receipts.has(m.messageId) && { error: true }),
@@ -167,7 +172,11 @@ export function RoomConversation({ client, room, settings, setSettings, topics, 
   });
   const draftKey = collabDraftKey(client.id, roomId);
   const initialDraft = useRef(botSideSurfaceStore.get().draftByKey[draftKey] ?? "").current;
-  const previous = useRef<{ text: string; images: AssistantImageUploadInput[]; requestId: string } | null>(null);
+  const initialAttachments = useRef(botSideSurfaceStore.get().draftAttachmentsByKey[draftKey] ?? []).current;
+  const delivery = useBotDraftDelivery(draftKey);
+  const outbox = botSideSurfaceStore.use(s => s.deliveriesByKey[draftKey]);
+  const failed = outbox?.filter(d => d.status === "failed" && !room.messages.some(m =>
+    !m.localDraftFailure && m.role === "user" && m.requestId === d.requestId));
   useEffect(() => subscribeOpenBotRoom(roomId), [roomId]);
   useEffect(() => { if (busy && !mock) return startBotRoomMessageSync(roomId); }, [roomId, busy, mock]);
   const history = async () => {
@@ -179,41 +188,38 @@ export function RoomConversation({ client, room, settings, setSettings, topics, 
     } catch { toast("暂时无法读取更早的消息", true); }
     finally { setPaging(false); }
   };
-  const send: Send = async (text, images) => {
+  const send = async (text: string, images: AssistantImageUploadInput[], retry?: BotDraftDelivery) => {
     if (!enabled || busy || pending || !online || !client.current()) throw new Error("暂时无法发送，草稿已保留");
-    const last = previous.current;
-    const requestId = last && last.text === text && last.images.length === images.length &&
-      images.every((image, i) => image.data === last.images[i]?.data && image.name === last.images[i]?.name)
-      ? last.requestId : createBotRoomMessageRequestId(roomId);
-    previous.current = { text, images, requestId };
-    const draft = botSideSurfaceStore.get().draftByKey[draftKey] ?? "";
-    const version = setBotSideDraft(draftKey, "");
-    try {
-      await client.send(roomId, text || "请查看图片", images, requestId);
-      previous.current = null;
-    } catch (e) {
-      if (client.current()) {
-        restoreBotSideDraftIfUnchanged(draftKey, draft, version);
-        void loadBotRoomMessages(roomId).catch(() => {});
+    await dispatchBotDraft(draftKey, { roomId, text: text || "请查看图片", images }, async attempt => {
+      try {
+        await client.send(roomId, attempt.text, attempt.images, attempt.requestId);
+      } catch (err) {
+        if (client.current() && botSideSurfaceStore.get().deliveriesByKey[draftKey]?.includes(attempt)) {
+          if (botSideSurfaceStore.get().draftVersionByKey[draftKey] !== attempt.version) recordFailedDirectDraft(client.id, attempt);
+          void loadBotRoomMessages(roomId).catch(() => {});
+        }
+        throw err;
       }
-      throw e;
-    }
+    }, retry);
   };
   const statusLine = !enabled ? "已停用，可在能力档案中重新启用" : !online ? "连接中，草稿已保留" : null;
+  const hasPreview = reply?.phase === "responding" && Boolean(reply.text?.trim());
   const isStartLayout = !items.length && !blockedCount && !busy && enabled && online;
   const subjectBot = projectBotStore.use(s => s.overview?.projects.find(p => p.bot.projectId === settings.bot.projectId)?.bot);
   const portraitBot = settings.bot.avatarId ? settings.bot : subjectBot ?? settings.bot;
   const heroDetail = (settings.bot.specialty || "协作助理") + " · " + modelName(settings.chatModel);
   return render({
-    roomId, settings, items, busy, blockedCount, recoveries, setRetryPrefill, label: reply ? phaseLabels[reply.phase] : busy ? "正在思考" : null,
+    roomId, settings, items, busy, hasPreview, blockedCount, recoveries, setRetryPrefill, label: reply ? phaseLabels[reply.phase] : busy ? "正在思考" : null,
     stage: { kind: items.length || blockedCount ? "active_thread" : "ready_empty",
       isStartLayout,
-      canRetryLoad: false, canSend: enabled && online && !busy && !pending, statusLine, hasVisibleMessages: !!items.length || !!blockedCount },
+      canRetryLoad: false, canSend: enabled && online && !busy && !pending && delivery?.status !== "pending", statusLine, hasVisibleMessages: !!items.length || !!blockedCount },
+    initialAttachments, bindEditor: clear => bindBotDraftEditor(draftKey, clear),
+    changeAttachments: list => { if (client.current()) setBotDraftAttachments(draftKey, list); },
     initialDraft, changeDraft: text => {
       if (client.current() && botSideSurfaceStore.get().draftByKey[draftKey] !== text) setBotSideDraft(draftKey, text);
     },
     send, save: async patch => setSettings(await client.save(patch)),
-    stop: async () => { try { await client.stop(roomId); } catch { toast("未能停止这轮回复，请再试一次", true); } },
+    stop: async () => { try { await client.stop(roomId, room); } catch { toast("未能停止这轮回复，请再试一次", true); } },
     header: state => <DirectHeader {...{ home, roster, configure, create, choose, topics, roomId, settings, isStartLayout }} presence={state} />,
     startHero: state => isStartLayout ? <PocketArrival className="cb-intro is-hero">
       <button type="button" className="cb-hero-avatar-btn" data-testid="collab-hero-avatar-btn"
@@ -228,7 +234,12 @@ export function RoomConversation({ client, room, settings, setSettings, topics, 
       {room.hasMoreMessages && <PocketButton className="cb-action" variant="ghost" disabled={paging} onClick={history}>查看更早消息</PocketButton>}
     </>,
     after: <>
-      {reply?.phase === "responding" && reply.text && <div className="bubble-row assistant is-live-turn">
+      {failed?.map(d => <div key={d.requestId} role="alert" className="cb-line" data-testid="direct-draft-failed">
+        <small className="truncate">未确认送达 · {d.text}{d.images.length > 0 ? ` · ${d.images.length} 张图片` : ""}</small>
+        <PocketButton size="sm" variant="ghost" disabled={!online || busy || pending || !enabled}
+          onClick={() => void send(d.text, d.images, d).catch(() => toast("未确认送达，已保留原稿。", true))}>重试原稿</PocketButton>
+      </div>)}
+      {hasPreview && reply?.text && <div className="bubble-row assistant is-live-turn">
         <div className="bubble assistant cb-preview">{reply.text}{reply.truncated ? "…" : null}</div>
       </div>}
       <PendingNotes id={client.id} />
@@ -240,8 +251,8 @@ export function RoomConversation({ client, room, settings, setSettings, topics, 
 
 /** The stage owns navigation, subscriptions and authorization. It intentionally does not
  * implement a second message renderer, textarea, paste handler, or file viewer. */
-export function CollabBotDirectStage({ client, home, roster, render }: Nav & {
-  client: CollabClient; render: (direct: DirectTurn) => ReactNode;
+export function CollabBotDirectStage({ client, requestedRoom, home, roster, render }: Nav & {
+  client: CollabClient; requestedRoom?: string; render: (direct: DirectTurn) => ReactNode;
 }) {
   const [roomId, setRoomId] = useState("");
   const [settings, setSettings] = useState<CollabBotHeader>();
@@ -277,13 +288,13 @@ export function CollabBotDirectStage({ client, home, roster, render }: Nav & {
   useEffect(() => {
     let active = true;
     setFailed(false);
-    void client.open().then(async next => {
+    void client.open(requestedRoom ? { roomId: requestedRoom } : undefined).then(async next => {
       if (!active) return;
       await refresh();
       if (active) setRoomId(next.roomId);
     }).catch(() => { if (active) setFailed(true); });
     return () => { active = false; ++seq.current; ++navigation.current; };
-  }, [client, attempt, refresh]);
+  }, [client, attempt, refresh, requestedRoom]);
   useEffect(() => {
     if (!room?.roomId || !client.current()) return;
     const sync = () => { void refresh().catch(() => { if (!client.current()) home(); }); };
@@ -339,14 +350,18 @@ export function CollabConversationRouter({ stage, profileOpen, toggle, render }:
   render: (args: { parked?: boolean; direct?: DirectTurn; openRoster: () => void }) => ReactNode;
 }) {
   const [client, select] = useState<CollabClient>();
+  const [requestedRoom, setRequestedRoom] = useState<string>();
   const [list, setList] = useState(false);
   const server = settingsStore.use(s => s.server);
   const reset = assistantStore.use(s => s.resetSeq);
   const pane = botSideSurfaceStore.use(s => stage && s.tab === "bot" && s.botSubTab === "chat" ? s.botId : null);
-  const open = useCallback((id: string) => { setList(false); select(collabClient(id)); }, []);
+  const open = useCallback((id: string, topicId?: string) => { setList(false); setRequestedRoom(topicId); select(collabClient(id)); }, []);
   const home = useCallback(() => { select(undefined); setList(false); }, []);
   const roster = useCallback(() => setList(true), []);
   const tuck = useRef(false);
+  useLayoutEffect(() => {
+    if (!client || client.current()) followConversationPhone(client?.id ?? "main");
+  }, [client, server, reset]);
   useLayoutEffect(() => {
     if (pane && botSideSurfaceStore.get().tab === "bot") {
       // Consume the existing roster intent before any side conversation paints. Keep its
@@ -364,7 +379,7 @@ export function CollabConversationRouter({ stage, profileOpen, toggle, render }:
   useLayoutEffect(() => { if (client && !client.current()) home(); }, [server, reset, client, home]);
   return <>
     {render({ parked: !!client, openRoster: roster })}
-    {client && <CollabBotDirectStage key={client.id} {...{ client, home, roster }}
+    {client && <CollabBotDirectStage key={client.id + ":" + (requestedRoom ?? "")} {...{ client, home, roster, requestedRoom }}
       render={direct => render({ direct, openRoster: roster })} />}
     {list && <CollabBotRoster close={() => setList(false)} enter={open} />}
   </>;

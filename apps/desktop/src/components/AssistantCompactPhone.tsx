@@ -3,7 +3,7 @@ import { ASSISTANT_PHONE_MODAL_BREAKPOINT, assistantPhoneStore, computeAssistant
 import { AssistantPhoneSurface } from "./AssistantPhoneSurface";
 
 /** The mobile shell has no dock rail, even when the user keeps that layout in landscape. */
-export function AssistantCompactPhone() {
+export function AssistantCompactPhone({ onOpenAdvancedMemories }: { onOpenAdvancedMemories?: (ctx?: { assistantId?: string; assistantName?: string; memoId?: string }) => void } = {}) {
   const anchor = useRef<HTMLDivElement>(null);
   const open = assistantPhoneStore.use(state => state.open);
   const [width, setWidth] = useState(() => window.innerWidth);
@@ -22,5 +22,5 @@ export function AssistantCompactPhone() {
     };
   }, []);
   const layout = computeAssistantPhoneLayout(Math.min(width, ASSISTANT_PHONE_MODAL_BREAKPOINT - 1), 0, open);
-  return <div ref={anchor} className="asst-compact-phone"><AssistantPhoneSurface layout={layout} /></div>;
+  return <div ref={anchor} className="asst-compact-phone"><AssistantPhoneSurface layout={layout} onOpenAdvancedMemories={onOpenAdvancedMemories} /></div>;
 }

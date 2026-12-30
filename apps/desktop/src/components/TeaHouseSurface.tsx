@@ -1,4 +1,4 @@
-import { PhoneInviteCode } from "./PhoneInviteCode";
+import { PhoneInviteCode, validInviteUrl } from "./PhoneInviteCode";
 import * as phoneSheets from "./phonePartnerSheets";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -41,7 +41,8 @@ import {
   type TeaPublicIdentity,
   type TeaRoomSummary,
 } from "@herdr-pocket/protocol";
-import { assistantAvatarStore } from "../lib/assistantAvatarStore";
+import { assistantConfigStore } from "../lib/assistant";
+import { assistantAvatarStore, resolveAssistantDisplayName } from "../lib/assistantAvatarStore";
 import { settingsStore } from "../lib/store";
 import {
   acceptPendingTeaInvite,
@@ -2189,16 +2190,10 @@ export const TeaHouseModals = memo(function TeaHouseModals({
   const resetHost = phoneSheets.usePhoneSheetHost("reset");
   const state = teaHouseStore.use((s) => s);
   const assistantCustomName = assistantAvatarStore.use((s) => s.customName);
-  const deviceName = settingsStore.use((s) => s.deviceName);
   const vaultSummary = useMemo(() => formatTeaVaultSummary(state.vaultMeta), [state.vaultMeta]);
-  const selfName = resolveTeaSelfName(state.identity, {
-    vaultLocked: state.vaultLocked,
-    hasSocialData: !vaultSummary.isEmptyShell,
-    assistantCustomName,
-    deviceName,
-  });
   const selfAvatar = useTeaSelfAvatars();
-  const selfAnimatedSrc = selfAvatar.animatedSrc;
+  const configuredName = assistantConfigStore.use(s => s.config?.name);
+  const assistantName = resolveAssistantDisplayName(assistantCustomName, configuredName);
 
   const [now, setNow] = useState(() => Date.now());
   const [pasteLink, setPasteLink] = useState("");
@@ -2243,12 +2238,17 @@ export const TeaHouseModals = memo(function TeaHouseModals({
   };
 
   const handleCopyInvite = async () => {
-    if (!state.activeInvite) return;
+    const current = teaHouseStore.get();
+    const url = validInviteUrl(current.activeInvite, Date.now());
+    if (busyAction || hubBusy || !current.inviteModalOpen || !url || current.activeInvite !== state.activeInvite) {
+      setNow(Date.now());
+      return;
+    }
     try {
-      await navigator.clipboard.writeText(state.activeInvite.url);
+      await navigator.clipboard.writeText(url);
       toast("已复制邀请链接");
     } catch {
-      toast("请手动选中并复制邀请链接", true);
+      toast("展开「链接与隐私」可手动复制", true);
     }
   };
 
@@ -2256,7 +2256,7 @@ export const TeaHouseModals = memo(function TeaHouseModals({
     setBusyAction(true);
     try {
       await rotateTeaInvite();
-      toast("已作废旧链接并换发新邀请链接");
+      toast("已生成新的邀请链接");
     } catch (err) {
       toast(err instanceof Error && err.message ? err.message : "刷新链接失败", true);
     } finally {
@@ -2388,93 +2388,21 @@ export const TeaHouseModals = memo(function TeaHouseModals({
         onOpenChange={(open) => {
           if (!open) closeTeaInviteModal();
         }}
-        title={state.inviteModalKind === "group" ? "邀请好友加入群聊" : "邀请好友加入伙伴"}
-        subtitle="发给对方即可直接点开，15 分钟内单次有效"
-        width={436}
+        title={state.inviteModalKind === "group" ? "邀请入群" : "邀请伙伴"}
+        className="phone-invitation"
+        width={368}
       >
-        <div className="stack" data-testid="tea-invite-modal">
-          <div className="tea-invite-ticket">
-            <PhoneInviteCode invite={state.activeInvite} now={now}>
-            <div className="tea-orbit-stage">
-              <div className="tea-orbit-ring r2" aria-hidden="true" />
-              <div className="tea-orbit-ring r1" aria-hidden="true" />
-              <button
-                type="button"
-                className={`tea-av-btn${orbitFlash ? " is-flash" : ""}`}
-                data-testid="tea-invite-avatar-pulse-btn"
-                title="点击触发头像光晕脉冲"
-                onClick={triggerOrbitFlash}
-              >
-                <img src={selfAnimatedSrc} alt={selfName}
-                  data-avatar-id={selfAvatar.avatarId}
-                  data-avatar-kind={selfAvatar.sourceKind} />
-              </button>
-            </div>
-            </PhoneInviteCode>
-            <div className="tea-link-bridge" aria-hidden="true">
-              <span className="tea-bridge-node">{selfName}</span>
-              <span className="tea-bridge-line" />
-              <span className="tea-bridge-node">对方助理</span>
-            </div>
-            <div style={{ fontSize: 15, fontWeight: 750, color: "var(--tea-ink)" }}>
-              {selfName} 邀请你加入伙伴
-            </div>
-            <div style={{ fontSize: 12, color: "var(--tea-muted)" }}>
-              好友私聊与群聊仅双方本地密文可读；向小羊或助理咨询时，仅将你主动勾选/发送的脱敏摘录提交给模型
-            </div>
-            <div className={`tea-invite-url${state.inviteError && !state.activeInvite ? " is-error" : ""}`}>
-              <span className="truncate" data-testid="tea-invite-url-text">
-                {state.activeInvite
-                  ? state.activeInvite.url
-                  : state.inviteError
-                    ? "邀请链接生成失败"
-                    : "正在生成好友邀请链接…"}
-              </span>
-              <span
-                className="num"
-                data-testid="tea-invite-countdown"
-                style={{ fontWeight: 700, color: "var(--tea-ink)", flexShrink: 0 }}
-              >
-                {state.activeInvite
-                  ? formatTeaCountdown(state.activeInvite.invite.expiresAt, now)
-                  : state.inviteError
-                    ? "--:--"
-                    : "15:00"}
-              </span>
-            </div>
-            {state.inviteError && !state.activeInvite ? (
-              <div className="tea-invite-error-note" data-testid="tea-invite-error-note">
-                {state.inviteError}
-              </div>
-            ) : null}
-            <div className="tea-invite-pills">
-              <span className="tea-invite-pill">单次有效</span>
-              <span className="tea-invite-pill">15 分钟自动过期</span>
-              <span className="tea-invite-pill">桌面与手机通用</span>
-            </div>
-          </div>
-
-          <div className="row">
-            <PocketButton
-              variant="primary"
-              style={{ flex: 1 }}
-              data-testid="tea-copy-invite-btn"
-              disabled={!state.activeInvite}
-              onClick={() => void handleCopyInvite()}
-            >
-              <Copy size={13} />
-              <span>复制邀请链接</span>
-            </PocketButton>
-            <PocketButton
-              variant="ghost"
-              data-testid="tea-rotate-invite-btn"
-              disabled={busyAction || hubBusy}
-              onClick={() => void handleRotate()}
-            >
-              <RefreshCw size={13} />
-              <span>{state.inviteError && !state.activeInvite ? "重试" : "换新链接"}</span>
-            </PocketButton>
-          </div>
+        <div className="stack phone-invite-sheet" data-testid="tea-invite-modal">
+          <PhoneInviteCode
+            invite={state.activeInvite} now={Math.max(now, Date.now())}
+            name={assistantName}
+            profileName={state.identity?.displayName?.trim()}
+            groupName={state.inviteModalKind === "group"
+              ? state.rooms.find(r => r.id === state.inviteModalRoomId)?.title || "伙伴群聊" : undefined}
+            avatar={selfAvatar} flash={orbitFlash} busy={busyAction || hubBusy}
+            error={state.inviteError} onFlash={triggerOrbitFlash}
+            onCopy={() => void handleCopyInvite()} onRotate={() => void handleRotate()}
+          />
 
           {!state.isDemoMode && state.federationLocalInfo?.isLocalOrPrivate ? (
             state.federationLocalInfo.federationHubUrl && !hubEditorOpen ? (
@@ -2544,16 +2472,14 @@ export const TeaHouseModals = memo(function TeaHouseModals({
             )
           ) : null}
 
-          <div style={{ borderTop: "1px solid var(--tea-line)", paddingTop: 12 }} className="stack">
-            <div style={{ fontSize: 12, fontWeight: 650, color: "var(--tea-muted)" }}>
-              收到好友发来的邀请链接？粘贴即可添加
-            </div>
+          <details className="phone-invite-incoming">
+            <summary>收到邀请？</summary>
             <div className="row">
               <PocketInput
                 data-testid="tea-paste-invite-input"
                 value={pasteLink}
                 onChange={(e) => setPasteLink(e.target.value)}
-                placeholder="粘贴 https://.../tea/invite/... 或应用链接"
+                placeholder="粘贴邀请链接" aria-label="收到的伙伴邀请链接"
               />
               <PocketButton
                 variant="soft"
@@ -2564,17 +2490,13 @@ export const TeaHouseModals = memo(function TeaHouseModals({
                 打开名片
               </PocketButton>
             </div>
-            {state.isDemoMode ? (
-              <PocketButton
-                variant="ghost"
-                data-testid="tea-demo-incoming-invite-btn"
-                disabled={busyAction}
-                onClick={() => void handleDemoIncoming()}
-              >
-                预览好友邀请确认卡片
-              </PocketButton>
-            ) : null}
-          </div>
+          </details>
+          {state.isDemoMode && (
+            <PocketButton variant="ghost" size="sm" data-testid="tea-demo-incoming-invite-btn"
+              disabled={busyAction} onClick={() => void handleDemoIncoming()}>
+              体验收到邀请
+            </PocketButton>
+          )}
         </div>
       </PocketModal>
 

@@ -1,4 +1,4 @@
-import type { Agent, Device } from "@herdr-pocket/protocol";
+import type { Agent, AgentSearchHit, Device } from "@herdr-pocket/protocol";
 import { listCachedSessionEvents } from "../lib/sessionEventsCache";
 import { rpcCall } from "../lib/relay";
 import { STATUS_LABEL, agentSpace, agentTitle, getAgentByKeyIndex } from "../lib/store";
@@ -103,21 +103,15 @@ export interface MobileTitleSearchHit {
   score: number;
 }
 
-export interface MobileMessageSearchHit {
+export interface MobileMessageSearchHit extends AgentSearchHit {
   tier: "message";
   id: string;
-  agentKey?: string;
-  deviceId: string;
   deviceName: string;
-  sessionKey: string;
   harness: string;
   title: string;
   titlePositions: number[];
   spaceName: string | null;
   cwd?: string;
-  eventId?: string;
-  eventKind?: string;
-  snippet: string;
   snippetPositions: number[];
   ts?: number;
   score: number;
@@ -196,6 +190,7 @@ function mergeTwoMessageHits(existing: MobileMessageSearchHit, incoming: MobileM
     titlePositions: primary.titlePositions.length > 0 ? primary.titlePositions : secondary.titlePositions,
     snippet,
     snippetPositions,
+    snippetOrigin: snippet === primary.snippet ? primary.snippetOrigin : secondary.snippetOrigin,
     ts: Math.max(primary.ts ?? 0, secondary.ts ?? 0) || undefined,
     score: Math.max(primary.score, secondary.score),
     isPreview: Boolean(primary.isPreview && secondary.isPreview),
@@ -220,7 +215,7 @@ export function mergeMobileMessageHits(
     const sessionKey = hit.sessionKey.trim();
     const agentKey = hit.agentKey?.trim() ?? "";
     const eventId = hit.eventId?.trim() ?? "";
-    const evKey = sessionKey && eventId ? `${sessionKey}\u0000${eventId}` : "";
+    const evKey = sessionKey && eventId ? `${hit.deviceId}\u0000${sessionKey}\u0000${eventId}` : "";
     const normSnippet = normalizeSnippetDedupKey(hit.snippet);
 
     if (evKey) {
@@ -234,6 +229,7 @@ export function mergeMobileMessageHits(
 
     for (let i = 0; i < merged.length; i++) {
       const prev = merged[i]!;
+      if (prev.deviceId !== hit.deviceId || (eventId && prev.eventId)) continue;
       const sameSession = Boolean(sessionKey && prev.sessionKey.trim() === sessionKey);
       const sameAgentPreview = Boolean(
         agentKey &&
@@ -324,6 +320,7 @@ export function searchCachedMobileConversations(
       eventKind: hit.eventKind,
       snippet: hit.snippet,
       snippetPositions: hit.snippetPositions,
+      snippetOrigin: hit.snippetOrigin,
       ts: hit.ts,
       score: hit.score,
       source: "cache",
@@ -869,7 +866,7 @@ export async function searchMobileRemoteHosts(
             eventId: ch.eventId,
             eventKind: ch.eventKind,
             snippet,
-            snippetPositions: highlightPositionsForQuery(snippet, trimmed, { proseMode: true }),
+            snippetPositions: highlightPositionsForQuery(snippet, trimmed, { proseMode: true, allowedFilters: ["chat"] }),
             ts: ch.ts,
             score: ch.score,
             source: ch.source === "live_rg" ? "live" : "uniflo",

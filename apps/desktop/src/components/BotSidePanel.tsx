@@ -7,7 +7,7 @@ import {
   AlertCircle, ArrowDown, ArrowLeft, ArrowUpRight, FolderGit2, Maximize2, MessagesSquare,
   Minimize2, Plus, Terminal, Trash2, Users, X,
 } from "lucide-react";
-import type { Agent } from "@herdr-pocket/protocol";
+import { appendBotRoomMention, type Agent } from "@herdr-pocket/protocol";
 import { resolveBotAvatarId, type BotAvatarId } from "../lib/botAvatars";
 import {
   BOT_REPLY_MODE_OPTIONS, BOT_ROLE_KIND_LABELS, BOT_ROOM_BUSY_MESSAGE, EMPTY_BOT_ROOM_LIVE_REPLIES,
@@ -285,7 +285,7 @@ export const BotSidePanel = memo(function BotSidePanel({
       role: "user", senderType: "user", senderId: "user", senderName: "你", text, createdAt: Date.now(),
     });
     try {
-      await sendBotRoomMessage(targetRoom.roomId, text, { requestId: reqId });
+      await sendBotRoomMessage(targetRoom.roomId, text, { requestId: reqId }, mode !== "bot");
       pendingReqRef.current = null;
       setOptimisticMsg(null);
       setBusyNotice(null);
@@ -306,9 +306,9 @@ export const BotSidePanel = memo(function BotSidePanel({
   };
 
   const handleStop = async () => {
-    if (!currentRoom) return;
+    if (!currentRoom?.busy || currentRoomStopped) return;
     try {
-      await stopBotRoom(currentRoom.roomId);
+      await stopBotRoom(currentRoom.roomId, currentRoom);
       setBusyNotice(null);
       toast("已停止当前回复");
     } catch { toast("停止回复失败，请稍后重试", true); }
@@ -505,11 +505,10 @@ export const BotSidePanel = memo(function BotSidePanel({
                     reply={live}
                     bots={bots}
                     conversationKind="direct"
-                    onStop={() => void handleStop()}
                   />
                 ))}
                 {directRoom?.busy && !currentRoomStopped && currentLiveReplies.length === 0 ? (
-                  <BotChatBusyIndicator label={`正在等 ${activeBot.name} 回复…`} onStop={() => void handleStop()} />
+                  <BotChatBusyIndicator label={`正在等 ${activeBot.name} 回复…`} />
                 ) : null}
               </div>
               {unseenBelow > 0 ? (
@@ -663,8 +662,8 @@ export const BotSidePanel = memo(function BotSidePanel({
                 const member = bots.find((b) => b.projectId === id);
                 const label = member?.name || id;
                 return (
-                  <button key={id} type="button" className="bot-preset-pill" onClick={() => setBotSideDraft(draftKey, `${draft}${draft && !draft.endsWith(" ") ? " " : ""}@${label} `)}>
-                    <BotAvatarImg bot={member} size={18} alt={label} /><span>@{label}</span>
+                  <button key={id} type="button" className="bot-preset-pill" disabled={!member} onClick={() => setBotSideDraft(draftKey, appendBotRoomMention(draft, id))}>
+                    <BotAvatarImg bot={member} size={18} alt={label} /><span>@{label} · {id}</span>
                   </button>
                 );
               })}

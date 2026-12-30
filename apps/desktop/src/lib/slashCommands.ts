@@ -314,15 +314,18 @@ export const BUILTIN_SLASH: readonly SlashCommandItem[] = ALL_BUILTIN_SLASH_COMM
 export interface LeadingSlashToken {
   command: SlashCommandItem;
   rawToken: string;
+  /** Exact original separator after the command token (`" "`, `"\t"`, `"\n"`, or `"\r\n"`). */
+  separator: string;
   rest: string;
 }
 
-const LEADING_SLASH_RE = /^[ \t]*([/\\][A-Za-z0-9][A-Za-z0-9_.:-]*)(?:\r?\n|[ \t])([\s\S]*)$/;
+const LEADING_SLASH_RE = /^[ \t]*([/\\][A-Za-z0-9][A-Za-z0-9_.:-]*)(\r?\n|[ \t])([\s\S]*)$/;
 
 /**
  * Recognizes when composer text starts with `<slashCmd> ` or `<slashCmd>\n`
  * (e.g. `/btw `, `\btw `, `/dev `, `/commit `, `/review `) matching `knownCommands`
- * or `BUILTIN_SLASH` / `/skills...` fallback, returning the matched item and trailing `rest`.
+ * or `BUILTIN_SLASH` / `/skills...` fallback, returning the matched item, original separator,
+ * and trailing `rest`.
  */
 export function parseLeadingSlashToken(
   text: string,
@@ -333,14 +336,15 @@ export function parseLeadingSlashToken(
   if (!m) return null;
   const matchedToken = m[1]!;
   const canonicalToken = matchedToken.startsWith("\\") ? `/${matchedToken.slice(1)}` : matchedToken;
-  const rest = m[2] ?? "";
+  const separator = m[2] ?? " ";
+  const rest = m[3] ?? "";
   const lower = canonicalToken.toLowerCase();
 
   const fromKnown = knownCommands.find((item) => item.name.toLowerCase() === lower);
-  if (fromKnown) return { command: fromKnown, rawToken: canonicalToken, rest };
+  if (fromKnown) return { command: fromKnown, rawToken: canonicalToken, separator, rest };
 
   const fromBuiltin = BUILTIN_SLASH.find((item) => item.name.toLowerCase() === lower);
-  if (fromBuiltin) return { command: fromBuiltin, rawToken: canonicalToken, rest };
+  if (fromBuiltin) return { command: fromBuiltin, rawToken: canonicalToken, separator, rest };
 
   if (/^[/\\]skills?(?::[a-z0-9_.:-]+)?$/i.test(matchedToken)) {
     return {
@@ -351,6 +355,7 @@ export function parseLeadingSlashToken(
         source: "user",
       },
       rawToken: canonicalToken,
+      separator,
       rest,
     };
   }

@@ -41,6 +41,7 @@ export default defineConfig(({ mode }) => {
     base: isHarmony || isWeb ? "./" : "/",
     define: {
       __FIRST_CHAT__: JSON.stringify(process.env.VITE_POCKET_FIRST_CHAT === "1"),
+      __POCKET_TRIAL_ISOLATED__: JSON.stringify(process.env.VITE_POCKET_TRIAL_ISOLATED === "1"),
       __POCKET_TARGET__: JSON.stringify(isHarmony ? "harmony" : isWeb ? "web" : "desktop"),
       __APP_VERSION__: JSON.stringify(process.env.npm_package_version || "0.2.0"),
     },

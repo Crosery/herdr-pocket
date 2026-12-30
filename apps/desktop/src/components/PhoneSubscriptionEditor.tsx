@@ -4,7 +4,7 @@ import { ASSISTANT_SOURCE_META, addAssistantSource, assistantSourcesStore, refre
   removeAssistantSource, setPocketInternalSourceEnabled, toggleAssistantSource } from "../lib/assistantSourcesStore";
 import { acknowledgeAgentAttention } from "../lib/attentionCenter";
 import { liveStore } from "../lib/store";
-import { taskBoardStore } from "../lib/taskBoardStore";
+import { importUpstreamItemToBoard, taskBoardStore } from "../lib/taskBoardStore";
 import { PocketButton, PocketInput, PocketSwitch } from "./PocketUI";
 import { useAssistantFleet } from "./useAssistantFleet";
 import "../styles/phone-subscription-editor.css";
@@ -36,7 +36,7 @@ function LiveSources() {
       {active.length === 0 && <p>暂无进行中或待确认的任务</p>}
       {active.map(a => <p key={a.key}>
         {a.title || a.localId} · {devices[a.deviceId]?.name || a.deviceId} · {fleet.blocked.includes(a) ? "等你确认" : "运行中"}
-        {fleet.blocked.includes(a) && <PocketButton size="sm" variant="ghost" onClick={() => acknowledgeAgentAttention(a.key)}
+        {fleet.blocked.includes(a) && <PocketButton size="sm" variant="ghost" onClick={() => acknowledgeAgentAttention(a.key, a)}
           data-testid="phone-feed-seen">标为已读</PocketButton>}
       </p>)}
     </details>}
@@ -124,7 +124,23 @@ export function PhoneSubscriptionEditor() {
           }}>移除</PocketButton>
         </div>}
         {src.lastError && <p>同步异常，请检查订阅地址</p>}
-        {src.enabled && feed?.enabled && feed.items.filter(item => item.feedId === feed.id).slice(0,3).map(item => <p key={item.id}>{item.title}</p>)}
+        {src.enabled && feed?.enabled && feed.items.filter(item => item.feedId === feed.id).slice(0,3).map(item => (
+          <div key={item.id} className="phone-feed-line v3-src-feed-row">
+            <span className="truncate">{item.title}</span>
+            <PocketButton
+              size="sm"
+              variant="ghost"
+              disabled={Boolean(item.importedTaskId)}
+              data-testid={`phone-feed-to-task-${item.id}`}
+              onClick={() => {
+                const created = importUpstreamItemToBoard(feed.id, item.id);
+                setNotice(created ? "已加入日历任务" : "订阅条目已变更");
+              }}
+            >
+              {item.importedTaskId ? "已转任务" : "转任务"}
+            </PocketButton>
+          </div>
+        ))}
       </section>;
     })}
   </section>;

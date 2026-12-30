@@ -1,73 +1,73 @@
-/**
- * Unified Feishu scenario, per-assistant binding, identity sync, pure-LLM reply decision,
- * and Bot-to-Bot thread collaboration panel embedded directly inside the existing
- * 「连接 → 飞书」 view (`AssistantSocialAccountsSpace`) — zero duplicate concept.
- */
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
-import { assistantConfigStore, assistantStore, loadAssistantConfig } from "../lib/assistant";
-import { loadProjectBotOverview, projectBotStore } from "../lib/projectBotClient";
+import { memo, useEffect, useState } from "react";
+import { assistantConfigStore, assistantStore } from "../lib/assistant";
+import { fetchFeishuBindings, type FeishuBotIdentityView, type FeishuRoomPolicyView } from "../lib/feishuBotBindings";
+import { phoneSyncEpoch } from "../lib/phoneSyncState";
 import { FeishuBotBindingCard } from "./FeishuBotBindingCard";
-import { PocketSelect } from "./PocketUI";
+import { refreshPhoneConnections } from "./usePhoneConnections";
 
-const MAIN_TARGET_VALUE = "main";
+interface FeishuSocialAccountsEnhanceProps {
+  assistantId?: string;
+  assistantName?: string;
+  connectorId?: string;
+}
 
-export const FeishuSocialAccountsEnhance = memo(function FeishuSocialAccountsEnhance() {
-  const cfg = assistantConfigStore.use((s) => s.config);
-  const customName = assistantStore.use((s) => s.settings.customName);
-  const overview = projectBotStore.use((s) => s.overview);
-  const [selectedTarget, setSelectedTarget] = useState<string>(MAIN_TARGET_VALUE);
-
+/** The default bot picker is assistant-scoped. A specific account must
+ * never render the first main bot's settings or its unbind action. */
+function ManagedFeishuBinding({ connectorId, name }: { connectorId: string; name: string }) {
+  const [binding, setBinding] = useState<FeishuBotIdentityView | null>();
+  const [roomPolicies, setRoomPolicies] = useState<FeishuRoomPolicyView[]>([]);
+  const [failed, setFailed] = useState(false);
+  const epoch = phoneSyncEpoch();
   useEffect(() => {
-    if (!overview) void loadProjectBotOverview().catch(() => undefined);
-  }, [overview]);
-
-  const bots = useMemo(() => overview?.projects.map((p) => p.bot) ?? [], [overview]);
-  const mainName = (typeof customName === "string" && customName.trim()) || cfg?.name?.trim() || "小羊";
-
-  const targetOptions = useMemo(
-    () => [
-      { value: MAIN_TARGET_VALUE, label: `${mainName}（主助理）` },
-      ...bots.map((b) => ({
-        value: `project:${b.projectId}`,
-        label: b.specialty ? `${b.name} · ${b.specialty.slice(0, 14)}` : `${b.name}（协作伙伴）`,
-      })),
-    ],
-    [bots, mainName],
-  );
-
-  const activeBot = useMemo(() => {
-    if (!selectedTarget.startsWith("project:")) return null;
-    const id = selectedTarget.slice("project:".length);
-    return bots.find((b) => b.projectId === id) ?? null;
-  }, [bots, selectedTarget]);
-
-  const handleBindingChange = useCallback(() => { void loadAssistantConfig(); }, []);
-
+    let active = true;
+    void fetchFeishuBindings().then(({ bindings, roomPolicies: policies }) => {
+      if (!active || epoch !== phoneSyncEpoch()) return;
+      const found = bindings.filter(b => b.connectorId === connectorId && b.status !== "revoked");
+      const hit = found.length === 1 && found[0]?.targetKind === "main" ? found[0] : null;
+      setBinding(hit);
+      setRoomPolicies(hit ? (policies ?? []).filter(p => p.bindingId === hit.bindingId) : []);
+    }).catch(() => { if (active && epoch === phoneSyncEpoch()) setFailed(true); });
+    return () => { active = false; };
+  }, [connectorId, epoch]);
+  if (failed) return <p className="ap-note" role="status">暂时无法读取此账号的机器人绑定。</p>;
+  if (binding === undefined) return <p className="ap-note">正在读取绑定…</p>;
+  if (!binding || binding.connectorId !== connectorId) return null;
   return (
-    <div className="stack" style={{ gap: 8 }} data-testid="social-feishu-scenario-enhance">
-      <div className="row" style={{ justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-        <span className="v3-social-section-label">按助理绑定与群聊策略</span>
-        {bots.length > 0 ? (
-          <div style={{ minWidth: 180 }}>
-            <PocketSelect
-              size="sm"
-              ariaLabel="选择接入飞书的助理"
-              value={activeBot ? selectedTarget : MAIN_TARGET_VALUE}
-              options={targetOptions}
-              onValueChange={setSelectedTarget}
-            />
-          </div>
-        ) : null}
-      </div>
-      <FeishuBotBindingCard
-        key={activeBot ? `project:${activeBot.projectId}` : MAIN_TARGET_VALUE}
-        targetKind={activeBot ? "project" : "main"}
-        botId={activeBot?.projectId}
-        assistantName={activeBot ? activeBot.name : mainName}
-        assistantDesc={activeBot ? (activeBot.specialty || "协作伙伴") : "日常规划、跨机调度与提醒"}
-        compact
-        onBindingChange={handleBindingChange}
-      />
+    <FeishuBotBindingCard targetKind="main" assistantName={name} compact initialBinding={binding} initialRoomPolicies={roomPolicies}
+      onBindingChange={next => {
+        if (epoch !== phoneSyncEpoch()) return;
+        setBinding(next?.targetKind === "main" && next.connectorId === connectorId ? next : null);
+        refreshPhoneConnections();
+      }} />
+  );
+}
+
+/** The phone header is the identity picker. Never recreate that picker here:
+ * a project missing from the overview must not silently bind the main bot. */
+export const FeishuSocialAccountsEnhance = memo(function FeishuSocialAccountsEnhance({
+  assistantId = "main",
+  assistantName,
+  connectorId,
+}: FeishuSocialAccountsEnhanceProps) {
+  const configuredName = assistantConfigStore.use(s => s.config?.name);
+  const customName = assistantStore.use(s => s.settings.customName);
+  const project = assistantId !== "main";
+  const name = assistantName?.trim() || (project ? "当前助理" : customName?.trim() || configuredName?.trim() || "小羊");
+  if (!assistantId.trim()) return <p role="status">无法确认助理身份，请重新选择助理。</p>;
+  return (
+    <div className="phone-feishu-binding" data-testid="social-feishu-scenario-enhance">
+      {!project && connectorId ? (
+        <ManagedFeishuBinding key={JSON.stringify([connectorId, phoneSyncEpoch()])} connectorId={connectorId} name={name} />
+      ) : (
+        <FeishuBotBindingCard
+          key={JSON.stringify([assistantId, phoneSyncEpoch()])}
+          targetKind={project ? "project" : "main"}
+          botId={project ? assistantId : undefined}
+          assistantName={name}
+          compact
+          onBindingChange={() => refreshPhoneConnections()}
+        />
+      )}
     </div>
   );
 });

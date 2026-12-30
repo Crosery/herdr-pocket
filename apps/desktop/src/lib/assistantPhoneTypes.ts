@@ -47,6 +47,10 @@ export interface AssistantPhoneAttachment {
 
 export interface AssistantPhoneMessage {
   id: string;
+  /** Original source time. A clock label alone has no date and must not be parsed as one. */
+  createdAt?: number;
+  externalMessageId?: string;
+  replyToMessageId?: string;
   senderKind: "external" | "assistant" | "owner_takeover";
   senderName: string;
   senderAvatarUrl?: string;
@@ -113,6 +117,7 @@ export interface AssistantPhoneThread {
   status: AssistantPhoneStatus;
   takenOver: boolean;
   messages: AssistantPhoneMessage[];
+  beforeMessageId?: string;
   pendingApproval?: AssistantPhoneApproval;
 }
 
@@ -156,6 +161,8 @@ export interface AssistantPhoneWakeGuards {
   isOwnerViewingOtherThread: boolean;
   isOwnerViewingOtherAssistant: boolean;
   wouldShiftMainComposer: boolean;
+  /** When false (production runtime), incoming events update badges/traces without auto-opening a closed phone. */
+  allowAutoExpand?: boolean;
 }
 
 export interface AssistantPhonePreviewSeed {
@@ -529,6 +536,8 @@ export function deriveLivePhoneThreadsFromItems(
     const senderKind = item.role === "assistant" ? "assistant" : "external";
     thread.messages.push({
       id: item.id,
+      createdAt: item.ts,
+      externalMessageId: origin.externalMessageId,
       senderKind,
       senderName: senderKind === "assistant" ? assistantName : origin.sender?.trim() || "联系人",
       text,
@@ -555,6 +564,7 @@ export function shouldAutoExpandPhoneForActivity(
   event: AssistantPhoneLiveActivity,
   guards: AssistantPhoneWakeGuards,
 ): boolean {
+  if (guards.allowAutoExpand === false) return false;
   if (event.isReplay || event.stage === "idle") return false;
   if (Object.hasOwn(state.dismissedTurnIds, event.turnId ?? event.opId)) return false;
   if (guards.bodyWidth < ASSISTANT_PHONE_MODAL_BREAKPOINT) return false;

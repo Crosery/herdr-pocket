@@ -1,6 +1,9 @@
 //! Native GitHub Release metadata lookup, streamed asset download with SHA-256
 //! verification, OS installer staging, and detached restart-to-apply helper.
 
+pub(crate) mod release_sources;
+pub use release_sources::{is_allowed_release_asset_url, is_valid_asset_name};
+
 use crate::updater_prune::{
     compare_semver_str, insert_running_exe_if_inside, is_valid_semver_tag,
     prune_after_verified_download, prune_updates_dir, top_entry_name_under, PruneReport,
@@ -20,7 +23,6 @@ use tauri::{AppHandle, Emitter};
 const GITHUB_LATEST_API: &str = "https://api.github.com/repos/Crosery/herdr-pocket/releases/latest";
 const GITHUB_RELEASES_LIST_API: &str = "https://api.github.com/repos/Crosery/herdr-pocket/releases?per_page=15";
 const MAX_ASSET_BYTES: u64 = 450 * 1024 * 1024;
-const ALLOWED_REPO_DOWNLOAD_SEGMENT: &str = "https://github.com/Crosery/herdr-pocket/releases/download/v";
 #[cfg(target_os = "macos")]
 const LOCAL_SIGNER_CN: &str = "Herdr Pocket Local Signer";
 const PROBE_TIMEOUT_MS: u64 = 2_500;
@@ -1027,65 +1029,6 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-pub fn is_valid_asset_name(asset_name: &str) -> bool {
-    if asset_name.is_empty()
-        || asset_name.contains('/')
-        || asset_name.contains('\\')
-        || asset_name.contains("..")
-    {
-        return false;
-    }
-    let Some(rest) = asset_name.strip_prefix("herdr-pocket-") else {
-        return false;
-    };
-    let valid_ext = rest.ends_with(".dmg")
-        || rest.ends_with("-setup.exe")
-        || rest.ends_with(".AppImage");
-    valid_ext
-        && rest
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
-}
-
-pub fn is_allowed_release_asset_url(url: &str, asset_name: &str) -> bool {
-    if !is_valid_asset_name(asset_name) {
-        return false;
-    }
-    let Ok(u) = url::Url::parse(url) else {
-        return false;
-    };
-    let local = matches!(u.host_str(), Some("localhost" | "127.0.0.1"));
-    let scheme_ok = u.scheme() == "https" || (u.scheme() == "http" && local);
-    if !scheme_ok
-        || !u.username().is_empty()
-        || u.password().is_some()
-        || u.query().is_some()
-        || u.fragment().is_some()
-    {
-        return false;
-    }
-    if url.contains(ALLOWED_REPO_DOWNLOAD_SEGMENT) && url.ends_with(&format!("/{asset_name}")) {
-        return true;
-    }
-    let path = u.path();
-    let suffix = format!("/{asset_name}");
-    if !path.contains("..") {
-        if let Some(idx) = path.find("/v1/releases/download/v") {
-            let Some(rest) = path.get(idx + "/v1/releases/download/v".len()..) else {
-                return false;
-            };
-            if let Some(ver) = rest.strip_suffix(&suffix) {
-                return !ver.is_empty()
-                    && !ver.contains('/')
-                    && ver
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
-            }
-        }
-    }
-    false
-}
-
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn macos_current_app_bundle(exe: &Path) -> Option<PathBuf> {
     for anc in exe.ancestors() {
@@ -1114,9 +1057,8 @@ fn updates_dir() -> Result<PathBuf, String> {
         }
         #[cfg(not(windows))]
         {
-            crate::home_dir()
-                .ok_or_else(|| "无法定位主目录".to_string())?
-                .join(".local/state/herdr-pocket")
+            if crate::trial_isolation::is_trial_isolated() { return Err("本地隔离试用包已禁用应用更新".to_string()); }
+            crate::home_dir().ok_or_else(|| "无法定位主目录".to_string())?.join(".local/state/herdr-pocket")
         }
     };
     Ok(base.join("updates"))
@@ -1488,7 +1430,7 @@ pub async fn update_download_and_stage(
     expected_sha256: String,
 ) -> Result<StagedUpdateResult, String> {
     let clean_ver = version.trim().trim_start_matches(['v', 'V']).to_string();
-    if !is_valid_semver_tag(&clean_ver) {
+    if !release_sources::valid_path_version(&clean_ver) {
         return Err("更新版本号格式无效".into());
     }
     let sha_expected = expected_sha256.trim().to_ascii_lowercase();
@@ -1497,7 +1439,7 @@ pub async fn update_download_and_stage(
     }
     let valid_urls: Vec<String> = urls
         .into_iter()
-        .filter(|u| is_allowed_release_asset_url(u, &asset_name))
+        .filter(|u| release_sources::for_version(u, &asset_name, &clean_ver))
         .collect();
     if valid_urls.is_empty() {
         return Err("没有可用的合法下载地址".into());
@@ -1544,7 +1486,18 @@ pub async fn update_download_and_stage(
         let mut last_err = String::from("下载失败");
         let mut succeeded = false;
         let mut superseded = false;
-        let candidates = probe_release_sources(client_for_updater()?, &valid_urls).await;
+        let mut candidates = probe_release_sources(client_for_updater()?, &valid_urls).await;
+        // Do not contact the other spelling unless all configured candidates failed.
+        if let Some(url) = release_sources::direct_fallback(&valid_urls, &clean_ver, &asset_name) {
+            candidates.push(ProbedSource {
+                url,
+                ok: false,
+                supports_range: false,
+                total_bytes: None,
+                latency_ms: 0,
+                orig_idx: candidates.len(),
+            });
+        }
         if DOWNLOAD_EPOCH.load(Ordering::SeqCst) != epoch {
             return Err("SUPERSEDED_BY_NEWER_RELEASE".into());
         }

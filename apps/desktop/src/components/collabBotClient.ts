@@ -15,9 +15,9 @@ import {
   advanceCollabNavigation, botSideSurfaceStore, clearBotLastDirectRoom, currentCollabNavigationEpoch,
   getBotLastDirectRoom, getCollabNavigationTarget, inspectDirectTopicAttention, openBotDirectTopicSideSurface,
   rememberBotLastDirectRoom, summarizeBotDirectTopics,
-  type BotDirectTopicAttention, type BotDirectTopicsSummary,
+  type BotDirectTopicAttention, type BotDirectTopicsSummary, type BotDraftDelivery,
 } from "../lib/botLifecycle";
-import { BOT_COLLAB_API_TIMEOUT_MS } from "../lib/botRoomGuards";
+import { BOT_COLLAB_API_TIMEOUT_MS, localBotPreviews, type BotRoomMessage as LocalMessage } from "../lib/botRoomGuards";
 import { getBotRoomLiveSyncEpoch } from "../lib/botRoomLiveSync";
 import {
   botCollaborationStore, fenceDeletedBotRoom, createBotRoomMessageRequestId, loadBotRoomMessages, loadBotRooms, loadNeedsYouSnapshot,
@@ -85,17 +85,31 @@ export function clearBotDrafts(id: string) {
   clearBotLastDirectRoom(id);
   const prefix = collabDraftKey(id, "");
   const retain = <T,>(entries: Record<string, T>) => Object.fromEntries(
-    Object.entries(entries).filter(([key]) => key !== "direct:" + id && !key.startsWith(prefix)),
+    Object.entries(entries).filter(([key]) => key !== "direct:" + id && !key.startsWith(prefix) && !key.startsWith("web:" + id + ":")),
   );
   botSideSurfaceStore.set(prev => ({
     ...prev,
     draftByKey: retain(prev.draftByKey),
     draftVersionByKey: retain(prev.draftVersionByKey),
+    draftAttachmentsByKey: retain(prev.draftAttachmentsByKey),
+    deliveriesByKey: retain(prev.deliveriesByKey),
     scrollTopByKey: retain(prev.scrollTopByKey),
     backStack: prev.backStack.filter(frame => frame.botId !== id),
     rosterOrderSnapshot: prev.rosterOrderSnapshot?.filter(botId => botId !== id) ?? null,
     rosterAnchorBotId: prev.rosterAnchorBotId === id ? null : prev.rosterAnchorBotId,
   }));
+}
+
+/** Keep an edited-away failed upload recoverable without asserting remote delivery. */
+export function recordFailedDirectDraft(botId: string, attempt: BotDraftDelivery) {
+  const { roomId, requestId, text, images } = attempt;
+  const id = "draft:" + requestId;
+  const failure: LocalMessage = { id, messageId: id, roomId, sequence: 0, requestId, localDraftFailure: true,
+    role: "user", senderType: "user", senderId: "user", senderName: "你", runStatus: "failed", text,
+    failureReason: "草稿未确认送达，请在原话题中重试。", createdAt: Date.now(), attachments: localBotPreviews(roomId, images) };
+  botCollaborationStore.set(s => ({ ...s, rooms: s.rooms.map(room =>
+    room.roomId !== roomId || room.directBotId !== botId || room.messages.some(m => m.requestId === requestId)
+      ? room : { ...room, messages: [...room.messages, failure] }) }));
 }
 
 /** The overview may learn about a deletion from another paired client before the
@@ -274,6 +288,7 @@ export function collabClient(id: string) {
         }
         return restored;
       }
+      if (explicitRoomId) throw new Error("指定话题已不可用，请返回后重新选择。");
       if (!existing) clearBotLastDirectRoom(id);
     }
     const room = verify(await openDirectBotRoom(id));
@@ -375,7 +390,7 @@ export function collabClient(id: string) {
     const result: RoomExtras = new Map();
     if (directBotId !== id) return result;
     for (const message of messages) {
-      if (message.roomId !== roomId) continue;
+      if (message.roomId !== roomId || message.localDraftFailure) continue;
       if (message.role === "bot" && message.botId === id && message.step) result.set(message.messageId, { step: message.step });
       if (message.role !== "user" || !message.attachments?.length) continue;
       for (const image of message.attachments) {
@@ -398,7 +413,7 @@ export function collabClient(id: string) {
       throw new Error("当前话题已切换，请确认后再发送");
     }
     if (room.busy) throw new Error("请等这轮回复结束，或先停止");
-    verify(await sendBotRoomMessage(roomId, text, { requestId, images }));
+    verify(await sendBotRoomMessage(roomId, text, { requestId, images }, true));
   };
   // Retries are a distinct server operation, never a second user message. In
   // particular, a transport failure cannot fall back to the normal send path.
@@ -474,7 +489,7 @@ export function collabClient(id: string) {
       retrying.delete(roomId);
     }
   };
-  const stop = async (roomId: string) => { roomFor(roomId); return verify(await stopBotRoom(roomId)); };
+  const stop = async (roomId: string, turn = roomFor(roomId)) => { roomFor(roomId); return verify(await stopBotRoom(roomId, turn)); };
   return { id, current, sameSession, load, save, remove, open, topics, choose, newTopic, extras, send, retry, stop };
 }
 

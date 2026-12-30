@@ -14,7 +14,6 @@ import {
 import type { BrowserSpaceOwnership, BrowserSpaceSummary, PortalItem } from "@herdr-pocket/protocol";
 import {
   browserSpacesStore,
-  captureNativeSpacePreview,
   createUserBrowserSpace,
   deleteBrowserSpace,
   getCachedPreviewQuality,
@@ -22,6 +21,7 @@ import {
   useBrowserSpaces,
   type BrowserSpace,
 } from "../lib/browserSpaces";
+import { useBrowserHubPreviews } from "../lib/useBrowserHubPreviews";
 import { trackBrowserThumbQuality } from "../lib/browserDiagTelemetry";
 import { evictBrowserHubSpace as evictBrowserHubSpaceFromStore } from "../lib/browserHubEvict";
 import {
@@ -84,7 +84,35 @@ import {
   PocketSelect,
   useToast,
 } from "./PocketUI";
+import { BrowserRecentlyClosed, filterRecentlyClosed } from "./BrowserRecentlyClosed";
 import "../styles/browser-hub.css";
+
+function nativeHubEntry(sp: BrowserSpace, localHostKey: string, localHostName: string): HubSpaceEntry {
+  const activeTab = sp.tabs.find((t) => t.id === sp.activeTabId) ?? sp.tabs[0];
+  return {
+    hostId: localHostKey,
+    hostName: localHostName,
+    isLocalHost: true,
+    engineKind: "native",
+    nativeSpace: sp,
+    space: {
+      id: sp.id,
+      name: sp.name,
+      kind: sp.kind,
+      ownership: sp.ownership,
+      statusText: sp.statusText,
+      handoffReason: sp.handoffReason,
+      ...(sp.previewDataUrl ? { previewDataUrl: sp.previewDataUrl } : {}),
+      activePage: activeTab?.label ?? "p1",
+      pages: sp.tabs.map((t, idx) => ({
+        label: t.label || `p${idx + 1}`,
+        title: t.title || "新标签页",
+        url: t.url || "about:blank",
+        active: t.id === sp.activeTabId,
+      })),
+    },
+  };
+}
 
 export type HubFilter = "all" | "handoff" | "working";
 export type HubEngineKind = "native" | "ai" | "remote";
@@ -171,10 +199,12 @@ export function countBrowserHandoffSpaces(
   return countBrowserHandoffFromKey(portalItems, selectBrowserHandoffKey(cache));
 }
 
+let previewGeneration = 0;
 const pollInFlightByKey = new Map<string, Promise<void>>();
 
 /** Drops cached base64 preview images while preserving lightweight space summaries for badges. */
 export function releaseBrowserHubPreviews(): void {
+  previewGeneration++;
   browserHubCacheStore.set((prev) => {
     let changed = false;
     const spacesByHost: Record<string, BrowserSpaceSummary[]> = {};
@@ -197,7 +227,8 @@ export async function pollBrowserHubHosts(
 ): Promise<void> {
   if (!hostIds.length) return;
   const includePreviews = opts?.includePreviews === true;
-  const inflightKey = `${includePreviews ? "1" : "0"}:${[...hostIds].sort().join(",")}`;
+  const generation = previewGeneration;
+  const inflightKey = `${includePreviews ? `thumbs-${generation}` : "0"}:${[...hostIds].sort().join(",")}`;
   const existing = pollInFlightByKey.get(inflightKey);
   if (existing) return existing;
   const run = (async () => {
@@ -221,6 +252,7 @@ export async function pollBrowserHubHosts(
         }
       }),
     );
+    if (includePreviews && generation !== previewGeneration) return;
     browserHubCacheStore.set((prev) => {
       const spacesByHost = { ...prev.spacesByHost };
       const enabledByHost = { ...prev.enabledByHost };
@@ -414,7 +446,7 @@ const SpacePreviewCard = memo(function SpacePreviewCard(props: SpacePreviewCardP
 
   // Measure card preview box for exact cover-fit cursor projection
   useEffect(() => {
-    if (typeof ResizeObserver === "undefined") return;
+    if (entry.engineKind === "native" || typeof ResizeObserver === "undefined") return;
     const el = previewRef.current;
     if (!el) return;
     const measure = () => {
@@ -429,7 +461,7 @@ const SpacePreviewCard = memo(function SpacePreviewCard(props: SpacePreviewCardP
     const ro = new ResizeObserver(measure);
     ro.observe(el);
     return () => ro.disconnect();
-  }, []);
+  }, [entry.engineKind]);
 
   // Stream live frames at modest cadence for active AI cards while Hub is visible
   useEffect(() => {
@@ -548,6 +580,7 @@ const SpacePreviewCard = memo(function SpacePreviewCard(props: SpacePreviewCardP
       }`}
       data-testid={`browser-space-card-${space.id}`}
       data-ownership={effectiveOwnership}
+      data-native-preview={hasNavigatedPreviewPage && entry.engineKind === "native" ? entry.nativeSpace?.activeTabId : undefined}
     >
       <button
         type="button"
@@ -805,98 +838,6 @@ export function BrowserSpacesHub({
   );
   const onlineHostIdsKey = useMemo(() => onlineHosts.map((h) => h.id).join(","), [onlineHosts]);
 
-  const doRefresh = useCallback(
-    async (silent = false) => {
-      if (previewSpaces) return;
-      const ids = onlineHostIdsKey ? onlineHostIdsKey.split(",") : [];
-      if (!silent) setRefreshing(true);
-      try {
-        const tasks: Array<Promise<unknown>> = [];
-        if (ids.length) {
-          tasks.push(pollBrowserHubHosts(ids, { includePreviews: true }));
-        }
-        if (nativeSupported) {
-          const nativeSpaces = browserSpacesStore.get().spaces;
-          for (const sp of nativeSpaces) {
-            const activeTab = sp.tabs.find((t) => t.id === sp.activeTabId) ?? sp.tabs[0];
-            if (activeTab?.url && activeTab.url !== "about:blank" && !activeTab.url.startsWith("file://")) {
-              tasks.push(captureNativeSpacePreview(activeTab.id));
-            }
-          }
-        }
-        if (cefSupported) {
-          tasks.push(
-            native
-              .cefEngineStatus()
-              .then(async (st) => {
-                if (!mountedRef.current) return;
-                const running = Boolean(st?.running);
-                setLiveCefRunning(running);
-                if (!running) {
-                  setLiveCefTabs([]);
-                  return;
-                }
-                const list = await native.cefTabList().catch(() => null);
-                if (mountedRef.current && Array.isArray(list)) {
-                  setLiveCefTabs(list);
-                }
-              })
-              .catch(() => undefined),
-          );
-        }
-        await Promise.all(tasks);
-      } finally {
-        if (!silent && mountedRef.current) setRefreshing(false);
-      }
-    },
-    [cefSupported, nativeSupported, onlineHostIdsKey, previewSpaces],
-  );
-
-  useEffect(() => {
-    if (previewSpaces) return;
-    // Defer heavy IPC / thumbnail capture by one animation frame so the Hub modal paints on frame 1 (<16ms).
-    let rafId: number | null = null;
-    if (typeof requestAnimationFrame === "function") {
-      rafId = requestAnimationFrame(() => {
-        rafId = null;
-        if (mountedRef.current) void doRefresh(false);
-      });
-    } else {
-      void doRefresh(false);
-    }
-    const timer = window.setInterval(() => {
-      if (
-        typeof document !== "undefined" &&
-        (document.hidden || (typeof document.hasFocus === "function" && !document.hasFocus()))
-      ) {
-        return;
-      }
-      void doRefresh(true);
-    }, 30_000);
-    const onVisible = () => {
-      if (typeof document !== "undefined") {
-        setDocHidden(Boolean(document.hidden));
-        if (!document.hidden) {
-          void doRefresh(true);
-        }
-      }
-    };
-    if (typeof document !== "undefined") {
-      document.addEventListener("visibilitychange", onVisible);
-    }
-    return () => {
-      if (rafId !== null && typeof cancelAnimationFrame === "function") {
-        cancelAnimationFrame(rafId);
-      }
-      window.clearInterval(timer);
-      if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", onVisible);
-      }
-      // Free heavy base64 preview strings once the Hub closes; keep lightweight space metadata for badges.
-      releaseBrowserHubPreviews();
-    };
-  }, [doRefresh, previewSpaces]);
-
   const allEntries = useMemo<HubSpaceEntry[]>(() => {
     if (previewSpaces) return previewSpaces;
     const out: HubSpaceEntry[] = [];
@@ -922,30 +863,7 @@ export function BrowserSpacesHub({
     const pushNativeSpace = (sp: BrowserSpace) => {
       if (seenNativeIds.has(sp.id)) return;
       seenNativeIds.add(sp.id);
-      const activeTab = sp.tabs.find((t) => t.id === sp.activeTabId) ?? sp.tabs[0];
-      out.push({
-        hostId: localHostKey,
-        hostName: localHostName,
-        isLocalHost: true,
-        engineKind: "native",
-        nativeSpace: sp,
-        space: {
-          id: sp.id,
-          name: sp.name,
-          kind: sp.kind,
-          ownership: sp.ownership,
-          statusText: sp.statusText,
-          handoffReason: sp.handoffReason,
-          ...(sp.previewDataUrl ? { previewDataUrl: sp.previewDataUrl } : {}),
-          activePage: activeTab?.label ?? "p1",
-          pages: sp.tabs.map((t, idx) => ({
-            label: t.label || `p${idx + 1}`,
-            title: t.title || "新标签页",
-            url: t.url || "about:blank",
-            active: t.id === sp.activeTabId,
-          })),
-        },
-      });
+      out.push(nativeHubEntry(sp, localHostKey, localHostName));
     };
 
     // 1. Hostd AI / Remote browser spaces
@@ -1212,6 +1130,93 @@ export function BrowserSpacesHub({
       );
     });
   }, [allEntries, filter, hostFilter, query]);
+
+  const panelKey = filteredEntries.map(({ nativeSpace: sp }) => sp?.activeTabId ?? "").join("|");
+  const { scroll: hubScrollRef, refresh: refreshNative } = useBrowserHubPreviews(nativeSupported && !previewSpaces, panelKey);
+
+  const doRefresh = useCallback(
+    async (silent = false) => {
+      if (previewSpaces) return;
+      const ids = onlineHostIdsKey ? onlineHostIdsKey.split(",") : [];
+      if (!silent) setRefreshing(true);
+      try {
+        const tasks: Array<Promise<unknown>> = [];
+        if (ids.length) {
+          tasks.push(pollBrowserHubHosts(ids, { includePreviews: true }));
+        }
+        if (nativeSupported) tasks.push(refreshNative());
+        if (cefSupported) {
+          tasks.push(
+            native
+              .cefEngineStatus()
+              .then(async (st) => {
+                if (!mountedRef.current) return;
+                const running = Boolean(st?.running);
+                setLiveCefRunning(running);
+                if (!running) {
+                  setLiveCefTabs([]);
+                  return;
+                }
+                const list = await native.cefTabList().catch(() => null);
+                if (mountedRef.current && Array.isArray(list)) {
+                  setLiveCefTabs(list);
+                }
+              })
+              .catch(() => undefined),
+          );
+        }
+        await Promise.all(tasks);
+      } finally {
+        if (!silent && mountedRef.current) setRefreshing(false);
+      }
+    },
+    [cefSupported, nativeSupported, onlineHostIdsKey, previewSpaces, refreshNative],
+  );
+
+  useEffect(() => {
+    if (previewSpaces) return;
+    // Defer heavy IPC / thumbnail capture by one animation frame so the Hub modal paints on frame 1 (<16ms).
+    let rafId: number | null = null;
+    if (typeof requestAnimationFrame === "function") {
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        if (mountedRef.current) void doRefresh(false);
+      });
+    } else {
+      void doRefresh(false);
+    }
+    const timer = window.setInterval(() => {
+      if (
+        typeof document !== "undefined" &&
+        (document.hidden || (typeof document.hasFocus === "function" && !document.hasFocus()))
+      ) {
+        return;
+      }
+      void doRefresh(true);
+    }, 30_000);
+    const onVisible = () => {
+      if (typeof document !== "undefined") {
+        setDocHidden(Boolean(document.hidden));
+        if (!document.hidden) {
+          void doRefresh(true);
+        }
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisible);
+    }
+    return () => {
+      if (rafId !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(rafId);
+      }
+      window.clearInterval(timer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisible);
+      }
+      // Free heavy base64 preview strings once the Hub closes; keep lightweight space metadata for badges.
+      releaseBrowserHubPreviews();
+    };
+  }, [doRefresh, previewSpaces]);
 
   const defaultCreateHostId = useMemo(() => {
     const spaceHost = selectedSpace?.includes("\u0000") ? selectedSpace.split("\u0000")[0] : "";
@@ -1658,13 +1663,18 @@ export function BrowserSpacesHub({
   }, [localHostId, nativeSupported, onlineHosts]);
 
   const showHostSelect = onlineHosts.length > 1;
-  const showSearch = allEntries.length >= 8 || query.length > 0;
+  const showLocal = !previewSpaces && filter === "all" && nativeSupported &&
+    (hostFilter === "__all__" || hostFilter === (localHostId || "__local__"));
+  const recent = useMemo(() => showLocal ? filterRecentlyClosed(localNativeState.recent, query) : [],
+    [localNativeState.recent, query, showLocal]);
+  const localCount = showLocal ? (localNativeState.recent?.length ?? 0) : 0;
+  const showSearch = allEntries.length + localCount >= 8 || query.length > 0;
   const showFilterSeg = allEntries.length >= 2 || handoffCount > 0 || workingCount > 0 || filter !== "all";
 
   // Adaptive centered modal width matching clean 4-column proportion without bloating sparse grids.
   const totalCards = filteredEntries.length + 1;
   const modalWidth =
-    totalCards >= 4 || showSearch
+    totalCards >= 4 || allEntries.length >= 8
       ? 1140
       : totalCards === 3
         ? 880
@@ -1860,8 +1870,8 @@ export function BrowserSpacesHub({
         </div>
       ) : null}
 
-      <div className="bhub-scroll">
-        {filteredEntries.length === 0 && allEntries.length > 0 ? (
+      <div className="bhub-scroll" ref={hubScrollRef}>
+        {filteredEntries.length + recent.length === 0 && allEntries.length + localCount > 0 ? (
           <div className="bhub-empty-hint">
             <span>当前筛选条件下没有匹配的浏览器空间。</span>
             <PocketButton
@@ -1912,6 +1922,8 @@ export function BrowserSpacesHub({
             </div>
           </button>
         </div>
+        <BrowserRecentlyClosed key={query} entries={recent} onRestore={(sp) =>
+          handleOpenSpaceDefault(nativeHubEntry(sp, localHostId || "__local__", "本机"))} />
       </div>
 
       <PocketModal

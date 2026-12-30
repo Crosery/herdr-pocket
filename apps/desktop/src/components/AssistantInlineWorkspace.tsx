@@ -1,10 +1,18 @@
 import { Suspense, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity, ArrowLeft, Bell, Calendar, Check, ChevronRight, Clock, Copy, ExternalLink, Globe,
-  BookOpen, KeyRound, Laptop, Loader2, Phone, Plug, Plus, QrCode, Radio,
+  Activity, ArrowLeft, Calendar, Check, ChevronRight, Clock, Copy, ExternalLink, Globe,
+  KeyRound, Laptop, Loader2, Phone, Plus, QrCode,
   RefreshCw, ShieldCheck, Sparkles, Trash2, X,
 } from "lucide-react";
 import { SocialBrandIcon } from "./SocialBrandIcons";
+import {
+  isPhoneQrKind, phoneChannelName, phoneChannels, phoneConnectorKind, phoneConnectorStatus, type PhoneConnectionPage,
+} from "../lib/phoneConnectionCatalog";
+import { PhoneExternalConnection } from "./PhoneExternalConnection";
+import { PhoneManagedConnection } from "./PhoneManagedConnection";
+import { refreshPhoneConnections, usePhoneConnections } from "./usePhoneConnections";
+import { fitPhoneSourceRows } from "./fitPhoneSourceRows";
+import { phoneSyncEpoch } from "../lib/phoneSyncState";
 const LazyFeishuSocialAccountsEnhance = lazy(() =>
   import("./FeishuSocialAccountsEnhance").then((m) => ({ default: m.FeishuSocialAccountsEnhance })),
 );
@@ -23,16 +31,16 @@ import {
   AssistantReplyEnginePanel,
 } from "./AcpHarnessGridPicker";
 import {
-  PRESET_AUTOMATIONS, activePresetTask, applyAssistantOnboarding, assistantActionError, assistantMemoryStore,
+  PRESET_AUTOMATIONS, activePresetTask, applyAssistantOnboarding, assistantActionError,
   deleteAssistantReminder, assistantConfigStore, assistantStore, cancelSocialProvision, completeDemoSocialProvision,
   connectFeishuManual, connectSocialManual, fetchAcpHarnesses, fetchAcpModels, fetchSideAssistantAudit,
-  loadAssistantConfig, pollSocialProvision, resolveAssistantPlugins, saveAssistantConfig, startSocialProvision,
-  testAssistantConnector, useTeaHouseEnabled, type SocialProvisionAttemptView, type SocialQrPlatform,
+  loadAssistantConfig, pollSocialProvision, resolveAssistantPlugins, startSocialProvision,
+  type SocialProvisionAttemptView, type SocialQrPlatform,
 } from "../lib/assistant";
-import { PROFILE_ICON, useRadioSummary } from "./RadioCommand";
+import { PROFILE_ICON } from "./RadioCommand";
 import { openBotActivityPanel } from "../lib/botCollaborationClient";
 import { autoResumeStore, setAutoWakeSleepingOnOpen, setDefaultAutoResumeEnabled } from "../lib/autoResume";
-import { liveStore, settingsStore, updateSettings } from "../lib/store";
+import { liveStore, settingsStore } from "../lib/store";
 import { assistantAvatarStore, resolveAssistantDisplayName } from "../lib/assistantAvatarStore";
 import { assistantDriverStore } from "../lib/assistantDriver";
 import { voiceCallStore } from "../lib/voiceCall";
@@ -54,7 +62,6 @@ import {
 import { BotSidePanel } from "./BotSidePanel";
 import { BotTeamRosterSection } from "./BotTeamRosterSection";
 import { CompanionUtilityRows, createDeviceChecks } from "./CompanionUtilityRows";
-import { launchPhoneSection } from "../lib/phoneNavigation";
 import {
   botSideSurfaceStore,
   clearBotRosterFreeze,
@@ -81,8 +88,8 @@ function LabeledCheckRow({ checked, onCheckedChange, label, description }: {
 }
 
 export type AssistantSpaceId =
-  | "chat" | "memories" | "abilities" | "plugins"
-  | "tools" | "automation" | "config" | "onboarding";
+  | "chat" | "memo" | "memories" | "abilities" | "plugins"
+  | "tools" | "automation" | "sources" | "partners" | "config" | "onboarding";
 
 export function useMotionPresence(open: boolean, exitMs = 280): { mounted: boolean; phase: "entering" | "open" | "closing" } {
   const [mounted, setMounted] = useState(open);
@@ -142,17 +149,13 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
   onClose: () => void;
   onCall: () => void;
 }) {
-  const toast = useToast();
   const name = useAssistantDisplayName();
-  const teaHouseEnabled = useTeaHouseEnabled();
   const botSideTab = botSideSurfaceStore.use(s => s.tab);
   const botSideWide = botSideSurfaceStore.use(s => s.wide);
   const rosterReturnSeq = botSideSurfaceStore.use(s => s.returnPulseSeq);
   const cardRef = useRef<HTMLElement>(null);
   const [rosterQuery, setRosterQuery] = useState("");
   const selectedTopic = useRef<string | undefined>(undefined);
-  const connectors = assistantConfigStore.use(s => s.config?.connectors);
-  const { bulletin, accounts, selected } = useRadioSummary(connectors);
   const rawAssistantPlugins = assistantStore.use(s => s.settings.plugins);
   const enabledPluginCount = useMemo(() => {
     const resolved = resolveAssistantPlugins(rawAssistantPlugins);
@@ -163,13 +166,10 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
   const serverBusy = assistantStore.use(s => s.busy);
   const lastMessage = assistantStore.use(s => s.items.at(-1)?.ts);
   const lastDriver = assistantDriverStore.use(s => s.messages.at(-1)?.ts);
-  const summary = assistantStore.use(s => s.memorySummary?.totalNodes);
-  const stats = assistantMemoryStore.use(s => s.stats?.totalNodes);
   const callActive = voiceCallStore.use(s => s.status !== "idle");
   const online = liveStore.use(s => s.link === "online");
   const server = settingsStore.use(s => s.server);
   const viewerId = settingsStore.use(s => s.deviceId);
-  const notifyEnabled = settingsStore.use(s => s.notifications);
   const devices = liveStore.use(s => s.devices);
   const checks = useMemo(() => createDeviceChecks(), [server, viewerId, online]);
   const { mounted, phase } = useMotionPresence(visible, 260);
@@ -218,18 +218,9 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
   const inBotWide = inBotSide && botSideWide && botRailFit.canWide;
   const busy = agentMode ? driverBusy : serverBusy;
   const last = agentMode ? lastDriver : lastMessage;
-  const count = stats ?? summary;
   const status = busy ? "正在处理" : last ? `上次活跃 ${new Date(last).toLocaleString([], {
     month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
   })}` : online ? "在线" : "未连接";
-  const toggleDesktopNotify = async () => {
-    const next = !notifyEnabled;
-    if (next && typeof Notification !== "undefined" && Notification.permission === "default") {
-      try { await Notification.requestPermission(); } catch { /* ignore */ }
-    }
-    updateSettings({ notifications: next });
-    toast(next ? "已启用桌面通知" : "已关闭桌面通知");
-  };
   const cardClass = [
     "v3-dot-card",
     inBotSide ? "is-bot-side" : "rc-command",
@@ -264,11 +255,17 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
         <BotSidePanel mode={activeSideTab} canWide={botRailFit.canWide} onCloseCard={onClose} />
       ) : (
         <>
-          <BotTeamRosterSection
-            search={{ query: rosterQuery, change: setRosterQuery }}
-            onCloseCard={onClose}
-            onManageTeam={() => openBotActivityPanel("overview")}
-          />
+          <div className="rc-identity-close">
+            <PocketIconButton
+              size="sm"
+              aria-label="收起侧栏"
+              title="收起侧栏"
+              data-testid="dot-card-close-btn"
+              onClick={onClose}
+            >
+              <X size={15} />
+            </PocketIconButton>
+          </div>
           {callActive ? (
             <PocketButton variant="ghost" className="rc-key rc-call"
               data-testid="dot-quick-call"
@@ -282,54 +279,14 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
             assistantName={name}
             statusText={status}
             busy={busy}
-            teaHouseEnabled={teaHouseEnabled}
             enabledPluginCount={enabledPluginCount}
             checks={checks}
             onOpenBrowserHub={onOpenBrowserHub}
             onOpenPlugins={() => onSelectSpace("plugins")}
-            quickBarSlot={
-              <>
-                <PocketButton variant="ghost" className="rc-key rc-ticket" data-testid="dot-quick-memories"
-                  aria-label={count == null ? "主助理记忆" : `主助理记忆 · ${count} 条`}
-                  title={count == null ? "记忆" : `记忆 · ${count} 条`}
-                  onClick={() => onSelectSpace("memories")}>
-                  <BookOpen {...PROFILE_ICON} />
-                  <span className="v3-dot-utility-label">记忆</span>
-                  <span className="rc-ticket-stub">
-                    {count != null ? <span className="mono" data-testid="dot-quick-memories-count">{count}</span> : "—"}
-                  </span>
-                </PocketButton>
-                <PocketButton variant="ghost" className="rc-key rc-feed" data-testid="dot-subscriptions-btn"
-                  aria-current={selected === "subscriptions" ? "page" : undefined}
-                  aria-label={`主助理消息订阅 · ${bulletin.count} · ${bulletin.labels}`} title={bulletin.headline}
-                  onClick={() => launchPhoneSection("subscriptions", "main")}>
-                  <span className="rc-keyline">
-                    <Radio {...PROFILE_ICON} />
-                    <span className="v3-dot-utility-label">消息订阅</span>
-                    <span className="mono">{bulletin.count}</span>
-                  </span>
-                </PocketButton>
-                <PocketButton variant="ghost" className="rc-key rc-accounts" data-testid="dot-connectors-btn"
-                  aria-current={selected === "accounts" ? "page" : undefined}
-                  aria-label={`主助理连接 · ${accounts.count} 个 · ${accounts.online} 个在线`} title={`连接 · ${accounts.online} 个在线`}
-                  onClick={() => launchPhoneSection("accounts", "main")}>
-                  <span className="rc-keyline">
-                    <Plug {...PROFILE_ICON} />
-                    <span className="v3-dot-utility-label">连接</span>
-                    <span className="mono" data-testid="dot-connectors-count"
-                      data-state={accounts.online ? "online" : accounts.count ? "bound" : "empty"}>{accounts.count}</span>
-                  </span>
-                </PocketButton>
-              </>
-            }
-            notifySlot={
-              <PocketButton variant="ghost" className="rc-key rc-notify" data-testid="dot-desktop-notify-toggle"
-                aria-pressed={notifyEnabled} onClick={() => void toggleDesktopNotify()}>
-                <Bell {...PROFILE_ICON} />
-                <span>桌面通知</span>
-                <span className="rc-indicator">{notifyEnabled ? "已启用" : "未开启"}</span>
-              </PocketButton>
-            }
+          />
+          <BotTeamRosterSection
+            search={{ query: rosterQuery, change: setRosterQuery }}
+            onManageTeam={() => openBotActivityPanel("overview")}
           />
         </>
       )}
@@ -869,67 +826,43 @@ export function AssistantInlineOnboarding({
 
 interface SocialPlatformSpec {
   id: SocialQrPlatform;
-  name: string;
-  tagline: string;
-  qrHint?: string;
+  qrHint: string;
   endpointPlaceholder: string;
-  steps: readonly string[];
+  guidance: string;
 }
 
-const SOCIAL_PLATFORMS: readonly SocialPlatformSpec[] = [
-  {
+const SOCIAL_PLATFORMS: Record<SocialQrPlatform, SocialPlatformSpec> = {
+  wechat: {
     id: "wechat",
-    name: "微信",
-    tagline: "扫码一键接入，长轮询双向私聊与提醒",
-    qrHint: "打开手机微信扫一扫，确认后自动绑定并开启长轮询。",
+    qrHint: "用微信扫一扫，在手机上确认连接。",
     endpointPlaceholder: "https://ilinkai.weixin.qq.com",
-    steps: ["推荐直接使用上方扫码接入自动下发凭证", "若手动接入，请填入 Bot Token 与 iLink 服务地址", "保存后点击测试，未认主时发送认主口令即可绑定"],
+    guidance: "填写微信机器人令牌。未指定主人时，接入后用配对码绑定。",
   },
-  {
+  feishu: {
     id: "feishu",
-    name: "飞书 / Lark",
-    tagline: "扫码一键初始化机器人，双向长连接私聊与群 @",
-    qrHint: "用手机飞书或 Lark 扫一扫，确认创建机器人后自动接入。",
-    endpointPlaceholder: "https://open.feishu.cn/open-apis/bot/v2/hook/...",
-    steps: ["在飞书开放平台或群设置中创建自定义机器人 / 自建应用", "复制机器人凭证粘贴到下方", "保存并点击测试，确认机器人可正常收发"],
+    qrHint: "用飞书或 Lark 扫一扫，确认创建机器人。",
+    endpointPlaceholder: "",
+    guidance: "",
   },
-  {
+  qq: {
     id: "qq",
-    name: "QQ",
-    tagline: "扫码一键绑定 QQ 机器人，双向长连接私聊与群聊",
-    qrHint: "用手机 QQ 扫一扫，按提示确认创建并绑定 QQ 机器人后自动接入。",
-    endpointPlaceholder: "输入 QQ 开放平台机器人 AppID",
-    steps: ["推荐直接使用上方扫码一键创建并绑定 QQ 机器人", "若手动接入，请在 QQ 开放平台复制 AppID 与 AppSecret", "保存并点击测试，自动建立双向长连接"],
+    qrHint: "用 QQ 扫一扫，确认创建并绑定机器人。",
+    endpointPlaceholder: "QQ 开放平台 App ID",
+    guidance: "在 QQ 开放平台获取机器人的 App ID 和 App Secret。",
   },
-  {
+  wecom: {
     id: "wecom",
-    name: "企业微信",
-    tagline: "扫码创建智能机器人，长连接同步工作群与私聊",
-    qrHint: "用企业微信扫一扫，确认创建智能机器人后自动接入。",
-    endpointPlaceholder: "输入企业微信智能机器人 Bot ID",
-    steps: ["推荐直接使用上方扫码一键创建企业微信智能机器人", "若手动接入，请填入智能机器人 Bot ID 与 Secret", "保存后自动发起长连接认证探活"],
+    qrHint: "用企业微信扫一扫，确认创建智能机器人。",
+    endpointPlaceholder: "企业微信智能机器人 Bot ID",
+    guidance: "从企业微信智能机器人设置中复制 Bot ID 和 Secret。",
   },
-  {
+  dingtalk: {
     id: "dingtalk",
-    name: "钉钉",
-    tagline: "扫码初始化机器人，Stream 长连接群内 @ 与私聊",
-    qrHint: "用手机钉钉扫一扫，确认初始化机器人后自动接入。",
-    endpointPlaceholder: "输入钉钉机器人应用 Client ID",
-    steps: ["推荐直接使用上方扫码一键创建钉钉机器人应用", "若手动接入，请填入应用的 Client ID 与 Client Secret", "保存后自动开启 Stream 模式双向收发"],
+    qrHint: "用钉钉扫一扫，确认初始化机器人。",
+    endpointPlaceholder: "钉钉机器人应用 Client ID",
+    guidance: "从钉钉机器人应用获取 Client ID 和 Client Secret。",
   },
-];
-
-function socialPlatform(c: AssistantConnectorConfig) {
-  if (c.role === "subscription") return undefined;
-  const spec = SOCIAL_PLATFORMS.find(p => p.id === c.kind);
-  if (spec || c.kind !== "webhook") return spec;
-  // Older managed bridges were stored as webhooks before they had their own kinds.
-  const label = c.label ?? "", ep = (c.endpoint ?? "").toLowerCase();
-  if (label.includes("企业微信") || ep.startsWith("wecom://") || ep.includes("qyapi.weixin.qq.com"))
-    return SOCIAL_PLATFORMS.find(p => p.id === "wecom");
-  if (label.includes("钉钉") || ep.startsWith("dingtalk://") || ep.includes("dingtalk.com"))
-    return SOCIAL_PLATFORMS.find(p => p.id === "dingtalk");
-}
+};
 
 const FEISHU_PERMISSIONS_IMPORT_JSON = JSON.stringify(
   {
@@ -956,60 +889,167 @@ const FEISHU_PERMISSIONS_IMPORT_JSON = JSON.stringify(
   2,
 );
 
-function socialLiveBadge(c: AssistantConnectorConfig, brand: SocialQrPlatform): {
-  tone: "mint" | "sky" | "warn" | "blush" | "neutral";
-  label: string;
-} {
-  if (!c.enabled || c.liveState === "paused") return { tone: "neutral", label: "已暂停" };
-  switch (c.liveState as string | undefined) {
-    case "connected":
-      if (c.ownerPaired === false) {
-        return { tone: "warn", label: brand === "feishu" ? "待发配对码" : "待认主" };
-      }
-      if (c.ownerPaired === true) {
-        return { tone: "mint", label: brand === "wechat" ? "长轮询在线 · 已认主" : "长连接在线 · 已认主" };
-      }
-      return { tone: "mint", label: brand === "wechat" ? "长轮询在线" : "长连接在线" };
-    case "needs_pairing":
-    case "awaiting_owner":
-      return { tone: "warn", label: brand === "feishu" ? "待发配对码" : "待认主" };
-    case "expired":
-      return { tone: "blush", label: "已过期需重扫" };
-    case "needs_credentials":
-      return { tone: "warn", label: "需补全密钥" };
-    case "connecting":
-    case "reconnecting":
-      return { tone: "sky", label: "连接中" };
-    case "failed":
-      return { tone: "blush", label: "连接异常" };
-    default:
-      // Never falsely render green "已启用" for a managed 5-IM connector whose liveState is missing
-      // (e.g. legacy pre-sealed records awaiting re-scan).
-      return { tone: "warn", label: "待重扫接入" };
-  }
+interface PhoneConnectionSpaceProps {
+  page?: PhoneConnectionPage | null;
+  onPageChange?: (page: PhoneConnectionPage | null) => void;
 }
 
-export function AssistantSocialAccountsSpace() {
+export function AssistantSocialAccountsSpace({ page: controlled, onPageChange }: PhoneConnectionSpaceProps = {}) {
   const toast = useToast();
+  const cfg = assistantConfigStore.use(s => s.config);
+  const loading = assistantConfigStore.use(s => s.loading);
+  const { connectors, reason, canConfigure } = usePhoneConnections("main");
+  const [local, setLocal] = useState<PhoneConnectionPage | null>(null);
+  const page = controlled === undefined ? local : controlled;
+  const go = onPageChange ?? setLocal;
+  const [manual, setManual] = useState(false);
+  const list = useRef<HTMLDivElement>(null);
+  const previousTop = useRef(0);
+  useLayoutEffect(() => {
+    if (!page && list.current) list.current.scrollTop = previousTop.current;
+  }, [page]);
+  useLayoutEffect(() => fitPhoneSourceRows(list.current), [page, connectors, manual, loading]);
+
+  const reload = !cfg && (
+    <div className="phone-connection-note">
+      <span>{loading ? "正在读取连接…" : "暂时无法读取连接"}</span>
+      <PocketButton size="sm" variant="ghost" disabled={loading || !canConfigure} onClick={async () => {
+        if (!await loadAssistantConfig()) toast("暂时无法读取连接，请检查网络后重试", true);
+      }}>重新加载</PocketButton>
+    </div>
+  );
+  if (page) {
+    const { kind, connectorId } = page;
+    const target = connectors.find(c => c.id === connectorId && phoneConnectorKind(c) === kind);
+    const back = () => go(null);
+    const manage = (c: AssistantConnectorConfig) => (
+      <PhoneManagedConnection key={c.id} connector={c} disabled={!canConfigure}
+        onRemoved={page.mode === "manage" ? back : undefined}
+        onRescan={() => go({ ...page, connectorId: c.id, mode: "quick" })}
+        onRepair={() => go({ ...page, connectorId: c.id, mode: "manual" })} />
+    );
+    return (
+      <div key={JSON.stringify(page)} className="ap-page-scroll phone-connection-detail" data-testid="assistant-connector-space">
+        <div className="phone-connection-body" data-testid="social-platform-detail">
+          {!onPageChange && (
+            <PocketButton variant="ghost" size="sm" onClick={back} data-testid="social-detail-back">
+              <ArrowLeft size={15} />{phoneChannelName[kind]}
+            </PocketButton>
+          )}
+          {reason && <p className="phone-connection-note" role="status">{reason}</p>}
+          {reload}
+          {connectorId && !target ? (
+            <p className="phone-connection-note" role="status">当前助理已无此连接，请返回列表。</p>
+          ) : page.mode === "manage" ? (
+            <>
+              {target && manage(target)}
+              {kind === "feishu" && target && target.role !== "subscription" && canConfigure && (
+                <Suspense fallback={<p className="ap-note">正在读取绑定…</p>}>
+                  <LazyFeishuSocialAccountsEnhance assistantId="main" connectorId={target.id} />
+                </Suspense>
+              )}
+            </>
+          ) : (
+            <>
+              {isPhoneQrKind(kind) ? (
+                <PhoneImConnection key={phoneSyncEpoch()} activeSpec={SOCIAL_PLATFORMS[kind]} initialMode={page.mode}
+                  canConfigure={canConfigure} manualBlocked={Boolean(reason)}
+                  repair={page.mode === "manual" ? target : undefined} onReturn={back}
+                  onSaved={id => go({ ...page, connectorId: id, mode: "manage" })} />
+              ) : (
+                <PhoneExternalConnection key={phoneSyncEpoch()} kind={kind} manual={page.mode === "manual"} blocked={Boolean(reason)} />
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="ap-page-scroll phone-connection-index" data-testid="assistant-connector-space" ref={list}
+      onScroll={e => { previousTop.current = e.currentTarget.scrollTop; }}>
+      <div className="phone-auth-modes" role="group" aria-label="选择接入方式">
+        <PocketButton size="sm" variant="ghost" aria-pressed={!manual} onClick={() => setManual(false)}>
+          <QrCode size={14} />快捷接入
+        </PocketButton>
+        <PocketButton size="sm" variant="ghost" aria-pressed={manual} data-testid="social-account-add-btn"
+          onClick={() => setManual(true)}>
+          <KeyRound size={14} />手动接入
+        </PocketButton>
+      </div>
+      {reload}
+      <div className="phone-channel-list" data-testid="social-platform-list">
+        {phoneChannels.map(({ kind, name, method, credential }) => (
+          <PocketButton key={kind} variant="ghost" className="phone-channel"
+            data-testid={`social-platform-${kind}`}
+            onClick={() => go({ kind, mode: manual ? "manual" : "quick" })}>
+            <SocialBrandIcon brand={kind} size={28} />
+            <span>
+              <strong>{name}</strong>
+              <small className="v3-social-platform-right">
+                {manual ? credential : method === "qr" ? "扫码接入" : method === "device_flow" ? "设备授权" :
+                  method === "oauth_link" ? "官方引导" : method === "managed_webhook" ? "生成地址" :
+                    kind === "email" ? "选择邮箱" : "自动识别"}
+              </small>
+            </span>
+          </PocketButton>
+        ))}
+      </div>
+      {connectors.length > 0 && (
+        <section className="phone-configured-list">
+          <strong>管理连接</strong>
+          {connectors.map(c => {
+            const kind = phoneConnectorKind(c);
+            const status = phoneConnectorStatus(c);
+            return (
+              <PocketButton key={c.id} variant="ghost" className="phone-configured-line" data-testid={`social-manage-${c.id}`}
+                onClick={() => go({ kind, mode: "manage", connectorId: c.id })}>
+                <SocialBrandIcon brand={kind} size={26} />
+                <span className="phone-account-title">
+                  <strong className="truncate">{c.label || phoneChannelName[kind]}</strong>
+                  <small data-tone={status.tone}>{status.label}</small>
+                </span>
+                <ChevronRight size={15} />
+              </PocketButton>
+            );
+          })}
+        </section>
+      )}
+      {reason && <p className="phone-connection-note" role="status">{reason}</p>}
+    </div>
+  );
+}
+
+function PhoneImConnection({ activeSpec, initialMode, canConfigure, manualBlocked, repair, onReturn, onSaved }: {
+  activeSpec: SocialPlatformSpec;
+  initialMode: "quick" | "manual";
+  canConfigure: boolean;
+  manualBlocked: boolean;
+  repair?: AssistantConnectorConfig;
+  onReturn: () => void;
+  onSaved: (connectorId: string) => void;
+}) {
+  const toast = useToast();
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
   const assistantName = useAssistantDisplayName();
   const assistantNameRef = useRef(assistantName);
   assistantNameRef.current = assistantName;
   const cfg = assistantConfigStore.use(s => s.config);
-  const loading = assistantConfigStore.use(s => s.loading);
-  const [activeSpec, setActiveSpec] = useState<SocialPlatformSpec | null>(null);
-  const [setupMode, setSetupMode] = useState<"qr" | "manual">("qr");
-  const [connLabel, setConnLabel] = useState("");
-  const [feishuRegion, setFeishuRegion] = useState<"feishu" | "lark">("feishu");
-  const [feishuAppId, setFeishuAppId] = useState("");
+  const [setupMode, setSetupMode] = useState<"qr" | "manual" | "binding">(initialMode === "quick" ? "qr" : initialMode);
+  const [connLabel, setConnLabel] = useState(repair?.label || phoneChannelName[activeSpec.id]);
+  const [feishuRegion, setFeishuRegion] = useState<"feishu" | "lark">(repair?.region || "feishu");
+  const [feishuAppId, setFeishuAppId] = useState(repair?.accountHint || "");
   const [feishuAppSecret, setFeishuAppSecret] = useState("");
-  const [feishuTargetId, setFeishuTargetId] = useState<string | undefined>(undefined);
-  const [manualIdField, setManualIdField] = useState("");
+  const [manualIdField, setManualIdField] = useState(activeSpec.id === "wechat" ? "" : repair?.accountHint || "");
   const [manualSecretField, setManualSecretField] = useState("");
   const [manualExtraField, setManualExtraField] = useState("");
-  const [manualTargetId, setManualTargetId] = useState<string | undefined>(undefined);
   const [saving, setSaving] = useState(false);
-  const [testingId, setTestingId] = useState<string | null>(null);
-  const [testResults, setTestResults] = useState<Record<string, { ok: boolean; message: string }>>({});
+  const owner = phoneSyncEpoch();
   const [qrAttempt, setQrAttempt] = useState<SocialProvisionAttemptView | null>(null);
   const [qrImageUrl, setQrImageUrl] = useState<string | null>(null);
   const [qrStarting, setQrStarting] = useState(false);
@@ -1019,12 +1059,6 @@ export function AssistantSocialAccountsSpace() {
   const startSeqRef = useRef(0);
   const qrReturnTimerRef = useRef<number | null>(null);
 
-  const allConnectors = cfg?.connectors ?? [];
-  const socialConnectors = allConnectors.flatMap(c => {
-    const spec = socialPlatform(c);
-    return spec ? [{ c, spec }] : [];
-  });
-  const activePlatformConns = socialConnectors.filter(({ spec }) => spec === activeSpec);
   const qrComplete = isSocialProvisionCompleteStatus(qrAttempt?.status);
 
   const clearQrAutoReturnTimer = useCallback(() => {
@@ -1042,16 +1076,18 @@ export function AssistantSocialAccountsSpace() {
     clearQrAutoReturnTimer();
     startSeqRef.current += 1;
     if (activeAttemptIdRef.current) {
-      void cancelSocialProvision(activeAttemptIdRef.current);
+      if (owner === phoneSyncEpoch()) void cancelSocialProvision(activeAttemptIdRef.current);
       activeAttemptIdRef.current = null;
     }
     setQrAttempt(null);
+    setQrStarting(false);
     setQrImageUrl(null);
     setQrError(null);
     setQrCompletingDemo(false);
-  }, [clearQrAutoReturnTimer]);
+  }, [clearQrAutoReturnTimer, owner]);
 
   const startQrFor = useCallback(async (platform: SocialQrPlatform) => {
+    if (owner !== phoneSyncEpoch()) return;
     stopActiveQr();
     const seq = ++startSeqRef.current;
     setQrStarting(true);
@@ -1062,8 +1098,8 @@ export function AssistantSocialAccountsSpace() {
         platform,
         platform === "feishu" ? { targetKind: "main", ...(mainName ? { name: mainName } : {}) } : undefined,
       );
-      if (startSeqRef.current !== seq) {
-        void cancelSocialProvision(attempt.id);
+      if (startSeqRef.current !== seq || owner !== phoneSyncEpoch()) {
+        if (owner === phoneSyncEpoch()) void cancelSocialProvision(attempt.id);
         return;
       }
       activeAttemptIdRef.current = attempt.id;
@@ -1081,7 +1117,7 @@ export function AssistantSocialAccountsSpace() {
         setQrStarting(false);
       }
     }
-  }, [stopActiveQr]);
+  }, [stopActiveQr, owner]);
 
   useEffect(() => {
     const url = qrAttempt?.qrUrl;
@@ -1119,10 +1155,13 @@ export function AssistantSocialAccountsSpace() {
     ) return;
     let alive = true;
     let consecutiveErrs = 0;
+    let polling = false;
     const runPoll = () => {
+      if (polling || owner !== phoneSyncEpoch() || activeAttemptIdRef.current !== id) return;
+      polling = true;
       void pollSocialProvision(id)
         .then((next) => {
-          if (!alive || activeAttemptIdRef.current !== id) return;
+          if (!alive || activeAttemptIdRef.current !== id || owner !== phoneSyncEpoch()) return;
           consecutiveErrs = 0;
           setQrAttempt(next);
           if (next.status === "failed" && next.error) {
@@ -1133,16 +1172,17 @@ export function AssistantSocialAccountsSpace() {
           if (isSocialProvisionCompleteStatus(next.status)) {
             activeAttemptIdRef.current = null;
             toast(`已接入「${next.connectorLabel || "连接"}」`);
-            void loadAssistantConfig();
+            refreshPhoneConnections();
           }
         })
         .catch((err) => {
-          if (!alive || activeAttemptIdRef.current !== id) return;
+          if (!alive || activeAttemptIdRef.current !== id || owner !== phoneSyncEpoch()) return;
           consecutiveErrs += 1;
           if (consecutiveErrs >= 3) {
             setQrError(assistantActionError(err, "扫码状态同步中断，请刷新二维码或改用手动凭证"));
           }
-        });
+        })
+        .finally(() => { polling = false; });
     };
     const intervalMs = status === "starting" || status === "saving" ? 600 : status === "slow_down" ? 4000 : 1800;
     const timer = window.setInterval(runPoll, intervalMs);
@@ -1150,24 +1190,24 @@ export function AssistantSocialAccountsSpace() {
       alive = false;
       window.clearInterval(timer);
     };
-  }, [qrAttempt?.id, qrAttempt?.status, toast]);
+  }, [qrAttempt?.id, qrAttempt?.status, toast, owner]);
 
   const leavePlatform = useCallback(() => {
     stopActiveQr();
     setFeishuAppSecret("");
     setManualSecretField("");
-    setActiveSpec(null);
-  }, [stopActiveQr]);
+    onReturn();
+  }, [onReturn, stopActiveQr]);
 
   const leavePlatformRef = useRef(leavePlatform);
   leavePlatformRef.current = leavePlatform;
 
   useEffect(() => {
     clearQrAutoReturnTimer();
-    if (!activeSpec || !qrComplete) return;
+    if (!qrComplete) return;
     qrReturnTimerRef.current = window.setTimeout(() => {
       qrReturnTimerRef.current = null;
-      void loadAssistantConfig();
+      refreshPhoneConnections();
       leavePlatformRef.current();
     }, QR_COMPLETE_AUTO_RETURN_MS);
     return () => {
@@ -1186,58 +1226,34 @@ export function AssistantSocialAccountsSpace() {
         qrReturnTimerRef.current = null;
       }
       if (activeAttemptIdRef.current) {
-        void cancelSocialProvision(activeAttemptIdRef.current);
+        if (owner === phoneSyncEpoch()) void cancelSocialProvision(activeAttemptIdRef.current);
       }
     };
-  }, []);
+  }, [owner]);
 
-  const openPlatform = (spec: SocialPlatformSpec, preferredMode?: "qr" | "manual") => {
-    stopActiveQr();
-    setActiveSpec(spec);
-    setConnLabel(spec.name);
-    setFeishuRegion("feishu");
-    setFeishuAppId("");
-    setFeishuAppSecret("");
-    setFeishuTargetId(undefined);
-    setManualIdField("");
-    setManualSecretField("");
-    setManualExtraField("");
-    setManualTargetId(undefined);
-    if (preferredMode !== "manual") {
-      setSetupMode("qr");
-      void startQrFor(spec.id);
-    } else {
-      setSetupMode("manual");
-    }
-  };
-
-  const switchSetupMode = (mode: "qr" | "manual") => {
-    setSetupMode(mode);
-    if (mode === "qr" && activeSpec) {
-      if (!qrAttempt || qrAttempt.platform !== activeSpec.id || qrAttempt.status === "failed" || qrAttempt.status === "expired") {
-        void startQrFor(activeSpec.id);
-      }
-    } else {
-      stopActiveQr();
-    }
-  };
+  useEffect(() => {
+    if (setupMode === "qr" && canConfigure) void startQrFor(activeSpec.id);
+    else stopActiveQr();
+  }, [activeSpec.id, setupMode, startQrFor, stopActiveQr, canConfigure]);
 
   const handleCompleteDemoQr = async () => {
     const attemptId = qrAttempt?.id;
-    if (!attemptId || qrCompletingDemo) return;
+    if (!attemptId || qrCompletingDemo || !cfg || owner !== phoneSyncEpoch()) return;
     const seq = startSeqRef.current;
     setQrCompletingDemo(true);
     try {
       const next = await completeDemoSocialProvision(attemptId);
-      if (startSeqRef.current !== seq || activeAttemptIdRef.current !== attemptId) return;
+      if (startSeqRef.current !== seq || activeAttemptIdRef.current !== attemptId || owner !== phoneSyncEpoch()) return;
       if (next) {
         if (isSocialProvisionCompleteStatus(next.status)) {
           activeAttemptIdRef.current = null;
-          void loadAssistantConfig();
+          refreshPhoneConnections();
+          toast(`已接入「${next.connectorLabel || "连接"}」（演示模式）`);
         }
         setQrAttempt(next);
-        toast(`已接入「${next.connectorLabel || "连接"}」（演示模式）`);
       }
+    } catch {
+      setQrError("演示扫码未完成，请刷新后重试。");
     } finally {
       if (startSeqRef.current === seq) {
         setQrCompletingDemo(false);
@@ -1245,27 +1261,19 @@ export function AssistantSocialAccountsSpace() {
     }
   };
 
-  const handleSaveConnectors = async (next: AssistantConnectorConfig[], msg: string) => {
-    if (!cfg || saving) return false;
-    setSaving(true);
-    try {
-      const saved = await saveAssistantConfig({ rev: cfg.rev, connectors: next });
-      if (saved.connectors?.length !== next.length || next.some(c => !saved.connectors?.some(x => x.id === c.id && x.enabled === c.enabled))) {
-        toast("未能确认是否保存，请重新读取连接", true);
-        return false;
-      }
-      toast(msg);
-      return true;
-    } catch (e) {
-      toast(assistantActionError(e, "保存连接失败"), true);
-      return false;
-    } finally {
-      setSaving(false);
+  async function showSaved(connector: AssistantConnectorConfig) {
+    if (owner !== phoneSyncEpoch()) return;
+    if (!connector?.id || phoneConnectorKind(connector) !== activeSpec.id ||
+        (repair && repair.id !== connector.id)) {
+      if (mounted.current) toast("中继尚未确认此连接，请重新读取状态。", true);
+      return;
     }
-  };
+    await refreshPhoneConnections(false);
+    if (mounted.current && owner === phoneSyncEpoch()) onSaved(connector.id);
+  }
 
   const handleConnectFeishuManual = async () => {
-    if (saving || !cfg) return;
+    if (saving || !cfg || manualBlocked || owner !== phoneSyncEpoch()) return;
     const appId = feishuAppId.trim();
     const appSecret = feishuAppSecret.trim();
     if (!appId || !appSecret) {
@@ -1279,24 +1287,19 @@ export function AssistantSocialAccountsSpace() {
         appSecret,
         region: feishuRegion,
         label: connLabel.trim() || undefined,
-        connectorId: feishuTargetId,
+        connectorId: repair?.id,
       });
       setFeishuAppSecret("");
-      setFeishuTargetId(undefined);
-      toast(
-        res.connector.ownerPaired
-          ? `已接入「${res.connector.label}」，长连接已启动`
-          : `凭证验证通过，请把配对码发给飞书机器人完成绑定`,
-      );
+      await showSaved(res.connector);
     } catch (e) {
-      toast(assistantActionError(e, "验证飞书凭证失败，请核对 App ID 与 App Secret"), true);
+      if (mounted.current && owner === phoneSyncEpoch()) toast(assistantActionError(e, "验证飞书凭证失败，请核对 App ID 与 App Secret"), true);
     } finally {
       setSaving(false);
     }
   };
 
   const handleConnectPlatformManual = async (platform: "qq" | "wechat" | "wecom" | "dingtalk") => {
-    if (saving || !cfg) return;
+    if (saving || !cfg || manualBlocked || owner !== phoneSyncEpoch()) return;
     const primary = manualIdField.trim();
     const secret = manualSecretField.trim();
     const extra = manualExtraField.trim();
@@ -1319,7 +1322,7 @@ export function AssistantSocialAccountsSpace() {
               appSecret: secret,
               ...(extra ? { ownerOpenId: extra } : {}),
               label: connLabel.trim() || undefined,
-              connectorId: manualTargetId,
+              connectorId: repair?.id,
             }
           : platform === "wechat"
             ? {
@@ -1328,7 +1331,7 @@ export function AssistantSocialAccountsSpace() {
                 ...(primary ? { baseUrl: primary } : {}),
                 ...(extra ? { ownerIlinkId: extra } : {}),
                 label: connLabel.trim() || undefined,
-                connectorId: manualTargetId,
+                connectorId: repair?.id,
               }
             : platform === "wecom"
               ? {
@@ -1336,25 +1339,20 @@ export function AssistantSocialAccountsSpace() {
                   botId: primary,
                   secret,
                   label: connLabel.trim() || undefined,
-                  connectorId: manualTargetId,
+                  connectorId: repair?.id,
                 }
               : {
                   platform: "dingtalk",
                   clientId: primary,
                   clientSecret: secret,
                   label: connLabel.trim() || undefined,
-                  connectorId: manualTargetId,
+                  connectorId: repair?.id,
                 },
       );
       setManualSecretField("");
-      setManualTargetId(undefined);
-      toast(
-        res.connector.ownerPaired
-          ? `已接入「${res.connector.label}」，双向通道已启动`
-          : `凭证验证通过，请把认主配对码发给机器人完成绑定`,
-      );
+      await showSaved(res.connector);
     } catch (e) {
-      toast(assistantActionError(e, "验证机器人凭证失败，请核对后重试"), true);
+      if (mounted.current && owner === phoneSyncEpoch()) toast(assistantActionError(e, "验证机器人凭证失败，请核对后重试"), true);
     } finally {
       setSaving(false);
     }
@@ -1371,189 +1369,27 @@ export function AssistantSocialAccountsSpace() {
     }
   };
 
-  const handleTestConnector = async (c: AssistantConnectorConfig) => {
-    setTestingId(c.id);
-    try {
-      const res = await testAssistantConnector({ id: c.id, kind: c.kind, label: c.label, endpoint: c.endpoint });
-      setTestResults((prev) => ({ ...prev, [c.id]: { ok: res.ok, message: res.message } }));
-      toast(res.message, !res.ok);
-    } finally {
-      setTestingId(null);
-    }
-  };
-
-  if (activeSpec) {
-    return (
-      <div key={activeSpec.id} className="v3-asst-inline-page" data-testid="assistant-connector-space">
-      <div className="stack" style={{ gap: 12 }} data-testid="social-platform-detail">
-        <div className="v3-social-detail-head">
-          <button
-            type="button"
-            className="v3-social-detail-back"
-            data-testid="social-detail-back"
-            onClick={leavePlatform}
-          >
-            <ArrowLeft size={13} />
-            <span>所有平台</span>
-          </button>
-        </div>
-
-        <div className="v3-social-detail-hero">
-          <SocialBrandIcon brand={activeSpec.id} size={36} />
-          <div>
-            <strong>{activeSpec.name}</strong>
-            <span>{activeSpec.tagline}</span>
-          </div>
-        </div>
-
-        {activePlatformConns.length > 0 ? (
-          <div className="stack" style={{ gap: 8 }}>
-            <span className="v3-social-section-label">已接入账号</span>
-            {activePlatformConns.map(({ c }) => {
-              const result = testResults[c.id];
-              const brand = activeSpec.id;
-              const badge = socialLiveBadge(c, brand);
-              const isBridge = brand === "feishu" || brand === "wechat" || brand === "qq" || brand === "wecom" || brand === "dingtalk";
-              const statusSub =
-                result
-                  ? result.message
-                  : isBridge && c.liveState === "connected"
-                    ? brand === "wechat"
-                      ? "长轮询在线，可直接私聊收发消息"
-                      : `${c.botName ? `${c.botName} · ` : ""}长连接在线，可直接私聊或在群里 @ 机器人`
-                    : isBridge && c.liveError
-                      ? c.liveError
-                      : (c.note || c.accountHint || (c.endpoint ? "已填写连接地址" : "等待消息"));
-              return (
-                <div key={c.id} className="stack" style={{ gap: 6 }}>
-                  <div className="v3-asst-preset-row">
-                    <div className="v3-asst-preset-meta">
-                      <div className="row" style={{ gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-                        <strong>{c.label}</strong>
-                        <PocketBadge tone={badge.tone} data-testid={`social-live-badge-${brand}`}>{badge.label}</PocketBadge>
-                      </div>
-                      <span className="faint mono">{statusSub}</span>
-                    </div>
-                    <div className="row" style={{ gap: 6, alignItems: "center" }}>
-                      {(c.liveState === "expired" ||
-                        c.liveState === "needs_credentials" ||
-                        c.liveState === "failed" ||
-                        (isBridge && !c.liveState)) ? (
-                        <PocketButton
-                          size="sm"
-                          variant="soft"
-                          data-testid={c.liveState === "expired" ? "social-rescan-expired-btn" : "social-rescan-btn"}
-                          onClick={() => {
-                            setSetupMode("qr");
-                            void startQrFor(activeSpec.id);
-                          }}
-                        >
-                          <span>重新扫码接入</span>
-                        </PocketButton>
-                      ) : null}
-                      {c.liveState === "needs_credentials" && isBridge ? (
-                        <PocketButton
-                          size="sm"
-                          variant="soft"
-                          data-testid={brand === "feishu" ? "social-feishu-fill-secret-btn" : "social-fill-secret-btn"}
-                          onClick={() => {
-                            if (brand === "feishu") {
-                              setFeishuTargetId(c.id);
-                              setFeishuRegion(c.region === "lark" ? "lark" : "feishu");
-                              setFeishuAppId(c.accountHint || "");
-                            } else {
-                              setManualTargetId(c.id);
-                              setManualIdField(brand === "wechat" ? (c.endpoint || "") : (c.accountHint || ""));
-                            }
-                            setConnLabel(c.label);
-                            switchSetupMode("manual");
-                          }}
-                        >
-                          <span>补密钥</span>
-                        </PocketButton>
-                      ) : null}
-                      <PocketButton
-                        size="sm"
-                        variant="ghost"
-                        data-testid={`social-test-btn-${c.id}`}
-                        disabled={testingId === c.id}
-                        onClick={() => void handleTestConnector(c)}
-                      >
-                        {testingId === c.id ? <Loader2 size={12} className="pk-spin" /> : null}
-                        <span>测试</span>
-                      </PocketButton>
-                      <PocketSwitch
-                        disabled={saving}
-                        checked={c.enabled}
-                        label={c.label}
-                        onCheckedChange={(checked) =>
-                          void handleSaveConnectors(
-                            allConnectors.map((x) => (x.id === c.id ? { ...x, enabled: checked } : x)),
-                            `${c.label} 已${checked ? "启用" : "暂停"}`,
-                          )
-                        }
-                      />
-                      <PocketButton
-                        size="sm"
-                        variant="ghost"
-                        aria-label={`移除${c.label}`}
-                        disabled={saving}
-                        onClick={() =>
-                          void handleSaveConnectors(
-                            allConnectors.filter((x) => x.id !== c.id),
-                            `已移除「${c.label}」`,
-                          )
-                        }
-                      >
-                        <Trash2 size={13} />
-                      </PocketButton>
-                    </div>
-                  </div>
-                  {isBridge && c.pairingCode && !c.ownerPaired ? (
-                    brand === "feishu" ? (
-                      <div className="v3-social-guide-box" data-testid="social-feishu-pairing-box" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                        <div className="stack" style={{ gap: 2 }}><strong>主人认主配对码：<span className="mono">{c.pairingCode}</span></strong><span className="faint">打开{activeSpec.name}给机器人私聊发送这个配对码，收到回复即完成绑定。</span></div>
-                        <PocketButton size="sm" variant="soft" onClick={() => handleCopyText(c.pairingCode!, "已复制配对码")}><Copy size={12} /><span>复制</span></PocketButton>
-                      </div>
-                    ) : (
-                      <div className="v3-social-guide-box" data-testid="social-pairing-box" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                        <div className="stack" style={{ gap: 2 }}><strong>主人认主配对码：<span className="mono">{c.pairingCode}</span></strong><span className="faint">打开{activeSpec.name}给机器人私聊发送这个配对码，收到回复即完成绑定。</span></div>
-                        <PocketButton size="sm" variant="soft" onClick={() => handleCopyText(c.pairingCode!, "已复制配对码")}><Copy size={12} /><span>复制</span></PocketButton>
-                      </div>
-                    )
-                  ) : null}
-                </div>
-              );
-            })}
-          </div>
-        ) : null}
-
-        <div className="v3-social-mode-tabs" role="tablist" aria-label="接入方式">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={setupMode === "qr"}
-            data-testid="social-mode-qr"
-            className={`v3-social-mode-tab${setupMode === "qr" ? " is-active" : ""}`}
-            onClick={() => switchSetupMode("qr")}
-          >
-            <QrCode size={14} />
-            <span>扫码快速初始化</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={setupMode === "manual"}
-            data-testid="social-mode-manual"
-            className={`v3-social-mode-tab${setupMode === "manual" ? " is-active" : ""}`}
-            onClick={() => switchSetupMode("manual")}
-          >
-            <KeyRound size={14} />
-            <span>手动填凭证</span>
-          </button>
-        </div>
-
-        {setupMode === "qr" ? (
+  return (
+    <>
+      <div className="phone-auth-modes" role="group" aria-label="接入方式">
+        <PocketButton size="sm" variant="ghost" aria-pressed={setupMode === "qr"} data-testid="social-mode-qr"
+          disabled={saving || !canConfigure} onClick={() => setSetupMode("qr")}>
+          <QrCode size={14} />扫码
+        </PocketButton>
+        <PocketButton size="sm" variant="ghost" aria-pressed={setupMode === "manual"} data-testid="social-mode-manual"
+          disabled={saving} onClick={() => setSetupMode("manual")}>
+          <KeyRound size={14} />手动填写
+        </PocketButton>
+        {activeSpec.id === "feishu" && (
+          <PocketButton size="sm" variant="ghost" aria-pressed={setupMode === "binding"} data-testid="social-mode-binding"
+            disabled={saving || !canConfigure} onClick={() => setSetupMode("binding")}>群聊与身份</PocketButton>
+        )}
+      </div>
+      {!canConfigure && setupMode !== "manual" ? null : setupMode === "binding" ? (
+        <Suspense fallback={<p className="ap-note">正在读取绑定…</p>}>
+          <LazyFeishuSocialAccountsEnhance assistantId="main" connectorId={repair?.id} />
+        </Suspense>
+      ) : setupMode === "qr" ? (
           <div className="v3-social-qr-center" data-testid="social-qr-provision-stage">
             <div className="v3-social-qr-frame">
               {qrComplete ? (
@@ -1562,7 +1398,7 @@ export function AssistantSocialAccountsSpace() {
                   <span>已接入</span>
                 </div>
               ) : qrImageUrl ? (
-                <img src={qrImageUrl} alt={`${activeSpec.name}扫码二维码`} width={184} height={184} />
+                <img src={qrImageUrl} alt={`${phoneChannelName[activeSpec.id]}扫码二维码`} width={184} height={184} />
               ) : qrAttempt?.status === "saving" ? (
                 <div className="v3-social-qr-placeholder">
                   <Loader2 size={20} className="pk-spin" />
@@ -1580,13 +1416,13 @@ export function AssistantSocialAccountsSpace() {
               )}
             </div>
             <p className="v3-social-qr-instr">
-              {qrComplete ? `已接入 ${activeSpec.name}，正在返回连接列表…` : (activeSpec.qrHint || qrAttempt?.instruction)}
+              {qrComplete ? `已接入 ${phoneChannelName[activeSpec.id]}，正在返回连接列表…` : qrAttempt?.demoMode ? "仅演示扫码流程，请勿使用真实账号。" : activeSpec.qrHint}
             </p>
-            <span className="faint" style={{ fontSize: 12 }}>
-              {qrComplete
-                ? "返回后可随时点击「管理」查看状态或测试连接"
-                : (qrError || qrAttempt?.statusText || (qrStarting ? "正在连接平台…" : "等待扫码"))}
-            </span>
+            {(!qrAttempt?.demoMode || qrError) && !qrComplete && (
+              <span className="phone-connection-note" role="status">
+                {qrError || qrAttempt?.statusText || (qrStarting ? "正在连接平台…" : "等待扫码")}
+              </span>
+            )}
             {qrAttempt?.hint && (qrError || qrAttempt.status === "failed" || qrAttempt.status === "expired") ? (
               <span className="faint" style={{ fontSize: 11.5, textAlign: "center", maxWidth: 280 }} data-testid="social-qr-hint">
                 {qrAttempt.hint}
@@ -1611,7 +1447,7 @@ export function AssistantSocialAccountsSpace() {
                   data-testid="social-qr-return-now"
                   onClick={() => {
                     clearQrAutoReturnTimer();
-                    void loadAssistantConfig();
+                    refreshPhoneConnections();
                     leavePlatform();
                   }}
                 >
@@ -1625,7 +1461,7 @@ export function AssistantSocialAccountsSpace() {
                       size="sm"
                       variant="primary"
                       data-testid="social-qr-demo-confirm"
-                      disabled={qrCompletingDemo}
+                      disabled={qrCompletingDemo || !cfg}
                       onClick={() => void handleCompleteDemoQr()}
                     >
                       <Check size={12} />
@@ -1648,9 +1484,9 @@ export function AssistantSocialAccountsSpace() {
           </div>
         ) : activeSpec.id === "feishu" ? (
           <div className="v3-asst-conn-form" data-testid="social-account-inline-form">
-            <div className="v3-social-guide-box">
+            <details className="phone-feishu-guide">
+              <summary>准备飞书应用与权限</summary>
               <div className="row" style={{ justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                <strong>飞书 / Lark 双向长连接步骤</strong>
                 <PocketButton
                   size="sm"
                   variant="ghost"
@@ -1665,7 +1501,7 @@ export function AssistantSocialAccountsSpace() {
                 <li>在「事件与回调」选择「使用长连接接收事件」，添加事件 <code className="mono">im.message.receive_v1</code> 并发布版本。</li>
                 <li>填入下方 App ID 与 App Secret 保存；首次私聊发送配对码即可双向对话（扫码接入则自动完成配对）。</li>
               </ol>
-            </div>
+            </details>
             <div className="row" style={{ gap: 6 }}>
               <PocketButton
                 size="sm"
@@ -1682,16 +1518,16 @@ export function AssistantSocialAccountsSpace() {
                 Lark 国际版
               </PocketButton>
             </div>
-            <div className="stack" style={{ gap: 4 }}>
-              <label className="faint">显示名称（可选）</label>
+            <label className="stack phone-credential">
+              <span className="faint">显示名称（可选）</span>
               <PocketInput
                 value={connLabel}
                 onChange={(e) => setConnLabel(e.target.value)}
                 placeholder="例如：飞书私人助理"
               />
-            </div>
-            <div className="stack" style={{ gap: 4 }}>
-              <label className="faint">App ID</label>
+            </label>
+            <label className="stack phone-credential">
+              <span className="faint">App ID</span>
               <PocketInput
                 mono
                 data-testid="social-feishu-appid-input"
@@ -1699,24 +1535,24 @@ export function AssistantSocialAccountsSpace() {
                 onChange={(e) => setFeishuAppId(e.target.value)}
                 placeholder="cli_xxxxxxxxxxxxxxxx"
               />
-            </div>
-            <div className="stack" style={{ gap: 4 }}>
-              <label className="faint">App Secret（中继端加密保存，不回传）</label>
+            </label>
+            <label className="stack phone-credential">
+              <span className="faint">App Secret（中继端加密保存，不回传）</span>
               <PocketInput
                 mono
-                type="password"
+                type="password" autoComplete="new-password"
                 data-testid="social-feishu-secret-input"
                 value={feishuAppSecret}
                 onChange={(e) => setFeishuAppSecret(e.target.value)}
                 placeholder="输入应用的 App Secret"
               />
-            </div>
+            </label>
             <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
               <PocketButton
                 size="sm"
                 variant="primary"
                 data-testid="social-feishu-connect-btn"
-                disabled={saving || !cfg}
+                disabled={saving || !cfg || manualBlocked}
                 onClick={() => void handleConnectFeishuManual()}
               >
                 {saving ? "验证并连接中…" : "验证并启动长连接"}
@@ -1725,24 +1561,17 @@ export function AssistantSocialAccountsSpace() {
           </div>
         ) : activeSpec.id === "qq" || activeSpec.id === "wechat" || activeSpec.id === "wecom" || activeSpec.id === "dingtalk" ? (
           <div className="v3-asst-conn-form" data-testid="social-account-inline-form">
-            <div className="v3-social-guide-box">
-              <strong>{activeSpec.name} 手动凭证接入</strong>
-              <ol>
-                {activeSpec.steps.map((step) => (
-                  <li key={step}>{step}</li>
-                ))}
-              </ol>
-            </div>
-            <div className="stack" style={{ gap: 4 }}>
-              <label className="faint">显示名称（可选）</label>
+            <p className="phone-connection-note">{activeSpec.guidance}</p>
+            <label className="stack phone-credential">
+              <span className="faint">显示名称（可选）</span>
               <PocketInput
                 value={connLabel}
                 onChange={(e) => setConnLabel(e.target.value)}
-                placeholder={`例如：${activeSpec.name}私人助理`}
+                placeholder={`例如：${phoneChannelName[activeSpec.id]}私人助理`}
               />
-            </div>
-            <div className="stack" style={{ gap: 4 }}>
-              <label className="faint">
+            </label>
+            <label className="stack phone-credential">
+              <span className="faint">
                 {activeSpec.id === "qq"
                   ? "App ID"
                   : activeSpec.id === "wechat"
@@ -1750,7 +1579,7 @@ export function AssistantSocialAccountsSpace() {
                     : activeSpec.id === "wecom"
                       ? "Bot ID"
                       : "Client ID"}
-              </label>
+              </span>
               <PocketInput
                 mono
                 data-testid={`social-${activeSpec.id}-id-input`}
@@ -1758,9 +1587,9 @@ export function AssistantSocialAccountsSpace() {
                 onChange={(e) => setManualIdField(e.target.value)}
                 placeholder={activeSpec.endpointPlaceholder}
               />
-            </div>
-            <div className="stack" style={{ gap: 4 }}>
-              <label className="faint">
+            </label>
+            <label className="stack phone-credential">
+              <span className="faint">
                 {activeSpec.id === "qq"
                   ? "App Secret（中继端加密封存，不回传）"
                   : activeSpec.id === "wechat"
@@ -1768,35 +1597,35 @@ export function AssistantSocialAccountsSpace() {
                     : activeSpec.id === "wecom"
                       ? "Secret（中继端加密封存，不回传）"
                       : "Client Secret（中继端加密封存，不回传）"}
-              </label>
+              </span>
               <PocketInput
                 mono
-                type="password"
+                type="password" autoComplete="new-password"
                 data-testid={`social-${activeSpec.id}-secret-input`}
                 value={manualSecretField}
                 onChange={(e) => setManualSecretField(e.target.value)}
                 placeholder="输入对应平台机器人密钥"
               />
-            </div>
+            </label>
             {activeSpec.id === "qq" || activeSpec.id === "wechat" ? (
-              <div className="stack" style={{ gap: 4 }}>
-                <label className="faint">
+              <label className="stack phone-credential">
+                <span className="faint">
                   {activeSpec.id === "qq" ? "主人 QQ OpenID（可选，留空用配对码认主）" : "主人微信标识（可选，留空用认主口令绑定）"}
-                </label>
+                </span>
                 <PocketInput
                   mono
                   value={manualExtraField}
                   onChange={(e) => setManualExtraField(e.target.value)}
-                  placeholder="留空时由机器人生成一次性 6 位认主配对码"
+                  placeholder="留空则使用配对码"
                 />
-              </div>
+              </label>
             ) : null}
             <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
               <PocketButton
                 size="sm"
                 variant="primary"
                 data-testid={`social-${activeSpec.id}-connect-btn`}
-                disabled={saving || !cfg}
+                disabled={saving || !cfg || manualBlocked}
                 onClick={() => void handleConnectPlatformManual(activeSpec.id as "qq" | "wechat" | "wecom" | "dingtalk")}
               >
                 {saving ? "验证并连接中…" : activeSpec.id === "wechat" ? "验证并启动长轮询" : "验证并启动长连接"}
@@ -1804,125 +1633,7 @@ export function AssistantSocialAccountsSpace() {
             </div>
           </div>
         ) : null}
-        {activeSpec.id === "feishu" ? (
-          <Suspense fallback={null}>
-            <LazyFeishuSocialAccountsEnhance />
-          </Suspense>
-        ) : null}
-      </div>
-      </div>
-    );
-  }
-
-  return (
-    <div className="v3-asst-inline-page" data-testid="assistant-connector-space">
-      <div className="faint" style={{ fontSize: 12.5, lineHeight: 1.5 }}>
-        点选下方平台即可快速接入，支持扫码自动初始化机器人或手动填写凭证。
-      </div>
-      {!cfg && <div className="row">
-        <span className="faint">{loading ? "正在读取…" : "暂时无法读取连接"}</span>
-        <PocketButton size="sm" variant="ghost" disabled={loading} onClick={async () => {
-          if (!await loadAssistantConfig()) toast("暂时无法读取连接，请检查网络后重试", true);
-        }}>重新加载</PocketButton>
-      </div>}
-
-      {socialConnectors.length > 0 ? (
-        <div className="stack" style={{ gap: 6 }}>
-          <span className="v3-social-section-label">已接入（{socialConnectors.filter(({ c }) => c.enabled).length}）</span>
-          <div className="v3-social-list">
-            {socialConnectors.map(({ c, spec }) => {
-              const brand = spec.id;
-              const badge = socialLiveBadge(c, brand);
-              return (
-                <div key={c.id} className="v3-asst-preset-row">
-                  <div className="row" style={{ gap: 10, alignItems: "center", minWidth: 0, flex: 1 }}>
-                    <SocialBrandIcon brand={brand} size={28} />
-                    <div className="v3-asst-preset-meta">
-                      <div className="row" style={{ gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-                        <strong>{c.label}</strong>
-                        <PocketBadge tone={badge.tone}>{badge.label}</PocketBadge>
-                      </div>
-                      <span className="faint mono">{c.liveError || c.note || c.accountHint || spec.name}</span>
-                    </div>
-                  </div>
-                  <div className="row" style={{ gap: 6, alignItems: "center" }}>
-                    {c.enabled &&
-                    (c.liveState === "expired" ||
-                      c.liveState === "needs_credentials" ||
-                      c.liveState === "failed" ||
-                      !c.liveState) ? (
-                      <PocketButton
-                        size="sm"
-                        variant="soft"
-                        data-testid={`social-overview-rescan-${brand}`}
-                        onClick={() => openPlatform(spec)}
-                      >
-                        重新扫码接入
-                      </PocketButton>
-                    ) : null}
-                    <PocketSwitch
-                      disabled={saving}
-                      checked={c.enabled}
-                      label={c.label}
-                      onCheckedChange={(checked) =>
-                        void handleSaveConnectors(
-                          allConnectors.map((x) => (x.id === c.id ? { ...x, enabled: checked } : x)),
-                          `${c.label} 已${checked ? "启用" : "暂停"}`,
-                        )
-                      }
-                    />
-                    <PocketButton size="sm" variant="ghost" onClick={() => openPlatform(spec)}>
-                      管理
-                    </PocketButton>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      ) : null}
-
-      <div className="stack" style={{ gap: 6 }}>
-        <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
-          <span className="v3-social-section-label">选择平台</span>
-          <PocketButton
-            size="sm"
-            variant="ghost"
-            data-testid="social-account-add-btn"
-            disabled={!cfg}
-            onClick={() => openPlatform(SOCIAL_PLATFORMS.find(p => p.id === "feishu")!, "manual")}
-          >
-            <Plus size={12} />
-            <span>手动接入</span>
-          </PocketButton>
-        </div>
-        <div className="v3-social-list" data-testid="social-platform-list">
-          {SOCIAL_PLATFORMS.map((spec) => {
-            const linked = socialConnectors.some(item => item.c.enabled && item.spec === spec);
-            return (
-              <button
-                key={spec.id}
-                type="button"
-                data-testid={`social-platform-${spec.id}`}
-                className={`v3-social-platform-row${linked ? " is-linked" : ""}`}
-                disabled={!cfg}
-                onClick={() => openPlatform(spec)}
-              >
-                <SocialBrandIcon brand={spec.id} size={32} />
-                <div className="v3-social-platform-meta">
-                  <span className="v3-social-platform-name">{spec.name}</span>
-                  <span className="v3-social-platform-sub">{spec.tagline}</span>
-                </div>
-                <span className="v3-social-platform-right">
-                  <span>{linked ? "已接入" : "扫码接入"}</span>
-                  <ChevronRight size={14} />
-                </span>
-              </button>
-            );
-          })}
-        </div>
-      </div>
-    </div>
+    </>
   );
 }
 

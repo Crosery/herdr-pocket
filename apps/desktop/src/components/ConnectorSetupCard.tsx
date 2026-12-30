@@ -48,7 +48,7 @@ import {
 } from "../lib/connectorSetupClient";
 import { ConnectorInlineQrPanel } from "./ConnectorInlineQrPanel";
 import { ConnectorQuickAuthPanel } from "./ConnectorQuickAuthPanel";
-import { PocketButton, PocketSelect } from "./PocketUI";
+import { PocketButton, PocketInput, PocketSelect } from "./PocketUI";
 import { SocialBrandIcon } from "./SocialBrandIcons";
 
 const COPIED_WEBHOOK_RESET_MS = 2_000;
@@ -56,6 +56,8 @@ const COPIED_WEBHOOK_RESET_MS = 2_000;
 export interface ConnectorSetupCardProps {
   card: ConnectorSetupCardPayload;
   source?: "inline_card" | "settings";
+  /** The phone supplies its own title, explicit auth tabs and offline notice. */
+  phone?: { manual: boolean; blocked: boolean };
   onSubmit?: (payload: ConnectorSetupSubmitPayload) => Promise<ConnectorSetupSubmitResult>;
   onCardUpdated?: (nextCard: ConnectorSetupCardPayload) => void;
   onOpenSettings?: () => void;
@@ -110,6 +112,7 @@ function statusPillInfo(status: ConnectorSetupCardPayload["status"], submitting:
 export const ConnectorSetupCard = memo(function ConnectorSetupCard({
   card,
   source = "inline_card",
+  phone,
   onSubmit,
   onCardUpdated,
   onOpenSettings,
@@ -120,8 +123,9 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
   const readyBySetup = connectorReadyStore.use((s) => s.bySetupId[card.setupId]);
   const readyByKind = connectorReadyStore.use((s) => s.byKind[card.connectorKind]);
 
+  const isPhone = Boolean(phone);
   const [localCard, setLocalCard] = useState<ConnectorSetupCardPayload | null>(null);
-  const [manualExpanded, setManualExpanded] = useState(false);
+  const [manualExpanded, setManualExpanded] = useState(phone?.manual ?? false);
   const [userOAuthExpanded, setUserOAuthExpanded] = useState(false);
   const [userOAuthDone, setUserOAuthDone] = useState(false);
   const [managedWebhookUrl, setManagedWebhookUrl] = useState<string | null>(null);
@@ -159,6 +163,9 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
 
   const effectiveCard = useMemo<ConnectorSetupCardPayload>(() => {
     let cur = localCard ?? card;
+    // A setup broadcast can precede the actual HTTP response and the one-time
+    // webhook signing secret. Only this attempt's own receipt completes it.
+    if (isPhone) return cur;
     const readyEvent =
       readyBySetup ??
       (matchesExternalKindReadyEvent(cur, readyByKind) ? readyByKind : undefined);
@@ -166,7 +173,7 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
       cur = applyConnectorReadyToCard(cur, readyEvent);
     }
     return cur;
-  }, [card, localCard, readyByKind, readyBySetup]);
+  }, [card, localCard, readyByKind, readyBySetup, isPhone]);
 
   const unlockedCapabilityLabels = useMemo(() => {
     if (!effectiveCard.unlockedTools?.length) return [];
@@ -199,7 +206,7 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
   const handleSubmit = useCallback(
     async (e: FormEvent) => {
       e.preventDefault();
-      if (submitting || effectiveCard.status === "connected") return;
+      if (submitting || phone?.blocked || effectiveCard.status === "connected") return;
 
       for (const field of effectiveCard.fields) {
         if (!field.required) continue;
@@ -234,13 +241,19 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
           secrets: cleanSecrets,
         });
         if (res.ok) {
+          if (isPhone && (res.setupId !== effectiveCard.setupId || res.status !== "connected" ||
+              !res.connector?.id || res.connector.kind !== effectiveCard.connectorKind)) {
+            setLocalError("中继尚未确认此连接，请重新读取状态。");
+            return;
+          }
           const nextCard = sanitizeConnectorSetupCard(
-            res.card ?? {
+            (!isPhone ? res.card : undefined) ?? {
               ...effectiveCard,
+              ...(res.connector?.id ? { connectorId: res.connector.id } : {}),
               status: "connected",
-              statusMessage: res.message || "已连接，正在继续之前的任务",
+              statusMessage: isPhone ? "已验证并保存连接" : res.message || "已连接，正在继续之前的任务",
               connectedAt: res.readyEvent?.readyAt ?? Date.now(),
-              configuredVia: "inline_card",
+              configuredVia: source,
               ...(res.readyEvent?.unlockedTools ? { unlockedTools: res.readyEvent.unlockedTools } : {}),
             },
           );
@@ -251,7 +264,7 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
         } else {
           const errMsg = res.message || "校验失败，请核对信息后重试";
           const failedCard = sanitizeConnectorSetupCard(
-            res.card ?? {
+            (!isPhone ? res.card : undefined) ?? {
               ...effectiveCard,
               status: "failed",
               statusMessage: errMsg,
@@ -275,7 +288,7 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
         setSubmitting(false);
       }
     },
-    [effectiveCard, onCardUpdated, onSubmit, secrets, submitting, values],
+    [effectiveCard, onCardUpdated, onSubmit, isPhone, phone?.blocked, secrets, source, submitting, values],
   );
 
   const statusPill = statusPillInfo(effectiveCard.status, submitting);
@@ -305,6 +318,10 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
 
   const handleQuickAuthConnected = useCallback(
     (info: { connectorId?: string; label?: string; accountHint?: string; statusMessage?: string; webhookUrl?: string; maskedSecretHint?: string; signingSecret?: string }) => {
+      if (isPhone && !info.connectorId) {
+        setLocalError("中继尚未确认此连接，请重新读取状态。");
+        return;
+      }
       if (info.webhookUrl) setManagedWebhookUrl(info.webhookUrl);
       if (info.signingSecret) setOneTimeSigningSecret(info.signingSecret);
       const readyAt = Date.now();
@@ -316,7 +333,7 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
         ...effectiveCard,
         connectorId,
         status: "connected",
-        statusMessage: info.statusMessage || "已一键连接 · 已自动恢复任务",
+        statusMessage: isPhone ? "已保存连接" : info.statusMessage || "已一键连接 · 已自动恢复任务",
         connectedAt: readyAt,
         configuredVia: source === "settings" ? "settings" : "inline_card",
         unlockedTools,
@@ -339,7 +356,7 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
         });
       }
     },
-    [effectiveCard, onCardUpdated, source],
+    [effectiveCard, onCardUpdated, isPhone, source],
   );
   const activeWebhookUrl = managedWebhookUrl ?? effectiveCard.webhookUrl ?? null;
 
@@ -383,6 +400,20 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
     [effectiveCard, onCardUpdated],
   );
 
+  const quickPanel = isQuickAuthFirst && (
+    <ConnectorQuickAuthPanel
+      card={effectiveCard}
+      mode={resolvedQuickAuthMode as "device_flow" | "oauth_link" | "auto_discover" | "managed_webhook"}
+      source={source}
+      apiOptions={qrApiOptions}
+      pollIntervalMs={qrPollIntervalMs}
+      onOpenExternalUrl={onOpenExternalUrl}
+      onApplyPreset={handleApplyPreset}
+      onExpandManual={handleExpandManual}
+      onConnected={handleQuickAuthConnected}
+    />
+  );
+
   return (
     <section
       className={`csc-card is-${effectiveCard.status}`}
@@ -392,7 +423,7 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
       data-status={submitting ? "checking" : effectiveCard.status}
       aria-label={effectiveCard.title}
     >
-      <div className="csc-head">
+      {!phone && <div className="csc-head">
         <div className="csc-head-left">
           <span className="csc-icon-badge">{renderConnectorIcon(effectiveCard.connectorKind)}</span>
           <div className="csc-title-wrap">
@@ -407,7 +438,7 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
           {effectiveCard.status === "pending" && !submitting ? <KeyRound size={12} aria-hidden="true" /> : null}
           <span>{statusPill.label}</span>
         </span>
-      </div>
+      </div>}
 
       {effectiveCard.requiredPermissions.length > 0 ? (
         <div className="csc-perms" data-testid="connector-setup-permissions">
@@ -523,7 +554,15 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
         <div className="csc-field-hint">此接入卡片已取消。</div>
       ) : (
         <>
-          {isQrFirst && qrPlatform ? (
+          {phone && hasQuickAuthHero && (
+            <div className="phone-auth-modes" role="group" aria-label="接入方式">
+              <PocketButton size="sm" variant="ghost" aria-pressed={!manualExpanded}
+                disabled={submitting} onClick={() => setManualExpanded(false)}>快捷接入</PocketButton>
+              <PocketButton size="sm" variant="ghost" aria-pressed={manualExpanded} disabled={submitting}
+                data-testid="connector-setup-toggle-manual" onClick={() => setManualExpanded(true)}>手动填写</PocketButton>
+            </div>
+          )}
+          {phone && manualExpanded ? null : isQrFirst && qrPlatform ? (
             <ConnectorInlineQrPanel
               card={effectiveCard}
               platform={qrPlatform}
@@ -533,20 +572,11 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
               onConnected={handleQrConnected}
             />
           ) : isQuickAuthFirst ? (
-            <ConnectorQuickAuthPanel
-              card={effectiveCard}
-              mode={resolvedQuickAuthMode as "device_flow" | "oauth_link" | "auto_discover" | "managed_webhook"}
-              source={source}
-              apiOptions={qrApiOptions}
-              pollIntervalMs={qrPollIntervalMs}
-              onOpenExternalUrl={onOpenExternalUrl}
-              onApplyPreset={handleApplyPreset}
-              onExpandManual={handleExpandManual}
-              onConnected={handleQuickAuthConnected}
-            />
+            phone?.blocked ? <fieldset className="csc-quick-access" disabled>{quickPanel}</fieldset> : quickPanel
           ) : null}
 
-          {hasQuickAuthHero ? (
+          {isPhone && !manualExpanded && errorText && <p role="alert" className="phone-connection-note">{errorText}</p>}
+          {!phone && hasQuickAuthHero ? (
             <div className="csc-manual-toggle-row">
               <button
                 type="button"
@@ -560,7 +590,7 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
               </button>
               {onOpenSettings && !manualExpanded ? (
                 <button type="button" className="csc-manual-toggle-btn" onClick={onOpenSettings}>
-                  前往设置
+                  在手机中管理
                 </button>
               ) : null}
             </div>
@@ -596,7 +626,7 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
                   />
                 ) : (
                   <div className="csc-input-wrap">
-                    <input
+                    <PocketInput
                       id={inputId}
                       data-testid={`connector-setup-field-${field.key}`}
                       className={`csc-input${field.secret ? " is-secret" : ""}`}
@@ -658,14 +688,14 @@ export const ConnectorSetupCard = memo(function ConnectorSetupCard({
                   disabled={submitting}
                   onClick={onOpenSettings}
                 >
-                  前往设置
+                  在手机中管理
                 </PocketButton>
               ) : null}
               <PocketButton
                 type="submit"
                 variant="primary"
                 size="sm"
-                disabled={submitting}
+                disabled={submitting || phone?.blocked}
                 data-testid="connector-setup-submit"
               >
                 {submitting ? (

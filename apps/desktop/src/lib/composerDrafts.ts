@@ -274,6 +274,19 @@ export function clearComposerDraft(agentKey: string, opts: { revoke?: boolean } 
   scheduleWorkspacePersist();
 }
 
+export function clearAllComposerDrafts(): void {
+  ensureLoaded();
+  for (const prev of attachmentsCache.values()) {
+    for (const item of prev.items) revokeAttachment(item);
+  }
+  textCache.clear();
+  attachmentsCache.clear();
+  dirtyKeys.clear();
+  persistLocalStorage();
+  scheduleWorkspacePersist();
+  notifyDraftListeners();
+}
+
 export function resetComposerDraftsForTest(): void {
   textCache.clear();
   for (const prev of attachmentsCache.values()) {

@@ -1,4 +1,13 @@
-import { isTauri, openExternalUrl } from "./bridge";
+import { createContext, createElement, lazy, Suspense, useContext, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
+import type { PortalItem } from "@herdr-pocket/protocol";
+import { localHostIdStore } from "./fonts";
+import { findAgent, liveStore, settingsStore } from "./store";
+import { openAgentFileTarget, parseFileTarget } from "./openFileTarget";
+import {
+  normalizeRemoteAddress, notifyRemoteFailure, openSourceBrowser,
+  type RemoteLinkIssue, type RemoteLinkRuntime, type RemoteLinkSource,
+} from "./remoteLinkRouter";
+import { isTauri, openExternalUrl, copyToClipboard } from "./bridge";
 import { browserSpacesStore, createUserBrowserSpace, openBrowserTab } from "./browserSpaces";
 import { isSafeLinkUrl } from "./markdownHtmlAst";
 import { openAssistantInlineBrowser, openWebTab, shellStore } from "../shell/shellStore";
@@ -22,6 +31,7 @@ export type LinkUrlClassification =
   | { kind: "blocked"; reason: "empty" | "invalid_url" | "unsafe_protocol"; rawUrl: string };
 
 export type LinkRouteDecision =
+  | { action: "remote"; url: string; source: RemoteLinkSource }
   | { action: "blocked"; reason: "empty" | "invalid_url" | "unsafe_protocol"; rawUrl: string }
   | { action: "in_app"; url: string; title: string; mode: "work_tab" | "assistant_inline" }
   | {
@@ -31,6 +41,7 @@ export type LinkRouteDecision =
     };
 
 export interface OpenChatOrDocUrlOptions {
+  source?: RemoteLinkSource | null;
   /** Optional readable tab title (falls back to URL host when omitted or equal to raw URL). */
   title?: string;
   /** Optional workspace scope for `openWebTab`; defaults to `shellStore.get().selectedSpace`. */
@@ -48,6 +59,8 @@ export interface OpenChatOrDocUrlOptions {
 }
 
 export interface InAppLinkRouterDeps {
+  remote?: RemoteLinkRuntime;
+  localDeviceId?: () => string | null;
   isInAppAvailable: () => boolean;
   getWorkbenchMode: () => "work" | "assistant";
   getSelectedSpace: () => string | null;
@@ -183,6 +196,11 @@ export function resolveLinkRouteDecision(
   opts?: OpenChatOrDocUrlOptions,
   depsOverride?: Partial<InAppLinkRouterDeps>,
 ): LinkRouteDecision {
+  const source = opts?.source;
+  if (source && (source.isCurrent || !source.deviceId || source.deviceId !== (depsOverride?.localDeviceId ?? localHostIdStore.get)())) {
+    const url = normalizeRemoteAddress(rawUrl);
+    return url ? { action: "remote", source, url } : { action: "blocked", reason: "invalid_url", rawUrl: "" };
+  }
   const classified = classifyLinkUrl(rawUrl);
   if (classified.kind === "blocked") {
     return { action: "blocked", reason: classified.reason, rawUrl: classified.rawUrl };
@@ -233,7 +251,12 @@ export function openChatOrDocUrl(
 ): LinkRouteDecision {
   const deps: InAppLinkRouterDeps = depsOverride ? { ...DEFAULT_DEPS, ...depsOverride } : DEFAULT_DEPS;
   const decision = resolveLinkRouteDecision(rawUrl, opts, deps);
+  if (decision.action === "remote") {
+    void launchSourceOnce(decision.source, decision.url, deps.remote ?? defaultRemoteRuntime);
+    return decision;
+  }
   if (decision.action === "blocked") {
+    if (opts?.source) notifyRemoteFailure(opts.source, "invalid");
     return decision;
   }
   if (decision.action === "external") {
@@ -253,4 +276,150 @@ export function openChatOrDocUrl(
     void Promise.resolve(deps.openExternal(decision.url)).catch(() => {});
     return { action: "external", url: decision.url, reason: "no_in_app_browser" };
   }
+}
+
+function bindViewer(source: RemoteLinkSource): RemoteLinkSource {
+  const { deviceId, server } = settingsStore.get();
+  return {
+    ...source,
+    isCurrent: () => {
+      const now = settingsStore.get();
+      return now.deviceId === deviceId && now.server === server && source.isCurrent?.() !== false;
+    },
+  };
+}
+
+function validateSource(source: RemoteLinkSource): RemoteLinkIssue | null {
+  if (source.isCurrent?.() === false) return "changed";
+  const live = liveStore.get();
+  const device = live.devices[source.deviceId];
+  const direct = live.link !== "unauthorized" && live.direct?.[source.deviceId];
+  if (!device || (!direct && (live.link !== "online" || !device.online))) return "offline";
+  if (device.id !== source.deviceId || device.kind !== "host") return "changed";
+  if (source.agentKey !== undefined && findAgent(source.agentKey)?.deviceId !== source.deviceId) return "changed";
+  return null;
+}
+
+const defaultRemoteRuntime: RemoteLinkRuntime = {
+  validate: validateSource,
+  copy: copyToClipboard,
+  open: async (host, request, beforePublish, beforeDispatch) => {
+    const { openPortalSurface } = await import("./portalClient");
+    beforeDispatch();
+    return openPortalSurface(host, request, beforePublish);
+  },
+};
+
+// Coalesce only while the identical open is in flight. Never persist the
+// address, reuse a portal ticket, or share an in-flight operation across owners.
+const pendingLinks = new Map<string, () => boolean>();
+
+function sessionIdentity(key?: string) {
+  const agent = key && findAgent(key);
+  return agent ? JSON.stringify([agent.deviceId, agent.sessionKey, agent.sessionClearedAt, agent.programPid]) : null;
+}
+
+async function launchSourceOnce(origin: RemoteLinkSource, url: string, runtime: RemoteLinkRuntime) {
+  const bound = bindViewer(origin);
+  const session = sessionIdentity(origin.agentKey);
+  const { server, deviceId } = settingsStore.get();
+  const key = JSON.stringify([server, deviceId, origin.deviceId, origin.agentKey, origin.sessionScopeKey, session, url]);
+  if (pendingLinks.get(key)?.()) return;
+  let retired = false;
+  const current = () => !retired && bound.isCurrent!() && sessionIdentity(origin.agentKey) === session;
+  const source = { ...bound, isCurrent: current };
+  pendingLinks.set(key, current);
+  // Sample each store notification, including logout → login and host
+  // reassignment → restoration between two renders. Ignore cosmetic changes.
+  const invalidate = () => {
+    if (!current() || runtime.validate(source)) retired = true;
+  };
+  const offSettings = settingsStore.subscribe(invalidate);
+  const offLive = liveStore.subscribe(invalidate);
+  try {
+    if (await openSourceBrowser(source, url, runtime) && current()) {
+      source.notify?.("已在来源电脑打开，网页暂不支持声音回传。");
+    }
+  } finally {
+    offSettings();
+    offLive();
+    if (pendingLinks.get(key) === current) pendingLinks.delete(key);
+  }
+}
+
+// Never resolve a file through the mutable focused-agent ref after a tab switch.
+// FileViewer owns the file ticket, range transport, playback and retry UI.
+export function openRemoteSourceFile(
+  source: RemoteLinkSource, raw: string,
+): boolean {
+  const fail = (reason: RemoteLinkIssue) => {
+    notifyRemoteFailure(source, reason, () => copyToClipboard(raw), "复制路径");
+    return false;
+  };
+  const issue = validateSource(source);
+  if (issue) return fail(issue);
+  const agent = source.agentKey && findAgent(source.agentKey);
+  if (!agent || agent.deviceId !== source.deviceId) return fail("changed");
+  if (!raw || CONTROL_CHAR_RE.test(raw) || normalizeRemoteAddress(raw) ||
+      /^(?:[/\\]{2}|file:\/\/[^/]|(?!file:|[a-z]:[/\\])[a-z][\w+.-]*:\/\/)/i.test(raw) ||
+      !parseFileTarget(raw, agent.cwd)) return fail("invalid");
+  try {
+    return openAgentFileTarget(agent, raw) || fail("failed");
+  } catch {
+    return fail("failed");
+  }
+}
+
+const LinkOwner = createContext<RemoteLinkSource | null>(null);
+const LinkPortal = lazy(async () => ({ default: (await import("../components/PortalViewerModal")).PortalViewerModal }));
+
+/** Manual clicks must land on the requested page even when auto-opened
+ * previews are normally collapsed. Never expand a different pane's preview. */
+export function useSourceViewer(deviceId?: string, agentKey?: string, scopeKey?: string, visible = true) {
+  const server = settingsStore.use(s => s.server);
+  const viewerId = settingsStore.use(s => s.deviceId);
+  const [item, present] = useState<PortalItem | null>(null);
+  useLayoutEffect(() => { present(null); }, [server, viewerId, deviceId, agentKey, scopeKey, visible]);
+  const modal = visible && item && item.hostId === deviceId && item.agentKey === agentKey
+    ? createElement(Suspense, { fallback: null }, createElement(LinkPortal, {
+        open: true, hostId: item.hostId, agent: agentKey ? findAgent(agentKey) : undefined,
+        activePortalId: item.id,
+        onOpenChange: (open: boolean) => { if (!open) present(null); },
+        onSelectPortalId: (id: string | null) => present(prev => prev && id ? { ...prev, id } : null),
+      }))
+    : null;
+  return { present, modal, server, viewerId };
+}
+
+/** Context spans the projected chat rows or one document, not the whole shell. */
+export function RemoteLinkScope({
+  children, deviceId, agentKey, notify, sessionScopeKey, visible = true,
+}: {
+  children?: ReactNode;
+  deviceId?: string;
+  agentKey?: string;
+  sessionScopeKey?: string;
+  notify?: RemoteLinkSource["notify"];
+  visible?: boolean;
+}) {
+  const localId = localHostIdStore.use(id => id);
+  const { present, modal, server, viewerId } = useSourceViewer(deviceId, agentKey, sessionScopeKey, visible);
+  const owner = useMemo(() => {
+    if ((deviceId === undefined && !agentKey) || (deviceId && deviceId === localId)) return null;
+    let live = true;
+    const source = bindViewer({
+      deviceId: deviceId ?? "", agentKey, sessionScopeKey, notify, present,
+      isCurrent: () => live && visible,
+    });
+    return { source, mount: () => { live = true; }, unmount: () => { live = false; } };
+  }, [deviceId, agentKey, sessionScopeKey, localId, server, viewerId, notify, present, visible]);
+  useLayoutEffect(() => {
+    owner?.mount();
+    return owner?.unmount;
+  }, [owner]);
+  return createElement(LinkOwner.Provider, { value: owner?.source ?? null }, children, modal);
+}
+
+export function useRemoteLinkSource(): RemoteLinkSource | null {
+  return useContext(LinkOwner);
 }

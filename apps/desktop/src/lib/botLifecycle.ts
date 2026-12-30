@@ -5,8 +5,10 @@
  * their file-size ratchets while ensuring single-flight hydration and clean logout resets.
  */
 import { useEffect, useRef } from "react";
-import type { BotTurnFailureCode } from "@herdr-pocket/protocol";
+import { BOT_ROOM_REQUEST_CANCELLED, type AssistantImageUploadInput, type BotTurnFailureCode } from "@herdr-pocket/protocol";
+import type { AssistantAttachment } from "./assistantAttachments";
 import {
+  createBotRoomMessageRequestId,
   loadBotRooms,
   loadNeedsYouSnapshot,
   resetBotCollaborationSession,
@@ -72,6 +74,9 @@ export interface BotSideSurfaceState {
   backStack: BotSideFrame[];
   draftByKey: Record<string, string>;
   draftVersionByKey: Record<string, number>;
+  draftAttachmentsByKey: Record<string, AssistantAttachment[]>;
+  deliveriesByKey: Record<string, BotDraftDelivery[]>;
+  removingById: Record<string, boolean>;
   scrollTopByKey: Record<string, number>;
   /** Restored when returning from 1v1/room back to the companion roster. */
   rosterScrollTop: number;
@@ -105,6 +110,9 @@ const INITIAL_BOT_SIDE_STATE: BotSideSurfaceState = {
   backStack: [],
   draftByKey: {},
   draftVersionByKey: {},
+  draftAttachmentsByKey: {},
+  deliveriesByKey: {},
+  removingById: {},
   scrollTopByKey: {},
   rosterScrollTop: 0,
   rosterShowAll: false,
@@ -317,6 +325,124 @@ export function setBotSideDraft(key: string, text: string): number {
   return nextVer;
 }
 
+// Tab memory only. Never retain an object URL past its owner's unmount or keep a
+// second, arbitrarily large File alongside an already validated upload.
+export function setBotDraftAttachments(key: string, attachments: readonly AssistantAttachment[]) {
+  botSideSurfaceStore.set(prev => {
+    const current = prev.draftAttachmentsByKey[key] ?? [];
+    if (attachments.length === current.length && attachments.every((a, i) => a.id === current[i]?.id &&
+        a.uploadImage?.data === current[i]?.uploadImage?.data && a.name === current[i]?.name)) return prev;
+    const saved = attachments.map(({ file: _file, ...a }) => {
+      const image = a.uploadImage;
+      const previewUrl = image ? "data:" + image.mime + ";base64," + image.data : a.previewUrl?.startsWith("blob:") ? undefined : a.previewUrl;
+      return { ...a, previewUrl };
+    });
+    return { ...prev, draftAttachmentsByKey: { ...prev.draftAttachmentsByKey, [key]: saved },
+      draftVersionByKey: { ...prev.draftVersionByKey, [key]: (prev.draftVersionByKey[key] ?? 0) + 1 } };
+  });
+}
+
+export interface BotDraftDelivery {
+  roomId: string;
+  requestId: string;
+  version: number;
+  text: string;
+  images: AssistantImageUploadInput[];
+  status: "pending" | "failed";
+}
+
+export function useBotDraftDelivery(key: string) {
+  return botSideSurfaceStore.use(s => s.deliveriesByKey[key]?.find(d => d.version === (s.draftVersionByKey[key] ?? 0)));
+}
+
+const removals = new Map<string, { current: () => boolean; task: Promise<void> }>();
+export function isBotRoomRemoving(roomId: string | null) {
+  return !!roomId && removals.get(roomId)?.current() === true;
+}
+export function useBotRoomRemoving(roomId: string | null) {
+  const pending = botSideSurfaceStore.use(s => !!roomId && !!s.removingById?.[roomId]);
+  return pending && isBotRoomRemoving(roomId);
+}
+
+/** Shared by desktop, H5 and Harmony. A remount must neither unlock a pending
+ * deletion nor let its eventual callback clear the next room with the same id. */
+export function runBotRoomRemoval(roomId: string, current: () => boolean, remove: () => Promise<void>) {
+  const previous = removals.get(roomId);
+  if (previous?.current()) return previous.task;
+  if (!current()) return Promise.resolve();
+  const task = Promise.resolve().then(() => current() ? remove() : undefined).finally(() => {
+    if (removals.get(roomId)?.task !== task) return;
+    removals.delete(roomId);
+    botSideSurfaceStore.set(s => {
+      const removingById = { ...s.removingById };
+      delete removingById[roomId];
+      return { ...s, removingById };
+    });
+  });
+  removals.set(roomId, { current, task });
+  botSideSurfaceStore.set(s => ({ ...s, removingById: { ...s.removingById, [roomId]: true } }));
+  return task;
+}
+
+const mountedDraftEditors = new Map<string, () => void>();
+export function bindBotDraftEditor(key: string, clear: () => void) {
+  mountedDraftEditors.set(key, clear);
+  return () => { if (mountedDraftEditors.get(key) === clear) mountedDraftEditors.delete(key); };
+}
+
+/** An exact revision owns its request across navigation and uncertain receipts.
+ * New edits may proceed independently; a late callback cannot clear another edit,
+ * deleted room or pairing, even after navigating away and back. */
+export async function dispatchBotDraft(
+  key: string,
+  message: { roomId: string; text: string; images?: AssistantImageUploadInput[] },
+  deliver: (attempt: BotDraftDelivery) => Promise<unknown>,
+  retry?: BotDraftDelivery,
+) {
+  const state = botSideSurfaceStore.get();
+  const pending = state.deliveriesByKey[key] ?? [];
+  const version = retry?.version ?? state.draftVersionByKey[key] ?? 0;
+  const previous = pending.find(d => d.version === version);
+  const { roomId, text } = message;
+  if (isBotRoomRemoving(roomId)) throw new Error("正在删除此会话，暂不可发送。");
+  const images = message.images ?? [];
+  if (retry && retry !== previous) throw new Error("原消息已变更，请重新查看。");
+  if (previous?.status === "pending") throw new Error("这条消息正在发送。");
+  if (previous && (previous.roomId !== roomId || previous.text !== text || previous.images.length !== images.length ||
+      !images.every((image, i) => image.name === previous.images[i]?.name && image.mime === previous.images[i]?.mime &&
+        image.data === previous.images[i]?.data))) throw new Error("草稿已变更，请核对后重新编辑。");
+  const attempt: BotDraftDelivery = { roomId, text, images, version,
+    requestId: previous?.requestId ?? createBotRoomMessageRequestId(roomId), status: "pending" };
+  const { server, deviceId } = settingsStore.get();
+  botSideSurfaceStore.set(s => ({ ...s, deliveriesByKey: { ...s.deliveriesByKey,
+    [key]: [...pending.filter(d => d !== previous), attempt] } }));
+  const finish = (failed: boolean, cancelled = false) => {
+    let consumed = false;
+    botSideSurfaceStore.set(s => {
+      const rows = s.deliveriesByKey[key], owner = settingsStore.get();
+      if (!rows?.includes(attempt) || server !== owner.server || deviceId !== owner.deviceId) return s;
+      const next = rows.filter(d => d !== attempt);
+      if (failed && !cancelled) next.push({ ...attempt, status: "failed" });
+      consumed = !failed && (s.draftVersionByKey[key] ?? 0) === version;
+      return { ...s, deliveriesByKey: { ...s.deliveriesByKey, [key]: next },
+        ...(consumed && {
+          draftByKey: { ...s.draftByKey, [key]: "" },
+          draftAttachmentsByKey: { ...s.draftAttachmentsByKey, [key]: [] },
+          draftVersionByKey: { ...s.draftVersionByKey, [key]: version + 1 },
+        }) };
+    });
+    if (consumed) mountedDraftEditors.get(key)?.();
+    return consumed;
+  };
+  try {
+    if (await deliver(attempt) === null) throw new Error("会话已切换，请重新查看。");
+    return finish(false);
+  } catch (err) {
+    finish(true, err instanceof Error && err.message === BOT_ROOM_REQUEST_CANCELLED);
+    throw err;
+  }
+}
+
 /**
  * Restores an unsent draft after a 409 busy or transient send failure ONLY if the user
  * has not modified the composer since that send cleared it (guarded by per-room version).
@@ -345,6 +471,7 @@ export function setBotSideScrollTop(key: string, scrollTop: number): void {
 }
 
 export function resetBotSideSurface(): void {
+  mountedDraftEditors.clear();
   lastDirectRoomByBotId.clear();
   advanceCollabNavigation(null);
   botSideSurfaceStore.set({ ...INITIAL_BOT_SIDE_STATE });

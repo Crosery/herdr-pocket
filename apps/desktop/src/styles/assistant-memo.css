@@ -1,0 +1,310 @@
+/* One writing surface, whether mounted in the phone or in the independent panel. */
+.ap-page:is(.phone-memo-list, .phone-memo-editor) {
+  --memo-ink: var(--ap-ink, var(--ink));
+  --memo-sub: var(--ap-muted, var(--muted));
+  --memo-line: var(--ap-line, var(--divider));
+  --memo-wash: color-mix(in srgb, var(--memo-ink) 5%, transparent);
+  --memo-gutter: 12px;
+  container: memo / inline-size;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  color: var(--memo-ink);
+  font-size: calc(13px * var(--ts, 1));
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+:is(.phone-memo-list, .phone-memo-editor) :is(.pk-icon-btn, .pk-btn.ghost) {
+  min-width: 0;
+  min-height: 34px;
+  height: auto;
+  box-shadow: none;
+  border: none;
+  border-radius: 9px;
+  color: var(--memo-ink);
+  background: transparent;
+  font-weight: 520;
+}
+:is(.phone-memo-list, .phone-memo-editor) .pk-icon-btn.sm { width: 34px; height: 34px; }
+:is(.phone-memo-list, .phone-memo-editor) :is(.pk-icon-btn, .pk-btn.ghost):enabled:is(:hover, [aria-expanded="true"]) {
+  background-color: var(--memo-wash);
+}
+:is(.phone-memo-list, .phone-memo-editor) button:focus-visible {
+  outline: 2px solid var(--memo-ink);
+  outline-offset: -2px;
+}
+.memo-list-head, .memo-editor-head, .memo-format {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  padding: 6px var(--memo-gutter);
+}
+.memo-list-head .memo-search {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  align-items: center;
+  padding-inline: 10px;
+  gap: 7px;
+  color: var(--memo-sub);
+  border-radius: 10px;
+  background: var(--memo-wash);
+}
+.memo-search svg, .memo-summary svg, .memo-commands svg, .memo-permission .pk-switch { flex: none; }
+.memo-list-head .memo-search:focus-within { box-shadow: var(--ring-focus); }
+.memo-list-head .memo-search .pk-input {
+  appearance: none;
+  background: transparent;
+  color: var(--memo-ink);
+  min-height: 34px;
+  min-width: 0;
+  flex: 1;
+  padding: 4px 0;
+  border: 0;
+  box-shadow: none;
+  font-size: calc(13px * var(--ts, 1));
+}
+.memo-search .pk-input::placeholder, .memo-writing .memo-field::placeholder {
+  opacity: 1;
+  color: var(--memo-sub);
+}
+.memo-list-head .memo-create.pk-btn {
+  flex: none;
+  min-width: 34px;
+  gap: 6px;
+  padding: 4px 7px;
+  font-weight: 600;
+}
+@container memo (max-width: 340px) {
+  .memo-create span { display: none; }
+  .memo-list-head { gap: 2px; padding-inline: 9px; }
+}
+.memo-commands, .memo-permission {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px var(--memo-gutter);
+}
+.memo-commands { flex-wrap: wrap; }
+.phone-memo-list > .memo-commands {
+  max-height: 38%;
+  overflow: auto;
+  border-bottom: 1px solid var(--memo-line);
+}
+.memo-commands .pk-btn.sm { padding: 5px 8px; gap: 6px; }
+.phone-memo-list .memo-list-content {
+  padding: 4px var(--memo-gutter) 16px;
+  gap: 0;
+}
+.memo-list-content > :not(.memo-item) { margin-block: 4px; }
+.memo-list-content .memo-empty {
+  flex: 1 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 10px;
+  flex-direction: column;
+  color: var(--memo-sub);
+  padding-block: 20px;
+}
+.memo-empty strong { color: var(--memo-ink); font-weight: 550; }
+.memo-list-content .memo-item + .memo-item { border-top: 1px solid var(--memo-line); }
+.phone-memo-list .memo-item .memo-open.pk-btn {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  text-align: start;
+  align-items: stretch;
+  white-space: normal;
+  padding: 13px 5px;
+  gap: 4px;
+  line-height: 1.5;
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+.phone-memo-list .memo-item .memo-open.pk-btn:active { transform: none; }
+.memo-summary {
+  display: flex;
+  align-items: baseline;
+  min-width: 0;
+  gap: 6px;
+}
+.memo-summary strong {
+  min-width: 0;
+  flex: 1;
+  font-weight: 630;
+  font-size: calc(15px * var(--ts, 1));
+}
+.memo-summary svg { align-self: center; color: var(--memo-sub); }
+.memo-summary time {
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+  color: var(--memo-sub);
+  font-size: calc(11px * var(--ts, 1));
+}
+.memo-excerpt {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  min-width: 0;
+  font-size: calc(13px * var(--ts, 1));
+  color: var(--memo-sub);
+}
+.memo-list-content :is(.ap-note, [role="alert"]) { flex-wrap: wrap; text-align: start; }
+.memo-list-content .faint { color: var(--memo-sub); }
+.memo-list-content .pk-btn.sm { white-space: normal; height: auto; min-height: 32px; }
+
+.memo-editor-head { padding-inline: 6px; }
+.memo-editor-head .pk-btn.sm {
+  flex: none;
+  font-size: calc(14px * var(--ts, 1));
+  gap: 2px;
+  padding-inline: 4px 8px;
+}
+.memo-sync {
+  margin-inline-start: auto;
+  min-width: 0;
+  text-align: end;
+  color: var(--memo-sub);
+  font-size: calc(11.5px * var(--ts, 1));
+}
+.memo-notices, .memo-options {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.memo-notices { max-height: 30%; }
+.memo-options { max-height: 44%; }
+.memo-notices .ap-note {
+  background: var(--memo-wash);
+  color: var(--memo-ink);
+  flex-wrap: wrap;
+  text-align: start;
+}
+.memo-notices .ap-note[role="alert"] { background: var(--warn-soft); color: var(--warn-text); }
+.memo-notices .ap-note span { min-width: 0; flex: 1 1 10em; }
+.memo-notices .ap-note svg { flex: none; }
+.memo-info { border-block: 1px solid var(--memo-line); }
+.memo-permission { justify-content: space-between; gap: 10px; padding-top: 10px; }
+.memo-permission > div { min-width: 0; }
+.memo-permission strong { font-weight: 580; }
+.memo-permission p {
+  margin: 4px 0 0;
+  color: var(--memo-sub);
+  line-height: 1.5;
+  font-size: calc(12px * var(--ts, 1));
+}
+.memo-info .memo-commands { padding: 0 6px 8px; }
+.memo-writing {
+  flex: 1 1 auto;
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  cursor: text;
+  padding: 10px calc(var(--memo-gutter) + 3px) 24px;
+  scroll-padding-block: 12px;
+}
+.memo-block {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  min-width: 0;
+}
+.memo-block + .memo-block { margin-block-start: 4px; }
+.memo-block[data-title] { margin-bottom: 12px; }
+.memo-writing .memo-field.pk-textarea {
+  appearance: none;
+  box-sizing: border-box;
+  field-sizing: content;
+  resize: none;
+  min-height: 1.75em;
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+  box-shadow: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--memo-ink);
+  caret-color: var(--memo-ink);
+  font-size: calc(15px * var(--ts, 1));
+  line-height: 1.75;
+  font-weight: 400;
+  overflow: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.memo-writing [data-title] .memo-field.pk-textarea {
+  font-size: calc(22px * var(--ts, 1));
+  line-height: 1.4;
+  min-height: 1.4em;
+  font-weight: 650;
+  letter-spacing: -.02em;
+}
+.memo-writing [data-done] .memo-field.pk-textarea {
+  color: var(--memo-sub);
+  text-decoration: line-through;
+}
+.memo-tick {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  min-height: calc(26px * var(--ts, 1));
+}
+.memo-tick .pk-checkbox {
+  position: relative;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  border-color: var(--memo-sub);
+  background: transparent;
+}
+.memo-tick .pk-checkbox::before { content: ""; position: absolute; inset: -5px; }
+.memo-writing .memo-tick .pk-checkbox.checked:enabled {
+  color: var(--on-primary);
+  border-color: var(--primary);
+  background: var(--primary);
+}
+.memo-format { justify-content: space-between; flex-wrap: wrap; border-top: 1px solid var(--memo-line); }
+.memo-format .pk-btn.sm { padding: 4px 6px; color: var(--memo-sub); }
+@container memo (min-width: 400px) {
+  .memo-writing { padding: 16px 18px 36px; }
+  .memo-block[data-title] { margin-bottom: 16px; }
+  .memo-list-content .memo-open .memo-excerpt { -webkit-line-clamp: 1; }
+}
+
+.memo-list-content .memo-drafts .memo-draft-open.pk-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+  flex: 1;
+  padding: 4px;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  font-size: calc(12px * var(--ts, 1));
+}
+.memo-draft-open strong { font-size: calc(13px * var(--ts, 1)); }
+.memo-notices .ap-note {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  justify-content: space-between;
+  border-radius: 9px;
+  margin: 4px var(--memo-gutter);
+  padding: 8px 10px;
+  font-size: calc(12px * var(--ts, 1));
+}
+.memo-notices .memo-error { display: inline-flex; align-items: center; gap: 6px; }
+.memo-notices .pk-btn.sm { height: auto; min-height: 32px; white-space: normal; }

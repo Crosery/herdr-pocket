@@ -3,8 +3,8 @@
 
 use crate::logging;
 use crate::net;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 use tauri::AppHandle;
 use tokio::sync::{Mutex, Notify};
@@ -21,6 +21,13 @@ const BATCH: usize = 300;
 static UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 /// True when a caller requested an immediate flush (Warn/Error log or window hidden).
 static URGENT: AtomicBool = AtomicBool::new(false);
+/// Adaptive batch limit that shrinks on HTTP 413 payload-too-large responses.
+static ACTIVE_BATCH: AtomicUsize = AtomicUsize::new(BATCH);
+
+fn last_dest() -> &'static StdMutex<String> {
+    static D: OnceLock<StdMutex<String>> = OnceLock::new();
+    D.get_or_init(|| StdMutex::new(String::new()))
+}
 
 fn wake() -> &'static Notify {
     static N: OnceLock<Notify> = OnceLock::new();
@@ -129,10 +136,21 @@ pub async fn upload(app: &AppHandle) -> usize {
         logging::trim_relay_queue(BATCH);
         return 0;
     }
-    let url = format!("{}/v1/logs", net::server_base(&session.server));
+    let base = net::server_base(&session.server);
+    if let Ok(mut prev) = last_dest().lock() {
+        if !prev.is_empty() && *prev != base {
+            // Server destination changed: never leak previous-server queued lines to a new server.
+            logging::clear_relay_queue();
+            UNSUPPORTED.store(false, Ordering::Relaxed);
+            ACTIVE_BATCH.store(BATCH, Ordering::Relaxed);
+        }
+        *prev = base.clone();
+    }
+    let url = format!("{base}/v1/logs");
     let mut stored = 0usize;
     loop {
-        let batch = logging::take_relay_batch(BATCH);
+        let limit = ACTIVE_BATCH.load(Ordering::Relaxed).clamp(1, BATCH);
+        let batch = logging::take_relay_batch(limit);
         if batch.is_empty() {
             break;
         }
@@ -145,23 +163,54 @@ pub async fn upload(app: &AppHandle) -> usize {
             .await;
         match res {
             Ok(r) if r.status().is_success() => {
-                stored += r
+                let acked = r
                     .json::<serde_json::Value>()
                     .await
                     .ok()
                     .and_then(|v| v.get("stored").and_then(|s| s.as_u64()))
-                    .unwrap_or(0) as usize;
+                    .map(|n| n as usize);
+                match acked {
+                    Some(0) => {
+                        // Server reported 0 rows stored on 200: treat as unstored and retry later.
+                        logging::requeue(batch);
+                        break;
+                    }
+                    Some(n) if n < batch.len() => {
+                        stored += n;
+                        logging::requeue(batch[n..].to_vec());
+                        break;
+                    }
+                    Some(n) => stored += n.min(batch.len()),
+                    None => stored += batch.len(),
+                }
             }
             Ok(r) if r.status().as_u16() == 404 => {
                 UNSUPPORTED.store(true, Ordering::Relaxed);
-                break;
-            }
-            // 5xx and network trouble: try again later. Other 4xx: the relay will not take these lines.
-            Ok(r) if r.status().is_server_error() => {
                 logging::requeue(batch);
                 break;
             }
-            Ok(_) => break,
+            Ok(r) if r.status().as_u16() == 413 && batch.len() > 1 => {
+                ACTIVE_BATCH.store((batch.len() / 2).max(1), Ordering::Relaxed);
+                logging::requeue(batch);
+                continue;
+            }
+            // 429 rate-limit, 408 timeout, 401/403 auth pause, 5xx & network errors: requeue without dropping.
+            Ok(r) if r.status().is_server_error()
+                || r.status().as_u16() == 429
+                || r.status().as_u16() == 408
+                || r.status().as_u16() == 401
+                || r.status().as_u16() == 403 =>
+            {
+                if r.status().as_u16() == 429 {
+                    logging::record_relay_rate_limit();
+                }
+                logging::requeue(batch);
+                break;
+            }
+            Ok(_) => {
+                logging::record_relay_dropped(batch.len());
+                break;
+            }
             Err(_) => {
                 logging::requeue(batch);
                 break;

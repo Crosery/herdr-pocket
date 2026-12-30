@@ -12,7 +12,7 @@
 //!   1.5-3.8 kHz vocal harmonic presence filter + soft peak normalization <= 0.92)
 //!   that always works even offline before ONNX Runtime / model packs are downloaded.
 
-use crate::{config, logging};
+use crate::{config, logging, updater::release_sources::voice_sources};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -408,12 +408,8 @@ fn voiceprint_cache_path() -> Option<PathBuf> {
     }
     #[cfg(not(windows))]
     {
-        crate::home_dir().map(|h| {
-            h.join(".local")
-                .join("state")
-                .join("herdr-pocket")
-                .join("voiceprint-cache.json")
-        })
+        if crate::trial_isolation::is_trial_isolated() { return Some(crate::trial_isolation::trial_root_dir().join("voiceprint-cache.json")); }
+        crate::home_dir().map(|h| h.join(".local").join("state").join("herdr-pocket").join("voiceprint-cache.json"))
     }
 }
 
@@ -4012,7 +4008,7 @@ pub async fn download_tier(app: &AppHandle, tier: &str) -> Result<VoiceAiState, 
         let target = dir.join(spec.file_name);
         let stamp = dir.join(spec.stamp_name);
         let part = dir.join(format!("{}.part", spec.file_name));
-        let urls = expand_github_mirrors(spec.urls, china);
+        let urls = voice_sources(expand_github_mirrors(spec.urls, china), spec.file_name);
 
         let res = download_verified_file(&urls, &part, spec.size, spec.sha256, gen_id, |got| {
             let cur = (completed_bytes + got.min(spec.size)).min(total_bytes);

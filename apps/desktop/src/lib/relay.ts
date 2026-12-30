@@ -1,5 +1,8 @@
 import { DirectDialPool, transportTraffic } from "./transportTraffic";
+import { runDeliverySignOutCleanups } from "./agentDeliveryGuard";
 import { clearAssistantAttachmentBlobCache } from "./assistantAttachmentCache";
+import { buildFullFileReadViewerScope, clearFullFileReadCache, setFullFileReadViewerScope } from "./fullFileReadCache";
+import { clearAssistantStateEtagCache } from "./assistantStateEtag";
 import { adjustInFlightRpcCount } from "./freezeWatchdogClient";
 import {
   DIRECT_UDP_PUNCH_RPC_TIMEOUT_MS, PROTOCOL_VERSION, decodeBinaryPortalBatch, decodeBinaryPortalStreamFrame, decodePortalVideoFrame,
@@ -28,9 +31,10 @@ import {
   shouldFailoverDirectErrorToRelay,
   shouldPreserveVerifiedDirectOnRelayHostOffline,
 } from "./direct";
-import { computeNativeUdpTransientStallBackoffMs, isWanUdpDirectLinkKind, resolveDirectHttpEndpoint, shouldResetNativeUdpBackoffOnRecovery, shouldSuppressNativeUdpForStall, shouldSuppressWebRtcForHairpin } from "./directNativeP2p";
+import { computeNativeUdpTransientStallBackoffMs, desktopRouteMemory, isWanUdpDirectLinkKind, resolveDirectHttpEndpoint, shouldResetDirectBackoffOnWake, shouldResetNativeUdpBackoffOnRecovery, shouldSuppressNativeUdpForStall, shouldSuppressWebRtcForHairpin } from "./directNativeP2p";
+import { DirectFastReprobeRegistry } from "./routeMemory";
 import {
-  MAX_SEEN_NOTICE_IDS, OPTIONAL_PROBE_RPC_METHODS, computeFastSessionBindRetryDelayMs, executeSessionStreamCatchup,
+  MAX_SEEN_NOTICE_IDS, OPTIONAL_PROBE_RPC_METHODS, buildCursorDeltaParams, computeFastSessionBindRetryDelayMs, executeSessionStreamCatchup,
   isCacheableUnsupportedProbeMethod, loadPersistedSeenNotices, savePersistedSeenNotices,
   shouldPreserveLocalDirectOnRemoteAuthFailure, shouldScheduleDesktopFastBindRetry, wsUrlFor,
 } from "./sessionSyncRouting";
@@ -222,6 +226,9 @@ export function shallowEqualAgent(a: Agent, b: Agent): boolean {
     a.name !== b.name ||
     a.preview !== b.preview ||
     a.where !== b.where ||
+    a.spaceId !== b.spaceId ||
+    a.spaceName !== b.spaceName ||
+    a.tabId !== b.tabId ||
     a.cwd !== b.cwd ||
     a.model !== b.model ||
     a.thinkingLevel !== b.thinkingLevel ||
@@ -390,6 +397,15 @@ export function shouldUseNativeRelayHttpFallback(err: unknown): boolean {
   return !(httpStatus >= 400 && httpStatus < 500);
 }
 
+function isTrialIsolatedRuntime(): boolean {
+  return typeof __POCKET_TRIAL_ISOLATED__ !== "undefined" && __POCKET_TRIAL_ISOLATED__;
+}
+
+function isTrialAllowedServer(server: string): boolean {
+  const s = normalizeServer(server);
+  return isMockServer(s) || /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(s);
+}
+
 export async function restRequest<T>(
   server: string,
   path: string,
@@ -398,8 +414,12 @@ export async function restRequest<T>(
     timeoutMs?: number;
     fetchImpl?: typeof fetch;
     nativeRequestImpl?: (req: NativeRelayHttpRequest) => Promise<NativeRelayHttpResponse | null>;
+    onResponseHeaders?: (headers: Headers) => void;
   } = {},
 ): Promise<T> {
+  if (isTrialIsolatedRuntime() && !isTrialAllowedServer(server)) {
+    throw new RelayError("forbidden", "本地隔离试用包仅允许连接本机 127.0.0.1 隔离中继或演示模式，不能连接线上环境");
+  }
   const headers: Record<string, string> = { "content-type": "application/json" };
   if (init.token) headers.authorization = `Bearer ${init.token}`;
   const timeoutMs = init.timeoutMs ?? 12_000;
@@ -418,7 +438,7 @@ export async function restRequest<T>(
   let gotHttpResponse = false;
   try {
     const res = await fetchFn(`${server}${path}`, { credentials: "same-origin", ...init, signal: abort.signal, headers: { ...headers, ...(init.headers as Record<string, string> | undefined) } });
-    gotHttpResponse = true; status = res.status; resOk = res.ok;
+    gotHttpResponse = true; status = res.status; resOk = res.ok; if (res.headers) init.onResponseHeaders?.(res.headers);
     body = (await res.json().catch(() => ({}))) as { error?: RpcError } & T;
   } catch (err) {
     if (callerSignal?.aborted) throw err;
@@ -576,7 +596,7 @@ type StreamCb = (ev: any) => void;
 interface PendingRpc {
   resolve: (v: unknown) => void;
   reject: (e: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
+  timer: ReturnType<typeof setTimeout>; method?: string;
 }
 interface Sub {
   id: string;
@@ -678,7 +698,7 @@ class SocketClient {
   private relayPref = new DirectRelayPreferenceTracker();
   private streamCursors = new SessionStreamCursorTracker();
   private resyncInflight = new Map<string, Promise<SessionCatchupPage>>();
-  private lastHiddenAt = 0;
+  private lastHiddenAt = 0; private lastHiddenMs = 0; private fastReprobe = new DirectFastReprobeRegistry();
   private localRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private spaceInflight = new Map<string, Promise<void>>();
   private spaceTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -718,7 +738,7 @@ class SocketClient {
   private readonly onVisible = () => {
     if (document.visibilityState === "visible") {
       const hiddenMs = this.lastHiddenAt > 0 ? Date.now() - this.lastHiddenAt : 0;
-      this.lastHiddenAt = 0;
+      this.lastHiddenAt = 0; this.lastHiddenMs = hiddenMs;
       this.wake("window visible");
       if (hiddenMs >= SESSION_STREAM_CATCHUP_WAKE_MIN_GAP_MS) this.resyncActiveSessionStreams("visibility");
     } else {
@@ -1123,19 +1143,13 @@ class SocketClient {
 
     this.pausedHiddenReplace = false;
     if (settingsStore.get().notifications && !this.notifyWs) this.openNotify();
-    // Only bypass direct-link backoff on explicit user actions or rate-limited real network changes
-    // so spurious OS network path notifications cannot defeat exponential P2P backoff.
-    let resetBackoff = isUser;
-    if (isNetwork && !isUser) {
-      const hasBackedOff = [...this.directTry.values()].some((entry) => entry.fails > 0);
-      if (!hasBackedOff) {
-        resetBackoff = true;
-      } else if (now - this.lastNetworkFailResetAt >= NETWORK_WAKE_FAIL_RESET_COOLDOWN_MS) {
-        this.lastNetworkFailResetAt = now;
-        resetBackoff = true;
-      }
-    }
-    if (cause.includes("focus") || isNetwork || isUser) {
+    // Reset direct backoff on user actions, rate-limited network changes, or foreground return after >=2s hidden so hosts recover off Relay.
+    const hasBackedOff = [...this.directTry.values()].some((entry) => entry.fails > 0);
+    const wakeReset = shouldResetDirectBackoffOnWake({ cause, now, hasBackedOff, lastResetAt: this.lastNetworkFailResetAt, cooldownMs: NETWORK_WAKE_FAIL_RESET_COOLDOWN_MS, hiddenMs: this.lastHiddenMs });
+    this.lastHiddenMs = 0;
+    if (wakeReset.updateResetTimestamp) this.lastNetworkFailResetAt = now;
+    const resetBackoff = wakeReset.resetBackoff;
+    if (cause.includes("focus") || cause.includes("visible") || cause.includes("app wake") || isNetwork || isUser) {
       for (const entry of this.directTry.values()) {
         if (shouldResetNativeUdpBackoffOnRecovery({ hairpinBlockedUntil: entry.hairpinBlockedUntil, nativeUdpBlockedUntil: entry.nativeUdpBlockedUntil, now })) {
           entry.nativeUdpBlockedUntil = 0; entry.nativeUdpStallEvictions = 0;
@@ -1459,11 +1473,9 @@ class SocketClient {
         this.pending.delete(f.id);
         clearTimeout(p.timer);
         if (f.error) {
-          if (f.error.code === "not_found") {
-            logger.debug("rpc", `${f.id} ${f.error.code}: ${f.error.message}`);
-          } else {
-            logger.warn("rpc", `${f.id} ${f.error.code}: ${f.error.message}`);
-          }
+          const errDetail = p.method?.startsWith("portal.") ? "[redacted]" : f.error.message;
+          if (f.error.code === "not_found") logger.debug("rpc", `${f.id} ${f.error.code}: ${errDetail}`);
+          else logger.warn("rpc", `${f.id} ${f.error.code}: ${errDetail}`);
           const uncertain =
             f.error.code === "timeout" ||
             (f.error.code === "offline" && f.error.message === "电脑端断开了连接");
@@ -1627,10 +1639,11 @@ class SocketClient {
     if (this.closed || s.stream !== "session") return;
     const req = extractSessionResyncParams(s.params);
     if (!req) return;
-    const key = `${s.to}\0${req.agent}\0${req.sub ?? ""}\0${this.streamCursors.get(s.id)?.sessionKey ?? ""}\0${this.streamCursors.getEpoch(s.id)}`;
+    const delta = buildCursorDeltaParams(this.streamCursors.get(s.id));
+    const key = `${s.to}\0${req.agent}\0${req.sub ?? ""}\0${delta.afterSessionKey ?? ""}\0${delta.afterId ?? ""}\0${this.streamCursors.getEpoch(s.id)}`;
     let pagePromise = this.resyncInflight.get(key);
     if (!pagePromise) {
-      const p = (this.call(s.to, "session.events", { ...req, limit: SESSION_STREAM_CATCHUP_LIMIT }, 12_000) as Promise<SessionCatchupPage>).finally(() => { if (this.resyncInflight.get(key) === p) this.resyncInflight.delete(key); });
+      const p = (this.call(s.to, "session.events", { ...req, ...delta, limit: SESSION_STREAM_CATCHUP_LIMIT }, 12_000) as Promise<SessionCatchupPage>).finally(() => { if (this.resyncInflight.get(key) === p) this.resyncInflight.delete(key); });
       this.resyncInflight.set(key, p); pagePromise = p;
     }
     const subRef = s;
@@ -1812,26 +1825,28 @@ class SocketClient {
     const dev = liveStore.get().devices[hostId];
     const hasOpenDirect = Boolean(this.direct.get(hostId)?.open);
     if (dev && !dev.online && !hasOpenDirect) return Promise.resolve();
-    const inflight = this.spaceInflight.get(hostId);
-    if (inflight) return inflight;
+    const epochAtStart = readCoalescer.readEpoch(hostId, "spaces.list");
+    const inflight = this.spaceInflight.get(hostId) as (Promise<void> & { _epoch?: number }) | undefined;
+    if (inflight && inflight._epoch === epochAtStart) return inflight;
+    const spacesAtStart = liveStore.get().spaces[hostId];
     const job = (this.call(hostId, "spaces.list", {}, 10_000) as Promise<RpcResult<"spaces.list">>)
       .then((res) => {
-        if (this.closed || !Array.isArray(res?.spaces)) return;
+        if (this.closed || readCoalescer.readEpoch(hostId, "spaces.list") !== epochAtStart) return;
+        if (liveStore.get().spaces[hostId] !== spacesAtStart) return;
+        if (!res || (res as { ok?: unknown }).ok === false || (res as { error?: unknown }).error || !Array.isArray(res.spaces)) return;
+        if (res.spaces.some((sp) => !sp || typeof sp !== "object" || typeof sp.id !== "string" || !sp.id.trim() || typeof sp.name !== "string" || !sp.name.trim())) return;
         const sig = JSON.stringify(res.spaces);
-        if (this.spaceSig.get(hostId) === sig) return;
+        if (JSON.stringify(liveStore.get().spaces[hostId] ?? null) === sig) { this.spaceSig.set(hostId, sig); return; }
         this.spaceSig.set(hostId, sig);
-        liveStore.set((prev) => ({
-          ...prev,
-          spaces: { ...prev.spaces, [hostId]: res.spaces },
-          rev: prev.rev + 1,
-        }));
+        liveStore.set((prev) => ({ ...prev, spaces: { ...prev.spaces, [hostId]: res.spaces }, rev: prev.rev + 1 }));
       })
       .catch(() => {
         // Offline or older hostd: keep previous spaces safely.
       })
       .finally(() => {
-        this.spaceInflight.delete(hostId);
-      });
+        if (this.spaceInflight.get(hostId) === job) this.spaceInflight.delete(hostId);
+      }) as Promise<void> & { _epoch?: number };
+    job._epoch = epochAtStart;
     this.spaceInflight.set(hostId, job);
     return job;
   }
@@ -2147,7 +2162,7 @@ class SocketClient {
     const relayUp = this.ws?.readyState === WebSocket.OPEN;
     const knownLocal = native.available() && localHostIdStore.get() === to;
     // Without the relay only this computer's own hostd is reachable (loopback bootstrap).
-    if (!relayUp && !knownLocal) return Promise.resolve(null);
+    if ((!relayUp && !knownLocal) || (!knownLocal && desktopRouteMemory.getRoutePreference() === "relay_only")) return Promise.resolve(null);
     const t = this.directTry.get(to) ?? { busy: false, next: 0, fails: 0, stallEvictions: 0, lastFailAt: 0, lastStallEvictAt: 0, lastPortalNudgeAt: 0, lastError: null };
     this.directTry.set(to, t);
     if (t.busy) return this.directInflight.get(to) ?? Promise.resolve(null);
@@ -2166,6 +2181,7 @@ class SocketClient {
       try {
         const localId = localHostIdStore.get() ?? (await refreshLocalHostIdFast());
         const preferLoopback = localId !== null && localId === to;
+        if (!preferLoopback && desktopRouteMemory.getRoutePreference() === "relay_only") return null;
         if (!preferLoopback) {
           release = await this.dialPool.acquire();
           if (!release || this.closed || this.ws?.readyState !== WebSocket.OPEN) return null;
@@ -2212,7 +2228,7 @@ class SocketClient {
         }
         if (this.closed) { link.close(); return null; }
         if (link.transportKind !== "webrtc") t.fails = 0;
-        t.next = 0; t.lastError = null;
+        t.next = 0; t.lastError = null; this.fastReprobe.stop(to);
         this.direct.set(to, link);
         readCoalescer.resetHost(to);
         const nowAt = Date.now();
@@ -2261,6 +2277,7 @@ class SocketClient {
           t.next = Infinity;
         } else {
           t.next = Date.now() + (isLocal ? directRetryBackoffMs(t.fails, true) : remoteDirectRetryBackoffMs(t.fails));
+          if (!isLocal && t.fails <= 3) this.fastReprobe.schedule(to, () => { void this.tryDirect(to, false); }, () => !this.closed && !this.direct.get(to)?.open && this.isRelayUp() && this.relayOnlineByHost.get(to) !== false);
         }
         return null;
       } finally {
@@ -2383,6 +2400,9 @@ class SocketClient {
       }
     }
     this.rehome(link.to);
+    if (!isLocal && !isProxyHairpinEvictReason(link.lastEvictReason) && t?.next !== Infinity) {
+      this.fastReprobe.schedule(link.to, () => { void this.tryDirect(link.to, false); }, () => !this.closed && !this.direct.get(link.to)?.open && this.isRelayUp() && this.relayOnlineByHost.get(link.to) !== false);
+    }
   }
 
   private relayCall(to: string, method: RpcMethod, params: unknown, timeoutMs = 15_000): Promise<unknown> {
@@ -2399,7 +2419,7 @@ class SocketClient {
       const entry: PendingRpc = {
         resolve,
         reject,
-        timer: 0 as unknown as ReturnType<typeof setTimeout>,
+        timer: 0 as unknown as ReturnType<typeof setTimeout>, method,
       };
       const onTimeout = () => {
         if (this.pending.get(id) !== entry) return;
@@ -2708,7 +2728,7 @@ class SocketClient {
     this.relayOnlineByHost.clear(); this.relayStunUrls = [];
     this.unsupportedMethodsByHost.clear();
     this.localBootstrapInflight.clear();
-    this.relayPref.clear(); this.streamCursors.clear(); this.resyncInflight.clear();
+    this.relayPref.clear(); this.fastReprobe.stopAll(); this.streamCursors.clear(); this.resyncInflight.clear();
     for (const s of this.subs.values()) if (s.bindRetryTimer) clearTimeout(s.bindRetryTimer);
     this.subs.clear(); this.directTry.clear(); this.spaceInflight.clear(); this.directAgentsBusy.clear();
     for (const d of [...this.direct.values()]) d.close();
@@ -2755,6 +2775,10 @@ export function getActiveToken(server?: string | null): string | null {
 }
 
 export function startRelayLink(server: string, token: string): void {
+  if (isTrialIsolatedRuntime() && !isTrialAllowedServer(server)) {
+    stopRelayLink();
+    return;
+  }
   const prevServer = currentServer;
   stopRelayLink();
   if (prevServer && prevServer !== server) {
@@ -2762,6 +2786,7 @@ export function startRelayLink(server: string, token: string): void {
   }
   currentToken = token;
   currentServer = server;
+  setFullFileReadViewerScope(buildFullFileReadViewerScope(server, token, settingsStore.get().deviceId));
   if (isMockServer(server)) {
     registerWebLogUploader(null);
     mockApi.connect();
@@ -2769,6 +2794,7 @@ export function startRelayLink(server: string, token: string): void {
     return;
   }
   activeClient = new SocketClient(server, token);
+  const logDestKey = `${normalizeServer(server)}|${settingsStore.get().deviceId || ""}`;
   registerWebLogUploader(async (entries) => {
     try {
       const res = await fetch(`${normalizeServer(server)}/v1/logs`, {
@@ -2776,12 +2802,17 @@ export function startRelayLink(server: string, token: string): void {
         headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
         body: JSON.stringify({ entries }),
       });
-      if (res.status === 404 || res.status === 401) return true;
-      return res.ok;
-    } catch {
-      return false;
-    }
-  });
+      if (res.ok) {
+        const body = typeof res.json === "function" ? ((await res.json().catch(() => null)) as { ok?: unknown; stored?: unknown } | null) : null;
+        if (body && (body.ok === false || (typeof body.stored === "number" && entries.length > 0 && body.stored < entries.length))) return { ok: false, status: res.status, retryable: true };
+        return { ok: true };
+      }
+      if (res.status === 404) return { ok: false, status: 404, unsupported: true };
+      const retryAfterSec = Number(res.headers?.get?.("retry-after") ?? "");
+      const retryAfterMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0 ? retryAfterSec * 1000 : undefined;
+      return { ok: false, status: res.status, retryable: res.status === 429 || res.status === 408 || res.status === 401 || res.status === 403 || res.status === 413 || res.status >= 500, ...(retryAfterMs ? { retryAfterMs } : {}) };
+    } catch { return { ok: false, retryable: true }; }
+  }, { destKey: logDestKey });
 }
 
 /**
@@ -2789,20 +2820,14 @@ export function startRelayLink(server: string, token: string): void {
  * startup so local Mac spaces, terminals, and agents remain immediately usable with zero relay dependency.
  */
 export function startLocalDirectOnly(): void {
+  if (isTrialIsolatedRuntime()) return;
   if (activeClient) return;
   if (!native.available()) return;
   activeClient = new SocketClient("", "", { localOnly: true });
 }
 
 export function stopRelayLink(): void {
-  clearAssistantAttachmentBlobCache();
-  registerWebLogUploader(null);
-  resetLocalHostCoUpgradeDedup();
-  activeClient?.close();
-  activeClient = null;
-  currentToken = null;
-  currentServer = null;
-  setLink("idle");
+  clearAssistantAttachmentBlobCache(); clearFullFileReadCache(); clearAssistantStateEtagCache(); registerWebLogUploader(null); resetLocalHostCoUpgradeDedup(); activeClient?.close(); activeClient = null; currentToken = null; currentServer = null; setLink("idle");
   liveStore.set({
     hasSnapshot: false,
     devices: {},
@@ -3089,6 +3114,9 @@ export async function claimWebJoinTicket(serverInput: string, id: string, secret
 export async function completePairing(serverInput: string, code: string, customName?: string, via: PairVia = "typed"): Promise<PairResponse> {
   const server = normalizeServer(serverInput);
   if (!server) throw new RelayError("bad_request", "请填写服务器地址");
+  if (isTrialIsolatedRuntime() && !isTrialAllowedServer(server)) {
+    throw new RelayError("forbidden", "本地隔离试用包仅允许连接本机 127.0.0.1 隔离中继或演示模式，不能配对线上环境");
+  }
   if (!isMockServer(server) && !code.trim()) throw new RelayError("bad_request", "请填写配对码");
   const name = customName?.trim() || defaultDeviceName();
   const prevServer = settingsStore.get().server;
@@ -3113,6 +3141,9 @@ export function cancelPendingLocalHostPairing(): void {
  * asks its relay for a one-time viewer code, which then pairs this app like a typed code.
  */
 export async function pairWithLocalHost(customName?: string, isCancelled?: () => boolean): Promise<PairResponse> {
+  if (isTrialIsolatedRuntime()) {
+    throw new RelayError("forbidden", "本地隔离试用包已禁用本机真实账号自动配对");
+  }
   const startGen = (pairWithLocalHost as { _gen?: number })._gen ?? 0;
   const aborted = () => Boolean(isCancelled?.()) || ((pairWithLocalHost as { _gen?: number })._gen ?? 0) !== startGen;
   // The native side makes the code with the daemon's token; the token never comes here.
@@ -3154,6 +3185,7 @@ export async function signOut(): Promise<void> {
   const server = cur.server, deviceId = cur.deviceId, token = currentToken;
   const wasMock = isMockServer(server), clearDemoLast = isMockServer(cur.lastServer);
   stopRelayLink();
+  runDeliverySignOutCleanups();
   clearSoundEventGateScope(normalizeSoundGateScope(server, deviceId));
   resetUiStateSyncSession();
   if (server && !wasMock && token && deviceId) void revokeDevice(server, token, deviceId).catch(() => {});

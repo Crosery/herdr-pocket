@@ -62,6 +62,8 @@ function isBackoffError(err: unknown): boolean {
 export function createReadCoalescer(now: () => number = Date.now) {
   const inflight = new Map<string, Promise<unknown>>();
   const cooldown = new Map<string, { until: number; delay: number; err: unknown }>();
+  const readEpochs = new Map<string, number>();
+  let nextReadEpoch = 1;
   let minCooldownUntil = Number.POSITIVE_INFINITY;
 
   function pruneExpiredCooldowns(currentNow: number): void {
@@ -104,8 +106,46 @@ export function createReadCoalescer(now: () => number = Date.now) {
     return false;
   }
 
+  function fencedReadsForWrite(method: string): readonly string[] | null {
+    if (method === "space.delete" || method === "space.create" || method === "space.rename" || method === "space.sync" || method === "herdr.command" || method === "herdr.doc.set") {
+      return ["spaces.list", "agents.list", "herdr.doc.get"];
+    }
+    if (method === "agent.create" || method === "agent.close" || method === "agent.delete" || method === "agent.kill" || method === "terminal.kill" || method === "terminal.close" || method === "session.rewind" || method === "restore.resume") {
+      return ["agents.list", "spaces.list", "session.children"];
+    }
+    if (method === "agent.setModel") return ["agent.models"];
+    if (method === "browser.create" || method === "browser.close" || method === "browser.delete") return ["browser.status"];
+    return null;
+  }
+
+  function evictHostMethods(to: string, methods: readonly string[]): void {
+    for (let i = 0; i < methods.length; i++) {
+      const epochKey = `${to}\u0000${methods[i]}`;
+      readEpochs.set(epochKey, nextReadEpoch++);
+      const prefix = `${epochKey}\u0000`;
+      for (const k of inflight.keys()) {
+        if (k.startsWith(prefix)) inflight.delete(k);
+      }
+      for (const k of cooldown.keys()) {
+        if (k.startsWith(prefix)) cooldown.delete(k);
+      }
+    }
+    if (cooldown.size === 0) minCooldownUntil = Number.POSITIVE_INFINITY;
+  }
+
+  function readEpoch(to: string, method: string): number {
+    return readEpochs.get(`${to}\u0000${method}`) ?? 0;
+  }
+
   function run<T>(to: string, method: string, params: unknown, exec: () => Promise<T>): Promise<T> {
-    if (!shouldCoalesce(method, params)) return exec();
+    if (!shouldCoalesce(method, params)) {
+      const fenced = fencedReadsForWrite(method);
+      if (fenced) {
+        evictHostMethods(to, fenced);
+        return exec().finally(() => evictHostMethods(to, fenced));
+      }
+      return exec();
+    }
     const key = stableKey(to, method, params);
     const pending = inflight.get(key);
     if (pending) return pending as Promise<T>;
@@ -121,14 +161,17 @@ export function createReadCoalescer(now: () => number = Date.now) {
     if (cooldown.size > 0 && currentNow >= minCooldownUntil) {
       pruneExpiredCooldowns(currentNow);
     }
+    let tracked!: Promise<T>;
     const p = exec().then(
       (res) => {
-        cooldown.delete(key);
-        if (cooldown.size === 0) minCooldownUntil = Number.POSITIVE_INFINITY;
+        if (inflight.get(key) === tracked) {
+          cooldown.delete(key);
+          if (cooldown.size === 0) minCooldownUntil = Number.POSITIVE_INFINITY;
+        }
         return res;
       },
       (err: unknown) => {
-        if (isBackoffError(err)) {
+        if (inflight.get(key) === tracked && isBackoffError(err)) {
           const prev = cooldown.get(key);
           const baseDelay = prev ? prev.delay : prevDelay;
           const delay = baseDelay > 0 ? Math.min(COOLDOWN_MAX_MS, baseDelay * 2) : COOLDOWN_BASE_MS;
@@ -137,7 +180,7 @@ export function createReadCoalescer(now: () => number = Date.now) {
         throw err;
       },
     );
-    const tracked = p.finally(() => {
+    tracked = p.finally(() => {
       if (inflight.get(key) === tracked) inflight.delete(key);
     });
     inflight.set(key, tracked);
@@ -166,6 +209,7 @@ export function createReadCoalescer(now: () => number = Date.now) {
     run,
     resetHost,
     clearMethod,
+    readEpoch,
     inflightCount: () => inflight.size,
     cooldownCount: () => cooldown.size,
     reset: () => {

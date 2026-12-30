@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import {
   Activity, ArrowUpRight, Bell, ChevronLeft, ChevronRight, FlaskConical, Globe, Info, Laptop, LifeBuoy,
   MessageSquareText, Mic, Palette, QrCode, Terminal, Users,
@@ -22,6 +22,7 @@ import { LogsPane } from "../views/settings/LogsPane";
 import { UpdatesPane } from "../views/settings/Panes";
 import { PluginsPane } from "../views/settings/PluginsPane";
 import { QuotasPane } from "../views/settings/QuotasPane";
+import type { AssistantTab } from "../views/settings/AssistantSettings";
 
 const ICONS = {
   hosts: Laptop, pair: QrCode, diagnostics: Activity, appearance: Palette, alerts: Bell, voice: Mic,
@@ -39,6 +40,10 @@ const DETAILS = {
 type Detail = keyof typeof DETAILS;
 type Panel = Exclude<PhoneSetting, "pair" | "support"> | "disconnect";
 
+function toAssistantSettingsDetail(tab: AssistantTab): Detail {
+  return tab in DETAILS ? (tab as Detail) : "assistant";
+}
+
 function Heading({ title, back }: { title: string; back: () => void }) {
   return (
     <header className="phone-heading">
@@ -50,7 +55,7 @@ function Heading({ title, back }: { title: string; back: () => void }) {
 }
 
 function Choice<T extends string>({ label, values, selected, onChange }: {
-  label: string; values: Record<T, string>; selected: T; onChange: (value: T) => void;
+  label: string; values: Record<T, string>; selected: T | undefined; onChange: (value: T) => void;
 }) {
   return (
     <div role="group" className="phone-choice" aria-label={label}>
@@ -79,8 +84,10 @@ function MoreAction({ title, children, open }: { title: string; children?: React
 }
 
 /** Entry screen stays mounted below drill-downs so Back restores both the tap context and the scroll offset. */
-export function PhoneSettingsWeb({ onBack, onPairPhone, onConnectRelay, onDevices }: {
+export function PhoneSettingsWeb({ onBack, onPairPhone, onConnectRelay, onDevices, assistantDeepLink, onBackToTab }: {
   onBack: () => void; onPairPhone: () => void; onConnectRelay: () => void; onDevices: () => void;
+  assistantDeepLink?: { tab: AssistantTab; seq: number; returnTo?: string } | null;
+  onBackToTab?: (tab: string) => void;
 }) {
   const s = settingsStore.use(value => value);
   const assistantName = assistantStore.use(state => state.settings.customName?.trim() || "小羊");
@@ -88,13 +95,18 @@ export function PhoneSettingsWeb({ onBack, onPairPhone, onConnectRelay, onDevice
   const link = liveStore.use(state => state.link);
   const latency = liveStore.use(state => state.rttMs);
   const toast = useToast();
-  const [panel, setPanel] = useState<Panel | null>(null);
-  const [detail, setDetail] = useState<Detail | null>(null);
+  const [panel, setPanel] = useState<Panel | null>(() => (assistantDeepLink ? "assistant" : null));
+  const [detail, setDetail] = useState<Detail | null>(() => (assistantDeepLink ? toAssistantSettingsDetail(assistantDeepLink.tab) : null));
+  useEffect(() => {
+    if (!assistantDeepLink) return;
+    setPanel("assistant");
+    setDetail(toAssistantSettingsDetail(assistantDeepLink.tab));
+  }, [assistantDeepLink?.seq, assistantDeepLink?.tab]);
   const hosts = Object.values(devices).filter(device => device.kind === "host");
   const online = hosts.filter(device => device.online);
   const mode = s.defaultAgentMode ?? "chat";
   const demo = isMockServer(s.server);
-  const scale = (Object.keys(SCALES) as Array<keyof typeof SCALES>).find(key => SCALES[key] === s.textScale) ?? "normal";
+  const scale = (Object.keys(SCALES) as Array<keyof typeof SCALES>).find(key => SCALES[key] === s.textScale);
   const values: SettingSummary = {
     hosts: hosts.length ? `${online.length}/${hosts.length} 在线` : "尚未配对",
     pair: "二维码",
@@ -103,7 +115,7 @@ export function PhoneSettingsWeb({ onBack, onPairPhone, onConnectRelay, onDevice
     alerts: s.notifications ? "已开启" : "已关闭",
     voice: s.denoise ? "已增强" : "原声",
     terminal: s.showShells ? "含独立终端" : "仅会话",
-    chat: CHAT[s.chatDisplayMode],
+    chat: `${Math.round(s.textScale * 100)}% · ${CHAT[s.chatDisplayMode]}`,
     browser: isH5Web() || isHarmony() ? (s.h5LayoutMode === "mobile" ? "手机布局" : "自动布局") : undefined,
     assistant: assistantName,
     labs: "实验版",
@@ -120,6 +132,10 @@ export function PhoneSettingsWeb({ onBack, onPairPhone, onConnectRelay, onDevice
   }
 
   const popDetail = () => {
+    if (assistantDeepLink && detail === toAssistantSettingsDetail(assistantDeepLink.tab) && assistantDeepLink.returnTo && onBackToTab) {
+      onBackToTab(assistantDeepLink.returnTo);
+      return;
+    }
     if (detail && panel === "assistant") {
       if (detail !== "assistant") return setDetail("assistant");
       setPanel(null);
@@ -235,7 +251,7 @@ export function PhoneSettingsWeb({ onBack, onPairPhone, onConnectRelay, onDevice
             {panel === "terminal" ? <Toggle label="显示独立终端" value={s.showShells} set={showShells => updateSettings({ showShells })} /> : null}
             {panel === "chat" ? (
               <>
-                <strong>文字大小</strong>
+                <strong>文字大小 · {Math.round(s.textScale * 100)}%</strong>
                 <Choice label="文字大小" values={{ small: "小", normal: "标准", large: "大", larger: "特大" }}
                   selected={scale} onChange={key => updateSettings({ textScale: SCALES[key] })} />
                 <strong>对话内容</strong>

@@ -10,12 +10,15 @@
  *   5. `relay` (guaranteed fallback)
  */
 import {
+  DIRECT_LAN_PREFERENCE_GRACE_MS,
   DIRECT_TRANSPORT_ROUTE_PRIORITY,
   DIRECT_UDP_CIPHER_AES256GCM,
   buildDirectTransportLadder,
   classifyDirectRouteKind,
   formatDirectRouteLabel,
+  isCgnatVpnDirectHost,
   normalizeStunUrlList,
+  planFirstBatchDirectRace,
   sanitizeDirectEndpoints,
   sanitizeDirectUdpEndpoints,
   selectWebRtcStunUrls,
@@ -214,7 +217,7 @@ function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T>
   });
 }
 
-/** Opens a native TCP tunnel racing LAN, VPN, and router-mapped public endpoints via physical-NIC binding. */
+/** Opens a native TCP tunnel racing ONLY the preference-filtered, ranked `endpoints` via physical-NIC binding. */
 export async function openNativeTcpOrMappedTunnel(
   to: string,
   offer: DirectOffer,
@@ -222,10 +225,230 @@ export async function openNativeTcpOrMappedTunnel(
   openFn: typeof native.openDirectTunnel = native.openDirectTunnel,
   signal?: AbortSignal,
 ): Promise<DirectTunnelInfo | null> {
-  if (signal?.aborted) return null;
-  const legacyAddrs = offer.addrs.length > 0 ? offer.addrs : endpoints.map((e) => e.host);
-  return await raceWithAbort(openFn(legacyAddrs, offer.port, to, endpoints), signal);
+  if (signal?.aborted || endpoints.length === 0) return null;
+  // Pass filtered endpoint hosts (never raw unfiltered `offer.addrs` which would leak excluded VPN IPs under `no_tailnet`).
+  const filteredAddrs = endpoints.map((e) => e.host);
+  return await raceWithAbort(openFn(filteredAddrs, offer.port, to, endpoints), signal);
 }
+
+export interface NativeTunnelRaceLane {
+  label: string;
+  lane: "lan" | "vpn" | "other";
+  endpoints: DirectEndpoint[];
+  delayMs: number;
+}
+
+/**
+ * Splits native TCP tunnel endpoints into concurrent first-batch LAN + VPN lanes so reachable
+ * NetBird/WireGuard/CGNAT VPN endpoints launch at `t=0ms` alongside LAN instead of waiting behind
+ * multiple silent LAN addresses (`3 × 250ms = 750ms`) or getting preempted by slow UDP/WebRTC.
+ */
+export function planNativeFirstBatchTunnels(
+  endpoints: readonly DirectEndpoint[],
+  preference: DirectRoutePreference = "auto",
+): NativeTunnelRaceLane[] {
+  if (endpoints.length === 0 || preference === "relay_only") return [];
+  const isVpnEp = (ep: DirectEndpoint) => ep.kind === "vpn" || isCgnatVpnDirectHost(ep.host);
+  const vpnEndpoints = endpoints.filter(isVpnEp);
+  const nonVpnEndpoints = endpoints.filter((ep) => !isVpnEp(ep));
+  const hasLan = nonVpnEndpoints.some((ep) => ep.kind === "lan");
+  if (vpnEndpoints.length > 0 && nonVpnEndpoints.length > 0) {
+    if (preference === "tailnet_only") {
+      return [
+        { label: "vpn-tunnel", lane: "vpn", endpoints: vpnEndpoints, delayMs: 0 },
+        { label: "lan-tunnel", lane: hasLan ? "lan" : "other", endpoints: nonVpnEndpoints, delayMs: 120 },
+      ];
+    }
+    return [
+      { label: "lan-tunnel", lane: hasLan ? "lan" : "other", endpoints: nonVpnEndpoints, delayMs: 0 },
+      { label: "vpn-tunnel", lane: "vpn", endpoints: vpnEndpoints, delayMs: 0 },
+    ];
+  }
+  if (vpnEndpoints.length > 0) {
+    return [{ label: "vpn-tunnel", lane: "vpn", endpoints: vpnEndpoints, delayMs: 0 }];
+  }
+  return [{ label: "tunnel", lane: hasLan ? "lan" : "other", endpoints: [...endpoints], delayMs: 0 }];
+}
+
+/**
+ * Races concurrent direct dial candidates while enforcing healthy-LAN priority:
+ * in `auto` mode, if a concurrently launched VPN candidate connects while a LAN candidate is still
+ * in flight, grants a brief bounded grace (`DIRECT_LAN_PREFERENCE_GRACE_MS = 25ms`) for healthy LAN
+ * to finish and win before committing to VPN. Dead/foreign LAN never blocks VPN beyond 25ms.
+ */
+export function raceDirectCandidatesWithLanPriority<T>(
+  racers: ReadonlyArray<{ label: string; lane: "lan" | "vpn" | "other"; run: () => Promise<T> }>,
+  opts: {
+    preferLanOverVpn: boolean;
+    graceMs?: number;
+    isAlive?: (candidate: T) => boolean;
+    watchDrop?: (candidate: T, onDrop: () => void) => () => void;
+    onWin: (winner: T, lane: "lan" | "vpn" | "other") => void;
+    closeLoser: (loser: T) => void;
+  },
+): Promise<T> {
+  if (racers.length === 0) return Promise.reject(new AggregateError([], "no racers"));
+  const graceMs = Math.max(0, Math.floor(opts.graceMs ?? DIRECT_LAN_PREFERENCE_GRACE_MS));
+  let pendingLan = racers.filter((r) => r.lane === "lan").length;
+  const useLanGrace = Boolean(opts.preferLanOverVpn && graceMs > 0 && pendingLan > 0);
+  const isAlive = (val: T) => (opts.isAlive ? opts.isAlive(val) : true);
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    let inFlight = racers.length;
+    const errors: unknown[] = new Array(racers.length);
+    let deferred: { value: T; lane: "vpn" | "other"; timer: ReturnType<typeof setTimeout>; unwatch?: () => void } | null = null;
+    let deferredBackup: { value: T; lane: "other"; unwatch?: () => void } | null = null;
+
+    const clearBackup = (keep?: T) => {
+      if (!deferredBackup) return;
+      const b = deferredBackup;
+      deferredBackup = null;
+      b.unwatch?.();
+      if (b.value !== keep) opts.closeLoser(b.value);
+    };
+    const clearPrimary = (keep?: T) => {
+      if (!deferred) return;
+      const d = deferred;
+      deferred = null;
+      clearTimeout(d.timer);
+      d.unwatch?.();
+      if (d.value !== keep) opts.closeLoser(d.value);
+    };
+    const maybeReject = () => {
+      if (!settled && inFlight === 0 && !deferred && !deferredBackup) {
+        settled = true;
+        reject(new AggregateError(errors, "all direct racers failed"));
+      }
+    };
+    const commit = (value: T, lane: "lan" | "vpn" | "other") => {
+      if (settled) { opts.closeLoser(value); return; }
+      if (!isAlive(value)) { opts.closeLoser(value); maybeReject(); return; }
+      settled = true;
+      clearPrimary(value);
+      clearBackup(value);
+      opts.onWin(value, lane);
+      resolve(value);
+    };
+    const commitDeferred = () => {
+      if (settled || !deferred) return;
+      const d = deferred;
+      if (!isAlive(d.value)) { handleDrop(d.value); return; }
+      commit(d.value, d.lane);
+    };
+    const armDeferred = (value: T, lane: "vpn" | "other", existingUnwatch?: () => void) => {
+      const timer = setTimeout(commitDeferred, graceMs);
+      const unwatch = existingUnwatch ?? opts.watchDrop?.(value, () => handleDrop(value));
+      deferred = { value, lane, timer, unwatch };
+    };
+    const handleDrop = (dropped: T) => {
+      if (settled) return;
+      if (deferred && deferred.value === dropped) {
+        clearPrimary();
+        if (deferredBackup) {
+          const b = deferredBackup;
+          deferredBackup = null;
+          if (!isAlive(b.value)) {
+            b.unwatch?.();
+            opts.closeLoser(b.value);
+          } else if (!useLanGrace || pendingLan === 0) {
+            b.unwatch?.();
+            commit(b.value, b.lane);
+            return;
+          } else {
+            armDeferred(b.value, b.lane, b.unwatch);
+            return;
+          }
+        }
+        maybeReject();
+        return;
+      }
+      if (deferredBackup && deferredBackup.value === dropped) {
+        clearBackup();
+        maybeReject();
+      }
+    };
+
+    racers.forEach((r, idx) => {
+      r.run().then(
+        (val) => {
+          inFlight -= 1;
+          if (r.lane === "lan") pendingLan = Math.max(0, pendingLan - 1);
+          if (settled) { opts.closeLoser(val); return; }
+          if (!isAlive(val)) {
+            opts.closeLoser(val);
+            if (r.lane === "lan" && pendingLan === 0 && deferred) { commitDeferred(); return; }
+            maybeReject();
+            return;
+          }
+          if (r.lane === "lan") { commit(val, "lan"); return; }
+          if (r.lane === "vpn") {
+            if (!useLanGrace || pendingLan === 0) { commit(val, "vpn"); return; }
+            if (deferred) {
+              if (deferred.lane === "vpn") { opts.closeLoser(val); return; }
+              // VPN strictly outranks a waiting `other` (UDP/RTC/mapped) candidate: demote `other` to backup.
+              const prevOther = deferred;
+              deferred = null;
+              clearTimeout(prevOther.timer);
+              clearBackup();
+              deferredBackup = { value: prevOther.value, lane: "other", unwatch: prevOther.unwatch };
+            }
+            armDeferred(val, "vpn");
+            return;
+          }
+          // `other` (mapped_public / native-udp / webrtc) MUST NEVER preempt a live waiting VPN or an in-grace LAN.
+          if (deferred) {
+            if (deferred.lane === "vpn" && !deferredBackup) {
+              deferredBackup = { value: val, lane: "other", unwatch: opts.watchDrop?.(val, () => handleDrop(val)) };
+            } else {
+              opts.closeLoser(val);
+            }
+            return;
+          }
+          if (useLanGrace && pendingLan > 0) {
+            armDeferred(val, "other");
+            return;
+          }
+          commit(val, "other");
+        },
+        (err) => {
+          errors[idx] = err;
+          inFlight -= 1;
+          if (r.lane === "lan") pendingLan = Math.max(0, pendingLan - 1);
+          if (!settled && pendingLan === 0 && deferred) { commitDeferred(); return; }
+          maybeReject();
+        },
+      );
+    });
+  });
+}
+
+/**
+ * Evaluates whether a wake/network/foreground event should reset direct failure backoff so hosts
+ * that fell back to Relay immediately retry known LAN/NetBird/VPN direct paths.
+ */
+export function shouldResetDirectBackoffOnWake(opts: {
+  cause: string;
+  now: number;
+  hasBackedOff: boolean;
+  lastResetAt: number;
+  cooldownMs: number;
+  hiddenMs?: number;
+}): { resetBackoff: boolean; updateResetTimestamp: boolean } {
+  const isUser = opts.cause.includes("user");
+  if (isUser) return { resetBackoff: true, updateResetTimestamp: false };
+  const isNetwork = opts.cause.includes("network");
+  const isForeground =
+    (opts.cause.includes("visible") && (opts.hiddenMs ?? 0) >= 2_000) ||
+    opts.cause.includes("app wake");
+  if (!isNetwork && !isForeground) return { resetBackoff: false, updateResetTimestamp: false };
+  if (!opts.hasBackedOff) return { resetBackoff: true, updateResetTimestamp: false };
+  if (opts.now - opts.lastResetAt >= opts.cooldownMs) {
+    return { resetBackoff: true, updateResetTimestamp: true };
+  }
+  return { resetBackoff: false, updateResetTimestamp: false };
+}
+
+export { planFirstBatchDirectRace };
 
 /**
  * Executes the full Desktop Anti-TUN UDP hole-punching flow with AbortSignal cancellation and AES-256-GCM cipher negotiation:

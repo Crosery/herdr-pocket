@@ -1,25 +1,25 @@
 /**
- * Secondary utility bar, same-scale ability rows, on-demand profile editor,
- * notification preference row, and collapsible device summary for `.v3-dot-card`.
+ * One identity, in-place profile editor, compact tool rows,
+ * and collapsible device summary for `.v3-dot-card`.
  * Extracted out of AssistantInlineWorkspace.tsx to keep right-rail surfaces modular
  * and strictly within file-size limits.
  */
-import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   Blocks,
+  Check,
   ChevronDown,
   Globe,
   Laptop,
   MoreHorizontal,
   Pencil,
-  PanelsTopLeft,
 } from "lucide-react";
 import { OFFICIAL_ASSISTANT_PLUGIN_CATALOG } from "@herdr-pocket/protocol";
 import { rpcCall } from "../lib/relay";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import { liveStore } from "../lib/store";
 import { openSettingsFrame } from "../shell/shellStore";
-import { PROFILE_ICON, RadioPartnersKey } from "./RadioCommand";
+import { PROFILE_ICON } from "./RadioCommand";
 import { AssistantAvatarChooser } from "./AssistantAvatarChooser";
 import { PocketButton, PocketIconButton } from "./PocketUI";
 
@@ -74,14 +74,13 @@ export function createDeviceChecks(probe = readDeviceStatus) {
 
 export const CompanionDeviceSummary = memo(function CompanionDeviceSummary({
   checks,
-  active = true,
 }: {
-  active?: boolean;
   checks: ReturnType<typeof createDeviceChecks>;
 }) {
   const devices = liveStore.use((s) => s.devices);
   const online = liveStore.use((s) => s.link === "online");
   const localId = useLocalHostDeviceId();
+  const [active, setActive] = useState(false);
   const [expandedHost, setExpandedHost] = useState<string | null>(null);
   const [revision, setRevision] = useState(0);
   const [statuses, setStatuses] = useState(
@@ -135,7 +134,8 @@ export const CompanionDeviceSummary = memo(function CompanionDeviceSummary({
         : `${hosts.length} 台离线`;
 
   return (
-    <details className="v3-dot-device-section v3-dot-device-details" data-testid="dot-device-section">
+    <details className="v3-dot-device-section v3-dot-device-details" data-testid="dot-device-section"
+      onToggle={e => setActive(e.currentTarget.open)}>
       <summary className="v3-dot-device-summary" data-testid="dot-device-summary">
         <span className="v3-dot-device-summary-left">
           <Laptop {...PROFILE_ICON} />
@@ -216,10 +216,7 @@ export interface CompanionUtilityRowsProps {
   assistantName: string;
   statusText: string;
   busy: boolean;
-  teaHouseEnabled: boolean;
   enabledPluginCount: number;
-  quickBarSlot: ReactNode;
-  notifySlot: ReactNode;
   checks: ReturnType<typeof createDeviceChecks>;
   onOpenBrowserHub: () => void;
   onOpenPlugins: () => void;
@@ -229,20 +226,22 @@ export const CompanionUtilityRows = memo(function CompanionUtilityRows({
   assistantName,
   statusText,
   busy,
-  teaHouseEnabled,
   enabledPluginCount,
-  quickBarSlot,
-  notifySlot,
   checks,
   onOpenBrowserHub,
   onOpenPlugins,
 }: CompanionUtilityRowsProps) {
-  const [expanded, setExpanded] = useState(false);
   const [editingProfile, setEditingProfile] = useState(false);
+  const identity = useRef<HTMLDivElement>(null);
+  const restoreEditFocus = useRef(false);
   const editorHostRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!editingProfile) return;
+    if (!editingProfile) {
+      if (restoreEditFocus.current) identity.current?.querySelector<HTMLButtonElement>(".rc-current-edit")?.focus({ preventScroll: true });
+      restoreEditFocus.current = false;
+      return;
+    }
     const trigger = editorHostRef.current?.querySelector<HTMLButtonElement>(
       '[data-testid="assistant-avatar-trigger"]',
     );
@@ -250,68 +249,58 @@ export const CompanionUtilityRows = memo(function CompanionUtilityRows({
   }, [editingProfile]);
 
   return (
-    <details className="rc-tools" onToggle={e => {
-      const open = e.currentTarget.open;
-      setExpanded(open);
-      if (!open) setEditingProfile(false);
-    }}>
-      <summary className="rc-tools-toggle" data-testid="dot-utility-toggle">
-        <PanelsTopLeft {...PROFILE_ICON} />
-        <span>资料与工具</span>
-        <ChevronDown {...PROFILE_ICON} />
-      </summary>
-      <div className="rc-console" data-testid="dot-utility-section">
-        <div className="rc-bank" data-testid="dot-utility-bar" role="group" aria-label="主助理">
-          {quickBarSlot}
-        </div>
-        <div className="rc-abilities" role="group" aria-label="助理能力">
-          <PocketButton variant="ghost" className="rc-key rc-browser" data-testid="dot-browser-row"
-            onClick={onOpenBrowserHub}>
-            <Globe {...PROFILE_ICON} />
-            <span className="truncate">助理浏览器</span>
-          </PocketButton>
-          {teaHouseEnabled && <RadioPartnersKey />}
-          <PocketButton variant="ghost" className="rc-key rc-plugins" data-testid="dot-plugins-row"
-            onClick={onOpenPlugins}>
-            <Blocks {...PROFILE_ICON} />
-            <span>助理插件</span>
-            <span className="mono">{enabledPluginCount}/{OFFICIAL_ASSISTANT_PLUGIN_CATALOG.length}</span>
-          </PocketButton>
-        </div>
-        <div className="rc-prefs">
-          <PocketButton variant="ghost" className="rc-key rc-edit" data-testid="dot-edit-profile-btn"
-            aria-expanded={editingProfile} onClick={() => setEditingProfile((prev) => !prev)}>
-            <Pencil {...PROFILE_ICON} />
-            <span>编辑资料</span>
-          </PocketButton>
-
-          {editingProfile ? (
-            <div
-              ref={editorHostRef}
-              className="v3-dot-card-head v3-dot-profile-editor"
-              data-testid="dot-profile-editor"
+    <div className="rc-console" data-testid="dot-utility-section">
+      <div className="rc-current" ref={identity} data-testid="dot-current-identity">
+        {editingProfile ? (
+          <div className="rc-current-editor" ref={editorHostRef} data-testid="dot-profile-editor">
+            <AssistantAvatarChooser variant="header" assistantName={assistantName} busy={busy} />
+            <strong className="truncate" title={assistantName}>{assistantName}</strong>
+            <PocketIconButton
+              size="sm"
+              tooltip="完成编辑"
+              data-testid="dot-edit-profile-done-btn"
+              onClick={() => {
+                restoreEditFocus.current = true;
+                setEditingProfile(false);
+              }}
             >
-              <AssistantAvatarChooser variant="header" assistantName={assistantName} busy={busy} />
-              <div className="v3-dot-card-title">
-                <strong title={assistantName}>{assistantName}</strong>
-                <span>{statusText}</span>
-              </div>
-              <PocketButton
-                size="sm"
-                variant="ghost"
-                data-testid="dot-edit-profile-done-btn"
-                onClick={() => setEditingProfile(false)}
-              >
-                完成
-              </PocketButton>
-            </div>
-          ) : null}
-
-          {notifySlot}
-        </div>
-
-        <CompanionDeviceSummary checks={checks} active={expanded} />
+              <Check {...PROFILE_ICON} />
+            </PocketIconButton>
+          </div>
+        ) : (
+          <PocketButton
+            variant="ghost"
+            className="rc-current-edit"
+            data-testid="dot-edit-profile-btn"
+            aria-label={`编辑${assistantName}的头像和名称`}
+            aria-haspopup="dialog"
+            title="编辑头像和名称"
+            onClick={() => setEditingProfile(true)}
+          >
+            <span className="rc-current-name">
+              <strong className="truncate">{assistantName}</strong>
+              <Pencil {...PROFILE_ICON} />
+            </span>
+          </PocketButton>
+        )}
+        {!editingProfile && (
+          <span className="rc-current-state truncate" title={statusText}>{statusText}</span>
+        )}
       </div>
-    </details>
+      <div className="rc-abilities" role="group" aria-label="助理能力">
+        <PocketButton variant="ghost" className="rc-key rc-browser" data-testid="dot-browser-row"
+          onClick={onOpenBrowserHub}>
+          <Globe {...PROFILE_ICON} />
+          <span className="truncate">助理浏览器</span>
+        </PocketButton>
+        <PocketButton variant="ghost" className="rc-key rc-plugins" data-testid="dot-plugins-row"
+          onClick={onOpenPlugins}>
+          <Blocks {...PROFILE_ICON} />
+          <span>助理插件</span>
+          <span className="mono">{enabledPluginCount}/{OFFICIAL_ASSISTANT_PLUGIN_CATALOG.length}</span>
+        </PocketButton>
+      </div>
+      <CompanionDeviceSummary checks={checks} />
+    </div>
   );
 });

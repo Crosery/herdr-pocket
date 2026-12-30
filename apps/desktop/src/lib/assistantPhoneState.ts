@@ -3,6 +3,7 @@
  * Pure types, layout solver, account derivation, and wake guardrails live in `./assistantPhoneTypes`.
  */
 import { SOCIAL_PHONE_ACTIVITY_WINDOW } from "@herdr-pocket/protocol";
+import { threadAccount } from "./phoneInbox";
 import { createStore } from "./store";
 import { uniquePhoneThread } from "./phoneReplyAccess";
 import {
@@ -284,7 +285,9 @@ export function openAssistantPhoneThread(threadId: string | null): void {
     accountRosterOpen: false,
     promotePreview: null,
     editingApprovalId: null,
-    threads: current ? s.threads.map((t) => (t === current ? { ...t, unreadCount: 0 } : t)) : s.threads,
+    // A live receipt, not opening the route, owns the server-backed badge.
+    threads: current && (!s.serverBacked || s.previewActive)
+      ? s.threads.map((t) => (t === current ? { ...t, unreadCount: 0 } : t)) : s.threads,
   }));
 }
 
@@ -529,6 +532,10 @@ export function upsertSocialPhoneThread(thread: AssistantPhoneThread): void {
     // Only full snapshots can introduce a room; a receipt cannot revive it.
     const previous = s.threads.find(t => samePhoneThread(t, thread));
     if (!previous || (previous.lastMessageAt ?? 0) > (thread.lastMessageAt ?? 0)) return s;
-    return { ...s, threads: s.threads.map(t => t === previous ? thread : t) };
+    const account = threadAccount(previous, s.accounts);
+    const delta = thread.unreadCount - previous.unreadCount;
+    const accounts = !account || !delta ? s.accounts : s.accounts.map(a => a !== account ? a :
+      { ...a, unreadCount: Math.max(0, a.unreadCount + delta) });
+    return { ...s, accounts, threads: s.threads.map(t => t === previous ? thread : t) };
   });
 }

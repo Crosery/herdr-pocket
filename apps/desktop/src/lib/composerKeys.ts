@@ -438,7 +438,7 @@ export function useComposerInput(
   onSubmit: () => void,
   onSteerSubmit?: () => void,
   onCompositionChange?: (composing: boolean) => void,
-  onValueChange?: (next: string) => void,
+  onValueChange?: (next: string, inputType?: string) => void,
 ) {
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const roRef = useRef<ResizeObserver | null>(null);
@@ -522,6 +522,10 @@ export function useComposerInput(
         origDisconnect();
       };
       ro.observe(node);
+      // The compact assistant caps draft lines against the available stage.
+      // Restoring height may not resize a textarea carrying its old inline cap.
+      const stage = node.closest?.(".mp-shell .asst-stage-lower");
+      if (stage) ro.observe(stage);
       roRef.current = ro;
     }
   }, []);
@@ -678,7 +682,7 @@ export function useComposerInput(
     }
     pendingCaretRef.current = null;
     setHasComposingText(false);
-    onValueChangeRef.current?.(el.value);
+    onValueChangeRef.current?.(el.value, inputType);
     resizeComposerTextarea(el, false);
   };
 

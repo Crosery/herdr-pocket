@@ -865,7 +865,7 @@ function mergeTwoContentHits(existing: PaletteContentHit, incoming: PaletteConte
     ts: existing.ts ?? incoming.ts,
     score: Math.max(existing.score, incoming.score),
     source: existing.source === "live" || incoming.source === "live" ? "live" : existing.source,
-    run: existing.run,
+    run: !existing.eventId && incoming.eventId ? incoming.run : existing.run,
   };
 }
 
@@ -885,7 +885,7 @@ export function mergeContentHits(
   const ingest = (hit: PaletteContentHit) => {
     const sessionKey = hit.sessionKey.trim();
     const eventId = hit.eventId?.trim() ?? "";
-    const evKey = sessionKey && eventId ? `${sessionKey}\u0000${eventId}` : "";
+    const evKey = sessionKey && eventId ? `${hit.deviceId}\u0000${sessionKey}\u0000${eventId}` : "";
     const normSnippet = normalizeSnippetDedupKey(hit.snippet);
 
     if (evKey) {
@@ -899,7 +899,7 @@ export function mergeContentHits(
 
     // Secondary dedup: same session + identical/overlapping normalized snippet text
     for (let i = 0; i < merged.length; i++) {
-      if (merged[i]!.sessionKey.trim() !== sessionKey) continue;
+      if (merged[i]!.deviceId !== hit.deviceId || merged[i]!.sessionKey.trim() !== sessionKey || (eventId && merged[i]!.eventId)) continue;
       if (snippetsOverlap(normByIndex[i]!, normSnippet)) {
         merged[i] = mergeTwoContentHits(merged[i]!, hit);
         normByIndex[i] = normalizeSnippetDedupKey(merged[i]!.snippet);

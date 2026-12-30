@@ -9,7 +9,6 @@
  */
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import {
-  Check,
   Eye,
   Grid2x2,
   Layers,
@@ -18,6 +17,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import {
+  STANDARD_PHONE_SKIN_ID,
   cancelPhoneSkinTryOn,
   commitPhoneSkinTryOn,
   phoneSkinStore,
@@ -26,8 +26,10 @@ import {
   setPhoneSkinTryOnHoldOriginal,
   startPhoneSkinTryOn,
   updatePhoneSkinTryOnDraft,
+  usesStandardPhoneFinish,
   type PhoneCharmId,
   type PhoneFrameFinishId,
+  type PhoneSkinCustomization,
   type PhoneWallpaperId,
 } from "../lib/phoneSkinStore";
 import { PhoneSkinScene } from "./PhoneSkinScene";
@@ -73,15 +75,9 @@ export const PhoneDressUpStudio = memo(function PhoneDressUpStudio({
     setPreviewDark(isDark);
   }, [isDark]);
 
-  // Ensure an isolated per-assistant scoped try-on transaction is active for this assistant.
-  useEffect(() => {
-    const cur = phoneSkinStore.get();
-    if (cur.tryOnTargetAssistantId !== assistantId || !cur.tryOnDraft) {
-      const effective = resolveEffectivePhoneSkin(assistantId, cur);
-      startPhoneSkinTryOn(assistantId, effective.id);
-    }
-  }, [assistantId]);
-
+  // Do NOT auto-start a try-on draft on mount: opening Appearance displays the real current
+  // appearance (including native default) and previews only after an active user selection.
+  const isStandardActive = usesStandardPhoneFinish(assistantId, skinState);
   const effectiveSkin = useMemo(
     () => resolveEffectivePhoneSkin(assistantId, skinState),
     [assistantId, skinState],
@@ -93,45 +89,44 @@ export const PhoneDressUpStudio = memo(function PhoneDressUpStudio({
   const hasAssistantOverride = Boolean(
     assistantId in skinState.perAssistantSkinId || assistantId in skinState.perAssistantCustomization,
   );
-  const isHoldingOriginal = skinState.tryOnHoldOriginal;
+  const hasActiveDraft = Boolean(skinState.tryOnTargetAssistantId === assistantId && skinState.tryOnDraft);
+  const isHoldingOriginal = hasActiveDraft && skinState.tryOnHoldOriginal;
 
-  const ensureScopedTryOn = useCallback(() => {
+  const ensureScopedTryOn = useCallback((initialSkinId?: string) => {
     const cur = phoneSkinStore.get();
     if (cur.tryOnTargetAssistantId !== assistantId || !cur.tryOnDraft) {
-      startPhoneSkinTryOn(assistantId, resolveEffectivePhoneSkin(assistantId, cur).id);
+      const savedId = usesStandardPhoneFinish(assistantId, cur)
+        ? STANDARD_PHONE_SKIN_ID
+        : resolveEffectivePhoneSkin(assistantId, cur).id;
+      startPhoneSkinTryOn(assistantId, initialSkinId ?? savedId);
     }
   }, [assistantId]);
 
   const handleSelectSkin = useCallback(
     (skinId: string) => {
-      ensureScopedTryOn();
+      if (isHoldingOriginal) return;
+      ensureScopedTryOn(skinId);
       updatePhoneSkinTryOnDraft({ skinId });
     },
-    [ensureScopedTryOn],
+    [ensureScopedTryOn, isHoldingOriginal],
   );
+
+  // A plain finish stores no accessory data. An explicit part selection starts
+  // a material draft; opening a category alone must not create or save one.
+  const selectPart = useCallback((customization: PhoneSkinCustomization) => {
+    if (isHoldingOriginal || (isStandardActive && customization.charm === "none")) return;
+    ensureScopedTryOn(effectiveSkin.id);
+    updatePhoneSkinTryOnDraft({ skinId: effectiveSkin.id, customization });
+  }, [effectiveSkin.id, ensureScopedTryOn, isHoldingOriginal, isStandardActive]);
 
   const handleSelectWallpaper = useCallback(
-    (wallpaper: PhoneWallpaperId) => {
-      ensureScopedTryOn();
-      updatePhoneSkinTryOnDraft({ customization: { wallpaper } });
-    },
-    [ensureScopedTryOn],
+    (wallpaper: PhoneWallpaperId) => selectPart({ wallpaper }), [selectPart],
   );
-
   const handleSelectFinish = useCallback(
-    (frameFinish: PhoneFrameFinishId) => {
-      ensureScopedTryOn();
-      updatePhoneSkinTryOnDraft({ customization: { frameFinish } });
-    },
-    [ensureScopedTryOn],
+    (frameFinish: PhoneFrameFinishId) => selectPart({ frameFinish }), [selectPart],
   );
-
   const handleSelectCharm = useCallback(
-    (charm: PhoneCharmId) => {
-      ensureScopedTryOn();
-      updatePhoneSkinTryOnDraft({ customization: { charm } });
-    },
-    [ensureScopedTryOn],
+    (charm: PhoneCharmId) => selectPart({ charm }), [selectPart],
   );
 
   const handleToggleDark = useCallback(() => {
@@ -142,49 +137,60 @@ export const PhoneDressUpStudio = memo(function PhoneDressUpStudio({
     setSimulateTick((t) => t + 1);
   }, []);
 
-  const beginHoldOriginal = useCallback(() => {
-    setPhoneSkinTryOnHoldOriginal(true);
-  }, []);
+  const holdOriginal = useCallback((hold: boolean) => {
+    const current = phoneSkinStore.get();
+    if (current.tryOnTargetAssistantId === assistantId && current.tryOnDraft) {
+      setPhoneSkinTryOnHoldOriginal(hold);
+    }
+  }, [assistantId]);
 
-  const endHoldOriginal = useCallback(() => {
-    setPhoneSkinTryOnHoldOriginal(false);
-  }, []);
+  const beginHoldOriginal = useCallback(() => holdOriginal(true), [holdOriginal]);
+  const endHoldOriginal = useCallback(() => holdOriginal(false), [holdOriginal]);
 
   const handleCancel = useCallback(() => {
-    cancelPhoneSkinTryOn();
+    if (phoneSkinStore.get().tryOnTargetAssistantId === assistantId) cancelPhoneSkinTryOn();
     onDone?.();
-  }, [onDone]);
+  }, [assistantId, onDone]);
 
-  const handleApplyAssistant = useCallback(() => {
-    const skinName = effectiveSkin.name;
-    commitPhoneSkinTryOn("assistant");
-    toast(`已为「${assistantName}」专属应用「${skinName}」装扮`);
+  const applyAppearance = useCallback((scope: "assistant" | "global") => {
+    if (isHoldingOriginal) return;
+    // Confirming the current look may deliberately change its scope even
+    // when the user did not select a different swatch first.
+    ensureScopedTryOn();
+    const saved = commitPhoneSkinTryOn(scope);
     onDone?.();
-  }, [assistantName, effectiveSkin.name, onDone, toast]);
-
-  const handleApplyGlobal = useCallback(() => {
-    const skinName = effectiveSkin.name;
-    commitPhoneSkinTryOn("global");
-    toast(`已将「${skinName}」设为全局默认手机装扮`);
-    onDone?.();
-  }, [effectiveSkin.name, onDone, toast]);
+    toast(
+      saved
+        ? (scope === "assistant" ? `已应用到「${assistantName}」` : "已设为默认外观")
+        : "仅本次生效，本地存储已满未能保存，刷新后将恢复原外观",
+      !saved,
+    );
+  }, [assistantName, ensureScopedTryOn, isHoldingOriginal, onDone, toast]);
 
   const handleResetFollow = useCallback(() => {
-    commitPhoneSkinTryOn("follow");
-    toast(`已恢复「${assistantName}」跟随全局默认装扮`);
+    if (isHoldingOriginal) return;
+    const target = phoneSkinStore.get().tryOnTargetAssistantId;
+    if (target !== null && target !== assistantId) return;
+    const saved = commitPhoneSkinTryOn("follow", assistantId);
     onDone?.();
-  }, [assistantName, onDone, toast]);
+    toast(
+      saved
+        ? `已恢复「${assistantName}」跟随全局默认外观`
+        : "仅本次生效，本地存储已满未能保存，刷新后将恢复原设置",
+      !saved,
+    );
+  }, [assistantId, assistantName, isHoldingOriginal, onDone, toast]);
 
   const tabIcon = (id: StudioTabId) => {
     switch (id) {
       case "preset":
-        return <Palette size={11} />;
+        return <Palette size={14} />;
       case "wallpaper":
-        return <Grid2x2 size={11} />;
+        return <Grid2x2 size={14} />;
       case "finish":
-        return <Layers size={11} />;
+        return <Layers size={14} />;
       case "charm":
-        return <Sparkles size={11} />;
+        return <Sparkles size={14} />;
     }
   };
 
@@ -193,7 +199,8 @@ export const PhoneDressUpStudio = memo(function PhoneDressUpStudio({
       {STUDIO_TABS.map((tab) => {
         const active = activeTab === tab.id;
         return (
-          <button
+          <PocketButton
+            variant="ghost"
             key={tab.id}
             type="button"
             role="tab"
@@ -206,7 +213,7 @@ export const PhoneDressUpStudio = memo(function PhoneDressUpStudio({
               {tabIcon(tab.id)}
               <span>{tab.label}</span>
             </span>
-          </button>
+          </PocketButton>
         );
       })}
     </div>
@@ -215,9 +222,12 @@ export const PhoneDressUpStudio = memo(function PhoneDressUpStudio({
   const specimenDeck = (
     <PhoneSpecimenDeck
       activeTab={activeTab}
+      isStandard={isStandardActive}
+      isPreviewing={hasActiveDraft}
+      isHoldingOriginal={isHoldingOriginal}
       effectiveSkin={effectiveSkin}
       effectiveCustom={effectiveCustom}
-      previewDark={previewDark}
+      previewDark={isHoldingOriginal ? isDark : previewDark}
       compact={compact}
       onSelectSkin={handleSelectSkin}
       onSelectWallpaper={handleSelectWallpaper}
@@ -234,7 +244,7 @@ export const PhoneDressUpStudio = memo(function PhoneDressUpStudio({
         <PocketButton
           variant="ghost"
           size="sm"
-          className="psg-tac-btn is-ghost"
+          className="psg-apply is-ghost"
           data-testid="dressup-cancel-btn"
           onClick={handleCancel}
         >
@@ -244,8 +254,9 @@ export const PhoneDressUpStudio = memo(function PhoneDressUpStudio({
           <PocketButton
             variant="ghost"
             size="sm"
-            className="psg-tac-btn is-reset"
+            className="psg-apply is-reset"
             data-testid="dressup-reset-follow-btn"
+            disabled={isHoldingOriginal}
             onClick={handleResetFollow}
           >
             {!compact ? <RotateCcw size={12} /> : null}
@@ -257,9 +268,10 @@ export const PhoneDressUpStudio = memo(function PhoneDressUpStudio({
         <PocketButton
           variant="soft"
           size="sm"
-          className="psg-tac-btn is-soft"
+          className="psg-apply is-soft"
           data-testid="dressup-apply-assistant-btn"
-          onClick={handleApplyAssistant}
+          disabled={isHoldingOriginal}
+          onClick={() => applyAppearance("assistant")}
         >
           {!compact ? <Sparkles size={12} /> : null}
           <span>仅此助理</span>
@@ -267,11 +279,11 @@ export const PhoneDressUpStudio = memo(function PhoneDressUpStudio({
         <PocketButton
           variant="primary"
           size="sm"
-          className="psg-tac-btn is-signal"
+          className="psg-apply is-default"
           data-testid="dressup-apply-global-btn"
-          onClick={handleApplyGlobal}
+          disabled={isHoldingOriginal}
+          onClick={() => applyAppearance("global")}
         >
-          <Check size={12} strokeWidth={2.6} />
           <span>{compact ? "设为默认" : "设为全局默认"}</span>
         </PocketButton>
       </div>
@@ -287,9 +299,11 @@ export const PhoneDressUpStudio = memo(function PhoneDressUpStudio({
       >
         <PhoneDynamicMaterialStage
           activeTab={activeTab}
+          isStandard={isStandardActive}
+          isPreviewing={hasActiveDraft}
           skin={effectiveSkin}
           customization={effectiveCustom}
-          dark={previewDark}
+          dark={isHoldingOriginal ? isDark : previewDark}
           assistantName={assistantName}
           avatarSrc={avatarSrc}
           isHoldingOriginal={isHoldingOriginal}
@@ -321,11 +335,12 @@ export const PhoneDressUpStudio = memo(function PhoneDressUpStudio({
           <div className="psg-studio-beacon-left">
             <span className={`psg-beacon-dot${isHoldingOriginal ? " is-orig" : ""}`} aria-hidden="true" />
             <span className="psg-beacon-label">
-              {isHoldingOriginal ? "原样对比中" : `正在为「${assistantName}」1:1 试穿`}
+              {assistantName}
             </span>
           </div>
-          <button
-            type="button"
+          <PocketButton
+            variant="ghost"
+            disabled={!hasActiveDraft}
             className={`psg-hold-btn${isHoldingOriginal ? " is-pressed" : ""}`}
             data-testid="dressup-hold-original"
             onPointerDown={beginHoldOriginal}
@@ -342,13 +357,13 @@ export const PhoneDressUpStudio = memo(function PhoneDressUpStudio({
           >
             <Eye size={13} />
             <span>按住看原样</span>
-          </button>
+          </PocketButton>
         </div>
 
         <PhoneSkinScene
           skin={effectiveSkin}
           customization={effectiveCustom}
-          dark={previewDark}
+          dark={isHoldingOriginal ? isDark : previewDark}
           assistantName={assistantName}
           avatarSrc={avatarSrc}
           size="stage"
@@ -359,15 +374,13 @@ export const PhoneDressUpStudio = memo(function PhoneDressUpStudio({
       <div className="psg-studio-right">
         <div className="psg-studio-head">
           <div className="psg-studio-head-top">
-            <span className="psg-studio-serial mono">{effectiveSkin.code} // STUDIO</span>
+            <span className="psg-studio-serial">外观</span>
             {hasAssistantOverride ? (
               <PocketBadge tone="mint">此助理专属</PocketBadge>
             ) : (
-              <PocketBadge tone="sky">跟随全局</PocketBadge>
+              <PocketBadge tone="sky">跟随默认</PocketBadge>
             )}
           </div>
-          <h3 className="psg-studio-title">{effectiveSkin.name}</h3>
-          <p className="psg-studio-sub">{effectiveSkin.tagline}</p>
         </div>
 
         <div className="psg-studio-parts">

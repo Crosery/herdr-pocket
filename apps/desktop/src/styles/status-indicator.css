@@ -196,6 +196,23 @@
   animation-delay: 0.36s;
 }
 
+/* Keep visible running indicators alive when the user steps away, without
+   scheduling a redraw for every display frame. The three bars share ticks.
+   Normal cadence resumes on the first input. Hidden/calm rules below still win. */
+@media (prefers-reduced-motion: no-preference) {
+  :root:is([data-user-idle], [data-blurred], [data-window-idle="1"]) .si-eq-bar {
+    --si-beat: 0.2s;
+    animation-duration: 2s;
+    animation-timing-function: steps(5, end);
+  }
+  :root:is([data-user-idle], [data-blurred], [data-window-idle="1"]) .si-eq-bar.b2 {
+    animation-delay: var(--si-beat);
+  }
+  :root:is([data-user-idle], [data-blurred], [data-window-idle="1"]) .si-eq-bar.b3 {
+    animation-delay: calc(2 * var(--si-beat));
+  }
+}
+
 @keyframes si-eq-bounce {
   0%,
   100% {

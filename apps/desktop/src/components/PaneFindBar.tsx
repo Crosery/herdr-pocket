@@ -25,6 +25,7 @@ export interface PaneFindBarProps {
   matchCount: number;
   activeIndex: number;
   error?: string;
+  status?: string;
   onNext: () => void;
   onPrev: () => void;
   onClose: () => void;
@@ -86,6 +87,7 @@ export function PaneFindBar({
   matchCount,
   activeIndex,
   error,
+  status,
   onNext,
   onPrev,
   onClose,
@@ -180,13 +182,13 @@ export function PaneFindBar({
   const hasQuery = query.length > 0;
   const isNoMatches = !hasError && hasQuery && matchCount === 0;
   const clampedActive = matchCount > 0 ? ((activeIndex % matchCount) + matchCount) % matchCount : 0;
-  const countLabel = hasError
+  const countLabel = status ?? (hasError
     ? "正则无效"
     : !hasQuery
       ? ""
       : matchCount === 0
         ? "无结果"
-        : `${clampedActive + 1} / ${matchCount}`;
+        : `${clampedActive + 1} / ${matchCount}`);
 
   const toggleStyle = (active: boolean): CSSProperties =>
     active
@@ -289,7 +291,8 @@ export function PaneFindBar({
         <span
           className="mono"
           data-testid="pane-find-count"
-          title={hasError ? error : undefined}
+          aria-live="polite"
+          title={status ?? (hasError ? error : undefined)}
           style={{
             fontSize: fs(11),
             fontWeight: 600,

@@ -147,7 +147,7 @@ export function MobileSettingsTab({
         : subPane === "experimental"
           ? "实验性功能"
           : subPane === "assistant"
-            ? (assistantTab === "memories" ? "小羊记忆" : "小羊助理设置")
+            ? (assistantTab === "memories" ? "全部助理记忆" : "小羊助理设置")
             : subPane === "extensions"
               ? "扩展市场"
               : subPane === "display"
@@ -181,14 +181,15 @@ export function MobileSettingsTab({
           {subPane === "display" ? (
             <div className="mp-card stack" style={{ gap: 14 }}>
               <div>
-                <div style={{ fontWeight: 700, fontSize: fs(13.5), marginBottom: 8 }}>文字大小</div>
+                <div style={{ fontWeight: 700, fontSize: fs(13.5), marginBottom: 8 }}>文字大小 · {Math.round(textScale * 100)}%</div>
                 <div className="mp-scale-grid">
                   {SCALES.map((sc) => {
-                    const active = Math.abs(textScale - sc.value) < 0.04;
+                    const active = Math.abs(textScale - sc.value) < Number.EPSILON;
                     return (
                       <button
                         key={sc.value}
                         type="button"
+                        aria-pressed={active}
                         className={`mp-scale-tile${active ? " active" : ""}`}
                         onClick={() => updateSettings({ textScale: sc.value })}
                       >
@@ -240,7 +241,7 @@ export function MobileSettingsTab({
 
   const dotColor = link === "online" ? "var(--mint-text)" : link === "connecting" ? "var(--mp-lavender)" : "var(--mp-error)";
   const serverMode = classifyServerMode(server);
-  const scaleLabel = SCALES.find((sc) => Math.abs(textScale - sc.value) < 0.04)?.label ?? "标准";
+  const scaleLabel = SCALES.find(sc => sc.value === textScale)?.label ?? Math.round(textScale * 100) + "%";
   const portalLabel = PORTAL_MODES.find((m) => m.value === portalDisplayMode)?.label ?? "默认收起";
 
   return (

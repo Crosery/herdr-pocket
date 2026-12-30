@@ -375,18 +375,18 @@
 .ctv-ds-ic[data-icon-kind="click"] { color: #e11d48; background: rgba(225, 29, 72, 0.1); }
 .ctv-ds-ic[data-icon-kind="wait"] { color: #d97706; background: rgba(217, 119, 6, 0.11); }
 .ctv-ds-ic[data-icon-kind="input"] { color: #7c3aed; background: rgba(124, 58, 237, 0.1); }
-.ctv-ds-ic[data-icon-kind="scroll"] { color: #0d9488; background: rgba(13, 148, 136, 0.1); }
+.ctv-ds-ic[data-icon-kind="scroll"] { color: #a13371; background: #fcecf5; }
 .ctv-ds-ic[data-icon-kind="inspect"] { color: #2563eb; background: rgba(37, 99, 235, 0.1); }
 .ctv-ds-ic[data-icon-kind="tabs"] { color: #4f46e5; background: rgba(79, 70, 229, 0.1); }
 .ctv-ds-ic[data-icon-kind="network"] { color: #0891b2; background: rgba(8, 145, 178, 0.1); }
 .ctv-ds-ic[data-icon-kind="web"] { color: #0284c7; background: rgba(2, 132, 199, 0.1); }
-.ctv-ds-ic[data-icon-kind="shell"] { color: #059669; background: rgba(5, 150, 105, 0.1); }
+.ctv-ds-ic[data-icon-kind="shell"] { color: #294c9a; background: #edf2ff; }
 .ctv-ds-ic[data-icon-kind="read"] { color: #475569; background: rgba(71, 85, 105, 0.1); }
 .ctv-ds-ic[data-icon-kind="edit"] { color: #c2410c; background: rgba(194, 65, 12, 0.1); }
 .ctv-ds-ic[data-icon-kind="search"] { color: #0369a1; background: rgba(3, 105, 161, 0.1); }
 .ctv-ds-ic[data-icon-kind="thinking"] { color: var(--ctv-faint); background: transparent; }
 .ctv-ds-ic[data-icon-kind="memory"] { color: #db2777; background: rgba(219, 39, 119, 0.1); }
-.ctv-ds-ic[data-icon-kind="schedule"] { color: #0d9488; background: rgba(13, 148, 136, 0.1); }
+.ctv-ds-ic[data-icon-kind="schedule"] { color: #a13371; background: #fcecf5; }
 .ctv-ds-ic[data-icon-kind="social"] { color: #ec4899; background: rgba(236, 72, 153, 0.11); }
 .ctv-ds-ic[data-icon-kind="subagent"] { color: #4f46e5; background: rgba(79, 70, 229, 0.1); }
 .ctv-ds-ic[data-icon-kind="cancel"] { color: #dc2626; background: rgba(220, 38, 38, 0.1); }
@@ -397,13 +397,13 @@
 :root[data-theme="dark"] .ctv-ds-ic[data-icon-kind="wait"] { color: #fbbf24; background: rgba(251, 191, 36, 0.15); }
 :root[data-theme="dark"] .ctv-ds-ic[data-icon-kind="input"] { color: #a78bfa; background: rgba(167, 139, 250, 0.15); }
 :root[data-theme="dark"] .ctv-ds-ic[data-icon-kind="scroll"],
-:root[data-theme="dark"] .ctv-ds-ic[data-icon-kind="schedule"] { color: #2dd4bf; background: rgba(45, 212, 191, 0.14); }
+:root[data-theme="dark"] .ctv-ds-ic[data-icon-kind="schedule"] { color: #f9b4da; background: #41293e; }
 :root[data-theme="dark"] .ctv-ds-ic[data-icon-kind="inspect"],
 :root[data-theme="dark"] .ctv-ds-ic[data-icon-kind="search"] { color: #60a5fa; background: rgba(96, 165, 250, 0.14); }
 :root[data-theme="dark"] .ctv-ds-ic[data-icon-kind="tabs"],
 :root[data-theme="dark"] .ctv-ds-ic[data-icon-kind="subagent"] { color: #818cf8; background: rgba(129, 140, 248, 0.15); }
 :root[data-theme="dark"] .ctv-ds-ic[data-icon-kind="network"] { color: #22d3ee; background: rgba(34, 211, 238, 0.14); }
-:root[data-theme="dark"] .ctv-ds-ic[data-icon-kind="shell"] { color: #34d399; background: rgba(52, 211, 153, 0.14); }
+:root[data-theme="dark"] .ctv-ds-ic[data-icon-kind="shell"] { color: #abc5ff; background: #232f4b; }
 :root[data-theme="dark"] .ctv-ds-ic[data-icon-kind="read"] { color: #cbd5e1; background: rgba(148, 163, 184, 0.16); }
 :root[data-theme="dark"] .ctv-ds-ic[data-icon-kind="edit"] { color: #fb923c; background: rgba(251, 146, 60, 0.15); }
 :root[data-theme="dark"] .ctv-ds-ic[data-icon-kind="thinking"] { color: var(--ctv-faint); background: transparent; }
@@ -567,26 +567,14 @@
   }
 }
 
+/* Only separate elapsed time from the disclosure chevron. The heading already
+   names the action, so the row and the clock don't need extra motion. */
 .ctv-ds-row-live-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: var(--ctv-faint);
+  width: 1px;
+  height: 0.86em;
+  background: var(--line);
   flex: none;
   contain: layout paint style;
-  animation: ctvLivePulse 1.8s ease-in-out infinite;
-}
-
-@keyframes ctvLivePulse {
-  0%,
-  100% {
-    opacity: 0.38;
-    transform: scale(0.88);
-  }
-  50% {
-    opacity: 1;
-    transform: scale(1.1);
-  }
 }
 
 /* Inline expanded step body inside compact stream viewport */
@@ -782,20 +770,6 @@
   color: var(--ctv-muted);
   flex: 1 1 auto;
   min-width: 0;
-}
-
-.ctv-ds-footer.is-live .ctv-ds-footer-ic {
-  animation: ctvPhasePulse 2.2s ease-in-out infinite;
-}
-
-@keyframes ctvPhasePulse {
-  0%,
-  100% {
-    opacity: 0.65;
-  }
-  50% {
-    opacity: 1;
-  }
 }
 
 /* ── Minimal grouped rail mode (`mode-t3`) ─────────────────────── */
@@ -1048,15 +1022,6 @@ html[data-platform="linux-webkit"] .ctv-shimmer-hi {
   animation: none !important;
 }
 
-html[data-platform="linux-webkit"] .ctv-ds-row-live-dot {
-  animation: ctvLivePulse 2.4s steps(4, end) infinite;
-}
-
-html[data-platform="linux-webkit"] .ctv-ds-footer.is-live .ctv-ds-footer-ic {
-  animation: ctvPhasePulse 2.6s steps(4, end) infinite;
-}
-
-/* ── Pause All Trace Animations Under Idle / Hidden / Blur / Inactive / Reduced Motion ── */
 :root[data-window-inactive="true"] .ctv-shimmer-decor,
 :root[data-app-focused="false"] .ctv-shimmer-decor,
 :root[data-window-hidden="1"] .ctv-shimmer-decor,
@@ -1070,54 +1035,34 @@ html[data-platform="linux-webkit"] .ctv-ds-footer.is-live .ctv-ds-footer-ic {
   display: none !important;
 }
 
-:root[data-window-inactive="true"] .ctv-ds-row-live-dot,
-:root[data-window-inactive="true"] .ctv-ds-footer.is-live .ctv-ds-footer-ic,
 :root[data-window-inactive="true"] .ctv-shimmer-sweep,
 :root[data-window-inactive="true"] .ctv-shimmer-hi,
 :root[data-window-inactive="true"] .is-shimmer,
-:root[data-app-focused="false"] .ctv-ds-row-live-dot,
-:root[data-app-focused="false"] .ctv-ds-footer.is-live .ctv-ds-footer-ic,
 :root[data-app-focused="false"] .ctv-shimmer-sweep,
 html[data-app-focused="false"] .ctv-shimmer-sweep,
 :root[data-app-focused="false"] .ctv-shimmer-hi,
 :root[data-app-focused="false"] .is-shimmer,
-:root[data-window-hidden="1"] .ctv-ds-row-live-dot,
-:root[data-window-hidden="1"] .ctv-ds-footer.is-live .ctv-ds-footer-ic,
 :root[data-window-hidden="1"] .ctv-shimmer-sweep,
 :root[data-window-hidden="1"] .ctv-shimmer-hi,
 :root[data-window-hidden="1"] .is-shimmer,
-:root[data-window-idle="1"] .ctv-ds-row-live-dot,
-:root[data-window-idle="1"] .ctv-ds-footer.is-live .ctv-ds-footer-ic,
 :root[data-window-idle="1"] .ctv-shimmer-sweep,
 :root[data-window-idle="1"] .ctv-shimmer-hi,
 :root[data-window-idle="1"] .is-shimmer,
-:root[data-idle] .ctv-ds-row-live-dot,
-:root[data-idle] .ctv-ds-footer.is-live .ctv-ds-footer-ic,
 :root[data-idle] .ctv-shimmer-sweep,
 :root[data-idle] .ctv-shimmer-hi,
 :root[data-idle] .is-shimmer,
-:root[data-calm] .ctv-ds-row-live-dot,
-:root[data-calm] .ctv-ds-footer.is-live .ctv-ds-footer-ic,
 :root[data-calm] .ctv-shimmer-sweep,
 :root[data-calm] .ctv-shimmer-hi,
 :root[data-calm] .is-shimmer,
-:root[data-blurred] .ctv-ds-row-live-dot,
-:root[data-blurred] .ctv-ds-footer.is-live .ctv-ds-footer-ic,
 :root[data-blurred] .ctv-shimmer-sweep,
 :root[data-blurred] .ctv-shimmer-hi,
 :root[data-blurred] .is-shimmer,
-:root[data-user-idle] .ctv-ds-row-live-dot,
-:root[data-user-idle] .ctv-ds-footer.is-live .ctv-ds-footer-ic,
 :root[data-user-idle] .ctv-shimmer-sweep,
 :root[data-user-idle] .ctv-shimmer-hi,
 :root[data-user-idle] .is-shimmer,
-.chat-pane-layer.is-hidden .ctv-ds-row-live-dot,
-.chat-pane-layer.is-hidden .ctv-ds-footer.is-live .ctv-ds-footer-ic,
 .chat-pane-layer.is-hidden .ctv-shimmer-sweep,
 .chat-pane-layer.is-hidden .ctv-shimmer-hi,
 .chat-pane-layer.is-hidden .is-shimmer,
-.v3-tab-layer.is-hidden .ctv-ds-row-live-dot,
-.v3-tab-layer.is-hidden .ctv-ds-footer.is-live .ctv-ds-footer-ic,
 .v3-tab-layer.is-hidden .ctv-shimmer-sweep,
 .v3-tab-layer.is-hidden .ctv-shimmer-hi,
 .v3-tab-layer.is-hidden .is-shimmer {
@@ -1130,8 +1075,6 @@ html[data-app-focused="false"] .ctv-shimmer-sweep,
     display: none !important;
   }
 
-  .ctv-ds-row-live-dot,
-  .ctv-ds-footer.is-live .ctv-ds-footer-ic,
   .ctv-shimmer-sweep,
   .ctv-shimmer-hi,
   .is-shimmer {

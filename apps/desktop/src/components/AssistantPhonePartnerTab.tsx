@@ -5,6 +5,7 @@ import {
   Contact,
   KeyRound,
   Handshake,
+  Pin,
   Ticket,
   NotebookTabs,
   Plus,
@@ -32,7 +33,7 @@ import {
   resolveTeaAvatarSrc,
   resolveTeaSelfAvatarSrc,
   resolveTeaSelfName,
-  selectPinnedTeaPeers,
+
   sendTeaMessage,
   teaHouseStore,
 } from "../lib/teaHouse";
@@ -50,6 +51,8 @@ import { settingsStore } from "../lib/store";
 import { continuesPartner, RadioDispatch } from "./RadioDispatch";
 import { TeaAccountEditor } from "./TeaHouseSurface";
 import { PocketButton, PocketCheckbox, PocketIconButton, PocketInput, useToast } from "./PocketUI";
+
+import "../styles/phone-contacts.css";
 
 const matches = (p: TeaPeerView, q: string) =>
   [p.displayName, p.statusText, p.bio, ...(p.specialties ?? [])]
@@ -290,6 +293,8 @@ function PartnerRoom({ room }: { room: TeaRoomSummary }) {
 }
 
 function AddPartner() {
+  const [incoming, setIncoming] = useState(false);
+  const self = teaHouseStore.use(s => s.identity);
   const [value, setValue] = useState("");
   const file = useRef<HTMLInputElement>(null);
   const toast = useToast();
@@ -307,23 +312,27 @@ function AddPartner() {
     }
   };
   return (
-    <section className="ap-page rd-panel">
+    <section className="ap-page rd-panel ap-partner-create">
       <PageBar title="添加伙伴" />
+      <nav className="ap-inbox-filter" aria-label="添加方式">
+        <PocketButton variant="ghost" aria-pressed={!incoming}
+          onClick={() => setIncoming(false)}>邀请对方</PocketButton>
+        <PocketButton variant="ghost" aria-pressed={incoming} data-testid="phone-receive-invite"
+          onClick={() => setIncoming(true)}>收到邀请</PocketButton>
+      </nav>
       <div className="ap-page-scroll">
-        <PocketButton variant="ghost"
-          type="button"
-          className="ap-ticket rd-pass"
-          data-testid="phone-new-invite"
-          disabled={busy}
-          onClick={() => void run(() => openTeaInviteModal("dm"))}
-        >
-          <img src={resolveTeaSelfAvatarSrc()} alt="" />
-          <span className="ap-bridge" />
-          <Handshake size={30} />
-          <strong>送出我的名片</strong>
-          <small><Ticket size={14} />生成一次性邀请 · 展示二维码</small>
-        </PocketButton>
-        <div className="ap-kicker">收到邀请</div>
+        {!incoming ? (
+          <div className="ap-card-owner">
+            <img className="ap-face" src={resolveTeaSelfAvatarSrc()} alt="" />
+            <strong>{resolveTeaSelfName(self)}</strong>
+            <small>对方会看到这张伙伴名片</small>
+            <PocketButton variant="primary" type="button" data-testid="phone-new-invite"
+              disabled={busy} onClick={() => void run(() => openTeaInviteModal("dm"))}>
+              <QrCode size={16} />{busy ? "生成中…" : "出示二维码或复制链接"}
+            </PocketButton>
+          </div>
+        ) : (
+          <div className="ap-incoming-form">
         <PocketInput
           aria-label="伙伴邀请链接"
           placeholder="粘贴邀请链接"
@@ -361,6 +370,8 @@ function AddPartner() {
               });
           }}
         />
+          </div>
+        )}
         {demo && (
           <PocketButton
             size="sm"
@@ -600,10 +611,11 @@ export function AssistantPhonePartnerTab() {
       </section>
     );
   }
-  const visiblePeers = groups ? [] : peers.filter((p) => matches(p, query));
+  const visiblePeers = groups ? [] : peers.filter((p) => matches(p, query))
+    .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)));
   const profile = (p: TeaPeerView) => openPartnerPage({ kind: "profile", id: p.peerIdentityId });
   return (
-    <section className="ap-page rd-panel" data-testid="assistant-phone-partners">
+    <section className="ap-page rd-panel ap-directory" data-testid="assistant-phone-partners">
       <div className="ap-page-head">
         <NotebookTabs size={16}/><strong>我的伙伴</strong>
         <PocketIconButton size="sm" aria-label="设备与同步" onClick={() => setTeaE2eeModalOpen(true)}>
@@ -628,7 +640,7 @@ export function AssistantPhonePartnerTab() {
       </div>
       <div className="ap-page-scroll">
         <PocketButton variant="ghost"
-          className="ap-line ap-profile"
+          className="ap-line ap-directory-self"
           type="button"
           data-testid="phone-self-card"
           onClick={() => openPartnerPage({ kind: "self" })}
@@ -636,25 +648,17 @@ export function AssistantPhonePartnerTab() {
           <img className="ap-face" src={resolveTeaSelfAvatarSrc()} alt="" />
           <span className="ap-line-copy">
             <strong className="truncate">{resolveTeaSelfName(state.identity)}</strong>
-            <small>我的名片 · 共用身份</small>
+            <small>我的伙伴名片</small>
           </span>
           <ChevronRight size={15} />
         </PocketButton>
-        <div className="ap-picked rd-film">
-          {selectPinnedTeaPeers(peers).map((p) => (
-            <PocketButton variant="ghost" key={p.peerIdentityId} title={p.displayName} onClick={() => profile(p)}>
-              <img src={resolveTeaAvatarSrc(p.avatarId)} alt={p.displayName} />
-              <span className="truncate" aria-hidden>{p.displayName}</span>
-            </PocketButton>
-          ))}
-        </div>
         <PocketInput
           aria-label="搜索伙伴"
           value={query}
           placeholder="查找伙伴或群聊"
           onChange={(e) => setQuery(e.target.value)}
         />
-        <div className="ap-button-pair rd-index">
+        <div className="ap-button-pair ap-directory-view">
           {[false, true].map((g) => (
             <PocketButton size="sm" variant="ghost" key={String(g)} aria-pressed={groups === g} onClick={() => setGroups(g)}>
               {g ? "群聊" : "好友"}
@@ -677,6 +681,7 @@ export function AssistantPhonePartnerTab() {
                 <strong className="truncate">{p.displayName}</strong>
                 <small className="truncate">{p.statusText || p.specialties?.join(" · ") || "伙伴"}</small>
               </span>
+              {p.pinned && <Pin size={13} aria-label="已置顶" />}
               <ChevronRight size={14} />
             </PocketButton>
           ))

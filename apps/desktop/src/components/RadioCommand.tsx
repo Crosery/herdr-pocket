@@ -52,7 +52,7 @@ export function useRadioSummary(connectors?: AssistantConnectorConfig[]) {
   return { bulletin, accounts, selected: mainOpen ? sourceFocus : null };
 }
 
-export const RadioPartnersKey = memo(function RadioPartnersKey() {
+export const RadioPartnersKey = memo(function RadioPartnersKey({ onOpenPartners }: { onOpenPartners?: () => void } = {}) {
   const ready = teaHouseStore.use(s => s.ready && !s.vaultLocked && !!s.identity);
   const locked = teaHouseStore.use(s => s.vaultLocked);
   const peers = teaHouseStore.use(s => ready ? s.peers : null);
@@ -63,7 +63,7 @@ export const RadioPartnersKey = memo(function RadioPartnersKey() {
   const photos = peers ? selectPinnedTeaPeers(peers, selfId) : [];
   return (
     <PocketButton variant="ghost" className="rc-key rc-partners" data-testid="dot-teahouse-row"
-      aria-current={shown && partners ? "page" : undefined} onClick={() => launchPhoneSection("partners")}>
+      aria-current={shown && partners ? "page" : undefined} onClick={() => (onOpenPartners ? onOpenPartners() : undefined)}>
       {locked ? <LockKeyhole {...PROFILE_ICON} /> : <Users {...PROFILE_ICON} />}
       <span className="rc-partners-caption">
         <strong>伙伴</strong>

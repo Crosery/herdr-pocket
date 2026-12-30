@@ -18,7 +18,7 @@ import {
 } from "@herdr-pocket/protocol";
 import { createStore, settingsStore, updateSettings } from "./store";
 import { native, onNativeEvent, type ConfigFileInfo } from "./native";
-import { logger } from "./log";
+import { logger, setLogUploadEnabled } from "./log";
 
 const LOCAL_KEY = "herdr-pocket-client-config";
 
@@ -55,6 +55,7 @@ function applyFile(file: ConfigFileInfo | null, fromNative: boolean): void {
     error: file?.error ?? null,
     native: fromNative,
   });
+  setLogUploadEnabled(parsed.config.logging.upload);
   // Keys the existing UI state mirrors (see syncSettingsToFile for the other direction).
   const s = settingsStore.get();
   const g = parsed.config.general;
@@ -197,6 +198,10 @@ async function ensureDesktopExperimentalHrpSkill(cfg: ClientConfig): Promise<voi
 export async function startClientConfig(): Promise<void> {
   if (started) return;
   started = true;
+  if (typeof __POCKET_TRIAL_ISOLATED__ !== "undefined" && __POCKET_TRIAL_ISOLATED__) {
+    applyFile(readLocal(), false);
+    return;
+  }
   settingsStore.subscribe(syncSettingsToFile);
   try {
     const loaded = await native.configLoad();

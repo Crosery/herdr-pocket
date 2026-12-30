@@ -23,13 +23,22 @@ import * as Tooltip from "@radix-ui/react-tooltip";
 import { AlertCircle, Check, CheckCircle2, ChevronDown, PhoneOff, X } from "lucide-react";
 import { XiaoyangOrb, type MascotMood } from "./MascotAndVendor";
 import { recordControlChange } from "../lib/actionTelemetry";
+import { acquireAssistantWatchPause } from "../lib/assistant";
 import { logger } from "../lib/log";
 import { getCurrentPageContext, popL3Surface, pushL3Surface } from "../lib/pageTelemetry";
 import { createStore } from "../lib/store";
-import { overlayStore } from "../lib/overlayStore";
+import {
+  dismissTransientToasts,
+  modalStackStore,
+  overlayStore,
+  registerOpenModal,
+  subscribeTransientToastDismiss,
+  unregisterOpenModal,
+  type ModalStackState,
+} from "../lib/overlayStore";
 
 /** How many dialogs are open: native layers drawn over the page (the embedded browser) hide meanwhile. */
-export { overlayStore };
+export { dismissTransientToasts, modalStackStore, overlayStore, registerOpenModal, unregisterOpenModal, type ModalStackState };
 
 /**
  * Overlay depth inherited by children inside an active `<PocketModal>` (0 outside any modal,
@@ -42,33 +51,9 @@ export const ModalOverlayDepthContext = createContext<number>(0);
 const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 /**
- * Global exclusive single-modal stack: tracks all open modals (`PocketModal` + `SettingsFrame`)
- * so at most ONE modal backdrop and ONE modal card can ever be visible at the same time.
- * Underlying modals stay mounted (zero state loss) with `.pk-modal-suspended` / `data-modal-suspended="true"`
- * and seamlessly reappear when the top modal closes.
+ * Global exclusive single-modal stack helpers (`modalStackStore`, `registerOpenModal`,
+ * `unregisterOpenModal`) live in `../lib/overlayStore` and are re-exported above.
  */
-export interface ModalStackState {
-  stack: string[];
-}
-
-export const modalStackStore = createStore<ModalStackState>({ stack: [] });
-
-export function registerOpenModal(id: string): void {
-  if (!id) return;
-  modalStackStore.set((prev) => {
-    if (prev.stack.length > 0 && prev.stack[prev.stack.length - 1] === id) return prev;
-    const filtered = prev.stack.filter((entry) => entry !== id);
-    return { stack: [...filtered, id] };
-  });
-}
-
-export function unregisterOpenModal(id: string): void {
-  if (!id) return;
-  modalStackStore.set((prev) => {
-    if (!prev.stack.includes(id)) return prev;
-    return { stack: prev.stack.filter((entry) => entry !== id) };
-  });
-}
 
 export function isTopModalId(stack: readonly string[], id: string): boolean {
   return stack.length > 0 && stack[stack.length - 1] === id;
@@ -113,15 +98,26 @@ const ToastCtx = createContext<(msg: string, opts?: ToastOptions | boolean) => v
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [list, setList] = useState<ToastEntry[]>([]);
   const [activeAction, setActiveAction] = useState<{ toastId: number; action: ToastAction } | null>(null);
+  const activeActionRef = useRef<{ toastId: number; action: ToastAction } | null>(null);
+  activeActionRef.current = activeAction;
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const topBanner = topBannerVisibilityStore.use((s) => s);
+  const hasOpenOverlay = overlayStore.use((s) => s.open > 0);
+  const hasOpenModal = modalStackStore.use((s) => s.stack.length > 0);
+  const dodgeOverlay = hasOpenOverlay || hasOpenModal;
 
   useEffect(() => {
+    const unsub = subscribeTransientToastDismiss(() => {
+      setList((prev) => {
+        const kept = prev.filter((t) => t.tone === "error" || t.tone === "warning" || activeActionRef.current?.toastId === t.id);
+        if (kept.length === prev.length) return prev;
+        if (kept.length === 0 && timerRef.current !== null) { clearTimeout(timerRef.current); timerRef.current = null; }
+        return kept;
+      });
+    });
     return () => {
-      if (timerRef.current !== null) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
+      unsub();
+      if (timerRef.current !== null) { clearTimeout(timerRef.current); timerRef.current = null; }
     };
   }, []);
 
@@ -147,13 +143,13 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     [],
   );
 
-  const viewportCls = `toast-viewport pk-toast-hud${topBanner.active ? " has-top-banner" : ""}${topBanner.active && topBanner.assistantMode ? " is-assistant-banner" : ""}`;
+  const viewportCls = `toast-viewport pk-toast-hud${dodgeOverlay ? " has-open-overlay" : ""}${topBanner.active ? " has-top-banner" : ""}${topBanner.active && topBanner.assistantMode ? " is-assistant-banner" : ""}`;
 
   return (
     <Tooltip.Provider delayDuration={240}>
       <ToastCtx.Provider value={push}>
         {children}
-        <div className={viewportCls} aria-live="polite">
+        <div className={viewportCls} data-toast-placement={dodgeOverlay ? "top-overlay" : "default"} aria-live="polite">
           {list.map((t) => {
             const toastAction = activeAction && activeAction.toastId === t.id ? activeAction.action : null;
             return (
@@ -598,11 +594,13 @@ export function PocketModal({
     // A sheet already lives inside its parent surface. Suspending the parent
     // would also hide the sheet and disable its only return path.
     if (!embedded) registerOpenModal(modalId);
+    const releaseWatchPause = !embedded ? acquireAssistantWatchPause() : null;
     overlayStore.set((p) => ({ open: p.open + 1 }));
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("pocket:close-popovers", { detail: "modal" }));
     }
     return () => {
+      releaseWatchPause?.();
       if (!embedded) unregisterOpenModal(modalId);
       overlayStore.set((p) => ({ open: Math.max(0, p.open - 1) }));
     };

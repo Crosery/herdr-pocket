@@ -78,7 +78,7 @@ export function resolveTimelineTurn(rows: readonly ChatRow[], clock: TurnClock =
 
 /** A passive notice is not a second turn. Never re-activate older drafts from
  * their own stale streaming flags when a later answer or user is already present. */
-export function resolveAssistantTurn(items: readonly AssistantItem[], busy: boolean) {
+export function resolveAssistantTurn(items: readonly AssistantItem[], busy: boolean, afterNotice = false) {
   let owner: AssistantItem | null = null;
   let startedAt: number | undefined;
   let checkedAnswer = false;
@@ -91,8 +91,8 @@ export function resolveAssistantTurn(items: readonly AssistantItem[], busy: bool
     checkedAnswer = true;
     if (resolveIsAssistantTurnActive(item, {
       busy: busy || item.thinkingStreaming,
-      isLatestPendingAssistantItem: i === items.length - 1 || Boolean(item.thinkingStreaming),
+      isLatestPendingAssistantItem: (!afterNotice && i === items.length - 1) || Boolean(item.thinkingStreaming),
     })) owner = item;
   }
-  return { owner, startedAt, standalone: !owner && shouldRenderStandaloneThinkingOrb(items, busy) };
+  return { owner, startedAt, standalone: !owner && ((afterNotice && busy) || shouldRenderStandaloneThinkingOrb(items, busy)) };
 }

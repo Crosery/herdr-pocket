@@ -1,3 +1,4 @@
+import type { AgentSearchHit } from "@herdr-pocket/protocol";
 /**
  * Fast, allocation-lean fzf-v2-grade fuzzy scorer, multi-token field ranker,
  * UTF-16 surrogate-safe highlight/snippet extractor, and <2ms in-memory
@@ -958,6 +959,7 @@ export function splitHighlightSegments(text: string, positions: readonly number[
 export interface MatchedSnippet {
   snippet: string;
   positions: number[];
+  snippetOrigin?: number;
 }
 
 function snapStartSafe(text: string, index: number): number {
@@ -1189,12 +1191,10 @@ export function extractMatchedSnippet(
       }
     }
   }
-
   const mappedPositions = [...posSet]
     .filter((p) => p >= 0 && p < snippet.length)
     .sort((a, b) => a - b);
-
-  return { snippet, positions: mappedPositions };
+  return { snippet, positions: mappedPositions, snippetOrigin: winStart - prefix.length };
 }
 
 /**
@@ -1263,20 +1263,14 @@ export interface CachedSessionSearchEntry {
   events: readonly CachedSessionEventLike[];
 }
 
-export interface CachedConversationHit {
+export interface CachedConversationHit extends AgentSearchHit {
   id: string;
-  agentKey?: string;
-  deviceId: string;
   deviceLabel: string;
   isLocal: boolean;
-  sessionKey: string;
   harness: string;
   title: string;
   spaceName?: string | null;
   cwd?: string;
-  eventId?: string;
-  eventKind?: string;
-  snippet: string;
   snippetPositions: number[];
   ts?: number;
   score: number;
@@ -1434,7 +1428,7 @@ export function searchCachedConversations(
       const weightedScore = Math.round(totalTokenScore * eventKindWeight(ev.kind) * 100) / 100;
       const eventId = ev.id && ev.id.trim() ? ev.id.trim() : undefined;
       results.push({
-        id: `cache:${entry.sessionKey}:${eventId ?? idx}`,
+        id: `cache:${entry.deviceId}:${entry.sessionKey}:${eventId ?? idx}`,
         agentKey: entry.agentKey,
         deviceId: entry.deviceId,
         deviceLabel: entry.deviceLabel,
@@ -1448,6 +1442,7 @@ export function searchCachedConversations(
         eventKind: ev.kind,
         snippet: extracted.snippet,
         snippetPositions: extracted.positions,
+        snippetOrigin: extracted.snippetOrigin,
         ts: ev.ts,
         score: weightedScore,
         source: "cache",

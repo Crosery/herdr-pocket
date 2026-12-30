@@ -1,19 +1,21 @@
-import { Contact, MessageCircle, Newspaper, Rss, Users, X } from "lucide-react";
+import { useState } from "react";
+import { Contact, MessageCircle, Newspaper, Rss, SlidersHorizontal, Users, X } from "lucide-react";
 import {
   channelLabelOf,
   liveStageStatusText,
   type AssistantPhoneLiveActivity,
   type AssistantPhoneThread,
 } from "../lib/assistantPhoneState";
+import type { PhoneTeamContact } from "@herdr-pocket/protocol";
 import type { InboxRow } from "../lib/phoneInbox";
 import type { InboxFilter } from "../lib/phoneNavigation";
 import { formatTeaClock, resolveTeaAvatarSrc } from "../lib/teaHouse";
 import { PhoneInboxEmpty, type EmptySources } from "./PhoneInboxEmpty";
-import { PocketButton } from "./PocketUI";
+import { PocketButton, PocketIconButton } from "./PocketUI";
 import { SocialBrandIcon } from "./SocialBrandIcons";
 
 const filters: ReadonlyArray<[InboxFilter, string]> = [
-  ["all", "全部"], ["partners", "伙伴"], ["social", "外部应用"], ["updates", "动态"],
+  ["all", "全部"], ["team", "助理"], ["partners", "伙伴"], ["social", "外部应用"],
 ];
 
 export function PhoneInboxFilters({ filter, partners, accountName, onFilter }: {
@@ -22,23 +24,55 @@ export function PhoneInboxFilters({ filter, partners, accountName, onFilter }: {
   accountName?: string;
   onFilter: (filter: InboxFilter) => void;
 }) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const visibleFilters = filters.filter(([key]) => partners || key !== "partners");
+  const activeLabel = visibleFilters.find(([key]) => key === filter)?.[1] ?? "全部";
   return (
-    <>
-      <nav className="ap-inbox-filter" aria-label="筛选消息">
-        {filters.map(([key, label]) => (partners || key !== "partners") && (
-          <PocketButton key={key} variant="ghost" aria-pressed={filter === key}
-            data-testid={"phone-filter-" + key} onClick={() => onFilter(key)}>
-            {label}
+    <div className="ap-inbox-filter-single" style={{ position: "relative", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, padding: "4px 10px 2px" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+        <span className="faint" style={{ fontSize: 12, fontWeight: 600 }} data-testid="phone-active-filter-label">
+          {filter === "all" ? "全部消息" : `${activeLabel}消息`}
+        </span>
+        {accountName ? (
+          <PocketButton variant="ghost" className="ap-inbox-choice" data-testid="phone-clear-account"
+            aria-label={"取消账号筛选：" + accountName} onClick={() => onFilter("social")}>
+            <span className="truncate">{accountName}</span><X size={13} aria-hidden />
           </PocketButton>
-        ))}
-      </nav>
-      {accountName && (
-        <PocketButton variant="ghost" className="ap-inbox-choice" data-testid="phone-clear-account"
-          aria-label={"取消账号筛选：" + accountName} onClick={() => onFilter("social")}>
-          <span className="truncate">{accountName}</span><X size={13} aria-hidden />
-        </PocketButton>
-      )}
-    </>
+        ) : null}
+      </div>
+      <PocketIconButton
+        size="sm"
+        aria-label="筛选消息分类"
+        title="筛选消息"
+        aria-expanded={menuOpen}
+        active={menuOpen || filter !== "all"}
+        data-testid="phone-filter-toggle"
+        onClick={() => setMenuOpen((v) => !v)}
+      >
+        <SlidersHorizontal size={14} />
+      </PocketIconButton>
+      {menuOpen ? (
+        <nav
+          className="ap-inbox-filter-popover"
+          aria-label="筛选消息"
+          data-testid="phone-filter-popover"
+          style={{
+            position: "absolute", right: 10, top: "100%", zIndex: 30, marginTop: 4,
+            display: "flex", flexDirection: "column", gap: 2, padding: 4, minWidth: 112,
+            borderRadius: 10, background: "var(--surface)", border: "1px solid var(--divider)", boxShadow: "var(--shadow-md)",
+          }}
+        >
+          {visibleFilters.map(([key, label]) => (
+            <PocketButton key={key} variant="ghost" size="sm" aria-pressed={filter === key}
+              data-testid={"phone-filter-" + key}
+              style={{ justifyContent: "flex-start" }}
+              onClick={() => { onFilter(key); setMenuOpen(false); }}>
+              {label}
+            </PocketButton>
+          ))}
+        </nav>
+      ) : null}
+    </div>
   );
 }
 
@@ -46,7 +80,12 @@ function threadLabel(thread: AssistantPhoneThread, live: string, name: string) {
   if (live) return live;
   if (thread.takenOver || thread.status === "taken_over") return "已接管";
   if (thread.status === "pending_approval") return "等你确认";
-  if (thread.status === "replied") return name + "已回复";
+  const latest = thread.messages[thread.messages.length - 1];
+  const ownerTakeover = latest ? latest.senderKind === "owner_takeover" : thread.senderSummary === "你代发";
+  if (latest?.deliveryState === "unverified") return ownerTakeover ? "你代发待核实" : name + "待核实";
+  if (latest?.deliveryState === "failed") return ownerTakeover ? "你代发失败" : name + "发送失败";
+  if (latest?.deliveryState === "sending") return ownerTakeover ? "你代发中" : name + "发送中";
+  if (thread.status === "replied") return ownerTakeover ? "你已代发" : name + "已回复";
   return "待回复";
 }
 
@@ -55,6 +94,8 @@ interface InboxProps extends EmptySources {
   filter: InboxFilter;
   name: string;
   onRead: (threadId: string) => void;
+  onTeam: (roomId: string) => void;
+  teamAvatar: (contact: PhoneTeamContact) => string | undefined;
   onPartner: (roomId: string) => void;
   onBrief: (key: string) => void;
   liveThread?: string;
@@ -70,6 +111,16 @@ function describe(row: InboxRow, props: InboxProps) {
       title: item.title, time, snippet: item.summary || source.name, label: "动态 · " + source.name,
       icon: <Newspaper size={20} />, badge: <Rss size={13} />, unread: 0,
       id: "phone-update-row", onClick: () => props.onBrief(row.key),
+    };
+  }
+  if (row.kind === "team") {
+    const group = row.room.kind === "group";
+    const other = group ? undefined : row.room.members.find(m => m.id !== props.assistantId);
+    return {
+      title: row.room.name, time, snippet: row.room.preview || "开始对话", label: group ? "助理群" : "助理私聊",
+      avatar: other && props.teamAvatar(other),
+      icon: group ? <Users size={20} /> : <Contact size={20} />, badge: <MessageCircle size={13} />,
+      unread: row.room.unread, id: "phone-team-row-" + row.room.roomId, onClick: () => props.onTeam(row.room.roomId),
     };
   }
   if (row.kind === "partners") {
@@ -144,7 +195,16 @@ function PhoneTraceStrip({
 }
 
 export function RadioPhoneInbox(props: InboxProps) {
-  const traces = props.traces ?? [];
+  // Rows already carry current status. Only show outstanding exceptions here;
+  // successful deliveries belong to the activity timeline, not a second inbox.
+  const seen = new Set<string>();
+  const traces = (props.filter === "all" || props.filter === "social" ? props.traces ?? [] : []).filter(trace => {
+    const id = trace.threadId || trace.opId;
+    if (seen.has(id) || props.liveThread === id) return false;
+    seen.add(id);
+    return (trace.stage === "failed" || trace.stage === "unverified")
+      && (!trace.threadId || props.rows.some(r => r.kind === "social" && r.thread.id === id));
+  });
   if (!props.rows.length) {
     return (
       <>
@@ -156,7 +216,7 @@ export function RadioPhoneInbox(props: InboxProps) {
   return (
     <>
       <PhoneTraceStrip traces={traces} onOpenThread={props.onRead} />
-      <ul className="ap-thread-list" aria-label="消息与动态">
+      <ul className="ap-thread-list" aria-label="会话">
         {props.rows.map((row) => {
           const entry = describe(row, props);
           return (

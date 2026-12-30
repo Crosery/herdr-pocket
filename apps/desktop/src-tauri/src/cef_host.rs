@@ -22,6 +22,7 @@
 //!      `selectAll:`/`undo:`/`redo:`), `NSTrackingArea` hover/leave events, and
 //!      coalesced non-blocking input forwarding.
 
+use crate::updater::release_sources::{official_urls, valid_path_version};
 use crate::{browser, cookies, logging};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -399,15 +400,10 @@ pub struct CefNavigateTabRequest {
 // ---------------------------------------------------------------------------
 
 fn cef_data_dir() -> PathBuf {
+    if crate::trial_isolation::is_trial_isolated() { return crate::trial_isolation::trial_root_dir().join("cef"); }
     #[cfg(windows)]
-    {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-            return PathBuf::from(local).join("herdr-pocket");
-        }
-    }
-    if let Some(home) = crate::home_dir() {
-        return home.join(".local").join("share").join("herdr-pocket");
-    }
+    { if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) { return PathBuf::from(local).join("herdr-pocket"); } }
+    if let Some(home) = crate::home_dir() { return home.join(".local").join("share").join("herdr-pocket"); }
     std::env::temp_dir().join("herdr-pocket")
 }
 
@@ -861,12 +857,8 @@ fn platform_asset_suffix() -> Result<(&'static str, &'static str), String> {
     ))
 }
 
-fn official_release_url(tag: &str, filename: &str) -> String {
-    format!("https://github.com/Crosery/herdr-pocket/releases/download/{tag}/{filename}")
-}
-
 fn mirror_urls(tag: &str, filename: &str) -> Vec<String> {
-    let base = official_release_url(tag, filename);
+    let [base, _] = official_urls(tag, filename);
     vec![
         format!("https://ghfast.top/{base}"),
         format!("https://gh-proxy.com/{base}"),
@@ -919,13 +911,14 @@ fn parse_sha256_for_asset(sums_text: &str, asset_name: &str) -> Option<String> {
 /// (never trusting third-party archive mirrors for integrity verification).
 async fn fetch_official_sha256(tag: &str, asset_name: &str) -> Result<String, String> {
     let client = download_client()?;
-    let url = official_release_url(tag, "SHA256SUMS");
-    let resp = client
-        .get(&url)
-        .timeout(Duration::from_secs(12))
-        .send()
-        .await
-        .map_err(|e| format!("无法从官方 GitHub Release 获取 SHA256SUMS 校验文件：{e}"))?;
+    let [old, new] = official_urls(tag, "SHA256SUMS");
+    let fetch = |url: String| client.get(url).timeout(Duration::from_secs(12)).send();
+    // A missing path can be a rename. Never retry an invalid checksum on another source.
+    let resp = match fetch(old).await {
+        Ok(r) if matches!(r.status().as_u16(), 404 | 410) => fetch(new).await,
+        primary => primary,
+    }
+    .map_err(|e| format!("无法从官方 GitHub Release 获取 SHA256SUMS 校验文件：{e}"))?;
     if !resp.status().is_success() {
         return Err(format!(
             "官方 Release {tag} 尚未发布 SHA256SUMS（HTTP {}）",
@@ -950,7 +943,8 @@ async fn download_archive_with_mirrors(
     let client = download_client()?;
     let mut last_err = "所有下载源均不可达".to_string();
 
-    for url in mirror_urls(tag, asset_name) {
+    let [_, renamed] = official_urls(tag, asset_name);
+    for url in mirror_urls(tag, asset_name).into_iter().chain([renamed]) {
         if INSTALL_EPOCH.load(Ordering::SeqCst) != epoch {
             return Err("已取消下载".into());
         }
@@ -3069,16 +3063,12 @@ pub async fn cef_engine_install(
     version: Option<String>,
     force: Option<bool>,
 ) -> Result<CefRuntimeInstallStatus, String> {
-    let explicit_version = version
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty());
-    let ver = version
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(CEF_ENGINE_VERSION)
-        .to_string();
+    let selected = version.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let explicit_version = selected.is_some();
+    let ver = selected.unwrap_or(CEF_ENGINE_VERSION).to_string();
+    if !valid_path_version(&ver) {
+        return Err("CEF 内核版本号格式无效".into());
+    }
 
     if force != Some(true) {
         let discovered_src = discover_binary().map(|(_, src)| src);
@@ -3466,9 +3456,8 @@ pub(crate) async fn import_cdp_payloads_to_cef(
     mut result: cookies::ImportResult,
     space_id: Option<&str>,
 ) -> Result<cookies::ImportResult, String> {
-    if crate::config::native().browser_cookie_import == "off" {
-        return Err("设置里关闭了从其他浏览器导入 Cookie".into());
-    }
+    if crate::trial_isolation::is_trial_isolated() { return Err("本地隔离试用包已禁用本机浏览器登录态导入".into()); }
+    if crate::config::native().browser_cookie_import == "off" { return Err("设置里关闭了从其他浏览器导入 Cookie".into()); }
     if plain_cookies.is_empty() {
         return Ok(result);
     }
@@ -3551,9 +3540,8 @@ pub async fn cef_cookies_import(
     include_session: Option<bool>,
     space_id: Option<String>,
 ) -> Result<cookies::ImportResult, String> {
-    if crate::config::native().browser_cookie_import == "off" {
-        return Err("设置里关闭了从其他浏览器导入 Cookie".into());
-    }
+    if crate::trial_isolation::is_trial_isolated() { return Err("本地隔离试用包已禁用本机浏览器登录态导入".into()); }
+    if crate::config::native().browser_cookie_import == "off" { return Err("设置里关闭了从其他浏览器导入 Cookie".into()); }
     let include_session = include_session.unwrap_or(true);
     let (plain_cookies, result) = tauri::async_runtime::spawn_blocking(move || {
         cookies::build_cdp_cookies_for_injection(&browser, &profile, domains, include_session)

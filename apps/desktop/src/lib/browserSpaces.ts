@@ -1,12 +1,16 @@
-import { omitPreviewLocation } from "./htmlPreview";
+import { clearPreviewQualityCache, getCachedPreviewQuality, setCachedPreviewQuality } from "./browserPreviewQualityCache";
+export { getCachedPreviewQuality, setCachedPreviewQuality, clearPreviewQualityCache as clearPreviewQualityCacheForTest };
+export type { CachedPreviewQuality } from "./browserPreviewQualityCache";
+import { browserSpaceSnapshot } from "./browserSpaceSnapshot";
 import type { BrowserSpaceOwnership } from "@herdr-pocket/protocol";
 import { trackBrowserThumbQuality } from "./browserDiagTelemetry";
 import { validatePreviewDataUrlInBrowser } from "./browserPreviewGuard";
-import { isLegacyUaDowngradeUrl, recoverLegacyUaDowngradeUrl } from "./browserUx";
+import { isLegacyUaDowngradeUrl } from "./browserUx";
 import { clientConfigStore } from "./config";
 import { clearBrowserSpaceDeleted, isBrowserSpaceIdDeleted, markBrowserSpaceDeleted } from "./deletionTombstones";
 import { native } from "./native";
 import { createStore } from "./store";
+import { archiveWorkspaces, restoreWebSpace, retainExpandedSpaces } from "./browserSpaceArchive";
 
 export interface BrowserSpaceTab {
   id: string;
@@ -22,6 +26,7 @@ export interface BrowserSpace {
   name: string;
   kind: "user" | "ai";
   ownership: BrowserSpaceOwnership;
+  lifetime?: "workbench" | "legacy" | "retained";
   statusText?: string;
   handoffReason?: string;
   /** In-memory live screenshot data URL (`data:image/jpeg;base64,...`) — never persisted to localStorage. */
@@ -31,6 +36,7 @@ export interface BrowserSpace {
 }
 
 export interface BrowserSpacesState {
+  recent?: BrowserSpace[];
   spaces: BrowserSpace[];
   activeSpaceId: string;
   bookmarks: Array<{ url: string; title: string }>;
@@ -72,122 +78,29 @@ function isPlaceholderBookmarkTitle(title: string | undefined, url: string): boo
   return false;
 }
 
-function sanitizeSavedTab(raw: unknown, idx: number): BrowserSpaceTab | null {
-  if (!raw || typeof raw !== "object") return null;
-  const candidate = raw as Partial<BrowserSpaceTab>;
-  if (typeof candidate.id !== "string" || !candidate.id.trim()) return null;
-  const url = typeof candidate.url === "string" && candidate.url.trim() ? candidate.url : "about:blank";
-  const title = typeof candidate.title === "string" ? candidate.title : url === "about:blank" ? "新标签页" : url;
-  const label = typeof candidate.label === "string" && candidate.label.trim() ? candidate.label : `p${idx + 1}`;
-  const tab: BrowserSpaceTab = {
-    id: candidate.id,
-    label,
-    title,
-    url,
-    ...(candidate.pinned ? { pinned: true } : {}),
-    ...(candidate.openedBy === "agent" || candidate.openedBy === "user" ? { openedBy: candidate.openedBy } : {}),
-  };
-  const recovered = recoverLegacyUaDowngradeUrl(tab.url);
-  if (!recovered) return tab;
-  const isDowngradeTitle =
-    !tab.title ||
-    tab.title === tab.url ||
-    tab.title === tab.url.slice(0, 48) ||
-    /版本过低|升级浏览器|unsupported/i.test(tab.title);
-  return {
-    ...tab,
-    url: recovered,
-    title: isDowngradeTitle ? recovered : tab.title,
-  };
-}
-
-function sanitizeSavedBookmarks(raw: unknown): Array<{ url: string; title: string }> {
-  if (!Array.isArray(raw)) return [];
-  const byUrl = new Map<string, { url: string; title: string; recovered: boolean }>();
-  const order: string[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== "object") continue;
-    const b = item as { url?: unknown; title?: unknown };
-    if (typeof b.url !== "string" || !b.url.trim()) continue;
-    const rawUrl = b.url.trim();
-    const rawTitle = typeof b.title === "string" ? b.title.trim() : "";
-    const downgrade = isLegacyUaDowngradeUrl(rawUrl);
-    const finalUrl = downgrade ? recoverLegacyUaDowngradeUrl(rawUrl) : rawUrl;
-    if (!finalUrl) continue;
-    const finalTitle = downgrade ? finalUrl.slice(0, 48) : (rawTitle || finalUrl.slice(0, 48));
-    const existing = byUrl.get(finalUrl);
-    if (!existing) {
-      byUrl.set(finalUrl, { url: finalUrl, title: finalTitle, recovered: downgrade });
-      order.push(finalUrl);
-    } else if (existing.recovered && !downgrade) {
-      byUrl.set(finalUrl, { url: finalUrl, title: finalTitle, recovered: false });
-    }
-  }
-  return order.slice(0, 12).map((u) => {
-    const entry = byUrl.get(u)!;
-    return { url: entry.url, title: entry.title };
-  });
-}
-
+const snapshots = browserSpaceSnapshot(STORAGE_KEY);
 function loadInitial(): BrowserSpacesState {
-  try {
-    const raw = typeof localStorage !== "undefined" ? localStorage.getItem(STORAGE_KEY) : null;
-    if (!raw) return defaultState();
-    const parsed = JSON.parse(raw) as Partial<BrowserSpacesState> | null;
-    if (!parsed || typeof parsed !== "object") return defaultState();
-    const hasSavedSpaces = Array.isArray(parsed.spaces);
-    if (!hasSavedSpaces) return defaultState();
-    const spaces: BrowserSpace[] = [];
-    for (const rawSpace of parsed.spaces!) {
-      if (!rawSpace || typeof rawSpace !== "object") continue;
-      if (typeof rawSpace.id !== "string" || !rawSpace.id.trim()) continue;
-      if (rawSpace.kind !== "user") continue; // Transient AI task spaces start fresh per session.
-      if (isBrowserSpaceIdDeleted(rawSpace.id)) continue;
-      if (!Array.isArray(rawSpace.tabs) || rawSpace.tabs.length === 0) continue;
-      const cleanTabs: BrowserSpaceTab[] = [];
-      for (const rawTab of rawSpace.tabs) {
-        const sanitized = sanitizeSavedTab(rawTab, cleanTabs.length);
-        if (sanitized) cleanTabs.push(sanitized);
-      }
-      if (cleanTabs.length === 0) continue;
-      const activeTabId =
-        typeof rawSpace.activeTabId === "string" && cleanTabs.some((t) => t.id === rawSpace.activeTabId)
-          ? rawSpace.activeTabId
-          : cleanTabs[0]!.id;
-      const { previewDataUrl: _dropLegacyPreview, ...rest } = rawSpace;
-      spaces.push({
-        ...rest,
-        name: typeof rawSpace.name === "string" && rawSpace.name.trim() ? rawSpace.name : "默认浏览",
-        kind: "user",
-        ownership: "user",
-        activeTabId,
-        tabs: cleanTabs,
-      });
-    }
-    const activeSpaceId = spaces.some((s) => s.id === parsed.activeSpaceId) ? parsed.activeSpaceId! : (spaces[0]?.id ?? "");
-    const bookmarks = sanitizeSavedBookmarks(parsed.bookmarks);
-    return { spaces, activeSpaceId, bookmarks };
-  } catch {
-    return defaultState();
-  }
+  return snapshots.load() ?? defaultState();
+}
+
+export function watchBrowserSpaceSnapshots(isOpen: (space: BrowserSpace) => boolean) {
+  return snapshots.watch(isOpen, () => {
+    const current = browserSpacesStore.get();
+    const next = snapshots.merge(current);
+    if (next === current) return;
+    if (pendingBrowserSpacesPersist) pendingBrowserSpacesPersist = next;
+    browserSpacesStore.set(next);
+  });
 }
 
 let browserSpacesPersistTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingBrowserSpacesPersist: BrowserSpacesState | null = null;
 let lastBrowserSpacesPersistAt = 0;
 
-function writeBrowserSpacesStorageNow(s: BrowserSpacesState): void {
-  try {
-    if (typeof localStorage === "undefined") return;
-    // Keep only persistent user spaces & bookmarks across restarts (strip transient previewDataUrl).
-    const userSpaces = s.spaces
-      .filter((sp) => sp.kind === "user")
-      .map(({ previewDataUrl: _drop, ...rest }) => rest);
-    const active = userSpaces.some((sp) => sp.id === s.activeSpaceId) ? s.activeSpaceId : (userSpaces[0]?.id ?? "");
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({ spaces: userSpaces, activeSpaceId: active, bookmarks: s.bookmarks }, omitPreviewLocation));
-  } catch {
-    // ignore storage errors
-  }
+function writeBrowserSpacesStorageNow(state: BrowserSpacesState): void {
+  if (typeof localStorage === "undefined") return;
+  const next = snapshots.write(state);
+  if (next !== state) browserSpacesStore.set(next);
 }
 
 /** Flushes any coalesced browser spaces localStorage write immediately (also invoked on pagehide/beforeunload). */
@@ -288,10 +201,34 @@ function syncToNative(): void {
   void native.browserSyncSpaces(payload, st.activeSpaceId).catch(() => {});
 }
 
-function commit(next: BrowserSpacesState): void {
+function commit(next: BrowserSpacesState, flush = false): void {
+  next = retainExpandedSpaces(next);
   browserSpacesStore.set(next);
   persistState(next);
+  if (flush) flushBrowserSpacesPersistNow();
   syncToNative();
+}
+
+export function archiveClosedBrowserPages(closing: ReadonlySet<string>, pinned: ReadonlySet<string>): BrowserSpace[] {
+  const current = browserSpacesStore.get();
+  const { state, retired } = archiveWorkspaces(current, closing, pinned);
+  if (state !== current) commit(state, true);
+  return retired;
+}
+
+export function restoreRecentBrowserSpace(id: string): BrowserSpace | undefined {
+  const current = browserSpacesStore.get();
+  if (isBrowserSpaceIdDeleted(id)) return;
+  const next = restoreWebSpace(current, id);
+  if (next === current) return;
+  commit(next, true);
+  return next.spaces.find(sp => sp.id === id);
+}
+
+export function forgetRecentBrowserSpace(id: string): void {
+  const current = browserSpacesStore.get();
+  if (!current.recent?.some(sp => sp.id === id)) return;
+  commit({ ...current, recent: current.recent.filter(sp => sp.id !== id) }, true);
 }
 
 export function selectBrowserSpace(spaceId: string): void {
@@ -381,7 +318,8 @@ export function ensureUserBrowserSpaceForWebTab(
     }
   }
 
-  const id = requestedId || `bs-${++spaceCounter}-${Date.now().toString(36).slice(-4)}`;
+  const id = requestedId && !cur.recent?.some(sp => sp.id === requestedId)
+    ? requestedId : `bs-${++spaceCounter}-${tabId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
   clearBrowserSpaceDeleted(id);
   const spName = inferUserSpaceName(title, normalizedUrl, cur.spaces.filter((s) => s.kind === "user").length);
   const space: BrowserSpace = {
@@ -389,6 +327,7 @@ export function ensureUserBrowserSpaceForWebTab(
     name: spName,
     kind: "user",
     ownership: "user",
+    lifetime: requestedId ? "retained" : "workbench",
     activeTabId: tabId,
     tabs: [defaultTab(tabId, normalizedUrl, resolvedTitle)],
   };
@@ -436,7 +375,8 @@ export function updateBrowserSpacePreview(panelIdOrSpaceId: string, previewDataU
  * Returns the count of space previews evicted.
  */
 export function clearBrowserSpacePreviews(): number {
-  previewQualityCache.clear();
+  captureGeneration++;
+  clearPreviewQualityCache();
   const cur = browserSpacesStore.get();
   let evicted = 0;
   const spaces = cur.spaces.map((sp) => {
@@ -452,69 +392,23 @@ export function clearBrowserSpacePreviews(): number {
   return evicted;
 }
 
-const PREVIEW_QUALITY_CACHE_MAX = 64;
-
-export interface CachedPreviewQuality {
-  valid: boolean;
-  width: number;
-  height: number;
-  maxChannelStd: number;
-  dominantRatio: number;
-  reason?: string;
-}
-
-const previewQualityCache = new Map<string, CachedPreviewQuality>();
-
-function previewQualitySignature(dataUrl: string): string {
-  const len = dataUrl.length;
-  if (len <= 128) return `${len}:${dataUrl}`;
-  // Dual FNV-1a stride hash across the full data URL (<0.01ms for 64KB JPEG) so thumbnails
-  // differing anywhere in the image payload never alias each other.
-  let h1 = 0x811c9dc5;
-  let h2 = 0x01000193;
-  const step = Math.max(1, Math.floor(len / 256));
-  for (let i = 0; i < len; i += step) {
-    const c = dataUrl.charCodeAt(i);
-    h1 ^= c;
-    h1 = Math.imul(h1, 0x01000193);
-    h2 ^= c ^ (i & 0xff);
-    h2 = Math.imul(h2, 0x85ebca6b);
-  }
-  return `${len}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}:${dataUrl.slice(-24)}`;
-}
-
-/** Returns a previously computed pixel-quality verdict for `dataUrl`, avoiding redundant GPU readbacks. */
-export function getCachedPreviewQuality(dataUrl: string): CachedPreviewQuality | null {
-  if (!dataUrl) return null;
-  return previewQualityCache.get(previewQualitySignature(dataUrl)) ?? null;
-}
-
-/** Caches a thumbnail pixel-quality verdict in a bounded LRU map. */
-export function setCachedPreviewQuality(dataUrl: string, verdict: CachedPreviewQuality): void {
-  if (!dataUrl) return;
-  const sig = previewQualitySignature(dataUrl);
-  if (previewQualityCache.has(sig)) {
-    previewQualityCache.delete(sig);
-  }
-  previewQualityCache.set(sig, verdict);
-  while (previewQualityCache.size > PREVIEW_QUALITY_CACHE_MAX) {
-    const oldest = previewQualityCache.keys().next().value;
-    if (oldest === undefined) break;
-    previewQualityCache.delete(oldest);
-  }
-}
-
-export function clearPreviewQualityCacheForTest(): void {
-  previewQualityCache.clear();
-}
+let captureGeneration = 0;
 
 /** Captures a live JPEG thumbnail from an open native WKWebView panel and caches it in memory for the Hub. */
-export async function captureNativeSpacePreview(panelId: string): Promise<string | null> {
+export async function captureNativeSpacePreview(panelId: string, wanted?: () => boolean): Promise<string | null> {
+  const generation = captureGeneration;
   if (!native.browserSupported() || !panelId) return null;
   const spaces = browserSpacesStore.get().spaces;
   const ownerSpace = spaces.find((sp) => sp.tabs.some((t) => t.id === panelId));
   const tab = ownerSpace?.tabs.find((t) => t.id === panelId);
-  if (tab) {
+  if (!tab || !ownerSpace) return null;
+  const current = () => {
+    if (generation !== captureGeneration || wanted?.() === false) return false;
+    const live = browserSpacesStore.get().spaces.find((sp) => sp.id === ownerSpace.id);
+    return live?.activeTabId === panelId && live.tabs.some((t) => t.id === panelId && t.url === tab.url);
+  };
+  if (!current()) return null;
+  {
     const u = (tab.url ?? "").trim().toLowerCase();
     if (!u || u === "about:blank" || u.startsWith("about:") || u.startsWith("file://")) {
       return null;
@@ -522,9 +416,11 @@ export async function captureNativeSpacePreview(panelId: string): Promise<string
   }
   try {
     const dataUrl = await native.browserSnapshot(panelId);
+    if (!current()) return null;
     if (dataUrl && dataUrl.startsWith("data:image/")) {
       const cached = getCachedPreviewQuality(dataUrl);
       const quality = cached ?? (await validatePreviewDataUrlInBrowser(dataUrl));
+      if (!current()) return null;
       if (quality) {
         if (!cached) {
           setCachedPreviewQuality(dataUrl, quality);

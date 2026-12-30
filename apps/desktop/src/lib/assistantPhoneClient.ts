@@ -16,6 +16,7 @@ import type {
   SocialPhoneThread,
 } from "@herdr-pocket/protocol";
 import { assetUrl } from "./bridge";
+import { collectSocialPhonePages, readPhoneHistoryPage, visiblePhoneMessageIds } from "@herdr-pocket/protocol";
 import { defaultBotAvatarIdForRole, getBotAvatarOption } from "./botAvatars";
 import { isMockServer } from "./mock";
 import { getActiveToken, normalizeServer, RelayError, restRequest } from "./relay";
@@ -159,7 +160,7 @@ function mapThread(t: SocialPhoneThread): AssistantPhoneThread {
     roomId: t.roomId,
     externalThreadId: t.externalThreadId,
     topicReplyToMessageId: topicReplyAnchor(t),
-    lastMessageAt: t.lastMessageAt || t.updatedAt,
+    lastMessageAt: t.lastMessageAt || undefined,
     channel: t.channel,
     channelLabel: t.channelLabel,
     title: t.title,
@@ -171,8 +172,12 @@ function mapThread(t: SocialPhoneThread): AssistantPhoneThread {
     unreadCount: t.unreadCount,
     status: t.status,
     takenOver: t.takenOver,
+    beforeMessageId: t.beforeMessageId,
     messages: t.messages.map((m) => ({
       id: m.id,
+      createdAt: m.createdAt,
+      externalMessageId: m.externalMessageId,
+      replyToMessageId: m.replyToMessageId,
       senderKind: m.senderKind,
       senderName: m.senderName,
       text: m.text,
@@ -240,7 +245,7 @@ function mapActivityEvent(ev: SocialPhoneActivityEvent): AssistantPhoneLiveActiv
     channel: ev.channel,
     stage: mapPhaseToStage(ev.phase),
     statusText: ev.settled ? "查看完毕" : "",
-    updatedAt: ev.ts || Date.now(),
+    updatedAt: ev.ts || 0,
   };
 }
 
@@ -303,19 +308,25 @@ export async function loadSocialPhoneState(options?: { manual?: boolean }): Prom
   const request = (async () => {
     const deadline = AbortSignal.timeout?.(PHONE_SYNC_TIMEOUT_MS);
     try {
-      const res = await restRequest<SocialPhoneStateResponse>(creds.server, `${PHONE_API_PREFIX}/state`, {
+      const getPage = (query: string) => restRequest<SocialPhoneStateResponse>(creds.server, `${PHONE_API_PREFIX}/state${query}`, {
         token: creds.token,
         signal: deadline,
         timeoutMs: PHONE_SYNC_TIMEOUT_MS,
         cache: "no-store",
         redirect: "error",
       });
+      const res = await getPage("");
       if (!currentSnapshot(creds)) return false;
       if (res?.ok !== true) {
         phoneSyncStore.set({ phase: "error", reason: phoneSyncFailure(res) });
         return false;
       }
-      const threads = (res.threads ?? []).map(mapThread);
+      const loaded = await collectSocialPhonePages(res, query => {
+        if (!currentSnapshot(creds)) throw new Error("手机已切换");
+        return getPage(query);
+      });
+      if (!currentSnapshot(creds)) return false;
+      const threads = loaded.map(mapThread);
       const accounts = (res.accounts ?? []).map(mapAccount);
       const recentActivity = (res.recentActivity ?? [])
         .filter((ev): ev is SocialPhoneActivityEvent => Boolean(ev && typeof ev.opId === "string"))
@@ -418,22 +429,40 @@ export async function toggleSocialPhoneTakeoverRemote(threadId: string, takenOve
   }
 }
 
-export async function markSocialPhoneThreadReadRemote(threadId: string): Promise<void> {
+export async function loadEarlierPhoneMessages(thread: AssistantPhoneThread, before: string): Promise<AssistantPhoneThread> {
+  const creds = activeRelayCreds();
+  const epoch = phoneSyncEpoch();
+  const owner = currentPhoneOwner(assistantPhoneStore.get(), thread);
+  if (!creds || !owner || currentRemoteRoom(thread.id, "read") !== thread) throw new Error("原会话不可用");
+  const page = await readPhoneHistoryPage(thread, before, owner.generationUid, suffix =>
+    restRequest<{ok: boolean; thread: SocialPhoneThread}>(creds.server, PHONE_API_PREFIX + suffix,
+      { token: creds.token, timeoutMs: PHONE_SYNC_TIMEOUT_MS, cache: "no-store", redirect: "error" }));
+  const current = currentRemoteRoom(thread.id, "read");
+  if (!currentSnapshot({ ...creds, epoch }) || !current || !samePhoneThread(current, thread) ||
+    currentPhoneOwner(assistantPhoneStore.get(), current)?.generationUid !== owner.generationUid) throw new Error("会话已切换");
+  return mapThread(page);
+}
+
+export async function markSocialPhoneThreadReadRemote(threadId: string, displayed?: AssistantPhoneThread): Promise<void> {
   const expected = currentRemoteRoom(threadId, "read");
   const creds = activeRelayCreds();
   if (!expected || !creds || isSocialPhoneUnsupportedForServer(creds.server)) return;
+  if (displayed && !samePhoneThread(expected, displayed)) return;
+  const visibleMessageIds = visiblePhoneMessageIds((displayed ?? expected).messages);
   try {
     const res = await restRequest<{ ok: boolean; thread?: SocialPhoneThread }>(
       creds.server,
       `${PHONE_API_PREFIX}/threads/${encodeURIComponent(threadId)}/read`,
-      { token: creds.token, method: "POST", body: JSON.stringify({}) },
+      { token: creds.token, method: "POST", body: JSON.stringify({ visibleMessageIds }) },
     );
     clearSocialPhoneUnsupported(creds.server);
     if (!currentSession(creds) || !res.ok) return;
     // A read acknowledges the snapshot we opened. It cannot undo a later
     // handoff (which does not change the last message timestamp).
-    if (currentPhoneThread(assistantPhoneStore.get(), threadId) === expected)
-      acceptRoomReceipt(expected, res.thread);
+    if (res.thread && currentPhoneThread(assistantPhoneStore.get(), threadId) === expected &&
+      samePhoneThread(expected, mapThread(res.thread))) {
+      upsertSocialPhoneThread({ ...expected, unreadCount: res.thread.unreadCount });
+    }
   } catch (err) {
     if (isSocialPhoneNotFoundError(err)) markSocialPhoneUnsupported(creds.server);
   }
@@ -547,12 +576,13 @@ function readDomWakeGuards(event: SocialPhoneActivityEvent): AssistantPhoneWakeG
     isOwnerInTakeover: Boolean(currentThread?.takenOver),
     isOwnerViewingOtherThread: Boolean(
       nav.route !== "messages" ||
-        nav.page || nav.briefKey || nav.filter !== "all" ||
+        nav.page || nav.teamRoom || nav.briefKey || nav.filter !== "all" ||
         st.accountRosterOpen ||
         (st.activeThreadId && st.activeThreadId !== event.threadId),
     ),
     isOwnerViewingOtherAssistant: st.activeAssistantId !== event.assistantId,
     wouldShiftMainComposer,
+    allowAutoExpand: false,
   };
 }
 

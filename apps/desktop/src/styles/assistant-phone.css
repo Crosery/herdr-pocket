@@ -1,8 +1,14 @@
 @import "./phone-os.css";
 @import "./assistant-phone-shell.css";
 
-/* A local page replaces the route visually, without unmounting drafts or moving the shell. */
-.ap-screen .ap-route-content:not([hidden]) { display: contents; }
+/* Permanent flex content slot so bottom navigation & home bar stay strictly bottom-anchored even on empty/short/loading frames. */
+.ap-screen .ap-route-content:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+  overflow: hidden;
+}
 .ap-screen .ap-route-content[hidden] { display: none; }
 
 /* Left-docked clearance reservation on main stage lower area (zero overlap with center chat/composer) */
@@ -433,32 +439,18 @@
   object-fit: contain;
 }
 
-/* Calm 1950ms 3-act drafting wave inside companion bubble */
-.ap-drafting-wave {
+/* Calm steady drafting indicator inside companion bubble (zero bouncing/breathing dots) */
+.ap-drafting-steady {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  min-width: 58px;
-  min-height: 34px;
-  justify-content: center;
+  min-height: 32px;
+  padding: 6px 12px;
 }
 
-.ap-drafting-wave span {
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
-  background: var(--ap-bubble-asst-ink);
-  animation: ap-calm-dot 1950ms cubic-bezier(0.22, 1, 0.36, 1) infinite;
-}
-
-.ap-drafting-wave span:nth-child(2) { animation-delay: 150ms; }
-.ap-drafting-wave span:nth-child(3) { animation-delay: 300ms; }
-
-@keyframes ap-calm-dot {
-  0%, 74%, 100% { transform: translate3d(0, 0, 0); opacity: 0.92; }
-  15% { transform: translate3d(0, -5px, 0); opacity: 1; }
-  31% { transform: translate3d(0, 0, 0); opacity: 0.95; }
-  52% { transform: translate3d(0, 0, 0); opacity: 0.42; }
+.ap-drafting-label {
+  font-size: calc(12px * var(--ts, 1));
+  color: var(--ap-bubble-asst-ink);
+  opacity: 0.78;
 }
 
 /* Clean Bottom Messenger Input Bar */
@@ -711,8 +703,7 @@
   .ap-thread-pane,
   .ap-roster-sheet,
   .pk-dialog.ap-modal-sheet,
-  .ap-ear.is-live,
-  .ap-drafting-wave span {
+  .ap-ear.is-live {
     animation: none !important;
   }
   .ap-list-pane,

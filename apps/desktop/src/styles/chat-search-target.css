@@ -1,0 +1,4 @@
+::highlight(pocket-chat-find) {
+  color: var(--surface);
+  background-color: var(--accent-text);
+}

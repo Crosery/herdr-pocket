@@ -107,12 +107,17 @@ pub fn take_pending_open_urls() -> Vec<String> {
 }
 
 #[tauri::command]
-pub fn log_write(level: String, kind: String, msg: String, data: Option<Value>) {
+pub async fn log_write(level: String, kind: String, msg: String, data: Option<Value>) -> Result<(), String> {
     let parsed = Level::parse(&level).unwrap_or(Level::Info);
-    logging::write(parsed, "web", &kind, &msg, data.unwrap_or(Value::Null));
+    tauri::async_runtime::spawn_blocking(move || {
+        logging::write_confirmed(parsed, "web", &kind, &msg, data.unwrap_or(Value::Null))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     if parsed >= Level::Error {
         relaylog::upload_soon();
     }
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -449,12 +454,9 @@ fn source_cache_path() -> Option<std::path::PathBuf> {
     }
     #[cfg(not(windows))]
     {
+        if crate::trial_isolation::is_trial_isolated() { return Some(crate::trial_isolation::trial_root_dir().join("sources.json")); }
         let home = std::env::var_os("HOME").filter(|v| !v.is_empty())?;
-        Some(
-            std::path::PathBuf::from(home)
-                .join(".local/state/herdr-pocket")
-                .join("sources.json"),
-        )
+        Some(std::path::PathBuf::from(home).join(".local/state/herdr-pocket").join("sources.json"))
     }
 }
 
@@ -490,9 +492,8 @@ fn is_sums_url(url: &str) -> bool {
 /// so the webview's fetch() can never read it. Uses the system proxy.
 #[tauri::command]
 pub async fn update_fetch_sums(url: String, timeout_ms: Option<u64>) -> Result<String, String> {
-    if !is_sums_url(&url) {
-        return Err("not a release listing URL".into());
-    }
+    if crate::trial_isolation::is_trial_isolated() { return Err("本地隔离试用包已禁用检查更新".into()); }
+    if !is_sums_url(&url) { return Err("not a release listing URL".into()); }
     let timeout = std::time::Duration::from_millis(timeout_ms.unwrap_or(8000).clamp(500, 30_000));
     let res = crate::net::client()
         .get(&url)
@@ -1130,9 +1131,8 @@ fn local_attachments_dir() -> PathBuf {
     }
     #[cfg(not(windows))]
     {
-        if let Some(home) = crate::home_dir() {
-            return home.join(".local/state/herdr-pocket/attachments");
-        }
+        if crate::trial_isolation::is_trial_isolated() { return crate::trial_isolation::trial_root_dir().join("attachments"); }
+        if let Some(home) = crate::home_dir() { return home.join(".local/state/herdr-pocket/attachments"); }
     }
     std::env::temp_dir().join("herdr-pocket-attachments")
 }
@@ -1884,16 +1884,16 @@ fn find_artifact_file_by_suffix(
     raw_target: &std::path::Path,
     cfg_dir: Option<&std::path::Path>,
 ) -> Option<std::path::PathBuf> {
+    if crate::trial_isolation::is_trial_isolated() {
+        let root = crate::trial_isolation::trial_root_dir();
+        return find_artifact_file_in_roots(raw_target, &[root.join("files"), root.join("attachments")], cfg_dir);
+    }
     let home = crate::home_dir()?;
     let roots = [
-        home.join(".local/state/herdr-pocket/files"),
-        home.join(".local/state/herdr-pocket/attachments"),
-        home.join(".local/state/herdr-core/default/files"),
-        home.join(".local/state/herdr-core"),
-        home.join(".gemini/antigravity-cli/brain"),
-        home.join(".gemini/antigravity/brain"),
-        home.join(".claude"),
-        home.join(".codex"),
+        home.join(".local/state/herdr-pocket/files"), home.join(".local/state/herdr-pocket/attachments"),
+        home.join(".local/state/herdr-core/default/files"), home.join(".local/state/herdr-core"),
+        home.join(".gemini/antigravity-cli/brain"), home.join(".gemini/antigravity/brain"),
+        home.join(".claude"), home.join(".codex"),
     ];
     find_artifact_file_in_roots(raw_target, &roots, cfg_dir)
 }
@@ -3062,14 +3062,10 @@ pub async fn hrp_cli_status() -> HrpCliStatus {
 }
 
 #[tauri::command]
-pub async fn hrp_skill_action(
-    action: String,
-    harness: Option<String>,
-) -> Result<HrpCliStatus, String> {
+pub async fn hrp_skill_action(action: String, harness: Option<String>) -> Result<HrpCliStatus, String> {
+    if crate::trial_isolation::is_trial_isolated() { return Err("本地隔离试用包已禁用写入本机技能目录".into()); }
     let norm_action = match action.trim() {
-        "install" => "install",
-        "sync" => "sync",
-        "uninstall" => "uninstall",
+        "install" => "install", "sync" => "sync", "uninstall" => "uninstall",
         _ => return Err("不支持的 Skill 操作".into()),
     };
     let clean_harness = match harness {

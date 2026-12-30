@@ -8,7 +8,7 @@
  * - Priority: scoped try-on (unless hold-original) > legacy global try-on > assistant override > global > built-in.
  */
 import type { CSSProperties } from "react";
-import { createStore } from "./store";
+import { createStore, settingsStore } from "./store";
 
 export type PhoneSkinTextureKind =
   | "celadon-sheen"
@@ -363,6 +363,12 @@ export const BUILTIN_PHONE_SKINS: readonly PhoneSkinDefinition[] = [
 ];
 
 const STORAGE_KEY = "herdr-pocket-phone-skins-v1";
+export const STANDARD_PHONE_SKIN_ID = "standard";
+
+function skinStorageKey(): string {
+  const { server, deviceId } = settingsStore.get();
+  return server || deviceId ? `${STORAGE_KEY}:${server ?? ""}|${deviceId ?? ""}` : STORAGE_KEY;
+}
 
 export interface PhoneSkinTryOnDraft {
   skinId: string;
@@ -400,7 +406,7 @@ function readPersistedSkinState(): PersistedSkinSlice {
   };
   if (typeof localStorage === "undefined") return empty;
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(skinStorageKey());
     if (!raw) return empty;
     const parsed = JSON.parse(raw) as Partial<PersistedSkinSlice>;
     const validSet = new Set(builtinIds);
@@ -413,7 +419,7 @@ function readPersistedSkinState(): PersistedSkinSlice {
     const perAssistantSkinId: Record<string, string> = {};
     if (parsed.perAssistantSkinId && typeof parsed.perAssistantSkinId === "object") {
       for (const [k, v] of Object.entries(parsed.perAssistantSkinId)) {
-        if (typeof v === "string" && installedIds.includes(v)) perAssistantSkinId[k] = v;
+        if (typeof v === "string" && (v === STANDARD_PHONE_SKIN_ID || installedIds.includes(v))) perAssistantSkinId[k] = v;
       }
     }
     const perAssistantCustomization: Record<string, PhoneSkinCustomization> = {};
@@ -437,11 +443,11 @@ function readPersistedSkinState(): PersistedSkinSlice {
   }
 }
 
-function persistSkinState(s: PhoneSkinState): void {
-  if (typeof localStorage === "undefined") return;
+function persistSkinState(s: PhoneSkinState): boolean {
+  if (typeof localStorage === "undefined") return false;
   try {
     localStorage.setItem(
-      STORAGE_KEY,
+      skinStorageKey(),
       JSON.stringify({
         installedIds: s.installedIds,
         globalSkinChosen: s.globalSkinChosen,
@@ -451,8 +457,9 @@ function persistSkinState(s: PhoneSkinState): void {
         perAssistantCustomization: s.perAssistantCustomization,
       }),
     );
+    return true;
   } catch {
-    // Ignore storage quota / private mode errors.
+    return false;
   }
 }
 
@@ -466,6 +473,14 @@ const CLEAR_TRY_ON = {
 export const phoneSkinStore = createStore<PhoneSkinState>({
   ...readPersistedSkinState(),
   ...CLEAR_TRY_ON,
+});
+
+let lastSkinViewerKey = skinStorageKey();
+settingsStore.subscribe(() => {
+  const nextKey = skinStorageKey();
+  if (nextKey === lastSkinViewerKey) return;
+  lastSkinViewerKey = nextKey;
+  phoneSkinStore.set({ ...readPersistedSkinState(), ...CLEAR_TRY_ON });
 });
 
 export function getPhoneSkinById(id: string | null | undefined): PhoneSkinDefinition {
@@ -486,13 +501,19 @@ function resolveSavedCustomizationOverride(assistantId: string, state: PhoneSkin
 }
 
 export function usesStandardPhoneFinish(assistantId: string, state = phoneSkinStore.get()): boolean {
-  if (state.globalSkinChosen || state.globalSkinId !== DEFAULT_PHONE_SKIN_ID ||
-      state.perAssistantSkinId[assistantId] || state.perAssistantCustomization[assistantId] ||
-      Object.keys(state.globalCustomization).length) return false;
+  if (!state.tryOnHoldOriginal && state.tryOnTargetAssistantId === assistantId && state.tryOnDraft) {
+    return state.tryOnDraft.skinId === STANDARD_PHONE_SKIN_ID;
+  }
+  const hasAsstCustom = Boolean(Object.keys(state.perAssistantCustomization[assistantId] ?? {}).length);
+  if (assistantId in state.perAssistantSkinId) {
+    return state.perAssistantSkinId[assistantId] === STANDARD_PHONE_SKIN_ID && !hasAsstCustom;
+  }
+  if (hasAsstCustom) return false;
+  if (state.globalSkinChosen || state.globalSkinId !== DEFAULT_PHONE_SKIN_ID || Object.keys(state.globalCustomization).length) {
+    return false;
+  }
   if (state.tryOnHoldOriginal) return true;
-  return state.tryOnTargetAssistantId === null
-    ? !state.tryOnSkinId
-    : state.tryOnTargetAssistantId !== assistantId || !state.tryOnDraft;
+  return state.tryOnTargetAssistantId === null ? !state.tryOnSkinId : true;
 }
 
 export function resolveEffectivePhoneSkin(assistantId: string, state = phoneSkinStore.get()): PhoneSkinDefinition {
@@ -531,20 +552,22 @@ export function startPhoneSkinTryOn(
   skinId: string,
   customization?: PhoneSkinCustomization,
 ): void {
-  const skin = getPhoneSkinById(skinId);
+  const isStd = skinId === STANDARD_PHONE_SKIN_ID;
+  const skin = isStd ? null : getPhoneSkinById(skinId);
   phoneSkinStore.set((s) => {
     const savedSkin = resolveSavedPhoneSkin(assistantId, s);
-    const initialCustom =
-      customization !== undefined
+    const initialCustom = isStd
+      ? {}
+      : customization !== undefined
         ? sanitizePhoneSkinCustomization(customization)
-        : skin.id === savedSkin.id
+        : skin!.id === savedSkin.id
           ? sanitizePhoneSkinCustomization(resolveSavedCustomizationOverride(assistantId, s))
           : {};
     return {
       ...s,
       tryOnSkinId: null,
       tryOnTargetAssistantId: assistantId,
-      tryOnDraft: { skinId: skin.id, customization: initialCustom },
+      tryOnDraft: { skinId: isStd ? STANDARD_PHONE_SKIN_ID : skin!.id, customization: initialCustom },
       tryOnHoldOriginal: false,
     };
   });
@@ -555,10 +578,16 @@ export function updatePhoneSkinTryOnDraft(
 ): void {
   phoneSkinStore.set((s) => {
     if (!s.tryOnDraft) return s;
+    const isStd = patch.skinId === STANDARD_PHONE_SKIN_ID;
     const switchedSkin = patch.skinId !== undefined && patch.skinId !== s.tryOnDraft.skinId;
-    const nextSkinId = patch.skinId !== undefined ? getPhoneSkinById(patch.skinId).id : s.tryOnDraft.skinId;
-    const nextCustomization =
-      patch.customization !== undefined
+    const nextSkinId = isStd
+      ? STANDARD_PHONE_SKIN_ID
+      : patch.skinId !== undefined
+        ? getPhoneSkinById(patch.skinId).id
+        : s.tryOnDraft.skinId;
+    const nextCustomization = isStd
+      ? {}
+      : patch.customization !== undefined
         ? sanitizePhoneSkinCustomization({ ...(switchedSkin ? {} : s.tryOnDraft.customization), ...patch.customization })
         : switchedSkin
           ? {}
@@ -571,9 +600,10 @@ export function setPhoneSkinTryOnHoldOriginal(holding: boolean): void {
   phoneSkinStore.set((s) => (s.tryOnHoldOriginal === Boolean(holding) ? s : { ...s, tryOnHoldOriginal: Boolean(holding) }));
 }
 
-export function commitPhoneSkinTryOn(mode: "assistant" | "global" | "follow"): void {
+export function commitPhoneSkinTryOn(mode: "assistant" | "global" | "follow", explicitAssistantId?: string): boolean {
+  let persisted = true;
   phoneSkinStore.set((s) => {
-    const targetId = s.tryOnTargetAssistantId;
+    const targetId = s.tryOnTargetAssistantId ?? explicitAssistantId ?? null;
     const draft = s.tryOnDraft;
     if (mode === "follow") {
       const perAssistantSkinId = { ...s.perAssistantSkinId };
@@ -583,17 +613,49 @@ export function commitPhoneSkinTryOn(mode: "assistant" | "global" | "follow"): v
         delete perAssistantCustomization[targetId];
       }
       const next: PhoneSkinState = { ...s, perAssistantSkinId, perAssistantCustomization, ...CLEAR_TRY_ON };
-      persistSkinState(next);
+      persisted = persistSkinState(next);
       return next;
     }
     if (!draft) return { ...s, ...CLEAR_TRY_ON };
+    if (draft.skinId === STANDARD_PHONE_SKIN_ID) {
+      const perAssistantSkinId = { ...s.perAssistantSkinId };
+      const perAssistantCustomization = { ...s.perAssistantCustomization };
+      if (mode === "global") {
+        if (targetId) {
+          delete perAssistantSkinId[targetId];
+          delete perAssistantCustomization[targetId];
+        }
+        const next: PhoneSkinState = {
+          ...s,
+          globalSkinChosen: false,
+          globalSkinId: DEFAULT_PHONE_SKIN_ID,
+          globalCustomization: {},
+          perAssistantSkinId,
+          perAssistantCustomization,
+          ...CLEAR_TRY_ON,
+        };
+        persisted = persistSkinState(next);
+        return next;
+      }
+      if (!targetId) return { ...s, ...CLEAR_TRY_ON };
+      perAssistantSkinId[targetId] = STANDARD_PHONE_SKIN_ID;
+      delete perAssistantCustomization[targetId];
+      const next: PhoneSkinState = {
+        ...s,
+        perAssistantSkinId,
+        perAssistantCustomization,
+        ...CLEAR_TRY_ON,
+      };
+      persisted = persistSkinState(next);
+      return next;
+    }
     const skin = getPhoneSkinById(draft.skinId);
     const cleanCustom = sanitizePhoneSkinCustomization(draft.customization);
     const installedIds = s.installedIds.includes(skin.id) ? s.installedIds : [...s.installedIds, skin.id];
     if (mode === "global") {
       const next: PhoneSkinState = { ...s, installedIds, globalSkinChosen: true,
         globalSkinId: skin.id, globalCustomization: cleanCustom, ...CLEAR_TRY_ON };
-      persistSkinState(next);
+      persisted = persistSkinState(next);
       return next;
     }
     if (!targetId) return { ...s, ...CLEAR_TRY_ON };
@@ -607,9 +669,10 @@ export function commitPhoneSkinTryOn(mode: "assistant" | "global" | "follow"): v
       perAssistantCustomization,
       ...CLEAR_TRY_ON,
     };
-    persistSkinState(next);
+    persisted = persistSkinState(next);
     return next;
   });
+  return persisted;
 }
 
 export function cancelPhoneSkinTryOn(): void {
@@ -716,27 +779,12 @@ export function buildPhoneSkinCssVars(
   return {
     "--ap-shell": finishOpt ? (dark ? finishOpt.darkShell : finishOpt.lightShell) : pal.shell,
     "--ap-bezel": finishOpt ? (dark ? finishOpt.darkBezel : finishOpt.lightBezel) : pal.bezel,
-    "--ap-screen": pal.screen,
-    "--ap-surface-soft": pal.surfaceSoft,
-    "--ap-line": pal.line,
-    "--ap-highlight": pal.highlight,
-    "--ap-ink": pal.ink,
-    "--ap-muted": pal.muted,
-    "--ap-online": pal.online,
-    "--ap-online-soft": pal.onlineSoft,
-    "--ap-unread": pal.unread,
-    "--ap-unread-soft": pal.unreadSoft,
-    "--ap-approval": pal.approval,
-    "--ap-approval-soft": pal.approvalSoft,
-    "--ap-badge-red": pal.badgeRed,
-    "--ap-island-bg": pal.islandBg,
-    "--ap-bubble-ext": pal.bubbleExt,
-    "--ap-bubble-asst": pal.bubbleAsst,
-    "--ap-bubble-asst-ink": pal.bubbleAsstInk,
-    "--ap-bubble-owner": pal.bubbleOwner,
-    "--ap-bubble-owner-ink": pal.bubbleOwnerInk,
-    "--ap-accent-ring": clean.accentRing ?? pal.online,
-    "--ap-shadow-near": pal.shadowNear,
-    "--ap-shadow-far": pal.shadowFar,
+    "--ap-screen": pal.screen, "--ap-surface-soft": pal.surfaceSoft, "--ap-line": pal.line, "--ap-highlight": pal.highlight,
+    "--ap-ink": pal.ink, "--ap-muted": pal.muted, "--ap-online": pal.online, "--ap-online-soft": pal.onlineSoft,
+    "--ap-unread": pal.unread, "--ap-unread-soft": pal.unreadSoft, "--ap-approval": pal.approval, "--ap-approval-soft": pal.approvalSoft,
+    "--ap-badge-red": pal.badgeRed, "--ap-island-bg": pal.islandBg, "--ap-bubble-ext": pal.bubbleExt,
+    "--ap-bubble-asst": pal.bubbleAsst, "--ap-bubble-asst-ink": pal.bubbleAsstInk,
+    "--ap-bubble-owner": pal.bubbleOwner, "--ap-bubble-owner-ink": pal.bubbleOwnerInk,
+    "--ap-accent-ring": clean.accentRing ?? pal.online, "--ap-shadow-near": pal.shadowNear, "--ap-shadow-far": pal.shadowFar,
   } as CSSProperties;
 }

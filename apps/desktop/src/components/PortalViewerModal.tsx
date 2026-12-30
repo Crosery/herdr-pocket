@@ -22,6 +22,7 @@ import {
 import { DirectFastReprobeScheduler, applyDesktopRoutePreferenceChange, desktopRouteMemory } from "../lib/routeMemory";
 import { FileViewer, type FileViewerHeadState } from "../views/WorkbenchView";
 import { copyToClipboard, detectPlatform, isTauri, openExternalUrl, readFromClipboard } from "../lib/bridge";
+import { normalizeRemoteAddress, notifyRemoteFailure, remoteLinkIssue } from "../lib/remoteLinkRouter";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import { native } from "../lib/native";
 import {
@@ -276,7 +277,7 @@ export function PortalViewerModal({
   }, [item?.hostId, item?.id, item?.targetPath]);
 
   const isRemoteHost = !isTauri() || !localHostId || (item ? item.hostId !== localHostId : hostId !== localHostId);
-  const canOpenUrlLocally = Boolean(item?.url && (!isRemoteHost || !isLoopbackPortalUrl(item.url)));
+  const canOpenUrlLocally = Boolean(item?.url && !isRemoteHost);
   const isMacDesktop = isTauri() && detectPlatform() === "macos";
   const permNoteMatch = /屏幕录制|抓屏权限|screen_recording/i;
   const needsMacScreenPerm = Boolean(
@@ -538,15 +539,21 @@ export function PortalViewerModal({
     if (!urlToOpen) return;
     setBusyAction(true);
     try {
-      const normalized = /^https?:\/\//i.test(urlToOpen) ? urlToOpen : `https://${urlToOpen}`;
+      const fallback = /^https?:\/\//i.test(urlToOpen) ? urlToOpen : `https://${urlToOpen}`;
+      const normalized = !isRemoteHost ? fallback : normalizeRemoteAddress(urlToOpen) ??
+        (!urlToOpen.includes(":") && !urlToOpen.startsWith("/") ? normalizeRemoteAddress(fallback) : null);
+      if (!normalized) return notifyRemoteFailure({ deviceId: hostId, notify: toast }, "invalid");
       const res = await openPortalSurface(hostId, {
         ...(agent?.key ? { agent: agent.key } : {}),
         kind: "browser",
         url: normalized,
-      });
+      }, isRemoteHost ? ({ item, ticket }) => {
+        if (ticket || item?.hostId !== hostId || item.agentKey !== agent?.key || item.kind !== "browser") throw new Error();
+        if (item.streamError) throw new Error(item.streamError);
+      } : undefined);
       onSelectPortalId(res.item.id);
     } catch (e) {
-      toast((e as Error).message || "启动远程浏览器失败", true);
+      notifyRemoteFailure({ deviceId: hostId, notify: toast }, remoteLinkIssue(e), () => copyToClipboard(urlToOpen));
     } finally {
       setBusyAction(false);
     }

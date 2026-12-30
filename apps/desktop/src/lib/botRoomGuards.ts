@@ -5,7 +5,7 @@
 import {
   ASSISTANT_ATTACHMENT_LIMITS, botModelToChat, isBotTurnFailureCode, type AssistantImageUploadInput, type AssistantItemAttachment, type BotChatModel,
   ASSISTANT_NEEDS_YOU_PATH, BOT_HANDOFFS_API_PREFIX, BOT_PRESET_TEMPLATES as PROTOCOL_BOT_PRESET_TEMPLATES,
-  BOT_ROLE_KINDS, BOT_ROOMS_API_PREFIX, PROJECT_BOT_DEFAULT_COLORS,
+  BOT_ROLE_KINDS, BOT_ROOMS_API_PREFIX, PROJECT_BOT_DEFAULT_COLORS, checkBotRoomMemberReceipt,
   type Agent, type BotHandoffRecord, type BotRoleKind, type BotRoomMessage as ProtocolBotRoomMessage,
   type BotRoomRecord as ProtocolBotRoomRecord, type BotRoomReplyMode, type BotTemplateId, type Device,
   type NeedsYouItem as ProtocolNeedsYouItem, type NeedsYouOverview, type NeedsYouSource, type NeedsYouUrgency, type SpaceInfo,
@@ -145,11 +145,28 @@ export interface NeedsYouItem extends ProtocolNeedsYouItem { projectId?: string;
 export interface NeedsYouSnapshot extends NeedsYouOverview { items: NeedsYouItem[]; }
 export interface BotRoomMessage extends Omit<ProtocolBotRoomMessage, "sequence"> {
   id: string; sequence: number; senderType: "user" | "bot" | "system"; senderId: string; senderName: string; mentions?: string[];
+  /** Device-only failed draft. Never accepted from the network or included in history cursors. */
+  localDraftFailure?: true;
   replyToMessageId?: string; runStatus?: BotRoomRunStatus; failureReason?: string;
 }
 export interface BotRoomRecord extends Omit<ProtocolBotRoomRecord, "leadBotId" | "sequence" | "stoppedThroughSequence"> {
   leadBotId: string | null; kind?: BotRoomKind; directBotId?: string; sequence?: number; stoppedThroughSequence?: number; runRevision?: number; busy?: boolean;
   hasMoreMessages?: boolean; nextBeforeSequence?: number; nextAfterSequence?: number; messages: BotRoomMessage[];
+}
+
+/** Only an explicit, matching user receipt can consume an editor revision.
+ * A 2xx room snapshot, an unrelated reply or a different attachment is not an ACK. */
+export function checkBotDraftReceipt(roomId: string, text: string, requestId: string | undefined, raw: unknown,
+  memberIds?: string[], images: AssistantImageUploadInput[] = []) {
+  const m = asRecord(raw);
+  if (memberIds) checkBotRoomMemberReceipt(roomId, text, memberIds, raw);
+  const files = Array.isArray(m?.attachments) ? m.attachments : [];
+  if (!m || !nonEmpty(m.messageId) || m.roomId !== roomId || m.role !== "user" || m.text !== text.trim() ||
+      (m.requestId != null && m.requestId !== requestId) || files.length !== images.length ||
+      images.some((image, i) => {
+        const file = asRecord(files[i]);
+        return !file || file.kind !== "image" || file.mime !== image.mime || (image.name && file.name !== image.name);
+      })) throw createBotRoomHttpError(502, "missing_ack", "未收到匹配的消息回执，草稿已保留。");
 }
 export interface BotCollaborationState {
   needsYou: NeedsYouSnapshot | null; needsYouLoading: boolean; rooms: BotRoomRecord[];
@@ -274,7 +291,9 @@ export function mergeRoomMessages(existing: readonly BotRoomMessage[], incoming:
   const byId = new Map<string, BotRoomMessage>();
   for (const m of existing) byId.set(m.messageId || m.id, m);
   for (const m of incoming) byId.set(m.messageId || m.id, m);
-  const list = [...byId.values()];
+  const rows = [...byId.values()];
+  const receipts = new Set(rows.filter(m => !m.localDraftFailure && m.role === "user" && m.requestId).map(m => m.requestId));
+  const list = rows.filter(m => !m.localDraftFailure || !receipts.has(m.requestId));
   return list.some((m) => m.sequence > 0)
     ? list.sort((a, b) => ((a.sequence || Number.MAX_SAFE_INTEGER) - (b.sequence || Number.MAX_SAFE_INTEGER)) || a.createdAt - b.createdAt)
     : list;

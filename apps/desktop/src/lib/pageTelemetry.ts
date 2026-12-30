@@ -98,6 +98,15 @@ function reconcile(explicitMeta?: Record<string, unknown>): PageTelemetryContext
   const next = buildContext(base.l1, base.l2, effectiveL3);
 
   if (activeContext && activeContext.pagePath === next.pagePath) {
+    if (explicitMeta?.forceRecord === true) {
+      logger.info("ui.page", "page.reenter", {
+        ...explicitMeta,
+        l1: next.l1,
+        ...(next.l2 ? { l2: next.l2 } : {}),
+        ...(next.l3 ? { l3: next.l3 } : {}),
+        pagePath: next.pagePath,
+      });
+    }
     return { ...activeContext };
   }
 
@@ -151,7 +160,11 @@ export function pushL3Surface(surface: string, meta?: Record<string, unknown>): 
   const clean = sanitizeSegment(surface, MAX_L3_LEN);
   if (!clean) return getCurrentPageContext();
   if (l3Stack.length >= MAX_L3_STACK) {
-    l3Stack.shift();
+    const dropped = l3Stack.shift();
+    logger.warn("ui.page", "page.l3_stack_overflow", {
+      evictedSurface: dropped?.surface,
+      maxDepth: MAX_L3_STACK,
+    });
   }
   l3Stack.push({ surface: clean, meta });
   return reconcile(meta);

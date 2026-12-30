@@ -1,0 +1,77 @@
+/* A single, stable list for partners. Pinning reorders a row instead of duplicating it. */
+.ap-screen .rd-panel.ap-directory .ap-page-head {
+  background: var(--radio-base);
+  border-bottom: 0;
+}
+.ap-screen .rd-panel.ap-directory .ap-page-scroll { gap: 5px; padding-top: 2px; }
+.ap-screen .rd-panel.ap-directory .ap-line {
+  padding: 8px 6px;
+  border-radius: 9px;
+  border: 0;
+  color: var(--radio-ink);
+  box-shadow: none;
+}
+.ap-screen .rd-panel.ap-directory .ap-line small { color: var(--radio-muted); }
+.ap-screen .rd-panel.ap-directory .ap-line .ap-face {
+  width: 36px;
+  height: 36px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--radio-sheet);
+}
+.ap-screen .rd-panel.ap-directory .ap-directory-self {
+  background: var(--radio-sheet);
+  padding: 10px;
+  margin-bottom: 7px;
+}
+.ap-screen .ap-directory .ap-directory-view {
+  gap: 14px;
+  justify-content: flex-start;
+  border-bottom: 1px solid var(--ap-line);
+  display: flex;
+  padding: 0 5px;
+}
+.ap-screen .ap-directory .ap-directory-view .pk-btn {
+  border: 0;
+  flex: none;
+  color: var(--radio-muted);
+  background: transparent;
+  border-radius: 0;
+  padding-inline: 2px;
+  height: 34px;
+  box-shadow: none;
+}
+.ap-screen .ap-directory .ap-directory-view .pk-btn[aria-pressed=true] {
+  color: var(--radio-ink);
+  box-shadow: inset 0 -2px var(--ap-accent, currentColor);
+}
+.ap-screen .ap-directory .ap-line:enabled:hover { background: var(--ap-accent-soft, var(--radio-sheet)); }
+.ap-partner-create .ap-card-owner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 6px;
+  margin: auto;
+  padding: 20px 0;
+  overflow-wrap: anywhere;
+}
+.ap-partner-create .ap-card-owner .ap-face {
+  width: 78px;
+  height: 78px;
+  object-fit: cover;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px var(--ap-line);
+}
+.ap-card-owner strong { font-size: calc(17px * var(--ts, 1)); margin-top: 9px; }
+.ap-screen .ap-card-owner .pk-btn { margin-top: 18px; min-height: 38px; }
+.ap-incoming-form { display: flex; flex-direction: column; gap: 12px; padding: 16px 2px; }
+.ap-shell .ap-screen .ap-identity-label span[title] { flex: 1; }
+.ap-shell .ap-screen .ap-partner-create .ap-inbox-filter .pk-btn[aria-pressed] {
+  min-height: 29px; box-shadow: none; border: 0; color: var(--radio-muted); background: transparent;
+}
+.ap-shell .ap-screen .ap-partner-create .ap-inbox-filter .pk-btn[aria-pressed=true] {
+  color: var(--radio-ink); background: var(--radio-base); box-shadow: var(--radio-shadow);
+}
+.ap-shell .ap-screen .ap-partner-create .ap-inbox-filter .pk-btn[aria-pressed=false]:hover { color: var(--radio-ink); }
+.ap-screen .ap-directory .ap-directory-view .pk-btn.pk-btn { border-radius: 0; }

@@ -2188,19 +2188,6 @@
   color: var(--muted);
 }
 
-.bot-chat-busy-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--primary);
-  animation: bot-busy-pulse 1.4s ease-in-out infinite;
-}
-
-@keyframes bot-busy-pulse {
-  0%, 100% { opacity: 0.4; transform: scale(0.9); }
-  50% { opacity: 1; transform: scale(1.1); }
-}
-
 .bot-chat-busy-stop {
   appearance: none;
   border: 0;
@@ -2516,7 +2503,6 @@ html[data-kb-open="true"] .mp-shell.is-v3.no-tabs .bot-chat-composer-wrap.is-mob
 :root[data-user-idle] .bot-side-head.has-origin-glide .bot-side-identity,
 html[data-app-focused="false"] .bot-side-head.has-origin-glide .bot-side-identity,
 :root[data-calm] .bot-team-row.is-anchor-restored,
-:root[data-calm] .bot-chat-busy-dot,
 :root[data-calm] .asst-approval-settled-line,
 :root[data-idle] .asst-approval-settled-line,
 :root[data-blurred] .asst-approval-settled-line,
@@ -2542,7 +2528,6 @@ html[data-app-focused="false"] .bot-side-stage {
   .bot-side-panel,
   .bot-side-head.has-origin-glide .bot-side-identity,
   .bot-team-row.is-anchor-restored,
-  .bot-chat-busy-dot,
   .asst-approval-settled-line,
   .bot-avatar-ring,
   .bot-team-row {

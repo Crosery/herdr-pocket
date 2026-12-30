@@ -1,5 +1,5 @@
-import { lazy, memo, Suspense, useLayoutEffect, useMemo, useRef } from "react";
-import { ArrowLeft, FileText, LayoutGrid, Plus, RadioTower, Search, Signal, ZoomIn } from "lucide-react";
+import { lazy, memo, Suspense, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ArrowLeft, ChevronRight, FileText, LayoutGrid, Plus, RadioTower, Search, Signal, SlidersHorizontal, ZoomIn } from "lucide-react";
 import {
   accountLiveStateLabelOf,
   type AssistantPhoneAccount,
@@ -8,7 +8,11 @@ import {
 } from "../lib/assistantPhoneState";
 import { PocketButton, PocketIconButton, PocketInput } from "./PocketUI";
 import { SocialBrandIcon } from "./SocialBrandIcons";
-import { assistantConfigStore } from "../lib/assistant";
+import type { AssistantConnectorConfig } from "@herdr-pocket/protocol";
+import { phoneChannelName, phoneConnectorKind, phoneConnectorStatus, type PhoneConnectionPage } from "../lib/phoneConnectionCatalog";
+import { usePhoneConnections } from "./usePhoneConnections";
+import { fitPhoneSourceRows } from "./fitPhoneSourceRows";
+import { PhoneNotificationPreference } from "./PhoneNotificationPreference";
 import { assistantSourcesStore } from "../lib/assistantSourcesStore";
 import { phoneSubscriptionEntries, type PhoneSubscriptionEntry } from "../lib/phoneSubscriptionEntries";
 import { taskBoardStore } from "../lib/taskBoardStore";
@@ -16,22 +20,25 @@ import "../styles/phone-sources.css";
 
 const Connections = lazy(() => import("./AssistantInlineWorkspace").then(m => ({ default: m.AssistantSocialAccountsSpace })));
 const Subscriptions = lazy(() => import("./PhoneSubscriptionEditor").then(m => ({ default: m.PhoneSubscriptionEditor })));
-export type PhoneSourceSetup = "connection" | "subscription";
+const ProjectFeishu = lazy(() => import("./FeishuSocialAccountsEnhance").then(m => ({ default: m.FeishuSocialAccountsEnhance })));
+export type PhoneSourceSetup = "connection" | "subscription" | "project-feishu";
 
 export interface AssistantPhoneAccountRosterProps {
   assistantId: string;
+  assistantName?: string;
   accounts: readonly AssistantPhoneAccount[];
   activeAccountId: string | null;
   searchQuery: string;
   onSearchChange: (q: string) => void;
-  onSelectAccount: (accountId: string | null) => void;
+  onSelectAccount?: (accountId: string | null) => void;
   focus?: "accounts" | "subscriptions";
   setup?: PhoneSourceSetup | null;
   onSetup?: (page: PhoneSourceSetup | null) => void;
   onOpenMainSetup?: () => void;
 }
 
-function SourceHeading({ type, count }: {
+function SourceHeading({ type, count, children }: {
+  children?: ReactNode;
   type: "accounts" | "subscriptions";
   count: number;
 }) {
@@ -40,7 +47,8 @@ function SourceHeading({ type, count }: {
   return (
     <header className="phone-source-heading">
       <Icon size={16} aria-hidden="true" />
-      <strong>{accounts ? "连接" : "消息订阅"} · {count}</strong>
+      <strong>{accounts ? "连接" : "消息订阅"} <span className="mono">{count}</span></strong>
+      {children}
     </header>
   );
 }
@@ -56,14 +64,13 @@ function SubscriptionRow({ id, name, enabled, error }: PhoneSubscriptionEntry) {
 }
 
 // Keep this mounted only on the main assistant: the board and legacy connectors are owner-wide.
-function SubscriptionList() {
+function SubscriptionList({ connectors, children }: { connectors: readonly AssistantConnectorConfig[]; children: ReactNode }) {
   const sources = assistantSourcesStore.use(s => s);
   const feeds = taskBoardStore.use(s => s.feeds);
-  const connectors = assistantConfigStore.use(s => s.config?.connectors);
   const entries = phoneSubscriptionEntries(sources, feeds, connectors);
   return (
     <>
-      <SourceHeading type="subscriptions" count={entries.length} />
+      <SourceHeading type="subscriptions" count={entries.length}>{children}</SourceHeading>
       <ul className="phone-source-list">
         {entries.map(entry => <SubscriptionRow key={entry.id} {...entry} />)}
       </ul>
@@ -82,6 +89,7 @@ function accountHint(account: AssistantPhoneAccount) {
 
 export const AssistantPhoneAccountRoster = memo(function AssistantPhoneAccountRoster({
   assistantId,
+  assistantName,
   accounts,
   activeAccountId,
   searchQuery,
@@ -92,21 +100,46 @@ export const AssistantPhoneAccountRoster = memo(function AssistantPhoneAccountRo
   onSetup,
   onOpenMainSetup,
 }: AssistantPhoneAccountRosterProps) {
-  const editor = assistantId === "main" && onSetup ? setup : null;
+  const main = assistantId === "main";
+  const { connectors, reason, canConfigure } = usePhoneConnections(assistantId);
+  const editor = onSetup && (main ? setup !== "project-feishu" : setup === "project-feishu") ? setup : null;
+  const [page, setPage] = useState<PhoneConnectionPage | null>(null);
+  const repair = Boolean(page?.connectorId && page.mode !== "manage");
+  const nested = editor === "connection" && page != null && (!page.fromRoster || repair);
+  const backToSources = () => {
+    if (repair && page?.connectorId) setPage({ ...page, connectorId: page.connectorId, mode: "manage" });
+    else if (nested) setPage(null);
+    else onSetup?.(null);
+  };
+  const title = editor === "project-feishu" ? "飞书 / Lark" : editor === "subscription" ? "添加订阅" :
+    page ? phoneChannelName[page.kind] : "添加连接";
   const scroller = useRef<HTMLDivElement>(null);
   const addButton = useRef<HTMLButtonElement | null>(null);
   const back = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
     if (editor) back.current?.focus({ preventScroll: true });
     else if (addButton.current) {
-      addButton.current.focus({ preventScroll: true });
+      if (addButton.current.isConnected) addButton.current.focus({ preventScroll: true });
+      else if (scroller.current) {
+        // Deletion removed the previous focus target. Return to the revised
+        // roster and its count, not to an arbitrary offset in the next row.
+        scroller.current.scrollTop = 0;
+        scroller.current.querySelector<HTMLButtonElement>(".phone-source-add")?.focus({ preventScroll: true });
+      }
       addButton.current = null;
     }
-  }, [editor]);
-  const addSource = (page: PhoneSourceSetup, emphasized = false) => assistantId === "main" && onSetup && (
+    if (!editor) setPage(null);
+  }, [editor, page]);
+  const manage = (button: HTMLButtonElement, connector: AssistantConnectorConfig) => {
+    if (!main || !onSetup) return;
+    addButton.current = button;
+    setPage({ kind: phoneConnectorKind(connector), connectorId: connector.id, mode: "manage", fromRoster: true });
+    onSetup("connection");
+  };
+  const addSource = (page: PhoneSourceSetup) => onSetup && (
     <PocketButton
       size="sm"
-      variant={emphasized ? "soft" : "ghost"}
+      variant="ghost"
       className="phone-source-add"
       data-testid={`phone-add-${page}`}
       onClick={event => {
@@ -115,7 +148,7 @@ export const AssistantPhoneAccountRoster = memo(function AssistantPhoneAccountRo
       }}
     >
       <Plus size={15} aria-hidden />
-      {page === "connection" ? "添加连接" : "添加订阅"}
+      {page === "connection" ? "添加连接" : page === "project-feishu" ? "飞书绑定" : "添加订阅"}
     </PocketButton>
   );
   const subscriptions = useRef<HTMLElement>(null);
@@ -126,8 +159,18 @@ export const AssistantPhoneAccountRoster = memo(function AssistantPhoneAccountRo
     pane.scrollTop = target ? pane.scrollTop + target.getBoundingClientRect().top - pane.getBoundingClientRect().top : 0;
   }, [assistantId, focus]);
   const own = useMemo(() => accounts.filter(a => a.assistantId === assistantId), [accounts, assistantId]);
-  const allSelected = !own.some(a => a.id === activeAccountId);
-  const showAccountSearch = own.length > 0 || searchQuery.trim().length > 0;
+  const byConnector = useMemo(() => new Map(connectors.map(c => [c.id, c])), [connectors]);
+  // Services are configurable sources, not chat accounts. Only real accounts
+  // enter the inbox filter; disabled, non-chat and legacy entries stay reachable.
+  const services = useMemo(() => {
+    const listed = new Set(own.map(a => a.connectorId || a.id));
+    return connectors.filter(c => !listed.has(c.id));
+  }, [own, connectors]);
+  useLayoutEffect(() => fitPhoneSourceRows(scroller.current), [editor, own, services, searchQuery]);
+  const count = own.length + services.length;
+  const allSelected = activeAccountId === null;
+  const missingSelection = !allSelected && !own.some(a => a.id === activeAccountId);
+  const showAccountSearch = count > 0 || searchQuery.trim().length > 0;
   const showAllFilter = own.length > 0 || activeAccountId !== null;
   const filtered = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -136,24 +179,43 @@ export const AssistantPhoneAccountRoster = memo(function AssistantPhoneAccountRo
         .some(value => value?.toLowerCase().includes(q)));
   }, [own, searchQuery]);
 
+  const visibleServices = services.filter(c =>
+    [c.label, phoneChannelName[phoneConnectorKind(c)], phoneConnectorStatus(c).label]
+      .some(value => value?.toLowerCase().includes(searchQuery.trim().toLowerCase())));
   return (
     <div className="ap-page rd-panel rd-matrix phone-sources">
       {editor && (
-        <section className="ap-page phone-source-editor" data-testid="phone-source-setup">
+        <section className="ap-page phone-source-editor" data-testid="phone-source-setup"
+          onKeyDown={event => {
+            if (event.key !== "Escape" || !nested || event.defaultPrevented || event.nativeEvent.isComposing) return;
+            event.preventDefault();
+            event.stopPropagation();
+            backToSources();
+          }}>
           <div className="ap-page-head">
-            <PocketIconButton ref={back} size="sm" aria-label="返回来源" data-testid="phone-source-setup-back" onClick={() => onSetup?.(null)}>
+            <PocketIconButton ref={back} size="sm" aria-label={repair ? "返回账号管理" : nested ? "返回连接列表" : "返回来源"} data-testid="phone-source-setup-back" onClick={backToSources}>
               <ArrowLeft size={16} />
             </PocketIconButton>
-            <strong>{editor === "connection" ? "添加连接" : "添加订阅"}</strong>
+            <strong className="truncate">{title}</strong>
           </div>
           <Suspense fallback={<p className="ap-note">正在打开…</p>}>
-            {editor === "connection" ? <Connections /> : <div className="ap-page-scroll"><Subscriptions /></div>}
+            {editor === "connection" ? <Connections page={page} onPageChange={next => {
+              if (!next && page?.fromRoster) backToSources();
+              else setPage(next);
+            }} /> : editor === "project-feishu" ? (
+              <div className="ap-page-scroll phone-connection-detail">
+                {reason && <p className="phone-connection-note" role="status">{reason}</p>}
+                {canConfigure && <ProjectFeishu assistantId={assistantId} assistantName={assistantName} />}
+              </div>
+            ) : <div className="ap-page-scroll"><Subscriptions /></div>}
           </Suspense>
         </section>
       )}
       <div className="ap-page-scroll" data-testid="phone-source-hub" ref={scroller} hidden={Boolean(editor)}>
         <section data-testid="assistant-phone-account-roster" aria-label="连接">
-          <SourceHeading type="accounts" count={own.length} />
+          <SourceHeading type="accounts" count={count}>
+            {addSource(main ? "connection" : "project-feishu")}
+          </SourceHeading>
           {showAccountSearch && (
             <div className="ap-roster-search">
               <Search size={14} aria-hidden="true" />
@@ -167,7 +229,12 @@ export const AssistantPhoneAccountRoster = memo(function AssistantPhoneAccountRo
             </div>
           )}
           <div className="ap-roster-list" role="group" aria-label="选择账号">
-            {showAllFilter && (
+            {missingSelection && (
+              <p className="phone-connection-note" role="status" data-testid="phone-source-unavailable">
+                原账号不可用，请重新选择账号或全部消息。
+              </p>
+            )}
+            {showAllFilter && onSelectAccount && (
               <PocketButton
                 variant="ghost"
                 data-testid="phone-source-all"
@@ -185,16 +252,9 @@ export const AssistantPhoneAccountRoster = memo(function AssistantPhoneAccountRo
             {filtered.map(acct => {
               const state = accountStatus(acct);
               const hint = accountHint(acct);
-              return (
-                <PocketButton
-                  variant="ghost"
-                  key={acct.id}
-                  data-testid={`phone-source-account-${acct.id}`}
-                  aria-pressed={activeAccountId === acct.id}
-                  className={`ap-roster-row${activeAccountId === acct.id ? " is-selected" : ""}`}
-                  title={[acct.displayName, hint, accountLiveStateLabelOf(state)].filter(Boolean).join(" · ")}
-                  onClick={() => onSelectAccount(acct.id)}
-                >
+              const config = byConnector.get(acct.connectorId || acct.id);
+              const rowBody = (
+                <>
                   <span className="ap-roster-brand-box">
                     {acct.avatarUrl ? (
                       <img src={acct.avatarUrl} alt="" className="ap-app-avatar-img" loading="lazy" />
@@ -209,40 +269,89 @@ export const AssistantPhoneAccountRoster = memo(function AssistantPhoneAccountRo
                   {acct.unreadCount > 0 && <span className="rd-count mono" aria-label={`${acct.unreadCount} 条未读`}>
                     {acct.unreadCount > 99 ? "99+" : acct.unreadCount}
                   </span>}
-                  <span className={`ap-roster-state is-${state}`}>{accountLiveStateLabelOf(state)}</span>
+                  <span className={`ap-roster-state is-${state}`}>
+                    {config?.enabled && config.liveState === "needs_credentials" ? "需补密钥" : accountLiveStateLabelOf(state)}
+                  </span>
+                </>
+              );
+              return (
+                <div key={acct.id} className="phone-account-line">
+                  {onSelectAccount ? (
+                    <PocketButton
+                      variant="ghost"
+                      data-testid={`phone-source-account-${acct.id}`}
+                      aria-pressed={activeAccountId === acct.id}
+                      className={`ap-roster-row${activeAccountId === acct.id ? " is-selected" : ""}`}
+                      title={[acct.displayName, hint, accountLiveStateLabelOf(state)].filter(Boolean).join(" · ")}
+                      onClick={() => onSelectAccount(acct.id)}
+                    >
+                      {rowBody}
+                    </PocketButton>
+                  ) : (
+                    <div
+                      data-testid={`phone-source-account-${acct.id}`}
+                      className="ap-roster-row is-readonly"
+                      title={[acct.displayName, hint, accountLiveStateLabelOf(state)].filter(Boolean).join(" · ")}
+                    >
+                      {rowBody}
+                    </div>
+                  )}
+                  {config && onSetup && (
+                    <PocketIconButton size="sm" aria-label={`管理${acct.displayName}`} data-testid={`phone-manage-${config.id}`}
+                      onClick={event => manage(event.currentTarget, config)}>
+                      <SlidersHorizontal size={15} />
+                    </PocketIconButton>
+                  )}
+                </div>
+              );
+            })}
+            {visibleServices.length > 0 && <strong className="phone-connection-note">其他连接</strong>}
+            {visibleServices.map(c => {
+              const kind = phoneConnectorKind(c);
+              return (
+                <PocketButton key={c.id} variant="ghost" className="ap-roster-row phone-service"
+                  data-testid={`phone-manage-${c.id}`} onClick={e => manage(e.currentTarget, c)} disabled={!onSetup}>
+                  <SocialBrandIcon brand={kind} size={30} />
+                  <span className="ap-roster-meta">
+                    <strong className="truncate">{c.label || phoneChannelName[kind]}</strong>
+                    <small className="truncate">{phoneChannelName[kind]} · {phoneConnectorStatus(c).label}</small>
+                  </span>
+                  <ChevronRight size={15} aria-hidden />
                 </PocketButton>
               );
             })}
-            {!filtered.length && (
+            {!filtered.length && !visibleServices.length && (
               <div className="ap-roster-empty" data-testid="phone-roster-empty">
-                {own.length
+                {count
                   ? "没有匹配的应用或账号"
                   : assistantId === "main"
-                    ? "尚未接入消息渠道，接入飞书、微信等应用后即可在这里收发消息。"
-                    : "当前协作助理暂无独立连接；外部应用连接与订阅统一由主助理管理。"}
+                    ? "尚未接入消息渠道。点“添加连接”开始。"
+                    : "可为当前助理独立绑定飞书。"}
               </div>
             )}
           </div>
-          {addSource("connection", own.length === 0)}
-          {assistantId !== "main" && own.length === 0 && onOpenMainSetup && (
-            <PocketButton
-              size="sm"
-              variant="soft"
-              className="phone-source-add"
-              data-testid="phone-source-open-main-setup"
-              onClick={onOpenMainSetup}
-            >
-              <Plus size={15} aria-hidden />
-              前往主助理手机接入
-            </PocketButton>
+          {!main && onOpenMainSetup && (
+            <div className="phone-borrow-main">
+              <span>其他连接与订阅统一由主助理管理。</span>
+              <PocketButton
+                size="sm"
+                variant="ghost"
+                className="phone-source-add"
+                data-testid="phone-source-open-main-setup"
+                onClick={onOpenMainSetup}
+              >
+                前往主助理手机接入
+                <ChevronRight size={15} aria-hidden />
+              </PocketButton>
+            </div>
           )}
         </section>
         {assistantId === "main" && (
           <section ref={subscriptions} data-testid="assistant-phone-subscriptions" aria-label="消息订阅">
-            <SubscriptionList />
-            {addSource("subscription")}
+            <SubscriptionList connectors={connectors}>{addSource("subscription")}</SubscriptionList>
           </section>
         )}
+        <PhoneNotificationPreference />
       </div>
     </div>
   );

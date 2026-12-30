@@ -5,7 +5,7 @@ import {
   isQuestionToolName, isUserVisibleMessageToolName, mergeAdjacentSplitCommandLabel, normalizeAssistantDedupText,
   parseAskQuestionInput, parseHcPeerEnvelope, parseLocalCommandOutputTag, parseModelSwitchEvent,
   parsePeerProtocolEnvelope, parseSlashCommandTag, parseStructuredUserBlock, resolveHcSenderAgentKey,
-  resolveUserVisibleToolPromotions, sanitizeAntigravityUserMessageText, splitFiles, summarizeAskQuestionInput,
+  resolveUserMessageCopyText, resolveUserVisibleToolPromotions, sanitizeAntigravityUserMessageText, splitFiles, summarizeAskQuestionInput,
   summarizeUserVisibleMessageToolInput, unwrapPastedContent,
   type ChatDisplayMode, type ConvEvent, type PromotedToolMessageMeta,
 } from "@herdr-pocket/protocol";
@@ -54,6 +54,8 @@ export type ChatRow =
       injected?: string;
       attachedLines: string[];
       attachedCount: number;
+      /** Verbatim text to copy when the user clicks "复制消息" (only authoritative attachments stripped). */
+      copyText?: string;
       /** The transcript copy as the agent got it, when it differs from `text`: matching optimistic sends needs the paste boundaries. */
       matchText?: string;
     }
@@ -1946,7 +1948,8 @@ function foldConvEventsInternal(
         const displaySourceText = sanitizedUser.text;
         const unwrapped = unwrapPastedContent(displaySourceText);
         const split = splitFiles(unwrapped.text);
-        const nextText = split.text || (split.count ? "" : unwrapped.text.trim());
+        const copyText = resolveUserMessageCopyText(unwrapped.text, e.attachments);
+        const nextText = split.text || (split.count ? "" : unwrapped.text);
         let prevRow: Extract<ChatRow, { kind: "user" }> | undefined;
         for (let j = rows.length - 1; j >= 0; j -= 1) {
           const cand = rows[j]!;
@@ -1987,6 +1990,7 @@ function foldConvEventsInternal(
           injected: e.injected?.trim() || undefined,
           attachedLines: split.lines,
           attachedCount: split.count,
+          copyText,
           ...(unwrapped.pasted.length ? { matchText: e.text } : {}),
         });
         break;

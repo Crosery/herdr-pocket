@@ -17,7 +17,7 @@ use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -98,8 +98,21 @@ struct FileLine<'a> {
 }
 
 enum Cmd {
-    Line(String),
+    Line(String, Option<Sender<Result<(), String>>>),
     Flush(Sender<()>),
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoggingAuditStats {
+    pub emitted_total: u64,
+    pub written_total: u64,
+    pub dropped_pre_init: u64,
+    pub write_error_count: u64,
+    pub rotate_count: u64,
+    pub rotate_error_count: u64,
+    pub relay_dropped: u64,
+    pub relay_rate_limited: u64,
 }
 
 struct Logger {
@@ -110,6 +123,14 @@ struct Logger {
     min_level: AtomicU8,
     upload: AtomicBool,
     dir: OnceLock<PathBuf>,
+    emitted_total: AtomicU64,
+    written_total: AtomicU64,
+    dropped_pre_init: AtomicU64,
+    write_error_count: AtomicU64,
+    rotate_count: AtomicU64,
+    rotate_error_count: AtomicU64,
+    relay_dropped: AtomicU64,
+    relay_rate_limited: AtomicU64,
 }
 
 fn logger() -> &'static Logger {
@@ -121,7 +142,39 @@ fn logger() -> &'static Logger {
         min_level: AtomicU8::new(0),
         upload: AtomicBool::new(true),
         dir: OnceLock::new(),
+        emitted_total: AtomicU64::new(0),
+        written_total: AtomicU64::new(0),
+        dropped_pre_init: AtomicU64::new(0),
+        write_error_count: AtomicU64::new(0),
+        rotate_count: AtomicU64::new(0),
+        rotate_error_count: AtomicU64::new(0),
+        relay_dropped: AtomicU64::new(0),
+        relay_rate_limited: AtomicU64::new(0),
     })
+}
+
+pub fn audit_stats() -> LoggingAuditStats {
+    let lg = logger();
+    LoggingAuditStats {
+        emitted_total: lg.emitted_total.load(Ordering::Relaxed),
+        written_total: lg.written_total.load(Ordering::Relaxed),
+        dropped_pre_init: lg.dropped_pre_init.load(Ordering::Relaxed),
+        write_error_count: lg.write_error_count.load(Ordering::Relaxed),
+        rotate_count: lg.rotate_count.load(Ordering::Relaxed),
+        rotate_error_count: lg.rotate_error_count.load(Ordering::Relaxed),
+        relay_dropped: lg.relay_dropped.load(Ordering::Relaxed),
+        relay_rate_limited: lg.relay_rate_limited.load(Ordering::Relaxed),
+    }
+}
+
+pub fn record_relay_rate_limit() {
+    logger().relay_rate_limited.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn record_relay_dropped(count: usize) {
+    if count > 0 {
+        logger().relay_dropped.fetch_add(count as u64, Ordering::Relaxed);
+    }
 }
 
 pub fn now_ms() -> i64 {
@@ -136,18 +189,13 @@ fn relay_worthy(level: Level, kind: &str) -> bool {
     !(kind == "dep" && level < Level::Error)
 }
 
-/// Writes one line. `data` may be `Value::Null` for none. Never panics, never blocks on disk.
-pub fn write(level: Level, src: &str, kind: &str, msg: &str, data: Value) {
+fn prepare_line(level: Level, src: &str, kind: &str, msg: &str, data: Value) -> Option<String> {
     let lg = logger();
     if (level as u8) < lg.min_level.load(Ordering::Relaxed) {
-        return;
+        return None;
     }
     let kind = redact::clip(kind.trim(), 40);
-    let kind = if kind.is_empty() {
-        "app".to_string()
-    } else {
-        kind
-    };
+    let kind = if kind.is_empty() { "app".to_string() } else { kind };
     let msg = redact::line(msg, MSG_MAX);
     let ts = now_ms();
     let mut file_data = match data {
@@ -163,34 +211,19 @@ pub fn write(level: Level, src: &str, kind: &str, msg: &str, data: Value) {
     if let Some(d) = file_data.as_mut() {
         redact::value(d, FILE_VALUE_MAX);
     }
-    let line = FileLine {
-        ts,
-        t: local_time(ts),
-        level,
-        src,
-        kind: &kind,
-        msg: &msg,
-        data: file_data.as_ref(),
-    };
-    let Ok(json) = serde_json::to_string(&line) else {
-        return;
-    };
+    let line = FileLine { ts, t: local_time(ts), level, src, kind: &kind, msg: &msg, data: file_data.as_ref() };
+    let json = serde_json::to_string(&line).ok()?;
     if cfg!(debug_assertions) {
         eprintln!("[{}] {} {}: {}", level.as_str(), src, kind, msg);
     }
-    send_line(json);
+    lg.emitted_total.fetch_add(1, Ordering::Relaxed);
     if lg.upload.load(Ordering::Relaxed) && relay_worthy(level, &kind) {
         let transitioned_non_empty = if let Ok(mut q) = lg.relay.lock() {
             let was_empty = q.is_empty();
-            q.push_back(RelayEntry {
-                ts,
-                level,
-                kind,
-                msg,
-                data: relay_data,
-            });
+            q.push_back(RelayEntry { ts, level, kind, msg, data: relay_data });
             while q.len() > RELAY_QUEUE_MAX {
                 q.pop_front();
+                lg.relay_dropped.fetch_add(1, Ordering::Relaxed);
             }
             was_empty
         } else {
@@ -202,6 +235,39 @@ pub fn write(level: Level, src: &str, kind: &str, msg: &str, data: Value) {
             crate::relaylog::notify_queued();
         }
     }
+    Some(json)
+}
+
+/// Writes one line asynchronously (for internal Rust callers). Never panics, never blocks on disk.
+pub fn write(level: Level, src: &str, kind: &str, msg: &str, data: Value) {
+    if let Some(json) = prepare_line(level, src, kind, msg, data) {
+        send_line(json);
+    }
+}
+
+/// Writes one line and waits until the background writer thread flushes it to disk.
+/// Never conflates in-memory channel enqueueing with confirmed disk persistence.
+pub fn write_confirmed(level: Level, src: &str, kind: &str, msg: &str, data: Value) -> Result<(), String> {
+    let Some(json) = prepare_line(level, src, kind, msg, data) else {
+        return Ok(());
+    };
+    let tx = logger().tx.lock().ok().and_then(|g| g.clone());
+    match tx {
+        Some(tx) => {
+            let (ack_tx, ack_rx) = mpsc::channel();
+            if let Err(mpsc::SendError(Cmd::Line(json, _))) = tx.send(Cmd::Line(json, Some(ack_tx))) {
+                push_pending(json);
+                return Err("log_writer_channel_closed".to_string());
+            }
+            ack_rx
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| "log_disk_flush_timeout".to_string())?
+        }
+        None => {
+            push_pending(json);
+            Err("log_writer_not_initialized_queued_only".to_string())
+        }
+    }
 }
 
 fn send_line(json: String) {
@@ -209,7 +275,7 @@ fn send_line(json: String) {
     let tx = lg.tx.lock().ok().and_then(|g| g.clone());
     match tx {
         Some(tx) => {
-            if let Err(mpsc::SendError(Cmd::Line(json))) = tx.send(Cmd::Line(json)) {
+            if let Err(mpsc::SendError(Cmd::Line(json, _))) = tx.send(Cmd::Line(json, None)) {
                 push_pending(json);
             }
         }
@@ -218,9 +284,11 @@ fn send_line(json: String) {
 }
 
 fn push_pending(json: String) {
-    if let Ok(mut p) = logger().pending.lock() {
+    let lg = logger();
+    if let Ok(mut p) = lg.pending.lock() {
         if p.len() >= PENDING_MAX {
             p.remove(0);
+            lg.dropped_pre_init.fetch_add(1, Ordering::Relaxed);
         }
         p.push(json);
     }
@@ -273,7 +341,8 @@ pub fn take_relay_batch(max: usize) -> Vec<RelayEntry> {
 
 /// Puts lines that could not be sent back in front of the queue.
 pub fn requeue(batch: Vec<RelayEntry>) {
-    let Ok(mut q) = logger().relay.lock() else {
+    let lg = logger();
+    let Ok(mut q) = lg.relay.lock() else {
         return;
     };
     for e in batch.into_iter().rev() {
@@ -281,11 +350,18 @@ pub fn requeue(batch: Vec<RelayEntry>) {
     }
     while q.len() > RELAY_QUEUE_MAX {
         q.pop_back();
+        lg.relay_dropped.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 pub fn relay_queue_len() -> usize {
     logger().relay.lock().map(|q| q.len()).unwrap_or(0)
+}
+
+pub fn clear_relay_queue() {
+    if let Ok(mut q) = logger().relay.lock() {
+        q.clear();
+    }
 }
 
 /// Keeps only the newest `keep` relay lines (the demo has no relay to take them).
@@ -340,13 +416,29 @@ pub fn init(dir: PathBuf, keep_days: u32) {
     if spawned.is_err() {
         return;
     }
+    let dropped = lg.dropped_pre_init.load(Ordering::Relaxed);
+    if dropped > 0 {
+        let ts = now_ms();
+        let gap_line = serde_json::json!({
+            "ts": ts,
+            "t": local_time(ts),
+            "level": "warn",
+            "src": "native",
+            "kind": "audit.gap",
+            "msg": "pre_init_pending_overflow",
+            "data": { "droppedPreInit": dropped }
+        });
+        if let Ok(json) = serde_json::to_string(&gap_line) {
+            let _ = tx.send(Cmd::Line(json, None));
+        }
+    }
     let pending = lg
         .pending
         .lock()
         .map(|mut p| std::mem::take(&mut *p))
         .unwrap_or_default();
     for line in pending {
-        let _ = tx.send(Cmd::Line(line));
+        let _ = tx.send(Cmd::Line(line, None));
     }
     if let Ok(mut g) = lg.tx.lock() {
         *g = Some(tx);
@@ -381,44 +473,92 @@ fn open_append(path: &Path) -> Option<BufWriter<File>> {
 
 /// `x.log` -> `x.1.log` -> ... -> `x.4.log` (dropped).
 pub fn rotate(dir: &Path) {
+    let lg = logger();
+    lg.rotate_count.fetch_add(1, Ordering::Relaxed);
     let _ = fs::remove_file(dir.join(file_name(KEEP_FILES - 1)));
     for i in (0..KEEP_FILES - 1).rev() {
         let from = dir.join(file_name(i));
-        if from.exists() {
-            let _ = fs::rename(&from, dir.join(file_name(i + 1)));
+        if from.exists() && fs::rename(&from, dir.join(file_name(i + 1))).is_err() {
+            lg.rotate_error_count.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
 
 fn writer_loop(dir: PathBuf, rx: Receiver<Cmd>) {
+    let lg = logger();
     let path = dir.join(file_name(0));
     let mut size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
     let mut out = open_append(&path);
+    let mut unrecorded_write_errors: u64 = 0;
     while let Ok(first) = rx.recv() {
         let mut acks = Vec::new();
+        let mut batch_line_acks: Vec<Sender<Result<(), String>>> = Vec::new();
+        let mut batch_buffered: u64 = 0;
         let mut next = Some(first);
         while let Some(cmd) = next.take() {
             match cmd {
-                Cmd::Line(line) => {
+                Cmd::Line(line, line_ack) => {
                     let len = line.len() as u64 + 1;
                     if size > 0 && size + len > MAX_FILE_BYTES {
                         if let Some(mut w) = out.take() {
-                            let _ = w.flush();
+                            if let Err(err) = w.flush() {
+                                lg.write_error_count.fetch_add(batch_buffered.max(1), Ordering::Relaxed);
+                                unrecorded_write_errors += batch_buffered.max(1);
+                                for a in batch_line_acks.drain(..) {
+                                    let _ = a.send(Err(format!("log_disk_flush_failed: {err}")));
+                                }
+                            } else {
+                                lg.written_total.fetch_add(batch_buffered, Ordering::Relaxed);
+                                for a in batch_line_acks.drain(..) {
+                                    let _ = a.send(Ok(()));
+                                }
+                            }
+                            batch_buffered = 0;
                         }
                         rotate(&dir);
                         out = open_append(&path);
                         size = 0;
                     }
+                    if out.is_none() {
+                        out = open_append(&path);
+                    }
                     if let Some(w) = out.as_mut() {
-                        if w.write_all(line.as_bytes())
-                            .and_then(|_| w.write_all(b"\n"))
-                            .is_ok()
-                        {
-                            size += len;
+                        if unrecorded_write_errors > 0 {
+                            let ts = now_ms();
+                            let gap_json = serde_json::json!({
+                                "ts": ts, "t": local_time(ts), "level": "warn", "src": "native",
+                                "kind": "audit.disk_gap", "msg": "disk_write_errors_recovered",
+                                "data": { "writeErrorCount": unrecorded_write_errors }
+                            })
+                            .to_string();
+                            if w.write_all(gap_json.as_bytes()).and_then(|_| w.write_all(b"\n")).is_ok() {
+                                size += gap_json.len() as u64 + 1;
+                                unrecorded_write_errors = 0;
+                            }
+                        }
+                        match w.write_all(line.as_bytes()).and_then(|_| w.write_all(b"\n")) {
+                            Ok(()) => {
+                                size += len;
+                                batch_buffered += 1;
+                                if let Some(ack) = line_ack {
+                                    batch_line_acks.push(ack);
+                                }
+                            }
+                            Err(err) => {
+                                lg.write_error_count.fetch_add(1, Ordering::Relaxed);
+                                unrecorded_write_errors += 1;
+                                out = None;
+                                if let Some(ack) = line_ack {
+                                    let _ = ack.send(Err(format!("log_disk_write_failed: {err}")));
+                                }
+                            }
                         }
                     } else {
-                        // The folder went away (cleaned by hand): try again on the next line.
-                        out = open_append(&path);
+                        lg.write_error_count.fetch_add(1, Ordering::Relaxed);
+                        unrecorded_write_errors += 1;
+                        if let Some(ack) = line_ack {
+                            let _ = ack.send(Err("log_file_open_failed".to_string()));
+                        }
                     }
                 }
                 Cmd::Flush(ack) => acks.push(ack),
@@ -426,7 +566,26 @@ fn writer_loop(dir: PathBuf, rx: Receiver<Cmd>) {
             next = rx.try_recv().ok();
         }
         if let Some(w) = out.as_mut() {
-            let _ = w.flush();
+            match w.flush() {
+                Ok(()) => {
+                    lg.written_total.fetch_add(batch_buffered, Ordering::Relaxed);
+                    for a in batch_line_acks {
+                        let _ = a.send(Ok(()));
+                    }
+                }
+                Err(err) => {
+                    lg.write_error_count.fetch_add(batch_buffered.max(1), Ordering::Relaxed);
+                    unrecorded_write_errors += batch_buffered.max(1);
+                    out = None;
+                    for a in batch_line_acks {
+                        let _ = a.send(Err(format!("log_disk_flush_failed: {err}")));
+                    }
+                }
+            }
+        } else if !batch_line_acks.is_empty() {
+            for a in batch_line_acks {
+                let _ = a.send(Err("log_file_unavailable".to_string()));
+            }
         }
         for ack in acks {
             let _ = ack.send(());
@@ -580,7 +739,7 @@ mod tests {
         let t = std::thread::spawn(move || writer_loop(d, rx));
         let line = "x".repeat(100_000);
         for _ in 0..45 {
-            tx.send(Cmd::Line(line.clone())).unwrap();
+            tx.send(Cmd::Line(line.clone(), None)).unwrap();
         }
         let (ack_tx, ack_rx) = mpsc::channel();
         tx.send(Cmd::Flush(ack_tx)).unwrap();

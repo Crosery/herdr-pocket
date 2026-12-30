@@ -275,6 +275,8 @@ export interface ChatNativePasteContext {
   handleFiles: (files: File[], insertRange?: ChatPasteInsertRange) => Promise<void> | void;
   onFallbackText?: (text: string, insertRange?: ChatPasteInsertRange) => void;
   onNotice?: (message: string, isError?: boolean) => void;
+  /** Optional fence returning true when the originating composer has unmounted, hidden, or switched agent. */
+  isStale?: () => boolean;
   /** Optional dependency injection overrides for hermetic unit tests. */
   probe?: typeof shouldProbeNativeClipboardForPaste;
   readNativeClipboard?: (includeBase64?: boolean) => Promise<ClipboardAttachmentNative[]>;
@@ -347,10 +349,13 @@ export async function runNativeClipboardPaste(
 ): Promise<void> {
   const isNative = (ctx.nativeAvailable ?? native.available)();
   if (isNative) {
+    if (ctx.isStale?.()) return;
     const localId = await ctx.resolveLocalHostId().catch(() => null);
+    if (ctx.isStale?.()) return;
     const isLocalHost = Boolean(localId && localId === ctx.agentDeviceId);
     const readClip = ctx.readNativeClipboard ?? native.readClipboardAttachments;
     const items = await readClip(!isLocalHost).catch(() => []);
+    if (ctx.isStale?.()) return;
 
     if (items.length > 0) {
       if (isLocalHost) {
@@ -380,6 +385,7 @@ export async function runNativeClipboardPaste(
     }
   }
 
+  if (ctx.isStale?.()) return;
   if (fallbackText) {
     ctx.onFallbackText?.(fallbackText, ctx.insertRange);
   }

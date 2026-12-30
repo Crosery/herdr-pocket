@@ -162,6 +162,7 @@ export interface StagedAttachment {
   put?: PutFile;
   file?: File;
   hostRef?: string;
+  sourceHostId?: string;
   isDir?: boolean;
   openPath?: string;
   openAgentKey?: string;
@@ -246,6 +247,7 @@ export function stageWorkspaceDragItem(item: WorkspaceDragItem, targetHostId: st
     size: 0,
     kind,
     hostRef,
+    sourceHostId: item.hostId,
     isDir,
     openPath: item.relPath,
     openAgentKey: item.agentKey,

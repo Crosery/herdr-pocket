@@ -56,7 +56,7 @@ function serializeToolInput(name: string, input: unknown): string {
   return body ? `${name} ${body}` : name;
 }
 
-function extractEventSearchField(
+export function extractEventSearchField(
   ev: ConvEvent,
 ): { field: ChatSearchField; text: string } | null {
   switch (ev.kind) {

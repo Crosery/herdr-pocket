@@ -2,25 +2,20 @@ import {
   applyResizeWeights, availableTabId, canonicalCausalLeafKey, cleanPersistedSpaceMaps, closeSpaceLeaves, dedupeFileTabs,
   detachDirtySpaceLeaves, fileAbsPath, fileAliases, findSameFileLeafInOtherTabs, isResolvedAlias, isValidPersistedTab,
   normalizeFilePane, pruneFileFromTab, pruneShellTabsByCausalOps, pruneShellTabsToCap, pruneTombstonedShellTabs,
-  remapShellIds, resolveFileInShell, retainLocalPanes, sameFile, uniqueShellTabs,
+  remapShellIds, resolveFileInShell, retainLocalPanes, sameFile, sameOpenFile, uniqueShellTabs,
 } from "./fileTabDedupe";
 import { dirtyFilePanesStore } from "./dirtyFilePanes";
+import { finishClosedBrowserLeaves } from "./browserSpaceLifecycle";
+import { findClosingSpaceForSpaceKey, isAgentHiddenBySpaceClose, isTabHiddenBySpaceClose, resolveDesktopAgentSpace } from "./spaceCloseState";
 import {
   bumpShellCausalSeq, isSpaceDeleted, isSpaceKeyDeleted, listShellCausalOpsAfter, readShellCausalSeq,
   reconcileSpaceTombstonesWithLiveSpaces, recordShellCausalOp,
 } from "../lib/deletionTombstones";
 import { omitPreviewLocation } from "../lib/htmlPreview";
-import {
-  surfaceModeToPaneMode,
-  type Agent,
-  type HerdrDoc,
-  type SpaceInfo,
-  type SubSession,
-  type SyncedFocusPositionV1,
-  type SyncedUiStateV1,
-} from "@herdr-pocket/protocol";
+import { surfaceModeToPaneMode, type Agent, type HerdrDoc, type SpaceInfo, type SubSession, type SyncedFocusPositionV1, type SyncedUiStateV1 } from "@herdr-pocket/protocol";
 import { autoChatSwitchController } from "../lib/autoChatSwitchController";
 import { browserSpacesStore, ensureUserBrowserSpaceForWebTab } from "../lib/browserSpaces";
+import { localHostIdStore } from "../lib/fonts";
 import { logAction } from "../lib/log";
 import { createStore, getAgentByKeyIndex, liveStore } from "../lib/store";
 import {
@@ -242,6 +237,8 @@ export interface AgentSpaceRef {
   cwd?: string;
   deviceId: string;
   where?: string;
+  spaceId?: string;
+  spaceName?: string;
 }
 
 export const ALL_SPACES_KEY = "__all__";
@@ -336,7 +333,7 @@ export function resolveAgentSpaceKey(
   a: AgentSpaceRef,
   spacesMap?: Record<string, readonly Pick<SpaceInfo, "id" | "name">[]>,
 ): string | null {
-  const sp = spaceNameFromWhere(a.where);
+  const sp = resolveDesktopAgentSpace(a, spacesMap?.[a.deviceId]) ?? spaceNameFromWhere(a.where);
   if (sp) return `${a.deviceId}\u0000${sp}`;
   const activeOrFirst = spacesMap?.[a.deviceId]?.find((s) => (s as SpaceInfo).active)?.name?.trim()
     || spacesMap?.[a.deviceId]?.[0]?.name?.trim();
@@ -496,10 +493,10 @@ export function tabSpaceKey(
     return `${tab.docHostId}\u0000${metaName || tab.docSpaceName}`;
   }
   const focused = focusedLeafOfTab(tab);
-  const direct = paneContentSpaceKey(focused.content, lookupAgent);
+  const direct = paneContentSpaceKey(focused.content, lookupAgent, hostSpacesMap);
   if (direct !== null) return direct;
   for (const leaf of tabLeaves(tab)) {
-    const k = paneContentSpaceKey(leaf.content, lookupAgent);
+    const k = paneContentSpaceKey(leaf.content, lookupAgent, hostSpacesMap);
     if (k !== null) return k;
   }
   return null;
@@ -511,12 +508,14 @@ export function visibleTabsForSpace(
   lookupAgent: (agentKey: string) => AgentSpaceRef | undefined,
   hostSpacesMap?: Record<string, readonly Pick<SpaceInfo, "id" | "name">[]>,
 ): ShellTab[] {
-  if (!selectedSpace) return tabs;
+  const dirtyMap = dirtyFilePanesStore.get();
+  const liveTabs = tabs.filter((t) => !isTabHiddenBySpaceClose(t, tabLeaves(t), lookupAgent, hostSpacesMap, dirtyMap));
+  if (!selectedSpace) return liveTabs;
   const sep = selectedSpace.indexOf("\u0000");
   const selHost = sep >= 0 ? selectedSpace.slice(0, sep) : "";
   const selName = sep >= 0 ? selectedSpace.slice(sep + 1) : selectedSpace;
   const matchedSpaceId = selHost ? hostSpacesMap?.[selHost]?.find((sp) => sp.name === selName)?.id : undefined;
-  return tabs.filter((t) => {
+  return liveTabs.filter((t) => {
     if (t.docHostId) {
       if (t.docHostId !== selHost) return false;
       if (matchedSpaceId && t.docSpaceId && t.docSpaceId === matchedSpaceId) return true;
@@ -869,8 +868,14 @@ export function onLastAgentPaneClosed(listener: CloseListener): () => void {
   closeListeners.add(listener);
   return () => closeListeners.delete(listener);
 }
-function noteClosedLeaves(leaves: SplitLeafNode[]): void {
+function noteClosedLeaves(leaves: SplitLeafNode[], causal = true): void {
+  const shared = finishClosedBrowserLeaves(leaves, shellStore.get(), tabLeaves);
   for (const { content } of leaves) {
+    if (causal && !(content.kind === "web" && shared?.has(content.webId))) {
+      const key = canonicalCausalLeafKey(content);
+      if (key && content.kind === "web") localLeafOpenedSeq.delete(key);
+      if (key) recordShellCausalOp({ kind: "close_leaf", key });
+    }
     if (content.kind !== "agent") continue;
     if (findTabWithLeaf(shellStore.get().tabs, (c) => c.kind === "agent" && c.agentKey === content.agentKey)) continue;
     for (const listener of closeListeners) listener(content.agentKey);
@@ -1350,6 +1355,7 @@ export function openAgentTab(
   const lookup = opts?.lookupAgent ?? makeLiveAgentLookup();
   const spacesMap = opts?.spacesMap ?? liveStore.get().spaces;
   const agent = lookup(agentKey);
+  if (agent && isAgentHiddenBySpaceClose({ ...agent, key: agentKey }, spacesMap[agent.deviceId])) return;
   const docCanonicalId =
     opts?.docMeta?.docHostId && opts.docMeta.docSpaceId && opts.docMeta.docTabId
       ? syncedHerdrTabId(opts.docMeta.docHostId, opts.docMeta.docSpaceId, opts.docMeta.docTabId)
@@ -1623,7 +1629,7 @@ export function openFileTab(
   };
   const clearStaleEndLine = opts?.line !== undefined && opts?.endLine === undefined;
   const hit = findTabWithLeaf(s.tabs, (c) =>
-    c.kind === "file" && sameFile(c, agentKey, path, absPath, { existingCwd: lookup(c.agentKey)?.cwd, spaceKey: scope }),
+    c.kind === "file" && sameOpenFile(c, agentKey, path, absPath, { existingCwd: lookup(c.agentKey)?.cwd, localHostId: localHostIdStore.get() }),
   );
   if (hit) {
     set(
@@ -1827,7 +1833,7 @@ export function applyRemoteFocusPositionToShell(
     if (!spaceName) return false;
     const hostSpaces = spacesMap[hostId];
     reconcileSpaceTombstonesWithLiveSpaces(hostId, hostSpaces);
-    if (isSpaceKeyDeleted(spaceKey)) return false;
+    if (isSpaceKeyDeleted(spaceKey) || findClosingSpaceForSpaceKey(spaceKey, spacesMap)) return false;
     if (hostSpaces?.some((sp) => sp.name === spaceName || sp.id === spaceName)) return true;
     for (const agent of agentsByKey.values()) {
       if (agent.deviceId === hostId && resolveAgentSpaceKey(agent, spacesMap) === spaceKey) {
@@ -1849,7 +1855,7 @@ export function applyRemoteFocusPositionToShell(
     if (typeof focus.selectedAgentKey === "string" && focus.selectedAgentKey) {
       const target = agentsByKey.get(focus.selectedAgentKey);
       const targetSpace = target ? resolveAgentSpaceKey(target, spacesMap) : null;
-      if (target && (!targetSpace || !isSpaceKeyDeleted(targetSpace))) {
+      if (target && (!targetSpace || !isSpaceKeyDeleted(targetSpace)) && !isAgentHiddenBySpaceClose(target, spacesMap[target.deviceId])) {
         const mode = resolveSyncedAgentPaneMode(target.key, canChat(target), undefined, "term");
         openAgentTab(target.key, mode, {
           lookupAgent: (k) => agentsByKey.get(k),
@@ -2287,6 +2293,7 @@ export function openWebTab(url: string, title?: string, opts?: { spaceKey?: stri
     browserSpaceId: boundSpace.id,
     ...(spaceKey ? { spaceKey } : {}),
   };
+  noteLocalLeafOpened(tabToPaneContent(nextTab));
   let tabs = [...s.tabs, nextTab];
   if (opts?.insertBeforeId) {
     const idx = s.tabs.findIndex((t) => t.id === opts.insertBeforeId);
@@ -2324,6 +2331,7 @@ export function openNativeBrowserSpaceTab(
     spaceKey: scope ?? null,
   };
 
+  noteLocalLeafOpened(content);
   if (opts?.splitBesideActive) {
     const activeId =
       activeTabIdForSpace(
@@ -2564,12 +2572,7 @@ export function closeTab(id: string): void {
     peekReturnByTab: nextPeekReturn,
     ...(restorePeek ? { peek: restorePeek } : {}),
   });
-  const closedLeaves = tabLeaves(s.tabs[i]!);
-  for (const lf of closedLeaves) {
-    const key = canonicalCausalLeafKey(lf.content);
-    if (key) recordShellCausalOp({ kind: "close_leaf", key });
-  }
-  noteClosedLeaves(closedLeaves);
+  noteClosedLeaves(tabLeaves(s.tabs[i]!));
   flushShellPersistenceNow();
   void flushWorkspaceStateNow();
 }
@@ -2812,8 +2815,6 @@ export function closeTabPane(tabId: string, paneId: string): void {
     ...s,
     tabs: s.tabs.map((t) => (t.id === tabId ? applyRootToTab(t, nextRoot, nextFocus, nextZoom) : t)),
   });
-  const closedKey = canonicalCausalLeafKey(leaves[idx]!.content);
-  if (closedKey) recordShellCausalOp({ kind: "close_leaf", key: closedKey });
   noteClosedLeaves([leaves[idx]!]);
   flushShellPersistenceNow();
   void flushWorkspaceStateNow();
@@ -3153,7 +3154,7 @@ export function closeTabsForSpace(
       : (preservedDirtyTab?.id ?? activeTabIdForSpace({ tabs, active: null, selectedSpace, activeBySpace: nextBySpace }, lookupAgent, spacesMap));
     return { ...s, tabs, active, selectedSpace, activeBySpace: nextBySpace, panelBySpace: nextPanelBySpace, navHistoryBySpace: nextNavHistory, peekReturnByTab: nextPeekReturn };
   });
-  noteClosedLeaves(closed);
+  noteClosedLeaves(closed, false);
   flushShellPersistenceNow();
   void flushWorkspaceStateNow();
   return { preservedDirtyCount };
@@ -3174,6 +3175,7 @@ export function setActiveTab(id: string, opts?: { trigger?: "click" | "shortcut"
   const spacesMap = liveStore.get().spaces;
   set((s) => {
     const target = s.tabs.find((t) => t.id === id);
+    if (target && isTabHiddenBySpaceClose(target, tabLeaves(target), lookup, spacesMap, dirtyFilePanesStore.get())) return s;
     const tabSp = target ? tabSpaceKey(target, lookup, spacesMap) : null;
     const nextSpace = hasNonEmptySpaceName(tabSp) ? tabSp : s.selectedSpace;
     let nextBySpace = s.activeBySpace;

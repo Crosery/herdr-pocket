@@ -48,7 +48,8 @@ import {
 import {
   DIRECT_OPEN_TOTAL_BUDGET_MS, NATIVE_UDP_STAGGER_AFTER_TCP_MS, canRunNativeUdpPunch,
   computeNetworkFingerprint, computeWebRtcStaggerMs, desktopRouteMemory, detectNetworkTopologyHints,
-  isWanUdpDirectLinkKind, openNativeTcpOrMappedTunnel, openNativeUdpP2pTunnel, prepareOfferTcpEndpoints, routeKeyForEndpoint,
+  isWanUdpDirectLinkKind, openNativeTcpOrMappedTunnel, openNativeUdpP2pTunnel, planFirstBatchDirectRace,
+  planNativeFirstBatchTunnels, prepareOfferTcpEndpoints, raceDirectCandidatesWithLanPriority, routeKeyForEndpoint,
   type UdpPunchSignaler,
 } from "./directNativeP2p";
 export type { UdpPunchSignaler };
@@ -1994,47 +1995,65 @@ export class DirectLink {
     let settled = false;
     const cancelStaggers = () => { for (const t of timers) clearTimeout(t); timers.length = 0; for (const wake of waiters.splice(0)) wake(); };
     const stagger = (ms: number) => new Promise<void>((resolve) => { if (settled || ms <= 0) { resolve(); return; } waiters.push(resolve); timers.push(setTimeout(resolve, ms)); });
-    const racers: Array<{ label: string; run: () => Promise<DialWinner> }> = [];
-    const rtcAttempt = new AbortController(), udpAttempt = new AbortController(), tcpAttempt = new AbortController();
+    const racers: Array<{ label: string; lane: "lan" | "vpn" | "other"; run: () => Promise<DialWinner> }> = [];
+    const rtcAttempt = new AbortController(), udpAttempt = new AbortController();
+    const tcpAttempts: AbortController[] = [];
+    const abortTcp = () => { for (const c of tcpAttempts) c.abort(); };
     const hasNative = native.available();
     const canNativeUdp = canRunNativeUdpPunch(offer, { hasNative, hasSignalUdpPunch: Boolean(signalUdpPunch), preferLoopback, httpsBrowser });
     if (offer && endpoints.length > 0) {
       const key = decodeBase64(offer.key);
       if (hasNative) {
-        racers.push({
-          label: "tunnel",
-          run: async () => {
-            logger[quietProbe ? "debug" : "info"]("link.direct", `probing ${candidates.join(", ")}:${offer.port} via native tunnel`);
-            const tunnel = await openNativeTcpOrMappedTunnel(to, offer, endpoints, undefined, tcpAttempt.signal).catch((error: unknown) => {
-              throw new DirectError("offline", `native tunnel unavailable (${nativeTunnelFailure(error)})`);
-            });
-            if (settled || !tunnel || tunnel.localPort <= 0) throw new DirectError("offline", `native tunnel unavailable for ${candidates.join(", ")}`);
-            const win = await dialCandidate("127.0.0.1", tunnel.localPort, offer.ticket, key, DIAL_LOCAL_MS, tunnel.remoteAddr, undefined, to);
-            win.endpointKind = tunnel.endpointKind;
-            win.remotePort = tunnel.remotePort ?? offer.port;
-            logger.info("link.direct", `tunnel connected -> ${tunnel.remoteAddr}:${win.remotePort} (${tunnel.endpointKind ?? "tcp"})`);
-            return win;
-          },
-        });
+        for (const tunnelLane of planNativeFirstBatchTunnels(endpoints, routePref)) {
+          const laneAbort = new AbortController();
+          tcpAttempts.push(laneAbort);
+          const laneHosts = tunnelLane.endpoints.map((e) => e.host);
+          racers.push({
+            label: tunnelLane.label,
+            lane: tunnelLane.lane,
+            run: async () => {
+              if (tunnelLane.delayMs > 0) { await stagger(tunnelLane.delayMs); if (settled) throw new DirectError("offline", "cancelled"); }
+              logger[quietProbe ? "debug" : "info"]("link.direct", `probing ${laneHosts.join(", ")}:${offer.port} via native ${tunnelLane.label}`);
+              const tunnel = await openNativeTcpOrMappedTunnel(to, offer, tunnelLane.endpoints, undefined, laneAbort.signal).catch((error: unknown) => {
+                throw new DirectError("offline", `native tunnel unavailable (${nativeTunnelFailure(error)})`);
+              });
+              if (settled || laneAbort.signal.aborted || !tunnel || tunnel.localPort <= 0) throw new DirectError("offline", `native tunnel unavailable for ${laneHosts.join(", ")}`);
+              const win = await dialCandidate("127.0.0.1", tunnel.localPort, offer.ticket, key, DIAL_LOCAL_MS, tunnel.remoteAddr, undefined, to);
+              if (settled) { closeDialWinner(win); throw new DirectError("offline", "cancelled"); }
+              win.endpointKind = tunnel.endpointKind;
+              win.remotePort = tunnel.remotePort ?? offer.port;
+              logger.info("link.direct", `tunnel connected -> ${tunnel.remoteAddr}:${win.remotePort} (${tunnel.endpointKind ?? "tcp"})`);
+              return win;
+            },
+          });
+        }
       } else {
-        endpoints.forEach((ep, idx) => {
+        const racePlan = planFirstBatchDirectRace(endpoints, { preference: routePref });
+        const dialQueue = [
+          ...racePlan.firstBatch.map((ep) => ({ ep, delayMs: 0 })),
+          ...racePlan.overflow.map((ep, idx) => ({ ep, delayMs: (idx + 1) * 120 })),
+        ];
+        for (const { ep, delayMs } of dialQueue) {
           racers.push({
             label: ep.host,
+            lane: ep.kind === "lan" ? "lan" : ep.kind === "vpn" ? "vpn" : "other",
             run: async () => {
-              if (idx > 0) await stagger(idx * 120);
+              if (delayMs > 0) await stagger(delayMs);
               if (settled) throw new DirectError("offline", "cancelled");
               const win = await dialCandidate(ep.host, ep.port, offer.ticket, key, ep.host === "127.0.0.1" ? DIAL_LOCAL_MS : DIAL_REMOTE_MS, ep.host, undefined, to);
+              if (settled) { closeDialWinner(win); throw new DirectError("offline", "cancelled"); }
               win.endpointKind = ep.kind;
               return win;
             },
           });
-        });
+        }
       }
     }
     if (offer && canNativeUdp && signalUdpPunch) {
       const key = decodeBase64(offer.key);
       racers.push({
         label: "native-udp",
+        lane: "other",
         run: async () => {
           if (endpoints.length > 0) await stagger(NATIVE_UDP_STAGGER_AFTER_TCP_MS);
           if (settled) throw new DirectError("offline", "cancelled");
@@ -2043,6 +2062,7 @@ export class DirectLink {
           });
           if (settled || udpAttempt.signal.aborted || !tunnel || tunnel.localPort <= 0) throw new DirectError("offline", "native udp tunnel unavailable");
           const win = await dialCandidate("127.0.0.1", tunnel.localPort, offer.ticket, key, DIAL_LOCAL_MS, tunnel.remoteAddr, undefined, to);
+          if (settled) { closeDialWinner(win); throw new DirectError("offline", "cancelled"); }
           win.endpointKind = "native-udp-p2p";
           win.remotePort = tunnel.remotePort ?? offer.udpPunch?.port ?? offer.port;
           logger.info("link.direct", `native UDP connected -> ${tunnel.remoteAddr}:${win.remotePort} (local:${tunnel.localPort})`);
@@ -2053,6 +2073,7 @@ export class DirectLink {
     if (signalWebRtc && typeof RTCPeerConnection !== "undefined") {
       racers.push({
         label: "webrtc",
+        lane: "other",
         run: async () => {
           const delayMs = computeWebRtcStaggerMs(endpoints.length > 0, canNativeUdp);
           if (delayMs > 0) { await stagger(delayMs); if (settled) throw new DirectError("offline", "cancelled"); }
@@ -2064,27 +2085,35 @@ export class DirectLink {
     if (racers.length === 0) {
       throw new DirectError("offline", "这台电脑没有可直连的地址");
     }
-    timers.push(setTimeout(() => { if (!settled) { settled = true; tcpAttempt.abort(); rtcAttempt.abort(); udpAttempt.abort(); cancelStaggers(); } }, DIRECT_OPEN_TOTAL_BUDGET_MS));
+    timers.push(setTimeout(() => { if (!settled) { settled = true; abortTcp(); rtcAttempt.abort(); udpAttempt.abort(); cancelStaggers(); } }, DIRECT_OPEN_TOTAL_BUDGET_MS));
 
     try {
-      const win = await Promise.any(
-        racers.map((r) =>
-          r.run().then((res) => {
-            if (settled) {
-              closeDialWinner(res);
-              throw new DirectError("offline", "cancelled");
-            }
-            settled = true;
-            if (res.kind === "ws") { rtcAttempt.abort(); if (res.endpointKind === "native-udp-p2p") tcpAttempt.abort(); else udpAttempt.abort(); }
-            else { tcpAttempt.abort(); udpAttempt.abort(); }
-            cancelStaggers();
-            return res;
-          }),
-        ),
-      );
+      const win = await raceDirectCandidatesWithLanPriority(racers, {
+        preferLanOverVpn: routePref === "auto",
+        isAlive: (res) => (res.kind === "ws" ? res.ws.readyState === (WebSocket.OPEN ?? 1) : res.dc.readyState === "open"),
+        watchDrop: (res, onDrop) => {
+          if (res.kind === "ws") {
+            const ws = res.ws;
+            ws.onclose = onDrop; ws.onerror = onDrop;
+            return () => { if (ws.onclose === onDrop) ws.onclose = null; if (ws.onerror === onDrop) ws.onerror = null; };
+          }
+          const dc = res.dc;
+          dc.onclose = onDrop; dc.onerror = onDrop;
+          return () => { if (dc.onclose === onDrop) dc.onclose = null; if (dc.onerror === onDrop) dc.onerror = null; };
+        },
+        onWin: (res) => {
+          settled = true;
+          if (res.kind === "ws") { rtcAttempt.abort(); abortTcp(); if (res.endpointKind !== "native-udp-p2p") udpAttempt.abort(); }
+          else { abortTcp(); udpAttempt.abort(); }
+          cancelStaggers();
+        },
+        closeLoser: closeDialWinner,
+      });
       cancelStaggers();
       if (win.kind === "ws" && win.displayAddr && win.endpointKind !== "native-udp-p2p") {
-        const epKind = win.endpointKind === "vpn" || win.endpointKind === "mapped_public" || win.endpointKind === "public" ? win.endpointKind : "lan";
+        const epKind = win.endpointKind === "vpn" || win.endpointKind === "mapped_public" || win.endpointKind === "public"
+          ? win.endpointKind
+          : (classifyDirectLinkKind(win.displayAddr, "ws", win.endpointKind) === "vpn-p2p" ? "vpn" : "lan");
         desktopRouteMemory.recordSuccess(to, netFingerprint, routeKeyForEndpoint({ host: win.displayAddr, port: win.remotePort ?? win.port, kind: epKind }), Math.max(1, Date.now() - dialStartedAt));
       }
       return new DirectLink(to, win, handlers);
@@ -3210,7 +3239,7 @@ export class DirectLink {
 }
 
 /**
- * Log level for a failed direct-link attempt. The same unreachable LAN / Tailscale candidate used to log
+ * Log level for a failed direct-link attempt. The same unreachable LAN / VPN candidate used to log
  * `direct attempt #1..#33 failed: native tunnel unavailable` at `warn` every backoff tick. Warn once for a
  * new failure (first attempt, or the error text changed); identical repeats are `debug`.
  */

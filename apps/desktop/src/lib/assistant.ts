@@ -1,10 +1,11 @@
 import { ACP_CLIENT_EMPTY_RETRY_MS, ACP_CLIENT_FASTSCAN_SWR_FRESH_MS, ACP_CLIENT_SWR_FRESH_MS, createAcpCatalogClient, type AcpHarnessesResult } from "./acpCatalogClient";
 import { applyConnectorReadyToItems, pruneConnectorReadyByActiveKinds, publishConnectorReadyEvent, resetConnectorReadyClientState } from "./connectorSetupClient";
-import { ACP_DISCOVERY_CLIENT_TIMEOUT_MS, ASSISTANT_ONBOARDING_FLOW_VERSION, SDK_ASSISTANT_PLUGIN_IDS, SOCIAL_QR_PLATFORMS, STATUS_INDICATOR_SKINS, computeMemoryMeshHitSummary, getOfficialAssistantPluginMeta, normalizeLiveAvatarRigConfig, normalizeAssistantViewerPlatform, normalizeStatusIndicatorSkin, normalizeSyncedAgentIconThemeId, normalizeSyncedAssistantCustomName, normalizeSyncedAvatarId, normalizeTeaHouseEnabled, readPluginSetupCard as readProtocolPluginSetupCard, reconcileAssistantUnreadIds, sanitizeAssistantBusyLabel, sanitizeDecisionBackendConfig, sanitizeUserLifecycleState, shouldEnterAssistantOnboarding, type AcpHarnessInfoView, type AcpModelOptionView, type ActionChainProbeResult, type ActionChainProbeRequest, type AssistantAcpConfig, type DecisionBackendConfig, type AssistantClientKind, type AssistantConfigChange, type AssistantConfigView, type AssistantConnectorConfig, type AssistantExecutionMode, type AssistantImageUploadInput, type AssistantItem, type AssistantItemAttachment, type AssistantOriginChannel, type AssistantOnboardingPatch, type AssistantSourceDeviceHint, type AssistantSubAssistantConfig, type SideAssistantAuditEntry, type SocialProvisionAttemptView as ProtocolSocialProvisionAttemptView, type SocialProvisionStatus, type SocialQrPlatform, type UserLifecycleState, type AssistantMemoryConsolidationResult, type AssistantMemoryCreateInput, type AssistantMemoryEdge, type AssistantMemoryEdgeInput, type AssistantMemoryListResponse, type AssistantMemoryMeshStats, type AssistantMemoryNode, type AssistantMemoryPatchInput, type AssistantMemoryResetResult, type AssistantMemorySearchHit, type AssistantMemorySearchResponse, type AssistantMemoryTier, type AssistantPluginConfigPatch, type AssistantPluginConfigView, type AssistantPluginHealth, type AssistantPluginId, type CoreAssistantPluginId, type PluginSetupCard, type SdkAssistantPluginId, type AssistantSettings, type AssistantState, type LiveAvatarRigConfigV1, type ModelTestResult, type PromptId, type PromptView, type ProviderPatch, type Reminder, type ServerFrame, type VoiceCatalogResponse, type WorkspaceTaskRecurrence } from "@herdr-pocket/protocol";
+import { ACP_DISCOVERY_CLIENT_TIMEOUT_MS, ASSISTANT_ONBOARDING_FLOW_VERSION, FAILED_ASSISTANT_ITEM_PREFIX, LEGACY_ASSISTANT_RETRY_VERIFY_ERROR, LEGACY_ASSISTANT_STOP_CONFLICT_MESSAGE, LEGACY_ASSISTANT_STOP_UNCONFIRMED_ERROR, OPTIMISTIC_ASSISTANT_ITEM_PREFIX, SDK_ASSISTANT_PLUGIN_IDS, SOCIAL_QR_PLATFORMS, STATUS_INDICATOR_SKINS, areAssistantImagesIdentical, buildAssistantImageSignature, buildAssistantOptimisticPreviewAttachments, buildAssistantStopRequestBody, collectMissedSnapshotUnreadNotices, computeMemoryMeshHitSummary, createAssistantClientMessageId, didNoticeUpgradeToActionable, formatScopedAssistantStopResponse, getOfficialAssistantPluginMeta, isAssistantChatItem, isLocalAssistantPseudoItemId, matchPendingAssistantSend, normalizeAssistantSendCapabilities, normalizeLiveAvatarRigConfig, normalizeAssistantViewerPlatform, normalizeStatusIndicatorSkin, normalizeSyncedAgentIconThemeId, normalizeSyncedAssistantCustomName, normalizeSyncedAvatarId, normalizeTeaHouseEnabled, preserveConfirmedNoticeAck, readPluginSetupCard as readProtocolPluginSetupCard, reconcileAssistantUnreadIds, resolveAssistantStopTarget, resolveEffectiveAssistantMaxTextChars, rollbackFailedIncidentAckItems, runBoundedLegacyAssistantStop, sanitizeAssistantBusyLabel, sanitizeDecisionBackendConfig, sanitizeUserLifecycleState, shouldEnterAssistantOnboarding, syncIncidentAckAcrossItems, validateAssistantUserText, verifyLegacyAssistantRetryDelivered, type AcpHarnessInfoView, type AcpModelOptionView, type ActionChainProbeResult, type ActionChainProbeRequest, type AssistantAcpConfig, type DecisionBackendConfig, type AssistantClientKind, type AssistantConfigChange, type AssistantConfigView, type AssistantConnectorConfig, type AssistantExecutionMode, type AssistantImageUploadInput, type AssistantItem, type AssistantItemAttachment, type AssistantOriginChannel, type AssistantOnboardingPatch, type AssistantSendCapabilities, type AssistantSourceDeviceHint, type AssistantStopResponse, type AssistantSubAssistantConfig, type SideAssistantAuditEntry, type SocialProvisionAttemptView as ProtocolSocialProvisionAttemptView, type SocialProvisionStatus, type SocialQrPlatform, type UserLifecycleState, type AssistantMemoryConsolidationResult, type AssistantMemoryCreateInput, type AssistantMemoryEdge, type AssistantMemoryEdgeInput, type AssistantMemoryListResponse, type AssistantMemoryMeshStats, type AssistantMemoryNode, type AssistantMemoryPatchInput, type AssistantMemoryResetResult, type AssistantMemorySearchHit, type AssistantMemorySearchResponse, type AssistantMemoryTier, type AssistantPluginConfigPatch, type AssistantPluginConfigView, type AssistantPluginHealth, type AssistantPluginId, type CoreAssistantPluginId, type PluginSetupCard, type SdkAssistantPluginId, type AssistantSettings, type AssistantState, type LiveAvatarRigConfigV1, type ModelTestResult, type PromptId, type PromptView, type ProviderPatch, type Reminder, type ServerFrame, type VoiceCatalogResponse, type WorkspaceTaskRecurrence } from "@herdr-pocket/protocol";
 import { createStore, liveStore, settingsStore, updateSettings } from "./store";
 import { registerGlobalAppearanceSyncPublisher, type GlobalAppearanceSyncEmitOptions, type GlobalAppearanceSyncPatch } from "./appearanceSyncBus";
 import { hasAssistantAvatarOption, setAssistantAvatarId, setAssistantCustomName, setLiveAvatarDiyEnabled, setLiveAvatarRig } from "./assistantAvatarStore";
 import { clearAssistantAttachmentBlobCache } from "./assistantAttachments";
+import { clearAssistantStateEtagCache, consumeOwnedAssistantLoadError, fetchAssistantStateConditional, recordAssistantLoadError } from "./assistantStateEtag";
 import { getActiveToken, normalizeServer, restRequest } from "./relay";
 import { detectPlatform, isH5Web, isHarmony } from "./bridge";
 import { localHostIdStore } from "./fonts";
@@ -434,9 +435,14 @@ registerGlobalAppearanceSyncPublisher(scheduleLocalAppearanceSync);
 
 let watchRefCount = 0;
 let unreadClearEpoch = 0;
+let watchPauseCount = 0;
+let watchVisibilityBound = false;
+function isDocumentVisibleForWatch(): boolean { return typeof document === "undefined" || (document.visibilityState !== "hidden" && !document.hidden); }
+function flushUnreadIfWatching(): void { if (!isAssistantWatching()) return; const cur = assistantStore.get(); if (cur.unread > 0 || cur.unreadNoticeIds.length > 0) assistantStore.set(reconcileDesktopUnread(cur, cur.items)); }
+function ensureWatchVisibilityListener(): void { if (watchVisibilityBound || typeof document === "undefined") return; watchVisibilityBound = true; document.addEventListener("visibilitychange", flushUnreadIfWatching); if (typeof window !== "undefined") window.addEventListener("focus", flushUnreadIfWatching); }
 
 export function isAssistantWatching(): boolean {
-  return watchRefCount > 0;
+  return watchRefCount > 0 && !(typeof watchPauseCount === "number" && watchPauseCount > 0) && isDocumentVisibleForWatch();
 }
 
 export function getAssistantWatchRefCount(): number {
@@ -449,6 +455,7 @@ function reconcileDesktopUnread(
   incomingItem?: AssistantItem,
   isNewIncoming?: boolean,
   isReset?: boolean,
+  snapshotAddedItems?: readonly AssistantItem[],
 ) {
   return reconcileAssistantUnreadIds({
     prevUnreadIds: prev.unreadNoticeIds,
@@ -456,22 +463,21 @@ function reconcileDesktopUnread(
     nextItems,
     incomingItem,
     isNewIncoming,
-    watching: watchRefCount > 0,
+    snapshotAddedItems,
+    watching: isAssistantWatching(),
     isReset,
   });
 }
 
 export function setAssistantWatching(on: boolean): void {
   if (on) {
-    watchRefCount += 1;
-    unreadClearEpoch += 1;
-    const cur = assistantStore.get();
-    if (cur.unread > 0 || cur.unreadNoticeIds.length > 0) {
-      assistantStore.set(reconcileDesktopUnread(cur, cur.items));
-    }
-  } else {
-    watchRefCount = Math.max(0, watchRefCount - 1);
-  }
+    watchRefCount += 1; unreadClearEpoch += 1; ensureWatchVisibilityListener();
+    flushUnreadIfWatching();
+  } else watchRefCount = Math.max(0, watchRefCount - 1);
+}
+export function acquireAssistantWatchPause(): () => void {
+  watchPauseCount += 1; let released = false;
+  return () => { if (released) return; released = true; watchPauseCount = Math.max(0, watchPauseCount - 1); flushUnreadIfWatching(); };
 }
 
 /**
@@ -492,7 +498,7 @@ function byTime(items: AssistantItem[]): AssistantItem[] {
   return items.slice().sort((a, b) => a.ts - b.ts);
 }
 
-const OPTIMISTIC_ITEM_PREFIX = "__opt_u_";
+const OPTIMISTIC_ITEM_PREFIX = "opt-u-";
 const DEFAULT_OPTIMISTIC_BUSY_LABEL = "正在思考";
 /** Extended HTTP upload timeout when sending multimodal image attachments over slow uplinks. */
 const ASSISTANT_UPLOAD_TIMEOUT_MS = 45_000;
@@ -500,15 +506,23 @@ const ASSISTANT_UPLOAD_TIMEOUT_MS = 45_000;
 interface PendingOptimisticSend {
   optId: string;
   server: string;
+  deviceId?: string | null;
   epoch: number;
+  clientMessageId: string;
   text: string;
   attachmentCount: number;
-  /** Canonical server user-item IDs already present before this send was dispatched. */
+  attachmentNames?: readonly string[];
   baselineUserIds: ReadonlySet<string>;
-  /** Set true once a canonical server item (WS or GET) confirms delivery of this send. */
   reconciled: boolean;
-  /** Set true by `stopAssistantTurn()` so busy stays cleared while still deduplicating the arriving canonical user bubble. */
   stopped?: boolean;
+}
+interface RetainedFailedSend {
+  id: string; server: string; deviceId?: string | null; epoch: number;
+  item: AssistantItem; images?: AssistantImageUploadInput[]; baselineUserIds: ReadonlySet<string>;
+}
+interface RolledBackRetryRecord {
+  server: string; deviceId?: string | null; epoch: number; clientMessageId: string;
+  text: string; imageSig: string; images?: readonly AssistantImageUploadInput[]; baselineUserIds: ReadonlySet<string>; onDelivered?: () => void;
 }
 
 interface OptimisticBusyTurn {
@@ -532,6 +546,17 @@ let serverBusyMutationSeq = 0;
 let optimisticBusyTurn: OptimisticBusyTurn | null = null;
 const itemMutationSeqById = new Map<string, number>();
 const pendingOptimisticSends = new Map<string, PendingOptimisticSend>();
+const retainedFailedSends = new Map<string, RetainedFailedSend>();
+const failedRetryListeners = new Map<string, RolledBackRetryRecord>();
+let lastRolledBackRetry: RolledBackRetryRecord | null = null;
+let serverSendCapabilities: { server: string; caps: Required<AssistantSendCapabilities> } | null = null;
+let pendingLegacyStop: { server: string; epoch: number; controller: AbortController } | null = null;
+const clearPendingLegacyStop = () => { if (!pendingLegacyStop) return; const c = pendingLegacyStop.controller; pendingLegacyStop = null; c.abort(); };
+export function getActiveAssistantMaxTextChars(): number {
+  const server = settingsStore.get().server;
+  return resolveEffectiveAssistantMaxTextChars(server && serverSendCapabilities?.server === server ? serverSendCapabilities.caps : null, Boolean(server && isMockServer(server)));
+}
+export function onAssistantSocketDisconnected(): void { serverSendCapabilities = null; }
 
 const CANONICAL_HISTORY_LIMIT = 200;
 
@@ -553,7 +578,7 @@ function capAssistantItems(items: readonly AssistantItem[]): AssistantItem[] {
 }
 
 function isOptimisticUserItem(item: AssistantItem): boolean {
-  return item.role === "user" && item.id.startsWith(OPTIMISTIC_ITEM_PREFIX);
+  return item.role === "user" && isLocalAssistantPseudoItemId(item.id);
 }
 
 function hasActiveUnreconciledSend(server: string | null, epoch: number): boolean {
@@ -574,6 +599,9 @@ function hasOptimisticBusyTurn(server: string | null, epoch: number): boolean {
 }
 
 function computeEffectiveBusyState(server: string | null, epoch: number): { busy: boolean; busyLabel: string | null } {
+  if (typeof pendingLegacyStop !== "undefined" && pendingLegacyStop && pendingLegacyStop.server === server && pendingLegacyStop.epoch === epoch) {
+    return { busy: true, busyLabel: "正在停止上一轮…" };
+  }
   const optimisticPending = hasActiveUnreconciledSend(server, epoch) || hasOptimisticBusyTurn(server, epoch);
   const busy = serverBusy || optimisticPending;
   const busyLabel = serverBusy
@@ -584,27 +612,16 @@ function computeEffectiveBusyState(server: string | null, epoch: number): { busy
   return { busy, busyLabel };
 }
 
-function findMatchingPendingSend(
-  canonical: AssistantItem,
-  server: string | null,
-  epoch: number,
-): PendingOptimisticSend | null {
-  if (canonical.role !== "user" || isOptimisticUserItem(canonical)) return null;
-  const targetText = canonical.text.trim();
-  const targetAttCount = canonical.attachments?.length ?? 0;
-  for (const entry of pendingOptimisticSends.values()) {
-    if (
-      !entry.reconciled &&
-      entry.server === server &&
-      entry.epoch === epoch &&
-      !entry.baselineUserIds.has(canonical.id) &&
-      entry.text.trim() === targetText &&
-      entry.attachmentCount === targetAttCount
-    ) {
-      return entry;
-    }
-  }
-  return null;
+function findMatchingPendingSend(canonical: AssistantItem, server: string | null, epoch: number): PendingOptimisticSend | null {
+  if (typeof matchPendingAssistantSend !== "function") return null;
+  return matchPendingAssistantSend(canonical, pendingOptimisticSends.values(), { server, epoch, deviceId: settingsStore.get().deviceId }, isLocalAssistantPseudoItemId);
+}
+function reconcileDeliveredClientId(canonical: AssistantItem, server: string | null, epoch: number): void {
+  const cid = canonical.role === "user" && !isLocalAssistantPseudoItemId(canonical.id) ? canonical.clientMessageId?.trim() : undefined;
+  if (!cid) return;
+  const listener = failedRetryListeners.get(cid);
+  if (listener && listener.server === server && listener.epoch === epoch) { failedRetryListeners.delete(cid); if (lastRolledBackRetry?.clientMessageId === cid) lastRolledBackRetry = null; listener.onDelivered?.(); }
+  for (const [id, rec] of retainedFailedSends) { if (rec.item.clientMessageId === cid && rec.server === server && rec.epoch === epoch) retainedFailedSends.delete(id); }
 }
 
 export function resetAssistantThreadFences(mode: "server-switch" | "reset-clear" | "remote-reset"): void {
@@ -612,9 +629,15 @@ export function resetAssistantThreadFences(mode: "server-switch" | "reset-clear"
   unreadClearEpoch += 1;
   stopEpoch += 1;
   pendingOptimisticSends.clear();
+  retainedFailedSends.clear();
+  failedRetryListeners.clear();
+  lastRolledBackRetry = null;
+  clearPendingLegacyStop();
+  if (mode === "server-switch") serverSendCapabilities = null;
   optimisticBusyTurn = null;
   itemMutationSeqById.clear();
   clearAssistantAttachmentBlobCache();
+  clearAssistantStateEtagCache();
   resetConnectorReadyClientState();
   serverBusy = false;
   serverBusyLabel = null;
@@ -647,6 +670,9 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
   if (meta?.server !== undefined && meta.server !== activeServer) return;
   if (watchRefCount > 0) unreadClearEpoch += 1;
 
+  if (activeServer && typeof serverSendCapabilities !== "undefined" && typeof normalizeAssistantSendCapabilities === "function") {
+    serverSendCapabilities = { server: activeServer, caps: normalizeAssistantSendCapabilities(s.sendCapabilities) };
+  }
   const appearanceApplied = applySyncedAppearanceSettings(s.settings, {
     fromWs: false,
     startedAppearanceSeq: meta?.startedAppearanceSeq,
@@ -667,12 +693,11 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
     const serverItems = byTime(s.items.map(normalizeAssistantItemSetupCard));
     const serverIds = new Set(serverItems.map((it) => it.id));
 
-    // Reconcile any pending optimistic send whose NEW canonical ID is already present in this snapshot.
+    // Reconcile any pending optimistic send & clear any stale retry/failed copy confirmed by this snapshot.
     for (const srv of serverItems) {
       const matched = findMatchingPendingSend(srv, activeServer, epochAtApply);
-      if (matched) {
-        matched.reconciled = true;
-      }
+      if (matched) matched.reconciled = true;
+      if (typeof reconcileDeliveredClientId === "function") reconcileDeliveredClientId(srv, activeServer, epochAtApply);
     }
 
     if (!isStaleBusySnapshot && !isStaleForOptimisticTurn) {
@@ -685,6 +710,7 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
     const mergedById = new Map<string, AssistantItem>();
     for (const srv of serverItems) {
       mergedById.set(srv.id, srv);
+      if (srv.acknowledged === true || srv.notice?.acknowledged === true) itemMutationSeqById.set(srv.id, ++liveMutationSeq);
     }
     if (startedSeq !== undefined) {
       for (const prevItem of prev.items) {
@@ -699,15 +725,24 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
       }
     }
 
-    // Preserve only still-unreconciled optimistic user bubbles from the current server & epoch.
+    // Preserve still-unreconciled optimistic bubbles and retained failed items from the current scope.
     for (const prevItem of prev.items) {
       if (!isOptimisticUserItem(prevItem)) continue;
       const entry = pendingOptimisticSends.get(prevItem.id);
-      if (!entry || entry.reconciled || entry.epoch !== epochAtApply || entry.server !== activeServer) continue;
-      mergedById.set(prevItem.id, prevItem);
+      if (entry && !entry.reconciled && entry.epoch === epochAtApply && entry.server === activeServer) mergedById.set(prevItem.id, prevItem);
+    }
+    if (typeof retainedFailedSends !== "undefined") {
+      for (const rec of retainedFailedSends.values()) {
+        if (rec.epoch === epochAtApply && rec.server === activeServer) mergedById.set(rec.id, rec.item);
+      }
     }
 
-    const merged = capAssistantItems([...mergedById.values()]);
+    let merged = capAssistantItems([...mergedById.values()]);
+    for (const srv of serverItems) {
+      if (srv.acknowledged === true || srv.notice?.acknowledged === true) {
+        merged = syncIncidentAckAcrossItems(merged, srv, (id) => itemMutationSeqById.set(id, ++liveMutationSeq));
+      }
+    }
     const { busy, busyLabel } = computeEffectiveBusyState(activeServer, epochAtApply);
     const normalizedSettings = normalizeAssistantSettings(s.settings);
     const nextSettings: AssistantSettings = appearanceApplied
@@ -743,7 +778,7 @@ export function applyAssistantState(s: AssistantState, meta?: ApplyAssistantStat
       memorySummary: s.memorySummary ?? prev.memorySummary,
       loaded: true,
       error: null,
-      ...reconcileDesktopUnread(prev, merged),
+      ...reconcileDesktopUnread(prev, merged, undefined, undefined, false, collectMissedSnapshotUnreadNotices(prev.items, serverItems, prev.loaded)),
     };
   });
 }
@@ -753,26 +788,31 @@ export function upsertAssistantItem(rawItem: AssistantItem): void {
   const activeServer = settingsStore.get().server;
   const epochNow = threadResetEpoch;
   if (!isOptimisticUserItem(item)) itemMutationSeqById.set(item.id, ++liveMutationSeq);
+  if (typeof reconcileDeliveredClientId === "function") reconcileDeliveredClientId(item, activeServer, epochNow);
   assistantStore.set((prev) => {
-    const i = prev.items.findIndex((x) => x.id === item.id);
+    const failedPrefix = typeof FAILED_ASSISTANT_ITEM_PREFIX === "string" ? FAILED_ASSISTANT_ITEM_PREFIX : "failed-u-";
+    const cleanedPrev = item.clientMessageId ? prev.items.filter((x) => !(x.id.startsWith(failedPrefix) && x.clientMessageId === item.clientMessageId)) : prev.items;
+    const i = cleanedPrev.findIndex((x) => x.id === item.id);
     if (i >= 0) {
-      const next = prev.items.slice();
-      const moved = next[i]!.ts !== item.ts;
-      next[i] = item;
-      const nextItems = moved ? byTime(next) : next;
-      return { ...prev, items: nextItems, ...reconcileDesktopUnread(prev, nextItems, item, false) };
+      const prevItem = cleanedPrev[i]!;
+      const mergedItem = preserveConfirmedNoticeAck(prevItem, item);
+      const next = cleanedPrev.slice();
+      const moved = next[i]!.ts !== mergedItem.ts;
+      next[i] = mergedItem;
+      const nextItems = syncIncidentAckAcrossItems(moved ? byTime(next) : next, mergedItem, (id) => itemMutationSeqById.set(id, ++liveMutationSeq));
+      return { ...prev, items: nextItems, ...reconcileDesktopUnread(prev, nextItems, mergedItem, didNoticeUpgradeToActionable(prevItem, mergedItem)) };
     }
     const matched = findMatchingPendingSend(item, activeServer, epochNow);
     if (matched) {
       matched.reconciled = true;
-      const optIdx = prev.items.findIndex((x) => x.id === matched.optId);
-      const next = optIdx >= 0 ? prev.items.slice() : [...prev.items, item];
+      const optIdx = cleanedPrev.findIndex((x) => x.id === matched.optId);
+      const next = optIdx >= 0 ? cleanedPrev.slice() : [...cleanedPrev, item];
       if (optIdx >= 0) next[optIdx] = item;
       if (!prev.ready) optimisticBusyTurn = null;
       const nextItems = capAssistantItems(next);
       return { ...prev, items: nextItems, ...computeEffectiveBusyState(activeServer, epochNow), ...reconcileDesktopUnread(prev, nextItems, item, true) };
     }
-    const items = capAssistantItems([...prev.items, item]);
+    const items = syncIncidentAckAcrossItems(capAssistantItems([...cleanedPrev, item]), item, (id) => itemMutationSeqById.set(id, ++liveMutationSeq));
     if (item.role === "assistant") {
       if (!hasActiveUnreconciledSend(activeServer, epochNow)) optimisticBusyTurn = null;
       if (item.error) {
@@ -786,7 +826,7 @@ export function upsertAssistantItem(rawItem: AssistantItem): void {
   });
 }
 
-async function assistantApi<T>(path: string, init: { method?: string; body?: unknown; timeoutMs?: number } = {}): Promise<T> {
+async function assistantApi<T>(path: string, init: { method?: string; body?: unknown; timeoutMs?: number; signal?: AbortSignal } = {}): Promise<T> {
   const server = settingsStore.get().server;
   if (!server) throw new Error("还没连上服务器");
   const token = getActiveToken() ?? undefined;
@@ -794,6 +834,7 @@ async function assistantApi<T>(path: string, init: { method?: string; body?: unk
     method: init.method ?? (init.body !== undefined ? "POST" : "GET"),
     token,
     timeoutMs: init.timeoutMs ?? ASSISTANT_API_TIMEOUT_MS,
+    ...(init.signal ? { signal: init.signal } : {}),
     body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
   });
 }
@@ -873,6 +914,8 @@ export function onAssistantFrame(f: ServerFrame): boolean {
 export interface LoadAssistantOptions {
   /** Bypass the short refresh cooldown and supersede any stale in-flight request. */
   force?: boolean;
+  /** Skip conditional `If-None-Match` (used only for explicit manual hard-reload / calibration). */
+  bypassEtag?: boolean;
   /** Optional caller AbortSignal; skips starting if already aborted and detaches waiting on abort. */
   signal?: AbortSignal;
 }
@@ -918,6 +961,7 @@ settingsStore.subscribe(() => {
     configDevice = settingsStore.get().deviceId;
     pairingEpoch++;
     clearAssistantAttachmentBlobCache();
+  clearAssistantStateEtagCache();
     assistantConfigStore.set({ config: null, prompts: [], loaded: false, loading: false }); clearAcpDiscoveryCache();
   }
   if (nextServer !== lastObservedAssistantServer) {
@@ -949,20 +993,10 @@ function awaitWithAbortSignal(promise: Promise<void>, signal?: AbortSignal): Pro
   });
 }
 
-async function fetchAssistantStateAbortable(
-  server: string,
-  token: string | undefined,
-  controller: AbortController,
-  timeoutMs = ASSISTANT_API_TIMEOUT_MS,
-): Promise<AssistantState> {
-  // Route through `restRequest()` so WebView ATS/proxy/TLS failures transparently fall back to Rust native HTTP.
-  return restRequest<AssistantState>(server, "/v1/assistant", {
-    method: "GET",
-    token,
-    timeoutMs,
-    signal: controller.signal,
-  });
+async function fetchAssistantStateAbortable(server: string, token: string | undefined, controller: AbortController, timeoutMs = ASSISTANT_API_TIMEOUT_MS): Promise<AssistantState> {
+  return restRequest<AssistantState>(server, "/v1/assistant", { method: "GET", token, timeoutMs, signal: controller.signal });
 }
+void fetchAssistantStateAbortable;
 
 export async function loadAssistant(opts: LoadAssistantOptions = {}): Promise<void> {
   if (opts.signal?.aborted) return;
@@ -1009,17 +1043,19 @@ export async function loadAssistant(opts: LoadAssistantOptions = {}): Promise<vo
     promise: Promise.resolve(),
   };
   const token = getActiveToken() ?? undefined;
+  const allowConditional = !(opts as { bypassEtag?: boolean }).bypassEtag && assistantStore.get().loaded && assistantStore.get().items.length > 0;
   entry.promise = (async () => {
     try {
-      const state = await fetchAssistantStateAbortable(server, token, controller, ASSISTANT_API_TIMEOUT_MS);
-      if (
-        entry.canceled ||
-        seq !== assistantLoadSeq ||
-        threadResetEpoch !== startedEpoch ||
-        settingsStore.get().server !== server
-      ) {
+      const fetched = await fetchAssistantStateConditional({ server, token, controller, timeoutMs: ASSISTANT_API_TIMEOUT_MS, allowConditional });
+      if (entry.canceled || seq !== assistantLoadSeq || threadResetEpoch !== startedEpoch || settingsStore.get().server !== server) return;
+      if (fetched.notModified) {
+        if (consumeOwnedAssistantLoadError(assistantStore.get().error)) assistantStore.set({ error: null });
+        lastAssistantLoadAt = Date.now();
+        lastAssistantLoadServer = server;
         return;
       }
+      recordAssistantLoadError(null);
+      const state = fetched.state;
       applyAssistantState(state, {
         startedMutationSeq,
         startedAppearanceSeq,
@@ -1038,7 +1074,9 @@ export async function loadAssistant(opts: LoadAssistantOptions = {}): Promise<vo
         return;
       }
       // Failed loads must never arm the 1.5s cooldown; otherwise WS welcome immediately skips recovery.
-      assistantStore.set({ loaded: true, error: (e as Error).message });
+      const errMsg = (e as Error).message;
+      recordAssistantLoadError(errMsg);
+      assistantStore.set({ loaded: true, error: errMsg });
     } finally {
       if (inFlightAssistantLoad?.seq === seq) {
         inFlightAssistantLoad = null;
@@ -1062,168 +1100,125 @@ export function buildDesktopAssistantSourceDeviceHint(): AssistantSourceDeviceHi
 }
 
 export interface SendToAssistantOptions {
-  images?: readonly AssistantImageUploadInput[];
-  previewAttachments?: readonly AssistantItemAttachment[];
+  images?: readonly AssistantImageUploadInput[]; previewAttachments?: readonly AssistantItemAttachment[];
+  clientMessageId?: string; isRetry?: boolean; baselineUserIds?: ReadonlySet<string>;
+  onFailedDelivery?: (info: { clientMessageId: string; text: string }) => "restored" | "retain";
+  onDeliveredLater?: (clientMessageId: string) => void;
 }
-
 export async function sendToAssistant(text: string, opts?: SendToAssistantOptions): Promise<void> {
-  const server = settingsStore.get().server;
+  const { server, deviceId } = settingsStore.get();
   if (!server) throw new Error("还没连上服务器");
-  const images = opts?.images?.length ? [...opts.images] : undefined;
-  const previewAttachments = opts?.previewAttachments?.length
-    ? opts.previewAttachments.map((a) => ({ ...a }))
-    : images?.map((img, idx) => ({
-        id: `opt-att-${Date.now().toString(36)}-${idx}`,
-        kind: "image" as const,
-        name: img.name,
-        mime: img.mime,
-        size: Math.max(1, Math.floor((img.data.length * 3) / 4)),
-        ...(img.width !== undefined ? { width: img.width } : {}),
-        ...(img.height !== undefined ? { height: img.height } : {}),
-        previewUrl: `data:${img.mime};base64,${img.data}`,
-      }));
+  const textCheck = validateAssistantUserText(text, { maxChars: getActiveAssistantMaxTextChars() });
+  if (!textCheck.ok) throw new Error(textCheck.message);
+  const cleanText = textCheck.text, images = opts?.images?.length ? [...opts.images] : undefined;
+  const previewAttachments = buildAssistantOptimisticPreviewAttachments(images, opts?.previewAttachments);
   const sourceDevice = buildDesktopAssistantSourceDeviceHint();
-  if (isMockServer(server)) {
-    upsertAssistantItem(mockApi.say(text, sourceDevice, images));
-    applyAssistantState(mockApi.assistantState());
-    return;
-  }
-  const cleanText = text.slice(0, 4000);
+  if (isMockServer(server)) { upsertAssistantItem(mockApi.say(cleanText, sourceDevice, images)); applyAssistantState(mockApi.assistantState()); return; }
   const sendEpoch = threadResetEpoch;
-  const sendStopEpoch = stopEpoch;
+  if (pendingLegacyStop && pendingLegacyStop.server === server && pendingLegacyStop.epoch === sendEpoch) {
+    opts?.onFailedDelivery?.({ clientMessageId: "", text: cleanText });
+    throw new Error(LEGACY_ASSISTANT_STOP_CONFLICT_MESSAGE);
+  }
+  const sendStopEpoch = stopEpoch, imageSig = buildAssistantImageSignature(images), prevRetry = lastRolledBackRetry;
+  const sameAsRolledBack = Boolean(prevRetry && prevRetry.server === server && prevRetry.deviceId === deviceId && prevRetry.epoch === sendEpoch && prevRetry.text === cleanText && prevRetry.imageSig === imageSig && areAssistantImagesIdentical(images, prevRetry.images));
+  const reuseRetry = !opts?.clientMessageId && sameAsRolledBack;
+  const isRetryAttempt = reuseRetry || Boolean(opts?.isRetry) || Boolean(opts?.clientMessageId && sameAsRolledBack && opts.clientMessageId.trim() === prevRetry!.clientMessageId);
+  const clientMessageId = opts?.clientMessageId?.trim() || (reuseRetry ? prevRetry!.clientMessageId : createAssistantClientMessageId("dmsg"));
+  const baselineUserIds = (isRetryAttempt ? (opts?.baselineUserIds ?? prevRetry?.baselineUserIds) : undefined) ?? new Set(assistantStore.get().items.filter((x) => x.role === "user" && isAssistantChatItem(x) && !isOptimisticUserItem(x)).map((x) => x.id));
+  const idempotentSupported = Boolean(serverSendCapabilities?.server === server && serverSendCapabilities.caps.clientMessageId);
+  if (isRetryAttempt && !idempotentSupported) {
+    const check = await verifyLegacyAssistantRetryDelivered(() => assistantApi<AssistantState>("/v1/assistant"), { server, deviceId, epoch: sendEpoch, clientMessageId, text: cleanText, attachmentCount: images?.length ?? 0, attachmentNames: images?.map((i) => i.name), baselineUserIds });
+    if (threadResetEpoch !== sendEpoch || settingsStore.get().server !== server) return;
+    if (!check.ok) { opts?.onFailedDelivery?.({ clientMessageId, text: cleanText }); throw new Error(LEGACY_ASSISTANT_RETRY_VERIFY_ERROR); }
+    applyAssistantState(check.state, { epoch: sendEpoch, server });
+    if (check.delivered) { lastRolledBackRetry = null; failedRetryListeners.delete(clientMessageId); return; }
+  }
+  lastRolledBackRetry = null; failedRetryListeners.delete(clientMessageId);
   const optId = `${OPTIMISTIC_ITEM_PREFIX}${Date.now().toString(36)}_${++optimisticSendSeq}`;
-  const baselineUserIds = new Set(
-    assistantStore
-      .get()
-      .items.filter((x) => x.role === "user" && !isOptimisticUserItem(x))
-      .map((x) => x.id),
-  );
-  const sendRecord: PendingOptimisticSend = {
-    optId,
-    server,
-    epoch: sendEpoch,
-    text: cleanText,
-    attachmentCount: images?.length ?? 0,
-    baselineUserIds,
-    reconciled: false,
-  };
-  const optimisticItem: AssistantItem = {
-    id: optId,
-    ts: Date.now(),
-    role: "user",
-    text: cleanText,
-    via: "text",
-    ...(previewAttachments?.length ? { attachments: previewAttachments } : {}),
-  };
+  const sendRecord: PendingOptimisticSend = { optId, server, deviceId, epoch: sendEpoch, clientMessageId, text: cleanText, attachmentCount: images?.length ?? 0, attachmentNames: images?.map((i) => i.name), baselineUserIds, reconciled: false };
+  const optimisticItem: AssistantItem = { id: optId, ts: Date.now(), role: "user", text: cleanText, clientMessageId, via: "text", ...(previewAttachments?.length ? { attachments: previewAttachments } : {}) };
   pendingOptimisticSends.set(optId, sendRecord);
   const sendMutationSeq = ++liveMutationSeq;
-  if (assistantStore.get().ready) {
-    optimisticBusyTurn = { server, epoch: sendEpoch, sendMutationSeq };
-  }
-  assistantStore.set((prev) => {
-    const { busy, busyLabel } = computeEffectiveBusyState(server, sendEpoch);
-    return {
-      ...prev,
-      items: capAssistantItems([...prev.items, optimisticItem]),
-      busy,
-      busyLabel,
-    };
-  });
+  if (assistantStore.get().ready) optimisticBusyTurn = { server, epoch: sendEpoch, sendMutationSeq };
+  assistantStore.set((prev) => ({
+    ...prev, items: capAssistantItems([...prev.items.filter((x) => !(x.id.startsWith(FAILED_ASSISTANT_ITEM_PREFIX) && x.clientMessageId === clientMessageId)), optimisticItem]),
+    ...computeEffectiveBusyState(server, sendEpoch),
+  }));
   try {
-    const r = await assistantApi<{ item: AssistantItem }>("/v1/assistant/messages", {
-      body: {
-        text: cleanText,
-        ...(images?.length ? { images } : {}),
-        sourceDevice,
-      },
-      timeoutMs: images?.length ? ASSISTANT_UPLOAD_TIMEOUT_MS : ASSISTANT_API_TIMEOUT_MS,
-    });
+    const r = await assistantApi<{ item: AssistantItem }>("/v1/assistant/messages", { body: { text: cleanText, clientMessageId, ...(images?.length ? { images } : {}), sourceDevice }, timeoutMs: images?.length ? ASSISTANT_UPLOAD_TIMEOUT_MS : ASSISTANT_API_TIMEOUT_MS });
     pendingOptimisticSends.delete(optId);
-    if (threadResetEpoch !== sendEpoch || settingsStore.get().server !== server) {
-      // Thread cleared or server switched while POST was in flight — discard stale reply.
-      return;
-    }
+    if (threadResetEpoch !== sendEpoch || settingsStore.get().server !== server) return;
     const stoppedWhileInFlight = stopEpoch !== sendStopEpoch;
-    if (stoppedWhileInFlight && optimisticBusyTurn?.sendMutationSeq === sendMutationSeq) {
-      optimisticBusyTurn = null;
-    }
+    if (stoppedWhileInFlight && optimisticBusyTurn?.sendMutationSeq === sendMutationSeq) optimisticBusyTurn = null;
     const canonicalItem = normalizeAssistantItemSetupCard(r.item);
+    reconcileDeliveredClientId(canonicalItem, server, sendEpoch);
     itemMutationSeqById.set(canonicalItem.id, ++liveMutationSeq);
     assistantStore.set((prev) => {
       const hasCanonical = prev.items.some((x) => x.id === canonicalItem.id);
-      const filtered = prev.items.filter((x) => x.id !== optId);
-      const next = hasCanonical
-        ? filtered.map((x) => (x.id === canonicalItem.id ? canonicalItem : x))
-        : [...filtered, canonicalItem];
-      if (!prev.ready && optimisticBusyTurn?.sendMutationSeq === sendMutationSeq) {
-        optimisticBusyTurn = null;
-      }
-      const capped = capAssistantItems(next);
-      const unreadPatch = reconcileDesktopUnread(prev, capped, canonicalItem, !hasCanonical);
-      if (stoppedWhileInFlight) {
-        // Explicit Stop ran while this POST was in flight: reconcile the item without
-        // ever flipping `busy` back to `true` from the superseded turn.
-        const effective = computeEffectiveBusyState(server, sendEpoch);
-        return { ...prev, items: capped, busy: prev.busy ? effective.busy : false, busyLabel: prev.busy ? effective.busyLabel : null, ...unreadPatch };
-      }
-      const effective = computeEffectiveBusyState(server, sendEpoch);
+      const filtered = prev.items.filter((x) => x.id !== optId && !(x.id.startsWith(FAILED_ASSISTANT_ITEM_PREFIX) && x.clientMessageId === clientMessageId));
+      const next = hasCanonical ? filtered.map((x) => (x.id === canonicalItem.id ? canonicalItem : x)) : [...filtered, canonicalItem];
+      if (!prev.ready && optimisticBusyTurn?.sendMutationSeq === sendMutationSeq) optimisticBusyTurn = null;
+      const capped = capAssistantItems(next), unreadPatch = reconcileDesktopUnread(prev, capped, canonicalItem, !hasCanonical), effective = computeEffectiveBusyState(server, sendEpoch);
+      if (stoppedWhileInFlight) return { ...prev, items: capped, busy: prev.busy ? effective.busy : false, busyLabel: prev.busy ? effective.busyLabel : null, ...unreadPatch };
       return { ...prev, items: capped, ...effective, ...unreadPatch };
     });
   } catch (err) {
     const current = pendingOptimisticSends.get(optId);
     pendingOptimisticSends.delete(optId);
-    if (threadResetEpoch !== sendEpoch || settingsStore.get().server !== server) {
-      // Server switched or thread cleared while POST was in flight — never mutate active thread or trigger rollback.
-      return;
-    }
+    if (threadResetEpoch !== sendEpoch || settingsStore.get().server !== server) return;
     const stoppedWhileInFlight = stopEpoch !== sendStopEpoch;
-    if (current?.reconciled && !stoppedWhileInFlight) {
-      // Server already confirmed delivery via live WS/GET before HTTP reply failed — keep item & real busy state.
-      return;
+    if (current?.reconciled) { if (stoppedWhileInFlight && optimisticBusyTurn?.sendMutationSeq === sendMutationSeq) optimisticBusyTurn = null; return; }
+    if (optimisticBusyTurn?.sendMutationSeq === sendMutationSeq) optimisticBusyTurn = null;
+    const retainFailed = opts?.onFailedDelivery?.({ clientMessageId, text: cleanText }) === "retain";
+    const failedId = `${FAILED_ASSISTANT_ITEM_PREFIX}${optId.slice(OPTIMISTIC_ITEM_PREFIX.length)}`;
+    if (retainFailed) {
+      const failedItem: AssistantItem = { ...optimisticItem, id: failedId, error: true };
+      retainedFailedSends.set(failedId, { id: failedId, server, deviceId, epoch: sendEpoch, item: failedItem, images, baselineUserIds });
+      assistantStore.set((prev) => { const { busy, busyLabel } = computeEffectiveBusyState(server, sendEpoch); return { ...prev, items: capAssistantItems([...prev.items.filter((x) => x.id !== optId), failedItem]), busy: stoppedWhileInFlight && !prev.busy ? false : busy, busyLabel: stoppedWhileInFlight && !prev.busy ? null : busyLabel }; });
+    } else {
+      const retryRec: RolledBackRetryRecord = { server, deviceId, epoch: sendEpoch, clientMessageId, text: cleanText, imageSig, images, baselineUserIds, onDelivered: () => opts?.onDeliveredLater?.(clientMessageId) };
+      lastRolledBackRetry = retryRec; failedRetryListeners.set(clientMessageId, retryRec);
+      assistantStore.set((prev) => { const { busy, busyLabel } = computeEffectiveBusyState(server, sendEpoch); return { ...prev, items: prev.items.filter((x) => x.id !== optId), busy: stoppedWhileInFlight && !prev.busy ? false : busy, busyLabel: stoppedWhileInFlight && !prev.busy ? null : busyLabel }; });
     }
-    if (optimisticBusyTurn?.sendMutationSeq === sendMutationSeq) {
-      optimisticBusyTurn = null;
-    }
-    assistantStore.set((prev) => {
-      const { busy, busyLabel } = computeEffectiveBusyState(server, sendEpoch);
-      return {
-        ...prev,
-        items: prev.items.filter((x) => x.id !== optId),
-        busy: stoppedWhileInFlight && !prev.busy ? false : busy,
-        busyLabel: stoppedWhileInFlight && !prev.busy ? null : busyLabel,
-      };
-    });
     throw err;
   }
 }
-
-export async function stopAssistantTurn(): Promise<{ ok: boolean; stopped: boolean }> {
-  const server = settingsStore.get().server;
-  stopEpoch += 1;
-  // Keep `pendingOptimisticSends` entries marked `stopped` (never cleared) so the arriving canonical
-  // WS user bubble still reconciles in place against `__opt_u_*` without duplicating, while busy stays false.
-  for (const entry of pendingOptimisticSends.values()) {
-    entry.stopped = true;
-  }
-  optimisticBusyTurn = null;
-  serverBusy = false;
-  serverBusyLabel = null;
-  serverBusyMutationSeq = ++liveMutationSeq;
-  assistantStore.set((prev) => ({
-    ...prev,
-    busy: false,
-    busyLabel: null,
-  }));
+export async function retryFailedAssistantSend(failedId: string): Promise<void> {
+  const rec = retainedFailedSends.get(failedId); if (!rec) return; retainedFailedSends.delete(failedId);
+  await sendToAssistant(rec.item.text, { images: rec.images, previewAttachments: rec.item.attachments, clientMessageId: rec.item.clientMessageId, isRetry: true, baselineUserIds: rec.baselineUserIds, onFailedDelivery: () => "retain" });
+}
+export function dismissFailedAssistantSend(failedId: string): void { retainedFailedSends.delete(failedId); assistantStore.set((prev) => ({ ...prev, items: prev.items.filter((x) => x.id !== failedId) })); }
+export async function stopAssistantTurn(): Promise<AssistantStopResponse> {
+  const server = settingsStore.get().server, stopResetEpoch = threadResetEpoch;
+  const target = resolveAssistantStopTarget(pendingOptimisticSends.values(), assistantStore.get().items, { server, epoch: stopResetEpoch });
+  const hadPendingSend = Boolean(target?.clientMessageId && [...pendingOptimisticSends.values()].some((e) => !e.reconciled && !e.stopped && e.clientMessageId === target.clientMessageId));
+  const scopedStopSupported = Boolean(server && serverSendCapabilities?.server === server && serverSendCapabilities.caps.scopedStop);
+  stopEpoch += 1; for (const entry of pendingOptimisticSends.values()) entry.stopped = true; optimisticBusyTurn = null;
   if (server && isMockServer(server)) {
-    const res = mockApi.stopAssistant();
-    applyAssistantState(mockApi.assistantState());
-    return res;
+    serverBusy = false; serverBusyLabel = null; serverBusyMutationSeq = ++liveMutationSeq; assistantStore.set((prev) => ({ ...prev, busy: false, busyLabel: null }));
+    const res = mockApi.stopAssistant(); applyAssistantState(mockApi.assistantState()); return res;
   }
-  const r = await assistantApi<{ ok?: boolean; stopped?: boolean }>("/v1/assistant/stop", {
-    method: "POST",
-    body: {},
-  });
-  return { ok: r?.ok !== false, stopped: Boolean(r?.stopped) };
+  const body = buildAssistantStopRequestBody(target);
+  if (scopedStopSupported) {
+    serverBusy = false; serverBusyLabel = null; serverBusyMutationSeq = ++liveMutationSeq; assistantStore.set((prev) => ({ ...prev, busy: false, busyLabel: null }));
+    return formatScopedAssistantStopResponse(await assistantApi<AssistantStopResponse>("/v1/assistant/stop", { method: "POST", body }), hadPendingSend);
+  }
+  clearPendingLegacyStop(); const controller = new AbortController();
+  if (server) pendingLegacyStop = { server, epoch: stopResetEpoch, controller };
+  assistantStore.set((prev) => ({ ...prev, busy: true, busyLabel: "正在停止上一轮…" }));
+  let stopConfirmed = false;
+  try {
+    const res = await runBoundedLegacyAssistantStop((signal) => assistantApi<AssistantStopResponse>("/v1/assistant/stop", { method: "POST", body, signal }), { hadPendingSend, controller });
+    if (res.ok === false) throw new Error(LEGACY_ASSISTANT_STOP_UNCONFIRMED_ERROR);
+    stopConfirmed = true;
+    return res;
+  } finally {
+    if (pendingLegacyStop?.controller === controller) pendingLegacyStop = null;
+    if (threadResetEpoch === stopResetEpoch && settingsStore.get().server === server) {
+      serverBusy = !stopConfirmed; serverBusyLabel = stopConfirmed ? null : "停止尚未确认，请刷新或重试"; serverBusyMutationSeq = ++liveMutationSeq;
+      assistantStore.set((prev) => ({ ...prev, busy: serverBusy, busyLabel: serverBusyLabel }));
+    }
+  }
 }
 
 export async function decideAssistantAction(id: string, decision: "confirm" | "cancel"): Promise<void> {
@@ -1262,6 +1257,7 @@ export async function ackAssistantIncident(
   const priorSnap = assistantStore.get();
   const clearEpochBefore = unreadClearEpoch;
   const resetEpochBefore = threadResetEpoch;
+  const seqBeforeAck = liveMutationSeq;
   const priorById = new Map<string, AssistantItem>();
   for (const it of priorSnap.items) {
     if (matchesKey(it)) priorById.set(it.id, { ...it, ...(it.notice ? { notice: { ...it.notice } } : {}) });
@@ -1286,27 +1282,17 @@ export async function ackAssistantIncident(
     });
     return { ok: true };
   } catch (err) {
-    // Atomic rollback to pre-ack snapshot on HTTP 500 / network error without reviving cleared or unrelated notices.
-    if (threadResetEpoch === resetEpochBefore) {
+    // Atomic rollback to pre-ack snapshot on HTTP 500 / network error without undoing newer confirmed remote acks.
+    if (threadResetEpoch === resetEpochBefore && settingsStore.get().server === server) {
       assistantStore.set((prev) => {
-        const nextItems = prev.items.map((it) => {
-          const snap = priorById.get(it.id);
-          if (!snap) return it;
-          return {
-            ...it,
-            acknowledged: snap.acknowledged,
-            acknowledgedAt: snap.acknowledgedAt,
-            acknowledgedBy: snap.acknowledgedBy,
-            ...(snap.notice ? { notice: { ...snap.notice } } : {}),
-          };
-        });
+        const { nextItems, restoredUnreadIds } = rollbackFailedIncidentAckItems({ currentItems: prev.items, priorById, itemMutationSeqById, seqBeforeAck, priorAckedUnreadIds });
         const baseIds = prev.unread > 0 ? prev.unreadNoticeIds : [];
-        const canRestore = unreadClearEpoch === clearEpochBefore && watchRefCount === 0 && priorAckedUnreadIds.length > 0;
-        const mergedIds = canRestore ? [...baseIds, ...priorAckedUnreadIds] : baseIds;
+        const canRestore = unreadClearEpoch === clearEpochBefore && !isAssistantWatching() && restoredUnreadIds.length > 0;
+        const mergedIds = canRestore ? [...baseIds, ...restoredUnreadIds] : baseIds;
         return {
           ...prev,
           items: nextItems,
-          ...reconcileAssistantUnreadIds({ prevUnreadIds: mergedIds, prevUnreadCount: mergedIds.length, nextItems, watching: watchRefCount > 0 }),
+          ...reconcileAssistantUnreadIds({ prevUnreadIds: mergedIds, prevUnreadCount: mergedIds.length, nextItems, watching: isAssistantWatching() }),
         };
       });
     }
@@ -2840,8 +2826,9 @@ export interface LoadAssistantMemoriesOptions {
 export async function loadAssistantMemories(
   opts: LoadAssistantMemoriesOptions = {},
 ): Promise<AssistantMemoryListResponse | null> {
-  const server = settingsStore.get().server;
+  const { server, deviceId } = settingsStore.get();
   if (!server) return null;
+  const samePairing = capturePairing();
   const seq = ++memoryLoadSeq;
   if (!opts.silent) {
     assistantMemoryStore.set({ loading: true, error: null });
@@ -2854,7 +2841,7 @@ export async function loadAssistantMemories(
         category: opts.category,
         limit: opts.limit,
       });
-      if (seq !== memoryLoadSeq || settingsStore.get().server !== server) return null;
+      if (seq !== memoryLoadSeq || !samePairing() || settingsStore.get().server !== server || settingsStore.get().deviceId !== deviceId) return null;
       assistantMemoryStore.set((prev) => ({
         ...prev,
         nodes: res.nodes,
@@ -2876,21 +2863,24 @@ export async function loadAssistantMemories(
     if (opts.limit && opts.limit > 0) qs.set("limit", String(opts.limit));
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
     const res = await assistantApi<AssistantMemoryListResponse>(`/v1/assistant/memories${suffix}`);
-    if (seq !== memoryLoadSeq || settingsStore.get().server !== server) return null;
-    assistantMemoryStore.set((prev) => ({
-      ...prev,
-      nodes: Array.isArray(res.nodes) ? res.nodes : [],
-      edges: Array.isArray(res.edges) ? res.edges : [],
-      stats: res.stats ?? prev.stats,
-      activeRevision: Math.max(prev.activeRevision, res.stats?.revision ?? prev.activeRevision),
-      loaded: true,
-      loading: false,
-      error: null,
-    }));
+    if (seq !== memoryLoadSeq || !samePairing() || settingsStore.get().server !== server || settingsStore.get().deviceId !== deviceId) return null;
+    assistantMemoryStore.set((prev) => {
+      if (prev.loaded && res.stats?.revision !== undefined && res.stats.revision < prev.activeRevision) return { ...prev, loading: false };
+      return {
+        ...prev,
+        nodes: Array.isArray(res.nodes) ? res.nodes : [],
+        edges: Array.isArray(res.edges) ? res.edges : [],
+        stats: res.stats ?? prev.stats,
+        activeRevision: Math.max(prev.activeRevision, res.stats?.revision ?? prev.activeRevision),
+        loaded: true,
+        loading: false,
+        error: null,
+      };
+    });
     syncMemorySummaryFromStats(res.stats);
     return res;
   } catch (err) {
-    if (seq !== memoryLoadSeq || settingsStore.get().server !== server) return null;
+    if (seq !== memoryLoadSeq || !samePairing() || settingsStore.get().server !== server || settingsStore.get().deviceId !== deviceId) return null;
     assistantMemoryStore.set({
       loading: false,
       loaded: true,
@@ -2964,14 +2954,17 @@ export async function searchAssistantMemories(
 export async function createAssistantMemory(
   input: AssistantMemoryCreateInput,
 ): Promise<{ node: AssistantMemoryNode; edges: AssistantMemoryEdge[]; stats: AssistantMemoryMeshStats }> {
-  const server = settingsStore.get().server;
+  const { server, deviceId } = settingsStore.get();
   if (!server) throw new Error("还没连上服务器");
+  const samePairing = capturePairing();
   const res = isMockServer(server)
     ? mockApi.createAssistantMemory(input)
     : await assistantApi<{ node: AssistantMemoryNode; edges: AssistantMemoryEdge[]; stats: AssistantMemoryMeshStats }>(
         "/v1/assistant/memories",
         { body: input },
       );
+  if (!samePairing() || settingsStore.get().server !== server || settingsStore.get().deviceId !== deviceId) return res;
+  memoryLoadSeq += 1;
   assistantMemoryStore.set((prev) => {
     const existingEdgeIds = new Set(prev.edges.map((e) => e.id));
     const addedEdges = (res.edges ?? []).filter((e) => !existingEdgeIds.has(e.id));
@@ -2993,14 +2986,17 @@ export async function updateAssistantMemory(
   id: string,
   patch: AssistantMemoryPatchInput,
 ): Promise<{ node: AssistantMemoryNode; edges: AssistantMemoryEdge[]; stats: AssistantMemoryMeshStats }> {
-  const server = settingsStore.get().server;
+  const { server, deviceId } = settingsStore.get();
   if (!server) throw new Error("还没连上服务器");
+  const samePairing = capturePairing();
   const res = isMockServer(server)
     ? mockApi.updateAssistantMemory(id, patch)
     : await assistantApi<{ node: AssistantMemoryNode; edges: AssistantMemoryEdge[]; stats: AssistantMemoryMeshStats }>(
         `/v1/assistant/memories/${encodeURIComponent(id)}`,
         { method: "PATCH", body: patch },
       );
+  if (!samePairing() || settingsStore.get().server !== server || settingsStore.get().deviceId !== deviceId) return res;
+  memoryLoadSeq += 1;
   assistantMemoryStore.set((prev) => {
     const nextNodes = prev.nodes.some((n) => n.id === res.node.id)
       ? prev.nodes.map((n) => (n.id === res.node.id ? res.node : n))
@@ -3165,14 +3161,17 @@ export async function resetAssistantMemories(
 export async function deleteAssistantMemory(
   id: string,
 ): Promise<{ ok: true; removedId: string; stats: AssistantMemoryMeshStats }> {
-  const server = settingsStore.get().server;
+  const { server, deviceId } = settingsStore.get();
   if (!server) throw new Error("还没连上服务器");
+  const samePairing = capturePairing();
   const res = isMockServer(server)
     ? mockApi.deleteAssistantMemory(id)
     : await assistantApi<{ ok: true; removedId: string; stats: AssistantMemoryMeshStats }>(
         `/v1/assistant/memories/${encodeURIComponent(id)}`,
         { method: "DELETE" },
       );
+  if (!samePairing() || settingsStore.get().server !== server || settingsStore.get().deviceId !== deviceId) return res;
+  memoryLoadSeq += 1;
   assistantMemoryStore.set((prev) => ({
     ...prev,
     nodes: prev.nodes.filter((n) => n.id !== id),

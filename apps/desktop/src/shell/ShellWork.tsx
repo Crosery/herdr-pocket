@@ -78,6 +78,7 @@ import { useClientConfig } from "../lib/config";
 import { endPaneDrag, endPanelDrag, endTabDrag, endWorkspaceDrag, hasPaneDrag, hasPanelDrag, hasTabDrag, hasWorkspaceDrag, readPaneDrag, readPanelDrag, readTabDrag, readWorkspaceDrag, startPaneDrag, startTabDrag } from "../lib/fileDrag";
 import { localHostIdStore, useLocalHostDeviceId } from "../lib/fonts";
 import { canActOnLocalFile, isAbsoluteOrHomePath, openLocalFileDefault, openLocalFileInBuiltinBrowser, revealInFolderLabel, revealInFolderShortLabel, revealLocalFile } from "../lib/localFileActions";
+import { isAgentHiddenBySpaceClose, isSpaceClosing, spaceCloseStore } from "./spaceCloseState";
 import { logAction } from "../lib/log";
 import { isMockServer } from "../lib/mock";
 import {
@@ -269,17 +270,8 @@ function useAgentForPane(key: string | null | undefined, active: boolean): Agent
   });
 }
 
-/** Closes a tab in the UI only; standalone web views close, while persistent browser spaces hide and stay in Hub. */
+/** The store retires web panels after removing leaves, never before knowing what remains. */
 export function closeShellTab(tab: ShellTab): void {
-  for (const leaf of tabLeaves(tab)) {
-    if (leaf.content.kind === "web") {
-      if (leaf.content.browserSpaceId) {
-        void native.browserSetVisible(leaf.content.webId, false).catch(() => undefined);
-      } else {
-        void native.browserClose(leaf.content.webId);
-      }
-    }
-  }
   closeTab(tab.id);
 }
 
@@ -428,13 +420,7 @@ function executeClosePane(tabId: string, paneId: string, mode: CloseConfirmMode)
   if (!tab) return;
   const leaf = tabLeaves(tab).find((l) => l.id === paneId);
   if (!leaf) return;
-  if (leaf.content.kind === "web") {
-    if (leaf.content.browserSpaceId) {
-      void native.browserSetVisible(leaf.content.webId, false).catch(() => undefined);
-    } else {
-      void native.browserClose(leaf.content.webId);
-    }
-  } else if (leaf.content.kind === "file") {
+  if (leaf.content.kind === "file") {
     setDirtyFilePaneState(leaf.id, null);
   }
   const agentKey = leaf.content.kind === "agent" ? leaf.content.agentKey : null;
@@ -1052,7 +1038,19 @@ function visibleTabsWithDetachedDirty(
   const base = visibleTabsForSpace(tabs, selectedSpace, lookup, spacesMap);
   if (!selectedSpace) return base;
   const seen = new Set(base.map((t) => t.id));
-  const extra = tabs.filter((t) => !seen.has(t.id) && isDetachedDirtyFileTab(t, dirtyMap));
+  const closing = Object.values(spaceCloseStore.get().entries).filter((e) => e.phase === "closing");
+  const isClosingDirty = (t: ShellTab) =>
+    !t.docHostId &&
+    closing.length > 0 &&
+    tabLeaves(t).some((l) => {
+      if (l.content.kind !== "file" || !dirtyMap[l.id] || !l.content.spaceKey) return false;
+      const sep = l.content.spaceKey.indexOf("\u0000");
+      if (sep <= 0) return false;
+      const devId = l.content.spaceKey.slice(0, sep), spName = l.content.spaceKey.slice(sep + 1).trim();
+      const hs = spacesMap[devId];
+      return closing.some((e) => e.deviceId === devId && e.spaceName.trim() === spName && !(e.spaceId && Array.isArray(hs) && hs.some((sp) => sp?.id && sp.id !== e.spaceId && sp.name.trim() === spName)));
+    });
+  const extra = tabs.filter((t) => !seen.has(t.id) && (isDetachedDirtyFileTab(t, dirtyMap) || isClosingDirty(t)));
   return extra.length > 0 ? [...base, ...extra] : base;
 }
 
@@ -1085,15 +1083,15 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
     return ids.join(",");
   });
   const dirtyFilePanes = dirtyFilePanesStore.use((s) => s);
+  const spaceCloseEntries = spaceCloseStore.use((s) => s.entries);
   const visibleAndActiveSig = liveStore.use((s) => {
+    void spaceCloseEntries;
     const byKey = getAgentByKeyIndex(s.agents);
     const lookup = (k: string) => byKey.get(k);
     const vis = visibleTabsWithDetachedDirty(tabs, selectedSpace, lookup, s.spaces, dirtyFilePanes);
     const act = activeTabWithDetachedDirty(tabs, rawActive, selectedSpace, activeBySpace, lookup, s.spaces, dirtyFilePanes);
     let sig = act ?? "";
-    for (let i = 0; i < vis.length; i += 1) {
-      sig += "\u0001" + vis[i]!.id;
-    }
+    for (let i = 0; i < vis.length; i += 1) sig += "\u0001" + vis[i]!.id;
     return sig;
   });
   const portalItems = portalStore.use((s) => s.itemsByKey);
@@ -1268,7 +1266,7 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
       visibleTabs: visibleTabsWithDetachedDirty(tabs, selectedSpace, lookup, live.spaces, dirtyFilePanes),
       active: activeTabWithDetachedDirty(tabs, rawActive, selectedSpace, activeBySpace, lookup, live.spaces, dirtyFilePanes),
     };
-  }, [activeBySpace, dirtyFilePanes, rawActive, selectedSpace, tabs, visibleAndActiveSig]);
+  }, [activeBySpace, dirtyFilePanes, rawActive, selectedSpace, spaceCloseEntries, tabs, visibleAndActiveSig]);
 
   const tabEnterCleanupRef = useRef<(() => void) | null>(null);
   const lastTailAppendedIdRef = useRef<string | null>(null);
@@ -2675,7 +2673,7 @@ const PaneHead = memo(function PaneHead({
             <span>未保存</span>
           </span>
         ) : null}
-        {sizeText ? <span className="v3-pane-pill num">{sizeText}</span> : null}
+        {sizeText && !fileHead?.editing ? <span className="v3-pane-pill num">{sizeText}</span> : null}
         {content.kind === "agent" && agentHostOffline ? <span className="v3-pane-off">电脑离线</span> : null}
         {content.kind === "agent" && agent && !inSubView ? (
           <InstanceRuntimePopover agent={agent} subHead={subHead} tabId={tabId} paneId={paneId} />
@@ -4465,7 +4463,9 @@ export const ShellMain = memo(function ShellMain({
   const selectedSpace = shellStore.use((s) => s.selectedSpace);
   const activeBySpace = shellStore.use((s) => s.activeBySpace);
   const dirtyFilePanes = dirtyFilePanesStore.use((s) => s);
+  const spaceCloseEntries = spaceCloseStore.use((s) => s.entries);
   const activeId = liveStore.use((s) => {
+    void spaceCloseEntries;
     const byKey = getAgentByKeyIndex(s.agents);
     return activeTabWithDetachedDirty(tabs, rawActive, selectedSpace, activeBySpace, (k) => byKey.get(k), s.spaces, dirtyFilePanes);
   });
@@ -4746,6 +4746,8 @@ export interface FilesTargetResult {
   fromSelectedSpace: boolean;
   /** Bound workspace folder of the selected space (even when 0 agents are running inside it). */
   spaceFolder?: string;
+  /** Set when the focused draft/space belongs to a space currently in `phase === "closing"`. */
+  closingSpaceName?: string;
 }
 
 /**
@@ -4755,15 +4757,39 @@ export interface FilesTargetResult {
  * different Space's workspace when a valid empty Space is selected.
  */
 export function resolveFilesTarget({
-  allAgents: all,
+  allAgents: rawAll,
   devices,
-  spacesMap,
+  spacesMap: rawSpacesMap,
   selectedSpace,
   tabAgentKey,
   tabSiblingAgentKeys = [],
   lastAgentKey = null,
   isOptimistic = isOptimisticAgentKey,
 }: ResolveFilesTargetInput): FilesTargetResult {
+  const closingEntries = Object.values(spaceCloseStore.get().entries).filter((e) => e.phase === "closing");
+  const spacesMap =
+    rawSpacesMap && closingEntries.length > 0
+      ? Object.fromEntries(Object.entries(rawSpacesMap).map(([h, list]) => [h, Array.isArray(list) ? list.filter((sp) => !isSpaceClosing(h, sp.id, sp.name)) : list]))
+      : rawSpacesMap;
+  const all = rawAll.filter((a) => !isAgentHiddenBySpaceClose(a, rawSpacesMap?.[a.deviceId]));
+  if (closingEntries.length > 0) {
+    if (selectedSpace) {
+      const sep = selectedSpace.indexOf("\u0000");
+      if (sep > 0) {
+        const devId = selectedSpace.slice(0, sep), spName = selectedSpace.slice(sep + 1).trim();
+        const hs = rawSpacesMap?.[devId];
+        const hit = closingEntries.find((e) => e.deviceId === devId && e.spaceName.trim() === spName && !(e.spaceId && Array.isArray(hs) && hs.some((sp) => sp?.id && sp.id !== e.spaceId && sp.name.trim() === spName)));
+        if (hit) return { agent: undefined, spaceName: "", spaceKey: null, fromSelectedSpace: false, closingSpaceName: hit.spaceName };
+      }
+    } else if (tabAgentKey) {
+      const rawTabAg = rawAll.find((a) => a.key === tabAgentKey);
+      const tabHidden = rawTabAg ? isAgentHiddenBySpaceClose(rawTabAg, rawSpacesMap?.[rawTabAg.deviceId]) : closingEntries.some((e) => e.agentKeys?.includes(tabAgentKey));
+      if (tabHidden) {
+        const hit = closingEntries.find((e) => e.agentKeys?.includes(tabAgentKey) || (rawTabAg && e.deviceId === rawTabAg.deviceId && e.spaceName.trim() === (agentSpace(rawTabAg) ?? "").trim()));
+        return { agent: undefined, spaceName: "", spaceKey: null, fromSelectedSpace: false, closingSpaceName: hit?.spaceName || "空间" };
+      }
+    }
+  }
   const hasCwd = (a: Agent | undefined): a is Agent => Boolean(a && normalizeWorkspaceCwd(a.cwd));
   const withFolder = [
     ...all.filter((a) => hasCwd(a) && !a.isShell),
@@ -4947,16 +4973,11 @@ export interface GitTargetResult {
  * Keeps `cwd` immediately usable during split/optimistic creation while avoiding binding
  * `agent` to an unconfirmed optimistic agent key.
  */
-export function resolveGitTarget({
-  filesTarget,
-  focusedContent,
-  selectedSpace,
-  spacesMap,
-  devices,
-  isOptimistic = isOptimisticAgentKey,
-}: ResolveGitTargetInput): GitTargetResult {
-  const confirmedAgent =
-    filesTarget.agent && !isOptimistic(filesTarget.agent.key) ? filesTarget.agent : undefined;
+export function resolveGitTarget({ filesTarget, focusedContent, selectedSpace, spacesMap: rawSpacesMap, devices, isOptimistic = isOptimisticAgentKey }: ResolveGitTargetInput): GitTargetResult {
+  if (filesTarget.closingSpaceName) return { deviceId: undefined, agent: undefined, cwd: undefined, spaceName: "", spaceKey: null };
+  const hasClosing = Object.values(spaceCloseStore.get().entries).some((e) => e.phase === "closing");
+  const spacesMap = hasClosing ? Object.fromEntries(Object.entries(rawSpacesMap).map(([h, list]) => [h, Array.isArray(list) ? list.filter((sp) => !isSpaceClosing(h, sp.id, sp.name)) : list])) : rawSpacesMap;
+  const confirmedAgent = filesTarget.agent && !isOptimistic(filesTarget.agent.key) ? filesTarget.agent : undefined;
 
   if (focusedContent?.kind === "diff") {
     return {
@@ -5059,10 +5080,12 @@ function useFilesTarget(enabled = true): FilesTargetResult {
     return keys.length > 0 ? keys : EMPTY_STRING_ARRAY;
   }, [active, focusedLeaf]);
   const lastKeyRef = useRef<string | null>(null);
+  const spaceCloseEntries = spaceCloseStore.use((s) => (enabled ? s.entries : null));
 
   const filesTargetSig = liveStore.use((s) => {
     if (!enabled) return "";
     void optimisticVersion;
+    void spaceCloseEntries;
     const res = resolveFilesTarget({
       allAgents: allAgents(s.agents),
       devices: s.devices,
@@ -5073,27 +5096,15 @@ function useFilesTarget(enabled = true): FilesTargetResult {
       lastAgentKey: lastKeyRef.current,
       isOptimistic: isOptimisticAgentKey,
     });
-    return `${res.agent?.key ?? ""}\u0000${res.agent?.deviceId ?? ""}\u0000${res.agent?.cwd ?? ""}\u0000${res.spaceName}\u0000${res.spaceKey ?? ""}\u0000${res.fromSelectedSpace ? 1 : 0}\u0000${res.spaceFolder ?? ""}`;
+    return `${res.agent?.key ?? ""}\u0000${res.agent?.deviceId ?? ""}\u0000${res.agent?.cwd ?? ""}\u0000${res.spaceName}\u0000${res.spaceKey ?? ""}\u0000${res.fromSelectedSpace ? 1 : 0}\u0000${res.spaceFolder ?? ""}\u0000${res.closingSpaceName ?? ""}`;
   });
 
   const resolved = useMemo<FilesTargetResult>(() => {
-    if (!enabled) {
-      return { agent: undefined, spaceName: "", spaceKey: null, fromSelectedSpace: false };
-    }
-    void filesTargetSig;
-    void optimisticVersion;
+    if (!enabled) return { agent: undefined, spaceName: "", spaceKey: null, fromSelectedSpace: false };
+    void filesTargetSig; void optimisticVersion; void spaceCloseEntries;
     const live = liveStore.get();
-    return resolveFilesTarget({
-      allAgents: allAgents(live.agents),
-      devices: live.devices,
-      spacesMap: live.spaces,
-      selectedSpace,
-      tabAgentKey,
-      tabSiblingAgentKeys,
-      lastAgentKey: lastKeyRef.current,
-      isOptimistic: isOptimisticAgentKey,
-    });
-  }, [enabled, filesTargetSig, optimisticVersion, selectedSpace, tabAgentKey, tabSiblingAgentKeys]);
+    return resolveFilesTarget({ allAgents: allAgents(live.agents), devices: live.devices, spacesMap: live.spaces, selectedSpace, tabAgentKey, tabSiblingAgentKeys, lastAgentKey: lastKeyRef.current, isOptimistic: isOptimisticAgentKey });
+  }, [enabled, filesTargetSig, optimisticVersion, selectedSpace, spaceCloseEntries, tabAgentKey, tabSiblingAgentKeys]);
 
   useEffect(() => {
     if (enabled && resolved.agent && !isOptimisticAgentKey(resolved.agent.key)) {
@@ -5115,10 +5126,12 @@ function useGitTarget(filesTarget: ReturnType<typeof useFilesTarget>, enabled = 
   );
   const active = enabled ? tabs.find((t) => t.id === activeId) : undefined;
   const focusedContent = active ? focusedLeafOfTab(active).content : null;
+  const spaceCloseEntries = spaceCloseStore.use((s) => (enabled ? s.entries : null));
 
   const gitTargetSig = liveStore.use((s) => {
     if (!enabled) return "";
     void optimisticVersion;
+    void spaceCloseEntries;
     const res = resolveGitTarget({
       filesTarget,
       focusedContent,
@@ -5131,21 +5144,11 @@ function useGitTarget(filesTarget: ReturnType<typeof useFilesTarget>, enabled = 
   });
 
   return useMemo<GitTargetResult>(() => {
-    if (!enabled) {
-      return { deviceId: undefined, agent: undefined, cwd: undefined, spaceName: "", spaceKey: null };
-    }
-    void gitTargetSig;
-    void optimisticVersion;
+    if (!enabled) return { deviceId: undefined, agent: undefined, cwd: undefined, spaceName: "", spaceKey: null };
+    void gitTargetSig; void optimisticVersion; void spaceCloseEntries;
     const live = liveStore.get();
-    return resolveGitTarget({
-      filesTarget,
-      focusedContent,
-      selectedSpace,
-      spacesMap: live.spaces,
-      devices: live.devices,
-      isOptimistic: isOptimisticAgentKey,
-    });
-  }, [enabled, filesTarget, focusedContent, gitTargetSig, optimisticVersion, selectedSpace]);
+    return resolveGitTarget({ filesTarget, focusedContent, selectedSpace, spacesMap: live.spaces, devices: live.devices, isOptimistic: isOptimisticAgentKey });
+  }, [enabled, filesTarget, focusedContent, gitTargetSig, optimisticVersion, selectedSpace, spaceCloseEntries]);
 }
 
 function joinAgentAbsPath(cwd: string | undefined, relPath: string): string | undefined {
@@ -5158,15 +5161,17 @@ function joinAgentAbsPath(cwd: string | undefined, relPath: string): string | un
   return `${cleanCwd}/${cleanRel}`;
 }
 
-function FilesPanel({ agent, spaceName, spaceKey, fromSelectedSpace, spaceFolder }: ReturnType<typeof useFilesTarget>) {
+function FilesPanel({ agent, spaceName, spaceKey, fromSelectedSpace, spaceFolder, closingSpaceName }: ReturnType<typeof useFilesTarget>) {
   if (!agent) {
     return (
       <div className="v3-empty-line">
-        {fromSelectedSpace
-          ? spaceFolder
-            ? `「${spaceName}」（${spaceFolder}）当前没有运行中的终端或 Agent。在该空间新建终端或 Agent 后，这里会显示本空间文件。`
-            : `「${spaceName}」还没有带工作目录的 Agent。在该空间打开一个 Agent 后，这里会显示本空间文件。`
-          : "还没有带工作目录的 Agent。开一个 Agent 后，这里会列出它的文件。"}
+        {closingSpaceName
+          ? `「${closingSpaceName}」正在关闭，该空间文件浏览已暂停；未保存的草稿已保留，选择其他空间后可继续浏览文件。`
+          : fromSelectedSpace
+            ? spaceFolder
+              ? `「${spaceName}」（${spaceFolder}）当前没有运行中的终端或 Agent。在该空间新建终端或 Agent 后，这里会显示本空间文件。`
+              : `「${spaceName}」还没有带工作目录的 Agent。在该空间打开一个 Agent 后，这里会显示本空间文件。`
+            : "还没有带工作目录的 Agent。开一个 Agent 后，这里会列出它的文件。"}
       </div>
     );
   }
@@ -5432,6 +5437,7 @@ function SubagentAsidePanel() {
         ))}
       </div>
       <SubagentComposerBar
+        key={`${parentAgent.key}:${current.key}`}
         agent={parentAgent}
         current={current}
         inSidebar
@@ -5457,6 +5463,7 @@ export const ShellPanel = memo(function ShellPanel() {
 function ShellPanelOpen({ panel }: { panel: PanelId }) {
   const width = shellStore.use((s) => s.panelWidth);
   const aside = shellStore.use((s) => s.subagentAside);
+  const settingsOpen = shellStore.use((s) => s.settings !== null);
   const filesTarget = useFilesTarget(panel === "files" || panel === "git");
   const gitTarget = useGitTarget(filesTarget, panel === "git");
   const drag = useRef<{ x: number; w: number } | null>(null);
@@ -5518,8 +5525,8 @@ function ShellPanelOpen({ panel }: { panel: PanelId }) {
             spaceKey={gitTarget.spaceKey}
           />
         ) : null}
-        {panel === "subagent" ? <SubagentAsidePanel /> : null}
-        {panel === "assistant" ? <AssistantView onOpenAgent={openAgentTab} /> : null}
+        {panel === "subagent" ? <SubagentAsidePanel key={aside ? `${aside.agentKey}:${aside.sub.key}` : "empty"} /> : null}
+        {panel === "assistant" ? <AssistantView onOpenAgent={openAgentTab} parked={typeof settingsOpen === "boolean" && settingsOpen} /> : null}
       </div>
     </aside>
   );
@@ -5843,10 +5850,7 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
                       <button
                         type="button"
                         className="v3-ovis-card-main"
-                        onClick={() => {
-                          setOvisOpen(false);
-                          jumpToAttentionAgent(item.agentKey);
-                        }}
+                        onClick={() => { if (jumpToAttentionAgent(item.agentKey, item)) setOvisOpen(false); }}
                       >
                         <div className="v3-ovis-card-top">
                           <span className={`v3-droplet-tag is-${item.category}`}>
@@ -5861,14 +5865,16 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
                             )}
                             <span>{ATTENTION_CATEGORY_META[item.category].label}</span>
                           </span>
-                          <span className="v3-ovis-card-title truncate">{item.title}</span>
+                          <span className="v3-ovis-card-title truncate" title={item.deviceId}>
+                            {item.deviceLabel ? item.deviceLabel + " · " : ""}{item.title}
+                          </span>
                         </div>
                         <div className="v3-ovis-card-sub truncate">{item.subtitle}</div>
                       </button>
                       <button
                         type="button"
                         className="btw-icon-btn"
-                        aria-label={`忽略 ${item.title}`}
+                        aria-label={`忽略 ${item.deviceLabel ? item.deviceLabel + " · " : ""}${item.title}`}
                         onClick={() => dismissAttentionItem(item.id)}
                       >
                         <X size={12} />
@@ -5883,7 +5889,7 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
                     size="sm"
                     variant="soft"
                     disabled={!filteredOvisItems.length}
-                    onClick={() => { if (jumpToNextAttentionItem()) setOvisOpen(false); }}
+                    onClick={() => { if (jumpToNextAttentionItem(filteredOvisItems)) setOvisOpen(false); }}
                   >
                     跳转下一条（{shortcutText("jumpUrgent")}）
                   </PocketButton>
@@ -5891,12 +5897,13 @@ export const ShellStatus = memo(function ShellStatus({ onConnectRelay }: { onCon
                     size="sm"
                     variant="ghost"
                     data-testid="ovis-clear-all"
+                    disabled={!filteredOvisItems.length}
                     onClick={() => {
-                      clearAllAttentionItems();
+                      clearAllAttentionItems(filteredOvisItems);
                       setOvisOpen(false);
                     }}
                   >
-                    全部已读
+                    {ovisFilter === "all" ? "全部已读" : "当前分类已读"}
                   </PocketButton>
                 </div>
               ) : null}

@@ -70,6 +70,7 @@ import {
 import { releaseMediaElement } from "../lib/mediaPlayerController";
 import { native } from "../lib/native";
 import { RichMarkdown } from "../lib/markdown";
+import { RemoteLinkScope } from "../lib/inAppLinkRouter";
 import { looksLikeClickableFilePath } from "../lib/openFileTarget";
 import { useInlineVideoScope, useInlineVideoSource } from "../lib/useInlineVideoSource";
 import {
@@ -86,11 +87,8 @@ import {
   createLiveArrivalTracker,
   extractThinkingPreview,
   normalizeReasoningText,
-  syncCollapsibleDefaultOpen,
-  toggleCollapsibleOpen,
   updateLiveArrivalTracker,
   useSmoothStreamText,
-  type CollapsibleToggleState,
   type LiveArrivalItem,
   type LiveArrivalTracker,
 } from "../lib/smoothStream";
@@ -99,7 +97,7 @@ import { buildScopedThumbnailCachePath, classifyThumbnailLoadFailure } from "../
 import { rpcCall } from "../lib/relay";
 import { PocketLightbox, type LightboxItem } from "./PocketLightbox";
 import { PocketVideoPlayer } from "./PocketMediaPlayer";
-import { PocketCheckbox } from "./PocketUI";
+import { PocketCheckbox, useToast } from "./PocketUI";
 import { subLabel } from "./SubagentNav";
 import { resolveTimelineTurn, type TimelineTurn } from "../lib/liveTurnPresentation";
 import {
@@ -111,38 +109,13 @@ import {
 } from "../lib/timelineEventProjection";
 import { CompactTraceViewport } from "./CompactTraceViewport";
 import { classifyToolStepAction, isManagedTask, sanitizeThinkingPreviewText, useCompactTraceStyle } from "../lib/compactTraceMode";
+import { readTraceCollapseChoice, usePersistentTraceOpen } from "../lib/traceCollapseState";
 import "../styles/chat-tools.css";
 import "../styles/chat-video.css";
 import "../styles/chat-stream.css";
 
 const STEP_WINDOW = 50;
 const IO_PREVIEW_LIMIT = 4000;
-
-/**
- * Bounded per-agent/row toggle memory so a user-expanded standalone `ThinkingRowItem` preserves
- * its open state even if compact mode later promotes it into an `ActivityGroupItem` on first `tool_call`.
- */
-const MAX_THINKING_TOGGLE_CACHE = 200;
-const userThinkingToggleCache = new Map<string, boolean>();
-
-function thinkingToggleKey(agentKey: string | undefined, id: string): string {
-  return `${agentKey ?? ""}\u0000${id}`;
-}
-
-function readThinkingToggleChoice(agentKey: string | undefined, id: string): boolean | undefined {
-  return userThinkingToggleCache.get(thinkingToggleKey(agentKey, id));
-}
-
-function writeThinkingToggleChoice(agentKey: string | undefined, id: string, open: boolean): void {
-  const key = thinkingToggleKey(agentKey, id);
-  if (userThinkingToggleCache.has(key)) {
-    userThinkingToggleCache.delete(key);
-  } else if (userThinkingToggleCache.size >= MAX_THINKING_TOGGLE_CACHE) {
-    const oldest = userThinkingToggleCache.keys().next().value;
-    if (oldest !== undefined) userThinkingToggleCache.delete(oldest);
-  }
-  userThinkingToggleCache.set(key, open);
-}
 
 export const ChatInlineImageThumb = memo(function ChatInlineImageThumb({
   target,
@@ -1352,6 +1325,7 @@ const ThinkingRowItem = memo(function ThinkingRowItem({
   turnActive = true,
   animateFromStart = false,
   isVisible = true,
+  scopeKey,
   streamKey,
   agentKey,
   onOpenFile,
@@ -1362,46 +1336,39 @@ const ThinkingRowItem = memo(function ThinkingRowItem({
   turnActive?: boolean;
   animateFromStart?: boolean;
   isVisible?: boolean;
+  scopeKey?: string;
   streamKey?: string;
   agentKey?: string;
   onOpenFile?: (target: string) => void;
 }) {
   const streaming = Boolean(turnActive && (row.streaming || isLive));
-  const [toggleState, setToggleState] = useState<CollapsibleToggleState>(() => {
-    const saved = readThinkingToggleChoice(agentKey, row.id);
-    if (saved !== undefined) return { open: saved, userToggled: true };
-    return { open: Boolean(row.defaultOpen), userToggled: false };
+  const toggleCtrl = usePersistentTraceOpen({
+    scopeKey: scopeKey || agentKey,
+    blockKind: "thinking",
+    blockId: row.id,
+    surface: "agent_chat",
+    mode: "thinking",
+    defaultInitialOpen: Boolean(row.defaultOpen),
+    resolveAutoNext: (prev, userToggled) => (userToggled ? prev : Boolean(row.defaultOpen)),
   });
-  const userToggledRef = useRef(toggleState.userToggled);
-  const initialOpenRef = useRef(toggleState.open);
-  const everOpenedRef = useRef(toggleState.open);
-  if (toggleState.open) everOpenedRef.current = true;
-  useEffect(() => {
-    if (userToggledRef.current) return;
-    setToggleState((prev) => syncCollapsibleDefaultOpen(prev, Boolean(row.defaultOpen)));
-  }, [row.defaultOpen]);
-  const handleToggle = useCallback(() => {
-    userToggledRef.current = true;
-    setToggleState((prev) => {
-      const next = toggleCollapsibleOpen(prev);
-      writeThinkingToggleChoice(agentKey, row.id, next.open);
-      return next;
-    });
-  }, [agentKey, row.id]);
-  const open = toggleState.open;
+  const open = toggleCtrl.open;
+  const initialOpenRef = useRef(open);
+  const everOpenedRef = useRef(open);
+  if (open) everOpenedRef.current = true;
   const previewAnimateFromStart = Boolean(animateFromStart) && !everOpenedRef.current;
   const detailAnimateFromStart = Boolean(animateFromStart) && (streaming || initialOpenRef.current);
   return (
     <div
       className={`t3-work-block t3-thinking-block${open ? " open" : ""}${streaming ? " is-streaming" : ""}`}
-      data-chat-pos={row.pos}
+      data-chat-pos={row.pos} data-event-id={row.id}
       data-thinking-streaming={streaming ? "true" : undefined}
     >
       <button
         type="button"
         className={`t3-work-row${streaming ? " is-streaming" : ""}`}
         aria-expanded={open}
-        onClick={handleToggle}
+        onKeyDown={toggleCtrl.onKeyDown}
+        onClick={(e) => { toggleCtrl.toggle(e); }}
       >
         <span className={`t3-work-ic thinking${streaming ? " is-streaming" : ""}`}>
           <Brain size={12} />
@@ -1441,6 +1408,7 @@ const ThinkingRowItem = memo(function ThinkingRowItem({
 /** Expandable thinking entry inside an ActivityGroup with live uncapped-Hz streaming & sticky user expand state. */
 const InlineThinkingEntry = memo(function InlineThinkingEntry({
   turnStartedAt, entryId,
+  scopeKey,
   agentKey,
   text,
   streaming = false,
@@ -1452,6 +1420,7 @@ const InlineThinkingEntry = memo(function InlineThinkingEntry({
 }: {
   turnStartedAt?: number | null;
   entryId?: string;
+  scopeKey?: string;
   agentKey?: string;
   text: string;
   streaming?: boolean;
@@ -1461,24 +1430,24 @@ const InlineThinkingEntry = memo(function InlineThinkingEntry({
   labelSuffix?: string;
   onOpenFile?: (target: string) => void;
 }) {
-  const [toggleState, setToggleState] = useState<CollapsibleToggleState>(() => {
-    const saved = entryId ? readThinkingToggleChoice(agentKey, entryId) : undefined;
-    if (saved !== undefined) return { open: saved, userToggled: true };
-    return { open: false, userToggled: false };
+  const promotedFallback = useMemo(
+    () => (entryId ? { blockKind: "thinking" as const, blockIds: [entryId] } : undefined),
+    [entryId],
+  );
+  const toggleCtrl = usePersistentTraceOpen({
+    scopeKey: scopeKey || agentKey,
+    blockKind: "inline_thinking",
+    blockId: entryId,
+    fallbackLookup: promotedFallback,
+    surface: "agent_chat",
+    mode: "thinking",
+    defaultInitialOpen: false,
+    resolveAutoNext: (prev) => prev,
   });
-  const userToggledRef = useRef(toggleState.userToggled);
-  const initialOpenRef = useRef(toggleState.open);
-  const everOpenedRef = useRef(toggleState.open);
-  if (toggleState.open) everOpenedRef.current = true;
-  const handleToggle = useCallback(() => {
-    userToggledRef.current = true;
-    setToggleState((prev) => {
-      const next = toggleCollapsibleOpen(prev);
-      if (entryId) writeThinkingToggleChoice(agentKey, entryId, next.open);
-      return next;
-    });
-  }, [agentKey, entryId]);
-  const open = toggleState.open;
+  const open = toggleCtrl.open;
+  const initialOpenRef = useRef(open);
+  const everOpenedRef = useRef(open);
+  if (open) everOpenedRef.current = true;
   const previewAnimateFromStart = Boolean(animateFromStart) && !everOpenedRef.current;
   const detailAnimateFromStart = Boolean(animateFromStart) && (streaming || initialOpenRef.current);
   return (
@@ -1490,7 +1459,8 @@ const InlineThinkingEntry = memo(function InlineThinkingEntry({
         type="button"
         className={`t3-inline-think-row${streaming ? " is-streaming" : ""}`}
         aria-expanded={open}
-        onClick={handleToggle}
+        onKeyDown={toggleCtrl.onKeyDown}
+        onClick={(e) => { toggleCtrl.toggle(e); }}
       >
         <span className={`t3-inline-think-ic${streaming ? " is-streaming" : ""}`}>
           <Brain size={12} />
@@ -1638,7 +1608,7 @@ const ToolStepItem = memo(function ToolStepItem({
 
   return (
     <div
-      data-chat-pos={pos}
+      data-chat-pos={pos} data-event-id={step.id} data-result-event-id={step.result?.id}
       data-projected-kind={projectedQuestion ? "interactive_question" : projectedStatus ? "status_update" : undefined}
       data-question-answered={questionItems.length > 0 ? String(isQuestionAnswered) : undefined}
       className={standalone ? "t3-work-block" : "t3-work-step"}
@@ -1830,23 +1800,33 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
   const groupActive = resolveActivityGroupActive({
     turnActive, isLiveTail: liveTail, rowRunning: Boolean(row.running), groupStreamingThinking, hasFollowingAssistant,
   });
+  const effectiveScope = scopeKey || agentKey;
+  const promotedThinkingLookup = useMemo(() => {
+    const ids = row.id.startsWith("group:") ? [row.id.slice(6)] : [];
+    for (const en of row.entries) if (en.kind === "thinking" && !ids.includes(en.id)) ids.push(en.id);
+    return ids.length > 0 ? { blockKind: "thinking" as const, blockIds: ids } : undefined;
+  }, [row.entries, row.id]);
   const hasPromotedOpenThought = row.entries.some(
-    (en) => en.kind === "thinking" && readThinkingToggleChoice(agentKey, en.id) === true,
+    (en) => en.kind === "thinking" && readTraceCollapseChoice(effectiveScope, "thinking", en.id) === true,
   );
-  const [open, setOpen] = useState(() =>
-    resolveActivityGroupInitialOpen({
+  const groupOpenCtrl = usePersistentTraceOpen({
+    scopeKey: effectiveScope,
+    blockKind: "activity_group",
+    blockId: row.id,
+    fallbackLookup: promotedThinkingLookup,
+    surface: "agent_chat",
+    mode: "detailed",
+    active: traceStyle === "detailed",
+    defaultInitialOpen: resolveActivityGroupInitialOpen({
       groupActive, turnActive, isWorking: liveTail, defaultOpen: Boolean(row.defaultOpen), hasFollowingAssistant, hasPromotedOpenThought,
     }),
-  );
-  const userToggledRef = useRef(hasPromotedOpenThought);
-  useEffect(() => {
-    setOpen((prev) =>
-      resolveNextActivityGroupOpen({
-        prevOpen: prev, userToggled: userToggledRef.current, groupActive, turnActive, isWorking: liveTail,
-        defaultOpen: Boolean(row.defaultOpen), hasFollowingAssistant,
-      }),
-    );
-  }, [groupActive, turnActive, liveTail, row.defaultOpen, hasFollowingAssistant]);
+    resolveAutoNext: (prev, userToggled) => resolveNextActivityGroupOpen({
+      prevOpen: prev, userToggled, groupActive, turnActive, isWorking: liveTail, defaultOpen: Boolean(row.defaultOpen), hasFollowingAssistant,
+    }),
+  });
+  const open = groupOpenCtrl.open;
+  const userToggledRef = useRef(groupOpenCtrl.userToggled);
+  userToggledRef.current = groupOpenCtrl.userToggled;
   const [showAll, setShowAll] = useState(false);
 
   const visibleEntries = useMemo(() => {
@@ -1925,6 +1905,8 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
         groupActive={groupActive}
         turnWorking={turnWorking}
         isVisible={isVisible}
+        traceScopeKey={effectiveScope}
+        traceSurface="agent_chat"
         onOpenFile={onOpenFile}
         renderThinkingBody={(text, isStreaming) => (
           <RichMarkdown
@@ -1939,16 +1921,14 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
   }
 
   return (
-    <div data-chat-pos={row.pos} className={`t3-work-block${groupActive ? " running" : row.failedCount > 0 ? " error" : ""}`}>
+    <div data-chat-pos={row.pos} data-event-id={row.id} className={`t3-work-block${groupActive ? " running" : row.failedCount > 0 ? " error" : ""}`}>
       <div className="t3-work-row-wrap">
         <button
           type="button"
           className="t3-work-row"
           aria-expanded={open}
-          onClick={() => {
-            userToggledRef.current = true;
-            setOpen((v) => !v);
-          }}
+          onKeyDown={groupOpenCtrl.onKeyDown}
+          onClick={(e) => { userToggledRef.current = true; groupOpenCtrl.toggle(e); }}
         >
           <span className={`t3-work-ic${groupActive ? " running" : row.failedCount > 0 ? " error" : ""}`}>
             {groupActive ? <span className="act-spin" aria-label="运行中" /> : row.failedCount > 0 ? <AlertCircle size={13} /> : <Wrench size={13} />}
@@ -1967,6 +1947,7 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
           ) : (
             <span className="t3-work-summary" />
           )}
+          {!open && groupActive && row.failedCount > 0 ? <span className="ctv-ds-err-pill" data-testid="activity-group-collapsed-error">{row.failedCount} 处异常</span> : null}
           {row.endTs > 0 ? (
             <span className="t3-work-time">{clockStr(row.endTs)}</span>
           ) : null}
@@ -2023,6 +2004,7 @@ const ActivityGroupItem = memo(function ActivityGroupItem({
                     turnStartedAt={turnStartedAt}
                     key={entry.id}
                     entryId={entry.id}
+                    scopeKey={effectiveScope}
                     agentKey={agentKey}
                     text={entry.text}
                     streaming={entryStreaming}
@@ -2121,22 +2103,35 @@ export const UserRowItem = memo(function UserRowItem({
   const [showInjected, setShowInjected] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
   useEffect(() => () => {
     if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
   }, []);
-  const handleCopyUserText = useCallback(() => {
-    const payload = (row.text || row.attachedLines.join("\n")).trim();
-    if (!payload) return;
-    void copyToClipboard(payload);
-    setCopied(true);
-    if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
-    const USER_COPY_FEEDBACK_MS = 1600;
+  const handleCopyUserText = useCallback(async () => {
+    const payload = typeof row.copyText === "string" && row.copyText.length > 0
+      ? row.copyText
+      : (row.text || row.attachedLines.join("\n"));
+    if (!payload.trim()) return;
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+    let ok = false;
+    try {
+      ok = Boolean(await copyToClipboard(payload));
+    } catch {
+      ok = false;
+    }
+    setCopied(ok);
+    if (typeof setCopyFailed === "function") setCopyFailed(!ok);
+    const USER_COPY_FEEDBACK_MS = ok ? 1600 : 2400;
     copyTimerRef.current = window.setTimeout(() => {
       setCopied(false);
+      if (typeof setCopyFailed === "function") setCopyFailed(false);
       copyTimerRef.current = null;
     }, USER_COPY_FEEDBACK_MS);
-  }, [row.attachedLines, row.text]);
+  }, [row.attachedLines, row.copyText, row.text]);
   const isLong = useMemo(() => {
     if (!row.text) return false;
     return row.text.length > 900 || row.text.split("\n").length > 12;
@@ -2293,16 +2288,17 @@ export const UserRowItem = memo(function UserRowItem({
         <div className="bubble-time-meta t3-hover-meta" title={fullTimeTitle(row.ts, row.pos)}>
           {row.ts > 0 ? <span>{clockStr(row.ts)}</span> : null}
           <span className="user-msg-actions">
-            {row.text?.trim() ? (
+            {row.text?.trim() || row.copyText?.trim() ? (
               <button
                 type="button"
-                className={`user-msg-action-btn t3-meta-copy-btn${copied ? " is-copied" : ""}`}
+                className={`user-msg-action-btn t3-meta-copy-btn${copied ? " is-copied" : copyFailed ? " is-copy-failed" : ""}`}
                 aria-label="复制消息"
-                title={copied ? "已复制用户输入" : "复制用户输入"}
+                title={copied ? "已复制用户输入" : copyFailed ? "复制失败，点击重试" : "复制用户输入"}
+                onMouseDown={(ev) => ev.preventDefault()}
                 onClick={handleCopyUserText}
               >
                 {copied ? <Check size={11} /> : <Copy size={11} />}
-                <span>{copied ? "已复制" : "复制"}</span>
+                <span>{copied ? "已复制" : copyFailed ? "复制失败" : "复制"}</span>
               </button>
             ) : null}
             {row.text?.trim() && onRewindToMessage ? (
@@ -2429,6 +2425,7 @@ const AssistantRowItem = memo(function AssistantRowItem({
   onOpenFile?: (target: string) => void;
 }) {
   const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
   const explicitlyFinalized = row.partial === false;
   const explicitPartial = Boolean(turnActive && (row.streaming || row.partial === true));
   const activeStreaming = Boolean(turnActive && !explicitlyFinalized && (explicitPartial || isLiveTail));
@@ -2456,7 +2453,7 @@ const AssistantRowItem = memo(function AssistantRowItem({
     : baseMetaTitle;
   return (
     <div
-      data-chat-pos={row.pos}
+      data-chat-pos={row.pos} data-event-id={row.id}
       data-projected-kind={projectedMeta ? "user_visible_message" : undefined}
       data-projected-channel={projectedMeta?.channel}
       data-delivery-state={projectedMeta?.deliveryState}
@@ -2510,19 +2507,26 @@ const AssistantRowItem = memo(function AssistantRowItem({
           {row.text ? (
             <button
               type="button"
-              className="t3-meta-copy"
+              className={`t3-meta-copy${copyFailed ? " is-copy-failed" : ""}`}
               aria-label="复制回复内容"
-              title="复制回复"
-              onClick={() => {
-                void copyToClipboard(row.text).then((ok) => {
-                  if (ok) {
-                    setCopied(true);
-                    window.setTimeout(() => setCopied(false), 1500);
-                  }
-                });
-              }}
+              title={copied ? "已复制回复" : copyFailed ? "复制失败，点击重试" : "复制回复"}
+              onMouseDown={(ev) => ev.preventDefault()}
+              onClick={() =>
+                copyToClipboard(row.text)
+                  .then((ok) => Boolean(ok))
+                  .catch(() => false)
+                  .then((ok) => {
+                    setCopied(ok);
+                    if (typeof setCopyFailed === "function") setCopyFailed(!ok);
+                    window.setTimeout(() => {
+                      setCopied(false);
+                      if (typeof setCopyFailed === "function") setCopyFailed(false);
+                    }, ok ? 1500 : 2400);
+                  })
+              }
             >
               {copied ? <Check size={11} /> : <Copy size={11} />}
+              {copyFailed ? <span>复制失败</span> : null}
             </button>
           ) : null}
         </div>
@@ -2577,6 +2581,7 @@ export const CommandResultCard = memo(function CommandResultCard({
 }) {
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
   const lineCount = useMemo(() => (text ? text.split("\n").length : 0), [text]);
   const collapsible = lineCount > 14;
   const interactive = panelState === "interactive_open";
@@ -2597,19 +2602,26 @@ export const CommandResultCard = memo(function CommandResultCard({
         {text ? (
           <button
             type="button"
-            className="chat-cmd-btn"
+            className={`chat-cmd-btn${copyFailed ? " is-copy-failed" : ""}`}
             aria-label="复制输出"
-            title="复制输出"
+            title={copied ? "已复制输出" : copyFailed ? "复制失败，点击重试" : "复制输出"}
+            onMouseDown={(ev) => ev.preventDefault()}
             onClick={() => {
-              void copyToClipboard(text).then((ok) => {
-                if (ok) {
-                  setCopied(true);
-                  window.setTimeout(() => setCopied(false), 1500);
-                }
-              });
+              void copyToClipboard(text)
+                .then((ok) => Boolean(ok))
+                .catch(() => false)
+                .then((ok) => {
+                  setCopied(ok);
+                  setCopyFailed(!ok);
+                  window.setTimeout(() => {
+                    setCopied(false);
+                    setCopyFailed(false);
+                  }, ok ? 1500 : 2400);
+                });
             }}
           >
             {copied ? <Check size={12} /> : <Copy size={12} />}
+            {copyFailed ? <span>复制失败</span> : null}
           </button>
         ) : null}
         {onDismissCard ? (
@@ -2778,8 +2790,9 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
   const turn = liveTurn === undefined && effectiveWorking && isTailSegment ? resolveTimelineTurn(rows) : liveTurn;
   const scopePrefix = sessionScopeKey ?? agentKey ?? "";
 
+  const toast = useToast();
   return (
-    <>
+    <RemoteLinkScope deviceId={deviceId} agentKey={agentKey} sessionScopeKey={sessionScopeKey} notify={toast} visible={isVisible}>
       {projectedRows.map((entry, idx) => {
         const row = entry.row;
         const isTail = !agentErrored && entry.isOriginTailPart && turn?.owner === entry.originRow;
@@ -2873,6 +2886,7 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
                 turnActive={isTail}
                 animateFromStart={canAnimateTail && isTail && effectiveFreshIds.has(row.id)}
                 isVisible={isVisible}
+                scopeKey={scopePrefix}
                 streamKey={rowStreamKey}
                 agentKey={agentKey}
                 onOpenFile={onOpenFile}
@@ -2881,7 +2895,7 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
           }
           case "system":
             return (
-              <details key={row.id} data-chat-pos={row.pos} className="t3-inline-thought">
+              <details key={row.id} data-chat-pos={row.pos} data-event-id={row.id} className="t3-inline-thought">
                 <summary>
                   <Info size={12} />
                   <span>{row.summary}</span>
@@ -2905,13 +2919,13 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
             );
           case "compact_notice":
             return (
-              <div key={row.id} data-chat-pos={row.pos} className="chat-compact-sep" title={fullTimeTitle(row.ts, row.pos)}>
+              <div key={row.id} data-chat-pos={row.pos} data-event-id={row.id} className="chat-compact-sep" title={fullTimeTitle(row.ts, row.pos)}>
                 <span>{row.summary}</span>
               </div>
             );
           case "session_reset":
             return (
-              <div key={row.id} data-chat-pos={row.pos} className="chat-compact-sep" title={fullTimeTitle(row.ts, row.pos)}>
+              <div key={row.id} data-chat-pos={row.pos} data-event-id={row.id} className="chat-compact-sep" title={fullTimeTitle(row.ts, row.pos)}>
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
                   <Eraser size={12} />
                   <span>{row.summary}</span>
@@ -2920,7 +2934,7 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
             );
           case "model_switch":
             return (
-              <div key={row.id} data-chat-pos={row.pos} className="chat-model-switch-sep" title={fullTimeTitle(row.ts, row.pos)}>
+              <div key={row.id} data-chat-pos={row.pos} data-event-id={row.id} className="chat-model-switch-sep" title={fullTimeTitle(row.ts, row.pos)}>
                 <span className="chat-model-switch-pill">
                   <Cpu size={12} />
                   <span className="truncate">{row.label}</span>
@@ -2932,6 +2946,6 @@ export const ChatTimelineRows = memo(function ChatTimelineRows({
             return null;
         }
       })}
-    </>
+    </RemoteLinkScope>
   );
 }, sameTimelineProps);

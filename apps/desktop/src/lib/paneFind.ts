@@ -6,6 +6,9 @@
  * and verify every primitive directly.
  */
 
+import type { AgentSearchTarget } from "@herdr-pocket/protocol";
+export { buildAgentSearchTarget, isAgentSearchOwner } from "@herdr-pocket/protocol";
+
 export const PANE_FIND_EVENT = "pocket:pane-find";
 /** Legacy terminal-search event name kept for backwards compatibility with existing listeners. */
 export const TERM_SEARCH_EVENT = "pocket:term-search";
@@ -46,7 +49,7 @@ export interface PaneFindEventDetail {
   targetEventId?: string;
 }
 
-export interface PendingChatJump {
+export interface PendingChatJump extends Partial<AgentSearchTarget> {
   query: string;
   eventId?: string;
 }
@@ -64,7 +67,7 @@ export function dispatchPaneFind(detail: PaneFindEventDetail): void {
     typeof document !== "undefined" &&
     Boolean(document.querySelector('[role="dialog"][data-state="open"]'));
   const shouldEmitLegacyTermSearch =
-    detail.action === "open" &&
+    detail.action === "open" && !detail.targetEventId &&
     !hasOpenDialog &&
     (Boolean(detail.targetAgentKey) || (!detail.targetTabId && !detail.targetPaneId));
   if (shouldEmitLegacyTermSearch) {
@@ -307,10 +310,7 @@ export function setPendingChatJump(agentKey: string, jump: PendingChatJump): voi
   const key = agentKey.trim();
   if (!key) return;
   if (pendingChatJumps.has(key)) pendingChatJumps.delete(key);
-  pendingChatJumps.set(key, {
-    query: jump.query,
-    ...(jump.eventId ? { eventId: jump.eventId } : {}),
-  });
+  pendingChatJumps.set(key, { ...jump });
   while (pendingChatJumps.size > MAX_PENDING_CHAT_JUMPS) {
     const oldest = pendingChatJumps.keys().next().value;
     if (oldest === undefined) break;

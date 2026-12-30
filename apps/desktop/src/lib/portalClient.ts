@@ -1560,12 +1560,14 @@ export async function refreshHostPortals(
 export async function openPortalSurface(
   hostId: string,
   params: { agent?: string; kind: PortalKind; target?: string; url?: string; windowId?: string; reveal?: boolean; title?: string },
+  beforePublish?: (result: { item: PortalItem; ticket?: PortalFileTicket }) => void,
 ): Promise<{ item: PortalItem; ticket?: PortalFileTicket }> {
   logger.info("portal", "portal.open", { kind: params.kind, reveal: Boolean(params.reveal) });
   const res = await rpcCall(hostId, "portal.open", params, 20_000).catch((err) => {
-    logger.warn("portal", `portal.open failed: ${(err as Error)?.message ?? String(err)}`, { kind: params.kind });
+    logger.warn("portal", params.kind === "browser" ? "portal.open failed" : `portal.open failed: ${(err as Error)?.message ?? String(err)}`, { kind: params.kind });
     throw err;
   });
+  beforePublish?.(res);
   clearPortalClosedTombstone(hostId, res.item.id);
   const openedItem = normalizePortalItemCursors(res.item.hostId ? res.item : { ...res.item, hostId }, undefined, true);
   const openedKey = makePortalKey(openedItem.hostId, openedItem.id);

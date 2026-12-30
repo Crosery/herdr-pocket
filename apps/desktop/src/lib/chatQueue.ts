@@ -15,9 +15,14 @@ import {
   type PendingSwitchState,
   restoreSwitchState,
   type ResolveThinkingLevelsInput,
+  LEGACY_UNVERIFIED_QUEUE_PAUSE_REASON,
+  hasVerifiableDeliveryIdentity,
   type Agent,
+  type AgentDeliveryTargetFence,
   type SlashCommandEffect,
 } from "@herdr-pocket/protocol";
+import { buildDesktopRpcFenceParams, clearAllStashedUnsentDrafts, crossHostAttachmentSendError, findCrossHostWorkspaceAttachment, parsePersistedDeliveryTarget, registerDeliverySignOutCleanup, snapshotDesktopDeliveryTarget, verifyDesktopLiveTarget } from "./agentDeliveryGuard";
+export { bindRestoredComposerDraftTarget, canRestoreStashedUnsentDraft, canStashUnsentDraftForEdit, clearRestoredComposerDraftTarget, clearStashedUnsentDraft, getRestoredComposerDraftTarget, getStashedUnsentDraft, getStashedUnsentDrafts, isStashedDraftIdentityPending, isStashedDraftSessionMismatch, popStashedUnsentDraftForEdit, stashUnsentDraftForEdit, subscribeStashedUnsentDrafts, type StashedUnsentDraft } from "./agentDeliveryGuard";
 import { composeTextWithAttachments } from "./chatImages";
 import {
   dedupeCapturedAgainstRows,
@@ -65,6 +70,7 @@ export {
 
 export interface SendPromptOptions {
   harness?: string;
+  target?: AgentDeliveryTargetFence;
   seenUserRowIds?: readonly string[];
   baselineRowIds?: readonly string[];
   baselineEventId?: string;
@@ -83,10 +89,14 @@ export interface OutgoingSend extends OutgoingSendLike {
   error?: string;
   /** True when composed inside an Agent ChatUI (prevents accidental shell execution if the CLI just exited). */
   requireAgent?: boolean;
+  /** Immutable target instance fence captured when this message was created or queued. */
+  target?: AgentDeliveryTargetFence;
 }
 
 export interface QueuedPrompt {
   switchTarget?: ModelSwitchTarget;
+  target?: AgentDeliveryTargetFence;
+  pausedReason?: string;
   id: string;
   agentKey: string;
   deviceId: string;
@@ -193,33 +203,15 @@ export const chatQueueStore = createStore<ChatQueueState>({
 });
 
 interface SerializedQueuedPrompt {
-  id: string;
-  agentKey: string;
-  deviceId: string;
-  text: string;
-  attachments: SerializedAttachment[];
-  createdAt: number;
+  id: string; agentKey: string; deviceId: string; text: string; attachments: SerializedAttachment[]; createdAt: number; target?: AgentDeliveryTargetFence; pausedReason?: string;
 }
 
 interface SerializedOutgoingSend {
-  id: string;
-  agentKey: string;
-  deviceId: string;
-  text: string;
-  attachments: SerializedAttachment[];
-  uploadedPaths?: string[];
-  attachmentPlaceholders?: Array<string | undefined>;
-  deliveredText?: string;
-  hostTs?: number;
-  baselineEventId?: string;
-  baselinePos?: number;
-  sessionKey?: string;
-  delivery?: DeliveryMode;
-  attachedCount: number;
-  attachedNames: string[];
-  ts: number;
-  state: OutgoingSend["state"];
-  error?: string;
+  id: string; agentKey: string; deviceId: string; text: string; attachments: SerializedAttachment[];
+  uploadedPaths?: string[]; attachmentPlaceholders?: Array<string | undefined>; deliveredText?: string;
+  hostTs?: number; baselineEventId?: string; baselinePos?: number; sessionKey?: string;
+  harness?: string; requireAgent?: boolean; target?: AgentDeliveryTargetFence; delivery?: DeliveryMode;
+  attachedCount: number; attachedNames: string[]; ts: number; state: OutgoingSend["state"]; error?: string;
 }
 
 interface SerializedChatQueueState {
@@ -296,12 +288,17 @@ function hydrateChatQueue(raw: unknown): void {
         const r = entry as Record<string, unknown>;
         if (typeof r.id !== "string" || typeof r.deviceId !== "string" || typeof r.text !== "string") continue;
         bumpIdSeq(r.id);
+        const parsedTarget = parsePersistedDeliveryTarget(r.target);
+        const restoredPausedReason = typeof r.pausedReason === "string" && r.pausedReason
+          ? r.pausedReason
+          : !hasVerifiableDeliveryIdentity(parsedTarget)
+            ? LEGACY_UNVERIFIED_QUEUE_PAUSE_REASON
+            : undefined;
         restored.push({
-          id: r.id,
-          agentKey: typeof r.agentKey === "string" ? r.agentKey : agentKey,
-          deviceId: r.deviceId,
-          text: r.text,
+          id: r.id, agentKey: typeof r.agentKey === "string" ? r.agentKey : agentKey, deviceId: r.deviceId, text: r.text,
           ...(r.switchTarget ? { switchTarget: r.switchTarget as ModelSwitchTarget } : {}),
+          ...(parsedTarget ? { target: parsedTarget } : {}),
+          ...(restoredPausedReason ? { pausedReason: restoredPausedReason } : {}),
           attachments: parseSerializedAttachments(r.attachments),
           createdAt: typeof r.createdAt === "number" ? r.createdAt : Date.now(),
         });
@@ -335,12 +332,11 @@ function hydrateChatQueue(raw: unknown): void {
         const attachedNames = Array.isArray(r.attachedNames)
           ? r.attachedNames.filter((n): n is string => typeof n === "string")
           : attachments.map((a) => a.name);
+        const persistedTarget = parsePersistedDeliveryTarget(r.target);
+        const restoredHarness = typeof r.harness === "string" && r.harness ? r.harness : persistedTarget?.harness;
+        const restoredRequireAgent = r.requireAgent === true || persistedTarget?.requireAgent === true ? true : undefined;
         restored.push({
-          id: r.id,
-          agentKey: typeof r.agentKey === "string" ? r.agentKey : agentKey,
-          deviceId: r.deviceId,
-          text: r.text,
-          attachments,
+          id: r.id, agentKey: typeof r.agentKey === "string" ? r.agentKey : agentKey, deviceId: r.deviceId, text: r.text, attachments,
           ...(uploadedPaths?.length ? { uploadedPaths } : {}),
           ...(attachmentPlaceholders?.some(Boolean) ? { attachmentPlaceholders } : {}),
           ...(deliveredText ? { deliveredText } : {}),
@@ -348,18 +344,13 @@ function hydrateChatQueue(raw: unknown): void {
           ...(typeof r.baselineEventId === "string" && r.baselineEventId ? { baselineEventId: r.baselineEventId } : {}),
           ...(typeof r.baselinePos === "number" && Number.isFinite(r.baselinePos) ? { baselinePos: r.baselinePos } : {}),
           ...(typeof r.sessionKey === "string" && r.sessionKey ? { sessionKey: r.sessionKey } : {}),
-          ...(r.delivery === "auto" || r.delivery === "steer" || r.delivery === "interrupt"
-            ? { delivery: r.delivery }
-            : {}),
-          attachedCount: typeof r.attachedCount === "number" ? r.attachedCount : attachments.length,
-          attachedNames,
-          ts: typeof r.ts === "number" ? r.ts : Date.now(),
-          state: "failed",
-          error: wasSending
-            ? INTERRUPTED_SEND_ERROR
-            : typeof r.error === "string" && r.error
-              ? r.error
-              : "发送失败",
+          ...(restoredHarness ? { harness: restoredHarness } : {}),
+          ...(restoredRequireAgent ? { requireAgent: true } : {}),
+          ...(persistedTarget ? { target: persistedTarget } : {}),
+          ...(r.delivery === "auto" || r.delivery === "steer" || r.delivery === "interrupt" ? { delivery: r.delivery } : {}),
+          attachedCount: typeof r.attachedCount === "number" ? r.attachedCount : attachments.length, attachedNames,
+          ts: typeof r.ts === "number" ? r.ts : Date.now(), state: "failed",
+          error: wasSending ? INTERRUPTED_SEND_ERROR : typeof r.error === "string" && r.error ? r.error : "发送失败",
         });
       }
       if (restored.length) outgoingByAgent[agentKey] = restored;
@@ -416,6 +407,7 @@ registerWorkspaceSection("chatQueue", {
   serialize: serializeChatQueue,
   hydrate: hydrateChatQueue,
 });
+registerDeliverySignOutCleanup(() => { resetChatQueueForTest(); scheduleWorkspacePersist(); });
 
 export function resetChatQueueForTest(): void {
   const cur = chatQueueStore.get();
@@ -433,6 +425,7 @@ export function resetChatQueueForTest(): void {
   agentSendTails.clear();
   dispatchState.clear();
   cancelledSendIds.clear();
+  clearAllStashedUnsentDrafts();
   for (const t of injectedPruneTimers.values()) clearTimeout(t);
   injectedPruneTimers.clear();
   chatQueueStore.set({
@@ -577,6 +570,8 @@ function updateQueued(
 async function deliverOutgoing(send: OutgoingSend, delivery: DeliveryMode = "auto"): Promise<boolean> {
   try {
     if (!isOutgoingStillActive(send.agentKey, send.id)) return false;
+    const crossHostAtt = findCrossHostWorkspaceAttachment(send.attachments, send.deviceId);
+    if (crossHostAtt) throw new Error(crossHostAttachmentSendError(crossHostAtt.name));
     let body = send.text;
     let uploadedPaths = send.uploadedPaths;
     const composeWithPaths = (paths: string[]): string =>
@@ -736,8 +731,9 @@ async function deliverOutgoing(send: OutgoingSend, delivery: DeliveryMode = "aut
       text: body,
       enter: true,
       ...(delivery === "steer" ? { delivery: "steer" } : {}),
-      ...(send.requireAgent ? { requireAgent: true } : {}),
+      ...buildDesktopRpcFenceParams(send.target, send.requireAgent),
     });
+    if (sendRes?.deviceId && sendRes.deviceId !== send.deviceId) throw new Error("目标设备回执不匹配，已终止确认");
     const effect = sendRes?.commandEffect;
     if (effect) {
       if (
@@ -966,7 +962,7 @@ function isAgentInFlight(agentKey: string): boolean {
 }
 
 function createOutgoingEntry(
-  agent: Pick<Agent, "key" | "deviceId"> & Partial<Pick<Agent, "harness" | "sessionKey" | "isShell">> & { exitedToShell?: boolean },
+  agent: Pick<Agent, "key" | "deviceId"> & Partial<Pick<Agent, "harness" | "sessionKey" | "programPid" | "isShell">> & { exitedToShell?: boolean },
   cleanText: string,
   attachments: StagedAttachment[],
   state: OutgoingSend["state"] = "sending",
@@ -974,31 +970,24 @@ function createOutgoingEntry(
   delivery?: DeliveryMode,
 ): OutgoingSend {
   const resolvedOpts = resolveBaselineSendOptions(agent, opts);
-  const placeholders = attachments.some((a) => a.placeholder)
-    ? attachments.map((a) => a.placeholder)
-    : undefined;
-  const harness = resolvedOpts?.harness ?? agent.harness;
-  const requireAgent = Boolean(
-    harness && !isShellHarnessName(harness) && !agent.isShell && !agent.exitedToShell,
-  );
+  const placeholders = attachments.some((a) => a.placeholder) ? attachments.map((a) => a.placeholder) : undefined;
+  const harness = opts?.target?.harness ?? resolvedOpts?.harness ?? agent.harness;
+  const requireAgent = opts?.target?.requireAgent !== undefined
+    ? Boolean(opts.target.requireAgent)
+    : Boolean(harness && !isShellHarnessName(harness) && !agent.isShell && !agent.exitedToShell);
+  const target: AgentDeliveryTargetFence = opts?.target ?? snapshotDesktopDeliveryTarget({ ...agent, harness }, { requireAgent });
   return {
-    id: nextId("out"),
-    agentKey: agent.key,
-    deviceId: agent.deviceId,
-    text: cleanText,
-    attachments,
+    id: nextId("out"), agentKey: agent.key, deviceId: agent.deviceId, text: cleanText, attachments,
     ...(placeholders ? { attachmentPlaceholders: placeholders } : {}),
     ...(harness ? { harness } : {}),
     ...(requireAgent ? { requireAgent: true } : {}),
+    target,
     ...(resolvedOpts?.seenUserRowIds?.length ? { seenUserRowIds: resolvedOpts.seenUserRowIds } : {}),
     ...(resolvedOpts?.baselineRowIds !== undefined ? { baselineRowIds: resolvedOpts.baselineRowIds } : {}),
     ...(resolvedOpts?.baselineEventId ? { baselineEventId: resolvedOpts.baselineEventId } : {}),
     ...(resolvedOpts?.baselinePos !== undefined ? { baselinePos: resolvedOpts.baselinePos } : {}),
     ...(delivery && delivery !== "auto" ? { delivery } : {}),
-    attachedCount: attachments.length,
-    attachedNames: attachments.map((a) => a.name),
-    ts: Date.now(),
-    state,
+    attachedCount: attachments.length, attachedNames: attachments.map((a) => a.name), ts: Date.now(), state,
   };
 }
 
@@ -1028,24 +1017,29 @@ export async function sendPromptNow(
 }
 
 export async function retryFailedSend(sendId: string, agentKey: string): Promise<boolean> {
-  const target = (chatQueueStore.get().outgoingByAgent[agentKey] ?? EMPTY_OUTGOING).find(
-    (s) => s.id === sendId && s.state === "failed",
-  );
+  const target = (chatQueueStore.get().outgoingByAgent[agentKey] ?? EMPTY_OUTGOING).find((s) => s.id === sendId && s.state === "failed");
   if (!target) return false;
+  const live = liveStore.get();
+  const liveAgent = allAgents(live.agents).find((a) => a.key === agentKey);
+  const expectedFence: AgentDeliveryTargetFence = target.target ?? {
+    deviceId: target.deviceId,
+    ...(target.sessionKey ? { sessionKey: target.sessionKey } : {}),
+    ...(target.harness ? { harness: target.harness } : {}),
+    ...(target.requireAgent ? { requireAgent: true } : {}),
+  };
+  if (liveAgent || Object.keys(live.agents).length > 0 || Object.keys(live.devices).length > 0) {
+    const online = Boolean(liveAgent && live.devices[liveAgent.deviceId]?.online);
+    const check = verifyDesktopLiveTarget(expectedFence, liveAgent, online);
+    if (!check.ok) {
+      updateOutgoing(agentKey, (list) => list.map((s) => (s.id === sendId ? { ...s, state: "failed", error: check.reason } : s)));
+      return false;
+    }
+  }
   cancelledSendIds.delete(sendId);
-  const refreshedBaseline = resolveBaselineSendOptions(
-    { key: agentKey, harness: target.harness, sessionKey: target.sessionKey },
-    undefined,
-  );
+  const refreshedBaseline = resolveBaselineSendOptions({ key: agentKey, harness: target.harness, sessionKey: target.sessionKey }, undefined);
   const refreshed: OutgoingSend = {
-    ...target,
-    ts: Date.now(),
-    state: "sending",
-    error: undefined,
-    hostTs: undefined,
-    baselineEventId: undefined,
-    baselinePos: undefined,
-    sessionKey: undefined,
+    ...target, ts: Date.now(), state: "sending", error: undefined, hostTs: undefined, baselineEventId: undefined, baselinePos: undefined,
+    target: expectedFence,
     ...(refreshedBaseline?.baselineRowIds !== undefined ? { baselineRowIds: refreshedBaseline.baselineRowIds } : {}),
     ...(refreshedBaseline?.seenUserRowIds?.length ? { seenUserRowIds: refreshedBaseline.seenUserRowIds } : {}),
   };
@@ -1093,35 +1087,26 @@ export function pruneOutgoingSends(
 }
 
 export function enqueuePrompt(
-  agent: Pick<Agent, "key" | "deviceId">,
+  agent: Pick<Agent, "key" | "deviceId"> & Partial<Pick<Agent, "harness" | "sessionKey" | "programPid" | "isShell">> & { exitedToShell?: boolean },
   rawText: string,
   attachments: StagedAttachment[],
 ): QueuedPrompt {
   const switchTarget = chatQueueStore.get().pendingSwitchByAgent[agent.key]?.target;
-  const item: QueuedPrompt = {
-    ...(switchTarget ? { switchTarget } : {}),
-    id: nextId("q"),
-    agentKey: agent.key,
-    deviceId: agent.deviceId,
-    text: rawText.trim(),
-    attachments,
-    createdAt: Date.now(),
-  };
+  const target = snapshotDesktopDeliveryTarget(agent);
+  const item: QueuedPrompt = { ...(switchTarget ? { switchTarget } : {}), target, id: nextId("q"), agentKey: agent.key, deviceId: agent.deviceId, text: rawText.trim(), attachments, createdAt: Date.now() };
   updateQueued(agent.key, (list) => [...list, item]);
   return item;
 }
 
 export function removeQueuedPrompt(agentKey: string, id: string): void {
-  const cur = chatQueueStore.get().queuedByAgent[agentKey] ?? EMPTY_QUEUED;
-  const target = cur.find((q) => q.id === id);
+  const target = (chatQueueStore.get().queuedByAgent[agentKey] ?? EMPTY_QUEUED).find((q) => q.id === id);
   if (!target) return;
   for (const a of target.attachments) revokeAttachment(a);
   updateQueued(agentKey, (list) => list.filter((q) => q.id !== id));
 }
 
 export function popQueuedPromptForEdit(agentKey: string, id: string): QueuedPrompt | null {
-  const cur = chatQueueStore.get().queuedByAgent[agentKey] ?? EMPTY_QUEUED;
-  const target = cur.find((q) => q.id === id) ?? null;
+  const target = (chatQueueStore.get().queuedByAgent[agentKey] ?? EMPTY_QUEUED).find((q) => q.id === id) ?? null;
   if (!target) return null;
   updateQueued(agentKey, (list) => list.filter((q) => q.id !== id));
   return target;
@@ -1130,103 +1115,102 @@ export function popQueuedPromptForEdit(agentKey: string, id: string): QueuedProm
 export function moveQueuedPromptToTop(agentKey: string, id: string): void {
   updateQueued(agentKey, (list) => {
     const idx = list.findIndex((q) => q.id === id);
-    if (idx <= 0) return list;
-    const target = list[idx]!;
-    return [target, ...list.slice(0, idx), ...list.slice(idx + 1)];
+    return idx <= 0 ? list : [list[idx]!, ...list.slice(0, idx), ...list.slice(idx + 1)];
   });
 }
 
-function waitMs(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
+const waitMs = (ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); });
+
+function checkQueuedItemTargetBeforeDispatch(agent: Pick<Agent, "key" | "deviceId"> & Partial<Pick<Agent, "harness" | "sessionKey" | "programPid" | "isShell">> & { exitedToShell?: boolean }, id: string): { ok: true; item: QueuedPrompt } | { ok: false; reason: string } {
+  const item = (chatQueueStore.get().queuedByAgent[agent.key] ?? EMPTY_QUEUED).find((q) => q.id === id);
+  if (!item) return { ok: false, reason: "这条排队消息已不存在" };
+  if (item.pausedReason) return { ok: false, reason: item.pausedReason };
+  const live = liveStore.get(), hasFleet = Object.keys(live.agents).length > 0 || Object.keys(live.devices).length > 0;
+  const liveAgent = allAgents(live.agents).find((a) => a.key === agent.key) ?? (hasFleet ? undefined : agent);
+  const online = live.devices[agent.deviceId] ? Boolean(live.devices[agent.deviceId]?.online) : true;
+  const check = !online ? { ok: false as const, code: "offline" as const, reason: "目标电脑已离线，已暂停投递并保留原内容" } : verifyDesktopLiveTarget(item.target, liveAgent, online);
+  if (!check.ok) {
+    if (check.code !== "offline" && check.code !== "identity_pending" && check.code !== "missing") updateQueued(agent.key, (list) => list.map((q) => (q.id === item.id ? { ...q, pausedReason: check.reason } : q)));
+    return { ok: false, reason: check.reason };
+  }
+  return { ok: true, item };
 }
 
 /** Non-destructive soft steer ("插队发送"): submits without killing the active turn. */
-export async function steerQueuedPromptNow(
-  agent: Pick<Agent, "key" | "deviceId" | "status"> & Partial<Pick<Agent, "harness" | "sessionKey">>,
-  id: string,
-  opts?: SendPromptOptions,
-): Promise<void> {
+export async function steerQueuedPromptNow(agent: Pick<Agent, "key" | "deviceId" | "status"> & Partial<Pick<Agent, "harness" | "sessionKey" | "programPid" | "isShell">> & { exitedToShell?: boolean }, id: string, opts?: SendPromptOptions): Promise<boolean> {
+  if (!checkQueuedItemTargetBeforeDispatch(agent, id).ok) return false;
   const popped = popQueuedPromptForEdit(agent.key, id);
-  if (!popped) return;
+  if (!popped) return false;
   dispatchState.delete(agent.key);
-  await sendPromptNow(agent, popped.text, popped.attachments, "steer", opts);
+  return sendPromptNow(agent, popped.text, popped.attachments, "steer", { ...opts, ...(popped.target ? { target: popped.target } : {}) });
 }
 
 /** Explicit destructive interrupt-and-send ("打断当前轮并发送"). */
-async function fastInterruptAgent(agent: Pick<Agent, "key" | "deviceId"> & Partial<Pick<Agent, "source" | "localId">>): Promise<void> {
+async function fastInterruptAgent(agent: Pick<Agent, "key" | "deviceId"> & Partial<Pick<Agent, "source" | "localId" | "sessionKey" | "programPid">>, target?: AgentDeliveryTargetFence): Promise<void> {
   if (native.available() && localHostIdStore.get() === agent.deviceId && agent.source === "hc" && agent.localId) {
-    try {
-      await native.localTermInterrupt(agent.localId);
-      return;
-    } catch {
-      // fall through to hostd RPC
-    }
+    try { await native.localTermInterrupt(agent.localId); return; } catch { /* fall through */ }
   }
-  await rpcCall(agent.deviceId, "terminal.interrupt", { agent: agent.key }).catch(() => {});
+  const fence = buildDesktopRpcFenceParams(target ?? snapshotDesktopDeliveryTarget(agent), false);
+  await rpcCall(agent.deviceId, "terminal.interrupt", { agent: agent.key, ...(fence.expectedSessionKey ? { expectedSessionKey: fence.expectedSessionKey } : {}), ...(fence.expectedProgramPid ? { expectedProgramPid: fence.expectedProgramPid } : {}) }).catch(() => {});
 }
 
-/**
- * After interrupting a busy turn, waits cleanly for `liveStore` to observe the target exit
- * `"working"` (exiting immediately once settled instead of blindly sending into an unwinding tool),
- * falling back to `STEER_SETTLE_MS` when the agent is not yet tracked in `liveStore`.
- */
-async function awaitInterruptSettle(agentKey: string): Promise<void> {
-  const findLive = () => allAgents(liveStore.get().agents).find((a) => a.key === agentKey);
+async function awaitInterruptSettle(agentKey: string, expectedTarget?: AgentDeliveryTargetFence): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const findLive = () => { const s = liveStore.get(); const a = allAgents(s.agents).find((x) => x.key === agentKey); return { a, online: Boolean(a && s.devices[a.deviceId]?.online), hasFleet: Object.keys(s.agents).length > 0 || Object.keys(s.devices).length > 0 }; };
   const initial = findLive();
-  if (!initial) {
+  if (!initial.a) {
+    if (initial.hasFleet) return { ok: false, reason: "打断期间目标会话已断开或不存在，已中止发送并保留原内容" };
     await waitMs(STEER_SETTLE_MS);
-    return;
+    return { ok: true };
   }
   const deadline = Date.now() + INTERRUPT_SETTLE_MAX_MS;
   while (Date.now() < deadline) {
-    const live = findLive();
-    if (!live || live.status !== "working") return;
+    const cur = findLive();
+    const check = verifyDesktopLiveTarget(expectedTarget, cur.a, cur.online);
+    if (!check.ok) return { ok: false, reason: check.reason };
+    if (cur.a!.status !== "working") return { ok: true };
     await waitMs(INTERRUPT_SETTLE_POLL_MS);
   }
+  const finalCur = findLive();
+  const finalCheck = verifyDesktopLiveTarget(expectedTarget, finalCur.a, finalCur.online);
+  return finalCheck.ok ? { ok: true } : { ok: false, reason: finalCheck.reason };
 }
 
-export async function interruptAndSendQueuedPrompt(
-  agent: Pick<Agent, "key" | "deviceId" | "status"> & Partial<Pick<Agent, "source" | "localId" | "harness" | "sessionKey">>,
-  id: string,
-  opts?: SendPromptOptions,
-): Promise<void> {
+export async function interruptAndSendQueuedPrompt(agent: Pick<Agent, "key" | "deviceId" | "status"> & Partial<Pick<Agent, "source" | "localId" | "harness" | "sessionKey" | "programPid" | "isShell">> & { exitedToShell?: boolean }, id: string, opts?: SendPromptOptions): Promise<boolean> {
+  if (!checkQueuedItemTargetBeforeDispatch(agent, id).ok) return false;
   const popped = popQueuedPromptForEdit(agent.key, id);
-  if (!popped) return;
+  if (!popped) return false;
   dispatchState.delete(agent.key);
-  const entry = createOutgoingEntry(agent, popped.text.trim(), popped.attachments, "sending", opts, "interrupt");
-  updateOutgoing(agent.key, (list) => [...list, entry]);
-  await enqueueAgentSerialTask(agent.key, async () => {
-    if (!isOutgoingStillActive(entry.agentKey, entry.id)) return;
-    const liveStatus = allAgents(liveStore.get().agents).find((a) => a.key === agent.key)?.status ?? agent.status;
-    if (liveStatus === "working") {
-      await fastInterruptAgent(agent);
-      await awaitInterruptSettle(agent.key);
-    }
-    await deliverOutgoing(entry, "interrupt");
-  });
-}
-
-/** Interrupt the running turn from the composer and immediately insert/send the prompt once. */
-export async function interruptComposerNow(
-  agent: Pick<Agent, "key" | "deviceId" | "status"> & Partial<Pick<Agent, "source" | "localId" | "harness" | "sessionKey">>,
-  rawText: string,
-  attachments: StagedAttachment[],
-  opts?: SendPromptOptions,
-): Promise<boolean> {
-  const clean = rawText.trim();
-  if (!clean && attachments.length === 0) return false;
-  logger.info("chat", "composer.interrupt", { chars: clean.length, files: attachments.length, status: agent.status });
-  dispatchState.delete(agent.key);
-  const entry = createOutgoingEntry(agent, clean, attachments, "sending", opts, "interrupt");
+  const effectiveTarget = popped.target ?? snapshotDesktopDeliveryTarget(agent);
+  const entry = createOutgoingEntry(agent, popped.text.trim(), popped.attachments, "sending", { ...opts, target: effectiveTarget }, "interrupt");
   updateOutgoing(agent.key, (list) => [...list, entry]);
   return enqueueAgentSerialTask(agent.key, async () => {
     if (!isOutgoingStillActive(entry.agentKey, entry.id)) return false;
     const liveStatus = allAgents(liveStore.get().agents).find((a) => a.key === agent.key)?.status ?? agent.status;
     if (liveStatus === "working") {
-      await fastInterruptAgent(agent);
-      await awaitInterruptSettle(agent.key);
+      await fastInterruptAgent(agent, effectiveTarget);
+      const settled = await awaitInterruptSettle(agent.key, effectiveTarget);
+      if (!settled.ok) { updateOutgoing(agent.key, (list) => list.map((x) => (x.id === entry.id ? { ...x, state: "failed", error: settled.reason } : x))); return false; }
+    }
+    return deliverOutgoing(entry, "interrupt");
+  });
+}
+
+/** Interrupt the running turn from the composer and immediately insert/send the prompt once. */
+export async function interruptComposerNow(agent: Pick<Agent, "key" | "deviceId" | "status"> & Partial<Pick<Agent, "source" | "localId" | "harness" | "sessionKey" | "programPid" | "isShell">> & { exitedToShell?: boolean }, rawText: string, attachments: StagedAttachment[], opts?: SendPromptOptions): Promise<boolean> {
+  const clean = rawText.trim();
+  if (!clean && attachments.length === 0) return false;
+  logger.info("chat", "composer.interrupt", { chars: clean.length, files: attachments.length, status: agent.status });
+  dispatchState.delete(agent.key);
+  const effectiveTarget = opts?.target ?? snapshotDesktopDeliveryTarget(agent);
+  const entry = createOutgoingEntry(agent, clean, attachments, "sending", { ...opts, target: effectiveTarget }, "interrupt");
+  updateOutgoing(agent.key, (list) => [...list, entry]);
+  return enqueueAgentSerialTask(agent.key, async () => {
+    if (!isOutgoingStillActive(entry.agentKey, entry.id)) return false;
+    const liveStatus = allAgents(liveStore.get().agents).find((a) => a.key === agent.key)?.status ?? agent.status;
+    if (liveStatus === "working") {
+      await fastInterruptAgent(agent, effectiveTarget);
+      const settled = await awaitInterruptSettle(agent.key, effectiveTarget);
+      if (!settled.ok) { updateOutgoing(agent.key, (list) => list.map((x) => (x.id === entry.id ? { ...x, state: "failed", error: settled.reason } : x))); return false; }
     }
     return deliverOutgoing(entry, "interrupt");
   });
@@ -1535,19 +1519,23 @@ function runQueueDrainTick(): void {
     if (!queue.length || afterSwitchState.pendingSwitchByAgent[key]) continue;
     const agent = byKey.get(key);
     if (!agent) continue;
-    const target = queue[0]?.switchTarget;
+    const nextItem = queue[0]!;
+    if (nextItem.pausedReason) continue;
+    const target = nextItem.switchTarget;
     if (target && !matchesSwitchRecipient(target, agent)) continue;
     const online = Boolean(live.devices[agent.deviceId]?.online);
-    const track = dispatchState.get(key);
-    if (track?.idleSince && now - track.idleSince < IDLE_DEBOUNCE_MS) continue;
-    if (!shouldAutoDrainQueue(agent.status, online, track?.lastDispatchedAt ?? 0, isAgentInFlight(key), now)) {
+    const fenceCheck = verifyDesktopLiveTarget(nextItem.target, agent, online);
+    if (!fenceCheck.ok) {
+      if (fenceCheck.code !== "offline" && fenceCheck.code !== "identity_pending") updateQueued(key, (list) => list.map((q) => (q.id === nextItem.id ? { ...q, pausedReason: fenceCheck.reason } : q)));
       continue;
     }
-    const nextItem = queue[0]!;
+    const track = dispatchState.get(key);
+    if (track?.idleSince && now - track.idleSince < IDLE_DEBOUNCE_MS) continue;
+    if (!shouldAutoDrainQueue(agent.status, online, track?.lastDispatchedAt ?? 0, isAgentInFlight(key), now)) continue;
     updateQueued(key, (list) => list.slice(1));
     inFlightAgents.add(key);
     dispatchState.set(key, { lastDispatchedAt: now, sawWorking: false });
-    void sendPromptNow(agent, nextItem.text, nextItem.attachments).finally(() => {
+    void sendPromptNow(agent, nextItem.text, nextItem.attachments, "auto", nextItem.target ? { target: nextItem.target } : undefined).finally(() => {
       inFlightAgents.delete(key);
     });
   }
@@ -1596,11 +1584,19 @@ export function drainAgentQueueIfReady(
   const queue = state.queuedByAgent[agent.key] ?? EMPTY_QUEUED;
   if (!queue.length) return;
   const nextItem = queue[0]!;
+  if (nextItem.pausedReason) return;
   if (nextItem.switchTarget && !matchesSwitchRecipient(nextItem.switchTarget, liveAgent)) return;
+  const fenceCheck = verifyDesktopLiveTarget(nextItem.target, checkAgent, true);
+  if (!fenceCheck.ok) {
+    if (fenceCheck.code !== "offline" && fenceCheck.code !== "identity_pending") {
+      updateQueued(agent.key, (list) => list.map((q) => (q.id === nextItem.id ? { ...q, pausedReason: fenceCheck.reason } : q)));
+    }
+    return;
+  }
   updateQueued(agent.key, (list) => list.slice(1));
   inFlightAgents.add(agent.key);
   dispatchState.set(agent.key, { lastDispatchedAt: now, sawWorking: false });
-  void sendPromptNow(agent, nextItem.text, nextItem.attachments, "auto", opts).finally(() => {
+  void sendPromptNow(agent, nextItem.text, nextItem.attachments, "auto", { ...opts, ...(nextItem.target ? { target: nextItem.target } : {}) }).finally(() => {
     inFlightAgents.delete(agent.key);
   });
 }

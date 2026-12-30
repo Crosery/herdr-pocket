@@ -357,7 +357,7 @@
   .ap-empty .pk-btn { margin-top: 2px; height: 30px; }
 }
 
-.ap-navigation { padding: 4px 6px 1px; }
+.ap-navigation { margin-top: auto; padding: 4px 6px 1px; }
 .ap-navigation .pk-btn {
   flex: 1 1 0;
   min-width: 0;

@@ -4,13 +4,13 @@ import { subscribeSecondTick } from "../lib/energyClock";
 import {
   AlertTriangle, ArrowDown, ArrowUp, ArrowUpRight, Bell, Brain, CalendarDays, CalendarPlus, Check, CheckCircle2,
   ChevronDown, ChevronRight, ChevronUp, Copy, Cpu, Flag, Hand,
-  Image as ImageIcon, Moon, PauseCircle, Phone, Plus, Settings, Sparkles, Upload, X,
+  Image as ImageIcon, Moon, NotebookPen, PauseCircle, Phone, Plus, Settings, Sparkles, Upload, X,
 } from "lucide-react";
 import {
   COMMON_ACP_HARNESS_CATALOG, clampAcpModelEffort, clampThinkingLevel, formatAcpHarnessLabel, formatEffortLabel,
   formatUserModelDisplayName, getCommonAcpHarnessEntry, inferAgentModelAndThinking, mergeAcpHarnessModelChoices,
   normalizeAcpFallbacksOnPrimarySwitch, resolveAcpModelThinkingLevels, resolveHttpModelThinkingLevels,
-  sanitizeAssistantBusyLabel, stripRedundantChannelPrefix,
+  projectAssistantChat, sanitizeAssistantBusyLabel, stripRedundantChannelPrefix,
   type AcpHarnessInfoView, type Agent, type AssistantAcpConfig, type AssistantExecutionMode,
   type AssistantItem, type ModelRef, type Notice, type Reminder,
 } from "@herdr-pocket/protocol";
@@ -68,6 +68,7 @@ import { prefersReducedMotion } from "../lib/pipMotion";
 import { projectBotStore } from "../lib/projectBotClient";
 import { assistantAvatarStore, resolveAssistantDisplayName } from "../lib/assistantAvatarStore";
 import { beginInstantProgrammaticScroll, clearProgrammaticScrollLatch, computeAssistantThreadSignature, consumeProgrammaticScrollEcho, createInitialScrollIntentSnapshot, evaluateAssistantScrollTransition, hasActiveUpwardUserIntent, isNearScrollBottom, isPointerInScrollbarTrack, selectLatestConversationContext, type ScrollIntentSnapshot } from "../lib/assistantScrollFocus";
+import { firstReplyFrame } from "../../../../packages/protocol/src/traceStage.ts";
 import { resolveAssistantTurn } from "../lib/liveTurnPresentation";
 import { buildAssistantActivityGroupRow, describeAssistantBusyStatus, formatLiveElapsedDuration, hasInterleavedThinkingTraceSteps, normalizeLiveFooterLabel, resolveIsAssistantTurnActive } from "../lib/assistantExecProgress";
 import { CompactTraceViewport, TraceShimmerText } from "../components/CompactTraceViewport";
@@ -82,7 +83,7 @@ import {
   ASSISTANT_MAX_ATTACHMENTS, assistantAttachmentCacheStore, buildAssistantMultimodalSubmission,
   createAttachmentFromDroppedText, createAttachmentFromOsPath, createAttachmentFromWorkspaceDrag,
   evictAssistantAttachmentBlobUrl, getCachedAssistantAttachmentUrl, loadAssistantAttachmentBlobUrl,
-  prepareAssistantBrowserFiles, revokeAttachmentPreviews, toDropRailStagedAttachments, type AssistantAttachment,
+  prepareAssistantBrowserFiles, revokeAttachmentPreviews, toDropRailStagedAttachments, validateAssistantUserText, type AssistantAttachment,
 } from "../lib/assistantAttachments";
 import { endWorkspaceDrag, hasPaneDrag, hasPanelDrag, hasSpaceDrag, hasTabDrag, hasWorkspaceDrag, readWorkspaceDrag } from "../lib/fileDrag";
 import {
@@ -94,10 +95,10 @@ import { collectDroppedFilesSafe, filterTrustedOsDraggedItems, readOsDraggedPath
 import { resolveCleanHarnessDisplayLabel } from "../lib/modelLabelPolish";
 import { native, type ClipboardAttachmentNative } from "../lib/native";
 import {
-  acquireAssistantWatch, ackAssistantIncident, assistantActionError, assistantConfigStore,
-  assistantMemoryStore, assistantStore, decideAssistantAction, deleteAssistantReminder,
+  acquireAssistantWatch, acquireAssistantWatchPause, ackAssistantIncident, assistantActionError, assistantConfigStore,
+  assistantMemoryStore, assistantStore, decideAssistantAction, deleteAssistantReminder, dismissFailedAssistantSend,
   fetchAcpHarnesses, fetchAcpModels, getAcpCatalogClearGen, getCachedAcpHarnesses,
-  getCachedAcpModelsMap, loadAssistant, loadAssistantConfig, saveAssistantConfigWithRevRetry,
+  getCachedAcpModelsMap, loadAssistant, loadAssistantConfig, retryFailedAssistantSend, saveAssistantConfigWithRevRetry,
   sendToAssistant, stopAssistantTurn, subscribeAcpCatalogCache, useAcpModelsCacheVersion,
 } from "../lib/assistant";
 import { mergeAcpHarnessCatalog } from "../components/AcpHarnessGridPicker";
@@ -113,7 +114,7 @@ import { submitAssistantQuickTaskDurable } from "../lib/taskWritebackOutcome";
 import { RichMarkdown } from "../lib/markdown";
 import { dismissVoiceMessage, hangupVoiceCall, setVoiceMuted, startVoiceCall, voiceCallStore } from "../lib/voiceCall";
 import { useComposerInput } from "../lib/composerKeys";
-import { useAssistantDraft, useMainDraftBoundary } from "../lib/assistantDraftSession";
+import { beginMainDraftSend, readMainDraftAttachments, restoreMainDraftOnFailure, useAssistantDraft, useMainDraftBoundary, useSyncMainDraftAttachments } from "../lib/assistantDraftSession";
 import { isMockServer } from "../lib/mock";
 import { allAgents, liveStore, settingsStore } from "../lib/store";
 import "../styles/assistant-call.css";
@@ -181,11 +182,11 @@ const EMPTY_REMINDERS: Reminder[] = [];
 interface AssistantViewProps {
   onOpenAgent: (key: string) => void;
   initialCallExpanded?: boolean;
-  fullStage?: boolean; compactPhone?: boolean;
+  fullStage?: boolean; compactPhone?: boolean; phoneHeader?: boolean; parked?: boolean;
   blockedCount?: number;
   workingCount?: number;
   onOpenSources?: () => void;
-  onOpenMemories?: () => void; onOpenTasks?: () => void;
+  onOpenMemories?: () => void; onOpenAdvancedMemories?: (ctx?: { assistantId?: string; assistantName?: string; memoId?: string }) => void; onOpenTasks?: () => void; memoriesOpenMemo?: boolean;
   onOpenConfig?: () => void;
   onOpenOnboarding?: () => void;
   onToggleProfile?: () => void;
@@ -196,12 +197,12 @@ function AssistantConversationBoundary(p: AssistantViewProps & { direct?: Direct
   const b = useMainDraftBoundary(); return <AssistantConversation key={p.direct ? undefined : b} {...p} />;
 }
 export function AssistantView(props: AssistantViewProps) {
-  return <CollabConversationRouter stage={props.fullStage} profileOpen={props.profileOpen} toggle={props.onToggleProfile} render={scope => <AssistantConversationBoundary {...props} {...scope} />} />;
+  return <CollabConversationRouter stage={props.fullStage} profileOpen={props.profileOpen} toggle={props.onToggleProfile} render={scope => <AssistantConversationBoundary {...props} {...scope} parked={Boolean(props.parked || scope.parked)} />} />;
 }
 
 function AssistantConversation({
   onOpenAgent, initialCallExpanded = true, fullStage = false, blockedCount = 0, workingCount = 0, onOpenSources,
-  onOpenMemories, onOpenTasks, onOpenConfig, onOpenOnboarding, onToggleProfile, profileOpen, direct, parked, openRoster, compactPhone,
+  onOpenMemories, onOpenAdvancedMemories, onOpenTasks, memoriesOpenMemo, onOpenConfig, onOpenOnboarding, onToggleProfile, profileOpen, direct, parked, openRoster, compactPhone, phoneHeader,
 }: AssistantViewProps & { direct?: DirectTurn; parked?: boolean; openRoster: () => void }) {
   const toast = useToast();
   const relayItems = assistantStore.use((s) => direct?.items ?? s.items);
@@ -736,8 +737,9 @@ function AssistantConversation({
   );
 
   const [text, setText] = useAssistantDraft(direct, resetSeq);
-  useEffect(() => { direct?.changeDraft(text); }, [text]);
-  const [attachments, setAttachments] = useState<AssistantAttachment[]>([]);
+  const [attachments, setAttachments] = useState<AssistantAttachment[]>(() => (typeof direct !== "undefined" && direct ? (direct.initialAttachments ?? []) : typeof readMainDraftAttachments === "function" ? readMainDraftAttachments() : []));
+  useEffect(() => { direct?.changeDraft(text); direct?.changeAttachments?.(attachments); }, [text, attachments]);
+  useSyncMainDraftAttachments(direct, resetSeq, attachments, setAttachments);
   const [dragOver, setDragOver] = useState(false);
   const [sending, setSending] = useState(false);
   const [retryingLoad, setRetryingLoad] = useState(false);
@@ -765,10 +767,8 @@ function AssistantConversation({
 
   useEffect(() => {
     mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      revokeAttachmentPreviews(attachmentsRef.current);
-    };
+    const unbind = direct?.bindEditor?.(() => { setText(""); clearComposerRef.current(); setAttachments([]); });
+    return () => { unbind?.(); mountedRef.current = false; if (direct) revokeAttachmentPreviews(attachmentsRef.current); };
   }, []);
 
   const applyPreservedComposerSelection = useCallback((snap: ComposerSelectionSnapshot | null) => {
@@ -1187,7 +1187,13 @@ function AssistantConversation({
     return () => window.removeEventListener("paste", onScopedPanePaste);
   }, [attachBrowserFiles, attachNativeClipboardItems, fullStage, insertClipboardFallbackText, parked]);
 
-  useEffect(() => direct ? undefined : acquireAssistantWatch(), []);
+  const items = useMemo<AssistantItem[]>(() => {
+    const chat = projectAssistantChat(relayItems);
+    return driverMode === "agent" ? [...chat, ...projectAssistantChat(driverMessages)].sort((a, b) => a.ts - b.ts) : chat;
+  }, [driverMessages, driverMode, relayItems]);
+
+  const canWatchMain = loaded && items.length > 0;
+  useEffect(() => (direct || parked || (typeof canWatchMain === "boolean" && !canWatchMain)) ? undefined : acquireAssistantWatch(), [direct, parked, typeof canWatchMain === "boolean" ? canWatchMain : true]);
 
   useEffect(() => {
     if (!direct && (link === "online" || isMockServer(server))) {
@@ -1197,14 +1203,13 @@ function AssistantConversation({
     }
   }, [link, server]);
 
-  const items = useMemo<AssistantItem[]>(() => {
-    if (driverMode !== "agent") return relayItems;
-    // Both sources already implement AssistantItem. Preserve object identity across appends.
-    return [...relayItems, ...driverMessages].sort((a, b) => a.ts - b.ts);
-  }, [driverMessages, driverMode, relayItems]);
-
   const busy = relayBusy || sending || (driverMode === "agent" && driverBusy);
-  const turn = useMemo(() => resolveAssistantTurn(items, direct?.busy ?? busy), [items, direct?.busy, busy]);
+  // Project notifications out of the transcript, but keep the fact that a new
+  // wake-up followed the previous reply. The old reply must not own that turn.
+  const tail = relayItems.at(-1);
+  const afterNotice = Boolean(!direct && tail?.notice && (tail.ts ?? 0) >= (items.at(-1)?.ts ?? 0));
+  const turn = useMemo(() => resolveAssistantTurn(items, direct?.busy ?? busy, afterNotice),
+    [items, direct?.busy, busy, afterNotice]);
   const threadSig = useMemo(
     () => computeAssistantThreadSignature(items, busy, busyLabel),
     [items, busy, busyLabel],
@@ -1360,6 +1365,7 @@ function AssistantConversation({
   }, []);
 
   const hasThread = items.length > 0 || busy;
+  useEffect(() => (!direct && showJumpToLatest ? acquireAssistantWatchPause() : undefined), [direct, showJumpToLatest]);
   // Synchronously pin populated conversations before paint so shrink-then-grow commits never leave scrollTop clamped upward.
   useLayoutEffect(() => {
     const el = listRef.current;
@@ -1470,46 +1476,33 @@ function AssistantConversation({
     const t = submission.text.trim();
     const hasImages = submission.images.length > 0;
     if ((!t && !hasImages) || sendLockRef.current) return;
-    const mySendSeq = ++sendSeqRef.current;
-    sendLockRef.current = true;
-    setSending(true);
-    if (isStartLayoutRef.current && composerWrapRef.current) {
-      pendingFirstSendFlipTopRef.current = composerWrapRef.current.getBoundingClientRect().top;
-    }
-    scrollIntentRef.current.lastUpwardInputAtMs = Number.NEGATIVE_INFINITY;
-    scrollIntentRef.current.scrollbarDragging = false;
-    pinnedToBottomRef.current = true;
-    setShowJumpToLatest(false);
-
-    // Clear composer immediately for zero-latency feedback; restore only if dispatch fails
-    // AND the user has not edited the composer or attachments or switched server since dispatch.
-    const previousDraft = raw;
-    const sendServer = settingsStore.get().server;
-    const sendResetSeq = assistantStore.get().resetSeq;
-    let clearedNow = false;
-    let editSeqAfterClear = composerEditSeqRef.current;
-    let attachmentsRestored = false;
+    const textCheck = validateAssistantUserText(t);
+    if (!textCheck.ok) { toast(textCheck.message, true); return; }
+    const mySendSeq = ++sendSeqRef.current; sendLockRef.current = true; setSending(true);
+    if (isStartLayoutRef.current && composerWrapRef.current) pendingFirstSendFlipTopRef.current = composerWrapRef.current.getBoundingClientRect().top;
+    scrollIntentRef.current.lastUpwardInputAtMs = Number.NEGATIVE_INFINITY; scrollIntentRef.current.scrollbarDragging = false;
+    pinnedToBottomRef.current = true; setShowJumpToLatest(false);
+    const previousDraft = raw, sendServer = settingsStore.get().server, sendDeviceId = settingsStore.get().deviceId, sendResetSeq = assistantStore.get().resetSeq;
+    let clearedNow = false, editSeqAfterClear = composerEditSeqRef.current, attachmentsRestored = false, rollbackHandled = false, restoredEditSeq = -1;
+    let draftTx: { scope: string | null; clearedEditSeq: number } | null = null;
+    const isSameScope = () => settingsStore.get().server === sendServer && settingsStore.get().deviceId === sendDeviceId && assistantStore.get().resetSeq === sendResetSeq;
     const clearInputs = () => {
       if (clearedNow) return;
       clearedNow = true;
-      setText("");
-      clearComposerRef.current();
-      if (activeAttachments.length > 0) {
-        setAttachments([]);
-      }
+      if (!direct && typeof beginMainDraftSend === "function") draftTx = beginMainDraftSend(sendResetSeq);
+      setText(""); clearComposerRef.current();
+      if (activeAttachments.length > 0) setAttachments([]);
       editSeqAfterClear = composerEditSeqRef.current;
     };
-
     const submitEditSeq = composerEditSeqRef.current;
     try {
       if (direct) {
         const shortcut = !activeAttachments.length && /^\/(?:task|todo)(?:\s|$)/i.test(t) ? parseAssistantQuickTaskAction(t) : null;
         if (shortcut && shortcut.kind !== "none" && shortcut.kind !== "task") { toast(shortcut.message, true); return; }
         if (shortcut?.kind === "task") { await runQuickTask("direct", raw, shortcut, { submittedEditSeq: submitEditSeq, sendServer, sendResetSeq, clearComposer: clearInputs }); return; }
-        clearInputs();
         requestAnimationFrame(() => scrollToLatest(false));
         await direct.send(t, submission.images);
-        if (activeAttachments.length) revokeAttachmentPreviews(activeAttachments);
+        if (activeAttachments.length && composerEditSeqRef.current === submitEditSeq) revokeAttachmentPreviews(activeAttachments);
         return;
       }
       const quickRes = !activeAttachments.length && t ? parseAssistantQuickTaskAction(t) : null;
@@ -1524,62 +1517,55 @@ function AssistantConversation({
         return;
       }
       if (!canSendStageRef.current) return;
-
       if (driverMode === "agent") {
-        if (!effectiveDriverAgent) {
-          toast(
-            explicitBindingOffline
-              ? "草稿已保留。当前会话离线了，请换一个会话或改用模型回复。"
-              : "还没有在线的会话，请先启动会话或改用模型回复。",
-            true,
-          );
-          return;
-        }
-        const driverText =
-          t ||
-          (hasImages
-            ? `附带图片：${submission.images.map((img) => img.name).join("、")}`
-            : "");
-        clearInputs();
-        requestAnimationFrame(() => scrollToLatest(false));
+        if (!effectiveDriverAgent) { toast(explicitBindingOffline ? "草稿已保留。当前会话离线了，请换一个会话或改用模型回复。" : "还没有在线的会话，请先启动会话或改用模型回复。", true); return; }
+        const driverText = t || (hasImages ? `附带图片：${submission.images.map((img) => img.name).join("、")}` : "");
+        clearInputs(); requestAnimationFrame(() => scrollToLatest(false));
         await sendViaAgentDriver(driverText, effectiveDriverAgent);
       } else {
-        clearInputs();
-        requestAnimationFrame(() => scrollToLatest(false));
-        await sendToAssistant(
-          t,
-          hasImages
-            ? { images: submission.images, previewAttachments: submission.previewAttachments }
-            : undefined,
-        );
+        clearInputs(); requestAnimationFrame(() => scrollToLatest(false));
+        await sendToAssistant(t, {
+          ...(hasImages ? { images: submission.images, previewAttachments: submission.previewAttachments } : {}),
+          onFailedDelivery: ({ clientMessageId }) => {
+            rollbackHandled = true;
+            if (!isSameScope() || !clearedNow) return "restored";
+            if (draftTx?.scope && typeof restoreMainDraftOnFailure === "function") {
+              const res = restoreMainDraftOnFailure({ scope: draftTx.scope, epoch: sendResetSeq, clearedEditSeq: draftTx.clearedEditSeq, text: previousDraft, attachments: activeAttachments, clientMessageId });
+              if (res === "restored" && mountedRef.current) { if (previousDraft) restoreComposerRef.current(previousDraft); if (activeAttachments.length > 0) setAttachments(activeAttachments); restoredEditSeq = composerEditSeqRef.current; }
+              attachmentsRestored = true;
+              return res;
+            }
+            const untouched = mountedRef.current && composerEditSeqRef.current === editSeqAfterClear && !readComposerRef.current().trim() && attachmentsRef.current.length === 0;
+            if (untouched) {
+              if (previousDraft) restoreComposerRef.current(previousDraft);
+              if (activeAttachments.length > 0) { attachmentsRestored = true; setAttachments(activeAttachments); }
+              restoredEditSeq = composerEditSeqRef.current;
+              return "restored";
+            }
+            attachmentsRestored = true;
+            return "retain";
+          },
+          onDeliveredLater: () => {
+            if (!mountedRef.current || !isSameScope() || restoredEditSeq < 0 || composerEditSeqRef.current !== restoredEditSeq) return;
+            if (readComposerRef.current() === previousDraft && attachmentsRef.current.length === activeAttachments.length) {
+              setText(""); clearComposerRef.current();
+              if (activeAttachments.length > 0) { setAttachments([]); revokeAttachmentPreviews(activeAttachments); }
+              restoredEditSeq = -1;
+            }
+          },
+        });
       }
       if (activeAttachments.length > 0) revokeAttachmentPreviews(activeAttachments);
     } catch (e) {
-      const sameContext = mountedRef.current &&
-        settingsStore.get().server === sendServer &&
-        assistantStore.get().resetSeq === sendResetSeq;
-      const composerUntouched =
-        sameContext &&
-        clearedNow &&
-        composerEditSeqRef.current === editSeqAfterClear &&
-        !readComposerRef.current().trim() &&
-        attachmentsRef.current.length === 0;
-      if (composerUntouched) {
+      const sameContext = isSameScope();
+      if (!rollbackHandled && sameContext && clearedNow && mountedRef.current && composerEditSeqRef.current === editSeqAfterClear && !readComposerRef.current().trim() && attachmentsRef.current.length === 0) {
         if (previousDraft) restoreComposerRef.current(previousDraft);
-        if (activeAttachments.length > 0) {
-          attachmentsRestored = true;
-          setAttachments(activeAttachments);
-        }
+        if (activeAttachments.length > 0) { attachmentsRestored = true; setAttachments(activeAttachments); }
       }
-      if (clearedNow && !attachmentsRestored && activeAttachments.length > 0) {
-        revokeAttachmentPreviews(activeAttachments);
-      }
-      if (sameContext) toast(assistantActionError(e, "消息未发送，请重试"), true);
+      if (clearedNow && !attachmentsRestored && activeAttachments.length > 0) revokeAttachmentPreviews(activeAttachments);
+      if (sameContext && mountedRef.current) toast(assistantActionError(e, "消息未发送，请重试"), true);
     } finally {
-      if (sendSeqRef.current === mySendSeq) {
-        sendLockRef.current = false;
-        setSending(false);
-      }
+      if (sendSeqRef.current === mySendSeq) { sendLockRef.current = false; setSending(false); }
     }
   };
 
@@ -1750,17 +1736,20 @@ function AssistantConversation({
       : workingCount > 0
         ? `正盯着 ${workingCount} 个在跑的活`
         : "嗨！";
+  const hasPairedHost = Object.values(devicesMap).some((d) => d.kind === "host");
   const headerSub = busy && !compactPhone
     ? busyLabel || (driverMode === "agent" ? "正在帮你处理…" : "正在帮你看一眼…")
     : driverMode === "agent"
       ? effectiveDriverAgent
         ? `由 ${effectiveDriverAgent.title || effectiveDriverAgent.localId} 回复`
         : "尚未选择在线会话"
-      : !compactPhone && (voice || isMockServer(server))
-        ? "盯着所有电脑 · 文字与语音随时可用"
-        : "盯着所有电脑";
+      : !hasPairedHost
+        ? (compactPhone ? "" : "尚未连接电脑")
+        : !compactPhone && (voice || isMockServer(server))
+          ? "盯着所有电脑 · 文字与语音随时可用"
+          : "盯着所有电脑";
   const showCallBtn = (voice || isMockServer(server)) && !inCall;
-  const phone = compactPhone && !parked ? <AssistantCompactPhone /> : null;
+  const phone = compactPhone && !parked ? <AssistantCompactPhone onOpenAdvancedMemories={onOpenAdvancedMemories} /> : null;
   const canSendNow = composer.hasText || attachments.length > 0;
   const zeroLlmTaskReady = !direct && isZeroLlmQuickTaskInput(text, attachments.length > 0);
   const canDispatchSend = canSendNow && (stageState.canSend || zeroLlmTaskReady);
@@ -1850,12 +1839,12 @@ function AssistantConversation({
                 type="button"
                 className="asst-memory-shortcut"
                 data-testid="assistant-memory-shortcut"
-                title={memoryCount !== null ? `打开云端网状记忆（${memoryCount} 条）` : "打开云端网状记忆"}
+                title={compactPhone || memoriesOpenMemo ? "打开随身备忘录" : memoryCount !== null ? `打开云端网状记忆（${memoryCount} 条）` : "打开云端网状记忆"}
                 onClick={() => (onOpenMemories ? onOpenMemories() : openSettingsFrame("assistant", "memories"))}
               >
                 <Brain size={13} />
-                <span>记忆</span>
-                {memoryCount !== null ? (
+                <span>{compactPhone || memoriesOpenMemo ? "备忘录" : "记忆"}</span>
+                {!(compactPhone || memoriesOpenMemo) && memoryCount !== null ? (
                   <span className="asst-memory-shortcut-count">{memoryCount}</span>
                 ) : null}
               </button>
@@ -1878,12 +1867,12 @@ function AssistantConversation({
               type="button"
               className="asst-memory-shortcut"
               data-testid="assistant-memory-shortcut"
-              title={memoryCount !== null ? `打开云端网状记忆（${memoryCount} 条）` : "打开云端网状记忆"}
+              title={compactPhone || memoriesOpenMemo ? "打开随身备忘录" : memoryCount !== null ? `打开云端网状记忆（${memoryCount} 条）` : "打开云端网状记忆"}
               onClick={() => (onOpenMemories ? onOpenMemories() : openSettingsFrame("assistant", "memories"))}
             >
               <Brain size={13} />
-              <span>记忆</span>
-              {memoryCount !== null ? (
+              <span>{compactPhone || memoriesOpenMemo ? "备忘录" : "记忆"}</span>
+              {!(compactPhone || memoriesOpenMemo) && memoryCount !== null ? (
                 <span className="asst-memory-shortcut-count">{memoryCount}</span>
               ) : null}
             </button>
@@ -1910,30 +1899,30 @@ function AssistantConversation({
             <div className="faint assistant-pane-sub" title={headerSub}>{headerSub}</div>
             {phone}
           </div>
-          <div className="assistant-pane-actions">
-            <AssistantTeamHeaderButton compact={false} />
-            {onOpenTasks ? (<PocketButton size="sm" variant="soft" data-testid="mobile-open-tasks-btn" onClick={onOpenTasks}><CalendarDays size={13} /><span>任务</span></PocketButton>) : null}
-            <PocketButton
-              size="sm"
-              variant="soft"
-              data-testid="assistant-memory-shortcut"
-              onClick={() => (onOpenMemories ? onOpenMemories() : openSettingsFrame("assistant", "memories"))}
-            >
-              <Brain size={13} />
-              <span>{memoryCount !== null ? `记忆 ${memoryCount}` : "记忆"}</span>
-            </PocketButton>
-            {reminders.length > 0 ? (
-              <PocketButton size="sm" variant="soft" onClick={() => setShowReminders(true)}>
-                <Bell size={13} />
-                <span>提醒 {reminders.length}</span>
+          <div className="assistant-pane-actions" data-pure-icon-bar={compactPhone || phoneHeader ? "1" : undefined}>
+            <AssistantTeamHeaderButton compact={Boolean(compactPhone || phoneHeader)} />
+            {onOpenTasks ? (compactPhone ? (
+              <PocketIconButton size="sm" tooltip="任务" aria-label="任务" data-testid="mobile-open-tasks-btn" onClick={onOpenTasks}><CalendarDays size={16} /></PocketIconButton>
+            ) : (
+              <PocketButton size="sm" variant="soft" data-testid="mobile-open-tasks-btn" onClick={onOpenTasks}><CalendarDays size={13} /><span>任务</span></PocketButton>
+            )) : null}
+            {compactPhone ? (
+              <PocketIconButton size="sm" tooltip="备忘录" aria-label="备忘录" data-testid="assistant-memory-shortcut" onClick={() => (onOpenMemories ? onOpenMemories() : openSettingsFrame("assistant", "memories"))}><NotebookPen size={16} /></PocketIconButton>
+            ) : (
+              <PocketButton size="sm" variant="soft" data-testid="assistant-memory-shortcut" title={memoriesOpenMemo ? "打开随身备忘录" : undefined} onClick={() => (onOpenMemories ? onOpenMemories() : openSettingsFrame("assistant", "memories"))}>
+                <Brain size={13} /><span>{memoriesOpenMemo ? "备忘录" : memoryCount !== null ? `记忆 ${memoryCount}` : "记忆"}</span>
               </PocketButton>
-            ) : null}
-            {showCallBtn ? (
-              <PocketButton size="sm" variant="soft" onClick={() => void startCall()}>
-                <Phone size={13} />
-                <span>语音通话</span>
-              </PocketButton>
-            ) : null}
+            )}
+            {reminders.length > 0 ? (compactPhone ? (
+              <PocketIconButton size="sm" tooltip={`提醒（${reminders.length}）`} aria-label={`提醒（${reminders.length}）`} onClick={() => setShowReminders(true)}><Bell size={16} /></PocketIconButton>
+            ) : (
+              <PocketButton size="sm" variant="soft" onClick={() => setShowReminders(true)}><Bell size={13} /><span>提醒 {reminders.length}</span></PocketButton>
+            )) : null}
+            {showCallBtn ? (compactPhone ? (
+              <PocketIconButton size="sm" tooltip="语音通话" aria-label="语音通话" onClick={() => void startCall()}><Phone size={16} /></PocketIconButton>
+            ) : (
+              <PocketButton size="sm" variant="soft" onClick={() => void startCall()}><Phone size={13} /><span>语音通话</span></PocketButton>
+            )) : null}
           </div>
         </div>
       )}
@@ -1983,10 +1972,10 @@ function AssistantConversation({
             <AssistantStartHeader
               stageState={stageState}
               assistantName={assistantName}
-              isFullDotStage={Boolean(onToggleProfile)}
+              isFullDotStage={Boolean(onToggleProfile)} compactPhone={compactPhone || phoneHeader}
               retryingLoad={retryingLoad}
               welcomeMascotSlot={
-                !onToggleProfile && (
+                !onToggleProfile && !phoneHeader && (
                   <div className="asst-dot-welcome-mascot-wrap">
                     <AssistantAvatarChooser
                       variant="welcome"
@@ -2011,7 +2000,7 @@ function AssistantConversation({
                 items={items}
                 turn={turn}
                 recoveries={direct?.recoveries}
-                busyLabel={busyLabel}
+                busyLabel={busyLabel} traceScopeKey={direct ? `bot:${direct.roomId}` : "assistant"} traceSurface={direct ? "collab_bot" : "assistant"}
                 onOpenAgent={onOpenAgent}
                 onOpenConfig={onOpenConfig}
                 onPrefillPrompt={handlePrefillPrompt}
@@ -2033,7 +2022,7 @@ function AssistantConversation({
               ) : null}
             </>
           )}
-          {turn.standalone ? (
+          {turn.standalone && !direct?.hasPreview ? (
             <div className="bubble-row assistant is-thinking-row">
               <AssistantThinkingOrb
                 label={busyLabel || (driverMode === "agent" ? "正在转交并盯紧进度…" : "正在思考…")}
@@ -2089,7 +2078,7 @@ function AssistantConversation({
                 composer.textareaProps.onKeyDown(e);
               }}
               onPaste={onComposerPaste}
-              placeholder={`给${assistantName}发消息，或直接拖进文件、图片、片段…`}
+              placeholder={compactPhone || phoneHeader ? `给${assistantName}发消息…` : `给${assistantName}发消息，或直接拖进文件、图片、片段…`}
             />
           </div>
           <div className="composer-foot">
@@ -2098,7 +2087,7 @@ function AssistantConversation({
                 type="button"
                 className="asst-attach-btn"
                 data-testid="assistant-attach-btn"
-                title="添加文件或图片（也可直接拖进窗口或粘贴）"
+                title={compactPhone || phoneHeader ? "添加文件或图片" : "添加文件或图片（也可直接拖进窗口或粘贴）"}
                 aria-label="添加附件"
                 onClick={() => fileInputRef.current?.click()}
               >
@@ -2108,7 +2097,7 @@ function AssistantConversation({
                 type="button"
                 className="asst-attach-btn"
                 data-testid="assistant-image-btn"
-                title="上传图片（支持 PNG/JPEG/WebP/GIF，也可直接拖入或粘贴截图）"
+                title={compactPhone || phoneHeader ? "上传图片" : "上传图片（支持 PNG/JPEG/WebP/GIF，也可直接拖入或粘贴截图）"}
                 aria-label="上传图片"
                 onClick={() => imageInputRef.current?.click()}
               >
@@ -2167,7 +2156,9 @@ function AssistantConversation({
                         ) : (
                           <Cpu size={13} />
                         )}
-                        <span className="composer-model-label truncate">{primaryModelShort}</span>
+                        {stageState.kind === "no_model_empty" && !primaryModel ? null : (
+                          <span className="composer-model-label truncate">{primaryModelShort}</span>
+                        )}
                       </>
                     )}
                     {effectiveThinkingLevels.length === 0 ? <ChevronDown size={11} /> : null}
@@ -2552,13 +2543,13 @@ export function AssistantTurnProgressPreview({
   isTurnActive,
   turnStartedAt,
   busyLabel,
-  onOpenFile,
+  onOpenFile, traceScopeKey, traceSurface,
 }: {
   item: AssistantItem;
   isTurnActive?: boolean;
   turnStartedAt?: number;
   busyLabel?: string | null;
-  onOpenFile?: (target: string) => void;
+  onOpenFile?: (target: string) => void; traceScopeKey?: string; traceSurface?: "assistant" | "collab_bot";
 }) {
   const effectiveActive = isTurnActive ?? resolveIsAssistantTurnActive(item);
   const hasThinking = Boolean(item.thinking?.trim() || hasInterleavedThinkingTraceSteps(item.traceSteps));
@@ -2605,7 +2596,7 @@ export function AssistantTurnProgressPreview({
           row={row}
           groupActive={effectiveActive}
           turnStartedAt={startedAt}
-          isVisible={true}
+          isVisible={true} traceScopeKey={traceScopeKey ?? "assistant"} traceSurface={traceSurface ?? "assistant"}
           onOpenFile={onOpenFile}
           renderThinkingBody={renderThinkingBody}
           headerBtnClassName="asst-exec-head"
@@ -2631,9 +2622,9 @@ function openAssistantNoticeFile(rawTarget: string, linkedAgentKey?: string): vo
 }
 
 export const AssistantMessages = memo(function AssistantMessages({
-  items, turn, recoveries, busyLabel = null, onOpenAgent, onOpenConfig, onPrefillPrompt,
+  items, turn, recoveries, busyLabel = null, traceScopeKey, traceSurface, onOpenAgent, onOpenConfig, onPrefillPrompt,
 }: {
-  items: readonly AssistantItem[]; recoveries?: DirectTurn["recoveries"]; turn: ReturnType<typeof resolveAssistantTurn>; busyLabel?: string | null; onOpenAgent: (key: string) => void; onOpenConfig?: () => void; onPrefillPrompt?: (prompt: string) => void;
+  items: readonly AssistantItem[]; recoveries?: DirectTurn["recoveries"]; turn: ReturnType<typeof resolveAssistantTurn>; busyLabel?: string | null; traceScopeKey?: string; traceSurface?: "assistant" | "collab_bot"; onOpenAgent: (key: string) => void; onOpenConfig?: () => void; onPrefillPrompt?: (prompt: string) => void;
 }) {
   const toast = useToast();
   const saveTask = useCallback((title: string, notes?: string) => { void createTaskFromAssistantDurable(title, { notes }).then((r) => toast(r.message, r.isWarning)); }, [toast]);
@@ -2641,7 +2632,7 @@ export const AssistantMessages = memo(function AssistantMessages({
   return <AssistantConversationRows items={items} recoveries={recoveries} clock={fmtClock} render={(item, promptTs) => {
     const isTurnActive = item === turn.owner;
     return <AssistantBubble item={item} isTurnActive={isTurnActive} turnStartedAt={isTurnActive ? turn.startedAt : promptTs}
-      busyLabel={isTurnActive ? busyLabel : null} onOpenAgent={onOpenAgent} onOpenConfig={onOpenConfig}
+      busyLabel={isTurnActive ? busyLabel : null} traceScopeKey={traceScopeKey} traceSurface={traceSurface} onOpenAgent={onOpenAgent} onOpenConfig={onOpenConfig}
       onSaveTask={saveTask} onError={reportError} onPrefillPrompt={onPrefillPrompt} />;
   }} />;
 });
@@ -2654,7 +2645,7 @@ const AssistantProseBody = memo(function AssistantProseBody({
   const { displayedText, isAnimating } = useSmoothStreamText(text, streaming, { streamKey });
   const splitCacheRef = useRef<{ text: string; splitIndex: number; stable: string; tail: string }>({ text: "", splitIndex: 0, stable: "", tail: "" });
   const split = useMemo(() => {
-    const src = displayedText || "…";
+    const src = firstReplyFrame(displayedText, text);
     const prev = splitCacheRef.current;
     if (prev.text === src) return prev;
     let next: { splitIndex: number; stable: string; tail: string };
@@ -2667,7 +2658,7 @@ const AssistantProseBody = memo(function AssistantProseBody({
     const cached = { text: src, ...next };
     splitCacheRef.current = cached;
     return cached;
-  }, [displayedText]);
+  }, [displayedText, text]);
   const showCaret = streaming || isAnimating;
   return (
     <div className={`t3-assistant-body asst-prose-body${showCaret ? " is-streaming" : ""}`} data-streaming={showCaret ? "true" : undefined}>
@@ -2681,9 +2672,9 @@ const AssistantProseBody = memo(function AssistantProseBody({
 });
 
 const AssistantBubble = memo(function AssistantBubble({
-  item, isTurnActive = false, turnStartedAt, busyLabel = null, onOpenAgent, onOpenConfig, onSaveTask, onError, onPrefillPrompt,
+  item, isTurnActive = false, turnStartedAt, busyLabel = null, traceScopeKey, traceSurface, onOpenAgent, onOpenConfig, onSaveTask, onError, onPrefillPrompt,
 }: {
-  item: AssistantItem; isTurnActive?: boolean; turnStartedAt?: number; busyLabel?: string | null; onOpenAgent: (key: string) => void; onOpenConfig?: () => void; onSaveTask?: (title: string, notes?: string) => void; onError: (error: unknown) => void; onPrefillPrompt?: (prompt: string) => void;
+  item: AssistantItem; isTurnActive?: boolean; turnStartedAt?: number; busyLabel?: string | null; traceScopeKey?: string; traceSurface?: "assistant" | "collab_bot"; onOpenAgent: (key: string) => void; onOpenConfig?: () => void; onSaveTask?: (title: string, notes?: string) => void; onError: (error: unknown) => void; onPrefillPrompt?: (prompt: string) => void;
 }) {
   const [working, setWorking] = useState<"confirm" | "cancel" | null>(null);
   const [actionDetailsOpen, setActionDetailsOpen] = useState(false);
@@ -2905,15 +2896,15 @@ const AssistantBubble = memo(function AssistantBubble({
   const receiptOnly = isStopReceipt(item);
   const streamingText = activeTurn && Boolean(item.streaming) && hasText;
   const pluginSetupCard = !isUser ? readPluginSetupCard(item) : undefined;
-  const hasVisibleBody = isUser ? hasText || directImageItems.length === 0 : hasText || Boolean(item.error) || (!hasProgress && !item.connectorSetupCard && !pluginSetupCard);
+  const hasVisibleBody = isUser ? hasText || directImageItems.length === 0 : hasText || Boolean(item.error);
   return (
     <div className={`bubble-row ${isUser ? "user" : "assistant"}${activeTurn ? " is-live-turn" : ""}`}>
       {!isUser ? (
         <AssistantTurnProgressPreview
           item={item}
-          isTurnActive={activeTurn && !streamingText}
+          isTurnActive={activeTurn && !hasText}
           turnStartedAt={turnStartedAt}
-          busyLabel={activeTurn ? busyLabel : null}
+          busyLabel={activeTurn ? busyLabel : null} traceScopeKey={traceScopeKey} traceSurface={traceSurface}
           onOpenFile={handleOpenFile}
         />
       ) : null}
@@ -2932,7 +2923,7 @@ const AssistantBubble = memo(function AssistantBubble({
             />
           ) : (
             <div className="asst-prose-body">
-              <RichMarkdown text={item.text || "…"} onOpenFile={handleOpenFile} />
+              <RichMarkdown text={item.text || "本次回复未完成"} onOpenFile={handleOpenFile} />
             </div>
           )}
         </div>
@@ -2942,6 +2933,13 @@ const AssistantBubble = memo(function AssistantBubble({
       ) : null}
       {item.attachments?.length ? (
         <AssistantMediaAttachments attachments={item.attachments} server={server} />
+      ) : null}
+      {isUser && item.error ? (
+        <div className="asst-failed-user-bar" role="status" data-testid="assistant-failed-user-bar">
+          <span className="asst-failed-user-hint">发送失败，消息未送达</span>
+          <button type="button" className="asst-save-task-link" onClick={() => void retryFailedAssistantSend(item.id).catch(onError)}>重试</button>
+          <button type="button" className="asst-save-task-link" onClick={() => dismissFailedAssistantSend(item.id)}>移除</button>
+        </div>
       ) : null}
       {!isUser && item.connectorSetupCard ? <ConnectorSetupCard card={item.connectorSetupCard} onOpenSettings={onOpenConfig} /> : null}
       {pluginSetupCard ? <AssistantPluginSetupCard card={pluginSetupCard} onOpenDetails={() => openSettingsFrame("plugins", "plugins")} /> : null}
@@ -2962,7 +2960,7 @@ const AssistantBubble = memo(function AssistantBubble({
         />
       ) : null}
       {activeTurn ? (
-        hasProgress || streamingText ? null : (
+        hasProgress || hasText || item.connectorSetupCard || pluginSetupCard ? null : (
           <AssistantLiveTurnFooter
             active={activeTurn}
             busyLabel={busyLabel}

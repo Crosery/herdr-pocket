@@ -67,11 +67,40 @@ export function resolveActivityGroupInitialOpen(input: {
   defaultOpen: boolean;
   hasFollowingAssistant: boolean;
   hasPromotedOpenThought?: boolean;
+  persistedOpen?: boolean;
 }): boolean {
+  if (input.persistedOpen !== undefined) return input.persistedOpen;
   return Boolean(
     input.groupActive || input.defaultOpen || input.hasPromotedOpenThought ||
     isActivityGroupTurnWorking({ turnActive: input.turnActive, isLiveTail: input.isWorking, hasFollowingAssistant: input.hasFollowingAssistant }),
   );
+}
+
+/** Initial open state for `CompactTraceViewport` (`deepseek` and `t3` modes) on mount/remount. */
+export function resolveCompactTraceInitialOpen(input: {
+  mode: "deepseek" | "t3";
+  groupActive: boolean;
+  turnWorking: boolean;
+  defaultOpen: boolean;
+  hasFollowingAssistant: boolean;
+  persistedOpen?: boolean;
+}): boolean {
+  if (input.persistedOpen !== undefined) return input.persistedOpen;
+  return input.mode === "deepseek"
+    ? Boolean(input.groupActive || input.turnWorking || input.defaultOpen || !input.hasFollowingAssistant)
+    : Boolean(input.defaultOpen);
+}
+
+/** Initial open state for single pure-thinking detail drawer in `CompactTraceViewport`. */
+export function resolveSingleThinkingDetailInitialOpen(input: {
+  groupActive: boolean;
+  turnWorking: boolean;
+  defaultOpen: boolean;
+  hasFollowingAssistant: boolean;
+  persistedOpen?: boolean;
+}): boolean {
+  if (input.persistedOpen !== undefined) return input.persistedOpen;
+  return Boolean(!input.groupActive && !input.turnWorking && input.defaultOpen && !input.hasFollowingAssistant);
 }
 
 /**

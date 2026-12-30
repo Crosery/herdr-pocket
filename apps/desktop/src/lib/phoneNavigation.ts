@@ -6,9 +6,9 @@ import {
   setAssistantPhoneOpen,
 } from "./assistantPhoneState";
 
-export type PhoneTab = "messages" | "partners" | "sources";
+export type PhoneTab = "messages" | "contacts" | "partners" | "memo" | "journal" | "sources";
 export type PhoneRoute = PhoneTab | "dress";
-export type InboxFilter = "all" | "partners" | "social" | "updates";
+export type InboxFilter = "all" | "team" | "partners" | "social" | "updates";
 export type SourceFocus = "accounts" | "subscriptions";
 export type PartnerPage =
   | { kind: "room"; id: string; from: "partners" | "messages" }
@@ -21,6 +21,7 @@ interface Location {
   sourceFocus: SourceFocus | null;
   filter: InboxFilter;
   briefKey: string | null;
+  teamRoom: string | null;
 }
 type Position = Pick<
   ReturnType<typeof assistantPhoneStore.get>,
@@ -38,7 +39,7 @@ interface PhoneNavigation extends View {
   }) | null;
 }
 const home: PhoneNavigation = {
-  route: "messages", page: null, sourceFocus: null, filter: "all", briefKey: null, dressing: null, command: null,
+  route: "messages", page: null, sourceFocus: null, filter: "all", briefKey: null, teamRoom: null, dressing: null, command: null,
 };
 export const phoneNavigationStore = createStore<PhoneNavigation>(home);
 const positions = new Map<string, Position & { nav: PhoneNavigation }>();
@@ -47,7 +48,7 @@ function identityKey(id: string) {
   const state = assistantPhoneStore.get();
   const assistant = state.assistants.find((a) => a.id === id);
   const generation = assistant?.generationUid ?? assistant?.generation ?? 1;
-  return JSON.stringify([settingsStore.get().server, state.previewActive, id, generation]);
+  return JSON.stringify([settingsStore.get().server, settingsStore.get().deviceId, state.previewActive, id, generation]);
 }
 
 function position(): Position {
@@ -55,8 +56,8 @@ function position(): Position {
   return { activeThreadId, activeChannel, activeAccountId, accountSearchQuery };
 }
 
-/** Only change whose phone is on screen. Never switch the main composer or the active project. */
-export function showAssistantPhone(id: string) {
+/** A chat chooses a phone, not the reverse. Switching phones manually must never retarget the composer. */
+export function followConversationPhone(id: string) {
   const { activeAssistantId } = assistantPhoneStore.get();
   if (activeAssistantId !== id) {
     positions.set(identityKey(activeAssistantId), { ...position(), nav: phoneNavigationStore.get() });
@@ -69,7 +70,20 @@ export function showAssistantPhone(id: string) {
     phoneNavigationStore.set(pos?.nav ?? home);
   }
   assistantPhoneStore.set({ accountRosterOpen: phoneNavigationStore.get().route === "sources" });
+}
+
+export function showAssistantPhone(id: string) {
+  followConversationPhone(id);
   setAssistantPhoneOpen(true);
+}
+
+export function openInternalRoom(roomId: string) {
+  const state = assistantPhoneStore.get();
+  const { route } = phoneNavigationStore.get();
+  if (!roomId || !state.open) return;
+  if (route !== "messages" && route !== "contacts") openPhone("messages");
+  assistantPhoneStore.set({ activeThreadId: null, lightboxImage: null, promotePreview: null });
+  phoneNavigationStore.set({ teamRoom: roomId, briefKey: null, page: null });
 }
 
 /** The key resumes a conversation, not a utility page left open by a shortcut. */
@@ -102,10 +116,15 @@ const destination = (route: PhoneTab | SourceFocus): PhoneNavigation =>
 export function openPhone(route: PhoneRoute | SourceFocus, assistantId = assistantPhoneStore.get().activeAssistantId) {
   showAssistantPhone(assistantId);
   if (route === "sources") return present(destination(route), { activeAccountId: assistantPhoneStore.get().activeAccountId });
-  if (route !== "dress") return present(destination(route));
+  if (route !== "dress" && route !== "memo") return present(destination(route));
   const { command, dressing, ...view } = phoneNavigationStore.get();
-  if (view.route === "dress") return;
-  present({ ...home, route, command, dressing: { key: identityKey(assistantId), position: position(), view } });
+  if (view.route === route) return;
+  present({
+    ...home,
+    route,
+    command,
+    dressing: dressing ?? { key: identityKey(assistantId), position: position(), view },
+  });
 }
 
 export function filterInbox(filter: InboxFilter, accountId: string | null = null) {
@@ -150,13 +169,13 @@ export function openPartnerPage(page: PartnerPage) {
 }
 
 export function backInPhone() {
-  const { page, briefKey, dressing, command } = phoneNavigationStore.get();
+  const { page, briefKey, teamRoom, dressing, command } = phoneNavigationStore.get();
   const key = identityKey(assistantPhoneStore.get().activeAssistantId);
   if (dressing) {
     if (dressing.key === key) present({ ...dressing.view, dressing: null, command }, dressing.position);
     else present(home);
-  } else if (page || briefKey) {
-    phoneNavigationStore.set({ page: null, briefKey: null });
+  } else if (page || briefKey || teamRoom) {
+    phoneNavigationStore.set({ page: null, briefKey: null, teamRoom: null });
   } else if (command) {
     if (command.key === key) present({ ...command.view, command: null }, command.position);
     else present(home);
@@ -168,7 +187,19 @@ export function backInPhone() {
 }
 
 // A manual collapse ends the shortcut, even when it comes from the stage toolbar.
+let lastPhone = assistantPhoneStore.get();
 assistantPhoneStore.subscribe(() => {
+  const current = assistantPhoneStore.get();
+  const previous = lastPhone;
+  lastPhone = current;
+  if (previous.assistants !== current.assistants) {
+    const before = previous.assistants.find(a => a.id === previous.activeAssistantId);
+    const after = current.assistants.find(a => a.id === previous.activeAssistantId);
+    if (before && (!after || (after.generationUid ?? after.generation) !== (before.generationUid ?? before.generation))) {
+      // A stale shortcut or old DM must never be reused by a recreated assistant with the same public id.
+      phoneNavigationStore.set(home);
+    }
+  }
   if (!assistantPhoneStore.get().open && phoneNavigationStore.get().command) {
     phoneNavigationStore.set({ command: null });
   }

@@ -2,6 +2,7 @@ import type { Agent, Device, SpaceInfo } from "@herdr-pocket/protocol";
 import { isSpaceDeleted, reconcileSpaceTombstonesWithLiveSpaces } from "../lib/deletionTombstones";
 import { agentSpace } from "../lib/store";
 import { GROUP_RANK, lastChange, listGroup, type ListGroup } from "./agentInfo";
+import { isAgentHiddenBySpaceClose, isSpaceClosing, resolveDesktopAgentSpace } from "./spaceCloseState";
 
 export interface SidebarSpace {
   id: string;
@@ -136,7 +137,7 @@ export function buildHostSpaces(
   for (let i = 0; i < hostAgents.length; i++) {
     const a = hostAgents[i]!;
     if (a.deviceId !== hostId) continue;
-    const sp = agentSpace(a)?.trim() ?? "";
+    const sp = resolveDesktopAgentSpace(a, rawSpaces)?.trim() ?? "";
     if (sp && !hasGarbledSidebarChars(sp)) cleanCandidates.push(sp);
   }
 
@@ -144,7 +145,8 @@ export function buildHostSpaces(
   for (let i = 0; i < hostAgents.length; i++) {
     const a = hostAgents[i]!;
     if (a.deviceId !== hostId) continue;
-    const rawSp = agentSpace(a)?.trim() ?? "";
+    if (isAgentHiddenBySpaceClose(a, rawSpaces)) continue;
+    const rawSp = resolveDesktopAgentSpace(a, rawSpaces)?.trim() ?? "";
     const sp = recoverCorruptedSidebarSpaceName(rawSp, cleanCandidates);
     if (!sp) continue;
     const list = per.get(sp);
@@ -156,9 +158,10 @@ export function buildHostSpaces(
   const consumed = new Set<string>();
   const emittedNames = new Set<string>();
   const recreatedNames = new Set<string>();
+  const closingNames = new Set<string>();
   const hasNamedSpaces = rawSpaces.some((s) => {
     const n = recoverCorruptedSidebarSpaceName(s.name, cleanCandidates);
-    return n !== "" && n !== "~" && !isSpaceDeleted(hostId, s.id, n);
+    return n !== "" && n !== "~" && !isSpaceDeleted(hostId, s.id, n) && !isSpaceClosing(hostId, s.id, n);
   });
   const hostOnline = devices[hostId]?.online !== false;
 
@@ -167,6 +170,10 @@ export function buildHostSpaces(
     const name = recoverCorruptedSidebarSpaceName(sp.name, cleanCandidates);
     if (!name || emittedNames.has(name)) continue;
     if (isSpaceDeleted(hostId, sp.id, name)) continue;
+    if (isSpaceClosing(hostId, sp.id, name)) {
+      closingNames.add(name);
+      continue;
+    }
     if (sp.id) recreatedNames.add(name);
     emittedNames.add(name);
     const list = per.get(name) ?? [];
@@ -196,7 +203,7 @@ export function buildHostSpaces(
   const orphans: SidebarSpace[] = [];
   for (const [name, list] of per.entries()) {
     if (!name.trim() || consumed.has(name)) continue;
-    if (!recreatedNames.has(name) && isSpaceDeleted(hostId, null, name)) continue;
+    if (!recreatedNames.has(name) && (closingNames.has(name) || isSpaceDeleted(hostId, null, name) || isSpaceClosing(hostId, null, name))) continue;
     if (name.trim() === "~" && out.length > 0 && !list.some((a) => !a.isShell)) continue;
     const { blocked, best, latest } = summarizeSpaceAgents(list, hostOnline, devices);
     orphans.push({

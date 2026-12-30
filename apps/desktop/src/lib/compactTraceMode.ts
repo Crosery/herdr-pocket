@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { planningAfterActions } from "../../../../packages/protocol/src/traceStage.ts";
 import {
   extractInlineEditDiff,
   toolInputFilePath,
@@ -532,14 +533,8 @@ export function buildDeepSeekHeaderSummary(
       activeHeaderVerb = headerVerb;
       activeActionVerb = activeAction.verb;
       leadText = `正在${headerVerb}`;
-    } else if (hasShell && hasOtherTool) {
-      leadText = "执行了命令并已调用工具，正在思考下一步";
-    } else if (hasShell) {
-      leadText = "执行了命令，正在思考下一步";
-    } else if (hasAnyTool) {
-      leadText = "已调用工具，正在思考下一步";
     } else {
-      leadText = "思考中…";
+      leadText = planningAfterActions(hasShell, hasShell ? hasOtherTool : hasAnyTool);
     }
   } else {
     if (hasShell && hasOtherTool) {

@@ -16,6 +16,7 @@ const ear = '[data-tour="companion-ear"]';
 const switchTrigger = '[data-testid="phone-switch-trigger"]';
 const switchBack = '[data-testid="phone-switch-back"]';
 const island = '[data-testid="assistant-phone-island"]';
+const contactsTab = '[data-testid="assistant-phone-tab-contacts"]';
 const partnerTab = '[data-testid="assistant-phone-tab-partners"]';
 const contact = '[data-testid="phone-contact-row"]';
 const profile = '[data-testid="phone-peer-profile"] .ap-ticket';
@@ -31,9 +32,9 @@ function setMobileTab(tab: string) {
   window.dispatchEvent(new CustomEvent("pocket:tour-command", { detail: { action: "setMobileTab", tab } }));
 }
 
-/** Hiding the rail's phone temporarily is not a manual dismissal of an incoming operation. */
+/** Hiding the rail's phone temporarily must go straight to collapsed without flashing open first. */
 function presentRail() {
-  openPhone("messages");
+  phoneNavigationStore.set({ route: "messages", page: null, sourceFocus: null, briefKey: null, teamRoom: null, dressing: null, command: null });
   setAssistantPhoneOpen(false, "auto");
 }
 
@@ -59,6 +60,7 @@ export function CompanionPhoneTour({ mode, mobileLayout = false, mobileTab = "as
   const initialServer = useRef(server);
 
   useLayoutEffect(() => {
+    const wasOpen = assistantPhoneStore.get().open;
     const start = snapshotPhoneTour(assistantPhoneStore.get(), phoneSkinStore.get(), settingsStore.get().server);
     const navigation = phoneNavigationStore.get();
     const { workbenchMode, returnToAssistantFromAgent } = shellStore.get();
@@ -75,7 +77,7 @@ export function CompanionPhoneTour({ mode, mobileLayout = false, mobileTab = "as
       if (!restore) return;
       phoneSkinStore.set(start.tryOn);
       phoneNavigationStore.set(navigation);
-      assistantPhoneStore.set(restore);
+      assistantPhoneStore.set(wasOpen ? restore : { ...restore, open: false, presenceMode: "collapsed" });
       if (narrow && tab !== "assistant") setMobileTab(tab);
       else if (!narrow) shellStore.set({ workbenchMode, returnToAssistantFromAgent });
       if (focus instanceof HTMLElement && focus.isConnected) focus.focus({ preventScroll: true });
@@ -122,7 +124,7 @@ export function CompanionPhoneTour({ mode, mobileLayout = false, mobileTab = "as
     setFitting("ready");
     cancelPhoneSkinTryOn();
     if (next === "open") presentRail();
-    else openPhone("messages");
+    else if (assistantPhoneStore.get().open) openPhone("messages");
     setStep(next);
   };
   const describe = (): ResolvedStepView => {
@@ -147,10 +149,11 @@ export function CompanionPhoneTour({ mode, mobileLayout = false, mobileTab = "as
       actionHint: "看完点下一步即可" };
     if (current === "partner") {
       const card = nav.page?.kind === "profile";
+      const inPartners = nav.route === "partners";
       return { ...base, icon: Contact, title: "看看伙伴名片", triggered: card,
-        body: "在「伙伴」里点一位好友，查看对方的签名和专长。这里只看名片。",
-        selectors: [card ? profile : nav.route === "partners" ? contact : partnerTab],
-        actionHint: card ? "已打开名片，点下一步继续" : nav.route === "partners" ? "点亮起的好友" : "点底部的「伙伴」" };
+        body: "点底部的「伙伴」，点一位好友查看对方的签名和专长。这里只看名片。",
+        selectors: [card ? profile : inPartners ? contact : partnerTab],
+        actionHint: card ? "已打开名片，点下一步继续" : inPartners ? "点亮起的好友" : "点底部的「伙伴」" };
     }
     if (current === "sources") {
       const viewing = nav.route === "sources";

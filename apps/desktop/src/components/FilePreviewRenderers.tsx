@@ -30,7 +30,10 @@ import type {
   TablePreviewData,
 } from "../lib/filePreview";
 import { copyToClipboard } from "../lib/bridge";
-import { classifyLinkUrl, IN_APP_LINK_TITLE_HINT, openChatOrDocUrl } from "../lib/inAppLinkRouter";
+import { RemoteMarkdownLink, renderPlainText } from "../lib/MarkdownCode";
+import { RichMarkdown } from "../lib/markdown";
+import { looksLikeClickableFilePath } from "../lib/openFileTarget";
+import { classifyLinkUrl, IN_APP_LINK_TITLE_HINT, openChatOrDocUrl, useRemoteLinkSource, openRemoteSourceFile } from "../lib/inAppLinkRouter";
 import { releaseIframeElement, releaseImageElement } from "../lib/filePreviewTelemetry";
 import { PocketButton, PocketInput, useToast } from "./PocketUI";
 import "../styles/file-preview.css";
@@ -331,6 +334,15 @@ function DocRunSpan({ run }: { run: DocRun }) {
     color: run.color,
   };
 
+  const source = useRemoteLinkSource();
+  if (source) {
+    const file = (target: string) => openRemoteSourceFile(source, target);
+    const content = run.href ? (
+      <RemoteMarkdownLink target={run.href} source={source} className="pk-doc-link"
+        file={looksLikeClickableFilePath(run.href)}>{run.text}</RemoteMarkdownLink>
+    ) : renderPlainText(run.text, "doc", file, false, source);
+    return <span style={style} className={run.code ? "pk-doc-code mono" : undefined}>{content}</span>;
+  }
   if (run.href) {
     const classified = classifyLinkUrl(run.href);
     if (classified.kind !== "blocked") {
@@ -409,6 +421,7 @@ export function PocketDocViewer({
   formatLabel?: string;
   actions?: ReactNode;
 }) {
+  const source = useRemoteLinkSource();
   const styledHtml = useMemo(
     () => (previewHtml ? wrapConvertedDocHtml(previewHtml) : null),
     [previewHtml],
@@ -450,6 +463,9 @@ export function PocketDocViewer({
                 );
               }
               if (b.kind === "image") {
+                if (source && !/^data:image\//i.test(b.src)) return (
+                  <RemoteMarkdownLink key={bi} target={b.src} source={source}>{b.alt || "查看图片"}</RemoteMarkdownLink>
+                );
                 return (
                   <figure key={bi} className="pk-doc-fig">
                     <img src={b.src} alt={b.alt || fileName} />
@@ -504,7 +520,7 @@ export function PocketDocViewer({
             })}
           </article>
         </div>
-      ) : styledHtml ? (
+      ) : source && previewHtml ? <RichMarkdown text={previewHtml} variant="document" /> : styledHtml ? (
         <iframe ref={docIframeRef} sandbox="" srcDoc={styledHtml} className="viewer-html-frame pk-doc-iframe" title={fileName} />
       ) : (
         <div className="pk-pv-empty">这篇文档没有可提取的正文内容，可尝试用系统默认应用打开。</div>

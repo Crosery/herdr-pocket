@@ -8,10 +8,11 @@ import {
   type CSSProperties,
   type ReactNode,
 } from "react";
-import { AlertCircle, Check, FileText, Info, Sparkles } from "lucide-react";
-import { Marked } from "marked";
+import { AlertCircle, Check, Info, Sparkles } from "lucide-react";
+import { Marked, Tokenizer, type TokenizerObject } from "marked";
 import { parseTerminalChoices, type TerminalChoiceOption } from "@herdr-pocket/protocol";
-import { IN_APP_LINK_TITLE_HINT, openChatOrDocUrl } from "./inAppLinkRouter";
+import { IN_APP_LINK_TITLE_HINT, openChatOrDocUrl, useRemoteLinkSource } from "./inAppLinkRouter";
+import { findRemoteAddresses, type RemoteLinkSource } from "./remoteLinkRouter";
 import { useActiveColorScheme } from "./colorScheme";
 import { MermaidDiagramBlock } from "../components/MermaidDiagramBlock";
 import { isMarkdownFenceClosed, isMermaidFenceLanguage } from "./mermaidRenderer";
@@ -25,7 +26,10 @@ import {
   type HtmlElementNode,
 } from "./markdownHtmlAst";
 import { hasFileJumpModifier, looksLikeClickableFilePath } from "./openFileTarget";
-import { CodeLink, StandardCodeFence, literalWebAddress } from "./MarkdownCode";
+import {
+  CodeLink, StandardCodeFence, literalWebAddress, renderPlainText, renderFileChip, decodeURIComponentSafe,
+  RemoteMarkdownLink, remoteMarkdownAddress, prepareRemoteMarkup, renderRemoteInlineCode,
+} from "./MarkdownCode";
 import { createMarkdownBlocks, matchFenceOpen, isFenceClose, type FenceMarker, type HeadingIds } from "./markdownStreamingBlocks";
 import { renderMarkdownSlots } from "./MarkdownStreamSlots";
 import { closeStreamingMarkdown } from "./streamingMarkdownHelper";
@@ -65,7 +69,8 @@ function CodeFence({
   closed?: boolean;
   streaming?: boolean;
 }) {
-  if (isMermaidFenceLanguage(lang)) {
+  const source = useRemoteLinkSource();
+  if (isMermaidFenceLanguage(lang) && !(source && findRemoteAddresses(code).length)) {
     // Only honor live streaming double-buffering when the enclosing message is actually streaming;
     // a finalized message (`streaming === false`) with a truncated unclosed fence must degrade cleanly.
     return <MermaidDiagramBlock code={code} streaming={Boolean(streaming)} />;
@@ -87,6 +92,7 @@ function MarkdownImage({
   height,
   align,
   inline,
+  insideAnchor,
   basePath,
   resolveAssetUrl,
   loadRelativeAsset,
@@ -98,13 +104,16 @@ function MarkdownImage({
   height?: string;
   align?: string;
   inline: boolean;
+  insideAnchor: boolean;
   basePath?: string;
   resolveAssetUrl?: (rawSrc: string) => string | null;
   loadRelativeAsset?: (rawSrc: string) => Promise<string | null>;
 }) {
+  const source = useRemoteLinkSource();
+  const remote = source && remoteMarkdownAddress(rawSrc);
   const normalizedTarget = useMemo(
-    () => (isRelativeAssetSrc(rawSrc) ? resolveRelativeRepoPath(rawSrc, basePath) : rawSrc.trim()),
-    [basePath, rawSrc],
+    () => remote ?? (isRelativeAssetSrc(rawSrc) ? resolveRelativeRepoPath(rawSrc, basePath) : rawSrc.trim()),
+    [basePath, rawSrc, remote],
   );
 
   const syncResolved = useMemo(() => {
@@ -150,24 +159,31 @@ function MarkdownImage({
     style.verticalAlign = align;
   }
 
-  if (!finalSrc || failed) {
-    return (
-      <span
-        className="md-img-fallback"
-        title={title || rawSrc}
-        role="img"
-        aria-label={alt || rawSrc}
-      >
-        {alt || rawSrc}
-      </span>
+  // Network images (including resolver output) must not issue even a lazy
+  // request on the viewer. Inline bytes and previously loaded files are OK.
+  if (source) {
+    const target = remote ?? (finalSrc && remoteMarkdownAddress(finalSrc));
+    const label = alt || "查看图片";
+    if (target && !insideAnchor) return (
+      <RemoteMarkdownLink source={source} target={target}>{label}</RemoteMarkdownLink>
     );
+    const loadedFile = isRelativeAssetSrc(rawSrc) && /^(?:blob:|pocket-local:)/i.test(finalSrc ?? "");
+    if (!finalSrc || failed || !isSafeImageUrl(finalSrc) || (!loadedFile && !/^data:image\//i.test(finalSrc))) {
+      if (!insideAnchor && isRelativeAssetSrc(rawSrc) && looksLikeClickableFilePath(normalizedTarget)) {
+        return <RemoteMarkdownLink source={source} target={normalizedTarget} file className="md-file-link">{label}</RemoteMarkdownLink>;
+      }
+      return <span className="md-img-fallback" role="img" aria-label={label}>{label}</span>;
+    }
+  }
+  if (!finalSrc || failed) {
+    return <span className="md-img-fallback" title={title || rawSrc} role="img" aria-label={alt || rawSrc}>{alt || rawSrc}</span>;
   }
 
   return (
     <img
       src={finalSrc}
       alt={alt}
-      title={title}
+      title={source ? undefined : title}
       loading="lazy"
       decoding="async"
       className={inline ? "md-img md-img-inline" : "md-img md-img-block"}
@@ -180,16 +196,19 @@ function MarkdownImage({
 function MarkdownPicture({
   node,
   inline,
+  insideAnchor,
   basePath,
   resolveAssetUrl,
   loadRelativeAsset,
 }: {
   node: HtmlElementNode;
   inline: boolean;
+  insideAnchor: boolean;
   basePath?: string;
   resolveAssetUrl?: (rawSrc: string) => string | null;
   loadRelativeAsset?: (rawSrc: string) => Promise<string | null>;
 }) {
+  const source = useRemoteLinkSource();
   const scheme = useActiveColorScheme();
   const sources: HtmlElementNode[] = [];
   let fallbackImg: HtmlElementNode | null = null;
@@ -227,6 +246,22 @@ function MarkdownPicture({
 
   if (!preferredSrc && !fallbackImg) return null;
 
+  const image = (
+    <MarkdownImage
+      rawSrc={preferredSrc}
+      alt={fallbackImg?.attrs.alt ?? ""}
+      title={fallbackImg?.attrs.title}
+      width={fallbackImg?.attrs.width}
+      height={fallbackImg?.attrs.height}
+      align={fallbackImg?.attrs.align}
+      inline={inline}
+      insideAnchor={insideAnchor}
+      basePath={basePath}
+      resolveAssetUrl={resolveAssetUrl}
+      loadRelativeAsset={loadRelativeAsset}
+    />
+  );
+  if (source) return image;
   return (
     <picture className="md-picture">
       {sources.map((srcNode, idx) => {
@@ -240,18 +275,7 @@ function MarkdownPicture({
           />
         );
       })}
-      <MarkdownImage
-        rawSrc={preferredSrc}
-        alt={fallbackImg?.attrs.alt ?? ""}
-        title={fallbackImg?.attrs.title}
-        width={fallbackImg?.attrs.width}
-        height={fallbackImg?.attrs.height}
-        align={fallbackImg?.attrs.align}
-        inline={inline}
-        basePath={basePath}
-        resolveAssetUrl={resolveAssetUrl}
-        loadRelativeAsset={loadRelativeAsset}
-      />
+      {image}
     </picture>
   );
 }
@@ -493,11 +517,25 @@ function createInternalNonce(text: string): string {
   return nonce;
 }
 
+// GFM can consume adjacent CJK sentence punctuation as part of a bare URL.
+// Split the raw token before Marked percent-encodes its href. Explicit links,
+// angle autolinks, raw HTML and pre-escaped path/query/fragment bytes stay intact.
+const remoteBareUrlTokenizer: TokenizerObject = {
+  url(src) {
+    const token = Tokenizer.prototype.url.call(this, src);
+    if (!token || !/^https?:\/\//i.test(token.raw) || !/[^\x00-\x7f]/.test(token.raw)) return token;
+    const [address] = findRemoteAddresses(token.raw);
+    if (!address || address.start || address.end === token.raw.length) return token;
+    // Marked advances by the returned token.raw.length and lexes the rest as prose.
+    return Tokenizer.prototype.url.call(this, address.raw) ?? token;
+  },
+};
 const inlineMarked = new Marked({ gfm: true, breaks: false });
+const remoteInlineMarked = new Marked({ gfm: true, breaks: false, tokenizer: remoteBareUrlTokenizer });
 
-function parseCellInlineHtml(cell: string): string {
+function parseCellInlineHtml(cell: string, parser: Marked): string {
   const fixed = fixCjkEmphasisLine(cell);
-  const out = inlineMarked.parseInline(fixed);
+  const out = parser.parseInline(fixed);
   return typeof out === "string" ? out : fixed;
 }
 
@@ -507,13 +545,14 @@ function buildHtmlTableFromPipe(
   rows: Array<{ kind: "row"; cells: string[]; padLeft?: number } | { kind: "trunc"; bytes: string }>,
   maxCols: number,
   nonce: string,
+  parser: Marked,
 ): string {
   const parts: string[] = ["<table>"];
   if (headers) {
     parts.push("<thead><tr>");
     for (let ci = 0; ci < maxCols; ci++) {
       const align = alignments[ci] ?? "left";
-      parts.push(`<th align="${align}">${parseCellInlineHtml(headers[ci] ?? "")}</th>`);
+      parts.push(`<th align="${align}">${parseCellInlineHtml(headers[ci] ?? "", parser)}</th>`);
     }
     parts.push("</tr></thead>");
   }
@@ -527,7 +566,7 @@ function buildHtmlTableFromPipe(
       for (let ci = 0; ci < maxCols; ci++) {
         const align = alignments[ci] ?? "left";
         const cellIdx = ci - padLeft;
-        const content = cellIdx >= 0 ? parseCellInlineHtml(row.cells[cellIdx] ?? "") : "";
+        const content = cellIdx >= 0 ? parseCellInlineHtml(row.cells[cellIdx] ?? "", parser) : "";
         parts.push(`<td align="${align}">${content}</td>`);
       }
       parts.push("</tr>");
@@ -579,7 +618,7 @@ function expandMixedMarkdownInHtmlBlocks(src: string): string {
 }
 
 /** Parses inline Markdown inside HTML `<td>`/`<th>` cells when they contain Markdown syntax outside `<code>`/`<pre>`. */
-function renderMarkdownInsideHtmlTableCells(html: string): string {
+function renderMarkdownInsideHtmlTableCells(html: string, parser: Marked): string {
   if (!/<t[hd]\b/i.test(html)) return html;
   return html.replace(/(<(?:td|th)\b[^>]*>)([\s\S]*?)(<\/(?:td|th)>)/gi, (full, open: string, inner: string, close: string) => {
     // Only run inline Markdown when cell has Markdown markers and no block HTML / pre blocks
@@ -592,7 +631,7 @@ function renderMarkdownInsideHtmlTableCells(html: string): string {
       tags.push(tag);
       return `\uE010HPTAG${idx}\uE011`;
     });
-    const parsed = inlineMarked.parseInline(fixCjkEmphasisLine(protectedInner));
+    const parsed = parser.parseInline(fixCjkEmphasisLine(protectedInner));
     if (typeof parsed !== "string") return full;
     const restored = parsed.replace(/\uE010HPTAG(\d+)\uE011/g, (_, idxStr: string) => tags[Number(idxStr)] ?? "");
     return `${open}${restored}${close}`;
@@ -610,7 +649,7 @@ interface PreprocessResult {
   footnotes: FootnoteDef[];
 }
 
-function preprocessHerdrMarkdown(raw: string, nonce: string): PreprocessResult {
+function preprocessHerdrMarkdown(raw: string, nonce: string, inline: Marked): PreprocessResult {
   const normalized = expandMixedMarkdownInHtmlBlocks(normalizeMarkdownText(raw));
   const lines = normalized.split("\n");
 
@@ -721,7 +760,7 @@ function preprocessHerdrMarkdown(raw: string, nonce: string): PreprocessResult {
         j += 1;
       }
       if (hasMidTrunc) {
-        out.push("", buildHtmlTableFromPipe(headers, alignments, bodyItems, maxCols, nonce), "");
+        out.push("", buildHtmlTableFromPipe(headers, alignments, bodyItems, maxCols, nonce, inline), "");
       } else {
         out.push(escapeBacktickPipesInTableLine(replaceFootnotesInLine(fixCjkEmphasisLine(line))));
         out.push(keptLines[i + 1]!);
@@ -762,7 +801,7 @@ function preprocessHerdrMarkdown(raw: string, nonce: string): PreprocessResult {
           ];
           out.push(
             "",
-            buildHtmlTableFromPipe(preHeaders, [], rows, preHeaders.length, nonce),
+            buildHtmlTableFromPipe(preHeaders, [], rows, preHeaders.length, nonce, inline),
             "",
           );
         } else {
@@ -775,7 +814,7 @@ function preprocessHerdrMarkdown(raw: string, nonce: string): PreprocessResult {
           out.push(
             "",
             `<div data-hp-nonce="${nonce}" data-hp-trunc="${truncBytes}"></div>`,
-            buildHtmlTableFromPipe(null, [], rows, maxCols, nonce),
+            buildHtmlTableFromPipe(null, [], rows, maxCols, nonce, inline),
             "",
           );
         }
@@ -795,7 +834,7 @@ function preprocessHerdrMarkdown(raw: string, nonce: string): PreprocessResult {
         rows.push({ kind: "row", cells });
         j += 1;
       }
-      out.push("", buildHtmlTableFromPipe(null, [], rows, maxCols, nonce), "");
+      out.push("", buildHtmlTableFromPipe(null, [], rows, maxCols, nonce, inline), "");
       i = j - 1;
       continue;
     }
@@ -818,146 +857,6 @@ function preprocessHerdrMarkdown(raw: string, nonce: string): PreprocessResult {
   }
 
   return { markdown: out.join("\n"), footnotes: referencedFootnotes };
-}
-
-// ---------------------------------------------------------------------------
-// File link / plain-text linkification helpers
-// ---------------------------------------------------------------------------
-
-function decodeURIComponentSafe(s: string): string {
-  try {
-    return decodeURIComponent(s);
-  } catch {
-    return s;
-  }
-}
-
-function splitCompactFilePathLabel(raw: string): { base: string; dir: string } | null {
-  const clean = raw.trim();
-  if (!clean.includes("/") && !clean.includes("\\")) return null;
-  // Preserve line/col suffix (e.g. `:42` or `:42:8`) with the filename
-  const parts = clean.split(/[\\/]+/).filter(Boolean);
-  if (parts.length < 2) return null;
-  const base = parts[parts.length - 1]!;
-  if (clean.length <= 30 && parts.length <= 2) return null;
-  const parent = parts[parts.length - 2] || "";
-  const dir = parts.length > 2 ? `…/${parent}` : parent;
-  return { base, dir };
-}
-
-function renderFileChip(
-  target: string,
-  label: ReactNode,
-  key: string | number,
-  onOpenFile: (target: string) => void,
-  asLink = false,
-): ReactNode {
-  const cleanTarget = target.trim();
-  const handleOpen = (e: { preventDefault: () => void; stopPropagation: () => void }) => {
-    e.preventDefault();
-    e.stopPropagation();
-    onOpenFile(cleanTarget);
-  };
-  if (asLink) {
-    return (
-      <a
-        key={key}
-        href={cleanTarget}
-        className="md-file-link"
-        title={`点击打开 ${cleanTarget}`}
-        onClick={handleOpen}
-        onContextMenu={(e) => {
-          if (!e.ctrlKey) return;
-          handleOpen(e);
-        }}
-      >
-        {label}
-      </a>
-    );
-  }
-  const compact = typeof label === "string" ? splitCompactFilePathLabel(label) : null;
-  return (
-    <code
-      key={key}
-      role="link"
-      tabIndex={0}
-      className="md-code md-file-chip"
-      data-full-path={cleanTarget}
-      title={`点击打开 ${cleanTarget}`}
-      onClick={handleOpen}
-      onContextMenu={(e) => {
-        if (!e.ctrlKey) return;
-        handleOpen(e);
-      }}
-      onKeyDown={(e) => {
-        if (e.key === "Enter" || e.key === " ") {
-          handleOpen(e);
-        }
-      }}
-    >
-      <FileText size={11} className="md-file-chip-ic" />
-      {compact ? (
-        <span className="md-file-chip-body">
-          <span className="md-file-chip-name">{compact.base}</span>
-          {compact.dir ? <span className="md-file-chip-dir">{compact.dir}</span> : null}
-        </span>
-      ) : (
-        <span className="md-file-chip-name">{label}</span>
-      )}
-    </code>
-  );
-}
-
-const PLAIN_TOKEN_RE =
-  /(file:\/\/[^\s<>"'`)\],;!?，。！？；：、）】》」』]+|https?:\/\/[^\s<>"'`)\]，。！？；：、）】》」』]+|(?:~\/|\/(?:Users|home|private\/tmp|tmp|var|opt|etc|Volumes|mnt|srv|data|workspace)\/|[A-Za-z]:\\)[^\s<>"'`)\],;!?，。！？；：、）】》」』]+)/g;
-
-function trimTrailingSentenceDot(token: string): { core: string; trail: string } {
-  let end = token.length;
-  while (end > 2 && token[end - 1] === ".") {
-    end -= 1;
-  }
-  return { core: token.slice(0, end), trail: token.slice(end) };
-}
-
-function renderPlainText(text: string, keyPrefix: string, onOpenFile?: (target: string) => void, insideAnchor = false): ReactNode {
-  if (!text) return null;
-  if (insideAnchor) return text;
-  if (!text.includes("://") && !text.includes("/") && !text.includes("~/") && !text.includes("\\")) return text;
-
-  const out: ReactNode[] = [];
-  let last = 0;
-  let idx = 0;
-  PLAIN_TOKEN_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = PLAIN_TOKEN_RE.exec(text)) !== null) {
-    if (m.index > last) out.push(text.slice(last, m.index));
-    const rawMatch = m[0]!;
-    const { core: full, trail } = trimTrailingSentenceDot(rawMatch);
-    if (/^file:\/\//i.test(full)) {
-      if (onOpenFile) {
-        const display = full.split("/").filter(Boolean).pop() || full;
-        out.push(renderFileChip(full, decodeURIComponentSafe(display), `${keyPrefix}-f-${idx++}`, onOpenFile, true));
-      } else {
-        out.push(full);
-      }
-    } else if (/^https?:\/\//i.test(full)) {
-      out.push(
-        <a key={`${keyPrefix}-u-${idx++}`} href={full} className="md-link" title={IN_APP_LINK_TITLE_HINT}
-          onClick={(e) => { e.preventDefault(); openChatOrDocUrl(full, { event: e }); }}>
-          {full}
-        </a>,
-      );
-    } else if (onOpenFile && looksLikeClickableFilePath(full)) {
-      out.push(renderFileChip(full, full, `${keyPrefix}-p-${idx++}`, onOpenFile, false));
-    } else {
-      out.push(full);
-    }
-    if (trail) out.push(trail);
-    last = m.index + rawMatch.length;
-  }
-  if (last === 0) return text;
-  if (last < text.length) out.push(text.slice(last));
-  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -1068,6 +967,7 @@ function hasTaskCheckboxChild(liNode: HtmlElementNode): boolean {
 }
 
 interface RenderContext {
+  source?: RemoteLinkSource | null;
   fences: Array<{ lang: string; code: string; closed: boolean }>;
   onOpenFile?: (target: string) => void;
   resolveAssetUrl?: (rawSrc: string) => string | null;
@@ -1111,7 +1011,7 @@ function renderAstNode(node: HtmlAstNode, ctx: RenderContext, key: string): Reac
   if (node.type === "text") {
     return (
       <Fragment key={key}>
-        {renderPlainText(node.value, key, ctx.onOpenFile, ctx.insideAnchor)}
+        {renderPlainText(node.value, key, ctx.onOpenFile, ctx.insideAnchor, ctx.source)}
       </Fragment>
     );
   }
@@ -1167,11 +1067,14 @@ function renderAstNode(node: HtmlAstNode, ctx: RenderContext, key: string): Reac
   // 3. Inline code (preserve clickable file chips!)
   if (tag === "code") {
     const innerText = extractPlainText(children);
-    if (!ctx.insideAnchor && !ctx.streaming && literalWebAddress(innerText)) {
-      return <CodeLink key={key} href={innerText} />;
+    if (!ctx.insideAnchor && !ctx.streaming) {
+      if (ctx.source) {
+        const linked = renderRemoteInlineCode(innerText, ctx.source, key);
+        if (linked) return linked;
+      } else if (literalWebAddress(innerText)) return <CodeLink key={key} href={innerText} />;
     }
-    if (!ctx.insideAnchor && ctx.onOpenFile && looksLikeClickableFilePath(innerText)) {
-      return renderFileChip(innerText, innerText, key, ctx.onOpenFile, false);
+    if (!ctx.insideAnchor && (ctx.onOpenFile || ctx.source) && looksLikeClickableFilePath(innerText)) {
+      return renderFileChip(innerText, innerText, key, ctx.onOpenFile, false, ctx.source);
     }
     return (
       <code key={key} className="md-code">
@@ -1184,7 +1087,7 @@ function renderAstNode(node: HtmlAstNode, ctx: RenderContext, key: string): Reac
   if (tag === "img") {
     return (
       <MarkdownImage
-        key={key}
+        key={ctx.source ? JSON.stringify([key, ctx.source.deviceId, ctx.source.agentKey, attrs.src]) : key}
         rawSrc={attrs.src ?? ""}
         alt={attrs.alt ?? ""}
         title={attrs.title}
@@ -1192,6 +1095,7 @@ function renderAstNode(node: HtmlAstNode, ctx: RenderContext, key: string): Reac
         height={attrs.height}
         align={attrs.align}
         inline={ctx.insideAnchor || ctx.insideInlineContainer}
+        insideAnchor={ctx.insideAnchor}
         basePath={ctx.basePath}
         resolveAssetUrl={ctx.resolveAssetUrl}
         loadRelativeAsset={ctx.loadRelativeAsset}
@@ -1201,9 +1105,10 @@ function renderAstNode(node: HtmlAstNode, ctx: RenderContext, key: string): Reac
   if (tag === "picture") {
     return (
       <MarkdownPicture
-        key={key}
+        key={ctx.source ? JSON.stringify([key, ctx.source.deviceId, ctx.source.agentKey]) : key}
         node={node}
         inline={ctx.insideAnchor || ctx.insideInlineContainer}
+        insideAnchor={ctx.insideAnchor}
         basePath={ctx.basePath}
         resolveAssetUrl={ctx.resolveAssetUrl}
         loadRelativeAsset={ctx.loadRelativeAsset}
@@ -1219,6 +1124,26 @@ function renderAstNode(node: HtmlAstNode, ctx: RenderContext, key: string): Reac
     const inner = renderAstNodes(children, childCtx, key);
     if (!href || !isSafeLinkUrl(href)) {
       return <span key={key}>{inner}</span>;
+    }
+    if (ctx.source) {
+      if (ctx.insideAnchor) return <span key={key}>{inner}</span>;
+      const target = remoteMarkdownAddress(href);
+      if (target) return (
+        <RemoteMarkdownLink key={key} source={ctx.source} target={target}>{inner}</RemoteMarkdownLink>
+      );
+      if (href.startsWith("#")) return (
+        <RemoteMarkdownLink key={key} source={ctx.source} target={href}
+          onJump={() => scrollToAnchor(decodeURIComponentSafe(href.slice(1)))}>{inner}</RemoteMarkdownLink>
+      );
+      // Invalid web addresses and external schemes are never reinterpreted
+      // as repository paths. Only the source-bound file handler may open these.
+      if (/^(?:https?:|mailto:|tel:|\/\/|\\\\)/i.test(href)) return <span key={key}>{inner}</span>;
+      const path = /^file:\/\//i.test(href) ? href : resolveRelativeRepoPath(href, ctx.basePath);
+      if (!ctx.onOpenFile && !looksLikeClickableFilePath(path)) return <span key={key}>{inner}</span>;
+      return (
+        <RemoteMarkdownLink key={key} source={ctx.source} target={path} file
+          className={looksLikeClickableFilePath(path) ? "md-file-link" : "md-link"}>{inner}</RemoteMarkdownLink>
+      );
     }
     if (href.startsWith("#")) {
       const targetId = decodeURIComponentSafe(href.slice(1));
@@ -1490,7 +1415,7 @@ function renderAstNode(node: HtmlAstNode, ctx: RenderContext, key: string): Reac
   // Normalize legacy HTML presentational tags cleanly
   const semanticTag = tag === "b" ? "strong" : tag === "i" ? "em" : tag === "strike" ? "del" : tag === "tt" ? "code" : tag;
   const props: Record<string, unknown> = { key };
-  if (attrs.title) props.title = attrs.title;
+  if (attrs.title && !ctx.source) props.title = attrs.title;
   if (attrs.dir) props.dir = attrs.dir;
   if (attrs.id) props.id = attrs.id;
   if (semanticTag === "code") props.className = "md-code";
@@ -1548,10 +1473,11 @@ let largeMarkdownDocMemo: { key: string; entry: ParsedRichMarkdownEntry } | null
 let activeMarkdownNonce = "";
 let activeMarkdownFences: Array<{ lang: string; code: string; closed: boolean }> = [];
 
-function createSharedRichMarked(breaks: boolean): Marked {
+function createSharedRichMarked(breaks: boolean, remote = false): Marked {
   return new Marked({
     gfm: true,
     breaks,
+    tokenizer: remote ? remoteBareUrlTokenizer : undefined,
     renderer: {
       code({ text: codeText, lang, raw }) {
         const idx = activeMarkdownFences.length;
@@ -1568,12 +1494,17 @@ function createSharedRichMarked(breaks: boolean): Marked {
 
 const sharedChatMarked = createSharedRichMarked(true);
 const sharedDocumentMarked = createSharedRichMarked(false);
+const remoteChatMarked = createSharedRichMarked(true, true);
+const remoteDocumentMarked = createSharedRichMarked(false, true);
 
-function parseRichMarkdown(text: string, variant: "chat" | "document", nodeCounter?: {count: number}): ParsedRichMarkdownEntry {
+function parseRichMarkdown(text: string, variant: "chat" | "document", remote: boolean, nodeCounter?: {count: number}): ParsedRichMarkdownEntry {
+  const prepare = (html: string) => remote ? prepareRemoteMarkup(html) : html;
   const nonce = createInternalNonce(text);
-  const { markdown, footnotes } = preprocessHerdrMarkdown(text, nonce);
+  const inline = remote ? remoteInlineMarked : inlineMarked;
+  const { markdown, footnotes } = preprocessHerdrMarkdown(text, nonce, inline);
   const fences: Array<{ lang: string; code: string; closed: boolean }> = [];
-  const parser = variant === "document" ? sharedDocumentMarked : sharedChatMarked;
+  const parser = variant === "document" ? (remote ? remoteDocumentMarked : sharedDocumentMarked)
+    : (remote ? remoteChatMarked : sharedChatMarked);
 
   const prevNonce = activeMarkdownNonce;
   const prevFences = activeMarkdownFences;
@@ -1586,7 +1517,7 @@ function parseRichMarkdown(text: string, variant: "chat" | "document", nodeCount
     if (footnotes.length > 0) {
       parsedFootnotes = footnotes.map((fn) => {
         const fnHtml = parser.parseInline(fixCjkEmphasisLine(fn.body));
-        const fnAst = parseSafeHtml(typeof fnHtml === "string" ? fnHtml : fn.body, { internalNonce: nonce });
+        const fnAst = parseSafeHtml(prepare(typeof fnHtml === "string" ? fnHtml : fn.body), { internalNonce: nonce });
         return { num: fn.num, id: fn.id, ast: fnAst };
       });
     }
@@ -1595,14 +1526,14 @@ function parseRichMarkdown(text: string, variant: "chat" | "document", nodeCount
     activeMarkdownFences = prevFences;
   }
 
-  const htmlWithCells = typeof rawHtml === "string" ? renderMarkdownInsideHtmlTableCells(rawHtml) : "";
-  const ast = parseSafeHtml(htmlWithCells, { internalNonce: nonce, nodeCounter });
+  const htmlWithCells = typeof rawHtml === "string" ? renderMarkdownInsideHtmlTableCells(rawHtml, inline) : "";
+  const ast = parseSafeHtml(prepare(htmlWithCells), { internalNonce: nonce, nodeCounter });
   return { ast, fences, footnotes: parsedFootnotes };
 }
 
-function parseRichMarkdownCached(text: string, variant: "chat" | "document"): ParsedRichMarkdownEntry {
+function parseRichMarkdownCached(text: string, variant: "chat" | "document", remote: boolean): ParsedRichMarkdownEntry {
   const canCache = text.length <= MARKDOWN_PARSE_CACHE_MAX_CHARS;
-  const cacheKey = `${variant}\u0000${text}`;
+  const cacheKey = `${remote ? "remote:" : ""}${variant}\u0000${text}`;
   if (canCache) {
     const hit = markdownParseCache.get(cacheKey);
     if (hit) {
@@ -1618,7 +1549,7 @@ function parseRichMarkdownCached(text: string, variant: "chat" | "document"): Pa
   }
   markdownParseCacheMisses += 1;
 
-  const entry = parseRichMarkdown(text, variant);
+  const entry = parseRichMarkdown(text, variant, remote);
 
   if (canCache) {
     const bytes = entryBytes(cacheKey, entry);
@@ -1680,7 +1611,8 @@ export function clearMarkdownParseCacheForTest(): void {
   markdownParseCacheMisses = 0;
 }
 
-type MarkdownActions = Pick<RichMarkdownProps, "onOpenFile" | "resolveAssetUrl" | "loadRelativeAsset" | "basePath">;
+type MarkdownActions = Pick<RichMarkdownProps, "onOpenFile" | "resolveAssetUrl" | "loadRelativeAsset" | "basePath">
+  & { source?: RemoteLinkSource | null };
 
 function renderEntry(
   { ast, fences, footnotes }: ParsedRichMarkdownEntry,
@@ -1716,7 +1648,7 @@ function renderEntry(
 export function createStreamingMarkdownRenderer(actions: MarkdownActions, settleTail = false) {
   const advance = createMarkdownBlocks<ReactNode>((text, ids, budget, open) => {
     const source = open && settleTail ? closeStreamingMarkdown(text) : text;
-    return renderEntry(parseRichMarkdown(source, "chat", budget), actions, ids, open);
+    return renderEntry(parseRichMarkdown(source, "chat", !!actions.source, budget), actions, ids, open);
   });
   return (text: string, live = true) => renderMarkdownSlots(advance(text, live));
 }
@@ -1731,8 +1663,9 @@ export const RichMarkdown = memo(function RichMarkdown({
   streaming = false,
   settleTail = false,
 }: RichMarkdownProps) {
-  const actions = useMemo(() => ({ basePath, loadRelativeAsset, onOpenFile, resolveAssetUrl }),
-    [basePath, loadRelativeAsset, onOpenFile, resolveAssetUrl]);
+  const source = useRemoteLinkSource();
+  const actions = useMemo(() => ({ basePath, loadRelativeAsset, onOpenFile, resolveAssetUrl, source }),
+    [basePath, loadRelativeAsset, onOpenFile, resolveAssetUrl, source]);
   // Preserve this message's block identities across the final receipt.
   // Messages that never streamed still share the document LRU.
   const render = useMemo(() => {
@@ -1740,7 +1673,7 @@ export const RichMarkdown = memo(function RichMarkdown({
     return (value: string, live: boolean) => {
       if (live && variant === "chat") stream ??= createStreamingMarkdownRenderer(actions, settleTail);
       if (stream) return stream(value, live);
-      return value ? renderEntry(parseRichMarkdownCached(value, variant), actions, new Set<string>(), live) : null;
+      return value ? renderEntry(parseRichMarkdownCached(value, variant, !!actions.source), actions, new Set<string>(), live) : null;
     };
   }, [actions, settleTail, variant]);
   const rendered = useMemo(() => render(text, streaming), [render, streaming, text]);

@@ -1,62 +1,185 @@
-/* One scroll plane for accounts and feeds; top and bottom navigation stay outside it. */
-.ap-screen .phone-sources { container: source-hub / size; }
-.ap-screen .phone-sources > .ap-page-scroll {
-  gap: 16px;
-  padding: 8px 12px 14px 10px;
+/* All source views share the phone's one vertical scrollport, between the bars. */
+.ap-screen .phone-sources {
+  container: source-hub / size;
+  --source-rule: color-mix(in srgb, var(--radio-ink) 11%, transparent);
+  --source-link: var(--ap-accent, var(--ap-online, var(--radio-ink)));
+  --source-hover: var(--ap-accent-soft, var(--ap-online-soft, var(--radio-signal)));
 }
-.phone-sources .phone-source-heading {
+/* Shared config panels normally inherit desktop-wide success and control
+ * tokens. Keep them inside the phone's factory palette, including dark mode. */
+.ap-shell[data-standard] .phone-sources {
+  --primary: var(--ap-action);
+  --on-primary: var(--ap-on-action);
+  --mint-soft: var(--source-hover);
+  --mint-text: var(--source-link);
+  --accent-soft: var(--source-hover);
+  --accent-text: var(--source-link);
+  --csc-ok-bg: var(--source-hover);
+  --csc-ok-fg: var(--source-link);
+  --csc-ok-border: var(--source-rule);
+}
+.ap-shell[data-standard] .phone-sources .pk-switch[data-state="checked"] .pk-switch-thumb {
+  background: var(--ap-on-action);
+}
+.ap-screen .phone-sources .ap-page-scroll {
+  gap: 12px;
+  padding: 6px 12px 14px;
+  scrollbar-color: var(--rd-rule) transparent;
+  scroll-padding-block: 6px;
+}
+.phone-sources > .ap-page-scroll[hidden] { display: none; }
+.phone-sources :is(.phone-source-heading, .phone-account-line, .phone-notifications, .phone-borrow-main) {
   display: flex;
   align-items: center;
+  min-width: 0;
   gap: 6px;
-  min-height: 34px;
-  padding-bottom: 5px;
-  border-bottom: var(--radio-edge);
 }
-.phone-sources .phone-source-heading strong {
+.phone-sources .phone-source-heading {
+  min-height: 35px;
+  border-bottom: 1px solid var(--source-rule);
+}
+.phone-sources .phone-source-heading strong,
+.phone-sources .phone-notifications > span {
   min-width: 0;
   flex: 1;
   font-size: var(--rd-body);
+  font-weight: 660;
+}
+.phone-source-heading .mono {
+  font-size: var(--rd-small);
+  color: var(--radio-muted);
+  font-weight: 500;
+}
+.ap-screen .phone-sources .phone-source-add.pk-btn {
+  min-width: 0;
+  height: auto;
+  min-height: 30px;
+  gap: 3px;
+  padding: 4px;
+  border: 0;
+  background: transparent;
+  color: var(--source-link);
+  box-shadow: none;
+  font-size: var(--rd-small);
+  font-weight: 650;
+}
+.phone-sources .phone-borrow-main {
+  flex-direction: column;
+  align-items: flex-start;
+  margin-top: 10px;
+  font-size: var(--rd-small);
+  color: var(--radio-muted);
 }
 .phone-sources.rd-matrix .ap-roster-search {
-  padding: 8px 0;
+  padding: 7px 0 4px;
+  position: relative;
+}
+.phone-sources .ap-roster-search > svg {
+  position: absolute;
+  left: 10px;
+  pointer-events: none;
+  color: var(--radio-muted);
+}
+.ap-screen .phone-sources.rd-matrix .ap-roster-search .pk-input {
+  padding-left: 30px;
+  border: 0;
+  box-shadow: none;
 }
 .phone-sources.rd-matrix .ap-roster-list {
+  display: flex;
+  flex-direction: column;
   overflow: visible;
   padding: 0;
-  gap: 8px;
+  gap: 2px;
 }
-.ap-screen .phone-sources.rd-matrix .pk-btn.ap-roster-row {
-  padding: 7px;
-  gap: 4px;
-  box-sizing: border-box;
-  text-align: left;
-}
-.ap-screen .phone-sources.rd-matrix .pk-btn.rd-all-channels {
-  gap: 8px;
+.ap-screen .phone-sources.rd-matrix .pk-btn.ap-roster-row,
+.ap-screen .phone-sources .pk-btn.phone-configured-line,
+.ap-screen .phone-sources .pk-btn.phone-channel {
+  display: flex;
+  flex-flow: row nowrap;
+  align-items: center;
   justify-content: flex-start;
+  text-align: left;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  height: auto;
+  padding: calc(7px + var(--source-row-inset, 0px)) 4px;
+  border: 0;
+  border-radius: 9px;
+  box-shadow: none;
+  background: transparent;
+  color: var(--radio-ink);
+  font-size: var(--rd-body);
 }
-/* Match the compact inbox height: the first account's state stays above navigation. */
-@container source-hub (max-height: 280px) {
-  .phone-sources .phone-source-heading { min-height: 26px; padding-bottom: 3px; }
-  .phone-sources.rd-matrix .ap-roster-search { padding-block: 5px; }
-  .ap-screen .phone-sources.rd-matrix .pk-btn.ap-roster-row { padding-block: 5px; }
+.ap-screen .phone-sources.rd-matrix .pk-btn.ap-roster-row.is-selected,
+.ap-screen .phone-sources.rd-matrix .pk-btn:is(.ap-roster-row, .phone-channel, .phone-configured-line, .phone-source-add):enabled:hover {
+  background: var(--source-hover);
+  color: var(--radio-ink);
+}
+.ap-screen .phone-sources .ap-roster-row .ap-roster-brand-box {
+  border-radius: 9px;
+  background: transparent;
+}
+.ap-screen .phone-sources .ap-roster-row .ap-roster-all-icon {
+  color: var(--source-link);
+  background: transparent;
+}
+.phone-sources .ap-roster-row .ap-roster-meta {
+  display: flex;
+  min-width: 0;
+  gap: 1px;
+  line-height: 1.3;
+  text-align: left;
+  white-space: nowrap;
 }
 .phone-sources .ap-roster-row .ap-roster-meta strong {
   font-size: var(--rd-body);
 }
-.phone-sources .ap-roster-row .ap-roster-meta small {
-  color: inherit;
+.phone-sources .ap-roster-row .ap-roster-meta small,
+.phone-sources .phone-account-title small,
+.phone-sources .phone-notifications small,
+.phone-sources .phone-channel small {
+  display: block;
+  font-size: var(--rd-small);
+  line-height: 1.4;
+  font-weight: 450;
+  color: var(--radio-muted);
 }
+.ap-screen .phone-sources.rd-matrix .ap-roster-row .ap-roster-state {
+  padding: 0;
+  color: var(--radio-muted);
+  font-weight: 540;
+  background: transparent;
+}
+.phone-sources .phone-account-title small[data-tone=mint],
+.ap-screen .phone-sources.rd-matrix .ap-roster-row .ap-roster-state.is-connected { color: var(--source-link); }
+.phone-sources .phone-account-title small[data-tone=blush],
+.ap-screen .phone-sources.rd-matrix .ap-roster-row .ap-roster-state.is-error { color: var(--ap-badge-red, var(--blush-text)); }
 .phone-sources .ap-roster-brand-box img {
   width: 100%;
   height: 100%;
   object-fit: cover;
 }
+.ap-screen .phone-sources.rd-matrix .ap-roster-row .ap-roster-state:is(.is-needs_pairing,.is-connecting) { color: var(--ap-approval, var(--radio-muted)); }
+.ap-screen .phone-sources .phone-account-line .pk-icon-btn {
+  background: transparent;
+  border: 0;
+  color: var(--radio-muted);
+}
+.phone-sources .ap-roster-row .rd-count {
+  position: static;
+  flex: none;
+  border: 0;
+  border-radius: 9px;
+}
 .phone-sources .ap-roster-empty {
-  grid-column: 1 / -1;
-  padding: 8px 0;
+  padding: 11px 2px;
   color: var(--radio-muted);
   font-size: var(--rd-small);
+  line-height: 1.55;
+  text-align: left;
 }
 .phone-sources .phone-source-list {
   margin: 0;
@@ -66,34 +189,247 @@
 .phone-sources .phone-source-list li {
   display: flex;
   align-items: center;
-  padding: 9px 6px;
+  padding: 9px 4px;
   gap: 8px;
-  border-bottom: 1px dashed var(--rd-rule);
 }
 .phone-sources .phone-source-list li::before {
   content: "";
   flex: none;
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
-  border: 1px solid var(--radio-muted);
+  background: var(--rd-rule);
 }
-.phone-sources .phone-source-list [data-status="active"]::before {
-  background: var(--radio-online);
-}
-.phone-sources .phone-source-list [data-status="error"]::before {
-  background: var(--radio-alert);
-}
+.phone-sources .phone-source-list [data-status="active"]::before { background: var(--source-link); }
+.phone-sources .phone-source-list [data-status="error"]::before { background: var(--ap-badge-red, var(--blush-text)); }
 .phone-sources .phone-source-list span {
   min-width: 0;
   flex: 1;
-  font-weight: 650;
+  font-weight: 560;
 }
 .phone-sources .phone-source-list small {
   flex: none;
   color: var(--radio-muted);
   font-size: var(--rd-small);
 }
+.phone-sources .phone-notifications {
+  gap: 8px;
+  border-top: 1px solid var(--source-rule);
+  padding: 12px 0;
+}
+.phone-sources .phone-notifications small { margin-top: 3px; }
+.ap-screen .phone-sources .phone-feed-form .pk-input {
+  box-shadow: none;
+  border: 1px solid var(--source-rule);
+}
+.ap-screen .phone-sources .phone-feed-options .pk-btn[aria-pressed=true] {
+  background: var(--source-hover);
+  color: var(--source-link);
+  box-shadow: inset 0 0 0 1px var(--source-link);
+}
+.ap-screen .phone-sources .phone-feed-options .pk-btn:not([aria-pressed=true]) {
+  background: var(--radio-sheet);
+  color: var(--radio-muted);
+  box-shadow: none;
+}
+.ap-screen .phone-sources .phone-feed-options .pk-btn[aria-pressed=false]:enabled:hover {
+  background: var(--source-hover);
+  color: var(--radio-ink);
+}
+.ap-screen .phone-sources .phone-feed-options .pk-btn[aria-pressed=true]:enabled:hover {
+  background: var(--source-hover);
+  color: var(--source-link);
+}
+.ap-screen .phone-sources .phone-feed-form .pk-btn.primary:enabled {
+  background: var(--ap-action, var(--radio-ink));
+  color: var(--ap-on-action, var(--radio-base));
+}
+.phone-sources .phone-source-editor {
+  --ink: var(--radio-ink);
+  --muted: var(--radio-muted);
+  --faint: var(--radio-muted);
+  --surface: var(--radio-base);
+  --surface-2: var(--radio-sheet);
+  --divider: var(--source-rule);
+  --border: var(--source-rule);
+  color: var(--radio-ink);
+  background: var(--radio-base);
+}
+.phone-sources .ap-page-head { background: var(--radio-base); border-color: var(--source-rule); }
+.phone-sources .ap-page-head strong { font-weight: 680; }
+.phone-sources .phone-channel-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 2px 8px;
+}
+.ap-screen .phone-sources .pk-btn.phone-channel {
+  white-space: normal;
+  line-height: 1.35;
+  padding: calc(5px + var(--source-row-inset, 0px)) 5px;
+}
+.phone-sources .phone-channel > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.phone-sources .phone-channel strong { font-weight: 640; }
+.ap-screen .phone-sources .phone-connection-index {
+  padding-top: 9px;
+  gap: 7px;
+}
+.ap-screen .phone-sources .pk-btn.phone-configured-line { padding-block: 4px; }
+.phone-sources .phone-configured-list {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  border-top: 1px solid var(--source-rule);
+  padding-top: 9px;
+  gap: 2px;
+}
+.phone-sources .phone-configured-list > strong {
+  color: var(--radio-muted);
+  font-size: var(--rd-small);
+}
+.phone-sources .phone-account-title {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  flex-direction: column;
+  line-height: 1.35;
+  gap: 1px;
+}
+.phone-sources .phone-account-title strong { font-size: var(--rd-body); font-weight: 640; }
+.phone-sources .phone-connection-body,
+.phone-sources .phone-manage {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  min-width: 0;
+}
+.phone-sources .phone-connection-body > * + .phone-manage,
+.phone-sources .phone-manage + .phone-feishu-binding {
+  border-top: 1px solid var(--source-rule);
+  padding-top: 10px;
+}
+.phone-sources .phone-connection-note,
+.phone-sources .phone-feishu-guide {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font-size: var(--rd-small);
+  color: var(--radio-muted);
+  line-height: 1.6;
+}
+.phone-sources .phone-feishu-guide summary { cursor: pointer; color: var(--source-link); }
+.phone-sources .phone-feishu-guide ol { padding-inline-start: 18px; margin: 0; }
+.phone-sources :is(.phone-manage-actions, .phone-pairing) {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.phone-sources .phone-manage-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.phone-sources .phone-manage-actions > :first-child:nth-last-child(3) { grid-column: 1 / -1; }
+.phone-sources .phone-auth-modes {
+  display: flex;
+  align-items: stretch;
+  padding: 3px;
+  gap: 2px;
+  border-radius: 11px;
+  background: var(--radio-sheet);
+}
+.ap-screen .phone-sources .phone-source-editor .pk-btn {
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  height: auto;
+  min-height: 31px;
+  overflow-wrap: anywhere;
+}
+.ap-screen .phone-sources .phone-auth-modes .pk-btn {
+  flex: 1;
+  gap: 4px;
+  padding: 4px 2px;
+  border: 0;
+  background: transparent;
+  color: var(--radio-muted);
+  font-size: var(--rd-small);
+  font-weight: 540;
+}
+.ap-screen .phone-sources .phone-auth-modes .pk-btn[aria-pressed=true] {
+  color: var(--radio-ink);
+  background: var(--radio-base);
+  font-weight: 690;
+  box-shadow: 0 1px 4px var(--source-rule), inset 0 0 0 1px var(--source-rule);
+}
+.ap-screen .phone-sources .phone-connection-detail .pk-input {
+  min-width: 0;
+  border: 1px solid var(--source-rule);
+  box-shadow: none;
+  background: var(--radio-sheet);
+}
+.ap-screen .phone-sources .phone-connection-detail .pk-input:focus,
+.ap-screen .phone-sources .ap-roster-search .pk-input:focus { box-shadow: inset 0 0 0 1px var(--source-link); }
+.ap-screen .phone-sources .phone-connection-detail .csc-input.is-secret { padding-right: 40px; }
+.ap-screen .phone-sources .phone-connection-detail .pk-btn:is(.primary,.soft) {
+  border: 0;
+  box-shadow: none;
+  background: var(--source-hover);
+  color: var(--source-link);
+}
+.ap-screen .phone-sources .phone-connection-detail .pk-btn.primary {
+  background: var(--ap-action, var(--radio-ink));
+  color: var(--ap-on-action, var(--radio-base));
+}
+.ap-screen .phone-sources .phone-connection-detail .pk-btn:is(.primary,.ghost,.soft):disabled {
+  background: var(--radio-sheet);
+  border: 1px solid var(--source-rule);
+  color: var(--radio-muted);
+  opacity: .77;
+}
+.phone-connection-detail :is(.stack, .row, .v3-asst-conn-form, .csc-card, .fbb-card) {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.phone-connection-detail :is(.row, .csc-field-head, .csc-qr-stage, .fbb-qr-stage) { flex-wrap: wrap; }
+.phone-connection-detail :is(.v3-asst-conn-form, .v3-social-qr-center, .csc-card, .csc-qr-stage, .csc-qa-stage, .csc-perms, .csc-perm-chip, .fbb-card.is-compact) {
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+.phone-connection-detail .phone-credential { gap: 4px; }
+.phone-connection-detail .csc-quick-access { border: 0; padding: 0; margin: 0; min-width: 0; }
+.phone-connection-detail .csc-input { text-overflow: ellipsis; }
+.phone-connection-detail .csc-perms { gap: 2px 6px; }
+.phone-connection-detail .csc-card .phone-auth-modes { order: -1; }
+.phone-connection-detail .csc-qa-discover-row { flex-direction: column; align-items: stretch; }
+.phone-connection-detail .csc-qa-presets .csc-qa-preset-chip { font-size: var(--rd-small); }
+.phone-connection-detail .v3-social-qr-center { gap: 8px; }
+.phone-connection-detail .v3-social-qr-frame {
+  box-sizing: border-box;
+  max-width: 100%;
+  aspect-ratio: 1;
+  height: auto;
+}
+.phone-connection-detail .v3-social-qr-frame img { width: 100%; height: auto; }
+@container source-hub (max-height: 480px) {
+  .ap-screen .phone-sources .pk-btn.phone-channel { padding-block: calc(4px + var(--source-row-inset, 0px)); }
+  .ap-screen .phone-sources.rd-matrix .pk-btn.ap-roster-row { padding-block: calc(5px + var(--source-row-inset, 0px)); }
+  .ap-screen .phone-sources .phone-source-editor .pk-input { height: 34px; min-height: 34px; padding-block: 5px; }
+  .phone-sources .phone-connection-body { gap: 7px; }
+  .phone-connection-detail .v3-asst-conn-form { gap: 6px; }
+  .ap-screen .phone-sources .phone-feed-editor { gap: 6px; }
+  .ap-screen .phone-sources .phone-feed-form { gap: 5px; }
+  .ap-screen .phone-sources .phone-feed-form .phone-feed-options + .phone-feed-options { margin-bottom: 6px; }
+}
+@container source-hub (max-width: 265px) {
+  .ap-screen .phone-sources .pk-btn.phone-channel { gap: 4px; padding-inline: 2px; font-size: var(--rd-small); }
+  .phone-sources .phone-auth-modes .pk-btn svg { display: none; }
+}
+
 .phone-brief .phone-brief-copy {
   padding: 12px;
   background: var(--radio-sheet);
@@ -118,91 +454,4 @@
   border-top: 1px dashed var(--rd-rule);
   line-height: 1.7;
   white-space: pre-wrap;
-}
-
-
-/* Setup replaces only the in-phone scrollport. Keep the source list mounted for a lossless return. */
-.phone-sources > .ap-page-scroll[hidden] { display: none; }
-.ap-screen .phone-sources .phone-source-add.pk-btn {
-  width: 100%;
-  height: auto;
-  min-height: 32px;
-  margin-top: 10px;
-  gap: 5px;
-  padding: 5px;
-  border: 1px dashed var(--radio-muted);
-  font-size: var(--rd-body);
-  font-weight: 600;
-}
-.phone-sources .phone-source-editor {
-  color: var(--radio-ink);
-  background: var(--radio-base);
-}
-.phone-source-editor .v3-asst-inline-page {
-  --ink: var(--radio-ink);
-  --muted: var(--radio-muted);
-  --faint: var(--radio-muted);
-  --surface: var(--radio-sheet);
-  --surface-2: var(--radio-base);
-  --divider: var(--rd-rule);
-  --border: var(--rd-rule);
-  min-width: 0;
-  padding: 10px;
-  font-size: var(--rd-body);
-  gap: 10px;
-  overflow-wrap: anywhere;
-  scrollbar-width: thin;
-}
-.phone-source-editor .v3-asst-inline-page :is(.stack,.row,.v3-asst-preset-row,.v3-asst-conn-form) {
-  min-width: 0;
-  max-width: 100%;
-}
-.phone-source-editor .v3-asst-inline-page :is(.row,.v3-asst-preset-row,.v3-social-guide-box) {
-  flex-wrap: wrap;
-}
-.phone-source-editor .v3-asst-preset-row > .row:first-child { flex-basis: 100% !important; }
-.phone-source-editor .v3-asst-inline-page :is(.v3-asst-preset-row,.v3-asst-conn-form,.v3-social-guide-box,.v3-social-qr-center) {
-  padding: 8px;
-  border-radius: var(--r-xs);
-}
-.phone-source-editor .v3-asst-inline-page :is(label,input,.pk-btn,.v3-social-detail-hero > div) {
-  min-width: 0;
-  max-width: 100%;
-}
-.phone-source-editor .v3-asst-inline-page .pk-btn { white-space: normal; height: auto; min-height: 30px; }
-.phone-source-editor .v3-social-qr-frame {
-  max-width: 100%;
-  aspect-ratio: 1;
-  height: auto;
-}
-.phone-source-editor .v3-social-qr-frame img { width: 100%; height: auto; }
-.ap-screen .phone-source-editor .v3-social-platform-row {
-  padding: 8px;
-  gap: 7px;
-  border-radius: var(--r-xs);
-  font-size: var(--rd-body);
-  background: var(--radio-sheet);
-  color: var(--radio-ink);
-}
-.phone-source-editor .v3-social-platform-name { font-size: var(--rd-body); }
-.phone-source-editor :is(.v3-social-platform-sub,.v3-social-platform-right) { font-size: var(--rd-small); }
-.phone-source-editor .v3-social-mode-tab {
-  min-width: 0;
-  gap: 4px;
-  padding-inline: 3px;
-  font-size: var(--rd-small);
-}
-.phone-source-editor .v3-social-mode-tab[aria-selected="true"] {
-  background: var(--radio-ink);
-  color: var(--radio-sheet);
-}
-.ap-screen .rd-panel .phone-source-editor .pk-btn[aria-pressed="false"]:not(:hover) {
-  background: var(--radio-sheet);
-  color: var(--radio-ink);
-  border: 1px solid var(--rd-rule);
-  box-shadow: none;
-  font-weight: 600;
-}
-@container source-hub (max-width: 280px) {
-  .phone-source-editor .v3-social-mode-tab > svg { display: none; }
 }

@@ -3,10 +3,9 @@ import { Activity, ChevronRight, MessagesSquare, Plus, Users } from "lucide-reac
 import { loadProjectBotOverview, projectBotStore } from "../lib/projectBotClient";
 import { defaultBotAvatarIdForRole } from "../lib/botAvatars";
 import { botCollaborationStore, openBotActivityPanel } from "../lib/botCollaborationClient";
-import { summarizeBotDirectTopics } from "../lib/botLifecycle";
 import { BotAvatarImg } from "./BotTeamRosterSection";
 import { CollabIdentity } from "./CollabBotConfigPanel";
-import { createIndependentBot } from "./collabBotClient";
+import { buildUniqueTopicMenuLabels, createIndependentBot } from "./collabBotClient";
 import { PocketButton, PocketIconButton, PocketInput, PocketModal } from "./PocketUI";
 import { PocketArrival, PocketMotionScope } from "./PocketMotion";
 
@@ -17,7 +16,7 @@ export function CollabRosterButton({ onClick }: { onClick: () => void }) {
 }
 
 export function CollabBotRoster({ close, enter, create = false }: {
-  close: () => void; enter: (id: string) => void; create?: boolean;
+  close: () => void; enter: (id: string, roomId?: string) => void; create?: boolean;
 }) {
   const bots = projectBotStore.use(s => s.overview?.projects);
   const rooms = botCollaborationStore.use(s => s.rooms);
@@ -30,13 +29,14 @@ export function CollabBotRoster({ close, enter, create = false }: {
   const filteredBots = useMemo(() => {
     const list = bots ?? [];
     const q = query.trim().toLowerCase();
-    if (!q) return list;
-    return list.filter(({ bot }) => {
-      if (bot.name.toLowerCase().includes(q)) return true;
-      if ((bot.specialty ?? "").toLowerCase().includes(q)) return true;
-      if ((bot.spaceName ?? "").toLowerCase().includes(q)) return true;
-      const summary = summarizeBotDirectTopics(bot.projectId, rooms);
-      return summary.topicNames.some(topic => topic.toLowerCase().includes(q));
+    return list.flatMap(({ bot }) => {
+      const hits: { bot: typeof bot; topic?: string; roomId?: string }[] = [];
+      if (!q || [bot.name, bot.specialty, bot.spaceName].some(text => text?.toLowerCase().includes(q))) hits.push({ bot });
+      if (q) {
+        const topics = rooms.filter(r => r.kind === "direct" && r.directBotId === bot.projectId && r.topicName?.toLowerCase().includes(q));
+        for (const topic of buildUniqueTopicMenuLabels(topics)) hits.push({ bot, topic: topic.displayLabel, roomId: topic.roomId });
+      }
+      return hits;
     });
   }, [bots, query, rooms]);
   const root = useRef<HTMLDivElement>(null);
@@ -78,10 +78,10 @@ export function CollabBotRoster({ close, enter, create = false }: {
       <div ref={root} className="cb-scroll cb-fields">
         {creating ? <CollabIdentity {...draft} change={fields => setDraft(old => ({ ...old, ...fields }))} />
           : bots?.length ? (
-            filteredBots.length ? filteredBots.map(({ bot }) => <PocketArrival interactive key={bot.projectId}>
-              <PocketButton variant="ghost" className="cb-member" onClick={() => enter(bot.projectId)}>
+            filteredBots.length ? filteredBots.map(({ bot, topic, roomId }) => <PocketArrival interactive key={bot.projectId + ":" + (roomId ?? "")}>
+              <PocketButton variant="ghost" className="cb-member" onClick={() => enter(bot.projectId, roomId)}>
                 <BotAvatarImg bot={bot} size={36} />
-                <span><strong>{bot.name}</strong><small>{bot.specialty || bot.spaceName || "协作助理"}</small></span>
+                <span><strong>{bot.name}</strong><small>{topic ? "话题 · " + topic : bot.specialty || bot.spaceName || "协作助理"}</small></span>
                 <ChevronRight size={16} />
               </PocketButton>
             </PocketArrival>) : <small>没有匹配的协作助理</small>

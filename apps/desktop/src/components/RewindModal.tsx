@@ -2,8 +2,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, GitBranch, History, Info, RotateCcw, Search, Terminal, Undo2 } from "lucide-react";
 import {
   buildRewindReplayPrompt,
+  captureRewindTarget,
+  createRewindGuard,
+  type RewindTarget,
   extractRewindTurns,
   rewindSelection,
+  rewindUndoBlocked,
   getRewindCapabilityInfo,
   isKnownAgentHarness,
   type Agent,
@@ -29,6 +33,7 @@ export interface RewindModalProps {
   agyVersion?: string;
   turns: RewindTurnOption[];
   initialEventId?: string | null;
+  initialTarget?: RewindTarget | null;
   initialQuery?: string;
   isTurnBusy: boolean;
   onRewindComplete: (result: {
@@ -53,8 +58,9 @@ export function RewindModal({
   onOpenChange,
   agent,
   agyVersion,
-  turns,
+  turns: liveTurns,
   initialEventId,
+  initialTarget,
   initialQuery = "",
   isTurnBusy,
   onRewindComplete,
@@ -62,7 +68,10 @@ export function RewindModal({
 }: RewindModalProps) {
   const toast = useToast();
   const capInfo = useMemo(() => getRewindCapabilityInfo(agent.harness, agyVersion), [agent.harness, agyVersion]);
-  const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
+  const [target, setTarget] = useState<RewindTarget | null>(null);
+  const [guard] = useState(createRewindGuard);
+  const turns = guard.turns(liveTurns);
+  useEffect(() => () => guard.drop(), [guard]);
   const [searchQuery, setSearchQuery] = useState("");
   const [includePriorContext, setIncludePriorContext] = useState(false);
   const [submitting, setSubmitting] = useState<RewindMode | null>(null);
@@ -80,29 +89,33 @@ export function RewindModal({
     }
     if (wasOpenRef.current) return;
     wasOpenRef.current = true;
-    const latestList = latestTurns.current;
-    if (initialEventId && latestList.some((t) => t.eventId === initialEventId)) {
-      setSelectedEventId(initialEventId);
-    } else {
-      setSelectedEventId(latestList.at(-1)?.eventId ?? null);
-    }
+    setTarget(initialTarget ?? captureRewindTarget(agent, latestTurns.current, initialEventId, initialQuery));
     setSearchQuery(initialQuery);
     setIncludePriorContext(false);
     setSubmitting(null);
-  }, [initialEventId, initialQuery, open]);
+  }, [agent, initialEventId, initialQuery, initialTarget, open]);
 
-  const { visible: filteredTurns, selected: selectedTurn, priorCount: priorTurnCount, stepsBack, noMatch } = useMemo(
-    () => rewindSelection(turns, searchQuery, selectedEventId), [turns, searchQuery, selectedEventId],
-  );
+  const visible = useMemo(() => rewindSelection(turns, searchQuery, target?.eventId ?? null), [turns, searchQuery, target]);
+  const { visible: filteredTurns, selected: selectedTurn, priorCount: priorTurnCount, stepsBack, noMatch, reason, ownerChanged } =
+    guard.review(open, target, agent, turns, visible);
   const canReset = isKnownAgentHarness(agent.harness) && !noMatch;
+  const undoBlocked = rewindUndoBlocked(turns.length, priorTurnCount, capInfo.supportsUndoSteps);
+  const choose = (eventId: string) => {
+    if (guard.busy || ownerChanged) return;
+    setTarget(captureRewindTarget(agent, turns, eventId));
+    setIncludePriorContext(false);
+  };
+  const updateQuery = (query: string) => {
+    if (guard.busy || ownerChanged) return;
+    setSearchQuery(query);
+    const next = rewindSelection(turns, query, target?.eventId ?? null).selected;
+    if (!reason && next) choose(next.eventId);
+  };
 
   const runContextResetReplay = async () => {
-    if (!canReset || isTurnBusy || submitting) return;
+    if (!canReset || !selectedTurn || isTurnBusy || submitting || !guard.begin(target, turns)) return;
     setSubmitting("context_reset_replay");
-    const replayText = selectedTurn
-      ? buildRewindReplayPrompt(turns, selectedTurn.eventId, includePriorContext && priorTurnCount > 0)
-      : undefined;
-    const localReplayText = selectedTurn ? (replayText ?? selectedTurn.text) : undefined;
+    const localReplayText = buildRewindReplayPrompt(turns, selectedTurn.eventId, includePriorContext && priorTurnCount > 0);
     try {
       const res = await rpcCall(
         agent.deviceId,
@@ -112,31 +125,28 @@ export function RewindModal({
           mode: "context_reset_replay",
           ...(agent.sessionKey ? { expectedSessionKey: agent.sessionKey } : {}),
           ...(typeof agent.programPid === "number" && agent.programPid > 0 ? { expectedProgramPid: agent.programPid } : {}),
-          ...(selectedTurn ? { messageText: localReplayText, targetEventId: selectedTurn.eventId } : {}),
+          messageText: localReplayText, targetEventId: selectedTurn.eventId,
         },
         15_000,
       );
+      if (!guard.accepts(target)) return;
       onOpenChange(false);
       onRewindComplete({
         mode: "context_reset_replay",
-        restoredText: localReplayText ?? res.restoredText,
+        restoredText: localReplayText,
         command: res.command ?? capInfo.resetCommand,
         boundaryTs: res.boundaryTs ?? Date.now(),
       });
-      toast(
-        selectedTurn
-          ? `已重置上下文（${res.command ?? capInfo.resetCommand}），${includePriorContext && priorTurnCount > 0 ? "含前文摘要已" : "原消息已"}放回输入框`
-          : `已重置上下文（${res.command ?? capInfo.resetCommand}）`,
-      );
+      toast(`已重置上下文（${res.command ?? capInfo.resetCommand}），${includePriorContext && priorTurnCount > 0 ? "含前文摘要已" : "原消息已"}放回输入框`);
     } catch (err) {
       toast((err as Error)?.message || "回退会话失败", true);
     } finally {
-      setSubmitting(null);
+      if (guard.finish(target)) setSubmitting(null);
     }
   };
 
   const runNativeMode = async (mode: "native_tui" | "native_tree" | "native_undo" | "native_restore") => {
-    if (isTurnBusy || submitting || (mode === "native_undo" && noMatch)) return;
+    if (isTurnBusy || submitting || noMatch || (mode === "native_undo" && undoBlocked) || !guard.begin(target, turns)) return;
     setSubmitting(mode);
     try {
       const res = await rpcCall(
@@ -152,6 +162,7 @@ export function RewindModal({
         },
         15_000,
       );
+      if (!guard.accepts(target)) return;
       onOpenChange(false);
       if (mode !== "native_undo" || res.panelState === "interactive_open") {
         onSwitchToTerminal?.();
@@ -165,7 +176,7 @@ export function RewindModal({
     } catch (err) {
       toast((err as Error)?.message || "执行原生回退命令失败", true);
     } finally {
-      setSubmitting(null);
+      if (guard.finish(target)) setSubmitting(null);
     }
   };
 
@@ -173,7 +184,7 @@ export function RewindModal({
     <PocketModal
       open={open}
       onOpenChange={(next) => {
-        if (!next && submitting === null) onOpenChange(false);
+        if (!next && !guard.busy) onOpenChange(false);
       }}
       title="历史消息"
       subtitle={agent.harness}
@@ -188,6 +199,7 @@ export function RewindModal({
           </div>
         </div>
 
+        {reason && <div role="alert" className="rwm-busy-warn"><AlertTriangle size={14} /><span>{reason}</span></div>}
         {isTurnBusy ? (
           <div className="rwm-busy-warn" role="alert">
             <AlertTriangle size={14} />
@@ -200,7 +212,8 @@ export function RewindModal({
             <Search size={13} className="rwm-search-ic" />
             <PocketInput
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+              disabled={submitting !== null || ownerChanged}
+              onChange={(e) => updateQuery(e.target.value)}
               placeholder={`搜索全部 ${turns.length} 条历史用户消息（支持关键字或 #轮次）`}
             />
           </div>
@@ -217,7 +230,8 @@ export function RewindModal({
                   role="option"
                   aria-selected={active}
                   className={`rwm-turn${active ? " is-selected" : ""}`}
-                  onClick={() => setSelectedEventId(turn.eventId)}
+                  disabled={submitting !== null || ownerChanged}
+                  onClick={() => choose(turn.eventId)}
                 >
                   <div className="rwm-turn-head">
                     <span className="rwm-turn-idx mono">第 {turn.turnIndex} 轮用户消息</span>
@@ -239,7 +253,8 @@ export function RewindModal({
             <label className="row" style={{ gap: 8, cursor: "pointer", fontSize: "calc(12.5px * var(--ts, 1))" }}>
               <PocketCheckbox
                 checked={includePriorContext}
-                onCheckedChange={setIncludePriorContext}
+                disabled={submitting !== null}
+                onCheckedChange={(next) => { if (!guard.busy) setIncludePriorContext(next); }}
                 ariaLabel={`重置上下文时附带前 ${Math.min(6, priorTurnCount)} 轮简要背景摘要`}
               />
               <span>重置时附上前 {Math.min(6, priorTurnCount)} 轮摘要</span>
@@ -253,7 +268,7 @@ export function RewindModal({
               <PocketButton
                 size="sm"
                 variant="soft"
-                disabled={isTurnBusy || submitting !== null}
+                disabled={isTurnBusy || submitting !== null || noMatch}
                 onClick={() => void runNativeMode("native_tui")}
               >
                 <Terminal size={13} />
@@ -264,7 +279,7 @@ export function RewindModal({
               <PocketButton
                 size="sm"
                 variant="soft"
-                disabled={isTurnBusy || submitting !== null}
+                disabled={isTurnBusy || submitting !== null || noMatch}
                 onClick={() => void runNativeMode("native_tree")}
               >
                 <GitBranch size={13} />
@@ -275,16 +290,16 @@ export function RewindModal({
               <PocketButton
                 size="sm"
                 variant="soft"
-                disabled={isTurnBusy || submitting !== null}
+                disabled={isTurnBusy || submitting !== null || noMatch || Boolean(undoBlocked)}
                 onClick={() => void runNativeMode("native_undo")}
               >
                 <Undo2 size={13} />
                 <span>
-                  {submitting === "native_undo"
+                  {undoBlocked ?? (submitting === "native_undo"
                     ? "撤销中…"
                     : capInfo.supportsUndoSteps && stepsBack > 1
                       ? `原生 /undo ${stepsBack}`
-                      : `原生 ${capInfo.undoCommand}`}
+                      : `原生 ${capInfo.undoCommand}`)}
                 </span>
               </PocketButton>
             ) : null}
@@ -292,7 +307,7 @@ export function RewindModal({
               <PocketButton
                 size="sm"
                 variant="soft"
-                disabled={isTurnBusy || submitting !== null}
+                disabled={isTurnBusy || submitting !== null || noMatch}
                 onClick={() => void runNativeMode("native_restore")}
               >
                 <History size={13} />
@@ -306,18 +321,18 @@ export function RewindModal({
               size="sm"
               variant="ghost"
               disabled={submitting !== null}
-              onClick={() => onOpenChange(false)}
+              onClick={() => { if (!guard.busy) onOpenChange(false); }}
             >
               取消
             </PocketButton>
             {canReset && (
-              <PocketButton size="sm" variant="soft" disabled={isTurnBusy || submitting !== null} onClick={() => void runContextResetReplay()}>
+              <PocketButton size="sm" variant="soft" disabled={isTurnBusy || submitting !== null || noMatch} onClick={() => void runContextResetReplay()}>
                 <RotateCcw size={13} />
                 {submitting === "context_reset_replay" ? "正在重置…" : `重置对话 ${capInfo.resetCommand}`}
               </PocketButton>
             )}
             <PocketButton size="sm" variant="primary" disabled={!selectedTurn || submitting !== null} onClick={() => {
-              if (!selectedTurn) return;
+              if (!selectedTurn || !guard.ready(target)) return;
               onOpenChange(false);
               onRewindComplete({mode: "draft", restoredText: selectedTurn.text});
             }}>仅带回文字</PocketButton>

@@ -1592,6 +1592,9 @@ async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> 
 
 export interface BrowserRect { x: number; y: number; width: number; height: number }
 
+export async function browserPanelIds(): Promise<Set<string>> {
+  return new Set(isTauri() ? (await call<{ id: string }[]>("browser_list")).map((p) => p.id) : []);
+}
 export async function browserPanelZoom(id: string): Promise<number> {
   const panels = isTauri() ? await call<{id: string; zoom: number}[]>("browser_list") : [];
   return panels.find((p) => p.id === id)?.zoom ?? 1;

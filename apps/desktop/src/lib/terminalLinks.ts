@@ -1,4 +1,27 @@
 import { looksLikeClickableFilePath, splitFileLineSuffix } from "./openFileTarget";
+import { findRemoteAddresses, normalizeRemoteAddress } from "./remoteLinkRouter";
+
+export type TerminalLinkOrigin = "local" | "remote" | "unknown";
+export type TerminalLinkKind = "local-web" | "remote-web" | "external" | "file" | "blocked";
+
+export function terminalLinkOrigin(
+  agent: { deviceId: string; key: string },
+  localDeviceId: string | null,
+): TerminalLinkOrigin {
+  if (!agent.deviceId?.trim() || !agent.key?.trim()) return "unknown";
+  return agent.deviceId === localDeviceId ? "local" : "remote";
+}
+
+/** OSC 8 can supply arbitrary URIs, not just the tokens found in screen text. */
+export function classifyTerminalLink(text: string, origin: TerminalLinkOrigin): TerminalLinkKind {
+  if (!text || /[\u0000-\u001f\u007f]/.test(text) || origin === "unknown") return "blocked";
+  if (/^https?:\/\//i.test(text)) return origin === "local" ? "local-web" : "remote-web";
+  if (/^(?:mailto|tel):/i.test(text)) return origin === "local" ? "external" : "blocked";
+  if (origin === "remote" && normalizeRemoteAddress(text)) return "remote-web";
+  if (/^file:\/\//i.test(text) || /^[A-Za-z]:[\\/]/.test(text)) return "file";
+  if (/^[A-Za-z][A-Za-z\d.+-]*:/.test(text) && !splitFileLineSuffix(text).suffix) return "blocked";
+  return "file";
+}
 
 export interface TerminalBufferCellLike {
   getChars(): string;
@@ -27,6 +50,8 @@ export interface DetectedTerminalLink {
   text: string;
   range: TerminalBufferRange;
 }
+
+export type TerminalOscLink = Pick<DetectedTerminalLink, "text" | "range">;
 
 interface CharCellCoord {
   row: number;
@@ -134,23 +159,30 @@ function rangeFromSpan(coords: CharCellCoord[], charStart: number, charEnd: numb
   };
 }
 
-function extractLinksFromParagraph(para: LogicalParagraph): DetectedTerminalLink[] {
+function extractLinksFromParagraph(para: LogicalParagraph, origin: TerminalLinkOrigin): DetectedTerminalLink[] {
   const out: DetectedTerminalLink[] = [];
   const usedSpans: Array<[number, number]> = [];
   const { text, coords } = para;
   if (!text) return out;
 
-  URL_RE.lastIndex = 0;
-  let m: RegExpExecArray | null;
-  while ((m = URL_RE.exec(text)) !== null) {
-    const clean = trimUrlCandidate(m[0]);
-    if (!clean || clean.length <= "https://".length) continue;
-    const start = m.index;
-    const end = start + clean.length;
+  const pushUrl = (start: number, end: number, raw: string) => {
     const range = rangeFromSpan(coords, start, end);
-    if (!range) continue;
-    out.push({ kind: "url", text: clean, range });
+    if (!range) return;
+    out.push({ kind: "url", text: raw, range });
     usedSpans.push([start, end]);
+  };
+  let m: RegExpExecArray | null;
+  if (origin === "remote") {
+    // Preserve the visible address (including bare ports) for selection and copy.
+    // Claim it before tokenizing files so a preview URL never becomes a media path.
+    for (const { start, end, raw } of findRemoteAddresses(text)) pushUrl(start, end, raw);
+  } else {
+    URL_RE.lastIndex = 0;
+    while ((m = URL_RE.exec(text)) !== null) {
+      const clean = trimUrlCandidate(m[0]);
+      if (!clean || clean.length <= "https://".length) continue;
+      pushUrl(m.index, m.index + clean.length, clean);
+    }
   }
 
   const overlapsUrl = (s: number, e: number) => usedSpans.some(([us, ue]) => s < ue && e > us);
@@ -188,10 +220,11 @@ function extractLinksFromParagraph(para: LogicalParagraph): DetectedTerminalLink
 export function findTerminalLinksForBufferLine(
   buf: TerminalBufferLike,
   bufferLineNumber: number,
+  origin: TerminalLinkOrigin = "local",
 ): DetectedTerminalLink[] {
   const para = collectLogicalParagraph(buf, bufferLineNumber - 1);
   if (!para) return [];
-  return extractLinksFromParagraph(para).filter(
+  return extractLinksFromParagraph(para, origin).filter(
     (link) => link.range.start.y <= bufferLineNumber && link.range.end.y >= bufferLineNumber,
   );
 }
@@ -208,10 +241,18 @@ export function findLinkAtCell(
   buf: TerminalBufferLike,
   absRow0: number,
   col0: number,
+  origin: TerminalLinkOrigin = "local",
+  osc?: TerminalOscLink | null,
 ): DetectedTerminalLink | null {
   const row1 = absRow0 + 1;
   const col1 = col0 + 1;
-  const links = findTerminalLinksForBufferLine(buf, row1);
+  // The visible OSC label can itself look like a different URL. A stale hover on
+  // another cell must never become the destination of a modified click.
+  if (osc && cellInsideRange(osc.range, row1, col1)) {
+    const kind = classifyTerminalLink(osc.text, origin);
+    return kind === "blocked" ? null : { ...osc, kind: kind === "file" ? "file" : "url" };
+  }
+  const links = findTerminalLinksForBufferLine(buf, row1, origin);
   return links.find((l) => cellInsideRange(l.range, row1, col1)) ?? null;
 }
 
@@ -223,8 +264,9 @@ export function findWordSelectionAtCell(
   absRow0: number,
   col0: number,
   cols: number,
+  origin: TerminalLinkOrigin = "local",
 ): { col: number; row: number; length: number } | null {
-  const link = findLinkAtCell(buf, absRow0, col0);
+  const link = findLinkAtCell(buf, absRow0, col0, origin);
   if (link) {
     const startCol = Math.max(0, link.range.start.x - 1);
     const startRow = link.range.start.y - 1;
@@ -308,6 +350,7 @@ export function resolveBareTerminalFileLink(
   rawTarget: string,
   fromRow0?: number,
   maxLookbackLines = 400,
+  origin: TerminalLinkOrigin = "local",
 ): string {
   const trimmed = rawTarget.trim();
   if (!trimmed) return rawTarget;
@@ -333,7 +376,7 @@ export function resolveBareTerminalFileLink(
       row -= 1;
       continue;
     }
-    const links = extractLinksFromParagraph(para);
+    const links = extractLinksFromParagraph(para, origin);
     for (let i = links.length - 1; i >= 0; i--) {
       const item = links[i]!;
       if (item.kind !== "file") continue;
