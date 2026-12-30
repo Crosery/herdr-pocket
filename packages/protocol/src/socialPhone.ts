@@ -5,6 +5,7 @@
  * owner<->assistant chat timeline, model context, and long-term associative memory unless the
  * owner explicitly confirms promoting a specific excerpt.
  */
+import { normalizeOriginChannel } from "./assistantTriage.ts";
 import type { AssistantConnectorLiveState } from "./index.ts";
 
 export const SOCIAL_PHONE_PROTOCOL_VERSION = 1 as const;
@@ -149,6 +150,8 @@ export interface SocialPhoneThread {
   lastMessageAt: number;
   updatedAt: number;
   messages: SocialPhoneMessage[];
+  /** Oldest message in this page, only when a previous page exists. */
+  beforeMessageId?: string;
   pendingApproval?: SocialPhoneApproval;
 }
 
@@ -209,11 +212,20 @@ export interface SocialPhoneStateResponse {
   assistants: SocialPhoneAssistantIdentity[];
   accounts: SocialPhoneAccount[];
   threads: SocialPhoneThread[];
+  /** Per-assistant continuations, including assistants missing from this page. */
+  nextThreadPages?: SocialPhoneThreadCursor[];
   approvals: SocialPhoneApproval[];
   recentActivity: SocialPhoneActivityEvent[];
   onlineChannelCount: number;
   generatedAt: number;
 }
+
+export interface SocialPhoneThreadCursor {
+  assistantId: string;
+  before?: { at: number; id: string };
+}
+
+export { collectSocialPhonePages, visiblePhoneMessageIds, readPhoneHistoryPage, PhoneHistoryPager } from "./socialPhonePaging.ts";
 
 const CHANNEL_LABELS: Readonly<Record<SocialPhoneChannel, string>> = {
   feishu: "飞书",
@@ -225,6 +237,23 @@ const CHANNEL_LABELS: Readonly<Record<SocialPhoneChannel, string>> = {
 
 export function isSocialPhoneChannel(value: unknown): value is SocialPhoneChannel {
   return value === "feishu" || value === "wechat" || value === "qq" || value === "dingtalk" || value === "wecom";
+}
+
+/** Conversation provenance, not the channel(s) that a first-party notice happened to reach. */
+export function isPhoneConversationChannel(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  // Older connector kinds can occur in disk caches even when no current reply bridge exists.
+  const id = value.trim().toLowerCase();
+  if (["discord", "email", "e-mail", "mail", "电子邮件", "邮件", "邮箱", "webhook"].includes(id)) return true;
+  const channel = normalizeOriginChannel(id);
+  return isSocialPhoneChannel(channel) || channel === "tea" || channel === "slack" || channel === "telegram";
+}
+
+/** Safe on older cache records, including notices whose origin was only stored on the nested notice. */
+export function isPhoneConversationItem(item: unknown): boolean {
+  if (!item || typeof item !== "object") return false;
+  const record = item as { origin?: { channel?: unknown }; notice?: { origin?: { channel?: unknown } } };
+  return isPhoneConversationChannel(record.origin?.channel) || isPhoneConversationChannel(record.notice?.origin?.channel);
 }
 
 export function socialPhoneChannelLabel(channel: SocialPhoneChannel): string {

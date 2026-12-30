@@ -28,8 +28,8 @@ export const ASSISTANT_QUEUE_LIMITS = {
   maxBodyBytes: 64 * 1024,
   /** Maximum UTF-8 serialized JSON size for optional `meta` payloads (8 KiB). */
   maxMetaBytes: 8 * 1024,
-  /** Maximum characters per queued message body (aligned with chat input limit). */
-  maxTextChars: 4_000,
+  /** Maximum characters per user message body (single source of truth across Relay/Desktop/Mobile; 16k CJK chars = 48 KiB UTF-8 + 8 KiB meta fits inside 64 KiB queue cap without truncating normal owner prompts). */
+  maxTextChars: 16_000,
   /** Maximum channel identifier length. */
   maxChannelLen: 128,
   /** Maximum `saveHash` idempotency key length. */

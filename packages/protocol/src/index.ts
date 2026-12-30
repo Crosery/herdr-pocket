@@ -1,4 +1,4 @@
-import type { SpaceInfo } from "./workspaceImport.ts";
+import type { SpaceInfo } from "./workspaceImport.ts"; import { computeFencedLineMask, isOsAbsoluteRootPath, stripNonCodeInlineImageTags } from "./agentDeliveryFence.ts";
 import type { AssistantStopReason, Reminder } from "./assistantWorkspace.ts";
 export * from "./workspaceImport.ts";
 export * from "./firstConversation.ts";
@@ -215,6 +215,11 @@ export interface Agent {
   name?: string;
   /** "space / tab" location in the herdr GUI, with the names the desktop app shows. */
   where?: string;
+  /** Authoritative stable space id on the host (never guessed from `where`); optional for older hosts. */ spaceId?: string;
+  /** Authoritative space display name on the host (never guessed from `where`); optional for older hosts. */ spaceName?: string;
+  /** Authoritative stable tab id on the host (never guessed from `where`); optional for older hosts. */ tabId?: string;
+  /** Authoritative terminal creation timestamp (ms) from hostd (`hc.created_ms`); immutable per terminal generation. */ terminalCreatedMs?: number;
+  /** Authoritative terminal root process PID from hostd (`hc.pid`); immutable per terminal process generation. */ terminalPid?: number;
   cwd?: string;
   status: AgentStatus;
   /** Underlying terminal is still in finished `done` state even after `herdr.seen` lowers `status` to `"idle"`. */ lastTurnDone?: boolean;
@@ -572,7 +577,7 @@ export function parseAgentKey(key: string): { deviceId: string; source: AgentSou
 
 export type EventBody =
   /** `injected`: harness-added blocks stripped from the text, shown folded. */
-  | { kind: "user_message"; text: string; synthetic?: boolean; injected?: string }
+  | { kind: "user_message"; text: string; synthetic?: boolean; injected?: string; attachments?: readonly string[] }
   | { kind: "assistant_message"; text: string; model?: string }
   | { kind: "reasoning"; text: string }
   | { kind: "tool_call"; call_id: string; name: string; input: unknown }
@@ -650,43 +655,40 @@ const KNOWN_FILE_EXT_IN_LINE_RE =
   /\.(?:png|jpe?g|gif|webp|bmp|avif|svg|pdf|txt|md|json|ya?ml|toml|xml|csv|html?|css|scss|jsx?|tsx?|mjs|cjs|py|rs|go|java|kt|swift|rb|php|sh|zsh|bash|zip|tar|gz|mp4|mov|mp3|wav|m4a|docx?|xlsx?|pptx?|log|sql)(?=[^a-zA-Z0-9._-]|$)/gi;
 const ENDS_WITH_FILE_EXT_RE = /\.[a-zA-Z0-9]{1,10}$/;
 
-function unwrapAttachedPath(line: string): { path: string; quoted: boolean } {
+function unwrapAttachedPath(line: string): { path: string; quoted: boolean; atPrefixed: boolean } {
   let s = line.trim();
-  if (s.startsWith("@")) s = s.slice(1).trim();
+  const atPrefixed = s.startsWith("@");
+  if (atPrefixed) s = s.slice(1).trim();
   const quoted =
     s.length >= 2 &&
     ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")));
-  if (quoted) {
-    s = s.slice(1, -1).trim();
-  }
-  return { path: s, quoted };
+  if (quoted) s = s.slice(1, -1).trim();
+  return { path: s, quoted, atPrefixed };
 }
 
 export function isAttachedPathLine(line: string): boolean {
-  const { path: s, quoted } = unwrapAttachedPath(line);
+  const { path: s, quoted, atPrefixed } = unwrapAttachedPath(line);
   if (!s || ATTACHED_PATH_REJECT.test(s) || !ATTACHED_PATH_CORE.test(s)) return false;
   if (!quoted && ATTACHED_PATH_UNQUOTED_PUNCT.test(s)) return false;
 
-  // Reject lines where a file path with a known extension is followed by additional prose or another path
-  // (e.g. `/path/image-10.png 请检查...`, `/path/image-12.png这里有误`, `/a.png /b.png`).
+  // Reject lines where a file path with a known extension is followed by additional prose or another path.
   KNOWN_FILE_EXT_IN_LINE_RE.lastIndex = 0;
   for (const m of s.matchAll(KNOWN_FILE_EXT_IN_LINE_RE)) {
     const end = (m.index ?? 0) + m[0].length;
     if (end < s.length) {
       const nextCh = s[end]!;
-      // Allow compound extensions like `.tar.gz`, `.d.ts`, or path segments containing a dot.
-      if (nextCh !== "." && nextCh !== "/" && nextCh !== "\\") {
-        return false;
-      }
+      if (nextCh !== "." && nextCh !== "/" && nextCh !== "\\") return false;
     }
   }
 
-  // Unquoted paths containing unescaped spaces are only treated as standalone file paths when
-  // they have no sentence punctuation and end with a file extension (e.g. macOS `Screenshot ... .png`).
+  const base = s.split(/[\\/]/).pop() ?? "";
+  // Unquoted paths with unescaped spaces require no sentence punctuation and a file extension.
   if (!quoted && /(?<!\\)\s/.test(s)) {
-    if (/[?!,;]/.test(s)) return false;
-    const base = s.split(/[\\/]/).pop() ?? "";
-    if (!base || base.length > 120 || !ENDS_WITH_FILE_EXT_RE.test(base)) return false;
+    if (/[?!,;]/.test(s) || !base || base.length > 120 || !ENDS_WITH_FILE_EXT_RE.test(base)) return false;
+  }
+  // Unquoted Unix routes without a file extension (e.g. `/api/report/status`) are only paths under known OS roots.
+  if (!quoted && !atPrefixed && s.startsWith("/") && !ENDS_WITH_FILE_EXT_RE.test(base) && !isOsAbsoluteRootPath(s)) {
+    return false;
   }
   return true;
 }
@@ -700,19 +702,20 @@ function isPictureLine(line: string): boolean {
 
 /** Undoes `textWithFiles`: the words, the attached file/picture marks or paths, and how many attachments those are. */
 export function splitFiles(message: string): { text: string; lines: string[]; count: number } {
+  if (!message.trim()) return { text: "", lines: [], count: 0 };
   const all = message.replace(/\s+$/, "").split("\n");
+  const fenceMask = computeFencedLineMask(all);
   const popped: string[] = [];
   while (all.length > 0) {
-    const top = all[all.length - 1]!.trim();
-    if (!top) {
-      all.pop();
-      continue;
-    }
+    const idx = all.length - 1;
+    if (fenceMask[idx]) break;
+    const top = all[idx]!.trim();
+    if (!top) { all.pop(); continue; }
     if (!isPictureLine(top) && !isAttachedPathLine(top)) break;
     popped.unshift(all.pop()!.trim());
   }
   const inlineBlocks: string[] = [];
-  if (all.length > 0) {
+  if (all.length > 0 && !fenceMask[all.length - 1]) {
     const last = all[all.length - 1]!;
     const trail = TRAILING_IMAGE_BLOCKS.exec(last);
     if (trail) {
@@ -724,15 +727,13 @@ export function splitFiles(message: string): { text: string; lines: string[]; co
   }
   const inlineTags: string[] = [];
   const cleaned: string[] = [];
-  for (const line of all) {
-    const tags = line.match(IMAGE_TAG);
-    if (!tags) {
-      cleaned.push(line);
-      continue;
-    }
-    inlineTags.push(...tags);
-    const next = line.replace(IMAGE_TAG, "").replace(/[ \t]{2,}/g, " ").trim();
-    if (next) cleaned.push(next);
+  for (let i = 0; i < all.length; i++) {
+    const line = all[i]!;
+    if (fenceMask[i]) { cleaned.push(line); continue; }
+    const stripped = stripNonCodeInlineImageTags(line);
+    if (!stripped.tags.length) { cleaned.push(line); continue; }
+    inlineTags.push(...stripped.tags);
+    if (stripped.text) cleaned.push(stripped.text);
   }
   const pathLines = popped.filter((l) => isAttachedPathLine(l));
   const poppedTagLines = popped.filter((l) => !isAttachedPathLine(l) && HAS_IMAGE_TAG.test(l));
@@ -741,13 +742,9 @@ export function splitFiles(message: string): { text: string; lines: string[]; co
   const totalTags = inlineTags.length + poppedTags.length;
   const totalBlocks = inlineBlocks.length + poppedBlocks.length;
   const count = pathLines.length + Math.max(totalTags, totalBlocks);
-  const lines = [
-    ...pathLines,
-    ...inlineTags,
-    ...poppedTagLines,
-    ...(totalTags === 0 ? [...popped.filter((l) => !isAttachedPathLine(l)), ...inlineBlocks] : []),
-  ];
-  return { text: cleaned.join("\n").trim(), lines, count };
+  const lines = [...pathLines, ...inlineTags, ...poppedTagLines, ...(totalTags === 0 ? [...popped.filter((l) => !isAttachedPathLine(l)), ...inlineBlocks] : [])];
+  const text = count === 0 ? message : cleaned.join("\n").replace(/^(?:[ \t]*\n)+|(?:\n[ \t]*)+$/g, "");
+  return { text: text.trim() ? text : "", lines, count };
 }
 
 const foldMessageText = (s: string) =>
@@ -1158,26 +1155,14 @@ export function getRewindCapabilityInfo(harness: string, agyVersion?: string): R
 
 export interface RewindTurnSummary {
   eventId: string;
+  session?: string;
   text: string;
   ts: number;
   /** 1-based chronological turn index among rewindable user messages. */
   turnIndex: number;
 }
 
-/** The visible result owns the action. Undo distance still uses the original chronology. */
-export function rewindSelection(turns: readonly RewindTurnSummary[], query: string, id: string | null) {
-  const q = query.trim().toLowerCase();
-  const visible = (q
-    ? turns.filter(t => t.text.toLowerCase().includes(q) || `第 ${t.turnIndex} 轮`.includes(q) || `#${t.turnIndex}` === q)
-    : [...turns]).reverse();
-  const selected = visible.find(t => t.eventId === id) ?? visible[0] ?? null;
-  const index = selected ? turns.indexOf(selected) : -1;
-  return {
-    visible, selected, priorCount: Math.max(0, index),
-    stepsBack: index < 0 ? 1 : Math.min(50, turns.length - index),
-    noMatch: !!q && !selected,
-  };
-}
+export * from "./rewindTarget.ts";
 
 const REWIND_NON_TURN_SLASH_RE = /^\/(?:clear|new|newtask|reset|fresh|rewind|resume|exit|quit|logout)\b/i;
 
@@ -1196,7 +1181,8 @@ export function extractRewindTurns(events: readonly ConvEvent[]): RewindTurnSumm
     turnIndex += 1;
     out.push({
       eventId: ev.id,
-      text,
+      ...(ev.session ? { session: ev.session } : {}),
+      text: ev.text,
       ts: ev.ts,
       turnIndex,
     });
@@ -1271,9 +1257,10 @@ export function buildRewindReplayPrompt(
 ): string {
   if (!turns.length) return "";
   const idx = targetEventId ? turns.findIndex((t) => t.eventId === targetEventId) : turns.length - 1;
-  const resolvedIdx = idx >= 0 ? idx : turns.length - 1;
+  if (idx < 0) return "";
+  const resolvedIdx = idx;
   const target = turns[resolvedIdx]!;
-  const targetText = target.text.trim();
+  const targetText = target.text;
   if (!includePriorContext || resolvedIdx <= 0) return targetText;
 
   const prior = turns.slice(Math.max(0, resolvedIdx - 6), resolvedIdx);
@@ -1315,18 +1302,6 @@ export function parseQuickRewindCommand(text: string): { raw: string; args: stri
   const m = QUICK_REWIND_RE.exec(trimmed);
   if (!m) return null;
   return { raw: trimmed, args: (m[1] ?? "").trim() };
-}
-
-/**
- * Restores a rewound user turn back into the composer while cleanly preserving any non-empty draft
- * the user already started typing (preventing accidental draft loss).
- */
-export function restoreComposerDraftWithRewind(existingDraft: string, rewindText: string): string {
-  const target = rewindText.trim();
-  const draft = existingDraft.trim();
-  if (!target) return existingDraft;
-  if (!draft || draft === target || draft === "/rewind") return target;
-  return `${target}\n\n${existingDraft.trimStart()}`;
 }
 
 /** Strict Antigravity Swarm worker roster slug (`^[a-z0-9][a-z0-9_-]{0,23}$`), blocking reserved targets. */
@@ -1421,7 +1396,7 @@ export function buildSubagentRelayMessage(opts: {
 
 export interface TerminalSendResult {
   ok: true;
-  queueId?: string;
+  deviceId?: string; queueId?: string;
   position?: number;
   agentStatus?: AgentStatus;
   waiting?: boolean;
@@ -1527,7 +1502,7 @@ export interface RpcMethods {
   };
   /** Paste text and press Enter (like `hc send`). */
   "terminal.send": {
-    params: { agent: string; text: string; enter?: boolean; delivery?: "auto" | "steer"; requireAgent?: boolean };
+    params: { agent: string; text: string; enter?: boolean; delivery?: "auto" | "steer"; requireAgent?: boolean; expectedSessionKey?: string; expectedProgramPid?: number };
     /**
      * Accepted into the ordered input queue; `position=0` means sent.
      * `agentStatus`: the agent's status when the text arrived. `waiting`: it was
@@ -1589,10 +1564,10 @@ export interface RpcMethods {
   };
   /** Conversation of the agent's matched Uniflo session, newest last. */
   "session.events": {
-    /** `sub`: read a subagent session of this agent instead (from `session.children`). */
-    params: { agent: string; sub?: string; limit?: number; before?: string };
-    /** `nextBefore`: pass as `before` to load the previous page (null when none). */
-    result: { sessionKey: string | null; events: ConvEvent[]; more: boolean; nextBefore?: string | null };
+    /** `sub`: read a subagent session of this agent instead (from `session.children`). Optional `after*` fields carry a verified incremental delta watermark (older hosts ignore and return full page). */
+    params: { agent: string; sub?: string; limit?: number; before?: string; afterId?: string; afterSessionKey?: string; afterTailSig?: string; afterFirstId?: string; afterPrefixCount?: number; afterPrefixSig?: string; afterSlideCheckpoints?: Array<{ firstId: string; prefixCount: number; prefixSig: string }>; pendingPartialIds?: string[]; pendingPartialSigs?: Record<string, string> };
+    /** `nextBefore`: pass as `before` to load the previous page (null when none). `delta`/`unchanged`: true when hostd returned only incremental updates after `afterId`. */
+    result: { sessionKey: string | null; events: ConvEvent[]; more: boolean; nextBefore?: string | null; delta?: boolean; unchanged?: boolean };
   };
   /** Subagent sessions under the agent's session (or under `sub`), newest first. */
   "session.children": { params: { agent: string; sub?: string }; result: { sessions: SubSession[] } };
@@ -1706,7 +1681,7 @@ export interface RpcMethods {
    */
   "agent.seen": { params: { agent: string; turn?: number }; result: { ok: true } };
   /** Press the stop key (like `hc interrupt`); `report` says what happened. */
-  "terminal.interrupt": { params: { agent: string }; result: { ok: true; report?: string } };
+  "terminal.interrupt": { params: { agent: string; expectedSessionKey?: string; expectedProgramPid?: number }; result: { ok: true; report?: string } };
   /** End the terminal and its sub-agents. */
   "terminal.closeIfIdle": import("./guardedIdleClose.ts").GuardedIdleCloseRpc;
   "terminal.kill": { params: { agent: string }; result: { ok: true } };
@@ -1784,12 +1759,20 @@ export interface RpcMethods {
       thumbnail?: boolean;
       /** Desired max longest edge in pixels when `thumbnail` is true (clamped by hostd). */
       thumbMaxPx?: number;
+      /** Conditional revalidation hints (strong `ifNoneMatchVersion` required for `unchanged: true`). */
+      ifNoneMatchVersion?: string;
+      ifNoneMatchMtime?: number;
+      ifNoneMatchSize?: number;
     };
     result: {
       path: string;
       size: number;
       mtime: number;
       binary: boolean;
+      /** Strong source-file version token (path + dev/ino + size + content digest) for conditional revalidation. */
+      version?: string;
+      /** True when `ifNoneMatchVersion` matched current file content & identity (client keeps cached exact bytes). */
+      unchanged?: boolean;
       kind?: "text" | "image" | "pdf" | "audio" | "video" | "document" | "spreadsheet" | "presentation" | "binary" | "dir";
       /** Resolved absolute path on host when smart resolution healed a relative/worktree/artifact link. */
       resolvedPath?: string;
@@ -1983,7 +1966,12 @@ export interface RpcMethods {
   };
   /** Close a workspace / space (and its terminals) without deleting disk folders. */
   "space.delete": {
-    params: { spaceId?: string; spaceName?: string };
+    params: {
+      spaceId?: string;
+      spaceName?: string;
+      expectedTerminals?: string[];
+      expectedTerminalGenerations?: Record<string, { createdMs?: number; pid?: number }>;
+    };
     result: { ok: true; closedTerminals: number };
   };
   "git.status": {
@@ -3990,6 +3978,7 @@ export interface RpcError {
 /** Whether the assistant acts at once (`never`, default) or asks first in typed chats (`always`). */
 export type AssistantConfirm = "never" | "always";
 export * from "./assistantQueue.ts";
+export * from "./assistantSend.ts";
 
 export type AssistantPluginId =
   | "herdr"
@@ -5147,6 +5136,7 @@ export interface AssistantItem {
   ts: number;
   role: "user" | "assistant" | "notice";
   text: string;
+  clientMessageId?: string; // Stable client-generated idempotency & reconciliation ID
   /** How it was said; voice items come from the live call transcript. */
   via?: "text" | "voice";
   /** Structured multimodal attachments (images/files) stored on Relay disk and served via authenticated REST. */
@@ -5202,8 +5192,8 @@ export interface AssistantState {
   voice: boolean;
   model?: string;
   reminders: Reminder[];
-  /** Older relays leave it out: they always ask first. */
-  settings?: AssistantSettings;
+  settings?: AssistantSettings; // Older relays leave it out: they always ask first.
+  sendCapabilities?: import("./assistantSend.ts").AssistantSendCapabilities;
   /** Lightweight cloud memory mesh counts for quick badges in Personal Assistant UI. */
   memorySummary?: {
     totalNodes: number;
@@ -9539,7 +9529,11 @@ export * from "./portalVideoCodec.ts";
 export * from "./portalSim.ts";
 export * from "./assistantUnread.ts"; export * from "./assistantProse.ts";
 export * from "./webrtcRouting.ts"; export * from "./directP2p.ts";
-export * from "./connectorSetup.ts"; export * from "./fileTransferTelemetry.ts"; export * from "./e2eeEnvelope.ts"; export * from "./brand.ts"; export * from "./phone/index.ts"; export * from "./modelToolMarkup.ts"; export * from "./feishuScenario.ts"; export * from "./traceSummary.ts"; export * from "./socialPhone.ts"; export * from "./sessionEventProjection.ts";
+export * from "./connectorSetup.ts"; export * from "./fileTransferTelemetry.ts"; export * from "./e2eeEnvelope.ts"; export * from "./brand.ts"; export * from "./phone/index.ts"; export * from "./modelToolMarkup.ts"; export * from "./feishuScenario.ts"; export * from "./traceSummary.ts"; export * from "./socialPhone.ts";
+export * from "./phoneTeam.ts";
+export * from "./assistantConversation.ts";
+export * from "./sessionEventProjection.ts";
+export * from "./agentSearchTarget.ts";
 export * from "./hostMetricsSanitizer.ts";
 export * from "./demoAssistantIntent.ts";
-export * from "./pluginReadinessModel.ts";
+export * from "./pluginReadinessModel.ts"; export * from "./agentDeliveryFence.ts"; export * from "./assistantMemo.ts"; export * from "./sessionDelta.ts";

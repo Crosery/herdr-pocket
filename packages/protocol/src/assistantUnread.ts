@@ -14,6 +14,9 @@ import type { AssistantItem } from "./index.ts";
  */
 export const ASSISTANT_INITIAL_SYNC_LIMIT = 120;
 
+/** Maximum canonical assistant items retained live in Desktop & Mobile client stores. */
+export const ASSISTANT_CLIENT_HISTORY_LIMIT = 200;
+
 /** Inputs to deterministic unread-notice set reconciliation across Desktop and Mobile stores. */
 export interface ReconcileAssistantUnreadParams {
   /** Currently tracked unread notice IDs prior to this state transition. */
@@ -24,8 +27,10 @@ export interface ReconcileAssistantUnreadParams {
   nextItems: readonly AssistantItem[];
   /** Optional item just received via live `assistant_item` upsert. */
   incomingItem?: AssistantItem;
-  /** True when `incomingItem.id` was not already present in the prior `items` list. */
+  /** True when `incomingItem.id` was not already present in the prior `items` list (or upgraded into actionable). */
   isNewIncoming?: boolean;
+  /** Optional newly-observed actionable notices discovered in a post-hydration reconnect/refresh snapshot. */
+  snapshotAddedItems?: readonly AssistantItem[];
   /** True while the user is actively viewing the Assistant surface. */
   watching: boolean;
   /** True when reconciling a thread clear, remote reset, or server switch. */
@@ -108,6 +113,16 @@ export function reconcileAssistantUnreadIds(
     }
   }
 
+  if (params.snapshotAddedItems?.length) {
+    for (let i = 0; i < params.snapshotAddedItems.length; i += 1) {
+      const added = params.snapshotAddedItems[i]!;
+      const liveItem = nextItemById.get(added.id);
+      if (liveItem && isActionableUnreadNotice(liveItem)) {
+        working.add(added.id);
+      }
+    }
+  }
+
   const incoming = params.incomingItem;
   if (incoming) {
     if (!isActionableUnreadNotice(incoming)) {
@@ -122,4 +137,147 @@ export function reconcileAssistantUnreadIds(
 
   const unreadNoticeIds = [...working];
   return { unreadNoticeIds, unread: unreadNoticeIds.length };
+}
+
+/**
+ * Returns true when an in-place update promotes a previously non-actionable, unacknowledged
+ * notice (e.g., Tier-0 running progress) into an actionable unread notice (e.g., Tier-2 blocker),
+ * while strictly refusing to revive any already-acknowledged item on stale replay.
+ */
+export function didNoticeUpgradeToActionable(
+  prevItem: AssistantItem | undefined,
+  nextItem: AssistantItem,
+): boolean {
+  if (!prevItem) return isActionableUnreadNotice(nextItem);
+  if (prevItem.acknowledged === true || prevItem.notice?.acknowledged === true) return false;
+  return !isActionableUnreadNotice(prevItem) && isActionableUnreadNotice(nextItem);
+}
+
+/**
+ * Preserves monotonic confirmed acknowledgment metadata when a stale unacknowledged replay of
+ * the same item arrives after a cross-device acknowledgment was already recorded.
+ */
+export function preserveConfirmedNoticeAck(
+  existing: AssistantItem | undefined,
+  incoming: AssistantItem,
+): AssistantItem {
+  if (!existing) return incoming;
+  const existingAcked = existing.acknowledged === true || existing.notice?.acknowledged === true;
+  const incomingAcked = incoming.acknowledged === true || incoming.notice?.acknowledged === true;
+  if (!existingAcked || incomingAcked) return incoming;
+  const acknowledgedAt = existing.acknowledgedAt ?? existing.notice?.acknowledgedAt;
+  const acknowledgedBy = existing.acknowledgedBy ?? existing.notice?.acknowledgedBy;
+  const ackPatch = {
+    acknowledged: true as const,
+    ...(acknowledgedAt !== undefined ? { acknowledgedAt } : {}),
+    ...(acknowledgedBy !== undefined ? { acknowledgedBy } : {}),
+  };
+  return {
+    ...incoming,
+    ...ackPatch,
+    ...(incoming.notice ? { notice: { ...incoming.notice, ...ackPatch } } : {}),
+  };
+}
+
+/**
+ * Detects newly-arrived actionable unread notices carried by a post-hydration `GET /v1/assistant`
+ * snapshot (e.g., missed while WebSocket was offline). Cold-boot / post-reset empty hydration
+ * (`!prevLoaded || prevItems.length === 0`) returns `undefined` so historical boot never floods badges.
+ */
+export function collectMissedSnapshotUnreadNotices(
+  prevItems: readonly AssistantItem[],
+  serverItems: readonly AssistantItem[],
+  prevLoaded: boolean,
+): AssistantItem[] | undefined {
+  if (!prevLoaded || prevItems.length === 0 || serverItems.length === 0) return undefined;
+  const prevIds = new Set<string>();
+  for (let i = 0; i < prevItems.length; i += 1) prevIds.add(prevItems[i]!.id);
+  const added: AssistantItem[] = [];
+  for (let i = 0; i < serverItems.length; i += 1) {
+    const srv = serverItems[i]!;
+    if (!prevIds.has(srv.id) && isActionableUnreadNotice(srv)) added.push(srv);
+  }
+  return added.length > 0 ? added : undefined;
+}
+
+/**
+ * Rolls back a failed optimistic incident acknowledgment ONLY for items that were NOT confirmed
+ * acknowledged by a newer server WS/snapshot update while the local HTTP request was in flight,
+ * preventing late local failures from undoing another device's confirmed ack.
+ */
+export function rollbackFailedIncidentAckItems(params: {
+  currentItems: readonly AssistantItem[];
+  priorById: ReadonlyMap<string, AssistantItem>;
+  itemMutationSeqById: ReadonlyMap<string, number>;
+  seqBeforeAck: number;
+  priorAckedUnreadIds: readonly string[];
+}): { nextItems: AssistantItem[]; restoredUnreadIds: string[] } {
+  const remotelyConfirmedIds = new Set<string>();
+  const nextItems = params.currentItems.map((it) => {
+    const snap = params.priorById.get(it.id);
+    if (!snap) return it;
+    const remoteUpdated = (params.itemMutationSeqById.get(it.id) ?? 0) > params.seqBeforeAck;
+    if (remoteUpdated && (it.acknowledged === true || it.notice?.acknowledged === true)) {
+      remotelyConfirmedIds.add(it.id);
+      return it;
+    }
+    return {
+      ...it,
+      acknowledged: snap.acknowledged,
+      acknowledgedAt: snap.acknowledgedAt,
+      acknowledgedBy: snap.acknowledgedBy,
+      ...(snap.notice ? { notice: { ...snap.notice } } : {}),
+    };
+  });
+  const restoredUnreadIds = params.priorAckedUnreadIds.filter((id) => !remotelyConfirmedIds.has(id));
+  return { nextItems, restoredUnreadIds };
+}
+
+/**
+ * Propagates a confirmed server acknowledgment on an incoming item across cached items that sit
+ * strictly outside Relay's live 120-item broadcast window (`idx < items.length - ASSISTANT_INITIAL_SYNC_LIMIT`)
+ * and share the exact same incident key (`notice.incidentKey` / `notice.dedupKey` / `item.incidentKey`).
+ *
+ * This is the exact client-side dual of Relay's `ASSISTANT_INITIAL_SYNC_LIMIT` broadcast fence:
+ * - In-window items (`idx >= windowStart`) receive individual Relay updates and keep item-level semantics.
+ * - Out-of-window cached items (`121..200`) whose broadcast Relay suppressed because an in-window
+ *   sibling was broadcast are synchronized immediately without historical replay storms.
+ */
+export function syncIncidentAckAcrossItems(
+  items: readonly AssistantItem[],
+  incoming: AssistantItem,
+  onSyncedId?: (id: string) => void,
+): AssistantItem[] {
+  const isAcked = incoming.acknowledged === true || incoming.notice?.acknowledged === true;
+  if (!isAcked) return items as AssistantItem[];
+  const windowStart = Math.max(0, items.length - ASSISTANT_INITIAL_SYNC_LIMIT);
+  if (windowStart === 0) return items as AssistantItem[];
+  const key = (incoming.notice?.incidentKey ?? incoming.notice?.dedupKey ?? incoming.incidentKey)?.trim();
+  if (!key) return items as AssistantItem[];
+  const acknowledgedAt = incoming.acknowledgedAt ?? incoming.notice?.acknowledgedAt;
+  const acknowledgedBy = incoming.acknowledgedBy ?? incoming.notice?.acknowledgedBy;
+  const cutoffTs = Math.max(incoming.ts, acknowledgedAt ?? incoming.ts);
+  const ackPatch = {
+    acknowledged: true as const,
+    ...(acknowledgedAt !== undefined ? { acknowledgedAt } : {}),
+    ...(acknowledgedBy !== undefined ? { acknowledgedBy } : {}),
+  };
+  let changed = false;
+  const out = items.map((it, idx) => {
+    if (idx >= windowStart || it.id === incoming.id || it.ts > cutoffTs) return it;
+    if (it.acknowledged === true && (!it.notice || it.notice.acknowledged === true)) return it;
+    const matches = Boolean(
+      (it.notice && (it.notice.incidentKey === key || it.notice.dedupKey === key || it.notice.id === key)) ||
+        it.incidentKey === key,
+    );
+    if (!matches) return it;
+    changed = true;
+    onSyncedId?.(it.id);
+    return {
+      ...it,
+      ...ackPatch,
+      ...(it.notice ? { notice: { ...it.notice, ...ackPatch } } : {}),
+    };
+  });
+  return changed ? out : (items as AssistantItem[]);
 }

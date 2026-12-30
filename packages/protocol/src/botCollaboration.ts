@@ -1,5 +1,5 @@
 import type { AssistantImageUploadInput, AssistantItemAttachment } from "./index.ts";
-import type { ProjectBotRecord } from "./projectBot.ts";
+import { PROJECT_ID_RE, type ProjectBotRecord } from "./projectBot.ts";
 export * from "./botRoomLive.ts";
 
 /** Collaboration identifiers are scoped by the authenticated relay, never by display name. */
@@ -8,6 +8,75 @@ export const BOT_ROOMS_API_PREFIX = "/v1/assistant/bot-rooms";
 export const BOT_DIRECT_ROOM_PATH = BOT_ROOMS_API_PREFIX + "/direct";
 export function botRoomRetryPath(roomId: string): string {
   return `${BOT_ROOMS_API_PREFIX}/${encodeURIComponent(roomId)}/retry`;
+}
+/** An older relay must reject a targeted send, not ignore its address and notify the lead. */
+export function botRoomMemberMessagePath(roomId: string): string {
+  return `${BOT_ROOMS_API_PREFIX}/${encodeURIComponent(roomId)}/member-messages`;
+}
+
+export type BotRoomTurnTarget = { createdAt: number } & ({ requestId: string } | { sequence: number });
+export type BotRoomTurnResult = "prevented" | "stopped" | "settled";
+export const BOT_ROOM_REQUEST_CANCELLED = "这次发送已取消，草稿已保留。";
+export const BOT_ROOM_STOP_UNCONFIRMED = "未确认停止，请刷新会话后重试。";
+
+/** A delayed stop is not permission to stop the next turn. An older Relay
+ * must reject this path, not silently ignore the expected request or cursor. */
+export function botRoomTurnStopPath(roomId: string) {
+  return `${BOT_ROOMS_API_PREFIX}/${encodeURIComponent(roomId)}/turn/stop`;
+}
+
+export function botRoomTurnTarget(room: { createdAt?: number; sequence?: number }, requestId?: string): BotRoomTurnTarget {
+  const { createdAt, sequence } = room;
+  if (createdAt === undefined || !Number.isSafeInteger(createdAt)) throw new Error(BOT_ROOM_STOP_UNCONFIRMED);
+  if (requestId) return { createdAt, requestId };
+  if (!sequence || !Number.isSafeInteger(sequence)) throw new Error(BOT_ROOM_STOP_UNCONFIRMED);
+  return { createdAt, sequence };
+}
+
+export function checkBotRoomTurnResult(roomId: string, target: BotRoomTurnTarget, data: unknown): BotRoomTurnResult {
+  const ack = data as { ok?: boolean; result?: BotRoomTurnResult; room?: BotRoomRecord; requestId?: string; sequence?: number } | null;
+  if (ack?.ok !== true || ack.room?.roomId !== roomId || ack.room.createdAt !== target.createdAt ||
+      typeof ack.room.busy !== "boolean" || !["prevented", "stopped", "settled"].includes(ack.result ?? "") ||
+      ("requestId" in target ? ack.requestId !== target.requestId : ack.sequence !== target.sequence || ack.result === "prevented")) {
+    throw new Error(BOT_ROOM_STOP_UNCONFIRMED);
+  }
+  return ack.result!;
+}
+
+type DeleteProof = { ok?: unknown; deleted?: unknown; roomId?: unknown; error?: unknown; rooms?: unknown };
+/** Never replay DELETE. A missing acknowledgement needs an independent, room-specific read;
+ * ordinary lists may be filtered, stale or truncated and do not prove deletion. */
+export async function confirmBotRoomDeletion(
+  roomId: string, group: boolean, current: () => boolean,
+  request: (path: string, method: "DELETE" | "GET") => Promise<unknown>,
+): Promise<void> {
+  if (!current()) return;
+  const id = encodeURIComponent(roomId);
+  const proven = (v: DeleteProof | null) => v?.ok === true && v.deleted === true && v.roomId === roomId && !v.error;
+  let legacyGroup = false;
+  try {
+    const receipt = await request(`${BOT_ROOMS_API_PREFIX}/${id}`, "DELETE") as DeleteProof | null;
+    if (proven(receipt)) return;
+    // Older relays bind this exact two-field acknowledgement to the target URL.
+    if (receipt?.ok === true && receipt.deleted === true && Object.keys(receipt).length === 2) return;
+    legacyGroup = group && receipt?.ok === true && Object.keys(receipt).length === 1;
+  } catch (cause) {
+    const failure = cause as { code?: string; httpStatus?: number; status?: number } | null;
+    const status = failure?.httpStatus ?? failure?.status;
+    if (status === 401 || status === 403 || failure?.code === "room_switched") throw cause;
+    legacyGroup = group && status === 404;
+  }
+  if (!current()) return;
+  try {
+    const path = legacyGroup ? BOT_ROOMS_API_PREFIX : `${BOT_ROOMS_API_PREFIX}?verifyDeleted=${id}`;
+    const check = await request(path, "GET") as DeleteProof | null;
+    if (proven(check)) return;
+    // The original group-only API has no cursor and returns exactly { rooms }.
+    if (legacyGroup && Array.isArray(check?.rooms) && Object.keys(check).length === 1 &&
+        check.rooms.every(room => typeof room?.roomId === "string" && room.roomId.trim() &&
+          room.roomId !== roomId && room.kind !== "direct" && !room.directBotId)) return;
+  } catch { /* A failed lookup is not evidence of deletion. */ }
+  if (current()) throw new Error("未确认删除，已保留会话和草稿。请刷新后再试。");
 }
 export const BOT_HANDOFFS_API_PREFIX = "/v1/assistant/bot-handoffs";
 export const BOT_ANSWER_PREFIX = "pbanswer:";
@@ -300,10 +369,22 @@ export interface BotRoomMessagePage {
 }
 
 type MentionTarget = { projectId: string; name: string };
-/** Match complete handles (longest first); an ambiguous display name is not an authorization. */
-export function extractBotMentions(text: string, bots: readonly MentionTarget[]): Array<{projectId: string; index: number}> {
+export const BOT_ROOM_MEMBER_ERROR = "点名成员已变更、重复或无法区分。草稿已保留，请重新点选。";
+export const BOT_ROOM_MEMBER_UNSUPPORTED = "中继不支持按成员点名，或房间已失效。草稿已保留。";
+
+/** Use a reserved, exact id in editable drafts. A renamed or reused label is never the address. */
+export function appendBotRoomMention(text: string, projectId: string): string {
+  return (text.trimEnd() ? text.trimEnd() + " " : "") + "@{" + projectId + "} ";
+}
+
+/** Match complete handles (longest first). Keep ambiguity distinct from no mention. */
+export function botRoomMentionPlan(text: string, bots: readonly MentionTarget[], room = true) {
   const handles = new Map<string, Set<string>>();
+  const members = new Set<string>();
+  let invalid = false;
   for (const bot of bots) {
+    if (members.has(bot.projectId)) invalid = true;
+    members.add(bot.projectId);
     for (const label of [bot.name, bot.projectId]) {
       const handle = label.trim().toLowerCase();
       if (!handle || !bot.projectId) continue;
@@ -316,17 +397,70 @@ export function extractBotMentions(text: string, bots: readonly MentionTarget[])
   const word = /[\p{L}\p{N}_-]/u;
   for (const match of text.matchAll(/[@＠]/gu)) {
     const pos = match.index;
-    if (pos > 0 && /[a-z0-9_.+@\\-]/i.test(text[pos - 1]!)) continue;
     const start = pos + match[0].length;
+    if (room && text[start] === "{") {
+      const id = text.slice(start + 1, start + 66).match(/^([^}]+)\}/)?.[1];
+      if (!id || !PROJECT_ID_RE.test(id) || !members.has(id)) invalid = true;
+      else result.push({ projectId: id, index: pos });
+      continue;
+    }
+    if (pos > 0 && /[a-z0-9_.+@\\-]/i.test(text[pos - 1]!)) continue;
     const name = names.find(n =>
       text.slice(start, start + n.length).toLowerCase() === n &&
       !word.test(text.slice(start + n.length, start + n.length + 2).match(/^./u)?.[0] ?? ""),
     );
-    if (!name) continue;
+    if (!name) {
+      if (word.test(text.slice(start, start + 2))) invalid = true;
+      continue;
+    }
     const ids = handles.get(name)!;
     if (ids.size === 1) for (const projectId of ids) result.push({ projectId, index: pos });
+    if (ids.size !== 1) invalid = true;
   }
-  return result;
+  if (new Set(result.map(m => m.projectId)).size !== result.length) invalid = true;
+  return { mentions: result, invalid };
+}
+
+/** The main assistant's legacy free-text extractor has no pinned room addresses. */
+export function extractBotMentions(text: string, bots: readonly MentionTarget[]) {
+  return botRoomMentionPlan(text, bots, false).mentions;
+}
+
+type RoomRoster = { kind?: string; directBotId?: string; replyMode?: string; memberBotIds: readonly string[] };
+export const BOT_ROOM_MAX_TEXT = 8_000;
+export const BOT_ROOM_MENTION_REQUIRED = "此群仅点名回复，请先点选一位成员。草稿已保留。";
+export const BOT_ROOM_FULL_TEXT_UNSUPPORTED = "中继暂不支持完整发送这段长消息。草稿已保留，请升级中继或分段发送。";
+
+/** Older relays clipped ordinary messages to 4k and mentions to an asymmetric window.
+ * Only use their route when no part of the request can fall outside that window. */
+export function botRoomComposerPath(roomId: string, text: string, room: RoomRoster | undefined, memberIds?: string[]): string {
+  if (text.length > BOT_ROOM_MAX_TEXT) throw new Error("消息最多 8000 个字符（按 UTF-16 计）。草稿已保留，请分段发送。");
+  if (/[\uD800-\uDFFF\0]/u.test(text)) throw new Error("消息含不完整字符。草稿已保留，请检查后再发送。");
+  const base = BOT_ROOMS_API_PREFIX + "/" + encodeURIComponent(roomId);
+  if (room?.kind !== "direct" && !room?.directBotId) {
+    if (room?.replyMode === "mentions" && !memberIds?.length) throw new Error(BOT_ROOM_MENTION_REQUIRED);
+    const safe = memberIds?.length ? BOT_MENTION_CONTEXT_BEFORE : BOT_MENTION_CONTEXT_BEFORE + BOT_MENTION_CONTEXT_AFTER;
+    if (text.length > safe) return base + "/complete-messages";
+  }
+  return memberIds ? botRoomMemberMessagePath(roomId) : base + "/messages";
+}
+export function botRoomMemberIds(text: string, room: RoomRoster | undefined, bots: readonly MentionTarget[]): string[] | undefined {
+  if (room?.kind === "direct" || room?.directBotId || !/[@＠]/u.test(text)) return;
+  if (!room || new Set(room.memberBotIds).size !== room.memberBotIds.length) throw new Error(BOT_ROOM_MEMBER_ERROR);
+  const members = bots.filter(bot => room.memberBotIds.includes(bot.projectId));
+  const { mentions, invalid } = botRoomMentionPlan(text, members);
+  if (invalid || (mentions.length && members.length !== room.memberBotIds.length)) throw new Error(BOT_ROOM_MEMBER_ERROR);
+  return mentions.length ? mentions.map(m => m.projectId) : undefined;
+}
+
+export function sameBotRoomMembers(expected: readonly string[], actual: unknown): boolean {
+  return Array.isArray(actual) && expected.length === actual.length && expected.every((id, i) => id === actual[i]);
+}
+
+export function checkBotRoomMemberReceipt(roomId: string, text: string, memberIds: string[], value: unknown): void {
+  const message = value as Partial<BotRoomMessage> | undefined;
+  if (!message || message.roomId !== roomId || message.role !== "user" || message.text !== text.trim() ||
+      !sameBotRoomMembers(memberIds, message.mentions)) throw new Error("尚未确认点名对象，草稿已保留。");
 }
 
 export function extractMentionedBotIds(text: string, bots: readonly MentionTarget[]): string[] {

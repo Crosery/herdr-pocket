@@ -184,7 +184,7 @@ export interface ProjectBotOverviewSnapshot {
 export const PROJECT_ID_RE = /^[a-z0-9][a-z0-9_-]{1,63}$/;
 export const PROJECT_ITEM_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9_-]{1,79}$/;
 export const PROJECT_HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
-export const RESERVED_PROJECT_IDS: ReadonlySet<string> = new Set(["overview"]);
+export const RESERVED_PROJECT_IDS: ReadonlySet<string> = new Set(["overview", "main"]);
 
 const PSEUDO_CONFIRMATION_EXACT = new Set([
   "随便", "随便你", "都随便", "随意", "看着办", "你看着办", "都行", "都可以", "可以",
