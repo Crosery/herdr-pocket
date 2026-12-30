@@ -45,6 +45,7 @@ export interface MobileConnectorSetupCardProps {
   card: ConnectorSetupCardPayload;
   palette?: Palette;
   source?: "inline_card" | "settings";
+  phone?: boolean;
   onSubmit?: (payload: ConnectorSetupSubmitPayload) => Promise<ConnectorSetupSubmitResult>;
   onCardUpdated?: (nextCard: ConnectorSetupCardPayload) => void;
   onOpenSettings?: () => void;
@@ -72,6 +73,7 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
   card,
   palette,
   source = "inline_card",
+  phone = false,
   onSubmit,
   onCardUpdated,
   onOpenSettings,
@@ -118,6 +120,9 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
 
   const effectiveCard = useMemo<ConnectorSetupCardPayload>(() => {
     let cur = localCard ?? card;
+    // In the phone only the current request can complete setup; ignore
+    // broadcasts from other cards while waiting for the actual receipt.
+    if (phone) return cur;
     const readyEvent =
       readyBySetup ??
       (matchesMobileExternalKindReadyEvent(cur, readyByKind) ? readyByKind : undefined);
@@ -125,7 +130,7 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
       cur = applyMobileConnectorReadyToCard(cur, readyEvent);
     }
     return cur;
-  }, [card, localCard, readyByKind, readyBySetup]);
+  }, [card, localCard, readyByKind, readyBySetup, phone]);
 
   const unlockedCapabilityLabels = useMemo(() => {
     if (!effectiveCard.unlockedTools?.length) return [];
@@ -141,9 +146,9 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
     }
   }, [effectiveCard.status]);
 
-  const okBg = p.dark ? "rgba(16, 185, 129, 0.16)" : "#ECFDF5";
-  const okFg = p.dark ? "#6EE7B7" : "#047857";
-  const okBorder = p.dark ? "rgba(110, 231, 183, 0.28)" : "rgba(4, 120, 87, 0.24)";
+  const okBg = phone ? p.accentContainer : p.dark ? "rgba(16, 185, 129, 0.16)" : "#ECFDF5";
+  const okFg = phone ? p.accentText : p.dark ? "#6EE7B7" : "#047857";
+  const okBorder = phone ? p.divider : p.dark ? "rgba(110, 231, 183, 0.28)" : "rgba(4, 120, 87, 0.24)";
 
   const statusMeta = useMemo(() => {
     if (submitting) return { bg: p.skyContainer, fg: p.sky, label: "校验中" };
@@ -182,7 +187,7 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
 
     setSubmitting(true);
     setLocalError(null);
-    const submitFn = onSubmit ?? submitMobileConnectorSetupCard;
+    const submitFn = onSubmit ?? ((payload: ConnectorSetupSubmitPayload) => submitMobileConnectorSetupCard(payload, phone ? qrApiOptions : undefined));
     const cleanValues: Record<string, string> = {};
     const cleanSecrets: Record<string, string> = {};
     for (const field of effectiveCard.fields) {
@@ -204,13 +209,19 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
         secrets: cleanSecrets,
       });
       if (res.ok) {
+        if (phone && (res.setupId !== effectiveCard.setupId || res.status !== "connected" ||
+            !res.connector?.id || res.connector.kind !== effectiveCard.connectorKind)) {
+          setLocalError("中继尚未确认此连接，请重新读取状态。");
+          return;
+        }
         const nextCard = sanitizeConnectorSetupCard(
-          res.card ?? {
+          (!phone ? res.card : undefined) ?? {
             ...effectiveCard,
+            ...(res.connector?.id ? { connectorId: res.connector.id } : {}),
             status: "connected",
-            statusMessage: res.message || "已连接，正在继续之前的任务",
+            statusMessage: phone ? "已验证并保存连接" : res.message || "已连接，正在继续之前的任务",
             connectedAt: res.readyEvent?.readyAt ?? Date.now(),
-            configuredVia: "inline_card",
+            configuredVia: source,
             ...(res.readyEvent?.unlockedTools ? { unlockedTools: res.readyEvent.unlockedTools } : {}),
           },
         );
@@ -220,7 +231,7 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
         onCardUpdated?.(nextCard);
       } else {
         const errMsg = res.message || "校验失败，请核对信息后重试";
-        const failedCard = sanitizeConnectorSetupCard(res.card ?? { ...effectiveCard, status: "failed", statusMessage: errMsg });
+        const failedCard = sanitizeConnectorSetupCard((!phone ? res.card : undefined) ?? { ...effectiveCard, status: "failed", statusMessage: errMsg });
         setLocalCard(failedCard);
         setLocalError(errMsg);
         onCardUpdated?.(failedCard);
@@ -234,7 +245,7 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
     } finally {
       setSubmitting(false);
     }
-  }, [effectiveCard, onCardUpdated, onSubmit, secrets, submitting, values]);
+  }, [effectiveCard, onCardUpdated, onSubmit, phone, qrApiOptions, secrets, source, submitting, values]);
 
   const isConnected = effectiveCard.status === "connected";
   const isCancelled = effectiveCard.status === "cancelled";
@@ -262,6 +273,10 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
 
   const handleQuickAuthConnected = useCallback(
     (info: { connectorId?: string; label?: string; accountHint?: string; statusMessage?: string; webhookUrl?: string; signingSecret?: string; maskedSecretHint?: string }) => {
+      if (phone && !info.connectorId) {
+        setLocalError("中继尚未确认此连接，请重新读取状态。");
+        return;
+      }
       if (info.webhookUrl) setManagedWebhookUrl(info.webhookUrl);
       if (info.signingSecret) setOneTimeSigningSecret(info.signingSecret);
       const readyAt = Date.now();
@@ -273,7 +288,7 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
         ...effectiveCard,
         connectorId,
         status: "connected",
-        statusMessage: info.statusMessage || "已一键连接 · 已自动恢复任务",
+        statusMessage: phone ? "已保存连接" : info.statusMessage || "已一键连接 · 已自动恢复任务",
         connectedAt: readyAt,
         configuredVia: source === "settings" ? "settings" : "inline_card",
         unlockedTools,
@@ -296,7 +311,7 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
         });
       }
     },
-    [effectiveCard, onCardUpdated, source],
+    [effectiveCard, onCardUpdated, phone, source],
   );
 
   const handleCopyValue = useCallback((kind: "url" | "secret", text: string) => {
@@ -353,12 +368,12 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
       testID="mobile-connector-setup-card"
       accessibilityLabel={effectiveCard.title}
       style={{
-        alignSelf: "stretch", borderRadius: radius.md, backgroundColor: p.surface, borderWidth: 1,
+        alignSelf: "stretch", minWidth: 0, borderRadius: radius.md, backgroundColor: p.surface, borderWidth: phone ? 0 : 1,
         borderColor: isConnected ? okBorder : effectiveCard.status === "failed" ? p.errorBorder : p.divider,
-        padding: space.md, gap: space.sm + 2,
+        padding: phone ? 0 : space.md, gap: space.sm + 2,
       }}
     >
-      <View style={{ flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", gap: space.sm }}>
+      {!phone && <View style={{ flexDirection: "row", alignItems: "flex-start", justifyContent: "space-between", gap: space.sm }}>
         <View style={{ flexDirection: "row", alignItems: "flex-start", gap: space.sm, flex: 1 }}>
           <View style={{ width: 34, height: 34, borderRadius: radius.sm, backgroundColor: isConnected ? okBg : p.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: isConnected ? okBorder : p.divider, alignItems: "center", justifyContent: "center" }}>
             <MaterialCommunityIcons name={connectorIconName(effectiveCard.connectorKind)} size={18} color={isConnected ? okFg : p.ink} />
@@ -371,7 +386,7 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
         <View testID="mobile-connector-setup-status-badge" style={{ paddingHorizontal: 9, paddingVertical: 4, borderRadius: radius.pill, backgroundColor: statusMeta.bg }}>
           <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11.5, color: statusMeta.fg }}>{statusMeta.label}</Text>
         </View>
-      </View>
+      </View>}
 
       {effectiveCard.requiredPermissions.length > 0 ? (
         <View testID="mobile-connector-setup-permissions" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6, padding: space.sm, borderRadius: radius.sm, backgroundColor: p.surface2 }}>
@@ -462,7 +477,7 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
         <Text style={{ fontFamily: fonts.body, fontSize: 12.5, color: p.faint }}>此接入卡片已取消。</Text>
       ) : (
         <View style={{ gap: space.sm + 2 }}>
-          {isQrFirst && qrPlatform ? (
+          {phone && manualExpanded ? null : isQrFirst && qrPlatform ? (
             <MobileConnectorInlineQrPanel
               card={effectiveCard}
               platform={qrPlatform}
@@ -500,7 +515,7 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
               >
                 <MaterialCommunityIcons name={manualExpanded ? "chevron-up" : "chevron-down"} size={15} color={p.faint} />
                 <Text style={{ fontFamily: fonts.body, fontSize: 12, color: p.faint }}>
-                  {manualExpanded ? "收起手动填凭证" : "手动填凭证"}
+                  {phone ? (manualExpanded ? "改用快捷接入" : "手动填写") : (manualExpanded ? "收起手动填凭证" : "手动填凭证")}
                 </Text>
               </Pressable>
               {onOpenSettings && !manualExpanded ? (
@@ -511,6 +526,7 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
             </View>
           ) : null}
 
+          {phone && !manualExpanded && errorText && <Text style={{ color: p.error }}>{errorText}</Text>}
           {!hasQuickAuthHero || manualExpanded ? (
             <View testID="mobile-connector-setup-manual-form" style={{ gap: space.sm + 2 }}>
           {effectiveCard.fields.map((field) => {
@@ -518,7 +534,7 @@ export const MobileConnectorSetupCard = memo(function MobileConnectorSetupCard({
             const isRevealed = Boolean(revealed[field.key]);
             return (
               <View key={field.key} style={{ gap: 5 }}>
-                <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between" }}>
                   <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.ink }}>
                     {field.label}
                     {field.required ? <Text style={{ color: p.error }}> *</Text> : null}

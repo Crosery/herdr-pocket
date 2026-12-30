@@ -27,7 +27,7 @@ import {
   type RadioHudPalette,
 } from "./MobileHudChrome";
 
-export type MobilePhoneLaunchTab = "messages" | "partners" | "sources" | "journal" | "dressup" | "dress";
+export type MobilePhoneLaunchTab = "messages" | "partners" | "memo" | "activity" | "sources" | "journal" | "dressup" | "dress";
 export type MobileHudStatusBeacon = "live" | "sync" | "waiting" | "urgent" | "idle";
 
 export interface MobilePartyMember {

@@ -15,6 +15,7 @@ import { CreateAgentSheet, type CreateTarget } from "./CreateAgentSheet";
 import { MobileSmartSearchResults, useMobileSmartSearch } from "./MobileSmartSearchResults";
 import { useInboxSnapshot } from "./experimental/useSessionInbox";
 import { allAgents, useLive, useSettings } from "../lib/store";
+import { usePhoneProjectFilter } from "../lib/mobilePhoneSessionActivity";
 import { buildAlmaSpacePills } from "../lib/almaMobile";
 import { agentSpace, agentTitle, canUseMobileChatUi, relTime } from "../lib/format";
 import { computeV3TabBarMetrics, horizontalPad } from "../lib/layoutMetrics";
@@ -24,7 +25,6 @@ import { resolveMobileAgentStatusKey, resolveMobileAgentStatusStyle } from "../l
 import { pingNow } from "../lib/relay";
 import { usePalette } from "../theme/theme";
 import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space } from "../theme/tokens";
-
 export { resolveMobileAgentStatusStyle };
 type ViewMode = "active" | "space";
 
@@ -181,7 +181,7 @@ export function AgentsHubV3() {
   const setSettings = useSettings((s) => s.set);
 
   const [statusFilter, setStatusFilter] = useState<AgentStatus | null>(null);
-  const [spaceFilter, setSpaceFilter] = useState<string | null>(null);
+  const [spaceFilter, setSpaceFilter] = usePhoneProjectFilter();
   const [viewMode, setViewMode] = useState<ViewMode>("active");
   const [hostSheetOpen, setHostSheetOpen] = useState(false);
   const [searching, setSearching] = useState(false);
@@ -557,10 +557,10 @@ export function AgentsHubV3() {
                   setSearching(false);
                 }}
                 onOpenAgent={(agent) => openAgent(agent.key, agent.isShell ? "terminal" : "chat")}
-                onOpenMessageAgent={(agent) => openAgent(agent.key, "chat")}
-                onArchivedHit={(hit) => {
+                onOpenMessageAgent={(agent, search) => openAgent(agent.key, "chat", search)}
+                onArchivedHit={(hit, reason) => {
                   Keyboard.dismiss();
-                  setToast(`历史会话「${hit.title || hit.sessionKey}」当前未在运行中`);
+                  setToast(reason ?? `历史会话「${hit.title || hit.sessionKey}」当前未在运行中`);
                 }}
               />
             );

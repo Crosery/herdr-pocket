@@ -413,8 +413,36 @@ function stableReadKey(to: string, method: string, params: unknown): string {
 export function createMobileReadCoalescer() {
   const inflight = new Map<string, Promise<unknown>>();
 
+  function fencedReadsForWrite(method: string): readonly string[] | null {
+    if (method === "space.delete" || method === "space.create" || method === "space.rename" || method === "space.sync" || method === "herdr.command" || method === "herdr.doc.set") {
+      return ["spaces.list", "agents.list"];
+    }
+    if (method === "agent.create" || method === "agent.close" || method === "agent.delete" || method === "agent.kill" || method === "terminal.kill" || method === "terminal.close" || method === "session.rewind" || method === "restore.resume") {
+      return ["agents.list", "spaces.list", "session.children"];
+    }
+    if (method === "agent.setModel") return ["agent.models"];
+    if (method === "browser.create" || method === "browser.close" || method === "browser.delete") return ["browser.status"];
+    return null;
+  }
+
+  function evictHostMethods(to: string, methods: readonly string[]): void {
+    for (let i = 0; i < methods.length; i++) {
+      const prefix = `${to}\u0000${methods[i]}\u0000`;
+      for (const k of inflight.keys()) {
+        if (k.startsWith(prefix)) inflight.delete(k);
+      }
+    }
+  }
+
   function run<T>(to: string, method: string, params: unknown, exec: () => Promise<T>): Promise<T> {
-    if (!MOBILE_COALESCED_READ_METHODS.has(method)) return exec();
+    if (!MOBILE_COALESCED_READ_METHODS.has(method)) {
+      const fenced = fencedReadsForWrite(method);
+      if (fenced) {
+        evictHostMethods(to, fenced);
+        return exec().finally(() => evictHostMethods(to, fenced));
+      }
+      return exec();
+    }
     const key = stableReadKey(to, method, params);
     const pending = inflight.get(key);
     if (pending) return pending as Promise<T>;

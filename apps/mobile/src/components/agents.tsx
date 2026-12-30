@@ -4,7 +4,7 @@ import { Keyboard, Pressable, StyleSheet, View } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import type { Agent, AgentStatus } from "@herdr-pocket/protocol";
+import type { Agent, AgentSearchTarget, AgentStatus } from "@herdr-pocket/protocol";
 import { usePalette } from "../theme/theme";
 import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, spaceColors, statusColors } from "../theme/tokens";
 import { agentSpace, agentTitle, relTime, stableHash } from "../lib/format";
@@ -22,8 +22,8 @@ import { prefetchMobileSessionEvents } from "../lib/mobileSessionEventsCache";
 import { openAgentGuarded, type AgentNavTab } from "../lib/mobileNavGuard";
 import { mobileRouter } from "../lib/routerReadiness";
 
-export function openAgent(key: string, tab?: AgentNavTab) {
-  openAgentGuarded(mobileRouter, { key, tab }, { keyboard: Keyboard });
+export function openAgent(key: string, tab?: AgentNavTab, search?: AgentSearchTarget) {
+  openAgentGuarded(mobileRouter, { key, tab, search }, { keyboard: Keyboard });
 }
 
 /** "space · title" (title alone when there is no space or they are the same). */

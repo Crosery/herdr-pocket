@@ -7,6 +7,7 @@
  * or `expo-*` imports so every invariant runs directly in Node tests with zero native leaks.
  */
 import type { SocialPhoneThread } from "@herdr-pocket/protocol";
+import { readPhoneHistoryPage, visiblePhoneMessageIds } from "../../../../packages/protocol/src/socialPhonePaging.ts";
 import {
   MOBILE_PHONE_DEFAULT_DARK_PALETTE,
   MOBILE_PHONE_DEFAULT_LIGHT_PALETTE,
@@ -76,9 +77,9 @@ export function resolveMobilePhoneUiAccents(
   if (isDefaultTheme) {
     return {
       isDefaultTheme: true,
-      actionBg: isDark ? "#D8F6F2" : "#1E293B",
-      actionInk: isDark ? "#142426" : "#F8FAFC",
-      actionBorder: isDark ? "#2DD4BF" : "#1E293B",
+      actionBg: skin.bubbleOwner,
+      actionInk: skin.bubbleOwnerInk,
+      actionBorder: skin.bubbleOwner,
       activeTabBg: skin.onlineSoft,
       activeTabInk: skin.online,
       activeTabBorder: "transparent",
@@ -152,7 +153,7 @@ export function resolveMobilePhoneSheetLayout(opts: {
 }): MobilePhoneSheetLayout {
   const safeW = Number.isFinite(opts.viewportWidth) && opts.viewportWidth > 0 ? opts.viewportWidth : 390;
   const horizontalInset = safeW <= 360 ? 6 : 10;
-  const sheetWidth = Math.min(Math.max(300, safeW - horizontalInset * 2), 420);
+  const sheetWidth = Math.min(Math.max(1, safeW - horizontalInset * 2), 420);
   const topOffset = Math.max((Number.isFinite(opts.topInset) ? opts.topInset : 0) + 8, 14);
   const bottomOffset = Math.max((Number.isFinite(opts.bottomInset) ? opts.bottomInset : 0) + 6, 10);
   return {
@@ -420,11 +421,32 @@ export function upsertSocialPhoneThread(
   return exists ? prev.map((t) => (t.id === updated.id ? updated : t)) : [updated, ...prev];
 }
 
+export async function fetchMobilePhoneHistory(
+  origin: SocialPhoneThread, before: string, generationUid: string | undefined, server: string | null | undefined,
+  token: string | null, fetchImpl: typeof fetch = globalThis.fetch,
+) {
+  const base = normalizeActionBaseUrl(server);
+  if (!base || !token) throw new Error("手机未连接");
+  return readPhoneHistoryPage(origin, before, generationUid, async suffix => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SOCIAL_PHONE_ACTION_TIMEOUT_MS);
+    try {
+      const res = await fetchImpl(base + SOCIAL_PHONE_ACTION_PREFIX + suffix, {
+        method: "GET", signal: controller.signal, cache: "no-store", redirect: "error",
+        headers: { Accept: "application/json", Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) throw new Error("历史消息加载失败");
+      return await res.json();
+    } finally { clearTimeout(timer); }
+  });
+}
+
 /** Marks a remote social-phone thread read (`POST .../threads/:threadId/read`) while preserving takeover state. */
 export async function markMobileSocialPhoneThreadRead(opts: {
   server: string | null | undefined;
   token: string | null | undefined;
   threadId: string;
+  messages: SocialPhoneThread["messages"];
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }): Promise<{ ok: boolean; thread?: SocialPhoneThread }> {
@@ -440,7 +462,7 @@ export async function markMobileSocialPhoneThreadRead(opts: {
     const res = await fetchFn(`${base}${SOCIAL_PHONE_ACTION_PREFIX}/threads/${encodeURIComponent(cleanId)}/read`, {
       method: "POST",
       headers: { Accept: "application/json", "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      body: JSON.stringify({}),
+      body: JSON.stringify({ visibleMessageIds: visiblePhoneMessageIds(opts.messages) }),
       signal: controller.signal,
     });
     const body = (await res.json().catch(() => null)) as { ok?: boolean; thread?: SocialPhoneThread } | null;

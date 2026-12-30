@@ -38,6 +38,7 @@ import { isMobileAssistantConsultMessage } from "../lib/teaHouseHelpers";
 import { resolveTactilePressScale, triggerCommitHaptic } from "../theme/pocketMotion";
 import { fonts } from "../theme/tokens";
 import { MobileAssistantMediaAttachments } from "./MobileAssistantMediaAttachments";
+import { useMobilePhoneHistory, type MobilePhoneHistory } from "./MobilePhoneHistory";
 
 function formatMediaDuration(sec?: number): string | null {
   if (typeof sec !== "number" || !Number.isFinite(sec) || sec <= 0) return null;
@@ -50,6 +51,7 @@ function formatMediaDuration(sec?: number): string | null {
 export interface MobilePhoneThreadPaneProps {
   thread: MobilePhoneThread;
   messages: readonly MobilePhoneMessage[];
+  history?: MobilePhoneHistory;
   assistantName: string;
   accountDisplayName?: string;
   skin: MobilePhoneSkinPalette;
@@ -81,7 +83,8 @@ interface InPhoneMediaPreviewState {
 
 export const MobilePhoneThreadPane = memo(function MobilePhoneThreadPane({
   thread,
-  messages,
+  messages: latestMessages,
+  history,
   assistantName,
   accountDisplayName,
   skin,
@@ -103,6 +106,8 @@ export const MobilePhoneThreadPane = memo(function MobilePhoneThreadPane({
   getCachedAttachmentUri,
   loadAttachmentUri,
 }: MobilePhoneThreadPaneProps) {
+  const archive = useMobilePhoneHistory(history, skin);
+  const messages = archive.messages ?? latestMessages;
   const [mediaPreview, setMediaPreview] = useState<InPhoneMediaPreviewState | null>(null);
   const resolvedDefault = isDefaultTheme ?? isMobilePhoneDefaultPalette(skin);
   const resolvedDark = isDark ?? skin.screen.toUpperCase() === "#10141A";
@@ -157,7 +162,7 @@ export const MobilePhoneThreadPane = memo(function MobilePhoneThreadPane({
     [getCachedAttachmentUri, loadAttachmentUri, reducedMotion],
   );
 
-  const effectiveComposer: MobileThreadComposerState = composerState ?? {
+  const effectiveComposer: MobileThreadComposerState = archive.composer ?? composerState ?? {
     mode: "editable",
     placeholder:
       thread.source === "partner"
@@ -243,7 +248,7 @@ export const MobilePhoneThreadPane = memo(function MobilePhoneThreadPane({
     accountDisplayName,
     readonlyMode: effectiveComposer.mode === "readonly",
   });
-  const isTakenOver = thread.source === "external" && Boolean(thread.takenOver);
+  const isTakenOver = !archive.composer && thread.source === "external" && Boolean(thread.takenOver);
 
   return (
     <View testID="phone-thread-pane" style={{ flex: 1 }}>
@@ -311,7 +316,8 @@ export const MobilePhoneThreadPane = memo(function MobilePhoneThreadPane({
         </View>
       ) : null}
 
-      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 10, gap: 10 }}>
+      {archive.controls}
+      <ScrollView key={archive.key ?? "live"} style={{ flex: 1 }} contentContainerStyle={{ padding: 10, gap: 10 }}>
         {messages.length === 0 ? (
           <View style={[styles.emptyBox, { backgroundColor: skin.surfaceSoft, borderColor: skin.line }]}>
             <Text style={{ fontSize: 12, color: skin.muted }}>暂无消息记录，发一句开始对话吧。</Text>
@@ -535,16 +541,17 @@ export interface MobilePhoneInboxPaneProps {
   isDefaultTheme: boolean;
   reducedMotion: boolean;
   inboxFilter: MobilePhoneInboxFilter;
-  inboxFilters: ReadonlyArray<{ id: MobilePhoneInboxFilter; label: string; count?: number }>;
+  inboxFilters: readonly { id: MobilePhoneInboxFilter; label: string; count?: number }[];
   socialChannel: MobilePhoneSocialFilter | null;
-  socialChips: ReadonlyArray<{
+  socialChips: readonly {
     id: "feishu" | "wechat" | "qq" | "dingtalk" | "wecom";
     label: string;
     icon: "send-circle-outline" | "wechat" | "qqchat" | "flash" | "office-building-outline";
     badgeColor: string;
     unread: number;
-  }>;
-  inboxEntries: readonly MobilePhoneInboxEntry[];
+  }[];
+  inboxEntries: readonly (MobilePhoneInboxEntry | import("../lib/mobilePhoneTeam").MobileTeamRow)[];
+  renderTeamRoom?: (entry: import("../lib/mobilePhoneTeam").MobileTeamRow) => ReactNode;
   emptyState: MobilePhoneInboxEmptyState;
   onSelectFilter: (filter: MobilePhoneInboxFilter) => void;
   onSelectSocialChannel: (channel: MobilePhoneSocialFilter | null) => void;
@@ -552,6 +559,7 @@ export interface MobilePhoneInboxPaneProps {
   onOpenUpdate: (update: MobilePhoneDynamicUpdate) => void;
   onOpenThread: (threadId: string) => void;
   renderPartnerAvatar: (avatarId?: string) => ReactNode;
+  customBody?: ReactNode;
 }
 
 export const MobilePhoneInboxPane = memo(function MobilePhoneInboxPane({
@@ -564,6 +572,7 @@ export const MobilePhoneInboxPane = memo(function MobilePhoneInboxPane({
   socialChannel,
   socialChips,
   inboxEntries,
+  renderTeamRoom,
   emptyState,
   onSelectFilter,
   onSelectSocialChannel,
@@ -571,6 +580,7 @@ export const MobilePhoneInboxPane = memo(function MobilePhoneInboxPane({
   onOpenUpdate,
   onOpenThread,
   renderPartnerAvatar,
+  customBody,
 }: MobilePhoneInboxPaneProps) {
   const det = (pressed: boolean, scale = 0.96) => ({
     transform: [{ scale: resolveTactilePressScale(pressed, reducedMotion, scale) }],
@@ -626,6 +636,9 @@ export const MobilePhoneInboxPane = memo(function MobilePhoneInboxPane({
         </ScrollView>
       ) : null}
 
+      {customBody ? (
+        <View style={{ flex: 1 }}>{customBody}</View>
+      ) : (
       <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 10 }}>
         {inboxEntries.length === 0 ? (
           <View
@@ -668,6 +681,7 @@ export const MobilePhoneInboxPane = memo(function MobilePhoneInboxPane({
         ) : (
           <View style={[styles.inboxDeck, { backgroundColor: skin.screen, borderColor: skin.line, borderWidth: uiAccents.borderThin, borderBottomWidth: uiAccents.shadowBottomWidth, borderRightWidth: uiAccents.shadowRightWidth, borderBottomColor: isDefaultTheme ? skin.line : skin.hardShadow, borderRightColor: isDefaultTheme ? skin.line : skin.hardShadow }]}>
             {inboxEntries.map((entry, idx) => {
+              if (entry.kind === "team") return renderTeamRoom?.(entry);
               const isLast = idx === inboxEntries.length - 1;
               if (entry.kind === "update") {
                 const u = entry.update;
@@ -729,6 +743,7 @@ export const MobilePhoneInboxPane = memo(function MobilePhoneInboxPane({
           </View>
         )}
       </ScrollView>
+      )}
     </View>
   );
 });

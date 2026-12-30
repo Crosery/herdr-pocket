@@ -1,3 +1,9 @@
+import { resolveMobileRemoteLink } from "./mobileRemoteLinkRouter.ts";
+
+export function isSourceWebUrl(url: string): boolean {
+  return resolveMobileRemoteLink(url).kind === "browser";
+}
+
 /** Web-only shortcuts. File references are intentionally left to the host's file viewer. */
 export function isQuickWebUrl(url: string): boolean {
   if (!/^https?:\/\/[^/\s]/i.test(url) || /[\s\\\u0000-\u001f\u007f]/.test(url)) return false;
@@ -12,11 +18,11 @@ export function isQuickWebUrl(url: string): boolean {
 export interface WebSpan { start: number; end: number; href: string }
 
 export function webSpans(text: string): WebSpan[] {
-  if (!text.includes("://")) return [];
+  if (!text.includes(":") && !text.includes("localhost") && !text.includes("127.")) return [];
   const result: WebSpan[] = [];
-  for (const match of text.matchAll(/https?:\/\/[^\s<>"'`\\，。；！？、【】「」“”‘’（）]+/gi)) {
+  for (const match of text.matchAll(/(?:https?:\/\/|localhost\.?(?=[:/?#]|$)|(?:\d{1,3}\.){3}\d{1,3}(?=[:/?#]|$)|\[[\da-f:.]+\]|(?:[a-z\d-]+\.)+(?:local|lan|internal)(?=:\d)|:(?=\d))[^\s<>"'`\\，。；！？、【】「」“”‘’（）]*/gi)) {
     const start = match.index;
-    if (start && /[\w+./-]/.test(text[start - 1]!)) continue;
+    if (start && /[\w+./:@%-]/.test(text[start - 1]!)) continue;
     // Keep balanced URL path parentheses and IPv6 literals, not prose/Markdown delimiters.
     let round = 0, square = 0, end = match[0].length;
     for (let i = 0; i < match[0].length; i++) {
@@ -29,7 +35,7 @@ export function webSpans(text: string): WebSpan[] {
       }
     }
     const href = match[0].slice(0, end).replace(/[.,;:!?]+$/, "");
-    if (isQuickWebUrl(href)) result.push({ start, end: start + href.length, href });
+    if (isSourceWebUrl(href)) result.push({ start, end: start + href.length, href });
   }
   return result;
 }

@@ -8,7 +8,8 @@ import { mobileRouter as router } from "../../lib/routerReadiness";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useHeaderHeight } from "expo-router/react-navigation";
 import { useQuery } from "@tanstack/react-query";
-import { noticeIdentity, resolveSubagentRouteTarget, type Agent, type PortalItem } from "@herdr-pocket/protocol";
+import { getMobileSessionEvents } from "../../lib/sessionReset";
+import { captureRewindTarget, extractRewindTurns, noticeIdentity, resolveSubagentRouteTarget, rewindOwner, type RewindTarget, type Agent, type AgentSearchTarget, type PortalItem } from "@herdr-pocket/protocol";
 import { ChatView } from "../../components/chat";
 import { Composer, InfoView, TerminalView, type ComposerExternalCommand } from "../../components/detail";
 import { MemoExperimentalSessionChrome } from "../../components/experimental/ExperimentalSessionChrome";
@@ -21,6 +22,7 @@ import { EmptyState, HarnessAvatar, PageBackground, PocketToast, SendPill, Statu
 import { MobileQuietSessionEmpty } from "../../components/MobileSessionRow";
 import { PocketButton, PocketSegmented, PocketSpinner } from "../../components/pocket";
 import { useLive, useSettings } from "../../lib/store";
+import { recordPhoneSessionView } from "../../lib/mobilePhoneSessionActivity";
 import { call, pingNow } from "../../lib/relay";
 import { safeDecodeAgentKey } from "../../lib/chatSessionState";
 import { CuteIcon } from "../../components/icons";
@@ -30,10 +32,10 @@ import { recordMobileAgentViewMode, recordMobileFocusPosition, resolveMobileAgen
 import { horizontalPad } from "../../lib/layoutMetrics";
 import { parseTrail, SUB_STATUS, type Crumb } from "../../lib/subnav";
 import { bumpKeyboardShowSeq, useKeyboardState } from "../../lib/useKeyboardState";
+import { resolveSearchTicket } from "../../lib/mobileAgentSearch";
 import { goBackFromAgentDetail, releaseAgentOpenGuard } from "../../lib/mobileNavGuard";
 import { usePalette } from "../../theme/theme";
 import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, statusColors } from "../../theme/tokens";
-
 type Tab = "chat" | "terminal" | "files" | "subs" | "info";
 
 /** Finished turns already reported as looked at (agent key + turn), so each is sent once. */
@@ -100,18 +102,19 @@ export function ErrorBoundary({ error, retry }: ErrorBoundaryProps) {
 export default function AgentDetail() {
   const p = usePalette();
   const navigation = useNavigation();
-  const params = useLocalSearchParams<{ key: string; tab?: Tab; sub?: string; trail?: string; fresh?: string; notice?: string; instance?: string }>();
+  const params = useLocalSearchParams<{ key: string; tab?: Tab; jump?: string; sub?: string; trail?: string; fresh?: string; notice?: string; instance?: string }>();
   useEffect(() => {
     const nav = navigation as { addListener?: (ev: string, fn: () => void) => () => void }, off = [nav.addListener?.("beforeRemove", releaseAgentOpenGuard), nav.addListener?.("blur", releaseAgentOpenGuard)];
     return () => { off.forEach((f) => f?.()); releaseAgentOpenGuard(); };
   }, [navigation]);
   const key = safeDecodeAgentKey(params.key);
+  const search = useMemo(() => resolveSearchTicket(params.jump, key), [params.jump, key]);
   const hydrated = useSettings(s => s.hydrated);
   const link = useLive(s => s.link);
   const paired = useSettings(s => !!s.server);
   const agent = useLive((s) => s.agents[key.split("/")[0] ?? ""]?.find((a) => a.key === key));
   useEffect(() => {
-    if (agent?.key) useSettings.getState().recordRecentAgentKey?.(agent.key);
+    if (agent?.key) { useSettings.getState().recordRecentAgentKey?.(agent.key); recordPhoneSessionView(agent.key); }
   }, [agent?.key]);
   const trail = useMemo(() => parseTrail(params.trail), [params.trail]);
 
@@ -148,19 +151,21 @@ export default function AgentDetail() {
       </PageBackground>
     );
   }
-  if (!agent || destination === "missing") {
+  const expired = params.jump && (!search || !agent || search.sessionKey !== agent.sessionKey ||
+    search.deviceId !== agent.deviceId || !canUseMobileChatUi(agent));
+  if (!agent || expired || destination === "missing") {
     return (
       <PageBackground>
         <Stack.Screen options={{ title: "" }} />
-        <View style={{ flex: 1, justifyContent: "center" }}><MobileQuietSessionEmpty palette={p} icon="layers-outline" title={destination ? "这条提醒已失效" : "找不到这个 agent"} body="任务可能已切换，或电脑已离线。" /></View>
+        <View style={{ flex: 1, justifyContent: "center" }}><MobileQuietSessionEmpty palette={p} icon="layers-outline" title={expired ? "原消息已失效，请重新搜索" : destination ? "这条提醒已失效" : "找不到这个 agent"} body="任务可能已切换，或电脑已离线。" /></View>
       </PageBackground>
     );
   }
-  if (params.sub) return <SubDetail agent={agent} sub={String(params.sub)} trail={trail} />;
-  return <MainDetail key={agent.key} agent={agent} initialTab={params.tab} />;
+  if (params.sub) return <SubDetail key={`${agent.key}:${String(params.sub)}`} agent={agent} sub={String(params.sub)} trail={trail} />;
+  return <MainDetail key={params.jump ?? agent.key} agent={agent} initialTab={params.tab} search={search} />;
 }
 
-function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
+function MainDetail({ agent, initialTab, search }: { agent: Agent; initialTab?: Tab; search?: AgentSearchTarget }) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
   const headerHeight = useHeaderHeight();
@@ -176,12 +181,15 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
   const syncedAgentMode = useSyncedUiState(
     (s) => s.state.agentViewModes?.[agent.key] ?? s.state.defaultAgentViewMode,
   );
+  // An explicit message wins over synchronized mode preferences without rewriting them.
+  const searchMode = useRef(Boolean(search));
   const [tab, setTabState] = useState<Tab>(() =>
-    resolveMobileAgentSurfaceMode(agent.key, chatAllowed, initialTab ?? defaultAgentMode),
+    search && chatAllowed ? "chat" : resolveMobileAgentSurfaceMode(agent.key, chatAllowed, initialTab ?? defaultAgentMode),
   );
   const setTab = useCallback(
     (next: Tab) => {
       const effective: Tab = !chatAllowed && next === "chat" ? "terminal" : next;
+      searchMode.current = false;
       setTabState(effective);
       if (effective === "chat" || effective === "terminal") {
         recordMobileAgentViewMode(agent.key, effective, { isShell: agent.isShell });
@@ -194,7 +202,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
     return () => releaseAgentOpenGuard();
   }, [agent.key]);
   useEffect(() => {
-    if (!syncedAgentMode) return;
+    if (searchMode.current || !syncedAgentMode) return;
     const desired: Tab = !chatAllowed && syncedAgentMode === "chat" ? "terminal" : syncedAgentMode;
     setTabState((prev) => (prev === "chat" || prev === "terminal" ? desired : prev));
   }, [chatAllowed, syncedAgentMode]);
@@ -214,16 +222,21 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
     [],
   );
   const [jumpDir, setJumpDir] = useState<{ path: string; seq: number } | null>(null);
-  const [rewindRequest, setRewindRequest] = useState<{ eventId: string; seq: number } | null>(null);
+  const rewindSeqRef = useRef(0);
+  const [rewindRequest, setRewindRequest] = useState<{ target: RewindTarget; seq: number; consume: () => void } | null>(null);
   const [composerCommand, setComposerCommand] = useState<ComposerExternalCommand | null>(null);
   const triggerComposerCommand = useCallback((kind: ComposerExternalCommand["kind"]) => {
     setTab("chat");
     setComposerCommand((prev) => ({ kind, seq: (prev?.seq ?? 0) + 1 }));
   }, [setTab]);
   const openTerminalTab = useCallback(() => setTab("terminal"), [setTab]);
+  const rewindIdentity = rewindOwner(agent);
   const handleRewindToMessage = useCallback((eventId: string) => {
-    setRewindRequest((prev) => ({ eventId, seq: (prev?.seq ?? 0) + 1 }));
-  }, []);
+    const seq = ++rewindSeqRef.current;
+    const target = captureRewindTarget(rewindIdentity, extractRewindTurns(getMobileSessionEvents(agent.key) ?? []), eventId);
+    const consume = () => setRewindRequest((prev) => prev?.seq === seq ? null : prev);
+    setRewindRequest({ target, seq, consume });
+  }, [agent.key, rewindIdentity]);
   const handleBack = useCallback(() => {
     goBackFromAgentDetail(router, "/agents", navigation);
   }, [navigation]);
@@ -373,6 +386,7 @@ function MainDetail({ agent, initialTab }: { agent: Agent; initialTab?: Tab }) {
           {chatVisited ? (
             <View style={{ flex: 1, display: tab === "chat" ? "flex" : "none" }}>
               <ChatView
+                search={search}
                 key={agent.key}
                 agent={agent}
                 active={tab === "chat"}
@@ -473,14 +487,22 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
   const padRight = horizontalPad(space.lg, insets.right);
   const [tab, setTab] = useState<"chat" | "subs">("chat");
   const [fileTarget, setFileTarget] = useState<ParsedFileTarget | null>(null);
-  const [draft, setDraft] = useState("");
+  const scopeKey = `${agent.key}\0${sub}`;
+  const scopeKeyRef = useRef(scopeKey);
+  scopeKeyRef.current = scopeKey;
+  const mountedRef = useRef(true);
+  const [draftState, setDraftState] = useState(() => ({ scope: scopeKey, value: "" }));
+  const draft = draftState.scope === scopeKey ? draftState.value : "";
+  const setDraft = useCallback((next: string) => { setDraftState({ scope: scopeKeyRef.current, value: next }); }, []);
   const [sending, setSending] = useState(false);
   const [openingStandalone, setOpeningStandalone] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
-  const [optimisticMsg, setOptimisticMsg] = useState<{ text: string; targetLabel: string; delivery: "direct" | "coordinator_relay"; queued?: boolean } | null>(null);
+  const [optimisticMsg, setOptimisticMsg] = useState<{ scope: string; text: string; targetLabel: string; delivery: "direct" | "coordinator_relay"; queued?: boolean } | null>(null);
+  const activeOptimisticMsg = optimisticMsg && optimisticMsg.scope === scopeKey ? optimisticMsg : null;
+  useEffect(() => () => { mountedRef.current = false; }, []);
   useEffect(() => {
-    setOptimisticMsg(null);
-  }, [agent.key, sub]);
+    setDraftState({ scope: scopeKey, value: "" }); setSending(false); setToast(null); setOptimisticMsg(null);
+  }, [agent.key, sub, scopeKey]);
   useEffect(() => {
     if (!optimisticMsg) return;
     const t = setTimeout(() => setOptimisticMsg(null), 6000);
@@ -520,6 +542,7 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
   const handleSubSend = useCallback(async () => {
     const clean = draft.trim();
     if (!clean || sending) return;
+    const reqScope = scopeKeyRef.current;
     const keepFocus = subInputRef.current?.isFocused?.() || subInputFocusedRef.current;
     setSending(true);
     try {
@@ -530,8 +553,9 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
         ...(target.rosterName ? { rosterName: target.rosterName } : {}),
         subLabel: target.subLabel,
       });
-      setDraft("");
-      setOptimisticMsg({ text: clean, targetLabel: res.targetLabel, delivery: res.delivery, queued: res.queued });
+      if (!mountedRef.current || scopeKeyRef.current !== reqScope) return;
+      setDraftState({ scope: reqScope, value: "" });
+      setOptimisticMsg({ scope: reqScope, text: clean, targetLabel: res.targetLabel, delivery: res.delivery, queued: res.queued });
       setToast(
         res.delivery === "direct"
           ? `已直达 ${res.targetLabel}`
@@ -540,14 +564,12 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
             : `已转交主协调者 → ${res.targetLabel}`,
       );
       if (keepFocus) {
-        requestAnimationFrame(() => {
-          subInputRef.current?.focus?.();
-        });
+        requestAnimationFrame(() => { if (mountedRef.current && scopeKeyRef.current === reqScope) subInputRef.current?.focus?.(); });
       }
     } catch (err) {
-      setToast((err as Error)?.message || "发送给子 Agent 失败");
+      if (mountedRef.current && scopeKeyRef.current === reqScope) setToast((err as Error)?.message || "发送给子 Agent 失败");
     } finally {
-      setSending(false);
+      if (mountedRef.current && scopeKeyRef.current === reqScope) setSending(false);
     }
   }, [agent.deviceId, agent.key, draft, sending, sub, target.rosterName, target.subLabel]);
 
@@ -620,7 +642,7 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
           {tab === "chat" ? <ChatView agent={agent} sub={sub} childCount={kids} trail={trail} active bottomInset={0} onOpenFile={setFileTarget} /> : null}
           {tab === "subs" ? <SubagentList agent={agent} sub={sub} trail={trail} active bottomInset={0} /> : null}
         </View>
-        {optimisticMsg ? (
+        {activeOptimisticMsg ? (
           <View
             style={{
               marginLeft: padLeft,
@@ -639,14 +661,14 @@ function SubDetail({ agent, sub, trail }: { agent: Agent; sub: string; trail: Cr
           >
             <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
               <Text style={{ fontSize: 11, fontFamily: fonts.bodyBold, color: p.accentText }}>
-                {optimisticMsg.delivery === "direct"
-                  ? `已直达 ${optimisticMsg.targetLabel}`
-                  : optimisticMsg.queued
-                    ? `已排队等待主协调者转达 → ${optimisticMsg.targetLabel}`
-                    : `已转交主协调者 → ${optimisticMsg.targetLabel}`}
+                {activeOptimisticMsg.delivery === "direct"
+                  ? `已直达 ${activeOptimisticMsg.targetLabel}`
+                  : activeOptimisticMsg.queued
+                    ? `已排队等待主协调者转达 → ${activeOptimisticMsg.targetLabel}`
+                    : `已转交主协调者 → ${activeOptimisticMsg.targetLabel}`}
               </Text>
               <Text numberOfLines={2} style={{ fontSize: 12.5, color: p.ink }}>
-                {optimisticMsg.text}
+                {activeOptimisticMsg.text}
               </Text>
             </View>
             <Pressable

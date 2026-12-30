@@ -9,6 +9,9 @@
  * Zero React Native / Expo runtime imports so both Hermes and Node tests execute it directly.
  */
 
+import type { AgentSearchTarget } from "@herdr-pocket/protocol";
+import { discardSearchTicket, storeSearchTicket } from "./mobileAgentSearch.ts";
+
 export type AgentNavTab = "chat" | "terminal" | "files" | "subs" | "info";
 
 export const AGENT_OPEN_LOCK_MS = 220;
@@ -21,6 +24,7 @@ export interface AgentRouteTarget {
   fresh?: string;
   sub?: string;
   trail?: string;
+  search?: AgentSearchTarget;
 }
 
 const IMPERATIVE_ROUTER_UNAVAILABLE_RE =
@@ -40,6 +44,7 @@ export interface AgentOpenRouter {
       fresh?: string;
       sub?: string;
       trail?: string;
+      jump?: string;
     };
   }) => unknown;
 }
@@ -163,7 +168,11 @@ export function createMobileNavGuard(nowMs: () => number = () => Date.now()): Mo
     const cleanKey = target.key.trim();
     if (!cleanKey) return false;
     const now = nowMs();
-    const sig = `${safeDecodeKey(cleanKey)}\u0000${target.tab ?? ""}\u0000${target.sub ?? ""}`;
+    const search = target.search;
+    if (search && (target.sub || !search.eventId || (search.agentKey && search.agentKey !== cleanKey))) return false;
+    const tab = search ? "chat" : target.tab;
+    const sig = JSON.stringify([safeDecodeKey(cleanKey), tab, target.sub, search?.sessionKey, search?.eventId,
+      search?.normalizedStart, search?.query, search?.context]);
 
     if (lastOpen !== null) {
       const elapsed = now - lastOpen.at;
@@ -182,8 +191,10 @@ export function createMobileNavGuard(nowMs: () => number = () => Date.now()): Mo
       fresh?: string;
       sub?: string;
       trail?: string;
+      jump?: string;
     } = { key: target.key };
-    if (target.tab) params.tab = target.tab;
+    if (tab) params.tab = tab;
+    if (search) params.jump = storeSearchTicket(target.key, search, now);
     if (target.fresh) params.fresh = target.fresh;
     if (target.sub) params.sub = target.sub;
     if (target.trail) params.trail = target.trail;
@@ -191,11 +202,13 @@ export function createMobileNavGuard(nowMs: () => number = () => Date.now()): Mo
     try {
       const dispatched = router.push({ pathname: "/agent/[key]", params });
       if (dispatched === false) {
+        discardSearchTicket(params.jump);
         lastOpen = null;
         return false;
       }
       return true;
     } catch (err) {
+      discardSearchTicket(params.jump);
       lastOpen = null;
       if (isUnboundRouterError(err)) return false;
       throw err;

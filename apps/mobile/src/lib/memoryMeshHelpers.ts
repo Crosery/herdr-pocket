@@ -385,3 +385,24 @@ export function classifyMemoryTier(attention: number, pinned: boolean): Assistan
   if (attention >= MEMORY_TIER_COLD_THRESHOLD) return "cold";
   return "dormant";
 }
+
+/** Formats honest header title & assistant-ownership banner when `/assistant-config/memories` is opened from a Memo seat. */
+export function formatMemoryLandingScopeBanner(params?: {
+  fromMemo?: string;
+  assistantId?: string;
+  assistantName?: string;
+}): { title: string; banner: string | null } {
+  const aid = params?.assistantId?.trim() || "";
+  const name = params?.assistantName?.trim() || "";
+  if (params?.fromMemo !== "1" && !aid) return { title: "记忆网", banner: null };
+  if (!aid || aid === "main") {
+    return {
+      title: "助理记忆",
+      banner: `当前归属：主助理${name ? `「${name}」` : ""}云端记忆（未开启参考的私密备忘不会出现在此处）`,
+    };
+  }
+  return {
+    title: "助理记忆",
+    banner: `当前查看：云端助理记忆（返回将回到「${name || aid}」的备忘录，专项私有备忘仅存于该助理备忘录内）`,
+  };
+}

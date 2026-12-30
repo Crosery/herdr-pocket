@@ -1,15 +1,8 @@
 import { AppState, type AppStateStatus, type NativeEventSubscription } from "react-native";
 import {
-  DirectDialPool,
-  TransportTraffic,
-  type WebRtcAnswerResult,
-  PROTOCOL_VERSION,
-  computeHairpinBackoffMs, normalizeStunUrlList,
-  isProxyHairpinEvictReason,
-  portalFrameAckBudgetMs,
-  resolveReadRpcWebRtcTimeoutMs,
-  SAFE_IDEMPOTENT_READ_RPCS,
-  sanitizeUserLifecycleState,
+  DirectDialPool, TransportTraffic, type WebRtcAnswerResult, PROTOCOL_VERSION,
+  computeHairpinBackoffMs, formatDirectRouteLabel, normalizeStunUrlList, isProxyHairpinEvictReason,
+  portalFrameAckBudgetMs, resolveReadRpcWebRtcTimeoutMs, SAFE_IDEMPOTENT_READ_RPCS, sanitizeUserLifecycleState,
   type Agent,
   type AssistantOnboardingPatch,
   type ClientFrame,
@@ -42,6 +35,8 @@ import { isMockServer, mockLink, mockApi } from "./mock";
 import * as updateMod from "./update";
 import * as assistantMod from "./assistant";
 import { clearMobileAssistantAttachmentCache } from "./assistantAttachments";
+import { clearMobileAssistantStateEtag } from "./mobileAssistantEtag";
+import { buildFullFileReadViewerScope, clearFullFileReadCache, setFullFileReadViewerScope } from "./mobileFullFileReadCache";
 import { clearMobileSessionEventsCache, setMobileSessionEventsCacheScope } from "./mobileSessionEventsCache";
 import { onLinkBack } from "./assistantConfig";
 import { notifyMobileBotRoomChanged, resetMobileBotRoomLiveSync } from "./mobileBotRoomLiveSync";
@@ -55,10 +50,10 @@ import {
   MOBILE_DIRECT_READ_FAILOVER_MS,
   MOBILE_DIRECT_STALL_BACKOFF_MS,
   MOBILE_RPC_MIN_RETRY_BUDGET_MS,
-  classifyDirectAddr,
   computeMobileDirectStallBackoffMs,
   type DirectHandlers,
 } from "./direct";
+import { MobileFastReprobeRegistry, mobileRouteMemory } from "./routeMemory";
 import { dialMobileRtc, MOBILE_RTC_SIGNAL_MS } from "./mobileRtc";
 import {
   augmentMobilePortalStreamParams,
@@ -139,7 +134,7 @@ export function shallowEqualAgent(a: Agent, b: Agent): boolean {
     a.status !== b.status || a.statusKind !== b.statusKind || a.statusSince !== b.statusSince ||
     a.statusNote !== b.statusNote || a.subscreen !== b.subscreen || a.errored !== b.errored ||
     a.turn !== b.turn || a.title !== b.title || a.name !== b.name || a.where !== b.where ||
-    a.cwd !== b.cwd || a.model !== b.model || a.thinkingLevel !== b.thinkingLevel ||
+    a.spaceId !== b.spaceId || a.spaceName !== b.spaceName || a.tabId !== b.tabId || a.cwd !== b.cwd || a.model !== b.model || a.thinkingLevel !== b.thinkingLevel ||
     a.preview !== b.preview || a.costUsd !== b.costUsd || a.contextTokens !== b.contextTokens ||
     a.contextLimit !== b.contextLimit || a.cacheHitPct !== b.cacheHitPct ||
     a.subagents !== b.subagents || a.subagentsWorking !== b.subagentsWorking ||
@@ -508,7 +503,6 @@ type RNWebSocket = new (url: string, protocols: string | string[] | null, option
 // using the relay until the next normal sweep. An active stream gets a dedicated jittered retry.
 const MAX_DIRECT_DIALS = 4;
 const MAX_QUEUED_DIALS = 64;
-const MAX_DIRECT_ADDRESSES = 8;
 const DIRECT_OFFER_MS = 8_000;
 const DIRECT_RETRY = {baseMs: 3_000, maxMs: 20_000};
 /** Fallback baseline ping wait multiplier when a legacy relay greets without an immediate snapshot. */
@@ -542,7 +536,7 @@ class SocketLink implements Link {
   private appSub: NativeEventSubscription | null = null;
   private priorityUnsub: (() => void) | null = null;
   private deferredProbeWaiters = new Set<(aborted: boolean) => void>();
-  private pendingDirectResume = false;
+  private pendingDirectResume = false; private foregroundDirectReset = false;
   private wasAssistantPriority = false;
   private wasDirectDeferred = false;
   private closed = false;
@@ -557,7 +551,7 @@ class SocketLink implements Link {
   private directTry = new Map<string, DirectAttempt>();
   private suspendedPortalHosts = new Map<string, number>();
   private sessionCursors?: MobileSessionCatchupTracker;
-  private relayPref?: MobileDirectRelayPreferenceTracker;
+  private relayPref?: MobileDirectRelayPreferenceTracker; private fastReprobe = new MobileFastReprobeRegistry();
   private cursors() { return (this.sessionCursors ??= new MobileSessionCatchupTracker()); }
   private pref() { return (this.relayPref ??= new MobileDirectRelayPreferenceTracker()); }
   private readonly dialPool = new DirectDialPool(MAX_DIRECT_DIALS, MAX_QUEUED_DIALS);
@@ -593,8 +587,8 @@ class SocketLink implements Link {
       this.wasAssistantPriority = nowAssistantPriority;
       if (this.wasDirectDeferred && !nowDirectDeferred) {
         if (this.pendingDirectResume && this.ws?.readyState === WebSocket.OPEN && AppState.currentState === "active") {
-          this.pendingDirectResume = false;
-          this.tryDirectAll(false);
+          const resetBackoff = this.foregroundDirectReset; this.pendingDirectResume = false; this.foregroundDirectReset = false;
+          this.tryDirectAll(resetBackoff);
         }
       }
       this.wasDirectDeferred = nowDirectDeferred;
@@ -617,7 +611,7 @@ class SocketLink implements Link {
           this.rttTracker.cancelPendingPing();
           this.clearPingScheduleTimers();
           for (const d of this.direct.values()) d.setSuspended(true);
-          this.cancelDials();
+          this.cancelDials(); this.fastReprobe.stopAll();
           return;
         case "probe_fast":
           // Back in front on an OPEN socket: probe with a tight 1.5s deadline on both welcomed
@@ -625,7 +619,7 @@ class SocketLink implements Link {
           // (catching half-open dead sockets before the user's next send hits 1006).
           for (const d of this.direct.values()) d.setSuspended(false);
           if (this.welcomed || !this.hasReceivedFrame) {
-            this.pendingDirectResume = true;
+            this.pendingDirectResume = true; this.foregroundDirectReset = true;
             this.hb.probeFast(action.timeoutMs || FOREGROUND_RESUME_PROBE_TIMEOUT_MS);
           } else {
             this.ping();
@@ -634,12 +628,12 @@ class SocketLink implements Link {
           return;
         case "reconnect_now":
           for (const d of this.direct.values()) d.setSuspended(false);
-          this.pendingDirectResume = true;
+          this.pendingDirectResume = true; this.foregroundDirectReset = true;
           this.reconnectNow();
           return;
         case "defer_reconnect":
           for (const d of this.direct.values()) d.setSuspended(false);
-          this.pendingDirectResume = true;
+          this.pendingDirectResume = true; this.foregroundDirectReset = true;
           this.foregroundReconnectTimer = setTimeout(() => {
             this.foregroundReconnectTimer = null;
             if (!this.closed && AppState.currentState === "active") {
@@ -795,7 +789,7 @@ class SocketLink implements Link {
       this.rttTracker.reset();
       mobileLinkPriority.onSocketClose();
       (assistantMod as { onAssistantSocketDisconnected?: () => void }).onAssistantSocketDisconnected?.();
-      this.cancelDials();
+      this.cancelDials(); this.fastReprobe.stopAll();
       this.failPending("offline", "连接断开了");
       if (!this.closed) {
         this.notifyRelayStreamsDown("offline", "连接断开了");
@@ -844,7 +838,7 @@ class SocketLink implements Link {
     this.appSub = null;
     for (const d of [...this.direct.values()]) d.close();
     for (const s of this.streams.values()) if (s.bindRetryTimer) { clearTimeout(s.bindRetryTimer); s.bindRetryTimer = undefined; }
-    this.direct.clear(); this.cancelDials(); this.directTry.clear();
+    this.direct.clear(); this.cancelDials(); this.fastReprobe.stopAll(); this.directTry.clear();
     this.lastGoodDirectAddr.clear(); this.relayStunUrls = [];
     const prevWs = this.ws;
     this.ws = null;
@@ -868,7 +862,7 @@ class SocketLink implements Link {
     const prevWs = this.ws;
     this.ws = null;
     this.detachWs(prevWs);
-    this.cancelDials();
+    this.cancelDials(); this.fastReprobe.stopAll();
     // Calls sent on the old socket will never be answered: fail them now so they are asked again on the new one.
     this.failPending("offline", "连接断开了");
     this.notifyRelayStreamsDown("offline", "连接断开了");
@@ -1042,7 +1036,7 @@ class SocketLink implements Link {
         if (!p) return;
         this.pending.delete(f.id);
         clearTimeout(p.timer);
-        if (f.error && f.error.code !== "not_found") applog("warn", "rpc", `${p.method ?? "call"} failed: ${f.error.code}: ${f.error.message}`, { to: p.to });
+        if (f.error && f.error.code !== "not_found") applog("warn", "rpc", `${p.method ?? "call"} failed: ${f.error.code}${p.method?.startsWith("portal.") ? "" : `: ${f.error.message}`}`, { to: p.to });
         if (f.error) {
           const { code, message } = f.error;
           // Existing relays report a lost host connection after forwarding as an offline response.
@@ -1173,7 +1167,7 @@ class SocketLink implements Link {
 
   directEndpoint(to: string): { addr: string; port: number } | null {
     const link = this.direct.get(to);
-    return link?.open && link.kind !== "webrtc-p2p" ? { addr: link.addr, port: link.port } : null;
+    return link?.open && link.kind !== "webrtc-p2p" && link.kind !== "native-udp-p2p" && link.port > 0 ? { addr: link.addr, port: link.port } : null;
   }
 
   suspendPortalStreams(to: string): () => void {
@@ -1324,7 +1318,7 @@ class SocketLink implements Link {
   }
 
   private removeDirect(to: string) {
-    this.cancelDial(to);
+    this.cancelDial(to); this.fastReprobe.stop(to);
     const attempt = this.directTry.get(to);
     if (attempt) this.clearAttemptAuxTimers(attempt);
     this.directTry.delete(to);
@@ -1350,6 +1344,9 @@ class SocketLink implements Link {
       device?.kind === "host" && device.online && !this.direct.get(to)?.open;
   }
 
+  private scheduleFastReprobe(to: string) {
+    if (!this.closed && mobileRouteMemory.getRoutePreference() !== "relay_only") this.fastReprobe.schedule(to, () => { if (this.canDial(to)) this.tryDirect(to, false); }, () => !this.closed && !this.direct.get(to)?.open && this.ws?.readyState === WebSocket.OPEN);
+  }
   private scheduleRetry(to: string, t: DirectAttempt) {
     if (t.retry || !this.canDial(to) || !this.subscribed(to) || !Number.isFinite(t.next)) return;
     t.retry = setTimeout(() => {
@@ -1397,7 +1394,7 @@ class SocketLink implements Link {
 
   /** Keep the relay active while negotiating. Every attempt belongs to exactly one device generation. */
   private tryDirect(to: string, now: boolean) {
-    if (!this.canDial(to)) return;
+    if (!this.canDial(to) || mobileRouteMemory.getRoutePreference() === "relay_only") return;
     const prioritySnap = mobileLinkPriority.getSnapshot();
     const deferForRecovery =
       this.welcomed &&
@@ -1441,11 +1438,11 @@ class SocketLink implements Link {
         try {
           const offer = await this.relayCall(to, "direct.offer", {}, DIRECT_OFFER_MS, dial.signal) as DirectOffer;
           if (!current()) return;
-          const addrs = orderDirectOfferAddrs(offer.addrs, this.lastGoodDirectAddr.get(to)).slice(0, MAX_DIRECT_ADDRESSES);
+          const addrs = orderDirectOfferAddrs(offer.addrs, this.lastGoodDirectAddr.get(to));
           link = await DirectLink.open(to, {...offer, addrs}, handlers, dial.signal);
         } catch (error) {
           // WS may be disabled or unreachable even though the host supports the separate ICE RPC.
-          if (!current()) return;
+          if (!current() || mobileRouteMemory.getRoutePreference() === "relay_only") return;
           if (error instanceof RelayError && error.code !== "unsupported") throw error;
           if (error instanceof DirectError && (error.code === "forbidden" || error.code === "unauthorized")) throw error;
           const rtc = await dialMobileRtc(to, offer =>
@@ -1473,7 +1470,7 @@ class SocketLink implements Link {
             return;
           }
         }
-        t.next = 0;
+        t.next = 0; this.fastReprobe.stop(to);
         if (link.kind !== "webrtc-p2p") this.lastGoodDirectAddr.set(to, link.addr);
         this.direct.set(to, link);
         this.armHealthyResetTimer(to, t, link);
@@ -1501,7 +1498,7 @@ class SocketLink implements Link {
         if (t.unsupported || code === "forbidden" || code === "unauthorized") t.next = Infinity;
         else {
           t.next = Date.now() + computeMobileBackoffMs(t.fails++, DIRECT_RETRY);
-          this.scheduleRetry(to, t);
+          this.scheduleRetry(to, t); this.scheduleFastReprobe(to);
         }
       } finally {
         if (t.dial === dial) t.dial = undefined;
@@ -1535,6 +1532,7 @@ class SocketLink implements Link {
         t.next = Date.now() + computeMobileBackoffMs(t.fails, DIRECT_RETRY);
       }
       this.scheduleRetry(link.to, t);
+      if (!link.wasEvictedForHairpin) this.scheduleFastReprobe(link.to);
     } else {
       applog("info", "link", "direct link closed, using the relay");
     }
@@ -1654,7 +1652,7 @@ class SocketLink implements Link {
         const failoverBudgetMs = Math.max(Math.min(timeoutMs, MOBILE_RPC_MIN_RETRY_BUDGET_MS), timeoutMs - Math.max(0, Date.now() - attemptStartedAt));
         return this.relayCall(to, method, params, failoverBudgetMs);
       }
-      if (e.code !== "not_found") applog("warn", "rpc", `${method} failed over the direct link: ${e.code}: ${e.message}`, { to });
+      if (e.code !== "not_found") applog("warn", "rpc", `${method} failed over the direct link: ${e.code}${method.startsWith("portal.") ? "" : `: ${e.message}`}`, { to });
       throw new RelayError(e.code, e.message, e.uncertain);
     });
   }
@@ -1701,7 +1699,7 @@ class SocketLink implements Link {
     for (const d of [...this.direct.values()]) d.close();
     for (const s of this.streams.values()) if (s.bindRetryTimer) { clearTimeout(s.bindRetryTimer); s.bindRetryTimer = undefined; }
     this.direct.clear();
-    this.cancelDials();
+    this.cancelDials(); this.fastReprobe.stopAll();
     for (const attempt of this.directTry.values()) this.clearAttemptAuxTimers(attempt);
     this.directTry.clear();
     this.lastGoodDirectAddr.clear(); this.relayStunUrls = [];
@@ -1742,7 +1740,7 @@ export function currentLinkLifetime() {
 
 export function startLink(server: string, token: string) {
   stopLink();
-  currentServerUrl = server; currentAuthToken = token; setMobileSessionEventsCacheScope(server);
+  currentServerUrl = server; currentAuthToken = token; setMobileSessionEventsCacheScope(server); setFullFileReadViewerScope(buildFullFileReadViewerScope(server, token, useSettings.getState().deviceId));
   current = isMockServer(server) ? mockLink() : new SocketLink(server, token);
   if (isMockServer(server)) {
     void assistantMod.loadAssistant();
@@ -1754,7 +1752,7 @@ export function startLink(server: string, token: string) {
 export function stopLink() {
   linkLifetime.abort(); linkLifetime = new AbortController(); linkGeneration++;
   current?.close(); current = null; currentServerUrl = null; currentAuthToken = null;
-  mobileLinkPriority.reset(); resetMobileUiStateSyncSession(); clearMobileAssistantAttachmentCache(); clearMobileSessionEventsCache(); setMobileSessionEventsCacheScope(null); resetMobileBotRoomLiveSync(); useLive.getState().reset();
+  mobileLinkPriority.reset(); resetMobileUiStateSyncSession(); clearMobileAssistantAttachmentCache(); clearMobileAssistantStateEtag(); clearFullFileReadCache(); clearMobileSessionEventsCache(); setMobileSessionEventsCacheScope(null); resetMobileBotRoomLiveSync(); useLive.getState().reset();
 }
 
 setMobileUiStateSyncTransport({
@@ -1865,7 +1863,7 @@ export function getDirectTransportInfo(to: string): {
       kind: link.kind,
       traffic,
       isDirect: true,
-      label: isRtc ? "WebRTC 直连" : classifyDirectAddr(link.addr, link.kind === "mapped-tcp-p2p" ? "mapped_public" : undefined).label,
+      label: formatDirectRouteLabel(link.kind).label,
       addr: isRtc ? null : link.addr,
       rttMs: link.getRttMs(),
     };

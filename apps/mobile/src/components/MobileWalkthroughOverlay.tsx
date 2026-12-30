@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Pressable, View } from "react-native";
 import { Text } from "react-native-paper";
-import { usePathname, type Href } from "expo-router";
+import { usePathname, useSegments, type Href } from "expo-router";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useLive, useSettings } from "../lib/store";
@@ -20,7 +20,8 @@ import {
   type MobileTourRoute,
   type MobileWalkthroughState,
 } from "../lib/mobileWalkthrough";
-import { shouldAutoOpenMobileAssistantOnboarding } from "../lib/mobileAssistantOnboarding";
+import { isMobileAssistantTabRoute, shouldAutoOpenMobileAssistantOnboarding } from "../lib/mobileAssistantOnboarding";
+import { useMobileAssistantPageOnboardingReady } from "../lib/mobileAssistantPageOnboardingState";
 import { resolveDevicesWalkthroughCopy } from "../lib/mobilePairingMode";
 import { useMobileRouterReady } from "../lib/routerReadiness";
 import { useSafeWindowDimensions } from "../lib/safeWindowDimensions";
@@ -102,6 +103,7 @@ export function MobileWalkthroughOverlay() {
   const { width, height } = useSafeWindowDimensions();
   const compact = width <= 360 || height <= 720;
   const pathname = usePathname();
+  const segments = useSegments();
   const { ready: routerReady, safeNavigate, safePush } = useMobileRouterReady();
   const server = useSettings((s) => s.server);
   const hydrated = useSettings((s) => s.hydrated);
@@ -121,17 +123,24 @@ export function MobileWalkthroughOverlay() {
   const activationDispatchRef = useRef<string | null>(null);
   const lastSavedStepRef = useRef<number | null>(null);
 
+  const pageOnb = useMobileAssistantPageOnboardingReady(server);
+  const inAssistantView = isMobileAssistantTabRoute(pathname, segments);
   const assistantOnboardingActive =
     assistantOnboardingOpen ||
-    shouldAutoOpenMobileAssistantOnboarding({
-      hydrated,
-      hasServer: Boolean(server),
-      lifecycleServerSynced: lifecycleSynced,
-      lifecycle,
-      lifecycleLegacyFallback,
-      configLoaded: assistantConfig !== null,
-      legacyOnboardingCompleted: assistantConfig?.onboardingCompleted,
-    });
+    Boolean(hydrated && server && inAssistantView && (!pageOnb.ready || !pageOnb.seen)) ||
+    (pageOnb.ready &&
+      !pageOnb.seen &&
+      shouldAutoOpenMobileAssistantOnboarding({
+        hydrated,
+        hasServer: Boolean(server),
+        lifecycleServerSynced: lifecycleSynced,
+        lifecycle,
+        lifecycleLegacyFallback,
+        configLoaded: assistantConfig !== null,
+        legacyOnboardingCompleted: assistantConfig?.onboardingCompleted,
+        server,
+        inAssistantView,
+      }));
 
   useEffect(() => {
     if (!hydrated || !server || tutorialStatus !== 0 || synced) {

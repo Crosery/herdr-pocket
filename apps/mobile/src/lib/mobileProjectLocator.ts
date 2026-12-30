@@ -132,6 +132,7 @@ export function buildMobileProjectDirectory(
   agents: readonly Agent[],
   devices: Readonly<Record<string, Pick<Device, "id" | "name" | "online">>>,
   isOnline: (a: Agent) => boolean,
+  getSpaceName: (a: Agent) => string | null = agentSpace,
 ): ProjectSummaryItem[] {
   const byProject = new Map<
     string,
@@ -149,7 +150,7 @@ export function buildMobileProjectDirectory(
   >();
 
   for (const agent of agents) {
-    const name = agentSpace(agent);
+    const name = getSpaceName(agent);
     if (!name) continue;
     const cur = byProject.get(name) ?? {
       count: 0,
@@ -415,13 +416,15 @@ export function buildClassicAgentSpaceGroups(input: {
   canFold: boolean;
   explicitlyFoldedGroups: readonly string[];
   manuallyExpandedSpaceFolds: ReadonlySet<string>;
+  getSpaceName?: (a: Agent) => string | null;
 }): ClassicHostSpaceGroups[] {
+  const getSpaceName = input.getSpaceName ?? agentSpace;
   const byHost = new Map<string, Map<string, Agent[]>>();
   let totalSpaces = 0;
   let totalShown = 0;
   for (const a of input.agents) {
     totalShown += 1;
-    const sp = agentSpace(a) ?? UNSPACED_SENTINEL;
+    const sp = getSpaceName(a) ?? UNSPACED_SENTINEL;
     const m = byHost.get(a.deviceId) ?? new Map<string, Agent[]>();
     if (!m.has(sp)) totalSpaces += 1;
     byHost.set(a.deviceId, m);

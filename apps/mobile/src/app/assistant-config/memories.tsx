@@ -12,7 +12,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, RefreshControl, ScrollView, StyleSheet, TextInput, View } from "react-native";
 import { Text } from "react-native-paper";
-import { Stack } from "expo-router";
+import * as expoRouter from "expo-router";
+import { confirmMobileMemoGraphExplicitReturn } from "../../lib/mobileMemoGraphReturn";
 import { mobileRouter as router } from "../../lib/routerReadiness";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import * as Haptics from "expo-haptics";
@@ -65,6 +66,7 @@ import {
   filterMemoryNodes,
   formatMemoryHitRateBadge,
   formatMemoryHopLabel,
+  formatMemoryLandingScopeBanner,
   formatMemoryNodeSourceBrief,
   formatMemoryScorePercent,
   formatMemorySourceLabel,
@@ -86,12 +88,28 @@ const DETAIL_NEIGHBOR_LIMIT = 40;
 
 export default function AssistantMemoriesScreen() {
   const p = usePalette();
+  const routeParams = typeof expoRouter.useLocalSearchParams === "function"
+    ? expoRouter.useLocalSearchParams<{ fromMemo?: string; assistantId?: string; assistantName?: string }>()
+    : {};
+  const navigation = typeof expoRouter.useNavigation === "function" ? expoRouter.useNavigation() : null;
+  const fromMemo = routeParams.fromMemo === "1";
+  const scopeLanding = useMemo(() => formatMemoryLandingScopeBanner(routeParams), [routeParams.fromMemo, routeParams.assistantId, routeParams.assistantName]);
   useConfigWatch("memories");
+
+  useEffect(() => {
+    const nav = navigation as unknown as { addListener?: (ev: string, cb: (e: { data?: { action?: { type?: string } } }) => void) => () => void } | null;
+    if (!fromMemo || !nav || typeof nav.addListener !== "function") return;
+    return nav.addListener("beforeRemove", (e) => {
+      const actionType = e?.data?.action?.type;
+      if (actionType === "GO_BACK" || actionType === "POP") confirmMobileMemoGraphExplicitReturn();
+    });
+  }, [fromMemo, navigation]);
 
   const memories = useAssistantConfig((s) => s.memories);
   const memoryEdges = useAssistantConfig((s) => s.memoryEdges);
   const memoryStats = useAssistantConfig((s) => s.memoryStats);
   const memoriesError = useAssistantConfig((s) => s.memoriesError);
+  const scopeEpoch = useAssistantConfig((s) => s.scopeEpoch);
 
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<MemoryFilterKey>("all");
@@ -110,33 +128,33 @@ export default function AssistantMemoriesScreen() {
   const [toast, setToast] = useState<string | null>(null);
 
   const searchSeqRef = useRef(0);
+  const scopeEpochRef = useRef(scopeEpoch);
+  scopeEpochRef.current = scopeEpoch;
   const trimmedQuery = query.trim();
+  const trimmedQueryRef = useRef(trimmedQuery);
+  trimmedQueryRef.current = trimmedQuery;
   const isSearchActive = trimmedQuery.length > 0;
 
-  // Debounced live associative search against `POST /v1/assistant/memories/search` (generation-fenced).
+  // Reset all scoped search/selection/toast state whenever server or device switches (even without remount).
   useEffect(() => {
-    const seq = ++searchSeqRef.current;
-    if (!trimmedQuery) {
-      return;
-    }
-    const timer = setTimeout(() => {
-      setSearching(true);
-      setSearchError(null);
-      void searchMemories(trimmedQuery)
-        .then((res) => {
-          if (searchSeqRef.current !== seq) return;
-          setSearchHits(res.hits);
-        })
-        .catch((err) => {
-          if (searchSeqRef.current !== seq) return;
-          setSearchError((err as Error).message);
-        })
-        .finally(() => {
-          if (searchSeqRef.current === seq) setSearching(false);
-        });
-    }, MEMORY_SEARCH_DEBOUNCE_MS);
+    searchSeqRef.current += 1;
+    setQuery(""); setSearchHits(null); setSearchError(null); setSearching(false); setSelectedId(null); setHistoryStack([]); setEditorMode(null); setLinkSheetSource(null); setConfirmDelete(null); setToast(null);
+  }, [scopeEpoch]);
+
+  const runFencedSearch = useCallback((opScope: number, opQuery: string) => {
+    if (!opQuery || scopeEpochRef.current !== opScope || trimmedQueryRef.current !== opQuery) return Promise.resolve();
+    const seq = ++searchSeqRef.current; setSearching(true); setSearchError(null);
+    return searchMemories(opQuery).then((res) => { if (searchSeqRef.current === seq && scopeEpochRef.current === opScope && trimmedQueryRef.current === opQuery) { setSearchHits(res.hits); setSearchError(null); } })
+      .catch((err) => { if (searchSeqRef.current === seq && scopeEpochRef.current === opScope && trimmedQueryRef.current === opQuery) setSearchError((err as Error).message); })
+      .finally(() => { if (searchSeqRef.current === seq) setSearching(false); });
+  }, []);
+
+  useEffect(() => {
+    const seq = ++searchSeqRef.current; const opScope = scopeEpochRef.current;
+    if (!trimmedQuery) return;
+    const timer = setTimeout(() => { if (searchSeqRef.current === seq && scopeEpochRef.current === opScope) void runFencedSearch(opScope, trimmedQuery); }, MEMORY_SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
-  }, [trimmedQuery]);
+  }, [trimmedQuery, scopeEpoch, runFencedSearch]);
 
   const handleQueryChange = useCallback((next: string) => {
     setQuery(next);
@@ -148,14 +166,20 @@ export default function AssistantMemoriesScreen() {
     }
   }, []);
 
+  const liveSearchHits = useMemo(() => {
+    if (!searchHits || !memories) return searchHits;
+    const byId = new Map(memories.map((n) => [n.id, n]));
+    return searchHits.flatMap((hit) => { const fresh = byId.get(hit.node.id); return fresh ? [{ ...hit, node: fresh }] : []; });
+  }, [searchHits, memories]);
+
   const nodeById = useMemo(() => {
     const map = new Map<string, AssistantMemoryNode>();
     for (const n of memories ?? []) map.set(n.id, n);
-    for (const hit of searchHits ?? []) {
+    for (const hit of liveSearchHits ?? []) {
       if (!map.has(hit.node.id)) map.set(hit.node.id, hit.node);
     }
     return map;
-  }, [memories, searchHits]);
+  }, [memories, liveSearchHits]);
 
   const neighborCounts = useMemo(() => buildNeighborCountMap(memoryEdges), [memoryEdges]);
   const hitSummary = useMemo(
@@ -178,14 +202,14 @@ export default function AssistantMemoriesScreen() {
   );
 
   const onRefresh = useCallback(() => {
+    const opScope = scopeEpochRef.current;
+    const opQuery = trimmedQueryRef.current;
     setRefreshing(true);
     void loadMemories()
-      .then(() => {
-        if (trimmedQuery) return searchMemories(trimmedQuery).then((res) => setSearchHits(res.hits));
-      })
+      .then(() => runFencedSearch(opScope, opQuery))
       .catch(() => undefined)
-      .finally(() => setRefreshing(false));
-  }, [trimmedQuery]);
+      .finally(() => { if (scopeEpochRef.current === opScope) setRefreshing(false); });
+  }, [runFencedSearch]);
 
   const openInspector = useCallback((id: string) => {
     setHistoryStack([]);
@@ -211,21 +235,21 @@ export default function AssistantMemoriesScreen() {
   }, []);
 
   const handleTogglePin = useCallback(async (node: AssistantMemoryNode) => {
+    const opScope = scopeEpochRef.current; const opQuery = trimmedQueryRef.current;
     setBusyAction(true);
     try {
       const nextPinned = !node.pinned;
       await updateMemory(node.id, { pinned: nextPinned });
+      if (scopeEpochRef.current !== opScope) return;
       Haptics.selectionAsync().catch(() => undefined);
       setToast(nextPinned ? "已钉选" : "已取消钉选");
-      if (trimmedQuery) {
-        void searchMemories(trimmedQuery).then((res) => setSearchHits(res.hits)).catch(() => undefined);
-      }
+      void runFencedSearch(opScope, opQuery);
     } catch (e) {
-      setToast((e as Error).message);
+      if (scopeEpochRef.current === opScope) setToast((e as Error).message);
     } finally {
-      setBusyAction(false);
+      if (scopeEpochRef.current === opScope) setBusyAction(false);
     }
-  }, [trimmedQuery]);
+  }, [runFencedSearch]);
 
   const handleMarkReviewed = useCallback(async (node: AssistantMemoryNode) => {
     setBusyAction(true);
@@ -242,25 +266,21 @@ export default function AssistantMemoriesScreen() {
 
   const handleConfirmDelete = useCallback(async () => {
     if (!confirmDelete) return;
-    const target = confirmDelete;
-    setConfirmDelete(null);
-    setBusyAction(true);
+    const target = confirmDelete; const opScope = scopeEpochRef.current; const opQuery = trimmedQueryRef.current;
+    setConfirmDelete(null); setBusyAction(true);
     try {
       await deleteMemory(target.id);
-      if (selectedId === target.id) {
-        setSelectedId(null);
-        setHistoryStack([]);
-      }
+      if (scopeEpochRef.current !== opScope) return;
+      setSearchHits((prev) => (prev ? prev.filter((h) => h.node.id !== target.id) : prev));
+      if (selectedId === target.id) { setSelectedId(null); setHistoryStack([]); }
       setToast("已删除");
-      if (trimmedQuery) {
-        void searchMemories(trimmedQuery).then((res) => setSearchHits(res.hits)).catch(() => undefined);
-      }
+      void runFencedSearch(opScope, opQuery);
     } catch (e) {
-      setToast((e as Error).message);
+      if (scopeEpochRef.current === opScope) setToast((e as Error).message);
     } finally {
-      setBusyAction(false);
+      if (scopeEpochRef.current === opScope) setBusyAction(false);
     }
-  }, [confirmDelete, selectedId, trimmedQuery]);
+  }, [confirmDelete, selectedId, runFencedSearch]);
 
   const handleUnlinkEdge = useCallback(async (edge: AssistantMemoryEdge) => {
     setBusyAction(true);
@@ -275,31 +295,28 @@ export default function AssistantMemoriesScreen() {
     }
   }, []);
 
+  const handleExplicitBackToMemo = useCallback(() => {
+    Haptics.selectionAsync().catch(() => undefined);
+    confirmMobileMemoGraphExplicitReturn();
+    router.back();
+  }, []);
+
   const header = (
-    <Stack.Screen
+    <expoRouter.Stack.Screen
       options={{
-        title: "记忆网",
+        title: scopeLanding.title,
+        ...(fromMemo ? {
+          headerLeft: () => (
+            <Pressable testID="mobile-memory-back-to-memo" accessibilityRole="button" accessibilityLabel="返回备忘录" onPress={handleExplicitBackToMemo} hitSlop={8}
+              style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 2, paddingHorizontal: 8, paddingVertical: 5, borderRadius: radius.pill, backgroundColor: pressed ? p.surface3 : "transparent" })}>
+              <MaterialCommunityIcons name="chevron-left" size={20} color={p.ink} />
+              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13.5, color: p.ink }}>返回</Text>
+            </Pressable>
+          ),
+        } : {}),
         headerRight: () => (
-          <Pressable
-            accessibilityRole="button"
-            accessibilityLabel="新建记忆"
-            onPress={() => {
-              Haptics.selectionAsync().catch(() => undefined);
-              setEditorMode({ mode: "create" });
-            }}
-            hitSlop={8}
-            style={({ pressed }) => ({
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 4,
-              paddingHorizontal: 10,
-              paddingVertical: 6,
-              borderRadius: radius.pill,
-              backgroundColor: pressed ? p.surface3 : p.surface2,
-              borderWidth: StyleSheet.hairlineWidth,
-              borderColor: p.divider,
-            })}
-          >
+          <Pressable accessibilityRole="button" accessibilityLabel="新建记忆" onPress={() => { Haptics.selectionAsync().catch(() => undefined); setEditorMode({ mode: "create" }); }} hitSlop={8}
+            style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 10, paddingVertical: 6, borderRadius: radius.pill, backgroundColor: pressed ? p.surface3 : p.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: p.divider })}>
             <MaterialCommunityIcons name="plus" size={16} color={p.ink} />
             <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.ink }}>新建</Text>
           </Pressable>
@@ -336,6 +353,7 @@ export default function AssistantMemoriesScreen() {
         }}
       >
         {/* Calm Minimal Summary Header */}
+        {scopeLanding.banner ? <Text testID="mobile-memory-scope-banner" style={{ fontSize: 12, color: p.muted, paddingHorizontal: 2 }}>{scopeLanding.banner}</Text> : null}
         <View
           accessibilityHint={memoryStats ? formatMemoryStatsBanner(memoryStats) : undefined}
           style={{
@@ -477,22 +495,9 @@ export default function AssistantMemoriesScreen() {
                   setFilter("unhit");
                   setSortBy("recall_desc");
                 }}
-                style={({ pressed }) => ({
-                  paddingHorizontal: 9,
-                  paddingVertical: 4,
-                  borderRadius: radius.pill,
-                  backgroundColor: filter === "unhit" ? p.primary : pressed ? p.surface3 : p.surface2,
-                  borderWidth: StyleSheet.hairlineWidth,
-                  borderColor: filter === "unhit" ? p.primary : p.divider,
-                })}
+                style={({ pressed }) => ({ paddingHorizontal: 9, paddingVertical: 4, borderRadius: radius.pill, backgroundColor: filter === "unhit" ? p.primary : pressed ? p.surface3 : p.surface2, borderWidth: StyleSheet.hairlineWidth, borderColor: filter === "unhit" ? p.primary : p.divider })}
               >
-                <Text
-                  style={{
-                    fontFamily: fonts.bodySemi,
-                    fontSize: 11.5,
-                    color: filter === "unhit" ? p.onPrimary : p.muted,
-                  }}
-                >
+                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: filter === "unhit" ? p.onPrimary : p.muted }}>
                   未命中 {hitSummary.unhitNodes}
                 </Text>
               </Pressable>
@@ -502,68 +507,30 @@ export default function AssistantMemoriesScreen() {
         ) : null}
 
         {/* Clean Associative Search Bar */}
-        <PocketSearch
-          value={query}
-          onChangeText={handleQueryChange}
-          placeholder="搜索记忆"
-          accessibilityLabel="搜索记忆"
-        />
+        <PocketSearch value={query} onChangeText={handleQueryChange} placeholder="搜索记忆" accessibilityLabel="搜索记忆" />
 
         {/* Filter Pills + Hit-Efficiency Sort (browse mode) OR Quiet Search Status */}
         {isSearchActive ? (
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 2 }}>
             {searching ? <PocketSpinner size={13} color={p.muted} /> : null}
             <Text style={{ fontSize: 12.5, fontFamily: fonts.bodySemi, color: p.muted }}>
-              {searching
-                ? "正在检索…"
-                : searchError
-                  ? searchError
-                  : `找到 ${searchHits?.length ?? 0} 条相关记忆`}
+              {searching ? "正在检索…" : searchError ? searchError : `找到 ${liveSearchHits?.length ?? 0} 条相关记忆`}
             </Text>
           </View>
         ) : (
           <View style={{ gap: space.xs }}>
             <PocketChips>
               {MEMORY_FILTER_CHIPS.map((chip) => {
-                const count =
-                  chip.key === "review"
-                    ? reviewCount
-                    : chip.key === "high_hit"
-                      ? hitSummary.highHitNodes
-                      : chip.key === "needs_verification"
-                        ? hitSummary.needsVerificationNodes
-                        : chip.key === "never_recalled"
-                          ? hitSummary.neverRecalledNodes
-                          : chip.key === "unhit"
-                            ? hitSummary.unhitNodes
-                            : 0;
+                const count = chip.key === "review" ? reviewCount : chip.key === "high_hit" ? hitSummary.highHitNodes : chip.key === "needs_verification" ? hitSummary.needsVerificationNodes : chip.key === "never_recalled" ? hitSummary.neverRecalledNodes : chip.key === "unhit" ? hitSummary.unhitNodes : 0;
                 const suffix = count > 0 && chip.key !== "all" ? ` ${count}` : "";
-                return (
-                  <PocketChip
-                    key={chip.key}
-                    on={filter === chip.key}
-                    label={`${chip.label}${suffix}`}
-                    onPress={() => {
-                      Haptics.selectionAsync().catch(() => undefined);
-                      setFilter(chip.key);
-                    }}
-                  />
-                );
+                return <PocketChip key={chip.key} on={filter === chip.key} label={`${chip.label}${suffix}`} onPress={() => { Haptics.selectionAsync().catch(() => undefined); setFilter(chip.key); }} />;
               })}
             </PocketChips>
             <View style={{ gap: 4 }}>
               <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.faint }}>排序</Text>
               <PocketChips>
                 {MEMORY_SORT_CHIPS.map((opt) => (
-                  <PocketChip
-                    key={opt.key}
-                    on={sortBy === opt.key}
-                    label={opt.label}
-                    onPress={() => {
-                      Haptics.selectionAsync().catch(() => undefined);
-                      setSortBy(opt.key);
-                    }}
-                  />
+                  <PocketChip key={opt.key} on={sortBy === opt.key} label={opt.label} onPress={() => { Haptics.selectionAsync().catch(() => undefined); setSortBy(opt.key); }} />
                 ))}
               </PocketChips>
             </View>
@@ -572,9 +539,9 @@ export default function AssistantMemoriesScreen() {
 
         {/* Calm Minimal Memory List */}
         {isSearchActive ? (
-          searchHits && searchHits.length > 0 ? (
+          liveSearchHits && liveSearchHits.length > 0 ? (
             <Card style={{ overflow: "hidden" }}>
-              {searchHits.map((hit, idx) => (
+              {liveSearchHits.map((hit, idx) => (
                 <MemoryRowCard
                   key={hit.node.id}
                   node={hit.node}
@@ -647,12 +614,11 @@ export default function AssistantMemoriesScreen() {
           mode={editorMode}
           onDismiss={() => setEditorMode(null)}
           onSaved={(savedNode, msg) => {
-            setEditorMode(null);
-            setSelectedId(savedNode.id);
-            setToast(msg);
-            if (trimmedQuery) {
-              void searchMemories(trimmedQuery).then((res) => setSearchHits(res.hits)).catch(() => undefined);
-            }
+            const opScope = scopeEpochRef.current; const opQuery = trimmedQueryRef.current;
+            if (memories && !memories.some((n) => n.id === savedNode.id)) return;
+            setEditorMode(null); setSelectedId(savedNode.id); setToast(msg);
+            setSearchHits((prev) => (prev ? prev.map((h) => (h.node.id === savedNode.id ? { ...h, node: savedNode } : h)) : prev));
+            void runFencedSearch(opScope, opQuery);
           }}
           onError={setToast}
         />

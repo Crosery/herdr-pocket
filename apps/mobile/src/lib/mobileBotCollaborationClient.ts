@@ -4,11 +4,15 @@
  * degrades gracefully to local synthesis from live agents + assistant actions + project bots.
  */
 import { create } from "zustand";
+import { MOBILE_BOT_ROOM_POLL_INTERVAL_MS, ROOM_TIMEOUT_MS as REQUEST_TIMEOUT_MS, MobileBotRoomBusyError, runMobileRoomDeletion,
+  createMobileBotRoomHttpError, isMobileBotRoomStopped, type MobileRoomSend, type MobileRoomStopOptions } from "./mobilePhoneTeamRequest";
 import {
   ASSISTANT_NEEDS_YOU_PATH, BOT_HANDOFFS_API_PREFIX, BOT_PRESET_TEMPLATES, BOT_ROLE_KINDS, BOT_ROOMS_API_PREFIX,
-  type Agent, type AssistantItem, type BotHandoffRecord, type BotRoleKind, type BotRoomMessage as ProtocolBotRoomMessage,
-  type BotRoomRecord as ProtocolBotRoomRecord, type BotRoomReplyMode, type BotTemplateId, type BotTurnFailureCode, type Device,
-  type NeedsYouItem as ProtocolNeedsYouItem, type NeedsYouOverview, type NeedsYouSource, type NeedsYouUrgency, type ProjectBotOverviewSnapshot,
+  BOT_ROOM_FULL_TEXT_UNSUPPORTED, BOT_ROOM_MEMBER_UNSUPPORTED, botRoomComposerPath, botRoomMemberIds, checkBotRoomMemberReceipt, confirmBotRoomDeletion, sameBotRoomMembers,
+  botRoomTurnStopPath, checkBotRoomTurnResult, BOT_ROOM_STOP_UNCONFIRMED,
+  type BotHandoffRecord, type BotRoleKind, type BotRoomMessage as ProtocolBotRoomMessage,
+  type BotRoomRecord as ProtocolBotRoomRecord, type BotRoomReplyMode, type BotTemplateId, type BotTurnFailureCode,
+  type NeedsYouOverview, type NeedsYouSource, type NeedsYouUrgency,
 } from "@herdr-pocket/protocol";
 import {
   EMPTY_MOBILE_BOT_ROOM_LIVE_REPLIES, applyMobileBotRoomLiveReplies, beginMobileBotRoomHistoryFetch, beginMobileBotRoomLiveFetch,
@@ -16,7 +20,7 @@ import {
   notifyMobileBotRoomChanged, registerMobileBotRoomLiveRefresher, resetMobileBotRoomLiveSync, subscribeOpenMobileBotRoom,
   useMobileBotRoomLive, type BotRoomLiveReply,
 } from "./mobileBotRoomLiveSync";
-import { loadToken } from "./auth";
+import * as auth from "./auth";
 import {
   MOBILE_DEFAULT_TOPIC_LABEL, buildMobileBotRoomMessagePayload, buildUniqueMobileTopicLabels,
   captureMobileProjectIdentity, clearAllMobileBotLastDirectRooms, clearMobileBotLastDirectRoom,
@@ -39,8 +43,7 @@ import { useLive, useSettings } from "./store";
 export const NEEDS_YOU_API_PATH = ASSISTANT_NEEDS_YOU_PATH;
 export const BOT_ROOMS_API_PATH = BOT_ROOMS_API_PREFIX;
 export const BOT_HANDOFFS_API_PATH = BOT_HANDOFFS_API_PREFIX;
-/** Polling cadence while a multi-bot room has queued/running async handoff replies. */
-export const MOBILE_BOT_ROOM_POLL_INTERVAL_MS = 1_500;
+export { MOBILE_BOT_ROOM_POLL_INTERVAL_MS, createMobileBotRoomMessageRequestId } from "./mobilePhoneTeamRequest";
 /** Upper bound on poll cycles per turn so stalled handoffs cannot poll indefinitely. */
 export const MOBILE_BOT_ROOM_POLL_MAX_CYCLES = 20;
 export {
@@ -50,9 +53,6 @@ export {
 };
 export type { BotHandoffRecord, BotRoleKind, BotRoomLiveReply, BotRoomReplyMode, BotTemplateId, NeedsYouOverview, NeedsYouSource, NeedsYouUrgency };
 
-const REQUEST_TIMEOUT_MS = 10_000;
-/** Relay direct-message `requestId` maximum length contract. */
-const MOBILE_REQUEST_ID_MAX_LEN = 128;
 export const MOBILE_BOT_ROLE_KIND_LABELS: Record<BotRoleKind, string> = { project: "项目推进", specialist: "调研分析", reviewer: "代码审查", ops: "日常巡检" };
 export const NEEDS_YOU_SOURCE_LABELS: Record<NeedsYouSource, string> = { agent_blocked: "等待输入", approval: "待审批", bot_decision: "助理请示", handoff: "协作交接", schedule: "定时提醒" };
 export {
@@ -64,53 +64,12 @@ export {
 export type { MobileBotDirectTopicsSummary, NeedsYouItem, NeedsYouSnapshot };
 export function normalizeBotRoomReplyMode(raw: unknown): BotRoomReplyMode { return raw === "all" || raw === "mentions" ? raw : "lead"; }
 export function normalizeMobileBotRoomKind(raw: unknown): BotRoomKind | undefined { return raw === "direct" || raw === "group" ? raw : undefined; }
-export function isMobileBotRoomStopped(room: { sequence?: number; stoppedThroughSequence?: number } | null | undefined): boolean {
-  const stopped = finite(room?.stoppedThroughSequence) ?? 0;
-  return stopped > 0 && stopped >= (finite(room?.sequence) ?? 0);
-}
+export { isMobileBotRoomStopped, type MobileBotRoomHttpError } from "./mobilePhoneTeamRequest";
 
 export type BotRoomKind = "group" | "direct";
 export type BotRoomRunStatus = "sent" | "answered" | "failed" | "stopped" | "unverified";
-export const MOBILE_BOT_ROOM_BUSY_MESSAGE = "该助理正在回复上一条消息，请稍候或先点停止";
+export { MOBILE_BOT_ROOM_BUSY_MESSAGE, MobileBotRoomBusyError, isMobileBotRoomBusyError } from "./mobilePhoneTeamRequest";
 export const MOBILE_BOT_ROOM_CONFLICT_MESSAGE = "请求标识冲突，请刷新或重新发送";
-
-export class MobileBotRoomBusyError extends Error {
-  readonly code = "busy" as const; readonly httpStatus = 409 as const; readonly activeRunId?: string;
-  constructor(activeRunId?: string, message = MOBILE_BOT_ROOM_BUSY_MESSAGE) { super(message); this.name = "MobileBotRoomBusyError"; if (activeRunId) this.activeRunId = activeRunId; }
-}
-export type MobileBotRoomHttpError = Error & { code: string; httpStatus: number };
-const createMobileBotRoomHttpError = (httpStatus: number, code: string, message: string): MobileBotRoomHttpError => Object.assign(new Error(message), { code, httpStatus });
-
-export function isMobileBotRoomBusyError(err: unknown): err is MobileBotRoomBusyError {
-  if (err instanceof MobileBotRoomBusyError) return true;
-  if (!err || typeof err !== "object") return false;
-  const rec = err as { code?: unknown; activeRunId?: unknown };
-  return rec.code === "busy" || (typeof rec.activeRunId === "string" && rec.activeRunId.trim().length > 0);
-}
-
-function randomMobileEntropyToken(len: number): string {
-  try {
-    const uuid = globalThis.crypto?.randomUUID?.()?.replace(/[^A-Za-z0-9]/g, "");
-    if (uuid && uuid.length >= len) return uuid.slice(0, len);
-    if (globalThis.crypto?.getRandomValues) {
-      const bytes = new Uint8Array(Math.ceil(len / 2));
-      globalThis.crypto.getRandomValues(bytes);
-      return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("").slice(0, len);
-    }
-  } catch { /* fallback below */ }
-  let out = "";
-  while (out.length < len) out += `${Math.random().toString(36).slice(2)}00000000`.replace(/[^A-Za-z0-9]/g, "");
-  return out.slice(0, len);
-}
-
-const MOBILE_INSTANCE_ENTROPY = randomMobileEntropyToken(8);
-let mobileReqSeq = 0;
-
-/** High-entropy cross-client collision-free request ID conforming to `/^[A-Za-z0-9][A-Za-z0-9:._-]*$/` (<= 128 chars). */
-export function createMobileBotRoomMessageRequestId(roomId: string): string {
-  const safe = roomId.replace(/[^A-Za-z0-9_-]+/g, "").slice(0, 24) || "room";
-  return `mreq-${safe}-${Date.now().toString(36)}-${(++mobileReqSeq).toString(36)}-${MOBILE_INSTANCE_ENTROPY}-${randomMobileEntropyToken(16)}`.slice(0, MOBILE_REQUEST_ID_MAX_LEN);
-}
 
 export type NeedsYouItemKind = NeedsYouSource | "blocked_agent" | "pending_action" | "project_bot_item";
 export interface BotRoomRecord extends Omit<ProtocolBotRoomRecord, "sequence" | "stoppedThroughSequence" | "createdAt" | "updatedAt"> {
@@ -188,7 +147,7 @@ const str = (v: unknown): string => (typeof v === "string" ? v.trim() : "");
 const finite = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) ? v : undefined);
 
 export function resolveMobileBotRoomSenderName(
-  msg: Pick<BotRoomMessage, "role" | "botId" | "botName">, bots?: ReadonlyArray<{ projectId: string; name: string }>,
+  msg: Pick<BotRoomMessage, "role" | "botId" | "botName">, bots?: readonly { projectId: string; name: string }[],
 ): string {
   if (msg.role === "user") return "你";
   if (msg.role === "system") return "系统";
@@ -219,7 +178,7 @@ export function normalizeBotRoom(raw: unknown): BotRoomRecord | null {
   };
 }
 
-export function normalizeBotRoomMessage(raw: unknown, fallbackRoomId: string, bots?: ReadonlyArray<{ projectId: string; name: string }>): BotRoomMessage | null {
+export function normalizeBotRoomMessage(raw: unknown, fallbackRoomId: string, bots?: readonly { projectId: string; name: string }[]): BotRoomMessage | null {
   const r = asRec(raw);
   if (!r) return null;
   const role: "user" | "bot" | "system" = r.role === "user" || r.role === "bot" || r.role === "system" ? r.role
@@ -237,6 +196,8 @@ export function normalizeBotRoomMessage(raw: unknown, fallbackRoomId: string, bo
   return {
     id: messageId, messageId, roomId, role, createdAt, ts: createdAt, text,
     ...(sequence !== undefined ? { sequence: Math.max(0, Math.trunc(sequence)) } : {}), ...(botId ? { botId } : {}), ...(resolvedBotName ? { botName: resolvedBotName } : {}),
+    ...(r.role === "bot" && r.step === "read_project_progress" && !failureCode && runStatus === "answered"
+      ? { step: r.step } : {}),
     ...(str(r.runId) ? { runId: str(r.runId) } : {}), ...(str(r.incidentKey) ? { incidentKey: str(r.incidentKey) } : {}),
     ...(str(r.replyToMessageId) ? { replyToMessageId: str(r.replyToMessageId) } : {}),
     ...(runStatus ? { runStatus } : {}), ...(failureCode ? { failureCode } : {}), ...(failureReason ? { failureReason } : {}),
@@ -245,20 +206,32 @@ export function normalizeBotRoomMessage(raw: unknown, fallbackRoomId: string, bo
 }
 
 interface MobileBotCollaborationState {
+  roomDrafts: Record<string, { text: string; roster: string; cancelled?: boolean }>;
+  roomRoster: (room: BotRoomRecord) => string;
+  roomSends: Record<string, MobileRoomSend>;
+  roomDeletes: Partial<Record<string, Promise<void>>>;
+  roomDraftKey: (room: BotRoomRecord) => string;
+  roomVisit: () => number;
   needsYou: NeedsYouSnapshot | null; rooms: BotRoomRecord[]; messagesByRoom: Record<string, BotRoomMessage[]>;
   activeRoomId: string | null; loadingNeedsYou: boolean; loadingRooms: boolean; sendingRoomId: string | null; error: string | null;
   setActiveRoomId: (roomId: string | null) => void; reset: () => void;
 }
 const INITIAL = {
+  roomDrafts: {}, roomSends: {}, roomDeletes: {},
   needsYou: null as NeedsYouSnapshot | null, rooms: [] as BotRoomRecord[], messagesByRoom: {} as Record<string, BotRoomMessage[]>,
   activeRoomId: null as string | null, loadingNeedsYou: false, loadingRooms: false, sendingRoomId: null as string | null, error: null as string | null,
 };
 export const useMobileBotCollaboration = create<MobileBotCollaborationState>()((set) => ({
   ...INITIAL,
-  setActiveRoomId: (activeRoomId) => {
-    activeOpenSeq += 1;
-    set({ activeRoomId });
+  roomRoster: r => JSON.stringify([r.directBotId, r.leadBotId, [...r.memberBotIds].sort()]),
+  // A room name, bot id or device alone can all be reused. Never persist drafts.
+  roomDraftKey: (r) => {
+    const { server, deviceId } = useSettings.getState();
+    return JSON.stringify([server, deviceId, auth.getMobileTokenEpoch?.(), sessionEpoch, r.roomId, roomGen(r.roomId), r.createdAt, r.kind ?? "group",
+      r.kind === "group" && !r.directBotId && r.createdAt ? null : [r.directBotId, r.leadBotId, [...r.memberBotIds].sort()]]);
   },
+  roomVisit: () => activeOpenSeq,
+  setActiveRoomId: (activeRoomId) => { activeOpenSeq += 1; set({ activeRoomId }); },
   reset: () => {
     sessionEpoch += 1;
     activeOpenSeq += 1;
@@ -290,11 +263,14 @@ observeMobileRemovedBots((botId) => {
   });
 });
 
-async function collabRequest<T>(path: string, init: { method?: string; body?: unknown } = {}, opts?: BotCollaborationClientOptions): Promise<{ status: number; ok: boolean; data: T | null }> {
+async function collabRequest<T>(path: string, init: { method?: string; body?: unknown; beforeSend?: () => boolean } = {}, opts?: BotCollaborationClientOptions): Promise<{ status: number; ok: boolean; data: T | null }> {
   const server = (opts?.server ?? useSettings.getState().server ?? "").replace(/\/+$/, "");
   if (!server) throw new Error("尚未连接中继服务");
-  const token = opts?.token ?? (await loadToken()), controller = new AbortController(), timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const token = opts?.token ?? (await auth.loadToken()), controller = new AbortController(), timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
+    if (init.beforeSend && !init.beforeSend()) {
+      throw createMobileBotRoomHttpError(409, "room_switched", "当前会话已切换，请确认目标后再发送");
+    }
     const res = await (opts?.fetchImpl ?? fetch)(`${server}${path}`, {
       method: init.method ?? (init.body !== undefined ? "POST" : "GET"),
       headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
@@ -629,7 +605,7 @@ export function startMobileBotRoomMessageSync(roomId: string, opts?: BotCollabor
 }
 
 export async function createMobileBotRoom(
-  input: { name: string; memberBotIds: string[]; leadBotId: string; replyMode: BotRoomReplyMode }, opts?: BotCollaborationClientOptions,
+  input: { name: string; memberBotIds: string[]; leadBotId: string; replyMode: BotRoomReplyMode }, opts?: BotCollaborationClientOptions & { beforeSend?: () => boolean },
 ): Promise<BotRoomRecord> {
   const epoch = sessionEpoch, openSeq = ++activeOpenSeq;
   const payload = { name: input.name.trim() || "多助理房间", memberBotIds: input.memberBotIds, leadBotId: input.leadBotId || input.memberBotIds[0] || "", replyMode: normalizeBotRoomReplyMode(input.replyMode) };
@@ -641,13 +617,13 @@ export async function createMobileBotRoom(
     return room;
   }
   const createdSeq = nextRoomFetchSeq();
-  const res = await collabRequest<{ room?: unknown; error?: { message?: string } }>(BOT_ROOMS_API_PATH, { method: "POST", body: payload }, opts);
+  const res = await collabRequest<{ room?: unknown; error?: { message?: string } }>(BOT_ROOMS_API_PATH, { method: "POST", body: payload, beforeSend: opts?.beforeSend }, opts);
   const room = normalizeBotRoom(res.data?.room);
   if (!res.ok || !room) throw new Error(res.data?.error?.message || `创建房间失败 (${res.status})`);
   if (isStaleSession(epoch) || isDeletedAtOrAfter(room.roomId, createdSeq)) return room;
   deletedRoomIds.delete(room.roomId); clearMobileBotRoomDeleted(room.roomId); deletedRoomAtSeq.delete(room.roomId); bumpRoomGen(room.roomId);
   recordRoomMetaSeq(room.roomId, createdSeq); recordRoomCreatedSeq(room.roomId, createdSeq);
-  const isActiveIntent = openSeq === activeOpenSeq;
+  const isActiveIntent = openSeq === activeOpenSeq && (!opts?.beforeSend || opts.beforeSend());
   useMobileBotCollaboration.setState((s) => {
     if (isStaleSession(epoch) || isDeletedAtOrAfter(room.roomId, createdSeq)) return s;
     return {
@@ -658,50 +634,74 @@ export async function createMobileBotRoom(
   return room;
 }
 
-export async function deleteMobileBotRoom(roomId: string, opts?: BotCollaborationClientOptions): Promise<void> {
-  const epoch = sessionEpoch;
-  const server = opts?.server ?? useSettings.getState().server;
-  if (server && !isMockServer(server)) {
-    const res = await collabRequest<{ ok?: boolean }>(`${BOT_ROOMS_API_PATH}/${encodeURIComponent(roomId)}`, { method: "DELETE" }, opts);
-    if (isStaleSession(epoch)) return;
-    if (!res.ok && res.status !== 404) throw new Error(`删除房间失败 (${res.status})`);
-  }
-  if (isStaleSession(epoch)) return;
-  fenceDeletedMobileRoom(roomId, nextRoomFetchSeq(), true);
-  useMobileBotCollaboration.setState((s) => {
-    if (isStaleSession(epoch)) return s;
-    const messagesByRoom = { ...s.messagesByRoom };
-    delete messagesByRoom[roomId];
-    return { rooms: s.rooms.filter((r) => r.roomId !== roomId), messagesByRoom, activeRoomId: s.activeRoomId === roomId ? null : s.activeRoomId };
+export async function deleteMobileBotRoom(roomId: string, opts?: BotCollaborationClientOptions & { beforeSend?: () => boolean; sameOwner?: () => boolean }): Promise<void> {
+  const epoch = sessionEpoch, server = opts?.server ?? useSettings.getState().server, generation = roomGen(roomId);
+  const state = useMobileBotCollaboration.getState, tokenEpoch = auth.getMobileTokenEpoch?.();
+  const target = () => state().rooms.find(r => r.roomId === roomId);
+  const room = target(), key = room && state().roomDraftKey(room);
+  const current = (live = target()) => !isStaleRoom(roomId, generation, epoch) && tokenEpoch === auth.getMobileTokenEpoch?.() &&
+    (!opts?.sameOwner || opts.sameOwner()) && (!key || (!!live && key === state().roomDraftKey(live)));
+  return runMobileRoomDeletion(useMobileBotCollaboration, key, async () => {
+    if (server && !isMockServer(server)) {
+      await confirmBotRoomDeletion(roomId, !!room && room.kind !== "direct" && !room.directBotId, current, async (path, method) => {
+        const beforeSend = () => current() && (method === "GET" || !opts?.beforeSend || opts.beforeSend());
+        const res = await collabRequest(path, { method, beforeSend }, opts);
+        if (!res.ok) throw createMobileBotRoomHttpError(res.status, "delete_failed", `删除房间失败 (${res.status})`);
+        return res.data;
+      });
+    }
+    if (!current()) return;
+    fenceDeletedMobileRoom(roomId, nextRoomFetchSeq(), true);
+    useMobileBotCollaboration.setState((s) => {
+      if (isStaleSession(epoch)) return s;
+      const messagesByRoom = { ...s.messagesByRoom }, roomDrafts = { ...s.roomDrafts }, roomSends = { ...s.roomSends };
+      if (key) { delete roomDrafts[key]; delete roomSends[key]; }
+      delete messagesByRoom[roomId];
+      return { rooms: s.rooms.filter((r) => r.roomId !== roomId), messagesByRoom, roomDrafts, roomSends, activeRoomId: s.activeRoomId === roomId ? null : s.activeRoomId };
+    });
   });
 }
 
 let localOptimisticSeq = 0;
 
 export async function sendMobileBotRoomMessage(
-  roomId: string,
-  text: string,
-  opts?: BotCollaborationClientOptions & { requireActiveRoom?: boolean },
+  roomId: string, text: string,
+  opts?: BotCollaborationClientOptions & { requireActiveRoom?: boolean; roomDraftKey?: string; visit?: number },
 ): Promise<BotRoomMessage[]> {
   const epoch = sessionEpoch;
   if (isRoomDeleted(roomId)) return [];
-  if (opts?.requireActiveRoom && useMobileBotCollaboration.getState().activeRoomId !== roomId) {
-    throw createMobileBotRoomHttpError(409, "room_switched", "当前会话已切换，请确认目标后再发送");
-  }
+  const visit = opts?.visit ?? activeOpenSeq, key = opts?.roomDraftKey;
+  const state = useMobileBotCollaboration.getState, roster = key && state().roomDrafts[key]?.roster;
+  const current = () => state().rooms.find(r => r.roomId === roomId);
+  const matchesRoom = (r = current()) => !key || (!!r && state().roomDraftKey(r) === key && (!roster || state().roomRoster(r) === roster));
+  const recipients = () => /[@＠]/u.test(text) ? botRoomMemberIds(text, current(), useMobileProjectBots.getState().overview?.projects.map(p => p.bot) ?? []) : undefined;
+  const memberIds = recipients();
+  const beforeSend = () => epoch === sessionEpoch && !isRoomDeleted(roomId) && (!key || !state().roomDeletes[key]) && matchesRoom() && (!memberIds || sameBotRoomMembers(memberIds, recipients())) &&
+    (!opts?.requireActiveRoom || (visit === activeOpenSeq && state().activeRoomId === roomId));
+  if (!beforeSend()) throw createMobileBotRoomHttpError(409, "room_switched", "当前会话已切换，请确认目标后再发送");
   const clean = text.trim();
-  if (!clean) return useMobileBotCollaboration.getState().messagesByRoom[roomId] ?? [];
-  const capturedGen = roomGen(roomId), reqSeq = nextRoomFetchSeq();
-  const now = Date.now();
-  const optimisticId = `local-${now}-${++localOptimisticSeq}`;
+  if (!clean) return state().messagesByRoom[roomId] ?? [];
+  const msgPath = botRoomComposerPath(roomId, clean, key || current()?.kind === "direct" ? current() : undefined, memberIds);
+  const capturedGen = roomGen(roomId), reqSeq = nextRoomFetchSeq(), now = Date.now(), optimisticId = `local-${now}-${++localOptimisticSeq}`;
   const optimistic: BotRoomMessage = { id: optimisticId, messageId: optimisticId, roomId, role: "user", text: clean, createdAt: now, ts: now };
-  useMobileBotCollaboration.setState((s) => ({ sendingRoomId: roomId, messagesByRoom: { ...s.messagesByRoom, [roomId]: [...(s.messagesByRoom[roomId] ?? []), optimistic] } }));
+  if (key && state().roomSends[key]) throw new MobileBotRoomBusyError();
+  useMobileBotCollaboration.setState(s => ({
+    ...(key ? { roomSends: { ...s.roomSends, [key]: { id: optimisticId, requestId: opts?.requestId, draft: s.roomDrafts[key] } } } : { sendingRoomId: roomId }),
+    messagesByRoom: { ...s.messagesByRoom, [roomId]: [...(s.messagesByRoom[roomId] ?? []), optimistic] },
+  }));
   try {
     const server = opts?.server ?? useSettings.getState().server;
-    if (!server || isMockServer(server)) return useMobileBotCollaboration.getState().messagesByRoom[roomId] ?? [];
-    const res = await collabRequest<{ message?: unknown; messages?: unknown[]; replies?: unknown[]; handoffs?: Array<{ status?: string }>; room?: unknown; error?: unknown; activeRunId?: string }>(
-      `${BOT_ROOMS_API_PATH}/${encodeURIComponent(roomId)}/messages`, { method: "POST", body: buildMobileBotRoomMessagePayload(clean, opts?.requestId) }, opts,
+    if (memberIds && (!server || isMockServer(server))) throw new Error(BOT_ROOM_MEMBER_UNSUPPORTED);
+    if (!server || isMockServer(server)) return state().messagesByRoom[roomId] ?? [];
+    const res = await collabRequest<{ message?: unknown; messages?: unknown[]; replies?: unknown[]; handoffs?: { status?: string }[]; room?: unknown; error?: unknown; activeRunId?: string }>(
+      msgPath,
+      { method: "POST", beforeSend, body: { ...buildMobileBotRoomMessagePayload(clean, opts?.requestId), memberIds } }, opts,
     );
+    if (!matchesRoom()) throw createMobileBotRoomHttpError(409, "room_switched", "会话已变更，请重新同步");
     if (isStaleRoom(roomId, capturedGen, epoch)) return [];
+    if (msgPath.endsWith("/complete-messages") && [404, 405].includes(res.status)) throw new Error(BOT_ROOM_FULL_TEXT_UNSUPPORTED);
+    if (memberIds && [404, 405].includes(res.status)) throw new Error(BOT_ROOM_MEMBER_UNSUPPORTED);
+    if (memberIds && res.ok) checkBotRoomMemberReceipt(roomId, clean, memberIds, res.data?.message);
     if (res.status === 409) {
       const parsed409 = parseMobileBotRoom409Body(res.data, MOBILE_BOT_ROOM_CONFLICT_MESSAGE);
       if (parsed409.isBusy) throw new MobileBotRoomBusyError(parsed409.activeRunId);
@@ -721,6 +721,7 @@ export async function sendMobileBotRoomMessage(
     const incoming = rawList.map((m) => normalizeBotRoomMessage(m, roomId)).filter((m): m is BotRoomMessage => m !== null);
     const activeHandoffs = Array.isArray(res.data?.handoffs) ? res.data.handoffs.filter((h) => h?.status === "queued" || h?.status === "running").length : 0;
     const replacesOptimistic = incoming.some((m) => m.role === "user" && m.text.trim() === clean);
+    if (key && !replacesOptimistic) throw createMobileBotRoomHttpError(502, "missing_ack", "未收到发送回执，请重试");
     const userSeq = incoming.find((m) => m.role === "user")?.sequence ?? updatedRoom?.sequence ?? 0;
     useMobileBotCollaboration.setState((s) => {
       if (isStaleRoom(roomId, capturedGen, epoch)) return s;
@@ -755,11 +756,16 @@ export async function sendMobileBotRoomMessage(
     if (isStaleSession(epoch)) return [];
     throw err;
   } finally {
-    if (!isStaleSession(epoch)) useMobileBotCollaboration.setState((s) => ({ sendingRoomId: s.sendingRoomId === roomId ? null : s.sendingRoomId }));
+    if (!isStaleSession(epoch)) useMobileBotCollaboration.setState(s => {
+      if (!key) return { sendingRoomId: s.sendingRoomId === roomId ? null : s.sendingRoomId };
+      if (s.roomSends[key]?.id !== optimisticId) return s;
+      const roomSends = { ...s.roomSends }; delete roomSends[key];
+      return { roomSends };
+    });
   }
 }
 
-export async function stopMobileBotRoom(roomId: string, opts?: BotCollaborationClientOptions): Promise<BotRoomRecord | null> {
+export async function stopMobileBotRoom(roomId: string, opts?: BotCollaborationClientOptions & MobileRoomStopOptions): Promise<BotRoomRecord | null> {
   const epoch = sessionEpoch;
   if (isRoomDeleted(roomId)) return null;
   const capturedGen = roomGen(roomId), reqSeq = nextRoomFetchSeq();
@@ -768,14 +774,16 @@ export async function stopMobileBotRoom(roomId: string, opts?: BotCollaborationC
     pendingRoomTargets.delete(roomId); activeRoomSyncStops.get(roomId)?.(); clearMobileBotRoomLiveReplies(roomId);
     return null;
   }
-  const res = await collabRequest<{ ok?: boolean; room?: unknown }>(`${BOT_ROOMS_API_PATH}/${encodeURIComponent(roomId)}/stop`, { method: "POST", body: {} }, opts);
+  const path = opts?.turn ? botRoomTurnStopPath(roomId) : `${BOT_ROOMS_API_PATH}/${encodeURIComponent(roomId)}/stop`;
+  const res = await collabRequest<{ ok?: boolean; room?: unknown }>(path, { method: "POST", body: opts?.turn ?? {}, beforeSend: opts?.beforeSend }, opts);
   if (isStaleSession(epoch)) return null;
-  if (!res.ok) throw new Error(`停止房间回复失败 (${res.status})`);
+  if (!res.ok) throw new Error(opts?.turn ? BOT_ROOM_STOP_UNCONFIRMED : `停止房间回复失败 (${res.status})`);
   if (isStaleRoom(roomId, capturedGen, epoch)) return null;
+  if (opts?.turn) { const result = checkBotRoomTurnResult(roomId, opts.turn, res.data); opts.onResult?.(result); }
   const updatedRoom = normalizeBotRoom(res.data?.room);
   const curRoom = useMobileBotCollaboration.getState().rooms.find((r) => r.roomId === roomId);
   const staleStop = updatedRoom ? isStaleMobileRoomMetadata(curRoom, updatedRoom, reqSeq) : reqSeq < (roomMetadataFetchSeq.get(roomId) ?? 0);
-  if (staleStop) return curRoom ?? null;
+  if (staleStop || (opts?.turn && updatedRoom?.busy)) return curRoom ?? null;
   pendingRoomTargets.delete(roomId); activeRoomSyncStops.get(roomId)?.(); clearMobileBotRoomLiveReplies(roomId);
   recordRoomMetaSeq(roomId, reqSeq);
   useMobileBotCollaboration.setState((s) => (isStaleRoom(roomId, capturedGen, epoch) ? s : {

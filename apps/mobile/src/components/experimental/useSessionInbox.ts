@@ -1,4 +1,5 @@
-import { useMemo } from "react";
+import { useMemo, useSyncExternalStore } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import type { Agent, AssistantItem, Device } from "@herdr-pocket/protocol";
 import * as assistant from "../../lib/assistant";
 import { selectExperimentalSessionsHubSig, selectPendingAssistantActionListSig } from "../../lib/experimentalRenderSelectors";
@@ -6,6 +7,10 @@ import {
   buildLocalNeedsYouFallback, loadMobileNeedsYou, useMobileBotCollaboration, type NeedsYouItem,
 } from "../../lib/mobileBotCollaborationClient";
 import { useMobileProjectBots } from "../../lib/mobileProjectBotClient";
+import {
+  createMobileCloseScope, getMobileSpaceClosingVersion, isMobileAgentHiddenInSpaceCatalog,
+  subscribeMobileSpaceClosing, type SpaceInfoLike,
+} from "../../lib/mobileSpaceDelete";
 import { createRefGuardedSelector, selectLiveInboxCountSig } from "../../lib/mobileTapPerf";
 import { incidentForReview, sessionExtras } from "../../lib/sessionAttention";
 import { allAgents, useLive } from "../../lib/store";
@@ -37,6 +42,9 @@ export function useInboxSnapshot(showShells?: boolean) {
 
 /** The card and the tab count use exactly the same host, deduplication and binding rules. */
 export function useSessionInbox(snapshot: InboxSnapshot) {
+  const qc = useQueryClient();
+  const closeScope = useMemo(() => createMobileCloseScope("inbox", qc), [qc]);
+  const closeVer = useSyncExternalStore(subscribeMobileSpaceClosing, getMobileSpaceClosingVersion, getMobileSpaceClosingVersion);
   const timelineSelector = useMemo(() => createRefGuardedSelector(
     sameAssistantItems,
     (s: { items: readonly AssistantItem[] }) => selectPendingAssistantActionListSig(s.items),
@@ -47,16 +55,36 @@ export function useSessionInbox(snapshot: InboxSnapshot) {
   const overview = useMobileBotCollaboration(s => s.needsYou);
   return useMemo(() => {
     const { agentsByHost, devices } = snapshot;
-    const agents = allAgents(agentsByHost).filter(a => !a.isShell && !a.dormant && !a.exitedToShell);
+    const scopeToken = `${closeScope}:${closeVer}`;
+    const getSpaces = (id: string) => qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", id])?.spaces;
+    const visibleByHost: Record<string, Agent[]> = {};
+    const hiddenKeys = new Set<string>();
+    for (const [hostId, list] of Object.entries(agentsByHost)) {
+      if (!Array.isArray(list)) continue;
+      const kept: Agent[] = [];
+      for (let i = 0; i < list.length; i += 1) {
+        const a = list[i]!;
+        if (isMobileAgentHiddenInSpaceCatalog(a, getSpaces, scopeToken)) {
+          hiddenKeys.add(a.key);
+          continue;
+        }
+        kept.push(a);
+      }
+      visibleByHost[hostId] = kept;
+    }
+    const agents = allAgents(visibleByHost).filter(a => !a.isShell && !a.dormant && !a.exitedToShell);
     const online = agents.filter(a => devices[a.deviceId]?.online);
     const blocked = online.filter(a => a.status === "blocked");
-    const local = buildLocalNeedsYouFallback({ agentsByHost, devices, assistantItems, projectOverview });
+    const local = buildLocalNeedsYouFallback({ agentsByHost: visibleByHost, devices, assistantItems, projectOverview });
     // Authoritative items may not have arrived yet when a live approval was received.
     const candidates = overview && !overview.fromFallback ? [...local.items, ...overview.items] : local.items;
     const extras = sessionExtras(candidates, agents, blocked, assistantItems)
-      .filter(row => row.source !== "agent_blocked" || online.some(a => a.key === row.agentKey));
+      .filter(row => {
+        if (row.agentKey && hiddenKeys.has(row.agentKey)) return false;
+        return row.source !== "agent_blocked" || online.some(a => a.key === row.agentKey);
+      });
     return { extras, count: blocked.length + extras.length };
-  }, [snapshot, assistantItems, projectOverview, overview]);
+  }, [snapshot, assistantItems, projectOverview, overview, closeScope, closeVer, qc]);
 }
 
 export function useSessionInboxCount() {

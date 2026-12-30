@@ -1,6 +1,6 @@
 /**
  * Tactile mobile interaction & motion components:
- * - `CalmWaitingBubble`: 68x44 3-dot calm waiting pill (1950ms 3-act cycle, static under reduced-motion)
+ * - `CalmWaitingBubble`: quiet status line in chat; separate legacy pill for non-chat displays
  * - `FloatingLiveStatusPill`: 32pt collision-avoiding floating live status capsule with 0°<->90° spring disclosure
  * - `FeatheredStreamText`: trailing-fade feathered streamer (20-char opacity ramp, burst snap > 100 chars)
  * - `DualLayerLivingAvatar`: ring-free dual-layer crossfade avatar (retainUntilReady, 300ms fade, zero blank frame)
@@ -131,6 +131,7 @@ export const TactilePressSurface = memo(function TactilePressSurface({
 // ---------------------------------------------------------------------------
 
 export interface CalmWaitingBubbleProps {
+  readonly appearance?: "status" | "pill";
   readonly palette?: Partial<Palette>;
   readonly reducedMotion?: boolean;
   readonly active?: boolean;
@@ -138,7 +139,22 @@ export interface CalmWaitingBubbleProps {
   readonly testID?: string;
 }
 
-export const CalmWaitingBubble = memo(function CalmWaitingBubble({
+/** Waiting is not evidence of work. No fake activity, timers, animated dots or extra bubble. */
+export const CalmWaitingBubble = memo(function CalmWaitingBubble(props: CalmWaitingBubbleProps) {
+  if (props.appearance !== "status") return <WaitingPill {...props} />;
+  const { active = true, accessibilityLabel = "等待回复", testID = "calm-waiting-bubble" } = props;
+  if (!active) return null;
+  const { muted } = resolveElementColors(props.palette);
+  return (
+    <View testID={testID} accessible accessibilityLiveRegion="polite" accessibilityLabel={accessibilityLabel}
+      style={{ flexDirection: "row", alignItems: "center", gap: 7, minHeight: 28, paddingHorizontal: 2 }}>
+      <MaterialCommunityIcons name="clock-outline" color={muted} size={14} accessible={false} />
+      <Text style={{ color: muted, fontSize: 13, lineHeight: 20 }}>{accessibilityLabel}</Text>
+    </View>
+  );
+});
+
+const WaitingPill = memo(function WaitingPill({
   palette, reducedMotion = false, active = true, accessibilityLabel = "正在等待回复", testID = "calm-waiting-bubble",
 }: CalmWaitingBubbleProps) {
   const pal = resolveElementColors(palette);

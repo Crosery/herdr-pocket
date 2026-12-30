@@ -215,11 +215,11 @@ export const MobileOnboardingPhoneCard = memo(function MobileOnboardingPhoneCard
               </Text>
             </View>
             <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: hud.accentInk, flexShrink: 1 }}>
-              看看它的手机
+              手机在哪
             </Text>
           </View>
           <Text style={{ fontFamily: fonts.body, fontSize: 11.5, lineHeight: 16.5, color: hud.mutedInk }}>
-            {cleanName}有独立专属手机，收纳外部消息、联动伙伴，还能随时换壳装扮。
+            想看看它的手机？随时点击首页顶栏手机图标即可打开，收纳{cleanName}的外部消息、联动伙伴与换壳装扮。
           </Text>
         </View>
       </View>
@@ -249,7 +249,7 @@ export const MobileOnboardingPhoneCard = memo(function MobileOnboardingPhoneCard
         <Pressable
           testID="mobile-onboarding-phone-open"
           accessibilityRole="button"
-          accessibilityLabel={`看看${cleanName}的手机`}
+          accessibilityLabel={`知道了，去顶栏点${cleanName}的手机图标`}
           disabled={disabled}
           onPress={() => {
             pocketMotion.triggerCommitHaptic?.(reducedMotion);
@@ -265,7 +265,7 @@ export const MobileOnboardingPhoneCard = memo(function MobileOnboardingPhoneCard
           ]}
         >
           <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: p.onPrimary }}>
-            看看它的手机
+            知道了，去顶栏点手机
           </Text>
           <MaterialCommunityIcons name="arrow-top-right" size={13} color={p.onPrimary} />
         </Pressable>

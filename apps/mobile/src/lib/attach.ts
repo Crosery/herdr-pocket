@@ -22,8 +22,10 @@ import {
   splitFiles,
   textWithFiles,
   type Agent,
+  type AgentDeliveryTargetFence,
   type RpcResult,
 } from "@herdr-pocket/protocol";
+import { buildMobileRpcFenceParams } from "./mobileDeliveryGuard";
 import { PocketNative, type PickedFile, type PickedImage } from "../../modules/pocket-native";
 import { applog } from "./applog";
 import { bytesToBase64, decodeBase64ToBytes } from "./filePreview";
@@ -431,6 +433,7 @@ export async function sendWithPictures(
     isCancelled?: () => boolean;
     signal?: AbortSignal;
     onProgress?: (progress: SendUploadProgress) => void;
+    target?: AgentDeliveryTargetFence;
   },
 ): Promise<{ accepted: RpcResult<"terminal.send">; sent: string; paths: string[] }> {
   const checkCancelled = () => {
@@ -658,11 +661,13 @@ export async function sendWithPictures(
     throw new RelayError("internal", "电脑那边没收全附件，没有发送");
   }
   const sent = textWithFiles(text, paths);
+  const fence = buildMobileRpcFenceParams(opts?.target, agent);
   const accepted = await call(agent.deviceId, "terminal.send", {
     agent: agent.key,
     text: sent,
     enter: true,
     ...(delivery === "steer" ? { delivery: "steer" } : {}),
+    ...fence,
   });
   return { accepted, sent, paths };
 }

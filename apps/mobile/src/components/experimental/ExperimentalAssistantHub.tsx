@@ -5,8 +5,8 @@
  * - Header subscribes ONLY to narrow primitive summary selectors while closed sheets and active room views mount lazily,
  *   shielding `renderChatBody()` / `<AssistantChatBody>` from volatile agent heartbeats and assistant streaming churn.
  */
-import { memo, useCallback, useEffect, useMemo, useState, type ComponentType, type ReactNode } from "react";
-import { ActivityIndicator, Platform, Pressable, ScrollView, StyleSheet, TextInput, useWindowDimensions, View } from "react-native";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from "react";
+import { Platform, Pressable, ScrollView, StyleSheet, useWindowDimensions, View } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { useIsFocused, type Href } from "expo-router";
@@ -30,8 +30,12 @@ import { openAgentGuarded, releaseAgentOpenGuard } from "../../lib/mobileNavGuar
 import { HERO_LAYOUT_HEIGHT_DP } from "../../lib/mobileScrollStability";
 import type { PhoneHeroProps } from "./PhoneAssistantHero";
 import { ExperimentalActiveRoomView } from "./ExperimentalActiveRoomView";
+import { MobilePhoneTeamRoomCreator, mobileRoomRosterKey } from "./mobilePhoneTeamRoomCreator";
 import type { MobileFeishuBotCardProps } from "../MobileFeishuBotCard";
+import { cancelPendingMobileMemoGraphReturn, consumeExplicitMobileMemoGraphReturn, registerMobileMemoGraphReturn, resolveMobileProjectSeatFingerprint, setPendingMobileMemoResume } from "../../lib/mobilePhoneMemoStore";
+import { isMobileProjectBotDeleted } from "../../lib/mobileDeletionTombstones";
 import type { MobileAssistantPhoneSheetProps } from "../MobileAssistantPhoneSheet";
+import { MobileStandaloneMemoModal } from "../MobileStandaloneMemoModal";
 import {
   MobileSinglePhoneEntryButton,
   consumePendingMobilePhoneLaunch,
@@ -51,7 +55,6 @@ import {
   NEEDS_YOU_DEFAULT_ACTIONS,
   NEEDS_YOU_SOURCE_LABELS,
   buildLocalNeedsYouFallback,
-  createMobileBotRoom,
   loadMobileBotRooms,
   loadMobileNeedsYou,
   useMobileBotCollaboration,
@@ -153,9 +156,6 @@ const ExperimentalTeamSheet = memo(function ExperimentalTeamSheet({
   const projectOverview = useMobileProjectBots((s) => s.overview);
   const rooms = useMobileBotCollaboration((s) => s.rooms);
   const [createRoomMode, setCreateRoomMode] = useState(false);
-  const [roomName, setRoomName] = useState("");
-  const [roomReplyMode, setRoomReplyMode] = useState<BotRoomReplyMode>("lead");
-  const [creatingRoom, setCreatingRoom] = useState(false);
   const [feishuBotId, setFeishuBotId] = useState<string | null>(null);
   const [FeishuCardComp, setFeishuCardComp] = useState<ComponentType<MobileFeishuBotCardProps> | null>(null);
   useEffect(() => {
@@ -166,21 +166,7 @@ const ExperimentalTeamSheet = memo(function ExperimentalTeamSheet({
   }, [feishuBotId, FeishuCardComp]);
   const projects = projectOverview?.projects ?? [];
 
-  const handleCreateRoom = async () => {
-    if (creatingRoom) return;
-    setCreatingRoom(true);
-    try {
-      const members = projects.map((e) => e.bot.projectId).slice(0, 3);
-      await createMobileBotRoom({ name: roomName.trim() || "多助理协作室", memberBotIds: members, leadBotId: members[0] ?? "", replyMode: roomReplyMode });
-      setRoomName("");
-      setCreateRoomMode(false);
-      onDismiss();
-    } catch (err) {
-      onError((err as Error).message || "创建房间失败");
-    } finally {
-      setCreatingRoom(false);
-    }
-  };
+  const bots = projects.map(e => e.bot);
 
   const renderCheckBadge = () => (
     <View style={[styles.teamCheckBadge, { backgroundColor: p.primary }]}>
@@ -308,35 +294,8 @@ const ExperimentalTeamSheet = memo(function ExperimentalTeamSheet({
 
         {/* Lightweight inline room creator or refined grouped action row */}
         {createRoomMode ? (
-          <View style={[styles.createBox, { backgroundColor: p.surface2, borderColor: p.divider }]}>
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: p.ink }}>新建多助理协作房间</Text>
-            <TextInput
-              value={roomName}
-              onChangeText={setRoomName}
-              placeholder="房间名称，例如：发版评审室"
-              placeholderTextColor={p.faint}
-              style={[styles.input, { backgroundColor: p.surface, borderColor: p.divider, color: p.ink }]}
-            />
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-              {REPLY_MODES.map((m) => (
-                <Pressable
-                  key={m.value}
-                  onPress={() => setRoomReplyMode(m.value)}
-                  style={[styles.modeChip, { backgroundColor: roomReplyMode === m.value ? p.primary : p.surface, borderColor: roomReplyMode === m.value ? p.primary : p.divider }]}
-                >
-                  <Text style={{ fontSize: 12, fontFamily: fonts.bodySemi, color: roomReplyMode === m.value ? p.onPrimary : p.ink }}>{m.label}</Text>
-                </Pressable>
-              ))}
-            </View>
-            <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8, marginTop: 2 }}>
-              <Pressable onPress={() => setCreateRoomMode(false)} style={({ pressed }) => ({ paddingHorizontal: 14, paddingVertical: 8, borderRadius: radius.pill, opacity: pressed ? 0.65 : 1 })}>
-                <Text style={{ color: p.muted, fontSize: 13, fontFamily: fonts.bodySemi }}>取消</Text>
-              </Pressable>
-              <Pressable disabled={creatingRoom} onPress={() => void handleCreateRoom()} style={({ pressed }) => ({ paddingHorizontal: 16, paddingVertical: 8, borderRadius: radius.pill, backgroundColor: p.primary, opacity: creatingRoom ? 0.6 : pressed ? 0.82 : 1 })}>
-                {creatingRoom ? <ActivityIndicator size="small" color={p.onPrimary} /> : <Text style={{ color: p.onPrimary, fontFamily: fonts.bodyBold, fontSize: 13 }}>创建房间</Text>}
-              </Pressable>
-            </View>
-          </View>
+          <MobilePhoneTeamRoomCreator key={mobileRoomRosterKey(bots)} palette={p} bots={bots} modes={REPLY_MODES}
+            onCancel={() => setCreateRoomMode(false)} onDismiss={onDismiss} onError={onError} />
         ) : (
           <Pressable
             testID="experimental-team-add-room"
@@ -524,6 +483,7 @@ export const ExperimentalAssistantHub = memo(function ExperimentalAssistantHub({
   const { height: winHeight } = useWindowDimensions();
   const focused = useIsFocused();
   const textScale = useSettings((s) => s.textScale);
+  const roomPair = useSettings((s) => JSON.stringify([s.server, s.deviceId]));
   const scale = Number.isFinite(textScale) && textScale > 0 ? Math.min(1.6, Math.max(0.85, textScale)) : 1;
   const { keyboardOpen, keyboardHeight, keyboardScreenY } = useKeyboardState();
   const liveSummarySig = useLive((s) => selectExperimentalAssistantLiveSummarySig(s.agents, s.devices));
@@ -536,8 +496,9 @@ export const ExperimentalAssistantHub = memo(function ExperimentalAssistantHub({
   const [teamSheetOpen, setTeamSheetOpen] = useState(false);
   const [needsSheetOpen, setNeedsSheetOpen] = useState(false);
   const [workspaceOpen, setWorkspaceOpen] = useState(false);
-  const [phoneLaunch, setPhoneLaunch] = useState<{ open: boolean; tab: MobilePhoneLaunchTab; assistantId: string }>({ open: false, tab: "messages", assistantId: "main" });
-  type ExtendedPhoneSheetProps = MobileAssistantPhoneSheetProps & { initialTab?: MobilePhoneLaunchTab; initialAssistantId?: string };
+  const [phoneLaunch, setPhoneLaunch] = useState<{ open: boolean; tab: MobilePhoneLaunchTab; assistantId: string; memoId?: string; expectedGenerationUid?: string }>({ open: false, tab: "messages", assistantId: "main" });
+  const [standaloneMemoOpen, setStandaloneMemoOpen] = useState(false);
+  type ExtendedPhoneSheetProps = MobileAssistantPhoneSheetProps & { initialTab?: MobilePhoneLaunchTab; initialAssistantId?: string; initialMemoId?: string };
   const [PhoneSheetComp, setPhoneSheetComp] = useState<ComponentType<ExtendedPhoneSheetProps> | null>(null);
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>("sessions");
   const [followUpQueue, setFollowUpQueue] = useState<Array<{ id: string; text: string }>>([]);
@@ -545,6 +506,7 @@ export const ExperimentalAssistantHub = memo(function ExperimentalAssistantHub({
   const radio = useMemo(() => resolveRadioHudPalette(p.dark), [p.dark]);
   const openPhoneSheet = useCallback((opts?: { tab?: MobilePhoneLaunchTab; assistantId?: string }) => {
     pocketMotion.triggerCommitHaptic?.(reducedMotion);
+    cancelPendingMobileMemoGraphReturn();
     setPhoneLaunch({ open: true, tab: opts?.tab ?? "messages", assistantId: opts?.assistantId ?? "main" });
   }, [reducedMotion]);
   const closePhoneSheet = useCallback(() => setPhoneLaunch((prev) => ({ ...prev, open: false })), []);
@@ -559,6 +521,20 @@ export const ExperimentalAssistantHub = memo(function ExperimentalAssistantHub({
     const req = consumePendingMobilePhoneLaunch();
     if (req) setPhoneLaunch({ open: true, tab: req.tab, assistantId: req.assistantId ?? "main" });
   }), []);
+
+  const prevFocusedRef = useRef(focused);
+  useEffect(() => {
+    const justRefocused = focused && !prevFocusedRef.current;
+    prevFocusedRef.current = focused;
+    if (!justRefocused) return;
+    const ret = consumeExplicitMobileMemoGraphReturn({
+      resolveSeatFingerprint: (aid) => resolveMobileProjectSeatFingerprint(aid, useMobileProjectBots.getState().overview?.projects, isMobileProjectBotDeleted),
+    });
+    if (!ret) return;
+    setPendingMobileMemoResume(ret.assistantId, ret.memoId);
+    if (ret.fromPhone) setPhoneLaunch({ open: true, tab: "memo", assistantId: ret.assistantId, expectedGenerationUid: ret.generationUid });
+    else setStandaloneMemoOpen(true);
+  }, [focused]);
 
   useEffect(() => {
     if (!focused) return;
@@ -701,25 +677,15 @@ export const ExperimentalAssistantHub = memo(function ExperimentalAssistantHub({
                 onPress={() => openPhoneSheet({ tab: "messages", assistantId: "main" })}
               />
               <Pressable
-                testID="mobile-hud-quick-dressup"
+                testID="mobile-hub-open-memo-btn"
                 accessibilityRole="button"
-                accessibilityLabel={`装扮${assistantName}的手机`}
-                onPress={() => openPhoneSheet({ tab: "dressup", assistantId: "main" })}
+                accessibilityLabel="备忘录"
+                onPress={() => { pocketMotion.triggerCommitHaptic?.(reducedMotion); setStandaloneMemoOpen(true); }}
                 hitSlop={6}
-                style={({ pressed }) => ({
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 5,
-                  paddingHorizontal: 10,
-                  paddingVertical: 6,
-                  borderRadius: radius.pill,
-                  backgroundColor: pressed ? p.surface3 : p.surface,
-                  borderWidth: 1,
-                  borderColor: p.divider,
-                })}
+                style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 10, paddingVertical: 6, borderRadius: radius.pill, backgroundColor: pressed ? p.surface3 : p.surface, borderWidth: 1, borderColor: p.divider })}
               >
-                <MaterialCommunityIcons name="palette-outline" size={14} color={p.muted} />
-                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.muted }}>装扮</Text>
+                <MaterialCommunityIcons name="notebook-edit-outline" size={14} color={p.muted} />
+                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: p.muted }}>备忘录</Text>
               </Pressable>
             </View>
           </>
@@ -727,7 +693,7 @@ export const ExperimentalAssistantHub = memo(function ExperimentalAssistantHub({
       </View>
 
       {activeRoom ? (
-        <ExperimentalActiveRoomView
+        <ExperimentalActiveRoomView key={activeRoom.roomId} pairingScope={roomPair}
           palette={p}
           assistantName={assistantName}
           activeRoom={activeRoom}
@@ -762,10 +728,42 @@ export const ExperimentalAssistantHub = memo(function ExperimentalAssistantHub({
       )}
 
       {phoneLaunch.open && PhoneSheetComp ? (
-        <PhoneSheetComp visible palette={p} assistantName={assistantName} initialTab={phoneLaunch.tab} initialAssistantId={phoneLaunch.assistantId} onDismiss={closePhoneSheet} onPromoteToMainChat={onSendFollowUp} />
+        <PhoneSheetComp
+          visible
+          palette={p}
+          assistantName={assistantName}
+          initialTab={phoneLaunch.tab}
+          initialAssistantId={phoneLaunch.assistantId}
+          expectedGenerationUid={phoneLaunch.expectedGenerationUid}
+          onDismiss={closePhoneSheet}
+          onOpenAdvancedMemories={(ctx) => {
+            const aid = ctx?.assistantId || phoneLaunch.assistantId || "main";
+            const aname = ctx?.assistantName || (aid === "main" ? assistantName : undefined);
+            registerMobileMemoGraphReturn({ assistantId: aid, memoId: ctx?.memoId, fromPhone: true, generationUid: ctx?.generationUid, seatFingerprint: resolveMobileProjectSeatFingerprint(aid, useMobileProjectBots.getState().overview?.projects, isMobileProjectBotDeleted) });
+            closePhoneSheet();
+            const qs = new URLSearchParams({ fromMemo: "1", assistantId: aid, ...(aname ? { assistantName: aname } : {}) });
+            router.push(`/assistant-config/memories?${qs.toString()}` as Href);
+          }}
+          onPromoteToMainChat={onSendFollowUp}
+        />
       ) : null}
 
-      {teamSheetOpen ? <ExperimentalTeamSheet palette={p} assistantName={assistantName} activeRoomId={activeRoom?.roomId ?? null} renderCompanion={renderCompanion} onDismiss={dismissTeamSheet} onError={onError} /> : null}
+      <MobileStandaloneMemoModal
+        visible={standaloneMemoOpen}
+        palette={p}
+        assistantId="main"
+        assistantName={assistantName}
+        onDismiss={() => setStandaloneMemoOpen(false)}
+        onOpenAdvancedMemories={(ctx) => {
+          const aid = ctx?.assistantId || "main";
+          const aname = ctx?.assistantName || (aid === "main" ? assistantName : undefined);
+          registerMobileMemoGraphReturn({ assistantId: aid, memoId: ctx?.memoId, fromPhone: false, seatFingerprint: resolveMobileProjectSeatFingerprint(aid, useMobileProjectBots.getState().overview?.projects, isMobileProjectBotDeleted) });
+          setStandaloneMemoOpen(false);
+          const qs = new URLSearchParams({ fromMemo: "1", assistantId: aid, ...(aname ? { assistantName: aname } : {}) });
+          router.push(`/assistant-config/memories?${qs.toString()}` as Href);
+        }}
+      />
+      {teamSheetOpen ? <ExperimentalTeamSheet key={roomPair} palette={p} assistantName={assistantName} activeRoomId={activeRoom?.roomId ?? null} renderCompanion={renderCompanion} onDismiss={dismissTeamSheet} onError={onError} /> : null}
       {needsSheetOpen ? <ExperimentalNeedsYouSheet palette={p} onDismiss={dismissNeedsSheet} onError={onError} /> : null}
       {workspaceOpen ? <ExperimentalWorkspaceSheet palette={p} workspaceTab={workspaceTab} onSelectTab={setWorkspaceTab} onOpenAgent={openAgentRoute} onDismiss={dismissWorkspaceSheet} /> : null}
     </View>
@@ -793,7 +791,5 @@ const styles = StyleSheet.create({
   teamActionRow: { flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 14, paddingVertical: 12, borderRadius: 16, borderWidth: StyleSheet.hairlineWidth },
   teamAddBadge: { width: 36, height: 36, borderRadius: 18, alignItems: "center", justifyContent: "center", flexShrink: 0 },
   createBox: { padding: 14, borderRadius: 16, borderWidth: StyleSheet.hairlineWidth, gap: 10 },
-  input: { paddingHorizontal: 12, paddingVertical: 10, borderRadius: 12, borderWidth: StyleSheet.hairlineWidth },
-  modeChip: { paddingHorizontal: 12, paddingVertical: 7, borderRadius: radius.pill, borderWidth: StyleSheet.hairlineWidth },
   miniBtn: { paddingHorizontal: 10, paddingVertical: 5, borderRadius: radius.pill },
 });

@@ -16,7 +16,7 @@ import { ActivityIndicator, Keyboard, Pressable, ScrollView, StyleSheet, View } 
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useQueryClient } from "@tanstack/react-query";
-import type { Agent, AgentStatus, ConvEvent, Device } from "@herdr-pocket/protocol";
+import { buildAgentSearchTarget, isAgentSearchOwner, type AgentSearchTarget, type Agent, type AgentStatus, type ConvEvent, type Device } from "@herdr-pocket/protocol";
 import {
   MOBILE_SEARCH_CONFIG,
   buildMobileSmartSearchResults,
@@ -34,10 +34,11 @@ import {
   type MobileTitleSearchHit,
   type RemotePaletteContentHitLike,
 } from "../lib/mobileSmartSearch";
-import { agentSpace, agentTitle, relTime } from "../lib/format";
+import { agentSpace, agentTitle, canUseMobileChatUi, relTime } from "../lib/format";
 import { harnessLook } from "../lib/harness";
 import { shouldBuildSmartSearchIndex } from "../lib/mobileRenderStability";
 import { call } from "../lib/relay";
+import { getCachedMobileSessionEvents } from "../lib/mobileSessionEventsCache";
 import { usePalette } from "../theme/theme";
 import { effectiveAgentStatus, fonts, radius, space } from "../theme/tokens";
 import { SpaceBadge } from "./agents";
@@ -123,14 +124,14 @@ export function useMobileSmartSearch({
       const [qKey, data] = rawCached[i]!;
       if (!data || !Array.isArray(data.events) || data.events.length === 0) continue;
       const keyAgentId = typeof qKey[1] === "string" ? qKey[1] : undefined;
-      if (!keyAgentId) continue;
+      if (!keyAgentId || qKey[2]) continue; // A subagent transcript has a different owner.
       const agent = agentByKey.get(keyAgentId);
       if (!agent) continue;
 
       const sessionKey =
         (typeof data.sessionKey === "string" && data.sessionKey) ||
-        agent.sessionKey ||
-        `agent:${agent.key}`;
+        (typeof qKey[3] === "string" && qKey[3]) || agent.sessionKey;
+      if (!sessionKey || sessionKey !== agent.sessionKey) continue;
       const existing = bySession.get(`${agent.deviceId}:${sessionKey}`);
       if (existing && existing.events.length >= data.events.length) continue;
 
@@ -144,6 +145,20 @@ export function useMobileSmartSearch({
         spaceName: agentSpace(agent),
         cwd: agent.cwd,
         events: data.events,
+      });
+    }
+
+    // Include recent streamed/older pages not present in the initial React Query snapshot.
+    for (const agent of agents) {
+      if (!agent.sessionKey) continue;
+      const cached = getCachedMobileSessionEvents(agent.key, undefined, agent.sessionKey);
+      if (!cached || cached.sessionKey !== agent.sessionKey || !cached.events.length) continue;
+      const key = `${agent.deviceId}:${agent.sessionKey}`;
+      if ((bySession.get(key)?.events.length ?? 0) > cached.events.length) continue;
+      bySession.set(key, {
+        agentKey: agent.key, deviceId: agent.deviceId, deviceName: deviceNameById[agent.deviceId],
+        sessionKey: agent.sessionKey, harness: agent.harness, title: agentTitle(agent),
+        spaceName: agentSpace(agent), cwd: agent.cwd, events: cached.events,
       });
     }
 
@@ -356,8 +371,8 @@ export interface MobileSmartSearchResultsProps {
   characterFree?: boolean;
   onSelectSpace: (spaceName: string, deviceId: string) => void;
   onOpenAgent: (agent: Agent) => void;
-  onOpenMessageAgent: (agent: Agent, hit: MobileMessageSearchHit) => void;
-  onArchivedHit: (hit: MobileMessageSearchHit) => void;
+  onOpenMessageAgent: (agent: Agent, search: AgentSearchTarget) => void;
+  onArchivedHit: (hit: MobileMessageSearchHit, reason?: string) => void;
 }
 
 export const MobileSmartSearchResults = memo(function MobileSmartSearchResults({
@@ -543,10 +558,11 @@ export const MobileSmartSearchResults = memo(function MobileSmartSearchResults({
         accessibilityLabel={`消息 ${hit.title}，${kindLabel}，${hit.snippet}`}
         onPress={() => {
           Keyboard.dismiss();
-          if (liveAgent) {
-            onOpenMessageAgent(liveAgent, hit);
+          const jump = buildAgentSearchTarget(hit);
+          if (liveAgent && jump && canUseMobileChatUi(liveAgent) && isAgentSearchOwner(jump, liveAgent)) {
+            onOpenMessageAgent(liveAgent, jump);
           } else {
-            onArchivedHit(hit);
+            onArchivedHit(hit, liveAgent ? "无法定位原消息，可能已切换会话或缺少消息标识" : undefined);
           }
         }}
         style={({ pressed }) => ({

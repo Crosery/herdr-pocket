@@ -13,7 +13,7 @@ import type {
   Device,
   ProjectBotOverviewSnapshot,
 } from "@herdr-pocket/protocol";
-import { agentTitle } from "./format";
+import { agentTitle } from "./format.ts";
 
 type ExtendedAgent = Agent & {
   exitedToShell?: boolean;
@@ -337,7 +337,10 @@ export function selectExperimentalSessionsHubSig(
     sig += `B:${hostId}:`;
     for (let i = 0; i < list.length; i += 1) {
       const a = list[i]!;
-      if (!showShells && a.isShell) continue;
+      if (!showShells && a.isShell) {
+        sig += `~${a.key}\x1f${a.where ?? ""}\x1f${a.spaceId ?? ""}\x1f${a.spaceName ?? ""}\x1e`;
+        continue;
+      }
       const ax = a as ExtendedAgent;
       const hasTitle = typeof a.title === "string" && a.title.trim().length > 0;
       const tsField = a.statusSince !== undefined ? `s${a.statusSince}` : `u${a.updatedAt ?? 0}`;
@@ -345,7 +348,7 @@ export function selectExperimentalSessionsHubSig(
       const portField = a.listeningPorts?.length ? `${a.listeningPorts.length}:${a.listeningPorts[0]?.port ?? ""}` : "0";
       sig +=
         `${a.key}\x1f${a.deviceId}\x1f${a.localId}\x1f${a.title ?? ""}\x1f${a.name ?? ""}` +
-        `\x1f${a.where ?? ""}\x1f${a.cwd ?? ""}\x1f${a.harness ?? ""}\x1f${a.isShell ? 1 : 0}` +
+        `\x1f${a.where ?? ""}\x1f${a.spaceId ?? ""}\x1f${a.spaceName ?? ""}\x1f${a.cwd ?? ""}\x1f${a.harness ?? ""}\x1f${a.isShell ? 1 : 0}` +
         `\x1f${ax.exitedToShell ? 1 : 0}\x1f${ax.dormant ? 1 : 0}\x1f${a.status}` +
         `\x1f${a.statusKind ?? ""}\x1f${a.statusNote ?? ""}\x1f${a.errored ? 1 : 0}\x1f${a.interaction ? 1 : 0}` +
         `\x1f${a.turn ?? ""}\x1f${tsField}\x1f${previewField}\x1f${a.sessionKey ?? ""}` +

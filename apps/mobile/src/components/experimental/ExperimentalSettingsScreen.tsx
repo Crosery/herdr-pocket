@@ -200,7 +200,7 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
           alerts: alertsSupported ? (alertsOn ? "已开启" : "已关闭") : undefined,
           voice: voiceprintSupported || demo ? (voiceMasterOn ? "已增强" : "原声") : "通话设置",
           terminal: termView === "read" ? "阅读" : termView === "fit" ? "适应宽度" : "自动",
-          chat: `${CHAT_MODE_LABEL[chatDisplayMode]} · ${SCALE_LABEL[textScale] ?? "标准"}字号`,
+          chat: `${CHAT_MODE_LABEL[chatDisplayMode]} · ${SCALE_LABEL[textScale] ?? Math.round(textScale * 100) + "%"}字号`,
           browser: confirmLinks ? "打开前确认" : "直接打开",
           assistant: assistantName,
           labs: mobileUiV3 ? "实验版" : "经典版",
@@ -213,6 +213,7 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
           else if (id === "support") void Native.Linking.openURL(`https://github.com/${RELEASE_REPO}/issues`).catch(() => setSupportError(true));
           else setOpenSheet(id);
         }}
+        onReplayAssistantOnboarding={() => useLive.setState({ assistantOnboardingOpen: true })}
       />
       <PocketDialog visible={supportError} title="无法打开浏览器" body="请检查是否已设置默认浏览器。"
         onDismiss={() => setSupportError(false)} actions={[{ label: "知道了", onPress: () => setSupportError(false) }]} />
@@ -348,6 +349,7 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
               {statusChip(pendingRepairCta?.label ?? (enabledPluginCount ? `已开启 ${enabledPluginCount} 项` : "自动复用模型"),
                 !pendingRepairCta, "experimental-cap-status-plugins")}
             </Capability>
+            <Row icon="auto-fix" title="助理使用引导" sub="重新设置助理名称、头像、本机智能体或云端模型" onPress={() => useLive.setState({ assistantOnboardingOpen: true })} />
           </View>
         </PhoneProfileSections>
       </PocketSheet>

@@ -36,17 +36,22 @@ export function MobileTextSelectModal({
   const padRight = horizontalPad(space.lg, insets.right);
   const [selection, setSelection] = useState<TextSelectionRange | null>(null);
   const [copiedMode, setCopiedMode] = useState<"partial" | "all" | null>(null);
+  const [copyFailed, setCopyFailed] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const selectionEpochRef = useRef(0);
 
   useEffect(() => {
+    selectionEpochRef.current += 1;
     if (!visible) {
       setSelection(null);
       setCopiedMode(null);
+      setCopyFailed(false);
     }
   }, [visible, text]);
 
   useEffect(() => {
     return () => {
+      selectionEpochRef.current += 1;
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
   }, []);
@@ -56,22 +61,42 @@ export function MobileTextSelectModal({
     [text, selection],
   );
 
-  const handleCopy = useCallback(() => {
+  const handleCopy = useCallback(async () => {
     if (!payload.text) return;
-    void Clipboard.setStringAsync(payload.text);
-    Haptics.selectionAsync().catch(() => undefined);
-    setCopiedMode(payload.isPartial ? "partial" : "all");
-    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = setTimeout(() => setCopiedMode(null), 1500);
+    const epoch = selectionEpochRef.current;
+    if (copyTimerRef.current) { clearTimeout(copyTimerRef.current); copyTimerRef.current = null; }
+    let ok = false;
+    try {
+      ok = (await Clipboard.setStringAsync(payload.text)) !== false;
+    } catch {
+      ok = false;
+    }
+    if (selectionEpochRef.current !== epoch) return;
+    if (ok) {
+      Haptics.selectionAsync().catch(() => undefined);
+      setCopyFailed(false);
+      setCopiedMode(payload.isPartial ? "partial" : "all");
+    } else {
+      setCopiedMode(null);
+      setCopyFailed(true);
+    }
+    copyTimerRef.current = setTimeout(() => {
+      if (selectionEpochRef.current !== epoch) return;
+      setCopiedMode(null);
+      setCopyFailed(false);
+      copyTimerRef.current = null;
+    }, ok ? 1500 : 2400);
   }, [payload]);
 
   const buttonLabel = copiedMode === "partial"
     ? "已复制选中"
     : copiedMode === "all"
       ? "已复制全部"
-      : payload.isPartial
-        ? `复制选中（${payload.length} 字）`
-        : "复制全部";
+      : copyFailed
+        ? "复制失败，重试"
+        : payload.isPartial
+          ? `复制选中（${payload.length} 字）`
+          : "复制全部";
 
   return (
     <Modal
@@ -138,7 +163,13 @@ export function MobileTextSelectModal({
               selectTextOnFocus={false}
               textAlignVertical="top"
               selectionColor={p.accentText}
-              onSelectionChange={(e) => setSelection(e.nativeEvent.selection)}
+              onSelectionChange={(e) => {
+                selectionEpochRef.current += 1;
+                setSelection(e.nativeEvent.selection);
+                setCopiedMode(null);
+                setCopyFailed(false);
+                if (copyTimerRef.current) { clearTimeout(copyTimerRef.current); copyTimerRef.current = null; }
+              }}
               accessibilityLabel="可选择的消息正文"
               style={{
                 flex: 1,

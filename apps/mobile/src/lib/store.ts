@@ -564,6 +564,12 @@ export interface PendingSend {
   baselinePos?: number;
   /** Uniflo session key bound on the host immediately before PTY injection. */
   sessionKey?: string;
+  /** Target host/instance fence snapshotted when the send was created (prevents cross-instance retry/ACK drift). */
+  deviceId?: string;
+  expectedSessionKey?: string;
+  expectedProgramPid?: number;
+  harness?: string;
+  requireAgent?: boolean;
 }
 
 interface PendingState {
@@ -579,6 +585,7 @@ interface PendingState {
   update: (agentKey: string, id: string, patch: Partial<Omit<PendingSend, "id">>) => void;
   drop: (agentKey: string, ids: string[]) => void;
   clearAgent: (agentKey: string) => void;
+  clearAll: () => void;
 }
 
 const INTERRUPTED_PENDING_ERROR = "应用重启前结果待确认";
@@ -639,6 +646,11 @@ export function rehydratePendingByAgent(byAgent: unknown): Record<string, Pendin
         ...(typeof item.baselineEventId === "string" && item.baselineEventId ? { baselineEventId: item.baselineEventId } : { baselineEventId: undefined }),
         ...(typeof item.baselinePos === "number" && Number.isFinite(item.baselinePos) ? { baselinePos: item.baselinePos } : { baselinePos: undefined }),
         ...(typeof item.sessionKey === "string" && item.sessionKey ? { sessionKey: item.sessionKey } : { sessionKey: undefined }),
+        ...(typeof item.deviceId === "string" && item.deviceId ? { deviceId: item.deviceId } : { deviceId: undefined }),
+        ...(typeof item.expectedSessionKey === "string" && item.expectedSessionKey ? { expectedSessionKey: item.expectedSessionKey } : { expectedSessionKey: undefined }),
+        ...(typeof item.expectedProgramPid === "number" && Number.isFinite(item.expectedProgramPid) && item.expectedProgramPid > 0 ? { expectedProgramPid: Math.trunc(item.expectedProgramPid) } : { expectedProgramPid: undefined }),
+        ...(typeof item.harness === "string" && item.harness ? { harness: item.harness } : { harness: undefined }),
+        ...(item.requireAgent === true ? { requireAgent: true } : { requireAgent: undefined }),
       };
       restored.push(
         base.state === "sending"
@@ -725,6 +737,7 @@ export const usePending = create<PendingState>()(
           delete next[agentKey];
           return { byAgent: next };
         }),
+      clearAll: () => set({ byAgent: {} }),
     }),
     {
       name: "hp.mobile.pending.v1",

@@ -37,6 +37,7 @@ import {
 } from "../../lib/mobileProjectLocator";
 import type { AlmaSpacePill } from "../../lib/almaMobile";
 import { allAgents, useLive, useSettings } from "../../lib/store";
+import { usePhoneProjectFilter } from "../../lib/mobilePhoneSessionActivity";
 import {
   buildMobileQuickSessions,
   isAgentStatusGroupFolded,
@@ -48,10 +49,24 @@ import { useSyncedUiState } from "../../lib/uiStateSync";
 import { agentSpace, agentTitle, canUseMobileChatUi } from "../../lib/format";
 import { horizontalPad } from "../../lib/layoutMetrics";
 import { call, pingNow } from "../../lib/relay";
-import { buildMobileSpaceDeletePayload, resolveAuthoritativeSpaceId, type SpaceInfoLike } from "../../lib/mobileSpaceDelete";
+import {
+  buildMobileSidebarSpaceHosts,
+  createMobileCloseScope,
+  describeMobileSpaceCloseBody,
+  getMobileSpaceClosingVersion,
+  getObservedMobileSpaceFilter,
+  isMobileAgentHiddenBySpaceClose,
+  mobileSpacesCacheSig,
+  observeMobileSpaceFilter,
+  resolveAuthoritativeSpaceId,
+  resolveMobileAgentSpace,
+  runNonBlockingMobileSpaceDelete,
+  shouldClearMobileSpaceFilterOnConfirm,
+  subscribeMobileSpaceClosing,
+  type SpaceInfoLike,
+} from "../../lib/mobileSpaceDelete";
 import { usePalette } from "../../theme/theme";
 import { agentStatusLabel, effectiveAgentStatus, fonts, radius, space, statusColors } from "../../theme/tokens";
-
 const EMPTY_AGENT_KEYS: readonly string[] = [];
 
 type StatusSection = ClassicStatusSection;
@@ -166,7 +181,7 @@ function ClassicAgentsHub() {
 
   const [filter, setFilter] = useState<MobileAgentQuickFilter>(null);
   const [manuallyExpandedGroups, setManuallyExpandedGroups] = useState<ReadonlySet<string>>(() => new Set());
-  const [spaceFilter, setSpaceFilter] = useState<string | null>(null);
+  const [spaceFilter, setSpaceFilter] = usePhoneProjectFilter();
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [searching, setSearching] = useState(false);
   const [query, setQuery] = useState("");
@@ -174,8 +189,7 @@ function ClassicAgentsHub() {
   useEffect(() => { if (focused) releaseAgentOpenGuard(); }, [focused]);
   const [create, setCreate] = useState<CreateTarget | null>(null);
   const [menu, setMenu] = useState<Agent | null>(null);
-  const [deleteSpaceTarget, setDeleteSpaceTarget] = useState<{ host: string; spaceId?: string; name: string; count: number } | null>(null);
-  const [deletingSpace, setDeletingSpace] = useState(false);
+  const [deleteSpaceTarget, setDeleteSpaceTarget] = useState<{ host: string; hostName?: string; spaceId?: string; name: string; count: number; expectedAgentKeys?: readonly string[] } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const qc = useQueryClient();
 
@@ -197,7 +211,21 @@ function ClassicAgentsHub() {
   const hostFilter = hostFilterSaved && hosts.some((h) => h.id === hostFilterSaved) ? hostFilterSaved : null;
   const isOnline = useCallback((a: Agent) => devices[a.deviceId]?.online ?? false, [devices]);
 
-  const all = useMemo(() => allAgents(agentsByHost).filter((a) => showShells || !a.isShell), [agentsByHost, showShells]);
+  const closingSpaceVersion = (() => {
+    const scope = useMemo(() => createMobileCloseScope("classic", qc), [qc]);
+    observeMobileSpaceFilter(scope, spaceFilter, hostFilter);
+    const ver = useSyncExternalStore(subscribeMobileSpaceClosing, getMobileSpaceClosingVersion, getMobileSpaceClosingVersion);
+    return `${scope}:${ver}:${mobileSpacesCacheSig(hosts, (id) => qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", id])?.spaces)}`;
+  })();
+  const all = useMemo(() => {
+    return allAgents(agentsByHost).filter((a) => {
+      if (!showShells && a.isShell) return false;
+      const cached = qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", a.deviceId]);
+      const spName = resolveMobileAgentSpace(a, cached?.spaces);
+      if (!spName) return true;
+      return !isMobileAgentHiddenBySpaceClose(a, spName, resolveAuthoritativeSpaceId(cached?.spaces, spName), closingSpaceVersion);
+    });
+  }, [agentsByHost, closingSpaceVersion, qc, showShells]);
   const hostCounts = useMemo(() => {
     const m: Record<string, number> = {};
     for (const a of all) m[a.deviceId] = (m[a.deviceId] ?? 0) + 1;
@@ -213,7 +241,10 @@ function ClassicAgentsHub() {
     return m;
   }, [all, isOnline]);
   const onHost = useMemo(() => all.filter((a) => !hostFilter || a.deviceId === hostFilter), [all, hostFilter]);
-  const projectDirectory = useMemo(() => buildMobileProjectDirectory(onHost, devices, isOnline), [devices, isOnline, onHost]);
+  const projectDirectory = useMemo(
+    () => buildMobileProjectDirectory(onHost, devices, isOnline, (a) => resolveMobileAgentSpace(a, qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", a.deviceId])?.spaces)),
+    [closingSpaceVersion, devices, isOnline, onHost, qc],
+  );
   const spacePills = useMemo<AlmaSpacePill[]>(
     () =>
       projectDirectory.map((proj) => ({
@@ -236,7 +267,10 @@ function ClassicAgentsHub() {
     () => (activeSpace ? projectDirectory.find((proj) => proj.name === activeSpace)?.count : undefined),
     [activeSpace, projectDirectory],
   );
-  const inScope = useMemo(() => onHost.filter((a) => !activeSpace || agentSpace(a) === activeSpace), [onHost, activeSpace]);
+  const inScope = useMemo(
+    () => onHost.filter((a) => !activeSpace || resolveMobileAgentSpace(a, qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", a.deviceId])?.spaces) === activeSpace),
+    [activeSpace, closingSpaceVersion, onHost, qc],
+  );
 
   const counts = useMemo(() => {
     const c: Record<AgentStatus, number> = { blocked: 0, working: 0, done: 0, idle: 0, unknown: 0 };
@@ -314,8 +348,9 @@ function ClassicAgentsHub() {
       canFold,
       explicitlyFoldedGroups: foldedGroups,
       manuallyExpandedSpaceFolds: manuallyExpandedGroups,
+      getSpaceName: (a) => resolveMobileAgentSpace(a, qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", a.deviceId])?.spaces),
     });
-  }, [canFold, foldedGroups, grouping, hosts, manuallyExpandedGroups, shownAgents]);
+  }, [canFold, closingSpaceVersion, foldedGroups, grouping, hosts, manuallyExpandedGroups, qc, shownAgents]);
 
   const allSpaceFoldKeys = useMemo(() => spaceGroups.flatMap((h) => h.groups.map((g) => g.fold)), [spaceGroups]);
   const allSpacesFolded = useMemo(
@@ -399,8 +434,10 @@ function ClassicAgentsHub() {
         pinnedAgentKeys,
         remoteFocusAgentKey,
         showShells,
+        getSpaces: (id) => qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", id])?.spaces,
+        scopeToken: closingSpaceVersion,
       }),
-    [agentsByHost, devices, pinnedAgentKeys, recentAgentKeys, remoteFocusAgentKey, showShells],
+    [agentsByHost, closingSpaceVersion, devices, pinnedAgentKeys, qc, recentAgentKeys, remoteFocusAgentKey, showShells],
   );
   const handleOpenQuickSession = useCallback((item: QuickSessionItem) => {
     openAgent(item.key, item.agent.isShell ? "terminal" : "chat");
@@ -544,7 +581,9 @@ function ClassicAgentsHub() {
                     accessibilityLabel={`关闭空间 ${g.space}`}
                     onPress={() => {
                       const cached = qc.getQueryData<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", g.host]);
-                      setDeleteSpaceTarget({ host: g.host, spaceId: resolveAuthoritativeSpaceId(cached?.spaces, g.space!), name: g.space!, count: g.total });
+                      const catId = resolveAuthoritativeSpaceId(cached?.spaces, g.space!);
+                      const hostAgents = allAgents(agentsByHost).filter((a) => a.deviceId === g.host && resolveMobileAgentSpace(a, cached?.spaces) === g.space! && !isMobileAgentHiddenBySpaceClose(a, g.space!, catId, closingSpaceVersion));
+                      setDeleteSpaceTarget({ host: g.host, hostName: devices[g.host]?.name, spaceId: resolveAuthoritativeSpaceId(cached?.spaces, g.space!, hostAgents), name: g.space!, count: hostAgents.length, expectedAgentKeys: hostAgents.map((a) => a.key) });
                     }}
                     hitSlop={6}
                     style={({ pressed }) => ({
@@ -584,7 +623,7 @@ function ClassicAgentsHub() {
         />
       );
     },
-    [canFold, devices, isOnline, minute, multiHost, openMenu, p, toggleFold],
+    [agentsByHost, canFold, closingSpaceVersion, devices, isOnline, minute, multiHost, openMenu, p, qc, toggleFold],
   );
   const rowKey = useCallback((r: AgentListRow) => r.key, []);
   const rowType = useCallback((r: AgentListRow) => r.kind, []);
@@ -604,7 +643,7 @@ function ClassicAgentsHub() {
       />
     );
 
-  const menuSpace = menu ? agentSpace(menu) : null;
+  const menuSpace = menu ? resolveMobileAgentSpace(menu, qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", menu.deviceId])?.spaces) : null;
   const menuOnline = menu ? isOnline(menu) : false;
   const menuPinned = menu ? pinnedAgentKeys.includes(menu.key) : false;
   const menuActions: SheetAction[] = menu
@@ -781,10 +820,10 @@ function ClassicAgentsHub() {
             setSearching(false);
           }}
           onOpenAgent={(agent) => openAgent(agent.key, agent.isShell ? "terminal" : "chat")}
-          onOpenMessageAgent={(agent) => openAgent(agent.key, "chat")}
-          onArchivedHit={(hit) => {
+          onOpenMessageAgent={(agent, search) => openAgent(agent.key, "chat", search)}
+          onArchivedHit={(hit, reason) => {
             Keyboard.dismiss();
-            setToast(`历史会话「${hit.title || hit.sessionKey}」当前未在运行中`);
+            setToast(reason ?? `历史会话「${hit.title || hit.sessionKey}」当前未在运行中`);
           }}
         />
       ) : (
@@ -812,61 +851,57 @@ function ClassicAgentsHub() {
           hostFilter,
           onHost: (id) => setSettings({ hostFilter: id }),
           spaces,
+          spaceHosts: buildMobileSidebarSpaceHosts(spaces, hosts, onHost, (a) => resolveMobileAgentSpace(a, qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", a.deviceId])?.spaces)),
           scopeCount: onHost.length,
           spaceFilter: activeSpace,
           onSpace: setSpaceFilter,
-          onNewSpace: () => {
+          onNewSpace: () => { sidebar.hide(); setCreate({ host: hostFilter, spaceName: null }); },
+          onNewInSpace: (name, explicitHostId) => { sidebar.hide(); setCreate({ host: explicitHostId ?? hostFilter, spaceName: name }); },
+          onDeleteSpace: (name, explicitHostId) => {
             sidebar.hide();
-            setCreate({ host: hostFilter, spaceName: null });
-          },
-          onNewInSpace: (name) => {
-            sidebar.hide();
-            setCreate({ host: hostFilter, spaceName: name });
-          },
-          onDeleteSpace: (name) => {
-            sidebar.hide();
-            const matchAgents = onHost.filter((a) => agentSpace(a) === name);
-            const targetHost = hostFilter ?? matchAgents[0]?.deviceId ?? hosts.find((h) => h.online)?.id;
-            if (!targetHost) {
-              setToast("找不到在线电脑，无法关闭空间");
-              return;
-            }
+            const targetHost = explicitHostId ?? hostFilter ?? hosts.find((h) => onHost.some((a) => a.deviceId === h.id && resolveMobileAgentSpace(a, qc.getQueryData<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", h.id])?.spaces) === name))?.id ?? hosts.find((h) => h.online)?.id;
+            if (!targetHost) { setToast("找不到在线电脑，无法关闭空间"); return; }
             const cached = qc.getQueryData<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", targetHost]);
-            setDeleteSpaceTarget({ host: targetHost, spaceId: resolveAuthoritativeSpaceId(cached?.spaces, name), name, count: matchAgents.length });
+            const catId = resolveAuthoritativeSpaceId(cached?.spaces, name);
+            const matchAgents = allAgents(agentsByHost).filter((a) => a.deviceId === targetHost && resolveMobileAgentSpace(a, cached?.spaces) === name && !isMobileAgentHiddenBySpaceClose(a, name, catId, closingSpaceVersion));
+            setDeleteSpaceTarget({ host: targetHost, hostName: devices[targetHost]?.name, spaceId: resolveAuthoritativeSpaceId(cached?.spaces, name, matchAgents), name, count: matchAgents.length, expectedAgentKeys: matchAgents.map((a) => a.key) });
           },
         }}
       />
       <PocketDialog
         visible={!!deleteSpaceTarget}
-        onDismiss={() => {
-          if (!deletingSpace) setDeleteSpaceTarget(null);
-        }}
+        onDismiss={() => setDeleteSpaceTarget(null)}
         title={deleteSpaceTarget ? `关闭空间「${deleteSpaceTarget.name}」？` : ""}
-        body={
-          deleteSpaceTarget
-            ? `${deleteSpaceTarget.count > 0 ? `将关闭该空间并结束其中的 ${deleteSpaceTarget.count} 个运行中终端/Agent。` : "将移除该空间。"}磁盘上的文件夹与代码文件不会被删除。`
-            : undefined
-        }
+        body={deleteSpaceTarget ? describeMobileSpaceCloseBody(deleteSpaceTarget.count, hosts.length > 1 ? deleteSpaceTarget.hostName : undefined) : undefined}
         actions={[
-          { label: "取消", tone: "ghost", disabled: deletingSpace, onPress: () => setDeleteSpaceTarget(null) },
+          { label: "取消", tone: "ghost", onPress: () => setDeleteSpaceTarget(null) },
           {
             label: "关闭空间",
             tone: "danger",
-            loading: deletingSpace,
             onPress: () => {
               const tgt = deleteSpaceTarget;
-              if (!tgt || deletingSpace) return;
-              setDeletingSpace(true);
-              void call(tgt.host, "space.delete", buildMobileSpaceDeletePayload(tgt.name, tgt.spaceId))
-                .then(() => {
-                  if (activeSpace === tgt.name) setSpaceFilter(null);
-                  setDeleteSpaceTarget(null);
+              if (!tgt) return;
+              void runNonBlockingMobileSpaceDelete({
+                target: tgt,
+                scopeToken: closingSpaceVersion,
+                hostAgents: allAgents(agentsByHost).filter((a) => a.deviceId === tgt.host),
+                agentKeys: allAgents(agentsByHost).filter((a) => a.deviceId === tgt.host && resolveMobileAgentSpace(a, qc.getQueryData<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", tgt.host])?.spaces) === tgt.name).map((a) => a.key),
+                expectedAgentKeys: tgt.expectedAgentKeys,
+                getCurrentSpaces: () => qc.getQueryData<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", tgt.host])?.spaces,
+                callRpc: (h, method, params) => call(h, method as never, params as never),
+                dismissDialog: () => setDeleteSpaceTarget(null),
+                onConfirmed: ({ hasSuccessor }) => {
+                  if (shouldClearMobileSpaceFilterOnConfirm(closingSpaceVersion, tgt.host, tgt.name, hasSuccessor)) setSpaceFilter(null);
+                },
+                onSpacesVerified: (spaces) => {
+                  qc.setQueryData?.(["spaces.list", tgt.host], (prev: { spaces?: readonly SpaceInfoLike[] } | undefined) => ({ ...(prev && typeof prev === "object" ? prev : {}), spaces }));
+                },
+                onRefresh: () => {
                   qc.invalidateQueries({ queryKey: ["spaces.list", tgt.host] });
                   pingNow();
-                  setToast(`已关闭空间「${tgt.name}」`);
-                })
-                .catch((e) => setToast((e as Error).message || "关闭空间失败"))
-                .finally(() => setDeletingSpace(false));
+                },
+                onToast: setToast,
+              });
             },
           },
         ]}

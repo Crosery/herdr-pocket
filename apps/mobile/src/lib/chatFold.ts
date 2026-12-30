@@ -59,7 +59,7 @@ export type MobileTurnEntry =
 
 export type Row =
   | (PeerRow & { type: "peer" })
-  | { type: "user"; id: string; eventId?: string; text: string; ts: number; pos?: string; injected?: string; pictures?: string[] }
+  | { type: "user"; id: string; eventId?: string; text: string; ts: number; pos?: string; injected?: string; pictures?: string[]; attachments?: readonly string[] }
   | { type: "assistant"; id: string; text: string; ts: number; pos?: string; model?: string; partial?: boolean; streaming?: boolean; liveTail?: boolean; freshLive?: boolean; streamKey?: string; projectedTool?: PromotedToolMessageMeta }
   | { type: "thinking"; id: string; text: string; ts?: number; pos?: string; defaultOpen?: boolean; streaming?: boolean; freshLive?: boolean; streamKey?: string }
   | { type: "tool"; id: string; call: ToolCall; result?: ToolResult; orphaned?: boolean }
@@ -828,6 +828,7 @@ function foldEventsInternal(
             ts: e.ts,
             ...(e.pos ? { pos: e.pos } : {}),
             injected: e.injected?.trim() || undefined,
+            ...(e.attachments?.length ? { attachments: e.attachments } : {}),
           });
         }
         break;

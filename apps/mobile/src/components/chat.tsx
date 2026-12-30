@@ -1,3 +1,4 @@
+import { canShowPendingResponse } from "../../../../packages/protocol/src/traceStage.ts";
 import { PeerMessageRow } from "./PeerMessageRow";
 import { MobileChatEmptyNotice } from "./MobileChatEmptyNotice";
 import { resolveMobileChatEmptyNotice, resolveMobileConnectionNote } from "../lib/mobileChatEmptyNotice";
@@ -6,7 +7,6 @@ import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRe
 import * as ReactNative from "react-native";
 import {
   AccessibilityInfo,
-  Animated,
   AppState,
   Image,
   Linking,
@@ -25,9 +25,11 @@ import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  applySessionDeltaPage,
   buildMinimalSettledSummary,
   classifyMinimalTraceAction,
   extractAskQuestionAnswers,
+  extractSessionDeltaAnchor,
   extractTodoListFromEvents,
   hasInlineLiveTraceTail,
   isAskQuestionResultOutput,
@@ -35,9 +37,11 @@ import {
   mobileTraceActionIconName,
   parseAskQuestionInput,
   summarizeAskQuestionAnswer,
+  resolveUserMessageCopyText,
   unwrapPastedContent,
   agentProgram,
   type Agent,
+  type AgentSearchTarget,
   type ConvEvent,
   type SubSession,
 } from "@herdr-pocket/protocol";
@@ -98,13 +102,12 @@ import {
   extractThinkingPreview,
   normalizeReasoningText,
   splitStableMarkdownPrefix,
-  syncCollapsibleDefaultOpen,
-  toggleCollapsibleOpen,
   updateLiveArrivalTracker,
   useSmoothStreamText,
-  type CollapsibleToggleState,
   type LiveArrivalItem,
 } from "../lib/smoothStream";
+import { applog } from "../lib/applog";
+import { registerDefaultMobileTraceLogSink, useMobilePersistentTraceOpen } from "../lib/mobileTraceCollapseState";
 import {
   createInitialMobileSessionState,
   isMobileLiveBusyAgent,
@@ -176,6 +179,9 @@ import { PocketButton, PocketSpinner } from "./pocket";
 import { MobileLightboxModal, type MobileLightboxItem } from "./MobileLightboxModal";
 import { MobileTextSelectModal } from "./MobileTextSelectModal";
 import { Md, MdImageContext } from "./md";
+import { MarkdownWebContext } from "./MarkdownWebLinks";
+import { resolveMobileRemoteLink, useMobileRemoteLinks } from "../lib/mobileRemoteLinkRouter";
+import { MobileSearchContext, useMobileChatSearch, useMobileSearchText } from "./MobileChatSearch";
 import { DocumentImage } from "./DocumentImage";
 import { imageReadKey, thumbnailProse } from "../lib/documentMedia";
 import { SendMark } from "./outbox";
@@ -623,34 +629,20 @@ const PendingSendMark = memo(function PendingSendMark({ send, agentKey }: { send
 
 /** `send`: sent from this phone and not in the conversation yet; its state shows under the bubble. */
 const UserBubble = memo(function UserBubble({
-  rowId,
-  text,
-  injected,
-  ts,
-  send,
-  agentKey,
-  pictures,
-  badge,
+  rowId, text, injected, ts, send, agentKey, pictures, attachments, badge,
 }: {
-  rowId?: string;
-  text: string;
-  injected?: string;
-  ts?: number;
-  send?: PendingSend;
-  agentKey?: string;
-  pictures?: string[];
-  badge?: string;
+  rowId?: string; text: string; injected?: string; ts?: number; send?: PendingSend; agentKey?: string; pictures?: string[]; attachments?: readonly string[]; badge?: string;
 }) {
   const p = usePalette();
   const scale = useSettings((s) => s.textScale);
   const subs = useContext(SubCtx);
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const recycleId = rowId ?? send?.id;
   useEffect(() => {
-    setExpanded(false);
-    setCopied(false);
+    setExpanded(false); setCopied(false); setCopyFailed(false);
     if (copyTimerRef.current) { clearTimeout(copyTimerRef.current); copyTimerRef.current = null; }
   }, [recycleId]);
   useEffect(() => () => {
@@ -663,21 +655,26 @@ const UserBubble = memo(function UserBubble({
   const nonVideoLines = useMemo(() => [...classified.images, ...classified.others], [classified.images, classified.others]);
   const textLines = useMemo(() => (shown.text ? shown.text.split("\n") : []), [shown.text]);
   const isLong = shown.text.length > USER_LONG_CHARS || textLines.length > USER_LONG_LINES;
+  const searchText = useMobileSearchText(rowId, shown.text, p.accentText, 10);
+  useEffect(() => { if (searchText && isLong) setExpanded(true); }, [isLong, searchText]);
   const displayText = useMemo(() => {
     if (!isLong || expanded) return shown.text;
     const clippedByLines = textLines.length > USER_LONG_LINES ? textLines.slice(0, USER_LONG_LINES).join("\n") : shown.text;
     return clippedByLines.length > USER_LONG_CHARS ? `${clippedByLines.slice(0, USER_LONG_CHARS)}…` : `${clippedByLines}…`;
   }, [expanded, isLong, shown.text, textLines]);
 
-  const handleCopy = useCallback(() => {
-    const payload = shown.text || text;
+  const copyText = useMemo(() => resolveUserMessageCopyText(text, attachments), [attachments, text]);
+  const handleCopy = useCallback(async () => {
+    const payload = typeof copyText === "string" ? copyText : (shown.text || text);
     if (!payload) return;
-    void Clipboard.setStringAsync(payload);
-    Haptics.selectionAsync().catch(() => {});
-    setCopied(true);
-    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = setTimeout(() => setCopied(false), 1500);
-  }, [shown.text, text]);
+    if (copyTimerRef.current) { clearTimeout(copyTimerRef.current); copyTimerRef.current = null; }
+    let ok = false;
+    try { ok = (await Clipboard.setStringAsync(payload)) !== false; } catch { ok = false; }
+    if (ok) Haptics.selectionAsync().catch(() => {});
+    setCopied(ok);
+    if (typeof setCopyFailed === "function") setCopyFailed(!ok);
+    copyTimerRef.current = setTimeout(() => { setCopied(false); if (typeof setCopyFailed === "function") setCopyFailed(false); copyTimerRef.current = null; }, ok ? 1500 : 2400);
+  }, [typeof copyText === "string" ? copyText : "", shown.text, text]);
 
   const remoteImagePaths = useMemo(() => {
     if (pictures?.length || !classified.images.length) return [];
@@ -697,8 +694,8 @@ const UserBubble = memo(function UserBubble({
     <View style={{ alignItems: "flex-end", gap: space.xs }}>
       {shown.text ? (
         <View style={{ maxWidth: "78%", backgroundColor: p.bubble, borderRadius: 20, borderBottomRightRadius: 6, paddingHorizontal: 14, paddingVertical: 10, gap: isLong ? 6 : 0 }}>
-          <Text selectable style={{ color: p.ink, fontSize: 16 * scale, lineHeight: 24 * scale }}>
-            {displayText}
+          <Text selectable onTextLayout={expanded || !isLong ? searchText?.onLayout : undefined} style={{ color: p.ink, fontSize: 16 * scale, lineHeight: 24 * scale }}>
+            {(expanded || !isLong) && searchText ? searchText.content : displayText}
           </Text>
           {isLong ? (
             <Pressable
@@ -797,8 +794,8 @@ const UserBubble = memo(function UserBubble({
             onPress={handleCopy}
             style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 3, opacity: pressed ? 0.55 : 0.85 })}
           >
-            <MaterialCommunityIcons name={copied ? "check" : "content-copy"} size={11.5} color={copied ? p.accentText : p.faint} />
-            <Text style={{ color: copied ? p.accentText : p.faint, fontSize: 11 }}>{copied ? "已复制" : "复制"}</Text>
+            <MaterialCommunityIcons name={copied ? "check" : "content-copy"} size={11.5} color={copied ? p.accentText : copyFailed ? p.error : p.faint} />
+            <Text style={{ color: copied ? p.accentText : copyFailed ? p.error : p.faint, fontSize: 11 }}>{copied ? "已复制" : copyFailed ? "复制失败" : "复制"}</Text>
           </Pressable>
           <Text style={{ color: p.faint, fontSize: 11, fontFamily: fonts.mono }}>{clock(ts)}</Text>
         </View>
@@ -808,11 +805,16 @@ const UserBubble = memo(function UserBubble({
 });
 
 /** Children of the session on screen, keyed by the parent tool_call that spawned them, plus card actions. */
+registerDefaultMobileTraceLogSink((ev) => {
+  applog("info", "ui.trace.state", "trace.toggle", { ...ev });
+});
+
 const SubCtx = createContext<{
   byCall: Map<string, SubSession>;
   open: (s: SubSession) => void;
   agentKey?: string;
   deviceId?: string;
+  traceScopeKey?: string;
   onSwitchToTerminal?: () => void;
   onOpenFile?: (target: ParsedFileTarget, meta?: { siblingImages?: ParsedFileTarget[] }) => void;
   onOpenLightbox?: (items: MobileLightboxItem[], index: number) => void;
@@ -822,33 +824,6 @@ const SubCtx = createContext<{
   onRetryAssistantRow?: (rowId: string) => void;
   onSwitchModelAssistantRow?: (rowId: string) => void;
 } | null>(null);
-
-/** Subtle native-driven neutral indicator for live streaming thinking headers. */
-const StreamingPulseDot = memo(function StreamingPulseDot() {
-  const p = usePalette();
-  const opacity = useRef(new Animated.Value(0.85)).current;
-  useEffect(() => {
-    const loop = Animated.loop(
-      Animated.sequence([
-        Animated.timing(opacity, { toValue: 0.3, duration: 760, useNativeDriver: true }),
-        Animated.timing(opacity, { toValue: 0.85, duration: 760, useNativeDriver: true }),
-      ]),
-    );
-    loop.start();
-    return () => loop.stop();
-  }, [opacity]);
-  return (
-    <Animated.View
-      style={{
-        width: 4,
-        height: 4,
-        borderRadius: 999,
-        backgroundColor: p.faint,
-        opacity,
-      }}
-    />
-  );
-});
 
 function useMobileStreamInstant(): boolean {
   const [instant, setInstant] = useState(false);
@@ -989,11 +964,11 @@ const AssistantBlock = memo(function AssistantBlock({
   const styles = mdStyles(p, scale);
   const subs = useContext(SubCtx);
   const [copied, setCopied] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
   const [selectOpen, setSelectOpen] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
-    setCopied(false);
-    setSelectOpen(false);
+    setCopied(false); setCopyFailed(false); setSelectOpen(false);
     if (copyTimerRef.current) { clearTimeout(copyTimerRef.current); copyTimerRef.current = null; }
   }, [streamKey]);
   useEffect(() => () => {
@@ -1002,6 +977,7 @@ const AssistantBlock = memo(function AssistantBlock({
   const explicitPartial = Boolean(streaming);
   const activeStreaming = explicitPartial || Boolean(liveTail);
   const useLiveStream = Boolean(freshLive) || activeStreaming;
+  const searchText = useMobileSearchText(rowId, text, p.accentText, 0);
   const replyOutcome = useMemo(
     () => classifyMobileReplyOutcome({ role: "assistant", text, streaming: activeStreaming }),
     [activeStreaming, text],
@@ -1012,13 +988,15 @@ const AssistantBlock = memo(function AssistantBlock({
     () => (!activeStreaming && replyOutcome.kind === "ok" && subs?.deviceId && subs?.agentKey ? extractImagePathsFromText(text) : []),
     [activeStreaming, replyOutcome.kind, subs?.agentKey, subs?.deviceId, text],
   );
-  const handleCopy = useCallback(() => {
+  const handleCopy = useCallback(async () => {
     if (!text) return;
-    void Clipboard.setStringAsync(text);
-    Haptics.selectionAsync().catch(() => {});
-    setCopied(true);
-    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-    copyTimerRef.current = setTimeout(() => setCopied(false), 1500);
+    if (copyTimerRef.current) { clearTimeout(copyTimerRef.current); copyTimerRef.current = null; }
+    let ok = false;
+    try { ok = (await Clipboard.setStringAsync(text)) !== false; } catch { ok = false; }
+    if (ok) Haptics.selectionAsync().catch(() => {});
+    setCopied(ok);
+    if (typeof setCopyFailed === "function") setCopyFailed(!ok);
+    copyTimerRef.current = setTimeout(() => { setCopied(false); if (typeof setCopyFailed === "function") setCopyFailed(false); copyTimerRef.current = null; }, ok ? 1500 : 2400);
   }, [text]);
 
   if (replyOutcome.kind !== "ok") {
@@ -1042,7 +1020,7 @@ const AssistantBlock = memo(function AssistantBlock({
 
   return (
     <View style={{ alignItems: "flex-start", gap: 5 }}>
-      {useLiveStream ? (
+      {searchText ? <Text selectable style={styles.body} onTextLayout={searchText.onLayout}>{searchText.content}</Text> : useLiveStream ? (
         <StreamingMobileAssistantBody
           text={text}
           streaming={activeStreaming}
@@ -1121,8 +1099,8 @@ const AssistantBlock = memo(function AssistantBlock({
             onPress={handleCopy}
             style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 3, opacity: pressed ? 0.55 : 0.85 })}
           >
-            <MaterialCommunityIcons name={copied ? "check" : "content-copy"} size={11.5} color={copied ? p.accentText : p.faint} />
-            <Text style={{ color: copied ? p.accentText : p.faint, fontSize: 11 }}>{copied ? "已复制" : "复制"}</Text>
+            <MaterialCommunityIcons name={copied ? "check" : "content-copy"} size={11.5} color={copied ? p.accentText : copyFailed ? p.error : p.faint} />
+            <Text style={{ color: copied ? p.accentText : copyFailed ? p.error : p.faint, fontSize: 11 }}>{copied ? "已复制" : copyFailed ? "复制失败" : "复制"}</Text>
           </Pressable>
         </View>
       ) : null}
@@ -1223,43 +1201,49 @@ const StreamingMobileThinkingBody = memo(function StreamingMobileThinkingBody({
 });
 
 const ThinkingPill = memo(function ThinkingPill({
+  blockId,
   text,
   defaultOpen,
   streaming,
   freshLive,
   streamKey,
+  inline = false,
 }: {
+  blockId?: string;
   text: string;
   defaultOpen?: boolean;
   streaming?: boolean;
   freshLive?: boolean;
   streamKey?: string;
+  inline?: boolean;
 }) {
   const p = usePalette();
+  const subs = useContext(SubCtx);
   const isStreaming = Boolean(streaming);
-  const [toggleState, setToggleState] = useState<CollapsibleToggleState>(() => ({
-    open: Boolean(defaultOpen),
-    userToggled: false,
-  }));
-  const userToggledRef = useRef(false);
-  const initialOpenRef = useRef(toggleState.open);
-  const prevStreamKeyRef = useRef(streamKey);
-  useEffect(() => {
-    if (prevStreamKeyRef.current !== streamKey) {
-      prevStreamKeyRef.current = streamKey;
-      userToggledRef.current = false;
-      initialOpenRef.current = Boolean(defaultOpen);
-      setToggleState({ open: Boolean(defaultOpen), userToggled: false });
-      return;
-    }
-    if (userToggledRef.current) return;
-    setToggleState((prev) => syncCollapsibleDefaultOpen(prev, Boolean(defaultOpen)));
-  }, [defaultOpen, streamKey]);
-  const handleToggle = useCallback(() => {
-    userToggledRef.current = true;
-    setToggleState((prev) => toggleCollapsibleOpen(prev));
-  }, []);
-  const open = toggleState.open;
+  const stableId = blockId ?? streamKey;
+  const inlineFallback = useMemo(
+    () => (inline && stableId ? { blockKind: "thinking" as const, blockIds: [stableId] } : undefined),
+    [inline, stableId],
+  );
+  const toggleCtrl = useMobilePersistentTraceOpen({
+    scopeKey: subs?.traceScopeKey ?? subs?.agentKey,
+    blockKind: inline ? "inline_thinking" : "thinking",
+    blockId: stableId,
+    fallbackLookup: inlineFallback,
+    surface: "mobile_agent_chat",
+    mode: "thinking",
+    autoOpenTarget: Boolean(defaultOpen),
+  });
+  const open = toggleCtrl.open;
+  const userToggledRef = useRef(toggleCtrl.userToggled);
+  userToggledRef.current = toggleCtrl.userToggled;
+  const initialOpenRef = useRef(open);
+  const prevStreamKeyRef = useRef(stableId);
+  if (prevStreamKeyRef.current !== stableId) {
+    prevStreamKeyRef.current = stableId;
+    initialOpenRef.current = open;
+  }
+  const handleToggle = useCallback(() => { toggleCtrl.toggle("user_click"); }, [toggleCtrl]);
   const preview = useMemo(() => extractThinkingPreview(text, isStreaming), [isStreaming, text]);
   const detailAnimateFromStart = Boolean(freshLive) && (isStreaming || initialOpenRef.current);
   return (
@@ -1294,7 +1278,6 @@ const ThinkingPill = memo(function ThinkingPill({
         <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: isStreaming ? p.ink : p.muted, flexShrink: 0 }}>
           {isStreaming ? "思考中…" : "思考过程"}
         </Text>
-        {isStreaming ? <StreamingPulseDot /> : null}
         {isStreaming ? <StreamingElapsed active={isStreaming} /> : null}
         {!open && preview ? (
           <Text numberOfLines={1} style={{ flex: 1, fontSize: 12, color: isStreaming ? p.muted : p.faint }}>
@@ -1354,10 +1337,12 @@ const ToolCard = memo(function ToolCard({ call: c, result, orphaned, bare }: { c
   const p = usePalette();
   const [open, setOpen] = useState(false);
   const [showOtherOptions, setShowOtherOptions] = useState(false);
+  const selectedEvent = useContext(MobileSearchContext)?.eventId;
+  const searchedTool = Boolean(selectedEvent && (selectedEvent === c.id || selectedEvent === result?.id));
   useEffect(() => {
-    setOpen(false);
+    setOpen(searchedTool);
     setShowOtherOptions(false);
-  }, [c.id]);
+  }, [c.id, searchedTool]);
   const msgToolState = useMemo(() => describeMobileMessageToolState(c, result, orphaned), [c, result, orphaned]);
   const failed = Boolean(result?.is_error || msgToolState?.isError);
   const pending = !result && !orphaned;
@@ -1657,27 +1642,34 @@ const ToolGroup = memo(function ToolGroup({
   categorySummary?: string;
 }) {
   const p = usePalette();
-  const [toggleState, setToggleState] = useState<CollapsibleToggleState>(() => ({
-    open: Boolean(defaultOpen && !hasFollowingAssistant),
-    userToggled: false,
-  }));
+  const subs = useContext(SubCtx);
   const [showAllSteps, setShowAllSteps] = useState(false);
-  const userToggledRef = useRef(false);
   const prevGroupIdRef = useRef(groupId);
-  const autoOpenTarget = Boolean(defaultOpen && !hasFollowingAssistant);
+  const searched = useContext(MobileSearchContext)?.rowId === groupId && Boolean(groupId);
+  const autoOpenTarget = searched || Boolean(defaultOpen && !hasFollowingAssistant);
+  const promotedThinkingLookup = useMemo(() => {
+    const ids = groupId?.startsWith("g-") ? [groupId.slice(2)] : [];
+    for (const en of entries ?? []) if (en.kind === "thinking" && !ids.includes(en.id)) ids.push(en.id);
+    return ids.length > 0 ? { blockKind: "thinking" as const, blockIds: ids } : undefined;
+  }, [entries, groupId]);
+  const toggleCtrl = useMobilePersistentTraceOpen({
+    scopeKey: subs?.traceScopeKey ?? subs?.agentKey,
+    blockKind: "activity_group",
+    blockId: groupId,
+    fallbackLookup: promotedThinkingLookup,
+    surface: "mobile_agent_chat",
+    mode: "grouped",
+    autoOpenTarget,
+  });
   useEffect(() => {
     if (prevGroupIdRef.current !== groupId) {
       prevGroupIdRef.current = groupId;
-      userToggledRef.current = false;
       setShowAllSteps(false);
-      setToggleState({ open: autoOpenTarget, userToggled: false });
-      return;
     }
-    if (userToggledRef.current) return;
-    setToggleState((prev) => syncCollapsibleDefaultOpen(prev, autoOpenTarget));
-  }, [autoOpenTarget, groupId]);
-  const open = toggleState.open;
-  const subs = useContext(SubCtx);
+  }, [groupId]);
+  const open = toggleCtrl.open;
+  const userToggledRef = useRef(toggleCtrl.userToggled);
+  userToggledRef.current = toggleCtrl.userToggled;
   const failed = tools.filter((t) => Boolean(t.result?.is_error || describeMobileMessageToolState(t.call, t.result, t.orphaned)?.isError)).length;
   const running = tools.filter((t) => !t.result && !t.orphaned);
   const isThinkingLive = Boolean(streamingThinking && running.length === 0);
@@ -1725,7 +1717,7 @@ const ToolGroup = memo(function ToolGroup({
   const currentMeta = current ? friendlyToolMeta(current.call.name, p, current.call.input) : null;
   const currentSummary = current ? (currentMsgTool ? currentMsgTool.preview : toolSummary(current.call.input)) : "";
   const totalEntryCount = entries?.length ?? tools.length;
-  const hiddenEntryCount = !showAllSteps && totalEntryCount > STEP_WINDOW ? totalEntryCount - STEP_WINDOW : 0;
+  const hiddenEntryCount = !searched && !showAllSteps && totalEntryCount > STEP_WINDOW ? totalEntryCount - STEP_WINDOW : 0;
   const visibleEntries = entries ? (hiddenEntryCount > 0 ? entries.slice(-STEP_WINDOW) : entries) : undefined;
   const visibleTools = hiddenEntryCount > 0 ? tools.slice(-STEP_WINDOW) : tools;
   const lastToolKind = tools.length > 0 ? classifyMinimalTraceAction(tools[tools.length - 1]!.call.name) : "thinking";
@@ -1738,10 +1730,7 @@ const ToolGroup = memo(function ToolGroup({
         accessibilityRole="button"
         accessibilityState={{ expanded: open }}
         accessibilityLabel={`${tools.length ? settledSummary : `思考与记录（${entries?.length ?? thoughts?.length ?? 0}）`}${activeGroup ? "，还在运行" : ""}，${open ? "点按收起" : "点按展开"}`}
-        onPress={() => {
-          userToggledRef.current = true;
-          setToggleState((prev) => toggleCollapsibleOpen(prev));
-        }}
+        onPress={() => { userToggledRef.current = true; toggleCtrl.toggle("user_click"); }}
         style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 7, paddingHorizontal: 6, paddingVertical: 3, minHeight: 28, borderRadius: 8, backgroundColor: pressed ? p.surface2 : "transparent", transform: [{ scale: pressed ? 0.97 : 1 }] })}
       >
         <View style={{ width: 22, height: 22, borderRadius: 7, borderWidth: 1, borderColor: p.dark ? "#2A3040" : "#DCE1EA", backgroundColor: p.dark ? "rgba(26, 30, 40, 0.90)" : "rgba(247, 248, 250, 0.94)", alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
@@ -1792,10 +1781,12 @@ const ToolGroup = memo(function ToolGroup({
               entry.kind === "thinking" ? (
                 <ThinkingPill
                   key={`${entry.id}-${idx}`}
+                  blockId={entry.id}
                   text={entry.text}
                   streaming={entry.streaming}
                   freshLive={entry.freshLive}
                   streamKey={entry.streamKey ?? entry.id}
+                  inline
                 />
               ) : entry.kind === "note" ? (
                 <FoldChip key={`${entry.id}-${idx}`} label={entry.summary} icon="information-outline" body={entry.text} a11y={`系统提醒：${entry.summary}`} />
@@ -1806,7 +1797,7 @@ const ToolGroup = memo(function ToolGroup({
           ) : (
             <>
               {thoughts?.map((t, i) => (
-                <ThinkingPill key={`th-${i}`} text={t} streaming={isThinkingLive && i === thoughts.length - 1} />
+                <ThinkingPill key={`th-${i}`} blockId={groupId ? `${groupId}:th-${i}` : undefined} text={t} streaming={isThinkingLive && i === thoughts.length - 1} streamKey={groupId ? `${groupId}:th-${i}` : undefined} inline />
               ))}
               {visibleTools.map((r) => (
                 <ToolCard key={r.id} call={r.call} result={r.result} orphaned={r.orphaned} bare />
@@ -1901,7 +1892,7 @@ const SessionClearedDivider = memo(function SessionClearedDivider({ label, ts }:
 });
 
 /**
- * The strip under the newest message: the working badge or the reply dots, then the space above the
+ * The strip under the newest message: the working badge or the waiting status, then the space above the
  * composer. It is the list's first row (the list is inverted) rather than its header, so when it
  * changes the rows are laid out again like for any other row, and a reader's place is kept across it.
  */
@@ -1965,7 +1956,7 @@ const ChatEndRowView = memo(function ChatEndRowView({ item }: { item: EndRow }) 
       {item.working ? (
         <WorkingBadge since={item.since} turnKey={item.turnKey} lastUserTurnTsMs={item.lastUserTurnTsMs} onStop={item.onStop} stopping={item.stopping} />
       ) : item.awaiting ? (
-        <View style={{ paddingTop: space.sm }}><CalmWaitingBubble palette={p} reducedMotion={reducedMotion} active /></View>
+        <View style={{ paddingTop: space.sm }}><CalmWaitingBubble appearance="status" palette={p} reducedMotion={reducedMotion} active /></View>
       ) : null}
     </View>
   );
@@ -1981,7 +1972,7 @@ const renderRow: ListRenderItem<ListRow> = ({ item }) => {
       return <PeerMessageRow row={item} />;
     case "user":
       // Row text stays as the transcript has it (send matching needs the paste boundaries); show it without paste tags.
-      return <UserBubble rowId={item.eventId ?? item.id} text={unwrapPastedContent(item.text).text} injected={item.injected} ts={item.ts} pictures={item.pictures} />;
+      return <UserBubble rowId={item.eventId ?? item.id} text={unwrapPastedContent(item.text).text} attachments={item.attachments} injected={item.injected} ts={item.ts} pictures={item.pictures} />;
     case "pending":
       return <UserBubble text={item.text} pictures={item.pictures} send={item.send} agentKey={item.agentKey} />;
     case "terminal_queued":
@@ -2017,6 +2008,7 @@ const renderRow: ListRenderItem<ListRow> = ({ item }) => {
     case "thinking":
       return (
         <ThinkingPill
+          blockId={item.id}
           text={item.text}
           defaultOpen={item.defaultOpen}
           streaming={item.streaming}
@@ -2048,6 +2040,7 @@ const renderRow: ListRenderItem<ListRow> = ({ item }) => {
 
 type ChatViewProps = {
   agent: Agent;
+  search?: AgentSearchTarget;
   active: boolean;
   bottomInset: number;
   /** Read a subagent session of this agent instead of its own. */
@@ -2062,7 +2055,7 @@ type ChatViewProps = {
 
 function sameChatViewProps(prev: ChatViewProps, next: ChatViewProps): boolean {
   return (
-    prev.active === next.active &&
+    prev.active === next.active && prev.search === next.search &&
     prev.bottomInset === next.bottomInset &&
     prev.sub === next.sub &&
     prev.childCount === next.childCount &&
@@ -2075,7 +2068,7 @@ function sameChatViewProps(prev: ChatViewProps, next: ChatViewProps): boolean {
 }
 
 export const ChatView = memo(function ChatView({
-  agent,
+  agent, search,
   active,
   bottomInset,
   sub,
@@ -2090,7 +2083,7 @@ export const ChatView = memo(function ChatView({
   }
   return (
     <SessionChatView
-      agent={agent}
+      agent={agent} search={search}
       active={active}
       bottomInset={bottomInset}
       sub={sub}
@@ -2234,8 +2227,8 @@ function ShellChatView({ agent, active, bottomInset }: { agent: Agent; active: b
               <CuteIcon name="done" size={14} color={statusColors("working", p).fg} fill={p.dark ? "transparent" : statusColors("working", p).bg} strokeWidth={2.4} />
               <Text style={{ color: p.muted, fontSize: 12, fontFamily: fonts.bodySemi }}>已执行（无输出）</Text>
             </View>
-          ) : (
-            <CalmWaitingBubble palette={p} reducedMotion={reducedMotion} active />
+          ) : agent.status === "blocked" ? null : (
+            <CalmWaitingBubble appearance="status" accessibilityLabel="等待输出" palette={p} reducedMotion={reducedMotion} active />
           )}
         </View>
       ))}
@@ -2243,7 +2236,7 @@ function ShellChatView({ agent, active, bottomInset }: { agent: Agent; active: b
       {unmatchedPending.map((item) => (
         <View key={item.id} style={{ gap: space.xs }}>
           <UserBubble text={item.text} send={item} agentKey={agent.key} />
-          {item.state === "sent" ? <CalmWaitingBubble palette={p} reducedMotion={reducedMotion} active /> : null}
+          {canShowPendingResponse(agent.status, item.state === "sent") ? <CalmWaitingBubble appearance="status" palette={p} reducedMotion={reducedMotion} active /> : null}
         </View>
       ))}
 
@@ -2261,7 +2254,7 @@ function ShellChatView({ agent, active, bottomInset }: { agent: Agent; active: b
 }
 
 function SessionChatView({
-  agent,
+  agent, search,
   active,
   bottomInset,
   sub,
@@ -2270,17 +2263,7 @@ function SessionChatView({
   onSwitchToTerminal,
   onOpenFile,
   onRewindToMessage,
-}: {
-  agent: Agent;
-  active: boolean;
-  bottomInset: number;
-  sub?: string;
-  childCount?: number;
-  trail?: Crumb[];
-  onSwitchToTerminal?: () => void;
-  onOpenFile?: (target: ParsedFileTarget, meta?: { siblingImages?: ParsedFileTarget[] }) => void;
-  onRewindToMessage?: (eventId: string) => void;
-}) {
+}: ChatViewProps) {
   const p = usePalette();
   const qc = useQueryClient();
   const isDormantAgent = Boolean((agent as Agent & { dormant?: boolean }).dormant);
@@ -2344,7 +2327,11 @@ function SessionChatView({
   const liveEventsRef = useRef<ConvEvent[]>(liveEvents);
   const q = useQuery({
     queryKey: ["session.events", agent.key, sub ?? null, session ?? null],
-    queryFn: () => call(agent.deviceId, "session.events", { agent: agent.key, sub, limit: initialFetchPlan.initialLimit }),
+    queryFn: async () => {
+      const delta = extractSessionDeltaAnchor(liveEventsRef.current, session, initialFetchPlan.initialLimit);
+      const page = await call(agent.deviceId, "session.events", { agent: agent.key, sub, ...delta, limit: initialFetchPlan.initialLimit });
+      return page.delta === true ? applySessionDeltaPage(liveEventsRef.current, session, page) : page;
+    },
     enabled: active && canFetchSession,
     retry: (failureCount, err) => shouldAutoRetryMobileColdStartEvents(failureCount, err, liveEventsRef.current.length > 0),
     retryDelay: (attemptIndex) => computeMobileEventsRetryDelayMs(attemptIndex),
@@ -2815,20 +2802,14 @@ function SessionChatView({
     refetchInterval: active && (sub || agent.status === "working") ? 3000 : active ? 10_000 : false,
     retry: false,
   });
-  const handleLinkPress = useCallback(
-    (url: string): boolean => {
-      const target = parseClickableFileTarget(url);
-      if (target && onOpenFile) {
-        onOpenFile(target);
-        return false;
-      }
-      if (/^(?:https?|mailto|tel):/i.test(url.trim())) {
-        void Linking.openURL(url).catch(() => {});
-      }
-      return false;
-    },
-    [onOpenFile],
-  );
+  const { openRemote, remotePanel } = useMobileRemoteLinks(agent, active, JSON.stringify([session, sub]));
+  const handleLinkPress = useCallback((url: string): boolean => {
+    if (!openRemote(url)) return false;
+    const target = parseClickableFileTarget(url);
+    if (target && onOpenFile) onOpenFile(target);
+    else if (/^(?:mailto|tel):/i.test(url.trim())) void Linking.openURL(url).catch(() => {});
+    return false;
+  }, [onOpenFile, openRemote]);
   const trailRef = useRef(trail);
   trailRef.current = trail;
   const openSubCb = useCallback((s: SubSession) => openSub(agent.key, trailRef.current, s), [agent.key]);
@@ -2842,10 +2823,12 @@ function SessionChatView({
   }, [openLightboxCb]);
   const { deviceId: imageDevice, key: imageAgent, cwd: imageRoot } = agent;
   const renderMarkdownImage = useCallback(({ src, alt }: { src: string; alt: string }) => (
+    resolveMobileRemoteLink(src).kind !== "other" ?
+    <PocketButton variant="soft" onPress={() => handleLinkPress(src)}>在来源电脑查看图片</PocketButton> :
     <DocumentImage key={imageReadKey(imageDevice, imageAgent, imageRoot ?? "")}
       host={{ deviceId: imageDevice, key: imageAgent, cwd: imageRoot }} src={src} alt={alt}
       openFile={(file) => onOpenFile?.(file)} openImage={openMarkdownImage} />
-  ), [imageDevice, imageAgent, imageRoot, onOpenFile, openMarkdownImage]);
+  ), [imageDevice, imageAgent, imageRoot, onOpenFile, openMarkdownImage, handleLinkPress]);
   const byCall = useMemo(() => {
     const list = kids.data?.sessions;
     if (!list || list.length === 0) return EMPTY_SUB_CALL_MAP;
@@ -2869,7 +2852,7 @@ function SessionChatView({
     const guardKey = `${agent.key}:${rowId}`;
     if (!chatRetryGuardRef.current.begin(guardKey)) return;
     setRetryingRowId(rowId);
-    void call(agent.deviceId, "terminal.send", { agent: agent.key, text: source.promptText, enter: true })
+    void call(agent.deviceId, "terminal.send", { agent: agent.key, text: source.promptText, enter: true, ...(!agent.isShell ? { requireAgent: true } : {}), ...(agent.sessionKey ? { expectedSessionKey: agent.sessionKey } : {}), ...(agent.programPid ? { expectedProgramPid: agent.programPid } : {}) })
       .catch((err) => setRetryToast((err as Error).message || "重试发送失败"))
       .finally(() => {
         chatRetryGuardRef.current.end(guardKey);
@@ -2909,7 +2892,7 @@ function SessionChatView({
     setSwitchSubmitting(true);
     setRetryingRowId(rowId);
     void call(agent.deviceId, "agent.setModel", { agent: agent.key, modelId: choice.model })
-      .then(() => call(agent.deviceId, "terminal.send", { agent: agent.key, text: promptText, enter: true }))
+      .then(() => call(agent.deviceId, "terminal.send", { agent: agent.key, text: promptText, enter: true, ...(!agent.isShell ? { requireAgent: true } : {}), ...(agent.sessionKey ? { expectedSessionKey: agent.sessionKey } : {}), ...(agent.programPid ? { expectedProgramPid: agent.programPid } : {}) }))
       .then(() => setSwitchRowState(null))
       .catch((err) => setRetryToast((err as Error).message || "换模型重试失败"))
       .finally(() => {
@@ -2919,12 +2902,14 @@ function SessionChatView({
       });
   }, [agent.deviceId, agent.key, switchRowState]);
 
+  const traceScopeKey = `${agent.key}:${sub ?? ""}:${transition.nextState.session ?? agent.sessionKey ?? ""}`;
   const subCtx = useMemo(
     () => ({
       byCall,
       open: openSubCb,
       agentKey: agent.key,
       deviceId: agent.deviceId,
+      traceScopeKey,
       onSwitchToTerminal,
       onOpenFile,
       onOpenLightbox: openLightboxCb,
@@ -2934,7 +2919,7 @@ function SessionChatView({
       onRetryAssistantRow: sub ? undefined : handleRetryAssistantRow,
       onSwitchModelAssistantRow: sub ? undefined : handleSwitchModelAssistantRow,
     }),
-    [byCall, agent.key, agent.deviceId, openSubCb, onSwitchToTerminal, onOpenFile, openLightboxCb, handleLinkPress, onRewindToMessage, retryingRowId, sub, handleRetryAssistantRow, handleSwitchModelAssistantRow],
+    [byCall, agent.key, agent.deviceId, traceScopeKey, openSubCb, onSwitchToTerminal, onOpenFile, openLightboxCb, handleLinkPress, onRewindToMessage, retryingRowId, sub, handleRetryAssistantRow, handleSwitchModelAssistantRow],
   );
 
   const events = useMemo(() => combineOlderAndLiveEvents(older, liveEvents), [older, liveEvents]);
@@ -3122,7 +3107,7 @@ function SessionChatView({
   const stopTurn = useCallback(() => {
     if (stopping) return;
     setStopping(true);
-    void call(agent.deviceId, "terminal.interrupt", { agent: agent.key })
+    void call(agent.deviceId, "terminal.interrupt", { agent: agent.key, ...(agent.sessionKey ? { expectedSessionKey: agent.sessionKey } : {}), ...(agent.programPid ? { expectedProgramPid: agent.programPid } : {}) })
       .catch(() => undefined)
       .finally(() => setStopping(false));
   }, [agent.deviceId, agent.key, stopping]);
@@ -3142,10 +3127,10 @@ function SessionChatView({
     (): EndRow => ({
       type: "end", id: END_ID, working: showBottomWorking, since: agent.statusSince,
       turnKey: `${conv}:${latestUserRow?.id ?? "idle"}`, lastUserTurnTsMs: latestUserRow?.ts,
-      awaiting: !working && !!sends.awaiting, inset: bottomInset + MOBILE_CHAT_BOTTOM_CLEARANCE_PX + (keyboardOpen ? -(bottomInset + MOBILE_CHAT_BOTTOM_CLEARANCE_PX) : 8),
+      awaiting: canShowPendingResponse(agent.status, !working && !!sends.awaiting), inset: bottomInset + MOBILE_CHAT_BOTTOM_CLEARANCE_PX + (keyboardOpen ? -(bottomInset + MOBILE_CHAT_BOTTOM_CLEARANCE_PX) : 8),
       onStop: !sub ? stopTurn : undefined, stopping,
     }),
-    [showBottomWorking, working, agent.statusSince, conv, latestUserRow?.id, latestUserRow?.ts, sends.awaiting, bottomInset, keyboardOpen, sub, stopTurn, stopping],
+    [showBottomWorking, working, agent.status, agent.statusSince, conv, latestUserRow?.id, latestUserRow?.ts, sends.awaiting, bottomInset, keyboardOpen, sub, stopTurn, stopping],
   );
   const more = olderCursor === undefined ? q.data?.more : olderCursor !== null;
 
@@ -3356,6 +3341,13 @@ function SessionChatView({
   const backfilledConvRef = useRef<string | null>(null);
   const fetchOlderRef = useRef(fetchOlder);
   fetchOlderRef.current = fetchOlder;
+  const { marker, cancel: cancelSearch } = useMobileChatSearch({
+    search, active, key: agent.key, deviceId: agent.deviceId, sessionKey: effectiveSession, data, events,
+    cursor: more ? olderCursor ?? q.data?.nextBefore ?? events[0]?.pos : null,
+    loading: loadingOlder || (q.isFetching && !q.data), failed: q.isError || !canFetchSession,
+    busy: busyRef, fetchPage: fetchOlderRef, setLoading: setLoadingOlder, list: listRef,
+    view, hold, guard: scrollGuardRef, report: setRetryToast, cap: JUMP_CAP,
+  });
   useEffect(() => {
     if (!active || !canFetchSession || !more || events.length === 0) return;
     if (events.length >= MOBILE_BACKFILL_EVENTS_LIMIT) return;
@@ -3482,9 +3474,10 @@ function SessionChatView({
     settle();
   }, [settle]);
   const onListScrollBeginDrag = useCallback(() => {
+    cancelSearch();
     if (scrollToBottomTimerRef.current !== null) { clearTimeout(scrollToBottomTimerRef.current); scrollToBottomTimerRef.current = null; }
     scrollGuardRef.current = beginChatScrollDrag(scrollGuardRef.current);
-  }, []);
+  }, [cancelSearch]);
   const onListMomentumBegin = useCallback(() => { scrollGuardRef.current = beginChatScrollMomentum(scrollGuardRef.current); }, []);
   const hasNonPendingRows = useMemo(() => rows.some((row) => row.type !== "pending"), [rows]);
   const listFooterElement = useMemo(
@@ -3524,7 +3517,8 @@ function SessionChatView({
   });
 
   return (
-    <MdImageContext.Provider value={renderMarkdownImage}>
+    <MarkdownWebContext.Provider value={handleLinkPress}><MdImageContext.Provider value={renderMarkdownImage}>
+    {remotePanel}
     <SubCtx.Provider value={subCtx}>
       <ComposerSwipeDismissSurface style={{ flex: 1 }}>
         {showEndedRecovery ? (
@@ -3543,6 +3537,7 @@ function SessionChatView({
             <Text style={{ color: p.faint, fontSize: 12 }}>正在同步对话…</Text>
           </View>
         ) : null}
+        <MobileSearchContext.Provider value={marker}>
         <FlashList
           ref={listRef}
           // Inverted, so the list opens at the newest message and holds it while a reply streams in.
@@ -3574,6 +3569,7 @@ function SessionChatView({
           keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
           keyboardShouldPersistTaps="handled"
         />
+        </MobileSearchContext.Provider>
         <View pointerEvents="box-none" style={{ position: "absolute", right: 6, bottom: bottomInset + space.sm, alignItems: "flex-end", gap: 6 }}>
           {jumping ? (
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6, backgroundColor: p.surface, borderRadius: radius.pill, paddingHorizontal: space.md, minHeight: 32, borderWidth: 1, borderColor: p.divider }}>
@@ -3625,7 +3621,7 @@ function SessionChatView({
         />
       </ComposerSwipeDismissSurface>
     </SubCtx.Provider>
-    </MdImageContext.Provider>
+    </MdImageContext.Provider></MarkdownWebContext.Provider>
   );
 }
 

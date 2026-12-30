@@ -75,24 +75,17 @@ interface ConfigStore {
   memoriesStale: boolean;
   /** By `provider:model`. */
   tests: Record<string, ModelTest>;
+  /** Monotonic counter bumped on server/device switch so mounted screens immediately reset scoped search/selection state. */
+  scopeEpoch: number;
   /** A short line for the screen in view: a save went through, or another phone changed something. */
   flash: string | null;
 }
 
 const EMPTY: ConfigStore = {
-  config: null,
-  configError: null,
-  configStale: false,
-  prompts: null,
-  promptsError: null,
-  promptsStale: false,
-  memories: null,
-  memoryEdges: [],
-  memoryStats: null,
-  memoriesError: null,
-  memoriesStale: false,
-  tests: {},
-  flash: null,
+  config: null, configError: null, configStale: false,
+  prompts: null, promptsError: null, promptsStale: false,
+  memories: null, memoryEdges: [], memoryStats: null, memoriesError: null, memoriesStale: false,
+  tests: {}, scopeEpoch: 0, flash: null,
 };
 
 export const useAssistantConfig = create<ConfigStore>()(() => ({ ...EMPTY }));
@@ -199,7 +192,7 @@ useSettings.subscribe((s, prev) => {
   if (s.server === prev.server && s.deviceId === prev.deviceId) return;
   generation++;
   lastAppliedConfigSeq = 0;
-  useAssistantConfig.setState({ ...EMPTY });
+  useAssistantConfig.setState({ ...EMPTY, scopeEpoch: generation });
   clearAcpDiscoveryCache();
   if (isMockServer(s.server)) mockConfig.restart();
 });
@@ -573,7 +566,8 @@ export async function searchMemories(
             ...(opts?.includeDisputed !== undefined ? { includeDisputed: opts.includeDisputed } : {}),
           },
         });
-    if (gen === generation && res.stats) {
+    if (gen !== generation) throw new ConfigRequestError("账号或服务器已切换", 0, "stale_scope");
+    if (res.stats) {
       useAssistantConfig.setState((s) => ({
         memoryStats: res.stats,
         memoryEdges: Array.isArray(res.edges) && res.edges.length > 0 ? mergeEdges(s.memoryEdges, res.edges) : s.memoryEdges,

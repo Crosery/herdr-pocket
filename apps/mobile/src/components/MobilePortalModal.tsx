@@ -1384,6 +1384,7 @@ export interface MobilePortalModalProps {
   host?: Device | null;
   items?: PortalItem[];
   initialItem?: PortalItem | null;
+  initialNotice?: string;
   initialWindowId?: string;
   autoOpenScreen?: boolean;
   onDismiss: () => void;
@@ -1401,6 +1402,7 @@ function MobilePortalModalContent({
   host,
   items: propItems,
   initialItem,
+  initialNotice,
   initialWindowId,
   autoOpenScreen = false,
   onDismiss,
@@ -1780,7 +1782,7 @@ function MobilePortalModalContent({
     setDragLocked(false);
     setLongPressDragging(false);
     setLatchedMods([]);
-    setStatusNotice(null);
+    setStatusNotice(active?.id && active.id === initialItem?.id && active.kind === "browser" ? initialNotice ?? null : null);
     setCuActionBusy(null);
     resetViewport();
     setHeartbeat(null);

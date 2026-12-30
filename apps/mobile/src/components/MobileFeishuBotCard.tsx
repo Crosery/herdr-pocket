@@ -8,12 +8,14 @@ import { sanitizeConnectorQrUrl } from "@herdr-pocket/protocol";
 import { MOBILE_QR_POLL_INTERVAL_MS } from "../lib/connectorSetupClient";
 import {
   FEISHU_BOT_CHAIN_DEPTH_MAX, FEISHU_BOT_CHAIN_DEPTH_MIN, FEISHU_SCENARIO_OPTIONS,
-  beginMobileFeishuBotProvision, cancelMobileFeishuBotProvision, clampFeishuBotChainDepth,
+  beginMobileFeishuBotProvision, buildFeishuGroupPermissionSummary, buildMobileFeishuRoomPolicyPayload,
+  cancelMobileFeishuBotProvision, clampFeishuBotChainDepth, deleteMobileFeishuRoomPolicy,
   describeFeishuSyncDrift, fetchMobileFeishuBindings, findFeishuBindingForAssistant,
-  formatFeishuGroupCapabilityLabel, formatFeishuScenarioLabel, isMobileDemoMode,
-  pollMobileFeishuBotProvision, resolveFeishuConsoleUrl, revokeMobileFeishuBotBinding,
-  syncMobileFeishuBotIdentity, updateMobileFeishuBotBinding, type FeishuBotIdentityView,
-  type FeishuBotProvisionAttemptView, type FeishuBotRegion, type FeishuTargetKind,
+  formatFeishuGroupCapabilityLabel, formatFeishuRoomStatusLabel, formatFeishuScenarioLabel,
+  isMobileDemoMode, listMobileFeishuGroups, pollMobileFeishuBotProvision, resolveFeishuConsoleUrl,
+  revokeMobileFeishuBotBinding, syncMobileFeishuBotIdentity, updateMobileFeishuBotBinding,
+  upsertMobileFeishuRoomPolicy, readFeishuClientError, validateFeishuBindingReadBack, type FeishuBotIdentityView, type FeishuBotProvisionAttemptView,
+  type FeishuBotRegion, type FeishuGroupSummary, type FeishuRoomPolicyView, type FeishuTargetKind,
   type MobileFeishuBindingClientOptions,
 } from "../lib/feishuBotBindings";
 import { fonts, makePalette, radius, space, type Palette } from "../theme/tokens";
@@ -28,6 +30,7 @@ export interface MobileFeishuBotCardProps {
   assistantDesc?: string;
   palette?: Palette;
   initialBinding?: FeishuBotIdentityView | null;
+  initialRoomPolicies?: FeishuRoomPolicyView[];
   apiOptions?: MobileFeishuBindingClientOptions;
   pollIntervalMs?: number;
   QrComponent?: MobileFeishuQrComponent;
@@ -65,7 +68,7 @@ function PocketThemedSwitch({ value, onChange, disabled, label, testID, palette:
 }
 
 export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
-  targetKind, botId, assistantName, assistantDesc, palette: paletteOverride, initialBinding,
+  targetKind, botId, assistantName, assistantDesc, palette: paletteOverride, initialBinding, initialRoomPolicies,
   apiOptions, pollIntervalMs = MOBILE_QR_POLL_INTERVAL_MS, QrComponent,
   onOpenExternalUrl, onCopyText, onProvisionStart, onAssistantNameSynced, onBindingChange,
 }: MobileFeishuBotCardProps) {
@@ -73,6 +76,11 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
   const p = paletteOverride ?? makePalette(false);
   const demo = isMobileDemoMode(apiOptions);
   const [binding, setBinding] = useState<FeishuBotIdentityView | null>(initialBinding ?? null);
+  const [roomPolicies, setRoomPolicies] = useState<FeishuRoomPolicyView[]>(() =>
+    initialBinding && initialRoomPolicies ? initialRoomPolicies.filter((pol) => pol.bindingId === initialBinding.bindingId) : [],
+  );
+  const [groups, setGroups] = useState<FeishuGroupSummary[]>([]);
+  const [groupsLoaded, setGroupsLoaded] = useState(false);
   const [loading, setLoading] = useState(initialBinding === undefined);
   const [busy, setBusy] = useState<string | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
@@ -92,20 +100,28 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
   const onAssistantNameSyncedRef = useRef(onAssistantNameSynced);
   onAssistantNameSyncedRef.current = onAssistantNameSynced;
 
-  const loadBinding = useCallback(async (notify = false) => {
+  const loadBinding = useCallback(async (notify = false): Promise<{ ok: boolean; binding: FeishuBotIdentityView | null; roomPolicies: FeishuRoomPolicyView[] }> => {
     setErrorText(null);
+    setNoticeText(null);
     setLoading(true);
     try {
       const res = await fetchMobileFeishuBindings(apiOptions);
-      if (!mountedRef.current) return;
-      const hit = findFeishuBindingForAssistant(res.bindings ?? [], targetKind, botId) ?? null;
-      setBinding(hit); setAvatarFailed(false);
+      if (!mountedRef.current) return { ok: false, binding: null, roomPolicies: [] };
+      if (!Array.isArray(res.bindings) || !Array.isArray(res.roomPolicies)) {
+        setErrorText("读取飞书机器人与群策略数据不完整，请刷新确认");
+        return { ok: false, binding: null, roomPolicies: [] };
+      }
+      const hit = findFeishuBindingForAssistant(res.bindings, targetKind, botId) ?? null;
+      const policies = hit ? res.roomPolicies.filter((pol) => pol.bindingId === hit.bindingId) : [];
+      setBinding(hit); setRoomPolicies(policies); setAvatarFailed(false);
       if (notify) onBindingChangeRef.current?.(hit);
+      return { ok: true, binding: hit, roomPolicies: policies };
     } catch (err) {
       if (mountedRef.current) {
         setNoticeText(null);
         setErrorText(err instanceof Error && err.message.trim() ? err.message.trim() : "暂时无法读取飞书机器人状态");
       }
+      return { ok: false, binding: null, roomPolicies: [] };
     } finally { if (mountedRef.current) setLoading(false); }
   }, [apiOptions, botId, targetKind]);
 
@@ -138,7 +154,16 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
       const next = await pollMobileFeishuBotProvision(id, apiOptions);
       if (!mountedRef.current || attemptIdRef.current !== id) return;
       if (next.status === "connected") {
-        attemptIdRef.current = null; setAttempt(null); await loadBinding(true); setNoticeText("已接入飞书机器人"); return;
+        attemptIdRef.current = null; setAttempt(null);
+        const verified = await loadBinding(true);
+        if (!mountedRef.current) return;
+        if (verified.ok && verified.binding) {
+          setNoticeText("已接入飞书机器人");
+        } else {
+          setNoticeText(null);
+          setErrorText("飞书授权已返回，但回读绑定状态失败，请刷新确认");
+        }
+        return;
       }
       if (next.status === "expired" || next.status === "failed" || next.status === "cancelled") attemptIdRef.current = null;
       setAttempt(next);
@@ -263,20 +288,172 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
     setNoticeText(copied ? "已复制助理名称，正在打开飞书后台" : "正在打开飞书后台");
   }, [assistantName, binding, onCopyText, onOpenExternalUrl, targetKind]);
 
-  const handlePatch = useCallback(async (patch: Parameters<typeof updateMobileFeishuBotBinding>[1]) => {
+  const handlePatch = useCallback(async (rawPatch: Parameters<typeof updateMobileFeishuBotBinding>[1]) => {
     if (!binding) return;
-    setBusy("patch"); setErrorText(null);
+    const patch = rawPatch.defaultScenario === "owner_dm"
+      ? { ...rawPatch, pureLlmReplyEnabled: rawPatch.pureLlmReplyEnabled ?? false, botToBotThreadEnabled: rawPatch.botToBotThreadEnabled ?? false }
+      : rawPatch;
+    setBusy("patch"); setErrorText(null); setNoticeText(null);
     try {
       const res = await updateMobileFeishuBotBinding(binding.bindingId, patch, apiOptions);
       if (!mountedRef.current) return;
-      setBinding(res.binding); onBindingChangeRef.current?.(res.binding);
+      if (!demo) {
+        const readBack = await fetchMobileFeishuBindings(apiOptions);
+        if (!mountedRef.current) return;
+        const checked = validateFeishuBindingReadBack(readBack, binding.bindingId);
+        if (!checked.ok) {
+          setNoticeText(null);
+          setErrorText(checked.error);
+          return;
+        }
+        const verified = checked.binding;
+        const mismatch = (patch.defaultScenario !== undefined && verified.defaultScenario !== patch.defaultScenario)
+          || (patch.pureLlmReplyEnabled !== undefined && verified.pureLlmReplyEnabled !== patch.pureLlmReplyEnabled)
+          || (patch.botToBotThreadEnabled !== undefined && verified.botToBotThreadEnabled !== patch.botToBotThreadEnabled)
+          || (patch.maxBotChainDepth !== undefined && verified.maxBotChainDepth !== clampFeishuBotChainDepth(patch.maxBotChainDepth));
+        setBinding(verified);
+        setRoomPolicies(checked.roomPolicies);
+        onBindingChangeRef.current?.(verified);
+        if (mismatch) {
+          setNoticeText(null);
+          setErrorText("保存已提交但回读校验未通过，请刷新后重试");
+          return;
+        }
+      } else {
+        setBinding(res.binding); onBindingChangeRef.current?.(res.binding);
+      }
+      setNoticeText("已保存并核实飞书机器人设置");
     } catch (err) {
       if (mountedRef.current) {
         setNoticeText(null);
-        setErrorText(err instanceof Error && err.message.trim() ? err.message.trim() : "保存飞书机器人设置失败");
+        setErrorText(err instanceof Error && err.message.trim() ? err.message.trim() : "保存或回读飞书机器人设置失败");
       }
     } finally { if (mountedRef.current) setBusy(null); }
-  }, [apiOptions, binding]);
+  }, [apiOptions, binding, demo]);
+
+  const handleLoadGroups = useCallback(async () => {
+    if (!binding) return;
+    setBusy("groups"); setErrorText(null); setNoticeText(null);
+    try {
+      const [groupResult, stateResult] = await Promise.allSettled([
+        listMobileFeishuGroups(binding.bindingId, apiOptions),
+        fetchMobileFeishuBindings(apiOptions),
+      ]);
+      if (!mountedRef.current) return;
+      if (groupResult.status === "rejected") {
+        setErrorText(readFeishuClientError(groupResult.reason, "读取飞书群聊列表失败"));
+        return;
+      }
+      setGroups(groupResult.value.groups ?? []); setGroupsLoaded(true);
+      if (stateResult.status === "rejected") {
+        const msg = readFeishuClientError(stateResult.reason, "");
+        setErrorText(`群聊列表已读取，但刷新最新策略失败${msg ? `（${msg}）` : ""}，当前策略状态可能不是最新，请重试`);
+        return;
+      }
+      if (demo) {
+        const fresh = (stateResult.value.bindings ?? []).find((b) => b.bindingId === binding.bindingId && b.status !== "revoked") ?? null;
+        if (fresh) { setBinding(fresh); onBindingChangeRef.current?.(fresh); }
+        if (Array.isArray(stateResult.value.roomPolicies)) {
+          setRoomPolicies(stateResult.value.roomPolicies.filter((pol) => pol.bindingId === binding.bindingId));
+        }
+        return;
+      }
+      const checked = validateFeishuBindingReadBack(stateResult.value, binding.bindingId);
+      if (!checked.ok) {
+        setErrorText(checked.error);
+        return;
+      }
+      setBinding(checked.binding);
+      setRoomPolicies(checked.roomPolicies);
+      onBindingChangeRef.current?.(checked.binding);
+    } catch (err) {
+      if (mountedRef.current) {
+        setNoticeText(null);
+        setErrorText(err instanceof Error && err.message.trim() ? err.message.trim() : "读取飞书群聊列表失败");
+      }
+    } finally { if (mountedRef.current) setBusy(null); }
+  }, [apiOptions, binding, demo]);
+
+  const handleRoomAction = useCallback(async (chatId: string, roomName: string | undefined, mode: "enable" | "disable") => {
+    if (!binding) return;
+    setBusy(`room:${chatId}`); setErrorText(null); setNoticeText(null);
+    const payload = buildMobileFeishuRoomPolicyPayload(binding, mode, roomName);
+    const expectedEnabled = payload.enabled ?? true;
+    const expectedDepth = clampFeishuBotChainDepth(payload.maxBotChainDepth);
+    try {
+      const res = await upsertMobileFeishuRoomPolicy(chatId, payload, apiOptions);
+      if (!mountedRef.current) return;
+      if (!demo) {
+        const readBack = await fetchMobileFeishuBindings(apiOptions);
+        if (!mountedRef.current) return;
+        const checked = validateFeishuBindingReadBack(readBack, binding.bindingId);
+        if (!checked.ok) {
+          setNoticeText(null);
+          setErrorText(checked.error);
+          return;
+        }
+        setBinding(checked.binding);
+        setRoomPolicies(checked.roomPolicies);
+        onBindingChangeRef.current?.(checked.binding);
+        const verified = checked.roomPolicies.find((pol) =>
+          pol.roomId === chatId
+          && pol.scenario === payload.scenario
+          && pol.enabled === expectedEnabled
+          && pol.pureLlmEnabled === payload.pureLlmEnabled
+          && pol.allowBotToBotInThread === payload.allowBotToBotInThread
+          && pol.maxBotChainDepth === expectedDepth,
+        );
+        if (!verified) {
+          setNoticeText(null);
+          setErrorText("群聊策略已提交但回读校验未一致，请刷新确认");
+          return;
+        }
+      } else {
+        setRoomPolicies((cur) => [...cur.filter((pol) => pol.roomId !== chatId), res.policy]);
+      }
+      setNoticeText(mode === "enable" ? `已单独开启「${roomName || chatId}」的群聊响应` : `已停用「${roomName || chatId}」的群聊响应`);
+    } catch (err) {
+      if (mountedRef.current) {
+        setNoticeText(null);
+        setErrorText(readFeishuClientError(err, "保存群聊策略失败"));
+      }
+    } finally { if (mountedRef.current) setBusy(null); }
+  }, [apiOptions, binding, demo]);
+
+  const handleResetRoomPolicy = useCallback(async (chatId: string, roomName?: string) => {
+    if (!binding) return;
+    setBusy(`room:${chatId}`); setErrorText(null); setNoticeText(null);
+    try {
+      await deleteMobileFeishuRoomPolicy(chatId, binding.bindingId, apiOptions);
+      if (!mountedRef.current) return;
+      if (!demo) {
+        const readBack = await fetchMobileFeishuBindings(apiOptions);
+        if (!mountedRef.current) return;
+        const checked = validateFeishuBindingReadBack(readBack, binding.bindingId);
+        if (!checked.ok) {
+          setNoticeText(null);
+          setErrorText(checked.error);
+          return;
+        }
+        setBinding(checked.binding);
+        setRoomPolicies(checked.roomPolicies);
+        onBindingChangeRef.current?.(checked.binding);
+        if (checked.roomPolicies.some((pol) => pol.roomId === chatId)) {
+          setNoticeText(null);
+          setErrorText("恢复默认已提交但回读仍有单独设置，请刷新确认");
+          return;
+        }
+      } else {
+        setRoomPolicies((cur) => cur.filter((pol) => pol.roomId !== chatId));
+      }
+      setNoticeText(`「${roomName || chatId}」已恢复跟随默认设置`);
+    } catch (err) {
+      if (mountedRef.current) {
+        setNoticeText(null);
+        setErrorText(readFeishuClientError(err, "恢复群聊默认设置失败"));
+      }
+    } finally { if (mountedRef.current) setBusy(null); }
+  }, [apiOptions, binding, demo]);
 
   const handleRevoke = useCallback(async () => {
     if (!binding) return;
@@ -294,6 +471,15 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
   }, [apiOptions, binding]);
 
   const drift = useMemo(() => (binding ? describeFeishuSyncDrift(binding.syncStates) : null), [binding]);
+  const permSummary = useMemo(() => (binding ? buildFeishuGroupPermissionSummary(binding, roomPolicies) : null), [binding, roomPolicies]);
+  const visibleRooms = useMemo(() => {
+    const map = new Map<string, { chatId: string; name: string }>();
+    for (const g of groups) map.set(g.chatId, { chatId: g.chatId, name: g.name });
+    for (const pol of roomPolicies) {
+      if (!map.has(pol.roomId)) map.set(pol.roomId, { chatId: pol.roomId, name: pol.roomName || pol.roomId });
+    }
+    return [...map.values()];
+  }, [groups, roomPolicies]);
   const chainDepth = clampFeishuBotChainDepth(binding?.maxBotChainDepth);
   const safeAvatarUrl = binding?.feishuAvatarUrl && /^https:\/\//i.test(binding.feishuAvatarUrl) && !avatarFailed ? binding.feishuAvatarUrl : null;
   const QrView = QrComponent ?? loadedQrComp;
@@ -401,6 +587,20 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
             </View>
           </View>
 
+          {permSummary ? (
+            <View testID="mobile-feishu-group-permission-summary" style={[styles.subBox, { backgroundColor: p.surface, borderColor: p.divider }]}>
+              <View style={styles.switchRow}>
+                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.ink, flex: 1 }}>{permSummary.title}</Text>
+                <PocketButton size="sm" variant={binding.defaultScenario === "owner_dm" ? "soft" : "ghost"} disabled={busy !== null}
+                  a11y={permSummary.toggleLabel}
+                  onPress={() => void handlePatch({ defaultScenario: binding.defaultScenario === "owner_dm" ? "work_group_oncall" : "owner_dm" })}>
+                  {permSummary.toggleLabel}
+                </PocketButton>
+              </View>
+              <Text style={{ fontFamily: fonts.body, fontSize: 11.5, color: p.muted }}>{permSummary.detail}</Text>
+            </View>
+          ) : null}
+
           <Pressable testID="mobile-feishu-scenario-picker" accessibilityRole="button" accessibilityLabel="默认对话场景"
             disabled={busy !== null} onPress={() => setScenarioSheetOpen(true)}
             style={[styles.selectRow, { backgroundColor: p.surface, borderColor: p.divider }]}>
@@ -443,6 +643,38 @@ export const MobileFeishuBotCard = memo(function MobileFeishuBotCard({
                 disabled={busy !== null || !binding.botToBotThreadEnabled || chainDepth >= FEISHU_BOT_CHAIN_DEPTH_MAX}
                 onPress={() => void handlePatch({ maxBotChainDepth: clampFeishuBotChainDepth(chainDepth + 1) })}>+</PocketButton>
             </View>
+          </View>
+
+          <View testID="mobile-feishu-room-policies" style={[styles.subBox, { backgroundColor: p.surface, borderColor: p.divider }]}>
+            <View style={styles.switchRow}>
+              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 13, color: p.ink }}>群聊策略生效</Text>
+              <PocketButton size="sm" variant="ghost" icon="refresh" loading={busy === "groups"} disabled={busy !== null}
+                a11y="加载已加群聊" onPress={() => void handleLoadGroups()}>{groupsLoaded ? "刷新群列表" : "加载已加群聊"}</PocketButton>
+            </View>
+            {visibleRooms.map((g) => {
+              const pol = roomPolicies.find((item) => item.roomId === g.chatId);
+              const roomBusy = busy === `room:${g.chatId}`;
+              return (
+                <View key={g.chatId} testID={`mobile-feishu-room-${g.chatId}`} style={{ gap: 6 }}>
+                  <Text numberOfLines={2} style={{ fontFamily: fonts.body, fontSize: 12, color: p.muted }}>
+                    {g.name} · {formatFeishuRoomStatusLabel(binding, pol)}
+                  </Text>
+                  <View style={styles.actionRow}>
+                    <PocketButton size="sm" variant="soft" loading={roomBusy} disabled={busy !== null}
+                      a11y={`开启本群:${g.name}`} onPress={() => void handleRoomAction(g.chatId, g.name, "enable")}>开启本群</PocketButton>
+                    <PocketButton size="sm" variant="ghost" disabled={busy !== null}
+                      a11y={`停用本群:${g.name}`} onPress={() => void handleRoomAction(g.chatId, g.name, "disable")}>停用本群</PocketButton>
+                    {pol ? (
+                      <PocketButton size="sm" variant="ghost" disabled={busy !== null}
+                        a11y={`恢复默认:${g.name}`} onPress={() => void handleResetRoomPolicy(g.chatId, g.name)}>恢复默认</PocketButton>
+                    ) : null}
+                  </View>
+                </View>
+              );
+            })}
+            {groupsLoaded && groups.length === 0 ? (
+              <Text style={{ fontFamily: fonts.body, fontSize: 11.5, color: p.muted }}>暂未查到已加入的飞书群，请先在飞书中把机器人拉入群聊再刷新。</Text>
+            ) : null}
           </View>
 
           <PocketButton size="sm" variant="danger" icon="link-off" disabled={busy !== null} a11y="解除绑定" onPress={() => setRevokeOpen(true)}>解除绑定</PocketButton>

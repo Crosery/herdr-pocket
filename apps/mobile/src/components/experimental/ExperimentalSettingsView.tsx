@@ -19,13 +19,14 @@ const ICONS: Record<PhoneSetting, ComponentProps<typeof MaterialCommunityIcons>[
   labs: "flask-outline", support: "lifebuoy", about: "information-outline",
 };
 
-export function ExperimentalSettingsView({ mode, onMode, values, onOpen, onBack, embeddedTitles }: {
+export function ExperimentalSettingsView({ mode, onMode, values, onOpen, onBack, embeddedTitles, onReplayAssistantOnboarding }: {
   mode: DefaultAgentMode;
   onMode: (mode: DefaultAgentMode) => void;
   values: SettingSummary;
   onOpen: (id: PhoneSetting) => void;
   onBack?: () => void;
   embeddedTitles?: readonly string[];
+  onReplayAssistantOnboarding?: () => void;
 }) {
   const p = usePalette();
   const insets = useSafeAreaInsets();
@@ -90,6 +91,22 @@ export function ExperimentalSettingsView({ mode, onMode, values, onOpen, onBack,
                   </View>
                 </Pressable>
               ))}
+              {onReplayAssistantOnboarding && group.rows.includes("assistant") ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="助理使用引导"
+                  testID="phone-setting-assistant-onboarding"
+                  onPress={onReplayAssistantOnboarding}
+                  style={({ pressed }) => [styles.row, { backgroundColor: pressed ? p.surface3 : "transparent" }]}
+                >
+                  <View style={styles.icon}><MaterialCommunityIcons name="auto-fix" size={21} color={p.accentText} /></View>
+                  <View style={[styles.line, { borderColor: p.divider, borderTopWidth: StyleSheet.hairlineWidth }]}>
+                    <Text numberOfLines={1} style={[styles.label, { color: p.ink }]}>助理使用引导</Text>
+                    <Text numberOfLines={1} style={[styles.value, { color: p.muted }]}>重新查看</Text>
+                    <MaterialCommunityIcons name="chevron-right" size={18} color={p.faint} />
+                  </View>
+                </Pressable>
+              ) : null}
             </View>
           </View>
         ))}

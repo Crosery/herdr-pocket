@@ -12,7 +12,7 @@ import { CodeFenceBlock } from "./MdCodeBlock";
 import { InlineWebText, MarkdownWebContext } from "./MarkdownWebLinks";
 import * as MarkdownDisplay from "react-native-markdown-display";
 import { AstRenderer, MarkdownIt, parser, renderRules } from "react-native-markdown-display";
-import { isQuickWebUrl, normalizeDetachedLists } from "../lib/markdownQuickLinks";
+import { isQuickWebUrl, isSourceWebUrl, webSpans, normalizeDetachedLists } from "../lib/markdownQuickLinks";
 import { isSafeMarkdownLink as isSupportedTarget, parseClickableFileTarget, preprocessMarkdownFileLinks } from "../lib/fileLinks";
 import { fixCjkEmphasis } from "../lib/markdown";
 import { resolvePlatformTextSelectable } from "../lib/mobileRenderStability";
@@ -249,7 +249,7 @@ function MdImage({ src, alt }: MdImageInput) {
   const [failed, setFailed] = useState(false);
   const [aspectRatio, setAspectRatio] = useState(1);
   const kind = markdownImageKind(src);
-  if (kind && renderImage) return renderImage({ src, alt });
+  if ((kind || isSourceWebUrl(src)) && renderImage) return renderImage({ src, alt });
   if (!failed && (kind === "network" || kind === "raster")) {
     return (
       <Image
@@ -271,7 +271,7 @@ function MdImage({ src, alt }: MdImageInput) {
 
 /** The parser <Markdown> uses by default, extended to permit safe `file://` links. */
 function isSafeMarkdownLink(url: string): boolean {
-  return isSupportedTarget(url) && (!/^https?:/i.test(url) || isQuickWebUrl(url));
+  return isSourceWebUrl(url) || (isSupportedTarget(url) && !/^https?:/i.test(url));
 }
 
 const PARSER = MarkdownIt({ typographer: true, linkify: true });
@@ -347,7 +347,7 @@ const RULES = {
     const raw = node.content ?? "";
     const isNumericInline = isNumericTableValue(raw.trim());
     const tabular = isNumericTableCellContext(parent, raw) ? TABULAR_NUMS_TEXT_STYLE : undefined;
-    const clickable = raw.includes("://") && !parent?.some(p => p.type === "link");
+    const clickable = webSpans(raw).length > 0 && !parent?.some(p => p.type === "link");
     return (
       <Text key={node.key} style={[inheritedStyles, styles.code_inline, tabular]}>
         {clickable ? <InlineWebText text={raw} /> : isNumericInline ? preventNumericDecimalWrap(raw) : raw}
@@ -379,10 +379,13 @@ const RULES = {
     }
     if (!content) return null;
     const inLink = Array.isArray(parent) && parent.some((p) => p?.type === "link");
+    // Standard URLs are already links in the parser tree. Only supplement
+    // shortcuts that the ordinary linkifier leaves in a text token.
+    const shortcut = !inLink && webSpans(content).some(span => !isQuickWebUrl(span.href));
     const tabular = isNumericTableCellContext(parent as MdTableAstNode[], content) ? TABULAR_NUMS_TEXT_STYLE : undefined;
     return (
       <Text key={node.key} style={[inheritedStyles, styles.text, tabular]}>
-        {inLink ? content : preventNumericDecimalWrap(content)}
+        {inLink ? content : shortcut ? <InlineWebText text={content} /> : preventNumericDecimalWrap(content)}
       </Text>
     );
   },
@@ -556,8 +559,9 @@ export const Md = memo(function Md({
   const segments = useMemo(() => splitMarkdownDetailsBlocks(source), [source]);
   const browser = useContext(MarkdownWebContext);
   const handler = useMemo<MdLinkPressHandler | undefined>(() => {
+    if (!browser && !onLinkPress) return url => !isSourceWebUrl(url) || isQuickWebUrl(url);
     if (!browser || browser === onLinkPress) return onLinkPress;
-    return url => isQuickWebUrl(url) ? browser(url) : onLinkPress ? onLinkPress(url) : true;
+    return url => isSourceWebUrl(url) ? browser(url) : onLinkPress ? onLinkPress(url) : true;
   }, [browser, onLinkPress]);
   const renderer = useMemo(() => rendererFor(style, handler), [style, handler]);
 

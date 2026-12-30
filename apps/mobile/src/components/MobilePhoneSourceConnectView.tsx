@@ -1,9 +1,8 @@
 /**
  * Mobile Phone OS — 100% In-Phone Source Connect & Subscription Setup Sub-View.
  *
- * Stays strictly inside the companion phone (zero external jumps, zero forced browser opens)
- * to complete step 1 of real IM binding (Feishu main + project bot and social QR provision)
- * and real RSS feed discovery via the mobile client helpers.
+ * IM setup, service credentials and RSS discovery stay in this sheet.
+ * Official third-party authorization pages require an explicit user action.
  * Zero top-level `../theme/theme`, `../lib/store`, `../lib/auth`, `expo-system-ui`, or `expo-secure-store` imports.
  */
 import { memo, useCallback, useEffect, useRef, useState, type ComponentType } from "react";
@@ -27,6 +26,7 @@ import {
 import { MOBILE_SOCIAL_PLATFORMS, type MobileSocialPlatformSpec } from "../lib/mobileSocialPlatforms";
 import { resolveTactilePressScale, triggerCommitHaptic } from "../theme/pocketMotion";
 import { fonts } from "../theme/tokens";
+import { MobilePhoneServiceChoices, MobilePhoneServiceSetup, phoneServiceLabel, type PhoneServiceKind } from "./MobilePhoneServices";
 
 export {
   formatInPhoneConnectError,
@@ -52,6 +52,7 @@ export interface MobilePhoneSourceConnectViewProps {
   assistantName: string;
   reducedMotion: boolean;
   server?: string | null;
+  online?: boolean;
   tokenOverride?: string | null;
   fetchImpl?: typeof fetch;
   onBack: () => void;
@@ -68,6 +69,7 @@ export const MobilePhoneSourceConnectView = memo(function MobilePhoneSourceConne
   assistantName,
   reducedMotion,
   server,
+  online = true,
   tokenOverride,
   fetchImpl,
   onBack,
@@ -83,6 +85,7 @@ export const MobilePhoneSourceConnectView = memo(function MobilePhoneSourceConne
   });
 
   const [mode, setMode] = useState<MobilePhoneConnectMode>(initialMode);
+  const [service, setService] = useState<PhoneServiceKind | null>(null);
   const [selectedPlatform, setSelectedPlatform] = useState<SocialQrPlatform | null>(
     initialMode === "apps" ? (initialPlatform ?? (isMain ? null : "feishu")) : null,
   );
@@ -183,7 +186,7 @@ export const MobilePhoneSourceConnectView = memo(function MobilePhoneSourceConne
   }, [qrComp, qrUrl]);
 
   useEffect(() => {
-    if (mode !== "apps" || selectedPlatform !== "feishu" || demoMode || !server?.trim()) {
+    if (mode !== "apps" || selectedPlatform !== "feishu" || demoMode || !online || !server?.trim()) {
       setFeishuProbing(false);
       setFeishuProbeError(null);
       if (!server?.trim() || demoMode) setFeishuBinding(null);
@@ -205,7 +208,7 @@ export const MobilePhoneSourceConnectView = memo(function MobilePhoneSourceConne
       })
       .finally(() => { if (alive && mountedRef.current) setFeishuProbing(false); });
     return () => { alive = false; };
-  }, [assistantId, buildClientOpts, demoMode, isMain, mode, selectedPlatform, server]);
+  }, [assistantId, buildClientOpts, demoMode, isMain, mode, online, selectedPlatform, server]);
 
   useEffect(() => {
     if (!expiresAt || (phase !== "pending" && phase !== "scanned")) return;
@@ -281,7 +284,7 @@ export const MobilePhoneSourceConnectView = memo(function MobilePhoneSourceConne
     const access = resolveInPhonePlatformAccess(selectedPlatform, isMain, assistantName);
     if (!access.allowed) { setErrorText(access.reason ?? "当前身份不支持接入该外部应用"); return; }
     if (demoMode) { setPhase("failed"); setErrorText("当前处于演示模式，不支持真实绑定外部应用；连接真实中继服务器后即可在手机内完成接入。"); return; }
-    if (!server?.trim()) { setPhase("failed"); setErrorText("尚未连接到中继服务，请先连接中继后再发起接入。"); return; }
+    if (!online || !server?.trim()) { setPhase("failed"); setErrorText("尚未连接到中继服务，请先连接中继后再发起接入。"); return; }
     triggerCommitHaptic(reducedMotion);
     cancelActiveAttempt();
     const seq = (seqRef.current += 1);
@@ -327,14 +330,14 @@ export const MobilePhoneSourceConnectView = memo(function MobilePhoneSourceConne
       setPhase("failed");
       setErrorText(formatInPhoneConnectError(err, `无法发起${spec?.name ?? "外部应用"}接入，请稍后重试`));
     }
-  }, [assistantId, assistantName, buildClientOpts, cancelActiveAttempt, demoMode, feishuRegion, feishuScenario, isMain, onConnected, reducedMotion, selectedPlatform, server]);
+  }, [assistantId, assistantName, buildClientOpts, cancelActiveAttempt, demoMode, feishuRegion, feishuScenario, isMain, onConnected, reducedMotion, selectedPlatform, server, online]);
 
   const handleSubmitRss = useCallback(async () => {
     if (!isMain) { setErrorText("为保护隐私，订阅源仅归属主助理；请切回主助理后再添加订阅源。"); return; }
     const validated = validateInPhoneRssUrl(rssUrl);
     if (!validated.ok) { setErrorText(validated.message); setSuccessText(null); return; }
     if (demoMode) { setErrorText("当前处于演示模式，不支持新增真实订阅源；连接真实中继服务器后即可添加。"); setSuccessText(null); return; }
-    if (!server?.trim()) { setErrorText("尚未连接到中继服务，请先连接中继后再添加订阅源。"); setSuccessText(null); return; }
+    if (!online || !server?.trim()) { setErrorText("尚未连接到中继服务，请先连接中继后再添加订阅源。"); setSuccessText(null); return; }
     triggerCommitHaptic(reducedMotion);
     setRssBusy(true); setErrorText(null); setSuccessText(null);
     try {
@@ -346,6 +349,7 @@ export const MobilePhoneSourceConnectView = memo(function MobilePhoneSourceConne
       );
       if (!mountedRef.current) return;
       if (!res.ok) { setErrorText(formatInPhoneConnectError(res.message, "识别或添加订阅源失败，请检查地址与权限")); return; }
+      if (!res.connected || !res.connectorId) { setErrorText("已识别订阅源，中继尚未确认保存。"); return; }
       setSuccessText(`已添加订阅源：${res.title || trimmedLabel || res.discoveredUrl || validated.url}`);
       setRssUrl(""); setRssLabel("");
       onConnected?.();
@@ -353,7 +357,7 @@ export const MobilePhoneSourceConnectView = memo(function MobilePhoneSourceConne
       if (!mountedRef.current) return;
       setErrorText(formatInPhoneConnectError(err, "添加订阅源失败，请稍后重试"));
     } finally { if (mountedRef.current) setRssBusy(false); }
-  }, [buildClientOpts, demoMode, isMain, onConnected, reducedMotion, rssLabel, rssUrl, server]);
+  }, [buildClientOpts, demoMode, isMain, onConnected, reducedMotion, rssLabel, rssUrl, server, online]);
 
   const selectedSpec: MobileSocialPlatformSpec | null = selectedPlatform
     ? (MOBILE_SOCIAL_PLATFORMS.find((p) => p.id === selectedPlatform) ?? null)
@@ -377,7 +381,7 @@ export const MobilePhoneSourceConnectView = memo(function MobilePhoneSourceConne
           <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11.5, color: skin.ink }}>返回来源</Text>
         </Pressable>
         <Text numberOfLines={1} style={{ flex: 1, textAlign: "right", fontFamily: fonts.bodyBold, fontSize: 12.5, color: skin.ink }}>
-          {mode === "rss" ? "添加订阅源" : selectedSpec ? `接入${selectedSpec.name}` : "接入外部应用"}
+          {mode === "rss" ? "添加订阅源" : isMain && service ? phoneServiceLabel[service] : selectedSpec ? `接入${selectedSpec.name}` : "接入外部应用"}
         </Text>
       </View>
 
@@ -391,7 +395,7 @@ export const MobilePhoneSourceConnectView = memo(function MobilePhoneSourceConne
                 testID={`phone-connect-mode-${tab.id}`}
                 accessibilityRole="tab"
                 accessibilityState={{ selected: active }}
-                onPress={() => { if (mode === tab.id) return; triggerCommitHaptic(reducedMotion); resetAttemptUi(); setMode(tab.id); }}
+                onPress={() => { if (mode === tab.id) return; triggerCommitHaptic(reducedMotion); resetAttemptUi(); setMode(tab.id); setService(null); }}
                 style={({ pressed }) => [styles.modePill, { backgroundColor: active ? uiAccents.activeTabBg : skin.screen, borderColor: active ? (resolvedDefault ? skin.online : uiAccents.activeTabBorder) : skin.line, borderWidth: uiAccents.borderThin }, det(pressed)]}
               >
                 <MaterialCommunityIcons name={tab.icon} size={13} color={active ? uiAccents.activeTabInk : skin.muted} />
@@ -402,51 +406,58 @@ export const MobilePhoneSourceConnectView = memo(function MobilePhoneSourceConne
         </View>
       ) : null}
 
-      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 11, gap: 10 }}>
+      <ScrollView key={service ?? selectedPlatform ?? mode} style={{ flex: 1 }}
+        keyboardShouldPersistTaps="handled" contentContainerStyle={{ padding: 11, gap: 10 }}>
         {demoMode ? (
           <View testID="phone-source-connect-demo-banner" style={[styles.noticeBox, { backgroundColor: uiAccents.pendingBg, borderColor: skin.line }]}>
             <MaterialCommunityIcons name="information-outline" size={15} color={uiAccents.pendingInk} />
             <Text style={{ flex: 1, fontSize: 11.5, lineHeight: 17, color: uiAccents.pendingInk }}>
-              当前处于演示模式，不支持真实绑定外部应用或新增订阅；连接真实中继服务器后即可在手机内完成接入。
+              当前处于演示模式，不支持真实绑定外部应用或新增订阅。
             </Text>
           </View>
         ) : null}
 
         {mode === "apps" ? (
-          !selectedSpec ? (
-            <View testID="phone-connect-platform-list" style={{ gap: 8 }}>
+          service && isMain ? (
+            <MobilePhoneServiceSetup key={service} kind={service} skin={skin} dark={resolvedDark}
+              server={server} online={online} tokenOverride={tokenOverride} fetchImpl={fetchImpl}
+              onConnected={onConnected} onBack={() => setService(null)} />
+          ) : !selectedSpec ? (
+            <View testID="phone-connect-platform-list" style={{ gap: 6 }}>
               <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: skin.muted, lineHeight: 17 }}>
-                选择要为「{assistantName}」（{isMain ? "主助理" : "协作伙伴"}）接入的外部应用：
+                扫码接入 · {assistantName}（{isMain ? "主助理" : "协作伙伴"}）
               </Text>
-              {MOBILE_SOCIAL_PLATFORMS.map((spec) => {
-                const access = resolveInPhonePlatformAccess(spec.id, isMain, assistantName);
-                return (
-                  <Pressable
-                    key={spec.id}
-                    testID={`phone-connect-platform-${spec.id}`}
-                    accessibilityRole="button"
-                    accessibilityLabel={`选择接入${spec.name}`}
-                    onPress={() => { triggerCommitHaptic(reducedMotion); resetAttemptUi(); setSelectedPlatform(spec.id); }}
-                    style={({ pressed }) => [styles.platformRow, { backgroundColor: pressed ? skin.surfaceSoft : skin.screen, borderColor: skin.line, borderWidth: uiAccents.borderThin, opacity: access.allowed ? 1 : 0.72 }, det(pressed, 0.985)]}
-                  >
-                    <View style={[styles.platformIconBox, { backgroundColor: skin.onlineSoft }]}>
-                      <MaterialCommunityIcons name={spec.icon} size={18} color={skin.online} />
-                    </View>
-                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                        <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: skin.ink }}>{spec.name}</Text>
-                        {!access.allowed ? (
-                          <View style={[styles.miniTag, { backgroundColor: skin.surfaceSoft, borderColor: skin.line }]}>
-                            <Text style={{ fontFamily: fonts.bodySemi, fontSize: 9.5, color: skin.muted }}>仅主助理</Text>
-                          </View>
-                        ) : null}
+              <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 5 }}>
+                {MOBILE_SOCIAL_PLATFORMS.map((spec) => {
+                  const access = resolveInPhonePlatformAccess(spec.id, isMain, assistantName);
+                  return (
+                    <Pressable
+                      key={spec.id}
+                      testID={`phone-connect-platform-${spec.id}`}
+                      accessibilityRole="button"
+                      accessibilityLabel={`选择接入${spec.name}`}
+                      onPress={() => { triggerCommitHaptic(reducedMotion); resetAttemptUi(); setSelectedPlatform(spec.id); }}
+                      style={({ pressed }) => [styles.platformRow, { backgroundColor: pressed ? skin.surfaceSoft : skin.screen, borderColor: skin.line, borderWidth: uiAccents.borderThin, opacity: access.allowed ? 1 : 0.72 }, det(pressed, 0.985)]}
+                    >
+                      <View style={[styles.platformIconBox, { backgroundColor: skin.onlineSoft }]}>
+                        <MaterialCommunityIcons name={spec.icon} size={18} color={skin.online} />
                       </View>
-                      <Text numberOfLines={2} style={{ fontSize: 11, color: skin.muted, lineHeight: 16 }}>{spec.tagline}</Text>
-                    </View>
-                    <MaterialCommunityIcons name="chevron-right" size={16} color={skin.muted} />
-                  </Pressable>
-                );
-              })}
+                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                        <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+                          <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: skin.ink }}>{spec.name}</Text>
+                          {!access.allowed ? (
+                            <View style={[styles.miniTag, { backgroundColor: skin.surfaceSoft, borderColor: skin.line }]}>
+                              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 9.5, color: skin.muted }}>仅主助理</Text>
+                            </View>
+                          ) : null}
+                        </View>
+                      </View>
+                    </Pressable>
+                  );
+                })}
+              </View>
+              {isMain && <MobilePhoneServiceChoices skin={skin}
+                onSelect={kind => { triggerCommitHaptic(reducedMotion); resetAttemptUi(); setService(kind); }} />}
             </View>
           ) : (
             <View testID="phone-connect-platform-step1" style={{ gap: 10 }}>
@@ -641,13 +652,13 @@ const styles = StyleSheet.create({
   modeBar: { flexDirection: "row", gap: 6, paddingHorizontal: 10, paddingVertical: 7, borderBottomWidth: 1 },
   modePill: { flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 5, paddingVertical: 6, borderRadius: 9 },
   noticeBox: { flexDirection: "row", alignItems: "flex-start", gap: 7, padding: 10, borderRadius: 10, borderWidth: 1 },
-  platformRow: { flexDirection: "row", alignItems: "center", gap: 10, padding: 10, borderRadius: 11 },
-  platformIconBox: { width: 34, height: 34, borderRadius: 9, alignItems: "center", justifyContent: "center" },
+  platformRow: { flexBasis: "48%", minWidth: 106, flexDirection: "row", alignItems: "center", gap: 6, padding: 6, minHeight: 44, borderRadius: 10 },
+  platformIconBox: { width: 27, height: 27, borderRadius: 9, alignItems: "center", justifyContent: "center" },
   miniTag: { paddingHorizontal: 5.5, paddingVertical: 1.5, borderRadius: 5, borderWidth: 1 },
   card: { padding: 12, borderRadius: 12, gap: 9 },
-  rowBetween: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
+  rowBetween: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 },
   chipBtn: { paddingHorizontal: 9, paddingVertical: 5, borderRadius: 8 },
-  qrBox: { padding: 10, borderRadius: 12, backgroundColor: "#FFFFFF" },
+  qrBox: { maxWidth: "100%", padding: 10, borderRadius: 12, backgroundColor: "#FFFFFF" },
   qrPlaceholder: { width: "100%", paddingVertical: 16, paddingHorizontal: 12, borderRadius: 10, borderWidth: 1, alignItems: "center", gap: 6 },
   primaryBtn: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, paddingVertical: 10, paddingHorizontal: 14, borderRadius: 10, borderWidth: 1 },
   secondaryBtn: { alignItems: "center", justifyContent: "center", paddingVertical: 8, paddingHorizontal: 10, borderRadius: 9, borderWidth: 1 },

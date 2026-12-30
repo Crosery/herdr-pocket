@@ -1,6 +1,11 @@
 import type { Agent, AgentStatus, Device } from "@herdr-pocket/protocol";
 import { agentSpace, agentTitle } from "./format.ts";
 import { isAgentCompleted } from "./mobileProjectLocator.ts";
+import {
+  isMobileAgentHiddenInSpaceCatalog,
+  resolveMobileAgentSpace,
+  type SpaceInfoLike,
+} from "./mobileSpaceDelete.ts";
 
 function resolveAgentStatus(a: { status: AgentStatus; subagentsWorking?: number }): AgentStatus {
   if (a.status === "blocked") return "blocked";
@@ -46,6 +51,10 @@ export interface BuildMobileQuickSessionsInput {
   /** Default false so offline-host agents are filtered out of quick-resume strips. */
   includeOffline?: boolean;
   maxItems?: number;
+  /** Optional per-host `spaces.list` lookup so closing/confirmed spaces and spaced-slash names stay aligned. */
+  getSpaces?: (hostId: string) => readonly SpaceInfoLike[] | undefined;
+  /** Runtime close scope token for filtering spaces closing or recently confirmed closed. */
+  scopeToken?: string;
 }
 
 /** Sanitizes a persisted or patched key list: trims, removes empties/duplicates, caps length. */
@@ -109,9 +118,10 @@ function toQuickSessionItem(
   device: Pick<Device, "id" | "name" | "online"> | undefined,
   source: QuickSessionSource,
   pinned: boolean,
+  hostSpaces?: readonly SpaceInfoLike[],
 ): QuickSessionItem {
   const title = agentTitle(agent);
-  const rawSpace = agentSpace(agent);
+  const rawSpace = resolveMobileAgentSpace(agent, hostSpaces) ?? agentSpace(agent);
   const space = rawSpace && rawSpace !== title ? rawSpace : null;
   const badge: QuickSessionBadge =
     source === "remote" ? "电脑正在看" : source === "pinned" ? "置顶" : "最近";
@@ -155,6 +165,7 @@ export function buildMobileQuickSessions(input: BuildMobileQuickSessionsInput): 
     for (const agent of list) {
       if (!agent || typeof agent.key !== "string" || !agent.key) continue;
       if (!isQuickSessionEligibleAgent(agent, showShells)) continue;
+      if (isMobileAgentHiddenInSpaceCatalog(agent, input.getSpaces, input.scopeToken)) continue;
       const hostOnline = Boolean(devices[agent.deviceId]?.online);
       if (!includeOffline && !hostOnline) continue;
       eligibleByKey.set(agent.key, agent);
@@ -176,7 +187,7 @@ export function buildMobileQuickSessions(input: BuildMobileQuickSessionsInput): 
     const agent = eligibleByKey.get(clean);
     if (!agent) return;
     seen.add(clean);
-    result.push(toQuickSessionItem(agent, devices[agent.deviceId], source, pinnedSet.has(clean)));
+    result.push(toQuickSessionItem(agent, devices[agent.deviceId], source, pinnedSet.has(clean), input.getSpaces?.(agent.deviceId)));
   };
 
   pushCandidate(input.remoteFocusAgentKey, "remote");

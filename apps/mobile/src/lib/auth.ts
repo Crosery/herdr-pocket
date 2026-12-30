@@ -10,6 +10,7 @@ const KEY = "herdr-pocket.device-token";
 let cachedToken: string | null | undefined;
 let inFlightTokenLoad: Promise<string | null> | null = null;
 let cacheEpoch = 0;
+export function getMobileTokenEpoch(): number { return cacheEpoch; }
 
 export async function loadToken(): Promise<string | null> {
   if (cachedToken !== undefined) return cachedToken;

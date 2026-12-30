@@ -7,9 +7,10 @@
  * a message with pictures is never overtaken by a quicker one after it.
  */
 import { create } from "zustand";
-import type { Agent } from "@herdr-pocket/protocol";
+import { buildQueueAckKey, extractHostIdFromAgentKey, matchesQueueEventAck, type Agent, type AgentDeliveryTargetFence } from "@herdr-pocket/protocol";
 import * as attachMod from "./attach";
 import { sameMessage, SendCancelledError, sendWithPictures, type Attachment } from "./attach";
+import { registerMobileDeliverySignOutCleanup, snapshotMobileDeliveryTarget, verifyMobileLiveTarget } from "./mobileDeliveryGuard";
 import {
   matchMobilePendingUserText,
   reconcileMobilePendingSends,
@@ -23,11 +24,14 @@ import {
   registerMobileSessionResetCleanup,
   triggerMobileSessionReset,
 } from "./sessionReset";
-import { findAgent, usePending, type PendingAttachmentMeta, type PendingSend, type PendingUploadProgress } from "./store";
+import { findAgent, useLive, usePending, type PendingAttachmentMeta, type PendingSend, type PendingUploadProgress } from "./store";
 
 /** A send-queue event from the computer (`queue` on the terminal stream). */
 export interface QueueEvent {
   queueId: string;
+  deviceId?: string;
+  agentKey?: string;
+  sessionKey?: string;
   status: "queued" | "sending" | "sent" | "failed";
   position?: number;
   message?: string;
@@ -46,7 +50,7 @@ const controllers = new Map<string, AbortController>();
 const cancelled = new Set<string>();
 /** Per agent: the send in progress, so the next one waits its turn. */
 const lines = new Map<string, Promise<unknown>>();
-/** Queue events that arrived before the send's own answer, by queue id. */
+/** Queue events that arrived before the send's own answer, keyed by `(deviceId, agentKey, queueId)`. */
 const early = new Map<string, QueueEvent>();
 
 export interface CapturedMobileCommand {
@@ -266,7 +270,13 @@ function buildPendingAttachmentMeta(items: readonly Attachment[]): PendingAttach
 }
 
 /** Shows the message at once, then sends it after any earlier ones to the same agent. */
-export function sendOut(agent: Agent, text: string, pictures: Attachment[] = [], delivery: "auto" | "steer" = "auto"): Promise<SendResult> {
+export function sendOut(
+  agent: Agent,
+  text: string,
+  pictures: Attachment[] = [],
+  delivery: "auto" | "steer" = "auto",
+  opts?: { target?: AgentDeliveryTargetFence },
+): Promise<SendResult> {
   // Store-level rapid double-submit guard (PC parity with Desktop `sendPromptNow`).
   const now = Date.now();
   const existing = usePending.getState().byAgent[agent.key] ?? [];
@@ -283,6 +293,7 @@ export function sendOut(agent: Agent, text: string, pictures: Attachment[] = [],
       (text.trim() === "" && pictures.length > 0 ? true : sameMessage(x.text, text, pictures.length > 0)),
   );
   if (dupRecent) return Promise.resolve({ ok: true });
+  const target = opts?.target ?? snapshotMobileDeliveryTarget(agent);
   const baselineIds = snapshotBaselineEventIds(agent.key);
   const id = usePending.getState().add(
     agent.key,
@@ -291,9 +302,16 @@ export function sendOut(agent: Agent, text: string, pictures: Attachment[] = [],
     baselineIds,
     attachmentsMeta,
   );
+  patch(agent.key, id, {
+    deviceId: target.deviceId ?? agent.deviceId,
+    ...(target.sessionKey ? { expectedSessionKey: target.sessionKey } : {}),
+    ...(target.programPid !== undefined ? { expectedProgramPid: target.programPid } : {}),
+    ...(target.harness ? { harness: target.harness } : {}),
+    ...(target.requireAgent ? { requireAgent: true } : {}),
+  });
   if (pictures.length) keep.set(id, pictures);
   sweepOrphanedKeep();
-  return deliver(agent, id, text, delivery);
+  return deliver(agent, id, text, delivery, target);
 }
 
 /** Resends a message in place. An unconfirmed send needs explicit consent to risk a duplicate. */
@@ -304,6 +322,19 @@ export function resend(agentKey: string, id: string, allowDuplicate = false): Pr
   if (!agent) {
     patch(agentKey, id, { error: "找不到这个 agent 了" });
     return Promise.resolve({ ok: false, message: "找不到这个 agent 了" });
+  }
+  const expectedTarget: AgentDeliveryTargetFence = {
+    deviceId: x.deviceId ?? extractHostIdFromAgentKey(agentKey) ?? agent.deviceId,
+    ...(x.expectedSessionKey ?? x.sessionKey ? { sessionKey: x.expectedSessionKey ?? x.sessionKey } : {}),
+    ...(x.expectedProgramPid !== undefined ? { programPid: x.expectedProgramPid } : {}),
+    ...(x.harness ? { harness: x.harness } : {}),
+    ...(x.requireAgent ? { requireAgent: true } : {}),
+  };
+  const online = Boolean(useLive.getState().devices[agent.deviceId]?.online);
+  const check = verifyMobileLiveTarget(expectedTarget, agent, online);
+  if (!check.ok) {
+    patch(agentKey, id, { state: "failed", error: check.reason });
+    return Promise.resolve({ ok: false, message: check.reason });
   }
   cancelled.delete(id);
   const expectedFiles = (x.attachments ?? []).filter((a) => a.kind === "file").length;
@@ -332,10 +363,9 @@ export function resend(agentKey: string, id: string, allowDuplicate = false): Pr
     hostTs: undefined,
     baselineEventId: undefined,
     baselinePos: undefined,
-    sessionKey: undefined,
     ...(baselineIds ? { baselineIds } : {}),
   });
-  return deliver(agent, id, x.text, "auto");
+  return deliver(agent, id, x.text, "auto", expectedTarget);
 }
 
 /** Takes messages off the screen (and their kept attachments), aborting any queued/uploading send (CLI-P1-10). */
@@ -379,7 +409,19 @@ registerMobileSessionResetCleanup((agentKey) => {
   useCapturedCommands.getState().clearAgent(agentKey);
 });
 
-function deliver(agent: Agent, id: string, text: string, delivery: "auto" | "steer" = "auto"): Promise<SendResult> {
+registerMobileDeliverySignOutCleanup(() => {
+  for (const ctrl of controllers.values()) ctrl.abort();
+  controllers.clear();
+  for (const kept of keep.values()) safeReleaseStaged(kept);
+  keep.clear();
+  early.clear();
+  cancelled.clear();
+  useUploadProgress.setState({ byId: {} });
+  useCapturedCommands.setState({ byAgent: {} });
+  usePending.getState().clearAll();
+});
+
+function deliver(agent: Agent, id: string, text: string, delivery: "auto" | "steer" = "auto", target?: AgentDeliveryTargetFence): Promise<SendResult> {
   const isAborted = () => cancelled.has(id) || !find(agent.key, id);
   const run = (lines.get(agent.key) ?? Promise.resolve()).then(async (): Promise<SendResult> => {
     if (isAborted()) {
@@ -416,6 +458,7 @@ function deliver(agent: Agent, id: string, text: string, delivery: "auto" | "ste
       const { accepted, sent, paths } = await sendWithPictures(agent, text, pictures ?? [], delivery, {
         isCancelled: isAborted,
         signal: ctrl.signal,
+        target,
         onProgress: (prog) => {
           if (isAborted()) return;
           useUploadProgress.getState().set(id, {
@@ -492,14 +535,27 @@ function deliver(agent: Agent, id: string, text: string, delivery: "auto" | "ste
         return { ok: true };
       }
 
+      if (accepted.deviceId && accepted.deviceId !== agent.deviceId) {
+        throw new Error("目标设备回执不匹配，已终止确认");
+      }
+      if (accepted.sessionKey && target?.sessionKey && accepted.sessionKey !== target.sessionKey) {
+        throw new Error("目标会话回执不匹配，已终止确认");
+      }
       const waiting = !!accepted.waiting;
       const behind = (accepted.position ?? 0) > 0;
       // Older computers send no queue events: accepted is as far as the phone can follow.
       patch(agent.key, id, { queueId: accepted.queueId, waiting, sentAt: Date.now(), state: waiting || behind ? "queued" : accepted.queueId ? "sending" : "sent" });
-      const ev = accepted.queueId ? early.get(accepted.queueId) : undefined;
-      if (ev) {
-        early.delete(ev.queueId);
-        onQueueEvent(agent.key, ev);
+      if (accepted.queueId) {
+        const scopedKey = buildQueueAckKey(agent.key, accepted.queueId, accepted.deviceId ?? agent.deviceId);
+        const legacyKey = buildQueueAckKey(agent.key, accepted.queueId, "");
+        const earlyKey = early.has(scopedKey) ? scopedKey : early.has(legacyKey) ? legacyKey : null;
+        const ev = earlyKey ? early.get(earlyKey) : undefined;
+        if (ev && earlyKey) {
+          early.delete(earlyKey);
+          if (matchesQueueEventAck({ queueId: accepted.queueId, deviceId: agent.deviceId, agentKey: agent.key, sessionKey: accepted.sessionKey ?? target?.sessionKey }, ev)) {
+            onQueueEvent(agent.key, ev);
+          }
+        }
       }
       if (accepted.queueId && !waiting && !behind) {
         setTimeout(() => {
@@ -534,13 +590,25 @@ function deliver(agent: Agent, id: string, text: string, delivery: "auto" | "ste
 
 /** Follows the computer's send queue for messages from this phone. */
 export function onQueueEvent(agentKey: string, ev: QueueEvent) {
-  const x = usePending.getState().byAgent[agentKey]?.find((m) => m.queueId === ev.queueId);
+  const expectedDeviceId = extractHostIdFromAgentKey(agentKey) ?? undefined;
+  if (ev.agentKey && ev.agentKey !== agentKey) return;
+  if (ev.deviceId && expectedDeviceId && ev.deviceId !== expectedDeviceId) return;
+  const x = usePending.getState().byAgent[agentKey]?.find(
+    (m) =>
+      m.queueId === ev.queueId &&
+      matchesQueueEventAck(
+        { queueId: m.queueId, deviceId: m.deviceId ?? expectedDeviceId, agentKey, sessionKey: m.sessionKey ?? m.expectedSessionKey },
+        ev,
+      ),
+  );
   if (!x) {
-    // It can beat the send's own answer; keep the latest a moment for that answer.
-    early.set(ev.queueId, ev);
-    setTimeout(() => {
-      if (early.get(ev.queueId) === ev) early.delete(ev.queueId);
+    // It can beat the send's own answer; keep scoped by `(deviceId, agentKey, queueId)`.
+    const earlyKey = buildQueueAckKey(agentKey, ev.queueId, ev.deviceId ?? expectedDeviceId);
+    early.set(earlyKey, ev);
+    const t = setTimeout(() => {
+      if (early.get(earlyKey) === ev) early.delete(earlyKey);
     }, 15_000);
+    if (typeof t === "object" && t !== null && "unref" in t) (t as { unref: () => void }).unref();
     return;
   }
   if (ev.status === "queued" && (ev.position ?? 0) > 0) patch(agentKey, x.id, { state: "queued" });

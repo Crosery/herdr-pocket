@@ -1,4 +1,5 @@
 import { Platform } from "react-native";
+import { runMobileDeliverySignOutCleanups } from "./mobileDeliveryGuard";
 import { pairDevice, normalizeServer, revokeDevice, startLink, stopLink, RelayError } from "./relay";
 import { pairingMustRestartLink } from "./linkRestart";
 import { clearToken, loadToken, saveToken } from "./auth";
@@ -61,6 +62,7 @@ export async function completePairing(serverInput: string, code: string, name: s
 export async function signOut(): Promise<void> {
   const previous = await currentRegistration();
   stopLink();
+  runMobileDeliverySignOutCleanups();
   await forget(previous);
   await clearToken();
   useSettings.getState().signOut();

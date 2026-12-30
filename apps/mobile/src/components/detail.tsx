@@ -36,6 +36,9 @@ import {
   buildChoiceSelectKeys,
   buildHarnessSwitchCommands,
   buildRewindReplayPrompt,
+  captureRewindTarget,
+  createRewindGuard,
+  type RewindTarget,
   clampThinkingLevel,
   classifyAgentErrorCategory,
   computeTurnTelemetry,
@@ -58,6 +61,7 @@ import {
   getRewindCapabilityInfo,
   isKnownAgentHarness,
   rewindSelection,
+  rewindUndoBlocked,
   inferAgentModelAndThinking,
   isNonReasoningModelName,
   isPlausibleModelId,
@@ -96,6 +100,7 @@ import { addAttachments, canPickFiles, canPickImages, isImageAttachment, pickFil
 import { formatBtwDuration, formatMobileBtwTranscript, stripMobileAnsiTail } from "../lib/mobileBtwFormat";
 import { TERM_FONT_SIZE_DEFAULT, clampTermFontSize, computePinchTermFontSize } from "../lib/terminalZoom";
 import { clearMobileDraft, flushMobileDraftsNow, getMobileDraft, hydrateMobileDrafts, onDraftsHydrated, setMobileDraftPictures, setMobileDraftText } from "../lib/drafts";
+import { bindRestoredMobileDraftTarget, buildMobileRpcFenceParams, canRestoreStashedMobileUnsentDraft, canStashMobileUnsentDraftForEdit, clearRestoredMobileDraftTarget, clearStashedMobileUnsentDraft, getRestoredMobileDraftTarget, getStashedMobileUnsentDrafts, isStashedMobileDraftSessionMismatch, popStashedMobileUnsentDraftForEdit, snapshotMobileDeliveryTarget, stashMobileUnsentDraftForEdit, subscribeStashedMobileUnsentDrafts, verifyMobileLiveTarget } from "../lib/mobileDeliveryGuard";
 import {
   cancelMobilePendingSwitch,
   enqueueMobilePrompt,
@@ -1691,7 +1696,7 @@ export const Composer = memo(function Composer({
   mode: "chat" | "terminal";
   onOpenTerminal?: () => void;
   hasReasoningEvents?: boolean;
-  rewindRequest?: { eventId: string; seq: number } | null;
+  rewindRequest?: { target: RewindTarget; seq: number; consume: () => void } | null;
   composerCommand?: ComposerExternalCommand | null;
 }) {
   const p = usePalette();
@@ -1784,11 +1789,17 @@ export const Composer = memo(function Composer({
   const [stopping, setStopping] = useState(false);
   const stopAgent = useCallback(() => {
     if (stopping) return;
+    const live = useLive.getState();
+    const cur = Object.values(live.agents).flat().find((a) => a.key === agent.key);
+    const targetFence = snapshotMobileDeliveryTarget(agent);
+    const check = verifyMobileLiveTarget(targetFence, cur, Boolean(cur && live.devices[cur.deviceId]?.online));
+    if (!check.ok) { setToast(check.reason); return; }
+    const fence = buildMobileRpcFenceParams(targetFence, agent, { includeRequireAgent: false });
     setStopping(true);
-    void call(agent.deviceId, "terminal.interrupt", { agent: agent.key })
+    void call(agent.deviceId, "terminal.interrupt", { agent: agent.key, ...(fence.expectedSessionKey ? { expectedSessionKey: fence.expectedSessionKey } : {}), ...(fence.expectedProgramPid ? { expectedProgramPid: fence.expectedProgramPid } : {}) })
       .catch(() => undefined)
       .finally(() => setStopping(false));
-  }, [agent.deviceId, agent.key, stopping]);
+  }, [agent, stopping]);
   /** This phone's messages that wait in the agent's input box: their bubbles say "排队中" already. */
   const pendingForAgent = usePending((s) => s.byAgent[agent.key]);
   const mineWaiting = useMemo(
@@ -1799,6 +1810,7 @@ export const Composer = memo(function Composer({
     ensureMobileQueueWatcher();
   }, []);
   const queued = useMobileQueue((s) => s.byAgent[agent.key] ?? EMPTY_MOBILE_QUEUE);
+  const stashedDraft = useSyncExternalStore(subscribeStashedMobileUnsentDrafts, () => getStashedMobileUnsentDrafts(agent.key, agent.sessionKey, Boolean(agent.exitedToShell || agent.isShell), agent.programPid));
   const pendingSwitch = useMobileQueue((s) => s.pendingSwitchByAgent[agent.key]);
   const isSteering = useMobileQueue((s) => Boolean(s.steering[agent.key]));
   const hostHeldCount = Math.max(0, (agent.queued ?? 0) - mineWaiting);
@@ -1902,7 +1914,9 @@ export const Composer = memo(function Composer({
   const [resumeBusyId, setResumeBusyId] = useState<string | null>(null);
   const [resumeItems, setResumeItems] = useState<RestorableSession[]>([]);
   const [rewindOpen, setRewindOpen] = useState(false);
-  const [rewindSelectedId, setRewindSelectedId] = useState<string | null>(null);
+  const [rewindTarget, setRewindTarget] = useState<RewindTarget | null>(null);
+  const [rewindGuard] = useState(createRewindGuard);
+  useEffect(() => () => rewindGuard.drop(), [rewindGuard]);
   const [rewindQuery, setRewindQuery] = useState("");
   const [rewindIncludePrior, setRewindIncludePrior] = useState(false);
   const [rewindBusy, setRewindBusy] = useState(false);
@@ -1910,11 +1924,13 @@ export const Composer = memo(function Composer({
   useEffect(() => {
     if (!rewindRequest || rewindRequest.seq === lastRewindReqSeqRef.current) return;
     lastRewindReqSeqRef.current = rewindRequest.seq;
-    setRewindSelectedId(rewindRequest.eventId);
+    rewindRequest.consume();
+    if (rewindGuard.busy) return;
+    setRewindTarget(rewindRequest.target);
     setRewindQuery("");
     setRewindIncludePrior(false);
     setRewindOpen(true);
-  }, [rewindRequest]);
+  }, [rewindGuard, rewindRequest]);
   const [quotaTab, setQuotaTab] = useState<string>("");
   const [modelOpen, setModelOpen] = useState<false | "model" | "thinking">(false);
   const [modelLoading, setModelLoading] = useState(false);
@@ -2979,7 +2995,7 @@ export const Composer = memo(function Composer({
       getMobileSessionEvents(agent.key) ??
       qc
         .getQueriesData<{ events?: ConvEvent[] }>({ queryKey: ["session.events", agent.key, null] })
-        .map(([, d]) => d?.events)
+        .map(([key, d]) => key[3] === agent.sessionKey ? d?.events : undefined)
         .find((ev) => Array.isArray(ev) && ev.length > 0);
     if (isMobileAgentEffectivelyWorking(agent, cachedEvs, Date.now())) {
       setToast("Agent 正在运行当前轮，请等待完成或先停止后再回退");
@@ -2988,7 +3004,7 @@ export const Composer = memo(function Composer({
     const turns = extractRewindTurns(cachedEvs ?? getMobileSessionEvents(agent.key) ?? EMPTY_MOBILE_EVENTS);
     const matched = resolveRewindTurnTarget(turns, quickRewind.args);
     setText("");
-    setRewindSelectedId(matched.turn?.eventId ?? null);
+    setRewindTarget(captureRewindTarget(agent, turns, matched.turn?.eventId, matched.filterQuery));
     setRewindQuery(matched.filterQuery);
     setRewindIncludePrior(false);
     setRewindOpen(true);
@@ -3178,27 +3194,18 @@ export const Composer = memo(function Composer({
       return;
     }
 
-    // CLI-P2-04: in terminal mode, only clear text so staged chat photo drafts survive.
+    const pinnedTarget = mode === "chat" ? getRestoredMobileDraftTarget(agent.key) : undefined;
+    if (pinnedTarget && !verifyMobileLiveTarget(pinnedTarget, agent, true, { requireOnline: false }).ok) { setToast("原会话已切换或未就绪，已保留草稿未发送"); return; }
     if (mode === "chat") {
-      clearMobileDraft(agent.key);
-      setTextState("");
-      if (pics.length) {
-        setPictures((cur) => cur.filter((x) => !pics.includes(x)));
-      }
-    } else {
-      setMobileDraftText(agent.key, "");
-      setTextState("");
-    }
+      clearMobileDraft(agent.key); clearRestoredMobileDraftTarget(agent.key); setTextState("");
+      if (pics.length) setPictures((cur) => cur.filter((x) => !pics.includes(x)));
+    } else { setMobileDraftText(agent.key, ""); setTextState(""); }
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined);
     if (mode === "chat" && shouldQueueChatPrompt(isWorkingNow, useMobileQueue.getState().pendingSwitchByAgent[agent.key])) {
-      enqueueMobilePrompt(agent, t, pics);
-      return;
+      enqueueMobilePrompt(agent, t, pics); return;
     }
-    // The message shows in the conversation at once, with its own state; the box is free for the next one.
-    void sendOut(agent, t, pics).then((r) => {
-      if (r.ok) refreshSoon();
-      // Beside the terminal there is no bubble to show the failure on.
-      else if (mode === "terminal") setToast(r.message);
+    void sendOut(agent, t, pics, "auto", pinnedTarget ? { target: pinnedTarget } : undefined).then((r) => {
+      if (r.ok) refreshSoon(); else if (mode === "terminal") setToast(r.message);
     });
   }
 
@@ -3323,7 +3330,7 @@ export const Composer = memo(function Composer({
     workingEffective: boolean;
     turnTelemetryKey: string;
     telemetry: ReturnType<typeof computeTurnTelemetry>;
-    rewindEventCount: number;
+    rewindEvents: readonly ConvEvent[];
   } | null>(null);
   const getComposerLiveSummary = useCallback(() => {
     const evs = getMobileSessionEvents(agent.key) ?? EMPTY_MOBILE_EVENTS;
@@ -3332,35 +3339,24 @@ export const Composer = memo(function Composer({
     const openQuestionCallId = openCall?.callId ?? null;
     const telemetry = computeTurnTelemetry(evs, usageData, agent);
     const turnTelemetryKey = `${telemetry.usedPct ?? ""}|${telemetry.contextLimit ?? ""}|${telemetry.contextTokens ?? ""}|${telemetry.cacheHitPct ?? ""}|${telemetry.tps ?? ""}|${telemetry.ttftMs ?? ""}`;
-    let rewindEventCount = 0;
-    if (rewindOpen) {
-      let h = 2166136261 ^ evs.length;
-      const sk = agent.sessionKey ?? "";
-      for (let i = 0; i < sk.length; i += 1) h = Math.imul(h ^ sk.charCodeAt(i), 16777619);
-      for (let i = 0; i < evs.length; i += 1) {
-        const ev = evs[i]!;
-        const id = ev.id;
-        for (let j = 0; j < id.length; j += 1) h = Math.imul(h ^ id.charCodeAt(j), 16777619);
-        h = Math.imul(h ^ (ev.ts & 0xffffffff), 16777619);
-      }
-      rewindEventCount = (h >>> 0) || 1;
-    }
+    // The immutable event snapshot also catches edits that reuse the same timestamp and ID.
+    const rewindEvents = rewindOpen ? evs : EMPTY_MOBILE_EVENTS;
     const prev = liveSummaryCacheRef.current;
     if (
       prev &&
       prev.openQuestionCallId === openQuestionCallId &&
       prev.workingEffective === workingEffective &&
       prev.turnTelemetryKey === turnTelemetryKey &&
-      prev.rewindEventCount === rewindEventCount
+      prev.rewindEvents === rewindEvents
     ) {
       return prev;
     }
-    const next = { openQuestionCallId, workingEffective, turnTelemetryKey, telemetry, rewindEventCount };
+    const next = { openQuestionCallId, workingEffective, turnTelemetryKey, telemetry, rewindEvents };
     liveSummaryCacheRef.current = next;
     return next;
   }, [agent, online, rewindOpen, usageData]);
   const liveSummary = useSyncExternalStore(subscribeSessionEvents, getComposerLiveSummary);
-  const { openQuestionCallId, workingEffective, telemetry, rewindEventCount } = liveSummary;
+  const { openQuestionCallId, workingEffective, telemetry, rewindEvents } = liveSummary;
   const v3ShowingStop = online && workingEffective && !text.trim() && !pictures.length;
   useEffect(() => {
     if (shouldNoteV3NaturalEnd(v3PrevShownStopRef.current, v3ShowingStop, workingEffective)) v3IntentGuardRef.current.noteTransition("natural_end");
@@ -3443,21 +3439,26 @@ export const Composer = memo(function Composer({
 
   const agyVersion = cmdQ.data?.agyVersion;
   const mobileRewindCap = useMemo(() => getRewindCapabilityInfo(agent.harness, agyVersion), [agent.harness, agyVersion]);
-  const mobileRewindChronTurns = useMemo(
-    () => (rewindOpen ? extractRewindTurns(getMobileSessionEvents(agent.key) ?? EMPTY_MOBILE_EVENTS) : []),
-    [agent.key, rewindEventCount, rewindOpen],
-  );
+  const mobileRewindChronTurns = rewindGuard.turns(useMemo(() => extractRewindTurns(rewindEvents), [rewindEvents]));
+  const rewindView = useMemo(() => rewindSelection(mobileRewindChronTurns, rewindQuery, rewindTarget?.eventId ?? null),
+    [mobileRewindChronTurns, rewindQuery, rewindTarget]);
   const {
-    visible: mobileRewindTurns, selected: rawSelectedRewindTurn, priorCount: mobileRewindPriorCount,
-    stepsBack: mobileRewindStepsBack, noMatch: rawRewindNoMatch,
-  } = useMemo(() => rewindSelection(mobileRewindChronTurns, rewindQuery, rewindSelectedId),
-    [mobileRewindChronTurns, rewindQuery, rewindSelectedId]);
-  const selectedTurnStale = Boolean(
-    rewindSelectedId && !mobileRewindChronTurns.some((t) => t.eventId === rewindSelectedId),
-  );
-  const selectedRewindTurn = selectedTurnStale ? null : rawSelectedRewindTurn;
-  const rewindNoMatch = rawRewindNoMatch || selectedTurnStale;
-  const canReset = isKnownAgentHarness(agent.harness) && !rewindNoMatch && Boolean(!rewindSelectedId || selectedRewindTurn);
+    visible: mobileRewindTurns, selected: selectedRewindTurn, priorCount: mobileRewindPriorCount,
+    stepsBack: mobileRewindStepsBack, noMatch: rewindNoMatch, ownerChanged: rewindOwnerChanged, reason: rewindReason,
+  } = rewindGuard.review(rewindOpen, rewindTarget, agent, mobileRewindChronTurns, rewindView);
+  const canReset = isKnownAgentHarness(agent.harness) && !rewindNoMatch;
+  const undoBlocked = rewindUndoBlocked(mobileRewindChronTurns.length, mobileRewindPriorCount, mobileRewindCap.supportsUndoSteps);
+  const chooseRewind = (id: string) => {
+    if (rewindGuard.busy || rewindOwnerChanged) return;
+    setRewindTarget(captureRewindTarget(agent, mobileRewindChronTurns, id));
+    setRewindIncludePrior(false);
+  };
+  const updateRewindQuery = (query: string) => {
+    if (rewindGuard.busy || rewindOwnerChanged) return;
+    setRewindQuery(query);
+    const next = rewindSelection(mobileRewindChronTurns, query, rewindTarget?.eventId ?? null).selected;
+    if (next && !rewindReason) chooseRewind(next.eventId);
+  };
 
   const handleMobileResumePick = useCallback(async (item: RestorableSession) => {
     if (item.source === "live" && item.liveAgentKey) {
@@ -3501,12 +3502,9 @@ export const Composer = memo(function Composer({
   }, [agent.deviceId, agent.localId, agent.sessionKey, agent.source, agent.status, agent.where]);
 
   const handleMobileRewindConfirm = useCallback(async (rewindMode: RewindMode) => {
-    if (rewindBusy) return;
-    if (rewindSelectedId && !selectedRewindTurn) {
-      setToast("目标消息已变化或不存在，请重新选择回退点");
-      return;
-    }
-    if ((rewindMode === "context_reset_replay" && !canReset) || (rewindMode === "native_undo" && rewindNoMatch)) return;
+    if (rewindBusy || rewindNoMatch || workingEffective || !selectedRewindTurn) return;
+    if ((rewindMode === "context_reset_replay" && !canReset) || (rewindMode === "native_undo" && undoBlocked)) return;
+    if (!rewindGuard.begin(rewindTarget, mobileRewindChronTurns)) return;
     setRewindBusy(true);
     const replayText =
       rewindMode === "context_reset_replay" && selectedRewindTurn
@@ -3522,6 +3520,7 @@ export const Composer = memo(function Composer({
         ...(selectedRewindTurn ? { messageText: replayText ?? selectedRewindTurn.text, targetEventId: selectedRewindTurn.eventId } : {}),
         ...(rewindMode === "native_undo" && mobileRewindCap.supportsUndoSteps ? { undoSteps: mobileRewindStepsBack } : {}),
       });
+      if (!rewindGuard.accepts(rewindTarget)) return;
       setRewindOpen(false);
       if (rewindMode === "context_reset_replay") {
         triggerMobileSessionReset(agent.key, {
@@ -3533,7 +3532,7 @@ export const Composer = memo(function Composer({
       } else if (rewindMode !== "native_undo" || res.panelState === "interactive_open") {
         onOpenTerminal?.();
       }
-      const restored = rewindMode === "context_reset_replay" ? res.restoredText ?? replayText : undefined;
+      const restored = rewindMode === "context_reset_replay" ? replayText ?? res.restoredText : undefined;
       if (restored) {
         setText((prev) => restoreComposerDraftWithRewind(prev, restored));
       }
@@ -3548,9 +3547,9 @@ export const Composer = memo(function Composer({
     } catch (err) {
       setToast((err as Error)?.message || "回退会话失败");
     } finally {
-      setRewindBusy(false);
+      if (rewindGuard.finish(rewindTarget)) setRewindBusy(false);
     }
-  }, [agent.deviceId, agent.key, agyVersion, canReset, rewindNoMatch, mobileRewindCap.resetCommand, mobileRewindCap.supportsUndoSteps, mobileRewindChronTurns, mobileRewindPriorCount, mobileRewindStepsBack, onOpenTerminal, qc, refreshSoon, rewindBusy, rewindIncludePrior, selectedRewindTurn, setText]);
+  }, [agent.deviceId, agent.key, agent.sessionKey, agent.programPid, rewindGuard, rewindTarget, workingEffective, undoBlocked, agyVersion, canReset, rewindNoMatch, mobileRewindCap.resetCommand, mobileRewindCap.supportsUndoSteps, mobileRewindChronTurns, mobileRewindPriorCount, mobileRewindStepsBack, onOpenTerminal, qc, refreshSoon, rewindBusy, rewindIncludePrior, selectedRewindTurn, setText]);
 
   const stopOnly = online && workingEffective && !text.trim() && !pictures.length;
   const stopBesideSend = online && workingEffective && Boolean(text.trim() || pictures.length);
@@ -4295,22 +4294,22 @@ export const Composer = memo(function Composer({
           </Pressable>}
         </View>
       ) : null}
+      {mode === "chat" && stashedDraft.length > 0 ? (
+        <View style={{ marginLeft: padLeft, marginRight: padRight, marginTop: space.xs, gap: 4, paddingHorizontal: 10, paddingVertical: 6, borderRadius: radius.sm, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider }}>
+          {stashedDraft.map((d) => (
+            <View key={d.id} style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+              <Text numberOfLines={1} style={{ flex: 1, fontSize: 12, color: p.muted }}>{`已暂存未发草稿（不自动发送）：${d.text || `${d.pictures.length} 附件`}${d.text && d.pictures.length ? `（${d.pictures.length} 附件）` : ""}`}</Text>
+              <Pressable accessibilityRole="button" disabled={!canRestoreStashedMobileUnsentDraft(d, agent)} onPress={() => { const hasCur = Boolean(text.trim() || pictures.length); const r = popStashedMobileUnsentDraftForEdit<Attachment>(agent.key, { id: d.id, expectedSessionKey: agent.sessionKey, expectedProgramPid: agent.programPid, exitedToShell: Boolean(agent.exitedToShell || agent.isShell) }); if (!r) return; if (hasCur) stashMobileUnsentDraftForEdit(agent.key, text, pictures, agent.sessionKey, agent.programPid); bindRestoredMobileDraftTarget(agent.key, snapshotMobileDeliveryTarget({ deviceId: agent.deviceId, harness: agent.harness, sessionKey: r.sessionKey ?? agent.sessionKey, programPid: r.programPid ?? agent.programPid, isShell: agent.isShell, exitedToShell: agent.exitedToShell })); setText(r.text); setPictures(r.pictures); }}><Text style={{ fontSize: 12, fontFamily: fonts.bodyBold, color: canRestoreStashedMobileUnsentDraft(d, agent) ? p.accentText : p.muted }}>恢复</Text></Pressable>
+              <Pressable accessibilityRole="button" onPress={() => clearStashedMobileUnsentDraft(agent.key, d.id)}><MaterialCommunityIcons name="close" size={14} color={p.muted} /></Pressable>
+            </View>
+          ))}
+        </View>
+      ) : null}
       {mode === "chat" && totalQueued > 0 ? (
         <View
           accessibilityLiveRegion="polite"
           accessibilityLabel={`排队中，共 ${totalQueued} 条`}
-          style={{
-            marginLeft: padLeft,
-            marginRight: padRight,
-            marginTop: space.xs,
-            paddingHorizontal: space.md,
-            paddingVertical: space.sm,
-            borderRadius: radius.card,
-            backgroundColor: p.surface,
-            borderWidth: 1,
-            borderColor: p.divider,
-            gap: 6,
-          }}
+          style={{ marginLeft: padLeft, marginRight: padRight, marginTop: space.xs, paddingHorizontal: space.md, paddingVertical: space.sm, borderRadius: radius.card, backgroundColor: p.surface, borderWidth: 1, borderColor: p.divider, gap: 6 }}
         >
           <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
             <Text style={{ flexShrink: 0, fontFamily: fonts.bodyBold, fontSize: 12, color: p.accentText }}>
@@ -4338,14 +4337,14 @@ export const Composer = memo(function Composer({
                   </View>
                   <MobileQueuedAttachmentsSummary
                     attachments={q.pictures}
-                    text={q.text}
+                    text={q.pausedReason ? `已暂停（${q.pausedReason}）：${q.text}` : q.text}
                     onPreviewImages={() => openPicturesLightbox(q.pictures, 0)}
                   />
                 </View>
                 <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 6 }}>
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 1, minWidth: 0 }}>
                     <Pressable
-                      disabled={!online || isSteering}
+                      disabled={!online || isSteering || Boolean(q.pausedReason)}
                       accessibilityRole="button"
                       accessibilityLabel="不打断当前轮插队发送"
                       onPress={() => {
@@ -4374,7 +4373,7 @@ export const Composer = memo(function Composer({
                     </Pressable>
                     {isMobileAgentEffectivelyWorking(agent) ? (
                       <Pressable
-                        disabled={!online || isSteering}
+                        disabled={!online || isSteering || Boolean(q.pausedReason)}
                         accessibilityRole="button"
                         accessibilityLabel="打断当前轮并立即发送"
                         onPress={() => {
@@ -4406,12 +4405,12 @@ export const Composer = memo(function Composer({
                       accessibilityLabel="编辑这条排队消息"
                       hitSlop={4}
                       onPress={() => {
-                        // CLI-P1-10: pop target item first before queueing draft so missing/drained items never duplicate drafts.
+                        const hasUnsent = Boolean(text.trim() || pictures.length);
+                        if (hasUnsent && !canStashMobileUnsentDraftForEdit(agent.key)) { setToast("暂存草稿已达上限，请先处理已暂存草稿后再编辑排队消息"); return; }
                         const popped = popMobileQueuedPromptForEdit(agent.key, q.id);
                         if (!popped) return;
-                        if (text.trim() || pictures.length) {
-                          enqueueMobilePrompt(agent, text, pictures);
-                        }
+                        if (hasUnsent) stashMobileUnsentDraftForEdit(agent.key, text, pictures, agent.sessionKey, agent.programPid);
+                        clearRestoredMobileDraftTarget(agent.key);
                         setText(popped.text);
                         setPictures(popped.pictures);
                       }}
@@ -4792,7 +4791,9 @@ export const Composer = memo(function Composer({
                         return;
                       }
                       setText("");
-                      setRewindSelectedId(null);
+                      setRewindTarget(captureRewindTarget(agent, extractRewindTurns(getMobileSessionEvents(agent.key) ?? [])));
+                      setRewindQuery("");
+                      setRewindIncludePrior(false);
                       setRewindOpen(true);
                       return;
                     }
@@ -5355,26 +5356,26 @@ export const Composer = memo(function Composer({
       <PocketSheet
         visible
         onDismiss={() => {
-          if (!rewindBusy) setRewindOpen(false);
+          if (!rewindBusy && !rewindGuard.busy) setRewindOpen(false);
         }}
         title="历史消息"
         sub={canReset ? "带回文字会保留草稿。重置会开启新对话，文件保持原样。" : "带回文字会保留草稿。"}
         footer={
           <View style={{ gap: space.xs }}>
             <PocketButton variant="primary" disabled={rewindBusy || !selectedRewindTurn} onPress={() => {
-              if (!selectedRewindTurn) return;
+              if (!selectedRewindTurn || !rewindGuard.ready(rewindTarget)) return;
               setText(prev => restoreComposerDraftWithRewind(prev, selectedRewindTurn.text));
               setRewindOpen(false);
             }}>仅带回文字</PocketButton>
             {canReset && (
-              <PocketButton variant="soft" disabled={rewindBusy} onPress={() => void handleMobileRewindConfirm("context_reset_replay")}>
+              <PocketButton variant="soft" disabled={rewindBusy || rewindNoMatch || workingEffective} onPress={() => void handleMobileRewindConfirm("context_reset_replay")}>
                 {rewindBusy ? "正在重置…" : `重置对话 ${mobileRewindCap.resetCommand}`}
               </PocketButton>
             )}
             {mobileRewindCap.supportsNativeTui ? (
               <PocketButton
                 variant="soft"
-                disabled={rewindBusy}
+                disabled={rewindBusy || rewindNoMatch || workingEffective}
                 onPress={() => void handleMobileRewindConfirm("native_tui")}
               >
                 在终端打开原生 /rewind
@@ -5383,7 +5384,7 @@ export const Composer = memo(function Composer({
             {mobileRewindCap.treeCommand ? (
               <PocketButton
                 variant="soft"
-                disabled={rewindBusy}
+                disabled={rewindBusy || rewindNoMatch || workingEffective}
                 onPress={() => void handleMobileRewindConfirm("native_tree")}
               >
                 在终端打开分支树 {mobileRewindCap.treeCommand}
@@ -5392,18 +5393,18 @@ export const Composer = memo(function Composer({
             {!rewindNoMatch && mobileRewindCap.undoCommand ? (
               <PocketButton
                 variant="soft"
-                disabled={rewindBusy}
+                disabled={rewindBusy || rewindNoMatch || workingEffective || Boolean(undoBlocked)}
                 onPress={() => void handleMobileRewindConfirm("native_undo")}
               >
-                {mobileRewindCap.supportsUndoSteps && mobileRewindStepsBack > 1
+                {undoBlocked ?? (mobileRewindCap.supportsUndoSteps && mobileRewindStepsBack > 1
                   ? `执行原生 /undo ${mobileRewindStepsBack}`
-                  : `执行原生 ${mobileRewindCap.undoCommand}`}
+                  : `执行原生 ${mobileRewindCap.undoCommand}`)}
               </PocketButton>
             ) : null}
             {mobileRewindCap.restoreCommand ? (
               <PocketButton
                 variant="soft"
-                disabled={rewindBusy}
+                disabled={rewindBusy || rewindNoMatch || workingEffective}
                 onPress={() => void handleMobileRewindConfirm("native_restore")}
               >
                 文件检查点 {mobileRewindCap.restoreCommand}
@@ -5413,10 +5414,12 @@ export const Composer = memo(function Composer({
         }
       >
         <View style={{ gap: space.sm }}>
+          {rewindReason && <Text accessibilityRole="alert" style={{ color: p.accentText }}>{rewindReason}</Text>}
           {mobileRewindChronTurns.length > 5 || !!rewindQuery ? (
             <PocketSearch
               value={rewindQuery}
-              onChangeText={setRewindQuery}
+              editable={!rewindBusy && !rewindOwnerChanged}
+              onChangeText={updateRewindQuery}
               placeholder={`搜索全部 ${mobileRewindChronTurns.length} 轮历史消息（或输入 #轮次）`}
             />
           ) : null}
@@ -5424,7 +5427,8 @@ export const Composer = memo(function Composer({
             <Pressable
               accessibilityRole="checkbox"
               accessibilityState={{ checked: rewindIncludePrior }}
-              onPress={() => setRewindIncludePrior((v) => !v)}
+              disabled={rewindBusy}
+              onPress={() => { if (!rewindGuard.busy) setRewindIncludePrior((v) => !v); }}
               style={{
                 flexDirection: "row",
                 alignItems: "center",
@@ -5457,7 +5461,8 @@ export const Composer = memo(function Composer({
               return (
                 <Pressable
                   key={turn.eventId}
-                  onPress={() => setRewindSelectedId(turn.eventId)}
+                  disabled={rewindBusy || rewindOwnerChanged}
+                  onPress={() => chooseRewind(turn.eventId)}
                   style={({ pressed }) => ({
                     padding: space.md,
                     borderRadius: radius.card,

@@ -2,6 +2,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode
 import { ActivityIndicator, Platform, Pressable, ScrollView, StyleSheet, TextInput, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
+import { appendBotRoomMention, botRoomTurnTarget, BOT_ROOM_REQUEST_CANCELLED } from "@herdr-pocket/protocol";
 import type { Href } from "expo-router";
 import { mobileRouter as router } from "../../lib/routerReadiness";
 import {
@@ -24,17 +25,16 @@ import {
 import * as assistantConfigMod from "../../lib/assistantConfig";
 import {
   buildMobileModelSwitchChoices,
-  canSafelyPrefillMobileRoomDraft,
   classifyMobileReplyOutcome,
   findRetrySourceForBotRoomMessage,
   projectAscendingWithDateDividers,
-  recordMobileRoomDraftText,
   retryMobileBotRoomMessage,
   switchModelAndRetryBotRoomMessage,
   type BotRoomRetrySource,
   type MobileModelSwitchChoice,
 } from "../../lib/mobileChatRecoveryAndDate";
 import { useMobileProjectBots } from "../../lib/mobileProjectBotClient";
+import { mobileRoomDraftRequestId } from "../../lib/mobilePhoneTeamRequest";
 import { MobileDateDivider, MobileFailedReplyCard, MobileSwitchModelRetrySheet } from "../MobileChatRecoveryElements";
 import { fonts, radius, space, type Palette } from "../../theme/tokens";
 
@@ -74,6 +74,8 @@ export const ExperimentalActiveRoomView = memo(function ExperimentalActiveRoomVi
   palette: Palette;
   assistantName: string;
   activeRoom: BotRoomRecord;
+  /** Re-evaluate the store's draft key even when only the pairing changes behind memo(). */
+  pairingScope?: string;
   focused: boolean;
   padLeft: number;
   scale: number;
@@ -85,26 +87,73 @@ export const ExperimentalActiveRoomView = memo(function ExperimentalActiveRoomVi
 }) {
   const activeRoomMessages = useMobileBotCollaboration((s) => s.messagesByRoom[activeRoom.roomId] ?? EMPTY_ROOM_MESSAGES);
   const activeLiveReplies = useMobileBotRoomLive((s) => s.byRoom[activeRoom.roomId] ?? EMPTY_MOBILE_BOT_ROOM_LIVE_REPLIES);
-  const sendingThisRoom = useMobileBotCollaboration((s) => s.sendingRoomId === activeRoom.roomId);
   const projectOverview = useMobileProjectBots((s) => s.overview);
   const assistantConfig = assistantConfigMod.useAssistantConfig((s) => s.config);
   const roomBots = useMemo(() => (projectOverview?.projects ?? []).map((e) => e.bot), [projectOverview]);
+  const groupMembers = activeRoom.kind === "direct" || activeRoom.directBotId ? [] :
+    roomBots.filter(bot => activeRoom.memberBotIds.includes(bot.projectId));
   const activeRoomStopped = useMemo(() => isMobileBotRoomStopped(activeRoom), [activeRoom]);
 
-  const [roomDraft, setRoomDraft] = useState("");
+  const key = useMobileBotCollaboration(s => s.roomDraftKey?.(activeRoom));
+  const removing = useMobileBotCollaboration(s => !!s.roomDeletes?.[key]);
+  const sendingThisRoom = useMobileBotCollaboration(s => !!s.roomSends?.[key] || s.sendingRoomId === activeRoom.roomId);
+  const flight = useMobileBotCollaboration(s => s.roomSends?.[key]);
+  const visit = useMobileBotCollaboration(s => s.roomVisit?.());
+  const draft = useMobileBotCollaboration(s => s.roomDrafts?.[key]);
+  const roomDraft = draft?.text ?? "";
+  const current = useCallback((duringRemoval = false) => {
+    const state = useMobileBotCollaboration.getState();
+    const room = state.rooms.find(r => r.roomId === state.activeRoomId);
+    return !!room && !!key && state.roomVisit() === visit && state.roomDraftKey(room) === key &&
+      (duringRemoval || !state.roomDeletes?.[key]);
+  }, [key, visit]);
+  const [confirmRemoval, setConfirmRemoval] = useState<string>();
+  const stopping = useRef(false);
+  const label = activeRoom.name + (activeRoom.kind === "direct" ? " · " + (activeRoom.topicName || "默认对话") : "");
+  const removalKey = (room: BotRoomRecord) => JSON.stringify([key, visit, room.name, room.topicName,
+    useMobileBotCollaboration.getState().roomRoster(room)]);
+  const target = removalKey(activeRoom);
+  useEffect(() => { setConfirmRemoval(undefined); }, [target, focused]);
+  const sameOwner = () => {
+    const state = useMobileBotCollaboration.getState();
+    const room = state.rooms.find(r => r.roomId === activeRoom.roomId);
+    return !!room && state.roomDraftKey(room) === key && removalKey(room) === target;
+  };
+  const stop = async () => {
+    const live = () => current() && useMobileBotCollaboration.getState().roomSends?.[key] === flight;
+    if (!live() || stopping.current || flight?.terminal || (!sendingThisRoom && !activeRoom.busy) || (activeRoomStopped && !flight?.requestId)) return;
+    stopping.current = true;
+    try {
+      await stopMobileBotRoom(activeRoom.roomId, {
+        turn: flight?.requestId || activeRoom.busy ? botRoomTurnTarget(activeRoom, flight?.requestId) : undefined,
+        beforeSend: live,
+        onResult: terminal => {
+          if (!flight) return;
+          useMobileBotCollaboration.setState(s => {
+            if (s.roomSends[key] !== flight) return s;
+            const next = { roomSends: { ...s.roomSends, [key]: { ...flight, terminal } } };
+            const sent = s.roomDrafts[key];
+            return terminal === "prevented" && sent && sent === flight.draft
+              ? { ...next, roomDrafts: { ...s.roomDrafts, [key]: { ...sent, cancelled: true } } } : next;
+          });
+        },
+      });
+    } catch (err) {
+      if (current()) onError((err as Error).message || "停止失败");
+    } finally { stopping.current = false; }
+  };
+  const remove = async () => {
+    const authorized = () => focused && current(true) && sameOwner();
+    setConfirmRemoval(undefined);
+    if (confirmRemoval !== target || !authorized() || !current() || sendingThisRoom) return;
+    try { await deleteMobileBotRoom(activeRoom.roomId, { beforeSend: authorized, sameOwner }); }
+    catch (err) { if (authorized()) onError((err as Error).message || "删除失败，请稍后重试"); }
+  };
   const [retryingMsgId, setRetryingMsgId] = useState<string | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
-  const [switchTarget, setSwitchTarget] = useState<{ msgId: string; source: BotRoomRetrySource } | null>(null);
+  const [switchTarget, setSwitchTarget] = useState<{ msgId: string; source: BotRoomRetrySource; key: string } | null>(null);
   const [loadingModels, setLoadingModels] = useState(false);
   const [switchingModel, setSwitchingModel] = useState(false);
-  const roomDraftVersionRef = useRef(0);
-  const activeRoomIdRef = useRef<string | null>(activeRoom.roomId);
-  if (activeRoomIdRef.current !== activeRoom.roomId) {
-    activeRoomIdRef.current = activeRoom.roomId;
-    roomDraftVersionRef.current += 1;
-    recordMobileRoomDraftText(roomDraftVersionRef, "");
-  }
-
   useEffect(() => (focused && activeRoom.roomId ? subscribeOpenMobileBotRoom(activeRoom.roomId) : undefined), [focused, activeRoom.roomId]);
 
   useEffect(() => {
@@ -116,42 +165,20 @@ export const ExperimentalActiveRoomView = memo(function ExperimentalActiveRoomVi
     return startMobileBotRoomMessageSync(activeRoom.roomId);
   }, [focused, activeRoom.roomId, activeRoom.busy, activeRoom.sequence, activeRoomStopped, sendingThisRoom]);
 
-  const handleRoomDraftChange = (next: string) => {
-    roomDraftVersionRef.current += 1;
-    recordMobileRoomDraftText(roomDraftVersionRef, next);
-    setRoomDraft(next);
-  };
+  const handleRoomDraftChange = useCallback((text: string) => {
+    if (!current()) return;
+    useMobileBotCollaboration.setState(s => s.roomDrafts[key]?.text === text ? s :
+      { roomDrafts: { ...s.roomDrafts, [key]: { text, roster: s.roomRoster(activeRoom) } } });
+  }, [activeRoom, current, key]);
 
-  const applyRetryResult = useCallback(
-    (
-      res: Awaited<ReturnType<typeof retryMobileBotRoomMessage>>,
-      ctx?: { originRoomId: string; originVersion: number },
-    ) => {
-      if (res.ok) return;
-      if ("legacyUnsupported" in res && res.legacyUnsupported) {
-        const canPrefill =
-          Boolean(res.fallbackPrompt) &&
-          (!ctx ||
-            canSafelyPrefillMobileRoomDraft({
-              versionRef: roomDraftVersionRef,
-              activeRoomIdRef,
-              originRoomId: ctx.originRoomId,
-              originVersion: ctx.originVersion,
-            }));
-        if (canPrefill && res.fallbackPrompt) {
-          roomDraftVersionRef.current += 1;
-          recordMobileRoomDraftText(roomDraftVersionRef, res.fallbackPrompt);
-          setRoomDraft(res.fallbackPrompt);
-        }
-        onError(res.message);
-        return;
-      }
-      if (!("deduplicated" in res && res.deduplicated)) {
-        onError(res.message);
-      }
-    },
-    [onError],
-  );
+  const applyRetryResult = useCallback((res: Awaited<ReturnType<typeof retryMobileBotRoomMessage>>) => {
+    if (res.ok || !current()) return;
+    if ("legacyUnsupported" in res && res.legacyUnsupported && res.fallbackPrompt &&
+        !draft?.text.trim() && useMobileBotCollaboration.getState().roomDrafts[key] === draft) {
+      handleRoomDraftChange(res.fallbackPrompt);
+    }
+    if (!("deduplicated" in res && res.deduplicated)) onError(res.message);
+  }, [current, draft, key, handleRoomDraftChange, onError]);
 
   const handleInPlaceRetry = useCallback(async (msg: BotRoomMessage, source: BotRoomRetrySource | null) => {
     const msgKey = msg.messageId || msg.id;
@@ -160,7 +187,7 @@ export const ExperimentalActiveRoomView = memo(function ExperimentalActiveRoomVi
       return;
     }
     const originRoomId = activeRoom.roomId;
-    const originVersion = roomDraftVersionRef.current;
+    if (!current()) return;
     setRetryingMsgId(msgKey);
     try {
       const res = await retryMobileBotRoomMessage(originRoomId, {
@@ -168,23 +195,24 @@ export const ExperimentalActiveRoomView = memo(function ExperimentalActiveRoomVi
         runId: source.runId,
         fallbackPrompt: source.promptText,
       });
-      applyRetryResult(res, { originRoomId, originVersion });
+      applyRetryResult(res);
     } finally {
       setRetryingMsgId((cur) => (cur === msgKey ? null : cur));
     }
-  }, [activeRoom.roomId, applyRetryResult, onError]);
+  }, [activeRoom.roomId, applyRetryResult, current, onError]);
 
   const handleOpenSwitchModel = useCallback((msg: BotRoomMessage, source: BotRoomRetrySource | null) => {
     if (!source) {
       onError("未找到对应的原提问，请重新发送");
       return;
     }
-    setSwitchTarget({ msgId: msg.messageId || msg.id, source });
+    if (!current()) return;
+    setSwitchTarget({ msgId: msg.messageId || msg.id, source, key });
     if (!assistantConfigMod.useAssistantConfig.getState?.()?.config && assistantConfigMod.loadConfig) {
       setLoadingModels(true);
       void assistantConfigMod.loadConfig().finally(() => setLoadingModels(false));
     }
-  }, [onError]);
+  }, [current, key, onError]);
 
   const modelChoices = useMemo(() => {
     const roomChatModel = (activeRoom as BotRoomRecord & { chatModel?: { executionMode?: "follow_main" | "cloud" | "acp"; providerId?: string; model?: string } }).chatModel;
@@ -197,10 +225,8 @@ export const ExperimentalActiveRoomView = memo(function ExperimentalActiveRoomVi
   }, [activeRoom, assistantConfig]);
 
   const handleSelectModelAndRetry = useCallback(async (choice: MobileModelSwitchChoice) => {
-    if (!switchTarget) return;
+    if (!switchTarget || switchTarget.key !== key || !current()) return;
     const { msgId, source } = switchTarget;
-    const originRoomId = activeRoom.roomId;
-    const originVersion = roomDraftVersionRef.current;
     setSwitchingModel(true);
     setRetryingMsgId(msgId);
     try {
@@ -211,14 +237,14 @@ export const ExperimentalActiveRoomView = memo(function ExperimentalActiveRoomVi
         configModels: assistantConfig?.models,
       });
       setSwitchTarget(null);
-      applyRetryResult(res, { originRoomId, originVersion });
+      applyRetryResult(res);
     } catch (err) {
-      onError((err as Error).message || "换模型重试失败");
+      if (current()) onError((err as Error).message || "换模型重试失败");
     } finally {
       setSwitchingModel(false);
       setRetryingMsgId((cur) => (cur === msgId ? null : cur));
     }
-  }, [activeRoom, applyRetryResult, assistantConfig?.models, onError, switchTarget]);
+  }, [activeRoom, applyRetryResult, assistantConfig?.models, current, key, onError, switchTarget]);
 
   const handleCopyFailedText = useCallback((msgId: string, text: string) => {
     if (!text) return;
@@ -235,21 +261,30 @@ export const ExperimentalActiveRoomView = memo(function ExperimentalActiveRoomVi
   );
 
   const handleSendRoom = async () => {
-    if (!roomDraft.trim()) return;
+    const state = useMobileBotCollaboration.getState();
     const targetRoomId = activeRoom.roomId;
-    const text = roomDraft.trim();
-    const sendVersion = ++roomDraftVersionRef.current;
-    recordMobileRoomDraftText(roomDraftVersionRef, "");
-    setRoomDraft("");
+    if (!focused || !draft?.text.trim() || !current() || state.roomDrafts[key] !== draft ||
+        state.roomSends[key] || state.sendingRoomId === targetRoomId) return;
+    if (draft.roster !== state.roomRoster(activeRoom)) {
+      onError("群成员已变更，草稿已保留。请确认后编辑或重新点选。");
+      return;
+    }
     try {
-      await sendMobileBotRoomMessage(targetRoomId, text);
+      await sendMobileBotRoomMessage(targetRoomId, draft.text, {
+        requireActiveRoom: true, roomDraftKey: key, visit, requestId: mobileRoomDraftRequestId(targetRoomId, draft),
+      });
+      // Only the exact revision that initiated this send can be consumed.
+      useMobileBotCollaboration.setState(s => {
+        if (s.roomDrafts[key] !== draft) return s;
+        const roomDrafts = { ...s.roomDrafts };
+        delete roomDrafts[key];
+        return { roomDrafts };
+      });
     } catch (err) {
-      if (activeRoomIdRef.current === targetRoomId && roomDraftVersionRef.current === sendVersion) {
-        roomDraftVersionRef.current += 1;
-        recordMobileRoomDraftText(roomDraftVersionRef, text);
-        setRoomDraft(text);
-      }
-      onError((err as Error).message || "发送失败");
+      if ((err as Error).message === BOT_ROOM_REQUEST_CANCELLED) {
+        useMobileBotCollaboration.setState(s => s.roomDrafts[key] !== draft ? s :
+          { roomDrafts: { ...s.roomDrafts, [key]: { ...draft, cancelled: true } } });
+      } else if (current()) onError((err as Error).message || "发送失败");
     }
   };
 
@@ -265,16 +300,34 @@ export const ExperimentalActiveRoomView = memo(function ExperimentalActiveRoomVi
             <Text testID="experimental-room-stopped-badge" style={{ fontSize: 11.5, fontFamily: fonts.bodySemi, color: p.warn }}>
               已停止{activeRoom.stoppedThroughSequence ? ` #${activeRoom.stoppedThroughSequence}` : ""}
             </Text>
-          ) : (
-            <Pressable accessibilityRole="button" accessibilityLabel="停止房间回复" onPress={() => void stopMobileBotRoom(activeRoom.roomId).catch((e) => onError((e as Error).message))}>
+          ) : activeRoom.busy && !sendingThisRoom && !removing ? (
+            <Pressable accessibilityRole="button" accessibilityLabel="停止房间回复" onPress={stop}>
               <Text style={{ fontSize: 12, color: p.muted }}>停止</Text>
             </Pressable>
-          )}
-          <Pressable onPress={() => void deleteMobileBotRoom(activeRoom.roomId).catch((e) => onError((e as Error).message))}>
-            <Text style={{ fontSize: 12, color: p.error }}>删除房间</Text>
+          ) : null}
+          <Pressable accessibilityRole="button" disabled={removing || sendingThisRoom} testID="experimental-room-delete" hitSlop={8}
+            onPress={() => { if (!sendingThisRoom && current() && sameOwner()) setConfirmRemoval(target); }}>
+            <Text style={{ fontSize: 12, color: removing || sendingThisRoom ? p.muted : p.error }}>
+              {removing ? "正在删除…" : activeRoom.kind === "direct" ? "删除私聊" : "删除房间"}
+            </Text>
           </Pressable>
         </View>
       </View>
+      {confirmRemoval === target && focused && !removing ? (
+        <View style={{ paddingHorizontal: padLeft, paddingVertical: 8, backgroundColor: p.surface2, gap: 6 }}>
+          <Text accessibilityRole="alert" style={{ color: p.ink }}>
+            确认删除「{label}」？该会话的全部记录和草稿将被删除，无法恢复。其他会话不受影响。
+          </Text>
+          <View style={{ flexDirection: "row", justifyContent: "flex-end", gap: 8 }}>
+            <Pressable accessibilityRole="button" testID="experimental-room-cancel-delete" style={styles.member} onPress={() => setConfirmRemoval(undefined)}>
+              <Text style={{ color: p.muted }}>取消</Text>
+            </Pressable>
+            <Pressable accessibilityRole="button" testID="experimental-room-confirm-delete" style={styles.member} onPress={() => void remove()}>
+              <Text style={{ color: p.error }}>确认删除</Text>
+            </Pressable>
+          </View>
+        </View>
+      ) : null}
       <ScrollView
         style={{ flex: 1 }}
         keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
@@ -351,6 +404,11 @@ export const ExperimentalActiveRoomView = memo(function ExperimentalActiveRoomVi
               {showSpeaker ? (
                 <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: m.role === "system" ? p.muted : p.accentText }}>{senderLabel}</Text>
               ) : null}
+              {m.role === "bot" && m.step === "read_project_progress" ? (
+                <Text testID={`experimental-room-step-${msgKey}`} style={{ color: p.muted, fontSize: 12 }}>
+                  已查阅项目进度
+                </Text>
+              ) : null}
               {renderMarkdown ? renderMarkdown(m.text) : (
                 <Text selectable style={{ color: p.ink, fontSize: 16 * scale, lineHeight: 24 * scale }}>{m.text}</Text>
               )}
@@ -383,9 +441,25 @@ export const ExperimentalActiveRoomView = memo(function ExperimentalActiveRoomVi
           );
         })}
       </ScrollView>
+      {draft?.cancelled && !sendingThisRoom && <Text accessibilityLiveRegion="polite" style={{ color: p.muted, paddingHorizontal: padLeft }}>{BOT_ROOM_REQUEST_CANCELLED}</Text>}
+      {groupMembers.length > 0 && !removing ? (
+        <ScrollView horizontal keyboardShouldPersistTaps="handled" showsHorizontalScrollIndicator={false}
+          style={{ flexGrow: 0 }} contentContainerStyle={{ paddingHorizontal: padLeft, gap: 8, paddingBottom: 6 }}>
+          {groupMembers.map(bot => (
+            <Pressable key={bot.projectId} testID={`experimental-room-mention-${bot.projectId}`}
+              accessibilityRole="button" accessibilityLabel={`点名${bot.name} · ${bot.projectId}`}
+              style={[styles.member, { backgroundColor: p.surface2 }]}
+              onPress={() => handleRoomDraftChange(appendBotRoomMention(roomDraft, bot.projectId))}>
+              <Text style={{ color: p.ink }}>@{bot.name}</Text>
+              <Text style={{ fontSize: 12, color: p.muted }}>{bot.projectId}</Text>
+            </Pressable>
+          ))}
+        </ScrollView>
+      ) : null}
       <View style={[styles.roomComposer, { marginHorizontal: padLeft, marginBottom: composerBottomMargin, backgroundColor: p.surface, borderColor: p.divider }]}>
         <TextInput
           testID="experimental-room-input"
+          editable={!removing}
           value={roomDraft}
           onChangeText={handleRoomDraftChange}
           multiline
@@ -394,8 +468,10 @@ export const ExperimentalActiveRoomView = memo(function ExperimentalActiveRoomVi
           placeholderTextColor={p.faint}
           style={{ flex: 1, minWidth: 0, color: p.ink, fontSize: 16 * scale, lineHeight: 24 * scale, maxHeight: Math.min(maxComposerInputHeight, Math.round(24 * scale * 6)), paddingVertical: 6 }}
         />
-        {sendingThisRoom ? (
-          <Pressable testID="experimental-room-composer-stop-btn" accessibilityRole="button" accessibilityLabel="停止房间回复" hitSlop={4} onPress={() => void stopMobileBotRoom(activeRoom.roomId).catch((e) => onError((e as Error).message || "停止失败"))} style={[styles.sendCircle, { backgroundColor: p.errorContainer }]}>
+        {removing || flight?.terminal ? <Text accessibilityLiveRegion="polite" style={{ color: p.muted, fontSize: 12 }}>
+          {removing ? "删除中，暂不可编辑" : "等待消息确认…"}
+        </Text> : sendingThisRoom ? (
+          <Pressable testID="experimental-room-composer-stop-btn" accessibilityRole="button" accessibilityLabel="停止房间回复" hitSlop={4} onPress={stop} style={[styles.sendCircle, { backgroundColor: p.errorContainer }]}>
             <MaterialCommunityIcons name="stop" size={16} color={p.error} />
           </Pressable>
         ) : (
@@ -405,7 +481,7 @@ export const ExperimentalActiveRoomView = memo(function ExperimentalActiveRoomVi
         )}
       </View>
       <MobileSwitchModelRetrySheet
-        visible={switchTarget !== null}
+        visible={switchTarget?.key === key}
         palette={p}
         choices={modelChoices}
         loading={loadingModels}
@@ -420,6 +496,7 @@ export const ExperimentalActiveRoomView = memo(function ExperimentalActiveRoomVi
 });
 
 const styles = StyleSheet.create({
+  member: { flexDirection: "row", gap: 6, alignItems: "center", minHeight: 44, paddingHorizontal: 10, borderRadius: 14 },
   roomBanner: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingVertical: 6, borderBottomWidth: StyleSheet.hairlineWidth },
   roomUserBubble: { alignSelf: "flex-end", maxWidth: "78%", borderRadius: 20, borderBottomRightRadius: 6, paddingHorizontal: 14, paddingVertical: 9 },
   roomFramelessReply: { alignSelf: "stretch", paddingHorizontal: 2, gap: 4 },

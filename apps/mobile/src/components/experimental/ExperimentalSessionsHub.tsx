@@ -16,7 +16,7 @@ import { useIsFocused, useLocalSearchParams } from "expo-router";
 import { mobileRouter as router } from "../../lib/routerReadiness";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useQueryClient } from "@tanstack/react-query";
-import type { Agent, Device } from "@herdr-pocket/protocol";
+import type { Agent, AgentSearchTarget, Device } from "@herdr-pocket/protocol";
 import { ConnectionBanner, SpaceBadge } from "../agents";
 import { CreateAgentSheet, type CreateTarget } from "../CreateAgentSheet";
 import { HostMetricsSheet } from "../HostMetricsSheet";
@@ -50,15 +50,15 @@ import {
   type NeedsYouItem,
 } from "../../lib/mobileBotCollaborationClient";
 import { loadMobileProjectBotOverview } from "../../lib/mobileProjectBotClient";
-import { buildMobileSpaceDeletePayload, resolveAuthoritativeSpaceId, type MobileSpaceDeletePayload, type SpaceInfoLike } from "../../lib/mobileSpaceDelete";
+import { buildMobileSpaceDeletePayload, createMobileCloseScope, describeMobileSpaceCloseBody, getMobileSpaceClosingVersion, getObservedMobileSpaceFilter, isMobileAgentHiddenBySpaceClose, mobileSpacesCacheSig, observeMobileSpaceFilter, resolveAuthoritativeSpaceId, resolveMobileAgentSpace, runNonBlockingMobileSpaceDelete, shouldClearMobileSpaceFilterOnConfirm, subscribeMobileSpaceClosing, type MobileSpaceDeletePayload, type SpaceInfoLike } from "../../lib/mobileSpaceDelete";
 import { buildMobileProjectDirectory, partitionSessionsTriageCore } from "../../lib/mobileProjectLocator";
 import { call, pingNow } from "../../lib/relay";
 import { allAgents, useLive, useSettings } from "../../lib/store";
+import { usePhoneProjectFilter } from "../../lib/mobilePhoneSessionActivity";
 import { useKeyboardState } from "../../lib/useKeyboardState";
 import { POCKET_MOTION_MS, resolveMotionDuration, useReducedMotionFlag } from "../../theme/pocketMotion";
 import { usePalette } from "../../theme/theme";
 import { fonts, radius, space } from "../../theme/tokens";
-
 const NO_SPACE = "__none__";
 const recentTs = (a: Agent) => a.statusSince ?? a.updatedAt;
 const noopSub = () => () => {};
@@ -114,7 +114,7 @@ export function ExperimentalSessionsHub() {
   const [searching, setSearching] = useState(false);
   const [query, setQuery] = useState("");
   const [scopeSheetOpen, setScopeSheetOpen] = useState(false);
-  const [projectFilter, setProjectFilter] = useState<string | null>(null);
+  const [projectFilter, setProjectFilter] = usePhoneProjectFilter();
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [create, setCreate] = useState<CreateTarget | null>(null);
@@ -123,8 +123,7 @@ export function ExperimentalSessionsHub() {
   const [metricsHost, setMetricsHost] = useState<Device | null>(null);
   const [toolsHost, setToolsHost] = useState<Device | null>(null);
   const [remoteHost, setRemoteHost] = useState<Device | null>(null);
-  const [deleteSpaceTarget, setDeleteSpaceTarget] = useState<{ host: string; spaceId?: string; name: string; count: number } | null>(null);
-  const [deletingSpace, setDeletingSpace] = useState(false);
+  const [deleteSpaceTarget, setDeleteSpaceTarget] = useState<{ host: string; hostName?: string; spaceId?: string; name: string; count: number; expectedAgentKeys?: readonly string[] } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   useEffect(() => {
@@ -181,14 +180,15 @@ export function ExperimentalSessionsHub() {
     ]).start();
   }, [AnimatedApi, hostFilter, reducedMotion, titleFade, titleShift]);
   const isOnline = useCallback((a: Agent) => devices[a.deviceId]?.online ?? false, [devices]);
-  const all = useMemo(() => allAgents(agentsByHost).filter((a) => showShells || !a.isShell), [agentsByHost, showShells]);
+  const closingSpaceVer = (() => { const scope = useMemo(() => createMobileCloseScope("experimental", qc), [qc]); observeMobileSpaceFilter(scope, projectFilter, hostFilter); const ver = useSyncExternalStore(subscribeMobileSpaceClosing, getMobileSpaceClosingVersion, getMobileSpaceClosingVersion); return `${scope}:${ver}:${mobileSpacesCacheSig(hosts, (id) => qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", id])?.spaces)}`; })();
+  const all = useMemo(() => allAgents(agentsByHost).filter((a) => { if (!showShells && a.isShell) return false; const cached = qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", a.deviceId]); const spName = resolveMobileAgentSpace(a, cached?.spaces); return !spName || !isMobileAgentHiddenBySpaceClose(a, spName, resolveAuthoritativeSpaceId(cached?.spaces, spName), closingSpaceVer); }), [agentsByHost, closingSpaceVer, qc, showShells]);
   const hostScoped = useMemo(() => all.filter((a) => !hostFilter || a.deviceId === hostFilter), [all, hostFilter]);
-  const projectDirectory = useMemo(() => buildMobileProjectDirectory(hostScoped, devices, isOnline), [devices, hostScoped, isOnline]);
+  const projectDirectory = useMemo(() => buildMobileProjectDirectory(hostScoped, devices, isOnline, (a) => resolveMobileAgentSpace(a, qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", a.deviceId])?.spaces)), [closingSpaceVer, devices, hostScoped, isOnline, qc]);
   const activeProject = useMemo(
     () => (projectFilter && projectDirectory.some((proj) => proj.name === projectFilter) ? projectFilter : null),
     [projectDirectory, projectFilter],
   );
-  const scoped = useMemo(() => (!activeProject ? hostScoped : hostScoped.filter((a) => agentSpace(a) === activeProject)), [activeProject, hostScoped]);
+  const scoped = useMemo(() => (!activeProject ? hostScoped : hostScoped.filter((a) => resolveMobileAgentSpace(a, qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", a.deviceId])?.spaces) === activeProject)), [activeProject, closingSpaceVer, hostScoped, qc]);
   const allTriage = useMemo(() => partitionSessionsTriage(all, isOnline), [all, isOnline]);
   const scopedTriage = useMemo(() => partitionSessionsTriage(scoped, isOnline), [scoped, isOnline]);
   // Never silently narrow urgent `需要你` items when filtering by a single host.
@@ -208,20 +208,20 @@ export function ExperimentalSessionsHub() {
     if (grouping !== "space") return null;
     const map = new Map<string, { foldKey: string; hostId: string; spaceName: string | null; items: Agent[] }>();
     for (const a of triage.rest) {
-      const sp = agentSpace(a) ?? NO_SPACE;
+      const sp = resolveMobileAgentSpace(a, qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", a.deviceId])?.spaces) ?? NO_SPACE;
       const key = `space:${a.deviceId}:${sp}`;
       const existing = map.get(key);
       if (existing) existing.items.push(a);
       else map.set(key, { foldKey: key, hostId: a.deviceId, spaceName: sp === NO_SPACE ? null : sp, items: [a] });
     }
     return [...map.values()].sort((x, y) => Number(x.spaceName === null) - Number(y.spaceName === null) || recentTs(y.items[0]!) - recentTs(x.items[0]!));
-  }, [grouping, triage.rest]);
+  }, [closingSpaceVer, grouping, qc, triage.rest]);
 
   const q = query.trim();
   const smartSearch = useMobileSmartSearch({ query, agents: scoped, devices, hosts, hostFilter, activeSpace: null, statusFilter: null, isOnline });
 
-  const openSession = useCallback((agent: Agent) => {
-    openAgentGuarded(router, { key: agent.key, tab: !canUseMobileChatUi(agent) ? "terminal" : defaultAgentMode });
+  const openSession = useCallback((agent: Agent, search?: AgentSearchTarget) => {
+    openAgentGuarded(router, { key: agent.key, tab: !canUseMobileChatUi(agent) ? "terminal" : search ? "chat" : defaultAgentMode, search });
   }, [defaultAgentMode]);
 
   const openSessionTerminal = useCallback((agent: Agent) => {
@@ -229,25 +229,20 @@ export function ExperimentalSessionsHub() {
   }, []);
 
   const copySessionPath = useCallback((agent: Agent) => {
-    if (!agent.cwd) {
-      setToast("该会话未记录目录路径");
-      return;
-    }
+    if (!agent.cwd) { setToast("该会话未记录目录路径"); return; }
     const targetPath = agent.cwd;
-    void import("expo-clipboard")
-      .then((clip) => clip.setStringAsync(targetPath))
-      .then(() => setToast("路径已复制"))
-      .catch(() => setToast("复制路径失败"));
+    void import("expo-clipboard").then((clip) => clip.setStringAsync(targetPath)).then(() => setToast("路径已复制")).catch(() => setToast("复制路径失败"));
   }, []);
 
   const toggleFold = useCallback((key: string) => {
     setSettings({ foldedGroups: foldedGroups.includes(key) ? foldedGroups.filter((k) => k !== key) : [...foldedGroups, key] });
   }, [foldedGroups, setSettings]);
 
-  const requestDeleteSpace = useCallback((hostId: string, spaceName: string, count: number) => {
-    const cached = qc.getQueryData<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", hostId]);
-    setDeleteSpaceTarget({ host: hostId, spaceId: resolveAuthoritativeSpaceId(cached?.spaces, spaceName), name: spaceName, count });
-  }, [qc]);
+  const requestDeleteSpace = useCallback((hostId: string, spaceName: string, _count?: number) => {
+    const spaces = qc.getQueryData<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", hostId])?.spaces;
+    const catId = resolveAuthoritativeSpaceId(spaces, spaceName);
+    const matched = allAgents(agentsByHost).filter((a) => a.deviceId === hostId && resolveMobileAgentSpace(a, spaces) === spaceName && !isMobileAgentHiddenBySpaceClose(a, spaceName, catId, closingSpaceVer));
+    setDeleteSpaceTarget({ host: hostId, hostName: devices[hostId]?.name, spaceId: resolveAuthoritativeSpaceId(spaces, spaceName, matched), name: spaceName, count: matched.length, expectedAgentKeys: matched.map((a) => a.key) }); }, [agentsByHost, closingSpaceVer, devices, qc]);
 
   const onRefresh = useCallback(() => {
     setRefreshing(true);
@@ -627,7 +622,7 @@ export function ExperimentalSessionsHub() {
           padLeft={padLeft} padRight={padRight} bottomPad={bottomBoundary.listTailPadding} viewportBottomInset={bottomBoundary.listViewportBottomInset}
           onSelectSpace={(_sp, deviceId) => { Keyboard.dismiss(); setSettings({ hostFilter: deviceId }); setQuery(""); setSearching(false); }}
           onOpenAgent={openSession} onOpenMessageAgent={openSession}
-          onArchivedHit={(hit) => { Keyboard.dismiss(); setToast(`历史会话「${hit.title || hit.sessionKey}」当前未在运行中`); }}
+          onArchivedHit={(hit, reason) => { Keyboard.dismiss(); setToast(reason ?? `历史会话「${hit.title || hit.sessionKey}」当前未在运行中`); }}
         />
       ) : (
         <View style={{ flex: 1, position: "relative", marginBottom: bottomBoundary.listViewportBottomInset }}>
@@ -760,25 +755,31 @@ export function ExperimentalSessionsHub() {
 
       <PocketDialog
         visible={Boolean(deleteSpaceTarget)}
-        onDismiss={() => { if (!deletingSpace) setDeleteSpaceTarget(null); }}
+        onDismiss={() => setDeleteSpaceTarget(null)}
         title={deleteSpaceTarget ? `关闭空间「${deleteSpaceTarget.name}」？` : ""}
-        body={deleteSpaceTarget ? `将关闭该空间并结束其中 ${deleteSpaceTarget.count} 个终端/Agent，磁盘文件不会删除。` : undefined}
+        body={deleteSpaceTarget ? describeMobileSpaceCloseBody(deleteSpaceTarget.count, hosts.length > 1 ? deleteSpaceTarget.hostName : undefined) : undefined}
         actions={[
-          { label: "取消", tone: "ghost", disabled: deletingSpace, onPress: () => setDeleteSpaceTarget(null) },
+          { label: "取消", tone: "ghost", onPress: () => setDeleteSpaceTarget(null) },
           {
             label: "关闭空间",
             tone: "danger",
-            loading: deletingSpace,
             onPress: () => {
               const tgt = deleteSpaceTarget;
-              if (!tgt || deletingSpace) return;
-              setDeletingSpace(true);
-              void call(tgt.host, "space.delete", buildSpaceDeleteParams(tgt.name, tgt.spaceId))
-                .then(() => { setDeleteSpaceTarget(null); qc.invalidateQueries({ queryKey: ["spaces.list", tgt.host] }); pingNow(); setToast(`已关闭空间「${tgt.name}」`); })
-                .catch((e) => setToast((e as Error).message || "关闭空间失败"))
-                .finally(() => setDeletingSpace(false));
-            },
-          },
+              if (!tgt) return;
+              void runNonBlockingMobileSpaceDelete({
+                target: tgt,
+                scopeToken: closingSpaceVer,
+                hostAgents: allAgents(agentsByHost).filter((a) => a.deviceId === tgt.host), agentKeys: allAgents(agentsByHost).filter((a) => a.deviceId === tgt.host && resolveMobileAgentSpace(a, qc.getQueryData<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", tgt.host])?.spaces) === tgt.name).map((a) => a.key),
+                expectedAgentKeys: tgt.expectedAgentKeys,
+                getCurrentSpaces: () => qc.getQueryData<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", tgt.host])?.spaces,
+                callRpc: (h, method, params) => call(h, method as never, params as never),
+                dismissDialog: () => setDeleteSpaceTarget(null),
+                onConfirmed: ({ hasSuccessor }) => { if (shouldClearMobileSpaceFilterOnConfirm(closingSpaceVer, tgt.host, tgt.name, hasSuccessor)) setProjectFilter(null); },
+                onSpacesVerified: (spaces) => { qc.setQueryData?.(["spaces.list", tgt.host], (prev: { spaces?: readonly SpaceInfoLike[] } | undefined) => ({ ...(prev && typeof prev === "object" ? prev : {}), spaces })); },
+                onRefresh: () => { qc.invalidateQueries({ queryKey: ["spaces.list", tgt.host] }); pingNow(); },
+                onToast: setToast,
+              });
+            }, },
         ]}
       />
       <PocketToast visible={Boolean(toast)} message={toast} onDismiss={() => setToast(null)} bottom={bottomBoundary.toastBottomOffset} />

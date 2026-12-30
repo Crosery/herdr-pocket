@@ -60,7 +60,7 @@ export default function DisplaySettingsScreen() {
       >
         <SectionHeader title="字体与对话" />
         <Card style={{ paddingVertical: space.xs }}>
-          <Row icon="format-size" title="对话字号" sub="聊天和会话里的文字大小">
+          <Row icon="format-size" title="对话字号" sub={`聊天和会话里的文字大小 · ${Math.round(textScale * 100)}%`}>
             <View accessibilityRole="radiogroup" style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: width < 360 ? space.sm : space.md, paddingTop: space.md }}>
               {SCALES.map((x) => {
                 const on = textScale === x.value;

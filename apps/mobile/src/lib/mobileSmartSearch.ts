@@ -8,7 +8,7 @@
  * Pinyin initial matcher, snippet extractor, merger, and generation-fenced deep search
  * controller runs identically on mobile and in deterministic Node unit/stress suites.
  */
-import type { Agent, AgentStatus, Device, RpcResult } from "@herdr-pocket/protocol";
+import type { Agent, AgentSearchHit, AgentStatus, Device, RpcResult } from "@herdr-pocket/protocol";
 import { agentSpace, agentTitle } from "./format";
 
 // ---------------------------------------------------------------------------
@@ -964,6 +964,7 @@ export function splitHighlightSegments(text: string, positions: readonly number[
 export interface MatchedSnippet {
   snippet: string;
   positions: number[];
+  snippetOrigin?: number;
 }
 
 function snapStartSafe(text: string, index: number): number {
@@ -1187,7 +1188,7 @@ export function extractMatchedSnippet(
     .filter((pos) => pos >= 0 && pos < snippet.length)
     .sort((a, b) => a - b);
 
-  return { snippet, positions: mappedPositions };
+  return { snippet, positions: mappedPositions, snippetOrigin: winStart - prefix.length };
 }
 
 export function highlightPositionsForQuery(
@@ -1253,20 +1254,14 @@ export interface CachedMobileSessionEntry {
 
 export type MobileMessageHitSource = "cache" | "live_rg" | "uniflo";
 
-export interface MobileMessageSearchHit {
+export interface MobileMessageSearchHit extends AgentSearchHit {
   id: string;
-  sessionKey: string;
-  agentKey?: string;
-  deviceId: string;
   deviceName?: string;
   harness: string;
   title: string;
   titlePositions: number[];
   spaceName?: string | null;
   cwd?: string;
-  eventId?: string;
-  eventKind?: string;
-  snippet: string;
   snippetPositions: number[];
   ts?: number;
   score: number;
@@ -1447,7 +1442,7 @@ export function searchCachedMobileConversations(
       const weightedScore = Math.round(totalTokenScore * eventKindWeight(ev.kind) * 100) / 100;
       const eventId = ev.id && ev.id.trim() ? ev.id.trim() : undefined;
       results.push({
-        id: `cache:${entry.sessionKey}:${eventId ?? idx}`,
+        id: `cache:${entry.deviceId}:${entry.sessionKey}:${eventId ?? idx}`,
         sessionKey: entry.sessionKey,
         agentKey: entry.agentKey,
         deviceId: entry.deviceId,
@@ -1461,6 +1456,7 @@ export function searchCachedMobileConversations(
         eventKind: ev.kind,
         snippet: extracted.snippet,
         snippetPositions: extracted.positions,
+        snippetOrigin: extracted.snippetOrigin,
         ts: ev.ts,
         score: weightedScore,
         source: "cache",
@@ -1600,7 +1596,7 @@ export function mergeMobileMessageHits(
       eventId: r.eventId,
       eventKind: r.eventKind,
       snippet,
-      snippetPositions: query ? highlightPositionsForQuery(snippet, query, { proseMode: true }) : [],
+      snippetPositions: query ? highlightPositionsForQuery(snippet, query, { proseMode: true, allowedFilters: ["chat"] }) : [],
       ts: r.ts,
       score: r.score,
       source: r.source,
@@ -1633,7 +1629,7 @@ export function mergeMobileMessageHits(
           dupIdx = existing.idx;
           break;
         }
-        if (snippetsOverlap(existing.norm, candNorm)) {
+        if ((!cand.eventId || !existing.eventId) && snippetsOverlap(existing.norm, candNorm)) {
           dupIdx = existing.idx;
           break;
         }
@@ -1646,6 +1642,8 @@ export function mergeMobileMessageHits(
       kept[dupIdx] = {
         ...prev,
         agentKey: prev.agentKey ?? cand.agentKey,
+        eventId: prev.eventId ?? cand.eventId,
+        eventKind: prev.eventKind ?? cand.eventKind,
         spaceName: prev.spaceName ?? cand.spaceName ?? null,
         deviceName: prev.deviceName ?? cand.deviceName,
         ts: prev.ts ?? cand.ts,

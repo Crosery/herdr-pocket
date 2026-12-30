@@ -230,6 +230,15 @@ export function createMobilePageTracker(
     const next = buildContext(b.l1, b.l2, top ? top.surface : b.l3);
 
     if (active && active.pagePath === next.pagePath) {
+      if (explicitMeta?.forceRecord === true) {
+        emit("ui.page", "page.reenter", {
+          ...explicitMeta,
+          l1: next.l1,
+          ...(next.l2 ? { l2: next.l2 } : {}),
+          ...(next.l3 ? { l3: next.l3 } : {}),
+          pagePath: next.pagePath,
+        });
+      }
       return { ...active };
     }
 
@@ -278,7 +287,11 @@ export function createMobilePageTracker(
       const clean = sanitizeSegment(surface, MAX_L3_LEN);
       if (!clean) return getCurrent();
       if (l3Stack.length >= MAX_L3_STACK) {
-        l3Stack.shift();
+        const dropped = l3Stack.shift();
+        emit("ui.page", "page.l3_stack_overflow", {
+          evictedSurface: dropped?.surface,
+          maxDepth: MAX_L3_STACK,
+        });
       }
       l3Stack.push({ surface: clean, meta });
       return reconcile(meta);
@@ -313,4 +326,46 @@ export function createMobilePageTracker(
       enteredAt = 0;
     },
   };
+}
+
+let mobileCorrSeq = 0;
+
+export function createMobileTelemetryCorrId(prefix = "mc"): string {
+  mobileCorrSeq += 1;
+  const rand = Math.floor(Math.random() * 0xffff)
+    .toString(36)
+    .padStart(3, "0");
+  return `${prefix.replace(/[^a-z0-9_-]/gi, "").slice(0, 6) || "mc"}_${mobileCorrSeq.toString(36)}_${rand}`;
+}
+
+/** Emits a privacy-safe anonymous UI/state transition event on native mobile (zero content/paths/secrets). */
+export function recordMobileUiTransition(
+  emit: MobilePageEmit,
+  ev: {
+    domain: string;
+    action: string;
+    trigger: "user_touch" | "user_key" | "auto" | "remount" | "stream" | "system";
+    outcome?: "ok" | "fail" | "cancel" | "triggered";
+    prevState?: string | boolean;
+    nextState?: string | boolean;
+    blockKind?: string;
+    surface?: string;
+    reasonCode?: string;
+    corrId?: string;
+  },
+): string {
+  const corrId = ev.corrId?.replace(/[^a-zA-Z0-9_.:-]/g, "_").slice(0, 32) || createMobileTelemetryCorrId("mt");
+  const domain = sanitizeSegment(ev.domain, 24)?.replace(/[^a-zA-Z0-9_.-]/g, "_") || "ui";
+  const action = sanitizeSegment(ev.action, 40)?.replace(/[^a-zA-Z0-9_.-]/g, "_") || "transition";
+  emit(`ui.${domain}`, action, {
+    trigger: ev.trigger,
+    outcome: ev.outcome ?? "ok",
+    corrId,
+    ...(ev.prevState !== undefined ? { prevState: typeof ev.prevState === "boolean" ? ev.prevState : sanitizeSegment(ev.prevState, 24) } : {}),
+    ...(ev.nextState !== undefined ? { nextState: typeof ev.nextState === "boolean" ? ev.nextState : sanitizeSegment(ev.nextState, 24) } : {}),
+    ...(ev.blockKind ? { blockKind: sanitizeSegment(ev.blockKind, 24) } : {}),
+    ...(ev.surface ? { surface: sanitizeSegment(ev.surface, 24) } : {}),
+    ...(ev.reasonCode ? { reasonCode: sanitizeSegment(ev.reasonCode, 32) } : {}),
+  });
+  return corrId;
 }

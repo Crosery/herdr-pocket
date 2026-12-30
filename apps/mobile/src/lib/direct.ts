@@ -16,17 +16,10 @@ import {
   formatDirectRouteLabel,
   isProxyHairpinEvictReason,
   portalFrameAckBudgetMs,
-  sanitizeDirectEndpoints,
-  utf8Decode,
-  type DirectAead,
-  type DirectOffer,
-  type DirectTransportRouteKind,
-  type RpcError,
-  type RpcMethod,
-  type StreamKind,
-  type TransportTraffic,
-  type WebRtcProxyHairpinReason,
-  type WebRtcProxyHairpinVerdict,
+  sanitizeDirectEndpoints, utf8Decode,
+  type DirectAead, type DirectEndpoint, type DirectOffer, type DirectTransportRouteKind,
+  type RpcError, type RpcMethod, type StreamKind, type TransportTraffic,
+  type WebRtcProxyHairpinReason, type WebRtcProxyHairpinVerdict,
 } from "@herdr-pocket/protocol";
 import type { MobileRtc, MobileRtcIceStats } from "./mobileRtc";
 import {
@@ -39,7 +32,7 @@ import {
 } from "./mobileRtcFileTransfer.ts";
 import { decodeMobileRelayBinaryPackets } from "./mobileRelayBinaryPortal.ts";
 import { shouldDeferMobileWsLongRpcEviction } from "./mobilePortalFastStart.ts";
-import { computeMobileNetworkFingerprint, detectMobileNetworkTopology, enforceMobileRoutePreferenceOnActiveLink, evictMobileDirectLinkForBypass, mobileRouteKey, mobileRouteMemory, registerActiveMobileDirectLink, unregisterActiveMobileDirectLink } from "./routeMemory.ts";
+import { buildMobileDirectDialQueue, computeMobileNetworkFingerprint, createMobileLanGraceLatch, detectMobileNetworkTopology, enforceMobileRoutePreferenceOnActiveLink, evictMobileDirectLinkForBypass, mobileRouteKey, mobileRouteMemory, registerActiveMobileDirectLink, unregisterActiveMobileDirectLink } from "./routeMemory.ts";
 export { enforceMobileRoutePreferenceOnActiveLink, evictMobileDirectLinkForBypass };
 
 export const DIRECT_AEAD_KEY_BYTES = 32;
@@ -689,45 +682,58 @@ export class DirectLink {
     }
     let key: Uint8Array;
     try { key = fromBase64(offer.key); if (key.byteLength !== 32) return Promise.reject(new DirectError("offline", "直连密钥无效")); } catch { return Promise.reject(new DirectError("offline", "直连密钥无效")); }
+    const { queue: dialQueue, firstBatchLanCount } = buildMobileDirectDialQueue(endpoints, routePref);
     const dialStartedAt = Date.now();
     return new Promise((resolve, reject) => {
-      let left = endpoints.length, done = false;
-      const tries: WebSocket[] = [];
+      type MobileDialWin = { addr: string; port: number; endpointKind: DirectEndpoint["kind"]; ws: WebSocket; cipher: DirectCipher };
+      let left = dialQueue.length, done = false;
+      const tries: WebSocket[] = [], staggerTimers: Array<ReturnType<typeof setTimeout>> = [];
       const closeSilently = (w: WebSocket) => { w.onopen = w.onmessage = w.onerror = w.onclose = null; try { w.close(); } catch { /* ignore */ } };
       if (!left) return reject(new DirectError("offline", "这台电脑没有可用的地址"));
-      const finish = () => { done = true; clearTimeout(timer); signal?.removeEventListener("abort", cancel); };
+      const latch = createMobileLanGraceLatch<MobileDialWin>(firstBatchLanCount, routePref === "auto", undefined, (w) => w.ws.readyState === (WebSocket.OPEN ?? 1));
+      const finish = () => { done = true; clearTimeout(timer); for (const st of staggerTimers) clearTimeout(st); staggerTimers.length = 0; latch.cancel((w) => closeSilently(w.ws)); signal?.removeEventListener("abort", cancel); };
       const cancel = () => { if (done) return; finish(); for (const w of tries) closeSilently(w); reject(new DirectError("timeout", "直连没有接通")); };
       const timer = setTimeout(cancel, DIAL_MS);
       if (signal?.aborted) return cancel();
       signal?.addEventListener("abort", cancel, {once: true});
-      const give = (why: string) => { if (--left > 0 || done) return; finish(); reject(new DirectError("offline", why)); };
-      for (const ep of endpoints) {
-        const addr = ep.host, epPort = ep.port, host = formatDirectWsHost(addr);
-        const wsUrl = `ws://${host}:${epPort}${DIRECT_PATH}?ticket=${encodeURIComponent(offer.ticket)}`;
+      const commitWin = (w: MobileDialWin) => {
+        if (done) { closeSilently(w.ws); return; }
+        finish(); w.ws.onerror = w.ws.onclose = null; for (const sock of tries) if (sock !== w.ws) closeSilently(sock);
+        mobileRouteMemory.recordSuccess(to, fingerprint, mobileRouteKey({ host: w.addr, port: w.port, kind: w.endpointKind }), Math.max(1, Date.now() - dialStartedAt));
+        resolve(new DirectLink(to, handlers, w));
+      };
+      const give = (why: string) => { if (--left > 0 || done) return; if (latch.flushIfAllDone(commitWin, (l) => closeSilently(l.ws))) return; finish(); reject(new DirectError("offline", why)); };
+      const dialOne = (item: (typeof dialQueue)[number]) => {
+        if (done) return;
+        const { ep, inFirst, lane } = item, addr = ep.host, epPort = ep.port, host = formatDirectWsHost(addr), wsUrl = `ws://${host}:${epPort}${DIRECT_PATH}?ticket=${encodeURIComponent(offer.ticket)}`;
         let ws: WebSocket;
         try {
           if (!host || /[\s/\\?#%]/.test(host)) throw new Error("invalid direct host");
           const parsed = new URL(wsUrl);
           if (parsed.protocol !== "ws:" || (parsed.port ? Number(parsed.port) : 80) !== epPort) throw new Error("invalid direct url");
           ws = new WebSocket(wsUrl);
-        } catch { give("直连地址无效"); continue; }
+        } catch { if (lane === "lan" && inFirst) latch.onLanSettled(commitWin, (l) => closeSilently(l.ws)); give("直连地址无效"); return; }
         ws.binaryType = "arraybuffer"; tries.push(ws);
         const cipher = new DirectCipher(aead, key, DIRECT_FROM_PHONE);
-        let failed = false;
-        const fail = (why: string) => { if (failed) return; failed = true; mobileRouteMemory.recordFailure(to, fingerprint, mobileRouteKey(ep)); closeSilently(ws); give(why); };
+        let settledOne = false;
+        const fail = (why: string) => { if (settledOne) return; settledOne = true; mobileRouteMemory.recordFailure(to, fingerprint, mobileRouteKey(ep)); closeSilently(ws); if (lane === "lan" && inFirst) latch.onLanSettled(commitWin, (l) => closeSilently(l.ws)); give(why); };
         ws.onmessage = (ev) => {
-          if (done || failed) return;
+          if (done || settledOne) return;
           handlers.traffic?.add(classifyDirectAddr(addr, ep.kind).kind, "rx", ev.data);
           let f: Frame | null = null;
           try { const text = typeof ev.data === "string" || !ev.data ? null : cipher.open(new Uint8Array(ev.data as ArrayBuffer)); f = text === null ? null : (JSON.parse(text) as Frame); } catch { f = null; }
           if (f?.type === "welcome" && f.device !== to) { finish(); for (const w of tries) closeSilently(w); return reject(new DirectError("forbidden", "对方不是这台电脑")); }
           if (f?.type !== "welcome") return fail("对方不是这台电脑");
-          finish(); for (const w of tries) if (w !== ws) closeSilently(w);
-          mobileRouteMemory.recordSuccess(to, fingerprint, mobileRouteKey(ep), Math.max(1, Date.now() - dialStartedAt));
-          resolve(new DirectLink(to, handlers, {addr, port: epPort, endpointKind: ep.kind, ws, cipher}));
+          settledOne = true; ws.onopen = ws.onmessage = null;
+          const cand: MobileDialWin = { addr, port: epPort, endpointKind: ep.kind, ws, cipher };
+          const onDrop = () => { if (!done && latch.onDeferredDropped(cand, commitWin, (l) => closeSilently(l.ws))) { mobileRouteMemory.recordFailure(to, fingerprint, mobileRouteKey(ep)); give("连不上"); } };
+          ws.onerror = onDrop; ws.onclose = onDrop;
+          const outcome = latch.onCandidateWon(lane, cand, commitWin, (l) => closeSilently(l.ws));
+          if (outcome === "closed") give("连不上");
         };
         ws.onerror = () => fail("连不上"); ws.onclose = () => fail("连不上");
-      }
+      };
+      for (const item of dialQueue) { if (item.delayMs <= 0) dialOne(item); else staggerTimers.push(setTimeout(() => dialOne(item), item.delayMs)); }
     });
   }
 

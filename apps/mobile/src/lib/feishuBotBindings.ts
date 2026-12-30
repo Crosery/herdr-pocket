@@ -119,8 +119,8 @@ export async function reqMobileFeishu<T>(path: string, method: "GET" | "POST" | 
       headers: { accept: "application/json", ...(body !== undefined ? { "content-type": "application/json" } : {}), ...(token ? { authorization: `Bearer ${token}` } : {}) },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     });
-    const data = (await res.json().catch(() => null)) as (T & { error?: { message?: string } | string; message?: string }) | null;
-    if (!res.ok || !data) throw new Error((typeof data?.error === "object" && data.error?.message) || (typeof data?.error === "string" && data.error) || (typeof data?.message === "string" && data.message.trim()) || `请求失败（HTTP ${res.status}）`);
+    const data = (await res.json().catch(() => null)) as (T & { ok?: unknown; error?: { message?: string } | string; message?: string }) | null;
+    if (!res.ok || !data || data.ok === false) throw new Error((typeof data?.error === "object" && data.error?.message) || (typeof data?.error === "string" && data.error) || (typeof data?.message === "string" && data.message.trim()) || `请求失败（HTTP ${res.status}）`);
     return data;
   } finally { clearTimeout(timer); opts.signal?.removeEventListener("abort", onAbort); }
 }
@@ -180,12 +180,117 @@ export async function revokeMobileFeishuBotBinding(bindingId: string, opts: Mobi
   demoRoomPolicies = demoRoomPolicies.filter((p) => p.bindingId !== bindingId);
   return { ok: true, revoked: true };
 }
+export type FeishuReadBackCheck =
+  | { ok: true; binding: FeishuBotIdentityView; roomPolicies: FeishuRoomPolicyView[] }
+  | { ok: false; revoked: boolean; error: string };
+
+export function readFeishuClientError(err: unknown, fallback: string): string {
+  const msg = err && typeof err === "object" && typeof (err as { message?: unknown }).message === "string"
+    ? (err as { message: string }).message.trim()
+    : "";
+  return msg || fallback;
+}
+
+export function validateFeishuBindingReadBack(readBack: unknown, bindingId: string): FeishuReadBackCheck {
+  const rec = readBack && typeof readBack === "object" ? (readBack as Omit<Partial<FeishuBindingsResponse>, "ok"> & { ok?: unknown; error?: unknown }) : null;
+  if (!rec || rec.ok === false || !Array.isArray(rec.bindings) || !Array.isArray(rec.roomPolicies)) {
+    const detail = typeof rec?.error === "string" && rec.error.trim() ? `（${rec.error.trim()}）` : "";
+    return { ok: false, revoked: false, error: `回读飞书绑定与群策略数据不完整${detail}，请刷新确认` };
+  }
+  const found = rec.bindings.find((b) => b.bindingId === bindingId) ?? null;
+  if (!found) {
+    return { ok: false, revoked: false, error: "回读未找到当前飞书机器人绑定，请刷新确认" };
+  }
+  if (found.status === "revoked") {
+    return { ok: false, revoked: true, error: "当前飞书机器人绑定已解除，操作未生效，请刷新或重新绑定" };
+  }
+  return { ok: true, binding: found, roomPolicies: rec.roomPolicies.filter((p) => p.bindingId === bindingId) };
+}
+
+export function formatFeishuRoomStatusLabel(
+  binding: Pick<FeishuBotIdentityView, "defaultScenario">,
+  policy: FeishuRoomPolicyView | undefined,
+): string {
+  if (policy) {
+    if (!policy.enabled) return "已单独停用（仅主人私聊）";
+    return `已单独开启（${formatFeishuScenarioLabel(policy.scenario)}${policy.pureLlmEnabled ? " · 自主判断" : " · 仅 @ 回复"}）`;
+  }
+  return binding.defaultScenario === "owner_dm"
+    ? "跟随默认（仅主人私聊，未开放群友 @）"
+    : `跟随默认（${formatFeishuScenarioLabel(binding.defaultScenario)} · 仅 @ 回复）`;
+}
+export function buildFeishuGroupPermissionSummary(
+  binding: Pick<FeishuBotIdentityView, "defaultScenario" | "groupMsgCapability">,
+  roomPolicies: readonly FeishuRoomPolicyView[],
+): { title: string; detail: string; toggleLabel: string } {
+  const enabledCount = roomPolicies.filter((p) => p.enabled).length;
+  const disabledCount = roomPolicies.filter((p) => !p.enabled).length;
+  const capLabel = formatFeishuGroupCapabilityLabel(binding.groupMsgCapability);
+  if (binding.defaultScenario === "owner_dm") {
+    return {
+      title: enabledCount > 0
+        ? `已绑定 · 默认仅你私聊（另有 ${enabledCount} 个群已单独开启）`
+        : "已绑定 · 当前仅响应你的私聊（群友 @ 默认不回复）",
+      detail: `现在只有你私聊时会回复；群里别人 @ 助理默认不会回复，如需在某个群里答复，请在下方点「开启本群」。当前群权限：${capLabel}。`,
+      toggleLabel: "开启群聊响应",
+    };
+  }
+  const modeLabel = formatFeishuScenarioLabel(binding.defaultScenario);
+  return {
+    title: disabledCount > 0
+      ? `已绑定 · 默认群聊响应（${modeLabel}，已停用 ${disabledCount} 个群）`
+      : `已绑定 · 默认群聊响应（${modeLabel}）`,
+    detail: `已加入的群里，大家 @ 助理就会收到回复（群里不会翻看或说出你的私人记忆和私密信息）；不想在某个群回复，可在下方点「停用本群」。当前群权限：${capLabel}。`,
+    toggleLabel: "切回仅私聊",
+  };
+}
+export function buildMobileFeishuRoomPolicyPayload(
+  binding: Pick<FeishuBotIdentityView, "bindingId" | "defaultScenario" | "pureLlmReplyEnabled" | "botToBotThreadEnabled" | "maxBotChainDepth">,
+  mode: "enable" | "disable" | "apply_current",
+  roomName?: string,
+): FeishuRoomPolicyInput {
+  const shouldDisable = mode === "disable" || (mode === "apply_current" && binding.defaultScenario === "owner_dm");
+  if (shouldDisable) {
+    return {
+      bindingId: binding.bindingId,
+      ...(roomName ? { roomName } : {}),
+      scenario: "owner_dm",
+      pureLlmEnabled: false,
+      allowBotToBotInThread: false,
+      maxBotChainDepth: clampFeishuBotChainDepth(binding.maxBotChainDepth),
+      enabled: false,
+    };
+  }
+  const scenario: FeishuScenarioMode = binding.defaultScenario === "owner_dm" ? "work_group_oncall" : binding.defaultScenario;
+  return {
+    bindingId: binding.bindingId,
+    ...(roomName ? { roomName } : {}),
+    scenario,
+    pureLlmEnabled: binding.defaultScenario === "owner_dm" ? false : binding.pureLlmReplyEnabled,
+    allowBotToBotInThread: binding.botToBotThreadEnabled && scenario === "multi_bot_war_room",
+    maxBotChainDepth: clampFeishuBotChainDepth(binding.maxBotChainDepth),
+    enabled: true,
+  };
+}
 export async function upsertMobileFeishuRoomPolicy(roomId: string, body: FeishuRoomPolicyInput, opts: MobileFeishuBindingClientOptions = {}): Promise<{ ok: true; policy: FeishuRoomPolicyView }> {
-  const payload = { ...body, ...(body.maxBotChainDepth !== undefined ? { maxBotChainDepth: clampFeishuBotChainDepth(body.maxBotChainDepth) } : {}) };
+  const isPrivateOnly = body.scenario === "owner_dm";
+  const payload = {
+    ...body,
+    ...(isPrivateOnly ? { enabled: false, pureLlmEnabled: false, allowBotToBotInThread: false } : {}),
+    ...(body.maxBotChainDepth !== undefined ? { maxBotChainDepth: clampFeishuBotChainDepth(body.maxBotChainDepth) } : {}),
+  };
   if (!isMobileDemoMode(opts)) return reqMobileFeishu(`${BASE_PATH}/rooms/${encodeURIComponent(roomId)}/policy`, "PUT", payload, opts);
   const policy: FeishuRoomPolicyView = { bindingId: payload.bindingId, roomId, ...(payload.roomName ? { roomName: payload.roomName } : {}), scenario: payload.scenario, pureLlmEnabled: payload.pureLlmEnabled, allowBotToBotInThread: payload.allowBotToBotInThread, allowInternalConsult: payload.allowInternalConsult ?? true, maxBotChainDepth: clampFeishuBotChainDepth(payload.maxBotChainDepth), cooldownMs: payload.cooldownMs ?? 3_000, hourlyMax: payload.hourlyMax ?? 60, enabled: payload.enabled ?? true, updatedAt: Date.now() };
   demoRoomPolicies = [...demoRoomPolicies.filter((p) => !(p.roomId === roomId && p.bindingId === payload.bindingId)), policy];
   return { ok: true, policy };
+}
+export async function deleteMobileFeishuRoomPolicy(roomId: string, bindingId: string, opts: MobileFeishuBindingClientOptions = {}): Promise<{ ok: true; deleted: boolean }> {
+  if (isMobileDemoMode(opts)) {
+    const before = demoRoomPolicies.length;
+    demoRoomPolicies = demoRoomPolicies.filter((p) => !(p.roomId === roomId && p.bindingId === bindingId));
+    return { ok: true, deleted: demoRoomPolicies.length < before };
+  }
+  return reqMobileFeishu(`${BASE_PATH}/rooms/${encodeURIComponent(roomId)}/policy?bindingId=${encodeURIComponent(bindingId)}`, "DELETE", undefined, opts);
 }
 export async function listMobileFeishuGroups(bindingId?: string, opts: MobileFeishuBindingClientOptions = {}): Promise<{ ok: true; groups: FeishuGroupSummary[] }> {
   return isMobileDemoMode(opts) ? { ok: true, groups: demoGroups.map((g) => ({ ...g })) } : reqMobileFeishu(`${BASE_PATH}/groups${bindingId ? `?bindingId=${encodeURIComponent(bindingId)}` : ""}`, "GET", undefined, opts);

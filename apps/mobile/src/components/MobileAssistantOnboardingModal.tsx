@@ -59,7 +59,8 @@ import { LiveAvatarDiySheet } from "./LiveAvatarDiySheet";
 import { LiveDynamicAvatar } from "./LiveDynamicAvatar";
 import { ModelBrandIcon } from "./ModelBrandIcon";
 import { MobileLivingCompanion } from "./MobileLivingCompanion";
-import { MobileOnboardingPhoneCard, MobileOnboardingPhoneLaunchHost, requestPendingMobilePhoneLaunch } from "./MobileOnboardingPhoneCard";
+import { markMobileAssistantPageOnboardingSeen, useMobileAssistantPageOnboardingReady } from "../lib/mobileAssistantPageOnboardingState";
+import { MobileOnboardingPhoneCard, MobileOnboardingPhoneLaunchHost } from "./MobileOnboardingPhoneCard";
 import { PocketButton, PocketSheet, PocketSpinner } from "./pocket";
 import { PocketKeyboardAvoidingView } from "./PocketKeyboardAvoidingView";
 import { Row, RowDivider, Toggle } from "./rows";
@@ -128,18 +129,16 @@ export function MobileAssistantOnboardingModal() {
 
   useEffect(() => subscribeLocalOnboardingDismissals(() => setDismissTick((n) => n + 1)), []);
 
-  const autoOpen = shouldAutoOpenMobileAssistantOnboarding({
-    hydrated,
-    hasServer: Boolean(server),
-    lifecycleServerSynced,
-    lifecycle,
-    lifecycleLegacyFallback,
-    configLoaded,
-    legacyOnboardingCompleted,
-    server,
-    inAssistantView: isMobileAssistantTabRoute(pathname, segments),
-    localDismissed: isLocalAssistantOnboardingDismissed(server),
-  });
+  const inAssistantView = isMobileAssistantTabRoute(pathname, segments);
+  const pageOnb = useMobileAssistantPageOnboardingReady(server);
+  const autoOpen = pageOnb.ready && !pageOnb.seen && (
+    (hydrated && Boolean(server) && inAssistantView) ||
+    shouldAutoOpenMobileAssistantOnboarding({
+      hydrated, hasServer: Boolean(server), lifecycleServerSynced, lifecycle, lifecycleLegacyFallback,
+      configLoaded, legacyOnboardingCompleted, server, inAssistantView,
+      localDismissed: isLocalAssistantOnboardingDismissed(server),
+    })
+  );
   if (!manualOpen && !autoOpen) return <MobileOnboardingPhoneLaunchHost palette={p} />;
   const original = () => (
     <MobileAssistantOnboardingModalContent
@@ -345,6 +344,7 @@ function MobileAssistantOnboardingModalContent({
     }
     setSkipping(true);
     markLocalAssistantOnboardingDismissed(server, "skipped");
+    void markMobileAssistantPageOnboardingSeen(server, "dismissed");
     try {
       const wasLegacy = lifecycleLegacyFallback || useLive.getState().lifecycleLegacyFallback;
       if (!wasLegacy) {
@@ -463,16 +463,16 @@ function MobileAssistantOnboardingModalContent({
     const effectiveAvatarId = activeLive ? activeLive.id : avatarId;
     const finalizeLocalClose = (legacyToast: boolean) => {
       markLocalAssistantOnboardingDismissed(server, "completed");
+      void markMobileAssistantPageOnboardingSeen(server, "completed");
       useSettings.getState().set({
         liveAvatarDiyEnabled: liveDiyEnabled,
         ...(liveDiyEnabled ? { liveAvatarRig: liveRigDraft } : {}),
         companionId: effectiveAvatarId,
         assistantCustomName: resolvedName,
       });
-      if (openPhoneAfter) requestPendingMobilePhoneLaunch({ tab: "messages", assistantId: "main" });
       closeModal();
       router.navigate("/");
-      showAppToast(legacyToast ? LEGACY_RELAY_ONBOARDING_LOCAL_TOAST : `${resolvedName} 已就绪`);
+      showAppToast(legacyToast ? LEGACY_RELAY_ONBOARDING_LOCAL_TOAST : openPhoneAfter ? `${resolvedName} 已就绪，点击顶部手机图标即可打开助理的手机` : `${resolvedName} 已就绪`);
     };
 
     try {

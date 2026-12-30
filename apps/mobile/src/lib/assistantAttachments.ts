@@ -11,9 +11,11 @@ import {
   ASSISTANT_ATTACHMENT_LIMITS,
   ASSISTANT_ATTACHMENTS_PREFIX,
   ASSISTANT_MEDIA_PREFIX,
+  validateAssistantUserText,
   type AssistantImageUploadInput,
   type AssistantItemAttachment,
 } from "@herdr-pocket/protocol";
+export { validateAssistantUserText };
 import type { Attachment } from "./attach.ts";
 
 export const MOBILE_ASSISTANT_MAX_IMAGES = ASSISTANT_ATTACHMENT_LIMITS.maxImages;

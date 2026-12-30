@@ -1,10 +1,5 @@
-/**
- * Mobile Phone OS Tab 2 — 「伙伴」 (Hero Self Collector Card, Frequent Partner Filmstrip,
- * Hard-Bordered Friends/Groups Toggle, Blueprint Partner Dossier, Perforated Boarding-Pass
- * QR Invite Ticket, Handshake Preview, and 64-Member Group Creator).
- * Powered strictly by the real E2EE `useTeaHouse()` store (zero fake presence).
- */
-import { memo, useEffect, useMemo, useState, type ComponentType } from "react";
+/** Main-phone E2EE contacts. Issuing an invite, previewing one, and confirming it are separate actions. */
+import { memo, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { Image, Pressable, ScrollView, Share, StyleSheet, TextInput, View, type ImageSourcePropType } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
@@ -12,7 +7,7 @@ import * as Clipboard from "expo-clipboard";
 import { TEA_MAX_GROUP_MEMBERS, TEA_MAX_TITLE_LEN, type TeaPeerView } from "@herdr-pocket/protocol";
 import { setTeaHouseEnabled, useAssistant } from "../lib/assistant";
 import { MOBILE_LIVE_AVATAR_ASSETS } from "../lib/liveAvatarPresets";
-import { MOBILE_PHONE_SIGNALS, type MobilePhoneSkinPalette } from "../lib/mobilePhoneSkins";
+import type { MobilePhoneSkinPalette } from "../lib/mobilePhoneSkins";
 import { useSettings } from "../lib/store";
 import { useTeaHouse } from "../lib/teaHouse";
 import {
@@ -45,6 +40,7 @@ export interface MobilePhonePartnerTabProps {
   reducedMotion: boolean;
   onOpenPartnerRoom: (roomId: string) => void;
   onActivityPing?: (label: string) => void;
+  onRegisterBackHandler?: (handler: (() => boolean) | null) => void;
 }
 
 function PartnerPortrait({
@@ -92,8 +88,14 @@ function BackBlade({ label, onPress, skin, reducedMotion }: { label: string; onP
   );
 }
 
-export const MobilePhonePartnerTab = memo(function MobilePhonePartnerTab({
-  skin, isDark, assistantId, assistantName, reducedMotion, onOpenPartnerRoom, onActivityPing,
+export const MobilePhonePartnerTab = memo(function MobilePhonePartnerTab(props: MobilePhonePartnerTabProps) {
+  // Guard before any store selector, invite effect or QR generation runs.
+  if (props.assistantId !== "main") return null;
+  return <PrimaryPhonePartners {...props} />;
+});
+
+const PrimaryPhonePartners = memo(function PrimaryPhonePartners({
+  skin, assistantName, reducedMotion, onOpenPartnerRoom, onActivityPing, onRegisterBackHandler,
 }: MobilePhonePartnerTabProps) {
   const teaEnabled = useAssistant((s) => s.teaHouseEnabled);
   const companionId = useSettings((s) => s.companionId);
@@ -109,16 +111,21 @@ export const MobilePhonePartnerTab = memo(function MobilePhonePartnerTab({
   const peers = useTeaHouse((s) => s.peers);
   const rooms = useTeaHouse((s) => s.rooms);
   const unreadByRoom = useTeaHouse((s) => s.unreadByRoom);
-  const activeInvite = useTeaHouse((s) => s.activeInvite);
+  const activeInvite = useTeaHouse((s) => s.activeInvite?.invite.kind === "dm" &&
+    s.activeInvite.invite.creator?.identityId === s.identity?.identityId ? s.activeInvite : null);
+  const queued = useTeaHouse(s => s.queuedInviteLink);
   const inviteError = useTeaHouse((s) => s.inviteError);
   const pendingInvitePreview = useTeaHouse((s) => s.pendingInvitePreview);
 
-  const [subPanel, setSubPanel] = useState<PartnerSubPanel>("roster");
+  const [panel, setSubPanel] = useState<PartnerSubPanel>("roster");
+  const subPanel = pendingInvitePreview ? "join" : panel;
   const [rosterSeg, setRosterSeg] = useState<RosterSegment>("peers");
   const [quickMenuOpen, setQuickMenuOpen] = useState(false);
-  const [selectedPeer, setSelectedPeer] = useState<TeaPeerView | null>(null);
+  const [peerId, setSelectedPeer] = useState<string | null>(null);
+  const selectedPeer = !pendingInvitePreview && peerId && peers.find(p => p.peerIdentityId === peerId && p.peerIdentityId !== identity?.identityId);
   const [rosterQuery, setRosterQuery] = useState("");
-  const [ticketFlipped, setTicketFlipped] = useState(false);
+  const live = useRef(false);
+  const working = useRef(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [QrComp, setQrComp] = useState<QrCodeComp | null>(null);
   const [joinInput, setJoinInput] = useState("");
@@ -130,7 +137,8 @@ export const MobilePhonePartnerTab = memo(function MobilePhonePartnerTab({
 
   const det = (pressed: boolean, scale = 0.96) => ({ transform: [{ scale: resolveTactilePressScale(pressed, reducedMotion, scale) }] });
   const hardFrame = { borderColor: skin.frameBorder, borderBottomColor: skin.hardShadow, borderRightColor: skin.hardShadow };
-  const posterBg = isDark ? "#13292D" : "#E5EEE8";
+  const posterBg = skin.surfaceSoft;
+  const primary = { backgroundColor: skin.bubbleOwner, borderColor: skin.bubbleOwner };
 
   const syncedSelf = useMemo(
     () => resolveMobileSyncedTeaSelfAvatar({ companionId, lastBuiltInCompanionId, liveAvatarDiyEnabled, liveAvatarRig }),
@@ -153,12 +161,41 @@ export const MobilePhonePartnerTab = memo(function MobilePhonePartnerTab({
 
   useEffect(() => {
     if (subPanel !== "invite" || !activeInvite) return;
-    setNowMs(Date.now());
     const id = setInterval(() => setNowMs(Date.now()), TEA_INVITE_COUNTDOWN_TICK_MS);
     return () => clearInterval(id);
   }, [subPanel, activeInvite]);
 
+  useEffect(() => {
+    live.current = true;
+    return () => { live.current = false; };
+  }, []);
+  useEffect(() => {
+    if (!teaEnabled || !ready || vaultLocked || !identity?.identityId) return;
+    if (queued) {
+      void useTeaHouse.getState().consumeQueuedInviteLink().catch(() => {
+        if (live.current) setNoticeText("无法解析邀请，请确认链接仍有效。");
+      });
+    }
+  }, [teaEnabled, ready, vaultLocked, identity?.identityId, queued]);
+  useEffect(() => {
+    onRegisterBackHandler?.(() => {
+      if (subPanel === "join") {
+        useTeaHouse.getState().dismissPendingInvite();
+        setSelectedPeer(null); setQuickMenuOpen(false); setSubPanel("roster");
+      } else if (selectedPeer) setSelectedPeer(null);
+      else if (quickMenuOpen) setQuickMenuOpen(false);
+      else if (subPanel !== "roster") setSubPanel("roster");
+      else return false;
+      return true;
+    });
+    return () => onRegisterBackHandler?.(null);
+  }, [onRegisterBackHandler, selectedPeer, subPanel, quickMenuOpen]);
+
   const selfId = identity?.identityId ?? null;
+  const currentOwner = () => {
+    const state = useTeaHouse.getState();
+    return live.current && !!selfId && state.ready && !state.vaultLocked && state.identity?.identityId === selfId;
+  };
   const allPeers = useMemo(() => filterPeersExcludingSelf(peers, selfId), [peers, selfId]);
   const frequentPeers = useMemo(() => {
     const pinned = filterPinnedPeersExcludingSelf(peers, selfId);
@@ -180,26 +217,38 @@ export const MobilePhonePartnerTab = memo(function MobilePhonePartnerTab({
     return q ? allPeers.filter((p) => `${p.displayName} ${p.statusText ?? ""}`.toLowerCase().includes(q)) : allPeers;
   }, [allPeers, groupQuery]);
 
-  const flashNotice = (msg: string) => { setNoticeText(msg); onActivityPing?.(msg); };
+  const flashNotice = (msg: string) => {
+    if (live.current) { setNoticeText(msg); onActivityPing?.(msg); }
+  };
   const runAsync = async (fn: () => Promise<void>, fallbackErr: string) => {
+    if (!live.current || working.current) return;
     triggerCommitHaptic(reducedMotion);
+    working.current = true;
     setBusyAction(true);
-    try { await fn(); } catch (err) { flashNotice(err instanceof Error ? err.message : fallbackErr); } finally { setBusyAction(false); }
+    try { await fn(); } catch { flashNotice(fallbackErr); }
+    finally { working.current = false; if (live.current) setBusyAction(false); }
   };
 
+  const issueInvite = () => void runAsync(async () => {
+    const tea = useTeaHouse.getState();
+    if (!currentOwner()) return;
+    if (activeInvite && tea.activeInvite === activeInvite) await tea.revokeActiveInvite();
+    if (!currentOwner()) return;
+    await tea.createInvite("dm");
+    if (live.current) setNowMs(Date.now());
+  }, "未能生成邀请，请重试");
   const handleOpenInviteTicket = () => {
+    setNowMs(Date.now());
     setQuickMenuOpen(false);
     setSelectedPeer(null);
-    setTicketFlipped(false);
     setSubPanel("invite");
-    if (!activeInvite || activeInvite.invite.expiresAt - Date.now() < 15_000) {
-      void runAsync(async () => { await useTeaHouse.getState().createInvite("dm"); flashNotice("已签发 15 分钟登机邀请票"); }, "生成邀请票失败");
-    }
+    if (!activeInvite || activeInvite.invite.expiresAt <= Date.now()) issueInvite();
   };
 
   const handleMessagePeer = (peer: TeaPeerView) => {
     triggerCommitHaptic(reducedMotion);
-    const roomId = resolveTeaDmRoomId(rooms, identity, peer.peerIdentityId);
+    const roomId = resolveTeaDmRoomId(useTeaHouse.getState().rooms, identity, peer.peerIdentityId);
+    if (!currentOwner()) return;
     if (!roomId) { flashNotice("尚未建立私聊房间，请刷新同步"); return; }
     useTeaHouse.getState().setActiveRoom(roomId);
     setSelectedPeer(null);
@@ -210,23 +259,23 @@ export const MobilePhonePartnerTab = memo(function MobilePhonePartnerTab({
     return (
       <ScrollView style={{ flex: 1 }} contentContainerStyle={styles.gateWrap}>
         <View style={[styles.gateCard, { backgroundColor: skin.surfaceSoft, ...hardFrame }]}>
-          <CautionStripeBand primary={MOBILE_PHONE_SIGNALS.lime} dark={MOBILE_PHONE_SIGNALS.petrolInk} />
+          <CautionStripeBand primary={skin.bubbleOwner} dark={skin.frameBorder} />
           <View style={{ padding: 16, alignItems: "center", gap: 10 }}>
-            <View style={[styles.gateBadge, { backgroundColor: MOBILE_PHONE_SIGNALS.lime, borderColor: MOBILE_PHONE_SIGNALS.petrolInk }]}>
-              <MaterialCommunityIcons name="shield-account-outline" size={26} color={MOBILE_PHONE_SIGNALS.limeInk} />
+            <View style={[styles.gateBadge, { backgroundColor: skin.bubbleOwner, borderColor: skin.frameBorder }]}>
+              <MaterialCommunityIcons name="shield-account-outline" size={26} color={skin.bubbleOwnerInk} />
             </View>
             <Text style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: skin.ink }}>开启伙伴加密通讯录</Text>
             <Text style={{ fontSize: 12, lineHeight: 18, color: skin.muted, textAlign: "center" }}>
-              与好友及其助理建立端到端加密私聊与 64 人群组，通过双面登机邀请票握手，独立收纳在助理的手机内。
+              与好友及其助理建立端到端加密私聊与 64 人群组，通过邀请链接添加伙伴，独立收纳在助理的手机内。
             </Text>
             <Pressable
               testID="phone-partner-enable-btn"
               disabled={busyAction}
-              onPress={() => void runAsync(async () => { await setTeaHouseEnabled(true); await useTeaHouse.getState().ensureInitialized(); flashNotice("伙伴加密频道已就绪"); }, "开启伙伴频道失败")}
-              style={({ pressed }) => [styles.limeCta, { opacity: busyAction ? 0.65 : 1 }, det(pressed)]}
+              onPress={() => void runAsync(async () => { await setTeaHouseEnabled(true); if (await useTeaHouse.getState().ensureInitialized()) flashNotice("伙伴通讯录已就绪"); }, "开启伙伴频道失败")}
+              style={({ pressed }) => [styles.primaryCta, primary, { opacity: busyAction ? 0.65 : 1 }, det(pressed)]}
             >
-              <MaterialCommunityIcons name="account-plus-outline" size={16} color={MOBILE_PHONE_SIGNALS.limeInk} />
-              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: MOBILE_PHONE_SIGNALS.limeInk }}>{busyAction ? "正在初始化密钥…" : "开启伙伴频道"}</Text>
+              <MaterialCommunityIcons name="account-plus-outline" size={16} color={skin.bubbleOwnerInk} />
+              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: skin.bubbleOwnerInk }}>{busyAction ? "正在初始化密钥…" : "开启伙伴频道"}</Text>
             </Pressable>
           </View>
         </View>
@@ -249,13 +298,23 @@ export const MobilePhonePartnerTab = memo(function MobilePhonePartnerTab({
         <MaterialCommunityIcons name="shield-key-outline" size={28} color={skin.approval} />
         <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: skin.ink }}>密钥保险箱待解锁</Text>
         <Text style={{ fontSize: 12, color: skin.muted, textAlign: "center", lineHeight: 18 }}>请在已登录设备完成授权，或点击下方重新同步伙伴密钥。</Text>
-        <Pressable onPress={() => void useTeaHouse.getState().syncAll()} style={[styles.limeCta, { paddingVertical: 8 }]}>
-          <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: MOBILE_PHONE_SIGNALS.limeInk }}>重新同步</Text>
+        <Pressable onPress={() => void useTeaHouse.getState().syncAll()} style={[styles.primaryCta, primary, { paddingVertical: 8 }]}>
+          <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: skin.bubbleOwnerInk }}>重新同步</Text>
         </Pressable>
       </View>
     );
   }
 
+  if (!ready || !identity) {
+    return (
+      <View style={styles.centerBox}>
+        <Text style={{ fontSize: 13, color: skin.muted }}>伙伴身份暂未就绪</Text>
+        <Pressable onPress={() => void useTeaHouse.getState().ensureInitialized()} style={[styles.primaryCta, primary]}>
+          <Text style={{ color: skin.bubbleOwnerInk }}>重新同步</Text>
+        </Pressable>
+      </View>
+    );
+  }
   if (selectedPeer) {
     const statusLine = resolveTeaPeerStatusLine(selectedPeer);
     const specialties = selectedPeer.specialties ?? [];
@@ -272,9 +331,9 @@ export const MobilePhonePartnerTab = memo(function MobilePhonePartnerTab({
 
             <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
               <Text style={{ fontFamily: fonts.monoBold, fontSize: 9.5, color: skin.online, letterSpacing: 1 }}>PARTNER DOSSIER</Text>
-              <View style={[styles.verifiedStamp, { backgroundColor: MOBILE_PHONE_SIGNALS.cyan, borderColor: MOBILE_PHONE_SIGNALS.petrolInk }]}>
-                <MaterialCommunityIcons name="check-decagram" size={10.5} color={MOBILE_PHONE_SIGNALS.cyanInk} />
-                <Text style={{ fontFamily: fonts.monoBold, fontSize: 9, color: MOBILE_PHONE_SIGNALS.cyanInk }}>E2EE VERIFIED</Text>
+              <View style={[styles.verifiedStamp, { backgroundColor: skin.onlineSoft, borderColor: skin.frameBorder }]}>
+                <MaterialCommunityIcons name="check-decagram" size={10.5} color={skin.online} />
+                <Text style={{ fontFamily: fonts.monoBold, fontSize: 9, color: skin.online }}>E2EE VERIFIED</Text>
               </View>
             </View>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 12 }}>
@@ -302,7 +361,7 @@ export const MobilePhonePartnerTab = memo(function MobilePhonePartnerTab({
                 <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
                   {specialties.map((tag) => (
                     <View key={tag} style={[styles.specChip, { backgroundColor: skin.screen, borderColor: skin.frameBorder }]}>
-                      <View style={{ width: 5, height: 5, backgroundColor: MOBILE_PHONE_SIGNALS.orange }} />
+                      <View style={{ width: 5, height: 5, backgroundColor: skin.unreadSoft }} />
                       <Text style={{ fontSize: 11, fontFamily: fonts.bodyBold, color: skin.ink }}>{tag}</Text>
                     </View>
                   ))}
@@ -310,11 +369,11 @@ export const MobilePhonePartnerTab = memo(function MobilePhonePartnerTab({
               </View>
             ) : null}
             <View style={{ flexDirection: "row", gap: 8, marginTop: 2 }}>
-              <Pressable testID="phone-partner-profile-send-btn" onPress={() => handleMessagePeer(selectedPeer)} style={({ pressed }) => [styles.limeCta, { flex: 1 }, det(pressed)]}>
-                <MaterialCommunityIcons name="message-text-outline" size={16} color={MOBILE_PHONE_SIGNALS.limeInk} />
-                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: MOBILE_PHONE_SIGNALS.limeInk }}>发消息</Text>
+              <Pressable testID="phone-partner-profile-send-btn" onPress={() => handleMessagePeer(selectedPeer)} style={({ pressed }) => [styles.primaryCta, primary, { flex: 1 }, det(pressed)]}>
+                <MaterialCommunityIcons name="message-text-outline" size={16} color={skin.bubbleOwnerInk} />
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: skin.bubbleOwnerInk }}>发消息</Text>
               </Pressable>
-              <Pressable onPress={() => { triggerCommitHaptic(reducedMotion); void useTeaHouse.getState().setPeerPinned(selectedPeer.peerIdentityId, !selectedPeer.pinned); setSelectedPeer({ ...selectedPeer, pinned: !selectedPeer.pinned }); }} style={({ pressed }) => [styles.hardSecondaryBtn, { backgroundColor: skin.screen, borderColor: skin.frameBorder }, det(pressed)]}>
+              <Pressable onPress={() => { triggerCommitHaptic(reducedMotion); void useTeaHouse.getState().setPeerPinned(selectedPeer.peerIdentityId, !selectedPeer.pinned); }} style={({ pressed }) => [styles.hardSecondaryBtn, { backgroundColor: skin.screen, borderColor: skin.frameBorder }, det(pressed)]}>
                 <MaterialCommunityIcons name={selectedPeer.pinned ? "pin-off-outline" : "pin-outline"} size={15} color={skin.ink} />
                 <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: skin.ink }}>{selectedPeer.pinned ? "取消置顶" : "置顶"}</Text>
               </Pressable>
@@ -327,119 +386,81 @@ export const MobilePhonePartnerTab = memo(function MobilePhonePartnerTab({
 
   if (subPanel === "invite") {
     const remainingMs = activeInvite ? Math.max(0, activeInvite.invite.expiresAt - nowMs) : 0;
-    const expired = Boolean(activeInvite && remainingMs <= 0);
+    const available = !!activeInvite && remainingMs > 0 && !busyAction;
+    const link = () => {
+      const state = useTeaHouse.getState();
+      return currentOwner() && available && state.activeInvite === activeInvite &&
+        activeInvite.invite.expiresAt > Date.now() ? activeInvite.url : undefined;
+    };
     return (
-      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 10, gap: 10 }}>
-        <View style={styles.subHeader}>
-          <BackBlade label="返回" onPress={() => setSubPanel("roster")} skin={skin} reducedMotion={reducedMotion} />
-          <Pressable onPress={() => { triggerCommitHaptic(reducedMotion); setTicketFlipped((v) => !v); }} style={({ pressed }) => [styles.backBlade, { backgroundColor: MOBILE_PHONE_SIGNALS.cyan, borderColor: MOBILE_PHONE_SIGNALS.petrolInk }, det(pressed)]}>
-            <MaterialCommunityIcons name="rotate-3d-variant" size={14} color={MOBILE_PHONE_SIGNALS.cyanInk} />
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11, color: MOBILE_PHONE_SIGNALS.cyanInk }}>{ticketFlipped ? "翻回正面" : "翻转验密面"}</Text>
-          </Pressable>
-        </View>
-
-        <View testID="phone-partner-invite-ticket" style={[styles.ticketCard, { backgroundColor: skin.surfaceSoft, ...hardFrame }]}>
-          <CautionStripeBand primary={MOBILE_PHONE_SIGNALS.lime} dark={MOBILE_PHONE_SIGNALS.petrolInk} />
-          <View style={[styles.ticketTop, { backgroundColor: posterBg, borderBottomColor: skin.line }]}>
-            <Text style={{ fontFamily: fonts.monoBold, fontSize: 9.5, color: skin.ink, letterSpacing: 0.7 }}>BOARDING PASS // ONE-TIME E2EE</Text>
-            <View style={[styles.countdownPill, { backgroundColor: expired ? MOBILE_PHONE_SIGNALS.orange : MOBILE_PHONE_SIGNALS.lime, borderColor: MOBILE_PHONE_SIGNALS.petrolInk }]}>
-              <MaterialCommunityIcons name="timer-outline" size={11.5} color={MOBILE_PHONE_SIGNALS.petrolInk} />
-              <Text style={{ fontFamily: fonts.monoBold, fontSize: 10.5, color: MOBILE_PHONE_SIGNALS.petrolInk }}>
-                {activeInvite ? (expired ? "EXPIRED" : formatInviteCountdownMmSs(remainingMs)) : "--:--"}
-              </Text>
+      <ScrollView contentContainerStyle={{ padding: 12, gap: 12 }}>
+        <BackBlade label="返回" onPress={() => setSubPanel("roster")} skin={skin} reducedMotion={reducedMotion} />
+        <View testID="phone-partner-invite-ticket" style={[styles.hardCard, { backgroundColor: skin.surfaceSoft, borderColor: skin.line, alignItems: "center" }]}>
+          <PartnerPortrait syncedSelf={syncedSelf} label={identity.displayName || assistantName} size={46} skin={skin} />
+          <Text style={{ fontFamily: fonts.bodyBold, fontSize: 16, color: skin.ink }}>{identity.displayName || assistantName}</Text>
+          <Text style={{ fontSize: 12, color: skin.muted }}>扫码添加伙伴</Text>
+          {available && QrComp ? (
+            <View style={[styles.qrFrame, { borderColor: skin.line }]}>
+              <QrComp value={activeInvite.url} size={164} color="#151823" backgroundColor="#FFFFFF" />
             </View>
+          ) : null}
+          <Text style={{ fontSize: 12, color: skin.muted }}>
+            {available ? formatInviteCountdownMmSs(remainingMs) + " 后过期" : busyAction ? "正在生成邀请…" :
+              activeInvite ? "邀请已过期" : inviteError ? "暂时无法生成邀请" : "暂无有效邀请"}
+          </Text>
+          <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
+            <Pressable testID="phone-partner-copy" disabled={!available} onPress={() => void runAsync(async () => {
+              const url = link();
+              if (url && await Clipboard.setStringAsync(url)) flashNotice("已复制邀请链接");
+            }, "复制失败，请重试")} style={[styles.primaryCta, primary, { opacity: available ? 1 : 0.5 }]}>
+              <Text style={{ fontSize: 12, color: skin.bubbleOwnerInk }}>复制邀请链接</Text>
+            </Pressable>
+            <Pressable disabled={!available} onPress={() => {
+              const url = link();
+              if (url) void Share.share({ message: url }).catch(() => flashNotice("未能打开分享"));
+            }} style={[styles.hardSecondaryBtn, { borderColor: skin.line, opacity: available ? 1 : 0.5 }]}>
+              <Text style={{ fontSize: 12, color: skin.ink }}>分享</Text>
+            </Pressable>
+            <Pressable testID="phone-partner-rotate" disabled={busyAction} style={styles.quickAction} onPress={issueInvite}>
+              <Text style={{ fontSize: 12, color: skin.online }}>{available ? "换新" : "重新生成"}</Text>
+            </Pressable>
+            {available ? <Pressable style={styles.quickAction} onPress={() => void runAsync(async () => {
+              if (link()) await useTeaHouse.getState().revokeActiveInvite();
+            }, "未能撤销邀请")}>
+              <Text style={{ fontSize: 12, color: skin.badgeRed }}>撤销</Text>
+            </Pressable> : null}
           </View>
-
-          {!ticketFlipped ? (
-            <View>
-              <View style={{ padding: 14, alignItems: "center" }}>
-                <View style={styles.dualSlotRow}>
-                  <View style={styles.slotItem}>
-                    <PartnerPortrait syncedSelf={syncedSelf} label={identity?.displayName || assistantName} size={46} skin={skin} ringColor={skin.frameBorder} />
-                    <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 11.5, color: skin.ink }}>{identity?.displayName || assistantName}</Text>
-                  </View>
-                  <View style={{ alignItems: "center", gap: 3 }}>
-                    <MaterialCommunityIcons name="handshake-outline" size={20} color={skin.online} />
-                    <Text style={{ fontFamily: fonts.monoBold, fontSize: 9, color: skin.muted }}>LINK</Text>
-                  </View>
-                  <View style={styles.slotItem}>
-                    <View style={[styles.emptySlot, { borderColor: skin.frameBorder, backgroundColor: skin.screen }]}>
-                      <MaterialCommunityIcons name="account-plus-outline" size={20} color={skin.online} />
-                    </View>
-                    <Text style={{ fontSize: 11, fontFamily: fonts.bodySemi, color: skin.muted }}>等待入座</Text>
-                  </View>
-                </View>
-              </View>
-
-              <View style={styles.perfRow}>
-                <View style={[styles.perfNotchLeft, { backgroundColor: skin.screen, borderColor: skin.frameBorder }]} />
-                <View style={[styles.perfDashed, { borderColor: skin.line }]} />
-                <View style={[styles.perfNotchRight, { backgroundColor: skin.screen, borderColor: skin.frameBorder }]} />
-              </View>
-
-              <View style={{ padding: 14, alignItems: "center", gap: 11, backgroundColor: skin.screen }}>
-                {activeInvite ? (
-                  <View style={[styles.qrFrame, { borderColor: skin.frameBorder }]}>
-                    {QrComp ? <QrComp value={activeInvite.url} size={140} color="#102629" backgroundColor="#FFFFFF" /> : (
-                      <View style={styles.qrPlaceholder}>
-                        <MaterialCommunityIcons name="qrcode" size={44} color="#102629" />
-                        <Text style={{ fontSize: 11, color: "#425958" }}>准备二维码…</Text>
-                      </View>
-                    )}
-                  </View>
-                ) : (
-                  <Text style={{ fontSize: 12, color: inviteError ? skin.badgeRed : skin.muted, textAlign: "center" }}>
-                    {inviteError || (busyAction ? "正在签发加密登机票…" : "点击下方签发邀请票")}
-                  </Text>
-                )}
-
-                <View style={{ flexDirection: "row", gap: 8, width: "100%" }}>
-                  <Pressable disabled={!activeInvite || expired} onPress={async () => { if (!activeInvite) return; triggerCommitHaptic(reducedMotion); await Clipboard.setStringAsync(activeInvite.url); flashNotice("邀请链接已复制"); }} style={({ pressed }) => [styles.limeCta, { flex: 1, opacity: !activeInvite || expired ? 0.5 : 1 }, det(pressed)]}>
-                    <MaterialCommunityIcons name="content-copy" size={14} color={MOBILE_PHONE_SIGNALS.limeInk} />
-                    <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: MOBILE_PHONE_SIGNALS.limeInk }}>复制链接</Text>
-                  </Pressable>
-                  <Pressable disabled={!activeInvite || expired} onPress={async () => { if (!activeInvite) return; triggerCommitHaptic(reducedMotion); await Share.share({ message: `加入我的伙伴加密频道（15分钟内有效）：${activeInvite.url}` }).catch(() => undefined); }} style={[styles.hardSecondaryBtn, { backgroundColor: skin.surfaceSoft, borderColor: skin.frameBorder, opacity: !activeInvite || expired ? 0.5 : 1 }]}>
-                    <MaterialCommunityIcons name="share-variant-outline" size={15} color={skin.ink} />
-                    <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: skin.ink }}>分享</Text>
-                  </Pressable>
-                </View>
-
-                <View style={{ flexDirection: "row", gap: 16 }}>
-                  <Pressable onPress={handleOpenInviteTicket} disabled={busyAction}><Text style={{ fontSize: 11.5, fontFamily: fonts.bodyBold, color: skin.online }}>重新签发</Text></Pressable>
-                  {activeInvite ? <Pressable onPress={() => void useTeaHouse.getState().revokeActiveInvite().then(() => flashNotice("邀请票已撤销"))}><Text style={{ fontSize: 11.5, fontFamily: fonts.bodyBold, color: skin.badgeRed }}>立即撤销</Text></Pressable> : null}
-                </View>
-              </View>
-            </View>
-          ) : (
-            <View style={{ padding: 14, gap: 9, backgroundColor: skin.screen }}>
-              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: skin.ink }}>端到端握手校验摘要</Text>
-              <Text style={{ fontSize: 12, color: skin.muted, lineHeight: 18 }}>邀请链接中的握手密钥仅保存在链接片段内，中继服务器无法读取正文或伪造身份。</Text>
-              <View style={[styles.bioPlate, { backgroundColor: skin.surfaceSoft, borderColor: skin.frameBorder }]}>
-                <Text style={{ fontFamily: fonts.monoBold, fontSize: 10, color: skin.muted }}>SELF FINGERPRINT</Text>
-                <Text style={{ fontFamily: fonts.monoBold, fontSize: 11.5, color: skin.ink }}>{identity?.fingerprint || "未就绪"}</Text>
-                {activeInvite ? (<><Text style={{ fontFamily: fonts.monoBold, fontSize: 10, color: skin.muted, marginTop: 6 }}>HANDSHAKE MAC</Text><Text style={{ fontFamily: fonts.mono, fontSize: 11, color: skin.ink }} numberOfLines={2}>{activeInvite.invite.handshakeMac}</Text></>) : null}
-              </View>
-            </View>
-          )}
+          <Text style={{ fontSize: 12, color: skin.muted }}>只把邀请交给你想添加的伙伴。</Text>
         </View>
       </ScrollView>
     );
   }
 
   if (subPanel === "join") {
+    const editInvite = (text: string) => {
+      if (!currentOwner()) return;
+      setSubPanel("join");
+      if (pendingInvitePreview) useTeaHouse.getState().dismissPendingInvite();
+      setJoinInput(text);
+    };
     return (
       <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 10, gap: 10 }}>
         <BackBlade label="返回伙伴列表" onPress={() => { useTeaHouse.getState().dismissPendingInvite(); setSubPanel("roster"); }} skin={skin} reducedMotion={reducedMotion} />
         <View style={[styles.hardCard, { backgroundColor: skin.surfaceSoft, ...hardFrame }]}>
           <Text style={{ fontFamily: fonts.bodyBold, fontSize: 14, color: skin.ink }}>粘贴邀请码并核验握手</Text>
-          <TextInput value={joinInput} onChangeText={setJoinInput} placeholder="粘贴好友发来的邀请链接或口令…" placeholderTextColor={skin.muted} multiline style={[styles.textBox, { backgroundColor: skin.screen, borderColor: skin.frameBorder, color: skin.ink }]} />
+          <TextInput testID="phone-partner-invite-input" editable={!busyAction} value={joinInput} onChangeText={editInvite} placeholder="粘贴好友发来的邀请链接或口令…" placeholderTextColor={skin.muted} multiline style={[styles.textBox, { backgroundColor: skin.screen, borderColor: skin.frameBorder, color: skin.ink }]} />
           <View style={{ flexDirection: "row", gap: 8 }}>
-            <Pressable onPress={async () => { const clip = await Clipboard.getStringAsync().catch(() => ""); if (clip.trim()) setJoinInput(clip.trim()); }} style={[styles.hardSecondaryBtn, { backgroundColor: skin.screen, borderColor: skin.frameBorder }]}>
+            <Pressable onPress={async () => { const clip = await Clipboard.getStringAsync().catch(() => ""); if (clip.trim()) editInvite(clip.trim()); }} style={[styles.hardSecondaryBtn, { backgroundColor: skin.screen, borderColor: skin.frameBorder }]}>
               <MaterialCommunityIcons name="clipboard-arrow-down-outline" size={15} color={skin.ink} />
               <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: skin.ink }}>粘贴</Text>
             </Pressable>
-            <Pressable disabled={busyAction || !joinInput.trim()} onPress={() => void runAsync(async () => { setNoticeText(null); await useTeaHouse.getState().previewInvite(joinInput.trim()); flashNotice("已核验对方公钥，请确认握手"); }, "邀请链接无效或已过期")} style={[styles.limeCta, { flex: 1, opacity: busyAction || !joinInput.trim() ? 0.55 : 1 }]}>
-              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: MOBILE_PHONE_SIGNALS.limeInk }}>{busyAction ? "核验中…" : "解析并预览"}</Text>
+            <Pressable testID="phone-partner-preview" disabled={busyAction || !joinInput.trim()} onPress={() => void runAsync(async () => {
+              if (!currentOwner()) return;
+              setNoticeText(null);
+              const preview = await useTeaHouse.getState().previewInvite(joinInput.trim());
+              if (currentOwner() && preview && preview === useTeaHouse.getState().pendingInvitePreview) flashNotice("请核对邀请人与会话指纹");
+            }, "邀请链接无效或已过期")} style={[styles.primaryCta, primary, { flex: 1, opacity: busyAction || !joinInput.trim() ? 0.55 : 1 }]}>
+              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: skin.bubbleOwnerInk }}>{busyAction ? "核验中…" : "解析并预览"}</Text>
             </Pressable>
           </View>
         </View>
@@ -460,9 +481,15 @@ export const MobilePhonePartnerTab = memo(function MobilePhonePartnerTab({
               <Text style={{ fontFamily: fonts.monoBold, fontSize: 12, color: skin.ink }}>{pendingInvitePreview.pairwiseFingerprint}</Text>
             </View>
             <View style={{ flexDirection: "row", gap: 8 }}>
-              <Pressable disabled={busyAction} onPress={() => void runAsync(async () => { const acc = await useTeaHouse.getState().acceptPendingInvite(); setJoinInput(""); setSubPanel("roster"); flashNotice(`已与 ${acc.peer.displayName} 完成握手`); onOpenPartnerRoom(acc.room.id); }, "完成握手失败")} style={[styles.limeCta, { flex: 1 }]}>
-                <MaterialCommunityIcons name="check-decagram-outline" size={15} color={MOBILE_PHONE_SIGNALS.limeInk} />
-                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: MOBILE_PHONE_SIGNALS.limeInk }}>确认握手并加入</Text>
+              <Pressable testID="phone-partner-confirm" disabled={busyAction} onPress={() => void runAsync(async () => { const state = useTeaHouse.getState();
+                if (!currentOwner() || state.pendingInvitePreview !== pendingInvitePreview || !(pendingInvitePreview.preview.expiresAt > Date.now()))
+                  throw new Error("邀请已变更");
+                const acc = await state.acceptPendingInvite();
+                if (!currentOwner()) return;
+                setJoinInput(""); setSubPanel("roster"); flashNotice(`已与 ${acc.peer.displayName} 完成握手`); onOpenPartnerRoom(acc.room.id);
+              }, "完成握手失败")} style={[styles.primaryCta, primary, { flex: 1 }]}>
+                <MaterialCommunityIcons name="check-decagram-outline" size={15} color={skin.bubbleOwnerInk} />
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: skin.bubbleOwnerInk }}>确认握手并加入</Text>
               </Pressable>
               <Pressable onPress={() => useTeaHouse.getState().dismissPendingInvite()} style={[styles.hardSecondaryBtn, { backgroundColor: skin.screen, borderColor: skin.frameBorder }]}>
                 <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: skin.muted }}>取消</Text>
@@ -483,30 +510,30 @@ export const MobilePhonePartnerTab = memo(function MobilePhonePartnerTab({
       <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 10, gap: 10 }}>
         <View style={styles.subHeader}>
           <BackBlade label="返回" onPress={() => setSubPanel("roster")} skin={skin} reducedMotion={reducedMotion} />
-          <View style={[styles.countdownPill, { backgroundColor: MOBILE_PHONE_SIGNALS.lime, borderColor: MOBILE_PHONE_SIGNALS.petrolInk }]}>
-            <Text style={{ fontFamily: fonts.monoBold, fontSize: 10.5, color: MOBILE_PHONE_SIGNALS.limeInk }}>{selectedMemberIds.length} / {TEA_MAX_GROUP_MEMBERS}</Text>
+          <View style={[styles.countdownPill, { backgroundColor: skin.bubbleOwner, borderColor: skin.frameBorder }]}>
+            <Text style={{ fontFamily: fonts.monoBold, fontSize: 10.5, color: skin.bubbleOwnerInk }}>{selectedMemberIds.length} / {TEA_MAX_GROUP_MEMBERS}</Text>
           </View>
         </View>
         <View style={[styles.hardCard, { backgroundColor: skin.surfaceSoft, ...hardFrame }]}>
           <TextInput value={groupTitle} onChangeText={setGroupTitle} maxLength={TEA_MAX_TITLE_LEN} placeholder="输入群组名称…" placeholderTextColor={skin.muted} style={[styles.singleInput, { backgroundColor: skin.screen, borderColor: skin.frameBorder, color: skin.ink }]} />
           <TextInput value={groupQuery} onChangeText={setGroupQuery} placeholder="按昵称筛选好友…" placeholderTextColor={skin.muted} style={[styles.singleInput, { backgroundColor: skin.screen, borderColor: skin.line, color: skin.ink }]} />
           {groupCandidatePeers.length === 0 ? (
-            <Text style={{ fontSize: 12, color: skin.muted, textAlign: "center", paddingVertical: 14 }}>暂无可选好友，先通过邀请票添加伙伴吧。</Text>
+            <Text style={{ fontSize: 12, color: skin.muted, textAlign: "center", paddingVertical: 14 }}>暂无可选好友，先通过邀请链接添加伙伴吧。</Text>
           ) : groupCandidatePeers.map((peer) => {
             const checked = selectedMemberIds.includes(peer.peerIdentityId);
             return (
               <Pressable key={peer.peerIdentityId} accessibilityRole="checkbox" accessibilityState={{ checked }} onPress={() => toggleMember(peer.peerIdentityId)} style={[styles.peerRow, { backgroundColor: checked ? skin.onlineSoft : skin.screen, borderColor: checked ? skin.frameBorder : skin.line }]}>
                 <PartnerPortrait avatarId={peer.avatarId} label={peer.displayName} size={34} skin={skin} />
                 <Text numberOfLines={1} style={{ flex: 1, fontFamily: fonts.bodyBold, fontSize: 13, color: skin.ink }}>{peer.displayName}</Text>
-                <View style={[styles.checkBox, { borderColor: skin.frameBorder, backgroundColor: checked ? MOBILE_PHONE_SIGNALS.lime : "transparent" }]}>
-                  {checked ? <MaterialCommunityIcons name="check" size={13} color={MOBILE_PHONE_SIGNALS.limeInk} /> : null}
+                <View style={[styles.checkBox, { borderColor: skin.frameBorder, backgroundColor: checked ? skin.bubbleOwner : "transparent" }]}>
+                  {checked ? <MaterialCommunityIcons name="check" size={13} color={skin.bubbleOwnerInk} /> : null}
                 </View>
               </Pressable>
             );
           })}
-          <Pressable disabled={busyAction || !groupTitle.trim() || selectedMemberIds.length === 0} onPress={() => void runAsync(async () => { const room = await useTeaHouse.getState().createGroup(groupTitle.trim(), selectedMemberIds); setGroupTitle(""); setSelectedMemberIds([]); setSubPanel("roster"); flashNotice(`已创建群组「${room.title}」`); onOpenPartnerRoom(room.id); }, "创建群组失败")} style={[styles.limeCta, { opacity: busyAction || !groupTitle.trim() || selectedMemberIds.length === 0 ? 0.5 : 1 }]}>
-            <MaterialCommunityIcons name="account-multiple-plus-outline" size={16} color={MOBILE_PHONE_SIGNALS.limeInk} />
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: MOBILE_PHONE_SIGNALS.limeInk }}>{busyAction ? "正在创建群组…" : "创建加密群组"}</Text>
+          <Pressable disabled={busyAction || !groupTitle.trim() || selectedMemberIds.length === 0} onPress={() => void runAsync(async () => { const room = await useTeaHouse.getState().createGroup(groupTitle.trim(), selectedMemberIds); setGroupTitle(""); setSelectedMemberIds([]); setSubPanel("roster"); flashNotice(`已创建群组「${room.title}」`); onOpenPartnerRoom(room.id); }, "创建群组失败")} style={[styles.primaryCta, primary, { opacity: busyAction || !groupTitle.trim() || selectedMemberIds.length === 0 ? 0.5 : 1 }]}>
+            <MaterialCommunityIcons name="account-multiple-plus-outline" size={16} color={skin.bubbleOwnerInk} />
+            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: skin.bubbleOwnerInk }}>{busyAction ? "正在创建群组…" : "创建加密群组"}</Text>
           </Pressable>
         </View>
       </ScrollView>
@@ -515,45 +542,38 @@ export const MobilePhonePartnerTab = memo(function MobilePhonePartnerTab({
 
   return (
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 10, gap: 10 }}>
-      {assistantId !== "main" ? (
-        <View style={[styles.scopeTip, { backgroundColor: skin.surfaceSoft, borderColor: skin.line }]}>
-          <MaterialCommunityIcons name="information-outline" size={14} color={skin.online} />
-          <Text style={{ flex: 1, fontSize: 11.5, color: skin.muted }}>伙伴通讯录绑定主助理端到端加密身份，消息与当前协作项目隔离。</Text>
-        </View>
-      ) : null}
-
       {/* Hero Self Collector Card */}
       <View testID="phone-partner-self-card" style={[styles.heroCollector, { backgroundColor: posterBg, ...hardFrame }]}>
-        <CautionStripeBand primary={MOBILE_PHONE_SIGNALS.lime} dark={MOBILE_PHONE_SIGNALS.petrolInk} />
+        <CautionStripeBand primary={skin.bubbleOwner} dark={skin.frameBorder} />
         <Text pointerEvents="none" style={[styles.heroWatermark, { color: skin.watermark, top: 14, right: 12 }]}>ID</Text>
         <View style={styles.heroInner}>
           <PartnerPortrait syncedSelf={syncedSelf} label={identity?.displayName || assistantName} size={48} skin={skin} ringColor={skin.frameBorder} />
           <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
             <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
               <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 14.5, color: skin.ink }}>{identity?.displayName || assistantName}</Text>
-              <View style={[styles.microTag, { backgroundColor: MOBILE_PHONE_SIGNALS.cyan, borderColor: MOBILE_PHONE_SIGNALS.petrolInk }]}>
-                <Text style={{ fontFamily: fonts.monoBold, fontSize: 9, color: MOBILE_PHONE_SIGNALS.cyanInk }}>E2EE</Text>
+              <View style={[styles.microTag, { backgroundColor: skin.onlineSoft, borderColor: skin.frameBorder }]}>
+                <Text style={{ fontFamily: fonts.monoBold, fontSize: 9, color: skin.online }}>E2EE</Text>
               </View>
             </View>
             <Text numberOfLines={1} style={{ fontFamily: fonts.mono, fontSize: 10.5, color: skin.muted }}>
               {identity?.statusText?.trim() || `FP // ${(identity?.fingerprint || "ENCRYPTED").slice(0, 12)}`}
             </Text>
           </View>
-          <Pressable testID="phone-partner-quick-add-btn" accessibilityRole="button" accessibilityLabel="伙伴快捷操作" onPress={() => { triggerCommitHaptic(reducedMotion); setQuickMenuOpen((v) => !v); }} style={({ pressed }) => [styles.plusKey, { backgroundColor: quickMenuOpen ? MOBILE_PHONE_SIGNALS.orange : MOBILE_PHONE_SIGNALS.lime, borderColor: MOBILE_PHONE_SIGNALS.petrolInk }, det(pressed, 0.94)]}>
-            <MaterialCommunityIcons name={quickMenuOpen ? "close" : "plus"} size={18} color={MOBILE_PHONE_SIGNALS.petrolInk} />
+          <Pressable testID="phone-partner-quick-add-btn" accessibilityRole="button" accessibilityLabel="伙伴快捷操作" onPress={() => { triggerCommitHaptic(reducedMotion); setQuickMenuOpen((v) => !v); }} style={({ pressed }) => [styles.plusKey, { backgroundColor: quickMenuOpen ? skin.unreadSoft : skin.bubbleOwner, borderColor: skin.frameBorder }, det(pressed, 0.94)]}>
+            <MaterialCommunityIcons name={quickMenuOpen ? "close" : "plus"} size={18} color={quickMenuOpen ? skin.unread : skin.bubbleOwnerInk} />
           </Pressable>
         </View>
       </View>
 
       {quickMenuOpen ? (
         <View style={[styles.quickDeck, { backgroundColor: skin.screen, ...hardFrame }]}>
-          <Pressable onPress={handleOpenInviteTicket} style={[styles.quickAction, { borderBottomColor: skin.line }]}>
+          <Pressable testID="phone-partner-show-invite" onPress={handleOpenInviteTicket} style={[styles.quickAction, { borderBottomColor: skin.line }]}>
             <MaterialCommunityIcons name="qrcode-plus" size={16} color={skin.online} />
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: skin.ink }}>签发双面登机邀请票</Text>
+            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: skin.ink }}>出示我的邀请二维码</Text>
           </Pressable>
-          <Pressable onPress={() => { setQuickMenuOpen(false); setSubPanel("join"); }} style={[styles.quickAction, { borderBottomColor: skin.line }]}>
+          <Pressable testID="phone-partner-accept-invite" onPress={() => { setQuickMenuOpen(false); setSubPanel("join"); }} style={[styles.quickAction, { borderBottomColor: skin.line }]}>
             <MaterialCommunityIcons name="link-variant-plus" size={16} color={skin.online} />
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: skin.ink }}>粘贴邀请码握手</Text>
+            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: skin.ink }}>输入伙伴邀请链接</Text>
           </Pressable>
           <Pressable onPress={() => { setQuickMenuOpen(false); setSubPanel("create_group"); }} style={styles.quickAction}>
             <MaterialCommunityIcons name="account-multiple-plus-outline" size={16} color={skin.online} />
@@ -578,9 +598,9 @@ export const MobilePhonePartnerTab = memo(function MobilePhonePartnerTab({
           </View>
           <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 8, paddingHorizontal: 1 }}>
             {frequentPeers.map((peer) => (
-              <Pressable key={peer.peerIdentityId} onPress={() => { triggerCommitHaptic(reducedMotion); setSelectedPeer(peer); }} style={({ pressed }) => [styles.filmFrame, { backgroundColor: skin.surfaceSoft, borderColor: peer.pinned ? skin.frameBorder : skin.line }, det(pressed)]}>
+              <Pressable key={peer.peerIdentityId} onPress={() => { triggerCommitHaptic(reducedMotion); setSelectedPeer(peer.peerIdentityId); }} style={({ pressed }) => [styles.filmFrame, { backgroundColor: skin.surfaceSoft, borderColor: peer.pinned ? skin.frameBorder : skin.line }, det(pressed)]}>
                 <View style={styles.sprocketRow}>
-                  {[0, 1, 2].map((i) => <View key={i} style={[styles.sprocketDot, { backgroundColor: peer.pinned ? MOBILE_PHONE_SIGNALS.lime : skin.line }]} />)}
+                  {[0, 1, 2].map((i) => <View key={i} style={[styles.sprocketDot, { backgroundColor: peer.pinned ? skin.bubbleOwner : skin.line }]} />)}
                 </View>
                 <PartnerPortrait avatarId={peer.avatarId} label={peer.displayName} size={40} skin={skin} ringColor={peer.pinned ? skin.frameBorder : skin.line} />
                 <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 10.5, color: skin.ink, maxWidth: 52 }}>{peer.displayName}</Text>
@@ -598,9 +618,9 @@ export const MobilePhonePartnerTab = memo(function MobilePhonePartnerTab({
         ] as const).map((seg) => {
           const active = rosterSeg === seg.id;
           return (
-            <Pressable key={seg.id} testID={`phone-partner-segment-${seg.id}`} onPress={() => { triggerCommitHaptic(reducedMotion); setRosterSeg(seg.id); }} style={({ pressed }) => [styles.segBlade, { backgroundColor: active ? MOBILE_PHONE_SIGNALS.lime : "transparent", borderColor: active ? MOBILE_PHONE_SIGNALS.petrolInk : "transparent", borderBottomWidth: active ? 2.5 : 0, borderRightWidth: active ? 2.5 : 0 }, det(pressed, 0.97)]}>
-              <MaterialCommunityIcons name={seg.icon} size={14} color={active ? MOBILE_PHONE_SIGNALS.limeInk : skin.muted} />
-              <Text style={{ fontFamily: active ? fonts.bodyBold : fonts.bodySemi, fontSize: 12, color: active ? MOBILE_PHONE_SIGNALS.limeInk : skin.muted }}>{seg.label}</Text>
+            <Pressable key={seg.id} testID={`phone-partner-segment-${seg.id}`} onPress={() => { triggerCommitHaptic(reducedMotion); setRosterSeg(seg.id); }} style={({ pressed }) => [styles.segBlade, { backgroundColor: active ? skin.bubbleOwner : "transparent", borderColor: active ? skin.frameBorder : "transparent", borderBottomWidth: active ? 2.5 : 0, borderRightWidth: active ? 2.5 : 0 }, det(pressed, 0.97)]}>
+              <MaterialCommunityIcons name={seg.icon} size={14} color={active ? skin.bubbleOwnerInk : skin.muted} />
+              <Text style={{ fontFamily: active ? fonts.bodyBold : fonts.bodySemi, fontSize: 12, color: active ? skin.bubbleOwnerInk : skin.muted }}>{seg.label}</Text>
             </Pressable>
           );
         })}
@@ -618,15 +638,15 @@ export const MobilePhonePartnerTab = memo(function MobilePhonePartnerTab({
           </View>
           {filteredPeers.length === 0 ? (
             <View style={[styles.emptyCard, { backgroundColor: skin.surfaceSoft, borderColor: skin.line }]}>
-              <Text style={{ fontSize: 12, color: skin.muted, textAlign: "center" }}>还没有伙伴好友，点右上角「+」签发登机邀请票或粘贴邀请码握手。</Text>
+              <Text style={{ fontSize: 12, color: skin.muted, textAlign: "center" }}>还没有伙伴好友，点右上角「+」生成邀请链接或输入伙伴邀请链接。</Text>
             </View>
           ) : filteredPeers.map((peer) => (
-            <Pressable key={peer.peerIdentityId} onPress={() => { triggerCommitHaptic(reducedMotion); setSelectedPeer(peer); }} style={({ pressed }) => [styles.peerRow, { backgroundColor: pressed ? skin.surfaceSoft : skin.screen, ...hardFrame }, det(pressed, 0.98)]}>
+            <Pressable key={peer.peerIdentityId} onPress={() => { triggerCommitHaptic(reducedMotion); setSelectedPeer(peer.peerIdentityId); }} style={({ pressed }) => [styles.peerRow, { backgroundColor: pressed ? skin.surfaceSoft : skin.screen, ...hardFrame }, det(pressed, 0.98)]}>
               <PartnerPortrait avatarId={peer.avatarId} label={peer.displayName} size={38} skin={skin} />
               <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
                   <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: skin.ink, flexShrink: 1 }}>{peer.displayName}</Text>
-                  {peer.pinned ? <View style={[styles.microTag, { backgroundColor: MOBILE_PHONE_SIGNALS.lime, borderColor: MOBILE_PHONE_SIGNALS.petrolInk }]}><Text style={{ fontFamily: fonts.bodyBold, fontSize: 9, color: MOBILE_PHONE_SIGNALS.limeInk }}>置顶</Text></View> : null}
+                  {peer.pinned ? <View style={[styles.microTag, { backgroundColor: skin.bubbleOwner, borderColor: skin.frameBorder }]}><Text style={{ fontFamily: fonts.bodyBold, fontSize: 9, color: skin.bubbleOwnerInk }}>置顶</Text></View> : null}
                 </View>
                 <Text numberOfLines={1} style={{ fontSize: 11.5, color: skin.muted }}>{resolveTeaPeerStatusLine(peer) || peer.bio?.trim() || "点击展开伙伴档案"}</Text>
               </View>
@@ -648,16 +668,16 @@ export const MobilePhonePartnerTab = memo(function MobilePhonePartnerTab({
             const unread = unreadByRoom[room.id] ?? 0;
             return (
               <Pressable key={room.id} onPress={() => { triggerCommitHaptic(reducedMotion); useTeaHouse.getState().setActiveRoom(room.id); onOpenPartnerRoom(room.id); }} style={({ pressed }) => [styles.peerRow, { backgroundColor: pressed ? skin.surfaceSoft : skin.screen, ...hardFrame }, det(pressed, 0.98)]}>
-                <View style={[styles.groupIcon, { backgroundColor: MOBILE_PHONE_SIGNALS.cyan, borderColor: MOBILE_PHONE_SIGNALS.petrolInk }]}>
-                  <MaterialCommunityIcons name="account-group-outline" size={19} color={MOBILE_PHONE_SIGNALS.cyanInk} />
+                <View style={[styles.groupIcon, { backgroundColor: skin.onlineSoft, borderColor: skin.frameBorder }]}>
+                  <MaterialCommunityIcons name="account-group-outline" size={19} color={skin.online} />
                 </View>
                 <View style={{ flex: 1, minWidth: 0 }}>
                   <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: skin.ink }}>{resolveTeaRoomTitle(room, selfId)}</Text>
                   <Text style={{ fontFamily: fonts.mono, fontSize: 10.5, color: skin.muted }}>{room.members.length} 位成员 · E2EE</Text>
                 </View>
                 {unread > 0 ? (
-                  <View style={[styles.unreadSticker, { backgroundColor: MOBILE_PHONE_SIGNALS.orange, borderColor: MOBILE_PHONE_SIGNALS.petrolInk }]}>
-                    <Text style={{ fontFamily: fonts.monoBold, fontSize: 10, color: MOBILE_PHONE_SIGNALS.orangeInk }}>{unread > 99 ? "99+" : unread}</Text>
+                  <View style={[styles.unreadSticker, { backgroundColor: skin.unreadSoft, borderColor: skin.frameBorder }]}>
+                    <Text style={{ fontFamily: fonts.monoBold, fontSize: 10, color: skin.unread }}>{unread > 99 ? "99+" : unread}</Text>
                   </View>
                 ) : <MaterialCommunityIcons name="chevron-right" size={18} color={skin.ink} />}
               </Pressable>
@@ -704,22 +724,12 @@ const styles = StyleSheet.create({
   fpPlate: { alignSelf: "flex-start", paddingHorizontal: 6, paddingVertical: 2, borderRadius: 5, borderWidth: 1 },
   bioPlate: { padding: 10, borderRadius: 10, borderWidth: 1.5, gap: 4 },
   specChip: { flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 8, paddingVertical: 4, borderRadius: 7, borderWidth: 1.5 },
-  ticketCard: { borderRadius: 14, borderWidth: 2, borderBottomWidth: 4, borderRightWidth: 4, overflow: "hidden" },
-  ticketTop: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 12, paddingVertical: 9, borderBottomWidth: 1.5 },
   countdownPill: { flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 7, paddingVertical: 2.5, borderRadius: 6, borderWidth: 1.5 },
-  dualSlotRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-around", width: "100%" },
-  slotItem: { alignItems: "center", gap: 5, width: 88 },
-  emptySlot: { width: 46, height: 46, borderRadius: 12, borderWidth: 2, borderStyle: "dashed", alignItems: "center", justifyContent: "center" },
-  perfRow: { height: 22, flexDirection: "row", alignItems: "center", justifyContent: "center", position: "relative" },
-  perfNotchLeft: { position: "absolute", left: -11, width: 22, height: 22, borderRadius: 11, borderWidth: 2 },
-  perfNotchRight: { position: "absolute", right: -11, width: 22, height: 22, borderRadius: 11, borderWidth: 2 },
-  perfDashed: { flex: 1, marginHorizontal: 14, borderTopWidth: 1.5, borderStyle: "dashed" },
   qrFrame: { padding: 10, borderRadius: 12, backgroundColor: "#FFFFFF", borderWidth: 2 },
-  qrPlaceholder: { width: 140, height: 140, alignItems: "center", justifyContent: "center", gap: 6 },
   hardCard: { padding: 12, borderRadius: 14, borderWidth: 2, borderBottomWidth: 3.5, borderRightWidth: 3.5, gap: 10 },
   singleInput: { height: 38, borderRadius: 10, borderWidth: 1.5, paddingHorizontal: 11, fontSize: 12.5 },
   textBox: { minHeight: 72, borderRadius: 10, borderWidth: 1.5, padding: 10, fontSize: 12.5, textAlignVertical: "top" },
   checkBox: { width: 20, height: 20, borderRadius: 5, borderWidth: 2, alignItems: "center", justifyContent: "center" },
-  limeCta: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, paddingHorizontal: 14, paddingVertical: 10, borderRadius: 10, backgroundColor: MOBILE_PHONE_SIGNALS.lime, borderWidth: 2, borderBottomWidth: 3.5, borderRightWidth: 3.5, borderColor: MOBILE_PHONE_SIGNALS.petrolInk },
+  primaryCta: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, paddingHorizontal: 14, paddingVertical: 10, borderRadius: 10, minHeight: 42, borderWidth: 1 },
   hardSecondaryBtn: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 5, paddingHorizontal: 12, paddingVertical: 9, borderRadius: 10, borderWidth: 1.5, borderBottomWidth: 3, borderRightWidth: 3 },
 });

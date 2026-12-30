@@ -30,12 +30,14 @@ export interface SidebarData {
   hostFilter: string | null;
   onHost: (id: string | null) => void;
   spaces: Array<[string, number]>;
+  /** Per-host breakdown for spaces sharing a display name across computers. */
+  spaceHosts?: Record<string, Array<{ hostId: string; hostName: string; count: number }>>;
   scopeCount: number;
   spaceFilter: string | null;
   onSpace: (name: string | null) => void;
   onNewSpace: () => void;
-  onNewInSpace: (name: string) => void;
-  onDeleteSpace?: (name: string) => void;
+  onNewInSpace: (name: string, hostId?: string) => void;
+  onDeleteSpace?: (name: string, hostId?: string) => void;
 }
 
 export function useSidebar() {
@@ -326,29 +328,42 @@ function SidebarContent({ s, d }: { s: ReturnType<typeof useSidebar>; d: Sidebar
               {!q ? (
                 <Item on={!d.spaceFilter} onPress={() => d.onSpace(null)} lead={<CuteIcon name="grid" size={20} color={p.ink} fill={p.accentContainer} />} label="全部空间" count={d.scopeCount} a11y={`全部空间，${d.scopeCount} 个 agent`} />
               ) : null}
-              {filteredSpaces.map(([name, n]) => (
-                <Item
-                  key={name}
-                  on={d.spaceFilter === name}
-                  onPress={() => d.onSpace(d.spaceFilter === name ? null : name)}
-                  lead={<SpaceBadge name={name} size={22} />}
-                  label={name}
-                  count={n}
-                  a11y={`空间 ${name}，${n} 个 agent`}
-                  trailing={
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 2, marginRight: -6 }}>
-                      <Pressable accessibilityRole="button" accessibilityLabel={`在 ${name} 新建 agent`} onPress={() => d.onNewInSpace(name)} hitSlop={6} style={({ pressed }) => ({ width: 32, height: 32, borderRadius: 16, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.surface3 : "transparent" })}>
-                        <CuteIcon name="plus" size={16} color={p.muted} strokeWidth={2.4} />
-                      </Pressable>
-                      {d.onDeleteSpace ? (
-                        <Pressable accessibilityRole="button" accessibilityLabel={`关闭空间 ${name}`} onPress={() => d.onDeleteSpace?.(name)} hitSlop={6} style={({ pressed }) => ({ width: 32, height: 32, borderRadius: 16, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.surface3 : "transparent" })}>
-                          <MaterialCommunityIcons name="trash-can-outline" size={16} color={p.muted} />
-                        </Pressable>
-                      ) : null}
-                    </View>
-                  }
-                />
-              ))}
+              {filteredSpaces.flatMap(([name, n]) => {
+                const perHost = d.spaceHosts?.[name];
+                const rows =
+                  perHost && perHost.length > 1
+                    ? perHost.map((h) => ({ rowKey: `${h.hostId}:${name}`, count: h.count, rowHostId: h.hostId, label: `${name} · ${h.hostName}` }))
+                    : [{ rowKey: name, count: n, rowHostId: perHost?.[0]?.hostId, label: name }];
+                return rows.map(({ rowKey, count, rowHostId, label }) => {
+                  const rowActive = d.spaceFilter === name && (!rowHostId || !perHost || perHost.length <= 1 || d.hostFilter === rowHostId);
+                  return (
+                    <Item
+                      key={rowKey}
+                      on={d.spaceFilter === name && (!rowHostId || !d.hostFilter || d.hostFilter === rowHostId)}
+                      onPress={() => {
+                        if (rowHostId && perHost && perHost.length > 1) d.onHost(rowHostId);
+                        d.onSpace(rowActive ? null : name);
+                      }}
+                      lead={<SpaceBadge name={name} size={22} />}
+                      label={label}
+                      count={count}
+                      a11y={`空间 ${label}，${count} 个 agent`}
+                      trailing={
+                        <View style={{ flexDirection: "row", alignItems: "center", gap: 2, marginRight: -6 }}>
+                          <Pressable accessibilityRole="button" accessibilityLabel={`在 ${label} 新建 agent`} onPress={() => d.onNewInSpace(name, typeof rowHostId === "string" ? rowHostId : undefined)} hitSlop={6} style={({ pressed }) => ({ width: 32, height: 32, borderRadius: 16, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.surface3 : "transparent" })}>
+                            <CuteIcon name="plus" size={16} color={p.muted} strokeWidth={2.4} />
+                          </Pressable>
+                          {d.onDeleteSpace ? (
+                            <Pressable accessibilityRole="button" accessibilityLabel={`关闭空间 ${name}`} onPress={() => d.onDeleteSpace?.(name, typeof rowHostId === "string" ? rowHostId : undefined)} hitSlop={6} style={({ pressed }) => ({ width: 32, height: 32, borderRadius: 16, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.surface3 : "transparent" })}>
+                              <MaterialCommunityIcons name="trash-can-outline" size={16} color={p.muted} />
+                            </Pressable>
+                          ) : null}
+                        </View>
+                      }
+                    />
+                  );
+                });
+              })}
               {q && filteredSpaces.length === 0 && filteredHosts.length === 0 ? (
                 <Text style={{ color: p.faint, fontSize: 13, paddingHorizontal: space.lg, paddingVertical: space.sm }}>
                   没有匹配的电脑或空间

@@ -170,7 +170,8 @@ export const MobileDefaultHomeHeader = memo(function MobileDefaultHomeHeader({
           <Pressable
             testID="mobile-assistant-memories-btn"
             accessibilityRole="button"
-            accessibilityLabel="记忆网"
+            accessibilityLabel="备忘录"
+            accessibilityHint="打开随身备忘录，内含助理记忆入口"
             hitSlop={6}
             onPress={onOpenMemories}
             style={({ pressed }) => ({

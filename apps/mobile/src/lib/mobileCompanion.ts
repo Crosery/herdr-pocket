@@ -217,7 +217,7 @@ export interface MobileTraceStepInput {
 
 export type MobileTraceToolIconName =
   | "head-lightbulb-outline"
-  | "information-outline"
+  | "information-outline" | "timer-outline"
   | "console"
   | "magnify"
   | "web"
@@ -385,8 +385,9 @@ export function resolveMobileExecLivePresentation(opts: {
 export function classifyMobileToolIconName(title: string, stepKind?: string): MobileTraceToolIconName {
   const kind = (stepKind ?? "").toLowerCase();
   if (kind === "thinking") return "head-lightbulb-outline";
-  if (kind === "note") return "information-outline";
+  if (kind === "note" || /^(agent_message|协作消息)$/i.test(title)) return "information-outline";
   const signal = `${kind} ${title}`;
+  if (kind === "wait" || /等待页面|等待加载|wait_for/i.test(signal)) return "timer-outline";
   if (/截取画面|截屏|screenshot|visual_diff|校验画面/i.test(signal)) return "camera-outline";
   if (/点击|拖拽|操控桌面|批量操作|行动链|click|drag|computer_act/i.test(signal)) return "cursor-default-click-outline";
   if (kind === "search" || /联网搜索|搜索|检索|grep|find/i.test(signal)) return "magnify";
@@ -509,14 +510,13 @@ export function buildMobileInterleavedTraceTimeline(params: {
       } else {
         const label = sanitizeMobileToolCompactTitle(formatStep(st.title));
         const detail = (st.detail ?? "").trim();
-        toolLabels.push(label);
-        if (st.status === "running" && !runningToolTitle) {
-          runningToolTitle = label;
-        }
+        const iconName = classifyMobileToolIconName(label, st.kind);
+        if (iconName !== "information-outline") toolLabels.push(label);
+        if (st.status === "running" && iconName !== "information-outline") runningToolTitle = label;
         entries.push({
           id: st.id,
           kind: "tool",
-          iconName: classifyMobileToolIconName(label, st.kind),
+          iconName,
           title: label,
           preview: detail && detail !== label ? formatMobileToolCompactPreview(detail, label) : "",
           fullText: detail,

@@ -676,7 +676,7 @@ function DisplaySettingsEntryRow() {
   const chatDisplayMode = useSettings((x) => x.chatDisplayMode);
   const showShells = useSettings((x) => x.showShells);
   const summary = [
-    `${SCALE_LABEL[textScale] ?? "标准"}字号`,
+    `${SCALE_LABEL[textScale] ?? Math.round(textScale * 100) + "%"}字号`,
     CHAT_MODE_LABEL[chatDisplayMode],
     showShells ? "含普通终端" : null,
   ]

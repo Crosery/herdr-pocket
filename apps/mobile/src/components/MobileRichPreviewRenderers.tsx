@@ -8,7 +8,7 @@
  * - `MobileSvgViewer` (native `SvgXml` vector preview with zoom & checkerboard)
  * - `MobileHtmlPreviewView` (offline native HTML preview + text fallback)
  */
-import { Component, memo, useCallback, useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
+import { Component, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from "react";
 import {
   Image,
   Linking,
@@ -22,6 +22,8 @@ import {
   type LayoutChangeEvent,
 } from "react-native";
 import { requireNativeView } from "expo";
+import { MarkdownWebContext } from "./MarkdownWebLinks";
+import { resolveMobileRemoteLink } from "../lib/mobileRemoteLinkRouter";
 import { PocketNative } from "../../modules/pocket-native";
 import { prepareMobileHtml, resolveMobileHtmlImages, mobileHtmlFallback, type HtmlImageResolver } from "../lib/mobileHtmlPreview";
 import { FlashList, type ListRenderItem } from "@shopify/flash-list";
@@ -78,7 +80,7 @@ const SWIPE_HORIZONTAL_BIAS = 1.35;
 const SVG_MIN_ZOOM = 0.5;
 const SVG_MAX_ZOOM = 4;
 const SVG_ZOOM_STEP = 0.25;
-const SAFE_LINK_SCHEME_RE = /^(?:https?|mailto|tel):/i;
+const SAFE_LINK_SCHEME_RE = /^(?:mailto|tel):/i;
 
 // ---------------------------------------------------------------------------
 // Shared Checkerboard Backdrop (Cross-platform iOS + Android SVG tiles)
@@ -593,6 +595,7 @@ function DocRunsText({
   align?: "left" | "center" | "right";
   p: Palette;
 }) {
+  const openRemote = useContext(MarkdownWebContext);
   if (runs.length === 0 || (runs.length === 1 && runs[0]!.text === "")) {
     return <View style={{ height: Math.round(baseLineHeight * 0.5) }} />;
   }
@@ -616,17 +619,15 @@ function DocRunsText({
               : run.strike
                 ? ("line-through" as const)
                 : ("none" as const);
-        const safeHref = run.href && SAFE_LINK_SCHEME_RE.test(run.href) ? run.href : undefined;
+        const remote = run.href && resolveMobileRemoteLink(run.href).kind !== "other";
+        const safeHref = run.href && (remote ? openRemote : SAFE_LINK_SCHEME_RE.test(run.href)) ? run.href : undefined;
         return (
           <Text
             key={idx}
-            onPress={
-              safeHref
-                ? () => {
-                    void Linking.openURL(safeHref).catch(() => {});
-                  }
-                : undefined
-            }
+            onPress={safeHref ? () => {
+              if (remote) openRemote?.(safeHref);
+              else void Linking.openURL(safeHref).catch(() => {});
+            } : undefined}
             style={{
               fontFamily: run.code ? fonts.mono : run.bold ? fonts.bodyBold : undefined,
               fontWeight: run.bold ? "700" : undefined,
@@ -660,6 +661,7 @@ export function MobileDocViewer({
   onOpenExternal?: () => void;
 }) {
   const p = usePalette();
+  const openRemote = useContext(MarkdownWebContext);
   const resolvedDoc = useMemo<DocPreviewData | null>(() => {
     if (doc && doc.blocks.length > 0) return doc;
     if (previewHtml && previewHtml.trim().length > 0) return parseHtmlToDocBlocks(previewHtml);
@@ -751,6 +753,8 @@ export function MobileDocViewer({
                 );
               }
               if (block.kind === "image") {
+                if (resolveMobileRemoteLink(block.src).kind !== "other") return openRemote ?
+                  <PocketButton key={bi} variant="soft" onPress={() => openRemote(block.src)}>在来源电脑查看图片</PocketButton> : null;
                 return (
                   <Pressable
                     key={bi}
@@ -766,11 +770,7 @@ export function MobileDocViewer({
                       alignItems: "center",
                     }}
                   >
-                    <Image
-                      source={{ uri: block.src }}
-                      resizeMode="contain"
-                      style={{ width: "100%", height: 220 }}
-                    />
+                    <Image source={{ uri: block.src }} resizeMode="contain" style={{ width: "100%", height: 220 }} />
                   </Pressable>
                 );
               }
@@ -886,6 +886,7 @@ export function MobileSlideViewer({
   onPreviewImage?: (uri: string, alt?: string) => void;
   onOpenExternal?: () => void;
 }) {
+  const openRemote = useContext(MarkdownWebContext);
   const p = usePalette();
   const [singleMode, setSingleMode] = useState(false);
   const [curSlide, setCurSlide] = useState(0);
@@ -1111,10 +1112,9 @@ export function MobileSlideViewer({
 
               {slide.images.length > 0 ? (
                 <View style={{ gap: space.xs }}>
-                  {slide.images.map((src, ii) => (
-                    <Pressable
-                      key={ii}
-                      accessibilityRole="button"
+                  {slide.images.map((src, ii) => resolveMobileRemoteLink(src).kind !== "other" ?
+                    (openRemote ? <PocketButton key={ii} variant="soft" onPress={() => openRemote(src)}>在来源电脑查看图片</PocketButton> : null) : (
+                    <Pressable key={ii} accessibilityRole="button"
                       accessibilityLabel={`全屏查看第 ${slide.index} 页图片 ${ii + 1}`}
                       onPress={() => onPreviewImage?.(src, `第 ${slide.index} 页 · 图片 ${ii + 1}`)}
                       style={{

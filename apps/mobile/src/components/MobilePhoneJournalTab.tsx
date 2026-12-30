@@ -8,11 +8,14 @@
  * Preserves exported `MobilePhoneJournalTab` + `MobilePhoneJournalTabProps` compatibility and
  * enforces strict assistant scope boundaries (non-main bots never leak main assistant's sources).
  */
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type ComponentRef } from "react";
 import { Pressable, ScrollView, StyleSheet, TextInput, View } from "react-native";
 import { Text } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import type { SocialQrPlatform } from "@herdr-pocket/protocol";
+import type {
+  AssistantConnectorConfig, PhoneTeamMessage, PhoneTeamSummary, SocialPhoneAccount,
+  SocialPhoneActivityEvent, SocialPhoneThread, SocialQrPlatform,
+} from "@herdr-pocket/protocol";
 import { useAssistant } from "../lib/assistant";
 import { loadConfig, loadMemories, useAssistantConfig } from "../lib/assistantConfig";
 import {
@@ -21,6 +24,7 @@ import {
 } from "../lib/mobilePhoneDefaultTheme";
 import {
   type MobilePhoneExternalThread,
+  type MobilePhonePartnerThread,
   type MobilePhoneSkinPalette,
 } from "../lib/mobilePhoneSkins";
 import {
@@ -33,6 +37,7 @@ import {
 import { resolveTactilePressScale, triggerCommitHaptic } from "../theme/pocketMotion";
 import { fonts } from "../theme/tokens";
 import { MobilePhoneSourceConnectView, type MobilePhoneConnectMode } from "./MobilePhoneSourceConnectView";
+import { MobilePhoneActivityPane } from "./MobilePhoneActivityPane";
 import { MobilePhoneSourcesOnboarding } from "./MobilePhoneSourcesOnboarding";
 
 type SourcesSectionFilter = "all" | "accounts" | "feeds";
@@ -47,15 +52,34 @@ export interface MobilePhoneJournalTabProps {
   botMemorySummary?: string;
   reducedMotion: boolean;
   externalThreads?: readonly MobilePhoneExternalThread[];
+  scopedConnectors?: readonly AssistantConnectorConfig[];
+  online?: boolean;
   server?: string | null;
   tokenOverride?: string | null;
   fetchImpl?: typeof fetch;
+  deviceId?: string | null;
+  generationUid?: string;
+  authorized?: boolean;
+  activityOnly?: boolean;
+  teamRooms?: readonly PhoneTeamSummary[];
+  teamMessagesByRoom?: ReadonlyMap<string, readonly PhoneTeamMessage[]>;
+  recentActivity?: readonly SocialPhoneActivityEvent[];
+  remoteSocialThreads?: readonly SocialPhoneThread[];
+  remoteAccounts?: readonly SocialPhoneAccount[];
+  partnerThreads?: readonly MobilePhonePartnerThread[];
+  onOpenTeamRoom?: (roomId: string) => void;
+  onOpenThread?: (id: string) => void;
+  onOpenAgent?: (key: string, available: () => boolean) => Promise<boolean>;
   onRefreshSocialPhone?: () => void;
   onFilterByChannel?: (channel: MobilePhoneSocialChannel) => void;
   onRegisterBackHandler?: (handler: (() => boolean) | null) => void;
 }
 
-export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
+export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab(props: MobilePhoneJournalTabProps) {
+  return props.activityOnly ? <MobilePhoneActivityPane {...props} /> : <SourceJournal {...props} />;
+});
+
+const SourceJournal = memo(function SourceJournal({
   skin,
   isDefaultTheme,
   isDark,
@@ -65,6 +89,8 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
   botMemorySummary,
   reducedMotion,
   externalThreads = [],
+  scopedConnectors,
+  online,
   server,
   tokenOverride,
   fetchImpl,
@@ -84,6 +110,12 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [connectRoute, setConnectRoute] = useState<{ mode: MobilePhoneConnectMode; platform?: SocialQrPlatform | null } | null>(null);
+  const [savingUpdateId, setSavingUpdateId] = useState<string | null>(null);
+  const [savedUpdateIds, setSavedUpdateIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [updateTaskNotice, setUpdateTaskNotice] = useState<string | null>(null);
+  const scrollRef = useRef<ComponentRef<typeof ScrollView> | null>(null);
+  const savedScrollYRef = useRef(0);
+  const scopeEpochRef = useRef(0);
 
   const isMain = assistantId === "main";
   const resolvedDefault = isDefaultTheme ?? isMobilePhoneDefaultPalette(skin);
@@ -99,14 +131,14 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
     if (memories === null && !memoriesError) void loadMemories();
   }, [isMain, config, configError, memories, memoriesError]);
 
+  const connectors = scopedConnectors ?? (isMain ? config?.connectors : undefined);
   const socialAccounts = useMemo(
-    () => (isMain ? deriveMobilePhoneSocialAccounts(config?.connectors, externalThreads) : []),
-    [isMain, config?.connectors, externalThreads],
+    () => deriveMobilePhoneSocialAccounts(connectors, externalThreads), [connectors, externalThreads],
   );
 
   const subscriptionSources = useMemo(
-    () => (isMain ? deriveMobilePhoneSubscriptionSources(config?.connectors) : []),
-    [isMain, config?.connectors],
+    () => (isMain ? deriveMobilePhoneSubscriptionSources(connectors) : []),
+    [isMain, connectors],
   );
 
   const scopeView = useMemo(
@@ -159,14 +191,56 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
     }
   };
 
-  const hasAnyItems = (isMain ? socialAccounts.length + subscriptionSources.length : 0) + scopeView.updates.length > 0;
+  const hasAnyItems = socialAccounts.length + subscriptionSources.length + scopeView.updates.length > 0;
   const showFilterAndSearch = hasAnyItems || q.length > 0;
-  const showAccounts = isMain && (sectionFilter === "all" || sectionFilter === "accounts");
+  const showAccounts = (isMain || socialAccounts.length > 0) && (sectionFilter === "all" || sectionFilter === "accounts");
   const showFeeds = sectionFilter === "all" || sectionFilter === "feeds";
 
   const openConnect = (mode: MobilePhoneConnectMode, platform: SocialQrPlatform | null = null) => {
     triggerCommitHaptic(reducedMotion);
     setConnectRoute({ mode, platform });
+  };
+
+  useEffect(() => {
+    scopeEpochRef.current += 1;
+    savedScrollYRef.current = 0;
+    setSavedUpdateIds(new Set());
+    setUpdateTaskNotice(null);
+  }, [assistantId, server]);
+
+  useEffect(() => {
+    if (!connectRoute && savedScrollYRef.current > 0) {
+      scrollRef.current?.scrollTo?.({ y: savedScrollYRef.current, animated: false });
+    }
+  }, [connectRoute]);
+
+  const handleSaveUpdateTask = async (entry: MobilePhoneDynamicUpdate) => {
+    if (!isMain || savingUpdateId || savedUpdateIds.has(entry.id)) return;
+    const epoch = scopeEpochRef.current;
+    setSavingUpdateId(entry.id);
+    setUpdateTaskNotice(null);
+    try {
+      const [{ updateWorkspaceItem }, { formatDateKey }, { buildTaskFromWorkEntry }] = await Promise.all([
+        import("../lib/assistantWorkspace"),
+        import("../lib/mobileCalendar"),
+        import("../lib/mobilePhoneActivity"),
+      ]);
+      if (epoch !== scopeEpochRef.current) return;
+      const now = Date.now();
+      const task = buildTaskFromWorkEntry(
+        { id: `source-update:${entry.id}`, title: entry.title, detail: entry.body, source: entry.sourceLabel },
+        formatDateKey(now),
+        now,
+      );
+      await updateWorkspaceItem(task.id, { kind: "task", value: task }, { strict: true, expectedBase: 0 });
+      if (epoch !== scopeEpochRef.current) return;
+      setSavedUpdateIds(prev => { const next = new Set(prev); next.add(entry.id); return next; });
+      setUpdateTaskNotice("已加入日历任务");
+    } catch {
+      if (epoch === scopeEpochRef.current) setUpdateTaskNotice("未确认任务写入，请先核对日历");
+    } finally {
+      if (epoch === scopeEpochRef.current) setSavingUpdateId(null);
+    }
   };
 
   useEffect(() => {
@@ -186,8 +260,10 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
     return (
       <View testID="phone-sources-tab" style={{ flex: 1 }}>
         <MobilePhoneSourceConnectView
+          key={JSON.stringify([server, assistantId, online])}
           mode={connectRoute.mode}
           initialPlatform={connectRoute.platform ?? null}
+          online={online}
           skin={skin}
           isDefaultTheme={resolvedDefault}
           isDark={resolvedDark}
@@ -262,10 +338,10 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
             </Text>
           </View>
 
-          <Text numberOfLines={expanded ? 4 : 1} style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: skin.ink }}>
+          <Text numberOfLines={expanded ? undefined : 1} style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: skin.ink }}>
             {entry.title}
           </Text>
-          <Text numberOfLines={expanded ? 12 : 2} style={{ fontSize: 12, lineHeight: 17.5, color: skin.muted }}>
+          <Text selectable={expanded} numberOfLines={expanded ? undefined : 2} style={{ fontSize: 12, lineHeight: 17.5, color: skin.muted }}>
             {entry.body}
           </Text>
 
@@ -282,6 +358,27 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
               <Text style={{ fontSize: 11.5, lineHeight: 17, color: skin.ink }}>「{entry.sourceQuote}」</Text>
             </View>
           ) : null}
+
+          {expanded && isMain ? (() => {
+            const saved = savedUpdateIds.has(entry.id);
+            return (
+              <Pressable
+                testID={`phone-source-update-to-task-${entry.id}`}
+                accessibilityRole="button"
+                disabled={saved || savingUpdateId === entry.id}
+                onPress={() => handleSaveUpdateTask(entry)}
+                style={({ pressed }) => [
+                  styles.inlineCtaBtn,
+                  { alignSelf: "flex-start", backgroundColor: skin.screen, borderColor: skin.line },
+                  det(pressed, 0.96),
+                ]}
+              >
+                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11, color: saved ? skin.muted : skin.online }}>
+                  {saved ? "已转任务" : savingUpdateId === entry.id ? "正在保存" : "转为任务"}
+                </Text>
+              </Pressable>
+            );
+          })() : null}
 
           {entry.tags.length > 0 ? (
             <View style={styles.tagRow}>
@@ -329,7 +426,7 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
               [
                 { id: "all", label: "全部" },
                 { id: "accounts", label: `外部应用 (${socialAccounts.length})` },
-                { id: "feeds", label: `订阅动态 (${subscriptionSources.length + scopeView.updates.length})` },
+                { id: "feeds", label: `服务与记录 (${subscriptionSources.length + scopeView.updates.length})` },
               ] as const
             ).map((tab) => {
               const active = sectionFilter === tab.id;
@@ -388,7 +485,19 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
         ) : null}
       </View>
 
-      <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 10, gap: 12 }}>
+      {updateTaskNotice ? (
+        <Text accessibilityLiveRegion="polite" style={{ fontSize: 11.5, color: skin.muted, paddingHorizontal: 10, paddingTop: 6 }}>
+          {updateTaskNotice}
+        </Text>
+      ) : null}
+
+      <ScrollView
+        ref={scrollRef}
+        style={{ flex: 1 }}
+        contentContainerStyle={{ padding: 10, gap: 12 }}
+        scrollEventThrottle={16}
+        onScroll={(e) => { savedScrollYRef.current = e.nativeEvent?.contentOffset?.y ?? 0; }}
+      >
         {/* Zero-item clean onboarding layout — zero `(0)` noise, direct in-phone actions */}
         {!showFilterAndSearch ? (
           <MobilePhoneSourcesOnboarding
@@ -412,7 +521,7 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
                   外部应用连接 ({filteredAccounts.length})
                 </Text>
               </View>
-              <Pressable
+              {isMain && <Pressable
                 testID="phone-sources-add-app-btn"
                 accessibilityRole="button"
                 onPress={() => openConnect("apps", null)}
@@ -424,33 +533,13 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
               >
                 <MaterialCommunityIcons name="plus" size={12} color={skin.online} />
                 <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11, color: skin.online }}>添加连接</Text>
-              </Pressable>
+              </Pressable>}
             </View>
 
             {filteredAccounts.length === 0 ? (
-              <View style={[styles.emptyCard, { backgroundColor: skin.surfaceSoft, borderColor: skin.line }]}>
-                <MaterialCommunityIcons name="cellphone-link" size={22} color={skin.online} />
-                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: skin.ink }}>
-                  {q ? "没有匹配的外部应用" : "尚未接入外部应用"}
-                </Text>
-                <Text style={{ fontSize: 11.5, color: skin.muted, textAlign: "center", lineHeight: 17 }}>
-                  已接入的飞书、微信、QQ、钉钉与企业微信消息会自动汇总到{assistantName}的手机内。
-                </Text>
-                {!q ? (
-                  <Pressable
-                    testID="phone-sources-empty-add-app-btn"
-                    accessibilityRole="button"
-                    onPress={() => openConnect("apps", null)}
-                    style={({ pressed }) => [
-                      styles.inlineCtaBtn,
-                      { backgroundColor: uiAccents.actionBg, borderColor: uiAccents.actionBorder },
-                      det(pressed),
-                    ]}
-                  >
-                    <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11.5, color: uiAccents.actionInk }}>接入外部应用</Text>
-                  </Pressable>
-                ) : null}
-              </View>
+              <Text style={{ fontSize: 12, color: skin.muted, paddingVertical: 8 }}>
+                {q ? "没有匹配的外部应用" : "尚未接入外部应用"}
+              </Text>
             ) : (
               <View style={{ gap: 6 }}>
                 {filteredAccounts.map((acct) => {
@@ -536,7 +625,7 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
               <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
                 <MaterialCommunityIcons name="rss" size={14} color={skin.online} />
                 <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: skin.ink }}>
-                  {isMain ? "消息订阅与动态源" : `${assistantName}专属摘要`}
+                  {isMain ? "服务与订阅" : `${assistantName}专属摘要`}
                 </Text>
               </View>
               {isMain ? (
@@ -634,31 +723,9 @@ export const MobilePhoneJournalTab = memo(function MobilePhoneJournalTab({
             ) : null}
 
             {filteredUpdates.length === 0 && filteredSubSources.length === 0 ? (
-              <View style={[styles.emptyCard, { backgroundColor: skin.surfaceSoft, borderColor: skin.line }]}>
-                <MaterialCommunityIcons name="newspaper-variant-outline" size={22} color={skin.online} />
-                <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: skin.ink }}>
-                  {q ? "未找到匹配的订阅或动态" : isMain ? "暂无新的订阅与动态记录" : `${assistantName}暂无专属摘要`}
-                </Text>
-                <Text style={{ fontSize: 11.5, color: skin.muted, textAlign: "center", lineHeight: 17 }}>
-                  {isMain
-                    ? "今日简报、日程提醒与已开启的 RSS / 订阅信息源会自动沉淀在这里。"
-                    : "为保护隐私，协作伙伴不会读取主助理的个人订阅与消息来源。"}
-                </Text>
-                {!q && isMain ? (
-                  <Pressable
-                    testID="phone-sources-empty-add-rss-btn"
-                    accessibilityRole="button"
-                    onPress={() => openConnect("rss", null)}
-                    style={({ pressed }) => [
-                      styles.inlineCtaBtn,
-                      { backgroundColor: skin.screen, borderColor: skin.line, borderWidth: uiAccents.borderThin },
-                      det(pressed),
-                    ]}
-                  >
-                    <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11.5, color: skin.ink }}>添加订阅源</Text>
-                  </Pressable>
-                ) : null}
-              </View>
+              <Text style={{ fontSize: 12, color: skin.muted, paddingVertical: 8 }}>
+                {q ? "没有匹配的记录" : isMain ? "尚无订阅、提醒或记忆" : "暂无专属摘要"}
+              </Text>
             ) : (
               <View style={{ gap: 7 }}>{filteredUpdates.map(renderUpdateCard)}</View>
             )}
@@ -675,13 +742,13 @@ export const MobilePhoneSourcesTab = MobilePhoneJournalTab;
 
 const styles = StyleSheet.create({
   headerDeck: { paddingHorizontal: 10, paddingVertical: 8, gap: 7, borderBottomWidth: 1.5 },
-  rowBetween: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 6 },
+  rowBetween: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 6 },
   iconKey: { width: 26, height: 26, borderRadius: 8, borderWidth: 1.5, alignItems: "center", justifyContent: "center" },
-  filterRow: { flexDirection: "row", gap: 6 },
-  filterPill: { paddingHorizontal: 9, paddingVertical: 4.5, borderRadius: 8, borderWidth: 1.5 },
+  filterRow: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
+  filterPill: { paddingHorizontal: 7, paddingVertical: 6, borderRadius: 8, borderWidth: 1.5 },
   searchRow: { flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 9, borderRadius: 9, borderWidth: 1.5 },
-  sectionHeaderRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
-  sectionAddBtn: { flexDirection: "row", alignItems: "center", gap: 3, paddingHorizontal: 8, paddingVertical: 3.5, borderRadius: 8 },
+  sectionHeaderRow: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", justifyContent: "space-between", gap: 8 },
+  sectionAddBtn: { minHeight: 34, flexDirection: "row", alignItems: "center", gap: 3, paddingHorizontal: 8, paddingVertical: 3.5, borderRadius: 8 },
   inlineCtaBtn: { marginTop: 4, paddingHorizontal: 12, paddingVertical: 6.5, borderRadius: 8, borderWidth: 1 },
   accountRow: { flexDirection: "row", alignItems: "center", gap: 9, padding: 9, borderRadius: 11, borderWidth: 1.5, borderBottomWidth: 3, borderRightWidth: 2.5 },
   accountIconBox: { width: 34, height: 34, borderRadius: 9, borderWidth: 1.5, alignItems: "center", justifyContent: "center" },

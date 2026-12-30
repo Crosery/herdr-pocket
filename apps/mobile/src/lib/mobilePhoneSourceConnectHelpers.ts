@@ -14,7 +14,7 @@ export const FEISHU_SCENARIO_CHIPS: ReadonlyArray<{ value: FeishuScenarioMode; l
   { value: "quiet_observer", label: "安静观察" },
 ];
 
-const MOCK_SERVER_PREFIX_RE = /^mock:\/\//i;
+const MOCK_SERVER_PREFIX_RE = /^(?:mock|demo):\/\//i;
 
 export function isDemoRelayAddress(server?: string | null): boolean {
   return Boolean(server && MOCK_SERVER_PREFIX_RE.test(server.trim()));
@@ -115,7 +115,7 @@ export type MobilePhoneSystemBackAction =
  */
 export function resolveMobilePhoneSystemBackAction(state: {
   hasChildBackHandler: boolean;
-  activeTab: "messages" | "partners" | "sources" | "dressup";
+  activeTab: "messages" | "partners" | "activity" | "sources" | "dressup";
   hasActiveThread: boolean;
   hasActiveUpdate: boolean;
 }): MobilePhoneSystemBackAction {

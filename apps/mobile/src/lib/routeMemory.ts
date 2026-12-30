@@ -9,6 +9,7 @@
  */
 import {
   DIRECT_FAST_REPROBE_DELAYS_MS,
+  DIRECT_LAN_PREFERENCE_GRACE_MS,
   DIRECT_ROUTE_FAIL_BACKOFF_BASE_MS,
   DIRECT_ROUTE_FAIL_BACKOFF_MAX_MS,
   DIRECT_ROUTE_MEMORY_TTL_MS,
@@ -16,10 +17,13 @@ import {
   isCgnatVpnDirectHost,
   normalizeDirectRoutePreference,
   parseDirectIpv4Octets,
+  planFirstBatchDirectRace,
   type DirectEndpoint,
   type DirectRoutePreference,
   type PortalMobileZoomMode,
 } from "@herdr-pocket/protocol";
+
+export { planFirstBatchDirectRace };
 
 const MOBILE_ROUTE_MEMORY_STORAGE_KEY = "herdr.mobile.direct.routeMemory.v1";
 const MOBILE_ROUTE_PREF_STORAGE_KEY = "herdr.mobile.direct.routePreference.v1";
@@ -66,7 +70,7 @@ export interface MobileNetworkTopologyHints {
 
 const MOBILE_HOTSPOT_IFACE_RE = /^(?:bridge100|ap\d+|pdp_ip\d+|rndis\d+|usb\d+)$/i;
 const MOBILE_WIFI_IFACE_RE = /^(?:en\d+|wlan\d+|wlp\S+|wi-fi|wifi)$/i;
-const MOBILE_VPN_IFACE_RE = /^(?:utun\d+|tun\d+|tailscale\d*|wg\d+|zt\S+|ipsec\d*)$/i;
+const MOBILE_VPN_IFACE_RE = /^(?:utun\d+|tun\d+|wt\d*|netbird\S*|tailscale\d*|wg\d+|zt\S+|ipsec\d*)$/i;
 
 function isMobileHotspotSubnetIpv4(addr: string): boolean {
   const oct = parseDirectIpv4Octets(addr);
@@ -359,44 +363,52 @@ export class MobileRouteMemory {
     if (filtered.length <= 1) return filtered;
 
     const routes = this.buckets.get(this.bucketKey(hostId, fingerprint));
-    const healthy: Array<{ ep: DirectEndpoint; score: number; idx: number }> = [];
-    const cooled: Array<{ ep: DirectEndpoint; cooldownUntil: number; idx: number }> = [];
-
-    filtered.forEach((ep, idx) => {
-      const rec = routes?.get(mobileRouteKey(ep));
-      if (rec && rec.cooldownUntil > t) {
-        cooled.push({ ep, cooldownUntil: rec.cooldownUntil, idx });
-        return;
+    const rankGroup = (group: readonly DirectEndpoint[]): DirectEndpoint[] => {
+      if (group.length <= 1) return [...group];
+      const healthy: Array<{ ep: DirectEndpoint; score: number; idx: number }> = [];
+      const cooled: Array<{ ep: DirectEndpoint; cooldownUntil: number; idx: number }> = [];
+      group.forEach((ep, idx) => {
+        const rec = routes?.get(mobileRouteKey(ep));
+        if (rec && rec.cooldownUntil > t) {
+          cooled.push({ ep, cooldownUntil: rec.cooldownUntil, idx });
+          return;
+        }
+        let score = idx * 100;
+        if (rec && rec.lastSuccessAt > 0 && rec.emaRttMs > 0) {
+          score = rec.emaRttMs - 1_000;
+        }
+        if (opts?.topology?.isVpnOverWifi && pref === "auto" && isMobileVirtualMeshEndpoint(ep)) {
+          score += 120;
+        }
+        if (opts?.topology?.isPersonalHotspot && ep.kind === "lan") {
+          score -= 80;
+        }
+        healthy.push({ ep, score, idx });
+      });
+      healthy.sort((a, b) => a.score - b.score || a.idx - b.idx);
+      if (healthy.length >= 2) {
+        const topRec = routes?.get(mobileRouteKey(healthy[0]!.ep));
+        const secondRec = routes?.get(mobileRouteKey(healthy[1]!.ep));
+        if (
+          topRec && secondRec && topRec.emaRttMs > 0 && secondRec.emaRttMs > 0 &&
+          secondRec.lastSuccessAt > topRec.lastSuccessAt &&
+          !shouldSwitchMobileRoute(secondRec.emaRttMs, topRec.emaRttMs)
+        ) {
+          const tmp = healthy[0]!; healthy[0] = healthy[1]!; healthy[1] = tmp;
+        }
       }
-      let score = idx * 100;
-      if (rec && rec.lastSuccessAt > 0 && rec.emaRttMs > 0) {
-        score = rec.emaRttMs - 1_000;
-      }
-      if (opts?.topology?.isVpnOverWifi && pref === "auto" && isMobileVirtualMeshEndpoint(ep)) {
-        score += 120;
-      }
-      if (opts?.topology?.isPersonalHotspot && ep.kind === "lan") {
-        score -= 80;
-      }
-      healthy.push({ ep, score, idx });
-    });
-
-    healthy.sort((a, b) => a.score - b.score || a.idx - b.idx);
-    if (healthy.length >= 2) {
-      const topRec = routes?.get(mobileRouteKey(healthy[0]!.ep));
-      const secondRec = routes?.get(mobileRouteKey(healthy[1]!.ep));
-      if (
-        topRec && secondRec && topRec.emaRttMs > 0 && secondRec.emaRttMs > 0 &&
-        secondRec.lastSuccessAt > topRec.lastSuccessAt &&
-        !shouldSwitchMobileRoute(secondRec.emaRttMs, topRec.emaRttMs)
-      ) {
-        const tmp = healthy[0]!; healthy[0] = healthy[1]!; healthy[1] = tmp;
-      }
+      cooled.sort((a, b) => a.cooldownUntil - b.cooldownUntil || a.idx - b.idx);
+      return healthy.length > 0
+        ? [...healthy.map((x) => x.ep), ...cooled.map((x) => x.ep)]
+        : cooled.map((x) => x.ep);
+    };
+    if (pref === "tailnet_only") {
+      // Explicit "优先虚拟组网" MUST keep VPN/mesh strictly ahead of stale learned LAN entries, while keeping LAN as fallback.
+      const vpnOnly = filtered.filter((ep) => isMobileVirtualMeshEndpoint(ep));
+      const fallback = filtered.filter((ep) => !isMobileVirtualMeshEndpoint(ep));
+      return [...rankGroup(vpnOnly), ...rankGroup(fallback)];
     }
-    cooled.sort((a, b) => a.cooldownUntil - b.cooldownUntil || a.idx - b.idx);
-    return healthy.length > 0
-      ? [...healthy.map((x) => x.ep), ...cooled.map((x) => x.ep)]
-      : cooled.map((x) => x.ep);
+    return rankGroup(filtered);
   }
 
   private trimBounds(): void {
@@ -416,6 +428,191 @@ export class MobileRouteMemory {
 }
 
 export const mobileRouteMemory = new MobileRouteMemory();
+
+/**
+ * Bounded healthy-LAN preference latch for concurrent first-batch LAN + VPN dialing on Mobile:
+ * in `auto` mode, defers a VPN winner for up to `DIRECT_LAN_PREFERENCE_GRACE_MS` (25ms) only while
+ * at least one first-batch LAN probe is still in flight; commits VPN immediately if all LAN probes fail.
+ */
+export interface MobileLanGraceLatch<T> {
+  onLanSettled(commit: (v: T) => void, closeLoser?: (v: T) => void): void;
+  onCandidateWon(lane: "lan" | "vpn" | "other", value: T, commit: (v: T) => void, closeLoser: (v: T) => void): "committed" | "deferred" | "closed";
+  onDeferredDropped(value: T, commit: (v: T) => void, closeLoser: (v: T) => void): boolean;
+  flushIfAllDone(commit: (v: T) => void, closeLoser?: (v: T) => void): boolean;
+  cancel(closeLoser: (v: T) => void): void;
+}
+
+export function createMobileLanGraceLatch<T>(
+  pendingLanCount: number,
+  preferLanOverVpn: boolean,
+  graceMs = DIRECT_LAN_PREFERENCE_GRACE_MS,
+  isAlive?: (value: T) => boolean,
+): MobileLanGraceLatch<T> {
+  let pendingLan = Math.max(0, Math.floor(pendingLanCount));
+  const useGrace = Boolean(preferLanOverVpn && graceMs > 0 && pendingLan > 0);
+  const alive = (v: T) => (isAlive ? isAlive(v) : true);
+  let committed = false;
+  let deferred: { value: T; lane: "vpn" | "other"; timer: ReturnType<typeof setTimeout> } | null = null;
+  let backup: { value: T; lane: "other" } | null = null;
+
+  const dropBackup = (closeLoser?: (v: T) => void, keep?: T) => {
+    if (!backup) return;
+    const b = backup;
+    backup = null;
+    if (b.value !== keep) closeLoser?.(b.value);
+  };
+  const dropPrimary = (closeLoser?: (v: T) => void, keep?: T) => {
+    if (!deferred) return;
+    const d = deferred;
+    deferred = null;
+    clearTimeout(d.timer);
+    if (d.value !== keep) closeLoser?.(d.value);
+  };
+  const commitNow = (val: T, commit: (v: T) => void, closeLoser?: (v: T) => void) => {
+    committed = true;
+    dropPrimary(closeLoser, val);
+    dropBackup(closeLoser, val);
+    commit(val);
+  };
+  const commitDeferred = (commit: (v: T) => void, closeLoser?: (v: T) => void): boolean => {
+    while (deferred && !committed) {
+      const d = deferred;
+      deferred = null;
+      clearTimeout(d.timer);
+      if (alive(d.value)) {
+        commitNow(d.value, commit, closeLoser);
+        return true;
+      }
+      closeLoser?.(d.value);
+      if (backup) {
+        const b = backup;
+        backup = null;
+        if (alive(b.value)) {
+          commitNow(b.value, commit, closeLoser);
+          return true;
+        }
+        closeLoser?.(b.value);
+      }
+    }
+    return false;
+  };
+  const armDeferred = (value: T, lane: "vpn" | "other", commit: (v: T) => void, closeLoser: (v: T) => void) => {
+    const timer = setTimeout(() => { commitDeferred(commit, closeLoser); }, graceMs);
+    deferred = { value, lane, timer };
+  };
+
+  return {
+    onLanSettled(commit, closeLoser) {
+      pendingLan = Math.max(0, pendingLan - 1);
+      if (pendingLan === 0) commitDeferred(commit, closeLoser);
+    },
+    onCandidateWon(lane, value, commit, closeLoser) {
+      if (lane === "lan") pendingLan = Math.max(0, pendingLan - 1);
+      if (committed || !alive(value)) { closeLoser(value); return "closed"; }
+      if (lane === "lan") { commitNow(value, commit, closeLoser); return "committed"; }
+      if (lane === "vpn") {
+        if (!useGrace || pendingLan === 0) { commitNow(value, commit, closeLoser); return "committed"; }
+        if (deferred) {
+          if (deferred.lane === "vpn") { closeLoser(value); return "closed"; }
+          const prevOther = deferred;
+          deferred = null;
+          clearTimeout(prevOther.timer);
+          dropBackup(closeLoser);
+          backup = { value: prevOther.value, lane: "other" };
+        }
+        armDeferred(value, "vpn", commit, closeLoser);
+        return "deferred";
+      }
+      // `other` (mapped_public / public) MUST NEVER preempt a live deferred VPN or an in-grace LAN.
+      if (deferred) {
+        if (deferred.lane === "vpn" && !backup) {
+          backup = { value, lane: "other" };
+          return "deferred";
+        }
+        closeLoser(value);
+        return "closed";
+      }
+      if (useGrace && pendingLan > 0) {
+        armDeferred(value, "other", commit, closeLoser);
+        return "deferred";
+      }
+      commitNow(value, commit, closeLoser);
+      return "committed";
+    },
+    onDeferredDropped(value, commit, closeLoser) {
+      if (committed) return false;
+      if (deferred && deferred.value === value) {
+        dropPrimary(closeLoser);
+        if (backup) {
+          const b = backup;
+          backup = null;
+          if (!alive(b.value)) {
+            closeLoser(b.value);
+          } else if (!useGrace || pendingLan === 0) {
+            commitNow(b.value, commit, closeLoser);
+          } else {
+            armDeferred(b.value, b.lane, commit, closeLoser);
+          }
+        }
+        return true;
+      }
+      if (backup && backup.value === value) {
+        dropBackup(closeLoser);
+        return true;
+      }
+      return false;
+    },
+    flushIfAllDone(commit, closeLoser) {
+      return commitDeferred(commit, closeLoser);
+    },
+    cancel(closeLoser) {
+      committed = true;
+      dropPrimary(closeLoser);
+      dropBackup(closeLoser);
+    },
+  };
+}
+
+/** Builds a bounded concurrent first-batch LAN+VPN dial queue with staggered overflow for Mobile `DirectLink.open`. */
+export function buildMobileDirectDialQueue(
+  endpoints: readonly DirectEndpoint[],
+  preference: DirectRoutePreference,
+): { queue: Array<{ ep: DirectEndpoint; delayMs: number; inFirst: boolean; lane: "lan" | "vpn" | "other" }>; firstBatchLanCount: number } {
+  const plan = planFirstBatchDirectRace(endpoints, { preference });
+  const toLane = (ep: DirectEndpoint): "lan" | "vpn" | "other" => (ep.kind === "lan" ? "lan" : ep.kind === "vpn" ? "vpn" : "other");
+  const queue = [
+    ...plan.firstBatch.map((ep) => ({ ep, delayMs: 0, inFirst: true, lane: toLane(ep) })),
+    ...plan.overflow.map((ep, idx) => ({ ep, delayMs: (idx + 1) * 120, inFirst: false, lane: toLane(ep) })),
+  ];
+  return { queue, firstBatchLanCount: plan.firstBatch.filter((ep) => ep.kind === "lan").length };
+}
+
+/** Per-host bounded `10s -> 20s -> 30s` fast direct re-probe registry for Mobile relay fallbacks. */
+export class MobileFastReprobeRegistry {
+  private readonly map = new Map<string, MobileFastReprobeScheduler>();
+
+  schedule(hostId: string, onProbe: (attempt: number) => void, shouldContinue: () => boolean): void {
+    if (!hostId || mobileRouteMemory.getRoutePreference() === "relay_only") return;
+    let sched = this.map.get(hostId);
+    if (!sched) {
+      sched = new MobileFastReprobeScheduler();
+      this.map.set(hostId, sched);
+    }
+    sched.schedule(onProbe, () => mobileRouteMemory.getRoutePreference() !== "relay_only" && shouldContinue());
+  }
+
+  stop(hostId: string): void {
+    const sched = this.map.get(hostId);
+    if (!sched) return;
+    sched.stop();
+    this.map.delete(hostId);
+  }
+
+  stopAll(): void {
+    for (const sched of this.map.values()) sched.stop();
+    this.map.clear();
+  }
+}
 
 export interface ActiveMobileDirectLinkHandle {
   readonly open: boolean;

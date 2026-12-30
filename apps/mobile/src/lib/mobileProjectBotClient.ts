@@ -7,9 +7,13 @@ import { create } from "zustand";
 import {
   ADVISOR_READ_ONLY_BADGE_LABEL,
   ADVISOR_TABLE_COLUMNS,
+  BOT_SPECIALTY_MAX_CHARS,
   PROJECT_BOT_API_PREFIX,
   PROJECT_BOT_DEFAULT_COLORS,
+  PROJECT_BOT_LIMITS,
   PROJECT_BOT_OVERVIEW_PATH,
+  PROJECT_ID_RE,
+  UNBOUND_BOT_REPO,
   createEmptyProjectStatusCounts,
   isValidProjectItemCardKind,
   isValidProjectItemStatus,
@@ -313,6 +317,33 @@ export async function loadMobileProjectBotOverview(
     () => useMobileProjectBots.getState().overview,
     { force: opts?.force, bypass: Boolean(opts?.fetchImpl) },
   );
+}
+
+/** Explicit main-phone confirmation only. A stable client id lets an uncertain
+ * receipt be reconciled instead of creating a second permanent assistant. */
+export async function createMobilePhoneSpecialist(
+  input: { name: string; specialty: string; projectId: string; confirmed: boolean; assistantId: string },
+  opts: MobileProjectBotClientOptions & { current: () => boolean },
+): Promise<ProjectBotRecord> {
+  const { projectId } = input;
+  const name = input.name.trim(), specialty = input.specialty.trim();
+  if (!input.confirmed || input.assistantId !== "main" || !opts.current()) throw new Error("请由主助理手机确认新建");
+  if (!name || name.length > PROJECT_BOT_LIMITS.maxNameChars || !specialty || specialty.length > BOT_SPECIALTY_MAX_CHARS ||
+      !PROJECT_ID_RE.test(projectId) || projectId === "main") throw new Error("请检查助理名称和职责");
+  const server = opts.server ?? useSettings.getState().server;
+  if (!server || isMockServer(server) || !/^https?:\/\//i.test(server)) throw new Error("请先连接中继");
+  const token = opts.token ?? await loadToken();
+  if (!token || !opts.current()) throw new Error("设备授权已变更");
+  const options = { ...opts, server, token };
+  const response = await mobileProjectBotRequest<{ bot?: unknown }>(PROJECT_BOT_API_PREFIX, {
+    method: "POST", body: { projectId, name, specialty, roleKind: "specialist", repoPath: UNBOUND_BOT_REPO },
+  }, options);
+  const bot = normalizeMobileBotRecord(response?.bot);
+  const actual = asRecord(response?.bot);
+  if (!opts.current() || !bot || bot.projectId !== projectId || bot.name !== name || bot.repoPath !== UNBOUND_BOT_REPO ||
+      actual?.roleKind !== "specialist" || actual.deviceId) throw new Error("创建回执待核对，请重新同步");
+  await loadMobileProjectBotOverview({ ...options, force: true });
+  return bot;
 }
 
 export async function deleteMobileProjectBot(

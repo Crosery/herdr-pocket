@@ -7,71 +7,30 @@
  */
 import { create } from "zustand";
 import type {
-  AssistantItem,
-  AssistantItemAttachment,
-  AssistantMemoryNode,
-  Reminder,
-  TeaDecryptedMessage,
-  TeaRoomSummary,
+  AssistantItem, AssistantItemAttachment, AssistantMemoryNode, Reminder, TeaDecryptedMessage, TeaRoomSummary,
 } from "@herdr-pocket/protocol";
 
-export type MobilePhoneTabId = "messages" | "partners" | "sources" | "journal" | "dressup" | "dress";
+export type MobilePhoneTabId = "messages" | "partners" | "memo" | "activity" | "sources" | "journal" | "dressup" | "dress";
 export type MobilePhoneChannelId = "all" | "partner" | "feishu" | "wechat" | "qq" | "dingtalk" | "wecom";
-export type MobilePhoneFrameFinish =
-  | "titanium-porcelain"
-  | "ceramic-sky"
-  | "carbon-cinnabar"
-  | "brushed-brass"
-  | "frosted-alloy";
-export type MobilePhoneWallpaperId =
-  | "grid-blueprint"
-  | "diagonal-stripe"
-  | "corner-frame"
-  | "star-dots"
-  | "clean-matte";
+export type MobilePhoneFrameFinish = "titanium-porcelain" | "ceramic-sky" | "carbon-cinnabar" | "brushed-brass" | "frosted-alloy";
+export type MobilePhoneWallpaperId = "grid-blueprint" | "diagonal-stripe" | "corner-frame" | "star-dots" | "clean-matte";
 export type MobilePhoneCharmId = "none" | "signal-tag" | "star-prism" | "gold-seal" | "frost-cube";
 
 /** Unified 「随行电台」 tactical signal accents (every fg/bg pair mathematically WCAG AA). */
 export const MOBILE_PHONE_SIGNALS = {
-  lime: "#D7FA4B",
-  limeInk: "#102629",
-  orange: "#FF7028",
-  orangeInk: "#102629",
-  cyan: "#56E7D6",
-  cyanInk: "#102629",
-  petrolInk: "#102629",
-  chalkInk: "#F1F6ED",
+  lime: "#D7FA4B", limeInk: "#102629", orange: "#FF7028", orangeInk: "#102629",
+  cyan: "#56E7D6", cyanInk: "#102629", petrolInk: "#102629", chalkInk: "#F1F6ED",
 } as const;
 
-export interface MobilePhoneWallpaper {
-  id: MobilePhoneWallpaperId;
-  code: string;
-  name: string;
-  tagline: string;
-  patternKind: MobilePhoneWallpaperId;
-}
-
+export interface MobilePhoneWallpaper { id: MobilePhoneWallpaperId; code: string; name: string; tagline: string; patternKind: MobilePhoneWallpaperId; }
 export interface MobilePhoneFinish {
-  id: MobilePhoneFrameFinish;
-  code: string;
-  name: string;
-  tagline: string;
-  lightShell: string;
-  lightBezel: string;
-  lightSheen: string;
-  darkShell: string;
-  darkBezel: string;
-  darkSheen: string;
+  id: MobilePhoneFrameFinish; code: string; name: string; tagline: string;
+  lightShell: string; lightBezel: string; lightSheen: string; darkShell: string; darkBezel: string; darkSheen: string;
   grainKind: "porcelain" | "enamel" | "carbon" | "brass" | "alloy";
 }
-
 export interface MobilePhoneCharm {
-  id: MobilePhoneCharmId;
-  code: string;
-  name: string;
-  tagline: string;
-  icon: "minus-circle-outline" | "radar" | "star-four-points" | "seal-variant" | "cube-outline";
-  accentColor: string;
+  id: MobilePhoneCharmId; code: string; name: string; tagline: string;
+  icon: "minus-circle-outline" | "radar" | "star-four-points" | "seal-variant" | "cube-outline"; accentColor: string;
 }
 
 export const MOBILE_PHONE_WALLPAPERS: readonly MobilePhoneWallpaper[] = [
@@ -99,45 +58,12 @@ export const MOBILE_PHONE_CHARMS: readonly MobilePhoneCharm[] = [
 ];
 
 export interface MobilePhoneSkinPalette {
-  shell: string;
-  bezel: string;
-  screen: string;
-  surfaceSoft: string;
-  line: string;
-  frameBorder: string;
-  hardShadow: string;
-  sheen: string;
-  watermark: string;
-  ink: string;
-  muted: string;
-  online: string;
-  onlineSoft: string;
-  unread: string;
-  unreadSoft: string;
-  approval: string;
-  approvalSoft: string;
-  badgeRed: string;
-  islandBg: string;
-  bubbleExt: string;
-  bubbleAsst: string;
-  bubbleAsstInk: string;
-  bubbleOwner: string;
-  bubbleOwnerInk: string;
-  accentRing: string;
-  wallpaperId: MobilePhoneWallpaperId;
-  charmId: MobilePhoneCharmId;
-  frameFinish: MobilePhoneFrameFinish;
+  shell: string; bezel: string; screen: string; surfaceSoft: string; line: string; frameBorder: string; hardShadow: string; sheen: string; watermark: string;
+  ink: string; muted: string; online: string; onlineSoft: string; unread: string; unreadSoft: string; approval: string; approvalSoft: string; badgeRed: string;
+  islandBg: string; bubbleExt: string; bubbleAsst: string; bubbleAsstInk: string; bubbleOwner: string; bubbleOwnerInk: string; accentRing: string;
+  wallpaperId: MobilePhoneWallpaperId; charmId: MobilePhoneCharmId; frameFinish: MobilePhoneFrameFinish;
 }
-
-export interface MobilePhoneSkin {
-  id: string;
-  code: string;
-  name: string;
-  tagline: string;
-  frameFinishLabel: string;
-  light: MobilePhoneSkinPalette;
-  dark: MobilePhoneSkinPalette;
-}
+export interface MobilePhoneSkin { id: string; code: string; name: string; tagline: string; frameFinishLabel: string; light: MobilePhoneSkinPalette; dark: MobilePhoneSkinPalette; }
 
 export const DEFAULT_MOBILE_PHONE_SKIN_ID = "mist-porcelain";
 
@@ -145,20 +71,20 @@ export const DEFAULT_MOBILE_PHONE_SKIN_ID = "mist-porcelain";
 export const MOBILE_PHONE_DEFAULT_LIGHT_PALETTE: MobilePhoneSkinPalette = {
   shell: "#F5F7FA", bezel: "#A9B4C2", screen: "#FFFFFF", surfaceSoft: "#F8FAFC", line: "#E2E7EE",
   frameBorder: "#D8DEE7", hardShadow: "#C7D0DB", sheen: "rgba(255,255,255,0.96)", watermark: "rgba(20,24,31,0.04)",
-  ink: "#14181F", muted: "#526073", online: "#0F766E", onlineSoft: "#E1F4F1",
+  ink: "#14181F", muted: "#526073", online: "#6552A0", onlineSoft: "#F0EDFA",
   unread: "#A94316", unreadSoft: "#FFF1DF", approval: "#92550B", approvalSoft: "#FFF3DD",
-  badgeRed: "#B43A21", islandBg: "#FFFFFF", bubbleExt: "#F8FAFC", bubbleAsst: "#E1F4F1",
-  bubbleAsstInk: "#14181F", bubbleOwner: "#1E293B", bubbleOwnerInk: "#F8FAFC", accentRing: "#0F766E",
+  badgeRed: "#B43A21", islandBg: "#FFFFFF", bubbleExt: "#F8FAFC", bubbleAsst: "#F0EDFA",
+  bubbleAsstInk: "#14181F", bubbleOwner: "#231F31", bubbleOwnerInk: "#F8FAFC", accentRing: "#6552A0",
   wallpaperId: "clean-matte", charmId: "none", frameFinish: "titanium-porcelain",
 };
 
 export const MOBILE_PHONE_DEFAULT_DARK_PALETTE: MobilePhoneSkinPalette = {
   shell: "#161A20", bezel: "#424D5B", screen: "#10141A", surfaceSoft: "#191F28", line: "#2B333F",
   frameBorder: "#262F3A", hardShadow: "#090D12", sheen: "rgba(240,247,255,0.16)", watermark: "rgba(241,245,249,0.04)",
-  ink: "#F1F5F9", muted: "#AEBAC9", online: "#2DD4BF", onlineSoft: "#143436",
+  ink: "#F1F5F9", muted: "#AEBAC9", online: "#C8B8F6", onlineSoft: "#302A43",
   unread: "#FFC19D", unreadSoft: "#422B21", approval: "#FFCE84", approvalSoft: "#352A1E",
-  badgeRed: "#FF9C7E", islandBg: "#10141A", bubbleExt: "#191F28", bubbleAsst: "#143436",
-  bubbleAsstInk: "#F1F5F9", bubbleOwner: "#D8F6F2", bubbleOwnerInk: "#142426", accentRing: "#2DD4BF",
+  badgeRed: "#FF9C7E", islandBg: "#10141A", bubbleExt: "#191F28", bubbleAsst: "#302A43",
+  bubbleAsstInk: "#F1F5F9", bubbleOwner: "#ECE7F8", bubbleOwnerInk: "#211C30", accentRing: "#C8B8F6",
   wallpaperId: "clean-matte", charmId: "none", frameFinish: "titanium-porcelain",
 };
 
@@ -292,72 +218,52 @@ export interface MobilePhoneSkinState {
   tryOnHoldOriginal: boolean;
   setGlobalSkin: (skinId: string) => void;
   setAssistantSkin: (assistantId: string, skinId: string) => void;
-  clearAssistantSkin: (assistantId: string) => void;
-  resetAssistantSkin: (assistantId: string) => void;
+  clearAssistantSkin: (assistantId: string) => Promise<boolean>;
+  resetAssistantSkin: (assistantId: string) => Promise<boolean>;
   setAssistantCustom: (assistantId: string, patch: MobilePhoneCustomLook) => void;
   startTryOn: (assistantId: string, initial?: MobilePhoneCustomLook) => void;
-  updateTryOn: (patch: {
-    skinId?: string | null;
-    wallpaperId?: MobilePhoneWallpaperId | null;
-    finishId?: MobilePhoneFrameFinish | null;
-    charmId?: MobilePhoneCharmId | null;
-    holdOriginal?: boolean;
-  }) => void;
+  updateTryOn: (patch: { skinId?: string | null; wallpaperId?: MobilePhoneWallpaperId | null; finishId?: MobilePhoneFrameFinish | null; charmId?: MobilePhoneCharmId | null; holdOriginal?: boolean }) => void;
   setTryOnHoldOriginal: (hold: boolean) => void;
-  commitTryOn: (scope: "assistant" | "global") => void;
+  commitTryOn: (scope: "assistant" | "global") => Promise<boolean>;
   cancelTryOn: () => void;
 }
 
-export function getMobilePhoneSkinById(id: string | null | undefined): MobilePhoneSkin {
-  return MOBILE_PHONE_SKINS.find((s) => s.id === id) ?? MOBILE_PHONE_SKINS[0]!;
-}
-export function getMobilePhoneWallpaperById(id: string | null | undefined): MobilePhoneWallpaper {
-  return MOBILE_PHONE_WALLPAPERS.find((w) => w.id === id) ?? MOBILE_PHONE_WALLPAPERS[0]!;
-}
-export function getMobilePhoneFinishById(id: string | null | undefined): MobilePhoneFinish {
-  return MOBILE_PHONE_FINISHES.find((f) => f.id === id) ?? MOBILE_PHONE_FINISHES[0]!;
-}
-export function getMobilePhoneCharmById(id: string | null | undefined): MobilePhoneCharm {
-  return MOBILE_PHONE_CHARMS.find((c) => c.id === id) ?? MOBILE_PHONE_CHARMS[0]!;
-}
+export function getMobilePhoneSkinById(id: string | null | undefined): MobilePhoneSkin { return MOBILE_PHONE_SKINS.find((s) => s.id === id) ?? MOBILE_PHONE_SKINS[0]!; }
+export function getMobilePhoneWallpaperById(id: string | null | undefined): MobilePhoneWallpaper { return MOBILE_PHONE_WALLPAPERS.find((w) => w.id === id) ?? MOBILE_PHONE_WALLPAPERS[0]!; }
+export function getMobilePhoneFinishById(id: string | null | undefined): MobilePhoneFinish { return MOBILE_PHONE_FINISHES.find((f) => f.id === id) ?? MOBILE_PHONE_FINISHES[0]!; }
+export function getMobilePhoneCharmById(id: string | null | undefined): MobilePhoneCharm { return MOBILE_PHONE_CHARMS.find((c) => c.id === id) ?? MOBILE_PHONE_CHARMS[0]!; }
 
 type ResolvableSkinState = Pick<MobilePhoneSkinState, "globalSkinId" | "perAssistantSkinId"> &
   Partial<Pick<MobilePhoneSkinState, "globalSkinChosen" | "perAssistantCustom" | "tryOnTargetAssistantId" | "tryOnSkinId" | "tryOnWallpaperId" | "tryOnFinishId" | "tryOnCharmId" | "tryOnHoldOriginal">>;
 
 export function resolveMobilePhoneSkin(assistantId: string, state: ResolvableSkinState): MobilePhoneSkin {
-  if (state.tryOnTargetAssistantId === assistantId && state.tryOnHoldOriginal !== true && typeof state.tryOnSkinId === "string" && state.tryOnSkinId.length > 0) {
-    return getMobilePhoneSkinById(state.tryOnSkinId);
-  }
+  if (state.tryOnTargetAssistantId === assistantId && state.tryOnHoldOriginal !== true && typeof state.tryOnSkinId === "string" && state.tryOnSkinId.length > 0) return getMobilePhoneSkinById(state.tryOnSkinId);
   const customSkin = state.perAssistantCustom?.[assistantId]?.skinId;
   if (customSkin) return getMobilePhoneSkinById(customSkin);
   const override = state.perAssistantSkinId[assistantId];
-  if (override) return getMobilePhoneSkinById(override);
-  return getMobilePhoneSkinById(state.globalSkinId);
+  return getMobilePhoneSkinById(override || state.globalSkinId);
 }
 
 export interface MobilePhoneResolvedAppearance {
-  skin: MobilePhoneSkin;
-  wallpaper: MobilePhoneWallpaper;
-  finish: MobilePhoneFinish;
-  charm: MobilePhoneCharm;
-  isTryingOn: boolean;
-  isHoldingOriginal: boolean;
-  hasOverride: boolean;
-  /** True only when user has NOT explicitly chosen any skin (`AT-01..05`) and is not actively previewing try-on. */
-  isFactoryDefault: boolean;
+  skin: MobilePhoneSkin; wallpaper: MobilePhoneWallpaper; finish: MobilePhoneFinish; charm: MobilePhoneCharm;
+  isTryingOn: boolean; isHoldingOriginal: boolean; hasOverride: boolean; isFactoryDefault: boolean;
 }
+
+export const STANDARD_MOBILE_PHONE_SKIN_ID = "standard";
 
 export function resolveMobilePhoneAppearance(assistantId: string, state: ResolvableSkinState): MobilePhoneResolvedAppearance {
   const isTryingOn = state.tryOnTargetAssistantId === assistantId;
   const isHoldingOriginal = isTryingOn && state.tryOnHoldOriginal === true;
   const skin = resolveMobilePhoneSkin(assistantId, state);
   const saved = state.perAssistantCustom?.[assistantId];
+  const savedSkinId = state.perAssistantSkinId[assistantId];
   const wallpaperId = isTryingOn && !isHoldingOriginal && state.tryOnWallpaperId ? state.tryOnWallpaperId : (saved?.wallpaperId ?? skin.light.wallpaperId);
   const finishId = isTryingOn && !isHoldingOriginal && state.tryOnFinishId ? state.tryOnFinishId : (saved?.finishId ?? skin.light.frameFinish);
   const charmId = isTryingOn && !isHoldingOriginal && state.tryOnCharmId ? state.tryOnCharmId : (saved?.charmId ?? skin.light.charmId);
-  const hasOverride = Boolean(state.perAssistantSkinId[assistantId] || saved?.skinId || saved?.wallpaperId || saved?.finishId || saved?.charmId);
+  const hasOverride = Boolean(savedSkinId || saved?.skinId || saved?.wallpaperId || saved?.finishId || saved?.charmId);
   const globalExplicit = state.globalSkinChosen === true || state.globalSkinId !== DEFAULT_MOBILE_PHONE_SKIN_ID;
-  const isFactoryDefault = !hasOverride && !globalExplicit && !(isTryingOn && !isHoldingOriginal);
+  const savedIsFactoryDefault = savedSkinId === STANDARD_MOBILE_PHONE_SKIN_ID ? true : hasOverride ? false : !globalExplicit;
+  const isFactoryDefault = isTryingOn && !isHoldingOriginal ? state.tryOnSkinId === STANDARD_MOBILE_PHONE_SKIN_ID : savedIsFactoryDefault;
   return {
     skin,
     wallpaper: getMobilePhoneWallpaperById(wallpaperId),
@@ -405,90 +311,228 @@ function dropAssistantOverride(s: MobilePhoneSkinState, assistantId: string) {
   return { perAssistantSkinId: nextSkin, perAssistantCustom: nextCustom, ...(s.tryOnTargetAssistantId === assistantId ? EMPTY_TRY_ON : {}) };
 }
 
+interface MobileSkinStorageLike { getItem(k: string): Promise<string | null>; setItem(k: string, v: string): Promise<void>; }
+interface MobileSettingsLike {
+  getState(): { server?: string; deviceId?: string };
+  subscribe(fn: (s: { server?: string; deviceId?: string }, p: { server?: string; deviceId?: string }) => void): () => void;
+}
+function loadMobileSkinStorage(): MobileSkinStorageLike | null {
+  try {
+    if (typeof require !== "function") return null;
+    const m = require("@react-native-async-storage/async-storage") as { default?: MobileSkinStorageLike } & Partial<MobileSkinStorageLike>;
+    const c = m?.default ?? m;
+    return typeof c?.getItem === "function" && typeof c?.setItem === "function" ? (c as MobileSkinStorageLike) : null;
+  } catch { return null; }
+}
+function loadMobileSettingsStore(): MobileSettingsLike | null {
+  try {
+    if (typeof require !== "function") return null;
+    const m = require("./store") as { useSettings?: MobileSettingsLike };
+    return typeof m?.useSettings?.getState === "function" && typeof m?.useSettings?.subscribe === "function" ? m.useSettings : null;
+  } catch { return null; }
+}
+let mobileSkinStorage: MobileSkinStorageLike | null = loadMobileSkinStorage();
+let mobileSettingsStore: MobileSettingsLike | null = loadMobileSettingsStore();
+
+const MOBILE_SKIN_STORAGE_KEY = "herdr-pocket-mobile-phone-skins-v1";
+type PersistedMobileSkinSlice = Pick<MobilePhoneSkinState, "globalSkinChosen" | "globalSkinId" | "perAssistantSkinId" | "perAssistantCustom">;
+const EMPTY_PERSISTED_SKIN: PersistedMobileSkinSlice = { globalSkinChosen: false, globalSkinId: DEFAULT_MOBILE_PHONE_SKIN_ID, perAssistantSkinId: {}, perAssistantCustom: {} };
+function mobileSkinStorageKey(): string {
+  const { server, deviceId } = mobileSettingsStore?.getState() ?? {};
+  return server || deviceId ? `${MOBILE_SKIN_STORAGE_KEY}:${server ?? ""}|${deviceId ?? ""}` : MOBILE_SKIN_STORAGE_KEY;
+}
+function parsePersistedMobileSkin(raw: string | null): PersistedMobileSkinSlice {
+  if (!raw) return { ...EMPTY_PERSISTED_SKIN, perAssistantSkinId: {}, perAssistantCustom: {} };
+  try {
+    const p = JSON.parse(raw) as Partial<PersistedMobileSkinSlice>;
+    const validSkins = new Set(MOBILE_PHONE_SKINS.map((s) => s.id));
+    const validWp = new Set<string>(MOBILE_PHONE_WALLPAPERS.map((w) => w.id));
+    const validFin = new Set<string>(MOBILE_PHONE_FINISHES.map((f) => f.id));
+    const validCh = new Set<string>(MOBILE_PHONE_CHARMS.map((c) => c.id));
+    const globalSkinId = typeof p.globalSkinId === "string" && validSkins.has(p.globalSkinId) ? p.globalSkinId : DEFAULT_MOBILE_PHONE_SKIN_ID;
+    const perAssistantSkinId: Record<string, string> = {};
+    if (p.perAssistantSkinId && typeof p.perAssistantSkinId === "object") {
+      for (const [k, v] of Object.entries(p.perAssistantSkinId)) if (typeof v === "string" && (v === STANDARD_MOBILE_PHONE_SKIN_ID || validSkins.has(v))) perAssistantSkinId[k] = v;
+    }
+    const perAssistantCustom: Record<string, MobilePhoneCustomLook> = {};
+    if (p.perAssistantCustom && typeof p.perAssistantCustom === "object") {
+      for (const [k, v] of Object.entries(p.perAssistantCustom)) {
+        if (!v || typeof v !== "object") continue;
+        const entry: MobilePhoneCustomLook = {};
+        if (typeof v.skinId === "string" && validSkins.has(v.skinId)) entry.skinId = v.skinId;
+        if (typeof v.wallpaperId === "string" && validWp.has(v.wallpaperId)) entry.wallpaperId = v.wallpaperId;
+        if (typeof v.finishId === "string" && validFin.has(v.finishId)) entry.finishId = v.finishId;
+        if (typeof v.charmId === "string" && validCh.has(v.charmId)) entry.charmId = v.charmId;
+        if (Object.keys(entry).length > 0) perAssistantCustom[k] = entry;
+      }
+    }
+    return { globalSkinChosen: Boolean(p.globalSkinChosen), globalSkinId, perAssistantSkinId, perAssistantCustom };
+  } catch { return { ...EMPTY_PERSISTED_SKIN, perAssistantSkinId: {}, perAssistantCustom: {} }; }
+}
+interface MobileSkinPendingDeltas {
+  global?: { chosen: boolean; id: string };
+  setSkin: Record<string, string>; delSkin: Set<string>;
+  setCustom: Record<string, MobilePhoneCustomLook>; delCustom: Set<string>;
+}
+let mobileSkinEpoch = 0;
+let hydratedSkinKey: string | null = null;
+let pendingHydrateKey: string | null = null;
+let pendingHydrateDone: Promise<boolean> | null = null;
+let pendingSkinDeltas: MobileSkinPendingDeltas | null = null;
+let lastMobileSkinPersist: Promise<boolean> = Promise.resolve(true);
+
+function writeMobileSkinSlice(key: string, slice: PersistedMobileSkinSlice): Promise<boolean> {
+  if (!mobileSkinStorage) return Promise.resolve(true);
+  const payload = JSON.stringify({ globalSkinChosen: slice.globalSkinChosen, globalSkinId: slice.globalSkinId, perAssistantSkinId: slice.perAssistantSkinId, perAssistantCustom: slice.perAssistantCustom });
+  return mobileSkinStorage.setItem(key, payload).then(() => true, () => false);
+}
+function mergePendingSkinDeltas(base: PersistedMobileSkinSlice, d: MobileSkinPendingDeltas | null): PersistedMobileSkinSlice {
+  if (!d) return base;
+  const perAssistantSkinId = { ...base.perAssistantSkinId };
+  for (const k of d.delSkin) delete perAssistantSkinId[k];
+  Object.assign(perAssistantSkinId, d.setSkin);
+  const perAssistantCustom = { ...base.perAssistantCustom };
+  for (const k of d.delCustom) delete perAssistantCustom[k];
+  Object.assign(perAssistantCustom, d.setCustom);
+  return { globalSkinChosen: d.global ? d.global.chosen : base.globalSkinChosen, globalSkinId: d.global ? d.global.id : base.globalSkinId, perAssistantSkinId, perAssistantCustom };
+}
+function recordPendingDelta(delta: { global?: { chosen: boolean; id: string }; target?: string; skin?: string | null; custom?: MobilePhoneCustomLook | null }): void {
+  if (!pendingSkinDeltas) pendingSkinDeltas = { setSkin: {}, delSkin: new Set(), setCustom: {}, delCustom: new Set() };
+  if (delta.global) pendingSkinDeltas.global = delta.global;
+  if (delta.target) {
+    if (delta.skin === null) { delete pendingSkinDeltas.setSkin[delta.target]; pendingSkinDeltas.delSkin.add(delta.target); }
+    else if (delta.skin !== undefined) { pendingSkinDeltas.delSkin.delete(delta.target); pendingSkinDeltas.setSkin[delta.target] = delta.skin; }
+    if (delta.custom === null) { delete pendingSkinDeltas.setCustom[delta.target]; pendingSkinDeltas.delCustom.add(delta.target); }
+    else if (delta.custom !== undefined) { pendingSkinDeltas.delCustom.delete(delta.target); pendingSkinDeltas.setCustom[delta.target] = delta.custom; }
+  }
+}
+function commitMobileSkin(s: MobilePhoneSkinState, patch: Partial<MobilePhoneSkinState>, delta: { global?: { chosen: boolean; id: string }; target?: string; skin?: string | null; custom?: MobilePhoneCustomLook | null }): Partial<MobilePhoneSkinState> {
+  const key = mobileSkinStorageKey();
+  if (mobileSkinStorage && hydratedSkinKey !== key && pendingHydrateKey === key && pendingHydrateDone) {
+    recordPendingDelta(delta);
+    lastMobileSkinPersist = pendingHydrateDone;
+    return patch;
+  }
+  const next: PersistedMobileSkinSlice = {
+    globalSkinChosen: patch.globalSkinChosen ?? s.globalSkinChosen,
+    globalSkinId: patch.globalSkinId ?? s.globalSkinId,
+    perAssistantSkinId: patch.perAssistantSkinId ?? s.perAssistantSkinId,
+    perAssistantCustom: patch.perAssistantCustom ?? s.perAssistantCustom,
+  };
+  lastMobileSkinPersist = writeMobileSkinSlice(key, next);
+  return patch;
+}
+
 export const useMobilePhoneSkins = create<MobilePhoneSkinState>((set) => ({
-  globalSkinChosen: false,
-  globalSkinId: DEFAULT_MOBILE_PHONE_SKIN_ID,
+  ...EMPTY_PERSISTED_SKIN,
   perAssistantSkinId: {},
   perAssistantCustom: {},
   ...EMPTY_TRY_ON,
 
-  setGlobalSkin: (skinId) => set({ globalSkinChosen: true, globalSkinId: getMobilePhoneSkinById(skinId).id }),
-  setAssistantSkin: (assistantId, skinId) =>
-    set((s) => {
-      const normalized = getMobilePhoneSkinById(skinId).id;
-      const prev = s.perAssistantCustom[assistantId] ?? {};
-      return {
-        perAssistantSkinId: { ...s.perAssistantSkinId, [assistantId]: normalized },
-        perAssistantCustom: { ...s.perAssistantCustom, [assistantId]: { ...prev, skinId: normalized } },
-      };
-    }),
-  clearAssistantSkin: (assistantId) => set((s) => dropAssistantOverride(s, assistantId)),
-  resetAssistantSkin: (assistantId) => set((s) => dropAssistantOverride(s, assistantId)),
-  setAssistantCustom: (assistantId, patch) =>
-    set((s) => {
-      const prev = s.perAssistantCustom[assistantId] ?? {};
-      const nextSkinId = patch.skinId ? getMobilePhoneSkinById(patch.skinId).id : prev.skinId;
-      const entry: MobilePhoneCustomLook = {
-        ...prev,
-        ...(nextSkinId ? { skinId: nextSkinId } : {}),
-        ...(patch.wallpaperId ? { wallpaperId: getMobilePhoneWallpaperById(patch.wallpaperId).id } : {}),
-        ...(patch.finishId ? { finishId: getMobilePhoneFinishById(patch.finishId).id } : {}),
-        ...(patch.charmId ? { charmId: getMobilePhoneCharmById(patch.charmId).id } : {}),
-      };
-      return {
-        perAssistantCustom: { ...s.perAssistantCustom, [assistantId]: entry },
-        ...(nextSkinId ? { perAssistantSkinId: { ...s.perAssistantSkinId, [assistantId]: nextSkinId } } : {}),
-      };
-    }),
-  startTryOn: (assistantId, initial) =>
-    set((s) => {
-      const base = resolveMobilePhoneAppearance(assistantId, { globalSkinId: s.globalSkinId, perAssistantSkinId: s.perAssistantSkinId, perAssistantCustom: s.perAssistantCustom });
-      const skin = initial?.skinId ? getMobilePhoneSkinById(initial.skinId) : base.skin;
-      const wallpaper = initial?.wallpaperId ? getMobilePhoneWallpaperById(initial.wallpaperId) : initial?.skinId ? getMobilePhoneWallpaperById(skin.light.wallpaperId) : base.wallpaper;
-      const finish = initial?.finishId ? getMobilePhoneFinishById(initial.finishId) : initial?.skinId ? getMobilePhoneFinishById(skin.light.frameFinish) : base.finish;
-      const charm = initial?.charmId ? getMobilePhoneCharmById(initial.charmId) : initial?.skinId ? getMobilePhoneCharmById(skin.light.charmId) : base.charm;
-      return { tryOnTargetAssistantId: assistantId, tryOnSkinId: skin.id, tryOnWallpaperId: wallpaper.id, tryOnFinishId: finish.id, tryOnCharmId: charm.id, tryOnHoldOriginal: false };
-    }),
-  updateTryOn: (patch) =>
-    set((s) => {
-      if (!s.tryOnTargetAssistantId) return s;
-      const nextSkin = patch.skinId ? getMobilePhoneSkinById(patch.skinId) : null;
-      return {
-        tryOnSkinId: nextSkin ? nextSkin.id : s.tryOnSkinId,
-        tryOnWallpaperId: patch.wallpaperId ? getMobilePhoneWallpaperById(patch.wallpaperId).id : nextSkin && patch.wallpaperId === undefined ? nextSkin.light.wallpaperId : s.tryOnWallpaperId,
-        tryOnFinishId: patch.finishId ? getMobilePhoneFinishById(patch.finishId).id : nextSkin && patch.finishId === undefined ? nextSkin.light.frameFinish : s.tryOnFinishId,
-        tryOnCharmId: patch.charmId ? getMobilePhoneCharmById(patch.charmId).id : nextSkin && patch.charmId === undefined ? nextSkin.light.charmId : s.tryOnCharmId,
-        tryOnHoldOriginal: patch.holdOriginal !== undefined ? Boolean(patch.holdOriginal) : s.tryOnHoldOriginal,
-      };
-    }),
+  setGlobalSkin: (skinId) => set((s) => { const id = getMobilePhoneSkinById(skinId).id; return commitMobileSkin(s, { globalSkinChosen: true, globalSkinId: id }, { global: { chosen: true, id } }); }),
+  setAssistantSkin: (assistantId, skinId) => set((s) => {
+    const normalized = getMobilePhoneSkinById(skinId).id;
+    const entry = { ...(s.perAssistantCustom[assistantId] ?? {}), skinId: normalized };
+    return commitMobileSkin(s, { perAssistantSkinId: { ...s.perAssistantSkinId, [assistantId]: normalized }, perAssistantCustom: { ...s.perAssistantCustom, [assistantId]: entry } }, { target: assistantId, skin: normalized, custom: entry });
+  }),
+  clearAssistantSkin: (assistantId) => { set((s) => commitMobileSkin(s, dropAssistantOverride(s, assistantId), { target: assistantId, skin: null, custom: null })); return lastMobileSkinPersist; },
+  resetAssistantSkin: (assistantId) => { set((s) => commitMobileSkin(s, dropAssistantOverride(s, assistantId), { target: assistantId, skin: null, custom: null })); return lastMobileSkinPersist; },
+  setAssistantCustom: (assistantId, patch) => set((s) => {
+    const prev = s.perAssistantCustom[assistantId] ?? {};
+    const nextSkinId = patch.skinId ? getMobilePhoneSkinById(patch.skinId).id : prev.skinId;
+    const entry: MobilePhoneCustomLook = { ...prev, ...(nextSkinId ? { skinId: nextSkinId } : {}), ...(patch.wallpaperId ? { wallpaperId: getMobilePhoneWallpaperById(patch.wallpaperId).id } : {}), ...(patch.finishId ? { finishId: getMobilePhoneFinishById(patch.finishId).id } : {}), ...(patch.charmId ? { charmId: getMobilePhoneCharmById(patch.charmId).id } : {}) };
+    return commitMobileSkin(s, { perAssistantCustom: { ...s.perAssistantCustom, [assistantId]: entry }, ...(nextSkinId ? { perAssistantSkinId: { ...s.perAssistantSkinId, [assistantId]: nextSkinId } } : {}) }, { target: assistantId, ...(nextSkinId ? { skin: nextSkinId } : {}), custom: entry });
+  }),
+  startTryOn: (assistantId, initial) => set((s) => {
+    if (initial?.skinId === STANDARD_MOBILE_PHONE_SKIN_ID) return { tryOnTargetAssistantId: assistantId, tryOnSkinId: STANDARD_MOBILE_PHONE_SKIN_ID, tryOnWallpaperId: null, tryOnFinishId: null, tryOnCharmId: null, tryOnHoldOriginal: false };
+    const base = resolveMobilePhoneAppearance(assistantId, { globalSkinChosen: s.globalSkinChosen, globalSkinId: s.globalSkinId, perAssistantSkinId: s.perAssistantSkinId, perAssistantCustom: s.perAssistantCustom });
+    const skin = initial?.skinId ? getMobilePhoneSkinById(initial.skinId) : base.skin;
+    const wallpaper = initial?.wallpaperId ? getMobilePhoneWallpaperById(initial.wallpaperId) : initial?.skinId ? getMobilePhoneWallpaperById(skin.light.wallpaperId) : base.wallpaper;
+    const finish = initial?.finishId ? getMobilePhoneFinishById(initial.finishId) : initial?.skinId ? getMobilePhoneFinishById(skin.light.frameFinish) : base.finish;
+    const charm = initial?.charmId ? getMobilePhoneCharmById(initial.charmId) : initial?.skinId ? getMobilePhoneCharmById(skin.light.charmId) : base.charm;
+    return { tryOnTargetAssistantId: assistantId, tryOnSkinId: skin.id, tryOnWallpaperId: wallpaper.id, tryOnFinishId: finish.id, tryOnCharmId: charm.id, tryOnHoldOriginal: false };
+  }),
+  updateTryOn: (patch) => set((s) => {
+    if (!s.tryOnTargetAssistantId) return s;
+    if (patch.skinId === STANDARD_MOBILE_PHONE_SKIN_ID) return { tryOnSkinId: STANDARD_MOBILE_PHONE_SKIN_ID, tryOnWallpaperId: null, tryOnFinishId: null, tryOnCharmId: null, tryOnHoldOriginal: false };
+    const nextSkin = patch.skinId ? getMobilePhoneSkinById(patch.skinId) : null;
+    return {
+      tryOnSkinId: nextSkin ? nextSkin.id : s.tryOnSkinId === STANDARD_MOBILE_PHONE_SKIN_ID ? DEFAULT_MOBILE_PHONE_SKIN_ID : s.tryOnSkinId,
+      tryOnWallpaperId: patch.wallpaperId ? getMobilePhoneWallpaperById(patch.wallpaperId).id : nextSkin && patch.wallpaperId === undefined ? nextSkin.light.wallpaperId : s.tryOnWallpaperId,
+      tryOnFinishId: patch.finishId ? getMobilePhoneFinishById(patch.finishId).id : nextSkin && patch.finishId === undefined ? nextSkin.light.frameFinish : s.tryOnFinishId,
+      tryOnCharmId: patch.charmId ? getMobilePhoneCharmById(patch.charmId).id : nextSkin && patch.charmId === undefined ? nextSkin.light.charmId : s.tryOnCharmId,
+      tryOnHoldOriginal: patch.holdOriginal !== undefined ? Boolean(patch.holdOriginal) : s.tryOnHoldOriginal,
+    };
+  }),
   setTryOnHoldOriginal: (hold) => set((s) => (s.tryOnTargetAssistantId ? { tryOnHoldOriginal: hold } : s)),
-  commitTryOn: (scope) =>
+  commitTryOn: (scope) => {
+    let changed = false;
     set((s) => {
       const target = s.tryOnTargetAssistantId;
       if (!target) return s;
-      const resolvedSkin = getMobilePhoneSkinById(s.tryOnSkinId ?? s.globalSkinId);
-      const wallpaperId = s.tryOnWallpaperId ?? resolvedSkin.light.wallpaperId;
-      const finishId = s.tryOnFinishId ?? resolvedSkin.light.frameFinish;
-      const charmId = s.tryOnCharmId ?? resolvedSkin.light.charmId;
-      if (scope === "global") {
-        const nextOverrides = { ...s.perAssistantSkinId };
-        delete nextOverrides[target];
-        const nextCustom = { ...s.perAssistantCustom };
-        if (wallpaperId !== resolvedSkin.light.wallpaperId || finishId !== resolvedSkin.light.frameFinish || charmId !== resolvedSkin.light.charmId) {
-          nextCustom[target] = { wallpaperId, finishId, charmId };
-        } else {
-          delete nextCustom[target];
+      changed = true;
+      if (s.tryOnSkinId === STANDARD_MOBILE_PHONE_SKIN_ID) {
+        const nextOverrides = { ...s.perAssistantSkinId }, nextCustom = { ...s.perAssistantCustom };
+        delete nextCustom[target];
+        if (scope === "global") {
+          delete nextOverrides[target];
+          return commitMobileSkin(s, { globalSkinChosen: false, globalSkinId: DEFAULT_MOBILE_PHONE_SKIN_ID, perAssistantSkinId: nextOverrides, perAssistantCustom: nextCustom, ...EMPTY_TRY_ON }, { global: { chosen: false, id: DEFAULT_MOBILE_PHONE_SKIN_ID }, target, skin: null, custom: null });
         }
-        return { globalSkinChosen: true, globalSkinId: resolvedSkin.id, perAssistantSkinId: nextOverrides, perAssistantCustom: nextCustom, ...EMPTY_TRY_ON };
+        nextOverrides[target] = STANDARD_MOBILE_PHONE_SKIN_ID;
+        return commitMobileSkin(s, { perAssistantSkinId: nextOverrides, perAssistantCustom: nextCustom, ...EMPTY_TRY_ON }, { target, skin: STANDARD_MOBILE_PHONE_SKIN_ID, custom: null });
       }
-      return {
-        perAssistantSkinId: { ...s.perAssistantSkinId, [target]: resolvedSkin.id },
-        perAssistantCustom: { ...s.perAssistantCustom, [target]: { skinId: resolvedSkin.id, wallpaperId, finishId, charmId } },
-        ...EMPTY_TRY_ON,
-      };
-    }),
+      const resolvedSkin = getMobilePhoneSkinById(s.tryOnSkinId ?? s.globalSkinId);
+      const wallpaperId = s.tryOnWallpaperId ?? resolvedSkin.light.wallpaperId, finishId = s.tryOnFinishId ?? resolvedSkin.light.frameFinish, charmId = s.tryOnCharmId ?? resolvedSkin.light.charmId;
+      if (scope === "global") {
+        const nextOverrides = { ...s.perAssistantSkinId }, nextCustom = { ...s.perAssistantCustom };
+        delete nextOverrides[target];
+        const hasCustom = wallpaperId !== resolvedSkin.light.wallpaperId || finishId !== resolvedSkin.light.frameFinish || charmId !== resolvedSkin.light.charmId;
+        if (hasCustom) nextCustom[target] = { wallpaperId, finishId, charmId };
+        else delete nextCustom[target];
+        return commitMobileSkin(s, { globalSkinChosen: true, globalSkinId: resolvedSkin.id, perAssistantSkinId: nextOverrides, perAssistantCustom: nextCustom, ...EMPTY_TRY_ON }, { global: { chosen: true, id: resolvedSkin.id }, target, skin: null, custom: hasCustom ? { wallpaperId, finishId, charmId } : null });
+      }
+      const customEntry = { skinId: resolvedSkin.id, wallpaperId, finishId, charmId };
+      return commitMobileSkin(s, { perAssistantSkinId: { ...s.perAssistantSkinId, [target]: resolvedSkin.id }, perAssistantCustom: { ...s.perAssistantCustom, [target]: customEntry }, ...EMPTY_TRY_ON }, { target, skin: resolvedSkin.id, custom: customEntry });
+    });
+    return changed ? lastMobileSkinPersist : Promise.resolve(true);
+  },
   cancelTryOn: () => set({ ...EMPTY_TRY_ON }),
 }));
+
+let unsubscribeMobileSettings: (() => void) | null = null;
+function hydrateMobilePhoneSkins(key: string): void {
+  const epoch = ++mobileSkinEpoch;
+  hydratedSkinKey = null; pendingHydrateKey = key; pendingSkinDeltas = null;
+  if (!mobileSkinStorage) { hydratedSkinKey = key; pendingHydrateKey = null; pendingHydrateDone = null; return; }
+  pendingHydrateDone = mobileSkinStorage.getItem(key).then(async (raw) => {
+    if (epoch !== mobileSkinEpoch || key !== mobileSkinStorageKey()) return true;
+    const deltas = pendingSkinDeltas;
+    const merged = mergePendingSkinDeltas(parsePersistedMobileSkin(raw), deltas);
+    hydratedSkinKey = key; pendingHydrateKey = null; pendingSkinDeltas = null; pendingHydrateDone = null;
+    useMobilePhoneSkins.setState(merged);
+    if (deltas) return writeMobileSkinSlice(key, merged);
+    return true;
+  }, () => {
+    if (epoch === mobileSkinEpoch && key === mobileSkinStorageKey()) { hydratedSkinKey = key; pendingHydrateKey = null; pendingHydrateDone = null; }
+    return false;
+  });
+}
+export function bindMobilePhoneSkinPersistence(storage: MobileSkinStorageLike | null, settings: MobileSettingsLike | null): void {
+  unsubscribeMobileSettings?.();
+  unsubscribeMobileSettings = null;
+  mobileSkinStorage = storage;
+  mobileSettingsStore = settings;
+  useMobilePhoneSkins.setState({ ...EMPTY_PERSISTED_SKIN, perAssistantSkinId: {}, perAssistantCustom: {}, ...EMPTY_TRY_ON });
+  if (storage) hydrateMobilePhoneSkins(mobileSkinStorageKey());
+  if (settings) {
+    unsubscribeMobileSettings = settings.subscribe((s, prev) => {
+      if (s.server === prev.server && s.deviceId === prev.deviceId) return;
+      useMobilePhoneSkins.setState({ ...EMPTY_PERSISTED_SKIN, perAssistantSkinId: {}, perAssistantCustom: {}, ...EMPTY_TRY_ON });
+      hydrateMobilePhoneSkins(mobileSkinStorageKey());
+    });
+  }
+}
+if (mobileSkinStorage || mobileSettingsStore) bindMobilePhoneSkinPersistence(mobileSkinStorage, mobileSettingsStore);
 
 // ---- WCAG 2.1 Contrast Ratio & Editorial Formatters ----
 
@@ -513,6 +557,7 @@ export function formatAssistantSeatCode(index: number): string {
 
 /** Editorial date spine stamp (`YYYY.MM.DD`). */
 export function formatJournalDateSpine(ts: number): string {
+  if (!Number.isFinite(ts) || ts <= 0) return "未标时间";
   const d = new Date(Number.isFinite(ts) ? ts : 0);
   return `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, "0")}.${String(d.getDate()).padStart(2, "0")}`;
 }
@@ -520,8 +565,7 @@ export function formatJournalDateSpine(ts: number): string {
 // ---- Isolated Mobile Phone OS Thread, Send-Route & Journal Helpers ----
 
 export interface MobilePhoneChannelMeta {
-  id: MobilePhoneChannelId;
-  label: string;
+  id: MobilePhoneChannelId; label: string;
   icon: "view-grid-outline" | "account-heart-outline" | "send-circle-outline" | "wechat" | "qqchat" | "flash" | "office-building-outline";
   badgeColor: string;
 }
@@ -537,57 +581,28 @@ export const MOBILE_PHONE_CHANNELS: readonly MobilePhoneChannelMeta[] = [
 ];
 
 export interface MobilePhoneMessage {
-  id: string;
-  source: "partner" | "external";
+  id: string; source: "partner" | "external";
   senderKind: "external" | "assistant" | "owner_takeover" | "partner_self" | "partner_peer";
-  senderName: string;
-  text: string;
-  timeLabel: string;
-  ts: number;
-  attachments?: readonly AssistantItemAttachment[];
-  verified?: boolean;
-  externalMessageId?: string;
-  replyToMessageId?: string;
-  deliveryState?: "pending" | "sent" | "failed" | "unverified";
-  deliveryError?: string;
-  statusTag?: string;
+  senderName: string; text: string; timeLabel: string; ts: number;
+  attachments?: readonly AssistantItemAttachment[]; verified?: boolean;
+  externalMessageId?: string; replyToMessageId?: string;
+  deliveryState?: "pending" | "sent" | "failed" | "unverified"; deliveryError?: string; statusTag?: string;
 }
 
 interface MobilePhoneThreadBase {
-  id: string;
-  title: string;
-  snippet: string;
-  timeLabel: string;
-  updatedAt: number;
-  unreadCount: number;
-  messages: MobilePhoneMessage[];
+  id: string; title: string; snippet: string; timeLabel: string; updatedAt: number; unreadCount: number; messages: MobilePhoneMessage[];
 }
 
 export interface MobilePhonePartnerThread extends MobilePhoneThreadBase {
-  source: "partner";
-  channel: "partner";
-  channelLabel: string;
-  roomId: string;
-  roomKind: "dm" | "group";
-  memberCount: number;
-  avatarId?: string;
-  federated?: boolean;
+  source: "partner"; channel: "partner"; channelLabel: string; roomId: string; roomKind: "dm" | "group";
+  memberCount: number; avatarId?: string; federated?: boolean;
 }
 
 export interface MobilePhoneExternalThread extends MobilePhoneThreadBase {
-  source: "external";
-  channel: "feishu" | "wechat" | "qq" | "dingtalk" | "wecom";
-  channelLabel: string;
-  assistantId?: string;
-  bindingId?: string;
-  connectorId?: string;
-  roomId?: string;
-  externalThreadId?: string;
-  identityOrigin?: "remote_verified" | "legacy_local";
-  chatType?: "group" | "dm" | "thread";
-  takenOver?: boolean;
-  takenOverBy?: string;
-  status?: string;
+  source: "external"; channel: "feishu" | "wechat" | "qq" | "dingtalk" | "wecom"; channelLabel: string;
+  assistantId?: string; bindingId?: string; connectorId?: string; roomId?: string; externalThreadId?: string;
+  identityOrigin?: "remote_verified" | "legacy_local"; chatType?: "group" | "dm" | "thread";
+  takenOver?: boolean; takenOverBy?: string; status?: string;
 }
 
 export type MobilePhoneThread = MobilePhonePartnerThread | MobilePhoneExternalThread;
@@ -714,39 +729,20 @@ export function planMobilePhoneSend(thread: MobilePhoneThread | null | undefined
 }
 
 export interface MobilePhoneJournalEntry {
-  id: string;
-  kind: "memory" | "briefing" | "summary";
-  title: string;
-  body: string;
-  why?: string;
-  sourceQuote?: string;
-  tags: readonly string[];
-  pinned: boolean;
-  ts: number;
-  badge: string;
+  id: string; kind: "memory" | "briefing" | "summary"; title: string; body: string;
+  why?: string; sourceQuote?: string; tags: readonly string[]; pinned: boolean; ts: number; badge: string;
 }
-
-export interface MobilePhoneJournalScopeView {
-  scopedToMain: boolean;
-  scopeCaption: string;
-  entries: MobilePhoneJournalEntry[];
-}
-
+export interface MobilePhoneJournalScopeView { scopedToMain: boolean; scopeCaption: string; entries: MobilePhoneJournalEntry[]; }
 export function deriveMobileJournalEntries(opts: {
-  assistantId: string;
-  assistantName: string;
-  items: readonly AssistantItem[];
-  memories: readonly AssistantMemoryNode[] | null;
-  reminders?: readonly Reminder[];
-  botSoulSummary?: string;
-  botMemorySummary?: string;
+  assistantId: string; assistantName: string; items: readonly AssistantItem[];
+  memories: readonly AssistantMemoryNode[] | null; reminders?: readonly Reminder[]; botSoulSummary?: string; botMemorySummary?: string;
 }): MobilePhoneJournalScopeView {
   if (opts.assistantId !== "main") {
     const entries: MobilePhoneJournalEntry[] = [];
     const soul = opts.botSoulSummary?.trim();
     const mem = opts.botMemorySummary?.trim();
-    if (mem) entries.push({ id: `bot_mem_${opts.assistantId}`, kind: "summary", title: `${opts.assistantName}的专属记忆摘要`, body: mem, tags: ["协作记忆"], pinned: true, ts: Date.now(), badge: "专属记忆" });
-    if (soul) entries.push({ id: `bot_soul_${opts.assistantId}`, kind: "summary", title: `${opts.assistantName}的角色职责设定`, body: soul, tags: ["协作档案"], pinned: false, ts: Date.now(), badge: "角色档案" });
+    if (mem) entries.push({ id: `bot_mem_${opts.assistantId}`, kind: "summary", title: `${opts.assistantName}的专属记忆摘要`, body: mem, tags: ["协作记忆"], pinned: true, ts: 0, badge: "专属记忆" });
+    if (soul) entries.push({ id: `bot_soul_${opts.assistantId}`, kind: "summary", title: `${opts.assistantName}的角色职责设定`, body: soul, tags: ["协作档案"], pinned: false, ts: 0, badge: "角色档案" });
     return { scopedToMain: false, scopeCaption: `当前仅展示 ${opts.assistantName} 的协作摘要，主助理私密记忆已隔离`, entries };
   }
 
@@ -760,11 +756,10 @@ export function deriveMobileJournalEntries(opts: {
     entries.push({ id: `mem:${m.id}`, kind: "memory", title: m.summary?.trim() || m.category?.trim() || "长期记忆", body, ...(why ? { why } : {}), ...(sourceQuote ? { sourceQuote } : {}), tags: Array.isArray(m.tags) ? m.tags.slice(0, 4) : [], pinned: Boolean(m.pinned), ts: m.updatedAt || m.createdAt, badge });
   }
   for (const it of opts.items) {
-    if (it.origin) continue;
+    if (it.origin || it.notice?.origin || it.role !== "notice" || (it.notice && it.notice.kind !== "reminder")) continue;
     const text = (it.text ?? "").trim();
-    if (!text) continue;
-    if (it.role !== "notice" && !/简报|日报|早报|晚报|订阅|待办提醒|巡检总结/.test(text)) continue;
-    entries.push({ id: `brief:${it.id}`, kind: "briefing", title: (text.split(/\r?\n/)[0]?.trim() || "每日简报").slice(0, 32), body: text, tags: it.role === "notice" ? ["主动简报"] : ["日常订阅"], pinned: false, ts: typeof it.ts === "number" ? it.ts : Date.now(), badge: it.role === "notice" ? "简报" : "摘要" });
+    if (!text || !Number.isFinite(it.ts) || it.ts <= 0) continue;
+    entries.push({ id: `brief:${it.id}`, kind: "briefing", title: (it.notice?.title || text.split(/\r?\n/)[0]?.trim() || "通知").slice(0, 32), body: text, tags: ["通知"], pinned: false, ts: it.ts, badge: it.notice?.kind === "reminder" ? "提醒" : "通知" });
   }
   for (const r of opts.reminders ?? []) {
     const body = r.text?.trim();

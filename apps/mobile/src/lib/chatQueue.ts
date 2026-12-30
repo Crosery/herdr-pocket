@@ -9,7 +9,6 @@ import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import {
   runQueuedHarnessSwitch,
-  canonicalUnifloHarnessId,
   classifySlashAction,
   isStaleWorkingAfterTurnEnd,
   parseModelSwitchText,
@@ -24,9 +23,14 @@ import {
   type PendingSwitchState,
   restoreSwitchState,
   type ResolveThinkingLevelsInput,
+  LEGACY_UNVERIFIED_QUEUE_PAUSE_REASON,
+  hasVerifiableDeliveryIdentity,
   type Agent,
+  type AgentDeliveryTargetFence,
   type ConvEvent,
 } from "@herdr-pocket/protocol";
+import { buildMobileRpcFenceParams, isMobilePendingSwitchStale as isPendingSwitchStaleForAgent, isMobileShellHarnessName as isShellHarnessName, isSameMobileHarness as isSameHarness, parseMobileDeliveryTarget, registerMobileDeliverySignOutCleanup, snapshotMobileDeliveryTarget, verifyMobileLiveTarget } from "./mobileDeliveryGuard.ts";
+export { canStashMobileUnsentDraftForEdit, clearStashedMobileUnsentDraft, getStashedMobileUnsentDraft, getStashedMobileUnsentDrafts, isStashedMobileDraftSessionMismatch, popStashedMobileUnsentDraftForEdit, stashMobileUnsentDraftForEdit, subscribeStashedMobileUnsentDrafts } from "./mobileDeliveryGuard.ts";
 import { fitPersistenceBudget } from "./persistenceBudget.ts";
 import { hasPendingMobileQueueWork } from "./mobileRenderStability.ts";
 import type { Attachment } from "./attach";
@@ -54,12 +58,9 @@ export {
 
 export interface MobileQueuedPrompt {
   switchTarget?: ModelSwitchTarget;
-  id: string;
-  agentKey: string;
-  deviceId: string;
-  text: string;
-  pictures: Attachment[];
-  createdAt: number;
+  target?: AgentDeliveryTargetFence;
+  pausedReason?: string;
+  id: string; agentKey: string; deviceId: string; text: string; pictures: Attachment[]; createdAt: number;
 }
 
 export interface MobilePendingSwitch extends PendingSwitchState {
@@ -84,6 +85,8 @@ interface MobileQueueState {
   moveToTop: (agentKey: string, id: string) => void;
   pop: (agentKey: string, id: string) => MobileQueuedPrompt | null;
   shiftNext: (agentKey: string) => MobileQueuedPrompt | null;
+  markPaused: (agentKey: string, id: string, reason: string) => void;
+  clearAll: () => void;
   setSteering: (agentKey: string, on: boolean) => void;
 }
 
@@ -139,12 +142,13 @@ export function sanitizeMobileQueueByAgent(raw: unknown): Record<string, MobileQ
         continue;
       }
       bumpSeqFromId(item.id);
+      const parsedTarget = parseMobileDeliveryTarget((entry as Record<string, unknown>).target);
+      const restoredPausedReason = typeof item.pausedReason === "string" && item.pausedReason ? item.pausedReason : !hasVerifiableDeliveryIdentity(parsedTarget) ? LEGACY_UNVERIFIED_QUEUE_PAUSE_REASON : undefined;
       clean.push({
-        id: item.id,
-        agentKey: item.agentKey,
-        deviceId: item.deviceId,
-        text: item.text,
+        id: item.id, agentKey: item.agentKey, deviceId: item.deviceId, text: item.text,
         ...(item.switchTarget ? { switchTarget: item.switchTarget } : {}),
+        ...(parsedTarget ? { target: parsedTarget } : {}),
+        ...(restoredPausedReason ? { pausedReason: restoredPausedReason } : {}),
         pictures: Array.isArray(item.pictures) ? item.pictures.filter((p): p is Attachment => Boolean(p && typeof p === "object")) : [],
         createdAt: typeof item.createdAt === "number" && Number.isFinite(item.createdAt) ? item.createdAt : Date.now(),
       });
@@ -262,14 +266,16 @@ export const useMobileQueue = create<MobileQueueState>()(
         const prev = get().byAgent[agentKey];
         if (!prev?.length) return null;
         const [head, ...rest] = prev;
-        set((s) => {
-          const map = { ...s.byAgent };
-          if (rest.length) map[agentKey] = rest;
-          else delete map[agentKey];
-          return { byAgent: map };
-        });
+        set((s) => { const map = { ...s.byAgent }; if (rest.length) map[agentKey] = rest; else delete map[agentKey]; return { byAgent: map }; });
         return head!;
       },
+      markPaused: (agentKey, id, reason) =>
+        set((s) => {
+          const prev = s.byAgent[agentKey];
+          if (!prev?.length) return s;
+          return { byAgent: { ...s.byAgent, [agentKey]: prev.map((x) => (x.id === id ? { ...x, pausedReason: reason } : x)) } };
+        }),
+      clearAll: () => set({ byAgent: {}, pendingSwitchByAgent: {}, steering: {} }),
       setSteering: (agentKey, on) =>
         set((s) => {
           const next = { ...s.steering };
@@ -360,55 +366,15 @@ export function isMobileAgentEffectivelyWorking(
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 export function enqueueMobilePrompt(
-  agent: Pick<Agent, "key" | "deviceId">,
+  agent: Pick<Agent, "key" | "deviceId"> & Partial<Pick<Agent, "harness" | "sessionKey" | "programPid" | "isShell">> & { exitedToShell?: boolean },
   rawText: string,
   pictures: Attachment[] = [],
 ): MobileQueuedPrompt {
   const switchTarget = useMobileQueue.getState().pendingSwitchByAgent[agent.key]?.target;
-  const item: MobileQueuedPrompt = {
-    ...(switchTarget ? { switchTarget } : {}),
-    id: nextId(),
-    agentKey: agent.key,
-    deviceId: agent.deviceId,
-    text: rawText.trim(),
-    pictures,
-    createdAt: Date.now(),
-  };
+  const target = snapshotMobileDeliveryTarget(agent);
+  const item: MobileQueuedPrompt = { ...(switchTarget ? { switchTarget } : {}), target, id: nextId(), agentKey: agent.key, deviceId: agent.deviceId, text: rawText.trim(), pictures, createdAt: Date.now() };
   useMobileQueue.getState().enqueue(item);
   return item;
-}
-
-const SHELL_HARNESS_NAMES = new Set(["sh", "bash", "zsh", "fish", "dash", "ksh", "csh", "tcsh", "ash", "pwsh", "powershell", "cmd", "shell"]);
-
-function normalizeHarnessKey(harness?: string): string {
-  const raw = harness?.trim();
-  if (!raw) return "";
-  return canonicalUnifloHarnessId(raw) ?? raw.toLowerCase();
-}
-
-function isShellHarnessName(harness?: string): boolean {
-  const norm = normalizeHarnessKey(harness);
-  return Boolean(norm && SHELL_HARNESS_NAMES.has(norm));
-}
-
-function isSameHarness(a?: string, b?: string): boolean {
-  const na = normalizeHarnessKey(a);
-  const nb = normalizeHarnessKey(b);
-  if (!na || !nb) return true;
-  return na === nb;
-}
-
-function isPendingSwitchStaleForAgent(
-  sw: Pick<MobilePendingSwitch, "harness">,
-  agent: Partial<Pick<Agent, "harness" | "isShell" | "exitedToShell">> | undefined,
-): boolean {
-  if (isShellHarnessName(sw.harness)) return true;
-  if (!agent) return false;
-  if (agent.isShell || agent.exitedToShell || isShellHarnessName(agent.harness)) return true;
-  const swH = normalizeHarnessKey(sw.harness);
-  const agH = normalizeHarnessKey(agent.harness);
-  if (swH && agH && swH !== agH) return true;
-  return false;
 }
 
 export function scheduleMobilePendingSwitch(
@@ -549,7 +515,7 @@ async function deliverControlSlashCommand(agent: Agent, raw: string, actionKind:
   }
 }
 
-async function deliverQueuedItem(agent: Agent, text: string, pictures: Attachment[]): Promise<SendResult> {
+async function deliverQueuedItem(agent: Agent, text: string, pictures: Attachment[], target?: AgentDeliveryTargetFence): Promise<SendResult> {
   const parsed =
     !agent.isShell && !agent.exitedToShell && !isShellHarnessName(agent.harness)
       ? classifySlashAction(text, agent.harness, {
@@ -580,7 +546,7 @@ async function deliverQueuedItem(agent: Agent, text: string, pictures: Attachmen
       return deliverControlSlashCommand(agent, parsed.raw, parsed.actionKind);
     }
   }
-  return sendOut(agent, parsed ? parsed.raw : text, pictures);
+  return sendOut(agent, parsed ? parsed.raw : text, pictures, "auto", target ? { target } : undefined);
 }
 
 export function removeMobileQueuedPrompt(agentKey: string, id: string): void {
@@ -595,41 +561,46 @@ export function popMobileQueuedPromptForEdit(agentKey: string, id: string): Mobi
   return useMobileQueue.getState().pop(agentKey, id);
 }
 
+function checkMobileQueuedItemTarget(agent: Agent, id: string): { ok: true; item: MobileQueuedPrompt } | { ok: false; message: string } {
+  const store = useMobileQueue.getState();
+  const target = store.byAgent[agent.key]?.find((x) => x.id === id);
+  if (!target) return { ok: false, message: "这条排队消息已不存在" };
+  if (target.pausedReason) return { ok: false, message: target.pausedReason };
+  const live = useLive.getState(), hasFleet = Object.keys(live.agents).length > 0 || Object.keys(live.devices).length > 0;
+  const liveAgent = Object.values(live.agents).flat().find((a) => a.key === agent.key) ?? (hasFleet ? undefined : agent);
+  const online = live.devices[agent.deviceId] ? Boolean(live.devices[agent.deviceId]?.online) : true;
+  const check = !online ? { ok: false as const, code: "offline" as const, reason: "目标电脑已离线，已暂停投递并保留原内容" } : verifyMobileLiveTarget(target.target, liveAgent, online);
+  if (!check.ok) {
+    if (check.code !== "offline" && check.code !== "identity_pending" && check.code !== "missing") store.markPaused(agent.key, target.id, check.reason);
+    return { ok: false, message: check.reason };
+  }
+  return { ok: true, item: target };
+}
+
 /** Non-destructive soft steer ("插队发送") from the mobile queue shelf. Never steers with a slash command! */
 export async function steerMobileQueuedPromptNow(agent: Agent, id: string): Promise<SendResult> {
   const store = useMobileQueue.getState();
-  if (store.steering[agent.key] || inFlight.has(agent.key)) {
-    return { ok: false, message: "正在插队发送，请稍候" };
-  }
-  const target = store.byAgent[agent.key]?.find((x) => x.id === id);
-  if (!target) return { ok: false, message: "这条排队消息已不存在" };
-  const parsed = !agent.isShell
-    ? classifySlashAction(target.text, agent.harness, {
-        hasAttachments: target.pictures.length > 0,
-        normalizeBackslash: true,
-      })
-    : null;
-  if (parsed?.blocksSteer && isMobileAgentEffectivelyWorking(agent)) {
-    store.moveToTop(agent.key, id);
-    return { ok: false, message: "斜杠命令不支持插队，已置顶等待本轮结束后执行" };
-  }
+  if (store.steering[agent.key] || inFlight.has(agent.key)) return { ok: false, message: "正在插队发送，请稍候" };
+  const guard = checkMobileQueuedItemTarget(agent, id);
+  if (!guard.ok) return guard;
+  const target = guard.item;
+  const parsed = !agent.isShell ? classifySlashAction(target.text, agent.harness, { hasAttachments: target.pictures.length > 0, normalizeBackslash: true }) : null;
+  if (parsed?.blocksSteer && isMobileAgentEffectivelyWorking(agent)) { store.moveToTop(agent.key, id); return { ok: false, message: "斜杠命令不支持插队，已置顶等待本轮结束后执行" }; }
   const popped = store.pop(agent.key, id);
   if (!popped) return { ok: false, message: "这条排队消息已不存在" };
-  if (parsed && (parsed.actionKind === "session_reset" || parsed.actionKind === "mode_toggle" || parsed.actionKind === "lifecycle_exit")) {
-    return deliverControlSlashCommand(agent, parsed.raw, parsed.actionKind);
-  }
-  return softSteerSend(agent, popped.text, popped.pictures);
+  if (parsed && (parsed.actionKind === "session_reset" || parsed.actionKind === "mode_toggle" || parsed.actionKind === "lifecycle_exit")) return deliverControlSlashCommand(agent, parsed.raw, parsed.actionKind);
+  return softSteerSend(agent, popped.text, popped.pictures, popped.target);
 }
 
 /** Explicit interrupt-and-send ("打断当前轮并发送") from the mobile queue shelf. */
 export async function interruptAndSendMobileQueuedPrompt(agent: Agent, id: string): Promise<SendResult> {
   const store = useMobileQueue.getState();
-  if (store.steering[agent.key] || inFlight.has(agent.key)) {
-    return { ok: false, message: "正在操作，请稍候" };
-  }
+  if (store.steering[agent.key] || inFlight.has(agent.key)) return { ok: false, message: "正在操作，请稍候" };
+  const guard = checkMobileQueuedItemTarget(agent, id);
+  if (!guard.ok) return guard;
   const popped = store.pop(agent.key, id);
   if (!popped) return { ok: false, message: "这条排队消息已不存在" };
-  return interruptAndSend(agent, popped.text, popped.pictures);
+  return interruptAndSend(agent, popped.text, popped.pictures, popped.target);
 }
 
 /** Non-destructive soft steer from the mobile composer. Downgrades slash commands to queue while busy. */
@@ -659,14 +630,14 @@ export async function steerMobileComposerNow(
   return softSteerSend(agent, clean, pictures);
 }
 
-async function softSteerSend(agent: Agent, text: string, pictures: Attachment[]): Promise<SendResult> {
+async function softSteerSend(agent: Agent, text: string, pictures: Attachment[], target?: AgentDeliveryTargetFence): Promise<SendResult> {
   const store = useMobileQueue.getState();
   dispatchState.delete(agent.key);
   inFlight.add(agent.key);
   store.setSteering(agent.key, true);
   try {
     const beforeIds = new Set((usePending.getState().byAgent[agent.key] ?? []).map((x) => x.id));
-    const promise = sendOut(agent, text, pictures, "steer");
+    const promise = sendOut(agent, text, pictures, "steer", target ? { target } : undefined);
     for (const item of usePending.getState().byAgent[agent.key] ?? []) {
       if (!beforeIds.has(item.id)) {
         markMobilePendingDelivery(item.id, "steer");
@@ -679,17 +650,23 @@ async function softSteerSend(agent: Agent, text: string, pictures: Attachment[])
   }
 }
 
-async function interruptAndSend(agent: Agent, text: string, pictures: Attachment[]): Promise<SendResult> {
+async function interruptAndSend(agent: Agent, text: string, pictures: Attachment[], targetOverride?: AgentDeliveryTargetFence): Promise<SendResult> {
   const store = useMobileQueue.getState();
   dispatchState.delete(agent.key);
   inFlight.add(agent.key);
   store.setSteering(agent.key, true);
+  const expectedTarget = targetOverride ?? snapshotMobileDeliveryTarget(agent);
   try {
+    const fence = buildMobileRpcFenceParams(expectedTarget, agent, { includeRequireAgent: false });
     if (agent.status === "working") {
-      await call(agent.deviceId, "terminal.interrupt", { agent: agent.key }).catch(() => undefined);
+      await call(agent.deviceId, "terminal.interrupt", { agent: agent.key, ...(fence.expectedSessionKey ? { expectedSessionKey: fence.expectedSessionKey } : {}), ...(fence.expectedProgramPid ? { expectedProgramPid: fence.expectedProgramPid } : {}) }).catch(() => undefined);
       await sleep(STEER_SETTLE_MS);
     }
-    return await deliverQueuedItem(agent, text, pictures);
+    const live = useLive.getState();
+    const liveAgent = Object.values(live.agents).flat().find((a) => a.key === agent.key);
+    const check = verifyMobileLiveTarget(expectedTarget, liveAgent, Boolean(liveAgent && live.devices[liveAgent.deviceId]?.online));
+    if (!check.ok) return { ok: false, message: check.reason };
+    return await deliverQueuedItem(liveAgent ?? agent, text, pictures, expectedTarget);
   } finally {
     inFlight.delete(agent.key);
     store.setSteering(agent.key, false);
@@ -759,11 +736,18 @@ export function runDrainTick(): void {
   const nextQueueState = useMobileQueue.getState();
   for (const [key, queue] of Object.entries(nextQueueState.byAgent)) {
     if (!Array.isArray(queue) || !queue.length || nextQueueState.pendingSwitchByAgent[key]) continue;
+    const head = queue[0]!;
+    if (head.pausedReason) continue;
     const agent = byKey.get(key);
     if (!agent) continue;
-    const target = queue[0]?.switchTarget;
+    const target = head.switchTarget;
     if (target && !matchesSwitchRecipient(target, agent)) continue;
     const online = Boolean(live.devices[agent.deviceId]?.online);
+    const fenceCheck = verifyMobileLiveTarget(head.target, agent, online);
+    if (!fenceCheck.ok) {
+      if (fenceCheck.code !== "offline" && fenceCheck.code !== "identity_pending") nextQueueState.markPaused(key, head.id, fenceCheck.reason);
+      continue;
+    }
     if (!online || inFlight.has(key) || nextQueueState.steering[key]) continue;
     const staleWorking = agent.status === "working" && !isMobileAgentEffectivelyWorking(agent, undefined, now);
     if (agent.status !== "idle" && agent.status !== "done" && !staleWorking) continue;
@@ -775,11 +759,18 @@ export function runDrainTick(): void {
     if (!next) continue;
     inFlight.add(key);
     dispatchState.set(key, { lastDispatchedAt: now, sawWorking: false });
-    void deliverQueuedItem(agent, next.text, next.pictures).finally(() => {
+    void deliverQueuedItem(agent, next.text, next.pictures, next.target).finally(() => {
       inFlight.delete(key);
     });
   }
 }
+
+registerMobileDeliverySignOutCleanup(() => {
+  dispatchState.clear();
+  inFlight.clear();
+  useMobileQueue.getState().clearAll();
+  clearAllMobileSessionEvents();
+});
 
 export function ensureMobileQueueWatcher(): void {
   if (watcherInstalled) return;

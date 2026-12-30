@@ -39,148 +39,71 @@ export const MobilePhoneSourcesOnboarding = memo(function MobilePhoneSourcesOnbo
     transform: [{ scale: resolveTactilePressScale(pressed, reducedMotion, scale) }],
   });
 
-  if (!isMain) {
-    return (
-      <View testID="phone-sources-zero-onboarding" style={{ gap: 10 }}>
-        <View
-          testID="phone-sources-accounts-section"
-          style={[styles.onbCard, { backgroundColor: skin.surfaceSoft, borderColor: skin.line, borderWidth: uiAccents.borderThin }]}
-        >
-          <View style={styles.onbCardHead}>
-            <View style={[styles.onbIconBox, { backgroundColor: skin.onlineSoft }]}>
-              <MaterialCommunityIcons name="send-circle-outline" size={18} color={skin.online} />
-            </View>
-            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13, color: skin.ink }}>
-                为「{assistantName}」接入飞书机器人
-              </Text>
-              <Text style={{ fontSize: 11.5, color: skin.muted, lineHeight: 16.5 }}>
-                协作伙伴可绑定独立飞书机器人身份，不与主助理的个人渠道混用。
-              </Text>
-            </View>
-          </View>
-          <Pressable
-            testID="phone-sources-add-app-btn"
-            accessibilityRole="button"
-            onPress={() => onOpenConnect("apps", "feishu")}
-            style={({ pressed }) => [
-              styles.onbPrimaryBtn,
-              { backgroundColor: uiAccents.actionBg, borderColor: uiAccents.actionBorder },
-              det(pressed),
-            ]}
-          >
-            <MaterialCommunityIcons name="plus" size={15} color={uiAccents.actionInk} />
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: uiAccents.actionInk }}>接入飞书机器人</Text>
-          </Pressable>
-        </View>
-        <View testID="phone-sources-feeds-section" style={[styles.emptyCard, { backgroundColor: skin.surfaceSoft, borderColor: skin.line }]}>
-          <MaterialCommunityIcons name="newspaper-variant-outline" size={20} color={skin.online} />
-          <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: skin.ink }}>{assistantName}暂无专属摘要</Text>
-          <Text style={{ fontSize: 11.5, color: skin.muted, textAlign: "center", lineHeight: 17 }}>
-            为保护隐私，协作伙伴不会读取主助理的个人订阅与消息来源。
-          </Text>
-        </View>
-      </View>
-    );
-  }
-
+  const title = { fontFamily: fonts.bodyBold, fontSize: 13, color: skin.ink };
+  const note = { fontSize: 11.5, lineHeight: 17, color: skin.muted };
   return (
-    <View testID="phone-sources-zero-onboarding" style={{ gap: 10 }}>
-      <View
-        testID="phone-sources-accounts-section"
-        style={[styles.onbCard, { backgroundColor: skin.surfaceSoft, borderColor: skin.line, borderWidth: uiAccents.borderThin }]}
-      >
-        <View style={styles.onbCardHead}>
-          <View style={[styles.onbIconBox, { backgroundColor: skin.onlineSoft }]}>
-            <MaterialCommunityIcons name="cellphone-link" size={18} color={skin.online} />
+    <View testID="phone-sources-zero-onboarding" style={{ gap: 16, paddingHorizontal: 2 }}>
+      <View testID="phone-sources-accounts-section" style={styles.section}>
+        <Text style={title}>{isMain ? "连接" : assistantName + "的飞书账号"}</Text>
+        <Text style={note}>
+          {isMain
+            ? "下方应用可扫码接入。其他服务可在接入时选择。"
+            : "单独绑定飞书机器人，消息只进入这部手机。"}
+        </Text>
+        {isMain && (
+          <View style={styles.quickChipRow}>
+            {MOBILE_SOCIAL_PLATFORMS.map(spec => (
+              <Pressable key={spec.id} testID={`phone-sources-quick-platform-${spec.id}`}
+                accessibilityRole="button" accessibilityLabel={`直接接入${spec.name}`}
+                onPress={() => onOpenConnect("apps", spec.id)}
+                style={({ pressed }) => [
+                  styles.quickChip,
+                  { backgroundColor: pressed ? skin.onlineSoft : skin.surfaceSoft },
+                  det(pressed),
+                ]}>
+                <MaterialCommunityIcons name={spec.icon} size={15} color={skin.online} />
+                <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12, color: skin.ink }}>{spec.name}</Text>
+              </Pressable>
+            ))}
           </View>
-          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: skin.ink }}>接入外部应用</Text>
-            <Text style={{ fontSize: 11.5, color: skin.muted, lineHeight: 16.5 }}>
-              在手机内接入飞书、微信、QQ、钉钉或企业微信，消息会自动汇总。
-            </Text>
-          </View>
-        </View>
-        <View style={styles.quickChipRow}>
-          {MOBILE_SOCIAL_PLATFORMS.map((spec) => (
-            <Pressable
-              key={spec.id}
-              testID={`phone-sources-quick-platform-${spec.id}`}
-              accessibilityRole="button"
-              accessibilityLabel={`直接接入${spec.name}`}
-              onPress={() => onOpenConnect("apps", spec.id)}
-              style={({ pressed }) => [
-                styles.quickChip,
-                { backgroundColor: skin.screen, borderColor: skin.line, borderWidth: uiAccents.borderThin },
-                det(pressed),
-              ]}
-            >
-              <MaterialCommunityIcons name={spec.icon} size={12.5} color={skin.online} />
-              <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11, color: skin.ink }}>{spec.name}</Text>
-            </Pressable>
-          ))}
-        </View>
-        <Pressable
-          testID="phone-sources-add-app-btn"
-          accessibilityRole="button"
-          onPress={() => onOpenConnect("apps", null)}
+        )}
+        <Pressable testID="phone-sources-add-app-btn" accessibilityRole="button"
+          onPress={() => onOpenConnect("apps", isMain ? null : "feishu")}
           style={({ pressed }) => [
-            styles.onbPrimaryBtn,
-            { backgroundColor: uiAccents.actionBg, borderColor: uiAccents.actionBorder },
-            det(pressed),
-          ]}
-        >
-          <MaterialCommunityIcons name="plus" size={15} color={uiAccents.actionInk} />
-          <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: uiAccents.actionInk }}>接入外部应用</Text>
+            styles.action, { backgroundColor: uiAccents.actionBg }, det(pressed),
+          ]}>
+          <MaterialCommunityIcons name="plus" size={16} color={uiAccents.actionInk} />
+          <Text style={{ ...title, color: uiAccents.actionInk }}>
+            {isMain ? "接入外部应用" : "接入飞书机器人"}
+          </Text>
         </Pressable>
       </View>
 
-      <View
-        testID="phone-sources-feeds-section"
-        style={[styles.onbCard, { backgroundColor: skin.surfaceSoft, borderColor: skin.line, borderWidth: uiAccents.borderThin }]}
-      >
-        <View style={styles.onbCardHead}>
-          <View style={[styles.onbIconBox, { backgroundColor: skin.onlineSoft }]}>
-            <MaterialCommunityIcons name="rss" size={18} color={skin.online} />
-          </View>
-          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: skin.ink }}>添加订阅源</Text>
-            <Text style={{ fontSize: 11.5, color: skin.muted, lineHeight: 16.5 }}>
-              输入 RSS / Atom 或网站地址，今日简报与更新会直接沉淀在这里。
-            </Text>
-          </View>
-        </View>
-        <Pressable
-          testID="phone-sources-add-rss-btn"
-          accessibilityRole="button"
-          onPress={() => onOpenConnect("rss", null)}
-          style={({ pressed }) => [
-            styles.onbSecondaryBtn,
-            { backgroundColor: skin.screen, borderColor: skin.line, borderWidth: uiAccents.borderThin },
-            det(pressed),
-          ]}
-        >
-          <MaterialCommunityIcons name="rss" size={14} color={skin.online} />
-          <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12, color: skin.ink }}>添加订阅源</Text>
-        </Pressable>
+      <View testID="phone-sources-feeds-section"
+        style={[styles.section, { paddingTop: 14, borderTopWidth: uiAccents.borderThin, borderTopColor: skin.line }]}>
+        <Text style={title}>{isMain ? "消息订阅" : "专属摘要"}</Text>
+        <Text style={note}>
+          {isMain ? "填写 RSS、Atom 或网站地址，在这里查看更新。" : "这里仅显示当前助理的摘要，不读取主助理的订阅。"}
+        </Text>
+        {isMain && (
+          <Pressable testID="phone-sources-add-rss-btn" accessibilityRole="button"
+            onPress={() => onOpenConnect("rss", null)}
+            style={({ pressed }) => [
+              styles.action, { backgroundColor: skin.onlineSoft }, det(pressed),
+            ]}>
+            <MaterialCommunityIcons name="rss" size={16} color={skin.online} />
+            <Text style={{ ...title, color: skin.online }}>添加订阅源</Text>
+          </Pressable>
+        )}
+        {isMain && memoriesError && <Text style={note}>{memoriesError}</Text>}
       </View>
-
-      {memoriesError ? (
-        <View style={[styles.emptyCard, { backgroundColor: skin.surfaceSoft, borderColor: skin.line }]}>
-          <Text style={{ fontSize: 11.5, color: skin.muted }}>{memoriesError}</Text>
-        </View>
-      ) : null}
     </View>
   );
 });
 
 const styles = StyleSheet.create({
-  onbCard: { padding: 13, borderRadius: 13, gap: 10 },
-  onbCardHead: { flexDirection: "row", alignItems: "flex-start", gap: 10 },
-  onbIconBox: { width: 34, height: 34, borderRadius: 10, alignItems: "center", justifyContent: "center" },
+  section: { gap: 8 },
   quickChipRow: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
-  quickChip: { flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 8.5, paddingVertical: 5, borderRadius: 8 },
-  onbPrimaryBtn: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 5, paddingVertical: 9.5, paddingHorizontal: 12, borderRadius: 10, borderWidth: 1 },
-  onbSecondaryBtn: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 5, paddingVertical: 8.5, paddingHorizontal: 12, borderRadius: 10 },
-  emptyCard: { paddingVertical: 18, paddingHorizontal: 14, borderRadius: 12, borderWidth: 1.5, alignItems: "center", gap: 6 },
+  quickChip: { minHeight: 40, flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 9, borderRadius: 9 },
+  action: { minHeight: 44, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 5, borderRadius: 10 },
 });

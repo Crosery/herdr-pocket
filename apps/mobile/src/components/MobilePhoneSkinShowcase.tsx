@@ -13,6 +13,7 @@ import {
   MOBILE_PHONE_SIGNALS,
   MOBILE_PHONE_SKINS,
   MOBILE_PHONE_WALLPAPERS,
+  STANDARD_MOBILE_PHONE_SKIN_ID,
   resolveMobilePhoneAppearance,
   resolveMobilePhoneEffectivePalette,
   useMobilePhoneSkins,
@@ -109,6 +110,7 @@ export function MobilePhoneWallpaperBackdrop({
 function SpecimenCard({
   testID,
   selected,
+  committed = false,
   code,
   name,
   subtitle,
@@ -121,6 +123,7 @@ function SpecimenCard({
 }: {
   testID: string;
   selected: boolean;
+  committed?: boolean;
   code: string;
   name: string;
   subtitle: string;
@@ -139,11 +142,8 @@ function SpecimenCard({
         styles.specimenCard,
         {
           backgroundColor: selected ? pal.screen : pal.surfaceSoft,
-          borderColor: selected ? pal.frameBorder : pal.line,
-          borderBottomWidth: selected ? 4 : 1.5,
-          borderRightWidth: selected ? 4 : 1.5,
-          borderBottomColor: selected ? pal.hardShadow : pal.line,
-          borderRightColor: selected ? pal.hardShadow : pal.line,
+          borderColor: selected ? pal.online : pal.line,
+          borderWidth: selected ? 1.5 : 1,
           transform: [{ scale: resolveTactilePressScale(pressed, reducedMotion, 0.96) }],
         },
       ]}
@@ -151,15 +151,19 @@ function SpecimenCard({
       {visual}
       <View style={styles.specimenMeta}>
         <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-          <Text style={{ fontFamily: fonts.monoBold, fontSize: 9.5, color: pal.online }}>{code}</Text>
-          {badgeText ? <Text style={{ fontFamily: fonts.bodyBold, fontSize: 9, color: badgeColor ?? pal.muted }}>{badgeText}</Text> : null}
+          {code ? <Text style={{ fontFamily: fonts.monoBold, fontSize: 9.5, color: pal.muted }}>{code}</Text> : <View />}
+          {badgeText ? <Text style={{ fontFamily: fonts.bodyBold, fontSize: 9.5, color: badgeColor ?? pal.muted }}>{badgeText}</Text> : null}
         </View>
         <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: pal.ink }}>{name}</Text>
         <Text numberOfLines={1} style={{ fontSize: 10, color: pal.muted }}>{subtitle}</Text>
       </View>
-      {selected ? (
-        <View style={[styles.activeSeal, { backgroundColor: MOBILE_PHONE_SIGNALS.lime, borderColor: MOBILE_PHONE_SIGNALS.petrolInk }]}>
-          <MaterialCommunityIcons name="check" size={11} color={MOBILE_PHONE_SIGNALS.limeInk} />
+      {committed ? (
+        <View testID={`${testID}-committed-seal`} style={[styles.activeSeal, { backgroundColor: pal.online, borderColor: pal.screen }]}>
+          <MaterialCommunityIcons name="check" size={11} color="#FFFFFF" />
+        </View>
+      ) : selected ? (
+        <View testID={`${testID}-preview-pill`} style={[styles.previewPill, { backgroundColor: pal.surfaceSoft, borderColor: pal.line }]}>
+          <Text style={{ fontFamily: fonts.bodySemi, fontSize: 9, color: pal.ink }}>预览中</Text>
         </View>
       ) : null}
     </Pressable>
@@ -169,6 +173,7 @@ function SpecimenCard({
 function MiniPhoneModel({
   skinDef,
   finish,
+  isFactoryDefault = false,
   dark,
   wallpaper,
   charm,
@@ -179,6 +184,7 @@ function MiniPhoneModel({
 }: {
   skinDef: MobilePhoneSkin;
   finish: MobilePhoneFinish;
+  isFactoryDefault?: boolean;
   dark: boolean;
   wallpaper: MobilePhoneWallpaper;
   charm: MobilePhoneCharm;
@@ -187,7 +193,7 @@ function MiniPhoneModel({
   pingActive: boolean;
   compact?: boolean;
 }) {
-  const pal = resolveMobilePhoneEffectivePalette({ skin: skinDef, finish }, dark);
+  const pal = resolveMobilePhoneEffectivePalette({ skin: skinDef, finish, isFactoryDefault }, dark);
   return (
     <View style={[styles.miniShell, { width: compact ? 98 : 134, height: compact ? 148 : 186, backgroundColor: pal.shell, borderColor: pal.bezel, borderBottomColor: pal.hardShadow, borderRightColor: pal.hardShadow }]}>
       <View style={[styles.miniScreen, { backgroundColor: pal.screen, borderColor: pal.line }]}>
@@ -251,9 +257,16 @@ export const MobilePhoneSkinShowcase = memo(function MobilePhoneSkinShowcase({
   const pingTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => { setPreviewDark(isDark); }, [isDark]);
-  useEffect(() => () => { if (pingTimerRef.current) clearTimeout(pingTimerRef.current); }, []);
+  useEffect(() => () => {
+    if (pingTimerRef.current) clearTimeout(pingTimerRef.current);
+    useMobilePhoneSkins.getState().cancelTryOn();
+  }, []);
 
   const appearance = useMemo(() => resolveMobilePhoneAppearance(assistantId, skinState), [assistantId, skinState]);
+  const committedAppearance = useMemo(
+    () => resolveMobilePhoneAppearance(assistantId, { ...skinState, tryOnTargetAssistantId: null }),
+    [assistantId, skinState],
+  );
   const activePal = useMemo(() => resolveMobilePhoneEffectivePalette(appearance, isDark), [appearance, isDark]);
   const stagePal = useMemo(() => resolveMobilePhoneEffectivePalette(appearance, previewDark), [appearance, previewDark]);
   const det = (pressed: boolean, scale = 0.96) => ({ transform: [{ scale: resolveTactilePressScale(pressed, reducedMotion, scale) }] });
@@ -278,52 +291,61 @@ export const MobilePhoneSkinShowcase = memo(function MobilePhoneSkinShowcase({
     if (skinState.tryOnTargetAssistantId === assistantId) skinState.updateTryOn(patch);
     else skinState.startTryOn(assistantId, patch);
   };
-  const ensureTryOnThenCommit = (scope: "assistant" | "global") => {
+  const ensureTryOnThenCommit = async (scope: "assistant" | "global") => {
     triggerCommitHaptic(reducedMotion);
     const cur = useMobilePhoneSkins.getState();
     if (cur.tryOnTargetAssistantId !== assistantId) {
-      cur.startTryOn(assistantId, { skinId: appearance.skin.id, wallpaperId: appearance.wallpaper.id, finishId: appearance.finish.id, charmId: appearance.charm.id });
+      if (appearance.isFactoryDefault) {
+        emitFeedback("当前为原生默认外观，请先选择一套外观再应用");
+        return;
+      }
+      emitFeedback("当前外观未变更");
+      return;
     }
-    useMobilePhoneSkins.getState().commitTryOn(scope);
-    emitFeedback(scope === "assistant" ? `已为「${assistantName}」专属应用「${appearance.skin.name}」` : `已将「${appearance.skin.name}」设为全局默认`);
+    const chosenName = appearance.isFactoryDefault ? "原生默认" : appearance.skin.name;
+    const saved = await useMobilePhoneSkins.getState().commitTryOn(scope);
+    emitFeedback(
+      saved
+        ? (scope === "assistant" ? `已为「${assistantName}」应用「${chosenName}」` : `已将「${chosenName}」设为默认外观`)
+        : "仅本次生效，本地存储写入失败，重启后将恢复原外观",
+    );
   };
 
-  const stageCode = moduleTab === "suit" ? appearance.skin.code : moduleTab === "wallpaper" ? appearance.wallpaper.code : moduleTab === "finish" ? appearance.finish.code : appearance.charm.code;
-  const stageHeading = moduleTab === "suit" ? `${appearance.skin.name} · ${appearance.finish.name}` : moduleTab === "wallpaper" ? `${appearance.wallpaper.name} · 底纹` : moduleTab === "finish" ? `${appearance.finish.name} · 机壳` : `${appearance.charm.name} · 挂件`;
+  const stageHeading = appearance.isFactoryDefault
+    ? "原生默认"
+    : moduleTab === "suit"
+      ? `${appearance.skin.name} · ${appearance.finish.name}`
+      : moduleTab === "wallpaper"
+        ? `${appearance.wallpaper.name} · 底纹`
+        : moduleTab === "finish"
+          ? `${appearance.finish.name} · 机壳`
+          : `${appearance.charm.name} · 挂件`;
 
   return (
     <ScrollView testID="phone-dressup-studio" style={{ flex: 1 }} contentContainerStyle={{ paddingBottom: 10, gap: 9 }}>
-      {/* Borderless Dynamic Live Framing Stage */}
-      <View style={[styles.liveStage, { backgroundColor: stagePal.surfaceSoft, borderBottomColor: activePal.frameBorder }]}>
-        <View pointerEvents="none" style={[styles.reticleCorner, { top: 8, left: 10, borderColor: stagePal.accentRing }]} />
-        <View pointerEvents="none" style={[styles.reticleCorner, { top: 8, right: 10, borderColor: stagePal.accentRing, transform: [{ rotate: "90deg" }] }]} />
-        <Text pointerEvents="none" style={[styles.stageWatermark, { color: stagePal.watermark }]}>{stageCode}</Text>
-
+      <View style={[styles.liveStage, { backgroundColor: stagePal.surfaceSoft, borderBottomColor: activePal.line }]}>
         <View style={styles.stageTop}>
           <View style={{ flex: 1, minWidth: 0 }}>
             <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 13.5, color: stagePal.ink }}>{stageHeading}</Text>
             <Text numberOfLines={1} style={{ fontSize: 10.5, color: stagePal.muted }}>
-              {appearance.isHoldingOriginal ? "按住对比原装扮中" : appearance.isTryingOn ? `试穿预览 · 仅作用于 ${assistantName}` : appearance.skin.tagline}
+              {appearance.isHoldingOriginal ? "按住对比原外观中" : appearance.isTryingOn ? `预览中 · 仅作用于 ${assistantName}` : appearance.isFactoryDefault ? "简洁通透的系统默认外观，点选下方样式才预览" : appearance.skin.tagline}
             </Text>
-          </View>
-          <View style={[styles.codeBadge, { backgroundColor: MOBILE_PHONE_SIGNALS.lime, borderColor: MOBILE_PHONE_SIGNALS.petrolInk }]}>
-            <Text style={{ fontFamily: fonts.monoBold, fontSize: 9.5, color: MOBILE_PHONE_SIGNALS.limeInk }}>{stageCode} · {previewDark ? "暗" : "明"}</Text>
           </View>
         </View>
 
         {moduleTab === "suit" ? (
           <View style={styles.dualStagePhones}>
             <Pressable testID="phone-dressup-flip-theme-btn" accessibilityRole="button" accessibilityLabel="点击翻转明暗预览视角" onPress={() => { triggerCommitHaptic(reducedMotion); setPreviewDark((v) => !v); }} style={styles.backPhoneWrap}>
-              <MiniPhoneModel skinDef={appearance.skin} finish={appearance.finish} dark={!previewDark} wallpaper={appearance.wallpaper} charm={appearance.charm} assistantName={assistantName} portraitSource={portraitSource} pingActive={false} compact />
+              <MiniPhoneModel skinDef={appearance.skin} finish={appearance.finish} isFactoryDefault={appearance.isFactoryDefault} dark={!previewDark} wallpaper={appearance.wallpaper} charm={appearance.charm} assistantName={assistantName} portraitSource={portraitSource} pingActive={false} compact />
             </Pressable>
             <View style={styles.frontPhoneWrap}>
-              <MiniPhoneModel skinDef={appearance.skin} finish={appearance.finish} dark={previewDark} wallpaper={appearance.wallpaper} charm={appearance.charm} assistantName={assistantName} portraitSource={portraitSource} pingActive={pingActive} />
+              <MiniPhoneModel skinDef={appearance.skin} finish={appearance.finish} isFactoryDefault={appearance.isFactoryDefault} dark={previewDark} wallpaper={appearance.wallpaper} charm={appearance.charm} assistantName={assistantName} portraitSource={portraitSource} pingActive={pingActive} />
             </View>
           </View>
         ) : moduleTab === "wallpaper" ? (
-          <View style={[styles.macroCanvas, { backgroundColor: stagePal.screen, borderColor: stagePal.frameBorder }]}>
-            <MobilePhoneWallpaperBackdrop wallpaper={appearance.wallpaper} skin={stagePal} />
-            <Text style={{ fontFamily: fonts.monoBold, fontSize: 9.5, color: stagePal.online, alignSelf: "flex-start" }}>SCALE 1:1 // {appearance.wallpaper.code} {appearance.wallpaper.name}</Text>
+          <View style={[styles.macroCanvas, { backgroundColor: stagePal.screen, borderColor: stagePal.line }]}>
+            {!appearance.isFactoryDefault ? <MobilePhoneWallpaperBackdrop wallpaper={appearance.wallpaper} skin={stagePal} /> : null}
+            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11, color: stagePal.muted, alignSelf: "flex-start" }}>{appearance.isFactoryDefault ? "原生默认" : appearance.wallpaper.name}</Text>
             <View style={{ flex: 1, justifyContent: "center", gap: 8, width: "100%" }}>
               <View style={[styles.macroBubble, { alignSelf: "flex-start", backgroundColor: stagePal.bubbleExt, borderColor: stagePal.line }]}>
                 <Text style={{ fontSize: 11.5, color: stagePal.ink }}>底纹低噪排布，确保消息对比清晰可读</Text>
@@ -336,54 +358,51 @@ export const MobilePhoneSkinShowcase = memo(function MobilePhoneSkinShowcase({
             </View>
           </View>
         ) : moduleTab === "finish" ? (
-          <View style={[styles.macroCanvas, { backgroundColor: stagePal.screen, borderColor: stagePal.frameBorder, alignItems: "flex-start", justifyContent: "center" }]}>
-            <Text style={{ fontFamily: fonts.monoBold, fontSize: 9.5, color: stagePal.online }}>CHASSIS MACRO // {appearance.finish.code} {appearance.finish.name}</Text>
+          <View style={[styles.macroCanvas, { backgroundColor: stagePal.screen, borderColor: stagePal.line, alignItems: "flex-start", justifyContent: "center" }]}>
+            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11, color: stagePal.muted }}>{appearance.finish.name}</Text>
             <View style={styles.bevelStageWrap}>
               <View style={[styles.bevelCornerOuter, { backgroundColor: previewDark ? appearance.finish.darkShell : appearance.finish.lightShell, borderColor: previewDark ? appearance.finish.darkBezel : appearance.finish.lightBezel }]}>
                 <View style={[styles.bevelSheenSlash, { backgroundColor: previewDark ? appearance.finish.darkSheen : appearance.finish.lightSheen }]} />
                 <View style={[styles.bevelSideKey, { backgroundColor: previewDark ? appearance.finish.darkBezel : appearance.finish.lightBezel }]} />
                 <View style={[styles.bevelScreenLip, { backgroundColor: stagePal.screen, borderColor: stagePal.line }]}>
-                  <Text style={{ fontFamily: fonts.monoBold, fontSize: 11, color: stagePal.ink }}>{appearance.finish.name}</Text>
+                  <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11.5, color: stagePal.ink }}>{appearance.finish.name}</Text>
                   <Text style={{ fontSize: 10.5, color: stagePal.muted }}>{appearance.finish.tagline}</Text>
                 </View>
               </View>
             </View>
           </View>
         ) : (
-          <View style={[styles.macroCanvas, { backgroundColor: stagePal.screen, borderColor: stagePal.frameBorder, alignItems: "center", justifyContent: "center" }]}>
-            <View pointerEvents="none" style={[styles.reticleH, { backgroundColor: stagePal.line }]} />
-            <View pointerEvents="none" style={[styles.reticleV, { backgroundColor: stagePal.line }]} />
-            <View pointerEvents="none" style={[styles.reticleCircle, { borderColor: stagePal.accentRing }]} />
+          <View style={[styles.macroCanvas, { backgroundColor: stagePal.screen, borderColor: stagePal.line, alignItems: "center", justifyContent: "center" }]}>
             <View style={styles.charmMacroCenter}>
-              <View style={[styles.charmLugRing, { borderColor: stagePal.frameBorder, backgroundColor: stagePal.surfaceSoft }]} />
-              <View style={[styles.charmMacroPlate, { backgroundColor: appearance.charm.id === "none" ? stagePal.surfaceSoft : MOBILE_PHONE_SIGNALS.lime, borderColor: MOBILE_PHONE_SIGNALS.petrolInk }]}>
-                <MaterialCommunityIcons name={appearance.charm.icon} size={28} color={appearance.charm.id === "none" ? stagePal.muted : MOBILE_PHONE_SIGNALS.limeInk} />
+              <View style={[styles.charmLugRing, { borderColor: stagePal.line, backgroundColor: stagePal.surfaceSoft }]} />
+              <View style={[styles.charmMacroPlate, { backgroundColor: stagePal.surfaceSoft, borderColor: stagePal.line }]}>
+                <MaterialCommunityIcons name={appearance.charm.icon} size={28} color={appearance.charm.id === "none" ? stagePal.muted : stagePal.online} />
               </View>
-              <Text style={{ fontFamily: fonts.monoBold, fontSize: 10.5, color: stagePal.ink }}>{appearance.charm.code} // {appearance.charm.name}</Text>
+              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11.5, color: stagePal.ink }}>{appearance.charm.name}</Text>
               <Text style={{ fontSize: 10.5, color: stagePal.muted }}>{appearance.charm.tagline}</Text>
             </View>
           </View>
         )}
 
         <View style={styles.stageControls}>
-          <Pressable onPress={() => { triggerCommitHaptic(reducedMotion); setPreviewDark((v) => !v); }} style={({ pressed }) => [styles.ctrlBlade, { backgroundColor: activePal.screen, borderColor: activePal.frameBorder }, det(pressed)]}>
-            <MaterialCommunityIcons name="theme-light-dark" size={13} color={activePal.online} />
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11, color: activePal.ink }}>明/暗</Text>
+          <Pressable onPress={() => { triggerCommitHaptic(reducedMotion); setPreviewDark((v) => !v); }} style={({ pressed }) => [styles.ctrlBlade, { backgroundColor: activePal.screen, borderColor: activePal.line }, det(pressed)]}>
+            <MaterialCommunityIcons name="theme-light-dark" size={13} color={activePal.ink} />
+            <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11, color: activePal.ink }}>明/暗</Text>
           </Pressable>
-          <Pressable testID="phone-dressup-hold-original-btn" disabled={!appearance.isTryingOn} onPressIn={() => skinState.setTryOnHoldOriginal(true)} onPressOut={() => skinState.setTryOnHoldOriginal(false)} style={[styles.ctrlBlade, { backgroundColor: appearance.isHoldingOriginal ? MOBILE_PHONE_SIGNALS.cyan : activePal.screen, borderColor: activePal.frameBorder, opacity: appearance.isTryingOn ? 1 : 0.45 }]}>
-            <MaterialCommunityIcons name="compare-horizontal" size={13} color={appearance.isHoldingOriginal ? MOBILE_PHONE_SIGNALS.cyanInk : activePal.online} />
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11, color: appearance.isHoldingOriginal ? MOBILE_PHONE_SIGNALS.cyanInk : activePal.ink }}>按住看原样</Text>
+          <Pressable testID="phone-dressup-hold-original-btn" disabled={!appearance.isTryingOn} onPressIn={() => skinState.setTryOnHoldOriginal(true)} onPressOut={() => skinState.setTryOnHoldOriginal(false)} style={[styles.ctrlBlade, { backgroundColor: appearance.isHoldingOriginal ? activePal.onlineSoft : activePal.screen, borderColor: activePal.line, opacity: appearance.isTryingOn ? 1 : 0.45 }]}>
+            <MaterialCommunityIcons name="compare-horizontal" size={13} color={activePal.ink} />
+            <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11, color: activePal.ink }}>按住看原样</Text>
           </Pressable>
-          <Pressable testID="phone-dressup-sim-ping-btn" onPress={triggerSimulatedPing} style={({ pressed }) => [styles.ctrlBlade, { backgroundColor: pingActive ? MOBILE_PHONE_SIGNALS.orange : activePal.screen, borderColor: activePal.frameBorder }, det(pressed)]}>
-            <MaterialCommunityIcons name="bell-ring-outline" size={13} color={pingActive ? MOBILE_PHONE_SIGNALS.orangeInk : activePal.online} />
-            <Text style={{ fontFamily: fonts.bodyBold, fontSize: 11, color: pingActive ? MOBILE_PHONE_SIGNALS.orangeInk : activePal.ink }}>模拟来信</Text>
+          <Pressable testID="phone-dressup-sim-ping-btn" onPress={triggerSimulatedPing} style={({ pressed }) => [styles.ctrlBlade, { backgroundColor: pingActive ? activePal.onlineSoft : activePal.screen, borderColor: activePal.line }, det(pressed)]}>
+            <MaterialCommunityIcons name="bell-ring-outline" size={13} color={activePal.ink} />
+            <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11, color: activePal.ink }}>模拟来信</Text>
           </Pressable>
         </View>
       </View>
 
       <View style={{ paddingHorizontal: 10, gap: 9 }}>
-        {/* 4-Module Blade Bar: 套装 | 壁纸 | 材质 | 挂件 */}
-        <View style={[styles.segTrack, { backgroundColor: activePal.surfaceSoft, borderColor: activePal.frameBorder }]}>
+        {/* 4-Module Bar: 套装 | 壁纸 | 材质 | 挂件 */}
+        <View style={[styles.segTrack, { backgroundColor: activePal.surfaceSoft, borderColor: activePal.line }]}>
           {(
             [
               { id: "suit", label: "套装", icon: "cellphone-cog" },
@@ -394,47 +413,64 @@ export const MobilePhoneSkinShowcase = memo(function MobilePhoneSkinShowcase({
           ).map((tab) => {
             const active = moduleTab === tab.id;
             return (
-              <Pressable key={tab.id} testID={`phone-dressup-tab-${tab.id}`} onPress={() => { triggerCommitHaptic(reducedMotion); setModuleTab(tab.id); }} style={({ pressed }) => [styles.segBlade, { backgroundColor: active ? MOBILE_PHONE_SIGNALS.lime : "transparent", borderColor: active ? MOBILE_PHONE_SIGNALS.petrolInk : "transparent", borderBottomWidth: active ? 2.5 : 0, borderRightWidth: active ? 2.5 : 0 }, det(pressed)]}>
-                <MaterialCommunityIcons name={tab.icon} size={13} color={active ? MOBILE_PHONE_SIGNALS.limeInk : activePal.muted} />
-                <Text style={{ fontFamily: active ? fonts.bodyBold : fonts.bodySemi, fontSize: 11.5, color: active ? MOBILE_PHONE_SIGNALS.limeInk : activePal.muted }}>{tab.label}</Text>
+              <Pressable key={tab.id} testID={`phone-dressup-tab-${tab.id}`} onPress={() => { triggerCommitHaptic(reducedMotion); setModuleTab(tab.id); }} style={({ pressed }) => [styles.segBlade, { backgroundColor: active ? activePal.screen : "transparent", borderColor: active ? activePal.line : "transparent" }, det(pressed)]}>
+                <MaterialCommunityIcons name={tab.icon} size={13} color={active ? activePal.ink : activePal.muted} />
+                <Text style={{ fontFamily: active ? fonts.bodyBold : fonts.bodySemi, fontSize: 11.5, color: active ? activePal.ink : activePal.muted }}>{tab.label}</Text>
               </Pressable>
             );
           })}
         </View>
 
-        {/* Physical Specimen Slice Carousel */}
         <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.carouselInner}>
           {moduleTab === "suit"
-            ? MOBILE_PHONE_SKINS.map((s) => {
-                const pPreview = previewDark ? s.dark : s.light;
-                const isOverride = skinState.perAssistantSkinId[assistantId] === s.id;
-                const isGlobal = skinState.globalSkinId === s.id;
-                return (
-                  <SpecimenCard
-                    key={s.id}
-                    testID={`phone-dressup-skin-${s.id}`}
-                    selected={appearance.skin.id === s.id}
-                    code={s.code}
-                    name={s.name}
-                    subtitle={s.frameFinishLabel}
-                    badgeText={isOverride ? "此助理" : isGlobal ? "默认" : undefined}
-                    badgeColor={isOverride ? activePal.unread : activePal.muted}
-                    pal={activePal}
-                    reducedMotion={reducedMotion}
-                    onPress={() => applyPatch({ skinId: s.id })}
-                    visual={
-                      <View style={[styles.specimenVisual, { backgroundColor: pPreview.shell, borderColor: pPreview.bezel }]}>
-                        <View style={[styles.specimenMiniScreen, { backgroundColor: pPreview.screen, borderColor: pPreview.line }]}>
-                          <View style={{ width: "68%", height: 5, borderRadius: 2, backgroundColor: pPreview.bubbleExt }} />
-                          <View style={{ width: "74%", height: 6, borderRadius: 2, backgroundColor: pPreview.bubbleAsst, alignSelf: "flex-end" }} />
-                          <View style={{ width: "52%", height: 5, borderRadius: 2, backgroundColor: pPreview.bubbleOwner, alignSelf: "flex-end" }} />
+            ? [
+                <SpecimenCard
+                  key="standard"
+                  testID="phone-dressup-skin-standard"
+                  selected={appearance.isFactoryDefault}
+                  committed={committedAppearance.isFactoryDefault}
+                  code=""
+                  name="原生默认"
+                  subtitle="系统原生样式"
+                  badgeText={committedAppearance.isFactoryDefault ? "当前" : (skinState.perAssistantSkinId[assistantId] === STANDARD_MOBILE_PHONE_SKIN_ID ? "此助理" : (!skinState.globalSkinChosen ? "默认" : undefined))}
+                  badgeColor={activePal.muted}
+                  pal={activePal}
+                  reducedMotion={reducedMotion}
+                  onPress={() => applyPatch({ skinId: STANDARD_MOBILE_PHONE_SKIN_ID })}
+                  visual={
+                    <View style={[styles.specimenVisual, { backgroundColor: previewDark ? "#1C1C1F" : "#FFFFFF", borderColor: previewDark ? "#3F3F46" : "#E4E4E7" }]}>
+                      <View style={[styles.specimenMiniScreen, { backgroundColor: previewDark ? "#141417" : "#FAFAFB", borderColor: previewDark ? "#27272A" : "#E4E4E7" }]} />
+                    </View>
+                  }
+                />,
+                ...MOBILE_PHONE_SKINS.map((s) => {
+                  const pPreview = previewDark ? s.dark : s.light;
+                  const isOverride = skinState.perAssistantSkinId[assistantId] === s.id;
+                  const isGlobal = skinState.globalSkinChosen && skinState.globalSkinId === s.id;
+                  const isCommitted = !committedAppearance.isFactoryDefault && committedAppearance.skin.id === s.id;
+                  return (
+                    <SpecimenCard
+                      key={s.id}
+                      testID={`phone-dressup-skin-${s.id}`}
+                      selected={!appearance.isFactoryDefault && appearance.skin.id === s.id}
+                      committed={isCommitted}
+                      code=""
+                      name={s.name}
+                      subtitle={s.frameFinishLabel}
+                      badgeText={isCommitted ? "当前" : isOverride ? "此助理" : isGlobal ? "默认" : undefined}
+                      badgeColor={isCommitted ? activePal.online : activePal.muted}
+                      pal={activePal}
+                      reducedMotion={reducedMotion}
+                      onPress={() => applyPatch({ skinId: s.id })}
+                      visual={
+                        <View style={[styles.specimenVisual, { backgroundColor: pPreview.shell, borderColor: pPreview.bezel }]}>
+                          <View style={[styles.specimenMiniScreen, { backgroundColor: pPreview.screen, borderColor: pPreview.line }]} />
                         </View>
-                        <Text pointerEvents="none" style={[styles.specimenSerial, { color: pPreview.watermark }]}>{s.code}</Text>
-                      </View>
-                    }
-                  />
-                );
-              })
+                      }
+                    />
+                  );
+                }),
+              ]
             : moduleTab === "wallpaper"
               ? MOBILE_PHONE_WALLPAPERS.map((wp) => (
                   <SpecimenCard
@@ -518,15 +554,15 @@ export const MobilePhoneSkinShowcase = memo(function MobilePhoneSkinShowcase({
             </Pressable>
           ) : null}
           {appearance.hasOverride ? (
-            <Pressable testID="phone-dressup-reset-follow" onPress={() => { triggerCommitHaptic(reducedMotion); skinState.clearAssistantSkin(assistantId); emitFeedback(`已恢复「${assistantName}」跟随默认`); }} style={[styles.footerBtn, { backgroundColor: activePal.surfaceSoft, borderColor: activePal.frameBorder }]}>
+            <Pressable testID="phone-dressup-reset-follow" onPress={async () => { triggerCommitHaptic(reducedMotion); const saved = await skinState.clearAssistantSkin(assistantId); emitFeedback(saved ? `已恢复「${assistantName}」跟随默认` : "仅本次生效，本地存储写入失败，重启后将恢复原设置"); }} style={[styles.footerBtn, { backgroundColor: activePal.surfaceSoft, borderColor: activePal.frameBorder }]}>
               <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 11, color: activePal.ink }}>恢复跟随</Text>
             </Pressable>
           ) : null}
-          <Pressable testID="phone-dressup-commit-assistant" onPress={() => ensureTryOnThenCommit("assistant")} style={({ pressed }) => [styles.footerPrimary, { backgroundColor: MOBILE_PHONE_SIGNALS.lime, borderColor: MOBILE_PHONE_SIGNALS.petrolInk }, det(pressed)]}>
-            <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 11.5, color: MOBILE_PHONE_SIGNALS.limeInk }}>仅此助理</Text>
+          <Pressable testID="phone-dressup-commit-assistant" onPress={() => void ensureTryOnThenCommit("assistant")} style={({ pressed }) => [styles.footerPrimary, { backgroundColor: activePal.online, borderColor: activePal.online }, det(pressed)]}>
+            <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 11.5, color: "#FFFFFF" }}>仅此助理</Text>
           </Pressable>
-          <Pressable testID="phone-dressup-commit-global" onPress={() => ensureTryOnThenCommit("global")} style={({ pressed }) => [styles.footerBtn, { backgroundColor: MOBILE_PHONE_SIGNALS.cyan, borderColor: MOBILE_PHONE_SIGNALS.petrolInk }, det(pressed)]}>
-            <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 11.5, color: MOBILE_PHONE_SIGNALS.cyanInk }}>设为默认</Text>
+          <Pressable testID="phone-dressup-commit-global" onPress={() => void ensureTryOnThenCommit("global")} style={({ pressed }) => [styles.footerBtn, { backgroundColor: activePal.screen, borderColor: activePal.line }, det(pressed)]}>
+            <Text numberOfLines={1} style={{ fontFamily: fonts.bodyBold, fontSize: 11.5, color: activePal.ink }}>设为默认</Text>
           </Pressable>
         </View>
       </View>
@@ -535,7 +571,7 @@ export const MobilePhoneSkinShowcase = memo(function MobilePhoneSkinShowcase({
 });
 
 const styles = StyleSheet.create({
-  liveStage: { paddingHorizontal: 10, paddingTop: 10, paddingBottom: 10, borderBottomWidth: 2, gap: 9, overflow: "hidden", position: "relative" },
+  liveStage: { paddingHorizontal: 10, paddingTop: 10, paddingBottom: 10, borderBottomWidth: 1, gap: 9, overflow: "hidden", position: "relative" },
   reticleCorner: { position: "absolute", width: 10, height: 10, borderTopWidth: 2, borderLeftWidth: 2 },
   stageWatermark: { position: "absolute", right: 10, bottom: 34, fontFamily: fonts.monoBold, fontSize: 46, lineHeight: 48 },
   stageTop: { flexDirection: "row", alignItems: "center", gap: 8 },
@@ -567,21 +603,22 @@ const styles = StyleSheet.create({
   charmLugRing: { width: 18, height: 12, borderRadius: 6, borderWidth: 2, marginBottom: -8, zIndex: 2 },
   charmMacroPlate: { width: 54, height: 54, borderRadius: 14, borderWidth: 2, borderBottomWidth: 4, borderRightWidth: 4, alignItems: "center", justifyContent: "center" },
   stageControls: { flexDirection: "row", gap: 6, justifyContent: "center" },
-  ctrlBlade: { flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 10, paddingVertical: 5.5, borderRadius: 8, borderWidth: 1.5 },
-  segTrack: { flexDirection: "row", padding: 3, borderRadius: 11, borderWidth: 2, gap: 4 },
-  segBlade: { flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 4, paddingVertical: 6.5, borderRadius: 7, borderWidth: 1.5 },
+  ctrlBlade: { flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 10, paddingVertical: 5.5, borderRadius: 8, borderWidth: 1 },
+  segTrack: { flexDirection: "row", padding: 3, borderRadius: 11, borderWidth: 1, gap: 4 },
+  segBlade: { flex: 1, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 4, paddingVertical: 6.5, borderRadius: 8, borderWidth: 1 },
   carouselInner: { gap: 8, paddingVertical: 2, paddingRight: 4 },
-  specimenCard: { width: 114, borderRadius: 12, borderWidth: 1.5, overflow: "hidden", position: "relative" },
-  specimenVisual: { height: 64, padding: 6, borderBottomWidth: 1.5, overflow: "hidden", position: "relative" },
+  specimenCard: { width: 114, borderRadius: 12, borderWidth: 1, overflow: "hidden", position: "relative" },
+  specimenVisual: { height: 64, padding: 6, borderBottomWidth: 1, overflow: "hidden", position: "relative" },
   specimenMiniScreen: { flex: 1, borderRadius: 7, borderWidth: 1, padding: 5, justifyContent: "center", gap: 3 },
   specimenSerial: { position: "absolute", right: 4, bottom: -2, fontFamily: fonts.monoBold, fontSize: 18 },
   specimenMeta: { padding: 7, gap: 1.5 },
   finishSheenStrip: { position: "absolute", top: -10, left: 20, width: 22, height: 90, transform: [{ rotate: "24deg" }] },
   finishRimDot: { position: "absolute", right: 6, top: 8, width: 8, height: 18, borderRadius: 3 },
-  charmGlyphPlate: { width: 34, height: 34, borderRadius: 9, borderWidth: 1.5, alignItems: "center", justifyContent: "center" },
-  activeSeal: { position: "absolute", top: 5, right: 5, width: 18, height: 18, borderRadius: 5, borderWidth: 1.5, alignItems: "center", justifyContent: "center" },
-  feedbackBar: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, borderWidth: 1.5 },
-  commitFooter: { flexDirection: "row", alignItems: "center", gap: 5 },
-  footerPrimary: { flex: 1.25, paddingHorizontal: 8, paddingVertical: 9, borderRadius: 9, borderWidth: 2, borderBottomWidth: 3.5, borderRightWidth: 3.5, alignItems: "center" },
-  footerBtn: { flex: 1, paddingHorizontal: 6, paddingVertical: 9, borderRadius: 9, borderWidth: 1.5, borderBottomWidth: 3, borderRightWidth: 3, alignItems: "center" },
+  charmGlyphPlate: { width: 34, height: 34, borderRadius: 9, borderWidth: 1, alignItems: "center", justifyContent: "center" },
+  activeSeal: { position: "absolute", top: 5, right: 5, width: 18, height: 18, borderRadius: 9, borderWidth: 1.5, alignItems: "center", justifyContent: "center" },
+  previewPill: { position: "absolute", top: 5, right: 5, paddingHorizontal: 5, paddingVertical: 1.5, borderRadius: 6, borderWidth: 1 },
+  feedbackBar: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, borderWidth: 1 },
+  commitFooter: { flexDirection: "row", alignItems: "center", gap: 6 },
+  footerPrimary: { flex: 1.25, paddingHorizontal: 8, paddingVertical: 9, borderRadius: 10, borderWidth: 1, alignItems: "center" },
+  footerBtn: { flex: 1, paddingHorizontal: 6, paddingVertical: 9, borderRadius: 10, borderWidth: 1, alignItems: "center" },
 });

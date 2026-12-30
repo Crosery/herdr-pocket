@@ -1,4 +1,6 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps, type ComponentRef, type ComponentType, type ReactNode } from "react";
+import { firstReplyFrame } from "../../../../../packages/protocol/src/traceStage.ts";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ComponentRef, type ComponentType, type ReactNode } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { ActivityIndicator, AppState, FlatList, Image, Keyboard, Platform, Pressable, RefreshControl, ScrollView, StyleSheet, TextInput, useWindowDimensions, View, type FlatListProps, type LayoutChangeEvent, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
 import { Text as PaperText } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -7,7 +9,7 @@ import * as Clipboard from "expo-clipboard";
 import * as Haptics from "expo-haptics";
 import * as Linking from "expo-linking";
 import Animated, { FadeIn } from "react-native-reanimated";
-import { groupQuietBackgroundNotices, parseTeaInviteLink, stripRedundantChannelPrefix, type Agent, type AssistantItem, type AssistantItemAttachment, type AssistantTraceStep, type Device, type QuietNoticeGroupEntry } from "@herdr-pocket/protocol";
+import { groupQuietBackgroundNotices, isAssistantChatItem, projectAssistantChat, parseTeaInviteLink, stripRedundantChannelPrefix, type Agent, type AssistantItem, type AssistantItemAttachment, type AssistantTraceStep, type Device, type QuietNoticeGroupEntry } from "@herdr-pocket/protocol";
 import { Card, HarnessAvatar, IconTile, PageBackground, PocketToast, SendPill } from "../../components/ui";
 import { MobileLightboxModal, type MobileLightboxItem } from "../../components/MobileLightboxModal";
 import { CuteIcon } from "../../components/icons";
@@ -17,6 +19,7 @@ import { MobileTeaHouseView } from "../../components/MobileTeaHouseView";
 import { openAgent } from "../../components/agents";
 import { MobileHomeQuickResumePill } from "../../components/MobileQuickSessionStrip";
 import { buildMobileQuickSessions, pickHomeQuickResumeSession, type QuickSessionItem } from "../../lib/mobileQuickSessions";
+import { createMobileCloseScope, getMobileSpaceClosingVersion, subscribeMobileSpaceClosing, type SpaceInfoLike } from "../../lib/mobileSpaceDelete";
 import { useSyncedUiState } from "../../lib/uiStateSync";
 import { mdStyles } from "../../components/chat";
 import { Md } from "../../components/md";
@@ -31,10 +34,14 @@ import { MobileQuietBackgroundNoticeGroup } from "../../components/MobileQuietBa
 import { createHeroScroll } from "../../lib/phoneHeroScroll";
 import { hasMeaningfulLayoutHeightChange } from "../../lib/mobileScrollStability";
 import { releaseAgentOpenGuard } from "../../lib/mobileNavGuard";
-import { resolveMobileExecHeaderIcon, resolveMobileExecHeaderSummary } from "../../lib/mobileTapPerf";
+import { resolveMobileExecHeaderIcon } from "../../lib/mobileTapPerf";
+import { activeTraceEntry, assistantTraceHeading, shouldFollowTraceEnd } from "../../lib/mobileTraceAppearance";
+import { AssistantTraceAction } from "../../components/AssistantTraceAction";
 import { ExperimentalAssistantHub } from "../../components/experimental/ExperimentalAssistantHub";
 import type { MobileAssistantPhoneSheetProps, MobilePhoneTabId } from "../../components/MobileAssistantPhoneSheet";
 import { MobileDefaultHomeHeader } from "../../components/MobileDefaultHomeHeader";
+import { MobileStandaloneMemoModal } from "../../components/MobileStandaloneMemoModal";
+import { cancelPendingMobileMemoGraphReturn, consumeExplicitMobileMemoGraphReturn, registerMobileMemoGraphReturn, resolveMobileProjectSeatFingerprint, setPendingMobileMemoResume } from "../../lib/mobilePhoneMemoStore";
 import { consumePendingMobilePhoneLaunch, subscribePendingMobilePhoneLaunch } from "../../components/MobileOnboardingPhoneCard";
 import { MobileChannelOriginMicro } from "../../components/MobileChannelOriginMicro";
 import { MobileAssistantMediaAttachments } from "../../components/MobileAssistantMediaAttachments";
@@ -45,9 +52,10 @@ import { PocketButton } from "../../components/pocket";
 import { useMobileBottomBoundary } from "../../lib/useMobileBottomBoundary";
 import { useFocusEffect, useIsFocused, useLocalSearchParams, type Href } from "expo-router";
 import { mobileRouter as router } from "../../lib/routerReadiness";
-import { clearAssistant, decideAction, getAssistantItemRenderKey, hydrateWarmAssistantSnapshot, loadAssistant, sendToAssistant, setAssistantWatching, stopAssistantTurn, useAssistant, useAssistantDraft } from "../../lib/assistant";
+import { clearAssistant, decideAction, dismissFailedAssistantSend, getAssistantItemRenderKey, hydrateWarmAssistantSnapshot, loadAssistant, retryFailedAssistantSend, sendToAssistant, setAssistantWatching, stopAssistantTurn, useAssistant, useAssistantDraft } from "../../lib/assistant";
 import * as assistantConfigMod from "../../lib/assistantConfig";
-import { loadMobileProjectBotOverview } from "../../lib/mobileProjectBotClient";
+import { loadMobileProjectBotOverview, useMobileProjectBots } from "../../lib/mobileProjectBotClient";
+import { isMobileProjectBotDeleted } from "../../lib/mobileDeletionTombstones";
 
 /** Programmatic maintenance reset helper: clears thread & composer draft atomically (no manual header New Chat button). */
 export async function resetMobileAssistantThreadAndDraft(): Promise<void> {
@@ -70,21 +78,16 @@ import { normalizeMobileTeaInviteUrl } from "../../lib/teaHouseHelpers";
 import {
   ASSISTANT_THINKING_ELAPSED_SHOW_AFTER_SEC,
   DEFAULT_MOBILE_LIVE_FOOTER_LABEL,
-  DEFAULT_MOBILE_LIVE_PLANNING_LABEL,
   MOBILE_COMPANION_MOOD_META,
   buildMobileInterleavedTraceTimeline,
-  classifyMobileToolIconName,
   deriveMobileCompanionMood,
   extractCompanionConversationContext,
-  formatMobileExecFooterPhase,
   formatMobileExecStepsSummary,
   formatMobileLiveElapsed,
-  formatMobileToolCompactPreview,
   normalizeMobileLivePhaseLabel,
   normalizeMobileThinkingLabel,
   resolveAssistantDisplayName,
   resolveMobileAssistantTurnActive,
-  resolveMobileExecLivePresentation,
   type MobileCompanionMood,
 } from "../../lib/mobileCompanion";
 import { dismissCallMessage, startCall, useVoice } from "../../lib/voice";
@@ -99,7 +102,7 @@ import {
   MOBILE_ASSISTANT_MAX_IMAGES, addAssistantPictures, buildMobileAssistantImageSubmission,
   evictMobileAssistantAttachmentUri, getCachedMobileAssistantAttachmentUri, getMobileAssistantAttachmentCacheEpoch,
   loadMobileAssistantAttachmentUri, requestMobileMediaSignedUrl, subscribeMobileAssistantAttachmentCacheEpoch,
-  toMobileAssistantLightboxItems,
+  toMobileAssistantLightboxItems, validateAssistantUserText,
 } from "../../lib/assistantAttachments";
 import {
   createLiveArrivalTracker,
@@ -200,7 +203,7 @@ export default function AssistantScreen() {
   const loaded = useAssistant((s) => s.loaded);
   const error = useAssistant((s) => s.error);
   const reminders = useAssistant((s) => s.reminders);
-  const hasChatItems = useAssistant((s) => s.items.length > 0);
+  const hasChatItems = useAssistant((s) => s.items.some(isAssistantChatItem));
   const teaHouseEnabled = useAssistant((s) => s.teaHouseEnabled);
   const pendingActionsCount = useAssistant((s) => countPendingAssistantActions(s.items));
   const baseAssistantMood = useAssistant((s) => {
@@ -292,7 +295,8 @@ export default function AssistantScreen() {
   const [toast, setToast] = useState<string | null>(null);
   const [showReminders, setShowReminders] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
-  const [phoneSheetLaunch, setPhoneSheetLaunch] = useState<{ open: boolean; tab: MobilePhoneTabId; assistantId: string }>({ open: false, tab: "messages", assistantId: "main" });
+  const [phoneSheetLaunch, setPhoneSheetLaunch] = useState<{ open: boolean; tab: MobilePhoneTabId; assistantId: string; memoId?: string; expectedGenerationUid?: string }>({ open: false, tab: "messages", assistantId: "main" });
+  const [standaloneMemoOpen, setStandaloneMemoOpen] = useState(false);
   const [DefaultPhoneSheetComp, setDefaultPhoneSheetComp] = useState<ComponentType<MobileAssistantPhoneSheetProps> | null>(null);
   const { width: screenWidth } = useWindowDimensions();
   const [refreshing, setRefreshing] = useState(false);
@@ -344,13 +348,39 @@ export default function AssistantScreen() {
     if (link === "online" || isMockServer(server)) { void loadAssistant(); void loadMobileProjectBotOverview(); }
   }, [link, server]);
 
+  const [appActive, setAppActive] = useState(() => AppState.currentState === "active");
+  const [chatScrolledUp, setChatScrolledUp] = useState(false);
+  useEffect(() => {
+    const sub = AppState.addEventListener("change", (next) => setAppActive(next === "active"));
+    return () => sub.remove();
+  }, []);
+
+  const mainChatBodyVisible = Boolean(
+    focused && appActive && !mobileUiV3 && segment === "chat" && !phoneSheetLaunch.open && !standaloneMemoOpen && !pickerOpen && !showReminders && !(inCall && callOpen) && !chatScrolledUp && loaded && hasChatItems,
+  );
+  useEffect(() => {
+    setAssistantWatching(mainChatBodyVisible);
+    return () => {
+      setAssistantWatching(false);
+    };
+  }, [mainChatBodyVisible]);
+
   useFocusEffect(
     useCallback(() => {
       releaseAgentOpenGuard();
-      setAssistantWatching(true);
       setNow(Date.now());
+      const ret = consumeExplicitMobileMemoGraphReturn({
+        resolveSeatFingerprint: (aid) => resolveMobileProjectSeatFingerprint(aid, useMobileProjectBots.getState().overview?.projects, isMobileProjectBotDeleted),
+      });
+      if (ret) {
+        setPendingMobileMemoResume(ret.assistantId, ret.memoId);
+        if (ret.fromPhone) {
+          setPhoneSheetLaunch({ open: true, tab: "memo", assistantId: ret.assistantId, expectedGenerationUid: ret.generationUid });
+        } else {
+          setStandaloneMemoOpen(true);
+        }
+      }
       return () => {
-        setAssistantWatching(false);
         Keyboard.dismiss();
       };
     }, []),
@@ -359,12 +389,17 @@ export default function AssistantScreen() {
   const needsYouCount = blockedAgentsCount + pendingActionsCount;
   const assistantName = useMemo(() => resolveAssistantDisplayName(assistantCustomName), [assistantCustomName]);
 
-  /** Sends `raw` (and optional images); clears matching composer state via optimistic generation-fenced assistant store. */
+  /** Sends `raw` (and optional images) using an atomic scoped draft transaction + stable `clientMessageId`. */
   const send = useCallback(async (raw: string, pictures: readonly Attachment[] = []): Promise<boolean> => {
     const t = raw.trim();
     const stagedPics = pictures.length > 0 ? [...pictures] : [];
     const hasImages = stagedPics.length > 0;
     if ((!t && !hasImages) || sendingRef.current) return false;
+    const textCheck = validateAssistantUserText(t);
+    if (!textCheck.ok) {
+      setToast(textCheck.message);
+      return false;
+    }
     const submission = hasImages ? buildMobileAssistantImageSubmission(stagedPics) : null;
     if (!t && (!submission || submission.images.length === 0)) {
       setToast("所选图片格式暂不支持，请换一张 PNG/JPEG/WebP/GIF 图片");
@@ -372,31 +407,41 @@ export default function AssistantScreen() {
     }
     sendingRef.current = true;
     setSending(true);
+    let rollbackOutcome: "restored_active" | "restored_dormant" | "edited" | null = null;
+    const tx = useAssistantDraft.getState().beginSend(raw, stagedPics);
     try {
-      // Clear draft & staged pictures immediately when they still match submitted content; on error restore ONLY if untouched.
-      useAssistantDraft.getState().applySendResult(raw, true);
-      if (hasImages) {
-        useAssistantDraft.getState().clearPictures();
-      }
-      const sendPromise = sendToAssistant(
-        t,
-        submission && submission.images.length > 0
+      const sendPromise = sendToAssistant(t, {
+        ...(submission && submission.images.length > 0
           ? { images: submission.images, previewAttachments: submission.previewAttachments }
-          : undefined,
-      );
+          : {}),
+        clientMessageId: tx.clientMessageId,
+        onFailedDelivery: () => {
+          rollbackOutcome = useAssistantDraft.getState().restoreFailedSend({
+            scopeKey: tx.scopeKey,
+            clearedEditSeq: tx.clearedEditSeq,
+            draft: raw,
+            pictures: stagedPics,
+            clientMessageId: tx.clientMessageId,
+          });
+          return rollbackOutcome === "edited" ? "retain" : "restored";
+        },
+      });
       setSendScrollSeq((prev) => prev + 1);
       await sendPromise;
       return true;
     } catch (e) {
-      // Restore draft / pictures ONLY if user has not already edited them while failed send was in flight.
-      const draftState = useAssistantDraft.getState();
-      if (raw && draftState.draft === "") {
-        draftState.setDraft(raw);
+      if (rollbackOutcome === null) {
+        rollbackOutcome = useAssistantDraft.getState().restoreFailedSend({
+          scopeKey: tx.scopeKey,
+          clearedEditSeq: tx.clearedEditSeq,
+          draft: raw,
+          pictures: stagedPics,
+          clientMessageId: tx.clientMessageId,
+        });
       }
-      if (hasImages && draftState.pictures.length === 0) {
-        draftState.setPictures(stagedPics);
+      if (rollbackOutcome !== "restored_dormant") {
+        setToast((e as Error).message);
       }
-      setToast((e as Error).message);
       return false;
     } finally {
       sendingRef.current = false;
@@ -424,11 +469,12 @@ export default function AssistantScreen() {
   const handleDismissPicker = useCallback(() => setPickerOpen(false), []);
   const handleOpenDefaultPhone = useCallback((opts?: { tab?: MobilePhoneTabId; assistantId?: string }) => {
     Keyboard.dismiss();
+    cancelPendingMobileMemoGraphReturn();
     setPhoneSheetLaunch({ open: true, tab: opts?.tab ?? "messages", assistantId: opts?.assistantId ?? "main" });
   }, []);
   const handleDismissDefaultPhone = useCallback(() => setPhoneSheetLaunch((prev) => ({ ...prev, open: false })), []);
   const handleOpenDefaultPlugins = useCallback(() => { Keyboard.dismiss(); router.push("/assistant-config/plugins?tab=plugins" as Href); }, []);
-  const handleOpenDefaultMemories = useCallback(() => { Keyboard.dismiss(); router.push("/assistant-config/memories" as Href); }, []);
+  const handleOpenDefaultMemories = useCallback(() => { Keyboard.dismiss(); setStandaloneMemoOpen(true); }, []);
   const handleSelectDefaultSegment = useCallback((nextSeg: AssistantSegment) => { Keyboard.dismiss(); setSegment(nextSeg); }, []);
 
   useEffect(() => {
@@ -476,7 +522,7 @@ export default function AssistantScreen() {
           : null;
 
   const asstBoundary = useMobileBottomBoundary({ tabBarMode: mobileUiV3 ? "floating" : "docked", keyboardConsumedByAncestor: false, active: focused, composerHeight: 68 });
-  const asstRoomMdStyles = useMemo(() => mdStyles(p, useSettings.getState().textScale), [p]);
+  const asstRoomMdStyles = mdStyles(p, useSettings(s => s.textScale));
   const padLeft = horizontalPad(space.lg, insets.left);
   const padRight = horizontalPad(space.lg, insets.right);
   const scrollBottomPad = mobileUiV3 ? asstBoundary.listBottomPadding : space.xxl;
@@ -646,6 +692,7 @@ export default function AssistantScreen() {
           onOpenPicker={handleOpenPicker}
           onOpenTask={() => setSegment("routines")}
           onPrefillReply={handlePrefillReply}
+          onScrolledUpChange={setChatScrolledUp}
           onError={setToast}
         />
 
@@ -671,6 +718,26 @@ export default function AssistantScreen() {
       {pickerOpen ? (
         <CompanionPickerSheet visible mood={currentMood} onDismiss={handleDismissPicker} />
       ) : null}
+      <MobileStandaloneMemoModal
+        visible={standaloneMemoOpen}
+        palette={p}
+        assistantId="main"
+        assistantName={assistantName}
+        onDismiss={() => setStandaloneMemoOpen(false)}
+        onOpenAdvancedMemories={(ctx) => {
+          const aid = ctx?.assistantId || "main";
+          const aname = ctx?.assistantName || (aid === "main" ? assistantName : undefined);
+          registerMobileMemoGraphReturn({
+            assistantId: aid,
+            memoId: ctx?.memoId,
+            fromPhone: false,
+            seatFingerprint: resolveMobileProjectSeatFingerprint(aid, useMobileProjectBots.getState().overview?.projects, isMobileProjectBotDeleted),
+          });
+          setStandaloneMemoOpen(false);
+          const qs = new URLSearchParams({ fromMemo: "1", assistantId: aid, ...(aname ? { assistantName: aname } : {}) });
+          router.push(`/assistant-config/memories?${qs.toString()}` as Href);
+        }}
+      />
       {DefaultPhoneSheetComp && phoneSheetLaunch.open ? (
         <DefaultPhoneSheetComp
           visible
@@ -678,7 +745,22 @@ export default function AssistantScreen() {
           assistantName={assistantName}
           initialTab={phoneSheetLaunch.tab}
           initialAssistantId={phoneSheetLaunch.assistantId}
+          expectedGenerationUid={phoneSheetLaunch.expectedGenerationUid}
           onDismiss={handleDismissDefaultPhone}
+          onOpenAdvancedMemories={(ctx) => {
+            const aid = ctx?.assistantId || phoneSheetLaunch.assistantId || "main";
+            const aname = ctx?.assistantName || (aid === "main" ? assistantName : undefined);
+            registerMobileMemoGraphReturn({
+              assistantId: aid,
+              memoId: ctx?.memoId,
+              fromPhone: true,
+              generationUid: ctx?.generationUid,
+              seatFingerprint: resolveMobileProjectSeatFingerprint(aid, useMobileProjectBots.getState().overview?.projects, isMobileProjectBotDeleted),
+            });
+            handleDismissDefaultPhone();
+            const qs = new URLSearchParams({ fromMemo: "1", assistantId: aid, ...(aname ? { assistantName: aname } : {}) });
+            router.push(`/assistant-config/memories?${qs.toString()}` as Href);
+          }}
         />
       ) : null}
 
@@ -785,6 +867,9 @@ const HomeQuickResumeSlot = memo(function HomeQuickResumeSlot({
   const pinnedAgentKeys = useSettings((s) => s.pinnedAgentKeys) ?? EMPTY_HOME_QUICK_KEYS;
   const showShells = useSettings((s) => s.showShells) ?? false;
   const remoteFocusAgentKey = useSyncedUiState((s) => s.pendingRemoteFocus?.selectedAgentKey ?? null);
+  const qc = useQueryClient();
+  const closeScope = useMemo(() => createMobileCloseScope("home", qc), [qc]);
+  const closeVer = useSyncExternalStore(subscribeMobileSpaceClosing, getMobileSpaceClosingVersion, getMobileSpaceClosingVersion);
   const topSession = useMemo(() => {
     if (!online) return null;
     const list = buildMobileQuickSessions({
@@ -794,9 +879,11 @@ const HomeQuickResumeSlot = memo(function HomeQuickResumeSlot({
       pinnedAgentKeys,
       remoteFocusAgentKey,
       showShells,
+      getSpaces: (id) => qc?.getQueryData?.<{ spaces?: readonly SpaceInfoLike[] }>(["spaces.list", id])?.spaces,
+      scopeToken: `${closeScope}:${closeVer}`,
     });
     return pickHomeQuickResumeSession(list);
-  }, [agentsByHost, devices, online, pinnedAgentKeys, recentAgentKeys, remoteFocusAgentKey, showShells]);
+  }, [agentsByHost, closeScope, closeVer, devices, online, pinnedAgentKeys, qc, recentAgentKeys, remoteFocusAgentKey, showShells]);
   const handleOpen = useCallback((item: QuickSessionItem) => {
     openAgent(item.key, item.agent.isShell ? "terminal" : "chat");
   }, []);
@@ -827,6 +914,7 @@ const AssistantChatBody = memo(function AssistantChatBody({
   onOpenPicker,
   onOpenTask,
   onPrefillReply,
+  onScrolledUpChange,
   onError,
 }: {
   listRef: React.RefObject<FlatList<AssistantListEntry> | null>;
@@ -848,10 +936,13 @@ const AssistantChatBody = memo(function AssistantChatBody({
   onOpenPicker: () => void;
   onOpenTask?: (taskId?: string) => void;
   onPrefillReply?: (prompt: string) => void;
+  onScrolledUpChange?: (scrolledUp: boolean) => void;
   onError: (msg: string) => void;
 }) {
   const storeItems = useAssistant((s) => s.items);
-  const items = itemsProp ?? storeItems;
+  // Only the chat view projects the legacy mixed cache. Phone, activity and
+  // approval consumers retain the complete original snapshot.
+  const items = useMemo(() => projectAssistantChat(itemsProp ?? storeItems), [itemsProp, storeItems]);
   const assistantConfig = assistantConfigMod.useAssistantConfig((s) => s.config);
   const currentAssistantModel = useAssistant((s) => s.model);
   const itemsRef = useRef(items);
@@ -924,8 +1015,9 @@ const AssistantChatBody = memo(function AssistantChatBody({
     scrollFlowRef.current = next;
     heroScroll?.update(next.scrollOffsetY);
     atBottomRef.current = next.stickToBottom;
+    onScrolledUpChange?.(next.showJumpToLatest);
     setShowJumpToLatest((prev) => (prev === next.showJumpToLatest ? prev : next.showJumpToLatest));
-  }, [atBottomRef, heroScroll]);
+  }, [atBottomRef, heroScroll, onScrolledUpChange]);
 
   const freshLiveIds = useMemo(() => {
     const trackerItems: LiveArrivalItem[] = items.map((it) => ({
@@ -1996,14 +2088,12 @@ const AssistantExecChain = memo(function AssistantExecChain({
   traceSteps,
   thinking,
   isTurnActive = false,
-  busyLabel = null,
   startedAt,
 }: {
   steps: readonly string[];
   traceSteps?: readonly AssistantTraceStep[];
   thinking?: string;
   isTurnActive?: boolean;
-  busyLabel?: string | null;
   startedAt?: number;
 }) {
   const p = usePalette();
@@ -2019,11 +2109,10 @@ const AssistantExecChain = memo(function AssistantExecChain({
       }),
     [isTurnActive, steps, thinking, traceSteps],
   );
-  const isLive = Boolean(timeline.runningToolTitle || timeline.hasRunningThinking || isTurnActive);
-  const planningLabel = useMemo(
-    () => normalizeMobileLivePhaseLabel(busyLabel, DEFAULT_MOBILE_LIVE_PLANNING_LABEL),
-    [busyLabel],
-  );
+  const isLive = isTurnActive;
+  const current = activeTraceEntry(timeline, isLive);
+  const follow = useRef(true);
+  const dragging = useRef(false);
   const [userToggled, setUserToggled] = useState<boolean | null>(null);
   const [expandedEntryIds, setExpandedEntryIds] = useState<ReadonlySet<string>>(() => new Set());
   const toggleEntryExpanded = useCallback((entryId: string) => {
@@ -2037,36 +2126,7 @@ const AssistantExecChain = memo(function AssistantExecChain({
   }, []);
   const open = userToggled !== null ? userToggled : isLive;
 
-  const latestThinkingPreview = useMemo(() => {
-    for (let i = timeline.entries.length - 1; i >= 0; i -= 1) {
-      const entry = timeline.entries[i]!;
-      if (entry.kind === "thinking" && entry.preview) return entry.preview;
-    }
-    return (thinking ?? "").trim().slice(0, 48);
-  }, [thinking, timeline.entries]);
-
-  const trimmedThinkingPreview = latestThinkingPreview.trim().slice(0, 48);
-  const summary = useMemo(
-    () =>
-      timeline.toolCount > 0
-        ? formatMobileExecStepsSummary(timeline.toolLabels, {
-            isTurnActive,
-            runningTitle: timeline.runningToolTitle,
-            busyLabel,
-            totalCount: timeline.toolCount,
-          })
-        : isTurnActive
-          ? trimmedThinkingPreview
-            ? `思考中… · ${trimmedThinkingPreview}`
-            : "思考中…"
-          : trimmedThinkingPreview
-            ? `思考过程 · ${trimmedThinkingPreview}`
-            : "思考过程",
-    [busyLabel, isTurnActive, timeline.runningToolTitle, timeline.toolCount, timeline.toolLabels, trimmedThinkingPreview],
-  );
-
   if (timeline.entries.length === 0) return null;
-  const totalDisplayedSteps = timeline.entries.length;
   const isSinglePureThinking =
     timeline.toolCount === 0 &&
     timeline.entries.length === 1 &&
@@ -2161,39 +2221,25 @@ const AssistantExecChain = memo(function AssistantExecChain({
     );
   }
 
-  const settledCollapsed = !isLive && !open;
-  const settledFooterLabel = formatMobileExecFooterPhase({
-    isTurnActive: false,
-    hasRunningStep: false,
-    totalCount: totalDisplayedSteps,
-  });
-  const livePresentation = resolveMobileExecLivePresentation({
-    isLive,
-    open,
-    settledCollapsed,
-    hasRunningThinking: timeline.hasRunningThinking,
-    hasRunningTool: Boolean(timeline.runningToolTitle),
-  });
-  const headerSummary = resolveMobileExecHeaderSummary({
-    isLive,
-    open,
-    hasLiveBodyIndicator: livePresentation.inlineElapsedOnRunningThinking || livePresentation.showFooter,
-    toolCount: timeline.toolCount,
-    summary,
-  });
+  const headerSummary = assistantTraceHeading(timeline, isLive);
   const headerIcon = resolveMobileExecHeaderIcon({
-    isLive, open, entries: timeline.entries, hasRunningThinking: timeline.hasRunningThinking,
-    hasRunningTool: Boolean(timeline.runningToolTitle), liveShowFooter: livePresentation.showFooter, footerUsesSpinner: livePresentation.footerUsesSpinner,
+    isLive, open, entries: timeline.entries, hasRunningThinking: current?.kind === "thinking",
+    hasRunningTool: current?.kind === "tool", liveShowFooter: false, footerUsesSpinner: false,
   });
+  const count = timeline.toolCount > 0 ? `${timeline.toolCount} 步` : "";
+  const phase = current?.kind === "tool" ? "调用工具中，用时 " : "深度推演中，用时 ";
 
   return (
     <View style={{ alignSelf: "stretch", gap: 5 }}>
       <Pressable
         accessibilityRole="button"
         accessibilityState={{ expanded: open }}
-        accessibilityLabel={settledCollapsed ? `${headerSummary} · ${settledFooterLabel}` : headerSummary}
+        testID="assistant-trace-header"
+        accessibilityLabel={count ? `${headerSummary}，${count}` : headerSummary}
         onPress={() => {
           Haptics.selectionAsync().catch(() => undefined);
+          follow.current = true;
+          dragging.current = false;
           setUserToggled((prev) => !(prev !== null ? prev : isLive));
         }}
         hitSlop={6}
@@ -2206,26 +2252,24 @@ const AssistantExecChain = memo(function AssistantExecChain({
           opacity: pressed ? 0.6 : 1,
         })}
       >
-        {headerIcon.useSpinner ? (
-          <ActivityIndicator size={12} color={p.accentText} />
-        ) : (
-          <MaterialCommunityIcons name={headerIcon.iconName} size={14} color={headerIcon.isError ? p.error : isLive ? p.ink : p.faint} />
-        )}
+        <MaterialCommunityIcons
+          name={isLive && !current ? "brain" : headerIcon.iconName}
+          size={16} color={headerIcon.isError ? p.error : p.muted}
+        />
         <Text
-          numberOfLines={1}
+          numberOfLines={isLive ? 2 : 1}
           style={{
-            flex: 1,
-            minWidth: 0,
-            color: isLive ? p.ink : p.muted,
-            fontSize: 12.5,
-            fontFamily: fonts.bodySemi,
+            flex: 1, minWidth: 0, color: isLive ? p.ink : p.muted,
+            fontSize: 13.5, lineHeight: 20, fontFamily: fonts.bodyBold, letterSpacing: 0.2,
           }}
         >
           {headerSummary}
         </Text>
-        {settledCollapsed ? (
-          <Text style={{ color: p.faint, fontSize: 11.5, fontFamily: fonts.body, flexShrink: 0 }}>
-            {settledFooterLabel}
+        {isLive ? (
+          <AssistantLiveElapsed active startedAt={startedAt} phaseLabel={phase} color={p.muted} />
+        ) : count ? (
+          <Text style={{ color: p.muted, fontSize: 12, fontFamily: fonts.body, flexShrink: 0 }}>
+            {count}
           </Text>
         ) : null}
         <MaterialCommunityIcons name={open ? "chevron-down" : "chevron-right"} size={14} color={p.faint} />
@@ -2234,22 +2278,31 @@ const AssistantExecChain = memo(function AssistantExecChain({
         <ScrollView
           ref={scrollRef}
           nestedScrollEnabled
-          style={{ maxHeight: 240, marginLeft: 4 }}
+          testID="assistant-trace-list"
+          style={{ maxHeight: 8 * 32 + 4, marginLeft: 9 }}
           contentContainerStyle={{
-            paddingLeft: 10,
-            paddingVertical: 3,
-            borderLeftWidth: 1.5,
-            borderLeftColor: p.divider,
-            gap: 5,
+            paddingLeft: 13, paddingRight: 4, paddingVertical: 2,
+            borderLeftWidth: 1, borderLeftColor: p.divider,
+          }}
+          scrollEventThrottle={32}
+          onScrollBeginDrag={() => { dragging.current = true; follow.current = false; }}
+          onScrollEndDrag={({ nativeEvent: e }) => {
+            dragging.current = false;
+            follow.current = shouldFollowTraceEnd(e.contentSize.height, e.layoutMeasurement.height, e.contentOffset.y, false);
+          }}
+          onMomentumScrollEnd={({ nativeEvent: e }) => {
+            follow.current = shouldFollowTraceEnd(e.contentSize.height, e.layoutMeasurement.height, e.contentOffset.y, dragging.current);
           }}
           onContentSizeChange={() => {
-            if (isLive) scrollRef.current?.scrollToEnd({ animated: false });
+            if (isLive && follow.current && !dragging.current && !expandedEntryIds.size) {
+              scrollRef.current?.scrollToEnd({ animated: false });
+            }
           }}
         >
           {timeline.entries.map((entry) => {
             const isExpanded = expandedEntryIds.has(entry.id);
             if (entry.kind === "thinking") {
-              const isRunningThinking = entry.status === "running";
+              const isRunningThinking = current === entry;
               return (
                 <View key={entry.id} style={{ gap: 3 }}>
                   <Pressable
@@ -2286,9 +2339,6 @@ const AssistantExecChain = memo(function AssistantExecChain({
                     >
                       {entry.preview?.trim() ? `${entry.title} · ${entry.preview.trim()}` : entry.title}
                     </Text>
-                    {isRunningThinking && livePresentation.inlineElapsedOnRunningThinking ? (
-                      <AssistantLiveElapsed active={isLive} startedAt={startedAt} color={p.faint} />
-                    ) : null}
                     {entry.expandable ? (
                       <MaterialCommunityIcons
                         name={isExpanded ? "chevron-down" : "chevron-right"}
@@ -2315,108 +2365,14 @@ const AssistantExecChain = memo(function AssistantExecChain({
                 </View>
               );
             }
-            const toolIcon = entry.iconName ?? classifyMobileToolIconName(entry.title);
-            const toolPreview = formatMobileToolCompactPreview(entry.preview, entry.title);
             return (
-              <View key={entry.id} style={{ gap: 3 }}>
-                <Pressable
-                  accessibilityRole="button"
-                  accessibilityState={{ expanded: isExpanded }}
-                  disabled={!entry.expandable}
-                  onPress={() => {
-                    if (entry.expandable) toggleEntryExpanded(entry.id);
-                  }}
-                  style={({ pressed }) => ({
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 6,
-                    opacity: entry.expandable && pressed ? 0.65 : 1,
-                  })}
-                >
-                  {entry.status === "running" ? (
-                    <ActivityIndicator size={11} color={p.accentText} />
-                  ) : (
-                    <MaterialCommunityIcons
-                      name={entry.status === "error" ? "alert-circle-outline" : toolIcon}
-                      size={12.5}
-                      color={entry.status === "error" ? p.error : p.faint}
-                    />
-                  )}
-                  <Text
-                    numberOfLines={1}
-                    style={{
-                      flex: 1,
-                      minWidth: 0,
-                      color: entry.status === "running" ? p.ink : p.muted,
-                      fontSize: 12,
-                      lineHeight: 17,
-                      fontFamily: entry.status === "running" ? fonts.bodySemi : fonts.body,
-                    }}
-                  >
-                    {toolPreview ? `${entry.title} · ${toolPreview}` : entry.title}
-                  </Text>
-                  {entry.expandable ? (
-                    <MaterialCommunityIcons
-                      name={isExpanded ? "chevron-down" : "chevron-right"}
-                      size={12.5}
-                      color={p.faint}
-                    />
-                  ) : null}
-                </Pressable>
-                {isExpanded && entry.fullText ? (
-                  <View
-                    style={{
-                      marginLeft: 18,
-                      paddingLeft: 8,
-                      paddingVertical: 3,
-                      borderLeftWidth: 1.5,
-                      borderLeftColor: p.divider,
-                    }}
-                  >
-                    <Text style={{ color: p.faint, fontSize: 11.5, lineHeight: 16, fontFamily: fonts.body }}>
-                      {entry.fullText}
-                    </Text>
-                  </View>
-                ) : null}
-              </View>
+              <AssistantTraceAction
+                key={entry.id} entry={entry} expanded={isExpanded} palette={p}
+                active={current === entry} onToggle={toggleEntryExpanded}
+              />
             );
           })}
         </ScrollView>
-      ) : null}
-      {livePresentation.showFooter ? (
-        <View
-          accessibilityLiveRegion={isLive ? "polite" : "none"}
-          style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingLeft: 2, paddingTop: 1 }}
-        >
-          {livePresentation.footerUsesSpinner ? (
-            <ActivityIndicator size={11} color={p.accentText} />
-          ) : (
-            <MaterialCommunityIcons
-              name={isLive ? headerIcon.iconName : "check-circle-outline"}
-              size={13}
-              color={isLive ? p.muted : p.faint}
-            />
-          )}
-          {isLive ? (
-            <AssistantLiveElapsed
-              active={isLive}
-              startedAt={startedAt}
-              prefix={
-                timeline.runningToolTitle
-                  ? "调用工具中，用时 "
-                  : timeline.showTailPlanning && planningLabel !== DEFAULT_MOBILE_LIVE_PLANNING_LABEL
-                    ? `${planningLabel.replace(/[…\.]+$/, "")} · 用时 `
-                    : "深度推演中，用时 "
-              }
-              suffix=" …"
-              color={p.muted}
-            />
-          ) : (
-            <Text style={{ color: p.faint, fontSize: 12, fontFamily: fonts.body }}>
-              {settledFooterLabel}
-            </Text>
-          )}
-        </View>
       ) : null}
     </View>
   );
@@ -2426,12 +2382,14 @@ const AssistantExecChain = memo(function AssistantExecChain({
 const AssistantLiveElapsed = memo(function AssistantLiveElapsed({
   active,
   startedAt,
+  phaseLabel,
   prefix = "",
   suffix = "",
   color,
 }: {
   active: boolean;
   startedAt?: number;
+  phaseLabel?: string;
   prefix?: string;
   suffix?: string;
   color?: string;
@@ -2473,6 +2431,7 @@ const AssistantLiveElapsed = memo(function AssistantLiveElapsed({
   if (!active) return null;
   return (
     <Text
+      accessibilityLabel={phaseLabel ? `${phaseLabel}${formatMobileLiveElapsed(elapsedMs)}` : undefined}
       numberOfLines={1}
       style={{
         flexShrink: 1,
@@ -2726,12 +2685,13 @@ const Bubble = memo(function Bubble({
   }, [p, scale]);
   const canSmoothStream = item.role === "assistant" && !item.error && !item.action && item.via !== "voice";
   const rawMarkdown = item.text || "";
-  const { displayedText, isAnimating } = useSmoothStreamText(rawMarkdown, streaming && canSmoothStream, {
+  const { displayedText: animatedText, isAnimating } = useSmoothStreamText(rawMarkdown, streaming && canSmoothStream, {
     animateFromStart: freshLive && canSmoothStream,
     allowDrainAfterStop: canSmoothStream,
     instant: !canSmoothStream,
     streamKey,
   });
+  const displayedText = firstReplyFrame(animatedText, rawMarkdown);
   const activeStream = canSmoothStream && (streaming || isAnimating);
   const stableOffsetRef = useRef(0);
   const prevStreamKeyRef = useRef(streamKey);
@@ -2805,6 +2765,17 @@ const Bubble = memo(function Bubble({
         {hasNonImages && item.attachments ? (
           <MobileAssistantMediaAttachments attachments={item.attachments} palette={p} server={server} viewerId={viewerId} getCachedUri={getCachedMediaUri} loadMediaUri={loadMediaUri} onRetryMedia={retryMediaUri} onMediaLoadError={handleMediaLoadError} onOpenMedia={openSignedMedia} onPreviewImage={(att, uri) => setMediaLightbox({ id: att.id, name: att.caption || att.name, uri, mime: att.mime, sizeBytes: att.size })} />
         ) : null}
+        {item.error ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: 2 }}>
+            <Text style={{ color: p.error, fontSize: 12 * scale, fontFamily: fonts.bodySemi }}>发送失败，消息未送达</Text>
+            <Pressable accessibilityRole="button" accessibilityLabel="重试发送" onPress={() => void retryFailedAssistantSend(item.id).catch((err) => onError((err as Error)?.message || "重试发送失败"))}>
+              <Text style={{ color: p.accentText, fontSize: 12 * scale, fontFamily: fonts.bodySemi }}>重试</Text>
+            </Pressable>
+            <Pressable accessibilityRole="button" accessibilityLabel="移除失败消息" onPress={() => dismissFailedAssistantSend(item.id)}>
+              <Text style={{ color: p.muted, fontSize: 12 * scale, fontFamily: fonts.body }}>移除</Text>
+            </Pressable>
+          </View>
+        ) : null}
         <Meta item={item} />
         {mediaLightbox ? <MobileLightboxModal visible items={[mediaLightbox]} index={0} onClose={() => setMediaLightbox(null)} /> : null}
       </View>
@@ -2835,14 +2806,14 @@ const Bubble = memo(function Bubble({
   const pluginSetupCard = readMobilePluginSetupCard(item);
   const hasVisibleBody = Boolean(item.text?.trim()) || Boolean(item.error) || (!hasSteps && !item.connectorSetupCard && !pluginSetupCard);
   const liveFooterLabel = normalizeMobileLivePhaseLabel(busyLabel, DEFAULT_MOBILE_LIVE_FOOTER_LABEL);
-  const awaitingFirstToken = Boolean(isTurnActive && !displayedText && !hasSteps && !item.error);
+  const awaitingFirstToken = Boolean(isTurnActive && !rawMarkdown.trim() && !hasSteps && !item.error);
   const plainFeatheredStream = Boolean(activeStream && !mdSplit?.stable && displayedText && !/[#*`\[\]<>|_~]/.test(displayedText));
 
   if (replyOutcome.kind !== "ok") {
     return (
       <View style={{ alignSelf: "stretch", alignItems: "flex-start", gap: 5 }}>
         {hasSteps ? (
-          <AssistantExecChain steps={item.steps ?? []} traceSteps={item.traceSteps} thinking={item.thinking} isTurnActive={false} busyLabel={null} startedAt={item.ts} />
+          <AssistantExecChain steps={item.steps ?? []} traceSteps={item.traceSteps} thinking={item.thinking} isTurnActive={false} startedAt={item.ts} />
         ) : null}
         <MobileFailedReplyCard
           outcome={replyOutcome}
@@ -2865,7 +2836,7 @@ const Bubble = memo(function Bubble({
   return (
     <View style={{ alignSelf: "stretch", alignItems: "flex-start", gap: 5 }}>
       {hasSteps ? (
-        <AssistantExecChain steps={item.steps ?? []} traceSteps={item.traceSteps} thinking={item.thinking} isTurnActive={isTurnActive} busyLabel={busyLabel} startedAt={item.ts} />
+        <AssistantExecChain steps={item.steps ?? []} traceSteps={item.traceSteps} thinking={item.thinking} isTurnActive={isTurnActive && !item.text?.trim()} startedAt={item.ts} />
       ) : null}
       {item.error ? (
         <View style={{ alignSelf: "stretch", backgroundColor: p.errorContainer, borderWidth: 1, borderColor: p.errorBorder, borderRadius: radius.md, paddingHorizontal: space.md, paddingVertical: space.sm }}>
@@ -2880,7 +2851,7 @@ const Bubble = memo(function Bubble({
           {item.via === "voice" ? (
             <Text style={{ color: p.ink, fontSize: 16 * scale, lineHeight: 24 * scale }}>{item.text}</Text>
           ) : awaitingFirstToken ? (
-            <CalmWaitingBubble palette={p} reducedMotion={reducedMotion} active={isTurnActive} />
+            <CalmWaitingBubble accessibilityLabel={liveFooterLabel} appearance="status" palette={p} reducedMotion={reducedMotion} active={isTurnActive} />
           ) : plainFeatheredStream ? (
             <FeatheredStreamText text={displayedText} streaming={activeStream} reducedMotion={reducedMotion} palette={p} style={{ fontSize: 16 * scale, lineHeight: 24 * scale }} />
           ) : mdSplit && mdSplit.stable ? (
@@ -2890,9 +2861,7 @@ const Bubble = memo(function Bubble({
             </>
           ) : displayedText ? (
             <Md style={styles}>{displayedText}</Md>
-          ) : (
-            <CalmWaitingBubble palette={p} reducedMotion={reducedMotion} active={isTurnActive} />
-          )}
+          ) : null}
         </Pressable>
       ) : null}
       <SpringMessageActionBar
@@ -2915,16 +2884,7 @@ const Bubble = memo(function Bubble({
       {(item.anchors?.length || item.collapsibleDetails?.length || item.actions?.length) ? (
         <MobileInlineExtras anchors={item.anchors} collapsibleDetails={item.collapsibleDetails} actions={item.actions} summaryText={item.text} incidentKey={item.incidentKey} acknowledged={item.acknowledged} onOpenAgent={openAgent} onOpenTask={onOpenTask} onPrefillReply={onPrefillReply} />
       ) : null}
-      {isTurnActive ? (
-        hasSteps || awaitingFirstToken ? null : (
-          <View accessibilityLiveRegion="polite" style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingLeft: 2, paddingTop: 1 }}>
-            <ActivityIndicator size={11} color={p.muted} />
-            <Text numberOfLines={1} style={{ flexShrink: 1, color: p.muted, fontSize: 11.5, fontFamily: fonts.bodySemi }}>{liveFooterLabel}</Text>
-            <Text style={{ color: p.faint, fontSize: 11 }}>·</Text>
-            <AssistantLiveElapsed active={isTurnActive} startedAt={item.ts} />
-          </View>
-        )
-      ) : (
+      {isTurnActive ? null : (
         <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 10, paddingLeft: 2, paddingTop: 1 }}>
           <Meta item={item} />
           {item.text?.trim() ? (
