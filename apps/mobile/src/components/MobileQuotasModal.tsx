@@ -41,6 +41,7 @@ import {
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space, type Palette } from "../theme/tokens";
 import { ModelBrandIcon } from "./ModelBrandIcon";
+import { MobileQuotaQuickSwitchBar } from "./MobileQuotaQuickSwitchBar";
 import { PocketButton, PocketSheet, PocketSpinner } from "./pocket";
 import { Toggle } from "./rows";
 
@@ -583,6 +584,7 @@ export function MobileQuotasModal({
   const { onlineHosts, aggregated, loading, refreshing, refresh, refreshAfterAccountSwitch } = state;
   const [foldedOpen, setFoldedOpen] = useState(false);
   const [pendingRemove, setPendingRemove] = useState<RegisteredAccountView | null>(null);
+  const [recentSwitch, setRecentSwitch] = useState<{ hostId: string; provider: ManagedAccountProvider; accountLabel: string } | null>(null);
 
   const handleAfterSwitch = useCallback(
     (hostId: string, provider: ManagedAccountProvider) =>
@@ -646,6 +648,11 @@ export function MobileQuotasModal({
       }
     >
       <View style={{ gap: space.md, paddingBottom: space.md }}>
+        <MobileQuotaQuickSwitchBar
+          groups={aggregated.groups} alerts={aggregated.alerts} accounts={accountRegistry.accounts} onlineHosts={onlineHosts}
+          recentSwitch={recentSwitch} onClearRecentSwitch={() => setRecentSwitch(null)}
+          onAfterRecover={async (hid, prov) => { await Promise.all([handleAfterSwitch(hid, prov), accountRegistry.refresh(true)]); }}
+        />
         {/* Alert toggle & threshold selector (Pressable pills — zero native <select>) */}
         <View
           style={{
@@ -822,7 +829,7 @@ export function MobileQuotasModal({
                       captureTargets={captureTargets}
                       hostLabels={hostLabels}
                       onCapture={managedProvider && captureTargets.length > 0 ? (hid) => { const target = hid || singleFallbackHostId; if (target) void accountRegistry.capture(target, managedProvider); } : undefined}
-                      onSwitch={(acct) => { const hid = acct.hostId || singleFallbackHostId; if (hid) void accountRegistry.switchAccount(hid, acct.provider, acct.id); }}
+                      onSwitch={(acct) => { const hid = acct.hostId || singleFallbackHostId; if (hid) void accountRegistry.switchAccount(hid, acct.provider, acct.id).then((r) => { if (r?.ok) setRecentSwitch({ hostId: hid, provider: acct.provider, accountLabel: acct.label }); }); }}
                       onRequestRemove={(acct) => setPendingRemove(acct)}
                     />
                   );
@@ -852,7 +859,7 @@ export function MobileQuotasModal({
                       ug.accounts,
                       p,
                       accountRegistry.busyKey,
-                      (acct) => { const hid = acct.hostId || ug.hostId; if (hid) void accountRegistry.switchAccount(hid, acct.provider, acct.id); },
+                      (acct) => { const hid = acct.hostId || ug.hostId; if (hid) void accountRegistry.switchAccount(hid, acct.provider, acct.id).then((r) => { if (r?.ok) setRecentSwitch({ hostId: hid, provider: acct.provider, accountLabel: acct.label }); }); },
                       (acct) => setPendingRemove(acct),
                     )}
                   </View>

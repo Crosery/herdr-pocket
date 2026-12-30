@@ -26,6 +26,7 @@ import { scheduleAfterMobileInteractions, type MobileInteractionRunner } from ".
 import { resolveV3PrimaryActionTurnKey, shouldNoteV3NaturalEnd } from "../lib/mobileTapPerf";
 import { computeMobilePriorityComposerFit, createPrimaryActionIntentGuard, shouldCondenseWaitingCardForKeyboard, solveMobileBottomBoundary, type PrimaryActionIntent } from "../lib/mobileBottomBoundary";
 import { MobileV3ComposerExpandHandle, MobileV3ComposerMetaRow } from "./MobileV3ComposerBar";
+import { MobileDetailQuotaErrorActions } from "./MobileQuotaQuickSwitchBar";
 import { triggerCommitHaptic, useReducedMotionFlag } from "../theme/pocketMotion";
 import { sameComposerAgentFields, sameTerminalViewAgentFields } from "../lib/mobileRenderStability";
 import { computeRemainingSlowMs, mergeCjkCellMetric, mergeMonoCellMetric, nextSeqGapRetryDelayMs } from "../lib/termRetry";
@@ -1075,35 +1076,15 @@ const WaitingCard = memo(function WaitingCard({
             </Text>
           </ScrollView>
         ) : null}
-        <View style={{ flexDirection: "row", gap: 6, flexShrink: 0 }}>
-          <Pressable
-            disabled={busy}
-            onPress={onRetry}
-            accessibilityRole="button"
-            accessibilityLabel="重试：发送“继续”"
-            style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 40, paddingHorizontal: 6, borderRadius: radius.pill, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.accentText : p.primary, opacity: busy ? 0.5 : 1 })}
-          >
-            <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.onPrimary }}>重试</Text>
-          </Pressable>
-          {!compact && onOpenTerminal ? (
-            <Pressable
-              onPress={onOpenTerminal}
-              accessibilityRole="button"
-              style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 40, paddingHorizontal: 6, borderRadius: radius.pill, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.surface3 : p.surface })}
-            >
-              <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>切终端</Text>
-            </Pressable>
-          ) : null}
-          {onOpenQuotas ? (
-            <Pressable
-              onPress={onOpenQuotas}
-              accessibilityRole="button"
-              style={({ pressed }) => ({ flex: 1, minWidth: 0, minHeight: 40, paddingHorizontal: 6, borderRadius: radius.pill, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.surface3 : p.surface })}
-            >
-              <Text numberOfLines={1} style={{ flexShrink: 1, fontFamily: fonts.bodyBold, fontSize: 13.5, color: p.ink }}>看额度</Text>
-            </Pressable>
-          ) : null}
-        </View>
+        <MobileDetailQuotaErrorActions
+          agent={agent}
+          errCategory={errCategory}
+          busy={busy}
+          compact={compact}
+          onRetry={onRetry}
+          onOpenTerminal={onOpenTerminal}
+          onOpenQuotas={onOpenQuotas}
+        />
       </View>
     );
   }

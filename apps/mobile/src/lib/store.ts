@@ -33,6 +33,7 @@ import { normalizeActiveSpaceScope, type ActiveSpaceScope } from "./mobileProjec
 import { normalizeMobileCompanionId } from "./mobileCompanion";
 import type { TermKeyLayout } from "./termkeys";
 import { clampTermFontSize, normalizeTermViewMode, type TermViewMode } from "./terminalZoom";
+import { DEFAULT_MOBILE_UI_V3, MOBILE_UI_DEFAULT_POLICY_VERSION, resolveMobileUiDefaultPolicy } from "./mobileUiDefaultPolicy.ts";
 
 export const safeAsyncStorage: StateStorage = {
   getItem: async (name) => {
@@ -180,8 +181,10 @@ interface SettingsState {
   tutorialStatus: TutorialStatus;
   /** Last active walkthrough step index persisted across Android Activity recreation (0..3). */
   walkthroughStep: number;
-  /** Opt-in experimental Mobile UI v3 (session hub, edge-to-edge navigation, assistant pulse). */
+  /** Default focused minimal Mobile UI (reversible to Classic from Settings). */
   mobileUiV3: boolean;
+  mobileUiClassicLocked: boolean;
+  mobileUiDefaultPolicyVersion: number;
   /** Local by design: reordering one phone must not rearrange another device. */
   phoneTabOrder: PhoneTab[];
   confirmBrowserLinks: boolean;
@@ -256,7 +259,9 @@ export const useSettings = create<SettingsState>()(
       voiceprint: null,
       tutorialStatus: 0,
       walkthroughStep: 0,
-      mobileUiV3: false,
+      mobileUiV3: DEFAULT_MOBILE_UI_V3,
+      mobileUiClassicLocked: false,
+      mobileUiDefaultPolicyVersion: MOBILE_UI_DEFAULT_POLICY_VERSION,
       phoneTabOrder: normalizePhoneOrder(null),
       confirmBrowserLinks: false,
       companionId: "xiaoyang-color",
@@ -344,6 +349,9 @@ export const useSettings = create<SettingsState>()(
           ...("termViewMode" in patch
             ? { termViewMode: normalizeTermViewMode(patch.termViewMode) }
             : {}),
+          ...("mobileUiV3" in patch && typeof patch.mobileUiV3 === "boolean"
+            ? { mobileUiClassicLocked: !patch.mobileUiV3, mobileUiDefaultPolicyVersion: MOBILE_UI_DEFAULT_POLICY_VERSION }
+            : {}),
           ...("walkthroughStep" in patch
             ? {
                 walkthroughStep:
@@ -389,8 +397,10 @@ export const useSettings = create<SettingsState>()(
           typeof rawCompanion === "string" && isLiveAvatarId(rawCompanion)
             ? rawCompanion
             : normalizeMobileCompanionId(rawCompanion);
+        const uiPolicy = resolveMobileUiDefaultPolicy({ savedMobileUiV3: rehydrated?.mobileUiV3, explicitClassicLocked: rehydrated?.mobileUiClassicLocked, policyVersion: rehydrated?.mobileUiDefaultPolicyVersion });
         useSettings.setState({
           hydrated: true,
+          mobileUiV3: uiPolicy.mobileUiV3, mobileUiClassicLocked: uiPolicy.mobileUiClassicLocked, mobileUiDefaultPolicyVersion: uiPolicy.mobileUiDefaultPolicyVersion,
           companionId: normalizedCompanion,
           lastBuiltInCompanionId: normalizeMobileCompanionId(rehydrated?.lastBuiltInCompanionId),
           liveAvatarDiyEnabled: rehydrated?.liveAvatarDiyEnabled === true,

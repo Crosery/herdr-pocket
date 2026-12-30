@@ -163,7 +163,8 @@ import {
   toParsedFileTarget,
 } from "../lib/mobileChatToolHelpers";
 import { MobileDateDivider, MobileFailedReplyCard, MobileSwitchModelRetrySheet } from "./MobileChatRecoveryElements";
-import { CalmWaitingBubble, ComposerSwipeDismissSurface } from "./MobileMuseElements";
+import { CalmWaitingBubble } from "./MobileMuseElements";
+import { PocketFeatheredText, PocketMobileComposerShell, PocketQuietProgressLine, solveComposerFloatingRectAvoidance } from "./PocketMobileComposerShell";
 import { EmptyState, PocketToast } from "./ui";
 import { PocketButton, PocketSpinner } from "./pocket";
 import { MobileLightboxModal, type MobileLightboxItem } from "./MobileLightboxModal";
@@ -918,6 +919,7 @@ const StreamingMobileAssistantBody = memo(function StreamingMobileAssistantBody(
   const stableMd = useMemo(() => (split.stable ? fixCjkEmphasis(split.stable) : ""), [split.stable]);
   const tailMd = useMemo(() => fixCjkEmphasis(split.tail), [split.tail]);
   const showCaret = explicitPartial || (streaming && isAnimating);
+  const plainFeatheredTail = Boolean(showCaret && tailMd && !/[`*#[\]|>]/.test(tailMd));
 
   return (
     <View
@@ -925,7 +927,11 @@ const StreamingMobileAssistantBody = memo(function StreamingMobileAssistantBody(
       style={{ alignSelf: "stretch", paddingHorizontal: 2, paddingVertical: space.xxs }}
     >
       {stableMd ? <Md style={styles} onLinkPress={onLinkPress}>{stableMd}</Md> : null}
-      <Md style={styles} onLinkPress={onLinkPress} streaming={showCaret || streaming}>{tailMd}</Md>
+      {plainFeatheredTail ? (
+        <PocketFeatheredText text={tailMd} streaming color={styles.body.color} fontSize={styles.body.fontSize} lineHeight={styles.body.lineHeight} />
+      ) : (
+        <Md style={styles} onLinkPress={onLinkPress} streaming={showCaret || streaming}>{tailMd}</Md>
+      )}
     </View>
   );
 });
@@ -3507,11 +3513,16 @@ function SessionChatView({
     emptyNoticeKind: mobileEmptyNotice.kind,
   });
 
+  const connectionPillPos = useMemo(() => solveComposerFloatingRectAvoidance({
+    viewportWidth: 390, viewportHeight: Math.max(240, view.current.h || 640), overlayHeight: 28, preferredAnchor: "top", safeTop: 0, safeBottom: bottomInset + 64, reservedRects: showEndedRecovery ? [{ x: 0, y: 0, width: 390, height: 48 }] : [],
+  }), [bottomInset, showEndedRecovery]);
+  const { keyboardOpen: chatKbOpen, keyboardHeight: chatKbHeight } = useKeyboardState();
+
   return (
     <MarkdownWebContext.Provider value={handleLinkPress}><MdImageContext.Provider value={renderMarkdownImage}>
     {remotePanel}
     <SubCtx.Provider value={subCtx}>
-      <ComposerSwipeDismissSurface style={{ flex: 1 }}>
+      <PocketMobileComposerShell keyboardOpen={chatKbOpen} keyboardHeight={chatKbHeight} swipeToDismiss style={{ flex: 1 }}>
         {showEndedRecovery ? (
           <View style={{ flexShrink: 0, marginTop: 6, marginHorizontal: space.lg, marginBottom: 4, flexDirection: "row", alignItems: "center", gap: space.sm, paddingHorizontal: space.md, paddingVertical: space.xs, borderRadius: radius.md, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider }}>
             <MaterialCommunityIcons name="alert-circle-outline" size={16} color={p.accentText} />
@@ -3582,7 +3593,7 @@ function SessionChatView({
         </View>
         {/* Quiet is not broken: only say so when the link is down or the computer reports it cannot read the session. */}
         {connectionNote ? (
-          <View pointerEvents="none" style={{ position: "absolute", top: 4, alignSelf: "center", paddingHorizontal: 10, minHeight: 24, justifyContent: "center", borderRadius: radius.pill, backgroundColor: p.surface2 }}>
+          <View pointerEvents="none" style={{ position: "absolute", top: connectionPillPos.top, alignSelf: "center", paddingHorizontal: 10, minHeight: 24, justifyContent: "center", borderRadius: radius.pill, backgroundColor: p.surface2 }}>
             <Text style={{ color: p.faint, fontSize: 11 }}>{connectionNote}</Text>
           </View>
         ) : null}
@@ -3610,7 +3621,7 @@ function SessionChatView({
           onIndexChange={(next) => setLightboxState((prev) => (prev ? { ...prev, index: next } : null))}
           onClose={() => setLightboxState(null)}
         />
-      </ComposerSwipeDismissSurface>
+      </PocketMobileComposerShell>
     </SubCtx.Provider>
     </MdImageContext.Provider></MarkdownWebContext.Provider>
   );
@@ -3650,16 +3661,14 @@ const WorkingElapsedText = memo(function WorkingElapsedText({ since, turnKey, la
   return <Text style={{ color: p.muted, fontSize: 12.5, fontFamily: fonts.bodySemi }}>正在思考 · {label}</Text>;
 });
 
-/** Flat one-line working status without a surrounding card. */
+/** Flat one-line quiet working progress without a noisy block. */
 const WorkingBadge = memo(function WorkingBadge({ since, turnKey, lastUserTurnTsMs, onStop, stopping }: { since?: number; turnKey?: string; lastUserTurnTsMs?: number; onStop?: () => void; stopping?: boolean }) {
   const p = usePalette();
-  const chip = tacticalChipLook(p, "sky");
+  const reducedMotion = useReducedMotionFlag();
   const stopChip = tacticalChipLook(p, "vermilion");
   return (
     <View accessibilityLiveRegion="polite" style={{ flexDirection: "row", alignItems: "center", gap: 7, paddingTop: space.sm, paddingHorizontal: 4, paddingRight: 14 }}>
-      <View style={{ width: 22, height: 22, borderRadius: 7, borderWidth: 1, borderColor: chip.border, backgroundColor: chip.bg, alignItems: "center", justifyContent: "center" }}>
-        <PocketSpinner size={12} color={chip.dot} />
-      </View>
+      <PocketQuietProgressLine visible label="处理中" palette={p} reducedMotion={reducedMotion} testID="mobile-chat-working-quiet-pill" />
       <WorkingElapsedText since={since} turnKey={turnKey} lastUserTurnTsMs={lastUserTurnTsMs} />
       {onStop ? (
         <Pressable accessibilityRole="button" accessibilityLabel="停止当前轮" disabled={stopping} onPress={onStop} hitSlop={6} style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 5, minHeight: 26, paddingHorizontal: 9, borderRadius: 8, borderWidth: 1, borderColor: stopChip.border, backgroundColor: pressed ? stopChip.pressedBg : stopChip.bg, opacity: stopping ? 0.55 : 1, marginLeft: "auto", transform: [{ scale: pressed ? 0.97 : 1 }] })}>

@@ -11,11 +11,12 @@ import { Card, EmptyState, PageBackground, PageTitle, SectionHeader } from "../.
 import { PocketActionSheet, PocketButton, PocketDialog } from "../../components/pocket";
 import { HostToolsSheet } from "../../components/HostToolsSheet";
 import { HostMetricsSheet } from "../../components/HostMetricsSheet";
+import { MobileHostConnectionSheet } from "../../components/MobileHostConnectionSheet";
 import { MobilePortalModal } from "../../components/MobilePortalModal";
 import { useLive, useSettings } from "../../lib/store";
 import { createRefGuardedSelector, selectDevicesListSig } from "../../lib/mobileTapPerf";
 import { loadToken } from "../../lib/auth";
-import { call, revokeDevice } from "../../lib/relay";
+import { call, retryDirectLinkNow, revokeDevice } from "../../lib/relay";
 import { mobileLinkPriority } from "../../lib/mobileLinkPriority";
 import { isMockServer } from "../../lib/mock";
 import { friendlyError, signOut } from "../../lib/session";
@@ -87,7 +88,7 @@ const DeviceRow = memo(function DeviceRow({
     PLATFORM_LABEL[d.platform ?? ""] ?? d.platform,
     d.kind === "host" ? `${agentCount} 个 agent` : "手机端",
     d.online || Boolean(d.kind === "host" && direct) ? "在线" : `离线 · ${relTime(d.lastSeenAt)}`,
-    direct ? "直连" : null,
+    d.kind === "host" && (d.online || Boolean(direct)) ? (direct ? "直连" : "中继") : null,
   ]
     .filter(Boolean)
     .join(" · ");
@@ -230,6 +231,8 @@ const DeviceMoreActionSheet = memo(function DeviceMoreActionSheet({
   onOpenRemote,
   onOpenMetrics,
   onOpenTools,
+  onRetryDirect,
+  onOpenDiagnostics,
   onRevoke,
 }: {
   more: Device;
@@ -238,6 +241,8 @@ const DeviceMoreActionSheet = memo(function DeviceMoreActionSheet({
   onOpenRemote: (d: Device) => void;
   onOpenMetrics: (d: Device) => void;
   onOpenTools: (d: Device) => void;
+  onRetryDirect: (d: Device) => void;
+  onOpenDiagnostics: (d: Device) => void;
   onRevoke: (d: Device) => void;
 }) {
   return (
@@ -255,6 +260,8 @@ const DeviceMoreActionSheet = memo(function DeviceMoreActionSheet({
                     { key: "metrics", label: "实时硬件状态", sub: "查看 CPU、内存、磁盘、温度与显卡负载", icon: "chip" as const, onPress: () => onOpenMetrics(more) },
                   ]
                 : []),
+              { key: "direct", label: "尝试直连", sub: "主动探测局域网或 P2P 低延迟通道", icon: "lan-connect" as const, onPress: () => onRetryDirect(more) },
+              { key: "diag", label: "连接诊断", sub: "查看中继、主机在线与直连三跳状态", icon: "pulse" as const, onPress: () => onOpenDiagnostics(more) },
               { key: "show", label: "只看它的 agent", icon: "filter-variant" as const, onPress: () => router.navigate({ pathname: "/agents", params: { host: more.id } }) },
               { key: "tools", label: "查看与更新组件", sub: "直接更新 hc、Herdr、uniflo 与守护进程", icon: "update" as const, onPress: () => onOpenTools(more) },
             ]
@@ -300,6 +307,11 @@ export default function DevicesScreen() {
   const [toolsHost, setToolsHost] = useState<Device | null>(null);
   const [metricsHost, setMetricsHost] = useState<Device | null>(null);
   const [remoteHost, setRemoteHost] = useState<Device | null>(null);
+  const [diagHost, setDiagHost] = useState<Device | null>(null);
+  const handleRetryDirect = useCallback((d: Device) => {
+    retryDirectLinkNow(d.id);
+    setDiagHost(d);
+  }, []);
   const [metricsByHost, setMetricsByHost] = useState<Record<string, HostMetricsPreview>>({});
   const [appActive, setAppActive] = useState(() => AppState.currentState === "active");
   const [error, setError] = useState<string | null>(null);
@@ -569,9 +581,12 @@ export default function DevicesScreen() {
           onOpenRemote={setRemoteHost}
           onOpenMetrics={setMetricsHost}
           onOpenTools={setToolsHost}
+          onRetryDirect={handleRetryDirect}
+          onOpenDiagnostics={setDiagHost}
           onRevoke={setTarget}
         />
       ) : null}
+      {diagHost ? <MobileHostConnectionSheet visible host={diagHost} onDismiss={() => setDiagHost(null)} /> : null}
       {toolsHost ? <HostToolsSheet visible host={toolsHost} onDismiss={() => setToolsHost(null)} /> : null}
       {metricsHost ? (
         <HostMetricsSheet

@@ -573,6 +573,7 @@ export default function AssistantScreen() {
           online={online} coveredByCall={inCall && callOpen}
           busy={busy} busyLabel={busyLabel}
           onOpenPicker={handleOpenPicker}
+          onPrefillReply={handlePrefillReply}
           onError={setToast}
           onSendFollowUp={send} heroScroll={heroScroll}
           renderCompanion={renderV3Companion}
@@ -717,7 +718,7 @@ export default function AssistantScreen() {
       {inCall && callOpen ? <CallScreen boundary={asstBoundary} name={assistantName} onMinimize={foldCall} /> : null}
 
       {showReminders ? (
-        <RemindersSheet visible reminders={reminders} name={assistantName} onDismiss={() => setShowReminders(false)} />
+        <RemindersSheet visible reminders={reminders} name={assistantName} onEditInChat={handlePrefillReply} onDismiss={() => setShowReminders(false)} />
       ) : null}
       {pickerOpen ? (
         <CompanionPickerSheet visible mood={currentMood} onDismiss={handleDismissPicker} />
@@ -2740,6 +2741,7 @@ const Bubble = memo(function Bubble({
         item={item}
         palette={p}
         onDecide={decideAction}
+        onEditInChat={onPrefillReply}
         onError={onError}
         renderAgentLink={(agentKey, compact) => {
           const ag = findAgent(agentKey);

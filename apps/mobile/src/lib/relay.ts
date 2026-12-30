@@ -1378,6 +1378,8 @@ class SocketLink implements Link {
     }
   }
 
+  retryDirect(to: string): boolean { if (!this.canDial(to)) return false; this.tryDirect(to, true); return true; }
+
   /** Keep the relay active while negotiating. Every attempt belongs to exactly one device generation. */
   private tryDirect(to: string, now: boolean) {
     if (!this.canDial(to) || mobileRouteMemory.getRoutePreference() === "relay_only") return;
@@ -1879,6 +1881,10 @@ export function getDirectTransportInfo(to: string): {
 
 export function pingNow() {
   current?.ping();
+}
+
+export function retryDirectLinkNow(to: string): boolean {
+  return current instanceof SocketLink ? current.retryDirect(to) : false;
 }
 
 /** Reports a throttled, privacy-safe viewer presence signal to Relay over the active socket. */

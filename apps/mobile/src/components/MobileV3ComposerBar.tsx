@@ -21,7 +21,8 @@ import {
   type PrimaryActionIntent,
 } from "../lib/mobileBottomBoundary";
 import { resolveV3PrimaryActionTurnKey, shouldNoteV3NaturalEnd } from "../lib/mobileTapPerf";
-import { bumpKeyboardShowSeq } from "../lib/useKeyboardState";
+import { bumpKeyboardShowSeq, useKeyboardState } from "../lib/useKeyboardState";
+import { PocketMobileComposerShell, computeComposerKeyboardSync } from "./PocketMobileComposerShell";
 import { triggerCommitHaptic, useReducedMotionFlag } from "../theme/pocketMotion";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
@@ -74,6 +75,11 @@ export const MobileV3ComposerExpandHandle = memo(function MobileV3ComposerExpand
 }) {
   const p = usePalette();
   const reducedMotion = useReducedMotionFlag();
+  const { keyboardOpen, keyboardHeight } = useKeyboardState();
+  const keyboardSync = useMemo(
+    () => computeComposerKeyboardSync({ keyboardOpen, keyboardHeight }),
+    [keyboardHeight, keyboardOpen],
+  );
   const PanResponderApi = (ReactNative as { PanResponder?: typeof ReactNative.PanResponder }).PanResponder;
   const handlers = useMemo(() => {
     if (!PanResponderApi?.create) return {};
@@ -268,6 +274,11 @@ export const MobileV3ComposerBar = memo(function MobileV3ComposerBar({
 }: MobileV3ComposerBarProps) {
   const p = usePalette();
   const reducedMotion = useReducedMotionFlag();
+  const { keyboardOpen, keyboardHeight } = useKeyboardState();
+  const keyboardSync = useMemo(
+    () => computeComposerKeyboardSync({ keyboardOpen, keyboardHeight }),
+    [keyboardHeight, keyboardOpen],
+  );
   const inputRef = useRef<ComponentRef<typeof RNTextInput>>(null);
   const inputFocusedRef = useRef(false);
   const [plusOpen, setPlusOpen] = useState(false);
@@ -421,7 +432,7 @@ export const MobileV3ComposerBar = memo(function MobileV3ComposerBar({
     : Math.max(inputLineHeight + 16, Math.min(sixLinesMax, maxViewportInputHeight));
 
   return (
-    <>
+    <PocketMobileComposerShell keyboardOpen={keyboardOpen} keyboardHeight={keyboardHeight} swipeToDismiss palette={p} reducedMotion={reducedMotion}>
       <View
         testID="mobile-v3-composer-card"
         style={{
@@ -588,16 +599,18 @@ export const MobileV3ComposerBar = memo(function MobileV3ComposerBar({
             ) : null}
           </Pressable>
 
-          {/* Priority-yielding middle metadata slot */}
-          <MobileV3ComposerMetaRow
-            fit={fit}
-            harness={harness}
-            online={online}
-            modelOpen={modelOpen}
-            effectiveCurrentModel={effectiveCurrentModel}
-            effectiveEffortText={effectiveEffortText}
-            onOpenModelPicker={onOpenModelPicker}
-          />
+          {/* Priority-yielding middle metadata slot: yields smoothly as soft keyboard rises */}
+          <View style={{ flex: 1, minWidth: 0, opacity: keyboardSync.auxiliaryCollapsed ? 0.45 : 0.45 + 0.55 * keyboardSync.companionProgress }}>
+            <MobileV3ComposerMetaRow
+              fit={fit}
+              harness={harness}
+              online={online}
+              modelOpen={modelOpen}
+              effectiveCurrentModel={effectiveCurrentModel}
+              effectiveEffortText={effectiveEffortText}
+              onOpenModelPicker={onOpenModelPicker}
+            />
+          </View>
 
           {/* Right primary action slot: 48dp hit target + press-locked intent guard */}
           <View style={{ flexDirection: "row", alignItems: "center", gap: fit.gap, flexShrink: 0 }}>
@@ -689,7 +702,7 @@ export const MobileV3ComposerBar = memo(function MobileV3ComposerBar({
           actions={plusActions}
         />
       ) : null}
-    </>
+    </PocketMobileComposerShell>
   );
 });
 

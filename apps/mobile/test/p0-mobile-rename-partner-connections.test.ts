@@ -137,6 +137,7 @@ describe("P0 TICK-B8: Mobile Partner & Connections Rename + Marketplace Trim (Re
         deviceId: `mobile-b8-screens-${mode}`,
         deviceName: "测试手机",
         themeMode: mode,
+        mobileUiV3: false,
       });
 
       // 1. MobileSdkPluginCenter gallery (non-search vs search)

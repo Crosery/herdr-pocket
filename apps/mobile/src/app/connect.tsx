@@ -219,6 +219,14 @@ function ConnectionForm({reopen}:{reopen?:()=>void}) {
                 placeholder="https://pocket.example.com"
                 value={server}
                 onChangeText={(t) => {
+                  const hit = parsePairInput(t);
+                  if (hit?.server && hit?.code) {
+                    setServer(hit.server);
+                    setInput(hit.code);
+                    setEditServer(false);
+                    setError(null);
+                    return;
+                  }
                   setServer(t);
                   setError(null);
                 }}

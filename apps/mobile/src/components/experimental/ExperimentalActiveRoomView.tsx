@@ -40,6 +40,9 @@ import {
 import { useMobileProjectBots } from "../../lib/mobileProjectBotClient";
 import { mobileRoomDraftRequestId } from "../../lib/mobilePhoneTeamRequest";
 import { MobileDateDivider, MobileFailedReplyCard, MobileSwitchModelRetrySheet } from "../MobileChatRecoveryElements";
+import { PocketBreathingWaitDots, PocketMobileComposerShell } from "../PocketMobileComposerShell";
+import { useKeyboardState } from "../../lib/useKeyboardState";
+import { useReducedMotionFlag } from "../../theme/pocketMotion";
 import { fonts, radius, space, type Palette } from "../../theme/tokens";
 
 function roomClock(ts?: number): string {
@@ -90,6 +93,8 @@ export const ExperimentalActiveRoomView = memo(function ExperimentalActiveRoomVi
   onError: (msg: string) => void;
 }) {
   const activeRoomMessages = useMobileBotCollaboration((s) => s.messagesByRoom[activeRoom.roomId] ?? EMPTY_ROOM_MESSAGES);
+  const { keyboardOpen: roomKbOpen, keyboardHeight: roomKbHeight } = useKeyboardState();
+  const reducedMotion = useReducedMotionFlag();
   const activeLiveReplies = useMobileBotRoomLive((s) => s.byRoom[activeRoom.roomId] ?? EMPTY_MOBILE_BOT_ROOM_LIVE_REPLIES);
   const projectOverview = useMobileProjectBots((s) => s.overview);
   const assistantConfig = assistantConfigMod.useAssistantConfig((s) => s.config);
@@ -431,7 +436,7 @@ export const ExperimentalActiveRoomView = memo(function ExperimentalActiveRoomVi
           if (!hasRealText) {
             return (
               <View key={`live:${live.roomId}:${live.runId}`} testID={`experimental-room-live-${live.runId}`} style={[styles.roomFramelessReply, { flexDirection: "row", alignItems: "center", gap: 8 }]}>
-                <ActivityIndicator size="small" color={p.muted} />
+                <PocketBreathingWaitDots color={p.accentText} active reducedMotion={reducedMotion} />
                 <Text style={{ fontSize: 13.5, color: p.muted }}>{isGroup ? `${senderLabel} · ${phaseLabel}` : phaseLabel}</Text>
               </View>
             );
@@ -460,30 +465,39 @@ export const ExperimentalActiveRoomView = memo(function ExperimentalActiveRoomVi
           ))}
         </ScrollView>
       ) : null}
-      <View style={[styles.roomComposer, { marginHorizontal: padLeft, marginBottom: composerBottomMargin, backgroundColor: p.surface, borderColor: p.divider }]}>
-        <TextInput
-          testID="experimental-room-input"
-          editable={!removing}
-          value={roomDraft}
-          onChangeText={handleRoomDraftChange}
-          multiline
-          blurOnSubmit={false}
-          placeholder={`在「${activeRoom.name}」发消息…`}
-          placeholderTextColor={p.faint}
-          style={{ flex: 1, minWidth: 0, color: p.ink, fontSize: 16 * scale, lineHeight: 24 * scale, maxHeight: Math.min(maxComposerInputHeight, Math.round(24 * scale * 6)), paddingVertical: 6 }}
-        />
-        {removing || flight?.terminal ? <Text accessibilityLiveRegion="polite" style={{ color: p.muted, fontSize: 12 }}>
-          {removing ? "删除中，暂不可编辑" : "等待消息确认…"}
-        </Text> : sendingThisRoom ? (
-          <Pressable testID="experimental-room-composer-stop-btn" accessibilityRole="button" accessibilityLabel="停止房间回复" hitSlop={4} onPress={stop} style={[styles.sendCircle, { backgroundColor: p.errorContainer }]}>
-            <MaterialCommunityIcons name="stop" size={16} color={p.error} />
-          </Pressable>
-        ) : (
-          <Pressable testID="experimental-room-send-btn" accessibilityRole="button" accessibilityLabel="发送到协作房间" hitSlop={4} disabled={!roomDraft.trim()} onPress={() => void handleSendRoom()} style={[styles.sendCircle, { backgroundColor: roomDraft.trim() ? p.primary : p.surface3 }]}>
-            <MaterialCommunityIcons name="arrow-up" size={19} color={roomDraft.trim() ? p.onPrimary : p.faint} />
-          </Pressable>
-        )}
-      </View>
+      <PocketMobileComposerShell
+        keyboardOpen={roomKbOpen}
+        keyboardHeight={roomKbHeight}
+        swipeToDismiss
+        palette={p}
+        reducedMotion={reducedMotion}
+        progressLabel={activeRoom.busy && !activeRoomStopped && activeLiveReplies.length === 0 ? "协作助理正在处理…" : null}
+      >
+        <View style={[styles.roomComposer, { marginHorizontal: padLeft, marginBottom: composerBottomMargin, backgroundColor: p.surface, borderColor: p.divider }]}>
+          <TextInput
+            testID="experimental-room-input"
+            editable={!removing}
+            value={roomDraft}
+            onChangeText={handleRoomDraftChange}
+            multiline
+            blurOnSubmit={false}
+            placeholder={`在「${activeRoom.name}」发消息…`}
+            placeholderTextColor={p.faint}
+            style={{ flex: 1, minWidth: 0, color: p.ink, fontSize: 16 * scale, lineHeight: 24 * scale, maxHeight: Math.min(maxComposerInputHeight, Math.round(24 * scale * 6)), paddingVertical: 6 }}
+          />
+          {removing || flight?.terminal ? <Text accessibilityLiveRegion="polite" style={{ color: p.muted, fontSize: 12 }}>
+            {removing ? "删除中，暂不可编辑" : "等待消息确认…"}
+          </Text> : sendingThisRoom ? (
+            <Pressable testID="experimental-room-composer-stop-btn" accessibilityRole="button" accessibilityLabel="停止房间回复" hitSlop={4} onPress={stop} style={[styles.sendCircle, { backgroundColor: p.errorContainer }]}>
+              <MaterialCommunityIcons name="stop" size={16} color={p.error} />
+            </Pressable>
+          ) : (
+            <Pressable testID="experimental-room-send-btn" accessibilityRole="button" accessibilityLabel="发送到协作房间" hitSlop={4} disabled={!roomDraft.trim()} onPress={() => void handleSendRoom()} style={[styles.sendCircle, { backgroundColor: roomDraft.trim() ? p.primary : p.surface3 }]}>
+              <MaterialCommunityIcons name="arrow-up" size={19} color={roomDraft.trim() ? p.onPrimary : p.faint} />
+            </Pressable>
+          )}
+        </View>
+      </PocketMobileComposerShell>
       <MobileSwitchModelRetrySheet
         visible={switchTarget?.key === key}
         palette={p}

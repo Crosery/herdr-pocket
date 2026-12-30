@@ -40,6 +40,8 @@ import { selectSettingsHostSummarySig } from "../../lib/mobileTapPerf";
 import { createRestoreSettings, restoreCopy, restoreRequest } from "../../lib/restoreSettings";
 import { signOut } from "../../lib/session";
 import { useLive, useSettings, type DefaultAgentMode, type ThemeMode } from "../../lib/store";
+import { resolveMobileUiLayoutCopy } from "../../lib/mobileUiDefaultPolicy";
+import { SETTINGS_CORE_SECTIONS, resolveSettingsDisclosure } from "../../lib/settingsDisclosure";
 import { recordMobileAgentViewMode } from "../../lib/uiStateSync";
 import { checkForUpdate, currentVersion, downloadUpdate, installUpdate, updatesSupported, useNewRelease, useUpdate } from "../../lib/update";
 import { syncNativeVoice, voiceprintSupported } from "../../lib/voice";
@@ -47,12 +49,7 @@ import { PocketNative } from "../../../modules/pocket-native";
 import { usePalette } from "../../theme/theme";
 import { fonts, radius, space } from "../../theme/tokens";
 
-export const EXPERIMENTAL_SETTINGS_SECTIONS = [
-  { id: "computers", title: "电脑与连接", rows: ["paired_hosts"] },
-  { id: "appearance_alerts", title: "外观与提醒", rows: ["appearance_theme", "notifications", "voice_dictation"] },
-  { id: "chat_assistant", title: "对话与助理", rows: ["assistant_team", "display_typography", "experimental_ui"] },
-  { id: "about_diagnostics", title: "关于与诊断", rows: ["diagnostics", "about_updates"] },
-] as const;
+export const EXPERIMENTAL_SETTINGS_SECTIONS = SETTINGS_CORE_SECTIONS;
 
 const THEME_LABEL: Record<ThemeMode, string> = { system: "跟随系统", light: "浅色", dark: "深色" };
 const SCALE_LABEL: Record<number, string> = { 0.85: "小", 1: "标准", 1.15: "大", 1.3: "特大" };
@@ -126,6 +123,7 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
 
   const link = useLive((x) => x.link);
   const hostsSummary = useLive((x) => selectSettingsHostSummarySig(x.devices));
+  const directCount = useLive((x) => Object.keys(x.direct).length);
   const askFirst = useAssistant((x) => x.confirm);
   const teaHouseEnabled = useAssistant((x) => x.teaHouseEnabled);
   const assistantModel = useAssistant((x) => x.model);
@@ -159,6 +157,20 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
   const assistantName = resolveAssistantDisplayName(assistantCustomName);
   const allThemes = getAvailableMobileThemes({ ...useExtensions.getState(), activeThemeId, installedThemes });
   const voiceMasterOn = voiceDenoise || voiceFilter;
+  const [onlineHostCount, totalHostCount] = hostsSummary.split("/").map((n) => Number.parseInt(n, 10) || 0) as [number, number];
+  const disclosure = resolveSettingsDisclosure({
+    alertsSupported,
+    alertsEnabled: alertsOn,
+    alertPermissionStatus: alerts.notificationsAllowed === false ? "denied" : "granted",
+    voiceSupported: voiceprintSupported || demo,
+    voiceMasterEnabled: voiceMasterOn,
+    updatesSupported,
+    isDemoMode: demo,
+    onlineHostCount,
+    totalHostCount,
+    directLinkCount: directCount,
+  });
+  const layoutCopy = resolveMobileUiLayoutCopy(mobileUiV3);
   const openCuEnabled = extPlugins?.computerUse === true;
   const aiBrowserEnabled = extPlugins?.aiBrowser === true || assistantPlugins?.browser === true;
   const enabledPluginCount = Object.values(assistantPlugins ?? {}).filter(Boolean).length;
@@ -193,17 +205,17 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
         onBack={onBack}
         embeddedTitles={onBack ? undefined : EXPERIMENTAL_SETTINGS_SECTIONS.map(group => group.title)}
         values={{
-          hosts: hostsSummary !== "0/0" ? `${hostsSummary} 在线` : "尚未配对",
+          hosts: disclosure.hostsValueLabel,
           pair: "扫码或邀请",
           diagnostics: demo ? "演示模式" : LINK_TEXT[link],
           appearance: THEME_LABEL[themeMode],
-          alerts: alertsSupported ? (alertsOn ? "已开启" : "已关闭") : undefined,
-          voice: voiceprintSupported || demo ? (voiceMasterOn ? "已增强" : "原声") : "通话设置",
+          alerts: disclosure.alertsValueLabel,
+          voice: disclosure.voiceValueLabel,
           terminal: termView === "read" ? "阅读" : termView === "fit" ? "适应宽度" : "自动",
           chat: `${CHAT_MODE_LABEL[chatDisplayMode]} · ${SCALE_LABEL[textScale] ?? Math.round(textScale * 100) + "%"}字号`,
           browser: confirmLinks ? "打开前确认" : "直接打开",
           assistant: assistantName,
-          labs: mobileUiV3 ? "实验版" : "经典版",
+          labs: layoutCopy.activeValueLabel,
           support: "问题反馈",
           about: release ? "有新版本" : `v${currentVersion()}`,
         }}
@@ -292,13 +304,19 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
       <PocketSheet visible={openSheet === "alerts"} onDismiss={() => setOpenSheet(null)} title="通知与提醒">
         <View style={{ gap: 2 }}>
           <Row icon="bell-outline" title={alertsInBackground ? "后台提醒" : "应用提醒"} sub={alertsOn ? (alerts.connected ? "已开启并连接" : "正在连接提醒服务") : "关闭后隐藏所有子提醒项"} right={<Toggle label="通知总开关" value={alertsOn} disabled={!alertsSupported} onChange={async (v) => { set({ alertsOn: v }); if (v) await askNotificationPermission(); }} />} />
-          {alertsOn ? (
+          {disclosure.showAlertSystemSettingsCta ? (
+            <>
+              <RowDivider />
+              <Row icon="cog-outline" title="前往系统设置开启通知" sub="系统通知权限被拒绝时才显示此项" onPress={() => void Native.Linking.openSettings?.().catch(() => undefined)} />
+            </>
+          ) : null}
+          {disclosure.showAlertSubControls ? (
             <>
               <RowDivider />
               <Row icon="hand-back-left-outline" title="会话等待确认时" right={<Toggle label="等待确认提醒" value={alertBlocked} onChange={(v) => set({ alertBlocked: v })} />} />
               <RowDivider />
               <Row icon="check-circle-outline" title="会话跑完时" right={<Toggle label="跑完提醒" value={alertDone} onChange={(v) => set({ alertDone: v })} />} />
-              {alertsSupported ? (<><RowDivider /><Row icon="bell-ring-outline" title="发送测试提醒" onPress={() => PocketNative?.testNotice("测试提醒", "通知通道正常")} /></>) : null}
+              {disclosure.showAlertTestAction ? (<><RowDivider /><Row icon="bell-ring-outline" title="发送测试提醒" onPress={() => PocketNative?.testNotice("测试提醒", "通知通道正常")} /></>) : null}
             </>
           ) : null}
         </View>
@@ -307,7 +325,7 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
       <PocketSheet visible={openSheet === "voice"} onDismiss={() => setOpenSheet(null)} title="语音与听写">
         <View style={{ gap: 2 }}>
           <Row icon="waveform" title="语音增强与降噪" sub={voiceMasterOn ? "开启后可调整声纹过滤与语音服务" : "关闭以保持原始麦克风输入"} right={<Toggle label="语音增强开关" value={voiceMasterOn} disabled={!voiceprintSupported && !demo} onChange={(v) => { set({ voiceDenoise: v, voiceFilter: v ? voiceFilter : false }); syncNativeVoice(); }} />} />
-          {voiceMasterOn ? (
+          {disclosure.showVoiceSubControls ? (
             <>
               <RowDivider />
               <Row icon="shield-account-outline" title="声纹过滤（只认我的声音）" sub={voiceprint ? "已录入声纹" : "未录入"} onPress={() => { setOpenSheet(null); router.push("/voiceprint"); }} />
@@ -354,9 +372,9 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
         </PhoneProfileSections>
       </PocketSheet>
 
-      <PocketSheet visible={openSheet === "labs"} onDismiss={() => setOpenSheet(null)} title="实验选项">
+      <PocketSheet visible={openSheet === "labs"} onDismiss={() => setOpenSheet(null)} title="布局与实验选项">
         <View style={{ gap: 2 }}>
-          <Row icon="flask-outline" title="实验性界面" sub="关闭后立即切回经典界面" right={<Toggle label="实验性界面" value={mobileUiV3} onChange={v => { setOpenSheet(null); set({ mobileUiV3: v }); }} />} />
+          <Row icon="view-dashboard-outline" title={layoutCopy.title} sub={layoutCopy.switchSubtitle} right={<Toggle label={layoutCopy.rollbackActionLabel} value={mobileUiV3} onChange={v => { setOpenSheet(null); set({ mobileUiV3: v }); }} />} />
           <RowDivider />
           <Row icon="face-woman-shimmer-outline" title="动态形象工坊" right={<Toggle label="动态形象工坊" value={liveAvatarDiyEnabled} onChange={(v) => { set({ liveAvatarDiyEnabled: v }); void pushGlobalAppearanceSettings({ liveAvatarDiyEnabled: v }); }} />} />
           <RowDivider />
@@ -375,8 +393,12 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
           {updatesSupported ? (
             <>
               <Row icon="update" title={release ? `发现新版本 v${release.version}` : "检查应用更新"} sub={updateState.phase === "checking" ? "检查中…" : updateState.note ?? `当前 v${currentVersion()}`} right={updateState.phase === "checking" ? <PocketSpinner size={18} /> : undefined} onPress={() => { if (updateState.phase === "ready") void installUpdate(); else if (release) void downloadUpdate(); else void checkForUpdate(true); }} />
-              <RowDivider />
-              <Row icon="flask-outline" title="接收 Beta 测试版" sub={updateChannel === "beta" ? "已开启测试通道" : "默认仅接收正式版"} right={<Toggle label="接收 Beta 测试版" value={updateChannel === "beta"} disabled={demo} onChange={(v) => set({ updateChannel: v ? "beta" : "stable", updateCheckedAt: 0 })} />} />
+              {disclosure.showUpdateChannelToggle ? (
+                <>
+                  <RowDivider />
+                  <Row icon="flask-outline" title="接收 Beta 测试版" sub={updateChannel === "beta" ? "已开启测试通道" : "默认仅接收正式版"} right={<Toggle label="接收 Beta 测试版" value={updateChannel === "beta"} onChange={(v) => set({ updateChannel: v ? "beta" : "stable", updateCheckedAt: 0 })} />} />
+                </>
+              ) : null}
             </>
           ) : (
             <Row icon="information-outline" title="当前版本" sub={`v${currentVersion()}${isPrereleaseVersion(currentVersion()) ? "（Beta）" : "（正式版）"}`} />

@@ -23,6 +23,8 @@ import { UpdatesPane } from "../views/settings/Panes";
 import { PluginsPane } from "../views/settings/PluginsPane";
 import { QuotasPane } from "../views/settings/QuotasPane";
 import type { AssistantTab } from "../views/settings/AssistantSettings";
+import { resolveMobileUiLayoutCopy } from "./mobileUiDefaultPolicy";
+import { resolveSettingsDisclosure } from "./settingsDisclosure";
 
 const ICONS = {
   hosts: Laptop, pair: QrCode, diagnostics: Activity, appearance: Palette, alerts: Bell, voice: Mic,
@@ -104,21 +106,35 @@ export function PhoneSettingsWeb({ onBack, onPairPhone, onConnectRelay, onDevice
   }, [assistantDeepLink?.seq, assistantDeepLink?.tab]);
   const hosts = Object.values(devices).filter(device => device.kind === "host");
   const online = hosts.filter(device => device.online);
+  const directCount = liveStore.use(state => Object.keys(state.direct).length);
   const mode = s.defaultAgentMode ?? "chat";
   const demo = isMockServer(s.server);
+  const disclosure = resolveSettingsDisclosure({
+    alertsSupported: true,
+    alertsEnabled: s.notifications,
+    voiceSupported: true,
+    voiceMasterEnabled: s.denoise,
+    updatesSupported: !isH5Web(),
+    isDemoMode: demo,
+    isH5Web: isH5Web(),
+    onlineHostCount: online.length,
+    totalHostCount: hosts.length,
+    directLinkCount: directCount,
+  });
+  const layoutCopy = resolveMobileUiLayoutCopy(s.mobileUiV3);
   const scale = (Object.keys(SCALES) as Array<keyof typeof SCALES>).find(key => SCALES[key] === s.textScale);
   const values: SettingSummary = {
-    hosts: hosts.length ? `${online.length}/${hosts.length} 在线` : "尚未配对",
+    hosts: disclosure.hostsValueLabel,
     pair: "二维码",
     diagnostics: demo ? "演示模式" : LINK[link],
     appearance: THEMES[s.theme],
-    alerts: s.notifications ? "已开启" : "已关闭",
-    voice: s.denoise ? "已增强" : "原声",
+    alerts: disclosure.alertsValueLabel,
+    voice: disclosure.voiceValueLabel,
     terminal: s.showShells ? "含独立终端" : "仅会话",
     chat: `${Math.round(s.textScale * 100)}% · ${CHAT[s.chatDisplayMode]}`,
     browser: isH5Web() || isHarmony() ? (s.h5LayoutMode === "mobile" ? "手机布局" : "自动布局") : undefined,
     assistant: assistantName,
-    labs: "实验版",
+    labs: layoutCopy.activeValueLabel,
     support: "问题反馈",
     about: `v${appVersion()}`,
   };
@@ -239,13 +255,13 @@ export function PhoneSettingsWeb({ onBack, onPairPhone, onConnectRelay, onDevice
             {panel === "alerts" ? (
               <>
                 <Toggle label="开启通知提醒" value={s.notifications} set={notifications => updateSettings({ notifications })} />
-                {s.notifications ? <Toggle label="提示音反馈" value={s.alertSound} set={alertSound => updateSettings({ alertSound })} /> : null}
+                {disclosure.showAlertSoundControl ? <Toggle label="提示音反馈" value={s.alertSound} set={alertSound => updateSettings({ alertSound })} /> : null}
               </>
             ) : null}
             {panel === "voice" ? (
               <>
                 <Toggle label="通话降噪" value={s.denoise} set={denoise => updateSettings({ denoise })} />
-                {s.denoise ? <VoiceInputSetup audioOnly compact /> : null}
+                {disclosure.showVoiceSubControls ? <VoiceInputSetup audioOnly compact /> : null}
               </>
             ) : null}
             {panel === "terminal" ? <Toggle label="显示独立终端" value={s.showShells} set={showShells => updateSettings({ showShells })} /> : null}
@@ -267,8 +283,8 @@ export function PhoneSettingsWeb({ onBack, onPairPhone, onConnectRelay, onDevice
             ) : null}
             {panel === "labs" ? (
               <>
-                <Toggle label="实验性界面" value={s.mobileUiV3} set={mobileUiV3 => updateSettings({ mobileUiV3 })} />
-                <p>关闭后立即切回经典界面。</p>
+                <Toggle label={layoutCopy.title} value={s.mobileUiV3} set={mobileUiV3 => updateSettings({ mobileUiV3 })} />
+                <p>{layoutCopy.switchSubtitle}</p>
                 <MoreAction title={DETAILS.labs} open={() => setDetail("labs")} />
               </>
             ) : null}

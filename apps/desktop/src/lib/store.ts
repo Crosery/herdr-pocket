@@ -21,6 +21,7 @@ import {
   unwrapEnvelopeTitle,
 } from "@herdr-pocket/protocol";
 import { applyActiveTheme, getThemePack, registerThemeReapply, resolveThemeMode, themeStore } from "./themes";
+import { MOBILE_UI_DEFAULT_POLICY_VERSION, resolveMobileUiDefaultPolicy } from "../mobile/mobileUiDefaultPolicy.ts";
 import { emitLocalAppearanceChange } from "./appearanceSyncBus";
 
 export function normalizeTutorialStatus(v: unknown): TutorialStatus {
@@ -109,7 +110,7 @@ export interface AppSettings {
   onboarding: "new" | "later" | "done";
   /** Interactive first-run sandbox tutorial status: 0=unseen, 1=in-progress/dismissed, 2=completed (synced to relay). */
   tutorialStatus: TutorialStatus;
-  /** Opt-in experimental Mobile/H5 UI v3 (focused Agents hub, floating capsule tabbar, assistant pulse). */
+  /** Default focused minimal Mobile/H5 UI (reversible to Classic from Settings). */
   mobileUiV3: boolean;
   /** Default view when opening a coding session on mobile (`"chat"` or `"term"`). */
   defaultAgentMode?: "chat" | "term";
@@ -161,6 +162,8 @@ type PersistedPrefs = Partial<AppSettings> & {
   sidebarSchemeDefaultV2?: boolean;
   modifierHintsExplicit?: boolean;
   alertChimeOnlyLongTasksExplicit?: boolean;
+  mobileUiClassicLocked?: boolean;
+  mobileUiDefaultPolicyVersion?: number;
 };
 
 /**
@@ -198,6 +201,13 @@ function loadPrefs(): PersistedPrefs {
 
 let modifierHintsExplicit = Boolean(loadPrefs().modifierHintsExplicit);
 let alertChimeOnlyLongTasksExplicit = Boolean(loadPrefs().alertChimeOnlyLongTasksExplicit);
+const initialMobileUiPolicy = resolveMobileUiDefaultPolicy({
+  savedMobileUiV3: loadPrefs().mobileUiV3,
+  explicitClassicLocked: loadPrefs().mobileUiClassicLocked,
+  policyVersion: loadPrefs().mobileUiDefaultPolicyVersion,
+});
+let mobileUiClassicLocked = initialMobileUiPolicy.mobileUiClassicLocked;
+let mobileUiDefaultPolicyVersion = initialMobileUiPolicy.mobileUiDefaultPolicyVersion;
 
 let prefsPersistTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingPrefsState: AppSettings | null = null;
@@ -241,6 +251,8 @@ function writePrefsNow(s: AppSettings): void {
     onboarding: s.onboarding,
     tutorialStatus: s.tutorialStatus,
     mobileUiV3: s.mobileUiV3,
+    mobileUiClassicLocked,
+    mobileUiDefaultPolicyVersion,
     defaultAgentMode: s.defaultAgentMode ?? "chat",
     closeIdleAgentWithoutConfirm: Boolean(s.closeIdleAgentWithoutConfirm),
   });
@@ -479,7 +491,12 @@ export const settingsStore = createStore<AppSettings>({
         ? "done"
         : "new",
   tutorialStatus: normalizeTutorialStatus(saved.tutorialStatus),
-  mobileUiV3: urlMobileUiV3 ?? (typeof saved.mobileUiV3 === "boolean" ? saved.mobileUiV3 : false),
+  mobileUiV3: resolveMobileUiDefaultPolicy({
+    savedMobileUiV3: saved.mobileUiV3,
+    explicitClassicLocked: saved.mobileUiClassicLocked,
+    policyVersion: saved.mobileUiDefaultPolicyVersion,
+    urlOverride: urlMobileUiV3,
+  }).mobileUiV3,
   defaultAgentMode: saved.defaultAgentMode === "term" ? "term" : "chat",
 });
 
@@ -511,6 +528,10 @@ export function updateSettings(patch: Partial<AppSettings>, opts?: UpdateSetting
   }
   if (patch.alertChimeOnlyLongTasks !== undefined) {
     alertChimeOnlyLongTasksExplicit = true;
+  }
+  if (patch.mobileUiV3 !== undefined) {
+    mobileUiClassicLocked = !patch.mobileUiV3;
+    mobileUiDefaultPolicyVersion = MOBILE_UI_DEFAULT_POLICY_VERSION;
   }
   const normalizedPatch: Partial<AppSettings> = {
     ...patch,

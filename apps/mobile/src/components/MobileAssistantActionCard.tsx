@@ -9,6 +9,7 @@ import { Text as PaperText } from "react-native-paper";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import type { AssistantAction, AssistantItem } from "@herdr-pocket/protocol";
 import { resolvePlatformTextSelectable } from "../lib/mobileRenderStability";
+import { QUICK_EDIT_BUTTON_LABEL, buildQuickEditPrompt } from "../lib/quickEditPrompt";
 import { fonts, radius, space, type Palette } from "../theme/tokens";
 
 function Text({ selectable, ...rest }: ComponentProps<typeof PaperText>) {
@@ -79,12 +80,14 @@ export function MobileAssistantActionCard({
   palette: p,
   onDecide,
   onError,
+  onEditInChat,
   renderAgentLink,
 }: {
   item: AssistantItem;
   palette: Palette;
   onDecide: (id: string, decision: "confirm" | "cancel") => Promise<void>;
   onError: (m: string) => void;
+  onEditInChat?: (prompt: string) => void;
   renderAgentLink?: (agentKey: string, compact?: boolean) => ReactNode;
 }) {
   const a = item.action!;
@@ -189,6 +192,26 @@ export function MobileAssistantActionCard({
       <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm }}>
         <Text style={{ flexGrow: 1, flexShrink: 1, minWidth: 120, color: tone, fontSize: 12.5, fontFamily: fonts.bodySemi }}>{stateLine(a)}</Text>
         <View style={{ flexDirection: "row", alignItems: "center", gap: space.sm, flexShrink: 0, marginLeft: "auto" }}>
+          {onEditInChat ? (
+            <Pressable
+              testID={`mobile-action-edit-in-chat-${a.id}`}
+              accessibilityRole="button"
+              disabled={!!working}
+              onPress={() =>
+                onEditInChat(
+                  buildQuickEditPrompt({
+                    kind: "approval",
+                    title: head,
+                    summary: a.text || a.summary,
+                    agentName: who,
+                  }),
+                )
+              }
+              style={({ pressed }) => ({ minHeight: 32, paddingHorizontal: 10, borderRadius: radius.pill, alignItems: "center", justifyContent: "center", backgroundColor: pressed ? p.surface3 : p.surface, borderWidth: 1, borderColor: p.divider, opacity: working ? 0.55 : 1 })}
+            >
+              <Text style={{ color: p.accentText, fontSize: 12, fontFamily: fonts.bodySemi }}>{QUICK_EDIT_BUTTON_LABEL}</Text>
+            </Pressable>
+          ) : null}
           <Pressable
             accessibilityRole="button"
             disabled={!!working}
