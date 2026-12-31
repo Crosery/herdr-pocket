@@ -20,15 +20,22 @@ export interface MobilePortalFloatingQuickBarProps {
   onToggleControlMode: () => void;
   isRemoteMac: boolean;
   latchedMods: readonly string[];
+  lockedMods?: readonly string[];
   onToggleMod: (mod: string) => void;
+  onLongPressMod?: (mod: string) => void;
   onSendQuickKey: (key: string, fixedMods?: string[]) => void;
+  onMouseClick?: (button: "right" | "middle") => void;
   keyboardOpen: boolean;
   onToggleKeyboard: () => void;
   zoomScale: number;
   onResetZoom: () => void;
   rotatedLandscape: boolean;
   onToggleRotate: () => void;
+  onEnterFullscreen?: () => void;
   onExitFullscreen?: () => void;
+  qualityTierLabel?: string;
+  onCycleQualityTier?: () => void;
+  onOpenRemoteDirect?: () => void;
   appSwitchLabel?: string;
   ctrlCLabel?: string;
   exitFullscreenLabel?: string;
@@ -45,22 +52,30 @@ export function MobilePortalFloatingQuickBar(props: MobilePortalFloatingQuickBar
     onToggleControlMode,
     isRemoteMac,
     latchedMods,
+    lockedMods = [],
     onToggleMod,
+    onLongPressMod,
     onSendQuickKey,
+    onMouseClick,
     keyboardOpen,
     onToggleKeyboard,
     zoomScale,
     onResetZoom,
     rotatedLandscape,
     onToggleRotate,
+    onEnterFullscreen,
     onExitFullscreen,
+    qualityTierLabel,
+    onCycleQualityTier,
+    onOpenRemoteDirect,
     appSwitchLabel = isRemoteMac ? "Cmd+Tab" : "Alt+Tab",
     ctrlCLabel = "Ctrl+C",
     exitFullscreenLabel = "退出全屏",
   } = props;
 
-  const primaryModId = isRemoteMac ? "meta" : "ctrl";
-  const primaryModLabel = isRemoteMac ? "Cmd" : "Ctrl";
+  const isModActive = (id: string) => latchedMods.includes(id) || lockedMods.includes(id);
+  const isModLocked = (id: string) => lockedMods.includes(id);
+  const modChipText = (id: string, base: string) => (isModLocked(id) ? `${base}·锁` : base);
   const modeLabel = !cuInteractive ? "只读" : controlMode === "trackpad" ? "触控板" : "直触";
   const zoomed = zoomScale > 1.05;
 
@@ -172,44 +187,6 @@ export function MobilePortalFloatingQuickBar(props: MobilePortalFloatingQuickBar
 
             <Pressable
               accessibilityRole="button"
-              accessibilityLabel={`修饰键 ${primaryModLabel}`}
-              accessibilityState={{ selected: latchedMods.includes(primaryModId), disabled: !cuInteractive }}
-              disabled={!cuInteractive}
-              onPress={() => onToggleMod(primaryModId)}
-              style={chipStyle(latchedMods.includes(primaryModId), !cuInteractive)}
-            >
-              <Text
-                style={{
-                  fontSize: 11.5,
-                  fontWeight: "700",
-                  color: latchedMods.includes(primaryModId) ? p.onPrimary : p.ink,
-                }}
-              >
-                {primaryModLabel}
-              </Text>
-            </Pressable>
-
-            <Pressable
-              accessibilityRole="button"
-              accessibilityLabel="修饰键 Alt"
-              accessibilityState={{ selected: latchedMods.includes("alt"), disabled: !cuInteractive }}
-              disabled={!cuInteractive}
-              onPress={() => onToggleMod("alt")}
-              style={chipStyle(latchedMods.includes("alt"), !cuInteractive)}
-            >
-              <Text
-                style={{
-                  fontSize: 11.5,
-                  fontWeight: "700",
-                  color: latchedMods.includes("alt") ? p.onPrimary : p.ink,
-                }}
-              >
-                Alt
-              </Text>
-            </Pressable>
-
-            <Pressable
-              accessibilityRole="button"
               accessibilityLabel="发送 Tab"
               disabled={!cuInteractive}
               onPress={() => onSendQuickKey("Tab")}
@@ -217,6 +194,111 @@ export function MobilePortalFloatingQuickBar(props: MobilePortalFloatingQuickBar
             >
               <Text style={{ fontSize: 11.5, fontWeight: "600", color: p.ink }}>Tab</Text>
             </Pressable>
+
+            {isRemoteMac ? (
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel="修饰键 Cmd"
+                accessibilityState={{ selected: isModActive("meta"), disabled: !cuInteractive }}
+                disabled={!cuInteractive}
+                onPress={() => onToggleMod("meta")}
+                onLongPress={onLongPressMod ? () => onLongPressMod("meta") : undefined}
+                style={chipStyle(isModActive("meta"), !cuInteractive)}
+              >
+                <Text
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: "700",
+                    color: isModActive("meta") ? p.onPrimary : p.ink,
+                  }}
+                >
+                  {modChipText("meta", "Cmd")}
+                </Text>
+              </Pressable>
+            ) : null}
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="修饰键 Ctrl"
+              accessibilityState={{ selected: isModActive("ctrl"), disabled: !cuInteractive }}
+              disabled={!cuInteractive}
+              onPress={() => onToggleMod("ctrl")}
+              onLongPress={onLongPressMod ? () => onLongPressMod("ctrl") : undefined}
+              style={chipStyle(isModActive("ctrl"), !cuInteractive)}
+            >
+              <Text
+                style={{
+                  fontSize: 11.5,
+                  fontWeight: "700",
+                  color: isModActive("ctrl") ? p.onPrimary : p.ink,
+                }}
+              >
+                {modChipText("ctrl", "Ctrl")}
+              </Text>
+            </Pressable>
+
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="修饰键 Alt"
+              accessibilityState={{ selected: isModActive("alt"), disabled: !cuInteractive }}
+              disabled={!cuInteractive}
+              onPress={() => onToggleMod("alt")}
+              onLongPress={onLongPressMod ? () => onLongPressMod("alt") : undefined}
+              style={chipStyle(isModActive("alt"), !cuInteractive)}
+            >
+              <Text
+                style={{
+                  fontSize: 11.5,
+                  fontWeight: "700",
+                  color: isModActive("alt") ? p.onPrimary : p.ink,
+                }}
+              >
+                {modChipText("alt", "Alt")}
+              </Text>
+            </Pressable>
+
+            {(
+              [
+                { key: "ArrowLeft", glyph: "←", label: "方向键左" },
+                { key: "ArrowUp", glyph: "↑", label: "方向键上" },
+                { key: "ArrowDown", glyph: "↓", label: "方向键下" },
+                { key: "ArrowRight", glyph: "→", label: "方向键右" },
+              ] as const
+            ).map((arrow) => (
+              <Pressable
+                key={arrow.key}
+                accessibilityRole="button"
+                accessibilityLabel={arrow.label}
+                disabled={!cuInteractive}
+                onPress={() => onSendQuickKey(arrow.key)}
+                style={chipStyle(false, !cuInteractive)}
+              >
+                <Text style={{ fontSize: 11.5, fontWeight: "700", color: p.ink }}>{arrow.glyph}</Text>
+              </Pressable>
+            ))}
+
+            {onMouseClick ? (
+              <>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="鼠标右键"
+                  disabled={!cuInteractive}
+                  onPress={() => onMouseClick("right")}
+                  style={softChipStyle(false, !cuInteractive)}
+                >
+                  <Text style={{ fontSize: 11.5, fontWeight: "600", color: p.ink }}>右键</Text>
+                </Pressable>
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel="鼠标中键"
+                  disabled={!cuInteractive}
+                  onPress={() => onMouseClick("middle")}
+                  style={softChipStyle(false, !cuInteractive)}
+                >
+                  <Text style={{ fontSize: 11.5, fontWeight: "600", color: p.ink }}>中键</Text>
+                </Pressable>
+              </>
+            ) : null}
 
             <Pressable
               accessibilityRole="button"
@@ -253,6 +335,36 @@ export function MobilePortalFloatingQuickBar(props: MobilePortalFloatingQuickBar
           </>
         ) : null}
 
+        {qualityTierLabel && onCycleQualityTier ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`切换画质档位 ${qualityTierLabel}`}
+            onPress={onCycleQualityTier}
+            style={softChipStyle(qualityTierLabel === "低延迟")}
+          >
+            <Text
+              style={{
+                fontSize: 11.5,
+                fontWeight: "700",
+                color: qualityTierLabel === "低延迟" ? p.accentText : p.ink,
+              }}
+            >
+              {qualityTierLabel}
+            </Text>
+          </Pressable>
+        ) : null}
+
+        {onOpenRemoteDirect ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="打开专业远程直连"
+            onPress={onOpenRemoteDirect}
+            style={softChipStyle(false)}
+          >
+            <Text style={{ fontSize: 11.5, fontWeight: "700", color: p.accentText }}>专业直连</Text>
+          </Pressable>
+        ) : null}
+
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={rotatedLandscape ? "切回竖屏" : "旋转横屏"}
@@ -264,6 +376,17 @@ export function MobilePortalFloatingQuickBar(props: MobilePortalFloatingQuickBar
             {rotatedLandscape ? "竖屏" : "旋转"}
           </Text>
         </Pressable>
+
+        {!onExitFullscreen && onEnterFullscreen ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="进入全屏"
+            onPress={onEnterFullscreen}
+            style={softChipStyle(false)}
+          >
+            <Text style={{ fontSize: 11.5, fontWeight: "700", color: p.ink }}>全屏</Text>
+          </Pressable>
+        ) : null}
 
         <Pressable
           accessibilityRole="button"

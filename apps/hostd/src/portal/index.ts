@@ -44,6 +44,7 @@ import {
   type EgoPageWarmCacheEntry,
 } from "./egoPageWarmup.ts";
 import { OsCaptureDriver, computeCapabilities, linuxDisplayKey, withLinuxUserDisplay, type OsCaptureDeps } from "./osCapture.ts";
+import { probeHostRemoteDesktop } from "./remoteDesktopProbe.ts";
 import { formatOpenCuUnresolvedWindowError, isSameOpenCuIdentity, selectOpenCuBackgroundWindow, type OpenCuAppIdentity } from "./openCuWindowResolver.ts";
 import { PortalSingleFlightCoordinator, hasPendingFirstFrameWatcher, makePortalCaptureGeneration, rescueInFlightFirstFrameToWatchers, shouldRestartWindowWatcherOnConfig } from "./portalSingleFlight.ts";
 import { computePortalFrameFingerprint, normalizePortalWatcherTransport, resolvePortalTransportBudget, shouldSkipIdenticalPortalFrame, type PortalWatcherTransport } from "./lowBwProfile.ts";
@@ -1071,16 +1072,12 @@ export class PortalManager {
         hasCdpBrowser,
         directPort: port,
       });
-      const [permNote, inputPermissionNote] = await Promise.all([
+      const [permNote, inputPermissionNote, remoteDesktop] = await Promise.all([
         this.capture.checkPermissionNote().catch(() => null),
         this.capture.checkInputPermissionNote().catch(() => null),
+        probeHostRemoteDesktop({ platform: this.deps.captureDeps?.platform, env: this.deps.captureDeps?.env }).catch(() => null),
       ]);
-      const full: HostPortalCapabilities = {
-        ...caps,
-        ...(caps.platform === "darwin" && inputPermissionNote ? { inputPermissionNote } : {}),
-        ...(permNote ? { notes: [...(caps.notes ?? []), permNote] } : {}),
-      };
-      return full;
+      return { ...caps, ...(caps.platform === "darwin" && inputPermissionNote ? { inputPermissionNote } : {}), ...(permNote ? { notes: [...(caps.notes ?? []), permNote] } : {}), ...(remoteDesktop ? { remoteDesktop } : {}) };
     })().then((full) => {
       // A probe issued before a desktop transition must not populate the new cache.
       if (this.capsInFlight === job) this.capsCache = { value: full, at: Date.now() };

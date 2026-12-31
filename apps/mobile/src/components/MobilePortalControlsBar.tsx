@@ -62,6 +62,12 @@ export interface MobilePortalControlsBarProps {
   onForceRefreshFrame?: () => void;
   controlMode?: "trackpad" | "touch" | "view";
   onToggleControlMode?: () => void;
+  trackpadSensitivityLabel?: string;
+  onCycleTrackpadSensitivity?: () => void;
+  qualityTierLabel?: string;
+  onCycleQualityTier?: () => void;
+  onOpenRemoteDirect?: () => void;
+  remoteDirectReadyCount?: number;
   zoomScale?: number;
   onResetZoom?: () => void;
   isAndroidTarget?: boolean;
@@ -100,6 +106,12 @@ export function MobilePortalControlsBar(props: MobilePortalControlsBarProps) {
     onForceRefreshFrame,
     controlMode,
     onToggleControlMode,
+    trackpadSensitivityLabel,
+    onCycleTrackpadSensitivity,
+    qualityTierLabel,
+    onCycleQualityTier,
+    onOpenRemoteDirect,
+    remoteDirectReadyCount = 0,
     zoomScale,
     onResetZoom,
     isAndroidTarget,
@@ -258,6 +270,80 @@ export function MobilePortalControlsBar(props: MobilePortalControlsBarProps) {
           >
             <Text style={{ fontSize: 11.5, fontWeight: "700", color: controlMode === "trackpad" ? p.accentText : p.ink }}>
               {controlMode === "trackpad" ? "触控板" : "直触"}
+            </Text>
+          </Pressable>
+        ) : null}
+
+        {!readOnlySpace && controlMode === "trackpad" && trackpadSensitivityLabel && onCycleTrackpadSensitivity ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`调节触控板灵敏度 ${trackpadSensitivityLabel}`}
+            disabled={!cuInteractive}
+            onPress={onCycleTrackpadSensitivity}
+            style={{
+              paddingHorizontal: 10,
+              paddingVertical: 5,
+              borderRadius: 999,
+              backgroundColor: p.surface2,
+              borderWidth: 1,
+              borderColor: p.divider,
+              opacity: cuInteractive ? 1 : 0.45,
+            }}
+          >
+            <Text style={{ fontSize: 11.5, fontWeight: "600", color: p.ink }}>
+              {`灵敏度 ${trackpadSensitivityLabel}`}
+            </Text>
+          </Pressable>
+        ) : null}
+
+        {qualityTierLabel && onCycleQualityTier ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel={`画质档位 ${qualityTierLabel}`}
+            onPress={onCycleQualityTier}
+            style={{
+              paddingHorizontal: 10,
+              paddingVertical: 5,
+              borderRadius: 999,
+              backgroundColor: qualityTierLabel === "低延迟" ? p.accentContainer : p.surface2,
+              borderWidth: 1,
+              borderColor: qualityTierLabel === "低延迟" ? p.primary : p.divider,
+            }}
+          >
+            <Text
+              style={{
+                fontSize: 11.5,
+                fontWeight: "600",
+                color: qualityTierLabel === "低延迟" ? p.accentText : p.ink,
+              }}
+            >
+              {`画质 · ${qualityTierLabel}`}
+            </Text>
+          </Pressable>
+        ) : null}
+
+        {onOpenRemoteDirect ? (
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="打开专业远程直连"
+            onPress={onOpenRemoteDirect}
+            style={{
+              paddingHorizontal: 10,
+              paddingVertical: 5,
+              borderRadius: 999,
+              backgroundColor: remoteDirectReadyCount > 0 ? p.accentContainer : p.surface2,
+              borderWidth: 1,
+              borderColor: remoteDirectReadyCount > 0 ? p.primary : p.divider,
+            }}
+          >
+            <Text
+              style={{
+                fontSize: 11.5,
+                fontWeight: "700",
+                color: remoteDirectReadyCount > 0 ? p.accentText : p.ink,
+              }}
+            >
+              {remoteDirectReadyCount > 0 ? `专业直连 · ${remoteDirectReadyCount}` : "专业直连"}
             </Text>
           </Pressable>
         ) : null}

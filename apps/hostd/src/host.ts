@@ -8357,7 +8357,7 @@ export class Host {
       const a = p.agent ? this.resolve(p.agent) : undefined;
       const [windows, capabilities] = await Promise.all([
         p.includeWindows ? this.portal.listWindows() : Promise.resolve(undefined),
-        p.includeWindows ? this.portal.capabilities(false) : this.portal.fastCapabilities(),
+        p.refreshCapabilities ? this.portal.capabilities(true) : p.includeWindows ? this.portal.capabilities(false) : this.portal.fastCapabilities(),
       ]);
       return {
         items: this.portal.listPortals(a?.key),

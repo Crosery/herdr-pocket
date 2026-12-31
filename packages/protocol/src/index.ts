@@ -18,6 +18,8 @@ import type {
   BrowserTimelineEntry,
 } from "./browserSpaceTypes.ts";
 export * from "./portalAudio.ts";
+import type { HostRemoteDesktopInfo } from "./remoteDesktop.ts";
+export * from "./remoteDesktop.ts";
 export * from "./firstConversation.ts";
 export { PAIR_CODE_WORDS } from "./pairingMaterial.ts";
 export * from "./projectStatus.ts";
@@ -2051,7 +2053,7 @@ export interface RpcMethods {
     result: { path: string; size: number; mtime: number; offset: number; bytes: number; eof: boolean; mime: string; base64: string };
   };
   "portal.list": {
-    params: { agent?: string; includeWindows?: boolean };
+    params: { agent?: string; includeWindows?: boolean; refreshCapabilities?: boolean };
     result: { items: PortalItem[]; windows?: RemoteWindowInfo[]; capabilities: HostPortalCapabilities };
   };
   "portal.open": {
@@ -2866,6 +2868,8 @@ export interface HostPortalCapabilities {
   inputUnavailableReason?: string;
   /** Copyable host install command when an OS input dependency is missing (e.g. `sudo apt install -y xdotool`). */
   inputInstallCommand?: string;
+  /** Detected external open-source / OS-native remote desktop services & preferred LAN/VPN addresses. */
+  remoteDesktop?: HostRemoteDesktopInfo;
   notes?: string[];
 }
 

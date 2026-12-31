@@ -25,6 +25,19 @@ export const MOBILE_TRACKPAD_MIN_GAIN = 0.85;
 export const MOBILE_TRACKPAD_MAX_GAIN = 2.35;
 /** Reference finger speed (dp/event) at which acceleration reaches mid-range glide. */
 export const MOBILE_TRACKPAD_ACCEL_KNEE_PX = 10;
+/** Minimum adjustable user trackpad sensitivity multiplier. */
+export const MOBILE_TRACKPAD_SENSITIVITY_MIN = 0.4;
+/** Maximum adjustable user trackpad sensitivity multiplier. */
+export const MOBILE_TRACKPAD_SENSITIVITY_MAX = 2.5;
+/** Default user trackpad sensitivity multiplier (1.0x standard). */
+export const MOBILE_TRACKPAD_SENSITIVITY_DEFAULT = 1.0;
+
+/** Clamps a user-configured trackpad sensitivity multiplier into `[0.4, 2.5]`. */
+export function clampMobileTrackpadSensitivity(raw: unknown): number {
+  const n = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(n)) return MOBILE_TRACKPAD_SENSITIVITY_DEFAULT;
+  return Math.round(Math.max(MOBILE_TRACKPAD_SENSITIVITY_MIN, Math.min(MOBILE_TRACKPAD_SENSITIVITY_MAX, n)) * 100) / 100;
+}
 
 function normalizeZero(n: number): number {
   return n === 0 ? 0 : n;
@@ -246,6 +259,7 @@ export function stepMobileTrackpadCursor(
   boxH: number,
   zoom = 1,
   dtMs?: number,
+  sensitivity = MOBILE_TRACKPAD_SENSITIVITY_DEFAULT,
 ): { nx: number; ny: number } {
   const safeDx = Number.isFinite(dx) ? dx : 0;
   const safeDy = Number.isFinite(dy) ? dy : 0;
@@ -256,7 +270,7 @@ export function stepMobileTrackpadCursor(
       ny: normalizeZero(Math.min(1, Math.max(0, Number.isFinite(cur.ny) ? cur.ny : 0.5))),
     };
   }
-  const gain = computeMobileTrackpadGain(speed, dtMs);
+  const gain = computeMobileTrackpadGain(speed, dtMs) * clampMobileTrackpadSensitivity(sensitivity);
   const z = Math.max(1, Number.isFinite(zoom) ? zoom : 1);
   const denomX = Math.max(180, (Number.isFinite(boxW) ? boxW : 320) * z);
   const denomY = Math.max(140, (Number.isFinite(boxH) ? boxH : 240) * z);
