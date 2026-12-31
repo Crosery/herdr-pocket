@@ -35,6 +35,34 @@ import { round2 } from "./rubric.mjs";
 const SKIP_DIRS = new Set(["node_modules", "dist", "target", "build", ".expo", ".git", ".hvigor", "oh_modules"]);
 const DUP_SHINGLE_LINES = 5; // Minimum normalized consecutive lines to count as cross-platform logic duplication.
 const DOMAIN_CONTRACT_TIMEOUT_MS = 45_000; // Per-suite timeout for D6 fast contracts.
+const D7_SUITE_TIMEOUT_MS = 30_000; // Per-suite timeout for deterministic local D7 AI benchmarks.
+
+/**
+ * Repeatable, 100% local deterministic AI capability & Anti-Slop human-likeness benchmark
+ * suites executed by default in `product-scorecard.mjs` so all 7/7 dimensions are truly measured.
+ */
+export const DETERMINISTIC_D7_SUITES = Object.freeze([
+  {
+    id: "human-factual-copy-and-commitments",
+    title: "真实存储事实文案与零内部黑话外露 (Anti-Slop)",
+    file: "tests/e2e/t077-human-factual-copy-and-commitments.bench.test.ts",
+  },
+  {
+    id: "task-completion-lifecycle",
+    title: "任务完成自动划掉全链路与 404 容错 (36 场景)",
+    file: "tests/e2e/task-completion-lifecycle.bench.test.ts",
+  },
+  {
+    id: "opencu-workflow",
+    title: "OpenCU 多步桌面操控与急停权限容错",
+    file: "tests/e2e/opencu-workflow.bench.test.ts",
+  },
+  {
+    id: "assistant-deep-and-human",
+    title: "私人助理 20+ 轮深执行 + 自办派活 + 拟人度基准",
+    file: "tests/e2e/assistant-deep-execution-and-human-likeness.bench.test.ts",
+  },
+]);
 
 const FORBIDDEN_NATIVE_CONTROL_RULES = [
   { id: "native-select", label: "native <select>/<option>", regex: /<(?:select|option)\b/ },
@@ -483,13 +511,27 @@ export function auditDomainReliability(rootDir = REPO_ROOT, archAudit = null) {
 
 /**
  * Audits D7: AI capability & human-likeness benchmark (`run-benchmarks.mjs`).
- *   - `--with-ai-bench`: runs real `scripts/verify/run-benchmarks.mjs --json <tmp>`
- *   - Otherwise: reads a real cached JSON report if explicitly provided or present
- *     at `dist/benchmarks/latest.json`; if absent, returns `status: "skipped"` with
- *     `score: null` so the composite denominator renormalizes honestly without fake scores.
+ *   - `skipAiBench`: explicitly skip (scores 0 and caps composite Grade at C)
+ *   - `withAiBench`: runs full `scripts/verify/run-benchmarks.mjs --json <tmp>`
+ *   - Cached JSON archive (`aiBenchJsonPath` or `dist/benchmarks/latest.json`)
+ *   - `runDeterministicLocal`: runs the 4 repeatable local deterministic D7 benchmark suites
+ *     directly with `--test-concurrency=2` so 7/7 dimensions are honestly measured without skipping.
  */
 export function auditAiBenchmark(rootDir = REPO_ROOT, options = {}) {
-  const { withAiBench = false, aiBenchJsonPath = "" } = options;
+  const {
+    withAiBench = false,
+    aiBenchJsonPath = "",
+    runDeterministicLocal = false,
+    skipAiBench = false,
+  } = options;
+
+  if (skipAiBench) {
+    return {
+      status: "skipped",
+      source: "skipped-flag",
+      reason: "显式传入 --skip-ai-bench（按 0 分计入总分并封顶 Grade C，绝不归一化虚高）",
+    };
+  }
 
   if (withAiBench) {
     const tmpDir = mkdtempSync(join(tmpdir(), "atmamis-scorecard-aibench-"));
@@ -530,6 +572,7 @@ export function auditAiBenchmark(rootDir = REPO_ROOT, options = {}) {
         passRatePct: round2((passed / total) * 100),
         finishedAt: parsed.finishedAt ?? new Date().toISOString(),
         durationMs,
+        suites: Array.isArray(parsed.results) ? parsed.results : [],
       };
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
@@ -556,16 +599,81 @@ export function auditAiBenchmark(rootDir = REPO_ROOT, options = {}) {
           total,
           passRatePct: round2((passed / total) * 100),
           finishedAt: parsed.finishedAt ?? null,
+          suites: parsed.results,
         };
       }
     } catch {
-      // Ignore malformed cache and treat as unmeasured.
+      // Ignore malformed cache and continue.
+    }
+  }
+
+  if (runDeterministicLocal) {
+    const presentSuites = DETERMINISTIC_D7_SUITES.filter((s) => existsSync(join(rootDir, s.file)));
+    if (presentSuites.length > 0) {
+      const env = buildWorkspaceTestEnv(process.env, rootDir);
+      const suites = [];
+      let totalDurationMs = 0;
+      for (const suite of presentSuites) {
+        const absFile = join(rootDir, suite.file);
+        const t0 = performance.now();
+        const res = spawnSync(
+          process.execPath,
+          [
+            "--import",
+            WORKSPACE_RESOLVE_HOOK_IMPORT,
+            "--experimental-strip-types",
+            "--disable-warning=MODULE_TYPELESS_PACKAGE_JSON",
+            "--test",
+            "--test-concurrency=2",
+            absFile,
+          ],
+          {
+            cwd: rootDir,
+            env,
+            encoding: "utf8",
+            timeout: D7_SUITE_TIMEOUT_MS,
+            maxBuffer: 16 * 1024 * 1024,
+          },
+        );
+        const durationMs = Math.round(performance.now() - t0);
+        totalDurationMs += durationMs;
+        const summary = parseNodeTestSummary(`${res.stdout ?? ""}\n${res.stderr ?? ""}`);
+        const ok =
+          res.status === 0 &&
+          !res.error &&
+          !res.signal &&
+          (summary?.fail ?? 0) === 0 &&
+          (summary?.tests ?? 0) > 0;
+        suites.push({
+          id: suite.id,
+          title: suite.title,
+          file: suite.file,
+          ok,
+          tests: summary?.tests ?? 0,
+          passed: summary?.pass ?? 0,
+          failed: summary?.fail ?? (ok ? 0 : 1),
+          durationMs,
+        });
+      }
+      const passed = suites.filter((s) => s.ok).length;
+      const total = suites.length;
+      return {
+        status: "measured",
+        source: "deterministic-local",
+        passed,
+        failed: total - passed,
+        total,
+        passRatePct: round2((passed / total) * 100),
+        finishedAt: new Date().toISOString(),
+        durationMs: totalDurationMs,
+        suites,
+      };
     }
   }
 
   return {
     status: "skipped",
     source: "none",
-    reason: "未启用 --with-ai-bench 且无最新实跑存档（dist/benchmarks/latest.json）；已从总分分母剔除并按已测维度权重归一化",
+    reason: "未执行 D7 真实基准且无实跑存档（按 0 分计入总分并封顶 Grade C，绝不归一化虚高）",
   };
 }

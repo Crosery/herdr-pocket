@@ -1,7 +1,6 @@
 /*
- * Desktop welcome frame (R36): Herdr's welcome layout (header with mark and BETA, a titled
- * body, step dots and a dark 下一步 in the footer), Pocket colours. The phone layout keeps
- * the full-screen guide in app.css (.onboard-*).
+ * Minimalist desktop welcome & 3-step onboarding frame.
+ * Full-screen mobile/H5 layout shares .onboard-* tokens from app.css.
  */
 .wf-root {
   position: fixed;
@@ -9,17 +8,19 @@
   z-index: 70;
   display: grid;
   place-items: center;
-  padding: 24px;
-  background: color-mix(in srgb, var(--ink) 18%, transparent);
+  padding: 20px;
+  background: color-mix(in srgb, var(--ink) 22%, transparent);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
 }
 
 .wf-card {
-  width: min(600px, 100%);
-  max-height: min(720px, calc(100vh - 48px));
+  width: min(540px, 100%);
+  max-height: min(740px, calc(100vh - 40px));
   display: flex;
   flex-direction: column;
   border: 1px solid var(--divider);
-  border-radius: 10px;
+  border-radius: 16px;
   background: var(--surface);
   color: var(--ink);
   box-shadow: var(--shadow-lg);
@@ -33,8 +34,9 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 0 10px 0 16px;
+  padding: 0 12px 0 16px;
   border-bottom: 1px solid var(--divider);
+  background: var(--surface);
 }
 
 .wf-head img {
@@ -48,6 +50,7 @@
 .wf-head-title {
   font-weight: 700;
   white-space: nowrap;
+  letter-spacing: -0.01em;
 }
 
 .wf-beta {
@@ -56,7 +59,7 @@
   display: inline-grid;
   place-items: center;
   border: 1px solid var(--divider);
-  border-radius: 4px;
+  border-radius: 5px;
   color: var(--faint);
   font-family: var(--font-mono);
   font-size: calc(10px * var(--ts, 1));
@@ -64,61 +67,298 @@
 }
 
 .wf-x {
-  width: 26px;
-  height: 26px;
+  width: 28px;
+  height: 28px;
   display: grid;
   place-items: center;
   border: 0;
-  border-radius: 6px;
+  border-radius: 7px;
   background: transparent;
-  color: var(--faint);
+  color: var(--muted);
   cursor: pointer;
 }
 
 .wf-x:hover {
-  background: color-mix(in srgb, var(--ink) 6%, transparent);
+  background: color-mix(in srgb, var(--ink) 7%, transparent);
   color: var(--ink);
+}
+
+.wf-x:focus-visible,
+.wf-text-btn:focus-visible,
+.wf-step-pill:focus-visible,
+.wf-action-card:focus-visible {
+  outline: 2px solid var(--ring-focus);
+  outline-offset: 2px;
 }
 
 .wf-body {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 22px 22px 18px;
+  padding: 20px 22px 18px;
+}
+
+.wf-brand-hero {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.wf-brand-mark {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 12px;
+  background: var(--accent-soft);
+  border: 1px solid var(--line-pink);
+}
+
+.wf-brand-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.wf-hero-heading {
+  margin: 0;
+  font-size: calc(18px * var(--ts, 1));
+  font-weight: 750;
+  line-height: 1.28;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+}
+
+.wf-hero-sub {
+  margin: 0;
+  font-size: calc(12.5px * var(--ts, 1));
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.wf-step-header {
+  margin-bottom: 12px;
 }
 
 .wf-title {
-  margin: 0 0 10px;
+  margin: 0;
   font-size: calc(17px * var(--ts, 1));
   font-weight: 700;
-  line-height: 1.35;
+  line-height: 1.32;
+}
+
+.wf-step-sub {
+  margin: 4px 0 0;
+  font-size: calc(12.5px * var(--ts, 1));
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.wf-stepper-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+
+.wf-step-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--muted);
+  font: inherit;
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.16s ease, background 0.16s ease, color 0.16s ease;
+}
+
+.wf-step-pill.is-active {
+  border-color: var(--line-pink);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.wf-step-pill.is-done {
+  color: var(--ink);
+}
+
+.wf-step-num {
+  width: 17px;
+  height: 17px;
+  border-radius: 999px;
+  display: inline-grid;
+  place-items: center;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--surface);
+  border: 1px solid var(--divider);
+}
+
+.wf-step-pill.is-active .wf-step-num {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: var(--surface);
+}
+
+.wf-secondary-section {
+  margin-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.wf-divider-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--faint);
+  font-size: calc(11.5px * var(--ts, 1));
+}
+
+.wf-divider-row::before,
+.wf-divider-row::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--divider);
 }
 
 .wf-tasks {
   display: grid;
   gap: 8px;
-  margin: 18px 0;
 }
-.wf-preferences > summary {
-  cursor: pointer;
-  color: var(--muted);
-  padding-block: 8px;
-}
-.wf-preferences .wf-look-row { flex-wrap: wrap; }
 
-.wf-look {
-  margin-top: 18px;
-  padding-top: 14px;
-  border-top: 1px solid var(--divider);
+.wf-utility-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.wf-status-card {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  padding: 14px;
+  border-radius: 12px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+}
+
+.wf-status-card.is-online {
+  border-color: var(--line-pink);
+  background: var(--accent-soft);
+}
+
+.wf-card-title {
+  font-weight: 700;
+  font-size: calc(13.5px * var(--ts, 1));
+  color: var(--ink);
+}
+
+.wf-ok-icon {
+  color: var(--mint-text, var(--accent-text));
+  flex-shrink: 0;
+}
+
+.wf-muted-icon {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.wf-cmd-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+}
+
+.wf-cmd-code {
+  font-size: calc(13.5px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.wf-action-card {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 13px 14px;
+  text-align: left;
+  border-radius: 12px;
+  border: 1px solid var(--divider);
+  background: var(--surface-2);
+  color: var(--ink);
+  font: inherit;
+  cursor: pointer;
+  transition: border-color 0.16s ease, background 0.16s ease;
+}
+
+.wf-action-card:hover {
+  border-color: var(--line-pink);
+  background: var(--surface);
+}
+
+.wf-action-card.is-featured {
+  border-color: var(--line-pink);
+  background: var(--accent-soft);
+}
+
+.wf-action-icon {
+  width: 36px;
+  height: 36px;
+  flex: none;
+  border-radius: 10px;
+  display: grid;
+  place-items: center;
+  background: var(--surface);
+  border: 1px solid var(--divider);
+  color: var(--accent-text);
+}
+
+.wf-preferences {
+  margin-top: 10px;
+}
+
+.wf-preferences > summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: calc(12px * var(--ts, 1));
+  padding-block: 6px;
+}
+
+.wf-preferences .wf-look-row {
+  flex-wrap: wrap;
+}
+
+.wf-look {
+  margin-top: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--divider);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
 .wf-look-row {
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 14px;
 }
 
 .wf-look-label {
@@ -137,7 +377,7 @@
 
 .wf-seg button {
   height: 28px;
-  padding: 0 12px;
+  padding: 0 11px;
   border: 0;
   border-radius: 6px;
   background: transparent;
@@ -185,8 +425,8 @@
 }
 
 .wf-mascot {
-  width: 80px;
-  height: 80px;
+  width: 76px;
+  height: 76px;
   margin: 0 auto;
   display: grid;
   place-items: center;
@@ -204,9 +444,10 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 12px 16px;
+  padding: 12px 18px;
   border-top: 1px solid var(--divider);
   flex-wrap: wrap;
+  background: var(--surface);
 }
 
 .wf-dots {
@@ -239,10 +480,11 @@
   align-items: center;
   gap: 4px;
   border: 0;
-  border-radius: 6px;
+  border-radius: 7px;
   background: transparent;
   color: var(--muted);
   font: inherit;
+  font-size: calc(12.5px * var(--ts, 1));
   cursor: pointer;
 }
 
@@ -251,11 +493,10 @@
   color: var(--ink);
 }
 
-/* The steps' own buttons, in the frame's language: the main one dark, the rest quiet. */
 .wf-foot .pk-btn {
-  height: 32px;
-  padding: 0 12px;
-  border-radius: 7px;
+  height: 34px;
+  padding: 0 14px;
+  border-radius: 8px;
   font-size: calc(13px * var(--ts, 1));
   box-shadow: none;
   transform: none;
@@ -278,7 +519,18 @@
   color: var(--ink);
 }
 
-/* The old guide's inner blocks, kept for the later steps, sized for the frame. */
 .wf-body .explainer {
   margin-bottom: 4px;
+}
+
+@media (max-width: 560px) {
+  .wf-root {
+    padding: 10px;
+  }
+  .wf-body {
+    padding: 16px 14px 14px;
+  }
+  .wf-brand-hero {
+    align-items: flex-start;
+  }
 }

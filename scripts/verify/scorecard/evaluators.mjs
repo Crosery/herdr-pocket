@@ -4,11 +4,13 @@
  */
 import {
   DIMENSION_SPECS,
+  LOW_DIMENSION_THRESHOLD,
   SCORECARD_SCHEMA_VERSION,
   SCORING_THRESHOLDS,
   aggregateSubMetrics,
   buildDeductionGuidance,
-  computeWeightedComposite,
+  buildLowDimensionRootCauses,
+  computeHonestComposite,
   round2,
   scoreHigherBetter,
   scoreLowerBetter,
@@ -528,7 +530,8 @@ export function evaluateD6DomainReliability(domainAudit) {
 
 /**
  * D7: AI Capability & Human-Likeness (weight 5%).
- * Strictly returns `status: "skipped"` with `score: null` when unmeasured.
+ * Strictly returns `status: "skipped"` with `score: null` when unmeasured
+ * (counted strictly as 0 points in `computeHonestComposite` with Grade capped at C).
  */
 export function evaluateD7AiBenchmark(aiAudit) {
   const spec = SPEC_BY_ID.D7;
@@ -537,8 +540,8 @@ export function evaluateD7AiBenchmark(aiAudit) {
       ...spec,
       status: "skipped",
       score: null,
-      keyMetrics: "skipped / N/A（按已测维度权重归一化，绝不造假）",
-      primaryDeduction: aiAudit?.reason || "未执行 --with-ai-bench",
+      keyMetrics: "未实测（按 0 分计入总分，封顶 Grade C，绝不归一化虚高）",
+      primaryDeduction: aiAudit?.reason || "未执行 D7 真实 AI 基准",
       subMetrics: [],
       raw: aiAudit ?? { status: "skipped" },
     };
@@ -553,7 +556,7 @@ export function evaluateD7AiBenchmark(aiAudit) {
       measuredDisplay: `${aiAudit.passed}/${aiAudit.total} 套件 (${aiAudit.passRatePct}%, ${aiAudit.source})`,
       targetDisplay: "100%",
       score: round2(aiAudit.passRatePct),
-      recommendation: "排查 run-benchmarks.mjs 失败场景，修复长链路执行或拟人度回归",
+      recommendation: "排查失败的 AI 基准场景，修复长链路执行、任务闭环或拟人度回归",
     },
   ];
 
@@ -569,11 +572,13 @@ export function evaluateD7AiBenchmark(aiAudit) {
 }
 
 /**
- * Assembles the complete scorecard payload from the 7 evaluated dimensions.
+ * Assembles the complete scorecard payload from the 7 evaluated dimensions using
+ * strict zero-inflation composite scoring and low-dimension root-cause attribution.
  */
 export function assembleScorecard({ version, commit, branch, generatedAt, durationMs, dimensions, traceSummary = null, tracePath = null }) {
-  const composite = computeWeightedComposite(dimensions);
+  const composite = computeHonestComposite(dimensions);
   const topDeductions = buildDeductionGuidance(dimensions, composite, 5);
+  const lowDimensionAnalysis = buildLowDimensionRootCauses(dimensions, composite, LOW_DIMENSION_THRESHOLD);
   return {
     schemaVersion: SCORECARD_SCHEMA_VERSION,
     version,
@@ -588,5 +593,6 @@ export function assembleScorecard({ version, commit, branch, generatedAt, durati
       summary: traceSummary,
     },
     topDeductions,
+    lowDimensionAnalysis,
   };
 }

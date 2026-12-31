@@ -1,14 +1,22 @@
 /**
  * Fixed 7-dimension Atmamis Product Scorecard rubric, scoring formulas,
- * weighted composite normalization, deduction attribution, and version diffing.
+ * 100% honest zero-inflation composite scoring (with incomplete Grade capping),
+ * low-dimension root-cause attribution, and version diffing.
  *
  * Every weight and threshold is defined as a semantically named constant with
- * explicit project rationale. Missing/skipped dimensions are never given
- * fabricated scores: they are marked `"skipped"` and the composite total is
- * renormalized strictly across measured dimensions.
+ * explicit project rationale. Missing/skipped dimensions NEVER inflate the total
+ * via denominator renormalization: in `computeHonestComposite`, any unmeasured
+ * dimension contributes 0 points toward the fixed 100-point total and caps the
+ * grade at C so incomplete runs can never earn Grade S/A/B.
  */
 
 export const SCORECARD_SCHEMA_VERSION = 1;
+
+/** Maximum allowed grade when any of the 7 dimensions is unmeasured/skipped. */
+export const INCOMPLETE_MAX_GRADE = "C";
+
+/** Dimensions below this score are expanded in the low-dimension root-cause inventory. */
+export const LOW_DIMENSION_THRESHOLD = 85;
 
 /**
  * Fixed 7-dimension definitions whose canonical weights sum to 100.
@@ -61,88 +69,58 @@ export const DIMENSION_SPECS = Object.freeze([
     key: "ai_capability_human_likeness",
     title: "AI 能力与拟人度",
     weight: 5,
-    description: "run-benchmarks.mjs 真实全链基准通过率（快跑模式无存档时标 skipped 并按已测权重归一化，绝不造假）",
+    description: "真实本地确定性 AI 能力与 Anti-Slop 拟人度基准（全量 7/7 实测；未测维度严格按 0 分计并封顶 Grade C）",
   },
 ]);
 
 /**
  * Semantic scoring budgets and penalty coefficients.
- * Each range defines [ideal (100 pts), floor (0 pts)] grounded in interactive
- * desktop/daemon ergonomics and repo guardrails.
  */
 export const SCORING_THRESHOLDS = Object.freeze({
   D1: Object.freeze({
-    // Local compiled desktop bundle should paint & become interactive within 1.2s; >5s feels sluggish.
     firstReadyMs: Object.freeze({ ideal: 1200, floor: 5000 }),
-    // View/tab switches should settle within ~120ms for crisp desktop responsiveness; >900ms lags.
     interactionP95Ms: Object.freeze({ ideal: 120, floor: 900 }),
-    // Long tasks (>50ms) drop frames on 60Hz displays; 0 is ideal, >=15 indicates sustained jank.
     longTaskCount: Object.freeze({ ideal: 0, floor: 15 }),
-    // Total Blocking Time aligned with interactive main-thread responsiveness budget.
     tbtMs: Object.freeze({ ideal: 150, floor: 1500 }),
-    // Smooth 60Hz compositor target; >=55 fps full credit, <=20 fps unacceptable.
     fps: Object.freeze({ floor: 20, ideal: 55 }),
-    // Hostd idle event-loop P99 lag should stay <=15ms so terminal/RPC wakeups stay immediate.
     hostdIdleLagP99Ms: Object.freeze({ ideal: 15, floor: 120 }),
-    // Under synthetic event bursts hostd P99 lag should remain <=30ms.
     hostdLoadLagP99Ms: Object.freeze({ ideal: 30, floor: 200 }),
   }),
   D2: Object.freeze({
-    // Net retained JS heap after visiting views + returning home + GC; <=8MB means minimal background retention.
     heapDeltaMB: Object.freeze({ ideal: 8, floor: 80 }),
-    // Net retained DOM nodes after returning home; <=200 prevents hidden-view DOM bloat.
     nodesDelta: Object.freeze({ ideal: 200, floor: 4000 }),
-    // Net retained JS event listeners after returning home; <=40 catches detached listener leaks.
     listenersDelta: Object.freeze({ ideal: 40, floor: 800 }),
-    // Initial JS+CSS gzip payload loaded on boot; <=350KB keeps WebView & H5 startup nimble; 3500KB floor preserves gradient for incremental splitting.
     initialTotalGzipKB: Object.freeze({ ideal: 350, floor: 3500 }),
-    // Share of JS gzip deferred to lazy route/panel chunks; >=45% avoids eager heavy-panel loading.
     lazyChunkRatioPct: Object.freeze({ floor: 0, ideal: 45 }),
-    // Always-on hostd daemon idle RSS budget; <=90MB is lean, >=350MB indicates heavy eager imports.
     hostdIdleRssMB: Object.freeze({ ideal: 90, floor: 350 }),
   }),
   D3: Object.freeze({
-    // Visible interactive controls within viewport bounds (zero clipping target = 100%).
     zeroClipRatePct: Object.freeze({ floor: 85, ideal: 100 }),
-    // Visible interactive controls passing elementFromPoint hit-test (zero occlusion target = 100%).
     zeroOcclusionRatePct: Object.freeze({ floor: 85, ideal: 100 }),
-    // Penalty per viewport×theme cell with horizontal overflow (>1px).
     overflowPenaltyPerCell: 25,
-    // Penalty per console.error / pageerror / failed HTTP asset during matrix audit.
     runtimeErrorPenaltyEach: 20,
   }),
   D4: Object.freeze({
-    // Penalty per raw native OS form control / window.confirm violation (ui-component-rules.md).
     nativeControlPenaltyEach: 15,
-    // Penalty per forbidden Emoji found in user-facing UI source (no-emoji visual policy).
     emojiPenaltyEach: 4,
-    // Penalty per forbidden external-project or retired-copy finding (brand purity).
     brandPenaltyEach: 25,
-    // Penalty per CSS @keyframes animating non-composited background-position.
     gpuKeyframePenaltyEach: 15,
-    // Completeness of required Light + Dark root CSS design tokens.
     themeTokenCompletenessPct: Object.freeze({ floor: 60, ideal: 100 }),
   }),
   D5: Object.freeze({
-    // Percentage of production source files strictly <= 800 lines (file-size-ratchet policy).
     underLimitFileRatePct: Object.freeze({ floor: 70, ideal: 100 }),
-    // Total excess lines beyond the 800-line cap across legacy monolith files (0 ideal, 400k floor preserves gradient as monoliths shrink).
     totalExcessLines: Object.freeze({ ideal: 0, floor: 400_000 }),
-    // Penalty per active file-size-ratchet violation (strictly forbidden in PRs).
     ratchetViolationPenaltyEach: 25,
-    // Percentage of mobile lib lines duplicated in desktop lib (motivates shared client-core extraction).
     crossPlatformDupRatePct: Object.freeze({ ideal: 5, floor: 60 }),
   }),
   D6: Object.freeze({
-    // Penalty per sensitive-leak finding in tracked repository files.
     leakPenaltyEach: 30,
-    // Fast domain contract battery runtime budget (<=15s ideal for tight local feedback loops).
     suiteDurationMs: Object.freeze({ ideal: 15_000, floor: 90_000 }),
   }),
 });
 
 /**
- * Grade boundaries applied to the normalized 0–100 composite score.
+ * Grade boundaries applied to the 0-100 composite score.
  */
 export const GRADE_BANDS = Object.freeze([
   { min: 92, grade: "S", label: "极致标杆" },
@@ -152,26 +130,18 @@ export const GRADE_BANDS = Object.freeze([
   { min: 0, grade: "D", label: "急需治理" },
 ]);
 
-/**
- * Clamps a numeric value to [min, max].
- */
+const GRADE_RANK = Object.freeze({ S: 4, A: 3, B: 2, C: 1, D: 0 });
+
 export function clamp(value, min = 0, max = 100) {
   if (typeof value !== "number" || !Number.isFinite(value)) return min;
   return Math.min(max, Math.max(min, value));
 }
 
-/**
- * Rounds to two decimal places for stable serialization and reporting.
- */
 export function round2(value) {
   if (typeof value !== "number" || !Number.isFinite(value)) return null;
   return Math.round(value * 100) / 100;
 }
 
-/**
- * Scores a "lower is better" metric linearly between ideal (100) and floor (0).
- * Returns null if the measured input is missing or non-finite.
- */
 export function scoreLowerBetter(measured, ideal, floor) {
   if (typeof measured !== "number" || !Number.isFinite(measured)) return null;
   if (!(floor > ideal)) return measured <= ideal ? 100 : 0;
@@ -180,10 +150,6 @@ export function scoreLowerBetter(measured, ideal, floor) {
   return round2(((floor - measured) / (floor - ideal)) * 100);
 }
 
-/**
- * Scores a "higher is better" metric linearly between floor (0) and ideal (100).
- * Returns null if the measured input is missing or non-finite.
- */
 export function scoreHigherBetter(measured, floor, ideal) {
   if (typeof measured !== "number" || !Number.isFinite(measured)) return null;
   if (!(ideal > floor)) return measured >= ideal ? 100 : 0;
@@ -192,20 +158,12 @@ export function scoreHigherBetter(measured, floor, ideal) {
   return round2(((measured - floor) / (ideal - floor)) * 100);
 }
 
-/**
- * Scores a zero-tolerance count (violations = 0 -> 100, deducting penaltyPerItem each).
- */
 export function scoreZeroViolation(violations, penaltyPerItem, maxPenalty = 100) {
   if (typeof violations !== "number" || !Number.isFinite(violations) || violations < 0) return null;
   const penalty = Math.min(maxPenalty, violations * penaltyPerItem);
   return round2(clamp(100 - penalty, 0, 100));
 }
 
-/**
- * Computes a dimension's score from its weighted sub-metrics.
- * Sub-metrics with null/non-finite `score` are excluded and remaining weights
- * are renormalized cleanly so missing probes never fabricate fake points.
- */
 export function aggregateSubMetrics(subMetrics) {
   const valid = subMetrics.filter(
     (item) => typeof item.score === "number" && Number.isFinite(item.score) && item.weight > 0,
@@ -223,9 +181,6 @@ export function aggregateSubMetrics(subMetrics) {
   };
 }
 
-/**
- * Maps a 0–100 score to a grade descriptor.
- */
 export function resolveGrade(score) {
   if (typeof score !== "number" || !Number.isFinite(score)) {
     return { grade: "N/A", label: "未评测" };
@@ -237,10 +192,76 @@ export function resolveGrade(score) {
 }
 
 /**
- * Computes the normalized composite score across all 7 dimensions.
- * Dimensions with `status !== "measured"` or non-finite `score` are excluded
- * from the denominator; effective weights of measured dimensions are scaled
- * proportionally to sum to 100%.
+ * 100% honest zero-inflation composite scorer used by `assembleScorecard` and
+ * `product-scorecard.mjs`:
+ *   - Fixed denominator = totalWeight (100). NEVER renormalizes missing dimensions.
+ *   - Any unmeasured/skipped dimension contributes strictly 0 points.
+ *   - When any dimension is unmeasured (`skippedIds.length > 0`), Grade is capped at
+ *     `INCOMPLETE_MAX_GRADE` ("C") so incomplete runs can never reach Grade S/A/B.
+ */
+export function computeHonestComposite(dimensions) {
+  const totalWeight = dimensions.reduce((sum, dim) => sum + dim.weight, 0);
+  const measured = dimensions.filter(
+    (dim) => dim.status === "measured" && typeof dim.score === "number" && Number.isFinite(dim.score),
+  );
+  const measuredWeight = measured.reduce((sum, dim) => sum + dim.weight, 0);
+  const skippedIds = dimensions
+    .filter((dim) => !(dim.status === "measured" && typeof dim.score === "number" && Number.isFinite(dim.score)))
+    .map((dim) => dim.id);
+
+  const effectiveWeights = Object.fromEntries(dimensions.map((d) => [d.id, d.weight]));
+
+  if (measuredWeight <= 0 || totalWeight <= 0) {
+    return {
+      score: 0,
+      grade: "D",
+      uncappedGrade: "D",
+      gradeCapped: skippedIds.length > 0,
+      gradeLabel: "未完成有效评测",
+      measuredWeight: 0,
+      totalWeight,
+      coveragePct: 0,
+      normalized: false,
+      incomplete: true,
+      unmeasuredPenaltyPoints: totalWeight,
+      skippedIds,
+      effectiveWeights,
+    };
+  }
+
+  // Unmeasured dimensions strictly contribute 0 to the numerator while remaining in the 100-point denominator.
+  const weightedSum = measured.reduce((sum, dim) => sum + dim.score * dim.weight, 0);
+  const score = round2(weightedSum / totalWeight);
+  const raw = resolveGrade(score);
+  const incomplete = skippedIds.length > 0;
+  const shouldCap = incomplete && (GRADE_RANK[raw.grade] ?? 0) > GRADE_RANK[INCOMPLETE_MAX_GRADE];
+  const finalGrade = shouldCap ? INCOMPLETE_MAX_GRADE : raw.grade;
+  const gradeLabel = incomplete
+    ? shouldCap
+      ? `评测不完整（未测维度按 0 分计，封顶 ${INCOMPLETE_MAX_GRADE}）`
+      : `${raw.label}（未测维度按 0 分计）`
+    : raw.label;
+
+  return {
+    score,
+    grade: finalGrade,
+    uncappedGrade: raw.grade,
+    gradeCapped: shouldCap,
+    gradeLabel,
+    measuredWeight,
+    totalWeight,
+    coveragePct: round2((measuredWeight / totalWeight) * 100),
+    normalized: false,
+    incomplete,
+    unmeasuredPenaltyPoints: round2(totalWeight - measuredWeight),
+    skippedIds,
+    effectiveWeights,
+  };
+}
+
+/**
+ * Legacy normalized weighted composite retained strictly for backward-compatible unit exports.
+ * Production `product-scorecard.mjs` & `assembleScorecard` always use `computeHonestComposite`.
  */
 export function computeWeightedComposite(dimensions) {
   const totalWeight = dimensions.reduce((sum, dim) => sum + dim.weight, 0);
@@ -287,14 +308,30 @@ export function computeWeightedComposite(dimensions) {
 }
 
 /**
- * Extracts Top N highest-impact score deductions across all measured dimensions
- * to guide the next release's engineering priorities.
+ * Extracts Top N highest-impact score deductions across all dimensions (including
+ * skipped dimensions counted at 0 points) to guide the next release's priorities.
  */
 export function buildDeductionGuidance(dimensions, composite, topN = 5) {
   const items = [];
   for (const dim of dimensions) {
-    if (dim.status !== "measured" || typeof dim.score !== "number") continue;
     const effDimWeight = composite?.effectiveWeights?.[dim.id] ?? dim.weight;
+    if (dim.status !== "measured" || typeof dim.score !== "number") {
+      if (effDimWeight > 0) {
+        items.push({
+          dimensionId: dim.id,
+          dimensionTitle: dim.title,
+          metricId: `${dim.key}_unmeasured`,
+          label: `${dim.title}（未实测按 0 分计）`,
+          measuredDisplay: "未实测 (0/100)",
+          targetDisplay: "实测 >= 85/100",
+          subScore: 0,
+          weightedPointsLost: round2(effDimWeight),
+          recommendation: dim.primaryDeduction || `补齐 ${dim.id} 真实评测并消除跳过项`,
+        });
+      }
+      continue;
+    }
+
     const subMetrics = Array.isArray(dim.subMetrics) ? dim.subMetrics : [];
     const measuredSubWeight = subMetrics
       .filter((m) => typeof m.score === "number" && Number.isFinite(m.score) && m.weight > 0)
@@ -339,6 +376,69 @@ export function buildDeductionGuidance(dimensions, composite, topN = 5) {
 
   items.sort((a, b) => b.weightedPointsLost - a.weightedPointsLost || a.subScore - b.subScore);
   return items.slice(0, topN);
+}
+
+/**
+ * Produces a complete root-cause & headroom inventory for every low-scoring or
+ * unmeasured dimension (score < threshold or status !== "measured").
+ */
+export function buildLowDimensionRootCauses(dimensions, composite, threshold = LOW_DIMENSION_THRESHOLD) {
+  const analysis = [];
+  for (const dim of dimensions) {
+    const isMeasured = dim.status === "measured" && typeof dim.score === "number" && Number.isFinite(dim.score);
+    const effectiveScore = isMeasured ? dim.score : 0;
+    if (isMeasured && effectiveScore >= threshold) continue;
+
+    const weight = composite?.effectiveWeights?.[dim.id] ?? dim.weight;
+    const weightedPointsLost = round2(((100 - effectiveScore) / 100) * weight);
+    const headroomPoints = round2(100 - effectiveScore);
+    const subMetrics = Array.isArray(dim.subMetrics) ? dim.subMetrics : [];
+    const measuredSubWeight = subMetrics
+      .filter((m) => typeof m.score === "number" && Number.isFinite(m.score) && m.weight > 0)
+      .reduce((sum, m) => sum + m.weight, 0);
+
+    const rootCauses = [];
+    if (!isMeasured) {
+      rootCauses.push({
+        metricId: `${dim.key}_unmeasured`,
+        label: "该维度未执行实测（按 0 分计）",
+        measuredDisplay: "skipped (0/100)",
+        targetDisplay: "100% 实测覆盖",
+        subScore: 0,
+        weightedPointsLost: round2(weight),
+        recommendation: dim.primaryDeduction || `启用并执行 ${dim.id} 真实检测脚本`,
+      });
+    } else {
+      for (const sub of subMetrics) {
+        if (typeof sub.score !== "number" || !Number.isFinite(sub.score) || sub.score >= 95) continue;
+        const share = measuredSubWeight > 0 ? sub.weight / measuredSubWeight : 0;
+        rootCauses.push({
+          metricId: sub.id,
+          label: sub.label,
+          measuredDisplay: sub.measuredDisplay,
+          targetDisplay: sub.targetDisplay,
+          subScore: sub.score,
+          weightedPointsLost: round2(((100 - sub.score) / 100) * share * weight),
+          recommendation: sub.recommendation || `将 ${sub.label} 优化至 ${sub.targetDisplay}`,
+        });
+      }
+      rootCauses.sort((a, b) => b.weightedPointsLost - a.weightedPointsLost || a.subScore - b.subScore);
+    }
+
+    analysis.push({
+      dimensionId: dim.id,
+      dimensionTitle: dim.title,
+      status: dim.status,
+      score: isMeasured ? dim.score : 0,
+      weight,
+      weightedPointsLost,
+      headroomPoints,
+      rootCauses,
+    });
+  }
+
+  analysis.sort((a, b) => b.weightedPointsLost - a.weightedPointsLost || a.score - b.score);
+  return analysis;
 }
 
 /**

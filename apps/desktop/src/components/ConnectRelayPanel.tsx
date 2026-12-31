@@ -25,7 +25,7 @@ import { OfficialServerLoginCard } from "./OfficialServerLoginCard";
 import { logger } from "../lib/log";
 import "../styles/entry-polish.css";
 
-export const RELAY_EXPLAINER = "推荐使用 Atmamis 官方服务器（香港高速节点）通过 GitHub 或 Google 一键登录，也可展开使用自建服务器。";
+export const RELAY_EXPLAINER = "连接官方高速节点（端到端加密），支持 Google 与 GitHub 一键登录；也可展开使用自建服务器或配对码。";
 export const RELAY_DEPLOY_DOCS = `https://github.com/${RELEASE_REPO}/tree/main/docs/deploy`;
 
 /**

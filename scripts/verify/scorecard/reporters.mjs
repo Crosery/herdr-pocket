@@ -58,9 +58,9 @@ export function renderMarkdownReport(scorecard, comparison = null) {
     comparison && comparison.compositeDelta !== null
       ? ` | 较 ${comparison.previousVersion} (${comparison.previousCommit.slice(0, 8)}): **${formatDelta(comparison.compositeDelta)}**`
       : "";
-  const normNote = composite?.normalized
-    ? `（已测权重 ${composite.measuredWeight}/${composite.totalWeight}%，已按实测维度归一化，未测维度 ${composite.skippedIds.join(", ")} 不造假）`
-    : `（7 维全覆盖 ${composite?.measuredWeight ?? 0}/${composite?.totalWeight ?? 100}%）`;
+  const normNote = composite?.incomplete
+    ? `（已测权重 ${composite.measuredWeight}/${composite.totalWeight}%，未测维度 ${composite.skippedIds.join(", ")} 严格按 0 分计入总分且封顶 Grade ${composite.grade}，绝不归一化虚高）`
+    : `（7 维全实测 ${composite?.measuredWeight ?? 0}/${composite?.totalWeight ?? 100}%，零归一化虚高）`;
 
   lines.push(`## Atmamis 产品多维量化评分看板 · ${version} (\`${String(commit).slice(0, 8)}\`)`);
   lines.push("");
@@ -129,11 +129,29 @@ export function renderMarkdownReport(scorecard, comparison = null) {
   }
   lines.push("");
 
-  // 4. D6 domain reliability suite summary
+  // 4. Low-dimension root-cause & headroom inventory
+  const lowDims = scorecard.lowDimensionAnalysis ?? [];
+  if (lowDims.length > 0) {
+    lines.push("### 四、低分维度精确根因与提分空间清单（< 85 分或未实测）");
+    lines.push("");
+    for (const item of lowDims) {
+      lines.push(
+        `- **${item.dimensionId} · ${item.dimensionTitle}**（当前 **${item.score.toFixed(1)}/100**，权重 ${item.weight}%，拖累总分 **-${item.weightedPointsLost.toFixed(2)} 分**，剩余提分空间 ${item.headroomPoints.toFixed(1)} 分）：`,
+      );
+      for (const rc of item.rootCauses) {
+        lines.push(
+          `  - ${rc.label}：实测 \`${rc.measuredDisplay}\`（目标 \`${rc.targetDisplay}\`，子项 ${rc.subScore}/100，总分影响 -${rc.weightedPointsLost.toFixed(2)} 分）— ${rc.recommendation}`,
+        );
+      }
+    }
+    lines.push("");
+  }
+
+  // 5. D6 domain reliability suite summary
   const d6 = dimensions.find((d) => d.id === "D6");
   const suites = d6?.raw?.suites ?? [];
   if (suites.length > 0) {
-    lines.push("### 四、领域可靠性与安全契约明细（D6）");
+    lines.push("### 五、领域可靠性与安全契约明细（D6）");
     lines.push("");
     lines.push("| 契约套件 | 覆盖范围 | 状态 | 用例 | 耗时 |");
     lines.push("|----------|----------|------|------|------|");
@@ -313,7 +331,7 @@ export function renderHtmlCardFragment(scorecard, comparison = null) {
   <div class="sc-header">
     <div>
       <h3 class="sc-title">Atmamis 固定多维质量评分看板 · ${escapeHtml(version)}</h3>
-      <p class="sc-sub">Commit <span class="sc-mono">${escapeHtml(shortSha)}</span> · 已测权重 ${composite?.measuredWeight ?? 0}/${composite?.totalWeight ?? 100}%${composite?.normalized ? "（未测维度不造假，按实测权重归一化）" : ""} · ${escapeHtml(generatedAt)}</p>
+      <p class="sc-sub">Commit <span class="sc-mono">${escapeHtml(shortSha)}</span> · 已测权重 ${composite?.measuredWeight ?? 0}/${composite?.totalWeight ?? 100}%${composite?.incomplete ? `（未测维度 ${(composite.skippedIds ?? []).join(", ")} 严格按 0 分计并封顶 ${escapeHtml(composite.grade)}）` : "（7 维全实测，零归一化虚高）"} · ${escapeHtml(generatedAt)}</p>
     </div>
     <div class="sc-hero">
       <span class="sc-hero-score">${escapeHtml(formatScore(composite?.score))}</span>
@@ -376,6 +394,27 @@ ${
     ? `  <h4 class="sc-sec-title">下版扣分优化导向（Top 5）</h4>
   <ul class="sc-rec-list">
 ${deductionItems}
+  </ul>`
+    : ""
+}
+${
+  Array.isArray(scorecard.lowDimensionAnalysis) && scorecard.lowDimensionAnalysis.length > 0
+    ? `  <h4 class="sc-sec-title">低分维度精确根因与提分空间清单</h4>
+  <ul class="sc-rec-list">
+${scorecard.lowDimensionAnalysis
+  .map(
+    (dim) => `      <li>
+        <strong>${escapeHtml(dim.dimensionId)} · ${escapeHtml(dim.dimensionTitle)}</strong>（${dim.score.toFixed(1)}/100 · 权重 ${dim.weight}%）
+        <span class="sc-loss">-${dim.weightedPointsLost.toFixed(2)} 分</span>
+        <div class="sc-rec-meta">${dim.rootCauses
+          .map(
+            (rc) =>
+              `${escapeHtml(rc.label)}: 实测 ${escapeHtml(rc.measuredDisplay)} / 目标 ${escapeHtml(rc.targetDisplay)}（${escapeHtml(rc.recommendation)}）`,
+          )
+          .join("；")}</div>
+      </li>`,
+  )
+  .join("\n")}
   </ul>`
     : ""
 }

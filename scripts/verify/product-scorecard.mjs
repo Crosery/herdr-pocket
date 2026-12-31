@@ -57,8 +57,9 @@ Options:
   --html-fragment <out> Write embeddable HTML <section> fragment for delivery reports
   --trace-dir <dir>     Directory for Chrome Trace JSON (default: dist/scorecard, gitignored)
   --history <file>      Path to history ledger JSON (default: docs/benchmarks/scorecard-history.json)
-  --with-ai-bench       Run live scripts/verify/run-benchmarks.mjs for D7 (slower)
+  --with-ai-bench       Run full scripts/verify/run-benchmarks.mjs for D7 (all suites)
   --ai-bench-json <p>   Use a real saved run-benchmarks.mjs JSON report for D7
+  --skip-ai-bench       Skip D7 (scores strictly 0 and caps composite Grade at C)
   --chrome <path>       Explicit Chrome/Chromium binary path
   --dist-dir <dir>      Compiled desktop dist directory (default: apps/desktop/dist)
   --skip-browser        Skip Chromium CDP probes (D3 skipped; D1/D2 use non-browser probes)
@@ -127,6 +128,7 @@ export function buildCompactHistoryEntry(scorecard) {
     })),
     traceSummary: scorecard.trace?.summary ?? null,
     topDeductions: scorecard.topDeductions,
+    lowDimensionAnalysis: scorecard.lowDimensionAnalysis ?? [],
   };
 }
 
@@ -222,10 +224,12 @@ export async function runProductScorecard(options = {}) {
     ? null
     : auditDomainReliability(rootDir, archAudit);
 
-  // 7. D7 AI Capability & Human-Likeness
+  // 7. D7 AI Capability & Human-Likeness (default: run real local deterministic D7 suites for 7/7 honest coverage)
   const aiAudit = auditAiBenchmark(rootDir, {
     withAiBench: Boolean(options.withAiBench),
     aiBenchJsonPath: options.aiBenchJsonPath ?? "",
+    runDeterministicLocal: !options.skipAiBench,
+    skipAiBench: Boolean(options.skipAiBench),
   });
 
   // Evaluate all 7 dimensions cleanly.
@@ -292,6 +296,7 @@ async function main() {
         history: { type: "string", default: DEFAULT_HISTORY_REL },
         "with-ai-bench": { type: "boolean", default: false },
         "ai-bench-json": { type: "string" },
+        "skip-ai-bench": { type: "boolean", default: false },
         chrome: { type: "string" },
         "dist-dir": { type: "string" },
         "skip-browser": { type: "boolean", default: false },
@@ -327,6 +332,7 @@ async function main() {
     traceDir: values["trace-dir"],
     withAiBench: values["with-ai-bench"],
     aiBenchJsonPath: values["ai-bench-json"],
+    skipAiBench: values["skip-ai-bench"],
     chromePath: values.chrome,
     distDir: values["dist-dir"],
     skipBrowser: values["skip-browser"],

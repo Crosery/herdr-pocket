@@ -23,9 +23,9 @@
   font-size: calc(11.5px * var(--ts, 1));
   font-weight: 700;
   line-height: 1.45;
-  color: #334155;
-  background: #f1f5f9;
-  border: 1px solid #cbd5e1;
+  color: var(--ink);
+  background: var(--surface-2);
+  border: 1px solid var(--divider);
   max-width: 100%;
   overflow-wrap: anywhere;
 }
@@ -83,25 +83,25 @@
 .h5-auth-screen .field-hint,
 .fc-connect .faint,
 .fc-connect .field-hint {
-  color: #52525b;
+  color: var(--muted);
 }
 
 .h5-auth-screen .choice-card-copy .faint,
 .h5-auth-screen .h5-install-strip .faint {
-  color: #475569;
+  color: var(--muted);
   line-height: 1.48;
 }
 
 /* Dark mode: high-contrast typography, borders, and secondary controls (WCAG AA >= 4.5:1) */
 :root[data-theme="dark"] .h5-auth-card {
-  border-color: rgba(148, 163, 184, 0.3);
-  background: #161920;
+  border-color: var(--divider);
+  background: var(--surface);
 }
 
 :root[data-theme="dark"] .h5-target-pill {
-  color: #e2e8f0;
-  background: #1e293b;
-  border-color: rgba(148, 163, 184, 0.36);
+  color: var(--ink);
+  background: var(--surface-2);
+  border-color: var(--divider);
 }
 
 :root[data-theme="dark"] .h5-auth-screen .faint,
@@ -111,33 +111,29 @@
 :root[data-theme="dark"] .fc-connect .faint,
 :root[data-theme="dark"] .fc-connect .field-hint,
 :root[data-theme="dark"] .fc-connect .muted {
-  color: #b8c4d4;
+  color: var(--muted);
 }
 
 :root[data-theme="dark"] .h5-auth-screen .field-label,
 :root[data-theme="dark"] .h5-auth-screen .choice-toggle,
 :root[data-theme="dark"] .h5-auth-screen .choice-title,
 :root[data-theme="dark"] .h5-auth-screen .h5-install-title {
-  color: #f1f5f9;
+  color: var(--ink);
 }
 
 :root[data-theme="dark"] .h5-auth-screen .choice-card {
-  background: #1c212b;
-  border-color: rgba(148, 163, 184, 0.28);
+  background: var(--surface-2);
+  border-color: var(--divider);
 }
 
 :root[data-theme="dark"] .h5-auth-screen .choice-card.primary {
-  background: #1e293b;
-  border-color: rgba(96, 165, 250, 0.48);
+  background: var(--surface-2);
+  border-color: var(--line-pink);
 }
 
 :root[data-theme="dark"] .h5-auth-screen .h5-install-strip {
-  background: #1b2432;
-  border-color: rgba(148, 163, 184, 0.38);
-}
-
-:root[data-theme="dark"] .h5-auth-screen .link-btn {
-  color: #93c5fd;
+  background: var(--surface-2);
+  border-color: var(--divider);
 }
 
 @media (max-width: 520px) {
@@ -168,20 +164,67 @@
   }
 }
 
-/* Official HK server OAuth buttons & already-bound quick-switch bar */
-.official-oauth-actions {
+/* Official server OAuth card: refined dual-primary buttons & trust strip */
+.official-server-card-primary {
+  padding: 14px 15px;
+  border-radius: 14px;
+  border: 1px solid var(--line-pink);
+  background: var(--surface-2);
+}
+
+.official-card-head {
   display: flex;
   flex-wrap: wrap;
-  align-items: stretch;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
+}
+
+.official-trust-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--surface);
+  border: 1px solid var(--divider);
+}
+
+.official-trust-copy {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.official-trust-icon {
+  color: var(--accent-text);
+  flex-shrink: 0;
+}
+
+.official-trust-addr {
+  font-size: calc(11.5px * var(--ts, 1));
+  padding-left: 20px;
+}
+
+.official-oauth-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px;
   width: 100%;
 }
 
 .official-oauth-btn {
-  flex: 1 1 168px;
-  min-height: 40px;
+  width: 100%;
+  min-width: 0;
+  min-height: 42px;
+  padding-inline: 12px;
   justify-content: center;
+  gap: 8px;
   font-weight: 700;
+  border-radius: 10px;
 }
 
 .official-oauth-btn-google {
@@ -191,7 +234,70 @@
 }
 
 .official-oauth-btn-google:hover:not(:disabled) {
-  background: var(--surface-2);
+  background: var(--page);
+  border-color: var(--line-pink);
+}
+
+.official-oauth-btn-github {
+  background: var(--ink);
+  color: var(--surface);
+  border: 1px solid var(--ink);
+}
+
+.official-oauth-btn-github:hover:not(:disabled) {
+  opacity: 0.92;
+}
+
+.official-status-strip,
+.official-retry-bar,
+.official-code-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+  font-size: calc(12.5px * var(--ts, 1));
+}
+
+.official-account-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--divider);
+  background: var(--surface);
+}
+
+.official-alert-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.official-spin {
+  flex-shrink: 0;
+  animation: official-spin-rotate 1.1s linear infinite;
+}
+
+@keyframes official-spin-rotate {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .official-spin {
+    animation: none;
+  }
 }
 
 .official-quick-switch-strip {
@@ -213,22 +319,29 @@
 }
 
 :root[data-theme="dark"] .official-oauth-btn-google {
-  background: #232a36;
-  color: #f8fafc;
-  border-color: rgba(148, 163, 184, 0.42);
+  background: var(--surface);
+  color: var(--ink);
+  border-color: var(--divider);
 }
 
 :root[data-theme="dark"] .official-oauth-btn-google:hover:not(:disabled) {
-  background: #2d3646;
+  background: var(--surface-2);
+  border-color: var(--line-pink);
+}
+
+:root[data-theme="dark"] .official-oauth-btn-github {
+  background: var(--ink);
+  color: var(--page);
+  border-color: var(--ink);
 }
 
 :root[data-theme="dark"] .official-quick-switch-strip {
-  background: rgba(236, 72, 153, 0.14);
-  border-color: rgba(244, 114, 182, 0.36);
+  background: var(--accent-soft);
+  border-color: var(--line-pink);
 }
 
 @media (max-width: 420px) {
-  .official-oauth-btn {
-    flex: 1 1 100%;
+  .official-oauth-actions {
+    grid-template-columns: 1fr;
   }
 }

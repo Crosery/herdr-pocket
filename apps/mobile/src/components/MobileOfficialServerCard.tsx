@@ -1,15 +1,16 @@
 /**
- * Native Pocket Official Server & GitHub / Google OAuth Sign-In Card.
+ * Native Pocket Official Server & Google / GitHub OAuth Sign-In Card.
  *
  * - Probes the target server for enabled OAuth providers and hides completely on plain
  *   self-hosted Relays without OAuth enabled.
+ * - Renders official 4-color Google G & GitHub Octocat vector SVGs (via react-native-svg
+ *   with clean vector-icon fallback in bare Node unit harnesses).
  * - Starts PKCE OAuth with canonical `herdrpocket://auth/callback`, verifies fragment-only
- *   callbacks against in-flight `state`, verifies account identity, and automatically enrolls
- *   this mobile device on supported Relays (gracefully degrading to session-only display on
- *   older Relays that return 404).
+ *   callbacks against in-flight `state`, verifies account identity, enrolls this mobile device,
+ *   and displays a concise 3-step quick-start guide after sign-in.
  * - Light & Dark themed strictly via `usePalette()`, zero emojis, zero raw tokens in UI/logs.
  */
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import * as RN from "react-native";
 const { Pressable, StyleSheet, View } = RN;
 const RnImage = RN.Image;
@@ -48,6 +49,53 @@ import { defaultDeviceName } from "../lib/session";
 import { useSettings } from "../lib/store";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space, type Palette } from "../theme/tokens";
+
+type AnySvgComponent = ComponentType<Record<string, unknown>>;
+
+let cachedSvgMod: { Svg: AnySvgComponent; Path: AnySvgComponent } | null | undefined;
+function resolveSvgComponents(): { Svg: AnySvgComponent; Path: AnySvgComponent } | null {
+  if (cachedSvgMod !== undefined) return cachedSvgMod;
+  try {
+    // Metro resolves literal require("react-native-svg") synchronously; bare Node tests fall back cleanly.
+    const mod = typeof require === "function" ? (require("react-native-svg") as Record<string, unknown>) : null;
+    const Svg = (mod?.Svg ?? mod?.default) as AnySvgComponent | undefined;
+    const Path = mod?.Path as AnySvgComponent | undefined;
+    cachedSvgMod = Svg && Path ? { Svg, Path } : null;
+  } catch {
+    cachedSvgMod = null;
+  }
+  return cachedSvgMod;
+}
+
+function OfficialProviderGlyph({ provider, color }: { provider: MobileOAuthProvider; color: string }) {
+  const svg = resolveSvgComponents();
+  if (provider === "google") {
+    if (svg) {
+      const { Svg, Path } = svg;
+      return (
+        <Svg width={18} height={18} viewBox="0 0 18 18" testID="mobile-oauth-icon-google">
+          <Path fill="#4285F4" d="M17.64 9.2c0-.64-.06-1.25-.16-1.84H9v3.48h4.84a4.14 4.14 0 0 1-1.8 2.72v2.26h2.92c1.71-1.57 2.68-3.89 2.68-6.62Z" />
+          <Path fill="#34A853" d="M9 18c2.43 0 4.47-.8 5.96-2.18l-2.92-2.26c-.81.54-1.84.86-3.04.86-2.34 0-4.32-1.58-5.03-3.71H.96v2.33A9 9 0 0 0 9 18Z" />
+          <Path fill="#FBBC05" d="M3.97 10.71a5.41 5.41 0 0 1 0-3.42V4.96H.96a9 9 0 0 0 0 8.08l3.01-2.33Z" />
+          <Path fill="#EA4335" d="M9 3.58c1.32 0 2.51.45 3.44 1.35l2.58-2.58C13.46.89 11.43 0 9 0A9 9 0 0 0 .96 4.96l3.01 2.33C4.68 5.16 6.66 3.58 9 3.58Z" />
+        </Svg>
+      );
+    }
+    return <MaterialCommunityIcons name="google" size={18} color="#4285F4" />;
+  }
+  if (svg) {
+    const { Svg, Path } = svg;
+    return (
+      <Svg width={18} height={18} viewBox="0 0 16 16" testID="mobile-oauth-icon-github">
+        <Path
+          fill={color}
+          d="M8 0.5a7.5 7.5 0 0 0-2.37 14.62c.38.07.52-.16.52-.36v-1.28c-2.1.46-2.55-1.01-2.55-1.01-.34-.88-.84-1.11-.84-1.11-.69-.47.05-.46.05-.46.76.05 1.16.78 1.16.78.67 1.16 1.77.82 2.2.63.07-.49.26-.82.48-1.01-1.68-.19-3.44-.84-3.44-3.73 0-.82.3-1.5.78-2.03-.08-.19-.34-.96.07-2 0 0 .64-.2 2.09.78a7.2 7.2 0 0 1 3.8 0c1.45-.98 2.09-.78 2.09-.78.41 1.04.15 1.81.07 2 .49.53.78 1.21.78 2.03 0 2.9-1.77 3.54-3.45 3.72.27.23.51.7.51 1.41v2.09c0 .2.14.44.52.36A7.5 7.5 0 0 0 8 0.5Z"
+        />
+      </Svg>
+    );
+  }
+  return <MaterialCommunityIcons name="github" size={18} color={color} />;
+}
 
 function InlineSpinner({ size = 14, color }: { size?: number; color: string }) {
   return <MaterialCommunityIcons name="loading" size={size} color={color} />;
@@ -106,10 +154,10 @@ function OAuthProviderButton({
       onPress={onPress}
       style={({ pressed }) => [
         styles.providerBtn,
-        { backgroundColor: pressed ? pressedBg : bg, borderColor, opacity: disabled && !loading ? 0.5 : 1, transform: [{ scale: pressed ? 0.97 : 1 }] },
+        { backgroundColor: pressed ? pressedBg : bg, borderColor, opacity: disabled && !loading ? 0.5 : 1, transform: [{ scale: pressed ? 0.98 : 1 }] },
       ]}
     >
-      {loading ? <InlineSpinner size={16} color={fg} /> : <MaterialCommunityIcons name={isGitHub ? "github" : "google"} size={18} color={fg} />}
+      {loading ? <InlineSpinner size={16} color={fg} /> : <OfficialProviderGlyph provider={provider} color={fg} />}
       <Text numberOfLines={1} style={[styles.providerBtnLabel, { color: fg }]}>
         {loading ? `正在前往 ${formatOAuthProviderLabel(provider)}…` : label}
       </Text>
@@ -146,6 +194,7 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
   const [mintingCode, setMintingCode] = useState(false);
   const [pairCode, setPairCode] = useState<MobileOAuthPairCodeResult | null>(null);
   const [pairCodeCopied, setPairCodeCopied] = useState(false);
+  const [atmaUpCopied, setAtmaUpCopied] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
 
   const probeSeqRef = useRef(0);
@@ -260,7 +309,9 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
       try {
         const freshMe = await fetchOAuthMe(normalizedServer, saved.sessionToken, { fetchImpl, signal: controller.signal });
         if (!aliveRef.current || probeSeqRef.current !== seq) return;
-        const refreshed: StoredOfficialAuthSession = { ...saved, provider: freshMe.provider, tenantId: freshMe.tenantId, expiresAt: freshMe.expiresAt, account: freshMe.account };
+        const refreshed: StoredOfficialAuthSession = {
+          ...saved, provider: freshMe.provider, tenantId: freshMe.tenantId, expiresAt: freshMe.expiresAt, account: freshMe.account,
+        };
         setSession(refreshed);
         await saveOfficialAuthSession(refreshed, storage).catch(() => undefined);
       } catch (err) {
@@ -360,6 +411,11 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
     if (aliveRef.current) setPairCodeCopied(true);
   }, [pairCode]);
 
+  const handleCopyAtmaUp = useCallback(async () => {
+    await import("expo-clipboard").then((Clipboard) => Clipboard.setStringAsync("atma up")).catch(() => undefined);
+    if (aliveRef.current) setAtmaUpCopied(true);
+  }, []);
+
   const handleActivateSessionDevice = useCallback(async () => {
     if (!session || switchingDevice || signingOut) return;
     setSwitchingDevice(true);
@@ -391,28 +447,25 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
         {probeState === "loading" ? (
           <View testID="official-oauth-loading" style={[styles.pendingRow, { backgroundColor: p.surface2, borderColor: p.divider }]}>
             <InlineSpinner size={14} color={p.accentText} />
-            <Text style={{ flex: 1, fontFamily: fonts.body, fontSize: 12.5, color: p.muted }}>
-              正在连接官方服务器并获取登录方式…
-            </Text>
+            <Text style={{ flex: 1, fontFamily: fonts.body, fontSize: 12.5, color: p.muted }}>正在连接官方高速节点并获取登录方式…</Text>
           </View>
         ) : (
           <View testID="official-oauth-unavailable" style={{ gap: space.sm }}>
             <View style={styles.errorRow}>
               <MaterialCommunityIcons name="cloud-alert-outline" size={16} color={p.muted} style={{ marginTop: 1 }} />
               <Text style={{ flex: 1, fontFamily: fonts.body, fontSize: 12.5, lineHeight: 18, color: p.muted }}>
-                {probeState === "unavailable"
-                  ? "暂时无法连接官方服务器，请检查网络或稍后重试。"
-                  : "当前官方服务器暂未开启账号登录，可展开下方「高级」使用配对码连接。"}
+                {probeState === "unavailable" ? "暂时无法连接官方服务器，请检查网络后重试。" : "当前官方服务器暂未开启账号登录，可展开下方「高级」使用配对码连接。"}
               </Text>
             </View>
             <Pressable
+              testID="official-oauth-retry-btn"
               accessibilityRole="button"
               accessibilityLabel="重新检测官方服务器"
               onPress={() => setProbeNonce((n) => n + 1)}
               style={[styles.inlineActionBtn, { backgroundColor: p.accentContainer, borderColor: p.accentBorder }]}
             >
               <MaterialCommunityIcons name="refresh" size={14} color={p.accentText} />
-              <Text style={[styles.inlineActionText, { color: p.accentText }]}>重新检测</Text>
+              <Text style={[styles.inlineActionText, { color: p.accentText }]}>重试连接</Text>
             </Pressable>
           </View>
         )}
@@ -437,9 +490,7 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
             <MaterialCommunityIcons name="shield-account-outline" size={18} color={p.accentText} />
           </View>
           <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-            <Text numberOfLines={1} style={[styles.title, { color: p.ink }]}>
-              {session ? "已登录官方服务器账号" : "使用账号登录服务器"}
-            </Text>
+            <Text numberOfLines={1} style={[styles.title, { color: p.ink }]}>{session ? "已登录官方服务器账号" : "使用账号登录服务器"}</Text>
             <Text numberOfLines={1} style={[styles.hostMono, { color: p.muted }]}>{hostLabel}</Text>
           </View>
         </View>
@@ -470,7 +521,28 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
           {deviceConnected ? (
             <View testID="official-oauth-device-connected" style={[styles.statusNote, { backgroundColor: p.mintContainer }]}>
               <MaterialCommunityIcons name="check-decagram-outline" size={14} color={p.mint} />
-              <Text style={{ flex: 1, fontFamily: fonts.bodySemi, fontSize: 12, color: p.mint }}>已自动为本机签发连接凭证并接入服务器</Text>
+              <Text style={{ flex: 1, fontFamily: fonts.bodySemi, fontSize: 12, color: p.mint }}>已自动为本机签发连接凭证并接入官方高速节点</Text>
+            </View>
+          ) : null}
+
+          {!compact ? (
+            <View testID="mobile-onboarding-3step" style={[styles.guideCard, { backgroundColor: p.surface2, borderColor: p.divider }]}>
+              <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.ink }}>开始使用 3 步引导</Text>
+              <View style={styles.guideRow}>
+                <Text style={[styles.guideText, { color: p.muted }]}>1. 在电脑终端运行 atma up 上线你的设备</Text>
+                <Pressable
+                  testID="mobile-onboarding-copy-atma-up"
+                  accessibilityRole="button"
+                  accessibilityLabel="复制 atma up 命令"
+                  onPress={() => void handleCopyAtmaUp()}
+                  style={({ pressed }) => [styles.smallActionBtn, { backgroundColor: pressed ? p.surface3 : p.surface, borderColor: p.divider }]}
+                >
+                  <MaterialCommunityIcons name={atmaUpCopied ? "check" : "content-copy"} size={12} color={p.accentText} />
+                  <Text style={{ fontFamily: fonts.bodySemi, fontSize: 11.5, color: p.accentText }}>{atmaUpCopied ? "已复制" : "复制命令"}</Text>
+                </Pressable>
+              </View>
+              <Text style={[styles.guideText, { color: p.muted }]}>2. 返回首页打开第一个空间或发起对话</Text>
+              <Text style={[styles.guideText, { color: p.muted }]}>3. 随时可在设置中重看引导或管理已连接设备</Text>
             </View>
           ) : null}
 
@@ -499,20 +571,9 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
                 accessibilityLabel={switchingFromOtherServer ? "一键切用官方香港服务器" : "用此账号连接本机"}
                 disabled={switchingDevice || signingOut}
                 onPress={() => void handleActivateSessionDevice()}
-                style={({ pressed }) => [
-                  styles.secondaryActionBtn,
-                  {
-                    backgroundColor: pressed ? p.surface3 : p.accentContainer,
-                    borderColor: p.primary,
-                    opacity: switchingDevice || signingOut ? 0.55 : 1,
-                  },
-                ]}
+                style={({ pressed }) => [styles.secondaryActionBtn, { backgroundColor: pressed ? p.surface3 : p.accentContainer, borderColor: p.primary, opacity: switchingDevice || signingOut ? 0.55 : 1 }]}
               >
-                {switchingDevice ? (
-                  <InlineSpinner size={14} color={p.accentText} />
-                ) : (
-                  <MaterialCommunityIcons name="cloud-check-outline" size={15} color={p.accentText} />
-                )}
+                {switchingDevice ? <InlineSpinner size={14} color={p.accentText} /> : <MaterialCommunityIcons name="cloud-check-outline" size={15} color={p.accentText} />}
                 <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.accentText }}>
                   {switchingDevice ? "正在切换…" : switchingFromOtherServer ? "一键切用官方香港服务器" : "用此账号连接本机"}
                 </Text>
@@ -534,15 +595,15 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
         <View style={{ gap: space.sm }}>
           {!embedded ? (
             <Text style={{ fontFamily: fonts.body, fontSize: 12.5, lineHeight: 18, color: p.muted }}>
-              检测到当前服务器支持快捷账号登录，登录后可一键接入设备；端到端加密内容仍仅在本机解密。
+              连接官方高速节点 · 端到端加密，使用 Google 或 GitHub 登录即可接入设备。
             </Text>
           ) : null}
           <View style={{ gap: space.sm }}>
-            {providers?.github.enabled ? (
-              <OAuthProviderButton provider="github" palette={p} loading={startingProvider === "github"} disabled={Boolean(startingProvider)} onPress={() => void handleStartOAuth("github")} />
-            ) : null}
             {providers?.google.enabled ? (
               <OAuthProviderButton provider="google" palette={p} loading={startingProvider === "google"} disabled={Boolean(startingProvider)} onPress={() => void handleStartOAuth("google")} />
+            ) : null}
+            {providers?.github.enabled ? (
+              <OAuthProviderButton provider="github" palette={p} loading={startingProvider === "github"} disabled={Boolean(startingProvider)} onPress={() => void handleStartOAuth("github")} />
             ) : null}
           </View>
           {pendingAttempt ? (
@@ -563,22 +624,17 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
         <View testID="official-oauth-error" accessibilityRole="alert" style={styles.errorRow}>
           <MaterialCommunityIcons name="alert-circle-outline" size={15} color={p.error} style={{ marginTop: 1 }} />
           <Text style={{ flex: 1, fontFamily: fonts.body, fontSize: 12.5, lineHeight: 18, color: p.error }}>{errorText}</Text>
+          <Pressable testID="official-oauth-retry-btn" accessibilityRole="button" accessibilityLabel="重试" onPress={() => { setErrorText(null); setProbeNonce((n) => n + 1); }} style={styles.textCancelBtn}>
+            <Text style={[styles.inlineActionText, { color: p.accentText }]}>重试</Text>
+          </Pressable>
         </View>
       ) : null}
     </View>
   );
 
-  if (embedded) {
-    return <View testID="mobile-official-server-card">{innerContent}</View>;
-  }
-  if (compact) {
-    return <View testID="mobile-official-server-card" style={[styles.compactCard, { backgroundColor: p.surface, borderColor: p.divider }]}>{innerContent}</View>;
-  }
-  return (
-    <View testID="mobile-official-server-card" style={[styles.fullCard, { backgroundColor: p.surface, borderColor: p.divider }]}>
-      {innerContent}
-    </View>
-  );
+  if (embedded) return <View testID="mobile-official-server-card">{innerContent}</View>;
+  if (compact) return <View testID="mobile-official-server-card" style={[styles.compactCard, { backgroundColor: p.surface, borderColor: p.divider }]}>{innerContent}</View>;
+  return <View testID="mobile-official-server-card" style={[styles.fullCard, { backgroundColor: p.surface, borderColor: p.divider }]}>{innerContent}</View>;
 });
 
 const styles = StyleSheet.create({
@@ -591,7 +647,7 @@ const styles = StyleSheet.create({
   iconBadge: { width: 34, height: 34, borderRadius: 11, borderWidth: 1, alignItems: "center", justifyContent: "center" },
   title: { fontFamily: fonts.bodyBold, fontSize: 15 },
   hostMono: { fontFamily: fonts.mono, fontSize: 11.5 },
-  providerBtn: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 8, minHeight: 44, paddingHorizontal: 16, borderRadius: radius.pill, borderWidth: 1 },
+  providerBtn: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 9, minHeight: 45, paddingHorizontal: 16, borderRadius: radius.pill, borderWidth: 1 },
   providerBtnLabel: { fontFamily: fonts.bodyBold, fontSize: 14 },
   accountBox: { flexDirection: "row", alignItems: "center", gap: space.md, padding: space.md, borderRadius: radius.md, borderWidth: 1 },
   avatarWrap: { width: 40, height: 40, borderRadius: 20, borderWidth: 1, alignItems: "center", justifyContent: "center", overflow: "hidden" },
@@ -600,11 +656,14 @@ const styles = StyleSheet.create({
   accountName: { fontFamily: fonts.bodyBold, fontSize: 14.5, flexShrink: 1 },
   providerChip: { flexDirection: "row", alignItems: "center", gap: 3, paddingHorizontal: 7, paddingVertical: 2, borderRadius: radius.pill, borderWidth: 1 },
   statusNote: { flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 10, paddingVertical: 7, borderRadius: radius.sm },
+  guideCard: { gap: 6, padding: space.md, borderRadius: radius.md, borderWidth: 1 },
+  guideRow: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 8 },
+  guideText: { flex: 1, fontFamily: fonts.body, fontSize: 12, lineHeight: 17 },
   pairCodeBox: { flexDirection: "row", alignItems: "center", gap: space.sm, paddingHorizontal: space.md, paddingVertical: space.sm, borderRadius: radius.sm, borderWidth: 1 },
   smallActionBtn: { flexDirection: "row", alignItems: "center", gap: 4, paddingHorizontal: 10, paddingVertical: 6, borderRadius: radius.pill, borderWidth: 1 },
   signedInActions: { flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: space.sm },
   secondaryActionBtn: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, minHeight: 38, paddingHorizontal: 12, borderRadius: radius.pill, borderWidth: 1 },
   logoutBtn: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, minHeight: 38, paddingHorizontal: 14, borderRadius: radius.pill, borderWidth: 1 },
   pendingRow: { flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12, paddingVertical: 8, borderRadius: radius.sm, borderWidth: 1 },
-  errorRow: { flexDirection: "row", alignItems: "flex-start", gap: 6 },
+  errorRow: { flexDirection: "row", alignItems: "center", gap: 6 },
 });

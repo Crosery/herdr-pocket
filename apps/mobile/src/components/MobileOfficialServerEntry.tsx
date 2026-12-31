@@ -1,12 +1,8 @@
 /**
- * Mobile official server primary entry with collapsible "Advanced" self-hosted section.
+ * Mobile official server primary entry with restrained value statement,
+ * trust indicator, and collapsible "高级 · 使用自建服务器 / 配对码" section.
  *
- * Shown only when `EXPO_PUBLIC_OFFICIAL_RELAY_URL` / `OFFICIAL_RELAY_URL` injects a valid
- * non-placeholder URL:
- * - Official Hong Kong server login appears first with a fixed, read-only address and prominent
- *   GitHub / Google sign-in buttons.
- * - Self-hosted pairing (QR scan / invite link / pair code) lives under a collapsible "高级" section.
- * - Uses Pocket palette tokens (`usePalette`), vector icons, and zero emojis.
+ * Strictly uses Pocket palette tokens (`usePalette`), vector icons, and zero emojis.
  */
 import { useState, type ReactNode } from "react";
 import { Pressable, StyleSheet, View } from "react-native";
@@ -71,8 +67,19 @@ export function MobileOfficialServerEntry({
             </Text>
           </View>
         </View>
+
+        <View
+          testID="mobile-official-trust-line"
+          style={[styles.trustStrip, { backgroundColor: p.surface2, borderColor: p.divider }]}
+        >
+          <MaterialCommunityIcons name="shield-check-outline" size={15} color={p.accentText} />
+          <Text style={[styles.trustText, { color: p.ink }]}>
+            连接官方高速节点 · 端到端加密，密钥仅留本机
+          </Text>
+        </View>
+
         <Text style={[styles.subtitle, { color: p.muted }]}>
-          优先推荐使用香港高速节点，通过 GitHub 或 Google 一键登录接入；端到端加密密钥仅保留在本机。
+          使用 Google 或 GitHub 一键登录，即可随时安全遥控你的电脑工作台。
         </Text>
         {officialCard}
       </View>
@@ -175,6 +182,21 @@ const styles = StyleSheet.create({
   addressMono: {
     fontFamily: fonts.mono,
     fontSize: 12,
+  },
+  trustStrip: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    borderRadius: radius.sm,
+    borderWidth: 1,
+  },
+  trustText: {
+    flex: 1,
+    fontFamily: fonts.bodySemi,
+    fontSize: 12,
+    lineHeight: 17,
   },
   subtitle: {
     fontFamily: fonts.body,
