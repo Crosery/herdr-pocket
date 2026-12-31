@@ -16,6 +16,7 @@ import {
 } from "@herdr-pocket/protocol";
 type BotExecutionMode = (typeof BOT_EXECUTION_MODES)[number];
 import type { CapabilityModule, PublicCollabBotSummary } from "./types.ts";
+import { redactOutboundSecrets } from "../outboundGateway.ts";
 
 const S = (description: string) => ({ type: "string", description });
 const N = (description: string) => ({ type: "number", description });
@@ -335,19 +336,33 @@ export function createFeishuCapabilityModule(): CapabilityModule {
           chatType: { type: "string", enum: ["dm", "group", "thread"], description: "可选：会话类型，默认 dm" },
           connectorId: S("可选：指定飞书连接器 ID"),
         }, ["text"]),
-        execute: async ({ services }, args) => {
-          const text = String(args.text ?? "").trim();
+        execute: async ({ caller, services }, args) => {
+          const rawText = String(args.text ?? "").trim();
+          const scrubbedText = redactOutboundSecrets(services.vault ? services.vault.redactString(rawText) : rawText).trim();
+          if (!scrubbedText) {
+            return { ok: false, errorCode: "empty_text", error: "消息正文不能为空。", summary: "消息正文为空，未发送。" };
+          }
           const threadId = typeof args.threadId === "string" && args.threadId.trim() ? args.threadId.trim() : undefined;
           const chatType = args.chatType === "group" || args.chatType === "thread" ? args.chatType : "dm";
           const connectorId = typeof args.connectorId === "string" && args.connectorId.trim() ? args.connectorId.trim() : undefined;
+          const isExternalTarget = chatType === "group" || chatType === "thread" || Boolean(threadId);
+          if (isExternalTarget && caller.humanApproved !== true) {
+            return {
+              ok: false,
+              errorCode: "human_confirmation_required",
+              error: "向飞书群聊、话题或指定联系人发送消息需经机主系统层审批确认，本次未发送。",
+              summary: "已拦截未审批的飞书对外发送。",
+            };
+          }
+          const humanConfirmed = isExternalTarget ? caller.humanApproved === true : true;
           const bridge = services.getFeishuBridge?.();
           if (bridge) {
             const res = await bridge.sendOutbound({
-              text,
+              text: scrubbedText,
               ...(threadId ? { threadId } : {}),
               chatType,
               ...(connectorId ? { connectorId } : {}),
-              humanConfirmed: true,
+              humanConfirmed,
             });
             return {
               ok: res.ok,
@@ -357,7 +372,13 @@ export function createFeishuCapabilityModule(): CapabilityModule {
             };
           }
           if (services.sendOutboundFeishu) {
-            const res = await services.sendOutboundFeishu({ text, threadId, chatType, connectorId });
+            const res = await services.sendOutboundFeishu({
+              text: scrubbedText,
+              threadId,
+              chatType,
+              connectorId,
+              humanConfirmed,
+            });
             return {
               ok: res.ok,
               summary: res.ok ? "已通过飞书通道发送纯文本消息。" : `飞书发送失败：${res.error ?? "unknown"}`,

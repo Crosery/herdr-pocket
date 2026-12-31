@@ -46,6 +46,7 @@ export interface TurnAuthorityInput {
   readonly isBackgroundTask?: boolean;
   readonly userQuery?: string;
   readonly askFirst: boolean;
+  readonly humanApproved?: boolean;
   readonly isExternalPartition?: boolean;
   readonly items: readonly AssistantItem[];
 }
@@ -67,6 +68,22 @@ export function resolveAssistantTurnAuthority(input: TurnAuthorityInput): Capabi
       ? "dm"
       : (origin?.chatType ?? "dm");
 
+  // System-originated turns NEVER elevate to verified owner authority.
+  if (input.senderRole === "system") {
+    return {
+      verifiedOwner: false,
+      senderRole: "system",
+      channel: rawChannel,
+      chatType,
+      isExternal: true,
+      isSyntheticWake: true,
+      askFirst: input.askFirst,
+      humanApproved: false,
+      userQuery: input.userQuery ?? latestUser?.text,
+      actor: origin?.senderId ?? origin?.sender,
+    };
+  }
+
   // External partition or non-owner IM sender is ALWAYS untrusted external.
   if (input.isExternalPartition || rawChannel === "tea" || input.senderRole === "external") {
     return {
@@ -77,6 +94,7 @@ export function resolveAssistantTurnAuthority(input: TurnAuthorityInput): Capabi
       isExternal: true,
       isSyntheticWake: input.isBackgroundTask === true,
       askFirst: input.askFirst,
+      humanApproved: false,
       userQuery: input.userQuery ?? latestUser?.text,
       actor: origin?.senderId ?? origin?.sender,
     };
@@ -93,6 +111,7 @@ export function resolveAssistantTurnAuthority(input: TurnAuthorityInput): Capabi
       isExternal: !isOwnerDm,
       isSyntheticWake: input.isBackgroundTask === true,
       askFirst: input.askFirst,
+      humanApproved: isOwnerDm ? input.humanApproved === true : false,
       userQuery: input.userQuery ?? latestUser?.text,
       actor: origin?.senderId ?? origin?.sender,
     };
@@ -107,7 +126,7 @@ export function resolveAssistantTurnAuthority(input: TurnAuthorityInput): Capabi
     input.occasion === "background_review";
   const hasSignedViewerSession = latestUser ? isVerifiedOwnerDirectItem(latestUser) : false;
   const hasViewerOrigin = !origin || (origin.channel === "app" && origin.chatType === "dm" && !origin.sender);
-  const verifiedOwner = input.occasion === "call" || hasSignedViewerSession || hasViewerOrigin;
+  const verifiedOwner = !isSyntheticWake && (input.occasion === "call" || hasSignedViewerSession || hasViewerOrigin);
 
   return {
     verifiedOwner,
@@ -117,6 +136,7 @@ export function resolveAssistantTurnAuthority(input: TurnAuthorityInput): Capabi
     isExternal: !verifiedOwner,
     isSyntheticWake,
     askFirst: input.askFirst,
+    humanApproved: verifiedOwner ? input.humanApproved === true : false,
     userQuery: input.userQuery ?? latestUser?.text,
     actor: (latestUser ? getVerifiedOwnerActor(latestUser) : undefined) ?? latestUser?.sourceDevice?.viewerDeviceId,
   };

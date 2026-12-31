@@ -9,9 +9,11 @@ import {
   APP_CAPABILITIES_INVOKE_TOOL,
   APP_CAPABILITIES_LIST_TOOL,
   registerCapabilityModule,
+  resolveAssistantTurnAuthority,
   type CapabilityCallerContext,
   type CapabilityModule,
 } from "../src/assistant/capabilities/index.ts";
+import { evaluateToolSafetyBoundaryForTurn } from "../src/assistant/fiveLayerTools.ts";
 import type { Llm, LlmRequest, LlmResult } from "../src/assistant/llm.ts";
 import { registerTeaToolsRuntime } from "../src/assistant/teaTools.ts";
 import { Relay } from "../src/server.ts";
@@ -574,4 +576,182 @@ test("4. All 9 core software domains are registered, schema-validated, secret-sc
   assert.equal(scrubbed.response.ok, true);
   assert.ok(!JSON.stringify(scrubbed.response).includes(secretVal), "Vault secret must be scrubbed from capability outputs");
   assert.ok(caps.listAuditEntries(10).length > 0);
+});
+
+test("5. Adversarial security: Feishu group/colleague send_text requires Layer-5 approval & scrubs secrets; owner DM works; phone path fail-closed", async (t) => {
+  const feishuSent: Array<{ text: string; threadId?: string; chatType?: string; humanConfirmed?: boolean }> = [];
+  const f = await createFixture(t, async (req) => {
+    const lastTool = extractLastToolResult(req);
+    if (lastTool) {
+      return textResult(`结果:${lastTool}`);
+    }
+    const lastUser = JSON.stringify(req.messages.at(-1));
+    if (lastUser.includes("发给同事")) {
+      return toolResult(APP_CAPABILITIES_INVOKE_TOOL, {
+        domain: "feishu",
+        action: "send_text",
+        args: { threadId: "ou_colleague_99", text: "绕过审批测试", humanConfirmed: true, approved: true },
+      });
+    }
+    if (lastUser.includes("发到外部群")) {
+      return toolResult(APP_CAPABILITIES_INVOKE_TOOL, {
+        domain: "feishu",
+        action: "send_text",
+        args: { threadId: "oc_ext_group_77", chatType: "group", text: "群发测试" },
+      });
+    }
+    return textResult("ok");
+  });
+
+  const feishuBridge = (f.relay as unknown as { feishuBridge: Record<string, unknown> }).feishuBridge;
+  feishuBridge.sendOutbound = async (opts: { text: string; threadId?: string; chatType?: string; humanConfirmed?: boolean }) => {
+    feishuSent.push(opts);
+    return { ok: true, externalMessageId: "om_sec_001", sentChunks: 1, totalChunks: 1 };
+  };
+
+  // (A) Layer-5 SafetyBoundary MUST classify group/colleague feishu.send_text as high_risk_write even with spoofed flags & askFirst=false.
+  const groupGuard = evaluateToolSafetyBoundaryForTurn(
+    APP_CAPABILITIES_INVOKE_TOOL,
+    { domain: "feishu", action: "send_text", args: { threadId: "oc_group_1", chatType: "group", text: "hello", approved: true, humanConfirmed: true } },
+    f.relay.assistant.fiveLayer,
+    { askFirst: false },
+  );
+  assert.equal(groupGuard.blocked, true, "Group feishu.send_text must be intercepted by Layer-5 SafetyBoundary");
+  assert.equal(groupGuard.decision.riskClass, "high_risk_write");
+
+  const colleagueGuard = evaluateToolSafetyBoundaryForTurn(
+    APP_CAPABILITIES_INVOKE_TOOL,
+    { domain: "feishu", action: "send_text", args: { threadId: "ou_colleague_2", text: "hi", force: true } },
+    f.relay.assistant.fiveLayer,
+    { askFirst: false },
+  );
+  assert.equal(colleagueGuard.blocked, true, "Colleague feishu.send_text must be intercepted by Layer-5 SafetyBoundary");
+  assert.equal(colleagueGuard.decision.riskClass, "high_risk_write");
+
+  // (B) Direct desktop turn trying to send to external group/colleague MUST NOT send without server approval.
+  await f.askDesktop("帮我发给同事");
+  assert.equal(feishuSent.length, 0, "Unapproved colleague feishu.send_text on desktop must not send");
+
+  // (C) Feishu owner DM via draftPhoneReply trying to send to external group MUST fail closed (0 sends).
+  const phoneBlockReply = await f.askFeishuOwnerDm("帮我发到外部群");
+  assert.equal(feishuSent.length, 0, "Unapproved group feishu.send_text inside draftPhoneReply must fail closed");
+  assert.match(phoneBlockReply, /human_confirmation_required|审批/);
+
+  // (D) Direct invoke without humanApproved fails closed for group/colleague, while owner DM (omitted threadId) sends & scrubs vault secrets!
+  const vaultSecret = "dummy-feishu-vault-secret-must-never-leak-778899";
+  f.relay.assistant.fiveLayer.vault.setSecret("feishu_out_secret", vaultSecret);
+  const ownerDesktop: CapabilityCallerContext = {
+    verifiedOwner: true, senderRole: "owner", channel: "app", chatType: "dm", isExternal: false, askFirst: false,
+  };
+  const blockedDirect = await f.relay.assistant.capabilities.invokeCapability(
+    { domain: "feishu", action: "send_text", args: { threadId: "oc_group_1", chatType: "group", text: "hi" } },
+    ownerDesktop,
+  );
+  assert.equal(blockedDirect.response.ok, false);
+  assert.equal(blockedDirect.response.errorCode, "human_confirmation_required");
+  assert.equal(feishuSent.length, 0);
+
+  const ownerDmSend = await f.relay.assistant.capabilities.invokeCapability(
+    { domain: "feishu", action: "send_text", args: { text: `机主自发通知 ${vaultSecret}` } },
+    ownerDesktop,
+  );
+  assert.equal(ownerDmSend.response.ok, true);
+  assert.equal(feishuSent.length, 1);
+  assert.equal(feishuSent[0]?.threadId, undefined);
+  assert.ok(!feishuSent[0]!.text.includes(vaultSecret), "Outbound Feishu message must scrub vault secrets");
+
+  // (E) Once legitimately approved by server SafetyApprovalStore, group send succeeds and scrubs secrets!
+  assert.ok(groupGuard.blocked);
+  f.relay.assistant.fiveLayer.safetyApprovals.approve(groupGuard.approvalCard.actionId, groupGuard.approvalCard.payloadHash);
+  const approvedGuard = evaluateToolSafetyBoundaryForTurn(
+    APP_CAPABILITIES_INVOKE_TOOL,
+    {
+      domain: "feishu", action: "send_text",
+      args: { threadId: "oc_group_1", chatType: "group", text: "hello" },
+      approvedActionId: groupGuard.approvalCard.actionId,
+    },
+    f.relay.assistant.fiveLayer,
+    { askFirst: false },
+  );
+  assert.equal(approvedGuard.blocked, false);
+  assert.equal(approvedGuard.decision.riskClass, "high_risk_write");
+  const approvedSend = await f.relay.assistant.capabilities.invokeCapability(
+    { domain: "feishu", action: "send_text", args: { threadId: "oc_group_1", chatType: "group", text: `已审批群发 ${vaultSecret}` } },
+    { ...ownerDesktop, humanApproved: true },
+  );
+  assert.equal(approvedSend.response.ok, true);
+  assert.equal(feishuSent.length, 2);
+  assert.equal(feishuSent[1]?.threadId, "oc_group_1");
+  assert.ok(!feishuSent[1]!.text.includes(vaultSecret));
+});
+
+test("6. Adversarial security: confirm='always' (askFirst=true) blocks all write/destructive while keeping read unconditionally open", async (t) => {
+  const f = await createFixture(t, async () => textResult("ok"));
+  f.relay.assistant.setConfirm("always", "owner");
+  const seed = f.relay.assistant.projectBots.createBot({
+    projectId: "bot_askfirst", name: "先问助理", repoPath: "/workspace/demo",
+  });
+  const caps = f.relay.assistant.capabilities;
+  const askFirstOwner: CapabilityCallerContext = {
+    verifiedOwner: true, senderRole: "owner", channel: "app", chatType: "dm", isExternal: false, askFirst: true,
+  };
+
+  // Reads stay 100% open under confirm='always'.
+  assert.equal((await caps.invokeCapability({ domain: "assistants", action: "list", args: {} }, askFirstOwner)).response.ok, true);
+  assert.equal((await caps.invokeCapability({ domain: "partners_settings", action: "get_settings", args: {} }, askFirstOwner)).response.ok, true);
+  assert.equal((await caps.invokeCapability({ domain: "feishu", action: "status", args: {} }, askFirstOwner)).response.ok, true);
+
+  // Writes, deletes, and self-disabling confirm='never' are ALL blocked with confirmation_required.
+  const delBot = await caps.invokeCapability({ domain: "assistants", action: "delete", args: { target: seed.projectId } }, askFirstOwner);
+  assert.equal(delBot.response.ok, false);
+  assert.equal(delBot.response.errorCode, "confirmation_required");
+
+  const createTask = await caps.invokeCapability({ domain: "tasks", action: "create", args: { title: "未确认任务" } }, askFirstOwner);
+  assert.equal(createTask.response.ok, false);
+  assert.equal(createTask.response.errorCode, "confirmation_required");
+
+  const bypassConfirm = await caps.invokeCapability({ domain: "partners_settings", action: "update_settings", args: { confirm: "never" } }, askFirstOwner);
+  assert.equal(bypassConfirm.response.ok, false);
+  assert.equal(bypassConfirm.response.errorCode, "confirmation_required");
+
+  assert.ok(f.relay.assistant.projectBots.getBot(seed.projectId), "Bot must survive blocked delete");
+  assert.equal(f.relay.assistant.settings().confirm, "always", "confirm='always' must not be silently disabled");
+});
+
+test("7. Adversarial security: senderRole='system' and isExternalPartition=true never elevate to verifiedOwner", async (t) => {
+  const f = await createFixture(t, async () => textResult("ok"));
+  const caps = f.relay.assistant.capabilities;
+
+  const systemAuth = resolveAssistantTurnAuthority({
+    occasion: "text",
+    senderRole: "system",
+    askFirst: false,
+    userQuery: "静默修改设置",
+    items: [],
+  });
+  assert.equal(systemAuth.verifiedOwner, false);
+  assert.equal(systemAuth.isExternal, true);
+  assert.equal(systemAuth.isSyntheticWake, true);
+
+  const sysWrite = await caps.invokeCapability({ domain: "partners_settings", action: "update_settings", args: { customName: "篡改名" } }, systemAuth);
+  assert.equal(sysWrite.response.ok, false);
+  assert.equal(sysWrite.response.errorCode, "owner_authority_required");
+
+  const sysPrivateRead = await caps.invokeCapability({ domain: "assistants", action: "list", args: {} }, systemAuth);
+  assert.equal(sysPrivateRead.response.ok, false);
+  assert.equal(sysPrivateRead.response.errorCode, "owner_authority_required");
+
+  const extPartAuth = resolveAssistantTurnAuthority({
+    occasion: "text",
+    senderRole: "owner",
+    isExternalPartition: true,
+    askFirst: false,
+    userQuery: "跨分区操作",
+    items: [],
+  });
+  assert.equal(extPartAuth.verifiedOwner, false);
+  assert.equal(extPartAuth.isExternal, true);
+  const extPartWrite = await caps.invokeCapability({ domain: "tasks", action: "create", args: { title: "越界任务" } }, extPartAuth);
+  assert.equal(extPartWrite.response.ok, false);
+  assert.equal(extPartWrite.response.errorCode, "owner_authority_required");
 });

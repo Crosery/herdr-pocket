@@ -66,7 +66,6 @@ const LOCAL_SAFE_EXACT_TOOLS = new Set([
   "subagent_spawn", "subagent_cancel", "subagent.spawn", "subagent.cancel",
   "assistant_service_restart", "assistant_service_stop", "assistant.service.restart", "assistant.service.stop",
   "confirm_action", "cancel_action", "set_ask_first",
-  "app_capabilities_invoke",
 ]);
 
 const OWNER_BOUND_DM_TOOLS = new Set(["reply_wechat", "reply_qq", "reply_feishu_dm"]);
@@ -287,6 +286,32 @@ export function classifyToolRisk(
       return { riskClass: "local_safe", reason: "主人当轮显式交还浏览器后的只读恢复脚本" };
     }
     return { riskClass: "high_risk_write", reason: "浏览器脚本执行（browser_run）属于高风险写/脚本能力，必须通过系统层审批" };
+  }
+  if (cleanName === "app_capabilities_invoke") {
+    const dom = typeof sanitizedArgs.domain === "string" ? sanitizedArgs.domain.trim().toLowerCase() : "";
+    const act = typeof sanitizedArgs.action === "string" ? sanitizedArgs.action.trim().toLowerCase() : "";
+    const inner =
+      sanitizedArgs.args && typeof sanitizedArgs.args === "object" && !Array.isArray(sanitizedArgs.args)
+        ? (sanitizedArgs.args as Record<string, unknown>)
+        : {};
+    if (inner.untrustedScript === true || inner.outsideWorkspace === true || inner.externalThirdParty === true) {
+      return { riskClass: "high_risk_write", reason: "能力调用参数涉及未信任脚本、工作区外执行或第三方外部写操作，必须系统层审批" };
+    }
+    if (dom === "feishu" && act === "send_text") {
+      const threadId = typeof inner.threadId === "string" ? inner.threadId.trim() : "";
+      const chatType = typeof inner.chatType === "string" ? inner.chatType.trim().toLowerCase() : "";
+      if (chatType === "group" || chatType === "thread" || GROUP_THREAD_ID_RE.test(threadId) || Boolean(threadId)) {
+        return {
+          riskClass: "high_risk_write",
+          reason: "通过飞书向外部群聊、话题或指定联系人发送消息属于高风险外发操作，必须先经系统层人工审批",
+        };
+      }
+      return { riskClass: "local_safe", reason: "向已配对机主本人飞书私聊发送纯文本消息" };
+    }
+    if (collectStrings(inner).some((s) => DESTRUCTIVE_SHELL_RE.test(s))) {
+      return { riskClass: "high_risk_write", reason: "能力调用参数包含破坏性命令，必须系统层审批" };
+    }
+    return { riskClass: "local_safe", reason: "受控软件能力调用（由 Risk-Tiered Owner Authority 与参数校验守卫执行）" };
   }
   if (LOCAL_SAFE_EXACT_TOOLS.has(cleanName)) {
     return { riskClass: "local_safe", reason: "受控本地操作或主人对话指令，按常规策略执行" };

@@ -51,6 +51,7 @@ export interface CapabilityCallerContext {
   readonly isExternal: boolean;
   readonly isSyntheticWake?: boolean;
   readonly askFirst: boolean;
+  readonly humanApproved?: boolean;
   readonly actor?: string;
   readonly userQuery?: string;
   readonly approvedActionId?: string;
@@ -66,7 +67,8 @@ export interface CapabilityAuthorityDecision {
     | "owner_authority_required"
     | "synthetic_wake_write_blocked"
     | "untrusted_injection_blocked"
-    | "explicit_readonly_query_blocked";
+    | "explicit_readonly_query_blocked"
+    | "confirmation_required";
   readonly reason: string;
 }
 
@@ -162,6 +164,7 @@ export interface AppCapabilityServices {
     threadId?: string;
     chatType?: "dm" | "group" | "thread" | "system";
     connectorId?: string;
+    humanConfirmed?: boolean;
   }) => Promise<{ ok: boolean; externalMessageId?: string; error?: string }>;
   readonly onAudit?: (entry: CapabilityAuditEntry) => void;
 }

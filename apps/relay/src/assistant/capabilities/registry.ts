@@ -575,11 +575,12 @@ export class AppCapabilityRegistry {
     promptIndex: string;
     execute: (name: string, input: Record<string, unknown>, signal?: AbortSignal) => Promise<{ out: string; step: string }>;
   } {
+    const phoneCaller: CapabilityCallerContext = { ...caller, humanApproved: false };
     return {
       tools: [...APP_CAPABILITY_TOOL_DEFS],
       promptIndex: this.buildCompactPromptIndex(),
       execute: async (name, input, signal) => {
-        const res = await this.executeTool(name, input, caller, { signal });
+        const res = await this.executeTool(name, input, phoneCaller, { signal });
         return res ?? { out: JSON.stringify({ ok: false, error: `unsupported capability tool ${name}` }), step: "能力调用失败" };
       },
     };

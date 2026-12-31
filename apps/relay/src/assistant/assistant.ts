@@ -554,7 +554,7 @@ interface Turn {
   replyTurnId?: string;
   ownerDelivery?: OwnerDeliveryIntent;
   inboundText?: string;
-  senderRole?: "owner" | "external" | "system";
+  senderRole?: "owner" | "external" | "system"; isExternalPartition?: boolean;
   occasion: Occasion;
   facts: RunFacts;
   /** Agents held once for a look before acting on them at once (readFirst). */
@@ -954,7 +954,7 @@ export class Assistant {
       getSettings: () => this.settings(), updateSettings: (patch, by) => this.updateSettings(patch as Parameters<Assistant["updateSettings"]>[0], by),
       getEnabledPlugins: () => this.pluginMap(), getTeaSourceSummary: () => this.opts.getTeaSourceSummary?.() ?? null,
       broadcastWorkspaceRow: (row) => { const v = (row as { version?: number } | null)?.version; if (typeof v === "number") this.host.toViewers({ type: "assistant_workspace", version: v }); },
-      sendOutboundFeishu: async (o) => { const r = await this.outboundGateway.sendChannelReply({ targetChannel: "feishu", text: o.text, ...(o.threadId ? { threadId: o.threadId } : {}), chatType: o.chatType === "group" ? "group" : "dm", confirmed: true }); return { ok: r.status === "sent", error: r.reason }; },
+      sendOutboundFeishu: async (o) => { const r = await this.outboundGateway.sendChannelReply({ targetChannel: "feishu", text: o.text, ...(o.threadId ? { threadId: o.threadId } : {}), chatType: o.chatType === "group" ? "group" : "dm", confirmed: o.humanConfirmed === true }); return { ok: r.status === "sent", error: r.reason }; },
       onAudit: (e) => this.event({ kind: "assistant.capability", level: e.allowed ? "info" : "warn", msg: `${e.domain}.${e.action} (${e.decisionCode})`, data: { auditId: e.auditId, channel: e.channel, ok: e.ok } }),
     });
     this.memoStore.bindGenerationResolver((aid) => (aid.toLowerCase() === "main" ? null : (this.projectBots.store.collaboration.generation(aid) ?? null)), (aid, ex) => this.projectBots.store.hasRetiredGeneration(aid, ex));
@@ -4080,7 +4080,7 @@ export class Assistant {
       replyTurnId: opts.draftItemId ?? newId("reply"),
       ownerDelivery: opts.ownerDelivery,
       ...(opts.inboundText ? { inboundText: opts.inboundText } : {}),
-      ...(opts.senderRole ? { senderRole: opts.senderRole } : {}),
+      ...(opts.senderRole ? { senderRole: opts.senderRole } : {}), isExternalPartition: Boolean(opts.partitionBoundary && !resolveChannelIsolationPolicy(opts.partitionBoundary.partitionKey).allowPersonalMemories),
       occasion: opts.occasion,
       facts: newFacts(),
       sourceContext: withActiveProject(opts.sourceContext, !opts.origin && !isBackgroundTask ? this.projectBots.store.getActiveProjectId() : null),
@@ -6821,8 +6821,8 @@ export class Assistant {
         return executeChannelReply(name, input, turn, this.outboundGateway, this.opts.onSocialActivity, this.pluginRuntime);
       default: {
         const turnAuthority = resolveAssistantTurnAuthority({
-          occasion: turn.occasion, origin: turn.origin, senderRole: turn.senderRole,
-          isBackgroundTask: turn.isBackgroundTask, userQuery: turn.userQuery, askFirst: !this.direct(turn), items: this.items,
+          occasion: turn.occasion, origin: turn.origin, senderRole: turn.senderRole, isExternalPartition: turn.isExternalPartition,
+          isBackgroundTask: turn.isBackgroundTask, userQuery: turn.userQuery, askFirst: !this.direct(turn), humanApproved: safetyCheck.decision.allowed && safetyCheck.decision.riskClass === "high_risk_write", items: this.items,
         });
         if (APP_CAPABILITY_TOOL_NAMES.has(name)) {
           const capRes = await this.capabilities.executeTool(name, input, turnAuthority, { signal: turn.signal });

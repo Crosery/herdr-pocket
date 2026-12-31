@@ -145,6 +145,14 @@ export function evaluateCapabilityAuthority(
     };
   }
 
+  if (caller.askFirst === true && caller.humanApproved !== true) {
+    return {
+      allowed: false,
+      code: "confirmation_required",
+      reason: "当前已开启「动手前先问」，写或删除操作需经机主明确确认后方可执行。",
+    };
+  }
+
   return {
     allowed: true,
     code: "allowed_owner_write",
