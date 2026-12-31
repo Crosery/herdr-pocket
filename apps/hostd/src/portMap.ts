@@ -284,7 +284,7 @@ export class RouterPortMapper {
   private stopped = false;
 
   constructor(opts: RouterPortMapperOptions) { this.opts = opts; }
-  async start(): Promise<PortMapStatus> { this.stopped = false; await this.mapOnce(); this.scheduleRenewal(); return this.getStatus(); }
+  async start(): Promise<PortMapStatus> { this.stopped = false; await this.mapOnce(); if (!this.stopped) this.scheduleRenewal(); return this.getStatus(); }
   getMappedEndpoints(): DirectEndpoint[] { return this.active && isValidDirectPort(this.active.externalTcpPort) ? [{ host: this.active.externalIp, port: this.active.externalTcpPort, kind: "mapped_public" }] : []; }
   getMappedUdpEndpoint(): DirectUdpEndpoint | null { return this.active?.externalUdpPort && isValidDirectPort(this.active.externalUdpPort) ? { host: this.active.externalIp, port: this.active.externalUdpPort } : null; }
   getStatus(): PortMapStatus {
@@ -332,14 +332,16 @@ export class RouterPortMapper {
     const detected = this.opts.gatewayIp
       ? { gateway: this.opts.gatewayIp, localIp: this.opts.localIp ?? subnets[0]?.address ?? "127.0.0.1" }
       : await detectDefaultLanGateway(subnets);
+    if (this.stopped) return;
     if (!detected) { this.lastError = "no RFC1918 LAN gateway detected"; return; }
     if (!isRfc1918PrivateIpv4(detected.gateway) && !(this.opts.allowTestLoopback && isLoopbackDirectHost(detected.gateway))) {
       this.lastError = "rejected non-RFC1918 gateway"; return;
     }
     const lease = Math.max(MIN_PORTMAP_LEASE_SECS, Math.floor(this.opts.leaseSecs ?? DIRECT_PORTMAP_LEASE_SECS));
     const mapped = (await this.tryNatPmp(detected.gateway, detected.localIp, lease))
-      ?? (await this.tryPcp(detected.gateway, detected.localIp, lease))
-      ?? (await this.tryUpnp(detected.gateway, detected.localIp, lease, subnets));
+      ?? (this.stopped ? null : await this.tryPcp(detected.gateway, detected.localIp, lease))
+      ?? (this.stopped ? null : await this.tryUpnp(detected.gateway, detected.localIp, lease, subnets));
+    if (this.stopped) return;
     if (mapped) {
       this.active = mapped; this.renewedAt = Date.now(); this.lastError = null;
       this.opts.log?.(`port-map(${mapped.protocol}): mapped tcp:${mapped.externalTcpPort}${mapped.externalUdpPort ? ` udp:${mapped.externalUdpPort}` : ""}`);

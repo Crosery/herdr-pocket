@@ -336,14 +336,20 @@ export function summarizeMobileBotDirectTopics(
     }
     const msgs = messagesByRoom?.[room.roomId] ?? [];
     const latestReplySeqByQuestion = new Map<string, number>();
+    let latestAnsweredSeq = -1;
     for (const m of msgs) {
       if (m.roomId && m.roomId !== room.roomId) continue;
       if (m.botId && m.botId !== cleanId) continue;
-      if (m.role !== "user" && m.replyToMessageId && typeof m.sequence === "number") {
-        latestReplySeqByQuestion.set(
-          m.replyToMessageId,
-          Math.max(m.sequence, latestReplySeqByQuestion.get(m.replyToMessageId) ?? 0),
-        );
+      if (m.role !== "user" && typeof m.sequence === "number") {
+        if (m.replyToMessageId) {
+          latestReplySeqByQuestion.set(
+            m.replyToMessageId,
+            Math.max(m.sequence, latestReplySeqByQuestion.get(m.replyToMessageId) ?? 0),
+          );
+        }
+        if (m.role === "bot" && (m.runStatus === "answered" || (!m.runStatus && m.sequence > latestAnsweredSeq))) {
+          latestAnsweredSeq = Math.max(latestAnsweredSeq, m.sequence);
+        }
       }
     }
     let roomFailures = 0;
@@ -355,6 +361,7 @@ export function summarizeMobileBotDirectTopics(
       if (m.role !== "system" || (m.runStatus !== "failed" && m.runStatus !== "unverified")) continue;
       const seq = typeof m.sequence === "number" ? m.sequence : 0;
       if (m.replyToMessageId && (latestReplySeqByQuestion.get(m.replyToMessageId) ?? seq) > seq) continue;
+      if (latestAnsweredSeq > seq) continue;
       roomFailures += 1;
       if (seq >= latestFailSeq) {
         latestFailSeq = seq;

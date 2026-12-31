@@ -155,7 +155,7 @@ async function main(): Promise<void> {
   const host = await until("the Windows computer is online on the relay", async () => (await http("/v1/devices", { token })).devices.find((d: any) => d.name === "win-ci" && d.online), {
     ms: 60_000,
   });
-  check(host.platform === "win32", "it reports itself as Windows", JSON.stringify(host));
+  check(host.platform === "windows", "it reports itself as Windows", JSON.stringify(host));
 
   ws = new WebSocket(`ws://127.0.0.1:${PORT}/v1/ws`, { headers: { Authorization: `Bearer ${token}` } });
   const pending = new Map<string, (f: any) => void>();

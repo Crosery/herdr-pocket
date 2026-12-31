@@ -33,9 +33,9 @@ const recent = (a: Agent) => a.statusSince ?? a.updatedAt;
 const byRecent = (x: Agent, y: Agent) => recent(y) - recent(x);
 
 const PLATFORM_ICON: Record<string, "apple" | "linux" | "microsoft-windows" | "laptop"> = {
-  darwin: "apple",
+  darwin: "apple", macos: "apple",
   linux: "linux",
-  win32: "microsoft-windows",
+  win32: "microsoft-windows", windows: "microsoft-windows",
 };
 
 type V3TaskRowProps = {

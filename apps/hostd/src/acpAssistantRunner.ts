@@ -1,4 +1,4 @@
-import { canSkipBrokenFallbackFailure, completedSessionRecord, Failure, reasonOf, recoveryReason, resolveExhaustedFallbackReason, resumeFailure, rpcFailure, savedSessionLease, withRecoveryContext, type ResumeDiagnostic, type SavedSessionLease } from "./acpRecovery.ts";
+import { AcpMissingSessionTracker, canSkipBrokenFallbackFailure, completedSessionRecord, Failure, reasonOf, recoveryReason, resolveExhaustedFallbackReason, resumeFailure, rpcFailure, savedSessionLease, withRecoveryContext, type ResumeDiagnostic, type SavedSessionLease } from "./acpRecovery.ts";
 import { execFile, spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -2804,6 +2804,7 @@ export class AcpAssistantRunner {
   private readonly probeRunning = new Set<Promise<void>>();
   private readonly probeControllers = new Set<AbortController>();
   private readonly sessions = new Map<string, AcpSavedSession>();
+  private readonly missingSessions = new AcpMissingSessionTracker();
   private readonly cooling = new Map<string, { reason: AcpFailureReason; cooldownUntil: number }>();
   private readonly probes = new Map<string, Promise<AcpHarnessInfo>>();
   private readonly catalog = new Map<string, { info: AcpHarnessInfo; expires: number }>();
@@ -3069,6 +3070,7 @@ export class AcpAssistantRunner {
       this.absorbedByHarness.clear();
       this.probeThrottle.clear();
       this.cooling.clear();
+      this.missingSessions.clear();
     });
     return this.closing;
   }
@@ -3511,8 +3513,12 @@ export class AcpAssistantRunner {
       }
       try {
         await session.open(signal, sessionId, request.system);
+        if (sessionId) this.missingSessions.recordRestoreSuccess(harness, cwd, sessionId);
       } catch (error) {
-        if (error instanceof Failure && error.resume) this.deps.onResumeFailure?.(error.resume);
+        if (error instanceof Failure && error.resume) {
+          if (error.resume.issue === "missing") this.missingSessions.recordMissing(harness, cwd, sessionId, this.now(), !request.sessionId);
+          this.deps.onResumeFailure?.(error.resume);
+        }
         throw error;
       }
       if (signal.aborted) throw new Failure("cancelled");
@@ -3623,16 +3629,12 @@ export class AcpAssistantRunner {
           const candidateSavedKey = savedKey({ cwd, sessionKey: request.sessionKey, harness: candidate.harness });
           const lease = this.savedLease(candidateSavedKey);
           const existingSaved = !explicitSessionId ? lease.check() : undefined;
+          const warmLoaded = Boolean(existingSaved && slot.session && !slot.session.closed && slot.session.harness === candidate.harness && slot.session.sessionId === existingSaved.sessionId);
+          const skipKnownMissing = Boolean(existingSaved && !warmLoaded && this.missingSessions.shouldSkipAutoRestore(candidate.harness, cwd, existingSaved.sessionId, this.now()));
           const sessionBudget = resolveAcpSessionBudget(request.sessionKey, this.limits);
-          const budgetExceeded =
-            Boolean(existingSaved) &&
-            ((existingSaved!.approxBytes ?? 0) >= sessionBudget.maxBytes ||
-              (existingSaved!.imageCount ?? 0) >= sessionBudget.maxImages ||
-              (existingSaved!.turnCount ?? 0) >= sessionBudget.maxTurns);
-          let shouldRotate = !explicitSessionId && (request.forceNewSession === true || budgetExceeded);
-          let sessionRotationReason = shouldRotate
-            ? (request.forceNewSession === true ? "relay_handoff" : "session_budget_exceeded")
-            : undefined;
+          const budgetExceeded = Boolean(existingSaved) && ((existingSaved!.approxBytes ?? 0) >= sessionBudget.maxBytes || (existingSaved!.imageCount ?? 0) >= sessionBudget.maxImages || (existingSaved!.turnCount ?? 0) >= sessionBudget.maxTurns);
+          let shouldRotate = !explicitSessionId && (request.forceNewSession === true || budgetExceeded || skipKnownMissing);
+          let sessionRotationReason = shouldRotate ? (request.forceNewSession === true ? "relay_handoff" : skipKnownMissing ? "saved_session_missing" : "session_budget_exceeded") : undefined;
           if (shouldRotate) {
             if (slot.session) {
               await slot.session.close();

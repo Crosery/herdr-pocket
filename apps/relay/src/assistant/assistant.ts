@@ -11,6 +11,7 @@
  * the person confirms it. Voice calls never wait for a confirmation.
  */
 import { createHash, randomUUID } from "node:crypto";
+import { normalizeAgentRelativeFilePath } from "./agentFilePath.ts";
 import {
   ACP_CANCEL_RPC_TIMEOUT_MS,
   ACP_ZERO_STATE_CACHE_TTL_MS,
@@ -5585,7 +5586,8 @@ export class Assistant {
         const hidden = input.hidden === true;
         if (typeof input.agent === "string" && input.agent.trim()) {
           const a = this.resolveAgent(input.agent);
-          const r = await this.host.call(a.deviceId, "files.list", { agent: a.key, ...(path ? { path } : {}), hidden, limit }, 15_000);
+          const relPath = normalizeAgentRelativeFilePath(path, a.cwd, { omitRoot: true });
+          const r = await this.host.call(a.deviceId, "files.list", { agent: a.key, ...(relPath ? { path: relPath } : {}), hidden, limit }, 15_000);
           turn.outreach?.observe(r.entries[0]?.path);
           const lines = r.entries.slice(0, limit).map((e) => `${e.kind === "dir" ? "dir " : "file"} ${e.path}${e.size !== undefined ? ` (${e.size}B)` : ""}`);
           return {
@@ -5615,7 +5617,8 @@ export class Assistant {
         let label = path;
         if (typeof input.agent === "string" && input.agent.trim()) {
           const a = this.resolveAgent(input.agent);
-          r = await this.host.call(a.deviceId, "files.read", { agent: a.key, path, offset, maxBytes }, 15_000);
+          const relPath = normalizeAgentRelativeFilePath(path, a.cwd) ?? path;
+          r = await this.host.call(a.deviceId, "files.read", { agent: a.key, path: relPath, offset, maxBytes }, 15_000);
           label = `${titleOf(a)}/${r.path}`;
         } else {
           const id = this.resolveTurnDevice(input.device, turn, cwd ?? path);

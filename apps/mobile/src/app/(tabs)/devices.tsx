@@ -62,12 +62,15 @@ import { fonts, radius, space } from "../../theme/tokens";
 
 const PLATFORM_ICON: Record<string, "apple" | "linux" | "microsoft-windows" | "cellphone" | "laptop" | "android"> = {
   darwin: "apple",
+  macos: "apple",
   linux: "linux",
   win32: "microsoft-windows",
+  windows: "microsoft-windows",
   ios: "cellphone",
   android: "android",
+  harmony: "cellphone",
 };
-const PLATFORM_LABEL: Record<string, string> = { darwin: "macOS", linux: "Linux", win32: "Windows", ios: "iOS", android: "Android" };
+const PLATFORM_LABEL: Record<string, string> = { darwin: "macOS", macos: "macOS", linux: "Linux", win32: "Windows", windows: "Windows", ios: "iOS", android: "Android", harmony: "HarmonyOS", web: "Web" };
 
 interface HostMetricsPreview {
   metrics: HostMetrics | null;

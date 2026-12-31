@@ -129,6 +129,15 @@ export function registerLiveMobileRoot(binding: LiveMobileRootBinding): void {
   if (activeRootBinding && binding.generation < activeRootBinding.generation) {
     return;
   }
+  if (
+    activeRootBinding &&
+    activeRootBinding.generation === binding.generation &&
+    activeRootBinding.router === binding.router &&
+    activeRootBinding.rootNav === binding.rootNav &&
+    activeRootBinding.rootStateKey === binding.rootStateKey
+  ) {
+    return;
+  }
   activeRootBinding = binding;
   notifyRootRegistryListeners();
 }

@@ -126,6 +126,7 @@ export async function probeLoopbackBridgeHolder(
       headers: { Authorization: `Bearer ${record.token}` },
       signal: AbortSignal.timeout(timeoutMs),
     });
+    void res.body?.cancel?.().catch(() => {});
     if (res.status === 200 || res.status === 404) return "reachable";
     return "refused";
   } catch (err) {

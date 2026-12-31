@@ -413,39 +413,63 @@ export const DualLayerLivingAvatar = memo(function DualLayerLivingAvatar({
   const fadeValRef = useRef<InstanceType<typeof ReactNative.Animated.Value> | null>(null);
   if (!fadeValRef.current && hasAnimMembers(RNAnim)) fadeValRef.current = new RNAnim.Value(0);
 
+  const latestPropsRef = useRef({ layerKey, source, children, onReady });
+  latestPropsRef.current = { layerKey, source, children, onReady };
+  const incomingRef = useRef<AvatarLayerRecord | null>(null);
+  incomingRef.current = incoming;
+
   const latestSameKeyNode = established.key === layerKey ? children : established.node;
   const latestSameKeySource = established.key === layerKey ? source : established.source;
+  const incomingKey = incoming?.key ?? null;
 
   useEffect(() => {
+    const latest = latestPropsRef.current;
     if (layerKey === established.key) {
-      if (incoming !== null) { setIncoming(null); setIncomingReady(false); }
+      if (incomingRef.current !== null) {
+        setIncoming(null);
+        setIncomingReady(false);
+      }
       return;
     }
     if (reducedMotion || !hasAnimMembers(RNAnim) || typeof RNAnim.timing !== "function") {
-      setEstablished({ key: layerKey, source, node: children });
+      setEstablished({ key: layerKey, source: latest.source, node: latest.children });
       setIncoming(null);
       setIncomingReady(false);
-      onReady?.();
+      latest.onReady?.();
       return;
     }
+    if (incomingRef.current?.key === layerKey) return;
     fadeValRef.current?.setValue(0);
-    setIncoming({ key: layerKey, source, node: children });
-    setIncomingReady(source === undefined);
-  }, [RNAnim, children, established.key, incoming, layerKey, onReady, reducedMotion, source]);
+    setIncoming({ key: layerKey, source: latest.source, node: latest.children });
+    setIncomingReady(latest.source === undefined);
+  }, [RNAnim, established.key, layerKey, reducedMotion]);
 
   useEffect(() => {
-    if (!incoming || !incomingReady || !RNAnim || !fadeValRef.current) return;
+    if (!incomingKey || !incomingReady || !RNAnim || !fadeValRef.current) return;
     let alive = true;
+    let finished = false;
     const anim = RNAnim.timing(fadeValRef.current, { toValue: 1, duration: AVATAR_CROSSFADE_DURATION_MS, useNativeDriver: true });
     anim.start(() => {
+      finished = true;
       if (!alive) return;
-      setEstablished(incoming);
+      const settled = incomingRef.current;
+      const latest = latestPropsRef.current;
+      if (settled && settled.key === incomingKey) {
+        setEstablished({
+          key: settled.key,
+          source: settled.key === latest.layerKey ? latest.source : settled.source,
+          node: settled.key === latest.layerKey ? latest.children : settled.node,
+        });
+      }
       setIncoming(null);
       setIncomingReady(false);
-      onReady?.();
+      latest.onReady?.();
     });
-    return () => { alive = false; anim.stop?.(); };
-  }, [RNAnim, incoming, incomingReady, onReady]);
+    return () => {
+      alive = false;
+      if (!finished) anim.stop?.();
+    };
+  }, [RNAnim, incomingKey, incomingReady]);
 
   const handleIncomingImageLoad = useCallback(() => setIncomingReady(true), []);
   const layerFill = { width: size, height: size, borderRadius: size / 2, overflow: "hidden" as const };
@@ -457,17 +481,20 @@ export const DualLayerLivingAvatar = memo(function DualLayerLivingAvatar({
       ? <RNImage source={layerSource as never} resizeMode="cover" fadeDuration={0} onLoad={onLoad} style={layerFill} />
       : (layerNode ?? null);
 
+  const incomingSource = incoming && incoming.key === layerKey ? source : incoming?.source;
+  const incomingNode = incoming && incoming.key === layerKey ? children : incoming?.node;
+
   return (
     <View testID={testID} style={{ width: size, height: size, borderRadius: size / 2, borderWidth: 0, overflow: "hidden", alignItems: "center", justifyContent: "center" }}>
       <View testID={`${testID}-established`} style={layerFill}>{renderLayerContent(latestSameKeySource, latestSameKeyNode)}</View>
       {incoming ? (
         AnimView && fadeValRef.current ? (
           <AnimView testID={`${testID}-incoming`} style={[absFill, layerFill, { opacity: fadeValRef.current }]}>
-            {renderLayerContent(incoming.source, incoming.node, handleIncomingImageLoad)}
+            {renderLayerContent(incomingSource, incomingNode, handleIncomingImageLoad)}
           </AnimView>
         ) : (
           <View testID={`${testID}-incoming`} style={[absFill, layerFill]}>
-            {renderLayerContent(incoming.source, incoming.node, handleIncomingImageLoad)}
+            {renderLayerContent(incomingSource, incomingNode, handleIncomingImageLoad)}
           </View>
         )
       ) : null}

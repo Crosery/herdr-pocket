@@ -197,3 +197,76 @@ export function savedSessionLease(
 }
 
 export type SavedSessionLease = ReturnType<typeof savedSessionLease>;
+
+export const ACP_MISSING_SESSION_TTL_MS = 30 * 60_000;
+export const ACP_EPHEMERAL_HARNESS_MISS_THRESHOLD = 2;
+const ACP_MISSING_SESSION_MAX_ENTRIES = 256;
+
+/**
+ * Bounded short-term negative cache for ACP `session/load` / `session/resume` `missing` (-32603/-32002)
+ * receipts. Prevents repeated doomed `session/load` probes against:
+ *  1) an exact `(harness, cwd, sessionId)` already proven missing, and
+ *  2) a `(harness, cwd)` pair whose saved sessions repeatedly vanish across cold subprocess restarts
+ *     (ephemeral in-memory ACP backends), while never affecting warm in-memory slot reuse or explicit `sessionId` calls.
+ */
+export class AcpMissingSessionTracker {
+  private readonly missingIds = new Map<string, number>();
+  private readonly harnessMisses = new Map<string, { count: number; lastAt: number; cooldownUntil: number }>();
+
+  private idKey(harness: string, cwd: string, sessionId: string): string {
+    return `${harness}\0${cwd}\0${sessionId}`;
+  }
+
+  private scopeKey(harness: string, cwd: string): string {
+    return `${harness}\0${cwd}`;
+  }
+
+  shouldSkipAutoRestore(harness: string, cwd: string, sessionId: string, now: number): boolean {
+    const idExp = this.missingIds.get(this.idKey(harness, cwd, sessionId));
+    if (idExp !== undefined) {
+      if (idExp > now) return true;
+      this.missingIds.delete(this.idKey(harness, cwd, sessionId));
+    }
+    const scope = this.harnessMisses.get(this.scopeKey(harness, cwd));
+    if (scope) {
+      if (scope.cooldownUntil > now) return true;
+      if (now - scope.lastAt > ACP_MISSING_SESSION_TTL_MS) this.harnessMisses.delete(this.scopeKey(harness, cwd));
+    }
+    return false;
+  }
+
+  recordMissing(harness: string, cwd: string, sessionId: string | undefined, now: number, autoRestore: boolean): void {
+    if (sessionId) {
+      const k = this.idKey(harness, cwd, sessionId);
+      this.missingIds.delete(k);
+      this.missingIds.set(k, now + ACP_MISSING_SESSION_TTL_MS);
+      while (this.missingIds.size > ACP_MISSING_SESSION_MAX_ENTRIES) {
+        const oldest = this.missingIds.keys().next().value;
+        if (oldest === undefined) break;
+        this.missingIds.delete(oldest);
+      }
+    }
+    if (!autoRestore) return;
+    const sk = this.scopeKey(harness, cwd);
+    const prev = this.harnessMisses.get(sk);
+    const freshCount = prev && now - prev.lastAt <= ACP_MISSING_SESSION_TTL_MS ? prev.count + 1 : 1;
+    const cooldownUntil = freshCount >= ACP_EPHEMERAL_HARNESS_MISS_THRESHOLD ? now + ACP_MISSING_SESSION_TTL_MS : 0;
+    this.harnessMisses.delete(sk);
+    this.harnessMisses.set(sk, { count: freshCount, lastAt: now, cooldownUntil });
+    while (this.harnessMisses.size > ACP_MISSING_SESSION_MAX_ENTRIES) {
+      const oldest = this.harnessMisses.keys().next().value;
+      if (oldest === undefined) break;
+      this.harnessMisses.delete(oldest);
+    }
+  }
+
+  recordRestoreSuccess(harness: string, cwd: string, sessionId: string): void {
+    this.missingIds.delete(this.idKey(harness, cwd, sessionId));
+    this.harnessMisses.delete(this.scopeKey(harness, cwd));
+  }
+
+  clear(): void {
+    this.missingIds.clear();
+    this.harnessMisses.clear();
+  }
+}
