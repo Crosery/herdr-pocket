@@ -263,7 +263,9 @@ export const ConnectionQuickPopover = memo(function ConnectionQuickPopover({
                   </button>
                   <span className={`cqp-route-pill via-${diag.via} mono num`}>
                     {diag.activeRouteLabel}
-                    {typeof diag.activeRttMs === "number" ? ` ${diag.activeRttMs}ms` : ""}
+                    {typeof diag.activeRttMs === "number"
+                      ? `${diag.activeRouteLabel.includes("NetBird") ? " · " : " "}${diag.activeRttMs}ms`
+                      : ""}
                   </span>
                   {diag.canTryDirect ? (
                     <button

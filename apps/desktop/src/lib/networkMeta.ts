@@ -1,3 +1,4 @@
+import { formatDirectMeshRouteLabel } from "@herdr-pocket/protocol";
 import type { DirectHostMeta } from "./store";
 
 export interface TransportBadgeInfo {
@@ -14,7 +15,7 @@ export interface LatencyQualityInfo {
   level: "good" | "warn" | "high" | "unknown";
 }
 
-/** Describes how this client currently reaches a host (local loopback, LAN/VPN/WebRTC P2P, or relay). */
+/** Describes how this client currently reaches a host (local loopback, LAN/NetBird/VPN/WebRTC P2P, or relay). */
 export function describeHostTransport(
   directAddr: string | undefined,
   meta: DirectHostMeta | undefined,
@@ -28,7 +29,8 @@ export function describeHostTransport(
       return { via: "direct", label: "局域网直连", shortLabel: "局域网", tone: "mint", addr: directAddr };
     }
     if (kind === "vpn-p2p") {
-      return { via: "direct", label: "VPN 直连", shortLabel: "VPN", tone: "mint", addr: directAddr };
+      const formatted = formatDirectMeshRouteLabel("vpn-p2p", meta?.meshProvider);
+      return { via: "direct", label: formatted.label, shortLabel: formatted.shortLabel, tone: "mint", addr: directAddr };
     }
     if (kind === "mapped-tcp-p2p") {
       return { via: "direct", label: "直连(路由器映射)", shortLabel: "映射直连", tone: "mint", addr: directAddr };

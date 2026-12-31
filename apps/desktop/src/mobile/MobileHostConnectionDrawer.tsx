@@ -39,6 +39,7 @@ export const MobileHostConnectionDrawer = memo(function MobileHostConnectionDraw
       relayLink: link,
       relayRttMs: rttMs,
       directKind: direct ? directMeta?.linkKind || "lan" : "relay",
+      meshProvider: directMeta?.meshProvider ?? null,
       directRttMs: directMeta?.rttMs ?? hostProbeRtt ?? null,
       directError: directMeta?.lastError ?? null,
     });

@@ -30,7 +30,8 @@ const TCP_PREWARM_CONNECT_TIMEOUT_MS: u64 = 1_500;
 const TCP_TUNNEL_RECONNECT_TIMEOUT_MS: u64 = 2_500;
 const TCP_IO_TIMEOUT_MS: u64 = 1_200;
 const TCP_TUNNEL_RACE_MS: u64 = 3_200;
-const HEDGED_DIAL_STAGGER_MS: u64 = 250;
+const HAPPY_EYEBALLS_FIRST_BATCH: usize = 4;
+const HEDGED_DIAL_STAGGER_MS: u64 = 50;
 const PREPARED_UDP_TTL_SECS: u64 = 30;
 const PREPARED_UDP_MAX_ENTRIES: usize = 16;
 const DEFAULT_DNS_RESOLVERS: [(Ipv4Addr, u16); 2] = [(Ipv4Addr::new(223, 5, 5, 5), 53), (Ipv4Addr::new(119, 29, 29, 29), 53)];
@@ -74,14 +75,18 @@ pub fn is_allowed_direct_v6(ip: Ipv6Addr) -> bool {
     if ip.to_ipv4_mapped().is_some() { return false; }
     ip.is_loopback() || is_global_unicast_v6(ip)
 }
+pub fn is_allowed_direct_v6_for_kind(ip: Ipv6Addr, kind: Option<&str>) -> bool {
+    if is_allowed_direct_v6(ip) { return true; }
+    kind == Some("vpn") && !ip.is_unspecified() && !ip.is_multicast() && !is_ipv6_link_local(ip) && ip.to_ipv4_mapped().is_none() && is_ipv6_ula(ip)
+}
 
 pub fn is_excluded_iface_name(name: &str) -> bool {
     let l = name.trim().to_ascii_lowercase();
     if l.is_empty() || (l.starts_with("ap") && l.len() > 2 && l[2..].chars().all(|c| c.is_ascii_digit())) { return true; }
     const EXCL: &[&str] = &[
         "lo", "utun", "tun", "tap", "bridge", "vmenet", "vmnet", "vboxnet", "docker", "br-", "virbr",
-        "cni", "flannel", "podman", "kube", "awdl", "llw", "anpi", "veth", "tailscale", "wg", "zt",
-        "ppp", "ipsec", "wsl", "vethernet", "loopback",
+        "cni", "flannel", "podman", "kube", "awdl", "llw", "anpi", "veth", "wt", "nb", "netbird",
+        "tailscale", "wg", "zt", "ppp", "ipsec", "wsl", "vethernet", "loopback",
     ];
     EXCL.iter().any(|p| l.starts_with(p))
 }
@@ -529,7 +534,7 @@ pub fn open_direct_tunnel_endpoints_blocking(endpoints: Vec<DirectEndpointInput>
         let Ok(ip) = cleaned.parse::<IpAddr>() else { continue };
         match ip {
             IpAddr::V4(v4) => { if is_fake_ip_v4(v4) || v4.is_link_local() || v4.is_unspecified() { continue; } }
-            IpAddr::V6(v6) => { if !is_allowed_direct_v6(v6) { continue; } }
+            IpAddr::V6(v6) => { if !is_allowed_direct_v6_for_kind(v6, ep.kind.as_deref()) { continue; } }
         }
         if !targets.iter().any(|(i, p, _)| *i == ip && *p == ep.port) { targets.push((ip, ep.port, ep.kind)); if targets.len() >= 8 { break; } }
     }
@@ -543,8 +548,8 @@ pub fn open_direct_tunnel_endpoints_blocking(endpoints: Vec<DirectEndpointInput>
     let spawn_candidate = |ip: IpAddr, port: u16, kind: Option<String>, tx_i: mpsc::Sender<Result<(IpAddr, u16, Option<String>, Option<PhysicalNic>, TcpStream), String>>| {
         let (want, cancel_i) = (expected_host_id.clone(), Arc::clone(&cancel));
         let use_nic = match ip {
-            IpAddr::V4(v4) if !v4.is_loopback() && !is_cgnat_v4(v4) && (kind.as_deref() == Some("mapped_public") || kind.as_deref() == Some("public") || !is_rfc1918_v4(v4)) => phys_nic.clone(),
-            IpAddr::V6(v6) if !v6.is_loopback() && is_global_unicast_v6(v6) => phys_nic.clone(),
+            IpAddr::V4(v4) if !v4.is_loopback() && !is_cgnat_v4(v4) && kind.as_deref() != Some("vpn") && (kind.as_deref() == Some("mapped_public") || kind.as_deref() == Some("public") || !is_rfc1918_v4(v4)) => phys_nic.clone(),
+            IpAddr::V6(v6) if !v6.is_loopback() && kind.as_deref() != Some("vpn") && is_global_unicast_v6(v6) => phys_nic.clone(),
             _ => None,
         };
         std::thread::spawn(move || {
@@ -559,12 +564,13 @@ pub fn open_direct_tunnel_endpoints_blocking(endpoints: Vec<DirectEndpointInput>
     };
     let (deadline, mut last_err, mut completed) = (Instant::now() + Duration::from_millis(TCP_TUNNEL_RACE_MS), String::from("direct HTTP probe timed out"), 0usize);
     let stagger = Duration::from_millis(HEDGED_DIAL_STAGGER_MS);
+    let first_batch = total.min(HAPPY_EYEBALLS_FIRST_BATCH);
+    while launched < first_batch {
+        let (ip, port, kind) = targets[launched].clone();
+        spawn_candidate(ip, port, kind, tx.clone());
+        launched += 1;
+    }
     while completed < total {
-        if launched < total {
-            let (ip, port, kind) = targets[launched].clone();
-            spawn_candidate(ip, port, kind, tx.clone());
-            launched += 1;
-        }
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() { break; }
         let wait = if launched < total { rem.min(stagger) } else { rem };
@@ -573,8 +579,24 @@ pub fn open_direct_tunnel_endpoints_blocking(endpoints: Vec<DirectEndpointInput>
                 cancel.store(true, Ordering::Release);
                 return Ok(DirectTunnelInfo { local_port: ensure_tunnel_listener(ip, port, stream, used_nic)?, remote_addr: ip.to_string(), remote_port: Some(port), endpoint_kind: kind });
             }
-            Ok(Err(e)) => { completed += 1; last_err = e; }
-            Err(mpsc::RecvTimeoutError::Timeout) => { if launched >= total { break; } }
+            Ok(Err(e)) => {
+                completed += 1;
+                last_err = e;
+                if launched < total {
+                    let (ip, port, kind) = targets[launched].clone();
+                    spawn_candidate(ip, port, kind, tx.clone());
+                    launched += 1;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if launched < total {
+                    let (ip, port, kind) = targets[launched].clone();
+                    spawn_candidate(ip, port, kind, tx.clone());
+                    launched += 1;
+                } else {
+                    break;
+                }
+            }
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }

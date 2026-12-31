@@ -6,9 +6,9 @@
 import { chacha20poly1305 } from "@noble/ciphers/chacha.js";
 import {
   DIRECT_FROM_PHONE, DIRECT_PATH, DirectCipher, classifyDirectRouteKind, computeInteractiveRttThresholdMs,
-  decodeBinaryPortalStreamFrame, detectWebRtcProxyHairpin, evaluatePortalWebRtcEligibility, formatDirectRouteLabel,
-  isProxyHairpinEvictReason, portalFrameAckBudgetMs, sanitizeDirectEndpoints, utf8Decode,
-  type DirectAead, type DirectEndpoint, type DirectOffer, type DirectTransportRouteKind,
+  decodeBinaryPortalStreamFrame, detectWebRtcProxyHairpin, evaluatePortalWebRtcEligibility, formatDirectMeshRouteLabel,
+  formatDirectRouteLabel, isProxyHairpinEvictReason, portalFrameAckBudgetMs, sanitizeDirectEndpoints, utf8Decode,
+  type DirectAead, type DirectEndpoint, type DirectMeshProvider, type DirectOffer, type DirectTransportRouteKind,
   type RpcError, type RpcMethod, type StreamKind, type TransportTraffic,
   type WebRtcProxyHairpinReason, type WebRtcProxyHairpinVerdict,
 } from "@herdr-pocket/protocol";
@@ -16,6 +16,7 @@ import type { MobileRtc, MobileRtcIceStats } from "./mobileRtc";
 import { runMobileWebRtcBurstProbe, type MobileRtcGetFileOptions, type MobileRtcGetFileRequest, type MobileRtcGetFileResult, type MobileRtcPutFileOptions, type MobileRtcPutFileSource } from "./mobileRtcFileTransfer.ts";
 import { decodeMobileRelayBinaryPackets } from "./mobileRelayBinaryPortal.ts";
 import { shouldDeferMobileWsLongRpcEviction } from "./mobilePortalFastStart.ts";
+import { resolveMobileDirectKeepaliveConfig, resolveMobileMeshProviderFromOffer } from "./mobileNetbirdP2p.ts";
 const fmtMsOrNa = (v: number | null | undefined): string => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? `${Math.round(v)}ms` : "n/a");
 import { buildMobileDirectDialQueue, computeMobileNetworkFingerprint, createMobileLanGraceLatch, detectMobileNetworkTopology, enforceMobileRoutePreferenceOnActiveLink, evictMobileDirectLinkForBypass, mobileRouteKey, mobileRouteMemory, registerActiveMobileDirectLink, unregisterActiveMobileDirectLink } from "./routeMemory.ts";
 export { enforceMobileRoutePreferenceOnActiveLink, evictMobileDirectLinkForBypass };
@@ -279,10 +280,14 @@ export function directRpcTimeoutVerdict(i: DirectRpcTimeoutInput): "extend_wake_
   return "timeout";
 }
 
-export function classifyDirectAddr(addr: string, endpointKind?: string | null): { kind: DirectTransportRouteKind; label: string } {
+export function classifyDirectAddr(
+  addr: string,
+  endpointKind?: string | null,
+  meshProvider?: DirectMeshProvider | null,
+): { kind: DirectTransportRouteKind; label: string } {
   const kind = classifyDirectRouteKind(addr, { endpointKind });
   if (kind === "local") return { kind, label: "本机直连" };
-  if (kind === "vpn-p2p") return { kind, label: "Tailscale 直连" };
+  if (kind === "vpn-p2p") return { kind, label: meshProvider === "netbird" ? formatDirectMeshRouteLabel("vpn-p2p", "netbird").label : "Tailscale 直连" };
   if (kind === "lan-p2p") return { kind, label: "局域网直连" };
   return { kind, label: formatDirectRouteLabel(kind).label };
 }
@@ -325,6 +330,7 @@ export class DirectLink {
   private readonly cipher?: DirectCipher;
   private readonly rtc?: MobileRtc;
   readonly kind: DirectTransportRouteKind;
+  readonly meshProvider?: DirectMeshProvider;
   private handlers: DirectHandlers;
   private pending = new Map<
     string,
@@ -367,9 +373,11 @@ export class DirectLink {
   private consecutiveTimeouts = 0;
   private closed = false;
 
-  private constructor(to: string, handlers: DirectHandlers, transport: {addr: string; port: number; endpointKind?: string; ws: WebSocket; cipher: DirectCipher} | {rtc: MobileRtc}) {
+  private constructor(to: string, handlers: DirectHandlers, transport: {addr: string; port: number; endpointKind?: string; meshProvider?: DirectMeshProvider; ws: WebSocket; cipher: DirectCipher} | {rtc: MobileRtc}) {
     this.to = to;
     this.handlers = handlers;
+    this.kind = "rtc" in transport ? "webrtc-p2p" : classifyDirectAddr(transport.addr, transport.endpointKind, transport.meshProvider).kind;
+    if (!("rtc" in transport)) this.meshProvider = transport.meshProvider;
     registerActiveMobileDirectLink(to, this);
     this.restartPing();
     this.initPingTimer = setTimeout(() => {
@@ -377,7 +385,6 @@ export class DirectLink {
       this.ping();
     }, MOBILE_DIRECT_INIT_PING_DELAY_MS);
     if ("rtc" in transport) {
-      this.kind = "webrtc-p2p";
       this.addr = "WebRTC";
       this.port = 0;
       this.rtc = transport.rtc;
@@ -385,8 +392,7 @@ export class DirectLink {
       this.rtc.onClose = () => this.close();
       return;
     }
-    const {addr, port, endpointKind, ws, cipher} = transport;
-    this.kind = classifyDirectAddr(addr, endpointKind).kind;
+    const {addr, port, ws, cipher} = transport;
     this.addr = addr;
     this.port = port;
     this.ws = ws;
@@ -678,7 +684,7 @@ export class DirectLink {
     const { queue: dialQueue, firstBatchLanCount } = buildMobileDirectDialQueue(endpoints, routePref);
     const dialStartedAt = Date.now();
     return new Promise((resolve, reject) => {
-      type MobileDialWin = { addr: string; port: number; endpointKind: DirectEndpoint["kind"]; ws: WebSocket; cipher: DirectCipher };
+      type MobileDialWin = { addr: string; port: number; endpointKind: DirectEndpoint["kind"]; meshProvider?: DirectMeshProvider; ws: WebSocket; cipher: DirectCipher };
       let left = dialQueue.length, done = false;
       const tries: WebSocket[] = [], staggerTimers: Array<ReturnType<typeof setTimeout>> = [];
       const closeSilently = (w: WebSocket) => { w.onopen = w.onmessage = w.onerror = w.onclose = null; try { w.close(); } catch { /* ignore */ } };
@@ -718,7 +724,7 @@ export class DirectLink {
           if (f?.type === "welcome" && f.device !== to) { finish(); for (const w of tries) closeSilently(w); return reject(new DirectError("forbidden", "对方不是这台电脑")); }
           if (f?.type !== "welcome") return fail("对方不是这台电脑");
           settledOne = true; ws.onopen = ws.onmessage = null;
-          const cand: MobileDialWin = { addr, port: epPort, endpointKind: ep.kind, ws, cipher };
+          const cand: MobileDialWin = { addr, port: epPort, endpointKind: ep.kind, meshProvider: ep.meshProvider ?? resolveMobileMeshProviderFromOffer(offer, addr, ep.kind), ws, cipher };
           const onDrop = () => { if (!done && latch.onDeferredDropped(cand, commitWin, (l) => closeSilently(l.ws))) { mobileRouteMemory.recordFailure(to, fingerprint, mobileRouteKey(ep)); give("连不上"); } };
           ws.onerror = onDrop; ws.onclose = onDrop;
           const outcome = latch.onCandidateWon(lane, cand, commitWin, (l) => closeSilently(l.ws));
@@ -845,7 +851,8 @@ export class DirectLink {
   private restartPing() {
     clearInterval(this.pingTimer);
     if (this.suspended || this.closed) return;
-    this.pingTimer = setInterval(() => this.ping(), this.rtcStreams.size ? ACTIVE_RTC_PROBE_MS : PING_EVERY_MS);
+    const { pingIntervalMs } = resolveMobileDirectKeepaliveConfig(this.kind, this.rtcStreams.size > 0);
+    this.pingTimer = setInterval(() => this.ping(), pingIntervalMs);
   }
 
   setSuspended(value: boolean) {
@@ -874,7 +881,7 @@ export class DirectLink {
     if (this.suspended || this.closed || this.pongTimer) return;
     const now = Date.now();
     this.lastPingSentAt = now;
-    const wait = this.rtcStreams.size ? ACTIVE_RTC_PROBE_MS : PONG_WAIT_MS;
+    const { pongWaitMs: wait } = resolveMobileDirectKeepaliveConfig(this.kind, this.rtcStreams.size > 0);
     this.pongTimer = setTimeout(() => {
       this.pongTimer = null;
       if (this.closed) return;

@@ -28,10 +28,26 @@ export const DIRECT_FIRST_BATCH_LAN_QUOTA = 2;
 export const DIRECT_FIRST_BATCH_VPN_QUOTA = 2;
 /** Brief grace (ms) favoring an in-flight healthy LAN racer over a concurrently racing VPN winner in `auto` mode. */
 export const DIRECT_LAN_PREFERENCE_GRACE_MS = 25;
-/** Shared VPN/mesh interface name prefixes (NetBird `wt*`/`netbird*`, WireGuard `wg*`, Tailscale, ZeroTier, TUN/TAP/IPsec/PPP). */
-export const DIRECT_VPN_INTERFACE_PREFIXES = ["wt", "netbird", "tailscale", "wg", "utun", "tun", "tap", "zt", "ipsec", "ppp"] as const;
-export const DIRECT_VPN_INTERFACE_RE = /^(?:wt\d*|netbird\S*|tailscale\d*|wg\d+|utun\d+|tun\d+|tap\d+|zt\S+|ipsec\d*|ppp\d*)$/i;
-export const DIRECT_MESH_VPN_INTERFACE_RE = /^(?:wt\d*|netbird\S*|tailscale\d*|wg\d*|zt\S*)$/i;
+/** Fast Happy-Eyeballs overflow stagger (ms) after the t=0ms concurrent first batch launches. */
+export const DIRECT_OVERFLOW_DIAL_STAGGER_MS = 50;
+/** Keepalive cadence (ms) for overlay mesh VPN direct links (NetBird/WireGuard NAT pinholes expire ~25-30s). */
+export const DIRECT_VPN_KEEPALIVE_MS = 12_000;
+/** Pong liveness deadline (ms) for overlay mesh VPN direct links. */
+export const DIRECT_VPN_PONG_WAIT_MS = 6_000;
+/** Multi-host concurrent direct dial pool width for fast LAN/NetBird fleets. */
+export const DIRECT_MULTI_HOST_CONCURRENCY = 8;
+/** Silent background Relay/WebRTC -> NetBird/LAN P2P upgrade check interval (ms). */
+export const DIRECT_BACKGROUND_UPGRADE_INTERVAL_MS = 30_000;
+/** Minimum per-host cooldown (ms) between silent background P2P upgrade attempts. */
+export const DIRECT_BACKGROUND_UPGRADE_COOLDOWN_MS = 15_000;
+/** Rapid-recovery retry ladder (ms) for transient NetBird peer handshakes / roaming jitter (capped at 60s). */
+export const DIRECT_NETBIRD_SOFT_RETRY_STEPS_MS = [2_000, 4_000, 8_000, 15_000, 30_000, 60_000] as const;
+/** Shared VPN/mesh interface name prefixes (NetBird `wt*`/`nb*`/`netbird*`, WireGuard `wg*`, Tailscale, ZeroTier, TUN/TAP/IPsec/PPP). */
+export const DIRECT_VPN_INTERFACE_PREFIXES = ["wt", "nb", "netbird", "tailscale", "wg", "utun", "tun", "tap", "zt", "ipsec", "ppp"] as const;
+export const DIRECT_NETBIRD_INTERFACE_RE = /^(?:wt\d*|nb\d+|netbird(?:\b|[\s_-].*|\d*))$/i;
+export const DIRECT_TAILSCALE_INTERFACE_RE = /^(?:tailscale\d*|ts\d+)$/i;
+export const DIRECT_VPN_INTERFACE_RE = /^(?:wt\d*|nb\d+|netbird(?:\b|[\s_-].*|\d*)|tailscale\d*|wg\d+|utun\d+|tun\d+|tap\d+|zt\S+|ipsec\d*|ppp\d*)$/i;
+export const DIRECT_MESH_VPN_INTERFACE_RE = /^(?:wt\d*|nb\d+|netbird(?:\b|[\s_-].*|\d*)|tailscale\d*|wg\d*|zt\S*)$/i;
 export const DIRECT_UDP_PUNCH_RPC_TIMEOUT_MS = 5_000;
 export const DIRECT_UDP_WIRE_VERSION = 1;
 export const DIRECT_UDP_CIPHER_CHACHA20 = 1;
@@ -40,7 +56,16 @@ export const DIRECT_UDP_DNS_BYPASS_RESOLVERS = ["223.5.5.5", "119.29.29.29"] as 
 export const DIRECT_UDP_DNS_PORT = 53;
 
 export type DirectEndpointKind = "lan" | "vpn" | "mapped_public" | "public";
-export interface DirectEndpoint { host: string; port: number; kind: DirectEndpointKind; }
+export type DirectMeshProvider = "netbird" | "tailscale" | "wireguard" | "zerotier" | "vpn";
+export interface DirectEndpoint {
+  host: string;
+  port: number;
+  kind: DirectEndpointKind;
+  /** Optional overlay mesh provider identified by hostd (e.g. `"netbird"` or `"tailscale"`). */
+  meshProvider?: DirectMeshProvider;
+  /** Optional host-side priority hint (lower is preferred within the same endpoint kind). */
+  priority?: number;
+}
 export interface DirectUdpEndpoint { host: string; port: number; }
 export interface DirectUdpPunchOffer {
   port: number;
@@ -71,6 +96,8 @@ export const DIRECT_TRANSPORT_ROUTE_PRIORITY: Record<DirectTransportRouteKind | 
 
 const IPV4_OCTET_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 const VALID_ENDPOINT_KINDS: ReadonlySet<string> = new Set<DirectEndpointKind>(["lan", "vpn", "mapped_public", "public"]);
+const VALID_MESH_PROVIDERS: ReadonlySet<string> = new Set<DirectMeshProvider>(["netbird", "tailscale", "wireguard", "zerotier", "vpn"]);
+const MESH_PROVIDER_ORDER: Record<DirectMeshProvider, number> = { netbird: 0, tailscale: 1, wireguard: 2, zerotier: 3, vpn: 4 };
 const UNSAFE_HOST_CHARS_RE = /[\s/\\?#%]/;
 const ENDPOINT_KIND_ORDER: Record<DirectEndpointKind, number> = { lan: 0, vpn: 1, mapped_public: 2, public: 3 };
 
@@ -118,6 +145,37 @@ export function isCgnatVpnDirectHost(raw: string): boolean {
   return oct !== null && oct[0] === 100 && oct[1] >= 64 && oct[1] <= 127;
 }
 
+/** True for RFC 4193 IPv6 ULA (`fc00::/7`, used by NetBird and Tailscale overlay IPv6 tunnels). */
+export function isIpv6UlaDirectHost(raw: string): boolean {
+  const host = raw.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
+  return /^f[cd][0-9a-f]{2}:/.test(host);
+}
+
+export function normalizeDirectMeshProvider(raw: unknown): DirectMeshProvider | undefined {
+  if (typeof raw !== "string") return undefined;
+  const clean = raw.trim().toLowerCase();
+  return VALID_MESH_PROVIDERS.has(clean) ? (clean as DirectMeshProvider) : undefined;
+}
+
+export function compareDirectMeshProviderPriority(
+  a?: DirectMeshProvider | null,
+  b?: DirectMeshProvider | null,
+): number {
+  const ra = a ? MESH_PROVIDER_ORDER[a] : 99;
+  const rb = b ? MESH_PROVIDER_ORDER[b] : 99;
+  return ra - rb;
+}
+
+export function isNetBirdInterfaceName(name: string): boolean {
+  const clean = name.trim();
+  return Boolean(clean && DIRECT_NETBIRD_INTERFACE_RE.test(clean));
+}
+
+export function isTailscaleInterfaceName(name: string): boolean {
+  const clean = name.trim();
+  return Boolean(clean && DIRECT_TAILSCALE_INTERFACE_RE.test(clean));
+}
+
 export function isPublicRoutableIpv4(raw: string): boolean {
   const oct = parseDirectIpv4Octets(raw.trim());
   if (!oct) return false;
@@ -155,6 +213,18 @@ export function classifyDirectEndpointKind(host: string, explicitKind?: unknown)
   return "lan";
 }
 
+function compareDirectEndpointOrder(a: DirectEndpoint, b: DirectEndpoint): number {
+  const kindDiff = ENDPOINT_KIND_ORDER[a.kind] - ENDPOINT_KIND_ORDER[b.kind];
+  if (kindDiff !== 0) return kindDiff;
+  if (a.kind === "vpn") {
+    const providerDiff = compareDirectMeshProviderPriority(a.meshProvider, b.meshProvider);
+    if (providerDiff !== 0) return providerDiff;
+  }
+  const pa = typeof a.priority === "number" && Number.isFinite(a.priority) ? a.priority : Number.MAX_SAFE_INTEGER;
+  const pb = typeof b.priority === "number" && Number.isFinite(b.priority) ? b.priority : Number.MAX_SAFE_INTEGER;
+  return pa - pb;
+}
+
 /**
  * Selects up to `maxEndpoints` candidates while preserving VPN and router-mapped quotas so
  * hosts with 8+ LAN adapters never starve NetBird/WireGuard/CGNAT VPN endpoints.
@@ -165,7 +235,7 @@ export function selectQuotaBalancedDirectEndpoints(
 ): DirectEndpoint[] {
   const cap = Math.max(1, Math.floor(maxEndpoints));
   if (sorted.length <= cap) return [...sorted];
-  const vpn = sorted.filter((ep) => ep.kind === "vpn");
+  const vpn = sorted.filter((ep) => ep.kind === "vpn").sort(compareDirectEndpointOrder);
   const mapped = sorted.filter((ep) => ep.kind === "mapped_public");
   const picked = new Set<string>();
   const out: DirectEndpoint[] = [];
@@ -191,7 +261,7 @@ export function selectQuotaBalancedDirectEndpoints(
     if (out.length >= cap) break;
     take(ep);
   }
-  return out.sort((a, b) => ENDPOINT_KIND_ORDER[a.kind] - ENDPOINT_KIND_ORDER[b.kind]);
+  return out.sort(compareDirectEndpointOrder);
 }
 
 /** Merges modern `DirectOffer.endpoints` with legacy `addrs + port`, dropping invalid/Fake-IP/link-local entries while reserving VPN quota. */
@@ -202,23 +272,51 @@ export function sanitizeDirectEndpoints(
   maxEndpoints = DIRECT_UDP_MAX_ENDPOINTS,
 ): DirectEndpoint[] {
   const dedup = new Map<string, DirectEndpoint>();
-  const add = (hostRaw: unknown, portRaw: unknown, kindRaw?: unknown) => {
+  const add = (hostRaw: unknown, portRaw: unknown, kindRaw?: unknown, meshProviderRaw?: unknown, priorityRaw?: unknown) => {
     const host = normalizeDirectHost(hostRaw);
     if (!host || !isValidDirectPort(portRaw)) return;
     const kind = classifyDirectEndpointKind(host, kindRaw);
+    const meshProvider = kind === "vpn" ? normalizeDirectMeshProvider(meshProviderRaw) : undefined;
+    const priority = typeof priorityRaw === "number" && Number.isFinite(priorityRaw) ? Math.floor(priorityRaw) : undefined;
     const key = `${host.toLowerCase()}:${portRaw}`;
     const prev = dedup.get(key);
-    if (
-      !prev ||
+    const nextEp: DirectEndpoint = {
+      host,
+      port: portRaw,
+      kind,
+      ...(meshProvider ? { meshProvider } : {}),
+      ...(priority !== undefined ? { priority } : {}),
+    };
+    if (!prev) {
+      dedup.set(key, nextEp);
+      return;
+    }
+    const upgradeKind =
       (prev.kind !== "vpn" && kind === "vpn") ||
-      (prev.kind !== "vpn" && prev.kind !== "mapped_public" && kind === "mapped_public")
-    ) {
-      dedup.set(key, { host, port: portRaw, kind });
+      (prev.kind !== "vpn" && prev.kind !== "mapped_public" && kind === "mapped_public");
+    if (upgradeKind) {
+      dedup.set(key, nextEp);
+      return;
+    }
+    if (prev.kind === kind) {
+      const betterProvider =
+        compareDirectMeshProviderPriority(meshProvider, prev.meshProvider) < 0 ? meshProvider : prev.meshProvider;
+      const betterPriority =
+        priority !== undefined && (prev.priority === undefined || priority < prev.priority) ? priority : prev.priority;
+      dedup.set(key, {
+        ...prev,
+        ...(betterProvider ? { meshProvider: betterProvider } : {}),
+        ...(betterPriority !== undefined ? { priority: betterPriority } : {}),
+      });
     }
   };
-  if (Array.isArray(endpoints)) for (const ep of endpoints) if (ep && typeof ep === "object") add(ep.host, ep.port, ep.kind);
+  if (Array.isArray(endpoints)) {
+    for (const ep of endpoints) {
+      if (ep && typeof ep === "object") add(ep.host, ep.port, ep.kind, ep.meshProvider, ep.priority);
+    }
+  }
   if (Array.isArray(fallbackAddrs) && isValidDirectPort(fallbackPort)) for (const addr of fallbackAddrs) add(addr, fallbackPort);
-  const sorted = [...dedup.values()].sort((a, b) => ENDPOINT_KIND_ORDER[a.kind] - ENDPOINT_KIND_ORDER[b.kind]);
+  const sorted = [...dedup.values()].sort(compareDirectEndpointOrder);
   return selectQuotaBalancedDirectEndpoints(sorted, maxEndpoints);
 }
 
@@ -254,7 +352,9 @@ export function planFirstBatchDirectRace(
     chosen.add(ep);
     firstBatch.push(ep);
   };
-  const vpnList = eligible.filter(isVpnEp);
+  const vpnList = eligible
+    .filter(isVpnEp)
+    .sort((a, b) => compareDirectMeshProviderPriority(a.meshProvider, b.meshProvider));
   const lanList = eligible.filter((ep) => ep.kind === "lan" && !isVpnEp(ep));
   if (pref === "tailnet_only") {
     for (const ep of vpnList.slice(0, Math.min(DIRECT_FIRST_BATCH_VPN_QUOTA, cap))) pick(ep);
@@ -323,6 +423,31 @@ export function formatDirectRouteLabel(kind: DirectTransportRouteKind | "relay")
     case "webrtc-p2p": return { label: "WebRTC 直连", shortLabel: "WebRTC" };
     default: return { label: "中继转发", shortLabel: "中继" };
   }
+}
+
+/** Provider-aware route label surfacing `NetBird P2P 直连` / `Tailscale 直连` while preserving default labels. */
+export function formatDirectMeshRouteLabel(
+  kind: DirectTransportRouteKind | "relay",
+  meshProvider?: DirectMeshProvider | null,
+): { label: string; shortLabel: string } {
+  if (kind === "vpn-p2p") {
+    if (meshProvider === "netbird") return { label: "NetBird P2P 直连", shortLabel: "NetBird" };
+    if (meshProvider === "tailscale") return { label: "Tailscale 直连", shortLabel: "Tailscale" };
+  }
+  return formatDirectRouteLabel(kind);
+}
+
+/** Formats a single-line route status badge with optional RTT (e.g. `NetBird P2P 直连 · 12ms`). */
+export function formatDirectRouteStatusPill(opts: {
+  kind: DirectTransportRouteKind | "relay";
+  meshProvider?: DirectMeshProvider | null;
+  rttMs?: number | null;
+}): string {
+  const { label } = formatDirectMeshRouteLabel(opts.kind, opts.meshProvider);
+  if (typeof opts.rttMs === "number" && Number.isFinite(opts.rttMs) && opts.rttMs > 0) {
+    return `${label} · ${Math.round(opts.rttMs)}ms`;
+  }
+  return label;
 }
 
 /** Generates bounded symmetric-NAT port spray candidates `[base, base+1, base-1, ...]`. */

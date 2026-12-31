@@ -293,7 +293,9 @@ export function planNativeFirstBatchTunnels(
 ): NativeTunnelRaceLane[] {
   if (endpoints.length === 0 || preference === "relay_only") return [];
   const isVpnEp = (ep: DirectEndpoint) => ep.kind === "vpn" || isCgnatVpnDirectHost(ep.host);
-  const vpnEndpoints = endpoints.filter(isVpnEp);
+  const vpnEndpoints = endpoints
+    .filter(isVpnEp)
+    .sort((a, b) => (a.meshProvider === "netbird" ? 0 : 1) - (b.meshProvider === "netbird" ? 0 : 1));
   const nonVpnEndpoints = endpoints.filter((ep) => !isVpnEp(ep));
   const hasLan = nonVpnEndpoints.some((ep) => ep.kind === "lan");
   if (vpnEndpoints.length > 0 && nonVpnEndpoints.length > 0) {

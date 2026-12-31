@@ -2,7 +2,7 @@
  * Independent H5 / HarmonyOS 3-hop host connection diagnostics & route model.
  * Mirrored from `apps/mobile/src/lib/hostConnectionDiagnostics.ts` with zero cross-track imports.
  */
-import type { Device } from "@herdr-pocket/protocol";
+import { formatDirectMeshRouteLabel, type Device, type DirectMeshProvider } from "@herdr-pocket/protocol";
 
 export type WebHostLinkStatus = "idle" | "connecting" | "online" | "offline" | "unauthorized";
 export type WebDiagnosticHopState = "ok" | "fail" | "pending";
@@ -77,13 +77,15 @@ export function buildWebHostConnectionDiagnosis(input: {
   readonly relayLink: WebHostLinkStatus;
   readonly relayRttMs?: number | null;
   readonly directKind?: string | null;
+  readonly meshProvider?: DirectMeshProvider | null;
   readonly directRttMs?: number | null;
   readonly directError?: string | null;
 }): WebHostConnectionDiagnosis {
   const relayOk = input.relayLink === "online";
   const relayPending = input.relayLink === "connecting" || input.relayLink === "idle";
   const hasDirect = Boolean(input.directKind && input.directKind !== "relay");
-  const isP2p = input.directKind === "webrtc-p2p" || input.directKind === "p2p";
+  const isVpn = input.directKind === "vpn-p2p";
+  const isP2p = input.directKind === "webrtc-p2p" || input.directKind === "p2p" || input.directKind === "native-udp-p2p" || (isVpn && input.meshProvider === "netbird");
   const isLan = hasDirect && !isP2p;
   const hostReachable = hasDirect || (relayOk && input.device.online);
 
@@ -99,9 +101,11 @@ export function buildWebHostConnectionDiagnosis(input: {
   const rttLabel = activeRtt !== null ? `${activeRtt} ms` : null;
 
   const activeRouteLabel = hasDirect
-    ? isP2p
-      ? "P2P 直连"
-      : "局域网直连"
+    ? isVpn
+      ? formatDirectMeshRouteLabel("vpn-p2p", input.meshProvider).label
+      : isP2p
+        ? "P2P 直连"
+        : "局域网直连"
     : relayOk && input.device.online
       ? "中继转发"
       : !relayOk

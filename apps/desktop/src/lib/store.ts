@@ -5,6 +5,7 @@ import type {
   AgentStatus,
   ChatDisplayMode,
   Device,
+  DirectMeshProvider,
   DirectTransportRouteKind,
   PortalDisplayMode,
   SpaceInfo,
@@ -126,6 +127,7 @@ export type DirectTransportKind = DirectTransportRouteKind;
 export interface DirectHostMeta {
   addr: string;
   linkKind: DirectTransportKind;
+  meshProvider?: DirectMeshProvider;
   rttMs: number | null;
   connectedAt?: number;
   lastError?: string | null;

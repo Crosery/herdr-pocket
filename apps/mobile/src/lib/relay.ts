@@ -2,9 +2,9 @@ import { AppState, type AppStateStatus, type NativeEventSubscription } from "rea
 import {
   DirectDialPool, TransportTraffic, type WebRtcAnswerResult, PROTOCOL_VERSION,
   PORTAL_INTERACTIVE_INPUT_FAILOVER_MS, classifyPortalInputLane,
-  computeHairpinBackoffMs, formatDirectRouteLabel, normalizeStunUrlList, isProxyHairpinEvictReason,
+  computeHairpinBackoffMs, normalizeStunUrlList, isProxyHairpinEvictReason,
   portalFrameAckBudgetMs, resolveReadRpcWebRtcTimeoutMs, SAFE_IDEMPOTENT_READ_RPCS, sanitizeUserLifecycleState,
-  type Agent, type AssistantOnboardingPatch, type ClientFrame, type Device, type DeviceKind,
+  type Agent, type AssistantOnboardingPatch, type ClientFrame, type Device, type DeviceKind, type DirectMeshProvider,
   type DirectOffer, type JoinRequest, type PairCode, type PairResponse, type RpcError,
   type RpcMethod, type RpcParams, type RpcResult, type ServerFrame, type StreamKind,
   type SyncedUiStatePatchV1, type SyncedUiStateV1, type TutorialStatus, type UserLifecycleState, type ViewerActivityFrame,
@@ -43,6 +43,7 @@ import {
   type DirectHandlers,
 } from "./direct";
 import { MobileFastReprobeRegistry, mobileRouteMemory } from "./routeMemory";
+import { DIRECT_MULTI_HOST_CONCURRENCY, MobileSilentDirectUpgradeController, buildMobileDirectTransportInfo, computeMobileSmartDirectRetryMs, mobileOfferHasNetBirdEndpoint, prioritizeMobileMultiHostDialOrder } from "./mobileNetbirdP2p";
 import { dialMobileRtc, MOBILE_RTC_SIGNAL_MS } from "./mobileRtc";
 import {
   augmentMobilePortalStreamParams,
@@ -482,23 +483,15 @@ export function mergePortalStreamConfigParams(existing: unknown, rpcParams: unkn
 /** Reads or idempotent RPCs that may safely replay through the relay when a direct link dies under them. */
 const SAFE_AGAIN = new Set<RpcMethod>([...SAFE_IDEMPOTENT_READ_RPCS, "files.list", "files.read"]);
 
-// Keep ICE, native WebSockets and relay offers bounded during a fleet reconnect. Overflow keeps
-// using the relay until the next normal sweep. An active stream gets a dedicated jittered retry.
-const MAX_DIRECT_DIALS = 4;
+const MAX_DIRECT_DIALS = DIRECT_MULTI_HOST_CONCURRENCY;
 const MAX_QUEUED_DIALS = 64;
 const DIRECT_OFFER_MS = 8_000;
 const DIRECT_RETRY = {baseMs: 3_000, maxMs: 20_000};
-/** Fallback baseline ping wait multiplier when a legacy relay greets without an immediate snapshot. */
 const WELCOME_BASELINE_PING_FALLBACK_MULT = 3;
 type DirectAttempt = {
-  dial?: AbortController;
-  retry?: ReturnType<typeof setTimeout>;
-  healthyResetTimer?: ReturnType<typeof setTimeout>;
-  burstProbeTimer?: ReturnType<typeof setTimeout>;
-  next: number;
-  fails: number;
-  stallEvictions: number;
-  unsupported?: boolean;
+  dial?: AbortController; retry?: ReturnType<typeof setTimeout>; healthyResetTimer?: ReturnType<typeof setTimeout>;
+  burstProbeTimer?: ReturnType<typeof setTimeout>; next: number; fails: number; stallEvictions: number;
+  unsupported?: boolean; hasNetBirdCandidate?: boolean;
 };
 
 class SocketLink implements Link {
@@ -535,6 +528,7 @@ class SocketLink implements Link {
   private suspendedPortalHosts = new Map<string, number>();
   private sessionCursors?: MobileSessionCatchupTracker;
   private relayPref?: MobileDirectRelayPreferenceTracker; private fastReprobe = new MobileFastReprobeRegistry();
+  private silentUpgrade = new MobileSilentDirectUpgradeController<DirectLink>(); private netbirdKnownHosts = new Set<string>();
   private cursors() { return (this.sessionCursors ??= new MobileSessionCatchupTracker()); }
   private pref() { return (this.relayPref ??= new MobileDirectRelayPreferenceTracker()); }
   private readonly dialPool = new DirectDialPool(MAX_DIRECT_DIALS, MAX_QUEUED_DIALS);
@@ -586,8 +580,7 @@ class SocketLink implements Link {
     this.open();
     this.pingTimer = setInterval(() => {
       if (this.closed || AppState.currentState !== "active") return;
-      this.ping();
-      this.tryDirectAll(false);
+      this.ping(); this.tryDirectAll(false); this.sweepSilentDirectUpgrades();
     }, 20_000);
     this.appSub = AppState.addEventListener("change", (s: AppStateStatus) => {
       if (this.closed) return;
@@ -601,7 +594,7 @@ class SocketLink implements Link {
           this.rttTracker.cancelPendingPing();
           this.clearPingScheduleTimers();
           for (const d of this.direct.values()) d.setSuspended(true);
-          this.cancelDials(); this.fastReprobe.stopAll();
+          this.cancelDials(); this.fastReprobe.stopAll(); this.silentUpgrade.clear(); this.netbirdKnownHosts.clear();
           return;
         case "probe_fast":
           // Back in front on an OPEN socket: probe with a tight 1.5s deadline on both welcomed
@@ -775,7 +768,7 @@ class SocketLink implements Link {
       this.rttTracker.reset();
       mobileLinkPriority.onSocketClose();
       (assistantMod as { onAssistantSocketDisconnected?: () => void }).onAssistantSocketDisconnected?.();
-      this.cancelDials(); this.fastReprobe.stopAll();
+      this.cancelDials(); this.fastReprobe.stopAll(); this.silentUpgrade.clear(); this.netbirdKnownHosts.clear();
       this.failPending("offline", "连接断开了");
       if (!this.closed) {
         this.notifyRelayStreamsDown("offline", "连接断开了");
@@ -848,7 +841,7 @@ class SocketLink implements Link {
     const prevWs = this.ws;
     this.ws = null;
     this.detachWs(prevWs);
-    this.cancelDials(); this.fastReprobe.stopAll();
+    this.cancelDials(); this.fastReprobe.stopAll(); this.silentUpgrade.clear(); this.netbirdKnownHosts.clear();
     // Calls sent on the old socket will never be answered: fail them now so they are asked again on the new one.
     this.failPending("offline", "连接断开了");
     this.notifyRelayStreamsDown("offline", "连接断开了");
@@ -1228,7 +1221,38 @@ class SocketLink implements Link {
 
   private tryDirectAll(now: boolean) {
     if (this.closed || AppState.currentState !== "active") return;
-    for (const d of Object.values(useLive.getState().devices)) if (d.kind === "host" && d.online) this.tryDirect(d.id, now);
+    const onlineIds = Object.values(useLive.getState().devices).filter((d) => d.kind === "host" && d.online).map((d) => d.id);
+    for (const item of prioritizeMobileMultiHostDialOrder(onlineIds, { subscribedHostIds: new Set([...this.streams.values()].map((s) => s.to)), netbirdKnownHostIds: this.netbirdKnownHosts })) this.tryDirect(item.hostId, now);
+  }
+  private buildDirectHandlers(): DirectHandlers {
+    return { traffic: this.traffic, onStream: (frame) => this.onFrame(frame as ServerFrame), onClose: (link) => this.directGone(link), onDegraded: (link, reason) => { if (link.kind === "webrtc-p2p") recordMobileWebRtcEvent({ phase: "degraded", to: link.to, rttMs: link.getRttMs(), reason }); this.directDegraded(link, reason); }, getRelayRttMs: () => useLive.getState().rttMs, onWebRtcTelemetry: (ev) => recordMobileWebRtcEvent(ev) };
+  }
+  private sweepSilentDirectUpgrades() {
+    if (this.closed || AppState.currentState !== "active" || this.ws?.readyState !== WebSocket.OPEN || mobileRouteMemory.getRoutePreference() === "relay_only") return;
+    const remoteHostIds = Object.values(useLive.getState().devices).filter((d) => d.kind === "host" && d.online).map((d) => d.id);
+    this.silentUpgrade.sweepHosts({
+      remoteHostIds, subscribedHostIds: new Set([...this.streams.values()].map((s) => s.to)), netbirdKnownHostIds: this.netbirdKnownHosts, maxPerSweep: MAX_DIRECT_DIALS,
+      isHostSkipped: (id) => { const st = this.directTry.get(id); return Boolean(st?.dial || st?.unsupported || st?.next === Infinity); },
+      getCurrentLink: (id) => this.direct.get(id), getRelayRttMs: () => useLive.getState().rttMs,
+      dialTcpCandidate: async (id, priority) => {
+        const rel = await this.dialPool.acquire(priority);
+        if (!rel || this.closed || this.ws?.readyState !== WebSocket.OPEN) return null;
+        try {
+          const offer = (await this.relayCall(id, "direct.offer", {}, DIRECT_OFFER_MS)) as DirectOffer;
+          if (mobileOfferHasNetBirdEndpoint(offer)) this.netbirdKnownHosts.add(id);
+          return this.closed ? null : await DirectLink.open(id, { ...offer, addrs: orderDirectOfferAddrs(offer.addrs, this.lastGoodDirectAddr.get(id)) }, this.buildDirectHandlers());
+        } finally { rel(); }
+      },
+      onPromote: (to, link, prevLink, reason) => {
+        if (this.closed || !link.open) { link.close(); return; }
+        const st = this.directTry.get(to); if (st) { st.fails = 0; st.next = 0; }
+        if (link.meshProvider === "netbird") this.netbirdKnownHosts.add(to);
+        this.fastReprobe.stop(to); this.lastGoodDirectAddr.set(to, link.addr); this.direct.set(to, link);
+        useLive.setState((s) => ({ direct: { ...s.direct, [to]: link.addr } }));
+        applog("info", "link", `silent direct upgrade (${reason}) via ${link.kind}`, { to });
+        this.rehome(to); if (prevLink && prevLink !== link) prevLink.close();
+      },
+    });
   }
 
   forceDirectNow(to: string) {
@@ -1407,25 +1431,15 @@ class SocketLink implements Link {
     t.dial = dial;
     const current = () => !dial.signal.aborted && t.dial === dial && this.directTry.get(to) === t && this.canDial(to);
     void (async () => {
-      const release = await this.dialPool.acquire();
+      const release = await this.dialPool.acquire({ priority: now || this.subscribed(to) ? "high" : "normal", signal: dial.signal });
       try {
         if (!current()) return;
-        if (!release) {
-          t.next = Date.now() + computeMobileBackoffMs(t.fails, DIRECT_RETRY);
-          return this.scheduleRetry(to, t);
-        }
-        const handlers: DirectHandlers = {
-          traffic: this.traffic,
-          onStream: frame => this.onFrame(frame as ServerFrame),
-          onClose: link => this.directGone(link),
-          onDegraded: (link, reason) => { if (link.kind === "webrtc-p2p") recordMobileWebRtcEvent({ phase: "degraded", to: link.to, rttMs: link.getRttMs(), reason }); this.directDegraded(link, reason); },
-          getRelayRttMs: () => useLive.getState().rttMs,
-          onWebRtcTelemetry: (ev) => recordMobileWebRtcEvent(ev),
-        };
+        if (!release) { t.next = Date.now() + computeMobileBackoffMs(t.fails, DIRECT_RETRY); return this.scheduleRetry(to, t); }
+        const handlers = this.buildDirectHandlers();
         let link: DirectLink;
-
         try {
           const offer = await this.relayCall(to, "direct.offer", {}, DIRECT_OFFER_MS, dial.signal) as DirectOffer;
+          if (mobileOfferHasNetBirdEndpoint(offer)) { t.hasNetBirdCandidate = true; this.netbirdKnownHosts.add(to); }
           if (!current()) return;
           const addrs = orderDirectOfferAddrs(offer.addrs, this.lastGoodDirectAddr.get(to));
           link = await DirectLink.open(to, {...offer, addrs}, handlers, dial.signal);
@@ -1487,7 +1501,8 @@ class SocketLink implements Link {
         const code = (error as {code?:string})?.code;
         if (t.unsupported || code === "forbidden" || code === "unauthorized") t.next = Infinity;
         else {
-          t.next = Date.now() + computeMobileBackoffMs(t.fails++, DIRECT_RETRY);
+          const failIdx = t.fails++;
+          t.next = Date.now() + computeMobileSmartDirectRetryMs({ fails: failIdx, hasNetBirdCandidate: Boolean(t.hasNetBirdCandidate || this.netbirdKnownHosts.has(to)), fallbackMs: computeMobileBackoffMs(failIdx, DIRECT_RETRY) });
           this.scheduleRetry(to, t); this.scheduleFastReprobe(to);
         }
       } finally {
@@ -1700,7 +1715,7 @@ class SocketLink implements Link {
     for (const d of [...this.direct.values()]) d.close();
     for (const s of this.streams.values()) if (s.bindRetryTimer) { clearTimeout(s.bindRetryTimer); s.bindRetryTimer = undefined; }
     this.direct.clear();
-    this.cancelDials(); this.fastReprobe.stopAll();
+    this.cancelDials(); this.fastReprobe.stopAll(); this.silentUpgrade.clear(); this.netbirdKnownHosts.clear();
     for (const attempt of this.directTry.values()) this.clearAttemptAuxTimers(attempt);
     this.directTry.clear();
     this.lastGoodDirectAddr.clear(); this.relayStunUrls = [];
@@ -1844,39 +1859,15 @@ export async function directRtcPutFile(
 }
 
 export function getDirectTransportInfo(to: string): {
-  kind: DirectLink["kind"] | "relay";
-  /** Application payloads for this viewer session across all connected devices. */
-  traffic: ReturnType<TransportTraffic["snapshot"]>;
-  isDirect: boolean;
-  label: string;
-  addr: string | null;
-  rttMs: number | null;
+  kind: DirectLink["kind"] | "relay"; traffic: ReturnType<TransportTraffic["snapshot"]>; isDirect: boolean;
+  label: string; meshProvider?: DirectMeshProvider; statusText: string; addr: string | null; rttMs: number | null;
 } {
   const link = current instanceof SocketLink ? current.directLink(to) : null;
   const traffic = (current instanceof SocketLink ? current.traffic : new TransportTraffic()).snapshot();
-  const live = useLive.getState();
-  const relayOnline = live.link === "online";
+  const live = useLive.getState(); const relayOnline = live.link === "online";
   const relayRttRaw = relayOnline ? live.rttMs : null;
-  const relayRtt = typeof relayRttRaw === "number" && Number.isFinite(relayRttRaw) ? relayRttRaw : null;
-  if (link?.open && !(link.kind === "webrtc-p2p" && link.isDegradedForInteractive(relayRtt))) {
-    const isRtc = link.kind === "webrtc-p2p";
-    return {
-      kind: link.kind,
-      traffic,
-      isDirect: true,
-      label: formatDirectRouteLabel(link.kind).label,
-      addr: isRtc ? null : link.addr,
-      rttMs: link.getRttMs(),
-    };
-  }
-  return {
-    kind: "relay",
-    traffic,
-    isDirect: false,
-    label: relayOnline ? "中继转发" : "中继已断开",
-    addr: null,
-    rttMs: relayRtt,
-  };
+  const relayRttMs = typeof relayRttRaw === "number" && Number.isFinite(relayRttRaw) ? relayRttRaw : null;
+  return buildMobileDirectTransportInfo({ link, traffic, relayOnline, relayRttMs });
 }
 
 export function pingNow() {

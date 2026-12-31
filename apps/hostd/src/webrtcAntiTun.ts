@@ -31,7 +31,7 @@ export const ANTI_TUN_DEFAULT_STUN_PORT = 3478;
 export const ANTI_TUN_DIRECT_DNS_MIN_TIMEOUT_MS = 100;
 
 const TUN_ONLY_IFACE_RE = /^(?:utun|tun)/i;
-const MESH_VPN_IFACE_RE = /^(?:wt\d*|netbird|tailscale|wg|zt)/i;
+const MESH_VPN_IFACE_RE = /^(?:wt\d*|nb\d+|netbird|tailscale|wg|zt)/i;
 
 export type HostInterfaceMap = NodeJS.Dict<Array<{ address: string; family: string | number; internal: boolean }>>;
 export interface ClassifiedNicEntry { name: string; address: string; isPrivate: boolean; }

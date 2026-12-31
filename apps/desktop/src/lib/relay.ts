@@ -34,6 +34,7 @@ import {
   shouldPreserveVerifiedDirectOnRelayHostOffline,
 } from "./direct";
 import { computeNativeUdpTransientStallBackoffMs, desktopRouteMemory, isWanUdpDirectLinkKind, resolveDirectHttpEndpoint, shouldResetDirectBackoffOnWake, shouldResetNativeUdpBackoffOnRecovery, shouldSuppressNativeUdpForStall, shouldSuppressWebRtcForHairpin } from "./directNativeP2p";
+import { DIRECT_MULTI_HOST_CONCURRENCY, SilentDirectUpgradeController, computeSmartDirectRetryBackoffMs, offerHasNetBirdEndpoint, prioritizeMultiHostDialOrder } from "./netbirdP2pEngine";
 import { DirectFastReprobeRegistry } from "./routeMemory";
 import {
   MAX_SEEN_NOTICE_IDS, OPTIONAL_PROBE_RPC_METHODS, buildCursorDeltaParams, buildSyncWsConnectPlan,
@@ -634,9 +635,7 @@ interface DirectTryState {
   lastStallEvictAt: number;
   lastPortalNudgeAt: number;
   hairpinBlockedUntil?: number;
-  nativeUdpBlockedUntil?: number;
-  nativeUdpStallEvictions?: number;
-  lastError: string | null;
+  nativeUdpBlockedUntil?: number; nativeUdpStallEvictions?: number; hasNetBirdCandidate?: boolean; lastError: string | null;
 }
 
 const WEBRTC_STALL_RESET_AFTER_CONNECTED_MS = 10 * 60_000;
@@ -677,15 +676,10 @@ export function pongDeadlineVerdict(i: PongDeadlineInput): "alive" | "recheck" |
   return "reconnect";
 }
 
-// A native dial may probe eight LAN addresses. Four remote dials keep the
-// simultaneous native probe count at most 32 per client, even on reconnect.
-const REMOTE_DIRECT_CONCURRENCY = 4;
+const REMOTE_DIRECT_CONCURRENCY = DIRECT_MULTI_HOST_CONCURRENCY;
 const REMOTE_DIRECT_BACKLOG = 64;
-// Give the remote peer a chance to release the previous transport. The relay
-// watchdog will spend at most one pool width per tick promoting active streams.
 const REMOTE_CLOSE_RETRY_MS = 3_000;
 const REMOTE_STABLE_CLOSE_RESET_MS = 30_000;
-/** Minimum cooldown between OS `network` wake events that reset remote direct-link backoff. */
 const NETWORK_WAKE_FAIL_RESET_COOLDOWN_MS = 60_000;
 
 class SocketClient {
@@ -707,6 +701,8 @@ class SocketClient {
   private streamCursors = new SessionStreamCursorTracker();
   private resyncInflight = new Map<string, Promise<SessionCatchupPage>>();
   private lastHiddenAt = 0; private lastHiddenMs = 0; private fastReprobe = new DirectFastReprobeRegistry();
+  private silentUpgrade = new SilentDirectUpgradeController<DirectLink>();
+  private netbirdKnownHosts = new Set<string>();
   private localRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private spaceInflight = new Map<string, Promise<void>>();
   private spaceTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -1132,7 +1128,7 @@ class SocketClient {
       return;
     }
     if (now - this.lastPing >= HEARTBEAT_MS) this.ping(PONG_TIMEOUT_MS, "pong timeout");
-    if (this.welcomed && this.subs.size) this.retrySubscribedDirect(now);
+    if (this.welcomed) { if (this.subs.size) this.retrySubscribedDirect(now); this.sweepSilentDirectUpgrades(); }
   }
 
   /** A quiet connection may receive no more presence events after fallback. Use
@@ -2061,16 +2057,45 @@ class SocketClient {
   private tryDirectAll(now: boolean): void {
     if (this.closed) return;
     if (this.ws?.readyState !== WebSocket.OPEN) { this.tryLocalDirect(); return; }
-    const localId = localHostIdStore.get();
-    let triedLocal = false;
+    const localId = localHostIdStore.get(); const remoteIds: string[] = []; let triedLocal = false;
     for (const d of Object.values(liveStore.get().devices)) {
-      const isLocal = localId !== null && d.id === localId;
-      if (d.kind === "host" && (d.online || isLocal)) {
-        if (isLocal) triedLocal = true;
-        this.tryDirect(d.id, now || isLocal);
-      }
+      if (d.kind !== "host") continue;
+      if (localId !== null && d.id === localId) { triedLocal = true; void this.tryDirect(d.id, true); } else if (d.online) remoteIds.push(d.id);
     }
+    const subIds = new Set([...this.subs.values()].map((s) => s.to));
+    for (const item of prioritizeMultiHostDialOrder(remoteIds, { subscribedHostIds: subIds, netbirdKnownHostIds: this.netbirdKnownHosts })) void this.tryDirect(item.hostId, now);
     if (!triedLocal) this.tryLocalDirect();
+  }
+  private buildDirectHandlers() {
+    return { onStream: (frame: ServerFrame) => this.onFrame(frame), onClose: (l: DirectLink) => this.directGone(l), onRtt: (l: DirectLink, rttMs: number) => this.directRttUpdated(l, rttMs), onDegraded: (l: DirectLink, reason: string) => this.directDegraded(l, reason), onStreamEligible: (l: DirectLink, reason: string) => this.directStreamEligible(l, reason), getRelayRttMs: () => liveStore.get().rttMs ?? null };
+  }
+  private sweepSilentDirectUpgrades(): void {
+    if (this.closed || !this.isRelayUp() || desktopRouteMemory.getRoutePreference() === "relay_only") return;
+    const localId = localHostIdStore.get();
+    const remoteHostIds = Object.values(liveStore.get().devices).filter((d) => d.kind === "host" && d.online && d.id !== localId && this.relayOnlineByHost.get(d.id) !== false).map((d) => d.id);
+    this.silentUpgrade.sweepHosts({
+      remoteHostIds, subscribedHostIds: new Set([...this.subs.values()].map((s) => s.to)), netbirdKnownHostIds: this.netbirdKnownHosts, maxPerSweep: REMOTE_DIRECT_CONCURRENCY,
+      isHostSkipped: (id) => { const st = this.directTry.get(id); return Boolean(st?.busy || st?.next === Infinity); },
+      getCurrentLink: (id) => this.direct.get(id), getRelayRttMs: () => liveStore.get().rttMs ?? null,
+      dialTcpCandidate: async (id, priority) => {
+        const rel = await this.dialPool.acquire(priority);
+        if (!rel || this.closed || !this.isRelayUp()) return null;
+        try {
+          const offer = (await this.relayCall(id, "direct.offer", {}, 6_000)) as DirectOffer;
+          if (offerHasNetBirdEndpoint(offer)) this.netbirdKnownHosts.add(id);
+          return this.closed ? null : await DirectLink.open(id, offer, this.buildDirectHandlers(), { tcpOnly: true, quietProbe: true });
+        } finally { rel(); }
+      },
+      onPromote: (to, link, prevLink, reason) => {
+        if (this.closed || !link.open) { link.close(); return; }
+        const st = this.directTry.get(to); if (st) { st.fails = 0; st.next = 0; st.lastError = null; }
+        if (link.meshProvider === "netbird") this.netbirdKnownHosts.add(to);
+        this.fastReprobe.stop(to); this.direct.set(to, link); readCoalescer.resetHost(to); const nowAt = Date.now();
+        liveStore.set((prev) => ({ ...prev, direct: { ...prev.direct, [to]: link.displayAddr }, directMeta: { ...prev.directMeta, [to]: { addr: link.displayAddr, linkKind: link.linkKind, ...(link.meshProvider ? { meshProvider: link.meshProvider } : {}), rttMs: link.getRttMs(), connectedAt: nowAt, lastError: null, lastAttemptAt: nowAt } } }));
+        logger.info("link", `silent upgrade (${reason}) to ${liveStore.get().devices[to]?.name ?? to} via ${link.displayAddr}`);
+        this.rehome(to, true); if (prevLink && prevLink !== link) prevLink.close();
+      },
+    });
   }
 
   forceDirectNow(to: string, manual = false): void {
@@ -2139,22 +2164,10 @@ class SocketClient {
     }
     liveStore.set((prev) => {
       const cur = prev.directMeta[link.to];
-      if (cur && cur.rttMs === rttMs && cur.addr === link.displayAddr && cur.linkKind === link.linkKind) {
-        return prev;
-      }
+      if (cur && cur.rttMs === rttMs && cur.addr === link.displayAddr && cur.linkKind === link.linkKind && cur.meshProvider === link.meshProvider) return prev;
       return {
         ...prev,
-        directMeta: {
-          ...prev.directMeta,
-          [link.to]: {
-            addr: link.displayAddr,
-            linkKind: link.linkKind,
-            rttMs,
-            connectedAt: cur?.connectedAt ?? Date.now(),
-            lastError: null,
-            lastAttemptAt: cur?.lastAttemptAt ?? Date.now(),
-          },
-        },
+        directMeta: { ...prev.directMeta, [link.to]: { addr: link.displayAddr, linkKind: link.linkKind, ...(link.meshProvider ? { meshProvider: link.meshProvider } : {}), rttMs, connectedAt: cur?.connectedAt ?? Date.now(), lastError: null, lastAttemptAt: cur?.lastAttemptAt ?? Date.now() } },
         hostProbeRttMs: { ...prev.hostProbeRttMs, [link.to]: rttMs },
       };
     });
@@ -2188,18 +2201,12 @@ class SocketClient {
         const preferLoopback = localId !== null && localId === to;
         if (!preferLoopback && desktopRouteMemory.getRoutePreference() === "relay_only") return null;
         if (!preferLoopback) {
-          release = await this.dialPool.acquire();
+          const isHigh = now || [...this.subs.values()].some((s) => s.to === to);
+          release = await this.dialPool.acquire(isHigh ? "high" : "normal");
           if (!release || this.closed || this.ws?.readyState !== WebSocket.OPEN) return null;
           if (this.relayOnlineByHost.get(to) === false) return null;
         }
-        const handlers = {
-          onStream: (frame: ServerFrame) => this.onFrame(frame),
-          onClose: (l: DirectLink) => this.directGone(l),
-          onRtt: (l: DirectLink, rttMs: number) => this.directRttUpdated(l, rttMs),
-          onDegraded: (l: DirectLink, reason: string) => this.directDegraded(l, reason),
-          onStreamEligible: (l: DirectLink, reason: string) => this.directStreamEligible(l, reason),
-          getRelayRttMs: () => liveStore.get().rttMs ?? null,
-        };
+        const handlers = this.buildDirectHandlers();
         let link: DirectLink | null = null;
         let localBootstrapErr: unknown = null;
         if (preferLoopback && native.available()) {
@@ -2221,6 +2228,7 @@ class SocketClient {
           }
           const skipDirectOffer = !preferLoopback && !native.available() && isHttpsOrigin();
           const offer = skipDirectOffer ? null : ((await this.relayCall(to, "direct.offer", {}, 8_000)) as DirectOffer);
+          if (offerHasNetBirdEndpoint(offer)) { t.hasNetBirdCandidate = true; this.netbirdKnownHosts.add(to); }
           if (this.closed) return null;
           // Local host MUST strictly stay on 127.0.0.1 loopback — never signal WebRTC STUN/ICE for localhost.
           const suppressRtcHairpin = shouldSuppressWebRtcForHairpin(t.hairpinBlockedUntil, Date.now());
@@ -2238,12 +2246,8 @@ class SocketClient {
         readCoalescer.resetHost(to);
         const nowAt = Date.now();
         liveStore.set((prev) => ({
-          ...prev,
-          direct: { ...prev.direct, [to]: link.displayAddr },
-          directMeta: {
-            ...prev.directMeta,
-            [to]: { addr: link.displayAddr, linkKind: link.linkKind, rttMs: link.getRttMs(), connectedAt: nowAt, lastError: null, lastAttemptAt: nowAt },
-          },
+          ...prev, direct: { ...prev.direct, [to]: link.displayAddr },
+          directMeta: { ...prev.directMeta, [to]: { addr: link.displayAddr, linkKind: link.linkKind, ...(link.meshProvider ? { meshProvider: link.meshProvider } : {}), rttMs: link.getRttMs(), connectedAt: nowAt, lastError: null, lastAttemptAt: nowAt } },
         }));
         logger.info("link", `direct link to ${liveStore.get().devices[to]?.name ?? to} via ${link.displayAddr}`);
         if (link.linkKind === "local") {
@@ -2278,10 +2282,9 @@ class SocketClient {
             },
           },
         }));
-        if (e instanceof RelayError && (e.code === "unsupported" || e.code === "forbidden")) {
-          t.next = Infinity;
-        } else {
-          t.next = Date.now() + (isLocal ? directRetryBackoffMs(t.fails, true) : remoteDirectRetryBackoffMs(t.fails));
+        if (e instanceof RelayError && (e.code === "unsupported" || e.code === "forbidden")) t.next = Infinity;
+        else {
+          t.next = Date.now() + computeSmartDirectRetryBackoffMs({ fails: t.fails, isLocal, hasNetBirdCandidate: Boolean(t.hasNetBirdCandidate || this.netbirdKnownHosts.has(to)) });
           if (!isLocal && t.fails <= 3) this.fastReprobe.schedule(to, () => { void this.tryDirect(to, false); }, () => !this.closed && !this.direct.get(to)?.open && this.isRelayUp() && this.relayOnlineByHost.get(to) !== false);
         }
         return null;
@@ -2311,21 +2314,12 @@ class SocketClient {
       }
       return { ...prev, direct, directMeta };
     });
-    if (this.closed) return;
-    const t = this.directTry.get(link.to);
-    const isLocal = link.linkKind === "local" || localHostIdStore.get() === link.to;
-    if (link.wasEvictedForStall && link.transportKind === "webrtc" && !link.wasSleepGap) {
-      const state = t ?? {
-        busy: false,
-        next: 0,
-        fails: 0,
-        stallEvictions: 0,
-        lastFailAt: 0,
-        lastStallEvictAt: 0,
-        lastPortalNudgeAt: 0,
-        lastError: null,
-      };
-      if (!t) this.directTry.set(link.to, state);
+      if (this.closed) return;
+      const t = this.directTry.get(link.to);
+      const isLocal = link.linkKind === "local" || localHostIdStore.get() === link.to;
+      if (link.wasEvictedForStall && link.transportKind === "webrtc" && !link.wasSleepGap) {
+        const state = t ?? { busy: false, next: 0, fails: 0, stallEvictions: 0, lastFailAt: 0, lastStallEvictAt: 0, lastPortalNudgeAt: 0, lastError: null };
+        if (!t) this.directTry.set(link.to, state);
       const healthyStableReset =
         Boolean(link.hasProvenHealthyTraffic) &&
         typeof link.connectedDurationMs === "number" &&
@@ -2733,7 +2727,7 @@ class SocketClient {
     this.relayOnlineByHost.clear(); this.relayStunUrls = [];
     this.unsupportedMethodsByHost.clear();
     this.localBootstrapInflight.clear();
-    this.relayPref.clear(); this.fastReprobe.stopAll(); this.streamCursors.clear(); this.resyncInflight.clear();
+    this.relayPref.clear(); this.fastReprobe.stopAll(); this.silentUpgrade.clear(); this.netbirdKnownHosts.clear(); this.streamCursors.clear(); this.resyncInflight.clear();
     for (const s of this.subs.values()) if (s.bindRetryTimer) clearTimeout(s.bindRetryTimer);
     this.subs.clear(); this.directTry.clear(); this.spaceInflight.clear(); this.directAgentsBusy.clear();
     for (const d of [...this.direct.values()]) d.close();

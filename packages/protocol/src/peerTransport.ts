@@ -148,29 +148,89 @@ export function mergeWebRtcCandidates(sdp: string, gathered: string[]): string {
   return kept.join(eol);
 }
 
+export type DirectDialPriority = "high" | "normal";
+export interface DirectDialAcquireOptions {
+  priority?: DirectDialPriority;
+  signal?: AbortSignal;
+}
+
+interface DialWaiter {
+  priority: DirectDialPriority;
+  wake: (granted: boolean) => void;
+}
+
 /** Limit simultaneous remote ICE agents and native socket probes. Local bootstrap
- * never queues behind them. Overflow stays on the relay until the next normal nudge. */
+ * never queues behind them. High-priority dials (active host switch / subscribed stream / manual retry)
+ * jump ahead of background sweeps so multi-device NetBird switching never stalls behind cold hosts. */
 export class DirectDialPool {
   private active = 0;
   private readonly limit: number;
   private readonly capacity: number;
-  private readonly queue: (() => void)[] = [];
+  private readonly queue: DialWaiter[] = [];
   constructor(limit: number, capacity: number) {
     this.limit = limit;
     this.capacity = capacity;
   }
-  async acquire(): Promise<(() => void) | null> {
-    if (this.active < this.limit) this.active++;
-    else {
-      if (this.queue.length >= this.capacity) return null;
-      await new Promise<void>((resolve) => this.queue.push(resolve));
+  get activeCount(): number { return this.active; }
+  get pendingCount(): number { return this.queue.length; }
+  async acquire(opts?: DirectDialPriority | DirectDialAcquireOptions): Promise<(() => void) | null> {
+    const priority: DirectDialPriority =
+      typeof opts === "string" ? opts : (opts?.priority ?? "normal");
+    const signal = typeof opts === "object" && opts !== null ? opts.signal : undefined;
+    if (signal?.aborted) return null;
+    if (this.active < this.limit) {
+      this.active++;
+    } else {
+      if (this.queue.length >= this.capacity) {
+        if (priority === "high") {
+          let dropIdx = -1;
+          for (let i = this.queue.length - 1; i >= 0; i -= 1) {
+            if (this.queue[i]?.priority === "normal") {
+              dropIdx = i;
+              break;
+            }
+          }
+          if (dropIdx >= 0) {
+            const dropped = this.queue.splice(dropIdx, 1)[0];
+            dropped?.wake(false);
+          } else {
+            return null;
+          }
+        } else {
+          return null;
+        }
+      }
+      const granted = await new Promise<boolean>((resolve) => {
+        let settled = false;
+        const done = (ok: boolean) => {
+          if (settled) return;
+          settled = true;
+          signal?.removeEventListener("abort", onAbort);
+          resolve(ok);
+        };
+        const waiter: DialWaiter = { priority, wake: done };
+        const onAbort = () => {
+          const idx = this.queue.indexOf(waiter);
+          if (idx >= 0) this.queue.splice(idx, 1);
+          done(false);
+        };
+        if (priority === "high") {
+          const firstNormal = this.queue.findIndex((w) => w.priority !== "high");
+          if (firstNormal >= 0) this.queue.splice(firstNormal, 0, waiter);
+          else this.queue.push(waiter);
+        } else {
+          this.queue.push(waiter);
+        }
+        signal?.addEventListener("abort", onAbort, { once: true });
+      });
+      if (!granted) return null;
     }
     let released = false;
     return () => {
       if (released) return;
       released = true;
       const next = this.queue.shift();
-      if (next) next();
+      if (next) next.wake(true);
       else this.active--;
     };
   }

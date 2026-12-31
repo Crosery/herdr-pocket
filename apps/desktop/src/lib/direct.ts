@@ -2,6 +2,7 @@ import {
   DIRECT_FROM_PHONE,
   DIRECT_LOCAL_AUTH_LABEL,
   DIRECT_LOCAL_KEY_LABEL,
+  DIRECT_OVERFLOW_DIAL_STAGGER_MS,
   DIRECT_PATH,
   DirectCipher,
   SAFE_IDEMPOTENT_READ_RPCS,
@@ -27,6 +28,7 @@ import {
   utf8Decode,
   computeInteractiveRttThresholdMs,
   detectWebRtcProxyHairpin,
+  type DirectMeshProvider,
   type DirectOffer,
   type DirectTransportRouteKind,
   type PortalFrameTransport,
@@ -52,6 +54,7 @@ import {
   planFirstBatchDirectRace, planNativeFirstBatchTunnels, prepareOfferTcpEndpoints,
   raceDirectCandidatesWithLanPriority, routeKeyForEndpoint, type UdpPunchSignaler,
 } from "./directNativeP2p";
+import { resolveDirectKeepaliveConfig, resolveMeshProviderFromOffer } from "./netbirdP2pEngine";
 import { formatOptionalMs } from "./globalErrorDedup";
 export type { UdpPunchSignaler };
 
@@ -687,7 +690,7 @@ export function localDirectQuery(deviceId: string, auth: LocalDirectAuth): strin
   return `local=1&device=${encodeURIComponent(deviceId)}&nonce=${auth.nonce}&proof=${auth.proof}`;
 }
 
-type WsDialWinner = { kind: "ws"; ws: WebSocket; cipher: DirectCipher; addr: string; port: number; remotePort?: number; displayAddr: string; endpointKind?: string };
+type WsDialWinner = { kind: "ws"; ws: WebSocket; cipher: DirectCipher; addr: string; port: number; remotePort?: number; displayAddr: string; endpointKind?: string; meshProvider?: DirectMeshProvider };
 type WebRtcDialWinner = {
   kind: "webrtc";
   pc: RTCPeerConnection;
@@ -1099,6 +1102,7 @@ export class DirectLink {
   readonly to: string;
   readonly transportKind: "ws" | "webrtc";
   readonly linkKind: DirectLinkKind;
+  readonly meshProvider?: DirectMeshProvider;
   readonly addr: string;
   readonly displayAddr: string;
   readonly port: number;
@@ -1188,7 +1192,7 @@ export class DirectLink {
     this.handlers = handlers;
 
     if (winner.kind === "ws") {
-      this.addr = winner.addr; this.displayAddr = winner.displayAddr;
+      this.addr = winner.addr; this.displayAddr = winner.displayAddr; this.meshProvider = winner.meshProvider;
       this.linkKind = classifyDirectLinkKind(winner.displayAddr, "ws", winner.endpointKind);
       this.port = winner.port;
       this.ws = winner.ws;
@@ -1295,7 +1299,7 @@ export class DirectLink {
       };
     }
 
-    const pingIntervalMs = isWanUdpDirectLinkKind(this.linkKind, this.transportKind) ? WEBRTC_PING_MS : PING_MS;
+    const { pingIntervalMs } = resolveDirectKeepaliveConfig(this.linkKind, this.transportKind);
     this.pingTimer = setInterval(() => this.sendPing(), pingIntervalMs);
     this.initPingTimer = setTimeout(() => {
       this.initPingTimer = null;
@@ -1955,11 +1959,12 @@ export class DirectLink {
     to: string,
     offer: DirectOffer | null,
     handlers: DirectHandlers,
-    opts?: boolean | { preferLoopback?: boolean; signalWebRtc?: WebRtcSignaler; signalUdpPunch?: UdpPunchSignaler; quietProbe?: boolean; relayStunUrls?: readonly string[] },
+    opts?: boolean | { preferLoopback?: boolean; signalWebRtc?: WebRtcSignaler; signalUdpPunch?: UdpPunchSignaler; quietProbe?: boolean; relayStunUrls?: readonly string[]; tcpOnly?: boolean },
   ): Promise<DirectLink> {
     const preferLoopback = typeof opts === "boolean" ? opts : Boolean(opts?.preferLoopback);
-    const signalWebRtc = typeof opts === "object" && opts !== null ? opts.signalWebRtc : undefined;
-    const signalUdpPunch = typeof opts === "object" && opts !== null ? opts.signalUdpPunch : undefined;
+    const tcpOnly = typeof opts === "object" && opts !== null ? Boolean(opts.tcpOnly) : false;
+    const signalWebRtc = !tcpOnly && typeof opts === "object" && opts !== null ? opts.signalWebRtc : undefined;
+    const signalUdpPunch = !tcpOnly && typeof opts === "object" && opts !== null ? opts.signalUdpPunch : undefined;
     const quietProbe = typeof opts === "object" && opts !== null ? Boolean(opts.quietProbe) : false;
     const relayStunUrls = typeof opts === "object" && opts !== null ? opts.relayStunUrls : undefined;
     const httpsBrowser = !native.available() && isHttpsOrigin();
@@ -2028,7 +2033,7 @@ export class DirectLink {
               if (settled || laneAbort.signal.aborted || !tunnel || tunnel.localPort <= 0) throw new DirectError("offline", `native tunnel unavailable for ${laneHosts.join(", ")}`);
               const win = await dialCandidate("127.0.0.1", tunnel.localPort, offer.ticket, key, DIAL_LOCAL_MS, tunnel.remoteAddr, undefined, to);
               if (settled) { closeDialWinner(win); throw new DirectError("offline", "cancelled"); }
-              win.endpointKind = tunnel.endpointKind;
+              win.endpointKind = tunnel.endpointKind; win.meshProvider = resolveMeshProviderFromOffer(offer, tunnel.remoteAddr, tunnel.endpointKind);
               win.remotePort = tunnel.remotePort ?? offer.port;
               logger.info("link.direct", `tunnel connected -> ${tunnel.remoteAddr}:${win.remotePort} (${tunnel.endpointKind ?? "tcp"})`);
               return win;
@@ -2039,7 +2044,7 @@ export class DirectLink {
         const racePlan = planFirstBatchDirectRace(endpoints, { preference: routePref });
         const dialQueue = [
           ...racePlan.firstBatch.map((ep) => ({ ep, delayMs: 0 })),
-          ...racePlan.overflow.map((ep, idx) => ({ ep, delayMs: (idx + 1) * 120 })),
+          ...racePlan.overflow.map((ep, idx) => ({ ep, delayMs: (idx + 1) * DIRECT_OVERFLOW_DIAL_STAGGER_MS })),
         ];
         for (const { ep, delayMs } of dialQueue) {
           racers.push({
@@ -2050,7 +2055,7 @@ export class DirectLink {
               if (settled) throw new DirectError("offline", "cancelled");
               const win = await dialCandidate(ep.host, ep.port, offer.ticket, key, ep.host === "127.0.0.1" ? DIAL_LOCAL_MS : DIAL_REMOTE_MS, ep.host, undefined, to);
               if (settled) { closeDialWinner(win); throw new DirectError("offline", "cancelled"); }
-              win.endpointKind = ep.kind;
+              win.endpointKind = ep.kind; win.meshProvider = ep.meshProvider ?? resolveMeshProviderFromOffer(offer, ep.host, ep.kind);
               return win;
             },
           });
@@ -2622,7 +2627,7 @@ export class DirectLink {
     const now = Date.now();
     this.lastPingSentAt = now;
     if (!this.send({ type: "ping", t: now }, "fast")) return;
-    const pongWaitMs = isWanUdpDirectLinkKind(this.linkKind, this.transportKind) ? WEBRTC_PONG_WAIT_MS : PONG_WAIT_MS;
+    const { pongWaitMs } = resolveDirectKeepaliveConfig(this.linkKind, this.transportKind);
     if (urgent) {
       this.clearPongTimers();
     }

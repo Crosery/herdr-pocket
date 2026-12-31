@@ -36,6 +36,17 @@ import {
 } from "@herdr-pocket/protocol";
 import { WebSocket, WebSocketServer } from "ws";
 import { buildIpv6DirectEndpoints, diagnoseOsFirewall, type FirewallDiagnosticResult } from "./directIpv6.ts";
+import {
+  DIRECT_SERVER_HTTP_HEADERS_TIMEOUT_MS,
+  DIRECT_SERVER_HTTP_KEEPALIVE_TIMEOUT_MS,
+  DIRECT_SERVER_TCP_KEEPALIVE_MS,
+  NetBirdStatusProbe,
+  buildHostMeshDirectEndpoints,
+  collectRankedHostDirectCandidates,
+  rankHostDirectCandidate,
+  type HostInterfaceFilterHooks,
+  type NetBirdStatusSnapshot,
+} from "./netbirdMesh.ts";
 
 /** Maximum unredeemed single-use direct-link tickets retained in memory under reconnect storms. */
 export const MAX_PENDING_TICKETS = 256;
@@ -156,6 +167,8 @@ export interface DirectServerOptions {
   udpOffer?: (deviceId: string, ticket: string, key: Buffer, expiresAt: number) => DirectUdpPunchOffer | undefined;
   /** Optional loopback UDP-bridge backlog reporter keyed by the bridge's local TCP source port. */
   bridgeBufferedBytes?: (remotePort: number) => number | undefined;
+  /** Optional NetBird CLI status probe override (pass `{ enabled: false }` or inject mock probe in tests). */
+  netbirdProbe?: NetBirdStatusProbe;
 }
 
 const MAX_DIRECT_ADDRS = 8;
@@ -192,32 +205,6 @@ const PHYSICAL_NIC_INTERFACE_PREFIXES = [
   "ethernet",
 ] as const;
 
-const VPN_INTERFACE_PREFIXES = [
-  "wt",
-  "netbird",
-  "tailscale",
-  "wg",
-  "utun",
-  "tun",
-  "tap",
-  "zt",
-  "ipsec",
-  "ppp",
-] as const;
-
-const DIRECT_VPN_MIN_QUOTA = 2;
-
-const DIRECT_PRIORITY_PHYSICAL_LAN = 0;
-const DIRECT_PRIORITY_GENERIC_LAN = 1;
-const DIRECT_PRIORITY_VPN_PRIVATE = 2;
-const DIRECT_PRIORITY_VPN_CGNAT = 3;
-const DIRECT_PRIORITY_PHYSICAL_PUBLIC = 4;
-const DIRECT_PRIORITY_OTHER = 5;
-const DIRECT_PRIORITY_VIRTUAL_BRIDGE = 100;
-
-const isPrivate = (a: string) => /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(a);
-const isVpn = (a: string) => /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(a);
-
 /**
  * True for virtual VM/container/Apple-peer bridge interfaces (`bridge100..103`, `vmenet*`,
  * `vmnet*`, `vboxnet*`, `docker*`, `br-*`, `virbr*`, `cni*`, `flannel*`, `podman*`, `kube*`,
@@ -251,24 +238,23 @@ export function isNonRoutableDirectAddress(address: string): boolean {
   return false;
 }
 
+const HOST_IFACE_FILTER_HOOKS: HostInterfaceFilterHooks = {
+  isVirtualBridge: isVirtualBridgeInterface,
+  isPhysicalLan: isPhysicalLanInterface,
+  isNonRoutable: isNonRoutableDirectAddress,
+};
+
 /**
  * Deterministic priority for direct-link and WebRTC ICE interface selection (lower is preferred):
- * physical LAN (`en0`/`eth0`/`wlan0`) < generic LAN < VPN private (`wt*`/`netbird*`/`utun*`/`wg*`) <
- * CGNAT VPN (`100.64.0.0/10`, NetBird/WireGuard/Tailscale) < physical public < other < virtual bridges.
+ * physical LAN (`en0`/`eth0`/`wlan0`) < generic LAN < NetBird P2P < Tailscale P2P <
+ * CGNAT/mesh VPN < generic private VPN < physical public < other < virtual bridges.
  */
-export function rankDirectInterfacePriority(name: string, address: string): number {
-  if (isVirtualBridgeInterface(name)) return DIRECT_PRIORITY_VIRTUAL_BRIDGE;
-  const lower = name.trim().toLowerCase();
-  const physical = PHYSICAL_NIC_INTERFACE_PREFIXES.some((prefix) => lower.startsWith(prefix));
-  const vpnIface = VPN_INTERFACE_PREFIXES.some((prefix) => lower.startsWith(prefix));
-  if (isPrivate(address)) {
-    if (physical) return DIRECT_PRIORITY_PHYSICAL_LAN;
-    if (vpnIface) return DIRECT_PRIORITY_VPN_PRIVATE;
-    return DIRECT_PRIORITY_GENERIC_LAN;
-  }
-  if (isVpn(address)) return DIRECT_PRIORITY_VPN_CGNAT;
-  if (physical) return DIRECT_PRIORITY_PHYSICAL_PUBLIC;
-  return DIRECT_PRIORITY_OTHER;
+export function rankDirectInterfacePriority(
+  name: string,
+  address: string,
+  netbird?: NetBirdStatusSnapshot | null,
+): number {
+  return rankHostDirectCandidate(name, address, "IPv4", HOST_IFACE_FILTER_HOOKS, netbird).rank;
 }
 
 /**
@@ -296,87 +282,25 @@ export function collectVirtualBridgeAddresses(
   return virtual;
 }
 
-function compareInterfaceNames(a: string, b: string): number {
-  return a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
-}
-
-function collectRankedDirectCandidates(
+/** IPv4 addresses a client could reach this computer at: physical LAN first, with NetBird-prioritized VPN quota. */
+export function directAddrs(
   nets = networkInterfaces(),
-): Array<{ name: string; address: string; rank: number; isVpnEntry: boolean }> {
-  const candidates: Array<{ name: string; address: string; rank: number; isVpnEntry: boolean }> = [];
-  for (const [name, entries] of Object.entries(nets)) {
-    if (!entries || isVirtualBridgeInterface(name)) continue;
-    const lower = name.trim().toLowerCase();
-    const vpnIface = VPN_INTERFACE_PREFIXES.some((prefix) => lower.startsWith(prefix));
-    for (const n of entries) {
-      if (
-        !n ||
-        !(n.family === "IPv4" || (n.family as unknown) === 4) ||
-        n.internal ||
-        isNonRoutableDirectAddress(n.address)
-      ) {
-        continue;
-      }
-      candidates.push({
-        name,
-        address: n.address,
-        rank: rankDirectInterfacePriority(name, n.address),
-        isVpnEntry: vpnIface || isVpn(n.address),
-      });
-    }
-  }
-  candidates.sort(
-    (a, b) => a.rank - b.rank || compareInterfaceNames(a.name, b.name) || a.address.localeCompare(b.address),
-  );
-  const seen = new Set<string>();
-  const unique: Array<{ name: string; address: string; rank: number; isVpnEntry: boolean }> = [];
-  for (const c of candidates) {
-    if (seen.has(c.address)) continue;
-    seen.add(c.address);
-    unique.push(c);
-  }
-  if (unique.length <= MAX_DIRECT_ADDRS) return unique;
-  // Reserve VPN quota so hosts with 8+ LAN adapters never starve NetBird/WireGuard/CGNAT VPN endpoints.
-  const vpnEntries = unique.filter((c) => c.isVpnEntry);
-  const vpnReserve = Math.min(vpnEntries.length, Math.min(DIRECT_VPN_MIN_QUOTA, MAX_DIRECT_ADDRS - 1));
-  const nonVpnBudget = MAX_DIRECT_ADDRS - vpnReserve;
-  const picked = new Set<string>();
-  const out: Array<{ name: string; address: string; rank: number; isVpnEntry: boolean }> = [];
-  for (const c of unique) {
-    if (out.length >= nonVpnBudget) break;
-    if (c.isVpnEntry) continue;
-    picked.add(c.address);
-    out.push(c);
-  }
-  for (let i = 0; i < vpnReserve; i += 1) {
-    const v = vpnEntries[i]!;
-    if (!picked.has(v.address) && out.length < MAX_DIRECT_ADDRS) {
-      picked.add(v.address);
-      out.push(v);
-    }
-  }
-  for (const c of unique) {
-    if (out.length >= MAX_DIRECT_ADDRS) break;
-    if (picked.has(c.address)) continue;
-    picked.add(c.address);
-    out.push(c);
-  }
-  out.sort((a, b) => a.rank - b.rank || compareInterfaceNames(a.name, b.name) || a.address.localeCompare(b.address));
-  return out;
+  netbird?: NetBirdStatusSnapshot | null,
+): string[] {
+  return collectRankedHostDirectCandidates(nets, HOST_IFACE_FILTER_HOOKS, {
+    netbird,
+    includeMeshIpv6: false,
+    maxEntries: MAX_DIRECT_ADDRS,
+  }).map((c) => c.address);
 }
 
-/** IPv4 addresses a client could reach this computer at: physical LAN first, with reserved VPN quota. */
-export function directAddrs(nets = networkInterfaces()): string[] {
-  return collectRankedDirectCandidates(nets).map((c) => c.address);
-}
-
-/** Typed direct endpoints preserving VPN interface classification even on RFC1918 mesh VPN subnets. */
-export function directTypedEndpoints(port: number, nets = networkInterfaces()): DirectEndpoint[] {
-  return collectRankedDirectCandidates(nets).map((c) => ({
-    host: c.address,
-    port,
-    kind: c.isVpnEntry ? "vpn" : isPrivate(c.address) ? "lan" : "public",
-  }));
+/** Typed direct endpoints preserving NetBird/Tailscale mesh provider & VPN classification across IPv4 + mesh IPv6. */
+export function directTypedEndpoints(
+  port: number,
+  nets = networkInterfaces(),
+  netbird?: NetBirdStatusSnapshot | null,
+): DirectEndpoint[] {
+  return buildHostMeshDirectEndpoints(port, nets, HOST_IFACE_FILTER_HOOKS, netbird);
 }
 
 export class DirectServer {
@@ -390,13 +314,20 @@ export class DirectServer {
   private beat: NodeJS.Timeout | null = null;
   private localToken: string | null = null;
   private usedLocalNonces = new Set<string>();
+  private readonly netbirdProbe: NetBirdStatusProbe;
 
   constructor(opts: DirectServerOptions) {
     this.opts = opts;
+    this.netbirdProbe = opts.netbirdProbe ?? new NetBirdStatusProbe();
+  }
+
+  /** Returns the latest non-blocking cached NetBird daemon snapshot, if detected. */
+  netbirdStatus(): NetBirdStatusSnapshot | null {
+    return this.netbirdProbe.getCachedSnapshot();
   }
 
   async start(): Promise<void> {
-    const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024 });
+    const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 * 1024, perMessageDeflate: false });
     const http = createServer((req, res) => {
       const reqPath = (() => {
         try {
@@ -433,6 +364,12 @@ export class DirectServer {
       }
       res.statusCode = 404;
       res.end();
+    });
+    http.keepAliveTimeout = DIRECT_SERVER_HTTP_KEEPALIVE_TIMEOUT_MS;
+    http.headersTimeout = DIRECT_SERVER_HTTP_HEADERS_TIMEOUT_MS;
+    http.on("connection", (socket) => {
+      socket.setNoDelay(true);
+      socket.setKeepAlive(true, DIRECT_SERVER_TCP_KEEPALIVE_MS);
     });
     http.on("upgrade", (req, socket, head) => this.upgrade(wss, req, socket, head));
     const listenOn = (port: number, host: string) =>
@@ -491,6 +428,8 @@ export class DirectServer {
     this.localToken = randomBytes(32).toString("hex");
     this.usedLocalNonces.clear();
     this.publishLocalBootstrap();
+    // Kick off non-blocking NetBird status discovery so macOS utun* NetBird IP is cached before first offer.
+    this.netbirdProbe.getCachedSnapshot();
     if (this.opts.log) {
       void this.diagnoseFirewall().then((diag) => {
         if (diag.blockingInbound || diag.stealthMode) {
@@ -595,7 +534,11 @@ export class DirectServer {
   }
 
   /** A ticket for `deviceId` (the caller the relay authenticated). */
-  offer(deviceId: string, nets = networkInterfaces()): DirectOffer {
+  offer(
+    deviceId: string,
+    nets = networkInterfaces(),
+    netbirdOverride?: NetBirdStatusSnapshot | null,
+  ): DirectOffer {
     if (!this.port) throw new Error("direct links are off");
     const now = Date.now();
     for (const [k, v] of this.tickets) {
@@ -610,9 +553,10 @@ export class DirectServer {
     const key = randomBytes(32);
     const expiresAt = now + TICKET_MS;
     this.tickets.set(ticket, { deviceId, key, expiresAt });
-    const addrs = directAddrs(nets);
+    const netbird = netbirdOverride !== undefined ? netbirdOverride : this.netbirdProbe.getCachedSnapshot();
+    const addrs = directAddrs(nets, netbird);
     const rawExtra = [
-      ...directTypedEndpoints(this.port, nets),
+      ...directTypedEndpoints(this.port, nets, netbird),
       ...(this.opts.extraEndpoints?.() ?? []),
       ...buildIpv6DirectEndpoints(this.port, nets),
     ];
@@ -639,7 +583,7 @@ export class DirectServer {
     socket.on("error", () => socket.destroy());
     const tcp = socket as import("node:net").Socket;
     if (typeof tcp.setNoDelay === "function") tcp.setNoDelay(true);
-    if (typeof tcp.setKeepAlive === "function") tcp.setKeepAlive(true, 15_000);
+    if (typeof tcp.setKeepAlive === "function") tcp.setKeepAlive(true, DIRECT_SERVER_TCP_KEEPALIVE_MS);
     let url: URL;
     try {
       url = new URL(req.url ?? "/", "http://x");
@@ -738,6 +682,7 @@ export class DirectServer {
   }
 
   stop(): void {
+    this.netbirdProbe.dispose();
     this.removeLocalBootstrap();
     this.localToken = null;
     this.usedLocalNonces.clear();

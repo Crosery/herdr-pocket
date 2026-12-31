@@ -10,6 +10,7 @@
 import {
   DIRECT_FAST_REPROBE_DELAYS_MS,
   DIRECT_LAN_PREFERENCE_GRACE_MS,
+  DIRECT_OVERFLOW_DIAL_STAGGER_MS,
   DIRECT_ROUTE_FAIL_BACKOFF_BASE_MS,
   DIRECT_ROUTE_FAIL_BACKOFF_MAX_MS,
   DIRECT_ROUTE_MEMORY_TTL_MS,
@@ -70,7 +71,7 @@ export interface MobileNetworkTopologyHints {
 
 const MOBILE_HOTSPOT_IFACE_RE = /^(?:bridge100|ap\d+|pdp_ip\d+|rndis\d+|usb\d+)$/i;
 const MOBILE_WIFI_IFACE_RE = /^(?:en\d+|wlan\d+|wlp\S+|wi-fi|wifi)$/i;
-const MOBILE_VPN_IFACE_RE = /^(?:utun\d+|tun\d+|wt\d*|netbird\S*|tailscale\d*|wg\d+|zt\S+|ipsec\d*)$/i;
+const MOBILE_VPN_IFACE_RE = /^(?:utun\d+|tun\d+|wt\d*|nb\d+|netbird(?:\b|[\s_-].*|\d*)|tailscale\d*|wg\d+|zt\S+|ipsec\d*)$/i;
 
 function isMobileHotspotSubnetIpv4(addr: string): boolean {
   const oct = parseDirectIpv4Octets(addr);
@@ -582,7 +583,7 @@ export function buildMobileDirectDialQueue(
   const toLane = (ep: DirectEndpoint): "lan" | "vpn" | "other" => (ep.kind === "lan" ? "lan" : ep.kind === "vpn" ? "vpn" : "other");
   const queue = [
     ...plan.firstBatch.map((ep) => ({ ep, delayMs: 0, inFirst: true, lane: toLane(ep) })),
-    ...plan.overflow.map((ep, idx) => ({ ep, delayMs: (idx + 1) * 120, inFirst: false, lane: toLane(ep) })),
+    ...plan.overflow.map((ep, idx) => ({ ep, delayMs: (idx + 1) * DIRECT_OVERFLOW_DIAL_STAGGER_MS, inFirst: false, lane: toLane(ep) })),
   ];
   return { queue, firstBatchLanCount: plan.firstBatch.filter((ep) => ep.kind === "lan").length };
 }
