@@ -124,6 +124,11 @@ jobs:
     name: Core CI release gate
     needs: meta
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -134,26 +139,47 @@ jobs:
         with:
           node-version: 24
           cache: pnpm
+      - id: ci_check
+        name: Check whether exact-SHA CI already passed
+        run: |
+          head_sha=$(git rev-parse HEAD)
+          ci_ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=${head_sha}&status=completed&per_page=10" \
+            --jq '[.workflow_runs[] | select(.conclusion == "success")] | length > 0' 2>/dev/null || echo "false")
+          echo "ci_passed=$ci_ok" >> "$GITHUB_OUTPUT"
+          echo "Exact commit $head_sha prior CI green: $ci_ok"
       - run: pnpm install --frozen-lockfile
-      - run: pnpm typecheck
-      - run: pnpm --filter @herdr-pocket/protocol test
-      - run: pnpm --filter @herdr-pocket/relay test
-      - run: pnpm --filter @herdr-pocket/hostd test
-      - run: pnpm --filter @herdr-pocket/update test
-      - run: node --test tests/contracts/*.test.ts
-      - run: node --test tests/guardrails/*.test.ts
-      - run: node --test tests/bugs/issue98-linux-webkit-working-cpu-and-malloc-bugs.test.ts
-      - run: node scripts/verify/hygiene.mjs
-      - name: Desktop typecheck
-        working-directory: apps/desktop
+      - name: Parallel core typecheck, hygiene, contracts & guardrails
         run: |
-          pnpm install --frozen-lockfile
-          pnpm typecheck
-      - name: Mobile typecheck
-        working-directory: apps/mobile
+          set -euo pipefail
+          pids=()
+          (pnpm typecheck) & pids+=($!)
+          (node --test tests/contracts/*.test.ts) & pids+=($!)
+          (node --test tests/guardrails/*.test.ts) & pids+=($!)
+          (node --test tests/bugs/issue98-linux-webkit-working-cpu-and-malloc-bugs.test.ts) & pids+=($!)
+          (node scripts/verify/hygiene.mjs) & pids+=($!)
+          fail=0
+          for p in "${pids[@]}"; do wait "$p" || fail=1; done
+          exit "$fail"
+      - name: Parallel workspace unit tests (when exact-SHA CI has not yet passed)
+        if: steps.ci_check.outputs.ci_passed != 'true'
         run: |
-          pnpm install --frozen-lockfile --ignore-workspace
-          pnpm typecheck
+          set -euo pipefail
+          pids=()
+          (pnpm --filter @herdr-pocket/protocol test && pnpm --filter @herdr-pocket/update test) & pids+=($!)
+          (pnpm --filter @herdr-pocket/relay test) & pids+=($!)
+          (pnpm --filter @herdr-pocket/hostd test) & pids+=($!)
+          fail=0
+          for p in "${pids[@]}"; do wait "$p" || fail=1; done
+          exit "$fail"
+      - name: Desktop & Mobile typecheck
+        run: |
+          set -euo pipefail
+          (cd apps/desktop && pnpm install --frozen-lockfile && pnpm typecheck) & p1=$!
+          (cd apps/mobile && pnpm install --frozen-lockfile --ignore-workspace && pnpm typecheck) & p2=$!
+          fail=0
+          wait "$p1" || fail=1
+          wait "$p2" || fail=1
+          exit "$fail"
 
   bundle:
     needs: [meta, gate]
@@ -406,11 +432,47 @@ jobs:
           codesign --force --sign - --timestamp=none "$app_dst"
           codesign -dv "$app_dst" 2>&1 | grep -E "^(Identifier|Signature)"
           (cd "$RUNNER_TEMP/ipa" && ditto -c -k --sequesterRsrc --keepParent Payload "$GITHUB_WORKSPACE/dist/atmamis-$VERSION-ios-arm64.ipa")
+          ditto -c -k --sequesterRsrc --keepParent "$app_src" "$RUNNER_TEMP/ios-archive-app.zip"
       - uses: actions/upload-artifact@v7
         with:
           name: ios
           path: dist/atmamis-${{ needs.meta.outputs.version }}-ios-arm64.ipa
           if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ios-archive-app
+          path: ${{ runner.temp }}/ios-archive-app.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  # Decoupled from `release` so App Store Connect upload latency never blocks GitHub Release publication.
+  ios-testflight:
+    needs: [meta, ios]
+    if: needs.meta.outputs.build_ios == 'true' && (github.event_name == 'push' || inputs.upload_testflight == true || inputs.upload_testflight == 'true')
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+      XCODE_APP: /Applications/Xcode_26.6.app
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.meta.outputs.tag }}
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s "$XCODE_APP"
+          xcodebuild -version | tee /dev/stderr | grep -q "^Xcode 26.6"
+      - uses: actions/download-artifact@v8
+        with:
+          name: ios-archive-app
+          path: ${{ runner.temp }}/tf-in
+      - name: Unpack archived iOS app
+        run: |
+          mkdir -p "$RUNNER_TEMP/tf-app"
+          ditto -x -k "$RUNNER_TEMP/tf-in/ios-archive-app.zip" "$RUNNER_TEMP/tf-app"
+          app_src=$(find "$RUNNER_TEMP/tf-app" -maxdepth 2 -name "*.app" | head -n 1)
+          test -n "$app_src"
+          echo "IOS_ARCHIVE_APP_PATH=$app_src" >> "$GITHUB_ENV"
       - name: Sign and upload to TestFlight
         if: github.event_name == 'push' || inputs.upload_testflight == true || inputs.upload_testflight == 'true'
         env:

@@ -22,6 +22,7 @@ import { constants, existsSync, readdirSync, readlinkSync, statSync } from "node
 import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { shouldPreserveBoundFdOnEmptyLsofResult } from "./darwinLsofGuard.ts";
 import { cleanTitle } from "./util.ts";
 
 import {
@@ -1319,22 +1320,16 @@ export class SessionHints {
         const nextId = await this.selectFd(canon, entries);
         if (this.darwinLsofInvalidated.has(pid) || (this.darwinLsofQueued.has(pid) && this.darwinLsofQueued.get(pid) !== canon)) continue;
         const prev = this.fdCache.get(pid);
+        if (!nextId && shouldPreserveBoundFdOnEmptyLsofResult(prev, entries.length, canon)) {
+          this.fdCache.set(pid, { ...prev!, expiresAt: doneAt + this.darwinFdMissTtlMs, swr: true });
+          continue;
+        }
         const prevId = prev?.harness === canon ? prev.id : undefined;
         if (nextId !== prevId) changed = true;
         if (nextId) {
-          this.fdCache.set(pid, {
-            harness: canon,
-            id: nextId,
-            expiresAt: doneAt + this.darwinFdHitTtlMs,
-            swr: true,
-          });
+          this.fdCache.set(pid, { harness: canon, id: nextId, expiresAt: doneAt + this.darwinFdHitTtlMs, swr: true });
         } else {
-          this.fdCache.set(pid, {
-            harness: canon,
-            id: undefined,
-            expiresAt: doneAt + this.darwinFdMissTtlMs,
-            swr: false,
-          });
+          this.fdCache.set(pid, { harness: canon, id: undefined, expiresAt: doneAt + this.darwinFdMissTtlMs, swr: false });
         }
       }
     } catch {

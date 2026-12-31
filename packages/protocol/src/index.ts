@@ -119,6 +119,10 @@ export interface Device {
   kind: DeviceKind;
   platform?: string; // darwin | linux | ios | android | h5-ios | h5-macos | ...
   online: boolean;
+  /** Additive presence phase during Relay host-disconnect grace windows (`reconnecting` retains last agents snapshot). */
+  connectionState?: "online" | "reconnecting" | "offline";
+  /** Epoch ms when an active `reconnecting` grace window expires if the host has not returned. */
+  graceExpiresAt?: number;
   createdAt: number; // epoch ms
   lastSeenAt: number; // epoch ms
   /** Agent sources a host can bridge, e.g. ["hc", "herdr", "uniflo"]. */

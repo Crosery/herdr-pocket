@@ -13,6 +13,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  bundle:
+    name: Release bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Release bundle
+        run: |
+          scripts/pack-release.sh dist
+          ls -l dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bundle
+          path: dist/atmamis-*.tar.gz
+          if-no-files-found: error
+          retention-days: 3
+
   server:
     name: Relay and host
     runs-on: ubuntu-latest
@@ -81,20 +103,10 @@ jobs:
           node scripts/verify/test-guard.mjs --base "origin/${BASE_REF}"
       - name: Shell scripts
         run: shellcheck -S warning scripts/*.sh
-      - name: Release bundle
-        run: |
-          scripts/pack-release.sh dist
-          ls -l dist
-      - uses: actions/upload-artifact@v7
-        with:
-          name: bundle
-          path: dist/atmamis-*.tar.gz
-          if-no-files-found: error
-          retention-days: 3
 
   windows:
     name: Windows computer
-    needs: server
+    needs: bundle
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
@@ -128,7 +140,7 @@ jobs:
   # starting agents (no desktop app on Windows: hc run), through a relay on the runner.
   windows-agents:
     name: Windows agents
-    needs: server
+    needs: bundle
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -184,8 +196,12 @@ jobs:
         run: node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --test ../../tests/bugs/mobile-bugs.test.ts ../../tests/bugs/mobile-theme-complete-parity-bugs.test.ts ../../tests/bugs/mobile-file-browser-and-links-bugs.test.ts ../../tests/bugs/v0319-mobile-ui-redesign-and-occlusion-bugs.test.ts ../../tests/bugs/mobile-walkthrough-route-sync-bugs.test.ts
 
   desktop:
-    name: Desktop & Harmony UI
+    name: Desktop & Harmony UI (${{ matrix.shard }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [unit-1, unit-2, browser-1, browser-2]
     defaults:
       run:
         working-directory: apps/desktop
@@ -198,20 +214,28 @@ jobs:
           cache: pnpm
           cache-dependency-path: apps/desktop/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
-      - run: pnpm typecheck
+      - if: matrix.shard == 'unit-1'
+        run: pnpm typecheck
       - name: Check Chromium startup and warm the runner before browser gates
+        if: matrix.shard != 'unit-1'
         run: node ../../scripts/verify/prepare-chromium.mjs
-      - run: node --import ./test/_loader.mjs --test --test-concurrency=1 "test/*.test.ts"
+      - name: Run desktop test shard (${{ matrix.shard }})
+        working-directory: .
+        run: node scripts/verify/run-desktop-ci-shard.mjs --shard ${{ matrix.shard }}
       - name: Bug regression tests (desktop)
+        if: matrix.shard == 'unit-2'
         working-directory: .
         run: node --import ./apps/desktop/test/_loader.mjs --test tests/bugs/desktop-bugs.test.ts
       - name: Bug regression tests (native browser parity, spaces hub, space 1:1 parity, assistant card layout, auto cookie sync, yellow thumb, AI browser stage/cursor parity & tab badges/PiP)
+        if: matrix.shard == 'unit-2'
         working-directory: .
         run: node --test tests/bugs/browser-native-workbench-parity-bugs.test.ts tests/bugs/browser-spaces-hub-layout-bugs.test.ts tests/bugs/browser-space-instance-parity-bugs.test.ts tests/bugs/assistant-card-header-overlap-bugs.test.ts tests/bugs/browser-auto-cookie-sync-bugs.test.ts tests/bugs/browser-space-yellow-thumb-bugs.test.ts tests/bugs/ai-browser-stage-cursor-parity-bugs.test.ts tests/bugs/desktop-browser-edge-and-pip-bugs.test.ts
-      - run: pnpm build
+      - if: matrix.shard == 'unit-1'
+        run: pnpm build
         env:
           NODE_OPTIONS: "--max-old-space-size=6144"
-      - run: pnpm build:harmony
+      - if: matrix.shard == 'unit-1'
+        run: pnpm build:harmony
         env:
           NODE_OPTIONS: "--max-old-space-size=6144"
 

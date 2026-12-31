@@ -25,6 +25,7 @@ pub mod freeze_watchdog;
 pub mod linux_env;
 mod local_btw;
 mod local_hostd_rescue;
+pub(crate) mod local_deps;
 pub mod local_media;
 mod local_models;
 pub mod local_session_events;
@@ -238,64 +239,7 @@ fn config_str(cfg: &serde_json::Value, keys: &[&str]) -> Option<String> {
         .map(ToString::to_string)
 }
 
-pub(crate) fn is_program(path: &Path) -> bool {
-    match fs::metadata(path) {
-        Ok(meta) if meta.is_file() => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                meta.permissions().mode() & 0o111 != 0
-            }
-            #[cfg(not(unix))]
-            {
-                true
-            }
-        }
-        _ => false,
-    }
-}
-
-/// A desktop app on macOS starts with launchd's short PATH, so this also looks where
-/// installers put command-line tools (`~/.local/bin` is where herdr and herdr-pocket go).
-pub(crate) fn find_program_path(name: &str) -> Option<PathBuf> {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
-    #[cfg(not(windows))]
-    {
-        if let Some(home) = home_dir() {
-            dirs.extend([".local/bin", ".cargo/bin", "bin"].map(|sub| home.join(sub)));
-        }
-        dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map(PathBuf::from));
-    }
-    #[cfg(windows)]
-    {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
-            dirs.push(local.join("Programs").join("herdr-core"));
-            dirs.push(local.join("Programs").join("herdr-pocket").join("bin"));
-        }
-    }
-    #[cfg(windows)]
-    let names: Vec<String> = ["exe", "cmd", "bat"]
-        .iter()
-        .map(|ext| format!("{name}.{ext}"))
-        .collect();
-    #[cfg(not(windows))]
-    let names: Vec<String> = vec![name.to_string()];
-    for dir in dirs {
-        for n in &names {
-            let candidate = dir.join(n);
-            if is_program(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-fn find_program(name: &str) -> bool {
-    find_program_path(name).is_some()
-}
+pub(crate) use local_deps::{find_program, find_program_path, is_program, uniflo_running};
 
 /// The daemon's control pipe on Windows, as apps/hostd/src/platform.ts `controlAddress` names
 /// it: the first 16 hex digits of sha256(config folder, lowercased). `dir` must be the exact
@@ -339,12 +283,6 @@ fn daemon_running(dir: &Path) -> Option<bool> {
         let _ = dir;
         None
     }
-}
-
-/// Uniflo's local API, at the daemon's default address (apps/hostd/src/uniflo.ts).
-fn uniflo_running() -> bool {
-    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 7311));
-    std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
 }
 
 #[tauri::command]

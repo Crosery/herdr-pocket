@@ -1,14 +1,12 @@
 import { execFileSync } from "node:child_process";
-import {
-  chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync,
-  readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync,
-} from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { cpus, homedir, loadavg, uptime } from "node:os";
 import { basename, dirname, join } from "node:path";
 import {
   SHELL_HARNESSES, agentKey, canonicalUnifloHarnessId,
   type Agent, type AgentStatus, type RestorableSession, type RestoreListParams, type RestoreResumeResult, type SessionInfo,
 } from "@herdr-pocket/protocol";
+import { SingleFlightAtomicFileWriter, writeAtomicFileSyncNoFsync } from "./asyncAtomicFile.ts";
 import { CONFIG_DIR } from "./config.ts";
 import { ensureWorkspaceTrustForCommand } from "./codexTrust.ts";
 import { checkFolder, hasGarbledDisplayChars, resumeArgv, sanitizeDisplayText, withProgramPath } from "./create.ts";
@@ -344,38 +342,9 @@ export function canonicalSessionIdentity(
   return canon ? `${canon}:${sid}` : undefined;
 }
 
-/** Writes UTF-8 content atomically with `fsync` before rename, cleaning up temp files on failure (e.g. ENOSPC). */
+/** Synchronous atomic write without blocking `fsyncSync` (used only by explicit shutdown/test flushes). */
 function writeAtomicFileSync(targetPath: string, content: string): void {
-  mkdirSync(dirname(targetPath), { recursive: true, mode: 0o700 });
-  const tmp = `${targetPath}.tmp.${process.pid}.${Date.now()}`;
-  let fd: number | null = null;
-  try {
-    fd = openSync(tmp, "w", 0o600);
-    writeFileSync(fd, content, "utf8");
-    fsyncSync(fd);
-    closeSync(fd);
-    fd = null;
-    renameSync(tmp, targetPath);
-    try {
-      chmodSync(targetPath, 0o600);
-    } catch {
-      // ignore on Windows / restricted FS
-    }
-  } catch (err) {
-    if (fd !== null) {
-      try {
-        closeSync(fd);
-      } catch {
-        // ignore close error
-      }
-    }
-    try {
-      unlinkSync(tmp);
-    } catch {
-      // ignore cleanup error
-    }
-    throw err;
-  }
+  writeAtomicFileSyncNoFsync(targetPath, content);
 }
 
 /** Returns true only for known AI agent harnesses or Uniflo-tracked sessions (excludes vim/ssh/npm/etc.). */
@@ -817,6 +786,8 @@ function isCrashKilledFinishedTerminal(
 export class AgentSessionRestorer {
   private deps: SessionRestorerDeps;
   private statePath: string;
+  private readonly stateWriter: SingleFlightAtomicFileWriter;
+  private readonly sidecarWriter: SingleFlightAtomicFileWriter;
   private state: RestoreStateFile;
   private previousBootBucket: number | null = null;
   private previousBootId: string | undefined = undefined;
@@ -870,6 +841,8 @@ export class AgentSessionRestorer {
   constructor(deps: SessionRestorerDeps) {
     this.deps = deps;
     this.statePath = deps.statePath ?? RESTORE_STATE_PATH;
+    this.stateWriter = new SingleFlightAtomicFileWriter(this.statePath);
+    this.sidecarWriter = new SingleFlightAtomicFileWriter(this.workingSidecarPath());
     const now = this.now();
     const curBoot = this.bootBucket();
     const curBootId = this.bootId();
@@ -1097,31 +1070,39 @@ export class AgentSessionRestorer {
     }
     // Debounce membership changes, but retain the individual time of each working -> idle edge.
     const sig = JSON.stringify([Object.keys(working).sort(), recent]);
-    if (!force && sig === this.lastWorkingSidecarSig) return;
+    const writerBusy = this.sidecarWriter.isBusy();
+    if (!force && !writerBusy && sig === this.lastWorkingSidecarSig) return;
+    this.sidecarWriter.bumpGeneration();
     try {
-      writeAtomicFileSync(
-        this.workingSidecarPath(),
-        `${JSON.stringify({
-          version: 1,
-          updatedAt: now,
-          working,
-          recentWorking: { capturedAt: now, working: recent },
-        })}\n`,
-      );
+      writeAtomicFileSync(this.workingSidecarPath(), `${JSON.stringify({ version: 1, updatedAt: now, working, recentWorking: { capturedAt: now, working: recent } })}\n`);
       this.lastWorkingSidecarSig = sig;
     } catch {
       // Best-effort priority hint; never fail hostd on transient disk error.
     }
   }
 
+  private flushWorkingSidecarAsync(): void {
+    if (this.workingSidecarTimer) { clearTimeout(this.workingSidecarTimer); this.workingSidecarTimer = null; }
+    const now = this.now();
+    const working: Record<string, number> = {};
+    const recent: Record<string, number> = {};
+    for (const [addr, e] of Object.entries(this.state.entries)) {
+      if (e.exitedToShellAt != null) continue;
+      if (e.lastStatus === "working" || (e.lastStatus === "blocked" && e.lastWorkingAt !== undefined)) working[addr] = e.lastWorkingAt ?? e.lastSeenAt ?? now;
+      else if (e.lastWorkingAt && now >= e.lastWorkingAt && now - e.lastWorkingAt <= SHUTDOWN_TEARDOWN_WORKING_GRACE_MS) recent[addr] = e.lastWorkingAt;
+    }
+    const sig = JSON.stringify([Object.keys(working).sort(), recent]);
+    if (!this.sidecarWriter.isBusy() && sig === this.lastWorkingSidecarSig) return;
+    const payload = `${JSON.stringify({ version: 1, updatedAt: now, working, recentWorking: { capturedAt: now, working: recent } })}\n`;
+    void this.sidecarWriter.enqueue({ content: payload }).then((outcome) => {
+      if (outcome.committed) this.lastWorkingSidecarSig = sig;
+    });
+  }
+
   private scheduleWorkingSidecarSave(): void {
-    if (this.stopped) return;
-    if (this.workingSidecarTimer) return;
+    if (this.stopped || this.workingSidecarTimer) return;
     const delayMs = Math.min(WORKING_SIDECAR_DEBOUNCE_MS, this.deps.saveDebounceMs ?? WORKING_SIDECAR_DEBOUNCE_MS);
-    this.workingSidecarTimer = setTimeout(() => {
-      this.workingSidecarTimer = null;
-      this.flushWorkingSidecar();
-    }, delayMs);
+    this.workingSidecarTimer = setTimeout(() => { this.workingSidecarTimer = null; this.flushWorkingSidecarAsync(); }, delayMs);
     this.workingSidecarTimer.unref?.();
   }
 
@@ -1289,7 +1270,7 @@ export class AgentSessionRestorer {
     }
     this.saveTimer = setTimeout(() => {
       this.saveTimer = null;
-      this.flushSave();
+      void this.flushSaveAsync();
     }, targetDelay);
     this.saveTimer.unref?.();
   }
@@ -1347,48 +1328,64 @@ export class AgentSessionRestorer {
     }
     if (removed) {
       this.dirty = true;
-      this.flushSave();
+      void this.flushSaveAsync();
     }
     if (this.sameShellSince.size > 0) {
       this.armSameShellTimer();
     }
   }
 
-  flushSave(force = false, opts?: { skipBackup?: boolean }): boolean {
-    if (this.saveTimer) {
-      clearTimeout(this.saveTimer);
-      this.saveTimer = null;
-    }
-    const now = this.now();
-    const pruned = this.pruneStale(now);
-    const sig = this.computeEntriesSig();
-    if (!force && !this.dirty && !pruned && sig === this.lastSavedSig) return true;
-    if (!force && !this.dirty && Object.keys(this.state.entries).length === 0 && !existsSync(this.statePath)) return true;
+  /** Single-flight non-blocking `fs/promises` persistence used on hot-path timers to avoid event-loop stalls. */
+  async flushSaveAsync(force = false, opts?: { skipBackup?: boolean }): Promise<boolean> {
+    if (this.saveTimer) { clearTimeout(this.saveTimer); this.saveTimer = null; }
+    const now = this.now(), pruned = this.pruneStale(now), sig = this.computeEntriesSig();
+    const writerBusy = this.stateWriter.isBusy();
+    if (!force && !writerBusy && !this.dirty && !pruned && sig === this.lastSavedSig) return true;
+    if (!force && !writerBusy && !this.dirty && Object.keys(this.state.entries).length === 0 && !existsSync(this.statePath)) return true;
     const curBootId = this.bootId();
     this.state.bootBucket = this.bootBucket();
     if (curBootId) this.state.bootId = curBootId;
     this.state.updatedAt = now;
-    try {
-      const serialized = `${JSON.stringify({
-        ...this.state,
-        ...(this.dismissedRecentKeys.size ? { dismissedRecentKeys: [...this.dismissedRecentKeys] } : {}),
-      }, null, 2)}\n`;
-      writeAtomicFileSync(this.statePath, serialized);
-      if (!opts?.skipBackup) {
-        try {
-          writeAtomicFileSync(this.backupPath(), serialized);
-        } catch {
-          // Best-effort backup; never fail primary persistence when disk is nearly full.
-        }
-      }
+    const serialized = `${JSON.stringify({ ...this.state, ...(this.dismissedRecentKeys.size ? { dismissedRecentKeys: [...this.dismissedRecentKeys] } : {}) }, null, 2)}\n`;
+    const outcome = await this.stateWriter.enqueue({
+      content: serialized,
+      ...(opts?.skipBackup ? {} : { backupPath: this.backupPath() }),
+    });
+    if (outcome.committed) {
       this.lastSavedSig = sig;
-      this.lastDiskWriteAt = now;
+      this.lastDiskWriteAt = this.now();
       this.saveFailureBackoffMs = 0;
       this.nextSaveRetryAt = 0;
-      this.dirty = false;
+      if (sig === this.computeEntriesSig()) this.dirty = false;
+      return true;
+    }
+    if (outcome.superseded) return true;
+    this.lastDiskWriteAt = this.now();
+    this.saveFailureBackoffMs = Math.min(this.saveFailureBackoffMs ? this.saveFailureBackoffMs * 2 : 15_000, 5 * 60_000);
+    this.nextSaveRetryAt = this.lastDiskWriteAt + this.saveFailureBackoffMs;
+    this.dirty = true;
+    this.deps.log("warn", `agent-restore save failed: ${outcome.error?.message ?? "unknown error"}`);
+    return false;
+  }
+
+  flushSave(force = false, opts?: { skipBackup?: boolean }): boolean {
+    if (this.saveTimer) { clearTimeout(this.saveTimer); this.saveTimer = null; }
+    const now = this.now(), pruned = this.pruneStale(now), sig = this.computeEntriesSig();
+    const writerBusy = this.stateWriter.isBusy();
+    if (!force && !writerBusy && !this.dirty && !pruned && sig === this.lastSavedSig) return true;
+    if (!force && !writerBusy && !this.dirty && Object.keys(this.state.entries).length === 0 && !existsSync(this.statePath)) return true;
+    const curBootId = this.bootId();
+    this.state.bootBucket = this.bootBucket();
+    if (curBootId) this.state.bootId = curBootId;
+    this.state.updatedAt = now;
+    this.stateWriter.bumpGeneration();
+    try {
+      const serialized = `${JSON.stringify({ ...this.state, ...(this.dismissedRecentKeys.size ? { dismissedRecentKeys: [...this.dismissedRecentKeys] } : {}) }, null, 2)}\n`;
+      writeAtomicFileSync(this.statePath, serialized);
+      if (!opts?.skipBackup) { try { writeAtomicFileSync(this.backupPath(), serialized); } catch {} }
+      this.lastSavedSig = sig; this.lastDiskWriteAt = now; this.saveFailureBackoffMs = 0; this.nextSaveRetryAt = 0; this.dirty = false;
       return true;
     } catch (err) {
-      // Never crash hostd on ENOSPC or transient filesystem error; back off retries to avoid busy log/write spam.
       this.lastDiskWriteAt = now;
       this.saveFailureBackoffMs = Math.min(this.saveFailureBackoffMs ? this.saveFailureBackoffMs * 2 : 15_000, 5 * 60_000);
       this.nextSaveRetryAt = now + this.saveFailureBackoffMs;
@@ -2003,7 +2000,7 @@ export class AgentSessionRestorer {
     }
     if (removed) {
       this.dirty = true;
-      this.flushSave();
+      void this.flushSaveAsync();
     }
   }
 

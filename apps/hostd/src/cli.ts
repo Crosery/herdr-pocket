@@ -40,6 +40,7 @@ import type {
   WorkspaceTask,
 } from "@herdr-pocket/protocol";
 import { CONFIG_DIR, CONFIG_PATH, CONTROL_SOCKET, loadConfig, saveConfig, type HostConfig } from "./config.ts";
+import { acquireDaemonLock } from "./daemonLock.ts";
 import { Host, HOSTD_VERSION, formatHostdLogLine } from "./host.ts";
 import { clipChars, redactLine } from "./logbuf.ts";
 import { IS_WINDOWS } from "./platform.ts";
@@ -1062,6 +1063,18 @@ async function runDaemon(argv: string[]): Promise<void> {
     options: { "read-only": { type: "boolean", default: false }, allow: { type: "string" } },
   });
   const cfg = needConfig();
+  // Acquire OS-level atomic singleton lock BEFORE constructing Host or touching CONTROL_SOCKET.
+  const lockRes = acquireDaemonLock(join(CONFIG_DIR, "hostd.lock"));
+  if (!lockRes.acquired) {
+    fail(`hrp (herdr-pocket) is already running on this computer${lockRes.holderPid ? ` (pid ${lockRes.holderPid})` : ""}.`);
+  }
+  const daemonLock = lockRes.handle;
+  // Secondary check for a legacy daemon running without a lock file; only clean stale socket after lock acquired.
+  if (IS_WINDOWS || existsSync(CONTROL_SOCKET)) {
+    const alive = await control({ op: "state" }).catch(() => null);
+    if (alive) { daemonLock.release(); fail("hrp (herdr-pocket) is already running on this computer."); }
+    if (!IS_WINDOWS) rmSync(CONTROL_SOCKET, { force: true });
+  }
   let shutdownRef: ((replaced?: boolean) => void) | null = null;
   let replacedBeforeReady = false;
   const host = new Host({
@@ -1073,13 +1086,6 @@ async function runDaemon(argv: string[]): Promise<void> {
     allow: values.allow?.split(",").map((s) => s.trim()).filter(Boolean),
     onReplaced: () => { if (shutdownRef) shutdownRef(true); else replacedBeforeReady = true; },
   });
-
-  // A Unix socket file outlives a crash; a Windows named pipe goes with its process.
-  if (IS_WINDOWS || existsSync(CONTROL_SOCKET)) {
-    const alive = await control({ op: "state" }).catch(() => null);
-    if (alive) fail("hrp (herdr-pocket) is already running on this computer.");
-    if (!IS_WINDOWS) rmSync(CONTROL_SOCKET, { force: true });
-  }
   const server = createServer((sock) => {
     sock.on(
       "data",
@@ -1187,6 +1193,7 @@ async function runDaemon(argv: string[]): Promise<void> {
     setBrowserPluginLogger(null); getResidentAiBrowserEngine().setLogger(null);
     host.stop(); server.close();
     if (!IS_WINDOWS && !replaced) rmSync(CONTROL_SOCKET, { force: true });
+    daemonLock.release();
     process.exit(0);
   };
   shutdownRef = shutdown;

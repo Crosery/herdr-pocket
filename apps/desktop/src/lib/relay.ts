@@ -2215,7 +2215,7 @@ class SocketClient {
         }
         if (!link) {
           if (!shouldFallbackToRelayOfferOnLocalDialFail({
-            preferLoopback, relayUp: this.ws?.readyState === WebSocket.OPEN, relayHostOnline: this.relayOnlineByHost.get(to),
+            preferLoopback, relayUp: this.ws?.readyState === WebSocket.OPEN, relayHostOnline: this.relayOnlineByHost.get(to), localBootstrapDialFailed: Boolean(localBootstrapErr),
           })) {
             throw localBootstrapErr instanceof Error ? localBootstrapErr : new RelayError("offline", "本机直连暂时未响应，正在重试 127.0.0.1");
           }

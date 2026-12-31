@@ -9,6 +9,18 @@ import { isTauri } from "./bridge";
 import { logger } from "./log";
 
 export const JS_LAG_SLEEP_JUMP_GUARD_MS = 3_000;
+/**
+ * Floor sampling baseline (ms) when the window is unfocused/backgrounded: macOS WKWebView and
+ * Chromium intentionally clamp background `setInterval(250)` timers to 1 Hz (1000ms) while
+ * `document.hidden` stays `false`, which previously emitted ~24k false `main thread blocked ~750ms` logs.
+ */
+export const UNFOCUSED_TIMER_THROTTLE_FLOOR_MS = 1_000;
+/** Range (ms) matching OS/WKWebView 1 Hz timer coalescing when an app window is occluded or App-Napped. */
+const THROTTLED_1HZ_MIN_MS = 930;
+const THROTTLED_1HZ_MAX_MS = 1_120;
+const THROTTLED_1HZ_CONSECUTIVE_TICKS = 3;
+/** Minimum spacing (ms) between consecutive `perf.freeze` telemetry flushes in the live desktop watchdog. */
+export const JS_LAG_REPORT_COOLDOWN_MS = 5_000;
 const CLICK_LABEL_MAX_LEN = 64;
 
 export interface ActivePreviewContext {
@@ -103,6 +115,7 @@ export interface LagTrackerOptions {
   monotonicNowMs?: () => number;
   wallNowMs?: () => number;
   isHidden?: () => boolean;
+  isFocused?: () => boolean;
   onFreeze: (blockMs: number, maxBlockMs: number) => void;
 }
 
@@ -126,12 +139,17 @@ export function makeLagTracker(opts: LagTrackerOptions): LagTrackerHandle {
   const monoNow = opts.monotonicNowMs ?? (() => (typeof performance !== "undefined" ? performance.now() : Date.now()));
   const wallNow = opts.wallNowMs ?? (() => Date.now());
   const isHidden = opts.isHidden ?? (() => typeof document !== "undefined" && Boolean(document.hidden));
+  const isFocused = opts.isFocused ?? (() => (typeof document === "undefined" || typeof document.hasFocus !== "function" ? true : document.hasFocus()));
 
   let timer: ReturnType<typeof setInterval> | null = null;
+  let activeIntervalMs = intervalMs;
   let prevMono = monoNow();
   let prevWall = wallNow();
   let maxObserved = 0;
+  let consecutive1HzTicks = 0;
   let stopped = false;
+
+  const effectiveInterval = (): number => (isFocused() ? intervalMs : Math.max(intervalMs, UNFOCUSED_TIMER_THROTTLE_FLOOR_MS));
 
   const tickNow = (): number => {
     if (stopped || isHidden()) return 0;
@@ -142,9 +160,20 @@ export function makeLagTracker(opts: LagTrackerOptions): LagTrackerHandle {
     prevMono = curMono;
     prevWall = curWall;
     if (Math.abs(wallDelta - monoDelta) >= sleepJumpGuardMs || wallDelta < -sleepJumpGuardMs) {
+      consecutive1HzTicks = 0;
       return 0;
     }
-    const blockMs = Math.max(0, Math.round(monoDelta - intervalMs));
+    const baseInterval = Math.max(activeIntervalMs, effectiveInterval());
+    // Detect OS/WKWebView 1 Hz timer clamping (e.g. occluded window or App Nap while `document.hidden` stays false).
+    if (baseInterval < THROTTLED_1HZ_MIN_MS && monoDelta >= THROTTLED_1HZ_MIN_MS && monoDelta <= THROTTLED_1HZ_MAX_MS) {
+      consecutive1HzTicks += 1;
+      if (consecutive1HzTicks >= THROTTLED_1HZ_CONSECUTIVE_TICKS) {
+        return 0;
+      }
+    } else {
+      consecutive1HzTicks = 0;
+    }
+    const blockMs = Math.max(0, Math.round(monoDelta - baseInterval));
     if (blockMs > maxObserved) maxObserved = blockMs;
     if (blockMs >= thresholdMs) {
       opts.onFreeze(blockMs, maxObserved);
@@ -160,12 +189,17 @@ export function makeLagTracker(opts: LagTrackerOptions): LagTrackerHandle {
   };
 
   const resume = (): void => {
-    if (stopped || isHidden() || timer !== null) return;
+    if (stopped || isHidden()) return;
+    const nextInterval = effectiveInterval();
+    if (timer !== null && activeIntervalMs === nextInterval) return;
+    pause();
+    activeIntervalMs = nextInterval;
     prevMono = monoNow();
     prevWall = wallNow();
+    consecutive1HzTicks = 0;
     timer = setInterval(() => {
       tickNow();
-    }, intervalMs);
+    }, activeIntervalMs);
     (timer as { unref?: () => void }).unref?.();
   };
 
@@ -173,8 +207,15 @@ export function makeLagTracker(opts: LagTrackerOptions): LagTrackerHandle {
     if (isHidden()) pause();
     else resume();
   };
+  const onFocusChange = () => {
+    if (!stopped && !isHidden()) resume();
+  };
   if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
     document.addEventListener("visibilitychange", onVis);
+  }
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("focus", onFocusChange);
+    window.addEventListener("blur", onFocusChange);
   }
   if (!isHidden()) resume();
 
@@ -184,6 +225,10 @@ export function makeLagTracker(opts: LagTrackerOptions): LagTrackerHandle {
       pause();
       if (typeof document !== "undefined" && typeof document.removeEventListener === "function") {
         document.removeEventListener("visibilitychange", onVis);
+      }
+      if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+        window.removeEventListener("focus", onFocusChange);
+        window.removeEventListener("blur", onFocusChange);
       }
     },
     pause,
@@ -197,6 +242,7 @@ export function makeLagTracker(opts: LagTrackerOptions): LagTrackerHandle {
 export function reportDesktopJsLagFreeze(
   blockMs: number,
   shell: { pagePath: string; totalTabs: number; mountedTabs?: number },
+  extra?: { suppressedCount?: number },
 ): void {
   const rt = getWatchdogRuntimeContext();
   logger.warn("perf.freeze", `main thread blocked ${blockMs}ms`, {
@@ -208,6 +254,7 @@ export function reportDesktopJsLagFreeze(
     totalTabs: shell.totalTabs,
     mountedTabs: shell.mountedTabs,
     wvRssMb: rt.wvRssMb ?? undefined,
+    ...(extra?.suppressedCount ? { suppressedCount: extra.suppressedCount } : {}),
   });
 }
 
@@ -224,9 +271,23 @@ export function startDesktopFreezeWatchdogClient(opts: {
     window.addEventListener("pocket:memory-pressure-clear", onMemPressure);
   }
 
+  let lastReportAt = 0;
+  let suppressedCount = 0;
+  let suppressedPeakMs = 0;
   const lag = makeLagTracker({
     onFreeze: (blockMs) => {
-      reportDesktopJsLagFreeze(blockMs, opts.readShellInfo());
+      const now = Date.now();
+      if (lastReportAt > 0 && now - lastReportAt < JS_LAG_REPORT_COOLDOWN_MS) {
+        suppressedCount += 1;
+        if (blockMs > suppressedPeakMs) suppressedPeakMs = blockMs;
+        return;
+      }
+      const peak = Math.max(blockMs, suppressedPeakMs);
+      const suppressed = suppressedCount;
+      lastReportAt = now;
+      suppressedCount = 0;
+      suppressedPeakMs = 0;
+      reportDesktopJsLagFreeze(peak, opts.readShellInfo(), suppressed > 0 ? { suppressedCount: suppressed } : undefined);
     },
   });
 

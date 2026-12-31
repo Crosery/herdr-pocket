@@ -44,12 +44,16 @@ copy scripts
 # Readable by the service user whatever the working copy's modes are.
 chmod -R u+rwX,go+rX,go-w "$stage"
 
+# Use hoisted node_modules so transitive dependencies (e.g. werift -> @shinyoshiaki/jspack) resolve
+# directly without fragile .pnpm symlink hops across tar/Windows junctions or --preserve-symlinks.
 (cd "$stage" && pnpm install --prod --frozen-lockfile --ignore-scripts --config.confirmModulesPurge=false \
-  --filter "@herdr-pocket/relay..." --filter "@herdr-pocket/hostd..." >/dev/null)
+  --config.node-linker=hoisted --filter "@herdr-pocket/relay..." --filter "@herdr-pocket/hostd..." >/dev/null)
 
-# Both CLIs must start from the staged copy before it is packed.
+# Both CLIs and lazy WebRTC (`werift` + `@shinyoshiaki/jspack`) must load cleanly from the staged copy.
 [ "$(node --no-warnings "$stage/apps/hostd/src/cli.ts" --version)" = "$version" ]
 [ "$(node --no-warnings "$stage/apps/relay/src/cli.ts" selftest)" = "$version" ]
+node --no-warnings --input-type=module -e "import { createRequire } from 'node:module'; const r = createRequire(process.argv[1]); const w = await import(r.resolve('werift')); if (typeof w.RTCPeerConnection !== 'function') throw new Error('werift RTCPeerConnection missing');" "$stage/apps/hostd/package.json"
+node --no-warnings --preserve-symlinks --input-type=module -e "import { createRequire } from 'node:module'; const r = createRequire(process.argv[1]); const w = await import(r.resolve('werift')); if (typeof w.RTCPeerConnection !== 'function') throw new Error('werift RTCPeerConnection missing under --preserve-symlinks');" "$stage/apps/hostd/package.json"
 
 file="$out/$name.tar.gz"
 if tar --version 2>/dev/null | grep -q GNU; then

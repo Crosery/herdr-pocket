@@ -52,7 +52,7 @@ import { assertHcTargetAcceptsInput, formatOperatorTargetGuardError } from "./hc
 import { PeerTimeline, peerEnvelope, peerReplyEnvelope } from "./peerTimeline.ts";
 import { DeliverablesRegistry, type DeliverableControlRequest } from "./deliverablesRegistry.ts";
 import { createHostDirectP2pStack, type HostDirectP2pStack } from "./udpDirect.ts";
-import { ReplacedRecoveryTracker, detachPreviousRelaySocket, type ReplacedEventInfo } from "./replacedRecovery.ts";
+import { ReplacedRecoveryTracker, detachPreviousRelaySocket, type ReplacedEventInfo } from "./replacedRecovery.ts"; import { DarwinLsofCooldownGate } from "./darwinLsofGuard.ts"; import { createHostTestSandbox, type HostTestSandboxConfig } from "./hostTestSandbox.ts";
 import { mkdirSync, statSync } from "node:fs";
 import { homedir, hostname, platform, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -480,6 +480,8 @@ export interface HostOptions {
   readOnly?: boolean;
   /** Override path for crash/reboot session restore state (used by tests). */
   restoreStatePath?: string;
+  /** Opt-in override allowing tests under `NODE_TEST_CONTEXT` to probe live local `uniflo`/`hc`. */
+  allowRealLocalServices?: boolean;
   /** Auto-start & supervise local `uniflo daemon` when binary is installed (defaults on outside tests/readOnly). */
   autoStartUniflo?: boolean;
   /** Publish the loopback direct bootstrap here (the daemon: `~/.config/herdr-pocket/hostd-direct.json`). */
@@ -1194,9 +1196,11 @@ export class Host {
   private filesListInFlight = new Map<string, Promise<RpcResult<"files.list">>>();
   private readonly assistantServices = new AssistantServiceManager();
   private directP2p: HostDirectP2pStack;
+  private readonly darwinLsofCooldown = new DarwinLsofCooldownGate(); private readonly testSandbox: HostTestSandboxConfig;
+  private readonly defaultUnifloRef = this.uniflo; private readonly defaultHcRef = this.hc; private readonly defaultHerdrRef = this.herdr;
 
   constructor(opts: HostOptions) {
-    this.opts = opts;
+    this.opts = opts; this.testSandbox = createHostTestSandbox({ restoreStatePath: opts.restoreStatePath, allowRealLocalServices: opts.allowRealLocalServices });
     // H1: never block Host's 100ms publishNow() event loop with synchronous JSONL tail reads.
     this.uniflo.asyncTranscriptMeta = true;
     const out = opts.log ?? ((m: string) => console.log(formatHostdLogLine(m)));
@@ -1342,7 +1346,7 @@ export class Host {
       });
     };
     this.sessionRestorer = new AgentSessionRestorer({
-      statePath: opts.restoreStatePath,
+      statePath: this.testSandbox.restoreStatePath,
       deviceId: () => this.deviceId,
       writable: () => !this.opts.readOnly,
       autoResumeEnabled: () => this.restorePolicy().autoResume,
@@ -1711,10 +1715,13 @@ export class Host {
 
   private async probeSources(): Promise<void> {
     const has = (s: AgentSource) => this.sources.includes(s);
+    const skipHc = this.testSandbox.sandboxDefaultHc && this.hc === this.defaultHcRef && this.hc.available === HcAdapter.prototype.available;
+    const skipHerdr = this.testSandbox.sandboxDefaultHc && this.herdr === this.defaultHerdrRef && this.herdr.available === HerdrAdapter.prototype.available;
+    const skipUniflo = this.testSandbox.sandboxDefaultUniflo && this.uniflo === this.defaultUnifloRef && this.uniflo.available === UnifloAdapter.prototype.available;
     const [hc, herdr, initialUniflo] = await Promise.all([
-      has("hc") ? false : this.hc.available(),
-      has("herdr") ? false : this.herdr.available(),
-      has("uniflo") ? false : this.uniflo.available(),
+      has("hc") || skipHc ? false : this.hc.available(),
+      has("herdr") || skipHerdr ? false : this.herdr.available(),
+      has("uniflo") || skipUniflo ? false : this.uniflo.available(),
     ]);
     let uniflo = initialUniflo;
     if (!has("uniflo") && !uniflo && !this.stopped && this.shouldAutoStartUniflo()) {
@@ -1795,8 +1802,7 @@ export class Host {
   }
 
   stop(): void {
-    this.stopped = true;
-    this.publishDebouncer.cancel();
+    this.stopped = true; this.testSandbox.cleanup(); this.publishDebouncer.cancel();
     this.unboundBindEscalator.dispose();
     this.replacedRecovery.clearStableTimer();
     if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = null; }
@@ -1806,10 +1812,7 @@ export class Host {
     if (this.namesTimer) clearInterval(this.namesTimer);
     if (this.sourceTimer) clearInterval(this.sourceTimer);
     if (this.logTimer) clearInterval(this.logTimer);
-    if (this.urgentLogTimer) {
-      clearTimeout(this.urgentLogTimer);
-      this.urgentLogTimer = null;
-    }
+    if (this.urgentLogTimer) { clearTimeout(this.urgentLogTimer); this.urgentLogTimer = null; }
     this.stopTelemetry?.();
     this.stopTelemetry = null;
     if (this.waitTimer) clearInterval(this.waitTimer);
@@ -2498,7 +2501,7 @@ export class Host {
 
   /** Background non-blocking single-flight macOS FD session probe; triggers publish() at most once when a binding changes. */
   private refreshDarwinFdHints(agents: readonly Agent[], force = false): Promise<boolean> {
-    if (this.stopped) return Promise.resolve(false);
+    if (this.stopped || this.darwinLsofCooldown.shouldDefer(force)) return Promise.resolve(false);
     const targets = this.collectDarwinFdTargets(agents);
     if (!targets.length) return Promise.resolve(false);
     if (this.darwinFdRefreshInFlight) {
@@ -2549,6 +2552,7 @@ export class Host {
     };
 
     const flight = runFlight(targets, force).finally(() => {
+      this.darwinLsofCooldown.markCompleted();
       if (this.darwinFdRefreshInFlight === flight) {
         this.darwinFdRefreshInFlight = null;
         this.darwinFdRefreshPending = null;

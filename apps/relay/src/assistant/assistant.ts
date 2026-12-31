@@ -12,6 +12,7 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import { normalizeAgentRelativeFilePath } from "./agentFilePath.ts";
+import { HostEventsCircuitBreaker } from "./hostRpcBreaker.ts";
 import {
   ACP_CANCEL_RPC_TIMEOUT_MS,
   ACP_ZERO_STATE_CACHE_TTL_MS,
@@ -784,6 +785,7 @@ export class Assistant {
   private calendarScan?: { token: string; zone: string; nextDueAt: number };
   private openReconcilableCache?: { token: string; hasOpen: boolean };
   private readonly spaceRenameIndex: ReturnType<typeof createSpaceRenameIndex>;
+  private readonly hostEventsBreaker = new HostEventsCircuitBreaker();
   private autoStrikeLedger = new Map<string, AutoStrikeLedgerEntry[]>();
   private lastReconciledSessionSig = new Map<string, string>();
   private inFlightReconcileAgentKeys = new Map<string, "l1" | "l2">();
@@ -5572,7 +5574,24 @@ export class Assistant {
         }
         const limit = Math.min(Math.max(Number(input.limit ?? 30) || 30, 4), 80);
         const before = typeof input.before === "string" && input.before.trim() ? input.before.trim() : undefined;
-        const r = await this.host.call(a.deviceId, "session.events", { agent: a.key, limit, ...(before ? { before } : {}) }, 15_000);
+        const breakerState = this.hostEventsBreaker.check(a.deviceId, this.now());
+        if (breakerState.open) {
+          return {
+            out: `${this.agentLine(a)}\n这台电脑刚连续多次响应超时，已进入 ${Math.ceil(breakerState.remainingMs / 1000)} 秒过载退避保护，请稍后再读对话或先查看终端。`,
+            step: `跳过过载电脑「${this.deviceName(a.deviceId)}」的对话读取`,
+          };
+        }
+        let r;
+        try {
+          r = await this.host.call(a.deviceId, "session.events", { agent: a.key, limit, ...(before ? { before } : {}) }, 15_000);
+          this.hostEventsBreaker.recordSuccess(a.deviceId);
+        } catch (err) {
+          const tripped = this.hostEventsBreaker.recordError(a.deviceId, err, this.now());
+          if (tripped.opened) {
+            this.event({ kind: "wake", level: "warn", msg: `session.events circuit breaker opened 30s for host ${a.deviceId} (${tripped.consecutiveTimeouts} timeouts)` });
+          }
+          throw err;
+        }
         if (turn.outreach) for (const event of r.events) {
           if (event.kind === "assistant_message") turn.outreach.observe(event.text);
           if (event.kind === "tool_result" && event.is_error) turn.outreach.observe(event.output);
@@ -7926,9 +7945,16 @@ export class Assistant {
 
   private async recentEvents(a: Agent, limit: number): Promise<ConvEvent[]> {
     if (!a.sessionKey) return [];
+    if (this.hostEventsBreaker.check(a.deviceId, this.now()).open) return [];
     try {
-      return (await this.host.call(a.deviceId, "session.events", { agent: a.key, limit }, 8000)).events ?? [];
-    } catch {
+      const events = (await this.host.call(a.deviceId, "session.events", { agent: a.key, limit }, 8000)).events ?? [];
+      this.hostEventsBreaker.recordSuccess(a.deviceId);
+      return events;
+    } catch (err) {
+      const tripped = this.hostEventsBreaker.recordError(a.deviceId, err, this.now());
+      if (tripped.opened) {
+        this.event({ kind: "wake", level: "warn", msg: `session.events circuit breaker opened 30s for host ${a.deviceId} (${tripped.consecutiveTimeouts} timeouts)` });
+      }
       return [];
     }
   }

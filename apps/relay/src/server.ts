@@ -112,7 +112,7 @@ import { normalizeTelemetryPlatform, resolvePersistedDevicePlatform } from "./te
 import { OfficialServerController, type OfficialServerOptions } from "./officialServerController.ts"; import { OPAQUE_TENANT_DENIAL_MESSAGE, TenantAccessGuard } from "./tenantAccessGuard.ts"; import type { TenantId } from "./tenantIsolation.ts";
 import type { RelayBinaryPortalQueue } from "./binaryPortalQueue.ts";
 import { disposeStreamPortalQueues, ensureStreamBinaryPortalQueue, ensureStreamJsonPortalQueue, isJsonPortalFrameKeyframe, type RelayJsonPortalQueue } from "./portalJsonQueue.ts";
-import { cancelRelayHostGrace, disposeRelayHostGrace, handleRelayHostConnect, handleRelayHostDisconnect, recordRelayStreamParams } from "./hostResumeGrace.ts";
+import { cancelRelayHostGrace, disposeRelayHostGrace, getRelayHostPresenceGrace, handleRelayHostConnect, handleRelayHostDisconnect, recordRelayStreamParams } from "./hostResumeGrace.ts";
 import { TeaHttpError, TeaStore, type TeaPeerConsultRecord } from "./teaStore.ts";
 import {
   TeaFederationRateLimiter,
@@ -5991,6 +5991,7 @@ export class Relay {
       sendFrame: (c: Conn, f: Record<string, unknown>) => this.send(c, f as ServerFrame),
       syncHeartbeat: () => this.syncHeartbeat(), touchDevice: (id: string) => this.store.touch(id),
       recordEvent: (msg: string, id: string) => this.events.record({ kind: "device", msg, device: id }),
+      onPresenceGraceStart: (id: string) => { const d = this.store.getDevice(id); if (d) this.broadcast({ type: "device", seq: ++this.seq, device: this.decorate(d) }); },
       finalizeOfflineBroadcast: (id: string, name: string) => {
         this.events.record({ kind: "device", msg: `offline host "${name}"`, device: id });
         if (this.agents.delete(id)) this.broadcast({ type: "agents", seq: ++this.seq, deviceId: id, agents: [] });
@@ -6022,9 +6023,9 @@ export class Relay {
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) { this.send(conn, { type: "error", error: { code: "bad_request", message: "invalid frame" } }); return; }
       try { this.onFrame(conn, raw as ClientFrame, rawText); } catch { this.send(conn, { type: "error", error: { code: "bad_request", message: "invalid frame" } }); }
     });
-    ws.on("close", () => {
+    ws.on("close", (code) => {
       if (this.closing) return;
-      if (device.kind === "host") { handleRelayHostDisconnect(this, conn, hostGraceHooks()); return; }
+      if (device.kind === "host") { handleRelayHostDisconnect(this, conn, hostGraceHooks(), { closeCode: code }); return; }
       const curSet = this.viewerConns.get(device.id);
       if (!curSet?.delete(conn)) return; // already removed or replaced
       this.store.touch(device.id); this.failPendingForCaller(conn); this.endStreams(conn);
@@ -6474,17 +6475,20 @@ export class Relay {
     const receipt = this.paired.get(d.id);
     if (receipt && receipt.expiresAt <= Date.now()) this.paired.delete(d.id);
     const live = d.kind === "host" ? this.hostConns.get(d.id) : this.latestViewerConn(d.id);
-    const appBuild = live?.device.appBuild ?? d.appBuild;
+    const grace = d.kind === "host" && !live ? getRelayHostPresenceGrace<Conn>(this, d.id) : undefined;
+    const src = live ?? grace?.oldConn;
+    const appBuild = src?.device.appBuild ?? d.appBuild;
     return {
       ...d,
       ...(receipt && this.paired.has(d.id) ? { invitationId: receipt.id } : {}),
-      online: !!live,
-      platform: live?.device.platform ?? d.platform,
-      sources: live?.device.sources ?? d.sources,
-      version: live?.device.version ?? d.version,
+      online: Boolean(live || grace),
+      ...(d.kind === "host" ? { connectionState: live ? "online" : grace ? "reconnecting" : "offline", ...(grace ? { graceExpiresAt: grace.expiresAt } : {}) } : {}),
+      platform: src?.device.platform ?? d.platform,
+      sources: src?.device.sources ?? d.sources,
+      version: src?.device.version ?? d.version,
       ...(appBuild ? { appBuild } : {}),
-      ...(live?.device.tools ? { tools: live.device.tools } : {}),
-      capabilities: live?.device.kind === "host" ? live.device.capabilities : undefined,
+      ...(src?.device.tools ? { tools: src.device.tools } : {}),
+      capabilities: src?.device.kind === "host" ? src.device.capabilities : undefined,
       lastSeenAt: live ? Date.now() : d.lastSeenAt,
     };
   }

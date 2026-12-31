@@ -15,6 +15,18 @@ import { HOST_RESUME_GRACE_MS, HOST_WS_CLOSE_REPLACED_CODE } from "@herdr-pocket
 
 export { HOST_RESUME_GRACE_MS, HOST_WS_CLOSE_REPLACED_CODE };
 
+/**
+ * Default presence-grace duration (ms) for unplanned/abnormal host disconnects (`closeCode === 1006`).
+ * Preserves the host's last `agents` snapshot and surfaces `connectionState: "reconnecting"` instead
+ * of broadcasting an immediate 1ms `agents: []` screen wipe during transient event-loop stalls.
+ */
+export const HOST_PRESENCE_GRACE_MS = 25_000;
+
+/** WebSocket close code 1006 indicates an abnormal drop (heartbeat timeout / TCP reset / stall) rather than clean shutdown. */
+export function isAbnormalHostClose(closeCode?: number): boolean {
+  return closeCode === 1006;
+}
+
 const MAX_RETAINED_STREAM_PARAMS = 4_096;
 /** Only stateless frame streams (`portal`) survive brief host disconnects; stateful terminal/session streams must immediately surface `offline` so viewers trigger full history resync on reconnect. */
 const GRACE_ELIGIBLE_STREAMS = new Set(["portal"]);
@@ -47,7 +59,20 @@ export interface HostResumeHooks<TConn extends GraceConnLike = GraceConnLike> {
   syncHeartbeat: () => void;
   touchDevice: (deviceId: string) => void;
   recordEvent: (msg: string, deviceId: string) => void;
+  onPresenceGraceStart?: (deviceId: string, name: string, expiresAt: number) => void;
   finalizeOfflineBroadcast: (deviceId: string, name: string) => void;
+}
+
+export interface HostPresenceGraceInfo<TConn extends GraceConnLike = GraceConnLike> {
+  deviceId: string;
+  deviceName: string;
+  oldConn: TConn;
+  parkedAt: number;
+  expiresAt: number;
+}
+
+interface ParkedPresenceGrace<TConn extends GraceConnLike> extends HostPresenceGraceInfo<TConn> {
+  timer: ReturnType<typeof setTimeout>;
 }
 
 interface ParkedHostGrace<TConn extends GraceConnLike> {
@@ -70,31 +95,57 @@ export interface HostConnectOutcome {
 
 export interface HostDisconnectOutcome {
   heldInGrace: boolean;
+  heldInPresenceGrace?: boolean;
   retainedStreams: number;
   expiresAt: number | null;
 }
 
 export class HostResumeGraceManager<TConn extends GraceConnLike = GraceConnLike> {
   private readonly parked = new Map<string, ParkedHostGrace<TConn>>();
+  private readonly presenceParked = new Map<string, ParkedPresenceGrace<TConn>>();
   private readonly streamParams = new Map<string, unknown>();
   private graceMs: number;
+  private presenceGraceMs: number;
   private readonly now: () => number;
 
-  constructor(opts?: { graceMs?: number; now?: () => number }) {
+  constructor(opts?: { graceMs?: number; presenceGraceMs?: number; now?: () => number }) {
     this.graceMs = Math.max(1, Math.floor(opts?.graceMs ?? HOST_RESUME_GRACE_MS));
+    this.presenceGraceMs = Math.max(1, Math.floor(opts?.presenceGraceMs ?? HOST_PRESENCE_GRACE_MS));
     this.now = opts?.now ?? (() => Date.now());
   }
 
   setGraceMs(ms: number): void {
-    this.graceMs = Math.max(1, Math.floor(ms));
+    const safe = Math.max(1, Math.floor(ms));
+    this.graceMs = safe;
+    this.presenceGraceMs = safe;
   }
 
   getGraceMs(): number {
     return this.graceMs;
   }
 
+  getPresenceGraceMs(): number {
+    return this.presenceGraceMs;
+  }
+
   hasPendingGrace(deviceId: string): boolean {
     return this.parked.has(deviceId);
+  }
+
+  hasPresenceGrace(deviceId: string): boolean {
+    return this.presenceParked.has(deviceId) || this.parked.has(deviceId);
+  }
+
+  getPresenceGrace(deviceId: string): HostPresenceGraceInfo<TConn> | undefined {
+    const p = this.presenceParked.get(deviceId);
+    if (p) return { deviceId: p.deviceId, deviceName: p.deviceName, oldConn: p.oldConn, parkedAt: p.parkedAt, expiresAt: p.expiresAt };
+    const s = this.parked.get(deviceId);
+    if (s) return { deviceId: s.deviceId, deviceName: s.deviceName, oldConn: s.oldConn, parkedAt: s.parkedAt, expiresAt: s.expiresAt };
+    return undefined;
+  }
+
+  presencePendingCount(): number {
+    return this.presenceParked.size;
   }
 
   pendingCount(): number {
@@ -169,6 +220,19 @@ export class HostResumeGraceManager<TConn extends GraceConnLike = GraceConnLike>
       };
     }
 
+    const pendingPresence = this.presenceParked.get(deviceId);
+    if (pendingPresence) {
+      this.presenceParked.delete(deviceId);
+      clearTimeout(pendingPresence.timer);
+      hooks.recordEvent(`resumed host "${conn.device.name}" within presence grace`, deviceId);
+      return {
+        resumed: true,
+        reboundStreams: 0,
+        announceOnline: true,
+        replacedPrevious,
+      };
+    }
+
     hooks.recordEvent(`online host "${conn.device.name}"`, deviceId);
     return {
       resumed: false,
@@ -178,11 +242,15 @@ export class HostResumeGraceManager<TConn extends GraceConnLike = GraceConnLike>
     };
   }
 
-  /** Handles a host WS disconnecting: holds active streams for `graceMs` or finalizes offline immediately. */
-  onHostDisconnect(conn: TConn, hooks: HostResumeHooks<TConn>): HostDisconnectOutcome {
+  /** Handles a host WS disconnecting: holds active portal streams or unplanned drops in grace before wiping offline. */
+  onHostDisconnect(
+    conn: TConn,
+    hooks: HostResumeHooks<TConn>,
+    opts?: { closeCode?: number },
+  ): HostDisconnectOutcome {
     const deviceId = conn.device.id;
     if (hooks.hostConns.get(deviceId) !== conn) {
-      return { heldInGrace: false, retainedStreams: 0, expiresAt: null };
+      return { heldInGrace: false, heldInPresenceGrace: false, retainedStreams: 0, expiresAt: null };
     }
     hooks.hostConns.delete(deviceId);
     hooks.syncHeartbeat();
@@ -201,8 +269,39 @@ export class HostResumeGraceManager<TConn extends GraceConnLike = GraceConnLike>
 
     if (activeStreamIds.length === 0 || hooks.isClosing()) {
       hooks.endStreams(conn);
+      if (!hooks.isClosing() && isAbnormalHostClose(opts?.closeCode)) {
+        const prevPresence = this.presenceParked.get(deviceId);
+        if (prevPresence) {
+          clearTimeout(prevPresence.timer);
+          this.presenceParked.delete(deviceId);
+        }
+        const parkedAt = this.now();
+        const expiresAt = parkedAt + this.presenceGraceMs;
+        const timer = setTimeout(() => {
+          const cur = this.presenceParked.get(deviceId);
+          if (!cur || cur.oldConn !== conn) return;
+          this.presenceParked.delete(deviceId);
+          if (hooks.isClosing() || hooks.hostConns.has(deviceId)) return;
+          hooks.finalizeOfflineBroadcast(deviceId, conn.device.name);
+        }, this.presenceGraceMs);
+        timer.unref?.();
+        this.presenceParked.set(deviceId, {
+          deviceId,
+          deviceName: conn.device.name,
+          oldConn: conn,
+          parkedAt,
+          expiresAt,
+          timer,
+        });
+        hooks.recordEvent(
+          `presence-grace host "${conn.device.name}" (${this.presenceGraceMs}ms window, preserving agents snapshot)`,
+          deviceId,
+        );
+        hooks.onPresenceGraceStart?.(deviceId, conn.device.name, expiresAt);
+        return { heldInGrace: false, heldInPresenceGrace: true, retainedStreams: 0, expiresAt };
+      }
       hooks.finalizeOfflineBroadcast(deviceId, conn.device.name);
-      return { heldInGrace: false, retainedStreams: 0, expiresAt: null };
+      return { heldInGrace: false, heldInPresenceGrace: false, retainedStreams: 0, expiresAt: null };
     }
 
     // Immediately notify stateful non-portal streams (e.g. terminal) of disconnect while holding portal streams in grace.
@@ -246,8 +345,10 @@ export class HostResumeGraceManager<TConn extends GraceConnLike = GraceConnLike>
       `grace-hold host "${conn.device.name}" (${activeStreamIds.length} active stream(s), ${this.graceMs}ms window)`,
       deviceId,
     );
+    hooks.onPresenceGraceStart?.(deviceId, conn.device.name, expiresAt);
     return {
       heldInGrace: true,
+      heldInPresenceGrace: true,
       retainedStreams: activeStreamIds.length,
       expiresAt,
     };
@@ -255,8 +356,15 @@ export class HostResumeGraceManager<TConn extends GraceConnLike = GraceConnLike>
 
   /** Immediately cancels a parked host grace entry (e.g. on device revocation) and ends its retained streams. */
   cancelHostGrace(deviceId: string, endStreams?: (oldConn: TConn) => void): boolean {
+    let canceled = false;
+    const presence = this.presenceParked.get(deviceId);
+    if (presence) {
+      this.presenceParked.delete(deviceId);
+      clearTimeout(presence.timer);
+      canceled = true;
+    }
     const entry = this.parked.get(deviceId);
-    if (!entry) return false;
+    if (!entry) return canceled;
     this.parked.delete(deviceId);
     clearTimeout(entry.timer);
     for (const sid of entry.streamIds) this.streamParams.delete(sid);
@@ -270,6 +378,10 @@ export class HostResumeGraceManager<TConn extends GraceConnLike = GraceConnLike>
       clearTimeout(entry.timer);
     }
     this.parked.clear();
+    for (const entry of this.presenceParked.values()) {
+      clearTimeout(entry.timer);
+    }
+    this.presenceParked.clear();
     this.streamParams.clear();
   }
 }
@@ -307,8 +419,16 @@ export function handleRelayHostDisconnect<TConn extends GraceConnLike>(
   relayInstance: object,
   conn: TConn,
   hooks: HostResumeHooks<TConn>,
+  opts?: { closeCode?: number },
 ): HostDisconnectOutcome {
-  return getHostResumeGraceManager<TConn>(relayInstance).onHostDisconnect(conn, hooks);
+  return getHostResumeGraceManager<TConn>(relayInstance).onHostDisconnect(conn, hooks, opts);
+}
+
+export function getRelayHostPresenceGrace<TConn extends GraceConnLike>(
+  relayInstance: object,
+  deviceId: string,
+): HostPresenceGraceInfo<TConn> | undefined {
+  return getHostResumeGraceManager<TConn>(relayInstance).getPresenceGrace(deviceId);
 }
 
 export function cancelRelayHostGrace<TConn extends GraceConnLike>(

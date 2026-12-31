@@ -291,7 +291,7 @@ interface PartialBinaryFrame {
   expiresAt: number;
 }
 
-const DIAL_LOCAL_MS = 5_000;
+const DIAL_LOCAL_MS = 9_000;
 const DIAL_REMOTE_MS = 2800;
 // Bound connection establishment separately from relay signaling. A valid
 // answer near the relay deadline must still get the full ICE/DTLS/SCTP budget.
@@ -315,6 +315,8 @@ export const WS_BIDIRECTIONAL_STALE_MS = PING_MS + PONG_WAIT_MS;
 export const WEBRTC_INTERACTIVE_FAILOVER_MS = 1_800;
 const PONG_DRAIN_GRACE_MS = 250;
 const MISSED_PONG_LIMIT = 2;
+/** Wider missed-pong tolerance for `127.0.0.1` loopback so brief local hostd CPU spikes do not falsely drop localhost. */
+const LOCAL_LOOPBACK_MISSED_PONG_LIMIT = 3;
 const TIMEOUT_EVICT_LIMIT = 2;
 
 /**
@@ -2645,7 +2647,8 @@ export class DirectLink {
             return;
           }
           this.missedPongs += 1;
-          if (this.missedPongs < MISSED_PONG_LIMIT) {
+          const missedLimit = this.linkKind === "local" ? LOCAL_LOOPBACK_MISSED_PONG_LIMIT : MISSED_PONG_LIMIT;
+          if (this.missedPongs < missedLimit) {
             if (this.transportKind === "webrtc" && this.fastDcConfirmed) {
               // Demote unresponding aux channel so the retry ping probes hp-rpc directly.
               this.fastDcConfirmed = false;

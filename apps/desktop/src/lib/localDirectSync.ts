@@ -241,15 +241,18 @@ export interface LocalDirectRelayFallbackInput {
   preferLoopback: boolean;
   relayUp: boolean;
   relayHostOnline: boolean | undefined;
+  /** True when a valid local bootstrap file existed and the `127.0.0.1` dial itself failed/timed out. */
+  localBootstrapDialFailed?: boolean;
 }
 
 /**
- * When a `127.0.0.1` loopback bootstrap dial fails, only fall back to Relay `direct.offer` if
- * Relay is connected AND believes the local host is online; otherwise preserve the direct loopback
- * error rather than replacing it with Relay's misleading `"这台电脑现在不在线"`.
+ * When a `127.0.0.1` loopback bootstrap dial fails, never fall back to Cloud Relay `direct.offer`
+ * when Relay is down/offline OR when we already had a valid local bootstrap that timed out under local load
+ * (cloud `direct.offer` cannot speed up a busy localhost and would replace the loopback error with misleading offline status).
  */
 export function shouldFallbackToRelayOfferOnLocalDialFail(i: LocalDirectRelayFallbackInput): boolean {
   if (!i.preferLoopback) return i.relayUp;
+  if (i.localBootstrapDialFailed) return false;
   return i.relayUp && i.relayHostOnline !== false;
 }
 
