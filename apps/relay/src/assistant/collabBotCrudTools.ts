@@ -14,8 +14,8 @@ export type CollabTargets = Pick<CollabBotModels, "target" | "providerLabels">;
 
 /** Bind live services, not a snapshot of provider credentials or a second configuration store. */
 export function collabModels(host: CollabModelHost, deps: CollabTargets & Pick<CollabBotModels, "main" | "vault">
-  & Pick<CollabBotModels["acp"], "registerStream">): CollabBotModels {
-  const { registerStream, ...models } = deps;
+  & Pick<CollabBotModels["acp"], "registerStream" | "onEvent">): CollabBotModels {
+  const { registerStream, onEvent, ...models } = deps;
   return {
     ...models,
     providerLabels: () => (models.providerLabels?.() ?? []).map(({ id, label }) => ({ id, label })),
@@ -34,6 +34,7 @@ export function collabModels(host: CollabModelHost, deps: CollabTargets & Pick<C
     },
     acp: {
       registerStream,
+      ...(onEvent ? { onEvent } : {}),
       timeoutMs: ASSISTANT_FIVE_LAYER_LIMITS.defaultSubagentTimeoutMs,
       callAcpPrompt: (id, params, timeout) => host.call(id, "acp.prompt", params, timeout),
       callAcpCancel: (id, params, timeout) => host.call(id, "acp.cancel", params, timeout),

@@ -707,6 +707,18 @@ export interface AcpBackedLlmDeps {
   onEvent?: (level: "info" | "warn", msg: string) => void;
 }
 
+function sanitizeAcpDiagReason(raw: unknown): string {
+  const text = typeof raw === "string" ? raw.trim() : "";
+  if (/^[a-z0-9_.:-]{1,64}$/i.test(text)) return text;
+  if (/auth_required|unauthorized|\b401\b/i.test(text)) return "auth_required";
+  if (/permission_required|forbidden|\b403\b/i.test(text)) return "permission_required";
+  if (/rate[ _-]?limit|quota|\b429\b/i.test(text)) return "rate_limit";
+  if (/first_token_timeout|timed?[-_ ]?out|\btimeout\b/i.test(text)) return "timeout";
+  if (/model_unavailable/i.test(text)) return "model_unavailable";
+  if (/harness_unavailable/i.test(text)) return "harness_unavailable";
+  return "provider_error";
+}
+
 export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
   let roundCounter = 0;
   let fellBackToHttpLlm = false;
@@ -889,7 +901,9 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
       }
     };
 
+    let attemptsRun = 0;
     for (let attemptIdx = 0; ; attemptIdx += 1) {
+      attemptsRun = attemptIdx + 1;
       if (attemptIdx > 0) recheckRoute(hostDev);
       triedHarnesses.add(attemptHarness.toLowerCase());
       const attemptStreamId = attemptIdx === 0 ? streamId : `${streamId}_r${attemptIdx}`;
@@ -1045,12 +1059,21 @@ export function createAcpBackedLlm(deps: AcpBackedLlmDeps): Llm {
       deps.clearStatefulSession?.(hostDev.id, deps.sessionKey, cfg.harness);
     }
     if (statefulSession && isStaleTimeoutFailure && deps.shouldDeferFallbackOnStaleTimeout?.() === true) {
+      deps.onEvent?.(
+        "warn",
+        `ACP prompt failed [harness=${attemptHarness} model=${res.usedModel ?? (attemptModel || "default")} reason=${sanitizeAcpDiagReason(primaryFailureReason)} stage=stale_timeout_defer]`,
+      );
       throw new Error(formatAcpFailureMessage(res, cfg.harness));
     }
     if (res.fallbackToModelMode === true && allowModelFallback && deps.fallbackLlm) {
       deps.onEvent?.("warn", `ACP returned fallbackToModelMode (${primaryFailureReason}); falling back to relay model mode`);
       return runHttpFallback(`acp:${cfg.harness}:${primaryFailureReason}`, primaryFailureReason, formatAcpFallbackNoticeReason(cfg.harness, primaryFailureReason));
     }
+    const failureStage = attemptsRun > 1 ? "fallback_exhausted" : (currentRound > 0 ? "tool_round" : "primary");
+    deps.onEvent?.(
+      "warn",
+      `ACP prompt failed [harness=${attemptHarness} model=${res.usedModel ?? (attemptModel || "default")} reason=${sanitizeAcpDiagReason(primaryFailureReason)} stage=${failureStage}]`,
+    );
     throw new Error(formatAcpFailureMessage(res, cfg.harness));
   };
 }

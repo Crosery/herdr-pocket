@@ -919,6 +919,7 @@ export class Assistant {
       collaboration: { ...owner, publishAnswer: item => this.put(item),
         onRoomChange: roomId => this.host.toViewers({ type: "bot_room_changed", roomId }),
         models: collabModels(this.host, { ...opts.collabTargets, vault: this.fiveLayer.vault, registerStream: this.registerAcpStream,
+          onEvent: (level, msg) => this.event({ kind: "assistant.acp", level, msg }),
           main: () => {
             const acp = this.executionMode === "acp" && this.acpConfig?.harness ? this.acpConfig : !this.llm ? this.zeroStateAcpCache?.config : undefined;
             return acp?.harness ? { acp, autoFailover: this.autoFailover, fallbackLlm: this.llm ?? this.subLlm } : { llm: this.llm ?? this.subLlm };

@@ -7,7 +7,7 @@ import { classifyBotFailureFromReason, collabBotModel, MODEL_ERRORS, safeModelEr
 import { createLlmSubagentRunner } from "./fiveLayerTools.ts";
 import { raceWithAbortSignal } from "./raceWithAbortSignal.ts";
 import { conflict, forbidden, invalid } from "./botCollaborationProfile.ts";
-import { isRunStoppedByRoom, runQuestionSequence } from "./botCollaborationRooms.ts";
+import { isRunStoppedByRoom, runQuestionSequence, type DirectRunRecord } from "./botCollaborationRooms.ts";
 import type { BotExecution } from "./botCollaborationStore.ts";
 import { AssistantSubagentEngine, MAX_SUBAGENT_TASK_CHARS, type SubagentRunnerFn } from "./subagentEngine.ts";
 import { bindProjectReader } from "./projectProgress.ts";
@@ -82,11 +82,14 @@ export class BotExecutionBridge {
         let bot: ProjectBotRecord | null = null;
         let direct: DirectInputs | undefined;
         let blocked: string | undefined;
+        let clearCooldown = false;
         const live = db.atomic(() => {
           if (this.closed || signal.aborted) conflict("任务已中止");
           if (job.kind === "bot_peer") {
             const run = db.handoff(runId);
             if (!run || !["queued", "running"].includes(run.status)) conflict("转交已结束");
+            const directRun = run as DirectRunRecord;
+            clearCooldown = Boolean(directRun.parentRunId) || (typeof directRun.retryGeneration === "number" && directRun.retryGeneration > 0);
             bot = this.projects.getBot(run.toBotId);
             if (!bot) conflict("协作助理不存在");
             const room = run.roomId ? db.room(run.roomId) : undefined;
@@ -132,7 +135,10 @@ export class BotExecutionBridge {
         const models = services.models;
         if (!models && member.executionMode && member.executionMode !== "follow_main") throw new Error(MODEL_ERRORS.missing);
         const runner = models
-          ? createLlmSubagentRunner(() => collabBotModel(member, models, runId, direct), models.vault)
+          ? createLlmSubagentRunner(
+              () => collabBotModel(member, models, runId, direct, clearCooldown ? { clearCooldown: true } : undefined),
+              models.vault,
+            )
           : services.runner!;
         const result = await raceWithAbortSignal(runner(job, signal, progress), signal);
         if (live && !signal.aborted && !this.closed && db.open && result.status !== "blocked") {

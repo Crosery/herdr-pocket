@@ -30,7 +30,7 @@ export interface CollabBotModels {
     resolveConfig: () => AssistantAcpConfig | undefined,
     isAutoFailoverEnabled: () => boolean,
   ) => CollabBotMainAcpRouter;
-  acp: Pick<AcpBackedLlmDeps, "timeoutMs" | "callAcpPrompt" | "callAcpCancel" | "registerStream">;
+  acp: Pick<AcpBackedLlmDeps, "timeoutMs" | "callAcpPrompt" | "callAcpCancel" | "registerStream" | "onEvent">;
   vault: RuntimeVaultInjector;
 }
 
@@ -87,7 +87,7 @@ export function modelFailure(error: unknown, local: boolean): string {
   const raw = error instanceof Error ? error.message : String(error);
   if (safeModelError(raw)) return raw;
   if (/empty_reply/i.test(raw)) return MODEL_ERRORS.empty_reply;
-  if (/\b401\b/u.test(raw)) return MODEL_ERRORS.auth;
+  if (/\b401\b|auth_required/iu.test(raw)) return MODEL_ERRORS.auth;
   if (/\b403\b/u.test(raw)) return MODEL_ERRORS.denied;
   if (/\b404\b/u.test(raw)) return MODEL_ERRORS.unknown;
   if (/\b429\b|rate.limit|quota/iu.test(raw)) return MODEL_ERRORS.limited;
@@ -99,7 +99,12 @@ export function modelFailure(error: unknown, local: boolean): string {
 type Local = Pick<AssistantAcpConfig, "harness" | "model" | "effort" | "deviceId">;
 
 /** Strict pinned-computer ACP route for explicit `executionMode === "acp"` (zero reroute, zero silent fallback). */
-function pinnedLocalModel(deps: CollabBotModels, cfg: Local, runId: string): Llm {
+function pinnedLocalModel(
+  deps: CollabBotModels,
+  cfg: Local,
+  runId: string,
+  consumeClearCooldown?: () => boolean,
+): Llm {
   const device = () => deps.devices().find(d => d.kind === "host" && d.online && d.id === cfg.deviceId);
   if (!device() || !cfg.harness) throw new Error(MODEL_ERRORS.offline);
   const llm = createAcpBackedLlm({
@@ -109,6 +114,7 @@ function pinnedLocalModel(deps: CollabBotModels, cfg: Local, runId: string): Llm
     getAcpConfig: () => ({ ...cfg, permissionMode: "ask", fallbacks: [], fallbackToModel: false }),
     resolveHostDevice: device,
     isAutoFailoverEnabled: () => false,
+    ...(consumeClearCooldown ? { consumeClearCooldown } : {}),
     callAcpPrompt: async (id, params, timeout) => {
       if (device()?.id !== id) return { ok: false, text: "", error: MODEL_ERRORS.offline };
       const receipt = await deps.acp.callAcpPrompt(id, { ...params, disableNativeTools: true, forceNewSession: true }, timeout);
@@ -137,7 +143,12 @@ function pinnedLocalModel(deps: CollabBotModels, cfg: Local, runId: string): Llm
  * `resolveAutoFallbacks`, `fallbackToModel`, `fallbackLlm`, and Main's effort while
  * strictly preserving collab room isolation (`sessionKey`, `disableNativeTools`, `forceNewSession`).
  */
-function followMainAcpModel(deps: CollabBotModels, botEffort: string | undefined, runId: string): Llm {
+function followMainAcpModel(
+  deps: CollabBotModels,
+  botEffort: string | undefined,
+  runId: string,
+  consumeClearCooldown?: () => boolean,
+): Llm {
   const resolveConfig = (): AssistantAcpConfig | undefined => {
     const acp = deps.main().acp;
     if (!acp?.harness) return undefined;
@@ -163,6 +174,7 @@ function followMainAcpModel(deps: CollabBotModels, botEffort: string | undefined
         },
     ...(router?.currentOwner ? { currentOwner: router.currentOwner } : {}),
     isAutoFailoverEnabled,
+    ...(consumeClearCooldown ? { consumeClearCooldown } : {}),
     ...(router?.resolveAutoFallbacks ? { resolveAutoFallbacks: router.resolveAutoFallbacks } : {}),
     ...(fallbackLlm ? { fallbackLlm } : {}),
     callAcpPrompt: (id, params, timeout) =>
@@ -177,12 +189,17 @@ function followMainAcpModel(deps: CollabBotModels, botEffort: string | undefined
   };
 }
 
-function resolve(model: BotChatModel, deps: CollabBotModels, runId: string): { local: boolean; llm: Llm } {
+function resolve(
+  model: BotChatModel,
+  deps: CollabBotModels,
+  runId: string,
+  consumeClearCooldown?: () => boolean,
+): { local: boolean; llm: Llm } {
   const effort = model.thinkingEffort === "default" ? undefined : model.thinkingEffort;
   if (model.executionMode === "acp") {
     return { local: true, llm: pinnedLocalModel(deps, {
       deviceId: model.acpDeviceId, harness: model.acpHarness, model: model.acpModel, effort,
-    }, runId) };
+    }, runId, consumeClearCooldown) };
   }
   let cloud: Llm | undefined;
   if (model.executionMode === "cloud") {
@@ -199,7 +216,7 @@ function resolve(model: BotChatModel, deps: CollabBotModels, runId: string): { l
   } else {
     const main = deps.main();
     if (main.acp?.harness) {
-      return { local: true, llm: followMainAcpModel(deps, effort, runId) };
+      return { local: true, llm: followMainAcpModel(deps, effort, runId, consumeClearCooldown) };
     }
     cloud = main.llm;
   }
@@ -210,6 +227,11 @@ function resolve(model: BotChatModel, deps: CollabBotModels, runId: string): { l
 export interface DirectInputs {
   profile: CollabBotProfile;
   images?: Extract<ContentBlock, { type: "image" }>[];
+}
+
+export interface CollabBotModelOptions {
+  /** Explicit user retry clears stale hostd ACP cooldown once on the initial round 0. */
+  clearCooldown?: boolean;
 }
 
 function directInputs(req: LlmRequest, bot: ProjectBotRecord, { profile, images }: DirectInputs) {
@@ -226,12 +248,26 @@ function directInputs(req: LlmRequest, bot: ProjectBotRecord, { profile, images 
 }
 
 /** Resolved lazily: direct read-only project progress must work without a model or a network request. */
-export function collabBotModel(bot: ProjectBotRecord, deps: CollabBotModels, runId: string, direct?: DirectInputs): Llm {
+export function collabBotModel(
+  bot: ProjectBotRecord,
+  deps: CollabBotModels,
+  runId: string,
+  direct?: DirectInputs,
+  options?: CollabBotModelOptions,
+): Llm {
+  let clearCooldownPending = options?.clearCooldown === true;
+  const consumeClearCooldown = clearCooldownPending
+    ? () => {
+        if (!clearCooldownPending) return false;
+        clearCooldownPending = false;
+        return true;
+      }
+    : undefined;
   return async req => {
     const model = botModelToChat(bot);
     let local = model.executionMode === "acp";
     try {
-      const choice = resolve(model, deps, runId);
+      const choice = resolve(model, deps, runId, consumeClearCooldown);
       local = choice.local;
       return await choice.llm(direct ? directInputs(req, bot, direct) : req);
     } catch (error) {
