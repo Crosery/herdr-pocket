@@ -193,7 +193,7 @@ export function ExperimentalSessionsHubWeb({
   const visibleNeedsYouCount = activeProject
     ? visibleNeedsYouRows
     : visibleNeedsYouRows > 0
-      ? totalNeedsYou
+      ? Math.max(visibleNeedsYouRows, totalNeedsYou)
       : 0;
   const botEntries = projectOverview?.projects ?? [];
   const multiHost = !hostFilter && hosts.length > 1;
