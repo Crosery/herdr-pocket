@@ -139,6 +139,39 @@ describe("B32 primary `atma` CLI migration, `hrp` deprecation notice, Skill & re
           assert.equal(parsed.ok, true, `hrp ${args.join(" ")} stdout must remain pure parseable JSON`);
         }
       }
+
+      // Inherited parent env pollution regression:
+      // Even when a parent process tree carries ATMA_INVOKED_AS=hrp & HRP_INVOKED_AS=hrp,
+      // invoking `bin/atma` MUST unconditionally override to `atma` with zero deprecation warning.
+      const pollutedParentEnv = cleanCliEnv({
+        HERDR_POCKET_HOME: join(tmp, "cfg"),
+        HOME: tmp,
+        HRP_SKILL_HOME: tmp,
+        ATMA_INVOKED_AS: "hrp",
+        HRP_INVOKED_AS: "hrp",
+      });
+      const atmaVerPolluted = spawnSync(BIN_ATMA, ["--version"], { encoding: "utf8", env: pollutedParentEnv });
+      assert.equal(atmaVerPolluted.status, 0, atmaVerPolluted.stderr);
+      assert.doesNotMatch(atmaVerPolluted.stderr, /\[DEPRECATED\]/);
+
+      const atmaCapPolluted = spawnSync(BIN_ATMA, ["capabilities", "--json"], { encoding: "utf8", env: pollutedParentEnv });
+      assert.equal(atmaCapPolluted.status, 0, atmaCapPolluted.stderr);
+      assert.doesNotMatch(atmaCapPolluted.stderr, /\[DEPRECATED\]/);
+      const atmaCapJson = JSON.parse(atmaCapPolluted.stdout) as { ok: boolean; data: { cli: string } };
+      assert.equal(atmaCapJson.ok, true);
+      assert.equal(atmaCapJson.data.cli, "atma");
+
+      // And vice versa: invoking `bin/hrp` under ATMA_INVOKED_AS=atma MUST still emit deprecation notice.
+      const atmaParentEnv = cleanCliEnv({
+        HERDR_POCKET_HOME: join(tmp, "cfg"),
+        HOME: tmp,
+        HRP_SKILL_HOME: tmp,
+        ATMA_INVOKED_AS: "atma",
+        HRP_INVOKED_AS: "atma",
+      });
+      const hrpUnderAtmaEnv = spawnSync(BIN_HRP, ["--version"], { encoding: "utf8", env: atmaParentEnv });
+      assert.equal(hrpUnderAtmaEnv.status, 0, hrpUnderAtmaEnv.stderr);
+      assert.ok(hrpUnderAtmaEnv.stderr.includes(HRP_DEPRECATION_MESSAGE));
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
@@ -191,7 +224,10 @@ describe("B32 primary `atma` CLI migration, `hrp` deprecation notice, Skill & re
         [hrpPath, "hrp"],
         [legacyPath, "herdr-pocket"],
       ] as const) {
-        const res = spawnSync(cmdPath, ["status", "--json"], { encoding: "utf8", env: cleanCliEnv({ HOME: fakeHome }) });
+        const res = spawnSync(cmdPath, ["status", "--json"], {
+          encoding: "utf8",
+          env: cleanCliEnv({ HOME: fakeHome, ATMA_INVOKED_AS: "hrp", HRP_INVOKED_AS: "hrp" }),
+        });
         assert.equal(res.status, 0, `${expected} failed: ${res.stderr}`);
         const parsed = JSON.parse(res.stdout) as { atmaEnv: string; hrpEnv: string; args: string[] };
         assert.equal(parsed.atmaEnv, expected);
@@ -208,7 +244,9 @@ describe("B32 primary `atma` CLI migration, `hrp` deprecation notice, Skill & re
     const atmaIdx = ps1.indexOf('Name = "atma"');
     const hrpIdx = ps1.indexOf('Name = "hrp"');
     assert.ok(atmaIdx > 0 && hrpIdx > atmaIdx, "atma.cmd must be defined before deprecated hrp.cmd");
-    assert.match(ps1, /ATMA_INVOKED_AS=/);
+    assert.match(ps1, /set `"ATMA_INVOKED_AS=\$\(\$entry\.Name\)`"/);
+    assert.doesNotMatch(ps1, /if not defined ATMA_INVOKED_AS/);
+    assert.doesNotMatch(ps1, /if not defined HRP_INVOKED_AS/);
     assert.match(ps1, /atma up/);
     assert.match(ps1, /atma update/);
   });

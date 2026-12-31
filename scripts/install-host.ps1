@@ -427,7 +427,7 @@ foreach ($entry in @(
   @{ Name = "herdr-pocket"; Note = "Deprecated compatibility alias for atma. Update with: atma update" }
 )) {
   $shimPath = Join-Path $Bin "$($entry.Name).cmd"
-  $shim = "@echo off`r`nsetlocal`r`nrem Written by install-host.ps1 ($($entry.Note))`r`nif not defined ATMA_INVOKED_AS set `"ATMA_INVOKED_AS=$($entry.Name)`"`r`nif not defined HRP_INVOKED_AS set `"HRP_INVOKED_AS=$($entry.Name)`"`r`n`"%~dp0..\node\node.exe`" --no-warnings `"%~dp0..\current\apps\hostd\src\cli.ts`" %*`r`n"
+  $shim = "@echo off`r`nsetlocal`r`nrem Written by install-host.ps1 ($($entry.Note))`r`nset `"ATMA_INVOKED_AS=$($entry.Name)`"`r`nset `"HRP_INVOKED_AS=$($entry.Name)`"`r`n`"%~dp0..\node\node.exe`" --no-warnings `"%~dp0..\current\apps\hostd\src\cli.ts`" %*`r`n"
   [IO.File]::WriteAllText($shimPath, $shim, [Text.Encoding]::ASCII)
 }
 AddToPath $Bin

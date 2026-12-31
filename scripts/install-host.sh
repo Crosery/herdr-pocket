@@ -425,8 +425,9 @@ rm -f "$CMD"
 cat >"$CMD" <<EOF
 #!/bin/sh
 # Written by install-host.sh. Update with: atma update (deprecated compat aliases: hrp, herdr-pocket)
-export ATMA_INVOKED_AS="\${ATMA_INVOKED_AS:-\${HRP_INVOKED_AS:-\$(basename "\$0")}}"
-export HRP_INVOKED_AS="\${HRP_INVOKED_AS:-\$ATMA_INVOKED_AS}"
+invoked=\$(basename "\$0")
+export ATMA_INVOKED_AS="\$invoked"
+export HRP_INVOKED_AS="\$invoked"
 exec "$NODE" --no-warnings "$DIR/current/apps/hostd/src/cli.ts" "\$@"
 EOF
 chmod 755 "$CMD"
