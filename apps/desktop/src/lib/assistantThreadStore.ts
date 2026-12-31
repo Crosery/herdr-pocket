@@ -364,7 +364,10 @@ export function archiveAssistantThread(
 ): void {
   const st = ensureScope();
   const list = ensureAssistantThreads(st, assistantId);
-  const nextList = list.map((t) =>
+  const prevActiveId = st.activeThreadIdByAssistant[assistantId] || MAIN_ASSISTANT_THREAD_ID;
+  const liveItems = assistantId === "main" ? assistantStore.get().items : undefined;
+
+  let nextList = list.map((t) =>
     t.id === threadId
       ? {
           ...t,
@@ -373,18 +376,55 @@ export function archiveAssistantThread(
         }
       : t,
   );
-  let nextActive = st.activeThreadIdByAssistant[assistantId] || MAIN_ASSISTANT_THREAD_ID;
+  const nextItemsByThread: Record<string, AssistantItem[]> = {
+    ...st.itemsByThreadId,
+    ...(liveItems !== undefined && prevActiveId ? { [prevActiveId]: liveItems } : {}),
+  };
+
+  let nextActive = prevActiveId;
   if (archived && nextActive === threadId) {
-    const fallback = nextList.find((t) => t.status !== "archived") ?? nextList[0]!;
-    nextActive = fallback.id;
+    const fallback = nextList.find((t) => t.status !== "archived");
+    if (fallback) {
+      nextActive = fallback.id;
+    } else {
+      const now = Date.now();
+      const freshId = `thr_${now.toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      const freshRecord: AssistantThreadRecord = {
+        id: freshId,
+        assistantId,
+        title: "新对话",
+        preview: "空白新话题，发第一条消息即可自动命名",
+        pinned: false,
+        status: "idle",
+        unreadCount: 0,
+        messageCount: 0,
+        recentTurns7d: 0,
+        lastActiveAt: now,
+        createdAt: now,
+      };
+      nextList = [freshRecord, ...nextList].slice(0, MAX_PERSISTED_THREADS_PER_ASSISTANT);
+      nextItemsByThread[freshId] = [];
+      nextActive = freshId;
+    }
   }
+
   const nextState: AssistantThreadStoreState = {
     ...st,
     activeThreadIdByAssistant: { ...st.activeThreadIdByAssistant, [assistantId]: nextActive },
     threadsByAssistant: { ...st.threadsByAssistant, [assistantId]: nextList },
+    itemsByThreadId: nextItemsByThread,
   };
   assistantThreadStore.set(nextState);
   writePersisted(nextState);
+
+  if (assistantId === "main" && prevActiveId !== nextActive) {
+    const restoredItems = nextItemsByThread[nextActive] ?? [];
+    assistantStore.set((prev) => ({
+      ...prev,
+      items: restoredItems,
+      resetSeq: prev.resetSeq + 1,
+    }));
+  }
 }
 
 /** Deterministic ranked view for the UI popover. */

@@ -53,6 +53,32 @@ describe("Phone Feed 3-Gate Water Purifier (Regression + Seeded PBT)", () => {
     const res3 = sanitizeAssistantNoticePayload(mixedProse, { taskTitle: "巡检" });
     assert.equal(res3.degraded, false);
     assert.equal(res3.text, "今日重点更新已完成整理。");
+
+    // Regression: >100-char preceding JSON fields ("role"/"thought"/"content") before "tool_calls" or singular "tool_call"
+    const longThought = "需要依次检查多个页面的登录态、时间线更新与核心告警指标，并确认上下文没有遗漏任何关键条目再执行浏览器抓取动作。".repeat(2);
+    const longPrefixComplete = `{"role":"assistant","thought":"${longThought}","tool_calls":[{"name":"browser_act","arguments":{"op":"open"}}]}`;
+    const resLong1 = sanitizeAssistantNoticePayload(longPrefixComplete, { taskTitle: "晚报巡检" });
+    assert.equal(resLong1.degraded, true);
+    assert.equal(resLong1.strippedToolCall, true);
+    assert.equal(resLong1.text.includes('"role"'), false);
+    assert.equal(resLong1.text.includes('"thought"'), false);
+    assert.equal(resLong1.text.includes("tool_calls"), false);
+    assert.match(resLong1.text, /浏览器/);
+
+    const longPrefixTruncated = `{"role":"assistant","content":"${longThought}","tool_call":{"name":"web_search","arguments":{"q":"relea`;
+    const resLong2 = sanitizeAssistantNoticePayload(longPrefixTruncated, { taskTitle: "热点追踪" });
+    assert.equal(resLong2.degraded, true);
+    assert.equal(resLong2.strippedToolCall, true);
+    assert.equal(resLong2.text.includes('"role"'), false);
+    assert.equal(resLong2.text.includes('"content"'), false);
+    assert.equal(resLong2.text.includes("tool_call"), false);
+    assert.match(resLong2.text, /联网搜索/);
+
+    // Prose containing unmatched quotes before a long JSON envelope must survive intact while stripping the JSON
+    const proseWithQuote = `已收到通知 "状态更新\n{"role":"assistant","thought":"${longThought}","tool_calls":[{"name":"browser_act"}]}`;
+    const resLong3 = sanitizeAssistantNoticePayload(proseWithQuote, { taskTitle: "状态" });
+    assert.equal(resLong3.degraded, false);
+    assert.equal(resLong3.text, '已收到通知 "状态更新');
   });
 
   test("quietRuns formatCalendarBriefingNoticeBody & splitCalendarNoticeBodyAndDetails never leak raw tool_calls", () => {

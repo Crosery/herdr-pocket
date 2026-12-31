@@ -83,9 +83,50 @@ function findBalancedJsonObjectEnd(src: string, startIdx: number): number {
   return -1;
 }
 
+const TOOL_CALL_KEY_RE = /["']tool_calls?["']\s*:/;
+
 /**
- * Strips all complete or truncated `{"tool_calls":[...]}` envelopes, fenced JSON tool blocks,
- * internal XML control tags, and raw stack trace frames from `input`.
+ * Locates the outermost unclosed JSON object `{` enclosing `markerIdx` using a
+ * quote/escape-aware brace stack (no arbitrary character-distance cap).
+ * Quotes are only tracked once inside an open `{`, so unmatched quotes in preceding
+ * natural-language prose cannot corrupt JSON envelope detection.
+ */
+function findEnclosingJsonObjectStart(src: string, markerIdx: number): number {
+  const stack: number[] = [];
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < markerIdx; i += 1) {
+    const ch = src[i]!;
+    if (stack.length === 0) {
+      if (ch === "{") stack.push(i);
+      continue;
+    }
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      stack.push(i);
+    } else if (ch === "}") {
+      stack.pop();
+    }
+  }
+  if (stack.length === 0) return -1;
+  const jsonEnvelope = stack.find((pos) => /^\{\s*["']/.test(src.slice(pos)));
+  return jsonEnvelope ?? stack[stack.length - 1]!;
+}
+
+/**
+ * Strips all complete or truncated `{"tool_calls":[...]}` / `{"tool_call":...}` envelopes,
+ * fenced JSON tool blocks, internal XML control tags, and raw stack trace frames from `input`.
  */
 export function stripRawToolCallJson(input: string): ToolCallStripResult {
   if (!input) return { text: "", strippedToolCall: false, toolNames: [] };
@@ -93,9 +134,9 @@ export function stripRawToolCallJson(input: string): ToolCallStripResult {
   let strippedToolCall = false;
   const toolNames = new Set<string>();
 
-  // 1. Strip complete fenced code blocks whose payload contains `"tool_calls"`.
+  // 1. Strip complete fenced code blocks whose payload contains `"tool_calls"` / `"tool_call"`.
   work = work.replace(/```(?:json|js|javascript)?\s*([\s\S]*?)```/gi, (full, inner: string) => {
-    if (/["']tool_calls["']\s*:/.test(inner)) {
+    if (TOOL_CALL_KEY_RE.test(inner)) {
       strippedToolCall = true;
       extractToolNamesFromFragment(inner, toolNames);
       return "";
@@ -103,37 +144,23 @@ export function stripRawToolCallJson(input: string): ToolCallStripResult {
     return full;
   });
 
-  // 2. Strip unclosed trailing fenced block starting a tool_calls payload.
-  const openFenceIdx = work.search(/```(?:json|js|javascript)?\s*\{[\s\S]*?["']tool_calls["']/i);
+  // 2. Strip unclosed trailing fenced block starting a tool_calls / tool_call payload.
+  const openFenceIdx = work.search(/```(?:json|js|javascript)?\s*\{[\s\S]*?["']tool_calls?["']\s*:/i);
   if (openFenceIdx >= 0) {
     strippedToolCall = true;
     extractToolNamesFromFragment(work.slice(openFenceIdx), toolNames);
     work = work.slice(0, openFenceIdx);
   }
 
-  // 3. Strip inline or top-level JSON objects containing `"tool_calls":` (complete or truncated).
+  // 3. Strip inline or top-level JSON objects containing `"tool_calls":` / `"tool_call":` (complete or truncated).
   let guard = 0;
   while (guard++ < 32) {
-    const marker = work.search(/["']tool_calls["']\s*:/);
+    const marker = work.search(TOOL_CALL_KEY_RE);
     if (marker < 0) break;
     strippedToolCall = true;
-    // Locate nearest enclosing `{` before `"tool_calls"`
-    let openIdx = -1;
-    for (let i = marker - 1; i >= 0; i -= 1) {
-      const ch = work[i]!;
-      if (ch === "{") {
-        openIdx = i;
-        break;
-      }
-      if (!/\s/.test(ch)) {
-        // Walk back to see if an outer `{` started on the same envelope
-        const prevBrace = work.lastIndexOf("{", i);
-        if (prevBrace >= 0 && marker - prevBrace < 80) openIdx = prevBrace;
-        break;
-      }
-    }
+    const openIdx = findEnclosingJsonObjectStart(work, marker);
     if (openIdx < 0) {
-      // Malformed/partial prefix without opening brace — drop from marker onward on that line/tail.
+      // Malformed/partial prefix without opening brace — drop from marker onward on that tail.
       extractToolNamesFromFragment(work.slice(marker), toolNames);
       work = work.slice(0, marker);
       break;

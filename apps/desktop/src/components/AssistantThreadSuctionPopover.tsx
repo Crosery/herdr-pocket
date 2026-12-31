@@ -99,10 +99,10 @@ export const AssistantThreadSuctionPopover = memo(function AssistantThreadSuctio
     }
   }, [assistantId, liveItems, liveBusy]);
 
-  const now = Date.now();
+  const now = useMemo(() => Date.now(), [threadState, open]);
   const ranked = useMemo(
     () => getRankedAssistantThreads(threadState, assistantId, now),
-    [threadState, assistantId, open, now],
+    [threadState, assistantId, now],
   );
   const activeId = threadState.activeThreadIdByAssistant[assistantId] || MAIN_ASSISTANT_THREAD_ID;
   const activeThread = useMemo(
