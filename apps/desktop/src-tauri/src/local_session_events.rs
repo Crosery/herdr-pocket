@@ -232,13 +232,15 @@ fn remove_inflight(key: &HistoryCacheKey, flight_id: u64) {
     }
 }
 
-/// Dedicated loopback Keep-Alive HTTP client (`no_proxy` bypasses OS proxy lookup/interception).
+/// Dedicated loopback Keep-Alive HTTP client (`no_proxy` + `Policy::none()` prevent proxy
+/// interception and 3xx redirects escaping loopback).
 fn uniflo_http_client() -> Result<&'static reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
                 .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
                 .tcp_nodelay(true)
                 .user_agent(concat!("herdr-pocket-desktop/", env!("CARGO_PKG_VERSION")))
                 .connect_timeout(Duration::from_millis(CONNECT_TIMEOUT_MS))
