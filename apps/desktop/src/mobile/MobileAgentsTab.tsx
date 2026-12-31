@@ -92,7 +92,7 @@ export function MobileAgentsTab({
   const [projectPickerOpen, setProjectPickerOpen] = useState(false);
   const [collapseAllSpaces, setCollapseAllSpaces] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
-  const [createTarget, setCreateTarget] = useState<{ host: string | null; space: string | null }>({ host: null, space: null });
+  const [createTarget, setCreateTarget] = useState<{ host: string | null; space: string | null; preferNewSpace?: boolean }>({ host: null, space: null });
   const [menu, setMenu] = useState<Agent | null>(null);
   const [foldedHosts, setFoldedHosts] = useState<string[]>(() => {
     try {
@@ -287,8 +287,8 @@ export function MobileAgentsTab({
     });
   }, [activeOnly, autoCollapseQuiet, groupOf, inScope, manualGroupFold, q, statusFilter]);
 
-  const openCreate = (host: string | null, space: string | null) => {
-    setCreateTarget({ host, space });
+  const openCreate = (host: string | null, space: string | null, preferNewSpace = !space) => {
+    setCreateTarget({ host, space, preferNewSpace });
     setCreateOpen(true);
   };
 
@@ -765,7 +765,8 @@ export function MobileAgentsTab({
         scopeCount={onHost.length}
         spaceFilter={activeSpace}
         onSelectSpace={(sp) => selectProject(sp ? { space: sp, deviceId: hostFilter } : null)}
-        onNewInSpace={(space) => openCreate(activeProject?.deviceId ?? hostFilter, space)}
+        onNewInSpace={(space) => openCreate(activeProject?.deviceId ?? hostFilter, space, false)}
+        onNewSpace={() => openCreate(activeProject?.deviceId ?? hostFilter, null, true)}
         onOpenDevices={onOpenDevices}
         onOpenSettings={onOpenSettings}
       />
@@ -785,7 +786,8 @@ export function MobileAgentsTab({
         onOpenChange={setCreateOpen}
         hosts={hosts}
         defaultHost={createTarget.host ?? activeProject?.deviceId ?? hostFilter}
-        defaultSpace={createTarget.space ?? activeSpace}
+        defaultSpace={createTarget.preferNewSpace ? null : (createTarget.space ?? activeSpace)}
+        preferNewSpace={Boolean(createTarget.preferNewSpace || !(createTarget.space ?? activeSpace))}
         onCreated={(info) => onSelectAgent(info.agentKey, "chat")}
       />
     </>

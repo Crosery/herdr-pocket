@@ -70,7 +70,14 @@ export function buildWebSessionRowMeta(
   const rawTab = agentTab(agent);
   const distinctTab =
     rawTab && rawTab !== spaceName && rawTab !== titleText ? rawTab : null;
-  const previewText = sessionPreview(agent.preview);
+  const rawPreview = agent.preview?.trim() ?? "";
+  const formattedPreview = sessionPreview(agent.preview);
+  const isErrorOrBlocked = statusKey === "error" || statusKey === "blocked";
+  const isSpuriousErrorFallback =
+    !isErrorOrBlocked &&
+    formattedPreview === "会话遇到问题，请打开查看详情" &&
+    rawPreview !== "会话遇到问题，请打开查看详情";
+  const previewText = isSpuriousErrorFallback ? "" : formattedPreview;
   const semanticHead: "出错了" | "需要你" | null =
     statusKey === "error"
       ? "出错了"
@@ -79,7 +86,7 @@ export function buildWebSessionRowMeta(
         : null;
   const distinctPreview = previewText && previewText !== semanticHead ? previewText : "";
   const statusTrailingOrigin = (
-    distinctPreview && distinctPreview !== agent.preview?.trim()
+    isErrorOrBlocked && distinctPreview && distinctPreview !== rawPreview
       ? [distinctPreview, hostName, spaceName, distinctTab]
       : [hostName, spaceName, distinctTab, distinctPreview]
   )

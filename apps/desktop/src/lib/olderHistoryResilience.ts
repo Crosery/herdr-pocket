@@ -9,6 +9,15 @@ export const OLDER_HISTORY_AUTOFILL_LIMITS = [300, 120, 60] as const;
 /** Page-size step-down ladder for explicit user scroll/retry requests (`200 -> 120 -> 60`). */
 export const OLDER_HISTORY_MANUAL_LIMITS = [200, 120, 60] as const;
 
+/**
+ * Fixed page-size ladder for local loopback direct reads: prevents `300 -> 120 -> 60` step-down
+ * from splitting identical cursors into multiple distinct cache keys and penetrating single-flight dedupe.
+ */
+export const OLDER_HISTORY_LOCAL_DIRECT_LIMITS = [200, 200] as const;
+
+/** Default client timeout budget (ms) propagated to local direct `session.events` calls for prompt abort. */
+export const OLDER_HISTORY_LOCAL_DIRECT_TIMEOUT_MS = 6_000;
+
 /** Bounded backoff delays (ms) between transient retry attempts. */
 export const OLDER_HISTORY_RETRY_BACKOFF_MS = [180, 420] as const;
 
@@ -64,10 +73,14 @@ export function isTransientOlderHistoryError(err: unknown): boolean {
 export interface OlderHistoryRetryOptions<T> {
   isAutoFill: boolean;
   isStale: () => boolean;
-  fetchPage: (limit: number, attempt: number) => Promise<T>;
+  fetchPage: (limit: number, attempt: number, clientTimeoutMs?: number) => Promise<T>;
   sleep?: (ms: number) => Promise<void>;
   limits?: readonly number[];
   backoffMs?: readonly number[];
+  /** When true (local loopback host), disables page-size step-down splitting so single-flight caches stay warm. */
+  isLocalDirect?: boolean;
+  /** Explicit client timeout budget forwarded to `fetchPage` for upstream deadline abort. */
+  clientTimeoutMs?: number;
 }
 
 export type OlderHistoryRetryResult<T> =
@@ -81,7 +94,8 @@ const defaultSleep = (ms: number): Promise<void> =>
 
 /**
  * Fetches one older-history page with bounded retry and automatic page-size step-down
- * (`300 -> 120 -> 60` for auto-fill, `200 -> 120 -> 60` for manual scroll/retry).
+ * (`300 -> 120 -> 60` for remote auto-fill, `200 -> 120 -> 60` for remote manual scroll,
+ * or fixed `[200, 200]` on local direct hosts to preserve single-flight cache coalescing).
  * Respects `isStale()` before every attempt, after every await, and on every catch so
  * session switches or epoch advances never leak errors or stale pages.
  */
@@ -90,17 +104,21 @@ export async function fetchOlderHistoryPageWithRetry<T>(
 ): Promise<OlderHistoryRetryResult<T>> {
   const limits = opts.limits && opts.limits.length > 0
     ? opts.limits
-    : opts.isAutoFill
-      ? OLDER_HISTORY_AUTOFILL_LIMITS
-      : OLDER_HISTORY_MANUAL_LIMITS;
+    : opts.isLocalDirect
+      ? OLDER_HISTORY_LOCAL_DIRECT_LIMITS
+      : opts.isAutoFill
+        ? OLDER_HISTORY_AUTOFILL_LIMITS
+        : OLDER_HISTORY_MANUAL_LIMITS;
   const backoff = opts.backoffMs ?? OLDER_HISTORY_RETRY_BACKOFF_MS;
   const sleep = opts.sleep ?? defaultSleep;
+  const resolvedTimeoutMs =
+    opts.clientTimeoutMs ?? (opts.isLocalDirect ? OLDER_HISTORY_LOCAL_DIRECT_TIMEOUT_MS : undefined);
 
   for (let attempt = 0; attempt < limits.length; attempt += 1) {
     if (opts.isStale()) return { stale: true };
     const limit = limits[attempt]!;
     try {
-      const result = await opts.fetchPage(limit, attempt);
+      const result = await opts.fetchPage(limit, attempt, resolvedTimeoutMs);
       if (opts.isStale()) return { stale: true };
       return { stale: false, result, attempts: attempt + 1, finalLimit: limit };
     } catch (err) {

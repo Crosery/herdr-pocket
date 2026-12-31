@@ -100,7 +100,7 @@ export function MobileAgentsTabV3({
   const [searching, setSearching] = useState(false);
   const [query, setQuery] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
-  const [createTarget, setCreateTarget] = useState<{ host: string | null; space: string | null }>({ host: null, space: null });
+  const [createTarget, setCreateTarget] = useState<{ host: string | null; space: string | null; preferNewSpace?: boolean }>({ host: null, space: null });
   const [menu, setMenu] = useState<Agent | null>(null);
 
   const hosts = useMemo(() => {
@@ -243,8 +243,8 @@ export function MobileAgentsTabV3({
       );
   }, [activeOnly, activeSpace, autoCollapseSpaces, collapseAllSpaces, devices, groupOf, isOnline, manualSpaceDirFold, q, statusFilter, visibleAgents]);
 
-  const openCreate = (host: string | null, space: string | null) => {
-    setCreateTarget({ host, space });
+  const openCreate = (host: string | null, space: string | null, preferNewSpace = !space) => {
+    setCreateTarget({ host, space, preferNewSpace });
     setCreateOpen(true);
   };
 
@@ -754,7 +754,8 @@ export function MobileAgentsTabV3({
         onOpenChange={setCreateOpen}
         hosts={hosts}
         defaultHost={createTarget.host ?? activeProject?.deviceId ?? hostFilter}
-        defaultSpace={createTarget.space ?? activeSpace}
+        defaultSpace={createTarget.preferNewSpace ? null : (createTarget.space ?? activeSpace)}
+        preferNewSpace={Boolean(createTarget.preferNewSpace || !(createTarget.space ?? activeSpace))}
         onCreated={(info) => onSelectAgent(info.agentKey, "chat")}
       />
     </div>

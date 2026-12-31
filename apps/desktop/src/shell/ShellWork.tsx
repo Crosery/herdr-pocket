@@ -1,6 +1,6 @@
 import { Suspense, lazy, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent as ReactDragEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
-import { AlertTriangle, ArrowLeft, Bell, Calendar, Check, ChevronDown, ChevronRight, Columns2, Copy, Equal, ExternalLink, EyeOff, File, FileText, FolderInput, FolderOpen, FolderTree, Gauge, GitBranch, Globe, GripHorizontal, HelpCircle, Keyboard, LayoutGrid, Lock, Maximize2, MessageSquare, Minimize2, MoreHorizontal, PanelRight, PanelTop, Pencil, Pin, PinOff, Plus, RotateCcw, Rows2, Save, ScreenShare, Search, ShieldAlert, Sparkles, SquareArrowOutUpRight, Terminal, Trash2, X } from "lucide-react";
+import { AlertTriangle, ArrowLeft, Bell, Calendar, Check, ChevronDown, ChevronRight, Columns2, Copy, Equal, ExternalLink, EyeOff, File, FileText, FolderInput, FolderOpen, FolderTree, Gauge, GitBranch, Globe, GripHorizontal, HelpCircle, Keyboard, Layers, LayoutGrid, Lock, Maximize2, MessageSquare, Minimize2, MoreHorizontal, PanelRight, PanelTop, Pencil, Pin, PinOff, Plus, RotateCcw, Rows2, Save, ScreenShare, Search, ShieldAlert, Sparkles, SquareArrowOutUpRight, Terminal, Trash2, X } from "lucide-react";
 import type { Agent, ConvEvent, FocusedQuotaAgentContext, SpaceInfo, SubSession } from "@herdr-pocket/protocol";
 import { ModalOverlayDepthContext, PocketButton, PocketHintButton, PocketErrorBoundary, PocketInput, PocketModal, PocketSelect, overlayStore, useToast } from "../components/PocketUI";
 import { InstanceRuntimePopover } from "../components/InstanceRuntimePopover";
@@ -1065,7 +1065,7 @@ function activeTabWithDetachedDirty(
   return activeTabIdForSpace({ tabs, active: rawActive, selectedSpace, activeBySpace }, lookup, spacesMap) ?? tabs.find((t) => isDetachedDirtyFileTab(t, dirtyMap))?.id ?? null;
 }
 
-export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, padForLights }: { onNewTerminal: () => void; onNewAgent: () => void; padForLights: boolean }) {
+export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, onNewSpace, padForLights }: { onNewTerminal: () => void; onNewAgent: () => void; onNewSpace?: () => void; padForLights: boolean }) {
   const toast = useToast();
   const tabs = shellStore.use((s) => s.tabs);
   const rawActive = shellStore.use((s) => s.active);
@@ -2013,6 +2013,7 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, pa
         <Popup x={newMenu.x} y={newMenu.y} onClose={() => setNewMenu(null)} dataTour="tabs-new-popup" telemetrySurface="popover:new-tab">
           <MenuItem label="新建终端" icon={Terminal} keys={shortcutText("newAgent")} onClick={() => (setNewMenu(null), onNewTerminal())} />
           <MenuItem label="新建 Agent…" icon={Plus} keys={shortcutText("newAgentDialog")} onClick={() => (setNewMenu(null), onNewAgent())} />
+          {onNewSpace ? <MenuItem label="新建空间…" icon={Layers} keys={shortcutText("newSpace")} onClick={() => (setNewMenu(null), onNewSpace())} /> : null}
           <MenuItem label="打开任务" icon={Calendar} onClick={() => (setNewMenu(null), openTasksTab())} />
           <MenuItem
             label={anyHostAutoResuming ? "历史会话归档（自动恢复中…）" : "历史会话归档…"}

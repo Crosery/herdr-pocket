@@ -2506,7 +2506,7 @@ export const DesktopShell = memo(function DesktopShell({
           hidden={workbenchMode === "assistant"}
           style={workbenchMode === "assistant" ? { display: "none" } : undefined}
         >
-          <ShellTabs onNewTerminal={handleShellNewTerminal} onNewAgent={handleShellNewAgent} padForLights={collapsed} />
+          <ShellTabs onNewTerminal={handleShellNewTerminal} onNewAgent={handleShellNewAgent} onNewSpace={() => newSpace(null)} padForLights={collapsed} />
           <QuotaAlertDock variant="desktop" placement="work-flow" />
           <div className="v3-body">
             <ShellMain
