@@ -209,7 +209,7 @@ describe("B31-AgentErrorDetection: protocol, Channel A/B screen detectors, Host 
     h.hc.snapshotWithMeta = async () => ({ text: T5ZP_NETWORK_AND_SWARM_SCREEN, lines: T5ZP_NETWORK_AND_SWARM_SCREEN.split("\n") } as any);
 
     // Seed active foregroundTurnActiveByAgent deadlock (missing turn_end after network crash).
-    h.publishNow();
+    (h as any).publishNow();
     const initial = h.collect();
     assert.equal(initial.length, 1);
     const agentKey = initial[0]!.key;
@@ -236,7 +236,7 @@ describe("B31-AgentErrorDetection: protocol, Channel A/B screen detectors, Host 
       text: WORKING_COORDINATOR_WITH_SWARM_FAIL_SCREEN,
       lines: WORKING_COORDINATOR_WITH_SWARM_FAIL_SCREEN.split("\n"),
     } as any);
-    h.publishNow();
+    (h as any).publishNow();
     await (h as any).refreshScreenQueues();
     const working = h.collect().find((x) => x.key === agentKey)!;
     assert.equal(working.status, "working");
