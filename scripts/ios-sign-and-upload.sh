@@ -26,7 +26,9 @@ Required environment variables (when --upload or --validate-only is passed):
 Optional environment variables:
   IOS_ASC_KEY_SUBJECT               Set to "user" for Individual API Keys (ApiKey_<ID>.p8)
   IOS_APP_APPLE_ID                  Numeric Apple ID of the App (uses modern altool --upload-package)
-  IOS_TESTFLIGHT_WAIT               "true" to wait for Apple build processing (requires IOS_APP_APPLE_ID)
+  IOS_TESTFLIGHT_WAIT               "true" to pass --wait to altool (requires IOS_APP_APPLE_ID)
+  IOS_TESTFLIGHT_DISTRIBUTE         "true" (default when IOS_APP_APPLE_ID is set) to verify Apple post-upload processing, patch missing export compliance, and assign beta groups via App Store Connect API
+  IOS_TESTFLIGHT_BETA_GROUPS        Optional comma-separated TestFlight beta group names or IDs to distribute to
   IOS_BUILD_NUMBER_SUFFIX           Optional monotonic numeric suffix (e.g. "<run_number>.<run_attempt>") appended to single-integer CFBundleVersion to prevent Apple 409 duplicate rejections on re-runs
 EOF
 }
@@ -453,6 +455,37 @@ if [ "$DO_UPLOAD" = "true" ] || [ "$DO_VALIDATE_ONLY" = "true" ]; then
       sleep "$SLEEP_SEC"
       ATTEMPT=$((ATTEMPT + 1))
     done
+    if [ "$UPLOAD_STATUS" = "uploaded" ] && [ -n "${IOS_APP_APPLE_ID:-}" ] && [ "${IOS_TESTFLIGHT_DISTRIBUTE:-true}" = "true" ]; then
+      SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+      DISTRIBUTE_SCRIPT="$SCRIPT_DIR/ios-testflight-distribute.mjs"
+      if [ -f "$DISTRIBUTE_SCRIPT" ] && command -v node >/dev/null 2>&1; then
+        DIST_SUMMARY="$WORK/testflight-distribute.json"
+        DIST_ARGS=(
+          --p8 "$P8_PATH"
+          --key-id "$IOS_ASC_KEY_ID"
+          --issuer-id "$IOS_ASC_ISSUER_ID"
+          --apple-id "$IOS_APP_APPLE_ID"
+          --bundle-version "$BUNDLE_VERSION"
+          --short-version "$SHORT_VERSION"
+          --summary-out "$DIST_SUMMARY"
+        )
+        if [ -n "$KEY_SUBJECT" ]; then
+          DIST_ARGS+=(--subject "$KEY_SUBJECT")
+        fi
+        if [ -n "${IOS_TESTFLIGHT_BETA_GROUPS:-}" ]; then
+          DIST_ARGS+=(--beta-groups "$IOS_TESTFLIGHT_BETA_GROUPS")
+        fi
+        if [ -n "${VERSION:-}" ] && [ -f "$SCRIPT_DIR/../docs/releases/v${VERSION}.md" ]; then
+          DIST_ARGS+=(--notes-file "$SCRIPT_DIR/../docs/releases/v${VERSION}.md")
+        fi
+        echo "Verifying App Store Connect processing & TestFlight distribution for build $BUNDLE_VERSION..."
+        node "$DISTRIBUTE_SCRIPT" "${DIST_ARGS[@]}"
+        if [ -f "$DIST_SUMMARY" ]; then
+          DIST_STATE=$(node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); console.log([s.status, s.build?.processingState||"", s.build?.internalBuildState||"", s.build?.externalBuildState||"", (s.assignedGroups||[]).join(",")].join("|"));' "$DIST_SUMMARY" 2>/dev/null || true)
+          UPLOAD_STATUS="uploaded (${DIST_STATE:-verified})"
+        fi
+      fi
+    fi
   fi
 fi
 

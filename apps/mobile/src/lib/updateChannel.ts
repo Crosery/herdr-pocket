@@ -179,6 +179,137 @@ export function selectAndroidReleaseFromGithubList(
   return best;
 }
 
+export const TESTFLIGHT_APP_URL = "itms-beta://";
+export const TESTFLIGHT_STORE_FALLBACK_URL = "https://apps.apple.com/app/testflight/id899247664";
+
+/**
+ * Resolves the true installed SemVer string on mobile, recovering prerelease suffixes (`-beta.N`)
+ * that Apple App Store Connect strips from iOS `CFBundleShortVersionString` (ITMS-90060).
+ */
+export function resolveInstalledMobileVersion(sources: {
+  nativeVersion?: string | null;
+  expoVersion?: string | null;
+  buildNumber?: string | number | null;
+}): string {
+  const clean = (v: unknown): string => {
+    if (typeof v !== "string") return "";
+    const trimmed = v.trim();
+    return trimmed && trimmed !== "0.0.0" ? trimmed : "";
+  };
+  const nativeVer = clean(sources.nativeVersion);
+  const expoVer = clean(sources.expoVersion);
+  if (nativeVer) {
+    if (isPrereleaseVersion(nativeVer)) return nativeVer;
+    const nativeParsed = parseVersion(nativeVer);
+    const expoParsed = parseVersion(expoVer);
+    if (
+      nativeParsed &&
+      expoParsed &&
+      isPrereleaseVersion(expoVer) &&
+      nativeParsed.major === expoParsed.major &&
+      nativeParsed.minor === expoParsed.minor &&
+      nativeParsed.patch === expoParsed.patch
+    ) {
+      return expoVer;
+    }
+    // Fallback: decode monotonic prerelease slot (1..98) encoded in buildNumber (e.g. 304630.287.1 -> 0.3.46-beta.30).
+    if (nativeParsed && sources.buildNumber !== undefined && sources.buildNumber !== null) {
+      const head = String(sources.buildNumber).trim().split(".")[0] ?? "";
+      const code = /^\d+$/.test(head) ? Number.parseInt(head, 10) : NaN;
+      if (Number.isSafeInteger(code) && code > 0) {
+        const major = Math.floor(code / 100_000_000);
+        const minor = Math.floor((code % 100_000_000) / 100_000);
+        const patch = Math.floor((code % 100_000) / 100);
+        const slot = code % 100;
+        if (
+          major === nativeParsed.major &&
+          minor === nativeParsed.minor &&
+          patch === nativeParsed.patch &&
+          slot >= 1 &&
+          slot <= 98
+        ) {
+          return `${major}.${minor}.${patch}-beta.${slot}`;
+        }
+      }
+    }
+    return nativeVer;
+  }
+  return expoVer || "0.0.0";
+}
+
+/** Ordered URLs to open Apple TestFlight directly, falling back to public invite or App Store page. */
+export function resolveTestFlightOpenUrls(publicTestFlightUrl?: string | null): string[] {
+  const urls: string[] = [TESTFLIGHT_APP_URL];
+  const pub = publicTestFlightUrl?.trim() ?? "";
+  if (/^https:\/\/testflight\.apple\.com\/join\/[A-Za-z0-9_-]+/i.test(pub)) {
+    urls.push(pub);
+  }
+  urls.push(TESTFLIGHT_STORE_FALLBACK_URL);
+  return urls;
+}
+
+/** Resolves the iOS release entry from a parsed `RELEASE-MANIFEST.json`, enforcing channel eligibility. */
+export function manifestToIosRelease(
+  manifest: ReturnType<typeof parseReleaseManifest>,
+  channel: UpdateChannel,
+  notes = "",
+): MobileReleaseCandidate | null {
+  if (!manifest) return null;
+  const entry = resolveChannelFromManifest(manifest, "ios-arm64");
+  const version = entry?.version ?? manifest.releaseVersion;
+  if (!version || !isReleaseEligibleForChannel(version, channel)) return null;
+  const tag = entry?.tag ?? `v${version}`;
+  const fileName = entry?.fileName ?? `herdr-pocket-${version}-ios-arm64.ipa`;
+  return {
+    version,
+    url: TESTFLIGHT_APP_URL,
+    fileName,
+    size: entry?.size ?? 0,
+    sha256: entry?.sha256,
+    page: `https://github.com/${RELEASE_REPO}/releases/tag/${tag}`,
+    notes,
+    prerelease: isPrereleaseVersion(version),
+    channel,
+  };
+}
+
+/** Selects the highest-SemVer eligible iOS release from a GitHub Releases API listing. */
+export function selectIosReleaseFromGithubList(
+  list: readonly GithubReleaseListItem[],
+  channel: UpdateChannel,
+): MobileReleaseCandidate | null {
+  let best: MobileReleaseCandidate | null = null;
+  for (const json of list) {
+    if (!json || json.draft) continue;
+    const tagParsed = parseVersion(json.tag_name ?? "");
+    const tagVersion = tagParsed?.raw ?? "";
+    const assets = json.assets ?? [];
+    const ipa = assets.find((a) => a.name && /^herdr-pocket-.+-ios-arm64\.ipa$/.test(a.name));
+    const verMatch = ipa?.name
+      ? /^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-ios-arm64\.ipa$/.exec(ipa.name)
+      : null;
+    const version = verMatch?.[1] || tagVersion;
+    if (!version) continue;
+    const isPre = Boolean(json.prerelease) || isPrereleaseVersion(version) || isPrereleaseVersion(tagVersion);
+    if (!isReleaseEligibleForChannel(version, channel, isPre)) continue;
+    const candidate: MobileReleaseCandidate = {
+      version,
+      url: TESTFLIGHT_APP_URL,
+      fileName: ipa?.name ?? `herdr-pocket-${version}-ios-arm64.ipa`,
+      size: ipa?.size ?? 0,
+      sha256: /^sha256:([0-9a-f]{64})$/i.exec(ipa?.digest ?? "")?.[1]?.toLowerCase(),
+      page: json.html_url ?? RELEASES_PAGE,
+      notes: shortReleaseNotes(json.body),
+      prerelease: isPre,
+      channel,
+    };
+    if (!best || compareVersions(candidate.version, best.version) > 0) {
+      best = candidate;
+    }
+  }
+  return best;
+}
+
 /** Max length accepted for native app build identifiers sent in `hello.appBuild`. */
 export const MAX_APP_BUILD_LENGTH = 32;
 

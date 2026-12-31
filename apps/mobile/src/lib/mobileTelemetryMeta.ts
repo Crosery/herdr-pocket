@@ -6,7 +6,7 @@
  * HarmonyOS WebView, Web, and hermetic Node ESM unit tests.
  */
 import * as ReactNative from "react-native";
-import { resolveAppBuild } from "./updateChannel";
+import { resolveAppBuild, resolveInstalledMobileVersion } from "./updateChannel";
 
 export type MobilePlatformKind = "ios" | "android" | "harmony";
 
@@ -162,13 +162,19 @@ export function resolveMobileAppVersion(override?: {
       ? override.bundledVersion
       : tryLoadBundledAppJson()?.expo?.version ?? null;
 
-  return (
-    cleanVersionString(nativeVer) ??
-    cleanVersionString(expoVer) ??
-    cleanVersionString(manifest2Ver) ??
-    cleanVersionString(bundledVer) ??
-    "0.0.0"
-  );
+  const bestExpo = cleanVersionString(expoVer) ?? cleanVersionString(manifest2Ver) ?? cleanVersionString(bundledVer);
+  const nativeBuild = (() => {
+    try {
+      return g.expo?.modules?.PocketNative?.appBuild?.() ?? null;
+    } catch {
+      return null;
+    }
+  })();
+  return resolveInstalledMobileVersion({
+    nativeVersion: cleanVersionString(nativeVer),
+    expoVersion: bestExpo,
+    buildNumber: nativeBuild,
+  });
 }
 
 /** Resolves native build identifier (`CFBundleVersion` / Android `versionCode`) cleanly per platform. */

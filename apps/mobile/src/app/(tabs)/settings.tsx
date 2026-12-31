@@ -31,6 +31,7 @@ import { useAssistantConfig, useConfigWatch, VOICE_LABEL } from "../../lib/assis
 import { formatMemorySettingsLine } from "../../lib/memoryMeshHelpers";
 import { alertsInBackground, alertsSupported, askNotificationPermission, refreshAlertState, useAlerts } from "../../lib/alerts";
 import { checkForUpdate, currentVersion, downloadUpdate, installUpdate, openReleaseDownloadPage, resumeInstallIfAllowed, updatesSupported, useNewRelease, useUpdate } from "../../lib/update";
+import { formatIosVersionSummary, openIosTestFlightApp } from "../../lib/iosTestFlightUpdate"; import { resolveMobileAppBuild } from "../../lib/mobileTelemetryMeta";
 import { isVoiceprintLegacy, syncNativeVoice, voiceprintSupported } from "../../lib/voice";
 import { useMobileVoiceModelDownload } from "../../lib/voiceModelDownload";
 import { computeV3TabBarMetrics, horizontalPad } from "../../lib/layoutMetrics";
@@ -308,11 +309,7 @@ function ClassicSettingsScreen() {
               <BetaChannelRow demo={demo} />
             </>
           ) : (
-            <Row
-              icon="update"
-              title="当前版本"
-              sub={`v${currentVersion()}${isPrereleaseVersion(currentVersion()) ? "（Beta 测试版）" : "（正式版）"}；iOS 版不在 App 里更新`}
-            />
+            <Row icon="update" title="当前版本 · 打开 TestFlight 更新" sub={`${formatIosVersionSummary(currentVersion(), resolveMobileAppBuild())}；点这里检查更新并打开 TestFlight`} onPress={() => { void checkForUpdate(true); void openIosTestFlightApp(); }} />
           )}
           <Divider />
           <Row

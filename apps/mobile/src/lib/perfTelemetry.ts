@@ -14,12 +14,20 @@ const STARTUP_DELAY_MS = 3500;
 const INTERVAL_MS = 30_000;
 const WINDOW_MS = 4000;
 const SLEEP_JUMP_GUARD_MS = 3_000;
+/** Grace window (ms) after iOS/Android returns to foreground so app-switch suspension never logs fake freezes. */
+export const MOBILE_RESUME_FREEZE_GRACE_MS = 1_500;
 
 let activePerfRoute = "unknown";
 let sessionFreezeCount = 0;
 let lastTapAction = "none";
 let lastTapAtMs = 0;
 let lastSlowTapReportAtMs = 0;
+let appStateTransitionGen = 0;
+
+/** Incremented on AppState background/inactive transitions so suspended rAF tap callbacks are dropped cleanly. */
+export function notifyMobileAppStateTransitionForPerf(): void {
+  appStateTransitionGen += 1;
+}
 
 /** Minimum tap-to-next-frame duration (ms) reported as `perf.tap` telemetry on real phones. */
 export const MOBILE_SLOW_TAP_THRESHOLD_MS = 150;
@@ -37,8 +45,12 @@ export function trackMobileTapResponsiveness(target: string): void {
   const now = typeof performance !== "undefined" ? performance.now() : Date.now();
   lastTapAction = clean;
   lastTapAtMs = now;
+  const startGen = appStateTransitionGen;
   if (typeof requestAnimationFrame !== "function") return;
   requestAnimationFrame(() => {
+    if (appStateTransitionGen !== startGen) return;
+    const curState = getAppState()?.currentState;
+    if (curState && curState !== "active") return;
     const done = typeof performance !== "undefined" ? performance.now() : Date.now();
     const latencyMs = Math.max(0, Math.round(done - now));
     if (latencyMs < MOBILE_SLOW_TAP_THRESHOLD_MS) return;
@@ -83,21 +95,32 @@ export function makeMobileLagTracker(opts: {
   const isActive = opts.isActive ?? (() => (getAppState()?.currentState ?? "active") === "active");
   let prevMono = monoNow();
   let prevWall = wallNow();
+  let resumedAtMono = -Infinity;
+  let wasInactive = !isActive();
   let stopped = false;
   let timer: ReturnType<typeof setInterval> | null = null;
 
   const tickNow = (): number => {
     if (stopped || !isActive()) {
+      wasInactive = true;
       prevMono = monoNow();
       prevWall = wallNow();
       return 0;
     }
     const curMono = monoNow();
     const curWall = wallNow();
+    if (wasInactive) {
+      wasInactive = false;
+      resumedAtMono = curMono;
+      prevMono = curMono;
+      prevWall = curWall;
+      return 0;
+    }
     const monoDelta = Math.max(0, curMono - prevMono);
     const wallDelta = curWall - prevWall;
     prevMono = curMono;
     prevWall = curWall;
+    if (curMono - resumedAtMono < MOBILE_RESUME_FREEZE_GRACE_MS) return 0;
     if (Math.abs(wallDelta - monoDelta) >= SLEEP_JUMP_GUARD_MS || wallDelta < -SLEEP_JUMP_GUARD_MS) return 0;
     const blockMs = Math.max(0, Math.round(monoDelta - intervalMs));
     if (blockMs >= thresholdMs) opts.onFreeze(blockMs);
@@ -105,6 +128,7 @@ export function makeMobileLagTracker(opts: {
   };
 
   const pause = (): void => {
+    wasInactive = true;
     if (timer !== null) {
       clearInterval(timer);
       timer = null;
@@ -113,7 +137,9 @@ export function makeMobileLagTracker(opts: {
 
   const resume = (): void => {
     if (stopped || !isActive() || timer !== null) return;
-    prevMono = monoNow();
+    wasInactive = false;
+    resumedAtMono = monoNow();
+    prevMono = resumedAtMono;
     prevWall = wallNow();
     timer = setInterval(() => {
       tickNow();
@@ -125,6 +151,7 @@ export function makeMobileLagTracker(opts: {
   const appStateSub =
     typeof appStateApi?.addEventListener === "function"
       ? appStateApi.addEventListener("change", (next) => {
+          notifyMobileAppStateTransitionForPerf();
           if (next === "active" && isActive()) resume();
           else pause();
         })
@@ -246,6 +273,7 @@ export function startMobilePerfTelemetry(): () => void {
 
   stateSub = getAppState()?.addEventListener?.("change", (next) => {
     appState = next;
+    notifyMobileAppStateTransitionForPerf();
     if (next !== "active") cancelSample();
   }) ?? null;
 

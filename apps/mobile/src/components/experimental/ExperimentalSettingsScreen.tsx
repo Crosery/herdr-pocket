@@ -44,6 +44,8 @@ import { resolveMobileUiLayoutCopy } from "../../lib/mobileUiDefaultPolicy";
 import { SETTINGS_CORE_SECTIONS, resolveSettingsDisclosure } from "../../lib/settingsDisclosure";
 import { recordMobileAgentViewMode } from "../../lib/uiStateSync";
 import { checkForUpdate, currentVersion, downloadUpdate, installUpdate, updatesSupported, useNewRelease, useUpdate } from "../../lib/update";
+import { formatIosVersionSummary, openIosTestFlightApp } from "../../lib/iosTestFlightUpdate";
+import { resolveMobileAppBuild } from "../../lib/mobileTelemetryMeta";
 import { syncNativeVoice, voiceprintSupported } from "../../lib/voice";
 import { PocketNative } from "../../../modules/pocket-native";
 import { usePalette } from "../../theme/theme";
@@ -149,13 +151,16 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
 
   useEffect(() => { if (!useAssistant.getState().loaded) void loadAssistant(); }, []);
   useEffect(() => {
-    if (openSheet === "assistant" || assistantModel) void loadAssistantSettings().catch(() => undefined);
-  }, [assistantModel, openSheet]);
+    if (openSheet === "assistant") void loadAssistantSettings().catch(() => undefined);
+  }, [openSheet]);
 
   const demo = isMockServer(server);
   const serverMode = classifyMobileServerMode(server);
   const assistantName = resolveAssistantDisplayName(assistantCustomName);
-  const allThemes = getAvailableMobileThemes({ ...useExtensions.getState(), activeThemeId, installedThemes });
+  const allThemes = useMemo(
+    () => getAvailableMobileThemes({ ...useExtensions.getState(), activeThemeId, installedThemes }),
+    [activeThemeId, installedThemes],
+  );
   const voiceMasterOn = voiceDenoise || voiceFilter;
   const [onlineHostCount, totalHostCount] = hostsSummary.split("/").map((n) => Number.parseInt(n, 10) || 0) as [number, number];
   const disclosure = resolveSettingsDisclosure({
@@ -399,6 +404,30 @@ export function ExperimentalSettingsScreen({ onBack }: { onBack?: () => void } =
                   <Row icon="flask-outline" title="接收 Beta 测试版" sub={updateChannel === "beta" ? "已开启测试通道" : "默认仅接收正式版"} right={<Toggle label="接收 Beta 测试版" value={updateChannel === "beta"} onChange={(v) => set({ updateChannel: v ? "beta" : "stable", updateCheckedAt: 0 })} />} />
                 </>
               ) : null}
+            </>
+          ) : Native.Platform.OS === "ios" ? (
+            <>
+              <Row
+                icon="update"
+                title={release ? `发现新版本 v${release.version}` : "检查应用更新"}
+                sub={
+                  updateState.phase === "checking"
+                    ? "正在检查最新版本…"
+                    : updateState.note ?? formatIosVersionSummary(currentVersion(), resolveMobileAppBuild())
+                }
+                right={updateState.phase === "checking" ? <PocketSpinner size={18} /> : undefined}
+                onPress={() => {
+                  if (release) void openIosTestFlightApp({ fallbackReleasePage: release.page });
+                  else void checkForUpdate(true);
+                }}
+              />
+              <RowDivider />
+              <Row
+                icon="rocket-launch-outline"
+                title="前往 TestFlight 更新"
+                sub="直接打开 TestFlight 查看并安装最新测试版"
+                onPress={() => void openIosTestFlightApp({ fallbackReleasePage: release?.page })}
+              />
             </>
           ) : (
             <Row icon="information-outline" title="当前版本" sub={`v${currentVersion()}${isPrereleaseVersion(currentVersion()) ? "（Beta）" : "（正式版）"}`} />

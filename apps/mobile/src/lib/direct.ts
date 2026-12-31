@@ -226,6 +226,8 @@ export const MOBILE_WEBRTC_LONG_SERVER_METHODS: ReadonlySet<RpcMethod> = new Set
 export const WAKE_TIMER_GAP_MS = 6_000;
 /** Single-shot wake grace granted when an RPC timeout fires late after lockscreen/background timer suspension. */
 export const WAKE_RPC_GRACE_MS = 6_000;
+/** Foreground-resume grace (ms) preventing first wake-up pong jitter from evicting WebRTC for 30min backoff. */
+export const MOBILE_RESUME_RTT_GRACE_MS = 3_000;
 
 /** Computes the interactive RTT degradation threshold from Relay RTT via shared protocol SSOT. */
 export function computeMobileInteractiveRttThresholdMs(relayRttMs?: number | null): number {
@@ -339,6 +341,8 @@ export class DirectLink {
   private pingTimer?: ReturnType<typeof setInterval>;
   private readonly rtcStreams = new Map<string, number>();
   private suspended = false;
+  private suspendedAt = 0;
+  private resumedAt = 0;
   private initPingTimer: ReturnType<typeof setTimeout> | null = null;
   private pongTimer: ReturnType<typeof setTimeout> | null = null;
   private lastBidirectionalRxAt = Date.now();
@@ -812,7 +816,9 @@ export class DirectLink {
         const waiters = this.pongWaiters.splice(0);
         for (const w of waiters) w(sampleMs);
       }
-      if (this.kind === "webrtc-p2p" && sampleMs !== null && !this.burstProbeInFlight) {
+      const stalePreSuspendPong = this.suspendedAt > 0 && echoedT > 0 && echoedT < this.suspendedAt;
+      const inResumeGrace = this.resumedAt > 0 && now - this.resumedAt < MOBILE_RESUME_RTT_GRACE_MS;
+      if (this.kind === "webrtc-p2p" && sampleMs !== null && !this.burstProbeInFlight && !stalePreSuspendPong && !inResumeGrace) {
         const relayRtt = this.handlers.getRelayRttMs?.();
         const hairpin = this.getProxyHairpinVerdict(relayRtt);
         if (hairpin.isHairpin) {
@@ -845,6 +851,8 @@ export class DirectLink {
   setSuspended(value: boolean) {
     if (this.suspended === value || this.closed) return;
     this.suspended = value;
+    if (value) this.suspendedAt = Date.now();
+    else this.resumedAt = Date.now();
     if (value && this.initPingTimer) {
       clearTimeout(this.initPingTimer);
       this.initPingTimer = null;

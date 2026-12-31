@@ -3,7 +3,7 @@
  * After that the news only stays in Settings.
  */
 import { useEffect } from "react";
-import { AppState } from "react-native";
+import { AppState, Platform } from "react-native";
 import { Text } from "react-native-paper";
 import { mobileRouter as router } from "../lib/routerReadiness";
 import { isPrereleaseVersion } from "@herdr-pocket/protocol";
@@ -52,10 +52,10 @@ export function UpdatePrompt() {
       actions={[
         { label: "以后再说", onPress: close, tone: "ghost" },
         {
-          label: "现在更新",
+          label: Platform.OS === "ios" ? "打开 TestFlight" : "现在更新",
           onPress: () => {
             close();
-            router.navigate("/settings");
+            if (Platform.OS !== "ios") router.navigate("/settings");
             void downloadUpdate();
           },
         },

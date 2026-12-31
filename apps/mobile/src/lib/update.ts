@@ -42,12 +42,16 @@ import {
   activeMobileUpdateChannel,
   buildRelayLatestUrl,
   manifestToAndroidRelease,
+  manifestToIosRelease,
   resolveAppBuild,
+  resolveInstalledMobileVersion,
   selectAndroidReleaseFromGithubList,
+  selectIosReleaseFromGithubList,
   shortReleaseNotes,
   shouldAcceptMobilePushNotification,
   type GithubReleaseListItem,
 } from "./updateChannel";
+import { openIosTestFlightApp } from "./iosTestFlightUpdate";
 
 export { resolveAppBuild };
 
@@ -78,15 +82,21 @@ export const useUpdate = create<UpdateState>()(() => ({
   note: null,
 }));
 
-/** In-app updates install the release APK: Android only. */
+/** In-app APK download & install: Android only. iOS checks updates and launches TestFlight directly. */
 export const updatesSupported = Platform.OS === "android";
+const isIosTestFlightPlatform = () => Platform.OS === "ios";
+const canCheckUpdates = () => updatesSupported || isIosTestFlightPlatform();
 
 const CHECK_EVERY_MS = 30 * 60_000;
 const set = (patch: Partial<UpdateState>) => useUpdate.setState(patch);
 
-/** The installed version (the APK's versionName / iOS CFBundleShortVersionString), e.g. "0.3.46". */
+/** The installed version (preserving `-beta.N` even when iOS CFBundleShortVersionString strips it). */
 export function currentVersion(): string {
-  return PocketNative?.appVersion?.() ?? Constants.expoConfig?.version ?? "0.0.0";
+  return resolveInstalledMobileVersion({
+    nativeVersion: PocketNative?.appVersion?.(),
+    expoVersion: Constants.expoConfig?.version,
+    buildNumber: currentBuild(),
+  });
 }
 
 /** The installed native build identifier (iOS CFBundleVersion / Android versionCode), or undefined in web/test runtimes. */
@@ -161,7 +171,9 @@ async function fetchFromManifest(url: string, channel: UpdateChannel): Promise<L
   }
   const manifest = parseReleaseManifest(await res.text().catch(() => ""));
   if (!manifest) return { kind: "unknown", why: "missing" };
-  const release = manifestToAndroidRelease(manifest, channel);
+  const release = isIosTestFlightPlatform()
+    ? manifestToIosRelease(manifest, channel)
+    : manifestToAndroidRelease(manifest, channel);
   if (!release) return { kind: "none" };
   return { kind: "release", release };
 }
@@ -286,11 +298,10 @@ async function fetchLatest(
       isReleaseEligibleForChannel(relayManifest.releaseVersion, channel) &&
       compareVersions(relayManifest.releaseVersion, newestHint) >= 0
     ) {
-      const r = manifestToAndroidRelease(
-        relayManifest,
-        channel,
-        typeof relay?.notes === "string" ? shortReleaseNotes(relay.notes) : "",
-      );
+      const notes = typeof relay?.notes === "string" ? shortReleaseNotes(relay.notes) : "";
+      const r = isIosTestFlightPlatform()
+        ? manifestToIosRelease(relayManifest, channel, notes)
+        : manifestToAndroidRelease(relayManifest, channel, notes);
       if (r && (!baseVer || compareVersions(r.version, baseVer) > 0)) {
         return { kind: "release", release: r };
       }
@@ -324,13 +335,15 @@ async function fetchFromApi(channel: UpdateChannel = "stable"): Promise<Latest> 
   if (!res.ok) return { kind: "unknown", why: res.status === 403 || res.status === 429 ? "limited" : "offline" };
   const list = (await res.json().catch(() => null)) as GithubReleaseListItem[] | null;
   if (!Array.isArray(list)) return { kind: "unknown", why: "offline" };
-  const selected = selectAndroidReleaseFromGithubList(list, channel);
+  const selected = isIosTestFlightPlatform()
+    ? selectIosReleaseFromGithubList(list, channel)
+    : selectAndroidReleaseFromGithubList(list, channel);
   if (!selected) return { kind: "none" };
   return { kind: "release", release: selected };
 }
 
 export function notifyReleaseAvailable(version?: string): void {
-  if (!updatesSupported) return;
+  if (!canCheckUpdates()) return;
   const s = useSettings.getState();
   if (!s.updateAutoPrompt) return;
   if (isMockServer(s.server)) return;
@@ -362,8 +375,8 @@ export async function checkForUpdate(
   const s = useSettings.getState();
   const { phase } = useUpdate.getState();
   if (phase === "checking" || phase === "downloading") return;
-  if (!updatesSupported) {
-    if (manual) set({ phase: "latest", note: "iOS 版不在 App 里更新" });
+  if (!canCheckUpdates()) {
+    if (manual) set({ phase: "latest", note: "当前平台不支持应用内检查更新" });
     return;
   }
   if (isMockServer(s.server)) {
@@ -421,6 +434,13 @@ function syncPhase(note: string | null = null): void {
 export async function downloadUpdate(): Promise<void> {
   const curSettings = useSettings.getState();
   const curRel = curSettings.updateRelease;
+  if (isIosTestFlightPlatform()) {
+    const opened = await openIosTestFlightApp({ fallbackReleasePage: curRel?.page });
+    if (!opened.opened) {
+      set({ note: "未能打开 TestFlight，请手动打开 TestFlight App 更新" });
+    }
+    return;
+  }
   if (!curRel || !updatesSupported) return;
   if (Date.now() - curSettings.updateCheckedAt > 5_000) {
     const dlChannel = curRel.channel ?? (isPrereleaseVersion(curRel.version) ? "beta" : currentUpdateChannel());
