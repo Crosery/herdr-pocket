@@ -135,9 +135,7 @@ import { ShellSidebar } from "./ShellSidebar";
 import { PureAssistantStage } from "../components/PureAssistantStage";
 import { StandaloneTasksStage } from "../components/StandaloneTasksStage";
 import { QuotaAlertDock } from "../components/QuotaAlertDock";
-import { COLLAB_BOT_ENTER_SPACE_EVENT, PROJECT_BOT_ENTER_EVENT, type EnterLinkedSpaceDetail, type ExtendedProjectBotRecord } from "../lib/projectBotClient";
-import { matchLiveAgentForLinkedSpace } from "../components/CollabBotSpacePicker";
-import { matchLiveAgentsForBot } from "../lib/botCollaborationClient";
+import { subscribeDesktopCollabSpaceEnterEvents } from "../components/CollabBotSpacePicker";
 import { PeekOverlay, ShellMain, ShellPanel, ShellStatus, ShellTabs, requestClosePane, requestCloseShellTab, useWorkbenchPressure } from "./ShellWork";
 import { clearPendingRemoteFocus, consumeRemoteChangedAgentModeKeys, resolveSyncedAgentPaneMode, syncedUiStateStore } from "../lib/uiStateSync";
 import {
@@ -2466,39 +2464,16 @@ export const DesktopShell = memo(function DesktopShell({
 
   const workbenchMode = shellStore.use((s) => s.workbenchMode);
   useLayoutEffect(() => registerStandaloneTasksHost(), []);
-  useEffect(() => {
-    const onEnterProject = (ev: Event) => {
-      const bot = (ev as CustomEvent<ExtendedProjectBotRecord>).detail;
-      shellStore.set({ workbenchMode: "work" });
-      if (!bot) return;
-      if (bot.deviceId && bot.spaceName) setSelectedSpace(`${bot.deviceId}\u0000${bot.spaceName}`);
-      const hits = matchLiveAgentsForBot(bot, liveStore.get().agents);
-      if (hits[0]) {
-        const hs = agentSpace(hits[0]); if (hits[0].deviceId && hs) setSelectedSpace(`${hits[0].deviceId}\u0000${hs}`);
-        openAgentTab(hits[0].key, canUseChatUi(hits[0]) ? "chat" : "term");
-      } else {
-        toast(`「${bot.name || "该空间"}」暂无运行中的会话，已切换到工作台`);
-      }
-    };
-    const onEnterLinkedSpace = (ev: Event) => {
-      const detail = (ev as CustomEvent<EnterLinkedSpaceDetail>).detail;
-      if (!detail?.space) return;
-      const { space } = detail;
-      shellStore.set({ workbenchMode: "work" });
-      if (space.deviceId && space.spaceName) setSelectedSpace(`${space.deviceId}\u0000${space.spaceName}`);
-      const hit = matchLiveAgentForLinkedSpace(space, liveStore.get().agents);
-      if (hit) {
-        const hs = agentSpace(hit); if (hit.deviceId && hs) setSelectedSpace(`${hit.deviceId}\u0000${hs}`);
-        openAgentTab(hit.key, canUseChatUi(hit) ? "chat" : "term");
-      } else toast(`已切换到空间「${space.spaceName}」`);
-    };
-    window.addEventListener(PROJECT_BOT_ENTER_EVENT, onEnterProject);
-    window.addEventListener(COLLAB_BOT_ENTER_SPACE_EVENT, onEnterLinkedSpace);
-    return () => {
-      window.removeEventListener(PROJECT_BOT_ENTER_EVENT, onEnterProject);
-      window.removeEventListener(COLLAB_BOT_ENTER_SPACE_EVENT, onEnterLinkedSpace);
-    };
-  }, [toast]);
+  useEffect(
+    () => subscribeDesktopCollabSpaceEnterEvents({
+      setWorkMode: () => shellStore.set({ workbenchMode: "work" }),
+      setSelectedSpace,
+      openAgentTab,
+      canUseChatUi,
+      toast,
+    }),
+    [toast],
+  );
 
   return (
     <div

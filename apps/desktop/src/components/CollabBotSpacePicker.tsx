@@ -10,7 +10,14 @@ import {
   type Agent, type CollabBotLinkedSpace, type Device, type SpaceInfo,
 } from "@herdr-pocket/protocol";
 import { isMockServer } from "../lib/mock";
-import { requestEnterLinkedSpace } from "../lib/projectBotClient";
+import {
+  COLLAB_BOT_ENTER_SPACE_EVENT,
+  PROJECT_BOT_ENTER_EVENT,
+  requestEnterLinkedSpace,
+  type EnterLinkedSpaceDetail,
+  type ExtendedProjectBotRecord,
+} from "../lib/projectBotClient";
+import { matchLiveAgentsForBot } from "../lib/botCollaborationClient";
 import { refreshHostSpaces } from "../lib/relay";
 import { agentSpace, liveStore, settingsStore } from "../lib/store";
 import { PocketBadge, PocketCheckbox, PocketInput } from "./PocketUI";
@@ -334,3 +341,48 @@ export const CollabBotLinkedSpaceChips = memo(function CollabBotLinkedSpaceChips
     </div>
   );
 });
+
+/** Subscribes DesktopShell to both project-bot and multi-linked-space jump events. */
+export function subscribeDesktopCollabSpaceEnterEvents(opts: {
+  setWorkMode: () => void;
+  setSelectedSpace: (spaceKey: string) => void;
+  openAgentTab: (agentKey: string, mode: "chat" | "term") => void;
+  canUseChatUi: (agent: Agent) => boolean;
+  toast: (message: string) => void;
+}): () => void {
+  const onEnterProject = (ev: Event) => {
+    const bot = (ev as CustomEvent<ExtendedProjectBotRecord>).detail;
+    opts.setWorkMode();
+    if (!bot) return;
+    if (bot.deviceId && bot.spaceName) opts.setSelectedSpace(`${bot.deviceId}\u0000${bot.spaceName}`);
+    const hits = matchLiveAgentsForBot(bot, liveStore.get().agents);
+    if (hits[0]) {
+      const hs = agentSpace(hits[0]);
+      if (hits[0].deviceId && hs) opts.setSelectedSpace(`${hits[0].deviceId}\u0000${hs}`);
+      opts.openAgentTab(hits[0].key, opts.canUseChatUi(hits[0]) ? "chat" : "term");
+    } else {
+      opts.toast(`「${bot.name || "该空间"}」暂无运行中的会话，已切换到工作台`);
+    }
+  };
+  const onEnterLinkedSpace = (ev: Event) => {
+    const detail = (ev as CustomEvent<EnterLinkedSpaceDetail>).detail;
+    if (!detail?.space) return;
+    const { space } = detail;
+    opts.setWorkMode();
+    if (space.deviceId && space.spaceName) opts.setSelectedSpace(`${space.deviceId}\u0000${space.spaceName}`);
+    const hit = matchLiveAgentForLinkedSpace(space, liveStore.get().agents);
+    if (hit) {
+      const hs = agentSpace(hit);
+      if (hit.deviceId && hs) opts.setSelectedSpace(`${hit.deviceId}\u0000${hs}`);
+      opts.openAgentTab(hit.key, opts.canUseChatUi(hit) ? "chat" : "term");
+    } else {
+      opts.toast(`已切换到空间「${space.spaceName}」`);
+    }
+  };
+  window.addEventListener(PROJECT_BOT_ENTER_EVENT, onEnterProject);
+  window.addEventListener(COLLAB_BOT_ENTER_SPACE_EVENT, onEnterLinkedSpace);
+  return () => {
+    window.removeEventListener(PROJECT_BOT_ENTER_EVENT, onEnterProject);
+    window.removeEventListener(COLLAB_BOT_ENTER_SPACE_EVENT, onEnterLinkedSpace);
+  };
+}
