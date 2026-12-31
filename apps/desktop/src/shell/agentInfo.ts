@@ -37,7 +37,8 @@ const VALID_ERROR_KINDS = new Set<AgentErrorKind>([
 /** Protocol-aligned fine-grained error kind classifier (safe before or after protocol upgrade). */
 export function classifyDesktopErrorKind(text?: string | null, explicitKind?: string | null): AgentErrorKind {
   const exp = typeof explicitKind === "string" ? explicitKind.trim().toLowerCase() : "";
-  if (VALID_ERROR_KINDS.has(exp as AgentErrorKind)) return exp as AgentErrorKind;
+  // Honor specific explicit kinds immediately; when explicitKind is generic "error", still inspect `text` to refine.
+  if (exp && exp !== "error" && VALID_ERROR_KINDS.has(exp as AgentErrorKind)) return exp as AgentErrorKind;
   const s = typeof text === "string" ? text.trim() : "";
   if (!s) return "error";
   if (/network\s+issue|tls\s+handshake|econn(?:reset|refused|aborted)|etimedout|fetch\s+failed|connection\s+(?:reset|refused|closed|lost)|err_network|socket\s+hang\s+up|网络(?:异常|连接|超时|错误)/i.test(s)) {

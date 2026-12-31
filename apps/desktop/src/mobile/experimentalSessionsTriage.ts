@@ -3,11 +3,11 @@
  * Extracted to keep ExperimentalSessionsHubWeb <= 800 lines while adding the
  * dedicated "已完成" (done + lastTurnDone) section and agentTab row metadata.
  */
-import { sessionPreview, type Agent, type Device } from "@herdr-pocket/protocol";
+import type { Agent, Device } from "@herdr-pocket/protocol";
 import { promptStatus } from "../lib/agentPromptEvidence";
 import { STATUS_LABEL, agentSpace, agentTitle } from "../lib/store";
-import { hasWorkingSubagents } from "../shell/agentInfo";
-import { agentTab, hasLastTurnDone } from "./mobileSessionFilters";
+import { hasWorkingSubagents, readAgentErrorMeta } from "../shell/agentInfo";
+import { agentTab, formatWebSessionPreview, hasLastTurnDone } from "./mobileSessionFilters";
 
 const recentTs = (a: Agent) => a.statusSince ?? a.updatedAt;
 const byRecent = (x: Agent, y: Agent) => recentTs(y) - recentTs(x);
@@ -66,27 +66,33 @@ export function buildWebSessionRowMeta(
           ? "后台运行中"
           : STATUS_LABEL[statusKey];
   const spaceName = agentSpace(agent) ?? null;
-  const titleText = sessionPreview(agentTitle(agent));
+  const errMeta = readAgentErrorMeta(agent);
+  const isCompleted = statusKey === "done" || (!errMeta.errored && (agent.status === "done" || hasLastTurnDone(agent)));
+  const isErrorOrBlocked = statusKey === "error" || statusKey === "blocked";
+  const titleText = formatWebSessionPreview(agentTitle(agent), {
+    completed: isCompleted,
+    errored: errMeta.errored,
+    blocked: statusKey === "blocked",
+  });
   const rawTab = agentTab(agent);
   const distinctTab =
     rawTab && rawTab !== spaceName && rawTab !== titleText ? rawTab : null;
   const rawPreview = agent.preview?.trim() ?? "";
-  const formattedPreview = sessionPreview(agent.preview);
-  const isErrorOrBlocked = statusKey === "error" || statusKey === "blocked";
-  const isSpuriousErrorFallback =
-    !isErrorOrBlocked &&
-    formattedPreview === "会话遇到问题，请打开查看详情" &&
-    rawPreview !== "会话遇到问题，请打开查看详情";
-  const extAgent = agent as Agent & { subagentsFailed?: number; warningNote?: string };
-  const statusDetailNote =
-    statusKey === "error" && typeof agent.statusNote === "string" && agent.statusNote.trim()
-      ? agent.statusNote.trim()
-      : typeof extAgent.warningNote === "string" && extAgent.warningNote.trim()
-        ? extAgent.warningNote.trim()
-        : typeof extAgent.subagentsFailed === "number" && extAgent.subagentsFailed > 0
-          ? `${Math.floor(extAgent.subagentsFailed)} 个子代理失败`
+  const formattedPreview = formatWebSessionPreview(agent.preview, {
+    completed: isCompleted,
+    errored: errMeta.errored,
+    blocked: statusKey === "blocked",
+  });
+  const priorityAlertNote =
+    statusKey === "error" && errMeta.statusNote
+      ? errMeta.statusNote
+      : errMeta.warningNote
+        ? errMeta.warningNote
+        : errMeta.subagentsFailed > 0
+          ? `${errMeta.subagentsFailed} 个子代理失败`
           : "";
-  const previewText = (isSpuriousErrorFallback ? "" : formattedPreview) || statusDetailNote;
+  // Active error `statusNote` or Swarm failure warning ALWAYS takes precedence over stale historical `agent.preview`.
+  const previewText = priorityAlertNote || formattedPreview;
   const semanticHead: "出错了" | "需要你" | null =
     statusKey === "error"
       ? "出错了"
@@ -123,7 +129,7 @@ export function partitionWebSessions(agents: readonly Agent[], devices: Record<s
     }
     const eligible = !a.isShell && !a.dormant && !a.exitedToShell;
     const status = promptStatus(a);
-    if (status === "blocked" && eligible) {
+    if (a.errored || (status === "blocked" && eligible)) {
       needsYou.push(a);
     } else if (a.status === "working" || hasWorkingSubagents(a)) {
       working.push(a);

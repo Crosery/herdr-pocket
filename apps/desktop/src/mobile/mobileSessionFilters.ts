@@ -6,6 +6,51 @@
 import { sessionPreview, type Agent, type AgentStatus, type Device } from "@herdr-pocket/protocol";
 import { promptStatus } from "../lib/agentPromptEvidence";
 import { agentSpace, agentTitle, settingsStore } from "../lib/store";
+import { readAgentErrorMeta } from "../shell/agentInfo";
+
+const TRANSPORT_ERROR_FALLBACKS = new Set([
+  "请求过于频繁，请稍后再试",
+  "可用额度不足，请检查账户",
+  "登录已失效，请重新连接",
+  "没有操作权限，请检查授权",
+  "连接失败，请检查网络后重试",
+  "服务暂时不可用，请稍后重试",
+  "会话遇到问题，请打开查看详情",
+]);
+
+const sessionPreviewCompat = sessionPreview as (
+  raw?: string | null,
+  opts?: { completed?: boolean; errored?: boolean },
+) => string;
+
+/**
+ * Formats an H5/web session preview aligned with protocol `sessionPreview(raw, { completed, errored })`.
+ * Guarantees healthy completed/working/idle rows containing JSON keywords (e.g. "network", "timeout", "429")
+ * NEVER display synthesized transport-error copy.
+ */
+export function formatWebSessionPreview(
+  raw: string | null | undefined,
+  opts: { completed: boolean; errored: boolean; blocked: boolean },
+): string {
+  const rawTrim = raw?.trim() ?? "";
+  if (!rawTrim) return "";
+  const formatted = sessionPreviewCompat(raw, { completed: opts.completed, errored: opts.errored });
+  if (!opts.errored && !opts.blocked && formatted !== rawTrim && TRANSPORT_ERROR_FALLBACKS.has(formatted)) {
+    try {
+      const parsed = JSON.parse(rawTrim) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const key of ["summary", "message", "text", "result", "title"]) {
+          const val = parsed[key];
+          if (typeof val === "string" && val.trim()) return val.trim();
+        }
+      }
+    } catch {
+      // Truncated JSON on healthy non-error row: omit silently rather than showing a false error.
+    }
+    return "";
+  }
+  return formatted;
+}
 
 /** Total-session threshold at which idle/offline rows default-collapse when active sessions exist. */
 export const AUTO_COLLAPSE_IDLE_THRESHOLD = 12;
@@ -198,6 +243,7 @@ export function hasLastTurnDone(agent: Partial<Agent>): boolean {
 
 export function classifySessionGroup(agent: Agent, devices: Record<string, Device>): SessionGroupKind {
   if (!devices[agent.deviceId]?.online) return "offline";
+  if (agent.errored) return "blocked";
   const status = promptStatus(agent);
   if (status === "blocked") return "blocked";
   if (status === "working" || (agent.subagentsWorking ?? 0) > 0) return "working";
@@ -487,15 +533,25 @@ export function buildSessionRowSubtitle(
   const space = agentSpace(agent) ?? null;
   const tab = agentTab(agent);
   const dir = cwdBasename(agent.cwd);
-  const rawPreview = agent.preview?.trim() ?? "";
-  const formattedPreview = opts.includePreview !== false ? sessionPreview(agent.preview) : "";
-  const preview =
-    !agent.errored &&
-    agent.status !== "blocked" &&
-    formattedPreview === "会话遇到问题，请打开查看详情" &&
-    rawPreview !== "会话遇到问题，请打开查看详情"
-      ? ""
-      : formattedPreview;
+  const errMeta = readAgentErrorMeta(agent);
+  const isCompleted = !errMeta.errored && (agent.status === "done" || hasLastTurnDone(agent));
+  const formattedPreview =
+    opts.includePreview !== false
+      ? formatWebSessionPreview(agent.preview, {
+          completed: isCompleted,
+          errored: errMeta.errored,
+          blocked: agent.status === "blocked",
+        })
+      : "";
+  const priorityAlertNote =
+    errMeta.errored && errMeta.statusNote
+      ? errMeta.statusNote
+      : errMeta.warningNote
+        ? errMeta.warningNote
+        : errMeta.subagentsFailed > 0
+          ? `${errMeta.subagentsFailed} 个子代理失败`
+          : "";
+  const preview = priorityAlertNote || formattedPreview;
   const seen = new Set<string>([title.toLowerCase()]);
   const parts: string[] = [];
   const push = (val: string | null | undefined) => {
