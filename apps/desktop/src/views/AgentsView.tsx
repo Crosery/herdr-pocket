@@ -8,7 +8,7 @@ import { acknowledgeAgentAttention } from "../lib/attentionCenter";
 import { subscribeSecondTick } from "../lib/energyClock";
 import { resolveChatCtrlCDomContext, shouldForwardChatCtrlC } from "../lib/chatCtrlC";
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type DragEvent } from "react";
-import { AlertCircle, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bot, Brain, ChevronDown, ChevronRight, Clock, Folder, FolderGit2, FolderOpen, FolderTree, Gauge, GitBranch, Laptop, Menu, Paperclip, Pencil, Plus, Radio, RefreshCw, ScreenShare, Search, Send, Square, Terminal, Trash2, X, Zap } from "lucide-react";
+import { AlertCircle, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bot, Brain, ChevronDown, ChevronRight, Clock, Folder, FolderOpen, Gauge, Laptop, Menu, Paperclip, Pencil, Plus, Radio, RefreshCw, ScreenShare, Search, Send, Square, Terminal, Trash2, X, Zap } from "lucide-react";
 import { PUT_LIMITS, agentProgram, createUsageRequests, extractSessionDeltaAnchor, mergeLiteUsageReport, applyRows, buildHarnessSwitchCommands, formatEffortLabel, isModelSelectionCurrent, isModelSwitchConfirmed, codexSwitchTarget, matchesSwitchTarget, shouldQueueChatPrompt, normalizeSwitchHarness, parseModelSwitchText, pickInlineQuotaSummary, resolveEffectiveModelId, resolveThinkingLevelsForModel, sameMessage, sanitizePlausibleModelId, stripModelEffortSuffix, textWithFiles, type Agent, type AgentModelsResult, type AgentStatus, type AgentUsageReport, type ConvEvent, type Device, type LaunchOption, type OmpModelRole, type SlashCommandItem, type SpaceInfo, type SubSession } from "@herdr-pocket/protocol";
 import { EmptyState, PocketBadge, PocketButton, PocketCard, PocketErrorBoundary, PocketIconButton, PocketTooltip, PocketInput, PocketModal, PocketSelect, PocketSwitch, fs, overlayStore, useToast } from "../components/PocketUI";
 import { ChatTurnRail } from "../components/ChatTurnRail";
@@ -36,7 +36,9 @@ import { ComposerAttBackdrop } from "../components/ComposerAttBackdrop";
 import { syncComposerMirrorGeometry } from "../lib/composerMirror";
 import { PortalViewerModal } from "../components/PortalViewerModal";
 import { SessionPortalPiP } from "../components/SessionPortalPiP";
-import { FolderExplorerModal, normalizeFolderKey } from "../components/FolderExplorerModal";
+import { CreateSpaceForm } from "../components/createSpace/CreateSpaceForm";
+import type { CreatedAgentInfo } from "../components/createSpace/spaceCreateCache";
+export type { CreatedAgentInfo };
 import { VendorAvatar, XiaoyangOrb, statusTone } from "../components/MascotAndVendor";
 import { hasPromptEvidence, promptIdentity, promptStatus } from "../lib/agentPromptEvidence";
 import { CHOICE_SCREEN_LINES, currentPromptDeck, inspectAgentPrompt, sendVerifiedMenuAction } from "../lib/agentPromptGuard";
@@ -80,14 +82,16 @@ import { ChatReadingSession, chatReadingOwner } from "../lib/chatReadingSession"
 import { CHAT_AUTO_FILL_BUFFER_PX, CHAT_AUTO_FILL_BURST_PAGES, CHAT_AUTO_FILL_MAX_ROUNDS, CHAT_HISTORY_LOAD_EDGE_PX, CHAT_LAYOUT_GAP_SETTLE_DELAY_MS, CHAT_SMOOTH_SCROLL_SETTLE_MS, CHAT_USER_SCROLL_UP_SLOP_PX, CHAT_USER_WHEEL_UP_GRACE_MS, bufferedChatPosition, computeClampedBottomScrollTop, computeOverscrollPastBottomPx, computeSessionReplacePagination, createChatLayoutGapReporter, foregroundTailKeep, isPureProgrammaticScrollEcho, pressureTailPosition, reconcilePinnedChatScroll, rememberChatTailSizes, restoreReadingAnchor, shouldAutoFillOlderHistory, shouldContinueAutoFillBurst, shouldPageHistory, type ReadingAnchor } from "../lib/chatLayoutTelemetry";
 import { startInlineSubagentStream } from "../lib/inlineSubagentStream";
 import { canUseChatUi } from "../shell/agentInfo";
-import { resolveLocalDirectLauncherArgv } from "../lib/fastLocalCreate";
+import { LOCAL_FAST_PATH_DEFAULT_MIN_VISIBLE_TURNS, fetchSessionEventsFastPath } from "../lib/localSessionFastPath";
 import {
   INITIAL_EVENTS_FETCH_LIMIT,
   INITIAL_LOADING_REVEAL_DELAY_MS,
+  consumeOrAwaitPrefetchedOlderPage,
   createSessionPrefetcher,
   getCachedSessionEvents,
   invalidateCachedSession,
   isLiveBusyAgent,
+  prefetchAdjacentOlderPage,
   resolveChatLoadPlan,
   resolveInitialSessionFetchOptions,
   resolveSessionNotFoundVerdict,
@@ -1499,6 +1503,20 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       }
       if (verdict.olderCursor !== undefined && !isDelta) {
         setOlderCursor(verdict.olderCursor);
+        if (verdict.olderCursor && verdict.nextOwner.sessionKey) {
+          const nextCur = verdict.olderCursor;
+          const nextSk = verdict.nextOwner.sessionKey;
+          void prefetchAdjacentOlderPage(nextSk, nextCur, () =>
+            fetchSessionEventsFastPath({
+              deviceId: agent.deviceId,
+              agentKey: reqAgentKey,
+              sessionKey: nextSk,
+              before: nextCur,
+              limit: 200,
+              minVisibleTurns: LOCAL_FAST_PATH_DEFAULT_MIN_VISIBLE_TURNS,
+            }),
+          );
+        }
       }
       if (opts?.merger) {
         opts.merger.onInitialPage(filteredEvents, {
@@ -1511,7 +1529,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         setEventsState(prev => advanceChatThread(prev, verdict.nextOwner.sessionKey, filteredEvents, mode));
       }
     },
-    [filterByClearBoundary, resetSessionViewState],
+    [agent.deviceId, filterByClearBoundary, resetSessionViewState],
   );
 
   const handleSessionEventsFailure = useCallback((err: unknown, targetAgentKey: string, targetSessionKey: string | null | undefined, reqEpoch: number) => {
@@ -1754,8 +1772,17 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     const fetchOpts = resolveInitialSessionFetchOptions({ sessionSwitched, hydratedFromSwr: hydratedFromSwrRef.current, cachedEventCount: eventsLenRef.current });
     const fetchInitialEvents = (attempt: number) => {
       if (!alive || coldGen !== coldRetryGenRef.current) return;
-      const initialDelta = !sessionSwitched && !fetchOpts.forceReplace ? extractSessionDeltaAnchor(eventsStateRef.current.events, eventsOwnerRef.current.sessionKey ?? agent.sessionKey, attempt > 0 ? Math.min(fetchOpts.limit, 80) : fetchOpts.limit) : {};
-      void rpcCall(agent.deviceId, "session.events", { agent: agent.key, ...initialDelta, limit: attempt > 0 ? Math.min(fetchOpts.limit, 80) : fetchOpts.limit })
+      const reqLimit = attempt > 0 ? Math.min(fetchOpts.limit, 80) : fetchOpts.limit;
+      const initialDelta = !sessionSwitched && !fetchOpts.forceReplace ? extractSessionDeltaAnchor(eventsStateRef.current.events, eventsOwnerRef.current.sessionKey ?? agent.sessionKey, reqLimit) : {};
+      const hasInitialDelta = Object.keys(initialDelta).length > 0;
+      void fetchSessionEventsFastPath({
+        deviceId: agent.deviceId,
+        agentKey: agent.key,
+        sessionKey: eventsOwnerRef.current.sessionKey ?? agent.sessionKey,
+        limit: reqLimit,
+        deltaParams: hasInitialDelta ? initialDelta : undefined,
+        minVisibleTurns: hasInitialDelta ? undefined : LOCAL_FAST_PATH_DEFAULT_MIN_VISIBLE_TURNS,
+      })
         .then((res) => {
           if (!alive || coldGen !== coldRetryGenRef.current) return;
           clearColdRetryTimer();
@@ -3124,15 +3151,42 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       let loadedPages = 0;
       let emptyPages = 0;
 
+      const isLocalDirect = Boolean(localHostIdStore.get() && localHostIdStore.get() === agent.deviceId);
       while (curCursor && loadedPages < maxBurstPages && emptyPages < maxEmptyPages) {
         const reqCursor: string = curCursor;
-        const fetched = typeof fetchOlderHistoryPageWithRetry === "function"
-          ? await fetchOlderHistoryPageWithRetry({
-              isAutoFill,
-              isStale: () => reqEpoch !== sessionEpochRef.current,
-              fetchPage: (limit) => rpcCall(agent.deviceId, "session.events", { agent: agent.key, before: reqCursor, limit }),
-            })
-          : { stale: false as const, result: await rpcCall(agent.deviceId, "session.events", { agent: agent.key, before: reqCursor, limit: pageLimit }) };
+        const prefetched = reqSessionKey && typeof consumeOrAwaitPrefetchedOlderPage === "function"
+          ? await consumeOrAwaitPrefetchedOlderPage(reqSessionKey, reqCursor)
+          : null;
+        if (reqEpoch !== sessionEpochRef.current) return;
+        const fetched = prefetched
+          ? { stale: false as const, result: { sessionKey: prefetched.sessionKey, events: prefetched.events, more: prefetched.more, nextBefore: prefetched.nextBefore } }
+          : typeof fetchOlderHistoryPageWithRetry === "function"
+            ? await fetchOlderHistoryPageWithRetry({
+                isAutoFill,
+                isLocalDirect,
+                isStale: () => reqEpoch !== sessionEpochRef.current,
+                fetchPage: (limit, _attempt, clientTimeoutMs) =>
+                  fetchSessionEventsFastPath({
+                    deviceId: agent.deviceId,
+                    agentKey: agent.key,
+                    sessionKey: reqSessionKey,
+                    before: reqCursor,
+                    limit,
+                    minVisibleTurns: LOCAL_FAST_PATH_DEFAULT_MIN_VISIBLE_TURNS,
+                    rpcTimeoutMs: clientTimeoutMs,
+                  }),
+              })
+            : {
+                stale: false as const,
+                result: await fetchSessionEventsFastPath({
+                  deviceId: agent.deviceId,
+                  agentKey: agent.key,
+                  sessionKey: reqSessionKey,
+                  before: reqCursor,
+                  limit: pageLimit,
+                  minVisibleTurns: LOCAL_FAST_PATH_DEFAULT_MIN_VISIBLE_TURNS,
+                }),
+              };
         if (fetched.stale || reqEpoch !== sessionEpochRef.current) return;
         const res = fetched.result;
         const verdict = reconcileSessionEventsBatch({
@@ -3182,6 +3236,20 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         const scrollEl = chatScrollRef.current;
         const viewportFilled = Boolean(scrollEl && scrollEl.clientHeight > 0 && scrollEl.scrollHeight > scrollEl.clientHeight + CHAT_AUTO_FILL_BUFFER_PX);
         if (!shouldContinueAutoFillBurst({ isAutoFill, nextCursor: curCursor, prevCursor: reqCursor, loadedPages, maxBurstPages, accumulatedFoldedRows: foldConvEvents(accumulated, chatDisplayMode).length, totalEventCount: runningThread?.events.length ?? accumulated.length, viewportFilled })) break;
+      }
+      if (curCursor && latestOwner.sessionKey && reqEpoch === sessionEpochRef.current) {
+        const nextCur = curCursor;
+        const nextSk = latestOwner.sessionKey;
+        void prefetchAdjacentOlderPage(nextSk, nextCur, () =>
+          fetchSessionEventsFastPath({
+            deviceId: agent.deviceId,
+            agentKey: reqAgentKey,
+            sessionKey: nextSk,
+            before: nextCur,
+            limit: 200,
+            minVisibleTurns: LOCAL_FAST_PATH_DEFAULT_MIN_VISIBLE_TURNS,
+          }),
+        );
       }
     } catch (e) {
       if (isAutoFill && accumulated.length > 0) return;
@@ -8230,34 +8298,6 @@ export function AgentsView({
   );
 }
 
-export interface CreatedAgentInfo {
-  agentKey: string;
-  terminalId?: string;
-  hostId: string;
-  spaceId?: string;
-  tabId?: string;
-  spaceName?: string;
-  folder?: string;
-  launcher: string;
-}
-
-const LAST_LAUNCHER_KEY = "hp-last-create-launcher";
-
-function folderBasename(p: string): string {
-  return p.trim().replace(/[\\/]+$/, "").split(/[\\/]/).filter(Boolean).pop() || "";
-}
-
-function suggestUniqueSpaceName(baseName: string, spaces: SpaceInfo[]): string {
-  const clean = baseName.trim() || "workspace";
-  const taken = new Set(spaces.map((s) => s.name.toLowerCase()));
-  if (!taken.has(clean.toLowerCase())) return clean;
-  for (let i = 2; i < 50; i += 1) {
-    const cand = `${clean}-${i}`;
-    if (!taken.has(cand.toLowerCase())) return cand;
-  }
-  return clean;
-}
-
 export function CreateAgentModal({
   open,
   onOpenChange,
@@ -8277,577 +8317,17 @@ export function CreateAgentModal({
   onCreated: (info: CreatedAgentInfo) => void;
   onOpenExistingSpace?: (hostId: string, space: SpaceInfo) => void;
 }) {
-  const toast = useToast();
-  const folderIme = useImeKeyGuard();
-  const spaceNameIme = useImeKeyGuard();
-  const taskIme = useImeKeyGuard();
-  const localHostId = useLocalHostDeviceId();
-  const onlineHosts = hosts.filter((h) => h.online);
-  const [hostId, setHostId] = useState(defaultHost || onlineHosts[0]?.id || "");
-  const [hostPickerOpen, setHostPickerOpen] = useState(false);
-  const isLocalHost = native.available() && Boolean(localHostId) && hostId === localHostId;
-  const [spaces, setSpaces] = useState<SpaceInfo[]>([]);
-  const [launchers, setLaunchers] = useState<LaunchOption[]>([]);
-  const [folders, setFolders] = useState<string[]>([]);
-  const [spaceId, setSpaceId] = useState("");
-  const [spaceName, setSpaceName] = useState(defaultSpace || "");
-  const [spaceNameTouched, setSpaceNameTouched] = useState(Boolean(defaultSpace));
-  const [launcher, setLauncher] = useState("");
-  const [folder, setFolder] = useState("");
-  const [folderTouched, setFolderTouched] = useState(false);
-  const [browseOpen, setBrowseOpen] = useState(false);
-  const [useWorktree, setUseWorktree] = useState(false);
-  const [worktreeBranch, setWorktreeBranch] = useState("");
-  const [branchTouched, setBranchTouched] = useState(false);
-  const [task, setTask] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [spaceState, setSpaceState] = useState<{ loading: boolean; error: string | null; canCreate: boolean; reason?: string }>({
-    loading: false,
-    error: null,
-    canCreate: true,
-  });
-
-  useEffect(() => {
-    if (!open) return;
-    const h = defaultHost || onlineHosts[0]?.id || hosts[0]?.id || "";
-    setHostId(h);
-    setHostPickerOpen(!preferNewSpace && !defaultHost && onlineHosts.length > 1);
-    setSpaceName(defaultSpace || "");
-    setSpaceNameTouched(Boolean(defaultSpace));
-    setUseWorktree(false);
-    setWorktreeBranch("");
-    setBranchTouched(false);
-    setTask("");
-    setFolderTouched(false);
-    setBrowseOpen(false);
-  }, [open, defaultHost, defaultSpace, preferNewSpace]);
-
-  useEffect(() => {
-    if (!open || !hostId) return;
-    let cancelled = false;
-    setSpaces([]);
-    setLaunchers([]);
-    setFolders([]);
-    setLauncher("");
-    setSpaceId("");
-    setFolder("");
-    setFolderTouched(false);
-    setBrowseOpen(false);
-    setSpaceState({ loading: true, error: null, canCreate: true });
-    void rpcCall(hostId, "spaces.list", {})
-      .then((res) => {
-        if (cancelled) return;
-        const sortedLaunchers = [...res.launchers].sort((a, b) => Number(b.id === "shell") - Number(a.id === "shell"));
-        setSpaces(res.spaces);
-        setLaunchers(sortedLaunchers);
-        setFolders(res.folders);
-        let savedLauncher = "";
-        try {
-          savedLauncher = localStorage.getItem(LAST_LAUNCHER_KEY) || "";
-        } catch {
-          savedLauncher = "";
-        }
-        const preferredLauncher =
-          (savedLauncher && sortedLaunchers.some((l) => l.id === savedLauncher) ? savedLauncher : "") ||
-          sortedLaunchers.find((l) => l.id === "shell")?.id ||
-          sortedLaunchers[0]?.id ||
-          "";
-        setLauncher(preferredLauncher);
-        const matched = defaultSpace ? res.spaces.find((s) => s.name === defaultSpace) : undefined;
-        if (preferNewSpace && !defaultSpace) {
-          setSpaceId("");
-          setFolder("");
-        } else {
-          const initialSpace = matched ?? res.spaces[0];
-          setSpaceId(initialSpace?.id ?? "");
-          setFolder(initialSpace?.folder || res.folders[0] || "");
-        }
-        setSpaceState({ loading: false, error: null, canCreate: res.canCreate !== false, reason: res.reason });
-      })
-      .catch((e: Error) => {
-        if (cancelled) return;
-        setSpaceState({ loading: false, error: e.message || "无法联系这台电脑", canCreate: false });
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [open, hostId, defaultSpace, preferNewSpace]);
-
-  const applyChosenFolder = (nextFolder: string, markTouched = true, loadedSpaces = spaces) => {
-    setFolder(nextFolder);
-    if (markTouched) setFolderTouched(true);
-    const norm = normalizeFolderKey(nextFolder);
-    const baseName = folderBasename(nextFolder);
-    if (!norm) return;
-    if (preferNewSpace && !defaultSpace) {
-      // Dedicated "New Space" flow: never hijack into an existing space on folder click.
-      setSpaceId("");
-      if (!spaceNameTouched && baseName) {
-        const nextName = suggestUniqueSpaceName(baseName, loadedSpaces);
-        setSpaceName(nextName);
-        if (!branchTouched) {
-          const slug = nextName.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "work";
-          setWorktreeBranch(`feat/${slug}`);
-        }
-      }
-      return;
-    }
-    const matched = loadedSpaces.find((s) => s.folder && normalizeFolderKey(s.folder) === norm);
-    if (matched) {
-      setSpaceId(matched.id);
-    } else {
-      setSpaceId("");
-      if (!spaceNameTouched && baseName) setSpaceName(baseName);
-    }
-  };
-
-  const pickSystemFolder = async () => {
-    try {
-      const picked = await native.pickFolder(folder.trim() || undefined);
-      if (picked) applyChosenFolder(picked);
-    } catch (e) {
-      toast((e as Error).message, true);
-    }
-  };
-
-  const matchedSpaceObj = spaceId ? spaces.find((s) => s.id === spaceId) : undefined;
-  const folderMatchesSpace = useMemo(() => {
-    const norm = normalizeFolderKey(folder);
-    if (!norm) return undefined;
-    return spaces.find((s) => s.folder && normalizeFolderKey(s.folder) === norm);
-  }, [folder, spaces]);
-
-  // Combine recent folders + space folders into clean, searchable project items.
-  const projectRows = useMemo(() => {
-    const seen = new Set<string>();
-    const rows: Array<{ path: string; name: string; existing?: SpaceInfo }> = [];
-    for (const raw of [...folders, ...spaces.map((s) => s.folder).filter((x): x is string => Boolean(x))]) {
-      const clean = raw.trim();
-      const norm = normalizeFolderKey(clean);
-      if (!clean || !norm || seen.has(norm)) continue;
-      seen.add(norm);
-      const existing = spaces.find((s) => s.folder && normalizeFolderKey(s.folder) === norm);
-      rows.push({ path: clean, name: folderBasename(clean) || clean, existing });
-    }
-    const q = folder.trim().toLowerCase();
-    // Only filter when the query isn't already an exact selected path so the list stays scannable after picking.
-    const isExactPicked = rows.some((r) => normalizeFolderKey(r.path) === normalizeFolderKey(folder));
-    if (!q || isExactPicked) return rows.slice(0, 8);
-    return rows.filter((r) => r.name.toLowerCase().includes(q) || r.path.toLowerCase().includes(q)).slice(0, 8);
-  }, [folders, spaces, folder]);
-
-  const submit = async (overrideFolder?: string) => {
-    if (!hostId || !launcher || busy) return;
-    const effectiveFolder = (overrideFolder ?? folder).trim();
-    if (useWorktree && !spaceId && !effectiveFolder) {
-      toast("创建独立 Git Worktree 需要先选择仓库目录", true);
-      return;
-    }
-    setBusy(true);
-    try {
-      const cleanFolder = effectiveFolder;
-      const folderBase = folderBasename(cleanFolder);
-      const resolvedSpaceName = matchedSpaceObj?.name || spaceName.trim() || folderBase || "workspace";
-      try {
-        localStorage.setItem(LAST_LAUNCHER_KEY, launcher);
-      } catch {
-        // ignore storage restrictions
-      }
-      const trimmedTask = launcher !== "shell" && task.trim() ? task.trim() : undefined;
-      const directArgv = resolveLocalDirectLauncherArgv({
-        launcher,
-        isLocalDesktop: isLocalHost,
-        useWorktree: !spaceId && useWorktree && Boolean(worktreeBranch.trim()),
-        hasTask: Boolean(trimmedTask),
-      });
-      if (directArgv !== null && spaceId) {
-        try {
-          const localTabId = `tb${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
-          const targetDir = cleanFolder || matchedSpaceObj?.folder || undefined;
-          if (directArgv.length > 0 && targetDir) {
-            await Promise.race([
-              rpcCall(hostId, "workspace.preTrust", { folder: targetDir, launcher }).catch(() => undefined),
-              new Promise<void>((r) => window.setTimeout(r, 320)),
-            ]);
-          }
-          const created = await native.localTermCreateShell({
-            cwd: targetDir,
-            cols: 120,
-            rows: 36,
-            spaceName: resolvedSpaceName || undefined,
-            spaceId,
-            tabId: localTabId,
-            ...(directArgv.length > 0 ? { argv: directArgv } : {}),
-          });
-          onOpenChange(false);
-          setTask("");
-          onCreated({
-            agentKey: `${hostId}/hc:${created.terminal}`,
-            terminalId: created.terminal,
-            hostId,
-            spaceId,
-            tabId: localTabId,
-            spaceName: resolvedSpaceName,
-            folder: created.cwd || targetDir,
-            launcher,
-          });
-          return;
-        } catch {
-          // Fall through seamlessly to hostd `agent.create` RPC (e.g. if launcher binary needs shell PATH resolution).
-        }
-      }
-      const res = await rpcCall(hostId, "agent.create", {
-        space: spaceId || undefined,
-        spaceName: spaceId ? undefined : resolvedSpaceName,
-        folder: cleanFolder || undefined,
-        launcher,
-        task: trimmedTask,
-        ...(!spaceId && useWorktree && worktreeBranch.trim() ? { worktreeBranch: worktreeBranch.trim() } : {}),
-      }, 30_000);
-      if (!res || typeof res.agent !== "string" || !res.agent.trim()) {
-        throw new Error("创建失败：服务端未返回有效实例标识");
-      }
-      onOpenChange(false);
-      setTask("");
-      onCreated({
-        agentKey: res.agent,
-        terminalId: res.terminal,
-        hostId,
-        spaceId: res.space || spaceId || undefined,
-        tabId: res.tab || undefined,
-        spaceName: resolvedSpaceName,
-        folder: res.folder || cleanFolder || matchedSpaceObj?.folder || undefined,
-        launcher,
-      });
-    } catch (e) {
-      toast((e as Error).message, true);
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const isCreatingSpace = preferNewSpace || !spaceId;
-  const isShellLauncher = launcher === "shell";
-  const selectedHost = hosts.find((h) => h.id === hostId);
-
   return (
-    <>
-      <PocketModal
-        open={open}
-        onOpenChange={onOpenChange}
-        title={isCreatingSpace ? "新建空间" : "新建终端 / Agent"}
-        subtitle={
-          isCreatingSpace
-            ? `${selectedHost ? `在 ${selectedHost.name} 上` : ""}选项目目录或直接命名创建，默认开启终端（双击项目行可直接创建）`
-            : "选择工作目录并添加新标签到对应空间"
-        }
-        width={540}
-        dataTour="create-agent-modal"
-      >
-        <div className="stack">
-          {hosts.length > 0 && (hostPickerOpen || (!preferNewSpace && hosts.length > 1)) ? (
-            <div>
-              <div className="between" style={{ marginBottom: 4 }}>
-                <span className="faint">目标电脑</span>
-                {preferNewSpace && hosts.length > 1 ? (
-                  <button type="button" className="v3-mini-btn" onClick={() => setHostPickerOpen(false)}>收起</button>
-                ) : null}
-              </div>
-              <PocketSelect
-                value={hostId}
-                onValueChange={setHostId}
-                options={hosts.map((h) => ({ value: h.id, label: h.online ? h.name : `${h.name} (离线)` }))}
-              />
-            </div>
-          ) : hosts.length > 1 && selectedHost ? (
-            <div className="between" style={{ padding: "2px 0" }}>
-              <span className="row" style={{ gap: 6, fontSize: 12.5, color: "var(--muted)" }}>
-                <Laptop size={13} />
-                <span>电脑：<strong style={{ color: "var(--ink)" }}>{selectedHost.name}</strong></span>
-              </span>
-              <button type="button" className="v3-mini-btn" onClick={() => setHostPickerOpen(true)}>切换电脑</button>
-            </div>
-          ) : null}
-
-          {spaceState.error ? (
-            <div className="faint" style={{ color: "var(--blush-text)", fontSize: 12.5 }}>{spaceState.error}</div>
-          ) : !spaceState.canCreate && spaceState.reason ? (
-            <div className="faint" style={{ color: "var(--blush-text)", fontSize: 12.5 }}>{spaceState.reason}</div>
-          ) : null}
-
-          <div>
-            <div className="between" style={{ marginBottom: 5, gap: 8 }}>
-              <span className="faint" style={{ flexShrink: 0 }}>项目目录</span>
-              {!isCreatingSpace && matchedSpaceObj ? (
-                <span className="faint truncate" style={{ minWidth: 0, fontSize: 12, color: "var(--mint-text)" }}>
-                  将在「{matchedSpaceObj.name}」新建 Tab
-                </span>
-              ) : isCreatingSpace && folderMatchesSpace && onOpenExistingSpace ? (
-                <span className="row" style={{ gap: 6, fontSize: 12, color: "var(--muted)" }}>
-                  <span>已有「{folderMatchesSpace.name}」</span>
-                  <button
-                    type="button"
-                    className="v3-mini-btn"
-                    onClick={() => {
-                      onOpenChange(false);
-                      onOpenExistingSpace(hostId, folderMatchesSpace);
-                    }}
-                  >
-                    直接进入
-                  </button>
-                </span>
-              ) : null}
-            </div>
-            <div className="row" style={{ gap: 6, alignItems: "center" }}>
-              <PocketInput
-                autoFocus
-                mono
-                style={{ flex: 1, minWidth: 0 }}
-                placeholder="筛选最近项目，或输入路径 ~/work/project…"
-                value={folder}
-                onChange={(e) => applyChosenFolder(e.target.value)}
-                {...folderIme.compositionProps}
-                onKeyDown={(e) => {
-                  if (folderIme.isBlocked(e)) return;
-                  if (e.key === "Enter" && (folder.trim() || spaceName.trim())) {
-                    e.preventDefault();
-                    void submit();
-                  }
-                }}
-              />
-              {isLocalHost ? (
-                <>
-                  <PocketButton size="sm" variant="soft" onClick={() => void pickSystemFolder()}>
-                    <FolderOpen size={14} /> 选择目录…
-                  </PocketButton>
-                  <button
-                    type="button"
-                    className="side-icon-btn"
-                    title="在弹窗内浏览目录"
-                    aria-label="在弹窗内浏览目录"
-                    onClick={() => setBrowseOpen(true)}
-                  >
-                    <FolderTree size={14} />
-                  </button>
-                </>
-              ) : (
-                <PocketButton size="sm" variant="soft" onClick={() => setBrowseOpen(true)}>
-                  <FolderTree size={14} /> 浏览目录…
-                </PocketButton>
-              )}
-            </div>
-
-            {projectRows.length > 0 ? (
-              <div
-                style={{
-                  marginTop: 8,
-                  display: "grid",
-                  gap: 4,
-                  maxHeight: 164,
-                  overflowY: "auto",
-                }}
-              >
-                {projectRows.map((row) => {
-                  const selected = normalizeFolderKey(folder) === normalizeFolderKey(row.path);
-                  return (
-                    <div
-                      key={row.path}
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => applyChosenFolder(row.path)}
-                      onDoubleClick={() => {
-                        applyChosenFolder(row.path);
-                        void submit(row.path);
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter") {
-                          e.preventDefault();
-                          applyChosenFolder(row.path);
-                          void submit(row.path);
-                        }
-                      }}
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 8,
-                        padding: "6px 10px",
-                        borderRadius: "var(--r-md)",
-                        border: `1px solid ${selected ? "var(--line-pink)" : "var(--divider)"}`,
-                        background: selected ? "var(--accent-soft)" : "var(--surface)",
-                        cursor: "pointer",
-                      }}
-                    >
-                      {row.existing ? <FolderGit2 size={14} style={{ color: "var(--accent-text)", flexShrink: 0 }} /> : <Folder size={14} style={{ color: "var(--muted)", flexShrink: 0 }} />}
-                      <span style={{ fontWeight: 700, fontSize: 13, color: selected ? "var(--accent-text)" : "var(--ink)", flexShrink: 0 }}>
-                        {row.name}
-                      </span>
-                      <span className="mono truncate" style={{ flex: 1, minWidth: 0, fontSize: 11.5, color: "var(--faint)" }}>
-                        {row.path}
-                      </span>
-                      {row.existing ? (
-                        <PocketBadge tone="lav">
-                          {row.existing.name}
-                        </PocketBadge>
-                      ) : null}
-                      {selected ? <ArrowRight size={13} style={{ color: "var(--accent-text)", flexShrink: 0 }} /> : null}
-                    </div>
-                  );
-                })}
-              </div>
-            ) : null}
-          </div>
-
-          {!preferNewSpace && spaces.length > 0 ? (
-            <div>
-              <div className="faint" style={{ marginBottom: 4 }}>所属空间（同目录自动匹配，也可指定或新建）</div>
-              <PocketSelect
-                value={spaceId}
-                onValueChange={(nextId) => {
-                  setSpaceId(nextId);
-                  if (!folderTouched) {
-                    const sp = spaces.find((s) => s.id === nextId);
-                    if (sp?.folder) setFolder(sp.folder);
-                  }
-                }}
-                options={[{ value: "", label: "新建独立空间" }, ...spaces.map((s) => ({ value: s.id, label: s.folder ? `${s.name} (${s.folder})` : s.name }))]}
-              />
-            </div>
-          ) : null}
-
-          {!spaceId ? (
-            <div className="stack" style={{ gap: 8 }}>
-              <div className="row" style={{ gap: 10, alignItems: "flex-end" }}>
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div className="faint" style={{ marginBottom: 4 }}>空间名称</div>
-                  <PocketInput
-                    placeholder={folderBasename(folder) || "例如：backend（留空按目录命名）"}
-                    value={spaceName}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      setSpaceName(val);
-                      setSpaceNameTouched(true);
-                      if (!branchTouched && val.trim()) {
-                        const slug = val.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "work";
-                        setWorktreeBranch(`feat/${slug}`);
-                      }
-                    }}
-                    {...spaceNameIme.compositionProps}
-                    onKeyDown={(e) => {
-                      if (spaceNameIme.isBlocked(e)) return;
-                      if (e.key === "Enter") {
-                        e.preventDefault();
-                        void submit();
-                      }
-                    }}
-                  />
-                </div>
-                <div
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 8,
-                    height: 38,
-                    padding: "0 10px",
-                    borderRadius: "var(--r-md)",
-                    border: `1px solid ${useWorktree ? "var(--line-pink)" : "var(--divider)"}`,
-                    background: useWorktree ? "var(--accent-soft)" : "var(--surface)",
-                    flexShrink: 0,
-                  }}
-                >
-                  <GitBranch size={13} style={{ color: useWorktree ? "var(--accent-text)" : "var(--muted)" }} />
-                  <span style={{ fontSize: 12.5, fontWeight: 600, color: useWorktree ? "var(--accent-text)" : "var(--ink)" }}>Git Worktree</span>
-                  <PocketSwitch
-                    label="创建独立 Git Worktree"
-                    checked={useWorktree}
-                    onCheckedChange={(checked) => {
-                      setUseWorktree(checked);
-                      if (checked && !worktreeBranch.trim()) {
-                        const base = (spaceName.trim() || folderBasename(folder) || "work")
-                          .toLowerCase()
-                          .replace(/[^a-z0-9._-]+/g, "-")
-                          .replace(/^-+|-+$/g, "") || "work";
-                        setWorktreeBranch(`feat/${base}`);
-                      }
-                    }}
-                  />
-                </div>
-              </div>
-              {useWorktree ? (
-                <div>
-                  <div className="faint" style={{ marginBottom: 4 }}>隔离分支名（将自动在仓库旁创建独立 Worktree 工作区）</div>
-                  <PocketInput
-                    mono
-                    placeholder="feat/new-space"
-                    value={worktreeBranch}
-                    onChange={(e) => {
-                      setWorktreeBranch(e.target.value);
-                      setBranchTouched(true);
-                    }}
-                  />
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-
-          {launchers.length > 0 ? (
-            <div>
-              <div className="faint" style={{ marginBottom: 4 }}>默认打开</div>
-              <div className="row wrap" style={{ gap: 6 }}>
-                {launchers.map((l) => (
-                  <PocketButton key={l.id} size="sm" variant={launcher === l.id ? "primary" : "ghost"} onClick={() => setLauncher(l.id)}>
-                    {l.label}
-                  </PocketButton>
-                ))}
-              </div>
-            </div>
-          ) : null}
-
-          {!isShellLauncher ? (
-            <div>
-              <div className="faint" style={{ marginBottom: 4 }}>第一条任务（可选）</div>
-              <PocketInput
-                placeholder="要交给它做什么…"
-                value={task}
-                onChange={(e) => setTask(e.target.value)}
-                {...taskIme.compositionProps}
-                onKeyDown={(e) => {
-                  if (taskIme.isBlocked(e)) return;
-                  if (e.key === "Enter") {
-                    e.preventDefault();
-                    void submit();
-                  }
-                }}
-              />
-            </div>
-          ) : null}
-
-          <div className="row" style={{ justifyContent: "flex-end", gap: 8 }}>
-            <PocketButton variant="ghost" onClick={() => onOpenChange(false)}>取消</PocketButton>
-            <PocketButton variant="primary" disabled={busy || spaceState.loading || !spaceState.canCreate || !hostId || !launcher} onClick={() => void submit()}>
-              {busy
-                ? "正在创建…"
-                : !spaceId && useWorktree
-                  ? "创建 Worktree 空间"
-                  : !spaceId && isShellLauncher
-                    ? "创建空间"
-                    : isShellLauncher
-                      ? "打开终端"
-                      : "创建并启动 Agent"}
-            </PocketButton>
-          </div>
-        </div>
-      </PocketModal>
-
-      <FolderExplorerModal
-        open={open && browseOpen}
-        onOpenChange={setBrowseOpen}
-        hostId={hostId}
-        isLocalHost={isLocalHost}
-        spaces={spaces}
-        recentFolders={folders}
-        initialPath={folder.trim() || undefined}
-        onSelect={(picked) => applyChosenFolder(picked)}
-      />
-    </>
+    <CreateSpaceForm
+      open={open}
+      onOpenChange={onOpenChange}
+      hosts={hosts}
+      defaultHost={defaultHost}
+      defaultSpace={defaultSpace}
+      preferNewSpace={preferNewSpace}
+      dataTour="create-agent-modal"
+      onCreated={onCreated}
+      onOpenExistingSpace={onOpenExistingSpace}
+    />
   );
 }

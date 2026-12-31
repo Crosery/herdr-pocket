@@ -233,6 +233,7 @@ export function invalidateCachedSession(agentKey: string, sessionKey?: string | 
       cache.delete(key);
       bumpKeyEpoch(key);
     }
+    invalidateCachedOlderPages(sessionKey);
     return;
   }
   // Always bump per-agent epoch even on cold cache so in-flight prefetches for `ak` are invalidated.
@@ -263,6 +264,10 @@ export function clearSessionEventsCache(): void {
   keyEvictedFloor = 0;
   agentEvictedFloor = 0;
   globalEpoch += 1;
+  olderPageCache.clear();
+  olderPageInflight.clear();
+  olderPageQueue.length = 0;
+  olderPageActive = 0;
 }
 
 export function getSessionEventsCacheStats(): { sessions: number; totalEvents: number } {
@@ -609,4 +614,129 @@ export function createSessionPrefetcher(
   };
 
   return { prefetch, scheduleHover, cancelHover };
+}
+
+/** Bounded LRU cache & single-flight low-priority prefetcher for immutable paginated older pages (`(sessionKey, beforeCursor)`). */
+export const MAX_PREFETCHED_OLDER_PAGES = 32;
+const OLDER_PAGE_PREFETCH_CONCURRENCY = 1;
+
+export interface CachedOlderSessionPage {
+  sessionKey: string;
+  beforeCursor: string;
+  events: ConvEvent[];
+  more: boolean;
+  nextBefore: string | null;
+  cachedAt: number;
+}
+
+export type OlderPageFetcher = () => Promise<{ sessionKey?: string | null; events: ConvEvent[]; more?: boolean; nextBefore?: string | null }>;
+
+const olderPageCache = new Map<string, CachedOlderSessionPage>();
+const olderPageInflight = new Map<string, Promise<CachedOlderSessionPage | null>>();
+const olderPageQueue: Array<() => void> = [];
+let olderPageActive = 0;
+
+function olderPageKey(sessionKey: string | null | undefined, beforeCursor: string | null | undefined): string | null {
+  const sk = typeof sessionKey === "string" ? sessionKey.trim() : "";
+  const cur = typeof beforeCursor === "string" ? beforeCursor.trim() : "";
+  return sk && cur ? `${sk}\u0000${cur}` : null;
+}
+
+function drainOlderPagePrefetchQueue(): void {
+  while (olderPageActive < OLDER_PAGE_PREFETCH_CONCURRENCY && olderPageQueue.length > 0) olderPageQueue.shift()?.();
+}
+
+export function getCachedOlderSessionPage(sessionKey: string | null | undefined, beforeCursor: string | null | undefined): CachedOlderSessionPage | null {
+  const key = olderPageKey(sessionKey, beforeCursor);
+  if (!key) return null;
+  const hit = olderPageCache.get(key);
+  if (!hit) return null;
+  olderPageCache.delete(key);
+  olderPageCache.set(key, hit);
+  return hit;
+}
+
+export function setCachedOlderSessionPage(
+  sessionKey: string | null | undefined,
+  beforeCursor: string | null | undefined,
+  page: { events: readonly ConvEvent[]; more: boolean; nextBefore: string | null },
+  now = Date.now(),
+): CachedOlderSessionPage | null {
+  const key = olderPageKey(sessionKey, beforeCursor);
+  if (!key) return null;
+  const sk = sessionKey!.trim(), cur = beforeCursor!.trim();
+  const nextBefore = page.more && typeof page.nextBefore === "string" && page.nextBefore.trim() && page.nextBefore.trim() !== cur ? page.nextBefore.trim() : null;
+  const entry: CachedOlderSessionPage = { sessionKey: sk, beforeCursor: cur, events: page.events.slice(), more: Boolean(page.more && nextBefore), nextBefore, cachedAt: now };
+  olderPageCache.delete(key);
+  olderPageCache.set(key, entry);
+  while (olderPageCache.size > MAX_PREFETCHED_OLDER_PAGES) {
+    const oldest = olderPageCache.keys().next().value;
+    if (oldest === undefined) break;
+    olderPageCache.delete(oldest);
+  }
+  return entry;
+}
+
+export function invalidateCachedOlderPages(sessionKey?: string | null): void {
+  const sk = typeof sessionKey === "string" ? sessionKey.trim() : "";
+  if (!sk) { olderPageCache.clear(); return; }
+  const prefix = `${sk}\u0000`;
+  for (const k of [...olderPageCache.keys()]) if (k.startsWith(prefix)) olderPageCache.delete(k);
+}
+
+/** Low-priority, single-flight speculative prefetcher for the adjacent older page (`nextBefore`). */
+export function prefetchAdjacentOlderPage(
+  sessionKey: string | null | undefined,
+  beforeCursor: string | null | undefined,
+  fetcher: OlderPageFetcher,
+  now = Date.now,
+): Promise<CachedOlderSessionPage | null> {
+  const key = olderPageKey(sessionKey, beforeCursor);
+  if (!key) return Promise.resolve(null);
+  const existing = getCachedOlderSessionPage(sessionKey, beforeCursor);
+  if (existing) return Promise.resolve(existing);
+  const pending = olderPageInflight.get(key);
+  if (pending) return pending;
+  const startGlobalEpoch = globalEpoch;
+  const task = new Promise<CachedOlderSessionPage | null>((resolve) => {
+    const run = () => {
+      if (globalEpoch !== startGlobalEpoch) {
+        if (olderPageInflight.get(key) === task) olderPageInflight.delete(key);
+        resolve(null);
+        return;
+      }
+      olderPageActive += 1;
+      void fetcher()
+        .then((res) => {
+          if (globalEpoch !== startGlobalEpoch || !res || !Array.isArray(res.events)) { resolve(null); return; }
+          const resolvedSk = typeof res.sessionKey === "string" && res.sessionKey.trim() ? res.sessionKey.trim() : sessionKey!.trim();
+          resolve(setCachedOlderSessionPage(resolvedSk, beforeCursor, { events: res.events, more: Boolean(res.more), nextBefore: res.nextBefore ?? null }, now()));
+        })
+        .catch(() => resolve(null))
+        .finally(() => {
+          olderPageActive = Math.max(0, olderPageActive - 1);
+          if (olderPageInflight.get(key) === task) olderPageInflight.delete(key);
+          drainOlderPagePrefetchQueue();
+        });
+    };
+    if (olderPageActive < OLDER_PAGE_PREFETCH_CONCURRENCY) run();
+    else olderPageQueue.push(() => {
+      const hit = getCachedOlderSessionPage(sessionKey, beforeCursor);
+      if (hit) { if (olderPageInflight.get(key) === task) olderPageInflight.delete(key); resolve(hit); return; }
+      run();
+    });
+  });
+  olderPageInflight.set(key, task);
+  return task;
+}
+
+/** Returns a cached older page immediately (0ms), or awaits an in-flight adjacent prefetch for `(sessionKey, beforeCursor)`. */
+export async function consumeOrAwaitPrefetchedOlderPage(
+  sessionKey: string | null | undefined,
+  beforeCursor: string | null | undefined,
+): Promise<CachedOlderSessionPage | null> {
+  const cached = getCachedOlderSessionPage(sessionKey, beforeCursor);
+  if (cached) return cached;
+  const key = olderPageKey(sessionKey, beforeCursor);
+  return key ? (olderPageInflight.get(key) ?? null) : null;
 }

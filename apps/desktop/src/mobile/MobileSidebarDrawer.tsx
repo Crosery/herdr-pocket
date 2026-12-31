@@ -18,6 +18,7 @@ export function MobileSidebarDrawer({
   spaceFilter,
   onSelectSpace,
   onNewInSpace,
+  onNewSpace,
   onOpenDevices,
   onOpenSettings,
 }: {
@@ -33,6 +34,7 @@ export function MobileSidebarDrawer({
   spaceFilter: string | null;
   onSelectSpace: (space: string | null) => void;
   onNewInSpace: (space: string) => void;
+  onNewSpace?: () => void;
   onOpenDevices: () => void;
   onOpenSettings: () => void;
 }) {
@@ -121,6 +123,21 @@ export function MobileSidebarDrawer({
           <div className="mp-section-head" style={{ padding: "0 10px" }}>
             <span>空间</span>
             {spaces.length > 0 ? <span className="faint num">{spaces.length}</span> : null}
+            {onNewSpace ? (
+              <span style={{ marginLeft: "auto" }}>
+                <PocketIconButton
+                  size="sm"
+                  tooltip="新建空间"
+                  data-testid="mp-drawer-new-space"
+                  onClick={() => {
+                    onClose();
+                    onNewSpace();
+                  }}
+                >
+                  <Plus size={14} />
+                </PocketIconButton>
+              </span>
+            ) : null}
           </div>
           {!q ? (
             <button

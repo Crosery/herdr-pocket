@@ -1662,7 +1662,9 @@ export const ShellSidebar = memo(function ShellSidebar({
           aria-label="空间"
           data-tour="sidebar-spaces-block"
         >
-          {collapsed ? null : (
+          {collapsed ? (machines.length > 0 ? (
+            <button type="button" className="v3-icon-btn small v3-collapsed-new-space" aria-label="新建空间" title={`新建空间（${shortcutText("newSpace")}）`} data-testid="sidebar-collapsed-new-space" onClick={() => onNewSpace(null)}><Plus size={14} /></button>
+          ) : null) : (
             <div className="v3-block-head">
               <span>空间</span>
               {totalSpaces > 0 ? <span className="v3-count v3-sec-count">{totalSpaces}</span> : null}

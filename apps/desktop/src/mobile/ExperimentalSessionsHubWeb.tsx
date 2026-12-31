@@ -785,6 +785,7 @@ export function ExperimentalSessionsHubWeb({
         hosts={hosts}
         defaultHost={activeProject?.deviceId ?? hostFilter}
         defaultSpace={activeSpace}
+        preferNewSpace={!activeSpace}
         onCreated={(info) => onSelectAgent(info.agentKey, defaultAgentMode)}
       />
       <MobileQuotaQuickSwitchSheetWeb open={quotasOpen} onOpenChange={setQuotasOpen} />
