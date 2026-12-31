@@ -27,6 +27,7 @@ import {
 import { resolveTactilePressScale, triggerCommitHaptic } from "../theme/pocketMotion";
 import { fonts } from "../theme/tokens";
 import { resolveMobileCompanionStaticPoster } from "./MobileLivingCompanion";
+import { MobilePartnerPhoneBumpStage } from "./MobilePartnerPhoneBumpStage";
 
 type QrCodeComp = ComponentType<{ value: string; size?: number; color?: string; backgroundColor?: string }>;
 type PartnerSubPanel = "roster" | "invite" | "join" | "create_group";
@@ -118,6 +119,7 @@ const PrimaryPhonePartners = memo(function PrimaryPhonePartners({
   const pendingInvitePreview = useTeaHouse((s) => s.pendingInvitePreview);
 
   const [panel, setSubPanel] = useState<PartnerSubPanel>("roster");
+  const [copyBumpSeq, setCopyBumpSeq] = useState(0);
   const subPanel = pendingInvitePreview ? "join" : panel;
   const [rosterSeg, setRosterSeg] = useState<RosterSegment>("peers");
   const [quickMenuOpen, setQuickMenuOpen] = useState(false);
@@ -396,6 +398,11 @@ const PrimaryPhonePartners = memo(function PrimaryPhonePartners({
       <ScrollView contentContainerStyle={{ padding: 12, gap: 12 }}>
         <BackBlade label="返回" onPress={() => setSubPanel("roster")} skin={skin} reducedMotion={reducedMotion} />
         <View testID="phone-partner-invite-ticket" style={[styles.hardCard, { backgroundColor: skin.surfaceSoft, borderColor: skin.line, alignItems: "center" }]}>
+          <MobilePartnerPhoneBumpStage
+            selfName={identity.displayName || assistantName}
+            hasInvite={available}
+            triggerKey={available ? `${activeInvite.url}#${copyBumpSeq}` : null}
+          />
           <PartnerPortrait syncedSelf={syncedSelf} label={identity.displayName || assistantName} size={46} skin={skin} />
           <Text style={{ fontFamily: fonts.bodyBold, fontSize: 16, color: skin.ink }}>{identity.displayName || assistantName}</Text>
           <Text style={{ fontSize: 12, color: skin.muted }}>扫码添加伙伴</Text>
@@ -411,7 +418,7 @@ const PrimaryPhonePartners = memo(function PrimaryPhonePartners({
           <View style={{ flexDirection: "row", gap: 8, flexWrap: "wrap", justifyContent: "center" }}>
             <Pressable testID="phone-partner-copy" disabled={!available} onPress={() => void runAsync(async () => {
               const url = link();
-              if (url && await Clipboard.setStringAsync(url)) flashNotice("已复制邀请链接");
+              if (url && await Clipboard.setStringAsync(url)) { setCopyBumpSeq((n) => n + 1); flashNotice("已复制邀请链接"); }
             }, "复制失败，请重试")} style={[styles.primaryCta, primary, { opacity: available ? 1 : 0.5 }]}>
               <Text style={{ fontSize: 12, color: skin.bubbleOwnerInk }}>复制邀请链接</Text>
             </Pressable>
@@ -467,6 +474,12 @@ const PrimaryPhonePartners = memo(function PrimaryPhonePartners({
 
         {pendingInvitePreview ? (
           <View testID="phone-partner-handshake-preview" style={[styles.hardCard, { backgroundColor: skin.surfaceSoft, ...hardFrame }]}>
+            <MobilePartnerPhoneBumpStage
+              selfName={identity.displayName || assistantName}
+              peerName={pendingInvitePreview.preview.creator.displayName}
+              hasInvite
+              triggerKey={pendingInvitePreview.preview.token}
+            />
             <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
               <PartnerPortrait avatarId={pendingInvitePreview.preview.creator.avatarId} label={pendingInvitePreview.preview.creator.displayName} size={46} skin={skin} ringColor={skin.frameBorder} />
               <View style={{ flex: 1, minWidth: 0 }}>

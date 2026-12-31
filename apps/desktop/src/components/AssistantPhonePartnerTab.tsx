@@ -50,6 +50,7 @@ import { usePhoneReading } from "../lib/usePhoneReading";
 import { settingsStore } from "../lib/store";
 import { continuesPartner, RadioDispatch } from "./RadioDispatch";
 import { TeaAccountEditor } from "./TeaHouseSurface";
+import { PartnerPhoneBumpStage } from "./PartnerPhoneBumpStage";
 import { PocketButton, PocketCheckbox, PocketIconButton, PocketInput, useToast } from "./PocketUI";
 
 import "../styles/phone-contacts.css";
@@ -295,11 +296,22 @@ function PartnerRoom({ room }: { room: TeaRoomSummary }) {
 function AddPartner() {
   const [incoming, setIncoming] = useState(false);
   const self = teaHouseStore.use(s => s.identity);
+  const activeInvite = teaHouseStore.use(s => s.activeInvite);
+  const peers = teaHouseStore.use(s => s.peers);
   const [value, setValue] = useState("");
+  const [bumpTrigger, setBumpTrigger] = useState<string | number | null>(null);
+  const prevPeerCountRef = useRef(peers.length);
   const file = useRef<HTMLInputElement>(null);
   const toast = useToast();
   const demo = teaHouseStore.use((s) => s.isDemoMode);
   const [busy, setBusy] = useState(false);
+  const latestPeer = peers.length > 0 ? peers[peers.length - 1] : undefined;
+  useEffect(() => {
+    if (peers.length > prevPeerCountRef.current) {
+      setBumpTrigger(`peer:${peers.length}:${Date.now()}`);
+    }
+    prevPeerCountRef.current = peers.length;
+  }, [peers.length]);
   const run = async (action: () => Promise<unknown>) => {
     if (busy) return;
     setBusy(true);
@@ -323,11 +335,21 @@ function AddPartner() {
       <div className="ap-page-scroll">
         {!incoming ? (
           <div className="ap-card-owner">
-            <img className="ap-face" src={resolveTeaSelfAvatarSrc()} alt="" />
-            <strong>{resolveTeaSelfName(self)}</strong>
-            <small>对方会看到这张伙伴名片</small>
+            <PartnerPhoneBumpStage
+              selfName={resolveTeaSelfName(self)}
+              selfAvatarSrc={resolveTeaSelfAvatarSrc()}
+              peerName={latestPeer?.displayName}
+              peerAvatarSrc={latestPeer ? resolveTeaAvatarSrc(latestPeer.avatarId) : undefined}
+              hasInvite={Boolean(activeInvite)}
+              triggerKey={bumpTrigger}
+              compact
+            />
+            <small>贴近或发送链接，对方会收到你的伙伴名片</small>
             <PocketButton variant="primary" type="button" data-testid="phone-new-invite"
-              disabled={busy} onClick={() => void run(() => openTeaInviteModal("dm"))}>
+              disabled={busy} onClick={() => {
+                setBumpTrigger(`issue:${Date.now()}`);
+                void run(() => openTeaInviteModal("dm"));
+              }}>
               <QrCode size={16} />{busy ? "生成中…" : "出示二维码或复制链接"}
             </PocketButton>
           </div>

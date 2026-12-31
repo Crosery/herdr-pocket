@@ -3,6 +3,7 @@ import { Clock3, Copy, RefreshCw } from "lucide-react";
 import type { TeaActiveInviteState } from "../lib/teaHouse";
 import { formatTeaCountdown } from "../lib/teaHouse";
 import { PocketButton } from "./PocketUI";
+import { PartnerPhoneBumpStage } from "./PartnerPhoneBumpStage";
 import "../styles/phone-invitation.css";
 
 /** A stale renderer or an asynchronous QR encoder must never revive a revoked or expired ticket. */
@@ -50,17 +51,32 @@ export function PhoneInviteCode(props: InviteProps) {
   const title = groupName || name;
   const subtitle = groupName ? name + " 邀请你加入群聊"
     : profileName && profileName !== name ? "伙伴名片：" + profileName : "扫码添加伙伴";
+  const [copyPulse, setCopyPulse] = useState(0);
+  const bumpTrigger = url ? `${url}#${copyPulse}` : null;
   return (
     <div className="phone-invite-content">
       <div className="phone-invite-person">
         <PocketButton type="button" variant="ghost" className={`tea-av-btn${flash ? " is-flash" : ""}`}
-          data-testid="tea-invite-avatar-pulse-btn" aria-label={name + "的头像"} onClick={props.onFlash}>
+          data-testid="tea-invite-avatar-pulse-btn" aria-label={name + "的头像"} onClick={() => {
+            setCopyPulse((n) => n + 1);
+            props.onFlash();
+          }}>
           <img src={avatar.animatedSrc} alt="" data-avatar-id={avatar.avatarId} data-avatar-kind={avatar.sourceKind} />
         </PocketButton>
         <div>
           <strong title={title} className="truncate">{title}</strong>
           <span title={subtitle}>{subtitle}</span>
         </div>
+      </div>
+      <div style={{ width: "100%", marginBottom: 10 }}>
+        <PartnerPhoneBumpStage
+          selfName={title}
+          selfAvatarSrc={avatar.animatedSrc}
+          hasInvite={Boolean(url)}
+          triggerKey={bumpTrigger}
+          compact
+          onReplay={props.onFlash}
+        />
       </div>
       <div className="phone-invite-square" data-state={waiting ? "busy" : url ? "ready" : "expired"}>
         {waiting ? <span role="status">正在准备邀请…</span>
@@ -74,7 +90,10 @@ export function PhoneInviteCode(props: InviteProps) {
         </>}
       </div>
       <div className="phone-invite-actions">
-        {url && <PocketButton variant="primary" data-testid="tea-copy-invite-btn" disabled={busy} onClick={props.onCopy}>
+        {url && <PocketButton variant="primary" data-testid="tea-copy-invite-btn" disabled={busy} onClick={() => {
+          setCopyPulse((n) => n + 1);
+          props.onCopy();
+        }}>
           <Copy size={15} aria-hidden />复制邀请链接
         </PocketButton>}
         <PocketButton variant={url ? "ghost" : "primary"} data-testid="tea-rotate-invite-btn"

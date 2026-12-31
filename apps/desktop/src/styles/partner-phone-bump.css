@@ -1,0 +1,635 @@
+/* Atmamis dual-phone near-field contact exchange stage (pure GPU transform + opacity) */
+
+.partner-bump-stage {
+  --bump-pearl-a: color-mix(in srgb, var(--primary) 26%, var(--surface));
+  --bump-pearl-b: color-mix(in srgb, var(--accent-soft) 84%, var(--surface));
+  --bump-shell-top: color-mix(in srgb, var(--surface) 92%, var(--primary) 8%);
+  --bump-shell-bot: color-mix(in srgb, var(--surface-2) 88%, var(--primary) 12%);
+  --bump-shell-border: color-mix(in srgb, var(--line-pink) 72%, var(--divider));
+  --bump-screen-top: color-mix(in srgb, var(--surface) 95%, var(--accent-soft) 5%);
+  --bump-screen-bot: color-mix(in srgb, var(--accent-soft) 45%, var(--surface-2));
+  --bump-pill-bg: color-mix(in srgb, var(--ink) 86%, var(--surface));
+  --bump-glow-core: color-mix(in srgb, var(--surface) 88%, var(--primary) 12%);
+  --bump-glow-pink: color-mix(in srgb, var(--primary) 78%, var(--accent-soft));
+  --bump-shadow: color-mix(in srgb, var(--ink) 14%, transparent);
+
+  position: relative;
+  width: 100%;
+  border-radius: 18px;
+  border: 1px solid var(--bump-shell-border);
+  background: radial-gradient(
+      120% 90% at 50% 0%,
+      color-mix(in srgb, var(--accent-soft) 78%, transparent) 0%,
+      transparent 68%
+    ),
+    var(--surface-2);
+  padding: 14px 12px 11px;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  box-sizing: border-box;
+}
+
+:root[data-theme="dark"] .partner-bump-stage {
+  --bump-shell-top: color-mix(in srgb, var(--surface-2) 90%, var(--primary) 10%);
+  --bump-shell-bot: color-mix(in srgb, var(--surface) 92%, var(--primary) 8%);
+  --bump-screen-top: color-mix(in srgb, var(--surface) 90%, var(--accent-soft) 10%);
+  --bump-screen-bot: color-mix(in srgb, var(--surface-2) 78%, var(--accent-soft) 22%);
+  --bump-pill-bg: color-mix(in srgb, var(--page) 92%, var(--ink) 8%);
+  --bump-glow-core: color-mix(in srgb, var(--ink) 92%, var(--primary) 8%);
+  --bump-shadow: rgba(0, 0, 0, 0.36);
+}
+
+.partner-bump-stage.is-compact {
+  padding: 8px 10px 7px;
+  border-radius: 14px;
+  gap: 5px;
+}
+
+/* 3D arena holding both slim phone models & radial contact halo */
+.partner-bump-arena {
+  position: relative;
+  width: 100%;
+  max-width: 312px;
+  height: 154px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  perspective: 760px;
+  user-select: none;
+}
+
+.partner-bump-stage.is-compact .partner-bump-arena {
+  max-width: 280px;
+  height: 112px;
+}
+
+/* Multi-layer pearlescent pink + ivory radial glow at top contact point */
+.partner-bump-halo-anchor {
+  position: absolute;
+  left: 50%;
+  top: 22px;
+  width: 164px;
+  height: 164px;
+  margin-left: -82px;
+  margin-top: -82px;
+  pointer-events: none;
+  z-index: 4;
+}
+
+.partner-bump-stage.is-compact .partner-bump-halo-anchor {
+  top: 14px;
+}
+
+.partner-bump-glow-core,
+.partner-bump-glow-bloom,
+.partner-bump-ripple-ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  opacity: 0;
+  transform: scale3d(0.24, 0.24, 1);
+  will-change: transform, opacity;
+}
+
+.partner-bump-glow-core {
+  background: radial-gradient(
+    circle,
+    var(--bump-glow-core) 0%,
+    color-mix(in srgb, var(--bump-glow-pink) 68%, transparent) 38%,
+    transparent 70%
+  );
+}
+
+.partner-bump-glow-bloom {
+  background: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--bump-glow-pink) 52%, transparent) 0%,
+    color-mix(in srgb, var(--accent-soft) 45%, transparent) 46%,
+    transparent 74%
+  );
+}
+
+.partner-bump-ripple-ring {
+  border: 2px solid color-mix(in srgb, var(--bump-glow-pink) 72%, var(--bump-glow-core));
+}
+
+.partner-bump-ripple-ring.is-outer {
+  border-width: 1.5px;
+  border-color: color-mix(in srgb, var(--bump-glow-pink) 46%, transparent);
+}
+
+/* Slim modern phone handset models */
+.partner-bump-phone {
+  position: relative;
+  width: 108px;
+  height: 142px;
+  border-radius: 22px;
+  padding: 5px;
+  background: radial-gradient(120% 100% at 20% 0%, var(--bump-shell-top) 0%, var(--bump-shell-bot) 100%);
+  border: 1.5px solid var(--bump-shell-border);
+  box-shadow: 0 10px 24px -12px var(--bump-shadow), inset 0 1px 0 color-mix(in srgb, var(--surface) 75%, transparent);
+  transform-style: preserve-3d;
+  will-change: transform, opacity;
+  transition: transform 0.32s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.28s ease;
+  box-sizing: border-box;
+  z-index: 2;
+}
+
+.partner-bump-stage.is-compact .partner-bump-phone {
+  width: 88px;
+  height: 104px;
+  border-radius: 17px;
+  padding: 3.5px;
+}
+
+.partner-bump-phone.is-self {
+  transform: translate3d(-14px, 4px, 0) rotateZ(-5deg) rotateY(8deg);
+  z-index: 3;
+}
+
+.partner-bump-phone.is-peer {
+  transform: translate3d(16px, 2px, 0) rotateZ(7deg) rotateY(-10deg);
+  animation: partner-bump-idle-float 3.4s ease-in-out infinite;
+}
+
+/* Screen glass bezel & top pill earpiece */
+.partner-bump-screen {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  border-radius: 17px;
+  background: radial-gradient(130% 110% at 50% 0%, var(--bump-screen-top) 0%, var(--bump-screen-bot) 100%);
+  border: 1px solid color-mix(in srgb, var(--divider) 78%, transparent);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 15px 6px 6px;
+  gap: 5px;
+  box-sizing: border-box;
+}
+
+.partner-bump-stage.is-compact .partner-bump-screen {
+  border-radius: 13px;
+  padding: 11px 4px 4px;
+  gap: 3px;
+}
+
+.partner-bump-earpiece {
+  position: absolute;
+  top: 5px;
+  left: 50%;
+  width: 30px;
+  height: 6px;
+  margin-left: -15px;
+  border-radius: 999px;
+  background: var(--bump-pill-bg);
+  opacity: 0.85;
+  z-index: 3;
+}
+
+/* Curved soft glass specular highlight */
+.partner-bump-glass-sheen {
+  position: absolute;
+  inset: -12% -26% auto -26%;
+  height: 62%;
+  background: radial-gradient(
+    ellipse 82% 58% at 24% 12%,
+    color-mix(in srgb, var(--surface) 46%, transparent) 0%,
+    color-mix(in srgb, var(--surface) 14%, transparent) 46%,
+    transparent 74%
+  );
+  transform: rotate(-8deg);
+  pointer-events: none;
+  z-index: 2;
+}
+
+/* Top-edge light wash that glides down both screens on contact */
+.partner-bump-screen-wash {
+  position: absolute;
+  top: -18px;
+  left: -16px;
+  right: -16px;
+  height: 82px;
+  border-radius: 50%;
+  background: radial-gradient(
+    ellipse at 50% 18%,
+    var(--bump-glow-core) 0%,
+    color-mix(in srgb, var(--bump-glow-pink) 64%, transparent) 48%,
+    transparent 76%
+  );
+  opacity: 0;
+  transform: translate3d(0, -14px, 0) scale3d(0.7, 0.7, 1);
+  pointer-events: none;
+  will-change: transform, opacity;
+  z-index: 4;
+}
+
+/* Contact card inside each phone screen */
+.partner-bump-card {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
+  text-align: center;
+  will-change: transform, opacity;
+}
+
+.partner-bump-avatar-ring {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  padding: 2px;
+  border: 1.5px solid color-mix(in srgb, var(--primary) 55%, var(--divider));
+  background: var(--surface);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  flex: none;
+}
+
+.partner-bump-stage.is-compact .partner-bump-avatar-ring {
+  width: 26px;
+  height: 26px;
+}
+
+.partner-bump-avatar-ring img {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  object-fit: cover;
+  display: block;
+}
+
+.partner-bump-avatar-placeholder {
+  width: 100%;
+  height: 100%;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.partner-bump-card-name {
+  width: 100%;
+  font-size: calc(11px * var(--ts, 1));
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.25;
+}
+
+.partner-bump-card-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  max-width: 100%;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: calc(9.5px * var(--ts, 1));
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.partner-bump-card-tag.is-connected {
+  background: var(--mint-soft);
+  color: var(--mint-text);
+}
+
+.partner-bump-brand-mark {
+  margin-top: auto;
+  font-size: calc(8.5px * var(--ts, 1));
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--faint);
+  font-weight: 600;
+}
+
+/* Flying contact capsule bridging the two screens during Stage 3 */
+.partner-bump-transfer-pill {
+  position: absolute;
+  left: 50%;
+  top: 44%;
+  transform: translate3d(-50%, -50%, 0) scale3d(0.6, 0.6, 1);
+  opacity: 0;
+  z-index: 5;
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line-pink);
+  background: var(--surface);
+  color: var(--accent-text);
+  font-size: calc(10.5px * var(--ts, 1));
+  font-weight: 650;
+  box-shadow: 0 8px 20px -8px var(--bump-shadow);
+  will-change: transform, opacity;
+}
+
+/* Stage 1: Approaching & tilting top edges together (0–260ms) */
+.partner-bump-stage[data-phase="approaching"] .partner-bump-phone.is-self {
+  animation: none;
+  transform: translate3d(5px, -4px, 14px) rotateZ(11deg) rotateY(14deg) rotateX(6deg);
+  transition-duration: 240ms;
+}
+
+.partner-bump-stage[data-phase="approaching"] .partner-bump-phone.is-peer {
+  animation: none;
+  transform: translate3d(-5px, -4px, 14px) rotateZ(-11deg) rotateY(-14deg) rotateX(6deg);
+  transition-duration: 240ms;
+}
+
+/* Stage 2: Top-edge kiss + pearlescent radial wave + micro-rebound (260–680ms) */
+.partner-bump-stage[data-phase="kiss_glow"] .partner-bump-phone.is-self {
+  animation: partner-bump-self-rebound 420ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.partner-bump-stage[data-phase="kiss_glow"] .partner-bump-phone.is-peer {
+  animation: partner-bump-peer-rebound 420ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.partner-bump-stage[data-phase="kiss_glow"] .partner-bump-glow-core {
+  animation: partner-bump-core-burst 420ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.partner-bump-stage[data-phase="kiss_glow"] .partner-bump-glow-bloom {
+  animation: partner-bump-bloom-wave 480ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.partner-bump-stage[data-phase="kiss_glow"] .partner-bump-ripple-ring {
+  animation: partner-bump-ripple 520ms cubic-bezier(0.12, 0.9, 0.25, 1) forwards;
+}
+
+.partner-bump-stage[data-phase="kiss_glow"] .partner-bump-ripple-ring.is-outer {
+  animation-delay: 75ms;
+}
+
+.partner-bump-stage[data-phase="kiss_glow"] .partner-bump-screen-wash {
+  animation: partner-bump-screen-wash-sweep 460ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Stage 3: Contact card glides and settles into receiving phone (680–1050ms) */
+.partner-bump-stage[data-phase="card_transfer"] .partner-bump-phone.is-self {
+  animation: none;
+  transform: translate3d(-8px, 2px, 0) rotateZ(-3deg) rotateY(5deg);
+}
+
+.partner-bump-stage[data-phase="card_transfer"] .partner-bump-phone.is-peer {
+  animation: none;
+  transform: translate3d(8px, 2px, 0) rotateZ(3deg) rotateY(-5deg);
+}
+
+.partner-bump-stage[data-phase="card_transfer"] .partner-bump-transfer-pill {
+  animation: partner-bump-card-glide 360ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.partner-bump-stage[data-phase="card_transfer"] .partner-bump-phone.is-peer .partner-bump-card {
+  animation: partner-bump-card-land 360ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+/* Connected gentle breathing state */
+.partner-bump-stage[data-phase="connected"] .partner-bump-phone.is-self {
+  animation: none;
+  transform: translate3d(-6px, 2px, 0) rotateZ(-2.5deg) rotateY(4deg);
+}
+
+.partner-bump-stage[data-phase="connected"] .partner-bump-phone.is-peer {
+  animation: partner-bump-connected-breath 2.8s ease-in-out infinite;
+}
+
+.partner-bump-stage[data-phase="connected"] .partner-bump-glow-bloom {
+  opacity: 0.42;
+  transform: scale3d(0.76, 0.76, 1);
+  transition: opacity 0.4s ease, transform 0.4s ease;
+}
+
+/* Footer status + replay control */
+.partner-bump-footer {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.partner-bump-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+  font-size: calc(11.5px * var(--ts, 1));
+  color: var(--muted);
+}
+
+.partner-bump-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--primary);
+  opacity: 0.78;
+}
+
+.partner-bump-stage[data-phase="connected"] .partner-bump-status-dot {
+  background: var(--mint-text);
+  opacity: 1;
+}
+
+.partner-bump-replay-btn {
+  appearance: none;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 26px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line-pink);
+  background: var(--surface);
+  color: var(--accent-text);
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.partner-bump-replay-btn:hover {
+  background: var(--accent-soft);
+  border-color: var(--primary);
+}
+
+.partner-bump-replay-btn:focus-visible {
+  outline: 2px solid var(--ring-focus);
+  outline-offset: 2px;
+}
+
+/* Pure GPU keyframes (strictly transform + opacity) */
+@keyframes partner-bump-idle-float {
+  0%, 100% {
+    transform: translate3d(16px, 2px, 0) rotateZ(7deg) rotateY(-10deg);
+  }
+  50% {
+    transform: translate3d(13px, -3px, 4px) rotateZ(5deg) rotateY(-7deg);
+  }
+}
+
+@keyframes partner-bump-self-rebound {
+  0% {
+    transform: translate3d(7px, -5px, 16px) rotateZ(12deg) rotateY(15deg);
+  }
+  42% {
+    transform: translate3d(-4px, 0, 6px) rotateZ(1deg) rotateY(8deg);
+  }
+  100% {
+    transform: translate3d(-7px, 2px, 0) rotateZ(-2.5deg) rotateY(5deg);
+  }
+}
+
+@keyframes partner-bump-peer-rebound {
+  0% {
+    transform: translate3d(-7px, -5px, 16px) rotateZ(-12deg) rotateY(-15deg);
+  }
+  42% {
+    transform: translate3d(4px, 0, 6px) rotateZ(-1deg) rotateY(-8deg);
+  }
+  100% {
+    transform: translate3d(7px, 2px, 0) rotateZ(2.5deg) rotateY(-5deg);
+  }
+}
+
+@keyframes partner-bump-core-burst {
+  0% {
+    opacity: 0;
+    transform: scale3d(0.22, 0.22, 1);
+  }
+  28% {
+    opacity: 1;
+    transform: scale3d(0.95, 0.95, 1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale3d(1.32, 1.32, 1);
+  }
+}
+
+@keyframes partner-bump-bloom-wave {
+  0% {
+    opacity: 0;
+    transform: scale3d(0.3, 0.3, 1);
+  }
+  36% {
+    opacity: 0.92;
+    transform: scale3d(1.08, 1.08, 1);
+  }
+  100% {
+    opacity: 0.16;
+    transform: scale3d(1.42, 1.42, 1);
+  }
+}
+
+@keyframes partner-bump-ripple {
+  0% {
+    opacity: 0.9;
+    transform: scale3d(0.24, 0.24, 1);
+  }
+  100% {
+    opacity: 0;
+    transform: scale3d(1.48, 1.48, 1);
+  }
+}
+
+@keyframes partner-bump-screen-wash-sweep {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -14px, 0) scale3d(0.75, 0.75, 1);
+  }
+  34% {
+    opacity: 0.92;
+    transform: translate3d(0, 12px, 0) scale3d(1.08, 1.08, 1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, 44px, 0) scale3d(1.18, 1.18, 1);
+  }
+}
+
+@keyframes partner-bump-card-glide {
+  0% {
+    opacity: 0;
+    transform: translate3d(-86%, -50%, 0) scale3d(0.72, 0.72, 1);
+  }
+  42% {
+    opacity: 1;
+    transform: translate3d(-50%, -62%, 0) scale3d(1.04, 1.04, 1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(-12%, -50%, 0) scale3d(0.86, 0.86, 1);
+  }
+}
+
+@keyframes partner-bump-card-land {
+  0% {
+    opacity: 0.45;
+    transform: translate3d(0, -10px, 0) scale3d(0.9, 0.9, 1);
+  }
+  65% {
+    opacity: 1;
+    transform: translate3d(0, 1px, 0) scale3d(1.03, 1.03, 1);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale3d(1, 1, 1);
+  }
+}
+
+@keyframes partner-bump-connected-breath {
+  0%, 100% {
+    transform: translate3d(6px, 2px, 0) rotateZ(2.5deg) rotateY(-4deg);
+  }
+  50% {
+    transform: translate3d(6px, -1px, 2px) rotateZ(2deg) rotateY(-3deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .partner-bump-phone,
+  .partner-bump-glow-core,
+  .partner-bump-glow-bloom,
+  .partner-bump-ripple-ring,
+  .partner-bump-screen-wash,
+  .partner-bump-transfer-pill,
+  .partner-bump-card {
+    animation: none !important;
+    transition: opacity 0.12s linear !important;
+  }
+
+  .partner-bump-stage[data-phase="approaching"] .partner-bump-phone.is-self,
+  .partner-bump-stage[data-phase="kiss_glow"] .partner-bump-phone.is-self,
+  .partner-bump-stage[data-phase="card_transfer"] .partner-bump-phone.is-self,
+  .partner-bump-stage[data-phase="connected"] .partner-bump-phone.is-self {
+    transform: translate3d(-6px, 2px, 0);
+  }
+
+  .partner-bump-stage[data-phase="approaching"] .partner-bump-phone.is-peer,
+  .partner-bump-stage[data-phase="kiss_glow"] .partner-bump-phone.is-peer,
+  .partner-bump-stage[data-phase="card_transfer"] .partner-bump-phone.is-peer,
+  .partner-bump-stage[data-phase="connected"] .partner-bump-phone.is-peer {
+    transform: translate3d(6px, 2px, 0);
+  }
+}
