@@ -484,7 +484,7 @@ export function buildBuiltinTools(computerActTool: ToolDef): ToolDef[] {
     { name: "cancel_reminder", description: "取消一条提醒。", input_schema: OBJ({ id: S() }, ["id"]) },
     {
       name: "remember_about_user",
-      description: "向云端记忆网写入用户长期偏好、习惯、规则或项目事实（传 `topic_key` 同主题原地演进）。",
+      description: "向统一记忆系统写入偏好、习惯、规则、项目决策或备忘（自动去重与 ADD/UPDATE/MERGE 整合；传 `topic_key` 可同主题原地演进，置顶条目进入常驻核心）。",
       input_schema: OBJ({
         fact: S("精炼事实句"),
         summary: S("可选短标题（16 字内）"),
@@ -519,7 +519,7 @@ export function buildBuiltinTools(computerActTool: ToolDef): ToolDef[] {
     },
     {
       name: "recall_memories",
-      description: "用云端记忆网按话题检索偏好、约定与多跳联想。",
+      description: "在统一记忆（含随手备忘与长期记忆）中执行 FTS5 混合检索与关联召回。",
       input_schema: OBJ({
         query: S(),
         limit: N("默认 8"),

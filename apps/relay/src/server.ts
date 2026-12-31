@@ -139,6 +139,8 @@ import { joinLanding, notFoundLanding, pairLanding, type LandingPage } from "./l
 import { Assistant, type AssistantOptions } from "./assistant/assistant.ts";
 import { handleAssistantMessagesHttp, handleAssistantQueueHttp, handleAssistantStopHttp } from "./assistant/queueHttp.ts";
 import { handleAssistantMemoHttp } from "./assistant/memoHttp.ts";
+import { handleUnifiedMemoryHttp } from "./assistant/unifiedMemoryHttp.ts";
+import { UnifiedMemoryService } from "./assistant/unifiedMemoryService.ts";
 import { normalizeBusyMessageMode } from "./assistant/turnMailbox.ts";
 import {
   ASSISTANT_ATTACHMENT_ID_RE,
@@ -674,6 +676,7 @@ export class Relay {
   private readonly workspace: ReturnType<Store["workspace"]>;
   readonly memoryMesh: ReturnType<Store["memoryMesh"]>;
   readonly memoStore: ReturnType<Store["memoStore"]>;
+  readonly unifiedMemory: UnifiedMemoryService;
   readonly turnMailbox: ReturnType<Store["turnMailbox"]>;
   readonly tea: TeaStore;
   readonly official: OfficialServerController; private tenantGuard!: TenantAccessGuard;
@@ -773,6 +776,7 @@ export class Relay {
     this.workspace = this.store.workspace(sealer);
     this.memoryMesh = this.store.memoryMesh(sealer);
     this.memoStore = this.store.memoStore();
+    this.unifiedMemory = new UnifiedMemoryService({ memoryMesh: this.memoryMesh, memoStore: this.memoStore, autoMigrateLegacyMemos: true });
     this.turnMailbox = this.store.turnMailbox(sealer);
     this.connectorTester = new ConnectorTester(opts.connectorProbe ? { probe: opts.connectorProbe } : {});
     this.assistantAttachments = new AssistantAttachmentStore({
@@ -815,7 +819,7 @@ export class Relay {
     if (this.eff.view.edited) for (const w of this.eff.view.warnings) this.log(`config: ${w}`);
     this.ownerActivity = new OwnerActivityTracker({ getOnlineViewers: () => this.devices().filter((d) => d.kind === "viewer" && d.online) });
     this.assistant = new Assistant({
-      store: this.store, sealer, workspace: this.workspace, memoryMesh: this.memoryMesh, memoStore: this.memoStore, turnMailbox: this.turnMailbox,
+      store: this.store, sealer, workspace: this.workspace, memoryMesh: this.memoryMesh, memoStore: this.memoStore, unifiedMemory: this.unifiedMemory, turnMailbox: this.turnMailbox,
       attachments: this.assistantAttachments, ownerActivity: this.ownerActivity,
       getTeaSourceSummary: () => this.getTeaSourceSummary(), pluginRuntime: this.assistantPluginRuntime,
       pluginConfigViews: () => this.config.getPluginConfigViews(), webSearch: () => this.config.webSearch().effective,
@@ -1436,6 +1440,7 @@ export class Relay {
     this.wecomBridge?.close();
     void this.sideAssistant.close().catch(() => undefined);
     this.assistant.close();
+    this.unifiedMemory.close();
     endAllCalls();
     for (const s of this.notifySubs) s.ws.terminate();
     this.notifySubs.clear();
@@ -2980,6 +2985,7 @@ export class Relay {
       return;
     }
     if (path === "/v1/assistant/memos" || path.startsWith("/v1/assistant/memos/")) { await handleAssistantMemoHttp({ req, res, path, by: auth === "admin" ? "admin" : auth.name, memoStore: this.memoStore, recheckViewer, readJson, sendJson, sendError, broadcastRevision: (revision, by) => this.toViewers({ type: "assistant_memories", revision, by }) }); return; }
+    if (path === "/v1/assistant/memories/unified" || path.startsWith("/v1/assistant/memories/unified/")) { await handleUnifiedMemoryHttp({ req, res, path, by: auth === "admin" ? "admin" : auth.name, unifiedMemory: this.unifiedMemory, recheckViewer, readJson, sendJson, sendError, broadcastRevision: (revision, by) => this.toViewers({ type: "assistant_memories", revision, by }) }); return; }
     if (path === "/v1/assistant/memories" || path.startsWith("/v1/assistant/memories/")) {
       await this.handleAssistantMemories(req, res, path, auth);
       return;

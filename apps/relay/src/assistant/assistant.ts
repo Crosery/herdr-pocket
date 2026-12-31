@@ -200,6 +200,8 @@ import type { WebSearchConfig } from "./websearch.ts";
 import type { WorkspaceStore } from "./workspace.ts";
 import type { MemoryMeshStore } from "./memoryStore.ts";
 import type { AssistantMemoStore } from "./memoStore.ts";
+import { blendFtsRecallHits, writeOrMergeAssistantMemory } from "./unifiedMemoryBridge.ts";
+import { UnifiedMemoryService } from "./unifiedMemoryService.ts";
 import { MemoryDistiller, isOwnerMemoryItem } from "./memoryDistiller.ts";
 import { emptyReflection, reflectOwnerEvidence, type ReflectionContext, type ReflectionResult } from "./memoryReflection.ts";
 import { DEFAULT_BUSY_MESSAGE_MODE, MAILBOX_MAX_TEXT_CHARS, MailboxError, SETTING_BUSY_MESSAGE_MODE, buildUserChatItem, createQueuedUserItem, normalizeBusyMessageMode, type MailboxChannel, type MailboxEntry, type TurnMailbox } from "./turnMailbox.ts";
@@ -432,6 +434,7 @@ export interface AssistantOptions {
   /** Cloud SQLite associative memory mesh & verbatim phone memo stores. */
   memoryMesh?: MemoryMeshStore;
   memoStore?: AssistantMemoStore;
+  unifiedMemory?: UnifiedMemoryService;
   turnMailbox?: TurnMailbox;
   turnSlots?: TurnSlots;
   busyMessageMode?: AssistantBusyMessageMode;
@@ -775,6 +778,8 @@ export class Assistant {
   private workspace?: WorkspaceStore;
   private memoryMesh: MemoryMeshStore;
   private memoStore: AssistantMemoStore;
+  readonly unifiedMemory: UnifiedMemoryService;
+  private readonly ownsUnifiedMemory: boolean;
   private readonly memoryDistiller: MemoryDistiller;
   private attachments?: AssistantAttachmentStore;
   private pluginRuntime?: AssistantPluginRuntime;
@@ -915,6 +920,11 @@ export class Assistant {
       store: this.store, sealer: opts.sealer, mailbox: this.turnMailbox, now: () => this.now(),
       getSubagentLlm: () => this.subLlm ?? this.llm,
       onMailboxWake: () => { if (!this.closed && !this.busy && !this.activeForegroundTurn) this.drainMailbox("main"); },
+    });
+    this.ownsUnifiedMemory = !opts.unifiedMemory;
+    this.unifiedMemory = opts.unifiedMemory ?? new UnifiedMemoryService({
+      memoryMesh: this.memoryMesh, memoStore: this.memoStore, structuredMemory: this.fiveLayer.structuredMemory,
+      now: () => this.now(), autoMigrateLegacyMemos: false,
     });
     const owner = { host: this.host, items: () => this.items, memoStore: this.memoStore };
     this.projectBots = new ProjectBotRuntime({
@@ -1760,6 +1770,7 @@ export class Assistant {
     this.closed = true;
     this.wakeQueueMgr.cancelAll();
     this.memoryDistiller.close();
+    if (this.ownsUnifiedMemory) this.unifiedMemory.close();
     this.turnSlots.close();
     for (const entry of this.activeGoals.values()) {
       entry.abort.abort();
@@ -1920,23 +1931,17 @@ export class Assistant {
           .map((targetId) => ({ targetId: targetId.trim(), relation: "related" as const }))
       : undefined;
     const authority = extra.authority ?? "assistant";
-    const { node, edges, stats, replaced } = this.memoryMesh.create(
+    const { node, edges, stats, replaced } = writeOrMergeAssistantMemory(
+      this.memoryMesh,
       {
-        fact,
-        ...(summary ? { summary } : {}),
-        ...(category ? { category } : {}),
-        ...(extra.tags?.length ? { tags: extra.tags } : {}),
-        ...(extra.temporalKind ? { temporalKind: extra.temporalKind } : {}),
-        authority,
-        ...(extra.pinned !== undefined ? { pinned: extra.pinned } : {}),
-        ...(extra.sourceQuote ? { sourceQuote: extra.sourceQuote } : {}),
-        ...(extra.topicKey ? { topicKey: extra.topicKey } : {}),
-        ...(extra.sources?.length ? { sources: extra.sources } : {}),
-        ...(extra.linkedTaskIds?.length ? { linkedTaskIds: extra.linkedTaskIds } : {}),
-        ...(extra.evolutionReason ? { evolutionReason: extra.evolutionReason } : {}),
-        ...(linkTo?.length ? { linkTo } : {}),
+        fact, ...(summary ? { summary } : {}), ...(category ? { category } : {}),
+        ...(extra.tags?.length ? { tags: extra.tags } : {}), ...(extra.temporalKind ? { temporalKind: extra.temporalKind } : {}),
+        authority, ...(extra.pinned !== undefined ? { pinned: extra.pinned } : {}),
+        ...(extra.sourceQuote ? { sourceQuote: extra.sourceQuote } : {}), ...(extra.topicKey ? { topicKey: extra.topicKey } : {}),
+        ...(extra.sources?.length ? { sources: extra.sources } : {}), ...(extra.linkedTaskIds?.length ? { linkedTaskIds: extra.linkedTaskIds } : {}),
+        ...(extra.evolutionReason ? { evolutionReason: extra.evolutionReason } : {}), ...(linkTo?.length ? { linkTo } : {}),
       },
-      { nowMs: this.now(), defaultAuthority: authority, explicitRemember: extra.explicitRemember, reconcileSemantic: extra.reconcileSemantic },
+      { nowMs: this.now(), explicitRemember: extra.explicitRemember, reconcileSemantic: extra.reconcileSemantic },
     );
     if (node.linkedTaskIds?.length) {
       for (const tid of node.linkedTaskIds) this.linkTaskToMemory(tid, node.id);
@@ -2083,7 +2088,7 @@ export class Assistant {
 
   private buildUserMemoryPrompt(currentQuery: string, recordRecall: boolean, occasion?: string, scopes?: readonly string[], seenMemoVersions?: Map<string, number>): { block: string; stableCoreBlock: string; dynamicRecalledBlock: string; memoryContext: TurnMemoryContext } {
     const built = buildSplitUserMemoryPrompt({
-      memoryMesh: this.memoryMesh, nowMs: this.now(), currentQuery, recordRecall, occasion, cachedCore: this.coreMemoryPromptCache, scopes, structuredMemory: this.fiveLayer.structuredMemory,
+      memoryMesh: this.memoryMesh, unifiedMemory: this.unifiedMemory, nowMs: this.now(), currentQuery, recordRecall, occasion, cachedCore: this.coreMemoryPromptCache, scopes, structuredMemory: this.fiveLayer.structuredMemory,
       onTelemetry: (data) => { this.event({ kind: "assistant.memory", level: "info", msg: "memory prompt injection", data }); },
     });
     this.coreMemoryPromptCache = built.nextCache;
@@ -6275,6 +6280,9 @@ export class Assistant {
           if (filterTaskId && !h.node.linkedTaskIds?.includes(filterTaskId) && !h.node.sources?.some((s) => s.taskId === filterTaskId)) return false;
           return true;
         }).slice(0, limit);
+        if (!filterSourceKind && !filterTaskId) {
+          blendFtsRecallHits(this.unifiedMemory, filteredHits, { query, limit, scopes: turnScopes, nowMs: this.now() });
+        }
         const isExternalGroup = turn.origin?.chatType === "group" && turn.origin?.channel !== "app";
         const memoRecalled = !filterSourceKind && !filterTaskId ? recallAuthorizedMemosForTurn({ memoStore: this.memoStore, query, scopes: turnScopes, assistantId: "main", isExternalGroup, nowMs: this.now(), limit, seenMemoVersions: turn.seenMemoVersions }) : { lines: [], entries: [] };
         turn.outreach?.observe(filteredHits[0]?.node.fact ?? memoRecalled.firstFact);

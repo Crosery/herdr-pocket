@@ -329,6 +329,25 @@ export class AssistantMemoStore {
     return row ? rowToRecord(row) : null;
   }
 
+  /** Looks up the active verbatim memo bound 1:1 to a unified cloud memory node. */
+  findByLinkedMemoryNodeId(memoryNodeId: string): AssistantMemoRecord | null {
+    const cleanId = memoryNodeId.trim();
+    if (!cleanId) return null;
+    const row = this.db
+      .prepare("SELECT * FROM assistant_memos WHERE linked_memory_node_id = ? AND deleted_at IS NULL ORDER BY updated_at DESC LIMIT 1")
+      .get(cleanId) as RawMemoRow | undefined;
+    return row ? rowToRecord(row) : null;
+  }
+
+  /** Binds or clears the 1:1 link between a verbatim memo and its canonical unified memory node. */
+  setLinkedMemoryNodeId(memoId: string, memoryNodeId: string | null): void {
+    const cleanMemoId = memoId.trim();
+    if (!cleanMemoId) return;
+    this.db
+      .prepare("UPDATE assistant_memos SET linked_memory_node_id = ? WHERE id = ?")
+      .run(memoryNodeId?.trim() || null, cleanMemoId);
+  }
+
   list(filter?: { assistantId?: string; assistantGenerationUid?: string | null; includeAllGenerations?: boolean; includeDeleted?: boolean; deletedOnly?: boolean; q?: string }): AssistantMemoListResponse {
     const cleanAssistant = filter?.assistantId?.trim() || undefined;
     let targetGen: string | null | undefined;

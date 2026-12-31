@@ -10,11 +10,13 @@
  *   on casual chat, preserving it on `call` & ops queries, and injecting a timestamp-free
  *   todo snapshot on explicit todo queries).
  */
-import type {
-  AssistantMemoryNode,
-  AssistantMemorySearchHit,
-  AssistantMemorySource,
-  AssistantMemorySourceKind,
+import {
+  UNIFIED_MEMORY_CORE_TOKEN_BUDGET,
+  estimateMemoryTokens,
+  type AssistantMemoryNode,
+  type AssistantMemorySearchHit,
+  type AssistantMemorySource,
+  type AssistantMemorySourceKind,
 } from "@herdr-pocket/protocol";
 import {
   CORE_MEMORY_BLOCK_LABELS,
@@ -26,6 +28,7 @@ import { memoryScope, isSilentMemoryRule } from "./memoryMetadata.ts";
 import { fitMemoryLines, memoryFactKey, STATIC_MEMORY_BYTES, TURN_MEMORY_BYTES } from "./memoryPromptPolicy.ts";
 import type { StructuredMemoryStore } from "./structuredMemory.ts";
 import type { MemoryMeshStore } from "./memoryStore.ts";
+import type { UnifiedMemoryService } from "./unifiedMemoryService.ts";
 import { systemPrompt, type Occasion } from "./prompts.ts";
 import { clip, oneLine } from "./speech.ts";
 
@@ -417,6 +420,8 @@ export function buildSplitUserMemoryPrompt(opts: {
   cachedCore?: CoreMemoryCacheEntry;
   scopes?: readonly string[];
   structuredMemory?: StructuredMemoryStore;
+  unifiedMemory?: UnifiedMemoryService;
+  coreTokenBudget?: number;
   onTelemetry: (data: Record<string, unknown>) => void;
 }): {
   block: string;
@@ -469,17 +474,21 @@ export function buildSplitUserMemoryPrompt(opts: {
   const coreHeaders = ["# 关于你我记着的事", ...Object.values(CORE_MEMORY_BLOCK_LABELS).map(l => "【"+l+"】"), boundaryLine];
   const projectHeading = "当前项目与会话：";
   const recallHeading = "当前话题联想到的记忆：";
-  const within = (budget:number, headers:string[]) => {
+  const within = (budget: number, headers: string[], tokenBudget?: number) => {
     let left = Math.max(0, budget - Buffer.byteLength(headers.join("\n")));
+    let tokensLeft = tokenBudget !== undefined ? Math.max(0, tokenBudget) : Number.POSITIVE_INFINITY;
     return (node: AssistantMemoryNode) => {
       const bytes = Buffer.byteLength(formatNodeLine(node, undefined, false)) + 1;
-      if (bytes > left) return false;
+      const tokens = estimateMemoryTokens(node.fact);
+      if (bytes > left || tokens > tokensLeft) return false;
       left -= bytes;
+      tokensLeft -= tokens;
       return true;
     };
   };
-  const fitCore = within(STATIC_MEMORY_BYTES - structuredReserveBytes, coreHeaders);
-  const fitDynamic = within(TURN_MEMORY_BYTES, [projectHeading,recallHeading,boundaryLine]);
+  const coreTokenBudget = opts.coreTokenBudget ?? opts.unifiedMemory?.tokenBudget ?? UNIFIED_MEMORY_CORE_TOKEN_BUDGET;
+  const fitCore = within(STATIC_MEMORY_BYTES - structuredReserveBytes, coreHeaders, coreTokenBudget);
+  const fitDynamic = within(TURN_MEMORY_BYTES, [projectHeading, recallHeading, boundaryLine]);
 
   const rev = listed.stats.revision;
   const hasGlobalScope = scopes.includes("global");
@@ -599,6 +608,28 @@ export function buildSplitUserMemoryPrompt(opts: {
         }).hits
       : [];
   const recalled = rerankHitsWithRRF(filterRelevantMemoryPromptHits(query, rawRecalled)).filter((h) => !isExpiredSingleDayFact(h.node));
+  if (query && opts.unifiedMemory) {
+    const ftsHits = opts.unifiedMemory.search(
+      { query, limit: PROMPT_RECALLED_MEMORY_BUDGET, recordRecall: false },
+      { scopes, nowMs },
+    ).hits;
+    const seenRecalledIds = new Set(recalled.map((h) => h.node.id));
+    for (const item of ftsHits) {
+      if (!item.node || seenRecalledIds.has(item.node.id) || isExpiredSingleDayFact(item.node)) continue;
+      seenRecalledIds.add(item.node.id);
+      recalled.push({
+        node: item.node,
+        score: item.matchScore ?? 0.5,
+        lexicalScore: item.matchScore ?? 0.5,
+        graphScore: 0,
+        recencyScore: 0.5,
+        hop: 0,
+        viaNodeIds: [],
+        viaEdgeIds: [],
+        matchedTerms: item.matchedTerms ?? [query],
+      });
+    }
+  }
   const projectNodes = activeNodes.filter(n => memoryScope(n) !== "global" && n.validity !== "disputed" && n.validity !== "needs_review");
   const ranked = new Map(recalled.map((h, index) => [h.node.id, index]));
   projectNodes.sort((a, b) => Number(b.pinned) - Number(a.pinned) ||
