@@ -607,7 +607,7 @@ test("logs: phones and computers upload, tokens never stored, filters and follow
   const page = await api("/admin");
   assert.equal(page.status, 200);
   assert.match(page.type, /text\/html/);
-  assert.match(page.raw, /Herdr Pocket 控制台/);
+  assert.match(page.raw, /Atmamis 控制台/);
   const inlineBoot = /<script>\s*([\s\S]*?)<\/script>/.exec(page.raw);
   assert.ok(inlineBoot?.[1], "expected inline theme boot script in /admin html");
   new vm.Script(inlineBoot[1]);
