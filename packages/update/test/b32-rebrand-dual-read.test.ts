@@ -32,7 +32,7 @@ import {
   update,
 } from "../src/index.ts";
 import { planCarriedReleaseAssets, renderLatestDownloadsMarkdown } from "../../../scripts/sync-carried-release-assets.mjs";
-import { parseReleaseManifest } from "@herdr-pocket/protocol";
+import { parseReleaseManifest, resolvePreferredAssetFileName } from "@herdr-pocket/protocol";
 
 function sha256File(filePath: string): string {
   return createHash("sha256").update(readFileSync(filePath)).digest("hex");
@@ -417,11 +417,14 @@ describe("b32 dual-read env variables, service candidates, and release assets", 
       assert.equal(rawJson.channels["android-arm64"].fileName, "atmamis-0.3.46-beta.32-android-arm64.apk");
       assert.equal(rawJson.channels["android-arm64"].atmamisFileName, undefined);
 
-      // New >= beta.32 client promotes atmamisFileName into entry.fileName
+      // New adaptive client preserves wire fileName without in-place mutation and prefers canonical via resolvePreferredAssetFileName
       const parsed = parseReleaseManifest(rawText);
-      assert.equal(parsed?.channels["macos-arm64"]?.fileName, "atmamis-0.3.46-beta.32-macos-arm64.dmg");
+      assert.equal(parsed?.channels["macos-arm64"]?.fileName, "herdr-pocket-0.3.46-beta.32-macos-arm64.dmg");
+      assert.equal(parsed?.channels["macos-arm64"]?.atmamisFileName, "atmamis-0.3.46-beta.32-macos-arm64.dmg");
       assert.equal(parsed?.channels["macos-arm64"]?.legacyFileName, "herdr-pocket-0.3.46-beta.32-macos-arm64.dmg");
+      assert.equal(resolvePreferredAssetFileName(parsed!.channels["macos-arm64"]!), "atmamis-0.3.46-beta.32-macos-arm64.dmg");
       assert.equal(parsed?.channels["android-arm64"]?.fileName, "atmamis-0.3.46-beta.32-android-arm64.apk");
+      assert.equal(resolvePreferredAssetFileName(parsed!.channels["android-arm64"]!), "atmamis-0.3.46-beta.32-android-arm64.apk");
 
       // Release notes download table displays canonical atmamis-* filenames
       const md = renderLatestDownloadsMarkdown({

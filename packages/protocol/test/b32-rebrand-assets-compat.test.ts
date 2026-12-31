@@ -33,6 +33,7 @@ import {
   releaseAssetNameForChannel,
   releaseFromSums,
   releaseRepoCandidates,
+  resolvePreferredAssetFileName,
   type ReleaseChannelId,
 } from "../src/index.ts";
 
@@ -155,10 +156,17 @@ describe("b32 dual-read release asset contracts (atmamis-* + legacy herdr-pocket
         version: "0.3.46-beta.31",
       });
     }
-    assert.equal(channelFromAssetName("evil-0.3.46.tar.gz"), null);
+    assert.deepEqual(channelFromAssetName("nova-orbit-0.3.46.tar.gz"), {
+      channel: "bundle",
+      version: "0.3.46",
+    });
+    assert.equal(channelFromAssetName("../atmamis-0.3.46.tar.gz"), null);
+    assert.equal(channelFromAssetName("UPPER-0.3.46.tar.gz"), null);
+    assert.equal(channelFromAssetName("bad_slug-0.3.46.tar.gz"), null);
+    assert.equal(channelFromAssetName("atmamis-0.3.46.exe"), null);
   });
 
-  test("parseReleaseManifest accepts mixed atmamis-* and carried-forward herdr-pocket-* entries and rejects invalid prefixes", () => {
+  test("parseReleaseManifest accepts mixed atmamis-*, carried-forward herdr-pocket-*, and adaptive slugs while rejecting invalid filenames", () => {
     const raw = JSON.stringify({
       schema: 1,
       releaseVersion: "0.3.46-beta.32",
@@ -166,7 +174,7 @@ describe("b32 dual-read release asset contracts (atmamis-* + legacy herdr-pocket
       channels: {
         bundle: { version: "0.3.46-beta.32", tag: "v0.3.46-beta.32", fileName: "atmamis-0.3.46-beta.32.tar.gz", sha256: SHA_A },
         "android-arm64": { version: "0.3.46-beta.31", tag: "v0.3.46-beta.31", fileName: "herdr-pocket-0.3.46-beta.31-android-arm64.apk", sha256: SHA_B },
-        "macos-arm64": { version: "0.3.46-beta.32", tag: "v0.3.46-beta.32", fileName: "bogus-0.3.46-beta.32-macos-arm64.dmg", sha256: SHA_A },
+        "macos-arm64": { version: "0.3.46-beta.32", tag: "v0.3.46-beta.32", fileName: "BAD_SLUG-0.3.46-beta.32-macos-arm64.dmg", sha256: SHA_A },
         "linux-x64-deb": { version: "0.3.46-beta.32", tag: "v0.3.46-beta.32", fileName: "../atmamis-0.3.46-beta.32-linux-x64.deb", sha256: SHA_A },
       },
     });
@@ -253,7 +261,7 @@ describe("b32 dual-read release asset contracts (atmamis-* + legacy herdr-pocket
     assert.equal(pickedCarried?.version, "0.3.46-beta.31");
   });
 
-  test("parseReleaseManifest promotes transition atmamisFileName while preserving <= beta.31 legacy fileName compatibility", () => {
+  test("parseReleaseManifest preserves wire fileName without in-place mutation while resolvePreferredAssetFileName selects transition atmamisFileName", () => {
     const raw = JSON.stringify({
       schema: 1,
       releaseVersion: "0.3.46-beta.32",
@@ -277,12 +285,15 @@ describe("b32 dual-read release asset contracts (atmamis-* + legacy herdr-pocket
     });
     const parsed = parseReleaseManifest(raw);
     assert.ok(parsed);
-    assert.equal(parsed.channels["macos-arm64"]?.fileName, "atmamis-0.3.46-beta.32-macos-arm64.dmg");
+    assert.equal(parsed.channels["macos-arm64"]?.fileName, "herdr-pocket-0.3.46-beta.32-macos-arm64.dmg");
+    assert.equal(parsed.channels["macos-arm64"]?.atmamisFileName, "atmamis-0.3.46-beta.32-macos-arm64.dmg");
     assert.equal(parsed.channels["macos-arm64"]?.legacyFileName, "herdr-pocket-0.3.46-beta.32-macos-arm64.dmg");
+    assert.equal(resolvePreferredAssetFileName(parsed.channels["macos-arm64"]!), "atmamis-0.3.46-beta.32-macos-arm64.dmg");
     assert.equal(
       parsed.channels.bundle?.fileName,
       "herdr-pocket-0.3.46-beta.32.tar.gz",
       "unsafe traversal atmamisFileName must be ignored",
     );
+    assert.equal(resolvePreferredAssetFileName(parsed.channels.bundle!), "herdr-pocket-0.3.46-beta.32.tar.gz");
   });
 });

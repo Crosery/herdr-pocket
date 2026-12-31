@@ -56,7 +56,9 @@ import {
   parseReleaseManifest,
   parseVersion,
   releaseFromSums,
+  resolveAssetFileNameCandidates,
   resolveChannelFromManifest,
+  resolvePreferredAssetFileName,
   sourceLabel,
   sourceUrl,
   updateChannelFromEnv,
@@ -374,13 +376,17 @@ async function latestFromManifest(url: string, signal?: AbortSignal): Promise<Re
   const version = assertValidReleaseVersion(entry.version, "manifest bundle version");
   const tag = entry.tag || `v${version}`;
   const file = (t: string, name: string) => `https://github.com/${repo()}/releases/download/${t}/${name}`;
+  const bundleAssets = Object.fromEntries(
+    resolveAssetFileNameCandidates(entry).map((name) => [name, file(tag, name)]),
+  );
   return {
     version,
     tag,
     prerelease: isPrereleaseVersion(version),
     page: `https://github.com/${repo()}/releases/tag/${tag}`,
     assets: {
-      [entry.fileName]: file(tag, entry.fileName),
+      ...bundleAssets,
+      [resolvePreferredAssetFileName(entry)]: file(tag, resolvePreferredAssetFileName(entry)),
       [ASSETS.checksums]: file(tag, ASSETS.checksums),
       [ASSETS.manifest]: `https://github.com/${repo()}/releases/download/v${manifest.releaseVersion}/${ASSETS.manifest}`,
     },
@@ -1107,7 +1113,7 @@ export function sumFor(listing: string, name: string): string | undefined {
   const manifest = parseReleaseManifest(listing);
   if (manifest) {
     for (const entry of Object.values(manifest.channels)) {
-      if (entry && entry.fileName === name) return entry.sha256;
+      if (entry && resolveAssetFileNameCandidates(entry).includes(name)) return entry.sha256;
     }
   }
   for (const line of listing.split("\n")) {

@@ -9,17 +9,19 @@ import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "
 import { basename, join } from "node:path";
 import { parseArgs } from "node:util";
 
+const BRAND_SLUG = "[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?";
+const SEMVER = "\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?";
 const RULES = [
-  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-android-arm64\.apk$/, "android-arm64"],
-  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-ios-arm64\.ipa$/, "ios-arm64"],
-  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-harmonyos-arm64\.hap$/, "harmonyos-arm64"],
-  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-macos-arm64\.dmg$/, "macos-arm64"],
-  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-macos-x64\.dmg$/, "macos-x64"],
-  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-windows-x64-setup\.exe$/, "windows-x64-setup"],
-  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-windows-x64\.msi$/, "windows-x64-msi"],
-  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-linux-x64\.AppImage$/, "linux-x64-appimage"],
-  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-linux-x64\.deb$/, "linux-x64-deb"],
-  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\.tar\.gz$/, "bundle"],
+  [new RegExp(`^${BRAND_SLUG}-(${SEMVER})-android-arm64\\.apk$`), "android-arm64"],
+  [new RegExp(`^${BRAND_SLUG}-(${SEMVER})-ios-arm64\\.ipa$`), "ios-arm64"],
+  [new RegExp(`^${BRAND_SLUG}-(${SEMVER})-harmonyos-arm64\\.hap$`), "harmonyos-arm64"],
+  [new RegExp(`^${BRAND_SLUG}-(${SEMVER})-macos-arm64\\.dmg$`), "macos-arm64"],
+  [new RegExp(`^${BRAND_SLUG}-(${SEMVER})-macos-x64\\.dmg$`), "macos-x64"],
+  [new RegExp(`^${BRAND_SLUG}-(${SEMVER})-windows-x64-setup\\.exe$`), "windows-x64-setup"],
+  [new RegExp(`^${BRAND_SLUG}-(${SEMVER})-windows-x64\\.msi$`), "windows-x64-msi"],
+  [new RegExp(`^${BRAND_SLUG}-(${SEMVER})-linux-x64\\.AppImage$`), "linux-x64-appimage"],
+  [new RegExp(`^${BRAND_SLUG}-(${SEMVER})-linux-x64\\.deb$`), "linux-x64-deb"],
+  [new RegExp(`^${BRAND_SLUG}-(${SEMVER})\\.tar\\.gz$`), "bundle"],
 ];
 
 function channelOf(name) {
@@ -91,7 +93,9 @@ if (values.dist && existsSync(values.dist)) {
     byChannel.set(info.channel, list);
   }
   for (const [channel, items] of byChannel.entries()) {
-    const canonical = items.find((i) => i.entry.startsWith("atmamis-"));
+    const canonical =
+      items.find((i) => i.entry.startsWith("atmamis-")) ??
+      items.find((i) => !i.entry.startsWith("herdr-pocket-"));
     const legacy = items.find(
       (i) =>
         i.entry.startsWith("herdr-pocket-") &&
@@ -104,16 +108,16 @@ if (values.dist && existsSync(values.dist)) {
       Boolean(prevEntry) &&
       prevEntry.version === primary.version &&
       prevEntry.sha256 === primary.sha256;
-    // When both canonical `atmamis-*` and byte-identical transition alias `herdr-pocket-*`
-    // exist in dist/, keep `fileName` as `herdr-pocket-*` so shipped <= v0.3.46-beta.31 clients
-    // (whose parser requires `herdr-pocket-*`) upgrade cleanly, and advertise `atmamisFileName`
-    // which >= beta.32 clients automatically promote into `entry.fileName`.
+    // When both a modern brand asset (e.g. `atmamis-*`) and a byte-identical legacy alias
+    // `herdr-pocket-*` exist in dist/, keep `fileName` as `herdr-pocket-*` so shipped
+    // <= v0.3.46-beta.31 clients parse all channels, and attach `canonicalFileName` / `atmamisFileName`.
     const pairedTransition = Boolean(canonical && legacy && canonical.sha256 === legacy.sha256 && canonical.version === legacy.version);
     channels[channel] = {
       version: primary.version,
       tag: isCarried ? (prevEntry.tag || `v${primary.version}`) : `v${primary.version}`,
       fileName: pairedTransition ? legacy.entry : primary.entry,
-      ...(pairedTransition ? { atmamisFileName: canonical.entry } : {}),
+      ...(pairedTransition ? { canonicalFileName: canonical.entry } : {}),
+      ...(pairedTransition && canonical.entry.startsWith("atmamis-") ? { atmamisFileName: canonical.entry } : {}),
       sha256: primary.sha256,
       size: primary.size,
       updatedAt: isCarried ? (prevEntry.updatedAt || nowIso) : nowIso,

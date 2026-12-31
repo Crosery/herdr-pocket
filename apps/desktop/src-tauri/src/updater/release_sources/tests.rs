@@ -187,3 +187,92 @@ fn versions_used_in_cef_and_app_paths_are_single_semver_segments() {
         assert!(!valid_path_version(invalid));
     }
 }
+
+#[test]
+fn adaptive_brand_slugs_accept_future_brands_and_reject_unsafe_inputs() {
+    for asset in [
+        "nova-orbit-1.2.3-macos-arm64.dmg",
+        "orbit2-1.2.3-beta.4-windows-x64-setup.exe",
+        "a-0.9.0-linux-x64.AppImage",
+        "atmamis-0.3.46-beta.32-macos-arm64.dmg",
+        "herdr-pocket-0.3.46-beta.32-macos-arm64.dmg",
+    ] {
+        assert!(is_valid_asset_name(asset), "should accept {asset}");
+    }
+    assert_eq!(
+        installer_version("nova-orbit-1.2.3-beta.7-macos-arm64.dmg"),
+        Some("1.2.3-beta.7")
+    );
+    assert!(
+        asset_brand_priority("atmamis-1.2.3-macos-arm64.dmg")
+            < asset_brand_priority("nova-orbit-1.2.3-macos-arm64.dmg")
+    );
+    assert!(
+        asset_brand_priority("nova-orbit-1.2.3-macos-arm64.dmg")
+            < asset_brand_priority("herdr-pocket-1.2.3-macos-arm64.dmg")
+    );
+
+    // Adaptive official repositories & Relay proxy route accept arbitrary safe future brand slugs
+    let future_asset = "nova-orbit-1.2.3-macos-arm64.dmg";
+    for url in [
+        format!("https://github.com/atmamis/atmamis/releases/download/v1.2.3/{future_asset}"),
+        format!("https://github.com/Crosery/herdr-pocket/releases/download/v1.2.3/{future_asset}"),
+        format!("https://github.com/Crosery/Atmamis/releases/download/v1.2.3/{future_asset}"),
+        format!("https://ghfast.top/https://github.com/atmamis/atmamis/releases/download/v1.2.3/{future_asset}"),
+        format!("https://pocket.example.com/v1/releases/download/v1.2.3/{future_asset}"),
+    ] {
+        assert!(for_version(&url, future_asset, "1.2.3"), "should allow {url}");
+    }
+
+    // Strict rejection of unsafe brand slugs, traversal, control chars, bad semver, unknown suffixes, and wrong repos/versions
+    for bad in [
+        "",
+        "../nova-orbit-1.2.3-macos-arm64.dmg",
+        "dir/nova-orbit-1.2.3-macos-arm64.dmg",
+        "nova\\orbit-1.2.3-macos-arm64.dmg",
+        "nova..orbit-1.2.3-macos-arm64.dmg",
+        "Nova-Orbit-1.2.3-macos-arm64.dmg",
+        "-nova-1.2.3-macos-arm64.dmg",
+        "nova--1.2.3-macos-arm64.dmg",
+        "nova_orbit-1.2.3-macos-arm64.dmg",
+        "nova orbit-1.2.3-macos-arm64.dmg",
+        "nova\n-1.2.3-macos-arm64.dmg",
+        "nova-orbit-1.2.3-macos-arm64.zip",
+        "nova-orbit-notsemver-macos-arm64.dmg",
+        "nova-orbit-1.2.3-beta..1-macos-arm64.dmg",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-1.2.3-macos-arm64.dmg",
+    ] {
+        assert!(!is_valid_asset_name(bad), "must reject {bad:?}");
+    }
+    assert!(!for_version(
+        &format!("https://github.com/evil/atmamis/releases/download/v1.2.3/{future_asset}"),
+        future_asset,
+        "1.2.3"
+    ));
+    assert!(!for_version(
+        &format!("https://pocket.example.com/v1/releases/download/v1.2.4/{future_asset}"),
+        future_asset,
+        "1.2.3"
+    ));
+
+    // select_preferred_release_asset picks future brand slug over legacy herdr-pocket-* when no atmamis-* exists
+    let future_gh = super::super::GithubReleaseAsset {
+        name: future_asset.into(),
+        size: 100,
+        browser_download_url: format!(
+            "https://github.com/atmamis/atmamis/releases/download/v1.2.3/{future_asset}"
+        ),
+        sha256: None,
+    };
+    let legacy_gh = super::super::GithubReleaseAsset {
+        name: "herdr-pocket-1.2.3-macos-arm64.dmg".into(),
+        size: 100,
+        browser_download_url:
+            "https://github.com/atmamis/atmamis/releases/download/v1.2.3/herdr-pocket-1.2.3-macos-arm64.dmg"
+                .into(),
+        sha256: None,
+    };
+    let candidates = [legacy_gh, future_gh];
+    let picked = select_preferred_release_asset(&candidates, "1.2.3", "macos-arm64.dmg");
+    assert_eq!(picked.map(|a| a.name.as_str()), Some(future_asset));
+}

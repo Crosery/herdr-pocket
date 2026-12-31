@@ -102,13 +102,14 @@ export const RELEASE_CHANNEL_ASSET_SUFFIXES = {
 
 export type BrandReleaseChannelId = keyof typeof RELEASE_CHANNEL_ASSET_SUFFIXES;
 
-const SEMVER_ASSET_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+const SEMVER_ASSET_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+const ADAPTIVE_PREFIX_RE = /^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$/;
 
 /** Builds a release artifact filename for `channel` using `atmamis` (default) or legacy `herdr-pocket`. */
 export function releaseAssetNameForChannel(
   version: string,
   channel: BrandReleaseChannelId,
-  prefix: typeof ASSET_PREFIX | typeof ASSET_LEGACY_PREFIX = ASSET_PREFIX,
+  prefix: string = ASSET_PREFIX,
 ): string {
   return `${prefix}-${version.trim().replace(/^v/i, "")}${RELEASE_CHANNEL_ASSET_SUFFIXES[channel]}`;
 }
@@ -124,69 +125,82 @@ export function releaseAssetCandidatesForChannel(
   ] as const;
 }
 
-/** Parses a filename against `channel`, recognizing both `atmamis-` and `herdr-pocket-` prefixes. */
+function prefixRank(prefix: string): number {
+  if (prefix === ASSET_PREFIX) return 0;
+  if (prefix === ASSET_LEGACY_PREFIX) return 2;
+  return 1;
+}
+
+/** Parses a filename against `channel`, recognizing `atmamis-`, legacy `herdr-pocket-`, and any safe future brand slug. */
 export function parseBrandChannelAsset(
   rawFileName: string,
   channel: BrandReleaseChannelId,
-): { prefix: typeof ASSET_PREFIX | typeof ASSET_LEGACY_PREFIX; version: string; fileName: string } | null {
-  const fileName = rawFileName.trim().split("/").pop() ?? "";
+): { prefix: string; version: string; fileName: string } | null {
+  const trimmed = rawFileName.trim();
+  if (!trimmed || trimmed.includes("..") || trimmed.includes("\\") || /[\x00-\x1f\x7f\s?#%]/.test(trimmed)) {
+    return null;
+  }
+  const fileName = trimmed.split("/").pop() ?? "";
   const suffix = RELEASE_CHANNEL_ASSET_SUFFIXES[channel];
   if (!fileName.endsWith(suffix)) return null;
-  for (const prefix of ASSET_PREFIXES) {
-    const head = `${prefix}-`;
-    if (!fileName.startsWith(head)) continue;
-    const version = fileName.slice(head.length, fileName.length - suffix.length);
-    if (SEMVER_ASSET_RE.test(version)) return { prefix, version, fileName };
+  const stem = fileName.slice(0, fileName.length - suffix.length);
+  for (let idx = stem.indexOf("-"); idx > 0; idx = stem.indexOf("-", idx + 1)) {
+    const prefix = stem.slice(0, idx);
+    const version = stem.slice(idx + 1);
+    if (ADAPTIVE_PREFIX_RE.test(prefix) && SEMVER_ASSET_RE.test(version)) {
+      return { prefix, version, fileName };
+    }
   }
   return null;
 }
 
 /**
  * Picks the best matching asset for `channel` from a GitHub release asset list, preferring
- * `atmamis-*` over legacy `herdr-pocket-*`. When `expectedVersion` is provided, only assets
- * matching that version are considered.
+ * `atmamis-*`, then any newer safe brand slug, then legacy `herdr-pocket-*`.
  */
 export function pickPreferredChannelAsset<T extends { name?: string | null }>(
   assets: readonly T[],
   channel: BrandReleaseChannelId,
   expectedVersion?: string,
-): { asset: T; version: string; fileName: string; prefix: typeof ASSET_PREFIX | typeof ASSET_LEGACY_PREFIX } | null {
+): { asset: T; version: string; fileName: string; prefix: string } | null {
   const cleanExpected = expectedVersion?.trim().replace(/^v/i, "");
-  let legacyHit: { asset: T; version: string; fileName: string; prefix: typeof ASSET_LEGACY_PREFIX } | null = null;
+  let best: { asset: T; version: string; fileName: string; prefix: string; rank: number } | null = null;
   for (const asset of assets) {
     if (!asset?.name) continue;
     const parsed = parseBrandChannelAsset(asset.name, channel);
     if (!parsed) continue;
     if (cleanExpected && parsed.version !== cleanExpected) continue;
-    if (parsed.prefix === ASSET_PREFIX) {
-      return { asset, version: parsed.version, fileName: parsed.fileName, prefix: ASSET_PREFIX };
+    const rank = prefixRank(parsed.prefix);
+    if (!best || rank < best.rank) {
+      best = { asset, version: parsed.version, fileName: parsed.fileName, prefix: parsed.prefix, rank };
+      if (rank === 0) break;
     }
-    legacyHit ??= { asset, version: parsed.version, fileName: parsed.fileName, prefix: ASSET_LEGACY_PREFIX };
   }
-  return legacyHit;
+  return best ? { asset: best.asset, version: best.version, fileName: best.fileName, prefix: best.prefix } : null;
 }
 
 /**
  * Picks the best matching entry for `channel` from a `SHA256SUMS` map, preferring
- * `atmamis-*` over legacy `herdr-pocket-*`.
+ * `atmamis-*`, then any newer safe brand slug, then legacy `herdr-pocket-*`.
  */
 export function pickPreferredChannelAssetFromSums(
   sums: Record<string, string>,
   channel: BrandReleaseChannelId,
   expectedVersion?: string,
-): { fileName: string; version: string; sha256: string; prefix: typeof ASSET_PREFIX | typeof ASSET_LEGACY_PREFIX } | null {
+): { fileName: string; version: string; sha256: string; prefix: string } | null {
   const cleanExpected = expectedVersion?.trim().replace(/^v/i, "");
-  let legacyHit: { fileName: string; version: string; sha256: string; prefix: typeof ASSET_LEGACY_PREFIX } | null = null;
+  let best: { fileName: string; version: string; sha256: string; prefix: string; rank: number } | null = null;
   for (const [rawName, sha256] of Object.entries(sums)) {
     const parsed = parseBrandChannelAsset(rawName, channel);
     if (!parsed || !sha256) continue;
     if (cleanExpected && parsed.version !== cleanExpected) continue;
-    if (parsed.prefix === ASSET_PREFIX) {
-      return { fileName: parsed.fileName, version: parsed.version, sha256, prefix: ASSET_PREFIX };
+    const rank = prefixRank(parsed.prefix);
+    if (!best || rank < best.rank) {
+      best = { fileName: parsed.fileName, version: parsed.version, sha256, prefix: parsed.prefix, rank };
+      if (rank === 0) break;
     }
-    legacyHit ??= { fileName: parsed.fileName, version: parsed.version, sha256, prefix: ASSET_LEGACY_PREFIX };
   }
-  return legacyHit;
+  return best ? { fileName: best.fileName, version: best.version, sha256: best.sha256, prefix: best.prefix } : null;
 }
 
 export const LEGACY_RELEASE_REPO = "Crosery/herdr-pocket" as const;

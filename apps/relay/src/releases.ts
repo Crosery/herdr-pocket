@@ -7,29 +7,16 @@ import { Readable } from "node:stream";
 import { gunzipSync } from "node:zlib";
 import { readTar } from "@herdr-pocket/update";
 import {
-  allReleaseSources,
-  alternateReleaseUrl,
-  bundleAssetName,
-  releaseRepoCandidates, compareVersions,
-  inMainlandChina,
-  isPrereleaseVersion,
-  isReleaseEligibleForChannel,
-  LATEST_MANIFEST_URL,
-  LATEST_SUMS_URL,
-  legacyBundleAssetName, normalizeUpdateChannel,
-  parseReleaseManifest,
-  parseVersion,
-  RELEASE_REPO,
-  releaseAssetUrl,
-  releaseFromSums,
-  resolveChannelFromManifest,
-  type ReleaseManifest,
-  type UpdateChannel,
+  allReleaseSources, alternateReleaseUrl, bundleAssetName, compareVersions, findFallbackAssetsInSums,
+  inMainlandChina, isPrereleaseVersion, isReleaseEligibleForChannel, LATEST_MANIFEST_URL, LATEST_SUMS_URL,
+  legacyBundleAssetName, normalizeUpdateChannel, parseReleaseManifest, parseVersion, RELEASE_REPO,
+  releaseAssetBrandAliases, releaseAssetUrl, releaseFromSums, releaseRepoCandidates, resolveChannelFromManifest,
+  resolvePreferredAssetFileName, serializeReleaseManifestForWire, type ReleaseManifest, type UpdateChannel,
 } from "@herdr-pocket/protocol";
 
 const TAG_RE = /^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
-const ASSET_RE = /^[A-Za-z0-9._-]+$/;
+const ASSET_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,199}$/;
 const METADATA_ASSETS = new Set(["SHA256SUMS", "RELEASE-MANIFEST.json", "RELEASE-NOTES.md"]);
 const ALLOWED_EXT_RE = /\.(?:dmg|apk|ipa|hap|msi|exe|deb|AppImage|tar\.gz|zip)$/i;
 const MAX_ASSET_BYTES = 500 * 1024 * 1024;
@@ -241,7 +228,10 @@ export class ReleaseCache {
     if (this.activeUiVer && compareVersions(this.activeUiVer, version) >= 0) return false;
     const tag = source?.tag && isValidReleaseTag(source.tag) ? source.tag : `v${version}`;
     const explicitAsset = source?.fileName && isValidReleaseAsset(source.fileName) ? source.fileName : null;
-    const candidates = explicitAsset ? [explicitAsset] : [bundleAssetName(version), legacyBundleAssetName(version)];
+    const candidates = Array.from(new Set([
+      ...(explicitAsset ? [explicitAsset, ...releaseAssetBrandAliases(explicitAsset)] : []),
+      bundleAssetName(version), legacyBundleAssetName(version),
+    ]));
     const assetKey = `${tag}/${candidates[0]!}`;
     if (this.failedUiSync404.has(assetKey)) return false;
     const existing = this.uiSyncInflight.get(version);
@@ -587,7 +577,7 @@ export class ReleaseCache {
             ? {
                 version: bundleChannel.version,
                 tag: bundleChannel.tag,
-                fileName: bundleChannel.fileName,
+                fileName: resolvePreferredAssetFileName(bundleChannel),
                 sha256: bundleChannel.sha256,
               }
             : !manifest
@@ -651,7 +641,7 @@ export class ReleaseCache {
       latest,
       prerelease: Boolean(latest && isPrereleaseVersion(latest)),
       relayVersion,
-      manifest: snap.manifest ?? null,
+      manifest: snap.manifest ? serializeReleaseManifestForWire(snap.manifest) : null,
       notes: snap.notes ?? null,
       checkedAt: snap.checkedAt,
     });
@@ -674,12 +664,12 @@ export class ReleaseCache {
       let filePath: string;
       let st: ReturnType<typeof statSync>;
       try {
-        filePath = await this.ensureCached(tag, asset);
+        filePath = await this.ensureCachedWithAliasFallback(tag, asset);
         try {
           st = statSync(filePath);
         } catch (err) {
           if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-            filePath = await this.ensureCached(tag, asset);
+            filePath = await this.ensureCachedWithAliasFallback(tag, asset);
             st = statSync(filePath);
           } else {
             throw err;
@@ -823,6 +813,21 @@ export class ReleaseCache {
       return false;
     } catch {
       return false;
+    }
+  }
+
+  private async ensureCachedWithAliasFallback(tag: string, asset: string): Promise<string> {
+    try { return await this.ensureCached(tag, asset); } catch (err) {
+      const canFallback = !METADATA_ASSETS.has(asset) && err instanceof ReleaseHttpError && (err.status === 404 || err.message.includes("缺少"));
+      if (!canFallback) throw err;
+      const sumsAliases = await this.ensureCached(tag, "SHA256SUMS").then((p) => findFallbackAssetsInSums(parseSha256Sums(readFileSync(p, "utf8")), asset)).catch(() => [] as string[]);
+      const fallbacks = Array.from(new Set([...sumsAliases, ...releaseAssetBrandAliases(asset)]));
+      let lastErr: unknown = err;
+      for (const alt of fallbacks) {
+        if (!isValidReleaseAsset(alt)) continue;
+        try { return await this.ensureCached(tag, alt); } catch (e) { lastErr = e; }
+      }
+      throw lastErr;
     }
   }
 

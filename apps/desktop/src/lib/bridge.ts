@@ -13,17 +13,9 @@ import {
   orderWithPreferredSource,
   parseReleaseManifest,
   parseVersion,
-  pickLowestLatency,
-  pickPreferredChannelAsset,
-  pickPreferredChannelAssetFromSums,
-  releaseAssetNameForChannel,
-  releaseFromSums,
-  resolveChannelFromManifest,
-  resolvePreferredSource,
-  sourceLabel,
-  sourcePrefixes,
-  sourceUrl,
-  withWinnerFirst,
+  pickLowestLatency, pickPreferredChannelAsset, pickPreferredChannelAssetFromSums, releaseAssetBrandAliases,
+  releaseAssetNameForChannel, releaseFromSums, resolveAssetFileNameCandidates, resolveChannelFromManifest,
+  resolvePreferredAssetFileName, resolvePreferredSource, sourceLabel, sourcePrefixes, sourceUrl, withWinnerFirst,
   type PutFile,
   type BrowserSpacePageSummary,
   type BrowserSpaceSummary,
@@ -922,7 +914,7 @@ function parseManifestOrSums(text: string): ParsedReleaseSource | null {
   if (manifest) {
     const sums: Record<string, string> = {};
     for (const entry of Object.values(manifest.channels)) {
-      if (entry) sums[entry.fileName] = entry.sha256;
+      if (entry) for (const name of resolveAssetFileNameCandidates(entry)) sums[name] = entry.sha256;
     }
     return { manifest, version: manifest.releaseVersion, sums };
   }
@@ -1408,7 +1400,7 @@ export async function checkReleaseUpdate(opts?: UpdateCheckOptions): Promise<Rel
       sumsMap = Object.fromEntries(
         Object.values(relayManifest.channels)
           .filter((e): e is NonNullable<typeof e> => Boolean(e))
-          .map((e) => [e.fileName, e.sha256]),
+          .flatMap((e) => resolveAssetFileNameCandidates(e).map((name) => [name, e.sha256] as const)),
       );
       if (source === undefined) source = cached ?? base[0] ?? "";
     } else {
@@ -1447,7 +1439,7 @@ export async function checkReleaseUpdate(opts?: UpdateCheckOptions): Promise<Rel
   const resolvedEligible = isReleaseEligibleForChannel(candidateVersion, updateChannel);
   const resolvedVersion = resolvedEligible ? candidateVersion : current;
   const sumsHit = sumsMap ? (pickPreferredChannelAssetFromSums(sumsMap, channel, resolvedVersion) ?? pickPreferredChannelAssetFromSums(sumsMap, channel)) : null;
-  const assetName = chEntry?.fileName ?? sumsHit?.fileName ?? (gh && gh.version === resolvedVersion ? ghMatchedAsset?.fileName : undefined) ?? platformDownloadAsset(resolvedVersion, platform, macArch);
+  const assetName = (chEntry ? resolvePreferredAssetFileName(chEntry) : undefined) ?? sumsHit?.fileName ?? (gh && gh.version === resolvedVersion ? ghMatchedAsset?.fileName : undefined) ?? platformDownloadAsset(resolvedVersion, platform, macArch);
   const rawUrl = `https://github.com/${RELEASE_REPO}/releases/download/v${resolvedVersion}/${assetName}`;
 
   const winner = source ?? "";
@@ -1504,13 +1496,22 @@ export async function checkReleaseUpdate(opts?: UpdateCheckOptions): Promise<Rel
   };
 }
 
-export function downloadAndStageUpdate(params: {
+export async function downloadAndStageUpdate(params: {
   version: string;
   assetName: string;
   urls: string[];
   expectedSha256: string;
 }): Promise<StagedUpdateResult> {
-  return call<StagedUpdateResult>("update_download_and_stage", params);
+  try { return await call<StagedUpdateResult>("update_download_and_stage", params); } catch (err) {
+    const msg = errorText(err);
+    if (/取消|cancel|正在下载|already/i.test(msg)) throw err;
+    for (const altAsset of releaseAssetBrandAliases(params.assetName)) {
+      const altUrls = params.urls.map((u) => (u.endsWith(`/${params.assetName}`) ? `${u.slice(0, -params.assetName.length)}${altAsset}` : u)).filter((u) => u.endsWith(`/${altAsset}`));
+      if (!altUrls.length) continue;
+      try { return await call<StagedUpdateResult>("update_download_and_stage", { ...params, assetName: altAsset, urls: altUrls }); } catch {}
+    }
+    throw err;
+  }
 }
 
 export async function cancelUpdateDownload(): Promise<void> {

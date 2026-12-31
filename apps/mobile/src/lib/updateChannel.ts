@@ -13,8 +13,10 @@ import {
   parseReleaseManifest,
   parseVersion,
   pickPreferredChannelAsset,
+  releaseAssetNameForChannel,
   releaseAssetUrl,
   resolveChannelFromManifest,
+  resolvePreferredAssetFileName,
   shouldAutoPromptUpdate,
   type UpdateChannel,
 } from "@herdr-pocket/protocol";
@@ -23,6 +25,8 @@ export interface MobileReleaseCandidate {
   version: string;
   url: string;
   fileName: string;
+  /** Wire fallback filename (e.g. legacy `herdr-pocket-*`) tried when preferred brand alias returns 404. */
+  fallbackFileName?: string;
   size: number;
   sha256?: string;
   page: string;
@@ -122,10 +126,13 @@ export function manifestToAndroidRelease(
   const entry = resolveChannelFromManifest(manifest, "android-arm64");
   if (!entry) return null;
   if (!isReleaseEligibleForChannel(entry.version, channel)) return null;
+  const fileName = resolvePreferredAssetFileName(entry);
+  const fallbackFileName = entry.fileName !== fileName ? entry.fileName : undefined;
   return {
     version: entry.version,
-    url: releaseAssetUrl(entry.version, entry.fileName),
-    fileName: entry.fileName,
+    url: releaseAssetUrl(entry.version, fileName),
+    fileName,
+    ...(fallbackFileName ? { fallbackFileName } : {}),
     size: entry.size ?? 0,
     sha256: entry.sha256,
     page: `https://github.com/${RELEASE_REPO}/releases/tag/${entry.tag}`,
@@ -271,7 +278,7 @@ export function manifestToIosRelease(
   const version = entry?.version ?? manifest.releaseVersion;
   if (!version || !isReleaseEligibleForChannel(version, channel)) return null;
   const tag = entry?.tag ?? `v${version}`;
-  const fileName = entry?.fileName ?? `herdr-pocket-${version}-ios-arm64.ipa`;
+  const fileName = entry ? resolvePreferredAssetFileName(entry) : releaseAssetNameForChannel(version, "ios-arm64");
   return {
     version,
     url: TESTFLIGHT_APP_URL,
@@ -296,18 +303,18 @@ export function selectIosReleaseFromGithubList(
     const tagParsed = parseVersion(json.tag_name ?? "");
     const tagVersion = tagParsed?.raw ?? "";
     const assets = json.assets ?? [];
-    const ipa = assets.find((a) => a.name && /^herdr-pocket-.+-ios-arm64\.ipa$/.test(a.name));
-    const verMatch = ipa?.name
-      ? /^herdr-pocket-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-ios-arm64\.ipa$/.exec(ipa.name)
-      : null;
-    const version = verMatch?.[1] || tagVersion;
+    const picked =
+      (tagVersion ? pickPreferredChannelAsset(assets, "ios-arm64", tagVersion) : null) ??
+      pickPreferredChannelAsset(assets, "ios-arm64");
+    const ipa = picked?.asset;
+    const version = picked?.version || tagVersion;
     if (!version) continue;
     const isPre = Boolean(json.prerelease) || isPrereleaseVersion(version) || isPrereleaseVersion(tagVersion);
     if (!isReleaseEligibleForChannel(version, channel, isPre)) continue;
     const candidate: MobileReleaseCandidate = {
       version,
       url: TESTFLIGHT_APP_URL,
-      fileName: ipa?.name ?? `herdr-pocket-${version}-ios-arm64.ipa`,
+      fileName: picked?.fileName ?? releaseAssetNameForChannel(version, "ios-arm64"),
       size: ipa?.size ?? 0,
       sha256: /^sha256:([0-9a-f]{64})$/i.exec(ipa?.digest ?? "")?.[1]?.toLowerCase(),
       page: json.html_url ?? RELEASES_PAGE,

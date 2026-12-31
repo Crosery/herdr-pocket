@@ -56,69 +56,92 @@ const INSTALLER_PLATFORM_SUFFIXES: &[&str] = &[
     "-linux-arm64.deb",
 ];
 
-fn strip_brand_asset_prefix(name: &str) -> Option<&str> {
-    name.strip_prefix(ASSET_PREFIX_NEW)
-        .or_else(|| name.strip_prefix(ASSET_PREFIX_LEGACY))
+fn is_valid_brand_slug(slug: &str) -> bool {
+    let bytes = slug.as_bytes();
+    if bytes.is_empty() || bytes.len() > 40 {
+        return false;
+    }
+    let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    if !is_alnum(bytes[0]) || !is_alnum(bytes[bytes.len() - 1]) {
+        return false;
+    }
+    bytes.iter().all(|&b| is_alnum(b) || b == b'-')
 }
 
-/// Lower number = higher priority when a single release contains both new and legacy assets.
+/// Adaptively parses `<brand-slug>-<semver><known-platform-suffix>` into `(brand_slug, version, suffix)`.
+/// Rejects path separators, `..`, control chars, whitespace, non-ASCII, invalid slugs, and invalid SemVer.
+pub(crate) fn parse_installer_asset(name: &str) -> Option<(&str, &str, &str)> {
+    if name.is_empty()
+        || name.len() > 200
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name
+            .bytes()
+            .any(|b| !b.is_ascii() || b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
+    for &suffix in INSTALLER_PLATFORM_SUFFIXES {
+        let Some(stem) = name.strip_suffix(suffix) else {
+            continue;
+        };
+        for (idx, _) in stem.match_indices('-') {
+            if idx == 0 {
+                continue;
+            }
+            let brand_slug = &stem[..idx];
+            let version = &stem[idx + 1..];
+            if is_valid_brand_slug(brand_slug) && valid_path_version(version) {
+                return Some((brand_slug, version, suffix));
+            }
+        }
+    }
+    None
+}
+
+/// Lower number = higher priority when a single release contains multiple brand assets.
+/// Order: canonical `atmamis-*` (0) < other valid adaptive brand slugs (1) < legacy `herdr-pocket-*` (2) < invalid (3).
 pub fn asset_brand_priority(asset_name: &str) -> u8 {
-    if asset_name.starts_with(ASSET_PREFIX_NEW) {
-        0
-    } else if asset_name.starts_with(ASSET_PREFIX_LEGACY) {
-        1
-    } else {
-        2
+    match parse_installer_asset(asset_name) {
+        Some((slug, _, _)) if format!("{slug}-") == ASSET_PREFIX_NEW => 0,
+        Some((slug, _, _)) if format!("{slug}-") == ASSET_PREFIX_LEGACY => 2,
+        Some(_) => 1,
+        None => 3,
     }
 }
 
 /// Picks the preferred desktop release asset for `(version, platform_suffix)` from a release's
-/// asset list: `atmamis-{version}-{platform_suffix}` wins over
-/// `herdr-pocket-{version}-{platform_suffix}` when both are present.
+/// asset list: `atmamis-*` wins first, then any other valid adaptive brand slug, then legacy `herdr-pocket-*`.
 pub fn select_preferred_release_asset<'a>(
     assets: &'a [super::GithubReleaseAsset],
     version: &str,
     platform_suffix: &str,
 ) -> Option<&'a super::GithubReleaseAsset> {
     let clean_ver = version.trim().trim_start_matches(['v', 'V']);
-    let clean_suffix = platform_suffix.trim_start_matches('-');
-    let preferred = format!("{ASSET_PREFIX_NEW}{clean_ver}-{clean_suffix}");
-    let legacy = format!("{ASSET_PREFIX_LEGACY}{clean_ver}-{clean_suffix}");
+    let want_suffix = if platform_suffix.starts_with('-') {
+        platform_suffix.to_string()
+    } else {
+        format!("-{platform_suffix}")
+    };
     assets
         .iter()
-        .find(|a| a.name == preferred)
-        .or_else(|| assets.iter().find(|a| a.name == legacy))
+        .filter_map(|a| {
+            let (_, asset_ver, suffix) = parse_installer_asset(&a.name)?;
+            (asset_ver == clean_ver && suffix == want_suffix)
+                .then_some((asset_brand_priority(&a.name), a))
+        })
+        .min_by_key(|(prio, _)| *prio)
+        .map(|(_, asset)| asset)
 }
 
 pub fn is_valid_asset_name(asset_name: &str) -> bool {
-    if asset_name.is_empty()
-        || asset_name.contains('/')
-        || asset_name.contains('\\')
-        || asset_name.contains("..")
-    {
-        return false;
-    }
-    let Some(rest) = strip_brand_asset_prefix(asset_name) else {
-        return false;
-    };
-    let valid_ext = rest.ends_with(".dmg")
-        || rest.ends_with("-setup.exe")
-        || rest.ends_with(".exe")
-        || rest.ends_with(".msi")
-        || rest.ends_with(".AppImage")
-        || rest.ends_with(".deb");
-    valid_ext
-        && rest
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+    parse_installer_asset(asset_name).is_some()
 }
 
 // Exact suffixes of platformDownloadAsset, including prerelease versions containing '-'.
 fn installer_version(name: &str) -> Option<&str> {
-    let stem = strip_brand_asset_prefix(name)?;
-    INSTALLER_PLATFORM_SUFFIXES
-        .iter()
-        .find_map(|suffix| stem.strip_suffix(suffix))
+    parse_installer_asset(name).map(|(_, ver, _)| ver)
 }
 
 fn checked_download_version<'a>(raw: &'a str, asset_name: &str) -> Option<&'a str> {

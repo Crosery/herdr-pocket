@@ -431,7 +431,10 @@ fn updater_assets_accept_both_atmamis_and_legacy_and_prefer_atmamis() {
         }
     }
 
-    assert!(!is_valid_asset_name("other-app-0.3.46-macos-arm64.dmg"));
+    assert!(is_valid_asset_name("other-app-0.3.46-macos-arm64.dmg"));
+    assert!(!is_valid_asset_name("UPPER-APP-0.3.46-macos-arm64.dmg"));
+    assert!(!is_valid_asset_name("bad_slug-0.3.46-macos-arm64.dmg"));
+    assert!(!is_valid_asset_name("atmamis-0.3.46-macos-arm64.zip"));
     assert!(!is_valid_asset_name("../atmamis-0.3.46-macos-arm64.dmg"));
 
     // Preference when both new & legacy assets exist in the same release.

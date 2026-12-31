@@ -29,6 +29,7 @@ import {
   parseReleaseManifest,
   parseVersion,
   pickPreferredChannelAssetFromSums,
+  releaseAssetBrandAliases,
   releaseAssetUrl,
   releaseFromSums,
   releaseSources,
@@ -465,9 +466,20 @@ export async function downloadUpdate(): Promise<void> {
     let path: string | null = null;
     let failed: unknown;
     const china = inMainlandChina();
-    const altUrl = alternateReleaseUrl(r.url);
+    const fallbackNames = Array.from(
+      new Set([
+        ...((r as { fallbackFileName?: string }).fallbackFileName ? [(r as { fallbackFileName?: string }).fallbackFileName!] : []),
+        ...releaseAssetBrandAliases(r.fileName),
+      ]),
+    );
+    const baseAssetUrls = [r.url, ...fallbackNames.map((name) => releaseAssetUrl(r.version, name))];
     const urls = Array.from(
-      new Set([...allReleaseSources(r.url, china), ...(altUrl ? allReleaseSources(altUrl, china) : [])]),
+      new Set(
+        baseAssetUrls.flatMap((u) => {
+          const alt = alternateReleaseUrl(u);
+          return [...allReleaseSources(u, china), ...(alt ? allReleaseSources(alt, china) : [])];
+        }),
+      ),
     );
     if (native.downloadUpdateUrls) {
       path = await native.downloadUpdateUrls(urls, r.fileName, r.size, r.sha256 ?? "");

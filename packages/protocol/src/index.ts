@@ -6288,158 +6288,25 @@ export const LATEST_MANIFEST_URL = `https://github.com/${RELEASE_REPO}/releases/
 /** GitHub Releases listing endpoint (includes pre-releases, ordered newest-first). */
 export const RELEASES_LIST_API_URL = `https://api.github.com/repos/${RELEASE_REPO}/releases?per_page=15`;
 
-export type ReleaseChannelId =
-  | "android-arm64"
-  | "ios-arm64"
-  | "harmonyos-arm64"
-  | "macos-arm64"
-  | "macos-x64"
-  | "windows-x64-setup"
-  | "windows-x64-msi"
-  | "linux-x64-appimage"
-  | "linux-x64-deb"
-  | "bundle";
-
-export interface ReleaseChannelEntry {
-  version: string;
-  tag: string;
-  fileName: string;
-  /** Transition manifest field: canonical `atmamis-*` filename paired with a legacy `herdr-pocket-*` `fileName` for older clients. */
-  atmamisFileName?: string;
-  legacyFileName?: string;
-  sha256: string;
-  size?: number;
-  updatedAt?: string;
-}
-
-export interface ReleaseManifest {
-  schema: 1;
-  releaseVersion: string;
-  updatedAt: string;
-  channels: Partial<Record<ReleaseChannelId, ReleaseChannelEntry>>;
-}
-
-const RELEASE_CHANNEL_SUFFIX_RULES: Array<[RegExp, ReleaseChannelId]> = [
-  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-android-arm64\.apk$/, "android-arm64"],
-  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-ios-arm64\.ipa$/, "ios-arm64"],
-  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-harmonyos-arm64\.hap$/, "harmonyos-arm64"],
-  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-macos-arm64\.dmg$/, "macos-arm64"],
-  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-macos-x64\.dmg$/, "macos-x64"],
-  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-windows-x64-setup\.exe$/, "windows-x64-setup"],
-  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-windows-x64\.msi$/, "windows-x64-msi"],
-  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-linux-x64\.AppImage$/, "linux-x64-appimage"],
-  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)-linux-x64\.deb$/, "linux-x64-deb"],
-  [/^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\.tar\.gz$/, "bundle"],
-];
-
-const VALID_CHANNEL_IDS = new Set<ReleaseChannelId>(RELEASE_CHANNEL_SUFFIX_RULES.map(([, id]) => id));
-const SEMVER_STR_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
-const HEX64_RE = /^[0-9a-f]{64}$/i;
-
-/** Maps a standard release asset filename to its `ReleaseChannelId` and clean version string. */
-export function channelFromAssetName(fileName: string): { channel: ReleaseChannelId; version: string } | null {
-  const name = fileName.trim().split("/").pop() ?? "";
-  for (const [re, channel] of RELEASE_CHANNEL_SUFFIX_RULES) {
-    const m = re.exec(name);
-    if (m?.[1]) return { channel, version: m[1] };
-  }
-  return null;
-}
-
-/** Validates and parses a fetched `RELEASE-MANIFEST.json` body (rejecting mirror HTML/error pages). */
-export function parseReleaseManifest(raw: string): ReleaseManifest | null {
-  const trimmed = raw.trim();
-  if (!trimmed.startsWith("{")) return null;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch {
-    return null;
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  const obj = parsed as Record<string, unknown>;
-  if (obj.schema !== 1) return null;
-  const releaseVersion = typeof obj.releaseVersion === "string" ? obj.releaseVersion.trim().replace(/^v/i, "") : "";
-  if (!SEMVER_STR_RE.test(releaseVersion)) return null;
-  const updatedAt = typeof obj.updatedAt === "string" ? obj.updatedAt : "";
-  const rawChannels = obj.channels;
-  if (!rawChannels || typeof rawChannels !== "object" || Array.isArray(rawChannels)) return null;
-
-  const channels: Partial<Record<ReleaseChannelId, ReleaseChannelEntry>> = {};
-  for (const [key, val] of Object.entries(rawChannels as Record<string, unknown>)) {
-    if (!VALID_CHANNEL_IDS.has(key as ReleaseChannelId)) continue;
-    if (!val || typeof val !== "object" || Array.isArray(val)) continue;
-    const item = val as Record<string, unknown>;
-    const version = typeof item.version === "string" ? item.version.trim().replace(/^v/i, "") : "";
-    const fileName = typeof item.fileName === "string" ? item.fileName.trim() : "";
-    const sha256 = typeof item.sha256 === "string" ? item.sha256.trim().toLowerCase() : "";
-    const tag = typeof item.tag === "string" && item.tag.trim() ? item.tag.trim() : `v${version}`;
-    if (!SEMVER_STR_RE.test(version) || !HEX64_RE.test(sha256) || !(fileName.startsWith("atmamis-") || fileName.startsWith("herdr-pocket-")) || /[\\/]/.test(fileName)) {
-      continue;
-    }
-    const rawAtmamis = typeof item.atmamisFileName === "string" ? item.atmamisFileName.trim() : "";
-    const promoted = rawAtmamis && rawAtmamis.startsWith("atmamis-") && !/[\\/]/.test(rawAtmamis) ? rawAtmamis : undefined;
-    const size = typeof item.size === "number" && Number.isFinite(item.size) && item.size > 0 ? item.size : undefined;
-    const itemUpdated = typeof item.updatedAt === "string" && item.updatedAt ? item.updatedAt : undefined;
-    channels[key as ReleaseChannelId] = {
-      version, tag, fileName: promoted ?? fileName, sha256,
-      ...(promoted ? { atmamisFileName: promoted, ...(fileName.startsWith("herdr-pocket-") ? { legacyFileName: fileName } : {}) } : {}),
-      ...(size !== undefined ? { size } : {}),
-      ...(itemUpdated ? { updatedAt: itemUpdated } : {}),
-    };
-  }
-  return { schema: 1, releaseVersion, updatedAt, channels };
-}
-
-/** Resolves a single platform/architecture channel entry from a parsed `ReleaseManifest`. */
-export function resolveChannelFromManifest(
-  manifest: ReleaseManifest | null | undefined,
-  channel: ReleaseChannelId,
-): ReleaseChannelEntry | null {
-  if (!manifest || !manifest.channels) return null;
-  return Object.hasOwn(manifest.channels, channel) ? manifest.channels[channel] ?? null : null;
-}
-
-/** Builds a merged `ReleaseManifest` by carrying forward unchanged channels from `previous` and updating newly built assets from `sums`. */
-export function buildReleaseManifest(params: {
-  releaseVersion: string;
-  sums: Record<string, string>;
-  sizes?: Record<string, number>;
-  previous?: ReleaseManifest | null;
-  updatedAt?: string;
-}): ReleaseManifest {
-  const cleanRelease = params.releaseVersion.trim().replace(/^v/i, "");
-  const nowIso = params.updatedAt ?? new Date().toISOString();
-  const channels: Partial<Record<ReleaseChannelId, ReleaseChannelEntry>> = {};
-  if (params.previous?.channels) {
-    for (const [k, v] of Object.entries(params.previous.channels)) {
-      if (v) channels[k as ReleaseChannelId] = { ...v };
-    }
-  }
-  for (const [rawName, rawHash] of Object.entries(params.sums)) {
-    const fileName = rawName.trim().split("/").pop() ?? "";
-    const info = channelFromAssetName(fileName);
-    const sha256 = rawHash.trim().toLowerCase();
-    if (!info || !HEX64_RE.test(sha256)) continue;
-    const prev = channels[info.channel];
-    if (prev && prev.version === info.version && prev.fileName.startsWith("atmamis-") && !fileName.startsWith("atmamis-")) continue;
-    const size = params.sizes && Object.hasOwn(params.sizes, fileName) ? params.sizes[fileName] : undefined;
-    channels[info.channel] = {
-      version: info.version,
-      tag: `v${info.version}`,
-      fileName,
-      sha256,
-      ...(typeof size === "number" && Number.isFinite(size) && size > 0 ? { size } : {}),
-      updatedAt: nowIso,
-    };
-  }
-  return {
-    schema: 1,
-    releaseVersion: cleanRelease,
-    updatedAt: nowIso,
-    channels,
-  };
-}
+export {
+  ADAPTIVE_BRAND_SLUG_RE,
+  buildReleaseManifest,
+  channelFromAssetName,
+  findFallbackAssetsInSums,
+  isValidAdaptiveReleaseAssetName,
+  parseAdaptiveReleaseAssetName,
+  parseReleaseManifest,
+  releaseAssetBrandAliases,
+  releaseFromSums,
+  resolveAssetFileNameCandidates,
+  resolveChannelFromManifest,
+  resolvePreferredAssetFileName,
+  serializeReleaseManifestForWire,
+  type ParsedAdaptiveReleaseAsset,
+  type ReleaseChannelEntry,
+  type ReleaseChannelId,
+  type ReleaseManifest,
+} from "./releaseManifestAdaptive.ts";
 
 /**
  * Time zones of mainland China. GitHub downloads crawl there (about 100 KB/s for the APK,
@@ -6508,20 +6375,6 @@ export function releaseSources(githubUrl: string, china: boolean): string[] {
 export function allReleaseSources(githubUrl: string, china: boolean): string[] {
   const mirrored = [...RELEASE_MIRRORS, ...RELEASE_EXTRA_MIRRORS].map((m) => m + githubUrl);
   return china ? [...mirrored, githubUrl] : [githubUrl, ...mirrored];
-}
-
-/** The release a `SHA256SUMS` listing belongs to: its version and each file's hash. */
-export function releaseFromSums(listing: string): { version: string; sums: Record<string, string> } | null {
-  const sums: Record<string, string> = {};
-  let version = "";
-  for (const line of listing.split("\n")) {
-    const m = /^([0-9a-f]{64})\s+\*?(\S+)\s*$/i.exec(line.trim());
-    if (!m) continue;
-    sums[m[2]!] = m[1]!.toLowerCase();
-    const v = /^(?:atmamis|herdr-pocket)-(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?:-(?:android-arm64\.apk|ios-arm64\.ipa|harmonyos-arm64\.hap|macos-(?:arm64|x64)\.dmg|windows-x64(?:-setup\.exe|\.msi)|linux-x64(?:\.deb|\.AppImage))|\.tar\.gz)$/.exec(m[2]!);
-    if (v && (!version || compareVersions(v[1]!, version) > 0)) version = v[1]!;
-  }
-  return version ? { version, sums } : null;
 }
 
 /** Update distribution track: `"stable"` (default, official releases only) or `"beta"` (opt-in pre-releases + official releases). */

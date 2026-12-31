@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   alternateReleaseUrl,
   bundleAssetName,
+  channelFromAssetName,
   legacyBundleAssetName,
   releaseRepoCandidates,
 } from "@herdr-pocket/protocol";
@@ -15,17 +16,25 @@ export interface BundleAssetMatch {
 }
 
 /**
- * Matches a release bundle asset in `assets`, accepting both canonical `atmamis-<version>.tar.gz`
- * and legacy `herdr-pocket-<version>.tar.gz`, always preferring the canonical `atmamis-` name.
+ * Matches a release bundle asset in `assets`, preferring canonical `atmamis-<version>.tar.gz`,
+ * then any adaptive `<brand-slug>-<version>.tar.gz`, and finally legacy `herdr-pocket-<version>.tar.gz`.
  */
 export function resolveBundleAsset(
   assets: Record<string, string>,
   version: string,
 ): BundleAssetMatch | undefined {
-  for (const name of [bundleAssetName(version), legacyBundleAssetName(version)]) {
-    const url = assets[name];
-    if (url) return { name, url };
+  const cleanVer = version.trim().replace(/^v/i, "");
+  const canonical = bundleAssetName(cleanVer);
+  if (assets[canonical]) return { name: canonical, url: assets[canonical]! };
+  const legacy = legacyBundleAssetName(cleanVer);
+  for (const [name, url] of Object.entries(assets)) {
+    if (!url || name === legacy) continue;
+    const info = channelFromAssetName(name);
+    if (info && info.channel === "bundle" && info.version === cleanVer) {
+      return { name, url };
+    }
   }
+  if (assets[legacy]) return { name: legacy, url: assets[legacy]! };
   return undefined;
 }
 
