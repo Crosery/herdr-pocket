@@ -26,6 +26,7 @@ struct MockReply {
     chunked: bool,
     gzip: bool,
     delay: Duration,
+    location: Option<String>,
 }
 
 impl MockReply {
@@ -36,6 +37,7 @@ impl MockReply {
             chunked: false,
             gzip: false,
             delay: Duration::ZERO,
+            location: None,
         }
     }
 }
@@ -206,6 +208,7 @@ fn handle_connection<F>(
 
         let reason = match reply.status {
             200 => "OK",
+            302 => "Found",
             404 => "Not Found",
             500 => "Internal Server Error",
             _ => "Error",
@@ -216,6 +219,9 @@ fn handle_connection<F>(
             reason,
             if keep_alive { "keep-alive" } else { "close" }
         );
+        if let Some(ref loc) = reply.location {
+            head.push_str(&format!("Location: {loc}\r\n"));
+        }
         if reply.gzip {
             head.push_str("Content-Encoding: gzip\r\n");
         }
@@ -644,6 +650,7 @@ async fn upstream_timeout_connection_refused_and_http_errors_cleanly_fallback() 
         chunked: false,
         gzip: false,
         delay: Duration::ZERO,
+        location: None,
     });
     let http_err = fetch_local_session_events_page(LocalSessionEventsPageRequest {
         session_key: "antigravity:http-500".to_string(),
@@ -663,6 +670,7 @@ async fn upstream_timeout_connection_refused_and_http_errors_cleanly_fallback() 
         chunked: false,
         gzip: false,
         delay: Duration::ZERO,
+        location: None,
     });
     let bad_json = fetch_local_session_events_page(LocalSessionEventsPageRequest {
         session_key: "antigravity:bad-json".to_string(),
@@ -673,6 +681,67 @@ async fn upstream_timeout_connection_refused_and_http_errors_cleanly_fallback() 
     assert!(!bad_json.ok);
     assert_eq!(bad_json.source, SOURCE_FALLBACK);
     assert!(bad_json.error.is_some());
+}
+
+#[tokio::test]
+async fn http_302_redirect_is_never_followed_and_cleanly_falls_back() {
+    // 1) Redirect pointing to another live listener must NEVER be followed.
+    let target_server = MockUnifloServer::start(|_req| {
+        MockReply::json(json!({
+            "events": [make_event("antigravity:secret", 1, 1, "assistant_message", Some("leaked"))],
+            "next_before": null
+        }))
+    });
+    let target_url = format!("{}/v1/sessions/secret/events", target_server.base_url);
+    let redirect_to_target = MockUnifloServer::start(move |_req| MockReply {
+        status: 302,
+        body: Vec::new(),
+        chunked: false,
+        gzip: false,
+        delay: Duration::ZERO,
+        location: Some(target_url.clone()),
+    });
+
+    let res_local = fetch_local_session_events_page(LocalSessionEventsPageRequest {
+        session_key: "antigravity:redir-local".to_string(),
+        before: Some("500".to_string()),
+        uniflo_base_url: Some(redirect_to_target.base_url.clone()),
+        ..Default::default()
+    })
+    .await;
+    assert!(!res_local.ok);
+    assert_eq!(res_local.source, SOURCE_FALLBACK);
+    assert!(res_local.events.is_empty());
+    assert!(
+        res_local.error.as_deref().unwrap_or("").contains("302"),
+        "expected HTTP 302 fallback error, got {:?}",
+        res_local.error
+    );
+    assert_eq!(
+        target_server.hits(),
+        0,
+        "redirect target must receive 0 requests when Policy::none() is enforced"
+    );
+
+    // 2) Redirect attempting to escape loopback to an external origin is likewise blocked.
+    let redirect_external = MockUnifloServer::start(|_req| MockReply {
+        status: 302,
+        body: Vec::new(),
+        chunked: false,
+        gzip: false,
+        delay: Duration::ZERO,
+        location: Some("http://example.com/ssrf-escape".to_string()),
+    });
+    let res_ext = fetch_local_session_events_page(LocalSessionEventsPageRequest {
+        session_key: "antigravity:redir-ext".to_string(),
+        uniflo_base_url: Some(redirect_external.base_url.clone()),
+        ..Default::default()
+    })
+    .await;
+    assert!(!res_ext.ok);
+    assert_eq!(res_ext.source, SOURCE_FALLBACK);
+    assert!(res_ext.error.as_deref().unwrap_or("").contains("302"));
+    assert_eq!(redirect_external.hits(), 1);
 }
 
 #[tokio::test]
