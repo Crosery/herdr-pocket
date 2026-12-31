@@ -1082,3 +1082,158 @@ html[data-app-focused="false"] .ctv-shimmer-sweep,
     opacity: 1 !important;
   }
 }
+
+/* ── Assistant ChatUI inline parity: borderless airy fold row matching normal Agent ChatUI (.t3-work-row / .ctv-ds-head-btn) ── */
+.asst-exec-chain.is-chatui .ctv-root.mode-t3 {
+  gap: 2px;
+  margin: 0 0 4px;
+}
+
+.asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-bar-wrap {
+  justify-content: flex-start;
+}
+
+.asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-bar {
+  flex: 0 1 auto;
+  width: fit-content;
+  max-width: 100%;
+  min-height: 28px;
+  padding: 3px 8px 3px 2px;
+  gap: 6px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--ctv-muted);
+  font-size: calc(13px * var(--ts, 1));
+  line-height: 1.45;
+  transition: color 120ms ease, background-color 140ms ease;
+}
+
+.asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-bar:hover {
+  border: 0;
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+  color: var(--ctv-ink);
+}
+
+.asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-bar.is-live,
+.asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-bar.is-error {
+  border: 0;
+}
+
+.asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-ic {
+  width: 18px;
+  height: 18px;
+  color: var(--ctv-faint);
+}
+
+.asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-bar:hover .ctv-t3-ic {
+  color: var(--ctv-muted);
+}
+
+.asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-bar.is-live .ctv-t3-ic {
+  color: var(--ctv-phase-live);
+}
+
+.asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-bar.is-error .ctv-t3-ic {
+  color: var(--blush-text);
+}
+
+.asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-title {
+  max-width: none;
+  color: var(--ctv-muted);
+  font-weight: 520;
+}
+
+.asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-bar:hover .ctv-t3-title,
+.asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-bar[aria-expanded="true"] .ctv-t3-title,
+.asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-bar.is-live .ctv-t3-title {
+  color: var(--ctv-ink);
+}
+
+.asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-count {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--ctv-faint);
+  font-size: calc(12px * var(--ts, 1));
+  font-weight: 500;
+}
+
+.asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-count::before,
+.asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-elapsed::before {
+  content: "·";
+  margin-right: 5px;
+  color: var(--ctv-faint);
+  opacity: 0.7;
+}
+
+.asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-pills {
+  flex: 0 1 auto;
+}
+
+.asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-elapsed {
+  margin-left: 0;
+  font-size: calc(12px * var(--ts, 1));
+  color: var(--ctv-faint);
+}
+
+.asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-chev {
+  opacity: 0.52;
+  transition: transform 140ms ease, opacity 120ms ease, color 120ms ease;
+}
+
+.asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-bar:hover .ctv-t3-chev,
+.asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-chev.is-open {
+  opacity: 0.92;
+  color: var(--ctv-muted);
+}
+
+.asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-cards {
+  margin: 2px 0 6px 9px;
+  padding: 2px 4px 2px 12px;
+  border-left: 1px solid color-mix(in srgb, var(--divider) 90%, transparent);
+  gap: 2px;
+}
+
+.asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-step-card {
+  border: 0;
+  background: transparent;
+  border-radius: 7px;
+}
+
+.asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-step-head {
+  padding: 4px 6px;
+  border-radius: 7px;
+}
+
+.asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-step-head:hover {
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
+}
+
+.asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-step-body {
+  border-top: 0;
+  margin-left: 18px;
+  padding: 2px 6px 6px 10px;
+  border-left: 1px solid color-mix(in srgb, var(--divider) 75%, transparent);
+}
+
+@container ctv-trace (max-width: 580px) {
+  .asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-bar-wrap {
+    justify-content: flex-start;
+  }
+
+  .asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-bar {
+    flex: 0 1 auto;
+    width: fit-content;
+    max-width: 100%;
+    padding: 3px 8px 3px 2px;
+    border: 0;
+    background: transparent;
+  }
+
+  .asst-exec-chain.is-chatui .ctv-root.mode-t3 .ctv-t3-title {
+    flex: 0 1 auto;
+  }
+}
