@@ -335,7 +335,7 @@ test("guardrail: deploy templates keep placeholder domain and empty secrets whil
 
   // Documented public exception (AGENTS.md): RELEASE_REPO stays real so in-app updates work.
   const protocolSrc = readFileSync(join(repoRoot, "packages/protocol/src/index.ts"), "utf8");
-  assert.match(protocolSrc, /export const RELEASE_REPO = "Crosery\/atmamis";/);
+  assert.match(protocolSrc, /export const RELEASE_REPO = "atmamis\/atmamis";/);
 });
 
 // ---------------------------------------------------------------------------
