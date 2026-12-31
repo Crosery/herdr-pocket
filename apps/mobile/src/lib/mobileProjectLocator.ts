@@ -249,7 +249,9 @@ export interface SessionsTriagePartition {
   rest: Agent[];
 }
 
-function resolveStatus(agent: Pick<Agent, "status" | "errored" | "subagentsWorking">): AgentStatus {
+type MobileAgentStatusInput = Pick<Agent, "status" | "errored" | "subagentsWorking">;
+
+function resolveStatus(agent: MobileAgentStatusInput): AgentStatus {
   if (agent.errored || agent.status === "blocked") return "blocked";
   if (agent.status === "working" || (agent.subagentsWorking ?? 0) > 0) return "working";
   return agent.status;
