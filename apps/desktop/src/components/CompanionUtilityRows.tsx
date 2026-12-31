@@ -316,7 +316,6 @@ export const CompanionUtilityRows = memo(function CompanionUtilityRows({
             >
               <span className="rc-current-name">
                 <strong title={assistantName}>{assistantName}</strong>
-                {roleLabel ? <span className="rc-role-pill">{roleLabel}</span> : null}
                 <Pencil {...PROFILE_ICON} />
               </span>
             </PocketButton>
@@ -333,6 +332,11 @@ export const CompanionUtilityRows = memo(function CompanionUtilityRows({
             </PocketIconButton>
           ) : null}
         </div>
+        {roleLabel && !editingProfile ? (
+          <p className="rc-identity-role rc-role-pill" data-testid="dot-current-role" title={roleLabel}>
+            {roleLabel}
+          </p>
+        ) : null}
         {!editingProfile ? (
           <div className="rc-identity-sub" data-testid="dot-current-status">
             <span className={`rc-identity-dot ${dotClass}`} aria-hidden="true" />

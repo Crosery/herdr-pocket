@@ -1,8 +1,9 @@
 /**
- * P0 Real-Browser Verification: `QuotaAlertDock` in Work Mode sits in normal document flow
- * between `.v3-tabs` and `.v3-body`, guaranteeing ZERO occlusion of file editor topbar buttons
- * (`格式化`, `编辑`, `查找`, `复制路径`, split controls) and right file drawer across
- * `1440x900` and `1280x720` in both Light and Dark themes.
+ * P0 Real-Browser Verification: `QuotaAlertDock` in Work Mode renders as a non-flow
+ * bottom-right floating card (`placement="floating-corner"`, `position: fixed`),
+ * guaranteeing ZERO top-space occupation (`topWithDock === topWithoutDock`), ZERO occlusion
+ * of file editor topbar buttons (`格式化`, `编辑`, `查找`, `复制路径`, split controls),
+ * right file drawer, and bottom status bar across `1440x900` and `1280x720` in Light & Dark themes.
  */
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
@@ -282,9 +283,11 @@ Object.assign(window, {
 });
 `;
 
+    const userDataDir = mkdtempSync(path.join(tmpdir(), "hp-quota-occlusion-chrome-"));
     const viteServerPort = await allocateEphemeralPort();
     const viteServer = await vite.createServer({
       root: DESKTOP_ROOT,
+      cacheDir: path.join(userDataDir, "vite-cache"),
       configFile: path.join(DESKTOP_ROOT, "vite.config.ts"),
       logLevel: "silent",
       server: { host: "127.0.0.1", port: viteServerPort, strictPort: true },
@@ -321,7 +324,6 @@ Object.assign(window, {
     await viteServer.listen();
     const vitePort = (viteServer.httpServer!.address() as AddressInfo).port;
     const cdpPort = await allocateEphemeralPort();
-    const userDataDir = mkdtempSync(path.join(tmpdir(), "hp-quota-occlusion-chrome-"));
 
     const chrome = spawn(
       chromeBin,
@@ -496,16 +498,16 @@ Object.assign(window, {
 
         const v = auditRes?.result?.value;
         assert.ok(v && !v.missing, `[${width}x${height} ${theme}] missing critical nodes: ${JSON.stringify(v?.missing)}`);
-        assert.equal(v.placement, "work-flow", `[${width}x${height} ${theme}] work mode dock must use work-flow placement`);
-        assert.equal(v.dockPos, "relative", `[${width}x${height} ${theme}] work-flow dock must be in normal document flow`);
+        assert.equal(v.placement, "floating-corner", `[${width}x${height} ${theme}] work mode dock must use floating-corner placement`);
+        assert.equal(v.dockPos, "fixed", `[${width}x${height} ${theme}] floating-corner dock must be out of document flow (position: fixed)`);
         assert.ok(
-          v.dockRect.bottom <= v.fileHeadRect.top,
-          `[${width}x${height} ${theme}] dock bottom (${v.dockRect.bottom}) must lie strictly above file head top (${v.fileHeadRect.top})`,
+          v.cardRect.top >= v.fileHeadRect.bottom,
+          `[${width}x${height} ${theme}] floating card top (${v.cardRect.top}) must sit cleanly below file head bottom (${v.fileHeadRect.bottom})`,
         );
         if (v.drawerHeadRect) {
           assert.ok(
-            v.dockRect.bottom <= v.drawerHeadRect.top,
-            `[${width}x${height} ${theme}] dock bottom (${v.dockRect.bottom}) must lie strictly above right drawer head top (${v.drawerHeadRect.top})`,
+            v.cardRect.top >= v.drawerHeadRect.bottom,
+            `[${width}x${height} ${theme}] floating card top (${v.cardRect.top}) must sit cleanly below right drawer head bottom (${v.drawerHeadRect.bottom})`,
           );
         }
 
@@ -573,7 +575,7 @@ Object.assign(window, {
         `clicking 编辑 must enter edit mode: ${JSON.stringify(editActive?.result?.value)}`,
       );
 
-      // 2. Click QuotaAlertDock 查看 -> opens Quotas settings & yields dock
+      // 2. Click QuotaAlertDock 查看 -> opens aligned quick-switch popover; click 额度中心 -> opens Quotas settings & yields dock
       const viewCenter = await cdp.send("Runtime.evaluate", {
         expression: `(() => {
           const btn = document.querySelector('[data-testid="quota-alert-open-btn"]');
@@ -590,6 +592,23 @@ Object.assign(window, {
       await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: vx, y: vy, button: "left", clickCount: 1 });
       await new Promise((r) => setTimeout(r, 150));
 
+      const settingsBtnCenter = await cdp.send("Runtime.evaluate", {
+        expression: `(() => {
+          const pop = document.querySelector('[data-testid="quota-alert-switch-popover"]');
+          const btn = document.querySelector('[data-testid="quota-alert-open-settings-btn"]');
+          if (!pop || !btn) return null;
+          const r = btn.getBoundingClientRect();
+          return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+        })()`,
+        returnByValue: true,
+      });
+      assert.ok(settingsBtnCenter?.result?.value, "clicking 查看 must open quota-alert-switch-popover with 额度中心 action");
+      const { x: sx, y: sy } = settingsBtnCenter.result.value;
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: sx, y: sy });
+      await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", x: sx, y: sy, button: "left", clickCount: 1 });
+      await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: sx, y: sy, button: "left", clickCount: 1 });
+      await new Promise((r) => setTimeout(r, 150));
+
       const afterView = await cdp.send("Runtime.evaluate", {
         expression: `({ settings: window.__getShellSettings(), dockVisible: Boolean(document.querySelector('[data-testid="quota-alert-dock"]')) })`,
         returnByValue: true,
@@ -597,11 +616,11 @@ Object.assign(window, {
       assert.equal(
         afterView?.result?.value?.settings,
         "quotas",
-        `clicking 查看 must open Quotas settings; afterView=${JSON.stringify(afterView)} pageErrors=${JSON.stringify(pageErrors)}`,
+        `clicking 额度中心 must open Quotas settings; afterView=${JSON.stringify(afterView)} pageErrors=${JSON.stringify(pageErrors)}`,
       );
-      assert.equal(afterView?.result?.value?.dockVisible, false, "QuotaAlertDock must hide after 查看");
+      assert.equal(afterView?.result?.value?.dockVisible, false, "QuotaAlertDock must hide after opening Quotas settings");
 
-      // 3. Re-seed alert, measure fileHead top, click 关闭 -> dock dismisses & fileHead reclaims vertical space
+      // 3. Re-seed alert, measure fileHead top, click 关闭 -> dock dismisses & fileHead top stays 100% stationary (0px top shift!)
       await cdp.send("Runtime.evaluate", { expression: `window.__reseedQuotaAlert(2); true`, returnByValue: true });
       await new Promise((r) => setTimeout(r, 100));
       const beforeClose = await cdp.send("Runtime.evaluate", {
@@ -628,9 +647,10 @@ Object.assign(window, {
         returnByValue: true,
       });
       assert.equal(afterClose?.result?.value?.dockVisible, false, "clicking 关闭 must dismiss QuotaAlertDock");
-      assert.ok(
-        afterClose.result.value.fileHeadTop < topWithDock,
-        `dismissing in-flow dock must smoothly reclaim vertical space (${afterClose.result.value.fileHeadTop} < ${topWithDock})`,
+      assert.equal(
+        afterClose.result.value.fileHeadTop,
+        topWithDock,
+        `floating-corner dock must occupy 0px top workspace height (${afterClose.result.value.fileHeadTop} === ${topWithDock})`,
       );
 
       assert.deepEqual(consoleErrors, [], `unexpected browser console errors: ${consoleErrors.join("; ")}`);

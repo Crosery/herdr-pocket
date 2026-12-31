@@ -1,7 +1,9 @@
 import { memo, useCallback, useEffect, useMemo, useState } from "react";
-import { AlertTriangle, ArrowLeftRight, ShieldAlert, X } from "lucide-react";
+import { AlertTriangle, ArrowLeftRight, ChevronUp, ShieldAlert, X } from "lucide-react";
 import type { ManagedAccountProvider, QuotaAlertItem, RegisteredAccountView } from "@herdr-pocket/protocol";
 import { modalStackStore, topBannerVisibilityStore, useToast } from "./PocketUI";
+import { QuotaAlertSwitchPopover } from "./QuotaAlertSwitchPopover";
+import "../styles/quota-alert-floating.css";
 import {
   acknowledgeVisibleQuotaAlerts,
   quotaAlertCenterStore,
@@ -126,10 +128,10 @@ export interface QuotaAlertDockProps {
   /**
    * Layout placement for desktop:
    * - `"overlay"` (default): fixed stage banner used on Assistant stage & standalone tests.
-   * - `"work-flow"`: normal document-flow strip slotted between `.v3-tabs` and `.v3-body` so
-   *   work-mode file editor toolbars, split headers, right file drawer, and floating PiP are never occluded.
+   * - `"work-flow"`: legacy in-flow bar retained for explicit caller opt-in.
+   * - `"floating-corner"`: zero-top-shift bottom-right floating card with aligned quick-switch popover.
    */
-  placement?: "overlay" | "work-flow";
+  placement?: "overlay" | "work-flow" | "floating-corner";
   onOpenQuotas?: () => void;
 }
 
@@ -203,6 +205,16 @@ export const QuotaAlertDock = memo(function QuotaAlertDock({
   const alerts = quotaAlertCenterStore.use((s) => s.alerts);
   const workbenchMode = shellStore.use((s) => s.workbenchMode);
   const isSplitWorkPane = shellStore.use(isSplitWorkPaneActive);
+  const panelOpen = shellStore.use((s) => s.panel !== null);
+  const hasActiveChatComposer = shellStore.use((s) => {
+    if (s.workbenchMode !== "work" || s.panel !== null || !Array.isArray(s.tabs)) return false;
+    const activeId = s.selectedSpace ? (s.activeBySpace?.[s.selectedSpace] ?? s.active) : s.active;
+    const activeTab = (activeId ? s.tabs.find((t) => t.id === activeId) : null) ?? s.tabs[0] ?? null;
+    if (!activeTab || activeTab.kind === "tasks") return false;
+    return tabLeaves(activeTab).some(
+      (leaf) => leaf.content.kind === "agent" && leaf.content.mode === "chat",
+    );
+  });
   const settingsOpen = shellStore.use((s) => s.settings);
   const hasOpenModal = modalStackStore.use((s) => s.stack.length > 0);
   const teaSurfaceActive = teaHouseStore.use((s) => s.teaSurfaceActive);
@@ -210,6 +222,7 @@ export const QuotaAlertDock = memo(function QuotaAlertDock({
   const agentsMap = liveStore.use((s) => s.agents);
   const [paused, setPaused] = useState(false);
   const [switching, setSwitching] = useState(false);
+  const [switcherOpen, setSwitcherOpen] = useState(false);
   const [documentVisible, setDocumentVisible] = useState(readDocumentVisible);
   const [windowFocused, setWindowFocused] = useState(readWindowFocused);
 
@@ -229,6 +242,8 @@ export const QuotaAlertDock = memo(function QuotaAlertDock({
     backup: RegisteredAccountView;
     stuckCount: number;
     label: string;
+    shortAlias: string;
+    pctText: string;
   } | null>(() => {
     if (summary?.severity !== "exhausted") return null;
     const flatAgents = allAgents(agentsMap);
@@ -251,6 +266,8 @@ export const QuotaAlertDock = memo(function QuotaAlertDock({
         host: candidateHost,
         backup: best,
         stuckCount,
+        shortAlias: alias,
+        pctText: pctText.trim(),
         label: `一键换号续跑（切至 ${alias}${pctText}${recoverPart}）`,
       };
     }
@@ -258,10 +275,20 @@ export const QuotaAlertDock = memo(function QuotaAlertDock({
   }, [agentsMap, alerts, onlineHosts, registeredAccounts, summary?.severity]);
 
   useEffect(() => {
-    if (summary?.severity !== "exhausted" || onlineHosts.length === 0 || accountsLoaded) return;
+    if (
+      (summary?.severity !== "exhausted" && !switcherOpen) ||
+      onlineHosts.length === 0 ||
+      accountsLoaded
+    ) {
+      return;
+    }
     void fetchMultiHostAccounts(onlineHosts, { sweepStandby: false });
-  }, [accountsLoaded, onlineHosts, summary?.severity]);
-  const placementActive = placement !== "work-flow" || (variant === "desktop" && workbenchMode === "work");
+  }, [accountsLoaded, onlineHosts, summary?.severity, switcherOpen]);
+  const isFloatingCorner = variant === "desktop" && placement === "floating-corner";
+  const placementActive =
+    placement === "work-flow" || placement === "floating-corner"
+      ? variant === "desktop" && workbenchMode === "work"
+      : true;
   const visible =
     placementActive &&
     Boolean(summary) &&
@@ -269,6 +296,9 @@ export const QuotaAlertDock = memo(function QuotaAlertDock({
       variant === "desktop" &&
       (settingsOpen === "quotas" || hasOpenModal || (workbenchMode === "assistant" && teaSurfaceActive))
     );
+  useEffect(() => {
+    if (!visible && switcherOpen) setSwitcherOpen(false);
+  }, [switcherOpen, visible]);
   const alertBatchKey = useMemo(
     () => (visible ? alerts.map((a) => a.alertKey).join("\u0001") : ""),
     [alerts, visible],
@@ -299,25 +329,26 @@ export const QuotaAlertDock = memo(function QuotaAlertDock({
     };
   }, []);
 
-  // Coordinate with `.toast-viewport` so regular toasts never overlap the top-center banner.
+  // Coordinate with `.toast-viewport` only when rendered as a top-center banner.
   useEffect(() => {
+    const occupiesTopBanner = visible && !isFloatingCorner;
     const isAssistant = variant === "desktop" && workbenchMode === "assistant";
     topBannerVisibilityStore.set((prev) =>
-      prev.active === visible && prev.assistantMode === isAssistant
+      prev.active === occupiesTopBanner && prev.assistantMode === isAssistant
         ? prev
-        : { active: visible, assistantMode: isAssistant },
+        : { active: occupiesTopBanner, assistantMode: isAssistant },
     );
     return () => {
       topBannerVisibilityStore.set((prev) =>
         prev.active ? { active: false, assistantMode: false } : prev,
       );
     };
-  }, [variant, visible, workbenchMode]);
+  }, [isFloatingCorner, variant, visible, workbenchMode]);
 
   const allowAutoDismiss = shouldAutoDismissQuotaBanner({
     visible,
     alertBatchKey,
-    paused,
+    paused: paused || switcherOpen,
     severity: summary?.severity,
     documentVisible,
     windowFocused,
@@ -337,11 +368,13 @@ export const QuotaAlertDock = memo(function QuotaAlertDock({
 
   const handleDismiss = useCallback(() => {
     setPaused(false);
+    setSwitcherOpen(false);
     acknowledgeVisibleQuotaAlerts({ flush: true });
   }, []);
 
-  const handleOpenQuotas = useCallback(() => {
+  const handleOpenSettings = useCallback(() => {
     setPaused(false);
+    setSwitcherOpen(false);
     acknowledgeVisibleQuotaAlerts({ flush: true });
     if (onOpenQuotas) {
       onOpenQuotas();
@@ -349,6 +382,14 @@ export const QuotaAlertDock = memo(function QuotaAlertDock({
       openSettingsFrame("quotas");
     }
   }, [onOpenQuotas]);
+
+  const handleOpenQuotas = useCallback(() => {
+    if (isFloatingCorner && !onOpenQuotas) {
+      setSwitcherOpen((prev) => !prev);
+      return;
+    }
+    handleOpenSettings();
+  }, [handleOpenSettings, isFloatingCorner, onOpenQuotas]);
 
   const handleQuickSwitchAndRecover = useCallback(async () => {
     if (!exhaustedRecoveryPlan || switching) return;
@@ -382,15 +423,111 @@ export const QuotaAlertDock = memo(function QuotaAlertDock({
   const dockModeClass =
     variant === "mobile"
       ? "is-mobile"
-      : workbenchMode === "assistant"
-        ? "is-assistant"
-        : isSplitWorkPane
-          ? isWorkFlow
-            ? "is-work is-split is-flow"
-            : "is-work is-split"
-          : isWorkFlow
-            ? "is-work is-flow"
-            : "is-work";
+      : isFloatingCorner
+        ? `is-work is-floating-corner${isSplitWorkPane ? " is-split" : ""}${hasActiveChatComposer && !panelOpen ? " has-composer-clearance" : ""}`
+        : workbenchMode === "assistant"
+          ? "is-assistant"
+          : isSplitWorkPane
+            ? isWorkFlow
+              ? "is-work is-split is-flow"
+              : "is-work is-split"
+            : isWorkFlow
+              ? "is-work is-flow"
+              : "is-work";
+
+  if (isFloatingCorner) {
+    const quickSwitchLabel = exhaustedRecoveryPlan
+      ? switching
+        ? "换号续跑中…"
+        : `一键换号 · ${exhaustedRecoveryPlan.shortAlias}${exhaustedRecoveryPlan.pctText ? ` ${exhaustedRecoveryPlan.pctText}` : ""}`
+      : "";
+    return (
+      <div
+        className={`pk-quota-alert-dock ${dockModeClass}`}
+        data-testid="quota-alert-dock"
+        data-placement={placement}
+        role="status"
+        aria-live="polite"
+      >
+        <QuotaAlertSwitchPopover
+          open={switcherOpen}
+          alerts={alerts}
+          onlineHosts={onlineHosts}
+          registeredAccounts={registeredAccounts}
+          onClose={() => setSwitcherOpen(false)}
+          onOpenSettings={handleOpenSettings}
+          onSwitchedSuccess={handleDismiss}
+        />
+        <div
+          className={`pk-quota-alert-card is-floating-card sev-${summary.severity}`}
+          data-testid="quota-alert-card"
+          data-severity={summary.severity}
+          data-count={alerts.length}
+          onMouseEnter={() => setPaused(true)}
+          onMouseLeave={() => setPaused(false)}
+          onFocus={() => setPaused(true)}
+          onBlur={() => setPaused(false)}
+        >
+          <div className="pk-quota-float-head">
+            <span className={`pk-quota-alert-icon sev-${summary.severity}`} aria-hidden="true">
+              {isCriticalTone ? <ShieldAlert size={14} /> : <AlertTriangle size={14} />}
+            </span>
+            <div className="pk-quota-float-copy">
+              <div className="pk-quota-float-title truncate" title={summary.line}>
+                {summary.title}
+              </div>
+              {summary.subtitle ? (
+                <div className="pk-quota-float-sub mono truncate" title={summary.subtitle}>
+                  {summary.subtitle}
+                </div>
+              ) : null}
+            </div>
+            <button
+              type="button"
+              className="pk-quota-alert-close"
+              aria-label="关闭额度提醒"
+              data-testid="quota-alert-close-btn"
+              onClick={handleDismiss}
+            >
+              <X size={13} />
+            </button>
+          </div>
+          <div className={`pk-quota-float-actions${exhaustedRecoveryPlan ? "" : " is-single"}`}>
+            {exhaustedRecoveryPlan ? (
+              <button
+                type="button"
+                className="pk-quota-alert-primary"
+                data-testid="quota-alert-quick-switch-btn"
+                disabled={switching}
+                title={exhaustedRecoveryPlan.label}
+                onClick={() => void handleQuickSwitchAndRecover()}
+              >
+                <ArrowLeftRight size={12} aria-hidden="true" />
+                <span className="truncate">{quickSwitchLabel}</span>
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="pk-quota-alert-view"
+              data-testid="quota-alert-open-btn"
+              aria-expanded={switcherOpen}
+              onClick={handleOpenQuotas}
+            >
+              <span>查看</span>
+              <ChevronUp
+                size={12}
+                aria-hidden="true"
+                style={{
+                  transform: switcherOpen ? "rotate(180deg)" : undefined,
+                  transition: "transform 140ms ease",
+                }}
+              />
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div

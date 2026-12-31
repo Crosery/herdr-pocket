@@ -2520,7 +2520,6 @@ export const DesktopShell = memo(function DesktopShell({
           style={workbenchMode !== "work" ? { display: "none" } : undefined}
         >
           <ShellTabs onNewTerminal={handleShellNewTerminal} onNewAgent={handleShellNewAgent} onNewSpace={() => newSpace(null)} padForLights={collapsed} />
-          <QuotaAlertDock variant="desktop" placement="work-flow" />
           <div className="v3-body">
             <ShellMain
               hidden={workbenchMode !== "work"}
@@ -2541,7 +2540,7 @@ export const DesktopShell = memo(function DesktopShell({
       ) : null}
       {browserHubOpen ? <BrowserSpacesHub /> : null}
       <AiBrowserPluginNotice />
-      {workbenchMode === "assistant" ? <QuotaAlertDock variant="desktop" /> : null}
+      {workbenchMode === "work" ? <QuotaAlertDock variant="desktop" placement="floating-corner" /> : workbenchMode === "assistant" ? <QuotaAlertDock variant="desktop" /> : null}
       <SessionRecoveryModal />
       <ModifierChordHud />
       <PocketDroplet />

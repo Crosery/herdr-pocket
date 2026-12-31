@@ -81,6 +81,79 @@ export function isSameInlineQuotaError(
   return Boolean(prev && prev.kind === next.kind && prev.statusNote === next.statusNote);
 }
 
+/**
+ * Decides whether a previously screen-verified inline error should stay sticky across a `rawHcSig`
+ * change while a background rescan confirms or clears it.
+ *
+ * Prevents 3-minute `hc.inline_quota_error` flapping & repeated desktop error chimes whenever `hc`
+ * refreshes volatile `status_ms` / non-clearing metadata on an already-stopped errored agent.
+ * Immediately returns `false` on any genuine forward/clearing transition (working turn started,
+ * turn advanced, process/session replaced, or raw `hc` itself exited errored state).
+ */
+export function shouldPreserveInlineErrorOnRawSigDrift(
+  prevRawSig: string,
+  nextRawSig: string,
+  nextState: { rawStatus: string; rawErrored: boolean },
+): boolean {
+  if (prevRawSig === nextRawSig) return true;
+  if (nextState.rawStatus === "working" || nextState.rawStatus === "exited") return false;
+  if (!prevRawSig.startsWith("hc:") || !nextRawSig.startsWith("hc:")) return false;
+  const prevParts = prevRawSig.split(":");
+  const nextParts = nextRawSig.split(":");
+  // Format: hc:<status>:<status_ms>:<turn>:<statusKind>:<statusNote...>:<errored>
+  if (prevParts.length < 7 || nextParts.length < 7) return false;
+  const prevStatus = prevParts[1];
+  const nextStatus = nextParts[1];
+  const prevTurn = prevParts[3];
+  const nextTurn = nextParts[3];
+  const prevErrored = prevParts[prevParts.length - 1];
+  const nextErrored = nextParts[nextParts.length - 1];
+  // Turn advanced or agent moved into working -> genuine progression, clear immediately.
+  if (prevTurn !== nextTurn) return false;
+  if (prevStatus !== nextStatus && nextStatus === "working") return false;
+  // Raw hc explicitly cleared a raw errored flag -> allow immediate clear.
+  if (prevErrored === "1" && nextErrored === "0" && !nextState.rawErrored) return false;
+  return true;
+}
+
+/**
+ * Bounded per-agent semantic dedup latch for `hc.inline_quota_error` / `hc.inline_error` log notes.
+ * Ensures the same `(kind, statusNote)` on the same agent is logged ONCE until the screen genuinely
+ * clears the error or a different error replaces it.
+ */
+export class InlineErrorNoteDedup {
+  private readonly lastSigByAgent = new Map<string, string>();
+  private readonly maxEntries: number;
+
+  constructor(maxEntries = 512) {
+    this.maxEntries = Math.max(32, Math.floor(maxEntries));
+  }
+
+  /** Returns `true` only when `(kind, statusNote)` has not already been noted for `agentKey`. */
+  shouldEmit(agentKey: string, error: { kind: string; statusNote: string }): boolean {
+    const sig = `${error.kind}\u0000${error.statusNote}`;
+    if (this.lastSigByAgent.get(agentKey) === sig) return false;
+    this.lastSigByAgent.delete(agentKey);
+    this.lastSigByAgent.set(agentKey, sig);
+    while (this.lastSigByAgent.size > this.maxEntries) {
+      const oldest = this.lastSigByAgent.keys().next().value;
+      if (oldest === undefined) break;
+      this.lastSigByAgent.delete(oldest);
+    }
+    return true;
+  }
+
+  clear(agentKey: string): void {
+    this.lastSigByAgent.delete(agentKey);
+  }
+
+  prune(liveKeys: ReadonlySet<string>): void {
+    for (const key of this.lastSigByAgent.keys()) {
+      if (!liveKeys.has(key)) this.lastSigByAgent.delete(key);
+    }
+  }
+}
+
 interface FalseWorkingEntry {
   notedTarget: string;
   consecutiveClearFrames: number;

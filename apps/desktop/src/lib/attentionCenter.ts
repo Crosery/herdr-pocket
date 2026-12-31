@@ -81,10 +81,28 @@ function isIncidentCategory(category: AttentionCategory | null): category is Inc
   return category === "approval" || category === "question" || category === "error";
 }
 
+/** Deterministic error notification identity independent of volatile `statusSince` ticks. */
+export function stableErrorNotificationIdentity(
+  agent: Pick<Agent, "key" | "sessionKey" | "programPid" | "errorKind" | "statusNote">,
+): string {
+  const scope = agent.sessionKey || (agent.programPid ? `pid:${agent.programPid}` : agent.key);
+  const normNote = (agent.statusNote ?? "").trim().replace(/\s+/g, " ").slice(0, 160);
+  const data = JSON.stringify(["err", scope, agent.errorKind ?? "", normNote]);
+  let hash = 0xcbf29ce484222325n;
+  for (let i = 0; i < data.length; i += 1) {
+    hash = BigInt.asUintN(64, (hash ^ BigInt(data.charCodeAt(i))) * 0x100000001b3n);
+  }
+  return `err:${hash.toString(36)}`;
+}
+
 /** A change detector only. Never put a private prompt, option or session key in storage.
  * Use the full prompt identity even for older hosts without a PID or session key. */
 export function attentionIncidentSignature(agent: Agent, category: AttentionCategory): string {
-  const data = JSON.stringify([category, agent.status, !!agent.errored, agent.statusNote, promptIdentity(agent)]);
+  const data = JSON.stringify(
+    category === "error"
+      ? [category, !!agent.errored, agent.errorKind ?? "", agent.statusNote, agent.sessionKey, agent.programPid, agent.turn]
+      : [category, agent.status, !!agent.errored, agent.statusNote, promptIdentity(agent)],
+  );
   let hash = 0xcbf29ce484222325n;
   for (let i = 0; i < data.length; i++) {
     hash = BigInt.asUintN(64, (hash ^ BigInt(data.charCodeAt(i))) * 0x100000001b3n);
@@ -516,7 +534,8 @@ export function reconcileAttentionSnapshot(
         itemMap.delete(a.key);
         supersededDismissal = true;
       }
-    } else {
+    } else if (a.status === "working" || a.status === "done") {
+      // Clear dismissal only on a genuine forward transition, not on transient idle/unknown flaps.
       tracker.dismissedSigByKey?.delete(a.key);
     }
 
@@ -539,7 +558,7 @@ export function reconcileAttentionSnapshot(
       continue;
     }
 
-    const frozenIdentity = noticeIdentity(a);
+    const frozenIdentity = category === "error" ? stableErrorNotificationIdentity(a) : noticeIdentity(a);
     if (isIncidentCategory(category)) {
       const item = card(previous?.signature === sig ? previous.ts : now);
       itemMap.set(a.key, item);

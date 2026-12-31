@@ -16,7 +16,7 @@ import { computeExactTerminalGrid, getCachedActiveTerminalPaneBox, recordActiveT
 import { COMPOSITION_FINALIZE_DELAY_MS, attachTerminalImeBridge, chunkTerminalInputPayload, isImeKeyEvent, patchXtermCompositionHelper, shouldResetTerminalImeOnKeyDown, type XtermCompositionHelperLike } from "../lib/terminalIme";
 import { computeVerticalCenterMarginPx, createTerminalWheelController, focusTerminalWithoutScroll, hasXtermRendererDims, isTerminalBareModifierKey, isTerminalMouseReport, isTerminalNonInputReport, isTerminalRendererReady, measureTerminalCellCss, needsTerminalBottomSnap, paintTerminalViewportImmediate, reconcileTerminalBottomSticky, resolveLiveResizeContentWidth, safeFitTerminal, safeProposeDimensions, safeResizeTerminal, snapTerminalViewportImmediate, wakeTerminalRendererImmediate } from "../lib/terminalScroll";
 import { shouldReportTerminalLayoutJump, trackTerminalImeEvent, trackTerminalLayoutJump, trackTerminalReveal } from "../lib/uiTelemetry";
-import { canPromoteTerminal, createTerminalBacking, createTerminalReplay, paintTerminalHandoff } from "../lib/terminalFrameHandoff"; import { dispatchVoiceTranscriptToTerminal } from "../lib/terminalVoiceGuard";
+import { canPromoteTerminal, createTerminalBacking, createTerminalReplay, hasTerminalPixels, paintTerminalHandoff } from "../lib/terminalFrameHandoff"; import { dispatchVoiceTranscriptToTerminal } from "../lib/terminalVoiceGuard"; import { isSubpixelBoxJitter, resolveStableTerminalGrid, shouldDeferReplayReset, shouldRecoverWebglToDom, shouldSendPtyResize } from "../lib/terminalStability";
 import { formatFallbackScreenWrite, isRawTerminalSeqOutOfOrder } from "../lib/terminalSeq";
 import {
   classifyTerminalLink,
@@ -151,6 +151,7 @@ import {
 } from "../lib/terminalWebglPool";
 import {
   clearTerminalTextureAtlasSafe,
+  isWebglAtlasBackingStoreHealthy,
   patchWebglAddonInstance,
   refreshWarmWebglAddon,
   unregisterWebglAddonInstance,
@@ -676,7 +677,7 @@ export function TerminalSurface({
   const termRef = useRef<XTerm | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const webglRef = useRef<WebglAddon | null>(null);
-  const attachWebglRef = useRef<(() => void) | null>(null);
+  const attachWebglRef = useRef<(() => void) | null>(null); const fallbackToDomRef = useRef<(() => void) | null>(null);
   const detachWebglRef = useRef<(() => void) | null>(null);
   const markWebglInactiveRef = useRef<(() => void) | null>(null);
   const touchWarmWebglRef = useRef<(() => void) | null>(null);
@@ -1343,7 +1344,7 @@ export function TerminalSurface({
       const display = currentDisplay(term);
       const sig = `${localConnId ?? "relay"}:${term.cols}x${term.rows}@${display.cell[0]}x${display.cell[1]}@${display.bg}`;
       const prevPty = ptySizeRef.current;
-      if (lastResizeSigRef.current === sig && prevPty?.cols === term.cols && prevPty.rows === term.rows) return;
+      if (!shouldSendPtyResize({ nextCols: term.cols, nextRows: term.rows, lastSentSig: lastResizeSigRef.current, nextSig: sig, ptyCols: prevPty?.cols ?? null, ptyRows: prevPty?.rows ?? null })) return;
       lastResizeSigRef.current = sig;
       const curBoxW = hostRef.current?.clientWidth ?? 0;
       const curBoxH = hostRef.current?.clientHeight ?? 0;
@@ -2196,7 +2197,7 @@ export function TerminalSurface({
         });
         term.loadAddon(addon);
         webglRef.current = addon;
-        patchWebglAddonInstance(addon);
+        patchWebglAddonInstance(addon, { onFatalGlyphFailure: () => { if (webglRef.current === addon) fallbackToDom(); } });
         removeWebglContextLostListener?.();
         removeWebglContextLostListener = attachImmediateWebglContextLossListener(addon, hostEl, () => {
           if (webglRef.current === addon) fallbackToDom();
@@ -2208,7 +2209,7 @@ export function TerminalSurface({
         fallbackToDom();
       }
     };
-    attachWebglRef.current = attachWebgl;
+    attachWebglRef.current = attachWebgl; fallbackToDomRef.current = fallbackToDom;
     detachWebglRef.current = detachWebgl;
     markWebglInactiveRef.current = markWebglInactive;
     touchWarmWebglRef.current = touchWarmWebgl;
@@ -3858,7 +3859,7 @@ export function TerminalSurface({
       if (alive) {
         const needsInitialReveal = !initialReadyDone;
         const decodedText = textDecoder.decode(merged);
-        const resetForRaw = pendingResetBeforeRawFlush && decodedText.length > 0;
+        const resetForRaw = pendingResetBeforeRawFlush && !shouldDeferReplayReset(decodedText);
         const doReclaimAfterRaw = reclaimAfterInitialRaw;
         if (resetForRaw && initialReadyDone && activeRef.current && webglRef.current) backing.paint(webglRef.current, 0, term.rows - 1, true);
         const closeBarrier = resetForRaw ? replay.begin(initialReadyDone && activeRef.current) : null;
@@ -4259,8 +4260,16 @@ export function TerminalSurface({
         searchLiveRecomputeTimerRef.current = null;
       }
     };
+    const verifyActiveWebglHealth = () => {
+      const addon = webglRef.current;
+      if (!alive || !activeRef.current || !addon || termRef.current !== term) return;
+      const gl = getWebglAddonContext(addon);
+      if (shouldRecoverWebglToDom({ hasWebgl: true, contextLost: Boolean(gl?.isContextLost?.()), hasPixels: hasTerminalPixels(term, addon) })) { fallbackToDom(); return; }
+      if (!isWebglAtlasBackingStoreHealthy(addon)) clearTerminalTextureAtlasSafe(term, addon);
+    };
     const onWindowIdleOrMemoryPressure = (ev?: Event) => {
-      if (!alive || activeRef.current) return;
+      if (!alive) return;
+      if (activeRef.current) { if (ev?.type === "pocket:memory-pressure") requestAnimationFrame(verifyActiveWebglHealth); return; }
       cancelPendingBackgroundFrames();
       if (unsubRelay) {
         suspendInactiveRelayStream();
@@ -4642,43 +4651,35 @@ export function TerminalSurface({
       if (w <= 0 || h <= 0) return;
 
       const prevBox = lastObservedBoxRef.current;
-      const boxChanged = Math.abs(w - prevBox.w) >= 1 || Math.abs(h - prevBox.h) >= 1;
-      const canClaimLayout =
-        typeof document === "undefined" || document.hasFocus() || isInteractiveResizeActive();
+      const subpixelJitter = isSubpixelBoxJitter(prevBox.w, prevBox.h, w, h);
+      const boxChanged = !subpixelJitter && (Math.abs(w - prevBox.w) >= 1 || Math.abs(h - prevBox.h) >= 1);
+      const canClaimLayout = typeof document === "undefined" || document.hasFocus() || isInteractiveResizeActive();
       if (boxChanged) {
         lastObservedBoxRef.current = { w, h };
         if (canClaimLayout) externalSizeOverrideRef.current = false;
+      } else if (subpixelJitter && ptySizeRef.current?.cols === term.cols && ptySizeRef.current?.rows === term.rows) {
+        return;
       }
       if (externalSizeOverrideRef.current && !paneOwnsFocus() && !windowOwnsActivePane()) return;
       externalSizeOverrideRef.current = false;
-
       const [cw, ch] = refreshCachedCellSize(term);
       const availW = resolveLiveResizeContentWidth(w, term);
-      const grid = proposeGridFast(availW, h, cw, ch);
-      if (!grid) {
-        syncResize(term);
-        return;
-      }
+      const grid = resolveStableTerminalGrid({ fitProposed: safeProposeDimensions(fitAddon, term), fastProposed: proposeGridFast(availW, h, cw, ch) });
+      if (!grid) { syncResize(term); return; }
       const dimsChanged = grid.cols !== term.cols || grid.rows !== term.rows;
       if (dimsChanged) {
         const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
         safeResizeTerminal(term, grid.cols, grid.rows);
         if (wasAtBottomRef.current) snapTerminalViewportImmediate(term, true, 0);
         lastResizeCostMs = (typeof performance !== "undefined" ? performance.now() : Date.now()) - t0;
-        if (showHud && prevBox.w > 0 && prevBox.h > 0) {
-          flashResizeHud(grid.cols, grid.rows);
-        }
+        if (showHud && prevBox.w > 0 && prevBox.h > 0) flashResizeHud(grid.cols, grid.rows);
       }
       centerScreenVerticalGap(hostRef.current, term);
       paintOverlays();
-
+      const ptyNeedsSync = dimsChanged || !ptySizeRef.current || ptySizeRef.current.cols !== term.cols || ptySizeRef.current.rows !== term.rows;
       const now = typeof performance !== "undefined" ? performance.now() : Date.now();
-      const inInteractive =
-        isInteractiveResizeActive() || Boolean(hostEl.closest('[data-sash-dragging="true"]'));
-      if (now - lastPtySyncAt >= (inInteractive ? 65 : 55)) {
-        lastPtySyncAt = now;
-        flushPtyResize(term);
-      }
+      const inInteractive = isInteractiveResizeActive() || Boolean(hostEl.closest('[data-sash-dragging="true"]'));
+      if (ptyNeedsSync && now - lastPtySyncAt >= (inInteractive ? 65 : 55)) { lastPtySyncAt = now; flushPtyResize(term); }
     };
 
     const scheduleSettleFlush = (delayMs: number) => {
@@ -4789,12 +4790,9 @@ export function TerminalSurface({
           }
         }
       } else if (activeRef.current) {
-        if (pendingViewportSyncRef.current) {
-          scheduleSettleFlush(24);
-        }
-        if (hasOverlayContent()) {
-          scheduleOverlay();
-        }
+        requestAnimationFrame(verifyActiveWebglHealth);
+        if (pendingViewportSyncRef.current) scheduleSettleFlush(24);
+        if (hasOverlayContent()) scheduleOverlay();
       }
     };
     if (typeof document !== "undefined") {
@@ -4848,6 +4846,7 @@ export function TerminalSurface({
         mountWebglRaf = 0;
       }
       if (attachWebglRef.current === attachWebgl) attachWebglRef.current = null;
+      if (fallbackToDomRef.current === fallbackToDom) fallbackToDomRef.current = null;
       if (detachWebglRef.current === detachWebgl) detachWebglRef.current = null;
       if (markWebglInactiveRef.current === markWebglInactive) markWebglInactiveRef.current = null;
       if (touchWarmWebglRef.current === touchWarmWebgl) touchWarmWebglRef.current = null;
@@ -5098,7 +5097,7 @@ export function TerminalSurface({
       clearDirtyWhileInactive: () => {
         dirtyWhileInactiveRef.current = false;
       },
-      paintViewport: () => paintTerminalHandoff(term, webglRef.current, () => detachWebglRef.current?.()),
+      paintViewport: () => paintTerminalHandoff(term, webglRef.current, () => (fallbackToDomRef.current ?? detachWebglRef.current)?.()),
     });
 
     const id = requestAnimationFrame(() => {

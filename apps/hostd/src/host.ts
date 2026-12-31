@@ -200,7 +200,7 @@ import { CachedModelCatalog, RevisionHotCache } from "./hotReadCache.ts";
 import { BoundedUnifloSemaphore, UNIFLO_JSON_WORKER_BYTES } from "./unifloTransport.ts";
 import { AdaptiveDebouncer, AgentSnapshotDiffer, FOREGROUND_INTERACTIVE_RPCS, HostLoadController, runBoundedWithYield } from "./hostBackpressure.ts";
 import { FILES_READ_HARD_DEADLINE_MS, FileReadDeadlineError, withFileReadDeadline } from "./fileReadBudget.ts";
-import { FalseWorkingHysteresis } from "./inlineQuotaGuard.ts";
+import { FalseWorkingHysteresis, InlineErrorNoteDedup, shouldPreserveInlineErrorOnRawSigDrift } from "./inlineQuotaGuard.ts";
 import { SessionBindDiagDeduper, evaluateSessionUnboundDiag } from "./sessionBindDisambig.ts";
 import { binding, ObservedModels, projectModelReadback } from "./observedModels.ts";
 import { buildHostScopedQueueId, brandEnv, checkAgentDeliveryTarget, classifyAgentErrorKind, modelSwitchReceipt, type AgentDeliveryTargetFence, type ModelSwitchOutcome } from "@herdr-pocket/protocol";
@@ -768,6 +768,7 @@ export class Host {
   private falseWorkingByAgent = new Map<string, string>();
   /** Idle-epoch telemetry latch with frame-count hysteresis so `hc.false_working` never spams on TUI repaint flicker. */
   private falseWorkingNotedByAgent = new FalseWorkingHysteresis();
+  private inlineErrorNotedByAgent = new InlineErrorNoteDedup();
   private darwinFdRefreshInFlight: Promise<boolean> | null = null;
   private darwinFdRefreshPending: { agents: readonly Agent[]; force: boolean } | null = null;
   private sessionReads = new SessionRpcReader({
@@ -2083,13 +2084,15 @@ export class Host {
       const swarmWarn = this.screenSwarmWarningByAgent.get(next.key);
       const inlineErr = this.inlineQuotaErrorByAgent.get(next.key);
       const tailErr = this.unifloTailErrorByAgent.get(next.key);
+      const inlineSticky = Boolean(inlineErr && shouldPreserveInlineErrorOnRawSigDrift(inlineErr.rawSig, rawSig, { rawStatus, rawErrored: Boolean(next.errored) }));
       const p0Err =
-        inlineErr && inlineErr.rawSig === rawSig
+        inlineErr && inlineSticky
           ? { kind: inlineErr.error.kind, statusNote: inlineErr.error.statusNote }
           : tailErr && tailErr.rawSig === rawSig && tailErr.sessionKey === next.sessionKey
             ? { kind: tailErr.errorKind, statusNote: tailErr.statusNote }
             : null;
-      if (inlineErr && inlineErr.rawSig !== rawSig) this.inlineQuotaErrorByAgent.delete(next.key);
+      if (inlineErr && !inlineSticky) { this.inlineQuotaErrorByAgent.delete(next.key); this.inlineErrorNotedByAgent.clear(next.key); }
+      else if (inlineErr && inlineErr.rawSig !== rawSig) { this.scheduleInteractionRescan(300); }
       if (tailErr && (tailErr.rawSig !== rawSig || tailErr.sessionKey !== next.sessionKey)) this.unifloTailErrorByAgent.delete(next.key);
       if (p0Err) {
         this.falseReviewBlockedByAgent.delete(next.key); this.staleBlockedResumedByAgent.delete(next.key);
@@ -2157,7 +2160,7 @@ export class Host {
     });
     const enriched = this.waits.decorate(normalized);
     const liveKeys = new Set(enriched.map(a => a.key));
-    this.inlineQuotaRecovery.prune(liveKeys);
+    this.inlineQuotaRecovery.prune(liveKeys); this.inlineErrorNotedByAgent.prune(liveKeys);
     this.liveQuestionToolByAgent.prune(liveKeys);
     if (this.quietRestoredByAddr.size > 0) {
       const liveHcAddrs = new Set(enriched.filter((a) => a.source === "hc").map((a) => a.localId));
@@ -5046,10 +5049,12 @@ export class Host {
                 this.inlineQuotaErrorByAgent.set(a.key, { rawSig: beforeRawSig, error: inlineErr });
                 changed = true;
                 const isQuota = isQuotaOrRateLimitErrorKind(inlineErr.kind);
-                this.note("warn", isQuota ? "hc.inline_quota_error" : "hc.inline_error",
-                  `detected inline ${inlineErr.kind} error on ${a.localId} (${rawHarness}): ${inlineErr.statusNote}`,
-                  { agent: a.key, harness: rawHarness, kind: inlineErr.kind });
-                if (isQuota && !process.env.NODE_TEST_CONTEXT) void this.getQuotaRecovery().maybeAutoSwitchForHarness(rawHarness);
+                if (this.inlineErrorNotedByAgent.shouldEmit(a.key, inlineErr)) {
+                  this.note("warn", isQuota ? "hc.inline_quota_error" : "hc.inline_error",
+                    `detected inline ${inlineErr.kind} error on ${a.localId} (${rawHarness}): ${inlineErr.statusNote}`,
+                    { agent: a.key, harness: rawHarness, kind: inlineErr.kind });
+                  if (isQuota && !process.env.NODE_TEST_CONTEXT) void this.getQuotaRecovery().maybeAutoSwitchForHarness(rawHarness);
+                }
               } else if (prevErr && prevErr.rawSig !== beforeRawSig) {
                 this.inlineQuotaErrorByAgent.set(a.key, { rawSig: beforeRawSig, error: inlineErr });
               }
@@ -5060,6 +5065,7 @@ export class Host {
             return;
           }
           if (this.inlineQuotaErrorByAgent.delete(a.key)) {
+            this.inlineErrorNotedByAgent.clear(a.key);
             changed = true;
           }
           if (rawErrored) {

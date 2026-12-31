@@ -1720,6 +1720,8 @@ export function evaluateQuotaAlerts(
     const source =
       typeof bar.source === "string" && bar.source.trim() ? bar.source.trim() : undefined;
     const account = sanitizeAccountLabel(bar.account);
+    const accountKey = normalizeHostField(bar.accountKey);
+    const workspaceKey = normalizeHostField(bar.workspaceKey);
     const hostId = normalizeHostField(bar.hostId);
     const hostName = normalizeHostField(bar.hostName);
     const hostNames = hostName ? [hostName] : undefined;
@@ -1728,7 +1730,10 @@ export function evaluateQuotaAlerts(
     const resetText = formatQuotaResetCountdown(resetAt, effectiveNow);
     const windowMinutes = inferQuotaWindowMinutes(bar);
     const pace = computeQuotaPace(usedPct, resetAt, windowMinutes, effectiveNow);
-    const alertKey = `${providerKey}|${account ?? ""}|${windowLabel}|${resetAt ?? 0}|${severity}`;
+    const alertIdentity = accountKey
+      ? `${accountKey}${workspaceKey ? `:${workspaceKey}` : ""}`
+      : (account ?? "");
+    const alertKey = `${providerKey}|${alertIdentity}|${windowLabel}|${resetAt ?? 0}|${severity}`;
 
     const item: QuotaAlertItem = {
       alertKey,
@@ -1736,6 +1741,8 @@ export function evaluateQuotaAlerts(
       providerTitle,
       ...(source ? { source } : {}),
       ...(account ? { account } : {}),
+      ...(accountKey ? { accountKey } : {}),
+      ...(workspaceKey ? { workspaceKey } : {}),
       ...(hostId ? { hostId } : {}),
       ...(hostName ? { hostName } : {}),
       ...(hostNames ? { hostNames } : {}),

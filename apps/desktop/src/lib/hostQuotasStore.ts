@@ -21,6 +21,13 @@ import {
   recordLocalQuotaAlertAcks,
   syncedUiStateStore,
 } from "./uiStateSync";
+import {
+  buildCanonicalQuotaNotificationKey,
+  clearPersistedNotifiedQuotaWindows,
+  filterAndRecordPersistedQuotaAlerts,
+  loadPersistedNotifiedQuotaWindows,
+  savePersistedNotifiedQuotaWindows,
+} from "./quotaAlertDedup";
 
 export type QuotaAlertWarnPct = (typeof QUOTA_ALERT_THRESHOLD_OPTIONS)[number];
 
@@ -330,14 +337,20 @@ syncedUiStateStore.subscribe(() => {
 });
 
 const notifiedAlertKeys = new Set<string>();
+let persistedNotifiedQuotaWindows: SyncedQuotaAlertAckV1 | null = null;
 const quotaAlertToastListeners = new Set<(alert: QuotaAlertItem) => void>();
 
+function getPersistedNotifiedWindows(): SyncedQuotaAlertAckV1 {
+  if (persistedNotifiedQuotaWindows === null) {
+    persistedNotifiedQuotaWindows = loadPersistedNotifiedQuotaWindows();
+  }
+  return persistedNotifiedQuotaWindows;
+}
+
 /**
- * Pure deterministic alert deduplicator keyed strictly on `alert.alertKey`
- * (`provider|account|windowLabel|resetAt|severity`):
+ * Pure deterministic alert deduplicator keyed on canonical aligned `(provider, accountScope, window, resetAt, severity)`:
  * - When `enabled` is `false`, returns `[]` without mutating `seenKeys`.
- * - Each unique `(provider, account, window, resetAt, severity)` fires at most once per reset cycle;
- *   escalating severity (`warn -> critical -> exhausted`) or rolling to a new `resetAt` fires again.
+ * - Absorbs sub-minute countdown drift so repeated polls for the same reset cycle never re-fire.
  * - `seenKeys` is FIFO-capped at `MAX_NOTIFIED_QUOTA_ALERTS` (256) for O(1) bounded memory.
  */
 export function collectNewQuotaAlerts(
@@ -349,13 +362,15 @@ export function collectNewQuotaAlerts(
   const fresh: QuotaAlertItem[] = [];
   for (let i = 0; i < alerts.length; i += 1) {
     const alert = alerts[i]!;
-    if (!alert || !alert.alertKey || seenKeys.has(alert.alertKey)) continue;
+    if (!alert || !alert.alertKey) continue;
+    const canonicalKey = buildCanonicalQuotaNotificationKey(alert);
+    if (seenKeys.has(alert.alertKey) || seenKeys.has(canonicalKey)) continue;
     while (seenKeys.size >= MAX_NOTIFIED_QUOTA_ALERTS) {
       const oldest = seenKeys.values().next().value;
       if (oldest === undefined) break;
       seenKeys.delete(oldest);
     }
-    seenKeys.add(alert.alertKey);
+    seenKeys.add(canonicalKey);
     fresh.push(alert);
   }
   return fresh;
@@ -544,7 +559,12 @@ export function setHostQuotasSnapshot(
     getAcknowledgedQuotaAlerts(),
     prefs.alertsEnabled,
   );
-  const fresh = collectNewQuotaAlerts(eligible, notifiedAlertKeys, prefs.alertsEnabled);
+  const persisted = filterAndRecordPersistedQuotaAlerts(eligible, getPersistedNotifiedWindows(), prefs.alertsEnabled);
+  if (persisted.changed) {
+    persistedNotifiedQuotaWindows = persisted.nextWindows;
+    savePersistedNotifiedQuotaWindows(persisted.nextWindows);
+  }
+  const fresh = collectNewQuotaAlerts(persisted.fresh, notifiedAlertKeys, prefs.alertsEnabled);
   dispatchQuotaAlertNotifications(fresh);
   reconcileQuotaAlertCenter();
 }
@@ -841,6 +861,7 @@ export function clearHostQuotasStoreForTest(): void {
   ]);
   const prevGlobalListeners = [...allHostsListeners];
   entriesByHostId.clear(); inflightByKey.clear(); hostEpochById.clear(); notifiedAlertKeys.clear();
+  persistedNotifiedQuotaWindows = null; clearPersistedNotifiedQuotaWindows();
   allHostsListeners.clear();
   allHostsRevision = 0;
   storeResetEpoch += 1;

@@ -10,10 +10,29 @@ export interface TerminalErrorBannerProps {
   onSwitchToChat?: () => void;
 }
 
+/** Bounded in-memory dismissal latch keyed by `agent.key` so tab switches / remounts keep dismissed error banners hidden until error changes or genuinely clears. */
+const MAX_DISMISSED_TERM_BANNERS = 512;
+const dismissedBannerSigByAgent = new Map<string, string>();
+
+function recordDismissedBannerSig(agentKey: string, sig: string): void {
+  dismissedBannerSigByAgent.delete(agentKey);
+  dismissedBannerSigByAgent.set(agentKey, sig);
+  while (dismissedBannerSigByAgent.size > MAX_DISMISSED_TERM_BANNERS) {
+    const oldest = dismissedBannerSigByAgent.keys().next().value;
+    if (oldest === undefined) break;
+    dismissedBannerSigByAgent.delete(oldest);
+  }
+}
+
+export function clearDismissedTerminalErrorBannersForTest(): void {
+  dismissedBannerSigByAgent.clear();
+}
+
 /**
  * Compact 1-line collapsible error / Swarm-failure banner shown at the top of the Terminal view
  * whenever `agent.errored` is true or `(agent.subagentsFailed > 0 || agent.warningNote)` is set.
- * Non-blocking and dismissible per error signature; automatically re-surfaces if a new error arrives.
+ * Non-blocking and dismissible per error signature; stays dismissed across remounts until a new
+ * error arrives or the agent genuinely starts working/clears the error.
  */
 export const TerminalErrorBanner = memo(function TerminalErrorBanner({
   agent,
@@ -26,13 +45,24 @@ export const TerminalErrorBanner = memo(function TerminalErrorBanner({
     ? `${agent.key}\u0000${meta.errored ? "1" : "0"}\u0000${meta.errorKind ?? ""}\u0000${meta.statusNote}\u0000${meta.subagentsFailed}\u0000${meta.warningNote}`
     : "";
 
-  const [dismissedSig, setDismissedSig] = useState<string>("");
+  const [dismissedSig, setDismissedSig] = useState<string>(
+    () => dismissedBannerSigByAgent.get(agent.key) ?? "",
+  );
 
   useEffect(() => {
-    if (!hasNotice && dismissedSig) setDismissedSig("");
-  }, [dismissedSig, hasNotice]);
+    setDismissedSig(dismissedBannerSigByAgent.get(agent.key) ?? "");
+  }, [agent.key]);
 
-  if (!hasNotice || dismissedSig === signature) return null;
+  useEffect(() => {
+    if (!hasNotice && agent.status === "working") {
+      dismissedBannerSigByAgent.delete(agent.key);
+      if (dismissedSig) setDismissedSig("");
+    }
+  }, [agent.key, agent.status, dismissedSig, hasNotice]);
+
+  if (!hasNotice || dismissedSig === signature || dismissedBannerSigByAgent.get(agent.key) === signature) {
+    return null;
+  }
 
   const isError = meta.errored;
   const heading = isError
@@ -77,7 +107,10 @@ export const TerminalErrorBanner = memo(function TerminalErrorBanner({
           data-testid="terminal-error-dismiss"
           aria-label="收起提示"
           title="收起提示"
-          onClick={() => setDismissedSig(signature)}
+          onClick={() => {
+            recordDismissedBannerSig(agent.key, signature);
+            setDismissedSig(signature);
+          }}
         >
           <X size={12} aria-hidden="true" />
         </button>

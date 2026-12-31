@@ -595,29 +595,38 @@
   width: 32px;
 }
 
-/* Right Dot card: clean 2-row identity header (zero truncation) & active specialist badge */
+/* Right Dot card: clean auto-height identity header with dedicated close column & zero clipping */
 #assistant-profile.rc-command .rc-identity-header {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  padding: 2px var(--rc-pad) 6px;
+  gap: 6px;
+  padding: 2px var(--rc-pad) 10px;
+  margin-bottom: 2px;
   min-width: 0;
+  height: auto;
+  overflow: visible;
+  box-sizing: border-box;
+  border-bottom: 1px solid color-mix(in srgb, var(--divider) 72%, transparent);
 }
 
 #assistant-profile.rc-command .rc-identity-top {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  justify-content: space-between;
   gap: 6px;
   min-width: 0;
+  width: 100%;
 }
 
 #assistant-profile.rc-command .rc-identity-top .rc-current-edit.pk-btn {
-  flex: 1 1 auto;
+  width: 100%;
+  max-width: 100%;
   min-width: 0;
-  padding: 3px 6px 3px 0;
+  height: auto;
   min-height: 30px;
+  padding: 4px 6px 4px 2px;
   justify-content: flex-start;
+  overflow: hidden;
   border-radius: 8px;
 }
 
@@ -626,15 +635,28 @@
   padding-inline-start: 6px;
 }
 
+#assistant-profile.rc-command .rc-identity-top > .pk-icon-btn {
+  flex: none;
+  position: relative;
+  z-index: 1;
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+}
+
 #assistant-profile.rc-command .rc-identity-top .rc-current-name {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
   max-width: 100%;
+  overflow: hidden;
 }
 
 #assistant-profile.rc-command .rc-identity-top .rc-current-name strong {
+  flex: 0 1 auto;
+  min-width: 0;
   font-size: calc(15.5px * var(--ts, 1));
   font-weight: 680;
   line-height: 1.35;
@@ -644,15 +666,28 @@
   text-overflow: ellipsis;
 }
 
+#assistant-profile.rc-command .rc-identity-role,
 #assistant-profile.rc-command .rc-role-pill {
-  flex: none;
-  font-size: calc(10.5px * var(--ts, 1));
-  font-weight: 580;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--surface-2);
+  margin: 0;
+  padding: 0 2px;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  height: auto;
+  box-sizing: border-box;
+  border-radius: 0;
+  background: transparent;
+  font-size: calc(11.5px * var(--ts, 1));
+  font-weight: 480;
+  line-height: 1.45;
   color: var(--muted);
-  white-space: nowrap;
+  white-space: normal;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 #assistant-profile.rc-command .rc-identity-sub {
@@ -660,9 +695,11 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
-  padding-inline: 1px;
+  min-height: 18px;
+  height: auto;
+  padding-inline: 2px;
   font-size: calc(12px * var(--ts, 1));
-  line-height: 1.4;
+  line-height: 1.42;
   color: var(--muted);
 }
 
@@ -697,18 +734,25 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: 8px;
   margin-top: 2px;
-  padding: 5px 8px;
+  padding: 6px 8px;
+  height: auto;
+  min-height: 34px;
+  box-sizing: border-box;
+  overflow: visible;
   border-radius: 9px;
   background: var(--surface-2);
   font-size: calc(11.5px * var(--ts, 1));
+  line-height: 1.4;
   color: var(--muted);
   min-width: 0;
 }
 
 #assistant-profile.rc-command .rc-bot-meta-model {
+  flex: 1 1 auto;
   min-width: 0;
+  line-height: 1.4;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -716,13 +760,15 @@
 
 #assistant-profile.rc-command .rc-bot-return-main.pk-btn {
   flex: none;
+  height: auto;
   min-height: 24px;
-  height: 24px;
-  padding: 0 7px;
+  padding: 3px 8px;
+  line-height: 1.3;
   font-size: calc(11px * var(--ts, 1));
   color: var(--accent-text);
   background: var(--surface);
   border-radius: 7px;
+  white-space: nowrap;
 }
 
 /* Active specialist row highlight inside right Dot card (zero harsh OS blue focus outline) */

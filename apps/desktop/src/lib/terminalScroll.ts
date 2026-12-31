@@ -332,12 +332,15 @@ export function needsTerminalBottomSnap(term: Pick<XTerm, "buffer"> | null | und
   if (!pos || !dims) return true;
 
   const expectedTop = baseY * cellH;
-  if (Math.abs(pos.scrollTop - expectedTop) > 1) return true;
+  const maxScrollTop = Math.max(0, dims.scrollHeight - dims.height);
+  const roundingTolerancePx = Math.max(2, Math.ceil(cellH * 0.25));
+  const atScrollableBottom = Math.abs(pos.scrollTop - maxScrollTop) <= roundingTolerancePx;
+  if (!atScrollableBottom && Math.abs(pos.scrollTop - expectedTop) > roundingTolerancePx) return true;
 
   const lineCount = core?._bufferService?.buffer?.lines?.length ?? buf.normal.length;
   if (typeof lineCount === "number" && lineCount > 0) {
-    const expectedScrollH = lineCount * cellH;
-    if (Math.abs(dims.scrollHeight - expectedScrollH) > 1) return true;
+    const expectedScrollH = Math.round(lineCount * cellH);
+    if (Math.abs(dims.scrollHeight - expectedScrollH) > Math.max(2, Math.floor(cellH * 0.5))) return true;
   }
   return false;
 }
