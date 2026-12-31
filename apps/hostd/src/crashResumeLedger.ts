@@ -661,6 +661,25 @@ export function isAutoResumePriorityEntry(
   );
 }
 
+/** Removes wake-ledger records matching dismissed/closed terminals, sessions, or spaces. */
+export function purgeWakeLedgerEntries(
+  ledger: Record<string, CrashWakeLedgerRecord>,
+  filter: { addresses?: ReadonlySet<string>; sessionKeys?: ReadonlySet<string>; spaceId?: string; spaceName?: string },
+): boolean {
+  let removed = false;
+  for (const [k, rec] of Object.entries(ledger)) {
+    const recSpaceName = rec.where ? rec.where.split(" / ")[0]?.trim() : undefined;
+    const matchAddr = Boolean(filter.addresses && (filter.addresses.has(rec.address) || (rec.resumedAddress && filter.addresses.has(rec.resumedAddress))));
+    const matchSess = Boolean(filter.sessionKeys && (filter.sessionKeys.has(rec.agentId) || (rec.sessionKey && filter.sessionKeys.has(rec.sessionKey))));
+    const matchSpace = Boolean((filter.spaceId && rec.spaceId === filter.spaceId) || (filter.spaceName && recSpaceName === filter.spaceName));
+    if (matchAddr || matchSess || matchSpace) {
+      delete ledger[k];
+      removed = true;
+    }
+  }
+  return removed;
+}
+
 /** Checks whether the on-disk primary or `.bak` snapshot currently contains at least one entry. */
 export function diskSnapshotHasEntries(primaryPath: string, backupPath: string): boolean {
   for (const p of [primaryPath, backupPath]) {

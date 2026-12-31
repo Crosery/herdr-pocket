@@ -95,6 +95,9 @@ export function syncRestoreSettings(config: HostConfig, path = CONFIG_PATH, patc
   }
   if (patch && Object.keys(patch).length) {
     Object.assign(disk, patch);
+    if (patch.autoResume !== undefined) {
+      disk.autoResumeAfterCrash = patch.autoResume;
+    }
     saveConfig(disk, path);
   }
   config.autoResume = disk.autoResume;

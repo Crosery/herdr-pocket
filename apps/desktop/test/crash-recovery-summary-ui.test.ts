@@ -6,6 +6,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import ts from "typescript";
 import type { CrashRecoverySummary } from "@herdr-pocket/protocol";
+import { runRendererProbe } from "./_v0347Renderer.mjs";
 import {
   aggregateCrashRecoverySummaries,
   formatCrashActivityBadge,
@@ -194,5 +195,165 @@ describe("Desktop crash-recovery ledger selectors, badges, and real rendered str
       }),
     );
     assert.match(pendingHtml, /已冻结重启前运行快照/);
+  });
+
+  it("real Headless Chrome UI acceptance: CrashRecoverySummaryStrip renders with zero clipping, zero occlusion, and working Jump/Wake buttons across Wide/Narrow × Light/Dark", async (t) => {
+    const entry = `
+      import React from "react";
+      import { createRoot } from "react-dom/client";
+      import "/src/styles/tokens.css";
+      import "/src/styles/app.css";
+      import "/src/styles/session-recovery.css";
+      import { CrashRecoverySummaryStrip } from "/src/components/CrashRecoverySummaryStrip.tsx";
+
+      const summary = {
+        totalPreCrash: 3,
+        autoResumedCount: 1,
+        restoredIdleCount: 1,
+        failedCount: 1,
+        pendingCount: 0,
+        pendingRecovery: false,
+        entries: [
+          {
+            id: "term:t_fail",
+            address: "t_fail",
+            hostId: "h1",
+            hostName: "Workstation",
+            harness: "claude",
+            title: "Build Verification Worker",
+            lastTaskSummary: "Run integration gate and report status",
+            cwd: "/workspace/demo/apps/hostd",
+            preCrashState: "working",
+            autoResumeEligible: true,
+            outcome: "failed",
+            reason: "no_resume_argv",
+            lastSeenAt: Date.now() - 60_000,
+            updatedAt: Date.now(),
+            canResume: true,
+          },
+          {
+            id: "term:t_swarm",
+            address: "t_swarm",
+            hostId: "h1",
+            hostName: "Workstation",
+            harness: "antigravity",
+            label: "Release Lead",
+            lastTaskSummary: "Coordinate release checks across workers",
+            cwd: "/workspace/demo",
+            preCrashState: "swarm",
+            activeSwarm: true,
+            autoResumeEligible: true,
+            outcome: "auto_resumed",
+            continued: true,
+            agentKey: "h1/hc:t_swarm",
+            lastSeenAt: Date.now() - 30_000,
+            updatedAt: Date.now(),
+            canResume: true,
+          },
+          {
+            id: "term:t_idle",
+            address: "t_idle",
+            hostId: "h1",
+            hostName: "Workstation",
+            harness: "codex",
+            title: "Docs Scratch",
+            cwd: "/workspace/demo/docs",
+            preCrashState: "idle",
+            autoResumeEligible: false,
+            outcome: "restored_idle",
+            agentKey: "h1/hc:t_idle",
+            lastSeenAt: Date.now() - 120_000,
+            updatedAt: Date.now(),
+            canResume: true,
+          },
+        ],
+      };
+
+      const calls = { jumped: [], woken: [] };
+      const host = document.getElementById("test");
+      host.style.padding = "16px";
+      host.style.boxSizing = "border-box";
+      const wrap = document.createElement("div");
+      wrap.style.width = "640px";
+      wrap.style.maxWidth = "100%";
+      host.appendChild(wrap);
+
+      const root = createRoot(wrap);
+      root.render(
+        React.createElement(CrashRecoverySummaryStrip, {
+          summary,
+          multiHost: true,
+          busyKey: null,
+          onJumpToLive: (agentKey) => calls.jumped.push(agentKey),
+          onManualWake: (item) => calls.woken.push(item.id),
+        }),
+      );
+
+      window.run = async (theme) => {
+        document.documentElement.dataset.theme = theme;
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const strip = document.querySelector('[data-testid="srec-crash-recovery-strip"]');
+        if (!strip) return { error: "missing strip" };
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const sr = strip.getBoundingClientRect();
+        const buttons = [...strip.querySelectorAll("button")];
+        const btnReport = buttons.map((btn) => {
+          const r = btn.getBoundingClientRect();
+          const cx = r.left + r.width / 2;
+          const cy = r.top + r.height / 2;
+          const hit = document.elementFromPoint(cx, cy);
+          return {
+            text: (btn.textContent || "").trim(),
+            width: Math.round(r.width),
+            height: Math.round(r.height),
+            inBounds: r.left >= 0 && r.top >= 0 && r.right <= vw && r.bottom <= vh,
+            hitSelf: Boolean(hit && (hit === btn || btn.contains(hit))),
+          };
+        });
+        return {
+          theme,
+          vw,
+          vh,
+          stripInBounds: sr.left >= 0 && sr.top >= 0 && sr.right <= vw && sr.bottom <= vh && sr.width > 100 && sr.height > 60,
+          btnReport,
+        };
+      };
+
+      window.triggerClicks = async () => {
+        const strip = document.querySelector('[data-testid="srec-crash-recovery-strip"]');
+        const buttons = [...strip.querySelectorAll("button")];
+        const wakeBtn = buttons.find((b) => (b.textContent || "").includes("一键补唤"));
+        const jumpBtn = buttons.find((b) => (b.textContent || "").includes("直达"));
+        wakeBtn?.click();
+        jumpBtn?.click();
+        await new Promise((r) => requestAnimationFrame(r));
+        return calls;
+      };
+    `;
+
+    await runRendererProbe(
+      t,
+      { entry, entries: ["src/components/CrashRecoverySummaryStrip.tsx"] },
+      async (page) => {
+        for (const [vw, vh] of [[1440, 900], [1024, 720]] as const) {
+          await page.setViewport(vw, vh);
+          for (const theme of ["light", "dark"] as const) {
+            const rep = await page.evalJson(`window.run(${JSON.stringify(theme)})`);
+            assert.equal(rep.error, undefined);
+            assert.equal(rep.stripInBounds, true, `strip out of bounds at ${vw}x${vh} ${theme}: ${JSON.stringify(rep)}`);
+            assert.equal(rep.btnReport.length, 3, `expected 3 action buttons at ${vw}x${vh} ${theme}`);
+            for (const btn of rep.btnReport) {
+              assert.equal(btn.inBounds, true, `button clipped (${btn.text}) at ${vw}x${vh} ${theme}`);
+              assert.equal(btn.hitSelf, true, `button occluded (${btn.text}) at ${vw}x${vh} ${theme}`);
+              assert.ok(btn.width >= 32 && btn.height >= 20, `button collapsed (${btn.text})`);
+            }
+          }
+        }
+        const clicks = await page.evalJson("window.triggerClicks()");
+        assert.deepEqual(clicks.woken, ["term:t_fail"]);
+        assert.deepEqual(clicks.jumped, ["h1/hc:t_swarm"]);
+      },
+    );
   });
 });

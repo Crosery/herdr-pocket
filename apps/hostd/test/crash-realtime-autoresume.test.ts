@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 import type { Agent } from "@herdr-pocket/protocol";
+import { restoreSettings, saveConfig, syncRestoreSettings, type HostConfig } from "../src/config.ts";
 import type { HcTerminal } from "../src/hc.ts";
 import {
   classifyCrashAgentActivity,
@@ -618,6 +619,132 @@ describe("Crash-resilient real-time snapshot ledger & cross-boot idempotent auto
       assert.equal(listed.crashRecovery?.pendingCount, 1);
       assert.equal(listed.items[0]?.activityState, "working");
       after.stop();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("QA #447: manual resumeSession closes the loop on wakeLedger & pendingCrashRecovery (in-place, Mode B respawn, already-live) and dismiss/forget purge ghost ledger items", async () => {
+    const dir = makeTempDir();
+    try {
+      const statePath = join(dir, "agent-restore.json");
+      let now = 1_796_600_000_000;
+      const preTerms = new Map<string, HcTerminal>([
+        ["t_inplace", { address: "t_inplace", state: "live", keep: true, pid: 10, created_ms: 101, cwd: dir, labels: { "herdr.space": "sp_a", where: "Alpha / Tab1" }, foreground: { argv: ["claude", "--resume", "claude-man-1111"], cwd: dir, pid: 11 } }],
+        ["t_respawn", { address: "t_respawn", state: "live", keep: false, pid: 20, created_ms: 202, cwd: dir, labels: { "herdr.space": "sp_a", where: "Alpha / Tab2" }, foreground: { argv: ["codex", "resume", "codex-man-2222"], cwd: dir, pid: 21 } }],
+        ["t_live_hit", { address: "t_live_hit", state: "live", keep: true, pid: 30, created_ms: 303, cwd: dir, labels: { "herdr.space": "sp_a", where: "Alpha / Tab3" }, foreground: { argv: ["pi", "--session", "pi-man-3333"], cwd: dir, pid: 31 } }],
+        ["t_dismiss", { address: "t_dismiss", state: "live", keep: true, pid: 40, created_ms: 404, cwd: dir, labels: { "herdr.space": "sp_b", where: "Beta / Tab1" }, foreground: { argv: ["opencode", "--session", "open-dis-4444"], cwd: dir, pid: 41 } }],
+        ["t_forget", { address: "t_forget", state: "live", keep: true, pid: 50, created_ms: 505, cwd: dir, labels: { "herdr.space": "sp_c", where: "Gamma / Tab1" }, foreground: { argv: ["agy", "--conversation=agy-fgt-5555"], cwd: dir, pid: 51 } }],
+      ]);
+      const preAgents = [
+        makeAgent({ localId: "t_inplace", harness: "claude-code", status: "working", sessionKey: "claude:claude-man-1111", cwd: dir }),
+        makeAgent({ localId: "t_respawn", harness: "codex", status: "working", sessionKey: "codex:codex-man-2222", cwd: dir }),
+        makeAgent({ localId: "t_live_hit", harness: "pi", status: "working", sessionKey: "pi:pi-man-3333", cwd: dir }),
+        makeAgent({ localId: "t_dismiss", harness: "opencode", status: "working", sessionKey: "opencode:open-dis-4444", cwd: dir }),
+        makeAgent({ localId: "t_forget", harness: "antigravity", status: "working", sessionKey: "antigravity:agy-fgt-5555", cwd: dir }),
+      ];
+      const before = new AgentSessionRestorer(
+        makeBaseDeps(statePath, { now: () => now, bootId: () => "boot-m1", bootBucket: () => 90_000, terms: () => preTerms, agents: () => preAgents }),
+      );
+      before.observe(preTerms, preAgents);
+      before.stop();
+
+      // Post-reboot: auto-resume initially fails because installed launchers is empty -> records failed/pending entries
+      now += 60_000;
+      const postTerms = new Map<string, HcTerminal>([
+        ["t_inplace", { address: "t_inplace", state: "live", keep: true, pid: 110, created_ms: 101, cwd: dir, foreground: { argv: ["-zsh"], cwd: dir, pid: 110 } }],
+        ["t_live_hit", { address: "t_live_hit", state: "live", keep: true, pid: 130, created_ms: 303, cwd: dir, foreground: { argv: ["pi", "--session", "pi-man-3333"], cwd: dir, pid: 131 } }],
+        ["t_dismiss", { address: "t_dismiss", state: "live", keep: true, pid: 140, created_ms: 404, cwd: dir, foreground: { argv: ["-zsh"], cwd: dir, pid: 140 } }],
+        ["t_forget", { address: "t_forget", state: "live", keep: true, pid: 150, created_ms: 505, cwd: dir, foreground: { argv: ["-zsh"], cwd: dir, pid: 150 } }],
+      ]);
+      let installed = ["gemini"]; // force no_resume_argv failure on first pass
+      const postAgents = (): Agent[] => [
+        makeAgent({ localId: "t_inplace", harness: "zsh", isShell: true, cwd: dir }),
+        makeAgent({ localId: "t_live_hit", harness: "pi", status: "working", isShell: false, sessionKey: "pi:pi-man-3333", cwd: dir }),
+        makeAgent({ localId: "t_dismiss", harness: "zsh", isShell: true, cwd: dir }),
+        makeAgent({ localId: "t_forget", harness: "zsh", isShell: true, cwd: dir }),
+      ];
+      const sent: Array<{ address: string; cmd: string }> = [];
+      const respawned: Array<{ argv: string[]; folder?: string; space?: string }> = [];
+      const after = new AgentSessionRestorer({
+        ...makeBaseDeps(statePath, {
+          now: () => now,
+          bootId: () => "boot-m2",
+          bootBucket: () => 90_010,
+          terms: () => postTerms,
+          agents: postAgents,
+          allTerms: () => [...postTerms.values()],
+          sent,
+          respawned,
+        }),
+        installedLaunchers: async () => installed,
+      });
+
+      await after.runRecoveryPass();
+      const failedBefore = after.getCrashRecoverySummary();
+      assert.ok((failedBefore?.failedCount ?? 0) >= 3, "failed wake entries should appear before manual retry");
+
+      // Now launchers are available and user manually clicks 一键补唤 for in-place, Mode B respawn, and already-live
+      installed = ["claude", "codex", "pi", "opencode", "agy"];
+      const rInPlace = await after.resumeSession({ id: "term:t_inplace" });
+      assert.equal(rInPlace.resumed.length, 1);
+      const rRespawn = await after.resumeSession({ id: "term:t_respawn" });
+      assert.equal(rRespawn.resumed.length, 1);
+      const rAlreadyLive = await after.resumeSession({ id: "term:t_live_hit" });
+      assert.equal(rAlreadyLive.skipped, 1);
+      assert.ok(rAlreadyLive.existingAgent);
+      await after.waitForPendingSaves();
+
+      // Dismiss t_dismiss and forgetSpace sp_c (t_forget) -> zero ghost failed entries!
+      assert.equal(after.dismissSession({ id: "term:t_dismiss" }), 1);
+      after.forgetSpace("sp_c");
+      await after.waitForPendingSaves();
+
+      const summaryAfter = after.getCrashRecoverySummary();
+      assert.ok(summaryAfter);
+      assert.equal(summaryAfter.failedCount, 0, "all manually resumed or dismissed/forgotten failures must clear");
+      assert.equal(summaryAfter.pendingCount, 0);
+      assert.equal(summaryAfter.pendingRecovery, false);
+      const byAddr = new Map(summaryAfter.entries.map((e) => [e.address, e]));
+      assert.equal(byAddr.get("t_inplace")?.outcome, "auto_resumed");
+      assert.equal(byAddr.get("t_inplace")?.reason, "manual_resumed");
+      assert.equal(byAddr.get("t_respawn")?.outcome, "auto_resumed");
+      assert.equal(byAddr.get("t_respawn")?.resumedAddress, rRespawn.resumed[0]?.terminal);
+      assert.equal(byAddr.get("t_live_hit")?.outcome, "auto_resumed");
+      assert.equal(byAddr.get("t_live_hit")?.reason, "already_live");
+      assert.equal(byAddr.has("t_dismiss"), false, "dismissed entry must not linger in wakeLedger");
+      assert.equal(byAddr.has("t_forget"), false, "forgotten space entry must not linger in wakeLedger");
+      after.stop();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("QA #447: syncRestoreSettings re-enabling autoResume unlocks a previously saved autoResumeAfterCrash=false", () => {
+    const dir = makeTempDir();
+    try {
+      const cfgPath = join(dir, "hostd.json");
+      const cfg: HostConfig = {
+        server: "https://pocket.example.com",
+        token: "tok-test-0001",
+        deviceId: "dev-cfg-1",
+        name: "Test Host",
+        autoResume: false,
+        autoResumeAfterCrash: false,
+      };
+      saveConfig(cfg, cfgPath);
+      assert.equal(restoreSettings(cfg).autoResume, false);
+      assert.equal(restoreSettings(cfg).autoContinueOnRestart, false);
+
+      syncRestoreSettings(cfg, cfgPath, { autoResume: true });
+      assert.equal(cfg.autoResume, true);
+      assert.equal(cfg.autoResumeAfterCrash, true);
+      assert.equal(restoreSettings(cfg).autoResume, true);
+      assert.equal(restoreSettings(cfg).autoContinueOnRestart, true);
+
+      const disk = JSON.parse(readFileSync(cfgPath, "utf8")) as HostConfig;
+      assert.equal(disk.autoResume, true);
+      assert.equal(disk.autoResumeAfterCrash, true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

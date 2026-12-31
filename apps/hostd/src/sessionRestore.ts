@@ -6,10 +6,11 @@ import {
   type Agent, type AgentStatus, type CrashAgentActivityState, type CrashRecoveryEntrySummary, type CrashRecoverySummary, type CrashWakeOutcome,
   type RestorableSession, type RestoreListParams, type RestoreResumeResult, type SessionInfo,
 } from "@herdr-pocket/protocol";
+import { writeAtomicFileSyncNoFsync } from "./asyncAtomicFile.ts";
 import {
   DurableSnapshotWriter, REALTIME_SNAPSHOT_DEBOUNCE_MS, buildCrashRecoverySummary, classifyCrashAgentActivity,
   diskSnapshotHasEntries, hasContinuedInBoot, hasWokenInBoot, isAutoResumePriorityEntry, ledgerAgentIdentity,
-  makeWakeLedgerKey, normalizePendingCrashRecovery, normalizeWakeLedger, pruneWakeLedger,
+  makeWakeLedgerKey, normalizePendingCrashRecovery, normalizeWakeLedger, pruneWakeLedger, purgeWakeLedgerEntries,
   readSnapshotWithBackupFallback, readWorkingSidecarWithBackup, resolveSystemBootId,
   shouldBlockEmptySnapshotOverwrite, writeAtomicFileWithFsyncSync,
   type CrashWakeLedgerRecord, type PendingCrashRecoverySnapshot,
@@ -343,9 +344,10 @@ export function canonicalSessionIdentity(
   return canon ? `${canon}:${sid}` : undefined;
 }
 
-/** Crash-durable synchronous atomic write with `fsyncSync` for critical receipts & shutdown flushes. */
-function writeAtomicFileSync(targetPath: string, content: string): void {
-  writeAtomicFileWithFsyncSync(targetPath, content);
+/** Synchronous atomic write; enables blocking `fsyncSync` ONLY for shutdown flushes & critical continuation claims. */
+function writeAtomicFileSync(targetPath: string, content: string, syncFsync = false): void {
+  if (syncFsync) writeAtomicFileWithFsyncSync(targetPath, content);
+  else writeAtomicFileSyncNoFsync(targetPath, content);
 }
 
 /** Returns true only for known AI agent harnesses or Uniflo-tracked sessions (excludes vim/ssh/npm/etc.). */
@@ -681,15 +683,15 @@ export class AgentSessionRestorer {
     return { sig, payload, isEmpty: Object.keys(working).length === 0 && Object.keys(recent).length === 0 };
   }
 
-  private flushWorkingSidecar(force = false): void {
+  private flushWorkingSidecar(force = false, syncFsync = false): void {
     if (this.workingSidecarTimer) { clearTimeout(this.workingSidecarTimer); this.workingSidecarTimer = null; }
     const { sig, payload, isEmpty } = this.buildWorkingSidecarPayload(this.now());
     if (isEmpty && this.pendingCrashRecovery && Object.keys(this.pendingCrashRecovery.entries).length > 0) return;
     if (!force && !this.sidecarWriter.isBusy() && sig === this.lastWorkingSidecarSig) return;
     this.sidecarWriter.bumpGeneration();
     try {
-      writeAtomicFileSync(this.workingSidecarPath(), payload);
-      try { writeAtomicFileSync(`${this.workingSidecarPath()}.bak`, payload); } catch {}
+      writeAtomicFileSync(this.workingSidecarPath(), payload, syncFsync);
+      try { writeAtomicFileSync(`${this.workingSidecarPath()}.bak`, payload, syncFsync); } catch {}
       this.lastWorkingSidecarSig = sig;
     } catch { /* Best-effort priority hint; never fail hostd on transient disk error. */ }
   }
@@ -1024,7 +1026,7 @@ export class AgentSessionRestorer {
     return false;
   }
 
-  flushSave(force = false, opts?: { skipBackup?: boolean; allowExplicitEmpty?: boolean }): boolean {
+  flushSave(force = false, opts?: { skipBackup?: boolean; allowExplicitEmpty?: boolean; syncFsync?: boolean }): boolean {
     if (this.saveTimer) { clearTimeout(this.saveTimer); this.saveTimer = null; }
     const now = this.now(), pruned = this.pruneStale(now), sig = this.computeEntriesSig();
     if (this.guardEmptySave(opts?.allowExplicitEmpty, pruned)) return true;
@@ -1038,8 +1040,8 @@ export class AgentSessionRestorer {
     this.stateWriter.bumpGeneration();
     try {
       const serialized = this.serializeStatePayload();
-      writeAtomicFileSync(this.statePath, serialized);
-      if (!opts?.skipBackup) { try { writeAtomicFileSync(this.backupPath(), serialized); } catch {} }
+      writeAtomicFileSync(this.statePath, serialized, opts?.syncFsync);
+      if (!opts?.skipBackup) { try { writeAtomicFileSync(this.backupPath(), serialized, opts?.syncFsync); } catch {} }
       this.lastSavedSig = sig; this.lastDiskWriteAt = now; this.saveFailureBackoffMs = 0; this.nextSaveRetryAt = 0; this.dirty = false;
       return true;
     } catch (err) {
@@ -1442,12 +1444,15 @@ export class AgentSessionRestorer {
     }
 
     if (persistActivityNow) {
-      // Never leave a new session's activity attached to the previous occupant after a power cut.
-      // Pure status edges only fsync the small sidecar. Batch all changed terminals in this snapshot.
-      if ((!structuralChanged && !this.dirty) || this.flushSave(false, { allowExplicitEmpty: fastExitPersist })) {
-        this.flushWorkingSidecar(true);
-        return;
+      // Never block the Node.js event loop with sync fsync on hot-path status edges; coalesce via async writer.
+      if (!structuralChanged && !this.dirty) {
+        this.flushWorkingSidecarAsync();
+      } else {
+        void this.flushSaveAsync(false, { allowExplicitEmpty: fastExitPersist }).then((ok) => {
+          if (ok && !this.stopped) this.flushWorkingSidecarAsync();
+        });
       }
+      return;
     }
     if (workingSetChanged || fastExitPersist) this.scheduleWorkingSidecarSave();
     if (structuralChanged) {
@@ -1675,11 +1680,23 @@ export class AgentSessionRestorer {
     this.bareNewShellSince.delete(clean);
     this.lastObservedLiveAddrs.delete(clean);
     this.bootWorkingAddrs.delete(clean);
-    if (clean in this.state.entries) {
-      delete this.state.entries[clean];
-      if (this.pendingCrashRecovery) delete this.pendingCrashRecovery.entries[clean];
+    const prevEntry = this.state.entries[clean];
+    const rootKey = this.canonicalSessionKey(prevEntry?.sessionKey);
+    const canonId = prevEntry ? canonicalSessionIdentity(prevEntry.harness, rootKey, prevEntry.sessionId) : undefined;
+    const sessKeys = new Set<string>([rootKey, canonId].filter((x): x is string => Boolean(x)));
+    const ledgerChanged = purgeWakeLedgerEntries(this.wakeLedger, {
+      addresses: new Set([clean]),
+      ...(sessKeys.size ? { sessionKeys: sessKeys } : {}),
+    });
+    const hadEntry = clean in this.state.entries;
+    if (hadEntry) delete this.state.entries[clean];
+    if (this.pendingCrashRecovery && clean in this.pendingCrashRecovery.entries) {
+      delete this.pendingCrashRecovery.entries[clean];
+      if (Object.keys(this.pendingCrashRecovery.entries).length === 0) this.pendingCrashRecovery = undefined;
+    }
+    if (hadEntry || ledgerChanged) {
       this.dirty = true;
-      this.flushSave(false, { allowExplicitEmpty: true });
+      this.flushSave(ledgerChanged, { allowExplicitEmpty: true });
     }
   }
 
@@ -1689,6 +1706,8 @@ export class AgentSessionRestorer {
     const sname = spaceName?.trim();
     if (!sid && !sname) return;
     let removed = false;
+    const removedAddrs = new Set<string>();
+    const removedSess = new Set<string>();
     for (const [addr, entry] of Object.entries(this.state.entries)) {
       const entrySpaceName = parseWhereParts(entry.where).spaceName;
       if ((sid && entry.spaceId === sid) || (sname && entrySpaceName === sname)) {
@@ -1698,12 +1717,26 @@ export class AgentSessionRestorer {
         this.bareNewShellSince.delete(addr);
         this.lastObservedLiveAddrs.delete(addr);
         this.bootWorkingAddrs.delete(addr);
+        removedAddrs.add(addr);
+        const rk = this.canonicalSessionKey(entry.sessionKey);
+        const cid = canonicalSessionIdentity(entry.harness, rk, entry.sessionId);
+        if (rk) removedSess.add(rk);
+        if (cid) removedSess.add(cid);
         removed = true;
       }
     }
-    if (removed) {
+    if (this.pendingCrashRecovery && Object.keys(this.pendingCrashRecovery.entries).length === 0) {
+      this.pendingCrashRecovery = undefined;
+    }
+    const ledgerChanged = purgeWakeLedgerEntries(this.wakeLedger, {
+      ...(removedAddrs.size ? { addresses: removedAddrs } : {}),
+      ...(removedSess.size ? { sessionKeys: removedSess } : {}),
+      ...(sid ? { spaceId: sid } : {}),
+      ...(sname ? { spaceName: sname } : {}),
+    });
+    if (removed || ledgerChanged) {
       this.dirty = true;
-      void this.flushSaveAsync(false, { allowExplicitEmpty: true });
+      void this.flushSaveAsync(ledgerChanged, { allowExplicitEmpty: true });
     }
   }
 
@@ -2461,6 +2494,16 @@ export class AgentSessionRestorer {
         ? target.unifloKey
         : this.canonicalSessionKey(entry?.sessionKey ?? target.unifloKey);
 
+      const resolveManualLedger = (resumedAddr: string, liveKey: string, reason: string) => {
+        if (!entry) return;
+        this.recordWakeLedger(entry, curBootKey, "auto_resumed", { resumedAddress: resumedAddr, agentKey: liveKey, reason });
+        if (this.pendingCrashRecovery) {
+          delete this.pendingCrashRecovery.entries[entry.address];
+          if (Object.keys(this.pendingCrashRecovery.entries).length === 0) this.pendingCrashRecovery = undefined;
+        }
+        this.dirty = true;
+      };
+
       // Guard 1: Session already live in Uniflo or any active terminal (including harness aliases).
       const entryCanonId = canonicalSessionIdentity(entry?.harness ?? target.harness, rootKey, entry?.sessionId);
       const existingByKey = rootKey
@@ -2475,6 +2518,10 @@ export class AgentSessionRestorer {
         (rootKey && !target.exactSession && activeSessionKeys.has(rootKey))
       ) {
         if (existingByKey && !existingAgent) existingAgent = existingByKey.key;
+        if (entry && existingByKey) {
+          resolveManualLedger(existingByKey.localId || entry.address, existingByKey.key, "already_live");
+          void this.flushSaveAsync(true);
+        }
         skipped += 1;
         continue;
       }
@@ -2484,9 +2531,10 @@ export class AgentSessionRestorer {
       const liveT = entry ? liveTerms.get(entry.address) : undefined;
       const liveAgent = entry ? liveByLocal.get(entry.address) : undefined;
       if (entry && liveT && (!liveT.state || liveT.state === "live") && !isActualBareShell(liveT, liveAgent)) {
-        if (!existingAgent) {
-          existingAgent = liveAgent?.key ?? (devId ? agentKey(devId, "hc", entry.address) : entry.address);
-        }
+        const liveKey = liveAgent?.key ?? (devId ? agentKey(devId, "hc", entry.address) : entry.address);
+        if (!existingAgent) existingAgent = liveKey;
+        resolveManualLedger(entry.address, liveKey, "already_live");
+        void this.flushSaveAsync(true);
         skipped += 1;
         continue;
       }
@@ -2519,9 +2567,10 @@ export class AgentSessionRestorer {
         const freshT = entry ? freshTerms.get(entry.address) : undefined;
         const freshAgent = entry ? freshAgents.find((a) => a.source === "hc" && a.localId === entry.address) : undefined;
         if (entry && freshT && (!freshT.state || freshT.state === "live") && !isActualBareShell(freshT, freshAgent)) {
-          if (!existingAgent) {
-            existingAgent = freshAgent?.key ?? (devId ? agentKey(devId, "hc", entry.address) : entry.address);
-          }
+          const liveKey = freshAgent?.key ?? (devId ? agentKey(devId, "hc", entry.address) : entry.address);
+          if (!existingAgent) existingAgent = liveKey;
+          resolveManualLedger(entry.address, liveKey, "already_live");
+          void this.flushSaveAsync(true);
           skipped += 1;
           launched = true;
           continue;
@@ -2536,6 +2585,10 @@ export class AgentSessionRestorer {
           : undefined;
         if (freshMatched) {
           if (!existingAgent) existingAgent = freshMatched.key;
+          if (entry) {
+            resolveManualLedger(freshMatched.localId || entry.address, freshMatched.key, "already_live");
+            void this.flushSaveAsync(true);
+          }
           skipped += 1;
           launched = true;
           continue;
@@ -2603,8 +2656,10 @@ export class AgentSessionRestorer {
             }
             await this.deps.sendToTerminal(inPlaceAddr, cmd);
             launched = true;
+            const liveKey = devId ? agentKey(devId, "hc", inPlaceAddr) : inPlaceAddr;
             if (entry && this.state.entries[entry.address] === entry) {
               entry.interruptedWorking = false;
+              resolveManualLedger(inPlaceAddr, liveKey, "manual_resumed");
               this.flushSave(true);
             }
             if (rootKey) {
@@ -2613,7 +2668,7 @@ export class AgentSessionRestorer {
             }
             resumed.push({
               id: target.id,
-              agent: devId ? agentKey(devId, "hc", inPlaceAddr) : inPlaceAddr,
+              agent: liveKey,
               terminal: inPlaceAddr,
               space: entry?.spaceId ?? opts.space?.trim() ?? "",
               harness: entry?.harness ?? target.harness ?? "agent",
@@ -2654,8 +2709,9 @@ export class AgentSessionRestorer {
           delete nextEntry.exitedToShellAt;
           delete nextEntry.exitedShellPid;
           this.state.entries[spawned.terminal] = nextEntry;
-          this.dirty = true;
-          this.flushSave();
+          const liveKey = devId ? agentKey(devId, "hc", spawned.terminal) : spawned.terminal;
+          resolveManualLedger(spawned.terminal, liveKey, "manual_resumed");
+          this.flushSave(true);
         }
         if (rootKey) {
           activeSessionKeys.add(rootKey);
@@ -2778,21 +2834,40 @@ export class AgentSessionRestorer {
       hidden.add(key);
       dismissed++;
     }
-    if (!dismissed) return 0;
     const original = this.state, previous = this.dismissedRecentKeys, prevPending = this.pendingCrashRecovery;
+    const prevLedger = { ...this.wakeLedger };
     this.state = { ...original, entries: { ...original.entries } };
+    const purgedAddrs = new Set<string>(addresses);
+    const purgedRoots = new Set<string>(roots);
     for (const e of removed) {
       delete this.state.entries[e.address];
       if (this.pendingCrashRecovery) delete this.pendingCrashRecovery.entries[e.address];
+      purgedAddrs.add(e.address);
+      const r = rootOf(e);
+      if (r) purgedRoots.add(r);
     }
     if (this.pendingCrashRecovery && Object.keys(this.pendingCrashRecovery.entries).length === 0) {
       this.pendingCrashRecovery = undefined;
+    }
+    const ledgerPurged = opts.all
+      ? Object.entries(this.wakeLedger).reduce((acc, [k, rec]) => {
+          if (rec.outcome === "failed" || rec.outcome === "pending") { delete this.wakeLedger[k]; return true; }
+          return acc;
+        }, false)
+      : purgeWakeLedgerEntries(this.wakeLedger, {
+          ...(purgedAddrs.size ? { addresses: purgedAddrs } : {}),
+          ...(purgedRoots.size ? { sessionKeys: purgedRoots } : {}),
+        });
+    if (!dismissed && !ledgerPurged) {
+      this.state = original;
+      return 0;
     }
     this.dismissedRecentKeys = new Set([...hidden].slice(-MAX_DISMISSED_RECENT));
     if (!this.flushSave(true, { allowExplicitEmpty: true })) {
       this.state = original;
       this.dismissedRecentKeys = previous;
       this.pendingCrashRecovery = prevPending;
+      this.wakeLedger = prevLedger;
       throw new Error("无法保存忽略记录，请检查主机存储空间");
     }
     for (const { address } of removed) {
@@ -2801,7 +2876,7 @@ export class AgentSessionRestorer {
       this.bootWorkingAddrs.delete(address);
     }
     if (removed.length) this.flushWorkingSidecar(true);
-    return dismissed;
+    return dismissed || (ledgerPurged ? 1 : 0);
   }
 
   private recoveryEnabled(): boolean {
@@ -2934,7 +3009,7 @@ export class AgentSessionRestorer {
         const prevWake = this.wakeLedger[wakeKey] ? { ...this.wakeLedger[wakeKey]! } : undefined;
         current.lastContinueKey = key;
         this.recordWakeLedger(current, boot, "auto_resumed", { resumedAddress: address, continued: true, reason: "auto_continued" });
-        if (!this.flushSave(true) || this.state.entries[address] !== current) {
+        if (!this.flushSave(true, { syncFsync: true }) || this.state.entries[address] !== current) {
           current.lastContinueKey = previous;
           if (prevWake) this.wakeLedger[wakeKey] = prevWake;
           else delete this.wakeLedger[wakeKey];
@@ -3594,7 +3669,7 @@ export class AgentSessionRestorer {
       this.workingSidecarTimer = null;
     }
     const hasEntries = Object.keys(this.state.entries).length > 0;
-    this.flushSave(hasEntries);
-    if (hasEntries) this.flushWorkingSidecar(true);
+    this.flushSave(hasEntries, { syncFsync: true });
+    if (hasEntries) this.flushWorkingSidecar(true, true);
   }
 }
