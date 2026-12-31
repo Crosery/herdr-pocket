@@ -129,33 +129,16 @@ describe("v0.3.41 Track 1: Assistant stage click blue-flash elimination & Gate 4
   });
 });
 
-describe("v0.3.41 Track 2: Top assistant capsule (.v3-asst-switcher) optical Liquid Glass architecture", () => {
-  test("PureAssistantStage & app.css implement 3-column symmetric optical Liquid Glass capsule with spring-sliding convex droplet", () => {
+describe("v0.3.41 Track 2: Top assistant capsule optical Liquid Glass architecture", () => {
+  test("PureAssistantStage & assistant-thread-suction.css implement minimal Liquid Glass trigger & suction popover", () => {
     const pureStage = readDesktop("src/components/PureAssistantStage.tsx");
-    const appCss = readDesktop("src/styles/app.css");
+    const suctionCss = readDesktop("src/styles/assistant-thread-suction.css");
 
-    assert.match(pureStage, /v3-asst-switcher-droplet/);
-    assert.match(pureStage, /v3-asst-switcher-sheen/);
-    assert.match(pureStage, /--switcher-idx/);
+    assert.match(pureStage, /v3-asst-topbar-minimal/);
+    assert.match(pureStage, /AssistantThreadSuctionPopover/);
 
-    // 3 equal-width grid columns guarantee < 1px symmetry across 对话 / 记忆 / 能力
-    assert.match(
-      appCss,
-      /\.is-centered-dot\s+\.v3-asst-switcher\s*\{[^}]*display:\s*grid;[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(0,\s*1fr\)\);[^}]*backdrop-filter:\s*blur\(/s,
-    );
-    // Sliding droplet and sheen never intercept pointer hit targets (tab.hit must stay true in Gate 4)
-    assert.match(
-      appCss,
-      /\.v3-asst-switcher-droplet\s*\{[^}]*pointer-events:\s*none;[^}]*transform:\s*translate3d\(/s,
-    );
-    assert.match(
-      appCss,
-      /\.v3-asst-switcher-sheen\s*\{[^}]*pointer-events:\s*none;/s,
-    );
-    // Dedicated dark-theme optical refraction tuning
-    assert.match(
-      appCss,
-      /:root\[data-theme="dark"\]\s+\.is-centered-dot\s+\.v3-asst-switcher\s*\{/s,
-    );
+    assert.match(suctionCss, /\.pk-btn\.ats-trigger\s*\{[^}]*backdrop-filter:\s*blur\(/s);
+    assert.match(suctionCss, /\.ats-popover\s*\{[^}]*backdrop-filter:\s*blur\(/s);
+    assert.match(suctionCss, /:root\[data-theme="dark"\]\s+\.ats-popover\s*\{/s);
   });
 });

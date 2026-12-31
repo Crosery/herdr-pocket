@@ -54,7 +54,7 @@ test("only a submitted envelope binds one session event, separate from human sen
     id,
     from: b.key,
     text,
-    replyVia: "hrp agents reply <id> <text>",
+    replyVia: "atma agents reply <id> <text>",
   });
   const event: ConvEvent = { id: "first", kind: "user_message", ts: 1, session: a.sessionKey!, text: raw };
   const page = [event, { ...event, id: "paste" }, { ...event, id: "human", text }];

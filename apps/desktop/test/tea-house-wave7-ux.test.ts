@@ -63,12 +63,12 @@ test("Wave 7 Track 2: clean assistant topbar (zero clutter), native partner laun
       }),
     ),
   );
-  const [navigation, tools] = headerHtml.split('<div class="v3-asst-topbar-right"');
-  assert.ok(navigation?.includes('<div class="v3-asst-topbar-left"><nav class="v3-asst-switcher"'));
-  assert.ok(navigation?.endsWith("</nav></div>"));
-  assert.equal(navigation?.match(/<button\b/g)?.length, 3);
+  const [navigation, tools] = headerHtml.split('<div class="v3-asst-topbar-right');
+  assert.ok(navigation?.includes('class="v3-asst-topbar-left"'));
+  assert.ok(navigation?.includes('data-testid="assistant-threads-trigger"'));
+  assert.equal(navigation?.match(/<button\b/g)?.length, 1);
   assert.equal(tools?.match(/<button\b/g)?.length, 5);
-  assert.doesNotMatch(headerHtml, /radio-hud-readout|v3-asst-topbar-sep|assistant-teahouse-btn/);
+  assert.doesNotMatch(headerHtml, /radio-hud-readout|v3-asst-topbar-sep|assistant-teahouse-btn|v3-asst-switcher|assistant-profile-toggle/);
   assert.equal(headerHtml.includes("mode-switch-work"), false);
   assert.equal(headerHtml.includes("assistant-sources-open-btn"), false);
   assert.equal(headerHtml.includes("工作页"), false);

@@ -193,11 +193,10 @@ test("Scenario 1c: local-first isolation preserves local loopback direct links d
   assert.match(appTsx, /startLocalDirectOnly\(\)/);
 });
 
-test("Scenario 2 & 3: Assistant PiP opens inline on the Assistant page and clicking top avatar auto-tucks PiP with zero nag toast", () => {
-  // Never nag the user with the old blocking toast when clicking the avatar while PiP is visible.
+test("Scenario 2 & 3: Assistant PiP opens inline on the Assistant page and topbar browser popover restores tucked PiP with zero nag toast", () => {
+  // Never nag the user with the old blocking toast.
   assert.doesNotMatch(pureStageSrc, /请先收起操作浮窗/);
-  assert.match(pureStageSrc, /setAgentFloatingTucked\(ASSISTANT_CU_AGENT_KEY,\s*true\)/);
-  assert.match(pureStageSrc, /data-testid="assistant-pip-restore-btn"/);
+  assert.match(pureStageSrc, /onRestoreTuckedBrowser=\{restoreTuckedPip\}/);
   assert.match(pureStageSrc, /data-testid="assistant-inline-browser"/);
   assert.match(pureStageSrc, /data-testid="assistant-inline-browser-popout-btn"/);
   assert.match(pureStageSrc, /data-testid="assistant-inline-browser-close-btn"/);

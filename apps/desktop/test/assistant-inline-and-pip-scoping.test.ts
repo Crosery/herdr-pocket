@@ -116,17 +116,14 @@ describe("Default-ON autoResume + Orca autoWakeSleepingOnOpen preferences", () =
   });
 });
 
-describe("Inline Assistant spaces, Codex Dot companion card, and opt-in-only onboarding invariants", () => {
-  test("PureAssistantStage renders inline spaces without modal popup for config and keeps onboarding opt-in", () => {
+describe("Companion Phone OS v2 unobstructed stage, on-demand modals, and onboarding invariants", () => {
+  test("PureAssistantStage removes legacy right floating card/drawer, hosts centered modals on demand, and keeps onboarding replayable", () => {
     const desktopSrc = join(import.meta.dirname, "..", "src");
     const stage = readFileSync(join(desktopSrc, "components", "PureAssistantStage.tsx"), "utf8");
     const inlineWs = readFileSync(join(desktopSrc, "components", "AssistantInlineWorkspace.tsx"), "utf8");
 
-    assert.match(stage, /useState<AssistantSpaceId>\("chat"\)/, "Default space must be chat");
+    assert.match(stage, /useState<CenteredModalKind>\(null\)/, "Advanced modal must start closed so chat is unobstructed");
     assert.equal(assistantOnboardingModalStore.get().manualOpen, false, "Manual onboarding must start closed");
-    assert.match(stage, /data-testid="assistant-onboarding-trigger-btn"\s+onClick=\{\(\) => choose\(\(\) => openAssistantOnboardingModal\(\)\)\}/,
-      "The opt-in menu action must open the real onboarding state");
-    assert.match(stage, /onClick=\{\(\) => selectSpace\("onboarding"\)\}/, "Inline onboarding must require user activation");
     try {
       openAssistantOnboardingModal();
       assert.equal(assistantOnboardingModalStore.get().manualOpen, true);
@@ -134,16 +131,13 @@ describe("Inline Assistant spaces, Codex Dot companion card, and opt-in-only onb
       closeAssistantOnboardingModal();
     }
     assert.equal(assistantOnboardingModalStore.get().manualOpen, false, "Dismissing returns to the closed state");
-    assert.match(stage, /AssistantDotCompanionCard/, "Must render Codex Dot-inspired floating companion card");
-    assert.match(stage, /AssistantInlineConfigSpace/, "Settings must render inline inside Assistant space (no modal)");
-    assert.match(stage, /AssistantInlineMemoriesSpace/, "Memories must render inline inside Assistant space");
-    assert.match(stage, /AssistantAutomationSpace/, "Dynamic schedules & connectors must render inline");
-    assert.doesNotMatch(
-      stage,
-      /data-testid="assistant-inline-config-btn"[\s\S]{0,300}openSettingsFrame/,
-      "Top-right config button in PureAssistantStage must switch inline space instead of opening Settings modal",
-    );
-    assert.match(inlineWs, /daily_memory_digest/, "Must include Orca daily memory digest preset");
-    assert.match(inlineWs, /assistant-mode-acp-btn/, "Must expose Orca-style ACP Agent Harness mode switch");
+    assert.doesNotMatch(stage, /AssistantDotCompanionCard/, "Removed right floating companion card must not mount on stage");
+    assert.match(stage, /<AssistantPhoneSurface\b/, "Companion Phone OS must mount on stage");
+    assert.match(stage, /<AssistantFirstRunGuide\b/, "First-run 3-step progressive guide must mount on stage");
+    assert.match(stage, /AssistantInlineConfigSpace/, "Advanced config opens via PocketModal on demand");
+    assert.match(stage, /AssistantInlineMemoriesSpace/, "Memory graph opens via PocketModal on demand");
+    assert.match(stage, /<PocketModal\b/, "Low-frequency tools must use PocketModal");
+    assert.match(inlineWs, /daily_memory_digest/, "Must include daily memory digest preset");
+    assert.match(inlineWs, /assistant-mode-acp-btn/, "Must expose ACP Agent Harness mode switch");
   });
 });

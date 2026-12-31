@@ -56,28 +56,21 @@ test("the full source tree passes the same watchdog as the release gate", () => 
   assert.deepEqual(result.findings, []);
 });
 
-test("one quiet header separates the left icon switcher from the five right tools", async () => {
+test("one quiet header separates the left multi-session trigger from the five right tools", async () => {
   const { AssistantHeader } = await import("../src/components/PureAssistantStage.tsx");
   const { ToastProvider } = await import("../src/components/PocketUI.tsx");
   const noop = () => {};
-  for (const [drawer, active] of [[null, "对话"], ["memories", "备忘录"], ["automation", "能力"],
-    ["plugins", "能力"], ["tools", "能力"], ["config", null], ["abilities", "能力"], ["onboarding", null]] as const) {
-    const html = renderToStaticMarkup(createElement(ToastProvider, null, createElement(AssistantHeader, {
-      working: 17, blocked: 2, drawer, showCard: false, toggleCard: noop, selectSpace: noop,
-      openSources: noop, openTasks: noop, onCall: noop, onClear: noop,
-    })));
-    const left = html.indexOf('class="v3-asst-topbar-left"');
-    const right = html.indexOf('class="v3-asst-topbar-right"');
-    const switcher = html.indexOf('class="v3-asst-switcher"');
-    const navEnd = html.indexOf("</nav>", switcher);
-    assert.ok(left >= 0 && left < switcher && switcher < navEnd && navEnd < right && right < html.indexOf('aria-controls="assistant-profile"'));
-    assert.doesNotMatch(html, /v3-asst-topbar-sep|radio-hud-readout/);
-    const navButtons = [...html.slice(switcher, navEnd).matchAll(/<button\b([^>]*)>/g)];
-    const labels = navButtons.map((m) => m[1]!.match(/aria-label="([^"]+)"/)?.[1] ?? "");
-    assert.deepEqual(labels, ["对话", "备忘录", "能力"]);
-    const pressedLabels = navButtons.filter((m) => m[1]!.includes('aria-pressed="true"')).map((m) => m[1]!.match(/aria-label="([^"]+)"/)?.[1] ?? "");
-    assert.deepEqual(pressedLabels, active ? [active] : []);
-    assert.equal(html.slice(right).match(/<button\b/g)?.length, 5);
+  const html = renderToStaticMarkup(createElement(ToastProvider, null, createElement(AssistantHeader, {
+    working: 17, blocked: 2, openTasks: noop, onCall: noop,
+  })));
+  const left = html.indexOf('class="v3-asst-topbar-left"');
+  const right = html.indexOf('class="v3-asst-topbar-right');
+  const trigger = html.indexOf('data-testid="assistant-threads-trigger"');
+  assert.ok(left >= 0 && left < trigger && trigger < right);
+  assert.doesNotMatch(html, /v3-asst-topbar-sep|radio-hud-readout|v3-asst-switcher|assistant-profile-toggle/);
+  assert.equal(html.slice(right).match(/<button\b/g)?.length, 5);
+  for (const tid of ["assistant-call-btn", "topbar-browser-btn", "topbar-devices-btn", "assistant-open-tasks-btn", "assistant-more-btn"]) {
+    assert.ok(html.includes(`data-testid="${tid}"`), `missing right-side control ${tid}`);
   }
   assert.match(css, /\.v3-asst-topbar\.is-quiet\s*\{[^}]*display:\s*flex/);
   assert.match(css, /\.v3-asst-topbar-right\s*\{[^}]*justify-content:\s*flex-end/);
@@ -257,7 +250,7 @@ test("the stage has one live portrait and a labelled profile trigger, including 
     assert.doesNotMatch(html, /aria-haspopup="listbox"/);
   }
   assert.match(source("styles/assistant-call.css"), /\.asst-avatar-stage\.is-stage \.asst-bighead-frame\s*\{[^}]*width:\s*58px;[^}]*height:\s*58px;/);
-  assert.match(stage, /\[profileOpen, setProfileOpen\] = useState<boolean>\(\(\) => resolveInitialDotCardOpen\(\)\)/);
+  assert.doesNotMatch(stage, /AssistantDotCompanionCard|resolveInitialDotCardOpen/);
   const view = source("views/AssistantView.tsx");
   assert.match(view, /variant="stage"/);
   assert.match(view, /!onToggleProfile &&/);
@@ -270,10 +263,11 @@ test("the three abilities and a separate preferences entry have readable names a
     assert.equal(/\u8fde\u63a5\u5668|\u5b9a\u65f6\u4e0e\u8fde\u63a5|\u5de5\u5177\u7bb1|\u914d\u7f6e|外部来源|消息来源|管理工具|\/v1\//.test(code), false);
     assert.equal(/toast\(\(\w+ as Error\)\.message/.test(code), false);
   }
-  for (const label of ["定时与主动提醒", "消息订阅", "连接", "办事工具"]) assert.ok((stage + inline).includes(label));
-  assert.match(stage, /data-testid="assistant-inline-config-btn"/);
-  assert.match(stage, /data-testid="assistant-tools-open-btn"/);
-  for (const id of ["subscriptions", "social", "tools", "config", "onboarding"]) assert.ok(stage.includes(`selectSpace("${id}")`));
+  const phoneSettings = source("components/AssistantPhoneSettingsTab.tsx");
+  for (const label of ["定时与主动提醒", "连接与外观", "管理连接"]) assert.ok((stage + inline + phoneSettings).includes(label));
+  assert.match(stage, /<AssistantInlineMemoriesSpace/);
+  assert.match(stage, /<AssistantInlineConfigSpace/);
+  assert.match(stage, /openAdvancedConfig/);
   assert.match(inline, /await loadAssistantConfig\(\)/);
   assert.match(source("views/settings/AssistantMemoryPane.tsx"), /assistantActionError\(.*state\.error/);
 });
@@ -298,7 +292,7 @@ test("reply preferences, models and voice are directly reachable without scrolli
     assert.equal(html.includes('data-testid="assistant-save-engine-btn"'), tab === "reply");
     assert.equal(html.includes("选择语音模型"), tab === "voice");
   }
-  assert.match(stage, /if \(!assistantStore\.get\(\)\.voice\)[^}]*openConfig\("voice"\)/);
+  assert.match(stage, /if \(!assistantStore\.get\(\)\.voice\)[^}]*openAdvancedConfig\("voice"\)/);
   const providers = source("views/settings/ProvidersSection.tsx");
   assert.match(providers, /resolveEffectiveDriverAgent\(driverAgentKey, onlineAgents\)/);
   assert.doesNotMatch(providers, /免额外云端|故障顺延/);

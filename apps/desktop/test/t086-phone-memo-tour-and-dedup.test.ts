@@ -124,7 +124,7 @@ describe("t086: Desktop memo dedup guard, watch occlusion pause, tour & journal 
     assert.ok(phoneCss.includes("flex: 1 1 0;"));
   });
 
-  it("allocates collision-free draft keys across cold restarts and makes openPhone('memo') reversible via backInPhone", () => {
+  it("allocates collision-free draft keys across cold restarts and makes launchPhoneSection('memo') reversible via backInPhone", async () => {
     const existing: Record<string, boolean> = { new: true, "new#1": true };
     const k1 = allocateUniqueMemoDraftKey(existing);
     assert.notEqual(k1, "new");
@@ -133,9 +133,14 @@ describe("t086: Desktop memo dedup guard, watch occlusion pause, tour & journal 
     const k2 = allocateUniqueMemoDraftKey(existing);
     assert.notEqual(k2, k1);
 
+    const { launchPhoneSection } = await import("../src/lib/phoneNavigation.ts");
     openPhone("messages", "main");
     assert.equal(phoneNavigationStore.get().route, "messages");
+    // Top-level 记忆 tab switches cleanly via openPhone, and shortcut entry via launchPhoneSection is reversible via backInPhone
     openPhone("memo", "main");
+    assert.equal(phoneNavigationStore.get().route, "memo");
+    openPhone("messages", "main");
+    launchPhoneSection("memo", "main");
     assert.equal(phoneNavigationStore.get().route, "memo");
     assert.equal(backInPhone(), true);
     assert.equal(phoneNavigationStore.get().route, "messages");

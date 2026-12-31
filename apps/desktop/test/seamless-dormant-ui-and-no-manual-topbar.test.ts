@@ -71,13 +71,13 @@ describe("v0.3.34 seamless dormant session UX & zero top-bar manual recovery but
     assert.match(agentInfo, /\(!agent\.dormant && agent\.exitedToShell\)/);
   });
 
-  it("maintains a reversible right-drawer back stack and return-to-assistant breadcrumb from tasks", () => {
+  it("hosts on-demand centered modals without right drawer clutter and preserves return-to-assistant breadcrumb from tasks", () => {
     const stage = readDesktop("components/PureAssistantStage.tsx");
-    assert.match(stage, /const \[navStack, setNavStack\] = useState<PanelFrame\[\]>\(\[\]\)/);
-    assert.match(stage, /data-testid="assistant-drawer-back-btn"/);
+    assert.match(stage, /useState<CenteredModalKind>\(null\)/);
+    assert.match(stage, /<PocketModal\b/);
     assert.match(stage, /returnToAssistantFromAgent:\s*"tasks"/);
     assert.match(stage, /data-testid="assistant-open-tasks-btn"/);
-    assert.doesNotMatch(stage, /v3-asst-profile-name/, "Redundant top-right 在线 status text must be removed");
+    assert.doesNotMatch(stage, /v3-asst-profile-name|AssistantDotCompanionCard/, "Removed right card and redundant top-right status text must stay absent");
 
     const shellStore = readDesktop("shell/shellStore.ts");
     assert.match(shellStore, /workbenchMode === "assistant" \? "tasks" : s\.returnToAssistantFromAgent/);

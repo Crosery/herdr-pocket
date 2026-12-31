@@ -356,3 +356,8 @@
     animation: none !important;
   }
 }
+
+html[data-app-focused="false"] .tbe-popover,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .tbe-popover {
+  animation: none !important;
+}

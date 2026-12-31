@@ -90,7 +90,7 @@ import {
 import { useLive, useSettings } from "./store";
 import type { Link } from "./relay";
 
-import { isMockServer } from "./mockFlag";
+import { isMockServer } from "./mockFlag.ts";
 export { isMockServer };
 
 /**

@@ -315,16 +315,19 @@ export function humanizeAgentRuntimeDetail(input: {
       const toolName = m?.[2] ?? "";
       const cap = describeToolCapabilityZh([toolName]);
       if (verb === "调用失败") {
-        return cap ? `调用${cap}时遇到异常，正在尝试恢复。` : "执行步骤遇到异常，正在尝试恢复。";
+        return cap ? `调用${cap}时遇到异常，正在尝试恢复。` : `${verb} ${toolName}，正在尝试恢复。`;
       }
       if (cap) {
         return `正在通过${cap}推进当前任务。`;
+      }
+      if (verb && toolName) {
+        return `${verb} ${toolName}，正在推进当前任务。`;
       }
     }
     return input.hasProcesses ? "正在后台执行构建或检查步骤。" : "正在专注推进当前任务。";
   }
   if (input.status === "done" || input.status === "idle") {
-    return "本轮工作已完成，可随时查看结果。";
+    return "本轮已结束，可随时查看进展。";
   }
   return "会话状态已更新。";
 }

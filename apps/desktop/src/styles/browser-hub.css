@@ -359,19 +359,6 @@
   white-space: nowrap;
 }
 
-@container bhub (max-width: 780px) {
-  .ego-hub-head[data-header-dense="1"] {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 8px;
-  }
-  .ego-hub-head[data-header-dense="1"] .ego-hub-brand-row,
-  .ego-hub-head[data-header-dense="1"] .ego-hub-right {
-    width: 100%;
-    justify-content: space-between;
-  }
-}
-
 @container bhub (max-width: 600px) {
   .bhub-gov-strip {
     padding: 8px 14px;

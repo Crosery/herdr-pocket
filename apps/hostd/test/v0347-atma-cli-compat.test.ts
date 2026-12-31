@@ -251,11 +251,12 @@ describe("T-017 Atmamis CLI compatibility (atma <-> hrp <-> herdr-pocket)", () =
       const atmaPath = join(binDir, "atma");
       const legacyPath = join(binDir, "herdr-pocket");
 
-      assert.ok(existsSync(hrpPath), "hrp shim must be installed");
-      assert.equal(lstatSync(atmaPath).isSymbolicLink(), true, "atma must be a symlink");
-      assert.equal(readlinkSync(atmaPath), "hrp", "atma symlink must point to hrp");
+      assert.ok(existsSync(atmaPath), "atma primary shim must be installed");
+      assert.equal(lstatSync(atmaPath).isSymbolicLink(), false, "atma must be the primary executable shim");
+      assert.equal(lstatSync(hrpPath).isSymbolicLink(), true, "hrp must be a deprecated compatibility symlink");
+      assert.equal(readlinkSync(hrpPath), "atma", "hrp symlink must point to atma");
       assert.equal(lstatSync(legacyPath).isSymbolicLink(), true, "herdr-pocket must remain a symlink");
-      assert.equal(readlinkSync(legacyPath), "hrp", "herdr-pocket symlink must point to hrp");
+      assert.equal(readlinkSync(legacyPath), "atma", "herdr-pocket symlink must point to atma");
 
       for (const [cmdPath, expectedName] of [
         [hrpPath, "hrp"],

@@ -387,3 +387,8 @@
     animation: none !important;
   }
 }
+
+html[data-app-focused="false"] .ats-popover,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .ats-popover {
+  animation: none !important;
+}

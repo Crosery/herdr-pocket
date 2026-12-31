@@ -405,6 +405,9 @@ export function installMobileTsxHooks(options = {}) {
       }
       if (url.startsWith("file://") && !url.includes("/node_modules/")) {
         const clean = url.split("?")[0].split("#")[0];
+        if (clean.endsWith(".css")) {
+          return { format: "module", source: "export default {};", shortCircuit: true };
+        }
         if (clean.endsWith(".tsx") || (transpileTs && clean.endsWith(".ts"))) {
           const fsPath = nodeUrl.fileURLToPath(clean);
           const src = nodeFs.readFileSync(fsPath, "utf8");

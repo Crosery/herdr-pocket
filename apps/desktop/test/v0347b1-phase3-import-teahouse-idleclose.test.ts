@@ -467,7 +467,7 @@ describe("P3-3 Deliverable 1: Brand-pure read-only local workspace importer", ()
       ),
     );
     assert.ok(onboardHtml.includes('data-testid="onboarding-workspace-import-btn"'));
-    assert.ok(onboardHtml.includes("从本机已有工作区导入"));
+    assert.ok(onboardHtml.includes("导入本机工作区"));
     assert.deepEqual(scanBrandText("apps/desktop/src/views/OnboardingView.tsx", onboardHtml), []);
   });
 });

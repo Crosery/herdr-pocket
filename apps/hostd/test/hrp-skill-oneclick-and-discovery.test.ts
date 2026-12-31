@@ -57,7 +57,7 @@ describe("hrp skill 1-click provisioning, rich status report & browser reference
     assert.match(browserRef, /visualDiffAfter/);
     assert.match(browserRef, /holdMs/);
     assert.match(browserRef, /coordSpace:\s*"norm1000"/);
-    assert.match(browserRef, /hrp plugin browser mcp/);
+    assert.match(browserRef, /atma plugin browser mcp/);
     assert.match(browserRef, /7x–31x/);
 
     const catalog = bundle.references["reference/catalog.md"] ?? "";
@@ -106,11 +106,11 @@ describe("hrp skill 1-click provisioning, rich status report & browser reference
       const ompSpec = ALL_SKILL_HARNESS_SPECS.find((s) => s.id === "omp")!;
       assert.equal(
         resolveSkillHarnessPaths(ompSpec, "/workspace/demo-home", "linux").skillFile,
-        "/workspace/demo-home/.omp/agent/skills/hrp/SKILL.md",
+        "/workspace/demo-home/.omp/agent/skills/atma/SKILL.md",
       );
       assert.equal(
         resolveSkillHarnessPaths(ompSpec, "C:\\Users\\demo", "win32").skillFile,
-        "C:\\Users\\demo\\.omp\\agent\\skills\\hrp\\SKILL.md",
+        "C:\\Users\\demo\\.omp\\agent\\skills\\atma\\SKILL.md",
       );
     } finally {
       rmSync(binTmp, { recursive: true, force: true });
@@ -141,12 +141,12 @@ describe("hrp skill 1-click provisioning, rich status report & browser reference
     for (const dir of [".agents", ".claude", ".codex", ".gemini", ".dsh", ".omp"]) {
       mkdirSync(join(multiHome, dir), { recursive: true });
     }
-    const customSkillPath = join(multiHome, ".claude", "skills", "hrp", "SKILL.md");
+    const customSkillPath = join(multiHome, ".claude", "skills", "atma", "SKILL.md");
     const customContent = "# My Personal Hand-Written Skill\nDo not overwrite me.\n";
-    mkdirSync(join(multiHome, ".claude", "skills", "hrp"), { recursive: true });
+    mkdirSync(join(multiHome, ".claude", "skills", "atma"), { recursive: true });
     writeFileSync(customSkillPath, customContent, "utf8");
     // Directory where SKILL.md should be -> must isolate error without blocking others
-    mkdirSync(join(multiHome, ".gemini", "skills", "hrp", "SKILL.md"), { recursive: true });
+    mkdirSync(join(multiHome, ".gemini", "skills", "atma", "SKILL.md"), { recursive: true });
 
     const preReport = getHrpSkillStatusReport({ homeDir: multiHome, configPath: cfg, env: { PATH: "" } });
     assert.equal(preReport.detectedCount, 6);
@@ -160,10 +160,10 @@ describe("hrp skill 1-click provisioning, rich status report & browser reference
     assert.equal(res1.targets.find((t) => t.harness === "claude")?.status, "skipped_custom");
     assert.equal(res1.targets.find((t) => t.harness === "gemini")?.status, "error");
     assert.equal(readFileSync(customSkillPath, "utf8"), customContent);
-    assert.equal(existsSync(join(multiHome, ".claude", "skills", "hrp", "reference")), false);
+    assert.equal(existsSync(join(multiHome, ".claude", "skills", "atma", "reference")), false);
 
     // Remove the artificial directory blocker in gemini so full readiness can be verified
-    rmSync(join(multiHome, ".gemini", "skills", "hrp", "SKILL.md"), { recursive: true, force: true });
+    rmSync(join(multiHome, ".gemini", "skills", "atma", "SKILL.md"), { recursive: true, force: true });
     const res2 = installHrpSkillForDetectedHarnesses({ homeDir: multiHome, configPath: cfg, env: { PATH: "" } });
     assert.equal(res2.ok, true);
     assert.equal(res2.installedCount, 1); // gemini
@@ -191,11 +191,11 @@ describe("hrp skill 1-click provisioning, rich status report & browser reference
     assert.equal(removed.skippedCustomCount, 1);
     assert.equal(readFileSync(customSkillPath, "utf8"), customContent);
     for (const managedDir of [
-      join(multiHome, ".agents", "skills", "hrp"),
-      join(multiHome, ".codex", "skills", "hrp"),
-      join(multiHome, ".gemini", "skills", "hrp"),
-      join(multiHome, ".dsh", "skills", "hrp"),
-      join(multiHome, ".omp", "agent", "skills", "hrp"),
+      join(multiHome, ".agents", "skills", "atma"),
+      join(multiHome, ".codex", "skills", "atma"),
+      join(multiHome, ".gemini", "skills", "atma"),
+      join(multiHome, ".dsh", "skills", "atma"),
+      join(multiHome, ".omp", "agent", "skills", "atma"),
     ]) {
       assert.equal(existsSync(managedDir), false, `expected managed dir ${managedDir} removed cleanly`);
     }

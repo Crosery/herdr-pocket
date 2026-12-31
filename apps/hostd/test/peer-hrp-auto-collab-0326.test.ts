@@ -157,13 +157,13 @@ describe("hrp agents send bound-agent peer routing regression", () => {
 });
 
 describe("Experimental HRP Auto-Collab skill provisioning", () => {
-  test("SKILL.md remains <= 40 lines, documents in-instance vs cross-boundary HRP, and preserves trigger guardrails", () => {
+  test("SKILL.md remains <= 40 lines, documents in-instance vs cross-boundary Atma CLI, and preserves trigger guardrails", () => {
     const bundle = renderHrpSkillBundle({ plugins: [] });
     assert.ok(bundle.lines <= 40, `SKILL.md exceeded 40 lines: ${bundle.lines}`);
     assert.match(bundle.skillMd, /In-instance/i);
     assert.match(bundle.skillMd, /Cross-boundary/i);
-    assert.match(bundle.skillMd, /hrp where/);
-    assert.match(bundle.skillMd, /hrp agents tell/);
+    assert.match(bundle.skillMd, /atma where/);
+    assert.match(bundle.skillMd, /atma agents tell/);
     assert.match(bundle.skillMd, /Do NOT trigger for general coding/i);
   });
 
@@ -181,7 +181,7 @@ describe("Experimental HRP Auto-Collab skill provisioning", () => {
       // 1. syncHrpSkill MUST remain strictly opt-in on empty home
       const optInSync = syncHrpSkill({ homeDir, configPath: cfgPath, plugins: [] });
       assert.equal(optInSync.syncedCount, 0);
-      assert.equal(existsSync(join(homeDir, ".claude/skills/hrp/SKILL.md")), false);
+      assert.equal(existsSync(join(homeDir, ".claude/skills/atma/SKILL.md")), false);
 
       // 2. Default config (missing experimental key) => experimental.hrpAutoCollab = true => auto-provisions all detected targets
       writeFileSync(cfgPath, "{}\n", "utf8");
@@ -190,12 +190,12 @@ describe("Experimental HRP Auto-Collab skill provisioning", () => {
       assert.ok(auto1.updatedCount >= 6, `expected >=6 targets updated, got ${auto1.updatedCount}`);
       assert.ok(auto1.installedTargets.includes("dsh"));
       assert.ok(auto1.installedTargets.includes("omp"));
-      assert.equal(existsSync(join(homeDir, ".claude/skills/hrp/SKILL.md")), true);
-      assert.equal(existsSync(join(homeDir, ".codex/skills/hrp/SKILL.md")), true);
-      assert.equal(existsSync(join(homeDir, ".gemini/skills/hrp/SKILL.md")), true);
-      assert.equal(existsSync(join(homeDir, ".agents/skills/hrp/SKILL.md")), true);
-      assert.equal(existsSync(join(homeDir, ".dsh/skills/hrp/SKILL.md")), true);
-      assert.equal(existsSync(join(homeDir, ".omp/agent/skills/hrp/SKILL.md")), true);
+      assert.equal(existsSync(join(homeDir, ".claude/skills/atma/SKILL.md")), true);
+      assert.equal(existsSync(join(homeDir, ".codex/skills/atma/SKILL.md")), true);
+      assert.equal(existsSync(join(homeDir, ".gemini/skills/atma/SKILL.md")), true);
+      assert.equal(existsSync(join(homeDir, ".agents/skills/atma/SKILL.md")), true);
+      assert.equal(existsSync(join(homeDir, ".dsh/skills/atma/SKILL.md")), true);
+      assert.equal(existsSync(join(homeDir, ".omp/agent/skills/atma/SKILL.md")), true);
 
       // 3. Second call is idempotent (0 writes)
       const auto2 = ensureExperimentalHrpCollabSkill({ homeDir, configPath: cfgPath, plugins: [] });
@@ -210,8 +210,8 @@ describe("Experimental HRP Auto-Collab skill provisioning", () => {
       const offRes = ensureExperimentalHrpCollabSkill({ homeDir: homeOff, configPath: cfgOff, plugins: [] });
       assert.equal(offRes.enabled, false);
       assert.equal(offRes.updatedCount, 0);
-      assert.equal(existsSync(join(homeOff, ".claude/skills/hrp/SKILL.md")), false);
-      assert.equal(existsSync(join(homeOff, ".dsh/skills/hrp/SKILL.md")), false);
+      assert.equal(existsSync(join(homeOff, ".claude/skills/atma/SKILL.md")), false);
+      assert.equal(existsSync(join(homeOff, ".dsh/skills/atma/SKILL.md")), false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

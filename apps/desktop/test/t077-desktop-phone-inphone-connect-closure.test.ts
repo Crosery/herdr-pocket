@@ -147,7 +147,10 @@ describe("1. Messages header & bottom nav never mislabel messages as 消息来�
     );
     const navText = collectText(navTree);
     assert.match(navText, /消息/);
-    assert.match(navText, /来源/);
+    assert.match(navText, /伙伴/);
+    assert.match(navText, /动态/);
+    assert.match(navText, /记忆/);
+    assert.match(navText, /设置/);
     assert.doesNotMatch(navText, /消息来源/);
   });
 });

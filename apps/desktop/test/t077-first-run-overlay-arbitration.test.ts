@@ -343,18 +343,33 @@ test("resolveH5InstallCopy adapts Mac/Windows/Linux desktop browsers to desktop-
 
 test("entry-polish.css meets WCAG AA (>= 4.5:1) contrast on dark and light entry surfaces", () => {
   const css = readFileSync(resolve(DESKTOP_ROOT, "src/styles/entry-polish.css"), "utf8");
+  const tokens = readFileSync(resolve(DESKTOP_ROOT, "src/styles/tokens.css"), "utf8");
   assert.equal(css.includes(".h5-choice-stack"), true);
-  assert.equal(css.includes("#b8c4d4"), true);
-  assert.equal(css.includes("#1c212b"), true);
-  assert.equal(css.includes("#1e293b"), true);
+  assert.equal(css.includes("color: var(--muted)"), true);
+  assert.equal(css.includes("background: var(--surface)"), true);
+  assert.equal(css.includes("background: var(--surface-2)"), true);
 
-  // Dark secondary copy (#b8c4d4) against dark card (#1c212b), primary card (#1e293b), and install strip (#1b2432).
-  assert.ok(contrastRatio("#b8c4d4", "#1c212b") >= 4.5, "dark card secondary text must pass WCAG AA");
-  assert.ok(contrastRatio("#b8c4d4", "#1e293b") >= 4.5, "dark primary card secondary text must pass WCAG AA");
-  assert.ok(contrastRatio("#b8c4d4", "#1b2432") >= 4.5, "dark install strip secondary text must pass WCAG AA");
-  assert.ok(contrastRatio("#f1f5f9", "#1c212b") >= 7.0, "dark heading text must pass WCAG AAA");
+  const darkBlock = tokens.split(':root[data-theme="dark"]')[1] ?? "";
+  const lightBlock = tokens.split(':root[data-theme="dark"]')[0] ?? "";
+  const readHex = (block: string, name: string): string => {
+    const m = block.match(new RegExp(`${name}:\\s*(#[0-9a-fA-F]{6})`));
+    assert.ok(m?.[1], `missing hex token ${name}`);
+    return m[1];
+  };
+  const darkSurface = readHex(darkBlock, "--surface");
+  const darkSurface2 = readHex(darkBlock, "--surface-2");
+  const darkMuted = readHex(darkBlock, "--muted");
+  const darkInk = readHex(darkBlock, "--ink");
+  const lightSurface = readHex(lightBlock, "--surface");
+  const lightAccentSoft = readHex(lightBlock, "--accent-soft");
+  const lightMuted = readHex(lightBlock, "--muted");
 
-  // Light secondary copy (#475569) against light tinted primary card (#eff6ff) and white card (#ffffff).
-  assert.ok(contrastRatio("#475569", "#eff6ff") >= 4.5, "light tinted card secondary text must pass WCAG AA");
-  assert.ok(contrastRatio("#52525b", "#ffffff") >= 4.5, "light card secondary text must pass WCAG AA");
+  // Dark secondary copy (--muted) against dark card (--surface) & elevated card (--surface-2).
+  assert.ok(contrastRatio(darkMuted, darkSurface) >= 4.5, "dark card secondary text must pass WCAG AA");
+  assert.ok(contrastRatio(darkMuted, darkSurface2) >= 4.5, "dark elevated card secondary text must pass WCAG AA");
+  assert.ok(contrastRatio(darkInk, darkSurface) >= 7.0, "dark heading text must pass WCAG AAA");
+
+  // Light secondary copy (--muted) against light tinted card (--accent-soft) and white card (--surface).
+  assert.ok(contrastRatio(lightMuted, lightAccentSoft) >= 4.5, "light tinted card secondary text must pass WCAG AA");
+  assert.ok(contrastRatio(lightMuted, lightSurface) >= 4.5, "light card secondary text must pass WCAG AA");
 });

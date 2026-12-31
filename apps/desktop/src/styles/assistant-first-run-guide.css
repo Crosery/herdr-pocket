@@ -143,3 +143,8 @@
     animation: none !important;
   }
 }
+
+html[data-app-focused="false"] .afrg-card,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .afrg-card {
+  animation: none !important;
+}

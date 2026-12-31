@@ -32,5 +32,5 @@ test("only this invitation can complete the phone step, including a returning vi
     assert.equal(installerRelay(bad), null);
   assert.equal(installerRelay("https://relay.example.org/base/"), "https://relay.example.org/base");
   assert.doesNotMatch(read("components/PairPhoneModal.tsx"), /30 分钟/);
-  assert.match(read("views/OnboardingView.tsx"), /稍后连接/);
+  assert.match(read("views/OnboardingView.tsx"), /稍后可在侧栏扫码连接/);
 });

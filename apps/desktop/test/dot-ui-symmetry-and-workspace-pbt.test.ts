@@ -129,21 +129,13 @@ test("onboarding uses the versioned config API on old relays and late reads do n
   assert.equal(assistantConfigStore.get().config?.connectors?.[0]?.id, "new");
 });
 
-test("left symmetric tab grid faces right profile and four controls, never a second tab strip", () => {
+test("minimal topbar pairs sole left multi-session trigger with five compact right controls", () => {
   const header = stage.slice(stage.indexOf("<header"), stage.indexOf("</header>"));
-  assert.match(header, /v3-asst-topbar-left[\s\S]*v3-asst-switcher[\s\S]*<\/nav>[\s\S]*v3-asst-topbar-right[\s\S]*assistant-profile-toggle/);
-  assert.doesNotMatch(header, /space-pill|role="tab|radio-hud-readout|v3-asst-topbar-sep/);
-  assert.equal(header.match(/<PocketIconButton\b/g)?.length, 4);
-  assert.match(header, /<Phone\b[\s\S]*<CalendarClock\b[\s\S]*<PanelRight\b[\s\S]*v3-asst-tool-divider[\s\S]*<SlidersHorizontal\b[\s\S]*<MoreHorizontal\b/);
+  assert.match(header, /v3-asst-topbar-left[\s\S]*AssistantThreadSuctionPopover[\s\S]*v3-asst-topbar-right/);
+  assert.doesNotMatch(header, /space-pill|role="tab|radio-hud-readout|v3-asst-topbar-sep|v3-asst-switcher|assistant-profile-toggle/);
+  assert.match(header, /<Phone\b[\s\S]*<TopbarBrowserButton\b[\s\S]*<TopbarDevicesButton\b[\s\S]*<CalendarClock\b[\s\S]*<TopbarQuickMoreMenu\b/);
   assert.match(css, /\.v3-asst-topbar\.is-quiet\s*\{[^}]*display:\s*flex;[^}]*align-items:\s*center/);
   assert.match(css, /\.v3-asst-topbar-right\s*\{[^}]*justify-content:\s*flex-end/);
-  for (const n of [3, 4]) {
-    const mod = n === 4 ? ".has-4-tabs" : "";
-    const rule = css.split(".v3-asst-switcher" + mod + " {")[1]?.split("}")[0] ?? "";
-    assert.ok(rule.includes("grid-template-columns: repeat(" + n + ", minmax(0, 1fr))"));
-    // Equal 28px controls, four-pixel spacing and 3px insets inside a 1px border.
-    assert.equal(Number(rule.match(/width:\s*(\d+)px/)?.[1]), n * 28 + (n - 1) * 4 + 2 * (3 + 1));
-  }
   assert.match(css, /\.v3-asst-topbar-right\s+\.pk-icon-btn\s*\{[^}]*width:\s*28px;[^}]*height:\s*28px/);
   assert.doesNotMatch(stage + inline, /\/v1\/|Demo MacBook|demo-host|not found/i);
   assert.match(stage, /<AssistantView\s+fullStage/);
@@ -217,20 +209,15 @@ test("seed 0x0332cafe: 1000 live calendar, connector, drawer, toggle and PiP tra
   assert.ok(taskBoardStore.get().tasks.some(t => t.source === "manual"));
 });
 
-test("no floating reopen control, duplicate full-stage controls, or overlapping profile/drawer hit areas", () => {
+test("no floating reopen control, legacy right card, or duplicate full-stage controls", () => {
   assert.doesNotMatch(stage + inline + css, /v3-dot-reopen-pill|dot-companion-reopen/);
-  assert.match(stage, /aria-controls="assistant-profile"/);
+  assert.doesNotMatch(stage, /AssistantDotCompanionCard|aria-controls="assistant-profile"/);
   assert.match(css, /\.assistant-pane-root\.is-full-stage\s*>\s*:(?:is|where)\(\.asst-dot-top-bar,\s*\.asst-welcome-top-bar\)\s*\{\s*display:\s*none/);
   const header = css.match(/\.v3-asst-topbar\.is-quiet\s*\{([^}]+)\}/)?.[1] ?? "";
-  const panes = css.match(/\.v3-asst-body\s*>\s*:is\(\.v3-dot-card,\s*\.v3-dot-drawer\)\s*\{([^}]+)\}/)?.[1] ?? "";
   const height = Number(header.match(/height:\s*(\d+)px/)?.[1]);
-  const inset = Number(panes.match(/margin-top:\s*(\d+)px/)?.[1]);
-  assert.ok(height >= 44 && inset >= 8 && height + inset >= 52);
-  assert.match(panes, /position:\s*relative/);
-  assert.doesNotMatch(panes, /(?:absolute|fixed|top:\s*-|margin-left:\s*-)/);
+  assert.ok(height >= 44);
   assert.match(css, /\.v3-asst-body\.is-centered\s*\{[^}]*display:\s*flex/);
   assert.match(css, /\.v3-asst-body\.is-exclusive\s*>\s*\.v3-asst-center\s*\{\s*display:\s*none/);
-  assert.match(css, /\.aib-pip\s*~\s*\.v3-dot-card\s*\{\s*display:\s*none/);
   assert.ok(stage.indexOf("</header>") < stage.indexOf('className={`v3-asst-body'));
   for (let width = 320; width <= 2320; width += 2) {
     const fit = workspace.assistantStageFit(width);
@@ -251,12 +238,11 @@ test("assistant copy and comments have no reference brands or implementation rou
   }
 });
 
-test("opening an avatar chooser reserves space, and drawer autofocus cannot consume Escape in a tooltip", () => {
+test("opening an avatar chooser reserves space, and centered modals cleanly close via onOpenChange", () => {
   assert.match(css, /\.v3-dot-card-head \.asst-avatar-reel-pop\.is-companion-picker\s*\{[^}]*position:\s*relative/);
   assert.match(css, /\.v3-dot-card-head \.asst-companion-card-ring\s*\{[^}]*aspect-ratio:\s*1/);
-  const dismiss = stage.match(/<PocketIconButton[^>]*ref=\{closeButton\}[^>]*>/)?.[0] ?? "";
-  assert.match(dismiss, /aria-label="关闭面板"/);
-  assert.doesNotMatch(dismiss, /tooltip=/);
+  assert.match(stage, /<PocketModal[\s\S]*open=\{modalView === "memories"\}[\s\S]*onOpenChange=/);
+  assert.match(stage, /<PocketModal[\s\S]*open=\{modalView === "config"\}[\s\S]*onOpenChange=/);
 });
 
 test("device checks share in-flight and completed reads across profile toggles, re-probe on reconnect or explicit refresh", async () => {
