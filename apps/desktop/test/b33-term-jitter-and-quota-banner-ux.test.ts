@@ -855,13 +855,22 @@ Object.assign(window, {
         ),
       ),
     );
-    await new Promise((r) => setTimeout(r, 80));
+    const specDeadline = Date.now() + 3_000;
+    while (Date.now() < specDeadline) {
+      const btn = host.querySelector('[data-testid="dot-return-main-btn"]');
+      const closeBtn = host.querySelector('[data-testid="dot-card-close-btn"]');
+      if (btn && closeBtn && btn.getBoundingClientRect().height > 0 && closeBtn.getBoundingClientRect().width > 0) {
+        break;
+      }
+      await new Promise<void>((r) => requestAnimationFrame(() => r()));
+    }
     (window as any).__b33SpecialistCleanup = () => { root.unmount(); host?.remove(); };
     (window as any).__b33SpecialistClicks = clicks;
     return true;
   },
   __verifyDenseCjkTerminal: async () => {
     const sample = "> 关于协作助理的这些遮挡问题是否已经解决，还有肯定是安全的拉";
+    const expectedDomFragment = "关于协作助理的这些遮挡问题是否已经解决";
     const extraCjk = "审计链任一设备丢失可一键立即吊销其令牌并废止全部会话配完真机实测通过后直接把可一键书签打开的地址给你同时推进完事立即合进更名发版仓库名还没换呢你最好做个组织吧还是什么我们的这个项目都放那个组织维护";
     const box = document.createElement("div");
     box.style.cssText = "position:fixed;left:16px;top:16px;width:900px;height:280px;z-index:99998;background:#ffffff;";
@@ -880,20 +889,25 @@ Object.assign(window, {
     term.unicode.activeVersion = "11";
     term.open(box);
     await new Promise<void>((resolve) => term.write(extraCjk + "\\r\\n" + sample, resolve));
-    await new Promise((r) => setTimeout(r, 80));
+    term.refresh(0, term.rows - 1);
+    const renderDeadline = Date.now() + 3_000;
+    let renderedText = box.textContent ?? "";
+    while (Date.now() < renderDeadline && !renderedText.includes(expectedDomFragment)) {
+      await new Promise<void>((r) => requestAnimationFrame(() => r()));
+      renderedText = box.textContent ?? "";
+    }
     const lines: string[] = [];
     for (let i = 0; i < term.buffer.active.length; i += 1) {
       const line = term.buffer.active.getLine(i)?.translateToString(true) ?? "";
       if (line) lines.push(line);
     }
     const joined = lines.join("\\n");
-    const renderedText = box.textContent ?? "";
     term.dispose();
     box.remove();
     return {
       containsSample: joined.includes(sample),
       containsExtra: joined.replace(/\\n/g, "").includes(extraCjk),
-      domRenderedSample: renderedText.includes("关于协作助理的这些遮挡问题是否已经解决"),
+      domRenderedSample: renderedText.includes(expectedDomFragment),
     };
   },
 });
