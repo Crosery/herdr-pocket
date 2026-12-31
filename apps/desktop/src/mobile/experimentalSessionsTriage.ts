@@ -6,8 +6,8 @@
 import type { Agent, Device } from "@herdr-pocket/protocol";
 import { promptStatus } from "../lib/agentPromptEvidence";
 import { STATUS_LABEL, agentSpace, agentTitle } from "../lib/store";
-import { hasWorkingSubagents, readAgentErrorMeta } from "../shell/agentInfo";
-import { agentTab, formatWebSessionPreview, hasLastTurnDone } from "./mobileSessionFilters";
+import { hasWorkingSubagents } from "../shell/agentInfo";
+import { agentTab, formatWebSessionPreview, hasLastTurnDone, readWebAgentErrorMeta } from "./mobileSessionFilters";
 
 const recentTs = (a: Agent) => a.statusSince ?? a.updatedAt;
 const byRecent = (x: Agent, y: Agent) => recentTs(y) - recentTs(x);
@@ -66,7 +66,7 @@ export function buildWebSessionRowMeta(
           ? "后台运行中"
           : STATUS_LABEL[statusKey];
   const spaceName = agentSpace(agent) ?? null;
-  const errMeta = readAgentErrorMeta(agent);
+  const errMeta = readWebAgentErrorMeta(agent);
   const isCompleted = statusKey === "done" || (!errMeta.errored && (agent.status === "done" || hasLastTurnDone(agent)));
   const isErrorOrBlocked = statusKey === "error" || statusKey === "blocked";
   const titleText = formatWebSessionPreview(agentTitle(agent), {

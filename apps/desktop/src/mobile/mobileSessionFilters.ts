@@ -6,7 +6,33 @@
 import { sessionPreview, type Agent, type AgentStatus, type Device } from "@herdr-pocket/protocol";
 import { promptStatus } from "../lib/agentPromptEvidence";
 import { agentSpace, agentTitle, settingsStore } from "../lib/store";
-import { readAgentErrorMeta } from "../shell/agentInfo";
+
+export interface WebAgentErrorMeta {
+  errored: boolean;
+  statusNote: string;
+  subagentsFailed: number;
+  warningNote: string;
+}
+
+/**
+ * Self-contained error & Swarm-failure reader for H5/HarmonyOS mobile web views.
+ * Avoids importing extra symbols from `../shell/agentInfo` so cross-package mobile
+ * shell stub harnesses keep working without adding mock dependencies.
+ */
+export function readWebAgentErrorMeta(agent: Agent | null | undefined): WebAgentErrorMeta {
+  if (!agent) return { errored: false, statusNote: "", subagentsFailed: 0, warningNote: "" };
+  const ext = agent as Agent & { subagentsFailed?: number; warningNote?: string };
+  const subagentsFailed =
+    typeof ext.subagentsFailed === "number" && Number.isFinite(ext.subagentsFailed) && ext.subagentsFailed > 0
+      ? Math.floor(ext.subagentsFailed)
+      : 0;
+  return {
+    errored: Boolean(agent.errored),
+    statusNote: typeof agent.statusNote === "string" ? agent.statusNote.trim() : "",
+    subagentsFailed,
+    warningNote: typeof ext.warningNote === "string" ? ext.warningNote.trim() : "",
+  };
+}
 
 const TRANSPORT_ERROR_FALLBACKS = new Set([
   "请求过于频繁，请稍后再试",
@@ -533,7 +559,7 @@ export function buildSessionRowSubtitle(
   const space = agentSpace(agent) ?? null;
   const tab = agentTab(agent);
   const dir = cwdBasename(agent.cwd);
-  const errMeta = readAgentErrorMeta(agent);
+  const errMeta = readWebAgentErrorMeta(agent);
   const isCompleted = !errMeta.errored && (agent.status === "done" || hasLastTurnDone(agent));
   const formattedPreview =
     opts.includePreview !== false
