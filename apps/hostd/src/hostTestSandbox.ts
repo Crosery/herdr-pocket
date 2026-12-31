@@ -70,3 +70,17 @@ export function createHostTestSandbox(input: HostTestSandboxInput): HostTestSand
     },
   };
 }
+
+/** Computes whether default live probes for hc/herdr/uniflo should be skipped under the test sandbox. */
+export function resolveSandboxProbeSkips<THc extends { available: unknown }, THerdr extends { available: unknown }, TUniflo extends { available: unknown }>(
+  sandbox: HostTestSandboxConfig,
+  cur: { hc: THc; herdr: THerdr; uniflo: TUniflo },
+  defaults: { hc: THc; herdr: THerdr; uniflo: TUniflo },
+  protoAvailable: { hc: unknown; herdr: unknown; uniflo: unknown },
+): { skipHc: boolean; skipHerdr: boolean; skipUniflo: boolean } {
+  return {
+    skipHc: sandbox.sandboxDefaultHc && cur.hc === defaults.hc && cur.hc.available === protoAvailable.hc,
+    skipHerdr: sandbox.sandboxDefaultHc && cur.herdr === defaults.herdr && cur.herdr.available === protoAvailable.herdr,
+    skipUniflo: sandbox.sandboxDefaultUniflo && cur.uniflo === defaults.uniflo && cur.uniflo.available === protoAvailable.uniflo,
+  };
+}

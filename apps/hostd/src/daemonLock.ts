@@ -1,4 +1,4 @@
-import { closeSync, constants as fsConstants, mkdirSync, openSync, readFileSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
 
 /** Grace window (ms) before treating an empty/corrupt lock file as stale (prevents racing a fresh creator). */
@@ -223,4 +223,27 @@ export function acquireDaemonLock(lockPath: string, opts?: DaemonLockOptions): D
 
   const finalRec = readLockRecord(lockPath);
   return { acquired: false, holderPid: finalRec?.pid ?? null };
+}
+
+/** Acquires the singleton daemon lock, checks for a legacy running daemon socket, and clears stale sockets safely. */
+export async function acquireSingletonDaemonLock(opts: {
+  lockPath: string;
+  controlSocket: string;
+  isWindows: boolean;
+  probeControl: () => Promise<unknown>;
+  onConflict: (message: string) => never;
+}): Promise<DaemonLockHandle> {
+  const lockRes = acquireDaemonLock(opts.lockPath);
+  if (!lockRes.acquired) {
+    opts.onConflict(`hrp (herdr-pocket) is already running on this computer${lockRes.holderPid ? ` (pid ${lockRes.holderPid})` : ""}.`);
+  }
+  if (opts.isWindows || existsSync(opts.controlSocket)) {
+    const alive = await opts.probeControl().catch(() => null);
+    if (alive) {
+      lockRes.handle.release();
+      opts.onConflict("hrp (herdr-pocket) is already running on this computer.");
+    }
+    if (!opts.isWindows) rmSync(opts.controlSocket, { force: true });
+  }
+  return lockRes.handle;
 }

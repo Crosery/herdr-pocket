@@ -52,7 +52,7 @@ import { assertHcTargetAcceptsInput, formatOperatorTargetGuardError } from "./hc
 import { PeerTimeline, peerEnvelope, peerReplyEnvelope } from "./peerTimeline.ts";
 import { DeliverablesRegistry, type DeliverableControlRequest } from "./deliverablesRegistry.ts";
 import { createHostDirectP2pStack, type HostDirectP2pStack } from "./udpDirect.ts";
-import { ReplacedRecoveryTracker, detachPreviousRelaySocket, type ReplacedEventInfo } from "./replacedRecovery.ts"; import { DarwinLsofCooldownGate } from "./darwinLsofGuard.ts"; import { createHostTestSandbox, type HostTestSandboxConfig } from "./hostTestSandbox.ts";
+import { ReplacedRecoveryTracker, detachPreviousRelaySocket, type ReplacedEventInfo } from "./replacedRecovery.ts"; import { DarwinLsofCooldownGate } from "./darwinLsofGuard.ts"; import { createHostTestSandbox, resolveSandboxProbeSkips, type HostTestSandboxConfig } from "./hostTestSandbox.ts";
 import { mkdirSync, statSync } from "node:fs";
 import { homedir, hostname, platform, tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -478,10 +478,8 @@ export interface HostOptions {
   /** Device ids allowed to drive this computer. Empty = every paired device. */
   allow?: string[];
   readOnly?: boolean;
-  /** Override path for crash/reboot session restore state (used by tests). */
-  restoreStatePath?: string;
-  /** Opt-in override allowing tests under `NODE_TEST_CONTEXT` to probe live local `uniflo`/`hc`. */
-  allowRealLocalServices?: boolean;
+  /** Override path for crash/reboot session restore state (used by tests); `allowRealLocalServices` opts out of test sandboxing. */
+  restoreStatePath?: string; allowRealLocalServices?: boolean;
   /** Auto-start & supervise local `uniflo daemon` when binary is installed (defaults on outside tests/readOnly). */
   autoStartUniflo?: boolean;
   /** Publish the loopback direct bootstrap here (the daemon: `~/.config/herdr-pocket/hostd-direct.json`). */
@@ -1196,8 +1194,7 @@ export class Host {
   private filesListInFlight = new Map<string, Promise<RpcResult<"files.list">>>();
   private readonly assistantServices = new AssistantServiceManager();
   private directP2p: HostDirectP2pStack;
-  private readonly darwinLsofCooldown = new DarwinLsofCooldownGate(); private readonly testSandbox: HostTestSandboxConfig;
-  private readonly defaultUnifloRef = this.uniflo; private readonly defaultHcRef = this.hc; private readonly defaultHerdrRef = this.herdr;
+  private readonly darwinLsofCooldown = new DarwinLsofCooldownGate(); private readonly testSandbox: HostTestSandboxConfig; private readonly defaultAdapters = { hc: this.hc, herdr: this.herdr, uniflo: this.uniflo };
 
   constructor(opts: HostOptions) {
     this.opts = opts; this.testSandbox = createHostTestSandbox({ restoreStatePath: opts.restoreStatePath, allowRealLocalServices: opts.allowRealLocalServices });
@@ -1715,9 +1712,7 @@ export class Host {
 
   private async probeSources(): Promise<void> {
     const has = (s: AgentSource) => this.sources.includes(s);
-    const skipHc = this.testSandbox.sandboxDefaultHc && this.hc === this.defaultHcRef && this.hc.available === HcAdapter.prototype.available;
-    const skipHerdr = this.testSandbox.sandboxDefaultHc && this.herdr === this.defaultHerdrRef && this.herdr.available === HerdrAdapter.prototype.available;
-    const skipUniflo = this.testSandbox.sandboxDefaultUniflo && this.uniflo === this.defaultUnifloRef && this.uniflo.available === UnifloAdapter.prototype.available;
+    const { skipHc, skipHerdr, skipUniflo } = resolveSandboxProbeSkips(this.testSandbox, { hc: this.hc, herdr: this.herdr, uniflo: this.uniflo }, this.defaultAdapters, { hc: HcAdapter.prototype.available, herdr: HerdrAdapter.prototype.available, uniflo: UnifloAdapter.prototype.available });
     const [hc, herdr, initialUniflo] = await Promise.all([
       has("hc") || skipHc ? false : this.hc.available(),
       has("herdr") || skipHerdr ? false : this.herdr.available(),
