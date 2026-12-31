@@ -3,7 +3,7 @@
 # online in the background (starts hidden at logon).
 # Runs as your user; no administrator rights. Windows 10 1809+ or 11, x64 or ARM64.
 #
-#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-host.ps1))) -Server https://pocket.example.com
+#   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-host.ps1))) -Server https://pocket.example.com
 #
 # or, from a saved copy:  powershell -ExecutionPolicy Bypass -File install-host.ps1 -Server https://pocket.example.com
 #
@@ -25,7 +25,7 @@
 # turns that on anywhere, "0" turns it off; so does "update": {"region": "cn"|"global"} in an
 # existing config.json (docs/config.md). Release sources are raced first and the fastest is used.
 # From China, fetch the script itself through a mirror too:
-#   & ([scriptblock]::Create((irm https://ghfast.top/https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-host.ps1))) -Server https://pocket.example.com
+#   & ([scriptblock]::Create((irm https://ghfast.top/https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-host.ps1))) -Server https://pocket.example.com
 # Later: `atma update` / `hrp update` installs new releases, `atma status` / `hrp status` shows the state (`herdr-pocket` alias also works).
 
 [CmdletBinding()]
@@ -45,7 +45,7 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue" # Windows PowerShell downloads crawl with the progress bar on
 [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
-$Repo = if ($env:ATMAMIS_REPO) { $env:ATMAMIS_REPO } elseif ($env:HERDR_POCKET_REPO) { $env:HERDR_POCKET_REPO } else { "Crosery/atmamis" }
+$Repo = if ($env:ATMAMIS_REPO) { $env:ATMAMIS_REPO } elseif ($env:HERDR_POCKET_REPO) { $env:HERDR_POCKET_REPO } else { "atmamis/atmamis" }
 $LegacyRepo = "Crosery/herdr-pocket"
 $NodeMajor = 24
 
@@ -188,7 +188,7 @@ function RaceSources {
 function GhFetch([string]$url, [string]$out) {
   $last = $null
   $candidates = @($url)
-  if ($url -match "/Crosery/atmamis/") { $candidates += ($url -replace "/Crosery/atmamis/", "/$LegacyRepo/") }
+  if ($url -match "/atmamis/atmamis/") { $candidates += ($url -replace "/atmamis/atmamis/", "/$LegacyRepo/") }
   foreach ($candidate in $candidates) {
     foreach ($p in $script:Prefixes) {
       try {
@@ -284,7 +284,7 @@ function PrivateNode {
 
 function LatestTag {
   $repos = @($Repo)
-  if ($Repo -ieq "Crosery/atmamis") { $repos += $LegacyRepo }
+  if ($Repo -ieq "atmamis/atmamis") { $repos += $LegacyRepo }
   foreach ($r in $repos) {
     try {
       $rObj = Invoke-RestMethod -UseBasicParsing -Uri "https://api.github.com/repos/$r/releases/latest" -Headers @{ "User-Agent" = "atmamis-installer" }

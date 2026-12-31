@@ -93,7 +93,7 @@ export function serviceRestartCandidates(
   }));
 }
 
-/** Expands mirror-ordered URLs to include the transition repo alias (`Crosery/atmamis` <-> `Crosery/herdr-pocket`). */
+/** Expands mirror-ordered URLs to include the transition repo alias (`atmamis/atmamis` <-> `Crosery/herdr-pocket`). */
 export function expandMirrorUrlsWithRepoFallback(
   expand: (githubUrl: string) => string[],
   url: string,

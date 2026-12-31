@@ -1,10 +1,10 @@
 # Railway、Render、Zeabur、Kubernetes
 
-这些平台都能直接跑发布好的镜像 `ghcr.io/crosery/atmamis-relay:latest`。不管哪个平台，设置都一样：
+这些平台都能直接跑发布好的镜像 `ghcr.io/atmamis/atmamis-relay:latest`。不管哪个平台，设置都一样：
 
 | 项目 | 值 |
 |---|---|
-| 镜像 | `ghcr.io/crosery/atmamis-relay:latest` |
+| 镜像 | `ghcr.io/atmamis/atmamis-relay:latest` |
 | 端口 | `7420`（HTTP，带 WebSocket） |
 | 持久卷 | 挂到 `/data`，1 GB 足够 |
 | 实例数 | 1，不能多开 |

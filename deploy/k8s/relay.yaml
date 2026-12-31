@@ -38,7 +38,7 @@ spec:
         fsGroup: 1000
       containers:
         - name: relay
-          image: ghcr.io/crosery/atmamis-relay:latest
+          image: ghcr.io/atmamis/atmamis-relay:latest
           ports:
             - containerPort: 7420
               name: http

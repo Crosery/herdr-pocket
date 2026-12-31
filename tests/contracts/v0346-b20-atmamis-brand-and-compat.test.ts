@@ -19,7 +19,7 @@ describe("T-032 Atmamis unified brand display name", () => {
     assert.equal(PRODUCT_DISPLAY_NAME, "Atmamis");
     assert.equal(PRODUCT_LEGACY_NAME, "Herdr Pocket");
     assert.equal(PRODUCT_RELEASE_TITLE_PREFIX, "Atmamis");
-    assert.equal(RELEASE_REPO, "Crosery/atmamis");
+    assert.equal(RELEASE_REPO, "atmamis/atmamis");
   });
 
   test("desktop HTML, PWA manifest, voice HUD, Tauri window title & macOS Info.plist display Atmamis", () => {

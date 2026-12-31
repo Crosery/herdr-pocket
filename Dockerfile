@@ -24,7 +24,7 @@ RUN --mount=type=cache,id=herdr-pocket-pnpm,target=/pnpm-store \
 
 FROM ${NODE_IMAGE}
 LABEL org.opencontainers.image.licenses="AGPL-3.0-only" \
-      org.opencontainers.image.source="https://github.com/Crosery/atmamis"
+      org.opencontainers.image.source="https://github.com/atmamis/atmamis"
 ENV NODE_ENV=production \
     POCKET_HOST=0.0.0.0 \
     POCKET_PORT=7420 \

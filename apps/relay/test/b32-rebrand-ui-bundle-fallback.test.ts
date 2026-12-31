@@ -79,7 +79,7 @@ describe("b32 relay ReleaseCache dual-prefix UI bundle sync", () => {
     }
   });
 
-  test("ReleaseCache upstream GitHub API falls back from Crosery/atmamis (404) to Crosery/herdr-pocket (200)", async () => {
+  test("ReleaseCache upstream GitHub API falls back from atmamis/atmamis (404) to Crosery/herdr-pocket (200)", async () => {
     const work = mkdtempSync(join(tmpdir(), "atmamis-relay-repo-fallback-"));
     const hits: string[] = [];
     const apiSrv = createServer((req, res) => {
@@ -104,7 +104,7 @@ describe("b32 relay ReleaseCache dual-prefix UI bundle sync", () => {
       });
       const snap = await cache.checkLatestRelease(true, "stable");
       assert.equal(snap.latest, "0.3.47");
-      assert.ok(hits.includes("/repos/Crosery/atmamis/releases/latest"));
+      assert.ok(hits.includes("/repos/atmamis/atmamis/releases/latest"));
       assert.ok(hits.includes("/repos/Crosery/herdr-pocket/releases/latest"));
     } finally {
       await new Promise<void>((res) => apiSrv.close(() => res()));

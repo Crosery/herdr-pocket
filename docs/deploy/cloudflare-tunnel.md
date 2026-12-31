@@ -17,7 +17,7 @@ WebSocket 默认就能过隧道，不用额外设置。菜单名称以控制台�
 ## 2. 服务器上一条命令
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-relay.sh | sudo bash -s -- --tunnel <隧道令牌> --domain pocket.example.com
+curl -fsSL https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-relay.sh | sudo bash -s -- --tunnel <隧道令牌> --domain pocket.example.com
 ```
 
 `--domain` 填第 3 步的公开主机名，二维码和邀请链接会带上这个地址。脚本启动中转服务和 cloudflared 两个容器，中转服务只监听本机 `127.0.0.1:7420`。令牌写在 `/opt/atmamis/.env`（权限 600）。
@@ -27,7 +27,7 @@ curl -fsSL https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/instal
 ## 只是试试：临时地址
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-relay.sh | sudo bash -s -- --tunnel quick
+curl -fsSL https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-relay.sh | sudo bash -s -- --tunnel quick
 ```
 
 不需要 Cloudflare 账号，会得到一个 `https://xxx.trycloudflare.com` 地址。这个地址在 cloudflared 每次重启后都会变，已配对的设备就连不上了，所以只用来试用。只支持 Docker 方式。

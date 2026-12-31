@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Atmamis (formerly Herdr Pocket) relay installer for a Linux server: Docker when it is there, otherwise Node + systemd.
 #
-#   curl -fsSL https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-relay.sh | sudo bash -s -- --domain pocket.example.com
+#   curl -fsSL https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-relay.sh | sudo bash -s -- --domain pocket.example.com
 #
 # How phones reach the relay (pick one):
 #   --domain <host>       HTTPS for your domain through Caddy. Point the DNS record at this server
@@ -28,13 +28,13 @@
 # In mainland China (by the time zone) GitHub and nodejs.org are slow or out of reach, so
 # downloads go through mirrors first: ghfast.top / gh-proxy.com for the release, npmmirror.com
 # for Node. Checksums still decide. Servers often run on UTC: then say so with
-#   curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-relay.sh | sudo ATMAMIS_MIRROR=1 bash -s -- ...
+#   curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-relay.sh | sudo ATMAMIS_MIRROR=1 bash -s -- ...
 # (=0 turns the mirrors off anywhere; HERDR_POCKET_MIRROR is also honored).
 set -euo pipefail
 # Also stop on errors inside $(...) where bash supports it (4.4+).
 shopt -s inherit_errexit 2>/dev/null || true
 
-REPO="${ATMAMIS_REPO:-${HERDR_POCKET_REPO:-Crosery/atmamis}}"
+REPO="${ATMAMIS_REPO:-${HERDR_POCKET_REPO:-atmamis/atmamis}}"
 LEGACY_REPO="Crosery/herdr-pocket"
 NODE_MAJOR=24
 RELAY_UNIT=atmamis-relay.service
@@ -63,7 +63,7 @@ in_china && CHINA=1
 # first in China, last elsewhere. A source slower than 20 KB/s for 20 s gives way to the next.
 gh_fetch() {
   local sources u candidate alt=""
-  case "$1" in */Crosery/atmamis/*) alt="${1/\/Crosery\/atmamis\///$LEGACY_REPO/}" ;; esac
+  case "$1" in */atmamis/atmamis/*) alt="${1/\/atmamis\/atmamis\///$LEGACY_REPO/}" ;; esac
   for candidate in "$1" "$alt"; do
     [ -n "$candidate" ] || continue
     sources="$candidate https://ghfast.top/$candidate https://gh-proxy.com/$candidate"
@@ -103,7 +103,7 @@ latest_tag() {
   rm -f "$sums"
   [ -z "$ver" ] || { echo "v$ver"; return; }
   for r in "$REPO" "$LEGACY_REPO"; do
-    [ "$r" = "$REPO" ] || [ "$REPO" = "Crosery/atmamis" ] || continue
+    [ "$r" = "$REPO" ] || [ "$REPO" = "atmamis/atmamis" ] || continue
     url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$r/releases/latest" 2>/dev/null || true)
     case "$url" in */releases/tag/*) echo "${url##*/}"; return ;; esac
   done

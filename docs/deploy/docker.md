@@ -3,7 +3,7 @@
 ## 一条命令
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-relay.sh | sudo bash -s -- --domain pocket.example.com
+curl -fsSL https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-relay.sh | sudo bash -s -- --domain pocket.example.com
 ```
 
 先把域名的 DNS 记录指向这台服务器，并放开 80、443 端口。脚本会：
@@ -56,7 +56,7 @@ TUNNEL_TOKEN=                   # tunnel 方式填
 
 ```sh
 docker run -d --name atmamis -p 7420:7420 -v atmamis-data:/data \
-  -e POCKET_PUBLIC_URL=http://<服务器地址>:7420 ghcr.io/crosery/atmamis-relay:latest
+  -e POCKET_PUBLIC_URL=http://<服务器地址>:7420 ghcr.io/atmamis/atmamis-relay:latest
 docker logs atmamis 2>&1 | grep 'setup code'      # 第一台设备用的设置码
 ```
 
@@ -64,7 +64,7 @@ docker logs atmamis 2>&1 | grep 'setup code'      # 第一台设备用的设置�
 
 ## 镜像
 
-- `ghcr.io/crosery/atmamis-relay`，标签 `latest`、`x.y.z`、`x.y`，amd64 和 arm64。
+- `ghcr.io/atmamis/atmamis-relay`，标签 `latest`、`x.y.z`、`x.y`，amd64 和 arm64。
 - 数据在卷 `/data`（`/data/relay.db`）。进程以 `node` 用户（uid 1000）运行；平台挂进来的卷如果属于 root，启动时会先把 `/data` 交给 uid 1000 再降权。
 - 健康检查：`GET /v1/health`。
 

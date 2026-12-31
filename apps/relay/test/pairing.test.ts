@@ -143,7 +143,7 @@ test("landing pages open the app, show the code and look nothing up", async () =
     assert.ok(r.html.includes(real.code));
     const app = pairAppLink(PUBLIC, real.code).replace("herdrpocket://", "intent://");
     assert.ok(r.html.includes(`${app.replace(/&/g, "&#38;")}#Intent;scheme=herdrpocket;`), "opens the app through an intent");
-    assert.ok(r.html.includes("https://github.com/Crosery/atmamis/releases/latest"));
+    assert.ok(r.html.includes("https://github.com/atmamis/atmamis/releases/latest"));
 
     // A code that does not exist gets the same page: nothing to learn from it.
     const fake = await page("/p/MEOW-0000");

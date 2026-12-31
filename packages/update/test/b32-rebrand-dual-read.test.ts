@@ -316,7 +316,7 @@ describe("b32 dual-read env variables, service candidates, and release assets", 
       bundlePath: legacyBundle,
     };
 
-    let activeRepo: "Crosery/atmamis" | "Crosery/herdr-pocket" = "Crosery/herdr-pocket";
+    let activeRepo: "atmamis/atmamis" | "Crosery/herdr-pocket" = "Crosery/herdr-pocket";
     const apiHits: string[] = [];
 
     const server = createHttpServer((req, res) => {
@@ -355,23 +355,23 @@ describe("b32 dual-read env variables, service candidates, and release assets", 
       process.env.ATMAMIS_API = `http://127.0.0.1:${port}`;
       delete process.env.HERDR_POCKET_API;
 
-      // 1) Upgrade from legacy herdr-pocket-0.3.46.tar.gz while only legacy Crosery/herdr-pocket API responds (Crosery/atmamis -> 404 fallback)
+      // 1) Upgrade from legacy herdr-pocket-0.3.46.tar.gz while only legacy Crosery/herdr-pocket API responds (atmamis/atmamis -> 404 fallback)
       const r1 = await update({ service: "host", layout: { root }, restart: false, log: () => {} });
       assert.equal(r1.changed, true);
       assert.equal(r1.to, "0.3.46");
       assert.deepEqual(apiHits.slice(0, 2), [
-        "/repos/Crosery/atmamis/releases/latest",
+        "/repos/atmamis/atmamis/releases/latest",
         "/repos/Crosery/herdr-pocket/releases/latest",
       ]);
 
-      // 2) Upgrade to canonical atmamis-0.3.47.tar.gz directly from Crosery/atmamis API
-      activeRepo = "Crosery/atmamis";
+      // 2) Upgrade to canonical atmamis-0.3.47.tar.gz directly from atmamis/atmamis API
+      activeRepo = "atmamis/atmamis";
       activeRelease = { version: "0.3.47", assetName: "atmamis-0.3.47.tar.gz", bundlePath: newBundle };
       const r2 = await update({ service: "host", layout: { root }, restart: false, log: () => {} });
       assert.equal(r2.changed, true);
       assert.equal(r2.from, "0.3.46");
       assert.equal(r2.to, "0.3.47");
-      assert.equal(apiHits[apiHits.length - 1], "/repos/Crosery/atmamis/releases/latest");
+      assert.equal(apiHits[apiHits.length - 1], "/repos/atmamis/atmamis/releases/latest");
     } finally {
       if (prevApi === undefined) delete process.env.ATMAMIS_API;
       else process.env.ATMAMIS_API = prevApi;

@@ -74,8 +74,8 @@ const DPDF_SPEC: ModelSpec = ModelSpec {
     size: DPDF_SIZE,
     sha256: DPDF_SHA256,
     urls: &[
-        "https://github.com/Crosery/atmamis/raw/main/apps/mobile/modules/pocket-native/ios/Resources/voice/dpdfnet_baseline.onnx",
-        "https://cdn.jsdelivr.net/gh/Crosery/atmamis@main/apps/mobile/modules/pocket-native/ios/Resources/voice/dpdfnet_baseline.onnx",
+        "https://github.com/atmamis/atmamis/raw/main/apps/mobile/modules/pocket-native/ios/Resources/voice/dpdfnet_baseline.onnx",
+        "https://cdn.jsdelivr.net/gh/atmamis/atmamis@main/apps/mobile/modules/pocket-native/ios/Resources/voice/dpdfnet_baseline.onnx",
     ],
 };
 
@@ -85,8 +85,8 @@ const VAD_SPEC: ModelSpec = ModelSpec {
     size: VAD_SIZE,
     sha256: VAD_SHA256,
     urls: &[
-        "https://github.com/Crosery/atmamis/raw/main/apps/mobile/modules/pocket-native/ios/Resources/voice/silero_vad.onnx",
-        "https://cdn.jsdelivr.net/gh/Crosery/atmamis@main/apps/mobile/modules/pocket-native/ios/Resources/voice/silero_vad.onnx",
+        "https://github.com/atmamis/atmamis/raw/main/apps/mobile/modules/pocket-native/ios/Resources/voice/silero_vad.onnx",
+        "https://cdn.jsdelivr.net/gh/atmamis/atmamis@main/apps/mobile/modules/pocket-native/ios/Resources/voice/silero_vad.onnx",
     ],
 };
 

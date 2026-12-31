@@ -215,7 +215,7 @@ describe("b32 hostd config dir migration, env dual-read, and installer service t
     }
   });
 
-  test("install scripts default to Crosery/atmamis with legacy Crosery/herdr-pocket fallback and portal excludes Atmamis", () => {
+  test("install scripts default to atmamis/atmamis with legacy Crosery/herdr-pocket fallback and portal excludes Atmamis", () => {
     const hostSh = readFileSync(join(REPO_ROOT, "scripts/install-host.sh"), "utf8");
     const hostPs1 = readFileSync(join(REPO_ROOT, "scripts/install-host.ps1"), "utf8");
     const relaySh = readFileSync(join(REPO_ROOT, "scripts/install-relay.sh"), "utf8");
@@ -224,7 +224,7 @@ describe("b32 hostd config dir migration, env dual-read, and installer service t
       ["install-host.ps1", hostPs1],
       ["install-relay.sh", relaySh],
     ] as const) {
-      assert.match(src, /Crosery\/atmamis/, `${name} defaults to Crosery/atmamis`);
+      assert.match(src, /atmamis\/atmamis/, `${name} defaults to atmamis/atmamis`);
       assert.match(src, /Crosery\/herdr-pocket/, `${name} keeps Crosery/herdr-pocket transition fallback`);
     }
     const osCaptureSrc = readFileSync(join(REPO_ROOT, "apps/hostd/src/portal/osCapture.ts"), "utf8");

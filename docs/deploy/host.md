@@ -3,7 +3,7 @@
 macOS 和 Linux 都是一条命令，用你自己的用户运行，不需要 sudo（Windows 见[下面](#windows)）：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-host.sh | bash -s -- --server https://pocket.example.com
+curl -fsSL https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-host.sh | bash -s -- --server https://pocket.example.com
 ```
 
 脚本会：
@@ -33,7 +33,7 @@ curl -fsSL https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/instal
 例如新中转服务上的第一台设备是电脑：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-host.sh | bash -s -- https://pocket.example.com/p/ABCD-1234
+curl -fsSL https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-host.sh | bash -s -- https://pocket.example.com/p/ABCD-1234
 ```
 
 ## 更新
@@ -86,10 +86,10 @@ systemctl --user disable --now atmamis-hostd
 Windows 10 1809 以上或 Windows 11（x64 或 ARM64）。在 PowerShell 里运行，用你自己的账户，不需要管理员权限：
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-host.ps1))) -Server https://pocket.example.com
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-host.ps1))) -Server https://pocket.example.com
 ```
 
-在中国大陆，把脚本地址换成 `https://ghfast.top/https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-host.ps1`（macOS / Linux 的 `install-host.sh` 也一样）。脚本按时区判断，发布包、Node 和以后的 `atma update` 都会先走镜像，见 [updates.md](updates.md#中国大陆)。
+在中国大陆，把脚本地址换成 `https://ghfast.top/https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-host.ps1`（macOS / Linux 的 `install-host.sh` 也一样）。脚本按时区判断，发布包、Node 和以后的 `atma update` 都会先走镜像，见 [updates.md](updates.md#中国大陆)。
 
 参数和上面一样，写法换成 PowerShell 的：`-Server`、`-Link <设置或邀请链接>`、`-Code`、`-Name`、`-ReadOnly`、`-NoService`、`-Version`、`-Dir`、`-From <发布包>`。用 `irm … | iex` 时没法带参数，先设 `$env:ATMAMIS_SERVER = "https://pocket.example.com"`（旧变量 `HERDR_POCKET_SERVER` 同样兼容）。
 

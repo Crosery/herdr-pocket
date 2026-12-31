@@ -9,7 +9,7 @@
  * - Release assets default to `atmamis-<version>*` while parsers and updaters accept both `atmamis-*`
  *   and legacy `herdr-pocket-*` so existing clients upgrade smoothly.
  * - Technical anchors — npm package scopes, Android/iOS/Harmony/Tauri bundle IDs, `hrp` CLI alias,
- *   and existing `localStorage` keys — remain unchanged in place; `RELEASE_REPO` uses `Crosery/atmamis`
+ *   and existing `localStorage` keys — remain unchanged in place; `RELEASE_REPO` uses `atmamis/atmamis`
  *   with dual-repo fallback compatibility for legacy `Crosery/herdr-pocket`.
  */
 export const PRODUCT_DISPLAY_NAME = "Atmamis" as const;
@@ -191,43 +191,45 @@ export function pickPreferredChannelAssetFromSums(
 
 export const LEGACY_RELEASE_REPO = "Crosery/herdr-pocket" as const;
 
-export const ALLOWED_RELEASE_REPOS = ["Crosery/atmamis", LEGACY_RELEASE_REPO] as const;
+export const LEGACY_RELEASE_REPOS = [LEGACY_RELEASE_REPO, "Crosery/atmamis"] as const;
 
-/** True when `repo` matches either `Crosery/atmamis` or legacy `Crosery/herdr-pocket` (case-insensitive). */
+export const ALLOWED_RELEASE_REPOS = ["atmamis/atmamis", ...LEGACY_RELEASE_REPOS] as const;
+
+/** True when `repo` matches `atmamis/atmamis` or a legacy transition alias (`Crosery/herdr-pocket`, `Crosery/atmamis`). */
 export function isAllowedReleaseRepo(repo: string): boolean {
   const clean = repo.trim().replace(/^\/+|\/+$/g, "").toLowerCase();
-  return clean === "crosery/atmamis" || clean === "crosery/herdr-pocket";
+  return clean === "atmamis/atmamis" || clean === "crosery/atmamis" || clean === "crosery/herdr-pocket";
 }
 
 /**
  * Returns ordered repository candidates for transition fallback.
  * Official repo values try primary first then the sibling alias; custom fork repos are never rewritten.
  */
-export function releaseRepoCandidates(primaryRepo = "Crosery/atmamis"): string[] {
+export function releaseRepoCandidates(primaryRepo = "atmamis/atmamis"): string[] {
   const clean = primaryRepo.trim().replace(/^\/+|\/+$/g, "");
   const low = clean.toLowerCase();
-  if (low === "crosery/atmamis") return [clean, LEGACY_RELEASE_REPO];
-  if (low === "crosery/herdr-pocket") return [clean, "Crosery/atmamis"];
-  return clean ? [clean] : ["Crosery/atmamis", LEGACY_RELEASE_REPO];
+  if (low === "atmamis/atmamis") return [clean, LEGACY_RELEASE_REPO];
+  if (low === "crosery/herdr-pocket" || low === "crosery/atmamis") return [clean, "atmamis/atmamis"];
+  return clean ? [clean] : ["atmamis/atmamis", LEGACY_RELEASE_REPO];
 }
 
 /**
  * Rewrites an official GitHub release/API/raw URL (direct or mirror-prefixed) between
- * `Crosery/atmamis` and legacy `Crosery/herdr-pocket`. Returns `null` for non-official repos.
+ * `atmamis/atmamis` and legacy `Crosery/herdr-pocket` / `Crosery/atmamis`. Returns `null` for non-official repos.
  */
 export function alternateReleaseUrl(rawUrl: string): string | null {
   const atmamisRe =
-    /((?:https:\/\/(?:github\.com|raw\.githubusercontent\.com|api\.github\.com\/repos)|https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/repos)\/)crosery\/atmamis(?=\/|@|$)/i;
+    /((?:https:\/\/(?:github\.com|raw\.githubusercontent\.com|api\.github\.com\/repos)|https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/repos)\/)atmamis\/atmamis(?=\/|@|$)/i;
   if (atmamisRe.test(rawUrl)) return rawUrl.replace(atmamisRe, `$1${LEGACY_RELEASE_REPO}`);
   const legacyRe =
-    /((?:https:\/\/(?:github\.com|raw\.githubusercontent\.com|api\.github\.com\/repos)|https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/repos)\/)crosery\/herdr-pocket(?=\/|@|$)/i;
-  if (legacyRe.test(rawUrl)) return rawUrl.replace(legacyRe, "$1Crosery/atmamis");
+    /((?:https:\/\/(?:github\.com|raw\.githubusercontent\.com|api\.github\.com\/repos)|https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/repos)\/)crosery\/(?:herdr-pocket|atmamis)(?=\/|@|$)/i;
+  if (legacyRe.test(rawUrl)) return rawUrl.replace(legacyRe, "$1atmamis/atmamis");
   return null;
 }
 
 /**
- * Validates that a release download / metadata / API URL points to either `Crosery/atmamis`
- * or legacy `Crosery/herdr-pocket` (directly or through a mirror prefix) without path traversal.
+ * Validates that a release download / metadata / API URL points to `atmamis/atmamis`
+ * or legacy `Crosery/herdr-pocket` / `Crosery/atmamis` (directly or through a mirror prefix) without path traversal.
  */
 export function isAllowedReleaseUrl(rawUrl: string): boolean {
   if (!rawUrl || /[\s\\]/.test(rawUrl)) return false;

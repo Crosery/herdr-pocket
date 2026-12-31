@@ -3618,7 +3618,7 @@ mod tests {
         assert!(urls
             .last()
             .unwrap()
-            .starts_with("https://github.com/Crosery/atmamis/releases/download/cef-v0.1.0/"));
+            .starts_with("https://github.com/atmamis/atmamis/releases/download/cef-v0.1.0/"));
     }
 
     #[cfg(target_os = "macos")]

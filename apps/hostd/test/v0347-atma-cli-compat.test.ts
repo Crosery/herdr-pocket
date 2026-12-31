@@ -277,8 +277,8 @@ describe("T-017 Atmamis CLI compatibility (atma <-> hrp <-> herdr-pocket)", () =
     const shSrc = readFileSync(INSTALL_SH, "utf8");
     const ps1Src = readFileSync(INSTALL_PS1, "utf8");
 
-    // Phase 2 rebrand: primary repo moves to Crosery/atmamis with legacy Crosery/herdr-pocket fallback, service names move to Atmamis with legacy cleanup, dual-read archives
-    assert.match(shSrc, /REPO="\$\{ATMAMIS_REPO:-\$\{HERDR_POCKET_REPO:-Crosery\/atmamis\}\}"/);
+    // Phase 2 rebrand: primary repo moves to atmamis/atmamis with legacy Crosery/herdr-pocket fallback, service names move to Atmamis with legacy cleanup, dual-read archives
+    assert.match(shSrc, /REPO="\$\{ATMAMIS_REPO:-\$\{HERDR_POCKET_REPO:-atmamis\/atmamis\}\}"/);
     assert.match(shSrc, /LEGACY_REPO="Crosery\/herdr-pocket"/);
     assert.match(shSrc, /LABEL=com\.atmamis\.hostd/);
     assert.match(shSrc, /LEGACY_LABEL=com\.herdr-pocket\.hostd/);

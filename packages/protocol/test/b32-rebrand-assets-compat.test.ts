@@ -40,53 +40,54 @@ const SHA_A = "a".repeat(64);
 const SHA_B = "b".repeat(64);
 
 describe("b32 Atmamis brand constants & dual-read env helpers", () => {
-  test("exports canonical Atmamis constants and Crosery/atmamis RELEASE_REPO with legacy Crosery/herdr-pocket dual-compat", () => {
+  test("exports canonical Atmamis constants and atmamis/atmamis RELEASE_REPO with legacy Crosery/herdr-pocket dual-compat", () => {
     assert.equal(PRODUCT_DISPLAY_NAME, "Atmamis");
     assert.equal(PRODUCT_LEGACY_NAME, "Herdr Pocket");
     assert.equal(PRODUCT_SLUG, "atmamis");
     assert.equal(PRODUCT_LEGACY_SLUG, "herdr-pocket");
     assert.equal(ASSET_PREFIX, "atmamis");
     assert.equal(ASSET_LEGACY_PREFIX, "herdr-pocket");
-    assert.equal(RELEASE_REPO, "Crosery/atmamis");
+    assert.equal(RELEASE_REPO, "atmamis/atmamis");
     assert.equal(LEGACY_RELEASE_REPO, "Crosery/herdr-pocket");
-    assert.deepEqual([...ALLOWED_RELEASE_REPOS], ["Crosery/atmamis", "Crosery/herdr-pocket"]);
+    assert.deepEqual([...ALLOWED_RELEASE_REPOS], ["atmamis/atmamis", "Crosery/herdr-pocket", "Crosery/atmamis"]);
+    assert.equal(isAllowedReleaseRepo("atmamis/atmamis"), true);
+    assert.equal(isAllowedReleaseRepo("atmamis/Atmamis"), true);
     assert.equal(isAllowedReleaseRepo("Crosery/atmamis"), true);
-    assert.equal(isAllowedReleaseRepo("Crosery/Atmamis"), true);
     assert.equal(isAllowedReleaseRepo("Crosery/herdr-pocket"), true);
     assert.equal(isAllowedReleaseRepo("Crosery/herdr-pocket-themes"), false);
     assert.equal(isAllowedReleaseRepo("evil/atmamis"), false);
-    assert.deepEqual(releaseRepoCandidates("Crosery/atmamis"), ["Crosery/atmamis", "Crosery/herdr-pocket"]);
-    assert.deepEqual(releaseRepoCandidates("Crosery/herdr-pocket"), ["Crosery/herdr-pocket", "Crosery/atmamis"]);
+    assert.deepEqual(releaseRepoCandidates("atmamis/atmamis"), ["atmamis/atmamis", "Crosery/herdr-pocket"]);
+    assert.deepEqual(releaseRepoCandidates("Crosery/herdr-pocket"), ["Crosery/herdr-pocket", "atmamis/atmamis"]);
     assert.deepEqual(releaseRepoCandidates("custom/fork"), ["custom/fork"]);
     assert.equal(
-      alternateReleaseUrl("https://github.com/Crosery/atmamis/releases/download/v0.3.46-beta.32/atmamis-0.3.46-beta.32.tar.gz"),
+      alternateReleaseUrl("https://github.com/atmamis/atmamis/releases/download/v0.3.46-beta.32/atmamis-0.3.46-beta.32.tar.gz"),
       "https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46-beta.32/atmamis-0.3.46-beta.32.tar.gz",
     );
     assert.equal(
       alternateReleaseUrl("https://ghfast.top/https://github.com/Crosery/herdr-pocket/releases/latest/download/SHA256SUMS"),
-      "https://ghfast.top/https://github.com/Crosery/atmamis/releases/latest/download/SHA256SUMS",
+      "https://ghfast.top/https://github.com/atmamis/atmamis/releases/latest/download/SHA256SUMS",
     );
     assert.equal(
-      alternateReleaseUrl("https://api.github.com/repos/Crosery/atmamis/releases?per_page=15"),
+      alternateReleaseUrl("https://api.github.com/repos/atmamis/atmamis/releases?per_page=15"),
       "https://api.github.com/repos/Crosery/herdr-pocket/releases?per_page=15",
     );
     assert.equal(alternateReleaseUrl("https://github.com/Crosery/herdr-pocket-themes/raw/main/a.json"), null);
-    assert.equal(isAllowedReleaseUrl("https://github.com/Crosery/atmamis/releases/download/v0.3.46/atmamis-0.3.46.tar.gz"), true);
+    assert.equal(isAllowedReleaseUrl("https://github.com/atmamis/atmamis/releases/download/v0.3.46/atmamis-0.3.46.tar.gz"), true);
     assert.equal(isAllowedReleaseUrl("https://ghfast.top/https://github.com/Crosery/herdr-pocket/releases/download/v0.3.46/herdr-pocket-0.3.46.tar.gz"), true);
-    assert.equal(isAllowedReleaseUrl("https://api.github.com/repos/Crosery/atmamis/releases?per_page=15"), true);
-    assert.equal(isAllowedReleaseUrl("https://github.com/Crosery/atmamis-evil/releases/download/v0.3.46/atmamis-0.3.46.tar.gz"), false);
-    assert.equal(isAllowedReleaseUrl("https://github.com/Crosery/atmamis/releases/download/v0.3.46/../evil.dmg"), false);
-    assert.equal(isAllowedReleaseUrl("https://github.com/Crosery/atmamis/releases/download/v1.0.0/.%2e/evil.dmg"), false);
-    assert.equal(isAllowedReleaseUrl("https://github.com/Crosery/atmamis/releases/download/v1.0.0/%2e./evil.dmg"), false);
+    assert.equal(isAllowedReleaseUrl("https://api.github.com/repos/atmamis/atmamis/releases?per_page=15"), true);
+    assert.equal(isAllowedReleaseUrl("https://github.com/atmamis/atmamis-evil/releases/download/v0.3.46/atmamis-0.3.46.tar.gz"), false);
+    assert.equal(isAllowedReleaseUrl("https://github.com/atmamis/atmamis/releases/download/v0.3.46/../evil.dmg"), false);
+    assert.equal(isAllowedReleaseUrl("https://github.com/atmamis/atmamis/releases/download/v1.0.0/.%2e/evil.dmg"), false);
+    assert.equal(isAllowedReleaseUrl("https://github.com/atmamis/atmamis/releases/download/v1.0.0/%2e./evil.dmg"), false);
     assert.equal(
-      isAllowedReleaseUrl("https://mirror.example/https://evil.com/https://github.com/Crosery/atmamis/releases/latest/download/SHA256SUMS"),
+      isAllowedReleaseUrl("https://mirror.example/https://evil.com/https://github.com/atmamis/atmamis/releases/latest/download/SHA256SUMS"),
       false,
     );
     assert.equal(
-      isAllowedReleaseUrl("https://pocket.example.com/mirror/https://github.com/Crosery/atmamis/releases/latest/download/SHA256SUMS"),
+      isAllowedReleaseUrl("https://pocket.example.com/mirror/https://github.com/atmamis/atmamis/releases/latest/download/SHA256SUMS"),
       true,
     );
-    assert.equal(isAllowedReleaseUrl("https://evil.example/not-prefix-https://github.com/Crosery/atmamis/releases/latest/download/SHA256SUMS"), false);
+    assert.equal(isAllowedReleaseUrl("https://evil.example/not-prefix-https://github.com/atmamis/atmamis/releases/latest/download/SHA256SUMS"), false);
     assert.equal(apkAssetName("v0.4.0"), "atmamis-0.4.0-android-arm64.apk");
     assert.equal(legacyApkAssetName("v0.4.0"), "herdr-pocket-0.4.0-android-arm64.apk");
     assert.equal(bundleAssetName("v0.4.0"), "atmamis-0.4.0.tar.gz");

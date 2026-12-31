@@ -6250,7 +6250,7 @@ export function parsePairInput(input: string): { server?: string; code: string }
 // Releases. The Android app is published as GitHub release assets; the in-app updater
 // and the relay's landing pages read them from this one repository.
 
-export const RELEASE_REPO = "Crosery/atmamis";
+export const RELEASE_REPO = "atmamis/atmamis";
 
 /** Where people download the app by hand. */
 export const RELEASES_PAGE = `https://github.com/${RELEASE_REPO}/releases/latest`;

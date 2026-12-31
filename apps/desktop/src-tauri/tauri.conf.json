@@ -52,7 +52,7 @@
     "active": true,
     "targets": "all",
     "publisher": "Crosery",
-    "homepage": "https://github.com/Crosery/atmamis",
+    "homepage": "https://github.com/atmamis/atmamis",
     "category": "DeveloperTool",
     "copyright": "Copyright (c) 2026 Crosery. Licensed under AGPL-3.0-only.",
     "shortDescription": "Atmamis - multi-computer coding agent viewer and voice controller",

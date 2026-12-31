@@ -8,7 +8,7 @@ app = "atmamis-relay-example"
 primary_region = "nrt"
 
 [build]
-  image = "ghcr.io/crosery/atmamis-relay:latest"
+  image = "ghcr.io/atmamis/atmamis-relay:latest"
 
 [env]
   POCKET_TRUST_PROXY = "1"

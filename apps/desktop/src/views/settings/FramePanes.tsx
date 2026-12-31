@@ -1239,7 +1239,7 @@ function DeviceRow({
 }
 
 const RELAY_INSTALL_SCRIPT_URL =
-  "https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-relay.sh";
+  "https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-relay.sh";
 const LAN_RELAY_CMD = `curl -fsSL ${RELAY_INSTALL_SCRIPT_URL} | sudo bash -s -- --port 7420`;
 const CF_QUICK_TUNNEL_CMD = `curl -fsSL ${RELAY_INSTALL_SCRIPT_URL} | sudo bash -s -- --tunnel quick`;
 const CF_FIXED_TUNNEL_CMD = `curl -fsSL ${RELAY_INSTALL_SCRIPT_URL} | sudo bash -s -- --tunnel <token> --domain pocket.example.com`;

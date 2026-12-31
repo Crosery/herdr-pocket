@@ -12,7 +12,7 @@ name: atmamis
 
 services:
   relay:
-    image: ${POCKET_IMAGE:-ghcr.io/crosery/atmamis-relay:latest}
+    image: ${POCKET_IMAGE:-ghcr.io/atmamis/atmamis-relay:latest}
     restart: unless-stopped
     env_file:
       - path: relay.env

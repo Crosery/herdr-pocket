@@ -45,7 +45,7 @@
 以下底层技术标识保持不变，避免破坏原地覆盖升级、数据目录与已有脚本：
 
 1. **Workspace 与 npm 包名**：`@herdr-pocket/protocol`、`@herdr-pocket/relay`、`@herdr-pocket/hostd`、`@herdr-pocket/update` 等及 `--filter @herdr-pocket/...`。
-2. **GitHub 仓库地址（`RELEASE_REPO`）**：主仓库切换为 `Crosery/atmamis`，同时在 TS / Rust / 安装脚本白名单与下载源回退中双兼容旧仓库 `Crosery/herdr-pocket`。
+2. **GitHub 仓库地址（`RELEASE_REPO`）**：主仓库切换为 `atmamis/atmamis`，同时在 TS / Rust / 安装脚本白名单与下载源回退中双兼容旧仓库 `Crosery/herdr-pocket`。
 3. **移动端与桌面端应用 ID**：Android `applicationId`、iOS / macOS / Tauri `identifier` 与 HarmonyOS `bundleName`（`dev.crosery.herdrpocket*`）。
 4. **底层工具与安装根**：底层终端工具 `herdr` / `hc` / `herdr-core`、CLI 兼容命令 `atma` / `hrp` / `herdr-pocket`、安装根目录 `~/.local/share/herdr-pocket`（Win `%LOCALAPPDATA%\Programs\herdr-pocket`）。
 5. **线缆协议与本地控制面**：WebSocket / WebRTC 协议帧格式、本地控制 Socket / Windows Named Pipe 地址规则与深链兼容协议 `herdrpocket://`。

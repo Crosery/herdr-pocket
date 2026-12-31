@@ -1,6 +1,6 @@
 use super::*;
 
-const REPOSITORIES: [&str; 3] = ["Crosery/atmamis", "Crosery/herdr-pocket", "Crosery/Atmamis"];
+const REPOSITORIES: [&str; 4] = ["atmamis/atmamis", "Crosery/herdr-pocket", "atmamis/Atmamis", "Crosery/atmamis"];
 const PLATFORMS: [&str; 4] = [
     "macos-arm64.dmg",
     "macos-x64.dmg",
@@ -38,7 +38,7 @@ fn repository_aliases_must_match_exact_owner_repository_version_and_file() {
         let root = format!("https://github.com/{repo}/releases/download");
         let url = format!("{root}/v{version}/{asset}");
         for invalid in [
-            url.replace("Crosery/", "another/"),
+            url.replace(repo, "another/atmamis"),
             url.replace(repo, &format!("{repo}-themes")),
             url.replace("github.com/", "github.com.example.com/"),
             url.replace("https://", "http://"),
@@ -63,9 +63,9 @@ fn staging_keeps_the_selected_version_bound_to_url_and_installer_on_every_source
     let other = "0.3.45";
     let asset = format!("herdr-pocket-{version}-windows-x64-setup.exe");
     for route in [
-        "https://github.com/Crosery/Atmamis/releases/download",
+        "https://github.com/atmamis/Atmamis/releases/download",
         "https://github.com/Crosery/herdr-pocket/releases/download",
-        "https://gh-proxy.com/https://github.com/Crosery/Atmamis/releases/download",
+        "https://gh-proxy.com/https://github.com/atmamis/Atmamis/releases/download",
         "https://pocket.example.com/pocket/v1/releases/download",
         "http://127.0.0.1/v1/releases/download",
     ] {
@@ -121,8 +121,8 @@ fn cef_archive_and_official_sums_have_identical_coordinates_on_both_names() {
 fn only_repository_hosted_voice_files_get_alternate_urls_without_rewriting_proxies() {
     for filename in ["dpdfnet_baseline.onnx", "silero_vad.onnx"] {
         let path = format!("apps/mobile/modules/pocket-native/ios/Resources/voice/{filename}");
-        let github = format!("https://github.com/Crosery/atmamis/raw/main/{path}");
-        let cdn = format!("https://cdn.jsdelivr.net/gh/Crosery/atmamis@main/{path}");
+        let github = format!("https://github.com/atmamis/atmamis/raw/main/{path}");
+        let cdn = format!("https://cdn.jsdelivr.net/gh/atmamis/atmamis@main/{path}");
         let originals = vec![format!("https://ghfast.top/{github}"), github, cdn];
         let mut expected = originals.clone();
         expected.push(format!(

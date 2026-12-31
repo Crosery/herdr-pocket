@@ -1,6 +1,6 @@
 // Single source of truth for repository URLs, video streams, and shell commands.
 
-const repo = "Crosery/atmamis";
+const repo = "atmamis/atmamis";
 const raw = `https://raw.githubusercontent.com/${repo}/main`;
 
 export const SITE = {

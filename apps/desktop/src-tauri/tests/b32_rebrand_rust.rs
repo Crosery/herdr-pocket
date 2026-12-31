@@ -409,7 +409,7 @@ fn updater_assets_accept_both_atmamis_and_legacy_and_prefer_atmamis() {
             assert!(is_valid_asset_name(&old_name), "{old_name}");
             assert!(asset_brand_priority(&new_name) < asset_brand_priority(&old_name));
 
-            for repo in ["Crosery/atmamis", "Crosery/Atmamis", "Crosery/herdr-pocket"] {
+            for repo in ["atmamis/atmamis", "atmamis/Atmamis", "Crosery/herdr-pocket"] {
                 for asset in [&new_name, &old_name] {
                     let url = format!(
                         "https://github.com/{repo}/releases/download/v{version}/{asset}"
@@ -420,7 +420,7 @@ fn updater_assets_accept_both_atmamis_and_legacy_and_prefer_atmamis() {
                 }
             }
             assert!(!is_allowed_release_asset_url(
-                &format!("https://github.com/Crosery/atmamis-evil/releases/download/v{version}/{new_name}"),
+                &format!("https://github.com/atmamis/atmamis-evil/releases/download/v{version}/{new_name}"),
                 &new_name
             ));
             let relay_url = format!(
@@ -444,7 +444,7 @@ fn updater_assets_accept_both_atmamis_and_legacy_and_prefer_atmamis() {
     let new_asset = GithubReleaseAsset {
         name: "atmamis-0.3.46-beta.32-macos-arm64.dmg".into(),
         size: 100,
-        browser_download_url: "https://github.com/Crosery/Atmamis/releases/download/v0.3.46-beta.32/atmamis-0.3.46-beta.32-macos-arm64.dmg".into(),
+        browser_download_url: "https://github.com/atmamis/Atmamis/releases/download/v0.3.46-beta.32/atmamis-0.3.46-beta.32-macos-arm64.dmg".into(),
         sha256: None,
     };
     let both = vec![old_asset.clone(), new_asset.clone()];

@@ -7,7 +7,7 @@ services:
     name: atmamis-relay
     runtime: image
     image:
-      url: ghcr.io/crosery/atmamis-relay:latest
+      url: ghcr.io/atmamis/atmamis-relay:latest
     plan: starter
     healthCheckPath: /v1/health
     envVars:

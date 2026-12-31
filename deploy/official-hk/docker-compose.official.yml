@@ -12,7 +12,7 @@ name: atmamis-official
 
 services:
   relay:
-    image: ${POCKET_IMAGE:-ghcr.io/crosery/atmamis-relay:latest}
+    image: ${POCKET_IMAGE:-ghcr.io/atmamis/atmamis-relay:latest}
     restart: unless-stopped
     # Matches the non-root `node` UID/GID (1000:1000) that owns `/data` in Dockerfile.
     user: "1000:1000"

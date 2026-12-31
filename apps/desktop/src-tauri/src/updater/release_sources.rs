@@ -2,7 +2,7 @@
 //! mirror ordering and checksum checks. Do not rewrite a configured relay or mirror.
 use crate::updater_prune::is_valid_semver_tag;
 
-pub(crate) const CANONICAL_REPO: &str = "Crosery/atmamis";
+pub(crate) const CANONICAL_REPO: &str = "atmamis/atmamis";
 pub(crate) const LEGACY_REPO: &str = "Crosery/herdr-pocket";
 const GITHUB: &str = "https://github.com/";
 const GITHUB_API: &str = "https://api.github.com/repos/";
@@ -28,8 +28,9 @@ pub(crate) fn github_api_urls(is_beta: bool) -> [String; 2] {
 fn strip_allowed_repo_prefix(github_path: &str) -> Option<&str> {
     let (owner, rest) = github_path.split_once('/')?;
     let (repo, tail) = rest.split_once('/')?;
-    if owner.eq_ignore_ascii_case("crosery")
-        && (repo.eq_ignore_ascii_case("atmamis") || repo.eq_ignore_ascii_case("herdr-pocket"))
+    if (owner.eq_ignore_ascii_case("atmamis") && repo.eq_ignore_ascii_case("atmamis"))
+        || (owner.eq_ignore_ascii_case("crosery")
+            && (repo.eq_ignore_ascii_case("atmamis") || repo.eq_ignore_ascii_case("herdr-pocket")))
     {
         Some(tail)
     } else {

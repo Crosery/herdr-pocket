@@ -12,8 +12,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Crosery/atmamis/releases"><img alt="Latest Release" src="https://img.shields.io/github/v/release/Crosery/atmamis?style=flat-square&label=release&color=111215" /></a>
-  <a href="https://github.com/Crosery/atmamis/actions/workflows/ci.yml"><img alt="CI Status" src="https://img.shields.io/github/actions/workflow/status/Crosery/atmamis/ci.yml?branch=main&style=flat-square&label=ci" /></a>
+  <a href="https://github.com/atmamis/atmamis/releases"><img alt="Latest Release" src="https://img.shields.io/github/v/release/atmamis/atmamis?style=flat-square&label=release&color=111215" /></a>
+  <a href="https://github.com/atmamis/atmamis/actions/workflows/ci.yml"><img alt="CI Status" src="https://img.shields.io/github/actions/workflow/status/atmamis/atmamis/ci.yml?branch=main&style=flat-square&label=ci" /></a>
   <a href="LICENSE"><img alt="License AGPL-3.0-only" src="https://img.shields.io/badge/license-AGPL--3.0--only-27272a?style=flat-square" /></a>
   <a href="#downloads"><img alt="Platforms" src="https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux%20%7C%20iOS%20%7C%20Android%20%7C%20HarmonyOS%20NEXT-3f3f46?style=flat-square" /></a>
 </p>
@@ -74,7 +74,7 @@ Three parts, under two minutes: **your relay**, **each computer**, and **any cli
 Supports Docker Compose, native Node + systemd, Fly.io, Render, Kubernetes, and Cloudflare Tunnel with zero open firewall ports (see [Deployment Guide](docs/deploy/README.md)):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-relay.sh | sudo bash -s -- --domain pocket.example.com
+curl -fsSL https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-relay.sh | sudo bash -s -- --domain pocket.example.com
 ```
 
 ### 2. Connect Each Computer (`hostd`)
@@ -82,13 +82,13 @@ curl -fsSL https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/instal
 **macOS / Linux:**
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-host.sh | bash -s -- --server https://pocket.example.com
+curl -fsSL https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-host.sh | bash -s -- --server https://pocket.example.com
 ```
 
 **Windows (PowerShell):**
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-host.ps1))) -Server https://pocket.example.com
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-host.ps1))) -Server https://pocket.example.com
 ```
 
 > **Mainland China mirror tip:** prepend `https://ghfast.top/` before the script URL, or run `atma update --probe` to benchmark and pin the fastest release mirror automatically.
@@ -99,20 +99,20 @@ Install a native app from [Downloads](#downloads), scan the one-time QR code pri
 
 ## Downloads
 
-Signed desktop installers, mobile packages, `SHA256SUMS`, and full release notes are published automatically on [GitHub Releases](https://github.com/Crosery/atmamis/releases) (including `beta` prereleases for early adopters).
+Signed desktop installers, mobile packages, `SHA256SUMS`, and full release notes are published automatically on [GitHub Releases](https://github.com/atmamis/atmamis/releases) (including `beta` prereleases for early adopters).
 
 | Platform | Target / Format | Stable Direct Download | Notes |
 | --- | --- | --- | --- |
-| **macOS** | Apple Silicon (`arm64`) `.dmg` | [herdr-pocket-0.3.45-macos-arm64.dmg](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-macos-arm64.dmg) | Notarized Tauri v2 desktop app |
-| **macOS** | Intel (`x64`) `.dmg` | [herdr-pocket-0.3.45-macos-x64.dmg](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-macos-x64.dmg) | Notarized Tauri v2 desktop app |
-| **Windows** | `x64` NSIS Installer `.exe` | [herdr-pocket-0.3.45-windows-x64-setup.exe](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-windows-x64-setup.exe) | Recommended desktop installer |
-| **Windows** | `x64` MSI Package `.msi` | [herdr-pocket-0.3.45-windows-x64.msi](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-windows-x64.msi) | Silent / enterprise rollout |
-| **Linux** | `x64` `.AppImage` | [herdr-pocket-0.3.45-linux-x64.AppImage](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-linux-x64.AppImage) | Portable X11 / Wayland bundle |
-| **Linux** | `x64` Debian / Ubuntu `.deb` | [herdr-pocket-0.3.45-linux-x64.deb](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-linux-x64.deb) | `apt` / `dpkg` package |
-| **Android** | `arm64` `.apk` | [herdr-pocket-0.3.45-android-arm64.apk](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-android-arm64.apk) | Native WebRTC direct link, in-app updates & voice |
-| **HarmonyOS NEXT** | `arm64` `.hap` | [herdr-pocket-0.3.45-harmonyos-arm64.hap](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-harmonyos-arm64.hap) | Stage-model ArkTS shell |
-| **iOS** | `arm64` `.ipa` | [herdr-pocket-0.3.45-ios-arm64.ipa](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-ios-arm64.ipa) | AltStore / SideStore / TrollStore |
-| **Relay & Hostd** | Cross-platform `.tar.gz` | [herdr-pocket-0.3.45.tar.gz](https://github.com/Crosery/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45.tar.gz) | Used by `install-host` & `atma update` |
+| **macOS** | Apple Silicon (`arm64`) `.dmg` | [herdr-pocket-0.3.45-macos-arm64.dmg](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-macos-arm64.dmg) | Notarized Tauri v2 desktop app |
+| **macOS** | Intel (`x64`) `.dmg` | [herdr-pocket-0.3.45-macos-x64.dmg](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-macos-x64.dmg) | Notarized Tauri v2 desktop app |
+| **Windows** | `x64` NSIS Installer `.exe` | [herdr-pocket-0.3.45-windows-x64-setup.exe](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-windows-x64-setup.exe) | Recommended desktop installer |
+| **Windows** | `x64` MSI Package `.msi` | [herdr-pocket-0.3.45-windows-x64.msi](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-windows-x64.msi) | Silent / enterprise rollout |
+| **Linux** | `x64` `.AppImage` | [herdr-pocket-0.3.45-linux-x64.AppImage](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-linux-x64.AppImage) | Portable X11 / Wayland bundle |
+| **Linux** | `x64` Debian / Ubuntu `.deb` | [herdr-pocket-0.3.45-linux-x64.deb](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-linux-x64.deb) | `apt` / `dpkg` package |
+| **Android** | `arm64` `.apk` | [herdr-pocket-0.3.45-android-arm64.apk](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-android-arm64.apk) | Native WebRTC direct link, in-app updates & voice |
+| **HarmonyOS NEXT** | `arm64` `.hap` | [herdr-pocket-0.3.45-harmonyos-arm64.hap](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-harmonyos-arm64.hap) | Stage-model ArkTS shell |
+| **iOS** | `arm64` `.ipa` | [herdr-pocket-0.3.45-ios-arm64.ipa](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45-ios-arm64.ipa) | AltStore / SideStore / TrollStore |
+| **Relay & Hostd** | Cross-platform `.tar.gz` | [herdr-pocket-0.3.45.tar.gz](https://github.com/atmamis/atmamis/releases/download/v0.3.45/herdr-pocket-0.3.45.tar.gz) | Used by `install-host` & `atma update` |
 
 ## Architecture & Security
 

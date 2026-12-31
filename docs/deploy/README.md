@@ -10,7 +10,7 @@ Atmamis 要部署两样东西：
 服务器上一条命令装好（Linux；有 Docker 就用 Docker，没有就用 Node + systemd）：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-relay.sh | sudo bash -s -- --domain pocket.example.com
+curl -fsSL https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-relay.sh | sudo bash -s -- --domain pocket.example.com
 ```
 
 | 方式 | 适合 | 命令或入口 |

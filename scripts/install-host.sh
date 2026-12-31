@@ -4,7 +4,7 @@
 # and keeps it online in the background (launchd, or systemd --user).
 # Runs as your user; no sudo.
 #
-#   curl -fsSL https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-host.sh | bash -s -- --server https://pocket.example.com
+#   curl -fsSL https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-host.sh | bash -s -- --server https://pocket.example.com
 #
 #   --server <url>      your relay. A phone that is already connected scans the QR code shown and approves.
 #   --code <CODE>       register with an invite or setup code instead (first computer on a new relay)
@@ -23,14 +23,14 @@
 # anywhere (a server on UTC), =0 turns it off; so does "update": {"region": "cn"|"global"} in an
 # existing config.json (docs/config.md). Release sources are raced first and the fastest is used.
 # From China, the script itself also comes through a mirror:
-#   curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-host.sh | bash -s -- ...
+#   curl -fsSL https://ghfast.top/https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-host.sh | bash -s -- ...
 #
 # Later: `atma update` / `hrp update` installs new releases, `atma status` / `hrp status` shows the state (`herdr-pocket` alias also works).
 set -euo pipefail
 # Also stop on errors inside $(...) where bash supports it (4.4+).
 shopt -s inherit_errexit 2>/dev/null || true
 
-REPO="${ATMAMIS_REPO:-${HERDR_POCKET_REPO:-Crosery/atmamis}}"
+REPO="${ATMAMIS_REPO:-${HERDR_POCKET_REPO:-atmamis/atmamis}}"
 LEGACY_REPO="Crosery/herdr-pocket"
 NODE_MAJOR=24
 LABEL=com.atmamis.hostd
@@ -48,7 +48,7 @@ sha256() { if have sha256sum; then sha256sum "$1" | cut -d' ' -f1; else shasum -
 latest_tag() {
   local r url
   for r in "$REPO" "$LEGACY_REPO"; do
-    [ "$r" = "$REPO" ] || [ "$REPO" = "Crosery/atmamis" ] || continue
+    [ "$r" = "$REPO" ] || [ "$REPO" = "atmamis/atmamis" ] || continue
     url=$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/$r/releases/latest" 2>/dev/null || true)
     case "$url" in */releases/tag/*) echo "${url##*/}"; return ;; esac
   done
@@ -200,7 +200,7 @@ race_sources() {
 gh_fetch() {
   local p u candidate alt
   alt=""
-  case "$1" in */Crosery/atmamis/*) alt="${1/\/Crosery\/atmamis\///$LEGACY_REPO/}" ;; esac
+  case "$1" in */atmamis/atmamis/*) alt="${1/\/atmamis\/atmamis\///$LEGACY_REPO/}" ;; esac
   for candidate in "$1" "$alt"; do
     [ -n "$candidate" ] || continue
     for p in $PREFIXES; do

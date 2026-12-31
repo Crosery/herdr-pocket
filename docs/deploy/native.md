@@ -5,7 +5,7 @@
 ## 一条命令
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Crosery/atmamis/main/scripts/install-relay.sh | sudo bash -s -- --native --domain pocket.example.com
+curl -fsSL https://raw.githubusercontent.com/atmamis/atmamis/main/scripts/install-relay.sh | sudo bash -s -- --native --domain pocket.example.com
 ```
 
 没有 Docker 的机器上不加 `--native` 也会走这条路。脚本会：
@@ -44,7 +44,7 @@ sudo herdr-pocket-relay setup               # 还没有设备时再显示设置�
 仓库里的 [deploy/atmamis-relay.service](../../deploy/atmamis-relay.service)、[deploy/Caddyfile](../../deploy/Caddyfile) 和 [deploy/relay.env.example](../../deploy/relay.env.example) 就是手动部署用的：
 
 ```sh
-git clone https://github.com/Crosery/atmamis /opt/atmamis && cd /opt/atmamis && pnpm install --prod
+git clone https://github.com/atmamis/atmamis /opt/atmamis && cd /opt/atmamis && pnpm install --prod
 sudo useradd -r atmamis && sudo mkdir -p /var/lib/atmamis /etc/atmamis
 sudo chown atmamis /var/lib/atmamis
 sudo cp deploy/relay.env.example /etc/atmamis/relay.env   # 改域名
