@@ -3859,7 +3859,8 @@ export function TerminalSurface({
       if (alive) {
         const needsInitialReveal = !initialReadyDone;
         const decodedText = textDecoder.decode(merged);
-        const resetForRaw = pendingResetBeforeRawFlush && !shouldDeferReplayReset(decodedText);
+        const hasScreenClearOrAlt = /\x1b\[(?:2|3)J|\x1b\[\?1049[hl]|\x1bc/.test(decodedText);
+        const resetForRaw = pendingResetBeforeRawFlush && (!shouldDeferReplayReset(decodedText) || hasScreenClearOrAlt);
         const doReclaimAfterRaw = reclaimAfterInitialRaw;
         if (resetForRaw && initialReadyDone && activeRef.current && webglRef.current) backing.paint(webglRef.current, 0, term.rows - 1, true);
         const closeBarrier = resetForRaw ? replay.begin(initialReadyDone && activeRef.current) : null;

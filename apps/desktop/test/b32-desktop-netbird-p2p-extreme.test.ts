@@ -7,16 +7,16 @@
  * - Clean zero-emoji UI status badges (`NetBird P2P 直连 · Xms`) across Desktop & H5 diagnostics
  */
 import assert from "node:assert/strict";
-import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
+import type { Duplex } from "node:stream";
 import { registerHooks } from "node:module";
 import { describe, test } from "node:test";
 import { createElement as h } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import * as Tooltip from "@radix-ui/react-tooltip";
 import ts from "typescript";
-import { WebSocketServer } from "ws";
 import {
   DIRECT_FROM_HOST,
   DIRECT_PATH,
@@ -100,30 +100,98 @@ function makeFakeUpgradeLink(opts: {
   return link;
 }
 
+function encodeServerBinaryWsFrame(payload: Uint8Array): Buffer {
+  const len = payload.length;
+  const header = len < 126
+    ? Buffer.from([0x82, len])
+    : Buffer.from([0x82, 126, (len >> 8) & 0xff, len & 0xff]);
+  return Buffer.concat([header, Buffer.from(payload)]);
+}
+
+function attachRawLoopbackWsServer(
+  sock: Duplex,
+  secKey: string,
+  head: Buffer,
+  onBinaryMessage: (payload: Uint8Array, sendBinary: (data: Uint8Array) => void) => void,
+  onReady: (sendBinary: (data: Uint8Array) => void) => void,
+): void {
+  const accept = createHash("sha1")
+    .update(`${secKey}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+    .digest("base64");
+  sock.write(
+    `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+  );
+  const sendBinary = (data: Uint8Array) => {
+    if (!sock.destroyed) sock.write(encodeServerBinaryWsFrame(data));
+  };
+  let buf = head.length ? Buffer.from(head) : Buffer.alloc(0);
+  const drainFrames = () => {
+    while (buf.length >= 2) {
+      const opcode = buf[0]! & 0x0f;
+      const masked = (buf[1]! & 0x80) !== 0;
+      let len = buf[1]! & 0x7f;
+      let offset = 2;
+      if (len === 126) {
+        if (buf.length < 4) return;
+        len = buf.readUInt16BE(2);
+        offset = 4;
+      } else if (len === 127) {
+        if (buf.length < 10) return;
+        len = Number(buf.readBigUInt64BE(2));
+        offset = 10;
+      }
+      const maskLen = masked ? 4 : 0;
+      if (buf.length < offset + maskLen + len) return;
+      const mask = masked ? buf.subarray(offset, offset + 4) : null;
+      const dataStart = offset + maskLen;
+      const body = Buffer.from(buf.subarray(dataStart, dataStart + len));
+      buf = buf.subarray(dataStart + len);
+      if (mask) {
+        for (let i = 0; i < body.length; i += 1) body[i] = body[i]! ^ mask[i % 4]!;
+      }
+      if (opcode === 0x8) { sock.end(); return; }
+      if (opcode === 0x1 || opcode === 0x2) onBinaryMessage(new Uint8Array(body), sendBinary);
+    }
+  };
+  sock.on("data", (chunk: Buffer) => {
+    buf = buf.length ? Buffer.concat([buf, chunk]) : Buffer.from(chunk);
+    drainFrames();
+  });
+  onReady(sendBinary);
+  if (buf.length) drainFrames();
+}
+
 describe("b32 Desktop: NetBird P2P Engine, Silent Upgrade, Multi-Host Pool & UI Labels", () => {
   test("Happy-Eyeballs real loopback race: slow dead LAN + fast NetBird P2P wins in milliseconds with meshProvider=netbird", async () => {
     const key = randomBytes(32);
     const ticket = "nb-real-ticket";
     const httpSrv = createServer();
-    const wss = new WebSocketServer({ noServer: true });
+    const activeSockets = new Set<Duplex>();
     httpSrv.on("upgrade", (req, sock, head) => {
       const u = new URL(req.url ?? "/", "http://127.0.0.1");
-      if (u.pathname !== DIRECT_PATH || u.searchParams.get("ticket") !== ticket) {
+      const secKey = req.headers["sec-websocket-key"];
+      if (u.pathname !== DIRECT_PATH || u.searchParams.get("ticket") !== ticket || typeof secKey !== "string") {
         sock.destroy();
         return;
       }
-      wss.handleUpgrade(req, sock, head, (ws) => {
-        const cipher = new DirectCipher(nodeAead, key, DIRECT_FROM_HOST);
-        ws.on("message", (buf) => {
-          const bytes = Buffer.isBuffer(buf) ? new Uint8Array(buf) : new Uint8Array(buf as ArrayBuffer);
+      activeSockets.add(sock);
+      sock.on("close", () => activeSockets.delete(sock));
+      const cipher = new DirectCipher(nodeAead, key, DIRECT_FROM_HOST);
+      attachRawLoopbackWsServer(
+        sock,
+        secKey,
+        head,
+        (bytes, sendBinary) => {
           const text = cipher.open(bytes);
           if (!text) return;
           const f = JSON.parse(text) as { type: string; id?: string; t?: number };
-          if (f.type === "ping") ws.send(cipher.seal(JSON.stringify({ type: "pong", t: f.t })), { binary: true });
-          if (f.type === "rpc") ws.send(cipher.seal(JSON.stringify({ type: "rpc_result", id: f.id, result: { ok: true } })), { binary: true });
-        });
-        ws.send(cipher.seal(JSON.stringify({ type: "welcome", device: "host-nb-fast" })), { binary: true });
-      });
+          if (f.type === "ping") sendBinary(cipher.seal(JSON.stringify({ type: "pong", t: f.t })));
+          if (f.type === "rpc") sendBinary(cipher.seal(JSON.stringify({ type: "rpc_result", id: f.id, result: { ok: true } })));
+        },
+        (sendBinary) => {
+          sendBinary(cipher.seal(JSON.stringify({ type: "welcome", device: "host-nb-fast" })));
+        },
+      );
     });
     await new Promise<void>((r) => httpSrv.listen(0, "127.0.0.1", r));
     const localWsPort = (httpSrv.address() as { port: number }).port;
@@ -175,7 +243,7 @@ describe("b32 Desktop: NetBird P2P Engine, Silent Upgrade, Multi-Host Pool & UI 
     } finally {
       native.available = origAvail;
       native.openDirectTunnel = origOpenTunnel;
-      wss.close();
+      for (const s of activeSockets) s.destroy();
       httpSrv.close();
     }
   });

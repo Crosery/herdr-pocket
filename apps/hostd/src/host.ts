@@ -6929,6 +6929,8 @@ export class Host {
         ...(folder ? { folder: shortHome(folder) ?? folder } : {}),
         ...(p.includeTiming === true ? { hostSpawnMs } : {}),
       };
+      // Capture real observed terminal BEFORE optimistic stub registration so Windows owner/child polling never mistakes the pid=0 stub for a launched child.
+      const observedBeforeStub = receipt.terminal ?? this.hc.terminals.get(r.terminal);
       // Register & publish synchronously BEFORE `agent.create` returns so immediate client follow-ups never hit `not_found`.
       const createdTerm = buildCreatedHcTerminal({
         address: r.terminal, receiptTerminal: receipt.terminal, argv: launchArgv, cwd: folder,
@@ -6940,7 +6942,7 @@ export class Host {
       this.publishNow();
       const refreshPostCreate = () => this.postCreateRefresher.trigger();
       if (modelPlan.needsPostStartSwitch) {
-        const initial = receipt.terminal ?? this.hc.terminals.get(r.terminal);
+        const initial = observedBeforeStub;
         await refreshPostCreate();
         let firstPoll = true;
         let postApplied: "switched" | "unsupported" | "failed" | undefined;
@@ -6955,7 +6957,7 @@ export class Host {
             launcher: launcher.id,
             terminal: async () => {
               const cached = this.hc.terminals.get(r.terminal);
-              const refresh = !cached || (!firstPoll && waitingForAgent(cached));
+              const refresh = !cached || !cached.pid || (!firstPoll && waitingForAgent(cached));
               firstPoll = false;
               if (refresh) await this.hc.list().catch(() => undefined);
               return this.hc.terminals.get(r.terminal);
@@ -7037,7 +7039,7 @@ export class Host {
         void refreshPostCreate();
         return { ...made, task: "failed" as const, taskNote: "终端不接任务", ...telemetry };
       }
-      const initial = receipt.terminal ?? this.hc.terminals.get(r.terminal);
+      const initial = observedBeforeStub;
       await refreshPostCreate();
       let firstPoll = true;
       const typed = await typeFirstTask(
@@ -7049,7 +7051,7 @@ export class Host {
             // Bind the first list before polling for a child. A .cmd shim
             // starting node need not produce any subscription event.
             const cached = this.hc.terminals.get(r.terminal);
-            const refresh = !cached || (!firstPoll && waitingForAgent(cached));
+            const refresh = !cached || !cached.pid || (!firstPoll && waitingForAgent(cached));
             firstPoll = false;
             if (refresh) await this.hc.list().catch(() => undefined);
             return this.hc.terminals.get(r.terminal);

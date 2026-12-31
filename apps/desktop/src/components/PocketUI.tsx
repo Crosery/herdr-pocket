@@ -35,17 +35,11 @@ import { getCurrentPageContext, popL3Surface, pushL3Surface } from "../lib/pageT
 import * as storeMod from "../lib/store";
 import { makeFallbackStore } from "../shell/dirtyFilePanes";
 const createStore = typeof storeMod.createStore === "function" ? storeMod.createStore : makeFallbackStore;
-import {
-  dismissScopedToasts,
-  dismissTransientToasts,
-  modalStackStore,
-  overlayStore,
-  registerOpenModal,
-  subscribeScopedToastDismiss,
-  subscribeTransientToastDismiss,
-  unregisterOpenModal,
-  type ModalStackState,
-} from "../lib/overlayStore";
+import * as overlayStoreMod from "../lib/overlayStore";
+import type { ModalStackState } from "../lib/overlayStore";
+const { dismissTransientToasts, modalStackStore, overlayStore, registerOpenModal, subscribeTransientToastDismiss, unregisterOpenModal } = overlayStoreMod;
+const dismissScopedToasts = overlayStoreMod.dismissScopedToasts ?? (() => {});
+const subscribeScopedToastDismiss = overlayStoreMod.subscribeScopedToastDismiss ?? (() => () => {});
 
 /** How many dialogs are open: native layers drawn over the page (the embedded browser) hide meanwhile. */
 export { dismissScopedToasts, dismissTransientToasts, modalStackStore, overlayStore, registerOpenModal, unregisterOpenModal, type ModalStackState };
@@ -112,6 +106,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const [activeAction, setActiveAction] = useState<{ toastId: number; action: ToastAction } | null>(null);
   const activeActionRef = useRef<{ toastId: number; action: ToastAction } | null>(null);
   activeActionRef.current = activeAction;
+  const activeScopeRef = useRef<{ toastId: number; scopeKey: string } | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const topBanner = topBannerVisibilityStore.use((s) => s);
   const hasOpenOverlay = overlayStore.use((s) => s.open > 0);
@@ -128,8 +123,11 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       });
     });
     const unsubScoped = subscribeScopedToastDismiss((scopeKey) => {
+      const scoped = activeScopeRef.current;
+      if (!scoped || scoped.scopeKey !== scopeKey) return;
+      activeScopeRef.current = null;
       setList((prev) => {
-        const kept = prev.filter((t) => t.scopeKey !== scopeKey);
+        const kept = prev.filter((t) => t.id !== scoped.toastId);
         if (kept.length === prev.length) return prev;
         setActiveAction((cur) => (cur && !kept.some((t) => t.id === cur.toastId) ? null : cur));
         if (kept.length === 0 && timerRef.current !== null) { clearTimeout(timerRef.current); timerRef.current = null; }
@@ -155,7 +153,8 @@ export function ToastProvider({ children }: { children: ReactNode }) {
         clearTimeout(timerRef.current);
       }
       // Strictly cap generic toasts to 1 at a time (never stack multiple cards).
-      setList([{ id, message, tone, ...(scopeKey ? { scopeKey } : {}) }]);
+      activeScopeRef.current = scopeKey ? { toastId: id, scopeKey } : null;
+      setList([{ id, message, tone }]);
       setActiveAction(action ? { toastId: id, action } : null);
       timerRef.current = setTimeout(() => {
         timerRef.current = null;

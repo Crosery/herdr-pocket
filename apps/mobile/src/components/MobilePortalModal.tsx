@@ -3638,7 +3638,7 @@ function MobilePortalModalContent({
                     key: "control",
                     label: controlActionLabel,
                     icon: controlActionIcon as "gesture-tap-box" | "cursor-default-click-outline" | "eye-outline",
-                    active: cuInteractive && controlMode === "touch",
+                    active: !readOnlySpace && cuInteractive && controlMode === "touch",
                     disabled: !cuInteractive,
                     a11y: controlMode === "trackpad" ? "切换为直点模式" : "切换为触控板模式",
                     onPress: toggleControlMode,

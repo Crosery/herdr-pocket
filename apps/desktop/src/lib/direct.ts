@@ -294,7 +294,7 @@ interface PartialBinaryFrame {
   expiresAt: number;
 }
 
-const DIAL_LOCAL_MS = 9_000;
+const DIAL_LOCAL_MS = 5_000;
 const DIAL_REMOTE_MS = 2800;
 // Bound connection establishment separately from relay signaling. A valid
 // answer near the relay deadline must still get the full ICE/DTLS/SCTP budget.

@@ -249,7 +249,7 @@ test("Real repository README.md renders end-to-end with GitHub-grade structure a
   assert.match(html, /id="downloads"/);
   assert.match(html, /<table class="md-table">/);
   assert.match(html, /<details class="md-details"><summary class="md-summary">Opt-in Browser CLI/);
-  assert.match(html.replace(/<[^>]+>/g, ""), /herdr-pocket browser status --json/);
+  assert.match(html.replace(/<[^>]+>/g, ""), /atma browser status --json/);
   assert.match(html, /·/); // decoded `&middot;`
 
   // Zero leaked raw HTML tags in visible text

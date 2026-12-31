@@ -34,7 +34,7 @@ import {
   shouldPreserveVerifiedDirectOnRelayHostOffline,
 } from "./direct";
 import { computeNativeUdpTransientStallBackoffMs, desktopRouteMemory, isWanUdpDirectLinkKind, resolveDirectHttpEndpoint, shouldResetDirectBackoffOnWake, shouldResetNativeUdpBackoffOnRecovery, shouldSuppressNativeUdpForStall, shouldSuppressWebRtcForHairpin } from "./directNativeP2p";
-import { DIRECT_MULTI_HOST_CONCURRENCY, SilentDirectUpgradeController, computeSmartDirectRetryBackoffMs, offerHasNetBirdEndpoint, prioritizeMultiHostDialOrder } from "./netbirdP2pEngine";
+import { DIRECT_BACKGROUND_UPGRADE_INTERVAL_MS, DIRECT_MULTI_HOST_CONCURRENCY, SilentDirectUpgradeController, computeSmartDirectRetryBackoffMs, offerHasNetBirdEndpoint, prioritizeMultiHostDialOrder } from "./netbirdP2pEngine";
 import { DirectFastReprobeRegistry } from "./routeMemory";
 import {
   MAX_SEEN_NOTICE_IDS, OPTIONAL_PROBE_RPC_METHODS, buildCursorDeltaParams, buildSyncWsConnectPlan,
@@ -673,6 +673,7 @@ export function pongDeadlineVerdict(i: PongDeadlineInput): "alive" | "recheck" |
 }
 
 const REMOTE_DIRECT_CONCURRENCY = DIRECT_MULTI_HOST_CONCURRENCY;
+const SUBSCRIBED_REDIAL_PER_TICK = 4;
 const REMOTE_DIRECT_BACKLOG = 64;
 const REMOTE_CLOSE_RETRY_MS = 3_000;
 const REMOTE_STABLE_CLOSE_RESET_MS = 30_000;
@@ -1124,22 +1125,28 @@ class SocketClient {
       return;
     }
     if (now - this.lastPing >= HEARTBEAT_MS) this.ping(PONG_TIMEOUT_MS, "pong timeout");
-    if (this.welcomed) { if (this.subs.size) this.retrySubscribedDirect(now); this.sweepSilentDirectUpgrades(); }
+    if (this.welcomed) {
+      const redialed = this.subs.size ? this.retrySubscribedDirect(now) : 0;
+      if (redialed === 0) this.sweepSilentDirectUpgrades();
+    }
   }
 
   /** A quiet connection may receive no more presence events after fallback. Use
    * the existing watchdog, not one timer per host or a forced network wake. */
-  private retrySubscribedDirect(now: number): void {
+  private retrySubscribedDirect(now: number): number {
     const localId = localHostIdStore.get();
-    let remaining = REMOTE_DIRECT_CONCURRENCY;
+    let remaining = SUBSCRIBED_REDIAL_PER_TICK;
+    let launched = 0;
     for (const { to, via } of this.subs.values()) {
       if (via || to === localId || this.relayOnlineByHost.get(to) !== true || this.direct.get(to)?.open) continue;
       const state = this.directTry.get(to);
       if (state && (state.busy || now < state.next)) continue;
       // tryDirect marks the host busy synchronously, coalescing all its streams.
       void this.tryDirect(to, false);
+      launched += 1;
       if (--remaining === 0) break;
     }
+    return launched;
   }
 
   /** The app or the network came back: reconnect now, or prove an open link with a ping. */
@@ -2070,11 +2077,13 @@ class SocketClient {
   private sweepSilentDirectUpgrades(): void {
     if (this.closed || !this.isRelayUp() || desktopRouteMemory.getRoutePreference() === "relay_only") return;
     if (!this.silentUpgradeAbort || this.silentUpgradeAbort.signal.aborted) this.silentUpgradeAbort = new AbortController();
-    const signal = this.silentUpgradeAbort.signal; const localId = localHostIdStore.get();
-    const remoteHostIds = Object.values(liveStore.get().devices).filter((d) => d.kind === "host" && d.online && d.id !== localId && this.relayOnlineByHost.get(d.id) !== false).map((d) => d.id);
+    const signal = this.silentUpgradeAbort.signal; const localId = localHostIdStore.get(); const now = Date.now();
+    const subIds = new Set([...this.subs.values()].map((s) => s.to));
+    const remoteHostIds = Object.values(liveStore.get().devices).filter((d) => d.kind === "host" && d.online && d.id !== localId && this.relayOnlineByHost.get(d.id) !== false && (subIds.has(d.id) || this.netbirdKnownHosts.has(d.id))).map((d) => d.id);
+    if (remoteHostIds.length === 0) return;
     this.silentUpgrade.sweepHosts({
-      remoteHostIds, subscribedHostIds: new Set([...this.subs.values()].map((s) => s.to)), netbirdKnownHostIds: this.netbirdKnownHosts, maxPerSweep: REMOTE_DIRECT_CONCURRENCY, signal,
-      isHostSkipped: (id) => { const st = this.directTry.get(id); return Boolean(st?.busy || st?.next === Infinity || (!this.direct.get(id)?.open && st && Date.now() < st.next)); },
+      remoteHostIds, subscribedHostIds: subIds, netbirdKnownHostIds: this.netbirdKnownHosts, maxPerSweep: REMOTE_DIRECT_CONCURRENCY, signal,
+      isHostSkipped: (id) => { const st = this.directTry.get(id); const cur = this.direct.get(id); const connAt = liveStore.get().directMeta[id]?.connectedAt ?? 0; return Boolean(st?.busy || st?.next === Infinity || (!cur?.open && (subIds.has(id) || (st && now < st.next))) || (cur?.open && connAt > 0 && now - connAt < DIRECT_BACKGROUND_UPGRADE_INTERVAL_MS)); },
       getCurrentLink: (id) => this.direct.get(id), getRelayRttMs: () => liveStore.get().rttMs ?? null,
       dialTcpCandidate: (id, priority) => withDirectDialSlot(this.dialPool, { priority, signal }, async () => {
         if (this.closed || signal.aborted || !this.isRelayUp()) return null;

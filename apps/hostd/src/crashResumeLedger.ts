@@ -51,16 +51,18 @@ function readDarwinBootIdDefault(): string | undefined {
   }
 }
 
-function readWindowsBootIdDefault(nowMs: number, uptimeSeconds: number): string | undefined {
-  try {
-    const out = execFileSync(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-Command", "(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o')"],
-      { encoding: "utf8", timeout: BOOT_ID_CMD_TIMEOUT_MS, windowsHide: true },
-    ).trim();
-    if (out) return `winboot:${out}`;
-  } catch {
-    // Fall back to deterministic quantized boot epoch computed from OS uptime.
+function readWindowsBootIdDefault(nowMs: number, uptimeSeconds: number, skipPowerShell = false): string | undefined {
+  if (!skipPowerShell) {
+    try {
+      const out = execFileSync(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command", "(Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().ToString('o')"],
+        { encoding: "utf8", timeout: BOOT_ID_CMD_TIMEOUT_MS, windowsHide: true },
+      ).trim();
+      if (out) return `winboot:${out}`;
+    } catch {
+      // Fall back to deterministic quantized boot epoch computed from OS uptime.
+    }
   }
   const bootSec = Math.floor(Math.max(0, nowMs - Math.max(0, uptimeSeconds) * 1_000) / 1_000);
   const quantized = Math.round(bootSec / WINDOWS_BOOT_BUCKET_SEC) * WINDOWS_BOOT_BUCKET_SEC;
@@ -85,7 +87,8 @@ export function resolveSystemBootId(deps?: SystemBootIdDeps): string | undefined
   } else if (plat === "win32") {
     const nowMs = deps?.now ? deps.now() : Date.now();
     const upSec = deps?.uptimeSec ? deps.uptimeSec() : uptime();
-    resolved = (deps?.readWindowsBootId ? deps.readWindowsBootId() : readWindowsBootIdDefault(nowMs, upSec))?.trim() || undefined;
+    const injectedClock = Boolean(deps?.now || deps?.uptimeSec);
+    resolved = (deps?.readWindowsBootId ? deps.readWindowsBootId() : readWindowsBootIdDefault(nowMs, upSec, injectedClock))?.trim() || undefined;
   }
   if (!deps) cachedSystemBootId = resolved ?? null;
   return resolved;
@@ -325,10 +328,11 @@ export function classifyCrashAgentActivity(
   const activeSwarm = swarmWorking > 0 || subWorking > 0;
   const hasQueued = typeof agent.queued === "number" && agent.queued > 0;
   const needsUser =
-    (!agent.restoredQuiet && terminal?.status?.state === "attention") ||
-    Boolean(agent.interaction) ||
-    Boolean(agent.statusKind) ||
-    (status === "blocked" && !agent.errored);
+    !agent.errored &&
+    ((!agent.restoredQuiet && terminal?.status?.state === "attention") ||
+      Boolean(agent.interaction) ||
+      Boolean(agent.statusKind) ||
+      status === "blocked");
 
   let activityState: CrashAgentActivityState;
   if (activeSwarm) {

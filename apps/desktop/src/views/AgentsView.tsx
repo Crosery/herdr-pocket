@@ -1618,7 +1618,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
         clearBoundaryTsRef.current = 0;
       }
       const preserveOutgoing =
-        sameAgent && !exitedToShell && program !== "shell";
+        sameAgent && !exitedToShell && program !== "shell" && Boolean(transition.nextOwner.sessionKey);
       resetSessionViewState({
         clearAgentTransientState: sameAgent,
         preserveOutgoing,

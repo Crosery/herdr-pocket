@@ -154,12 +154,13 @@ jobs:
           pids=()
           (pnpm typecheck) & pids+=($!)
           (node --test tests/contracts/*.test.ts) & pids+=($!)
-          (node --test tests/guardrails/*.test.ts) & pids+=($!)
-          (node --test tests/bugs/issue98-linux-webkit-working-cpu-and-malloc-bugs.test.ts) & pids+=($!)
           (node scripts/verify/hygiene.mjs) & pids+=($!)
           fail=0
           for p in "${pids[@]}"; do wait "$p" || fail=1; done
-          exit "$fail"
+          if [ "$fail" -ne 0 ]; then exit "$fail"; fi
+          # Run guardrails & Linux WebKit bug suite with bounded concurrency after typecheck so
+          # subprocess-spawning checks (e.g. relay-hostd-bugs) are never CPU-starved on 2-vCPU runners.
+          node --test --test-concurrency=2 tests/guardrails/*.test.ts tests/bugs/issue98-linux-webkit-working-cpu-and-malloc-bugs.test.ts
       - name: Parallel workspace unit tests (when exact-SHA CI has not yet passed)
         if: steps.ci_check.outputs.ci_passed != 'true'
         run: |

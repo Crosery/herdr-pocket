@@ -26,9 +26,7 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
 const MAX_ASSET_BYTES: u64 = 450 * 1024 * 1024;
-#[cfg(any(target_os = "macos", test))]
 const LOCAL_SIGNER_CN: &str = "Atmamis Local Signer";
-#[cfg(any(target_os = "macos", test))]
 const LEGACY_LOCAL_SIGNER_CN: &str = "Herdr Pocket Local Signer";
 const PROBE_TIMEOUT_MS: u64 = 2_500;
 const PARALLEL_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024;
@@ -1267,7 +1265,6 @@ fn stage_macos_dmg(dmg_path: &Path, stage_root: &Path) -> Result<PathBuf, String
     Ok(staged_app)
 }
 
-#[cfg(any(target_os = "macos", test))]
 pub fn pick_preferred_codesign_identity(find_identity_stdout: &str) -> Option<String> {
     let mut local_signer: Option<String> = None;
     let mut legacy_local_signer: Option<String> = None;

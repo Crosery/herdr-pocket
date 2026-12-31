@@ -13,9 +13,11 @@
   align-items: center;
 }
 .ap-screen .phone-invitation .pk-contained-body {
-  padding: 8px 14px 12px;
+  padding: 6px 12px 10px;
   display: flex;
   flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
 }
 .phone-invitation .phone-invite-sheet {
   --invite-surface: var(--radio-base, var(--surface));
@@ -25,23 +27,23 @@
   gap: 0;
   color: var(--invite-fg);
   width: 100%;
-  margin: auto;
+  margin: 0 auto;
   flex: none;
   font-size: calc(13px * var(--ts, 1));
 }
 .phone-invite-content { display: flex; flex-direction: column; align-items: center; }
 .phone-invite-person {
   display: flex;
-  gap: 11px;
+  gap: 10px;
   min-width: 0;
   align-items: center;
   max-width: 100%;
-  margin-block: 12px 22px;
+  margin-block: 4px 8px;
   text-align: start;
 }
 .phone-invitation .phone-invite-person .pk-btn.tea-av-btn {
-  width: 46px;
-  height: 46px;
+  width: 40px;
+  height: 40px;
   border-radius: 50%;
   background-color: white;
   border: 1px solid var(--invite-divider);
@@ -50,15 +52,26 @@
   flex: none;
 }
 .phone-invite-person div { min-width: 0; }
-.phone-invite-person strong { font-size: calc(17px * var(--ts, 1)); display: block; font-weight: 680; }
-.phone-invite-person span { color: var(--invite-muted); font-size: calc(12px * var(--ts, 1)); overflow-wrap: anywhere; }
+.phone-invite-person strong { font-size: calc(15.5px * var(--ts, 1)); display: block; font-weight: 680; }
+.phone-invite-person span { color: var(--invite-muted); font-size: calc(11.5px * var(--ts, 1)); overflow-wrap: anywhere; }
+.phone-invitation .ppb-stage.is-compact {
+  padding: 6px 8px 5px;
+  gap: 4px;
+}
+.phone-invitation .ppb-stage.is-compact .ppb-canvas {
+  height: 76px;
+}
+.phone-invitation .ppb-stage.is-compact .ppb-phone {
+  width: 50px;
+  height: 72px;
+}
 .phone-invite-square {
   position: relative;
   display: grid;
   place-items: center;
-  width: min(200px, 100%);
+  width: min(142px, 100%);
   aspect-ratio: 1;
-  border-radius: 17px;
+  border-radius: 15px;
   color: var(--invite-muted);
   background: var(--radio-sheet, var(--surface-2));
   text-align: center;
@@ -73,9 +86,9 @@
   display: flex;
   align-items: center;
   gap: 5px;
-  margin-block: 14px 18px;
+  margin-block: 6px 8px;
   color: var(--invite-muted);
-  font-size: calc(12px * var(--ts, 1));
+  font-size: calc(11.5px * var(--ts, 1));
 }
 .phone-invite-time:empty { margin-top: 0; }
 .phone-invite-time b { color: var(--invite-fg); font-variant-numeric: tabular-nums; }
@@ -85,10 +98,10 @@
   display: flex;
   justify-content: center;
   gap: 5px;
-  margin-bottom: 15px;
+  margin-bottom: 6px;
   flex-wrap: wrap;
 }
-.phone-invite-actions .pk-btn { min-height: 38px; font-weight: 600; }
+.phone-invite-actions .pk-btn { min-height: 34px; font-weight: 600; }
 .phone-invite-actions .pk-btn:first-child { flex: auto; }
 .phone-invite-details, .phone-invite-incoming {
   font-size: calc(12px * var(--ts, 1));
@@ -100,7 +113,7 @@
   align-items: center;
   justify-content: space-between;
   border-top: 1px solid var(--invite-divider);
-  min-height: 36px;
+  min-height: 32px;
   cursor: pointer;
   list-style: none;
 }
@@ -109,12 +122,14 @@
 .phone-invite-sheet details[open] > summary::after { transform: rotate(135deg); }
 .phone-invite-sheet summary:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
 .phone-invite-link { overflow-wrap: anywhere; user-select: all; cursor: text; padding: 7px; background: var(--radio-sheet, var(--surface-2)); color: var(--invite-fg); border-radius: 8px; }
-.phone-invite-details p { margin-block: 8px 12px; line-height: 1.65; }
-.phone-invite-incoming .row { margin: 2px 0 9px; }
+.phone-invite-details p { margin-block: 6px 8px; line-height: 1.55; }
+.phone-invite-incoming .row { margin: 2px 0 6px; }
 .phone-invite-incoming .row .pk-input { flex: auto; min-width: 0; }
 @media (max-height: 780px) {
-  .phone-invite-person { margin-block: 2px 12px; }
-  .phone-invite-square { width: min(170px, 100%); }
-  .phone-invite-time { margin-block: 10px 12px; }
-  .phone-invite-actions { margin-bottom: 6px; }
+  .phone-invite-person { margin-block: 2px 6px; }
+  .phone-invitation .ppb-stage.is-compact .ppb-canvas { height: 64px; }
+  .phone-invitation .ppb-stage.is-compact .ppb-phone { width: 44px; height: 62px; }
+  .phone-invite-square { width: min(124px, 100%); }
+  .phone-invite-time { margin-block: 4px 6px; }
+  .phone-invite-actions { margin-bottom: 4px; }
 }

@@ -683,10 +683,18 @@ export class AgentSessionRestorer {
     return { sig, payload, isEmpty: Object.keys(working).length === 0 && Object.keys(recent).length === 0 };
   }
 
+  private removePendingCrashEntry(addr: string): void {
+    if (!this.pendingCrashRecovery?.entries?.[addr]) return;
+    delete this.pendingCrashRecovery.entries[addr];
+    if (Object.keys(this.pendingCrashRecovery.entries).length === 0) {
+      this.pendingCrashRecovery = undefined;
+    }
+  }
+
   private flushWorkingSidecar(force = false, syncFsync = false): void {
     if (this.workingSidecarTimer) { clearTimeout(this.workingSidecarTimer); this.workingSidecarTimer = null; }
     const { sig, payload, isEmpty } = this.buildWorkingSidecarPayload(this.now());
-    if (isEmpty && this.pendingCrashRecovery && Object.keys(this.pendingCrashRecovery.entries).length > 0) return;
+    if (isEmpty && !this.lastWorkingSidecarSig && this.pendingCrashRecovery && Object.keys(this.pendingCrashRecovery.entries).length > 0) return;
     if (!force && !this.sidecarWriter.isBusy() && sig === this.lastWorkingSidecarSig) return;
     this.sidecarWriter.bumpGeneration();
     try {
@@ -1143,10 +1151,11 @@ export class AgentSessionRestorer {
         // A reset may land between the last foreground frame and the first shell frame.
         if (agent.sessionClearedAt !== undefined && agent.sessionClearedAt !== prev.sessionClearedAt) {
           delete this.state.entries[addr];
+          this.removePendingCrashEntry(addr);
           this.bootWorkingAddrs.delete(addr);
           this.bareNewShellSince.delete(addr);
           this.sameShellSince.delete(addr);
-          structuralChanged = persistActivityNow = true;
+          structuralChanged = persistActivityNow = fastExitPersist = true;
           continue;
         }
         const sameCreated = !prev.createdMs || !t.created_ms || prev.createdMs === t.created_ms;
@@ -1361,6 +1370,7 @@ export class AgentSessionRestorer {
         structuralChanged = true;
       }
 
+      this.removePendingCrashEntry(addr);
       this.state.entries[addr] = {
         address: addr,
         ...(createdMs !== undefined ? { createdMs } : {}),
@@ -1446,22 +1456,20 @@ export class AgentSessionRestorer {
     }
 
     if (persistActivityNow) {
-      // Never block the Node.js event loop with sync fsync on hot-path status edges; coalesce via async writer.
+      // Atomic same-tick OS page-cache persist (sync, zero blocking fsyncSync) followed by async fsync durability.
       if (!structuralChanged && !this.dirty) {
-        this.flushWorkingSidecarAsync();
-      } else {
-        void this.flushSaveAsync(false, { allowExplicitEmpty: fastExitPersist }).then((ok) => {
-          if (ok && !this.stopped) this.flushWorkingSidecarAsync();
-        });
+        this.flushWorkingSidecar(false, false);
+      } else if (this.flushSave(false, { allowExplicitEmpty: fastExitPersist })) {
+        this.flushWorkingSidecar(false, false);
       }
       return;
     }
     if (workingSetChanged || fastExitPersist) this.scheduleWorkingSidecarSave();
     if (structuralChanged) {
       if (fastExitPersist && Object.keys(this.state.entries).length === 0) {
-        void this.flushSaveAsync(false, { allowExplicitEmpty: true });
+        this.flushSave(false, { allowExplicitEmpty: true });
       } else if (addedNewEntry) {
-        void this.flushSaveAsync();
+        this.flushSave(false);
       } else {
         this.scheduleSave(fastExitPersist ? Math.min(500, this.deps.saveDebounceMs ?? SAVE_DEBOUNCE_MS) : undefined);
       }

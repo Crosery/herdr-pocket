@@ -302,19 +302,7 @@ async function openRelayWs(wsUrl: string, token: string): Promise<WsSession> {
   }> = [];
 
   const ws = new WebSocket(wsUrl, { headers: { Authorization: `Bearer ${token}` } });
-  await new Promise<void>((resolveOpen, rejectOpen) => {
-    const t = setTimeout(() => rejectOpen(new Error(`WS open timeout: ${wsUrl}`)), 8_000);
-    t.unref?.();
-    ws.once("open", () => {
-      clearTimeout(t);
-      resolveOpen();
-    });
-    ws.once("error", (err) => {
-      clearTimeout(t);
-      rejectOpen(err);
-    });
-  });
-
+  // Attach message listener BEFORE awaiting `open` so immediate welcome/snapshot frames on Linux are never dropped.
   ws.on("message", (data, isBinary) => {
     if (isBinary) return;
     let parsed: Record<string, unknown>;
@@ -330,6 +318,19 @@ async function openRelayWs(wsUrl: string, token: string): Promise<WsSession> {
         w.resolve(parsed);
       }
     }
+  });
+
+  await new Promise<void>((resolveOpen, rejectOpen) => {
+    const t = setTimeout(() => rejectOpen(new Error(`WS open timeout: ${wsUrl}`)), 8_000);
+    t.unref?.();
+    ws.once("open", () => {
+      clearTimeout(t);
+      resolveOpen();
+    });
+    ws.once("error", (err) => {
+      clearTimeout(t);
+      rejectOpen(err);
+    });
   });
 
   const session: WsSession = {

@@ -379,6 +379,8 @@
 }
 
 html[data-app-focused="false"] .pk-quota-alert-card.is-floating-card,
-:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .pk-quota-alert-card.is-floating-card {
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .pk-quota-alert-card.is-floating-card,
+html[data-app-focused="false"] .pk-quota-switch-popover,
+:root:is([data-idle], [data-calm], [data-blurred], [data-user-idle]) .pk-quota-switch-popover {
   animation: none !important;
 }

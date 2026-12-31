@@ -106,7 +106,7 @@ export const DOT_CARD_AUTO_OPEN_MIN_WIDTH_PX = 860;
  * (at 1120px / 1440px window with expanded sidebar: >=520px..576px centered thread; at 1440px full:
  * 840px centered thread; at >=1680px: full 1080px).
  */
-export const DOT_CARD_NATURAL_GUTTER_MIN_STAGE_WIDTH_PX = 1120;
+export const DOT_CARD_NATURAL_GUTTER_MIN_STAGE_WIDTH_PX = 1260;
 
 /**
  * Default Dot card open state on desktop stage mount:

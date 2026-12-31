@@ -1112,14 +1112,27 @@ Object.assign(window, {
       });
       assert.deepEqual(popCheck.result.value, { open: true, aboveCard: true, inViewport: true });
 
-      const closeBtn = await cdp.send("Runtime.evaluate", {
-        expression: `(() => { const r = document.querySelector('[data-testid="quota-alert-close-btn"]')?.getBoundingClientRect(); return r ? { x: r.left + r.width/2, y: r.top + r.height/2 } : null; })()`,
-        returnByValue: true,
-      });
-      assert.ok(closeBtn.result.value);
-      await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", ...closeBtn.result.value, button: "left", clickCount: 1 });
-      await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...closeBtn.result.value, button: "left", clickCount: 1 });
-      await new Promise((r) => setTimeout(r, 120));
+      const closeDeadline = Date.now() + 4_000;
+      let dockGone = false;
+      while (Date.now() < closeDeadline) {
+        const closeBtn = await cdp.send("Runtime.evaluate", {
+          expression: `(() => {
+            const el = document.querySelector('[data-testid="quota-alert-close-btn"]');
+            if (!el) return null;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 ? { x: r.left + r.width/2, y: r.top + r.height/2 } : null;
+          })()`,
+          returnByValue: true,
+        });
+        if (!closeBtn.result.value) {
+          dockGone = true;
+          break;
+        }
+        await cdp.send("Input.dispatchMouseEvent", { type: "mousePressed", ...closeBtn.result.value, button: "left", clickCount: 1 });
+        await cdp.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...closeBtn.result.value, button: "left", clickCount: 1 });
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      assert.equal(dockGone, true, "clicking close button must dismiss floating quota card before follow-up polls");
 
       // 10 more polls within same reset cycle must keep dock closed & toastCount unchanged!
       for (let i = 10; i < 20; i += 1) {

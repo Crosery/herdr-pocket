@@ -13,7 +13,11 @@
 import { existsSync, readFileSync } from "node:fs";
 import { createConnection } from "node:net";
 import { homedir, networkInterfaces } from "node:os";
-import { join } from "node:path";
+import { join, posix, win32 } from "node:path";
+
+function joinForPlatform(platform: NodeJS.Platform, ...parts: string[]): string {
+  return platform === "win32" ? win32.join(...parts) : posix.join(...parts);
+}
 import {
   RDP_DEFAULT_PORT,
   RUSTDESK_DIRECT_PORT,
@@ -195,20 +199,20 @@ function rustdeskInstallAndEnableCommands(platform: NodeJS.Platform): {
 function rustdeskConfigCandidatePaths(platform: NodeJS.Platform, env: NodeJS.ProcessEnv, home: string): string[] {
   if (platform === "darwin") {
     return [
-      join(home, "Library/Preferences/com.carriez.RustDesk/RustDesk.toml"),
+      joinForPlatform(platform, home, "Library/Preferences/com.carriez.RustDesk/RustDesk.toml"),
       "/Library/Preferences/com.carriez.RustDesk/RustDesk.toml",
     ];
   }
   if (platform === "win32") {
-    const appData = env.APPDATA || join(home, "AppData", "Roaming");
+    const appData = env.APPDATA || joinForPlatform(platform, home, "AppData", "Roaming");
     const sysRoot = env.SystemRoot || "C:\\Windows";
     return [
-      join(appData, "RustDesk", "config", "RustDesk.toml"),
-      join(sysRoot, "ServiceProfiles", "LocalService", "AppData", "Roaming", "RustDesk", "config", "RustDesk.toml"),
+      joinForPlatform(platform, appData, "RustDesk", "config", "RustDesk.toml"),
+      joinForPlatform(platform, sysRoot, "ServiceProfiles", "LocalService", "AppData", "Roaming", "RustDesk", "config", "RustDesk.toml"),
     ];
   }
   return [
-    join(home, ".config/rustdesk/RustDesk.toml"),
+    joinForPlatform(platform, home, ".config/rustdesk/RustDesk.toml"),
     "/root/.config/rustdesk/RustDesk.toml",
   ];
 }
@@ -222,8 +226,8 @@ function detectSunshineOrApollo(
   const apolloPaths =
     platform === "win32"
       ? [
-          join(env.ProgramFiles || "C:\\Program Files", "Apollo", "apollo.exe"),
-          join(env.ProgramFiles || "C:\\Program Files", "Apollo", "sunshine.exe"),
+          joinForPlatform(platform, env.ProgramFiles || "C:\\Program Files", "Apollo", "apollo.exe"),
+          joinForPlatform(platform, env.ProgramFiles || "C:\\Program Files", "Apollo", "sunshine.exe"),
         ]
       : platform === "darwin"
         ? ["/Applications/Apollo.app", "/opt/homebrew/bin/apollo"]
@@ -234,8 +238,8 @@ function detectSunshineOrApollo(
   const sunshinePaths =
     platform === "win32"
       ? [
-          join(env.ProgramFiles || "C:\\Program Files", "Sunshine", "sunshine.exe"),
-          join(env["ProgramFiles(x86)"] || "C:\\Program Files (x86)", "Sunshine", "sunshine.exe"),
+          joinForPlatform(platform, env.ProgramFiles || "C:\\Program Files", "Sunshine", "sunshine.exe"),
+          joinForPlatform(platform, env["ProgramFiles(x86)"] || "C:\\Program Files (x86)", "Sunshine", "sunshine.exe"),
         ]
       : platform === "darwin"
         ? ["/Applications/Sunshine.app", "/opt/homebrew/bin/sunshine", "/usr/local/bin/sunshine"]
@@ -256,8 +260,8 @@ function detectRustDeskInstalled(
   const paths =
     platform === "win32"
       ? [
-          join(env.ProgramFiles || "C:\\Program Files", "RustDesk", "rustdesk.exe"),
-          join(env.LOCALAPPDATA || "", "Programs", "RustDesk", "rustdesk.exe"),
+          joinForPlatform(platform, env.ProgramFiles || "C:\\Program Files", "RustDesk", "rustdesk.exe"),
+          joinForPlatform(platform, env.LOCALAPPDATA || "", "Programs", "RustDesk", "rustdesk.exe"),
         ].filter(Boolean)
       : platform === "darwin"
         ? ["/Applications/RustDesk.app", "/opt/homebrew/bin/rustdesk", "/usr/local/bin/rustdesk"]

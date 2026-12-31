@@ -89,25 +89,27 @@ const MAX_PENDING_PLACEMENTS_PER_HOST = 32;
 const pendingSplits = new Map<string, Map<string, StoredPendingSplit>>();
 const pendingTabs = new Map<string, Map<string, StoredPendingTab>>();
 
-function docNodeContainsTerminal(node: HerdrDocNode | undefined | null, terminalId: string): boolean {
+function docNodeHas(node: HerdrDocNode | undefined | null, pred: (n: HerdrDocNode) => boolean): boolean {
   if (!node || typeof node !== "object") return false;
-  if (typeof node.content?.terminal === "string" && node.content.terminal.trim() === terminalId) return true;
-  if (!Array.isArray(node.children)) return false;
-  for (let i = 0; i < node.children.length; i += 1) {
-    if (docNodeContainsTerminal(node.children[i], terminalId)) return true;
-  }
-  return false;
+  if (pred(node)) return true;
+  return Array.isArray(node.children) && node.children.some((c) => docNodeHas(c, pred));
 }
 
 function docContainsTerminal(doc: HerdrDoc, terminalId: string): boolean {
   const clean = terminalId.trim();
+  return Boolean(clean && (doc.spaces ?? []).some((s) => (s.tabs ?? []).some((t) => docNodeHas(t.root, (n) => typeof n.content?.terminal === "string" && n.content.terminal.trim() === clean))));
+}
+
+/** True only when `doc` already places `pending.terminalId` inside its intended target split tab. */
+function docContainsPendingSplitInTarget(doc: HerdrDoc, pending: StoredPendingSplit): boolean {
+  const clean = pending.terminalId.trim();
   if (!clean) return false;
-  for (const space of doc.spaces ?? []) {
-    for (const tab of space.tabs ?? []) {
-      if (docNodeContainsTerminal(tab.root, clean)) return true;
-    }
-  }
-  return false;
+  return (doc.spaces ?? []).some((s) =>
+    (s.tabs ?? []).some((t) =>
+      ((pending.targetDocTabId && t.id === pending.targetDocTabId) || (pending.anchorPaneId && docNodeHas(t.root, (n) => n.id === pending.anchorPaneId))) &&
+      docNodeHas(t.root, (n) => typeof n.content?.terminal === "string" && n.content.terminal.trim() === clean),
+    ),
+  );
 }
 
 function putPendingEntry<T extends { agentKey: string; createdAt: number }>(
@@ -366,7 +368,7 @@ export function createHerdrDocSyncController(
         if (
           now - pending.createdAt > PENDING_PLACEMENT_BACKSTOP_MS ||
           slot.closed.has(pending.terminalId) ||
-          docContainsTerminal(doc, pending.terminalId)
+          docContainsPendingSplitInTarget(doc, pending)
         ) {
           hostPendingSplits.delete(agentKey);
           continue;
