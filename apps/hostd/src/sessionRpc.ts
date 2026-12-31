@@ -3,6 +3,7 @@ import { isTerminalNotFoundUnifloError, isTransientUnifloEventsError, sliceCache
 import { sessionOwner, type LineageGrant } from "./sessionReadPolicy.ts";
 import { measureHostStage } from "./hostStages.ts";
 import { SessionProjectedCache, type HotCacheStats } from "./hotReadCache.ts";
+import { clampClientTimeoutMs, clampMinVisibleTurns, collectMinVisibleTurnPages } from "./unifloHistoryCoalesce.ts";
 
 export class RpcFailure extends Error {
   code: RpcError["code"];
@@ -21,7 +22,7 @@ type Source = {
   revision: (key: string) => number;
   isLive?: () => boolean;
   projectionRevision?: () => number;
-  read: (key: string, limit: number, before?: string) => Promise<EventsPageResult>;
+  read: (key: string, limit: number, before?: string, opts?: { clientTimeoutMs?: number }) => Promise<EventsPageResult>;
   observe: (owner: Agent, events: ConvEvent[]) => void;
   project: (event: ConvEvent, owner?: Agent) => ConvEvent[];
   missing: (target: SessionTarget) => void;
@@ -139,8 +140,9 @@ export class SessionRpcReader {
     const target = await this.source.target(params.agent, params.sub);
     if (!target) return { sessionKey: null, events: [], more: false, nextBefore: null };
     const limit = params.limit ?? 80;
+    const minVisibleTurns = clampMinVisibleTurns(params.minVisibleTurns);
     const projectionRev = this.source.projectionRevision?.() ?? 0;
-    if (params.before) return this.fetch(params, target, limit, undefined, undefined, projectionRev);
+    if (params.before || minVisibleTurns > 0) return this.fetch(params, target, limit, undefined, undefined, projectionRev);
     const id = JSON.stringify([target.owner, params.sub, target.key, limit]);
     const revision = this.source.revision(target.key);
     if (this.source.isLive?.() === true) {
@@ -223,11 +225,14 @@ export class SessionRpcReader {
     };
     let cursor = params.before;
     const visited = new Set<string>(cursor ? [cursor] : []);
+    const clientTimeoutMs = clampClientTimeoutMs(params.clientTimeoutMs);
+    const readOpts = clientTimeoutMs !== undefined ? { clientTimeoutMs } : undefined;
+    const minVisibleTurns = clampMinVisibleTurns(params.minVisibleTurns);
     let retriedRecoveredMissing = false;
     let page: EventsPageResult;
     for (;;) {
       try {
-        page = await this.source.read(key, limit, cursor);
+        page = await this.source.read(key, limit, cursor, readOpts);
         for (let hops = 0; hops < MAX_EMPTY_FILTERED_PAGE_SKIPS; hops += 1) {
           if (page.events.length > 0 || !page.more) break;
           const next = typeof page.nextBefore === "string" && page.nextBefore.trim() ? page.nextBefore.trim() : undefined;
@@ -238,7 +243,20 @@ export class SessionRpcReader {
           requireSessionOwner(target, this.source.current(agent));
           visited.add(next);
           cursor = next;
-          page = await this.source.read(key, limit, cursor);
+          page = await this.source.read(key, limit, cursor, readOpts);
+        }
+        if (minVisibleTurns > 0) {
+          page = await collectMinVisibleTurnPages({
+            initial: page,
+            minVisibleTurns,
+            pageLimit: limit,
+            initialCursor: cursor,
+            beforeHop: async () => {
+              checkFlight();
+              requireSessionOwner(target, this.source.current(agent));
+            },
+            readOlder: (nextBefore, nextLimit) => this.source.read(key, nextLimit, nextBefore, readOpts),
+          });
         }
         break;
       } catch (err) {

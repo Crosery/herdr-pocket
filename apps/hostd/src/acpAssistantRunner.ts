@@ -1,4 +1,5 @@
-import { AcpMissingSessionTracker, canSkipBrokenFallbackFailure, completedSessionRecord, Failure, reasonOf, recoveryReason, resolveExhaustedFallbackReason, resumeFailure, rpcFailure, savedSessionLease, withRecoveryContext, type ResumeDiagnostic, type SavedSessionLease } from "./acpRecovery.ts";
+import { AcpMissingSessionTracker, canSkipBrokenFallbackFailure, completedSessionRecord, Failure, reasonOf, recoveryReason, resolveExhaustedFallbackReason, resumeFailure, rpcFailure, savedSessionLease, stageOf, withRecoveryContext, type ResumeDiagnostic, type SavedSessionLease } from "./acpRecovery.ts";
+import { clearAcpCooldownKeys, resolveConfigWriteReceipt, scopedAcpCooldownKey, shouldIgnoreStaleConfigPush, shouldRecordAcpCooldown, type AcpConfigWriteExpect, type AcpFailureStage, type ConfirmedAcpConfig } from "./acpConfigReceipt.ts";
 import { execFile, spawn, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -277,6 +278,8 @@ export const ACP_BACKGROUND_SESSION_HANDOFF_MAX_TURNS = 16;
 export function isBackgroundAcpSessionKey(sessionKey: string): boolean {
   return (
     sessionKey === "assistant:woken" ||
+    sessionKey.startsWith("assistant:woken:") ||
+    sessionKey.startsWith("assistant:wake:") ||
     sessionKey === "assistant:sub" ||
     sessionKey.startsWith("assistant:cal:") ||
     sessionKey.startsWith("assistant:reminder")
@@ -432,6 +435,7 @@ export interface AcpAttempt extends AcpFallbackCandidate {
   harness: AcpHarnessId;
   status: "ok" | "failed" | "skipped";
   reason?: AcpFailureReason;
+  stage?: AcpFailureStage;
   cooldownUntil?: number;
 }
 export type AcpPromptResult = {
@@ -451,7 +455,7 @@ export type AcpPromptResult = {
   sessionRotationReason?: string;
 } & (
   | { ok: true; sessionId: string; usedHarness: AcpHarnessId; stopReason: string }
-  | { ok: false; reason: AcpFailureReason; error: string; fallbackToModelMode: boolean; permission?: AcpToolStep }
+  | { ok: false; reason: AcpFailureReason; stage?: AcpFailureStage; error: string; fallbackToModelMode: boolean; permission?: AcpToolStep }
 );
 
 type Json = Record<string, unknown>;
@@ -2175,6 +2179,9 @@ class AcpSession {
   private models: Json = {};
   private modes = false;
   private configRevision = 0;
+  private writingConfig = false;
+  private pushedConfigDuringWrite?: Json[];
+  private confirmedConfig?: ConfirmedAcpConfig;
   private earlyConfig?: { id: string; options: Json[] };
   private turn?: Turn;
   private loadingReplay = false;
@@ -2356,21 +2363,24 @@ class AcpSession {
     const warn = (message: string) => {
       this.selectionWarning = this.selectionWarning ? this.selectionWarning + "；" + message : message;
     };
-    const write = async (method: string, params: Json) => {
-      const revision = this.configRevision;
-      const result = await this.wire.call(method, { sessionId, ...params }, signal);
-      this.apply(result, revision);
-      // A pushed config supersedes a stale response. Never use the cached config
-      // from before a write as if it were the acknowledgement of that write.
-      const config = revision !== this.configRevision || Array.isArray(result.configOptions);
-      const observed = (config ? string(this.option("model")?.currentValue) : undefined)
-        ?? string(object(result.models ?? object(result._meta).modelState).currentModelId)
-        ?? string(result.currentModelId);
-      const ackOnly = revision === this.configRevision && !Object.keys(result).length;
-      return { model: observed, effort: config ? string(this.thoughtOption?.currentValue) : undefined, ackOnly };
+    const write = async (method: string, params: Json, expect: AcpConfigWriteExpect = { kind: "other" }) => {
+      const prevModel = this.requestedOrObservedModel, prevEffort = string(this.thoughtOption?.currentValue);
+      this.pushedConfigDuringWrite = undefined;
+      this.writingConfig = true;
+      let result: Json;
+      try { result = await this.wire.call(method, { sessionId, ...params }, signal); } finally { this.writingConfig = false; }
+      const pushed = this.pushedConfigDuringWrite;
+      this.pushedConfigDuringWrite = undefined;
+      const receipt = resolveConfigWriteReceipt({ result, pushedDuringCall: pushed, expect });
+      this.apply({ ...result, configOptions: undefined }, this.configRevision);
+      if (receipt.winningOptions !== undefined) this.config = receipt.winningOptions;
+      if (receipt.authoritativeConfirmed) {
+        this.confirmedConfig = { model: receipt.model ?? this.requestedOrObservedModel, effort: receipt.effort ?? prevEffort, previousModel: prevModel, previousEffort: prevEffort, defaultModel: this.defaultModel, defaultEffort: this.defaultEffort, confirmedAtMs: Date.now() };
+      }
+      return receipt;
     };
-    const set = (configId: string, value: string | boolean) =>
-      write("session/set_config_option", { configId, value, ...(typeof value === "boolean" ? { type: "boolean" } : {}) });
+    const set = (configId: string, value: string | boolean, expect: AcpConfigWriteExpect = { kind: "other" }) =>
+      write("session/set_config_option", { configId, value, ...(typeof value === "boolean" ? { type: "boolean" } : {}) }, expect);
     const choices = (opt?: Json) => flattenConfigOptionEntries(list(opt?.options))
       .map(({ raw }) => string(object(raw).value) ?? string(object(raw).id) ?? string(raw)).filter((v): v is string => !!v);
     const options = choices(this.option("model"));
@@ -2380,25 +2390,23 @@ class AcpSession {
       ? options.find(id => id === model + "/" + effort || id === model + "-" + effort) : undefined;
     if (variant) model = variant;
     if (model && this.requestedOrObservedModel !== model) {
-      const previous = this.requestedOrObservedModel;
-      const id = string(this.option("model")?.id);
-      const legacy = () => write("session/set_model", { modelId: model });
+      const previous = this.requestedOrObservedModel, id = string(this.option("model")?.id);
+      const modelExpect: AcpConfigWriteExpect = { kind: "model", value: model };
+      const legacy = () => write("session/set_model", { modelId: model }, modelExpect);
       let receipt: Awaited<ReturnType<typeof write>>;
       try {
-        receipt = await (id ? set(id, model) : legacy());
+        receipt = await (id ? set(id, model, modelExpect) : legacy());
       } catch (err) {
         if (!(err instanceof Failure) || err.code !== METHOD_NOT_FOUND) throw err;
-        receipt = await (id ? legacy() : set("model", model));
+        receipt = await (id ? legacy() : set("model", model, modelExpect));
       }
       const selected = receipt.model;
-      // Bare unadvertised aliases may resolve to a canonical ID. Never accept
-      // the old ID, a provider change or another advertised selection as an alias.
       if (selected && selected !== model && (selected === previous || options.includes(model) || /[/:]/.test(model))) {
         this.pendingModel = undefined;
         this.model = selected;
-        throw new Failure("model_unavailable");
+        throw new Failure("model_unavailable", undefined, undefined, undefined, "configure_model_mismatch");
       }
-      if (!selected && !receipt.ackOnly) throw new Failure("model_unavailable");
+      if (!selected && !receipt.ackOnly) throw new Failure("model_unavailable", undefined, undefined, undefined, "configure_model_mismatch");
       this.pendingModel = receipt.ackOnly ? model : undefined;
       if (selected) this.model = selected;
       if (selected && selected !== model) warn("适配器已将别名解析为实际模型");
@@ -2406,16 +2414,16 @@ class AcpSession {
     const opt = this.thoughtOption;
     const applyEffort = async (value: string) => {
       const expected = this.requestedOrObservedModel;
-      const receipt = await set(string(opt?.id) ?? "reasoning_effort", value);
-      if (receipt.model && expected && receipt.model !== expected) throw new Failure("model_unavailable");
-      this.appliedEffort = value || undefined;
-      if (receipt.effort && receipt.effort.toLowerCase() !== value.toLowerCase()) throw new Failure("model_unavailable");
-      if (!receipt.effort && value && !receipt.ackOnly) throw new Failure("model_unavailable");
-      if (receipt.ackOnly) warn("适配器未回报实际思考等级");
-      if (receipt.model && this.pendingModel === receipt.model) {
-        this.model = receipt.model;
-        this.pendingModel = undefined;
+      if (this.appliedEffort && !this.pendingModel && value && this.appliedEffort.toLowerCase() === value.toLowerCase() && string(opt?.currentValue)?.toLowerCase() === value.toLowerCase()) {
+        this.usedEffort = string(opt?.currentValue); return;
       }
+      const receipt = await set(string(opt?.id) ?? "reasoning_effort", value, { kind: "effort", value, expectedModel: expected });
+      if (receipt.model && expected && receipt.model !== expected) throw new Failure("model_unavailable", undefined, undefined, undefined, "configure_model_mismatch");
+      this.appliedEffort = value || undefined;
+      if (receipt.effort && receipt.effort.toLowerCase() !== value.toLowerCase()) throw new Failure("model_unavailable", undefined, undefined, undefined, "configure_effort_mismatch");
+      if (!receipt.effort && value && !receipt.ackOnly) throw new Failure("model_unavailable", undefined, undefined, undefined, "configure_effort_mismatch");
+      if (receipt.ackOnly) warn("适配器未回报实际思考等级");
+      if (receipt.model && this.pendingModel === receipt.model) { this.model = receipt.model; this.pendingModel = undefined; }
       this.usedEffort = receipt.effort;
     };
     if (effort && variant) {
@@ -2626,11 +2634,11 @@ class AcpSession {
       const options = update.configOptions.map(object);
       if (matches) {
         this.configRevision++;
-        this.config = options;
-        const selected = string(this.option("model")?.currentValue);
-        if (selected) {
-          this.model = selected;
-          this.pendingModel = undefined;
+        if (this.writingConfig) this.pushedConfigDuringWrite = options;
+        else if (!shouldIgnoreStaleConfigPush(options, this.confirmedConfig, Date.now())) {
+          this.config = options;
+          const selected = string(this.option("model")?.currentValue);
+          if (selected) { this.model = selected; this.pendingModel = undefined; }
         }
       } else if (!this.sessionId && typeof params.sessionId === "string") {
         this.earlyConfig = { id: params.sessionId, options };
@@ -3562,27 +3570,14 @@ export class AcpAssistantRunner {
 
   /** Clears cooldown entries globally or for a specific harness/model (e.g. after explicit user switch). */
   clearCooldown(target?: { harness?: AcpHarnessId; model?: string }): void {
-    if (!target?.harness) {
-      this.cooling.clear();
-      return;
-    }
-    const targetHarness = target.harness;
-    const prefix = `${targetHarness}\0`;
-    if (target.model !== undefined && target.model.trim()) {
-      this.cooling.delete(candidateKey({ harness: targetHarness, model: target.model }));
-      this.cooling.delete(candidateKey({ harness: targetHarness }));
-      return;
-    }
-    for (const key of [...this.cooling.keys()]) {
-      if (key.startsWith(prefix)) this.cooling.delete(key);
-    }
+    clearAcpCooldownKeys(this.cooling, target);
   }
 
   async runPromptWithFallback(request: AcpPromptRequest): Promise<AcpPromptResult> {
     const attempted: AcpAttempt[] = [];
     let fallbackReason: AcpFailureReason | undefined;
-    const failure = (reason: AcpFailureReason, exhausted = false, turn?: Turn): AcpPromptResult => ({
-      ok: false, reason, error: reason, text: turn?.text ?? "", steps: turn?.steps ?? [], permission: turn?.permission,
+    const failure = (reason: AcpFailureReason, exhausted = false, turn?: Turn, stage?: AcpFailureStage): AcpPromptResult => ({
+      ok: false, reason, ...(stage ? { stage } : {}), error: reason, text: turn?.text ?? "", steps: turn?.steps ?? [], permission: turn?.permission,
       attempted, fellBack: attempted.length > 1, fallbackReason,
       fallbackToModelMode: exhausted && request.fallbackToRelayModel === true,
     });
@@ -3593,16 +3588,17 @@ export class AcpAssistantRunner {
     try {
       return await this.schedule(JSON.stringify([cwd, request.sessionKey]), request.signal, async (slot, signal) => {
         const candidates = ordered(request);
+        const isBackground = isBackgroundAcpSessionKey(request.sessionKey);
         if (request.clearCooldown === true && candidates[0]) {
           this.clearCooldown({ harness: candidates[0].harness, model: candidates[0].model });
         }
         for (const candidate of candidates) {
           if (signal.aborted) return failure("cancelled");
-          const key = candidateKey(candidate);
+          const key = scopedAcpCooldownKey(candidate, isBackground);
           const cooling = this.cooling.get(key);
           const notify = (event: Omit<AcpStatus, "harness" | "model">) => request.onStatus?.({ ...candidate, ...event });
           if (cooling && cooling.cooldownUntil > this.now()) {
-            attempted.push({ ...candidate, status: "skipped", ...cooling });
+            attempted.push({ ...candidate, status: "skipped", stage: "cooldown_skip", ...cooling });
             fallbackReason ??= cooling.reason;
             notify({ type: "cooldown", reason: cooling.reason });
             continue;
@@ -3711,26 +3707,22 @@ export class AcpAssistantRunner {
             };
           } catch (error) {
             const reason = signal.aborted ? "cancelled" : reasonOf(error);
+            const stage = signal.aborted ? undefined : stageOf(error);
             if (!signal.aborted) this.recordRefusal(candidate.harness, catalogOrder, error);
-            const attempt: AcpAttempt = { ...candidate, status: "failed", reason };
+            const attempt: AcpAttempt = { ...candidate, status: "failed", reason, ...(stage ? { stage } : {}) };
             attempted.push(attempt);
-            // A settled model refusal leaves the thread usable. Timed-out and cancelled peers
-            // must be reaped before any following turn can consume their untagged updates.
             if (!slot.session?.sessionId || !["rate_limit", "quota", "model_unavailable"].includes(reason)) {
               await slot.session?.close();
               delete slot.session;
             }
-            // Self-heal bloated/stale auto-resumed ACP sessions: when an auto-loaded persisted
-            // session times out (during session/load or prompt), evict it so the next turn starts
-            // fresh instead of permanently stalling on the same bloated transcript.
             if (
               hadAutoLoadedSession &&
               (reason === "first_token_timeout" || reason === "timeout") &&
               lease.current()
             ) lease.replace();
             const allowRetryDespiteTool = reason === "tool_loop" && turn.text.length === 0;
-            if ((!RETRYABLE.has(reason) && !canSkipBrokenFallbackFailure(attempted.length, fallbackReason, reason)) || signal.aborted || (turn.unsafeToRetry && !allowRetryDespiteTool)) return failure(reason, false, turn);
-            if (!NO_COOLDOWN_RETRYABLE_REASONS.has(reason)) {
+            if ((!RETRYABLE.has(reason) && !canSkipBrokenFallbackFailure(attempted.length, fallbackReason, reason)) || signal.aborted || (turn.unsafeToRetry && !allowRetryDespiteTool)) return failure(reason, false, turn, stage);
+            if (shouldRecordAcpCooldown(candidates.length, reason, NO_COOLDOWN_RETRYABLE_REASONS)) {
               const cooldownUntil = this.now() + this.limits.cooldownMs;
               attempt.cooldownUntil = cooldownUntil;
               remember(this.cooling, key, { reason, cooldownUntil }, this.limits.maxCacheEntries);
@@ -3738,7 +3730,7 @@ export class AcpAssistantRunner {
             fallbackReason ??= reason;
           }
         }
-        return failure(resolveExhaustedFallbackReason(attempted.at(-1)?.reason, fallbackReason), true);
+        return failure(resolveExhaustedFallbackReason(attempted.at(-1)?.reason, fallbackReason), true, undefined, attempted.at(-1)?.stage);
       }, request.sessionKey);
     } catch (error) { return failure(reasonOf(error)); }
   }

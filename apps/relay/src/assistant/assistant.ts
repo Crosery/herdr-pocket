@@ -1123,6 +1123,7 @@ export class Assistant {
     this.subLlm = m.subLlm;
     this.name = m.name;
     if (typeof m.autoFailover === "boolean") {
+      if (m.autoFailover !== this.autoFailover) this.acpCooldownResetPending = true;
       this.autoFailover = m.autoFailover;
     }
     if (m.executionMode) {
@@ -1144,6 +1145,7 @@ export class Assistant {
         this.statefulAcpSessions.clear();
         this.acpCooldownResetPending = true;
       }
+      if (effortChanged) this.acpCooldownResetPending = true;
       if (changed || effortChanged) this.zeroStateAcpCache = undefined;
     }
     if (m.subAssistant !== undefined) this.subAssistantConfig = m.subAssistant;
@@ -2506,6 +2508,7 @@ export class Assistant {
   private dispatchUserChat(text: string, from?: Asker, sourceDevice?: AssistantSourceDevice, attachments?: AssistantItemAttachment[], mailboxEntryId?: string, clientMessageId?: string): AssistantItem {
     const check = validateAssistantUserText(text, { maxChars: MAILBOX_MAX_TEXT_CHARS, trim: false });
     if (!check.ok) throw new MailboxError(400, check.code, check.message);
+    if (this.items.at(-1)?.role === "assistant" && this.items.at(-1)?.error) this.acpCooldownResetPending = true;
     this.queuedTurnCancelled = false; if (mailboxEntryId) this.pendingMailboxEntryId = mailboxEntryId;
     this.ownerActivity.record({ surface: inferPocketSurfaceFromDevice(sourceDevice ? { platform: sourceDevice.viewerPlatform, name: sourceDevice.viewerDeviceName } : undefined), kind: "chat_send", label: "助理对话", deviceId: sourceDevice?.viewerDeviceId ?? from?.id, deviceName: sourceDevice?.viewerDeviceName ?? from?.name });
     this.outboundGateway.acknowledgeFromOwnerActivity({ channel: "app", actor: from?.name, text: text || (attachments ? `[附带 ${attachments.length} 张图片]` : "") });

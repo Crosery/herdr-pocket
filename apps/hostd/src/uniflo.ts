@@ -33,6 +33,7 @@ import {
   type UsageRow,
 } from "@herdr-pocket/protocol";
 import { AntigravityWorkerIdentity } from "./antigravityWorkerIdentity.ts";
+import { HistoryPageCoalescer } from "./unifloHistoryCoalesce.ts";
 import { SessionUsageSwrCache } from "./usagePerformanceHelpers.ts";
 import { readJsonlHeadThinkingFromFd } from "./jsonlHeadThinking.ts";
 import { MissingSessionRevisions, SessionLineage, type LineageGrant, SupersededSessionRead, matchExactSessionStarts, strictlyIncreasingStarts } from "./sessionReadPolicy.ts";
@@ -1759,8 +1760,7 @@ export class UnifloAdapter {
     { consecutive: number; cooldownUntil: number; lastError: string }
   >();
   /** Separate LRU cache & single-flight map for immutable `before` history pages (survives live SSE head ticks). */
-  private historyEventsCache = new Map<string, { events: ConvEvent[]; more: boolean; nextBefore: string | null }>();
-  private historyEventsInflight = new Map<string, Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }>>();
+  private readonly historyCoalescer = new HistoryPageCoalescer(HISTORY_EVENTS_CACHE_MAX);
   requestTimeoutMs = UNIFLO_GET_TIMEOUT_MS;
   eventsFailureCooldownBaseMs = EVENTS_FAILURE_COOLDOWN_BASE_MS;
   staleIfErrorMaxAgeMs = UNIFLO_EVENTS_STALE_IF_ERROR_MAX_AGE_MS;
@@ -1892,8 +1892,7 @@ export class UnifloAdapter {
     this.eventsSessionInflight.clear();
     this.eventsFailureState.clear();
     this.eventsResilience.clear();
-    this.historyEventsCache.clear();
-    this.historyEventsInflight.clear();
+    this.historyCoalescer.clear();
     this.globalEventsEpoch = ++this.nextEventsEpoch;
     this.eventsEpoch.clear();
     this.sourcePathCache.clear();
@@ -2147,9 +2146,7 @@ export class UnifloAdapter {
     this.sourcePathCache.delete(id);
     this.recentCommandBySession.delete(id);
     this.transcriptMetaCache.delete(id);
-    for (const cache of [this.historyEventsCache, this.historyEventsInflight]) {
-      for (const cursor of cache.keys()) if (cursor.startsWith(id + "\0")) cache.delete(cursor);
-    }
+    this.historyCoalescer.deleteForSession(id);
   }
 
   /** Calls `fn` with each new event of `sessionKey` while the live stream is up; returns the way to stop. */
@@ -2267,8 +2264,7 @@ export class UnifloAdapter {
       this.eventsSessionInflight.clear();
       this.eventsFailureState.clear();
       this.childrenCache.clear();
-      this.historyEventsCache.clear();
-      this.historyEventsInflight.clear();
+      this.historyCoalescer.clear();
       this.lastSubRefreshAt = 0;
       this.subSessionsLoaded = false;
       this.subSessionsTruncated = false;
@@ -2755,10 +2751,11 @@ export class UnifloAdapter {
     return { ok: res.ok, status: res.status, body };
   }
 
-  private async get(path: string, priority: "interactive" | "background" = "interactive", signal?: AbortSignal, bypassBackgroundLane = false): Promise<any> {
+  private async get(path: string, priority: "interactive" | "background" = "interactive", signal?: AbortSignal, bypassBackgroundLane = false, clientTimeoutMs?: number): Promise<any> {
     const sem = priority === "background" ? this.backgroundSem : this.interactiveSem;
     return getUnifloJson(this.base, path, sem, {
       headers: this.token ? { Authorization: `Bearer ${this.token}` } : {}, timeoutMs: this.requestTimeoutMs, priority, signal,
+      ...(clientTimeoutMs !== undefined ? { clientTimeoutMs } : {}),
       ...(bypassBackgroundLane ? { bypassBackgroundLane: true } : {}),
       ...(this.jsonWorkerOffloadBytes ? { offloadBytes: this.jsonWorkerOffloadBytes() } : {}),
     });
@@ -4073,7 +4070,7 @@ export class UnifloAdapter {
     sessionKey: string,
     limit = 80,
     before?: string,
-    opts?: { bypassCache?: boolean; priority?: "interactive" | "background" },
+    opts?: { bypassCache?: boolean; priority?: "interactive" | "background"; clientTimeoutMs?: number },
   ): Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }> {
     const missing = this.missing.error(sessionKey);
     if (missing) throw missing;
@@ -4084,17 +4081,12 @@ export class UnifloAdapter {
     const priority = opts?.priority ?? "interactive";
     let cacheKey = `${sessionKey}\0${clampedLimit}${before ? "\0" + before : ""}`;
     const useHistoryCache = !cacheable && priority === "interactive";
-    if (!cacheable) {
+    if (!cacheable && before) {
       if (useHistoryCache && !bypassCache) {
-        const cachedHistory = this.historyEventsCache.get(cacheKey);
-        if (cachedHistory) {
-          this.historyEventsCache.delete(cacheKey);
-          this.historyEventsCache.set(cacheKey, cachedHistory);
-          return cachedHistory;
-        }
+        const cachedHistory = this.historyCoalescer.getCached(sessionKey, before, requested);
+        if (cachedHistory) return cachedHistory;
       }
-      // Single-flight deduplicate ALL paginated requests (interactive & background) for the same page.
-      const inflightHistory = this.historyEventsInflight.get(cacheKey);
+      const inflightHistory = this.historyCoalescer.getInflight(sessionKey, before, requested);
       if (inflightHistory) return inflightHistory;
     }
     const cacheTtlMs = this.live ? UNIFLO_EVENTS_CACHE_TTL_LIVE_MS : UNIFLO_EVENTS_CACHE_TTL_POLL_MS;
@@ -4152,14 +4144,14 @@ export class UnifloAdapter {
     const startEpoch = this.nextEventsEpoch;
     let historyRead: Promise<EventsPageResult> | undefined;
     const currentHead = () => startEpoch >= this.sessionRevision(sessionKey);
-    const current = () => cacheable ? currentHead() : this.historyEventsInflight.get(cacheKey) === historyRead;
+    const current = () => cacheable ? currentHead() : Boolean(before && this.historyCoalescer.isCurrentInflight(sessionKey, before, historyRead));
     const fetchPage = async (): Promise<{ events: ConvEvent[]; more: boolean; nextBefore: string | null }> => {
       const q = new URLSearchParams({ limit: String(clampedLimit), max_text: String(PAGE_TEXT_MAX) });
       if (before) q.set("before", before);
       const ticket = this.missing.watch(sessionKey, this.indexedSession(sessionKey));
       let r: { events?: unknown; next_before?: unknown };
       try {
-        r = await this.get(`/v1/sessions/${encodeURIComponent(sessionKey)}/events?${q}`, priority);
+        r = await this.get(`/v1/sessions/${encodeURIComponent(sessionKey)}/events?${q}`, priority, undefined, false, opts?.clientTimeoutMs);
       } catch (err) {
         const status = terminalMissingStatus(err);
         if (status) {
@@ -4203,15 +4195,9 @@ export class UnifloAdapter {
         more: r.next_before !== null && r.next_before !== undefined,
         nextBefore: r.next_before === null || r.next_before === undefined ? null : String(r.next_before),
       };
-      if (!cacheable) {
+      if (!cacheable && before) {
         if (current() && useHistoryCache && result.events.length > 0 && result.nextBefore !== before) {
-          this.historyEventsCache.delete(cacheKey);
-          this.historyEventsCache.set(cacheKey, result);
-          while (this.historyEventsCache.size > HISTORY_EVENTS_CACHE_MAX) {
-            const oldest = this.historyEventsCache.keys().next().value;
-            if (oldest === undefined) break;
-            this.historyEventsCache.delete(oldest);
-          }
+          this.historyCoalescer.putCached(sessionKey, before, clampedLimit, result);
         }
         return result;
       }
@@ -4257,14 +4243,12 @@ export class UnifloAdapter {
       return result;
     };
 
-    if (!cacheable) {
+    if (!cacheable && before) {
       const p = fetchPage().finally(() => {
-        if (this.historyEventsInflight.get(cacheKey) === p) {
-          this.historyEventsInflight.delete(cacheKey);
-        }
+        this.historyCoalescer.clearInflight(sessionKey, before, p);
       });
       historyRead = p;
-      this.historyEventsInflight.set(cacheKey, p);
+      this.historyCoalescer.setInflight(sessionKey, before, clampedLimit, p);
       return p;
     }
 

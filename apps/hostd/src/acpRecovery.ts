@@ -3,6 +3,7 @@ import {
   type AcpPromptImageBlock, type AcpPromptParams,
 } from "@herdr-pocket/protocol";
 import type { AcpFailureReason, AcpPromptRequest, AcpSavedSession } from "./acpAssistantRunner.ts";
+import type { AcpFailureStage } from "./acpConfigReceipt.ts";
 
 type Json = Record<string, unknown>;
 type ResumeMethod = "session/load" | "session/resume";
@@ -19,17 +20,29 @@ export class Failure extends Error {
   readonly code?: number;
   readonly resume?: ResumeDiagnostic;
   readonly exhausted?: true;
-  constructor(reason: AcpFailureReason, code?: number, resume?: ResumeDiagnostic, exhausted?: true) {
+  readonly stage?: AcpFailureStage;
+  constructor(
+    reason: AcpFailureReason,
+    code?: number,
+    resume?: ResumeDiagnostic,
+    exhausted?: true,
+    stage?: AcpFailureStage,
+  ) {
     super(reason);
     this.reason = reason;
     this.code = code;
     this.resume = resume;
     if (exhausted) this.exhausted = true;
+    if (stage) this.stage = stage;
   }
 }
 
 export function reasonOf(error: unknown): AcpFailureReason {
   return error instanceof Failure ? error.reason : "rpc_error";
+}
+
+export function stageOf(error: unknown): AcpFailureStage | undefined {
+  return error instanceof Failure ? error.stage : "rpc_error";
 }
 
 /**
@@ -61,7 +74,7 @@ export function resolveExhaustedFallbackReason(
 }
 
 export function resumeFailure(stage: ResumeDiagnostic["stage"], issue: ResumeIssue, code?: number): Failure {
-  return new Failure("resume_failed", code, { stage, issue, ...(code !== undefined ? { code } : {}) });
+  return new Failure("resume_failed", code, { stage, issue, ...(code !== undefined ? { code } : {}) }, undefined, "session_load");
 }
 
 function missingSignal(value: unknown, expectedId: string | undefined): "missing" | "conflict" | undefined {
@@ -95,7 +108,7 @@ export function rpcFailure(error: Json, method: string, expectedId?: string): Fa
   if (quota) return new Failure("quota", code);
   if (/timed?[-_ ]?out|deadline.exceeded|超时/i.test(details)) return new Failure("timeout", code);
   if (/\b401\b|auth(?:entication)?[ _-]required|not authenticated|log[ -]?in required|use\s+\/login|no\s+api\s+key\s+found|token\s+has\s+been\s+expired|oauth\s+refresh\s+failed/i.test(details)) return new Failure("auth_required", code);
-  if (/model.*(?:unavailable|not.found|not.available|unsupported|does not exist)|(?:unknown|invalid|unsupported)(?:\s+acp)?\s+model|no\s+model\s+selected/i.test(details)) return new Failure("model_unavailable", code);
+  if (/model.*(?:unavailable|not.found|not.available|unsupported|does not exist)|(?:unknown|invalid|unsupported)(?:\s+acp)?\s+model|no\s+model\s+selected/i.test(details)) return new Failure("model_unavailable", code, undefined, undefined, "rpc_error");
   if (/\b50[0234]\b|overloaded|service unavailable/i.test(details)) return new Failure("upstream_unavailable", code);
   if (restoring) {
     if (code === undefined || !expectedId || typeof error.message !== "string" ||

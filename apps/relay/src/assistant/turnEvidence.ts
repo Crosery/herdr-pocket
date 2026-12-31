@@ -84,6 +84,7 @@ export function classifyTurnErrorCode(err: unknown): string {
   if (/timeout|timed out|超时/.test(lower)) return "timeout";
   if (/\b429\b|rate[ _-]?limit|quota/.test(lower)) return "rate_limit";
   if (/\b401\b|\b403\b|auth_required|unauthorized/.test(lower)) return "auth_error";
+  if (lower.includes("model_unavailable")) return "model_unavailable";
   if (/\b5\d\d\b|bad gateway|unavailable/.test(lower)) return "upstream_5xx";
   if (/no displayable answer/.test(lower)) return "empty_reply";
   return "turn_error";
