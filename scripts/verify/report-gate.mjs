@@ -77,6 +77,9 @@ function validateAuditManifest(auditManifest, requireAudit) {
     }
     return { checked: false, auditorCount: 0 };
   }
+  if (auditManifest.parseError) {
+    throw new Error("Malformed JSON in report-audit-manifest — audit metadata must be valid JSON");
+  }
   const list = Array.isArray(auditManifest.auditors) ? auditManifest.auditors : [];
   const authorId = typeof auditManifest.authorId === "string" ? auditManifest.authorId.trim().toLowerCase() : "";
   const seen = new Set();
@@ -106,6 +109,9 @@ function validateAuditManifest(auditManifest, requireAudit) {
 
 function validateCaptureManifest(captureManifest) {
   if (!captureManifest) return;
+  if (captureManifest.parseError) {
+    throw new Error("Malformed JSON in report-capture-manifest — capture metadata must be valid JSON");
+  }
   const topState = String(captureManifest.connectionState ?? "").trim().toLowerCase();
   if (topState && topState !== "connected") {
     throw new Error(`Report capture manifest is not in connected state (connectionState=${captureManifest.connectionState})`);
@@ -282,6 +288,7 @@ async function collectEvidence(html) {
 
     const heading = "h1,h2,h3,h4,h5,h6,[role=heading]";
     const sections = [];
+    const imageSectionByEl = new Map();
     const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
     let active, scope;
     for (let node; (node = walker.nextNode());) {
@@ -293,11 +300,14 @@ async function collectEvidence(html) {
         }
       } else if (node.matches(heading) && visible(node)) {
         const title = node.innerText.trim();
-        if (/^[一二三四五六七八九十]/.test(title)) {
+        const numMatch = /^([一二三四五六七八九十])/.exec(title);
+        if (numMatch) {
           scope = node.closest("section");
-          active = { title, headers: "", body: "", incomplete: false };
+          active = { title, number: numMatch[1], headers: "", body: "", incomplete: false };
           sections.push(active);
         }
+      } else if (node.matches("img")) {
+        imageSectionByEl.set(node, active?.number ?? "");
       } else if (active && node.matches("tr") && visible(node)) {
         const cells = [...node.querySelectorAll("td")];
         if (cells.length && (cells.length < 2 || cells.some(c => !visible(c) || (!c.innerText.trim() && !c.querySelector("img[src^='data:image/'], svg"))))) active.incomplete = true;
@@ -322,6 +332,7 @@ async function collectEvidence(html) {
     }
 
     const findSectionNumber = (el) => {
+      if (imageSectionByEl.has(el)) return imageSectionByEl.get(el);
       const sec = el.closest("section");
       if (!sec) return "";
       const h = sec.querySelector(heading);

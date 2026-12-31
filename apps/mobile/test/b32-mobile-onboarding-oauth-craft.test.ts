@@ -21,7 +21,26 @@ import {
 
 const HOST_KEY = "__B32_MOBILE_ONB_CRAFT_HOST__";
 const ENV_KEY = "__B32_MOBILE_ONB_CRAFT_ENV__";
-const host = createInteractiveReactHost();
+const baseHost = createInteractiveReactHost();
+let currentRenderHooks: string[] = [];
+const recordedHookSequences: string[][] = [];
+const host = {
+  ...baseHost,
+  reset() {
+    recordedHookSequences.length = 0;
+    currentRenderHooks = [];
+    return baseHost.reset();
+  },
+  recordHook(name: string) {
+    currentRenderHooks.push(name);
+  },
+  render(Component: (props: Record<string, unknown>) => unknown, props: Record<string, unknown>) {
+    currentRenderHooks = [];
+    const out = baseHost.render(Component, props);
+    recordedHookSequences.push([...currentRenderHooks]);
+    return out;
+  },
+};
 
 const testEnv = {
   dark: false,
@@ -50,7 +69,13 @@ installMobileTsxHooks({
     return null;
   },
   stubs: {
-    react: createVirtualReactHostSource(HOST_KEY),
+    react: createVirtualReactHostSource(HOST_KEY)
+      .replace("export function useState(init) {", 'export function useState(init) { H().recordHook("useState");')
+      .replace("export function useRef(init) {", 'export function useRef(init) { H().recordHook("useRef");')
+      .replace("export function useCallback(fn) {", 'export function useCallback(fn) { H().recordHook("useCallback");')
+      .replace("export function useMemo(fn) {", 'export function useMemo(fn) { H().recordHook("useMemo");')
+      .replace("export function useEffect(fn, deps) {", 'export function useEffect(fn, deps) { H().recordHook("useEffect");')
+      .replace("export function useLayoutEffect(fn, deps) {", 'export function useLayoutEffect(fn, deps) { H().recordHook("useLayoutEffect");'),
     "react/jsx-runtime": createVirtualJsxRuntimeSource(),
     zustand: createVirtualZustandSource(),
     "react-native": `
@@ -256,5 +281,18 @@ describe("b32 mobile onboarding trust strip, retry & post-login 3-step quick sta
     (copyBtn.props.onPress as () => void)();
     await flush();
     assert.ok(testEnv.copied.includes("atma up"));
+
+    // Rules of Hooks invariant: exact hook count & call order across empty -> loading -> unavailable -> ready -> signedIn MUST be constant!
+    host.render(RenderCard, { ...props, serverUrl: null });
+    assert.ok(recordedHookSequences.length >= 6, `expected >= 6 renders, got ${recordedHookSequences.length}`);
+    const baseline = recordedHookSequences[0]!.join(",");
+    for (let i = 1; i < recordedHookSequences.length; i += 1) {
+      assert.equal(
+        recordedHookSequences[i]!.join(","),
+        baseline,
+        `Rules of Hooks violation on render #${i + 1}: expected ${recordedHookSequences[0]!.length} hooks, got ${recordedHookSequences[i]!.length}`,
+      );
+    }
+    assert.ok(recordedHookSequences[0]!.filter((h) => h === "useMemo").length >= 2, "both useMemo hooks must execute on every render");
   });
 });

@@ -309,6 +309,36 @@ describe("report-gate.mjs anti-forgery enforcement", () => {
         async () => assertReportEvidence(await inspectReport(send, noAuditHtml), { requireAudit: true }),
         /cross-audit metadata missing/i,
       );
+
+      // 10. Anti-bypass: wrapping Tables 1-3 in <div class="sec"> (no <section>) MUST STILL enforce SHA-256 dedup & #e11d48 red-box!
+      const divWrappedDupHtml = dupHtml.replace(/<section>/g, '<div class="sec">').replace(/<\/section>/g, "</div>");
+      await assert.rejects(
+        async () => assertReportEvidence(await inspectReport(send, divWrappedDupHtml), { requireAudit: true }),
+        /Duplicate screenshot SHA-256/i,
+      );
+      const divWrappedNoRedHtml = noRedHtml.replace(/<section>/g, '<div class="sec">').replace(/<\/section>/g, "</div>");
+      await assert.rejects(
+        async () => assertReportEvidence(await inspectReport(send, divWrappedNoRedHtml), { requireAudit: true }),
+        /Missing #e11d48 red-box/i,
+      );
+
+      // 11. Anti-bypass: corrupted JSON in capture or audit manifest MUST FAIL CLOSED (never silently pass)!
+      const badCaptureJsonHtml = validHtml.replace(
+        /<script type="application\/json" id="report-capture-manifest">[\s\S]*?<\/script>/,
+        '<script type="application/json" id="report-capture-manifest">{broken-json</script>',
+      );
+      await assert.rejects(
+        async () => assertReportEvidence(await inspectReport(send, badCaptureJsonHtml), { requireAudit: true }),
+        /Malformed JSON in report-capture-manifest/i,
+      );
+      const badAuditJsonHtml = validHtml.replace(
+        /<script type="application\/json" id="report-audit-manifest">[\s\S]*?<\/script>/,
+        '<script type="application/json" id="report-audit-manifest">{broken-json</script>',
+      );
+      await assert.rejects(
+        async () => assertReportEvidence(await inspectReport(send, badAuditJsonHtml), { requireAudit: false }),
+        /Malformed JSON in report-audit-manifest/i,
+      );
     });
   });
 });

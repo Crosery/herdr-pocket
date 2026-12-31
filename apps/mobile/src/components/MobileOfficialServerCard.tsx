@@ -181,6 +181,7 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
   const p = usePalette();
   const activeAppServer = useSettings((s) => s.server);
   const normalizedServer = useMemo(() => normalizeOfficialServerUrl(serverUrl), [serverUrl]);
+  const normalizedActiveAppServer = useMemo(() => normalizeOfficialServerUrl(activeAppServer), [activeAppServer]);
 
   const [providers, setProviders] = useState<MobileAuthProvidersSummary | null>(null);
   const [probeState, setProbeState] = useState<"loading" | "ready" | "unavailable">("loading");
@@ -477,7 +478,6 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
   const accountSub = session?.account?.primaryEmail || (session ? `租户 ${session.tenantId.slice(0, 12)}` : "");
   const avatarUrl = session?.account?.avatarUrl;
   const hostLabel = (session?.serverUrl ?? normalizedServer).replace(/^https?:\/\//i, "");
-  const normalizedActiveAppServer = useMemo(() => normalizeOfficialServerUrl(activeAppServer), [activeAppServer]);
   const alreadyOnSessionServer = Boolean(session && normalizedActiveAppServer === session.serverUrl);
   const canSwitchToSessionServer = Boolean(session && !deviceConnected && !alreadyOnSessionServer);
   const switchingFromOtherServer = Boolean(normalizedActiveAppServer && !alreadyOnSessionServer);
