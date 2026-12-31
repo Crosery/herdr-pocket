@@ -84,7 +84,14 @@ installMobileTsxHooks({
 const { effectiveAgentStatus, agentStatusLabel, makePalette } = await import("../src/theme/tokens.ts");
 const LIGHT = makePalette(false);
 const { sameAgentRowFields, sameChatViewAgentFields, sameTerminalViewAgentFields } = await import("../src/lib/mobileRenderStability.ts");
-const { selectExperimentalSessionsHubSig } = await import("../src/lib/experimentalRenderSelectors.ts");
+const {
+  countOnlineBlockedNonShellAgents,
+  parseExperimentalAssistantLiveSummarySig,
+  selectExperimentalAssistantLiveSummarySig,
+  selectExperimentalSessionsHubSig,
+} = await import("../src/lib/experimentalRenderSelectors.ts");
+const { selectLiveInboxCountSig } = await import("../src/lib/mobileTapPerf.ts");
+const { buildLocalNeedsYouFallback } = await import("../src/lib/mobileNeedsYouHelpers.ts");
 const { partitionSessionsTriageCore } = await import("../src/lib/mobileProjectLocator.ts");
 const { matchesMobileAgentQuickFilter } = await import("../src/lib/mobileQuickSessions.ts");
 const { describeMobileAgentErrorTitle } = await import("../src/components/MobileAgentErrorBanner.tsx");
@@ -129,6 +136,29 @@ describe("B31-MobileErrorAndSwarmWarning: status precedence, render comparators,
     const warnTriage = partitionSessionsTriageCore([healthyWithWarn], () => true);
     assert.equal(warnTriage.working.length, 1);
     assert.equal(warnTriage.needsYou.length, 0);
+
+    // #174 P1: bottom tab badge / inbox counters & local needs-you fallback MUST count `errored: true` even when raw status is `"working"`!
+    const devices: Record<string, Device> = {
+      dev1: { id: "dev1", name: "Mac", kind: "host", online: true, createdAt: 1, lastSeenAt: 1 },
+    };
+    const errWorking = makeAgent({
+      status: "working",
+      errored: true,
+      errorKind: "network",
+      statusNote: "网络连接异常 · Error ID: 981c62",
+    });
+    assert.equal(countOnlineBlockedNonShellAgents({ dev1: [errWorking] }, devices), 1);
+    const liveSummary = parseExperimentalAssistantLiveSummarySig(selectExperimentalAssistantLiveSummarySig({ dev1: [errWorking] }, devices));
+    assert.equal(liveSummary.blockedRawCount, 1);
+    assert.equal(liveSummary.workingCount, 0);
+    assert.notEqual(
+      selectLiveInboxCountSig({ dev1: [makeAgent({ status: "working" })] }, devices),
+      selectLiveInboxCountSig({ dev1: [errWorking] }, devices),
+      "selectLiveInboxCountSig must invalidate when errored flips on a working agent",
+    );
+    const localNeeds = buildLocalNeedsYouFallback({ agentsByHost: { dev1: [errWorking] }, devices, assistantItems: [], projectOverview: null });
+    assert.equal(localNeeds.items.length, 1);
+    assert.match(localNeeds.items[0]!.summary, /网络连接异常/);
   });
 
   test("render stability comparators & experimental signature react to errorKind, subagentsFailed, and warningNote", () => {

@@ -143,7 +143,7 @@ function countBlockedAgents(agentsByHost: Record<string, import("@herdr-pocket/p
     const list = agentsByHost[hostId];
     if (!list) continue;
     for (let i = 0; i < list.length; i++) {
-      if (list[i]!.status === "blocked") n += 1;
+      if (list[i]!.errored || list[i]!.status === "blocked") n += 1;
     }
   }
   return n;
