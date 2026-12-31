@@ -49,7 +49,7 @@ import {
 } from "./assistant";
 import { installMobileCryptoPolyfill } from "./cryptoPolyfill";
 import { loadToken } from "./auth";
-import { isMockServer } from "./mock";
+import { isMockServer } from "./mockFlag";
 import { safeAsyncStorage, useLive, useSettings } from "./store";
 import {
   TEA_MIN_VAULT_SECRET_LEN,

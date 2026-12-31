@@ -25,7 +25,7 @@ import type { Attachment } from "./attach";
 import { resolveMobileCompanionCharacter } from "./mobileCompanion";
 import { safeAsyncStorage, useSettings } from "./store";
 import { loadToken } from "./auth";
-import { isMockServer, mockAssistant } from "./mock";
+import { isMockServer } from "./mockFlag";
 import { mobileLinkPriority } from "./mobileLinkPriority";
 import {
   changeConfig,
@@ -1022,28 +1022,25 @@ export function setAssistantWatching(on: boolean): void {
   }
 }
 
-mockAssistant.bind({
-  upsert: (item) => {
-    if (!isMockServer(useSettings.getState().server)) return;
-    upsertItem(item);
-  },
-  busy: (busy, label) => {
-    const activeServer = useSettings.getState().server;
-    if (!isMockServer(activeServer)) return;
-    serverBusy = busy;
-    serverBusyLabel = busy ? (label ?? null) : null;
-    serverBusyMutationSeq = ++liveMutationSeq;
-    if (busy || !hasActiveUnreconciledSend(activeServer, threadResetEpoch)) {
-      optimisticBusyLatch = null;
-    }
-    const effective = computeEffectiveBusyState(activeServer, threadResetEpoch);
-    useAssistant.setState(effective);
-  },
-  reset: (s) => {
-    if (!isMockServer(useSettings.getState().server)) return;
-    applyAssistantState(s);
-  },
-});
+let mockAssistantBound = false;
+async function getMockAssistant() {
+  const { mockAssistant } = await import("./mock");
+  if (!mockAssistantBound) {
+    mockAssistantBound = true;
+    mockAssistant.bind({
+      upsert: (item) => { if (isMockServer(useSettings.getState().server)) upsertItem(item); },
+      busy: (busy, label) => {
+        const activeServer = useSettings.getState().server;
+        if (!isMockServer(activeServer)) return;
+        serverBusy = busy; serverBusyLabel = busy ? (label ?? null) : null; serverBusyMutationSeq = ++liveMutationSeq;
+        if (busy || !hasActiveUnreconciledSend(activeServer, threadResetEpoch)) optimisticBusyLatch = null;
+        useAssistant.setState(computeEffectiveBusyState(activeServer, threadResetEpoch));
+      },
+      reset: (s) => { if (isMockServer(useSettings.getState().server)) applyAssistantState(s); },
+    });
+  }
+  return mockAssistant;
+}
 
 export interface ApplyAssistantStateMeta {
   startedMutationSeq?: number;
@@ -1179,7 +1176,7 @@ export async function pushGlobalAppearanceSettings(
   if (!server && options?.requireSync) throw new Error("还没连上服务器");
   if (!server) return;
   if (isMockServer(server)) {
-    mockAssistant.setAppearanceSettings(body);
+    (await getMockAssistant()).setAppearanceSettings(body);
     return;
   }
   try {
@@ -1582,7 +1579,7 @@ async function api<T>(
 export async function loadAssistant(opts?: { force?: boolean; bypassEtag?: boolean }): Promise<void> {
   const server = useSettings.getState().server;
   if (!server) return;
-  if (isMockServer(server)) { applyAssistantState(mockAssistant.state()); return; }
+  if (isMockServer(server)) { applyAssistantState((await getMockAssistant()).state()); return; }
   const loadKey = `${server}|${threadResetEpoch}|${liveMutationSeq}|${localAppearanceMutationSeq}|${localTeaHouseMutationSeq}`;
   if (!opts?.force && inFlightLoadPromise && inFlightLoadKey === loadKey) return inFlightLoadPromise;
   if (!useAssistant.getState().loaded && useAssistant.getState().items.length === 0) void hydrateWarmAssistantSnapshot();
@@ -1640,7 +1637,7 @@ export async function sendToAssistant(text: string, opts?: SendMobileAssistantOp
   const cleanText = textCheck.text, images = opts?.images?.length ? [...opts.images] : undefined;
   const previewAttachments = buildAssistantOptimisticPreviewAttachments(images, opts?.previewAttachments);
   const sourceDevice = buildMobileAssistantSourceDeviceHint();
-  if (isMockServer(server)) { mockAssistant.say(cleanText, sourceDevice, images); return; }
+  if (isMockServer(server)) { (await getMockAssistant()).say(cleanText, sourceDevice, images); return; }
   const sendEpoch = threadResetEpoch;
   if (pendingLegacyStop && pendingLegacyStop.server === server && pendingLegacyStop.epoch === sendEpoch) {
     opts?.onFailedDelivery?.({ clientMessageId: "", text: cleanText });
@@ -1717,7 +1714,7 @@ export async function stopAssistantTurn(): Promise<AssistantStopResponse> {
   for (const entry of pendingOptimisticSends.values()) entry.stopped = true; optimisticBusyLatch = null;
   if (isMockServer(server)) {
     serverBusy = false; serverBusyLabel = null; serverBusyMutationSeq = ++liveMutationSeq;
-    useAssistant.setState((prev) => ({ items: clearStaleStreamingItems(prev.items), busy: false, busyLabel: null })); syncAssistantLinkPriority(); return mockAssistant.stop();
+    useAssistant.setState((prev) => ({ items: clearStaleStreamingItems(prev.items), busy: false, busyLabel: null })); syncAssistantLinkPriority(); return (await getMockAssistant()).stop();
   }
   const body = buildAssistantStopRequestBody(target);
   if (scopedStopSupported) {
@@ -1745,7 +1742,7 @@ export async function stopAssistantTurn(): Promise<AssistantStopResponse> {
 
 export async function decideAction(id: string, decision: "confirm" | "cancel"): Promise<void> {
   if (isMockServer(useSettings.getState().server)) {
-    mockAssistant.decide(id, decision);
+    (await getMockAssistant()).decide(id, decision);
     return;
   }
   const r = await api<{ item: AssistantItem }>(`/v1/assistant/actions/${encodeURIComponent(id)}`, { body: { decision } });
@@ -1825,7 +1822,7 @@ export async function clearAssistant(): Promise<void> {
   const server = useSettings.getState().server;
   const clearEpoch = threadResetEpoch;
   if (isMockServer(server)) {
-    mockAssistant.clear();
+    (await getMockAssistant()).clear();
     resetAssistantThreadFences("reset-clear");
     return;
   }
@@ -1839,7 +1836,7 @@ export async function clearAssistant(): Promise<void> {
 
 export async function cancelReminder(id: string): Promise<void> {
   if (isMockServer(useSettings.getState().server)) {
-    mockAssistant.cancelReminder(id);
+    (await getMockAssistant()).cancelReminder(id);
     return;
   }
   await api(`/v1/assistant/reminders/${encodeURIComponent(id)}`, { method: "DELETE" });
@@ -1852,7 +1849,7 @@ export async function setAssistantConfirm(confirm: AssistantConfirm): Promise<vo
   useAssistant.setState({ confirm });
   try {
     if (isMockServer(useSettings.getState().server)) {
-      mockAssistant.setConfirm(confirm);
+      (await getMockAssistant()).setConfirm(confirm);
       return;
     }
     const r = await api<AssistantSettings>("/v1/assistant/settings", { body: { confirm } });
@@ -1876,7 +1873,7 @@ export async function updateAssistantPlugins(patch: {
   });
   try {
     if (isMockServer(useSettings.getState().server)) {
-      const next = mockAssistant.setPluginSettings(patch);
+      const next = (await getMockAssistant()).setPluginSettings(patch);
       const resolved = patch.plugins
         ? resolveAssistantPlugins({ ...prevPlugins, ...patch.plugins })
         : resolveAssistantPlugins(next.plugins);
@@ -1904,7 +1901,7 @@ export async function loadAssistantSettings(): Promise<AssistantSettings | null>
   const server = useSettings.getState().server;
   if (!server) return null;
   if (isMockServer(server)) {
-    const s = mockAssistant.state().settings ?? { confirm: "never" };
+    const s = (await getMockAssistant()).state().settings ?? { confirm: "never" };
     const nextTea = normalizeTeaHouseEnabled(s.teaHouseEnabled) ?? false;
     useAssistant.setState((prev) => {
       const chain = chainSettings(s, prev);
@@ -2014,7 +2011,7 @@ export async function setTeaHouseEnabled(enabled: boolean): Promise<boolean> {
   useAssistant.setState({ teaHouseEnabled: enabled, settingsHydrated: true });
   try {
     if (isMockServer(server)) {
-      const updated = mockAssistant.setTeaHouseEnabled(enabled);
+      const updated = (await getMockAssistant()).setTeaHouseEnabled(enabled);
       const next = normalizeTeaHouseEnabled(updated.teaHouseEnabled) ?? enabled;
       useAssistant.setState({ teaHouseEnabled: next, settingsHydrated: true });
       return next;
@@ -2047,7 +2044,7 @@ export async function updateActionChainSettings(patch: {
   });
   try {
     if (isMockServer(useSettings.getState().server)) {
-      const saved = mockAssistant.setActionChainSettings(patch);
+      const saved = (await getMockAssistant()).setActionChainSettings(patch);
       useAssistant.setState(chainSettings(saved)!);
       return saved;
     }

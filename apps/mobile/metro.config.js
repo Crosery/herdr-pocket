@@ -19,5 +19,14 @@ config.resolver.resolveRequest = (context, moduleName, platform) => {
   return upstream ? upstream(context, moduleName, platform) : context.resolveRequest(context, moduleName, platform);
 };
 config.resolver.nodeModulesPaths = [path.resolve(projectRoot, "node_modules")];
+config.transformer = {
+  ...(config.transformer ?? {}),
+  getTransformOptions: async () => ({
+    transform: {
+      experimentalImportSupport: false,
+      inlineRequires: true,
+    },
+  }),
+};
 
 module.exports = config;

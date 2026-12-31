@@ -9,9 +9,9 @@ import { ChatTimelineRows } from "../components/ChatTimeline";
 import { DiffTabView, GitPanel } from "../components/GitPanel";
 import { FileTypeIcon } from "../components/FileTypeIcon";
 import { XiaoyangOrb, VendorIcon, mascotAssetPath, resolveCallMascotMood, resolveVendor } from "../components/MascotAndVendor";
-import { PortalTabPane } from "../components/PortalTabPane";
+const PortalTabPane = lazy(() => import("../components/PortalTabPane").then((m) => ({ default: m.PortalTabPane })));
 import { AiBrowserFloatingPiP } from "../components/AiBrowserFloatingPiP";
-import { AiBrowserTabPane } from "../components/AiBrowserTabPane";
+const AiBrowserTabPane = lazy(() => import("../components/AiBrowserTabPane").then((m) => ({ default: m.AiBrowserTabPane })));
 import { countBrowserTopbarSummary } from "../lib/browserTabBadges";
 import {
   expandAll,
@@ -33,7 +33,7 @@ import {
   restoreCacheStore,
   selectAutoResumingKey,
 } from "../components/SessionRecoveryModal";
-import { PortalViewerModal } from "../components/PortalViewerModal";
+const PortalViewerModal = lazy(() => import("../components/PortalViewerModal").then((m) => ({ default: m.PortalViewerModal })));
 import { TabCloseGuardedRow } from "./TabCloseGuardedRow";
 import { StatusQuotaStrip } from "../components/StatusQuotaStrip";
 import { StatusRightTelemetry } from "../components/StatusRightTelemetry";
@@ -3753,6 +3753,7 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
             </PocketErrorBoundary>
           ) : content.kind === "portal" ? (
             <PocketErrorBoundary resetKey={paneKey} title="预览合集加载出错">
+              <Suspense fallback={null}>
               <PortalTabPane
                 hostId={content.hostId}
                 agentKey={content.agentKey}
@@ -3763,9 +3764,11 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
                   setExpandedPortalModal({ hostId: hid, portalId: pid, agent });
                 }}
               />
+              </Suspense>
             </PocketErrorBoundary>
           ) : content.kind === "ai-browser" ? (
             <PocketErrorBoundary resetKey={paneKey} title="AI 浏览器加载出错">
+              <Suspense fallback={null}>
               <AiBrowserTabPane
                 hostId={content.hostId}
                 spaceId={content.spaceId}
@@ -3800,6 +3803,7 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
                   void flushWorkspaceStateNow();
                 }}
               />
+              </Suspense>
             </PocketErrorBoundary>
           ) : content.kind === "web" ? (
             <PocketErrorBoundary resetKey={paneKey} title="网页加载出错">
@@ -3877,6 +3881,7 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
         {content.kind === "agent" && agent ? <ProcessDetailModalHost agent={agent} /> : null}
       </section>
       {expandedPortalModal ? (
+        <Suspense fallback={null}>
         <PortalViewerModal
           open
           onOpenChange={(next) => {
@@ -3889,6 +3894,7 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
             setExpandedPortalModal((prev) => (prev ? { ...prev, portalId: pid } : null))
           }
         />
+        </Suspense>
       ) : null}
     </div>
   );
@@ -3957,7 +3963,7 @@ export const SOFT_MEMORY_PRESSURE_HOT_TOTAL_PANES = 6;
 export const MEMORY_PRESSURE_HOT_TOTAL_PANES = 1;
 export const MAX_HOT_MOUNTED_NON_AGENT_TABS = 6;
 const MAX_KEPT_NON_AGENT_TABS = 6;
-const MAX_PREWARMED_AGENT_TABS = 2;
+const MAX_PREWARMED_AGENT_TABS = 0;
 const BOOT_HYDRATE_IDLE_MS = 300;
 
 export function resolveHotAgentTabCap(opts?: {

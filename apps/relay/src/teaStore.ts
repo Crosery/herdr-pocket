@@ -61,6 +61,7 @@ import {
   type TeaVaultGetResponse,
 } from "@herdr-pocket/protocol";
 import { Sealer } from "./assistant/configstore.ts";
+import { openConsultText, sealConsultText } from "./teaConsultSeal.ts";
 import { TeaDeviceGrantStore } from "./teaDeviceGrants.ts";
 
 export class TeaHttpError extends Error {
@@ -1915,8 +1916,8 @@ export class TeaStore {
       requesterDisplayName: reqId?.displayName ?? "好友",
       targetIdentityId: row.target_identity_id,
       targetDisplayName: tgtId?.displayName ?? "好友",
-      question: row.question,
-      reply: row.reply,
+      question: openConsultText(this.sealer, row.question) ?? "",
+      reply: openConsultText(this.sealer, row.reply),
       status: row.status === "answered" ? "answered" : "pending",
       createdAt: row.created_at,
       repliedAt: row.replied_at,
@@ -1952,7 +1953,7 @@ export class TeaStore {
          (consult_id, room_id, requester_identity_id, target_identity_id, question, reply, status, created_at, replied_at)
          VALUES (?, ?, ?, ?, ?, NULL, 'pending', ?, NULL)`,
       )
-      .run(consultId, roomId, requester.identityId, target.identityId, cleanQ, now);
+      .run(consultId, roomId, requester.identityId, target.identityId, sealConsultText(this.sealer, cleanQ), now);
     const row = this.db
       .prepare("SELECT * FROM tea_consults WHERE consult_id = ?")
       .get(consultId) as unknown as ConsultRow;
@@ -1984,7 +1985,7 @@ export class TeaStore {
     const now = Date.now();
     this.db
       .prepare("UPDATE tea_consults SET reply = ?, status = 'answered', replied_at = ? WHERE consult_id = ?")
-      .run(cleanReply, now, consultId);
+      .run(sealConsultText(this.sealer, cleanReply), now, consultId);
     const updated = this.db
       .prepare("SELECT * FROM tea_consults WHERE consult_id = ?")
       .get(consultId) as unknown as ConsultRow;

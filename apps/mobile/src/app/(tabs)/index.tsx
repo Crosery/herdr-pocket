@@ -95,7 +95,7 @@ import { dismissCallMessage, startCall, useVoice } from "../../lib/voice";
 import { allAgents, findAgent, useLive, useSettings } from "../../lib/store";
 import { agentSpace, agentTitle, relTime } from "../../lib/format";
 import { computeComposerBarMetrics, computeV3TabBarMetrics, horizontalPad } from "../../lib/layoutMetrics";
-import { isMockServer } from "../../lib/mock";
+import { isMockServer } from "../../lib/mockFlag";
 import { pingNow } from "../../lib/relay";
 import { loadToken } from "../../lib/auth";
 import { canPickImages, pickImages, type Attachment } from "../../lib/attach";

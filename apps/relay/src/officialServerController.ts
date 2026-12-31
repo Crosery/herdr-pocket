@@ -51,6 +51,7 @@ import { OAuthStore } from "./oauthStore.ts";
 import type { Store } from "./store.ts";
 import { PrivacyTelemetryCollector } from "./privacyTelemetry.ts";
 import { PrivacyTelemetryStore } from "./telemetryPersistence.ts";
+import { SocialHandleDiscoveryService, type SocialHandleDiscoveryOptions } from "./socialHandleDiscovery.ts";
 import {
   OPAQUE_TENANT_DENIAL_MESSAGE,
   PLANE_BOUNDARY_MANIFEST,
@@ -89,6 +90,7 @@ export interface OfficialServerOptions {
   readonly telemetryRateLimitPerMin?: number;
   readonly telemetryRateWindowMs?: number;
   readonly maxConnectionsPerIp?: number;
+  readonly socialDiscovery?: SocialHandleDiscoveryOptions;
   readonly e2eeVault?: E2eeVaultOptions;
   readonly dirCacheTtlMs?: number;
   readonly tenantMaxBytesPerSec?: number;
@@ -151,6 +153,7 @@ export class OfficialServerController {
   readonly oauthDeviceBridge: OAuthDeviceBridge | null;
   readonly dirCache: DirectoryEtagRelayCache;
   readonly ipConnTracker: PerIpConnectionTracker;
+  readonly socialDiscovery: SocialHandleDiscoveryService;
 
   private readonly authenticateLegacy: OfficialServerControllerDeps["authenticateLegacy"];
   private readonly getClientIp: (req: IncomingMessage) => string;
@@ -220,6 +223,10 @@ export class OfficialServerController {
         })
       : null;
     this.dirCache = new DirectoryEtagRelayCache({ ttlMs: deps.dirCacheTtlMs });
+    this.socialDiscovery = new SocialHandleDiscoveryService(deps.db, {
+      now: this.now,
+      ...deps.socialDiscovery,
+    });
   }
 
   /** Automatically binds a host paired with an OAuth-minted pair code to its owning tenant. */
@@ -273,6 +280,15 @@ export class OfficialServerController {
 
     if (path.startsWith("/v1/files-fast/")) {
       return this.handleFastFiles(req, res, path, url);
+    }
+
+    if (path.startsWith("/v1/social/handle/")) {
+      const ctx = this.resolveTenantContext(req, url);
+      if (!ctx) {
+        sendJson(res, 401, { error: { code: "unauthorized", message: "authentication required" } });
+        return true;
+      }
+      return this.socialDiscovery.handleHttp(req, res, path, url, ctx, this.getClientIp(req));
     }
 
     return false;

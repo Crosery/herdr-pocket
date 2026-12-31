@@ -165,9 +165,14 @@ export interface WebRtcDirectServerOptions {
   onClose: (peer: DirectPeer) => void;
   chunkedPut: ChunkedPutManager;
   portalTickets: PortalFileTicketStore;
-  iceServers?: Array<{ urls: string }>;
-  relayStunUrls?: readonly string[];
+  iceServers?: Array<{ urls: string }>; relayStunUrls?: readonly string[]; iceUseIpv6?: boolean;
   log?: (level: "info" | "warn", kind: string, msg: string, data?: Record<string, unknown>) => void;
+}
+/** Native IPv6 ICE switch (defaults to `true` for zero-NAT direct savings; disable via option or `HERDR_WEBRTC_IPV6=0|false|off`). */
+export function resolveWebRtcUseIpv6(explicit?: boolean, env: NodeJS.ProcessEnv = process.env): boolean {
+  if (typeof explicit === "boolean") return explicit;
+  const raw = env.HERDR_WEBRTC_IPV6?.trim().toLowerCase();
+  return !(raw === "0" || raw === "false" || raw === "off" || raw === "no");
 }
 
 /** Splits an outbound JSON string into SCTP-safe chunks when large or multibyte-dense. */
@@ -228,7 +233,7 @@ function isAlwaysBlockedSdpCandidateIp(ip: string): boolean {
   if (!bare) return true;
   if (bare === "0.0.0.0" || bare === "::" || bare === "::0") return true;
   if (bare.startsWith("198.18.") || bare.startsWith("198.19.") || bare.startsWith("169.254.")) return true;
-  if (/^fe[89ab][0-9a-f]:/.test(bare)) return true;
+  if (/^f(?:e[89ab]|[cd][0-9a-f])[0-9a-f]:/.test(bare)) return true;
   return false;
 }
 
@@ -460,16 +465,14 @@ const CHANNEL_CLOSE_BUDGET_MS = HP_SCTP_RTO_INITIAL_S * 1_000 * 3;
 
 export class WebRtcDirectServer {
   private draining = new Set<() => void>();
-  private opts: WebRtcDirectServerOptions;
-  private relayStunUrls: string[] = [];
+  private opts: WebRtcDirectServerOptions; private iceUseIpv6: boolean; private relayStunUrls: string[] = [];
   private peers = new Map<string, ActivePeer>();
   private seq = 0;
   private sweeper: NodeJS.Timeout;
   private stopped = false;
 
   constructor(opts: WebRtcDirectServerOptions) {
-    this.opts = opts;
-    this.setRelayStunUrls(opts.relayStunUrls);
+    this.opts = opts; this.iceUseIpv6 = resolveWebRtcUseIpv6(opts.iceUseIpv6); this.setRelayStunUrls(opts.relayStunUrls);
     this.sweeper = setInterval(() => {
       const cutoff = Date.now() - PEER_IDLE_TIMEOUT_MS;
       for (const p of [...this.peers.values()]) if (p.lastActiveAt < cutoff) p.cleanup("idle timeout");
@@ -555,7 +558,7 @@ export class WebRtcDirectServer {
         return true;
       },
       iceUseIpv4: true,
-      iceUseIpv6: false,
+      iceUseIpv6: this.iceUseIpv6,
     });
 
     const summarizeSelectedPair = (): Record<string, unknown> | undefined => {
@@ -1604,6 +1607,12 @@ export class WebRtcDirectServer {
     try { dc.close(); } catch { finish(); }
   }
 
+  revokeDevice(deviceId: string): number {
+    if (!deviceId) return 0;
+    let closed = 0;
+    for (const p of [...this.peers.values()]) { if (p.deviceId === deviceId) { p.cleanup("device revoked"); closed += 1; } }
+    return closed;
+  }
   stop(): void {
     this.stopped = true;
     for (const finish of this.draining) finish();

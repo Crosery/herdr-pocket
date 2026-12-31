@@ -3,7 +3,7 @@ import { runMobileDeliverySignOutCleanups } from "./mobileDeliveryGuard";
 import { pairDevice, normalizeServer, revokeDevice, startLink, stopLink, RelayError } from "./relay";
 import { pairingMustRestartLink } from "./linkRestart";
 import { clearToken, loadToken, saveToken } from "./auth";
-import { isMockServer } from "./mock";
+import { isMockServer } from "./mockFlag";
 import { useSettings } from "./store";
 
 /** The phone's own model name, so several phones are tellable apart in the device list. */

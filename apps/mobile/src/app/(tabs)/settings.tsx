@@ -26,7 +26,7 @@ import { getActiveMobileThemePack, getAvailableMobileThemes, useExtensions } fro
 import { createRestoreSettings, restoreCopy, restoreRequest } from "../../lib/restoreSettings";
 import { call } from "../../lib/relay";
 import { signOut } from "../../lib/session";
-import { isMockServer } from "../../lib/mock";
+import { isMockServer } from "../../lib/mockFlag";
 import { loadAssistant, loadAssistantSettings, pushGlobalAppearanceSettings, setAssistantConfirm, setTeaHouseEnabled, useAssistant } from "../../lib/assistant";
 import { useAssistantConfig, useConfigWatch, VOICE_LABEL } from "../../lib/assistantConfig";
 import { formatMemorySettingsLine } from "../../lib/memoryMeshHelpers";

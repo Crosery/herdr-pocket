@@ -236,8 +236,14 @@ export const ProjectOverviewStrip = memo(function ProjectOverviewStrip({
 
 /** Shared modal drawer for creating, editing, switching, and removing collaboration bots. */
 export const ProjectBotDrawer = memo(function ProjectBotDrawer() {
-  const toast = useToast();
   const open = projectBotStore.use((s) => s.drawerOpen);
+  if (!open) return null;
+  return <ProjectBotDrawerBody />;
+});
+
+const ProjectBotDrawerBody = memo(function ProjectBotDrawerBody() {
+  const toast = useToast();
+  const open = true;
   const overview = projectBotStore.use((s) => s.overview);
   const selectedId = projectBotStore.use((s) => s.drawerProjectId);
   const itemsByProject = projectBotStore.use((s) => s.itemsByProject);

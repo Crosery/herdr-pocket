@@ -1,8 +1,9 @@
 export const MAX_WEBGL_POOL = 14;
+export const MAX_DESKTOP_ACTIVE_WEBGL_POOL = 2;
 export const MAX_MOBILE_WEBGL_POOL = 2;
 export const MAX_LINUX_WEBKIT_WEBGL_POOL = 2;
-export const MAX_IDLE_WARM_SLOTS = 3;
-export const IDLE_WARM_DECAY_MS = 15_000;
+export const MAX_IDLE_WARM_SLOTS = 1;
+export const IDLE_WARM_DECAY_MS = 3_000;
 const LINUX_WEBKIT_IDLE_DECAY_MS = 3_000;
 
 /**
@@ -49,6 +50,14 @@ export function resolveWebglPoolLimit(): number {
   return MAX_WEBGL_POOL;
 }
 
+/**
+ * Phase A memory-slimming ceiling for live desktop terminal WebGL2 contexts (`<= 2` active contexts
+ * across macOS, Windows, Linux, and Mobile) so background tabs release GPU VRAM promptly.
+ */
+export function resolveDesktopActiveWebglLimit(): number {
+  return Math.min(MAX_DESKTOP_ACTIVE_WEBGL_POOL, resolveWebglPoolLimit());
+}
+
 export function resolveIdleWarmWebglCap(activeCount: number, linuxWebKit = isLinuxWebKitUserAgent()): number {
   if (linuxWebKit || activeCount === 0) return 0;
   return Math.min(MAX_IDLE_WARM_SLOTS, Math.max(1, resolveWebglPoolLimit() - 1));
@@ -74,14 +83,14 @@ function cancelIdleDecay(key: symbol): void {
   }
 }
 
-function pruneExcessWarmSlots(): void {
+function pruneExcessWarmSlots(maxIdleOverride?: number): void {
   const inactive: WebglPoolEntry[] = [];
   let activeCount = 0;
   for (const entry of pool.values()) {
     if (entry.active) activeCount += 1;
     else inactive.push(entry);
   }
-  const maxIdle = resolveIdleWarmWebglCap(activeCount);
+  const maxIdle = maxIdleOverride !== undefined ? Math.max(0, Math.floor(maxIdleOverride)) : resolveIdleWarmWebglCap(activeCount);
   if (inactive.length <= maxIdle) return;
   inactive.sort((a, b) => a.lastTouched - b.lastTouched);
   const toEvict = inactive.slice(0, inactive.length - maxIdle);
@@ -97,11 +106,23 @@ export function getActiveWebglPoolCount(): number {
   return pool.size;
 }
 
+export interface AcquireWebglSlotOptions {
+  /** Optional tighter ceiling (e.g. `resolveDesktopActiveWebglLimit()` <= 2) for desktop VRAM slimming. */
+  maxSlots?: number;
+}
+
+export interface MarkWebglInactiveOptions {
+  /** Override idle warm slot cap on decay (pass `0` to release hidden tab VRAM completely). */
+  maxIdleSlots?: number;
+  /** Override decay delay in ms before pruning inactive slots. */
+  decayMs?: number;
+}
+
 /**
  * Acquires or reactivates a slot in the warm WebGL2 LRU pool.
- * Evicts at most one inactive LRU entry asynchronously so click-to-paint is never blocked by `addon.dispose()`.
+ * Evicts inactive LRU entries asynchronously on overflow so click-to-paint is never blocked by `addon.dispose()`.
  */
-export function acquireWebglSlot(key: symbol, evict: () => void): boolean {
+export function acquireWebglSlot(key: symbol, evict: () => void, options?: AcquireWebglSlotOptions): boolean {
   const existing = pool.get(key);
   if (existing) {
     existing.active = true;
@@ -111,8 +132,12 @@ export function acquireWebglSlot(key: symbol, evict: () => void): boolean {
     return true;
   }
 
-  const limit = resolveWebglPoolLimit();
-  if (pool.size >= limit) {
+  const baseLimit = resolveWebglPoolLimit();
+  const limit =
+    options?.maxSlots !== undefined && Number.isFinite(options.maxSlots)
+      ? Math.min(baseLimit, Math.max(1, Math.floor(options.maxSlots)))
+      : baseLimit;
+  while (pool.size >= limit) {
     let victim: WebglPoolEntry | null = null;
     for (const entry of pool.values()) {
       if (entry.active) continue;
@@ -161,19 +186,25 @@ export function acquireWebglSlot(key: symbol, evict: () => void): boolean {
   return true;
 }
 
-/** Marks a terminal's WebGL2 context as background-warm so switching back is an O(1) toggle. */
-export function markWebglSlotInactive(key: symbol): void {
+/** Marks a terminal's WebGL2 context as background-warm so switching back is fast while releasing hidden VRAM on decay. */
+export function markWebglSlotInactive(key: symbol, options?: MarkWebglInactiveOptions): void {
   const entry = pool.get(key);
   if (!entry) return;
   entry.active = false;
   entry.lastTouched = ++touchSeq;
   cancelIdleDecay(key);
-  const decayMs = isLinuxWebKitUserAgent() ? LINUX_WEBKIT_IDLE_DECAY_MS : IDLE_WARM_DECAY_MS;
+  const decayMs =
+    options?.decayMs !== undefined && Number.isFinite(options.decayMs)
+      ? Math.max(0, Math.floor(options.decayMs))
+      : isLinuxWebKitUserAgent()
+        ? LINUX_WEBKIT_IDLE_DECAY_MS
+        : IDLE_WARM_DECAY_MS;
+  const maxIdleOverride = options?.maxIdleSlots;
   const timer = setTimeout(() => {
     idleDecayTimers.delete(key);
     const cur = pool.get(key);
     if (!cur || cur.active) return;
-    pruneExcessWarmSlots();
+    pruneExcessWarmSlots(maxIdleOverride);
   }, decayMs);
   (timer as { unref?: () => void }).unref?.();
   idleDecayTimers.set(key, timer);

@@ -86,8 +86,14 @@ export const BotActivityPanel = memo(function BotActivityPanel() {
     void loadBotRooms({ includeDirect: true }).catch(() => {});
     void loadNeedsYouSnapshot().catch(() => {});
   }, [receipt]);
-  const toast = useToast();
   const open = botCollaborationStore.use((s) => s.panelOpen);
+  if (!open) return null;
+  return <BotActivityPanelBody />;
+});
+
+const BotActivityPanelBody = memo(function BotActivityPanelBody() {
+  const toast = useToast();
+  const open = true;
   const tab = botCollaborationStore.use((s) => s.panelTab);
   const panelBotId = botCollaborationStore.use((s) => s.panelBotId);
   const needsYou = botCollaborationStore.use((s) => s.needsYou);

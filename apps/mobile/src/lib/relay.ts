@@ -16,7 +16,7 @@ import {
   resetMobileUiStateSyncSession,
   setMobileUiStateSyncTransport,
 } from "./uiStateSync";
-import { isMockServer, mockLink, mockApi } from "./mock";
+import { createLazyMockLink, isMockServer } from "./mockFlag";
 import * as updateMod from "./update";
 import * as assistantMod from "./assistant";
 import { clearMobileAssistantAttachmentCache } from "./assistantAttachments";
@@ -313,7 +313,7 @@ async function rest<T>(server: string, path: string, init: RequestInit & { token
 
 /** `previousToken`: this phone's current token on the same relay, so the relay replaces that registration. */
 export async function pairDevice(server: string, code: string, name: string, platform: string, previousToken?: string): Promise<PairResponse> {
-  if (isMockServer(server)) return mockApi.pair(code, name, platform);
+  if (isMockServer(server)) return (await import("./mock")).mockApi.pair(code, name, platform);
   const normalizedPlatform = platform === "mobile" || platform === "web" || !platform ? resolveMobilePlatform({ platformOs: platform }) : platform;
   try {
     const r = await rest<PairResponse>(server, "/v1/pair", {
@@ -331,18 +331,18 @@ export async function pairDevice(server: string, code: string, name: string, pla
 
 /** An invite: without `kind` it lets in a phone or a computer alike. */
 export async function createPairCode(server: string, token: string, kind?: DeviceKind): Promise<PairCode> {
-  if (isMockServer(server)) return mockApi.createPairCode(kind);
+  if (isMockServer(server)) return (await import("./mock")).mockApi.createPairCode(kind);
   return rest<PairCode>(server, "/v1/pair/codes", { method: "POST", token, body: JSON.stringify(kind ? { kind } : {}) });
 }
 
 /** A device that showed a "join" QR and waits for this phone to let it in. */
 export async function getJoinRequest(server: string, token: string, id: string): Promise<JoinRequest> {
-  if (isMockServer(server)) return mockApi.joinRequest(id);
+  if (isMockServer(server)) return (await import("./mock")).mockApi.joinRequest(id);
   return rest<JoinRequest>(server, `/v1/join/${encodeURIComponent(id)}`, { token });
 }
 
 export async function answerJoinRequest(server: string, token: string, id: string, allow: boolean): Promise<Device | null> {
-  if (isMockServer(server)) return mockApi.answerJoin(id, allow);
+  if (isMockServer(server)) return (await import("./mock")).mockApi.answerJoin(id, allow);
   const r = await rest<{ device?: Device }>(server, `/v1/join/${encodeURIComponent(id)}/${allow ? "approve" : "deny"}`, { method: "POST", token });
   applog("info", "pair", `${allow ? "approved" : "denied"} a join request${r.device ? ` for "${r.device.name}"` : ""}`);
   return r.device ?? null;
@@ -434,7 +434,7 @@ export async function tokenStillValid(server: string, token: string): Promise<bo
 }
 
 export async function revokeDevice(server: string, token: string, id: string): Promise<void> {
-  if (isMockServer(server)) return mockApi.revoke(id);
+  if (isMockServer(server)) return (await import("./mock")).mockApi.revoke(id);
   await rest(server, `/v1/devices/${encodeURIComponent(id)}`, { method: "DELETE", token });
 }
 
@@ -891,9 +891,8 @@ class SocketLink implements Link {
         }
         updateMod.notifyReleaseAvailable(f.latestRelease || f.serverVersion);
         // Catch up on anything the assistant said, config, and settings immediately on welcome
-        // regardless of the active tab, so post-update onboarding and reminders fire on launch.
-        void assistantMod.loadAssistant();
-        void import("./assistant").then((m) => m.hydrateMobileAssistantOnWelcome?.()).catch(() => {});
+        // without duplicate `loadAssistant()` calls (hydrateMobileAssistantOnWelcome loads thread+config+settings once).
+        void import("./assistant").then((m) => { if (m.hydrateMobileAssistantOnWelcome) m.hydrateMobileAssistantOnWelcome?.(); else void assistantMod.loadAssistant(); }).catch(() => {});
         void import("./assistantWorkspace").then(m => m.invalidateAssistantWorkspace()).catch(() => {});
         onLinkBack();
         void import("./assistant").then((m) => m.notifyTeaReconnect?.()).catch(() => {});
@@ -1760,10 +1759,9 @@ export function currentLinkLifetime() {
 export function startLink(server: string, token: string) {
   stopLink();
   currentServerUrl = server; currentAuthToken = token; setMobileSessionEventsCacheScope(server); setFullFileReadViewerScope(buildFullFileReadViewerScope(server, token, useSettings.getState().deviceId));
-  current = isMockServer(server) ? mockLink() : new SocketLink(server, token);
+  current = isMockServer(server) ? createLazyMockLink(() => import("./mock").then((m) => m.mockLink())) : new SocketLink(server, token);
   if (isMockServer(server)) {
-    void assistantMod.loadAssistant();
-    void import("./assistant").then((m) => m.hydrateMobileAssistantOnWelcome?.()).catch(() => {});
+    void import("./assistant").then((m) => { if (m.hydrateMobileAssistantOnWelcome) m.hydrateMobileAssistantOnWelcome?.(); else void assistantMod.loadAssistant(); }).catch(() => {});
     void import("./mockConfig").then((m) => applyMobileLifecycleState(m.mockConfig.lifecycle())).catch(() => {});
   }
 }

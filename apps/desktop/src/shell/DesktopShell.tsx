@@ -2,7 +2,7 @@ import { canInterruptFocused } from "../lib/interactionScope";
 import { isAgentHiddenBySpaceClose, resolveDesktopAgentSpace, resolveSpawnSpaceTarget, spaceCloseStore } from "./spaceCloseState";
 import { shouldDesktopShellYieldKeyToMonaco } from "../lib/monacoSetup";
 import { installPlainCopyGuard } from "../lib/plainCopyGuard";
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   ArrowDown,
   ArrowLeft,
@@ -55,10 +55,12 @@ import {
   restoreCacheStore,
 } from "../components/SessionRecoveryModal";
 import { PocketDroplet } from "../components/PocketDroplet";
-import { AddDeviceModal } from "../views/DevicesView";
+const AddDeviceModal = lazy(() => import("../views/DevicesView").then((m) => ({ default: m.AddDeviceModal })));
 import { reconcileHostSpacesWithOptimistic, registerOptimisticSpaceCreate } from "../lib/optimisticSpaceState";
 import { CreateAgentModal } from "../views/AgentsView";
-import { SettingsFrame, SETTINGS_ITEMS } from "../views/settings/SettingsFrame";
+import { buildSettingsNavGroups } from "../views/settings/settingsGroups";
+const SettingsFrame = lazy(() => import("../views/settings/SettingsFrame").then((m) => ({ default: m.SettingsFrame })));
+const SETTINGS_ITEMS = buildSettingsNavGroups().flatMap((g) => g.items);
 import { openInteractiveTutorialReplay } from "../components/TutorialSandboxStage";
 import { useClientConfig, clientConfigStore } from "../lib/config";
 import { overlayStore, useToast } from "../components/PocketUI";
@@ -131,7 +133,7 @@ import { computeWorkspaceTopology, getAgentPlacement } from "./sidebarTopology";
 import { flushHostNow, pullHostDocNow, registerPendingSplitPlacement, registerPendingTabPlacement, syncHostNow, useHerdrDocSync } from "./herdrDocSync";
 import { ModifierChordHud } from "./ModifierChordHud";
 import { Palette, type PaletteItem } from "./Palette";
-import { ShortcutHelpModal } from "./ShortcutHelpModal";
+const ShortcutHelpModal = lazy(() => import("./ShortcutHelpModal").then((m) => ({ default: m.ShortcutHelpModal })));
 import { ShellSidebar } from "./ShellSidebar";
 import { PureAssistantStage } from "../components/PureAssistantStage";
 import { StandaloneTasksStage } from "../components/StandaloneTasksStage";
@@ -2544,10 +2546,10 @@ export const DesktopShell = memo(function DesktopShell({
       <SessionRecoveryModal />
       <ModifierChordHud />
       <PocketDroplet />
-      {helpOpen ? <ShortcutHelpModal open={helpOpen} onOpenChange={setHelpOpen} /> : null}
-      <SettingsFrame onPairPhone={onPairPhone} onConnectRelay={onConnectRelay} onAddComputer={handleOpenAddComputer} onReopenGuide={handleReopenGuideFromSettings} />
+      {helpOpen ? <Suspense fallback={null}><ShortcutHelpModal open={helpOpen} onOpenChange={setHelpOpen} /></Suspense> : null}
+      <Suspense fallback={null}><SettingsFrame onPairPhone={onPairPhone} onConnectRelay={onConnectRelay} onAddComputer={handleOpenAddComputer} onReopenGuide={handleReopenGuideFromSettings} /></Suspense>
       {create !== null ? <DesktopCreateAgentHost create={create} onClose={handleCloseCreate} /> : null}
-      {addComputer ? <AddDeviceModal open={addComputer} onOpenChange={setAddComputer} /> : null}
+      {addComputer ? <Suspense fallback={null}><AddDeviceModal open={addComputer} onOpenChange={setAddComputer} /></Suspense> : null}
     </div>
   );
 });

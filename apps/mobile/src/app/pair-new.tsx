@@ -10,7 +10,6 @@ import { useMutation } from "@tanstack/react-query";
 import type { Device, PairCode } from "@herdr-pocket/protocol";
 import { createPairCode } from "../lib/relay";
 import { loadToken } from "../lib/auth";
-import { mockApi } from "../lib/mock";
 import { friendlyError, signOut } from "../lib/session";
 import {
   REAL_INVITE_SCAN_CAPTION,
@@ -85,7 +84,7 @@ export default function InviteScreen() {
     if (simBusy) return;
     setSimBusy(true);
     try {
-      const added = await mockApi.simulateDemoDeviceJoin();
+      const added = await (await import("../lib/mock")).mockApi.simulateDemoDeviceJoin();
       setSimJoined(added);
     } finally {
       setSimBusy(false);

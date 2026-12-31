@@ -2,6 +2,7 @@ import "../lib/cryptoPolyfill";
 import { BrowserLinkBoundary } from "../components/BrowserLinkBoundary";
 import { memo, useEffect, useMemo, type ComponentProps } from "react";
 import { Platform, View } from "react-native";
+import { enableFreeze } from "react-native-screens";
 import Constants from "expo-constants";
 import * as Linking from "expo-linking";
 import { Stack, usePathname, useSegments, type ErrorBoundaryProps } from "expo-router";
@@ -9,6 +10,7 @@ import { parseTeaInviteLink } from "@herdr-pocket/protocol";
 import { StatusBar } from "expo-status-bar";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as SplashScreen from "expo-splash-screen";
+import * as Font from "expo-font";
 import { useFonts } from "expo-font";
 import { Nunito_400Regular, Nunito_600SemiBold, Nunito_700Bold } from "@expo-google-fonts/nunito";
 import { ZCOOLKuaiLe_400Regular } from "@expo-google-fonts/zcool-kuaile";
@@ -16,8 +18,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ThemeRoot, usePalette } from "../theme/theme";
 import { useAppToast, useSettings } from "../lib/store";
 import { loadToken } from "../lib/auth";
+import { MOBILE_QUERY_STALE_TIME_MS, initMobileColdStart, scheduleDeferredMobileFonts } from "../lib/mobileColdStart";
 import { startLink, stopLink } from "../lib/relay";
-import { isMockServer } from "../lib/mock";
+import { isMockServer } from "../lib/mockFlag";
 import { applog, startAppLog } from "../lib/applog";
 import { installMobileUnhandledRejectionTelemetry, reportMobileErrorBoundary } from "../lib/mobileRuntimeTelemetry";
 import { registerMobileExpoConstants } from "../lib/mobileTelemetryMeta";
@@ -37,11 +40,15 @@ import { syncNativeVoice } from "../lib/voice";
 import { ensureMobileQueueWatcher } from "../lib/chatQueue";
 import { useMobileRouterBridge, useMobileRouterReady } from "../lib/routerReadiness";
 
-SplashScreen.preventAutoHideAsync().catch(() => undefined);
+initMobileColdStart({
+  enableFreeze,
+  preventSplashAutoHide: () => SplashScreen.preventAutoHideAsync(),
+  loadToken,
+});
 registerMobileExpoConstants(Constants);
 
 const queryClient = new QueryClient({
-  defaultOptions: { queries: { retry: 1, staleTime: 2_000, refetchOnWindowFocus: false } },
+  defaultOptions: { queries: { retry: 1, staleTime: MOBILE_QUERY_STALE_TIME_MS, refetchOnWindowFocus: false } },
 });
 
 const mobilePageTracker = createMobilePageTracker((kind, msg, data) => {
@@ -129,7 +136,6 @@ function useGlobalTeaInviteDeepLinks() {
 /** Isolated side-effect controller so route/alert/relay store changes never re-render the root Stack. */
 const RootServices = memo(function RootServices() {
   useMobileRouterBridge();
-  useRelayLink();
   useRoutePageTelemetry();
   useGlobalTeaInviteDeepLinks();
   useAlertSync();
@@ -234,18 +240,30 @@ export function ErrorBoundary({ error, retry }: ErrorBoundaryProps) {
 }
 
 export default function RootLayout() {
-  const [loaded, error] = useFonts({
+  // Primary UI font loads asynchronously without blocking Frame 0 (`return null`).
+  useFonts({
     Nunito_400Regular,
     Nunito_600SemiBold,
     Nunito_700Bold,
-    ZCOOLKuaiLe_400Regular,
-    [fonts.mono]: require("../../assets/fonts/MapleMono-Regular.ttf"),
-    [fonts.monoBold]: require("../../assets/fonts/MapleMono-Bold.ttf"),
-    [fonts.monoSymbols]: require("../../assets/fonts/PocketTermSymbols.ttf"),
   });
+  // Start token read + Relay WebSocket immediately once settings hydrate, before Stack mounts.
+  useRelayLink();
   const hydrated = useSettings((s) => s.hydrated);
-  // Neither goes back once true, so this stays true once reached.
-  const ready = (loaded || !!error) && hydrated;
+  const ready = hydrated;
+
+  // Defer decorative & terminal fonts (ZCOOLKuaiLe ~1.4MB + MapleMono/Symbols) until after first paint.
+  useEffect(
+    () =>
+      scheduleDeferredMobileFonts(() =>
+        Font.loadAsync({
+          ZCOOLKuaiLe_400Regular,
+          [fonts.mono]: require("../../assets/fonts/MapleMono-Regular.ttf"),
+          [fonts.monoBold]: require("../../assets/fonts/MapleMono-Bold.ttf"),
+          [fonts.monoSymbols]: require("../../assets/fonts/PocketTermSymbols.ttf"),
+        }),
+      ),
+    [],
+  );
 
   // The phone's own log goes to the relay every minute and when the app is put away.
   useEffect(() => {

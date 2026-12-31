@@ -10,7 +10,7 @@ import { PocketButton } from "../components/pocket";
 import { usePalette } from "../theme/theme";
 import { radius, space } from "../theme/tokens";
 import { useAssistant } from "../lib/assistant";
-import { isMockServer } from "../lib/mock";
+import { isMockServer } from "../lib/mockFlag";
 import { markScannedInvite } from "../lib/session";
 import { useSettings } from "../lib/store";
 import { useTeaHouse } from "../lib/teaHouse";

@@ -33,7 +33,7 @@ import { loadAssistant, loadAssistantSettings, pushGlobalAppearanceSettings, set
 import { getAvailableMobileThemes, useExtensions } from "../../lib/extensions";
 import { findPendingPluginRepairCta, type MobilePluginConfigWithReuse } from "../../lib/mobilePluginZeroBurdenHelper";
 import type { PhoneSetting } from "../../lib/phoneSettings";
-import { isMockServer } from "../../lib/mock";
+import { isMockServer } from "../../lib/mockFlag";
 import { resolveAssistantDisplayName } from "../../lib/mobileCompanion";
 import { classifyMobileServerMode } from "../../lib/mobileUiHelpers";
 import { call, pingNow } from "../../lib/relay";

@@ -1,5 +1,6 @@
 import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { display, window } from '@kit.ArkUI';
+import { webview } from '@kit.ArkWeb';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { PocketHarmonyBridge } from '../bridge/PocketHarmonyBridge';
 
@@ -59,6 +60,12 @@ export default class EntryAbility extends UIAbility {
   }
 
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
+    try {
+      // Pre-warm the ArkWeb engine as early as possible during cold launch to cut first-frame latency.
+      webview.WebviewController.initializeWebEngine();
+    } catch (_err) {
+      // ignore web engine prewarm errors on older runtimes
+    }
     const isDark: boolean = this.context.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
     AppStorage.setOrCreate<boolean>(POCKET_IS_DARK_KEY, isDark);
     const bridge: PocketHarmonyBridge = PocketHarmonyBridge.getInstance();

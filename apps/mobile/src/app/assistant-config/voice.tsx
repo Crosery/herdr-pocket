@@ -17,7 +17,7 @@ import { Row } from "../../components/rows";
 import { Chip, Chips, ConfigSnackbar, ConfirmDialog, Field, Input, KeyField, LoadState, SaveBar, useLeaveGuard, WarningCard } from "../../components/configParts";
 import { changeConfig, flash, loadConfig, loadVoices, useAssistantConfig, useConfigWatch, VOICE_LABEL } from "../../lib/assistantConfig";
 import { useSettings } from "../../lib/store";
-import { isMockServer } from "../../lib/mock";
+import { isMockServer } from "../../lib/mockFlag";
 import { isVoiceprintLegacy, voiceprintSupported } from "../../lib/voice";
 import { useMobileVoiceModelDownload } from "../../lib/voiceModelDownload";
 import { usePalette } from "../../theme/theme";

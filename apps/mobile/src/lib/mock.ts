@@ -90,9 +90,8 @@ import {
 import { useLive, useSettings } from "./store";
 import type { Link } from "./relay";
 
-export function isMockServer(server: string | null | undefined): boolean {
-  return Boolean(server && server.startsWith("mock://"));
-}
+import { isMockServer } from "./mockFlag";
+export { isMockServer };
 
 /**
  * `mock://perf`: the demo at a heavy user's size, for checking scrolling and theme changes on a

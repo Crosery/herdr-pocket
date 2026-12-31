@@ -263,6 +263,8 @@ export default function TabsLayout() {
   const screenOptions = useMemo(
     () => ({
       headerShown: false,
+      lazy: true,
+      freezeOnBlur: true,
       tabBarHideOnKeyboard: Platform.OS === "android",
       tabBarButton: renderTabButton,
       tabBarActiveTintColor: p.accentText,

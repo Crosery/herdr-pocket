@@ -681,6 +681,27 @@ export class DirectServer {
     peer.send({ type: "welcome", device: this.opts.hostId() });
   }
 
+  /** Immediately revokes all pending tickets and forcibly disconnects all active direct sockets for `deviceId`. */
+  revokeDevice(deviceId: string): number {
+    if (!deviceId) return 0;
+    let revoked = 0;
+    for (const [token, ticket] of [...this.tickets.entries()]) {
+      if (ticket.deviceId === deviceId) {
+        this.tickets.delete(token);
+        revoked += 1;
+      }
+    }
+    for (const [ws, peer] of [...this.peers.entries()]) {
+      if (peer.deviceId !== deviceId) continue;
+      this.peers.delete(ws);
+      revoked += 1;
+      try { ws.close(4001, "device revoked"); } catch { /* ignore */ }
+      try { ws.terminate(); } catch { /* ignore */ }
+      this.opts.onClose(peer);
+    }
+    return revoked;
+  }
+
   stop(): void {
     this.netbirdProbe.dispose();
     this.removeLocalBootstrap();

@@ -7,8 +7,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
+/// Phase A memory-slimming cap: keep at most 3 warm standby shells (trimmed from 10 -> 3)
+/// and expire idle standby shells after 5 minutes to minimize background process overhead.
 pub const WARM_POOL_TARGET: usize = 3;
-pub const WARM_POOL_MAX_AGE: Duration = Duration::from_secs(600);
+pub const WARM_POOL_MAX_AGE: Duration = Duration::from_secs(300);
 pub const STANDBY_LABEL_KEY: &str = "pocket.standby";
 pub const STANDBY_LABEL_VAL: &str = "1";
 

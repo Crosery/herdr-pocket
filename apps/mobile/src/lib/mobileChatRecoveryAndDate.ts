@@ -18,7 +18,7 @@ import { loadToken } from "./auth";
 import { assistantRequest, buildMobileAssistantSourceDeviceHint, useAssistant } from "./assistant";
 import * as assistantConfigMod from "./assistantConfig";
 import type { Row } from "./chatFold";
-import { isMockServer, mockAssistant } from "./mock";
+import { isMockServer } from "./mockFlag";
 import {
   createMobileBotRoomMessageRequestId,
   isMobileBotRoomStopped,
@@ -629,7 +629,7 @@ export async function retryMainAssistantTurn(opts: {
   if (!server) return { ok: false, message: "还没连上服务器" };
   const sourceDevice = buildMobileAssistantSourceDeviceHint();
   if (isMockServer(server)) {
-    mockAssistant.say(prompt, sourceDevice);
+    (await import("./mock")).mockAssistant.say(prompt, sourceDevice);
     return { ok: true };
   }
   const saveHash = `mretry:${targetId}:${++mainRetryNonce}`;

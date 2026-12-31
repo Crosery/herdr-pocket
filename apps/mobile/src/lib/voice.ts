@@ -9,7 +9,7 @@ import { create } from "zustand";
 import { PocketNative } from "../../modules/pocket-native";
 import { useSettings, VOICEPRINT_MODEL_VERSION } from "./store";
 import { loadToken } from "./auth";
-import { isMockServer, mockAssistant } from "./mock";
+import { isMockServer } from "./mockFlag";
 import { applog, uploadAppLog } from "./applog";
 import { type CallLine, numTurn, shouldWaitForAnswer, upsertCallLine } from "./voiceOrder";
 
@@ -477,7 +477,7 @@ function startDemoCall() {
       }
       if (line.notice) {
         t += 2500;
-        at(t, () => mockAssistant.notice("done"));
+        at(t, () => { void import("./mock").then((m) => m.mockAssistant.notice("done")); });
         t += 600;
       }
       at(t, () => {

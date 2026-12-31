@@ -4,7 +4,7 @@ import {
   type WorkspaceDocument, type WorkspacePage, type WorkspaceReceipt, type WorkspaceState,
 } from "@herdr-pocket/protocol";
 import { useSettings } from "./store";
-import { isMockServer } from "./mock";
+import { isMockServer } from "./mockFlag";
 import { assistantRequest } from "./assistant";
 import {
   WorkspaceMutationError,

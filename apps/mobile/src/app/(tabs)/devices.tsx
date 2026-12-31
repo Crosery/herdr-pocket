@@ -33,7 +33,7 @@ import { loadToken } from "../../lib/auth";
 import * as relayMod from "../../lib/relay";
 const { call, revokeDevice } = relayMod;
 import { mobileLinkPriority } from "../../lib/mobileLinkPriority";
-import { isMockServer } from "../../lib/mock";
+import { isMockServer } from "../../lib/mockFlag";
 import { friendlyError, signOut } from "../../lib/session";
 import { relTime } from "../../lib/format";
 import {

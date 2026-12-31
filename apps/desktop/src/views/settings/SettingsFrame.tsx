@@ -12,7 +12,7 @@ import {
   useToast,
 } from "../../components/PocketUI";
 import { openInteractiveTutorialReplay } from "../../components/TutorialSandboxStage";
-import { VoiceInputSetup } from "../../components/VoiceInput";
+const VoiceInputSetup = lazy(() => import("../../components/VoiceInput").then((m) => ({ default: m.VoiceInputSetup })));
 import { WorkspaceImportModal } from "../../components/WorkspaceImportModal";
 import { appVersion, detectPlatform, isH5Web } from "../../lib/bridge";
 import { native } from "../../lib/native";
@@ -22,18 +22,19 @@ import { PANE_FIND_EVENT, restoreSavedFocus, type PaneFindEventDetail } from "..
 import { isDesktopUpdateBadgeVisible, updateStore } from "../../lib/updates";
 import { closeSettingsFrame, openSettingsFrame, shellStore, type FrameSection } from "../../shell/shellStore";
 import { AboutPane, BrowserPane, NotificationsPane, PerformancePane, UpdatesPane } from "./Panes";
-import { PluginsPane, prewarmPluginsPaneStatus, type MarketplaceTab } from "./PluginsPane";
+import type { MarketplaceTab } from "./PluginsPane";
 import { KeyboardPane, LookPane, MachinesPane, PrivacyPane } from "./FramePanes";
-import { LogsPane } from "./LogsPane";
-import { QuotasPane } from "./QuotasPane";
-import { ExperimentalPane } from "./ExperimentalPane";
 import { PaneTitle } from "./rows";
 import { buildSettingsNavGroups, filterSettingsNavGroups, type SettingsNavItem } from "./settingsGroups";
 import type { AssistantTab } from "./AssistantSettings";
 import "../../styles/settings-frame.css";
 
-// The model settings are the heaviest pane: loaded on first visit.
+// Heavy secondary settings panes load lazily on first visit to keep cold-start bundle & memory lean.
 const AssistantSettings = lazy(() => import("./AssistantSettings").then((m) => ({ default: m.AssistantSettings })));
+const PluginsPane = lazy(() => import("./PluginsPane").then((m) => ({ default: m.PluginsPane })));
+const QuotasPane = lazy(() => import("./QuotasPane").then((m) => ({ default: m.QuotasPane })));
+const LogsPane = lazy(() => import("./LogsPane").then((m) => ({ default: m.LogsPane })));
+const ExperimentalPane = lazy(() => import("./ExperimentalPane").then((m) => ({ default: m.ExperimentalPane })));
 
 export interface SettingsFrameProps {
   onPairPhone: () => void;
@@ -92,7 +93,7 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
   // clicking `扩展市场` renders instantaneously with zero badge pop-in or layout flash.
   useEffect(() => {
     if (!open) { setNavQuery(""); setNarrowView("detail"); return; }
-    void prewarmPluginsPaneStatus();
+    void import("./PluginsPane").then((m) => m.prewarmPluginsPaneStatus()).catch(() => {});
     overlayStore.set((p) => ({ open: p.open + 1 }));
     return () => overlayStore.set((p) => ({ open: Math.max(0, p.open - 1) }));
   }, [open]);
@@ -406,7 +407,9 @@ export function SettingsFrame({ onPairPhone, onConnectRelay, onAddComputer, onRe
             </div>
             <div className="sf-body tinted" ref={bodyRef} role="region" aria-label={title} tabIndex={-1}>
               <div key={section ?? "empty"} className="sf-page sf-page-enter">
-                {pane}
+                <Suspense fallback={<div className="faint">正在打开…</div>}>
+                  {pane}
+                </Suspense>
               </div>
             </div>
           </div>

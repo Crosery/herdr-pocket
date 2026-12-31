@@ -54,6 +54,7 @@ export interface HostDirectP2pStack {
   issueUdpOffer(deviceId: string, ticket: string, key: Buffer, expiresAt: number): DirectUdpPunchOffer | undefined;
   handleUdpPunch(deviceId: string, params: DirectUdpPunchParams): Promise<DirectUdpPunchResult>;
   getBridgeBufferedBytes(localTcpPort: number): number | undefined;
+  revokeDevice(deviceId: string): number;
 }
 interface UdpInflightEntry {
   chunk: Buffer;
@@ -595,6 +596,18 @@ export class UdpDirectServer {
     this.byToken.delete(state.sessionToken); this.bySid.delete(state.sessionIdHex);
   }
 
+  /** Immediately tears down all active and pending UDP direct sessions owned by `deviceId`. */
+  revokeDevice(deviceId: string): number {
+    if (!deviceId) return 0;
+    let count = 0;
+    for (const s of [...this.byToken.values()]) {
+      if (s.deviceId !== deviceId) continue;
+      this.destroySession(s);
+      count += 1;
+    }
+    return count;
+  }
+
   async stop(): Promise<void> {
     this.stopped = true;
     this.startSeq += 1;
@@ -646,5 +659,6 @@ export function createHostDirectP2pStack(opts: { getDirectTcpPort: () => number 
     issueUdpOffer(deviceId, ticket, key, expiresAt) { return udp.issueOffer(deviceId, ticket, key, expiresAt); },
     handleUdpPunch(deviceId, params) { return udp.handlePunchRpc(deviceId, params); },
     getBridgeBufferedBytes(localTcpPort: number) { return udp.getBridgeBufferedBytes(localTcpPort); },
+    revokeDevice(deviceId: string) { return udp.revokeDevice(deviceId); },
   };
 }

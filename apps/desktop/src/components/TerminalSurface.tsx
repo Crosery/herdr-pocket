@@ -148,6 +148,7 @@ import {
   isLinuxWebKitUserAgent,
   markWebglSlotInactive,
   releaseWebglSlot,
+  resolveDesktopActiveWebglLimit,
 } from "../lib/terminalWebglPool";
 import {
   clearTerminalTextureAtlasSafe,
@@ -2161,7 +2162,7 @@ export function TerminalSurface({
       replay.release();
       stayOnDom = false;
       if (!webglRef.current) return;
-      markWebglSlotInactive(poolKey);
+      markWebglSlotInactive(poolKey, { maxIdleSlots: 0 });
     };
     const touchWarmWebgl = () => {
       if (!alive || termRef.current !== term || !activeRef.current || !webglRef.current) return;
@@ -2169,7 +2170,7 @@ export function TerminalSurface({
         detachWebgl();
         return;
       }
-      if (getWebglAddonContext(webglRef.current)?.isContextLost?.() || !acquireWebglSlot(poolKey, disposeWebglAddon)) {
+      if (getWebglAddonContext(webglRef.current)?.isContextLost?.() || !acquireWebglSlot(poolKey, disposeWebglAddon, { maxSlots: resolveDesktopActiveWebglLimit() })) {
         releaseWebglSlot(poolKey);
         disposeWebglAddon();
       }
@@ -2185,7 +2186,7 @@ export function TerminalSurface({
         return;
       }
       if (stayOnDom || replay.pending || !canPromoteTerminal(term, hostEl)) return;
-      if (!acquireWebglSlot(poolKey, disposeWebglAddon)) {
+      if (!acquireWebglSlot(poolKey, disposeWebglAddon, { maxSlots: resolveDesktopActiveWebglLimit() })) {
         if (webglRef.current) disposeWebglAddon();
         return;
       }

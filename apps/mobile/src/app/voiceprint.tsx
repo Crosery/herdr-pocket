@@ -17,7 +17,7 @@ import { Row, RowDivider as Divider, Toggle } from "../components/rows";
 import { Chip, Chips, ConfigSnackbar, ConfirmDialog, Field, Pill } from "../components/configParts";
 import { applog, uploadAppLog } from "../lib/applog";
 import { useSettings } from "../lib/store";
-import { isMockServer } from "../lib/mock";
+import { isMockServer } from "../lib/mockFlag";
 import { isVoiceprintLegacy, micAllowed, syncNativeVoice, useVoice, VOICEPRINT_MODEL_VERSION } from "../lib/voice";
 import {
   cancelMobileVoiceModelDownload,

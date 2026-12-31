@@ -12,7 +12,7 @@ import { completePairing, defaultDeviceName, friendlyError, takeScannedInvite } 
 import { resolvePairSuccessPresentation } from "../lib/mobilePairingMode";
 import { mobileRouter as router, tryImperativeRouterCall } from "../lib/routerReadiness";
 import { normalizeServer } from "../lib/relay";
-import { isMockServer } from "../lib/mock";
+import { isMockServer } from "../lib/mockFlag";
 import { useSettings } from "../lib/store";
 
 const bare = (url: string) => url.replace(/^https?:\/\//i, "");

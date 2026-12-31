@@ -9,7 +9,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import { useLive, useSettings } from "../lib/store";
 import { loadToken } from "../lib/auth";
-import { isMockServer } from "../lib/mock";
+import { isMockServer } from "../lib/mockFlag";
 import { persistTutorialStatus } from "../lib/relay";
 import {
   activateWalkthrough,

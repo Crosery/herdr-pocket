@@ -3276,36 +3276,29 @@ export class Relay {
     if (req.method === "GET" && path === "/v1/assistant/acp/harnesses") {
       const parsedUrl = new URL(req.url ?? "/", "http://relay");
       const refresh = parsedUrl.searchParams.get("refresh") === "1";
+      const reqDevId = parsedUrl.searchParams.get("deviceId")?.trim();
+      if (reqDevId && !this.tenantGuard.canAccessDevice(auth, reqDevId)) { sendError(res, 403, "forbidden", OPAQUE_TENANT_DENIAL_MESSAGE); return; }
       const payload = await resolveRelayAcpHarnesses({
-        requestedDeviceId: parsedUrl.searchParams.get("deviceId")?.trim(),
-        configuredDeviceId: this.eff.acp.deviceId,
-        preferredHarness: this.eff.acp.harness,
-        refresh,
-        onlineHosts: this.devices().filter((d) => d.kind === "host" && d.online),
-        cache: this.lastAcpHarnessesByDevice,
-        emptyProbeAt: this.acpHarnessEmptyProbeAt,
-        inFlight: this.acpHarnessesRouteInFlight,
-        fetchFromHost: (id) => this.callHost(id, "acp.harnesses", { refresh }, ACP_DISCOVERY_HTTP_TIMEOUT_MS),
+        requestedDeviceId: reqDevId, configuredDeviceId: this.eff.acp.deviceId, preferredHarness: this.eff.acp.harness, refresh,
+        onlineHosts: this.devices(auth === "admin" ? undefined : auth).filter((d) => d.kind === "host" && d.online),
+        cache: this.lastAcpHarnessesByDevice, emptyProbeAt: this.acpHarnessEmptyProbeAt, inFlight: this.acpHarnessesRouteInFlight,
+        fetchFromHost: (id) => this.tenantGuard.canAccessDevice(auth, id) ? this.callHost(id, "acp.harnesses", { refresh }, ACP_DISCOVERY_HTTP_TIMEOUT_MS) : Promise.reject(new Error(OPAQUE_TENANT_DENIAL_MESSAGE)),
       });
-      sendJson(res, 200, payload);
-      return;
+      sendJson(res, 200, payload); return;
     }
     if (req.method === "GET" && path === "/v1/assistant/acp/models") {
       const parsedUrl = new URL(req.url ?? "/", "http://relay");
       const harness = parsedUrl.searchParams.get("harness")?.trim() || this.eff.acp.harness || "omp";
       const refresh = parsedUrl.searchParams.get("refresh") === "1";
+      const reqDevId = parsedUrl.searchParams.get("deviceId")?.trim();
+      if (reqDevId && !this.tenantGuard.canAccessDevice(auth, reqDevId)) { sendError(res, 403, "forbidden", OPAQUE_TENANT_DENIAL_MESSAGE); return; }
       const payload = await resolveRelayAcpModels({
-        requestedDeviceId: parsedUrl.searchParams.get("deviceId")?.trim(),
-        configuredDeviceId: this.eff.acp.deviceId,
-        harness,
-        refresh,
-        onlineHosts: this.devices().filter((d) => d.kind === "host" && d.online),
-        cache: this.lastAcpHarnessesByDevice,
-        inFlight: this.acpModelsRouteInFlight,
-        fetchFromHost: (id) => this.callHost(id, "acp.models", { harness, refresh }, ACP_DISCOVERY_HTTP_TIMEOUT_MS),
+        requestedDeviceId: reqDevId, configuredDeviceId: this.eff.acp.deviceId, harness, refresh,
+        onlineHosts: this.devices(auth === "admin" ? undefined : auth).filter((d) => d.kind === "host" && d.online),
+        cache: this.lastAcpHarnessesByDevice, inFlight: this.acpModelsRouteInFlight,
+        fetchFromHost: (id) => this.tenantGuard.canAccessDevice(auth, id) ? this.callHost(id, "acp.models", { harness, refresh }, ACP_DISCOVERY_HTTP_TIMEOUT_MS) : Promise.reject(new Error(OPAQUE_TENANT_DENIAL_MESSAGE)),
       });
-      sendJson(res, 200, payload);
-      return;
+      sendJson(res, 200, payload); return;
     }
     if (req.method === "POST" && path === "/v1/assistant/onboarding/apply") {
       const body = (await readJson(req, 64 * 1024)) ?? {};
@@ -6332,16 +6325,21 @@ export class Relay {
       fail({ code: "bad_request", message: "cannot call yourself through the relay" });
       return;
     }
-    if (!this.tenantGuard.canAccessDevice(caller.device, frame.to)) { fail({ code: "forbidden", message: OPAQUE_TENANT_DENIAL_MESSAGE }); return; }
-    if (this.viewerConns.has(frame.to)) {
-      fail({ code: "forbidden", message: "只能调用电脑端（host）" });
-      return;
+    if (!this.tenantGuard.canAccessDevice(caller.device, frame.to)) {
+      const err: RpcError = { code: "forbidden", message: OPAQUE_TENANT_DENIAL_MESSAGE };
+      this.rpcEvent({ method: frame.method, from: caller.device.id, target: frame.to, params: frame.params, t0: Date.now() }, err);
+      fail(err); return;
     }
+    if (this.viewerConns.has(frame.to)) { fail({ code: "forbidden", message: "只能调用电脑端（host）" }); return; }
     const target = this.hostConns.get(frame.to);
     if (!target) {
       this.rpcEvent({ method: frame.method, from: caller.device.id, target: frame.to, params: frame.params, t0: Date.now() }, { code: "offline", message: "这台电脑现在不在线" });
-      fail({ code: "offline", message: "这台电脑现在不在线" });
-      return;
+      fail({ code: "offline", message: "这台电脑现在不在线" }); return;
+    }
+    if (!this.tenantGuard.canAccessDevice(caller.device, target.device.id)) {
+      const err: RpcError = { code: "forbidden", message: OPAQUE_TENANT_DENIAL_MESSAGE };
+      this.rpcEvent({ method: frame.method, from: caller.device.id, target: target.device.id, params: frame.params, t0: Date.now() }, err);
+      fail(err); return;
     }
     if (target.device.kind !== "host") {
       fail({ code: "forbidden", message: "只能调用电脑端（host）" });

@@ -9,7 +9,7 @@ import { create } from "zustand";
 import { PocketNative } from "../../modules/pocket-native";
 import { useSettings } from "./store";
 import { loadToken } from "./auth";
-import { isMockServer } from "./mock";
+import { isMockServer } from "./mockFlag";
 
 export const alertsSupported = !!PocketNative;
 

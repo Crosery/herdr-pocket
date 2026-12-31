@@ -91,6 +91,23 @@ export default defineConfig(({ mode }) => {
             if (norm.includes("/node_modules/monaco-editor/")) {
               return "vendor-monaco";
             }
+            if (norm.includes("/node_modules/@radix-ui/")) {
+              return "vendor-radix";
+            }
+            if (
+              norm.includes("/node_modules/marked/") ||
+              norm.includes("/node_modules/highlight.js/") ||
+              norm.includes("/node_modules/katex/") ||
+              norm.includes("/node_modules/dompurify/")
+            ) {
+              return "vendor-markdown";
+            }
+            if (norm.includes("/node_modules/qrcode/") || norm.includes("/node_modules/jsqr/")) {
+              return "vendor-qr";
+            }
+            if (norm.includes("/node_modules/framer-motion/") || norm.includes("/node_modules/motion-dom/")) {
+              return "vendor-motion";
+            }
             if (norm.includes("/node_modules/lucide-react/")) {
               return "vendor-icons";
             }

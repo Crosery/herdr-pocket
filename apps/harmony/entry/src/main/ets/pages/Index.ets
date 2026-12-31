@@ -130,6 +130,18 @@ function parseByteRange(rangeHeader: string, totalLength: number): ByteRangeResu
   return { valid: start <= end, start: start, end: end };
 }
 
+function cacheControlForRawPath(relPath: string | null): string {
+  if (!relPath) {
+    return 'no-cache';
+  }
+  const lower: string = relPath.toLowerCase();
+  if (lower === 'index.html' || lower.endsWith('.html') || lower.endsWith('.htm') || lower.endsWith('.webmanifest')) {
+    return 'no-cache';
+  }
+  // Allow ArkWeb V8 bytecode & HTTP cache for content-hashed/static local rawfile resources.
+  return 'public, max-age=31536000, immutable';
+}
+
 function findRequestHeader(reqHeaders: Array<Header>, keyLower: string): string | null {
   for (let i = 0; i < reqHeaders.length; i += 1) {
     const h: Header | undefined = reqHeaders[i];
@@ -315,7 +327,7 @@ struct Index {
           const relPath: string | null = resolveRawPath(reqUrl);
           const response: WebResourceResponse = new WebResourceResponse();
           const corsHeader: Header = { headerKey: 'Access-Control-Allow-Origin', headerValue: '*' };
-          const cacheHeader: Header = { headerKey: 'Cache-Control', headerValue: 'no-cache' };
+          const cacheHeader: Header = { headerKey: 'Cache-Control', headerValue: cacheControlForRawPath(relPath) };
           const headers: Array<Header> = [corsHeader, cacheHeader];
 
           if (relPath) {

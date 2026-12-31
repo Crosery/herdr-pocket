@@ -53,8 +53,8 @@ import { loadToken } from "./auth";
 import { markLocalAssistantOnboardingDismissed } from "./mobileAssistantOnboarding";
 import { applyMobileOnboardingPresets } from "./assistant";
 import { syncAssistantWorkspace } from "./assistantWorkspace";
-import { isMockServer } from "./mock";
-import { mockConfig } from "./mockConfig";
+import { isMockServer } from "./mockFlag";
+const loadMockConfig = () => import("./mockConfig").then((m) => m.mockConfig);
 
 /** One model's last test: running, or what came back. Kept while the app runs. */
 export type ModelTest = { running: true } | (ModelTestResult & { running?: false; at: number });
@@ -194,7 +194,7 @@ useSettings.subscribe((s, prev) => {
   lastAppliedConfigSeq = 0;
   useAssistantConfig.setState({ ...EMPTY, scopeEpoch: generation });
   clearAcpDiscoveryCache();
-  if (isMockServer(s.server)) mockConfig.restart();
+  if (isMockServer(s.server)) void loadMockConfig().then((mc) => mc.restart());
 });
 
 // ---- Config ----
@@ -204,7 +204,7 @@ export async function loadConfig(): Promise<void> {
   const gen = generation;
   const mySeq = ++configLoadSeq;
   try {
-    const config = demo() ? await mockConfig.view() : await request<AssistantConfigView>("/v1/assistant/config");
+    const config = demo() ? await (await loadMockConfig()).view() : await request<AssistantConfigView>("/v1/assistant/config");
     if (gen !== generation) return;
     const current = useAssistantConfig.getState().config;
     if (current && config.rev < current.rev) return;
@@ -240,7 +240,7 @@ async function sendChange(change: Omit<AssistantConfigChange, "rev">, gen: numbe
   const body: AssistantConfigChange = { ...change, rev: s.config.rev };
   const mySeq = ++configLoadSeq;
   try {
-    const config = demo() ? await mockConfig.change(body) : await request<AssistantConfigView>("/v1/assistant/config", { body });
+    const config = demo() ? await (await loadMockConfig()).change(body) : await request<AssistantConfigView>("/v1/assistant/config", { body });
     if (gen === generation) {
       lastAppliedConfigSeq = Math.max(lastAppliedConfigSeq, mySeq);
       useAssistantConfig.setState({ config, configError: null, configStale: false });
@@ -274,7 +274,7 @@ export function testDraft(provider: ProviderPatch, model: string): Promise<Model
 async function runTest(body: { provider: string | ProviderPatch; model: string }): Promise<ModelTestResult> {
   try {
     // A slow model can take a while to say anything; the relay gives up on its own too.
-    return demo() ? await mockConfig.test(body) : await request<ModelTestResult>("/v1/assistant/config/test", { body, timeoutMs: 60_000 });
+    return demo() ? await (await loadMockConfig()).test(body) : await request<ModelTestResult>("/v1/assistant/config/test", { body, timeoutMs: 60_000 });
   } catch (e) {
     return { ok: false, error: asRequestError(e).message };
   }
@@ -283,7 +283,7 @@ async function runTest(body: { provider: string | ProviderPatch; model: string }
 /** The model names a provider lists (saved provider id or unsaved draft ProviderPatch); empty when it lists none. */
 export async function listProviderModels(provider: string | ProviderPatch): Promise<string[]> {
   try {
-    if (demo()) return await mockConfig.models(provider);
+    if (demo()) return await (await loadMockConfig()).models(provider);
     const r =
       typeof provider === "string"
         ? await request<{ models?: string[] }>(`/v1/assistant/config/models?provider=${encodeURIComponent(provider)}`, { timeoutMs: 20_000 })
@@ -297,7 +297,7 @@ export async function listProviderModels(provider: string | ProviderPatch): Prom
 /** Curated voices offered for a voice service; falls back to the built-in catalog on older relays. */
 export async function loadVoices(provider: VoiceProviderId): Promise<VoiceCatalogResponse> {
   try {
-    if (demo()) return await mockConfig.voices(provider);
+    if (demo()) return await (await loadMockConfig()).voices(provider);
     return await request<VoiceCatalogResponse>(`/v1/assistant/config/voices?provider=${encodeURIComponent(provider)}`, { timeoutMs: 8_000 });
   } catch {
     return voiceCatalogFor(provider);
@@ -310,8 +310,8 @@ const mobileAcpCatalog = createMobileAcpCatalogClient({
   getServer: () => useSettings.getState().server,
   getScopeKey: () => `${useSettings.getState().server ?? ""}::${useSettings.getState().deviceId ?? ""}::${generation}`,
   isDemo: () => demo(),
-  mockHarnesses: (deviceId) => mockConfig.acpHarnesses(deviceId),
-  mockModels: (harness, deviceId) => mockConfig.acpModels(harness, deviceId),
+  mockHarnesses: async (deviceId) => (await loadMockConfig()).acpHarnesses(deviceId),
+  mockModels: async (harness, deviceId) => (await loadMockConfig()).acpModels(harness, deviceId),
   requestApi: (path, opts) => request(path, opts),
 });
 
@@ -332,7 +332,7 @@ export async function patchOnboardingLifecycle(
   const server = useSettings.getState().server;
   if (!server) return null;
   if (demo()) {
-    const lc = mockConfig.patchOnboardingLifecycle(patch);
+    const lc = (await loadMockConfig()).patchOnboardingLifecycle(patch);
     useLive.setState({ lifecycle: lc, lifecycleServerSynced: true, lifecycleLegacyFallback: false });
     return lc;
   }
@@ -387,7 +387,7 @@ export async function applyAssistantOnboarding(
     });
   };
   if (demo()) {
-    const res = await mockConfig.applyOnboarding(payload);
+    const res = await (await loadMockConfig()).applyOnboarding(payload);
     const localSeed =
       Array.isArray(payload.presets) && payload.presets.length > 0
         ? await applyMobileOnboardingPresets(payload.presets)
@@ -467,7 +467,7 @@ export async function loadPrompts(): Promise<void> {
   if (!useSettings.getState().server) return;
   const gen = generation, version = promptVersion;
   try {
-    const prompts = demo() ? await mockConfig.prompts() : (await request<{ prompts: PromptView[] }>("/v1/assistant/prompts")).prompts;
+    const prompts = demo() ? await (await loadMockConfig()).prompts() : (await request<{ prompts: PromptView[] }>("/v1/assistant/prompts")).prompts;
     if (gen === generation && version === promptVersion) useAssistantConfig.setState({ prompts, promptsError: null, promptsStale: false });
   } catch (e) {
     if (gen === generation && version === promptVersion) useAssistantConfig.setState({ promptsError: asRequestError(e).message, promptsStale: false });
@@ -481,7 +481,7 @@ async function writePrompt(id: PromptId, text: string | null): Promise<PromptVie
   const gen = generation;
   try {
     const body = text === null ? { reset: true } : { text };
-    const v = demo() ? await mockConfig.savePrompt(id, text) :
+    const v = demo() ? await (await loadMockConfig()).savePrompt(id, text) :
       await request<PromptView>(`/v1/assistant/prompts/${encodeURIComponent(id)}`, { body });
     if (gen !== generation) throw new ConfigRequestError("连接已切换，请重新打开助理设置", 0);
     promptVersion++;
@@ -529,7 +529,7 @@ export async function loadMemories(opts?: LoadMemoriesOptions): Promise<Assistan
   const gen = generation;
   try {
     const res = demo()
-      ? await mockConfig.memories({ limit: MEMORY_DEFAULT_FETCH_LIMIT, ...opts })
+      ? await (await loadMockConfig()).memories({ limit: MEMORY_DEFAULT_FETCH_LIMIT, ...opts })
       : await request<AssistantMemoryListResponse>(`/v1/assistant/memories${buildMemoriesQuery(opts)}`);
     if (gen === generation) {
       useAssistantConfig.setState({
@@ -557,7 +557,7 @@ export async function searchMemories(
   const gen = generation;
   try {
     const res = demo()
-      ? await mockConfig.searchMemories(trimmed, { limit: MEMORY_SEARCH_DEFAULT_LIMIT, ...opts })
+      ? await (await loadMockConfig()).searchMemories(trimmed, { limit: MEMORY_SEARCH_DEFAULT_LIMIT, ...opts })
       : await request<AssistantMemorySearchResponse>("/v1/assistant/memories/search", {
           body: {
             query: trimmed,
@@ -585,7 +585,7 @@ export async function createMemory(
   const gen = generation;
   try {
     const res = demo()
-      ? await mockConfig.createMemory(input)
+      ? await (await loadMockConfig()).createMemory(input)
       : await request<{ node: AssistantMemoryNode; edges: AssistantMemoryEdge[]; stats: AssistantMemoryMeshStats }>(
           "/v1/assistant/memories",
           { body: input },
@@ -615,7 +615,7 @@ export async function updateMemory(
   const gen = generation;
   try {
     const res = demo()
-      ? await mockConfig.updateMemory(id, patch)
+      ? await (await loadMockConfig()).updateMemory(id, patch)
       : await request<{ node: AssistantMemoryNode; edges: AssistantMemoryEdge[]; stats: AssistantMemoryMeshStats }>(
           `/v1/assistant/memories/${encodeURIComponent(id)}`,
           { method: "PATCH", body: patch },
@@ -642,7 +642,7 @@ export async function deleteMemory(id: string): Promise<{ ok: true; removedId: s
   const gen = generation;
   try {
     const res = demo()
-      ? await mockConfig.deleteMemory(id)
+      ? await (await loadMockConfig()).deleteMemory(id)
       : await request<{ ok: true; removedId: string; stats: AssistantMemoryMeshStats }>(
           `/v1/assistant/memories/${encodeURIComponent(id)}`,
           { method: "DELETE" },
@@ -668,7 +668,7 @@ export async function createMemoryEdge(
   const gen = generation;
   try {
     const res = demo()
-      ? await mockConfig.createMemoryEdge(input)
+      ? await (await loadMockConfig()).createMemoryEdge(input)
       : await request<{ edge: AssistantMemoryEdge; stats: AssistantMemoryMeshStats }>(
           "/v1/assistant/memories/edges",
           { body: input },
@@ -693,7 +693,7 @@ export async function deleteMemoryEdge(id: string): Promise<{ ok: true; removedI
   const gen = generation;
   try {
     const res = demo()
-      ? await mockConfig.deleteMemoryEdge(id)
+      ? await (await loadMockConfig()).deleteMemoryEdge(id)
       : await request<{ ok: true; removedId: string; stats: AssistantMemoryMeshStats }>(
           `/v1/assistant/memories/edges/${encodeURIComponent(id)}`,
           { method: "DELETE" },

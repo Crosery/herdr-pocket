@@ -4,7 +4,7 @@
  */
 import { Platform, type TextStyle } from "react-native";
 import type { Palette } from "../theme/tokens";
-import { isMockServer } from "./mock";
+import { isMockServer } from "./mockFlag";
 
 export type InviteScreenMode = "demo" | "real";
 

@@ -2713,6 +2713,8 @@ export class Host {
       } else if (f.type === "device_removed") {
         this.devices.delete(f.id);
         this.remoteAgents.delete(f.id);
+        const revokedDirect = this.direct.revokeDevice(f.id) + this.directP2p.revokeDevice(f.id) + this.webrtc.revokeDevice(f.id);
+        if (revokedDirect > 0) this.log(`revoked ${revokedDirect} active direct/UDP/WebRTC link(s) for removed device ${f.id}`);
       } else if (f.type === "agents") this.remoteAgents.set(f.deviceId, f.agents);
       else if (f.type === "rpc_result") {
         const c = this.calls.get(f.id);

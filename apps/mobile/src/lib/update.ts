@@ -35,7 +35,7 @@ import {
   type UpdateChannel,
 } from "@herdr-pocket/protocol";
 import { PocketNative } from "../../modules/pocket-native";
-import { isMockServer } from "./mock";
+import { isMockServer } from "./mockFlag";
 import { useSettings, type ReleaseInfo } from "./store";
 import { applog } from "./applog";
 import {

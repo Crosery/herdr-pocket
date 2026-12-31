@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Modal, Pressable, ScrollView, StyleSheet, TextInput, View } from "react-native";
 import { Text } from "react-native-paper";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -53,6 +53,7 @@ import {
 import { MOBILE_LIVE_AVATAR_PRESET_LIST } from "../lib/liveAvatarPresets";
 import { persistTutorialStatus } from "../lib/relay";
 import { useLive, useSettings, showAppToast } from "../lib/store";
+import { selectAgentHarnessesSignature, selectOnlineHostsSignature } from "../lib/mobileOnboardingSelectors";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space, statusColors } from "../theme/tokens";
 import { LiveAvatarDiySheet } from "./LiveAvatarDiySheet";
@@ -113,7 +114,7 @@ function MobileEngineChoiceIcon({
 const FirstPaired = process.env.EXPO_PUBLIC_POCKET_FIRST_CHAT === "1"
   ? lazy(async () => ({default:(await import("./first/FirstMobileEntry")).PairedFirstMobileEntry})) : null;
 
-export function MobileAssistantOnboardingModal() {
+export const MobileAssistantOnboardingModal = memo(function MobileAssistantOnboardingModal() {
   const p = usePalette();
   const hydrated = useSettings((s) => s.hydrated);
   const server = useSettings((s) => s.server);
@@ -150,7 +151,7 @@ export function MobileAssistantOnboardingModal() {
   if(!FirstPaired || manualOpen) return original();
   if(!configLoaded) return null;
   return <Suspense fallback={null}><FirstPaired key={server} original={original}/></Suspense>;
-}
+});
 
 function MobileAssistantOnboardingModalContent({
   server,
@@ -168,13 +169,13 @@ function MobileAssistantOnboardingModalContent({
   const savedCustomName = useSettings((s) => s.assistantCustomName);
   const savedLiveDiyEnabled = useSettings((s) => s.liveAvatarDiyEnabled);
   const savedLiveRig = useSettings((s) => s.liveAvatarRig);
-  const devices = useLive((s) => s.devices);
-  const agents = useLive((s) => s.agents);
+  const onlineHostsSig = useLive((s) => selectOnlineHostsSignature(s.devices));
+  const agentHarnessesSig = useLive((s) => selectAgentHarnessesSignature(s.agents));
   const config = useAssistantConfig((s) => s.config);
 
   const onlineHosts = useMemo(
-    () => Object.values(devices).filter((d): d is Device => d.kind === "host" && d.online),
-    [devices],
+    () => Object.values(useLive.getState().devices).filter((d): d is Device => d.kind === "host" && d.online),
+    [onlineHostsSig],
   );
 
   // Two-step minimal flow: Step 1 ("engine" · 引擎与 Auto) -> Step 2 ("identity" · 形象与名称)
@@ -277,7 +278,7 @@ function MobileAssistantOnboardingModalContent({
     () =>
       buildOnboardingEnginePlan({
         harnesses,
-        agents,
+        agents: useLive.getState().agents,
         apiModels: config?.models,
         providers: config?.providers,
         onlineHostCount: onlineHosts.length,
@@ -285,7 +286,7 @@ function MobileAssistantOnboardingModalContent({
         savedAcp: config?.acp,
       }),
     [
-      agents,
+      agentHarnessesSig,
       config?.acp,
       config?.executionMode,
       config?.models,

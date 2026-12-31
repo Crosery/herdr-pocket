@@ -6,15 +6,14 @@ import { dismissTransientToasts, overlayStore, PocketBadge, PocketButton, Pocket
 import { XiaoyangOrb } from "./components/MascotAndVendor";
 import type { NavItem } from "./components/Sidebar";
 import { DesktopShell } from "./shell/DesktopShell";
-import { MobileAppShell } from "./mobile/MobileAppShell";
-import "./styles/mobile-parity.css";
-import { PairPhoneModal } from "./components/PairPhoneModal";
+const MobileAppShell = lazy(() => import("./mobile/MobileAppShell").then((m) => ({ default: m.MobileAppShell })));
+const PairPhoneModal = lazy(() => import("./components/PairPhoneModal").then((m) => ({ default: m.PairPhoneModal })));
 import { ConnectRelayPanel, RELAY_EXPLAINER } from "./components/ConnectRelayPanel";
-import { AssistantOnboardingModal } from "./components/AssistantOnboardingModal";
+const AssistantOnboardingModal = lazy(() => import("./components/AssistantOnboardingModal").then((m) => ({ default: m.AssistantOnboardingModal })));
 import { BotActivityPanel } from "./components/BotActivityPanel";
 import { ProjectBotDrawer } from "./components/ProjectBotDrawer";
 import { H5InstallAppCard } from "./components/H5InstallAppCard";
-import { H5PasskeyPromptModal } from "./components/H5PasskeyPromptModal";
+const H5PasskeyPromptModal = lazy(() => import("./components/H5PasskeyPromptModal").then((m) => ({ default: m.H5PasskeyPromptModal })));
 import { classifyAccountServerTarget } from "./lib/entryScreenMeta";
 import { TutorialSandboxStage, closeInteractiveTutorialReplay, tutorialReplayStore } from "./components/TutorialSandboxStage";
 import { UpdatePrompt } from "./components/UpdatePrompt";
@@ -76,7 +75,6 @@ import {
 import { rememberInferredRelay, useFirstChatAdmission } from "./components/first/useFirstChatAdmission";
 import { logger } from "./lib/log";
 import { shouldDesktopShellYieldKeyToMonaco } from "./lib/monacoSetup";
-import { scheduleMonacoIdlePrewarm } from "./lib/monacoPrewarm";
 import { installGlobalActionTelemetry } from "./lib/actionTelemetry";
 import { installDesktopOwnerActivityReporter } from "./lib/ownerActivityReporter";
 import {
@@ -519,13 +517,10 @@ function PocketAppShell() {
 
   useEffect(() => {
     if (boot !== "ready" || isH5Web() || isHarmony()) return;
-    return startAutoUpdateChecks();
+    let stop: (() => void) | null = null;
+    const timer = window.setTimeout(() => { stop = startAutoUpdateChecks(); }, 1_500);
+    return () => { window.clearTimeout(timer); stop?.(); };
   }, [boot]);
-
-  useEffect(() => {
-    if (boot !== "ready" || mobileLayout) return;
-    return scheduleMonacoIdlePrewarm();
-  }, [boot, mobileLayout]);
 
   const vpCompletedSeq = voiceAiDownloadStore.use((s) => s.completedSeq);
   const vpCompletedLabel = voiceAiDownloadStore.use((s) => s.completedLabel);
@@ -650,7 +645,7 @@ function PocketAppShell() {
           const b = clientConfigStore.get().config.browser;
           return b.cookieImport !== "off" && b.autoImportCookies !== false;
         };
-        if (isAutoCookieEnabled()) {
+        if (isAutoCookieEnabled() && shellStore.get().tabs.some((t) => tabLeaves(t).some((leaf) => leaf.content.kind === "web"))) {
           void autoCookieSync.syncTarget({
             target: "native",
             isLocalHost: true,
@@ -1110,14 +1105,7 @@ function PocketAppShell() {
           </button>
         </div>
       ) : null}
-      <PairPhoneModal
-        open={pairOpen}
-        onOpenChange={setPairOpen}
-        onNeedRelay={() => {
-          setPairOpen(false);
-          setRelayOpen(true);
-        }}
-      />
+      {pairOpen ? <Suspense fallback={null}><PairPhoneModal open={pairOpen} onOpenChange={setPairOpen} onNeedRelay={() => { setPairOpen(false); setRelayOpen(true); }} /></Suspense> : null}
       <PocketModal open={relayOpen} onOpenChange={setRelayOpen} title="连接中转服务器" subtitle={RELAY_EXPLAINER} width={560}>
         {relayOpen ? (
           <ConnectRelayPanel
@@ -1215,38 +1203,8 @@ function PocketAppShell() {
           </div>
         ) : null}
       </PocketModal>
-      <H5PasskeyPromptModal
-        open={passkeyModalOpen}
-        prompt={passkeyModalOpen ? overlayCoord.pendingPasskey : null}
-        onCompleted={() => {
-          markFirstRunAutoOverlayHandled(overlayScopeKey, "passkey", "completed");
-          clearFirstRunPasskeyPrompt();
-        }}
-        onDeferred={() => {
-          markFirstRunAutoOverlayHandled(overlayScopeKey, "passkey", "deferred");
-          clearFirstRunPasskeyPrompt();
-        }}
-      />
-      <AssistantOnboardingModal
-        open={Boolean(activeAssistantOnboardingMode)}
-        mode={activeAssistantOnboardingMode ?? "manual"}
-        onClose={() => {
-          if (overlayScopeKey) {
-            markAssistantPageOnboardingSeen(overlayScopeKey, "dismissed");
-            if (activeAssistantOnboardingMode === "auto") {
-              markFirstRunAutoOverlayHandled(overlayScopeKey, "assistant_onboarding", "dismissed");
-            }
-          }
-          closeAssistantOnboardingModal();
-        }}
-        onEnterAssistant={() => {
-          if (mobileRef.current) {
-            setTab("assistant");
-          } else {
-            setWorkbenchMode("assistant");
-          }
-        }}
-      />
+      {passkeyModalOpen ? <Suspense fallback={null}><H5PasskeyPromptModal open={passkeyModalOpen} prompt={overlayCoord.pendingPasskey} onCompleted={() => { markFirstRunAutoOverlayHandled(overlayScopeKey, "passkey", "completed"); clearFirstRunPasskeyPrompt(); }} onDeferred={() => { markFirstRunAutoOverlayHandled(overlayScopeKey, "passkey", "deferred"); clearFirstRunPasskeyPrompt(); }} /></Suspense> : null}
+      {activeAssistantOnboardingMode ? <Suspense fallback={null}><AssistantOnboardingModal open mode={activeAssistantOnboardingMode} onClose={() => { if (overlayScopeKey) { markAssistantPageOnboardingSeen(overlayScopeKey, "dismissed"); if (activeAssistantOnboardingMode === "auto") markFirstRunAutoOverlayHandled(overlayScopeKey, "assistant_onboarding", "dismissed"); } closeAssistantOnboardingModal(); }} onEnterAssistant={() => { if (mobileRef.current) setTab("assistant"); else setWorkbenchMode("assistant"); }} /></Suspense> : null}
       <ProjectBotDrawer />
       <BotActivityPanel />
       {activeTutorialMode ? (
@@ -1288,22 +1246,24 @@ function PocketAppShell() {
   return (
     <>
       {mobileLayout ? (
-        <MobileAppShell
-          tab={tab}
-          onTab={handleMobileTab}
-          selectedAgentKey={selectedAgent}
-          onSelectAgent={setSelectedAgent}
-          workbenchAgent={workbenchAgent}
-          onOpenWorkbench={(key) => {
-            setWorkbenchAgent(key);
-            setTab("workbench");
-          }}
-          onPairPhone={handlePairPhone}
-          onConnectRelay={handleConnectRelay}
-          banner={banner}
-          overlays={null}
-          fontSize={fontSize}
-        />
+        <Suspense fallback={null}>
+          <MobileAppShell
+            tab={tab}
+            onTab={handleMobileTab}
+            selectedAgentKey={selectedAgent}
+            onSelectAgent={setSelectedAgent}
+            workbenchAgent={workbenchAgent}
+            onOpenWorkbench={(key) => {
+              setWorkbenchAgent(key);
+              setTab("workbench");
+            }}
+            onPairPhone={handlePairPhone}
+            onConnectRelay={handleConnectRelay}
+            banner={banner}
+            overlays={null}
+            fontSize={fontSize}
+          />
+        </Suspense>
       ) : (
         <div className="v3-root" style={{ fontSize }}>
           <DesktopShell

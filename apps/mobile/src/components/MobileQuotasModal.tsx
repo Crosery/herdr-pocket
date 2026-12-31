@@ -19,6 +19,7 @@ import {
 } from "@herdr-pocket/protocol";
 import { call } from "../lib/relay";
 import { useLive } from "../lib/store";
+import { selectOnlineHostsSignature } from "../lib/mobileOnboardingSelectors";
 import { useMobileQuotaPrefs, type MobileQuotaAlertWarnPct } from "../lib/mobileQuotaPrefs";
 import { acknowledgeMobileQuotaAlerts } from "../lib/uiStateSync";
 import {
@@ -140,19 +141,9 @@ export interface MobileMultiHostQuotasState {
  * and aggregates results with `@herdr-pocket/protocol`'s `aggregateMultiHostQuotas`.
  */
 export function useMobileMultiHostQuotas(active = true): MobileMultiHostQuotasState {
-  const devices = useLive((s) => s.devices);
+  const onlineHostsSig = useLive((s) => selectOnlineHostsSignature(s.devices, active));
   const link = useLive((s) => s.link);
   const warnRemainingPct = useMobileQuotaPrefs((s) => s.warnRemainingPct);
-
-  const onlineHostsSig = useMemo(
-    () =>
-      Object.values(devices)
-        .filter((d) => d.kind === "host" && d.online)
-        .sort((a, b) => a.id.localeCompare(b.id))
-        .map((d) => `${d.id}\u0001${d.name || d.id}`)
-        .join("\u0002"),
-    [devices],
-  );
 
   const onlineHosts = useMemo<MobileHostQuotaTarget[]>(() => {
     if (!onlineHostsSig) return [];

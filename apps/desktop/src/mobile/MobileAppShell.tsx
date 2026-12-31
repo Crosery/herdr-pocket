@@ -1,4 +1,5 @@
 import { promptStatus } from "../lib/agentPromptEvidence";
+import "../styles/mobile-parity.css";
 import { PHONE_PAPER_CSS } from "@herdr-pocket/protocol";
 import { PeerNavigator } from "../components/PeerMessageRow";
 import { Suspense, lazy, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
