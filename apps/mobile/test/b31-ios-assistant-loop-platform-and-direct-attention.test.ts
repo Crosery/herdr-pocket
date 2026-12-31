@@ -16,9 +16,10 @@
  */
 import assert from "node:assert/strict";
 import test, { describe } from "node:test";
-import type { BotRoomMessage, BotRoomSummary, Device } from "@herdr-pocket/protocol";
+import type { Agent, BotRoomMessage, BotRoomSummary, Device } from "@herdr-pocket/protocol";
 import {
   MOBILE_ROOT,
+  collectText,
   createInteractiveReactHost,
   createVirtualJsxRuntimeSource,
   createVirtualZustandMiddlewareSource,
@@ -158,6 +159,8 @@ installMobileTsxHooks({
     if (specifier === "./MobileQuotasModal") return v("quotas-modal");
     if (specifier === "../../lib/assistant") return v("assistant-store");
     if (specifier === "../lib/relay" || specifier === "../../lib/relay") return v("relay-stub");
+    if (specifier === "../lib/mobileSessionEventsCache") return v("session-events-cache");
+    if (specifier === "./StatusIndicatorGlyph") return v("status-glyph");
     if (specifier === "./relay" && true) return null;
     return null;
   },
@@ -273,7 +276,10 @@ installMobileTsxHooks({
     `,
     "motion": `
       export const POCKET_SPRING = { snappy: {}, morph: {}, hudSnap: {} };
+      export const POCKET_MOTION_MS = { morph: 220 };
+      export const resolveMotionDuration = (ms, reduced) => (reduced ? 0 : ms);
       export const useReducedMotionFlag = () => false;
+      export const useAppActiveFlag = () => true;
       export const triggerCommitHaptic = () => {};
     `,
     "keyboard": `export const useKeyboardState = () => ({ keyboardOpen: false, keyboardHeight: 0, keyboardScreenY: 844 });`,
@@ -311,6 +317,8 @@ installMobileTsxHooks({
       export const getRelayBaseUrl = () => "https://pocket.example.com";
       export const getRelayAuthHeaders = async () => ({});
     `,
+    "session-events-cache": `export const prefetchMobileSessionEvents = async () => {};`,
+    "status-glyph": `import { createElement } from "react"; export const StatusIndicatorGlyph = (p) => createElement("StatusIndicatorGlyph", p);`,
   },
 });
 
@@ -318,6 +326,9 @@ const { DualLayerLivingAvatar } = await import("../src/components/MobileMuseElem
 const { PhoneAssistantHero } = await import("../src/components/experimental/PhoneAssistantHero.tsx");
 const { ExperimentalAssistantHub } = await import("../src/components/experimental/ExperimentalAssistantHub.tsx");
 const { MobileHeaderQuotaButton } = await import("../src/components/MobileHeaderQuotaButton.tsx");
+const { MobileSessionRow } = await import("../src/components/MobileSessionRow.tsx");
+const { sessionPreview } = await import("../src/lib/sessionAttention.ts");
+const { agentTitle } = await import("../src/lib/format.ts");
 const { useLive } = await import("../src/lib/store.ts");
 const { useMobileProjectBots } = await import("../src/lib/mobileProjectBotClient.ts");
 const {
@@ -619,5 +630,118 @@ describe("5. Mobile direct-bot old-turn failure suppression after newer answered
     assert.equal(unresolved.hasFailure, true);
     assert.equal(unresolved.unresolvedFailureCount, 1);
     assert.equal(unresolved.failureCode, "cloud_error");
+  });
+});
+
+describe("6. Completed session preview & MobileSessionRow never fabricate '会话遇到问题，请打开查看详情'", () => {
+  test("sessionPreview preserves normal prose/JSON previews and suppresses false alarms on completed sessions while keeping real transport error summaries", () => {
+    // Normal prose containing JSON or trailing truncated `{` must NEVER be rewritten into an error!
+    assert.equal(
+      sessionPreview('已更新 package.json 的 {"scripts": {"build": "vite"}}'),
+      '已更新 package.json 的 {"scripts": {"build": "vite"}}',
+    );
+    assert.equal(sessionPreview("已完成文件修复 {"), "已完成文件修复 {");
+    assert.equal(sessionPreview('{"status":"ok","summary":"全部测试已通过"}'), "全部测试已通过");
+    assert.equal(sessionPreview('{"ok":true,"count":3}'), "");
+    assert.equal(sessionPreview('["a.ts","b.ts"]'), "");
+
+    // Healthy completed session with truncated raw JSON must return "" (never fake error alarm).
+    assert.equal(sessionPreview('{"typ', { completed: true, errored: false }), "");
+    assert.equal(sessionPreview('失败：{"error":{"type":"rate_limit_error"}}', { completed: true, errored: false }), "");
+
+    // Real errors / uncompleted raw transport dumps still summarize cleanly with zero JSON leakage.
+    assert.ok(sessionPreview('{"typ').includes("打开查看"));
+    assert.ok(sessionPreview('失败：{"error":{"type":"rate_limit_error"}}', { errored: true }).includes("频繁"));
+    assert.ok(sessionPreview(String.raw`{\"error\":\"invalid_api_key\"}`, { errored: true }).includes("登录"));
+    assert.ok(sessionPreview('[{"message":"network timeout"}]').includes("网络"));
+
+    // agentTitle for completed agent never falls back to fake error text.
+    const completedAgent = {
+      key: "h1/hc:done-1",
+      deviceId: "h1",
+      localId: "done-1",
+      source: "hc",
+      harness: "codex",
+      status: "idle",
+      lastTurnDone: true,
+      errored: false,
+      cwd: "/workspace/pocket",
+      preview: '{"typ',
+      updatedAt: 1_700_000_000_000,
+    } as Agent;
+    assert.equal(agentTitle(completedAgent), "pocket");
+  });
+
+  test("compiled MobileSessionRow renders green 已完成 without fake error copy and keeps real errored translation prioritized", () => {
+    host.reset();
+    resetRtState();
+    const pal = {
+      dark: false, page: "#fff", surface: "#fff", surface2: "#f5f5f5", surface3: "#eee",
+      ink: "#111", muted: "#666", divider: "#ddd", error: "#e11d48", errorContainer: "#ffe4e6",
+      errorBorder: "#fda4af", warn: "#d97706", warnContainer: "#fef3c7", mint: "#10b981",
+      accent: "#ec4899", accentContainer: "#fce7f3", accentBorder: "#f9a8d4", accentText: "#9d174d",
+      ok: "#10b981", okContainer: "#d1fae5", cobalt: "#2563eb",
+    } as never;
+
+    for (const preview of ['{"typ', '{"ok":true,"count":2}', '已完成配置 {"port":3000}', "已修改 {"]) {
+      host.reset();
+      const doneAgent: Agent = {
+        key: "h1/hc:done-row",
+        deviceId: "h1",
+        localId: "done-row",
+        source: "hc",
+        harness: "codex",
+        status: "idle",
+        lastTurnDone: true,
+        errored: false,
+        title: "重构发布脚本",
+        where: "herdr-pocket / 1",
+        cwd: "/workspace/herdr-pocket",
+        preview,
+        updatedAt: Date.now() - 60_000,
+      } as Agent;
+      const tree = host.render(MobileSessionRow as unknown as (p: Record<string, unknown>) => unknown, {
+        agent: doneAgent,
+        online: true,
+        palette: pal,
+        hostName: "我的 Mac",
+        showSpaceName: true,
+        onPress: () => {},
+      });
+      const text = collectText(tree);
+      assert.ok(text.includes("已完成"), `expected 已完成 for preview=${preview}, got: ${text}`);
+      assert.equal(text.includes("会话遇到问题"), false, `completed row must NEVER show fake error copy for preview=${preview}: ${text}`);
+      const originNode = findNodes(tree, (n) => n.props.testID === "mobile-session-row-status-origin")[0];
+      assert.ok(originNode, "completed row must render trailing origin");
+      assert.ok(collectText([originNode]).startsWith("· 我的 Mac"), `completed row origin must start with hostName, got: ${collectText([originNode])}`);
+    }
+
+    // Real errored row still prioritizes translated error message right after 出错了.
+    host.reset();
+    const errAgent: Agent = {
+      key: "h1/hc:err-row",
+      deviceId: "h1",
+      localId: "err-row",
+      source: "hc",
+      harness: "claude",
+      status: "idle",
+      errored: true,
+      title: "拉取远程接口",
+      where: "herdr-pocket / 2",
+      cwd: "/workspace/herdr-pocket",
+      preview: '失败：{"error":{"type":"rate_limit_error"}}',
+      updatedAt: Date.now() - 60_000,
+    } as Agent;
+    const errTree = host.render(MobileSessionRow as unknown as (p: Record<string, unknown>) => unknown, {
+      agent: errAgent,
+      online: true,
+      palette: pal,
+      hostName: "我的 Mac",
+      showSpaceName: true,
+      onPress: () => {},
+    });
+    const errOrigin = findNodes(errTree, (n) => n.props.testID === "mobile-session-row-status-origin")[0];
+    assert.ok(errOrigin);
+    assert.ok(collectText([errOrigin]).includes("请求过于频繁，请稍后再试"));
   });
 });

@@ -56,8 +56,10 @@ export function scopedSessionPage(page: EventsPageResult, belongs: (event: ConvE
 export const SESSION_READ_HEAD_MAX_JOIN_AGE_MS = 8_000;
 /** Bounded upstream hops when an entire page is stripped by event cleaning (usage/empty stdout noise) while `more: true`. */
 const MAX_EMPTY_FILTERED_PAGE_SKIPS = 8;
-/** Maximum revision-advance handoffs an older in-flight viewer may follow before surfacing a conflict. */
-const MAX_REVISION_SUPERSEDE_HOPS = 3;
+/** Maximum revision-advance handoff awaits an older in-flight viewer may follow before surfacing a conflict. */
+const MAX_REVISION_SUPERSEDE_HOPS = 8;
+/** Cycle-safe pointer-walk limit when skipping directly to the newest linked revision head. */
+const MAX_SUPERSEDE_CHAIN_WALK = 64;
 
 interface HeadFlightEntry {
   revision: number;
@@ -112,11 +114,16 @@ export class SessionRpcReader {
   ): Promise<Page | null> {
     let hops = 0;
     let cursor = entry.supersededBy;
+    const seen = new Set<HeadFlightEntry>([entry]);
     while (cursor && hops < MAX_REVISION_SUPERSEDE_HOPS) {
-      while (cursor.supersededBy && hops < MAX_REVISION_SUPERSEDE_HOPS) {
+      let walk = 0;
+      while (cursor.supersededBy && !seen.has(cursor.supersededBy) && walk < MAX_SUPERSEDE_CHAIN_WALK) {
+        seen.add(cursor);
         cursor = cursor.supersededBy;
-        hops += 1;
+        walk += 1;
       }
+      seen.add(cursor);
+      hops += 1;
       requireSessionOwner(target, this.source.current(target.agent));
       const nextPage = await cursor.result.catch((err) => {
         if (err instanceof SessionReadFailure) throw new SessionReadFailure(err, true);
@@ -182,9 +189,11 @@ export class SessionRpcReader {
       if (active()) this.heads.delete(id);
     });
     entry.result = flight;
+    // Link revision advances for the exact same owner/session even when the prior read queued
+    // beyond `maxJoinAgeMs` under high host latency, while keeping same-revision wedged-flight
+    // timeout evictions unlinked so stale stuck reads still fail closed.
     const isRevisionAdvance =
       Boolean(exactPrior) &&
-      nowMs - exactPrior!.startedAt < this.maxJoinAgeMs &&
       (exactPrior!.revision !== revision || exactPrior!.projectionRev !== projectionRev) &&
       (!exactPrior!.lineage || exactPrior!.lineage());
     if (isRevisionAdvance) {
@@ -214,52 +223,62 @@ export class SessionRpcReader {
     };
     let cursor = params.before;
     const visited = new Set<string>(cursor ? [cursor] : []);
+    let retriedRecoveredMissing = false;
     let page: EventsPageResult;
-    try {
-      page = await this.source.read(key, limit, cursor);
-      for (let hops = 0; hops < MAX_EMPTY_FILTERED_PAGE_SKIPS; hops += 1) {
-        if (page.events.length > 0 || !page.more) break;
-        const next = typeof page.nextBefore === "string" && page.nextBefore.trim() ? page.nextBefore.trim() : undefined;
-        if (!next || visited.has(next)) break;
+    for (;;) {
+      try {
+        page = await this.source.read(key, limit, cursor);
+        for (let hops = 0; hops < MAX_EMPTY_FILTERED_PAGE_SKIPS; hops += 1) {
+          if (page.events.length > 0 || !page.more) break;
+          const next = typeof page.nextBefore === "string" && page.nextBefore.trim() ? page.nextBefore.trim() : undefined;
+          if (!next || visited.has(next)) break;
+          const handed = await handoffIfSuperseded();
+          if (handed) return handed;
+          checkFlight();
+          requireSessionOwner(target, this.source.current(agent));
+          visited.add(next);
+          cursor = next;
+          page = await this.source.read(key, limit, cursor);
+        }
+        break;
+      } catch (err) {
         const handed = await handoffIfSuperseded();
         if (handed) return handed;
         checkFlight();
         requireSessionOwner(target, this.source.current(agent));
-        visited.add(next);
-        cursor = next;
-        page = await this.source.read(key, limit, cursor);
-      }
-    } catch (err) {
-      const handed = await handoffIfSuperseded();
-      if (handed) return handed;
-      checkFlight();
-      requireSessionOwner(target, this.source.current(agent));
-      if (err instanceof SessionRevisionMissing && !err.current()) throw new RpcFailure("conflict", "对话已更新，请重新读取");
-      if (isTerminalNotFoundUnifloError(err)) {
-        this.projectedCache.invalidateSession(key);
-        if (params.sub) throw new RpcFailure("not_found", "子会话已不存在");
-        this.source.missing(target);
-        // A cursor belongs to the missing session. A fresh lookup is for the next
-        // read; never use that cursor or fill this response with the new thread.
-        if (params.before) throw new RpcFailure("not_found", "原会话已不存在");
-        const rebound = await this.source.target(agent.key);
-        checkFlight();
-        if (rebound && sessionOwner({ ...rebound.agent, sessionKey: key }) !== target.owner)
-          throw new RpcFailure("conflict", "会话已切换，请重新读取");
-        if (!rebound || rebound.key === key) {
-          return { sessionKey: null, events: [], more: false, nextBefore: null };
+        if (err instanceof SessionRevisionMissing && !err.current()) {
+          if (!retriedRecoveredMissing) {
+            retriedRecoveredMissing = true;
+            continue;
+          }
+          throw new RpcFailure("conflict", "对话已更新，请重新读取");
         }
-        // Do not recursively retry: even if this new session also disappears,
-        // the next user read must perform its own validated lookup.
-        return this.replacement(rebound, limit, checkFlight, projectionRev);
+        if (isTerminalNotFoundUnifloError(err)) {
+          this.projectedCache.invalidateSession(key);
+          if (params.sub) throw new RpcFailure("not_found", "子会话已不存在");
+          this.source.missing(target);
+          // A cursor belongs to the missing session. A fresh lookup is for the next
+          // read; never use that cursor or fill this response with the new thread.
+          if (params.before) throw new RpcFailure("not_found", "原会话已不存在");
+          const rebound = await this.source.target(agent.key);
+          checkFlight();
+          if (rebound && sessionOwner({ ...rebound.agent, sessionKey: key }) !== target.owner)
+            throw new RpcFailure("conflict", "会话已切换，请重新读取");
+          if (!rebound || rebound.key === key) {
+            return { sessionKey: null, events: [], more: false, nextBefore: null };
+          }
+          // Do not recursively retry: even if this new session also disappears,
+          // the next user read must perform its own validated lookup.
+          return this.replacement(rebound, limit, checkFlight, projectionRev);
+        }
+        if (isTransientUnifloEventsError(err)) {
+          const obj = err && typeof err === "object" ? err : undefined;
+          const duplicate = Boolean(obj && this.reported.has(obj)) || (err instanceof Error && /^uniflo events cooldown\b/.test(err.message));
+          if (obj) this.reported.add(obj);
+          throw new SessionReadFailure(err, duplicate);
+        }
+        throw err;
       }
-      if (isTransientUnifloEventsError(err)) {
-        const obj = err && typeof err === "object" ? err : undefined;
-        const duplicate = Boolean(obj && this.reported.has(obj)) || (err instanceof Error && /^uniflo events cooldown\b/.test(err.message));
-        if (obj) this.reported.add(obj);
-        throw new SessionReadFailure(err, duplicate);
-      }
-      throw err;
     }
     const handed = await handoffIfSuperseded();
     if (handed) return handed;
@@ -268,22 +287,31 @@ export class SessionRpcReader {
   }
 
   private async replacement(target: SessionTarget, limit: number, checkFlight: () => void, projectionRev: number): Promise<Page> {
-    const revision = this.source.revision(target.key);
-    try {
-      const page = await this.source.read(target.key, limit);
-      checkFlight();
-      return this.finish(target, page, undefined, revision !== this.source.revision(target.key), limit, revision, projectionRev);
-    } catch (err) {
-      checkFlight();
-      requireSessionOwner(target, this.source.current(target.agent));
-      if (err instanceof SessionRevisionMissing && !err.current()) throw new RpcFailure("conflict", "对话已更新，请重新读取");
-      if (isTerminalNotFoundUnifloError(err)) {
-        this.projectedCache.invalidateSession(target.key);
-        this.source.missing(target);
-        return { sessionKey: null, events: [], more: false, nextBefore: null };
+    let retriedRecoveredMissing = false;
+    for (;;) {
+      const revision = this.source.revision(target.key);
+      try {
+        const page = await this.source.read(target.key, limit);
+        checkFlight();
+        return this.finish(target, page, undefined, revision !== this.source.revision(target.key), limit, revision, projectionRev);
+      } catch (err) {
+        checkFlight();
+        requireSessionOwner(target, this.source.current(target.agent));
+        if (err instanceof SessionRevisionMissing && !err.current()) {
+          if (!retriedRecoveredMissing) {
+            retriedRecoveredMissing = true;
+            continue;
+          }
+          throw new RpcFailure("conflict", "对话已更新，请重新读取");
+        }
+        if (isTerminalNotFoundUnifloError(err)) {
+          this.projectedCache.invalidateSession(target.key);
+          this.source.missing(target);
+          return { sessionKey: null, events: [], more: false, nextBefore: null };
+        }
+        if (isTransientUnifloEventsError(err)) throw new SessionReadFailure(err, false);
+        throw err;
       }
-      if (isTransientUnifloEventsError(err)) throw new SessionReadFailure(err, false);
-      throw err;
     }
   }
 

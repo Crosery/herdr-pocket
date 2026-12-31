@@ -15,6 +15,7 @@ import { PocketSheet } from "../pocket";
 import { Row, RowDivider, Toggle } from "../rows";
 import { HarnessAvatar } from "../ui";
 import { agentSpace, agentTitle, canUseMobileChatUi, shortPath } from "../../lib/format";
+import { isAgentCompleted } from "../../lib/mobileProjectLocator";
 import { call } from "../../lib/relay";
 import { createRestoreSettings, restoreCopy, restoreRequest } from "../../lib/restoreSettings";
 import { useLive } from "../../lib/store";
@@ -350,7 +351,8 @@ export function ExperimentalSessionPreviewSheet({
           >
             <HarnessAvatar harness={agent.harness} isShell={agent.isShell} dim={!online} size={32} />
             <Text numberOfLines={4} style={{ flex: 1, minWidth: 0, fontSize: 13.5, lineHeight: 20, color: p.ink }}>
-              {sessionPreview(agent.preview) || (online ? agentStatusLabel(agent) : "离线")}
+              {sessionPreview(agent.preview, { completed: isAgentCompleted(agent, online), errored: Boolean(agent.errored) }) ||
+                (online ? agentStatusLabel(agent) : "离线")}
             </Text>
           </View>
           <View style={{ gap: 2 }}>
