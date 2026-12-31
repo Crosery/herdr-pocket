@@ -1253,7 +1253,7 @@ describe("End-to-end CLI comprehension contracts (7 Codex scenarios + help parit
     // Skill stays strictly <= 40 lines and includes Codex routing guide + negative triggers
     const bundle = renderHrpSkillBundle();
     assert.ok(bundle.lines <= 40, `SKILL.md exceeded 40 lines: ${bundle.lines}`);
-    assert.match(bundle.skillMd, /Locate yourself or inspect this tab: use `hrp where`/);
+    assert.match(bundle.skillMd, /Locate yourself or inspect this tab: use `atma where`/);
     assert.match(bundle.skillMd, /Reading does not contact the colleague\./);
     assert.match(bundle.skillMd, /Do NOT trigger for general coding/i);
 

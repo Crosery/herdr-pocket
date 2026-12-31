@@ -25,7 +25,7 @@ function configure(aiBrowser: boolean, computerUse: boolean, hrpAutoCollab: bool
   );
 }
 function metadata(text: string) {
-  const match = /^---\nname: hrp\ndescription: ([^\n]+)\n---\n/.exec(text);
+  const match = /^---\nname: atma\ndescription: ([^\n]+)\n---\n/.exec(text);
   assert.ok(match);
   return match[1]!;
 }
@@ -85,7 +85,7 @@ test("a deliberate auto-collaboration opt-in provisions detected harnesses and k
   const h = host();
   configure(true, true, true);
   h.checkSettings();
-  const extra = join(home, ".dsh", "skills", "hrp", "SKILL.md");
+  const extra = join(home, ".dsh", "skills", "atma", "SKILL.md");
   assert.ok(existsSync(extra));
   const entry = metadata(readFileSync(extra, "utf8"));
   configure(false, true, true);
@@ -94,7 +94,7 @@ test("a deliberate auto-collaboration opt-in provisions detected harnesses and k
   assert.equal(readFileSync(extra, "utf8"), expected.skillMd);
   assert.equal(metadata(expected.skillMd), entry);
   assert.equal(
-    readFileSync(join(home, ".dsh", "skills", "hrp", "reference", "plugin-browser.md"), "utf8"),
+    readFileSync(join(home, ".dsh", "skills", "atma", "reference", "plugin-browser.md"), "utf8"),
     expected.references["reference/plugin-browser.md"],
   );
 });
@@ -108,7 +108,7 @@ test("plugin changes leave user-authored files alone and an unreadable target ca
   try {
     configure(false, false, false);
     mkdirSync(path, { recursive: true });
-    mkdirSync(join(other, ".claude", "skills", "hrp"), { recursive: true });
+    mkdirSync(join(other, ".claude", "skills", "atma"), { recursive: true });
     writeFileSync(handwritten, "# Custom local skill");
     installHrpSkill({ homeDir: other, harness: "codex", configPath });
     const h = host();
@@ -125,9 +125,9 @@ test("plugin changes leave user-authored files alone and an unreadable target ca
 test("startup and opt-in preserve unrelated skills and isolate inaccessible targets across all harnesses", async () => {
   const { ensureExperimentalHrpCollabSkill } = await import("../src/hrpSkill.ts");
   const homeDir = join(root, "auto");
-  const custom = "# Local workflow\nSee # hrp — Dynamic Index Skill for more details.\n";
-  const customDir = join(homeDir, ".agents", "skills", "hrp");
-  const extra = join(homeDir, ".dsh", "skills", "hrp");
+  const custom = "# Local workflow\nSee # atma — Dynamic Index Skill for more details.\n";
+  const customDir = join(homeDir, ".agents", "skills", "atma");
+  const extra = join(homeDir, ".dsh", "skills", "atma");
   for (const dir of [customDir, extra]) {
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "SKILL.md"), custom);

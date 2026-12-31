@@ -276,11 +276,11 @@ describe("OpenCU upstream attribution & dynamic hrp skill index", () => {
       assert.match(cuRef, /STOPPED_BY_PERSON/);
 
       const browserRef = bundle.references["reference/plugin-browser.md"]!;
-      assert.match(browserRef, /hrp plugin browser run/);
-      assert.match(browserRef, /hrp plugin browser eval/);
-      assert.match(browserRef, /hrp plugin browser cdp/);
-      assert.match(browserRef, /hrp plugin browser fetch/);
-      assert.match(browserRef, /hrp plugin browser screenshot/);
+      assert.match(browserRef, /atma plugin browser run/);
+      assert.match(browserRef, /atma plugin browser eval/);
+      assert.match(browserRef, /atma plugin browser cdp/);
+      assert.match(browserRef, /atma plugin browser fetch/);
+      assert.match(browserRef, /atma plugin browser screenshot/);
       assert.match(browserRef, /--save-as/);
       assert.match(browserRef, /waitForFunction\(fn, undefined, \{ timeout \}\)/);
     } finally {

@@ -419,7 +419,7 @@ describe("agents wait + timeouts + named constants", () => {
     assert.ok(bundle.lines <= 40);
     const platform = bundle.references["reference/platform.md"] ?? "";
     assert.ok(platform.length > 0, "platform.md rendered");
-    for (const needle of ["--wait-ready", "--task", "PANE_NOT_READY", "codex_account_routing", "hrp agents wait", "4096", "hrp tasks batch", "/v1/host/tasks", "no `--cwd`"]) {
+    for (const needle of ["--wait-ready", "--task", "PANE_NOT_READY", "codex_account_routing", "atma agents wait", "4096", "atma tasks batch", "/v1/host/tasks", "no `--cwd`"]) {
       assert.ok(platform.includes(needle), `platform.md missing ${needle}`);
     }
   });

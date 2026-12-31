@@ -551,8 +551,10 @@ function foldEventsInternal(
 ): InternalFoldEventsResult {
   const matchAskResult = opts?.isAskResult ?? isAskQuestionResultOutput;
   const promotionPlan = resolveUserVisibleToolPromotions(events);
+  const hasPromotions = promotionPlan.promotedByCallIndex.size > 0;
+  const hasSuppressedResults = promotionPlan.suppressedResultIndices.size > 0;
   const rows: Row[] = [];
-  const openToolIdxByCallId = new Map<string, number[]>();
+  const openToolIdxByCallId = new Map<string, number | number[]>();
   const lastCompletedToolIdxByCallId = new Map<string, number>();
   const openToolIndices: number[] = [];
   let openQuestionCount = 0;
@@ -590,45 +592,45 @@ function foldEventsInternal(
   };
 
   const pushOpenToolIdx = (callId: string, idx: number) => {
-    let q = openToolIdxByCallId.get(callId);
-    if (!q) {
-      q = [];
-      openToolIdxByCallId.set(callId, q);
-    }
-    q.push(idx);
+    const cur = openToolIdxByCallId.get(callId);
+    if (cur === undefined) openToolIdxByCallId.set(callId, idx);
+    else if (typeof cur === "number") openToolIdxByCallId.set(callId, [cur, idx]);
+    else cur.push(idx);
   };
 
   const shiftOpenToolIdx = (callId: string): number | undefined => {
-    const q = openToolIdxByCallId.get(callId);
-    if (!q || q.length === 0) return undefined;
-    const idx = q.length === 1 ? q.pop()! : q.shift()!;
-    if (q.length === 0) openToolIdxByCallId.delete(callId);
+    const cur = openToolIdxByCallId.get(callId);
+    if (cur === undefined) return undefined;
+    if (typeof cur === "number") { openToolIdxByCallId.delete(callId); return cur; }
+    const idx = cur.length === 1 ? cur.pop()! : cur.shift()!;
+    if (cur.length === 0) openToolIdxByCallId.delete(callId);
     return idx;
   };
 
   const removeOpenToolIdx = (callId: string, rowIdx: number) => {
-    const q = openToolIdxByCallId.get(callId);
-    if (!q) return;
-    const pos = q.indexOf(rowIdx);
+    const cur = openToolIdxByCallId.get(callId);
+    if (cur === undefined) return;
+    if (typeof cur === "number") { if (cur === rowIdx) openToolIdxByCallId.delete(callId); return; }
+    const pos = cur.indexOf(rowIdx);
     if (pos >= 0) {
-      q.splice(pos, 1);
-      if (q.length === 0) openToolIdxByCallId.delete(callId);
+      cur.splice(pos, 1);
+      if (cur.length === 0) openToolIdxByCallId.delete(callId);
     }
   };
 
   const finalizeOpenTools = () => {
     if (openToolIndices.length > 0) {
-      for (let k = 0; k < openToolIndices.length; k += 1) {
-        const r = rows[openToolIndices[k]!];
-        if (r?.type === "tool" && !r.result && !r.orphaned) {
-          r.orphaned = true;
-          if (isQuestionToolName(r.call.name)) {
-            openQuestionCount = Math.max(0, openQuestionCount - 1);
+      if (openToolIdxByCallId.size > 0) {
+        for (let k = 0; k < openToolIndices.length; k += 1) {
+          const r = rows[openToolIndices[k]!];
+          if (r?.type === "tool" && !r.result && !r.orphaned) {
+            r.orphaned = true;
+            if (isQuestionToolName(r.call.name)) openQuestionCount = Math.max(0, openQuestionCount - 1);
           }
         }
+        openToolIdxByCallId.clear();
       }
       openToolIndices.length = 0;
-      openToolIdxByCallId.clear();
     }
     sawResultSinceLastCall = false;
   };
@@ -988,7 +990,7 @@ function foldEventsInternal(
         break;
       case "tool_call": {
         clearPriorStreaming();
-        const promoted = promotionPlan.promotedByCallIndex.get(i);
+        const promoted = hasPromotions ? promotionPlan.promotedByCallIndex.get(i) : undefined;
         if (promoted) {
           pendingCommandLabel = null;
           if (promoted.resultIndex > maxPromotedResultIdx) {
@@ -1027,7 +1029,7 @@ function foldEventsInternal(
           seenCallIdsList.push(e.call_id);
           seenResultIdsList.push(e.id);
         }
-        if (promotionPlan.suppressedResultIndices.has(i)) {
+        if (hasSuppressedResults && promotionPlan.suppressedResultIndices.has(i)) {
           break;
         }
         let matchedIdx = shiftOpenToolIdx(e.call_id);
@@ -1071,12 +1073,10 @@ function foldEventsInternal(
           }
           if (recovered && recoveredIdx !== undefined) {
             if (matchedOpenById && matchedIdx !== undefined && matchedIdx !== recoveredIdx) {
-              let q = openToolIdxByCallId.get(e.call_id);
-              if (!q) {
-                q = [];
-                openToolIdxByCallId.set(e.call_id, q);
-              }
-              q.unshift(matchedIdx);
+              const cur = openToolIdxByCallId.get(e.call_id);
+              if (cur === undefined) openToolIdxByCallId.set(e.call_id, matchedIdx);
+              else if (typeof cur === "number") openToolIdxByCallId.set(e.call_id, [matchedIdx, cur]);
+              else cur.unshift(matchedIdx);
             }
             row = recovered;
             matchedIdx = recoveredIdx;

@@ -109,7 +109,7 @@ describe("HRP peer.reply live delivery back to original sender (zero silent drop
       assert.equal(pushed.replyTo, tellRes.id);
       assert.equal(pushed.from, worker.a.key);
       assert.equal(pushed.text, "Worktree clean, ready to take OpenCU slice.");
-      assert.match(String(pushed.note), /do NOT call hrp agents reply/i);
+      assert.match(String(pushed.note), /do NOT call atma agents reply/i);
     } finally {
       sender.h.stop();
       worker.h.stop();

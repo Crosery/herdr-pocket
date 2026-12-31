@@ -124,11 +124,20 @@ test("Private Assistant thinking/step fold strip matches borderless inline Agent
 
         const inspect = await page.evalJson(`(async () => {
           await document.fonts.ready;
-          await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+          await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(r))));
+          const scroller = document.querySelector('.asst-chat-scroll');
           const bars = Array.from(document.querySelectorAll('.asst-exec-chain.is-chatui [data-testid="compact-trace-t3-bar"]'));
           const results = [];
           for (const bar of bars) {
-            bar.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+            if (scroller) {
+              const sr = scroller.getBoundingClientRect();
+              const br = bar.getBoundingClientRect();
+              const targetDelta = (br.top + br.height / 2) - (sr.top + sr.height / 2);
+              scroller.scrollTop = Math.max(0, scroller.scrollTop + targetDelta);
+              scroller.dispatchEvent(new Event("scroll", { bubbles: false }));
+            } else {
+              bar.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+            }
             await new Promise(r => requestAnimationFrame(r));
             const cs = getComputedStyle(bar);
             const r = bar.getBoundingClientRect();
@@ -198,9 +207,16 @@ test("Private Assistant thinking/step fold strip matches borderless inline Agent
           proseVisible: true,
         });
 
-        // Collapse back cleanly
+        // Collapse back cleanly (re-measure button center after expansion shifts scroll/layout)
+        const collapsePt = await page.evalJson(`(async () => {
+          const bar = document.querySelectorAll('.asst-exec-chain.is-chatui [data-testid="compact-trace-t3-bar"]')[1];
+          bar.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+          await new Promise(r => requestAnimationFrame(r));
+          const r = bar.getBoundingClientRect();
+          return { cx: r.left + r.width / 2, cy: r.top + r.height / 2 };
+        })()`);
         for (const type of ["mousePressed", "mouseReleased"]) {
-          await page.send("Input.dispatchMouseEvent", { type, x: second.cx, y: second.cy, button: "left", clickCount: 1 });
+          await page.send("Input.dispatchMouseEvent", { type, x: collapsePt.cx, y: collapsePt.cy, button: "left", clickCount: 1 });
         }
         await page.waitFor('document.querySelectorAll(\'[data-testid="compact-trace-t3-cards"]\').length === 0');
       }

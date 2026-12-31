@@ -656,7 +656,7 @@
 
 #assistant-profile.rc-command .rc-identity-top .rc-current-name strong {
   flex: 0 1 auto;
-  min-width: 0;
+  min-width: min(100%, 2.2em);
   font-size: calc(15.5px * var(--ts, 1));
   font-weight: 680;
   line-height: 1.35;

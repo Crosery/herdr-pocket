@@ -147,7 +147,7 @@ test("HRP platform reference explains the envelope, logs and raw-input boundary 
   assert.ok(bundle.skillMd.trimEnd().split("\n").length <= 40);
   const guidance = bundle.references["reference/platform.md"]!.split("\n").filter(line => line.includes("peer.slash_blocked"));
   assert.equal(guidance.length, 1);
-  for (const text of ["hrp agents tell", "envelope", "/new", "/clear", "hrp logs", "hrp agents send --raw", "idle", "hrp split"]) {
+  for (const text of ["atma agents tell", "envelope", "/new", "/clear", "atma logs", "atma agents send --raw", "idle", "atma split"]) {
     assert.ok(guidance[0]!.includes(text), text);
   }
 });
