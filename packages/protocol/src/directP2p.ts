@@ -42,6 +42,10 @@ export const DIRECT_BACKGROUND_UPGRADE_INTERVAL_MS = 30_000;
 export const DIRECT_BACKGROUND_UPGRADE_COOLDOWN_MS = 15_000;
 /** Rapid-recovery retry ladder (ms) for transient NetBird peer handshakes / roaming jitter (capped at 60s). */
 export const DIRECT_NETBIRD_SOFT_RETRY_STEPS_MS = [2_000, 4_000, 8_000, 15_000, 30_000, 60_000] as const;
+/** Silent background upgrade failure backoff ladder (ms) for NetBird-known hosts (capped at 60s). */
+export const DIRECT_SILENT_UPGRADE_NETBIRD_BACKOFF_MS = [30_000, 45_000, 60_000] as const;
+/** Silent background upgrade exponential backoff ladder (ms) for non-NetBird hosts: 30s -> 60s -> 2m -> 5m -> 15m. */
+export const DIRECT_SILENT_UPGRADE_GENERIC_BACKOFF_MS = [30_000, 60_000, 120_000, 300_000, 900_000] as const;
 /** Shared VPN/mesh interface name prefixes (NetBird `wt*`/`nb*`/`netbird*`, WireGuard `wg*`, Tailscale, ZeroTier, TUN/TAP/IPsec/PPP). */
 export const DIRECT_VPN_INTERFACE_PREFIXES = ["wt", "nb", "netbird", "tailscale", "wg", "utun", "tun", "tap", "zt", "ipsec", "ppp"] as const;
 export const DIRECT_NETBIRD_INTERFACE_RE = /^(?:wt\d*|nb\d+|netbird(?:\b|[\s_-].*|\d*))$/i;
@@ -117,6 +121,20 @@ export function isLoopbackDirectHost(raw: string): boolean {
   if (host === "localhost" || host === "::1") return true;
   const oct = parseDirectIpv4Octets(host);
   return oct !== null && oct[0] === 127;
+}
+
+/** Computes per-host silent background upgrade backoff (ms) after consecutive failed TCP upgrade probes. */
+export function computeSilentUpgradeBackoffMs(failures: number, isNetBirdKnown: boolean): number {
+  const ladder = isNetBirdKnown ? DIRECT_SILENT_UPGRADE_NETBIRD_BACKOFF_MS : DIRECT_SILENT_UPGRADE_GENERIC_BACKOFF_MS;
+  const idx = Math.max(0, Math.min(ladder.length - 1, Math.floor(Math.max(1, failures)) - 1));
+  return ladder[idx]!;
+}
+
+/** Returns true when a direct offer/dial error indicates the peer permanently rejects direct upgrades. */
+export function isPermanentDirectUnsupportedError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const code = (err as { code?: unknown }).code;
+  return code === "unsupported" || code === "forbidden";
 }
 
 export function isFakeIpDirectHost(raw: string): boolean {

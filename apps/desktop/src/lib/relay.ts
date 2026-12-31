@@ -9,7 +9,7 @@ import { adjustInFlightRpcCount } from "./freezeWatchdogClient";
 import {
   DIRECT_UDP_PUNCH_RPC_TIMEOUT_MS, PROTOCOL_VERSION, decodeBinaryPortalBatch, decodeBinaryPortalStreamFrame, decodePortalVideoFrame,
   isPortalBatchPacket, isPortalVideoPacket, isProxyHairpinEvictReason, normalizeStunUrlList,
-  portalCodecToMime, portalFrameAckBudgetMs, resolveReadRpcWebRtcTimeoutMs, sanitizeUserLifecycleState,
+  portalCodecToMime, portalFrameAckBudgetMs, resolveReadRpcWebRtcTimeoutMs, sanitizeUserLifecycleState, withDirectDialSlot,
   type Agent, type ClientFrame, type Device, type DeviceKind, type DirectOffer, type DirectUdpPunchParams, type DirectUdpPunchResult,
   type JoinClaim, type JoinRequest, type JoinTicket, type PairCode, type PairRequest, type PairResponse,
   type RpcError, type RpcMethod, type RpcParams, type RpcResult, type ServerFrame, type StreamKind,
@@ -701,7 +701,7 @@ class SocketClient {
   private streamCursors = new SessionStreamCursorTracker();
   private resyncInflight = new Map<string, Promise<SessionCatchupPage>>();
   private lastHiddenAt = 0; private lastHiddenMs = 0; private fastReprobe = new DirectFastReprobeRegistry();
-  private silentUpgrade = new SilentDirectUpgradeController<DirectLink>();
+  private silentUpgrade = new SilentDirectUpgradeController<DirectLink>(); private silentUpgradeAbort: AbortController | null = null;
   private netbirdKnownHosts = new Set<string>();
   private localRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private spaceInflight = new Map<string, Promise<void>>();
@@ -958,7 +958,7 @@ class SocketClient {
     if (this.closed) return;
     this.remoteAuthPaused = true;
     clearAssistantAttachmentBlobCache();
-    this.clearPong();
+    this.clearPong(); this.silentUpgradeAbort?.abort(); this.silentUpgradeAbort = null;
     if (this.initPingTimer) {
       clearTimeout(this.initPingTimer);
       this.initPingTimer = null;
@@ -1007,7 +1007,7 @@ class SocketClient {
         }
       }
     }
-    this.clearPong();
+    this.clearPong(); this.silentUpgradeAbort?.abort(); this.silentUpgradeAbort = null;
     if (this.initPingTimer) {
       clearTimeout(this.initPingTimer);
       this.initPingTimer = null;
@@ -1177,6 +1177,7 @@ class SocketClient {
         }
       }
     }
+    if (resetBackoff) this.silentUpgrade.resetBackoff();
     this.tryDirectAll(resetBackoff);
     const ws = this.ws;
     if (ws?.readyState === WebSocket.OPEN) {
@@ -2071,23 +2072,22 @@ class SocketClient {
   }
   private sweepSilentDirectUpgrades(): void {
     if (this.closed || !this.isRelayUp() || desktopRouteMemory.getRoutePreference() === "relay_only") return;
-    const localId = localHostIdStore.get();
+    if (!this.silentUpgradeAbort || this.silentUpgradeAbort.signal.aborted) this.silentUpgradeAbort = new AbortController();
+    const signal = this.silentUpgradeAbort.signal; const localId = localHostIdStore.get();
     const remoteHostIds = Object.values(liveStore.get().devices).filter((d) => d.kind === "host" && d.online && d.id !== localId && this.relayOnlineByHost.get(d.id) !== false).map((d) => d.id);
     this.silentUpgrade.sweepHosts({
-      remoteHostIds, subscribedHostIds: new Set([...this.subs.values()].map((s) => s.to)), netbirdKnownHostIds: this.netbirdKnownHosts, maxPerSweep: REMOTE_DIRECT_CONCURRENCY,
-      isHostSkipped: (id) => { const st = this.directTry.get(id); return Boolean(st?.busy || st?.next === Infinity); },
+      remoteHostIds, subscribedHostIds: new Set([...this.subs.values()].map((s) => s.to)), netbirdKnownHostIds: this.netbirdKnownHosts, maxPerSweep: REMOTE_DIRECT_CONCURRENCY, signal,
+      isHostSkipped: (id) => { const st = this.directTry.get(id); return Boolean(st?.busy || st?.next === Infinity || (!this.direct.get(id)?.open && st && Date.now() < st.next)); },
       getCurrentLink: (id) => this.direct.get(id), getRelayRttMs: () => liveStore.get().rttMs ?? null,
-      dialTcpCandidate: async (id, priority) => {
-        const rel = await this.dialPool.acquire(priority);
-        if (!rel || this.closed || !this.isRelayUp()) return null;
-        try {
-          const offer = (await this.relayCall(id, "direct.offer", {}, 6_000)) as DirectOffer;
-          if (offerHasNetBirdEndpoint(offer)) this.netbirdKnownHosts.add(id);
-          return this.closed ? null : await DirectLink.open(id, offer, this.buildDirectHandlers(), { tcpOnly: true, quietProbe: true });
-        } finally { rel(); }
-      },
+      dialTcpCandidate: (id, priority) => withDirectDialSlot(this.dialPool, { priority, signal }, async () => {
+        if (this.closed || signal.aborted || !this.isRelayUp()) return null;
+        const offer = (await this.relayCall(id, "direct.offer", {}, 6_000)) as DirectOffer;
+        if (offerHasNetBirdEndpoint(offer)) this.netbirdKnownHosts.add(id);
+        return this.closed || signal.aborted ? null : await DirectLink.open(id, offer, this.buildDirectHandlers(), { tcpOnly: true, quietProbe: true });
+      }),
+      onUnsupported: (id) => { const st = this.directTry.get(id) ?? { busy: false, next: 0, fails: 0, stallEvictions: 0, lastFailAt: 0, lastStallEvictAt: 0, lastPortalNudgeAt: 0, lastError: null }; st.next = Infinity; this.directTry.set(id, st); },
       onPromote: (to, link, prevLink, reason) => {
-        if (this.closed || !link.open) { link.close(); return; }
+        if (this.closed || signal.aborted || !link.open) { link.close(); return; }
         const st = this.directTry.get(to); if (st) { st.fails = 0; st.next = 0; st.lastError = null; }
         if (link.meshProvider === "netbird") this.netbirdKnownHosts.add(to);
         this.fastReprobe.stop(to); this.direct.set(to, link); readCoalescer.resetHost(to); const nowAt = Date.now();
@@ -2718,7 +2718,7 @@ class SocketClient {
 
   close(): void {
     this.closed = true;
-    this.clearPong();
+    this.clearPong(); this.silentUpgradeAbort?.abort(); this.silentUpgradeAbort = null;
     if (this.initPingTimer) {
       clearTimeout(this.initPingTimer);
       this.initPingTimer = null;

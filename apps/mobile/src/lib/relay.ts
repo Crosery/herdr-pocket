@@ -1,6 +1,6 @@
 import { AppState, type AppStateStatus, type NativeEventSubscription } from "react-native";
 import {
-  DirectDialPool, TransportTraffic, type WebRtcAnswerResult, PROTOCOL_VERSION,
+  DirectDialPool, TransportTraffic, type WebRtcAnswerResult, PROTOCOL_VERSION, withDirectDialSlot,
   PORTAL_INTERACTIVE_INPUT_FAILOVER_MS, classifyPortalInputLane,
   computeHairpinBackoffMs, normalizeStunUrlList, isProxyHairpinEvictReason,
   portalFrameAckBudgetMs, resolveReadRpcWebRtcTimeoutMs, SAFE_IDEMPOTENT_READ_RPCS, sanitizeUserLifecycleState,
@@ -528,7 +528,7 @@ class SocketLink implements Link {
   private suspendedPortalHosts = new Map<string, number>();
   private sessionCursors?: MobileSessionCatchupTracker;
   private relayPref?: MobileDirectRelayPreferenceTracker; private fastReprobe = new MobileFastReprobeRegistry();
-  private silentUpgrade = new MobileSilentDirectUpgradeController<DirectLink>(); private netbirdKnownHosts = new Set<string>();
+  private silentUpgrade = new MobileSilentDirectUpgradeController<DirectLink>(); private silentUpgradeAbort: AbortController | null = null; private netbirdKnownHosts = new Set<string>();
   private cursors() { return (this.sessionCursors ??= new MobileSessionCatchupTracker()); }
   private pref() { return (this.relayPref ??= new MobileDirectRelayPreferenceTracker()); }
   private readonly dialPool = new DirectDialPool(MAX_DIRECT_DIALS, MAX_QUEUED_DIALS);
@@ -594,7 +594,7 @@ class SocketLink implements Link {
           this.rttTracker.cancelPendingPing();
           this.clearPingScheduleTimers();
           for (const d of this.direct.values()) d.setSuspended(true);
-          this.cancelDials(); this.fastReprobe.stopAll(); this.silentUpgrade.clear(); this.netbirdKnownHosts.clear();
+          this.cancelDials(); this.fastReprobe.stopAll(); this.silentUpgrade.resetBackoff();
           return;
         case "probe_fast":
           // Back in front on an OPEN socket: probe with a tight 1.5s deadline on both welcomed
@@ -768,7 +768,7 @@ class SocketLink implements Link {
       this.rttTracker.reset();
       mobileLinkPriority.onSocketClose();
       (assistantMod as { onAssistantSocketDisconnected?: () => void }).onAssistantSocketDisconnected?.();
-      this.cancelDials(); this.fastReprobe.stopAll(); this.silentUpgrade.clear(); this.netbirdKnownHosts.clear();
+      this.cancelDials(); this.fastReprobe.stopAll(); this.silentUpgrade.resetBackoff();
       this.failPending("offline", "连接断开了");
       if (!this.closed) {
         this.notifyRelayStreamsDown("offline", "连接断开了");
@@ -841,7 +841,7 @@ class SocketLink implements Link {
     const prevWs = this.ws;
     this.ws = null;
     this.detachWs(prevWs);
-    this.cancelDials(); this.fastReprobe.stopAll(); this.silentUpgrade.clear(); this.netbirdKnownHosts.clear();
+    this.cancelDials(); this.fastReprobe.stopAll(); this.silentUpgrade.resetBackoff();
     // Calls sent on the old socket will never be answered: fail them now so they are asked again on the new one.
     this.failPending("offline", "连接断开了");
     this.notifyRelayStreamsDown("offline", "连接断开了");
@@ -1221,6 +1221,7 @@ class SocketLink implements Link {
 
   private tryDirectAll(now: boolean) {
     if (this.closed || AppState.currentState !== "active") return;
+    if (now) this.silentUpgrade.resetBackoff();
     const onlineIds = Object.values(useLive.getState().devices).filter((d) => d.kind === "host" && d.online).map((d) => d.id);
     for (const item of prioritizeMobileMultiHostDialOrder(onlineIds, { subscribedHostIds: new Set([...this.streams.values()].map((s) => s.to)), netbirdKnownHostIds: this.netbirdKnownHosts })) this.tryDirect(item.hostId, now);
   }
@@ -1229,22 +1230,22 @@ class SocketLink implements Link {
   }
   private sweepSilentDirectUpgrades() {
     if (this.closed || AppState.currentState !== "active" || this.ws?.readyState !== WebSocket.OPEN || mobileRouteMemory.getRoutePreference() === "relay_only") return;
+    if (!this.silentUpgradeAbort || this.silentUpgradeAbort.signal.aborted) this.silentUpgradeAbort = new AbortController();
+    const signal = this.silentUpgradeAbort.signal;
     const remoteHostIds = Object.values(useLive.getState().devices).filter((d) => d.kind === "host" && d.online).map((d) => d.id);
     this.silentUpgrade.sweepHosts({
-      remoteHostIds, subscribedHostIds: new Set([...this.streams.values()].map((s) => s.to)), netbirdKnownHostIds: this.netbirdKnownHosts, maxPerSweep: MAX_DIRECT_DIALS,
-      isHostSkipped: (id) => { const st = this.directTry.get(id); return Boolean(st?.dial || st?.unsupported || st?.next === Infinity); },
+      remoteHostIds, subscribedHostIds: new Set([...this.streams.values()].map((s) => s.to)), netbirdKnownHostIds: this.netbirdKnownHosts, maxPerSweep: MAX_DIRECT_DIALS, signal,
+      isHostSkipped: (id) => { const st = this.directTry.get(id); return Boolean(st?.dial || st?.unsupported || st?.next === Infinity || (!this.direct.get(id)?.open && st && Date.now() < st.next)); },
       getCurrentLink: (id) => this.direct.get(id), getRelayRttMs: () => useLive.getState().rttMs,
-      dialTcpCandidate: async (id, priority) => {
-        const rel = await this.dialPool.acquire(priority);
-        if (!rel || this.closed || this.ws?.readyState !== WebSocket.OPEN) return null;
-        try {
-          const offer = (await this.relayCall(id, "direct.offer", {}, DIRECT_OFFER_MS)) as DirectOffer;
-          if (mobileOfferHasNetBirdEndpoint(offer)) this.netbirdKnownHosts.add(id);
-          return this.closed ? null : await DirectLink.open(id, { ...offer, addrs: orderDirectOfferAddrs(offer.addrs, this.lastGoodDirectAddr.get(id)) }, this.buildDirectHandlers());
-        } finally { rel(); }
-      },
+      dialTcpCandidate: (id, priority) => withDirectDialSlot(this.dialPool, { priority, signal }, async () => {
+        if (this.closed || signal.aborted || AppState.currentState !== "active" || this.ws?.readyState !== WebSocket.OPEN) return null;
+        const offer = (await this.relayCall(id, "direct.offer", {}, DIRECT_OFFER_MS, signal)) as DirectOffer;
+        if (mobileOfferHasNetBirdEndpoint(offer)) this.netbirdKnownHosts.add(id);
+        return this.closed || signal.aborted || AppState.currentState !== "active" ? null : await DirectLink.open(id, { ...offer, addrs: orderDirectOfferAddrs(offer.addrs, this.lastGoodDirectAddr.get(id)) }, this.buildDirectHandlers(), signal);
+      }),
+      onUnsupported: (id) => { const st = this.directTry.get(id) ?? { next: 0, fails: 0, stallEvictions: 0 }; st.unsupported = true; st.next = Infinity; this.directTry.set(id, st); },
       onPromote: (to, link, prevLink, reason) => {
-        if (this.closed || !link.open) { link.close(); return; }
+        if (this.closed || signal.aborted || AppState.currentState !== "active" || !link.open) { link.close(); return; }
         const st = this.directTry.get(to); if (st) { st.fails = 0; st.next = 0; }
         if (link.meshProvider === "netbird") this.netbirdKnownHosts.add(to);
         this.fastReprobe.stop(to); this.lastGoodDirectAddr.set(to, link.addr); this.direct.set(to, link);
@@ -1290,6 +1291,7 @@ class SocketLink implements Link {
   }
 
   private cancelDials() {
+    this.silentUpgradeAbort?.abort(); this.silentUpgradeAbort = null;
     for (const to of this.directTry.keys()) this.cancelDial(to);
   }
 

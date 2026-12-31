@@ -235,3 +235,21 @@ export class DirectDialPool {
     };
   }
 }
+
+/**
+ * Acquires a `DirectDialPool` slot and guarantees release via `try/finally` across every exit path
+ * (early returns, disconnects, aborts, or thrown errors), making dial-slot leaks structurally impossible.
+ */
+export async function withDirectDialSlot<T>(
+  pool: DirectDialPool,
+  opts: DirectDialAcquireOptions | DirectDialPriority | undefined,
+  fn: () => Promise<T>,
+): Promise<T | null> {
+  const release = await pool.acquire(opts);
+  if (!release) return null;
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}

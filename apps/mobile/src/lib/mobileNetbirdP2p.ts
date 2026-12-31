@@ -11,14 +11,17 @@
  */
 import {
   DIRECT_BACKGROUND_UPGRADE_COOLDOWN_MS,
+  DIRECT_BACKGROUND_UPGRADE_INTERVAL_MS,
   DIRECT_MULTI_HOST_CONCURRENCY,
   DIRECT_NETBIRD_SOFT_RETRY_STEPS_MS,
   DIRECT_ROUTE_SWITCH_HYSTERESIS,
   DIRECT_TRANSPORT_ROUTE_PRIORITY,
   DIRECT_VPN_KEEPALIVE_MS,
   DIRECT_VPN_PONG_WAIT_MS,
+  computeSilentUpgradeBackoffMs,
   formatDirectMeshRouteLabel,
   formatDirectRouteStatusPill,
+  isPermanentDirectUnsupportedError,
   type DirectMeshProvider,
   type DirectOffer,
   type DirectTransportRouteKind,
@@ -34,6 +37,7 @@ export const MOBILE_SILENT_UPGRADE_RTT_PROBE_MS = 1_200;
 
 export {
   DIRECT_BACKGROUND_UPGRADE_COOLDOWN_MS,
+  DIRECT_BACKGROUND_UPGRADE_INTERVAL_MS,
   DIRECT_MULTI_HOST_CONCURRENCY,
   DIRECT_NETBIRD_SOFT_RETRY_STEPS_MS,
   DIRECT_VPN_KEEPALIVE_MS,
@@ -200,23 +204,40 @@ export interface MobileSilentUpgradeLinkLike {
 
 /** Make-before-break silent background Relay/WebRTC -> NetBird/LAN P2P upgrader for Mobile. */
 export class MobileSilentDirectUpgradeController<TLink extends MobileSilentUpgradeLinkLike> {
-  private readonly lastProbeAt = new Map<string, number>();
+  private readonly nextProbeAt = new Map<string, number>();
+  private readonly failures = new Map<string, number>();
+  private readonly unsupportedHosts = new Set<string>();
   private readonly inflight = new Set<string>();
   private readonly cooldownMs: number;
   private readonly now: () => number;
 
   constructor(opts?: { cooldownMs?: number; now?: () => number }) {
-    this.cooldownMs = Math.max(1_000, Math.floor(opts?.cooldownMs ?? DIRECT_BACKGROUND_UPGRADE_COOLDOWN_MS));
+    this.cooldownMs = Math.max(1_000, Math.floor(opts?.cooldownMs ?? DIRECT_BACKGROUND_UPGRADE_INTERVAL_MS));
     this.now = opts?.now ?? (() => Date.now());
   }
 
   canProbeHost(hostId: string, currentKind: DirectTransportRouteKind | "relay", force = false): boolean {
     if (!hostId) return false;
     if (currentKind !== "relay" && currentKind !== "webrtc-p2p" && currentKind !== "native-udp-p2p") return false;
-    if (this.inflight.has(hostId)) return false;
+    if (this.unsupportedHosts.has(hostId) || this.inflight.has(hostId)) return false;
     if (force) return true;
-    const prev = this.lastProbeAt.get(hostId) ?? 0;
-    return prev === 0 || this.now() - prev >= this.cooldownMs;
+    return this.now() >= (this.nextProbeAt.get(hostId) ?? 0);
+  }
+
+  getHostNextProbeAt(hostId: string): number {
+    return this.nextProbeAt.get(hostId) ?? 0;
+  }
+
+  markHostUnsupported(hostId: string): void {
+    if (!hostId) return;
+    this.unsupportedHosts.add(hostId);
+    this.nextProbeAt.set(hostId, Infinity);
+  }
+
+  private recordFailure(hostId: string, isNetBirdKnown: boolean): void {
+    const fails = (this.failures.get(hostId) ?? 0) + 1;
+    this.failures.set(hostId, fails);
+    this.nextProbeAt.set(hostId, this.now() + computeSilentUpgradeBackoffMs(fails, isNetBirdKnown));
   }
 
   async probeAndUpgradeHost(opts: {
@@ -225,21 +246,39 @@ export class MobileSilentDirectUpgradeController<TLink extends MobileSilentUpgra
     getRelayRttMs: () => number | null | undefined;
     dialTcpCandidate: () => Promise<TLink | null>;
     onPromote: (newLink: TLink, prevLink: TLink | undefined, reason: string) => void;
+    onUnsupported?: () => void;
+    isNetBirdKnown?: () => boolean;
+    signal?: AbortSignal;
     force?: boolean;
   }): Promise<{ promoted: boolean; reason: string }> {
+    if (opts.signal?.aborted) return { promoted: false, reason: "aborted" };
     const cur = opts.getCurrentLink();
     const curKind: DirectTransportRouteKind | "relay" = cur?.open ? cur.kind : "relay";
     if (!this.canProbeHost(opts.hostId, curKind, opts.force)) {
       return { promoted: false, reason: "cooldown-or-ineligible" };
     }
     this.inflight.add(opts.hostId);
-    this.lastProbeAt.set(opts.hostId, this.now());
+    this.nextProbeAt.set(opts.hostId, this.now() + this.cooldownMs);
     let candidate: TLink | null = null;
     try {
       candidate = await opts.dialTcpCandidate();
-      if (!candidate || !candidate.open) return { promoted: false, reason: "no-direct-candidate" };
+      if (opts.signal?.aborted) {
+        if (candidate?.open) candidate.close();
+        return { promoted: false, reason: "aborted" };
+      }
+      if (!candidate || !candidate.open) {
+        this.recordFailure(opts.hostId, Boolean(opts.isNetBirdKnown?.()));
+        return { promoted: false, reason: "no-direct-candidate" };
+      }
       const candRtt = candidate.getRttMs() ?? (await candidate.measureRtt(MOBILE_SILENT_UPGRADE_RTT_PROBE_MS));
-      if (!candidate.open) return { promoted: false, reason: "candidate-closed-during-probe" };
+      if (opts.signal?.aborted) {
+        if (candidate.open) candidate.close();
+        return { promoted: false, reason: "aborted" };
+      }
+      if (!candidate.open) {
+        this.recordFailure(opts.hostId, Boolean(opts.isNetBirdKnown?.()));
+        return { promoted: false, reason: "candidate-closed-during-probe" };
+      }
       const latest = opts.getCurrentLink();
       const latestKind: DirectTransportRouteKind | "relay" = latest?.open ? latest.kind : "relay";
       const decision = shouldUpgradeMobileDirectLink({
@@ -252,12 +291,26 @@ export class MobileSilentDirectUpgradeController<TLink extends MobileSilentUpgra
       });
       if (!decision.upgrade) {
         candidate.close();
+        this.recordFailure(opts.hostId, Boolean(opts.isNetBirdKnown?.() || candidate.meshProvider === "netbird"));
         return { promoted: false, reason: decision.reason };
       }
+      if (opts.signal?.aborted) {
+        candidate.close();
+        return { promoted: false, reason: "aborted" };
+      }
+      this.failures.delete(opts.hostId);
+      this.nextProbeAt.set(opts.hostId, this.now() + this.cooldownMs);
       opts.onPromote(candidate, latest, decision.reason);
       return { promoted: true, reason: decision.reason };
-    } catch {
+    } catch (err) {
       if (candidate?.open) candidate.close();
+      if (opts.signal?.aborted) return { promoted: false, reason: "aborted" };
+      if (isPermanentDirectUnsupportedError(err)) {
+        this.markHostUnsupported(opts.hostId);
+        opts.onUnsupported?.();
+        return { promoted: false, reason: "unsupported" };
+      }
+      this.recordFailure(opts.hostId, Boolean(opts.isNetBirdKnown?.()));
       return { promoted: false, reason: "probe-error" };
     } finally {
       this.inflight.delete(opts.hostId);
@@ -269,12 +322,15 @@ export class MobileSilentDirectUpgradeController<TLink extends MobileSilentUpgra
     subscribedHostIds?: ReadonlySet<string>;
     netbirdKnownHostIds?: ReadonlySet<string>;
     maxPerSweep?: number;
+    signal?: AbortSignal;
     isHostSkipped?: (hostId: string) => boolean;
     getCurrentLink: (hostId: string) => TLink | undefined;
     getRelayRttMs: () => number | null | undefined;
     dialTcpCandidate: (hostId: string, priority: "high" | "normal") => Promise<TLink | null>;
     onPromote: (hostId: string, newLink: TLink, prevLink: TLink | undefined, reason: string) => void;
+    onUnsupported?: (hostId: string) => void;
   }): number {
+    if (opts.signal?.aborted) return 0;
     const ordered = prioritizeMobileMultiHostDialOrder(opts.remoteHostIds, {
       subscribedHostIds: opts.subscribedHostIds,
       netbirdKnownHostIds: opts.netbirdKnownHostIds,
@@ -295,18 +351,38 @@ export class MobileSilentDirectUpgradeController<TLink extends MobileSilentUpgra
         getRelayRttMs: opts.getRelayRttMs,
         dialTcpCandidate: () => opts.dialTcpCandidate(item.hostId, item.priority),
         onPromote: (newLink, prevLink, reason) => opts.onPromote(item.hostId, newLink, prevLink, reason),
+        onUnsupported: () => opts.onUnsupported?.(item.hostId),
+        isNetBirdKnown: () => Boolean(opts.netbirdKnownHostIds?.has(item.hostId)),
+        signal: opts.signal,
       });
     }
     return launched;
   }
 
+  /** Resets exponential failure backoff on foreground resume / network switch while keeping permanent unsupported marks. */
+  resetBackoff(hostId?: string): void {
+    if (hostId) {
+      this.failures.delete(hostId);
+      if (!this.unsupportedHosts.has(hostId)) this.nextProbeAt.delete(hostId);
+      return;
+    }
+    this.failures.clear();
+    for (const id of [...this.nextProbeAt.keys()]) {
+      if (!this.unsupportedHosts.has(id)) this.nextProbeAt.delete(id);
+    }
+  }
+
   clearHost(hostId: string): void {
-    this.lastProbeAt.delete(hostId);
+    this.nextProbeAt.delete(hostId);
+    this.failures.delete(hostId);
+    this.unsupportedHosts.delete(hostId);
     this.inflight.delete(hostId);
   }
 
   clear(): void {
-    this.lastProbeAt.clear();
+    this.nextProbeAt.clear();
+    this.failures.clear();
+    this.unsupportedHosts.clear();
     this.inflight.clear();
   }
 }

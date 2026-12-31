@@ -15,18 +15,23 @@ import {
   DIRECT_MULTI_HOST_CONCURRENCY,
   DIRECT_NETBIRD_SOFT_RETRY_STEPS_MS,
   DIRECT_OVERFLOW_DIAL_STAGGER_MS,
+  DIRECT_SILENT_UPGRADE_GENERIC_BACKOFF_MS,
+  DIRECT_SILENT_UPGRADE_NETBIRD_BACKOFF_MS,
   DIRECT_VPN_KEEPALIVE_MS,
   DIRECT_VPN_PONG_WAIT_MS,
   DirectDialPool,
   compareDirectMeshProviderPriority,
+  computeSilentUpgradeBackoffMs,
   formatDirectMeshRouteLabel,
   formatDirectRouteLabel,
   formatDirectRouteStatusPill,
   isIpv6UlaDirectHost,
   isNetBirdInterfaceName,
+  isPermanentDirectUnsupportedError,
   isTailscaleInterfaceName,
   planFirstBatchDirectRace,
   sanitizeDirectEndpoints,
+  withDirectDialSlot,
   type DirectEndpoint,
 } from "../src/index.ts";
 
@@ -142,5 +147,53 @@ describe("b32 Protocol: NetBird P2P Mesh Metadata, Priority Racing & Dial Pool",
     assert.deepEqual(order, ["high-1", "normal-1"]);
     assert.equal(pool.activeCount, 0);
     assert.equal(pool.pendingCount, 0);
+  });
+
+  test("withDirectDialSlot guarantees zero slot leaks across early returns, throws, and aborts + backoff ladders", async () => {
+    const pool = new DirectDialPool(2, 4);
+    for (let i = 0; i < 20; i++) {
+      const early = await withDirectDialSlot(pool, "normal", async () => null);
+      assert.equal(early, null);
+      await assert.rejects(
+        () => withDirectDialSlot(pool, "high", async () => { throw new Error("disconnect"); }),
+        /disconnect/,
+      );
+    }
+    assert.equal(pool.activeCount, 0);
+    assert.equal(pool.pendingCount, 0);
+
+    // Abort while queued never leaks or invokes callback.
+    const hold1 = await pool.acquire("normal");
+    const hold2 = await pool.acquire("normal");
+    assert.ok(hold1 && hold2);
+    const ac = new AbortController();
+    let called = false;
+    const queued = withDirectDialSlot(pool, { priority: "normal", signal: ac.signal }, async () => {
+      called = true;
+      return "ok";
+    });
+    ac.abort();
+    assert.equal(await queued, null);
+    assert.equal(called, false);
+    hold1();
+    hold2();
+    assert.equal(pool.activeCount, 0);
+    assert.equal(pool.pendingCount, 0);
+
+    // Silent upgrade backoff ladders + permanent unsupported error classification.
+    assert.deepEqual([...DIRECT_SILENT_UPGRADE_NETBIRD_BACKOFF_MS], [30_000, 45_000, 60_000]);
+    assert.deepEqual([...DIRECT_SILENT_UPGRADE_GENERIC_BACKOFF_MS], [30_000, 60_000, 120_000, 300_000, 900_000]);
+    assert.equal(computeSilentUpgradeBackoffMs(1, true), 30_000);
+    assert.equal(computeSilentUpgradeBackoffMs(2, true), 45_000);
+    assert.equal(computeSilentUpgradeBackoffMs(9, true), 60_000);
+    assert.equal(computeSilentUpgradeBackoffMs(1, false), 30_000);
+    assert.equal(computeSilentUpgradeBackoffMs(2, false), 60_000);
+    assert.equal(computeSilentUpgradeBackoffMs(3, false), 120_000);
+    assert.equal(computeSilentUpgradeBackoffMs(4, false), 300_000);
+    assert.equal(computeSilentUpgradeBackoffMs(10, false), 900_000);
+    assert.equal(isPermanentDirectUnsupportedError({ code: "unsupported" }), true);
+    assert.equal(isPermanentDirectUnsupportedError({ code: "forbidden" }), true);
+    assert.equal(isPermanentDirectUnsupportedError({ code: "offline" }), false);
+    assert.equal(isPermanentDirectUnsupportedError(null), false);
   });
 });

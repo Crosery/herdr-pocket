@@ -354,4 +354,186 @@ describe("b32 Desktop: NetBird P2P Engine, Silent Upgrade, Multi-Host Pool & UI 
     // Zero emoji guardrail.
     assert.equal(/\p{Extended_Pictographic}/u.test(html), false);
   });
+
+  test("P1-2 & P1-3 regression: SilentDirectUpgradeController enforces exponential backoff, stops permanently on unsupported/forbidden, and respects AbortSignal", async () => {
+    let nowMs = 100_000;
+    const ctrl = new SilentDirectUpgradeController<SilentUpgradeLinkLike & { closed: boolean }>({ now: () => nowMs });
+
+    // Generic host backs off 30s -> 60s -> 120s -> 300s -> 900s on repeated TCP failures.
+    const genericExpected = [30_000, 60_000, 120_000, 300_000, 900_000, 900_000];
+    for (const stepMs of genericExpected) {
+      const r = await ctrl.probeAndUpgradeHost({
+        hostId: "host-generic",
+        getCurrentLink: () => undefined,
+        getRelayRttMs: () => 90,
+        dialTcpCandidate: async () => null,
+        onPromote: () => assert.fail("must not promote null candidate"),
+        isNetBirdKnown: () => false,
+      });
+      assert.equal(r.promoted, false);
+      assert.equal(ctrl.getHostNextProbeAt("host-generic"), nowMs + stepMs);
+      assert.equal(ctrl.canProbeHost("host-generic", "relay"), false);
+      nowMs += stepMs - 1;
+      assert.equal(ctrl.canProbeHost("host-generic", "relay"), false);
+      nowMs += 1;
+      assert.equal(ctrl.canProbeHost("host-generic", "relay"), true);
+    }
+
+    // NetBird-known host caps backoff at 30s -> 45s -> 60s.
+    for (const stepMs of [30_000, 45_000, 60_000, 60_000]) {
+      await ctrl.probeAndUpgradeHost({
+        hostId: "host-nb-backoff",
+        getCurrentLink: () => undefined,
+        getRelayRttMs: () => 90,
+        dialTcpCandidate: async () => null,
+        onPromote: () => {},
+        isNetBirdKnown: () => true,
+      });
+      assert.equal(ctrl.getHostNextProbeAt("host-nb-backoff"), nowMs + stepMs);
+      nowMs += stepMs;
+    }
+
+    // Permanent unsupported/forbidden stops probing forever even after resetBackoff().
+    let unsupportedCallbacks = 0;
+    const unsupRes = await ctrl.probeAndUpgradeHost({
+      hostId: "host-unsup",
+      getCurrentLink: () => undefined,
+      getRelayRttMs: () => 90,
+      dialTcpCandidate: async () => { throw Object.assign(new Error("no direct"), { code: "unsupported" }); },
+      onPromote: () => assert.fail("must not promote"),
+      onUnsupported: () => { unsupportedCallbacks += 1; },
+    });
+    assert.equal(unsupRes.reason, "unsupported");
+    assert.equal(unsupportedCallbacks, 1);
+    assert.equal(ctrl.getHostNextProbeAt("host-unsup"), Infinity);
+    assert.equal(ctrl.canProbeHost("host-unsup", "relay"), false);
+    ctrl.resetBackoff();
+    assert.equal(ctrl.canProbeHost("host-unsup", "relay"), false, "resetBackoff must keep permanent unsupported stop");
+    assert.equal(ctrl.canProbeHost("host-nb-backoff", "relay"), true, "resetBackoff clears transient backoff");
+
+    // AbortSignal cancels mid-dial and closes late-arriving candidate without promoting.
+    const ac = new AbortController();
+    const lateLink = makeFakeUpgradeLink({ linkKind: "vpn-p2p", meshProvider: "netbird", rttMs: 8 });
+    let promotedAfterAbort = false;
+    const abortRes = await ctrl.probeAndUpgradeHost({
+      hostId: "host-abort",
+      getCurrentLink: () => undefined,
+      getRelayRttMs: () => 90,
+      signal: ac.signal,
+      dialTcpCandidate: async () => {
+        ac.abort();
+        return lateLink;
+      },
+      onPromote: () => { promotedAfterAbort = true; },
+    });
+    assert.equal(abortRes.promoted, false);
+    assert.equal(abortRes.reason, "aborted");
+    assert.equal(promotedAfterAbort, false);
+    assert.equal(lateLink.closed, true, "aborted late candidate must be closed immediately");
+  });
+
+  test("P1-1 & P1-2 end-to-end SocketClient: zero DirectDialPool slot leak across disconnects + unsupported permanent stop", async () => {
+    const { startRelayLink, stopRelayLink } = await import("../src/lib/relay.ts");
+    const savedWs = globalThis.WebSocket;
+    const savedSetInterval = globalThis.setInterval;
+    const savedWindow = globalThis.window;
+    const savedDocument = globalThis.document;
+    const intervals: Array<() => void> = [];
+    const directOffersByHost = new Map<string, number>();
+    const relayHolder: { ws: MockRelayWs | null } = { ws: null };
+    let respondUnsupportedFor = new Set<string>(["h-unsup"]);
+    let dropOnOfferFor = new Set<string>();
+
+    class MockRelayWs {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSING = 2;
+      static CLOSED = 3;
+      readyState = MockRelayWs.OPEN;
+      onopen: (() => void) | null = null;
+      onmessage: ((ev: { data: string }) => void) | null = null;
+      onclose: ((ev: { code: number; reason?: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(url: string) {
+        if (url.includes("/v1/ws")) {
+          relayHolder.ws = this;
+          queueMicrotask(() => {
+            this.onopen?.();
+            this.onmessage?.({ data: JSON.stringify({ type: "welcome", device: { id: "desk-1", kind: "desktop", name: "Desk", online: true } }) });
+          });
+        }
+      }
+      send(raw: string) {
+        const msg = JSON.parse(raw) as { type?: string; id?: string; to?: string; method?: string };
+        if (msg.type === "rpc" && msg.method === "direct.offer" && msg.to && msg.id) {
+          directOffersByHost.set(msg.to, (directOffersByHost.get(msg.to) ?? 0) + 1);
+          if (dropOnOfferFor.has(msg.to)) {
+            this.readyState = MockRelayWs.CLOSED;
+            this.onclose?.({ code: 1006, reason: "net-drop" });
+            return;
+          }
+          if (respondUnsupportedFor.has(msg.to)) {
+            queueMicrotask(() => {
+              this.onmessage?.({ data: JSON.stringify({ type: "rpc_result", id: msg.id, error: { code: "unsupported", message: "direct disabled" } }) });
+            });
+            return;
+          }
+          queueMicrotask(() => {
+            this.onmessage?.({ data: JSON.stringify({ type: "rpc_result", id: msg.id, error: { code: "offline", message: "temp offline" } }) });
+          });
+        }
+      }
+      close() { this.readyState = MockRelayWs.CLOSED; }
+    }
+
+    (globalThis as unknown as { WebSocket: unknown }).WebSocket = MockRelayWs;
+    (globalThis as unknown as { setInterval: unknown }).setInterval = (fn: () => void, ms?: number) => {
+      if (ms === 5_000) intervals.push(fn);
+      return savedSetInterval(() => {}, 60_000);
+    };
+    (globalThis as unknown as { window: unknown }).window = { addEventListener() {}, removeEventListener() {} };
+    (globalThis as unknown as { document: unknown }).document = { visibilityState: "visible", addEventListener() {}, removeEventListener() {}, querySelectorAll() { return []; } };
+
+    try {
+      startRelayLink("https://pocket.example.com", "tok-p1-test");
+      await new Promise((r) => setTimeout(r, 20));
+      assert.ok(relayHolder.ws, "mock relay websocket must connect");
+      assert.ok(intervals.length >= 1, "watchdog tick interval must register");
+      const devices = Array.from({ length: 10 }, (_, idx) => ({
+        id: idx === 0 ? "h-unsup" : `h-rem-${idx}`,
+        kind: "host",
+        name: `Host ${idx}`,
+        online: true,
+      }));
+      relayHolder.ws.onmessage?.({ data: JSON.stringify({ type: "snapshot", devices, agents: [] }) });
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Trigger repeated ticks: unsupported host must stop permanently at 1 offer, and transient hosts obey backoff.
+      assert.equal(directOffersByHost.get("h-unsup"), 1, "unsupported host should have received exactly 1 initial offer");
+      for (let i = 0; i < 4; i++) {
+        intervals[0]!();
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.equal(directOffersByHost.get("h-unsup"), 1, "unsupported host must never re-probe on subsequent sweeps");
+
+      // Repeated disconnect cycles during sweeps must never leak dialPool slots or deadlock dials.
+      dropOnOfferFor = new Set(["h-rem-1", "h-rem-2"]);
+      for (let cycle = 0; cycle < 10; cycle++) {
+        if (relayHolder.ws) {
+          relayHolder.ws.readyState = MockRelayWs.OPEN;
+          intervals[0]!();
+          relayHolder.ws.readyState = MockRelayWs.CLOSED;
+        }
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      dropOnOfferFor = new Set();
+      assert.ok((directOffersByHost.get("h-rem-9") ?? 0) >= 1, "dialPool must stay healthy and un-deadlocked across 10 hosts & disconnect cycles");
+    } finally {
+      stopRelayLink();
+      (globalThis as unknown as { WebSocket: unknown }).WebSocket = savedWs;
+      (globalThis as unknown as { setInterval: unknown }).setInterval = savedSetInterval;
+      (globalThis as unknown as { window: unknown }).window = savedWindow;
+      (globalThis as unknown as { document: unknown }).document = savedDocument;
+    }
+  });
 });
