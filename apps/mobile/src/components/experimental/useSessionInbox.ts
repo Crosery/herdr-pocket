@@ -74,7 +74,7 @@ export function useSessionInbox(snapshot: InboxSnapshot) {
     }
     const agents = allAgents(visibleByHost).filter(a => !a.isShell && !a.dormant && !a.exitedToShell);
     const online = agents.filter(a => devices[a.deviceId]?.online);
-    const blocked = online.filter(a => a.status === "blocked");
+    const blocked = online.filter(a => Boolean(a.errored) || a.status === "blocked");
     const local = buildLocalNeedsYouFallback({ agentsByHost: visibleByHost, devices, assistantItems, projectOverview });
     // Authoritative items may not have arrived yet when a live approval was received.
     const candidates = overview && !overview.fromFallback ? [...local.items, ...overview.items] : local.items;

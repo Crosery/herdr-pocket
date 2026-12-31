@@ -39,7 +39,7 @@ export function countOnlineBlockedNonShellAgents(
     if (!list) continue;
     for (let i = 0; i < list.length; i += 1) {
       const a = list[i]!;
-      if (a.isShell || a.status !== "blocked") continue;
+      if (a.isShell || (!a.errored && a.status !== "blocked")) continue;
       if (!devices[a.deviceId]?.online) continue;
       total += 1;
     }
@@ -157,7 +157,7 @@ export function selectExperimentalAssistantLiveSummarySig(
     for (let i = 0; i < list.length; i += 1) {
       const a = list[i]!;
       if (a.isShell || !devices[a.deviceId]?.online) continue;
-      if (a.status === "blocked") blockedRawCount += 1;
+      if (a.errored || a.status === "blocked") blockedRawCount += 1;
       const eff = effectiveStatus(a);
       if (eff === "working") {
         workingCount += 1;

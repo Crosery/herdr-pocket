@@ -122,10 +122,11 @@ export function buildLocalNeedsYouFallback(input: {
   };
   for (const agent of allAgents(input.agentsByHost)) {
     const host = input.devices[agent.deviceId];
-    if (agent.isShell || !host?.online || agent.status !== "blocked") continue;
+    if (agent.isShell || !host?.online || (!agent.errored && agent.status !== "blocked")) continue;
     const ts = agent.statusSince ?? agent.updatedAt ?? Date.now();
     const sp = agentSpace(agent);
-    const summary = [host.name, sp, agent.preview?.trim() || "等待你的确认或输入"].filter(Boolean).join(" · ");
+    const detail = (agent.errored ? agent.statusNote?.trim() : "") || agent.preview?.trim() || (agent.errored ? "会话出错已暂停" : "等待你的确认或输入");
+    const summary = [host.name, sp, detail].filter(Boolean).join(" · ");
     add({
       id: `agent:${agent.key}`,
       urgency: "now",
