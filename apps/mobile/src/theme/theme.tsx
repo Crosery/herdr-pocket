@@ -1,7 +1,8 @@
-import { createContext, useContext, useDeferredValue, useEffect, useMemo, type ReactNode } from "react";
-import * as SystemUI from "expo-system-ui";
-import { useColorScheme } from "react-native";
-import { MD3DarkTheme, MD3LightTheme, PaperProvider, type MD3Theme } from "react-native-paper";
+import * as React from "react";
+import { createContext, useContext, useEffect, useMemo, type ReactNode } from "react";
+import * as RN from "react-native";
+import * as Paper from "react-native-paper";
+import type { MD3Theme } from "react-native-paper";
 import type { MD3Type } from "react-native-paper/lib/typescript/types";
 import { phoneTheme } from "../lib/phoneAppearance";
 import { useSettings } from "../lib/store";
@@ -15,7 +16,7 @@ export function usePalette(): Palette {
 }
 
 function paperFonts(): MD3Theme["fonts"] {
-  const base = MD3LightTheme.fonts;
+  const base = Paper.MD3LightTheme.fonts;
   const scale = base as unknown as Record<string, MD3Type>;
   const f = (v: string, fontFamily: string): MD3Type => ({ ...scale[v]!, fontFamily, fontWeight: "400" });
   return {
@@ -40,7 +41,7 @@ function paperFonts(): MD3Theme["fonts"] {
 }
 
 function paperTheme(p: Palette): MD3Theme {
-  const base = p.dark ? MD3DarkTheme : MD3LightTheme;
+  const base = p.dark ? Paper.MD3DarkTheme : Paper.MD3LightTheme;
   return {
     ...base,
     dark: p.dark,
@@ -80,15 +81,16 @@ function paperTheme(p: Palette): MD3Theme {
 }
 
 export function ThemeRoot({ children }: { children: ReactNode }) {
-  const scheme = useColorScheme();
+  const scheme = RN.useColorScheme ? RN.useColorScheme() : "light";
   const experimental = useSettings(s => s.mobileUiV3);
   const mode = useSettings((s) => s.themeMode);
   const activeThemeId = useExtensions((s) => s.activeThemeId);
   const installedThemes = useExtensions((s) => s.installedThemes);
   // A new look re-renders everything on screen. Deferred, the tap that picked it is answered
   // first (the tile shows it selected) and the new colours follow as one interruptible render.
-  const dark = useDeferredValue(mode === "system" ? scheme === "dark" : mode === "dark");
-  const deferredThemeId = useDeferredValue(activeThemeId);
+  const useDeferred = React.useDeferredValue ?? (<T,>(v: T) => v);
+  const dark = useDeferred(mode === "system" ? scheme === "dark" : mode === "dark");
+  const deferredThemeId = useDeferred(activeThemeId);
   const activePack = useMemo(
     () => phoneTheme(experimental, getActiveMobileThemePack({ ...useExtensions.getState(), activeThemeId: deferredThemeId, installedThemes })),
     [deferredThemeId, installedThemes, experimental],
@@ -97,8 +99,9 @@ export function ThemeRoot({ children }: { children: ReactNode }) {
   const theme = useMemo(() => paperTheme(palette), [palette]);
   useEffect(() => {
     // Window background shows behind the gesture bar on edge-to-edge Android.
-    SystemUI.setBackgroundColorAsync(palette.page).catch(() => undefined);
+    void import("expo-system-ui").then((m) => m.setBackgroundColorAsync(palette.page)).catch(() => undefined);
   }, [palette.page]);
+  const PaperProvider = Paper.PaperProvider;
   return (
     <PaletteContext.Provider value={palette}>
       <PaperProvider theme={theme}>{children}</PaperProvider>

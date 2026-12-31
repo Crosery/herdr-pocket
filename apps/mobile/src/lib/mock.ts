@@ -886,10 +886,10 @@ export function mockLink(): Link {
             platform: "linux",
             addresses: [
               { address: "192.0.2.25", kind: "lan", iface: "eth0" },
-              { address: "100.64.0.25", kind: "netbird", iface: "wt0" },
+              { address: "198.51.100.25", kind: "netbird", iface: "wt0" },
             ],
             preferredAddress: "192.0.2.25",
-            vpnAddress: "100.64.0.25",
+            vpnAddress: "198.51.100.25",
             services: [
               {
                 id: "sunshine",
@@ -941,10 +941,10 @@ export function mockLink(): Link {
             platform: "darwin",
             addresses: [
               { address: "192.0.2.24", kind: "lan", iface: "en0" },
-              { address: "100.64.0.24", kind: "netbird", iface: "wt0" },
+              { address: "198.51.100.24", kind: "netbird", iface: "wt0" },
             ],
             preferredAddress: "192.0.2.24",
-            vpnAddress: "100.64.0.24",
+            vpnAddress: "198.51.100.24",
             services: [
               {
                 id: "sunshine",

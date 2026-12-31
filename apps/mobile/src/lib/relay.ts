@@ -43,7 +43,7 @@ import {
   type DirectHandlers,
 } from "./direct";
 import { MobileFastReprobeRegistry, mobileRouteMemory } from "./routeMemory";
-import { DIRECT_MULTI_HOST_CONCURRENCY, MobileSilentDirectUpgradeController, buildMobileDirectTransportInfo, computeMobileSmartDirectRetryMs, mobileOfferHasNetBirdEndpoint, prioritizeMobileMultiHostDialOrder } from "./mobileNetbirdP2p";
+import { MobileSilentDirectUpgradeController, buildMobileDirectTransportInfo, computeMobileSmartDirectRetryMs, mobileOfferHasNetBirdEndpoint, prioritizeMobileMultiHostDialOrder } from "./mobileNetbirdP2p";
 import { dialMobileRtc, MOBILE_RTC_SIGNAL_MS } from "./mobileRtc";
 import {
   augmentMobilePortalStreamParams,
@@ -483,7 +483,7 @@ export function mergePortalStreamConfigParams(existing: unknown, rpcParams: unkn
 /** Reads or idempotent RPCs that may safely replay through the relay when a direct link dies under them. */
 const SAFE_AGAIN = new Set<RpcMethod>([...SAFE_IDEMPOTENT_READ_RPCS, "files.list", "files.read"]);
 
-const MAX_DIRECT_DIALS = DIRECT_MULTI_HOST_CONCURRENCY;
+const MAX_DIRECT_DIALS = 4;
 const MAX_QUEUED_DIALS = 64;
 const DIRECT_OFFER_MS = 8_000;
 const DIRECT_RETRY = {baseMs: 3_000, maxMs: 20_000};
@@ -491,7 +491,7 @@ const WELCOME_BASELINE_PING_FALLBACK_MULT = 3;
 type DirectAttempt = {
   dial?: AbortController; retry?: ReturnType<typeof setTimeout>; healthyResetTimer?: ReturnType<typeof setTimeout>;
   burstProbeTimer?: ReturnType<typeof setTimeout>; next: number; fails: number; stallEvictions: number;
-  unsupported?: boolean; hasNetBirdCandidate?: boolean;
+  unsupported?: boolean; tcpUnsupported?: boolean; hasNetBirdCandidate?: boolean;
 };
 
 class SocketLink implements Link {
@@ -1243,7 +1243,7 @@ class SocketLink implements Link {
         if (mobileOfferHasNetBirdEndpoint(offer)) this.netbirdKnownHosts.add(id);
         return this.closed || signal.aborted || AppState.currentState !== "active" ? null : await DirectLink.open(id, { ...offer, addrs: orderDirectOfferAddrs(offer.addrs, this.lastGoodDirectAddr.get(id)) }, this.buildDirectHandlers(), signal);
       }),
-      onUnsupported: (id) => { const st = this.directTry.get(id) ?? { next: 0, fails: 0, stallEvictions: 0 }; st.unsupported = true; st.next = Infinity; this.directTry.set(id, st); },
+      onUnsupported: (id) => { const st = this.directTry.get(id) ?? { next: 0, fails: 0, stallEvictions: 0 }; st.tcpUnsupported = true; this.directTry.set(id, st); },
       onPromote: (to, link, prevLink, reason) => {
         if (this.closed || signal.aborted || AppState.currentState !== "active" || !link.open) { link.close(); return; }
         const st = this.directTry.get(to); if (st) { st.fails = 0; st.next = 0; }
@@ -1440,6 +1440,7 @@ class SocketLink implements Link {
         const handlers = this.buildDirectHandlers();
         let link: DirectLink;
         try {
+          if (t.tcpUnsupported) throw new RelayError("unsupported", "直连不支持");
           const offer = await this.relayCall(to, "direct.offer", {}, DIRECT_OFFER_MS, dial.signal) as DirectOffer;
           if (mobileOfferHasNetBirdEndpoint(offer)) { t.hasNetBirdCandidate = true; this.netbirdKnownHosts.add(to); }
           if (!current()) return;

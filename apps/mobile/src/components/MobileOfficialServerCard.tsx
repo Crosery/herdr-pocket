@@ -10,12 +10,11 @@
  * - Light & Dark themed strictly via `usePalette()`, zero emojis, zero raw tokens in UI/logs.
  */
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Image, Pressable, StyleSheet, View } from "react-native";
+import * as RN from "react-native";
+const { Pressable, StyleSheet, View } = RN;
+const RnImage = RN.Image;
 import { Text } from "react-native-paper";
-import * as Clipboard from "expo-clipboard";
-import * as Linking from "expo-linking";
 import { MaterialCommunityIcons } from "@expo/vector-icons";
-import { saveToken } from "../lib/auth";
 import { pairingMustRestartLink } from "../lib/linkRestart";
 import {
   CANONICAL_MOBILE_OAUTH_REDIRECT_URI,
@@ -45,13 +44,14 @@ import {
   type PendingOAuthLoginAttempt,
   type StoredOfficialAuthSession,
 } from "../lib/mobileOfficialAuth";
-import { startLink, stopLink } from "../lib/relay";
 import { defaultDeviceName } from "../lib/session";
 import { useSettings } from "../lib/store";
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space, type Palette } from "../theme/tokens";
-import { PocketButton, PocketSpinner } from "./pocket";
-import { Card } from "./ui";
+
+function InlineSpinner({ size = 14, color }: { size?: number; color: string }) {
+  return <MaterialCommunityIcons name="loading" size={size} color={color} />;
+}
 
 const DEFAULT_PROBE_DEBOUNCE_MS = 220;
 
@@ -72,7 +72,9 @@ export interface MobileOfficialServerCardProps {
 async function defaultActivateEnrolledDevice(enrolled: MobileOAuthDeviceEnrollment, serverUrl: string): Promise<void> {
   const { server: prevServer, deviceId: prevDeviceId } = useSettings.getState();
   const restart = pairingMustRestartLink({ server: prevServer, deviceId: prevDeviceId }, { server: serverUrl, deviceId: enrolled.device.id });
+  const { startLink, stopLink } = await import("../lib/relay");
   stopLink();
+  const { saveToken } = await import("../lib/auth");
   await saveToken(enrolled.token);
   useSettings.getState().set({ server: serverUrl, deviceId: enrolled.device.id, deviceName: enrolled.device.name, lastServer: serverUrl });
   if (restart) startLink(serverUrl, enrolled.token);
@@ -107,7 +109,7 @@ function OAuthProviderButton({
         { backgroundColor: pressed ? pressedBg : bg, borderColor, opacity: disabled && !loading ? 0.5 : 1, transform: [{ scale: pressed ? 0.97 : 1 }] },
       ]}
     >
-      {loading ? <PocketSpinner size={16} color={fg} /> : <MaterialCommunityIcons name={isGitHub ? "github" : "google"} size={18} color={fg} />}
+      {loading ? <InlineSpinner size={16} color={fg} /> : <MaterialCommunityIcons name={isGitHub ? "github" : "google"} size={18} color={fg} />}
       <Text numberOfLines={1} style={[styles.providerBtnLabel, { color: fg }]}>
         {loading ? `正在前往 ${formatOAuthProviderLabel(provider)}…` : label}
       </Text>
@@ -213,11 +215,17 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
 
   useEffect(() => {
     let active = true;
-    void Linking.getInitialURL()
-      .then((initialUrl) => { if (active && initialUrl && isOfficialOAuthCallbackUrl(initialUrl)) void completeCallbackUrl(initialUrl); })
+    let sub: { remove: () => void } | null = null;
+    void import("expo-linking")
+      .then((Linking) => {
+        if (!active) return;
+        void Linking.getInitialURL()
+          .then((initialUrl) => { if (active && initialUrl && isOfficialOAuthCallbackUrl(initialUrl)) void completeCallbackUrl(initialUrl); })
+          .catch(() => undefined);
+        sub = Linking.addEventListener("url", ({ url }) => { if (active && isOfficialOAuthCallbackUrl(url)) void completeCallbackUrl(url); });
+      })
       .catch(() => undefined);
-    const sub = Linking.addEventListener("url", ({ url }) => { if (active && isOfficialOAuthCallbackUrl(url)) void completeCallbackUrl(url); });
-    return () => { active = false; sub.remove(); };
+    return () => { active = false; sub?.remove(); };
   }, [completeCallbackUrl]);
 
   useEffect(() => {
@@ -283,7 +291,7 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
         pendingRef.current = attempt;
         await savePendingOAuthAttempt(attempt, storage);
         if (aliveRef.current) setPendingAttempt(attempt);
-        await (onOpenAuthUrl ?? ((url: string) => Linking.openURL(url)))(started.authorizeUrl);
+        await (onOpenAuthUrl ?? (async (url: string) => { const Linking = await import("expo-linking"); await Linking.openURL(url); }))(started.authorizeUrl);
       } catch (err) {
         pendingRef.current = null;
         await clearPendingOAuthAttempt(storage);
@@ -348,7 +356,7 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
 
   const handleCopyPairCode = useCallback(async () => {
     if (!pairCode) return;
-    await Clipboard.setStringAsync(pairCode.code).catch(() => undefined);
+    await import("expo-clipboard").then((Clipboard) => Clipboard.setStringAsync(pairCode.code)).catch(() => undefined);
     if (aliveRef.current) setPairCodeCopied(true);
   }, [pairCode]);
 
@@ -382,7 +390,7 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
       <View testID="mobile-official-server-card" style={{ gap: space.sm }}>
         {probeState === "loading" ? (
           <View testID="official-oauth-loading" style={[styles.pendingRow, { backgroundColor: p.surface2, borderColor: p.divider }]}>
-            <PocketSpinner size={14} color={p.accentText} />
+            <InlineSpinner size={14} color={p.accentText} />
             <Text style={{ flex: 1, fontFamily: fonts.body, fontSize: 12.5, color: p.muted }}>
               正在连接官方服务器并获取登录方式…
             </Text>
@@ -397,15 +405,15 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
                   : "当前官方服务器暂未开启账号登录，可展开下方「高级」使用配对码连接。"}
               </Text>
             </View>
-            <PocketButton
-              a11y="重新检测官方服务器"
-              variant="soft"
-              size="sm"
-              icon="refresh"
+            <Pressable
+              accessibilityRole="button"
+              accessibilityLabel="重新检测官方服务器"
               onPress={() => setProbeNonce((n) => n + 1)}
+              style={[styles.inlineActionBtn, { backgroundColor: p.accentContainer, borderColor: p.accentBorder }]}
             >
-              重新检测
-            </PocketButton>
+              <MaterialCommunityIcons name="refresh" size={14} color={p.accentText} />
+              <Text style={[styles.inlineActionText, { color: p.accentText }]}>重新检测</Text>
+            </Pressable>
           </View>
         )}
       </View>
@@ -441,8 +449,8 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
         <View testID="official-oauth-signed-in" style={{ gap: space.sm }}>
           <View style={[styles.accountBox, { backgroundColor: p.surface2, borderColor: p.divider }]}>
             <View style={[styles.avatarWrap, { backgroundColor: p.accentContainer, borderColor: p.divider }]}>
-              {avatarUrl ? (
-                <Image testID="official-oauth-avatar" source={{ uri: avatarUrl }} style={styles.avatarImg} resizeMode="cover" />
+              {avatarUrl && RnImage ? (
+                <RnImage testID="official-oauth-avatar" source={{ uri: avatarUrl }} style={styles.avatarImg} resizeMode="cover" />
               ) : (
                 <Text style={{ fontFamily: fonts.bodyBold, fontSize: 15, color: p.accentText }}>{accountName.slice(0, 1).toUpperCase()}</Text>
               )}
@@ -501,7 +509,7 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
                 ]}
               >
                 {switchingDevice ? (
-                  <PocketSpinner size={14} color={p.accentText} />
+                  <InlineSpinner size={14} color={p.accentText} />
                 ) : (
                   <MaterialCommunityIcons name="cloud-check-outline" size={15} color={p.accentText} />
                 )}
@@ -512,12 +520,12 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
             ) : null}
             {!compact ? (
               <Pressable testID="official-oauth-mint-code-btn" accessibilityRole="button" accessibilityLabel="生成电脑配对码" disabled={mintingCode || signingOut} onPress={() => void handleMintPairCode()} style={({ pressed }) => [styles.secondaryActionBtn, { backgroundColor: pressed ? p.surface3 : p.surface2, borderColor: p.divider, opacity: mintingCode || signingOut ? 0.55 : 1 }]}>
-                {mintingCode ? <PocketSpinner size={14} color={p.accentText} /> : <MaterialCommunityIcons name="laptop" size={15} color={p.accentText} />}
+                {mintingCode ? <InlineSpinner size={14} color={p.accentText} /> : <MaterialCommunityIcons name="laptop" size={15} color={p.accentText} />}
                 <Text style={{ fontFamily: fonts.bodySemi, fontSize: 12.5, color: p.ink }}>生成电脑配对码</Text>
               </Pressable>
             ) : null}
             <Pressable testID="official-oauth-logout-btn" accessibilityRole="button" accessibilityLabel="退出登录" disabled={signingOut} onPress={() => void handleLogout()} style={({ pressed }) => [styles.logoutBtn, { backgroundColor: pressed ? p.errorPressed : p.errorContainer, borderColor: p.dark ? p.divider : p.errorBorder, opacity: signingOut ? 0.6 : 1 }]}>
-              {signingOut ? <PocketSpinner size={14} color={p.error} /> : <MaterialCommunityIcons name="logout" size={15} color={p.error} />}
+              {signingOut ? <InlineSpinner size={14} color={p.error} /> : <MaterialCommunityIcons name="logout" size={15} color={p.error} />}
               <Text style={{ fontFamily: fonts.bodyBold, fontSize: 12.5, color: p.error }}>退出登录</Text>
             </Pressable>
           </View>
@@ -539,11 +547,13 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
           </View>
           {pendingAttempt ? (
             <View testID="official-oauth-pending-bar" style={[styles.pendingRow, { backgroundColor: p.surface2, borderColor: p.divider }]}>
-              <PocketSpinner size={14} color={p.accentText} />
+              <InlineSpinner size={14} color={p.accentText} />
               <Text style={{ flex: 1, fontFamily: fonts.body, fontSize: 12, color: p.muted }}>
                 等待 {formatOAuthProviderLabel(pendingAttempt.provider)} 授权返回…
               </Text>
-              <PocketButton variant="text" size="sm" onPress={handleCancelPending} a11y="取消登录">取消登录</PocketButton>
+              <Pressable accessibilityRole="button" accessibilityLabel="取消登录" onPress={handleCancelPending} style={styles.textCancelBtn}>
+                <Text style={[styles.inlineActionText, { color: p.accentText }]}>取消登录</Text>
+              </Pressable>
             </View>
           ) : null}
         </View>
@@ -564,11 +574,19 @@ export const MobileOfficialServerCard = memo(function MobileOfficialServerCard({
   if (compact) {
     return <View testID="mobile-official-server-card" style={[styles.compactCard, { backgroundColor: p.surface, borderColor: p.divider }]}>{innerContent}</View>;
   }
-  return <View testID="mobile-official-server-card"><Card style={{ padding: space.xl }}>{innerContent}</Card></View>;
+  return (
+    <View testID="mobile-official-server-card" style={[styles.fullCard, { backgroundColor: p.surface, borderColor: p.divider }]}>
+      {innerContent}
+    </View>
+  );
 });
 
 const styles = StyleSheet.create({
+  fullCard: { borderRadius: radius.card, borderWidth: 1, padding: space.xl },
   compactCard: { borderRadius: radius.md, borderWidth: 1, padding: space.lg },
+  inlineActionBtn: { flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6, borderRadius: radius.sm, borderWidth: 1, paddingHorizontal: space.md, paddingVertical: space.xs },
+  inlineActionText: { fontFamily: fonts.bodySemi, fontSize: 13 },
+  textCancelBtn: { paddingHorizontal: space.sm, paddingVertical: 4 },
   headerRow: { flexDirection: "row", alignItems: "center", gap: space.sm },
   iconBadge: { width: 34, height: 34, borderRadius: 11, borderWidth: 1, alignItems: "center", justifyContent: "center" },
   title: { fontFamily: fonts.bodyBold, fontSize: 15 },
