@@ -4,12 +4,18 @@ import type { AgentStatus } from "./index.ts";
 export interface HostCapabilities {
   guardedIdleClose?: boolean;
   workspaceImport?: boolean;
+  /** True when hostd runs the background daemon transient-error auto-resume engine. */
+  transientAutoResume?: boolean;
 }
 
 export function hostCapabilities(value: unknown): HostCapabilities | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const caps = value as Record<string, unknown>;
-  return { guardedIdleClose: caps.guardedIdleClose === true, workspaceImport: caps.workspaceImport === true };
+  return {
+    guardedIdleClose: caps.guardedIdleClose === true,
+    workspaceImport: caps.workspaceImport === true,
+    ...(caps.transientAutoResume === true ? { transientAutoResume: true } : {}),
+  };
 }
 
 export interface GuardedIdleCloseRequest {

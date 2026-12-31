@@ -24,7 +24,7 @@ import { captureFoldedBaselineSnapshot, hasActiveOutgoingTickerNeed, stabilizeRe
 import { isSpacerIntersectingViewport } from "../lib/chatWindow";
 import { useChatWindow } from "../lib/useChatWindow";
 import { POCKET_SELECT_SUBAGENT_EVENT, setSwarmMessageSignals, setSwarmSubsSnapshot, type PocketSelectSubagentDetail } from "../components/harnesses/swarmSubsStore";
-import { AUTO_RESUME_MAX_RETRIES, AUTO_RESUME_PROMPT, autoResumeStore, computeAutoResumeDelayMs, detectAutoResumeCandidate, setAgentAutoResumeEnabled } from "../lib/autoResume";
+import { AUTO_RESUME_MAX_RETRIES, AUTO_RESUME_PROMPT, autoResumeStore, computeAutoResumeDelayMs, detectAutoResumeCandidate, isPermanentAgentErrorKind, setAgentAutoResumeEnabled } from "../lib/autoResume";
 import { useClientConfig } from "../lib/config";
 import { POCKET_PEER_CARD_TOGGLE_EVENT, PeerReturn, type PocketPeerCardToggleDetail } from "../components/PeerMessageRow";
 import { AgentUsageCard, type UsageAnchorRect } from "../components/AgentUsageCard";
@@ -752,6 +752,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const quotaErrorRecoveryProps = useAgentQuotaRecoveryCardProps(agent);
   const localHostId = useLocalHostDeviceId();
   const hostOnline = liveStore.use((s) => s.devices[agent.deviceId]?.online ?? true);
+  const hostDaemonAutoResume = liveStore.use((s) => s.devices[agent.deviceId]?.capabilities?.transientAutoResume === true);
   // Primitive key keeps `hostSources` referentially stable across device heartbeat snapshots
   // so the session stream / `session.events` effect never tears down or flashes on poll ticks.
   const hostSourcesKey = liveStore.use((s) => s.devices[agent.deviceId]?.sources?.join(",") ?? "");
@@ -4269,19 +4270,29 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   submitComposerRef.current = submitComposer;
 
   // Dynamic Auto-Resume on recoverable transient errors (429 / 5xx / network / stream drop).
+  // When hostd advertises `capabilities.transientAutoResume`, hostd owns background+foreground
+  // auto-resume delivery (so switching tabs / minimizing Desktop / Mobile still recovers without
+  // double-sending); Desktop keeps the visible countdown pill and falls back on legacy/mock hosts.
   useEffect(() => {
-    if (!autoResumeEnabled || agent.isShell || activeSub || !visible) {
+    if (!autoResumeEnabled || agent.isShell || agent.dormant || activeSub || !visible) {
       cancelPendingAutoResume();
       return;
     }
-    if (agent.status === "working" || agent.status === "blocked" || isTurnBusy) {
+    const isInteractiveBlocked =
+      agent.status === "blocked" && !(agent.errored && !agent.interaction && !agent.statusKind);
+    if (
+      agent.status === "working" ||
+      isInteractiveBlocked ||
+      isPermanentAgentErrorKind(agent.errorKind) ||
+      isTurnBusy
+    ) {
       cancelPendingAutoResume();
       return;
     }
     const candidate = detectAutoResumeCandidate(displayedEvents, autoResumeHandledErrorIdRef.current);
     if (!candidate) {
       cancelPendingAutoResume();
-      if (agent.status === "done" || agent.status === "idle") {
+      if ((agent.status === "done" || agent.status === "idle") && !detectAutoResumeCandidate(displayedEvents, null)) {
         autoResumeStreakRef.current = 0;
       }
       return;
@@ -4292,6 +4303,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
     const attempt = autoResumeStreakRef.current + 1;
     const delayMs = computeAutoResumeDelayMs(autoResumeStreakRef.current);
     const deadline = Date.now() + delayMs;
+    const handledByDaemon = hostDaemonAutoResume && (agent.source === "hc" || agent.source === "herdr");
     setAutoResumePending({
       errorId: candidate.errorId,
       summary: candidate.summary,
@@ -4310,16 +4322,25 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
       autoResumeHandledErrorIdRef.current = candidate.errorId;
       autoResumeStreakRef.current = attempt;
       cancelPendingAutoResume();
-      submitComposerRef.current(AUTO_RESUME_PROMPT);
+      if (!handledByDaemon) {
+        submitComposerRef.current(AUTO_RESUME_PROMPT);
+      }
     }, delayMs);
   }, [
     activeSub,
+    agent.dormant,
+    agent.errorKind,
+    agent.errored,
+    agent.interaction,
     agent.isShell,
+    agent.source,
     agent.status,
+    agent.statusKind,
     autoResumeEnabled,
     autoResumePending?.errorId,
     cancelPendingAutoResume,
     displayedEvents,
+    hostDaemonAutoResume,
     isTurnBusy,
     visible,
   ]);

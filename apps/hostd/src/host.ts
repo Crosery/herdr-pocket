@@ -3,7 +3,7 @@ import { buildAcpPromptFailureEvent } from "./acpConfigReceipt.ts";
 import { HERDR_APP_CREATE_TIMEOUT_MS, HERDR_WORKSPACES_SWR_BUDGET_MS, executeFastSpaceRenameRpc, isHerdrCommandTimeoutError, raceSwrWithFallback, runFastViaApp } from "./spaceFastPath.ts";
 import { isFoldedQuestion, LiveQuestions } from "./liveQuestion.ts";
 import { callSummary } from "./rpcSummary.ts";
-import { InlineQuotaRecovery, foregroundEventRole } from "./inlineQuotaRecovery.ts";
+import { InlineQuotaRecovery, foregroundEventRole } from "./inlineQuotaRecovery.ts"; import { TransientAutoResumeEngine } from "./transientAutoResume.ts";
 import { ProjectHandoff } from "./projectHandoff.ts";
 import { WorkspaceImports } from "./workspaceImport.ts";
 import { GuardedIdleClose, type GuardedTerminalBackend } from "./guardedIdleClose.ts";
@@ -802,7 +802,7 @@ export class Host {
   /** Screen-verified active interactive prompt (Ask menu / approval / auth) bound to its CAS raw state signature. */
   private activeInteractionByAgent = new Map<string, { rawSig: string; interaction: AgentInteraction }>();
   /** Screen-verified active inline runtime error (`quota`/`rate_limit`/`credits`/`network`/`auth`/`provider`/`error`). */
-  private readonly inlineQuotaRecovery = new InlineQuotaRecovery();
+  private readonly inlineQuotaRecovery = new InlineQuotaRecovery(); readonly transientAutoResume = new TransientAutoResumeEngine({ enabled: () => !this.opts.readOnly && this.restorePolicy().autoResume, getAgent: (k) => this.agents.find((a) => a.key === k), readSessionEvents: async (s, limit) => (this.sources.includes("uniflo") ? (await this.uniflo.events(s, limit, undefined, { priority: "background" })).events : []), hasQueuedSend: (k) => this.sendQueues.has(k), sendResumePrompt: (a, text) => { if (this.stopped || this.opts.readOnly || !this.sources.includes(a.source)) return; this.lastSendAtByAgent.set(a.key, Date.now()); this.inlineQuotaErrorByAgent.delete(a.key); this.unifloTailErrorByAgent.delete(a.key); this.enqueueSend(a, text, true, "auto", { deviceId: this.deviceId, ...(a.sessionKey ? { sessionKey: a.sessionKey } : {}), ...(a.programPid ? { programPid: a.programPid } : {}), requireAgent: true }); }, log: (lvl, msg, data) => this.note(lvl, "auto_resume.transient", msg, data) });
   private inlineQuotaErrorByAgent = new Map<string, { rawSig: string; error: ScreenInlineError }>();
   private screenSwarmWarningByAgent = new Map<string, ScreenSwarmWarning>();
   private unifloTailErrorByAgent = new Map<string, UnifloTailError>();
@@ -1786,7 +1786,7 @@ export class Host {
       version: PROTOCOL_VERSION,
       platform: platform(),
       sources: this.sources,
-      capabilities: { guardedIdleClose: this.idleClose.supported(), workspaceImport: !this.opts.readOnly && this.sources.includes("hc") },
+      capabilities: { guardedIdleClose: this.idleClose.supported(), workspaceImport: !this.opts.readOnly && this.sources.includes("hc"), transientAutoResume: !this.opts.readOnly },
       appVersion: HOSTD_VERSION,
       tools: this.tools(),
     });
@@ -1843,7 +1843,7 @@ export class Host {
     stopSharedOpenCuAutoUpdater();
     void shutdownComputerUsePlugin();
     this.chunkedPut.dispose();
-    this.accountRegistryInstance?.stop(); this.quotaRecoveryInstance?.stop();
+    this.accountRegistryInstance?.stop(); this.quotaRecoveryInstance?.stop(); this.transientAutoResume.stop();
     this.assistantServices.close();
     void this.directP2p.stop(); this.direct.stop(); this.webrtc.stop();
     for (const stop of this.streamStops.values()) stop();
@@ -2318,7 +2318,7 @@ export class Host {
       if (this.todoFor(agent)?.observe(ev)) { this.runtimeViewReads.drop(binding(agent)); this.publish(); }
       const role = foregroundEventRole(ev);
       const rawTermForBlock = agent.source === "hc" ? this.hc.terminals.get(agent.localId) : undefined;
-      this.ongoingGoals.observeSessionEvent(ongoingGoalIdentity(agent, rawTermForBlock?.created_ms), ev);
+      this.ongoingGoals.observeSessionEvent(ongoingGoalIdentity(agent, rawTermForBlock?.created_ms), ev); this.transientAutoResume.observeLiveEvent(agent, sessionKey, ev);
       const quotaRecovered = this.inlineQuotaRecovery.observe(agent, rawTermForBlock, ev, role);
       const rawBlockedCand = Boolean(rawTermForBlock && canResumeStaleBlocked({
         status: HcAdapter.status(rawTermForBlock), statusKind: HcAdapter.statusKind(rawTermForBlock),
@@ -2585,7 +2585,7 @@ export class Host {
       if (!this.darwinLsofCooldown.shouldDefer(false)) void this.refreshDarwinFdHints(this.agents);
     }
     const published = this.modelHandoffs.project(this.agents, this.hc.terminals);
-    this.reconcileStreams(prevAgents, published);
+    this.reconcileStreams(prevAgents, published); this.transientAutoResume.observeAgents(published);
     if (this.sources.includes("hc")) {
       this.sessionRestorer.observe(this.hc.terminals, published);
     }
@@ -6088,7 +6088,7 @@ export class Host {
           throw new RpcFailure("conflict", "终端正等待目录信任或登录确认，请先在卡片或终端中确认后再发送对话消息");
         }
       }
-      this.lastSendAtByAgent.set(a.key, hostTs);
+      this.lastSendAtByAgent.set(a.key, hostTs); this.transientAutoResume.noteUserSend(a.key, p.text, hostTs);
       if (p.enter !== false) this.ongoingGoals.observeUserCommand(ongoingGoalIdentity(a, this.hc.terminals.get(a.localId)?.created_ms), p.text, hostTs);
       const status = a.status;
       if (a.source === "hc" && (a.isShell || isExitedToShell(a))) {
@@ -6299,7 +6299,7 @@ export class Host {
             });
           }
           if (!p.auto) {
-            this.portal.observeTerminalInput(a, p.data);
+            this.portal.observeTerminalInput(a, p.data); this.transientAutoResume.noteUserSend(a.key, p.data);
             const clearedInlineQuota = /[\r\n\x03]/.test(p.data) && (this.inlineQuotaErrorByAgent.delete(a.key) || this.unifloTailErrorByAgent.delete(a.key));
             if (clearedInlineQuota) {
               this.lastSendAtByAgent.set(a.key, Date.now());
@@ -8881,7 +8881,7 @@ export class Host {
     },
     "restore.settings.get": async () => {
       syncRestoreSettings(this.opts.config, this.opts.configPath);
-      return this.restorePolicy();
+      const nextRestore = this.restorePolicy(); this.transientAutoResume.syncEnabled(!this.opts.readOnly && nextRestore.autoResume); return nextRestore;
     },
     "restore.settings.set": async (p) => {
       this.writable();
@@ -8902,7 +8902,7 @@ export class Host {
       } catch {
         throw new RpcFailure("internal", "无法保存恢复设置，请检查主机配对与配置文件");
       }
-      return this.restorePolicy();
+      const nextRestore = this.restorePolicy(); this.transientAutoResume.syncEnabled(!this.opts.readOnly && nextRestore.autoResume); return nextRestore;
     },
     "restore.list": async (p) => {
       if (!this.sources.includes("hc")) {
