@@ -1987,8 +1987,8 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
   const wasVisibleForSeenRef = useRef(false);
   const workbenchMode = shellStore.use((s) => s.workbenchMode);
   // Every visibly rendered pane (including sibling split panes in the active tab) is actively viewed,
-  // except when the whole workbench is hidden behind assistant mode.
-  const isActivelyViewed = visible && workbenchMode !== "assistant";
+  // except when the whole workbench is hidden behind assistant or standalone tasks mode.
+  const isActivelyViewed = visible && workbenchMode === "work";
   // Viewing a finished ("done") session at ANY scroll offset acknowledges it — do not require `atBottom`.
   const canMarkSeen = canMarkAgentSeenWhenActive({
     visible: isActivelyViewed,
@@ -5453,7 +5453,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           shellState.palette ||
           shellState.browserHubOpen ||
           shellState.recoveryOpen ||
-          shellState.workbenchMode === "assistant" ||
+          shellState.workbenchMode !== "work" ||
           overlayStore.get().open > 0,
       );
       const domCtx = resolveChatCtrlCDomContext({
@@ -5550,7 +5550,7 @@ export const AgentDetailPanel = memo(function AgentDetailPanel({
           shellState.browserHubOpen ||
           shellState.recoveryOpen ||
           shellState.peek ||
-          shellState.workbenchMode === "assistant",
+          shellState.workbenchMode !== "work",
       );
       const overlayOpenCount = overlayStore.get().open;
       const domCtx = resolveChatCtrlCDomContext({

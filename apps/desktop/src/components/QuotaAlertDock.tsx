@@ -261,7 +261,7 @@ export const QuotaAlertDock = memo(function QuotaAlertDock({
     if (summary?.severity !== "exhausted" || onlineHosts.length === 0 || accountsLoaded) return;
     void fetchMultiHostAccounts(onlineHosts, { sweepStandby: false });
   }, [accountsLoaded, onlineHosts, summary?.severity]);
-  const placementActive = placement !== "work-flow" || (variant === "desktop" && workbenchMode !== "assistant");
+  const placementActive = placement !== "work-flow" || (variant === "desktop" && workbenchMode === "work");
   const visible =
     placementActive &&
     Boolean(summary) &&

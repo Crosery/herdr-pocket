@@ -59,9 +59,11 @@ import {
 } from "../lib/spaceGroupsStore";
 import {
   activeTabIdForSpace, focusTabPane, focusedLeafOfTab, moveTabToSpace,
-  openAgentTab, openSettingsFrame, openTasksTab, renameSpaceInShellStore, setActiveTab, setPalette,
+  openAgentTab, openSettingsFrame, openTasksPage, renameSpaceInShellStore, setActiveTab, setPalette,
   setSelectedSpace, setWorkbenchMode, shellStore, splitActivePaneWithContent, tabLeaves, tabSpaceKey,
 } from "./shellStore";
+import { selectIncompleteTasksCount } from "./standaloneTasksNav";
+import { taskBoardStore } from "../lib/taskBoardStore";
 import { shortcutText } from "./shortcuts";
 import { SpatialHint } from "./useModifierHoldHints";
 import { buildHostSpaces, spaceColorVars, type SidebarSpace } from "./spaceSync";
@@ -1005,6 +1007,7 @@ export const ShellSidebar = memo(function ShellSidebar({
   const spaceGroupsEnabled = useClientConfig().experimental?.spaceGroups !== false;
   const spaceGroups = spaceGroupsStore.use((s) => s.groups);
   const workbenchMode = shellStore.use((s) => s.workbenchMode);
+  const openTasksCount = taskBoardStore.use(selectIncompleteTasksCount);
   const assistantUnread = assistantStore.use((s) => s.unread);
   const assistantPendingActions = assistantStore.use((s) =>
     s.items.reduce((count, item) => count + (item.action?.state === "pending" ? 1 : 0), 0),
@@ -1630,16 +1633,21 @@ export const ShellSidebar = memo(function ShellSidebar({
         </button>
         <button
           type="button"
-          className={`v3-primary-row${workbenchMode === "work" && activeTab?.kind === "tasks" ? " is-active" : ""}`}
+          className={`v3-primary-row is-tasks${workbenchMode === "tasks" ? " is-active" : ""}`}
           data-testid="sidebar-tasks-entry"
-          aria-current={workbenchMode === "work" && activeTab?.kind === "tasks" ? "page" : undefined}
-          title="打开任务"
-          onClick={() => openTasksTab()}
+          aria-current={workbenchMode === "tasks" ? "page" : undefined}
+          title={collapsed ? (openTasksCount > 0 ? `任务（${openTasksCount} 项待办）` : "任务") : `打开任务（${shortcutText("openTasks")}）`}
+          onClick={() => openTasksPage()}
         >
           <span className="v3-primary-ic" aria-hidden="true">
             <Calendar size={14} />
           </span>
           {collapsed ? null : <span className="grow truncate">任务</span>}
+          {!collapsed && openTasksCount > 0 ? (
+            <span className="v3-primary-badge mono num" data-testid="sidebar-tasks-badge">
+              {openTasksCount > 99 ? "99+" : openTasksCount}
+            </span>
+          ) : null}
         </button>
       </nav>
 

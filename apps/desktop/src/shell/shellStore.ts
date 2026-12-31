@@ -5,6 +5,7 @@ import {
   remapShellIds, resolveFileInShell, retainLocalPanes, sameFile, sameOpenFile, uniqueShellTabs,
 } from "./fileTabDedupe";
 import { dirtyFilePanesStore } from "./dirtyFilePanes";
+import { getTasksReturnMode, hasStandaloneTasksHost, prepareOpenTasksPageTransition, stripLegacyTasksTabs, type OpenTasksPageOptions } from "./standaloneTasksNav";
 import { finishClosedBrowserLeaves } from "./browserSpaceLifecycle";
 import { findClosingSpaceForSpaceKey, isAgentHiddenBySpaceClose, isTabHiddenBySpaceClose, resolveDesktopAgentSpace } from "./spaceCloseState";
 import {
@@ -218,8 +219,8 @@ export type TasksTab = TabSplitFields & {
 };
 export type ShellTab = AgentTab | FileTab | WebTab | DiffTab | PortalTab | AiBrowserTab | TasksTab;
 
-/** Top-level workspace layout mode: Pure Assistant Mode vs Full Multi-Pane Workbench Mode. */
-export type WorkbenchMode = "work" | "assistant";
+/** Top-level workspace layout mode: Work, Pure Assistant, or Standalone Tasks page. */
+export type WorkbenchMode = "work" | "assistant" | "tasks";
 
 /** Side panel sections (Herdr: files / changes; ours adds git, 小羊, and subagent aside). */
 export type PanelId = "files" | "git" | "assistant" | "subagent";
@@ -736,8 +737,9 @@ function normalizePersistedShellState(rawInput: unknown): PersistedShellState | 
   const { tabs: liveTabs } = pruneTombstonedShellTabs(parsedTabs, treeOps);
   let localHostId: string | null = null; try { localHostId = localHostIdStore.get(); } catch { /* circular module init */ }
   const { tabs: dedupedTabs, remap: dedupeRemap } = dedupeFileTabs(liveTabs, treeOps, { localHostId });
+  const { tabs: cleanedTabs } = stripLegacyTasksTabs(dedupedTabs, treeOps);
   const rawActive = typeof raw.active === "string" ? (dedupeRemap.get(raw.active) ?? raw.active) : null;
-  const { tabs } = pruneTabsToCap(dedupedTabs, rawActive, MAX_OPEN_TABS);
+  const { tabs } = pruneTabsToCap(cleanedTabs, rawActive, MAX_OPEN_TABS);
   const validTabIds = new Set(tabs.map((t) => t.id));
   const { activeBySpace, navHistoryBySpace } = cleanPersistedSpaceMaps(
     raw.activeBySpace, raw.navHistoryBySpace, validTabIds, dedupeRemap, MAX_SPACE_NAV_HISTORY,
@@ -1397,7 +1399,7 @@ export function openAgentTab(
         : undefined,
       { baseActiveBySpace: activeBySpace },
     );
-    set({ ...nextState, selectedSpace: nextSpace, ...panelPatch });
+    set({ ...nextState, selectedSpace: nextSpace, ...panelPatch, ...(opts?.trigger !== "auto" ? { workbenchMode: "work" as WorkbenchMode } : {}) });
     if (opts?.trigger !== "auto" && !isOutboundUiStateSyncSuppressed()) {
       recordLocalFocusPosition({
         workbenchMode: "work",
@@ -1454,6 +1456,7 @@ export function openAgentTab(
     tabs: [...s.tabs, tab],
     selectedSpace: nextSpace,
     ...activationTransition(s, tab.id, nextSpace, lookup, spacesMap, { baseActiveBySpace: activeBySpace }),
+    ...(opts?.trigger !== "auto" ? { workbenchMode: "work" as WorkbenchMode } : {}),
     ...panelPatch,
   });
   if (opts?.trigger !== "auto" && !isOutboundUiStateSyncSuppressed()) {
@@ -1630,36 +1633,19 @@ export function openFileTab(
     c.kind === "file" && sameOpenFile(c, agentKey, path, absPath, { existingCwd: lookup(c.agentKey)?.cwd, localHostId: localHostIdStore.get() }),
   );
   if (hit) {
-    set(
-      focusTabAndLeaf(
-        s,
-        hit.tab,
-        hit.leaf.id,
-        scope,
-        lookup,
-        spacesMap,
-        Object.keys(patch).length || clearStaleEndLine
-          ? (c) => {
-              if (c.kind !== "file") return c;
-              const next = { ...c, ...patch };
-              if (isResolvedAlias(c, agentKey, path)) next.absPath = c.absPath;
-              if (clearStaleEndLine) {
-                next.endLine = undefined;
-                delete next.endLine;
-              }
-              return next;
-            }
-          : undefined,
-        { capturePeek: true },
-      ),
-    );
+    set({ ...focusTabAndLeaf(s, hit.tab, hit.leaf.id, scope, lookup, spacesMap,
+      Object.keys(patch).length || clearStaleEndLine ? (c) => {
+        if (c.kind !== "file") return c;
+        const next = { ...c, ...patch };
+        if (isResolvedAlias(c, agentKey, path)) next.absPath = c.absPath;
+        if (clearStaleEndLine) { next.endLine = undefined; delete next.endLine; }
+        return next;
+      } : undefined,
+      { capturePeek: true }), workbenchMode: "work" });
     return;
   }
   noteLocalLeafOpened({ kind: "file", agentKey, path, title, ...patch });
-  set({
-    tabs: [...s.tabs, { id, kind: "file", agentKey, path, title, ...patch }],
-    ...activationTransition(s, id, scope, lookup, spacesMap, { capturePeek: true }),
-  });
+  set({ tabs: [...s.tabs, { id, kind: "file", agentKey, path, title, ...patch }], ...activationTransition(s, id, scope, lookup, spacesMap, { capturePeek: true }), workbenchMode: "work" });
 }
 
 /** Updates a file pane's resolved relative `path` & `absPath` after bare-filename lookup finds a subdirectory file. */
@@ -1701,7 +1687,31 @@ export function moveTabRelative(fromId: string, targetId: string, side: "before"
   });
 }
 
-export function openTasksTab(): void {
+/** Opens the standalone top-level Tasks page without adding or mutating any workbench tab. */
+export function openTasksPage(target?: string | OpenTasksPageOptions): void {
+  const s = shellStore.get();
+  const returnMode = prepareOpenTasksPageTransition(s.workbenchMode, target);
+  set({
+    workbenchMode: "tasks",
+    peek: null,
+    ...(s.settings ? { settings: null, settingsSubTab: null } : {}),
+    returnToAssistantFromAgent: returnMode === "assistant" ? "tasks" : null,
+  });
+}
+
+/** Returns in 1 click from the standalone Tasks page to the remembered Work or Assistant context. */
+export function returnFromTasksPage(): void {
+  setWorkbenchMode(getTasksReturnMode());
+}
+
+/** Toggles between the standalone Tasks page and the remembered prior top-level surface. */
+export function toggleTasksPage(): void {
+  if (shellStore.get().workbenchMode === "tasks") returnFromTasksPage();
+  else openTasksPage();
+}
+
+export function openTasksTab(target?: string | OpenTasksPageOptions): void {
+  if (hasStandaloneTasksHost()) { openTasksPage(target); return; }
   const s = shellStore.get();
   const id = availableTabId("tasks:calendar-board", s.tabs);
   const lookup = makeLiveAgentLookup();
@@ -1709,35 +1719,17 @@ export function openTasksTab(): void {
   const returnHint = s.workbenchMode === "assistant" ? "tasks" : s.returnToAssistantFromAgent;
   const hit = findTabWithLeaf(s.tabs, (c) => c.kind === "tasks");
   if (hit) {
-    set({
-      ...focusTabAndLeaf(s, hit.tab, hit.leaf.id, s.selectedSpace, lookup, spacesMap, undefined, { capturePeek: true }),
-      workbenchMode: "work",
-      returnToAssistantFromAgent: returnHint,
-    });
+    set({ ...focusTabAndLeaf(s, hit.tab, hit.leaf.id, s.selectedSpace, lookup, spacesMap, undefined, { capturePeek: true }), workbenchMode: "work", returnToAssistantFromAgent: returnHint });
     return;
   }
-  const tab: TasksTab = {
-    id,
-    kind: "tasks",
-    title: "任务",
-    globalPinned: true,
-  };
-  set({
-    tabs: [...s.tabs, tab],
-    ...activationTransition(s, id, s.selectedSpace, lookup, spacesMap, { capturePeek: true }),
-    workbenchMode: "work",
-    returnToAssistantFromAgent: returnHint,
-  });
+  const tab: TasksTab = { id, kind: "tasks", title: "任务", globalPinned: true };
+  set({ tabs: [...s.tabs, tab], ...activationTransition(s, id, s.selectedSpace, lookup, spacesMap, { capturePeek: true }), workbenchMode: "work", returnToAssistantFromAgent: returnHint });
 }
 
 export function setWorkbenchMode(mode: WorkbenchMode, opts?: { sync?: boolean }): void {
-  set({
-    workbenchMode: mode,
-    ...(mode === "assistant" ? { returnToAssistantFromAgent: null } : {}),
-  });
-  if (opts?.sync !== false && !isOutboundUiStateSyncSuppressed()) {
-    recordLocalFocusPosition({ workbenchMode: mode });
-  }
+  if (mode === "tasks") { openTasksPage(); return; }
+  set({ workbenchMode: mode, ...(mode === "assistant" ? { returnToAssistantFromAgent: null } : {}) });
+  if (opts?.sync !== false && !isOutboundUiStateSyncSuppressed()) recordLocalFocusPosition({ workbenchMode: mode });
 }
 
 /**
@@ -1913,7 +1905,7 @@ export function openDiffTab(opts: {
       (c.commit ?? "") === (opts.commit ?? ""),
   );
   if (hit) {
-    set(focusTabAndLeaf(s, hit.tab, hit.leaf.id, scope, lookup, spacesMap, undefined, { capturePeek: true }));
+    set({ ...focusTabAndLeaf(s, hit.tab, hit.leaf.id, scope, lookup, spacesMap, undefined, { capturePeek: true }), workbenchMode: "work" });
     return;
   }
   const tab: DiffTab = {
@@ -1928,10 +1920,7 @@ export function openDiffTab(opts: {
     title,
     ...(scope ? { spaceKey: scope } : {}),
   };
-  set({
-    tabs: [...s.tabs, tab],
-    ...activationTransition(s, id, scope, lookup, spacesMap, { capturePeek: true }),
-  });
+  set({ tabs: [...s.tabs, tab], ...activationTransition(s, id, scope, lookup, spacesMap, { capturePeek: true }), workbenchMode: "work" });
 }
 
 export function openPortalTab(
@@ -1970,21 +1959,14 @@ export function openPortalTab(
       }));
       return;
     }
-    set(
-      focusTabAndLeaf(
-        s,
-        hit.tab,
-        hit.leaf.id,
-        scope,
-        lookup,
-        spacesMap,
-        (c) =>
-          c.kind === "portal"
-            ? { ...c, title, ...(opts?.activePortalId ? { activePortalId: opts.activePortalId } : {}) }
-            : c,
+    set({
+      ...focusTabAndLeaf(
+        s, hit.tab, hit.leaf.id, scope, lookup, spacesMap,
+        (c) => (c.kind === "portal" ? { ...c, title, ...(opts?.activePortalId ? { activePortalId: opts.activePortalId } : {}) } : c),
         { capturePeek: true },
       ),
-    );
+      workbenchMode: "work",
+    });
     return;
   }
   const tab: PortalTab = {
@@ -2000,10 +1982,7 @@ export function openPortalTab(
     set({ tabs: [...s.tabs, tab] });
     return;
   }
-  set({
-    tabs: [...s.tabs, tab],
-    ...activationTransition(s, id, scope, lookup, spacesMap, { capturePeek: true }),
-  });
+  set({ tabs: [...s.tabs, tab], ...activationTransition(s, id, scope, lookup, spacesMap, { capturePeek: true }), workbenchMode: "work" });
 }
 
 export function updatePortalTabActive(tabId: string, paneId: string, activePortalId: string): void {
@@ -2052,24 +2031,18 @@ export function openAiBrowserTab(
         (l) => l.content.kind === "ai-browser" && l.content.hostId === hostId && l.content.spaceId === spaceId,
       );
       if (existingInActive) {
-        set(
-          focusTabAndLeaf(
-            s,
-            activeTab,
-            existingInActive.id,
-            scope,
-            lookup,
-            spacesMap,
-            (c) =>
-              c.kind === "ai-browser"
-                ? { ...c, title: title || c.title, ...(opts?.portalId ? { portalId: opts.portalId } : {}) }
-                : c,
+        set({
+          ...focusTabAndLeaf(
+            s, activeTab, existingInActive.id, scope, lookup, spacesMap,
+            (c) => (c.kind === "ai-browser" ? { ...c, title: title || c.title, ...(opts?.portalId ? { portalId: opts.portalId } : {}) } : c),
             { capturePeek: true },
           ),
-        );
+          workbenchMode: "work",
+        });
         return;
       }
       splitTabPane(activeTab.id, null, "right", content);
+      if (shellStore.get().workbenchMode !== "work") set({ workbenchMode: "work" });
       return;
     }
   }
@@ -2117,25 +2090,14 @@ export function openAiBrowserTab(
       }));
       return;
     }
-    set(
-      focusTabAndLeaf(
-        s,
-        hit.tab,
-        hit.leaf.id,
-        scope,
-        lookup,
-        spacesMap,
-        (c) =>
-          c.kind === "ai-browser"
-            ? {
-                ...c,
-                title: title || c.title,
-                ...(opts?.portalId ? { portalId: opts.portalId } : {}),
-              }
-            : c,
+    set({
+      ...focusTabAndLeaf(
+        s, hit.tab, hit.leaf.id, scope, lookup, spacesMap,
+        (c) => (c.kind === "ai-browser" ? { ...c, title: title || c.title, ...(opts?.portalId ? { portalId: opts.portalId } : {}) } : c),
         { capturePeek: true },
       ),
-    );
+      workbenchMode: "work",
+    });
     return;
   }
 
@@ -2155,10 +2117,7 @@ export function openAiBrowserTab(
     set({ tabs: [...s.tabs, tab] });
     return;
   }
-  set({
-    tabs: [...s.tabs, tab],
-    ...activationTransition(s, id, scope, lookup, spacesMap, { capturePeek: true }),
-  });
+  set({ tabs: [...s.tabs, tab], ...activationTransition(s, id, scope, lookup, spacesMap, { capturePeek: true }), workbenchMode: "work" });
 }
 
 function isMovablePaneKind(kind: PaneContent["kind"]): boolean {
@@ -2299,10 +2258,7 @@ export function openWebTab(url: string, title?: string, opts?: { spaceKey?: stri
       tabs = [...s.tabs.slice(0, idx), nextTab, ...s.tabs.slice(idx)];
     }
   }
-  set({
-    tabs,
-    ...activationTransition(s, id, spaceKey, lookup, spacesMap, { capturePeek: true }),
-  });
+  set({ tabs, ...activationTransition(s, id, spaceKey, lookup, spacesMap, { capturePeek: true }), workbenchMode: "work" });
 }
 
 /**
@@ -2343,24 +2299,18 @@ export function openNativeBrowserSpaceTab(
         (l) => l.content.kind === "web" && l.content.browserSpaceId === browserSpaceId,
       );
       if (existingInActive) {
-        set(
-          focusTabAndLeaf(
-            s,
-            activeTab,
-            existingInActive.id,
-            scope,
-            lookup,
-            spacesMap,
-            (c) =>
-              c.kind === "web"
-                ? { ...c, title: title || c.title, url: url || c.url, webId: resolvedWebId }
-                : c,
+        set({
+          ...focusTabAndLeaf(
+            s, activeTab, existingInActive.id, scope, lookup, spacesMap,
+            (c) => (c.kind === "web" ? { ...c, title: title || c.title, url: url || c.url, webId: resolvedWebId } : c),
             { capturePeek: true },
           ),
-        );
+          workbenchMode: "work",
+        });
         return;
       }
       splitTabPane(activeTab.id, null, "right", content);
+      if (shellStore.get().workbenchMode !== "work") set({ workbenchMode: "work" });
       return;
     }
   }
@@ -2386,21 +2336,14 @@ export function openNativeBrowserSpaceTab(
   }
 
   if (hit) {
-    set(
-      focusTabAndLeaf(
-        s,
-        hit.tab,
-        hit.leaf.id,
-        scope,
-        lookup,
-        spacesMap,
-        (c) =>
-          c.kind === "web"
-            ? { ...c, title: title || c.title, url: url || c.url, webId: resolvedWebId }
-            : c,
+    set({
+      ...focusTabAndLeaf(
+        s, hit.tab, hit.leaf.id, scope, lookup, spacesMap,
+        (c) => (c.kind === "web" ? { ...c, title: title || c.title, url: url || c.url, webId: resolvedWebId } : c),
         { capturePeek: true },
       ),
-    );
+      workbenchMode: "work",
+    });
     return;
   }
 
@@ -2416,10 +2359,7 @@ export function openNativeBrowserSpaceTab(
     title: title || "浏览器",
     spaceKey: scope ?? null,
   };
-  set({
-    tabs: [...s.tabs, tab],
-    ...activationTransition(s, id, scope, lookup, spacesMap, { capturePeek: true }),
-  });
+  set({ tabs: [...s.tabs, tab], ...activationTransition(s, id, scope, lookup, spacesMap, { capturePeek: true }), workbenchMode: "work" });
 }
 
 export function updateWebTab(id: string, patch: Partial<Pick<WebTab, "url" | "title" | "webId">>): void {
@@ -3195,6 +3135,7 @@ export function setActiveTab(id: string, opts?: { trigger?: "click" | "shortcut"
     }
     return {
       ...s,
+      workbenchMode: "work",
       selectedSpace: nextSpace,
       ...activationTransition(s, id, nextSpace, lookup, spacesMap, { baseActiveBySpace: nextBySpace }),
       ...panelPatch,

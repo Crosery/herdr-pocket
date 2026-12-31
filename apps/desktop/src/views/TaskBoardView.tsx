@@ -82,6 +82,11 @@ import { resolveInkSceneArt } from "../lib/assistantAvatarStore";
 import { liveStore, settingsStore } from "../lib/store";
 import { openAgentTab } from "../shell/shellStore";
 import {
+  consumePendingTasksFocusId,
+  resolveTasksFocusTarget,
+  tasksPageStore,
+} from "../shell/standaloneTasksNav";
+import {
   PocketButton,
   PocketIconButton,
   PocketInput,
@@ -275,10 +280,38 @@ export const TaskBoardView = memo(function TaskBoardView() {
 
   // Slide-over Task Detail Drawer state (unified 10-field transactional draft + remote conflict reconciliation)
   const [detailTaskId, setDetailTaskId] = useState<string | null>(null);
+  const pendingFocusTaskId = tasksPageStore.use((s) => s.focusTaskId);
+  const pendingFocusSeq = tasksPageStore.use((s) => s.focusSeq);
   const detailTask = useMemo(
     () => (detailTaskId ? tasks.find((t) => t.id === detailTaskId) ?? null : null),
     [detailTaskId, tasks],
   );
+  useEffect(() => {
+    if (!pendingFocusTaskId) return;
+    const hit = resolveTasksFocusTarget(tasks, pendingFocusTaskId);
+    if (!hit) return;
+    if (hit.isDone) setHideDone(false);
+    setFilterCategory("all");
+    setPriorityFilter("all");
+    setSearchQuery("");
+    if (hit.isBacklog) {
+      setSideTab("backlog");
+    } else if (hit.targetDateKey) {
+      cal.selectDate(hit.targetDateKey, { syncCursorToTarget: true });
+      setSideTab("day");
+    }
+    setDetailTaskId(hit.task.id);
+    consumePendingTasksFocusId(hit.task.id);
+    if (typeof requestAnimationFrame === "function" && typeof document !== "undefined") {
+      requestAnimationFrame(() => {
+        const el = document.querySelector(`[data-testid="task-board-card"][data-task-id="${CSS.escape(hit.task.id)}"]`);
+        if (el instanceof HTMLElement) {
+          el.classList.add("is-focus-highlight");
+          el.scrollIntoView({ block: "nearest" });
+        }
+      });
+    }
+  }, [cal.selectDate, pendingFocusSeq, pendingFocusTaskId, tasks]);
   const detailTaskRef = useRef<TaskCard | null>(null);
   detailTaskRef.current = detailTask;
   const [detailTx, setDetailTx] = useState<DetailTransactionState | null>(null);

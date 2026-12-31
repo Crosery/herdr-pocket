@@ -72,6 +72,7 @@ export type ShortcutId =
   | "jumpAgent"
   | "jumpUrgent"
   | "settings"
+  | "openTasks"
   | "toggleTheme"
   | "newSpace"
   | "prevSpace"
@@ -135,6 +136,7 @@ export function buildShortcutsForPlatform(isMac: boolean): Shortcut[] {
     { id: "jumpAgent", category: "general", label: "快速跳转到 Agent 或标签", keys: ["Mod", "O"] },
     { id: "jumpUrgent", category: "general", label: "跳转到下一个需要你的 Agent", keys: ["Mod", "Shift", "U"] },
     { id: "settings", category: "general", label: "打开设置", keys: ["Mod", ","] },
+    { id: "openTasks", category: "general", label: "打开或返回任务页面", keys: ["Mod", "Shift", "K"] },
     { id: "toggleTheme", category: "general", label: "切换浅色 / 暗色主题", keys: ["Mod", "Shift", "L"] },
 
     // 空间

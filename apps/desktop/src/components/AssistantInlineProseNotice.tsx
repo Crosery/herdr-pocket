@@ -16,7 +16,7 @@ import {
   type Notice,
 } from "@herdr-pocket/protocol";
 import { PocketButton } from "./PocketUI";
-import { agentTitle, liveStore, lookupAgentByKey } from "../lib/store";
+import { agentTitle, liveStore, lookupAgentByKey } from "../lib/store"; import { setPendingTasksFocusId } from "../shell/standaloneTasksNav";
 import {
   anchorStatusLabel,
   formatDeliveredChannelsLabel,
@@ -333,7 +333,7 @@ const InlineDetailCard = memo(function InlineDetailCard({
                 className="asst-inline-row-jump"
                 onClick={() => {
                   if (row.targetKind === "agent" && row.targetId) onOpenAgent(row.targetId);
-                  else if (row.targetKind === "task") onOpenTask(row.targetId);
+                  else if (row.targetKind === "task") { setPendingTasksFocusId(row.targetId); onOpenTask(row.targetId); }
                 }}
               >
                 <span>直达</span>
@@ -376,7 +376,7 @@ function useInlineNoticeInteractions(opts: {
       }
       if (anchor.targetKind === "task") {
         silentAckOnJump();
-        onOpenTask(anchor.targetId);
+        setPendingTasksFocusId(anchor.targetId); onOpenTask(anchor.targetId);
         return;
       }
       if (anchor.targetKind === "file" && anchor.targetId && onOpenFile) {
@@ -413,7 +413,7 @@ function useInlineNoticeInteractions(opts: {
       }
       if (act.kind === "open_task") {
         silentAckOnJump();
-        onOpenTask(act.targetId);
+        setPendingTasksFocusId(act.targetId); onOpenTask(act.targetId);
         return;
       }
       if (act.kind === "confirm_action" && onPrefillReply) {

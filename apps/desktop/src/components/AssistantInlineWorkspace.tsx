@@ -45,7 +45,7 @@ import { isMockServer } from "../lib/mock";
 import { assistantAvatarStore, resolveAssistantDisplayName } from "../lib/assistantAvatarStore";
 import { assistantDriverStore } from "../lib/assistantDriver";
 import { voiceCallStore } from "../lib/voiceCall";
-import { openSettingsFrame, openTasksTab } from "../shell/shellStore";
+import { openSettingsFrame, openTasksPage } from "../shell/shellStore";
 import { deleteTaskCard, taskBoardStore } from "../lib/taskBoardStore";
 import { AssistantSettings, type AssistantTab } from "../views/settings/AssistantSettings";
 import { AssistantMemoryPane } from "../views/settings/AssistantMemoryPane";
@@ -1748,7 +1748,7 @@ export function AssistantAutomationSpace() {
         <div className="stack" style={{ gap: 10 }}>
           <div className="row" style={{ justifyContent: "space-between" }}>
             <div className="v3-asst-card-title"><Clock size={15} /><strong>日历与提醒</strong></div>
-            <PocketButton variant="ghost" size="sm" onClick={() => openTasksTab()}>打开日历<ChevronRight size={13} /></PocketButton>
+            <PocketButton variant="ghost" size="sm" onClick={() => openTasksPage()}>打开日历<ChevronRight size={13} /></PocketButton>
           </div>
           {!scheduledTasks.length && !reminders.length && <span className="faint">暂无待执行的任务</span>}
           {scheduledTasks.map(task => <div key={task.id} className="v3-asst-preset-row">

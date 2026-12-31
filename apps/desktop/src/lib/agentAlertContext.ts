@@ -17,7 +17,7 @@ export function visibleAgentKeys(
   const visible = new Set<string>();
   if (state.settings) return visible;
   if (state.peek) return visible.add(state.peek);
-  if (state.workbenchMode === "assistant") return visible;
+  if (state.workbenchMode === "assistant" || state.workbenchMode === "tasks") return visible;
   const id = activeTabIdForSpace(state, key => byKey.get(key), spaces);
   const tab = state.tabs.find(t => t.id === id);
   if (!tab) return state.selectedSpace ? visible : null;

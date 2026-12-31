@@ -6,8 +6,8 @@ export const AGENT_SEEN_ACK_DELAY_MS = 120;
 
 export interface AgentSeenVisibilityGuardInput {
   visible: boolean;
-  /** Current top-level workbench mode; when `"assistant"`, a hidden/mounted workbench MUST NOT dispatch `agent.seen`. */
-  workbenchMode?: "work" | "assistant";
+  /** Current top-level workbench mode; when `"assistant"` or `"tasks"`, a hidden/mounted workbench MUST NOT dispatch `agent.seen`. */
+  workbenchMode?: "work" | "assistant" | "tasks";
   overlayOpenCount: number;
   settingsOpen: boolean;
   paletteOpen: boolean;
@@ -22,6 +22,7 @@ export function canMarkAgentSeenWhenActive(input: AgentSeenVisibilityGuardInput)
   return Boolean(
     input.visible &&
       input.workbenchMode !== "assistant" &&
+      input.workbenchMode !== "tasks" &&
       input.overlayOpenCount === 0 &&
       !input.settingsOpen &&
       !input.paletteOpen &&
@@ -35,9 +36,9 @@ export function canMarkAgentSeenWhenActive(input: AgentSeenVisibilityGuardInput)
  */
 export function shouldShowWorkbenchToolboxDrawer(opts: {
   toolboxOpen: boolean;
-  workbenchMode?: "work" | "assistant";
+  workbenchMode?: "work" | "assistant" | "tasks";
 }): boolean {
-  return Boolean(opts.toolboxOpen && opts.workbenchMode !== "assistant");
+  return Boolean(opts.toolboxOpen && opts.workbenchMode !== "assistant" && opts.workbenchMode !== "tasks");
 }
 
 export interface DoneAckCandidate {

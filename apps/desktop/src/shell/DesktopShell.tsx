@@ -14,6 +14,7 @@ import {
   Bell,
   BookOpen,
   Bot,
+  Calendar,
   Columns2,
   Cpu,
   Equal,
@@ -132,6 +133,7 @@ import { Palette, type PaletteItem } from "./Palette";
 import { ShortcutHelpModal } from "./ShortcutHelpModal";
 import { ShellSidebar } from "./ShellSidebar";
 import { PureAssistantStage } from "../components/PureAssistantStage";
+import { StandaloneTasksStage } from "../components/StandaloneTasksStage";
 import { QuotaAlertDock } from "../components/QuotaAlertDock";
 import { PROJECT_BOT_ENTER_EVENT, type ExtendedProjectBotRecord } from "../lib/projectBotClient";
 import { matchLiveAgentsForBot } from "../lib/botCollaborationClient";
@@ -154,6 +156,7 @@ import {
   openNativeBrowserSpaceTab,
   openRecoveryModal,
   openSettingsFrame,
+  openTasksPage,
   openWebTab,
   rebalanceTabSplits,
   renameSpaceInShellStore,
@@ -168,12 +171,14 @@ import {
   tabLeaves,
   toggleBrowserHub,
   togglePanel,
+  toggleTasksPage,
   toggleZoomTabPane,
   unsplitTabToTabs,
   visibleTabsForSpace,
   type SplitDirection,
 } from "./shellStore";
 import { IS_MAC, matchShortcut } from "./shortcuts";
+import { registerStandaloneTasksHost } from "./standaloneTasksNav";
 import { installBrowserSpaceLifecycle } from "./browserSpaceLifecycle";
 import { installWindowFocusTelemetry } from "../lib/uiTelemetry";
 import { buildHostSpaces } from "./spaceSync";
@@ -977,6 +982,7 @@ const DesktopPaletteHost = memo(function DesktopPaletteHost({
       { id: "panel-git", group: "面板", label: "显示或隐藏 Git 管理", keys: ["Mod", "Shift", "G"], icon: GitBranch, terms: "git diff commit branch", run: () => togglePanel("git") },
       { id: "ai-browser-hub", group: "面板", label: "打开或关闭浏览器空间总览", keys: ["Mod", "Alt", "B"], icon: LayoutGrid, terms: "browser web webview ai spaces hub 浏览器 网页 空间", run: () => toggleBrowserHub() },
       { id: "panel-assistant", group: "面板", label: "和小羊说话", keys: ["Mod", "Shift", "A"], icon: Sparkles, terms: "assistant 助理", run: () => togglePanel("assistant") },
+      { id: "open-tasks", group: "应用", label: "打开任务页面", keys: ["Mod", "Shift", "K"], icon: Calendar, terms: "tasks calendar todo schedule 任务 日历 待办 排期", run: () => openTasksPage() },
       { id: "sidebar", group: "面板", label: collapsed ? "展开侧栏" : "收起侧栏", keys: ["Mod", "B"], icon: PanelLeft, run: onToggleSidebar },
       { id: "shortcut-help", group: "应用", label: "快捷键指南与帮助", keys: ["Mod", "/"], icon: Keyboard, terms: "shortcut help keymap 快捷键", run: onOpenHelp },
       { id: "jump-agent", group: "应用", label: "快速跳转到 Agent 或标签", keys: ["Mod", "O"], icon: Search, terms: "jump switch agent 跳转", run: () => setPalette("jump") },
@@ -2258,6 +2264,9 @@ export const DesktopShell = memo(function DesktopShell({
         case "assistant":
           togglePanel("assistant");
           break;
+        case "openTasks":
+          toggleTasksPage();
+          break;
       }
     };
     window.addEventListener("keydown", onKey);
@@ -2455,6 +2464,7 @@ export const DesktopShell = memo(function DesktopShell({
   );
 
   const workbenchMode = shellStore.use((s) => s.workbenchMode);
+  useLayoutEffect(() => registerStandaloneTasksHost(), []);
   useEffect(() => {
     const onEnterProject = (ev: Event) => {
       const bot = (ev as CustomEvent<ExtendedProjectBotRecord>).detail;
@@ -2475,10 +2485,10 @@ export const DesktopShell = memo(function DesktopShell({
 
   return (
     <div
-      className={`v3${collapsed ? " collapsed" : ""}${workbenchMode === "assistant" ? " is-assistant-mode" : ""}`}
+      className={`v3${collapsed ? " collapsed" : ""}${workbenchMode === "assistant" ? " is-assistant-mode" : ""}${workbenchMode === "tasks" ? " is-tasks-mode" : ""}`}
       style={{ "--v3-sidebar-effective": collapsed ? "48px" : `${sidebarWidth}px` } as CSSProperties}
     >
-      {/* Persistent left sidebar across both Work & Xiaoyang Assistant */}
+      {/* Persistent left sidebar across Work, Xiaoyang Assistant & Standalone Tasks */}
       <ShellSidebar
         collapsed={collapsed}
         canToggle={canToggleSidebar}
@@ -2494,18 +2504,22 @@ export const DesktopShell = memo(function DesktopShell({
           <div key="stage-assistant" className="v3-stage-surface is-assistant-enter">
             <PureAssistantStage />
           </div>
+        ) : workbenchMode === "tasks" ? (
+          <div key="stage-tasks" className="v3-stage-surface is-tasks-enter">
+            <StandaloneTasksStage />
+          </div>
         ) : null}
         <div
           key="stage-work"
           className="v3-stage-surface is-work-enter"
-          hidden={workbenchMode === "assistant"}
-          style={workbenchMode === "assistant" ? { display: "none" } : undefined}
+          hidden={workbenchMode !== "work"}
+          style={workbenchMode !== "work" ? { display: "none" } : undefined}
         >
           <ShellTabs onNewTerminal={handleShellNewTerminal} onNewAgent={handleShellNewAgent} onNewSpace={() => newSpace(null)} padForLights={collapsed} />
           <QuotaAlertDock variant="desktop" placement="work-flow" />
           <div className="v3-body">
             <ShellMain
-              hidden={workbenchMode === "assistant"}
+              hidden={workbenchMode !== "work"}
               memoryPressureLevel={memoryPressureLevel}
               onNewTerminal={handleShellNewTerminal}
               onNewAgent={handleShellNewAgent}

@@ -1463,7 +1463,7 @@ export function AssistantMemoryPane({
                               title={src.excerpt || label}
                               onClick={() => {
                                 closeSettingsFrame();
-                                openTasksTab();
+                                openTasksTab(src.taskId);
                               }}
                             >
                               <Calendar size={12} />
@@ -1491,7 +1491,7 @@ export function AssistantMemoryPane({
                           data-testid="memory-linked-task-jump"
                           onClick={() => {
                             closeSettingsFrame();
-                            openTasksTab();
+                            openTasksTab(tid);
                           }}
                         >
                           <Calendar size={12} />

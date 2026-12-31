@@ -39,6 +39,11 @@ import {
   reconcileMobileTasksCalendarDay,
   type MobileTasksCalendarState,
 } from "./mobileTasksCalendar";
+import {
+  consumePendingTasksFocusId,
+  resolveTasksFocusTarget,
+  tasksPageStore,
+} from "../shell/standaloneTasksNav";
 
 export type MobileTasksFilter = "all" | "human" | "assistant";
 export {
@@ -97,12 +102,14 @@ function MobileTaskRow({
   renderedVersion,
   effectiveStatus,
   busy,
+  highlighted = false,
   onToggle,
 }: {
   task: TaskCard;
   renderedVersion: number;
   effectiveStatus: TaskStatus;
   busy: boolean;
+  highlighted?: boolean;
   onToggle: (task: TaskCard, renderedVersion: number, nextDone: boolean) => void;
 }) {
   const isDone = effectiveStatus === "done";
@@ -112,7 +119,7 @@ function MobileTaskRow({
 
   return (
     <div
-      className={`mp-task-card${isDone ? " is-done" : ""}${busy ? " is-busy" : ""}`}
+      className={`mp-task-card${isDone ? " is-done" : ""}${busy ? " is-busy" : ""}${highlighted ? " is-focus-highlight" : ""}`}
       data-testid={`mobile-task-row-${task.id}`}
       data-executor={routine ? "assistant" : "human"}
       data-status={effectiveStatus}
@@ -173,8 +180,33 @@ export function MobileTasksPane({ onBack }: { onBack: () => void }) {
   const [dismissedSyncError, setDismissedSyncError] = useState<string | null>(null);
   const [optimisticStatusById, setOptimisticStatusById] = useState<Record<string, TaskStatus>>({});
   const [busyIds, setBusyIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [highlightedTaskId, setHighlightedTaskId] = useState<string | null>(null);
+  const pendingFocusTaskId = tasksPageStore.use((s) => s.focusTaskId);
+  const pendingFocusSeq = tasksPageStore.use((s) => s.focusSeq);
   const busyIdsRef = useRef(new Set<string>());
   const mountedRef = useRef(true);
+
+  useEffect(() => {
+    if (!pendingFocusTaskId) return;
+    const hit = resolveTasksFocusTarget(board.tasks, pendingFocusTaskId);
+    if (!hit) return;
+    setFilter("all");
+    if (!hit.isBacklog && hit.targetDateKey) {
+      setCalendar((prev) => ({
+        ...prev,
+        dayKey: hit.targetDateKey!,
+        followToday: hit.targetDateKey === prev.todayKey,
+      }));
+    }
+    setHighlightedTaskId(hit.task.id);
+    consumePendingTasksFocusId(hit.task.id);
+    if (typeof requestAnimationFrame === "function" && typeof document !== "undefined") {
+      requestAnimationFrame(() => {
+        const el = document.querySelector(`[data-testid="mobile-task-row-${CSS.escape(hit.task.id)}"]`);
+        if (el instanceof HTMLElement) el.scrollIntoView({ block: "nearest" });
+      });
+    }
+  }, [board.tasks, pendingFocusSeq, pendingFocusTaskId]);
 
   const syncLocalToday = useCallback(() => {
     const freshToday = formatDateKey(new Date());
@@ -418,7 +450,7 @@ export function MobileTasksPane({ onBack }: { onBack: () => void }) {
         <div className="mp-detail-top">
           <PocketIconButton
             size="sm"
-            tooltip="返回助理"
+            tooltip="返回"
             data-testid="mobile-tasks-back-btn"
             onClick={onBack}
           >
@@ -554,6 +586,7 @@ export function MobileTasksPane({ onBack }: { onBack: () => void }) {
                   renderedVersion={getTaskSyncMeta(task.id)?.version ?? 0}
                   effectiveStatus={effectiveStatusOf(task)}
                   busy={busyIds.has(task.id)}
+                  highlighted={highlightedTaskId === task.id}
                   onToggle={(t, ver, nextDone) => void handleToggleTask(t, ver, nextDone)}
                 />
               ))}
@@ -578,6 +611,7 @@ export function MobileTasksPane({ onBack }: { onBack: () => void }) {
                   renderedVersion={getTaskSyncMeta(task.id)?.version ?? 0}
                   effectiveStatus={effectiveStatusOf(task)}
                   busy={busyIds.has(task.id)}
+                  highlighted={highlightedTaskId === task.id}
                   onToggle={(t, ver, nextDone) => void handleToggleTask(t, ver, nextDone)}
                 />
               ))}
@@ -602,6 +636,7 @@ export function MobileTasksPane({ onBack }: { onBack: () => void }) {
                   renderedVersion={getTaskSyncMeta(task.id)?.version ?? 0}
                   effectiveStatus={effectiveStatusOf(task)}
                   busy={busyIds.has(task.id)}
+                  highlighted={highlightedTaskId === task.id}
                   onToggle={(t, ver, nextDone) => void handleToggleTask(t, ver, nextDone)}
                 />
               ))}

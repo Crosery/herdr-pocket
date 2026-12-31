@@ -180,7 +180,7 @@ import {
   openFileTab,
   openRecoveryModal,
   openSettingsFrame,
-  openTasksTab,
+  openTasksPage,
   openWebTab,
   rebindFileTabToAgent,
   renameShellTab,
@@ -1451,8 +1451,8 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, on
   const returnToAssistantFromAgent = shellStore.use((s) => s.returnToAssistantFromAgent);
   const workbenchMode = shellStore.use((s) => s.workbenchMode);
   const taskBoardCount = taskBoardStore.use((s) => s.tasks.filter((t) => t.status !== "done").length);
-  const hasTasksTabActive = visibleTabs.some((t) => t.id === active && t.kind === "tasks");
-  useEffect(() => { if (workbenchMode === "assistant") setToolboxOpen(false); }, [workbenchMode]);
+  const hasTasksTabActive = workbenchMode === "tasks";
+  useEffect(() => { if (workbenchMode !== "work") setToolboxOpen(false); }, [workbenchMode]);
 
   useEffect(() => {
     if (!toolboxOpen) return;
@@ -1792,7 +1792,7 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, on
               type="button"
               className={`v3-panel-btn${hasTasksTabActive ? " on" : ""}`}
               tooltip="打开任务"
-              onClick={() => openTasksTab()}
+              onClick={() => openTasksPage()}
             >
               <Calendar size={14} />
               <span>任务</span>
@@ -1904,7 +1904,7 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, on
                 style={{ "--tb-i": 0 } as React.CSSProperties}
                 onClick={() => {
                   setToolboxOpen(false);
-                  openTasksTab();
+                  openTasksPage();
                 }}
               >
                 <span className="v3-toolbox-ic"><Calendar size={14} /></span>
@@ -2023,7 +2023,7 @@ export const ShellTabs = memo(function ShellTabs({ onNewTerminal, onNewAgent, on
           <MenuItem label="新建终端" icon={Terminal} keys={shortcutText("newAgent")} onClick={() => (setNewMenu(null), onNewTerminal())} />
           <MenuItem label="新建 Agent…" icon={Plus} keys={shortcutText("newAgentDialog")} onClick={() => (setNewMenu(null), onNewAgent())} />
           {onNewSpace ? <MenuItem label="新建空间…" icon={Layers} keys={shortcutText("newSpace")} onClick={() => (setNewMenu(null), onNewSpace())} /> : null}
-          <MenuItem label="打开任务" icon={Calendar} onClick={() => (setNewMenu(null), openTasksTab())} />
+          <MenuItem label="打开任务" icon={Calendar} onClick={() => (setNewMenu(null), openTasksPage())} />
           <MenuItem
             label={anyHostAutoResuming ? "历史会话归档（自动恢复中…）" : "历史会话归档…"}
             icon={RotateCcw}
@@ -3857,8 +3857,8 @@ const SplitPaneSlot = memo(function SplitPaneSlot({
                   embedded
                   portalHost={portalHost}
                   splitPaneCount={splitPaneCount}
-                  visible={visible && tabActive && workbenchMode !== "assistant"}
-                  focused={isFocused && visible && tabActive && workbenchMode !== "assistant"}
+                  visible={visible && tabActive && workbenchMode === "work"}
+                  focused={isFocused && visible && tabActive && workbenchMode === "work"}
                   mode={canUseChatUi(agent) ? mode : "term"}
                   onModeChange={handleAgentModeChange}
                   onSubHeadChange={setSubHead}

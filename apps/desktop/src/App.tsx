@@ -63,7 +63,7 @@ import { useEnergyAttributes, useViewportTier } from "./lib/layout";
 import { clientConfigStore, startClientConfig } from "./lib/config";
 import { autoCookieSync, collectLocalAiPortalCookieSyncCandidates, installAutoCookieUserActivityTracker } from "./lib/autoCookieSync";
 import { demoQuestion } from "./lib/onboarding";
-import { openAgentTab, setWorkbenchMode, shellStore, tabLeaves } from "./shell/shellStore";
+import { openAgentTab, setWorkbenchMode, shellStore, tabLeaves } from "./shell/shellStore"; import { reconcileMobileTabAndWorkbenchMode } from "./shell/standaloneTasksNav";
 import { assistantPageOnboardingStore, markAssistantPageOnboardingSeen, resetAssistantPageOnboardingSeen, shouldAutoOpenAssistantPageFirstEntry } from "./lib/assistantPageOnboardingState";
 import { bindTransientToastNavigationSync } from "./lib/overlayStore";
 import { assistantPhoneStore } from "./lib/assistantPhoneState";
@@ -93,7 +93,7 @@ import { attachHudToVoiceCall, dismissVoiceMessage, hangupVoiceCall, setVoiceMut
 declare const __FIRST_CHAT__: boolean;
 const firstChat = typeof __FIRST_CHAT__ !== "undefined" && __FIRST_CHAT__;
 const FirstEntry = lazy(()=>import("./components/first/FirstEntry"));
-type TabId = "assistant" | "agents" | "devices" | "workbench" | "settings";
+type TabId = "assistant" | "tasks" | "agents" | "devices" | "workbench" | "settings";
 type Boot = "loading" | "auto" | "ready";
 
 interface CmdItem {
@@ -302,24 +302,27 @@ function PocketAppShell() {
     setPrevMobileLayout(mobileLayout);
     if (mobileLayout && workbenchMode === "assistant" && tab !== "assistant") {
       setTab("assistant");
-    } else if (mobileLayout && workbenchMode !== "assistant" && tab === "assistant") {
+    } else if (mobileLayout && workbenchMode === "tasks" && tab !== "tasks") {
+      setTab("tasks");
+    } else if (mobileLayout && workbenchMode === "work" && (tab === "assistant" || tab === "tasks")) {
       setTab("agents");
     }
   }
 
   const handleMobileTab = useCallback((nextTab: TabId) => {
-    dismissTransientToasts(); setTab(nextTab); setWorkbenchMode(nextTab === "assistant" ? "assistant" : "work", { sync: false });
+    dismissTransientToasts(); setTab(nextTab); setWorkbenchMode(nextTab === "assistant" ? "assistant" : nextTab === "tasks" ? "tasks" : "work", { sync: false });
   }, []);
   useEffect(() => bindTransientToastNavigationSync(phoneNavigationStore, assistantPhoneStore), []);
 
-  // Keep desktop `workbenchMode` aligned with mobile `tab` while narrow so resizing back to
-  // wide desktop (`720 -> 1280`) also preserves Assistant view with zero `false` frames.
+  // Single-source-of-truth narrow sync: external workbenchMode transitions (e.g. openTasksPage) advance `tab` without clobbering returnMode.
+  const prevNarrowSyncRef = useRef({ tab, workbenchMode });
   useEffect(() => {
+    const prev = prevNarrowSyncRef.current;
+    prevNarrowSyncRef.current = { tab, workbenchMode };
     if (!mobileLayout) return;
-    const expectedMode = tab === "assistant" ? "assistant" : "work";
-    if (workbenchMode !== expectedMode) {
-      setWorkbenchMode(expectedMode, { sync: false });
-    }
+    const action = reconcileMobileTabAndWorkbenchMode({ prevTab: prev.tab, tab, prevWorkbenchMode: prev.workbenchMode, workbenchMode });
+    if (action.kind === "set_tab") setTab(action.tab);
+    else if (action.kind === "set_workbench_mode") setWorkbenchMode(action.mode, { sync: false });
   }, [mobileLayout, tab, workbenchMode]);
 
   // Reset all first-run overlay state whenever the user signs out so re-pairing starts clean.

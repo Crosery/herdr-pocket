@@ -58,14 +58,14 @@ export interface OpenChatOrDocUrlOptions {
   /** Override capability check (used by deterministic tests). */
   inAppAvailable?: boolean;
   /** Override active workbench mode (used by deterministic tests). */
-  workbenchMode?: "work" | "assistant";
+  workbenchMode?: "work" | "assistant" | "tasks";
 }
 
 export interface InAppLinkRouterDeps {
   remote?: RemoteLinkRuntime;
   localDeviceId?: () => string | null;
   isInAppAvailable: () => boolean;
-  getWorkbenchMode: () => "work" | "assistant";
+  getWorkbenchMode: () => "work" | "assistant" | "tasks";
   getSelectedSpace: () => string | null;
   openWorkWebTab: (url: string, title?: string, opts?: { spaceKey?: string | null }) => void;
   openAssistantWebView: (url: string, title: string) => void;

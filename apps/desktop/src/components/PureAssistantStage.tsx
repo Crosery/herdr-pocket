@@ -89,7 +89,7 @@ import {
   openNativeBrowserSpaceTab,
   openPortalTab,
   openSettingsFrame,
-  openTasksTab,
+  openTasksPage,
   setWorkbenchMode,
   shellStore,
   updateAssistantInlineBrowser,
@@ -1257,7 +1257,7 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     setActiveSpace("config");
   }, [leavePhoneSection, pushCurrentFrame]);
   const openTasks = useCallback(() => {
-    openTasksTab();
+    openTasksPage({ returnMode: "assistant" });
     shellStore.set((s) => ({ ...s, returnToAssistantFromAgent: "tasks" }));
   }, []);
 
