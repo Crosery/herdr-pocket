@@ -126,7 +126,10 @@ test("Private Assistant thinking/step fold strip matches borderless inline Agent
           await document.fonts.ready;
           await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
           const bars = Array.from(document.querySelectorAll('.asst-exec-chain.is-chatui [data-testid="compact-trace-t3-bar"]'));
-          return bars.map((bar) => {
+          const results = [];
+          for (const bar of bars) {
+            bar.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+            await new Promise(r => requestAnimationFrame(r));
             const cs = getComputedStyle(bar);
             const r = bar.getBoundingClientRect();
             const wrap = bar.closest('.asst-exec-chain');
@@ -134,7 +137,7 @@ test("Private Assistant thinking/step fold strip matches borderless inline Agent
             const cx = r.left + r.width / 2;
             const cy = r.top + r.height / 2;
             const topEl = document.elementFromPoint(cx, cy);
-            return {
+            results.push({
               text: bar.innerText.replace(/\\s+/g, " ").trim(),
               expanded: bar.getAttribute("aria-expanded"),
               borderTop: cs.borderTopWidth,
@@ -146,10 +149,12 @@ test("Private Assistant thinking/step fold strip matches borderless inline Agent
               wrapWidth: Math.round(wr.width),
               inside: r.left >= 0 && r.top >= 0 && r.right <= innerWidth + 0.5 && r.bottom <= innerHeight + 0.5,
               hit: Boolean(topEl && (bar === topEl || bar.contains(topEl))),
+              hitBy: topEl ? (topEl.getAttribute("data-testid") || topEl.className || topEl.tagName) : "null",
               cx,
               cy,
-            };
-          });
+            });
+          }
+          return results;
         })()`);
 
         assert.equal(inspect.length, 2, `Expected 2 assistant trace bars (${width}x${height} ${theme})`);

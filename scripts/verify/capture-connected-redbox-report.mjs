@@ -28,6 +28,8 @@ import { loadLatestScenarioBenchmark, renderScenarioHtmlSection } from "./benchm
 import {
   buildBackendCapabilityArchitectureSvg,
   captureAssistantAndPhoneExtras,
+  captureAssistantInlineTrace,
+  captureDesktopOnboardingReopen,
   captureSettingsAndQuotasExtras,
   renderLatestScorecardSection,
 } from "./redboxExtraCaptures.mjs";
@@ -135,12 +137,16 @@ function unauthBootstrapScript(theme) {
 
 /**
  * Draws a real DOM-coordinate hollow `#e11d48` red box around the first visible element
- * matching any candidate selector in `selectors`, returning exact viewport bounds.
+ * matching any candidate selector in `selectors`, waiting for all finite entrance/spring
+ * animations to finish, intersecting strictly with clipping/scroll ancestors so the box
+ * never escapes modals, and placing the tag pill without occluding topbar buttons.
  */
-async function drawRedBox(send, selectors, tagLabel) {
+async function drawRedBox(send, selectors, tagLabel, opts = {}) {
+  const scrollBlock = opts.scrollBlock ?? "nearest";
+  const clipToScrollAncestor = opts.clipToScrollAncestor !== false;
   const rect = await evalValue(
     send,
-    `(() => {
+    `(async () => {
       document.getElementById(${JSON.stringify(REDBOX_OVERLAY_ID)})?.remove();
       const selectors = ${JSON.stringify(selectors)};
       let target = null;
@@ -155,13 +161,73 @@ async function drawRedBox(send, selectors, tagLabel) {
         if (vis) { target = vis; matched = sel; break; }
       }
       if (!target) return null;
-      target.scrollIntoView({ block: "center", inline: "nearest" });
+
+      // Wait for all finite entrance/spring animations on target, ancestors, and direct children to finish.
+      const animEls = new Set([target]);
+      for (let p = target.parentElement; p; p = p.parentElement) animEls.add(p);
+      for (const ch of target.querySelectorAll("*")) animEls.add(ch);
+      const pending = [];
+      for (const el of animEls) {
+        for (const a of el.getAnimations()) {
+          if (Number.isFinite(a.effect?.getComputedTiming().endTime)) pending.push(a.finished);
+        }
+      }
+      if (pending.length) await Promise.allSettled(pending);
+
+      if (${JSON.stringify(scrollBlock)} !== "none") {
+        target.scrollIntoView({ block: ${JSON.stringify(scrollBlock)}, inline: "nearest", behavior: "instant" });
+      }
+
+      // Wait until two consecutive animation frames report identical bounding rects (±0.5px).
+      let prev = null;
+      for (let i = 0; i < 12; i += 1) {
+        await new Promise((r) => requestAnimationFrame(r));
+        const cur = target.getBoundingClientRect();
+        if (
+          prev &&
+          Math.abs(cur.left - prev.left) <= 0.5 &&
+          Math.abs(cur.top - prev.top) <= 0.5 &&
+          Math.abs(cur.width - prev.width) <= 0.5 &&
+          Math.abs(cur.height - prev.height) <= 0.5
+        ) {
+          break;
+        }
+        prev = { left: cur.left, top: cur.top, width: cur.width, height: cur.height };
+      }
+
       const r = target.getBoundingClientRect();
+      let clipL = 2;
+      let clipT = 2;
+      let clipR = window.innerWidth - 2;
+      let clipB = window.innerHeight - 2;
+      if (${JSON.stringify(clipToScrollAncestor)}) {
+        for (let p = target.parentElement; p && p !== document.documentElement; p = p.parentElement) {
+          const cs = getComputedStyle(p);
+          const ox = cs.overflowX;
+          const oy = cs.overflowY;
+          if (/hidden|auto|scroll|clip/.test(ox) || /hidden|auto|scroll|clip/.test(oy)) {
+            const pr = p.getBoundingClientRect();
+            if (pr.width > 0 && pr.height > 0) {
+              if (/hidden|auto|scroll|clip/.test(ox)) {
+                clipL = Math.max(clipL, pr.left + 2);
+                clipR = Math.min(clipR, pr.right - 2);
+              }
+              if (/hidden|auto|scroll|clip/.test(oy)) {
+                clipT = Math.max(clipT, pr.top + 2);
+                clipB = Math.min(clipB, pr.bottom - 2);
+              }
+            }
+          }
+        }
+      }
+
       const pad = 4;
-      const left = Math.max(2, Math.round(r.left - pad));
-      const top = Math.max(2, Math.round(r.top - pad));
-      const width = Math.max(24, Math.min(window.innerWidth - left - 2, Math.round(r.width + pad * 2)));
-      const height = Math.max(20, Math.min(window.innerHeight - top - 2, Math.round(r.height + pad * 2)));
+      const left = Math.max(Math.round(clipL), Math.round(r.left - pad));
+      const top = Math.max(Math.round(clipT), Math.round(r.top - pad));
+      const right = Math.min(Math.round(clipR), Math.round(r.right + pad));
+      const bottom = Math.min(Math.round(clipB), Math.round(r.bottom + pad));
+      const width = Math.max(24, right - left);
+      const height = Math.max(20, bottom - top);
 
       const box = document.createElement("div");
       box.id = ${JSON.stringify(REDBOX_OVERLAY_ID)};
@@ -182,10 +248,14 @@ async function drawRedBox(send, selectors, tagLabel) {
 
       const badge = document.createElement("span");
       badge.textContent = ${JSON.stringify(tagLabel)};
+      const badgePos = top > 60
+        ? "top:-24px;left:4px;"
+        : bottom < window.innerHeight - 32
+          ? "bottom:-24px;left:4px;"
+          : "bottom:10px;right:12px;";
       badge.style.cssText = [
         "position:absolute",
-        "top:" + (top > 28 ? "-24px" : "4px"),
-        "left:4px",
+        badgePos,
         "padding:2px 8px",
         "border-radius:999px",
         "background:#e11d48",
@@ -299,60 +369,7 @@ export async function captureConnectedRedBoxReport(options = {}) {
       await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
       await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
 
-      // Phase A: First-Run Entry & Self-Hosted / Official Auth Screen
-      const unauthBoot = await send("Page.addScriptToEvaluateOnNewDocument", {
-        source: `(${unauthBootstrapScript})("light")`,
-      });
-      await send("Page.navigate", { url: appUrl });
-      await waitUntil("first-run auth screen ready", () =>
-        evalValue(send, `Boolean(document.querySelector('.h5-auth-card, [data-testid="onboarding-dialog"], [data-testid="official-server-login"]'))`),
-      );
-      await settleFrames(send);
-
-      // Copy 1: First-run entry hero & explanation
-      const rEntryHero = await drawRedBox(
-        send,
-        ['[data-testid="onboarding-hero"]', ".h5-auth-hero", ".h5-auth-card"],
-        "C1 · 首次接入引导头部文案",
-      );
-      recordShot(
-        "copy",
-        {
-          id: "copy-entry-hero",
-          name: "首次使用登录页品牌与引导文案",
-          change: "精简营销冗余，清晰展示 Atmamis 品牌徽标、端到端加密说明与接入方式。",
-          benefit: "新用户一眼理解产品价值与隐私边界，无需猜测操作路径。",
-          alt: "首次使用登录页品牌与说明文案红框定位",
-          allowUnauthenticated: true,
-        },
-        await capturePngBase64(send),
-        rEntryHero,
-      );
-      await clearRedBox(send);
-
-      // Control 1: Self-hosted / QR / pair-code connect card on first entry
-      const rEntryCtrl = await drawRedBox(
-        send,
-        ['[data-testid="self-hosted-advanced-toggle"]', '[data-testid="h5-qr-connect-card"]', '[data-testid="h5-manual-connect-card"]'],
-        "B1 · 首次接入操作控件",
-      );
-      recordShot(
-        "controls",
-        {
-          id: "ctrl-first-entry-action",
-          name: "首次进入页面主操作与次级折叠接入控件",
-          change: "官方登录与自建服务器/扫码配对分区明确，明暗双主题与 H5 窄屏零裁切零遮挡。",
-          benefit: "无论使用官方高速节点还是自建服务器都能一步直达。",
-          alt: "首次进入页面操作控件红框特写",
-          allowUnauthenticated: true,
-        },
-        await capturePngBase64(send),
-        rEntryCtrl,
-      );
-      await clearRedBox(send);
-      await send("Page.removeScriptToEvaluateOnNewDocument", { identifier: unauthBoot.identifier });
-
-      // Phase B: 100% Connected Desktop App (Workbench, Tasks, Assistant/Companion Phone, Abilities, Settings + Live Google/GitHub OAuth)
+      // Phase A: 100% Connected Desktop App (Workbench, Tasks, Assistant/Companion Phone, Settings, Onboarding 3-Step Guide + Live Google/GitHub OAuth)
       const connBoot = await send("Page.addScriptToEvaluateOnNewDocument", {
         source: `(${demoBootstrapScript})(${JSON.stringify(demoServer)}, "light")`,
       });
@@ -389,25 +406,35 @@ export async function captureConnectedRedBoxReport(options = {}) {
       );
       await clearRedBox(send);
 
-      // Feature 2: Standalone Tasks Page
+      // Feature 2: Standalone Tasks Page (wait for lazy chunk + hydrated task cards, never loading fallback!)
       if (await clickVisibleSelector(send, '[data-testid="sidebar-tasks-entry"]')) {
-        await waitUntil("standalone tasks view", () =>
-          evalValue(send, `Boolean(document.querySelector('[data-testid="task-board-view"], .v3-stage-surface.is-tasks-enter'))`),
-          8000,
-        ).catch(() => {});
+        await waitUntil(
+          "standalone tasks hydrated with real task items",
+          () =>
+            evalValue(
+              send,
+              `(() => {
+                const text = document.body.innerText || "";
+                if (text.includes("正在加载任务看板")) return false;
+                return Boolean(document.querySelector('.tb-root, [data-testid="task-board-view"], .tb-col, .tb-card'));
+              })()`,
+            ),
+          12000,
+        );
         await settleFrames(send);
         await assertConnectedState(send, "standalone-tasks");
         const rTasks = await drawRedBox(
           send,
-          ['[data-testid="task-board-view"]', ".v3-stage-surface.is-tasks-enter", ".tb-root"],
-          "F2 · 任务独立页",
+          [".tb-board", ".tb-main", ".tb-root", '[data-testid="task-board-view"]'],
+          "F2 · 独立任务看板与实机事项",
+          { scrollBlock: "none" },
         );
         recordShot(
           "features",
           {
             id: "feat-standalone-tasks",
             name: "独立顶级任务管理页面",
-            change: "侧栏一键直达独立任务视图，集中展示进行中与已完成事项及来源会话。",
+            change: "侧栏一键直达独立任务视图，集中展示进行中与已完成事项卡片、日程排期与来源会话。",
             benefit: "无需在长对话里翻找待办，跨项目任务进度一目了然。",
             alt: "独立任务页面红框定位",
           },
@@ -417,39 +444,22 @@ export async function captureConnectedRedBoxReport(options = {}) {
         await clearRedBox(send);
       }
 
-      // Feature 3: Assistant Stage & Companion Phone + Control 2: Mode/Abilities Switch
+      // Feature 3-8 & Controls 2-3: Assistant Stage (with real borderless inline trace) + Popovers + Companion Phone OS v2
       if (await clickVisibleSelector(send, '[data-testid="mode-switch-assistant"]')) {
         await waitUntil("assistant stage", () => evalValue(send, `Boolean(document.querySelector('[data-testid="pure-assistant-stage"]'))`), 8000).catch(() => {});
         await settleFrames(send);
         await assertConnectedState(send, "assistant-stage");
 
-        const rAssistant = await drawRedBox(
-          send,
-          ['[data-testid="pure-assistant-stage"]', ".v3-stage-surface.is-assistant-enter", ".assistant-stage"],
-          "F3 · 主助理舞台与极简顶栏",
-        );
-        recordShot(
-          "features",
-          {
-            id: "feat-assistant-companion",
-            name: "主助理极简舞台、无框内联思考条与伴侣手机入口",
-            change: "重构极简顶栏与无框内联思考折叠条，对齐 Agent 对话工艺；保留清晰伴侣手机呼出耳廓与顶部单入口。",
-            benefit: "专注内容本身、无多余视觉边框干扰，同时一触呼出伴侣手机。",
-            alt: "主助理舞台与极简顶栏红框定位",
-          },
-          await capturePngBase64(send),
-          rAssistant,
-        );
-        await clearRedBox(send);
-
-        await captureAssistantAndPhoneExtras({
+        const extraCtx = {
           send,
           drawRedBox,
           clearRedBox,
           assertConnectedState,
           capturePngBase64,
           recordShot,
-        });
+        };
+        await captureAssistantInlineTrace(extraCtx);
+        await captureAssistantAndPhoneExtras(extraCtx);
       }
 
       // Feature 5 + Control 3 + Copy 2: Settings -> Official Google/GitHub Live OAuth Card & Reopen Guide
@@ -458,11 +468,11 @@ export async function captureConnectedRedBoxReport(options = {}) {
         await settleFrames(send);
         await assertConnectedState(send, "settings-frame");
 
-        // Copy 2: Settings Reopen Onboarding entry
+        // Copy 1: Settings Reopen Onboarding entry
         const rGuideBtn = await drawRedBox(
           send,
           ['.sf-nav-footer button[title="重温新手引导"]', ".sf-nav-footer"],
-          "C2 · 设置页重温新手引导入口",
+          "C1 · 设置页重温新手引导入口",
         );
         recordShot(
           "copy",
@@ -528,13 +538,13 @@ export async function captureConnectedRedBoxReport(options = {}) {
           );
           await settleFrames(send);
 
-          const rOAuthCard = await drawRedBox(send, ['[data-testid="official-server-login"]'], "F5 · Google / GitHub 官方登录卡片");
+          const rOAuthCard = await drawRedBox(send, ['[data-testid="official-server-login"]'], "F10 · Google / GitHub 官方登录卡片");
           recordShot(
             "features",
             {
               id: "feat-google-github-oauth-card",
               name: "Google 与 GitHub 官方 OAuth 登录与加密认证卡片",
-              change: "内置标准四色 Google G 与 GitHub Octocat 矢量图标，支持实时探测、授权状态提示与失败一键重试。",
+              change: "内置标准四色 Google G 与 GitHub Octocat 矢量图标，支持实时探测（本图为本地回环 OAuth 探测实拍）、授权状态提示与失败一键重试。",
               benefit: "一步授权接入官方高速节点，零手动填写负担且保持端到端加密。",
               alt: "Google 与 GitHub 官方 OAuth 登录卡片红框定位",
             },
@@ -543,7 +553,7 @@ export async function captureConnectedRedBoxReport(options = {}) {
           );
           await clearRedBox(send);
 
-          const rOAuthBtns = await drawRedBox(send, ['[data-testid="official-oauth-actions"]'], "B3 · Google / GitHub 双主按钮");
+          const rOAuthBtns = await drawRedBox(send, ['[data-testid="official-oauth-actions"]'], "B4 · Google / GitHub 双主按钮");
           recordShot(
             "controls",
             {

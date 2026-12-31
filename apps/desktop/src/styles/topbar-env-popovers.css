@@ -4,6 +4,16 @@
   padding-inline: 14px;
 }
 
+/* Elevate the assistant stage & minimal topbar stacking context strictly above
+   .pk-quota-alert-dock (z-index: 140) whenever any topbar dropdown popover
+   (.tbe-popover / .ats-popover) is open, while staying strictly below Settings
+   (.sf-backdrop: 150 / .settings-frame: 160) and modal dialogs (.pk-overlay: 190). */
+.v3-assistant-stage.is-centered-dot:has(.tbe-popover, .ats-popover),
+.v3-assistant-stage.is-centered-dot > .v3-asst-topbar.is-quiet.v3-asst-topbar-minimal:has(.tbe-popover, .ats-popover) {
+  position: relative;
+  z-index: 145;
+}
+
 @media (max-width: 440px) {
   .v3-assistant-stage.is-centered-dot > .v3-asst-topbar.is-quiet.v3-asst-topbar-minimal {
     padding-inline-end: 6px;

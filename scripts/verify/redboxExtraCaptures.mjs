@@ -3,13 +3,14 @@
  *
  * Keeps `capture-connected-redbox-report.mjs` compact (<= 800 lines) while providing
  * 100% real connected-state DOM-coordinate `#e11d48` red-box evidence across:
- *   - Top-left multi-session hot/cold suction popover (`assistant-threads-popover`)
+ *   - Private Assistant borderless inline thinking/step fold strip (`compact-trace-root`)
+ *   - Top-left multi-session hot/cold suction popover (`assistant-threads-popover`) with hot + archived tiers
  *   - Top-right Browser & Devices environment popovers (`topbar-browser-popover`, `topbar-devices-popover`)
- *   - Companion Phone OS v2 bezel, 5-tab dock, unified dual-tier Memory (= Memo) tab, and consolidated Settings tab
- *   - Retired legacy Settings assistant sidebar (`14` sections) & `atma` primary CLI copy
- *   - Subscriptions & Quotas 4-segment cache analytics + live upstream Model Pricing Leaderboard tab
- *   - Backend architecture SVG for `AppCapabilityRegistry` (9 self-registering software domains,
- *     Feishu self-operation, risk-tiered owner authority & hostd transient auto-resume daemon)
+ *   - Companion Phone OS v2 bezel, 5-tab dock (`消息/伙伴/动态/记忆/设置`), unified dual-tier Memory (= Memo) tab, and consolidated Settings tab
+ *   - Desktop 3-step OnboardingView hero & official/secondary options (reopened cleanly via `重温新手引导`, 0 loopback port noise)
+ *   - Retired legacy Settings assistant sidebar (`14` sections) & `atma` primary CLI card (`atma-cli-card`)
+ *   - Subscriptions & Quotas 4-segment cache analytics + live upstream Model Pricing Leaderboard top controls
+ *   - Backend architecture SVG for `AppCapabilityRegistry` + Hostd transient auto-resume daemon
  */
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
@@ -73,19 +74,119 @@ async function openPopoverAndWait(send, triggerSelector, popoverSelector) {
 }
 
 /**
- * Captures the Companion Phone OS v2, topbar suction/browser/devices popovers,
- * unified dual-tier memory (= memo) tab, and consolidated phone settings tab
- * while already inside the connected Assistant stage.
+ * Triggers a genuine demo assistant turn with thinking + trace steps so the borderless
+ * inline thinking/step fold strip (`compact-trace-root`) renders live on the stage.
+ */
+export async function captureAssistantInlineTrace(ctx) {
+  const { send, drawRedBox, clearRedBox, assertConnectedState, capturePngBase64, recordShot } = ctx;
+
+  // Dismiss passive first-run guide card if present so composer & messages stay unobstructed.
+  await evalValue(
+    send,
+    `document.querySelector('[data-testid="assistant-guide-skip"]')?.click(); true;`,
+  );
+  await settleFrames(send);
+
+  // Send the built-in demo probe that produces real `thinking` + `traceSteps` on the live stage.
+  const sent = await evalValue(
+    send,
+    `(() => {
+      const ta = document.querySelector('.asst-composer textarea, textarea[data-testid="assistant-composer-input"], textarea');
+      if (!(ta instanceof HTMLTextAreaElement)) return false;
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set;
+      setter?.call(ta, "实时巡检家里的电脑与当前浏览器页面");
+      ta.dispatchEvent(new Event("input", { bubbles: true }));
+      return true;
+    })()`,
+  );
+  if (sent) {
+    await settleFrames(send);
+    await evalValue(
+      send,
+      `(() => {
+        const btn = document.querySelector('.asst-composer button[type="submit"], button[aria-label*="发送"]');
+        if (btn instanceof HTMLButtonElement && !btn.disabled) { btn.click(); return true; }
+        const ta = document.querySelector('.asst-composer textarea, textarea');
+        if (ta) {
+          ta.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", bubbles: true }));
+          return true;
+        }
+        return false;
+      })()`,
+    );
+    await waitUntil(
+      "assistant borderless inline trace strip rendered",
+      () => evalValue(send, `Boolean(document.querySelector('[data-testid="compact-trace-root"]'))`),
+      6000,
+    ).catch(() => {});
+    await settleFrames(send);
+    // Stop demo streaming turn so it settles into clean collapsed/settled inline fold state.
+    await evalValue(
+      send,
+      `document.querySelector('.asst-composer button[aria-label*="停止"], [data-testid="assistant-stop-btn"]')?.click(); true;`,
+    );
+    await settleFrames(send);
+  }
+
+  await assertConnectedState(send, "assistant-inline-trace");
+  const rTrace = await drawRedBox(
+    send,
+    ['[data-testid="compact-trace-root"]', ".asst-msg.assistant", '[data-testid="pure-assistant-stage"]'],
+    "F3 · 主助理无框内联思考折叠条",
+    { scrollBlock: "center" },
+  );
+  recordShot(
+    "features",
+    {
+      id: "feat-assistant-companion",
+      name: "主助理极简舞台与无框内联思考/步骤折叠条",
+      change: "主助理思考与工具步骤折叠条全面对齐无框内联样式（零厚重外框），同步呈现思考摘要、步骤计数与流畅正文。",
+      benefit: "阅读长回复不被多余卡片边框打断，需要排障时一键展开即可查看每步工具轨迹。",
+      alt: "主助理无框内联思考折叠条红框定位",
+    },
+    await capturePngBase64(send),
+    rTrace,
+  );
+  await clearRedBox(send);
+}
+
+/**
+ * Captures the top-left multi-session suction popover (populated with hot + archived tiers
+ * via real UI actions), top-right Browser & Devices popovers, and Companion Phone OS v2
+ * (shell + 5-tab dock + unified Memory tab + consolidated Settings tab).
  */
 export async function captureAssistantAndPhoneExtras(ctx) {
   const { send, drawRedBox, clearRedBox, assertConnectedState, capturePngBase64, recordShot } = ctx;
 
-  // 1. Top-left "对话" multi-session hot/cold suction popover
+  // 1. Top-left "对话" multi-session hot/cold suction popover — create real hot & archived threads via UI!
   if (await openPopoverAndWait(send, '[data-testid="assistant-threads-trigger"]', '[data-testid="assistant-threads-popover"]')) {
+    // Create a second thread (hot) + a third thread and archive it so hot + archived tiers both appear live.
+    await evalValue(send, `document.querySelector('[data-testid="assistant-threads-new-btn"]')?.click(); true;`);
+    await settleFrames(send);
+    await openPopoverAndWait(send, '[data-testid="assistant-threads-trigger"]', '[data-testid="assistant-threads-popover"]');
+    await evalValue(send, `document.querySelector('[data-testid="assistant-threads-new-btn"]')?.click(); true;`);
+    await settleFrames(send);
+    await openPopoverAndWait(send, '[data-testid="assistant-threads-trigger"]', '[data-testid="assistant-threads-popover"]');
+    // Archive the newest non-main thread and expand the archived section so hot + archived tiers are clearly visible.
+    await evalValue(
+      send,
+      `(() => {
+        const archiveBtn = [...document.querySelectorAll('[data-testid^="assistant-thread-archive-"]')].find((b) => !b.dataset.testid?.endsWith('-main'));
+        if (archiveBtn instanceof HTMLElement) { archiveBtn.click(); return true; }
+        return false;
+      })()`,
+    );
+    await settleFrames(send);
+    await evalValue(
+      send,
+      `document.querySelector('[data-testid="assistant-threads-archived-toggle"]')?.click(); true;`,
+    );
+    await settleFrames(send);
+
     await assertConnectedState(send, "assistant-threads-popover");
     const rect = await drawRedBox(
       send,
-      ['[data-testid="assistant-threads-popover"]', '[data-testid="assistant-threads-trigger"]'],
+      ['[data-testid="assistant-threads-popover"]'],
       "F4 · 多会话热/冷液态吸附弹层",
     );
     recordShot(
@@ -93,8 +194,8 @@ export async function captureAssistantAndPhoneExtras(ctx) {
       {
         id: "feat-thread-suction-popover",
         name: "顶部单入口「对话」多会话热/冷液态吸附弹层",
-        change: "顶栏左侧收口为单一「对话」胶囊，弹出置顶/运行中、近 7 天热会话与归档冷会话分区，支持即时检索与新建切换。",
-        benefit: "彻底消除顶栏多标签拥挤感，同时多线并行对话切换一触即达。",
+        change: "顶栏左侧收口为单一「对话」胶囊，弹出置顶/运行中、近 7 天热会话与已归档冷会话分区，支持即时检索、归档与新建切换。",
+        benefit: "彻底消除顶栏多标签拥挤感，多线并行对话与历史归档一触即达。",
         alt: "顶部多会话热冷液态吸附弹层红框定位",
       },
       await capturePngBase64(send),
@@ -105,12 +206,12 @@ export async function captureAssistantAndPhoneExtras(ctx) {
     await settleFrames(send);
   }
 
-  // 2. Top-right AI Browser floating popover
+  // 2. Top-right AI Browser floating popover (z-index strictly above quota alert dock!)
   if (await openPopoverAndWait(send, '[data-testid="topbar-browser-btn"]', '[data-testid="topbar-browser-popover"]')) {
     await assertConnectedState(send, "topbar-browser-popover");
     const rect = await drawRedBox(
       send,
-      ['[data-testid="topbar-browser-popover"]', '[data-testid="topbar-browser-btn"]'],
+      ['[data-testid="topbar-browser-popover"]'],
       "F5 · 顶栏 AI 浏览器悬浮弹层",
     );
     recordShot(
@@ -118,8 +219,8 @@ export async function captureAssistantAndPhoneExtras(ctx) {
       {
         id: "feat-topbar-browser-popover",
         name: "顶栏 AI 浏览器与扩展空间轻浮层",
-        change: "浏览器状态与活跃页面列表收纳至顶栏轻浮层，并支持一键清理闲置临时空间与进入浏览器中枢。",
-        benefit: "不打断当前对话即可随时巡检或回收 AI 浏览器标签，保持舞台纯粹。",
+        change: "浏览器状态与活跃页面列表收纳至顶栏轻浮层（层级严格高于配额告警条零遮挡），支持一键清理闲置临时空间与进入浏览器中枢。",
+        benefit: "不打断当前对话即可随时巡检或回收 AI 浏览器标签，保持舞台纯粹清晰。",
         alt: "顶栏 AI 浏览器悬浮弹层红框定位",
       },
       await capturePngBase64(send),
@@ -135,8 +236,8 @@ export async function captureAssistantAndPhoneExtras(ctx) {
     await assertConnectedState(send, "topbar-devices-popover");
     const rect = await drawRedBox(
       send,
-      ['[data-testid="topbar-devices-popover"]', '[data-testid="topbar-devices-btn"]'],
-      "B2 · 顶栏在线设备胶囊与状态弹层",
+      ['[data-testid="topbar-devices-popover"]'],
+      "B1 · 顶栏在线设备胶囊与状态弹层",
     );
     recordShot(
       "controls",
@@ -168,15 +269,15 @@ export async function captureAssistantAndPhoneExtras(ctx) {
     const rPhone = await drawRedBox(
       send,
       ['[data-testid="assistant-phone-shell"]'],
-      "F6 · 伴侣手机 OS v2 机身与消息中心",
+      "F6 · 伴侣手机 OS v2 机身与 5-Tab 桌面",
     );
     recordShot(
       "features",
       {
         id: "feat-phone-os-v2-shell",
         name: "伴侣手机 OS v2 真实硬件质感与 5-Tab 独立桌面",
-        change: "彻底移除主舞台右侧旧资料浮卡，构建完整手机 OS 边框、微距耳廓呼出入口与 5 大独立功能分区（消息/伙伴/日程/记忆/设置）。",
-        benefit: "与主助理对话完全解耦，像使用随身第二块小屏一样处理消息、伙伴与记忆。",
+        change: "彻底移除主舞台右侧旧资料浮卡，构建完整手机 OS 机身边框、微距耳廓呼出入口与 5 大独立功能分区（消息/伙伴/动态/记忆/设置）。",
+        benefit: "与主助理对话完全解耦，像使用随身第二块小屏一样处理消息、伙伴、动态与记忆。",
         alt: "伴侣手机 OS v2 机身与消息页红框定位",
       },
       await capturePngBase64(send),
@@ -187,7 +288,7 @@ export async function captureAssistantAndPhoneExtras(ctx) {
     const rDock = await drawRedBox(
       send,
       ['[data-testid="assistant-phone-dock-nav"]', ".ap-os-dock"],
-      "B3 · 伴侣手机 5-Tab 底部导航栏",
+      "B2 · 伴侣手机 5-Tab 底部导航栏",
     );
     recordShot(
       "controls",
@@ -267,9 +368,9 @@ export async function captureAssistantAndPhoneExtras(ctx) {
 }
 
 /**
- * Captures the retired Settings sidebar navigation, `atma` primary CLI copy,
- * Subscriptions & Quotas 4-segment cache token analytics, and live upstream
- * Model Pricing Leaderboard tab while already inside `.settings-frame`.
+ * Captures the retired Settings sidebar navigation, `atma` primary CLI card (`atma-cli-card`),
+ * Subscriptions & Quotas 4-segment cache token analytics, and live upstream Model Pricing
+ * Leaderboard top header & sync controls while already inside `.settings-frame`.
  */
 export async function captureSettingsAndQuotasExtras(ctx) {
   const { send, drawRedBox, clearRedBox, assertConnectedState, capturePngBase64, recordShot } = ctx;
@@ -278,7 +379,7 @@ export async function captureSettingsAndQuotasExtras(ctx) {
   const rNav = await drawRedBox(
     send,
     [".sf-nav-list", ".sf-nav"],
-    "C3 · 精简后 14 项设置侧栏导航",
+    "C2 · 精简后 14 项设置侧栏导航",
   );
   recordShot(
     "copy",
@@ -297,25 +398,26 @@ export async function captureSettingsAndQuotasExtras(ctx) {
   // 2. Copy: Primary CLI renamed to `atma` (with legacy `hrp` compatibility) inside Machines pane
   if (await clickSettingsNavByText(send, "电脑与中继")) {
     await waitUntil(
-      "machines pane ready",
-      () => evalValue(send, `Boolean(document.querySelector('.sf-net-card, .sf-body .pane'))`),
+      "atma cli card ready",
+      () => evalValue(send, `Boolean(document.querySelector('[data-testid="atma-cli-card"]'))`),
       6000,
     ).catch(() => {});
     await settleFrames(send);
     await assertConnectedState(send, "settings-machines-atma");
     const rAtma = await drawRedBox(
       send,
-      [".sf-net-card", ".sf-body .pane", ".sf-body"],
-      "C4 · 主命令行升级为 atma（兼容 hrp）",
+      ['[data-testid="atma-cli-card"]'],
+      "C3 · 主命令行升级为 atma（兼容 hrp）",
+      { scrollBlock: "center" },
     );
     recordShot(
       "copy",
       {
         id: "copy-atma-cli-primary",
-        name: "电脑与中继接入文案升级为主命令 atma（兼容旧 hrp）",
-        change: "引导文案、升级提示与命令行安装统一以 `atma` 为主命令（如 `atma up`、`atma update`），底层保持对旧 `hrp` 命令 100% 兼容。",
+        name: "电脑与中继接入文案升级为主命令 atma（兼容旧 hrp / herdr-pocket）",
+        change: "命令行安装卡片与说明统一以 `atma` 为主命令，明确标注兼容 `hrp / herdr-pocket` 旧别名并提供一键复制安装命令。",
         benefit: "品牌与命令名称高度一致更易记忆，老用户现有脚本继续无缝运行。",
-        alt: "电脑与中继 atma 主命令文案红框定位",
+        alt: "电脑与中继 atma 主命令卡片红框定位",
       },
       await capturePngBase64(send),
       rAtma,
@@ -337,6 +439,7 @@ export async function captureSettingsAndQuotasExtras(ctx) {
       send,
       ['[data-testid="quotas-spend-panel"]', '[data-testid="spend-cache-summary"]', '[data-testid="quotas-pane"]'],
       "F9 · 订阅额度 4 段缓存洞察与去重切号",
+      { scrollBlock: "start" },
     );
     recordShot(
       "features",
@@ -359,19 +462,35 @@ export async function captureSettingsAndQuotasExtras(ctx) {
         5000,
       ).catch(() => {});
       await settleFrames(send);
+      // Scroll the pricing leaderboard header + search/sync controls cleanly to the top of `.sf-body`.
+      await evalValue(
+        send,
+        `(() => {
+          const el = document.querySelector('[data-testid="model-pricing-leaderboard"]');
+          const scroller = el?.closest('.sf-body');
+          if (el && scroller) {
+            const sr = scroller.getBoundingClientRect();
+            const er = el.getBoundingClientRect();
+            scroller.scrollTop += er.top - sr.top - 12;
+          }
+          return true;
+        })()`,
+      );
+      await settleFrames(send);
       await assertConnectedState(send, "settings-pricing-leaderboard");
 
       const rPricing = await drawRedBox(
         send,
-        ['[data-testid="model-pricing-leaderboard"]', '[data-testid="pricing-sync-upstream-btn"]'],
-        "B4 · 模型实时价目与榜单同步控件",
+        ['[data-testid="model-pricing-leaderboard"]'],
+        "B3 · 模型实时价目与榜单同步控件",
+        { scrollBlock: "none", clipToScrollAncestor: true },
       );
       recordShot(
         "controls",
         {
           id: "ctrl-pricing-leaderboard",
           name: "「价格与榜单」实时上游模型单价检索与同步控件",
-          change: "支持从权威上游接口一键同步最新模型输入/输出/缓存单价与检索对比，离线或失败时自动回退内置基准价目表。",
+          change: "顶部提供「同步上游」按钮、实时源状态胶囊、模型/厂商搜索筛选与排序维度，并展示全量模型输入/输出/缓存单价榜单。",
           benefit: "无需手动查各厂商官网价目表，随时按最新真实单价核算每次会话成本。",
           alt: "模型实时价目与榜单同步控件红框特写",
         },
@@ -384,9 +503,70 @@ export async function captureSettingsAndQuotasExtras(ctx) {
 }
 
 /**
+ * Reopens the real Desktop 3-step `OnboardingView` (`[data-testid="onboarding-dialog"]`)
+ * via the connected Settings footer button (`重温新手引导`) and captures C1 (hero & E2EE copy)
+ * and B1 (Official HK first + secondary self-hosted/demo controls) with zero loopback port noise.
+ */
+export async function captureDesktopOnboardingReopen(ctx) {
+  const { send, drawRedBox, clearRedBox, capturePngBase64, recordShot } = ctx;
+
+  const clicked = await clickVisibleSelector(send, '.sf-nav-footer button[title="重温新手引导"]');
+  if (!clicked) return false;
+  const opened = await waitUntil(
+    "desktop 3-step onboarding dialog",
+    () => evalValue(send, `Boolean(document.querySelector('[data-testid="onboarding-dialog"] [data-testid="onboarding-hero"]'))`),
+    6000,
+  ).then(() => true, () => false);
+  if (!opened) return false;
+  await settleFrames(send);
+
+  const rHero = await drawRedBox(
+    send,
+    ['[data-testid="onboarding-hero"]'],
+    "C1 · 首次接入引导头部与品牌文案",
+  );
+  recordShot(
+    "copy",
+    {
+      id: "copy-entry-hero",
+      name: "首次使用 3 步引导页品牌与核心价值文案",
+      change: "精简营销冗余，清晰展示 Atmamis 品牌徽标、3 步接入进度条与端到端加密核心说明。",
+      benefit: "新用户一眼理解产品价值与隐私边界，无需猜测操作路径。",
+      alt: "首次使用引导页品牌与说明文案红框定位",
+    },
+    await capturePngBase64(send),
+    rHero,
+  );
+  await clearRedBox(send);
+
+  const rActions = await drawRedBox(
+    send,
+    ['[data-testid="onboarding-secondary-options"]', '[data-testid="onboarding-official-hk-first"]'],
+    "B1 · 官方优先与次级自建接入控件区",
+    { scrollBlock: "nearest" },
+  );
+  recordShot(
+    "controls",
+    {
+      id: "ctrl-first-entry-action",
+      name: "首次进入页面次级自建服务器 / 体验演示 / 工作区导入控件区",
+      change: "上方置顶官方高速节点登录卡，下方清晰收纳自建服务器、本地体验演示与工作区导入等次级入口，明暗双主题零裁切零遮挡。",
+      benefit: "无论选择官方高速节点还是自建服务器都能一眼找到对应入口且双向可逆。",
+      alt: "首次进入页面接入操作控件红框特写",
+    },
+    await capturePngBase64(send),
+    rActions,
+  );
+  await clearRedBox(send);
+
+  await clickVisibleSelector(send, '[data-testid="onboarding-skip-to-workbench"]');
+  await settleFrames(send);
+  return true;
+}
+
+/**
  * Generates an inline SVG architecture diagram (data:image/svg+xml;base64) for the
- * backend-only AppCapabilityRegistry (9 self-registering software domains, risk-tiered
- * owner authority, Feishu self-operation) + Hostd transient auto-resume daemon.
+ * backend-only AppCapabilityRegistry + Hostd transient auto-resume daemon.
  */
 export function buildBackendCapabilityArchitectureSvg() {
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="960" height="440" viewBox="0 0 960 440">

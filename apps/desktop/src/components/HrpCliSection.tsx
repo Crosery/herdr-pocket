@@ -119,7 +119,7 @@ export function HrpCliSection() {
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
       {/* Row 1: hrp CLI binary */}
-      <div className="sf-net-card">
+      <div className="sf-net-card" data-testid="atma-cli-card">
         <div className="sf-net-card-top">
           <div className="sf-net-card-main">
             <div className="sf-net-card-title">
