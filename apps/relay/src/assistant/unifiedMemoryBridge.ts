@@ -26,6 +26,7 @@ import {
 } from "@herdr-pocket/protocol";
 import type { MemoryMeshStore } from "./memoryStore.ts";
 import type { AssistantMemoStore } from "./memoStore.ts";
+import { resolveMemoryMetadata } from "./memoryMetadata.ts";
 import { decideUnifiedWriteAction } from "./unifiedMemoryConsolidation.ts";
 import type { UnifiedMemoryService } from "./unifiedMemoryService.ts";
 
@@ -154,12 +155,21 @@ export function writeOrMergeAssistantMemory(
     sources?: AssistantMemorySource[];
     linkedTaskIds?: string[];
     evolutionReason?: string;
+    scope?: string;
     linkTo?: Array<{ targetId: string; relation: AssistantMemoryEdgeRelation }>;
   },
   opts: { nowMs: number; reconcileSemantic?: boolean; explicitRemember?: boolean },
 ): { node: AssistantMemoryNode; edges: AssistantMemoryEdge[]; stats: AssistantMemoryMeshStats; replaced: boolean } {
   if (opts.reconcileSemantic) {
-    const peers = memoryMesh.list({ nowMs: opts.nowMs, activeOnly: true }).nodes;
+    const targetScope = resolveMemoryMetadata({
+      scope: input.scope,
+      category: input.category,
+      temporalKind: input.temporalKind,
+      sources: input.sources,
+    }).scope;
+    const peers = memoryMesh
+      .list({ nowMs: opts.nowMs, activeOnly: true })
+      .nodes.filter((n) => (n.scope || "global") === targetScope);
     const decision = decideUnifiedWriteAction(
       {
         content: input.fact,

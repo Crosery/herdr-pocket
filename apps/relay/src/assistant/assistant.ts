@@ -3030,10 +3030,10 @@ export class Assistant {
     if (this.closed) return "";
     const clean = req.text.trim().slice(0, 4000);
     if (!clean) return "";
-    const isOwnerChannelDm = req.senderRole === "owner" && (req.origin?.chatType ?? "dm") === "dm";
-    if (!isOwnerChannelDm && parseProjectRequest(clean)) return "涉及协作助理，请从已配对的应用直接操作。";
     const label = req.channel.trim() || "连接";
     const resolvedChannel = normalizeOriginChannel(req.origin?.channel ?? label);
+    const isOwnerFeishuDm = req.senderRole === "owner" && (req.origin?.chatType ?? "dm") === "dm" && resolvedChannel === "feishu";
+    if (!isOwnerFeishuDm && parseProjectRequest(clean)) return "涉及协作助理，请从已配对的应用直接操作。";
     if (this.opts.getSocialPhone && resolvedChannel === "app" && isPhoneConversationChannel(req.origin?.channel ?? label)) return "";
     const resolvedChatType = req.origin?.chatType ?? "dm";
     const isOwnerDm = req.senderRole === "owner" && resolvedChatType === "dm";
@@ -4138,7 +4138,7 @@ export class Assistant {
           assistantName: this.name, occasion: opts.occasion, confirmMode: !this.direct(turn),
           stableCoreMemory: mem.stableCoreBlock,
           staticPluginHints: pluginPromptHints(plugins, { actionChainEnabled, pluginRuntime: this.pluginRuntime }),
-          staticCapabilityIndex: isExternalPartition ? undefined : this.capabilities.buildCompactPromptIndex(),
+          staticCapabilityIndex: this.capabilities.buildCompactPromptIndex(),
           staticTriageFramework: splitTriage.stable,
         },
         {

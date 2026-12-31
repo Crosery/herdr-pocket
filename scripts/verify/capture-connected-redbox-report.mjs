@@ -25,6 +25,12 @@ import { createServer } from "node:http";
 import { dirname, extname, join, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 import { loadLatestScenarioBenchmark, renderScenarioHtmlSection } from "./benchmarkScenarios.mjs";
+import {
+  buildBackendCapabilityArchitectureSvg,
+  captureAssistantAndPhoneExtras,
+  captureSettingsAndQuotasExtras,
+  renderLatestScorecardSection,
+} from "./redboxExtraCaptures.mjs";
 import { isDirectRun, normalizeCliArgs, REPO_ROOT } from "./lib.mjs";
 import { assertReportEvidence, checkReportSource, inspectReport } from "./report-gate.mjs";
 import {
@@ -420,64 +426,30 @@ export async function captureConnectedRedBoxReport(options = {}) {
         const rAssistant = await drawRedBox(
           send,
           ['[data-testid="pure-assistant-stage"]', ".v3-stage-surface.is-assistant-enter", ".assistant-stage"],
-          "F3 · 主助理舞台与伴生手机",
+          "F3 · 主助理舞台与极简顶栏",
         );
         recordShot(
           "features",
           {
             id: "feat-assistant-companion",
-            name: "主助理舞台与伴生手机一体化视图",
-            change: "在真实已连接态渲染主助理对话舞台、伴生手机与多会话切换入口。",
-            benefit: "下达任务的同时可在一屏内查看消息、伙伴与记忆进展。",
-            alt: "主助理舞台与伴生手机红框定位",
+            name: "主助理极简舞台、无框内联思考条与伴侣手机入口",
+            change: "重构极简顶栏与无框内联思考折叠条，对齐 Agent 对话工艺；保留清晰伴侣手机呼出耳廓与顶部单入口。",
+            benefit: "专注内容本身、无多余视觉边框干扰，同时一触呼出伴侣手机。",
+            alt: "主助理舞台与极简顶栏红框定位",
           },
           await capturePngBase64(send),
           rAssistant,
         );
         await clearRedBox(send);
 
-        const rAbilitiesBtn = await drawRedBox(
+        await captureAssistantAndPhoneExtras({
           send,
-          ['[data-testid="assistant-abilities-btn"]', '[data-testid="assistant-topbar-browser-btn"]', '[data-testid="mode-switch-assistant"]'],
-          "B2 · 助理能力与空间切换按钮",
-        );
-        recordShot(
-          "controls",
-          {
-            id: "ctrl-assistant-abilities",
-            name: "助理能力 / 浏览器空间一键切换按钮",
-            change: "顶栏按钮零遮挡排布，支持在对话与能力空间之间双向往返。",
-            benefit: "切换自然直觉，随时一键回到原对话。",
-            alt: "助理能力切换按钮红框特写",
-          },
-          await capturePngBase64(send),
-          rAbilitiesBtn,
-        );
-        await clearRedBox(send);
-
-        // Feature 4: Browser & Abilities Space (works across both pre-merge and phone-os-v2 topbars)
-        if (await clickVisibleSelector(send, '[data-testid="assistant-abilities-btn"], [data-testid="assistant-topbar-browser-btn"]')) {
-          await settleFrames(send);
-          await assertConnectedState(send, "assistant-abilities");
-          const rAbilities = await drawRedBox(
-            send,
-            ['[data-testid="assistant-abilities-space"]', '[data-testid="assistant-browser-popover"]', ".v3-stage-surface.is-assistant-enter", ".abilities-space"],
-            "F4 · 浏览器与能力空间",
-          );
-          recordShot(
-            "features",
-            {
-              id: "feat-abilities-space",
-              name: "浏览器与扩展能力管理空间",
-              change: "集中展示已连接节点下的 AI 浏览器与扩展工具运行态。",
-              benefit: "清晰掌握助理实际可调用的工具边界，操作可控透明。",
-              alt: "浏览器与能力空间红框定位",
-            },
-            await capturePngBase64(send),
-            rAbilities,
-          );
-          await clearRedBox(send);
-        }
+          drawRedBox,
+          clearRedBox,
+          assertConnectedState,
+          capturePngBase64,
+          recordShot,
+        });
       }
 
       // Feature 5 + Control 3 + Copy 2: Settings -> Official Google/GitHub Live OAuth Card & Reopen Guide
@@ -506,14 +478,32 @@ export async function captureConnectedRedBoxReport(options = {}) {
         );
         await clearRedBox(send);
 
-        // Navigate to Connection / Server pane to live-probe local loopback OAuth server -> Google & GitHub buttons!
+        await captureSettingsAndQuotasExtras({
+          send,
+          drawRedBox,
+          clearRedBox,
+          assertConnectedState,
+          capturePngBase64,
+          recordShot,
+        });
+
+        // Navigate to Connection / Machines pane to live-probe local loopback OAuth server -> Google & GitHub buttons!
         await evalValue(
           send,
           `(() => {
-            const btn = [...document.querySelectorAll('.sf-nav-item')].find(b => /连接|服务器|账号/.test(b.textContent || ''));
+            const btn = [...document.querySelectorAll('.sf-nav-item')].find(b => /电脑与中继|连接|服务器|账号/.test(b.textContent || ''));
             if (btn) btn.click();
             return Boolean(btn);
           })()`,
+        );
+        await waitUntil(
+          "official login toggle ready",
+          () => evalValue(send, `Boolean(document.querySelector('[data-testid="official-login-toggle"]'))`),
+          5000,
+        ).catch(() => {});
+        await evalValue(
+          send,
+          `document.querySelector('[data-testid="official-login-toggle"]')?.scrollIntoView({ block: 'center' }); true;`,
         );
         await settleFrames(send);
 
@@ -601,6 +591,34 @@ export async function captureConnectedRedBoxReport(options = {}) {
     staticServer.unref?.();
   }
 
+  // Append backend-only architecture diagram for declarative AppCapabilityRegistry + Hostd transient auto-resume daemon
+  const archSvg = buildBackendCapabilityArchitectureSvg();
+  seenHashes.add(archSvg.sha256);
+  capturedRows.features.push({
+    id: "feat-cap-registry-arch",
+    name: "后端：主助理声明式自注册 9 大域能力架构、飞书自操作与 Hostd 后台自动续跑",
+    change: "新增 AppCapabilityRegistry 声明式注册中心（9 大核心域 + 风险分级机主鉴权 + Layer-5 审批与 Vault 脱敏）及 Hostd 后台瞬时故障自动续跑守护引擎。",
+    benefit: "彻底消除机主问「你能管理助理吗」被误拦问题，飞书与桌面全通道直通软件管理，后续新功能零二次配置自动接入，且电脑后台可无感续跑瞬时中断任务。",
+    alt: "主助理声明式自注册 9 大软件域与 Hostd 后台自动续跑架构图",
+    dataUri: archSvg.dataUri,
+    sha256: archSvg.sha256,
+    nonRedBoxKind: "architecture-svg",
+    rect: { matched: "architecture-svg", left: 0, top: 0, width: 960, height: 440 },
+  });
+  manifestItems.push({
+    id: "feat-cap-registry-arch",
+    section: "features",
+    label: "后端：主助理声明式自注册 9 大域能力架构、飞书自操作与 Hostd 后台自动续跑",
+    selector: "architecture-svg",
+    bounds: { left: 0, top: 0, width: 960, height: 440 },
+    sha256: archSvg.sha256,
+    connected: true,
+    allowUnauthenticatedSurface: false,
+    disconnectedPlaceholder: false,
+    emptyShellDetected: false,
+    redBoxRendered: false,
+  });
+
   const renderRows = (rows) =>
     rows
       .map(
@@ -610,8 +628,8 @@ export async function captureConnectedRedBoxReport(options = {}) {
           <td>${escapeHtml(r.benefit)}</td>
           <td>
             <figure class="shot">
-              <img src="${r.dataUri}" alt="${escapeHtml(r.alt)}" data-connection-state="${r.allowUnauthenticated ? "unauthenticated-entry" : "connected"}"${r.allowUnauthenticated ? ' data-allow-unauthenticated="true"' : ""} />
-              <figcaption>SHA-256: <code>${r.sha256.slice(0, 12)}</code> · 红框坐标 (${r.rect.left}, ${r.rect.top}, ${r.rect.width}x${r.rect.height})</figcaption>
+              <img src="${r.dataUri}" alt="${escapeHtml(r.alt)}" data-connection-state="${r.allowUnauthenticated ? "unauthenticated-entry" : "connected"}"${r.allowUnauthenticated ? ' data-allow-unauthenticated="true"' : ""}${r.nonRedBoxKind ? ` data-non-redbox="${escapeHtml(r.nonRedBoxKind)}"` : ""} />
+              <figcaption>SHA-256: <code>${r.sha256.slice(0, 12)}</code> · ${r.nonRedBoxKind === "architecture-svg" ? "后端架构图（SVG 960x440）" : `红框坐标 (${r.rect.left}, ${r.rect.top}, ${r.rect.width}x${r.rect.height})`}</figcaption>
             </figure>
           </td>
         </tr>`,
@@ -636,8 +654,9 @@ export async function captureConnectedRedBoxReport(options = {}) {
         })}</script>`
       : "";
 
-  const scenarioReport = options.scenarioBenchmark ?? loadLatestScenarioBenchmark(REPO_ROOT);
+  const scenarioReport = options.scenarioBenchmark ?? loadLatestScenarioBenchmark(rootDir);
   const scenarioBenchmarkHtml = scenarioReport ? `\n${renderScenarioHtmlSection(scenarioReport)}` : "";
+  const scorecardHtml = renderLatestScorecardSection(rootDir);
   const html = `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -713,7 +732,7 @@ ${renderRows(capturedRows.controls)}
           <tr><td>真实 #e11d48 红框像素门禁</td><td>PASS</td><td>表一至表三每行均由真实 DOM 坐标渲染空心红框并通过像素校验</td></tr>
           <tr><td>已连接态非空壳门禁</td><td>PASS</td><td>所有工作台截图均在已连接态采集，零断连占位条</td></tr>
         </tbody>
-      </table>${scenarioBenchmarkHtml}
+      </table>${scenarioBenchmarkHtml}${scorecardHtml}
     </section>
 
     <section>

@@ -551,17 +551,18 @@ export class AppCapabilityRegistry {
     const maxBytes = Math.max(256, Math.floor(opts.maxBytes ?? DEFAULT_PROMPT_INDEX_MAX_BYTES));
     const mods = this.listModules();
     if (mods.length === 0) return "";
-    const header = "# 软件自注册能力索引（app_capabilities_list 查参数，app_capabilities_invoke 执行）";
-    const lines: string[] = [header];
+    const header = "# Capabilities (app_capabilities_list/invoke): ";
+    const entries: string[] = [];
     let usedBytes = Buffer.byteLength(header, "utf8");
     for (const mod of mods) {
-      const line = `- ${mod.domain}（${mod.title}）：${mod.actions.map((a) => a.name).join("/")}`;
-      const lineBytes = Buffer.byteLength(`\n${line}`, "utf8");
-      if (usedBytes + lineBytes > maxBytes) break;
-      lines.push(line);
-      usedBytes += lineBytes;
+      const seg = `${mod.domain}[${mod.actions.map((a) => a.name).join(",")}]`;
+      const sep = entries.length > 0 ? "; " : "";
+      const segBytes = Buffer.byteLength(`${sep}${seg}`, "utf8");
+      if (usedBytes + segBytes > maxBytes) break;
+      entries.push(seg);
+      usedBytes += segBytes;
     }
-    return lines.join("\n");
+    return entries.length > 0 ? `${header}${entries.join("; ")}` : "";
   }
 
   listAuditEntries(limit = 50): readonly CapabilityAuditEntry[] {

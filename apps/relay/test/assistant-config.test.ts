@@ -340,7 +340,10 @@ test("phones change models and prompts over the API; the next message uses them 
     for (let i = 0; i < 100 && !seen.some((s) => s.path.startsWith("/v1/messages") && s.body?.model === "new-model" && s.body?.messages?.length > 0 && JSON.stringify(s.body.messages).includes("在吗")); i++) await new Promise((r) => setTimeout(r, 20));
     const asked = seen.findLast((s) => JSON.stringify(s.body?.messages ?? []).includes("在吗"))!;
     assert.equal(asked.body.model, "new-model");
-    assert.match(asked.body.system, /^你叫小羊。今天只说一个字。/);
+    const systemText = Array.isArray(asked.body.system)
+      ? asked.body.system.map((b: { text?: string }) => b.text ?? "").join("\n")
+      : String(asked.body.system ?? "");
+    assert.match(systemText, /^你叫小羊。今天只说一个字。/);
     for (let i = 0; i < 100 && !frames.some((f) => f.type === "assistant_config" && f.what === "prompts"); i++) await new Promise((r) => setTimeout(r, 20));
     assert.ok(frames.some((f) => f.type === "assistant_config" && f.what === "prompts"));
     const list = (await api("/v1/assistant/prompts", { token: phone.token })).json.prompts as PromptView[];

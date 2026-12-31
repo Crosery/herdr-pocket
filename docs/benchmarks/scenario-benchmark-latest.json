@@ -1,13 +1,13 @@
 {
   "schemaVersion": 1,
   "version": "v0.3.46-beta.32",
-  "commit": "4d6da8c4232035661bbde2f10f899eb3733c9ae5",
-  "branch": "feat/b32-bench-matrix",
-  "startedAt": "2026-12-31T18:02:40.029Z",
-  "finishedAt": "2026-12-31T18:03:02.074Z",
-  "durationMs": 22044,
+  "commit": "8faf73a8bfa86b2d8835716018c1d20b82e29350",
+  "branch": "release/v0.3.46-beta.32",
+  "startedAt": "2026-12-31T18:24:29.304Z",
+  "finishedAt": "2026-12-31T18:24:52.361Z",
+  "durationMs": 23057,
   "composite": {
-    "score": 98.55,
+    "score": 98.58,
     "grade": "S",
     "uncappedGrade": "S",
     "gradeCapped": false,
@@ -22,11 +22,11 @@
   },
   "passedScenarios": 7,
   "totalScenarios": 7,
-  "passedCases": 105,
-  "totalCases": 107,
-  "passed": 22,
+  "passedCases": 112,
+  "totalCases": 114,
+  "passed": 23,
   "failed": 0,
-  "total": 22,
+  "total": 23,
   "scenarios": [
     {
       "id": "S1",
@@ -39,14 +39,28 @@
       "score": 100,
       "grade": "S",
       "gradeLabel": "极致标杆",
-      "passedCases": 28,
-      "totalCases": 28,
-      "passedSuites": 4,
-      "totalSuites": 4,
-      "durationMs": 4003,
-      "evidence": "4/4 套件实测 (28/28 用例) · 零失败、零扣分 · 待合入自动纳入: b32-app-capability-registry.test.ts",
+      "passedCases": 35,
+      "totalCases": 35,
+      "passedSuites": 5,
+      "totalSuites": 5,
+      "durationMs": 4494,
+      "evidence": "5/5 套件实测 (35/35 用例) · 零失败、零扣分",
       "deductions": [],
       "checks": [
+        {
+          "id": "b32-app-capability-registry",
+          "title": "主助理声明式自注册能力架构与机主零误拦",
+          "file": "apps/relay/test/b32-app-capability-registry.test.ts",
+          "pendingOptional": false,
+          "ok": true,
+          "passedCases": 7,
+          "failedCases": 0,
+          "totalCases": 7,
+          "durationMs": 726,
+          "exitCode": 0,
+          "errorSummary": "",
+          "rawOutput": ""
+        },
         {
           "id": "collab-bots-five-layer",
           "title": "协作助理 CRUD、fiveLayer 工具与直聊契约",
@@ -56,7 +70,7 @@
           "passedCases": 18,
           "failedCases": 0,
           "totalCases": 18,
-          "durationMs": 1025,
+          "durationMs": 1040,
           "exitCode": 0,
           "errorSummary": "",
           "rawOutput": ""
@@ -70,7 +84,7 @@
           "passedCases": 4,
           "failedCases": 0,
           "totalCases": 4,
-          "durationMs": 573,
+          "durationMs": 579,
           "exitCode": 0,
           "errorSummary": "",
           "rawOutput": ""
@@ -84,7 +98,7 @@
           "passedCases": 5,
           "failedCases": 0,
           "totalCases": 5,
-          "durationMs": 2075,
+          "durationMs": 1818,
           "exitCode": 0,
           "errorSummary": "",
           "rawOutput": ""
@@ -98,15 +112,13 @@
           "passedCases": 1,
           "failedCases": 0,
           "totalCases": 1,
-          "durationMs": 330,
+          "durationMs": 331,
           "exitCode": 0,
           "errorSummary": "",
           "rawOutput": ""
         }
       ],
-      "pendingOptionalChecks": [
-        "apps/relay/test/b32-app-capability-registry.test.ts"
-      ]
+      "pendingOptionalChecks": []
     },
     {
       "id": "S2",
@@ -123,7 +135,7 @@
       "totalCases": 7,
       "passedSuites": 3,
       "totalSuites": 3,
-      "durationMs": 4827,
+      "durationMs": 4738,
       "evidence": "3/3 套件实测 (7/7 用例) · 零失败、零扣分",
       "deductions": [],
       "checks": [
@@ -136,7 +148,7 @@
           "passedCases": 3,
           "failedCases": 0,
           "totalCases": 3,
-          "durationMs": 644,
+          "durationMs": 661,
           "exitCode": 0,
           "errorSummary": "",
           "rawOutput": ""
@@ -164,7 +176,7 @@
           "passedCases": 1,
           "failedCases": 0,
           "totalCases": 1,
-          "durationMs": 3818,
+          "durationMs": 3712,
           "exitCode": 0,
           "errorSummary": "",
           "rawOutput": ""
@@ -187,7 +199,7 @@
       "totalCases": 9,
       "passedSuites": 3,
       "totalSuites": 3,
-      "durationMs": 2056,
+      "durationMs": 2426,
       "evidence": "3/3 套件实测 (9/9 用例) · 零失败、零扣分",
       "deductions": [],
       "checks": [
@@ -200,7 +212,7 @@
           "passedCases": 1,
           "failedCases": 0,
           "totalCases": 1,
-          "durationMs": 1515,
+          "durationMs": 1868,
           "exitCode": 0,
           "errorSummary": "",
           "rawOutput": ""
@@ -214,7 +226,7 @@
           "passedCases": 5,
           "failedCases": 0,
           "totalCases": 5,
-          "durationMs": 278,
+          "durationMs": 282,
           "exitCode": 0,
           "errorSummary": "",
           "rawOutput": ""
@@ -228,7 +240,7 @@
           "passedCases": 3,
           "failedCases": 0,
           "totalCases": 3,
-          "durationMs": 263,
+          "durationMs": 276,
           "exitCode": 0,
           "errorSummary": "",
           "rawOutput": ""
@@ -251,7 +263,7 @@
       "totalCases": 10,
       "passedSuites": 3,
       "totalSuites": 3,
-      "durationMs": 966,
+      "durationMs": 993,
       "evidence": "3/3 套件实测 (10/10 用例) · 零失败、零扣分",
       "deductions": [],
       "checks": [
@@ -264,7 +276,7 @@
           "passedCases": 1,
           "failedCases": 0,
           "totalCases": 1,
-          "durationMs": 258,
+          "durationMs": 268,
           "exitCode": 0,
           "errorSummary": "",
           "rawOutput": ""
@@ -278,7 +290,7 @@
           "passedCases": 3,
           "failedCases": 0,
           "totalCases": 3,
-          "durationMs": 484,
+          "durationMs": 513,
           "exitCode": 0,
           "errorSummary": "",
           "rawOutput": ""
@@ -292,7 +304,7 @@
           "passedCases": 6,
           "failedCases": 0,
           "totalCases": 6,
-          "durationMs": 224,
+          "durationMs": 212,
           "exitCode": 0,
           "errorSummary": "",
           "rawOutput": ""
@@ -315,7 +327,7 @@
       "totalCases": 17,
       "passedSuites": 4,
       "totalSuites": 4,
-      "durationMs": 2386,
+      "durationMs": 2434,
       "evidence": "4/4 套件实测 (17/17 用例) · 零失败、零扣分",
       "deductions": [],
       "checks": [
@@ -328,7 +340,7 @@
           "passedCases": 5,
           "failedCases": 0,
           "totalCases": 5,
-          "durationMs": 547,
+          "durationMs": 558,
           "exitCode": 0,
           "errorSummary": "",
           "rawOutput": ""
@@ -342,7 +354,7 @@
           "passedCases": 7,
           "failedCases": 0,
           "totalCases": 7,
-          "durationMs": 502,
+          "durationMs": 513,
           "exitCode": 0,
           "errorSummary": "",
           "rawOutput": ""
@@ -356,7 +368,7 @@
           "passedCases": 3,
           "failedCases": 0,
           "totalCases": 3,
-          "durationMs": 1114,
+          "durationMs": 1141,
           "exitCode": 0,
           "errorSummary": "",
           "rawOutput": ""
@@ -370,7 +382,7 @@
           "passedCases": 2,
           "failedCases": 0,
           "totalCases": 2,
-          "durationMs": 223,
+          "durationMs": 222,
           "exitCode": 0,
           "errorSummary": "",
           "rawOutput": ""
@@ -386,19 +398,19 @@
       "kind": "runtime-probe",
       "status": "measured",
       "ok": true,
-      "score": 88.88,
+      "score": 89.06,
       "grade": "A",
       "gradeLabel": "优秀稳健",
       "passedCases": 26,
       "totalCases": 28,
       "passedSuites": 2,
       "totalSuites": 2,
-      "durationMs": 6643,
-      "evidence": "UX 零遮挡 100% / 零裁切 99.02% (4/407) · 首绘 558.22ms · LongTask 8 · TBT 270.43ms · 60.01fps · Heap Δ+0.97MB · DOM Δ+17 · Listeners Δ+151 · 首屏 2627.77KB gz · hostd RSS 183.28MB · 扣分: UX: 可见控件零裁剪率 (99.02% (4/407 裁剪), 目标 100%); 性能: Chrome Trace 长任务 (>50ms) (8 次, 目标 0 次)",
+      "durationMs": 6783,
+      "evidence": "UX 零遮挡 100% / 零裁切 99.02% (4/409) · 首绘 579.73ms · LongTask 7 · TBT 294.74ms · 60.01fps · Heap Δ+0.78MB · DOM Δ+5 · Listeners Δ+139 · 首屏 2628.15KB gz · hostd RSS 175.58MB · 扣分: UX: 可见控件零裁剪率 (99.02% (4/409 裁剪), 目标 100%); 性能: Chrome Trace 长任务 (>50ms) (7 次, 目标 0 次)",
       "deductions": [
-        "UX: 可见控件零裁剪率 (99.02% (4/407 裁剪), 目标 100%)",
-        "性能: Chrome Trace 长任务 (>50ms) (8 次, 目标 0 次)",
-        "内存/包体: 前端首屏 JS+CSS gzip 体积 (2627.77 KB (JS 2404.79 + CSS 222.98), 目标 <= 350 KB)"
+        "UX: 可见控件零裁剪率 (99.02% (4/409 裁剪), 目标 100%)",
+        "性能: Chrome Trace 长任务 (>50ms) (7 次, 目标 0 次)",
+        "内存/包体: 前端首屏 JS+CSS gzip 体积 (2628.15 KB (JS 2404.95 + CSS 223.21), 目标 <= 350 KB)"
       ],
       "checks": [
         {
@@ -409,9 +421,9 @@
           "passedCases": 18,
           "totalCases": 20,
           "failedCases": 2,
-          "durationMs": 6262,
+          "durationMs": 6399,
           "exitCode": 0,
-          "errorSummary": "UX: 可见控件零裁剪率 (99.02% (4/407 裁剪), 目标 100%); 性能: Chrome Trace 长任务 (>50ms) (8 次, 目标 0 次); 内存/包体: 前端首屏 JS+CSS gzip 体积 (2627.77 KB (JS 2404.79 + CSS 222.98), 目标 <= 350 KB)"
+          "errorSummary": "UX: 可见控件零裁剪率 (99.02% (4/409 裁剪), 目标 100%); 性能: Chrome Trace 长任务 (>50ms) (7 次, 目标 0 次); 内存/包体: 前端首屏 JS+CSS gzip 体积 (2628.15 KB (JS 2404.95 + CSS 223.21), 目标 <= 350 KB)"
         },
         {
           "id": "desktop-perf-switch-media",
@@ -422,7 +434,7 @@
           "passedCases": 8,
           "failedCases": 0,
           "totalCases": 8,
-          "durationMs": 381,
+          "durationMs": 383,
           "exitCode": 0,
           "errorSummary": "",
           "rawOutput": ""
@@ -430,28 +442,28 @@
       ],
       "metrics": {
         "uxScore": 97.71,
-        "perfScore": 88.04,
-        "memoryScore": 77.96,
+        "perfScore": 87.93,
+        "memoryScore": 78.64,
         "zeroClipRatePct": 99.02,
         "zeroOcclusionRatePct": 100,
         "clippedCount": 4,
         "occludedCount": 0,
-        "totalControls": 407,
+        "totalControls": 409,
         "overflowCellFails": 0,
         "runtimeErrorCount": 0,
-        "loadReadyMs": 558.22,
-        "interactionP95Ms": 222.3,
-        "longTaskCount": 8,
-        "tbtMs": 270.43,
+        "loadReadyMs": 579.73,
+        "interactionP95Ms": 255,
+        "longTaskCount": 7,
+        "tbtMs": 294.74,
         "fps": 60.01,
-        "heapDeltaMB": 0.97,
-        "nodesDelta": 17,
-        "listenersDelta": 151,
-        "initialTotalGzipKB": 2627.77,
+        "heapDeltaMB": 0.78,
+        "nodesDelta": 5,
+        "listenersDelta": 139,
+        "initialTotalGzipKB": 2628.15,
         "lazyChunkRatioPct": 67.84,
-        "hostdRssMB": 183.28,
-        "hostdIdleLagP99Ms": 11.06,
-        "hostdLoadLagP99Ms": 11.16
+        "hostdRssMB": 175.58,
+        "hostdIdleLagP99Ms": 12.04,
+        "hostdLoadLagP99Ms": 10.56
       },
       "pendingOptionalChecks": []
     },
@@ -470,7 +482,7 @@
       "totalCases": 8,
       "passedSuites": 3,
       "totalSuites": 3,
-      "durationMs": 1157,
+      "durationMs": 1181,
       "evidence": "3/3 套件实测 (8/8 用例) · 零失败、零扣分",
       "deductions": [],
       "checks": [
@@ -483,7 +495,7 @@
           "passedCases": 2,
           "failedCases": 0,
           "totalCases": 2,
-          "durationMs": 379,
+          "durationMs": 384,
           "exitCode": 0,
           "errorSummary": "",
           "rawOutput": ""
@@ -497,7 +509,7 @@
           "passedCases": 2,
           "failedCases": 0,
           "totalCases": 2,
-          "durationMs": 311,
+          "durationMs": 318,
           "exitCode": 0,
           "errorSummary": "",
           "rawOutput": ""
@@ -511,7 +523,7 @@
           "passedCases": 4,
           "failedCases": 0,
           "totalCases": 4,
-          "durationMs": 467,
+          "durationMs": 479,
           "exitCode": 0,
           "errorSummary": "",
           "rawOutput": ""
@@ -523,13 +535,24 @@
   "results": [
     {
       "scenarioId": "S1",
+      "id": "b32-app-capability-registry",
+      "title": "主助理声明式自注册能力架构与机主零误拦",
+      "file": "apps/relay/test/b32-app-capability-registry.test.ts",
+      "ok": true,
+      "passedCases": 7,
+      "totalCases": 7,
+      "durationMs": 726,
+      "exitCode": 0
+    },
+    {
+      "scenarioId": "S1",
       "id": "collab-bots-five-layer",
       "title": "协作助理 CRUD、fiveLayer 工具与直聊契约",
       "file": "apps/relay/test/v0347-collab-bots-model-and-crud.test.ts",
       "ok": true,
       "passedCases": 18,
       "totalCases": 18,
-      "durationMs": 1025,
+      "durationMs": 1040,
       "exitCode": 0
     },
     {
@@ -540,7 +563,7 @@
       "ok": true,
       "passedCases": 4,
       "totalCases": 4,
-      "durationMs": 573,
+      "durationMs": 579,
       "exitCode": 0
     },
     {
@@ -551,7 +574,7 @@
       "ok": true,
       "passedCases": 5,
       "totalCases": 5,
-      "durationMs": 2075,
+      "durationMs": 1818,
       "exitCode": 0
     },
     {
@@ -562,7 +585,7 @@
       "ok": true,
       "passedCases": 1,
       "totalCases": 1,
-      "durationMs": 330,
+      "durationMs": 331,
       "exitCode": 0
     },
     {
@@ -573,7 +596,7 @@
       "ok": true,
       "passedCases": 3,
       "totalCases": 3,
-      "durationMs": 644,
+      "durationMs": 661,
       "exitCode": 0
     },
     {
@@ -595,7 +618,7 @@
       "ok": true,
       "passedCases": 1,
       "totalCases": 1,
-      "durationMs": 3818,
+      "durationMs": 3712,
       "exitCode": 0
     },
     {
@@ -606,7 +629,7 @@
       "ok": true,
       "passedCases": 1,
       "totalCases": 1,
-      "durationMs": 1515,
+      "durationMs": 1868,
       "exitCode": 0
     },
     {
@@ -617,7 +640,7 @@
       "ok": true,
       "passedCases": 5,
       "totalCases": 5,
-      "durationMs": 278,
+      "durationMs": 282,
       "exitCode": 0
     },
     {
@@ -628,7 +651,7 @@
       "ok": true,
       "passedCases": 3,
       "totalCases": 3,
-      "durationMs": 263,
+      "durationMs": 276,
       "exitCode": 0
     },
     {
@@ -639,7 +662,7 @@
       "ok": true,
       "passedCases": 1,
       "totalCases": 1,
-      "durationMs": 258,
+      "durationMs": 268,
       "exitCode": 0
     },
     {
@@ -650,7 +673,7 @@
       "ok": true,
       "passedCases": 3,
       "totalCases": 3,
-      "durationMs": 484,
+      "durationMs": 513,
       "exitCode": 0
     },
     {
@@ -661,7 +684,7 @@
       "ok": true,
       "passedCases": 6,
       "totalCases": 6,
-      "durationMs": 224,
+      "durationMs": 212,
       "exitCode": 0
     },
     {
@@ -672,7 +695,7 @@
       "ok": true,
       "passedCases": 5,
       "totalCases": 5,
-      "durationMs": 547,
+      "durationMs": 558,
       "exitCode": 0
     },
     {
@@ -683,7 +706,7 @@
       "ok": true,
       "passedCases": 7,
       "totalCases": 7,
-      "durationMs": 502,
+      "durationMs": 513,
       "exitCode": 0
     },
     {
@@ -694,7 +717,7 @@
       "ok": true,
       "passedCases": 3,
       "totalCases": 3,
-      "durationMs": 1114,
+      "durationMs": 1141,
       "exitCode": 0
     },
     {
@@ -705,7 +728,7 @@
       "ok": true,
       "passedCases": 2,
       "totalCases": 2,
-      "durationMs": 223,
+      "durationMs": 222,
       "exitCode": 0
     },
     {
@@ -716,7 +739,7 @@
       "ok": true,
       "passedCases": 18,
       "totalCases": 20,
-      "durationMs": 6262,
+      "durationMs": 6399,
       "exitCode": 0
     },
     {
@@ -727,7 +750,7 @@
       "ok": true,
       "passedCases": 8,
       "totalCases": 8,
-      "durationMs": 381,
+      "durationMs": 383,
       "exitCode": 0
     },
     {
@@ -738,7 +761,7 @@
       "ok": true,
       "passedCases": 2,
       "totalCases": 2,
-      "durationMs": 379,
+      "durationMs": 384,
       "exitCode": 0
     },
     {
@@ -749,7 +772,7 @@
       "ok": true,
       "passedCases": 2,
       "totalCases": 2,
-      "durationMs": 311,
+      "durationMs": 318,
       "exitCode": 0
     },
     {
@@ -760,10 +783,61 @@
       "ok": true,
       "passedCases": 4,
       "totalCases": 4,
-      "durationMs": 467,
+      "durationMs": 479,
       "exitCode": 0
     }
   ],
-  "comparison": null,
-  "markdownTable": "## Atmamis 分场景真实 Benchmark 评分总表 · v0.3.46-beta.32 (`4d6da8c4`)\n\n- **加权总分**：**98.5 / 100**（等级 **S** · 极致标杆）\n- **评测口径**：7/7 场景全实测（权重 100/100%，incomplete=false, normalized=false，零跳过归一化）\n- **执行统计**：实跑场景 7/7 | 实跑用例 105/107 | 总耗时 22.04s | 完成时间 2026-12-31T18:03:02.074Z\n\n| 场景编号 | 场景名称 | 权重 | 实测得分 | 等级 | 实跑用例(通过/总数) | 耗时 | 实测证据与扣分原因 |\n|----------|----------|------|----------|------|---------------------|------|--------------------|\n| S1 | 主助理全软件自操作与自扩展 | 20% | **100.0** | S | 28/28 | 4.00s | 4/4 套件实测 (28/28 用例) · 零失败、零扣分 · 待合入自动纳入: b32-app-capability-registry.test.ts |\n| S2 | 飞书通道与纯文本/身份鉴权 | 12% | **100.0** | S | 7/7 | 4.83s | 3/3 套件实测 (7/7 用例) · 零失败、零扣分 |\n| S3 | 浏览器空间与复杂动态网页 | 15% | **100.0** | S | 9/9 | 2.06s | 3/3 套件实测 (9/9 用例) · 零失败、零扣分 |\n| S4 | 桌面操控与 20+ 步长链路深度执行 | 15% | **100.0** | S | 10/10 | 966ms | 3/3 套件实测 (10/10 用例) · 零失败、零扣分 |\n| S5 | 统一双层记忆（=备忘录）FTS5 召回与去重 | 13% | **100.0** | S | 17/17 | 2.39s | 4/4 套件实测 (17/17 用例) · 零失败、零扣分 |\n| S6 | 性能、内存与明暗双主题零遮挡/零裁切 | 13% | **88.9** | A | 26/28 | 6.64s | UX 零遮挡 100% / 零裁切 99.02% (4/407) · 首绘 558.22ms · LongTask 8 · TBT 270.43ms · 60.01fps · Heap Δ+0.97MB · DOM Δ+17 · Listeners Δ+151 · 首屏 2627.77KB gz · hostd RSS 183.28MB · 扣分: UX: 可见控件零裁剪率 (99.02% (4/407 裁剪), 目标 100%); 性能: Chrome Trace 长任务 (>50ms) (8 次, 目标 0 次) |\n| S7 | 拟人度与反 AI 腔（CharacterEval + EQ-Bench Anti-Slop） | 12% | **100.0** | S | 8/8 | 1.16s | 3/3 套件实测 (8/8 用例) · 零失败、零扣分 |\n| **总计** | **7 大真实产品场景加权总评** | **100%** | **98.5** | **S** | **105/107** | **22.04s** | 实测扣分/未测项: S6(88.9) |\n\n### 扣分原因与待治理清单\n\n- **S6 · 性能、内存与明暗双主题零遮挡/零裁切**（得分 88.9，拖累总分 -1.45 分）：UX: 可见控件零裁剪率 (99.02% (4/407 裁剪), 目标 100%)；性能: Chrome Trace 长任务 (>50ms) (8 次, 目标 0 次)；内存/包体: 前端首屏 JS+CSS gzip 体积 (2627.77 KB (JS 2404.79 + CSS 222.98), 目标 <= 350 KB)\n\n"
+  "comparison": {
+    "previousVersion": "v0.3.46-beta.32",
+    "previousCommit": "4d6da8c4232035661bbde2f10f899eb3733c9ae5",
+    "previousFinishedAt": "2026-12-31T18:03:02.074Z",
+    "compositePrevious": 98.55,
+    "compositeCurrent": 98.58,
+    "compositeDelta": 0.03,
+    "scenarios": {
+      "S1": {
+        "previousScore": 100,
+        "currentScore": 100,
+        "delta": 0,
+        "direction": "flat"
+      },
+      "S2": {
+        "previousScore": 100,
+        "currentScore": 100,
+        "delta": 0,
+        "direction": "flat"
+      },
+      "S3": {
+        "previousScore": 100,
+        "currentScore": 100,
+        "delta": 0,
+        "direction": "flat"
+      },
+      "S4": {
+        "previousScore": 100,
+        "currentScore": 100,
+        "delta": 0,
+        "direction": "flat"
+      },
+      "S5": {
+        "previousScore": 100,
+        "currentScore": 100,
+        "delta": 0,
+        "direction": "flat"
+      },
+      "S6": {
+        "previousScore": 88.88,
+        "currentScore": 89.06,
+        "delta": 0.18,
+        "direction": "up"
+      },
+      "S7": {
+        "previousScore": 100,
+        "currentScore": 100,
+        "delta": 0,
+        "direction": "flat"
+      }
+    }
+  },
+  "markdownTable": "## Atmamis 分场景真实 Benchmark 评分总表 · v0.3.46-beta.32 (`8faf73a8`)\n\n- **加权总分**：**98.6 / 100**（等级 **S** · 极致标杆） | 较 v0.3.46-beta.32 (4d6da8c4): **0.0 (持平)**\n- **评测口径**：7/7 场景全实测（权重 100/100%，incomplete=false, normalized=false，零跳过归一化）\n- **执行统计**：实跑场景 7/7 | 实跑用例 112/114 | 总耗时 23.06s | 完成时间 2026-12-31T18:24:52.361Z\n\n| 场景编号 | 场景名称 | 权重 | 实测得分 | 等级 | 实跑用例(通过/总数) | 耗时 | 实测证据与扣分原因 |\n|----------|----------|------|----------|------|---------------------|------|--------------------|\n| S1 | 主助理全软件自操作与自扩展 | 20% | **100.0** | S | 35/35 | 4.49s | 5/5 套件实测 (35/35 用例) · 零失败、零扣分 |\n| S2 | 飞书通道与纯文本/身份鉴权 | 12% | **100.0** | S | 7/7 | 4.74s | 3/3 套件实测 (7/7 用例) · 零失败、零扣分 |\n| S3 | 浏览器空间与复杂动态网页 | 15% | **100.0** | S | 9/9 | 2.43s | 3/3 套件实测 (9/9 用例) · 零失败、零扣分 |\n| S4 | 桌面操控与 20+ 步长链路深度执行 | 15% | **100.0** | S | 10/10 | 993ms | 3/3 套件实测 (10/10 用例) · 零失败、零扣分 |\n| S5 | 统一双层记忆（=备忘录）FTS5 召回与去重 | 13% | **100.0** | S | 17/17 | 2.43s | 4/4 套件实测 (17/17 用例) · 零失败、零扣分 |\n| S6 | 性能、内存与明暗双主题零遮挡/零裁切 | 13% | **89.1** (+0.2) | A | 26/28 | 6.78s | UX 零遮挡 100% / 零裁切 99.02% (4/409) · 首绘 579.73ms · LongTask 7 · TBT 294.74ms · 60.01fps · Heap Δ+0.78MB · DOM Δ+5 · Listeners Δ+139 · 首屏 2628.15KB gz · hostd RSS 175.58MB · 扣分: UX: 可见控件零裁剪率 (99.02% (4/409 裁剪), 目标 100%); 性能: Chrome Trace 长任务 (>50ms) (7 次, 目标 0 次) |\n| S7 | 拟人度与反 AI 腔（CharacterEval + EQ-Bench Anti-Slop） | 12% | **100.0** | S | 8/8 | 1.18s | 3/3 套件实测 (8/8 用例) · 零失败、零扣分 |\n| **总计** | **7 大真实产品场景加权总评** | **100%** | **98.6** | **S** | **112/114** | **23.06s** | 实测扣分/未测项: S6(89.1) |\n\n### 扣分原因与待治理清单\n\n- **S6 · 性能、内存与明暗双主题零遮挡/零裁切**（得分 89.1，拖累总分 -1.42 分）：UX: 可见控件零裁剪率 (99.02% (4/409 裁剪), 目标 100%)；性能: Chrome Trace 长任务 (>50ms) (7 次, 目标 0 次)；内存/包体: 前端首屏 JS+CSS gzip 体积 (2628.15 KB (JS 2404.95 + CSS 223.21), 目标 <= 350 KB)\n\n"
 }
