@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown,
   Clock,
@@ -16,6 +16,8 @@ import {
   closeBrowserTab,
   createUserBrowserSpace,
   deleteBrowserSpace,
+  getCachedPreviewQuality,
+  setCachedPreviewQuality,
   toggleBrowserSpacePinned,
   useBrowserSpaces,
   type BrowserSpace,
@@ -71,7 +73,9 @@ import {
   shellStore,
   tabLeaves,
 } from "../shell/shellStore";
-import { BrowserHubCard, type HubEngineKind, type HubSpaceEntry } from "./BrowserHubCard";
+import { BrowserHubCard, type BrowserHubCardProps, type HubEngineKind, type HubSpaceEntry } from "./BrowserHubCard";
+import { analyzePreviewPixels, isValidPreviewDimensions } from "../lib/browserPreviewGuard";
+import { trackBrowserThumbQuality } from "../lib/browserDiagTelemetry";
 import { BrowserHubGovernanceStrip, type HubQuickStatFilter } from "./BrowserHubGovernanceStrip";
 import {
   BrowserHistoryPopover,
@@ -1800,7 +1804,7 @@ export function BrowserSpacesHub({
             const entryKey = `${entry.engineKind ?? "ai"}:${entry.hostId}:${entry.space.id}`;
             const actionKey = `${entry.hostId}:${entry.space.id}`;
             return (
-              <BrowserHubCard
+              <SpacePreviewCard
                 key={entryKey}
                 index={idx}
                 entry={entry}
@@ -2131,3 +2135,52 @@ export function BrowserSpacesHub({
     </PocketModal>
   );
 }
+
+const SpacePreviewCard = memo(function SpacePreviewCard(props: BrowserHubCardProps) {
+  const { index, entry } = props;
+  const { space } = entry;
+  const [, setImgFailed] = useState(false);
+  return (
+    <BrowserHubCard
+      {...props}
+      indexBadge={<span className="bhub-space-idx mono" title={`浏览器空间 #${index + 1}`}>{index + 1}</span>}
+      renderPreviewImg={({ imgSrc, isLiveFrame, alt, onFailed }) => (
+        <img
+          className="bhub-preview-img"
+          src={imgSrc}
+          alt={alt}
+          draggable={false}
+          onError={() => { setImgFailed(true); onFailed(); }}
+          onLoad={(e) => {
+            if (isLiveFrame || typeof document === "undefined") return;
+            const srcKey = space.previewDataUrl || "";
+            const cached = srcKey ? getCachedPreviewQuality(srcKey) : null;
+            if (cached) { if (!cached.valid) { setImgFailed(true); onFailed(); } return; }
+            const img = e.currentTarget;
+            const nw = img.naturalWidth || img.width || 0;
+            const nh = img.naturalHeight || img.height || 0;
+            if (nw > 0 && nh > 0 && !isValidPreviewDimensions(nw, nh)) {
+              const bad = { valid: false, width: nw, height: nh, maxChannelStd: 0, dominantRatio: 1, reason: "invalid_dimensions" as const };
+              if (srcKey) setCachedPreviewQuality(srcKey, bad);
+              trackBrowserThumbQuality({ spaceId: space.id, ...bad, accepted: false });
+              setImgFailed(true); onFailed(); return;
+            }
+            try {
+              const canvas = document.createElement("canvas");
+              canvas.width = 32; canvas.height = 20;
+              const ctx = canvas.getContext("2d");
+              if (!ctx) return;
+              ctx.drawImage(img, 0, 0, 32, 20);
+              const { data } = ctx.getImageData(0, 0, 32, 20);
+              const q = analyzePreviewPixels(data, 32, 20);
+              const rec = { valid: q.valid, width: nw || 32, height: nh || 20, maxChannelStd: q.maxChannelStd, dominantRatio: q.dominantRatio, ...(q.reason ? { reason: q.reason } : {}) };
+              if (srcKey) setCachedPreviewQuality(srcKey, rec);
+              trackBrowserThumbQuality({ spaceId: space.id, ...rec, accepted: q.valid });
+              if (!q.valid) { setImgFailed(true); onFailed(); }
+            } catch { /* ignore cross-origin canvas */ }
+          }}
+        />
+      )}
+    />
+  );
+});

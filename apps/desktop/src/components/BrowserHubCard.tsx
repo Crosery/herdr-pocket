@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Columns2, Moon, Pin, PinOff, Trash2 } from "lucide-react";
 import type { BrowserSpaceSummary } from "@herdr-pocket/protocol";
 import {
@@ -73,6 +73,8 @@ export interface BrowserHubCardProps {
   onHibernateSpace: (entry: HubSpaceEntry) => void;
   onTogglePinSpace: (entry: HubSpaceEntry) => void;
   onCloseSpace: (entry: HubSpaceEntry) => void;
+  indexBadge?: ReactNode;
+  renderPreviewImg?: (ctx: { imgSrc: string; isLiveFrame: boolean; alt: string; onFailed: () => void }) => ReactNode;
 }
 
 export const BrowserHubCard = memo(function BrowserHubCard(props: BrowserHubCardProps) {
@@ -88,6 +90,8 @@ export const BrowserHubCard = memo(function BrowserHubCard(props: BrowserHubCard
     onHibernateSpace,
     onTogglePinSpace,
     onCloseSpace,
+    indexBadge,
+    renderPreviewImg,
   } = props;
   const { space } = entry;
   const gov = useBrowserPanelGovernance();
@@ -261,14 +265,18 @@ export const BrowserHubCard = memo(function BrowserHubCard(props: BrowserHubCard
         <div className="ego-hub-card-ring">
           <div className="bhub-preview" ref={previewRef}>
             {imgSrc ? (
-              <img
-                className="bhub-preview-img"
-                src={imgSrc}
-                alt={space.name}
-                draggable={false}
-                onLoad={handlePreviewImageLoad}
-                onError={() => setImgFailed(true)}
-              />
+              renderPreviewImg ? (
+                renderPreviewImg({ imgSrc, isLiveFrame: Boolean(liveFrameSrc), alt: space.name, onFailed: () => setImgFailed(true) })
+              ) : (
+                <img
+                  className="bhub-preview-img"
+                  src={imgSrc}
+                  alt={space.name}
+                  draggable={false}
+                  onLoad={handlePreviewImageLoad}
+                  onError={() => setImgFailed(true)}
+                />
+              )
             ) : (
               <div className="bhub-preview-fallback">
                 <div className="bhub-preview-chrome">
@@ -321,9 +329,11 @@ export const BrowserHubCard = memo(function BrowserHubCard(props: BrowserHubCard
 
         <div className="bhub-card-foot">
           <div className="bhub-card-foot-left">
-            <span className="bhub-space-idx mono" title={`浏览器空间 #${index + 1}`}>
-              {index + 1}
-            </span>
+            {indexBadge ?? (
+              <span className="bhub-space-idx mono" title={`浏览器空间 #${index + 1}`}>
+                {index + 1}
+              </span>
+            )}
             {lifecycle.isHandoff ? (
               <span className="bhub-state-pill is-handoff">需要你处理</span>
             ) : lifecycle.isHibernated ? (
