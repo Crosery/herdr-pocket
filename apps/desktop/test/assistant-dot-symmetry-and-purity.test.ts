@@ -257,7 +257,7 @@ test("the stage has one live portrait and a labelled profile trigger, including 
     assert.doesNotMatch(html, /aria-haspopup="listbox"/);
   }
   assert.match(source("styles/assistant-call.css"), /\.asst-avatar-stage\.is-stage \.asst-bighead-frame\s*\{[^}]*width:\s*58px;[^}]*height:\s*58px;/);
-  assert.match(stage, /\[profileOpen, setProfileOpen\] = useState\(false\)/);
+  assert.match(stage, /\[profileOpen, setProfileOpen\] = useState<boolean>\(\(\) => resolveInitialDotCardOpen\(\)\)/);
   const view = source("views/AssistantView.tsx");
   assert.match(view, /variant="stage"/);
   assert.match(view, /!onToggleProfile &&/);

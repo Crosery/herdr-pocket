@@ -18,7 +18,7 @@
   width: 276px;
   gap: 8px;
   padding: 10px;
-  scrollbar-gutter: auto;
+  scrollbar-gutter: stable;
   scrollbar-width: thin;
   scrollbar-color: var(--divider) transparent;
   border: 1px solid var(--rc-rule);
@@ -281,8 +281,8 @@
 .rc-command .v3-dot-device-details:not([open]) > .v3-dot-devices { display: none; }
 .rc-command .v3-dot-device-summary {
   border-radius: var(--r-xs);
-  min-height: 29px;
-  padding: 0 calc(1px + var(--rc-pad));
+  min-height: 36px;
+  padding: 0 var(--rc-pad);
   font-size: var(--rc-label);
   color: var(--rc-text);
 }

@@ -40,6 +40,7 @@ import {
 } from "../lib/assistantStageState";
 import { assetUrl } from "../lib/bridge";
 import { createProjectBot, projectBotStore, type ExtendedProjectBotRecord } from "../lib/projectBotClient";
+import { assistantStageNavStore, markNavInputModality } from "../lib/assistantQuickRail";
 import { directRoomIndex, filterRosterBySearch } from "../lib/botRosterSearch";
 import { rosterMember } from "../lib/botRosterFocus";
 import { liveStore } from "../lib/store";
@@ -237,6 +238,7 @@ export const BotTeamRosterSection = memo(function BotTeamRosterSection({
 
   const showAll = botSideSurfaceStore.use((s) => s.rosterShowAll);
   const anchorBotId = botSideSurfaceStore.use((s) => s.rosterAnchorBotId);
+  const activeStageAssistantId = assistantStageNavStore.use((s) => s.activeAssistantId);
   const rosterOrderSnapshot = botSideSurfaceStore.use((s) => s.rosterOrderSnapshot);
   const returnPulseSeq = botSideSurfaceStore.use((s) => s.returnPulseSeq);
   const [creating, setCreating] = useState(false);
@@ -547,14 +549,18 @@ export const BotTeamRosterSection = memo(function BotTeamRosterSection({
             const chosenTopic = searchRoomId ? indexed.labels.get(searchRoomId) ?? searchTopic : undefined;
             const topicFailed = !!searchRoomId && failedRooms.includes(searchRoomId);
             const caption = chosenTopic ? (topicFailed ? "待处理 · " : "话题 · ") + chosenTopic : entry.taskLine;
-            const action = (roomId?: string) => (e: React.MouseEvent<HTMLButtonElement>) =>
+            const action = (roomId?: string) => (e: React.MouseEvent<HTMLButtonElement>) => {
+              markNavInputModality(e.detail === 0);
               openMember(e.currentTarget, id, roomId);
+            };
+            const isCurrentOnStage = !searchRoomId && activeStageAssistantId === id;
             return (
               <Fragment key={JSON.stringify([id, searchRoomId])}>
                 <PocketButton variant="ghost"
                   data-focus={chosenTopic ? topicFailed ? "failed" : "message" : entry.focus}
                   aria-label={`与${bot.name}对话，${caption}`}
-                  className={`bot-team-row${returnPulseSeq > 0 && anchorBotId === id ? " is-anchor-restored" : ""}`}
+                  aria-current={isCurrentOnStage ? "page" : undefined}
+                  className={`bot-team-row${isCurrentOnStage ? " is-current-assistant" : ""}${returnPulseSeq > 0 && anchorBotId === id ? " is-anchor-restored" : ""}`}
                   style={{ "--stagger-i": idx } as CSSProperties}
                   data-testid={searchRoomId ? "bot-team-topic" : `bot-team-item-${id}`}
                   data-member={id} data-room={target}

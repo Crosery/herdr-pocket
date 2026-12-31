@@ -166,6 +166,10 @@ test("quota dock follows the visible room, keeps the masked slot and releases it
 test("a docked phone never covers text or the composer, even when the stage uses its natural centered margin",async t=>{
   await checkStage(t,async ({page,click,wait})=>{
     await page.waitFor('!!document.querySelector(".asst-prose-body")');
+    if (await page.evalJson('!!document.querySelector("#assistant-profile")')) {
+      await click("dot-card-close-btn");
+      await page.waitFor('!document.querySelector("#assistant-profile")');
+    }
     await click("assistant-phone-ear");
     await wait("assistant-phone-shell");
     for (const width of [1284,1440,1680,1920]) {

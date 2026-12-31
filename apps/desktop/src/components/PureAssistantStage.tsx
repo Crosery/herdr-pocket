@@ -5,6 +5,15 @@ import { assistantSourcesStore, syncLegacyUpstreamFeedsToAssistantSources } from
 import { assistantActionError, assistantConfigStore, assistantStore, loadAssistantSettings, loadAssistantWebSearch, openAssistantOnboardingModal, resolveAssistantPlugins, saveAssistantWebSearch, updateAssistantSettings, useTeaHouseEnabled, type AssistantWebSearchView } from "../lib/assistant";
 import { stopTeaHouse, teaHouseStore } from "../lib/teaHouse";
 import { AssistantStandaloneMemoPanel, AssistantStandalonePartnersPanel, AssistantStandaloneSourcesPanel } from "./AssistantStandalonePanels";
+import { AssistantQuickRail } from "./AssistantQuickRail";
+import {
+  assistantStageNavStore,
+  computeQuickRailClearancePx,
+  DOT_CARD_AUTO_OPEN_MIN_WIDTH_PX,
+  QUICK_RAIL_MIN_STAGE_WIDTH_PX,
+  resolveInitialDotCardOpen,
+  setDotCardUserCollapsed,
+} from "../lib/assistantQuickRail";
 import "../styles/assistant-topbar-and-onboarding.css";
 import { botSideSurfaceStore, computeBotRailFit } from "../lib/botLifecycle";
 import { computeStageAnchorFit, fitPinnedPhone, measureStageAnchorBounds, resolveStageRailReservedPx, sameStageAnchorMeasurement, type StageAnchorMeasurement } from "../lib/assistantStageState";
@@ -765,7 +774,8 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
   const [activeSpace, setActiveSpace] = useState<AssistantSpaceId>("chat");
   const [subTab, setSubTab] = useState<AssistantTab>("reply");
   type PanelFrame = { space: AssistantSpaceId; profileOpen: boolean; subTab: AssistantTab };
-  const [profileOpen, setProfileOpen] = useState(false);
+  const [profileOpen, setProfileOpen] = useState<boolean>(() => resolveInitialDotCardOpen());
+  const userToggledProfileRef = useRef(false);
   const [navStack, setNavStack] = useState<PanelFrame[]>([]);
   const [pipVisible, setPipVisible] = useState(false);
   const autoTuckedPipRef = useRef(false);
@@ -1214,6 +1224,8 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     setNavStack([]);
     setActiveSpace("chat");
     const next = drawer ? true : !profileOpenRef.current;
+    userToggledProfileRef.current = true;
+    setDotCardUserCollapsed(!next);
     setProfileOpen(next);
     if (!next && autoTuckedPipRef.current) {
       autoTuckedPipRef.current = false;
@@ -1299,7 +1311,13 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
       setFit(prev => prev.profileExclusive === next.profileExclusive && prev.drawerExclusive === next.drawerExclusive ? prev : next);
       const nextBrowserExcl = w < 984;
       setBrowserExclusive((prev) => (prev === nextBrowserExcl ? prev : nextBrowserExcl));
-      if (next.profileExclusive) setProfileOpen(false);
+      if (next.profileExclusive) {
+        setProfileOpen(false);
+      } else if (w < DOT_CARD_AUTO_OPEN_MIN_WIDTH_PX) {
+        if (!userToggledProfileRef.current) setProfileOpen(false);
+      } else if (!assistantStageNavStore.get().dotCardUserCollapsed && !shellStore.get().assistantInlineBrowser && !assistantPhoneStore.get().open) {
+        setProfileOpen(true);
+      }
       syncAnchor();
     };
     resize();
@@ -1330,10 +1348,22 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
     }
   }, [phoneOpen, phonePresence, phoneLayout.shouldYieldRightRail, drawer, showCard, activeSpace, profileOpen]);
   const leftPhoneFootprintPx = phoneLayout.mode === "docked" ? ASSISTANT_PHONE_LEFT_OFFSET + phoneLayout.phoneWidth + ASSISTANT_PHONE_GAP : 0;
-  useAssistantBannerSlot(body, exclusive, railMode, leftPhoneFootprintPx);
-  const anchorFit = computeStageAnchorFit(bodyWidth, railMode, anchorMetrics, leftPhoneFootprintPx);
-  const bodyStyle = (phoneLayout.padLeft > 0 || leftPhoneFootprintPx > 0)
-    ? ({ ...(phoneLayout.padLeft > 0 ? { "--asst-pad-left": `${phoneLayout.padLeft}px` } : {}), ...(leftPhoneFootprintPx > 0 ? { "--asst-anchor-left": `${leftPhoneFootprintPx}px` } : {}) } as CSSProperties)
+  const quickRailHidden = exclusive || phoneLayout.mode === "docked" || (Number.isFinite(bodyWidth) && bodyWidth < QUICK_RAIL_MIN_STAGE_WIDTH_PX);
+  const quickRailClearancePx = computeQuickRailClearancePx({
+    stageWidth: bodyWidth,
+    railVisible: !quickRailHidden,
+    phoneDocked: phoneLayout.mode === "docked",
+    rightReservedPx: resolveStageRailReservedPx(bodyWidth, railMode),
+  });
+  const effectiveLeftFootprintPx = Math.max(leftPhoneFootprintPx, quickRailClearancePx);
+  useAssistantBannerSlot(body, exclusive, railMode, effectiveLeftFootprintPx);
+  const anchorFit = computeStageAnchorFit(bodyWidth, railMode, anchorMetrics, effectiveLeftFootprintPx);
+  const bodyStyle = (phoneLayout.padLeft > 0 || leftPhoneFootprintPx > 0 || quickRailClearancePx > 0)
+    ? ({
+        ...(phoneLayout.padLeft > 0 ? { "--asst-pad-left": `${phoneLayout.padLeft}px` } : {}),
+        ...(effectiveLeftFootprintPx > 0 ? { "--asst-anchor-left": `${effectiveLeftFootprintPx}px` } : {}),
+        ...(quickRailClearancePx > 0 ? { "--asst-quick-rail-clearance": `${quickRailClearancePx}px` } : {}),
+      } as CSSProperties)
     : undefined;
   const assistantPortalOwnership = assistantPortal?.computerUse?.ownership ?? assistantPortal?.aiBrowserOwnership;
   const tuckedBrowserLabel =
@@ -1354,6 +1384,12 @@ export const PureAssistantStage = memo(function PureAssistantStage() {
         <AssistantPhoneSurface layout={phoneLayout}
           onOpenAdvancedMemories={openAdvancedMemories}
           onDismiss={() => { setAssistantPhoneOpen(false); recordLocalFocusPosition({ workbenchMode: "assistant", assistantSection: focusSection(yieldedRightRef.current?.space ?? activeSpace) }); }} />
+        <AssistantQuickRail
+          hidden={quickRailHidden}
+          onSwitched={() => {
+            if (activeSpace !== "chat") setActiveSpace("chat");
+          }}
+        />
         <main className="v3-asst-center">
           <AssistantView
             fullStage

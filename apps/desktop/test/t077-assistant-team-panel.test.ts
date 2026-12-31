@@ -31,7 +31,7 @@ test("opening the team shows only work; utilities are reversible and source acti
       await wait(trigger);
       for(const theme of ["light","dark"]) {
         await page.evalJson(`document.documentElement.dataset.theme="${theme}"`);
-        await click(trigger);
+        if (!await page.evalJson(`!!document.querySelector("${card}")`)) await click(trigger);
         await wait(team);
         const report=await page.evalJson(`(()=>{
           const panel=document.querySelector("${card}");
