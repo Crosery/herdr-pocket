@@ -5,8 +5,11 @@ import { Suspense, lazy, useEffect, useLayoutEffect, useRef, useState, type Reac
 import { Bot, CalendarDays, ChevronLeft, ChevronRight, Laptop, MessageSquare, PhoneCall, Settings } from "lucide-react";
 import { AssistantPhoneMemoTab } from "../components/AssistantPhoneMemoTab";
 import { EmptyState, PocketButton, PocketIconButton, PocketModal, useToast } from "../components/PocketUI";
-import { matchLiveAgentForLinkedSpace } from "../components/CollabBotSpacePicker";
-import { COLLAB_BOT_ENTER_SPACE_EVENT, type EnterLinkedSpaceDetail } from "../lib/projectBotClient";
+import { matchLiveAgentForLinkedSpace } from "../lib/collabBotSpaceMatch";
+import * as projectBotClient from "../lib/projectBotClient";
+import type { EnterLinkedSpaceDetail } from "../lib/projectBotClient";
+const COLLAB_BOT_ENTER_SPACE_EVENT_NAME =
+  projectBotClient.COLLAB_BOT_ENTER_SPACE_EVENT ?? "herdr-pocket:collab-bot-enter-space";
 import { canUseChatUi } from "../shell/agentInfo";
 import { loadPersistedMobileLocatorState, savePersistedMobileLocatorState } from "./mobileSessionFilters";
 import { QuotaAlertDock } from "../components/QuotaAlertDock";
@@ -278,8 +281,9 @@ export function MobileAppShell({
         toast(`已切换到空间「${space.spaceName}」`);
       }
     };
-    window.addEventListener(COLLAB_BOT_ENTER_SPACE_EVENT, onEnterLinkedSpace);
-    return () => window.removeEventListener(COLLAB_BOT_ENTER_SPACE_EVENT, onEnterLinkedSpace);
+    if (typeof window === "undefined") return;
+    window.addEventListener(COLLAB_BOT_ENTER_SPACE_EVENT_NAME, onEnterLinkedSpace);
+    return () => window.removeEventListener(COLLAB_BOT_ENTER_SPACE_EVENT_NAME, onEnterLinkedSpace);
   }, [toast]);
 
   const showCallBanner = tab !== "assistant" && callStatus !== "idle";

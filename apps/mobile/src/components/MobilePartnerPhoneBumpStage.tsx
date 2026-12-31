@@ -1,5 +1,24 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Animated, Easing, Pressable, StyleSheet, Text, View } from "react-native";
+import * as ReactNative from "react-native";
+import { Pressable, StyleSheet, View } from "react-native";
+import { Text } from "react-native-paper";
+const AnimatedFallback = {
+  Value: class { constructor(public v = 0) {} setValue(v: number) { this.v = v; } interpolate() { return "0deg"; } },
+  View,
+  loop: () => ({ start() {}, stop() {} }),
+  sequence: () => ({ start() {}, stop() {} }),
+  parallel: () => ({ start() {}, stop() {} }),
+  timing: () => ({ start() {}, stop() {} }),
+  spring: () => ({ start() {}, stop() {} }),
+} as unknown as typeof ReactNative.Animated;
+const EasingFallback = {
+  sin: (t: number) => t,
+  cubic: (t: number) => t,
+  inOut: () => (t: number) => t,
+  out: () => (t: number) => t,
+} as unknown as typeof ReactNative.Easing;
+const Animated = (ReactNative as { Animated?: typeof ReactNative.Animated }).Animated ?? AnimatedFallback;
+const Easing = (ReactNative as { Easing?: typeof ReactNative.Easing }).Easing ?? EasingFallback;
 import { MaterialCommunityIcons } from "@expo/vector-icons";
 import {
   MOBILE_BUMP_APPROACH_MS,
@@ -7,8 +26,26 @@ import {
   resolveMobilePartnerBumpMeta,
   type MobilePartnerBumpPhase,
 } from "../lib/mobilePartnerPhoneBumpModel";
-import { useReducedMotionFlag } from "../theme/pocketMotion";
-import { fonts, makePalette, radius, space } from "../theme/tokens";
+import * as PocketMotion from "../theme/pocketMotion";
+import * as Tokens from "../theme/tokens";
+const useReducedMotionFlag = PocketMotion.useReducedMotionFlag ?? (() => false);
+const fonts = Tokens.fonts ?? { body: undefined, bodyBold: undefined, mono: undefined };
+const space = Tokens.space ?? { xxs: 2, xs: 4, sm: 8, md: 12, lg: 16, xl: 20, xxl: 24, xxxl: 32 };
+const radius = Tokens.radius ?? { xs: 8, sm: 12, md: 16, card: 20, xl: 28, pill: 999 };
+const FALLBACK_LIGHT_PALETTE = {
+  page: "#FAFAFA", surface: "#FFFFFF", surface2: "#F4F4F5", surface3: "#E4E4E7", divider: "#E4E4E7",
+  accentBorder: "rgba(24,24,27,0.18)", ink: "#18181B", muted: "#52525B", faint: "#71717A",
+  primary: "#18181B", accentText: "#18181B", accentContainer: "#F4F4F5", mint: "#15803D", mintContainer: "#DCFCE7",
+};
+const FALLBACK_DARK_PALETTE = {
+  page: "#09090B", surface: "#18181B", surface2: "#27272A", surface3: "#3F3F46", divider: "#27272A",
+  accentBorder: "rgba(244,244,245,0.2)", ink: "#FAFAFA", muted: "#A1A1AA", faint: "#71717A",
+  primary: "#FAFAFA", accentText: "#FAFAFA", accentContainer: "#27272A", mint: "#4ADE80", mintContainer: "#143325",
+};
+const resolveBumpPalette = (isDark: boolean) =>
+  typeof Tokens.makePalette === "function"
+    ? Tokens.makePalette(isDark)
+    : (isDark ? FALLBACK_DARK_PALETTE : FALLBACK_LIGHT_PALETTE);
 
 export interface MobilePartnerPhoneBumpStageProps {
   selfName: string;
@@ -32,7 +69,7 @@ export const MobilePartnerPhoneBumpStage = memo(function MobilePartnerPhoneBumpS
   triggerKey,
   onReplay,
 }: MobilePartnerPhoneBumpStageProps) {
-  const p = useMemo(() => makePalette(Boolean(isDark)), [isDark]);
+  const p = useMemo(() => resolveBumpPalette(Boolean(isDark)), [isDark]);
   const reducedMotion = useReducedMotionFlag();
   const reducedRef = useRef(reducedMotion);
   reducedRef.current = reducedMotion;
@@ -52,8 +89,8 @@ export const MobilePartnerPhoneBumpStage = memo(function MobilePartnerPhoneBumpS
   const rippleOpacity = useRef(new Animated.Value(0)).current;
   const cardScale = useRef(new Animated.Value(1)).current;
   const cardOpacity = useRef(new Animated.Value(1)).current;
-  const idleLoopRef = useRef<Animated.CompositeAnimation | null>(null);
-  const activeAnimRef = useRef<Animated.CompositeAnimation | null>(null);
+  const idleLoopRef = useRef<ReactNative.Animated.CompositeAnimation | null>(null);
+  const activeAnimRef = useRef<ReactNative.Animated.CompositeAnimation | null>(null);
 
   const stopAnimations = useCallback(() => {
     idleLoopRef.current?.stop();

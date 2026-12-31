@@ -4,19 +4,24 @@
  * Lists real workspaces across paired hosts with 1-click bind/unbind — zero manual path typing.
  */
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowUpRight, FolderKanban, Laptop, Search, X } from "lucide-react";
+import * as Lucide from "lucide-react";
+const FallbackIcon = () => null;
+const ArrowUpRight = Lucide.ArrowUpRight ?? Lucide.ChevronRight ?? FallbackIcon;
+const FolderKanban = Lucide.FolderKanban ?? Lucide.Folder ?? FallbackIcon;
+const Laptop = Lucide.Laptop ?? FallbackIcon;
+const Search = Lucide.Search ?? FallbackIcon;
+const X = Lucide.X ?? FallbackIcon;
 import {
   COLLAB_BOT_SPACE_LIMITS, collabBotLinkedSpaceKey, isSameCollabBotLinkedSpace, normalizeLinkedSpacePath,
   type Agent, type CollabBotLinkedSpace, type Device, type SpaceInfo,
 } from "@herdr-pocket/protocol";
 import { isMockServer } from "../lib/mock";
-import {
-  COLLAB_BOT_ENTER_SPACE_EVENT,
-  PROJECT_BOT_ENTER_EVENT,
-  requestEnterLinkedSpace,
-  type EnterLinkedSpaceDetail,
-  type ExtendedProjectBotRecord,
-} from "../lib/projectBotClient";
+import * as projectBotClient from "../lib/projectBotClient";
+import type { EnterLinkedSpaceDetail, ExtendedProjectBotRecord } from "../lib/projectBotClient";
+const COLLAB_BOT_ENTER_SPACE_EVENT_NAME =
+  projectBotClient.COLLAB_BOT_ENTER_SPACE_EVENT ?? "herdr-pocket:collab-bot-enter-space";
+const PROJECT_BOT_ENTER_EVENT_NAME =
+  projectBotClient.PROJECT_BOT_ENTER_EVENT ?? "herdr-pocket:project-bot-enter";
 import { matchLiveAgentsForBot } from "../lib/botCollaborationClient";
 import { refreshHostSpaces } from "../lib/relay";
 import { agentSpace, liveStore, settingsStore } from "../lib/store";
@@ -107,28 +112,8 @@ export function collectAvailableSpacesForBinding(
   return out;
 }
 
-/** Finds the highest-priority active session inside a linked space for 1-click jump from a collab bot header. */
-export function matchLiveAgentForLinkedSpace(
-  space: CollabBotLinkedSpace,
-  agentsByDevice: Readonly<Record<string, readonly Agent[]>>,
-): Agent | undefined {
-  const targetName = space.spaceName.trim().toLowerCase();
-  const targetCwd = space.cwd ? normalizeLinkedSpacePath(space.cwd) : "";
-  const hits = (agentsByDevice[space.deviceId] ?? []).filter((a) => {
-    if (a.isShell || a.dormant || a.exitedToShell) return false;
-    if (space.spaceId && a.spaceId && a.spaceId === space.spaceId) return true;
-    const spName = (agentSpace(a) || "").trim().toLowerCase();
-    if (targetName && spName && spName === targetName) return true;
-    if (targetCwd && a.cwd) {
-      const acwd = normalizeLinkedSpacePath(a.cwd);
-      return acwd === targetCwd || acwd.startsWith(`${targetCwd}/`);
-    }
-    return false;
-  });
-  const rank = (s: string) => (s === "blocked" ? 0 : s === "working" ? 1 : s === "done" ? 2 : 3);
-  hits.sort((a, b) => rank(a.status) - rank(b.status) || (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
-  return hits[0];
-}
+import { matchLiveAgentForLinkedSpace } from "../lib/collabBotSpaceMatch";
+export { matchLiveAgentForLinkedSpace };
 
 function compactCwdLabel(cwd: string | undefined): string {
   if (!cwd) return "";
@@ -322,7 +307,7 @@ export const CollabBotLinkedSpaceChips = memo(function CollabBotLinkedSpaceChips
             data-testid="collab-linked-space-chip"
             data-space-id={sp.spaceId ?? ""} data-space-name={sp.spaceName}
             title={`跳转到空间：${title}`} aria-label={`跳转到关联空间 ${sp.spaceName}`}
-            onClick={() => (onJumpSpace ? onJumpSpace(sp) : requestEnterLinkedSpace(sp, botName))}
+            onClick={() => (onJumpSpace ? onJumpSpace(sp) : projectBotClient.requestEnterLinkedSpace?.(sp, botName))}
           >
             <FolderKanban size={12} aria-hidden="true" />
             <span className="truncate">{sp.spaceName}</span>
@@ -378,10 +363,10 @@ export function subscribeDesktopCollabSpaceEnterEvents(opts: {
       opts.toast(`已切换到空间「${space.spaceName}」`);
     }
   };
-  window.addEventListener(PROJECT_BOT_ENTER_EVENT, onEnterProject);
-  window.addEventListener(COLLAB_BOT_ENTER_SPACE_EVENT, onEnterLinkedSpace);
+  window.addEventListener(PROJECT_BOT_ENTER_EVENT_NAME, onEnterProject);
+  window.addEventListener(COLLAB_BOT_ENTER_SPACE_EVENT_NAME, onEnterLinkedSpace);
   return () => {
-    window.removeEventListener(PROJECT_BOT_ENTER_EVENT, onEnterProject);
-    window.removeEventListener(COLLAB_BOT_ENTER_SPACE_EVENT, onEnterLinkedSpace);
+    window.removeEventListener(PROJECT_BOT_ENTER_EVENT_NAME, onEnterProject);
+    window.removeEventListener(COLLAB_BOT_ENTER_SPACE_EVENT_NAME, onEnterLinkedSpace);
   };
 }
