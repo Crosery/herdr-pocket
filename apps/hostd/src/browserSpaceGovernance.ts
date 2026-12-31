@@ -394,15 +394,21 @@ export function runAiSpaceIdleGovernance<S extends GovernedSpaceView>(opts: {
   return { reapedIds, hibernatedIds };
 }
 
+function isBlankOnlySpace(sp: GovernedSpaceView): boolean {
+  return sp.pages.length === 0 || sp.pages.every((p) => !p.url || p.url === "about:blank");
+}
+
 /**
  * Enforces the concurrent live AI browser-space cap (`MAX_CONCURRENT_ACTIVE_AI_SPACES`):
  * when unpinned, unprotected live AI spaces exceed `maxActiveAiSpaces`, LRU-hibernates the oldest
- * excess AI spaces (ephemeral first, then least-recently-used) to release renderer memory immediately.
+ * excess AI spaces (blank/unnavigated first, then same-owner excess for multi-agent fairness, then
+ * ephemeral before persistent, then least-recently-used) to release renderer memory immediately.
  */
 export function enforceActiveAiSpaceConcurrencyCap<S extends GovernedSpaceView>(opts: {
   spaces: Iterable<S>;
   maxActiveAiSpaces: number;
   excludeSpaceId?: string;
+  requestingAgentKey?: string;
   isProtected: (sp: S) => boolean;
   hibernateSpace: (sp: S, reason: string) => void;
 }): string[] {
@@ -413,9 +419,18 @@ export function enforceActiveAiSpaceConcurrencyCap<S extends GovernedSpaceView>(
     liveAi.push(sp);
   }
   if (liveAi.length <= cap) return [];
+  const reqOwner = opts.requestingAgentKey?.trim() || "";
   const evictable = liveAi
     .filter((sp) => sp.id !== opts.excludeSpaceId && !opts.isProtected(sp))
     .sort((a, b) => {
+      const aBlank = isBlankOnlySpace(a) ? 0 : 1;
+      const bBlank = isBlankOnlySpace(b) ? 0 : 1;
+      if (aBlank !== bBlank) return aBlank - bBlank;
+      if (reqOwner) {
+        const aSameOwner = a.ownerAgentId === reqOwner ? 0 : 1;
+        const bSameOwner = b.ownerAgentId === reqOwner ? 0 : 1;
+        if (aSameOwner !== bSameOwner) return aSameOwner - bSameOwner;
+      }
       const aEph = a.browserContextId ? 0 : 1;
       const bEph = b.browserContextId ? 0 : 1;
       if (aEph !== bEph) return aEph - bEph;

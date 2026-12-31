@@ -2496,7 +2496,7 @@ export class Host {
 
   /** Background non-blocking single-flight macOS FD session probe; triggers publish() at most once when a binding changes. */
   private refreshDarwinFdHints(agents: readonly Agent[], force = false): Promise<boolean> {
-    if (this.stopped || this.darwinLsofCooldown.shouldDefer(force)) return Promise.resolve(false);
+    if (this.stopped) return Promise.resolve(false);
     const targets = this.collectDarwinFdTargets(agents);
     if (!targets.length) return Promise.resolve(false);
     if (this.darwinFdRefreshInFlight) {
@@ -2585,7 +2585,7 @@ export class Host {
         }
       }
       this.unboundBindEscalator.sync(unboundCandidates);
-      void this.refreshDarwinFdHints(this.agents);
+      if (!this.darwinLsofCooldown.shouldDefer(false)) void this.refreshDarwinFdHints(this.agents);
     }
     const published = this.modelHandoffs.project(this.agents, this.hc.terminals);
     this.reconcileStreams(prevAgents, published);

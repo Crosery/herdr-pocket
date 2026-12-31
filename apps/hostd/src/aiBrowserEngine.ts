@@ -2426,7 +2426,7 @@ export class AiBrowserEngine {
       this.evictDisposableSpacesForQuota(this.maxActiveSpaces, sp.id);
       if (!isUser) {
         enforceActiveAiSpaceConcurrencyCap({
-          spaces: this.spaces.values(), maxActiveAiSpaces: this.maxActiveAiSpaces, excludeSpaceId: sp.id,
+          spaces: this.spaces.values(), maxActiveAiSpaces: this.maxActiveAiSpaces, excludeSpaceId: sp.id, requestingAgentKey: opts.agentKey,
           isProtected: (cand) => this.isSpaceProtectedFromReap(cand), hibernateSpace: (cand, reason) => this.hibernateSpace(cand, reason),
         });
       }

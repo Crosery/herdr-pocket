@@ -336,6 +336,10 @@ export async function trySelfHealHostdService(
         }
       }
     }
+    if (!launchdOwnsPid && !existsSync(join(agentsDir, `${targetLabel}.plist`))) {
+      const existingLabel = HOST_LAUNCHD_LABELS.find((candidate) => existsSync(join(agentsDir, `${candidate}.plist`)));
+      if (existingLabel) targetLabel = existingLabel;
+    }
     const plistPath = join(agentsDir, `${targetLabel}.plist`);
     if (existsSync(plistPath)) {
       const existing = readFileSync(plistPath, "utf8");
@@ -392,6 +396,10 @@ export async function trySelfHealHostdService(
     } catch {
       // Unit not active; inspect next candidate.
     }
+  }
+  if (!systemdOwnsPid && !existsSync(join(unitDir, targetUnit))) {
+    const existingUnit = HOST_SYSTEMD_UNITS.find((candidate) => existsSync(join(unitDir, candidate)));
+    if (existingUnit) targetUnit = existingUnit;
   }
   const unitPath = join(unitDir, targetUnit);
   if (existsSync(unitPath)) {
