@@ -158,7 +158,7 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
   onCall: () => void;
 }) {
   const name = useAssistantDisplayName();
-  const { activeItem, switchSeq, switchDirection } = useAssistantQuickRailModel();
+  const { presentedItem: activeItem, handoffPhase } = useAssistantQuickRailModel();
   const botSideTab = botSideSurfaceStore.use(s => s.tab);
   const botSideWide = botSideSurfaceStore.use(s => s.wide);
   const rosterReturnSeq = botSideSurfaceStore.use(s => s.returnPulseSeq);
@@ -248,6 +248,7 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
       data-motion={phase}
       data-side-tab={activeSideTab}
       data-active-assistant={activeItem.id}
+      data-handoff-phase={handoffPhase !== "idle" ? handoffPhase : undefined}
       data-testid="assistant-dot-companion-card"
       aria-label={inBotSide ? "协作助理侧栏" : "助理协作与资料"}
       onClickCapture={e => {
@@ -279,29 +280,23 @@ export const AssistantDotCompanionCard = memo(function AssistantDotCompanionCard
               <span className="v3-dot-ability-label truncate">正在通话 · 点击挂断</span>
             </PocketButton>
           ) : null}
-          <div
-            key={`id:${activeItem.id}:${switchSeq}`}
-            className="asst-stage-glide"
-            data-glide-dir={switchSeq > 0 ? switchDirection : 0}
-          >
-            <CompanionUtilityRows
-              assistantName={activeName}
-              statusText={status}
-              busy={busy}
-              online={effectiveOnline}
-              statusKind={activeItem.status}
-              roleLabel={isSpecialist ? activeItem.roleLabel : undefined}
-              modelLabel={activeItem.modelLabel}
-              isSpecialist={isSpecialist}
-              enabledPluginCount={enabledPluginCount}
-              checks={checks}
-              onOpenBrowserHub={onOpenBrowserHub}
-              onOpenPlugins={() => onSelectSpace("plugins")}
-              onClose={onClose}
-              onEditBotProfile={isSpecialist ? () => requestActiveBotConfigEdit(activeItem.id) : undefined}
-              onReturnMain={isSpecialist ? () => navigateAssistantStage("main") : undefined}
-            />
-          </div>
+          <CompanionUtilityRows
+            assistantName={activeName}
+            statusText={status}
+            busy={busy}
+            online={effectiveOnline}
+            statusKind={activeItem.status}
+            roleLabel={isSpecialist ? activeItem.roleLabel : undefined}
+            modelLabel={activeItem.modelLabel}
+            isSpecialist={isSpecialist}
+            enabledPluginCount={enabledPluginCount}
+            checks={checks}
+            onOpenBrowserHub={onOpenBrowserHub}
+            onOpenPlugins={() => onSelectSpace("plugins")}
+            onClose={onClose}
+            onEditBotProfile={isSpecialist ? () => requestActiveBotConfigEdit(activeItem.id) : undefined}
+            onReturnMain={isSpecialist ? () => navigateAssistantStage("main") : undefined}
+          />
           <BotTeamRosterSection
             search={{ query: rosterQuery, change: setRosterQuery }}
             onManageTeam={() => openBotActivityPanel("overview")}

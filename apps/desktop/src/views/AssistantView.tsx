@@ -21,7 +21,7 @@ import { AssistantThinkingOrb, conversationPresence } from "../components/Conver
 import { CollabConversationRouter, type DirectTurn } from "../components/CollabBotDirectStage";
 import { AssistantCompactPhone } from "../components/AssistantCompactPhone";
 import { AssistantConversationRows, useDirectRetryPrefill } from "../components/AssistantConversationMarks";
-import { useAssistantStageGlide } from "../lib/assistantQuickRail";
+import { useAssistantStageHandoff } from "../lib/assistantHandoffMotion";
 import { CollabBotModelControls } from "../components/CollabBotModelControls";
 import { collabImageSource } from "../components/collabBotClient";
 import { CollabRosterButton } from "../components/CollabBotRoster";
@@ -1761,11 +1761,11 @@ function AssistantConversation({
     busy, busyLabel, text, blockedCount: direct?.blockedCount ?? blockedCount, context: convoCtx,
   }), [busy, busyLabel, text, blockedCount, convoCtx, direct?.blockedCount]);
   const { liveMood, liveExpression } = presence;
-  useAssistantStageGlide(paneRootRef, Boolean(fullStage && !parked));
+  const handoff = useAssistantStageHandoff(Boolean(fullStage && !parked));
 
   return (
     <PocketMotionScope anchor={paneRootRef}>
-    <div inert={parked} style={parked ? { display: "none" } : undefined} data-conversation={direct ? "direct" : "main"}
+    <div inert={parked} style={parked ? { display: "none" } : undefined} data-conversation={direct ? "direct" : "main"} data-handoff-phase={handoff.phase !== "idle" ? handoff.phase : undefined} data-handoff-dir={handoff.phase !== "idle" && handoff.direction ? handoff.direction : undefined}
       ref={paneRootRef}
       className={`${fullStage ? "assistant-pane-root is-full-stage is-dot-stage" : "assistant-pane-root"}${dragOver ? " is-drag-over" : ""}`}
       data-chatui-parity="1"
@@ -1812,7 +1812,7 @@ function AssistantConversation({
         </div>
       ) : null}
 
-      {direct ? null : onToggleProfile ? (
+      {direct ? (fullStage && direct.stagePortrait ? direct.stagePortrait(presence) : null) : onToggleProfile ? (
         <AssistantAvatarChooser variant="stage" assistantName={assistantName} busy={busy} mood={liveMood}
           expression={liveExpression} onToggleProfile={onToggleProfile} profileOpen={profileOpen} />
       ) : fullStage ? (

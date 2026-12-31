@@ -1,11 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowLeft, BookUser, ChevronDown, ChevronRight, ContactRound, MessageSquare, Plus } from "lucide-react";
-import { collabBotHeader, PROJECT_BOT_LIMITS, type AssistantImageUploadInput, type AssistantItem } from "@herdr-pocket/protocol";
+import { botModelToChat, collabBotHeader, PROJECT_BOT_LIMITS, type AssistantImageUploadInput, type AssistantItem } from "@herdr-pocket/protocol";
 import { assistantStore } from "../lib/assistant";
 import {
+  assistantHandoffStore,
+} from "../lib/assistantHandoffMotion";
+import {
   assistantStageNavStore,
+  navigateAssistantStage,
   syncActiveAssistantStageId,
 } from "../lib/assistantQuickRail";
+import { getBotRoomLiveSyncEpoch } from "../lib/botRoomLiveSync";
 import type { AssistantStageViewModel } from "../lib/assistantStageState";
 import type { AssistantAttachment } from "../lib/assistantAttachments";
 import {
@@ -48,6 +53,7 @@ export interface DirectTurn {
   initialAttachments?: AssistantAttachment[];
   changeAttachments?: (items: AssistantAttachment[]) => void;
   bindEditor?: (clear: () => void) => () => void;
+  stagePortrait?: (state: ConversationPresence) => ReactNode;
   header: (state: ConversationPresence) => ReactNode; startHero?: (state: ConversationPresence) => ReactNode; before: ReactNode; after: ReactNode;
   save: (patch: CollabBotChanges) => Promise<void>; send: Send; stop: () => Promise<void>;
 }
@@ -111,7 +117,100 @@ function TopicCreator({ cancel, submit }: { cancel: () => void; submit: (name: s
 
 interface Nav { home: () => void; roster: () => void; stage?: boolean; profileOpen?: boolean; onToggleProfile?: () => void }
 
-function DirectHeader({ settings, presence, home, roster, configure, topics, roomId, choose, create, isStartLayout = false, stage = false, profileOpen = false, onToggleProfile }: Nav & {
+interface CachedDirectSnapshot {
+  scopeKey: string;
+  header: CollabBotHeader;
+  topics: BotTopic[];
+}
+
+const directStageCache = new Map<string, CachedDirectSnapshot>();
+
+function directCacheScope(botId: string): string {
+  const s = settingsStore.get();
+  return `${s.server ?? ""}|${s.deviceId ?? ""}|${getBotRoomLiveSyncEpoch()}|${botId}`;
+}
+
+function readInitialDirectRoomId(botId: string, requestedRoom?: string): string {
+  const rooms = botCollaborationStore.get().rooms;
+  if (requestedRoom && rooms.some((r) => r.roomId === requestedRoom && r.directBotId === botId)) {
+    return requestedRoom;
+  }
+  const existing = rooms.find((r) => r.kind === "direct" && r.directBotId === botId);
+  return existing?.roomId ?? "";
+}
+
+function readInitialDirectHeader(botId: string): CollabBotHeader | undefined {
+  const scopeKey = directCacheScope(botId);
+  const cached = directStageCache.get(botId);
+  if (cached && cached.scopeKey === scopeKey) return cached.header;
+  const entry = projectBotStore.get().overview?.projects.find((p) => p.bot.projectId === botId);
+  if (!entry) return undefined;
+  const { bot } = entry;
+  const chatModel = botModelToChat(bot);
+  return {
+    bot: {
+      projectId: bot.projectId,
+      name: bot.name,
+      specialty: bot.specialty,
+      avatarId: bot.avatarId,
+      skills: bot.skills,
+      dailyTurnLimit: bot.dailyTurnLimit,
+      allowedTools: bot.allowedTools,
+      ...chatModel,
+    },
+    chatModel,
+    profile: { revision: "" },
+  };
+}
+
+function readInitialDirectTopics(botId: string): BotTopic[] {
+  const scopeKey = directCacheScope(botId);
+  const cached = directStageCache.get(botId);
+  if (cached && cached.scopeKey === scopeKey) return cached.topics;
+  return botCollaborationStore
+    .get()
+    .rooms.filter((r) => r.kind === "direct" && r.directBotId === botId)
+    .map((r) => ({ roomId: r.roomId, topicName: r.topicName, busy: r.busy, updatedAt: r.updatedAt }));
+}
+
+function DirectStagePortrait({ settings, presence, configure, profileOpen = false, onToggleProfile }: {
+  settings: CollabBotHeader; presence: ConversationPresence; configure: () => void;
+  profileOpen?: boolean; onToggleProfile?: () => void;
+}) {
+  const { bot } = settings;
+  const subject = projectBotStore.use(s => s.overview?.projects.find(p => p.bot.projectId === bot.projectId)?.bot);
+  const portraitBot = bot.avatarId ? bot : subject ?? bot;
+  const detail = bot.specialty?.trim() || "协作助理";
+  const stageMeta = `${detail} · ${modelName(settings.chatModel)}`;
+  return (
+    <div className="asst-avatar-stage is-stage asst-collab-stage-head" data-testid="collab-unified-stage-head">
+      <button
+        type="button"
+        className="asst-dot-mascot-anchor asst-collab-stage-anchor"
+        data-testid="assistant-stage-profile"
+        aria-expanded={onToggleProfile ? profileOpen : undefined}
+        aria-controls={onToggleProfile ? "assistant-profile" : undefined}
+        aria-label={onToggleProfile ? `${profileOpen ? "收起" : "展开"}${bot.name}的资料` : `${bot.name}的能力档案`}
+        title={onToggleProfile ? `${profileOpen ? "收起" : "展开"}右侧资料卡` : `编辑${bot.name}的能力档案`}
+        onClick={() => {
+          if (onToggleProfile) onToggleProfile();
+          else configure();
+        }}
+      >
+        <span className="asst-collab-stage-portrait">
+          <ConversationPortrait bot={portraitBot} state={presence} size={58} />
+        </span>
+        <span className="asst-stage-caption cb-title">
+          <strong className="truncate" title={bot.name}>{bot.name}</strong>
+          {onToggleProfile ? <ChevronRight size={14} aria-hidden="true" /> : null}
+        </span>
+      </button>
+      <span className="asst-collab-stage-meta" title={stageMeta}>{stageMeta}</span>
+    </div>
+  );
+}
+
+function DirectHeader({ settings, presence, home, roster, configure, topics, roomId, choose, create, isStartLayout = false, stage = false }: Nav & {
   settings: CollabBotHeader; presence: ConversationPresence; configure: () => void;
   topics: BotTopic[]; roomId: string; choose: (id: string) => void; create: () => void;
   isStartLayout?: boolean;
@@ -123,8 +222,7 @@ function DirectHeader({ settings, presence, home, roster, configure, topics, roo
   const activeTopic = labeledTopics.find(t => t.roomId === roomId);
   const name = activeTopic?.displayLabel || DEFAULT_COLLAB_TOPIC_LABEL;
   const detail = bot.specialty?.trim() || "协作助理";
-  const stageMeta = `${detail} · ${modelName(settings.chatModel)}`;
-  const showUnifiedTopPortrait = stage && !isStartLayout;
+  const showUnifiedToolbar = stage && !isStartLayout;
 
   const controls = (
     <>
@@ -153,34 +251,8 @@ function DirectHeader({ settings, presence, home, roster, configure, topics, roo
     </>
   );
 
-  if (showUnifiedTopPortrait) {
-    return (
-      <div className="asst-collab-stage-head" data-testid="collab-unified-stage-head">
-        <button
-          type="button"
-          className="asst-collab-stage-anchor"
-          data-testid="assistant-stage-profile"
-          aria-expanded={onToggleProfile ? profileOpen : undefined}
-          aria-controls={onToggleProfile ? "assistant-profile" : undefined}
-          aria-label={onToggleProfile ? `${profileOpen ? "收起" : "展开"}${bot.name}的资料` : `${bot.name}的能力档案`}
-          title={onToggleProfile ? `${profileOpen ? "收起" : "展开"}右侧资料卡` : `编辑${bot.name}的能力档案`}
-          onClick={() => {
-            if (onToggleProfile) onToggleProfile();
-            else configure();
-          }}
-        >
-          <span className="asst-collab-stage-portrait">
-            <ConversationPortrait bot={portraitBot} state={presence} size={58} />
-          </span>
-          <span className="asst-stage-caption cb-title">
-            <strong className="truncate" title={bot.name}>{bot.name}</strong>
-            {onToggleProfile ? <ChevronRight size={14} aria-hidden="true" /> : null}
-          </span>
-        </button>
-        <span className="asst-collab-stage-meta" title={stageMeta}>{stageMeta}</span>
-        <PocketArrival className="cb-header is-unified-stage">{controls}</PocketArrival>
-      </div>
-    );
+  if (showUnifiedToolbar) {
+    return <div className="cb-header is-unified-stage" data-testid="collab-unified-stage-toolbar">{controls}</div>;
   }
 
   return <PocketArrival className={`cb-header${isStartLayout ? " is-start" : ""}`}>
@@ -285,6 +357,7 @@ export function RoomConversation({ client, room, settings, setSettings, topics, 
     },
     send, save: async patch => setSettings(await client.save(patch)),
     stop: async () => { try { await client.stop(roomId, room); } catch { toast("未能停止这轮回复，请再试一次", true); } },
+    stagePortrait: stage && !isStartLayout ? state => <DirectStagePortrait {...{ settings, configure, profileOpen, onToggleProfile }} presence={state} /> : undefined,
     header: state => <DirectHeader {...{ home, roster, configure, create, choose, topics, roomId, settings, isStartLayout, stage, profileOpen, onToggleProfile }} presence={state} />,
     startHero: state => isStartLayout ? <PocketArrival className="cb-intro is-hero">
       <button type="button" className="cb-hero-avatar-btn" data-testid="collab-hero-avatar-btn"
@@ -319,9 +392,9 @@ export function RoomConversation({ client, room, settings, setSettings, topics, 
 export function CollabBotDirectStage({ client, requestedRoom, home, roster, stage, profileOpen, onToggleProfile, render }: Nav & {
   client: CollabClient; requestedRoom?: string; render: (direct: DirectTurn) => ReactNode;
 }) {
-  const [roomId, setRoomId] = useState("");
-  const [settings, setSettings] = useState<CollabBotHeader>();
-  const [topics, setTopics] = useState<BotTopic[]>([]);
+  const [roomId, setRoomId] = useState(() => readInitialDirectRoomId(client.id, requestedRoom));
+  const [settings, setSettings] = useState<CollabBotHeader | undefined>(() => readInitialDirectHeader(client.id));
+  const [topics, setTopics] = useState<BotTopic[]>(() => readInitialDirectTopics(client.id));
   const [dialog, setDialog] = useState<"config" | "topic">();
   const [failed, setFailed] = useState(false);
   const [attempt, retry] = useState(0);
@@ -355,6 +428,7 @@ export function CollabBotDirectStage({ client, requestedRoom, home, roster, stag
     const stamp = ++seq.current;
     const { header, topics: list } = await client.topics();
     if (stamp !== seq.current || !client.current()) return;
+    directStageCache.set(client.id, { scopeKey: directCacheScope(client.id), header, topics: list });
     setSettings(header);
     setTopics(list);
   }, [client]);
@@ -394,7 +468,12 @@ export function CollabBotDirectStage({ client, requestedRoom, home, roster, stag
       if (stamp === navigation.current) toast("无法切换话题，请刷新后再试", true);
     }
   };
-  const apply = (next: CollabBotSettings) => { ++seq.current; setSettings(collabBotHeader(next)); };
+  const apply = (next: CollabBotSettings) => {
+    ++seq.current;
+    const header = collabBotHeader(next);
+    directStageCache.set(client.id, { scopeKey: directCacheScope(client.id), header, topics });
+    setSettings(header);
+  };
   const close = () => setDialog(undefined);
   if (failed || !settings || !room) return <div className="cb-loading">
     <span role="status">{failed || (roomId && !room) ? "暂时无法打开直聊，请检查连接与助理状态。" : "正在打开直聊"}</span>
@@ -427,8 +506,9 @@ export function CollabConversationRouter({ stage, profileOpen, toggle, render }:
   const [listMode, setListMode] = useState<false | "roster" | "create">(false);
   const server = settingsStore.use(s => s.server);
   const reset = assistantStore.use(s => s.resetSeq);
-  const navActiveId = assistantStageNavStore.use(s => s.activeAssistantId);
-  const navTopicId = assistantStageNavStore.use(s => s.activeTopicRoomId);
+  const handoff = assistantHandoffStore.use(s => s);
+  const presentedId = handoff.presentedId;
+  const presentedTopicId = handoff.presentedTopicRoomId;
   const createReqSeq = assistantStageNavStore.use(s => s.createRequestSeq);
   const handledCreateSeq = useRef(createReqSeq);
   const pane = botSideSurfaceStore.use(s => stage && s.tab === "bot" && s.botSubTab === "chat" ? s.botId : null);
@@ -441,10 +521,13 @@ export function CollabConversationRouter({ stage, profileOpen, toggle, render }:
   }, [stage]);
 
   const home = useCallback(() => {
+    setListMode(false);
+    if (stage) {
+      navigateAssistantStage("main");
+      return;
+    }
     select(undefined);
     setRequestedRoom(undefined);
-    setListMode(false);
-    if (stage) syncActiveAssistantStageId("main", null);
   }, [stage]);
 
   const roster = useCallback(() => setListMode("roster"), []);
@@ -459,23 +542,37 @@ export function CollabConversationRouter({ stage, profileOpen, toggle, render }:
     if (!client || client.current()) followConversationPhone(client?.id ?? "main");
   }, [client, server, reset]);
 
-  // Synchronize with Left Quick Rail & Right Dot Card navigation store.
+  // Read-only pre-warm of incoming specialist header/topics during the 120ms exiting phase
+  // (zero side effects on activeRoomId or navigation epoch if rapid-click interrupts).
+  useEffect(() => {
+    if (!stage || handoff.phase !== "exiting" || handoff.toId === "main") return;
+    const targetId = handoff.toId;
+    const pre = collabClient(targetId);
+    if (!pre.current()) return;
+    void pre.topics().then(({ header, topics: list }) => {
+      if (pre.current()) {
+        directStageCache.set(targetId, { scopeKey: directCacheScope(targetId), header, topics: list });
+      }
+    }).catch(() => {});
+  }, [stage, handoff.phase, handoff.toId]);
+
+  // Synchronize presented stage conversation with staged handoff controller.
   useLayoutEffect(() => {
     if (!stage) return;
-    if (navActiveId === "main") {
+    if (presentedId === "main") {
       if (client) {
         select(undefined);
         setRequestedRoom(undefined);
       }
       return;
     }
-    const nextTopic = navTopicId ?? undefined;
-    if (client?.id !== navActiveId || requestedRoom !== nextTopic) {
+    const nextTopic = presentedTopicId ?? undefined;
+    if (client?.id !== presentedId || requestedRoom !== nextTopic) {
       setListMode(false);
       setRequestedRoom(nextTopic);
-      select(collabClient(navActiveId));
+      select(collabClient(presentedId));
     }
-  }, [stage, navActiveId, navTopicId, client, requestedRoom]);
+  }, [stage, presentedId, presentedTopicId, client, requestedRoom]);
 
   useLayoutEffect(() => {
     if (pane && botSideSurfaceStore.get().tab === "bot") {

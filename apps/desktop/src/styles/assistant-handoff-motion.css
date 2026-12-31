@@ -1,0 +1,292 @@
+/* Staged Two-Step Assistant Handoff Motion (`assistant-handoff-motion.css`).
+ *
+ * Strictly GPU-composited (`transform` & `opacity` ONLY — zero `filter`, `blur`,
+ * `background-position`, `box-shadow`, or layout properties; 100% Issue #98 compliant).
+ *
+ * Architectural invariant:
+ * - Outer stage frame, left quick-switch capsule, top controls bar (`← 默认对话 名单 档案`),
+ *   right Dot card outer box, and bottom composer shell NEVER translate or jitter (0px drift).
+ * - Step 1a (`exiting`, 0–120ms): outgoing top portrait signs off + pink `handoff-ring` pulses
+ *   at the exact 58px portrait anchor + middle ChatUI message column lifts & fades out.
+ * - Step 1b (`entering`, 120–310ms): incoming top portrait springs into the exact same 58px
+ *   anchor + name/subtitle rises 4px in + subtle takeover ring settles.
+ * - Step 2 (`entering`, +45ms stagger): middle ChatUI message column glides cleanly into view
+ *   with a delicate 5-row micro-stagger (20ms/row); composer placeholder crossfades subtly in place.
+ */
+
+/* Ensure anchor buttons position the centered 58px pink handoff-ring accurately */
+.assistant-pane-root.is-full-stage .asst-avatar-stage.is-stage .asst-dot-mascot-anchor {
+  position: relative;
+}
+
+.assistant-pane-root.is-full-stage[data-handoff-phase] .asst-avatar-stage.is-stage .asst-dot-mascot-anchor::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: 58px;
+  height: 58px;
+  margin-left: -29px;
+  border-radius: 50%;
+  border: 1.5px solid color-mix(in srgb, var(--primary) 72%, var(--accent-text));
+  pointer-events: none;
+  box-sizing: border-box;
+  contain: layout paint style;
+  will-change: transform, opacity;
+}
+
+/* ── Step 1a: Exiting (0–120ms) — Outgoing Assistant Signs Off In-Place + Pink Handoff Ring ── */
+.assistant-pane-root[data-handoff-phase="exiting"] .asst-avatar-stage.is-stage .asst-dot-mascot-anchor::after {
+  animation: asst-handoff-ring-out 240ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.assistant-pane-root[data-handoff-phase="exiting"] .asst-avatar-stage.is-stage .asst-bighead-frame,
+.assistant-pane-root[data-handoff-phase="exiting"] .asst-collab-stage-portrait {
+  will-change: transform, opacity;
+  animation: asst-handoff-avatar-exit 120ms cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+
+.assistant-pane-root[data-handoff-phase="exiting"] .asst-avatar-stage.is-stage .asst-stage-caption,
+.assistant-pane-root[data-handoff-phase="exiting"] .asst-collab-stage-meta {
+  will-change: opacity;
+  animation: asst-handoff-caption-exit 100ms cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+
+.assistant-pane-root[data-handoff-phase="exiting"] .asst-chat-column {
+  will-change: transform, opacity;
+  animation: asst-handoff-chat-exit 110ms cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+
+/* Composer box stays 100% motionless; only placeholder copy softly dims during handoff */
+.assistant-pane-root[data-handoff-phase="exiting"] .asst-composer-wrap textarea::placeholder {
+  opacity: 0.35;
+  transition: opacity 110ms ease-out;
+}
+
+.assistant-pane-root[data-handoff-phase="entering"] .asst-composer-wrap textarea::placeholder {
+  opacity: 1;
+  transition: opacity 180ms ease-out 40ms;
+}
+
+/* ── Step 1b: Entering (120–310ms) — Incoming Assistant Springs Onto Exact Same Anchor In-Place ── */
+.assistant-pane-root[data-handoff-phase="entering"] .asst-avatar-stage.is-stage .asst-dot-mascot-anchor::after {
+  animation: asst-handoff-ring-in 230ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.assistant-pane-root[data-handoff-phase="entering"] .asst-avatar-stage.is-stage .asst-bighead-frame,
+.assistant-pane-root[data-handoff-phase="entering"] .asst-collab-stage-portrait {
+  will-change: transform, opacity;
+  animation: asst-handoff-avatar-enter 195ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.assistant-pane-root[data-handoff-phase="entering"] .asst-avatar-stage.is-stage .asst-stage-caption,
+.assistant-pane-root[data-handoff-phase="entering"] .asst-collab-stage-meta {
+  will-change: opacity;
+  animation: asst-handoff-caption-enter 170ms cubic-bezier(0.22, 1, 0.36, 1) 25ms both;
+}
+
+/* ── Step 2: Staggered ChatUI Viewport Transition (+45ms after avatar takeover) ── */
+.assistant-pane-root[data-handoff-phase="entering"] .asst-chat-column {
+  will-change: transform, opacity;
+  animation: asst-handoff-chat-enter 220ms cubic-bezier(0.22, 1, 0.36, 1) 45ms both;
+}
+
+/* Delicate 20ms micro-stagger on the last 5 visible message rows (zero layout thrash) */
+.assistant-pane-root[data-handoff-phase="entering"] .asst-chat-column > .bubble-row:nth-last-child(-n+6) {
+  will-change: transform, opacity;
+  animation: asst-handoff-row-enter 190ms cubic-bezier(0.22, 1, 0.36, 1) 50ms both;
+}
+
+.assistant-pane-root[data-handoff-phase="entering"] .asst-chat-column > .bubble-row:nth-last-child(5) {
+  animation-delay: 68ms;
+}
+
+.assistant-pane-root[data-handoff-phase="entering"] .asst-chat-column > .bubble-row:nth-last-child(4) {
+  animation-delay: 86ms;
+}
+
+.assistant-pane-root[data-handoff-phase="entering"] .asst-chat-column > .bubble-row:nth-last-child(3) {
+  animation-delay: 104ms;
+}
+
+.assistant-pane-root[data-handoff-phase="entering"] .asst-chat-column > .bubble-row:nth-last-child(2) {
+  animation-delay: 122ms;
+}
+
+/* Right Dot card: outer card & utility list stay 100% motionless; only identity header crossfades cleanly */
+#assistant-profile[data-handoff-phase="exiting"] .rc-identity-header {
+  animation: asst-handoff-caption-exit 100ms cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+
+#assistant-profile[data-handoff-phase="entering"] .rc-identity-header {
+  animation: asst-handoff-caption-enter 170ms cubic-bezier(0.22, 1, 0.36, 1) 20ms both;
+}
+
+/* H5 / Mobile staged handoff parity (outer shell, quick-strip & bottom composer stay motionless) */
+.mp-exp-asst-root[data-handoff-phase="exiting"] .mp-exp-handoff-header {
+  animation: asst-handoff-caption-exit 100ms cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+
+.mp-exp-asst-root[data-handoff-phase="entering"] .mp-exp-handoff-header {
+  animation: asst-handoff-caption-enter 170ms cubic-bezier(0.22, 1, 0.36, 1) 15ms both;
+}
+
+.mp-exp-asst-root[data-handoff-phase="exiting"] .mp-exp-handoff-feed,
+.mp-exp-asst-root[data-handoff-phase="exiting"] .mp-exp-asst-body .asst-chat-column {
+  animation: asst-handoff-chat-exit 110ms cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+
+.mp-exp-asst-root[data-handoff-phase="entering"] .mp-exp-handoff-feed,
+.mp-exp-asst-root[data-handoff-phase="entering"] .mp-exp-asst-body .asst-chat-column {
+  animation: asst-handoff-chat-enter 210ms cubic-bezier(0.22, 1, 0.36, 1) 40ms both;
+}
+
+/* ── Pure GPU Keyframes (transform + opacity ONLY) ── */
+@keyframes asst-handoff-ring-out {
+  0% {
+    opacity: 0;
+    transform: scale(0.84);
+  }
+  38% {
+    opacity: 0.62;
+    transform: scale(1.06);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.26);
+  }
+}
+
+@keyframes asst-handoff-ring-in {
+  0% {
+    opacity: 0;
+    transform: scale(0.88);
+  }
+  35% {
+    opacity: 0.46;
+    transform: scale(1.08);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.22);
+  }
+}
+
+@keyframes asst-handoff-avatar-exit {
+  from {
+    opacity: 1;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.88);
+  }
+}
+
+@keyframes asst-handoff-avatar-enter {
+  from {
+    opacity: 0;
+    transform: scale(0.90);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes asst-handoff-caption-exit {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes asst-handoff-caption-enter {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes asst-handoff-chat-exit {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, -8px, 0);
+  }
+}
+
+@keyframes asst-handoff-chat-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.994);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes asst-handoff-row-enter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+/* Pause-state skip rules (entranceAnimationsUnderPause contract: skip to visible end state, never freeze invisible) */
+html[data-app-focused="false"] .assistant-pane-root[data-handoff-phase="exiting"] .asst-avatar-stage.is-stage .asst-dot-mascot-anchor::after,
+:root:is([data-calm], [data-idle], [data-blurred], [data-user-idle]) .assistant-pane-root[data-handoff-phase="exiting"] .asst-avatar-stage.is-stage .asst-dot-mascot-anchor::after,
+html[data-app-focused="false"] .assistant-pane-root[data-handoff-phase="entering"] .asst-avatar-stage.is-stage .asst-dot-mascot-anchor::after,
+:root:is([data-calm], [data-idle], [data-blurred], [data-user-idle]) .assistant-pane-root[data-handoff-phase="entering"] .asst-avatar-stage.is-stage .asst-dot-mascot-anchor::after,
+html[data-app-focused="false"] .assistant-pane-root[data-handoff-phase="entering"] .asst-avatar-stage.is-stage .asst-bighead-frame,
+:root:is([data-calm], [data-idle], [data-blurred], [data-user-idle]) .assistant-pane-root[data-handoff-phase="entering"] .asst-avatar-stage.is-stage .asst-bighead-frame,
+html[data-app-focused="false"] .assistant-pane-root[data-handoff-phase="entering"] .asst-collab-stage-portrait,
+:root:is([data-calm], [data-idle], [data-blurred], [data-user-idle]) .assistant-pane-root[data-handoff-phase="entering"] .asst-collab-stage-portrait,
+html[data-app-focused="false"] .assistant-pane-root[data-handoff-phase="entering"] .asst-avatar-stage.is-stage .asst-stage-caption,
+:root:is([data-calm], [data-idle], [data-blurred], [data-user-idle]) .assistant-pane-root[data-handoff-phase="entering"] .asst-avatar-stage.is-stage .asst-stage-caption,
+html[data-app-focused="false"] .assistant-pane-root[data-handoff-phase="entering"] .asst-collab-stage-meta,
+:root:is([data-calm], [data-idle], [data-blurred], [data-user-idle]) .assistant-pane-root[data-handoff-phase="entering"] .asst-collab-stage-meta,
+html[data-app-focused="false"] .assistant-pane-root[data-handoff-phase="entering"] .asst-chat-column,
+:root:is([data-calm], [data-idle], [data-blurred], [data-user-idle]) .assistant-pane-root[data-handoff-phase="entering"] .asst-chat-column,
+html[data-app-focused="false"] .assistant-pane-root[data-handoff-phase="entering"] .asst-chat-column > .bubble-row:nth-last-child(-n+6),
+:root:is([data-calm], [data-idle], [data-blurred], [data-user-idle]) .assistant-pane-root[data-handoff-phase="entering"] .asst-chat-column > .bubble-row:nth-last-child(-n+6),
+html[data-app-focused="false"] #assistant-profile[data-handoff-phase="entering"] .rc-identity-header,
+:root:is([data-calm], [data-idle], [data-blurred], [data-user-idle]) #assistant-profile[data-handoff-phase="entering"] .rc-identity-header,
+html[data-app-focused="false"] .mp-exp-asst-root[data-handoff-phase="entering"] .mp-exp-handoff-header,
+:root:is([data-calm], [data-idle], [data-blurred], [data-user-idle]) .mp-exp-asst-root[data-handoff-phase="entering"] .mp-exp-handoff-header,
+html[data-app-focused="false"] .mp-exp-asst-root[data-handoff-phase="entering"] .mp-exp-handoff-feed,
+:root:is([data-calm], [data-idle], [data-blurred], [data-user-idle]) .mp-exp-asst-root[data-handoff-phase="entering"] .mp-exp-handoff-feed,
+html[data-app-focused="false"] .mp-exp-asst-root[data-handoff-phase="entering"] .mp-exp-asst-body .asst-chat-column,
+:root:is([data-calm], [data-idle], [data-blurred], [data-user-idle]) .mp-exp-asst-root[data-handoff-phase="entering"] .mp-exp-asst-body .asst-chat-column {
+  animation: none !important;
+  transition: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .assistant-pane-root[data-handoff-phase] .asst-avatar-stage.is-stage .asst-dot-mascot-anchor::after,
+  .assistant-pane-root[data-handoff-phase] .asst-avatar-stage.is-stage .asst-bighead-frame,
+  .assistant-pane-root[data-handoff-phase] .asst-collab-stage-portrait,
+  .assistant-pane-root[data-handoff-phase] .asst-avatar-stage.is-stage .asst-stage-caption,
+  .assistant-pane-root[data-handoff-phase] .asst-collab-stage-meta,
+  .assistant-pane-root[data-handoff-phase] .asst-chat-column,
+  .assistant-pane-root[data-handoff-phase] .asst-chat-column > .bubble-row,
+  #assistant-profile[data-handoff-phase] .rc-identity-header,
+  .mp-exp-asst-root[data-handoff-phase] .mp-exp-handoff-header,
+  .mp-exp-asst-root[data-handoff-phase] .mp-exp-handoff-feed,
+  .mp-exp-asst-root[data-handoff-phase] .mp-exp-asst-body .asst-chat-column {
+    animation: none !important;
+    transition: none !important;
+  }
+}

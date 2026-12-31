@@ -317,7 +317,7 @@
   outline-offset: -2px;
 }
 
-/* Portal hover nameplate card (never clipped by rail overflow) */
+/* Portal hover nameplate card (strictly contained, zero badge overlap or text bleed) */
 .aqr-hover-card {
   position: fixed;
   top: 0;
@@ -326,6 +326,7 @@
   width: 248px;
   max-width: calc(100vw - 24px);
   box-sizing: border-box;
+  overflow: hidden;
   padding: 11px 12px;
   border-radius: 14px;
   border: 1px solid var(--divider);
@@ -334,7 +335,7 @@
   box-shadow: var(--shadow-lg);
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 6px;
   animation: aqr-hover-enter 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
@@ -348,11 +349,13 @@
   align-items: center;
   gap: 9px;
   min-width: 0;
+  width: 100%;
 }
 
 .aqr-hover-titles {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-width: 0;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -361,11 +364,15 @@
 .aqr-hover-name-row {
   display: flex;
   align-items: center;
-  gap: 6px;
+  justify-content: space-between;
+  gap: 8px;
   min-width: 0;
+  width: 100%;
 }
 
 .aqr-hover-name-row strong {
+  flex: 1 1 0;
+  min-width: 0;
   font-size: calc(13.5px * var(--ts, 1));
   font-weight: 660;
   color: var(--ink);
@@ -374,17 +381,12 @@
   white-space: nowrap;
 }
 
-.aqr-hover-role {
-  flex: none;
-  font-size: calc(10.5px * var(--ts, 1));
-  font-weight: 560;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--surface-2);
-  color: var(--muted);
-}
-
 .aqr-hover-status {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: calc(11.5px * var(--ts, 1));
   color: var(--muted);
 }
@@ -406,7 +408,7 @@
 
 .aqr-hover-kbd {
   flex: none;
-  align-self: flex-start;
+  flex-shrink: 0;
   font-size: 10px;
   line-height: 1.4;
   padding: 1px 5px;
@@ -414,17 +416,34 @@
   border: 1px solid var(--divider);
   background: var(--surface-2);
   color: var(--faint);
+  white-space: nowrap;
 }
 
-.aqr-hover-summary {
+.aqr-hover-role-line {
   margin: 0;
-  font-size: calc(12px * var(--ts, 1));
-  line-height: 1.46;
+  max-width: 100%;
+  font-size: calc(11.5px * var(--ts, 1));
+  line-height: 1.42;
   color: var(--muted);
   display: -webkit-box;
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.aqr-hover-summary {
+  margin: 0;
+  max-width: 100%;
+  font-size: calc(12px * var(--ts, 1));
+  line-height: 1.46;
+  color: var(--faint);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
   overflow-wrap: anywhere;
 }
 
@@ -465,29 +484,29 @@
   animation: aqr-stage-glide-down 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 
-/* Unified specialist living stage portrait header (mirrors main assistant stage 1:1) */
+/* Unified specialist living stage portrait header (mirrors main assistant stage 1:1 — zero jump on switch) */
 .asst-collab-stage-head {
   align-self: center;
-  width: 100%;
+  flex: none;
   max-width: 100%;
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 6px;
-  margin: 4px 0 8px;
-  padding-inline: 16px;
+  gap: 3px;
+  margin: 4px 0 6px;
 }
 
 .asst-collab-stage-anchor {
   appearance: none;
+  position: relative;
   border: 0;
   background: transparent;
   padding: 0 12px;
   display: inline-flex;
   flex-direction: column;
   align-items: center;
-  gap: 8px;
+  gap: 9px;
   color: var(--ink);
   font: inherit;
   cursor: pointer;
@@ -500,6 +519,11 @@
 }
 
 .asst-collab-stage-portrait {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 58px;
+  height: 58px;
   transition: transform 180ms cubic-bezier(0.34, 1.45, 0.64, 1);
 }
 
@@ -511,6 +535,11 @@
   flex: none;
   margin-left: 0;
   text-align: center;
+}
+
+/* Keep direct specialist name readable even under compact anchor-fit */
+.v3-assistant-stage.is-centered-dot .v3-asst-body .assistant-pane-root.is-full-stage > .asst-avatar-stage.is-stage.asst-collab-stage-head .asst-stage-caption.cb-title {
+  display: flex;
 }
 
 .asst-collab-stage-anchor .asst-stage-caption.cb-title strong {
@@ -529,10 +558,11 @@
 }
 
 .cb-header.is-unified-stage {
+  align-self: center;
   justify-content: center;
   flex-wrap: wrap;
   gap: 6px;
-  padding-block: 2px 4px;
+  padding-block: 2px 6px;
   margin-block: 0;
   inline-size: auto;
   max-inline-size: min(560px, calc(100% - 32px));

@@ -11,8 +11,14 @@ import { AssistantPhoneMemoTab } from "../components/AssistantPhoneMemoTab";
 import { BotChatBusyIndicator, BotChatComposer, BotChatLiveReplyRow, BotChatMessageRow } from "../components/BotChatSurface";
 import { BotAvatarImg } from "../components/BotTeamRosterSection";
 import { PhoneAssistantHeroWeb } from "../components/mobile/PhoneAssistantHeroWeb";
+import {
+  createH5RoomHandoffController,
+  type AssistantHandoffPhase,
+  type H5RoomHandoffController,
+} from "../lib/assistantHandoffMotion";
 import { useAssistantQuickRailModel } from "../lib/assistantQuickRail";
 import "../styles/assistant-quick-rail.css";
+import "../styles/assistant-handoff-motion.css";
 import "../styles/mobile-phone.css";
 import { PocketBadge, PocketButton, PocketCheckbox, PocketIconButton, PocketInput, PocketModal, PocketSelect, useToast } from "../components/PocketUI";
 import { assistantStore, decideAssistantAction } from "../lib/assistant";
@@ -185,7 +191,7 @@ export function ExperimentalAssistantHubWeb({
 
   const prefillInMainChat = (prompt: string) => {
     setNeedsOpen(false);
-    setActiveRoomId(null);
+    h5HandoffRef.current?.commitImmediate(null);
     if (!prefillWebAssistantComposer(rootRef.current, prompt) && typeof window !== "undefined") {
       window.requestAnimationFrame(() => { prefillWebAssistantComposer(rootRef.current, prompt); });
     }
@@ -228,21 +234,36 @@ export function ExperimentalAssistantHubWeb({
     [projectOverview],
   );
   const { items: quickRailItems } = useAssistantQuickRailModel();
+  const [h5HandoffPhase, setH5HandoffPhase] = useState<AssistantHandoffPhase>("idle");
+  const h5HandoffRef = useRef<H5RoomHandoffController | null>(null);
+  useEffect(() => {
+    const ctrl = createH5RoomHandoffController({
+      getCurrentRoomId: () => {
+        const s = botCollaborationStore.get();
+        return s.webActiveRoomId && s.rooms.some((r) => r.roomId === s.webActiveRoomId) ? s.webActiveRoomId : null;
+      },
+      commitRoomId: (roomId) => setActiveRoomId(roomId),
+      onPhaseChange: (phase) => setH5HandoffPhase(phase),
+    });
+    h5HandoffRef.current = ctrl;
+    return () => {
+      ctrl.dispose();
+      if (h5HandoffRef.current === ctrl) h5HandoffRef.current = null;
+    };
+  }, []);
   const openDirectSpecialist = async (botId: string, preferredRoomId?: string) => {
     setTeamOpen(false);
     const existing =
       (preferredRoomId ? rooms.find((r) => r.roomId === preferredRoomId && r.directBotId === botId) : null) ??
       rooms.find((r) => r.kind === "direct" && r.directBotId === botId);
     if (existing) {
-      setActiveRoomId(existing.roomId);
+      h5HandoffRef.current?.transitionTo(existing.roomId);
       return;
     }
-    try {
-      const opened = await openDirectBotRoom(botId);
-      if (opened?.roomId) setActiveRoomId(opened.roomId);
-    } catch {
-      openProjectBotDrawer(botId);
-    }
+    await h5HandoffRef.current?.transitionAsync(
+      async () => (await openDirectBotRoom(botId))?.roomId ?? null,
+      () => openProjectBotDrawer(botId),
+    );
   };
 
   useEffect(() => subscribeOpenBotRoom(activeRoom?.roomId), [activeRoom?.roomId]);
@@ -342,7 +363,7 @@ export function ExperimentalAssistantHubWeb({
   };
 
   return (
-    <div ref={rootRef} className="mp-exp-asst-root" data-testid="experimental-assistant-hub-web">
+    <div ref={rootRef} className="mp-exp-asst-root" data-handoff-phase={h5HandoffPhase !== "idle" ? h5HandoffPhase : undefined} data-testid="experimental-assistant-hub-web">
       <div
         className="mp-exp-asst-header"
         onTouchStart={(e) => {
@@ -371,12 +392,12 @@ export function ExperimentalAssistantHubWeb({
             <MobileQuotaStatusDotWeb testId="experimental-web-assistant-quota-dot" onOpen={() => setQuotasOpen(true)} />
           </div>
           {activeRoom ? (
-            <PocketButton variant="ghost" className="hp-room" onClick={() => setTeamOpen(true)}>
+            <PocketButton variant="ghost" className="hp-room mp-exp-handoff-header" onClick={() => setTeamOpen(true)}>
               <strong className="truncate">{roomTitle}</strong>
               <small className="truncate">{direct ? "专项助理 · 私聊" :
                 activeRoom.memberBotIds.length + " 位助理 · " + REPLY_MODES.find(m => m.value === activeRoom.replyMode)?.label}</small>
             </PocketButton>
-          ) : <PhoneAssistantHeroWeb name={assistantName} status={statusLine} workspace={workspace} onOpenChange={setHeroOpen} />}
+          ) : <span className="mp-exp-handoff-header"><PhoneAssistantHeroWeb name={assistantName} status={statusLine} workspace={workspace} onOpenChange={setHeroOpen} /></span>}
           <div className="hp-right-actions">
             <PocketIconButton
               tooltip="备忘录" aria-label="备忘录"
@@ -412,7 +433,7 @@ export function ExperimentalAssistantHubWeb({
                   data-testid={`exp-web-quick-switch-${entry.id}`}
                   aria-current={isSelected ? "page" : undefined}
                   onClick={() => {
-                    if (entry.kind === "main") setActiveRoomId(null);
+                    if (entry.kind === "main") h5HandoffRef.current?.transitionTo(null);
                     else void openDirectSpecialist(entry.id, entry.failedRoomId ?? entry.targetRoomId);
                   }}
                 >
@@ -437,7 +458,7 @@ export function ExperimentalAssistantHubWeb({
       {activeRoom ? (
         <div className="mp-exp-room-stage">
           <div className="between mp-exp-room-bar">
-            <PocketButton size="sm" variant="ghost" onClick={() => setActiveRoomId(null)}>
+            <PocketButton size="sm" variant="ghost" onClick={() => h5HandoffRef.current?.transitionTo(null)}>
               <ArrowLeft size={14} />
               返回 {assistantName} 主对话
             </PocketButton>
@@ -454,7 +475,7 @@ export function ExperimentalAssistantHubWeb({
               </PocketIconButton>
             </div>
           </div>
-          <div className="mp-scroll" style={{ paddingTop: 10 }}>
+          <div className="mp-scroll mp-exp-handoff-feed" style={{ paddingTop: 10 }}>
             <div className="stack" style={{ gap: 14 }}>
               {activeRoom.hasMoreMessages && activeRoom.nextBeforeSequence ? (
                 <div style={{ display: "flex", justifyContent: "center" }}>
@@ -539,9 +560,9 @@ export function ExperimentalAssistantHubWeb({
         subtitle={createRoomMode ? "选择成员、主理人和回复方式" : "切换主助理、专职助理或多助理房间"} width={400}>
         {createRoomMode ? <WebRoomCreator key={rosterKey(knownBots)} bots={knownBots} close={room => {
           setCreateRoomMode(false);
-          if (room) { setActiveRoomId(room.roomId); setTeamOpen(false); }
+          if (room) { h5HandoffRef.current?.commitImmediate(room.roomId); setTeamOpen(false); }
         }} /> : <div className="stack" style={{ gap: 8 }}>
-          <button type="button" className={`mp-exp-modal-item${!activeRoom ? " active" : ""}`} onClick={() => { setActiveRoomId(null); setTeamOpen(false); }}>
+          <button type="button" className={`mp-exp-modal-item${!activeRoom ? " active" : ""}`} onClick={() => { h5HandoffRef.current?.commitImmediate(null); setTeamOpen(false); }}>
             <span className="grow"><strong>{assistantName}（主助理）</strong><span className="faint" style={{ display: "block", fontSize: 12 }}>全局调度、日常对话与提醒</span></span>
           </button>
           {(projectOverview?.projects ?? []).map((entry) => {
@@ -571,7 +592,7 @@ export function ExperimentalAssistantHubWeb({
             );
           })}
           {rooms.map((room) => (
-            <button key={room.roomId} type="button" className={`mp-exp-modal-item${activeRoom?.roomId === room.roomId ? " active" : ""}`} onClick={() => { setActiveRoomId(room.roomId); setTeamOpen(false); }}>
+            <button key={room.roomId} type="button" className={`mp-exp-modal-item${activeRoom?.roomId === room.roomId ? " active" : ""}`} onClick={() => { h5HandoffRef.current?.commitImmediate(room.roomId); setTeamOpen(false); }}>
               <span className="grow"><strong>{label(room)}</strong><span className="faint" style={{ display: "block", fontSize: 12 }}>
                 {room.kind === "direct" ? "私聊 · 不共享到多助理房间" : `多助理房间 · ${room.memberBotIds.length} 人 · ${REPLY_MODES.find(m => m.value === room.replyMode)?.label}`}
               </span></span>

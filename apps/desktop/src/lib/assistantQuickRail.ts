@@ -6,9 +6,14 @@
  * (`AssistantQuickRail`) and the right always-on Dot companion card (`AssistantDotCompanionCard`)
  * plus `CollabConversationRouter`, so main and specialist assistants stay 100% synchronized.
  */
-import { useEffect, useMemo, type RefObject } from "react";
+import { useMemo } from "react";
 import { type BotTurnFailureCode } from "@herdr-pocket/protocol";
-import { prefersReducedMotion } from "./pipMotion";
+import {
+  assistantHandoffStore,
+  beginAssistantHandoff,
+  commitAssistantHandoffImmediate,
+  resetAssistantHandoff,
+} from "./assistantHandoffMotion";
 import { assistantConfigStore, assistantStore } from "./assistant";
 import {
   assistantAvatarStore,
@@ -83,6 +88,7 @@ export const assistantStageNavStore = createStore<AssistantStageNavState>({ ...I
 
 export function resetAssistantStageNav(): void {
   assistantStageNavStore.set({ ...INITIAL_NAV_STATE });
+  resetAssistantHandoff();
 }
 
 export function setDotCardUserCollapsed(collapsed: boolean): void {
@@ -94,11 +100,13 @@ export function setDotCardUserCollapsed(collapsed: boolean): void {
 /** Minimum stage body width (px) where the right Dot companion card defaults to open alongside chat + left rail. */
 export const DOT_CARD_AUTO_OPEN_MIN_WIDTH_PX = 860;
 /**
- * Minimum stage body width (px) where the centered 1080px max chat column already leaves >= 320px
- * natural right gutter (>= 292px Dot card + 28px clearance), so the floating Dot card does not
- * need to shift `.asst-stage-lower` off-center via `padding-right: 292px` on ultrawide / 5K2K monitors.
+ * Minimum stage body width (px) where the floating right Dot card (`292px`) sits cleanly in the
+ * natural right gutter while BOTH the top portrait AND the centered chat/composer column stay
+ * locked at full-stage center (`stageWidth / 2`) with 0px shift on Dot card open/close
+ * (at 1120px / 1440px window with expanded sidebar: >=520px..576px centered thread; at 1440px full:
+ * 840px centered thread; at >=1680px: full 1080px).
  */
-export const DOT_CARD_NATURAL_GUTTER_MIN_STAGE_WIDTH_PX = 1720;
+export const DOT_CARD_NATURAL_GUTTER_MIN_STAGE_WIDTH_PX = 1120;
 
 /**
  * Default Dot card open state on desktop stage mount:
@@ -134,7 +142,10 @@ export function navigateAssistantStage(
 ): void {
   const cleanId = targetId.trim() || "main";
   const nextTopic = cleanId === "main" ? null : (opts?.topicRoomId?.trim() || null);
+  let resolvedDir: -1 | 0 | 1 = 0;
+  let fromId = assistantStageNavStore.get().activeAssistantId;
   assistantStageNavStore.set((prev) => {
+    fromId = prev.activeAssistantId;
     if (prev.activeAssistantId === cleanId && prev.activeTopicRoomId === nextTopic) {
       return opts?.keyboard !== undefined && prev.lastNavWasKeyboard !== opts.keyboard
         ? { ...prev, lastNavWasKeyboard: opts.keyboard }
@@ -151,6 +162,7 @@ export function navigateAssistantStage(
     } else if (prev.activeAssistantId !== cleanId) {
       dir = cleanId === "main" ? -1 : 1;
     }
+    resolvedDir = dir;
     return {
       ...prev,
       activeAssistantId: cleanId,
@@ -160,9 +172,15 @@ export function navigateAssistantStage(
       ...(opts?.keyboard !== undefined ? { lastNavWasKeyboard: opts.keyboard } : {}),
     };
   });
+  beginAssistantHandoff({
+    fromId,
+    toId: cleanId,
+    topicRoomId: nextTopic,
+    direction: resolvedDir,
+  });
 }
 
-/** Synchronizes active assistant state without bumping directional animation when router updates internally. */
+/** Synchronizes active assistant state immediately when router/modal updates internally. */
 export function syncActiveAssistantStageId(targetId: string, topicRoomId?: string | null): void {
   const cleanId = targetId.trim() || "main";
   const nextTopic = cleanId === "main" ? null : (topicRoomId?.trim() || null);
@@ -177,6 +195,7 @@ export function syncActiveAssistantStageId(targetId: string, topicRoomId?: strin
       switchDirection: dir,
     };
   });
+  commitAssistantHandoffImmediate(cleanId, nextTopic);
 }
 
 export function requestQuickRailCreateAssistant(): void {
@@ -252,6 +271,28 @@ export function computeQuickRailClearancePx(opts: {
   const naturalLeftGutter = (centerLane - estimatedChatWidth) / 2;
   if (naturalLeftGutter >= footprint + 8) return 0;
   return footprint;
+}
+
+const IDLE_HOVER_SUMMARY_PLACEHOLDERS = new Set(["暂无动态", "随时待命"]);
+
+/**
+ * Returns an additional hover-card summary line only when it adds information distinct from
+ * `statusText` and `roleLabel` (preventing duplicate specialty copy or idle placeholder noise).
+ */
+export function resolveQuickRailHoverSummary(
+  item: Pick<AssistantQuickRailItem, "summary" | "statusText" | "roleLabel" | "status">,
+): string {
+  const summary = item.summary.trim();
+  const statusText = item.statusText.trim();
+  const roleLabel = item.roleLabel.trim();
+  const hasDistinctSummary =
+    summary.length > 0 &&
+    summary !== statusText &&
+    summary !== roleLabel &&
+    !IDLE_HOVER_SUMMARY_PLACEHOLDERS.has(summary);
+  if (hasDistinctSummary) return summary;
+  if (item.status === "error") return "点击下方按钮进入对话查看详情并重试";
+  return "";
 }
 
 /** Clamps portal hover nameplate card strictly inside viewport bounds with zero clipping. */
@@ -443,6 +484,7 @@ export function useAssistantQuickRailModel() {
   const rooms = botCollaborationStore.use((s) => s.rooms);
   const needsYou = botCollaborationStore.use((s) => s.needsYou);
   const nav = assistantStageNavStore.use((s) => s);
+  const handoff = assistantHandoffStore.use((s) => s);
 
   const mainName = resolveAssistantDisplayName(customName, cfg?.name);
   const mainAvatarSrc = useMemo(
@@ -511,62 +553,21 @@ export function useAssistantQuickRailModel() {
     () => items.find((it) => it.id === nav.activeAssistantId) ?? items[0]!,
     [items, nav.activeAssistantId],
   );
+  const presentedItem = useMemo(
+    () => items.find((it) => it.id === handoff.presentedId) ?? items[0]!,
+    [items, handoff.presentedId],
+  );
 
   return {
     items,
     activeItem,
+    presentedItem,
     activeAssistantId: activeItem.id,
+    presentedAssistantId: presentedItem.id,
+    handoffPhase: handoff.phase,
+    handoffDirection: handoff.direction,
     density: resolveQuickRailDensity(items.length),
     switchSeq: nav.switchSeq,
     switchDirection: nav.switchDirection,
   };
-}
-
-/**
- * Plays a lightweight 180ms GPU-composited directional crossfade + 6px vertical glide on the
- * centered stage portrait & chat head when switching assistants (zero remount, zero layout thrash).
- */
-export function useAssistantStageGlide(paneRef: RefObject<HTMLElement | null>, active: boolean): void {
-  const switchSeq = assistantStageNavStore.use((s) => s.switchSeq);
-  const switchDirection = assistantStageNavStore.use((s) => s.switchDirection);
-
-  useEffect(() => {
-    if (!active || switchSeq <= 0 || switchDirection === 0) return;
-    const root = paneRef.current;
-    if (!root || typeof document === "undefined") return;
-    if (prefersReducedMotion()) return;
-    const html = document.documentElement;
-    if (
-      html.dataset.platform === "linux-webkit" ||
-      html.dataset.windowInactive === "true" ||
-      html.hasAttribute("data-calm") ||
-      html.hasAttribute("data-idle")
-    ) {
-      return;
-    }
-    const dy = switchDirection > 0 ? 6 : -6;
-    const targets = [
-      root.querySelector<HTMLElement>(".asst-avatar-stage.is-stage, .asst-collab-stage-head"),
-      root.querySelector<HTMLElement>(".asst-stage-lower > .asst-chat-scroll"),
-    ].filter((el): el is HTMLElement => Boolean(el && typeof el.animate === "function"));
-
-    const anims = targets.map((el) =>
-      el.animate(
-        [
-          { opacity: 0.78, transform: `translate3d(0, ${dy}px, 0)` },
-          { opacity: 1, transform: "translate3d(0, 0, 0)" },
-        ],
-        { duration: 180, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "none" },
-      ),
-    );
-    return () => {
-      for (const a of anims) {
-        try {
-          a.cancel();
-        } catch {
-          // ignore
-        }
-      }
-    };
-  }, [active, paneRef, switchDirection, switchSeq]);
 }

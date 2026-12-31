@@ -24,6 +24,7 @@ import {
   clampQuickRailHoverCardPos,
   navigateAssistantStage,
   requestQuickRailCreateAssistant,
+  resolveQuickRailHoverSummary,
   resolveQuickRailNextId,
   resolveQuickRailShortcutTarget,
   useAssistantQuickRailModel,
@@ -33,6 +34,7 @@ import { isImeComposingKeyEvent } from "../lib/composerKeys";
 import { prefersReducedMotion } from "../lib/pipMotion";
 import { BotAvatarImg } from "./BotTeamRosterSection";
 import "../styles/assistant-quick-rail.css";
+import "../styles/assistant-handoff-motion.css";
 
 interface IndicatorMetrics {
   y: number;
@@ -477,22 +479,27 @@ export const AssistantQuickRail = memo(function AssistantQuickRail({
                 )}
                 <div className="aqr-hover-titles">
                   <div className="aqr-hover-name-row">
-                    <strong>{liveHoverItem.name}</strong>
-                    <span className="aqr-hover-role">{liveHoverItem.roleLabel}</span>
+                    <strong data-testid="quick-rail-hover-name" title={liveHoverItem.name}>{liveHoverItem.name}</strong>
+                    {hoverCard.index < 9 ? (
+                      <kbd className="aqr-hover-kbd mono" data-testid="quick-rail-hover-kbd">Alt+{hoverCard.index + 1}</kbd>
+                    ) : null}
                   </div>
-                  <span className={`aqr-hover-status is-${liveHoverItem.status}`}>{liveHoverItem.statusText}</span>
+                  <span className={`aqr-hover-status is-${liveHoverItem.status}`} data-testid="quick-rail-hover-status">{liveHoverItem.statusText}</span>
                 </div>
-                {hoverCard.index < 9 ? (
-                  <kbd className="aqr-hover-kbd mono">Alt+{hoverCard.index + 1}</kbd>
-                ) : null}
               </div>
-              <p className="aqr-hover-summary">
-                {liveHoverItem.summary.trim() && liveHoverItem.summary.trim() !== liveHoverItem.statusText.trim()
-                  ? liveHoverItem.summary
-                  : liveHoverItem.status === "error"
-                    ? "点击下方按钮进入对话查看详情并重试"
-                    : liveHoverItem.roleLabel}
-              </p>
+              {liveHoverItem.roleLabel ? (
+                <p className="aqr-hover-role-line" data-testid="quick-rail-hover-role" title={liveHoverItem.roleLabel}>
+                  {liveHoverItem.roleLabel}
+                </p>
+              ) : null}
+              {(() => {
+                const summaryText = resolveQuickRailHoverSummary(liveHoverItem);
+                return summaryText ? (
+                  <p className="aqr-hover-summary" data-testid="quick-rail-hover-summary">
+                    {summaryText}
+                  </p>
+                ) : null;
+              })()}
               {liveHoverItem.status === "error" ? (
                 <button
                   type="button"

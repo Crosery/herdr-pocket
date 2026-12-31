@@ -62,19 +62,26 @@
   }
 }
 
-/* Match the lower pane's card reservation and transition in both directions.
-   The phone can consume either the natural gutter or actual left padding. */
-.v3-assistant-stage.is-centered-dot .v3-asst-body.is-centered:not(.is-exclusive)[data-rail="card"]
-.assistant-pane-root.is-full-stage[data-conversation="main"] > .asst-avatar-stage.is-stage {
-  padding-right: 292px;
-  padding-left: var(--asst-pad-left, 0px);
+/* When the floating right Dot card sits in the natural right gutter (stage >= 1120px),
+   keep BOTH the top avatar AND the chat/composer column locked at true stage center (`stageW / 2`)
+   while clamping centered column width clear of the 292px right Dot card (zero overlap, zero shift). */
+.v3-asst-body[data-rail="card"][data-rail-float="1"]
+.assistant-pane-root[data-chatui-parity="1"] .asst-stage-lower[data-stage-layout="thread"] {
+  --thread-limit: min(clamp(740px, 68cqi, 1080px), max(520px, calc(100cqi - 600px)));
 }
 
-@media (prefers-reduced-motion: no-preference) {
-  .v3-assistant-stage.is-centered-dot .v3-asst-body:is([data-rail="card"], [data-rail="none"])
-  .assistant-pane-root.is-full-stage[data-conversation="main"] > .asst-avatar-stage.is-stage {
-    transition-duration: 380ms;
-  }
+.v3-asst-body[data-rail="card"][data-rail-float="1"]
+.assistant-pane-root[data-chatui-parity="1"] .asst-stage-lower[data-stage-layout="start"] > .asst-chat-scroll.is-start-upper > .asst-chat-column.is-welcome,
+.v3-asst-body[data-rail="card"][data-rail-float="1"]
+.assistant-pane-root[data-chatui-parity="1"] .asst-stage-lower[data-stage-layout="start"] > .asst-composer-wrap[data-composer-layout="start"] {
+  max-width: min(680px, max(520px, calc(100% - 600px)));
+}
+
+/* Keep the top assistant portrait strictly locked at stage center when toggling the floating Dot card;
+   only reserve left padding when the companion phone is docked open. */
+.v3-assistant-stage.is-centered-dot .v3-asst-body.is-centered:not(.is-exclusive)[data-phone-dock="open"]
+.assistant-pane-root.is-full-stage:is([data-conversation="main"], [data-conversation="direct"]) > .asst-avatar-stage.is-stage {
+  padding-left: var(--asst-pad-left, 0px);
 }
 
 /* The phone key reaches the direct header, not the messages. Reserve its
