@@ -447,7 +447,7 @@ describe("B33 unit invariants: repeated-reminder dedup & terminal stability", ()
     assert.deepEqual(renderArgs[0], [0, 29], "deferred warm revalidate must expand partial draw to full viewport");
   });
 
-  test("CJK WebGL atlas prevents empty-glyph cache poisoning, retries with CJK fallback stack, and triggers DOM fallback on persistent failure", () => {
+  test("CJK WebGL atlas prevents empty-glyph cache poisoning, retries with CJK fallback stack, excludes fg===bg, and defers DOM fallback outside renderRows", async () => {
     resetWebglPatchRegistryForTest();
     assert.equal(isVisiblePrintableGlyphText("决"), true);
     assert.equal(isVisiblePrintableGlyphText("协"), true);
@@ -465,71 +465,134 @@ describe("B33 unit invariants: repeated-reminder dedup & terminal stability", ()
     const emptyGlyph = { texturePage: 0, size: { x: 0, y: 0 }, texturePosition: { x: 0, y: 0 } };
     const validGlyph = { texturePage: 0, size: { x: 24, y: 28 }, texturePosition: { x: 4, y: 4 } };
 
+    // 1. fg === bg same-color ANSI cells (isInvisible() === false) must cache normally without tripping fallback!
+    let sameColorDrawCalls = 0;
+    let sameColorFallbacks = 0;
+    const sameColorAtlas: any = {
+      _config: { allowTransparency: false, deviceMaxTextureSize: 4096, deviceCellWidth: 14, deviceCellHeight: 28, fontFamily: "Menlo, monospace" },
+      _tmpCanvas: { width: 64, height: 32 },
+      _pages: [{ canvas: { width: 512, height: 512 }, version: 1, _glyphs: [], ctx: { clearRect() {} } }],
+      _activePages: [],
+      _cacheMap: cacheMap,
+      _cacheMapCombined: cacheMap,
+      _workAttributeData: {
+        fg: 0, bg: 0, extended: { ext: 0 },
+        isInvisible: () => false, isBold: () => false, isInverse: () => false, isDim: () => false,
+        getFgColor: () => 0x787878, getFgColorMode: () => 50331648,
+        getBgColor: () => 0x787878, getBgColorMode: () => 50331648,
+      },
+      _getBackgroundColor: () => ({ rgba: 0x787878ff }),
+      _getForegroundColor: () => ({ rgba: 0x787878ff }),
+      _getFromCacheMap(cm: any, ch: number | string, bg: number, fg: number, ext: number) {
+        let g = cm.get(ch, bg, fg, ext);
+        if (!g) { g = this._drawToCache(ch, bg, fg, ext); cm.set(ch, bg, fg, ext, g); }
+        return g;
+      },
+      _drawToCache() { sameColorDrawCalls += 1; return emptyGlyph; },
+    };
+    const sameColorRenderer: any = {
+      _terminal: { cols: 80, rows: 24 },
+      _charAtlas: sameColorAtlas,
+      _glyphRenderer: { value: { _atlasTextures: [{ version: 1 }] } },
+      _clearModel() {}, _updateModel() {}, renderRows() {},
+    };
+    patchWebglAddonInstance({ _renderer: sameColorRenderer }, { onFatalGlyphFailure: () => { sameColorFallbacks += 1; } });
+    for (const ch of ["遮", "挡", "A", "B", "测", "试"]) {
+      const code = ch.codePointAt(0)!;
+      assert.equal(sameColorAtlas._getFromCacheMap(cacheMap, code, 0x787878, 0x787878, 0), emptyGlyph);
+      assert.equal(cacheMap.get(code, 0x787878, 0x787878, 0), emptyGlyph, `same-color fg===bg char ${ch} must cache normally`);
+    }
+    await Promise.resolve();
+    assert.equal(sameColorDrawCalls, 6, "same-color fg===bg cells must not trigger double-draw retries");
+    assert.equal(sameColorFallbacks, 0, "same-color fg===bg cells must NEVER trip onFatalGlyphFailure");
+
+    // 2. Visible fg !== bg CJK empty-glyph recovery + deferred disposal outside renderRows (zero TypeError!)
+    cache.clear();
+    resetWebglPatchRegistryForTest();
     let drawCalls = 0;
     let fatalFallbacks = 0;
+    let renderBgCount = 0;
+    let renderGlyphCount = 0;
     const atlas: any = {
-      _config: { deviceMaxTextureSize: 4096, deviceCellWidth: 14, deviceCellHeight: 28, fontFamily: "Menlo, monospace" },
+      _config: { allowTransparency: false, deviceMaxTextureSize: 4096, deviceCellWidth: 14, deviceCellHeight: 28, fontFamily: "Menlo, monospace" },
       _tmpCanvas: { width: 16, height: 16 },
       _pages: [{ canvas: { width: 512, height: 512 }, version: 1, _glyphs: [], ctx: { clearRect() {} } }],
       _activePages: [],
       _cacheMap: cacheMap,
       _cacheMapCombined: cacheMap,
-      _workAttributeData: { fg: 0, bg: 0, extended: { ext: 0 }, isInvisible: () => false },
+      _workAttributeData: {
+        fg: 0, bg: 0, extended: { ext: 0 },
+        isInvisible: () => false, isBold: () => false, isInverse: () => false, isDim: () => false,
+        getFgColor: () => 0x111111, getFgColorMode: () => 50331648,
+        getBgColor: () => 0xffffff, getBgColorMode: () => 50331648,
+      },
+      _getBackgroundColor: () => ({ rgba: 0xffffffff }),
+      _getForegroundColor: () => ({ rgba: 0x111111ff }),
       _getFromCacheMap(cm: any, ch: number | string, bg: number, fg: number, ext: number) {
         let g = cm.get(ch, bg, fg, ext);
-        if (!g) {
-          g = this._drawToCache(ch, bg, fg, ext);
-          cm.set(ch, bg, fg, ext, g);
-        }
+        if (!g) { g = this._drawToCache(ch, bg, fg, ext); cm.set(ch, bg, fg, ext, g); }
         return g;
       },
       _drawToCache(ch: number | string) {
         drawCalls += 1;
         const text = typeof ch === "number" ? String.fromCodePoint(ch) : ch;
-        // Case A: "决" initially rasterizes blank until CJK fallback font stack is appended.
         if (text === "决") {
           return this._config.fontFamily.includes("PingFang SC") ? validGlyph : emptyGlyph;
         }
-        // Case B: "安" / "全" persistently fail rasterization (simulating WKWebView Canvas2D purge).
         return emptyGlyph;
       },
     };
     const renderer: any = {
       _terminal: { cols: 80, rows: 24 },
       _charAtlas: atlas,
-      _glyphRenderer: { value: { _atlasTextures: [{ version: 1 }] } },
+      _rectangleRenderer: { value: { renderBackgrounds() { renderBgCount += 1; } } },
+      _glyphRenderer: { value: { _atlasTextures: [{ version: 1 }], render() { renderGlyphCount += 1; } } },
       _clearModel() {},
-      _updateModel() {},
-      renderRows() {},
+      _updateModel() {
+        // Trigger 2 consecutive persistent empty CJK glyphs right inside _updateModel!
+        atlas._getFromCacheMap(cacheMap, "安".codePointAt(0)!, 0xffffff, 0x111111, 0);
+        atlas._getFromCacheMap(cacheMap, "全".codePointAt(0)!, 0xffffff, 0x111111, 0);
+      },
+      renderRows(s: number, e: number) {
+        this._updateModel(s, e);
+        // Exact @xterm/addon-webgl WebglRenderer.renderRows post-updateModel sequence:
+        // would throw TypeError if onFatalGlyphFailure synchronously disposed either renderer!
+        this._rectangleRenderer.value.renderBackgrounds();
+        this._glyphRenderer.value.render({});
+      },
     };
     patchWebglAddonInstance({ _renderer: renderer }, {
-      onFatalGlyphFailure: () => { fatalFallbacks += 1; },
+      onFatalGlyphFailure: () => {
+        fatalFallbacks += 1;
+        // Simulate MutableDisposable.dispose() nulling internal renderers like @xterm/addon-webgl!
+        renderer._rectangleRenderer.value = undefined;
+        renderer._glyphRenderer.value = undefined;
+      },
     });
 
-    // 1. Space character may legally cache as empty glyph without retry or fallback.
-    const spaceGlyph = atlas._getFromCacheMap(cacheMap, " ", 0, 0, 0);
-    assert.equal(spaceGlyph, emptyGlyph);
-    assert.equal(cacheMap.get(" ", 0, 0, 0), emptyGlyph, "genuine space must still cache normally");
+    // Space character may legally cache as empty glyph without retry or fallback.
+    assert.equal(atlas._getFromCacheMap(cacheMap, " ", 0xffffff, 0x111111, 0), emptyGlyph);
+    assert.equal(cacheMap.get(" ", 0xffffff, 0x111111, 0), emptyGlyph, "genuine space must still cache normally");
+
+    // CJK "决" recovers on CJK-fallback retry, caches valid glyph, and restores original fontFamily.
+    assert.equal(atlas._getFromCacheMap(cacheMap, "决".codePointAt(0)!, 0xffffff, 0x111111, 0), validGlyph);
+    assert.equal(cacheMap.get("决".codePointAt(0)!, 0xffffff, 0x111111, 0), validGlyph);
+    assert.equal(atlas._config.fontFamily, "Menlo, monospace");
+    assert.equal(atlas._tmpCanvas.width >= 36, true);
     assert.equal(fatalFallbacks, 0);
 
-    // 2. CJK "决" recovers on CJK-fallback retry, caches valid glyph, and restores original fontFamily.
-    const recovered = atlas._getFromCacheMap(cacheMap, "决".codePointAt(0)!, 0, 0, 0);
-    assert.equal(recovered, validGlyph, "CJK glyph must recover via CJK fallback retry");
-    assert.equal(cacheMap.get("决".codePointAt(0)!, 0, 0, 0), validGlyph);
-    assert.equal(atlas._config.fontFamily, "Menlo, monospace", "retry must restore original fontFamily");
-    assert.equal(atlas._tmpCanvas.width >= 36, true, "retry must widen _tmpCanvas for double-width CJK");
-    assert.equal(fatalFallbacks, 0);
+    // Run full renderRows -> _updateModel -> 2 empty CJK glyphs -> renderBackgrounds -> glyphRenderer.render:
+    // MUST NOT throw TypeError, MUST NOT dispose synchronously mid-frame, and MUST fire exactly once on microtask!
+    assert.doesNotThrow(() => renderer.renderRows(0, 1));
+    assert.equal(renderBgCount, 1, "renderBackgrounds must complete cleanly before disposal");
+    assert.equal(renderGlyphCount, 1, "glyphRenderer.render must complete cleanly before disposal");
+    assert.equal(fatalFallbacks, 0, "onFatalGlyphFailure must NEVER run synchronously inside renderRows");
+    assert.equal(cacheMap.get("安".codePointAt(0)!, 0xffffff, 0x111111, 0), undefined, "empty visible CJK must not poison cacheMap");
+    assert.equal(cacheMap.get("全".codePointAt(0)!, 0xffffff, 0x111111, 0), undefined, "empty visible CJK must not poison cacheMap");
 
-    // 3. Persistent empty visible CJK glyphs must NEVER poison _cacheMap and must trigger DOM fallback at streak=2.
-    const miss1 = atlas._getFromCacheMap(cacheMap, "安".codePointAt(0)!, 0, 0, 0);
-    assert.equal(miss1, emptyGlyph);
-    assert.equal(cacheMap.get("安".codePointAt(0)!, 0, 0, 0), undefined, "empty visible CJK glyph must NEVER poison cacheMap");
-    assert.equal(fatalFallbacks, 0);
-
-    const miss2 = atlas._getFromCacheMap(cacheMap, "全".codePointAt(0)!, 0, 0, 0);
-    assert.equal(miss2, emptyGlyph);
-    assert.equal(cacheMap.get("全".codePointAt(0)!, 0, 0, 0), undefined, "second empty visible CJK glyph must not poison cacheMap");
-    assert.equal(fatalFallbacks, 1, "2 consecutive empty visible CJK glyphs must invoke DOM fallback");
+    await Promise.resolve();
+    assert.equal(fatalFallbacks, 1, "onFatalGlyphFailure must fire exactly once asynchronously after renderRows exits");
+    assert.equal(renderer._rectangleRenderer.value, undefined);
     assert.ok(drawCalls >= 5);
   });
 

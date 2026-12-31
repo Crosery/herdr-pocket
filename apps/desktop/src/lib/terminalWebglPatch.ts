@@ -31,6 +31,7 @@ export interface PatchedGlyphCacheMap {
 export interface PatchedTextureAtlas {
   _document?: Document;
   _config?: {
+    allowTransparency?: boolean;
     deviceMaxTextureSize?: number;
     deviceCellWidth?: number;
     deviceCellHeight?: number;
@@ -41,11 +42,17 @@ export interface PatchedTextureAtlas {
   _cacheMapCombined?: PatchedGlyphCacheMap;
   _tmpCanvas?: HTMLCanvasElement;
   _workAttributeData?: {
-    fg: number;
-    bg: number;
-    extended?: { ext: number };
-    isInvisible?: () => boolean;
+    fg: number; bg: number; extended?: { ext: number };
+    isInvisible?: () => boolean; isBold?: () => boolean | number;
+    isInverse?: () => boolean | number; isDim?: () => boolean | number;
+    getFgColor?: () => number; getFgColorMode?: () => number;
+    getBgColor?: () => number; getBgColorMode?: () => number;
   };
+  _getBackgroundColor?: (bgMode: number, bgColor: number, inverse: boolean, dim: boolean) => { rgba: number } | undefined;
+  _getForegroundColor?: (
+    bg: number, bgMode: number, bgColor: number, fg: number, fgMode: number, fgColor: number,
+    inverse: boolean, dim: boolean, bold: boolean, treatAsBg: boolean,
+  ) => { rgba: number } | undefined;
   _pages: PatchedAtlasPage[];
   pages?: PatchedAtlasPage[];
   _activePages?: PatchedAtlasPage[];
@@ -59,21 +66,12 @@ export interface PatchedTextureAtlas {
   _mergePages?: (mergingPages: PatchedAtlasPage[], mergedPageIndex: number) => PatchedAtlasPage;
   _deletePage?: (pageIndex: number) => void;
   _getFromCacheMap?: (
-    cacheMap: PatchedGlyphCacheMap,
-    chars: number | string,
-    bg: number,
-    fg: number,
-    ext: number,
-    restrictGlyphHeight?: boolean,
-    container?: HTMLElement,
+    cacheMap: PatchedGlyphCacheMap, chars: number | string, bg: number, fg: number, ext: number,
+    restrictGlyphHeight?: boolean, container?: HTMLElement,
   ) => PatchedRasterizedGlyph | undefined;
   _drawToCache?: (
-    chars: number | string,
-    bg: number,
-    fg: number,
-    ext: number,
-    restrictGlyphHeight?: boolean,
-    container?: HTMLElement,
+    chars: number | string, bg: number, fg: number, ext: number,
+    restrictGlyphHeight?: boolean, container?: HTMLElement,
   ) => PatchedRasterizedGlyph | undefined;
   __pocketPatched?: boolean;
   __pocketEpoch?: number;
@@ -102,6 +100,8 @@ export interface PatchedWebglRenderer {
   __pocketNeedsRevalidate?: boolean;
   __pocketInRenderRows?: boolean;
   __pocketInUpdateModel?: boolean;
+  __pocketFatalGlyphFallbackPending?: boolean;
+  __pocketFatalGlyphFallbackDispatched?: boolean;
   __pocketOnFatalGlyphFailure?: () => void;
 }
 
@@ -156,22 +156,50 @@ function isEmptyRasterizedGlyph(glyph: PatchedRasterizedGlyph | undefined | null
   return glyph.size.x <= 0 || glyph.size.y <= 0;
 }
 
-function isInvisibleAttributeCell(
-  atlas: PatchedTextureAtlas,
-  bg: number,
-  fg: number,
-  ext: number,
-): boolean {
+/** Max RGB Manhattan distance below which `fg` & `bg` are visually indistinguishable in opaque mode (matches xterm chroma-keying). */
+const SAME_COLOR_INVISIBLE_RGB_TOLERANCE = 3;
+
+function isInvisibleOrSameColorCell(atlas: PatchedTextureAtlas, bg: number, fg: number, ext: number): boolean {
   const attr = atlas._workAttributeData;
-  if (!attr || typeof attr.isInvisible !== "function") return false;
+  if (!attr) return false;
   try {
     attr.fg = fg;
     attr.bg = bg;
     if (attr.extended) attr.extended.ext = ext;
-    return Boolean(attr.isInvisible());
+    if (typeof attr.isInvisible === "function" && attr.isInvisible()) return true;
+    if (atlas._config?.allowTransparency) return false;
+
+    const isBold = Boolean(attr.isBold?.());
+    const isInverse = Boolean(attr.isInverse?.());
+    const isDim = Boolean(attr.isDim?.());
+    let fgColor = attr.getFgColor?.();
+    let fgMode = attr.getFgColorMode?.();
+    let bgColor = attr.getBgColor?.();
+    let bgMode = attr.getBgColorMode?.();
+    if (isInverse) {
+      [fgColor, bgColor] = [bgColor, fgColor];
+      [fgMode, bgMode] = [bgMode, fgMode];
+    }
+    if (typeof bgMode !== "number" || typeof bgColor !== "number" || typeof fgMode !== "number" || typeof fgColor !== "number") {
+      return false;
+    }
+    if (typeof atlas._getBackgroundColor === "function" && typeof atlas._getForegroundColor === "function") {
+      const bgRes = atlas._getBackgroundColor(bgMode, bgColor, isInverse, isDim);
+      const fgRes = atlas._getForegroundColor(bg, bgMode, bgColor, fg, fgMode, fgColor, isInverse, isDim, isBold, false);
+      if (bgRes && fgRes) {
+        const dist =
+          Math.abs((bgRes.rgba >>> 24) - (fgRes.rgba >>> 24)) +
+          Math.abs(((bgRes.rgba >>> 16) & 255) - ((fgRes.rgba >>> 16) & 255)) +
+          Math.abs(((bgRes.rgba >>> 8) & 255) - ((fgRes.rgba >>> 8) & 255));
+        return dist <= SAME_COLOR_INVISIBLE_RGB_TOLERANCE;
+      }
+    } else if (fgMode !== 0 && fgMode === bgMode && fgColor === bgColor) {
+      return true;
+    }
   } catch {
-    return false;
+    // ignore partial attr state
   }
+  return false;
 }
 
 function invalidateAtlasTextureVersions(renderer: PatchedWebglRenderer | undefined | null): void {
@@ -221,16 +249,42 @@ function notifySiblingRenderers(atlas: PatchedTextureAtlas, exclude?: PatchedWeb
   }
 }
 
-function notifyFatalGlyphFailureForAtlas(atlas: PatchedTextureAtlas): void {
-  for (const r of mountedRenderers) {
-    if (r._charAtlas !== atlas) continue;
-    const cb = r.__pocketOnFatalGlyphFailure;
-    if (!cb) continue;
+function dispatchAsyncMicrotask(fn: () => void): void {
+  if (typeof queueMicrotask === "function") {
+    queueMicrotask(fn);
+  } else {
+    void Promise.resolve().then(fn);
+  }
+}
+
+/**
+ * Schedules `onFatalGlyphFailure` strictly AFTER `renderRows`/`_updateModel` exits so
+ * `addon.dispose()` never nulls `_rectangleRenderer.value` or `_glyphRenderer.value` mid-frame.
+ */
+function scheduleFatalGlyphFailureForRenderer(renderer: PatchedWebglRenderer): void {
+  if (!renderer.__pocketOnFatalGlyphFailure || renderer.__pocketFatalGlyphFallbackDispatched) return;
+  if (renderer.__pocketInRenderRows || renderer.__pocketInUpdateModel) {
+    renderer.__pocketFatalGlyphFallbackPending = true;
+    return;
+  }
+  renderer.__pocketFatalGlyphFallbackPending = false;
+  renderer.__pocketFatalGlyphFallbackDispatched = true;
+  dispatchAsyncMicrotask(() => {
+    if (!mountedRenderers.has(renderer)) return;
+    const cb = renderer.__pocketOnFatalGlyphFailure;
+    if (!cb) return;
     try {
       cb();
     } catch {
       // ignore callback error
     }
+  });
+}
+
+function notifyFatalGlyphFailureForAtlas(atlas: PatchedTextureAtlas): void {
+  for (const r of mountedRenderers) {
+    if (r._charAtlas !== atlas) continue;
+    scheduleFatalGlyphFailureForRenderer(r);
   }
 }
 
@@ -290,7 +344,7 @@ export function patchTextureAtlas(atlas: PatchedTextureAtlas | undefined | null)
       if (
         isEmptyRasterizedGlyph(glyph) &&
         isVisiblePrintableGlyphText(chars) &&
-        !isInvisibleAttributeCell(this, bg, fg, ext)
+        !isInvisibleOrSameColorCell(this, bg, fg, ext)
       ) {
         // Retry once with clean CJK-safe tmp canvas & explicit CJK fallback font stack so
         // WKWebView font fallback / Canvas2D hiccups never leave permanent blank holes.
@@ -579,7 +633,7 @@ export function patchWebglAddonInstance(addon: unknown, options?: PatchWebglAddo
         while (atlas && (atlas._requestClearModel || this.__pocketSeenAtlasEpoch !== atlas.__pocketEpoch)) {
           if (rebuildPass >= MAX_ATLAS_REBUILD_PASSES) {
             this.__pocketNeedsRevalidate = true;
-            this.__pocketOnFatalGlyphFailure?.();
+            scheduleFatalGlyphFailureForRenderer(this);
             break;
           }
           rebuildPass += 1;
@@ -596,6 +650,9 @@ export function patchWebglAddonInstance(addon: unknown, options?: PatchWebglAddo
         }
       } finally {
         this.__pocketInUpdateModel = false;
+        if (!this.__pocketInRenderRows && this.__pocketFatalGlyphFallbackPending) {
+          scheduleFatalGlyphFailureForRenderer(this);
+        }
       }
     };
   }
@@ -650,6 +707,9 @@ export function patchWebglAddonInstance(addon: unknown, options?: PatchWebglAddo
           } else {
             this.__pocketSeenAtlasEpoch = postAtlas.__pocketEpoch ?? 1;
           }
+        }
+        if (this.__pocketFatalGlyphFallbackPending) {
+          scheduleFatalGlyphFailureForRenderer(this);
         }
       }
     };

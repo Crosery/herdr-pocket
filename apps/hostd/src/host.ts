@@ -679,7 +679,7 @@ export class Host {
     }
     return this.accountRegistryInstance;
   }
-  private getQuotaRecovery(): QuotaAccountRecoveryManager { return (this.quotaRecoveryInstance ??= createHostQuotaRecoveryManager({ registry: this.getAccountRegistry(), vaultRoot: join(stateDir(), "account-vault"), hostId: () => this.deviceId || undefined, hc: this.hc, uniflo: this.uniflo, listAgents: () => this.collect(), hasInlineQuotaError: (k) => { const e = this.inlineQuotaErrorByAgent.get(k); return Boolean(e && isQuotaOrRateLimitErrorKind(e.error.kind)); }, clearInlineQuotaError: (k) => { this.inlineQuotaErrorByAgent.delete(k); }, getProgramStartedAt: (a, t) => (a.programPid ? this.procStarts.get(a.programPid) : undefined) ?? t?.created_ms, wrapShellCommand: (addr, cmd, shell, term) => this.sessionBindings.resume(addr, cmd, this.hrpEnabled, shell, term), refreshProviderQuota: (p) => refreshProviderQuotaNow(p).then(() => undefined), onAutoSwitchNotice: (r) => this.note("info", "accounts.auto_switch", r.summaryText, { provider: r.provider, activeAccountId: r.activeAccountId }) })); }
+  private getQuotaRecovery(): QuotaAccountRecoveryManager { return (this.quotaRecoveryInstance ??= createHostQuotaRecoveryManager({ registry: this.getAccountRegistry(), vaultRoot: join(stateDir(), "account-vault"), hostId: () => this.deviceId || undefined, hc: this.hc, uniflo: this.uniflo, listAgents: () => this.collect(), hasInlineQuotaError: (k) => { const e = this.inlineQuotaErrorByAgent.get(k); return Boolean(e && isQuotaOrRateLimitErrorKind(e.error.kind)); }, clearInlineQuotaError: (k) => { this.inlineQuotaErrorByAgent.delete(k); this.inlineErrorNotedByAgent.clear(k); }, getProgramStartedAt: (a, t) => (a.programPid ? this.procStarts.get(a.programPid) : undefined) ?? t?.created_ms, wrapShellCommand: (addr, cmd, shell, term) => this.sessionBindings.resume(addr, cmd, this.hrpEnabled, shell, term), refreshProviderQuota: (p) => refreshProviderQuotaNow(p).then(() => undefined), onAutoSwitchNotice: (r) => this.note("info", "accounts.auto_switch", r.summaryText, { provider: r.provider, activeAccountId: r.activeAccountId }) })); }
   private waking = new Map<string, { initial: Agent; promise: Promise<WakeBinding> }>();
   // The requester knows the pre-launch address/session. Local reply authorization still requires the new PID.
   private peerWakeRecipients = new Map<string, PeerAgentRef>();
@@ -2052,7 +2052,7 @@ export class Host {
           }
         }
         this.activeInteractionByAgent.delete(next.key);
-        this.inlineQuotaErrorByAgent.delete(next.key);
+        this.inlineQuotaErrorByAgent.delete(next.key); this.inlineErrorNotedByAgent.clear(next.key);
         this.unifloTailErrorByAgent.delete(next.key);
         this.liveQuestionToolByAgent.delete(next.key);
         if (next.status !== "working") {
@@ -5064,8 +5064,8 @@ export class Host {
             }
             return;
           }
+          this.inlineErrorNotedByAgent.clear(a.key);
           if (this.inlineQuotaErrorByAgent.delete(a.key)) {
-            this.inlineErrorNotedByAgent.clear(a.key);
             changed = true;
           }
           if (rawErrored) {
