@@ -380,8 +380,8 @@ export function resolveUserVisibleToolPromotions(
   let hasUnconfirmedCall = false;
 
   const clearTurn = () => {
-    openByScopeCall.clear();
-    promotedScopeCalls.clear();
+    if (openByScopeCall.size > 0) openByScopeCall.clear();
+    if (promotedScopeCalls.size > 0) promotedScopeCalls.clear();
   };
 
   for (let i = 0; i < events.length; i += 1) {
@@ -413,6 +413,7 @@ export function resolveUserVisibleToolPromotions(
       continue;
     }
     if (ev.kind === "tool_result" && ev.call_id) {
+      if (openByScopeCall.size === 0 && promotedScopeCalls.size === 0) continue;
       const scopeKey = `${ev.session}\u0000${ev.call_id}`;
       const q = openByScopeCall.get(scopeKey);
       if (q && q.length > 0) {

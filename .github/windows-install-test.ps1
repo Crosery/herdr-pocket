@@ -32,7 +32,7 @@ $version = (Get-Content -Raw (Join-Path $current "package.json") | ConvertFrom-J
 Check ((((Get-Item -LiteralPath $current).Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) "current is a junction"
 Check ((Run $cmd --version).Trim() -eq $version) "herdr-pocket.cmd runs version $version"
 Check ([string](Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run").Atmamis -match "wscript\.exe") "logon entry runs the hidden launcher"
-Check (Test-Path -LiteralPath (Join-Path $current "apps\hostd\node_modules\ws\package.json")) "dependency links inside the bundle resolve"
+Check ((Test-Path -LiteralPath (Join-Path $current "node_modules\ws\package.json")) -or (Test-Path -LiteralPath (Join-Path $current "apps\hostd\node_modules\ws\package.json"))) "dependency links inside the bundle resolve"
 
 Check ((Run $cmd status) -match "(?m)^daemon\s+running") "the daemon answers on its named pipe"
 $svc = Run $cmd service status

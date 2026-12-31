@@ -25,10 +25,18 @@ export function useMonthSelection() {
     if (!day) return;
     selected.current = day;
     revealDay(day);
+    const layout = day.closest<HTMLElement>(".tb-month-layout");
+    let lastWidth = layout ? Math.round(layout.clientWidth) : 0;
+    let lastHeight = layout ? Math.round(layout.clientHeight) : 0;
     const resize = new ResizeObserver(() => {
-      if (selected.current === day) revealDay(day);
+      if (selected.current !== day || !layout) return;
+      const nextWidth = Math.round(layout.clientWidth);
+      const nextHeight = Math.round(layout.clientHeight);
+      if (Math.abs(nextWidth - lastWidth) < 2 && Math.abs(nextHeight - lastHeight) < 2) return;
+      lastWidth = nextWidth;
+      lastHeight = nextHeight;
+      revealDay(day);
     });
-    const layout = day.closest(".tb-month-layout");
     if (layout) resize.observe(layout);
     return () => {
       resize.disconnect();

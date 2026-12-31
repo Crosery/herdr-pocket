@@ -158,9 +158,19 @@ export function isAsyncUserVisibleMessageToolName(name?: string | null): boolean
   return parts !== null && ASYNC_USER_MESSAGE_TOOLS.has(parts.compact);
 }
 
+const USER_VISIBLE_MSG_NAME_CACHE = new Map<string, boolean>();
+const TOOL_NAME_CACHE_CAP = 256;
+
 export function isUserVisibleMessageToolName(name?: string | null): boolean {
+  if (typeof name !== "string" || !name) return false;
+  const cached = USER_VISIBLE_MSG_NAME_CACHE.get(name);
+  if (cached !== undefined) return cached;
   const parts = splitToolNamespace(name);
-  return parts !== null && (ASYNC_USER_MESSAGE_TOOLS.has(parts.compact) || SYNC_USER_MESSAGE_TOOLS.has(parts.compact));
+  const hit = parts !== null && (ASYNC_USER_MESSAGE_TOOLS.has(parts.compact) || SYNC_USER_MESSAGE_TOOLS.has(parts.compact));
+  if (USER_VISIBLE_MSG_NAME_CACHE.size < TOOL_NAME_CACHE_CAP) {
+    USER_VISIBLE_MSG_NAME_CACHE.set(name, hit);
+  }
+  return hit;
 }
 
 export function isInteractiveQuestionToolName(name?: string | null): boolean {

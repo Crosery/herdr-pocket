@@ -1541,32 +1541,33 @@ function groupToolsWithBarrier(
   let pending: Array<Extract<Row, { type: "tool" | "thinking" | "system" }>> = [];
   const flush = () => {
     if (!pending.length) return;
-    const tools = pending.filter((r): r is Extract<Row, { type: "tool" }> => r.type === "tool");
-    const thoughts = pending.filter((r): r is Extract<Row, { type: "thinking" }> => r.type === "thinking").map((r) => r.text);
-    const notes = pending
-      .filter((r): r is Extract<Row, { type: "system" }> => r.type === "system")
-      .map((r) => ({ summary: r.summary, text: r.text }));
-    const entries: MobileTurnEntry[] = pending.map((r) =>
-      r.type === "tool"
-        ? { kind: "tool", item: r }
-        : r.type === "thinking"
-          ? { kind: "thinking", id: r.id, text: r.text, ...(r.streaming ? { streaming: true } : {}) }
-          : { kind: "note", id: r.id, summary: r.summary, text: r.text },
-    );
-    const streamingThinking = entries.some((en) => en.kind === "thinking" && en.streaming);
+    const tools: Array<Extract<Row, { type: "tool" }>> = [];
+    const thoughts: string[] = [];
+    const notes: Array<{ summary: string; text: string }> = [];
+    const entries: MobileTurnEntry[] = new Array(pending.length);
+    let streamingThinking = false;
+    let groupPos: string | undefined;
+    for (let i = 0; i < pending.length; i += 1) {
+      const r = pending[i]!;
+      if (r.type === "tool") {
+        tools.push(r);
+        entries[i] = { kind: "tool", item: r };
+        if (!groupPos) groupPos = r.call.pos ?? r.result?.pos;
+      } else if (r.type === "thinking") {
+        thoughts.push(r.text);
+        if (r.streaming) streamingThinking = true;
+        entries[i] = { kind: "thinking", id: r.id, text: r.text, ...(r.streaming ? { streaming: true } : {}) };
+        if (!groupPos && r.pos) groupPos = r.pos;
+      } else {
+        notes.push({ summary: r.summary, text: r.text });
+        entries[i] = { kind: "note", id: r.id, summary: r.summary, text: r.text };
+        if (!groupPos && r.pos) groupPos = r.pos;
+      }
+    }
     const rawLatestThought = thoughts.length ? thoughts[thoughts.length - 1] : undefined;
     const latestThought = rawLatestThought ? cleanMobileThoughtLinesForPreview(rawLatestThought) || undefined : undefined;
     let groupTs: number | undefined;
-    let groupPos: string | undefined;
     let groupEndPos: string | undefined;
-    for (let i = 0; i < pending.length; i += 1) {
-      const item = pending[i]!;
-      const p = item.type === "tool" ? (item.call.pos ?? item.result?.pos) : item.pos;
-      if (p) {
-        groupPos = p;
-        break;
-      }
-    }
     for (let i = pending.length - 1; i >= 0; i -= 1) {
       const item = pending[i]!;
       if (!groupEndPos) {
@@ -1574,17 +1575,8 @@ function groupToolsWithBarrier(
         if (ep) groupEndPos = ep;
       }
       if (groupTs === undefined) {
-        const t =
-          item.type === "tool"
-            ? (item.result?.ts ?? item.call.ts)
-            : item.type === "thinking"
-              ? item.ts
-              : item.type === "system"
-                ? item.ts
-                : undefined;
-        if (typeof t === "number" && t > 0) {
-          groupTs = t;
-        }
+        const t = item.type === "tool" ? (item.result?.ts ?? item.call.ts) : item.ts;
+        if (typeof t === "number" && t > 0) groupTs = t;
       }
       if (groupTs !== undefined && groupEndPos) break;
     }

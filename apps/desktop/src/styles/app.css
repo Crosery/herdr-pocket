@@ -2864,7 +2864,7 @@ html[data-app-focused="false"] .pk-quota-alert-card,
 :root[data-window-hidden="1"] *::before,
 :root[data-window-hidden="1"] *::after {
   animation: none !important;
-  transition-duration: 0.01ms !important;
+  transition: none !important;
 }
 
 :root[data-idle] *,
@@ -2874,7 +2874,7 @@ html[data-app-focused="false"] .pk-quota-alert-card,
 :root[data-calm] *::before,
 :root[data-calm] *::after {
   animation-play-state: paused !important;
-  transition-duration: 0.01ms !important;
+  transition: none !important;
 }
 
 /* Visible-unfocused or user-idle windows pause animations without disturbing one-shot transitions. */
@@ -3110,7 +3110,7 @@ html[data-app-focused="false"] .update-toast-card,
   *::before,
   *::after {
     animation: none !important;
-    transition-duration: 0.01ms !important;
+    transition: none !important;
     scroll-behavior: auto !important;
   }
 

@@ -2126,6 +2126,7 @@ export const ShellSidebar = memo(function ShellSidebar({
               const startH = spacesEl.getBoundingClientRect().height || totalH * 0.42;
               let curRatio = clampSpacesRatio(startH / totalH) ?? 0.42;
               let rafId = 0;
+              let moved = false;
               window.getSelection()?.removeAllRanges();
               setSpacesResizing(true);
               document.documentElement.dataset.splitResizing = "column";
@@ -2136,6 +2137,7 @@ export const ShellSidebar = memo(function ShellSidebar({
                 spacesEl.classList.add("has-ratio");
               };
               const onMove = (mv: PointerEvent) => {
+                if (Math.abs(mv.clientY - startY) >= 1) moved = true;
                 curRatio = clampSpacesRatio((startH + (mv.clientY - startY)) / totalH) ?? 0.42;
                 if (!rafId) rafId = requestAnimationFrame(apply);
               };
@@ -2144,12 +2146,14 @@ export const ShellSidebar = memo(function ShellSidebar({
                 window.removeEventListener("pointerup", finish);
                 window.removeEventListener("pointercancel", finish);
                 if (ev && ev.type === "pointerup" && Number.isFinite(ev.clientY)) {
+                  if (Math.abs(ev.clientY - startY) >= 1) moved = true;
                   curRatio = clampSpacesRatio((startH + (ev.clientY - startY)) / totalH) ?? curRatio;
                 }
                 if (rafId) cancelAnimationFrame(rafId);
-                apply();
                 delete document.documentElement.dataset.splitResizing;
                 setSpacesResizing(false);
+                if (!moved) return;
+                apply();
                 setSpacesRatio(curRatio);
                 writeJson(SPACES_RATIO_KEY, curRatio);
               };

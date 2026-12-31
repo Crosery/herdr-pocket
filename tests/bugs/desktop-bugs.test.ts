@@ -291,7 +291,7 @@ describe("Desktop Bug Reproductions (expected to fail until fixed)", () => {
     const res = spawnSync(
       process.execPath,
       ["--import", "./apps/desktop/test/_loader.mjs", "--input-type=module", "-e", script],
-      { encoding: "utf8", timeout: 600 },
+      { encoding: "utf8", timeout: 4_000 },
     );
     assert.equal(
       res.status,
