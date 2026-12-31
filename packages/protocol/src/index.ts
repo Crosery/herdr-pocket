@@ -240,6 +240,9 @@ export interface Agent {
    * on a question. `status` is `blocked` then, so older apps still flag it.
    */
   errored?: boolean;
+  errorKind?: "quota" | "rate_limit" | "credits" | "network" | "auth" | "provider" | "error";
+  subagentsFailed?: number;
+  warningNote?: string;
   turn?: number;
   /** True for plain shells; the app hides them by default. */
   isShell: boolean;
@@ -937,6 +940,7 @@ export function classifyAgentErrorCategory(note?: string): "quota" | "rate_limit
 export function isQuotaOrRateLimitErrorText(note?: string): boolean {
   return classifyAgentErrorCategory(note) !== "error";
 }
+export { classifyAgentErrorKind, type AgentErrorKind } from "./agentErrorKind.ts";
 
 /**
  * True when an agent's reported `"working"` status is demonstrably stale relative to its

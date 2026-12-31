@@ -192,6 +192,8 @@ export const MobileSessionRow = memo(function MobileSessionRow({
   const needsAttention = statusKey === "blocked" || statusKey === "error";
 
   const spaceName = showSpaceName ? agentSpace(agent) : null;
+  const errorStatusNote = agent.errored ? (agent.statusNote?.trim() || "") : "";
+  const subagentsFailed = Math.max(0, agent.subagentsFailed ?? 0);
   const previewText = sessionPreview(agent.preview, { completed, errored: Boolean(agent.errored) }) || "";
   const semanticTail =
     statusKey === "error"
@@ -210,9 +212,11 @@ export const MobileSessionRow = memo(function MobileSessionRow({
   const originPrefix = [...spaceDisambig, hostName].filter(Boolean).join(" · ");
   const trailingScopeParts = needsAttention && showSpaceName ? [spaceName] : spaceDisambig;
   const statusTrailingParts =
-    needsAttention && distinctPreview && distinctPreview !== agent.preview?.trim()
-      ? [distinctPreview, hostName, ...trailingScopeParts]
-      : [hostName, ...trailingScopeParts, distinctPreview];
+    statusKey === "error" && errorStatusNote
+      ? [errorStatusNote, hostName, ...trailingScopeParts]
+      : needsAttention && distinctPreview && distinctPreview !== agent.preview?.trim()
+        ? [distinctPreview, hostName, ...trailingScopeParts]
+        : [hostName, ...trailingScopeParts, distinctPreview];
   const statusTrailingOrigin = statusTrailingParts.filter(Boolean).join(" · ");
   const plainProgress =
     statusKey === "blocked" && inNeedsYouSection
@@ -220,7 +224,12 @@ export const MobileSessionRow = memo(function MobileSessionRow({
       : previewText || statusText;
   const metaLine = [originPrefix, plainProgress].filter(Boolean).join(" · ") || statusText;
   const a11yDetail = semanticTail ? statusTrailingOrigin : metaLine !== statusText ? metaLine : "";
-  const rowA11yLabel = [agentTitle(agent), semanticTail ?? statusText, a11yDetail]
+  const rowA11yLabel = [
+    agentTitle(agent),
+    semanticTail ?? statusText,
+    a11yDetail,
+    subagentsFailed > 0 ? `${subagentsFailed} 个子任务失败` : "",
+  ]
     .filter(Boolean)
     .join("，");
   const timeText = relTime(agent.statusSince ?? agent.updatedAt);
@@ -422,7 +431,7 @@ export const MobileSessionRow = memo(function MobileSessionRow({
                       fontFamily: fonts.body,
                       fontSize: subSize,
                       lineHeight: subLineHeight,
-                      color: p.muted,
+                      color: statusKey === "error" && errorStatusNote ? p.error : p.muted,
                     }}
                   >
                     {`· ${statusTrailingOrigin}`}
@@ -451,6 +460,26 @@ export const MobileSessionRow = memo(function MobileSessionRow({
                 )}
               </Text>
             )}
+            {subagentsFailed > 0 ? (
+              <View
+                testID="mobile-session-row-subagents-failed"
+                style={{
+                  flexShrink: 0,
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 3,
+                  paddingHorizontal: 6,
+                  paddingVertical: 1.5,
+                  borderRadius: radius.pill,
+                  backgroundColor: p.errorContainer,
+                }}
+              >
+                <MaterialCommunityIcons name="alert-circle-outline" size={11} color={p.error} />
+                <Text numberOfLines={1} style={{ fontFamily: fonts.monoBold, fontSize: 10.5, color: p.error }}>
+                  {subagentsFailed} 失败
+                </Text>
+              </View>
+            ) : null}
             {agent.queued ? (
               <Text
                 numberOfLines={1}

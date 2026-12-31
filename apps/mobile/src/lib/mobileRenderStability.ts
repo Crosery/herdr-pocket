@@ -83,11 +83,14 @@ export function sameAgentRowFields(a: Agent, b: Agent): boolean {
     a.statusKind !== b.statusKind ||
     a.statusNote !== b.statusNote ||
     a.errored !== b.errored ||
+    a.errorKind !== b.errorKind ||
     a.turn !== b.turn ||
     a.statusSince !== b.statusSince ||
     a.sessionKey !== b.sessionKey ||
     a.subagents !== b.subagents ||
     a.subagentsWorking !== b.subagentsWorking ||
+    a.subagentsFailed !== b.subagentsFailed ||
+    a.warningNote !== b.warningNote ||
     a.queued !== b.queued
   ) {
     return false;
@@ -129,6 +132,11 @@ export function sameChatViewAgentFields(a: Agent, b: Agent): boolean {
     a.sessionClearedAt === b.sessionClearedAt &&
     a.status === b.status &&
     a.statusSince === b.statusSince &&
+    a.statusNote === b.statusNote &&
+    a.errored === b.errored &&
+    a.errorKind === b.errorKind &&
+    a.subagentsFailed === b.subagentsFailed &&
+    a.warningNote === b.warningNote &&
     a.queued === b.queued &&
     a.queuedText === b.queuedText &&
     sameOptionalStringList(a.queuedItems, b.queuedItems)
@@ -159,7 +167,11 @@ export function sameComposerAgentFields(a: Agent, b: Agent): boolean {
     a.status === b.status &&
     a.statusKind === b.statusKind &&
     a.statusSince === b.statusSince &&
+    a.statusNote === b.statusNote &&
     a.errored === b.errored &&
+    a.errorKind === b.errorKind &&
+    a.subagentsFailed === b.subagentsFailed &&
+    a.warningNote === b.warningNote &&
     a.subscreen === b.subscreen &&
     a.turn === b.turn &&
     a.model === b.model &&
@@ -197,6 +209,9 @@ export function sameTerminalViewAgentFields(a: Agent, b: Agent): boolean {
     a.statusKind === b.statusKind &&
     a.statusNote === b.statusNote &&
     a.errored === b.errored &&
+    a.errorKind === b.errorKind &&
+    a.subagentsFailed === b.subagentsFailed &&
+    a.warningNote === b.warningNote &&
     a.model === b.model &&
     a.where === b.where &&
     a.cwd === b.cwd &&

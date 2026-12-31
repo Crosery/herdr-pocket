@@ -46,6 +46,7 @@ import { measureHostStage } from "./hostStages.ts";
 import { disambiguateSameCwdSessions } from "./sessionBindDisambig.ts";
 import { type EventsPageResult, terminalMissingStatus, isTransientUnifloEventsError, sliceCachedEventsPage, UNIFLO_EVENTS_CACHE_MAX_ENTRIES, UNIFLO_EVENTS_CACHE_TTL_LIVE_MS, UNIFLO_EVENTS_CACHE_TTL_POLL_MS, UNIFLO_EVENTS_STALE_BG_REFRESH_DELAY_MS, UNIFLO_EVENTS_STALE_IF_ERROR_MAX_AGE_MS, UNIFLO_STALE_BG_COOLDOWN_BUFFER_MS, UnifloEventsResilience } from "./unifloEventsResilience.ts";
 import { cleanTitle, run } from "./util.ts";
+import { isFailedSubSession } from "./screenErrorDetector.ts";
 export { UNIFLO_EVENTS_STALE_IF_ERROR_MAX_AGE_MS } from "./unifloEventsResilience.ts";
 
 /** Subset of Uniflo schema v1 `Session` (crates/uniflo-schema/src/lib.rs). */
@@ -59,6 +60,7 @@ export interface UnifloSession {
   preview?: string;
   updated_at: number;
   status: "idle" | "work";
+  status_reason?: string;
   pid?: number;
   parent?: string;
   parent_call?: string;
@@ -2520,8 +2522,23 @@ export class UnifloAdapter {
     return true;
   }
 
+  private countFailedChildren(parentKey: string): number {
+    const seen = new Set([parentKey]);
+    let failed = 0;
+    for (const key of seen) {
+      const children = this.childByParent.get(key);
+      if (!children) continue;
+      for (const child of children.keys()) {
+        if (seen.has(child)) continue;
+        seen.add(child);
+        if (isFailedSubSession(this.subSessionsByKey.get(child))) failed += 1;
+      }
+    }
+    return failed;
+  }
+
   private liveSessionSig(s: UnifloSession): string {
-    return `${s.key}:${s.updated_at}:${s.status}:${s.pid ?? ""}:${s.title ?? ""}:${s.usage?.last_context_tokens ?? ""}:${s.usage?.cache_read ?? ""}`;
+    return `${s.key}:${s.updated_at}:${s.status}:${s.status_reason ?? ""}:${s.pid ?? ""}:${s.title ?? ""}:${s.usage?.last_context_tokens ?? ""}:${s.usage?.cache_read ?? ""}`;
   }
 
   private applyLiveSession(s: UnifloSession): void {
@@ -3381,6 +3398,7 @@ export class UnifloAdapter {
       const s = matched.get(a.key);
       if (!s) return a;
       const kids = this.childCounts.get(s.key);
+      const failedKids = kids && kids[0] > 0 ? this.countFailedChildren(s.key) : 0;
       let meta = this.transcriptMetaCache.get(s.key);
       if (meta?.source !== s.source) meta = undefined;
       if (s.source?.trim()) {
@@ -3453,6 +3471,7 @@ export class UnifloAdapter {
         ...(cacheHitPct !== undefined ? { cacheHitPct } : {}),
         subagents: kids?.[0],
         subagentsWorking: kids?.[1],
+        ...(failedKids > 0 ? { subagentsFailed: failedKids, warningNote: `有 ${failedKids} 个子任务失败` } : {}),
         updatedAt: Math.max(a.updatedAt, s.updated_at),
       };
     });

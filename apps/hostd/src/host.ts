@@ -1,5 +1,6 @@
 import { acpPromptExtras } from "./acpRecovery.ts";
 import { buildAcpPromptFailureEvent } from "./acpConfigReceipt.ts";
+import { HERDR_APP_CREATE_TIMEOUT_MS, HERDR_WORKSPACES_SWR_BUDGET_MS, executeFastSpaceRenameRpc, isHerdrCommandTimeoutError, raceSwrWithFallback, runFastViaApp } from "./spaceFastPath.ts";
 import { isFoldedQuestion, LiveQuestions } from "./liveQuestion.ts";
 import { callSummary } from "./rpcSummary.ts";
 import { InlineQuotaRecovery, foregroundEventRole } from "./inlineQuotaRecovery.ts";
@@ -86,11 +87,16 @@ import {
   type TerminalRowsEvent,
 } from "@herdr-pocket/protocol";
 import {
-  HcAdapter, endsInPanel, demotedFinishedStatus, detectScreenInlineQuotaError, detectScreenInteraction,
+  HcAdapter, endsInPanel, demotedFinishedStatus, detectScreenInteraction,
   hasIdleComposerScreen, isAntigravityReviewBlockCandidate, isFalseAntigravityWorkingState,
   isFalseWorkingCandidateHarness, isFalseWorkingState, isFalseBlockedCandidate, isFalseBlockedState,
-  type AppNames, type HcTerminal, type ScreenInlineQuotaError,
+  type AppNames, type HcTerminal,
 } from "./hc.ts";
+import {
+  applySwarmWarningOverlay, buildUnifloSystemErrorFallback, detectScreenInlineError, detectScreenSwarmWarning,
+  isQuotaOrRateLimitErrorKind, isSameScreenInlineError, pruneAgentKeyStores, syncScreenSwarmWarning,
+  type ScreenInlineError, type ScreenSwarmWarning, type UnifloTailError,
+} from "./screenErrorDetector.ts";
 import { AgyReviewBlockGate } from "./agyReviewBlockGate.ts";
 import { executeSlashCommand } from "./slashCapture.ts";
 import type { ScreenLines } from "./hcscreen.ts";
@@ -190,10 +196,10 @@ import { CachedModelCatalog, RevisionHotCache } from "./hotReadCache.ts";
 import { BoundedUnifloSemaphore, UNIFLO_JSON_WORKER_BYTES } from "./unifloTransport.ts";
 import { AdaptiveDebouncer, AgentSnapshotDiffer, FOREGROUND_INTERACTIVE_RPCS, HostLoadController, runBoundedWithYield } from "./hostBackpressure.ts";
 import { FILES_READ_HARD_DEADLINE_MS, FileReadDeadlineError, withFileReadDeadline } from "./fileReadBudget.ts";
-import { FalseWorkingHysteresis, isSameInlineQuotaError } from "./inlineQuotaGuard.ts";
+import { FalseWorkingHysteresis } from "./inlineQuotaGuard.ts";
 import { SessionBindDiagDeduper, evaluateSessionUnboundDiag } from "./sessionBindDisambig.ts";
 import { binding, ObservedModels, projectModelReadback } from "./observedModels.ts";
-import { buildHostScopedQueueId, checkAgentDeliveryTarget, modelSwitchReceipt, type AgentDeliveryTargetFence, type ModelSwitchOutcome } from "@herdr-pocket/protocol";
+import { buildHostScopedQueueId, checkAgentDeliveryTarget, classifyAgentErrorKind, modelSwitchReceipt, type AgentDeliveryTargetFence, type ModelSwitchOutcome } from "@herdr-pocket/protocol";
 import { defaultListProcessParents } from "./ports.ts";
 import { checkModelComposer } from "./modelComposer.ts";
 import { modelCatalogCache, supportsCatalogProbe } from "./modelCatalogCache.ts";
@@ -789,9 +795,11 @@ export class Host {
   private foregroundTurnActiveByAgent = new Map<string, { sessionKey: string; openToolCallIds: Set<string> }>();
   /** Screen-verified active interactive prompt (Ask menu / approval / auth) bound to its CAS raw state signature. */
   private activeInteractionByAgent = new Map<string, { rawSig: string; interaction: AgentInteraction }>();
-  /** Screen-verified active inline quota / rate-limit / credits error bound to its CAS raw state signature. */
+  /** Screen-verified active inline runtime error (`quota`/`rate_limit`/`credits`/`network`/`auth`/`provider`/`error`). */
   private readonly inlineQuotaRecovery = new InlineQuotaRecovery();
-  private inlineQuotaErrorByAgent = new Map<string, { rawSig: string; error: ScreenInlineQuotaError }>();
+  private inlineQuotaErrorByAgent = new Map<string, { rawSig: string; error: ScreenInlineError }>();
+  private screenSwarmWarningByAgent = new Map<string, ScreenSwarmWarning>();
+  private unifloTailErrorByAgent = new Map<string, UnifloTailError>();
   /** Live structured question tool calls observed from Uniflo, promoting Chat UI before screen scan catches up. */
   private readonly liveQuestionToolByAgent = new LiveQuestions();
   /** Tracks last observed raw `hc` status transition per agent so agents that transition to `idle` get scanned for Ask menus. */
@@ -1990,7 +1998,7 @@ export class Host {
       this.liveForegroundGenByAgent.size ||
       this.foregroundTurnActiveByAgent.size ||
       this.activeInteractionByAgent.size ||
-      this.inlineQuotaErrorByAgent.size ||
+      this.inlineQuotaErrorByAgent.size || this.screenSwarmWarningByAgent.size || this.unifloTailErrorByAgent.size ||
       this.liveQuestionToolByAgent.size ||
       this.lastRawStatusByAgent.size ||
       this.scannedIdleSigByAgent.size ||
@@ -2001,49 +2009,17 @@ export class Host {
       this.agentPortsByKey.size
     ) {
       const liveKeys = new Set(unifloEnriched.map((a) => a.key));
-      for (const k of [...this.subscreenByAgent.keys()]) {
-        if (!liveKeys.has(k)) this.subscreenByAgent.delete(k);
-      }
-      for (const k of [...this.falseReviewBlockedByAgent.keys()]) {
-        if (!liveKeys.has(k)) this.falseReviewBlockedByAgent.delete(k);
-      }
+      pruneAgentKeyStores(liveKeys, [
+        this.subscreenByAgent, this.falseReviewBlockedByAgent, this.falseWorkingByAgent,
+        this.liveForegroundGenByAgent, this.foregroundTurnActiveByAgent, this.activeInteractionByAgent,
+        this.inlineQuotaErrorByAgent, this.screenSwarmWarningByAgent, this.unifloTailErrorByAgent,
+        this.lastRawStatusByAgent, this.scannedIdleSigByAgent, this.herdrSeenDoneKeys,
+        this.sessionClearedByAgent, this.lastSendAtByAgent, this.agentPortsByKey,
+      ]);
       this.agyReviewBlockGate.prune(liveKeys);
       this.staleBlockedResumedByAgent.prune(liveKeys);
-      for (const k of [...this.falseWorkingByAgent.keys()]) {
-        if (!liveKeys.has(k)) this.falseWorkingByAgent.delete(k);
-      }
       this.falseWorkingNotedByAgent.prune(liveKeys);
-      for (const k of [...this.liveForegroundGenByAgent.keys()]) {
-        if (!liveKeys.has(k)) this.liveForegroundGenByAgent.delete(k);
-      }
-      for (const k of [...this.foregroundTurnActiveByAgent.keys()]) {
-        if (!liveKeys.has(k)) this.foregroundTurnActiveByAgent.delete(k);
-      }
-      for (const k of [...this.activeInteractionByAgent.keys()]) {
-        if (!liveKeys.has(k)) this.activeInteractionByAgent.delete(k);
-      }
-      for (const k of [...this.inlineQuotaErrorByAgent.keys()]) {
-        if (!liveKeys.has(k)) this.inlineQuotaErrorByAgent.delete(k);
-      }
-      for (const k of [...this.lastRawStatusByAgent.keys()]) {
-        if (!liveKeys.has(k)) this.lastRawStatusByAgent.delete(k);
-      }
-      for (const k of [...this.scannedIdleSigByAgent.keys()]) {
-        if (!liveKeys.has(k)) this.scannedIdleSigByAgent.delete(k);
-      }
-      for (const k of [...this.herdrSeenDoneKeys]) {
-        if (!liveKeys.has(k)) this.herdrSeenDoneKeys.delete(k);
-      }
-      for (const k of [...this.sessionClearedByAgent.keys()]) {
-        if (!liveKeys.has(k)) this.sessionClearedByAgent.delete(k);
-      }
-      for (const k of [...this.lastSendAtByAgent.keys()]) {
-        if (!liveKeys.has(k)) this.lastSendAtByAgent.delete(k);
-      }
       this.postSwitchModelRechecks.prune(liveKeys);
-      for (const k of [...this.agentPortsByKey.keys()]) {
-        if (!liveKeys.has(k)) this.agentPortsByKey.delete(k);
-      }
     }
     const normalized = unifloEnriched.map((a) => {
       let next = a;
@@ -2081,6 +2057,7 @@ export class Host {
         }
         this.activeInteractionByAgent.delete(next.key);
         this.inlineQuotaErrorByAgent.delete(next.key);
+        this.unifloTailErrorByAgent.delete(next.key);
         this.liveQuestionToolByAgent.delete(next.key);
         if (next.status !== "working") {
           return {
@@ -2107,32 +2084,32 @@ export class Host {
       }
       const rawSig = this.rawHcSig(next.localId, next);
 
-      // Priority 0: Screen-verified inline quota / rate-limit / credits error breaks working deadlocks immediately.
-      const inlineQuotaErr = this.inlineQuotaErrorByAgent.get(next.key);
-      if (inlineQuotaErr) {
-        if (inlineQuotaErr.rawSig === rawSig) {
-          this.falseReviewBlockedByAgent.delete(next.key); this.staleBlockedResumedByAgent.delete(next.key);
-          this.agyReviewBlockGate.clear(next.key);
-          this.falseWorkingByAgent.delete(next.key);
-          this.activeInteractionByAgent.delete(next.key);
-          this.liveQuestionToolByAgent.delete(next.key);
-          this.foregroundTurnActiveByAgent.delete(next.key);
-          next = {
-            ...next,
-            status: "blocked",
-            lastTurnDone: undefined,
-            errored: true,
-            statusKind: undefined,
-            statusNote: inlineQuotaErr.error.statusNote,
-            interaction: undefined,
-          };
-          return next;
-        }
-        this.inlineQuotaErrorByAgent.delete(next.key);
+      // Priority 0: Screen-verified inline error (or Uniflo live tail error fallback) breaks working deadlocks immediately.
+      const swarmWarn = this.screenSwarmWarningByAgent.get(next.key);
+      const inlineErr = this.inlineQuotaErrorByAgent.get(next.key);
+      const tailErr = this.unifloTailErrorByAgent.get(next.key);
+      const p0Err =
+        inlineErr && inlineErr.rawSig === rawSig
+          ? { kind: inlineErr.error.kind, statusNote: inlineErr.error.statusNote }
+          : tailErr && tailErr.rawSig === rawSig && tailErr.sessionKey === next.sessionKey
+            ? { kind: tailErr.errorKind, statusNote: tailErr.statusNote }
+            : null;
+      if (inlineErr && inlineErr.rawSig !== rawSig) this.inlineQuotaErrorByAgent.delete(next.key);
+      if (tailErr && (tailErr.rawSig !== rawSig || tailErr.sessionKey !== next.sessionKey)) this.unifloTailErrorByAgent.delete(next.key);
+      if (p0Err) {
+        this.falseReviewBlockedByAgent.delete(next.key); this.staleBlockedResumedByAgent.delete(next.key);
+        this.agyReviewBlockGate.clear(next.key); this.falseWorkingByAgent.delete(next.key);
+        this.activeInteractionByAgent.delete(next.key); this.liveQuestionToolByAgent.delete(next.key);
+        this.foregroundTurnActiveByAgent.delete(next.key);
+        return applySwarmWarningOverlay({
+          ...next, status: "blocked" as const, lastTurnDone: undefined, errored: true,
+          errorKind: p0Err.kind, statusKind: undefined, statusNote: p0Err.statusNote, interaction: undefined,
+        }, swarmWarn);
       }
       if (next.errored) {
         this.foregroundTurnActiveByAgent.delete(next.key);
         this.falseWorkingByAgent.delete(next.key);
+        if (!next.errorKind) next = { ...next, errorKind: classifyAgentErrorKind(next.statusNote) };
       }
 
       // Screen menus outrank structured fallbacks, but a folded count is not an actionable menu.
@@ -2141,7 +2118,7 @@ export class Host {
       const projected = this.liveQuestionToolByAgent.project(next, now, active?.rawSig === rawSig ? active.interaction : undefined);
       if (projected) {
         this.falseReviewBlockedByAgent.delete(next.key); this.staleBlockedResumedByAgent.delete(next.key); this.agyReviewBlockGate.clear(next.key); this.falseWorkingByAgent.delete(next.key);
-        return projected;
+        return applySwarmWarningOverlay(projected, swarmWarn);
       }
 
       // Priority 3: Screen-verified false-block / post-reply resumed-block / false-working demotion bound to CAS raw signature.
@@ -2181,7 +2158,7 @@ export class Host {
           this.foregroundTurnActiveByAgent.delete(next.key);
         }
       }
-      return next;
+      return applySwarmWarningOverlay(next, swarmWarn);
     });
     const enriched = this.waits.decorate(normalized);
     const liveKeys = new Set(enriched.map(a => a.key));
@@ -2357,9 +2334,13 @@ export class Host {
         if (ev.kind !== "tool_call" && isFoldedQuestion(this.activeInteractionByAgent.get(agent.key)?.interaction)) this.activeInteractionByAgent.delete(agent.key);
       }
       if (role === "error") {
-        const clearedFg = this.foregroundTurnActiveByAgent.delete(agent.key) || this.staleBlockedResumedByAgent.delete(agent.key);
+        this.foregroundTurnActiveByAgent.delete(agent.key);
+        this.staleBlockedResumedByAgent.delete(agent.key);
         this.bumpForegroundGen(agent.key);
-        if (clearedFg) { this.publish(); this.scheduleInteractionRescan(150); }
+        const tailErr = agent.source === "hc" ? buildUnifloSystemErrorFallback(ev) : null;
+        if (tailErr) this.unifloTailErrorByAgent.set(agent.key, { sessionKey, rawSig: this.rawHcSig(agent.localId, agent), ...tailErr });
+        this.publish();
+        this.scheduleInteractionRescan(150);
       } else if (role === "work") {
         this.bumpForegroundGen(agent.key);
         let entry = this.foregroundTurnActiveByAgent.get(agent.key);
@@ -2368,7 +2349,7 @@ export class Host {
         else if (ev.kind === "tool_result" && ev.call_id) entry.openToolCallIds.delete(ev.call_id);
         const clearedFalseWorking = this.falseWorkingByAgent.delete(agent.key);
         const clearedFalseBlock = this.falseReviewBlockedByAgent.delete(agent.key) || this.agyReviewBlockGate.clear(agent.key);
-        const clearedInlineQuota = !this.inlineQuotaRecovery.pending(agent.key) && this.inlineQuotaErrorByAgent.delete(agent.key);
+        const clearedInlineQuota = (!this.inlineQuotaRecovery.pending(agent.key) && this.inlineQuotaErrorByAgent.delete(agent.key)) || this.unifloTailErrorByAgent.delete(agent.key);
         let resumedStaleBlock = false;
         if (rawBlockedCand && rawTermForBlock && !this.liveQuestionToolByAgent.has(agent.key)) {
           const curRawSig = this.rawHcSig(agent.localId, agent);
@@ -2377,11 +2358,14 @@ export class Host {
           if (isRealUserReply && isFoldedQuestion(this.activeInteractionByAgent.get(agent.key)?.interaction)) { this.activeInteractionByAgent.delete(agent.key); resumedStaleBlock = true; }
         }
         if (clearedFalseWorking || clearedFalseBlock || clearedInlineQuota || resumedStaleBlock) { this.publish(); this.scheduleInteractionRescan(300); }
-      } else if (ev.kind === "turn_end") {
-        this.foregroundTurnActiveByAgent.delete(agent.key);
-        this.bumpForegroundGen(agent.key);
-        if (rawBlockedCand && !this.liveQuestionToolByAgent.has(agent.key) && this.staleBlockedResumedByAgent.markFinished(agent.key, this.rawHcSig(agent.localId, agent), sessionKey)) { this.publish(); this.scheduleInteractionRescan(150); }
-        if (quotaRecovered && this.inlineQuotaErrorByAgent.has(agent.key)) this.scheduleInteractionRescan();
+      } else if (ev.kind === "turn_end" || (ev.kind === "assistant_message" && !ev.partial && ev.text?.trim())) {
+        if (this.unifloTailErrorByAgent.delete(agent.key)) this.publish();
+        if (ev.kind === "turn_end") {
+          this.foregroundTurnActiveByAgent.delete(agent.key);
+          this.bumpForegroundGen(agent.key);
+          if (rawBlockedCand && !this.liveQuestionToolByAgent.has(agent.key) && this.staleBlockedResumedByAgent.markFinished(agent.key, this.rawHcSig(agent.localId, agent), sessionKey)) { this.publish(); this.scheduleInteractionRescan(150); }
+          if (quotaRecovered && this.inlineQuotaErrorByAgent.has(agent.key)) this.scheduleInteractionRescan();
+        }
       }
       if (liveQChanged) { this.publish(); void this.refreshScreenQueues(); }
       if (ev.kind === "system" && ev.subtype === "model_switch" && !ev.partial && !ev.truncated) {
@@ -4958,6 +4942,8 @@ export class Host {
         this.falseWorkingByAgent.has(a.key) ||
         this.activeInteractionByAgent.has(a.key) ||
         this.inlineQuotaErrorByAgent.has(a.key) ||
+        this.screenSwarmWarningByAgent.has(a.key) ||
+        this.unifloTailErrorByAgent.has(a.key) ||
         this.liveQuestionToolByAgent.has(a.key)
       ) {
         return true;
@@ -5033,14 +5019,20 @@ export class Host {
           const rawStatusNote = HcAdapter.note(rawTerm);
           const rawErrored = HcAdapter.errored(rawTerm);
 
-          // Priority 0: Inline quota / rate-limit / credits error directly on live screen.
-          // Unconditionally breaks `foregroundTurnActiveByAgent` deadlocks when a quota abort skips `turn_end`.
-          const inlineQuotaErr = scanStaleByForeground ? detectScreenInlineQuotaError(text, { harness: rawHarness })
+          // Channel B: Non-blocking parallel Swarm failure footer warning (independent of working/error status).
+          if (syncScreenSwarmWarning(this.screenSwarmWarningByAgent, a.key, detectScreenSwarmWarning(text, { harness: rawHarness }))) {
+            changed = true;
+          }
+
+          // Priority 0 (Channel A): Inline quota/network/auth/provider error directly on live screen.
+          // Unconditionally breaks `foregroundTurnActiveByAgent` deadlocks when an abort skips `turn_end`.
+          const inlineErr = scanStaleByForeground ? detectScreenInlineError(text, { harness: rawHarness })
             : this.inlineQuotaRecovery.scan(a, rawTerm, text, rawHarness);
-          if (inlineQuotaErr) {
+          if (inlineErr) {
             if (scanStaleByForeground) {
               this.scheduleInteractionRescan(300);
             } else {
+              if (this.unifloTailErrorByAgent.delete(a.key)) changed = true;
               if (this.foregroundTurnActiveByAgent.delete(a.key)) changed = true;
               if (this.falseReviewBlockedByAgent.delete(a.key) || this.staleBlockedResumedByAgent.delete(a.key)) changed = true;
               this.agyReviewBlockGate.clear(a.key);
@@ -5049,19 +5041,17 @@ export class Host {
               if (this.activeInteractionByAgent.delete(a.key)) changed = true;
               if (this.liveQuestionToolByAgent.delete(a.key)) changed = true;
               if (this.subscreenByAgent.delete(a.key)) changed = true;
-              const prevQuota = this.inlineQuotaErrorByAgent.get(a.key);
-              if (!isSameInlineQuotaError(prevQuota?.error, inlineQuotaErr)) {
-                this.inlineQuotaErrorByAgent.set(a.key, { rawSig: beforeRawSig, error: inlineQuotaErr });
+              const prevErr = this.inlineQuotaErrorByAgent.get(a.key);
+              if (!isSameScreenInlineError(prevErr?.error, inlineErr)) {
+                this.inlineQuotaErrorByAgent.set(a.key, { rawSig: beforeRawSig, error: inlineErr });
                 changed = true;
-                this.note(
-                  "warn",
-                  "hc.inline_quota_error",
-                  `detected inline ${inlineQuotaErr.kind} error on ${a.localId} (${rawHarness}): ${inlineQuotaErr.statusNote}`,
-                  { agent: a.key, harness: rawHarness, kind: inlineQuotaErr.kind },
-                );
-                if (!process.env.NODE_TEST_CONTEXT) void this.getQuotaRecovery().maybeAutoSwitchForHarness(rawHarness);
-              } else if (prevQuota && prevQuota.rawSig !== beforeRawSig) {
-                this.inlineQuotaErrorByAgent.set(a.key, { rawSig: beforeRawSig, error: inlineQuotaErr });
+                const isQuota = isQuotaOrRateLimitErrorKind(inlineErr.kind);
+                this.note("warn", isQuota ? "hc.inline_quota_error" : "hc.inline_error",
+                  `detected inline ${inlineErr.kind} error on ${a.localId} (${rawHarness}): ${inlineErr.statusNote}`,
+                  { agent: a.key, harness: rawHarness, kind: inlineErr.kind });
+                if (isQuota && !process.env.NODE_TEST_CONTEXT) void this.getQuotaRecovery().maybeAutoSwitchForHarness(rawHarness);
+              } else if (prevErr && prevErr.rawSig !== beforeRawSig) {
+                this.inlineQuotaErrorByAgent.set(a.key, { rawSig: beforeRawSig, error: inlineErr });
               }
             }
             if (rawStatus === "idle" || rawStatus === "done") {
@@ -5508,7 +5498,7 @@ export class Host {
     if (clear && clear.at !== agent.sessionClearedAt) return;
     const busy = (ownQueue ? this.sendQueues.get(key)?.length !== 1 : this.sendQueues.has(key)) || this.waking.has(key) ||
       this.activeInteractionByAgent.has(key) || this.subscreenByAgent.has(key) ||
-      this.foregroundTurnActiveByAgent.has(key) || this.liveQuestionToolByAgent.has(key) || this.inlineQuotaErrorByAgent.has(key) ||
+      this.foregroundTurnActiveByAgent.has(key) || this.liveQuestionToolByAgent.has(key) || this.inlineQuotaErrorByAgent.has(key) || this.unifloTailErrorByAgent.has(key) ||
       [...this.hc.terminals.values()].some(t => t.parent === agent.localId && t.state !== "finished");
     return { agent, terminal, busy, activityRevision: this.liveForegroundGenByAgent.get(key) ?? 0 };
   }
@@ -5636,14 +5626,14 @@ export class Host {
         closedWindowFallback = true;
       } else {
         try {
-          const res = await viaApp(generation);
+          const res = await runFastViaApp("space.new", () => viaApp(generation), HERDR_APP_CREATE_TIMEOUT_MS);
           this.sessionBindings.attach(res.terminal, generation);
           this.herdrWindowClosedUntil = 0;
           return { ...res, direct: false };
         } catch (e) {
           if (e instanceof NoDesktopApp) {
             // Standalone herdr-core (Windows / servers) without a desktop app.
-          } else if (isHerdrWindowClosedError(e)) {
+          } else if (isHerdrWindowClosedError(e) || isHerdrCommandTimeoutError(e)) {
             this.herdrWindowClosedUntil = Date.now() + HERDR_WINDOW_CLOSED_BACKOFF_MS;
             closedWindowFallback = true;
           } else {
@@ -6131,7 +6121,7 @@ export class Host {
             clearPrompt: a.source === "hc",
           });
           this.falseWorkingByAgent.delete(a.key);
-          const clearedInlineQuota = this.inlineQuotaErrorByAgent.delete(a.key);
+          const clearedInlineQuota = this.inlineQuotaErrorByAgent.delete(a.key) || this.unifloTailErrorByAgent.delete(a.key);
           if (clearedInlineQuota) {
             this.lastSendAtByAgent.set(a.key, Date.now());
             this.scannedIdleSigByAgent.delete(a.key);
@@ -6171,7 +6161,7 @@ export class Host {
         if (p.enter !== false) {
           this.portal.observeSubmittedCommand(a, p.text, "user_send");
           this.bumpForegroundGen(a.key);
-          const clearedInlineQuota = this.inlineQuotaErrorByAgent.delete(a.key);
+          const clearedInlineQuota = this.inlineQuotaErrorByAgent.delete(a.key) || this.unifloTailErrorByAgent.delete(a.key);
           if (clearedInlineQuota) {
             this.lastSendAtByAgent.set(a.key, Date.now());
             this.scannedIdleSigByAgent.delete(a.key);
@@ -6195,7 +6185,7 @@ export class Host {
       const waiting = p.enter !== false && status === "working" && delivery !== "steer";
       if (p.enter !== false) this.bumpForegroundGen(a.key);
       const clearedFalseWorking = p.enter !== false && this.falseWorkingByAgent.delete(a.key);
-      const clearedInlineQuota = p.enter !== false && this.inlineQuotaErrorByAgent.delete(a.key);
+      const clearedInlineQuota = p.enter !== false && (this.inlineQuotaErrorByAgent.delete(a.key) || this.unifloTailErrorByAgent.delete(a.key));
       if (clearedInlineQuota) {
         this.lastSendAtByAgent.set(a.key, Date.now());
         this.scannedIdleSigByAgent.delete(a.key);
@@ -6227,7 +6217,7 @@ export class Host {
         await this.hc.keys(a.localId, p.keys);
       }
       else await this.herdr.keys(a.localId, p.keys);
-      const clearedInlineQuota = this.inlineQuotaErrorByAgent.delete(a.key);
+      const clearedInlineQuota = this.inlineQuotaErrorByAgent.delete(a.key) || this.unifloTailErrorByAgent.delete(a.key);
       if (clearedInlineQuota) {
         this.lastSendAtByAgent.set(a.key, Date.now());
         this.scannedIdleSigByAgent.delete(a.key);
@@ -6278,7 +6268,7 @@ export class Host {
           }
           if (!p.auto) {
             this.portal.observeTerminalInput(a, p.data);
-            const clearedInlineQuota = /[\r\n\x03]/.test(p.data) && this.inlineQuotaErrorByAgent.delete(a.key);
+            const clearedInlineQuota = /[\r\n\x03]/.test(p.data) && (this.inlineQuotaErrorByAgent.delete(a.key) || this.unifloTailErrorByAgent.delete(a.key));
             if (clearedInlineQuota) {
               this.lastSendAtByAgent.set(a.key, Date.now());
               this.scannedIdleSigByAgent.delete(a.key);
@@ -6622,7 +6612,8 @@ export class Host {
         }
       }
       if (herdrWsPromise) {
-        await herdrWsPromise;
+        if (spaces.length === 0 && this.herdr.workspaces.length === 0) await raceSwrWithFallback(() => herdrWsPromise, HERDR_WORKSPACES_SWR_BUDGET_MS, () => this.herdr.workspaces);
+        else void herdrWsPromise;
         const tildeWsIds = new Set(
           this.herdr.workspaces
             .filter((ws) => (ws.label || "").trim() === "~" || (ws.label || "").trim().toLowerCase() === "home")
@@ -7748,7 +7739,7 @@ export class Host {
         const { requested, outcome } = result;
         if (!outcome) throw new RpcFailure("conflict", "无法核实模型设置结果");
         if (outcome.status === "rejected" || outcome.status === "failed") throw new RpcFailure("bad_request", outcome.reason || "终端拒绝了模型切换");
-        const cleared = this.inlineQuotaErrorByAgent.delete(current.key);
+        const cleared = this.inlineQuotaErrorByAgent.delete(current.key) || this.unifloTailErrorByAgent.delete(current.key);
         this.lastSendAtByAgent.set(current.key, Date.now()); this.scannedIdleSigByAgent.delete(current.key); this.scheduleInteractionRescan();
         const matched = outcome.status === "confirmed";
         if (result.kind === "observed") this.observedModels.invalidate(active);
@@ -8114,15 +8105,28 @@ export class Host {
       this.writable();
       this.needApp();
       const args: Record<string, unknown> = { ...(p.args ?? {}) };
-      // An agent key is as good as its terminal address.
       if (typeof args.terminal === "string" && args.terminal.includes("/")) args.terminal = this.resolve(args.terminal).localId;
       let checked: ReturnType<typeof herdrCommandArgs>;
       try {
-        checked = herdrCommandArgs(p.command, args, await this.installed());
+        const needsInstalled = args.launcher !== undefined && args.launcher !== null;
+        checked = herdrCommandArgs(p.command, args, needsInstalled ? await this.installed() : []);
       } catch (e) {
         throw new RpcFailure("bad_request", (e as Error).message);
       }
       let result: unknown;
+      if (checked.command === "space.rename") {
+        const spId = String(checked.args.id), spName = String(checked.args.name ?? "");
+        return executeFastSpaceRenameRpc({
+          id: spId, name: spName, windowClosedUntil: this.herdrWindowClosedUntil, isWindowClosedError: isHerdrWindowClosedError,
+          viaAppCommand: () => this.app.command(checked.command, checked.args),
+          viaDocRename: () => this.app.renameSpaceWhenWindowClosed({ id: spId, name: spName }, this.hc),
+          onWindowSlowOrClosed: () => { this.herdrWindowClosedUntil = Date.now() + HERDR_WINDOW_CLOSED_BACKOFF_MS; },
+          onWindowHealthy: () => { this.herdrWindowClosedUntil = 0; },
+          onRenamed: (r) => { if (this.names && r) this.names.spaces.set(spId, r); this.appSpacesReads.clear(); this.publishNow(); },
+          onBackgroundRefresh: () => { void Promise.all([this.hc.list().catch(() => undefined), this.refreshNames().catch(() => undefined)]).then(() => this.publishNow()); },
+          wrapError: (e) => new RpcFailure("unsupported", (e as Error).message),
+        });
+      }
       try {
         const argv = checked.command === "pane.split" && Array.isArray(checked.args.argv) ? checked.args.argv : [];
         const generation = this.sessionBindings.begin(this.hrpEnabled, argv);
@@ -8132,18 +8136,7 @@ export class Host {
           this.sessionBindings.attach(result.terminal, generation);
         }
       } catch (e) {
-        if (checked.command === "space.rename" && isHerdrWindowClosedError(e)) {
-          try {
-            result = await this.app.renameSpaceWhenWindowClosed(
-              { id: String(checked.args.id), name: String(checked.args.name ?? "") },
-              this.hc,
-            );
-          } catch (fallbackErr) {
-            throw new RpcFailure("unsupported", (fallbackErr as Error).message);
-          }
-        } else {
-          throw new RpcFailure("unsupported", (e as Error).message);
-        }
+        throw new RpcFailure("unsupported", (e as Error).message);
       }
       this.appSpacesReads.clear();
       await Promise.all([this.hc.list(), this.refreshNames()]);
@@ -9034,7 +9027,7 @@ export class Host {
       const waiting = status === "working";
       this.bumpForegroundGen(a.key);
       const clearedFalseWorking = this.falseWorkingByAgent.delete(a.key);
-      const clearedInlineQuota = this.inlineQuotaErrorByAgent.delete(a.key);
+      const clearedInlineQuota = this.inlineQuotaErrorByAgent.delete(a.key) || this.unifloTailErrorByAgent.delete(a.key);
       if (clearedInlineQuota) {
         this.scannedIdleSigByAgent.delete(a.key);
       }
