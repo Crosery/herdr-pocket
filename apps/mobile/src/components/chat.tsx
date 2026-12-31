@@ -1,5 +1,6 @@
 import { canShowPendingResponse } from "../../../../packages/protocol/src/traceStage.ts";
-import { PeerMessageRow } from "./PeerMessageRow"; import { MobileDeliverableCard } from "./MobileDeliverableCard"; import { resolveMobileDeliverableBaseUrl } from "../lib/mobileDeliverableWidget";
+import { PeerMessageRow } from "./PeerMessageRow";
+import { MobileSystemDeliverableView } from "./MobileDeliverableCard";
 import { MobileChatEmptyNotice } from "./MobileChatEmptyNotice";
 import { resolveMobileChatEmptyNotice, resolveMobileConnectionNote } from "../lib/mobileChatEmptyNotice";
 import { sameChatViewAgentFields, resolvePlatformTextSelectable } from "../lib/mobileRenderStability";
@@ -24,7 +25,7 @@ import {
   isAskQuestionResultOutput,
   isQuestionToolName,
   mobileTraceActionIconName,
-  parseAskQuestionInput, parseChatDeliverableEvent,
+  parseAskQuestionInput,
   summarizeAskQuestionAnswer,
   resolveUserMessageCopyText,
   unwrapPastedContent,
@@ -33,7 +34,6 @@ import {
   type AgentSearchTarget,
   type ConvEvent,
   type SubSession,
-  type TurnDiffSummary,
 } from "@herdr-pocket/protocol";
 import * as relayLinkMod from "../lib/relay";
 import { call, subscribe } from "../lib/relay";
@@ -189,7 +189,7 @@ import {
 } from "./MobileChatAttachmentBubbles";
 import { CuteIcon } from "./icons";
 import { ModelBrandIcon } from "./ModelBrandIcon";
-import { computeMobileTurnDiffByAnchorRow, MobileTurnDiffBadge } from "./MobileTurnDiffBadge";
+import { computeMobileTurnDiffByAnchorRow, MobileTurnDiffBadge, type TurnDiffSummary } from "./MobileTurnDiffBadge";
 
 function getMobileInteractionRunner(): MobileInteractionRunner | undefined {
   return (ReactNative as { InteractionManager?: { runAfterInteractions?: MobileInteractionRunner } }).InteractionManager
@@ -1963,8 +1963,8 @@ const ChatEndRowView = memo(function ChatEndRowView({ item }: { item: EndRow }) 
 });
 
 const MobileDeliverableRow = memo(function MobileDeliverableRow({ item }: { item: Extract<Row, { type: "system" }> }) {
-  const ctx = useContext(SubCtx); const deliv = parseChatDeliverableEvent({ kind: "system", text: item.text });
-  return deliv ? <MobileDeliverableCard item={deliv} directHttpBaseUrl={resolveMobileDeliverableBaseUrl(ctx?.deviceId ? relayLinkMod.getDirectEndpoint(ctx.deviceId) : null)} onOpenPath={(p) => ctx?.onOpenFile?.(toParsedFileTarget(p))} /> : <FoldChip resetKey={item.id} label={item.summary} icon="information-outline" body={item.text} a11y={`系统提醒：${item.summary}`} />;
+  const ctx = useContext(SubCtx);
+  return <MobileSystemDeliverableView text={item.text} directEndpoint={ctx?.deviceId ? relayLinkMod.getDirectEndpoint(ctx.deviceId) : null} onOpenPath={(p) => ctx?.onOpenFile?.(toParsedFileTarget(p))} fallback={<FoldChip resetKey={item.id} label={item.summary} icon="information-outline" body={item.text} a11y={`系统提醒：${item.summary}`} />} />;
 });
 const renderRow: ListRenderItem<ListRow> = ({ item }) => {
   switch (item.type) {
@@ -2907,25 +2907,6 @@ function SessionChatView({
   }, [agent.deviceId, agent.key, switchRowState]);
 
   const traceScopeKey = `${agent.key}:${sub ?? ""}:${transition.nextState.session ?? agent.sessionKey ?? ""}`;
-  const subCtx = useMemo(
-    () => ({
-      byCall,
-      open: openSubCb,
-      agentKey: agent.key,
-      deviceId: agent.deviceId,
-      traceScopeKey,
-      onSwitchToTerminal,
-      onOpenFile,
-      onOpenLightbox: openLightboxCb,
-      onLinkPress: handleLinkPress,
-      onRewindToMessage,
-      retryingRowId,
-      onRetryAssistantRow: sub ? undefined : handleRetryAssistantRow,
-      onSwitchModelAssistantRow: sub ? undefined : handleSwitchModelAssistantRow,
-    }),
-    [byCall, agent.key, agent.deviceId, traceScopeKey, openSubCb, onSwitchToTerminal, onOpenFile, openLightboxCb, handleLinkPress, onRewindToMessage, retryingRowId, sub, handleRetryAssistantRow, handleSwitchModelAssistantRow],
-  );
-
   const events = useMemo(() => combineOlderAndLiveEvents(older, liveEvents), [older, liveEvents]);
   const eventsRef = useRef(events);
   eventsRef.current = events;
@@ -3072,7 +3053,16 @@ function SessionChatView({
     [folded, sends, agent.key, capturedCommands, terminalQueuedItems, sub, clearedNotice, hostClockOffsetMs],
   );
   const turnDiffs = useMemo(() => computeMobileTurnDiffByAnchorRow(rows), [rows]);
-  const subCtxWithDiffs = useMemo(() => ({ ...subCtx, turnDiffs }), [subCtx, turnDiffs]);
+  const subCtx = useMemo(
+    () => ({
+      byCall, open: openSubCb, agentKey: agent.key, deviceId: agent.deviceId, traceScopeKey,
+      onSwitchToTerminal, onOpenFile, onOpenLightbox: openLightboxCb, onLinkPress: handleLinkPress,
+      onRewindToMessage, retryingRowId, turnDiffs,
+      onRetryAssistantRow: sub ? undefined : handleRetryAssistantRow,
+      onSwitchModelAssistantRow: sub ? undefined : handleSwitchModelAssistantRow,
+    }),
+    [byCall, agent.key, agent.deviceId, traceScopeKey, openSubCb, onSwitchToTerminal, onOpenFile, openLightboxCb, handleLinkPress, onRewindToMessage, retryingRowId, turnDiffs, sub, handleRetryAssistantRow, handleSwitchModelAssistantRow],
+  );
   const working = !sub && isMobileAgentEffectivelyWorking(agent, events);
   const arrivalTrackerRef = useRef(createLiveArrivalTracker(conv));
   const initialPageSettled = q.data !== undefined || hydratedSwr.fromSwr || Boolean(clearedNotice) || !canFetchSession;
@@ -3530,7 +3520,7 @@ function SessionChatView({
   return (
     <MarkdownWebContext.Provider value={handleLinkPress}><MdImageContext.Provider value={renderMarkdownImage}>
     {remotePanel}
-    <SubCtx.Provider value={subCtxWithDiffs}>
+    <SubCtx.Provider value={subCtx}>
       <PocketMobileComposerShell keyboardOpen={chatKbOpen} keyboardHeight={chatKbHeight} swipeToDismiss style={{ flex: 1 }}>
         {showEndedRecovery ? (
           <View style={{ flexShrink: 0, marginTop: 6, marginHorizontal: space.lg, marginBottom: 4, flexDirection: "row", alignItems: "center", gap: space.sm, paddingHorizontal: space.md, paddingVertical: space.xs, borderRadius: radius.md, backgroundColor: p.surface2, borderWidth: 1, borderColor: p.divider }}>

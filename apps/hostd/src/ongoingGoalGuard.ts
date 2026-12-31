@@ -25,6 +25,19 @@ export interface OngoingGoalIdentity {
   programPid?: number;
 }
 
+export function ongoingGoalIdentity(
+  agent: { key: string; sessionKey?: string; sessionClearedAt?: number; programPid?: number },
+  createdAt?: number,
+): OngoingGoalIdentity {
+  return {
+    agentKey: agent.key,
+    sessionKey: agent.sessionKey,
+    sessionClearedAt: agent.sessionClearedAt,
+    createdAt,
+    programPid: agent.programPid,
+  };
+}
+
 export interface ParsedGoalLoopCommand {
   action: "start" | "finish";
   mode: OngoingGoalMode | "any";

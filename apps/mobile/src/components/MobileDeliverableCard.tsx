@@ -8,7 +8,7 @@
  *   to avoid sticky touch hover on iOS / Android
  */
 
-import { memo, useCallback, useEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Image, Linking, Pressable, ScrollView, StyleSheet, View } from "react-native";
 import { Text } from "react-native-paper";
 import { requireNativeView } from "expo";
@@ -17,6 +17,7 @@ import { MaterialCommunityIcons } from "@expo/vector-icons";
 import {
   CHAT_DELIVERABLE_LIMITS,
   buildDeliverableHttpUrl,
+  parseChatDeliverableEvent,
   type ChatDeliverableCardItem,
   type ChatDeliverableFileItem,
   type ChatDeliverableItem,
@@ -28,6 +29,7 @@ import { fonts, radius, space, type Palette } from "../theme/tokens";
 import {
   buildMobileDeliverableWidgetHtml,
   formatMobileDeliverableBytes,
+  resolveMobileDeliverableBaseUrl,
   shortMobileDeliverableMime,
 } from "../lib/mobileDeliverableWidget";
 
@@ -325,6 +327,28 @@ export const MobileDeliverableCard = memo(function MobileDeliverableCard({
         </Text>
       </View>
     </View>
+  );
+});
+
+export const MobileSystemDeliverableView = memo(function MobileSystemDeliverableView({
+  text,
+  directEndpoint,
+  onOpenPath,
+  fallback,
+}: {
+  text: string;
+  directEndpoint?: { readonly addr: string; readonly port: number } | null;
+  onOpenPath?: (path: string) => void;
+  fallback: ReactNode;
+}) {
+  const item = parseChatDeliverableEvent({ kind: "system", text });
+  if (!item) return <>{fallback}</>;
+  return (
+    <MobileDeliverableCard
+      item={item}
+      directHttpBaseUrl={resolveMobileDeliverableBaseUrl(directEndpoint)}
+      onOpenPath={onOpenPath}
+    />
   );
 });
 

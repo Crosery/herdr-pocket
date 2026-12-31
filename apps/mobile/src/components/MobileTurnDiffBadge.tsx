@@ -10,7 +10,7 @@ import { computeMobileTurnDiffByAnchorRow, mobileChangeKindLabel } from "../lib/
 import { usePalette } from "../theme/theme";
 import { fonts, radius, space } from "../theme/tokens";
 
-export { computeMobileTurnDiffByAnchorRow, mobileChangeKindLabel };
+export { computeMobileTurnDiffByAnchorRow, mobileChangeKindLabel, type TurnDiffSummary };
 
 export interface MobileTurnDiffBadgeProps {
   summary: TurnDiffSummary;
