@@ -12,7 +12,7 @@ import {
   Terminal,
   X,
 } from "lucide-react";
-import { type RestorableSession, type RestoreListParams } from "@herdr-pocket/protocol";
+import { type RestorableSession } from "@herdr-pocket/protocol";
 import { useLocalHostDeviceId } from "../lib/fonts";
 import {
   RESTORE_SETTLE_FOLLOWUP_DELAYS_MS,
@@ -23,17 +23,29 @@ import {
   hasAutoResumingHosts,
   mergeHostRestorableItems,
   recoveryDisplayItem,
+  recoveryReasonBadge,
   selectAutoResumingKey,
+  selectCrashRecoveryKey,
   selectInterruptedWorkingKey,
   selectRecoveryRows,
   selectTrackedLostKey,
+  shortRecoveryPathLabel,
+  shortRecoveryTimeAgo,
   type RecoveryRowEntry,
   type RestoreCacheState,
   type RestoreHostSnapshot,
 } from "../lib/recoveryFilter";
-import { autoResumeStore } from "../lib/autoResume";
+import {
+  aggregateCrashRecoverySummaries,
+  autoResumeStore,
+  formatCrashActivityBadge,
+  formatCrashWakeOutcomeBadge,
+  type AggregatedCrashRecoveryEntry,
+} from "../lib/autoResume";
+import { CrashRecoverySummaryStrip } from "./CrashRecoverySummaryStrip";
+import { mergeByIdPreserveOrder, pollRestoreHosts, restoreCacheStore } from "../lib/restoreCache";
 import { rpcCall } from "../lib/relay";
-import { createStore, liveStore } from "../lib/store";
+import { liveStore } from "../lib/store";
 import {
   closeRecoveryModal,
   openAgentTab,
@@ -57,129 +69,17 @@ export {
   countTrackedLostSessions,
   hasAutoResumingHostFromKey,
   hasAutoResumingHosts,
+  pollRestoreHosts,
+  restoreCacheStore,
   selectAutoResumingKey,
+  selectCrashRecoveryKey,
   selectInterruptedWorkingKey,
   selectTrackedLostKey,
   type RestoreCacheState,
   type RestoreHostSnapshot,
 };
 
-export const restoreCacheStore = createStore<RestoreCacheState>({
-  byHost: {},
-  updatedAt: 0,
-});
-
-const restorePollInFlight = new Map<string, Promise<void>>();
 const SLASH_RESUME_MAX_AGE_HOURS = 90 * 24;
-
-/**
- * Fetches `restore.list` across online hosts (single-flight deduplicated, zero background timers).
- * Pass `includeUnifloRecent: false` for lightweight connect-time badge checks.
- */
-export async function pollRestoreHosts(
-  hostIds: readonly string[],
-  opts?: RestoreListParams,
-): Promise<void> {
-  if (!hostIds.length) return;
-  const includeUnifloRecent = opts?.includeUnifloRecent !== false;
-  const includeLive = opts?.includeLive === true;
-  const qNorm = (opts?.query ?? "").trim();
-  const cwdNorm = (opts?.cwd ?? "").trim();
-  const harnessNorm = (opts?.harness ?? "").trim();
-  const key = `${includeUnifloRecent ? "1" : "0"}:${includeLive ? "1" : "0"}:${qNorm}:${cwdNorm}:${harnessNorm}:${[...hostIds].sort().join(",")}`;
-  const existing = restorePollInFlight.get(key);
-  if (existing) return existing;
-
-  const run = (async () => {
-    const results = await Promise.all(
-      hostIds.map(async (hostId) => {
-        try {
-          const res = await rpcCall(
-            hostId,
-            "restore.list",
-            {
-              includeUnifloRecent,
-              ...(includeLive ? { includeLive: true } : {}),
-              ...(qNorm ? { query: qNorm } : {}),
-              ...(cwdNorm ? { cwd: cwdNorm } : {}),
-              ...(harnessNorm ? { harness: harnessNorm } : {}),
-              ...(opts?.maxAgeHours ? { maxAgeHours: opts.maxAgeHours } : {}),
-              ...(opts?.limit ? { limit: opts.limit } : {}),
-            },
-            8_000,
-          );
-          return {
-            hostId,
-            ok: true as const,
-            snap: {
-              autoResume: Boolean(res?.autoResume),
-              autoResuming: Boolean(res?.autoResuming),
-              autoResumedCount: typeof res?.autoResumedCount === "number" ? res.autoResumedCount : 0,
-              unifloReady: Boolean(res?.unifloReady),
-              trackedLostCount: typeof res?.trackedLostCount === "number" ? res.trackedLostCount : 0,
-              ...(typeof (res as unknown as { interruptedWorkingCount?: unknown })?.interruptedWorkingCount === "number"
-                ? { interruptedWorkingCount: (res as unknown as { interruptedWorkingCount: number }).interruptedWorkingCount }
-                : {}),
-              items: Array.isArray(res?.items) ? res.items : [],
-            },
-          };
-        } catch {
-          return { hostId, ok: false as const, snap: null };
-        }
-      }),
-    );
-
-    restoreCacheStore.set((prev) => {
-      const byHost = { ...prev.byHost };
-      for (const r of results) {
-        if (!r.ok || !r.snap) continue;
-        byHost[r.hostId] = r.snap;
-      }
-      return { byHost, updatedAt: Date.now() };
-    });
-  })().finally(() => {
-    if (restorePollInFlight.get(key) === run) restorePollInFlight.delete(key);
-  });
-
-  restorePollInFlight.set(key, run);
-  return run;
-}
-
-function shortTimeAgo(tsMs: number): string {
-  const diffSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
-  if (diffSec < 60) return "刚刚";
-  const min = Math.floor(diffSec / 60);
-  if (min < 60) return `${min} 分钟前`;
-  const hr = Math.floor(min / 60);
-  if (hr < 24) return `${hr} 小时前`;
-  const day = Math.floor(hr / 24);
-  return `${day} 天前`;
-}
-
-function shortPathLabel(raw?: string): string {
-  if (!raw) return "";
-  const clean = raw.replace(/[\\/]+$/, "");
-  const parts = clean.split(/[\\/]/).filter(Boolean);
-  if (parts.length <= 2) return clean;
-  return `…/${parts.slice(-2).join("/")}`;
-}
-
-function reasonBadge(reason: RestorableSession["reason"]): { label: string; tone: "pink" | "lav" | "neutral" } {
-  if (reason === "live_running") return { label: "运行中", tone: "pink" };
-  if (reason === "shell_reset") return { label: "重启回退终端", tone: "pink" };
-  if (reason === "crash_lost") return { label: "异常中断", tone: "pink" };
-  return { label: "历史会话", tone: "lav" };
-}
-
-function mergeByIdPreserveOrder(lists: ReadonlyArray<readonly RestorableSession[]>): RestorableSession[] {
-  const map = new Map<string, RestorableSession>();
-  for (const list of lists) {
-    for (const item of list) {
-      if (!map.has(item.id)) map.set(item.id, item);
-    }
-  }
-  return [...map.values()];
-}
 
 export function SessionRecoveryModal() {
   const toast = useToast();
@@ -399,10 +299,13 @@ export function SessionRecoveryModal() {
               if (!r.ok || !r.broadRes) continue;
               byHost[r.hostId] = {
                 autoResume: Boolean(r.broadRes.autoResume),
+                ...(typeof r.broadRes.autoResumeAfterCrash === "boolean" ? { autoResumeAfterCrash: r.broadRes.autoResumeAfterCrash } : {}),
                 autoResuming: Boolean(r.broadRes.autoResuming),
                 autoResumedCount: typeof r.broadRes.autoResumedCount === "number" ? r.broadRes.autoResumedCount : 0,
                 unifloReady: Boolean(r.broadRes.unifloReady),
                 trackedLostCount: typeof r.broadRes.trackedLostCount === "number" ? r.broadRes.trackedLostCount : 0,
+                ...(typeof r.broadRes.interruptedWorkingCount === "number" ? { interruptedWorkingCount: r.broadRes.interruptedWorkingCount } : {}),
+                ...(r.broadRes.crashRecovery ? { crashRecovery: r.broadRes.crashRecovery } : {}),
                 items: Array.isArray(r.broadRes.items) ? r.broadRes.items : [],
               };
               changed = true;
@@ -752,8 +655,12 @@ export function SessionRecoveryModal() {
     const isSelected = idx === selectedIndex;
     const isResuming = busyKey === rowKey || busyKey === "__all__";
     const isLive = item.source === "live";
-    const badge = reasonBadge(item.reason);
-    const title = item.title || item.preview || item.where || shortPathLabel(item.cwd) || item.harness;
+    const badge = recoveryReasonBadge(item.reason);
+    const wakeBadge = item.wakeOutcome ? formatCrashWakeOutcomeBadge(item.wakeOutcome) : null;
+    const actBadge = item.activityState && item.activityState !== "idle" && item.source === "tracked_lost"
+      ? formatCrashActivityBadge(item.activityState)
+      : null;
+    const title = item.label || item.title || item.preview || item.where || shortRecoveryPathLabel(item.cwd) || item.harness;
     const primaryLabel = isLive
       ? "直达页面"
       : isResuming
@@ -786,23 +693,30 @@ export function SessionRecoveryModal() {
             <PocketBadge tone={badge.tone} className="srec-reason-badge">
               {badge.label}
             </PocketBadge>
+            {actBadge ? <PocketBadge tone={actBadge.tone} className="srec-reason-badge">{actBadge.label}</PocketBadge> : null}
+            {wakeBadge ? <PocketBadge tone={wakeBadge.tone} className="srec-reason-badge">{wakeBadge.label}</PocketBadge> : null}
             {multiHost ? (
               <span className="srec-meta-chip" title={hostName}>
                 <Laptop size={11} />
                 <span className="truncate">{hostName}</span>
               </span>
             ) : null}
-            <span className="srec-time mono">{shortTimeAgo(item.lastSeenAt)}</span>
+            <span className="srec-time mono">{shortRecoveryTimeAgo(item.lastSeenAt)}</span>
           </div>
           <div className="srec-row-title truncate" title={title}>
             {title}
           </div>
+          {item.lastTaskSummary && item.lastTaskSummary !== title ? (
+            <div className="srec-crash-summary truncate" title={item.lastTaskSummary}>
+              {item.lastTaskSummary}
+            </div>
+          ) : null}
           <div className="srec-row-sub">
             {item.where ? <span className="srec-where truncate">{item.where}</span> : null}
             {item.cwd ? (
               <span className="srec-cwd mono" title={item.cwd}>
                 <Folder size={11} />
-                <span className="truncate">{shortPathLabel(item.cwd)}</span>
+                <span className="truncate">{shortRecoveryPathLabel(item.cwd)}</span>
               </span>
             ) : null}
             {item.model ? <span className="srec-model mono truncate">{item.model}</span> : null}
@@ -861,6 +775,39 @@ export function SessionRecoveryModal() {
     return hasAutoResumingHosts(cache, onlineSet);
   }, [cache, onlineHosts]);
 
+  const crashSummary = useMemo(() => {
+    if (isSlashResume) return null;
+    const hostNames = new Map(targetHosts.map((h) => [h.id, h.name]));
+    const targetIds = new Set(targetHosts.map((h) => h.id));
+    return aggregateCrashRecoverySummaries(cache.byHost, hostNames, targetIds);
+  }, [cache.byHost, isSlashResume, targetHosts]);
+
+  const handleManualWakeCrashEntry = useCallback(async (entry: AggregatedCrashRecoveryEntry) => {
+    const key = `crash:${entry.hostId}:${entry.id}`;
+    setBusyKey(key);
+    try {
+      const res = await rpcCall(entry.hostId, "restore.resume", {
+        id: entry.id,
+        address: entry.address,
+        ...(entry.sessionKey ? { sessionKey: entry.sessionKey } : {}),
+        ...(entry.spaceId ? { space: entry.spaceId } : {}),
+      }, 30_000);
+      const targetAgent = res.resumed[0]?.agent ?? res.existingAgent;
+      if (targetAgent) {
+        toast(`已补唤 ${entry.harness}${entry.label || entry.title ? ` · ${entry.label || entry.title}` : ""}`);
+        openAgentTab(targetAgent, "chat");
+        closeRecoveryModal();
+      } else {
+        toast(res.errors[0] || "补唤会话失败", true);
+        void fetchHostPool({ isManualRefresh: true });
+      }
+    } catch (err) {
+      toast((err as Error)?.message || "补唤会话失败", true);
+    } finally {
+      setBusyKey(null);
+    }
+  }, [fetchHostPool, toast]);
+
   return (
     <PocketModal
       open={open}
@@ -896,7 +843,7 @@ export function SessionRecoveryModal() {
             {activeSeedCwd ? (
               <span className="srec-instance-item mono" title={activeSeedCwd}>
                 <Folder size={12} />
-                <span className="truncate">{shortPathLabel(activeSeedCwd)}</span>
+                <span className="truncate">{shortRecoveryPathLabel(activeSeedCwd)}</span>
               </span>
             ) : null}
             <span className="srec-instance-mode">
@@ -1034,6 +981,15 @@ export function SessionRecoveryModal() {
         <div className="srec-list-shell">
           <div className={`srec-progress-bar${loading ? " is-active" : ""}`} aria-hidden="true" />
           <div className="srec-list" data-testid="srec-list">
+            {crashSummary ? (
+              <CrashRecoverySummaryStrip
+                summary={crashSummary}
+                multiHost={multiHost}
+                busyKey={busyKey}
+                onJumpToLive={(agentKey) => { openAgentTab(agentKey, "chat"); closeRecoveryModal(); }}
+                onManualWake={(entry) => void handleManualWakeCrashEntry(entry)}
+              />
+            ) : null}
             {fallbackNotice ? (
               <div className="srec-fallback-note" data-testid="srec-fallback-note">
                 <span>{fallbackNotice}</span>

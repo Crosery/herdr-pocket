@@ -1,4 +1,10 @@
-import type { ConvEvent } from "@herdr-pocket/protocol";
+import type {
+  ConvEvent,
+  CrashAgentActivityState,
+  CrashRecoveryEntrySummary,
+  CrashRecoverySummary,
+  CrashWakeOutcome,
+} from "@herdr-pocket/protocol";
 import { createStore } from "./store.ts";
 
 /** Base backoff delay (ms) before automatically sending a continuation turn after a transient error. */
@@ -190,5 +196,89 @@ export function setAgentAutoResumeEnabled(agentKey: string, enabled: boolean): v
       // ignore storage quota errors
     }
   }
+}
+
+export interface CrashBadgeSpec {
+  label: string;
+  tone: "pink" | "lav" | "neutral";
+}
+
+/** Formats a persisted pre-crash agent activity state for Desktop/Mobile recovery cards. */
+export function formatCrashActivityBadge(state?: CrashAgentActivityState): CrashBadgeSpec {
+  if (state === "swarm") return { label: "协作群运行中", tone: "pink" };
+  if (state === "working") return { label: "重启前运行中", tone: "pink" };
+  if (state === "waiting") return { label: "重启前排队中", tone: "pink" };
+  if (state === "needs_user") return { label: "重启前待确认", tone: "lav" };
+  if (state === "done") return { label: "重启前已完成", tone: "neutral" };
+  return { label: "重启前空闲", tone: "neutral" };
+}
+
+/** Formats a post-reboot wake outcome (`auto_resumed` / `restored_idle` / `failed` / `pending`). */
+export function formatCrashWakeOutcomeBadge(outcome: CrashWakeOutcome, continued?: boolean): CrashBadgeSpec {
+  if (outcome === "auto_resumed") return { label: continued ? "已自动续跑" : "已自动唤醒", tone: "pink" };
+  if (outcome === "restored_idle") return { label: "已恢复待命", tone: "lav" };
+  if (outcome === "failed") return { label: "续跑失败", tone: "pink" };
+  return { label: "待补唤", tone: "neutral" };
+}
+
+export interface AggregatedCrashRecoveryEntry extends CrashRecoveryEntrySummary {
+  hostId: string;
+  hostName: string;
+}
+
+export interface AggregatedCrashRecoverySummary {
+  totalPreCrash: number;
+  autoResumedCount: number;
+  restoredIdleCount: number;
+  failedCount: number;
+  pendingCount: number;
+  pendingRecovery: boolean;
+  entries: AggregatedCrashRecoveryEntry[];
+}
+
+/** Aggregates host-reported post-crash wake ledgers across currently online hosts. */
+export function aggregateCrashRecoverySummaries(
+  byHost: Readonly<Record<string, { crashRecovery?: CrashRecoverySummary }>>,
+  hostNames?: ReadonlyMap<string, string>,
+  onlineHostIds?: ReadonlySet<string>,
+): AggregatedCrashRecoverySummary {
+  let autoResumedCount = 0;
+  let restoredIdleCount = 0;
+  let failedCount = 0;
+  let pendingCount = 0;
+  let pendingRecovery = false;
+  const entries: AggregatedCrashRecoveryEntry[] = [];
+
+  for (const [hostId, snap] of Object.entries(byHost)) {
+    if (onlineHostIds && !onlineHostIds.has(hostId)) continue;
+    const cr = snap?.crashRecovery;
+    if (!cr) continue;
+    if (cr.pendingRecovery) pendingRecovery = true;
+    const hostName = hostNames?.get(hostId) || hostId;
+    for (const entry of cr.entries ?? []) {
+      entries.push({ ...entry, hostId, hostName });
+      if (entry.outcome === "auto_resumed") autoResumedCount += 1;
+      else if (entry.outcome === "restored_idle") restoredIdleCount += 1;
+      else if (entry.outcome === "failed") failedCount += 1;
+      else pendingCount += 1;
+    }
+  }
+
+  entries.sort((a, b) => {
+    const rank = (o: CrashWakeOutcome) => (o === "failed" ? 0 : o === "pending" ? 1 : o === "auto_resumed" ? 2 : 3);
+    const rd = rank(a.outcome) - rank(b.outcome);
+    if (rd !== 0) return rd;
+    return (b.lastSeenAt || 0) - (a.lastSeenAt || 0);
+  });
+
+  return {
+    totalPreCrash: entries.length,
+    autoResumedCount,
+    restoredIdleCount,
+    failedCount,
+    pendingCount,
+    pendingRecovery,
+    entries,
+  };
 }
 

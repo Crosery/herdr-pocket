@@ -1,24 +1,41 @@
-import { execFileSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
-import { cpus, homedir, loadavg, uptime } from "node:os";
+import { cpus, loadavg, uptime } from "node:os";
 import { basename, dirname, join } from "node:path";
 import {
   SHELL_HARNESSES, agentKey, canonicalUnifloHarnessId,
-  type Agent, type AgentStatus, type RestorableSession, type RestoreListParams, type RestoreResumeResult, type SessionInfo,
+  type Agent, type AgentStatus, type CrashAgentActivityState, type CrashRecoveryEntrySummary, type CrashRecoverySummary, type CrashWakeOutcome,
+  type RestorableSession, type RestoreListParams, type RestoreResumeResult, type SessionInfo,
 } from "@herdr-pocket/protocol";
-import { SingleFlightAtomicFileWriter, writeAtomicFileSyncNoFsync } from "./asyncAtomicFile.ts";
+import {
+  DurableSnapshotWriter, REALTIME_SNAPSHOT_DEBOUNCE_MS, buildCrashRecoverySummary, classifyCrashAgentActivity,
+  diskSnapshotHasEntries, hasContinuedInBoot, hasWokenInBoot, isAutoResumePriorityEntry, ledgerAgentIdentity,
+  makeWakeLedgerKey, normalizePendingCrashRecovery, normalizeWakeLedger, pruneWakeLedger,
+  readSnapshotWithBackupFallback, readWorkingSidecarWithBackup, resolveSystemBootId,
+  shouldBlockEmptySnapshotOverwrite, writeAtomicFileWithFsyncSync,
+  type CrashWakeLedgerRecord, type PendingCrashRecoverySnapshot,
+} from "./crashResumeLedger.ts";
+import {
+  SAFE_SESSION_ID_RE, buildFallbackResumeArgv, buildUnifloSearchQuery, extractSafeFlags,
+  extractSessionIdFromArgv, formatInPlaceResumeCommand, formatResumeShellCommand, hasPendingShellInput,
+  hasPriorShellPrompts, matchesCwdFilter, mergeSafeFlags, normalizePathForMatch, parseShellPromptLine,
+  parseWhereParts, sessionIdFromKey, shellQuoteArg, stringArraysEqual, withCodexResumeCwdFlag,
+} from "./sessionRestoreHelpers.ts";
 import { CONFIG_DIR } from "./config.ts";
 import { ensureWorkspaceTrustForCommand } from "./codexTrust.ts";
 import { checkFolder, hasGarbledDisplayChars, resumeArgv, sanitizeDisplayText, withProgramPath } from "./create.ts";
 import { matchesPty, returnedShell } from "./agentPty.ts";
 import { HcAdapter, type HcTerminal } from "./hc.ts";
-import { IS_WINDOWS, programName } from "./platform.ts";
-import { argvSessionId } from "./sessionhint.ts";
+import { IS_WINDOWS } from "./platform.ts";
 import { TransientRecoveryRetry, isTransientModeAShellRace, rollbackPreSendModeAFailure, type PreparedLaunch as RawPreparedLaunch } from "./sessionRecoveryRetry.ts";
-import { base } from "./util.ts";
 import { readRestoreExtras, recoverySnapshot } from "./restoreListSnapshot.ts";
 import { boundedMap } from "./boundedMap.ts";
 import { adoptCrashCuts, continueAfterLaunch, normalizeTsMs, waitForWakeReady, type ContinueLaunch, type RestartContinueOptions } from "./restartContinue.ts";
+
+export {
+  buildFallbackResumeArgv, buildUnifloSearchQuery, extractSafeFlags, extractSessionIdFromArgv,
+  formatInPlaceResumeCommand, formatResumeShellCommand, hasPendingShellInput, hasPriorShellPrompts,
+  mergeSafeFlags, parseShellPromptLine, sessionIdFromKey, shellQuoteArg, withCodexResumeCwdFlag,
+};
 
 export const RESTORE_STATE_PATH = join(CONFIG_DIR, "agent-restore.json");
 
@@ -38,8 +55,8 @@ const UNIFLO_RECENT_WINDOW_MS = 48 * 60 * 60 * 1000;
 const SAME_SHELL_EXIT_GRACE_MS = 15_000;
 const RECENT_RESUME_LOCK_TTL_MS = 45_000;
 const HEARTBEAT_SAVE_MS = 30 * 60 * 1000;
-const SAVE_DEBOUNCE_MS = 4_000;
-const WORKING_SIDECAR_DEBOUNCE_MS = 1_500;
+const SAVE_DEBOUNCE_MS = REALTIME_SNAPSHOT_DEBOUNCE_MS;
+const WORKING_SIDECAR_DEBOUNCE_MS = REALTIME_SNAPSHOT_DEBOUNCE_MS;
 // Match the boot prompt check: include earlier command lines as well as the editable row.
 const SHELL_PROBE_LINES = 10;
 /** A short coordination wait can straddle shutdown. Keep each observed active session for three minutes. */
@@ -73,11 +90,6 @@ export type AutoResumeMode = "working_first" | "working_only";
 export type RecoveryTier = "working" | "background";
 const MAX_EMPTY_RECOVERY_RETRIES = 2;
 const BOOT_BUCKET_DRIFT_MINUTES = 5;
-
-/** Session IDs must start with an alphanumeric character (rejects flags like `--last` or `-r`). */
-const SAFE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{3,127}$/;
-const SAFE_FLAG_VALUE_RE = /^[A-Za-z0-9][A-Za-z0-9._:/@[\]-]{0,119}$/;
-const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 
 export const RESUMABLE_HARNESSES = new Set([
   "claude", "claude-code", "omp", "oh-my-pi", "pi", "codex", "antigravity", "agy",
@@ -127,9 +139,16 @@ export interface PersistedAgentEntry {
   spaceId?: string;
   tabId?: string;
   harness: string;
+  label?: string;
   title?: string;
+  lastTaskSummary?: string;
   model?: string;
   lastStatus?: AgentStatus;
+  activityState?: CrashAgentActivityState;
+  activeSwarm?: boolean;
+  swarmWorkersWorking?: number;
+  subagentsWorking?: number;
+  autoResumeEligible?: boolean;
   /** Override for crash evidence, grace-only recovery, or a successful launch pending the next live observation. */
   interruptedWorking?: boolean;
   /** Timestamp when this agent was last observed actively `working`, used to prioritize recovery order. */
@@ -137,6 +156,8 @@ export interface PersistedAgentEntry {
   /** Root Uniflo session key (never a transient subagent key). */
   sessionKey?: string;
   sessionId?: string;
+  conversationId?: string;
+  sourceBootId?: string;
   /** Last reset observed for this terminal, used to retire its old recovery target. */
   sessionClearedAt?: number;
   /** Sanitized launch flags preserved across restarts (e.g. Claude `--permission-mode`, `--model`). */
@@ -168,11 +189,15 @@ export interface RestoreStateFile {
   version: 1;
   /** Quantized OS boot minute epoch (`Math.round((now - uptime*1000) / 60_000)`). */
   bootBucket: number;
-  /** Immutable kernel boot UUID on Linux (`/proc/sys/kernel/random/boot_id`) when available. */
+  /** Immutable kernel boot UUID (macOS `kern.bootsessionuuid`, Linux `boot_id`, Windows boot epoch). */
   bootId?: string;
   updatedAt: number;
   entries: Record<string, PersistedAgentEntry>;
   dismissedRecentKeys?: string[];
+  /** Frozen prior-boot snapshot retained across empty-terminal startups until recovery completes. */
+  pendingCrashRecovery?: PendingCrashRecoverySnapshot<PersistedAgentEntry>;
+  /** Per-`(bootId, agentId)` durable wake & continuation ledger preventing duplicate resumes/loops. */
+  wakeLedger?: Record<string, CrashWakeLedgerRecord>;
 }
 
 export interface SessionRestorerDeps extends RestartContinueOptions {
@@ -183,6 +208,8 @@ export interface SessionRestorerDeps extends RestartContinueOptions {
   writable?: () => boolean;
   /** Defaults to `true` unless readOnly / config disables auto-resume. */
   autoResumeEnabled?: () => boolean;
+  /** Optional explicit post-crash auto-resume gate (defaults to `true`). */
+  autoResumeAfterCrash?: () => boolean;
   /** Policy for crash/reboot auto-resume (`"working_first"` default vs `"working_only"`). */
   autoResumeMode?: () => AutoResumeMode;
   /** Fired whenever auto-recovery quietly restores a previously non-working session so hostd suppresses attention popups. */
@@ -260,38 +287,12 @@ export function currentBootBucket(nowMs = Date.now(), uptimeSec = uptime()): num
   return Math.round((nowMs - Math.max(0, uptimeSec) * 1000) / 60_000);
 }
 
-let cachedKernelBootId: string | null | undefined;
-
 /**
- * Reads an immutable per-boot kernel UUID (cached once per process, zero clock drift):
- * - Linux: `/proc/sys/kernel/random/boot_id`
- * - macOS: `sysctl -n kern.bootsessionuuid` (prevents missed reboot detection when rebooting twice within 5 minutes!)
+ * Reads an immutable per-boot OS identifier (cached once per process):
+ * macOS `kern.bootsessionuuid`, Linux `/proc/sys/kernel/random/boot_id`, Windows boot epoch.
  */
 export function currentBootId(): string | undefined {
-  if (cachedKernelBootId !== undefined) return cachedKernelBootId ?? undefined;
-  if (process.platform === "linux") {
-    try {
-      const id = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
-      cachedKernelBootId = id || null;
-    } catch {
-      cachedKernelBootId = null;
-    }
-    return cachedKernelBootId ?? undefined;
-  }
-  if (process.platform === "darwin") {
-    try {
-      const id = execFileSync("/usr/sbin/sysctl", ["-n", "kern.bootsessionuuid"], {
-        encoding: "utf8",
-        timeout: 1_500,
-      }).trim();
-      cachedKernelBootId = id || null;
-    } catch {
-      cachedKernelBootId = null;
-    }
-    return cachedKernelBootId ?? undefined;
-  }
-  cachedKernelBootId = null;
-  return undefined;
+  return resolveSystemBootId();
 }
 
 /**
@@ -342,9 +343,9 @@ export function canonicalSessionIdentity(
   return canon ? `${canon}:${sid}` : undefined;
 }
 
-/** Synchronous atomic write without blocking `fsyncSync` (used only by explicit shutdown/test flushes). */
+/** Crash-durable synchronous atomic write with `fsyncSync` for critical receipts & shutdown flushes. */
 function writeAtomicFileSync(targetPath: string, content: string): void {
-  writeAtomicFileSyncNoFsync(targetPath, content);
+  writeAtomicFileWithFsyncSync(targetPath, content);
 }
 
 /** Returns true only for known AI agent harnesses or Uniflo-tracked sessions (excludes vim/ssh/npm/etc.). */
@@ -353,399 +354,20 @@ export function isTrackableAgent(agent: Agent): boolean {
   return isTrackableHarnessName(agent.harness);
 }
 
-/** Extracts safe, strictly allowlisted runtime flags from a running agent's foreground argv. */
-export function extractSafeFlags(harness: string, fgArgv?: readonly string[]): string[] {
-  if (!fgArgv || fgArgv.length < 2) return [];
-  const h = harness.toLowerCase();
-  if (h !== "claude" && h !== "claude-code") return [];
-  const out: string[] = [];
-  for (let i = 1; i < fgArgv.length; i += 1) {
-    const a = fgArgv[i]!;
-    if (a === "--dangerously-skip-permissions") {
-      if (!out.includes(a)) out.push(a);
-      continue;
-    }
-    if (a === "--permission-mode" || a === "--model") {
-      const next = fgArgv[i + 1];
-      if (next && SAFE_FLAG_VALUE_RE.test(next) && !next.startsWith("-")) {
-        out.push(a, next);
-        i += 1;
-      }
-      continue;
-    }
-    if (a.startsWith("--permission-mode=") || a.startsWith("--model=")) {
-      const eq = a.indexOf("=");
-      const key = a.slice(0, eq);
-      const val = a.slice(eq + 1);
-      if (SAFE_FLAG_VALUE_RE.test(val)) {
-        out.push(key, val);
-      }
-    }
-  }
-  return out;
-}
-
-/** Extracts a session ID directly from a foreground agent's argv as a Uniflo-independent fallback. */
-export function extractSessionIdFromArgv(fgArgv?: readonly string[]): string | undefined {
-  if (!fgArgv || fgArgv.length < 2) return undefined;
-  const id = argvSessionId(fgArgv, canonicalUnifloHarnessId(fgArgv[0]));
-  if (id && SAFE_SESSION_ID_RE.test(id)) return id;
-  for (let i = 1; i < fgArgv.length; i += 1) {
-    const a = fgArgv[i]!;
-    if (a === "--") break;
-    if (a === "--resume" || a === "--resume-id" || a === "-r" || a === "--session" || a === "--conversation") {
-      const next = fgArgv[i + 1];
-      if (next && SAFE_SESSION_ID_RE.test(next)) return next;
-    }
-    for (const prefix of ["--resume=", "--resume-id=", "--session=", "--conversation="]) {
-      if (a.startsWith(prefix)) {
-        const val = a.slice(prefix.length);
-        if (SAFE_SESSION_ID_RE.test(val)) return val;
-      }
-    }
-    if (a === "resume" && (i === 1 || (i === 3 && fgArgv[1] === "-c" && fgArgv[2] === "tui.resume_cwd=current"))) {
-      const next = fgArgv[i + 1];
-      if (next && SAFE_SESSION_ID_RE.test(next)) return next;
-    }
-  }
-  return undefined;
-}
-
-/** Extracts the raw session ID portion from a Uniflo key like `"claude:<uuid>"` or `"antigravity:<uuid>"`. */
-export function sessionIdFromKey(sessionKey?: string): string | undefined {
-  if (!sessionKey) return undefined;
-  const colon = sessionKey.indexOf(":");
-  const raw = colon >= 0 ? sessionKey.slice(colon + 1).trim() : sessionKey.trim();
-  return SAFE_SESSION_ID_RE.test(raw) ? raw : undefined;
-}
-
-/** Builds a fallback validated resume argv when Uniflo is unavailable or did not return one. */
-export function buildFallbackResumeArgv(
-  entry: Pick<PersistedAgentEntry, "harness" | "sessionId" | "sessionKey" | "safeFlags">,
-): string[] | null {
-  const sid = entry.sessionId ?? sessionIdFromKey(entry.sessionKey);
-  if (!sid || !SAFE_SESSION_ID_RE.test(sid)) return null;
-  const h = canonicalUnifloHarnessId(entry.harness) ?? entry.harness.toLowerCase();
-  if (h === "claude") {
-    return ["claude", ...(entry.safeFlags ?? []), "--resume", sid];
-  }
-  if (h === "omp") {
-    return ["omp", "--resume", sid];
-  }
-  if (h === "pi") {
-    return ["pi", "--session", sid];
-  }
-  if (h === "codex") {
-    return ["codex", "resume", sid];
-  }
-  if (h === "antigravity") {
-    return ["agy", `--conversation=${sid}`];
-  }
-  if (h === "opencode") {
-    return ["opencode", "--session", sid];
-  }
-  if (h === "kilo") {
-    return ["kilo", "--session", sid];
-  }
-  if (h === "deveco") {
-    return ["deveco", "--session", sid];
-  }
-  if (h === "gemini") {
-    return ["gemini", "--resume", sid];
-  }
-  if (h === "minimax") {
-    return ["mcode", "--session", sid];
-  }
-  if (h === "mimocode") {
-    return ["mimo", "--session", sid];
-  }
-  if (h === "qoder") {
-    return ["qodercli", "--resume", sid];
-  }
-  if (h === "qwen") {
-    return ["qwen", "--resume", sid];
-  }
-  if (h === "workbuddy") {
-    return ["workbuddy", "--resume", sid];
-  }
-  if (h === "codebuddy") {
-    return ["codebuddy", "--resume", sid];
-  }
-  if (h === "hermes") {
-    return ["hermes", "--resume", sid];
-  }
-  if (h === "factory") {
-    return ["droid", "--resume", sid];
-  }
-  if (h === "cursor") {
-    return ["cursor-agent", "--resume", sid];
-  }
-  if (h === "grok") {
-    return ["grok", "--resume", sid];
-  }
-  if (h === "kimi") {
-    return ["kimi", "--session", sid];
-  }
-  if (h === "prime") {
-    return ["prime", "--resume", sid];
-  }
-  if (h === "dsh") {
-    return ["dsh", "tui", "--resume", sid];
-  }
-  if (h === "kiro") {
-    return ["kiro-cli", "--resume-id", sid];
-  }
-  return null;
-}
-
 /**
- * Prepends Codex's `-c tui.resume_cwd=current` config override on resume so Codex never stalls on an
- * interactive folder-mismatch confirmation prompt when resuming in a moved/current directory.
- */
-export function withCodexResumeCwdFlag(argv: string[]): string[] {
-  if (argv.length < 2) return argv;
-  const prog = programName(base(argv[0]!)).toLowerCase();
-  if (prog !== "codex") return argv;
-  if (!argv.slice(1).includes("resume")) return argv;
-  if (argv.some((a) => a.includes("tui.resume_cwd="))) return argv;
-  return [argv[0]!, "-c", "tui.resume_cwd=current", ...argv.slice(1)];
-}
-
-/** Merges preserved safe flags (e.g. Claude `--permission-mode`) into a Uniflo-provided resume argv without duplicates. */
-export function mergeSafeFlags(argv: string[], safeFlags?: readonly string[]): string[] {
-  if (!safeFlags?.length || argv.length === 0) return argv;
-  const prog = programName(base(argv[0]!)).toLowerCase();
-  if (prog !== "claude") return argv;
-  const existing = new Set<string>();
-  for (const a of argv.slice(1)) {
-    const eq = a.indexOf("=");
-    existing.add(eq >= 0 ? a.slice(0, eq) : a);
-  }
-  const extra: string[] = [];
-  for (let i = 0; i < safeFlags.length; i += 1) {
-    const flag = safeFlags[i]!;
-    if (flag === "--dangerously-skip-permissions") {
-      if (!existing.has(flag)) extra.push(flag);
-    } else if (flag === "--permission-mode" || flag === "--model") {
-      const val = safeFlags[i + 1];
-      i += 1;
-      if (val && !existing.has(flag)) extra.push(flag, val);
-    }
-  }
-  return extra.length ? [argv[0]!, ...extra, ...argv.slice(1)] : argv;
-}
-
-/** Quotes a single shell argument safely for POSIX sh/zsh/bash or PowerShell on Windows. */
-export function shellQuoteArg(arg: string, isWin = IS_WINDOWS): string {
-  if (/^[A-Za-z0-9._/:@=-]+$/.test(arg)) return arg;
-  if (isWin) return `'${arg.replace(/'/g, "''")}'`;
-  return `'${arg.replace(/'/g, "'\\''")}'`;
-}
-
-/** Formats a safe one-line command to send into a revived bare shell terminal. */
-export function formatResumeShellCommand(argv: string[], cwd?: string, isWin = IS_WINDOWS, shell?: string): string {
-  if (isWin && shell === "cmd") {
-    // cmd uses double quotes and expands %variables% even inside them.
-    const quote = (word: string) => {
-      if (/[\0\r\n"%!]/.test(word)) throw new Error("cmd 无法安全传递这些恢复参数");
-      return `"${word}"`;
-    };
-    return `${cwd ? `cd /d ${quote(cwd)} && ` : ""}${argv.map(quote).join(" ")}`;
-  }
-  const quoted = argv.map((a) => shellQuoteArg(a, isWin));
-  if (isWin) {
-    const runPart = `& ${quoted[0]} ${quoted.slice(1).join(" ")}`.trim();
-    if (cwd) return `Set-Location -LiteralPath ${shellQuoteArg(cwd, true)} -ErrorAction Stop; ${runPart}`;
-    return runPart;
-  }
-  const cmdPart = quoted.join(" ");
-  if (cwd) return `cd ${shellQuoteArg(cwd, false)} && ${cmdPart}`;
-  return cmdPart;
-}
-
-/**
- * Formats an in-place shell resume command while avoiding interactive version-manager `chpwd` prompts
- * (e.g. `fnm --use-on-cd` asking `Do you want to install it? [y/N]:` and blocking recovery forever):
- * - Omits `cd` completely when the revived terminal is already sitting in `targetCwd`.
- * - Uses `cd -q` in zsh when directory change is required so `chpwd` hooks do not prompt interactively.
- */
-export function formatInPlaceResumeCommand(
-  argv: string[],
-  targetCwd: string | null | undefined,
-  terminalCwd: string | null | undefined,
-  isWin = IS_WINDOWS,
-  shell?: string,
-): string {
-  const cleanTarget = targetCwd ?? undefined;
-  const cleanTerm = terminalCwd ?? undefined;
-  const normTarget = normalizePathForMatch(cleanTarget);
-  const normTerm = normalizePathForMatch(cleanTerm);
-  const effectiveCwd = normTarget && normTerm && normTarget === normTerm ? undefined : cleanTarget;
-  if (!isWin && effectiveCwd && shell === "zsh") {
-    const cmdPart = argv.map((a) => shellQuoteArg(a, false)).join(" ");
-    return `cd -q ${shellQuoteArg(effectiveCwd, false)} && ${cmdPart}`;
-  }
-  return formatResumeShellCommand(argv, effectiveCwd, isWin, shell);
-}
-
-/**
- * Sorts recovery candidates so previously-running (`working`) sessions ALWAYS recover first,
- * ordered by most-recent working activity and lastSeenAt, ahead of idle/done background sessions.
+ * Sorts recovery candidates so previously-running (`working` / `swarm` / `waiting` / `autoResumeEligible`)
+ * sessions ALWAYS recover first, ordered by most-recent working activity and lastSeenAt.
  */
 export function sortEntriesForRecovery(entries: readonly PersistedAgentEntry[]): PersistedAgentEntry[] {
   return [...entries].sort((a, b) => {
-    const aWorking = a.lastStatus === "working" ? 1 : 0;
-    const bWorking = b.lastStatus === "working" ? 1 : 0;
+    const aWorking = a.lastStatus === "working" || a.activeSwarm || a.autoResumeEligible ? 1 : 0;
+    const bWorking = b.lastStatus === "working" || b.activeSwarm || b.autoResumeEligible ? 1 : 0;
     if (aWorking !== bWorking) return bWorking - aWorking;
     const aWorkAt = a.lastWorkingAt ?? 0;
     const bWorkAt = b.lastWorkingAt ?? 0;
     if (aWorkAt !== bWorkAt) return bWorkAt - aWorkAt;
     return (b.lastSeenAt || 0) - (a.lastSeenAt || 0);
   });
-}
-
-/** Parses a single shell line (ANSI & RPROMPT stripped) to extract prompt match & any text after the prompt. */
-export function parseShellPromptLine(rawLine: string, includeRight = false): { isPrompt: boolean; trailing: string } {
-  const clean = rawLine.replace(ANSI_ESCAPE_RE, "").trimEnd();
-  if (!clean.trim()) return { isPrompt: false, trailing: "" };
-  // Strip right-aligned RPROMPT segments separated from the left prompt by >= 4 spaces.
-  const main = (includeRight ? clean : clean.replace(/\s{4,}\S.*$/, "")).trim();
-  if (!main) return { isPrompt: false, trailing: "" };
-
-  // 1. Oh-My-Zsh leading arrow (`➜  dir git:(main) ✗ [cmd]`).
-  const omz = /^➜\s+\S+(?:\s+git:\([^)]+\)(?:\s+[✗✔*+?!]+)?)?(?:\s+(.*))?$/u.exec(main);
-  if (omz) {
-    return { isPrompt: true, trailing: (omz[1] ?? "").trim() };
-  }
-
-  // 2. PowerShell / cmd (`PS C:\Users\dev> [cmd]` or `C:\Users\dev> [cmd]`).
-  const winPrompt = /^(?:PS\s+)?[A-Za-z]:\\[^>]*>\s*(.*)$/.exec(main);
-  if (winPrompt) {
-    return { isPrompt: true, trailing: (winPrompt[1] ?? "").trim() };
-  }
-
-  // 3. Dedicated prompt glyphs (`❯`, `›`, `λ`, and Nerd Font arrows `` U+F432 / `` U+F105 / `` U+F054)
-  // or classic shell prompts (`$`, `%`, `#`, `>`).
-  // Reject prose/status lines like `Battery: 85% [Discharging]`, `# Notes`, or bare `> ` input boxes.
-  const glyphPrompt = /^(?:[^❯›λ\uf432\uf105\uf054]*?)[❯›λ\uf432\uf105\uf054](?:\s+(.*))?$/u.exec(main);
-  if (glyphPrompt) {
-    return { isPrompt: true, trailing: (glyphPrompt[1] ?? "").trim() };
-  }
-  const pctPrompt = /^(?:[^%]*?(?:^|[\s~)\]/a-zA-Z_-]))%(?:\s+(.*))?$/u.exec(main);
-  if (pctPrompt) {
-    return { isPrompt: true, trailing: (pctPrompt[1] ?? "").trim() };
-  }
-  const dollarPrompt = /^(?:[^$]*?(?:^|[\s~)\]/a-zA-Z0-9_-]))\$(?:\s+(.*))?$/u.exec(main);
-  if (dollarPrompt) {
-    return { isPrompt: true, trailing: (dollarPrompt[1] ?? "").trim() };
-  }
-  const rootPrompt = /^[^\s#]+@[^\s#]+[^#]*#(?:\s+(.*))?$/u.exec(main);
-  if (rootPrompt) {
-    return { isPrompt: true, trailing: (rootPrompt[1] ?? "").trim() };
-  }
-  const fishPrompt = /^(?:[^\s>]+@[^\s>]+[^>]*)>(?:\s+(.*))?$/u.exec(main);
-  if (fishPrompt) {
-    return { isPrompt: true, trailing: (fishPrompt[1] ?? "").trim() };
-  }
-
-  return { isPrompt: false, trailing: "" };
-}
-
-/**
- * True when the last non-empty terminal line looks like a shell prompt with unsent typed user input.
- * Supports bash, zsh, Oh-My-Zsh (`➜  dir git:(main) ✗`), Starship/P10k (`❯`), PowerShell, and RPROMPT.
- */
-export function hasPendingShellInput(screenText: string): boolean {
-  const lines = screenText
-    .replace(/\r\n?/g, "\n")
-    .split("\n")
-    .map((l) => l.trimEnd())
-    .filter((l) => l.replace(ANSI_ESCAPE_RE, "").trim().length > 0);
-  if (lines.length === 0) return false;
-  const parsed = parseShellPromptLine(lines[lines.length - 1]!);
-  return parsed.isPrompt && parsed.trailing.length > 0;
-}
-
-/**
- * True when the visible terminal tail already shows >= 2 shell prompt lines, indicating the user
- * already ran commands in this revived bare shell (so Mode A auto-resume must not inject into it).
- */
-export function hasPriorShellPrompts(screenText: string): boolean {
-  const lines = screenText
-    .replace(/\r\n?/g, "\n")
-    .split("\n")
-    .map((l) => l.trimEnd())
-    .filter((l) => l.replace(ANSI_ESCAPE_RE, "").trim().length > 0);
-  let promptLines = 0;
-  for (const line of lines) {
-    const parsed = parseShellPromptLine(line);
-    if (parsed.isPrompt) {
-      promptLines += 1;
-      if (promptLines >= 2) return true;
-    }
-  }
-  return false;
-}
-
-function parseWhereParts(where?: string): { spaceName?: string; tabName?: string } {
-  if (!where) return {};
-  const idx = where.indexOf(" / ");
-  if (idx < 0) return { spaceName: where.trim() || undefined };
-  return {
-    spaceName: where.slice(0, idx).trim() || undefined,
-    tabName: where.slice(idx + 3).trim() || undefined,
-  };
-}
-
-function stringArraysEqual(a?: readonly string[], b?: readonly string[]): boolean {
-  if (a === b) return true;
-  if (!a || !b || a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
-
-function normalizePathForMatch(raw?: string): string {
-  if (!raw) return "";
-  let p = raw.trim().replace(/\\/g, "/");
-  if (!p) return "";
-  if (p === "~" || p.startsWith("~/")) {
-    const h = homedir().replace(/\\/g, "/").replace(/\/+$/, "");
-    p = p === "~" ? h : `${h}${p.slice(1)}`;
-  }
-  if (p.length > 1) p = p.replace(/\/+$/, "");
-  return IS_WINDOWS ? p.toLowerCase() : p;
-}
-
-function matchesCwdFilter(itemCwd: string | undefined, filterNorm: string): boolean {
-  if (!filterNorm) return true;
-  const norm = normalizePathForMatch(itemCwd);
-  if (!norm) return false;
-  return norm === filterNorm || norm.startsWith(`${filterNorm}/`);
-}
-
-export function buildUnifloSearchQuery(query?: string, harnessCanonical?: string, cwdNorm?: string): string {
-  const parts: string[] = ["is:root"];
-  if (harnessCanonical) parts.push(`h:${harnessCanonical}`);
-  if (cwdNorm) {
-    // Pass `cwd:<path>` natively to Uniflo when path contains no whitespace/quotes so deep repo history surfaces
-    // even past the top global sessions; fall back to safe basename when path contains spaces. Exact matching
-    // is always re-verified locally by `matchesCwdFilter`.
-    const cleanCwd = cwdNorm.trim();
-    if (cleanCwd && !/[\s"'`<>]/.test(cleanCwd)) {
-      parts.push(`cwd:${cleanCwd}`);
-    } else if (cleanCwd) {
-      const seg = cleanCwd.split("/").filter(Boolean).pop() ?? "";
-      if (seg && !/[\s"'`<>]/.test(seg)) parts.push(`cwd:${seg}`);
-    }
-  }
-  if (query) {
-    // Prevent viewer queries from smuggling `parent:` subagent queries.
-    const safe = query.replace(/(^|\s)parent:\S*/gi, " ").replace(/\s+/g, " ").trim().slice(0, 200);
-    if (safe) parts.push(safe);
-  }
-  return parts.join(" ");
 }
 
 /** Returns true iff `deadT` is a finished terminal killed by a host/daemon restart rather than user exit. */
@@ -786,9 +408,11 @@ function isCrashKilledFinishedTerminal(
 export class AgentSessionRestorer {
   private deps: SessionRestorerDeps;
   private statePath: string;
-  private readonly stateWriter: SingleFlightAtomicFileWriter;
-  private readonly sidecarWriter: SingleFlightAtomicFileWriter;
+  private readonly stateWriter: DurableSnapshotWriter;
+  private readonly sidecarWriter: DurableSnapshotWriter;
   private state: RestoreStateFile;
+  private pendingCrashRecovery: PendingCrashRecoverySnapshot<PersistedAgentEntry> | undefined;
+  private wakeLedger: Record<string, CrashWakeLedgerRecord> = {};
   private previousBootBucket: number | null = null;
   private previousBootId: string | undefined = undefined;
   private previousStateSavedAt = 0;
@@ -841,8 +465,8 @@ export class AgentSessionRestorer {
   constructor(deps: SessionRestorerDeps) {
     this.deps = deps;
     this.statePath = deps.statePath ?? RESTORE_STATE_PATH;
-    this.stateWriter = new SingleFlightAtomicFileWriter(this.statePath);
-    this.sidecarWriter = new SingleFlightAtomicFileWriter(this.workingSidecarPath());
+    this.stateWriter = new DurableSnapshotWriter(this.statePath);
+    this.sidecarWriter = new DurableSnapshotWriter(this.workingSidecarPath());
     const now = this.now();
     const curBoot = this.bootBucket();
     const curBootId = this.bootId();
@@ -850,22 +474,29 @@ export class AgentSessionRestorer {
     const loaded = this.loadState();
     if (loaded) {
       this.dismissedRecentKeys = new Set(loaded.dismissedRecentKeys);
-      this.previousBootBucket = loaded.bootBucket;
-      this.previousBootId = loaded.bootId;
+      this.wakeLedger = loaded.wakeLedger ? { ...loaded.wakeLedger } : {};
+      this.pendingCrashRecovery = loaded.pendingCrashRecovery;
+      this.previousBootBucket = loaded.pendingCrashRecovery?.sourceBootBucket ?? loaded.bootBucket;
+      this.previousBootId = loaded.pendingCrashRecovery?.sourceBootId ?? loaded.bootId;
       this.previousStateSavedAt = loaded.updatedAt || 0;
       this.lastDiskWriteAt = loaded.updatedAt || now;
+      const mergedEntries: Record<string, PersistedAgentEntry> = { ...(loaded.pendingCrashRecovery?.entries ?? {}), ...loaded.entries };
       this.state = {
         version: 1,
         bootBucket: curBoot,
         ...(curBootId ? { bootId: curBootId } : {}),
         updatedAt: loaded.updatedAt || now,
-        entries: { ...loaded.entries },
+        entries: mergedEntries,
       };
       this.pruneStale(now);
       const rebooted = this.hasRebooted();
       const boot = this.bootKey();
+      const priorBootKey = this.previousBootId ?? String(this.previousBootBucket ?? loaded.bootBucket);
       for (const [addr, entry] of Object.entries(this.state.entries)) {
-        if (rebooted) entry.shellBootKey ??= loaded.bootId ?? String(loaded.bootBucket);
+        if (rebooted) {
+          entry.shellBootKey ??= priorBootKey;
+          entry.sourceBootId ??= priorBootKey;
+        }
         // Migrate old PID-only records while the original file's boot is still known.
         if (entry.observedBareShellPid !== undefined) {
           if (entry.observedBareShellBootKey ? entry.observedBareShellBootKey !== boot : rebooted) {
@@ -874,9 +505,19 @@ export class AgentSessionRestorer {
             delete entry.passiveBareShell;
           } else entry.observedBareShellBootKey = boot;
         }
-        if (entry.lastStatus === "working" && entry.exitedToShellAt == null) {
+        if (isAutoResumePriorityEntry(entry, this.bootWorkingAddrs)) {
           this.bootWorkingAddrs.add(addr);
         }
+      }
+      if (rebooted && Object.keys(this.state.entries).length > 0 && !this.pendingCrashRecovery) {
+        this.pendingCrashRecovery = {
+          sourceBootId: priorBootKey,
+          sourceBootBucket: this.previousBootBucket ?? loaded.bootBucket,
+          capturedAt: loaded.updatedAt || now,
+          frozenAt: now,
+          reason: "unconsumed_prior_boot",
+          entries: { ...this.state.entries },
+        };
       }
       this.lastSavedSig = this.computeEntriesSig();
     } else {
@@ -1004,97 +645,61 @@ export class AgentSessionRestorer {
     }
   }
 
-  private readWorkingSidecar(): {
-    updatedAt: number;
-    working: Record<string, number>;
-    recentWorking?: { capturedAt: number; working: Record<string, number> };
-  } | null {
-    try {
-      const p = this.workingSidecarPath();
-      if (!existsSync(p)) return null;
-      const raw = JSON.parse(readFileSync(p, "utf8")) as {
-        updatedAt?: unknown;
-        working?: unknown;
-        recentWorking?: { capturedAt?: unknown; working?: unknown };
-      };
-      if (!raw || typeof raw !== "object" || !raw.working || typeof raw.working !== "object" || Array.isArray(raw.working)) {
-        return null;
-      }
-      const parseMap = (obj: unknown): Record<string, number> => {
-        const out: Record<string, number> = {};
-        if (!obj || typeof obj !== "object" || Array.isArray(obj)) return out;
-        for (const [addr, ts] of Object.entries(obj as Record<string, unknown>)) {
-          if (addr && typeof ts === "number" && Number.isFinite(ts) && ts > 0) {
-            out[addr] = ts;
-          }
-        }
-        return out;
-      };
-      const working = parseMap(raw.working);
-      let recentWorking: { capturedAt: number; working: Record<string, number> } | undefined;
-      if (
-        raw.recentWorking &&
-        typeof raw.recentWorking === "object" &&
-        typeof raw.recentWorking.capturedAt === "number" &&
-        Number.isFinite(raw.recentWorking.capturedAt)
-      ) {
-        const rw = parseMap(raw.recentWorking.working);
-        if (Object.keys(rw).length > 0) {
-          recentWorking = { capturedAt: raw.recentWorking.capturedAt, working: rw };
-        }
-      }
-      return {
-        updatedAt: typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) ? raw.updatedAt : 0,
-        working,
-        ...(recentWorking ? { recentWorking } : {}),
-      };
-    } catch {
-      return null;
-    }
-  }
-
-  private flushWorkingSidecar(force = false): void {
-    if (this.workingSidecarTimer) {
-      clearTimeout(this.workingSidecarTimer);
-      this.workingSidecarTimer = null;
-    }
-    const now = this.now();
+  private buildWorkingSidecarPayload(now: number) {
     const working: Record<string, number> = {};
     const recent: Record<string, number> = {};
+    const activity: NonNullable<ReturnType<typeof readWorkingSidecarWithBackup>>["activity"] = {};
     for (const [addr, e] of Object.entries(this.state.entries)) {
       if (e.exitedToShellAt != null) continue;
-      if (e.lastStatus === "working" || (e.lastStatus === "blocked" && e.lastWorkingAt !== undefined)) working[addr] = e.lastWorkingAt ?? e.lastSeenAt ?? now;
+      const active = e.lastStatus === "working" || e.activeSwarm === true || e.activityState === "swarm" ||
+        e.activityState === "waiting" || (e.lastStatus === "blocked" && e.lastWorkingAt !== undefined);
+      if (active) working[addr] = e.lastWorkingAt ?? e.lastSeenAt ?? now;
       else if (e.lastWorkingAt && now >= e.lastWorkingAt && now - e.lastWorkingAt <= SHUTDOWN_TEARDOWN_WORKING_GRACE_MS) {
         recent[addr] = e.lastWorkingAt;
       }
+      if (e.activityState && (e.activityState !== "idle" || e.lastTaskSummary)) {
+        activity[addr] = {
+          activityState: e.activityState,
+          ...(e.activeSwarm ? { activeSwarm: true } : {}),
+          ...(e.swarmWorkersWorking ? { swarmWorkersWorking: e.swarmWorkersWorking } : {}),
+          ...(e.subagentsWorking ? { subagentsWorking: e.subagentsWorking } : {}),
+          ...(e.autoResumeEligible !== undefined ? { autoResumeEligible: e.autoResumeEligible } : {}),
+          ...(e.lastTaskSummary ? { lastTaskSummary: e.lastTaskSummary } : {}),
+          updatedAt: e.lastSeenAt || now,
+        };
+      }
     }
-    // Debounce membership changes, but retain the individual time of each working -> idle edge.
-    const sig = JSON.stringify([Object.keys(working).sort(), recent]);
-    const writerBusy = this.sidecarWriter.isBusy();
-    if (!force && !writerBusy && sig === this.lastWorkingSidecarSig) return;
+    const sig = JSON.stringify([Object.keys(working).sort(), recent, activity]);
+    const payload = `${JSON.stringify({
+      version: 1,
+      bootId: this.bootKey(),
+      updatedAt: now,
+      working,
+      recentWorking: { capturedAt: now, working: recent },
+      ...(Object.keys(activity).length ? { activity } : {}),
+    })}\n`;
+    return { sig, payload, isEmpty: Object.keys(working).length === 0 && Object.keys(recent).length === 0 };
+  }
+
+  private flushWorkingSidecar(force = false): void {
+    if (this.workingSidecarTimer) { clearTimeout(this.workingSidecarTimer); this.workingSidecarTimer = null; }
+    const { sig, payload, isEmpty } = this.buildWorkingSidecarPayload(this.now());
+    if (isEmpty && this.pendingCrashRecovery && Object.keys(this.pendingCrashRecovery.entries).length > 0) return;
+    if (!force && !this.sidecarWriter.isBusy() && sig === this.lastWorkingSidecarSig) return;
     this.sidecarWriter.bumpGeneration();
     try {
-      writeAtomicFileSync(this.workingSidecarPath(), `${JSON.stringify({ version: 1, updatedAt: now, working, recentWorking: { capturedAt: now, working: recent } })}\n`);
+      writeAtomicFileSync(this.workingSidecarPath(), payload);
+      try { writeAtomicFileSync(`${this.workingSidecarPath()}.bak`, payload); } catch {}
       this.lastWorkingSidecarSig = sig;
-    } catch {
-      // Best-effort priority hint; never fail hostd on transient disk error.
-    }
+    } catch { /* Best-effort priority hint; never fail hostd on transient disk error. */ }
   }
 
   private flushWorkingSidecarAsync(): void {
     if (this.workingSidecarTimer) { clearTimeout(this.workingSidecarTimer); this.workingSidecarTimer = null; }
-    const now = this.now();
-    const working: Record<string, number> = {};
-    const recent: Record<string, number> = {};
-    for (const [addr, e] of Object.entries(this.state.entries)) {
-      if (e.exitedToShellAt != null) continue;
-      if (e.lastStatus === "working" || (e.lastStatus === "blocked" && e.lastWorkingAt !== undefined)) working[addr] = e.lastWorkingAt ?? e.lastSeenAt ?? now;
-      else if (e.lastWorkingAt && now >= e.lastWorkingAt && now - e.lastWorkingAt <= SHUTDOWN_TEARDOWN_WORKING_GRACE_MS) recent[addr] = e.lastWorkingAt;
-    }
-    const sig = JSON.stringify([Object.keys(working).sort(), recent]);
+    const { sig, payload, isEmpty } = this.buildWorkingSidecarPayload(this.now());
+    if (isEmpty && this.pendingCrashRecovery && Object.keys(this.pendingCrashRecovery.entries).length > 0) return;
     if (!this.sidecarWriter.isBusy() && sig === this.lastWorkingSidecarSig) return;
-    const payload = `${JSON.stringify({ version: 1, updatedAt: now, working, recentWorking: { capturedAt: now, working: recent } })}\n`;
-    void this.sidecarWriter.enqueue({ content: payload }).then((outcome) => {
+    void this.sidecarWriter.enqueue({ content: payload, backupPath: `${this.workingSidecarPath()}.bak` }).then((outcome) => {
       if (outcome.committed) this.lastWorkingSidecarSig = sig;
     });
   }
@@ -1106,6 +711,26 @@ export class AgentSessionRestorer {
     this.workingSidecarTimer.unref?.();
   }
 
+  private cleanPersistedEntries(rawEntries: unknown): Record<string, PersistedAgentEntry> {
+    const cleanEntries: Record<string, PersistedAgentEntry> = {};
+    if (!rawEntries || typeof rawEntries !== "object" || Array.isArray(rawEntries)) return cleanEntries;
+    for (const [addr, val] of Object.entries(rawEntries as Record<string, unknown>)) {
+      if (!addr || !val || typeof val !== "object" || Array.isArray(val)) continue;
+      const e = val as Partial<PersistedAgentEntry>;
+      if (typeof e.harness !== "string" || !e.harness.trim()) continue;
+      if ((e.sessionKey !== undefined && typeof e.sessionKey !== "string") ||
+          (e.sessionId !== undefined && typeof e.sessionId !== "string")) continue;
+      const lastSeenAt = typeof e.lastSeenAt === "number" && Number.isFinite(e.lastSeenAt) ? e.lastSeenAt : 0;
+      cleanEntries[addr] = {
+        ...(e as PersistedAgentEntry),
+        address: typeof e.address === "string" && e.address.trim() ? e.address.trim() : addr,
+        harness: e.harness.trim(),
+        lastSeenAt,
+      };
+    }
+    return cleanEntries;
+  }
+
   private readStateFile(path: string): RestoreStateFile | null {
     try {
       if (!existsSync(path)) return null;
@@ -1115,21 +740,9 @@ export class AgentSessionRestorer {
       if (!raw || typeof raw !== "object" || !raw.entries || typeof raw.entries !== "object" || Array.isArray(raw.entries)) {
         return null;
       }
-      const cleanEntries: Record<string, PersistedAgentEntry> = {};
-      for (const [addr, val] of Object.entries(raw.entries as Record<string, unknown>)) {
-        if (!addr || !val || typeof val !== "object" || Array.isArray(val)) continue;
-        const e = val as Partial<PersistedAgentEntry>;
-        if (typeof e.harness !== "string" || !e.harness.trim()) continue;
-        if ((e.sessionKey !== undefined && typeof e.sessionKey !== "string") ||
-            (e.sessionId !== undefined && typeof e.sessionId !== "string")) continue;
-        const lastSeenAt = typeof e.lastSeenAt === "number" && Number.isFinite(e.lastSeenAt) ? e.lastSeenAt : 0;
-        cleanEntries[addr] = {
-          ...(e as PersistedAgentEntry),
-          address: typeof e.address === "string" && e.address.trim() ? e.address.trim() : addr,
-          harness: e.harness.trim(),
-          lastSeenAt,
-        };
-      }
+      const cleanEntries = this.cleanPersistedEntries(raw.entries);
+      const pendingCrashRecovery = normalizePendingCrashRecovery(raw.pendingCrashRecovery, (x) => this.cleanPersistedEntries(x));
+      const wakeLedger = normalizeWakeLedger(raw.wakeLedger);
       const bootBucket =
         typeof raw.bootBucket === "number" && Number.isFinite(raw.bootBucket) ? raw.bootBucket : this.bootBucket();
       return {
@@ -1138,6 +751,8 @@ export class AgentSessionRestorer {
         ...(typeof raw.bootId === "string" && raw.bootId.trim() ? { bootId: raw.bootId.trim() } : {}),
         updatedAt: typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt) ? raw.updatedAt : this.now(),
         entries: cleanEntries,
+        ...(pendingCrashRecovery ? { pendingCrashRecovery } : {}),
+        ...(Object.keys(wakeLedger).length ? { wakeLedger } : {}),
         ...(Array.isArray(raw.dismissedRecentKeys) ? { dismissedRecentKeys: raw.dismissedRecentKeys
           .filter((key): key is string => typeof key === "string" && !!key && key.length <= MAX_RESTORE_ID_LENGTH)
           .slice(-MAX_DISMISSED_RECENT) } : {}),
@@ -1148,36 +763,40 @@ export class AgentSessionRestorer {
   }
 
   private loadState(): RestoreStateFile | null {
-    const loaded = this.readStateFile(this.statePath) ?? (() => {
-      const bak = this.readStateFile(this.backupPath());
-      if (bak) {
-        this.deps.log("warn", "agent-restore primary state missing or corrupt; recovered from .bak backup", {
-          entries: Object.keys(bak.entries).length,
-        });
-      }
-      return bak;
-    })();
+    const readRes = readSnapshotWithBackupFallback(this.statePath, this.backupPath(), (p) => this.readStateFile(p));
+    if (readRes.source === "backup" && readRes.data) {
+      this.deps.log("warn", "agent-restore primary state missing or corrupt; recovered from .bak backup", {
+        entries: Object.keys(readRes.data.entries).length,
+      });
+    }
+    const loaded = readRes.data;
     if (!loaded) return null;
-    const sidecar = this.readWorkingSidecar();
+    const sidecar = readWorkingSidecarWithBackup(this.workingSidecarPath());
     const newest = sidecar && sidecar.updatedAt >= loaded.updatedAt;
     const now = this.now();
     for (const [addr, entry] of Object.entries(loaded.entries)) {
       if (entry.exitedToShellAt != null) continue;
-      // A later structural save need not change activity. Require the exact same edge in both
-      // files before trusting an older sidecar, since an address can be reused.
+      const act = newest ? sidecar?.activity?.[addr] : undefined;
+      if (act) {
+        entry.activityState = act.activityState;
+        if (act.activeSwarm) entry.activeSwarm = true;
+        if (act.swarmWorkersWorking) entry.swarmWorkersWorking = act.swarmWorkersWorking;
+        if (act.subagentsWorking) entry.subagentsWorking = act.subagentsWorking;
+        if (act.autoResumeEligible !== undefined) entry.autoResumeEligible = act.autoResumeEligible;
+        if (act.lastTaskSummary) entry.lastTaskSummary = act.lastTaskSummary;
+      }
       const recent = sidecar?.recentWorking?.working[addr];
       const correlated = recent !== undefined && (newest || recent === entry.lastWorkingAt) &&
         now >= recent && now - recent <= SHUTDOWN_TEARDOWN_WORKING_GRACE_MS;
       const attention = !newest && entry.lastStatus === "blocked" && sidecar?.working[addr] ? entry.lastWorkingAt : undefined;
       const workAt = (newest ? sidecar.working[addr] : attention) ?? (correlated ? recent : undefined);
       if (workAt !== undefined) {
-        // Recovery prioritizes short coordination waits too. Only direct work evidence earns a badge.
         if ((!newest || sidecar.working[addr] === undefined) && entry.interruptedWorking === undefined)
           entry.interruptedWorking = false;
         entry.lastStatus = "working";
         entry.lastWorkingAt = Math.max(entry.lastWorkingAt ?? 0, workAt);
       } else if (newest) {
-        if (entry.lastStatus === "working") entry.lastStatus = "idle";
+        if (entry.lastStatus === "working" && !entry.activeSwarm) entry.lastStatus = "idle";
         delete entry.interruptedWorking;
       } else if (loaded.updatedAt > 0 && typeof entry.lastWorkingAt === "number" &&
         loaded.updatedAt >= entry.lastWorkingAt && loaded.updatedAt - entry.lastWorkingAt <= LEGACY_SHUTDOWN_SKEW_MS) {
@@ -1235,8 +854,12 @@ export class AgentSessionRestorer {
           e.spaceId ?? "",
           e.tabId ?? "",
           e.harness,
+          e.label ?? "",
           e.sessionKey ?? "",
           e.sessionId ?? "",
+          e.conversationId ?? "",
+          e.activeSwarm ? 1 : 0,
+          e.sourceBootId ?? "",
           e.sessionClearedAt ?? 0,
           e.safeFlags ?? [],
           e.cachedResumeArgv ?? [],
@@ -1328,17 +951,51 @@ export class AgentSessionRestorer {
     }
     if (removed) {
       this.dirty = true;
-      void this.flushSaveAsync();
+      void this.flushSaveAsync(false, { allowExplicitEmpty: true });
     }
     if (this.sameShellSince.size > 0) {
       this.armSameShellTimer();
     }
   }
 
-  /** Single-flight non-blocking `fs/promises` persistence used on hot-path timers to avoid event-loop stalls. */
-  async flushSaveAsync(force = false, opts?: { skipBackup?: boolean }): Promise<boolean> {
+  private serializeStatePayload(): string {
+    const prunedLedger = Object.keys(this.wakeLedger).length ? pruneWakeLedger(this.wakeLedger) : undefined;
+    return `${JSON.stringify({
+      ...this.state,
+      ...(this.pendingCrashRecovery ? { pendingCrashRecovery: this.pendingCrashRecovery } : {}),
+      ...(prunedLedger ? { wakeLedger: prunedLedger } : {}),
+      ...(this.dismissedRecentKeys.size ? { dismissedRecentKeys: [...this.dismissedRecentKeys] } : {}),
+    }, null, 2)}\n`;
+  }
+
+  private guardEmptySave(allowExplicitEmpty?: boolean, pruned = false): boolean {
+    const count = Object.keys(this.state.entries).length;
+    if (count > 0 || allowExplicitEmpty) return false;
+    const hasPending = Boolean(this.pendingCrashRecovery && Object.keys(this.pendingCrashRecovery.entries).length > 0);
+    const blocked = shouldBlockEmptySnapshotOverwrite({
+      entriesCount: count,
+      allowExplicitEmpty,
+      hasPendingCrashRecovery: hasPending,
+      diskHasNonEmptyEntries: !pruned && diskSnapshotHasEntries(this.statePath, this.backupPath()),
+    });
+    if (blocked) {
+      this.deps.log("warn", "blocked empty snapshot overwrite to protect pending pre-crash entries", {
+        pendingRecovery: hasPending,
+      });
+    }
+    return blocked;
+  }
+
+  /** Waits for any in-flight async snapshot or sidecar fsync write to complete cleanly. */
+  async waitForPendingSaves(): Promise<void> {
+    await Promise.all([this.stateWriter.waitIdle(), this.sidecarWriter.waitIdle()]);
+  }
+
+  /** Single-flight non-blocking `fs/promises` + `fsync` persistence used on hot-path timers to avoid event-loop stalls. */
+  async flushSaveAsync(force = false, opts?: { skipBackup?: boolean; allowExplicitEmpty?: boolean }): Promise<boolean> {
     if (this.saveTimer) { clearTimeout(this.saveTimer); this.saveTimer = null; }
     const now = this.now(), pruned = this.pruneStale(now), sig = this.computeEntriesSig();
+    if (this.guardEmptySave(opts?.allowExplicitEmpty, pruned)) return true;
     const writerBusy = this.stateWriter.isBusy();
     if (!force && !writerBusy && !this.dirty && !pruned && sig === this.lastSavedSig) return true;
     if (!force && !writerBusy && !this.dirty && Object.keys(this.state.entries).length === 0 && !existsSync(this.statePath)) return true;
@@ -1346,9 +1003,8 @@ export class AgentSessionRestorer {
     this.state.bootBucket = this.bootBucket();
     if (curBootId) this.state.bootId = curBootId;
     this.state.updatedAt = now;
-    const serialized = `${JSON.stringify({ ...this.state, ...(this.dismissedRecentKeys.size ? { dismissedRecentKeys: [...this.dismissedRecentKeys] } : {}) }, null, 2)}\n`;
     const outcome = await this.stateWriter.enqueue({
-      content: serialized,
+      content: this.serializeStatePayload(),
       ...(opts?.skipBackup ? {} : { backupPath: this.backupPath() }),
     });
     if (outcome.committed) {
@@ -1368,9 +1024,10 @@ export class AgentSessionRestorer {
     return false;
   }
 
-  flushSave(force = false, opts?: { skipBackup?: boolean }): boolean {
+  flushSave(force = false, opts?: { skipBackup?: boolean; allowExplicitEmpty?: boolean }): boolean {
     if (this.saveTimer) { clearTimeout(this.saveTimer); this.saveTimer = null; }
     const now = this.now(), pruned = this.pruneStale(now), sig = this.computeEntriesSig();
+    if (this.guardEmptySave(opts?.allowExplicitEmpty, pruned)) return true;
     const writerBusy = this.stateWriter.isBusy();
     if (!force && !writerBusy && !this.dirty && !pruned && sig === this.lastSavedSig) return true;
     if (!force && !writerBusy && !this.dirty && Object.keys(this.state.entries).length === 0 && !existsSync(this.statePath)) return true;
@@ -1380,7 +1037,7 @@ export class AgentSessionRestorer {
     this.state.updatedAt = now;
     this.stateWriter.bumpGeneration();
     try {
-      const serialized = `${JSON.stringify({ ...this.state, ...(this.dismissedRecentKeys.size ? { dismissedRecentKeys: [...this.dismissedRecentKeys] } : {}) }, null, 2)}\n`;
+      const serialized = this.serializeStatePayload();
       writeAtomicFileSync(this.statePath, serialized);
       if (!opts?.skipBackup) { try { writeAtomicFileSync(this.backupPath(), serialized); } catch {} }
       this.lastSavedSig = sig; this.lastDiskWriteAt = now; this.saveFailureBackoffMs = 0; this.nextSaveRetryAt = 0; this.dirty = false;
@@ -1416,6 +1073,23 @@ export class AgentSessionRestorer {
   observe(terminals: ReadonlyMap<string, HcTerminal>, agents: readonly Agent[]): void {
     if (this.stopped) return;
     const now = this.now();
+    // Zero-empty-overwrite guard: when hc boots empty while prior-boot entries exist, freeze them and never wipe disk.
+    if (terminals.size === 0 && Object.keys(this.state.entries).length > 0 && (this.pendingCrashRecovery || this.hasRebooted())) {
+      if (!this.pendingCrashRecovery) {
+        const priorBoot = this.previousBootId ?? String(this.previousBootBucket ?? this.state.bootBucket);
+        this.pendingCrashRecovery = {
+          sourceBootId: priorBoot,
+          sourceBootBucket: this.previousBootBucket ?? this.state.bootBucket,
+          capturedAt: this.previousStateSavedAt || now,
+          frozenAt: now,
+          reason: "boot_changed_empty_terminals",
+          entries: { ...this.state.entries },
+        };
+        this.dirty = true;
+        void this.flushSaveAsync();
+      }
+      return;
+    }
     const graceMs = this.deps.sameShellExitGraceMs ?? SAME_SHELL_EXIT_GRACE_MS;
     const retireMs = this.deps.abandonedShellRetireMs ?? ABANDONED_SHELL_RETIRE_MS;
     const byLocal = new Map<string, Agent>();
@@ -1602,10 +1276,16 @@ export class AgentSessionRestorer {
           ? prev.cachedResumeArgv
           : undefined;
       const lastResumeKey = keepPreviousSession ? prev?.lastResumeKey : undefined;
-      const prevWasWorking = prev?.lastStatus === "working" || (prev?.lastStatus === "blocked" && prev.lastWorkingAt != null);
+      const prevWasWorking = prev?.lastStatus === "working" || prev?.activeSwarm === true ||
+        prev?.activityState === "swarm" || prev?.activityState === "waiting" ||
+        (prev?.lastStatus === "blocked" && prev.lastWorkingAt != null);
       // A pending decision can also be the last durable evidence of an unfinished turn.
       const status = !agent.restoredQuiet && t.status?.state === "attention" ? "blocked" : agent.status;
-      const nextIsWorking = status === "working" || (status === "blocked" && !agent.errored);
+      const activity = classifyCrashAgentActivity(agent, t, status);
+      const conversationId = sessionId ?? sessionIdFromKey(sessionKey);
+      const label = activity.label ?? (keepPreviousSession ? prev?.label : undefined);
+      const lastTaskSummary = activity.lastTaskSummary ?? (keepPreviousSession ? prev?.lastTaskSummary : undefined);
+      const nextIsWorking = activity.autoResumeEligible || status === "working" || (status === "blocked" && !agent.errored);
       if (nextIsWorking && sessionKey && this.dismissedRecentKeys.delete(sessionKey)) structuralChanged = true;
       // A key-only record may gain its explicit ID when the resumed foreground first appears.
       const oldIdentity = prev && canonicalSessionIdentity(prev.harness, prev.sessionKey, prev.sessionId);
@@ -1613,7 +1293,7 @@ export class AgentSessionRestorer {
         (oldIdentity ? oldIdentity === canonicalSessionIdentity(agent.harness, sessionKey, sessionId)
           : prev.sessionKey === sessionKey && prev.sessionId === sessionId);
       if (!sameSession) this.bootWorkingAddrs.delete(addr);
-      if ((nextIsWorking && (!sameSession || !prevWasWorking || status !== prev?.lastStatus)) ||
+      if ((nextIsWorking && (!sameSession || !prevWasWorking || status !== prev?.lastStatus || Boolean(activity.activeSwarm) !== Boolean(prev?.activeSwarm))) ||
           (prevWasWorking && (!sameSession || status === "done" || agent.errored))) persistActivityNow = true;
       // A completed turn (unlike a temporary idle) closes this activity interval.
       const lastWorkingAt = nextIsWorking ? now : sameSession && agent.status !== "done" && !agent.errored ? prev?.lastWorkingAt : undefined;
@@ -1642,7 +1322,11 @@ export class AgentSessionRestorer {
         }
       }
 
-      if (prevWasWorking !== nextIsWorking || (prev?.lastWorkingAt !== undefined && lastWorkingAt === undefined)) {
+      if (
+        prevWasWorking !== nextIsWorking ||
+        prev?.activityState !== activity.activityState ||
+        (prev?.lastWorkingAt !== undefined && lastWorkingAt === undefined)
+      ) {
         workingSetChanged = true;
       }
       if (
@@ -1656,8 +1340,12 @@ export class AgentSessionRestorer {
         prev.spaceId !== spaceId ||
         prev.tabId !== tabId ||
         prev.harness !== agent.harness ||
+        prev.label !== label ||
         prev.sessionKey !== sessionKey ||
         prev.sessionId !== sessionId ||
+        prev.conversationId !== conversationId ||
+        Boolean(prev.activeSwarm) !== activity.activeSwarm ||
+        prev.sourceBootId !== curBootKey ||
         prev.sessionClearedAt !== recoveryClearAt ||
         !stringArraysEqual(prev.safeFlags, nextSafeFlags) ||
         !stringArraysEqual(prev.cachedResumeArgv, cachedResumeArgv) ||
@@ -1679,12 +1367,21 @@ export class AgentSessionRestorer {
         ...(spaceId ? { spaceId } : {}),
         ...(tabId ? { tabId } : {}),
         harness: agent.harness,
+        ...(label ? { label } : {}),
         ...(title ? { title } : {}),
+        ...(lastTaskSummary ? { lastTaskSummary } : {}),
         ...(model ? { model } : {}),
         lastStatus: status,
+        activityState: activity.activityState,
+        ...(activity.activeSwarm ? { activeSwarm: true } : {}),
+        ...(activity.swarmWorkersWorking ? { swarmWorkersWorking: activity.swarmWorkersWorking } : {}),
+        ...(activity.subagentsWorking ? { subagentsWorking: activity.subagentsWorking } : {}),
+        ...(activity.autoResumeEligible ? { autoResumeEligible: true } : {}),
         ...(lastWorkingAt !== undefined ? { lastWorkingAt } : {}),
         ...(sessionKey ? { sessionKey } : {}),
         ...(sessionId ? { sessionId } : {}),
+        ...(conversationId ? { conversationId } : {}),
+        sourceBootId: curBootKey,
         ...(recoveryClearAt !== undefined ? { sessionClearedAt: recoveryClearAt } : {}),
         ...(nextSafeFlags?.length ? { safeFlags: nextSafeFlags } : {}),
         ...(cachedResumeArgv ? { cachedResumeArgv } : {}),
@@ -1747,14 +1444,18 @@ export class AgentSessionRestorer {
     if (persistActivityNow) {
       // Never leave a new session's activity attached to the previous occupant after a power cut.
       // Pure status edges only fsync the small sidecar. Batch all changed terminals in this snapshot.
-      if ((!structuralChanged && !this.dirty) || this.flushSave()) {
+      if ((!structuralChanged && !this.dirty) || this.flushSave(false, { allowExplicitEmpty: fastExitPersist })) {
         this.flushWorkingSidecar(true);
         return;
       }
     }
     if (workingSetChanged || fastExitPersist) this.scheduleWorkingSidecarSave();
     if (structuralChanged) {
-      this.scheduleSave(fastExitPersist ? Math.min(500, this.deps.saveDebounceMs ?? SAVE_DEBOUNCE_MS) : undefined);
+      if (fastExitPersist && Object.keys(this.state.entries).length === 0) {
+        void this.flushSaveAsync(false, { allowExplicitEmpty: true });
+      } else {
+        this.scheduleSave(fastExitPersist ? Math.min(500, this.deps.saveDebounceMs ?? SAVE_DEBOUNCE_MS) : undefined);
+      }
     } else if (
       Object.keys(this.state.entries).length > 0 &&
       now - this.lastDiskWriteAt >= HEARTBEAT_SAVE_MS
@@ -1976,8 +1677,9 @@ export class AgentSessionRestorer {
     this.bootWorkingAddrs.delete(clean);
     if (clean in this.state.entries) {
       delete this.state.entries[clean];
+      if (this.pendingCrashRecovery) delete this.pendingCrashRecovery.entries[clean];
       this.dirty = true;
-      this.flushSave();
+      this.flushSave(false, { allowExplicitEmpty: true });
     }
   }
 
@@ -1991,6 +1693,7 @@ export class AgentSessionRestorer {
       const entrySpaceName = parseWhereParts(entry.where).spaceName;
       if ((sid && entry.spaceId === sid) || (sname && entrySpaceName === sname)) {
         delete this.state.entries[addr];
+        if (this.pendingCrashRecovery) delete this.pendingCrashRecovery.entries[addr];
         this.sameShellSince.delete(addr);
         this.bareNewShellSince.delete(addr);
         this.lastObservedLiveAddrs.delete(addr);
@@ -2000,7 +1703,7 @@ export class AgentSessionRestorer {
     }
     if (removed) {
       this.dirty = true;
-      void this.flushSaveAsync();
+      void this.flushSaveAsync(false, { allowExplicitEmpty: true });
     }
   }
 
@@ -2203,11 +1906,13 @@ export class AgentSessionRestorer {
    */
   async listRestorable(opts?: RestoreListParams): Promise<{
     autoResume: boolean;
+    autoResumeAfterCrash: boolean;
     autoResuming: boolean;
     autoResumedCount: number;
     unifloReady: boolean;
     trackedLostCount: number;
     interruptedWorkingCount: number;
+    crashRecovery?: CrashRecoverySummary;
     items: RestorableSession[];
   }> {
     const includeUniflo = opts?.includeUnifloRecent !== false;
@@ -2312,21 +2017,29 @@ export class AgentSessionRestorer {
         if (
           matchesHarness(entry.harness) &&
           matchesCwdFilter(entry.cwd, cwdNorm) &&
-          matchesQuery([entry.title, entry.harness, entry.where, entry.cwd, entry.model, rootKey])
+          matchesQuery([entry.title, entry.label, entry.lastTaskSummary, entry.harness, entry.where, entry.cwd, entry.model, rootKey])
         ) {
+          const wake = this.wakeLedger[makeWakeLedgerKey(boot, ledgerAgentIdentity(entry.address, entryCanonId, rootKey))];
           items.push({
             id: `term:${entry.address}`,
             source: "tracked_lost",
             reason: "shell_reset",
             harness: entry.harness,
+            ...(entry.label ? { label: entry.label } : {}),
             ...(entry.title ? { title: entry.title } : {}),
+            ...(entry.lastTaskSummary ? { lastTaskSummary: entry.lastTaskSummary } : {}),
             ...(rootKey ? { sessionKey: rootKey } : {}),
+            ...(entry.conversationId ? { conversationId: entry.conversationId } : {}),
             address: entry.address,
             ...(entry.where ? { where: entry.where } : {}),
             ...(entry.spaceId ? { spaceId: entry.spaceId } : {}),
             ...(entry.cwd ? { cwd: entry.cwd } : {}),
             ...(entry.model ? { model: entry.model } : {}),
             ...(entry.lastStatus ? { lastStatus: entry.lastStatus } : {}),
+            ...(entry.activityState ? { activityState: entry.activityState } : {}),
+            ...(entry.activeSwarm ? { activeSwarm: true } : {}),
+            ...(wake ? { wakeOutcome: wake.outcome, ...(wake.reason ? { wakeReason: wake.reason } : {}) } : {}),
+            ...(entry.sourceBootId ? { sourceBootId: entry.sourceBootId } : {}),
             lastSeenAt: entry.lastSeenAt,
             canResume: canHarnessResume(
               entry.harness,
@@ -2375,21 +2088,29 @@ export class AgentSessionRestorer {
       if (
         matchesHarness(entry.harness) &&
         matchesCwdFilter(entry.cwd, cwdNorm) &&
-        matchesQuery([entry.title, entry.harness, entry.where, entry.cwd, entry.model, rootKey])
+        matchesQuery([entry.title, entry.label, entry.lastTaskSummary, entry.harness, entry.where, entry.cwd, entry.model, rootKey])
       ) {
+        const wake = this.wakeLedger[makeWakeLedgerKey(boot, ledgerAgentIdentity(entry.address, entryCanonId, rootKey))];
         items.push({
           id: `term:${entry.address}`,
           source: "tracked_lost",
           reason: "crash_lost",
           harness: entry.harness,
+          ...(entry.label ? { label: entry.label } : {}),
           ...(entry.title ? { title: entry.title } : {}),
+          ...(entry.lastTaskSummary ? { lastTaskSummary: entry.lastTaskSummary } : {}),
           ...(rootKey ? { sessionKey: rootKey } : {}),
+          ...(entry.conversationId ? { conversationId: entry.conversationId } : {}),
           address: entry.address,
           ...(entry.where ? { where: entry.where } : {}),
           ...(entry.spaceId ? { spaceId: entry.spaceId } : {}),
           ...(entry.cwd ? { cwd: entry.cwd } : {}),
           ...(entry.model ? { model: entry.model } : {}),
           ...(entry.lastStatus ? { lastStatus: entry.lastStatus } : {}),
+          ...(entry.activityState ? { activityState: entry.activityState } : {}),
+          ...(entry.activeSwarm ? { activeSwarm: true } : {}),
+          ...(wake ? { wakeOutcome: wake.outcome, ...(wake.reason ? { wakeReason: wake.reason } : {}) } : {}),
+          ...(entry.sourceBootId ? { sourceBootId: entry.sourceBootId } : {}),
           lastSeenAt: entry.lastSeenAt,
           canResume: canHarnessResume(
             entry.harness,
@@ -2474,7 +2195,7 @@ export class AgentSessionRestorer {
       const entry = item.address && this.state.entries[item.address];
       if (!entry || entry !== listed.get(entry.address) || entry.exitedToShellAt != null) return false;
       trackedLostCount++;
-      const wasWorking = entry.interruptedWorking ?? (entry.lastStatus === "working");
+      const wasWorking = entry.interruptedWorking ?? (entry.lastStatus === "working" || entry.activeSwarm === true || entry.activityState === "swarm" || entry.activityState === "waiting");
       const identity = canonicalSessionIdentity(entry.harness, item.sessionKey, entry.sessionId) ?? item.sessionKey ?? item.id;
       if (wasWorking && item.canResume && now - entry.lastSeenAt <= REBOOT_AUTO_RESUME_MAX_AGE_MS &&
           !this.inFlightResumeKeys.has(item.id) && !this.inFlightResumeKeys.has(`canon:${identity}`)) {
@@ -2482,15 +2203,77 @@ export class AgentSessionRestorer {
       }
       return true;
     });
+    const crashRecovery = this.getCrashRecoverySummary(current);
+    const autoResumeAfterCrash = this.deps.autoResumeAfterCrash ? this.deps.autoResumeAfterCrash() : (this.deps.autoResumeEnabled ? this.deps.autoResumeEnabled() : true);
     return {
       autoResume: this.deps.autoResumeEnabled ? this.deps.autoResumeEnabled() : true,
+      autoResumeAfterCrash,
       autoResuming: this.isAutoRecoveryActive(),
       autoResumedCount: this.autoResumedCount,
       unifloReady,
       trackedLostCount,
       interruptedWorkingCount: interrupted.size,
+      ...(crashRecovery ? { crashRecovery } : {}),
       items: current.slice(0, maxItems),
     };
+  }
+
+  /** Builds a structured post-reboot crash-recovery ledger summary for Desktop/Mobile UI & status bars. */
+  getCrashRecoverySummary(listedItems?: readonly RestorableSession[]): CrashRecoverySummary | undefined {
+    const boot = this.bootKey();
+    const pendingEntries: CrashRecoveryEntrySummary[] = [];
+    const seenAddrs = new Set<string>();
+    const pushPending = (entry: PersistedAgentEntry, canResume: boolean) => {
+      if (seenAddrs.has(entry.address) || entry.exitedToShellAt != null) return;
+      seenAddrs.add(entry.address);
+      const rootKey = this.canonicalSessionKey(entry.sessionKey);
+      const preCrashState: CrashAgentActivityState = entry.activityState ?? (entry.activeSwarm ? "swarm" : entry.lastStatus === "working" ? "working" : entry.lastStatus === "blocked" ? "needs_user" : entry.lastStatus === "done" ? "done" : "idle");
+      pendingEntries.push({
+        id: `term:${entry.address}`,
+        address: entry.address,
+        harness: entry.harness,
+        ...(entry.label ? { label: entry.label } : {}),
+        ...(entry.title ? { title: entry.title } : {}),
+        ...(entry.lastTaskSummary ? { lastTaskSummary: entry.lastTaskSummary } : {}),
+        ...(entry.cwd ? { cwd: entry.cwd } : {}),
+        ...(entry.spaceId ? { spaceId: entry.spaceId } : {}),
+        ...(entry.where ? { where: entry.where } : {}),
+        ...(rootKey ? { sessionKey: rootKey } : {}),
+        ...(entry.conversationId ? { conversationId: entry.conversationId } : {}),
+        preCrashState,
+        ...(entry.lastStatus ? { lastStatus: entry.lastStatus } : {}),
+        ...(entry.activeSwarm ? { activeSwarm: true } : {}),
+        ...(entry.swarmWorkersWorking ? { swarmWorkersWorking: entry.swarmWorkersWorking } : {}),
+        ...(entry.subagentsWorking ? { subagentsWorking: entry.subagentsWorking } : {}),
+        autoResumeEligible: isAutoResumePriorityEntry(entry, this.bootWorkingAddrs),
+        outcome: "pending",
+        ...(entry.sourceBootId ? { sourceBootId: entry.sourceBootId } : {}),
+        targetBootId: boot,
+        lastSeenAt: entry.lastSeenAt,
+        updatedAt: entry.lastSeenAt,
+        canResume,
+      });
+    };
+    for (const item of listedItems ?? []) {
+      if (item.source === "tracked_lost" && item.address && this.state.entries[item.address]) {
+        pushPending(this.state.entries[item.address]!, item.canResume);
+      }
+    }
+    if (this.pendingCrashRecovery) {
+      for (const entry of Object.values(this.pendingCrashRecovery.entries)) {
+        pushPending(entry, Boolean(entry.cachedResumeArgv?.length || entry.sessionId || sessionIdFromKey(entry.sessionKey)));
+      }
+    }
+    const autoResumeAfterCrash = this.deps.autoResumeAfterCrash ? this.deps.autoResumeAfterCrash() : (this.deps.autoResumeEnabled ? this.deps.autoResumeEnabled() : true);
+    return buildCrashRecoverySummary({
+      bootId: boot,
+      previousBootId: this.pendingCrashRecovery?.sourceBootId ?? this.previousBootId,
+      pendingRecovery: Boolean(this.pendingCrashRecovery && Object.keys(this.pendingCrashRecovery.entries).length > 0),
+      autoResumeAfterCrash,
+      ledger: this.wakeLedger,
+      pendingEntries,
+      updatedAt: this.state.updatedAt || this.now(),
+    });
   }
 
   /**
@@ -2996,13 +2779,20 @@ export class AgentSessionRestorer {
       dismissed++;
     }
     if (!dismissed) return 0;
-    const original = this.state, previous = this.dismissedRecentKeys;
+    const original = this.state, previous = this.dismissedRecentKeys, prevPending = this.pendingCrashRecovery;
     this.state = { ...original, entries: { ...original.entries } };
-    for (const e of removed) delete this.state.entries[e.address];
+    for (const e of removed) {
+      delete this.state.entries[e.address];
+      if (this.pendingCrashRecovery) delete this.pendingCrashRecovery.entries[e.address];
+    }
+    if (this.pendingCrashRecovery && Object.keys(this.pendingCrashRecovery.entries).length === 0) {
+      this.pendingCrashRecovery = undefined;
+    }
     this.dismissedRecentKeys = new Set([...hidden].slice(-MAX_DISMISSED_RECENT));
-    if (!this.flushSave(true)) {
+    if (!this.flushSave(true, { allowExplicitEmpty: true })) {
       this.state = original;
       this.dismissedRecentKeys = previous;
+      this.pendingCrashRecovery = prevPending;
       throw new Error("无法保存忽略记录，请检查主机存储空间");
     }
     for (const { address } of removed) {
@@ -3015,7 +2805,55 @@ export class AgentSessionRestorer {
   }
 
   private recoveryEnabled(): boolean {
-    return !this.stopped && this.deps.writable?.() !== false && this.deps.autoResumeEnabled?.() !== false;
+    return !this.stopped && this.deps.writable?.() !== false &&
+      this.deps.autoResumeEnabled?.() !== false && this.deps.autoResumeAfterCrash?.() !== false;
+  }
+
+  private recordWakeLedger(
+    entry: PersistedAgentEntry,
+    bootId: string,
+    outcome: CrashWakeOutcome,
+    opts?: { resumedAddress?: string; agentKey?: string; reason?: string; continued?: boolean; canResume?: boolean },
+  ): void {
+    const rootKey = this.canonicalSessionKey(entry.sessionKey);
+    const canonId = canonicalSessionIdentity(entry.harness, rootKey, entry.sessionId);
+    const agentId = ledgerAgentIdentity(entry.address, canonId, rootKey);
+    const key = makeWakeLedgerKey(bootId, agentId);
+    const existing = this.wakeLedger[key];
+    const preCrashState: CrashAgentActivityState = entry.activityState ??
+      (entry.activeSwarm ? "swarm" : entry.lastStatus === "working" ? "working" : entry.lastStatus === "blocked" ? "needs_user" : entry.lastStatus === "done" ? "done" : "idle");
+    this.wakeLedger[key] = {
+      ...(existing ?? {}),
+      key,
+      bootId,
+      agentId,
+      address: existing?.address ?? entry.address,
+      ...(opts?.resumedAddress ?? existing?.resumedAddress ? { resumedAddress: opts?.resumedAddress ?? existing?.resumedAddress } : {}),
+      ...(opts?.agentKey ?? existing?.agentKey ? { agentKey: opts?.agentKey ?? existing?.agentKey } : {}),
+      harness: entry.harness,
+      ...(entry.label ? { label: entry.label } : {}),
+      ...(entry.title ? { title: entry.title } : {}),
+      ...(entry.lastTaskSummary ? { lastTaskSummary: entry.lastTaskSummary } : {}),
+      ...(entry.cwd ? { cwd: entry.cwd } : {}),
+      ...(entry.spaceId ? { spaceId: entry.spaceId } : {}),
+      ...(entry.where ? { where: entry.where } : {}),
+      ...(rootKey ? { sessionKey: rootKey } : {}),
+      ...(entry.conversationId ?? entry.sessionId ? { conversationId: entry.conversationId ?? entry.sessionId } : {}),
+      preCrashState,
+      ...(entry.lastStatus ? { lastStatus: entry.lastStatus } : {}),
+      ...(entry.activeSwarm ? { activeSwarm: true } : {}),
+      ...(entry.swarmWorkersWorking ? { swarmWorkersWorking: entry.swarmWorkersWorking } : {}),
+      ...(entry.subagentsWorking ? { subagentsWorking: entry.subagentsWorking } : {}),
+      autoResumeEligible: isAutoResumePriorityEntry(entry, this.bootWorkingAddrs),
+      outcome,
+      ...(opts?.continued || existing?.continued ? { continued: true } : {}),
+      ...(opts?.reason ? { reason: opts.reason } : {}),
+      ...(entry.sourceBootId ? { sourceBootId: entry.sourceBootId } : {}),
+      lastSeenAt: entry.lastSeenAt,
+      updatedAt: this.now(),
+      ...(opts?.canResume !== undefined ? { canResume: opts.canResume } : {}),
+    };
+    this.wakeLedger = pruneWakeLedger(this.wakeLedger);
   }
 
   private async discoverInterruptedSessions(): Promise<void> {
@@ -3089,11 +2927,17 @@ export class AgentSessionRestorer {
         const current = this.state.entries[address];
         if (!current || !active()) return "persistence_failed";
         const key = `${boot}:${pid}:${sessionId}`;
-        if (current.lastContinueKey === key) return "already_sent";
+        const ledgerId = ledgerAgentIdentity(address, identity, this.canonicalSessionKey(current.sessionKey));
+        if (current.lastContinueKey === key || hasContinuedInBoot(this.wakeLedger, boot, ledgerId)) return "already_sent";
         const previous = current.lastContinueKey;
+        const wakeKey = makeWakeLedgerKey(boot, ledgerId);
+        const prevWake = this.wakeLedger[wakeKey] ? { ...this.wakeLedger[wakeKey]! } : undefined;
         current.lastContinueKey = key;
+        this.recordWakeLedger(current, boot, "auto_resumed", { resumedAddress: address, continued: true, reason: "auto_continued" });
         if (!this.flushSave(true) || this.state.entries[address] !== current) {
           current.lastContinueKey = previous;
+          if (prevWake) this.wakeLedger[wakeKey] = prevWake;
+          else delete this.wakeLedger[wakeKey];
           return "persistence_failed";
         }
         this.recoveryInput.set(address, "automatic");
@@ -3149,7 +2993,7 @@ export class AgentSessionRestorer {
       if (installed.length === 0 || this.stopped) return { resumedInPlace, respawned, skipped };
 
       const liveTerms = this.deps.getTerminals();
-      // If hc core is still starting up (0 terminals reported while we have tracked entries), retry with bounded backoff.
+      // If hc core is still starting up (0 terminals reported while we have tracked entries), freeze & retry with bounded backoff.
       if (
         liveTerms.size === 0 &&
         Object.keys(this.state.entries).length > 0 &&
@@ -3157,6 +3001,18 @@ export class AgentSessionRestorer {
       ) {
         const allCheck = await this.deps.listAllTerminals().catch(() => [] as HcTerminal[]);
         if (allCheck.length === 0) {
+          if (!this.pendingCrashRecovery && this.hasRebooted()) {
+            this.pendingCrashRecovery = {
+              sourceBootId: this.previousBootId ?? String(this.previousBootBucket ?? this.state.bootBucket),
+              sourceBootBucket: this.previousBootBucket ?? this.state.bootBucket,
+              capturedAt: this.previousStateSavedAt || this.now(),
+              frozenAt: this.now(),
+              reason: "boot_changed_empty_terminals",
+              entries: { ...this.state.entries },
+            };
+            this.dirty = true;
+            this.flushSave(true);
+          }
           this.emptyRecoveryRetries += 1;
           const retryMs = this.emptyRecoveryRetries === 1 ? 25_000 : 45_000;
           this.deps.log("debug", `auto-resume waiting for hc core startup (retry ${this.emptyRecoveryRetries})`);
@@ -3173,7 +3029,7 @@ export class AgentSessionRestorer {
       const curBoot = this.bootBucket();
       const curBootId = this.bootId();
       const curBootKey = this.bootKey();
-      const rebooted = this.hasRebooted() || this.transientRetry.isRebootHintActive();
+      const rebooted = this.hasRebooted() || Boolean(this.pendingCrashRecovery) || this.transientRetry.isRebootHintActive();
       const mode: AutoResumeMode = this.deps.autoResumeMode ? this.deps.autoResumeMode() : "working_first";
       const now = this.now();
       const baseStaggerMs = this.deps.staggerMs ?? DEFAULT_STAGGER_MS;
@@ -3184,13 +3040,12 @@ export class AgentSessionRestorer {
       let allTermsByAddr: Map<string, HcTerminal> | null = null;
       const snapshotEntries = sortEntriesForRecovery(
         Object.values(this.state.entries).map((e) =>
-          this.bootWorkingAddrs.has(e.address) && e.exitedToShellAt == null && e.lastStatus !== "working"
+          isAutoResumePriorityEntry(e, this.bootWorkingAddrs) && e.lastStatus !== "working"
             ? { ...e, lastStatus: "working" as const }
             : e,
         ),
       );
-      const isWorkingEntry = (e: PersistedAgentEntry): boolean =>
-        (e.lastStatus === "working" || this.bootWorkingAddrs.has(e.address)) && e.exitedToShellAt == null;
+      const isWorkingEntry = (e: PersistedAgentEntry): boolean => isAutoResumePriorityEntry(e, this.bootWorkingAddrs);
       const workingEntries = snapshotEntries.filter(isWorkingEntry);
       const backgroundEntries = snapshotEntries.filter((e) => !isWorkingEntry(e));
       if (snapshotEntries.length > 0) {
@@ -3230,11 +3085,16 @@ export class AgentSessionRestorer {
         }
         const rootKey = this.canonicalSessionKey(entry.sessionKey);
         const entryCanonId = canonicalSessionIdentity(entry.harness, rootKey, entry.sessionId);
+        const ledgerId = ledgerAgentIdentity(entry.address, entryCanonId, rootKey);
         if (
           (rootKey && activeSessionKeys.has(rootKey)) ||
           (entryCanonId && activeCanonicalIds.has(entryCanonId))
         ) {
           recordSkip("alreadyLive");
+          return null;
+        }
+        if (entry.lastResumeKey?.startsWith(`${curBootKey}:`) && hasWokenInBoot(this.wakeLedger, curBootKey, ledgerId)) {
+          recordSkip("wakeLedgerIdempotent");
           return null;
         }
 
@@ -3289,6 +3149,9 @@ export class AgentSessionRestorer {
             if (!resolved) {
               if (this.deps.unifloReady && !this.deps.unifloReady()) {
                 deferredForUnifloInPass = true;
+              } else if (rebooted) {
+                this.recordWakeLedger(entry, curBootKey, "failed", { reason: "no_resume_argv", canResume: false });
+                stateMutatedInPass = true;
               }
               recordSkip("noResumeArgv");
               return null;
@@ -3489,12 +3352,24 @@ export class AgentSessionRestorer {
                   launched = true;
                   item.entry.interruptedWorking = false;
                   resumedInPlace += 1;
+                  const devId = this.deps.deviceId?.() || "";
+                  const liveKey = devId ? agentKey(devId, "hc", item.entry.address) : undefined;
                   if (item.tier === "working") {
                     resumedWorking += 1;
+                    this.recordWakeLedger(item.entry, curBootKey, "auto_resumed", {
+                      resumedAddress: item.entry.address,
+                      agentKey: liveKey,
+                      reason: item.entry.activeSwarm ? "swarm_auto_resumed" : "working_auto_resumed",
+                    });
                     const job = this.continuation(item.entry, item.entry.address, curBootKey, item.initial, item.initial.turn);
                     if (job) continuations.push(job);
                   } else {
                     resumedBackground += 1;
+                    this.recordWakeLedger(item.entry, curBootKey, "restored_idle", {
+                      resumedAddress: item.entry.address,
+                      agentKey: liveKey,
+                      reason: "background_restored_idle",
+                    });
                     this.deps.onQuietSessionRestored?.({
                       address: item.entry.address,
                       harness: item.entry.harness,
@@ -3536,13 +3411,25 @@ export class AgentSessionRestorer {
                   };
                   waveRespawnMutated = true;
                   respawned += 1;
+                  const devId = this.deps.deviceId?.() || "";
+                  const liveKey = devId ? agentKey(devId, "hc", spawned.terminal) : undefined;
                   if (item.tier === "working") {
                     resumedWorking += 1;
+                    this.recordWakeLedger(item.entry, curBootKey, "auto_resumed", {
+                      resumedAddress: spawned.terminal,
+                      agentKey: liveKey,
+                      reason: item.entry.activeSwarm ? "swarm_auto_respawned" : "working_auto_respawned",
+                    });
                     const initial = spawned.receipt ?? this.deps.getTerminals().get(spawned.terminal);
                     const job = this.continuation(item.entry, spawned.terminal, curBootKey, initial && { ...initial });
                     if (job) continuations.push(job);
                   } else {
                     resumedBackground += 1;
+                    this.recordWakeLedger(item.entry, curBootKey, "restored_idle", {
+                      resumedAddress: spawned.terminal,
+                      agentKey: liveKey,
+                      reason: "background_respawned_idle",
+                    });
                     this.deps.onQuietSessionRestored?.({
                       address: spawned.terminal,
                       harness: item.entry.harness,
@@ -3564,9 +3451,13 @@ export class AgentSessionRestorer {
                   });
                 }
               } catch (err) {
-                if (item.kind === "modeA" && rollbackPreSendModeAFailure(item.entry, item.genKey, item.prevResumeKey, err)) {
+                const rolledBack = item.kind === "modeA" && rollbackPreSendModeAFailure(item.entry, item.genKey, item.prevResumeKey, err);
+                if (rolledBack) {
                   waveRespawnMutated = true;
                   transientPass.noteSkip(item.entry.address, item.tier);
+                } else {
+                  this.recordWakeLedger(item.entry, curBootKey, "failed", { reason: (err as Error).message.slice(0, 120) });
+                  waveRespawnMutated = true;
                 }
                 const verb = item.kind === "modeA" ? "auto-resume send" : "auto-respawn";
                 this.deps.log("warn", `${verb} failed for ${item.entry.address}: ${(err as Error).message}`);
@@ -3632,9 +3523,13 @@ export class AgentSessionRestorer {
         this.scheduleSave();
       }
       this.deferredForUniflo = deferredForUnifloInPass;
-      if (!deferredForUnifloInPass) {
+      if (!deferredForUnifloInPass && transientPass.count === 0 && (liveTerms.size > 0 || resumedInPlace + respawned > 0 || !rebooted)) {
         this.previousBootBucket = curBoot;
         this.previousBootId = curBootId;
+        if (this.pendingCrashRecovery) {
+          this.pendingCrashRecovery = undefined;
+          stateMutatedInPass = true;
+        }
       }
       const totalMs = Date.now() - passStartedAt;
       const workingPhaseMs = workingPhaseFinishedAt > 0 ? workingPhaseFinishedAt - passStartedAt : totalMs;

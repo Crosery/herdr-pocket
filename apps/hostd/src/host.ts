@@ -1350,6 +1350,7 @@ export class Host {
       deviceId: () => this.deviceId,
       writable: () => !this.opts.readOnly,
       autoResumeEnabled: () => this.restorePolicy().autoResume,
+      autoResumeAfterCrash: () => this.opts.config.autoResumeAfterCrash !== false && this.restorePolicy().autoResume,
       autoResumeMode: () => this.restorePolicy().autoResumeMode,
       autoContinueEnabled: () => this.restorePolicy().autoContinueOnRestart,
       maxResumesPerBoot: (() => {
@@ -8899,13 +8900,15 @@ export class Host {
     "restore.list": async (p) => {
       if (!this.sources.includes("hc")) {
         const { autoResume, autoResumeMode, autoContinueOnRestart } = this.restorePolicy();
+        const crashRecovery = this.sessionRestorer.getCrashRecoverySummary();
         return {
-          autoResume, autoResumeMode, autoContinueOnRestart,
+          autoResume, autoResumeAfterCrash: autoResume, autoResumeMode, autoContinueOnRestart,
           autoResuming: false,
           autoResumedCount: 0,
           unifloReady: this.sources.includes("uniflo"),
           trackedLostCount: 0,
           interruptedWorkingCount: 0,
+          ...(crashRecovery ? { crashRecovery } : {}),
           items: [],
         };
       }

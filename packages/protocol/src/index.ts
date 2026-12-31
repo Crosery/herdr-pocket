@@ -1016,15 +1016,26 @@ export interface RestorableSession {
   source: "tracked_lost" | "uniflo_recent" | "live";
   reason: "shell_reset" | "crash_lost" | "recent_stopped" | "live_running";
   harness: string;
+  /** User-assigned terminal/agent label when set. */
+  label?: string;
   title?: string;
   preview?: string;
+  /** Concise pre-crash task summary persisted in real time. */
+  lastTaskSummary?: string;
   sessionKey?: string;
+  conversationId?: string;
   address?: string;
   where?: string;
   spaceId?: string;
   cwd?: string;
   model?: string;
   lastStatus?: AgentStatus;
+  /** Normalized pre-crash activity state (`working` / `waiting` / `swarm` / `needs_user` / `idle` / `done`). */
+  activityState?: import("./crashRecovery.ts").CrashAgentActivityState;
+  activeSwarm?: boolean;
+  wakeOutcome?: import("./crashRecovery.ts").CrashWakeOutcome;
+  wakeReason?: string;
+  sourceBootId?: string;
   lastSeenAt: number;
   canResume: boolean;
   /** Key of the already-running live agent (`<deviceId>/<source>:<localId>`) when this session is live. */
@@ -1045,6 +1056,7 @@ export interface RestoreListParams {
 
 export interface RestoreListResult {
   autoResume: boolean;
+  autoResumeAfterCrash?: boolean;
   autoResumeMode?: AutoResumeMode;
   autoContinueOnRestart?: boolean;
   /** True while hostd's automatic crash/reboot recovery pass is scheduled or actively running. */
@@ -1056,6 +1068,8 @@ export interface RestoreListResult {
   trackedLostCount: number;
   /** Distinct interrupted working sessions still awaiting recovery, before pagination. */
   interruptedWorkingCount?: number;
+  /** Pre-crash active/suspended agent ledger and per-agent auto-wake outcomes for this boot. */
+  crashRecovery?: import("./crashRecovery.ts").CrashRecoverySummary;
   items: RestorableSession[];
 }
 
@@ -9372,4 +9386,4 @@ export * from "./sessionEventProjection.ts";
 export * from "./agentSearchTarget.ts";
 export * from "./hostMetricsSanitizer.ts";
 export * from "./demoAssistantIntent.ts";
-export * from "./pluginReadinessModel.ts"; export * from "./agentDeliveryFence.ts"; export * from "./assistantMemo.ts"; export * from "./sessionDelta.ts"; export * from "./accountRecovery.ts"; export * from "./actionCardCompact.ts"; export * from "./officialRelay.ts"; export * from "./turnDiffStats.ts"; export * from "./chatDeliverables.ts"; export * from "./modelQuotaMatch.ts"; export * from "./collabBotSpaces.ts";
+export * from "./pluginReadinessModel.ts"; export * from "./agentDeliveryFence.ts"; export * from "./assistantMemo.ts"; export * from "./sessionDelta.ts"; export * from "./accountRecovery.ts"; export * from "./actionCardCompact.ts"; export * from "./officialRelay.ts"; export * from "./turnDiffStats.ts"; export * from "./chatDeliverables.ts"; export * from "./modelQuotaMatch.ts"; export * from "./collabBotSpaces.ts"; export * from "./crashRecovery.ts";

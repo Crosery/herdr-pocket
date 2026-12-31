@@ -15,6 +15,8 @@ export interface HostConfig {
   directPort?: number;
   /** Automatically resume persisted agents after a crash/reboot (default on); `false` turns it off. */
   autoResume?: boolean;
+  /** Explicit alias for post-crash/reboot auto-resume + idempotent continuation (default on; `false` turns it off). */
+  autoResumeAfterCrash?: boolean;
   /**
    * Auto-resume policy after crash/reboot:
    * - `"working_first"` (default): recover previously-running (`working`) sessions first at full speed, then quietly restore remaining idle sessions without raising attention popups.
@@ -38,9 +40,9 @@ export function restoreSettings(config: HostConfig, readOnly = false): RestoreSe
   const autoResumeLocked = readOnly || brandEnv("AUTO_RESUME") === "0";
   const autoContinueLocked = readOnly || brandEnv("AUTO_CONTINUE") === "0";
   return {
-    autoResume: !autoResumeLocked && config.autoResume !== false,
+    autoResume: !autoResumeLocked && config.autoResume !== false && config.autoResumeAfterCrash !== false,
     autoResumeMode: forcedMode ?? (config.autoResumeMode === "working_only" ? "working_only" : "working_first"),
-    autoContinueOnRestart: !autoContinueLocked && config.autoContinueOnRestart !== false,
+    autoContinueOnRestart: !autoContinueLocked && config.autoContinueOnRestart !== false && config.autoResumeAfterCrash !== false,
     autoResumeLocked,
     autoResumeModeLocked: readOnly || !!forcedMode,
     autoContinueLocked,
@@ -96,6 +98,7 @@ export function syncRestoreSettings(config: HostConfig, path = CONFIG_PATH, patc
     saveConfig(disk, path);
   }
   config.autoResume = disk.autoResume;
+  config.autoResumeAfterCrash = disk.autoResumeAfterCrash;
   config.autoResumeMode = disk.autoResumeMode;
   config.autoContinueOnRestart = disk.autoContinueOnRestart;
 }

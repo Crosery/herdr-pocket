@@ -1,4 +1,9 @@
-import { canonicalUnifloHarnessId, type Agent, type RestorableSession } from "@herdr-pocket/protocol";
+import {
+  canonicalUnifloHarnessId,
+  type Agent,
+  type CrashRecoverySummary,
+  type RestorableSession,
+} from "@herdr-pocket/protocol";
 
 /** Normalizes slashes and trailing separators for deterministic CWD comparisons. */
 export function normalizeCwdForCompare(raw?: string | null): string {
@@ -255,13 +260,57 @@ export const RESTORE_SETTLE_FOLLOWUP_DELAYS_MS: readonly number[] = [5_000, 10_0
 
 export interface RestoreHostSnapshot {
   autoResume: boolean;
+  autoResumeAfterCrash?: boolean;
   autoResuming?: boolean;
   autoResumedCount?: number;
   unifloReady: boolean;
   trackedLostCount: number;
   /** Interrupted sessions that were actively working before restart/crash and have not been restored yet. */
   interruptedWorkingCount?: number;
+  /** Post-reboot crash-recovery ledger and per-agent auto-wake outcomes reported by hostd. */
+  crashRecovery?: CrashRecoverySummary;
   items: RestorableSession[];
+}
+
+/** Compact relative time formatter shared by SessionRecoveryModal and CrashRecoverySummaryStrip. */
+export function shortRecoveryTimeAgo(tsMs: number): string {
+  const diffSec = Math.max(0, Math.floor((Date.now() - tsMs) / 1000));
+  if (diffSec < 60) return "刚刚";
+  const min = Math.floor(diffSec / 60);
+  if (min < 60) return `${min} 分钟前`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `${hr} 小时前`;
+  const day = Math.floor(hr / 24);
+  return `${day} 天前`;
+}
+
+/** Shortens a filesystem path to its final two segments for recovery rows. */
+export function shortRecoveryPathLabel(raw?: string): string {
+  if (!raw) return "";
+  const clean = raw.replace(/[\\/]+$/, "");
+  const parts = clean.split(/[\\/]/).filter(Boolean);
+  if (parts.length <= 2) return clean;
+  return `…/${parts.slice(-2).join("/")}`;
+}
+
+/** Formats recovery source reason into a compact PocketBadge spec. */
+export function recoveryReasonBadge(reason: RestorableSession["reason"]): { label: string; tone: "pink" | "lav" | "neutral" } {
+  if (reason === "live_running") return { label: "运行中", tone: "pink" };
+  if (reason === "shell_reset") return { label: "重启回退终端", tone: "pink" };
+  if (reason === "crash_lost") return { label: "异常中断", tone: "pink" };
+  return { label: "历史会话", tone: "lav" };
+}
+
+/** Stable primitive selector summarizing post-crash wake outcomes across hosts. */
+export function selectCrashRecoveryKey(cache: RestoreCacheState): string {
+  const parts: string[] = [];
+  for (const [hostId, snap] of Object.entries(cache.byHost)) {
+    const cr = snap.crashRecovery;
+    if (!cr || cr.totalPreCrash === 0) continue;
+    parts.push(`${hostId}\u0002${cr.autoResumedCount}:${cr.restoredIdleCount}:${cr.failedCount}:${cr.pendingCount}:${cr.pendingRecovery ? 1 : 0}`);
+  }
+  parts.sort();
+  return parts.join("\u0001");
 }
 
 /** Counts genuinely interrupted running sessions needing recovery (excludes idle/archived history). */
