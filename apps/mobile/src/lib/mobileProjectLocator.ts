@@ -249,8 +249,8 @@ export interface SessionsTriagePartition {
   rest: Agent[];
 }
 
-function resolveStatus(agent: Pick<Agent, "status" | "subagentsWorking">): AgentStatus {
-  if (agent.status === "blocked") return "blocked";
+function resolveStatus(agent: Pick<Agent, "status" | "errored" | "subagentsWorking">): AgentStatus {
+  if (agent.errored || agent.status === "blocked") return "blocked";
   if (agent.status === "working" || (agent.subagentsWorking ?? 0) > 0) return "working";
   return agent.status;
 }

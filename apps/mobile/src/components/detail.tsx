@@ -1044,7 +1044,10 @@ const WaitingCard = memo(function WaitingCard({
   if (agent.errored) {
     // Stopped on an error (or quota/rate-limit/network/auth/provider failure), not on a y/n question.
     const errCategory = classifyAgentErrorCategory(agent.statusNote);
-    const errTitle = describeMobileAgentErrorTitle(agent);
+    const errTitle =
+      errCategory === "quota" && agent.errorKind !== "credits" && !/credits?|余额不足|积分不足|点数不足/i.test(agent.statusNote ?? "")
+        ? "额度已耗尽"
+        : describeMobileAgentErrorTitle(agent);
     return (
       <View
         accessibilityLiveRegion="polite"

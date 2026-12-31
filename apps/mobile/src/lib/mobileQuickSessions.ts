@@ -7,8 +7,8 @@ import {
   type SpaceInfoLike,
 } from "./mobileSpaceDelete.ts";
 
-function resolveAgentStatus(a: { status: AgentStatus; subagentsWorking?: number }): AgentStatus {
-  if (a.status === "blocked") return "blocked";
+function resolveAgentStatus(a: { status: AgentStatus; errored?: boolean; subagentsWorking?: number }): AgentStatus {
+  if (a.errored || a.status === "blocked") return "blocked";
   if (a.status === "working" || (a.subagentsWorking ?? 0) > 0) return "working";
   return a.status;
 }
