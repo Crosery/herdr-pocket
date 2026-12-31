@@ -7,14 +7,14 @@ import {
   resolveMobilePartnerBumpMeta,
   type MobilePartnerBumpPhase,
 } from "../lib/mobilePartnerPhoneBumpModel";
-import { usePalette } from "../theme/theme";
 import { useReducedMotionFlag } from "../theme/pocketMotion";
-import { fonts, radius, space } from "../theme/tokens";
+import { fonts, makePalette, radius, space } from "../theme/tokens";
 
 export interface MobilePartnerPhoneBumpStageProps {
   selfName: string;
   peerName?: string;
   hasInvite?: boolean;
+  isDark?: boolean;
   /** Monotonic trigger key (e.g. invite url/code, copy counter, accepted peer id) that auto-plays the bump animation. */
   triggerKey?: string | number | null;
   onReplay?: () => void;
@@ -28,10 +28,11 @@ export const MobilePartnerPhoneBumpStage = memo(function MobilePartnerPhoneBumpS
   selfName,
   peerName,
   hasInvite = false,
+  isDark = false,
   triggerKey,
   onReplay,
 }: MobilePartnerPhoneBumpStageProps) {
-  const p = usePalette();
+  const p = useMemo(() => makePalette(Boolean(isDark)), [isDark]);
   const reducedMotion = useReducedMotionFlag();
   const reducedRef = useRef(reducedMotion);
   reducedRef.current = reducedMotion;

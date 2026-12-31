@@ -1,14 +1,18 @@
-import { lazy, memo, Suspense, type ReactNode } from "react";
-import { parseChatDeliverableEvent } from "@herdr-pocket/protocol";
+import { memo, useEffect, useState, type ComponentType, type ReactNode } from "react";
+import { parseChatDeliverableEvent, type ChatDeliverableItem } from "@herdr-pocket/protocol";
 import { resolveMobileDeliverableBaseUrl } from "../lib/mobileDeliverableWidget";
 
-const LazyMobileDeliverableCard = lazy(() =>
-  import("./MobileDeliverableCard").then((m) => ({ default: m.MobileDeliverableCard })),
-);
+type DeliverableCardComponent = ComponentType<{
+  item: ChatDeliverableItem;
+  directHttpBaseUrl?: string | null;
+  onOpenPath?: (path: string) => void;
+}>;
+
+let cachedCardComponent: DeliverableCardComponent | null = null;
 
 /**
- * Lazy-loaded boundary for chat deliverable cards so normal chat renders never
- * eagerly pull native `expo` view imports during cold start or hermetic tests.
+ * Dynamically-loaded boundary for chat deliverable cards so normal chat renders never
+ * eagerly pull native `expo` view imports or React `Suspense` during cold start or tests.
  */
 export const MobileSystemDeliverableView = memo(function MobileSystemDeliverableView({
   text,
@@ -22,14 +26,24 @@ export const MobileSystemDeliverableView = memo(function MobileSystemDeliverable
   fallback: ReactNode;
 }) {
   const item = parseChatDeliverableEvent({ kind: "system", text });
+  const [CardComp, setCardComp] = useState<DeliverableCardComponent | null>(() => cachedCardComponent);
+  useEffect(() => {
+    if (!item || CardComp) return;
+    let alive = true;
+    void import("./MobileDeliverableCard").then((m) => {
+      cachedCardComponent = m.MobileDeliverableCard;
+      if (alive) setCardComp(() => m.MobileDeliverableCard);
+    });
+    return () => { alive = false; };
+  }, [item, CardComp]);
+
   if (!item) return <>{fallback}</>;
+  if (!CardComp) return null;
   return (
-    <Suspense fallback={null}>
-      <LazyMobileDeliverableCard
-        item={item}
-        directHttpBaseUrl={resolveMobileDeliverableBaseUrl(directEndpoint)}
-        onOpenPath={onOpenPath}
-      />
-    </Suspense>
+    <CardComp
+      item={item}
+      directHttpBaseUrl={resolveMobileDeliverableBaseUrl(directEndpoint)}
+      onOpenPath={onOpenPath}
+    />
   );
 });

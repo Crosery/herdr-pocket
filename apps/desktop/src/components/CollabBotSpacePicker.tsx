@@ -21,7 +21,6 @@ import { matchLiveAgentsForBot } from "../lib/botCollaborationClient";
 import { refreshHostSpaces } from "../lib/relay";
 import { agentSpace, liveStore, settingsStore } from "../lib/store";
 import { PocketBadge, PocketCheckbox, PocketInput } from "./PocketUI";
-import "../styles/collab-bot-spaces.css";
 
 export interface AvailableSpaceOption {
   key: string;

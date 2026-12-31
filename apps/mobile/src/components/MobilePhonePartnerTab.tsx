@@ -96,7 +96,7 @@ export const MobilePhonePartnerTab = memo(function MobilePhonePartnerTab(props: 
 });
 
 const PrimaryPhonePartners = memo(function PrimaryPhonePartners({
-  skin, assistantName, reducedMotion, onOpenPartnerRoom, onActivityPing, onRegisterBackHandler,
+  skin, isDark, assistantName, reducedMotion, onOpenPartnerRoom, onActivityPing, onRegisterBackHandler,
 }: MobilePhonePartnerTabProps) {
   const teaEnabled = useAssistant((s) => s.teaHouseEnabled);
   const companionId = useSettings((s) => s.companionId);
@@ -401,6 +401,7 @@ const PrimaryPhonePartners = memo(function PrimaryPhonePartners({
           <MobilePartnerPhoneBumpStage
             selfName={identity.displayName || assistantName}
             hasInvite={available}
+            isDark={isDark}
             triggerKey={available ? `${activeInvite.url}#${copyBumpSeq}` : null}
           />
           <PartnerPortrait syncedSelf={syncedSelf} label={identity.displayName || assistantName} size={46} skin={skin} />
@@ -478,6 +479,7 @@ const PrimaryPhonePartners = memo(function PrimaryPhonePartners({
               selfName={identity.displayName || assistantName}
               peerName={pendingInvitePreview.preview.creator.displayName}
               hasInvite
+              isDark={isDark}
               triggerKey={pendingInvitePreview.preview.token}
             />
             <View style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>

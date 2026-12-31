@@ -24,6 +24,7 @@ import "./styles/mobile-tasks.css";
 import "./styles/mobile-quick-sessions.css";
 import "./styles/chat-craft.css";
 import "./styles/partner-phone-bump.css";
+import "./styles/collab-bot-spaces.css";
 import { appVersion, detectPlatform, installErrorLogging } from "./lib/bridge";
 import { logger } from "./lib/log";
 
