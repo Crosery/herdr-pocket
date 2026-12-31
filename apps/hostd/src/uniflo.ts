@@ -156,18 +156,18 @@ function toInfo(s: UnifloSession): SessionInfo {
 }
 
 function toUsage(r: Record<string, unknown>): UsageRow {
-  const n = (k: string) => (typeof r[k] === "number" ? (r[k] as number) : 0);
+  const n = (...keys: string[]) => keys.map((k) => r[k]).find((v): v is number => typeof v === "number" && Number.isFinite(v)) ?? 0;
   return {
     key: String(r.key ?? ""),
     label: String(r.label ?? r.key ?? ""),
     sessions: n("sessions"),
     steps: n("steps"),
     prompts: n("prompts"),
-    input: n("input"),
-    output: n("output"),
-    cacheRead: n("cache_read"),
-    cacheWrite: n("cache_write"),
-    costUsd: n("cost_usd"),
+    input: n("input", "input_tokens"),
+    output: n("output", "output_tokens"),
+    cacheRead: n("cache_read", "cacheRead", "cache_read_input_tokens"),
+    cacheWrite: n("cache_write", "cacheWrite", "cache_creation", "cache_creation_input_tokens"),
+    costUsd: n("cost_usd", "costUsd"),
   };
 }
 
@@ -3644,10 +3644,9 @@ export class UnifloAdapter {
     if (since?.trim()) query.set("since", since.trim());
     const r = (await this.get(`/v1/usage?${query}`, "background")) as { since?: number; rows?: Array<Record<string, unknown>>; totals?: Record<string, unknown> };
     const mapped = (r.rows ?? []).map(toUsage);
-    const rows =
-      groupBy === "day"
-        ? mapped.sort((a, b) => a.key.localeCompare(b.key)).slice(-Math.max(1, maxRows))
-        : mapped.sort((a, b) => b.costUsd - a.costUsd).slice(0, Math.max(1, maxRows));
+    const rows = groupBy === "day"
+      ? mapped.sort((a, b) => a.key.localeCompare(b.key)).slice(-Math.max(1, maxRows))
+      : mapped.sort((a, b) => b.costUsd - a.costUsd || (b.input + b.output + b.cacheRead + b.cacheWrite) - (a.input + a.output + a.cacheRead + a.cacheWrite)).slice(0, Math.max(1, maxRows));
     return { since: r.since ?? undefined, rows, total: toUsage(r.totals ?? {}) };
   }
 

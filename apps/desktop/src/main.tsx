@@ -2,6 +2,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import "./styles/tokens.css";
 import "./styles/app.css";
+import "./styles/quotas-pricing.css";
 import "./styles/drop-rail.css";
 import "./styles/lightbox.css";
 import "./styles/live-avatar.css";

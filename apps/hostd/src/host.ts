@@ -7365,9 +7365,12 @@ export class Host {
               const leaf = raw.replace(/[\\/]+$/, "");
               return { ...row, label: (leaf ? basename(leaf) : raw) || raw };
             });
+            const rowCacheRead = harnessRes.rows.reduce((s, r) => s + r.cacheRead, 0) || modelRes.rows.reduce((s, r) => s + r.cacheRead, 0);
+            const rowCacheWrite = harnessRes.rows.reduce((s, r) => s + r.cacheWrite, 0) || modelRes.rows.reduce((s, r) => s + r.cacheWrite, 0);
+            const total = { ...harnessRes.total, cacheRead: harnessRes.total.cacheRead || rowCacheRead, cacheWrite: harnessRes.total.cacheWrite || rowCacheWrite };
             const result: HostUsageResult = {
               window, since: harnessRes.since ?? dayRes.since, fetchedAt: Date.now(), available: true, hostId, hostName,
-              total: harnessRes.total, byHarness: harnessRes.rows, byProject, byModel: modelRes.rows, byDay: dayRes.rows,
+              total, byHarness: harnessRes.rows, byProject, byModel: modelRes.rows, byDay: dayRes.rows,
             };
             this.hostUsageCache.set(window, { at: result.fetchedAt, result });
             return result;

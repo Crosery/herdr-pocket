@@ -166,7 +166,15 @@ function mergeUsageRows(lists: readonly (readonly UsageRow[])[], mode: "cost" | 
   if (mode === "day") {
     return merged.sort((a, b) => a.key.localeCompare(b.key)).slice(-MAX_MERGED_DAY_ROWS);
   }
-  return merged.sort((a, b) => b.costUsd - a.costUsd).slice(0, MAX_MERGED_GROUP_ROWS);
+  return merged
+    .sort((a, b) => {
+      if (b.costUsd !== a.costUsd) return b.costUsd - a.costUsd;
+      if (a.costUsd === 0 && b.costUsd === 0) {
+        return b.input + b.output + b.cacheRead + b.cacheWrite - (a.input + a.output + a.cacheRead + a.cacheWrite);
+      }
+      return 0;
+    })
+    .slice(0, MAX_MERGED_GROUP_ROWS);
 }
 
 export interface AggregatedHostUsage {

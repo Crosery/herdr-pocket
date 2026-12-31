@@ -1,10 +1,11 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
-import { ArrowLeftRight, Check, Clock, LogIn, Monitor, MoreHorizontal, PauseCircle, Pencil, PlayCircle, RefreshCw, Trash2, X } from "lucide-react";
+import { ArrowLeftRight, Check, Clock, LogIn, Monitor, MoreHorizontal, PauseCircle, Pencil, PlayCircle, RefreshCw, ShieldCheck, Sparkles, Trash2, X } from "lucide-react";
 import type { ManagedAccountProvider, RegisteredAccountView } from "@herdr-pocket/protocol";
 import { PocketBadge, PocketButton, PocketIconButton, PocketInput } from "./PocketUI";
 import type { HostQuotaTarget } from "../lib/hostQuotasStore";
 import { classifyAccountRowVisualState } from "../lib/accountRecoveryClient";
+import { sortAccountsForPoolDisplay } from "../lib/quotaPoolHelpers";
 import {
   resolveRegisteredAccountDisplayState,
   resolveStrictAccountHost,
@@ -25,6 +26,7 @@ export interface QuotasAccountSwitcherTrayProps {
   accountBusyKey: string | null;
   pendingRemove: PendingRemoveAccountItem | null;
   pausedAccountIds?: readonly string[];
+  recommendedAccountId?: string | null;
   onSwitchAccount: (acct: RegisteredAccountView) => void;
   onRecoverAccount: (acct: RegisteredAccountView) => void;
   onReloginAccount?: (acct: RegisteredAccountView) => void;
@@ -57,6 +59,7 @@ export function QuotasAccountSwitcherTray({
   accountBusyKey,
   pendingRemove,
   pausedAccountIds = [],
+  recommendedAccountId = null,
   onSwitchAccount,
   onRecoverAccount,
   onReloginAccount,
@@ -70,9 +73,13 @@ export function QuotasAccountSwitcherTray({
 }: QuotasAccountSwitcherTrayProps) {
   const [renamingKey, setRenamingKey] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
-  const pausedSet = new Set(pausedAccountIds);
+  const pausedSet = useMemo(() => new Set(pausedAccountIds), [pausedAccountIds]);
+  const orderedAccounts = useMemo(
+    () => sortAccountsForPoolDisplay(providerAccounts, countdownNowMs),
+    [countdownNowMs, providerAccounts],
+  );
 
-  if (providerAccounts.length === 0) return null;
+  if (orderedAccounts.length === 0) return null;
 
   const commitRename = (acct: RegisteredAccountView) => {
     const clean = renameDraft.trim();
@@ -89,11 +96,14 @@ export function QuotasAccountSwitcherTray({
       data-managed-provider={managedProvider}
     >
       <div className="sf-quota-switcher-head">
-        <span className="sf-quota-switcher-title">本机账号切换（{providerAccounts.length}）</span>
-        <span className="sf-quota-switcher-hint">凭据仅存本机 · 按设备隔离</span>
+        <span className="sf-quota-switcher-title">本机账号池（{orderedAccounts.length}）</span>
+        <span className="sf-quota-switcher-hint" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+          <ShieldCheck size={11} aria-hidden="true" />
+          <span>凭据仅存本机 · 按设备隔离</span>
+        </span>
       </div>
       <div className="sf-quota-switcher-list">
-        {providerAccounts.map((acct) => {
+        {orderedAccounts.map((acct) => {
           const rowKey = `${acct.hostId ?? ""}:${acct.id}`;
           const display = resolveRegisteredAccountDisplayState(acct, countdownNowMs);
           const visualState = classifyAccountRowVisualState(acct, countdownNowMs);
@@ -177,11 +187,25 @@ export function QuotasAccountSwitcherTray({
                         <span className="sf-quota-meta-pill mono truncate" title={acct.maskedEmail}>{acct.maskedEmail}</span>
                       ) : null}
                       {acct.plan ? <span className="sf-quota-plan-pill">{acct.plan}</span> : null}
+                      {recommendedAccountId && acct.id === recommendedAccountId && !acct.isActive ? (
+                        <PocketBadge tone="mint" data-testid="quotas-best-standby-badge">
+                          <Sparkles size={10} aria-hidden="true" />
+                          <span>最高余量</span>
+                        </PocketBadge>
+                      ) : null}
                       {isPausedAuto && !acct.isActive ? (
                         <span className="pk-badge neutral" data-testid="quotas-paused-auto-badge">已暂停自动切换</span>
                       ) : null}
                     </div>
                     <div className="sf-quota-switcher-sub">
+                      {typeof acct.primaryRemainPct === "number" && Number.isFinite(acct.primaryRemainPct) ? (
+                        <span className="sf-quota-row-mini-bar" aria-hidden="true">
+                          <span
+                            className={`sf-quota-row-mini-fill tone-${display.badgeTone}`}
+                            style={{ width: `${Math.max(acct.primaryRemainPct > 0 ? 4 : 0, Math.min(100, acct.primaryRemainPct))}%` }}
+                          />
+                        </span>
+                      ) : null}
                       <PocketBadge tone={display.badgeTone} className="mono num">{display.badgeLabel}</PocketBadge>
                       {display.resetCountdownLabel ? (
                         <span className="sf-quota-switcher-countdown mono">
